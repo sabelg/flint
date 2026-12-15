@@ -994,9 +994,15 @@ def _closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> Tuple[Ve
     return (p1 + d1 * s, p2 + d2 * t)
 
 
-def resolve_kcc_pair(mut a: CharacterController, mut b: CharacterController) -> Bool:
-    """Solid KCC-vs-KCC capsule separation resolving interpenetration symmetrically along
-    the shortest capsule-segment axis and removing inward relative velocity."""
+@always_inline
+def _kcc_pair_overlap_and_weights(
+    a: CharacterController,
+    b: CharacterController,
+    a_kinematic: Bool,
+    b_kinematic: Bool,
+) -> Tuple[Bool, Vec3, Float32, Float32, Float32]:
+    """Returns `(overlapping, normal_b_to_a, penetration, weight_a, weight_b)` using inverse-mass
+    (`cfg.mass`) weighting with `inv_mass = 0` for kinematic/parkouring controllers."""
     var up_a = _safe_up(a.cfg.up)
     var up_b = _safe_up(b.cfg.up)
     var a0 = a.pos - up_a * a.cfg.half_height
@@ -1008,7 +1014,20 @@ def resolve_kcc_pair(mut a: CharacterController, mut b: CharacterController) -> 
     var dist = diff.length()
     var min_dist = a.cfg.radius + b.cfg.radius
     if dist >= min_dist:
-        return False
+        return (False, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+    var inv_m_a = (
+        Float32(0.0)
+        if a_kinematic
+        else (Float32(1.0) / max(Float32(0.01), _fin_f32_kcc(a.cfg.mass, Float32(80.0), Float32(0.01), Float32(1.0e6))))
+    )
+    var inv_m_b = (
+        Float32(0.0)
+        if b_kinematic
+        else (Float32(1.0) / max(Float32(0.01), _fin_f32_kcc(b.cfg.mass, Float32(80.0), Float32(0.01), Float32(1.0e6))))
+    )
+    var inv_sum = inv_m_a + inv_m_b
+    if inv_sum <= Float32(1.0e-12):
+        return (False, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), Float32(0.0))
     var n: Vec3
     if dist > Float32(1.0e-6):
         n = diff * (Float32(1.0) / dist)
@@ -1016,12 +1035,105 @@ def resolve_kcc_pair(mut a: CharacterController, mut b: CharacterController) -> 
         var fallback = Vec3(1.0, 0.0, 0.0) - up_a * up_a.x
         n = fallback.normalized() if fallback.length_squared() > Float32(1.0e-4) else Vec3(0.0, 0.0, 1.0)
     var pen = min_dist - dist
-    var half_corr = n * (pen * Float32(0.5))
-    a.pos = a.pos + half_corr
-    b.pos = b.pos - half_corr
+    return (True, n, pen, inv_m_a / inv_sum, inv_m_b / inv_sum)
+
+
+def _apply_clamped_kcc_push(mut kcc: CharacterController, world: PhysicsWorld, delta: Vec3) -> Vec3:
+    """Applies a KCC separation push `delta` clamped via `_sweep_capsule` against `world`
+    (up to 2 slide iterations) so wall/floor-adjacent KCCs never clip into static geometry."""
+    var start_pos = kcc.pos
+    var rem = delta
+    var skin = kcc.cfg.skin_width
+    var up = _safe_up(kcc.cfg.up)
+    for _ in range(2):
+        var r_len = rem.length()
+        if r_len <= Float32(1.0e-6):
+            break
+        var r_dir = rem * (Float32(1.0) / r_len)
+        var sh = kcc._sweep_capsule(world, kcc.pos, r_dir * (r_len + skin))
+        if sh.hit and sh.distance <= Float32(1.0e-5) and r_dir.dot(sh.normal) >= Float32(-1.0e-4):
+            # Ignore tangent/separating t=0 surface (e.g. floor) so an obstacle ahead is still caught
+            sh = kcc._sweep_capsule(world, kcc.pos, r_dir * (r_len + skin), sh.body_id)
+        if not sh.hit or r_dir.dot(sh.normal) >= Float32(-1.0e-4):
+            kcc.pos = kcc.pos + rem
+            break
+        var safe_d = max(Float32(0.0), min(r_len, sh.distance - skin))
+        kcc.pos = kcc.pos + r_dir * safe_d
+        if safe_d < r_len - Float32(1.0e-4) and abs(sh.normal.dot(up)) < Float32(0.5):
+            kcc.hit_wall = True
+        var leftover = r_dir * max(Float32(0.0), r_len - safe_d)
+        var slide = leftover - sh.normal * leftover.dot(sh.normal)
+        if slide.length_squared() <= Float32(1.0e-10):
+            break
+        rem = slide
+    return kcc.pos - start_pos
+
+
+def resolve_kcc_pair(
+    mut a: CharacterController,
+    mut b: CharacterController,
+    a_kinematic: Bool = False,
+    b_kinematic: Bool = False,
+) -> Bool:
+    """Solid KCC-vs-KCC capsule separation resolving interpenetration inversely by `cfg.mass`
+    along the shortest capsule-segment axis (kinematic/parkouring KCCs have `inv_mass = 0` so
+    they are never displaced) and removing inward relative velocity."""
+    var sep = _kcc_pair_overlap_and_weights(a, b, a_kinematic, b_kinematic)
+    if not sep[0]:
+        return False
+    var n = sep[1]
+    var pen = sep[2]
+    var wa = sep[3]
+    var wb = sep[4]
+    if wa > Float32(0.0):
+        a.pos = a.pos + n * (pen * wa)
+    if wb > Float32(0.0):
+        b.pos = b.pos - n * (pen * wb)
     var rel_v = (a.velocity - b.velocity).dot(n)
     if rel_v < Float32(0.0):
-        var dv = n * (rel_v * Float32(0.5))
-        a.velocity = a.velocity - dv
-        b.velocity = b.velocity + dv
+        if wa > Float32(0.0):
+            a.velocity = a.velocity - n * (rel_v * wa)
+        if wb > Float32(0.0):
+            b.velocity = b.velocity + n * (rel_v * wb)
+    return True
+
+
+def resolve_kcc_pair(
+    mut a: CharacterController,
+    mut b: CharacterController,
+    world: PhysicsWorld,
+    a_kinematic: Bool = False,
+    b_kinematic: Bool = False,
+) -> Bool:
+    """World-clamped solid KCC-vs-KCC capsule separation resolving interpenetration inversely
+    by `cfg.mass` (`inv_mass = 0` for kinematic/parkouring KCCs) and clamping non-kinematic
+    push deltas via `_sweep_capsule` against `world` so wall-adjacent KCCs never clip walls."""
+    var sep = _kcc_pair_overlap_and_weights(a, b, a_kinematic, b_kinematic)
+    if not sep[0]:
+        return False
+    var n = sep[1]
+    var pen = sep[2]
+    var wa = sep[3]
+    var wb = sep[4]
+    var req_a = pen * wa
+    var req_b = pen * wb
+    var actual_a = Float32(0.0)
+    var actual_b = Float32(0.0)
+    if wa > Float32(0.0):
+        actual_a = _apply_clamped_kcc_push(a, world, n * req_a).dot(n)
+    if wb > Float32(0.0):
+        actual_b = -_apply_clamped_kcc_push(b, world, -n * req_b).dot(n)
+    # If one non-kinematic KCC was blocked by a wall, let the other non-kinematic KCC absorb leftover
+    var rem_a = max(Float32(0.0), req_a - max(Float32(0.0), actual_a))
+    var rem_b = max(Float32(0.0), req_b - max(Float32(0.0), actual_b))
+    if rem_b > Float32(1.0e-5) and not a_kinematic:
+        _ = _apply_clamped_kcc_push(a, world, n * rem_b)
+    if rem_a > Float32(1.0e-5) and not b_kinematic:
+        _ = _apply_clamped_kcc_push(b, world, -n * rem_a)
+    var rel_v = (a.velocity - b.velocity).dot(n)
+    if rel_v < Float32(0.0):
+        if wa > Float32(0.0):
+            a.velocity = a.velocity - n * (rel_v * wa)
+        if wb > Float32(0.0):
+            b.velocity = b.velocity + n * (rel_v * wb)
     return True

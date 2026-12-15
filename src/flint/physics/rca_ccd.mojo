@@ -1,9 +1,11 @@
 """Rotational Conservative Advancement (RCA) Swept CCD & Mechanical XPBD Couplers (`flint.physics.rca_ccd`).
 
 100% Pure Mojo 1.2 continuous collision detection & mechanical robotics constraints:
-  - `swept_convex_rca`: Mirtich / Coumans Rotational Conservative Advancement for translating
-    + rotating convex hulls (`toi` in `[0, 1]`, contact point, unit normal) using the exact
-    angular motion upper bound `v_bound = max(0, v_rel . n) + |omega_a|*r_max_a + |omega_b|*r_max_b`.
+  - `swept_support_rca` / `swept_hull_rca`: Mirtich / Coumans Rotational Conservative Advancement
+    for translating + rotating support shapes / convex hulls (`toi` in `[0, 1]`, contact point, unit
+    normal) using the exact angular motion upper bound `v_bound = max(0, v_rel . n) + |omega_a|*r_max_a + |omega_b|*r_max_b`.
+  - `rotating_sweep_local_aabb`: tight, strictly conservative local-space swept AABB in body B's
+    rotating frame over `[0, duration]` for BVH8 mesh and heightfield leaf queries.
   - `xpbd_gear_couple`: exact tooth-ratio angular constraint `theta_b - ratio * theta_a = 0`.
   - `xpbd_piston_actuator`: telescoping hydraulic piston enforcing axial extension in `[min, max]`
     plus transverse rail lock.
@@ -126,30 +128,68 @@ def swept_hull_rca(
     return hit
 
 
-def swept_convex_rca(
-    verts_a: List[Vec3],
+def rotating_sweep_local_aabb(
+    shape: SupportShape,
     pos_a0: Vec3,
-    rot_a0: Quat,
     vel_a: Vec3,
-    ang_vel_a: Vec3,
-    verts_b: List[Vec3],
     pos_b0: Vec3,
     rot_b0: Quat,
     vel_b: Vec3,
     ang_vel_b: Vec3,
-    dt: Float32 = 1.0,
-    contact_eps: Float32 = 1e-3,
-    max_iters: Int = 64,
-) -> RcaHit:
-    """Compatibility wrapper forwarding vertex-list RCA queries straight to `swept_hull_rca`."""
-    if len(verts_a) == 0 or len(verts_b) == 0 or dt <= Float32(0.0):
-        return RcaHit.miss()
-    var ha = ConvexHull(verts_a)
-    var hb = ConvexHull(verts_b)
-    return swept_hull_rca(
-        ha, pos_a0, rot_a0, vel_a, ang_vel_a,
-        hb, pos_b0, rot_b0, vel_b, ang_vel_b,
-        dt, contact_eps, max_iters,
+    duration: Float32,
+) -> Tuple[Vec3, Vec3]:
+    """Tight, strictly conservative local-space AABB for `shape` in body B's body-fixed frame
+    over `[0, duration]`, padding for the full rotational arc `R(-w_loc * tau) * (p0 + v * tau)`."""
+    var q_b0 = rot_b0.normalized()
+    var inv_q_b0 = q_b0.conjugate()
+    var p0_loc = inv_q_b0.rotate(pos_a0 - pos_b0)
+    var v_loc = inv_q_b0.rotate(vel_a - vel_b)
+    var p1_loc = p0_loc + v_loc * duration
+    var r_shape = shape.max_radius() + Float32(2.0e-3)
+    var wb_len = ang_vel_b.length()
+    if wb_len <= Float32(1.0e-6) or duration <= Float32(0.0):
+        return (
+            Vec3(
+                min(p0_loc.x, p1_loc.x) - r_shape,
+                min(p0_loc.y, p1_loc.y) - r_shape,
+                min(p0_loc.z, p1_loc.z) - r_shape,
+            ),
+            Vec3(
+                max(p0_loc.x, p1_loc.x) + r_shape,
+                max(p0_loc.y, p1_loc.y) + r_shape,
+                max(p0_loc.z, p1_loc.z) + r_shape,
+            ),
+        )
+    var w_loc = inv_q_b0.rotate(ang_vel_b)
+    var theta = wb_len * duration
+    var n_seg = max(4, min(32, Int(theta / Float32(0.25)) + 1))
+    var r_orbit = max(p0_loc.length(), p1_loc.length())
+    var smin = p0_loc
+    var smax = p0_loc
+    for si in range(1, n_seg + 1):
+        var frac = Float32(si) / Float32(n_seg)
+        var tau = duration * frac
+        var q_inv_step = quat_from_scaled_angle_axis(w_loc * (-tau))
+        var pt = q_inv_step.rotate(p0_loc + v_loc * tau)
+        if pt.x < smin.x: smin.x = pt.x
+        if pt.y < smin.y: smin.y = pt.y
+        if pt.z < smin.z: smin.z = pt.z
+        if pt.x > smax.x: smax.x = pt.x
+        if pt.y > smax.y: smax.y = pt.y
+        if pt.z > smax.z: smax.z = pt.z
+    # Exact Mean Value Theorem arc-deviation upper bound on each half-interval [tau_k - h/2, tau_k + h/2]
+    var arc_pad = (v_loc.length() + wb_len * r_orbit) * (Float32(0.5) * duration / Float32(n_seg))
+    return (
+        Vec3(
+            max(-r_orbit, smin.x - arc_pad) - r_shape,
+            max(-r_orbit, smin.y - arc_pad) - r_shape,
+            max(-r_orbit, smin.z - arc_pad) - r_shape,
+        ),
+        Vec3(
+            min(r_orbit, smax.x + arc_pad) + r_shape,
+            min(r_orbit, smax.y + arc_pad) + r_shape,
+            min(r_orbit, smax.z + arc_pad) + r_shape,
+        ),
     )
 
 

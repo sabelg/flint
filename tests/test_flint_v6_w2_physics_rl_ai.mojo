@@ -191,6 +191,7 @@ from flint.physics.wind import (
 )
 from flint.physics.wind_mirror import WIND_MIRROR_BYTES, WindMirrorBuffer
 from flint.physics.world import (
+    BODY_MOTION_KINEMATIC,
     PhysicsWorld,
     TARGET_CURRENT,
     TARGET_WAKE,
@@ -4467,6 +4468,227 @@ def test_v21c_cutover() raises:
     print("[PASS] v21-C Cutover: Zero-Starvation Outer-Barrier STAGE_SUBSTEP_HOOK (#037), Moving/Rotating CCD (#039), Clean KCC parkour_override (#041) & Passive Delassus Tendon Range Limits (#040)")
 
 
+def test_v22b_cutover() raises:
+    """Sprint v22-B Cutover Verification:
+    1. #039: Exact rotational-arc RCA CCD for rotating `Bvh8MeshCollider` and `HeightfieldCollider`
+       (catching 90-degree rotational-arc hits missed by `t=0` tangent linear approximations).
+    2. #041: Mass-weighted (`cfg.mass`) & parkour-kinematic (`parkour_override=True`, `inv_mass=0`)
+       KCC pairwise separation with `_sweep_capsule` wall-clamping and leftover absorption.
+    """
+    var dt = Float32(1.0 / 60.0)
+    var scratch = NarrowphaseScratch()
+
+    # =========================================================================
+    # 1. #039: High-Speed Rotating Bvh8MeshCollider Rotational-Arc RCA CCD
+    # =========================================================================
+    # Thin horizontal blade along +X (`x in [0, 2], y in [-0.15, 0.15], z = 0`) spinning +120 rad/s
+    # around +Y (`theta = 2.0 rad ~= 114.6 deg` in 1/60s). Stationary sphere at `(0, 0, -1.2)` (90 deg ahead).
+    # A `t=0` tangent approximation sweeps along `(0, 0, -1.2) + (+144*t, 0, 0)`, staying at `z = -1.2`
+    # and completely missing `z = 0`. Exact rotational-arc RCA catches the hit at `toi ~= 0.743`!
+    var b_verts = List[Vec3]()
+    b_verts.append(Vec3(0.0, -0.15, 0.0))
+    b_verts.append(Vec3(2.0, -0.15, 0.0))
+    b_verts.append(Vec3(2.0, 0.15, 0.0))
+    b_verts.append(Vec3(0.0, 0.15, 0.0))
+    var b_idxs = List[Int32]()
+    b_idxs.append(0); b_idxs.append(1); b_idxs.append(2)
+    b_idxs.append(0); b_idxs.append(2); b_idxs.append(3)
+    var blade_mesh = Bvh8MeshCollider.build(b_verts, b_idxs)
+
+    var sp_shape = SupportShape.sphere(Float32(0.10))
+    var sp_pos = Vec3(0.0, 0.0, -1.2)
+    var mesh_w = Vec3(0.0, 120.0, 0.0)
+    var sw_mesh_static = blade_mesh.sweep_support(
+        sp_shape, sp_pos, Quat(), Vec3(), Vec3(), scratch, dt, Float32(1.0),
+        Vec3(), Quat(), Vec3(), Vec3(),
+    )
+    var sw_mesh_rot = blade_mesh.sweep_support(
+        sp_shape, sp_pos, Quat(), Vec3(), Vec3(), scratch, dt, Float32(1.0),
+        Vec3(), Quat(), Vec3(), mesh_w,
+    )
+    assert_true(not sw_mesh_static.hit, "#039: stationary Bvh8MeshCollider blade must miss sphere at z=-1.2")
+    assert_true(
+        sw_mesh_rot.hit and sw_mesh_rot.toi > Float32(0.65) and sw_mesh_rot.toi < Float32(0.85),
+        "#039: rotating Bvh8MeshCollider.sweep_support must catch rotational-arc hit near toi~0.743",
+    )
+
+    var pw_mesh = PhysicsWorld(gravity=Float32(0.0))
+    var m_slot = pw_mesh.add_static_mesh(blade_mesh, Vec3(), Quat(), Float32(0.1), Float32(0.8))
+    pw_mesh.bodies[m_slot].set_motion_mode(BODY_MOTION_KINEMATIC)
+    pw_mesh.bodies[m_slot].angular_vel = mesh_w
+    var sp_m = pw_mesh.add_sphere(sp_pos, Float32(0.10), Float32(1.0))
+    pw_mesh.bodies[sp_m].enable_ccd = True
+    pw_mesh.bodies[sp_m].restitution = Float32(0.8)
+    pw_mesh.bodies[sp_m].linear_damping = Float32(0.0)
+    pw_mesh.rebuild_broadphase()
+    var rca_mesh = pw_mesh._sweep_pair_rca(sp_m, m_slot, Vec3(), Vec3(), Vec3(), mesh_w, dt, Float32(1.0))
+    assert_true(
+        rca_mesh.hit and rca_mesh.toi > Float32(0.65) and rca_mesh.toi < Float32(0.85),
+        "#039: PhysicsWorld._sweep_pair_rca must catch rotating Bvh8MeshCollider arc hit",
+    )
+    pw_mesh.step(dt)
+    assert_true(
+        pw_mesh.bodies[sp_m].linear_vel.x < Float32(-50.0),
+        "#039: full step with rotating kinematic Bvh8MeshCollider must catch sphere and launch it in -X",
+    )
+
+    # =========================================================================
+    # 2. #039: High-Speed Rotating HeightfieldCollider Rotational-Arc RCA CCD
+    # =========================================================================
+    # Flat 5x2 heightfield (`x in [0, 2], z in [-0.25, 0.25], y = 0`) rotating +120 rad/s around +Z.
+    # Stationary sphere at `(0, 1.2, 0)` (90 deg above arm). Old `t=0` tangent stayed at `y = +1.2`
+    # and missed completely; exact rotational-arc RCA catches the hit near `toi ~= 0.743`!
+    var hf_heights = List[Float32](length=10, fill=Float32(0.0))
+    var rot_hf = HeightfieldCollider.build(hf_heights, 5, 2, Vec3(0.0, 0.0, -0.25), Float32(0.5))
+    var hf_sp_pos = Vec3(0.0, 1.2, 0.0)
+    var hf_w = Vec3(0.0, 0.0, 120.0)
+    var sw_hf_static = rot_hf.sweep_support(
+        sp_shape, hf_sp_pos, Quat(), Vec3(), Vec3(), scratch, dt, Float32(1.0),
+        Vec3(), Quat(), Vec3(), Vec3(),
+    )
+    var sw_hf_rot = rot_hf.sweep_support(
+        sp_shape, hf_sp_pos, Quat(), Vec3(), Vec3(), scratch, dt, Float32(1.0),
+        Vec3(), Quat(), Vec3(), hf_w,
+    )
+    assert_true(not sw_hf_static.hit, "#039: stationary HeightfieldCollider must miss sphere at y=1.2")
+    assert_true(
+        sw_hf_rot.hit and sw_hf_rot.toi > Float32(0.65) and sw_hf_rot.toi < Float32(0.85),
+        "#039: rotating HeightfieldCollider.sweep_support must catch rotational-arc hit near toi~0.743",
+    )
+
+    var pw_hf = PhysicsWorld(gravity=Float32(0.0))
+    var hf_slot = pw_hf.add_heightfield(rot_hf, Vec3(), Quat(), Float32(0.1), Float32(0.8))
+    pw_hf.bodies[hf_slot].set_motion_mode(BODY_MOTION_KINEMATIC)
+    pw_hf.bodies[hf_slot].angular_vel = hf_w
+    var sp_h = pw_hf.add_sphere(hf_sp_pos, Float32(0.10), Float32(1.0))
+    pw_hf.bodies[sp_h].enable_ccd = True
+    pw_hf.bodies[sp_h].restitution = Float32(0.8)
+    pw_hf.bodies[sp_h].linear_damping = Float32(0.0)
+    pw_hf.rebuild_broadphase()
+    var rca_hf = pw_hf._sweep_pair_rca(sp_h, hf_slot, Vec3(), Vec3(), Vec3(), hf_w, dt, Float32(1.0))
+    assert_true(
+        rca_hf.hit and rca_hf.toi > Float32(0.65) and rca_hf.toi < Float32(0.85),
+        "#039: PhysicsWorld._sweep_pair_rca must catch rotating HeightfieldCollider arc hit",
+    )
+    pw_hf.step(dt)
+    assert_true(
+        pw_hf.bodies[sp_h].linear_vel.x < Float32(-50.0),
+        "#039: full step with rotating kinematic HeightfieldCollider must catch sphere and launch it in -X",
+    )
+
+    # =========================================================================
+    # 3. #041: Inverse-Mass (`cfg.mass`) KCC Split & Wall-Clamped Leftover Absorption
+    # =========================================================================
+    var cfg_heavy = CharacterControllerConfig()
+    cfg_heavy.mass = Float32(300.0)
+    var cfg_light = CharacterControllerConfig()
+    cfg_light.mass = Float32(100.0)
+    var kcc_heavy = CharacterController(Vec3(0.0, 1.0, 0.0), cfg_heavy)
+    var kcc_light = CharacterController(Vec3(0.5, 1.0, 0.0), cfg_light)
+    kcc_heavy.velocity = Vec3(2.0, 0.0, 0.0)
+    kcc_light.velocity = Vec3(-2.0, 0.0, 0.0)
+    var p_before = Float32(300.0) * kcc_heavy.velocity.x + Float32(100.0) * kcc_light.velocity.x
+    var sep_mass = resolve_kcc_pair(kcc_heavy, kcc_light)
+    assert_true(sep_mass, "#041: overlapping unequal-mass KCCs must separate")
+    # pen = 0.70 - 0.50 = 0.20; heavy inv_m weight = 100/400 = 0.25 (-0.05), light = 300/400 = 0.75 (+0.15)
+    assert_true(
+        abs(kcc_heavy.pos.x - Float32(-0.05)) < Float32(1.0e-4),
+        "#041: 300kg KCC must take 25% (-0.05m) of separation vs 100kg KCC",
+    )
+    assert_true(
+        abs(kcc_light.pos.x - Float32(0.65)) < Float32(1.0e-4),
+        "#041: 100kg KCC must take 75% (+0.15m) of separation vs 300kg KCC",
+    )
+    var p_after = Float32(300.0) * kcc_heavy.velocity.x + Float32(100.0) * kcc_light.velocity.x
+    assert_true(abs(p_after - p_before) < Float32(1.0e-3), "#041: inverse-mass KCC separation must conserve linear momentum")
+    assert_true(
+        abs(kcc_heavy.velocity.x - kcc_light.velocity.x) < Float32(1.0e-3),
+        "#041: inward relative normal velocity must be removed after KCC separation",
+    )
+
+    # Wall-clamped non-kinematic pair: wall face at x = 0.80, kcc_b flush against wall at x = 0.43
+    var pw_wall = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_wall.add_box(Vec3(1.0, 1.0, 0.0), Vec3(0.2, 2.0, 2.0), Float32(0.0))
+    pw_wall.rebuild_broadphase()
+    var kcc_wa = CharacterController(Vec3(0.0, 1.0, 0.0))
+    var kcc_wb = CharacterController(Vec3(0.43, 1.0, 0.0))
+    var sep_wall = resolve_kcc_pair(kcc_wa, kcc_wb, pw_wall)
+    assert_true(sep_wall, "#041: wall-clamped KCC pair must separate")
+    assert_true(kcc_wb.pos.x <= Float32(0.435), "#041: wall-adjacent KCC must never be pushed into static wall")
+    assert_true(
+        (kcc_wb.pos.x - kcc_wa.pos.x) >= Float32(0.695),
+        "#041: unblocked KCC must absorb wall-clamped partner's leftover separation",
+    )
+
+    # =========================================================================
+    # 4. #041: Parkouring (`parkour_override=True`) KCC vs Normal KCC in PhysicsPlugin
+    # =========================================================================
+    var app_pk = EngineApp(AppConfig(worker_threads=0))
+    app_pk.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    PhysicsPlugin().build(app_pk)
+    # Static floor (`y = 0`) & static wall (`x = 0.80` inner face)
+    var fl_pk = app_pk.world.spawn()
+    _ = app_pk.world.insert[LocalTransform](fl_pk, LocalTransform(Vec3(0.0, -0.5, 0.0)))
+    _ = app_pk.world.insert[RigidBodyComponent](fl_pk, RigidBodyComponent.static_body())
+    _ = app_pk.world.insert[ColliderComponent](fl_pk, ColliderComponent.box(Vec3(20.0, 0.5, 20.0)))
+    var wl_pk = app_pk.world.spawn()
+    _ = app_pk.world.insert[LocalTransform](wl_pk, LocalTransform(Vec3(1.0, 1.0, 0.0)))
+    _ = app_pk.world.insert[RigidBodyComponent](wl_pk, RigidBodyComponent.static_body())
+    _ = app_pk.world.insert[ColliderComponent](wl_pk, ColliderComponent.box(Vec3(0.2, 2.0, 4.0)))
+
+    var nm_e = app_pk.world.spawn()
+    _ = app_pk.world.insert[LocalTransform](nm_e, LocalTransform(Vec3(0.0, 0.92, 0.0)))
+    _ = app_pk.world.insert[CharacterControllerComponent](nm_e, CharacterControllerComponent(Vec3(0.0, 0.92, 0.0)))
+    var pk_e = app_pk.world.spawn()
+    _ = app_pk.world.insert[LocalTransform](pk_e, LocalTransform(Vec3(-3.0, 0.92, 0.0)))
+    _ = app_pk.world.insert[CharacterControllerComponent](pk_e, CharacterControllerComponent(Vec3(-3.0, 0.92, 0.0)))
+    # Settle both KCCs on floor
+    for _ in range(10):
+        app_pk.step_one_frame(dt)
+
+    var nm_kc = app_pk.world.get_ptr_mut[CharacterControllerComponent](nm_e).value()
+    var nm_lt = app_pk.world.get_ptr_mut[LocalTransform](nm_e).value()
+    var pk_kc = app_pk.world.get_ptr_mut[CharacterControllerComponent](pk_e).value()
+    var pk_lt = app_pk.world.get_ptr_mut[LocalTransform](pk_e).value()
+    var y_floor = nm_kc[].controller.pos.y
+
+    # Case 4a: Open space — parkouring KCC overlaps normal KCC; parkour trajectory stays exact, normal pushed out
+    pk_kc[].parkour_override = True
+    var pk_open_target = Vec3(0.30, y_floor, 0.0)
+    pk_lt[].translation = pk_open_target
+    nm_lt[].translation = Vec3(0.0, y_floor, 0.0)
+    nm_kc[].controller.pos = Vec3(0.0, y_floor, 0.0)
+    app_pk.step_one_frame(dt)
+    assert_true(
+        (pk_kc[].controller.pos - pk_open_target).length() < Float32(1.0e-5)
+        and (pk_lt[].translation - pk_open_target).length() < Float32(1.0e-5),
+        "#041: parkour_override KCC must never be displaced off its Bezier trajectory by pairwise separation",
+    )
+    assert_true(
+        nm_kc[].controller.pos.x <= Float32(-0.39),
+        "#041: normal KCC must separate cleanly away from parkouring KCC in open space",
+    )
+
+    # Case 4b: Wall-adjacent — parkouring KCC drives normal KCC toward wall at x=0.80; clamped cleanly with zero wall clip
+    var pk_wall_target = Vec3(0.10, y_floor, 0.0)
+    pk_lt[].translation = pk_wall_target
+    nm_lt[].translation = Vec3(0.40, y_floor, 0.0)
+    nm_kc[].controller.pos = Vec3(0.40, y_floor, 0.0)
+    app_pk.step_one_frame(dt)
+    assert_true(
+        (pk_kc[].controller.pos - pk_wall_target).length() < Float32(1.0e-5)
+        and (pk_lt[].translation - pk_wall_target).length() < Float32(1.0e-5),
+        "#041: wall-adjacent separation must still keep parkouring KCC exact on trajectory",
+    )
+    assert_true(
+        nm_kc[].controller.pos.x > Float32(0.405) and nm_kc[].controller.pos.x <= Float32(0.435),
+        "#041: normal KCC pushed by parkouring KCC must clamp cleanly against adjacent static wall without clipping",
+    )
+    app_pk.shutdown()
+
+    print("[PASS] v22-B Cutover: Rotating MeshBvh8/Heightfield Exact Rotational-Arc RCA CCD (#039) & Parkour/Mass-Weighted Wall-Clamped KCC Pairwise Separation (#041)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -4493,4 +4715,5 @@ def main() raises:
     test_v19c_cutover()
     test_v20c_cutover()
     test_v21c_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (25/25)")
+    test_v22b_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (26/26)")

@@ -10,8 +10,7 @@ from std.collections import List
 from std.math import sqrt, min, max, abs
 from flint.core.math import Vec3
 from flint.core.transform import Quat
-from flint.physics.narrowphase import ConvexHull, collide_convex_convex, gjk_distance_convex_convex
-from flint.physics.rca_ccd import swept_hull_rca
+from flint.physics.narrowphase import ConvexHull, gjk_distance_convex_convex
 
 
 @fieldwise_init
@@ -564,33 +563,3 @@ def gjk_closest_points(
 
 
 # Note: bilateral rotating convex CCD is unified in `flint.physics.rca_ccd.swept_hull_rca`.
-
-
-def swept_convex_cast(
-    hull_a: ConvexHull,
-    pos_a0: Vec3,
-    pos_a1: Vec3,
-    rot_a: Quat,
-    hull_b: ConvexHull,
-    pos_b0: Vec3,
-    pos_b1: Vec3,
-    rot_b: Quat,
-) -> CcdHit:
-    """Linear swept convex cast delegating directly to unified `swept_hull_rca`."""
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
-        return CcdHit()
-    var m0 = collide_convex_convex(hull_a, pos_a0, rot_a, hull_b, pos_b0, rot_b)
-    if m0.has_collision:
-        return CcdHit(True, Float32(0.0), m0.p0.point, _safe_norm(-m0.p0.normal))
-    var dpa = pos_a1 - pos_a0
-    var dpb = pos_b1 - pos_b0
-    if (dpa - dpb).length_squared() < Float32(1.0e-10):
-        return CcdHit()
-    var rca = swept_hull_rca(
-        hull_a, pos_a0, rot_a, dpa, Vec3(),
-        hull_b, pos_b0, rot_b, dpb, Vec3(),
-        Float32(1.0), Float32(2.0e-4), 48,
-    )
-    if not rca.hit:
-        return CcdHit()
-    return CcdHit(True, rca.toi, rca.point, _safe_norm(rca.normal))

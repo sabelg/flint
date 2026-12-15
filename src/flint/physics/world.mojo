@@ -2413,6 +2413,30 @@ struct PhysicsWorld(Resource, Movable):
         b.is_static = True
         b.motion_mode = BODY_MOTION_STATIC
         b.awake = False
+        if len(bvh.triangles) > 0:
+            var mlo = Vec3(1.0e30, 1.0e30, 1.0e30)
+            var mhi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+            if bvh.root_node >= 0 and bvh.root_node < len(bvh.nodes):
+                ref rn = bvh.nodes[bvh.root_node]
+                comptime for c in range(8):
+                    if rn.child_indices[c] != 0 or rn.child_counts[c] != 0:
+                        mlo.x = min(mlo.x, rn.min_x[c]); mlo.y = min(mlo.y, rn.min_y[c]); mlo.z = min(mlo.z, rn.min_z[c])
+                        mhi.x = max(mhi.x, rn.max_x[c]); mhi.y = max(mhi.y, rn.max_y[c]); mhi.z = max(mhi.z, rn.max_z[c])
+            else:
+                for ti in range(len(bvh.triangles)):
+                    var tb = bvh.triangles[ti].bounds()
+                    mlo.x = min(mlo.x, tb[0].x); mlo.y = min(mlo.y, tb[0].y); mlo.z = min(mlo.z, tb[0].z)
+                    mhi.x = max(mhi.x, tb[1].x); mhi.y = max(mhi.y, tb[1].y); mhi.z = max(mhi.z, tb[1].z)
+            b.half_extents = Vec3(
+                max(Float32(1.0e-3), (mhi.x - mlo.x) * Float32(0.5)),
+                max(Float32(1.0e-3), (mhi.y - mlo.y) * Float32(0.5)),
+                max(Float32(1.0e-3), (mhi.z - mlo.z) * Float32(0.5)),
+            )
+            b.radius = Vec3(
+                max(abs(mlo.x), abs(mhi.x)),
+                max(abs(mlo.y), abs(mhi.y)),
+                max(abs(mlo.z), abs(mhi.z)),
+            ).length()
         return self._register_body(b^)
 
     def add_heightfield(
@@ -2441,6 +2465,17 @@ struct PhysicsWorld(Resource, Movable):
         b.is_static = True
         b.motion_mode = BODY_MOTION_STATIC
         b.awake = False
+        var hb = hf.bounds()
+        b.half_extents = Vec3(
+            max(Float32(1.0e-3), (hb[1].x - hb[0].x) * Float32(0.5)),
+            max(Float32(1.0e-3), (hb[1].y - hb[0].y) * Float32(0.5)),
+            max(Float32(1.0e-3), (hb[1].z - hb[0].z) * Float32(0.5)),
+        )
+        b.radius = Vec3(
+            max(abs(hb[0].x), abs(hb[1].x)),
+            max(abs(hb[0].y), abs(hb[1].y)),
+            max(abs(hb[0].z), abs(hb[1].z)),
+        ).length()
         return self._register_body(b^)
 
     def add_compound(
@@ -6884,45 +6919,23 @@ struct PhysicsWorld(Resource, Movable):
         if ob.shape == BODY_SHAPE_MESH_BVH8:
             if ob.shape_index < 0 or ob.shape_index >= len(self.meshes):
                 return RcaHit.miss()
-            var inv_q = rot_b0.conjugate()
-            var rel_p0 = pos_a0 - pos_b0
-            var l_pos = inv_q.rotate(rel_p0)
-            var l_rot = (inv_q * rot_a0).normalized()
-            var l_vel = inv_q.rotate(vel_a - vel_b - ang_vel_b.cross(rel_p0))
-            var l_ang = inv_q.rotate(ang_vel_a - ang_vel_b)
-            var sh = self.meshes[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
+            var sh = self.meshes[ob.shape_index].sweep_support(
+                shape_a, pos_a0, rot_a0, vel_a, ang_vel_a, scratch, dt, max_toi,
+                pos_b0, rot_b0, vel_b, ang_vel_b,
+            )
             if not sh.hit:
                 return RcaHit.miss()
-            var t_hit = sh.toi * dt
-            var qb_hit = (
-                (angle_axis(wb_len * t_hit, ang_vel_b * (Float32(1.0) / wb_len)) * rot_b0).normalized()
-                if wb_len > Float32(1.0e-6)
-                else rot_b0
-            )
-            var wp = pos_b0 + vel_b * t_hit + qb_hit.rotate(sh.point)
-            var wn = qb_hit.rotate(sh.normal).normalized()
-            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
+            return RcaHit(True, sh.toi, 1, sh.point, sh.normal.normalized(), Float32(0.0))
         if ob.shape == BODY_SHAPE_HEIGHTFIELD:
             if ob.shape_index < 0 or ob.shape_index >= len(self.heightfields):
                 return RcaHit.miss()
-            var inv_q = rot_b0.conjugate()
-            var rel_p0 = pos_a0 - pos_b0
-            var l_pos = inv_q.rotate(rel_p0)
-            var l_rot = (inv_q * rot_a0).normalized()
-            var l_vel = inv_q.rotate(vel_a - vel_b - ang_vel_b.cross(rel_p0))
-            var l_ang = inv_q.rotate(ang_vel_a - ang_vel_b)
-            var sh = self.heightfields[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
+            var sh = self.heightfields[ob.shape_index].sweep_support(
+                shape_a, pos_a0, rot_a0, vel_a, ang_vel_a, scratch, dt, max_toi,
+                pos_b0, rot_b0, vel_b, ang_vel_b,
+            )
             if not sh.hit:
                 return RcaHit.miss()
-            var t_hit = sh.toi * dt
-            var qb_hit = (
-                (angle_axis(wb_len * t_hit, ang_vel_b * (Float32(1.0) / wb_len)) * rot_b0).normalized()
-                if wb_len > Float32(1.0e-6)
-                else rot_b0
-            )
-            var wp = pos_b0 + vel_b * t_hit + qb_hit.rotate(sh.point)
-            var wn = qb_hit.rotate(sh.normal).normalized()
-            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
+            return RcaHit(True, sh.toi, 1, sh.point, sh.normal.normalized(), Float32(0.0))
         if ob.shape == BODY_SHAPE_COMPOUND:
             if ob.shape_index < 0 or ob.shape_index >= len(self.compounds):
                 return RcaHit.miss()
@@ -7069,36 +7082,6 @@ struct PhysicsWorld(Resource, Movable):
         return self._sweep_pair_rca(
             mover_slot, obstacle_slot, vel_a, ang_vel_a, vel_b, ang_vel_b, dt, scratch, max_toi
         )
-
-    def _cast_angular_ccd(
-        self, mover: Int, obstacle: Int, delta: Vec3, axis: Vec3, angle: Float32,
-        angular_travel: Float32, max_fraction: Float32,
-        target_delta: Vec3 = Vec3(),
-    ) -> SceneCastHit:
-        """Compatibility wrapper delegating directly to unified `_sweep_pair_rca` (`swept_support_rca`)."""
-        var result = SceneCastHit()
-        result.fraction = max_fraction
-        ref a = self.bodies[mover]
-        ref b = self.bodies[obstacle]
-        var rca = self._sweep_pair_rca(
-            mover, obstacle, delta, axis * angle, target_delta, Vec3(), Float32(1.0), max_fraction
-        )
-        if not rca.hit:
-            return result^
-        if rca.toi <= Float32(1.0e-6):
-            # Existing overlap or separating contact at t=0 belongs to discrete solver.
-            var point_v = (a.linear_vel + a.angular_vel.cross(rca.point - a.pos)) - (
-                b.linear_vel + b.angular_vel.cross(rca.point - b.pos) if not b.is_static else Vec3()
-            )
-            if rca.min_distance <= Float32(1.0e-5) or point_v.dot(rca.normal) >= Float32(0.0):
-                return result^
-        result.hit = True
-        result.fraction = rca.toi
-        result.point = rca.point
-        result.normal = rca.normal
-        result.body_slot = obstacle
-        result.body_id = b.id
-        return result^
 
     @staticmethod
     @always_inline
@@ -8170,6 +8153,8 @@ struct PhysicsWorld(Resource, Movable):
                 hi = Vec3(max(hi.x, hi.x + move.x), max(hi.y, hi.y + move.y), max(hi.z, hi.z + move.z))
                 if w_pred.length_squared() > Float32(1.0e-8):
                     var rot_rad = (b.radius + b.half_height) if b.shape == BODY_SHAPE_CAPSULE else b.radius
+                    if b.shape == BODY_SHAPE_MESH_BVH8 or b.shape == BODY_SHAPE_HEIGHTFIELD:
+                        rot_rad = max(rot_rad, max((hi - b.pos).length(), (lo - b.pos).length()))
                     var rot_pad = w_pred.length() * step_dt * rot_rad
                     var rp = Vec3(rot_pad, rot_pad, rot_pad)
                     lo = lo - rp

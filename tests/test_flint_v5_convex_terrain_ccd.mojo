@@ -103,17 +103,16 @@ def check_angular_sweep(translation: Float32, miss: Bool) raises:
             break
     world.bodies[bar].rot = Quat()
     world.bodies[bar].pos = Vec3()
-    var hit = world._cast_angular_ccd(bar, post, delta, axis, angle, angle * extents.length(), 1)
+    var hit = world._sweep_pair_rca(bar, post, delta, axis * angle, Vec3(), Vec3(), Float32(1.0), Float32(1.0))
     assert_true(hit.hit == (not miss))
     if miss:
-        assert_true(reference == 1 and hit.fraction == 1)
+        assert_true(reference == 1 and hit.toi == 1)
     else:
         assert_true(reference > 0 and reference < 1)
-        assert_true(hit.body_slot == post)
-        assert_true(abs(hit.fraction - reference) < Float32(0.003))
+        assert_true(abs(hit.toi - reference) < Float32(0.003))
     world.step(step_dt)
     var actual_tip = world.bodies[bar].rot.rotate(Vec3(0, 1.5, 0)) + world.bodies[bar].pos
-    var expected_fraction = Float32(1) if miss else hit.fraction
+    var expected_fraction = Float32(1) if miss else hit.toi
     var expected_tip = angle_axis(angle * expected_fraction, axis).rotate(Vec3(0, 1.5, 0)) + delta * expected_fraction
     if miss:
         assert_true((actual_tip - expected_tip).length() < Float32(0.005))
@@ -127,7 +126,7 @@ def check_angular_sweep(translation: Float32, miss: Bool) raises:
         # A tip strike changes both linear and angular momentum. Neither is erased on resume.
         assert_true(abs(world.bodies[bar].angular_vel.z + omega) > Float32(1))
         assert_true((world.bodies[bar].linear_vel - delta * 60).length() > Float32(1))
-        var impact_pos = delta * hit.fraction
+        var impact_pos = delta * hit.toi
         var arm = hit.point - impact_pos
         var velocity_at_impact = world.bodies[bar].linear_vel + world.bodies[bar].angular_vel.cross(arm)
         assert_true(velocity_at_impact.dot(hit.normal) >= Float32(-0.05))
@@ -181,7 +180,7 @@ def check_grazing_work_limit() raises:
     world.set_velocity(bar, Vec3(), axis * omega)
     var steps = Float32(world.settings.substeps)
     var angle = 2 * steps * det_atan(omega / (120 * steps))
-    var result = world._cast_angular_ccd(bar, post, Vec3(), axis, angle, angle * extent.length(), 1)
+    var result = world._sweep_pair_rca(bar, post, Vec3(), axis * angle, Vec3(), Vec3(), Float32(1.0), Float32(1.0))
     assert_true(not result.hit)
     for _ in range(3):
         world.step(Float32(1.0 / 60.0))

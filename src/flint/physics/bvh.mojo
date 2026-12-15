@@ -28,7 +28,8 @@ from flint.physics.narrowphase import (
     get_box_axes,
     closest_points_segments,
 )
-from flint.physics.rca_ccd import swept_support_rca
+from flint.anim.inertialize import quat_from_scaled_angle_axis
+from flint.physics.rca_ccd import rotating_sweep_local_aabb, swept_support_rca
 
 
 comptime BVH8_CHILDREN: Int = 8
@@ -1596,38 +1597,52 @@ struct Bvh8MeshCollider(Copyable, Movable):
         mut scratch: NarrowphaseScratch,
         dt: Float32 = Float32(1.0),
         max_t: Float32 = Float32(1.0),
+        mesh_pos0: Vec3 = Vec3(),
+        mesh_rot0: Quat = Quat(),
+        mesh_vel: Vec3 = Vec3(),
+        mesh_ang_vel: Vec3 = Vec3(),
     ) -> SweepHit:
         """Zero-alloc continuous rotating + translating RCA sweep of any `SupportShape`
-        against this BVH8 static mesh via `swept_support_rca` reusing `scratch.cand_tris`."""
+        against this BVH8 mesh (including full rotational-arc obstacle motion `mesh_ang_vel`)
+        via `swept_support_rca` reusing `scratch.cand_tris`."""
         var best = SweepHit()
         best.toi = max_t
         if not shape.is_valid() or len(self.triangles) == 0 or dt <= Float32(0.0):
             return best
         var clamped_t = max(Float32(0.0), min(Float32(1.0), max_t))
-        var move = vel * (dt * clamped_t)
-        var r_bound = shape.max_radius() + ang_vel.length() * (dt * clamped_t) * shape.max_radius() + Float32(2.0e-3)
-        var p1 = pos0 + move
-        var wmin = Vec3(min(pos0.x, p1.x) - r_bound, min(pos0.y, p1.y) - r_bound, min(pos0.z, p1.z) - r_bound)
-        var wmax = Vec3(max(pos0.x, p1.x) + r_bound, max(pos0.y, p1.y) + r_bound, max(pos0.z, p1.z) + r_bound)
+        var duration = dt * clamped_t
+        var q_b0 = mesh_rot0.normalized()
+        var wb_len = mesh_ang_vel.length()
+        var local_bb = rotating_sweep_local_aabb(
+            shape, pos0, vel, mesh_pos0, q_b0, mesh_vel, mesh_ang_vel, duration
+        )
         scratch.cand_tris.clear()
-        self._query_aabb_triangles(wmin, wmax, scratch.cand_tris)
+        self._query_aabb_triangles(local_bb[0], local_bb[1], scratch.cand_tris)
         if len(scratch.cand_tris) == 0:
             return best
 
+        var has_rot = ang_vel.length_squared() > Float32(1.0e-6) or wb_len > Float32(1.0e-3)
+        var rca_iters = 160 if has_rot else 32
         for k in range(len(scratch.cand_tris)):
             var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
             var tri_shape = SupportShape.triangle(tri.v0, tri.v1, tri.v2)
             var rca = swept_support_rca(
                 shape, pos0, rot0, vel, ang_vel,
-                tri_shape, Vec3(), Quat(), Vec3(), Vec3(),
-                dt, Float32(2.0e-4), 32, best.toi,
+                tri_shape, mesh_pos0, q_b0, mesh_vel, mesh_ang_vel,
+                dt, Float32(2.0e-4), rca_iters, best.toi,
             )
             if rca.hit and rca.toi < best.toi:
                 best.hit = True
                 best.toi = rca.toi
                 best.point = rca.point
-                best.normal = tri.normal if rca.normal.dot(tri.normal) >= Float32(0.0) else rca.normal
+                var qb_hit = (
+                    (quat_from_scaled_angle_axis(mesh_ang_vel * (rca.toi * dt)) * q_b0).normalized()
+                    if wb_len > Float32(1.0e-6)
+                    else q_b0
+                )
+                var w_tri_n = qb_hit.rotate(tri.normal).normalized()
+                best.normal = w_tri_n if rca.normal.dot(w_tri_n) >= Float32(0.0) else rca.normal
                 best.triangle_index = ti
         return best
 
@@ -1640,10 +1655,17 @@ struct Bvh8MeshCollider(Copyable, Movable):
         ang_vel: Vec3,
         dt: Float32 = Float32(1.0),
         max_t: Float32 = Float32(1.0),
+        mesh_pos0: Vec3 = Vec3(),
+        mesh_rot0: Quat = Quat(),
+        mesh_vel: Vec3 = Vec3(),
+        mesh_ang_vel: Vec3 = Vec3(),
     ) -> SweepHit:
         """Continuous rotating + translating RCA sweep of any `SupportShape` against this BVH8 mesh."""
         var scratch = NarrowphaseScratch()
-        return self.sweep_support(shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t)
+        return self.sweep_support(
+            shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t,
+            mesh_pos0, mesh_rot0, mesh_vel, mesh_ang_vel,
+        )
 
     def sweep_convex(
         self,

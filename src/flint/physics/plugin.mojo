@@ -3344,6 +3344,7 @@ def _sys_physics_fixed_step(
     var sync_opt = resources.get_ptr_mut[PhysicsSyncStateResource]()
     var kcc_active_ents = List[Entity]()
     var kcc_active_ptrs = List[Int]()
+    var kcc_is_kinematic = List[Bool]()
     var kcc_lo = List[Vec3]()
     var kcc_hi = List[Vec3]()
 
@@ -3386,31 +3387,14 @@ def _sys_physics_fixed_step(
                 if disp.length_squared() <= Float32(1.0e-10):
                     kc.controller.velocity = Vec3()
                     kc.controller.vertical_vel = Float32(0.0)
-            if sync_opt:
-                ref sync_r = sync_opt.value()[unsafe_offset=0]
-                var pid = sync_r.find_kcc_proxy(e)
-                if pid < 0 or physics.find_kcc_proxy_slot(pid) < 0:
-                    pid = physics.find_kcc_proxy_by_owner(e.to_bits())
-                    if pid < 0:
-                        pid = physics.register_kcc_proxy(
-                            kc.controller.pos,
-                            kc.controller.cfg.radius,
-                            kc.controller.cfg.half_height,
-                            kc.controller.cfg.up,
-                            kc.controller.cfg.filter,
-                            kc.active,
-                            e.to_bits(),
-                        )
-                sync_r.record_kcc(e, pid, world_pos, kc.controller.pos)
-                _ = physics.sync_kcc_proxy(
-                    pid,
-                    kc.controller.pos,
-                    kc.controller.cfg.radius,
-                    kc.controller.cfg.half_height,
-                    kc.controller.cfg.up,
-                    kc.controller.cfg.filter,
-                    kc.active,
-                )
+            # Include parkouring KCC as kinematic in pairwise separation (inv_mass = 0) & proxy sync (#041)
+            var pk_ext = kc.controller.cfg.radius + kc.controller.cfg.half_height + Float32(0.05)
+            var pk_pv = Vec3(pk_ext, pk_ext, pk_ext)
+            kcc_active_ents.append(e)
+            kcc_active_ptrs.append(Int(kc_ptr))
+            kcc_is_kinematic.append(True)
+            kcc_lo.append(kc.controller.pos - pk_pv)
+            kcc_hi.append(kc.controller.pos + pk_pv)
             return
         if kc.target_half_height > Float32(0.0) and abs(
             kc.target_half_height - kc.controller.cfg.half_height
@@ -3434,20 +3418,25 @@ def _sys_physics_fixed_step(
         var pv = Vec3(ext, ext, ext)
         kcc_active_ents.append(e)
         kcc_active_ptrs.append(Int(kc_ptr))
+        kcc_is_kinematic.append(False)
         kcc_lo.append(kc.controller.pos - pv)
         kcc_hi.append(kc.controller.pos + pv)
 
     _ = world.for_each1[CharacterControllerComponent, _visit_kcc_step]()
 
-    # 1b. Pairwise KCC-vs-KCC solid capsule separation with AABB broadphase pre-culling
+    # 1b. Pairwise KCC-vs-KCC solid capsule separation (parkour-kinematic, mass-weighted & wall-clamped, #041)
     var n_kcc = len(kcc_active_ents)
     if n_kcc >= 2:
         for i in range(n_kcc):
             var ea = kcc_active_ents[i]
+            var kin_a = kcc_is_kinematic[i]
             ref ka = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=kcc_active_ptrs[i])[unsafe_offset=0]
             var alo = kcc_lo[i]
             var ahi = kcc_hi[i]
             for j in range(i + 1, n_kcc):
+                var kin_b = kcc_is_kinematic[j]
+                if kin_a and kin_b:
+                    continue
                 var blo = kcc_lo[j]
                 var bhi = kcc_hi[j]
                 if ahi.x < blo.x or alo.x > bhi.x or ahi.y < blo.y or alo.y > bhi.y or ahi.z < blo.z or alo.z > bhi.z:
@@ -3456,13 +3445,23 @@ def _sys_physics_fixed_step(
                 ref kb = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=kcc_active_ptrs[j])[unsafe_offset=0]
                 var before_a = ka.controller.pos
                 var before_b = kb.controller.pos
-                if resolve_kcc_pair(ka.controller, kb.controller):
-                    ka.actual_displacement = ka.actual_displacement + (ka.controller.pos - before_a)
-                    kb.actual_displacement = kb.actual_displacement + (kb.controller.pos - before_b)
-                    var rot_a = _entity_world_pose(world, ea)[1]
-                    var rot_b = _entity_world_pose(world, eb)[1]
-                    _write_world_pose_to_local(world, ea, ka.controller.pos, rot_a)
-                    _write_world_pose_to_local(world, eb, kb.controller.pos, rot_b)
+                if resolve_kcc_pair(ka.controller, kb.controller, physics, kin_a, kin_b):
+                    if not kin_a:
+                        var da = ka.controller.pos - before_a
+                        ka.actual_displacement = ka.actual_displacement + da
+                        var rot_a = _entity_world_pose(world, ea)[1]
+                        _write_world_pose_to_local(world, ea, ka.controller.pos, rot_a)
+                        alo = alo + da
+                        ahi = ahi + da
+                        kcc_lo[i] = alo
+                        kcc_hi[i] = ahi
+                    if not kin_b:
+                        var db = kb.controller.pos - before_b
+                        kb.actual_displacement = kb.actual_displacement + db
+                        var rot_b = _entity_world_pose(world, eb)[1]
+                        _write_world_pose_to_local(world, eb, kb.controller.pos, rot_b)
+                        kcc_lo[j] = blo + db
+                        kcc_hi[j] = bhi + db
 
     # 1c. Sync KCC trigger proxies to post-separation world positions
     if sync_opt and n_kcc > 0:

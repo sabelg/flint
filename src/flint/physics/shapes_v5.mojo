@@ -32,7 +32,8 @@ from flint.physics.narrowphase import (
     get_box_axes,
     closest_points_segments,
 )
-from flint.physics.rca_ccd import swept_support_rca
+from flint.anim.inertialize import quat_from_scaled_angle_axis
+from flint.physics.rca_ccd import rotating_sweep_local_aabb, swept_support_rca
 from flint.physics.bvh import (
     MeshTriangle,
     RayHit,
@@ -1571,23 +1572,31 @@ struct HeightfieldCollider(Copyable, Movable):
         mut scratch: NarrowphaseScratch,
         dt: Float32 = Float32(1.0),
         max_t: Float32 = Float32(1.0),
+        hf_pos0: Vec3 = Vec3(),
+        hf_rot0: Quat = Quat(),
+        hf_vel: Vec3 = Vec3(),
+        hf_ang_vel: Vec3 = Vec3(),
     ) -> SweepHit:
         """Zero-alloc continuous rotating + translating RCA sweep of any `SupportShape`
-        against this heightfield's leaf triangle proxies reusing `scratch.cand_tris`."""
+        against this heightfield's leaf triangle proxies (including full rotational-arc
+        obstacle motion `hf_ang_vel`) reusing `scratch.cand_tris`."""
         var best = SweepHit()
         best.toi = max_t
         if not shape.is_valid() or dt <= Float32(0.0) or self.nx < 2 or self.nz < 2:
             return best
         var clamped_t = max(Float32(0.0), min(Float32(1.0), max_t))
-        var move = vel * (dt * clamped_t)
-        var r_bound = shape.max_radius() + ang_vel.length() * (dt * clamped_t) * shape.max_radius() + Float32(2.0e-3)
-        var p1 = pos0 + move
-        var wmin = Vec3(min(pos0.x, p1.x) - r_bound, min(pos0.y, p1.y) - r_bound, min(pos0.z, p1.z) - r_bound)
-        var wmax = Vec3(max(pos0.x, p1.x) + r_bound, max(pos0.y, p1.y) + r_bound, max(pos0.z, p1.z) + r_bound)
+        var duration = dt * clamped_t
+        var q_b0 = hf_rot0.normalized()
+        var wb_len = hf_ang_vel.length()
+        var local_bb = rotating_sweep_local_aabb(
+            shape, pos0, vel, hf_pos0, q_b0, hf_vel, hf_ang_vel, duration
+        )
         scratch.cand_tris.clear()
-        self._query_aabb_cells(wmin, wmax, scratch.cand_tris)
+        self._query_aabb_cells(local_bb[0], local_bb[1], scratch.cand_tris)
         if len(scratch.cand_tris) == 0:
             return best
+        var has_rot = ang_vel.length_squared() > Float32(1.0e-6) or wb_len > Float32(1.0e-3)
+        var rca_iters = 160 if has_rot else 32
         var cells_x = self.nx - 1
         for ci in range(len(scratch.cand_tris)):
             var cell_id = scratch.cand_tris[ci]
@@ -1600,18 +1609,31 @@ struct HeightfieldCollider(Copyable, Movable):
                 var tri_shape = SupportShape.triangle(tri.v0, tri.v1, tri.v2)
                 var rca = swept_support_rca(
                     shape, pos0, rot0, vel, ang_vel,
-                    tri_shape, Vec3(), Quat(), Vec3(), Vec3(),
-                    dt, Float32(2.0e-4), 32, best.toi,
+                    tri_shape, hf_pos0, q_b0, hf_vel, hf_ang_vel,
+                    dt, Float32(2.0e-4), rca_iters, best.toi,
                 )
                 if rca.hit and rca.toi < best.toi:
                     best.hit = True
                     best.toi = rca.toi
                     best.point = rca.point
+                    var qb_hit = (
+                        (quat_from_scaled_angle_axis(hf_ang_vel * (rca.toi * dt)) * q_b0).normalized()
+                        if wb_len > Float32(1.0e-6)
+                        else q_b0
+                    )
+                    var w_tri_n = qb_hit.rotate(tri.normal).normalized()
                     var n_out = rca.normal
-                    if abs(n_out.dot(tri.normal)) > Float32(0.45):
-                        n_out = tri.normal
-                    elif n_out.y < Float32(0.0):
-                        n_out = -n_out
+                    var nd = n_out.dot(w_tri_n)
+                    if nd > Float32(0.45):
+                        n_out = w_tri_n
+                    elif wb_len > Float32(1.0e-6):
+                        if nd < Float32(-0.45):
+                            n_out = -w_tri_n
+                    else:
+                        if abs(nd) > Float32(0.45):
+                            n_out = w_tri_n
+                        elif n_out.dot(qb_hit.rotate(Vec3(0.0, 1.0, 0.0))) < Float32(0.0):
+                            n_out = -n_out
                     best.normal = n_out
                     best.triangle_index = base_id + tk
         return best
@@ -1625,10 +1647,17 @@ struct HeightfieldCollider(Copyable, Movable):
         ang_vel: Vec3,
         dt: Float32 = Float32(1.0),
         max_t: Float32 = Float32(1.0),
+        hf_pos0: Vec3 = Vec3(),
+        hf_rot0: Quat = Quat(),
+        hf_vel: Vec3 = Vec3(),
+        hf_ang_vel: Vec3 = Vec3(),
     ) -> SweepHit:
         """Continuous rotating + translating RCA sweep of any `SupportShape` against this heightfield."""
         var scratch = NarrowphaseScratch()
-        return self.sweep_support(shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t)
+        return self.sweep_support(
+            shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t,
+            hf_pos0, hf_rot0, hf_vel, hf_ang_vel,
+        )
 
 
 # =========================================================================

@@ -33,9 +33,10 @@ from flint.anim.rig_pipe import (
     rig_pipe_spec,
 )
 from flint.core.math import Quat, Vec3
+from flint.physics.narrowphase import ConvexHull
 from flint.physics.poly_inertia import compute_brep_inertia
 from flint.physics.rca_ccd import (
-    swept_convex_rca,
+    swept_hull_rca,
     xpbd_gear_couple,
     xpbd_piston_actuator,
     xpbd_spatial_tendon,
@@ -149,10 +150,10 @@ def test_bollo_inertialize_and_holden_semigroup_springs() raises:
 
 def test_rca_swept_ccd_and_mechanical_xpbd_couplers() raises:
     # 1. Fast spinning long bar sweeps into a stationary target block mid-frame (RCA catches it!)
-    var bar = _box_hull_verts(Float32(1.2), Float32(0.06), Float32(0.06))
-    var blk = _box_hull_verts(Float32(0.15), Float32(0.15), Float32(0.15))
+    var bar = ConvexHull(_box_hull_verts(Float32(1.2), Float32(0.06), Float32(0.06)))
+    var blk = ConvexHull(_box_hull_verts(Float32(0.15), Float32(0.15), Float32(0.15)))
     # Bar starts aligned with +X (misses target at (0, 0, 0.85)), spins 180 deg around Y in dt=1s -> strikes target near t~0.5!
-    var hit = swept_convex_rca(
+    var hit = swept_hull_rca(
         bar, Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(), Vec3(0.0, 3.14159, 0.0),
         blk, Vec3(0.0, 0.0, 0.85), Quat.identity(), Vec3(), Vec3(),
         dt=Float32(1.0),
@@ -161,7 +162,7 @@ def test_rca_swept_ccd_and_mechanical_xpbd_couplers() raises:
     assert_true(hit.toi > Float32(0.1) and hit.toi < Float32(0.9))
 
     # Distant miss returns hit=False
-    var miss = swept_convex_rca(
+    var miss = swept_hull_rca(
         bar, Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(), Vec3(0.0, 3.14159, 0.0),
         blk, Vec3(0.0, 0.0, 3.5), Quat.identity(), Vec3(), Vec3(),
         dt=Float32(1.0),
