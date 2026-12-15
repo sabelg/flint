@@ -9,7 +9,7 @@ Zero-C-dependency voice communication stack for multiplayer lobbies & proximity 
   - `SpatialVoipMixer`: 3D distance-attenuated stereo pan & proximity voice summing.
 """
 from std.collections import List
-from std.math import abs, isfinite, log10, max, min, sqrt
+from std.math import abs, cos, isfinite, log10, max, min, sqrt
 from std.memory import bitcast
 
 from flint.audio.convolution import fft_radix2
@@ -379,9 +379,113 @@ def _voip_seq_delta(seq: UInt16, base: UInt16) -> Int:
     return diff - 65536 if diff >= 32768 else diff
 
 
+def wsola_time_scale_frame(pcm: List[Int16], mode: Int) -> List[Int16]:
+    """Pure-Mojo Waveform Similarity Overlap-Add (WSOLA) time-scaler for VOIP clock-drift recovery (`#062`).
+
+    - `mode < 0`: smoothly compresses (`N - best_lag`) by finding the highest normalized
+      cross-correlation pitch lag and Hann-crossfading across the removed segment.
+    - `mode > 0`: smoothly expands (`N + best_lag`) by finding the highest normalized
+      cross-correlation pitch lag and Hann-crossfading across the inserted segment.
+    - `mode == 0`: returns an unmodified copy.
+
+    Preserves start and end frame boundary samples verbatim so consecutive frames stitch without clicks.
+    """
+    var n = len(pcm)
+    if mode == 0 or n < 64:
+        return pcm.copy()
+    var min_lag = max(16, n // 10)
+    var max_lag = min(n // 3, max(min_lag + 16, n // 4))
+    var win = max(16, min(min_lag, n // 4))
+    comptime PI_F32 = Float32(3.14159265358979323846)
+
+    if mode < 0:
+        if min_lag + win > n:
+            return pcm.copy()
+        var eff_max_lag = min(max_lag, n - win)
+        var split = max(0, (n - eff_max_lag - win) // 2)
+        var best_lag = min_lag
+        var best_corr = Float32(-2.0)
+        for lag in range(min_lag, eff_max_lag + 1):
+            var num = Float32(0.0)
+            var ea = Float32(1.0e-6)
+            var eb = Float32(1.0e-6)
+            for i in range(win):
+                var a = Float32(Int(pcm[split + i])) / Float32(32768.0)
+                var b = Float32(Int(pcm[split + lag + i])) / Float32(32768.0)
+                num += a * b
+                ea += a * a
+                eb += b * b
+            var corr = num / sqrt(ea * eb)
+            if corr > best_corr:
+                best_corr = corr
+                best_lag = lag
+        var out_n = n - best_lag
+        var out = List[Int16](length=out_n, fill=Int16(0))
+        for i in range(split):
+            out[i] = pcm[i]
+        var inv_w = PI_F32 / Float32(win)
+        for i in range(win):
+            var w = Float32(0.5) * (Float32(1.0) - cos((Float32(i) + Float32(0.5)) * inv_w))
+            var a = Float32(Int(pcm[split + i]))
+            var b = Float32(Int(pcm[split + best_lag + i]))
+            var blended = a * (Float32(1.0) - w) + b * w
+            var qi = Int(blended + Float32(0.5)) if blended >= Float32(0.0) else Int(blended - Float32(0.5))
+            out[split + i] = Int16(max(-32768, min(32767, qi)))
+        var tail_src = split + best_lag + win
+        var tail_dst = split + win
+        var tail_len = n - tail_src
+        for k in range(tail_len):
+            out[tail_dst + k] = pcm[tail_src + k]
+        return out^
+
+    # mode > 0: WSOLA expand
+    var split = max(min_lag, (n - win) // 2)
+    var eff_max_lag = min(max_lag, split)
+    if eff_max_lag < min_lag or split + win > n:
+        return pcm.copy()
+    var best_lag = min_lag
+    var best_corr = Float32(-2.0)
+    for lag in range(min_lag, eff_max_lag + 1):
+        var num = Float32(0.0)
+        var ea = Float32(1.0e-6)
+        var eb = Float32(1.0e-6)
+        for i in range(win):
+            var a = Float32(Int(pcm[split + i])) / Float32(32768.0)
+            var b = Float32(Int(pcm[split - lag + i])) / Float32(32768.0)
+            num += a * b
+            ea += a * a
+            eb += b * b
+        var corr = num / sqrt(ea * eb)
+        if corr > best_corr:
+            best_corr = corr
+            best_lag = lag
+    var out_n = n + best_lag
+    var out = List[Int16](length=out_n, fill=Int16(0))
+    for i in range(split):
+        out[i] = pcm[i]
+    var inv_w = PI_F32 / Float32(win)
+    for i in range(win):
+        var w = Float32(0.5) * (Float32(1.0) - cos((Float32(i) + Float32(0.5)) * inv_w))
+        var a = Float32(Int(pcm[split + i]))
+        var b = Float32(Int(pcm[split - best_lag + i]))
+        var blended = a * (Float32(1.0) - w) + b * w
+        var qi = Int(blended + Float32(0.5)) if blended >= Float32(0.0) else Int(blended - Float32(0.5))
+        out[split + i] = Int16(max(-32768, min(32767, qi)))
+    var mid_src = split - best_lag + win
+    var mid_dst = split + win
+    for k in range(best_lag):
+        out[mid_dst + k] = pcm[mid_src + k]
+    var tail_src = split + win
+    var tail_dst = split + win + best_lag
+    var tail_len = n - tail_src
+    for k in range(tail_len):
+        out[tail_dst + k] = pcm[tail_src + k]
+    return out^
+
+
 struct VoipJitterBuffer(Copyable, Movable):
-    """Adaptive sequence-reordering jitter buffer with bounded sequence-window validation
-    and pitch-synchronous LPC/waveform Packet-Loss Concealment (PLC)."""
+    """Adaptive sequence-reordering jitter buffer with bounded sequence-window validation,
+    WSOLA clock-drift time-scaling, and pitch-synchronous LPC/waveform Packet-Loss Concealment (PLC)."""
     var slots: List[_JitterSlot]
     var next_play_seq: UInt16
     var next_decode_seq: UInt16
@@ -401,6 +505,12 @@ struct VoipJitterBuffer(Copyable, Movable):
     var plc_phase: Int
     var lpc_a: Array[Float32, 4]
     var opus_decoder: OpusDecoder
+    # Pure-Mojo WSOLA clock-drift time-scaling state (`#062`)
+    var wsola_enabled: Bool
+    var wsola_occupancy_ema: Float32
+    var wsola_compress_count: Int
+    var wsola_expand_count: Int
+    var wsola_last_delta_samples: Int
 
     def __init__(out self, capacity: Int = 16, target_delay_frames: Int = 2, sample_rate: Int = VOIP_SAMPLE_RATE):
         var cap = max(4, min(VOIP_MAX_JITTER_CAPACITY, capacity))
@@ -424,6 +534,11 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
         self.opus_decoder = OpusDecoder(sample_rate, 1)
+        self.wsola_enabled = True
+        self.wsola_occupancy_ema = Float32(self.target_delay_frames)
+        self.wsola_compress_count = 0
+        self.wsola_expand_count = 0
+        self.wsola_last_delta_samples = 0
 
     def __init__(out self, *, copy: Self):
         self.slots = copy.slots.copy()
@@ -444,6 +559,11 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_phase = copy.plc_phase
         self.lpc_a = copy.lpc_a.copy()
         self.opus_decoder = copy.opus_decoder.copy()
+        self.wsola_enabled = copy.wsola_enabled
+        self.wsola_occupancy_ema = copy.wsola_occupancy_ema
+        self.wsola_compress_count = copy.wsola_compress_count
+        self.wsola_expand_count = copy.wsola_expand_count
+        self.wsola_last_delta_samples = copy.wsola_last_delta_samples
 
     def reset(mut self):
         for i in range(len(self.slots)):
@@ -465,6 +585,10 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
         self.opus_decoder.reset()
+        self.wsola_occupancy_ema = Float32(2.0)
+        self.wsola_compress_count = 0
+        self.wsola_expand_count = 0
+        self.wsola_last_delta_samples = 0
 
     def buffered_count(self) -> Int:
         var c = 0
@@ -708,6 +832,24 @@ struct VoipJitterBuffer(Copyable, Movable):
             self._analyze_plc_model(frame)
             self.plc_streak = 0
             self.plc_phase = 0
+            # Pure-Mojo WSOLA clock-drift time-scaling driven by live buffer occupancy (`#062`):
+            # smoothly compresses when queue drifts high and expands when draining toward starvation
+            # instead of hard-dropping packets or repeating raw samples.
+            var occ_after = self.buffered_count()
+            self.wsola_occupancy_ema = (
+                self.wsola_occupancy_ema * Float32(0.75) + Float32(occ_after) * Float32(0.25)
+            )
+            self.wsola_last_delta_samples = 0
+            if self.wsola_enabled and len(frame) >= 64:
+                var orig_n = len(frame)
+                if occ_after >= self.target_delay_frames + 2:
+                    frame = wsola_time_scale_frame(frame, -1)
+                    self.wsola_compress_count += 1
+                    self.wsola_last_delta_samples = len(frame) - orig_n
+                elif occ_after == 0 and self.target_delay_frames >= 2:
+                    frame = wsola_time_scale_frame(frame, 1)
+                    self.wsola_expand_count += 1
+                    self.wsola_last_delta_samples = len(frame) - orig_n
             return frame^
         self.next_play_seq = UInt16((Int(self.next_play_seq) + 1) & 0xFFFF)
         if _voip_seq_delta(self.next_decode_seq, self.next_play_seq) < 0:

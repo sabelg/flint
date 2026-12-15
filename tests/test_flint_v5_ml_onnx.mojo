@@ -3104,6 +3104,393 @@ def test_v16e_onnx_trellis_eqs_nav_rl() raises:
     print("  v16-E #082/#084/#086/#087/#088: SIMD8/JobPool Quantized ONNX, Device-Resident TRELLIS, Unified EQS Parity, Sub-Polygon Nav Carving & Safe Parallel Minibatch PPO: ok")
 
 
+def test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo() raises:
+    """Verifies v17-E Cutover:
+      1. `#082`: Shared-memory 16x16 tiled GPU `MatMulNBits` (INT4) & `QLinearMatMul` (INT8/UINT8)
+         with persistent VRAM weight-slot caching and `dslot`-resident chained dispatch on live GPU!
+      2. `#086`: Zero-alloc `for_each` AI `BehaviorTree` + `Perception` systems (`AiPlugin` + `TacticalAiPlugin`).
+      3. `#087`: Automatic dirty-tile obstacle tracking (`spawn` / `move` / `de-spawn`) on `StreamingNavTileCache`.
+      4. `#088`: Parallel batched `[mb_len, dim]` Actor/Critic PPO minibatch updates with bit-for-bit
+         deterministic `JobPool` gradient reduction across Discrete, Continuous, and Hybrid ActionSpecs!
+    """
+    from flint.ai.behavior_tree import (
+        BehaviorTree,
+        BehaviorTreeComponent,
+        TacticalAiResource,
+    )
+    from flint.ai.perception_plugin import (
+        PerceiverComponent,
+        PerceptionPlugin,
+        PerceptionResource,
+        StimulusComponent,
+    )
+    from flint.ai.tactical_plugin import TacticalAiPlugin
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.ml.flintgym import ActionSpec, VecPolicyTrainer
+    from flint.ml.tensor import DT_U8
+    from flint.nav.navmesh import NavMesh, NavObstacle
+    from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
+    from flint.physics.world import PhysicsWorld
+    from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, Parent, TransformPlugin
+
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1a. `#082` Chained 2-layer INT4 `MatMulNBits -> Relu -> MatMulNBits` (M=18, K=32, N=32 -> [18, 20])
+    # Exercises both full and partial 16x16 shared-memory tiles, cached VRAM weight slots, and dslot residency!
+    var nb_m = 18
+    var nb_k1 = 32
+    var nb_n1 = 32
+    var nb_n2 = 20
+    var g_nb = List[UInt8]()
+
+    var t_b1 = List[UInt8]()
+    _pb_varint(t_b1, (1 << 3) | 0); _pb_varint(t_b1, nb_n1)
+    _pb_varint(t_b1, (1 << 3) | 0); _pb_varint(t_b1, 1)
+    _pb_varint(t_b1, (1 << 3) | 0); _pb_varint(t_b1, 16)
+    _pb_varint(t_b1, (2 << 3) | 0); _pb_varint(t_b1, DT_U8)
+    _pb_str(t_b1, 8, "B1")
+    var b1_raw = List[UInt8](capacity=nb_n1 * 16)
+    for ni in range(nb_n1):
+        for bi in range(16):
+            var lo_n = (ni * 3 + bi * 2) % 16
+            var hi_n = (ni * 3 + bi * 2 + 1) % 16
+            b1_raw.append(UInt8(lo_n | (hi_n << 4)))
+    _pb_bytes(t_b1, 9, b1_raw)
+
+    var t_s1 = List[UInt8]()
+    _pb_varint(t_s1, (1 << 3) | 0); _pb_varint(t_s1, nb_n1)
+    _pb_varint(t_s1, (2 << 3) | 0); _pb_varint(t_s1, DT_F32)
+    _pb_str(t_s1, 8, "S1")
+    var s1_raw = List[UInt8](capacity=nb_n1 * 4)
+    var s1_bits = bitcast[DType.uint32](Float32(0.125))
+    for _ in range(nb_n1):
+        s1_raw.append(UInt8(s1_bits & UInt32(0xFF)))
+        s1_raw.append(UInt8((s1_bits >> UInt32(8)) & UInt32(0xFF)))
+        s1_raw.append(UInt8((s1_bits >> UInt32(16)) & UInt32(0xFF)))
+        s1_raw.append(UInt8((s1_bits >> UInt32(24)) & UInt32(0xFF)))
+    _pb_bytes(t_s1, 9, s1_raw)
+
+    var t_b2 = List[UInt8]()
+    _pb_varint(t_b2, (1 << 3) | 0); _pb_varint(t_b2, nb_n2)
+    _pb_varint(t_b2, (1 << 3) | 0); _pb_varint(t_b2, 1)
+    _pb_varint(t_b2, (1 << 3) | 0); _pb_varint(t_b2, 16)
+    _pb_varint(t_b2, (2 << 3) | 0); _pb_varint(t_b2, DT_U8)
+    _pb_str(t_b2, 8, "B2")
+    var b2_raw = List[UInt8](capacity=nb_n2 * 16)
+    for ni in range(nb_n2):
+        for bi in range(16):
+            var lo_n = (ni * 5 + bi * 2 + 1) % 16
+            var hi_n = (ni * 5 + bi * 2 + 2) % 16
+            b2_raw.append(UInt8(lo_n | (hi_n << 4)))
+    _pb_bytes(t_b2, 9, b2_raw)
+
+    var t_s2 = List[UInt8]()
+    _pb_varint(t_s2, (1 << 3) | 0); _pb_varint(t_s2, nb_n2)
+    _pb_varint(t_s2, (2 << 3) | 0); _pb_varint(t_s2, DT_F32)
+    _pb_str(t_s2, 8, "S2")
+    var s2_raw = List[UInt8](capacity=nb_n2 * 4)
+    var s2_bits = bitcast[DType.uint32](Float32(0.0625))
+    for _ in range(nb_n2):
+        s2_raw.append(UInt8(s2_bits & UInt32(0xFF)))
+        s2_raw.append(UInt8((s2_bits >> UInt32(8)) & UInt32(0xFF)))
+        s2_raw.append(UInt8((s2_bits >> UInt32(16)) & UInt32(0xFF)))
+        s2_raw.append(UInt8((s2_bits >> UInt32(24)) & UInt32(0xFF)))
+    _pb_bytes(t_s2, 9, s2_raw)
+
+    var nb_a1 = List[List[UInt8]]()
+    nb_a1.append(_pb_attr_int("K", nb_k1)); nb_a1.append(_pb_attr_int("N", nb_n1))
+    nb_a1.append(_pb_attr_int("bits", 4)); nb_a1.append(_pb_attr_int("block_size", 32))
+    var nb_a2 = List[List[UInt8]]()
+    nb_a2.append(_pb_attr_int("K", nb_n1)); nb_a2.append(_pb_attr_int("N", nb_n2))
+    nb_a2.append(_pb_attr_int("bits", 4)); nb_a2.append(_pb_attr_int("block_size", 32))
+    _pb_bytes(g_nb, 1, _make_node_pb("MatMulNBits", [String("X"), String("B1"), String("S1")], [String("H1")], nb_a1))
+    _pb_bytes(g_nb, 1, _make_node_pb("Relu", [String("H1")], [String("H1R")], List[List[UInt8]]()))
+    _pb_bytes(g_nb, 1, _make_node_pb("MatMulNBits", [String("H1R"), String("B2"), String("S2")], [String("Y")], nb_a2))
+    _pb_bytes(g_nb, 5, t_b1); _pb_bytes(g_nb, 5, t_s1)
+    _pb_bytes(g_nb, 5, t_b2); _pb_bytes(g_nb, 5, t_s2)
+    var ix = List[UInt8](); _pb_str(ix, 1, "X")
+    var oy = List[UInt8](); _pb_str(oy, 1, "Y")
+    _pb_bytes(g_nb, 11, ix); _pb_bytes(g_nb, 12, oy)
+
+    var x1_vals = List[Float32](capacity=nb_m * nb_k1)
+    var x2_vals = List[Float32](capacity=nb_m * nb_k1)
+    for i in range(nb_m * nb_k1):
+        x1_vals.append(Float32((i % 7) - 3) * Float32(0.25))
+        x2_vals.append(Float32(((i + 2) % 9) - 4) * Float32(0.2))
+
+    var nb_path = "/tmp/flint_v17e_nbits_chain_" + String(pid) + ".onnx"
+    var m_nb_cpu = _load_temp_onnx(nb_path, g_nb)
+    m_nb_cpu.set_input("X", Tensor.floats([nb_m, nb_k1], x1_vals.copy()))
+    m_nb_cpu.run()
+    var y_nb_cpu1 = m_nb_cpu.output("Y")
+
+    var m_nb_gpu = _load_temp_onnx(nb_path, g_nb)
+    if m_nb_gpu.use_gpu():
+        m_nb_gpu.set_input("X", Tensor.floats([nb_m, nb_k1], x1_vals.copy()))
+        m_nb_gpu.run()
+        var y_nb_gpu1 = m_nb_gpu.output("Y")
+        assert_equal(y_nb_gpu1.shape, [nb_m, nb_n2])
+        for i in range(y_nb_cpu1.numel()):
+            assert_true(abs(y_nb_gpu1.fget(i) - y_nb_cpu1.fget(i)) < Float32(1.0e-3))
+        var uploads_after_run1 = m_nb_gpu.q_weight_uploads
+        var dl_after_run1 = m_nb_gpu.gpu.value().downloads
+        assert_true(m_nb_gpu.q_gpu_dispatches == 2)
+        assert_true(uploads_after_run1 >= 4)
+        # Only 1 download (final output Y): H1 & H1R stayed dslot-resident in VRAM!
+        assert_equal(dl_after_run1, 1)
+
+        # Second inference with different input: ZERO weight re-uploads (cached in VRAM slots)!
+        m_nb_cpu.set_input("X", Tensor.floats([nb_m, nb_k1], x2_vals.copy()))
+        m_nb_cpu.run()
+        var y_nb_cpu2 = m_nb_cpu.output("Y")
+        m_nb_gpu.set_input("X", Tensor.floats([nb_m, nb_k1], x2_vals.copy()))
+        m_nb_gpu.run()
+        var y_nb_gpu2 = m_nb_gpu.output("Y")
+        assert_equal(m_nb_gpu.q_weight_uploads, uploads_after_run1)
+        assert_equal(m_nb_gpu.q_gpu_dispatches, 4)
+        assert_equal(m_nb_gpu.gpu.value().downloads, 2)
+        for i in range(y_nb_cpu2.numel()):
+            assert_true(abs(y_nb_gpu2.fget(i) - y_nb_cpu2.fget(i)) < Float32(1.0e-3))
+
+    # 1b. `#082` Chained 2-layer UINT8 `QLinearMatMul -> QLinearMatMul` (M=18, K=20, N=20 -> [18, 18])
+    var qm = 18
+    var qk = 20
+    var qn = 20
+    var qn2 = 18
+    var g_ql = List[UInt8]()
+
+    var t_qb1 = List[UInt8]()
+    _pb_varint(t_qb1, (1 << 3) | 0); _pb_varint(t_qb1, qk)
+    _pb_varint(t_qb1, (1 << 3) | 0); _pb_varint(t_qb1, qn)
+    _pb_varint(t_qb1, (2 << 3) | 0); _pb_varint(t_qb1, DT_U8)
+    _pb_str(t_qb1, 8, "QB1")
+    var qb1_raw = List[UInt8](capacity=qk * qn)
+    for i in range(qk * qn):
+        qb1_raw.append(UInt8(1 + (i % 7)))
+    _pb_bytes(t_qb1, 9, qb1_raw)
+
+    var t_qb2 = List[UInt8]()
+    _pb_varint(t_qb2, (1 << 3) | 0); _pb_varint(t_qb2, qn)
+    _pb_varint(t_qb2, (1 << 3) | 0); _pb_varint(t_qb2, qn2)
+    _pb_varint(t_qb2, (2 << 3) | 0); _pb_varint(t_qb2, DT_U8)
+    _pb_str(t_qb2, 8, "QB2")
+    var qb2_raw = List[UInt8](capacity=qn * qn2)
+    for i in range(qn * qn2):
+        qb2_raw.append(UInt8(2 + ((i * 3) % 6)))
+    _pb_bytes(t_qb2, 9, qb2_raw)
+
+    def _scalar_f32_pb(name: String, val: Float32) -> List[UInt8]:
+        var t = List[UInt8]()
+        _pb_varint(t, (1 << 3) | 0); _pb_varint(t, 1)
+        _pb_varint(t, (2 << 3) | 0); _pb_varint(t, DT_F32)
+        _pb_str(t, 8, name)
+        var b = bitcast[DType.uint32](val)
+        var raw = List[UInt8](capacity=4)
+        raw.append(UInt8(b & UInt32(0xFF)))
+        raw.append(UInt8((b >> UInt32(8)) & UInt32(0xFF)))
+        raw.append(UInt8((b >> UInt32(16)) & UInt32(0xFF)))
+        raw.append(UInt8((b >> UInt32(24)) & UInt32(0xFF)))
+        _pb_bytes(t, 9, raw)
+        return t^
+
+    def _scalar_u8_pb(name: String, val: UInt8) -> List[UInt8]:
+        var t = List[UInt8]()
+        _pb_varint(t, (1 << 3) | 0); _pb_varint(t, 1)
+        _pb_varint(t, (2 << 3) | 0); _pb_varint(t, DT_U8)
+        _pb_str(t, 8, name)
+        var raw = List[UInt8](capacity=1); raw.append(val)
+        _pb_bytes(t, 9, raw)
+        return t^
+
+    _pb_bytes(g_ql, 1, _make_node_pb(
+        "QLinearMatMul",
+        [String("QA"), String("QAS"), String("QAZ"), String("QB1"), String("QBS1"), String("QBZ1"), String("QMS"), String("QMZ")],
+        [String("QM")],
+        List[List[UInt8]](),
+    ))
+    _pb_bytes(g_ql, 1, _make_node_pb(
+        "QLinearMatMul",
+        [String("QM"), String("QMS"), String("QMZ"), String("QB2"), String("QBS2"), String("QBZ2"), String("QYS"), String("QYZ")],
+        [String("QY")],
+        List[List[UInt8]](),
+    ))
+    _pb_bytes(g_ql, 5, t_qb1); _pb_bytes(g_ql, 5, t_qb2)
+    _pb_bytes(g_ql, 5, _scalar_f32_pb("QAS", Float32(0.5)))
+    _pb_bytes(g_ql, 5, _scalar_u8_pb("QAZ", UInt8(3)))
+    _pb_bytes(g_ql, 5, _scalar_f32_pb("QBS1", Float32(0.5)))
+    _pb_bytes(g_ql, 5, _scalar_u8_pb("QBZ1", UInt8(3)))
+    _pb_bytes(g_ql, 5, _scalar_f32_pb("QMS", Float32(2.0)))
+    _pb_bytes(g_ql, 5, _scalar_u8_pb("QMZ", UInt8(16)))
+    _pb_bytes(g_ql, 5, _scalar_f32_pb("QBS2", Float32(0.5)))
+    _pb_bytes(g_ql, 5, _scalar_u8_pb("QBZ2", UInt8(4)))
+    _pb_bytes(g_ql, 5, _scalar_f32_pb("QYS", Float32(4.0)))
+    _pb_bytes(g_ql, 5, _scalar_u8_pb("QYZ", UInt8(20)))
+    var iqa = List[UInt8](); _pb_str(iqa, 1, "QA")
+    var oqy = List[UInt8](); _pb_str(oqy, 1, "QY")
+    _pb_bytes(g_ql, 11, iqa); _pb_bytes(g_ql, 12, oqy)
+
+    var qa_raw = List[UInt8](capacity=qm * qk)
+    for i in range(qm * qk):
+        qa_raw.append(UInt8(1 + (i % 8)))
+    var ql_path = "/tmp/flint_v17e_ql_chain_" + String(pid) + ".onnx"
+    var m_ql_cpu = _load_temp_onnx(ql_path, g_ql)
+    m_ql_cpu.set_input("QA", Tensor.uint8([qm, qk], qa_raw.copy()))
+    m_ql_cpu.run()
+    var y_ql_cpu = m_ql_cpu.output("QY")
+
+    var m_ql_gpu = _load_temp_onnx(ql_path, g_ql)
+    if m_ql_gpu.use_gpu():
+        m_ql_gpu.set_input("QA", Tensor.uint8([qm, qk], qa_raw.copy()))
+        m_ql_gpu.run()
+        var y_ql_gpu = m_ql_gpu.output("QY")
+        assert_equal(y_ql_gpu.shape, [qm, qn2])
+        assert_equal(m_ql_gpu.q_gpu_dispatches, 2)
+        assert_equal(m_ql_gpu.q_weight_uploads, 2)  # QB1 & QB2 cached in VRAM
+        assert_equal(m_ql_gpu.gpu.value().downloads, 1)  # QM stayed dslot-resident!
+        for i in range(qm * qn2):
+            assert_true(abs(Int(y_ql_gpu.raw[i]) - Int(y_ql_cpu.raw[i])) <= 1)
+        # Re-run: zero weight re-uploads!
+        m_ql_gpu.set_input("QA", Tensor.uint8([qm, qk], qa_raw.copy()))
+        m_ql_gpu.run()
+        assert_equal(m_ql_gpu.q_weight_uploads, 2)
+        assert_equal(m_ql_gpu.q_gpu_dispatches, 4)
+
+    # 2. `#086`: Zero-alloc `for_each` AI BehaviorTree & Perception systems
+    var ai_app = EngineApp(AppConfig(worker_threads=0))
+    ai_app.add_plugin(TransformPlugin())
+    ai_app.add_plugin(PerceptionPlugin())
+    ai_app.add_plugin(TacticalAiPlugin())
+    # Spawn 3 distinct BT archetypes: (BT+LT root), (BT+LT+Parent child), (BT without LT)
+    var bt_simple = BehaviorTree()
+    _ = bt_simple.add_action(1)
+    var e_root = ai_app.world.spawn()
+    _ = ai_app.world.insert(e_root, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = ai_app.world.insert(e_root, GlobalTransform())
+    _ = ai_app.world.insert(e_root, PerceiverComponent(team=1, fov_deg=140.0, sight_range=30.0))
+    _ = ai_app.world.insert(e_root, BehaviorTreeComponent(bt_simple.copy()))
+
+    var e_child = ai_app.world.spawn()
+    _ = ai_app.world.insert(e_child, LocalTransform(Vec3(1.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = ai_app.world.insert(e_child, Parent(e_root))
+    _ = ai_app.world.insert(e_child, BehaviorTreeComponent(bt_simple.copy()))
+
+    var e_nolt = ai_app.world.spawn()
+    _ = ai_app.world.insert(e_nolt, BehaviorTreeComponent(bt_simple.copy()))
+
+    var e_stim = ai_app.world.spawn()
+    _ = ai_app.world.insert(e_stim, LocalTransform(Vec3(0.0, 0.0, 6.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = ai_app.world.insert(e_stim, GlobalTransform())
+    _ = ai_app.world.insert(e_stim, StimulusComponent(team=2, height=1.0))
+
+    for _ in range(3):
+        ai_app.step_one_frame(Float32(1.0 / 60.0))
+    var tac_res = ai_app.resources.get_ptr[TacticalAiResource]().value()
+    assert_equal(tac_res[unsafe_offset=0].agent_ticks, 9)  # 3 agents x 3 frames
+    var perc_res = ai_app.resources.get_ptr[PerceptionResource]().value()
+    var mems = perc_res[unsafe_offset=0].memories_of(e_root.to_bits())
+    assert_true(len(mems) >= 1, "Zero-alloc for_each perception must detect stimulus in FOV")
+    assert_true(len(ai_app.world.query_cache.entries) >= 3)
+
+    # 3. `#087`: Automatic dirty-tile obstacle tracking (spawn / move / de-spawn) on StreamingNavTileCache
+    var phys_nav = PhysicsWorld()
+    _ = phys_nav.add_box(Vec3(8.0, -0.5, 4.0), Vec3(10.0, 0.5, 6.0), Float32(0.0))
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(8.0)
+    scfg.tile_pad_m = Float32(0.5)
+    scfg.nav_cfg.cell_size = Float32(0.5)
+    var ncache = StreamingNavTileCache(scfg)
+    var nav_live = NavMesh(scfg.nav_cfg)
+    _ = ncache.ensure_tile(0, 0)
+    _ = ncache.ensure_tile(1, 0)
+    assert_equal(ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=2), 2)
+    assert_equal(ncache.dirty_tile_count(), 0)
+    # Spawn obstacle strictly inside tile (0,0) -> ONLY tile (0,0) becomes dirty!
+    var dyn_obs = NavObstacle.cylinder(701, Vec3(3.0, 0.0, 4.0), Float32(1.0), Float32(2.0))
+    _ = nav_live.add_obstacle(dyn_obs)
+    var mk_spawn = ncache.sync_obstacles_from_nav(nav_live)
+    assert_equal(mk_spawn, 1)
+    assert_equal(ncache.dirty_tile_count(), 1)
+    assert_equal(ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=2), 1)
+    assert_equal(ncache.dirty_tile_count(), 0)
+    # Move obstacle from tile (0,0) -> tile (1,0): BOTH old & new tiles automatically marked dirty!
+    var moved_obs = NavObstacle.cylinder(701, Vec3(12.0, 0.0, 4.0), Float32(1.0), Float32(2.0))
+    nav_live.update_obstacle(moved_obs)
+    _ = ncache.sync_obstacles_from_nav(nav_live)
+    assert_equal(ncache.dirty_tile_count(), 2)
+    assert_equal(ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=2), 2)
+    assert_equal(ncache.dirty_tile_count(), 0)
+    # De-spawn obstacle -> tile (1,0) automatically marked dirty & restored!
+    nav_live.remove_obstacle(701)
+    _ = ncache.sync_obstacles_from_nav(nav_live)
+    assert_equal(ncache.dirty_tile_count(), 1)
+    assert_equal(ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=2), 1)
+    assert_equal(ncache.dirty_tile_count(), 0)
+    assert_true(ncache.obstacle_dirty_events >= 3)
+
+    # 4. `#088`: Parallel batched `[mb_len, dim]` PPO updates + bit-for-bit deterministic JobPool reduction
+    var pool = JobPool()
+    _ = pool.start(4)
+    var paddr = Int(Pointer(to=pool))
+    var n_steps_b = 12
+    var n_envs_b = 4
+    var n_tot_b = n_steps_b * n_envs_b
+    var obs_b = List[Float32](capacity=n_tot_b * 8)
+    for i in range(n_tot_b * 8):
+        obs_b.append(Float32(((i * 7) % 13) - 6) * Float32(0.15))
+    var masks_b = List[List[Bool]](capacity=n_tot_b)
+    var d_acts_b = List[Int](capacity=n_tot_b)
+    var c_acts_b = List[Float32](capacity=n_tot_b * 3)
+    var old_lp_b = List[Float32](capacity=n_tot_b)
+    var rew_b = List[Float32](capacity=n_tot_b)
+    var val_b = List[Float32](capacity=n_tot_b)
+    var done_b = List[Bool](capacity=n_tot_b)
+    for i in range(n_tot_b):
+        masks_b.append([True, True, True, (i % 2) == 0])
+        d_acts_b.append(i % 3)
+        old_lp_b.append(Float32(-1.1 - Float32(i % 5) * Float32(0.08)))
+        rew_b.append(Float32(0.2 + Float32(i % 4) * Float32(0.25)))
+        val_b.append(Float32(0.1 + Float32(i % 3) * Float32(0.15)))
+        done_b.append((i % 11) == 10)
+        for d in range(3):
+            c_acts_b.append(Float32(((i + d) % 7) - 3) * Float32(0.2))
+
+    # Discrete: sequential vs 4-thread JobPool MUST be bit-for-bit identical!
+    var td_seq = VecPolicyTrainer(obs_dim=8, act_dim=4, hid_dim=16, seed=UInt32(4242), minibatch_size=24)
+    var td_par = VecPolicyTrainer(obs_dim=8, act_dim=4, hid_dim=16, seed=UInt32(4242), minibatch_size=24)
+    var md_seq = td_seq._ppo_update_discrete(obs_b, masks_b, d_acts_b, old_lp_b, rew_b, val_b, done_b, n_steps_b, n_envs_b, 2, pool_address=0)
+    var md_par = td_par._ppo_update_discrete(obs_b, masks_b, d_acts_b, old_lp_b, rew_b, val_b, done_b, n_steps_b, n_envs_b, 2, pool_address=paddr)
+    assert_equal(md_seq.policy_loss, md_par.policy_loss)
+    assert_equal(md_seq.value_loss, md_par.value_loss)
+    assert_equal(md_seq.approx_kl, md_par.approx_kl)
+    for i in range(len(td_seq.trainer.actor.w0)):
+        assert_equal(td_seq.trainer.actor.w0[i], td_par.trainer.actor.w0[i])
+    for i in range(len(td_seq.trainer.critic.w2)):
+        assert_equal(td_seq.trainer.critic.w2[i], td_par.trainer.critic.w2[i])
+
+    # Continuous: sequential vs 4-thread JobPool MUST be bit-for-bit identical!
+    var tc_seq = VecPolicyTrainer(obs_dim=8, act_dim=3, hid_dim=16, seed=UInt32(5151), action_spec=ActionSpec.continuous(3), minibatch_size=24)
+    var tc_par = VecPolicyTrainer(obs_dim=8, act_dim=3, hid_dim=16, seed=UInt32(5151), action_spec=ActionSpec.continuous(3), minibatch_size=24)
+    var mc_seq = tc_seq._ppo_update_continuous(obs_b, c_acts_b, old_lp_b, rew_b, val_b, done_b, 3, n_steps_b, n_envs_b, 2, pool_address=0)
+    var mc_par = tc_par._ppo_update_continuous(obs_b, c_acts_b, old_lp_b, rew_b, val_b, done_b, 3, n_steps_b, n_envs_b, 2, pool_address=paddr)
+    assert_equal(mc_seq.policy_loss, mc_par.policy_loss)
+    assert_equal(mc_seq.value_loss, mc_par.value_loss)
+    for i in range(len(tc_seq.trainer.actor.w1)):
+        assert_equal(tc_seq.trainer.actor.w1[i], tc_par.trainer.actor.w1[i])
+
+    # Hybrid: sequential vs 4-thread JobPool MUST be bit-for-bit identical!
+    var th_seq = VecPolicyTrainer(obs_dim=8, act_dim=7, hid_dim=16, seed=UInt32(6262), action_spec=ActionSpec.hybrid(4, 3), minibatch_size=24)
+    var th_par = VecPolicyTrainer(obs_dim=8, act_dim=7, hid_dim=16, seed=UInt32(6262), action_spec=ActionSpec.hybrid(4, 3), minibatch_size=24)
+    var mh_seq = th_seq._ppo_update_hybrid(obs_b, masks_b, d_acts_b, c_acts_b, old_lp_b, rew_b, val_b, done_b, 4, 3, n_steps_b, n_envs_b, 2, pool_address=0)
+    var mh_par = th_par._ppo_update_hybrid(obs_b, masks_b, d_acts_b, c_acts_b, old_lp_b, rew_b, val_b, done_b, 4, 3, n_steps_b, n_envs_b, 2, pool_address=paddr)
+    assert_equal(mh_seq.policy_loss, mh_par.policy_loss)
+    assert_equal(mh_seq.value_loss, mh_par.value_loss)
+    for i in range(len(th_seq.trainer.actor.w2)):
+        assert_equal(th_seq.trainer.actor.w2[i], th_par.trainer.actor.w2[i])
+
+    pool.stop()
+    print("  v17-E #082/#086/#087/#088: Tiled INT4/INT8 GPU + dslot Residency, Zero-Alloc AI for_each, Dirty-Tile Nav Tracking & Bit-Identical Parallel Batched PPO: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -3126,4 +3513,5 @@ def main() raises:
     test_v14e_native_fp16_cusurfobject_and_wide_attn()
     test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav()
     test_v16e_onnx_trellis_eqs_nav_rl()
+    test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

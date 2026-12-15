@@ -121,6 +121,9 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
     var prev_pos: Vec3
     var has_prev_pos: Bool
     var silence_frames: Int
+    var wsola_compress_count: Int
+    var wsola_expand_count: Int
+    var wsola_last_delta_samples: Int
 
     def __init__(
         out self,
@@ -162,6 +165,9 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
         self.prev_pos = Vec3()
         self.has_prev_pos = False
         self.silence_frames = 0
+        self.wsola_compress_count = 0
+        self.wsola_expand_count = 0
+        self.wsola_last_delta_samples = 0
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +215,8 @@ struct VoipRuntimeResource(Resource, Movable):
     var auto_spawn_talkers: Bool
     var auto_spawned_talkers: Int
     var ring_reregistrations: Int
+    var wsola_compress_total: Int
+    var wsola_expand_total: Int
 
     def __init__(
         out self,
@@ -239,7 +247,7 @@ struct VoipRuntimeResource(Resource, Movable):
         self.far_ref_scratch = List[Int16](length=fs, fill=Int16(0))
         self.aec_out_scratch = List[Int16](length=fs, fill=Int16(0))
         self.capture_scratch = List[Int16](length=fs, fill=Int16(0))
-        self.push_scratch = List[Float32](capacity=fs)
+        self.push_scratch = List[Float32](capacity=fs + fs // 2)
         self.packets_tx = 0
         self.packets_rx = 0
         self.frames_suppressed_vad = 0
@@ -254,6 +262,8 @@ struct VoipRuntimeResource(Resource, Movable):
         self.auto_spawn_talkers = True
         self.auto_spawned_talkers = 0
         self.ring_reregistrations = 0
+        self.wsola_compress_total = 0
+        self.wsola_expand_total = 0
 
     def set_voice_aead_key(
         mut self,
@@ -583,7 +593,14 @@ struct VoipRuntimeResource(Resource, Movable):
                 if not has_real and tc.jitter.plc_streak >= 6:
                     tc.silence_frames += 1
                     break
+                var prev_wc = tc.jitter.wsola_compress_count
+                var prev_we = tc.jitter.wsola_expand_count
                 var pcm = tc.jitter.pop_frame(self.frame_samples)
+                tc.wsola_compress_count = tc.jitter.wsola_compress_count
+                tc.wsola_expand_count = tc.jitter.wsola_expand_count
+                tc.wsola_last_delta_samples = tc.jitter.wsola_last_delta_samples
+                self.wsola_compress_total += tc.jitter.wsola_compress_count - prev_wc
+                self.wsola_expand_total += tc.jitter.wsola_expand_count - prev_we
                 var rms = voice_frame_rms(pcm)
                 tc.voice_rms = rms
                 if rms > Float32(0.002):

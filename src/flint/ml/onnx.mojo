@@ -10,8 +10,11 @@ the operators listed in `op_code`. Unsupported operators fail at load time, not 
 
 from std.collections import Dict
 from std.math import floor, isfinite
+from std.memory import stack_allocation
 from std.time import perf_counter_ns
 from std.ffi import external_call
+from max.gpu import block_idx, thread_idx, barrier
+from max.gpu.memory import AddressSpace
 from flint.core.jobs import JobPool, default_worker_count, run_parallel_ctx
 from flint.devtools.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_confined_path
 from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_bytes
@@ -55,6 +58,19 @@ from flint.ml.ops import (
     U_ERF, U_EXP, U_TANH, U_SIGMOID, U_RECIP, U_FLOOR,
     B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_EQ, B_LT, B_GT, B_AND, B_POW, B_MIN, B_OR,
 )
+
+@always_inline
+def _raw_quant_int(t: Tensor, idx: Int) -> Int:
+    """Reads the raw unscaled quantized integer (`UInt8`/`Int8`) without double-applying `t.scale`/`t.zero_point`."""
+    if t.dtype == DT_U8 or t.dtype == DT_I8:
+        var raw_b = (
+            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=t.ext).unsafe_load(idx)
+            if t.ext != 0
+            else t.raw[idx]
+        )
+        return (Int(raw_b) - 256 if Int(raw_b) >= 128 else Int(raw_b)) if t.dtype == DT_I8 else Int(raw_b)
+    return t.int_at(idx)
+
 
 @always_inline
 def _read_compact_elem(addr: Int, dtype: Int, scale: Float32, zp: Int, idx: Int) -> Float32:
@@ -172,6 +188,146 @@ def _dequant_mat_worker(ctx_addr: Int, job_id: Int):
                     )
                 c_ptr.unsafe_offset(c_base + col).unsafe_store(acc)
                 col += 1
+
+
+comptime _QTILE: Int = 16
+
+
+def _matmul_nbits_i4_tiled_kernel(
+    a: FP,
+    bp: Pointer[UInt8, MutAnyOrigin],
+    scales: FP,
+    zp: Pointer[UInt8, MutAnyOrigin],
+    c: FP,
+    m: Int32,
+    kk: Int32,
+    n_out: Int32,
+    block_size: Int32,
+    n_blocks: Int32,
+    blob_bytes: Int32,
+    has_zp: Int32,
+    tiles_n: Int32,
+):
+    """Shared-memory 16x16 tiled GPU INT4 block-quantized MatMulNBits kernel (`#082`).
+    Cooperatively stages A[16,16] and dequantized B_i4[16,16] tiles in shared memory,
+    cutting global VRAM reads and nibble dequantization by 16x."""
+    var As = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.SHARED]()
+    var Bs = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.SHARED]()
+    var tid = Int(thread_idx.x)
+    var tx = tid & 15
+    var ty = tid >> 4
+    var bid = Int(block_idx.x)
+    var tn = Int(tiles_n)
+    var bm = (bid // tn) * _QTILE
+    var bn = (bid % tn) * _QTILE
+    var row = bm + ty
+    var col = bn + tx
+    var M = Int(m)
+    var K = Int(kk)
+    var N = Int(n_out)
+    var bs = Int(block_size)
+    var nb = Int(n_blocks)
+    var bb = Int(blob_bytes)
+    var acc = Float32(0.0)
+    var k0 = 0
+    while k0 < K:
+        var ak = k0 + tx
+        var av = Float32(0.0)
+        if row < M and ak < K:
+            av = a.unsafe_offset(row * K + ak).unsafe_load()
+        As.unsafe_offset(ty * _QTILE + tx).unsafe_store(av)
+
+        var bk = k0 + ty
+        var bv = Float32(0.0)
+        if col < N and bk < K:
+            var bi = bk // bs
+            var lk = bk - bi * bs
+            var sc_idx = col * nb + bi
+            var sc_v = scales.unsafe_offset(sc_idx).unsafe_load()
+            var zp_v = Float32(8.0)
+            if has_zp != 0:
+                var zb = Int(zp.unsafe_offset(sc_idx >> 1).unsafe_load())
+                zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
+            var bval = Int(bp.unsafe_offset(sc_idx * bb + (lk >> 1)).unsafe_load())
+            var qv = Float32((bval & 0xF) if (lk & 1) == 0 else ((bval >> 4) & 0xF))
+            bv = (qv - zp_v) * sc_v
+        Bs.unsafe_offset(ty * _QTILE + tx).unsafe_store(bv)
+
+        barrier()
+        comptime for i in range(_QTILE):
+            acc += As.unsafe_offset(ty * _QTILE + i).unsafe_load() * Bs.unsafe_offset(i * _QTILE + tx).unsafe_load()
+        barrier()
+        k0 += _QTILE
+    if row < M and col < N:
+        c.unsafe_offset(row * N + col).unsafe_store(acc)
+
+
+def _matmul_qlinear_i8_tiled_kernel(
+    a: Pointer[UInt8, MutAnyOrigin],
+    b: Pointer[UInt8, MutAnyOrigin],
+    y: Pointer[UInt8, MutAnyOrigin],
+    m: Int32,
+    kk: Int32,
+    n: Int32,
+    asc: Float32,
+    azp: Int32,
+    bsc: Float32,
+    bzp: Int32,
+    inv_ysc: Float32,
+    yzp: Int32,
+    a_signed: Int32,
+    b_signed: Int32,
+    y_signed: Int32,
+    tiles_n: Int32,
+):
+    """Shared-memory 16x16 tiled GPU INT8/UINT8 QLinearMatMul kernel (`#082`).
+    Cooperatively stages zero-point-shifted Int32 A[16,16] and B[16,16] tiles in shared memory."""
+    var As = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.SHARED]()
+    var Bs = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.SHARED]()
+    var tid = Int(thread_idx.x)
+    var tx = tid & 15
+    var ty = tid >> 4
+    var bid = Int(block_idx.x)
+    var tn = Int(tiles_n)
+    var bm = (bid // tn) * _QTILE
+    var bn = (bid % tn) * _QTILE
+    var row = bm + ty
+    var col = bn + tx
+    var M = Int(m)
+    var K = Int(kk)
+    var N = Int(n)
+    var acc_i = Int32(0)
+    var k0 = 0
+    while k0 < K:
+        var ak = k0 + tx
+        var av_s = Int32(0)
+        if row < M and ak < K:
+            var av_u = Int32(Int(a.unsafe_offset(row * K + ak).unsafe_load()))
+            var av = (av_u - Int32(256)) if (a_signed != 0 and av_u >= Int32(128)) else av_u
+            av_s = av - azp
+        As.unsafe_offset(ty * _QTILE + tx).unsafe_store(av_s)
+
+        var bk = k0 + ty
+        var bv_s = Int32(0)
+        if col < N and bk < K:
+            var bv_u = Int32(Int(b.unsafe_offset(bk * N + col).unsafe_load()))
+            var bv = (bv_u - Int32(256)) if (b_signed != 0 and bv_u >= Int32(128)) else bv_u
+            bv_s = bv - bzp
+        Bs.unsafe_offset(ty * _QTILE + tx).unsafe_store(bv_s)
+
+        barrier()
+        comptime for i in range(_QTILE):
+            acc_i += As.unsafe_offset(ty * _QTILE + i).unsafe_load() * Bs.unsafe_offset(i * _QTILE + tx).unsafe_load()
+        barrier()
+        k0 += _QTILE
+    if row < M and col < N:
+        var qf = Float32(acc_i) * (asc * bsc * inv_ysc) + Float32(yzp)
+        var qi = Int32(qf + Float32(0.5)) if qf >= Float32(0.0) else Int32(qf - Float32(0.5))
+        if y_signed != 0:
+            qi = max(Int32(-128), min(Int32(127), qi))
+        else:
+            qi = max(Int32(0), min(Int32(255), qi))
+        y.unsafe_offset(row * N + col).unsafe_store(UInt8(Int(qi) & 0xFF))
 
 
 @fieldwise_init
@@ -860,6 +1016,10 @@ struct OnnxModel(Movable):
     var pend_host: List[Bool]
     var split_outs: List[Tensor]
     var ext: ExternalData        # mapped `.onnx.data` side files (graphs saved with external data)
+    # Cached VRAM byte-slots for static quantized INT4/INT8 weights (`#082`)
+    var q_weight_slots: Dict[Int, Int]
+    var q_weight_uploads: Int
+    var q_gpu_dispatches: Int
 
     def __init__(out self):
         self.path = String()
@@ -894,6 +1054,9 @@ struct OnnxModel(Movable):
         self.pend_host = List[Bool]()
         self.split_outs = List[Tensor]()
         self.ext = ExternalData(String())
+        self.q_weight_slots = Dict[Int, Int]()
+        self.q_weight_uploads = 0
+        self.q_gpu_dispatches = 0
 
     def __deinit__(deinit self):
         if self.map_addr != 0:
@@ -1323,14 +1486,18 @@ struct OnnxModel(Movable):
             self.host_ok[v] = True
 
     def _ensure_host(mut self, v: Int) raises:
-        """Fills the host copy of a device-resident byte-pooled value (F32 / F16 / BF16) once."""
+        """Fills the host copy of a device-resident byte-pooled value (F32 / F16 / BF16 / I8 / U8) once."""
         if not self._on_gpu(v) or self.host_ok[v]:
             return
         var n = self.values[v].numel()
         var dt = self.dslot_dtype[v] if v < len(self.dslot_dtype) else DT_F32
         var bpe = dtype_byte_size(dt)
         self.values[v].ext = 0
-        if dt == DT_F16 or dt == DT_BF16:
+        if dt == DT_I8 or dt == DT_U8:
+            self.values[v].dtype = dt
+            self.values[v].raw = List[UInt8](length=n, fill=0)
+            self.gpu.value().download_bytes(self.dslot[v], Int(self.values[v].raw.unsafe_ptr()), n)
+        elif dt == DT_F16 or dt == DT_BF16:
             self.values[v].dtype = dt
             self.values[v].raw = List[UInt8](length=n * bpe, fill=0)
             self.gpu.value().download_bytes(self.dslot[v], Int(self.values[v].raw.unsafe_ptr()), n * bpe)
@@ -1343,6 +1510,319 @@ struct OnnxModel(Movable):
             self.values[v].f = List[Float32](length=n, fill=0.0)
             self.gpu.value().download_bytes(self.dslot[v], Int(self.values[v].f.unsafe_ptr()), n * 4)
         self.host_ok[v] = True
+
+    def _q_cached_weight_slot(mut self, key: Int, host_addr: Int, n_bytes: Int) raises -> Int:
+        """Returns a persistent VRAM byte-slot for a static quantized weight/scale/zp tensor,
+        uploading once and reusing across all inferences (`#082`)."""
+        var found = self.q_weight_slots.get(key)
+        if found:
+            return found.value()
+        var slot = self.gpu.value().alloc_bytes(max(1, n_bytes))
+        if host_addr != 0 and n_bytes > 0:
+            self.gpu.value().upload_bytes(slot, host_addr, n_bytes)
+        self.q_weight_slots[key] = slot
+        self.q_weight_uploads += 1
+        return slot
+
+    def _gpu_quantized_matmul(mut self, k: Int) raises -> Tensor:
+        """Shared-memory tiled GPU dispatch + VRAM weight caching + `dslot`-resident execution
+        for `MatMulNBits` (INT4) and `QLinearMatMul` (INT8/UINT8), eliminating host roundtrips (`#082`)."""
+        var op = self.nodes[k].op
+        if op == OP_MATMUL_NBITS:
+            var vi_a = self._req_in(k, 0)
+            var vi_b = self._req_in(k, 1)
+            var vi_s = self._req_in(k, 2)
+            var zpi = self._in(k, 3)
+            var bits = self.nodes[k].attr_i("bits", 4)
+            if bits != 4:
+                return Tensor()
+            var a_dt = self._slot_dtype(vi_a) if self._on_gpu(vi_a) else self.values[vi_a].dtype
+            var s_dt = self._slot_dtype(vi_s) if self._on_gpu(vi_s) else self.values[vi_s].dtype
+            if a_dt != DT_F32 or s_dt != DT_F32:
+                return Tensor()
+            var block_size = max(1, self.nodes[k].attr_i("block_size", 32))
+            var a_rank = self.values[vi_a].rank()
+            var b_rank = self.values[vi_b].rank()
+            var kk = self.nodes[k].attr_i("K", self.values[vi_a].shape[a_rank - 1] if a_rank >= 1 else 0)
+            var n_out = self.nodes[k].attr_i("N", self.values[vi_b].shape[0] if b_rank >= 1 else 0)
+            var m = self.values[vi_a].numel() // max(1, kk)
+            if m <= 0 or kk <= 0 or n_out <= 0 or m * n_out < 32:
+                return Tensor()
+            var n_blocks = (kk + block_size - 1) // block_size
+            var blob_bytes = (block_size * bits + 7) // 8
+            var bp_addr = self.values[vi_b].ext if self.values[vi_b].ext != 0 else (
+                Int(self.values[vi_b].raw.unsafe_ptr()) if len(self.values[vi_b].raw) > 0 else 0
+            )
+            var bp_len = self.values[vi_b].numel() if self.values[vi_b].ext != 0 else len(self.values[vi_b].raw)
+            if bp_addr == 0 and not self._on_gpu(vi_b):
+                return Tensor()
+            var bsc_len = self.values[vi_s].numel()
+            var bsc_addr = self.values[vi_s].fptr() if not self._on_gpu(vi_s) else 0
+            var zp_addr = 0
+            var zp_len = 0
+            var has_zp = Int32(0)
+            if zpi >= 0:
+                zp_addr = self.values[zpi].ext if self.values[zpi].ext != 0 else (
+                    Int(self.values[zpi].raw.unsafe_ptr()) if len(self.values[zpi].raw) > 0 else 0
+                )
+                zp_len = self.values[zpi].numel() if self.values[zpi].ext != 0 else len(self.values[zpi].raw)
+                if (zp_addr != 0 and zp_len > 0) or self._on_gpu(zpi):
+                    has_zp = Int32(1)
+
+            var sa: Int
+            var sa_tmp = False
+            if self._on_gpu(vi_a):
+                sa = self.dslot[vi_a]
+            elif self.static_value[vi_a]:
+                sa = self._q_cached_weight_slot((10 << 40) + vi_a, self.values[vi_a].fptr(), m * kk * 4)
+            elif self.resident:
+                sa = self._dev_slot(vi_a)
+            else:
+                sa = self.gpu.value().alloc_bytes(m * kk * 4)
+                self.gpu.value().upload_bytes(sa, self.values[vi_a].fptr(), m * kk * 4)
+                sa_tmp = True
+
+            var sb: Int
+            var sb_tmp = False
+            if self.static_value[vi_b]:
+                sb = self._q_cached_weight_slot((11 << 40) + vi_b, bp_addr, bp_len)
+            elif self._on_gpu(vi_b):
+                sb = self.dslot[vi_b]
+            else:
+                sb = self.gpu.value().alloc_bytes(bp_len)
+                self.gpu.value().upload_bytes(sb, bp_addr, bp_len)
+                sb_tmp = True
+
+            var ss: Int
+            var ss_tmp = False
+            if self.static_value[vi_s]:
+                ss = self._q_cached_weight_slot((12 << 40) + vi_s, bsc_addr, bsc_len * 4)
+            elif self._on_gpu(vi_s):
+                ss = self.dslot[vi_s]
+            else:
+                ss = self.gpu.value().alloc_bytes(max(1, bsc_len) * 4)
+                self.gpu.value().upload_bytes(ss, bsc_addr, bsc_len * 4)
+                ss_tmp = True
+
+            var sz: Int
+            var sz_tmp = False
+            if has_zp != 0:
+                if self.static_value[zpi]:
+                    sz = self._q_cached_weight_slot((13 << 40) + zpi, zp_addr, zp_len)
+                elif self._on_gpu(zpi):
+                    sz = self.dslot[zpi]
+                else:
+                    sz = self.gpu.value().alloc_bytes(max(1, zp_len))
+                    self.gpu.value().upload_bytes(sz, zp_addr, zp_len)
+                    sz_tmp = True
+            else:
+                sz = self._q_cached_weight_slot(15 << 40, 0, 1)
+
+            var tiles_m = (m + _QTILE - 1) // _QTILE
+            var tiles_n = (n_out + _QTILE - 1) // _QTILE
+            if self.resident:
+                var t = self._dev_out([m, n_out], DT_F32)
+                var sc = self._pend_slot()
+                self.gpu.value().ctx.enqueue_function[_matmul_nbits_i4_tiled_kernel](
+                    self.gpu.value().ptr_as_fp_bytes(sa),
+                    self.gpu.value().ptr_bytes(sb),
+                    self.gpu.value().ptr_as_fp_bytes(ss),
+                    self.gpu.value().ptr_bytes(sz),
+                    self.gpu.value().ptr_as_fp_bytes(sc),
+                    Int32(m),
+                    Int32(kk),
+                    Int32(n_out),
+                    Int32(block_size),
+                    Int32(n_blocks),
+                    Int32(blob_bytes),
+                    has_zp,
+                    Int32(tiles_n),
+                    grid_dim=tiles_m * tiles_n,
+                    block_dim=_QTILE * _QTILE,
+                )
+                if sa_tmp or sb_tmp or ss_tmp or sz_tmp:
+                    self.gpu.value().sync()
+                    if sz_tmp: self.gpu.value().release_bytes(sz)
+                    if ss_tmp: self.gpu.value().release_bytes(ss)
+                    if sb_tmp: self.gpu.value().release_bytes(sb)
+                    if sa_tmp: self.gpu.value().release_bytes(sa)
+                self.gpu.value().products += 1
+                self.q_gpu_dispatches += 1
+                return t^
+
+            var dst = Tensor.zeros([m, n_out])
+            var sc = self.gpu.value().alloc_bytes(m * n_out * 4)
+            self.gpu.value().ctx.enqueue_function[_matmul_nbits_i4_tiled_kernel](
+                self.gpu.value().ptr_as_fp_bytes(sa),
+                self.gpu.value().ptr_bytes(sb),
+                self.gpu.value().ptr_as_fp_bytes(ss),
+                self.gpu.value().ptr_bytes(sz),
+                self.gpu.value().ptr_as_fp_bytes(sc),
+                Int32(m),
+                Int32(kk),
+                Int32(n_out),
+                Int32(block_size),
+                Int32(n_blocks),
+                Int32(blob_bytes),
+                has_zp,
+                Int32(tiles_n),
+                grid_dim=tiles_m * tiles_n,
+                block_dim=_QTILE * _QTILE,
+            )
+            self.gpu.value().download_bytes(sc, dst.fptr(), m * n_out * 4)
+            self.gpu.value().release_bytes(sc)
+            if sz_tmp: self.gpu.value().release_bytes(sz)
+            if ss_tmp: self.gpu.value().release_bytes(ss)
+            if sb_tmp: self.gpu.value().release_bytes(sb)
+            if sa_tmp: self.gpu.value().release_bytes(sa)
+            self.gpu.value().products += 1
+            self.q_gpu_dispatches += 1
+            return dst^
+
+        if op == OP_QLINEAR_MATMUL:
+            var vi_a = self._req_in(k, 0)
+            var vi_asc = self._req_in(k, 1)
+            var vi_azp = self._req_in(k, 2)
+            var vi_b = self._req_in(k, 3)
+            var vi_bsc = self._req_in(k, 4)
+            var vi_bzp = self._req_in(k, 5)
+            var vi_ysc = self._req_in(k, 6)
+            var vi_yzp = self._req_in(k, 7)
+            var a_dt = self._slot_dtype(vi_a) if self._on_gpu(vi_a) else self.values[vi_a].dtype
+            var b_dt = self._slot_dtype(vi_b) if self._on_gpu(vi_b) else self.values[vi_b].dtype
+            if (a_dt != DT_I8 and a_dt != DT_U8) or (b_dt != DT_I8 and b_dt != DT_U8):
+                return Tensor()
+            if self.values[vi_a].rank() < 2 or self.values[vi_b].rank() < 2:
+                return Tensor()
+            var m = self.values[vi_a].shape[0]
+            var kk = self.values[vi_a].shape[1]
+            var n = self.values[vi_b].shape[1]
+            if m <= 0 or kk <= 0 or n <= 0 or m * n < 32:
+                return Tensor()
+            # Ensure small scalar scale/zero-point inputs are host-readable
+            self._ensure_host(vi_asc)
+            self._ensure_host(vi_azp)
+            self._ensure_host(vi_bsc)
+            self._ensure_host(vi_bzp)
+            self._ensure_host(vi_ysc)
+            self._ensure_host(vi_yzp)
+            var asc = self.values[vi_asc].fget(0)
+            var azp = self.values[vi_azp].int_at(0)
+            var bsc = self.values[vi_bsc].fget(0)
+            var bzp = self.values[vi_bzp].int_at(0)
+            var ysc = self.values[vi_ysc].fget(0)
+            if ysc == Float32(0.0):
+                ysc = Float32(1.0)
+            var yzp = self.values[vi_yzp].int_at(0)
+            var is_signed = self.values[vi_yzp].dtype == DT_I8
+            var a_raw_addr = self.values[vi_a].ext if self.values[vi_a].ext != 0 else (
+                Int(self.values[vi_a].raw.unsafe_ptr()) if len(self.values[vi_a].raw) >= m * kk else 0
+            )
+            var b_raw_addr = self.values[vi_b].ext if self.values[vi_b].ext != 0 else (
+                Int(self.values[vi_b].raw.unsafe_ptr()) if len(self.values[vi_b].raw) >= kk * n else 0
+            )
+            if (a_raw_addr == 0 and not self._on_gpu(vi_a)) or (b_raw_addr == 0 and not self._on_gpu(vi_b)):
+                return Tensor()
+
+            var sa: Int
+            var sa_tmp = False
+            if self._on_gpu(vi_a):
+                sa = self.dslot[vi_a]
+            elif self.static_value[vi_a]:
+                sa = self._q_cached_weight_slot((14 << 40) + vi_a, a_raw_addr, m * kk)
+            elif self.resident:
+                sa = self.gpu.value().alloc_bytes(m * kk)
+                self.gpu.value().upload_bytes(sa, a_raw_addr, m * kk)
+                self._grow_slots()
+                self.dslot[vi_a] = sa
+                self.dslot_dtype[vi_a] = a_dt
+                self.host_ok[vi_a] = True
+            else:
+                sa = self.gpu.value().alloc_bytes(m * kk)
+                self.gpu.value().upload_bytes(sa, a_raw_addr, m * kk)
+                sa_tmp = True
+
+            var sb: Int
+            var sb_tmp = False
+            if self.static_value[vi_b]:
+                sb = self._q_cached_weight_slot((14 << 40) + vi_b, b_raw_addr, kk * n)
+            elif self._on_gpu(vi_b):
+                sb = self.dslot[vi_b]
+            else:
+                sb = self.gpu.value().alloc_bytes(kk * n)
+                self.gpu.value().upload_bytes(sb, b_raw_addr, kk * n)
+                sb_tmp = True
+
+            var inv_ysc = Float32(1.0) / ysc
+            var tiles_m = (m + _QTILE - 1) // _QTILE
+            var tiles_n = (n + _QTILE - 1) // _QTILE
+            var out_dt = DT_I8 if is_signed else DT_U8
+            if self.resident:
+                var t = self._dev_out([m, n], out_dt)
+                t.scale = ysc
+                t.zero_point = yzp
+                var sy = self._pend_slot()
+                self.gpu.value().ctx.enqueue_function[_matmul_qlinear_i8_tiled_kernel](
+                    self.gpu.value().ptr_bytes(sa),
+                    self.gpu.value().ptr_bytes(sb),
+                    self.gpu.value().ptr_bytes(sy),
+                    Int32(m),
+                    Int32(kk),
+                    Int32(n),
+                    asc,
+                    Int32(azp),
+                    bsc,
+                    Int32(bzp),
+                    inv_ysc,
+                    Int32(yzp),
+                    Int32(1 if a_dt == DT_I8 else 0),
+                    Int32(1 if b_dt == DT_I8 else 0),
+                    Int32(1 if is_signed else 0),
+                    Int32(tiles_n),
+                    grid_dim=tiles_m * tiles_n,
+                    block_dim=_QTILE * _QTILE,
+                )
+                if sa_tmp or sb_tmp:
+                    self.gpu.value().sync()
+                    if sb_tmp: self.gpu.value().release_bytes(sb)
+                    if sa_tmp: self.gpu.value().release_bytes(sa)
+                self.gpu.value().products += 1
+                self.q_gpu_dispatches += 1
+                return t^
+
+            var raw = List[UInt8](length=m * n, fill=0)
+            var sy = self.gpu.value().alloc_bytes(m * n)
+            self.gpu.value().ctx.enqueue_function[_matmul_qlinear_i8_tiled_kernel](
+                self.gpu.value().ptr_bytes(sa),
+                self.gpu.value().ptr_bytes(sb),
+                self.gpu.value().ptr_bytes(sy),
+                Int32(m),
+                Int32(kk),
+                Int32(n),
+                asc,
+                Int32(azp),
+                bsc,
+                Int32(bzp),
+                inv_ysc,
+                Int32(yzp),
+                Int32(1 if a_dt == DT_I8 else 0),
+                Int32(1 if b_dt == DT_I8 else 0),
+                Int32(1 if is_signed else 0),
+                Int32(tiles_n),
+                grid_dim=tiles_m * tiles_n,
+                block_dim=_QTILE * _QTILE,
+            )
+            self.gpu.value().download_bytes(sy, Int(raw.unsafe_ptr()), m * n)
+            self.gpu.value().release_bytes(sy)
+            if sb_tmp: self.gpu.value().release_bytes(sb)
+            if sa_tmp: self.gpu.value().release_bytes(sa)
+            self.gpu.value().products += 1
+            self.q_gpu_dispatches += 1
+            if is_signed:
+                return Tensor.int8([m, n], raw^, ysc, yzp)
+            return Tensor.uint8([m, n], raw^, ysc, yzp)
+
+        return Tensor()
 
     def _dev_slot(mut self, v: Int) raises -> Int:
         """Byte-pooled VRAM slot (`GpuMatmul.alloc_bytes`) for value `v`, uploading in native F32/F16/BF16 if needed."""
@@ -2275,6 +2755,11 @@ struct OnnxModel(Movable):
             if len(g.shape) > 0:
                 out.append(g^)
                 return out^
+        if self.gpu and (op0 == OP_MATMUL_NBITS or op0 == OP_QLINEAR_MATMUL):
+            var gq = self._gpu_quantized_matmul(k)
+            if len(gq.shape) > 0:
+                out.append(gq^)
+                return out^
         var in0_opt = self.nodes[k].inputs[0] if len(self.nodes[k].inputs) > 0 else -1
         var cast_noop = (
             op0 == OP_CAST
@@ -2852,10 +3337,10 @@ struct OnnxModel(Movable):
                 var comb_scale = (asc * bsc) / ysc
                 for r in range(m):
                     for q in range(kk):
-                        a_f[r * kk + q] = Float32(x.int_at(r * kk + q) - azp)
+                        a_f[r * kk + q] = Float32(_raw_quant_int(x, r * kk + q) - azp)
                 for q in range(kk):
                     for c in range(n):
-                        bt_f[c * kk + q] = Float32(b_t.int_at(q * n + c) - bzp)
+                        bt_f[c * kk + q] = Float32(_raw_quant_int(b_t, q * n + c) - bzp)
                 var n_jobs = min(m, max(2, default_worker_count() * 2))
                 var rows_per_job = (m + n_jobs - 1) // n_jobs
                 var total_jobs = (m + rows_per_job - 1) // rows_per_job
@@ -2888,10 +3373,10 @@ struct OnnxModel(Movable):
             var bt_i = List[Int32](length=n * kk, fill=Int32(0))
             for r in range(m):
                 for q in range(kk):
-                    a_i[r * kk + q] = Int32(x.int_at(r * kk + q) - azp)
+                    a_i[r * kk + q] = Int32(_raw_quant_int(x, r * kk + q) - azp)
             for q in range(kk):
                 for c in range(n):
-                    bt_i[c * kk + q] = Int32(b_t.int_at(q * n + c) - bzp)
+                    bt_i[c * kk + q] = Int32(_raw_quant_int(b_t, q * n + c) - bzp)
             var n_jobs = min(m, max(2, default_worker_count() * 2))
             var rows_per_job = (m + n_jobs - 1) // n_jobs
             var total_jobs = (m + rows_per_job - 1) // rows_per_job

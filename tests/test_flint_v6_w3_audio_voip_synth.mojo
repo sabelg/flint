@@ -227,6 +227,7 @@ from flint.net.voip import (
     encode_voice_frame_opus_with,
     filter_voip_aoi_recipients,
     voice_frame_rms,
+    wsola_time_scale_frame,
 )
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.world import PhysicsWorld
@@ -3090,8 +3091,118 @@ def test_v16_e_rfc6716_multistream_and_audio_cutover() raises:
     print("  [PASS] v16-E Cutover: Exact RFC 6716 CWRS-16/Tables/Raw-Bits + RFC 7845 5.1/7.1 Multistream & StreamPool + CyclesStemNode Live Guard (#061) + Planar FOA/HOA/HRIR (#055) + Specular ER (#056) + Persistent VOIP FIFO (#062)")
 
 
+def test_v17_e_cycles_active_telemetry_and_wsola_voip() raises:
+    """Verifies v17-E Cutover:
+      1. `#055`/`#061`: `AudioServer` live reactive telemetry reads `CyclesStemNode.active_engine_ptr()`
+         so `bar_index` / `cycle_phase` / `beat_pulse` keep advancing after crossfade flips `active_idx == 1`!
+      2. `#062`: Pure-Mojo WSOLA clock-drift time-scaling (`wsola_time_scale_frame`, `VoipJitterBuffer.pop_frame`
+         occupancy-driven compress/expand, and `VoipRuntimeResource.sync_talkers` WSOLA telemetry).
+    """
+    # 1. `#055`/`#061`: CyclesStemNode active telemetry after crossfade (`active_idx == 1`)
+    var srv = AudioServer(48000, 256)
+    var sid = srv.add_cycles_stem('d1 $ s "bd*4"', BUS_MUSIC)
+    assert_true(sid >= 0)
+    _ = _render_offline_block(srv, 1024)
+    srv.transition_cycles_stem(sid, 'd1 $ s "sd*4"', Float32(0.125))
+    # Render past cycle 1 + 0.125 crossfade (~1.125 cycles at 0.5 cps = ~2.25s = ~108,000 frames)
+    _ = _render_offline_block(srv, 128000)
+    var t_after_xfade = srv.reactive_telemetry()
+    # Render another full cycle (~96,000 frames = 2.0s = +1.0 cycle at 0.5 cps):
+    # before v17-E fix, telemetry stayed frozen on inactive `engine_a`!
+    _ = _render_offline_block(srv, 100000)
+    var t_later = srv.reactive_telemetry()
+    var cyc_before = Float32(t_after_xfade.bar_index) + t_after_xfade.cycle_phase
+    var cyc_later = Float32(t_later.bar_index) + t_later.cycle_phase
+    assert_true(
+        cyc_later > cyc_before + Float32(0.8),
+        "CyclesStemNode telemetry must advance via active_engine_ptr() after active_idx flips to 1!",
+    )
+    assert_true(t_later.bar_index > t_after_xfade.bar_index)
+    srv.stop()
+
+    # 2. `#062`: Direct WSOLA pitch-synchronous compress & expand (exact boundary + phase continuity)
+    # 400 Hz tone @ 16 kHz -> exact pitch period = 40 samples (within [32..80] search range)
+    var tone = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    for i in range(VOIP_FRAME_SAMPLES):
+        var s = Float32(14000.0) * sin(Float32(6.2831853 * 400.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE))
+        tone.append(Int16(Int(s)))
+    var comp = wsola_time_scale_frame(tone, -1)
+    var expd = wsola_time_scale_frame(tone, 1)
+    assert_true(len(comp) < VOIP_FRAME_SAMPLES and len(comp) >= VOIP_FRAME_SAMPLES - 96)
+    assert_true(len(expd) > VOIP_FRAME_SAMPLES and len(expd) <= VOIP_FRAME_SAMPLES + 96)
+    # Start & end boundary samples preserved verbatim (click-free inter-frame stitching)
+    assert_equal(comp[0], tone[0])
+    assert_equal(comp[len(comp) - 1], tone[VOIP_FRAME_SAMPLES - 1])
+    assert_equal(expd[0], tone[0])
+    assert_equal(expd[len(expd) - 1], tone[VOIP_FRAME_SAMPLES - 1])
+    # Max sample-to-sample step matches smooth 400 Hz sine wave (no glitch/click!)
+    var max_ref_step = 0
+    for i in range(1, len(tone)):
+        var d = abs(Int(tone[i]) - Int(tone[i - 1]))
+        if d > max_ref_step:
+            max_ref_step = d
+    var max_c_step = 0
+    for i in range(1, len(comp)):
+        var d = abs(Int(comp[i]) - Int(comp[i - 1]))
+        if d > max_c_step:
+            max_c_step = d
+    var max_e_step = 0
+    for i in range(1, len(expd)):
+        var d = abs(Int(expd[i]) - Int(expd[i - 1]))
+        if d > max_e_step:
+            max_e_step = d
+    assert_true(max_c_step <= max_ref_step + 450, "WSOLA compress must stay click-free")
+    assert_true(max_e_step <= max_ref_step + 450, "WSOLA expand must stay click-free")
+
+    # 3. `#062`: `VoipJitterBuffer.pop_frame` occupancy-driven WSOLA compress (high) & expand (low)
+    var jb = VoipJitterBuffer(capacity=16, target_delay_frames=2, sample_rate=VOIP_SAMPLE_RATE)
+    for seq_i in range(6):
+        var pkt = encode_voice_frame(tone, UInt16(100 + seq_i))
+        jb.push_packet(pkt)
+    assert_equal(jb.packets_dropped, 0)
+    # High occupancy (5 left after pop >= target 2 + 2 = 4) -> smooth WSOLA compression!
+    var f_hi = jb.pop_frame(VOIP_FRAME_SAMPLES)
+    assert_true(len(f_hi) < VOIP_FRAME_SAMPLES)
+    assert_true(jb.wsola_compress_count >= 1)
+    assert_true(jb.wsola_last_delta_samples < 0)
+    # Drain through normal deadband down to last frame (occ_after == 0) -> smooth WSOLA expansion!
+    var f_last = List[Int16]()
+    for _ in range(5):
+        f_last = jb.pop_frame(VOIP_FRAME_SAMPLES)
+    assert_true(len(f_last) > VOIP_FRAME_SAMPLES)
+    assert_true(jb.wsola_expand_count >= 1)
+    assert_true(jb.wsola_last_delta_samples > 0)
+    assert_equal(jb.packets_dropped, 0)
+
+    # 4. `#062`: `VoipRuntimeResource.sync_talkers` mirrors WSOLA compress/expand counts end-to-end
+    var vapp = EngineApp(AppConfig(worker_threads=0))
+    vapp.add_plugin(TransformPlugin())
+    vapp.add_plugin(AudioPlugin(headless=True))
+    vapp.add_plugin(VoipPlugin(local_talker_id=UInt32(1), sample_rate=VOIP_SAMPLE_RATE, frame_samples=VOIP_FRAME_SAMPLES))
+    var t_ent = vapp.world.spawn()
+    _ = vapp.world.insert(t_ent, LocalTransform(Vec3(2.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = vapp.world.insert(t_ent, GlobalTransform())
+    _ = vapp.world.insert(t_ent, VoipTalkerComponent(talker_id=UInt32(42), sample_rate=VOIP_SAMPLE_RATE))
+    var vrt_ptr = vapp.resources.get_ptr_mut[VoipRuntimeResource]().value()
+    for seq_i in range(6):
+        var adpcm = encode_voice_frame(tone, UInt16(200 + seq_i))
+        var cpkt = VoipChannelPacket(
+            UInt32(42), VOIP_CH_PROXIMITY, UInt16(1), UInt16(200 + seq_i), Vec3(2.0, 0.0, 0.0), Float32(30.0), adpcm^
+        )
+        vrt_ptr[unsafe_offset=0].receive_packet(cpkt.encode())
+    for _ in range(4):
+        vapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(vrt_ptr[unsafe_offset=0].wsola_compress_total >= 1)
+    assert_true(vrt_ptr[unsafe_offset=0].wsola_expand_total >= 1)
+    ref tc_fin = vapp.world.get_ptr[VoipTalkerComponent](t_ent).value()[unsafe_offset=0]
+    assert_true(tc_fin.wsola_compress_count >= 1 and tc_fin.wsola_expand_count >= 1)
+    assert_true(tc_fin.frames_pushed > 0)
+
+    print("  [PASS] v17-E Cutover: CyclesStemNode Active Telemetry after active_idx==1 (#055/#061) & Pure-Mojo WSOLA Clock-Drift VOIP Jitter Buffer (#062)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3106,4 +3217,5 @@ def main() raises:
     test_v13_e_unified_opus_flintheap_foreach()
     test_v15_e_rfc6716_opus_and_zero_alloc_audio()
     test_v16_e_rfc6716_multistream_and_audio_cutover()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-11 v7..v16-E CUTOVERS PASSED!")
+    test_v17_e_cycles_active_telemetry_and_wsola_voip()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-12 v7..v17-E CUTOVERS PASSED!")

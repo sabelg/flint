@@ -33,7 +33,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_atan2, det_cos, det_exp, det_pow
 from flint.core.serial import BlobReader, BlobWriter, fourcc
-from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.ecs.world import ComponentBitSet, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.nav.navmesh import NavMesh
 from flint.nav.pathfollow import (
     NAV_FOLLOW_ARRIVED,
@@ -2918,6 +2918,164 @@ struct BehaviorTreeAssetRegistry(Resource, Movable):
         self.services.register(service_id, callback)
 
 
+def _tick_one_bt_entity(
+    e: Entity,
+    btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
+    lt_addr: Int,
+    is_parented: Bool,
+    res_addr: Int,
+    reg_addr: Int,
+    tac_addr: Int,
+    nav_addr: Int,
+    phys_addr: Int,
+    empty_nav_addr: Int,
+    dt: Float32,
+):
+    ref btc = btc_ptr[unsafe_offset=0]
+    if not btc.enabled:
+        if tac_addr != 0:
+            ref tac = Pointer[TacticalAiResource, MutAnyOrigin](unsafe_from_address=tac_addr)[unsafe_offset=0]
+            btc.tasks.cancel_all_eqs(tac.eqs_manager)
+        return
+
+    # 2. Resolve shared `tree_slot` in `BehaviorTreeAssetRegistry` WITHOUT copying `trees[tidx]`!
+    if len(btc.tree.nodes) == 0 and reg_addr != 0 and btc.tree_ref.rel_path.byte_length() > 0:
+        ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+        if btc.tree_slot < 0 or btc.tree_slot >= len(reg.trees):
+            var tidx = reg.find_tree(btc.tree_ref.rel_path)
+            if tidx >= 0:
+                btc.tree_slot = tidx
+                reg.refs_resolved += 1
+
+    var use_shared = False
+    if len(btc.tree.nodes) == 0 and reg_addr != 0 and btc.tree_slot >= 0:
+        ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+        use_shared = btc.tree_slot < len(reg.trees)
+    if not use_shared and len(btc.tree.nodes) == 0:
+        return
+
+    # 3. Perception -> Blackboard sync hook (wired by TacticalAiPlugin / PerceptionPlugin)
+    if tac_addr != 0:
+        ref tac = Pointer[TacticalAiResource, MutAnyOrigin](unsafe_from_address=tac_addr)[unsafe_offset=0]
+        if tac.has_perception_sync:
+            _ = tac.perception_sync_fn(res_addr, e.to_bits(), Int(Pointer(to=btc.blackboard)))
+
+    var step_dt = dt
+    if btc.tick_interval_sec > Float32(0.0):
+        if not isfinite(btc.accum_sec):
+            btc.accum_sec = Float32(0.0)
+        btc.accum_sec += dt
+        if btc.accum_sec < btc.tick_interval_sec:
+            return
+        step_dt = btc.accum_sec
+        btc.accum_sec = Float32(0.0)
+
+    var has_tasks = len(btc.tasks.specs) > 0
+    if has_tasks and lt_addr != 0:
+        ref lt = Pointer[LocalTransform, MutAnyOrigin](unsafe_from_address=lt_addr)[unsafe_offset=0]
+        btc.ctx.position = lt.translation
+    var prev_yaw = btc.ctx.yaw_deg
+    var prev_svc_disp = btc.tasks.services.dispatch_count
+    var prev_eqs_tasks = btc.tasks.eqs_tasks_executed
+    var prev_cov_tasks = btc.tasks.cover_tasks_executed
+
+    if has_tasks:
+        if nav_addr != 0 and phys_addr != 0 and tac_addr != 0:
+            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            ref phys_ref = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+            ref tac_ref = Pointer[TacticalAiResource, MutAnyOrigin](unsafe_from_address=tac_addr)[unsafe_offset=0]
+            if use_shared:
+                ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+                btc.last_status = btc.tasks.tick_with_tactical(
+                    reg.trees[btc.tree_slot],
+                    btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, phys_ref,
+                    tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
+                )
+            else:
+                btc.last_status = btc.tasks.tick_with_tactical(
+                    btc.tree, btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, phys_ref,
+                    tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
+                )
+        elif nav_addr != 0 and phys_addr != 0:
+            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            ref phys_ref = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
+            if use_shared:
+                ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+                btc.last_status = btc.tasks.tick_with_physics(
+                    reg.trees[btc.tree_slot],
+                    btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, phys_ref, step_dt,
+                )
+            else:
+                btc.last_status = btc.tasks.tick_with_physics(
+                    btc.tree, btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, phys_ref, step_dt,
+                )
+        elif nav_addr != 0:
+            ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
+            if use_shared:
+                ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+                btc.last_status = btc.tasks.tick(
+                    reg.trees[btc.tree_slot],
+                    btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, step_dt,
+                )
+            else:
+                btc.last_status = btc.tasks.tick(
+                    btc.tree, btc.blackboard, btc.state, btc.ctx,
+                    nav_ref.navmesh, step_dt,
+                )
+        else:
+            ref empty_nav = Pointer[NavMesh, ImmutAnyOrigin](unsafe_from_address=empty_nav_addr)[unsafe_offset=0]
+            if use_shared:
+                ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+                btc.last_status = btc.tasks.tick(
+                    reg.trees[btc.tree_slot],
+                    btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
+                )
+            else:
+                btc.last_status = btc.tasks.tick(
+                    btc.tree, btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
+                )
+        if lt_addr != 0 and not is_parented:
+            ref lt = Pointer[LocalTransform, MutAnyOrigin](unsafe_from_address=lt_addr)[unsafe_offset=0]
+            if btc.ctx.auto_integrate:
+                lt.translation = btc.ctx.position
+            elif btc.ctx.velocity.length_squared() > Float32(1.0e-8):
+                lt.translation = lt.translation + btc.ctx.velocity * step_dt
+                btc.ctx.position = lt.translation
+            if isfinite(btc.ctx.yaw_deg) and (
+                abs(btc.ctx.yaw_deg - prev_yaw) > Float32(1.0e-5)
+                or btc.ctx.velocity.length_squared() > Float32(1.0e-8)
+            ):
+                lt.rotation = Quat.from_axis_angle(
+                    Vec3(0.0, 1.0, 0.0), btc.ctx.yaw_deg * _BT_DEG_TO_RAD
+                )
+    else:
+        if use_shared:
+            ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+            btc.last_status = reg.trees[btc.tree_slot].tick(btc.blackboard, btc.state, step_dt)
+        else:
+            btc.last_status = btc.tree.tick(btc.blackboard, btc.state, step_dt)
+
+    # 4. Drain `pending_services` and dispatch via `BehaviorTreeAssetRegistry` & `TacticalAiResource`
+    var local_dispatched = btc.tasks.services.dispatch_count - prev_svc_disp
+    var svcs = btc.state.take_services()
+    if len(svcs) > 0 and reg_addr != 0:
+        ref reg = Pointer[BehaviorTreeAssetRegistry, MutAnyOrigin](unsafe_from_address=reg_addr)[unsafe_offset=0]
+        reg.services_dispatched += reg.services.dispatch_ids(svcs, btc.blackboard, step_dt)
+    if tac_addr != 0:
+        ref tac = Pointer[TacticalAiResource, MutAnyOrigin](unsafe_from_address=tac_addr)[unsafe_offset=0]
+        tac.eqs_queries_run += btc.tasks.eqs_tasks_executed - prev_eqs_tasks
+        tac.cover_queries_run += btc.tasks.cover_tasks_executed - prev_cov_tasks
+        var global_dispatched = tac.services.dispatch_ids(svcs, btc.blackboard, step_dt) if len(svcs) > 0 else 0
+        tac.services_dispatched += local_dispatched + global_dispatched
+        tac.services_drained += local_dispatched + len(svcs)
+        tac.agent_ticks += 1
+
+
 def _sys_ai_behavior_tree_tick(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -2925,9 +3083,10 @@ def _sys_ai_behavior_tree_tick(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Unified single-path AI tick: advances budgeted EQS, resolves zero-copy shared `tree_slot`,
-    syncs `PerceptionResource` -> `Blackboard`, executes `BtTaskLibrary` / `BehaviorTree`,
-    integrates `LocalTransform`, and drains all `BT_NODE_SERVICE` callbacks."""
+    """Unified zero-alloc single-path AI tick via cached archetype chunk `for_each`:
+    advances budgeted EQS, resolves zero-copy shared `tree_slot`, syncs `PerceptionResource` ->
+    `Blackboard`, executes `BtTaskLibrary` / `BehaviorTree`, integrates `LocalTransform`, and
+    drains all `BT_NODE_SERVICE` callbacks with zero per-frame entity-list allocations (`#086`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var dt = Float32(1.0 / 60.0)
@@ -2949,152 +3108,56 @@ def _sys_ai_behavior_tree_tick(
             phys_opt.value()[unsafe_offset=0],
         )
 
-    var bt_mask = world.bit_for[BehaviorTreeComponent]()
-    var ents = world.query_entities(bt_mask)
-    for i in range(len(ents)):
-        var e = ents[i]
-        var btc_opt = world.get_ptr_mut[BehaviorTreeComponent](e)
-        if not btc_opt:
-            continue
-        ref btc = btc_opt.value()[unsafe_offset=0]
-        if not btc.enabled:
-            if tac_opt:
-                btc.tasks.cancel_all_eqs(tac_opt.value()[unsafe_offset=0].eqs_manager)
-            continue
+    var res_addr = Int(res_ptr)
+    var reg_addr = Int(reg_opt.value()) if reg_opt else 0
+    var tac_addr = Int(tac_opt.value()) if tac_opt else 0
+    var nav_addr = Int(nav_opt.value()) if nav_opt else 0
+    var phys_addr = Int(phys_opt.value()) if phys_opt else 0
+    var empty_nav_addr = Int(Pointer(to=empty_nav))
 
-        # 2. Resolve shared `tree_slot` in `BehaviorTreeAssetRegistry` WITHOUT copying `trees[tidx]`!
-        if len(btc.tree.nodes) == 0 and reg_opt and btc.tree_ref.rel_path.byte_length() > 0:
-            ref reg = reg_opt.value()[unsafe_offset=0]
-            if btc.tree_slot < 0 or btc.tree_slot >= len(reg.trees):
-                var tidx = reg.find_tree(btc.tree_ref.rel_path)
-                if tidx >= 0:
-                    btc.tree_slot = tidx
-                    reg.refs_resolved += 1
+    var tid_lt = world.find_component_by_hash(LocalTransform.COMPONENT_ID)
+    var tid_par = world.find_component_by_hash(Parent.COMPONENT_ID)
+    var b_lt = ComponentBitSet().with_bit(tid_lt) if tid_lt >= 0 else ComponentBitSet()
+    var b_par = ComponentBitSet().with_bit(tid_par) if tid_par >= 0 else ComponentBitSet()
 
-        var use_shared = (
-            len(btc.tree.nodes) == 0
-            and Bool(reg_opt)
-            and btc.tree_slot >= 0
-            and btc.tree_slot < len(reg_opt.value()[unsafe_offset=0].trees)
+    # Disjoint zero-alloc chunk traversal across (BT, LT, !Parent), (BT, LT, Parent), and (BT, !LT):
+    # eliminates `query_entities` heap allocations and all per-entity component table lookups (`#086`).
+    def _visit_bt_lt_root(
+        e: Entity,
+        btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
+        lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
+    ) capturing:
+        _tick_one_bt_entity(
+            e, btc_ptr, Int(lt_ptr), False,
+            res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
         )
-        if not use_shared and len(btc.tree.nodes) == 0:
-            continue
 
-        # 3. Perception -> Blackboard sync hook (wired by TacticalAiPlugin / PerceptionPlugin)
-        if tac_opt and tac_opt.value()[unsafe_offset=0].has_perception_sync:
-            _ = tac_opt.value()[unsafe_offset=0].perception_sync_fn(
-                Int(res_ptr), e.to_bits(), Int(Pointer(to=btc.blackboard))
-            )
+    def _visit_bt_lt_child(
+        e: Entity,
+        btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
+        lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
+        _par_ptr: Pointer[Parent, MutAnyOrigin],
+    ) capturing:
+        _tick_one_bt_entity(
+            e, btc_ptr, Int(lt_ptr), True,
+            res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
+        )
 
-        var step_dt = dt
-        if btc.tick_interval_sec > Float32(0.0):
-            if not isfinite(btc.accum_sec):
-                btc.accum_sec = Float32(0.0)
-            btc.accum_sec += dt
-            if btc.accum_sec < btc.tick_interval_sec:
-                continue
-            step_dt = btc.accum_sec
-            btc.accum_sec = Float32(0.0)
+    def _visit_bt_no_lt(
+        e: Entity,
+        btc_ptr: Pointer[BehaviorTreeComponent, MutAnyOrigin],
+    ) capturing:
+        _tick_one_bt_entity(
+            e, btc_ptr, 0, False,
+            res_addr, reg_addr, tac_addr, nav_addr, phys_addr, empty_nav_addr, dt,
+        )
 
-        var has_tasks = len(btc.tasks.specs) > 0
-        var lt_opt = world.get_ptr_mut[LocalTransform](e)
-        if has_tasks and lt_opt:
-            btc.ctx.position = lt_opt.value()[unsafe_offset=0].translation
-        var prev_yaw = btc.ctx.yaw_deg
-        var prev_svc_disp = btc.tasks.services.dispatch_count
-        var prev_eqs_tasks = btc.tasks.eqs_tasks_executed
-        var prev_cov_tasks = btc.tasks.cover_tasks_executed
-
-        if has_tasks:
-            if nav_opt and phys_opt and tac_opt:
-                ref tac_ref = tac_opt.value()[unsafe_offset=0]
-                if use_shared:
-                    btc.last_status = btc.tasks.tick_with_tactical(
-                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
-                        btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh,
-                        phys_opt.value()[unsafe_offset=0],
-                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
-                    )
-                else:
-                    btc.last_status = btc.tasks.tick_with_tactical(
-                        btc.tree, btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh,
-                        phys_opt.value()[unsafe_offset=0],
-                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
-                    )
-            elif nav_opt and phys_opt:
-                if use_shared:
-                    btc.last_status = btc.tasks.tick_with_physics(
-                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
-                        btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh,
-                        phys_opt.value()[unsafe_offset=0], step_dt,
-                    )
-                else:
-                    btc.last_status = btc.tasks.tick_with_physics(
-                        btc.tree, btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh,
-                        phys_opt.value()[unsafe_offset=0], step_dt,
-                    )
-            elif nav_opt:
-                if use_shared:
-                    btc.last_status = btc.tasks.tick(
-                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
-                        btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh, step_dt,
-                    )
-                else:
-                    btc.last_status = btc.tasks.tick(
-                        btc.tree, btc.blackboard, btc.state, btc.ctx,
-                        nav_opt.value()[unsafe_offset=0].navmesh, step_dt,
-                    )
-            else:
-                if use_shared:
-                    btc.last_status = btc.tasks.tick(
-                        reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot],
-                        btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
-                    )
-                else:
-                    btc.last_status = btc.tasks.tick(
-                        btc.tree, btc.blackboard, btc.state, btc.ctx, empty_nav, step_dt,
-                    )
-            if lt_opt and not world.has[Parent](e):
-                ref lt = lt_opt.value()[unsafe_offset=0]
-                if btc.ctx.auto_integrate:
-                    lt.translation = btc.ctx.position
-                elif btc.ctx.velocity.length_squared() > Float32(1.0e-8):
-                    lt.translation = lt.translation + btc.ctx.velocity * step_dt
-                    btc.ctx.position = lt.translation
-                if isfinite(btc.ctx.yaw_deg) and (
-                    abs(btc.ctx.yaw_deg - prev_yaw) > Float32(1.0e-5)
-                    or btc.ctx.velocity.length_squared() > Float32(1.0e-8)
-                ):
-                    lt.rotation = Quat.from_axis_angle(
-                        Vec3(0.0, 1.0, 0.0), btc.ctx.yaw_deg * _BT_DEG_TO_RAD
-                    )
-        else:
-            if use_shared:
-                btc.last_status = reg_opt.value()[unsafe_offset=0].trees[btc.tree_slot].tick(
-                    btc.blackboard, btc.state, step_dt
-                )
-            else:
-                btc.last_status = btc.tree.tick(btc.blackboard, btc.state, step_dt)
-
-        # 4. Drain `pending_services` and dispatch via `BehaviorTreeAssetRegistry` & `TacticalAiResource`
-        var local_dispatched = btc.tasks.services.dispatch_count - prev_svc_disp
-        var svcs = btc.state.take_services()
-        if len(svcs) > 0 and reg_opt:
-            ref reg = reg_opt.value()[unsafe_offset=0]
-            reg.services_dispatched += reg.services.dispatch_ids(svcs, btc.blackboard, step_dt)
-        if tac_opt:
-            ref tac = tac_opt.value()[unsafe_offset=0]
-            tac.eqs_queries_run += btc.tasks.eqs_tasks_executed - prev_eqs_tasks
-            tac.cover_queries_run += btc.tasks.cover_tasks_executed - prev_cov_tasks
-            var global_dispatched = tac.services.dispatch_ids(svcs, btc.blackboard, step_dt) if len(svcs) > 0 else 0
-            tac.services_dispatched += local_dispatched + global_dispatched
-            tac.services_drained += local_dispatched + len(svcs)
-            tac.agent_ticks += 1
+    if tid_lt >= 0:
+        _ = world.for_each2[BehaviorTreeComponent, LocalTransform, _visit_bt_lt_root](without_mask=b_par)
+        if tid_par >= 0:
+            _ = world.for_each3[BehaviorTreeComponent, LocalTransform, Parent, _visit_bt_lt_child]()
+    _ = world.for_each1[BehaviorTreeComponent, _visit_bt_no_lt](without_mask=b_lt)
+    _ = len(empty_nav.polys)
 
 
 def _has_ai_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

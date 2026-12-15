@@ -608,9 +608,25 @@ def _edge_portal_match(
     return (True, p_l, p_r)
 
 
+@fieldwise_init
+struct _TrackedObstacleState(Copyable, ImplicitlyCopyable, Movable):
+    """Snapshot of a dynamic `NavObstacle`'s world pose & AABB for dirty-tile tracking (`#087`)."""
+    var id: Int
+    var active: Bool
+    var shape: UInt8
+    var pos: Vec3
+    var half_extents: Vec3
+    var radius: Float32
+    var half_height: Float32
+    var rot: Quat
+    var bmin: Vec3
+    var bmax: Vec3
+
+
 struct StreamingNavTileCache(Resource, Copyable, Movable):
     """Jobified dynamic streaming 2D NavMesh tile cache with live Voronoi breach,
-    spline bridge, SDF brush edit, and automatic `ParkourSolver` `OffMeshLink` support."""
+    spline bridge, SDF brush edit, dynamic obstacle dirty-tile tracking, and automatic
+    `ParkourSolver` `OffMeshLink` support."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.nav.StreamingNavTileCache")
 
     var cfg: StreamingNavConfig
@@ -633,6 +649,9 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     var _auto_link_ids: List[Int]
     var incremental_patch_count: Int
     var last_stitch_pair_checks: Int
+    var _tracked_obstacles: List[_TrackedObstacleState]
+    var _tracked_volume_count: Int
+    var obstacle_dirty_events: Int
 
     def __init__(out self, cfg: StreamingNavConfig = StreamingNavConfig()):
         self.cfg = cfg
@@ -655,6 +674,9 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         self._auto_link_ids = List[Int]()
         self.incremental_patch_count = 0
         self.last_stitch_pair_checks = 0
+        self._tracked_obstacles = List[_TrackedObstacleState]()
+        self._tracked_volume_count = 0
+        self.obstacle_dirty_events = 0
 
     def tile_count(self) -> Int:
         return len(self.tiles)
@@ -1400,6 +1422,194 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             if _aabb_overlap_xz(px0, pz0, px1, pz1, ab[0].x, ab[0].z, ab[1].x, ab[1].z):
                 item.area_volumes.append(vol.copy())
 
+    def register_tiles_in_aabb(mut self, lo: Vec3, hi: Vec3, mark_dirty: Bool = True) -> Int:
+        """Ensures all `(tx, tz)` tiles overlapping `[lo, hi]` exist in the cache."""
+        var ts = max(Float32(1.0), self.cfg.tile_world_size)
+        var tx0 = _tile_coord(min(lo.x, hi.x), ts)
+        var tx1 = _tile_coord(max(lo.x, hi.x), ts)
+        var tz0 = _tile_coord(min(lo.z, hi.z), ts)
+        var tz1 = _tile_coord(max(lo.z, hi.z), ts)
+        var count = 0
+        for tz in range(tz0, tz1 + 1):
+            for tx in range(tx0, tx1 + 1):
+                var slot = self.ensure_tile(tx, tz, TILE_PRIO_NORMAL)
+                if mark_dirty:
+                    self.tiles[slot].dirty = True
+                    self.tiles[slot].dirty_frame = self.frame_index
+                count += 1
+        return count
+
+    def invalidate_aabb(mut self, lo: Vec3, hi: Vec3, priority: Int = TILE_PRIO_NORMAL) -> Int:
+        """Marks ONLY existing cached tiles overlapping `[lo, hi]` (with walkable/pad margin) dirty
+        without spawning out-of-range tiles (`#087`)."""
+        var pad = max(Float32(0.25), self.cfg.tile_pad_m) + self.cfg.nav_cfg.walkable_radius
+        var ax0 = min(lo.x, hi.x) - pad
+        var az0 = min(lo.z, hi.z) - pad
+        var ax1 = max(lo.x, hi.x) + pad
+        var az1 = max(lo.z, hi.z) + pad
+        var marked = 0
+        for i in range(len(self.tiles)):
+            if _aabb_overlap_xz(
+                self.tiles[i].world_min.x,
+                self.tiles[i].world_min.z,
+                self.tiles[i].world_max.x,
+                self.tiles[i].world_max.z,
+                ax0,
+                az0,
+                ax1,
+                az1,
+            ):
+                self.tiles[i].dirty = True
+                self.tiles[i].dirty_frame = self.frame_index
+                if priority > self.tiles[i].priority:
+                    self.tiles[i].priority = priority
+                marked += 1
+        return marked
+
+    def _find_tracked_obstacle(self, oid: Int) -> Int:
+        for i in range(len(self._tracked_obstacles)):
+            if self._tracked_obstacles[i].id == oid:
+                return i
+        return -1
+
+    def track_obstacle(mut self, obs: NavObstacle) -> Int:
+        """Tracks dynamic `NavObstacle` spawn/move/resize/deactivate bounding boxes and marks
+        ONLY affected existing cached tiles dirty for live voxel contour carving (`#087`)."""
+        var ab = obs.world_aabb(self.cfg.nav_cfg.walkable_radius)
+        var idx = self._find_tracked_obstacle(obs.id)
+        if idx < 0:
+            if not obs.active:
+                return 0
+            self._tracked_obstacles.append(
+                _TrackedObstacleState(
+                    obs.id,
+                    obs.active,
+                    obs.shape,
+                    obs.pos,
+                    obs.half_extents,
+                    obs.radius,
+                    obs.half_height,
+                    obs.rot,
+                    ab[0],
+                    ab[1],
+                )
+            )
+            var marked = self.invalidate_aabb(ab[0], ab[1], TILE_PRIO_SDF_EDIT)
+            if marked > 0:
+                self.obstacle_dirty_events += 1
+            return marked
+
+        var prev = self._tracked_obstacles[idx]
+        if not obs.active:
+            var marked = self.invalidate_aabb(prev.bmin, prev.bmax, TILE_PRIO_SDF_EDIT)
+            var last = len(self._tracked_obstacles) - 1
+            if idx != last:
+                self._tracked_obstacles[idx] = self._tracked_obstacles[last]
+            _ = self._tracked_obstacles.pop()
+            if marked > 0:
+                self.obstacle_dirty_events += 1
+            return marked
+
+        var pos_d2 = (prev.pos - obs.pos).length_squared()
+        var he_d2 = (prev.half_extents - obs.half_extents).length_squared()
+        var rot_dot = abs(
+            prev.rot.x * obs.rot.x
+            + prev.rot.y * obs.rot.y
+            + prev.rot.z * obs.rot.z
+            + prev.rot.w * obs.rot.w
+        )
+        var changed = (
+            prev.shape != obs.shape
+            or pos_d2 > Float32(1.0e-5)
+            or he_d2 > Float32(1.0e-5)
+            or abs(prev.radius - obs.radius) > Float32(1.0e-4)
+            or abs(prev.half_height - obs.half_height) > Float32(1.0e-4)
+            or rot_dot < Float32(0.9999)
+        )
+        if not changed:
+            return 0
+        self._tracked_obstacles[idx] = _TrackedObstacleState(
+            obs.id,
+            obs.active,
+            obs.shape,
+            obs.pos,
+            obs.half_extents,
+            obs.radius,
+            obs.half_height,
+            obs.rot,
+            ab[0],
+            ab[1],
+        )
+        var marked_old = self.invalidate_aabb(prev.bmin, prev.bmax, TILE_PRIO_SDF_EDIT)
+        var marked_new = self.invalidate_aabb(ab[0], ab[1], TILE_PRIO_SDF_EDIT)
+        var marked = marked_old + marked_new
+        if marked > 0:
+            self.obstacle_dirty_events += 1
+        return marked
+
+    def untrack_obstacle(mut self, obstacle_id: Int) -> Int:
+        """Handles `NavObstacle` de-spawn by removing its tracked snapshot and marking previously
+        overlapped tiles dirty so the carved cutout is cleanly restored on rebuild (`#087`)."""
+        var idx = self._find_tracked_obstacle(obstacle_id)
+        if idx < 0:
+            return 0
+        var prev = self._tracked_obstacles[idx]
+        var last = len(self._tracked_obstacles) - 1
+        if idx != last:
+            self._tracked_obstacles[idx] = self._tracked_obstacles[last]
+        _ = self._tracked_obstacles.pop()
+        var marked = self.invalidate_aabb(prev.bmin, prev.bmax, TILE_PRIO_SDF_EDIT)
+        if marked > 0:
+            self.obstacle_dirty_events += 1
+        return marked
+
+    def sync_obstacles_from_nav(mut self, nav: NavMesh) -> Int:
+        """Diffs `nav.obstacles` & `nav.area_volumes` against tracked snapshots, automatically
+        marking tiles affected by obstacle spawn/move/de-spawn dirty so `_rebuild_tile_item`
+        performs exact voxel contour carving without redundant whole-poly carving (`#087`)."""
+        var total_marked = 0
+        # 1. Detect de-spawned obstacles (present in `_tracked_obstacles`, absent from `nav.obstacles`)
+        var ti = 0
+        while ti < len(self._tracked_obstacles):
+            var tid = self._tracked_obstacles[ti].id
+            var still_present = False
+            for oi in range(len(nav.obstacles)):
+                if nav.obstacles[oi].id == tid:
+                    still_present = True
+                    break
+            if not still_present:
+                var prev = self._tracked_obstacles[ti]
+                var last = len(self._tracked_obstacles) - 1
+                if ti != last:
+                    self._tracked_obstacles[ti] = self._tracked_obstacles[last]
+                _ = self._tracked_obstacles.pop()
+                var mk = self.invalidate_aabb(prev.bmin, prev.bmax, TILE_PRIO_SDF_EDIT)
+                if mk > 0:
+                    self.obstacle_dirty_events += 1
+                total_marked += mk
+            else:
+                ti += 1
+
+        # 2. Detect spawned / moved / resized / deactivated obstacles
+        for oi in range(len(nav.obstacles)):
+            total_marked += self.track_obstacle(nav.obstacles[oi])
+
+        # 3. Detect newly added or removed `NavConvexVolume` area volumes
+        var cur_vols = len(nav.area_volumes)
+        if cur_vols != self._tracked_volume_count:
+            if cur_vols > self._tracked_volume_count:
+                for vi in range(self._tracked_volume_count, cur_vols):
+                    var ab = nav.area_volumes[vi].world_aabb()
+                    total_marked += self.invalidate_aabb(ab[0], ab[1], TILE_PRIO_SDF_EDIT)
+            else:
+                # Volume removed: mark all cached tiles dirty so removed area markings clear cleanly
+                for i in range(len(self.tiles)):
+                    self.tiles[i].dirty = True
+                    self.tiles[i].dirty_frame = self.frame_index
+                    total_marked += 1
+            self._tracked_volume_count = cur_vols
+        return total_marked
+
     def step_rebuild(
         mut self,
         physics: PhysicsWorld,
@@ -1407,10 +1617,12 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         mut pool: JobPool,
         max_tiles_override: Int = 0,
     ) -> Int:
-        """Advances one frame: dispatches up to `max_tiles_per_frame` highest-priority dirty
-        tiles across `pool` (`run_parallel_ctx`), generates carved polygons, breach polygons &
-        `ParkourSolver` `OffMeshLink`s, and stitches rebuilt tiles into `nav`."""
+        """Advances one frame: reconciles dynamic obstacle dirty bounds, dispatches up to
+        `max_tiles_per_frame` highest-priority dirty tiles across `pool` (`run_parallel_ctx`),
+        generates voxel-carved polygons, breach polygons & `ParkourSolver` `OffMeshLink`s,
+        and stitches rebuilt tiles into `nav`."""
         self.frame_index += 1
+        _ = self.sync_obstacles_from_nav(nav)
         var budget = max_tiles_override if max_tiles_override > 0 else self.cfg.max_tiles_per_frame
         var picked = self._select_dirty_tiles(budget)
         if len(picked) == 0:
@@ -1447,6 +1659,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     ) -> Int:
         """Deterministic single-threaded rebuild step (useful for tests or headless frames without a `JobPool`)."""
         self.frame_index += 1
+        _ = self.sync_obstacles_from_nav(nav)
         var budget = max_tiles_override if max_tiles_override > 0 else self.cfg.max_tiles_per_frame
         var picked = self._select_dirty_tiles(budget)
         if len(picked) == 0:
@@ -1477,7 +1690,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         mut nav: NavMesh,
         mut pool: JobPool,
     ) -> Int:
-        """Rebuilds all currently dirty tiles (initial world bake)."""
+        """Rebuilds all currently dirty tiles (initial world bake or obstacle sync)."""
+        _ = self.sync_obstacles_from_nav(nav)
         var n_dirty = self.dirty_tile_count()
         if n_dirty == 0:
             return 0
@@ -1560,6 +1774,14 @@ struct StreamingNavTileCacheSet(Resource, Copyable, Movable):
         for i in range(len(self.caches)):
             total += self.caches[i].dirty_tile_count()
         return total
+
+    def sync_obstacles_from_nav_set(mut self, nav_set: NavMeshSet) -> Int:
+        """Reconciles dynamic obstacle dirty bounds across all radius caches in `nav_set` (`#087`)."""
+        var n = min(len(self.caches), nav_set.count())
+        var marked = 0
+        for i in range(n):
+            marked += self.caches[i].sync_obstacles_from_nav(nav_set.meshes[i])
+        return marked
 
     def step_rebuild_set(
         mut self,

@@ -1933,6 +1933,177 @@ struct _Mlp3(Copyable, Movable):
             for i in range(self.in_dim):
                 g_all[off_w0 + wb + i] += go * x_ptr.unsafe_offset(i).unsafe_load()
 
+    def forward_batch_range(
+        self,
+        x_batch_addr: Int,
+        h0_batch_addr: Int,
+        h1_batch_addr: Int,
+        out_batch_addr: Int,
+        m_start: Int,
+        m_end: Int,
+    ):
+        """Zero-alloc SIMD8 batched forward pass over contiguous `[mb_len, dim]` slice `[m_start, m_end)` (`#088`)."""
+        var idim = self.in_dim
+        var hdim = self.hid_dim
+        var odim = self.out_dim
+        var w0_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w0.unsafe_ptr()))
+        var w1_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
+        var w2_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
+        var x_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_batch_addr)
+        var h0_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h0_batch_addr)
+        var h1_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=h1_batch_addr)
+        var out_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_batch_addr)
+        for m in range(m_start, m_end):
+            var xp = x_base.unsafe_offset(m * idim)
+            var h0p = h0_base.unsafe_offset(m * hdim)
+            var h1p = h1_base.unsafe_offset(m * hdim)
+            var op = out_base.unsafe_offset(m * odim)
+            for o in range(hdim):
+                var acc8 = SIMD[DType.float32, 8](0.0)
+                var wp = w0_p.unsafe_offset(o * idim)
+                var i = 0
+                while i + 8 <= idim:
+                    acc8 += wp.unsafe_offset(i).unsafe_load[width=8, alignment=1]() * xp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    i += 8
+                var acc = self.b0[o] + acc8.reduce_add()
+                while i < idim:
+                    acc += wp.unsafe_offset(i).unsafe_load() * xp.unsafe_offset(i).unsafe_load()
+                    i += 1
+                h0p.unsafe_offset(o).unsafe_store(tanh(acc))
+            for o in range(hdim):
+                var acc8 = SIMD[DType.float32, 8](0.0)
+                var wp = w1_p.unsafe_offset(o * hdim)
+                var i = 0
+                while i + 8 <= hdim:
+                    acc8 += wp.unsafe_offset(i).unsafe_load[width=8, alignment=1]() * h0p.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    i += 8
+                var acc = self.b1[o] + acc8.reduce_add()
+                while i < hdim:
+                    acc += wp.unsafe_offset(i).unsafe_load() * h0p.unsafe_offset(i).unsafe_load()
+                    i += 1
+                h1p.unsafe_offset(o).unsafe_store(tanh(acc))
+            for o in range(odim):
+                var acc8 = SIMD[DType.float32, 8](0.0)
+                var wp = w2_p.unsafe_offset(o * hdim)
+                var i = 0
+                while i + 8 <= hdim:
+                    acc8 += wp.unsafe_offset(i).unsafe_load[width=8, alignment=1]() * h1p.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    i += 8
+                var acc = self.b2[o] + acc8.reduce_add()
+                while i < hdim:
+                    acc += wp.unsafe_offset(i).unsafe_load() * h1p.unsafe_offset(i).unsafe_load()
+                    i += 1
+                op.unsafe_offset(o).unsafe_store(acc)
+
+    def backward_batch_range(
+        self,
+        x_batch_addr: Int,
+        h0_batch_addr: Int,
+        h1_batch_addr: Int,
+        d_out_batch_addr: Int,
+        g_all_addr: Int,
+        d_h1_addr: Int,
+        d_h0_addr: Int,
+        m_start: Int,
+        m_end: Int,
+    ):
+        """Zero-alloc SIMD8 batched backward pass accumulating `[m_start, m_end)` gradients into
+        `g_all_addr` using caller-owned per-worker `d_h1_addr`/`d_h0_addr` scratch (`#088`)."""
+        var idim = self.in_dim
+        var hdim = self.hid_dim
+        var odim = self.out_dim
+        var off_w0 = 0
+        var off_b0 = off_w0 + len(self.w0)
+        var off_w1 = off_b0 + len(self.b0)
+        var off_b1 = off_w1 + len(self.w1)
+        var off_w2 = off_b1 + len(self.b1)
+        var off_b2 = off_w2 + len(self.w2)
+
+        var w1_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w1.unsafe_ptr()))
+        var w2_p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(self.w2.unsafe_ptr()))
+        var x_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_batch_addr)
+        var h0_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=h0_batch_addr)
+        var h1_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=h1_batch_addr)
+        var dout_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=d_out_batch_addr)
+        var g_p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=g_all_addr)
+        var dh1 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=d_h1_addr)
+        var dh0 = Pointer[Float32, MutAnyOrigin](unsafe_from_address=d_h0_addr)
+        var z8 = SIMD[DType.float32, 8](0.0)
+
+        for m in range(m_start, m_end):
+            var xp = x_base.unsafe_offset(m * idim)
+            var h0p = h0_base.unsafe_offset(m * hdim)
+            var h1p = h1_base.unsafe_offset(m * hdim)
+            var dop = dout_base.unsafe_offset(m * odim)
+
+            var zi = 0
+            while zi + 8 <= hdim:
+                dh1.unsafe_offset(zi).unsafe_store[width=8, alignment=1](z8)
+                dh0.unsafe_offset(zi).unsafe_store[width=8, alignment=1](z8)
+                zi += 8
+            while zi < hdim:
+                dh1.unsafe_offset(zi).unsafe_store(Float32(0.0))
+                dh0.unsafe_offset(zi).unsafe_store(Float32(0.0))
+                zi += 1
+
+            for o in range(odim):
+                var go = dop.unsafe_offset(o).unsafe_load()
+                var go8 = SIMD[DType.float32, 8](go)
+                g_p.unsafe_offset(off_b2 + o).unsafe_store(g_p.unsafe_offset(off_b2 + o).unsafe_load() + go)
+                var wb = o * hdim
+                var gw = g_p.unsafe_offset(off_w2 + wb)
+                var wp = w2_p.unsafe_offset(wb)
+                var i = 0
+                while i + 8 <= hdim:
+                    var h1v = h1p.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    var gwv = gw.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + go8 * h1v
+                    gw.unsafe_offset(i).unsafe_store[width=8, alignment=1](gwv)
+                    var dhv = dh1.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + go8 * wp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    dh1.unsafe_offset(i).unsafe_store[width=8, alignment=1](dhv)
+                    i += 8
+                while i < hdim:
+                    gw.unsafe_offset(i).unsafe_store(gw.unsafe_offset(i).unsafe_load() + go * h1p.unsafe_offset(i).unsafe_load())
+                    dh1.unsafe_offset(i).unsafe_store(dh1.unsafe_offset(i).unsafe_load() + go * wp.unsafe_offset(i).unsafe_load())
+                    i += 1
+
+            for o in range(hdim):
+                var h1o = h1p.unsafe_offset(o).unsafe_load()
+                var go = dh1.unsafe_offset(o).unsafe_load() * (Float32(1.0) - h1o * h1o)
+                var go8 = SIMD[DType.float32, 8](go)
+                g_p.unsafe_offset(off_b1 + o).unsafe_store(g_p.unsafe_offset(off_b1 + o).unsafe_load() + go)
+                var wb = o * hdim
+                var gw = g_p.unsafe_offset(off_w1 + wb)
+                var wp = w1_p.unsafe_offset(wb)
+                var i = 0
+                while i + 8 <= hdim:
+                    var h0v = h0p.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    var gwv = gw.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + go8 * h0v
+                    gw.unsafe_offset(i).unsafe_store[width=8, alignment=1](gwv)
+                    var dhv = dh0.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + go8 * wp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    dh0.unsafe_offset(i).unsafe_store[width=8, alignment=1](dhv)
+                    i += 8
+                while i < hdim:
+                    gw.unsafe_offset(i).unsafe_store(gw.unsafe_offset(i).unsafe_load() + go * h0p.unsafe_offset(i).unsafe_load())
+                    dh0.unsafe_offset(i).unsafe_store(dh0.unsafe_offset(i).unsafe_load() + go * wp.unsafe_offset(i).unsafe_load())
+                    i += 1
+
+            for o in range(hdim):
+                var h0o = h0p.unsafe_offset(o).unsafe_load()
+                var go = dh0.unsafe_offset(o).unsafe_load() * (Float32(1.0) - h0o * h0o)
+                var go8 = SIMD[DType.float32, 8](go)
+                g_p.unsafe_offset(off_b0 + o).unsafe_store(g_p.unsafe_offset(off_b0 + o).unsafe_load() + go)
+                var wb = o * idim
+                var gw = g_p.unsafe_offset(off_w0 + wb)
+                var i = 0
+                while i + 8 <= idim:
+                    var xv = xp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+                    var gwv = gw.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + go8 * xv
+                    gw.unsafe_offset(i).unsafe_store[width=8, alignment=1](gwv)
+                    i += 8
+                while i < idim:
+                    gw.unsafe_offset(i).unsafe_store(gw.unsafe_offset(i).unsafe_load() + go * xp.unsafe_offset(i).unsafe_load())
+                    i += 1
+
     def adam_update(mut self, g_all: List[Float32], lr: Float32, weight_decay: Float32 = 0.0):
         self.adam_step += 1
         var b1: Float32 = 0.9
@@ -5184,6 +5355,142 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
         return self._run_batch(3, discrete_actions, empty_ids, continuous_actions, cont_dim, pool_address, auto_reset)
 
 
+comptime _PPO_MAX_CHUNKS: Int = 8
+
+
+@fieldwise_init
+struct _BatchedPpoFwdCtx(Copyable, Movable):
+    var actor_addr: Int
+    var critic_addr: Int
+    var mb_obs_addr: Int
+    var mb_h0_a_addr: Int
+    var mb_h1_a_addr: Int
+    var mb_out_a_addr: Int
+    var mb_h0_c_addr: Int
+    var mb_h1_c_addr: Int
+    var mb_val_c_addr: Int
+    var mb_len: Int
+    var n_chunks: Int
+
+
+def _batched_ppo_fwd_worker(ctx_addr: Int, chunk_id: Int):
+    """`JobPool` worker running batched `[m0..m1, dim]` actor + critic forward passes (`#088`)."""
+    ref ctx = Pointer[_BatchedPpoFwdCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    if chunk_id < 0 or chunk_id >= ctx.n_chunks:
+        return
+    var m0 = (chunk_id * ctx.mb_len) // ctx.n_chunks
+    var m1 = ((chunk_id + 1) * ctx.mb_len) // ctx.n_chunks
+    if m0 >= m1:
+        return
+    ref actor = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
+    ref critic = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
+    actor.forward_batch_range(ctx.mb_obs_addr, ctx.mb_h0_a_addr, ctx.mb_h1_a_addr, ctx.mb_out_a_addr, m0, m1)
+    critic.forward_batch_range(ctx.mb_obs_addr, ctx.mb_h0_c_addr, ctx.mb_h1_c_addr, ctx.mb_val_c_addr, m0, m1)
+
+
+@fieldwise_init
+struct _BatchedPpoBwdCtx(Copyable, Movable):
+    var actor_addr: Int
+    var critic_addr: Int
+    var mb_obs_addr: Int
+    var mb_h0_a_addr: Int
+    var mb_h1_a_addr: Int
+    var mb_dout_a_addr: Int
+    var mb_h0_c_addr: Int
+    var mb_h1_c_addr: Int
+    var mb_dval_c_addr: Int
+    var chunk_ga_addr: Int
+    var chunk_gc_addr: Int
+    var chunk_dh1_addr: Int
+    var chunk_dh0_addr: Int
+    var actor_params: Int
+    var critic_params: Int
+    var hid_dim: Int
+    var mb_len: Int
+    var n_chunks: Int
+
+
+def _zero_slice_simd8(base_addr: Int, count: Int):
+    var p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=base_addr)
+    var z8 = SIMD[DType.float32, 8](0.0)
+    var i = 0
+    while i + 8 <= count:
+        p.unsafe_offset(i).unsafe_store[width=8, alignment=1](z8)
+        i += 8
+    while i < count:
+        p.unsafe_offset(i).unsafe_store(Float32(0.0))
+        i += 1
+
+
+def _accum_grad_simd8(mut dst: List[Float32], src: List[Float32], src_off: Int, count: Int):
+    var dp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(dst.unsafe_ptr()))
+    var sp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(src.unsafe_ptr())).unsafe_offset(src_off)
+    var i = 0
+    while i + 8 <= count:
+        var v = dp.unsafe_offset(i).unsafe_load[width=8, alignment=1]() + sp.unsafe_offset(i).unsafe_load[width=8, alignment=1]()
+        dp.unsafe_offset(i).unsafe_store[width=8, alignment=1](v)
+        i += 8
+    while i < count:
+        dp.unsafe_offset(i).unsafe_store(dp.unsafe_offset(i).unsafe_load() + sp.unsafe_offset(i).unsafe_load())
+        i += 1
+    _ = len(dst); _ = len(src)
+
+
+def _gather_obs_batch(
+    obs_buf: List[Float32],
+    perm: List[Int],
+    mb_start: Int,
+    mb_len: Int,
+    obs_dim: Int,
+    mut mb_obs: List[Float32],
+):
+    """Gathers shuffled minibatch observations into contiguous `[mb_len, obs_dim]` layout (`#088`)."""
+    var sp_base = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(obs_buf.unsafe_ptr()))
+    var dp_base = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(mb_obs.unsafe_ptr()))
+    for m in range(mb_len):
+        var idx = perm[mb_start + m]
+        var sp = sp_base.unsafe_offset(idx * obs_dim)
+        var dp = dp_base.unsafe_offset(m * obs_dim)
+        var d = 0
+        while d + 8 <= obs_dim:
+            dp.unsafe_offset(d).unsafe_store[width=8, alignment=1](
+                sp.unsafe_offset(d).unsafe_load[width=8, alignment=1]()
+            )
+            d += 8
+        while d < obs_dim:
+            dp.unsafe_offset(d).unsafe_store(sp.unsafe_offset(d).unsafe_load())
+            d += 1
+    _ = len(obs_buf); _ = len(mb_obs)
+
+
+def _batched_ppo_bwd_worker(ctx_addr: Int, chunk_id: Int):
+    """`JobPool` worker accumulating batched `[m0..m1, dim]` actor + critic gradients into
+    per-chunk buffers for exact deterministic ordered reduction (`#088`)."""
+    ref ctx = Pointer[_BatchedPpoBwdCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    if chunk_id < 0 or chunk_id >= ctx.n_chunks:
+        return
+    var ga_addr = ctx.chunk_ga_addr + chunk_id * ctx.actor_params * 4
+    var gc_addr = ctx.chunk_gc_addr + chunk_id * ctx.critic_params * 4
+    _zero_slice_simd8(ga_addr, ctx.actor_params)
+    _zero_slice_simd8(gc_addr, ctx.critic_params)
+    var m0 = (chunk_id * ctx.mb_len) // ctx.n_chunks
+    var m1 = ((chunk_id + 1) * ctx.mb_len) // ctx.n_chunks
+    if m0 >= m1:
+        return
+    var dh1_addr = ctx.chunk_dh1_addr + chunk_id * ctx.hid_dim * 4
+    var dh0_addr = ctx.chunk_dh0_addr + chunk_id * ctx.hid_dim * 4
+    ref actor = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.actor_addr)[unsafe_offset=0]
+    ref critic = Pointer[_Mlp3, ImmutAnyOrigin](unsafe_from_address=ctx.critic_addr)[unsafe_offset=0]
+    actor.backward_batch_range(
+        ctx.mb_obs_addr, ctx.mb_h0_a_addr, ctx.mb_h1_a_addr, ctx.mb_dout_a_addr,
+        ga_addr, dh1_addr, dh0_addr, m0, m1,
+    )
+    critic.backward_batch_range(
+        ctx.mb_obs_addr, ctx.mb_h0_c_addr, ctx.mb_h1_c_addr, ctx.mb_dval_c_addr,
+        gc_addr, dh1_addr, dh0_addr, m0, m1,
+    )
+
+
 struct VecPolicyTrainer(Movable):
     """Bridges `VecAgentEnv` and `VecMultiAgentEnv` / `MultiAgentEnv` onto `PpoAmpTrainer`
     for closed-loop Discrete (masked Categorical), Continuous (diagonal Gaussian), and
@@ -5386,6 +5693,99 @@ struct VecPolicyTrainer(Movable):
             log_std=self.log_std,
         )
 
+    def _dispatch_batched_fwd(
+        self,
+        mb_obs: List[Float32],
+        mut mb_h0_a: List[Float32],
+        mut mb_h1_a: List[Float32],
+        mut mb_out_a: List[Float32],
+        mut mb_h0_c: List[Float32],
+        mut mb_h1_c: List[Float32],
+        mut mb_val_c: List[Float32],
+        mb_len: Int,
+        pool_address: Int,
+    ):
+        """Runs parallel batched `[mb_len, dim]` actor + critic forward passes over `JobPool` (`#088`)."""
+        var n_chunks = max(1, min(_PPO_MAX_CHUNKS, (mb_len + 3) // 4))
+        var ctx = _BatchedPpoFwdCtx(
+            Int(Pointer(to=self.trainer.actor)),
+            Int(Pointer(to=self.trainer.critic)),
+            Int(mb_obs.unsafe_ptr()),
+            Int(mb_h0_a.unsafe_ptr()),
+            Int(mb_h1_a.unsafe_ptr()),
+            Int(mb_out_a.unsafe_ptr()),
+            Int(mb_h0_c.unsafe_ptr()),
+            Int(mb_h1_c.unsafe_ptr()),
+            Int(mb_val_c.unsafe_ptr()),
+            mb_len,
+            n_chunks,
+        )
+        if pool_address != 0 and n_chunks >= 2:
+            ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, n_chunks, ctx, _batched_ppo_fwd_worker)
+        else:
+            for c in range(n_chunks):
+                _batched_ppo_fwd_worker(Int(Pointer(to=ctx)), c)
+        _ = len(mb_obs); _ = len(mb_h0_a); _ = len(mb_h1_a); _ = len(mb_out_a)
+        _ = len(mb_h0_c); _ = len(mb_h1_c); _ = len(mb_val_c)
+
+    def _dispatch_batched_bwd_reduce(
+        self,
+        mb_obs: List[Float32],
+        mb_h0_a: List[Float32],
+        mb_h1_a: List[Float32],
+        mb_dout_a: List[Float32],
+        mb_h0_c: List[Float32],
+        mb_h1_c: List[Float32],
+        mb_dval_c: List[Float32],
+        mut chunk_ga: List[Float32],
+        mut chunk_gc: List[Float32],
+        mut chunk_dh1: List[Float32],
+        mut chunk_dh0: List[Float32],
+        mut g_actor: List[Float32],
+        mut g_critic: List[Float32],
+        mb_len: Int,
+        pool_address: Int,
+    ):
+        """Runs parallel batched `[mb_len, dim]` actor + critic backward passes across `JobPool`
+        with exact deterministic ascending chunk gradient reduction (`#088`)."""
+        var n_chunks = max(1, min(_PPO_MAX_CHUNKS, (mb_len + 3) // 4))
+        var a_params = len(g_actor)
+        var c_params = len(g_critic)
+        var ctx = _BatchedPpoBwdCtx(
+            Int(Pointer(to=self.trainer.actor)),
+            Int(Pointer(to=self.trainer.critic)),
+            Int(mb_obs.unsafe_ptr()),
+            Int(mb_h0_a.unsafe_ptr()),
+            Int(mb_h1_a.unsafe_ptr()),
+            Int(mb_dout_a.unsafe_ptr()),
+            Int(mb_h0_c.unsafe_ptr()),
+            Int(mb_h1_c.unsafe_ptr()),
+            Int(mb_dval_c.unsafe_ptr()),
+            Int(chunk_ga.unsafe_ptr()),
+            Int(chunk_gc.unsafe_ptr()),
+            Int(chunk_dh1.unsafe_ptr()),
+            Int(chunk_dh0.unsafe_ptr()),
+            a_params,
+            c_params,
+            self.trainer.hid_dim,
+            mb_len,
+            n_chunks,
+        )
+        if pool_address != 0 and n_chunks >= 2:
+            ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, n_chunks, ctx, _batched_ppo_bwd_worker)
+        else:
+            for c in range(n_chunks):
+                _batched_ppo_bwd_worker(Int(Pointer(to=ctx)), c)
+        # Strictly ascending chunk reduction preserves bit-for-bit determinism across thread counts
+        for c in range(n_chunks):
+            _accum_grad_simd8(g_actor, chunk_ga, c * a_params, a_params)
+            _accum_grad_simd8(g_critic, chunk_gc, c * c_params, c_params)
+        _ = len(mb_obs); _ = len(mb_h0_a); _ = len(mb_h1_a); _ = len(mb_dout_a)
+        _ = len(mb_h0_c); _ = len(mb_h1_c); _ = len(mb_dval_c)
+        _ = len(chunk_dh1); _ = len(chunk_dh0)
+
     def _ppo_update_discrete(
         mut self,
         obs_buf: List[Float32],
@@ -5401,6 +5801,7 @@ struct VecPolicyTrainer(Movable):
         last_vals: List[Float32] = List[Float32](),
         trunc_buf: List[Bool] = List[Bool](),
         boot_val_buf: List[Float32] = List[Float32](),
+        pool_address: Int = 0,
     ) -> GymTrainMetrics:
         var obs_dim = self.trainer.obs_dim
         var act_dim = self.trainer.act_dim
@@ -5413,19 +5814,17 @@ struct VecPolicyTrainer(Movable):
         )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
-        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
-        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
-        var d_logits = List[Float32](length=act_dim, fill=Float32(0.0))
+        var a_params = self.trainer.actor.total_params()
+        var c_params = self.trainer.critic.total_params()
+        var g_actor = List[Float32](length=a_params, fill=Float32(0.0))
+        var g_critic = List[Float32](length=c_params, fill=Float32(0.0))
+        var chunk_ga = List[Float32](length=_PPO_MAX_CHUNKS * a_params, fill=Float32(0.0))
+        var chunk_gc = List[Float32](length=_PPO_MAX_CHUNKS * c_params, fill=Float32(0.0))
+        var chunk_dh1 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
+        var chunk_dh0 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
 
-        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var val_out = List[Float32](length=1, fill=Float32(0.0))
-        var d_val = List[Float32](length=1, fill=Float32(0.0))
-
-        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
-        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
+        var logits_tmp = List[Float32](length=act_dim, fill=Float32(0.0))
+        var probs_tmp = List[Float32](length=act_dim, fill=Float32(0.0))
 
         var last_p_loss = Float32(0.0)
         var last_v_loss = Float32(0.0)
@@ -5435,13 +5834,20 @@ struct VecPolicyTrainer(Movable):
         var n_ep = max(1, ppo_epochs)
         var mb_size = max(1, min(total_samples, self.minibatch_size))
         var perm = List[Int](capacity=total_samples)
+        var mb_obs = List[Float32](length=mb_size * obs_dim, fill=Float32(0.0))
         var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_logits = List[Float32](length=mb_size * act_dim, fill=Float32(0.0))
+        var mb_dlogits = List[Float32](length=mb_size * act_dim, fill=Float32(0.0))
         var mb_probs = List[Float32](length=mb_size * act_dim, fill=Float32(0.0))
         var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
         var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h0_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_val_c = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_dval_c = List[Float32](length=mb_size, fill=Float32(0.0))
 
         for _ in range(n_ep):
             self._shuffle_indices(perm, total_samples)
@@ -5456,21 +5862,22 @@ struct VecPolicyTrainer(Movable):
                 Self._zero_grad_simd8(g_actor)
                 Self._zero_grad_simd8(g_critic)
 
-                # Phase 1: forward minibatch slice and cache activations / log-probs
+                # Phase 1: gather `[mb_len, obs_dim]` & run parallel batched actor + critic forward
+                _gather_obs_batch(obs_buf, perm, mb_start, mb_len, obs_dim, mb_obs)
+                self._dispatch_batched_fwd(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_logits, mb_h0_c, mb_h1_c, mb_val_c, mb_len, pool_address
+                )
                 for m in range(mb_len):
                     var idx = perm[mb_start + m]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, logits)
-                    _masked_softmax_probs(logits, mask_buf[idx], act_dim, probs)
+                    for a in range(act_dim):
+                        logits_tmp[a] = mb_logits[m * act_dim + a]
+                    _masked_softmax_probs(logits_tmp, mask_buf[idx], act_dim, probs_tmp)
                     var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
-                    mb_new_lp[m] = log(max(Float32(1.0e-8), probs[a_taken]))
+                    mb_new_lp[m] = log(max(Float32(1.0e-8), probs_tmp[a_taken]))
                     mb_old_lp[m] = old_lp_buf[idx]
                     mb_adv[m] = adv[idx]
                     for a in range(act_dim):
-                        mb_probs[m * act_dim + a] = probs[a]
-                    for h in range(hid_dim):
-                        mb_h0_a[m * hid_dim + h] = h0_a[h]
-                        mb_h1_a[m * hid_dim + h] = h1_a[h]
+                        mb_probs[m * act_dim + a] = probs_tmp[a]
 
                 # Phase 2: SIMD8 vectorized PPO ratio, clip, KL & policy coefficient over minibatch
                 var eps_v = SIMD[DType.float32, 8](eps)
@@ -5512,10 +5919,9 @@ struct VecPolicyTrainer(Movable):
                     mb_coeff[m] = Float32(0.0) if clipped else (-ratio * a_val * inv_mb)
                     m += 1
 
-                # Phase 3: accumulate actor + critic gradients over minibatch and step Adam
+                # Phase 3: build `[mb_len, act_dim]` & `[mb_len, 1]` gradients, then parallel batched backward + deterministic reduction
                 for mi in range(mb_len):
                     var idx = perm[mb_start + mi]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
                     var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
                     var coeff = mb_coeff[mi]
                     for a in range(act_dim):
@@ -5524,18 +5930,15 @@ struct VecPolicyTrainer(Movable):
                         var g_ent = Float32(0.0)
                         if p_a > Float32(1.0e-7):
                             g_ent = ent_c * inv_mb * p_a * (log(p_a) + Float32(1.0))
-                        d_logits[a] = coeff * (one_hot - p_a) + g_ent
-                    for h in range(hid_dim):
-                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
-                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
-                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_logits, g_actor)
-
-                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                    var v_err = val_out[0] - ret[idx]
+                        mb_dlogits[mi * act_dim + a] = coeff * (one_hot - p_a) + g_ent
+                    var v_err = mb_val_c[mi] - ret[idx]
                     v_loss_acc += Float32(0.5) * v_err * v_err
-                    d_val[0] = v_err * inv_mb
-                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                    mb_dval_c[mi] = v_err * inv_mb
 
+                self._dispatch_batched_bwd_reduce(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_dlogits, mb_h0_c, mb_h1_c, mb_dval_c,
+                    chunk_ga, chunk_gc, chunk_dh1, chunk_dh0, g_actor, g_critic, mb_len, pool_address,
+                )
                 self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
                 self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
                 mb_start = mb_end
@@ -5572,8 +5975,9 @@ struct VecPolicyTrainer(Movable):
         last_vals: List[Float32] = List[Float32](),
         trunc_buf: List[Bool] = List[Bool](),
         boot_val_buf: List[Float32] = List[Float32](),
+        pool_address: Int = 0,
     ) -> GymTrainMetrics:
-        """Diagonal Gaussian clipped PPO + GAE + Adam over continuous `ActionSpec` vectors."""
+        """Parallel batched `[mb_len, dim]` diagonal Gaussian clipped PPO + GAE + Adam (`#088`)."""
         var obs_dim = self.trainer.obs_dim
         var out_dim = self.trainer.act_dim
         var cdim = max(1, min(cont_dim, out_dim))
@@ -5586,19 +5990,15 @@ struct VecPolicyTrainer(Movable):
         )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
-        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var mu_out = List[Float32](length=out_dim, fill=Float32(0.0))
-        var d_mu = List[Float32](length=out_dim, fill=Float32(0.0))
+        var a_params = self.trainer.actor.total_params()
+        var c_params = self.trainer.critic.total_params()
+        var g_actor = List[Float32](length=a_params, fill=Float32(0.0))
+        var g_critic = List[Float32](length=c_params, fill=Float32(0.0))
         var g_ls = List[Float32](length=len(self.log_std), fill=Float32(0.0))
-
-        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var val_out = List[Float32](length=1, fill=Float32(0.0))
-        var d_val = List[Float32](length=1, fill=Float32(0.0))
-
-        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
-        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
+        var chunk_ga = List[Float32](length=_PPO_MAX_CHUNKS * a_params, fill=Float32(0.0))
+        var chunk_gc = List[Float32](length=_PPO_MAX_CHUNKS * c_params, fill=Float32(0.0))
+        var chunk_dh1 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
+        var chunk_dh0 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
 
         var last_p_loss = Float32(0.0)
         var last_v_loss = Float32(0.0)
@@ -5608,13 +6008,19 @@ struct VecPolicyTrainer(Movable):
         var n_ep = max(1, ppo_epochs)
         var mb_size = max(1, min(total_samples, self.minibatch_size))
         var perm = List[Int](capacity=total_samples)
+        var mb_obs = List[Float32](length=mb_size * obs_dim, fill=Float32(0.0))
         var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_mu = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
+        var mb_dmu = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
         var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
         var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h0_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_val_c = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_dval_c = List[Float32](length=mb_size, fill=Float32(0.0))
 
         for _ in range(n_ep):
             self._shuffle_indices(perm, total_samples)
@@ -5630,25 +6036,22 @@ struct VecPolicyTrainer(Movable):
                 Self._zero_grad_simd8(g_critic)
                 Self._zero_grad_simd8(g_ls)
 
+                _gather_obs_batch(obs_buf, perm, mb_start, mb_len, obs_dim, mb_obs)
+                self._dispatch_batched_fwd(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_mu, mb_h0_c, mb_h1_c, mb_val_c, mb_len, pool_address
+                )
                 for m in range(mb_len):
                     var idx = perm[mb_start + m]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, mu_out)
                     var new_lp = Float32(0.0)
                     for d in range(cdim):
                         var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
                         var sigma = exp(ls)
                         var a_d = cont_act_buf[idx * cdim + d]
-                        var z = (a_d - mu_out[d]) / max(Float32(1.0e-4), sigma)
+                        var z = (a_d - mb_mu[m * out_dim + d]) / max(Float32(1.0e-4), sigma)
                         new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
                     mb_new_lp[m] = new_lp
                     mb_old_lp[m] = old_lp_buf[idx]
                     mb_adv[m] = adv[idx]
-                    for d in range(out_dim):
-                        mb_mu[m * out_dim + d] = mu_out[d]
-                    for h in range(hid_dim):
-                        mb_h0_a[m * hid_dim + h] = h0_a[h]
-                        mb_h1_a[m * hid_dim + h] = h1_a[h]
 
                 var eps_v = SIMD[DType.float32, 8](eps)
                 var one_v = SIMD[DType.float32, 8](1.0)
@@ -5686,29 +6089,26 @@ struct VecPolicyTrainer(Movable):
 
                 for mi in range(mb_len):
                     var idx = perm[mb_start + mi]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
                     var coeff = mb_coeff[mi]
+                    var row_off = mi * out_dim
                     for d in range(out_dim):
-                        d_mu[d] = Float32(0.0)
+                        mb_dmu[row_off + d] = Float32(0.0)
                     for d in range(cdim):
                         var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
                         var sigma = exp(ls)
                         var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
-                        var diff = cont_act_buf[idx * cdim + d] - mb_mu[mi * out_dim + d]
-                        d_mu[d] = coeff * (diff * inv_var)
+                        var diff = cont_act_buf[idx * cdim + d] - mb_mu[row_off + d]
+                        mb_dmu[row_off + d] = coeff * (diff * inv_var)
                         if d < len(g_ls):
                             g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_mb
-                    for h in range(hid_dim):
-                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
-                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
-                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_mu, g_actor)
-
-                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                    var v_err = val_out[0] - ret[idx]
+                    var v_err = mb_val_c[mi] - ret[idx]
                     v_loss_acc += Float32(0.5) * v_err * v_err
-                    d_val[0] = v_err * inv_mb
-                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                    mb_dval_c[mi] = v_err * inv_mb
 
+                self._dispatch_batched_bwd_reduce(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_dmu, mb_h0_c, mb_h1_c, mb_dval_c,
+                    chunk_ga, chunk_gc, chunk_dh1, chunk_dh0, g_actor, g_critic, mb_len, pool_address,
+                )
                 self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
                 self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
                 self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
@@ -5749,8 +6149,9 @@ struct VecPolicyTrainer(Movable):
         last_vals: List[Float32] = List[Float32](),
         trunc_buf: List[Bool] = List[Bool](),
         boot_val_buf: List[Float32] = List[Float32](),
+        pool_address: Int = 0,
     ) -> GymTrainMetrics:
-        """Joint Hybrid (`ACTION_SPACE_HYBRID`) masked Categorical + diagonal Gaussian PPO update."""
+        """Parallel batched `[mb_len, dim]` Hybrid (`ACTION_SPACE_HYBRID`) PPO update (`#088`)."""
         var obs_dim = self.trainer.obs_dim
         var out_dim = self.trainer.act_dim
         var nd = max(1, min(n_disc, out_dim))
@@ -5764,21 +6165,18 @@ struct VecPolicyTrainer(Movable):
         )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
-        var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_a = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var raw_out = List[Float32](length=out_dim, fill=Float32(0.0))
-        var d_raw = List[Float32](length=out_dim, fill=Float32(0.0))
+        var a_params = self.trainer.actor.total_params()
+        var c_params = self.trainer.critic.total_params()
+        var g_actor = List[Float32](length=a_params, fill=Float32(0.0))
+        var g_critic = List[Float32](length=c_params, fill=Float32(0.0))
+        var g_ls = List[Float32](length=len(self.log_std), fill=Float32(0.0))
+        var chunk_ga = List[Float32](length=_PPO_MAX_CHUNKS * a_params, fill=Float32(0.0))
+        var chunk_gc = List[Float32](length=_PPO_MAX_CHUNKS * c_params, fill=Float32(0.0))
+        var chunk_dh1 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
+        var chunk_dh0 = List[Float32](length=_PPO_MAX_CHUNKS * hid_dim, fill=Float32(0.0))
+
         var disc_logits = List[Float32](length=nd, fill=Float32(0.0))
         var probs = List[Float32](length=nd, fill=Float32(0.0))
-        var g_ls = List[Float32](length=len(self.log_std), fill=Float32(0.0))
-
-        var h0_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var h1_c = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var val_out = List[Float32](length=1, fill=Float32(0.0))
-        var d_val = List[Float32](length=1, fill=Float32(0.0))
-
-        var g_actor = List[Float32](length=self.trainer.actor.total_params(), fill=Float32(0.0))
-        var g_critic = List[Float32](length=self.trainer.critic.total_params(), fill=Float32(0.0))
 
         var last_p_loss = Float32(0.0)
         var last_v_loss = Float32(0.0)
@@ -5788,14 +6186,20 @@ struct VecPolicyTrainer(Movable):
         var n_ep = max(1, ppo_epochs)
         var mb_size = max(1, min(total_samples, self.minibatch_size))
         var perm = List[Int](capacity=total_samples)
+        var mb_obs = List[Float32](length=mb_size * obs_dim, fill=Float32(0.0))
         var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
         var mb_raw = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
+        var mb_draw = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
         var mb_probs = List[Float32](length=mb_size * nd, fill=Float32(0.0))
         var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
         var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h0_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_c = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_val_c = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_dval_c = List[Float32](length=mb_size, fill=Float32(0.0))
 
         for _ in range(n_ep):
             self._shuffle_indices(perm, total_samples)
@@ -5811,17 +6215,20 @@ struct VecPolicyTrainer(Movable):
                 Self._zero_grad_simd8(g_critic)
                 Self._zero_grad_simd8(g_ls)
 
+                _gather_obs_batch(obs_buf, perm, mb_start, mb_len, obs_dim, mb_obs)
+                self._dispatch_batched_fwd(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_raw, mb_h0_c, mb_h1_c, mb_val_c, mb_len, pool_address
+                )
                 for m in range(mb_len):
                     var idx = perm[mb_start + m]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, raw_out)
+                    var row_off = m * out_dim
                     for a in range(nd):
-                        disc_logits[a] = raw_out[a]
+                        disc_logits[a] = mb_raw[row_off + a]
                     _masked_softmax_probs(disc_logits, mask_buf[idx], nd, probs)
                     var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
                     var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
                     for d in range(cdim):
-                        var mu_d = raw_out[nd + d] if (nd + d) < out_dim else Float32(0.0)
+                        var mu_d = mb_raw[row_off + nd + d] if (nd + d) < out_dim else Float32(0.0)
                         var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
                         var sigma = exp(ls)
                         var z = (cont_act_buf[idx * cdim + d] - mu_d) / max(Float32(1.0e-4), sigma)
@@ -5829,13 +6236,8 @@ struct VecPolicyTrainer(Movable):
                     mb_new_lp[m] = new_lp
                     mb_old_lp[m] = old_lp_buf[idx]
                     mb_adv[m] = adv[idx]
-                    for k in range(out_dim):
-                        mb_raw[m * out_dim + k] = raw_out[k]
                     for a in range(nd):
                         mb_probs[m * nd + a] = probs[a]
-                    for h in range(hid_dim):
-                        mb_h0_a[m * hid_dim + h] = h0_a[h]
-                        mb_h1_a[m * hid_dim + h] = h1_a[h]
 
                 var eps_v = SIMD[DType.float32, 8](eps)
                 var one_v = SIMD[DType.float32, 8](1.0)
@@ -5873,39 +6275,36 @@ struct VecPolicyTrainer(Movable):
 
                 for mi in range(mb_len):
                     var idx = perm[mb_start + mi]
-                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
                     var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
                     var coeff = mb_coeff[mi]
+                    var row_off = mi * out_dim
                     for k in range(out_dim):
-                        d_raw[k] = Float32(0.0)
+                        mb_draw[row_off + k] = Float32(0.0)
                     for a in range(nd):
                         var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
                         var p_a = mb_probs[mi * nd + a]
                         var g_ent = Float32(0.0)
                         if p_a > Float32(1.0e-7):
                             g_ent = ent_c * inv_mb * p_a * (log(p_a) + Float32(1.0))
-                        d_raw[a] = coeff * (one_hot - p_a) + g_ent
+                        mb_draw[row_off + a] = coeff * (one_hot - p_a) + g_ent
                     for d in range(cdim):
                         if nd + d >= out_dim:
                             break
                         var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
                         var sigma = exp(ls)
                         var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
-                        var diff = cont_act_buf[idx * cdim + d] - mb_raw[mi * out_dim + nd + d]
-                        d_raw[nd + d] = coeff * (diff * inv_var)
+                        var diff = cont_act_buf[idx * cdim + d] - mb_raw[row_off + nd + d]
+                        mb_draw[row_off + nd + d] = coeff * (diff * inv_var)
                         if d < len(g_ls):
                             g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_mb
-                    for h in range(hid_dim):
-                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
-                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
-                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_raw, g_actor)
-
-                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                    var v_err = val_out[0] - ret[idx]
+                    var v_err = mb_val_c[mi] - ret[idx]
                     v_loss_acc += Float32(0.5) * v_err * v_err
-                    d_val[0] = v_err * inv_mb
-                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                    mb_dval_c[mi] = v_err * inv_mb
 
+                self._dispatch_batched_bwd_reduce(
+                    mb_obs, mb_h0_a, mb_h1_a, mb_draw, mb_h0_c, mb_h1_c, mb_dval_c,
+                    chunk_ga, chunk_gc, chunk_dh1, chunk_dh0, g_actor, g_critic, mb_len, pool_address,
+                )
                 self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
                 self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
                 self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
@@ -6003,7 +6402,7 @@ struct VecPolicyTrainer(Movable):
 
         return self._ppo_update_discrete(
             obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_steps, n_envs, ppo_epochs,
-            last_vals, trunc_buf, boot_val_buf,
+            last_vals, trunc_buf, boot_val_buf, pool_address,
         )
 
     def train_iteration_continuous[M: MultiAgentEnv](
@@ -6092,7 +6491,7 @@ struct VecPolicyTrainer(Movable):
 
         return self._ppo_update_continuous(
             obs_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, n_steps, n_envs, ppo_epochs,
-            last_vals, trunc_buf, boot_val_buf,
+            last_vals, trunc_buf, boot_val_buf, pool_address,
         )
 
     def train_iteration_hybrid[M: MultiAgentEnv](
@@ -6212,7 +6611,7 @@ struct VecPolicyTrainer(Movable):
         return self._ppo_update_hybrid(
             obs_buf, mask_buf, disc_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
             nd, cdim, n_steps, n_envs, ppo_epochs,
-            last_vals, trunc_buf, boot_val_buf,
+            last_vals, trunc_buf, boot_val_buf, pool_address,
         )
 
 
@@ -6552,7 +6951,7 @@ struct LeaguePolicyBridge(Movable):
             var metrics = focal_trainer._ppo_update_hybrid(
                 obs_buf, mask_buf, act_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
                 nd, cdim, steps, n_envs, ppo_epochs,
-                last_vals, trunc_buf, boot_val_buf,
+                last_vals, trunc_buf, boot_val_buf, pool_address,
             )
             self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
             self.policies[focal_idx].action_spec = use_spec.copy()
@@ -6636,7 +7035,7 @@ struct LeaguePolicyBridge(Movable):
                     last_vals[ei] = focal_trainer._eval_critic_obs(batch.obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
             var metrics = focal_trainer._ppo_update_continuous(
                 obs_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, steps, n_envs, ppo_epochs,
-                last_vals, trunc_buf, boot_val_buf,
+                last_vals, trunc_buf, boot_val_buf, pool_address,
             )
             self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
             self.policies[focal_idx].action_spec = use_spec.copy()
@@ -6711,7 +7110,7 @@ struct LeaguePolicyBridge(Movable):
 
         var metrics = focal_trainer._ppo_update_discrete(
             obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, steps, n_envs, ppo_epochs,
-            last_vals, trunc_buf, boot_val_buf,
+            last_vals, trunc_buf, boot_val_buf, pool_address,
         )
         self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
         if snapshot_every_batches > 0:

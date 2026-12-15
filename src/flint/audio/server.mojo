@@ -6216,7 +6216,7 @@ struct AudioRtEngine(Movable):
         for si in range(len(self.cycles_stem)):
             if not self.cycles_stem[si].active:
                 continue
-            ref eng = self.cycles_stem[si].engine_a
+            ref eng = self.cycles_stem[si].active_engine_ptr()[unsafe_offset=0]
             if not found_stem:
                 found_stem = True
                 var cyc = eng.now().to_float()
