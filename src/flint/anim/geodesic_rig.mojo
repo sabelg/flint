@@ -18,7 +18,8 @@ from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.detmath import PI, det_atan2, det_exp, det_pow
 from flint.core.detsort import MinHeap, f32_to_sortable_u32, sortable_u32_to_f32
-from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.core.ecs import run_parallel_ctx
+from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 
 
@@ -69,6 +70,7 @@ struct GeodesicBindResult(Copyable, Movable):
     var cor_computed: Bool
     var winding_fallback_rows: Int
     var used_parallel_dijkstra: Bool
+    var used_parallel_winding: Bool
     var vert_dists: List[Float32]
 
     def __init__(out self):
@@ -82,6 +84,7 @@ struct GeodesicBindResult(Copyable, Movable):
         self.cor_computed = False
         self.winding_fallback_rows = 0
         self.used_parallel_dijkstra = False
+        self.used_parallel_winding = False
         self.vert_dists = List[Float32]()
 
 
@@ -550,6 +553,43 @@ def _geodesic_dijkstra_bone_worker(ctx_addr: Int, bi: Int):
             vert_dists_ptr.unsafe_offset(i * c.nb + bi).unsafe_store(dist[vv])
 
 
+@fieldwise_init
+struct _WindingOpenFillCtx(Copyable, Movable):
+    var bvh_addr: Int
+    var cand_vx_addr: Int
+    var cand_vy_addr: Int
+    var cand_vz_addr: Int
+    var inside_addr: Int
+    var origin_x: Float32
+    var origin_y: Float32
+    var origin_z: Float32
+    var vs: Float32
+    var n_cand: Int
+    var chunk_size: Int
+
+
+def _winding_open_fill_worker(ctx_addr: Int, chunk_idx: Int):
+    """Parallel open-mesh solid-angle winding evaluation chunk worker (#052).
+    Evaluates `WindingBvh.eval_winding` on disjoint candidate voxels with bit-identical results."""
+    ref ctx = Pointer[_WindingOpenFillCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var start = chunk_idx * ctx.chunk_size
+    if start >= ctx.n_cand:
+        return
+    var end = min(ctx.n_cand, start + ctx.chunk_size)
+    ref bvh = Pointer[WindingBvh, ImmutAnyOrigin](unsafe_from_address=ctx.bvh_addr)[unsafe_offset=0]
+    var vx_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vx_addr)
+    var vy_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vy_addr)
+    var vz_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.cand_vz_addr)
+    var inside_ptr = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx.inside_addr)
+    var vs = ctx.vs
+    for k in range(start, end):
+        var wx = ctx.origin_x + (Float32(vx_ptr[unsafe_offset=k]) + Float32(0.5)) * vs
+        var wy = ctx.origin_y + (Float32(vy_ptr[unsafe_offset=k]) + Float32(0.5)) * vs
+        var wz = ctx.origin_z + (Float32(vz_ptr[unsafe_offset=k]) + Float32(0.5)) * vs
+        var wn = bvh.eval_winding(Vec3(wx, wy, wz))
+        inside_ptr[unsafe_offset=k] = UInt8(1) if abs(wn) >= Float32(0.45) else UInt8(0)
+
+
 def bind_mesh_geodesic_voxel(
     src: NativeMesh,
     bones: List[RigBoneSegment],
@@ -560,14 +600,17 @@ def bind_mesh_geodesic_voxel(
     compute_cor_pivots: Bool = True,
     use_sparse: Bool = False,
     pool_address: Int = 0,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ) -> GeodesicBindResult:
     """Auto-skins any unrigged `NativeMesh` to `bones` via 26-neighbor interior Geodesic Dijkstra.
 
     Supports resolutions up to `256^3` via sparse-hash voxel indexing (`grid_resolution > 48` or
     `use_sparse=True`), winding-number-aware solid classification (preventing exterior leaks on
-    open/non-watertight meshes), binary-heap Dijkstra, continuous `det_pow` falloff, mesh-graph
-    Laplacian weight smoothing, and Le & Hodgins (2016) CoR pivot export (`res.mesh.centers`).
+    open/non-watertight meshes, parallelized via `JobPool` + `run_parallel_ctx`), binary-heap
+    Dijkstra, continuous `det_pow` falloff, mesh-graph Laplacian weight smoothing, and
+    Le & Hodgins (2016) CoR pivot export (`res.mesh.centers`).
     """
+    var eff_pool_addr = Int(pool_opt.value()) if pool_opt else pool_address
     var res = GeodesicBindResult()
     res.mesh = src.copy()
     var vc = res.mesh.vertex_count()
@@ -696,12 +739,15 @@ def bind_mesh_geodesic_voxel(
                     row_hit_sign[ri].append(hit[2])
 
     # 2b. Winding-number-aware interior solid fill along active (vy, vz) scanlines
-    var winding_bvh = WindingBvh()
+    #     Closed rows (`net_w == 0`) fill directly; non-watertight open rows (`net_w != 0`)
+    #     collect candidate voxels and evaluate `WindingBvh.eval_winding` in parallel via
+    #     `run_parallel_ctx` when a ready `JobPool` is supplied (bit-identical vs serial, #052).
+    var open_cand_vx = List[Int]()
+    var open_cand_vy = List[Int]()
+    var open_cand_vz = List[Int]()
     for ri in range(len(row_vy)):
         var vy = row_vy[ri]
         var vz = row_vz[ri]
-        var wy = origin.y + (Float32(vy) + Float32(0.5)) * vs
-        var wz = origin.z + (Float32(vz) + Float32(0.5)) * vs
         var n_hits = len(row_hit_x[ri])
         var lo_x = max(1, row_min_vx[ri])
         var hi_x = min(nx - 2, row_max_vx[ri])
@@ -747,29 +793,71 @@ def bind_mesh_geodesic_voxel(
                         else:
                             dense_idx[(vy * nz + vz) * nx + vx] = uid
         elif net_w != 0:
-            # Non-watertight/open mesh row: use O(log T) BVH-accelerated solid-angle winding number
-            if len(winding_bvh.nodes) == 0:
-                winding_bvh = WindingBvh.build(res.mesh.positions, res.mesh.indices)
+            # Non-watertight/open mesh row: scan full X span `[1, nx - 2]` because a missing wall
+            # leaves `row_min_vx..row_max_vx` one-sided; O(log T) WindingBvh rejects exterior air (#052).
             res.winding_fallback_rows += 1
-            for vx in range(lo_x, hi_x + 1):
+            for vx in range(1, nx - 1):
                 var already: Bool
                 if sparse_mode:
                     already = _pack_voxel_key(vx, vy, vz) in voxel_map
                 else:
                     already = dense_idx[(vy * nz + vz) * nx + vx] >= 0
-                if already:
-                    continue
-                var wx = origin.x + (Float32(vx) + Float32(0.5)) * vs
+                if not already:
+                    open_cand_vx.append(vx)
+                    open_cand_vy.append(vy)
+                    open_cand_vz.append(vz)
+
+    var n_open_cand = len(open_cand_vx)
+    if n_open_cand > 0:
+        var winding_bvh = WindingBvh.build(res.mesh.positions, res.mesh.indices)
+        var open_cand_inside = List[UInt8](length=n_open_cand, fill=UInt8(0))
+        var run_par_winding = False
+        if eff_pool_addr != 0 and n_open_cand >= 2:
+            ref wpool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=eff_pool_addr)[unsafe_offset=0]
+            if wpool.ready():
+                run_par_winding = True
+        if run_par_winding:
+            ref wpool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=eff_pool_addr)[unsafe_offset=0]
+            var n_chunks = min(n_open_cand, max(2, (wpool.workers + 1) * 4))
+            var chunk_size = (n_open_cand + n_chunks - 1) // n_chunks
+            var actual_chunks = (n_open_cand + chunk_size - 1) // chunk_size
+            var wctx = _WindingOpenFillCtx(
+                Int(Pointer(to=winding_bvh)),
+                Int(open_cand_vx.unsafe_ptr()),
+                Int(open_cand_vy.unsafe_ptr()),
+                Int(open_cand_vz.unsafe_ptr()),
+                Int(open_cand_inside.unsafe_ptr()),
+                origin.x,
+                origin.y,
+                origin.z,
+                vs,
+                n_open_cand,
+                chunk_size,
+            )
+            run_parallel_ctx(wpool, actual_chunks, wctx, _winding_open_fill_worker)
+            _ = len(winding_bvh.nodes) + len(open_cand_vx) + len(open_cand_vy) + len(open_cand_vz) + len(open_cand_inside)
+            res.used_parallel_winding = True
+        else:
+            for k in range(n_open_cand):
+                var wx = origin.x + (Float32(open_cand_vx[k]) + Float32(0.5)) * vs
+                var wy = origin.y + (Float32(open_cand_vy[k]) + Float32(0.5)) * vs
+                var wz = origin.z + (Float32(open_cand_vz[k]) + Float32(0.5)) * vs
                 var wn = winding_bvh.eval_winding(Vec3(wx, wy, wz))
                 if abs(wn) >= Float32(0.45):
-                    var uid = len(vox_x)
-                    vox_x.append(vx)
-                    vox_y.append(vy)
-                    vox_z.append(vz)
-                    if sparse_mode:
-                        voxel_map[_pack_voxel_key(vx, vy, vz)] = uid
-                    else:
-                        dense_idx[(vy * nz + vz) * nx + vx] = uid
+                    open_cand_inside[k] = UInt8(1)
+        for k in range(n_open_cand):
+            if open_cand_inside[k] != 0:
+                var vx = open_cand_vx[k]
+                var vy = open_cand_vy[k]
+                var vz = open_cand_vz[k]
+                var uid = len(vox_x)
+                vox_x.append(vx)
+                vox_y.append(vy)
+                vox_z.append(vz)
+                if sparse_mode:
+                    voxel_map[_pack_voxel_key(vx, vy, vz)] = uid
+                else:
+                    dense_idx[(vy * nz + vz) * nx + vx] = uid
 
     var n_occ = len(vox_x)
     res.occupied_voxels = n_occ
@@ -860,8 +948,8 @@ def bind_mesh_geodesic_voxel(
     var inf_d = Float32(1.0e12)
     var vert_dists = List[Float32](length=vc * nb, fill=inf_d)
 
-    if pool_address != 0 and nb >= 2:
-        ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+    if eff_pool_addr != 0 and nb >= 2:
+        ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=eff_pool_addr)[unsafe_offset=0]
         var d_ctx = _GeodesicBoneDijkstraCtx(
             Int(Pointer(to=bones)),
             Int(Pointer(to=vox_x)),
@@ -1047,10 +1135,12 @@ def bind_mesh_geodesic_voxel(
                     w8[i * 8 + k] = res.mesh.weights[i * 4 + k]
                     j8[i * 8 + 4 + k] = res.mesh.joints_extra[i * 4 + k]
                     w8[i * 8 + 4 + k] = res.mesh.weights_extra[i * 4 + k]
-            res.mesh.centers = compute_cor_n(res.mesh.positions, res.mesh.indices, j8, w8, 8)
+            res.mesh.centers = compute_cor_n(
+                res.mesh.positions, res.mesh.indices, j8, w8, 8, pool_address=eff_pool_addr
+            )
         else:
             res.mesh.centers = compute_cor(
-                res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights
+                res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights, pool_address=eff_pool_addr
             )
         res.cor_computed = len(res.mesh.centers) == vc * 3
     else:
@@ -1071,7 +1161,7 @@ def bind_mesh_geodesic_voxel_parallel(
     compute_cor_pivots: Bool = True,
     use_sparse: Bool = False,
 ) -> GeodesicBindResult:
-    """Convenience wrapper dispatching `bind_mesh_geodesic_voxel` per-bone CSR Dijkstra on `pool` (#052)."""
+    """Convenience wrapper dispatching `bind_mesh_geodesic_voxel` open-mesh winding & per-bone CSR Dijkstra on `pool` (#052)."""
     var out = bind_mesh_geodesic_voxel(
         src,
         bones,
@@ -1087,9 +1177,98 @@ def bind_mesh_geodesic_voxel_parallel(
     return out^
 
 
-def fit_skeleton_to_mesh_interior(src: NativeMesh, mut bones: List[RigBoneSegment]) -> Int:
+def _fit_interior_point(
+    pt: Vec3,
+    search_r: Float32,
+    vc: Int,
+    positions: List[Float32],
+    lo: Vec3,
+    hi: Vec3,
+    wbvh: WindingBvh,
+) -> Tuple[Vec3, Bool]:
+    var wn = abs(wbvh.eval_winding(pt))
+    # Gather local mesh vertices within search radius to find true local medial centroid
+    var r2 = search_r * search_r
+    var sum_p = Vec3(0.0, 0.0, 0.0)
+    var w_sum = Float32(0.0)
+    var nearest = pt
+    var best_d2 = Float32(1.0e30)
+    for vi in range(vc):
+        var vp = Vec3(positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2])
+        var d2 = (vp - pt).length_squared()
+        if d2 < best_d2:
+            best_d2 = d2
+            nearest = vp
+        if d2 <= r2:
+            var w = Float32(1.0) / (sqrt(d2) + search_r * Float32(0.25))
+            sum_p = sum_p + vp * w
+            w_sum += w
+    if w_sum > Float32(1.0e-6):
+        var cand = sum_p * (Float32(1.0) / w_sum)
+        var wn_c = abs(wbvh.eval_winding(cand))
+        if wn_c >= Float32(0.35):
+            # Blend toward local medial centroid (stronger pull when initial point was outside)
+            var alpha = Float32(0.85) if wn < Float32(0.35) else Float32(0.35)
+            var fitted = pt * (Float32(1.0) - alpha) + cand * alpha
+            if abs(wbvh.eval_winding(fitted)) >= Float32(0.35):
+                return (fitted, True)
+            return (cand, True)
+    if wn < Float32(0.35):
+        # Pull exterior joint inward along line toward mesh centroid / nearest surface
+        var mesh_mid = (lo + hi) * Float32(0.5)
+        var base = nearest * Float32(0.75) + mesh_mid * Float32(0.25)
+        for s in range(1, 6):
+            var t = Float32(s) * Float32(0.2)
+            var cand = nearest * (Float32(1.0) - t) + mesh_mid * t
+            if abs(wbvh.eval_winding(cand)) >= Float32(0.35):
+                return (cand, True)
+        return (base, True)
+    return (pt, False)
+
+
+@fieldwise_init
+struct _FitInteriorCtx(Copyable, Movable):
+    var positions_addr: Int
+    var wbvh_addr: Int
+    var in_pts_addr: Int
+    var in_sr_addr: Int
+    var out_pts_addr: Int
+    var out_changed_addr: Int
+    var lo: Vec3
+    var hi: Vec3
+    var vc: Int
+
+
+def _fit_interior_endpoint_worker(ctx_addr: Int, ep_idx: Int):
+    """Per-endpoint interior winding & centroid query worker for `fit_skeleton_to_mesh_interior` (#052)."""
+    ref ctx = Pointer[_FitInteriorCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref positions = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.positions_addr)[unsafe_offset=0]
+    ref wbvh = Pointer[WindingBvh, ImmutAnyOrigin](unsafe_from_address=ctx.wbvh_addr)[unsafe_offset=0]
+    var in_pts = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=ctx.in_pts_addr)
+    var in_sr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.in_sr_addr)
+    var out_pts = Pointer[Vec3, MutAnyOrigin](unsafe_from_address=ctx.out_pts_addr)
+    var out_changed = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx.out_changed_addr)
+    var res = _fit_interior_point(
+        in_pts[unsafe_offset=ep_idx],
+        in_sr[unsafe_offset=ep_idx],
+        ctx.vc,
+        positions,
+        ctx.lo,
+        ctx.hi,
+        wbvh,
+    )
+    out_pts[unsafe_offset=ep_idx] = res[0]
+    out_changed[unsafe_offset=ep_idx] = UInt8(1) if res[1] else UInt8(0)
+
+
+def fit_skeleton_to_mesh_interior(
+    src: NativeMesh,
+    mut bones: List[RigBoneSegment],
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
+) -> Int:
     """Fits skeleton bone heads/tails to the mesh's actual interior geometry using `WindingBvh`
     and local cross-sectional vertex centroids rather than uniform AABB scaling (#052).
+    Parallelizes endpoint queries across `pool_opt` via `run_parallel_ctx` (bit-identical vs serial).
     Returns the number of bone endpoints snapped/refined to the mesh interior."""
     var vc = src.vertex_count()
     var nb = len(bones)
@@ -1106,56 +1285,49 @@ def fit_skeleton_to_mesh_interior(src: NativeMesh, mut bones: List[RigBoneSegmen
     var diag = max(Float32(1.0e-3), ext.length())
     var wbvh = WindingBvh.build(src.positions, src.indices)
 
-    def _fit_point(pt: Vec3, search_r: Float32) capturing -> Tuple[Vec3, Bool]:
-        var wn = abs(wbvh.eval_winding(pt))
-        # Gather local mesh vertices within search radius to find true local medial centroid
-        var r2 = search_r * search_r
-        var sum_p = Vec3(0.0, 0.0, 0.0)
-        var w_sum = Float32(0.0)
-        var nearest = pt
-        var best_d2 = Float32(1.0e30)
-        for vi in range(vc):
-            var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
-            var d2 = (vp - pt).length_squared()
-            if d2 < best_d2:
-                best_d2 = d2
-                nearest = vp
-            if d2 <= r2:
-                var w = Float32(1.0) / (sqrt(d2) + search_r * Float32(0.25))
-                sum_p = sum_p + vp * w
-                w_sum += w
-        if w_sum > Float32(1.0e-6):
-            var cand = sum_p * (Float32(1.0) / w_sum)
-            var wn_c = abs(wbvh.eval_winding(cand))
-            if wn_c >= Float32(0.35):
-                # Blend toward local medial centroid (stronger pull when initial point was outside)
-                var alpha = Float32(0.85) if wn < Float32(0.35) else Float32(0.35)
-                var fitted = pt * (Float32(1.0) - alpha) + cand * alpha
-                if abs(wbvh.eval_winding(fitted)) >= Float32(0.35):
-                    return (fitted, True)
-                return (cand, True)
-        if wn < Float32(0.35):
-            # Pull exterior joint inward along line toward mesh centroid / nearest surface
-            var mesh_mid = (lo + hi) * Float32(0.5)
-            var base = nearest * Float32(0.75) + mesh_mid * Float32(0.25)
-            for s in range(1, 6):
-                var t = Float32(s) * Float32(0.2)
-                var cand = nearest * (Float32(1.0) - t) + mesh_mid * t
-                if abs(wbvh.eval_winding(cand)) >= Float32(0.35):
-                    return (cand, True)
-            return (base, True)
-        return (pt, False)
+    var n_ep = nb * 2
+    var in_pts = List[Vec3](capacity=n_ep)
+    var in_sr = List[Float32](capacity=n_ep)
+    for bi in range(nb):
+        var sr = max(bones[bi].radius * Float32(2.2), diag * Float32(0.10))
+        in_pts.append(bones[bi].head)
+        in_sr.append(sr)
+        in_pts.append(bones[bi].tail)
+        in_sr.append(sr)
+    var out_pts = List[Vec3](length=n_ep, fill=Vec3())
+    var out_changed = List[UInt8](length=n_ep, fill=UInt8(0))
+
+    var run_par = False
+    if n_ep >= 2 and pool_opt:
+        if pool_opt.value()[].ready():
+            run_par = True
+    if run_par:
+        var fctx = _FitInteriorCtx(
+            Int(Pointer(to=src.positions)),
+            Int(Pointer(to=wbvh)),
+            Int(in_pts.unsafe_ptr()),
+            Int(in_sr.unsafe_ptr()),
+            Int(out_pts.unsafe_ptr()),
+            Int(out_changed.unsafe_ptr()),
+            lo,
+            hi,
+            vc,
+        )
+        run_parallel_ctx(pool_opt.value()[], n_ep, fctx, _fit_interior_endpoint_worker)
+        _ = len(wbvh.nodes) + len(in_pts) + len(in_sr) + len(out_pts) + len(out_changed) + len(src.positions)
+    else:
+        for ep in range(n_ep):
+            var r = _fit_interior_point(in_pts[ep], in_sr[ep], vc, src.positions, lo, hi, wbvh)
+            out_pts[ep] = r[0]
+            out_changed[ep] = UInt8(1) if r[1] else UInt8(0)
 
     var refined = 0
     for bi in range(nb):
-        var sr = max(bones[bi].radius * Float32(2.2), diag * Float32(0.10))
-        var fh = _fit_point(bones[bi].head, sr)
-        bones[bi].head = fh[0]
-        if fh[1]:
+        bones[bi].head = out_pts[bi * 2]
+        if out_changed[bi * 2] != 0:
             refined += 1
-        var ft = _fit_point(bones[bi].tail, sr)
-        bones[bi].tail = ft[0]
-        if ft[1]:
+        bones[bi].tail = out_pts[bi * 2 + 1]
+        if out_changed[bi * 2 + 1] != 0:
             refined += 1
         # Keep non-degenerate bone length
         if (bones[bi].tail - bones[bi].head).length() < diag * Float32(0.01):
@@ -1291,7 +1463,11 @@ def _reeb_cluster_triangles(
     return comps^
 
 
-def extract_medial_skeleton_from_mesh(src: NativeMesh, num_segments: Int = 6) -> List[RigBoneSegment]:
+def extract_medial_skeleton_from_mesh(
+    src: NativeMesh,
+    num_segments: Int = 6,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
+) -> List[RigBoneSegment]:
     """Extracts a data-driven branching medial-axis bone hierarchy directly from `src` via
     mesh-topology connected-component slab clustering, Reeb-graph fork detection, and
     perpendicular lateral protrusion limb extraction (#052)."""
@@ -1766,7 +1942,7 @@ def extract_medial_skeleton_from_mesh(src: NativeMesh, num_segments: Int = 6) ->
                     emitted_tips.append(tip_pt)
 
     _ = has_fork
-    _ = fit_skeleton_to_mesh_interior(src, bones)
+    _ = fit_skeleton_to_mesh_interior(src, bones, pool_opt=pool_opt)
     return bones^
 
 

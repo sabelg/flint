@@ -108,6 +108,7 @@ struct RigPipeResult(Copyable, Movable):
     var voxel_res_used: Int
     var sparse_voxel_mode: Bool
     var used_parallel_dijkstra: Bool
+    var reused_external_pool: Bool
     var interior_fitted_joints: Int
     var autorig_mode: String
 
@@ -136,6 +137,7 @@ struct RigPipeResult(Copyable, Movable):
         self.voxel_res_used = 0
         self.sparse_voxel_mode = False
         self.used_parallel_dijkstra = False
+        self.reused_external_pool = False
         self.interior_fitted_joints = 0
         self.autorig_mode = ""
 
@@ -164,6 +166,7 @@ struct RigPipeResult(Copyable, Movable):
         self.voxel_res_used = copy.voxel_res_used
         self.sparse_voxel_mode = copy.sparse_voxel_mode
         self.used_parallel_dijkstra = copy.used_parallel_dijkstra
+        self.reused_external_pool = copy.reused_external_pool
         self.interior_fitted_joints = copy.interior_fitted_joints
         self.autorig_mode = copy.autorig_mode
 
@@ -415,7 +418,7 @@ def _is_reeb_limb_name(name: String) -> Bool:
     return _starts_with(name, "reeb_limb_") or _starts_with(name, "reeb_branch_")
 
 
-def _compute_mesh_cor(mesh: NativeMesh) -> List[Float32]:
+def _compute_mesh_cor(mesh: NativeMesh, pool_address: Int = 0) -> List[Float32]:
     """Computes bind-space Center-of-Rotation pivots using full 8-influence `compute_cor_n`
     when `joints_extra`/`weights_extra` are present, otherwise 4-influence `compute_cor`."""
     var vc = mesh.vertex_count()
@@ -430,8 +433,8 @@ def _compute_mesh_cor(mesh: NativeMesh) -> List[Float32]:
                 w8[i * 8 + k] = mesh.weights[i * 4 + k]
                 j8[i * 8 + 4 + k] = mesh.joints_extra[i * 4 + k]
                 w8[i * 8 + 4 + k] = mesh.weights_extra[i * 4 + k]
-        return compute_cor_n(mesh.positions, mesh.indices, j8, w8, 8)
-    return compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
+        return compute_cor_n(mesh.positions, mesh.indices, j8, w8, 8, pool_address=pool_address)
+    return compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights, pool_address=pool_address)
 
 
 struct _UnifiedSkinMap(Copyable, Movable):
@@ -1133,6 +1136,7 @@ def extract_rig_pipe_from_native_model(
     mut bones: List[RigBoneSegment],
     mut rig: FrigRigDef,
     mut res: RigPipeResult,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ) -> Bool:
     """Extracts unified Y-up skeleton bones across ALL `mdl.skins[0..N-1]`, `.flrig` v2
     `FrigRigDef` (preserving per-joint authored `inverse_bind` matrices & emitting Reeb/humanoid
@@ -1146,8 +1150,9 @@ def extract_rig_pipe_from_native_model(
         return False
 
     var bound_m = _merge_world_baked_meshes(mdl)
+    var cor_pool_addr = Int(pool_opt.value()) if pool_opt else 0
     if len(bound_m.centers) != bound_m.vertex_count() * 3 and bound_m.vertex_count() > 0:
-        bound_m.centers = _compute_mesh_cor(bound_m)
+        bound_m.centers = _compute_mesh_cor(bound_m, pool_address=cor_pool_addr)
     res.bound_vertices = bound_m.vertex_count()
     res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
     res.bound_mesh = bound_m^
@@ -1247,24 +1252,55 @@ def autorig_mesh_to_flrig(
     src_mesh: NativeMesh,
     template_kind: String = "humanoid",
     grid_resolution: Int = 32,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ) -> RigPipeResult:
     """Fits a template skeleton to `src_mesh` bounds, binds via `bind_mesh_geodesic_voxel`
-    (with 8-influence + CoR), and compiles a `.flrig` v2 binary."""
+    (with 8-influence + CoR), and compiles a `.flrig` v2 binary, reusing `pool_opt` when provided (#052)."""
     var script = (
         "template " + template_kind
         + " | autorig " + template_kind + " " + String(max(12, min(128, grid_resolution)))
         + " | build_flrig " + template_kind
     )
-    return eval_rig_pipe_with_mesh(script, src_mesh)
+    return eval_rig_pipe_with_mesh(script, src_mesh, pool_opt=pool_opt)
 
 
-def eval_rig_pipe(script: String) -> RigPipeResult:
-    """Parses and executes a `|`-separated Rig-Pipe DSL expression."""
-    return eval_rig_pipe_with_mesh(script, NativeMesh())
+def bind_mesh_to_flrig(
+    src_mesh: NativeMesh,
+    template_kind: String = "humanoid",
+    grid_resolution: Int = 32,
+    falloff_power: Float32 = Float32(3.5),
+    smooth_iterations: Int = 2,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
+) -> RigPipeResult:
+    """Binds `src_mesh` to a template skeleton via `bind_geodesic` and compiles `.flrig` v2,
+    reusing `pool_opt` when provided (#052)."""
+    var script = (
+        "template " + template_kind
+        + " | bind_geodesic "
+        + String(max(12, min(128, grid_resolution)))
+        + " " + String(Float64(falloff_power))
+        + " " + String(max(0, smooth_iterations))
+        + " | build_flrig " + template_kind
+    )
+    return eval_rig_pipe_with_mesh(script, src_mesh, pool_opt=pool_opt)
 
 
-def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResult:
-    """End-to-end mesh-to-`.flrig` v2 Rig-Pipe DSL compiler and kinematic evaluator."""
+def eval_rig_pipe(
+    script: String,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
+) -> RigPipeResult:
+    """Parses and executes a `|`-separated Rig-Pipe DSL expression, optionally reusing `pool_opt` (#052)."""
+    return eval_rig_pipe_with_mesh(script, NativeMesh(), pool_opt=pool_opt)
+
+
+def eval_rig_pipe_with_mesh(
+    script: String,
+    src_mesh: NativeMesh,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
+) -> RigPipeResult:
+    """End-to-end mesh-to-`.flrig` v2 Rig-Pipe DSL compiler and kinematic evaluator.
+    When `pool_opt` points to a ready `JobPool`, reuses it across `autorig` / `bind_geodesic` /
+    `fit_skeleton_to_mesh_interior` / CoR without spawning or stopping a temporary pool (#052)."""
     var res = RigPipeResult()
     var chain = IkChain()
     var active_mesh = src_mesh.copy()
@@ -1272,6 +1308,12 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
     var rig = FrigRigDef()
     var constraints = List[RigConstraint]()
     var stages = _split_char(script, UInt8(124))  # '|'
+    var has_ext_pool = False
+    if pool_opt:
+        if pool_opt.value()[].ready():
+            has_ext_pool = True
+    var local_pool = JobPool()
+    var local_pool_started = False
 
     for si in range(len(stages)):
         var toks = _tokenize_ws(stages[si])
@@ -1333,7 +1375,10 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                             if sk_name == "glb_skin" and mdl.skins[sk_i].name.byte_length() > 0:
                                 sk_name = mdl.skins[sk_i].name
                     if has_any_skin:
-                        if extract_rig_pipe_from_native_model(mdl, sk_name, bones, rig, res):
+                        var glb_pool_opt = pool_opt if has_ext_pool else Optional[Pointer[JobPool, MutAnyOrigin]](None)
+                        if extract_rig_pipe_from_native_model(mdl, sk_name, bones, rig, res, pool_opt=glb_pool_opt):
+                            if has_ext_pool:
+                                res.reused_external_pool = True
                             active_mesh = res.bound_mesh.copy()
                             res.rig = rig.copy()
                             res.flrig_bytes = save_flrig_bytes(res.rig)
@@ -1363,8 +1408,18 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 _ = lvl.add_box(Vec3(-0.30, 0.88, -0.12), Vec3(0.30, 1.48, 0.12))
                 active_mesh = lvl.build_mesh()
 
-            var pool = JobPool()
-            _ = pool.start(max(2, min(8, default_worker_count())))
+            var eff_pool_addr: Int
+            if has_ext_pool:
+                eff_pool_addr = Int(pool_opt.value())
+                res.reused_external_pool = True
+            else:
+                if not local_pool_started:
+                    _ = local_pool.start(max(2, min(8, default_worker_count())))
+                    local_pool_started = True
+                eff_pool_addr = Int(Pointer(to=local_pool))
+            var eff_pool_ptr = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=eff_pool_addr)
+            var eff_pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = eff_pool_ptr
+
             var used_unirig_ml = False
             var used_mia_ml = False
             if kind == "unirig" and len(toks) > 2 and file_size(toks[2] + "/unirig_skel_encoder.onnx") > 0:
@@ -1383,7 +1438,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     var ur_mdl = unirig_rig_native_model(
                         ur, src_mdl, UrGenConfig.greedy(), centers=True, cleanup=True
                     )
-                    if extract_rig_pipe_from_native_model(ur_mdl, "unirig", bones, rig, res):
+                    if extract_rig_pipe_from_native_model(ur_mdl, "unirig", bones, rig, res, pool_opt=eff_pool_opt):
                         res.autorig_mode = "unirig_onnx"
                         used_unirig_ml = True
                 except:
@@ -1402,7 +1457,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     var mia_mdl = rig_native_model(
                         mia, src_mdl, rest=True, seed=0, centers=True, cleanup=True
                     )
-                    if extract_rig_pipe_from_native_model(mia_mdl, "mia", bones, rig, res):
+                    if extract_rig_pipe_from_native_model(mia_mdl, "mia", bones, rig, res, pool_opt=eff_pool_opt):
                         res.autorig_mode = "mia_onnx"
                         used_mia_ml = True
                 except:
@@ -1411,7 +1466,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
             if not used_unirig_ml and not used_mia_ml:
                 if kind == "medial" or kind == "auto" or kind == "unirig":
                     # Pure geometry-driven medial skeleton extracted directly from the mesh (#052)
-                    bones = extract_medial_skeleton_from_mesh(active_mesh, num_segments=6)
+                    bones = extract_medial_skeleton_from_mesh(active_mesh, num_segments=6, pool_opt=eff_pool_opt)
                     res.joints.clear()
                     res.edges_a.clear()
                     res.edges_b.clear()
@@ -1451,7 +1506,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                             bones[bi].head = Vec3(m_cx + (bones[bi].head.x - b_cx) * sc, mlo.y + (bones[bi].head.y - blo.y) * sc, m_cz + (bones[bi].head.z - b_cz) * sc)
                             bones[bi].tail = Vec3(m_cx + (bones[bi].tail.x - b_cx) * sc, mlo.y + (bones[bi].tail.y - blo.y) * sc, m_cz + (bones[bi].tail.z - b_cz) * sc)
                             bones[bi].radius = max(Float32(0.015), bones[bi].radius * sc)
-                        res.interior_fitted_joints = fit_skeleton_to_mesh_interior(active_mesh, bones)
+                        res.interior_fitted_joints = fit_skeleton_to_mesh_interior(active_mesh, bones, pool_opt=eff_pool_opt)
                         res.joints.clear()
                         for bi in range(len(bones)):
                             res.joints.append(bones[bi].head)
@@ -1472,7 +1527,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         j_flat.append(mid.z)
                     var vox_g = max(12, min(64, grid_res))
                     try:
-                        var vskin_w = voxel_skin(pool, active_mesh.positions, active_mesh.indices, j_flat, g=vox_g)
+                        var vskin_w = voxel_skin(eff_pool_ptr[], active_mesh.positions, active_mesh.indices, j_flat, g=vox_g)
                         if len(vskin_w) == active_mesh.vertex_count() * len(bones):
                             var j4 = List[UInt16]()
                             var w4 = List[Float32]()
@@ -1484,7 +1539,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                             vmesh.weights = w4^
                             vmesh.joints_extra = j_ex^
                             vmesh.weights_extra = w_ex^
-                            vmesh.centers = _compute_mesh_cor(vmesh)
+                            vmesh.centers = _compute_mesh_cor(vmesh, pool_address=eff_pool_addr)
                             res.bound_vertices = vmesh.vertex_count()
                             res.cor_computed = len(vmesh.centers) == res.bound_vertices * 3
                             res.bound_mesh = vmesh^
@@ -1499,7 +1554,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
 
                 if not used_voxel_skin:
                     var bound = bind_mesh_geodesic_voxel_parallel(
-                        pool,
+                        eff_pool_ptr[],
                         active_mesh,
                         bones,
                         grid_resolution=grid_res,
@@ -1515,7 +1570,6 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     res.sparse_voxel_mode = bound.sparse_mode
                     res.used_parallel_dijkstra = bound.used_parallel_dijkstra
                 _compile_flrig_from_state(kind, bones, rig, constraints, res)
-            pool.stop()
             res.rig = rig.copy()
             res.flrig_bytes = save_flrig_bytes(res.rig)
             res.has_flrig = len(res.flrig_bytes) >= 16
@@ -1539,10 +1593,18 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     bones = _bones_from_res_joints(res)
                 else:
                     _build_template_skeleton("humanoid", bones, rig, res)
-            var pool = JobPool()
-            _ = pool.start(max(2, min(8, default_worker_count())))
+            var eff_pool_addr: Int
+            if has_ext_pool:
+                eff_pool_addr = Int(pool_opt.value())
+                res.reused_external_pool = True
+            else:
+                if not local_pool_started:
+                    _ = local_pool.start(max(2, min(8, default_worker_count())))
+                    local_pool_started = True
+                eff_pool_addr = Int(Pointer(to=local_pool))
+            var eff_pool_ptr = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=eff_pool_addr)
             var bound = bind_mesh_geodesic_voxel_parallel(
-                pool,
+                eff_pool_ptr[],
                 active_mesh,
                 bones,
                 grid_resolution=grid_res,
@@ -1550,7 +1612,6 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 smooth_iterations=smooth_it,
                 compute_cor_pivots=True,
             )
-            pool.stop()
             res.bound_mesh = bound.mesh.copy()
             res.has_bound_mesh = True
             res.bound_vertices = bound.bound_vertices
@@ -1789,6 +1850,8 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
             res.ok = False
             res.errors.append("unknown_op:" + op)
 
+    if local_pool_started:
+        local_pool.stop()
     return res^
 
 

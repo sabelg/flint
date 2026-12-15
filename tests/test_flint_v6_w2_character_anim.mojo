@@ -46,6 +46,8 @@ from flint.anim.flrig import (
     FRIG_FOURCC,
     FRIG_IK_FABRIK,
     FRIG_IK_ROLE_ARM,
+    FRIG_IK_ROLE_LEG,
+    FRIG_IK_SDLS,
     FRIG_IK_TWO_BONE,
     FRIG_VERSION,
     FrigConstraintDef,
@@ -64,6 +66,7 @@ from flint.anim.geodesic_rig import (
     bind_mesh_geodesic_voxel,
     bind_mesh_geodesic_voxel_parallel,
     extract_medial_skeleton_from_mesh,
+    fit_skeleton_to_mesh_interior,
     solid_angle_winding_number,
 )
 from flint.ml.unirig_skin import voxel_geodesic
@@ -72,7 +75,9 @@ from flint.anim.graph import (
     BLEND_NODE_STATE_MACHINE,
     BlendNodeDef,
     BlendSample2DDef,
+    BlendSampleDef,
     BlendSpace2DDef,
+    BlendSpaceDef,
     Condition,
     LayerDef,
     OP_EQ,
@@ -185,6 +190,7 @@ from flint.anim.pose import Inertializer, Pose, SkeletonInstance
 from flint.anim.rig_pipe import RigPipeResult, eval_rig_pipe_with_mesh, extract_rig_pipe_from_native_model
 from flint.anim.skinning import (
     SKIN_COR,
+    SKIN_DQS,
     SKIN_LBS,
     SKIN_MAX_INFLUENCES,
     bind_manifest_rbf_drivers,
@@ -192,6 +198,8 @@ from flint.anim.skinning import (
     compute_cor_n,
     evaluate_manifest_rbf_drivers,
     skin_mesh_n,
+    skin_mesh_to_buffers_exact,
+    skin_mesh_to_buffers_exact_parallel,
     skin_mesh_with_rbf,
     skin_mesh_with_tangents,
 )
@@ -214,7 +222,7 @@ from flint.assets.model import (
 )
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.core.transform import Mat4
+from flint.core.transform import Mat4, trs
 from flint.ml.amp_soma_bridge import (
     GYM_V2_3DOF_OBS_DIM,
     GYM_V2_OBS_DIM,
@@ -2534,6 +2542,123 @@ def test_v20d_cutover_multiprim_hjnt_planar_fabrik_and_multiskin() raises:
     assert_equal(Int(rres.bound_mesh.joints[5 * 4 + 0]), 3)
 
 
+def test_v21d_cutover_parallel_skinning_sub_sm_rotated_pole_winding() raises:
+    print("  [14/14] v21-D Cutover: Parallel CPU Skinning (#046), Sub-SM Exit Times/Post-States (#047), Rotated SDLS Pole (#049) & Parallel WindingBvh/Shared Pool (#052)...")
+    var pool = JobPool()
+    assert_true(pool.start(4))
+    var pool_ptr = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=pool)))
+
+    # 1. #046: Parallel CPU skinning bit-exact vs serial on 1024-vertex mesh
+    var vc = 1024
+    var sm = NativeMesh()
+    for vi in range(vc):
+        var t = Float32(vi) / Float32(vc)
+        sm.positions.append(t - Float32(0.5))
+        sm.positions.append(Float32(0.1) + t)
+        sm.positions.append(Float32(0.05) * Float32((vi % 5) - 2))
+        sm.normals.append(Float32(0.0)); sm.normals.append(Float32(1.0)); sm.normals.append(Float32(0.0))
+        sm.tangents.append(Float32(1.0)); sm.tangents.append(Float32(0.0)); sm.tangents.append(Float32(0.0)); sm.tangents.append(Float32(1.0))
+        sm.joints.append(UInt16(0)); sm.joints.append(UInt16(1)); sm.joints.append(UInt16(0)); sm.joints.append(UInt16(0))
+        sm.weights.append(Float32(1.0) - t); sm.weights.append(t); sm.weights.append(Float32(0.0)); sm.weights.append(Float32(0.0))
+    var sk = NativeSkin(); sk.joints = [0, 1]
+    for _ in range(2):
+        var ib = Mat4()
+        for c in range(16): sk.inverse_bind.append(ib.values[c])
+    var mats = List[Mat4]()
+    mats.append(trs(Vec3(0.1, 0.0, 0.0), Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.4)), Vec3(1, 1, 1)))
+    mats.append(trs(Vec3(-0.1, 0.2, 0.1), Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(0.7)), Vec3(1, 1, 1)))
+    var op_s = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var on_s = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var ot_s = List[Float32](length=vc * 4, fill=Float32(0.0))
+    var op_p = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var on_p = List[Float32](length=vc * 3, fill=Float32(0.0))
+    var ot_p = List[Float32](length=vc * 4, fill=Float32(0.0))
+    skin_mesh_to_buffers_exact(sm, sk, mats, None, SKIN_DQS, List[Float32](), op_s, on_s, ot_s)
+    skin_mesh_to_buffers_exact_parallel(pool, sm, sk, mats, None, SKIN_DQS, List[Float32](), op_p, on_p, ot_p)
+    for i in range(vc * 3):
+        assert_true(op_p[i] == op_s[i] and on_p[i] == on_s[i], "#046: parallel DQS skinning must be bit-identical vs serial")
+    for i in range(vc * 4):
+        assert_true(ot_p[i] == ot_s[i], "#046: parallel DQS tangents must be bit-identical vs serial")
+
+    # 2. #047: BLEND_NODE_STATE_MACHINE 1D blend-space exit_time + preserved phase + name-resolved post-state
+    var mdl47 = _make_test_humanoid_model()
+    mdl47.animations.append(_make_simple_clip("c0", 1, Float32(0.90), Float32(1.00)))
+    mdl47.animations.append(_make_simple_clip("c1", 1, Float32(0.95), Float32(1.10)))
+    var g47 = AnimGraphDef()
+    g47.params.append("spd")
+    var bs = BlendSpaceDef(); bs.name = "loco"; bs.param = 0
+    bs.samples.append(BlendSampleDef(0, Float32(0.0)))
+    bs.samples.append(BlendSampleDef(1, Float32(1.0)))
+    g47.blend_spaces.append(bs^)
+    var bn_sm = g47.add_blend_node(BlendNodeDef.state_machine_node(1, 2, "hero_sm"))
+    var s_top = StateDef(); s_top.name = "HeroTop"; s_top.clip = -1; s_top.blend_node = bn_sm
+    var s_bs = StateDef(); s_bs.name = "SubLoco"; s_bs.clip = -1; s_bs.blend = 0
+    var s_end = StateDef(); s_end.name = "SubDone"; s_end.clip = 1
+    g47.states.append(s_top^); g47.states.append(s_bs^); g47.states.append(s_end^)
+    _ = g47.add_directed_transition(1, 2, Float32(0.08), List[Condition](), True, Float32(0.60), True, 1, duration=Float32(0.25), blend_mode=TRANS_BLEND_CROSSFADE)
+    var c47 = List[ClipInfo]()
+    c47.append(ClipInfo("c0", Float32(1.0), True, Float32(1.0)))
+    c47.append(ClipInfo("c1", Float32(1.0), True, Float32(1.0)))
+    var anim47 = Animator()
+    anim47.configure(g47, c47)
+    anim47.set(0, Float32(0.5))
+    for _ in range(4):
+        anim47.update(mdl47, 77, Float32(0.10))
+    assert_equal(anim47.resolve_post_state_name("hero_sm"), "SubLoco")
+    for _ in range(5):
+        anim47.update(mdl47, 77, Float32(0.10))
+    assert_equal(anim47.resolve_post_state_name("hero_sm"), "SubDone")
+    assert_equal(anim47.active_leaf_state_name(), "SubDone")
+    assert_true(anim47.is_in_state("SubDone"))
+    assert_true(anim47.sub_sm_prev_state_phases[bn_sm] > Float32(0.55))
+
+    # 3. #049: Rotated character root (180 deg yaw) in solve_chain FRIG_IK_SDLS
+    var m49 = NativeModel()
+    var p0 = NativeNode(); p0.name = "pelvis"; p0.translation = Vec3(0, 1.0, 0); p0.base_translation = p0.translation; p0.children.append(1)
+    var p1 = NativeNode(); p1.name = "hip"; p1.translation = Vec3(0, 0, 0); p1.base_translation = p1.translation; p1.children.append(2)
+    var p2 = NativeNode(); p2.name = "knee"; p2.translation = Vec3(0, -0.45, 0); p2.base_translation = p2.translation; p2.children.append(3)
+    var p3 = NativeNode(); p3.name = "foot"; p3.translation = Vec3(0, -0.45, 0); p3.base_translation = p3.translation
+    m49.nodes.append(p0^); m49.nodes.append(p1^); m49.nodes.append(p2^); m49.nodes.append(p3^); m49.roots.append(0)
+    var f49 = FullBodyIkSolver(pelvis_node=-1)
+    f49.pelvis_pull_gain = Float32(0.0)
+    f49.add_chain(FullBodyIkChain("leg_sdls", 1, 2, 3, Vec3(0.0, 0.0, 1.0), FRIG_IK_SDLS, FRIG_IK_ROLE_LEG))
+    var sk49 = SkeletonInstance()
+    sk49.reset_to_rest(m49)
+    sk49.pose.r[0] = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(3.14159265))
+    sk49.update_matrices(m49)
+    var r49 = f49.solve_chain(sk49, m49, 0, sk49.global_position(1) + Vec3(0.0, -0.65, 0.0), max_iters=40, tol=Float32(1.0e-3))
+    assert_true(r49.max_pos_err_m < Float32(0.03))
+    assert_true((sk49.global_position(2) - sk49.global_position(1)).z < Float32(-0.08), "#049: 180 deg yaw must rotate SDLS pole_local (+Z -> -Z)")
+
+    # 4. #052: Parallel open-mesh WindingBvh + fit_skeleton_to_mesh_interior + reused JobPool in eval_rig_pipe_with_mesh
+    var lvl = BrushLevel()
+    _ = lvl.add_box(Vec3(-0.25, 0.0, -0.10), Vec3(0.25, 1.00, 0.10))
+    var box = lvl.build_mesh()
+    var open_m = box.copy()
+    open_m.indices.clear()
+    for t in range(0, len(box.indices) - 2, 3):
+        var i0 = box.indices[t]; var i1 = box.indices[t + 1]; var i2 = box.indices[t + 2]
+        if box.positions[i0 * 3] > Float32(0.23) and box.positions[i1 * 3] > Float32(0.23) and box.positions[i2 * 3] > Float32(0.23):
+            continue
+        open_m.indices.append(i0); open_m.indices.append(i1); open_m.indices.append(i2)
+    var b52 = List[RigBoneSegment]()
+    b52.append(RigBoneSegment("b0", -1, Vec3(0.0, 0.15, 0.0), Vec3(0.0, 0.50, 0.0), Float32(0.09)))
+    b52.append(RigBoneSegment("b1", 0, Vec3(0.0, 0.50, 0.0), Vec3(0.0, 0.85, 0.0), Float32(0.09)))
+    var g_s = bind_mesh_geodesic_voxel(open_m, b52, grid_resolution=16)
+    var g_p = bind_mesh_geodesic_voxel_parallel(pool, open_m, b52, grid_resolution=16)
+    assert_true(g_s.winding_fallback_rows > 0 and g_p.used_parallel_winding)
+    assert_equal(g_p.occupied_voxels, g_s.occupied_voxels)
+    for i in range(len(g_s.vert_dists)):
+        assert_true(g_p.vert_dists[i] == g_s.vert_dists[i])
+    var fs = b52.copy(); var fp = b52.copy()
+    assert_equal(fit_skeleton_to_mesh_interior(box, fs), fit_skeleton_to_mesh_interior(box, fp, pool_opt=pool_ptr))
+    for i in range(len(fs)):
+        assert_true(fp[i].head.x == fs[i].head.x and fp[i].head.y == fs[i].head.y and fp[i].head.z == fs[i].head.z)
+    var rp_p = eval_rig_pipe_with_mesh("autorig humanoid 16", box, pool_opt=pool_ptr)
+    assert_true(rp_p.ok and rp_p.reused_external_pool and pool.ready())
+    pool.stop()
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -2549,4 +2674,5 @@ def main() raises:
     test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach()
     test_v19d_cutover_chain_ik_correctives_and_kimodo_lru()
     test_v20d_cutover_multiprim_hjnt_planar_fabrik_and_multiskin()
-    print("[PASS] test_flint_v6_w2_character_anim (all 13 suites verified)")
+    test_v21d_cutover_parallel_skinning_sub_sm_rotated_pole_winding()
+    print("[PASS] test_flint_v6_w2_character_anim (all 14 suites verified)")

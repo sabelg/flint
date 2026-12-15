@@ -50,12 +50,16 @@ from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_a
 from flint.anim.geodesic_rig import (
     RigBoneSegment,
     bind_mesh_geodesic_voxel,
+    bind_mesh_geodesic_voxel_parallel,
     extract_medial_skeleton_from_mesh,
+    fit_skeleton_to_mesh_interior,
 )
 from flint.anim.graph import (
     AnimGraphDef,
     BlendNodeDef,
+    BlendSample2DDef,
     BlendSampleDef,
+    BlendSpace2DDef,
     BlendSpaceDef,
     Condition,
     LayerDef,
@@ -115,6 +119,8 @@ from flint.anim.rig_pipe import (
     RigPipeResult,
     _auto_generate_reeb_ik_chains,
     auto_generate_humanoid_ik_chains,
+    autorig_mesh_to_flrig,
+    bind_mesh_to_flrig,
     eval_rig_pipe,
     eval_rig_pipe_with_mesh,
     extract_rig_pipe_from_native_model,
@@ -130,6 +136,7 @@ from flint.anim.skinning import (
     fill_palette,
     skin_mesh_position_exact,
     skin_mesh_to_buffers_exact,
+    skin_mesh_to_buffers_exact_parallel,
     skin_mesh_vertex_exact,
 )
 from flint.anim.soma_retarget import retarget_soma, retarget_soma_unified
@@ -159,7 +166,7 @@ from flint.core.ik import fabrik_constrained
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.core.transform import Mat4, trs
+from flint.core.transform import Mat4, trs, trs
 from flint.ecs.world import Entity
 from flint.ml.kimodo import (
     KIMODO_FEATURES,
@@ -4331,8 +4338,416 @@ def test_v20d_multi_skin_joint_remapping_and_mia_preservation() raises:
     assert_true(has_hum_leg_ik, "#052: MIA extraction must also emit humanoid leg IK chains")
 
 
+# ---------------------------------------------------------------------------
+# 24. v21-D #046/#047/#049/#052: Parallel CPU Skinning, Sub-SM Exit Times &
+#     Post-State Names, Rotated pole_local in SDLS/Full-Body, Parallel WindingBvh
+#     & Reused JobPool in eval_rig_pipe_with_mesh
+# ---------------------------------------------------------------------------
+
+
+def test_v21d_parallel_skinning_sub_sm_rotated_pole_and_winding_bvh() raises:
+    print("  [24/24] v21-D #046/#047/#049/#052 parallel CPU skinning, sub-SM exit times/clocks/names, rotated SDLS pole & parallel WindingBvh...")
+
+    var pool = JobPool()
+    assert_true(pool.start(4), "v21-D: JobPool must start 4 workers")
+    var pool_ptr = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=pool)))
+
+    # (a) #046: Parallel `skin_mesh_to_buffers_exact` bit-identical vs serial on 1024-vertex 8-inf morphed mesh
+    var vc = 1024
+    var mesh = NativeMesh()
+    mesh.morph_count = 1
+    for vi in range(vc):
+        var fi = Float32(vi) / Float32(vc)
+        var ang = fi * Float32(6.2831853)
+        mesh.positions.append(Float32(0.4) * (fi - Float32(0.5)))
+        mesh.positions.append(Float32(0.2) + fi * Float32(1.4))
+        mesh.positions.append(Float32(0.15) * (Float32(vi % 7) - Float32(3.0)) * Float32(0.1))
+        mesh.normals.append(Float32(0.0))
+        mesh.normals.append(Float32(0.6))
+        mesh.normals.append(Float32(0.8))
+        mesh.tangents.append(Float32(1.0))
+        mesh.tangents.append(Float32(0.0))
+        mesh.tangents.append(Float32(0.0))
+        mesh.tangents.append(Float32(1.0) if (vi & 1) == 0 else Float32(-1.0))
+        mesh.centers.append(Float32(0.2) * (fi - Float32(0.5)))
+        mesh.centers.append(Float32(0.2) + fi * Float32(1.4))
+        mesh.centers.append(Float32(0.0))
+        mesh.morph_positions.append(Float32(0.03) * (Float32(vi % 5) - Float32(2.0)))
+        mesh.morph_positions.append(Float32(0.02))
+        mesh.morph_positions.append(Float32(-0.01))
+        mesh.morph_normals.append(Float32(0.05))
+        mesh.morph_normals.append(Float32(0.0))
+        mesh.morph_normals.append(Float32(-0.02))
+        mesh.morph_tangents.append(Float32(0.0))
+        mesh.morph_tangents.append(Float32(0.04))
+        mesh.morph_tangents.append(Float32(0.01))
+        # 8 bone influences per vertex
+        for k in range(4):
+            mesh.joints.append(UInt16((vi + k) % 8))
+            mesh.weights.append(Float32(0.18 - Float32(k) * 0.02))
+            mesh.joints_extra.append(UInt16((vi + 4 + k) % 8))
+            mesh.weights_extra.append(Float32(0.10 - Float32(k) * 0.01))
+        _ = ang
+
+    var skin = NativeSkin()
+    var mats = List[Mat4]()
+    for j in range(8):
+        skin.joints.append(j)
+        var ib = Mat4()
+        ib.values[13] = Float32(-0.12 * Float32(j))
+        for c in range(16):
+            skin.inverse_bind.append(ib.values[c])
+        var qj = Quat.from_axis_angle(
+            Vec3(Float32(1.0) if (j & 1) == 0 else Float32(0.0), Float32(1.0), Float32(0.25)).normalized(),
+            Float32(0.22) * Float32(j + 1),
+        )
+        var tj = Vec3(Float32(0.05) * Float32(j), Float32(0.12) * Float32(j), Float32(-0.03) * Float32(j))
+        mats.append(trs(tj, qj, Vec3(1.0, 1.0, 1.0)))
+
+    var mw: List[Float32] = [Float32(0.75)]
+    var methods: List[Int] = [SKIN_LBS, SKIN_DQS, SKIN_COR]
+    for mi in range(len(methods)):
+        var meth = methods[mi]
+        var op_s = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var on_s = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var ot_s = List[Float32](length=vc * 4, fill=Float32(0.0))
+        var op_p = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var on_p = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var ot_p = List[Float32](length=vc * 4, fill=Float32(0.0))
+        var op_w = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var on_w = List[Float32](length=vc * 3, fill=Float32(0.0))
+        var ot_w = List[Float32](length=vc * 4, fill=Float32(0.0))
+
+        skin_mesh_to_buffers_exact(mesh, skin, mats, None, meth, mw, op_s, on_s, ot_s)
+        skin_mesh_to_buffers_exact(mesh, skin, mats, None, meth, mw, op_p, on_p, ot_p, pool_opt=pool_ptr)
+        skin_mesh_to_buffers_exact_parallel(pool, mesh, skin, mats, None, meth, mw, op_w, on_w, ot_w)
+
+        var moved_any = False
+        for i in range(vc * 3):
+            assert_true(op_p[i] == op_s[i], "#046: parallel skin_mesh_to_buffers_exact positions must be bit-identical vs serial")
+            assert_true(on_p[i] == on_s[i], "#046: parallel skin_mesh_to_buffers_exact normals must be bit-identical vs serial")
+            assert_true(op_w[i] == op_s[i], "#046: skin_mesh_to_buffers_exact_parallel positions must be bit-identical vs serial")
+            assert_true(on_w[i] == on_s[i], "#046: skin_mesh_to_buffers_exact_parallel normals must be bit-identical vs serial")
+            if abs(op_s[i] - mesh.positions[i]) > Float32(0.05):
+                moved_any = True
+        for i in range(vc * 4):
+            assert_true(ot_p[i] == ot_s[i], "#046: parallel skin_mesh_to_buffers_exact tangents must be bit-identical vs serial")
+            assert_true(ot_w[i] == ot_s[i], "#046: skin_mesh_to_buffers_exact_parallel tangents must be bit-identical vs serial")
+        assert_true(moved_any, "#046: skinned mesh must actually deform")
+
+    # (b) #047: BLEND_NODE_STATE_MACHINE 1D/2D/blend_node exit_time transitions,
+    #     preserved outgoing sub-SM phase, isolated CrossfadeSlot rates & name-resolved post-states
+    var sm_mdl = NativeModel()
+    var r_nd = NativeNode(); r_nd.name = "Root"; r_nd.children.append(1)
+    var s_nd = NativeNode(); s_nd.name = "spine"; s_nd.translation = Vec3(0.0, 1.0, 0.0)
+    sm_mdl.nodes.append(r_nd^); sm_mdl.nodes.append(s_nd^)
+    sm_mdl.animations.append(_make_rot_clip("walk_a", 1, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(0.25)), Float32(1.0)))
+    sm_mdl.animations.append(_make_rot_clip("run_b", 1, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(0.65)), Float32(2.0)))
+    sm_mdl.animations.append(_make_rot_clip("land_c", 1, Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.95)), Float32(0.0)))
+
+    var clips_sm = List[ClipInfo]()
+    clips_sm.append(ClipInfo("walk_a", Float32(1.0), True, Float32(1.0)))
+    clips_sm.append(ClipInfo("run_b", Float32(1.0), True, Float32(1.0)))
+    clips_sm.append(ClipInfo("land_c", Float32(1.0), True, Float32(1.0)))
+
+    var g47 = AnimGraphDef()
+    g47.params.append("speed")     # 0
+    g47.params.append("strafe")    # 1
+    g47.params.append("trigger")   # 2
+    g47.params.append("top_swap")  # 3
+
+    var bs1 = BlendSpaceDef()
+    bs1.name = "bs1_loco"
+    bs1.param = 0
+    bs1.samples.append(BlendSampleDef(0, Float32(0.0)))
+    bs1.samples.append(BlendSampleDef(1, Float32(1.0)))
+    g47.blend_spaces.append(bs1^)
+
+    var bs2 = BlendSpace2DDef()
+    bs2.name = "bs2_loco"
+    bs2.param_x = 0
+    bs2.param_y = 1
+    bs2.samples.append(BlendSample2DDef(0, Float32(0.0), Float32(0.0)))
+    bs2.samples.append(BlendSample2DDef(1, Float32(1.0), Float32(0.0)))
+    bs2.samples.append(BlendSample2DDef(0, Float32(0.0), Float32(1.0)))
+    g47.blend_spaces_2d.append(bs2^)
+
+    var bn_1d = g47.add_blend_node(BlendNodeDef.blend1d_node(0, "bn_1d_leaf"))
+    var bn_sm = g47.add_blend_node(BlendNodeDef.state_machine_node(2, 3, "bn_loco_sm"))
+    var bn_fast = g47.add_blend_node(BlendNodeDef.clip_node(2, rate=Float32(1.0), loop=True, name="bn_fast_clip"))
+
+    # State 0: top-level SM host (rate=1.0)
+    var st_root = StateDef()
+    st_root.name = "LocoRoot"
+    st_root.clip = -1
+    st_root.blend_node = bn_sm
+    st_root.rate = Float32(1.0)
+    # State 1: top-level fast state (rate=2.5) to test CrossfadeSlot isolated outgoing rate
+    var st_fast = StateDef()
+    st_fast.name = "FastOverride"
+    st_fast.clip = -1
+    st_fast.blend_node = bn_fast
+    st_fast.rate = Float32(2.5)
+    # Sub-SM states [2, 5): 2=SubBlend1D (direct 1D blend space), 3=SubBlend2D (direct 2D), 4=SubPostLand (clip)
+    var st_s1 = StateDef()
+    st_s1.name = "SubBlend1D"
+    st_s1.clip = -1
+    st_s1.blend = 0
+    var st_s2 = StateDef()
+    st_s2.name = "SubBlend2D"
+    st_s2.clip = -1
+    st_s2.blend_2d = 0
+    var st_s3 = StateDef()
+    st_s3.name = "SubPostLand"
+    st_s3.clip = 2
+
+    g47.states.append(st_root^)
+    g47.states.append(st_fast^)
+    g47.states.append(st_s1^)
+    g47.states.append(st_s2^)
+    g47.states.append(st_s3^)
+
+    # Directed transitions with has_exit_time inside sub-SM: SubBlend1D -> SubBlend2D (exit_time=0.55) -> SubPostLand (exit_time=0.50)
+    _ = g47.add_directed_transition(
+        2, 3, Float32(0.08), [Condition(2, OP_GT, Float32(0.5))], True, Float32(0.55), True, 1,
+        duration=Float32(0.25), blend_mode=TRANS_BLEND_CROSSFADE,
+    )
+    _ = g47.add_directed_transition(
+        3, 4, Float32(0.08), [Condition(2, OP_GT, Float32(0.5))], True, Float32(0.50), True, 1,
+        duration=Float32(0.25), blend_mode=TRANS_BLEND_CROSSFADE,
+    )
+    # Top-level crossfade transition LocoRoot -> FastOverride
+    _ = g47.add_directed_transition(
+        0, 1, Float32(0.08), [Condition(3, OP_GT, Float32(0.5))], False, Float32(0.0), True, 2,
+        duration=Float32(0.40), blend_mode=TRANS_BLEND_CROSSFADE,
+    )
+
+    var anim47 = Animator()
+    anim47.configure(g47, clips_sm)
+    anim47.set(0, Float32(0.5))  # speed
+    anim47.set(1, Float32(0.2))  # strafe
+    anim47.set(2, Float32(1.0))  # trigger armed from start; must WAIT for exit_time!
+
+    # Advance 0.30s (below exit_time=0.55): must remain in SubBlend1D
+    for _ in range(4):
+        anim47.update(sm_mdl, 47, Float32(0.10))
+    assert_equal(
+        anim47.resolve_post_state_name("bn_loco_sm"),
+        "SubBlend1D",
+        "#047: 1D blend-space sub-state must NOT fire exit_time=0.55 before progress reaches 0.55",
+    )
+    assert_true(anim47.is_in_state("SubBlend1D"))
+
+    # Advance to 0.70s (>= 0.55): must fire SubBlend1D -> SubBlend2D and preserve outgoing phase > 0.5!
+    for _ in range(4):
+        anim47.update(sm_mdl, 47, Float32(0.10))
+    assert_equal(
+        anim47.sub_sm_state_name_by_node("bn_loco_sm"),
+        "SubBlend2D",
+        "#047: 1D blend-space sub-state must fire has_exit_time transition into SubBlend2D",
+    )
+    assert_equal(anim47.active_leaf_state_name(), "SubBlend2D")
+    assert_true(
+        anim47.sub_sm_prev_states[bn_sm] == anim47.state_index("SubBlend1D"),
+        "#047: outgoing sub-SM state must remain active during 0.25s crossfade",
+    )
+    assert_true(
+        anim47.sub_sm_prev_state_phases[bn_sm] > Float32(0.50),
+        "#047: outgoing 1D blend-space sub-SM phase must be preserved during crossfade (got "
+        + String(anim47.sub_sm_prev_state_phases[bn_sm])
+        + ")",
+    )
+
+    # Advance another 0.70s so 2D blend-space sub-state crosses exit_time=0.50 into SubPostLand!
+    for _ in range(7):
+        anim47.update(sm_mdl, 47, Float32(0.10))
+    assert_equal(
+        anim47.resolve_post_state_name(),
+        "SubPostLand",
+        "#047: 2D blend-space sub-state must fire has_exit_time transition into SubPostLand",
+    )
+    assert_true(anim47.is_in_state("SubPostLand"))
+    assert_true(
+        anim47.sub_sm_prev_state_phases[bn_sm] > Float32(0.45),
+        "#047: outgoing 2D blend-space sub-SM phase must be preserved during crossfade",
+    )
+
+    # Trigger top-level crossfade LocoRoot (rate=1.0) -> FastOverride (rate=2.5) and verify slot clock runs at rate=1.0!
+    var pre_cf_sm_time = anim47.node_times[bn_sm]
+    anim47.set(3, Float32(1.0))
+    anim47.update(sm_mdl, 47, Float32(0.10))
+    assert_equal(anim47.state_name(), "FastOverride")
+    assert_equal(anim47.crossfade.active_count(), 1)
+    assert_true(anim47.crossfade.slots[0].has_node_state)
+    var slot_dt = anim47.crossfade.slots[0].node_times[bn_sm] - pre_cf_sm_time
+    assert_true(
+        abs(slot_dt - Float32(0.10)) < Float32(0.015),
+        "#047: CrossfadeSlot per-node clock must advance at outgoing state rate=1.0 (not incoming 2.5), got dt="
+        + String(slot_dt),
+    )
+
+    # Also verify `blend_node` sub-state (`BLEND_NODE_1D`) fires `has_exit_time` + `set_manual_state_by_name`
+    var g47b = AnimGraphDef()
+    g47b.params.append("speed")
+    var bs1b = BlendSpaceDef(); bs1b.name = "bs1b"; bs1b.param = 0
+    bs1b.samples.append(BlendSampleDef(0, Float32(0.0)))
+    bs1b.samples.append(BlendSampleDef(1, Float32(1.0)))
+    g47b.blend_spaces.append(bs1b^)
+    var bn1_leaf = g47b.add_blend_node(BlendNodeDef.blend1d_node(0, "bn1_leaf"))
+    var bn_sm_b = g47b.add_blend_node(BlendNodeDef.state_machine_node(1, 2, "bn_sm_b"))
+    var r_b = StateDef(); r_b.name = "RootB"; r_b.clip = -1; r_b.blend_node = bn_sm_b
+    var sb_a = StateDef(); sb_a.name = "SubBn1D"; sb_a.clip = -1; sb_a.blend_node = bn1_leaf
+    var sb_b = StateDef(); sb_b.name = "SubAfterBn"; sb_b.clip = 2
+    g47b.states.append(r_b^); g47b.states.append(sb_a^); g47b.states.append(sb_b^)
+    _ = g47b.add_directed_transition(
+        1, 2, Float32(0.08), List[Condition](), True, Float32(0.50), True, 1,
+        duration=Float32(0.30), blend_mode=TRANS_BLEND_CROSSFADE,
+    )
+    var anim47b = Animator()
+    anim47b.configure(g47b, clips_sm)
+    for _ in range(8):
+        anim47b.update(sm_mdl, 48, Float32(0.10))
+    assert_equal(
+        anim47b.resolve_post_state_name("bn_sm_b"),
+        "SubAfterBn",
+        "#047: blend_node sub-state must fire has_exit_time transition into SubAfterBn",
+    )
+    assert_true(
+        anim47b.sub_sm_prev_state_phases[bn_sm_b] > Float32(0.45),
+        "#047: outgoing blend_node sub-SM phase must be captured from child node_phases",
+    )
+    assert_true(anim47b.set_manual_state_by_name("SubAfterBn"))
+    assert_equal(anim47b.state_name(), "SubAfterBn")
+    _ = bn_1d
+
+    # (c) #049: Rotated character root (90 deg & 180 deg yaw) in `solve_chain` FRIG_IK_SDLS & FRIG_IK_FULL_BODY
+    var ik_mdl = NativeModel()
+    var n_pelvis = NativeNode(); n_pelvis.name = "pelvis"; n_pelvis.translation = Vec3(0.0, 1.0, 0.0); n_pelvis.base_translation = n_pelvis.translation; n_pelvis.children.append(1)
+    var n_hip = NativeNode(); n_hip.name = "hip"; n_hip.translation = Vec3(0.0, 0.0, 0.0); n_hip.base_translation = n_hip.translation; n_hip.children.append(2)
+    var n_knee = NativeNode(); n_knee.name = "knee"; n_knee.translation = Vec3(0.0, -0.45, 0.0); n_knee.base_translation = n_knee.translation; n_knee.children.append(3)
+    var n_foot = NativeNode(); n_foot.name = "foot"; n_foot.translation = Vec3(0.0, -0.45, 0.0); n_foot.base_translation = n_foot.translation
+    ik_mdl.nodes.append(n_pelvis^)
+    ik_mdl.nodes.append(n_hip^)
+    ik_mdl.nodes.append(n_knee^)
+    ik_mdl.nodes.append(n_foot^)
+    ik_mdl.roots.append(0)
+
+    var solver49 = FullBodyIkSolver(pelvis_node=-1)
+    solver49.pelvis_pull_gain = Float32(0.0)
+    solver49.add_chain(FullBodyIkChain("leg_sdls", 1, 2, 3, Vec3(0.0, 0.0, 1.0), FRIG_IK_SDLS, FRIG_IK_ROLE_LEG))
+    solver49.add_chain(FullBodyIkChain("leg_fb", 1, 2, 3, Vec3(0.0, 0.0, 1.0), FRIG_IK_FULL_BODY, FRIG_IK_ROLE_LEG))
+
+    var yaws: List[Float32] = [Float32(0.5) * _PI, _PI]  # 90 deg (+Z -> +X) and 180 deg (+Z -> -Z)
+    for yi in range(len(yaws)):
+        var q_yaw = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), yaws[yi])
+        var expected_pole = q_yaw.rotate(Vec3(0.0, 0.0, 1.0)).normalized()
+        for ci in range(2):
+            var sk49 = SkeletonInstance()
+            sk49.reset_to_rest(ik_mdl)
+            sk49.pose.r[0] = q_yaw
+            sk49.update_matrices(ik_mdl)
+            var p_root = sk49.global_position(1)
+            # Reachable bent-leg target directly below hip (0.65m vs 0.90m full length)
+            var foot_tgt = p_root + Vec3(0.0, -0.65, 0.0)
+            var ik_res = solver49.solve_chain(sk49, ik_mdl, ci, foot_tgt, max_iters=40, tol=Float32(1.0e-3))
+            assert_true(
+                ik_res.max_pos_err_m < Float32(0.03),
+                "#049: rotated SDLS/FullBody solve_chain must converge (err=" + String(ik_res.max_pos_err_m) + ")",
+            )
+            var knee_off = sk49.global_position(2) - p_root
+            var pole_dot = knee_off.dot(expected_pole)
+            assert_true(
+                pole_dot > Float32(0.08),
+                "#049: rotated pelvis yaw=" + String(yaws[yi])
+                + " chain=" + String(ci)
+                + " must bend knee along rotated pole_local (dot=" + String(pole_dot) + ")",
+            )
+
+    # (d) #052: Parallel open-mesh `WindingBvh.eval_winding` & `fit_skeleton_to_mesh_interior` bit-identical
+    #     parity + `eval_rig_pipe_with_mesh` reusing caller `JobPool`
+    var lvl52 = BrushLevel()
+    _ = lvl52.add_box(Vec3(-0.30, 0.0, -0.25), Vec3(0.30, 1.20, 0.25))
+    var closed_box = lvl52.build_mesh()
+    # Remove one side face (+X) so X-axis scanlines have `net_w != 0` and exercise WindingBvh interior fill
+    var open_mesh = closed_box.copy()
+    open_mesh.indices.clear()
+    for t in range(0, len(closed_box.indices) - 2, 3):
+        var i0 = closed_box.indices[t]
+        var i1 = closed_box.indices[t + 1]
+        var i2 = closed_box.indices[t + 2]
+        var x0 = closed_box.positions[i0 * 3]
+        var x1 = closed_box.positions[i1 * 3]
+        var x2 = closed_box.positions[i2 * 3]
+        if x0 > Float32(0.28) and x1 > Float32(0.28) and x2 > Float32(0.28):
+            continue
+        open_mesh.indices.append(i0)
+        open_mesh.indices.append(i1)
+        open_mesh.indices.append(i2)
+
+    var bones52 = List[RigBoneSegment]()
+    bones52.append(RigBoneSegment("pelvis", -1, Vec3(0.0, 0.15, 0.0), Vec3(0.0, 0.55, 0.0), Float32(0.10)))
+    bones52.append(RigBoneSegment("spine", 0, Vec3(0.0, 0.55, 0.0), Vec3(0.0, 0.95, 0.0), Float32(0.10)))
+    bones52.append(RigBoneSegment("head", 1, Vec3(0.0, 0.95, 0.0), Vec3(0.0, 1.12, 0.0), Float32(0.08)))
+
+    var geo_ser = bind_mesh_geodesic_voxel(open_mesh, bones52, grid_resolution=18, falloff_power=Float32(3.5))
+    var geo_par = bind_mesh_geodesic_voxel_parallel(pool, open_mesh, bones52, grid_resolution=18, falloff_power=Float32(3.5))
+    assert_true(geo_ser.winding_fallback_rows > 0, "#052: open mesh must exercise WindingBvh fallback rows")
+    assert_equal(geo_par.winding_fallback_rows, geo_ser.winding_fallback_rows)
+    assert_true(geo_par.used_parallel_winding, "#052: parallel open-mesh bind must dispatch WindingBvh rows on JobPool")
+    assert_true(geo_par.used_parallel_dijkstra, "#052: parallel bind must dispatch Dijkstra on JobPool")
+    assert_equal(geo_par.occupied_voxels, geo_ser.occupied_voxels, "#052: parallel open-mesh voxel count must match serial")
+    assert_equal(len(geo_par.vert_dists), len(geo_ser.vert_dists))
+    for i in range(len(geo_ser.vert_dists)):
+        assert_true(geo_par.vert_dists[i] == geo_ser.vert_dists[i], "#052: parallel open-mesh vert_dists must be bit-identical vs serial")
+    for i in range(len(geo_ser.mesh.weights)):
+        assert_true(geo_par.mesh.weights[i] == geo_ser.mesh.weights[i], "#052: parallel open-mesh weights must be bit-identical vs serial")
+        assert_equal(Int(geo_par.mesh.joints[i]), Int(geo_ser.mesh.joints[i]))
+
+    # Parallel `fit_skeleton_to_mesh_interior` bit-identical parity
+    var fit_ser = List[RigBoneSegment]()
+    fit_ser.append(RigBoneSegment("b0", -1, Vec3(0.42, 0.25, 0.0), Vec3(0.05, 0.65, 0.0), Float32(0.10)))
+    fit_ser.append(RigBoneSegment("b1", 0, Vec3(0.05, 0.65, 0.0), Vec3(-0.38, 1.05, 0.0), Float32(0.10)))
+    var fit_par = List[RigBoneSegment]()
+    fit_par.append(RigBoneSegment("b0", -1, Vec3(0.42, 0.25, 0.0), Vec3(0.05, 0.65, 0.0), Float32(0.10)))
+    fit_par.append(RigBoneSegment("b1", 0, Vec3(0.05, 0.65, 0.0), Vec3(-0.38, 1.05, 0.0), Float32(0.10)))
+    var n_fit_s = fit_skeleton_to_mesh_interior(closed_box, fit_ser)
+    var n_fit_p = fit_skeleton_to_mesh_interior(closed_box, fit_par, pool_opt=pool_ptr)
+    assert_equal(n_fit_p, n_fit_s, "#052: parallel fit_skeleton_to_mesh_interior refined count must match serial")
+    assert_true(n_fit_s > 0)
+    for bi in range(len(fit_ser)):
+        assert_true(
+            fit_par[bi].head.x == fit_ser[bi].head.x
+            and fit_par[bi].head.y == fit_ser[bi].head.y
+            and fit_par[bi].head.z == fit_ser[bi].head.z,
+            "#052: parallel fitted head must be bit-identical vs serial",
+        )
+        assert_true(
+            fit_par[bi].tail.x == fit_ser[bi].tail.x
+            and fit_par[bi].tail.y == fit_ser[bi].tail.y
+            and fit_par[bi].tail.z == fit_ser[bi].tail.z,
+            "#052: parallel fitted tail must be bit-identical vs serial",
+        )
+
+    # `eval_rig_pipe_with_mesh` + `autorig_mesh_to_flrig` + `bind_mesh_to_flrig` reusing caller `JobPool`
+    var rp_auto = eval_rig_pipe_with_mesh("autorig humanoid 16", closed_box, pool_opt=pool_ptr)
+    assert_true(rp_auto.ok and rp_auto.has_bound_mesh and rp_auto.has_flrig)
+    assert_true(rp_auto.reused_external_pool, "#052: eval_rig_pipe_with_mesh must reuse caller JobPool")
+    assert_true(rp_auto.used_parallel_dijkstra)
+    assert_true(pool.ready(), "#052: eval_rig_pipe_with_mesh must NOT stop caller's JobPool")
+
+    var rp_bind = bind_mesh_to_flrig(closed_box, "humanoid", 16, pool_opt=pool_ptr)
+    assert_true(rp_bind.ok and rp_bind.has_bound_mesh and rp_bind.reused_external_pool)
+    assert_true(pool.ready(), "#052: bind_mesh_to_flrig must leave caller's JobPool alive")
+
+    var rp_helper = autorig_mesh_to_flrig(closed_box, "humanoid", 16, pool_opt=pool_ptr)
+    assert_true(rp_helper.ok and rp_helper.has_bound_mesh and rp_helper.reused_external_pool)
+    assert_true(pool.ready(), "#052: autorig_mesh_to_flrig must leave caller's JobPool alive")
+
+    pool.stop()
+
+
 def main() raises:
-    print("=== Flint v5 v14-D..v20-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D..v21-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -4356,4 +4771,5 @@ def main() raises:
     test_v20d_multi_primitive_extra_morph_nodes_and_v3_codec()
     test_v20d_flrig_hjnt_hinge_persistence_and_planar_fabrik()
     test_v20d_multi_skin_joint_remapping_and_mia_preservation()
-    print("[PASS] test_flint_v5_character_anim (all 23 v14-D..v20-D suites verified)")
+    test_v21d_parallel_skinning_sub_sm_rotated_pole_and_winding_bvh()
+    print("[PASS] test_flint_v5_character_anim (all 24 v14-D..v21-D suites verified)")

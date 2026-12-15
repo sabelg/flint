@@ -576,6 +576,19 @@ struct Animator(Copyable, Movable):
         self.prev_phase = 0
         self.layer_switched = False
         self.crossfade.clear()
+        self.node_times.clear()
+        self.node_prev_times.clear()
+        self.node_phases.clear()
+        self.node_prev_phases.clear()
+        self.node_looped.clear()
+        self.sub_sm_states.clear()
+        self.sub_sm_times.clear()
+        self.sub_sm_prev_times.clear()
+        self.sub_sm_prev_states.clear()
+        self.sub_sm_prev_state_times.clear()
+        self.sub_sm_prev_state_phases.clear()
+        self.sub_sm_fade_elapsed.clear()
+        self.sub_sm_fade_duration.clear()
         self.inertial.reset()
         for index in range(len(self.layers)):
             self.layers[index] = LayerState()
@@ -596,6 +609,124 @@ struct Animator(Copyable, Movable):
         if self.state < 0 or self.state >= len(self.graph.states):
             return ""
         return self.graph.states[self.state].name
+
+    def state_index(self, name: String) -> Int:
+        """Resolves a state index by name via `self.graph.state(name)` instead of brittle indices (#047)."""
+        return self.graph.state(name)
+
+    def set_manual_state_by_name(mut self, name: String) -> Bool:
+        """Sets `manual_state` by state name (`AnimGraphDef.state(name)`), returning True if found (#047)."""
+        var idx = self.graph.state(name)
+        if idx < 0:
+            return False
+        self.set_manual_state(idx)
+        return True
+
+    def sub_sm_state(self, node_idx: Int) -> Int:
+        """Returns the active sub-state index for `BLEND_NODE_STATE_MACHINE` node `node_idx`, or `-1`."""
+        if node_idx < 0 or node_idx >= len(self.sub_sm_states):
+            return -1
+        return self.sub_sm_states[node_idx]
+
+    def sub_sm_state_name(self, node_idx: Int) -> String:
+        """Resolves the active sub-state of `BLEND_NODE_STATE_MACHINE` node `node_idx` to its name (#047)."""
+        var s = self.sub_sm_state(node_idx)
+        if s < 0 or s >= len(self.graph.states):
+            return ""
+        return self.graph.states[s].name
+
+    def sub_sm_state_name_by_node(self, node_name: String) -> String:
+        """Resolves a `BLEND_NODE_STATE_MACHINE` node by name and returns its active sub-state name (#047)."""
+        var bn_idx = self.graph.blend_node(node_name)
+        if bn_idx < 0:
+            return ""
+        return self.sub_sm_state_name(bn_idx)
+
+    def _active_leaf_state_from_node(self, node_idx: Int, depth: Int = 0) -> Int:
+        if depth > 16 or node_idx < 0 or node_idx >= len(self.graph.blend_nodes):
+            return -1
+        ref bn = self.graph.blend_nodes[node_idx]
+        if bn.kind == BLEND_NODE_STATE_MACHINE:
+            var s = self.sub_sm_state(node_idx)
+            if s >= 0 and s < len(self.graph.states):
+                var child_bn = self.graph.states[s].blend_node
+                if child_bn >= 0 and child_bn < len(self.graph.blend_nodes):
+                    var deeper = self._active_leaf_state_from_node(child_bn, depth + 1)
+                    if deeper >= 0:
+                        return deeper
+                return s
+            return -1
+        if bn.kind == BLEND_NODE_LERP:
+            var w = self._node_weight(bn.weight, bn.weight_param)
+            var dom = bn.child_b if (w > Float32(0.5) and bn.child_b >= 0) else bn.child_a
+            return self._active_leaf_state_from_node(dom, depth + 1)
+        if bn.kind == BLEND_NODE_ADDITIVE or bn.kind == BLEND_NODE_LAYERED_MASK:
+            return self._active_leaf_state_from_node(bn.child_a, depth + 1)
+        return -1
+
+    def active_leaf_state(self) -> Int:
+        """Resolves the deepest active post-transition state index, descending through any
+        active `BLEND_NODE_STATE_MACHINE` blend tree on `self.state` (#047)."""
+        if self.state < 0 or self.state >= len(self.graph.states):
+            return -1
+        var root_bn = self.graph.states[self.state].blend_node
+        if root_bn >= 0 and root_bn < len(self.graph.blend_nodes):
+            var leaf = self._active_leaf_state_from_node(root_bn, 0)
+            if leaf >= 0:
+                return leaf
+        return self.state
+
+    def active_leaf_state_name(self) -> String:
+        """Resolves the active post-transition leaf state name (including `BLEND_NODE_STATE_MACHINE`
+        sub-states) accurately by name rather than assuming top-level state indices (#047)."""
+        var leaf = self.active_leaf_state()
+        if leaf < 0 or leaf >= len(self.graph.states):
+            return ""
+        return self.graph.states[leaf].name
+
+    def resolve_post_state_name(self, node_name: String = "") -> String:
+        """Resolves the active post-transition state name: when `node_name` is non-empty,
+        looks up that `BLEND_NODE_STATE_MACHINE` node by name; otherwise returns `active_leaf_state_name()` (#047)."""
+        if node_name.byte_length() > 0:
+            return self.sub_sm_state_name_by_node(node_name)
+        return self.active_leaf_state_name()
+
+    def _state_active_in_node(self, node_idx: Int, target_state: Int, depth: Int = 0) -> Bool:
+        if depth > 16 or node_idx < 0 or node_idx >= len(self.graph.blend_nodes):
+            return False
+        ref bn = self.graph.blend_nodes[node_idx]
+        if bn.kind == BLEND_NODE_STATE_MACHINE:
+            var s = self.sub_sm_state(node_idx)
+            if s == target_state:
+                return True
+            if s >= 0 and s < len(self.graph.states):
+                var child_bn = self.graph.states[s].blend_node
+                if child_bn >= 0:
+                    return self._state_active_in_node(child_bn, target_state, depth + 1)
+            return False
+        if bn.kind == BLEND_NODE_LERP or bn.kind == BLEND_NODE_ADDITIVE or bn.kind == BLEND_NODE_LAYERED_MASK:
+            if bn.child_a >= 0 and self._state_active_in_node(bn.child_a, target_state, depth + 1):
+                return True
+            if bn.child_b >= 0 and self._state_active_in_node(bn.child_b, target_state, depth + 1):
+                return True
+        return False
+
+    def is_in_state(self, name: String) -> Bool:
+        """Returns True if `name` (resolved via `graph.state(name)`) matches `self.state`,
+        any ancestor in `active_state_path`, or any active `BLEND_NODE_STATE_MACHINE` sub-state (#047)."""
+        var target = self.graph.state(name)
+        if target < 0:
+            return False
+        if self.state == target:
+            return True
+        for i in range(len(self.active_state_path)):
+            if self.active_state_path[i] == target:
+                return True
+        if self.state >= 0 and self.state < len(self.graph.states):
+            var root_bn = self.graph.states[self.state].blend_node
+            if root_bn >= 0:
+                return self._state_active_in_node(root_bn, target, 0)
+        return False
 
     def request_match_frame(mut self, clip: Int, time: Float32):
         """On the next update, enter this point in the selected clip with inertial blending."""
@@ -638,9 +769,9 @@ struct Animator(Copyable, Movable):
         if self.state < 0 or self.state >= len(self.graph.states):
             return Float32(0.0)
         ref st = self.graph.states[self.state]
+        if st.blend_node >= 0 and st.blend_node < len(self.graph.blend_nodes):
+            return self._blend_node_normalized_progress(st.blend_node, 0)
         var cidx = st.clip
-        if cidx < 0 and st.blend_node >= 0 and st.blend_node < len(self.graph.blend_nodes):
-            cidx = self.graph.blend_nodes[st.blend_node].clip
         if cidx < 0:
             cidx = self.leader
         if cidx >= 0 and cidx < len(self.clips) and self.clips[cidx].duration > Float32(1.0e-5):
@@ -868,18 +999,138 @@ struct Animator(Copyable, Movable):
         if len(self.sub_sm_fade_duration) < n_bn:
             self.sub_sm_fade_duration.resize(n_bn, Float32(0.0))
 
+    def _blend1d_lead_clip(self, b1d_idx: Int) -> Int:
+        if b1d_idx < 0 or b1d_idx >= len(self.graph.blend_spaces):
+            return -1
+        ref sp = self.graph.blend_spaces[b1d_idx]
+        if len(sp.samples) == 0:
+            return -1
+        var pv = self.params[sp.param] if (sp.param >= 0 and sp.param < len(self.params)) else Float32(0.0)
+        var ws = sp.weights(pv)
+        var lead_i = 0
+        for i in range(len(ws)):
+            if ws[i] > ws[lead_i]:
+                lead_i = i
+        return sp.samples[lead_i].clip
+
+    def _blend2d_lead_clip(self, b2d_idx: Int) -> Int:
+        if b2d_idx < 0 or b2d_idx >= len(self.graph.blend_spaces_2d):
+            return -1
+        ref sp = self.graph.blend_spaces_2d[b2d_idx]
+        if len(sp.samples) == 0:
+            return -1
+        var px = self.params[sp.param_x] if (sp.param_x >= 0 and sp.param_x < len(self.params)) else Float32(0.0)
+        var py = self.params[sp.param_y] if (sp.param_y >= 0 and sp.param_y < len(self.params)) else Float32(0.0)
+        var ws = sp.weights(px, py)
+        var lead_i = 0
+        for i in range(len(ws)):
+            if ws[i] > ws[lead_i]:
+                lead_i = i
+        return sp.samples[lead_i].clip
+
+    def _blend1d_normalized_progress(
+        self, b1d_idx: Int, clock_node_idx: Int, use_sub_sm_time: Bool = False
+    ) -> Float32:
+        if clock_node_idx < 0:
+            return Float32(0.0)
+        if clock_node_idx < len(self.node_looped) and self.node_looped[clock_node_idx] > 0:
+            return Float32(1.0)
+        var lead_clip = self._blend1d_lead_clip(b1d_idx)
+        if lead_clip >= 0 and lead_clip < len(self.tracks):
+            ref tr = self.tracks[lead_clip]
+            var ph = self.node_phases[clock_node_idx] if clock_node_idx < len(self.node_phases) else Float32(0.0)
+            if tr.duration > Float32(1.0e-5):
+                return max(Float32(0.0), min(Float32(1.0), tr.time_at(ph) / tr.duration))
+            if tr.markers() > 0:
+                return max(Float32(0.0), min(Float32(1.0), ph / Float32(tr.markers())))
+        if lead_clip >= 0 and lead_clip < len(self.clips) and self.clips[lead_clip].duration > Float32(1.0e-5):
+            var t = (
+                self.sub_sm_times[clock_node_idx]
+                if (use_sub_sm_time and clock_node_idx < len(self.sub_sm_times))
+                else (self.node_times[clock_node_idx] if clock_node_idx < len(self.node_times) else Float32(0.0))
+            )
+            return max(Float32(0.0), min(Float32(1.0), t / self.clips[lead_clip].duration))
+        return Float32(0.0)
+
+    def _blend2d_normalized_progress(
+        self, b2d_idx: Int, clock_node_idx: Int, use_sub_sm_time: Bool = False
+    ) -> Float32:
+        if clock_node_idx < 0:
+            return Float32(0.0)
+        if clock_node_idx < len(self.node_looped) and self.node_looped[clock_node_idx] > 0:
+            return Float32(1.0)
+        var lead_clip = self._blend2d_lead_clip(b2d_idx)
+        if lead_clip >= 0 and lead_clip < len(self.tracks):
+            ref tr = self.tracks[lead_clip]
+            var ph = self.node_phases[clock_node_idx] if clock_node_idx < len(self.node_phases) else Float32(0.0)
+            if tr.duration > Float32(1.0e-5):
+                return max(Float32(0.0), min(Float32(1.0), tr.time_at(ph) / tr.duration))
+            if tr.markers() > 0:
+                return max(Float32(0.0), min(Float32(1.0), ph / Float32(tr.markers())))
+        if lead_clip >= 0 and lead_clip < len(self.clips) and self.clips[lead_clip].duration > Float32(1.0e-5):
+            var t = (
+                self.sub_sm_times[clock_node_idx]
+                if (use_sub_sm_time and clock_node_idx < len(self.sub_sm_times))
+                else (self.node_times[clock_node_idx] if clock_node_idx < len(self.node_times) else Float32(0.0))
+            )
+            return max(Float32(0.0), min(Float32(1.0), t / self.clips[lead_clip].duration))
+        return Float32(0.0)
+
+    def _blend_node_normalized_progress(self, bn_idx: Int, depth: Int = 0) -> Float32:
+        if depth > 16 or bn_idx < 0 or bn_idx >= len(self.graph.blend_nodes):
+            return Float32(0.0)
+        ref bn = self.graph.blend_nodes[bn_idx]
+        if bn.kind == BLEND_NODE_CLIP:
+            if bn.clip >= 0 and bn.clip < len(self.clips) and self.clips[bn.clip].duration > Float32(1.0e-5):
+                if bn_idx < len(self.node_looped) and self.node_looped[bn_idx] > 0:
+                    return Float32(1.0)
+                var t = self.node_times[bn_idx] if bn_idx < len(self.node_times) else Float32(0.0)
+                return max(Float32(0.0), min(Float32(1.0), t / self.clips[bn.clip].duration))
+            return Float32(0.0)
+        if bn.kind == BLEND_NODE_1D:
+            return self._blend1d_normalized_progress(bn.blend_1d, bn_idx, False)
+        if bn.kind == BLEND_NODE_2D:
+            return self._blend2d_normalized_progress(bn.blend_2d, bn_idx, False)
+        if bn.kind == BLEND_NODE_LERP:
+            var w = self._node_weight(bn.weight, bn.weight_param)
+            var dom = bn.child_b if (w > Float32(0.5) and bn.child_b >= 0) else bn.child_a
+            return self._blend_node_normalized_progress(dom, depth + 1)
+        if bn.kind == BLEND_NODE_ADDITIVE or bn.kind == BLEND_NODE_LAYERED_MASK:
+            return self._blend_node_normalized_progress(bn.child_a, depth + 1)
+        if bn.kind == BLEND_NODE_STATE_MACHINE:
+            var inner_s = self.sub_sm_states[bn_idx] if bn_idx < len(self.sub_sm_states) else -1
+            if inner_s >= 0 and inner_s < len(self.graph.states):
+                return self._sub_sm_normalized_progress(bn_idx, inner_s, depth + 1)
+            return Float32(0.0)
+        return Float32(0.0)
+
+    def _sub_sm_normalized_progress(self, node_idx: Int, cur: Int, depth: Int = 0) -> Float32:
+        """Computes normalized [0, 1] progress for any sub-SM state (clip, 1D/2D blend space,
+        or composable `blend_node` tree) so `has_exit_time` transitions fire accurately (#047)."""
+        if depth > 16 or node_idx < 0 or cur < 0 or cur >= len(self.graph.states):
+            return Float32(0.0)
+        ref st = self.graph.states[cur]
+        if st.blend_node >= 0 and st.blend_node < len(self.graph.blend_nodes):
+            return self._blend_node_normalized_progress(st.blend_node, depth + 1)
+        if st.clip >= 0 and st.clip < len(self.clips) and self.clips[st.clip].duration > Float32(1.0e-5):
+            if node_idx < len(self.node_looped) and self.node_looped[node_idx] > 0:
+                return Float32(1.0)
+            var t = self.sub_sm_times[node_idx] if node_idx < len(self.sub_sm_times) else Float32(0.0)
+            return max(Float32(0.0), min(Float32(1.0), t / self.clips[st.clip].duration))
+        if st.blend_2d >= 0 and st.blend_2d < len(self.graph.blend_spaces_2d):
+            return self._blend2d_normalized_progress(st.blend_2d, node_idx, True)
+        if st.blend >= 0 and st.blend < len(self.graph.blend_spaces):
+            return self._blend1d_normalized_progress(st.blend, node_idx, True)
+        return Float32(0.0)
+
     def _select_sub_sm_state(self, node_idx: Int, start_s: Int, count_s: Int, cur_s: Int) -> Tuple[Int, Float32]:
         var n_st = len(self.graph.states)
         var lo = max(0, start_s)
         var hi = min(n_st, lo + max(0, count_s))
         if lo >= hi:
             return (-1, Float32(0.0))
-        var cur = cur_s if (cur_s >= lo and cur_s < hi) else lo
-        var cur_norm = Float32(0.0)
-        if cur >= 0 and cur < n_st:
-            var sc = self.graph.states[cur].clip
-            if sc >= 0 and sc < len(self.clips) and self.clips[sc].duration > Float32(1.0e-5):
-                cur_norm = max(Float32(0.0), min(Float32(1.0), self.sub_sm_times[node_idx] / self.clips[sc].duration))
+        var cur = cur_s if (cur_s >= lo and cur_s < hi) else self.graph.resolve_entry_state(lo)
+        var cur_norm = self._sub_sm_normalized_progress(node_idx, cur, 0)
         var sub_fading = (
             node_idx >= 0
             and node_idx < len(self.sub_sm_fade_duration)
@@ -893,7 +1144,12 @@ struct Animator(Copyable, Movable):
             var best_fade = Float32(0.0)
             for ti in range(len(self.graph.transitions)):
                 ref tr = self.graph.transitions[ti]
-                if tr.target < lo or tr.target >= hi or tr.target == cur:
+                if not tr.is_directed:
+                    continue
+                if tr.target < lo or tr.target >= hi:
+                    continue
+                var resolved_tgt = self.graph.resolve_entry_state(tr.target)
+                if resolved_tgt == cur:
                     continue
                 if tr.source >= 0 and tr.source != cur:
                     continue
@@ -903,7 +1159,7 @@ struct Animator(Copyable, Movable):
                     continue
                 if tr.priority > best_prio and all_hold(tr.conditions, self.params):
                     best_prio = tr.priority
-                    best_target = tr.target
+                    best_target = resolved_tgt
                     best_fade = tr.duration if tr.duration > Float32(0.0) else (tr.blend * Float32(3.5))
             if best_target >= 0:
                 return (best_target, best_fade)
@@ -919,8 +1175,9 @@ struct Animator(Copyable, Movable):
         # Fallback: first state in [lo, hi) whose conditions hold
         for si in range(lo, hi):
             if all_hold(self.graph.states[si].when, self.params):
-                var fb = self.graph.blend_time(cur, si) * Float32(3.5) if si != cur else Float32(0.0)
-                return (si, fb)
+                var resolved_si = self.graph.resolve_entry_state(si)
+                var fb = self.graph.blend_time(cur, resolved_si) * Float32(3.5) if resolved_si != cur else Float32(0.0)
+                return (resolved_si, fb)
         return (cur, Float32(0.0))
 
     def _advance_blend_node_tree(
@@ -939,7 +1196,11 @@ struct Animator(Copyable, Movable):
             self.node_prev_phases[node_idx] = Float32(0.0)
             self.node_looped[node_idx] = 0
             if bn.kind == BLEND_NODE_STATE_MACHINE:
-                self.sub_sm_states[node_idx] = bn.sub_state_start
+                self.sub_sm_states[node_idx] = (
+                    self.graph.resolve_entry_state(bn.sub_state_start)
+                    if bn.sub_state_start >= 0
+                    else -1
+                )
                 self.sub_sm_times[node_idx] = Float32(0.0)
                 self.sub_sm_prev_times[node_idx] = Float32(0.0)
                 self.sub_sm_prev_states[node_idx] = -1
@@ -983,12 +1244,19 @@ struct Animator(Copyable, Movable):
                         ref tr = self.tracks[lead_clip]
                         var prev_ph = self.node_phases[node_idx]
                         var sl = max(Float32(1.0e-4), tr.segment_length(Int(prev_ph)))
-                        var next_ph = wrap_time(prev_ph + step_t / sl, Float32(tr.markers()))
+                        var markers = Float32(max(1, tr.markers()))
+                        var raw_ph = prev_ph + step_t / sl
+                        var next_ph = wrap_time(raw_ph, markers)
+                        var wrapped = (
+                            max(0, Int(floor(Float64(raw_ph) / Float64(markers))))
+                            if step_t > Float32(0.0)
+                            else 0
+                        )
                         self.node_phases[node_idx] = next_ph
+                        self.node_looped[node_idx] = wrapped
                         if blend_weight > Float32(0.05) and lead_clip < len(self.clips):
                             var t0 = self.sample_time(lead_clip, lead_clip, prev_ph, space.sync)
                             var t1 = self.sample_time(lead_clip, lead_clip, next_ph, space.sync)
-                            var wrapped = 1 if (next_ph < prev_ph and step_t > Float32(0.0)) else 0
                             passed_events(self.clips[lead_clip], lead_clip, Float32(-1.0) if restarted else t0, t1, wrapped, blend_weight * ws[lead_i], self.events)
                     self.node_times[node_idx] += step_t
         elif bn.kind == BLEND_NODE_2D:
@@ -1009,52 +1277,83 @@ struct Animator(Copyable, Movable):
                         ref tr2 = self.tracks[lead_clip2]
                         var prev_ph2 = self.node_phases[node_idx]
                         var sl2 = max(Float32(1.0e-4), tr2.segment_length(Int(prev_ph2)))
-                        var next_ph2 = wrap_time(prev_ph2 + step_t / sl2, Float32(tr2.markers()))
+                        var markers2 = Float32(max(1, tr2.markers()))
+                        var raw_ph2 = prev_ph2 + step_t / sl2
+                        var next_ph2 = wrap_time(raw_ph2, markers2)
+                        var wrapped2 = (
+                            max(0, Int(floor(Float64(raw_ph2) / Float64(markers2))))
+                            if step_t > Float32(0.0)
+                            else 0
+                        )
                         self.node_phases[node_idx] = next_ph2
+                        self.node_looped[node_idx] = wrapped2
                         if blend_weight > Float32(0.05) and lead_clip2 < len(self.clips):
                             var t0 = self.sample_time(lead_clip2, lead_clip2, prev_ph2, space2.sync)
                             var t1 = self.sample_time(lead_clip2, lead_clip2, next_ph2, space2.sync)
-                            var wrapped = 1 if (next_ph2 < prev_ph2 and step_t > Float32(0.0)) else 0
-                            passed_events(self.clips[lead_clip2], lead_clip2, Float32(-1.0) if restarted else t0, t1, wrapped, blend_weight * ws2[lead2], self.events)
+                            passed_events(self.clips[lead_clip2], lead_clip2, Float32(-1.0) if restarted else t0, t1, wrapped2, blend_weight * ws2[lead2], self.events)
                     self.node_times[node_idx] += step_t
         elif bn.kind == BLEND_NODE_STATE_MACHINE:
             var cur_s = self.sub_sm_states[node_idx]
             var sel_res = self._select_sub_sm_state(node_idx, bn.sub_state_start, bn.sub_state_count, cur_s)
             var next_s = sel_res[0]
             var fade_dur = sel_res[1]
-            if next_s != cur_s and cur_s >= 0 and fade_dur > Float32(1.0e-4):
+            if (not restarted) and next_s != cur_s and cur_s >= 0 and fade_dur > Float32(1.0e-4):
                 self.sub_sm_prev_states[node_idx] = cur_s
-                self.sub_sm_prev_state_times[node_idx] = self.sub_sm_times[node_idx]
-                self.sub_sm_prev_state_phases[node_idx] = self.node_phases[node_idx]
+                var prev_t = self.sub_sm_times[node_idx]
+                var prev_ph = self.node_phases[node_idx]
+                var cur_bn = self.graph.states[cur_s].blend_node if cur_s < len(self.graph.states) else -1
+                if cur_bn >= 0 and cur_bn < len(self.graph.blend_nodes):
+                    prev_t = self.node_times[cur_bn]
+                    prev_ph = self.node_phases[cur_bn]
+                self.sub_sm_prev_state_times[node_idx] = prev_t
+                self.sub_sm_prev_state_phases[node_idx] = prev_ph
                 self.sub_sm_fade_elapsed[node_idx] = Float32(0.0)
                 self.sub_sm_fade_duration[node_idx] = fade_dur
+            var next_bn = (
+                self.graph.states[next_s].blend_node
+                if (next_s >= 0 and next_s < len(self.graph.states))
+                else -1
+            )
             if self.sub_sm_prev_states[node_idx] >= 0:
                 var ps_idx = self.sub_sm_prev_states[node_idx]
-                var ps_rate = self.graph.states[ps_idx].rate if (ps_idx < len(self.graph.states)) else Float32(1.0)
-                self.sub_sm_prev_state_times[node_idx] += step_t * ps_rate
-                if ps_idx < len(self.graph.states):
-                    var ps_b2d = self.graph.states[ps_idx].blend_2d
-                    var ps_b1d = self.graph.states[ps_idx].blend
-                    if ps_b2d >= 0 and ps_b2d < len(self.graph.blend_spaces_2d) and len(self.graph.blend_spaces_2d[ps_b2d].samples) > 0:
-                        ref psp2 = self.graph.blend_spaces_2d[ps_b2d]
-                        var plc2 = psp2.samples[0].clip
-                        if plc2 >= 0 and plc2 < len(self.tracks):
-                            ref ptr2 = self.tracks[plc2]
-                            var psl2 = max(Float32(1.0e-4), ptr2.segment_length(Int(self.sub_sm_prev_state_phases[node_idx])))
-                            self.sub_sm_prev_state_phases[node_idx] = wrap_time(
-                                self.sub_sm_prev_state_phases[node_idx] + step_t * ps_rate / psl2,
-                                Float32(ptr2.markers()),
-                            )
-                    elif ps_b1d >= 0 and ps_b1d < len(self.graph.blend_spaces) and len(self.graph.blend_spaces[ps_b1d].samples) > 0:
-                        ref psp1 = self.graph.blend_spaces[ps_b1d]
-                        var plc1 = psp1.samples[0].clip
-                        if plc1 >= 0 and plc1 < len(self.tracks):
-                            ref ptr1 = self.tracks[plc1]
-                            var psl1 = max(Float32(1.0e-4), ptr1.segment_length(Int(self.sub_sm_prev_state_phases[node_idx])))
-                            self.sub_sm_prev_state_phases[node_idx] = wrap_time(
-                                self.sub_sm_prev_state_phases[node_idx] + step_t * ps_rate / psl1,
-                                Float32(ptr1.markers()),
-                            )
+                var ps_rate = (
+                    self.graph.states[ps_idx].rate
+                    if (ps_idx < len(self.graph.states) and isfinite(self.graph.states[ps_idx].rate))
+                    else Float32(1.0)
+                )
+                var ps_bn = self.graph.states[ps_idx].blend_node if ps_idx < len(self.graph.states) else -1
+                if ps_bn >= 0 and ps_bn < len(self.graph.blend_nodes) and ps_bn != next_bn:
+                    var u_p = min(
+                        Float32(1.0),
+                        self.sub_sm_fade_elapsed[node_idx] / max(Float32(1.0e-4), self.sub_sm_fade_duration[node_idx]),
+                    )
+                    var out_w = blend_weight * (Float32(1.0) - u_p * u_p * (Float32(3.0) - Float32(2.0) * u_p))
+                    self._advance_blend_node_tree(ps_bn, dt * nrate * ps_rate, False, depth + 1, out_w)
+                    self.sub_sm_prev_state_times[node_idx] = self.node_times[ps_bn]
+                    self.sub_sm_prev_state_phases[node_idx] = self.node_phases[ps_bn]
+                else:
+                    self.sub_sm_prev_state_times[node_idx] += step_t * ps_rate
+                    if ps_idx < len(self.graph.states):
+                        var ps_b2d = self.graph.states[ps_idx].blend_2d
+                        var ps_b1d = self.graph.states[ps_idx].blend
+                        if ps_b2d >= 0 and ps_b2d < len(self.graph.blend_spaces_2d):
+                            var plc2 = self._blend2d_lead_clip(ps_b2d)
+                            if plc2 >= 0 and plc2 < len(self.tracks):
+                                ref ptr2 = self.tracks[plc2]
+                                var psl2 = max(Float32(1.0e-4), ptr2.segment_length(Int(self.sub_sm_prev_state_phases[node_idx])))
+                                self.sub_sm_prev_state_phases[node_idx] = wrap_time(
+                                    self.sub_sm_prev_state_phases[node_idx] + step_t * ps_rate / psl2,
+                                    Float32(max(1, ptr2.markers())),
+                                )
+                        elif ps_b1d >= 0 and ps_b1d < len(self.graph.blend_spaces):
+                            var plc1 = self._blend1d_lead_clip(ps_b1d)
+                            if plc1 >= 0 and plc1 < len(self.tracks):
+                                ref ptr1 = self.tracks[plc1]
+                                var psl1 = max(Float32(1.0e-4), ptr1.segment_length(Int(self.sub_sm_prev_state_phases[node_idx])))
+                                self.sub_sm_prev_state_phases[node_idx] = wrap_time(
+                                    self.sub_sm_prev_state_phases[node_idx] + step_t * ps_rate / psl1,
+                                    Float32(max(1, ptr1.markers())),
+                                )
                 self.sub_sm_fade_elapsed[node_idx] += dt
                 if self.sub_sm_fade_elapsed[node_idx] >= self.sub_sm_fade_duration[node_idx]:
                     self.sub_sm_prev_states[node_idx] = -1
@@ -1076,7 +1375,7 @@ struct Animator(Copyable, Movable):
                     self.node_prev_phases[node_idx] = Float32(0.0)
                     self.node_looped[node_idx] = 0
                 if s_bn >= 0:
-                    self._advance_blend_node_tree(s_bn, dt * s_rate, sub_restarted, depth + 1, blend_weight)
+                    self._advance_blend_node_tree(s_bn, dt * nrate * s_rate, sub_restarted, depth + 1, blend_weight)
                     self.sub_sm_prev_times[node_idx] = self.sub_sm_times[node_idx]
                     self.sub_sm_times[node_idx] += s_step
                 elif s_clip >= 0 and s_clip < len(self.clips):
@@ -1111,8 +1410,14 @@ struct Animator(Copyable, Movable):
                             ref tr2 = self.tracks[lead_clip2]
                             var prev_ph2 = self.node_phases[node_idx]
                             var sl2 = max(Float32(1.0e-4), tr2.segment_length(Int(prev_ph2)))
-                            var next_ph2 = wrap_time(prev_ph2 + s_step / sl2, Float32(tr2.markers()))
-                            var wrapped2 = 1 if (next_ph2 < prev_ph2 and s_step > Float32(0.0)) else 0
+                            var markers2 = Float32(max(1, tr2.markers()))
+                            var raw_ph2 = prev_ph2 + s_step / sl2
+                            var next_ph2 = wrap_time(raw_ph2, markers2)
+                            var wrapped2 = (
+                                max(0, Int(floor(Float64(raw_ph2) / Float64(markers2))))
+                                if s_step > Float32(0.0)
+                                else 0
+                            )
                             self.node_phases[node_idx] = next_ph2
                             self.node_looped[node_idx] = wrapped2
                             if blend_weight > Float32(0.05) and lead_clip2 < len(self.clips):
@@ -1144,8 +1449,14 @@ struct Animator(Copyable, Movable):
                             ref tr1 = self.tracks[lead_clip1]
                             var prev_ph1 = self.node_phases[node_idx]
                             var sl1 = max(Float32(1.0e-4), tr1.segment_length(Int(prev_ph1)))
-                            var next_ph1 = wrap_time(prev_ph1 + s_step / sl1, Float32(tr1.markers()))
-                            var wrapped1 = 1 if (next_ph1 < prev_ph1 and s_step > Float32(0.0)) else 0
+                            var markers1 = Float32(max(1, tr1.markers()))
+                            var raw_ph1 = prev_ph1 + s_step / sl1
+                            var next_ph1 = wrap_time(raw_ph1, markers1)
+                            var wrapped1 = (
+                                max(0, Int(floor(Float64(raw_ph1) / Float64(markers1))))
+                                if s_step > Float32(0.0)
+                                else 0
+                            )
                             self.node_phases[node_idx] = next_ph1
                             self.node_looped[node_idx] = wrapped1
                             if blend_weight > Float32(0.05) and lead_clip1 < len(self.clips):
@@ -1403,8 +1714,9 @@ struct Animator(Copyable, Movable):
             if cur_s >= 0 and cur_s < len(self.graph.states):
                 var cur_t = self.sub_sm_times[node_idx]
                 var cur_ph = self.node_phases[node_idx]
+                var cur_bn = self.graph.states[cur_s].blend_node
                 self._evaluate_state_def_at(
-                    model, cur_s, cur_t, cur_ph, -1, extra * self.rate * bn_rate, out, depth + 1
+                    model, cur_s, cur_t, cur_ph, -1, extra * self.rate * bn_rate, out, depth + 1, use_node_clocks=True
                 )
                 var prev_s = self.sub_sm_prev_states[node_idx]
                 var fade_d = self.sub_sm_fade_duration[node_idx]
@@ -1418,8 +1730,10 @@ struct Animator(Copyable, Movable):
                         swap(prev_p, self._blend_scratch[s_sub])
                         var pt = self.sub_sm_prev_state_times[node_idx]
                         var pph = self.sub_sm_prev_state_phases[node_idx]
+                        var prev_bn = self.graph.states[prev_s].blend_node
+                        var prev_use_nc = prev_bn >= 0 and prev_bn != cur_bn
                         self._evaluate_state_def_at(
-                            model, prev_s, pt, pph, -1, extra * self.rate * bn_rate, prev_p, depth + 1
+                            model, prev_s, pt, pph, -1, extra * self.rate * bn_rate, prev_p, depth + 1, use_node_clocks=prev_use_nc
                         )
                         blend_into(out, prev_p, fade_w)
                         swap(prev_p, self._blend_scratch[s_sub])
@@ -1437,10 +1751,12 @@ struct Animator(Copyable, Movable):
         extra: Float32,
         mut out: Pose,
         depth: Int = 0,
+        use_node_clocks: Bool = False,
     ):
         """Evaluates any `StateDef` (clip, 1D blend space, 2D blend space, or composable
         `BlendNodeDef` tree) at an explicit `(clip_time, phase_in)` for `CrossfadeStack`
-        and sub-state-machine evaluation."""
+        and sub-state-machine evaluation. When `use_node_clocks=True`, `BlendNodeDef` trees
+        use their preserved per-node `node_times`/`node_phases`/`sub_sm_*` clocks (#047)."""
         if state_idx < 0 or state_idx >= len(self.graph.states):
             out.rest(model)
             return
@@ -1452,7 +1768,8 @@ struct Animator(Copyable, Movable):
         var st_rate = self.graph.states[state_idx].rate
 
         if st_bn >= 0 and st_bn < len(self.graph.blend_nodes):
-            self._evaluate_blend_node(model, st_bn, extra, out, depth + 1, clip_time)
+            var clk_ov = Float32(-1.0) if use_node_clocks else clip_time
+            self._evaluate_blend_node(model, st_bn, extra, out, depth + 1, clk_ov)
             return
         if st_clip >= 0 and st_clip < len(self.clips):
             ref info = self.clips[st_clip]
@@ -1624,9 +1941,17 @@ struct Animator(Copyable, Movable):
                 if not self.crossfade.slots[cfi].has_node_state:
                     self._snapshot_node_clocks_to_slot(cfi)
                 var sl_w = self.crossfade.slots[cfi].weight
+                var eff_st_rate = st_rate if isfinite(st_rate) else Float32(1.0)
+                var saved_rate = self.rate
+                self.rate = eff_st_rate
                 self._swap_slot_node_clocks(cfi)
-                self._advance_blend_node_tree(st_bn, dt * st_rate, False, 0, sl_w)
+                self._advance_blend_node_tree(st_bn, dt, False, 0, sl_w)
                 self._swap_slot_node_clocks(cfi)
+                self.rate = saved_rate
+                if st_bn < len(self.crossfade.slots[cfi].node_times):
+                    self.crossfade.slots[cfi].clip_time = self.crossfade.slots[cfi].node_times[st_bn]
+                if st_bn < len(self.crossfade.slots[cfi].node_phases):
+                    self.crossfade.slots[cfi].phase = self.crossfade.slots[cfi].node_phases[st_bn]
             elif st_clip >= 0 and st_clip < len(self.clips):
                 ref info = self.clips[st_clip]
                 var t_raw = self.crossfade.slots[cfi].prev_clip_time + dt * st_rate
@@ -1947,12 +2272,16 @@ struct Animator(Copyable, Movable):
             var sl_lc = self.crossfade.slots[cfi].leader_clip
             var sl_has_ns = self.crossfade.slots[cfi].has_node_state
             if sl_sidx >= 0 and sl_sidx < len(self.graph.states):
+                var saved_rate = self.rate
+                var sl_rate = self.graph.states[sl_sidx].rate
                 if sl_has_ns:
                     self._swap_slot_node_clocks(cfi)
+                    self.rate = sl_rate if isfinite(sl_rate) else Float32(1.0)
                 self._evaluate_state_def_at(
-                    model, sl_sidx, sl_ct, sl_ph, sl_lc, ahead_dt, cf_pose, 0
+                    model, sl_sidx, sl_ct, sl_ph, sl_lc, ahead_dt, cf_pose, 0, use_node_clocks=sl_has_ns
                 )
                 if sl_has_ns:
+                    self.rate = saved_rate
                     self._swap_slot_node_clocks(cfi)
                 if acc_w <= Float32(1.0e-5):
                     out.assign(cf_pose)
@@ -2606,9 +2935,24 @@ struct Animator(Copyable, Movable):
             var on = all_hold(layer.when, self.params)
             if on and len(layer.over) > 0:
                 on = False
+                var root_bn = (
+                    self.graph.states[self.state].blend_node
+                    if (self.state >= 0 and self.state < len(self.graph.states))
+                    else -1
+                )
                 for state in layer.over:
                     if state == self.state:
                         on = True
+                        break
+                    for pi in range(len(self.active_state_path)):
+                        if self.active_state_path[pi] == state:
+                            on = True
+                            break
+                    if on:
+                        break
+                    if root_bn >= 0 and self._state_active_in_node(root_bn, state, 0):
+                        on = True
+                        break
             var target = Float32(0)
             if on:
                 target = layer.weight

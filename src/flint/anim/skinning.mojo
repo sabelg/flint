@@ -101,6 +101,8 @@ comptime SKIN_AGREE_FULL: Float32 = 0.66     # at least this share of the weight
 comptime SKIN_AGREE_NONE: Float32 = 0.52     # this little: linear blend
 comptime SKIN_MAX_MORPHS: Int = 8   # targets moving one vertex (assets/asset_check.mojo)
 comptime SKIN_MAX_INFLUENCES: Int = 8  # up to 8 bone influences per vertex (CPU + Vulkan compute)
+comptime SKIN_PARALLEL_MIN_VERTS: Int = 256
+comptime SKIN_PARALLEL_CHUNK_VERTS: Int = 64
 
 
 def skin_method_name(method: Int) -> String:
@@ -748,6 +750,58 @@ def skin_mesh_position_exact(
     )[0]
 
 
+@fieldwise_init
+struct _SkinExactChunkCtx(Copyable, Movable):
+    var bind_mesh_addr: Int
+    var morph_weights_addr: Int
+    var out_positions_addr: Int
+    var out_normals_addr: Int
+    var out_tangents_addr: Int
+    var draw: SkinDraw
+    var vc: Int
+    var chunk_size: Int
+    var has_extra: Bool
+    var has_centers: Bool
+    var has_dst_nrm: Bool
+    var has_dst_tan4: Bool
+    var has_bind_tan4: Bool
+
+
+def _skin_exact_chunk_worker(ctx_addr: Int, chunk_idx: Int):
+    """Parallel CPU skinning chunk worker for `skin_mesh_to_buffers_exact` (#046).
+    Calls the exact `skin_mesh_vertex_exact` kernel on a disjoint vertex range so
+    positions, normals, and Gram-Schmidt tangents are bit-identical to serial."""
+    ref ctx = Pointer[_SkinExactChunkCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var v_start = chunk_idx * ctx.chunk_size
+    if v_start >= ctx.vc:
+        return
+    var v_end = min(ctx.vc, v_start + ctx.chunk_size)
+    ref bind_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
+    ref morph_weights = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.morph_weights_addr)[unsafe_offset=0]
+    var out_pos = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_positions_addr)
+    var out_nrm = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_normals_addr)
+    var out_tan = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.out_tangents_addr)
+    var j8_tmp = List[UInt16](length=SKIN_MAX_INFLUENCES, fill=UInt16(0))
+    var w8_tmp = List[Float32](length=SKIN_MAX_INFLUENCES, fill=Float32(0.0))
+    for vi in range(v_start, v_end):
+        var res = skin_mesh_vertex_exact(
+            bind_mesh, vi, ctx.vc, ctx.draw, morph_weights, ctx.has_extra, ctx.has_centers, j8_tmp, w8_tmp
+        )
+        out_pos[unsafe_offset=vi * 3 + 0] = res[0].x
+        out_pos[unsafe_offset=vi * 3 + 1] = res[0].y
+        out_pos[unsafe_offset=vi * 3 + 2] = res[0].z
+        if ctx.has_dst_nrm:
+            out_nrm[unsafe_offset=vi * 3 + 0] = res[1].x
+            out_nrm[unsafe_offset=vi * 3 + 1] = res[1].y
+            out_nrm[unsafe_offset=vi * 3 + 2] = res[1].z
+        if ctx.has_dst_tan4:
+            out_tan[unsafe_offset=vi * 4 + 0] = res[2].x
+            out_tan[unsafe_offset=vi * 4 + 1] = res[2].y
+            out_tan[unsafe_offset=vi * 4 + 2] = res[2].z
+            out_tan[unsafe_offset=vi * 4 + 3] = bind_mesh.tangents[vi * 4 + 3] if ctx.has_bind_tan4 else Float32(1.0)
+    _ = len(j8_tmp) + len(w8_tmp)
+
+
 def skin_mesh_to_buffers_exact(
     bind_mesh: NativeMesh,
     skin: NativeSkin,
@@ -758,10 +812,13 @@ def skin_mesh_to_buffers_exact(
     mut out_positions: List[Float32],
     mut out_normals: List[Float32],
     mut out_tangents: List[Float32],
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
     """Unified 4/8-influence exact skinning (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`) into caller-owned
     `out_positions`, `out_normals`, and optional `out_tangents` (`vc * 4`, preserving handedness `w`),
-    applying `morph_positions`, `morph_normals`, `morph_tangents`, and `skin_tangent_n`."""
+    applying `morph_positions`, `morph_normals`, `morph_tangents`, and `skin_tangent_n`.
+    When `vc >= SKIN_PARALLEL_MIN_VERTS` (256) and a ready `JobPool` is provided via `pool_opt`,
+    dispatches vertex chunks across `JobPool` via `run_parallel_ctx` with bit-identical output (#046)."""
     var vc = bind_mesh.vertex_count()
     if vc <= 0 or len(skin.joints) == 0 or len(out_positions) < vc * 3:
         return
@@ -776,6 +833,38 @@ def skin_mesh_to_buffers_exact(
     var has_dst_nrm = len(out_normals) >= vc * 3
     var has_dst_tan4 = len(out_tangents) >= vc * 4
     var has_bind_tan4 = len(bind_mesh.tangents) >= vc * 4
+    var use_parallel = False
+    if vc >= SKIN_PARALLEL_MIN_VERTS and pool_opt:
+        if pool_opt.value()[].ready():
+            use_parallel = True
+    if use_parallel:
+        var chunk_size = max(SKIN_PARALLEL_CHUNK_VERTS, (vc + 63) // 64)
+        var n_chunks = (vc + chunk_size - 1) // chunk_size
+        var ctx = _SkinExactChunkCtx(
+            Int(Pointer(to=bind_mesh)),
+            Int(Pointer(to=morph_weights)),
+            Int(out_positions.unsafe_ptr()),
+            Int(out_normals.unsafe_ptr()) if has_dst_nrm else 0,
+            Int(out_tangents.unsafe_ptr()) if has_dst_tan4 else 0,
+            draw,
+            vc,
+            chunk_size,
+            has_extra,
+            has_centers,
+            has_dst_nrm,
+            has_dst_tan4,
+            has_bind_tan4,
+        )
+        run_parallel_ctx(pool_opt.value()[], n_chunks, ctx, _skin_exact_chunk_worker)
+        _ = (
+            len(palette)
+            + len(morph_weights)
+            + len(out_positions)
+            + len(out_normals)
+            + len(out_tangents)
+            + bind_mesh.vertex_count()
+        )
+        return
     var j8_tmp = List[UInt16](length=SKIN_MAX_INFLUENCES, fill=UInt16(0))
     var w8_tmp = List[Float32](length=SKIN_MAX_INFLUENCES, fill=Float32(0.0))
     for vi in range(vc):
@@ -795,6 +884,35 @@ def skin_mesh_to_buffers_exact(
             out_tangents[vi * 4 + 2] = res[2].z
             out_tangents[vi * 4 + 3] = bind_mesh.tangents[vi * 4 + 3] if has_bind_tan4 else Float32(1.0)
     _ = len(palette) + len(j8_tmp) + len(w8_tmp)
+
+
+def skin_mesh_to_buffers_exact_parallel(
+    mut pool: JobPool,
+    bind_mesh: NativeMesh,
+    skin: NativeSkin,
+    matrices: List[Mat4],
+    mesh_inverse: Optional[Mat4],
+    method: Int,
+    morph_weights: List[Float32],
+    mut out_positions: List[Float32],
+    mut out_normals: List[Float32],
+    mut out_tangents: List[Float32],
+):
+    """Convenience parallel CPU skinning wrapper dispatching `skin_mesh_to_buffers_exact`
+    across `pool` via `run_parallel_ctx` (#046)."""
+    skin_mesh_to_buffers_exact(
+        bind_mesh,
+        skin,
+        matrices,
+        mesh_inverse,
+        method,
+        morph_weights,
+        out_positions,
+        out_normals,
+        out_tangents,
+        pool_opt=Pointer[JobPool, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=pool))),
+    )
+    _ = pool.workers
 
 
 def bind_manifest_rbf_driver(model: NativeModel, spec: ManifestRbfDriver) -> RbfPoseDriver:

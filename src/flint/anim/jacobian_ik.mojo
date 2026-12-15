@@ -1636,11 +1636,11 @@ struct FullBodyIkSolver(Copyable, Movable):
 
         # FRIG_IK_SDLS (2), FRIG_IK_FULL_BODY (3), or multi-segment fallback: zero-alloc single-effector DLS
         var has_pole = ch_pole.length_squared() > Float32(1.0e-6)
-        var pole_w = (
-            skel.global_position(ch_root) + ch_pole.normalized()
-            if (has_pole and ch_root >= 0 and ch_root < n)
-            else Vec3()
-        )
+        var pole_w = Vec3()
+        if has_pole and ch_root >= 0 and ch_root < n:
+            var par_r = skel.parents[ch_root]
+            var ref_q = skel.global_rotation(par_r) if (par_r >= 0 and par_r < n) else Quat.identity()
+            pole_w = skel.global_position(ch_root) + ref_q.rotate(ch_pole).normalized()
         if len(self._chain_single_eff) == 0:
             self._chain_single_eff.append(IkEffectorTarget())
         self._chain_single_eff[0].bone_node = ch_end
@@ -2013,6 +2013,27 @@ struct FullBodyIkSolver(Copyable, Movable):
                                     self._ns_dq[r_col * 3 + 0] += d_pole.x
                                     self._ns_dq[r_col * 3 + 1] += d_pole.y
                                     self._ns_dq[r_col * 3 + 2] += d_pole.z
+                            elif want_b.length_squared() > Float32(1.0e-6) and pe_len > tol:
+                                # Straight-limb collinear break: nudge mid joint strictly toward `want_b`
+                                var wb = want_b.normalized()
+                                var bend_ax = n_re.cross(wb)
+                                if bend_ax.length_squared() > Float32(1.0e-8):
+                                    var b_unit = bend_ax.normalized()
+                                    var r_col = self._ns_node_to_col[root_node]
+                                    if r_col >= 0:
+                                        var sw_sqrt = _det_sqrt(self._ns_dof_comp[r_col * 3])
+                                        var d_nudge = b_unit * (Float32(0.08) * eff.pole_weight * sw_sqrt)
+                                        var r_lim = self.node_to_limit[root_node]
+                                        if (
+                                            r_lim >= 0
+                                            and r_lim < len(self.joint_limits)
+                                            and _is_strict_hinge(self.joint_limits[r_lim])
+                                        ):
+                                            var hw_r = _world_hinge_axis(skel, root_node, self.joint_limits[r_lim])
+                                            d_nudge = hw_r * d_nudge.dot(hw_r)
+                                        self._ns_dq[r_col * 3 + 0] += d_nudge.x
+                                        self._ns_dq[r_col * 3 + 1] += d_nudge.y
+                                        self._ns_dq[r_col * 3 + 2] += d_nudge.z
 
                 # W-consistent coupled DLS solve in whitened space `dq = W^(1/2) dq_tilde`:
                 # `J_eff = (J_tier * W^(1/2)) * P_tilde`, `(J_eff * J_eff^T + lam2 * I) y = rhs`,
