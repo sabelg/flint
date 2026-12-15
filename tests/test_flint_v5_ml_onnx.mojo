@@ -3491,6 +3491,141 @@ def test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo() raises:
     print("  v17-E #082/#086/#087/#088: Tiled INT4/INT8 GPU + dslot Residency, Zero-Alloc AI for_each, Dirty-Tile Nav Tracking & Bit-Identical Parallel Batched PPO: ok")
 
 
+def test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin() raises:
+    """Verifies v18-E cutover:
+      1. `#086`: Default `PerceptionPlugin` WITHOUT `TacticalAiPlugin` runs 100% zero-alloc
+         `World.for_each` chunk iteration (populating `world.query_cache.entries`), senses
+         both `GlobalTransform` and `LocalTransform`-only stimuli, and reaps despawned entities.
+      2. `#087`: Default `NavPlugin` with `StreamingNavTileCache` & `StreamingNavTileCacheSet`
+         reconciles `NavObstacleComponent` spawn / move / despawn and triggers live voxel contour
+         tile rebuilds automatically on the same frame via `sync_obstacles_from_nav*`!
+    """
+    from flint.ai.perception_plugin import (
+        PerceiverComponent,
+        PerceptionPlugin,
+        PerceptionResource,
+        StimulusComponent,
+    )
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.core.math import Quat, Vec3
+    from flint.nav.navmesh import NavMesh
+    from flint.nav.pathfollow import NavMeshSet
+    from flint.nav.plugin import NavObstacleComponent, NavPlugin, NavPluginStateResource
+    from flint.nav.streaming_cache import (
+        StreamingNavConfig,
+        StreamingNavTileCache,
+        StreamingNavTileCacheSet,
+    )
+    from flint.physics.world import PhysicsWorld
+    from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
+
+    # 1. `#086`: Default `PerceptionPlugin` alone (NO `TacticalAiPlugin`) runs zero-alloc `for_each`
+    var p_app = EngineApp(AppConfig(worker_threads=0))
+    p_app.add_plugin(TransformPlugin())
+    p_app.add_plugin(PerceptionPlugin())
+    var e_guard = p_app.world.spawn()
+    _ = p_app.world.insert(e_guard, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = p_app.world.insert(e_guard, GlobalTransform())
+    _ = p_app.world.insert(e_guard, PerceiverComponent(team=1, fov_deg=140.0, sight_range=25.0))
+    var e_target = p_app.world.spawn()
+    _ = p_app.world.insert(e_target, LocalTransform(Vec3(0.0, 0.0, 5.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = p_app.world.insert(e_target, StimulusComponent(team=2, height=1.0))
+
+    p_app.startup()
+    p_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(
+        len(p_app.world.query_cache.entries) >= 2,
+        "Default PerceptionPlugin must use zero-alloc World.for_each cached chunk queries",
+    )
+    var pres = p_app.resources.get_ptr[PerceptionResource]().value()
+    assert_true(len(pres[unsafe_offset=0].memories_of(e_guard.to_bits())) >= 1)
+    _ = p_app.world.despawn(e_target)
+    p_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(pres[unsafe_offset=0].reaped_entities >= 1)
+
+    # 2. `#087`: Default `NavPlugin` auto-syncs `NavObstacleComponent` spawn/move/despawn into `StreamingNavTileCache`
+    var n_app = EngineApp(AppConfig(worker_threads=0))
+    n_app.add_plugin(NavPlugin(draw_debug=False))
+    _ = n_app.world.register_component[LocalTransform]()
+    var pw = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw.add_box(Vec3(8.0, -0.5, 4.0), Vec3(10.0, 0.5, 6.0), Float32(0.0))
+    n_app.insert_resource(pw^)
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(8.0)
+    scfg.tile_pad_m = Float32(0.5)
+    scfg.max_tiles_per_frame = 4
+    scfg.nav_cfg.cell_size = Float32(0.5)
+    ref ncache = n_app.resources.get_ptr_mut[StreamingNavTileCache]().value()[unsafe_offset=0]
+    ncache = StreamingNavTileCache(scfg)
+    _ = ncache.ensure_tile(0, 0)
+    _ = ncache.ensure_tile(1, 0)
+    ref nstate = n_app.resources.get_ptr_mut[NavPluginStateResource]().value()[unsafe_offset=0]
+    nstate.navmesh.cfg = scfg.nav_cfg
+
+    n_app.startup()
+    # Frame 1: initial build of both tiles (0,0) and (1,0)
+    n_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(nstate.baked and nstate.navmesh.poly_count() > 0)
+    assert_equal(ncache.dirty_tile_count(), 0)
+    var ev0 = ncache.obstacle_dirty_events
+
+    # Spawn a dynamic `NavObstacleComponent` inside tile (0,0) -> same-frame live contour rebuild!
+    var e_obs = n_app.world.spawn()
+    _ = n_app.world.insert(e_obs, LocalTransform(Vec3(3.0, 0.5, 4.0)))
+    _ = n_app.world.insert(e_obs, NavObstacleComponent.cylinder(Float32(1.0), Float32(2.0)))
+    n_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(ncache.obstacle_dirty_events > ev0, "Spawned NavObstacleComponent must trigger contour-tracked dirty sync")
+    assert_equal(ncache.dirty_tile_count(), 0)
+    assert_equal(ncache.last_rebuilt_this_frame, 1)
+    var ev1 = ncache.obstacle_dirty_events
+
+    # Move obstacle from tile (0,0) -> tile (1,0): both old & new tiles rebuild on same frame!
+    n_app.world.get_ptr_mut[LocalTransform](e_obs).value()[unsafe_offset=0].translation = Vec3(12.0, 0.5, 4.0)
+    n_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(ncache.obstacle_dirty_events > ev1, "Moved NavObstacleComponent must trigger contour-tracked dirty sync")
+    assert_equal(ncache.dirty_tile_count(), 0)
+    assert_equal(ncache.last_rebuilt_this_frame, 2)
+    var ev2 = ncache.obstacle_dirty_events
+
+    # Despawn obstacle -> tile (1,0) automatically marked dirty and restored!
+    _ = n_app.world.despawn(e_obs)
+    n_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(ncache.obstacle_dirty_events > ev2, "Despawned NavObstacleComponent must restore carved contour")
+    assert_equal(ncache.dirty_tile_count(), 0)
+    assert_equal(ncache.last_rebuilt_this_frame, 1)
+
+    # 3. `#087`: Multi-radius `StreamingNavTileCacheSet` sync via `NavPlugin`
+    var nset_app = EngineApp(AppConfig(worker_threads=0))
+    nset_app.add_plugin(NavPlugin(draw_debug=False))
+    _ = nset_app.world.register_component[LocalTransform]()
+    var pw2 = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw2.add_box(Vec3(4.0, -0.5, 4.0), Vec3(6.0, 0.5, 6.0), Float32(0.0))
+    nset_app.insert_resource(pw2^)
+    var radii: List[Float32] = [Float32(0.4), Float32(0.9)]
+    var nset = NavMeshSet()
+    for ri in range(len(radii)):
+        var rcfg = scfg.nav_cfg
+        rcfg.walkable_radius = radii[ri]
+        nset.radii.append(radii[ri])
+        nset.meshes.append(NavMesh(rcfg))
+    var cset = StreamingNavTileCacheSet()
+    cset.configure_for_nav_set(nset, scfg)
+    _ = cset.register_tiles_in_aabb(Vec3(0.0, -1.0, 0.0), Vec3(7.5, 2.0, 7.5))
+    nset_app.resources.get_ptr_mut[NavPluginStateResource]().value()[unsafe_offset=0].nav_set = nset^
+    nset_app.insert_resource(cset^)
+    nset_app.startup()
+    nset_app.step_one_frame(Float32(1.0 / 60.0))
+    ref cset_live = nset_app.resources.get_ptr_mut[StreamingNavTileCacheSet]().value()[unsafe_offset=0]
+    assert_equal(cset_live.dirty_tile_count(), 0)
+    var e_obs2 = nset_app.world.spawn()
+    _ = nset_app.world.insert(e_obs2, LocalTransform(Vec3(4.0, 0.5, 4.0)))
+    _ = nset_app.world.insert(e_obs2, NavObstacleComponent.box(Vec3(1.0, 1.0, 1.0)))
+    nset_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(cset_live.caches[0].obstacle_dirty_events >= 1 and cset_live.caches[1].obstacle_dirty_events >= 1)
+    assert_equal(cset_live.dirty_tile_count(), 0)
+    print("  v18-E #086/#087: Default Zero-Alloc PerceptionPlugin & Live Contour-Tracked NavPlugin Obstacle Sync: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -3514,4 +3649,5 @@ def main() raises:
     test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav()
     test_v16e_onnx_trellis_eqs_nav_rl()
     test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo()
+    test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

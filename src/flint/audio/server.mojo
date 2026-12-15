@@ -1489,99 +1489,6 @@ struct DspEffectSlot(Copyable, Movable):
     def make_chorus(rate_hz: Float32 = 1.2, depth_ms: Float32 = 4.0, wet_mix: Float32 = 0.35, sr: Float32 = 48000.0) -> Self:
         return Self(DSP_FX_CHORUS, rate_hz, depth_ms, wet_mix, 0.0, 0.0, sr)
 
-    def process_block(mut self, mut buf_lr: List[Float32], n_frames: Int, sr: Float32):
-        """Processes `n_frames` interleaved stereo samples in-place with zero RT allocations."""
-        if not self.enabled or self.kind == DSP_FX_NONE or n_frames <= 0:
-            return
-        if self.kind == DSP_FX_EQ:
-            var gain_lin = exp(self.p2 * Float32(0.11512925465))
-            var delta = gain_lin - Float32(1.0)
-            if abs(delta) <= Float32(1.0e-5):
-                return
-            var mode = Int(self.p3)
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                _ = self.svf_l.process(xl)
-                _ = self.svf_r.process(xr)
-                if mode == 0:
-                    xl += delta * self.svf_l.lp
-                    xr += delta * self.svf_r.lp
-                elif mode == 2:
-                    xl += delta * self.svf_l.hp
-                    xr += delta * self.svf_r.hp
-                else:
-                    xl += delta * (self.svf_l.k * self.svf_l.bp)
-                    xr += delta * (self.svf_r.k * self.svf_r.bp)
-                buf_lr[f * 2] = xl
-                buf_lr[f * 2 + 1] = xr
-        elif self.kind == DSP_FX_COMPRESSOR:
-            var thresh = self.p0
-            var ratio = max(Float32(1.0), self.p1)
-            var att_c = exp(Float32(-1000.0) / (max(Float32(0.5), self.p2) * sr))
-            var rel_c = exp(Float32(-1000.0) / (max(Float32(5.0), self.p3) * sr))
-            var makeup = max(Float32(0.0), self.p4 if self.p4 > Float32(0.0) else Float32(1.0))
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                var p_sq = Float32(0.5) * (xl * xl + xr * xr)
-                var c = att_c if p_sq > self.env_sq else rel_c
-                self.env_sq = p_sq + (self.env_sq - p_sq) * c
-                var cg = makeup
-                if self.env_sq > Float32(1.0e-10):
-                    var env_db = Float32(10.0 * log10(Float64(self.env_sq)))
-                    if env_db > thresh:
-                        var gr_db = (thresh - env_db) * (Float32(1.0) - Float32(1.0) / ratio)
-                        cg = exp(gr_db * Float32(0.11512925465)) * makeup
-                buf_lr[f * 2] = xl * cg
-                buf_lr[f * 2 + 1] = xr * cg
-        elif self.kind == DSP_FX_DELAY:
-            if len(self.delay_l) < _FX_DELAY_LEN:
-                return
-            var d_samp = max(1, min(_FX_DELAY_LEN - 2, Int(self.p0 * Float32(0.001) * sr)))
-            var fb = max(Float32(0.0), min(Float32(0.92), self.p1))
-            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
-            var dry = Float32(1.0) - wet * Float32(0.5)
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                var ridx = (self.delay_head - d_samp) & _FX_DELAY_MASK
-                var dl = self.delay_l[ridx]
-                var dr = self.delay_r[ridx]
-                self.delay_l[self.delay_head] = xl + dr * fb
-                self.delay_r[self.delay_head] = xr + dl * fb
-                self.delay_head = (self.delay_head + 1) & _FX_DELAY_MASK
-                buf_lr[f * 2] = xl * dry + dl * wet
-                buf_lr[f * 2 + 1] = xr * dry + dr * wet
-        elif self.kind == DSP_FX_REVERB:
-            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
-            var dry = Float32(1.0) - wet * Float32(0.4)
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                var rv = self.reverb.process_send(xl, xr)
-                buf_lr[f * 2] = xl * dry + rv[0] * wet
-                buf_lr[f * 2 + 1] = xr * dry + rv[1] * wet
-        elif self.kind == DSP_FX_SATURATOR:
-            var drive = max(Float32(0.25), min(Float32(12.0), self.p0))
-            var wet = max(Float32(0.0), min(Float32(1.0), self.p1))
-            var dry = Float32(1.0) - wet
-            var zero_bias = tube_saturate(Float32(0.0), drive)
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                buf_lr[f * 2] = xl * dry + (tube_saturate(xl, drive) - zero_bias) * wet
-                buf_lr[f * 2 + 1] = xr * dry + (tube_saturate(xr, drive) - zero_bias) * wet
-        elif self.kind == DSP_FX_CHORUS:
-            var wet = max(Float32(0.0), min(Float32(1.0), self.p2))
-            var dry = Float32(1.0) - wet * Float32(0.5)
-            for f in range(n_frames):
-                var xl = buf_lr[f * 2]
-                var xr = buf_lr[f * 2 + 1]
-                var ch = self.chorus.process(xl, xr)
-                buf_lr[f * 2] = xl * dry + ch[0] * wet
-                buf_lr[f * 2 + 1] = xr * dry + ch[1] * wet
-
     def refresh_params(mut self, sr: Float32):
         """Updates internal filter/reverb coefficients after slewing `p0`/`p1`/`p2`."""
         if self.kind == DSP_FX_EQ:
@@ -1857,21 +1764,6 @@ def _simd4_mix_add_scaled_ptr(dst_addr: Int, src_addr: Int, n_floats: Int, scale
         i += 4
     while i < n_floats:
         dst[unsafe_offset=i] += src[unsafe_offset=i] * scale
-        i += 1
-
-
-@always_inline
-def _simd4_scale_inplace(mut buf: List[Float32], n_floats: Int, scale: Float32):
-    """SIMD4 vectorized `buf[i] *= scale` across interleaved stereo bus buffers."""
-    var v_scale = SIMD[DType.float32, 4](scale)
-    var i = 0
-    var n_vec = n_floats & ~3
-    while i < n_vec:
-        var x = SIMD[DType.float32, 4](buf[i], buf[i + 1], buf[i + 2], buf[i + 3]) * v_scale
-        buf[i] = x[0]; buf[i + 1] = x[1]; buf[i + 2] = x[2]; buf[i + 3] = x[3]
-        i += 4
-    while i < n_floats:
-        buf[i] *= scale
         i += 1
 
 
@@ -2315,46 +2207,6 @@ struct CyclesStemNode(Movable):
             self._refresh_clip_table_ptrs()
             self.crossfading = False
 
-    def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
-        if not self.active or frames <= 0:
-            return
-        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
-        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
-        if self.has_pending_transition and not self.crossfading:
-            var cur_cyc = act_eng.now().to_float()
-            if cur_cyc >= Float64(self.transition_start_cycle):
-                stg_eng.base_cycle = act_eng.now()
-                stg_eng.frames_since = 0
-                self.crossfading = True
-                self.has_pending_transition = False
-                self.crossfade_frames_done = 0
-
-        act_eng.render_into(frames, self.scratch_a)
-        if not self.crossfading:
-            var g = self.gain
-            for f in range(frames):
-                bus_lr[f * 2] += self.scratch_a[f * 2] * g
-                bus_lr[f * 2 + 1] += self.scratch_a[f * 2 + 1] * g
-            return
-
-        stg_eng.render_into(frames, self.scratch_b)
-        var total = max(1, self.crossfade_frames_total)
-        var g = self.gain
-        for f in range(frames):
-            var t = min(Float32(1.0), Float32(self.crossfade_frames_done) / Float32(total))
-            var angle = t * (DSP_PI * Float32(0.5))
-            var wa = cos(angle) * g
-            var wb = sin(angle) * g
-            bus_lr[f * 2] += self.scratch_a[f * 2] * wa + self.scratch_b[f * 2] * wb
-            bus_lr[f * 2 + 1] += self.scratch_a[f * 2 + 1] * wa + self.scratch_b[f * 2 + 1] * wb
-            if self.crossfade_frames_done < total:
-                self.crossfade_frames_done += 1
-
-        if self.crossfade_frames_done >= total:
-            self.active_idx = 1 - self.active_idx
-            self._refresh_clip_table_ptrs()
-            self.crossfading = False
-
 
 def _mix_pcm_stream_ring_planar(
     ring: PcmStreamRing,
@@ -2630,8 +2482,6 @@ struct CompiledMixGraph(Copyable, Movable):
     var muted: List[Bool]
     var bus_planar_l: List[Float32]
     var bus_planar_r: List[Float32]
-    var planar_l: List[Float32]
-    var planar_r: List[Float32]
 
     def __init__(out self, max_buses: Int = MAX_AUDIO_BUSES):
         var mb = max(1, max_buses)
@@ -2643,8 +2493,6 @@ struct CompiledMixGraph(Copyable, Movable):
         self.muted = List[Bool](length=mb, fill=False)
         self.bus_planar_l = List[Float32](length=mb * MAX_QUANTUM_FRAMES, fill=Float32(0.0))
         self.bus_planar_r = List[Float32](length=mb * MAX_QUANTUM_FRAMES, fill=Float32(0.0))
-        self.planar_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
-        self.planar_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
 
     def __init__(out self, *, copy: Self):
         self.version = copy.version
@@ -2655,8 +2503,6 @@ struct CompiledMixGraph(Copyable, Movable):
         self.muted = copy.muted.copy()
         self.bus_planar_l = copy.bus_planar_l.copy()
         self.bus_planar_r = copy.bus_planar_r.copy()
-        self.planar_l = copy.planar_l.copy()
-        self.planar_r = copy.planar_r.copy()
 
     @always_inline
     def bus_offset(self, bus_id: Int) -> Int:

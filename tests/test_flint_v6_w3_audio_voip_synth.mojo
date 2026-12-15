@@ -1707,9 +1707,10 @@ def test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip() raises:
     var p_v2 = run_program(src_v2)
     assert_true(stem.load_pattern(src_v1))
     assert_true(stem.queue_quantized_transition(src_v2, crossfade_cycles=Float32(0.125)))
-    var stem_lr = List[Float32](length=2048, fill=Float32(0.0))
+    var stem_l = List[Float32](length=1024, fill=Float32(0.0))
+    var stem_r = List[Float32](length=1024, fill=Float32(0.0))
     for _ in range(40):
-        stem.mix_into_bus(stem_lr, 1024)
+        stem.mix_into_bus_planar(stem_l, stem_r, 0, 1024)
     assert_false(stem.has_pending_transition)
     assert_false(stem.crossfading)
     assert_equal(stem.active_idx, 1)
@@ -3201,8 +3202,52 @@ def test_v17_e_cycles_active_telemetry_and_wsola_voip() raises:
     print("  [PASS] v17-E Cutover: CyclesStemNode Active Telemetry after active_idx==1 (#055/#061) & Pure-Mojo WSOLA Clock-Drift VOIP Jitter Buffer (#062)")
 
 
+def test_v18_e_pure_planar_dsp_and_cycles_cutover() raises:
+    """Verifies v18-E cutover (`#055`, `#061`):
+      1. All 6 `DspEffectSlot` insert types execute purely via `process_block_planar` (zero interleaved legacy path).
+      2. `CyclesStemNode` renders and transitions purely via `mix_into_bus_planar`.
+    """
+    var n_fr = 256
+    var pl = List[Float32](length=n_fr, fill=Float32(0.0))
+    var pr = List[Float32](length=n_fr, fill=Float32(0.0))
+    for i in range(n_fr):
+        var s = Float32(0.45) * sin(Float32(2.0 * 3.141592653589793 * 440.0 * Float64(i) / 48000.0))
+        pl[i] = s
+        pr[i] = -s
+
+    var eq = DspEffectSlot.make_eq(Float32(600.0), Float32(0.9), Float32(4.0), 0, Float32(48000.0))
+    var comp = DspEffectSlot.make_compressor(Float32(-18.0), Float32(4.0), Float32(4.0), Float32(60.0), Float32(1.0))
+    var dly = DspEffectSlot.make_delay(Float32(12.0), Float32(0.3), Float32(0.35), Float32(48000.0))
+    var rev = DspEffectSlot.make_reverb(Float32(0.7), Float32(0.3), Float32(0.25), Float32(48000.0))
+    var sat = DspEffectSlot.make_saturator(Float32(2.5), Float32(0.5), Float32(48000.0))
+    var cho = DspEffectSlot.make_chorus(Float32(1.2), Float32(4.0), Float32(0.35), Float32(48000.0))
+    eq.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    comp.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    dly.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    rev.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    sat.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    cho.process_block_planar(pl, pr, 0, n_fr, Float32(48000.0))
+    var energy = Float32(0.0)
+    for i in range(n_fr):
+        assert_true(isfinite(pl[i]) and isfinite(pr[i]))
+        energy += pl[i] * pl[i] + pr[i] * pr[i]
+    assert_true(energy > Float32(0.01), "Pure-planar DspEffectSlot chain must emit finite non-silent audio")
+
+    var stem = CyclesStemNode(48000, BUS_MUSIC)
+    assert_true(stem.load_pattern('setcps 2.0\nd1 $ s "sine*4" # gain 0.8'))
+    var out_l = List[Float32](length=256, fill=Float32(0.0))
+    var out_r = List[Float32](length=256, fill=Float32(0.0))
+    for _ in range(8):
+        stem.mix_into_bus_planar(out_l, out_r, 0, 256)
+    var stem_e = Float32(0.0)
+    for i in range(256):
+        stem_e += out_l[i] * out_l[i] + out_r[i] * out_r[i]
+    assert_true(stem_e > Float32(1.0e-4), "CyclesStemNode.mix_into_bus_planar must accumulate audible stereo signal")
+    print("  [PASS] v18-E Cutover: Pure-Planar DspEffectSlot & CyclesStemNode (Interleaved Legacy Purged, #055/#061)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3218,4 +3263,5 @@ def main() raises:
     test_v15_e_rfc6716_opus_and_zero_alloc_audio()
     test_v16_e_rfc6716_multistream_and_audio_cutover()
     test_v17_e_cycles_active_telemetry_and_wsola_voip()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-12 v7..v17-E CUTOVERS PASSED!")
+    test_v18_e_pure_planar_dsp_and_cycles_cutover()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-13 v7..v18-E CUTOVERS PASSED!")
