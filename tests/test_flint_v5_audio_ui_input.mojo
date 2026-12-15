@@ -595,7 +595,7 @@ from flint.platform.logind import (
     LOGIND_EVENT_RESUME_DEVICE,
     LogindDeviceEvent,
 )
-from flint.platform.macos_audio import MacOsAudio, MacOsAudioUnitSink, macos_parse_coreaudio_device_id
+from flint.platform.macos_audio import MacOsAudioUnitSink, macos_parse_coreaudio_device_id
 from flint.platform.macos_window import (
     AppleGameControllerHub,
     AppleGamepadSnapshot,
@@ -4886,12 +4886,12 @@ def test_f27_multios_audio_and_backend_traits() raises:
     comptime assert conforms_to(Win32Window, WindowBackend)
     comptime assert conforms_to(CocoaWindow, WindowBackend)
     comptime assert conforms_to(Win32Audio, AudioBackend)
-    comptime assert conforms_to(MacOsAudio, AudioBackend)
+    comptime assert conforms_to(MacOsAudioUnitSink, AudioBackend)
     comptime assert conforms_to(UdpSocket, NetTransport)
     comptime assert not conforms_to(Win32Window, Copyable)
     comptime assert not conforms_to(CocoaWindow, Copyable)
     comptime assert not conforms_to(Win32Audio, Copyable)
-    comptime assert not conforms_to(MacOsAudio, Copyable)
+    comptime assert not conforms_to(MacOsAudioUnitSink, Copyable)
     comptime assert not conforms_to(UdpSocket, Copyable)
 
     var wa = Win32Audio()
@@ -4909,7 +4909,7 @@ def test_f27_multios_audio_and_backend_traits() raises:
     assert_true(w_has_sig)
     wa.shutdown()
 
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     assert_false(ma.initialize())
     ma.trigger(2, 1.2, 0.8)
     ma.set_ambient_drone(0.3)

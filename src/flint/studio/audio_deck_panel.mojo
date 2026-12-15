@@ -694,6 +694,9 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var flmix_path: String
     var preset_paths: List[String]
     var selected_preset_idx: Int
+    var preset_scroll_offset: Int
+    var preset_page_size: Int
+    var preset_visible_end: Int
     var presets_scanned: Bool
     var _last_synced_step_mask_count: Int
     var snapshot_a: AudioMixPreset
@@ -751,6 +754,9 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.flmix_path = String("build/studio_mix.flmix")
         self.preset_paths = List[String]()
         self.selected_preset_idx = -1
+        self.preset_scroll_offset = 0
+        self.preset_page_size = 8
+        self.preset_visible_end = 0
         self.presets_scanned = False
         self._last_synced_step_mask_count = 1
         self.snapshot_a = AudioMixPreset("Snapshot A")
@@ -789,7 +795,19 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             ):
                 self.selected_preset_idx = i
                 break
+        if len(self.preset_paths) == 0:
+            self.preset_scroll_offset = 0
+        elif self.preset_scroll_offset >= len(self.preset_paths):
+            self.preset_scroll_offset = max(0, len(self.preset_paths) - 1)
         return len(self.preset_paths)
+
+    def scroll_presets(mut self, delta: Int):
+        """Scrolls the Tab 1 `.flmix` preset slot browser by `delta` presets so >8 presets are reachable (`#063`)."""
+        var n = len(self.preset_paths)
+        if n <= 0:
+            self.preset_scroll_offset = 0
+            return
+        self.preset_scroll_offset = max(0, min(n - 1, self.preset_scroll_offset + delta))
 
     def select_preset_slot(mut self, idx: Int) -> Bool:
         """Selects and loads scanned `.flmix` preset slot `idx` into live Audio Deck state (`#063`)."""
@@ -799,6 +817,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         var ok = self.load_flmix(path)
         if ok:
             self.selected_preset_idx = idx
+            if idx < self.preset_scroll_offset:
+                self.preset_scroll_offset = idx
         return ok
 
     def apply_to_cycles_engine(self, mut eng: CyclesEngine) -> Bool:
@@ -1006,34 +1026,6 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.active_snapshot = 0
         self.last_io_message = "Loaded .flmix <- " + target
         return True
-
-    def apply_cycles_text_edit(mut self, insert_text: String = "", backspace: Bool = False):
-        """Edits `cycles_code` inline at `code_cursor` without firing `transition_cycles_stem`
-        mid-keystroke (audio stem hot-swap is deferred until Enter / explicit Eval Cycles)."""
-        var cur_len = self.cycles_code.byte_length()
-        var cur = max(0, min(cur_len, self.code_cursor))
-        if backspace and cur > 0:
-            var out = String("")
-            var b = self.cycles_code.as_bytes()
-            for i in range(cur - 1):
-                out += chr(Int(b[i]))
-            for i in range(cur, cur_len):
-                out += chr(Int(b[i]))
-            self.cycles_code = out
-            self.code_cursor = cur - 1
-            self.cycles_code_dirty = True
-            return
-        if insert_text.byte_length() > 0:
-            var out = String("")
-            var b = self.cycles_code.as_bytes()
-            for i in range(cur):
-                out += chr(Int(b[i]))
-            out += insert_text
-            for i in range(cur, cur_len):
-                out += chr(Int(b[i]))
-            self.cycles_code = out
-            self.code_cursor = cur + insert_text.byte_length()
-            self.cycles_code_dirty = True
 
     def _sync_track_lanes_from_program(mut self, prog_track_names: List[String]):
         """Synchronizes per-stem `CycleProgram.tracks` lane names & mute/solo toggles."""
@@ -1895,30 +1887,66 @@ def draw_audio_deck_panel(
 
         ref dl = ui.draw_list
 
-        # Row 3: Scanned Multi-Slot `.flmix` Preset Browser Selector Buttons (`#063`)
-        if len(state.preset_paths) > 0:
+        # Row 3: Wrapped & Scrollable Multi-Slot `.flmix` Preset Browser (reaches >8 presets, `#063`)
+        var n_presets = len(state.preset_paths)
+        if n_presets > 0:
             var slot_h = Float32(18.0)
-            var sx = x0
-            var max_slots = min(len(state.preset_paths), 8)
-            for pi in range(max_slots):
+            var slot_gap = Float32(4.0)
+            var row_gap = Float32(3.0)
+            var max_rows = 3 if (rect.bottom() - y > Float32(280.0)) else 2
+            state.preset_scroll_offset = max(0, min(n_presets - 1, state.preset_scroll_offset))
+            # Check whether all presets fit in `max_rows` rows without paging buttons
+            var probe_x = x0
+            var probe_row = 0
+            var fits_without_scroll = state.preset_scroll_offset == 0
+            if fits_without_scroll:
+                for pi in range(n_presets):
+                    var plbl0 = _ad_preset_label(state.preset_paths[pi])
+                    var p_len = min(14, plbl0.byte_length())
+                    var sw0 = max(Float32(44.0), min(Float32(108.0), Float32(p_len) * Float32(6.2) + Float32(14.0)))
+                    if probe_x + sw0 > x0 + w and probe_x > x0:
+                        probe_row += 1
+                        probe_x = x0
+                        if probe_row >= max_rows:
+                            fits_without_scroll = False
+                            break
+                    probe_x += sw0 + slot_gap
+            var show_nav = not fits_without_scroll
+            var nav_w = Float32(18.0) if show_nav else Float32(0.0)
+            var strip_x0 = x0 + (nav_w + Float32(4.0) if show_nav else Float32(0.0))
+            var strip_x1 = x0 + w - (nav_w + Float32(4.0) if show_nav else Float32(0.0))
+            if strip_x1 < strip_x0 + Float32(48.0):
+                strip_x1 = strip_x0 + Float32(48.0)
+            var strip_y0 = y
+            var sx = strip_x0
+            var sy = strip_y0
+            var cur_row = 0
+            var rendered = 0
+            var start_idx = state.preset_scroll_offset
+            for pi in range(start_idx, n_presets):
                 var plbl = _ad_preset_label(state.preset_paths[pi])
                 if plbl.byte_length() > 14:
                     var plbl_short = String(plbl[byte = 0:14])
                     plbl = plbl_short^
                 var sw = max(Float32(44.0), min(Float32(108.0), Float32(plbl.byte_length()) * Float32(6.2) + Float32(14.0)))
-                if sx + sw > x0 + w and sx > x0:
-                    break
+                if sx + sw > strip_x1 and sx > strip_x0:
+                    cur_row += 1
+                    if cur_row >= max_rows:
+                        break
+                    sx = strip_x0
+                    sy += slot_h + row_gap
+                var draw_w = min(sw, max(Float32(44.0), strip_x1 - sx))
                 var is_sel = pi == state.selected_preset_idx
-                var shov = _ad_hit(mx, my, sx, y, sw, slot_h)
+                var shov = _ad_hit(mx, my, sx, sy, draw_w, slot_h)
                 dl.add_rect_styled(
-                    sx, y, sw, slot_h,
+                    sx, sy, draw_w, slot_h,
                     theme.accent_soft if is_sel else (theme.l3_hover if shov else theme.l2_card),
                     theme.accent_primary if is_sel else (theme.border_strong if shov else theme.border_subtle),
                     Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
                 )
                 _ad_draw_text(
                     dl, font_slot, ui.font, plbl,
-                    sx + Float32(6.0), y + Float32(3.0), Float32(8.5),
+                    sx + Float32(6.0), sy + Float32(3.0), Float32(8.5),
                     theme.accent_primary if is_sel else theme.text_primary,
                 )
                 if click and shov:
@@ -1927,8 +1955,50 @@ def draw_audio_deck_panel(
                     state.preset_name = _ad_preset_label(state.preset_paths[pi])
                     act.kind = AUDIO_ACT_LOAD_FLMIX
                     act.file_path = state.preset_paths[pi]
-                sx += sw + Float32(4.0)
-            y += slot_h + Float32(4.0)
+                sx += draw_w + slot_gap
+                rendered += 1
+            var rows_used = cur_row + 1
+            var strip_h_total = Float32(rows_used) * slot_h + Float32(max(0, rows_used - 1)) * row_gap
+            state.preset_page_size = max(1, rendered)
+            state.preset_visible_end = start_idx + rendered
+            if show_nav:
+                var can_prev = start_idx > 0
+                var can_next = start_idx + rendered < n_presets
+                var prev_hov = _ad_hit(mx, my, x0, strip_y0, nav_w, strip_h_total)
+                dl.add_rect_styled(
+                    x0, strip_y0, nav_w, strip_h_total,
+                    theme.l3_hover if (can_prev and prev_hov) else theme.l2_card,
+                    theme.accent_primary if (can_prev and prev_hov) else theme.border_subtle,
+                    Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+                )
+                _ad_draw_text(
+                    dl, font_slot, ui.font, "<",
+                    x0 + Float32(5.0), strip_y0 + (strip_h_total - Float32(10.0)) * Float32(0.5), Float32(9.5),
+                    theme.text_primary if can_prev else theme.text_muted,
+                )
+                if click and can_prev and prev_hov:
+                    state.scroll_presets(-max(1, rendered))
+                var next_x = x0 + w - nav_w
+                var next_hov = _ad_hit(mx, my, next_x, strip_y0, nav_w, strip_h_total)
+                dl.add_rect_styled(
+                    next_x, strip_y0, nav_w, strip_h_total,
+                    theme.l3_hover if (can_next and next_hov) else theme.l2_card,
+                    theme.accent_primary if (can_next and next_hov) else theme.border_subtle,
+                    Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+                )
+                _ad_draw_text(
+                    dl, font_slot, ui.font, ">",
+                    next_x + Float32(5.0), strip_y0 + (strip_h_total - Float32(10.0)) * Float32(0.5), Float32(9.5),
+                    theme.text_primary if can_next else theme.text_muted,
+                )
+                if click and can_next and next_hov:
+                    state.scroll_presets(max(1, rendered))
+                if abs(ui.mouse_wheel) > Float32(0.01) and _ad_hit(mx, my, x0, strip_y0, w, strip_h_total):
+                    state.scroll_presets(-1 if ui.mouse_wheel > Float32(0.0) else 1)
+            y = strip_y0 + strip_h_total + Float32(4.0)
+        else:
+            state.preset_scroll_offset = 0
+            state.preset_visible_end = 0
 
         # 6-Bus Mixer Strips (logarithmic -60..+6 dB faders + per-bus live peak meter + dB readout)
         var strip_h = Float32(20.0)

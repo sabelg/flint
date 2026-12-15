@@ -74,7 +74,22 @@ from flint.platform.dsp import (
     DSP_PI,
     SPEED_OF_SOUND,
 )
-from flint.cycles.pattern import Event, Frac
+from flint.cycles.pattern import (
+    Event,
+    Frac,
+    K_ALT,
+    K_ALT_ABS,
+    K_ATOM,
+    K_CHOOSE,
+    K_FAST,
+    K_IRAND,
+    K_ITER,
+    K_RANDCAT,
+    K_SIGNAL,
+    K_SILENCE,
+    K_UNION,
+    Pattern,
+)
 from flint.cycles.synth import CyclesEngine, SampleBank, Voice, VK_NONE
 from flint.cycles.script import Program, SynthDef, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
@@ -2120,35 +2135,112 @@ struct AudioBus(Copyable, Movable):
 # 5. Zero-Allocation Cycle-Quantized CyclesStemNode
 # ==============================================================================
 
-comptime CYCLES_CLIP_TABLE_CAP: Int = 64
+
+def _cycles_gcd(a: Int, b: Int) -> Int:
+    var x = a if a >= 0 else -a
+    var y = b if b >= 0 else -b
+    while y != 0:
+        var t = x % y
+        x = y
+        y = t
+    return x if x > 0 else 1
 
 
-struct _CyclesClipHandleTable(Copyable, Movable):
-    """Fixed-capacity main-thread-populated clip-handle descriptor table swapped by pointer on
-    `CyclesStemNode` transition so the active RT engine's bank is NEVER overwritten (`#061`)."""
+def _cycles_lcm_clamped(a: Int, b: Int, cap: Int = 64) -> Int:
+    if a <= 0 or b <= 0:
+        return max(1, min(cap, max(a, b)))
+    var g = _cycles_gcd(a, b)
+    var q = a // g
+    if q > cap // max(1, b):
+        return cap
+    return min(cap, q * b)
 
-    var count: Int
-    var clip_addrs: Array[Int, CYCLES_CLIP_TABLE_CAP]
-    var clip_lens: Array[Int, CYCLES_CLIP_TABLE_CAP]
-    var generation: Int
 
-    def __init__(out self):
-        self.count = 0
-        self.clip_addrs = Array[Int, CYCLES_CLIP_TABLE_CAP](fill=0)
-        self.clip_lens = Array[Int, CYCLES_CLIP_TABLE_CAP](fill=0)
-        self.generation = 0
+def _cycles_pattern_period(pat: Pattern, root: Int, max_cycles: Int = 64) -> Int:
+    """Computes the full repeating cycle period (LCM across `K_ALT`/`K_CHOOSE`/`K_FAST`/`K_ITER`
+    nodes reachable from `root`), clamped to `[4, max_cycles]` (`#061`)."""
+    var n_nodes = len(pat.nodes)
+    if root < 0 or root >= n_nodes:
+        return 4
+    var visited = List[Bool](length=n_nodes, fill=False)
+    var stack = List[Int]()
+    stack.append(root)
+    var period = 1
+    while len(stack) > 0:
+        var nid = stack.pop()
+        if nid < 0 or nid >= n_nodes or visited[nid]:
+            continue
+        visited[nid] = True
+        ref nd = pat.nodes[nid]
+        var k = nd.kind
+        if k == K_ALT or k == K_ALT_ABS or k == K_RANDCAT:
+            if nd.kid_count > 1:
+                period = _cycles_lcm_clamped(period, nd.kid_count, max_cycles)
+        elif k == K_CHOOSE:
+            if nd.d > 1:
+                period = _cycles_lcm_clamped(period, nd.d, max_cycles)
+        elif k == K_ITER:
+            if nd.c > 1:
+                period = _cycles_lcm_clamped(period, nd.c, max_cycles)
+        elif k == K_FAST:
+            if nd.f.num > 0 and nd.f.den > nd.f.num:
+                var slow_cyc = (nd.f.den + nd.f.num - 1) // nd.f.num
+                period = _cycles_lcm_clamped(period, slow_cyc, max_cycles)
+        if nd.a >= 0 and nd.a < n_nodes and k != K_ATOM and k != K_SILENCE and k != K_SIGNAL and k != K_IRAND:
+            stack.append(nd.a)
+        if nd.b >= 0 and nd.b < n_nodes and (k == K_UNION or k == K_CHOOSE):
+            stack.append(nd.b)
+        if nd.kid_count > 0:
+            for ki in range(nd.kid_count):
+                var kidx = nd.kid_start + ki
+                if kidx >= 0 and kidx < len(pat.kids):
+                    stack.append(pat.kids[kidx])
+    return max(4, min(max_cycles, period))
 
-    def populate_from_bank(mut self, bank: SampleBank):
-        var n = min(CYCLES_CLIP_TABLE_CAP, len(bank.clips))
-        self.count = n
-        for i in range(n):
-            var l = len(bank.clips[i].data)
-            self.clip_lens[i] = l
-            self.clip_addrs[i] = Int(bank.clips[i].data.unsafe_ptr()) if l > 0 else 0
-        for i in range(n, CYCLES_CLIP_TABLE_CAP):
-            self.clip_lens[i] = 0
-            self.clip_addrs[i] = 0
-        self.generation += 1
+
+def _preload_program_samples(prog: Program, mut bank: SampleBank, max_cycles: Int = 64):
+    """Preloads all WAV clips across the full repeating pattern period of every track AND
+    every sample folder referenced by sound atoms in `prog` on the main thread (`#061`)."""
+    for ti in range(len(prog.tracks)):
+        var root = prog.tracks[ti].root
+        var period = _cycles_pattern_period(prog.pat, root, max_cycles)
+        for c in range(period):
+            var evs = prog.pat.query_node(root, Frac.of(c), Frac.of(c + 1))
+            bank.preload_events(evs)
+    var seen_folders = List[String]()
+    for ai in range(len(prog.pat.atoms)):
+        ref atom = prog.pat.atoms[ai]
+        var cand = String("")
+        if atom.has_sound and atom.sound.byte_length() > 0:
+            cand = atom.sound
+        elif atom.raw and atom.word.byte_length() > 0:
+            cand = atom.word
+        if cand.byte_length() == 0:
+            continue
+        var folder_name = cand
+        var cb = cand.as_bytes()
+        for ci in range(len(cb)):
+            if cb[ci] == 58:  # ':'
+                folder_name = String(cand[byte=0:ci])
+                break
+        if folder_name.byte_length() == 0:
+            continue
+        var dup = False
+        for si in range(len(seen_folders)):
+            if seen_folders[si] == folder_name:
+                dup = True
+                break
+        if dup:
+            continue
+        seen_folders.append(folder_name)
+        var fpath = bank.root + "/" + folder_name
+        if len(list_directory(fpath)) == 0:
+            continue
+        var fi = bank.folder(folder_name)
+        if fi >= 0 and fi < len(bank.folders):
+            var n_files = min(64, len(bank.folders[fi].files))
+            for fidx in range(n_files):
+                _ = bank.clip(folder_name, fidx)
 
 
 struct CyclesStemNode(Movable):
@@ -2161,10 +2253,6 @@ struct CyclesStemNode(Movable):
     var engine_a: CyclesEngine
     var engine_b: CyclesEngine
     var active_idx: Int  # 0 = engine_a active / engine_b staging, 1 = engine_b active / engine_a staging (#055/#061)
-    var clip_table_a: _CyclesClipHandleTable
-    var clip_table_b: _CyclesClipHandleTable
-    var active_clip_table_addr: Int
-    var staging_clip_table_addr: Int
     var has_pending_transition: Bool
     var crossfading: Bool
     var transition_start_cycle: Int
@@ -2186,10 +2274,6 @@ struct CyclesStemNode(Movable):
         self.engine_a.rt_noalloc = True
         self.engine_b.rt_noalloc = True
         self.active_idx = 0
-        self.clip_table_a = _CyclesClipHandleTable()
-        self.clip_table_b = _CyclesClipHandleTable()
-        self.active_clip_table_addr = 0
-        self.staging_clip_table_addr = 0
         self.has_pending_transition = False
         self.crossfading = False
         self.transition_start_cycle = 0
@@ -2219,23 +2303,6 @@ struct CyclesStemNode(Movable):
             unsafe_from_address=Int(Pointer(to=self.engine_b)) if self.active_idx == 0 else Int(Pointer(to=self.engine_a))
         )
 
-    @always_inline
-    def _active_clip_table_ptr(mut self) -> Pointer[_CyclesClipHandleTable, MutAnyOrigin]:
-        return Pointer[_CyclesClipHandleTable, MutAnyOrigin](
-            unsafe_from_address=Int(Pointer(to=self.clip_table_a)) if self.active_idx == 0 else Int(Pointer(to=self.clip_table_b))
-        )
-
-    @always_inline
-    def _staging_clip_table_ptr(mut self) -> Pointer[_CyclesClipHandleTable, MutAnyOrigin]:
-        return Pointer[_CyclesClipHandleTable, MutAnyOrigin](
-            unsafe_from_address=Int(Pointer(to=self.clip_table_b)) if self.active_idx == 0 else Int(Pointer(to=self.clip_table_a))
-        )
-
-    @always_inline
-    def _refresh_clip_table_ptrs(mut self):
-        self.active_clip_table_addr = Int(self._active_clip_table_ptr())
-        self.staging_clip_table_addr = Int(self._staging_clip_table_ptr())
-
     def set_track_mute_mask(mut self, mask: UInt64):
         """Updates per-track audibility bitmask instantaneously on both `engine_a` and `engine_b` (`#063`)."""
         self.track_mute_mask = mask
@@ -2252,8 +2319,8 @@ struct CyclesStemNode(Movable):
         self.engine_b.set_track_step_mute_mask(track_idx, mask, self.step_grid_steps)
 
     def _sync_bank_and_defs_a_to_b(mut self):
-        """Direction-safe bank/synthdef sync: ONLY populates the INACTIVE staging engine &
-        fixed-capacity clip-handle table, NEVER overwriting live `engine_b` when `active_idx == 1` (`#061`)."""
+        """Direction-safe bank/synthdef sync: ONLY populates the INACTIVE staging engine,
+        NEVER overwriting live `engine_b` when `active_idx == 1` (`#061`)."""
         ref src_eng = self._active_engine_ptr()[unsafe_offset=0]
         ref dst_eng = self._staging_engine_ptr()[unsafe_offset=0]
         for i in range(len(src_eng.synthdefs)):
@@ -2266,9 +2333,6 @@ struct CyclesStemNode(Movable):
             dst_eng.bank.clips.clear()
             for i in range(len(src_eng.bank.clips)):
                 dst_eng.bank.clips.append(src_eng.bank.clips[i].copy())
-        self._active_clip_table_ptr()[unsafe_offset=0].populate_from_bank(src_eng.bank)
-        self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(dst_eng.bank)
-        self._refresh_clip_table_ptrs()
 
     def load_pattern(mut self, code: String) -> Bool:
         var prog = run_program(code)
@@ -2277,20 +2341,14 @@ struct CyclesStemNode(Movable):
         if self.active:
             # Never overwrite the currently live engine; stage onto the inactive engine & swap cleanly (`#061`).
             ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
-            for ti in range(len(prog.tracks)):
-                var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(2))
-                stg_eng.bank.preload_events(evs)
+            _preload_program_samples(prog, stg_eng.bank)
             if not stg_eng.load_program(prog^):
                 return False
-            self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
             self.active_idx = 1 - self.active_idx
-            self._refresh_clip_table_ptrs()
             self.has_pending_transition = False
             self.crossfading = False
             return True
-        for ti in range(len(prog.tracks)):
-            var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(2))
-            self.engine_a.bank.preload_events(evs)
+        _preload_program_samples(prog, self.engine_a.bank)
         if not self.engine_a.load_program(prog^):
             return False
         self.active_idx = 0
@@ -2377,12 +2435,9 @@ struct CyclesStemNode(Movable):
         if not self.active:
             ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
             act_eng.swap_bank(prepared_bank)
-            self._active_clip_table_ptr()[unsafe_offset=0].populate_from_bank(act_eng.bank)
         else:
             ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
             stg_eng.swap_bank(prepared_bank)
-            self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
-        self._refresh_clip_table_ptrs()
         self.rt_bank_swaps += 1
         return True
 
@@ -2437,9 +2492,9 @@ struct CyclesStemNode(Movable):
 
     def merge_preloaded_bank(mut self, preloaded: SampleBank):
         """Non-RT helper: merges off-thread preloaded `Clip`s strictly into the INACTIVE staging
-        engine's `SampleBank` and fixed-capacity clip-handle table (NEVER overwriting the live RT
-        engine). On the audio RT thread, `AudioServer` prepares & merges banks on the main thread
-        and calls zero-alloc `swap_staging_bank` instead (`#055`/`#061`)."""
+        engine's `SampleBank` (NEVER overwriting the live RT engine). On the audio RT thread,
+        `AudioServer` prepares & merges banks on the main thread and calls zero-alloc
+        `swap_staging_bank` instead (`#055`/`#061`)."""
         if len(preloaded.clips) == 0:
             return
         if not self.active and len(self.engine_a.bank.clips) == 0 and len(self.engine_b.bank.clips) == 0:
@@ -2448,8 +2503,6 @@ struct CyclesStemNode(Movable):
             return
         ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
         stg_eng.bank.merge_from(preloaded)
-        self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
-        self._refresh_clip_table_ptrs()
 
     def mix_into_bus_planar(
         mut self,
@@ -2512,9 +2565,8 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done += 1
 
         if self.crossfade_frames_done >= total:
-            # Lock-free / zero-allocation double-buffer pointer flip (engine + clip-handle table, `#061`)
+            # Lock-free / zero-allocation double-buffer pointer flip (`#061`)
             self.active_idx = 1 - self.active_idx
-            self._refresh_clip_table_ptrs()
             self.crossfading = False
 
 
@@ -2952,6 +3004,10 @@ struct AudioRtEngine(Movable):
     var far_ref_ring_addr: Int
     var far_ref_phase: Float64
     var far_ref_scratch: List[Float32]
+    var far_ref_mono_scratch: List[Float32]
+    var far_ref_aa_svf1: CytomicSVF
+    var far_ref_aa_svf2: CytomicSVF
+    var far_ref_aa_configured_sr: Int
     var voice_tap_ring_addrs: Array[Int, MAX_VOICE_TAP_SLOTS]
     var voice_tap_emitter_slots: Array[Int, MAX_VOICE_TAP_SLOTS]
     var voice_tap_generations: Array[UInt32, MAX_VOICE_TAP_SLOTS]
@@ -3175,7 +3231,12 @@ struct AudioRtEngine(Movable):
         self.bus_order_pos = List[Int](length=MAX_AUDIO_BUSES, fill=0)
         self.far_ref_ring_addr = live_pcm_ring_alloc(AUDIO_FAR_REF_SAMPLE_RATE)
         self.far_ref_phase = 0.0
-        self.far_ref_scratch = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        self.far_ref_scratch = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=Float32(0.0))
+        self.far_ref_mono_scratch = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
+        var init_aa_fc = Float32(AUDIO_FAR_REF_SAMPLE_RATE) * Float32(0.45)
+        self.far_ref_aa_svf1 = CytomicSVF(init_aa_fc, Float32(0.5411961), self.sr_f)
+        self.far_ref_aa_svf2 = CytomicSVF(init_aa_fc, Float32(1.3065630), self.sr_f)
+        self.far_ref_aa_configured_sr = AUDIO_FAR_REF_SAMPLE_RATE if AUDIO_FAR_REF_SAMPLE_RATE < self.sample_rate else -1
         self.voice_tap_ring_addrs = Array[Int, MAX_VOICE_TAP_SLOTS](fill=0)
         for ti in range(MAX_VOICE_TAP_SLOTS):
             self.voice_tap_ring_addrs[ti] = live_pcm_ring_alloc(self.sample_rate)
@@ -6344,23 +6405,60 @@ struct AudioRtEngine(Movable):
             if pk > master_pk:
                 master_pk = pk
 
-        # Tap final mixed stereo output (downmixed & resampled to 24 kHz mono matching VOIP_WIDEBAND_SAMPLE_RATE)
+        # Tap final mixed stereo output (downmixed & anti-aliased variable-rate resampled for VOIP AEC `#062`)
         if self.far_ref_ring_addr != 0 and n_frames > 0:
-            var step = Float64(self.sample_rate) / Float64(AUDIO_FAR_REF_SAMPLE_RATE)
-            var ref_n = 0
-            var ph = self.far_ref_phase
-            while ph < Float64(n_frames) and ref_n < len(self.far_ref_scratch):
-                var i0 = Int(ph)
-                var i1 = min(n_frames - 1, i0 + 1)
-                var frac = Float32(ph - Float64(i0))
-                var m0 = Float32(0.5) * (out_lr[i0 * 2] + out_lr[i0 * 2 + 1])
-                var m1 = Float32(0.5) * (out_lr[i1 * 2] + out_lr[i1 * 2 + 1])
-                self.far_ref_scratch[ref_n] = m0 + (m1 - m0) * frac
-                ref_n += 1
-                ph += step
-            self.far_ref_phase = ph - Float64(n_frames)
-            if ref_n > 0:
-                _ = live_pcm_push(self.far_ref_ring_addr, self.far_ref_scratch, ref_n)
+            var target_sr = max(
+                8000,
+                min(
+                    96000,
+                    Int(
+                        Pointer[Atomic[Int64], MutAnyOrigin](
+                            unsafe_from_address=self.far_ref_ring_addr + _LPCM_SR_OFF
+                        )[unsafe_offset=0].load()
+                    ),
+                ),
+            )
+            for i in range(n_frames):
+                self.far_ref_mono_scratch[i] = Float32(0.5) * (out_lr[i * 2] + out_lr[i * 2 + 1])
+            if target_sr == self.sample_rate:
+                if self.far_ref_aa_configured_sr != target_sr:
+                    self.far_ref_aa_configured_sr = target_sr
+                    self.far_ref_phase = 0.0
+                _ = live_pcm_push(self.far_ref_ring_addr, self.far_ref_mono_scratch, n_frames)
+            else:
+                if target_sr < self.sample_rate:
+                    if self.far_ref_aa_configured_sr != target_sr:
+                        var aa_fc = Float32(target_sr) * Float32(0.45)
+                        # 4th-order Butterworth cascade (two CytomicSVF LP stages tuned to 0.45 * target_sr)
+                        self.far_ref_aa_svf1 = CytomicSVF(aa_fc, Float32(0.5411961), self.sr_f)
+                        self.far_ref_aa_svf2 = CytomicSVF(aa_fc, Float32(1.3065630), self.sr_f)
+                        self.far_ref_aa_configured_sr = target_sr
+                        self.far_ref_phase = 0.0
+                    for i in range(n_frames):
+                        _ = self.far_ref_aa_svf1.process(self.far_ref_mono_scratch[i])
+                        _ = self.far_ref_aa_svf2.process(self.far_ref_aa_svf1.lp)
+                        self.far_ref_mono_scratch[i] = self.far_ref_aa_svf2.lp
+                elif self.far_ref_aa_configured_sr != target_sr:
+                    self.far_ref_aa_configured_sr = target_sr
+                    self.far_ref_phase = 0.0
+                var step = Float64(self.sample_rate) / Float64(target_sr)
+                var ref_n = 0
+                var ph = self.far_ref_phase
+                while ph < Float64(n_frames):
+                    var i0 = Int(ph)
+                    var i1 = min(n_frames - 1, i0 + 1)
+                    var frac = Float32(ph - Float64(i0))
+                    var m0 = self.far_ref_mono_scratch[i0]
+                    var m1 = self.far_ref_mono_scratch[i1]
+                    self.far_ref_scratch[ref_n] = m0 + (m1 - m0) * frac
+                    ref_n += 1
+                    ph += step
+                    if ref_n >= len(self.far_ref_scratch):
+                        _ = live_pcm_push(self.far_ref_ring_addr, self.far_ref_scratch, ref_n)
+                        ref_n = 0
+                self.far_ref_phase = ph - Float64(n_frames)
+                if ref_n > 0:
+                    _ = live_pcm_push(self.far_ref_ring_addr, self.far_ref_scratch, ref_n)
 
         var q_sub = sqrt(max(Float32(0.0), sub_sq * inv_frames))
         var q_mid = sqrt(max(Float32(0.0), mid_sq * inv_frames))
@@ -7048,8 +7146,32 @@ struct AudioServer(Resource, Movable):
     def rt_engine_address(self) -> Int:
         return self.rt_core_addr
 
+    def set_far_end_reference_rate(mut self, target_sr: Int):
+        """Configures the target sample rate (e.g. 16000, 24000, 48000 Hz) of the anti-aliased
+        far-end AEC reference tap (`#062`). Defaults to `AUDIO_FAR_REF_SAMPLE_RATE` (24000 Hz)."""
+        if self.rt_core_addr == 0:
+            return
+        var addr = self._rt_core()[].far_ref_ring_addr
+        if addr == 0:
+            return
+        var clamped = max(8000, min(96000, target_sr))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_SR_OFF)[unsafe_offset=0].store(
+            Int64(clamped)
+        )
+
+    def far_end_reference_rate(self) -> Int:
+        """Returns the current target sample rate (Hz) of the far-end AEC reference tap (`#062`)."""
+        if self.rt_core_addr == 0:
+            return AUDIO_FAR_REF_SAMPLE_RATE
+        var addr = self._rt_core()[].far_ref_ring_addr
+        if addr == 0:
+            return AUDIO_FAR_REF_SAMPLE_RATE
+        return Int(
+            Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_SR_OFF)[unsafe_offset=0].load()
+        )
+
     def far_end_reference_available(self) -> Int:
-        """Returns number of 24 kHz mono far-end AEC reference samples queued from `render_quantum`."""
+        """Returns number of mono far-end AEC reference samples queued from `render_quantum`."""
         if self.rt_core_addr == 0:
             return 0
         var addr = self._rt_core()[].far_ref_ring_addr
@@ -7455,9 +7577,16 @@ struct AudioServer(Resource, Movable):
         cmd.p1 = bitcast[DType.float32](UInt32((mask >> UInt64(32)) & UInt64(0xFFFFFFFF)))
         return self._rt_core()[].cmd_ring.push(cmd)
 
-    def apply_mix_preset(self, preset: AudioMixPreset, stem_idx: Int = -1) -> Bool:
+    def apply_mix_preset(
+        mut self,
+        preset: AudioMixPreset,
+        stem_idx: Int = -1,
+        crossfade_cycles: Float32 = 0.25,
+        apply_cycles_code: Bool = True,
+    ) -> Bool:
         """Applies an `AudioMixPreset` (`.flmix`) lock-free to 6-bus mixer gains/mutes/solos,
-        FOA/biome weather, acoustic portal/RT60/convolver, and Cycles swing/step-mute masks (`#063`)."""
+        FOA/biome weather, acoustic portal/RT60/convolver, and Cycles pattern/track-mute/step-mute
+        state so standalone non-Studio game callers get full `.flmix` preset switching (`#063`)."""
         if self.rt_core_addr == 0:
             return False
         var any_solo = False
@@ -7487,12 +7616,32 @@ struct AudioServer(Resource, Movable):
         var amb_g = preset.bus_gains[BUS_AMBIENCE] if BUS_AMBIENCE < len(preset.bus_gains) else Float32(1.0)
         _ = self.set_biome_weather(weather, enabled=True, gain=amb_g)
         _ = self.set_cycles_swing(preset.swing)
+        # Compute Cycles per-track audibility bitmask from `track_muted` / `track_solo` (`#063`)
+        var n_tr = min(64, max(len(preset.track_muted), len(preset.track_solo)))
+        var any_track_solo = False
+        for ti in range(n_tr):
+            if ti < len(preset.track_solo) and preset.track_solo[ti]:
+                any_track_solo = True
+                break
+        var track_mask = UInt64(0) if any_track_solo else ~UInt64(0)
+        for ti in range(n_tr):
+            var muted = preset.track_muted[ti] if ti < len(preset.track_muted) else False
+            var solo = preset.track_solo[ti] if ti < len(preset.track_solo) else False
+            if any_track_solo:
+                if (not muted) and solo:
+                    track_mask |= UInt64(1) << UInt64(ti)
+            else:
+                if muted:
+                    track_mask &= ~(UInt64(1) << UInt64(ti))
+        _ = self.set_cycles_track_mute_mask(stem_idx, track_mask)
         var n_masks = min(32, len(preset.track_step_mute_mask))
         for ti in range(n_masks):
             _ = self.set_cycles_step_mute_mask(
                 stem_idx, ti, preset.track_step_mute_mask[ti], preset.step_grid_steps
             )
         if stem_idx >= 0:
+            if apply_cycles_code and preset.cycles_code.byte_length() > 0:
+                self.transition_cycles_stem(stem_idx, preset.cycles_code, crossfade_cycles)
             var mus_g = preset.bus_gains[BUS_MUSIC] if BUS_MUSIC < len(preset.bus_gains) else Float32(1.0)
             _ = self.set_cycles_stem_params(
                 stem_idx, mus_g, preset.bpm / Float32(240.0), preset.cutoff_scale
@@ -8038,16 +8187,18 @@ struct AudioServer(Resource, Movable):
         extra_bank: SampleBank,
         crossfade_cycles: Float32 = 1.0,
     ) -> Bool:
-        """Main-thread transition preparation: parses `code`, preloads query-horizon clips, merges
-        `extra_bank` and `prog.synthdefs` strictly on the main thread, and dispatches a zero-RT-alloc
-        O(1) swap payload (`CMD_TRANSITION_STEM`, `#055`/`#061`)."""
+        """Main-thread transition preparation: parses `code`, preloads full-period & referenced-folder
+        clips, merges `extra_bank` and `prog.synthdefs` strictly on the main thread, and dispatches
+        a zero-RT-alloc O(1) swap payload (`CMD_TRANSITION_STEM`, `#055`/`#061`)."""
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return False
-        var preloaded = SampleBank()
-        for ti in range(len(prog.tracks)):
-            var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(4))
-            preloaded.preload_events(evs)
+        var preloaded = (
+            SampleBank(extra_bank.root)
+            if extra_bank.root.byte_length() > 0
+            else SampleBank()
+        )
+        _preload_program_samples(prog, preloaded)
         preloaded.merge_from(extra_bank)
         var staged_bank = SampleBank(preloaded.root)
         var has_bank = self._prepare_stem_bank_main_thread(stem_idx, preloaded, staged_bank)

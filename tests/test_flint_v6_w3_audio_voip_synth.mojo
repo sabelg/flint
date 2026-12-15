@@ -189,7 +189,13 @@ from flint.core.memory import global_flint_heap
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.cycles.pattern import Event, Frac, P_CUTOFF, PatternQueryArena, mini
-from flint.cycles.script import run_program
+from flint.cycles.script import (
+    UGEN_ENV_ADSR,
+    UGEN_FM,
+    UGEN_SVF_BP,
+    UGEN_SVF_HP,
+    run_program,
+)
 from flint.cycles.synth import Clip, CyclesEngine, SampleBank, SynthDef
 from flint.ml.diff_audio import (
     ModalMaterialRecipe,
@@ -272,18 +278,28 @@ from flint.procedural.terrain_graph import (
 )
 from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.platform.audio import load_wav
+from flint.platform.input import InputState
 from flint.platform.os import (
     TARGET_OS_ANDROID,
     TARGET_OS_IOS,
     close_fd,
     file_size,
+    make_dirs,
     open_read,
     read_bytes,
     remove_file,
     write_bytes,
 )
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
-from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.audio_deck_panel import (
+    AUDIO_ACT_LOAD_FLMIX,
+    AUDIO_TAB_MIXER,
+    AudioDeckPanelState,
+    draw_audio_deck_panel,
+)
+from flint.ui.context import UI_KEY_BACKSPACE, UiContext
+from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme
 
 
 def _make_sine_pcm16(freq_hz: Float32, frames: Int, sr: Int = 48000, amp: Float32 = 0.6) -> List[Int16]:
@@ -428,9 +444,26 @@ def test_pillar1_mixgraph_clock_telemetry_and_vorbis() raises:
     assert_true(deck.bus_peaks[BUS_SFX] > Float32(0.01))
     assert_true(deck.last_report.true_peak_dbtp > Float32(-80.0))
     var orig_len = deck.cycles_code.byte_length()
-    deck.apply_cycles_text_edit(" # room 0.3")
+    var edit_ui = UiContext()
+    var edit_inp = InputState()
+    edit_inp.begin_frame()
+    edit_inp.move_mouse(20.0, 20.0)
+    edit_inp.set_mouse(0, True)
+    edit_ui.begin_frame(edit_inp, 640.0, 480.0, 0.016)
+    _ = edit_ui.text_area("v22d_cycles_ta", deck.cycles_code, 360.0, 72.0)
+    edit_ui.end_frame()
+    edit_inp.begin_frame()
+    edit_inp.set_mouse(0, False)
+    edit_inp.text_input_utf8 = String(" # room 0.3")
+    edit_ui.begin_frame(edit_inp, 640.0, 480.0, 0.016)
+    _ = edit_ui.text_area("v22d_cycles_ta", deck.cycles_code, 360.0, 72.0)
+    edit_ui.end_frame()
     assert_equal(deck.cycles_code.byte_length(), orig_len + 11)
-    deck.apply_cycles_text_edit("", True)
+    edit_inp.begin_frame()
+    edit_inp.set_key(UI_KEY_BACKSPACE, True)
+    edit_ui.begin_frame(edit_inp, 640.0, 480.0, 0.016)
+    _ = edit_ui.text_area("v22d_cycles_ta", deck.cycles_code, 360.0, 72.0)
+    edit_ui.end_frame()
     assert_equal(deck.cycles_code.byte_length(), orig_len + 10)
 
     # 1d. LiveBeatClock & MusicDirector locked to RT AudioClock + length_beats rollover
@@ -2983,8 +3016,8 @@ def test_v16_e_rfc6716_multistream_and_audio_cutover() raises:
         stem.mix_into_bus_planar(dst_l, dst_r, 0, 256)
     assert_equal(stem.active_idx, 1)
     var live_b_clips_before = len(stem.engine_b.bank.clips)
-    var active_tbl_before = stem.active_clip_table_addr
-    assert_true(active_tbl_before != 0)
+    var active_eng_before = Int(stem.active_engine_ptr())
+    assert_true(active_eng_before != 0)
     # Merge another bank while `engine_b` is LIVE (`active_idx == 1`): MUST only touch staging `engine_a`!
     var bank2 = SampleBank()
     var clip2_data = List[Int16](length=128, fill=Int16(2000))
@@ -2995,13 +3028,13 @@ def test_v16_e_rfc6716_multistream_and_audio_cutover() raises:
     stem._sync_bank_and_defs_a_to_b()
     assert_equal(len(stem.engine_b.bank.clips), live_b_clips_before)
     assert_true(len(stem.engine_a.bank.clips) > live_b_clips_before)
-    assert_equal(stem.active_clip_table_addr, active_tbl_before)
-    # Transition back 1 -> 0 swaps active_clip_table_addr pointer to the staged table
+    assert_equal(Int(stem.active_engine_ptr()), active_eng_before)
+    # Transition back 1 -> 0 swaps active_engine_ptr back to staged engine_a
     assert_true(stem.queue_quantized_transition('d1 $ s "bd"', Float32(0.125)))
     for _ in range(520):
         stem.mix_into_bus_planar(dst_l, dst_r, 0, 256)
     assert_equal(stem.active_idx, 0)
-    assert_true(stem.active_clip_table_addr != active_tbl_before)
+    assert_true(Int(stem.active_engine_ptr()) != active_eng_before)
 
     # 4. `#055`: Planar FOA / HOA / HRIR decoders directly into planar L/R buffers
     var foa_bus = FoaBus(64)
@@ -3437,8 +3470,288 @@ def test_v21_e_zero_alloc_cycles_rt_bank_swap_retirement() raises:
     print("  [PASS] v21-E: Zero-RT-Alloc CyclesStemNode Bank Swap & Main-Thread Retirement (#055/#061)")
 
 
+def _write_test_wav_pcm16(path: String, samples: List[Int16], sample_rate: Int = 48000) -> Bool:
+    var n = len(samples)
+    var data_bytes = n * 2
+    var riff_size = 36 + data_bytes
+    var out = List[UInt8](capacity=44 + data_bytes)
+    var hdr = "RIFF"
+    for b in hdr.as_bytes():
+        out.append(b)
+    out.append(UInt8(riff_size & 0xFF))
+    out.append(UInt8((riff_size >> 8) & 0xFF))
+    out.append(UInt8((riff_size >> 16) & 0xFF))
+    out.append(UInt8((riff_size >> 24) & 0xFF))
+    var fmt = "WAVEfmt "
+    for b in fmt.as_bytes():
+        out.append(b)
+    out.append(16); out.append(0); out.append(0); out.append(0)  # chunk size 16
+    out.append(1); out.append(0)  # PCM
+    out.append(1); out.append(0)  # mono
+    out.append(UInt8(sample_rate & 0xFF))
+    out.append(UInt8((sample_rate >> 8) & 0xFF))
+    out.append(UInt8((sample_rate >> 16) & 0xFF))
+    out.append(UInt8((sample_rate >> 24) & 0xFF))
+    var byte_rate = sample_rate * 2
+    out.append(UInt8(byte_rate & 0xFF))
+    out.append(UInt8((byte_rate >> 8) & 0xFF))
+    out.append(UInt8((byte_rate >> 16) & 0xFF))
+    out.append(UInt8((byte_rate >> 24) & 0xFF))
+    out.append(2); out.append(0)  # block align
+    out.append(16); out.append(0)  # bits per sample
+    var dtag = "data"
+    for b in dtag.as_bytes():
+        out.append(b)
+    out.append(UInt8(data_bytes & 0xFF))
+    out.append(UInt8((data_bytes >> 8) & 0xFF))
+    out.append(UInt8((data_bytes >> 16) & 0xFF))
+    out.append(UInt8((data_bytes >> 24) & 0xFF))
+    for i in range(n):
+        var v = Int(samples[i]) & 0xFFFF
+        out.append(UInt8(v & 0xFF))
+        out.append(UInt8((v >> 8) & 0xFF))
+    return write_bytes(path, out)
+
+
+def test_v22_d_cycles_ugens_aec_antialiased_plc_mix_preset() raises:
+    """Sprint v22-D regression suite covering #061, #062, and #063."""
+    # 1. #061: Cycles `env_adsr`, `fm_ugen_mod`, `svf_hp_mod`, `svf_bp_mod` compilation & audio output
+    var ugen_script = (
+        'let e1 = env_adsr 0.002 0.18 0.25 0.08\n'
+        'synthdef "v22d_fmbell" (adsr 0.002 0.2 0.3 0.1 (fm_ugen_mod 1.0 2.5 3.2 2.0 e1))\n'
+        'synthdef "v22d_hp" (adsr 0.002 0.15 0.4 0.08 (svf_hp_mod 420.0 2.2 e1 1600.0 (osc "saw" 1.0)))\n'
+        'synthdef "v22d_bp" (adsr 0.002 0.15 0.4 0.08 (svf_bp_mod 680.0 3.0 e1 1400.0 (osc "sqr" 1.0)))\n'
+        'd1 $ s "v22d_fmbell v22d_hp v22d_bp v22d_fmbell" # n "0 4 7 12" # gain 0.85\n'
+    )
+    var prog = run_program(ugen_script)
+    assert_equal(len(prog.errors), 0, "#061: env_adsr/fm_ugen_mod/svf_hp_mod/svf_bp_mod script must compile cleanly")
+    assert_equal(len(prog.synthdefs), 3)
+    var saw_env = False
+    var saw_fm_mod = False
+    var saw_hp_mod = False
+    var saw_bp_mod = False
+    for sdi in range(len(prog.synthdefs)):
+        ref sd = prog.synthdefs[sdi]
+        assert_true(sd.validate())
+        for ni in range(sd.node_count):
+            ref nd = sd.nodes[ni]
+            if nd.op == UGEN_ENV_ADSR:
+                saw_env = True
+            elif nd.op == UGEN_FM and nd.in_a >= 0:
+                saw_fm_mod = True
+            elif nd.op == UGEN_SVF_HP and nd.in_b >= 0:
+                saw_hp_mod = True
+            elif nd.op == UGEN_SVF_BP and nd.in_b >= 0:
+                saw_bp_mod = True
+    assert_true(saw_env and saw_fm_mod and saw_hp_mod and saw_bp_mod)
+
+    var eng = CyclesEngine(48000)
+    eng.rt_noalloc = True
+    assert_true(eng.load_program(prog^))
+    var cyc_buf = List[Float32](length=2048 * 2, fill=Float32(0.0))
+    var cyc_rms = Float32(0.0)
+    for _ in range(12):
+        eng.render_into(2048, cyc_buf)
+        var r = _rms_interleaved(cyc_buf)
+        if r > cyc_rms:
+            cyc_rms = r
+    assert_true(cyc_rms > Float32(0.02), "#061: live-coded env_adsr/fm_ugen_mod/svf_*_mod synthdefs must render audio")
+
+    # 1b. #061: Full-period sample preload (>4 cycles) on `transition_cycles_stem_with_bank`
+    var smp_root = "/tmp/flint_v22d_samples"
+    var smp_dir = smp_root + "/v22dlate"
+    var smp_wav = smp_dir + "/0.wav"
+    _ = make_dirs(smp_dir)
+    var wav_pcm = _make_sine_pcm16(Float32(520.0), 2400, 48000, Float32(0.75))
+    assert_true(_write_test_wav_pcm16(smp_wav, wav_pcm, 48000))
+    var srv_smp = AudioServer(48000, 256)
+    var sid_smp = srv_smp.add_cycles_stem('d1 $ s "bd"')
+    var root_bank = SampleBank(smp_root)
+    # Sample `v22dlate` only occurs on cycle 7 (beyond old 4-cycle fixed horizon)
+    var long_code = 'd1 $ s "<bd sn hh cp bd sn hh v22dlate>"'
+    assert_true(srv_smp.transition_cycles_stem_with_bank(sid_smp, long_code, root_bank, Float32(0.125)))
+    assert_true(len(srv_smp.caller_stem_banks[sid_smp].clips) >= 1, "#061: full-period scan must preload cycle-7 sample")
+    assert_true(srv_smp.caller_stem_banks[sid_smp].clip_cached("v22dlate", 0) >= 0)
+    _ = remove_file(smp_wav)
+
+    # 2. #062: Mixed-rate (16/24/48 kHz) anti-aliased far-end AEC tap + auto-sync + ERLE
+    var srv_aa = AudioServer(48000, 256)
+    assert_equal(srv_aa.far_end_reference_rate(), AUDIO_FAR_REF_SAMPLE_RATE)
+    var aid_lf = srv_aa.register_pcm16_asset(_make_sine_pcm16(Float32(1000.0), 48000, 48000, Float32(0.6)), 1, 48000)
+    var aid_hf = srv_aa.register_pcm16_asset(_make_sine_pcm16(Float32(13500.0), 48000, 48000, Float32(0.6)), 1, 48000)
+
+    # 2a. 16 kHz decimation: 13.5 kHz (> 8 kHz Nyquist) must be strongly attenuated vs 1 kHz in-band
+    srv_aa.set_far_end_reference_rate(16000)
+    assert_equal(srv_aa.far_end_reference_rate(), 16000)
+    var h_lf = srv_aa.play_2d(aid_lf, Float32(0.9), Float32(1.0), Float32(0.0), BUS_MUSIC, True, False)
+    _ = _render_offline_block(srv_aa, 4800)
+    var ref_lf = List[Int16]()
+    var n_lf = srv_aa.read_far_end_reference(ref_lf, 4096)
+    assert_true(n_lf >= 1500 and n_lf <= 1700, "#062: 4800 frames @48k -> ~1600 samples @16k")
+    var rms_lf = voice_frame_rms(ref_lf)
+    _ = srv_aa.stop_sound(h_lf)
+    _ = _render_offline_block(srv_aa, 1024)
+    var drain_tmp = List[Int16]()
+    _ = srv_aa.read_far_end_reference(drain_tmp, 4096)
+
+    var h_hf = srv_aa.play_2d(aid_hf, Float32(0.9), Float32(1.0), Float32(0.0), BUS_MUSIC, True, False)
+    _ = _render_offline_block(srv_aa, 4800)
+    var ref_hf = List[Int16]()
+    var n_hf = srv_aa.read_far_end_reference(ref_hf, 4096)
+    assert_true(n_hf >= 1500)
+    var rms_hf_16k = voice_frame_rms(ref_hf)
+    assert_true(rms_lf > Float32(0.15))
+    assert_true(rms_hf_16k < rms_lf * Float32(0.12), "#062: cascaded anti-aliasing SVF must suppress 13.5 kHz before 16 kHz decimation")
+
+    # 2b. 48 kHz bypass: 1:1 sample count & 13.5 kHz preserved cleanly
+    srv_aa.set_far_end_reference_rate(48000)
+    assert_equal(srv_aa.far_end_reference_rate(), 48000)
+    _ = _render_offline_block(srv_aa, 2400)
+    var ref_hf_48k = List[Int16]()
+    var n_hf_48k = srv_aa.read_far_end_reference(ref_hf_48k, 4096)
+    assert_equal(n_hf_48k, 2400, "#062: 48 kHz target_sr == output_sr must bypass 1:1")
+    var rms_hf_48k = voice_frame_rms(ref_hf_48k)
+    assert_true(rms_hf_48k > rms_hf_16k * Float32(5.0), "#062: 48 kHz bypass must preserve 13.5 kHz signal")
+    _ = srv_aa.stop_sound(h_hf)
+
+    # 2c. Auto-sync via `VoipRuntimeResource(sample_rate=16000).pull_far_end_reference(srv)` + AEC ERLE
+    var voip16 = VoipRuntimeResource(sample_rate=16000)
+    _ = voip16.pull_far_end_reference(srv_aa)
+    assert_equal(srv_aa.far_end_reference_rate(), 16000, "#062: pull_far_end_reference must auto-sync AudioServer tap rate")
+    var aec16 = NlmsEchoCanceller()
+    var far_echo_in = _make_sine_pcm16(Float32(650.0), 320 * 24, 16000, Float32(0.5))
+    var erle_in_pow = Float64(0.0)
+    var erle_out_pow = Float64(0.0)
+    for fi in range(24):
+        var f_blk = List[Int16](capacity=320)
+        var m_blk = List[Int16](capacity=320)
+        for s in range(320):
+            var idx = fi * 320 + s
+            var x = far_echo_in[idx]
+            var del_idx = max(0, idx - 6)
+            f_blk.append(x)
+            m_blk.append(Int16(Int(Float32(Int(far_echo_in[del_idx])) * Float32(0.7))))
+        var out_blk = aec16.process_frame(m_blk, f_blk)
+        if fi >= 14:
+            for s in range(320):
+                var mi = Float64(Int(m_blk[s]))
+                var oi = Float64(Int(out_blk[s]))
+                erle_in_pow += mi * mi
+                erle_out_pow += oi * oi
+    assert_true(erle_in_pow > erle_out_pow * 4.0, "#062: 16 kHz NLMS AEC must achieve >6 dB ERLE")
+
+    # 2d. Per-talker PLC frame sizing (`tc.sample_rate // 50`) in `VoipRuntimeResource.sync_talkers`
+    var plc_app = EngineApp(AppConfig("v22d_plc_test"))
+    plc_app.add_plugin(TransformPlugin())
+    plc_app.add_plugin(AudioPlugin())
+    plc_app.add_plugin(VoipPlugin())
+    plc_app.startup()
+    var e16 = plc_app.world.spawn()
+    _ = plc_app.world.insert(e16, LocalTransform())
+    _ = plc_app.world.insert(e16, GlobalTransform())
+    _ = plc_app.world.insert(e16, VoipTalkerComponent(talker_id=77, spatial=False, sample_rate=16000))
+    var e48 = plc_app.world.spawn()
+    _ = plc_app.world.insert(e48, LocalTransform())
+    _ = plc_app.world.insert(e48, GlobalTransform())
+    _ = plc_app.world.insert(e48, VoipTalkerComponent(talker_id=88, spatial=False, sample_rate=48000))
+
+    var pcm16_frm = _make_sine_pcm16(Float32(440.0), 320, 16000, Float32(0.4))
+    var pcm48_frm = _make_sine_pcm16(Float32(440.0), 960, 48000, Float32(0.4))
+    var tc16_ptr = plc_app.world.get_ptr_mut[VoipTalkerComponent](e16).value()
+    var tc48_ptr = plc_app.world.get_ptr_mut[VoipTalkerComponent](e48).value()
+    for seq in range(3):
+        tc16_ptr[unsafe_offset=0].jitter.push_packet(encode_voice_frame(pcm16_frm, UInt16(seq)))
+        tc48_ptr[unsafe_offset=0].jitter.push_packet(encode_voice_frame(pcm48_frm, UInt16(seq)))
+    assert_true(tc16_ptr[unsafe_offset=0].jitter.primed)
+    assert_true(tc48_ptr[unsafe_offset=0].jitter.primed)
+    # Drain real frames via 2 ticks, then force a PLC tick (buffered_count == 0, plc_streak < 6)
+    var srv_plc_ptr = plc_app.resources.get_ptr_mut[AudioServer]().value()
+    var rt_plc_ptr = plc_app.resources.get_ptr_mut[VoipRuntimeResource]().value()
+    assert_equal(rt_plc_ptr[unsafe_offset=0].frame_samples, 480)
+    _ = rt_plc_ptr[unsafe_offset=0].sync_talkers(plc_app.world, srv_plc_ptr[unsafe_offset=0], Float32(0.02))
+    _ = rt_plc_ptr[unsafe_offset=0].sync_talkers(plc_app.world, srv_plc_ptr[unsafe_offset=0], Float32(0.02))
+    var before16 = tc16_ptr[unsafe_offset=0].frames_pushed
+    var before48 = tc48_ptr[unsafe_offset=0].frames_pushed
+    assert_equal(tc16_ptr[unsafe_offset=0].jitter.buffered_count(), 0)
+    assert_equal(tc48_ptr[unsafe_offset=0].jitter.buffered_count(), 0)
+    # Next sync_talkers runs pure PLC (2 frames each): 16 kHz talker -> 2*320=640 (not 2*480=960), 48 kHz -> 2*960=1920!
+    _ = rt_plc_ptr[unsafe_offset=0].sync_talkers(plc_app.world, srv_plc_ptr[unsafe_offset=0], Float32(0.02))
+    var plc_delta16 = tc16_ptr[unsafe_offset=0].frames_pushed - before16
+    var plc_delta48 = tc48_ptr[unsafe_offset=0].frames_pushed - before48
+    assert_equal(plc_delta16, 640, "#062: 16 kHz talker PLC must push 320 samples/frame (tc.sample_rate // 50)")
+    assert_equal(plc_delta48, 1920, "#062: 48 kHz talker PLC must push 960 samples/frame (tc.sample_rate // 50)")
+    plc_app.shutdown()
+
+    # 3. #063: Standalone `AudioServer.apply_mix_preset` applies `cycles_code` + `track_muted`/`track_solo`
+    var srv_mix = AudioServer(48000, 256)
+    var sid_mix = srv_mix.add_cycles_stem('d1 $ s "bd"')
+    var mp_muted = AudioMixPreset("standalone_muted")
+    mp_muted.cycles_code = 'd1 $ s "bd*4"\nd2 $ s "sine*4" # n 12 # gain 0.9'
+    mp_muted.track_muted = [True, True]
+    mp_muted.track_solo = [False, False]
+    mp_muted.wind = Float32(0.0)
+    mp_muted.rain = Float32(0.0)
+    mp_muted.bus_muted[BUS_AMBIENCE] = True
+    mp_muted.bpm = Float32(240.0)
+    assert_true(srv_mix.apply_mix_preset(mp_muted, sid_mix, crossfade_cycles=Float32(0.125)))
+    # Render >1.25 cycles at 240 BPM (1.0 cps = 48000 frames/cycle) so transition completes; tracks muted -> silent
+    _ = _render_offline_block(srv_mix, 64000)
+    var silent_blk = _render_offline_block(srv_mix, 4800)
+    assert_true(_rms_interleaved(silent_blk) < Float32(0.01), "#063: apply_mix_preset track_muted must silence Cycles tracks")
+
+    var mp_solo = mp_muted.copy()
+    mp_solo.name = "standalone_solo"
+    mp_solo.track_muted = [False, False]
+    mp_solo.track_solo = [False, True]
+    assert_true(srv_mix.apply_mix_preset(mp_solo, sid_mix, crossfade_cycles=Float32(0.125)))
+    var audible_rms = Float32(0.0)
+    for _ in range(28):
+        var blk = _render_offline_block(srv_mix, 2400)
+        var r = _rms_interleaved(blk)
+        if r > audible_rms:
+            audible_rms = r
+    assert_true(audible_rms > Float32(0.02), "#063: apply_mix_preset track_solo + cycles_code must render audible standalone music")
+
+    # 3b. #063: Tab 1 `.flmix` preset slot strip wraps & scrolls past 8 presets
+    var deck12 = AudioDeckPanelState()
+    deck12.active_tab = AUDIO_TAB_MIXER
+    deck12.presets_scanned = True
+    deck12.preset_paths.clear()
+    for i in range(12):
+        deck12.preset_paths.append("assets/audio/preset_" + String(i) + ".flmix")
+    var ui12 = UiContext()
+    var inp12 = InputState()
+    var theme12 = StudioTheme()
+    var narrow_rect = RectF(0.0, 0.0, 320.0, 310.0)
+    inp12.begin_frame()
+    ui12.begin_frame(inp12, 800.0, 600.0, 0.016)
+    _ = draw_audio_deck_panel(ui12, deck12, narrow_rect, theme12)
+    ui12.end_frame()
+    assert_true(deck12.preset_visible_end > 0 and deck12.preset_visible_end < 12, "#063: narrow 12-preset strip should page beyond initial view")
+    # Scroll to the last presets (index >= 8) and verify index 11 is rendered and clickable
+    deck12.scroll_presets(10)
+    assert_equal(deck12.preset_scroll_offset, 10)
+    inp12.begin_frame()
+    ui12.begin_frame(inp12, 800.0, 600.0, 0.016)
+    _ = draw_audio_deck_panel(ui12, deck12, narrow_rect, theme12)
+    ui12.end_frame()
+    assert_equal(deck12.preset_visible_end, 12, "#063: scrolling preset strip must reach preset index 11 (>8)")
+    # Click slot 10 (first slot on scrolled page, after 18px '<' nav button + 4px gap)
+    var inp_row_h12 = max(Float32(22.0), ui12.theme.row_height + Float32(4.0))
+    var slot_y12 = Float32(40.0) + Float32(24.0) + inp_row_h12 + Float32(4.0) + Float32(9.0)
+    inp12.begin_frame()
+    inp12.move_mouse(Float32(8.0 + 18.0 + 4.0 + 16.0), slot_y12)
+    inp12.set_mouse(0, True)
+    ui12.begin_frame(inp12, 800.0, 600.0, 0.016)
+    var act10 = draw_audio_deck_panel(ui12, deck12, narrow_rect, theme12)
+    ui12.end_frame()
+    assert_equal(act10.kind, AUDIO_ACT_LOAD_FLMIX)
+    assert_equal(act10.file_path, deck12.preset_paths[10], "#063: preset slot #10 (>8) must be clickable in Tab 1 UI")
+    print("  [PASS] v22-D: Cycles env_adsr/fm_ugen_mod/svf_*_mod, Anti-Aliased Variable-Rate AEC/PLC & Standalone apply_mix_preset (#061/#062/#063)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E/v20-G/v21-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7..v22-D Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3457,4 +3770,5 @@ def main() raises:
     test_v18_e_pure_planar_dsp_and_cycles_cutover()
     test_v20_g_flmix_preset_and_non_destructive_step_mute()
     test_v21_e_zero_alloc_cycles_rt_bank_swap_retirement()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-15 v7..v21-E CUTOVERS PASSED!")
+    test_v22_d_cycles_ugens_aec_antialiased_plc_mix_preset()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-16 v7..v22-D CUTOVERS PASSED!")

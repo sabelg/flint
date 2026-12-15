@@ -255,7 +255,7 @@ from flint.platform.dsp import (
 )
 from flint.platform.input import InputState, PAD_AXIS_LEFT_X, PAD_AXIS_LEFT_Y, PAD_DEADZONE, PadState, identity_map
 from flint.platform.logind import dbus_message_length, dbus_method_call, dbus_parse
-from flint.platform.macos_audio import MacOsAudio
+from flint.platform.macos_audio import MacOsAudioUnitSink
 from flint.platform.win32_audio import Win32Audio
 from flint.studio.command_menu import CommandMenu
 from flint.platform.os import LinuxGamepad, list_directory, make_dirs, read_bytes, remove_file, write_bytes
@@ -7513,11 +7513,11 @@ def test_r19_partition_ab_fixes() raises:
     var ff_one = pack_ff_rumble_effect(-1, Float32(1.0), Float32(0.5), 250, 0)
     assert_equal(Int(ff_one[16]) | (Int(ff_one[17]) << 8), 65535)
 
-    # 5. MacOsAudio / Win32Audio / dsp NaN/Inf guards
-    var mac_aud = MacOsAudio()
+    # 5. MacOsAudioUnitSink / Win32Audio / dsp NaN/Inf guards
+    var mac_aud = MacOsAudioUnitSink()
     mac_aud.trigger(0, nan_f32, nan_f32)
     mac_aud.set_ambient_drone(nan_f32)
-    mac_aud.mix_into_slot(0, nan_f32, 64)
+    mac_aud.mix_block(nan_f32, 64)
     assert_true(mac_aud.voices[0].freq_hz < 300.0)
     assert_true(mac_aud.voices[0].gain == Float32(0.0))
     assert_true(mac_aud.drone_level == Float32(0.0))

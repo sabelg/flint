@@ -650,8 +650,8 @@ def builtin_arity(name: String) -> Int:
     var three: List[String] = ["every", "off", "euclid", "euclidInv", "range", "sometimesBy", "someCyclesBy",
         "inside", "outside", "compose", "secR", "secL", "every'", "chunk", "chunk'", "within", "within'",
         "fix", "unfix", "swingBy", "striateBy", "splice", "slice", "svf", "svf_hp", "svf_bp", "lfo_ugen"]
-    var four: List[String] = ["whenmod", "euclidOff", "euclidOffFull", "delay", "fm_ugen"]
-    var five: List[String] = ["adsr", "svf_mod"]
+    var four: List[String] = ["whenmod", "euclidOff", "euclidOffFull", "delay", "fm_ugen", "env_adsr"]
+    var five: List[String] = ["adsr", "svf_mod", "svf_hp_mod", "svf_bp_mod", "fm_ugen_mod"]
     for s in one:
         if s == name:
             return 1
@@ -715,7 +715,7 @@ struct Program(Movable):
 
     def to_ugen(self, id: Int) raises -> Int:
         if self.vals[id].kind != V_UGEN or self.vals[id].pat < 0 or self.vals[id].pat >= len(self.ugen_nodes):
-            raise Error("expected a synthdef ugen node (from osc/svf/fold/adsr/mix)")
+            raise Error("expected a synthdef ugen node (from osc/svf/fold/adsr/env_adsr/fm_ugen/mix)")
         return self.vals[id].pat
 
     def _emit_ugen_topo(
@@ -1374,13 +1374,14 @@ struct Program(Movable):
             var src = self.to_ugen(args[2])
             var op = UGEN_SVF_LP if name == "svf" else (UGEN_SVF_HP if name == "svf_hp" else UGEN_SVF_BP)
             return self.ugen_val(UgenNodeSpec(op, src, -1, -1, cutoff, q, 0.0, 0.0))
-        if name == "svf_mod":
+        if name == "svf_mod" or name == "svf_hp_mod" or name == "svf_bp_mod":
             var cutoff = Float32(self.to_numbers(args[0])[0])
             var q = Float32(self.to_numbers(args[1])[0])
             var mod_in = self.to_ugen(args[2])
             var mod_depth = Float32(self.to_numbers(args[3])[0])
             var src = self.to_ugen(args[4])
-            return self.ugen_val(UgenNodeSpec(UGEN_SVF_LP, src, mod_in, -1, cutoff, q, mod_depth, 0.0))
+            var op = UGEN_SVF_LP if name == "svf_mod" else (UGEN_SVF_HP if name == "svf_hp_mod" else UGEN_SVF_BP)
+            return self.ugen_val(UgenNodeSpec(op, src, mod_in, -1, cutoff, q, mod_depth, 0.0))
         if name == "lfo_ugen":
             var rate = Float32(self.to_numbers(args[0])[0])
             var depth = Float32(self.to_numbers(args[1])[0])
@@ -1396,12 +1397,31 @@ struct Program(Movable):
             else:
                 shape_v = Float32(self.to_numbers(args[2])[0])
             return self.ugen_val(UgenNodeSpec(UGEN_LFO, -1, -1, -1, rate, depth, shape_v, 0.0))
+        if name == "env_adsr":
+            var att = Float32(self.to_numbers(args[0])[0])
+            var dec = Float32(self.to_numbers(args[1])[0])
+            var sus = Float32(self.to_numbers(args[2])[0])
+            var rel = Float32(self.to_numbers(args[3])[0])
+            return self.ugen_val(UgenNodeSpec(UGEN_ENV_ADSR, -1, -1, -1, att, dec, sus, rel))
         if name == "fm_ugen":
             var c_ratio = Float32(self.to_numbers(args[0])[0])
             var m_ratio = Float32(self.to_numbers(args[1])[0])
             var m_index = Float32(self.to_numbers(args[2])[0])
             var decay = Float32(self.to_numbers(args[3])[0])
             return self.ugen_val(UgenNodeSpec(UGEN_FM, -1, -1, -1, c_ratio, m_ratio, m_index, decay))
+        if name == "fm_ugen_mod":
+            var c_ratio = Float32(self.to_numbers(args[0])[0])
+            var m_ratio = Float32(self.to_numbers(args[1])[0])
+            var m_index = Float32(self.to_numbers(args[2])[0])
+            var decay: Float32
+            var env_in: Int
+            if self.vals[args[3]].kind == V_UGEN:
+                env_in = self.to_ugen(args[3])
+                decay = Float32(self.to_numbers(args[4])[0])
+            else:
+                decay = Float32(self.to_numbers(args[3])[0])
+                env_in = self.to_ugen(args[4])
+            return self.ugen_val(UgenNodeSpec(UGEN_FM, env_in, -1, -1, c_ratio, m_ratio, m_index, decay))
         if name == "fold":
             var drive = Float32(self.to_numbers(args[0])[0])
             var src = self.to_ugen(args[1])

@@ -303,8 +303,12 @@ struct VoipRuntimeResource(Resource, Movable):
         """Returns number of far-end speaker reference samples currently queued in `far_ref_fifo`."""
         return self.far_ref_fifo.available()
 
-    def pull_far_end_reference(mut self, server: AudioServer) -> Int:
-        """Taps `AudioServer`'s mixed stereo output (24 kHz mono far-end ring) into `far_ref_fifo` with zero heap allocation (`#062`)."""
+    def pull_far_end_reference(mut self, mut server: AudioServer) -> Int:
+        """Auto-syncs `AudioServer`'s far-end reference tap rate to `self.sample_rate` and taps
+        mixed stereo output (anti-aliased mono far-end ring) into `far_ref_fifo` with zero heap
+        allocation (`#062`)."""
+        if server.far_end_reference_rate() != self.sample_rate:
+            server.set_far_end_reference_rate(self.sample_rate)
         var avail = server.far_end_reference_available()
         if avail <= 0:
             return 0
@@ -595,7 +599,8 @@ struct VoipRuntimeResource(Resource, Movable):
                     break
                 var prev_wc = tc.jitter.wsola_compress_count
                 var prev_we = tc.jitter.wsola_expand_count
-                var pcm = tc.jitter.pop_frame(self.frame_samples)
+                var talker_frame_samples = max(1, tc.sample_rate // 50) if tc.sample_rate > 0 else self.frame_samples
+                var pcm = tc.jitter.pop_frame(talker_frame_samples)
                 tc.wsola_compress_count = tc.jitter.wsola_compress_count
                 tc.wsola_expand_count = tc.jitter.wsola_expand_count
                 tc.wsola_last_delta_samples = tc.jitter.wsola_last_delta_samples
@@ -719,6 +724,7 @@ def voip_sync_system(
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
     ref rt = rt_opt.value()[unsafe_offset=0]
     ref srv = srv_opt.value()[unsafe_offset=0]
+    srv.set_far_end_reference_rate(rt.sample_rate)
     _ = rt.pull_far_end_reference(srv)
     if rt.auto_capture and rt.capture.is_open():
         var local_pos = Vec3()

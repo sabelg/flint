@@ -4227,7 +4227,9 @@ def emit_studio_ui_draw_list(
                 ad_state.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
                 if ad_act.kind == AUDIO_ACT_LOAD_FLMIX or ad_act.kind == AUDIO_ACT_RECALL_SNAPSHOT:
                     _ = srv_opt.value()[unsafe_offset=0].apply_mix_preset(
-                        ad_state.to_mix_preset(), ad_state.active_stem_id
+                        ad_state.to_mix_preset(),
+                        ad_state.active_stem_id,
+                        apply_cycles_code=False,
                     )
                 if ad_foley_mat >= 0:
                     _ = srv_opt.value()[unsafe_offset=0].trigger_foley_impact(ad_foley_mat, Float32(1.0), Float32(3.5))
