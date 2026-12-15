@@ -17,6 +17,7 @@
       48-byte `ff_effect` rumble packet layout, and `InputMap` context masking, `Ctrl+S` chord,
       `120 ms` jump buffer, `100 ms` coyote time, JSON rebind round-trip & deterministic tick pack.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, sqrt, log10, abs, isnan, isinf
@@ -87,11 +88,18 @@ from flint.platform.android_window import (
     apply_android_gamepad_button,
     ANativeActivity_onCreate,
     android_bridge_reset,
+    android_join_worker_thread,
+    android_main_entry_ptr,
+    android_worker_cancel_requested,
+    android_worker_is_running,
+    android_worker_stats,
+    register_android_main_entry,
     flint_android_on_window_insets_ime,
     ANATIVE_ACTIVITY_OFF_CALLBACKS,
     ANATIVE_ACTIVITY_OFF_VM,
     ANATIVE_ACTIVITY_OFF_SDK_VERSION,
     ANATIVE_ACTIVITY_OFF_ASSET_MANAGER,
+    ANATIVE_CB_OFF_DESTROY,
     ANATIVE_CB_OFF_PAUSE,
     ANATIVE_CB_OFF_WINDOW_CREATED,
     ANATIVE_CB_OFF_CONTENT_RECT,
@@ -122,6 +130,12 @@ from flint.platform.ios_window import (
     UI_KEYBOARD_TYPE_NUMBER_PAD,
     ios_bridge_reset,
     ios_bridge_bind_objc_runtime,
+    ios_application_main_call_count,
+    ios_did_finish_launching,
+    ios_main_entry_invoked_count,
+    ios_main_entry_ptr,
+    register_ios_main_entry,
+    run_ios_application_main,
     _ios_imp_app_will_resign_active,
     _ios_imp_app_did_become_active,
     _ios_imp_app_did_enter_background,
@@ -576,7 +590,10 @@ from flint.platform.macos_window import (
     AppleGameControllerHub,
     AppleGamepadSnapshot,
     CocoaWindow,
+    VENDOR_ID_APPLE,
+    VENDOR_ID_MICROSOFT,
     apply_apple_gamepad_snapshot,
+    infer_gamepad_vendor_id,
 )
 from flint.platform.traits import (
     AudioBackend,
@@ -7569,6 +7586,180 @@ def test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz() raises:
     assert_false(ca_sink.buffer_frame_size_configured)
 
 
+def _v20b_android_worker_main(ctx: Int) abi("C"):
+    """Test Android worker entry: increments atomic counter at `ctx` and spins until cancel requested."""
+    if ctx == 0:
+        return
+    var p = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=ctx)
+    _ = p[unsafe_offset=0].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+    # Wait cleanly until onDestroy sets cancel flag (capped so test never hangs)
+    var spins = 0
+    while not android_worker_cancel_requested() and spins < 200:
+        os_sleep_ms(1)
+        spins += 1
+    _ = p[unsafe_offset=1].fetch_add[ordering=Ordering.RELEASE](Int64(1))
+
+
+def _v20b_ios_main_entry(ctx: Int) abi("C"):
+    """Test iOS main entry invoked via `run_ios_application_main` -> `didFinishLaunching`."""
+    if ctx == 0:
+        return
+    Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctx)[unsafe_offset=0] += Int64(42)
+
+
+def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
+    """Verifies v20-B (#032, #035):
+      1. Android `ANativeActivity_onCreate` spawns a real POSIX `pthread_create` worker thread via
+         `register_android_main_entry`, executes the main loop, and cleanly cancels+joins on `onDestroy`.
+      2. iOS `run_ios_application_main` wires `register_ios_main_entry` through `FlintIosAppDelegate`'s
+         `application:didFinishLaunchingWithOptions:` trampoline.
+      3. Multi-slot `vendor_id` & `product_name` metadata on `AppleGameControllerHub`, `CocoaWindow`,
+         `IosWindow`, and `AndroidWindow` (including `InputState.pads[slot].vendor_id` / `sony_layout`).
+    """
+    # 1. (#032) Android pthread_create worker-thread trampoline + clean onDestroy cancel & join
+    android_bridge_reset()
+    var worker_counters = List[Int64](length=2, fill=Int64(0))
+    var fn_android = _v20b_android_worker_main
+    var fn_android_addr = Pointer(to=fn_android).unsafe_bitcast[Int]()[unsafe_offset=0]
+    register_android_main_entry(fn_android_addr, Int(worker_counters.unsafe_ptr()))
+    assert_equal(android_main_entry_ptr(), fn_android_addr)
+
+    var fake_cb = List[UInt8](length=160, fill=UInt8(0))
+    var fake_act = List[UInt8](length=128, fill=UInt8(0))
+    Pointer[UInt64, origin=MutAnyOrigin](
+        unsafe_from_address=Int(fake_act.unsafe_ptr()) + ANATIVE_ACTIVITY_OFF_CALLBACKS
+    )[unsafe_offset=0] = UInt64(Int(fake_cb.unsafe_ptr()))
+    Pointer[Int32, origin=MutAnyOrigin](
+        unsafe_from_address=Int(fake_act.unsafe_ptr()) + ANATIVE_ACTIVITY_OFF_SDK_VERSION
+    )[unsafe_offset=0] = Int32(34)
+
+    ANativeActivity_onCreate(UInt64(Int(fake_act.unsafe_ptr())), UInt64(0), 0)
+    # Wait up to 200ms for worker thread to start and bump worker_counters[0]
+    for _ in range(200):
+        var started = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr())
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        if started > 0:
+            break
+        os_sleep_ms(1)
+    var st_pre = android_worker_stats()
+    assert_equal(st_pre[0], 1)  # spawn_count
+    assert_equal(st_pre[1], 1)  # exec_count
+    assert_equal(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr())
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        Int64(1),
+    )
+
+    # Invoke the registered ANativeActivityCallbacks.onDestroy pointer -> signals cancel & joins cleanly!
+    var on_destroy_addr = Int(
+        Pointer[UInt64, origin=ImmutAnyOrigin](
+            unsafe_from_address=Int(fake_cb.unsafe_ptr()) + ANATIVE_CB_OFF_DESTROY
+        )[unsafe_offset=0]
+    )
+    assert_true(on_destroy_addr != 0)
+    comptime DestroyCbFn = def(UInt64) thin abi("C") -> None
+    Pointer(to=on_destroy_addr).unsafe_bitcast[DestroyCbFn]()[unsafe_offset=0](UInt64(Int(fake_act.unsafe_ptr())))
+    assert_true(android_worker_cancel_requested())
+    assert_false(android_worker_is_running())
+    var st_post = android_worker_stats()
+    assert_equal(st_post[2], 1)  # join_count
+    assert_equal(
+        Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(worker_counters.unsafe_ptr()) + 8
+        )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE](),
+        Int64(1),
+    )
+    assert_false(android_join_worker_thread())  # idempotent after clean join
+    _ = len(fake_act)
+    _ = len(fake_cb)
+    _ = len(worker_counters)
+    android_bridge_reset()
+
+    # 2. (#032) iOS run_ios_application_main + register_ios_main_entry ObjC bootstrap
+    ios_bridge_reset()
+    # Without UIKit and without a registered entry, returns -1 cleanly
+    assert_equal(run_ios_application_main(), Int32(-1))
+    assert_equal(ios_application_main_call_count(), 1)
+    assert_false(ios_did_finish_launching())
+
+    var ios_cookie = Int64(0)
+    var fn_ios = _v20b_ios_main_entry
+    var fn_ios_addr = Pointer(to=fn_ios).unsafe_bitcast[Int]()[unsafe_offset=0]
+    register_ios_main_entry(fn_ios_addr, Int(Pointer(to=ios_cookie)))
+    assert_equal(ios_main_entry_ptr(), fn_ios_addr)
+    var ios_rc = run_ios_application_main()
+    assert_equal(ios_rc, Int32(0))
+    assert_true(ios_did_finish_launching())
+    assert_equal(ios_main_entry_invoked_count(), 1)
+    assert_equal(ios_cookie, Int64(42))
+    ios_bridge_reset()
+
+    # 3. (#035) Multi-slot vendor_id / product_name metadata on AppleGameControllerHub, CocoaWindow, IosWindow & AndroidWindow
+    assert_equal(infer_gamepad_vendor_id("DualSense Wireless Controller"), UInt16(0x054C))
+    assert_equal(infer_gamepad_vendor_id("Nintendo Switch Pro Controller"), UInt16(0x057E))
+    assert_equal(infer_gamepad_vendor_id("Xbox Wireless Controller"), VENDOR_ID_MICROSOFT)
+    assert_equal(infer_gamepad_vendor_id("Backbone One MFi"), VENDOR_ID_APPLE)
+
+    var apple_inp = InputState()
+    apple_inp.begin_frame()
+    var cw = CocoaWindow()
+    var snap0 = AppleGamepadSnapshot()
+    snap0.connected = True
+    snap0.product_name = "DualSense Wireless Controller"
+    snap0.button_a = True
+    cw.game_controllers.apply_snapshot(snap0, apple_inp, slot=0, player_index=0)
+
+    var snap1 = AppleGamepadSnapshot()
+    snap1.connected = True
+    snap1.product_name = "Nintendo Switch Pro Controller"
+    snap1.button_b = True
+    cw.game_controllers.apply_snapshot(snap1, apple_inp, slot=1, player_index=1)
+
+    assert_equal(cw.game_controllers.connected_count, 2)
+    assert_equal(cw.gamepad_vendor_id(0), UInt16(0x054C))
+    assert_equal(cw.gamepad_product_name(0), "DualSense Wireless Controller")
+    assert_equal(cw.gamepad_vendor_id(1), UInt16(0x057E))
+    assert_equal(cw.gamepad_product_name(1), "Nintendo Switch Pro Controller")
+    assert_equal(apple_inp.pads[0].vendor_id, UInt16(0x054C))
+    assert_true(apple_inp.pads[0].sony_layout)
+    assert_equal(apple_inp.pads[1].vendor_id, UInt16(0x057E))
+    assert_false(apple_inp.pads[1].sony_layout)
+    cw.shutdown()
+
+    var iw = IosWindow()
+    iw.game_controllers.set_slot_metadata(0, True, UInt16(0), "Xbox Wireless Controller", player_index=0)
+    assert_equal(iw.gamepad_vendor_id(0), VENDOR_ID_MICROSOFT)
+    assert_equal(iw.gamepad_product_name(0), "Xbox Wireless Controller")
+    iw.shutdown()
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    var s0 = aw.resolve_gamepad_slot_for_device(101)
+    var s1 = aw.resolve_gamepad_slot_for_device(202)
+    assert_equal(s0, 0)
+    assert_equal(s1, 1)
+    assert_equal(aw.resolve_gamepad_slot_for_device(101), 0)
+    aw.set_gamepad_slot_metadata(0, UInt16(0), "Sony DualSense", device_id=101, connected=True)
+    aw.set_gamepad_slot_metadata(1, UInt16(0x057E), "Switch Pro Controller", device_id=202, connected=True)
+    assert_equal(aw.connected_gamepad_count(), 2)
+    assert_equal(aw.gamepad_vendor_id(0), UInt16(0x054C))
+    assert_equal(aw.gamepad_product_name(0), "Sony DualSense")
+    assert_equal(aw.gamepad_vendor_id(1), UInt16(0x057E))
+    assert_equal(aw.gamepad_product_name(1), "Switch Pro Controller")
+    var and_inp = InputState()
+    and_inp.begin_frame()
+    aw.poll_events(and_inp)
+    assert_true(and_inp.pads[0].connected)
+    assert_equal(and_inp.pads[0].vendor_id, UInt16(0x054C))
+    assert_true(and_inp.pads[0].sony_layout)
+    assert_true(and_inp.pads[1].connected)
+    assert_equal(and_inp.pads[1].vendor_id, UInt16(0x057E))
+    assert_false(and_inp.pads[1].sony_layout)
+    aw.shutdown()
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -7626,6 +7817,8 @@ def main() raises:
     print("[PASS] (x) v14-E RFC 6716 Opus TOC/Scratch/Cross-Page/FlpkVerifiedReader, Real WASM LUFS/RMS/Voice, Lock-Free AudioDeck Mask, allow_atspi2, CompiledMixGraph/Pinna Bypass & VOIP Ordered Decode")
     test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz()
     print("[PASS] (y) v19-B Apple GameController/CoreHaptics, Android AInputEvent Gamepad/Vibrator JNI, iOS Swapchain Recreate & CoreAudio Buffer Frame Size")
+    test_v20b_mobile_trampolines_and_gamepad_metadata()
+    print("[PASS] (z) v20-B Android pthread_create Trampoline, iOS UIApplicationMain Bootstrap & Multi-Slot Gamepad Vendor/Product Metadata")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

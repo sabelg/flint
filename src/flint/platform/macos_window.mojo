@@ -35,6 +35,8 @@ from flint.platform.input import (
     PAD_START,
     PAD_X,
     PAD_Y,
+    VENDOR_ID_NINTENDO,
+    VENDOR_ID_SONY,
 )
 from flint.platform.os import TARGET_OS_IOS, current_target_os, get_time, os_sleep_ms
 from flint.platform.traits import (
@@ -523,8 +525,37 @@ def _filter_cocoa_text_utf8(chars_utf8: String) -> String:
 # ==============================================================================
 
 
+comptime VENDOR_ID_MICROSOFT: UInt16 = 0x045E
+comptime VENDOR_ID_APPLE: UInt16 = 0x05AC
+
+
+def infer_gamepad_vendor_id(product_name: String) -> UInt16:
+    """Infers USB vendor ID from an Apple `GCController.vendorName`/`productCategory` or HID product name (#035)."""
+    var low = product_name.lower()
+    if (
+        "dualsense" in low
+        or "dualshock" in low
+        or "playstation" in low
+        or "sony" in low
+    ):
+        return VENDOR_ID_SONY
+    if (
+        "nintendo" in low
+        or "switch" in low
+        or "joy-con" in low
+        or "joycon" in low
+        or "pro controller" in low
+    ):
+        return VENDOR_ID_NINTENDO
+    if "xbox" in low or "microsoft" in low:
+        return VENDOR_ID_MICROSOFT
+    if "mfi" in low or "backbone" in low or "nimbus" in low or "apple" in low or "steelseries" in low:
+        return VENDOR_ID_APPLE
+    return UInt16(0)
+
+
 @fieldwise_init
-struct AppleGamepadSnapshot(Copyable, ImplicitlyCopyable, Movable):
+struct AppleGamepadSnapshot(Copyable, Movable):
     """Normalized `GCExtendedGamepad` snapshot (Y+ = up per Apple GameController convention)."""
     var connected: Bool
     var left_x: Float32
@@ -547,6 +578,7 @@ struct AppleGamepadSnapshot(Copyable, ImplicitlyCopyable, Movable):
     var left_thumbstick_btn: Bool
     var right_thumbstick_btn: Bool
     var vendor_id: UInt16
+    var product_name: String
 
     def __init__(out self):
         self.connected = False
@@ -570,6 +602,7 @@ struct AppleGamepadSnapshot(Copyable, ImplicitlyCopyable, Movable):
         self.left_thumbstick_btn = False
         self.right_thumbstick_btn = False
         self.vendor_id = UInt16(0)
+        self.product_name = String()
 
 
 def _gc_clamp_axis(v: Float32) -> Int:
@@ -594,13 +627,17 @@ def apply_apple_gamepad_snapshot(snap: AppleGamepadSnapshot, mut input: InputSta
     if not snap.connected:
         if input.pads[slot].connected:
             input.pads[slot].connected = False
+            input.pads[slot].vendor_id = UInt16(0)
+            input.pads[slot].sony_layout = False
             input.pads[slot].clear()
         return
     var dz_l = input.deadzone_left
     var dz_r = input.deadzone_right
     ref pad = input.pads[slot]
     pad.connected = True
-    pad.vendor_id = snap.vendor_id
+    var vid = snap.vendor_id if snap.vendor_id != UInt16(0) else infer_gamepad_vendor_id(snap.product_name)
+    pad.vendor_id = vid
+    pad.sony_layout = (vid == VENDOR_ID_SONY)
     pad.apply_event_with(2, PAD_AXIS_LEFT_X, _gc_clamp_axis(snap.left_x), input.pad_map, input.toggle_pads, dz_l, dz_r)
     pad.apply_event_with(2, PAD_AXIS_LEFT_Y, _gc_clamp_axis(-snap.left_y), input.pad_map, input.toggle_pads, dz_l, dz_r)
     pad.apply_event_with(2, PAD_AXIS_RIGHT_X, _gc_clamp_axis(snap.right_x), input.pad_map, input.toggle_pads, dz_l, dz_r)
@@ -633,6 +670,10 @@ struct AppleGameControllerHub(Movable):
     var fn_msg_send: Int
     var initialized: Bool
     var connected_count: Int
+    var slot_connected: Array[Bool, MAX_PADS]
+    var slot_vendor_ids: Array[UInt16, MAX_PADS]
+    var slot_product_names: List[String]
+    var slot_player_indices: Array[Int, MAX_PADS]
     var rumble_low: Array[Float32, MAX_PADS]
     var rumble_high: Array[Float32, MAX_PADS]
     var rumble_duration_ms: Array[Int, MAX_PADS]
@@ -649,6 +690,12 @@ struct AppleGameControllerHub(Movable):
         self.fn_msg_send = 0
         self.initialized = False
         self.connected_count = 0
+        self.slot_connected = Array[Bool, MAX_PADS](fill=False)
+        self.slot_vendor_ids = Array[UInt16, MAX_PADS](fill=UInt16(0))
+        self.slot_product_names = List[String](capacity=MAX_PADS)
+        for _ in range(MAX_PADS):
+            self.slot_product_names.append(String())
+        self.slot_player_indices = Array[Int, MAX_PADS](fill=-1)
         self.rumble_low = Array[Float32, MAX_PADS](fill=Float32(0.0))
         self.rumble_high = Array[Float32, MAX_PADS](fill=Float32(0.0))
         self.rumble_duration_ms = Array[Int, MAX_PADS](fill=0)
@@ -665,6 +712,10 @@ struct AppleGameControllerHub(Movable):
         self.fn_msg_send = existing.fn_msg_send
         self.initialized = existing.initialized
         self.connected_count = existing.connected_count
+        self.slot_connected = existing.slot_connected
+        self.slot_vendor_ids = existing.slot_vendor_ids
+        self.slot_product_names = existing.slot_product_names^
+        self.slot_player_indices = existing.slot_player_indices
         self.rumble_low = existing.rumble_low
         self.rumble_high = existing.rumble_high
         self.rumble_duration_ms = existing.rumble_duration_ms
@@ -791,6 +842,73 @@ struct AppleGameControllerHub(Movable):
             return Float32(0.0)
         return self._msg0_f32(axis_obj, "value")
 
+    def _nsstring_to_utf8(self, ns_str: UInt64) -> String:
+        if ns_str == 0 or self.fn_msg_send == 0:
+            return String()
+        var ptr = Int(self._msg0(ns_str, "UTF8String"))
+        if ptr == 0:
+            return String()
+        var bytes = List[UInt8]()
+        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr)
+        for i in range(512):
+            var b = p[unsafe_offset=i]
+            if b == 0:
+                break
+            bytes.append(b)
+        return String(unsafe_from_utf8=bytes) if len(bytes) > 0 else String()
+
+    def set_slot_metadata(
+        mut self,
+        slot: Int,
+        connected: Bool,
+        vendor_id: UInt16 = UInt16(0),
+        product_name: String = "",
+        player_index: Int = -1,
+    ):
+        """Records multi-slot controller metadata (`vendor_id`, `product_name`, `player_index`, #035)."""
+        if slot < 0 or slot >= MAX_PADS:
+            return
+        while len(self.slot_product_names) < MAX_PADS:
+            self.slot_product_names.append(String())
+        if not connected:
+            self.slot_connected[slot] = False
+            self.slot_vendor_ids[slot] = UInt16(0)
+            self.slot_product_names[slot] = String()
+            self.slot_player_indices[slot] = -1
+        else:
+            var eff_vid = vendor_id if vendor_id != UInt16(0) else infer_gamepad_vendor_id(product_name)
+            self.slot_connected[slot] = True
+            self.slot_vendor_ids[slot] = eff_vid
+            self.slot_product_names[slot] = product_name
+            self.slot_player_indices[slot] = player_index if player_index >= 0 else slot
+        var cnt = 0
+        for i in range(MAX_PADS):
+            if self.slot_connected[i]:
+                cnt += 1
+        self.connected_count = cnt
+
+    def slot_vendor_id(self, slot: Int = 0) -> UInt16:
+        if slot < 0 or slot >= MAX_PADS:
+            return UInt16(0)
+        return self.slot_vendor_ids[slot]
+
+    def slot_product_name(self, slot: Int = 0) -> String:
+        if slot < 0 or slot >= len(self.slot_product_names):
+            return String()
+        return self.slot_product_names[slot]
+
+    def apply_snapshot(
+        mut self,
+        snap: AppleGamepadSnapshot,
+        mut input: InputState,
+        slot: Int = 0,
+        player_index: Int = -1,
+    ):
+        """Applies `snap` into `input.pads[slot]` and updates hub multi-slot metadata (#035)."""
+        var vid = snap.vendor_id if snap.vendor_id != UInt16(0) else infer_gamepad_vendor_id(snap.product_name)
+        self.set_slot_metadata(slot, snap.connected, vid, snap.product_name, player_index)
+        apply_apple_gamepad_snapshot(snap, input, slot)
+
     def _poll_darwin_controllers(mut self, mut input: InputState) -> Int:
         if not self.initialized or self.fn_msg_send == 0:
             return 0
@@ -799,24 +917,35 @@ struct AppleGameControllerHub(Movable):
             return 0
         var arr = self._msg0(gc_cls, "controllers")
         if arr == 0:
-            self.connected_count = 0
+            for slot in range(MAX_PADS):
+                self.set_slot_metadata(slot, False)
+                apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
             return 0
         var count = min(MAX_PADS, max(0, Int(self._msg0(arr, "count"))))
-        self.connected_count = count
         for slot in range(MAX_PADS):
             if slot >= count:
+                self.set_slot_metadata(slot, False)
                 apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
                 continue
             var ctrl = self._msg1_int(arr, "objectAtIndex:", slot)
             if ctrl == 0:
+                self.set_slot_metadata(slot, False)
                 apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
                 continue
             var ext = self._msg0(ctrl, "extendedGamepad")
             if ext == 0:
+                self.set_slot_metadata(slot, False)
                 apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
                 continue
             var snap = AppleGamepadSnapshot()
             snap.connected = True
+            var vendor_name = self._nsstring_to_utf8(self._msg0(ctrl, "vendorName"))
+            var prod_cat = self._nsstring_to_utf8(self._msg0(ctrl, "productCategory"))
+            snap.product_name = vendor_name if vendor_name.byte_length() > 0 else prod_cat
+            snap.vendor_id = infer_gamepad_vendor_id(snap.product_name)
+            if snap.vendor_id == UInt16(0) and prod_cat.byte_length() > 0:
+                snap.vendor_id = infer_gamepad_vendor_id(prod_cat)
+            var p_idx = Int(Int64(self._msg0(ctrl, "playerIndex")))
             var ls = self._msg0(ext, "leftThumbstick")
             if ls != 0:
                 snap.left_x = self._read_axis_value(self._msg0(ls, "xAxis"))
@@ -842,8 +971,8 @@ struct AppleGameControllerHub(Movable):
             snap.button_home = self._read_button_pressed(ext, "buttonHome")
             snap.left_thumbstick_btn = self._read_button_pressed(ext, "leftThumbstickButton")
             snap.right_thumbstick_btn = self._read_button_pressed(ext, "rightThumbstickButton")
-            apply_apple_gamepad_snapshot(snap, input, slot)
-        return count
+            self.apply_snapshot(snap, input, slot, p_idx)
+        return self.connected_count
 
     def poll(mut self, mut input: InputState) -> Int:
         """Polls connected Apple `GCController` instances into `InputState.pads` (#035)."""
@@ -1985,6 +2114,14 @@ struct CocoaWindow(WindowBackend):
     ) -> Bool:
         """Dispatches dual-motor rumble to an Apple `GCController` via `CoreHaptics` (#035)."""
         return self.game_controllers.set_rumble(low, high, duration_ms, slot)
+
+    def gamepad_vendor_id(self, slot: Int = 0) -> UInt16:
+        """Returns the USB vendor ID for the controller in `slot` (#035)."""
+        return self.game_controllers.slot_vendor_id(slot)
+
+    def gamepad_product_name(self, slot: Int = 0) -> String:
+        """Returns the product/vendor name for the controller in `slot` (#035)."""
+        return self.game_controllers.slot_product_name(slot)
 
     def shutdown(mut self):
         self.game_controllers.shutdown()

@@ -129,6 +129,19 @@ fi
 tail -n 1 "$LOG_DIR/bridge_parity.log"
 
 # ---------------------------------------------------------------------------
+# 1a. Upfront strict precompiled layer cache check (both full CI and --pr-fast, #107)
+# ---------------------------------------------------------------------------
+if [[ "${FLINT_USE_MOJOPKG:-1}" == "1" ]]; then
+    stamp "Bootstrapping & verifying precompiled layer cache (flint.sh pkg-cache --strict && pkg-cache --verify --strict)"
+    if ! (bash "${ROOT}/tools/flint.sh" pkg-cache --strict && bash "${ROOT}/tools/flint.sh" pkg-cache --verify --strict) > "$LOG_DIR/pkg_cache.log" 2>&1; then
+        cat "$LOG_DIR/pkg_cache.log"
+        stamp "FAIL pkg-cache --strict --verify (refusing silent source-mode fallback)"
+        exit 1
+    fi
+    tail -n 4 "$LOG_DIR/pkg_cache.log"
+fi
+
+# ---------------------------------------------------------------------------
 # 1b. PR-fast (<15m) Honest CI mode powered by `flint ci-plan`
 # ---------------------------------------------------------------------------
 if [[ "$pr_fast" -eq 1 ]]; then
@@ -136,20 +149,9 @@ if [[ "$pr_fast" -eq 1 ]]; then
     python3 tools/flint_cli.py ci-plan --base "$pr_base" --json > "$LOG_DIR/ci_plan.json"
     python3 tools/flint_cli.py ci-plan --base "$pr_base"
 
-    # Bootstrap and strictly verify precompiled build/pkgs/flint/*.mojoc layer cache (fail-closed; no silent source-mode fallback)
-    if [[ "${FLINT_USE_MOJOPKG:-1}" == "1" ]]; then
-        stamp "Bootstrapping & verifying precompiled layer cache (flint.sh pkg-cache --strict && pkg-cache --verify --strict)"
-        if ! (bash "${ROOT}/tools/flint.sh" pkg-cache --strict && bash "${ROOT}/tools/flint.sh" pkg-cache --verify --strict) > "$LOG_DIR/pkg_cache.log" 2>&1; then
-            cat "$LOG_DIR/pkg_cache.log"
-            stamp "FAIL pkg-cache --strict --verify (refusing silent source-mode fallback)"
-            exit 1
-        fi
-        tail -n 4 "$LOG_DIR/pkg_cache.log"
-    fi
-
-    # Run Pure-Mojo deterministic decoder fuzzer (fast corpus + mutation check)
-    stamp "Running Pure-Mojo decoder fuzzer (flint fuzz --iters 64)"
-    if ! python3 tools/flint_cli.py fuzz --iters 64 --target all > "$LOG_DIR/fuzz.log" 2>&1; then
+    # Run Pure-Mojo deterministic decoder fuzzer (fast corpus + mutation check; fail-closed on empty corpus)
+    stamp "Running Pure-Mojo decoder fuzzer (flint fuzz --iters 64, FLINT_FUZZ_REQUIRE_CORPUS=1)"
+    if ! FLINT_FUZZ_REQUIRE_CORPUS=1 python3 tools/flint_cli.py fuzz --iters 64 --target all > "$LOG_DIR/fuzz.log" 2>&1; then
         cat "$LOG_DIR/fuzz.log"
         stamp "FAIL decoder fuzzing"
         exit 1

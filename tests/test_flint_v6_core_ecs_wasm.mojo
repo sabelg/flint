@@ -94,6 +94,7 @@ from flint.app.game_runtime import (
     emit_dev_overlays_ui_primitives,
     emit_mod_ui_overlay_primitives,
     flush_cvars_archive,
+    flush_runtime_gamepad_haptics,
     pump_dev_overlays_input,
     register_kit_plugin,
     resolve_hot_reload_trust_policy,
@@ -5604,6 +5605,101 @@ def test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate() raises:
     print("  [PASS] (20) v19-B: LOG_LINES=512, UTF-8 Scalar Caret, GamePresentPlugin DevOverlays/TweakPanel Auto-Pump + Clipboard + UiDrawList (#026/#099) & iOS Orientation Swapchain Recreate (#032)")
 
 
+def test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble() raises:
+    """Verifies v20-B (#026, #035):
+      1. `GamePresentPlugin.build` auto-inserts `FlintDevOverlays()` & `TweakPanel()` without manual
+         boilerplate and immediately binds them to `CVarRegistry` so F1-F6/backtick work out of the box.
+      2. `InputStateResource` haptic rumble requests (`player_haptic_pulse` / `set_pad_rumble`) are
+         wired inside `GamePresentPlugin` directly to `CocoaWindow.set_gamepad_rumble`,
+         `IosWindow.set_gamepad_rumble`, and `AndroidWindow.set_gamepad_rumble` (plus zero-stop).
+    """
+    var app = EngineApp(AppConfig(title="v20b-auto-overlays", headless=True, worker_threads=0))
+    add_game_plugins(
+        app,
+        GameRuntimeConfig(
+            title="v20b-auto-overlays",
+            width=640,
+            height=360,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        ),
+    )
+    # 1. (#026) Auto-inserted & bound immediately inside GamePresentPlugin.build (before startup/frame 1!)
+    assert_true(app.resources.has[FlintDevOverlays]())
+    assert_true(app.resources.has[TweakPanel]())
+    var ov_p = app.resources.get_ptr[FlintDevOverlays]().value()
+    var tw_p = app.resources.get_ptr[TweakPanel]().value()
+    assert_true(ov_p[unsafe_offset=0]._bound_cvars_addr != 0)
+    assert_true(ov_p[unsafe_offset=0]._bound_tweaks_addr != 0)
+    assert_true(len(tw_p[unsafe_offset=0].tweaks) > 0)
+
+    app.startup()
+
+    # Pressing `~` (KEY_GRAVE) opens the console out of the box with zero manual resource insertion!
+    var inp_p = app.resources.get_ptr_mut[InputStateResource]().value()
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_GRAVE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(ov_p[unsafe_offset=0].console.open)
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_GRAVE, False)
+    inp_p[unsafe_offset=0].input.set_key(KEY_ESCAPE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(ov_p[unsafe_offset=0].console.open)
+
+    # Pressing F6 (TWEAK_KEY_TOGGLE) opens TweakPanel out of the box!
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_ESCAPE, False)
+    inp_p[unsafe_offset=0].input.set_key(TWEAK_KEY_TOGGLE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(tw_p[unsafe_offset=0].visible)
+
+    # 2. (#035) Wire InputStateResource haptic rumble -> CocoaWindow, IosWindow & AndroidWindow live!
+    var win_res_p = app.resources.get_ptr_mut[WindowStateResource]().value()
+    win_res_p[unsafe_offset=0].macos_windows.clear()
+    win_res_p[unsafe_offset=0].macos_windows.append(CocoaWindow())
+
+    var st_p = app.resources.get_ptr_mut[GamePresentStateResource]().value()
+    var iw = IosWindow()
+    _ = iw.initialize(640, 360)
+    st_p[unsafe_offset=0].attach_ios_window(iw^)
+    var aw = AndroidWindow()
+    _ = aw.initialize(640, 360)
+    st_p[unsafe_offset=0].attach_android_window(aw^)
+
+    # Enqueue a player haptic pulse on player 0 -> InputPlugin ticks haptics -> GamePresentPlugin flushes
+    # to CocoaWindow, IosWindow, and AndroidWindow on the same frame!
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(TWEAK_KEY_TOGGLE, False)
+    inp_p[unsafe_offset=0].input.pads[0].connected = True
+    assert_true(
+        inp_p[unsafe_offset=0].input.player_haptic_pulse(0, Float32(0.35), Float32(0.85), Float32(30.0))
+    )
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_true(st_p[unsafe_offset=0].haptic_rumble_dispatches >= 1)
+    assert_true(abs(win_res_p[unsafe_offset=0].macos_windows[0].game_controllers.rumble_low[0] - Float32(0.85)) < Float32(1e-3))
+    assert_true(abs(win_res_p[unsafe_offset=0].macos_windows[0].game_controllers.rumble_high[0] - Float32(0.35)) < Float32(1e-3))
+    assert_true(abs(st_p[unsafe_offset=0].ios_windows[0].game_controllers.rumble_low[0] - Float32(0.85)) < Float32(1e-3))
+    assert_true(abs(st_p[unsafe_offset=0].ios_windows[0].game_controllers.rumble_high[0] - Float32(0.35)) < Float32(1e-3))
+    assert_true(abs(st_p[unsafe_offset=0].android_windows[0].slot_rumble_low[0] - Float32(0.85)) < Float32(1e-3))
+    assert_true(abs(st_p[unsafe_offset=0].android_windows[0].slot_rumble_high[0] - Float32(0.35)) < Float32(1e-3))
+    assert_true(st_p[unsafe_offset=0].android_windows[0].rumble_dispatch_count >= 1)
+
+    # Step past pulse expiration (30ms -> 2 more frames at 16.67ms) -> dispatches clean (0.0, 0.0, 0) stop!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(abs(win_res_p[unsafe_offset=0].macos_windows[0].game_controllers.rumble_low[0]) < Float32(1e-4))
+    assert_true(abs(st_p[unsafe_offset=0].ios_windows[0].game_controllers.rumble_low[0]) < Float32(1e-4))
+    assert_true(abs(st_p[unsafe_offset=0].android_windows[0].slot_rumble_low[0]) < Float32(1e-4))
+    assert_equal(st_p[unsafe_offset=0].android_windows[0].slot_rumble_duration_ms[0], 0)
+    # Direct flush helper returns 0 when all slots are idle
+    assert_equal(flush_runtime_gamepad_haptics(app.resources), 0)
+
+    app.shutdown()
+    print("  [PASS] (21) v20-B: GamePresentPlugin Auto-Inserted FlintDevOverlays/TweakPanel (#026) & Live Runtime Gamepad Rumble -> Cocoa/iOS/Android (#035)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -5626,4 +5722,5 @@ def main() raises:
     test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs()
     test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload()
     test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate()
+    test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

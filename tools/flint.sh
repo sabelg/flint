@@ -269,9 +269,14 @@ is_binary_fresh() {
         for extra_d in ${FLINT_FRESH_EXTRA_INCS:-}; do
             [[ -n "$extra_d" && -d "$extra_d" ]] && ig_args+=("-I" "$extra_d")
         done
-        local pkg_dir
+        local pkg_dir pkg_kit
         for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
-            [[ -d "$pkg_dir" ]] && ig_args+=("-I" "$pkg_dir")
+            if [[ -d "$pkg_dir" ]]; then
+                ig_args+=("-I" "$pkg_dir")
+                for pkg_kit in "$pkg_dir"/*/src; do
+                    [[ -d "$pkg_kit" ]] && ig_args+=("-I" "$pkg_kit")
+                done
+            fi
         done
         local ig_rc=0
         python3 "${ig_args[@]}" >/dev/null 2>&1 || ig_rc=$?
@@ -455,9 +460,10 @@ compile_mojo() {
             inc_args+=("-I" "$rel_post")
         fi
     done
-    # Auto-wire installed pure-Mojo packages (`flint pkg add` / `flint-lock.toml` -> `.flint/packages`).
+    # Auto-wire installed pure-Mojo packages (`flint pkg add` / `flint-lock.toml` -> `.flint/packages`)
+    # plus per-kit `src/` module include paths for multi-file kits (#036).
     local added_pkg_dirs=""
-    local cand_pkg
+    local cand_pkg cand_kit_src
     for cand_pkg in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
         if [[ -d "$cand_pkg" ]]; then
             local rel_pkg="$cand_pkg"
@@ -466,6 +472,16 @@ compile_mojo() {
                 inc_args+=("-I" "$rel_pkg")
                 added_pkg_dirs="${added_pkg_dirs}:${rel_pkg}"
             fi
+            for cand_kit_src in "$cand_pkg"/*/src; do
+                if [[ -d "$cand_kit_src" ]]; then
+                    local rel_kit="$cand_kit_src"
+                    [[ "$rel_kit" == "${ROOT}/"* ]] && rel_kit="${rel_kit#${ROOT}/}"
+                    if [[ ":${added_pkg_dirs}:" != *":${rel_kit}:"* ]]; then
+                        inc_args+=("-I" "$rel_kit")
+                        added_pkg_dirs="${added_pkg_dirs}:${rel_kit}"
+                    fi
+                fi
+            done
         fi
     done
     local build_src="$src"
@@ -562,9 +578,14 @@ compile_mojo() {
         for wm_extra in "${pre_incs[@]}" "${post_incs[@]}"; do
             [[ -n "$wm_extra" && -d "$wm_extra" ]] && wm_args+=("-I" "$wm_extra")
         done
-        local wm_pkg
+        local wm_pkg wm_kit
         for wm_pkg in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
-            [[ -d "$wm_pkg" ]] && wm_args+=("-I" "$wm_pkg")
+            if [[ -d "$wm_pkg" ]]; then
+                wm_args+=("-I" "$wm_pkg")
+                for wm_kit in "$wm_pkg"/*/src; do
+                    [[ -d "$wm_kit" ]] && wm_args+=("-I" "$wm_kit")
+                done
+            fi
         done
         python3 "${wm_args[@]}" >/dev/null 2>&1 || true
     fi
@@ -2911,6 +2932,28 @@ cmd_package() {
         fi
     fi
 
+    # Fail-closed host-OS guard (#036): never wrap a host Linux ELF inside a `.exe` or `.app` bundle.
+    local host_os="${FLINT_PACKAGE_HOST_OS_OVERRIDE:-$(uname -s)}"
+    if [[ "$platform" == "windows" ]]; then
+        case "$host_os" in
+            MINGW*|MSYS*|CYGWIN*|Windows_NT*) ;;
+            *)
+                echo "[Flint Package] ERROR: Cannot package native Windows bundle (--profile ${profile:-windows}, platform=windows) on host OS '${host_os}'." >&2
+                echo "  Refusing to wrap a host ${host_os} binary inside .exe. Run on Windows (MINGW/MSYS2/Git Bash), use --profile windows-wsl2 for a WSL2 source kit, or run 'flint publish windows' with a prebuilt .exe." >&2
+                return 1
+                ;;
+        esac
+    elif [[ "$platform" == "macos" ]]; then
+        case "$host_os" in
+            Darwin*) ;;
+            *)
+                echo "[Flint Package] ERROR: Cannot package native macOS .app bundle (--profile ${profile:-macos}, platform=macos) on host OS '${host_os}'." >&2
+                echo "  Refusing to wrap a host ${host_os} binary inside .app. Run on macOS (Darwin), or run 'flint publish macos' with a prebuilt Mach-O binary." >&2
+                return 1
+                ;;
+        esac
+    fi
+
     if [[ "$target" == "android-apk" || "$target" == "ios-ipa" ]]; then
         local m_args=("${ROOT}/tools/flint_pkg.py" "$target" "--project" "$CALLER_PWD")
         if [[ -n "$out_dir" ]]; then
@@ -3318,6 +3361,13 @@ EOF
         cp "$ROOT/pixi.toml" "$ROOT/pixi.lock" "$kit/engine/"
         cp -a "$ROOT/licenses" "$kit/engine/"
         cp -a "$CALLER_PWD/src" "$kit/game/"
+        if [[ -d "$CALLER_PWD/.flint/packages" ]]; then
+            mkdir -p "$kit/game/.flint"
+            cp -a "$CALLER_PWD/.flint/packages" "$kit/game/.flint/"
+        fi
+        if [[ -f "$CALLER_PWD/flint-lock.toml" ]]; then
+            cp -f "$CALLER_PWD/flint-lock.toml" "$kit/game/flint-lock.toml"
+        fi
         local entry="${src#"$CALLER_PWD/"}"
         [[ "$entry" != "$src" && "$entry" != *".."* ]] || { echo "WSL source kit requires a project-local entry" >&2; return 1; }
         if [[ "$entry" != src/* ]]; then
@@ -3356,7 +3406,56 @@ EOF
             mv -T "$kit" "$out_dir/wsl-source"
         fi
         echo "[Flint Package] Bundled project and Flint source for first-run WSL builds."
-        cp "$ROOT/tools/run-wsl.sh" "$out_dir/run-wsl.sh"
+        cat > "$out_dir/run-wsl.sh" <<'WSL_RUN'
+#!/usr/bin/env bash
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+kit="$here/wsl-source"
+if [[ "$(uname -m)" == "$(cat "$kit/build-arch")" && "${FLINT_WSL_REBUILD:-0}" != 1 ]]; then
+    exec bash "$here/run.sh" "$@"
+fi
+# Pixi installs the locked runtime for the receiving machine's Linux architecture.
+pixi_bin="$(command -v pixi || true)"
+[[ -n "$pixi_bin" ]] || pixi_bin="$HOME/.pixi/bin/pixi"
+[[ -x "$pixi_bin" ]] || { echo "Install Pixi in the WSL distribution to build for $(uname -m)." >&2; exit 1; }
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/flint-wsl"
+mkdir -p "$cache"
+# Contents, not filenames or timestamps, identify a revision of this kit.
+key="$(cd "$kit" && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+build="$cache/$key"
+mkdir -p "$build"
+exec 9>"$build/build.lock"
+flock 9
+pkg_incs=()
+if [[ -d "$kit/game/.flint/packages" ]]; then
+    pkg_incs+=(-I "$kit/game/.flint/packages")
+    for kit_src in "$kit/game/.flint/packages"/*/src; do
+        [[ -d "$kit_src" ]] && pkg_incs+=(-I "$kit_src")
+    done
+fi
+if [[ ! -x "$build/player" ]]; then
+    cp "$kit/engine/pixi.toml" "$kit/engine/pixi.lock" "$build/"
+    "$pixi_bin" install --locked --manifest-path "$build/pixi.toml"
+    mapfile -t flags < "$kit/flags"
+    "$pixi_bin" run --manifest-path "$build/pixi.toml" mojo build "$kit/game/$(cat "$kit/entry")" \
+        -I "$kit/game/src" -I "$kit/engine/src" "${pkg_incs[@]}" "$(cat "$kit/optimization")" "${flags[@]}" -o "$build/player.next"
+    mv "$build/player.next" "$build/player"
+fi
+if [[ -f "$kit/gameplay-entry" ]]; then
+    if [[ ! -f "$build/gameplay.so" ]]; then
+        mapfile -t flags < "$kit/flags"
+        "$pixi_bin" run --manifest-path "$build/pixi.toml" mojo build "$kit/game/$(cat "$kit/gameplay-entry")" \
+            -I "$kit/game/src" -I "$kit/engine/src" "${pkg_incs[@]}" --emit shared-lib -O3 "${flags[@]}" -o "$build/gameplay.next.so"
+        mv "$build/gameplay.next.so" "$build/gameplay.so"
+    fi
+    export FLINT_GAMEPLAY_PLUGIN="$build/gameplay.so"
+fi
+flock -u 9
+cd "$here"
+export LD_LIBRARY_PATH="$build/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$build/player" "$@"
+WSL_RUN
+        chmod 0755 "$out_dir/run-wsl.sh"
         cp "$ROOT/tools/Play-WSL.cmd" "$out_dir/Play-WSL.cmd"
         cat > "$out_dir/Windows-README.txt" <<'WSL_README'
 Extract the entire folder, then open Play-WSL.cmd.
@@ -3498,6 +3597,9 @@ cmd_new() (
     [[ "$has_template" -eq 0 ]] && cli_args+=("--template" "studio-game")
     cli_args+=("$@")
     python3 "${cli_args[@]}" || return 1
+    if [[ -f "${dest}/flint-pkg.toml" ]]; then
+        python3 "${ROOT}/tools/flint_pkg.py" finalize-kit "$dest" >/dev/null || return 1
+    fi
     local abs_dest
     abs_dest="$(cd "$dest" && pwd)"
     echo "[Flint] Scaffolded new standalone Flint v5 project (with flint.toml) at: ${abs_dest}"

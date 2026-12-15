@@ -47,6 +47,8 @@ from flint.platform.input import (
     TOUCH_PHASE_CANCELLED,
     TOUCH_PHASE_ENDED,
     TOUCH_PHASE_MOVED,
+    VENDOR_ID_NINTENDO,
+    VENDOR_ID_SONY,
 )
 from flint.platform.os import (
     AndroidPlatformContract,
@@ -54,6 +56,8 @@ from flint.platform.os import (
     VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
     current_target_os,
     get_time,
+    os_join_thread,
+    os_spawn_thread,
     os_virtual_alloc,
     read_bytes,
     read_stream,
@@ -246,6 +250,14 @@ comptime _AB_LIFECYCLE_RING_BASE: Int = 32
 comptime _AB_LIFECYCLE_RING_CAP: Int = 64
 comptime _AB_IME_TEXT_RING_BASE: Int = 128
 comptime _AB_IME_TEXT_RING_CAP: Int = 256
+comptime _AB_MAIN_ENTRY_FN: Int = 390
+comptime _AB_MAIN_ENTRY_CTX: Int = 391
+comptime _AB_WORKER_THREAD_ID: Int = 392
+comptime _AB_WORKER_RUNNING: Int = 393
+comptime _AB_WORKER_CANCEL_REQ: Int = 394
+comptime _AB_WORKER_SPAWN_COUNT: Int = 395
+comptime _AB_WORKER_EXEC_COUNT: Int = 396
+comptime _AB_WORKER_JOIN_COUNT: Int = 397
 
 
 def _init_android_bridge_page() -> Int:
@@ -301,11 +313,92 @@ def _ab_push_ime_byte(b: UInt8):
 
 def android_bridge_reset():
     """Resets process-global `ANativeActivity` bridge state (primarily for unit tests)."""
+    _ = _android_join_worker_thread(request_cancel=True)
     var base = _android_bridge_addr()
     if base == 0:
         return
     for i in range(512):
         _ab_store(i, Int64(0))
+
+
+def register_android_main_entry(fn_ptr: Int, user_ctx: Int = 0):
+    """Registers the Pure-Mojo Android main loop entry (`def(Int) thin abi("C") -> None`)
+    spawned on a dedicated native worker thread by `ANativeActivity_onCreate` (#032)."""
+    _ab_store(_AB_MAIN_ENTRY_FN, Int64(fn_ptr))
+    _ab_store(_AB_MAIN_ENTRY_CTX, Int64(user_ctx))
+
+
+def android_main_entry_ptr() -> Int:
+    """Returns the currently registered Android worker main entry address (or 0)."""
+    return Int(_ab_load(_AB_MAIN_ENTRY_FN))
+
+
+def android_worker_cancel_requested() -> Bool:
+    """Returns True once `ANativeActivityCallbacks.onDestroy` has signaled worker shutdown."""
+    return _ab_load(_AB_WORKER_CANCEL_REQ) != Int64(0)
+
+
+def android_worker_is_running() -> Bool:
+    """Returns True while the `ANativeActivity_onCreate` worker thread is executing."""
+    return _ab_load(_AB_WORKER_RUNNING) != Int64(0)
+
+
+def android_worker_stats() -> Tuple[Int, Int, Int]:
+    """Returns `(spawn_count, exec_count, join_count)` for the Android worker trampoline (#032)."""
+    return (
+        Int(_ab_load(_AB_WORKER_SPAWN_COUNT)),
+        Int(_ab_load(_AB_WORKER_EXEC_COUNT)),
+        Int(_ab_load(_AB_WORKER_JOIN_COUNT)),
+    )
+
+
+def _resolve_android_main_entry() -> Int:
+    """Resolves registered `register_android_main_entry` or exported `flint_android_main` symbol (#032)."""
+    var reg = Int(_ab_load(_AB_MAIN_ENTRY_FN))
+    if reg != 0:
+        return reg
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        comptime _RawPtr = Pointer[NoneType, MutUntrackedOrigin]
+        comptime _OptHandle = Optional[_RawPtr]
+        var self_h = external_call["dlopen", _OptHandle](_OptHandle(None), Int32(2))
+        if self_h:
+            var h_addr = Int(self_h.value())
+            var sym = dl_sym(h_addr, "flint_android_main")
+            _ = dl_close(h_addr)
+            return sym
+    return 0
+
+
+def _android_worker_thread_trampoline(arg: Int) abi("C") -> Int:
+    """POSIX `pthread_create` worker-thread trampoline invoking the Android game entry (#032)."""
+    _ab_store(_AB_WORKER_RUNNING, Int64(1))
+    var entry_fn = Int(_ab_load(_AB_MAIN_ENTRY_FN))
+    if entry_fn != 0:
+        _ab_store(_AB_WORKER_EXEC_COUNT, _ab_load(_AB_WORKER_EXEC_COUNT) + Int64(1))
+        comptime AndroidMainFn = def(Int) thin abi("C") -> None
+        Pointer(to=entry_fn).unsafe_bitcast[AndroidMainFn]()[unsafe_offset=0](arg)
+    _ab_store(_AB_WORKER_RUNNING, Int64(0))
+    return 0
+
+
+def _android_join_worker_thread(request_cancel: Bool = True) -> Bool:
+    """Signals cancellation (optional) and cleanly joins the `ANativeActivity` worker thread (#032)."""
+    if request_cancel:
+        _ab_store(_AB_WORKER_CANCEL_REQ, Int64(1))
+    var tid = UInt64(_ab_load(_AB_WORKER_THREAD_ID))
+    if tid == UInt64(0):
+        return False
+    _ab_store(_AB_WORKER_THREAD_ID, Int64(0))
+    var joined = os_join_thread(tid)
+    _ab_store(_AB_WORKER_RUNNING, Int64(0))
+    if joined:
+        _ab_store(_AB_WORKER_JOIN_COUNT, _ab_load(_AB_WORKER_JOIN_COUNT) + Int64(1))
+    return joined
+
+
+def android_join_worker_thread(request_cancel: Bool = True) -> Bool:
+    """Public helper to cancel and join the active `ANativeActivity_onCreate` worker thread."""
+    return _android_join_worker_thread(request_cancel)
 
 
 def _read_c_string_from_addr(addr: Int, max_len: Int = 1024) -> String:
@@ -344,6 +437,7 @@ def _android_cb_on_stop(activity: UInt64) abi("C"):
 def _android_cb_on_destroy(activity: UInt64) abi("C"):
     _ = activity
     _ab_push_lifecycle(LIFECYCLE_TERMINATE)
+    _ = _android_join_worker_thread(request_cancel=True)
 
 
 def _android_cb_on_focus_changed(activity: UInt64, has_focus: Int32) abi("C"):
@@ -445,6 +539,23 @@ def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, save
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_INPUT_DESTROYED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_input_queue_destroyed)
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_content_rect_changed)
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_low_memory)
+
+    # Launch the registered game main entry (or exported `flint_android_main`) on a dedicated
+    # POSIX `pthread_create` worker thread so `ANativeActivity_onCreate` returns promptly to the
+    # Android UI Looper while the game loop runs cleanly until `onDestroy` joins it (#032).
+    var entry_fn = _resolve_android_main_entry()
+    if entry_fn != 0:
+        _ = _android_join_worker_thread(request_cancel=True)
+        _ab_store(_AB_MAIN_ENTRY_FN, Int64(entry_fn))
+        _ab_store(_AB_WORKER_CANCEL_REQ, Int64(0))
+        var ctx_arg = Int(_ab_load(_AB_MAIN_ENTRY_CTX))
+        if ctx_arg == 0:
+            ctx_arg = Int(activity_ptr)
+        var tramp_addr = Int(_fn_addr_1(_android_worker_thread_trampoline))
+        var tid = os_spawn_thread(tramp_addr, ctx_arg)
+        if tid != UInt64(0):
+            _ab_store(_AB_WORKER_THREAD_ID, Int64(tid))
+            _ab_store(_AB_WORKER_SPAWN_COUNT, _ab_load(_AB_WORKER_SPAWN_COUNT) + Int64(1))
 
 
 @export("flint_android_on_window_insets_ime")
@@ -1059,9 +1170,17 @@ struct AndroidWindow(WindowBackend):
     var jni_clipboard_get_count: Int
     var jni_clipboard_set_count: Int
     var jni_vibrator_dispatch_count: Int
+    var rumble_dispatch_count: Int
     var last_rumble_low: Float32
     var last_rumble_high: Float32
     var last_rumble_duration_ms: Int
+    var gamepad_device_ids: Array[Int, MAX_PADS]
+    var gamepad_connected: Array[Bool, MAX_PADS]
+    var gamepad_vendor_ids: Array[UInt16, MAX_PADS]
+    var gamepad_product_names: List[String]
+    var slot_rumble_low: Array[Float32, MAX_PADS]
+    var slot_rumble_high: Array[Float32, MAX_PADS]
+    var slot_rumble_duration_ms: Array[Int, MAX_PADS]
 
     def __init__(out self):
         self.lib_android = 0
@@ -1153,9 +1272,19 @@ struct AndroidWindow(WindowBackend):
         self.jni_clipboard_get_count = 0
         self.jni_clipboard_set_count = 0
         self.jni_vibrator_dispatch_count = 0
+        self.rumble_dispatch_count = 0
         self.last_rumble_low = Float32(0.0)
         self.last_rumble_high = Float32(0.0)
         self.last_rumble_duration_ms = 0
+        self.gamepad_device_ids = Array[Int, MAX_PADS](fill=-1)
+        self.gamepad_connected = Array[Bool, MAX_PADS](fill=False)
+        self.gamepad_vendor_ids = Array[UInt16, MAX_PADS](fill=UInt16(0))
+        self.gamepad_product_names = List[String](capacity=MAX_PADS)
+        for _ in range(MAX_PADS):
+            self.gamepad_product_names.append(String())
+        self.slot_rumble_low = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.slot_rumble_high = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.slot_rumble_duration_ms = Array[Int, MAX_PADS](fill=0)
 
     def __moveinit__(out self, deinit existing: Self):
         self.lib_android = existing.lib_android
@@ -1247,9 +1376,17 @@ struct AndroidWindow(WindowBackend):
         self.jni_clipboard_get_count = existing.jni_clipboard_get_count
         self.jni_clipboard_set_count = existing.jni_clipboard_set_count
         self.jni_vibrator_dispatch_count = existing.jni_vibrator_dispatch_count
+        self.rumble_dispatch_count = existing.rumble_dispatch_count
         self.last_rumble_low = existing.last_rumble_low
         self.last_rumble_high = existing.last_rumble_high
         self.last_rumble_duration_ms = existing.last_rumble_duration_ms
+        self.gamepad_device_ids = existing.gamepad_device_ids
+        self.gamepad_connected = existing.gamepad_connected
+        self.gamepad_vendor_ids = existing.gamepad_vendor_ids
+        self.gamepad_product_names = existing.gamepad_product_names^
+        self.slot_rumble_low = existing.slot_rumble_low
+        self.slot_rumble_high = existing.slot_rumble_high
+        self.slot_rumble_duration_ms = existing.slot_rumble_duration_ms
         existing.lib_android = 0
         existing.sensor_queue_ptr = 0
         existing.input_queue_ptr = 0
@@ -1734,7 +1871,13 @@ struct AndroidWindow(WindowBackend):
                 else Int32(0)
             )
             var is_joystick_motion = (ev_source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK
+            var ev_dev_id = (
+                Int(Pointer(to=self.fn_ie_get_device_id).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                if self.fn_ie_get_device_id != 0
+                else -1
+            )
             if ev_type == AINPUT_EVENT_TYPE_MOTION and is_joystick_motion and self.fn_me_get_axis_value != 0:
+                var pad_slot = self.resolve_gamepad_slot_for_device(ev_dev_id)
                 comptime MotionAxisFn = def(UInt64, Int32, Int) thin abi("C") -> Float32
                 var axes_to_poll = Array[Int32, 8](fill=Int32(0))
                 axes_to_poll[0] = AMOTION_EVENT_AXIS_X
@@ -1750,7 +1893,7 @@ struct AndroidWindow(WindowBackend):
                     var ax_val = Pointer(to=self.fn_me_get_axis_value).unsafe_bitcast[MotionAxisFn]()[unsafe_offset=0](
                         ev_ptr, ax_code, 0
                     )
-                    self.pending_gamepad_events.append(AndroidGamepadEvent(0, True, ax_code, ax_val, False))
+                    self.pending_gamepad_events.append(AndroidGamepadEvent(pad_slot, True, ax_code, ax_val, False))
                 handled = Int32(1)
             elif ev_type == AINPUT_EVENT_TYPE_MOTION and self.fn_me_get_action != 0 and self.fn_me_get_ptr_count != 0:
                 var raw_act = Pointer(to=self.fn_me_get_action).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr)
@@ -1790,8 +1933,9 @@ struct AndroidWindow(WindowBackend):
                     or (ev_source & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD
                 )
                 if android_keycode_to_pad_control(kcode, include_dpad=from_gamepad) >= 0:
+                    var pad_slot = self.resolve_gamepad_slot_for_device(ev_dev_id)
                     self.pending_gamepad_events.append(
-                        AndroidGamepadEvent(0, False, Int32(kcode), Float32(0.0), kact == AKEY_EVENT_ACTION_DOWN)
+                        AndroidGamepadEvent(pad_slot, False, Int32(kcode), Float32(0.0), kact == AKEY_EVENT_ACTION_DOWN)
                     )
                     handled = Int32(1)
                 var flint_k = android_keycode_to_flint_key(kcode)
@@ -1899,11 +2043,20 @@ struct AndroidWindow(WindowBackend):
 
         for i in range(len(self.pending_gamepad_events)):
             var ge = self.pending_gamepad_events[i]
+            if ge.slot >= 0 and ge.slot < MAX_PADS:
+                self.gamepad_connected[ge.slot] = True
             if ge.is_axis:
                 _ = apply_android_gamepad_axis(input, ge.slot, ge.code, ge.value)
             else:
                 _ = apply_android_gamepad_button(input, ge.slot, Int(ge.code), ge.down, include_dpad=True)
         self.pending_gamepad_events.clear()
+
+        for slot in range(min(MAX_PADS, len(input.pads))):
+            if self.gamepad_connected[slot]:
+                input.pads[slot].connected = True
+                if self.gamepad_vendor_ids[slot] != UInt16(0):
+                    input.pads[slot].vendor_id = self.gamepad_vendor_ids[slot]
+                    input.pads[slot].sony_layout = (self.gamepad_vendor_ids[slot] == VENDOR_ID_SONY)
 
         if len(self.pending_text_bytes) > 0:
             var txt = String(unsafe_from_utf8=self.pending_text_bytes)
@@ -2391,6 +2544,113 @@ struct AndroidWindow(WindowBackend):
         if count > 0:
             self.pending_delete_backwards += count
 
+    def set_gamepad_slot_metadata(
+        mut self,
+        slot: Int,
+        vendor_id: UInt16,
+        product_name: String,
+        device_id: Int = -1,
+        connected: Bool = True,
+    ):
+        """Records multi-slot Android gamepad metadata (`vendor_id`, `product_name`, `device_id`, #035)."""
+        if slot < 0 or slot >= MAX_PADS:
+            return
+        while len(self.gamepad_product_names) < MAX_PADS:
+            self.gamepad_product_names.append(String())
+        self.gamepad_connected[slot] = connected
+        if not connected:
+            self.gamepad_vendor_ids[slot] = UInt16(0)
+            self.gamepad_product_names[slot] = String()
+            self.gamepad_device_ids[slot] = -1
+            return
+        var eff_vid = vendor_id
+        if eff_vid == UInt16(0):
+            var low = product_name.lower()
+            if "dualsense" in low or "dualshock" in low or "playstation" in low or "sony" in low:
+                eff_vid = VENDOR_ID_SONY
+            elif "nintendo" in low or "switch" in low or "joy-con" in low or "joycon" in low:
+                eff_vid = VENDOR_ID_NINTENDO
+            elif "xbox" in low or "microsoft" in low:
+                eff_vid = UInt16(0x045E)
+        self.gamepad_vendor_ids[slot] = eff_vid
+        self.gamepad_product_names[slot] = product_name
+        if device_id >= 0:
+            self.gamepad_device_ids[slot] = device_id
+
+    def _query_input_device_metadata_jni(mut self, device_id: Int, slot: Int):
+        """Queries `InputDevice.getDevice(deviceId).getVendorId()` and `.getName()` via JNI (#035)."""
+        if self.contract.java_vm_ptr == 0 or device_id < 0 or slot < 0 or slot >= MAX_PADS:
+            return
+        var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+        var env = att[0]
+        var did_attach = att[1]
+        self.jni_last_attached = did_attach
+        if env != 0:
+            var env_vtbl = _jni_vtbl_ptr(env)
+            if env_vtbl != 0:
+                var dev_cls = _jni_find_class(env, env_vtbl, "android/view/InputDevice")
+                var mid_get = _jni_get_static_method_id(
+                    env, env_vtbl, dev_cls, "getDevice", "(I)Landroid/view/InputDevice;"
+                )
+                var dev_args = List[Int64](length=1, fill=Int64(device_id))
+                var dev_obj = _jni_call_static_obj_a(
+                    env, env_vtbl, dev_cls, mid_get, Int(dev_args.unsafe_ptr())
+                )
+                _ = len(dev_args)
+                if dev_obj != 0:
+                    var vid = UInt16(0)
+                    var pname = String()
+                    var mid_vid = _jni_get_method_id(env, env_vtbl, dev_cls, "getVendorId", "()I")
+                    if mid_vid != 0:
+                        vid = UInt16(Int(_jni_call_int_a(env, env_vtbl, dev_obj, mid_vid, 0)) & 0xFFFF)
+                    var mid_name = _jni_get_method_id(env, env_vtbl, dev_cls, "getName", "()Ljava/lang/String;")
+                    if mid_name != 0:
+                        var jname = _jni_call_obj_a(env, env_vtbl, dev_obj, mid_name, 0)
+                        if jname != 0:
+                            var got = _jni_read_jstring_utf8(env, env_vtbl, jname, 256)
+                            if got[0]:
+                                pname = got[1]
+                            _jni_del_local(env, env_vtbl, jname)
+                    self.set_gamepad_slot_metadata(slot, vid, pname, device_id=device_id, connected=True)
+                    _jni_del_local(env, env_vtbl, dev_obj)
+                _jni_clear_exception(env, env_vtbl)
+                _jni_del_local(env, env_vtbl, dev_cls)
+            _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+
+    def resolve_gamepad_slot_for_device(mut self, device_id: Int) -> Int:
+        """Maps an Android `AInputEvent_getDeviceId` to a stable slot `0..MAX_PADS-1` (#035)."""
+        if device_id < 0:
+            self.gamepad_connected[0] = True
+            return 0
+        for s in range(MAX_PADS):
+            if self.gamepad_device_ids[s] == device_id:
+                self.gamepad_connected[s] = True
+                return s
+        for s in range(MAX_PADS):
+            if self.gamepad_device_ids[s] < 0 and not self.gamepad_connected[s]:
+                self.gamepad_device_ids[s] = device_id
+                self.gamepad_connected[s] = True
+                self._query_input_device_metadata_jni(device_id, s)
+                return s
+        return device_id % MAX_PADS
+
+    def gamepad_vendor_id(self, slot: Int = 0) -> UInt16:
+        if slot < 0 or slot >= MAX_PADS:
+            return UInt16(0)
+        return self.gamepad_vendor_ids[slot]
+
+    def gamepad_product_name(self, slot: Int = 0) -> String:
+        if slot < 0 or slot >= len(self.gamepad_product_names):
+            return String()
+        return self.gamepad_product_names[slot]
+
+    def connected_gamepad_count(self) -> Int:
+        var cnt = 0
+        for s in range(MAX_PADS):
+            if self.gamepad_connected[s]:
+                cnt += 1
+        return cnt
+
     def inject_gamepad_axis(mut self, android_axis: Int32, value: Float32, slot: Int = 0):
         """Queues an Android `AMotionEvent` gamepad axis sample for delivery on next `poll_events` (#035)."""
         self.pending_gamepad_events.append(AndroidGamepadEvent(slot, True, android_axis, value, False))
@@ -2399,16 +2659,22 @@ struct AndroidWindow(WindowBackend):
         """Queues an Android `AKeyEvent` gamepad button transition for delivery on next `poll_events` (#035)."""
         self.pending_gamepad_events.append(AndroidGamepadEvent(slot, False, Int32(keycode), Float32(0.0), down))
 
-    def set_gamepad_rumble(mut self, low: Float32, high: Float32, duration_ms: Int = 150) -> Bool:
+    def set_gamepad_rumble(mut self, low: Float32, high: Float32, duration_ms: Int = 150, slot: Int = 0) -> Bool:
         """Triggers Android haptic feedback via JNI `Context.getSystemService("vibrator")` ->
         `VibrationEffect.createOneShot(duration_ms, amplitude)` (API 26+) with `Vibrator.vibrate(long)`
         fallback and `Vibrator.cancel()` when intensity/duration is 0 (#035)."""
+        if slot < 0 or slot >= MAX_PADS:
+            return False
         var c_low = max(Float32(0.0), min(Float32(1.0), low)) if isfinite(low) else Float32(0.0)
         var c_high = max(Float32(0.0), min(Float32(1.0), high)) if isfinite(high) else Float32(0.0)
         var c_dur = max(0, min(5000, duration_ms))
         self.last_rumble_low = c_low
         self.last_rumble_high = c_high
         self.last_rumble_duration_ms = c_dur
+        self.slot_rumble_low[slot] = c_low
+        self.slot_rumble_high[slot] = c_high
+        self.slot_rumble_duration_ms[slot] = c_dur
+        self.rumble_dispatch_count += 1
         var strength = max(c_low, c_high)
         if self.contract.java_vm_ptr == 0 or self.activity_clazz_ptr == 0:
             return False

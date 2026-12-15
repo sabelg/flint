@@ -738,11 +738,73 @@ def _sanitize_mojo_ident(name: str) -> str:
     return cleaned
 
 
+_VALID_MOJO_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def collect_kit_include_paths(project_dir: Path) -> List[Path]:
+    """Returns `.flint/packages` plus per-kit module include directories
+    (`.flint/packages/<kit>/src`, or `.flint/packages/<kit>` when root `.mojo` files exist)
+    in deterministic sorted order so multi-file kits resolve cleanly without flattening (#036)."""
+    proj = project_dir.resolve()
+    pkgs_dir = proj / ".flint" / "packages"
+    out: List[Path] = []
+    seen: set = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp.is_dir() and rp not in seen:
+            seen.add(rp)
+            out.append(rp)
+
+    if not pkgs_dir.is_dir():
+        return out
+    _add(pkgs_dir)
+    for child in sorted(pkgs_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "__pycache__":
+            continue
+        src_dir = child / "src"
+        if src_dir.is_dir():
+            _add(src_dir)
+        elif any(f.is_file() and f.name != "__init__.mojo" for f in child.glob("*.mojo")):
+            _add(child)
+    return out
+
+
+def _resolve_kit_module_spec(pkgs_dir: Path, pdir: Path, entry_file: Path) -> Tuple[Optional[Path], str]:
+    """Computes `(include_root, dotted_module_import)` for a kit entry `.mojo` file without flattening (#036)."""
+    ep = entry_file.resolve()
+    src_dir = (pdir / "src").resolve()
+    pdir_r = pdir.resolve()
+    pkgs_r = pkgs_dir.resolve()
+
+    inc_root: Optional[Path] = None
+    rel_parts: List[str] = []
+    try:
+        rel = ep.relative_to(src_dir)
+        inc_root = src_dir
+        rel_parts = list(rel.parent.parts) if rel.name == "__init__.mojo" else list(rel.with_suffix("").parts)
+    except ValueError:
+        try:
+            rel = ep.relative_to(pdir_r)
+            if rel.name == "__init__.mojo" and len(rel.parts) == 1:
+                inc_root = pkgs_r
+                rel_parts = [pdir_r.name]
+            else:
+                inc_root = pdir_r
+                rel_parts = list(rel.parent.parts) if rel.name == "__init__.mojo" else list(rel.with_suffix("").parts)
+        except ValueError:
+            return (None, "")
+
+    if not rel_parts or not all(_VALID_MOJO_IDENT_RE.match(seg) for seg in rel_parts):
+        return (None, "")
+    return (inc_root, ".".join(rel_parts))
+
+
 def _discover_compiled_kit_plugins(
     project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
     """Inspects installed kits under `.flint/packages/` and discovers real `EnginePlugin` structs
-    for compile-time generated `flint_kits_registry.mojo` imports (#036)."""
+    with per-kit `-I .flint/packages/<kit>/src` module imports (preserving multi-file kits, #036)."""
     pkgs_dir = project_dir / ".flint" / "packages"
     discovered: List[Dict[str, Any]] = []
     seen_plugins: set = set()
@@ -775,6 +837,8 @@ def _discover_compiled_kit_plugins(
             entry_file = pdir / "__init__.mojo"
         elif (pdir / "src").is_dir():
             cands = sorted((pdir / "src").glob("*.mojo"))
+            if not cands:
+                cands = sorted((pdir / "src").rglob("plugin.mojo"))
             if cands:
                 entry_file = cands[0]
 
@@ -786,24 +850,24 @@ def _discover_compiled_kit_plugins(
         if not exported:
             exported = list(found_structs) if found_structs else [pname]
 
-        mod_alias = ""
+        mod_import = ""
+        inc_root: Optional[Path] = None
         if entry_file is not None and found_structs:
-            mod_alias = f"_flint_kit_{_sanitize_mojo_ident(pname)}"
-            alias_file = pkgs_dir / f"{mod_alias}.mojo"
-            alias_file.write_text(entry_file.read_text(encoding="utf-8"), encoding="utf-8")
+            inc_root, mod_import = _resolve_kit_module_spec(pkgs_dir, pdir, entry_file)
 
         for pl in exported:
             short_sym = pl.rsplit(".", 1)[-1]
             if pl in seen_plugins:
                 continue
             seen_plugins.add(pl)
-            is_compiled = bool(mod_alias and short_sym in found_structs)
+            is_compiled = bool(mod_import and short_sym in found_structs)
             discovered.append(
                 {
                     "kit": pname,
                     "plugin_name": pl,
                     "struct_name": short_sym if is_compiled else "",
-                    "module_alias": mod_alias if is_compiled else "",
+                    "module_import": mod_import if is_compiled else "",
+                    "include_dir": str(inc_root) if (is_compiled and inc_root is not None) else "",
                     "compiled": is_compiled,
                 }
             )
@@ -811,17 +875,15 @@ def _discover_compiled_kit_plugins(
 
 
 def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]) -> Path:
-    """Generates compile-time `.flint/packages/flint_kits_registry.mojo` that imports each kit's
-    `EnginePlugin` struct directly and installs them onto `EngineApp` via `register_kit_plugin` (#036)."""
+    """Generates compile-time `.flint/packages/flint_kits_registry.mojo` using per-kit
+    `-I .flint/packages/<kit>/src` module imports (zero single-file flattening, #036)."""
     pkgs_dir = project_dir / ".flint" / "packages"
     reg_path = pkgs_dir / "flint_kits_registry.mojo"
     pkgs_dir.mkdir(parents=True, exist_ok=True)
-    # Remove stale kit alias modules from previously removed packages.
+    # Remove any legacy single-file flattened `_flint_kit_*.mojo` artifacts.
     names = sorted(str(p["name"]) for p in locked_pkgs)
-    active_aliases = {f"_flint_kit_{_sanitize_mojo_ident(n)}.mojo" for n in names}
     for old_alias in pkgs_dir.glob("_flint_kit_*.mojo"):
-        if old_alias.name not in active_aliases:
-            old_alias.unlink(missing_ok=True)
+        old_alias.unlink(missing_ok=True)
 
     discovered = _discover_compiled_kit_plugins(project_dir, locked_pkgs)
     plugins = [d["plugin_name"] for d in discovered]
@@ -838,10 +900,10 @@ def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict
         lines.append("from flint.app.game_runtime import InstalledKitPluginsResource")
     seen_imports: set = set()
     for d in compiled_entries:
-        imp_key = (d["module_alias"], d["struct_name"])
+        imp_key = (d["module_import"], d["struct_name"])
         if imp_key not in seen_imports:
             seen_imports.add(imp_key)
-            lines.append(f"from {d['module_alias']} import {d['struct_name']}")
+            lines.append(f"from {d['module_import']} import {d['struct_name']}")
 
     lines.extend(
         [
@@ -923,6 +985,89 @@ def register_installed_kit_plugins(project_dir: Path) -> Dict[str, Any]:
         "plugins": plugins,
         "plugin_count": len(plugins),
         "registry_mojo": str(reg_mojo),
+        "include_paths": [str(p) for p in collect_kit_include_paths(proj)],
+    }
+
+
+def ensure_plugin_kit_scaffold(project_dir: Path) -> Dict[str, Any]:
+    """Ensures a scaffolded `plugin-kit` project emits `entry`, `[exports]`, defaultable
+    `EnginePlugin.__init__`, and `kit_verify_self()` cleanly in `flint-pkg.toml` and `plugin.mojo` (#036)."""
+    proj = project_dir.resolve()
+    manifest_path = proj / MANIFEST_NAME
+    if not manifest_path.is_file():
+        return {"ok": False, "updated": False, "error": f"Missing {MANIFEST_NAME} in {proj}"}
+
+    meta = parse_flint_pkg_toml(manifest_path)
+    pkg_sec = meta.setdefault("package", {})
+    exp_sec = meta.setdefault("exports", {})
+
+    entry_rel = str(pkg_sec.get("entry", "")).strip()
+    plugin_file: Optional[Path] = (proj / entry_rel) if entry_rel and (proj / entry_rel).is_file() else None
+    if plugin_file is None and (proj / "src").is_dir():
+        cands = sorted((proj / "src").rglob("plugin.mojo"))
+        if cands:
+            plugin_file = cands[0]
+            entry_rel = plugin_file.relative_to(proj).as_posix()
+
+    updated = False
+    plugin_structs: List[str] = []
+    if plugin_file is not None and plugin_file.is_file():
+        txt = plugin_file.read_text(encoding="utf-8")
+        plugin_re = re.compile(
+            r"^\s*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\bEnginePlugin\b[^)]*\)\s*:", re.MULTILINE
+        )
+        plugin_structs = plugin_re.findall(txt)
+        new_txt = txt
+        # Replace `@fieldwise_init` single-field `KitPlugin` with defaultable `__init__(out self, enabled: Bool = True)`
+        # so both `KitPlugin(True)` and zero-arg `KitPlugin()` in `flint_kits_registry.mojo` compile cleanly.
+        if (
+            "@fieldwise_init\nstruct KitPlugin(Copyable, Movable, EnginePlugin):\n    var enabled: Bool\n" in new_txt
+            and "def __init__(" not in new_txt
+        ):
+            new_txt = new_txt.replace(
+                "@fieldwise_init\nstruct KitPlugin(Copyable, Movable, EnginePlugin):\n    var enabled: Bool\n",
+                "struct KitPlugin(Copyable, Movable, EnginePlugin):\n"
+                "    var enabled: Bool\n\n"
+                "    def __init__(out self, enabled: Bool = True):\n"
+                "        self.enabled = enabled\n",
+                1,
+            )
+        if "def kit_verify_self(" not in new_txt:
+            primary = plugin_structs[0] if plugin_structs else "KitPlugin"
+            if primary == "KitPlugin":
+                verify_fn = (
+                    "\n\ndef kit_verify_self() -> Bool:\n"
+                    "    var p = KitPlugin(True)\n"
+                    "    return p.enabled and p.name().byte_length() > 0\n"
+                )
+            else:
+                verify_fn = (
+                    "\n\ndef kit_verify_self() -> Bool:\n"
+                    f"    _ = {primary}()\n"
+                    "    return True\n"
+                )
+            new_txt = new_txt.rstrip() + verify_fn
+        if new_txt != txt:
+            plugin_file.write_text(new_txt, encoding="utf-8")
+            updated = True
+
+    if entry_rel and pkg_sec.get("entry") != entry_rel:
+        pkg_sec["entry"] = entry_rel
+        updated = True
+    existing_plugins = exp_sec.get("plugins", [])
+    if not existing_plugins and plugin_structs:
+        exp_sec["plugins"] = list(plugin_structs)
+        updated = True
+    if updated:
+        write_flint_pkg_toml(manifest_path, meta)
+
+    return {
+        "ok": True,
+        "updated": updated,
+        "entry": str(pkg_sec.get("entry", "")),
+        "exports_plugins": list(exp_sec.get("plugins", [])),
+        "manifest": str(manifest_path),
+        "plugin_file": str(plugin_file) if plugin_file is not None else "",
     }
 
 
@@ -1280,17 +1425,100 @@ def pkg_verify(
     compile_werror: bool = True,
     root: Path = ROOT,
 ) -> Dict[str, Any]:
-    """Verifies SHA-256 lockfile digests, `zero_c_deps` compliance, and `--Werror` Mojo compilation."""
+    """Verifies SHA-256 lockfile digests, `zero_c_deps` compliance, and `--Werror` Mojo compilation
+    (using per-kit `-I .flint/packages/<kit>/src` module imports, #036). Also supports verifying a
+    standalone `plugin-kit` directory directly when `flint-pkg.toml` has `[package].entry`."""
     proj = project_dir.resolve()
     lock_path = proj / LOCKFILE_NAME
-    if not lock_path.is_file():
-        return {"ok": False, "error": f"Missing {LOCKFILE_NAME} in {proj}", "results": []}
-
-    lock = parse_lockfile(lock_path)
+    manifest_path = proj / MANIFEST_NAME
     mojo_bin: Optional[str] = None
     mojo_env: Dict[str, str] = os.environ.copy()
     if compile_werror:
         mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
+
+    # Standalone plugin-kit verification when no `flint-lock.toml` is present yet.
+    if not lock_path.is_file():
+        if manifest_path.is_file():
+            meta = parse_flint_pkg_toml(manifest_path)
+            pkg_sec = meta.get("package", {})
+            entry_rel = str(pkg_sec.get("entry", "")).strip()
+            if entry_rel:
+                pname = str(pkg_sec.get("name") or proj.name)
+                errors: List[str] = []
+                audit = check_zero_c_deps(proj)
+                zero_c_ok = bool(audit["ok"])
+                if not zero_c_ok:
+                    errors.extend(audit["violations"])
+                compile_ok = True
+                entry_file = proj / entry_rel
+                if not entry_file.is_file():
+                    compile_ok = False
+                    errors.append(f"Kit entry file not found: {entry_file}")
+                elif compile_werror:
+                    if mojo_bin is None:
+                        compile_ok = False
+                        errors.append("Mojo 1.2 compiler not found for --Werror verification")
+                    else:
+                        inc_root, mod_import = _resolve_kit_module_spec(proj.parent, proj, entry_file)
+                        if inc_root is None or not mod_import:
+                            inc_root = entry_file.parent
+                            mod_import = entry_file.stem
+                        with tempfile.TemporaryDirectory(prefix="flint-pkg-verify-") as tmp:
+                            harness = Path(tmp) / "verify_kit.mojo"
+                            out_bin = Path(tmp) / "verify_kit"
+                            harness.write_text(
+                                f"from {mod_import} import kit_verify_self\n"
+                                "def main() raises:\n"
+                                "    if not kit_verify_self():\n"
+                                '        raise Error("kit_verify_self failed")\n',
+                                encoding="utf-8",
+                            )
+                            cmd = [
+                                mojo_bin,
+                                "build",
+                                str(harness),
+                                "-o",
+                                str(out_bin),
+                                "-I",
+                                str(root / "src"),
+                                "-I",
+                                str(inc_root),
+                            ]
+                            for kit_inc in collect_kit_include_paths(proj):
+                                if kit_inc != inc_root.resolve():
+                                    cmd.extend(["-I", str(kit_inc)])
+                            cmd.extend(["-O1", "--fp-mode", "contract=off", "--Werror"])
+                            res = subprocess.run(cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                            if res.returncode != 0:
+                                compile_ok = False
+                                errors.append(f"--Werror compile failed: {(res.stderr or res.stdout).strip()[:400]}")
+                            else:
+                                run_r = subprocess.run([str(out_bin)], env=mojo_env, capture_output=True, text=True, check=False)
+                                if run_r.returncode != 0:
+                                    compile_ok = False
+                                    errors.append(f"kit_verify_self runtime failed: {(run_r.stderr or run_r.stdout).strip()[:200]}")
+                pkg_ok = zero_c_ok and compile_ok and len(errors) == 0
+                return {
+                    "ok": pkg_ok,
+                    "action": "verify",
+                    "verified_count": 1,
+                    "results": [
+                        {
+                            "name": pname,
+                            "version": str(pkg_sec.get("version", "")),
+                            "ok": pkg_ok,
+                            "sha256_ok": True,
+                            "zero_c_deps_ok": zero_c_ok,
+                            "werror_compile_ok": compile_ok,
+                            "errors": errors,
+                        }
+                    ],
+                }
+        return {"ok": False, "error": f"Missing {LOCKFILE_NAME} in {proj}", "results": []}
+
+    lock = parse_lockfile(lock_path)
+    pkgs_dir = proj / ".flint" / "packages"
+    kit_inc_paths = collect_kit_include_paths(proj)
 
     results: List[Dict[str, Any]] = []
     all_ok = True
@@ -1299,7 +1527,7 @@ def pkg_verify(
         pname = str(entry.get("name", ""))
         if name and pname != name:
             continue
-        pdir = proj / ".flint" / "packages" / pname
+        pdir = pkgs_dir / pname
         errors: List[str] = []
         sha_ok = False
         zero_c_ok = False
@@ -1326,12 +1554,15 @@ def pkg_verify(
                     compile_ok = False
                     errors.append("Mojo 1.2 compiler not found for --Werror verification")
                 else:
+                    inc_root, mod_import = _resolve_kit_module_spec(pkgs_dir, pdir, entry_file)
+                    if inc_root is None or not mod_import:
+                        inc_root = entry_file.parent
+                        mod_import = entry_file.stem
                     with tempfile.TemporaryDirectory(prefix="flint-pkg-verify-") as tmp:
                         harness = Path(tmp) / "verify_kit.mojo"
                         out_bin = Path(tmp) / "verify_kit"
-                        mod_stem = entry_file.stem
                         harness.write_text(
-                            f"from {mod_stem} import kit_verify_self\n"
+                            f"from {mod_import} import kit_verify_self\n"
                             "def main() raises:\n"
                             "    if not kit_verify_self():\n"
                             '        raise Error("kit_verify_self failed")\n',
@@ -1346,12 +1577,17 @@ def pkg_verify(
                             "-I",
                             str(root / "src"),
                             "-I",
-                            str(entry_file.parent),
+                            str(inc_root),
+                        ]
+                        for kit_inc in kit_inc_paths:
+                            if kit_inc != inc_root.resolve():
+                                cmd.extend(["-I", str(kit_inc)])
+                        cmd.extend([
                             "-O1",
                             "--fp-mode",
                             "contract=off",
                             "--Werror",
-                        ]
+                        ])
                         res = subprocess.run(cmd, env=mojo_env, capture_output=True, text=True, check=False)
                         if res.returncode != 0:
                             compile_ok = False
@@ -2172,6 +2408,7 @@ def package_android_apk(
     triple = "aarch64-unknown-linux-android" if abi == "arm64-v8a" else "x86_64-unknown-linux-android"
     so_path = staging_dir / "lib" / abi / f"lib{lib_name}.so"
     entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    kit_incs = collect_kit_include_paths(proj)
     cross_cmd = [
         "mojo",
         "build",
@@ -2184,13 +2421,17 @@ def package_android_apk(
         str(root / "src"),
         "-I",
         str(proj / "src"),
+    ]
+    for kit_inc in kit_incs:
+        cross_cmd.extend(["-I", str(kit_inc)])
+    cross_cmd.extend([
         "-O3",
         "--fp-mode",
         "contract=off",
         "--Werror",
         "-o",
         str(so_path),
-    ]
+    ])
 
     compiled_native = False
     compile_error = ""
@@ -2551,6 +2792,7 @@ def package_ios_ipa(
     triple = "arm64-apple-ios"
     bin_path = app_bundle_dir / exec_name
     entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    kit_incs = collect_kit_include_paths(proj)
     cross_cmd = [
         "mojo",
         "build",
@@ -2561,13 +2803,17 @@ def package_ios_ipa(
         str(root / "src"),
         "-I",
         str(proj / "src"),
+    ]
+    for kit_inc in kit_incs:
+        cross_cmd.extend(["-I", str(kit_inc)])
+    cross_cmd.extend([
         "-O3",
         "--fp-mode",
         "contract=off",
         "--Werror",
         "-o",
         str(bin_path),
-    ]
+    ])
 
     compiled_native = False
     compile_error = ""
@@ -2834,8 +3080,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ipa.add_argument("--dry-run", action="store_true", help="Stage & validate Info.plist/.flpk/.ipa without Xcode SDK.")
     p_ipa.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    p_fin = sub.add_parser("finalize-kit", help="Ensure plugin-kit flint-pkg.toml has entry/[exports] and plugin.mojo has kit_verify_self().")
+    p_fin.add_argument("project", type=Path, nargs="?", default=Path("."), help="Target plugin-kit directory.")
+    p_fin.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     args = p.parse_args(argv)
     try:
+        if args.command == "finalize-kit":
+            rep = ensure_plugin_kit_scaffold(args.project)
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                print(f"[flint pkg] finalize-kit ok={rep['ok']} entry={rep.get('entry', '')}")
+            return 0 if rep["ok"] else 1
+
         if args.command == "search":
             hits = search_packages(args.query, registry_path=args.registry)
             if args.json:

@@ -39,7 +39,7 @@ from flint.core.math import Vec3
 from flint.net.bitpack import BitReader
 from flint.net.channel import NetChannel
 from flint.net.socket_udp import DatagramView, NetEndpoint
-from flint.platform.os import list_directory, read_bytes
+from flint.platform.os import env_flag, list_directory, read_bytes
 from flint.procedural.dxf import parse_dxf
 from flint.studio.mp4_muxer import extract_mp4_sample, inspect_mp4_bytes
 
@@ -663,6 +663,7 @@ def main() raises:
     var iters = 128
     var seed = UInt64(0xF11A7006)
     var target = String("all")
+    var require_corpus = env_flag("FLINT_FUZZ_REQUIRE_CORPUS")
 
     var idx = 1
     while idx < len(args):
@@ -676,8 +677,11 @@ def main() raises:
         elif a == "--target" and idx + 1 < len(args):
             target = String(args[idx + 1])
             idx += 2
+        elif a == "--require-corpus":
+            require_corpus = True
+            idx += 1
         elif a == "-h" or a == "--help":
-            print("Usage: fuzz_tool [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd]")
+            print("Usage: fuzz_tool [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd] [--require-corpus]")
             return
         else:
             raise Error("Unknown fuzz_tool option: " + a)
@@ -701,11 +705,14 @@ def main() raises:
     var results = run_fuzz(target, iters, seed)
     var total_iters = 0
     var total_corpus = 0
+    var empty_targets = List[String]()
     var combined_digest = UInt64(0xCBF29CE484222325)
     for i in range(len(results)):
         ref st = results[i]
         total_iters += st.iterations
         total_corpus += st.corpus_seeds
+        if st.corpus_seeds == 0:
+            empty_targets.append(st.target)
         combined_digest = (combined_digest ^ st.digest) * UInt64(0x100000001B3)
         print(
             "[Flint Fuzz] target="
@@ -721,6 +728,13 @@ def main() raises:
             + " digest="
             + String(st.digest)
         )
+    if require_corpus and len(empty_targets) > 0:
+        var missing = String()
+        for j in range(len(empty_targets)):
+            if j > 0:
+                missing += ","
+            missing += empty_targets[j]
+        raise Error("Fuzz corpus missing committed seeds (corpus_seeds==0) for target(s): " + missing)
     print(
         "[Flint Fuzz] PASS total_iters="
         + String(total_iters)

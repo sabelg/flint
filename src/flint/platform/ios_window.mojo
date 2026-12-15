@@ -108,6 +108,11 @@ comptime _IB_AUDIO_INTERRUPTED: Int = 298
 comptime _IB_AUDIO_INTERRUPT_COUNT: Int = 299
 comptime _IB_KEY_RING_BASE: Int = 300
 comptime _IB_KEY_RING_CAP: Int = 128
+comptime _IB_MAIN_ENTRY_FN: Int = 440
+comptime _IB_MAIN_ENTRY_CTX: Int = 441
+comptime _IB_DID_FINISH_LAUNCHING: Int = 442
+comptime _IB_MAIN_ENTRY_INVOKED: Int = 443
+comptime _IB_APP_MAIN_CALLED: Int = 444
 
 # AVAudioSessionInterruptionType constants (`AVFAudio/AVAudioSessionTypes.h`).
 comptime AV_AUDIO_INTERRUPTION_ENDED: Int = 0
@@ -252,8 +257,35 @@ def ios_bridge_reset():
     var base = _ios_bridge_addr()
     if base == 0:
         return
-    for i in range(440):
+    for i in range(512):
         _ib_store(i, Int64(0))
+
+
+def register_ios_main_entry(fn_ptr: Int, user_ctx: Int = 0):
+    """Registers the Pure-Mojo iOS app-entry callback invoked from `FlintIosAppDelegate`'s
+    `application:didFinishLaunchingWithOptions:` and `run_ios_application_main` (#032)."""
+    _ib_store(_IB_MAIN_ENTRY_FN, Int64(fn_ptr))
+    _ib_store(_IB_MAIN_ENTRY_CTX, Int64(user_ctx))
+
+
+def ios_main_entry_ptr() -> Int:
+    """Returns the currently registered iOS app-entry function address (or 0)."""
+    return Int(_ib_load(_IB_MAIN_ENTRY_FN))
+
+
+def ios_did_finish_launching() -> Bool:
+    """Returns True after `FlintIosAppDelegate application:didFinishLaunchingWithOptions:` fires."""
+    return _ib_load(_IB_DID_FINISH_LAUNCHING) != Int64(0)
+
+
+def ios_main_entry_invoked_count() -> Int:
+    """Returns the number of times the registered iOS main entry callback was invoked."""
+    return Int(_ib_load(_IB_MAIN_ENTRY_INVOKED))
+
+
+def ios_application_main_call_count() -> Int:
+    """Returns the number of times `run_ios_application_main` was entered."""
+    return Int(_ib_load(_IB_APP_MAIN_CALLED))
 
 
 def _ib_push_key_byte(b: UInt8):
@@ -371,6 +403,27 @@ def _ios_imp_metal_view_layer_class(self_cls: UInt64, cmd: Int) abi("C") -> UInt
     _ = self_cls
     _ = cmd
     return UInt64(_ib_load(_IB_METAL_LAYER_CLS))
+
+
+def _ios_imp_app_did_finish_launching(
+    self_obj: UInt64, cmd: Int, app: UInt64, launch_options: UInt64
+) abi("C") -> UInt8:
+    """`-[FlintIosAppDelegate application:didFinishLaunchingWithOptions:]`: invokes the registered
+    Pure-Mojo iOS main entry callback and returns `YES` (#032)."""
+    _ = self_obj
+    _ = cmd
+    _ = launch_options
+    _ib_store(_IB_DID_FINISH_LAUNCHING, Int64(1))
+    _ib_push_lifecycle(LIFECYCLE_RESUME)
+    var entry_fn = Int(_ib_load(_IB_MAIN_ENTRY_FN))
+    if entry_fn != 0:
+        _ib_store(_IB_MAIN_ENTRY_INVOKED, _ib_load(_IB_MAIN_ENTRY_INVOKED) + Int64(1))
+        var ctx = Int(_ib_load(_IB_MAIN_ENTRY_CTX))
+        if ctx == 0:
+            ctx = Int(app)
+        comptime IosMainFn = def(Int) thin abi("C") -> None
+        Pointer(to=entry_fn).unsafe_bitcast[IosMainFn]()[unsafe_offset=0](ctx)
+    return UInt8(1)
 
 
 def _ios_imp_app_will_resign_active(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"):
@@ -1112,6 +1165,12 @@ struct IosWindow(WindowBackend):
                     ns_obj, Int(del_name.as_c_string_span().ptr()), 0
                 )
                 if cls != 0:
+                    _ = self._add_objc_method(
+                        cls,
+                        "application:didFinishLaunchingWithOptions:",
+                        _ios_fn_addr(_ios_imp_app_did_finish_launching),
+                        "B@:@@",
+                    )
                     _ = self._add_objc_method(cls, "applicationWillResignActive:", _ios_fn_addr(_ios_imp_app_will_resign_active), "v@:@")
                     _ = self._add_objc_method(cls, "applicationDidBecomeActive:", _ios_fn_addr(_ios_imp_app_did_become_active), "v@:@")
                     _ = self._add_objc_method(cls, "applicationDidEnterBackground:", _ios_fn_addr(_ios_imp_app_did_enter_background), "v@:@")
@@ -1407,6 +1466,14 @@ struct IosWindow(WindowBackend):
     ) -> Bool:
         """Dispatches dual-motor rumble to an iOS `GCController` via `CoreHaptics` (#035)."""
         return self.game_controllers.set_rumble(low, high, duration_ms, slot)
+
+    def gamepad_vendor_id(self, slot: Int = 0) -> UInt16:
+        """Returns the USB vendor ID for the controller in `slot` (#035)."""
+        return self.game_controllers.slot_vendor_id(slot)
+
+    def gamepad_product_name(self, slot: Int = 0) -> String:
+        """Returns the product/vendor name for the controller in `slot` (#035)."""
+        return self.game_controllers.slot_product_name(slot)
 
     def set_preferred_fps(mut self, fps: Int):
         """Updates `CADisplayLink.preferredFramesPerSecond` and `preferredFrameRateRange`."""
@@ -1990,3 +2057,42 @@ struct IosWindow(WindowBackend):
             self.objc_lib = 0
         self.gpu_swapchain = 0
         self.initialized = False
+
+
+def run_ios_application_main(
+    argc: Int32 = Int32(0),
+    argv_ptr: Int = 0,
+    main_entry_fn: Int = 0,
+    user_ctx: Int = 0,
+    delegate_class_name: String = "FlintIosAppDelegate",
+) -> Int32:
+    """Pure-Mojo iOS `UIApplicationMain` / `FlintIosAppDelegate` ObjC runtime bootstrap (#032).
+
+    Registers `main_entry_fn` (when non-zero) via `register_ios_main_entry`, dynamically registers
+    the `FlintIosAppDelegate` & `FlintIosMetalView` Objective-C classes, and enters UIKit's
+    `UIApplicationMain(argc, argv, nil, @"FlintIosAppDelegate")` when `UIKit.framework` is
+    available. On non-iOS host harnesses without UIKit, executes the `didFinishLaunching`
+    trampoline deterministically when an entry callback is registered (or returns `-1` if none).
+    """
+    if main_entry_fn != 0:
+        register_ios_main_entry(main_entry_fn, user_ctx)
+    _ib_store(_IB_APP_MAIN_CALLED, _ib_load(_IB_APP_MAIN_CALLED) + Int64(1))
+
+    var bootstrap_win = IosWindow()
+    if bootstrap_win._load_ios_frameworks():
+        _ = bootstrap_win.register_objc_responders()
+        var fn_ui_app_main = dl_sym(bootstrap_win.uikit_lib, "UIApplicationMain")
+        if fn_ui_app_main != 0:
+            var ns_del_name = bootstrap_win._nsstring(delegate_class_name)
+            comptime UiAppMainFn = def(Int32, Int, UInt64, UInt64) thin abi("C") -> Int32
+            var rc = Pointer(to=fn_ui_app_main).unsafe_bitcast[UiAppMainFn]()[unsafe_offset=0](
+                argc, argv_ptr, UInt64(0), ns_del_name
+            )
+            bootstrap_win.shutdown()
+            return rc
+    bootstrap_win.shutdown()
+
+    if ios_main_entry_ptr() != 0:
+        _ = _ios_imp_app_did_finish_launching(UInt64(0), 0, UInt64(0), UInt64(0))
+        return Int32(0)
+    return Int32(-1)

@@ -68,7 +68,7 @@ from flint.net.plugin import NetPlugin, register_net_codecs
 from flint.physics.plugin import PhysicsPlugin, register_physics_codecs
 from flint.platform.android_window import AndroidWindow
 from flint.platform.audio import set_audio_session_active
-from flint.platform.input import ImuState, InputState, TouchPoint
+from flint.platform.input import ImuState, InputState, MAX_PADS, TouchPoint
 from flint.platform.ios_window import IosWindow
 from flint.platform.os import (
     TARGET_OS_ANDROID,
@@ -481,6 +481,9 @@ struct GamePresentStateResource(Resource, Movable):
     var active_save_dir: String
     var android_windows: List[AndroidWindow]
     var ios_windows: List[IosWindow]
+    var last_dispatched_rumble_low: Array[Float32, MAX_PADS]
+    var last_dispatched_rumble_high: Array[Float32, MAX_PADS]
+    var haptic_rumble_dispatches: Int
 
     def __init__(out self, vsync: Bool = True):
         self.attached = False
@@ -537,6 +540,9 @@ struct GamePresentStateResource(Resource, Movable):
         self.active_save_dir = sandboxed_save_directory(current_target_os(), "flint.game")
         self.android_windows = List[AndroidWindow]()
         self.ios_windows = List[IosWindow]()
+        self.last_dispatched_rumble_low = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.last_dispatched_rumble_high = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.haptic_rumble_dispatches = 0
 
     def attach_android_window(mut self, var win: AndroidWindow):
         """Registers an `AndroidWindow` for mobile presentation, touch/IMU, safe-area & lifecycle pumping."""
@@ -1642,6 +1648,57 @@ def _sys_emit_dev_overlays_ui(
     _ = emit_dev_overlays_ui_primitives(res_ptr[unsafe_offset=0])
 
 
+def flush_runtime_gamepad_haptics(mut resources: Resources, duration_ms: Int = 50) -> Int:
+    """Drives `CocoaWindow.set_gamepad_rumble`, `IosWindow.set_gamepad_rumble`, and
+    `AndroidWindow.set_gamepad_rumble` directly from `InputStateResource` haptic rumble requests (#035).
+
+    Reads per-slot `(rumble_strong, rumble_weak)` produced by `InputState.tick_haptics(...)` or
+    `InputState.set_pad_rumble(...)` and dispatches updates (including zero-stop transitions) to
+    every attached macOS/iOS/Android window backend.
+    """
+    var inp_opt = resources.get_ptr[InputStateResource]()
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if not inp_opt or not st_opt:
+        return 0
+    ref inp = inp_opt.value()[unsafe_offset=0].input
+    ref st = st_opt.value()[unsafe_offset=0]
+    var win_opt = resources.get_ptr_mut[WindowStateResource]()
+    var has_macos = Bool(win_opt) and len(win_opt.value()[unsafe_offset=0].macos_windows) > 0
+    var has_ios = len(st.ios_windows) > 0
+    var has_android = len(st.android_windows) > 0
+    if not has_macos and not has_ios and not has_android:
+        return 0
+
+    var dispatched = 0
+    var n_slots = min(MAX_PADS, len(inp.pads))
+    for slot in range(n_slots):
+        var low = inp.pads[slot].rumble_strong
+        var high = inp.pads[slot].rumble_weak
+        var active = low > Float32(1e-4) or high > Float32(1e-4)
+        var prev_low = st.last_dispatched_rumble_low[slot]
+        var prev_high = st.last_dispatched_rumble_high[slot]
+        var prev_active = prev_low > Float32(1e-4) or prev_high > Float32(1e-4)
+        var changed = (
+            abs(low - prev_low) > Float32(1e-3) or abs(high - prev_high) > Float32(1e-3)
+        )
+        if not active and not (prev_active and changed):
+            continue
+        var eff_dur = max(16, duration_ms) if active else 0
+        if has_macos:
+            _ = win_opt.value()[unsafe_offset=0].macos_windows[0].set_gamepad_rumble(
+                low, high, eff_dur, slot=slot
+            )
+        if has_ios:
+            _ = st.ios_windows[0].set_gamepad_rumble(low, high, eff_dur, slot=slot)
+        if has_android:
+            _ = st.android_windows[0].set_gamepad_rumble(low, high, eff_dur, slot=slot)
+        st.last_dispatched_rumble_low[slot] = low if active else Float32(0.0)
+        st.last_dispatched_rumble_high[slot] = high if active else Float32(0.0)
+        st.haptic_rumble_dispatches += 1
+        dispatched += 1
+    return dispatched
+
+
 def _sys_game_present(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1651,6 +1708,7 @@ def _sys_game_present(
 ):
     ref resources = res_ptr[unsafe_offset=0]
     _run_cvar_runtime_sync(resources)
+    _ = flush_runtime_gamepad_haptics(resources)
     var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     var win_opt = resources.get_ptr_mut[WindowStateResource]()
@@ -1900,6 +1958,10 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             app.insert_resource[HudAccessibilityResource](HudAccessibilityResource())
         if not app.resources.has[SpeechQueueResource]():
             app.insert_resource[SpeechQueueResource](SpeechQueueResource())
+        if not app.resources.has[FlintDevOverlays]():
+            app.insert_resource[FlintDevOverlays](FlintDevOverlays())
+        if not app.resources.has[TweakPanel]():
+            app.insert_resource[TweakPanel](TweakPanel())
         var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
         var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
         if cv_opt and st_opt:
@@ -1991,11 +2053,13 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
                 sync_ui_context_insets(st, ui_res.ui, app.resources.get_ptr_mut[WindowStateResource]())
             var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
+            var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
             if ov_opt:
                 ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
-                var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
                 if tw_opt:
                     ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
+            if tw_opt:
+                _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
         # Wire GPU pass profiling onto EngineApp's live ProfileTimeline (#024).
         _ = attach_renderer_profile_timeline(app)
         if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:

@@ -1301,7 +1301,8 @@ class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCa
             reg_path = proj / ".flint" / "packages" / "flint_kits_registry.mojo"
             self.assertTrue(reg_path.is_file())
             reg_src = reg_path.read_text(encoding="utf-8")
-            self.assertIn("from _flint_kit_kit_mcp_director import McpDirectorKit", reg_src)
+            self.assertIn("from kit_mcp_director import McpDirectorKit", reg_src)
+            self.assertEqual(list((proj / ".flint" / "packages").glob("_flint_kit_*.mojo")), [])
             self.assertIn("def register_installed_kit_plugins(mut app: EngineApp) -> Int:", reg_src)
             self.assertIn("register_kit_plugin(", reg_src)
             self.assertIn("McpDirectorKit()", reg_src)
@@ -1336,6 +1337,9 @@ class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCa
                     '    print("COMPTIME_KITS_OK")\n',
                     encoding="utf-8",
                 )
+                kit_inc_flags = []
+                for inc_p in flint_pkg.collect_kit_include_paths(proj):
+                    kit_inc_flags.extend(["-I", str(inc_p)])
                 bres = subprocess.run(
                     [
                         mojo_bin,
@@ -1343,8 +1347,7 @@ class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCa
                         str(harness),
                         "-I",
                         str(ROOT / "src"),
-                        "-I",
-                        str(proj / ".flint" / "packages"),
+                        *kit_inc_flags,
                         "-O1",
                         "--fp-mode",
                         "contract=off",
@@ -1998,6 +2001,192 @@ if target.endswith(".app"):
         self.assertIn("apksigner verify", ci_yml)
         self.assertIn("zipalign -c -v 4", ci_yml)
         self.assertIn("detect_android_sdk", ci_yml)
+
+
+class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCase):
+    def test_v20b_fail_closed_host_os_package_guard_wsl2_kits_plugin_kit_and_multifile_kits(self):
+        """v20-B (#036, #107): Verifies fail-closed cmd_package host-OS guard for --profile windows/macos,
+        WSL2 kit staging (.flint/packages + flint-lock.toml + run-wsl.sh -I), plugin-kit entry/[exports]/
+        kit_verify_self() finalization, multi-file kit imports without _flint_kit_* flattening, mobile
+        APK/IPA -I .flint/packages/<kit>/src paths, upfront ci.sh pkg-cache, and all 9 fuzz corpus seeds."""
+        import flint_pkg
+
+        mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+
+        with tempfile.TemporaryDirectory(prefix="flint-v20b-pkg-") as td:
+            base = Path(td)
+
+            # 1. Fail-closed cmd_package() host-OS guard: --profile windows and --profile macos MUST fail on Linux
+            guard_proj = base / "guard_game"
+            (guard_proj / "src").mkdir(parents=True)
+            (guard_proj / "src" / "main.mojo").write_text("def main():\n    pass\n", encoding="utf-8")
+            (guard_proj / "flint.toml").write_text(
+                '[project]\nname = "GuardGame"\nversion = "1.0.0"\nentry = "src/main.mojo"\n\n'
+                '[build_profiles.windows]\nplatform = "windows"\noptimization = "O1"\n\n'
+                '[build_profiles.macos]\nplatform = "macos"\noptimization = "O1"\n\n'
+                '[build_profiles.wsl2]\nplatform = "windows-wsl2"\noptimization = "O1"\n',
+                encoding="utf-8",
+            )
+            linux_env = {**os.environ, "FLINT_PACKAGE_HOST_OS_OVERRIDE": "Linux"}
+            for prof, expected_tok in (("windows", ".exe"), ("macos", ".app")):
+                res = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "package", "--profile", prof],
+                    cwd=str(guard_proj),
+                    env=linux_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0, f"--profile {prof} MUST fail closed on Linux")
+                self.assertIn("Refusing to wrap", res.stderr)
+                self.assertIn(expected_tok, res.stderr)
+                self.assertFalse((guard_proj / "build" / "packages" / prof).exists())
+
+            # 2. plugin-kit scaffolding via tools/flint.sh new emits entry, [exports], defaultable __init__, and kit_verify_self()
+            kit_proj = base / "my-awesome-kit"
+            kres = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "new", str(kit_proj), "--template", "plugin-kit"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(kres.returncode, 0, f"flint.sh new --template plugin-kit failed:\n{kres.stdout}\n{kres.stderr}")
+            pkg_meta = flint_pkg.parse_flint_pkg_toml(kit_proj / "flint-pkg.toml")
+            self.assertEqual(pkg_meta["package"].get("entry"), "src/my_awesome_kit/plugin.mojo")
+            self.assertIn("KitPlugin", pkg_meta["exports"].get("plugins", []))
+            plugin_src = (kit_proj / "src" / "my_awesome_kit" / "plugin.mojo").read_text(encoding="utf-8")
+            self.assertIn("def kit_verify_self() -> Bool:", plugin_src)
+            self.assertIn("def __init__(out self, enabled: Bool = True):", plugin_src)
+            if mojo_bin:
+                ver_standalone = flint_pkg.pkg_verify(kit_proj, compile_werror=True, root=ROOT)
+                self.assertTrue(ver_standalone["ok"], f"Standalone plugin-kit pkg_verify failed: {ver_standalone}")
+
+            # 3. Multi-file kit with sibling helper module imports cleanly without `_flint_kit_*` flattening
+            multi_src = base / "multi-mod-kit"
+            (multi_src / "src" / "multi_mod_kit").mkdir(parents=True)
+            (multi_src / "flint-pkg.toml").write_text(
+                '[package]\n'
+                'name = "multi-mod-kit"\n'
+                'version = "1.0.0"\n'
+                'license = "Apache-2.0"\n'
+                'flint_version = ">=5.0.0"\n'
+                'zero_c_deps = true\n'
+                'targets = ["native", "studio"]\n'
+                'entry = "src/multi_mod_kit/plugin.mojo"\n\n'
+                '[exports]\n'
+                'plugins = ["MultiModKitPlugin"]\n\n'
+                '[dependencies]\n',
+                encoding="utf-8",
+            )
+            (multi_src / "src" / "multi_mod_kit" / "__init__.mojo").write_text('"""multi_mod_kit"""\n', encoding="utf-8")
+            (multi_src / "src" / "multi_mod_kit" / "helper.mojo").write_text(
+                "def magic_kit_value() -> Int:\n    return 2026\n",
+                encoding="utf-8",
+            )
+            (multi_src / "src" / "multi_mod_kit" / "plugin.mojo").write_text(
+                "from flint.app.engine_app import EngineApp, EnginePlugin\n"
+                "from multi_mod_kit.helper import magic_kit_value\n\n"
+                "struct MultiModKitPlugin(EnginePlugin, Copyable, Movable):\n"
+                "    var val: Int\n\n"
+                "    def __init__(out self):\n"
+                "        self.val = magic_kit_value()\n\n"
+                "    def build(self, mut app: EngineApp):\n"
+                "        _ = app\n"
+                "        _ = self.val\n\n"
+                "def kit_verify_self() -> Bool:\n"
+                "    var p = MultiModKitPlugin()\n"
+                "    return p.val == 2026\n",
+                encoding="utf-8",
+            )
+
+            game_proj = base / "multi_kit_game"
+            (game_proj / "src").mkdir(parents=True)
+            (game_proj / "flint.toml").write_text(
+                '[project]\nname = "MultiKitGame"\nversion = "1.0.0"\nentry = "src/main.mojo"\n\n'
+                '[build_profiles.wsl2]\nplatform = "windows-wsl2"\noptimization = "O1"\n',
+                encoding="utf-8",
+            )
+            (game_proj / "src" / "main.mojo").write_text(
+                "from flint.app.engine_app import AppConfig, EngineApp\n"
+                "from flint_kits_registry import COMPILED_FLINT_KIT_PLUGIN_COUNT, register_installed_kit_plugins\n\n"
+                "def main():\n"
+                '    var app = EngineApp(AppConfig(title="mk", headless=True, worker_threads=0))\n'
+                "    _ = register_installed_kit_plugins(app)\n"
+                "    _ = COMPILED_FLINT_KIT_PLUGIN_COUNT\n"
+                "    app.shutdown()\n",
+                encoding="utf-8",
+            )
+            add_res = flint_pkg.pkg_add(game_proj, f"path:{multi_src}")
+            self.assertTrue(add_res["ok"])
+            reg_src = (game_proj / ".flint" / "packages" / "flint_kits_registry.mojo").read_text(encoding="utf-8")
+            self.assertIn("from multi_mod_kit.plugin import MultiModKitPlugin", reg_src)
+            self.assertEqual(list((game_proj / ".flint" / "packages").glob("_flint_kit_*.mojo")), [])
+
+            inc_paths = [str(p) for p in flint_pkg.collect_kit_include_paths(game_proj)]
+            self.assertIn(str((game_proj / ".flint" / "packages").resolve()), inc_paths)
+            self.assertIn(str((game_proj / ".flint" / "packages" / "multi-mod-kit" / "src").resolve()), inc_paths)
+
+            # 4. Mobile APK & IPA cross_compile_cmd include -I .flint/packages and per-kit -I .flint/packages/<kit>/src
+            apk_rep = flint_pkg.package_android_apk(game_proj, base / "out_apk", dry_run=True)
+            self.assertTrue(apk_rep["ok"])
+            apk_plan = json.loads(Path(apk_rep["build_plan"]).read_text(encoding="utf-8"))
+            apk_cmd = apk_plan["cross_compile_cmd"]
+            self.assertIn(str((game_proj / ".flint" / "packages").resolve()), apk_cmd)
+            self.assertIn(str((game_proj / ".flint" / "packages" / "multi-mod-kit" / "src").resolve()), apk_cmd)
+
+            ipa_rep = flint_pkg.package_ios_ipa(game_proj, base / "out_ipa", dry_run=True)
+            self.assertTrue(ipa_rep["ok"])
+            ipa_plan = json.loads(Path(ipa_rep["build_plan"]).read_text(encoding="utf-8"))
+            ipa_cmd = ipa_plan["cross_compile_cmd"]
+            self.assertIn(str((game_proj / ".flint" / "packages").resolve()), ipa_cmd)
+            self.assertIn(str((game_proj / ".flint" / "packages" / "multi-mod-kit" / "src").resolve()), ipa_cmd)
+
+            if mojo_bin:
+                # Verify multi-file kit compiles & runs via pkg_verify(--Werror)
+                ver_multi = flint_pkg.pkg_verify(game_proj, compile_werror=True, root=ROOT)
+                self.assertTrue(ver_multi["ok"], f"Multi-file kit pkg_verify failed: {ver_multi}")
+
+                # Verify windows-wsl2 staging copies .flint/packages + flint-lock.toml & generates run-wsl.sh with -I .flint/packages
+                wsl_out = base / "out_wsl2"
+                wres = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "package", "--profile", "wsl2", "--out", str(wsl_out)],
+                    cwd=str(game_proj),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(wres.returncode, 0, f"windows-wsl2 package failed:\n{wres.stdout}\n{wres.stderr}")
+                self.assertTrue((wsl_out / "wsl-source" / "game" / ".flint" / "packages" / "flint_kits_registry.mojo").is_file())
+                self.assertTrue((wsl_out / "wsl-source" / "game" / "flint-lock.toml").is_file())
+                run_wsl = (wsl_out / "run-wsl.sh").read_text(encoding="utf-8")
+                self.assertIn("$kit/game/.flint/packages", run_wsl)
+                self.assertIn('pkg_incs+=(-I "$kit_src")', run_wsl)
+
+        # 5. (#107) All 9 fuzz corpus targets have committed seeds in tests/fuzz_corpus/ and ci.sh runs pkg-cache upfront
+        corpus_dir = ROOT / "tests" / "fuzz_corpus"
+        for seed_name in (
+            "flpk_minimal.flpk",
+            "b3dm_minimal.b3dm",
+            "webp_minimal.webp",
+            "mp4_minimal.mp4",
+            "dxf_minimal.dxf",
+            "net_minimal.pkt",
+            "exr_minimal.exr",
+            "glb_minimal.glb",
+            "usd_minimal.usda",
+        ):
+            sp = corpus_dir / seed_name
+            self.assertTrue(sp.is_file() and sp.stat().st_size > 0, f"Missing fuzz corpus seed: {sp}")
+
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertLess(
+            ci_sh_src.index("pkg-cache --strict"),
+            ci_sh_src.index('if [[ "$pr_fast" -eq 1 ]]'),
+            "tools/ci.sh must run pkg-cache --strict && pkg-cache --verify --strict upfront before --pr-fast branch",
+        )
+        self.assertIn("FLINT_FUZZ_REQUIRE_CORPUS=1", ci_sh_src)
 
 
 if __name__ == "__main__":
