@@ -18,11 +18,11 @@ from flint.ml.gen3d_gpu import (
     gen3d_sparse_subm_conv3d_dev,
 )
 from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
-from flint.ml.gpu import FP, TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.gpu import FP, TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU, dtype_byte_size
 from flint.ml.hi3d_flow import Hi3DVelocityModel
 from flint.ml.hi3d_sparse import SparseGrid, SparseParents
 from flint.ml.safetensors import SafeTensorWeights
-from flint.ml.tensor import DT_F32, Tensor
+from flint.ml.tensor import DT_BF16, DT_F16, DT_F32, Tensor
 
 comptime _W: Int = 2112
 comptime _D: Int = 96
@@ -116,6 +116,7 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     var child_addr: Int
     var xyz_addr: Int
     var layer_keys: Dict[String, Int]
+    var layer_dtypes: Dict[String, Int]
     var context_dev: DeviceActHandle
     var zero_dev: DeviceActHandle
     var positive_kv: List[DeviceActHandle]
@@ -143,6 +144,7 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         self.fine_table = _table(fine)
         self.coarse_table = _table(coarse.grid)
         self.layer_keys = Dict[String, Int]()
+        self.layer_dtypes = Dict[String, Int]()
 
         var parent = List[Int32](capacity=self.rows)
         var counts = List[Int](length=self.coarse_rows + 1, fill=0)
@@ -206,10 +208,59 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     def _linear_rt_dev(
         mut self, x: DeviceActHandle, key: String, c_out: Int
     ) raises -> DeviceActHandle:
-        """Cached-weight device-resident linear on `self.rt` (avoids per-step CPU weight re-reads, #084)."""
+        """Cached-weight device-resident linear routed through `Gen3dGpuRuntime.linear_typed_dev`
+        for native FP16/BF16/FP32 Tensor-Core execution with zero per-step CPU weight re-reads (#083, #084)."""
         var k = self._rt_key(key)
-        if self.rt.has_weight_key(k):
-            return self.rt.linear_dev(x, 0, c_out, x.cols, 0, True, k, True)
+        if x.on_device and self.rt.gpu and x.rows > 0 and x.cols > 0 and c_out > 0:
+            var wkey = k * 4 + 1
+            var bkey = k * 4 + 2
+            var w_dt: Int
+            var wb_slot: Int
+            var cached_dt = self.layer_dtypes.get(key)
+            if cached_dt:
+                w_dt = cached_dt.value()
+                wb_slot = self.rt.gpu.value().weight_typed_slot(wkey, w_dt, 0, c_out, x.cols)
+            else:
+                var wt_c = self.w.tensor_compact(key + ".weight", [c_out, x.cols], borrowed=True)
+                if wt_c.dtype == DT_F16 or wt_c.dtype == DT_BF16 or wt_c.dtype == DT_F32:
+                    w_dt = wt_c.dtype
+                    wb_slot = self.rt.gpu.value().weight_typed_slot(wkey, w_dt, wt_c.raw_ptr(), c_out, x.cols)
+                else:
+                    var wt_f32 = self.w.tensor(key + ".weight", [c_out, x.cols])
+                    w_dt = DT_F32
+                    wb_slot = self.rt.gpu.value().weight_typed_slot(wkey, DT_F32, wt_f32.fptr(), c_out, x.cols)
+                    _ = wt_f32.fptr()
+                var bt = self.w.tensor(key + ".bias", [c_out])
+                _ = self.rt.gpu.value().weight(bkey, bt.fptr(), 1, c_out, False)
+                _ = bt.fptr()
+                self.layer_dtypes[key] = w_dt
+            var act_dt = x.dtype
+            var out = DeviceActHandle()
+            out.rows = x.rows
+            out.cols = c_out
+            out.dtype = act_dt
+            out.on_device = True
+            if act_dt == w_dt:
+                var s_out = self.rt.gpu.value().alloc_bytes(x.rows * c_out * dtype_byte_size(w_dt))
+                self.rt.linear_typed_dev[True](
+                    w_dt, x.slot, wb_slot, s_out, x.rows, x.cols, c_out, TC_ACT_NONE, 0, True, bkey
+                )
+                out.slot = s_out
+                return out^
+            var w_bpe = dtype_byte_size(w_dt)
+            var a_bpe = dtype_byte_size(act_dt)
+            var sa_cast = self.rt.gpu.value().alloc_bytes(x.rows * x.cols * w_bpe)
+            self.rt.gpu.value().cast_bytes_dev(act_dt, w_dt, x.slot, sa_cast, x.rows * x.cols)
+            var sc_typed = self.rt.gpu.value().alloc_bytes(x.rows * c_out * w_bpe)
+            self.rt.linear_typed_dev[True](
+                w_dt, sa_cast, wb_slot, sc_typed, x.rows, x.cols, c_out, TC_ACT_NONE, 0, True, bkey
+            )
+            var s_out = self.rt.gpu.value().alloc_bytes(x.rows * c_out * a_bpe)
+            self.rt.gpu.value().cast_bytes_dev(w_dt, act_dt, sc_typed, s_out, x.rows * c_out)
+            self.rt.gpu.value().release_bytes(sc_typed)
+            self.rt.gpu.value().release_bytes(sa_cast)
+            out.slot = s_out
+            return out^
         var wt = self.w.tensor(key + ".weight", [c_out, x.cols])
         var bt = self.w.tensor(key + ".bias", [c_out])
         var y = self.rt.linear_dev(x, wt.fptr(), c_out, x.cols, bt.fptr(), True, k, True)

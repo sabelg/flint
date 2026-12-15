@@ -10,7 +10,7 @@ and ZERO intermediate host-RAM roundtrips between layers:
   - Deterministic CPU fallback when no MAX GPU hardware context is available
 """
 
-from std.collections import Dict, List
+from std.collections import Dict, List, Optional
 from std.ffi import external_call
 from std.math import cos, erf, exp, log, max, min, sin, sqrt, tanh
 from std.memory import stack_allocation
@@ -31,6 +31,8 @@ from flint.ml.gpu import (
     try_create_max_context,
 )
 from flint.ml.tensor import DT_BF16, DT_F16, DT_F32
+from flint.ml.vk_interop import SharedGpuBuffer
+from flint.platform.vulkan import VulkanGpu
 
 comptime _G3D_LN_THREADS: Int = 128
 comptime _G3D_BLOCK: Int = 128
@@ -1057,6 +1059,8 @@ struct Gen3dGpuRuntime(Movable):
     var weight_seq: Int
     var gpu_ops: Int
     var gpu_products: Int
+    var typed_linear_dispatches: Int
+    var vulkan_typed_staging_allocs: Int
     var host_uploads: Int
     var host_downloads: Int
     var cpu_fallbacks: Int
@@ -1070,6 +1074,8 @@ struct Gen3dGpuRuntime(Movable):
         self.weight_seq = 100000
         self.gpu_ops = 0
         self.gpu_products = 0
+        self.typed_linear_dispatches = 0
+        self.vulkan_typed_staging_allocs = 0
         self.host_uploads = 0
         self.host_downloads = 0
         self.cpu_fallbacks = 0
@@ -1097,6 +1103,8 @@ struct Gen3dGpuRuntime(Movable):
     def reset_counters(mut self):
         self.gpu_ops = 0
         self.gpu_products = 0
+        self.typed_linear_dispatches = 0
+        self.vulkan_typed_staging_allocs = 0
         self.host_uploads = 0
         self.host_downloads = 0
         self.cpu_fallbacks = 0
@@ -1109,7 +1117,18 @@ struct Gen3dGpuRuntime(Movable):
     def has_weight_key(self, key: Int) -> Bool:
         """Returns True if weight `key` is already cached on GPU (avoids CPU re-unpacking, #084)."""
         if self.gpu:
-            return (key * 2) in self.gpu.value().weights or (key * 2 + 1) in self.gpu.value().weights
+            ref gm = self.gpu.value()
+            if (key * 2) in gm.weights or (key * 2 + 1) in gm.weights:
+                return True
+            if (key * 4) in gm.weights or (key * 4 + 1) in gm.weights:
+                return True
+            var wkey = key * 4 + 1
+            if ((wkey << 3) | (DT_F16 & 7)) in gm.typed_weight_slots:
+                return True
+            if ((wkey << 3) | (DT_BF16 & 7)) in gm.typed_weight_slots:
+                return True
+            if ((wkey << 3) | (DT_F32 & 7)) in gm.typed_weight_slots:
+                return True
         return False
 
     def device_ptr(self, act: DeviceActHandle) -> Int:
@@ -2164,17 +2183,73 @@ struct Gen3dGpuRuntime(Movable):
         k: Int,
         n: Int,
         act_mode: Int32 = TC_ACT_NONE,
+        bias_ptr: Int = 0,
+        has_bias: Bool = False,
+        bias_key: Int = 0,
     ) raises:
-        """Native FP16/BF16 Tensor-Core GEMM over `GpuMatmul.pool_bytes` / Vulkan typed slots."""
+        """Native FP16/BF16/FP32 Tensor-Core GEMM over `GpuMatmul.pool_bytes` / Vulkan typed slots (+ optional bias, #083)."""
         if not self.gpu:
             raise Error("Gen3dGpuRuntime.linear_typed_dev: GPU unavailable")
         ref gm = self.gpu.value()
-        var dummy_bias = FP(unsafe_from_address=Int(gm.ptr_bytes(slot_c_bytes)))
+        var pb = FP(unsafe_from_address=Int(gm.ptr_bytes(slot_c_bytes)))
+        var hb = False
+        if has_bias and (bias_ptr != 0 or (bias_key != 0 and bias_key in gm.weights)):
+            pb = gm.wptr(gm.weight(bias_key, bias_ptr, 1, n, False))
+            hb = True
         gm.matmul_tc_typed_dev[TRANS_B](
-            dtype, slot_a_bytes, slot_b_bytes, slot_c_bytes, dummy_bias, False, m, k, n, act_mode
+            dtype, slot_a_bytes, slot_b_bytes, slot_c_bytes, pb, hb, m, k, n, act_mode
         )
         self.gpu_products += 1
         self.gpu_ops += 1
+        self.typed_linear_dispatches += 1
+
+    def alloc_vulkan_shared_typed_buffer(
+        mut self,
+        mut vk: VulkanGpu,
+        num_elements: Int,
+        dtype: Int,
+        try_zero_copy: Bool = True,
+        require_zero_copy: Bool = False,
+    ) raises -> Tuple[SharedGpuBuffer, Int]:
+        """Allocate a Vulkan<->MAX typed (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I32`) buffer via
+        `SharedGpuBuffer.from_vulkan_typed` sharing this runtime's persistent MAX `DeviceContext`,
+        and bind it into `GpuMatmul`'s external slot table (`#083`)."""
+        var shared_ctx = Optional[DeviceContext](self.gpu.value().ctx) if self.gpu else None
+        var buf = SharedGpuBuffer.from_vulkan_typed(
+            vk,
+            num_elements,
+            dtype,
+            try_zero_copy=try_zero_copy,
+            try_max_gpu=Bool(self.gpu),
+            shared_ctx=shared_ctx,
+            require_zero_copy=require_zero_copy,
+        )
+        var slot = -1
+        if self.gpu and buf.max_device_addr() != 0:
+            slot = buf.alloc_matmul_slot(self.gpu.value())
+        self.vulkan_typed_staging_allocs += 1
+        return (buf^, slot)
+
+    def wrap_vulkan_shared_typed_act(
+        mut self, buf: SharedGpuBuffer, rows: Int, cols: Int
+    ) raises -> DeviceActHandle:
+        """Wrap an already-allocated `SharedGpuBuffer` (e.g. from `alloc_vulkan_shared_typed_buffer`)
+        as a zero-copy `DeviceActHandle` bound to `GpuMatmul`'s external slot table (`#083`)."""
+        var h = DeviceActHandle()
+        h.rows = rows
+        h.cols = cols
+        h.dtype = buf.dtype
+        if self.gpu and buf.max_device_addr() != 0:
+            h.slot = buf.alloc_matmul_slot(self.gpu.value())
+            h.on_device = True
+        return h^
+
+    def release_vulkan_shared_act(mut self, mut act: DeviceActHandle):
+        """Unbind an external Vulkan-shared `DeviceActHandle` without returning its slot to `pool_bytes`."""
+        if act.on_device and self.gpu and act.slot < 0:
+            self.gpu.value().unbind_external(act.slot)
+        act.slot = -1
+        act.on_device = False
 
     # ------------------------------------------------------------------ Typed F16/BF16 Attention
 

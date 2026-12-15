@@ -58,7 +58,7 @@ from flint.ml.triposg_gpu import TgGpu
 from flint.ml.ultratex_gpu import UltraTexGpu, _project_tiled
 from flint.ml.vision_ops import VisionGpuOps, vision_attention
 from flint.render.aaa_2dgs import SurfelGpu, pack_surfels_flat
-from flint.assets.image import NativeImage
+from flint.assets.image import NativeImage, linear_to_srgb_u8, srgb_u8_to_linear
 from flint.assets.model import NativeMesh, NativeTexture
 from flint.assets.uv_unwrap import unwrap_mesh_uvs
 from flint.ecs.world import (
@@ -101,6 +101,22 @@ from flint.render.shader_transpile import (
 )
 from flint.ml.diff_material import (
     MaterialFitConfig,
+    P_COL_HIGH_B,
+    P_COL_HIGH_G,
+    P_COL_HIGH_R,
+    P_COL_LOW_B,
+    P_COL_LOW_G,
+    P_COL_LOW_R,
+    P_COL_MID_B,
+    P_COL_MID_G,
+    P_COL_MID_R,
+    P_METAL_BASE,
+    P_METAL_SLOPE,
+    P_NORMAL_STRENGTH,
+    P_ROUGH_BASE,
+    P_ROUGH_SLOPE,
+    P_WEAR,
+    ProceduralMaterialRecipe,
     eval_sh9_ibl,
     fit_material_from_rgb,
     gram_texture_loss,
@@ -116,7 +132,7 @@ from flint.ml.ultratex_pipeline import (
 from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
 from flint.ml.direct3d_v3 import Direct3DRefineOptions
 from flint.ml.pixal3d_flow import PixalFlow
-from flint.ml.safetensors import SafeTensorWeights
+from flint.ml.safetensors import SafeTensorWeights, write_safetensors
 from flint.ml.onnx import OnnxModel, dequantize_matmul_parallel
 from flint.ml.protobuf import PbReader
 from flint.ml.tensor import (
@@ -125,11 +141,12 @@ from flint.ml.tensor import (
     DT_F16,
     DT_BF16,
     DT_I8,
+    DT_I32,
     DT_I64,
     broadcast_offsets,
     f32_from_bits,
 )
-from flint.ml.vk_interop import ExternalGpuDriver, SharedGpuBuffer, SharedGpuImage
+from flint.ml.vk_interop import DT_U32, ExternalGpuDriver, SharedGpuBuffer, SharedGpuImage
 from flint.platform.vulkan import (
     VulkanGpu,
     FORMAT_R16G16B16A16_SFLOAT,
@@ -4073,6 +4090,462 @@ def test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist() raises:
     print("  v19-E #085/#016/#019: GPU UltraTex DiT->VAE scatter+TBN, WGSL/GLSL full op lowering & ECS hoisted parallel/indexed changed query: ok")
 
 
+def _pb_attr_ints(name: String, vals: List[Int]) -> List[UInt8]:
+    var a = List[UInt8]()
+    _pb_str(a, 1, name)
+    for i in range(len(vals)):
+        _pb_varint(a, (8 << 3) | 0); _pb_varint(a, vals[i])
+    _pb_varint(a, (20 << 3) | 0); _pb_varint(a, 7)
+    return a^
+
+
+def _pb_typed_init(name: String, dims: List[Int], dt: Int, raw: List[UInt8]) -> List[UInt8]:
+    var t = List[UInt8]()
+    for i in range(len(dims)):
+        _pb_varint(t, (1 << 3) | 0); _pb_varint(t, dims[i])
+    _pb_varint(t, (2 << 3) | 0); _pb_varint(t, dt)
+    _pb_str(t, 8, name)
+    _pb_bytes(t, 9, raw)
+    return t^
+
+
+def test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb() raises:
+    """Stream v20-E end-to-end live GPU + unit verification:
+      1. `#083` Pure-Mojo GPU 1D im2col + `matmul_tc_typed_dev` Conv1d for FP16/BF16/FP32 (no `x_half` bailout).
+      2. `#083` `Hi3DGpuTransformer._linear_rt_dev` routed through `Gen3dGpuRuntime.linear_typed_dev` (F16/BF16/F32).
+      3. `#083` Live Vulkan<->MAX typed staging via `SharedGpuBuffer.from_vulkan_typed` (FP16/BF16/FP32/UInt32).
+      4. `#085` `ProceduralMaterialRecipe.bake_to_canvas` sRGB albedo encoding (0.214 linear -> ~127 sRGB) + linear ORM/normal.
+    """
+    var pid = Int(external_call["getpid", Int32]())
+
+    # ------------------------------------------------------------------
+    # 1. #083: GPU Conv1d im2col + matmul_tc_typed_dev (FP32, FP16, BF16, chained F16)
+    # ------------------------------------------------------------------
+    var batch = 2
+    var cin = 4
+    var t_in = 12
+    var cout = 6
+    var kw = 3
+    var pad0 = 1
+    var pad1 = 1
+    var dil = 2
+    var x_vals = List[Float32](length=batch * cin * t_in, fill=Float32(0.0))
+    for i in range(len(x_vals)):
+        x_vals[i] = Float32(((i * 7) % 13) - 6) * Float32(0.125)
+    var w_vals = List[Float32](length=cout * cin * kw, fill=Float32(0.0))
+    for i in range(len(w_vals)):
+        w_vals[i] = Float32(((i * 5) % 9) - 4) * Float32(0.125)
+    var b_vals = List[Float32](length=cout, fill=Float32(0.0))
+    for i in range(cout):
+        b_vals[i] = Float32(i - 2) * Float32(0.25)
+
+    var jp = JobPool()
+    var x_f32 = Tensor.floats([batch, cin, t_in], x_vals.copy())
+    var w_f32 = Tensor.floats([cout, cin, kw], w_vals.copy())
+    var b_f32 = Tensor.floats([cout], b_vals.copy())
+    var ref_f32 = conv1d(jp, x_f32, w_f32, b_f32, True, pad0, pad1, dil, 1, 1)
+
+    var x_f16 = Tensor.from_f32_as_f16([batch, cin, t_in], x_vals.copy())
+    var w_f16 = Tensor.from_f32_as_f16([cout, cin, kw], w_vals.copy())
+    var b_f16 = Tensor.from_f32_as_f16([cout], b_vals.copy())
+    var ref_f16 = conv1d(jp, x_f16, w_f16, b_f16, True, pad0, pad1, dil, 1, 1)
+
+    var x_bf16 = Tensor.from_f32_as_bf16([batch, cin, t_in], x_vals.copy())
+    var w_bf16 = Tensor.from_f32_as_bf16([cout, cin, kw], w_vals.copy())
+    var b_bf16 = Tensor.from_f32_as_bf16([cout], b_vals.copy())
+    var ref_bf16 = conv1d(jp, x_bf16, w_bf16, b_bf16, True, pad0, pad1, dil, 1, 1)
+
+    def _build_conv1d_graph(t_w: List[UInt8], t_b: List[UInt8], p0: Int, p1: Int, d: Int) -> List[UInt8]:
+        var attrs = List[List[UInt8]]()
+        attrs.append(_pb_attr_ints("pads", [p0, p1]))
+        attrs.append(_pb_attr_ints("dilations", [d]))
+        var nd = _make_node_pb("Conv", ["X", "W", "B"], ["Y"], attrs)
+        var vi_in = List[UInt8](); _pb_str(vi_in, 1, "X")
+        var vi_out = List[UInt8](); _pb_str(vi_out, 1, "Y")
+        var g = List[UInt8]()
+        _pb_bytes(g, 1, nd)
+        _pb_bytes(g, 5, t_w)
+        _pb_bytes(g, 5, t_b)
+        _pb_bytes(g, 11, vi_in)
+        _pb_bytes(g, 12, vi_out)
+        return g^
+
+    var g_c32 = _build_conv1d_graph(
+        _pb_f32_init("W", [cout, cin, kw], w_vals),
+        _pb_f32_init("B", [cout], b_vals),
+        pad0, pad1, dil,
+    )
+    var g_c16 = _build_conv1d_graph(
+        _pb_typed_init("W", [cout, cin, kw], DT_F16, w_f16.raw),
+        _pb_typed_init("B", [cout], DT_F16, b_f16.raw),
+        pad0, pad1, dil,
+    )
+    var g_cbf16 = _build_conv1d_graph(
+        _pb_typed_init("W", [cout, cin, kw], DT_BF16, w_bf16.raw),
+        _pb_typed_init("B", [cout], DT_BF16, b_bf16.raw),
+        pad0, pad1, dil,
+    )
+
+    var m_c32 = _load_temp_onnx("/tmp/flint_v20e_c32_" + String(pid) + ".onnx", g_c32)
+    var m_c16 = _load_temp_onnx("/tmp/flint_v20e_c16_" + String(pid) + ".onnx", g_c16)
+    var m_cbf16 = _load_temp_onnx("/tmp/flint_v20e_cbf16_" + String(pid) + ".onnx", g_cbf16)
+
+    if m_c32.use_gpu() and m_c16.use_gpu() and m_cbf16.use_gpu():
+        # 1a. FP32 Conv1d with Tensor Cores via GPU im2col + matmul_tc_typed_dev
+        m_c32.enable_tensor_cores(True)
+        var d32_0 = m_c32.gpu_conv1d_im2col_dispatches
+        var tc32_0 = m_c32.gpu.value().tc_products
+        m_c32.set_input("X", x_f32.copy())
+        m_c32.run()
+        var y32 = m_c32.output("Y")
+        assert_equal(m_c32.gpu_conv1d_im2col_dispatches, d32_0 + 1, "#083 FP32 Conv1d must increment gpu_conv1d_im2col_dispatches")
+        assert_true(m_c32.gpu.value().tc_products > tc32_0, "#083 FP32 TC Conv1d must dispatch matmul_tc_typed_dev")
+        assert_equal(y32.shape[0], batch); assert_equal(y32.shape[1], cout); assert_equal(y32.shape[2], ref_f32.shape[2])
+        var err32 = Float32(0.0)
+        for i in range(y32.numel()):
+            var d = abs(y32.fget(i) - ref_f32.fget(i))
+            if d > err32:
+                err32 = d
+        assert_true(err32 < Float32(1.0e-3), "#083 FP32 GPU Conv1d im2col parity failed: " + String(err32))
+
+        # 1b. Native FP16 Conv1d (x_half=True bailout lifted!)
+        var d16_0 = m_c16.gpu_conv1d_im2col_dispatches
+        var tc16_0 = m_c16.gpu.value().tc_products
+        m_c16.set_input("X", x_f16.copy())
+        m_c16.run()
+        var y16 = m_c16.output("Y")
+        assert_equal(y16.dtype, DT_F16, "#083 Native DT_F16 Conv1d must preserve DT_F16 output")
+        assert_equal(m_c16.gpu_conv1d_im2col_dispatches, d16_0 + 1, "#083 Native DT_F16 Conv1d must dispatch GPU im2col")
+        assert_true(m_c16.gpu.value().tc_products > tc16_0, "#083 Native DT_F16 Conv1d must dispatch matmul_tc_typed_dev")
+        var err16 = Float32(0.0)
+        for i in range(y16.numel()):
+            var d = abs(y16.fget(i) - ref_f16.fget(i))
+            if d > err16:
+                err16 = d
+        assert_true(err16 < Float32(1.0e-3), "#083 Native DT_F16 GPU Conv1d im2col parity failed: " + String(err16))
+
+        # 1c. Native BF16 Conv1d (x_half=True bailout lifted!)
+        var dbf_0 = m_cbf16.gpu_conv1d_im2col_dispatches
+        var tcbf_0 = m_cbf16.gpu.value().tc_products
+        m_cbf16.set_input("X", x_bf16.copy())
+        m_cbf16.run()
+        var ybf = m_cbf16.output("Y")
+        assert_equal(ybf.dtype, DT_BF16, "#083 Native DT_BF16 Conv1d must preserve DT_BF16 output")
+        assert_equal(m_cbf16.gpu_conv1d_im2col_dispatches, dbf_0 + 1, "#083 Native DT_BF16 Conv1d must dispatch GPU im2col")
+        assert_true(m_cbf16.gpu.value().tc_products > tcbf_0, "#083 Native DT_BF16 Conv1d must dispatch matmul_tc_typed_dev")
+        var errbf = Float32(0.0)
+        for i in range(ybf.numel()):
+            var d = abs(ybf.fget(i) - ref_bf16.fget(i))
+            if d > errbf:
+                errbf = d
+        assert_true(errbf < Float32(1.0e-3), "#083 Native DT_BF16 GPU Conv1d im2col parity failed: " + String(errbf))
+
+        # 1d. Chained GPU-resident DT_F16 Conv1d -> Conv1d (zero intermediate host download!)
+        var w2_vals = List[Float32](length=cout * cout * 1, fill=Float32(0.0))
+        for i in range(cout):
+            w2_vals[i * cout + i] = Float32(0.5)
+        var w2_f16 = Tensor.from_f32_as_f16([cout, cout, 1], w2_vals.copy())
+        var b2_f16 = Tensor.from_f32_as_f16([cout], List[Float32](length=cout, fill=Float32(0.25)))
+        var attrs1 = List[List[UInt8]]()
+        attrs1.append(_pb_attr_ints("pads", [pad0, pad1]))
+        attrs1.append(_pb_attr_ints("dilations", [dil]))
+        var attrs2 = List[List[UInt8]]()
+        var g_chain = List[UInt8]()
+        _pb_bytes(g_chain, 1, _make_node_pb("Conv", ["X", "W1", "B1"], ["H"], attrs1))
+        _pb_bytes(g_chain, 1, _make_node_pb("Conv", ["H", "W2", "B2"], ["Y"], attrs2))
+        _pb_bytes(g_chain, 5, _pb_typed_init("W1", [cout, cin, kw], DT_F16, w_f16.raw))
+        _pb_bytes(g_chain, 5, _pb_typed_init("B1", [cout], DT_F16, b_f16.raw))
+        _pb_bytes(g_chain, 5, _pb_typed_init("W2", [cout, cout, 1], DT_F16, w2_f16.raw))
+        _pb_bytes(g_chain, 5, _pb_typed_init("B2", [cout], DT_F16, b2_f16.raw))
+        var ci_in = List[UInt8](); _pb_str(ci_in, 1, "X")
+        var ci_out = List[UInt8](); _pb_str(ci_out, 1, "Y")
+        _pb_bytes(g_chain, 11, ci_in); _pb_bytes(g_chain, 12, ci_out)
+        var m_chain = _load_temp_onnx("/tmp/flint_v20e_c16_chain_" + String(pid) + ".onnx", g_chain)
+        assert_true(m_chain.use_gpu())
+        m_chain.set_input("X", x_f16.copy())
+        m_chain.run()
+        var y_ch = m_chain.output("Y")
+        assert_equal(y_ch.dtype, DT_F16)
+        assert_equal(m_chain.gpu_conv1d_im2col_dispatches, 2, "#083 Chained DT_F16 Conv1d must run both layers on GPU")
+        var err_ch = Float32(0.0)
+        for i in range(y_ch.numel()):
+            var exp_v = ref_f16.fget(i) * Float32(0.5) + Float32(0.25)
+            var d = abs(y_ch.fget(i) - exp_v)
+            if d > err_ch:
+                err_ch = d
+        assert_true(err_ch < Float32(1.0e-3), "#083 Chained DT_F16 GPU Conv1d parity failed: " + String(err_ch))
+
+    # ------------------------------------------------------------------
+    # 2. #083: Hi3DGpuTransformer._linear_rt_dev -> Gen3dGpuRuntime.linear_typed_dev
+    # ------------------------------------------------------------------
+    var st_path = "/tmp/flint_v20e_hi3d_" + String(pid) + ".safetensors"
+    var st_names = List[String]()
+    var st_tensors = List[Tensor]()
+    for blk in range(24):
+        st_names.append("blocks." + String(blk) + ".modulation")
+        st_tensors.append(Tensor.zeros([1, 6 * 2112]))
+
+    var hl_m = 8
+    var hl_k = 32
+    var hl_n = 16
+    var hl_x = List[Float32](length=hl_m * hl_k, fill=Float32(0.0))
+    for i in range(len(hl_x)):
+        hl_x[i] = Float32(((i * 3) % 9) - 4) * Float32(0.125)
+    var hl_w = List[Float32](length=hl_n * hl_k, fill=Float32(0.0))
+    for i in range(len(hl_w)):
+        hl_w[i] = Float32(((i * 7) % 11) - 5) * Float32(0.125)
+    var hl_b = List[Float32](length=hl_n, fill=Float32(0.0))
+    for i in range(hl_n):
+        hl_b[i] = Float32(i - 4) * Float32(0.25)
+
+    st_names.append("test_f16.weight"); st_tensors.append(Tensor.from_f32_as_f16([hl_n, hl_k], hl_w.copy()))
+    st_names.append("test_f16.bias"); st_tensors.append(Tensor.floats([hl_n], hl_b.copy()))
+    st_names.append("test_bf16.weight"); st_tensors.append(Tensor.from_f32_as_bf16([hl_n, hl_k], hl_w.copy()))
+    st_names.append("test_bf16.bias"); st_tensors.append(Tensor.floats([hl_n], hl_b.copy()))
+    st_names.append("test_f32.weight"); st_tensors.append(Tensor.floats([hl_n, hl_k], hl_w.copy()))
+    st_names.append("test_f32.bias"); st_tensors.append(Tensor.floats([hl_n], hl_b.copy()))
+    write_safetensors(st_path, st_names, st_tensors)
+
+    var coords = Tensor()
+    coords.dtype = DT_I32
+    coords.shape = [2, 3]
+    coords.i = [0, 0, 0, 1, 0, 0]
+    var cond = Tensor.zeros([1, 2, 2048])
+    var hi3d = Hi3DGpuTransformer(st_path, coords^, cond^)
+    _ = remove_file(st_path)
+
+    if hi3d.rt.has_gpu():
+        var hl_ref = List[Float32](length=hl_m * hl_n, fill=Float32(0.0))
+        for r in range(hl_m):
+            for co in range(hl_n):
+                var acc = hl_b[co]
+                for kk in range(hl_k):
+                    acc += hl_x[r * hl_k + kk] * hl_w[co * hl_k + kk]
+                hl_ref[r * hl_n + co] = acc
+
+        # 2a. Native DT_F16 activation + DT_F16 weight (zero cast!) + repeat cache hit
+        var t_x16 = Tensor.from_f32_as_f16([hl_m, hl_k], hl_x.copy())
+        var h_x16 = hi3d.rt.upload_typed(t_x16.raw_ptr(), hl_m, hl_k, DT_F16)
+        _ = t_x16.raw_ptr()
+        var d0 = hi3d.rt.typed_linear_dispatches
+        var h_y16 = hi3d._linear_rt_dev(h_x16, "test_f16", hl_n)
+        assert_equal(h_y16.dtype, DT_F16, "#083 Hi3D _linear_rt_dev must preserve native DT_F16")
+        assert_equal(hi3d.rt.typed_linear_dispatches, d0 + 1, "#083 Hi3D _linear_rt_dev must dispatch linear_typed_dev")
+        assert_true(hi3d.rt.has_weight_key(hi3d._rt_key("test_f16")), "#083 Hi3D typed weight key must be cached")
+        var h_y16_cached = hi3d._linear_rt_dev(h_x16, "test_f16", hl_n)
+        assert_equal(hi3d.rt.typed_linear_dispatches, d0 + 2)
+        var out16 = hi3d.rt.download_f32(h_y16_cached)
+        var hi_err16 = Float32(0.0)
+        for i in range(hl_m * hl_n):
+            var d = abs(out16[i] - hl_ref[i])
+            if d > hi_err16:
+                hi_err16 = d
+        assert_true(hi_err16 < Float32(1.0e-3), "#083 Hi3D DT_F16 _linear_rt_dev parity failed: " + String(hi_err16))
+        hi3d.rt.release_act(h_y16)
+        hi3d.rt.release_act(h_y16_cached)
+        hi3d.rt.release_act(h_x16)
+
+        # 2b. Native DT_BF16 activation + DT_BF16 weight (zero cast!)
+        var t_xbf = Tensor.from_f32_as_bf16([hl_m, hl_k], hl_x.copy())
+        var h_xbf = hi3d.rt.upload_typed(t_xbf.raw_ptr(), hl_m, hl_k, DT_BF16)
+        _ = t_xbf.raw_ptr()
+        var h_ybf = hi3d._linear_rt_dev(h_xbf, "test_bf16", hl_n)
+        assert_equal(h_ybf.dtype, DT_BF16, "#083 Hi3D _linear_rt_dev must preserve native DT_BF16")
+        var outbf = hi3d.rt.download_f32(h_ybf)
+        var hi_errbf = Float32(0.0)
+        for i in range(hl_m * hl_n):
+            var d = abs(outbf[i] - hl_ref[i])
+            if d > hi_errbf:
+                hi_errbf = d
+        assert_true(hi_errbf < Float32(1.0e-3), "#083 Hi3D DT_BF16 _linear_rt_dev parity failed: " + String(hi_errbf))
+        hi3d.rt.release_act(h_ybf)
+        hi3d.rt.release_act(h_xbf)
+
+        # 2c. DT_F32 activation against compact DT_F16 checkpoint weight (on-GPU cast -> F16 TC -> cast back)
+        var h_x32 = hi3d.rt.upload_f32(hl_x, hl_m, hl_k)
+        var h_y32_from_f16 = hi3d._linear_rt_dev(h_x32, "test_f16", hl_n)
+        assert_equal(h_y32_from_f16.dtype, DT_F32, "#083 Hi3D _linear_rt_dev must return DT_F32 when x is DT_F32")
+        var out32_f16 = hi3d.rt.download_f32(h_y32_from_f16)
+        var hi_err32_f16 = Float32(0.0)
+        for i in range(hl_m * hl_n):
+            var d = abs(out32_f16[i] - hl_ref[i])
+            if d > hi_err32_f16:
+                hi_err32_f16 = d
+        assert_true(hi_err32_f16 < Float32(1.0e-3), "#083 Hi3D F32->F16 _linear_rt_dev parity failed: " + String(hi_err32_f16))
+
+        # 2d. DT_F32 activation + DT_F32 weight routed through linear_typed_dev
+        var h_y32 = hi3d._linear_rt_dev(h_x32, "test_f32", hl_n)
+        var out32 = hi3d.rt.download_f32(h_y32)
+        var hi_err32 = Float32(0.0)
+        for i in range(hl_m * hl_n):
+            var d = abs(out32[i] - hl_ref[i])
+            if d > hi_err32:
+                hi_err32 = d
+        assert_true(hi_err32 < Float32(1.0e-3), "#083 Hi3D DT_F32 _linear_rt_dev parity failed: " + String(hi_err32))
+        assert_equal(hi3d.rt.typed_linear_dispatches, d0 + 5)
+        hi3d.rt.release_act(h_y32_from_f16)
+        hi3d.rt.release_act(h_y32)
+        hi3d.rt.release_act(h_x32)
+
+    # ------------------------------------------------------------------
+    # 3. #083: Live Vulkan<->MAX Typed Staging via SharedGpuBuffer.from_vulkan_typed
+    # ------------------------------------------------------------------
+    var vk = VulkanGpu()
+    if vk.initialize() and hi3d.rt.has_gpu():
+        var sm = 16
+        var sk = 16
+        var sn = 16
+        var a_vals = List[Float32](length=sm * sk, fill=Float32(0.0))
+        var b_vals_vk = List[Float32](length=sn * sk, fill=Float32(0.0))
+        for r in range(sm):
+            for c in range(sk):
+                a_vals[r * sk + c] = Float32(((r + c) % 5) - 2) * Float32(0.25)
+        for r in range(sn):
+            for c in range(sk):
+                b_vals_vk[r * sk + c] = Float32(1.0) if r == c else Float32(0.125 if ((r + c) % 4 == 0) else 0.0)
+        var c_ref = List[Float32](length=sm * sn, fill=Float32(0.0))
+        for r in range(sm):
+            for co in range(sn):
+                var acc = Float32(0.0)
+                for kk in range(sk):
+                    acc += a_vals[r * sk + kk] * b_vals_vk[co * sk + kk]
+                c_ref[r * sn + co] = acc
+
+        # 3a. DT_F16 zero-copy Vulkan<->MAX staging + live linear_typed_dev[True](DT_F16)
+        var a16_t = Tensor.from_f32_as_f16([sm, sk], a_vals.copy())
+        var b16_t = Tensor.from_f32_as_f16([sn, sk], b_vals_vk.copy())
+        var vk_a16_p = hi3d.rt.alloc_vulkan_shared_typed_buffer(vk, sm * sk, DT_F16)
+        var vk_b16_p = hi3d.rt.alloc_vulkan_shared_typed_buffer(vk, sn * sk, DT_F16)
+        var vk_c16_p = hi3d.rt.alloc_vulkan_shared_typed_buffer(vk, sm * sn, DT_F16)
+        ref vk_a16 = vk_a16_p[0]
+        var sa16 = vk_a16_p[1]
+        ref vk_b16 = vk_b16_p[0]
+        var sb16 = vk_b16_p[1]
+        ref vk_c16 = vk_c16_p[0]
+        var sc16 = vk_c16_p[1]
+        assert_equal(vk_a16.dtype, DT_F16)
+        assert_equal(vk_a16.byte_size, sm * sk * 2)
+        assert_true(sa16 < 0 and sb16 < 0 and sc16 < 0, "#083 Vulkan typed buffers must bind to negative external slots")
+        vk_a16.write_host_bytes(a16_t.raw)
+        vk_b16.write_host_bytes(b16_t.raw)
+        hi3d.rt.linear_typed_dev[True](DT_F16, sa16, sb16, sc16, sm, sk, sn)
+        var c16_raw = vk_c16.read_host_bytes()
+        assert_equal(len(c16_raw), sm * sn * 2)
+        var c16_t = Tensor.f16([sm, sn], c16_raw^)
+        var vk_err16 = Float32(0.0)
+        for i in range(sm * sn):
+            var d = abs(c16_t.fget(i) - c_ref[i])
+            if d > vk_err16:
+                vk_err16 = d
+        assert_true(vk_err16 < Float32(1.0e-3), "#083 Live Vulkan<->MAX DT_F16 linear_typed_dev parity failed: " + String(vk_err16))
+        hi3d.rt.gpu.value().unbind_external(sc16)
+        hi3d.rt.gpu.value().unbind_external(sb16)
+        hi3d.rt.gpu.value().unbind_external(sa16)
+        vk_c16.destroy_vulkan(vk)
+        vk_b16.destroy_vulkan(vk)
+        vk_a16.destroy_vulkan(vk)
+
+        # 3b. DT_BF16 wrap_vulkan_shared_typed_act roundtrip
+        var a_bf_t = Tensor.from_f32_as_bf16([sm, sk], a_vals.copy())
+        var vk_abf_p = hi3d.rt.alloc_vulkan_shared_typed_buffer(vk, sm * sk, DT_BF16)
+        ref vk_abf = vk_abf_p[0]
+        var sabf = vk_abf_p[1]
+        vk_abf.write_host_bytes(a_bf_t.raw)
+        var act_bf = hi3d.rt.wrap_vulkan_shared_typed_act(vk_abf, sm, sk)
+        assert_true(act_bf.on_device and act_bf.dtype == DT_BF16 and act_bf.slot < 0)
+        var bf_back = vk_abf.read_host_bytes()
+        assert_equal(len(bf_back), len(a_bf_t.raw))
+        for i in range(len(bf_back)):
+            assert_equal(bf_back[i], a_bf_t.raw[i])
+        hi3d.rt.release_vulkan_shared_act(act_bf)
+        hi3d.rt.gpu.value().unbind_external(sabf)
+        vk_abf.destroy_vulkan(vk)
+
+        # 3c. DT_F32 & DT_U32 Vulkan<->MAX typed staging roundtrip (including OnnxModel caller)
+        var vk_u32_p = hi3d.rt.alloc_vulkan_shared_typed_buffer(vk, 32, DT_U32)
+        ref vk_u32 = vk_u32_p[0]
+        var su32 = vk_u32_p[1]
+        assert_equal(vk_u32.dtype, DT_U32)
+        assert_equal(vk_u32.byte_size, 32 * 4)
+        var u32_in = List[UInt32](capacity=32)
+        for i in range(32):
+            u32_in.append(UInt32(0xDEAD0000) | UInt32(i * 17))
+        vk_u32.write_host_u32(u32_in)
+        var u32_out = vk_u32.read_host_u32()
+        assert_equal(len(u32_out), 32)
+        for i in range(32):
+            assert_equal(u32_out[i], u32_in[i])
+        hi3d.rt.gpu.value().unbind_external(su32)
+        vk_u32.destroy_vulkan(vk)
+
+        assert_true(hi3d.rt.vulkan_typed_staging_allocs >= 5)
+
+        if m_c16.gpu:
+            var onnx_vk_p = m_c16.alloc_vulkan_shared_typed_buffer(vk, 16, DT_F32)
+            ref onnx_vk = onnx_vk_p[0]
+            var onnx_slot = onnx_vk_p[1]
+            assert_true(onnx_slot < 0 and onnx_vk.byte_size == 64)
+            var f32_in = List[Float32](length=16, fill=Float32(3.25))
+            onnx_vk.write_host(f32_in)
+            var f32_out = onnx_vk.read_host()
+            assert_true(abs(f32_out[0] - Float32(3.25)) < Float32(1.0e-5))
+            assert_true(abs(f32_out[15] - Float32(3.25)) < Float32(1.0e-5))
+            m_c16.gpu.value().unbind_external(onnx_slot)
+            onnx_vk.destroy_vulkan(vk)
+
+        vk.close()
+
+    # ------------------------------------------------------------------
+    # 4. #085: ProceduralMaterialRecipe.bake_to_canvas sRGB Albedo + Linear ORM/Normal
+    # ------------------------------------------------------------------
+    var recipe = ProceduralMaterialRecipe("v20e_midgray_check")
+    var lin_mid = Float32(0.214)
+    recipe.params[P_COL_LOW_R] = lin_mid
+    recipe.params[P_COL_LOW_G] = lin_mid
+    recipe.params[P_COL_LOW_B] = lin_mid
+    recipe.params[P_COL_MID_R] = lin_mid
+    recipe.params[P_COL_MID_G] = lin_mid
+    recipe.params[P_COL_MID_B] = lin_mid
+    recipe.params[P_COL_HIGH_R] = lin_mid
+    recipe.params[P_COL_HIGH_G] = lin_mid
+    recipe.params[P_COL_HIGH_B] = lin_mid
+    recipe.params[P_ROUGH_BASE] = Float32(0.40)
+    recipe.params[P_ROUGH_SLOPE] = Float32(0.0)
+    recipe.params[P_METAL_BASE] = Float32(0.25)
+    recipe.params[P_METAL_SLOPE] = Float32(0.0)
+    recipe.params[P_WEAR] = Float32(0.0)
+    recipe.params[P_NORMAL_STRENGTH] = Float32(0.0)
+
+    var baked = recipe.bake_to_canvas(8, 8)
+    var expected_srgb = linear_to_srgb_u8(lin_mid)  # 127 (NOT raw linear 54/55!)
+    assert_true(abs(expected_srgb - 127) <= 1, "#085 linear_to_srgb_u8(0.214) must be ~127")
+    for px in range(64):
+        var alb_px = baked.albedo.pixels[px]
+        var ar = Int((alb_px >> UInt32(16)) & UInt32(0xFF))
+        var ag = Int((alb_px >> UInt32(8)) & UInt32(0xFF))
+        var ab = Int(alb_px & UInt32(0xFF))
+        assert_equal(ar, expected_srgb, "#085 baked albedo R must be sRGB encoded (~127, not ~54)")
+        assert_equal(ag, expected_srgb, "#085 baked albedo G must be sRGB encoded (~127, not ~54)")
+        assert_equal(ab, expected_srgb, "#085 baked albedo B must be sRGB encoded (~127, not ~54)")
+        assert_true(abs(srgb_u8_to_linear(ar) - lin_mid) < Float32(5.0e-3), "#085 sRGB decode must roundtrip to 0.214 linear")
+
+        # ORM roughness (G=0.40 -> 102) and metallic (B=0.25 -> 64) must remain LINEAR!
+        var orm_px = baked.orm.pixels[px]
+        var og = Int((orm_px >> UInt32(8)) & UInt32(0xFF))
+        var ob = Int(orm_px & UInt32(0xFF))
+        assert_true(abs(og - 102) <= 1, "#085 baked roughness must remain linear (~102, not sRGB ~170)")
+        assert_true(abs(ob - 64) <= 1, "#085 baked metallic must remain linear (~64, not sRGB ~137)")
+
+        # Flat normal (0, 0, 1) -> linear (0.5, 0.5, 1.0) -> (128, 128, 255) (NOT sRGB ~188!)
+        var nrm_px = baked.normal.pixels[px]
+        var nr = Int((nrm_px >> UInt32(16)) & UInt32(0xFF))
+        var ng = Int((nrm_px >> UInt32(8)) & UInt32(0xFF))
+        var nb = Int(nrm_px & UInt32(0xFF))
+        assert_true(abs(nr - 128) <= 1 and abs(ng - 128) <= 1 and nb == 255, "#085 baked normal must remain linear (128,128,255)")
+
+    print("  v20-E #083/#085: GPU Conv1d im2col+TC (F32/F16/BF16), Hi3D linear_typed_dev, live Vulkan<->MAX typed staging & sRGB albedo bake: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -4098,4 +4571,5 @@ def main() raises:
     test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo()
     test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin()
     test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist()
+    test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

@@ -22,7 +22,7 @@ from std.ffi import external_call
 from std.os import getenv
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from flint.ml.gpu import FP, GpuMatmul, max_stream_handle
-from flint.ml.tensor import DT_BF16, DT_F16, DT_F32, DT_I8, dtype_bytes
+from flint.ml.tensor import DT_BF16, DT_F16, DT_F32, DT_I32, DT_I64, DT_I8, dtype_bytes
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.dynlib import RTLD_LAZY, dl_close, dl_open, dl_sym
 from flint.platform.os import close_fd
@@ -43,6 +43,21 @@ comptime INTEROP_MODE_NONE: Int = 0
 comptime INTEROP_MODE_ZERO_COPY_CUDA: Int = 1
 comptime INTEROP_MODE_ZERO_COPY_HIP: Int = 2
 comptime INTEROP_MODE_PINNED_STAGING_GPU: Int = 3
+
+# ONNX TensorProto.UINT32 = 12 (4-byte unsigned integer staging for mesh indices/indirect args)
+comptime DT_U32: Int = 12
+
+
+@always_inline
+def _interop_dtype_bytes(dtype: Int) -> Int:
+    if dtype == DT_F32 or dtype == DT_I32 or dtype == DT_U32:
+        return 4
+    if dtype == DT_F16 or dtype == DT_BF16:
+        return 2
+    if dtype == DT_I64:
+        return 8
+    var bpe = dtype_bytes(dtype)
+    return bpe if bpe > 0 else 4
 comptime INTEROP_MODE_PINNED_STAGING_HOST: Int = 4
 
 comptime TIMELINE_MODE_CPU_FALLBACK: Int = 0
@@ -763,6 +778,10 @@ struct SharedGpuBuffer(Movable):
         """Byte-typed `Pointer[UInt8, MutAnyOrigin]` for compact F16/BF16/INT8/U8 GPU kernels."""
         return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=self.max_device_addr())
 
+    def max_device_u32_ptr(self) -> Pointer[UInt32, MutAnyOrigin]:
+        """`Pointer[UInt32, MutAnyOrigin]` for zero-copy Vulkan<->MAX UInt32 index/indirect staging."""
+        return Pointer[UInt32, MutAnyOrigin](unsafe_from_address=self.max_device_addr())
+
     def vk_mapped_addr(self) -> Int:
         """Vulkan host-visible mapped address (or host backing array when Vulkan is inactive)."""
         if self.has_vk_buffer and self.vk_buffer.cpu_address != 0:
@@ -780,14 +799,16 @@ struct SharedGpuBuffer(Movable):
     def bind_to_matmul(self, mut gm: GpuMatmul, slot: Int) raises:
         """Bind this shared buffer directly into a `GpuMatmul` external slot."""
         if self.dtype != DT_F32 or self.is_byte_typed:
-            gm.bind_external_typed(slot, self.max_device_addr(), self.num_elements, self.dtype)
+            var bind_n = self.byte_size if (self.dtype == DT_I32 or self.dtype == DT_U32) else self.num_elements
+            gm.bind_external_typed(slot, self.max_device_addr(), bind_n, self.dtype)
         else:
             gm.bind_external(slot, self.max_device_ptr(), self.num_floats)
 
     def alloc_matmul_slot(self, mut gm: GpuMatmul) raises -> Int:
         """Allocate a fresh non-colliding negative slot ID on `gm` bound to this shared buffer."""
         if self.dtype != DT_F32 or self.is_byte_typed:
-            return gm.alloc_external_typed_slot(self.max_device_addr(), self.num_elements, self.dtype)
+            var bind_n = self.byte_size if (self.dtype == DT_I32 or self.dtype == DT_U32) else self.num_elements
+            return gm.alloc_external_typed_slot(self.max_device_addr(), bind_n, self.dtype)
         return gm.alloc_external_slot(self.max_device_ptr(), self.num_floats)
 
     @staticmethod
@@ -800,10 +821,10 @@ struct SharedGpuBuffer(Movable):
         shared_ctx: Optional[DeviceContext] = None,
         require_zero_copy: Bool = False,
     ) raises -> SharedGpuBuffer:
-        """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) VRAM buffer."""
-        var bpe = dtype_bytes(dtype)
-        if bpe <= 0:
-            bpe = 4
+        """Allocate a typed (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I32`/`DT_I8`) Vulkan<->MAX VRAM buffer."""
+        if num_elements <= 0:
+            raise Error("SharedGpuBuffer.from_vulkan_typed: num_elements must be positive")
+        var bpe = _interop_dtype_bytes(dtype)
         var total_bytes = max(1, num_elements * bpe)
         var n_f32_equiv = (total_bytes + 3) // 4
         var buf = SharedGpuBuffer.from_vulkan(
@@ -831,12 +852,10 @@ struct SharedGpuBuffer(Movable):
         try_max_gpu: Bool = True,
         shared_ctx: Optional[DeviceContext] = None,
     ) raises -> SharedGpuBuffer:
-        """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_I8`/`DT_F32`) buffer."""
+        """Allocate a byte-typed (`UInt8`-backed) dtype-tagged (`DT_F16`/`DT_BF16`/`DT_F32`/`DT_U32`/`DT_I8`) buffer."""
         if num_elements <= 0:
             raise Error("SharedGpuBuffer.from_host_typed: num_elements must be positive")
-        var bpe = dtype_bytes(dtype)
-        if bpe <= 0:
-            bpe = 4
+        var bpe = _interop_dtype_bytes(dtype)
         var total_bytes = max(1, num_elements * bpe)
         var buf = SharedGpuBuffer()
         buf.num_floats = (total_bytes + 3) // 4
@@ -991,6 +1010,36 @@ struct SharedGpuBuffer(Movable):
         var src_addr = self.vk_mapped_addr()
         if src_addr != 0:
             _ = external_call["memcpy", Int](Int(out.unsafe_ptr()), src_addr, self.byte_size)
+        return out^
+
+    def write_host_u32(mut self, src: List[UInt32]) raises:
+        """Write UInt32 payload from host into a `DT_U32`/`DT_I32` typed shared buffer and sync to MAX GPU."""
+        var n = min(len(src), self.byte_size // 4)
+        if n <= 0:
+            return
+        var nb = n * 4
+        if self.is_zero_copy() and self.ext_dev_addr != 0 and self.driver.fn_memcpy_htod != 0:
+            _ = self.driver.memcpy_htod(self.ext_dev_addr, Int(src.unsafe_ptr()), nb)
+            return
+        var dst_addr = self.vk_mapped_addr()
+        if dst_addr != 0:
+            _ = external_call["memcpy", Int](dst_addr, Int(src.unsafe_ptr()), nb)
+            self.sync_vk_to_max()
+
+    def read_host_u32(mut self) raises -> List[UInt32]:
+        """Synchronize MAX GPU writes back and return a host `List[UInt32]` copy."""
+        self.sync_max_to_vk()
+        var n = self.byte_size // 4
+        var out = List[UInt32](length=max(0, n), fill=UInt32(0))
+        if n <= 0:
+            return out^
+        var nb = n * 4
+        if self.is_zero_copy() and self.ext_dev_addr != 0 and self.driver.fn_memcpy_dtoh != 0:
+            _ = self.driver.memcpy_dtoh(Int(out.unsafe_ptr()), self.ext_dev_addr, nb)
+            return out^
+        var src_addr = self.vk_mapped_addr()
+        if src_addr != 0:
+            _ = external_call["memcpy", Int](Int(out.unsafe_ptr()), src_addr, nb)
         return out^
 
     def destroy_vulkan(mut self, mut vk: VulkanGpu):

@@ -23,7 +23,7 @@ from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.memory import AddressSpace
-from flint.assets.image import NativeImage, decode_png, srgb_u8_to_linear
+from flint.assets.image import NativeImage, decode_png, linear_to_srgb_u8, srgb_u8_to_linear
 from flint.assets.jpeg import decode_jpeg
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
@@ -106,6 +106,20 @@ def _pack_argb_f32(r: Float32, g: Float32, b: Float32) -> UInt32:
     var ri = max(0, min(255, Int(_clamp(r, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5))))
     var gi = max(0, min(255, Int(_clamp(g, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5))))
     var bi = max(0, min(255, Int(_clamp(b, Float32(0.0), Float32(1.0)) * Float32(255.0) + Float32(0.5))))
+    return (
+        (UInt32(255) << UInt32(24))
+        | (UInt32(ri) << UInt32(16))
+        | (UInt32(gi) << UInt32(8))
+        | UInt32(bi)
+    )
+
+
+@always_inline
+def _pack_argb_srgb_f32(r: Float32, g: Float32, b: Float32) -> UInt32:
+    """Encode linear [0, 1] RGB albedo into sRGB 8-bit ARGB8888 for `TEX_KIND_ALBEDO` (`srgb=True`) canvases (#085)."""
+    var ri = linear_to_srgb_u8(_clamp(r, Float32(0.0), Float32(1.0)))
+    var gi = linear_to_srgb_u8(_clamp(g, Float32(0.0), Float32(1.0)))
+    var bi = linear_to_srgb_u8(_clamp(b, Float32(0.0), Float32(1.0)))
     return (
         (UInt32(255) << UInt32(24))
         | (UInt32(ri) << UInt32(16))
@@ -1723,7 +1737,7 @@ struct ProceduralMaterialRecipe(Copyable, Movable):
                 var u = (Float32(px) + Float32(0.5)) / Float32(width)
                 var idx = py * width + px
                 var h, ar, ag, ab, nx, ny, nz, rough, metal, _ = _eval_pbr_at_uv(tptr, u, v, step)
-                albedo.pixels[idx] = _pack_argb_f32(ar, ag, ab)
+                albedo.pixels[idx] = _pack_argb_srgb_f32(ar, ag, ab)
                 albedo.heights[idx] = h
                 normal.pixels[idx] = _pack_argb_f32(
                     nx * Float32(0.5) + Float32(0.5),
