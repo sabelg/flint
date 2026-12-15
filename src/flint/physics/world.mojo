@@ -212,7 +212,7 @@ comptime SLEEP_LIN_SPEED: Float32 = 0.05
 comptime SLEEP_ANG_SPEED: Float32 = 0.08
 
 comptime WORLD_BLOB_TAG: UInt32 = fourcc("PHYW")
-comptime WORLD_BLOB_VERSION: Int = 8
+comptime WORLD_BLOB_VERSION: Int = 9
 
 
 @always_inline
@@ -3144,10 +3144,19 @@ struct PhysicsWorld(Resource, Movable):
         var scratch = _WorldNarrowphaseScratch()
         swap(scratch, self._np_scratch)
 
-        # Phase 1: Per-articulation kinematics + world-body & self-collision Delassus
+        # Phase 1: Per-articulation kinematics + world-body, self-collision & joint-limit Delassus
         for ai in range(n_art):
             var n_links = len(self.articulations[ai].links)
             if len(self.articulations[ai].colliders) == 0:
+                var has_any_limit = False
+                for li_lim in range(n_links):
+                    if self.articulations[ai].links[li_lim].has_limits and self.articulations[ai].links[li_lim].dof == 1:
+                        has_any_limit = True
+                        break
+                if has_any_limit and self.articulations[ai].total_dof > 0:
+                    self._artic_workspaces[ai].ensure_links_and_dofs(n_links, self.articulations[ai].total_dof)
+                    self._artic_workspaces[ai].contacts.clear()
+                    _ = self._artic_workspaces[ai].solve_contacts_delassus(self.articulations[ai], sub_h_d, 8)
                 continue
 
             self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
@@ -3414,11 +3423,12 @@ struct PhysicsWorld(Resource, Movable):
                         self.wake(bs_s)
                         self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
 
-        # Phase 2: Pairwise Articulation-vs-Articulation Bilateral Delassus
+        # Phase 2: Pairwise Articulation-vs-Articulation Bilateral Delassus with Cross-Substep Warm-Start
         # `G = J_A M_A^{-1} J_A^T + J_B M_B^{-1} J_B^T` (#040)
         if n_art >= 2:
             var pair_ws = ArticPairWorkspace()
             swap(pair_ws, self._artic_pair_ws)
+            pair_ws.begin_substep()
             for ai in range(n_art):
                 var n_cols_a = len(self.articulations[ai].colliders)
                 var n_links_a = len(self.articulations[ai].links)
@@ -3476,6 +3486,7 @@ struct PhysicsWorld(Resource, Movable):
                                 pair_ws.add_pair_contact(
                                     la, lb, cp_w, n_a, Float64(cp.depth), mu_ab, rest_ab,
                                     self._artic_workspaces[ai].fk, self._artic_workspaces[bi].fk, inv_pts_ab,
+                                    ai, bi,
                                 )
                     if len(pair_ws.contacts) > 0:
                         var art_a = FeatherstoneArticulation("")
@@ -3487,6 +3498,7 @@ struct PhysicsWorld(Resource, Movable):
                         )
                         swap(art_a, self.articulations[ai])
                         swap(ws_a, self._artic_workspaces[ai])
+            pair_ws.end_substep()
             swap(pair_ws, self._artic_pair_ws)
 
         # Phase 3: Integrate all articulations via zero-alloc workspace ABA & record realized drive torques
@@ -9066,6 +9078,15 @@ struct PhysicsWorld(Resource, Movable):
                 w.u64(bitcast[DType.uint64](ws.warm_prev_imp[k].y))
                 w.u64(bitcast[DType.uint64](ws.warm_prev_imp[k].z))
 
+        # 12. Phase 2 pairwise articulation-vs-articulation warm-start cache (WORLD_BLOB_VERSION >= 9) (#040)
+        var n_pw = min(len(self._artic_pair_ws.warm_prev_keys), len(self._artic_pair_ws.warm_prev_imp))
+        w.integer(n_pw)
+        for k in range(n_pw):
+            w.integer(self._artic_pair_ws.warm_prev_keys[k])
+            w.u64(bitcast[DType.uint64](self._artic_pair_ws.warm_prev_imp[k].x))
+            w.u64(bitcast[DType.uint64](self._artic_pair_ws.warm_prev_imp[k].y))
+            w.u64(bitcast[DType.uint64](self._artic_pair_ws.warm_prev_imp[k].z))
+
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -9408,6 +9429,7 @@ struct PhysicsWorld(Resource, Movable):
         self._gjk_hints.clear()
         for wi in range(len(self._artic_workspaces)):
             self._artic_workspaces[wi].clear_warm_cache()
+        self._artic_pair_ws.clear_warm_cache()
         if ver >= 8:
             var n_hints = r.integer()
             if r.failed or n_hints < 0 or n_hints > (1 << 16):
@@ -9432,6 +9454,17 @@ struct PhysicsWorld(Resource, Movable):
                     var wz = bitcast[DType.float64](r.u64())
                     self._artic_workspaces[wi].warm_prev_keys.append(wk)
                     self._artic_workspaces[wi].warm_prev_imp.append(Vec3d(wx, wy, wz))
+        if ver >= 9:
+            var n_pw = r.integer()
+            if r.failed or n_pw < 0 or n_pw > (1 << 14):
+                raise Error("physics world blob: invalid articulation pair warm-cache count")
+            for _ in range(n_pw):
+                var wk = r.integer()
+                var wx = bitcast[DType.float64](r.u64())
+                var wy = bitcast[DType.float64](r.u64())
+                var wz = bitcast[DType.float64](r.u64())
+                self._artic_pair_ws.warm_prev_keys.append(wk)
+                self._artic_pair_ws.warm_prev_imp.append(Vec3d(wx, wy, wz))
 
         r.leave()
 

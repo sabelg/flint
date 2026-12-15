@@ -276,8 +276,9 @@ struct BrushStrokeResult(Copyable, Movable):
 
 struct BrushToolState(Movable, Resource):
     """Live Viewport Brush state wired into `ViewportHud`, `studio_ui_panels`, and MCP v2.
-    Persists `GpuSdfVolume` and zero-readback `SharedGpuBuffer`s (`verts`, `indices`, `indirect_cmd`)
-    across strokes so GPU SDF sculpting never reallocates VRAM or drops to `bricks_per_axis=4` readback."""
+    Persists `GpuSdfVolume` and zero-readback `SharedGpuBuffer`s (`verts`, `indices`, `indirect_cmd`,
+    `chunk_indirect`) across strokes so GPU SDF sculpting never reallocates VRAM or drops to
+    `bricks_per_axis=4` readback (#075)."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F42525553)
 
     var active: Bool
@@ -305,6 +306,7 @@ struct BrushToolState(Movable, Resource):
     var gpu_sdf_verts: SharedGpuBuffer
     var gpu_sdf_indices: SharedGpuBuffer
     var gpu_sdf_indirect_cmd: SharedGpuBuffer
+    var gpu_sdf_chunk_indirect: SharedGpuBuffer
     var gpu_sdf_desc: SdfZeroReadbackDescriptor
     var ai_lasso: AiLassoRegion
     var csg_level: BrushLevel
@@ -340,6 +342,7 @@ struct BrushToolState(Movable, Resource):
         self.gpu_sdf_verts = SharedGpuBuffer()
         self.gpu_sdf_indices = SharedGpuBuffer()
         self.gpu_sdf_indirect_cmd = SharedGpuBuffer()
+        self.gpu_sdf_chunk_indirect = SharedGpuBuffer()
         self.gpu_sdf_desc = SdfZeroReadbackDescriptor()
         self.ai_lasso = AiLassoRegion()
         self.csg_level = BrushLevel("studio_whitebox")
@@ -356,7 +359,8 @@ struct BrushToolState(Movable, Resource):
         bmax: Vec3,
         vk_opt: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None,
     ) raises -> Bool:
-        """Lazily initializes persistent `GpuSdfVolume` and 3 `SharedGpuBuffer`s (`verts`, `indices`, `indirect_cmd`)."""
+        """Lazily initializes persistent `GpuSdfVolume` and 4 `SharedGpuBuffer`s (`verts`, `indices`,
+        `indirect_cmd`, `chunk_indirect`) for zero-readback `<=255`-tri chunked indirect rendering (#075)."""
         if not self.gpu_sdf_volume:
             if self.sdf_graph.root < 0:
                 return False
@@ -371,6 +375,7 @@ struct BrushToolState(Movable, Resource):
         ref vol = self.gpu_sdf_volume.value()
         var need_vert_floats = max(SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS, vol.brick_capacity * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
         var need_idx_words = max(SDF_BRICK_CELLS * 18, vol.brick_capacity * SDF_BRICK_CELLS * 18)
+        var need_chunk_words = max(5, vol.max_indirect_chunks * 5)
         if vk_opt:
             ref vk = vk_opt.value()[unsafe_offset=0]
             if self.gpu_sdf_verts.num_floats < need_vert_floats:
@@ -385,6 +390,10 @@ struct BrushToolState(Movable, Resource):
                 self.gpu_sdf_indirect_cmd = SharedGpuBuffer.from_vulkan(
                     vk, 5, try_zero_copy=True, try_max_gpu=True, shared_ctx=ctx
                 )
+            if self.gpu_sdf_chunk_indirect.num_floats < need_chunk_words:
+                self.gpu_sdf_chunk_indirect = SharedGpuBuffer.from_vulkan(
+                    vk, need_chunk_words, try_zero_copy=True, try_max_gpu=True, shared_ctx=ctx
+                )
         return True
 
     def apply_persistent_gpu_sdf_strokes(
@@ -394,9 +403,11 @@ struct BrushToolState(Movable, Resource):
         bmin: Vec3,
         bmax: Vec3,
         vk_opt: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None,
+        shared_chunk_indirect_out: Int = 0,
     ) raises -> SdfZeroReadbackDescriptor:
         """Applies new brush strokes `[start_op_idx .. len(sdf_ops))` onto persistent GPU VRAM
-        and extracts compacted Dual-Contouring surface into persistent `SharedGpuBuffer`s with zero CPU readback."""
+        and extracts compacted Dual-Contouring surface + `<=255`-tri chunked indirect commands
+        directly into persistent `SharedGpuBuffer`s with zero CPU readback (#075)."""
         if not self.ensure_persistent_gpu_sdf(ctx, bmin, bmax, vk_opt):
             return SdfZeroReadbackDescriptor()
         ref vol = self.gpu_sdf_volume.value()
@@ -423,11 +434,18 @@ struct BrushToolState(Movable, Resource):
             pind = Pointer[SharedGpuBuffer, MutAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.gpu_sdf_indirect_cmd))
             )
+        var pchunk: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
+        if self.gpu_sdf_chunk_indirect.has_gpu_device_memory():
+            pchunk = Pointer[SharedGpuBuffer, MutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=self.gpu_sdf_chunk_indirect))
+            )
         var desc = self.gpu_sdf_volume.value().extract_surface_zero_readback(
             shared_verts_out=pv,
             shared_indices_out=pi,
             shared_indirect_out=pind,
             readback_triangle_count=False,
+            shared_chunk_indirect_out=pchunk,
+            shared_chunk_indirect_ptr=shared_chunk_indirect_out,
         )
         self.gpu_sdf_desc = desc
         return desc

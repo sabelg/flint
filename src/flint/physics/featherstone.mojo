@@ -58,6 +58,19 @@ struct ArticulatedContact(Copyable, ImplicitlyCopyable, Movable):
         return self.normal_out * self.lambda_n + self.t1 * self.lambda_t1 + self.t2 * self.lambda_t2
 
 
+@fieldwise_init
+struct ArticulatedJointLimit(Copyable, ImplicitlyCopyable, Movable):
+    """Single active 1-DOF unilateral joint limit constraint (`sign * qd >= target_v`) solved
+    directly inside the coupled Featherstone Delassus matrix alongside contacts (#040)."""
+    var link_idx: Int
+    var dof_idx: Int
+    var sign: Float64
+    var dist: Float64
+    var init_v: Float64
+    var target_v: Float64
+    var lambda_l: Float64
+
+
 @always_inline
 def _orthonormal_basis_d(n: Vec3d) -> Tuple[Vec3d, Vec3d]:
     var ref_v = Vec3d(1.0, 0.0, 0.0) if abs(n.x) < 0.85 else Vec3d(0.0, 1.0, 0.0)
@@ -97,6 +110,15 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     var init_vn: List[Float64]
     var init_vt1: List[Float64]
     var init_vt2: List[Float64]
+    # Active 1-DOF joint limits solved directly inside the coupled Delassus matrix (#040)
+    var active_limits: List[ArticulatedJointLimit]
+    var limit_dq: List[Float64]
+    var delassus_ll: List[Float64]
+    var delassus_lcn: List[Float64]
+    var delassus_lct1: List[Float64]
+    var delassus_lct2: List[Float64]
+    var limit_rows_solved: Int
+    var last_limit_count: Int
     var cand_slots: List[Int]
     var solve_count: Int
     var aba_ws_calls: Int
@@ -137,6 +159,14 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self.init_vn = List[Float64]()
         self.init_vt1 = List[Float64]()
         self.init_vt2 = List[Float64]()
+        self.active_limits = List[ArticulatedJointLimit]()
+        self.limit_dq = List[Float64]()
+        self.delassus_ll = List[Float64]()
+        self.delassus_lcn = List[Float64]()
+        self.delassus_lct1 = List[Float64]()
+        self.delassus_lct2 = List[Float64]()
+        self.limit_rows_solved = 0
+        self.last_limit_count = 0
         self.cand_slots = List[Int]()
         self.solve_count = 0
         self.aba_ws_calls = 0
@@ -284,6 +314,28 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self._aba_forward_dynamics_core(
             art, art.q, True, art.qd, True, art.tau, Vec3d(), 1, art.ext_forces, 0.0
         )
+
+    def _aba_unit_torque_ws(mut self, art: FeatherstoneArticulation, dof_idx: Int, sign: Float64):
+        """Zero-allocation ABA unit-generalized-impulse response `M(q)^{-1} (sign * e_dof)`
+        for Delassus joint-limit rows (with `unit_forces` all zero, `qd = 0`, `gravity = 0`) (#040)."""
+        var n_links = len(art.links)
+        var dof = art.total_dof
+        if n_links == 0 or dof == 0:
+            self.ensure_aba_buffers(n_links, dof)
+            return
+        if len(self.tau_zero) < dof:
+            self.tau_zero.resize(dof, 0.0)
+        else:
+            self.tau_zero.shrink(dof)
+        if len(self.unit_forces) < n_links:
+            self.unit_forces.resize(n_links, SpatialVec6())
+        self.tau_zero[dof_idx] = sign
+        self.aba_ws_calls += 1
+        _run_aba_forward_dynamics_core(
+            art, art.q, True, art.qd, False, self.tau_zero, Vec3d(),
+            self.unit_forces, 0.0, self.aba_scratch, self.aba_qdd,
+        )
+        self.tau_zero[dof_idx] = 0.0
 
     def _propagate_aba_qdd_to_dv(mut self, art: FeatherstoneArticulation):
         """Propagates `self.aba_qdd` into `self.dv_links` using cached `self.x_up`."""
@@ -453,6 +505,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         + self.step_scratch.rk_k4[j]
                     )
                     art.qdd[j] = self.step_scratch.rk_k1[j]
+                _ = self.solve_joint_limits_delassus(art, h, 8)
             else:
                 self._aba_forward_dynamics_core(
                     art, art.q, False, art.qd, False, art.tau, gravity, ext_src, art.ext_forces, h
@@ -461,6 +514,9 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     var qdd_j = self.aba_qdd[j]
                     art.qdd[j] = qdd_j
                     art.qd[j] += qdd_j * h
+                # Resolve active 1-DOF joint limits inside the Delassus matrix G_LL = J_L M(q)^{-1} J_L^T
+                # BEFORE integrating q (eliminating post-hoc velocity-clamping energy drift, #040)
+                _ = self.solve_joint_limits_delassus(art, h, 8)
                 art._integrate_q_inplace(h)
             for i in range(len(art.links)):
                 ref lk = art.links[i]
@@ -468,12 +524,8 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     var off = lk.q_offset
                     if art.q[off] < lk.q_min:
                         art.q[off] = lk.q_min
-                        if art.qd[off] < 0.0:
-                            art.qd[off] = 0.0
                     elif art.q[off] > lk.q_max:
                         art.q[off] = lk.q_max
-                        if art.qd[off] > 0.0:
-                            art.qd[off] = 0.0
 
     def prepare_kinematics(mut self, art: FeatherstoneArticulation):
         """Computes `x_up`, `fk`, and `v_links` in-place with zero heap allocations."""
@@ -686,28 +738,150 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.init_vt1.shrink(k)
             self.init_vt2.shrink(k)
 
+    def _ensure_limit_buffers(mut self, l_cnt: Int, k: Int, dof: Int):
+        var ld = l_cnt * dof
+        var ll = l_cnt * l_cnt
+        var lk = l_cnt * k
+        if len(self.limit_dq) < ld:
+            self.limit_dq.resize(ld, 0.0)
+        else:
+            self.limit_dq.shrink(ld)
+        if len(self.delassus_ll) < ll:
+            self.delassus_ll.resize(ll, 0.0)
+        else:
+            self.delassus_ll.shrink(ll)
+        if len(self.delassus_lcn) < lk:
+            self.delassus_lcn.resize(lk, 0.0)
+            self.delassus_lct1.resize(lk, 0.0)
+            self.delassus_lct2.resize(lk, 0.0)
+        else:
+            self.delassus_lcn.shrink(lk)
+            self.delassus_lct1.shrink(lk)
+            self.delassus_lct2.shrink(lk)
+
+    def _collect_active_joint_limits(mut self, art: FeatherstoneArticulation, safe_h: Float64) -> Int:
+        """Collects all currently violated or speculatively-crossed (within `safe_h`) 1-DOF joint
+        limits into `self.active_limits` for coupled Delassus resolution (#040)."""
+        self.active_limits.clear()
+        var n_links = len(art.links)
+        for i in range(n_links):
+            ref lk = art.links[i]
+            if not lk.has_limits or lk.dof != 1:
+                continue
+            var off = lk.q_offset
+            var qi = art.q[off]
+            var qdi = art.qd[off]
+            var dist_lo = qi - lk.q_min
+            if dist_lo < 0.0 or (dist_lo + safe_h * qdi) < 0.0:
+                var tv_lo = (-dist_lo / safe_h) if dist_lo >= 0.0 else (0.20 * (-dist_lo) / safe_h)
+                self.active_limits.append(ArticulatedJointLimit(i, off, 1.0, dist_lo, qdi, tv_lo, 0.0))
+            var dist_hi = lk.q_max - qi
+            if dist_hi < 0.0 or (dist_hi - safe_h * qdi) < 0.0:
+                var tv_hi = (-dist_hi / safe_h) if dist_hi >= 0.0 else (0.20 * (-dist_hi) / safe_h)
+                self.active_limits.append(ArticulatedJointLimit(i, off, -1.0, dist_hi, -qdi, tv_hi, 0.0))
+        return len(self.active_limits)
+
+    def solve_joint_limits_delassus(
+        mut self,
+        mut art: FeatherstoneArticulation,
+        sub_h: Float64,
+        pgs_iters: Int = 8,
+    ) -> Int:
+        """Assembles the exact active joint-limit Delassus block `G_LL = J_L M(q)^{-1} J_L^T`
+        via zero-alloc ABA unit-torque responses, runs unilateral PGS (`lambda_l >= 0`), and
+        applies coupled `delta_qd = M(q)^{-1} J_L^T lambda_L` to ALL DOFs without disturbing
+        contact buffers or warm caches (#040)."""
+        var dof = art.total_dof
+        if dof == 0 or len(art.links) == 0:
+            return 0
+        var safe_h = max(1.0e-4, sub_h)
+        var l_cnt = self._collect_active_joint_limits(art, safe_h)
+        if l_cnt == 0:
+            return 0
+        if len(self.dq_accum) < dof:
+            self.dq_accum.resize(dof, 0.0)
+        else:
+            self.dq_accum.shrink(dof)
+        for d in range(dof):
+            self.dq_accum[d] = 0.0
+        self._ensure_limit_buffers(l_cnt, 0, dof)
+        for l in range(l_cnt):
+            var dl = self.active_limits[l].dof_idx
+            var sl = self.active_limits[l].sign
+            self._aba_unit_torque_ws(art, dl, sl)
+            var base = l * dof
+            for d in range(dof):
+                self.limit_dq[base + d] = self.aba_qdd[d]
+            for r in range(l_cnt):
+                var dr = self.active_limits[r].dof_idx
+                var sr = self.active_limits[r].sign
+                var g_rl = sr * self.aba_qdd[dr]
+                if r == l and g_rl < 1.0e-8:
+                    g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
+                self.delassus_ll[r * l_cnt + l] = g_rl
+
+        var n_iters = max(1, pgs_iters)
+        for _ in range(n_iters):
+            for l in range(l_cnt):
+                var diag_l = max(1.0e-7, self.delassus_ll[l * l_cnt + l])
+                var vl_cur = self.active_limits[l].init_v
+                for m in range(l_cnt):
+                    vl_cur += self.delassus_ll[l * l_cnt + m] * self.active_limits[m].lambda_l
+                var new_ll = max(0.0, self.active_limits[l].lambda_l + (self.active_limits[l].target_v - vl_cur) / diag_l)
+                self.active_limits[l].lambda_l = new_ll
+
+        for l in range(l_cnt):
+            var ll = self.active_limits[l].lambda_l
+            if ll > 0.0:
+                var base = l * dof
+                for d in range(dof):
+                    self.dq_accum[d] += self.limit_dq[base + d] * ll
+        for d in range(dof):
+            art.qd[d] += self.dq_accum[d]
+        if len(self.x_up) == len(art.links):
+            self.refresh_velocities(art)
+        self.limit_rows_solved += l_cnt
+        self.last_limit_count = l_cnt
+        return l_cnt
+
     def solve_contacts_delassus(
         mut self,
         mut art: FeatherstoneArticulation,
         sub_h: Float64,
         pgs_iters: Int = 8,
     ) -> Int:
-        """Computes the articulated Delassus matrix `G = J M(q)^{-1} J^T + W_body` once for
-        all `K` collected contacts (including bilateral `J_a - J_b` self-collisions), warm-starts
+        """Computes the coupled articulated Delassus matrix `G = J M(q)^{-1} J^T + W_body` once
+        for all `K` collected contacts (including bilateral `J_a - J_b` self-collisions) AND all
+        `L` active 1-DOF joint-limit rows (`G_cc`, `G_cL`, `G_Lc`, `G_LL`), warm-starts contact
         impulses from the previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`,
-        runs `pgs_iters` coupled Projected Gauss-Seidel normal + Coulomb friction impulse sweeps,
-        updates `art.qd` & `self.v_links` in-place, and accumulates stabilization wrenches into
-        `self.step_ext`. Returns the number of solved contacts."""
+        runs `pgs_iters` coupled Projected Gauss-Seidel normal + Coulomb friction + joint-limit
+        impulse sweeps, updates `art.qd` & `self.v_links` in-place, and accumulates stabilization
+        wrenches into `self.step_ext`. Returns the number of solved contacts `K` (#040)."""
         var k = len(self.contacts)
         var dof = art.total_dof
-        if k == 0 or dof == 0:
+        var safe_h = max(1.0e-4, sub_h)
+        if dof == 0:
             self.warm_prev_keys.clear()
             self.warm_prev_imp.clear()
+            self.last_limit_count = 0
+            return 0
+        var l_cnt = self._collect_active_joint_limits(art, safe_h)
+        if k == 0 and l_cnt == 0:
+            self.warm_prev_keys.clear()
+            self.warm_prev_imp.clear()
+            self.last_limit_count = 0
             return 0
         var n_links = len(art.links)
-        self._ensure_contact_buffers(k, dof)
+        if len(self.dq_accum) < dof:
+            self.dq_accum.resize(dof, 0.0)
+        else:
+            self.dq_accum.shrink(dof)
         for d in range(dof):
             self.dq_accum[d] = 0.0
+        if k > 0:
+            self._ensure_contact_buffers(k, dof)
+        if l_cnt > 0:
+            self._ensure_limit_buffers(l_cnt, k, dof)
 
         # 1. Compute unit-impulse ABA responses M(q)^{-1} J_c^T ONCE per contact step
         for c in range(k):
@@ -800,9 +974,30 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             if lib >= 0:
                 self.unit_forces[lib] = SpatialVec6()
 
+        # 1.25. Assemble active joint-limit Delassus rows G_LL and symmetric cross-blocks G_Lc = G_cL^T (#040)
+        for l in range(l_cnt):
+            var dl = self.active_limits[l].dof_idx
+            var sl = self.active_limits[l].sign
+            self._aba_unit_torque_ws(art, dl, sl)
+            var base_l = l * dof
+            for d in range(dof):
+                self.limit_dq[base_l + d] = self.aba_qdd[d]
+            for r in range(l_cnt):
+                var dr = self.active_limits[r].dof_idx
+                var sr = self.active_limits[r].sign
+                var g_rl = sr * self.aba_qdd[dr]
+                if r == l and g_rl < 1.0e-8:
+                    g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
+                self.delassus_ll[r * l_cnt + l] = g_rl
+            # Exact symmetry: (J_c M^{-1} J_l^T)[c, l] == (J_l M^{-1} J_c^T)[l, c] == s_l * contact_dq[c, d_l]
+            for c in range(k):
+                self.delassus_lcn[l * k + c] = sl * self.contact_dq_n[c * dof + dl]
+                self.delassus_lct1[l * k + c] = sl * self.contact_dq_t1[c * dof + dl]
+                self.delassus_lct2[l * k + c] = sl * self.contact_dq_t2[c * dof + dl]
+
         # 1.5. Warm-start PGS impulses from previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`
         var n_prev_warm = len(self.warm_prev_keys)
-        if n_prev_warm > 0 and self.warm_start_scale > 0.0:
+        if k > 0 and n_prev_warm > 0 and self.warm_start_scale > 0.0:
             for c in range(k):
                 var wkey = self.contacts[c].warm_key
                 for wi in range(n_prev_warm):
@@ -828,13 +1023,12 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         self.warm_start_hits += 1
                         break
 
-        # 2. Iterative Projected Gauss-Seidel (PGS) solve over the articulated Delassus matrix
-        var safe_h = max(1.0e-4, sub_h)
+        # 2. Iterative coupled Projected Gauss-Seidel (PGS) over Contacts + Active Joint Limits
         var n_iters = max(1, pgs_iters)
         for _ in range(n_iters):
             for c in range(k):
                 var diag_n = max(1.0e-7, self.delassus_nn[c * k + c])
-                # Coupled normal velocity from all K contacts via Delassus row c
+                # Coupled normal velocity from all K contacts + all L active joint limits
                 var vn_cur = self.init_vn[c]
                 for j in range(k):
                     vn_cur += (
@@ -842,6 +1036,8 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         + self.delassus_nt1[c * k + j] * self.contacts[j].lambda_t1
                         + self.delassus_nt2[c * k + j] * self.contacts[j].lambda_t2
                     )
+                for l in range(l_cnt):
+                    vn_cur += self.delassus_lcn[l * k + c] * self.active_limits[l].lambda_l
                 var bias_v = 0.25 * max(0.0, self.contacts[c].depth - 0.002) / safe_h
                 var rest_v = -self.contacts[c].restitution * self.init_vn[c] if self.init_vn[c] < -0.15 else 0.0
                 var target_vn = max(bias_v, rest_v)
@@ -855,12 +1051,15 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 if mu > 0.0 and new_ln > 0.0:
                     var diag_t1 = max(1.0e-7, self.delassus_t1t1[c])
                     var diag_t2 = max(1.0e-7, self.delassus_t2t2[c])
-                    # Include normal-to-tangent cross coupling using symmetric Delassus transpose
+                    # Include normal-to-tangent and joint-limit-to-tangent cross coupling
                     var vt1_cur = self.init_vt1[c] + diag_t1 * self.contacts[c].lambda_t1
                     var vt2_cur = self.init_vt2[c] + diag_t2 * self.contacts[c].lambda_t2
                     for j in range(k):
                         vt1_cur += self.delassus_nt1[j * k + c] * self.contacts[j].lambda_n
                         vt2_cur += self.delassus_nt2[j * k + c] * self.contacts[j].lambda_n
+                    for l in range(l_cnt):
+                        vt1_cur += self.delassus_lct1[l * k + c] * self.active_limits[l].lambda_l
+                        vt2_cur += self.delassus_lct2[l * k + c] * self.active_limits[l].lambda_l
                     var lt1 = self.contacts[c].lambda_t1 - vt1_cur / diag_t1
                     var lt2 = self.contacts[c].lambda_t2 - vt2_cur / diag_t2
                     var max_lt = mu * new_ln
@@ -875,7 +1074,28 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     self.contacts[c].lambda_t1 = 0.0
                     self.contacts[c].lambda_t2 = 0.0
 
-        # 3. Apply converged generalized impulses to `art.qd`, refresh `v_links`, add steady support wrenches & cache warm impulses
+            # Active 1-DOF joint-limit rows coupled with all K contacts & L limits in the same sweep
+            for l in range(l_cnt):
+                var diag_l = max(1.0e-7, self.delassus_ll[l * l_cnt + l])
+                var vl_cur = self.active_limits[l].init_v
+                var row_lc = l * k
+                for j in range(k):
+                    vl_cur += (
+                        self.delassus_lcn[row_lc + j] * self.contacts[j].lambda_n
+                        + self.delassus_lct1[row_lc + j] * self.contacts[j].lambda_t1
+                        + self.delassus_lct2[row_lc + j] * self.contacts[j].lambda_t2
+                    )
+                var row_ll = l * l_cnt
+                for m in range(l_cnt):
+                    vl_cur += self.delassus_ll[row_ll + m] * self.active_limits[m].lambda_l
+                var new_ll = max(
+                    0.0,
+                    self.active_limits[l].lambda_l + (self.active_limits[l].target_v - vl_cur) / diag_l,
+                )
+                self.active_limits[l].lambda_l = new_ll
+
+        # 3. Apply converged contact + joint-limit generalized impulses to `art.qd`, refresh `v_links`,
+        #    add steady support wrenches & cache warm impulses
         self.warm_cur_keys.clear()
         self.warm_cur_imp.clear()
         for c in range(k):
@@ -905,14 +1125,23 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 if lib >= 0:
                     self.step_ext[lib] = self.step_ext[lib] - wrench
 
+        for l in range(l_cnt):
+            var ll = self.active_limits[l].lambda_l
+            if ll > 0.0:
+                var base_l = l * dof
+                for d in range(dof):
+                    self.dq_accum[d] += self.limit_dq[base_l + d] * ll
+
         swap(self.warm_prev_keys, self.warm_cur_keys)
         swap(self.warm_prev_imp, self.warm_cur_imp)
 
         for d in range(dof):
             art.qd[d] += self.dq_accum[d]
-        self.refresh_velocities(art)
+        if len(self.x_up) == n_links:
+            self.refresh_velocities(art)
         self.solve_count += 1
-        _ = n_links
+        self.limit_rows_solved += l_cnt
+        self.last_limit_count = l_cnt
         return k
 
 
@@ -935,12 +1164,16 @@ struct ArticPairContact(Copyable, ImplicitlyCopyable, Movable):
     var lambda_n: Float64
     var lambda_t1: Float64
     var lambda_t2: Float64
+    var warm_key: Int
+
+    def net_world_impulse(self) -> Vec3d:
+        return self.normal_a * self.lambda_n + self.t1 * self.lambda_t1 + self.t2 * self.lambda_t2
 
 
 struct ArticPairWorkspace(Copyable, Movable):
     """Reusable zero-allocation pairwise articulation-vs-articulation Delassus PGS solver
-    assembling exact `G = J_A M_A^{-1} J_A^T + J_B M_B^{-1} J_B^T` across two interacting
-    Featherstone robots/ragdolls (#040)."""
+    assembling exact `G = J_A M_A^{-1} J_A^T + J_B M_B^{-1} J_B^T` with cross-substep
+    impulse warm-start caching across two interacting Featherstone robots/ragdolls (#040)."""
     var contacts: List[ArticPairContact]
     var dq_a_n: List[Float64]
     var dq_a_t1: List[Float64]
@@ -958,6 +1191,14 @@ struct ArticPairWorkspace(Copyable, Movable):
     var init_vn: List[Float64]
     var init_vt1: List[Float64]
     var init_vt2: List[Float64]
+    # Cross-substep impulse warm-start cache keyed by `(pair_id_a, pair_id_b, link_idx_a, link_idx_b, ord)` (#040)
+    var warm_prev_keys: List[Int]
+    var warm_prev_imp: List[Vec3d]
+    var warm_cur_keys: List[Int]
+    var warm_cur_imp: List[Vec3d]
+    var warm_start_hits: Int
+    var warm_start_scale: Float64
+    var _in_substep: Bool
     var pair_solve_count: Int
     var pair_contacts_solved: Int
 
@@ -979,11 +1220,51 @@ struct ArticPairWorkspace(Copyable, Movable):
         self.init_vn = List[Float64]()
         self.init_vt1 = List[Float64]()
         self.init_vt2 = List[Float64]()
+        self.warm_prev_keys = List[Int]()
+        self.warm_prev_imp = List[Vec3d]()
+        self.warm_cur_keys = List[Int]()
+        self.warm_cur_imp = List[Vec3d]()
+        self.warm_start_hits = 0
+        self.warm_start_scale = 0.85
+        self._in_substep = False
         self.pair_solve_count = 0
         self.pair_contacts_solved = 0
 
     def clear_contacts(mut self):
         self.contacts.clear()
+
+    def clear_warm_cache(mut self):
+        """Clears cached pairwise warm-start impulses (used on reset / rollback)."""
+        self.warm_prev_keys.clear()
+        self.warm_prev_imp.clear()
+        self.warm_cur_keys.clear()
+        self.warm_cur_imp.clear()
+        self._in_substep = False
+
+    def begin_substep(mut self):
+        """Starts a Phase 2 multi-pair substep sweep, preserving `warm_prev_*` from the prior substep."""
+        self.warm_cur_keys.clear()
+        self.warm_cur_imp.clear()
+        self._in_substep = True
+
+    def end_substep(mut self):
+        """Commits all pairwise warm-start impulses accumulated during this substep for the next substep."""
+        swap(self.warm_prev_keys, self.warm_cur_keys)
+        swap(self.warm_prev_imp, self.warm_cur_imp)
+        self._in_substep = False
+
+    def _make_pair_warm_key(self, pair_id_a: Int, pair_id_b: Int, link_idx_a: Int, link_idx_b: Int) -> Int:
+        var ord_idx = 0
+        for i in range(len(self.contacts)):
+            if self.contacts[i].link_idx_a == link_idx_a and self.contacts[i].link_idx_b == link_idx_b:
+                ord_idx += 1
+        return (
+            ((pair_id_a & 0xFFF) << 50)
+            | ((pair_id_b & 0xFFF) << 38)
+            | ((link_idx_a & 0x3FFF) << 24)
+            | ((link_idx_b & 0x3FFF) << 10)
+            | (ord_idx & 0x3FF)
+        )
 
     def add_pair_contact(
         mut self,
@@ -997,10 +1278,13 @@ struct ArticPairWorkspace(Copyable, Movable):
         fk_a: List[SpatialTransform],
         fk_b: List[SpatialTransform],
         inv_pt_weight: Float64 = 1.0,
+        pair_id_a: Int = 0,
+        pair_id_b: Int = 1,
     ):
         var local_a = fk_a[link_idx_a].E.mul_vec(point_w - fk_a[link_idx_a].r)
         var local_b = fk_b[link_idx_b].E.mul_vec(point_w - fk_b[link_idx_b].r)
         var basis = _orthonormal_basis_d(normal_a)
+        var wkey = self._make_pair_warm_key(pair_id_a, pair_id_b, link_idx_a, link_idx_b)
         self.contacts.append(
             ArticPairContact(
                 link_idx_a=link_idx_a,
@@ -1018,6 +1302,7 @@ struct ArticPairWorkspace(Copyable, Movable):
                 lambda_n=0.0,
                 lambda_t1=0.0,
                 lambda_t2=0.0,
+                warm_key=wkey,
             )
         )
 
@@ -1227,6 +1512,34 @@ struct ArticPairWorkspace(Copyable, Movable):
             if dof_b > 0:
                 ws_b.unit_forces[lb] = SpatialVec6()
 
+        # 1.5. Warm-start pairwise PGS impulses from previous substep cache (#040)
+        var n_prev_warm = len(self.warm_prev_keys)
+        if n_prev_warm > 0 and self.warm_start_scale > 0.0:
+            for c in range(k):
+                var wkey = self.contacts[c].warm_key
+                for wi in range(n_prev_warm):
+                    if self.warm_prev_keys[wi] == wkey:
+                        var j_prev = self.warm_prev_imp[wi] * self.warm_start_scale
+                        var ln0 = max(0.0, j_prev.dot(self.contacts[c].normal_a))
+                        var lt1_0 = j_prev.dot(self.contacts[c].t1)
+                        var lt2_0 = j_prev.dot(self.contacts[c].t2)
+                        var mu0 = self.contacts[c].friction
+                        if mu0 > 0.0 and ln0 > 0.0:
+                            var max_lt0 = mu0 * ln0
+                            var lt_n0 = sqrt(lt1_0 * lt1_0 + lt2_0 * lt2_0)
+                            if lt_n0 > max_lt0 and lt_n0 > 1.0e-12:
+                                var s0 = max_lt0 / lt_n0
+                                lt1_0 *= s0
+                                lt2_0 *= s0
+                        else:
+                            lt1_0 = 0.0
+                            lt2_0 = 0.0
+                        self.contacts[c].lambda_n = ln0
+                        self.contacts[c].lambda_t1 = lt1_0
+                        self.contacts[c].lambda_t2 = lt2_0
+                        self.warm_start_hits += 1
+                        break
+
         # 2. Coupled Projected Gauss-Seidel (PGS) over G = J_A M_A^-1 J_A^T + J_B M_B^-1 J_B^T
         var safe_h = max(1.0e-4, sub_h)
         var n_iters = max(1, pgs_iters)
@@ -1270,7 +1583,10 @@ struct ArticPairWorkspace(Copyable, Movable):
                     self.contacts[c].lambda_t1 = 0.0
                     self.contacts[c].lambda_t2 = 0.0
 
-        # 3. Apply equal-and-opposite generalized impulses & resting stabilization wrenches to A and B
+        # 3. Apply equal-and-opposite generalized impulses, cache warm impulses & add resting stabilization wrenches
+        if not self._in_substep:
+            self.warm_cur_keys.clear()
+            self.warm_cur_imp.clear()
         for c in range(k):
             var ln = self.contacts[c].lambda_n
             var lt1 = self.contacts[c].lambda_t1
@@ -1289,6 +1605,9 @@ struct ArticPairWorkspace(Copyable, Movable):
                     + self.dq_b_t1[base_b + d] * lt1
                     + self.dq_b_t2[base_b + d] * lt2
                 )
+            if ln > 1.0e-9:
+                self.warm_cur_keys.append(self.contacts[c].warm_key)
+                self.warm_cur_imp.append(self.contacts[c].net_world_impulse())
             var diag_n = max(1.0e-6, self.delassus_nn[c * k + c])
             var eff_m = (1.0 / diag_n) * self.contacts[c].inv_pt_weight
             var f_pen = max(0.0, eff_m * (0.20 / (safe_h * safe_h)) * self.contacts[c].depth)
@@ -1297,6 +1616,10 @@ struct ArticPairWorkspace(Copyable, Movable):
                 var wrench = SpatialVec6(self.contacts[c].point_w.cross(fw), fw)
                 ws_a.step_ext[self.contacts[c].link_idx_a] = ws_a.step_ext[self.contacts[c].link_idx_a] + wrench
                 ws_b.step_ext[self.contacts[c].link_idx_b] = ws_b.step_ext[self.contacts[c].link_idx_b] - wrench
+
+        if not self._in_substep:
+            swap(self.warm_prev_keys, self.warm_cur_keys)
+            swap(self.warm_prev_imp, self.warm_cur_imp)
 
         for d in range(dof_a):
             art_a.qd[d] += self.dq_accum_a[d]

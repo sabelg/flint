@@ -55,11 +55,14 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import World
 from flint.ml.diff_physics import (
     DiffPhysParams,
+    FS_SHAC_MAX_DOFS,
     GpuShacTrainer,
     fit_physics_from_trajectory_featherstone,
     fit_physics_from_trajectory_gpu,
+    fs_shac_policy_param_count,
     verify_fs_aba6_adjoint_fd,
     verify_fs_aba6_param_adjoint_fd,
+    verify_fs_shac_gpu_adjoint_fd,
 )
 from flint.ml.flintgym import (
     BatchedArticulatedWorld,
@@ -78,6 +81,7 @@ from flint.ml.flintgym import (
     update_neural_policies,
 )
 from flint.ml.gpu import FP, try_create_max_context
+from flint.ml.vk_interop import SharedGpuBuffer
 from flint.ml.metatron import G1Sim
 from flint.nav.navmesh import (
     NAV_AREA_NULL,
@@ -144,6 +148,8 @@ from flint.procedural.sdf_gpu import (
     SDF_GPU_CHUNK_MAX_TRIS,
     SDF_GPU_VERT_FLOATS,
 )
+from flint.platform.vulkan import VulkanGpu
+from flint.studio.brush_tool import BRUSH_MODE_SDF, BrushToolState
 from flint.assets.json import parse_json
 from flint.physics.plugin import (
     CharacterControllerComponent,
@@ -3254,6 +3260,286 @@ def test_v17c_cutover() raises:
     print("[PASS] v17-C Cutover: Workspace RK4 Featherstone & Pairwise Artic-vs-Artic Delassus (#040), Direct <=255-Tri Chunked Indirect & Shorter-Diag SDF (#075) & Zero std.math Trig in Physics (#021)")
 
 
+def test_v18c_cutover() raises:
+    # 1. #040: Featherstone Joint Limits Inside Delassus (Passive Energy + Off-Diagonal Coupling)
+    var g0 = Vec3d(0.0, 0.0, 0.0)
+    var rod = SpatialInertia.from_box(Float64(1.5), Vec3d(0.06, 0.45, 0.06), Vec3d(0.0, -0.45, 0.0))
+    var x0 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.0, 0.0))
+    var x1 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.9, 0.0))
+    var lim_art = FeatherstoneArticulation("v18c_delassus_limits")
+    _ = lim_art.add_link(ArticulationLink("p0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod))
+    var l1 = lim_art.add_link(ArticulationLink("p1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod))
+    lim_art.links[l1].has_limits = True
+    lim_art.links[l1].q_min = Float64(-1.2)
+    lim_art.links[l1].q_max = Float64(0.25)
+    lim_art.q[0] = Float64(0.0)
+    lim_art.q[1] = Float64(0.25)    # right on upper limit
+    lim_art.qd[0] = Float64(-2.0)   # coupled velocity regime where naive clamping qd[1]=0 injects KE!
+    lim_art.qd[1] = Float64(4.0)
+
+    var ke_before = lim_art.total_energy(g0)
+    var ws_lim = FeatherstoneWorkspace()
+    ws_lim.prepare_kinematics(lim_art)
+    _ = ws_lim.solve_contacts_delassus(lim_art, Float64(1.0 / 240.0), 8)
+    var ke_after = lim_art.total_energy(g0)
+    assert_true(ws_lim.last_limit_count >= 1 and ws_lim.limit_rows_solved >= 1, "#040: active joint limit must solve inside Delassus")
+    assert_true(abs(lim_art.qd[1]) < Float64(1.0e-5), "#040: Delassus joint limit must halt joint velocity cleanly")
+    assert_true(abs(lim_art.qd[0] - Float64(-2.0)) > Float64(0.05), "#040: Delassus joint limit must transfer M^{-1} recoil impulse to parent joint")
+    assert_true(ke_after <= ke_before + Float64(1.0e-9), "#040: Delassus joint limit must be strictly passive (zero energy injection)")
+
+    # Coupled Contact + Joint Limit solved simultaneously in the same Delassus PGS system
+    var lim_c_art = lim_art.copy()
+    lim_c_art.q[0] = Float64(0.0)
+    lim_c_art.q[1] = Float64(0.25)
+    lim_c_art.qd[0] = Float64(-1.5)
+    lim_c_art.qd[1] = Float64(3.0)
+    var ws_lc = FeatherstoneWorkspace()
+    ws_lc.prepare_kinematics(lim_c_art)
+    var tip_w = ws_lc.fk[l1].r + ws_lc.fk[l1].E.mul_transpose_vec(Vec3d(0.0, -0.9, 0.0))
+    ws_lc.add_contact(
+        l1, -1, True, 0.0, tip_w, Vec3d(0.0, 1.0, 0.0), 0.01, 0.4, 0.0,
+        Vec3(), Vec3d(), 0.0, 0.0, 0.0, 1.0,
+    )
+    var n_c_solved = ws_lc.solve_contacts_delassus(lim_c_art, Float64(1.0 / 240.0), 12)
+    assert_equal(n_c_solved, 1)
+    assert_true(ws_lc.last_limit_count >= 1, "#040: simultaneous contact + joint limit must both solve inside Delassus")
+    assert_true(lim_c_art.qd[1] <= Float64(1.0e-4), "#040: coupled contact + limit must respect joint limit")
+
+    # Multi-step PhysicsWorld integration with limited 2-link pendulum under gravity (no energy drift)
+    var pw_lim = PhysicsWorld(gravity=Float32(9.81))
+    var g_grav = Vec3d(0.0, -9.81, 0.0)
+    var pend_lim = FeatherstoneArticulation("v18c_world_pend_lim")
+    _ = pend_lim.add_link(ArticulationLink("p0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod))
+    var pl1 = pend_lim.add_link(ArticulationLink("p1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod))
+    pend_lim.links[pl1].has_limits = True
+    pend_lim.links[pl1].q_min = Float64(-0.4)
+    pend_lim.links[pl1].q_max = Float64(0.4)
+    pend_lim.q[0] = Float64(0.8)
+    pend_lim.q[1] = Float64(0.35)
+    pend_lim.qd[1] = Float64(2.5)
+    var e_lim0 = pend_lim.total_energy(g_grav)
+    var lim_slot = pw_lim.add_articulation(pend_lim^)
+    for _ in range(30):
+        pw_lim.step(Float32(1.0 / 60.0))
+    var e_lim1 = pw_lim.articulations[lim_slot].total_energy(g_grav)
+    assert_true(pw_lim._artic_workspaces[lim_slot].limit_rows_solved > 0, "#040: PhysicsWorld substep must solve active joint limits inside Delassus")
+    assert_true(
+        pw_lim.articulations[lim_slot].q[1] >= Float64(-0.4 - 1.0e-5)
+        and pw_lim.articulations[lim_slot].q[1] <= Float64(0.4 + 1.0e-5),
+        "#040: Delassus joint limit must keep q within [q_min, q_max]",
+    )
+    assert_true(e_lim1 <= e_lim0 + Float64(0.25), "#040: Delassus joint limit stepping must not suffer upward energy drift")
+
+    # 2. #040: Warm-Started Phase 2 `ArticPairWorkspace` + Deterministic Rollback Snapshot
+    var pw_warm = PhysicsWorld(gravity=Float32(9.81))
+    _ = pw_warm.add_box(Vec3(0.0, -0.5, 0.0), Vec3(8.0, 0.5, 8.0), Float32(0.0))
+    var stack_bot = FeatherstoneArticulation("stack_bot")
+    var sb0 = stack_bot.add_link(
+        ArticulationLink("base_bot", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(3.0, 0.30))
+    )
+    _ = stack_bot.add_link_collider(sb0, 0.30, Vec3d(), 0.6, 0.0)
+    stack_bot.q[4] = 0.29  # resting on y=0 ground
+
+    var stack_top = FeatherstoneArticulation("stack_top")
+    var st0 = stack_top.add_link(
+        ArticulationLink("base_top", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(2.0, 0.30))
+    )
+    _ = stack_top.add_link_collider(st0, 0.30, Vec3d(), 0.6, 0.0)
+    stack_top.q[4] = 0.86  # resting/pressing onto stack_bot (sum radii = 0.60, center dist = 0.57)
+
+    _ = pw_warm.add_articulation(stack_bot^)
+    _ = pw_warm.add_articulation(stack_top^)
+    for _ in range(8):
+        pw_warm.step(Float32(1.0 / 60.0))
+    assert_true(pw_warm._artic_pair_ws.pair_solve_count >= 2, "#040: stacked articulations must trigger multi-substep Phase 2 solves")
+    assert_true(pw_warm._artic_pair_ws.warm_start_hits > 0, "#040: Phase 2 ArticPairWorkspace must hit cross-substep warm-start cache")
+    # Verify v9 snapshot preserves ArticPairWorkspace warm cache bit-for-bit
+    var bw_pair = BlobWriter()
+    pw_warm.serialize(bw_pair)
+    var pw_warm_clone = PhysicsWorld(gravity=Float32(9.81))
+    var br_pair = BlobReader(bw_pair.data.copy())
+    pw_warm_clone.deserialize(br_pair)
+    assert_equal(
+        len(pw_warm_clone._artic_pair_ws.warm_prev_keys),
+        len(pw_warm._artic_pair_ws.warm_prev_keys),
+        "#040: PhysicsWorld v9 snapshot must preserve ArticPairWorkspace warm cache",
+    )
+
+    # 3. #075: Pinned `HostBuffer` Neighbor Upload + `BrushToolState.gpu_sdf_chunk_indirect` Shared Buffer
+    var gpu_ctx18 = try_create_max_context()
+    if gpu_ctx18:
+        ref ctx18 = gpu_ctx18.value()
+        var sg18 = SdfGraph()
+        var r18 = sg18.sphere(Float32(0.55))
+        sg18.set_root(r18)
+        var vol18 = GpuSdfVolume(
+            ctx18, sg18, r18, Vec3(-0.8, -0.8, -0.8), Vec3(0.8, 0.8, 0.8), Float32(0.08)
+        )
+        assert_true(vol18.pinned_neighbor_uploads >= 1, "#075: initial neighbor upload must use pinned HostBuffer")
+        var nbr_up_before = vol18.pinned_neighbor_uploads
+        var syncs_before = vol18.host_sync_count
+        # Additive stroke outside initial brick bounds forces dynamic brick allocation + pinned neighbor upload
+        _ = vol18.apply_brush_stroke(Vec3(0.95, 0.0, 0.0), Float32(0.28), Float32(0.45), SDF_BRUSH_ADD)
+        assert_true(vol18.dynamic_bricks_allocated > 0, "#075: stroke outside bounds must dynamically allocate bricks")
+        assert_true(vol18.pinned_neighbor_uploads > nbr_up_before, "#075: dynamic brick growth must upload neighbors via pinned HostBuffer")
+        assert_equal(vol18.host_sync_count, syncs_before, "#075: pinned neighbor upload must remain non-blocking (zero host syncs)")
+
+        # Wire BrushToolState.gpu_sdf_chunk_indirect through apply_persistent_gpu_sdf_strokes
+        var brush18 = BrushToolState()
+        brush18.mode = BRUSH_MODE_SDF
+        brush18.sdf_graph = sg18.copy()
+        _ = brush18.apply_stamp(Vec3(0.25, 0.1, 0.0), Vec3(0.0, 1.0, 0.0))
+
+        # Test explicit raw device pointer path (`shared_chunk_indirect_out: Int`)
+        var d_ext_chunk = ctx18.enqueue_create_buffer[DType.uint32](4096 * 5)
+        var d_ptr_desc = brush18.apply_persistent_gpu_sdf_strokes(
+            ctx18, 0, Vec3(-0.8, -0.8, -0.8), Vec3(0.8, 0.8, 0.8),
+            None, shared_chunk_indirect_out=Int(d_ext_chunk.unsafe_ptr()),
+        )
+        assert_true(d_ptr_desc.zero_readback_ready)
+        assert_true(d_ptr_desc.chunk_indirect_used_shared_buffer)
+        assert_equal(d_ptr_desc.chunk_indirect_device_ptr, Int(d_ext_chunk.unsafe_ptr()))
+        assert_equal(d_ptr_desc.host_readbacks_performed, 0)
+        ctx18.synchronize()
+        var n_chunks_ext = brush18.gpu_sdf_volume.value().read_active_chunk_count()
+        var n_tris_ext = brush18.gpu_sdf_volume.value().read_triangle_count()
+        assert_true(n_tris_ext > SDF_GPU_CHUNK_MAX_TRIS and n_chunks_ext >= 2)
+        with d_ext_chunk.map_to_host() as h_ec:
+            var idx_sum_ext: UInt32 = 0
+            for ci in range(n_chunks_ext):
+                var ic = h_ec[ci * 5 + 0]
+                assert_true(ic > UInt32(0) and ic <= UInt32(SDF_GPU_CHUNK_MAX_TRIS * 3))
+                assert_equal(h_ec[ci * 5 + 1], UInt32(1))
+                assert_equal(h_ec[ci * 5 + 4], UInt32(ci))
+                idx_sum_ext += ic
+            assert_equal(idx_sum_ext, UInt32(n_tris_ext * 3))
+
+        # Test live Vulkan OPAQUE_FD SharedGpuBuffer `BrushToolState.gpu_sdf_chunk_indirect`
+        var vk18 = VulkanGpu()
+        if vk18.initialize(validate=False, need_discrete=False):
+            var brush_vk = BrushToolState()
+            brush_vk.mode = BRUSH_MODE_SDF
+            brush_vk.sdf_graph = sg18.copy()
+            _ = brush_vk.apply_stamp(Vec3(0.20, 0.15, 0.0), Vec3(0.0, 1.0, 0.0))
+            var vk_ptr = Pointer[VulkanGpu, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=vk18)))
+            var d_vk = brush_vk.apply_persistent_gpu_sdf_strokes(
+                ctx18, 0, Vec3(-0.8, -0.8, -0.8), Vec3(0.8, 0.8, 0.8), vk_ptr
+            )
+            assert_true(d_vk.zero_readback_ready)
+            assert_true(brush_vk.gpu_sdf_chunk_indirect.has_gpu_device_memory(), "#075: BrushToolState.gpu_sdf_chunk_indirect must hold live Vulkan/MAX GPU memory")
+            assert_true(brush_vk.gpu_sdf_chunk_indirect.vk_buffer.vk_buffer != 0, "#075: BrushToolState.gpu_sdf_chunk_indirect must expose valid vk_buffer for renderer slot")
+            assert_true(d_vk.chunk_indirect_used_shared_buffer)
+            assert_equal(d_vk.chunk_indirect_device_ptr, Int(brush_vk.gpu_sdf_chunk_indirect.max_device_ptr()))
+            ctx18.synchronize()
+            var p_sbci = Pointer[SharedGpuBuffer, MutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=brush_vk.gpu_sdf_chunk_indirect))
+            )
+            var sb_cmds = brush_vk.gpu_sdf_volume.value().read_chunk_indirect_commands(p_sbci)
+            var sb_tris = brush_vk.gpu_sdf_volume.value().read_triangle_count()
+            assert_true(len(sb_cmds) >= 2 and sb_tris > SDF_GPU_CHUNK_MAX_TRIS)
+            var sb_idx_sum: UInt32 = 0
+            for ci in range(len(sb_cmds)):
+                assert_true(sb_cmds[ci][0] > UInt32(0) and sb_cmds[ci][0] <= UInt32(SDF_GPU_CHUNK_MAX_TRIS * 3))
+                sb_idx_sum += sb_cmds[ci][0]
+            assert_equal(sb_idx_sum, UInt32(sb_tris * 3))
+            brush_vk.gpu_sdf_verts.destroy_vulkan(vk18)
+            brush_vk.gpu_sdf_indices.destroy_vulkan(vk18)
+            brush_vk.gpu_sdf_indirect_cmd.destroy_vulkan(vk18)
+            brush_vk.gpu_sdf_chunk_indirect.destroy_vulkan(vk18)
+            vk18.close()
+
+        # 4. #045: Raise `FS_SHAC_MAX_DOFS = 48` via Global Device Checkpoint Scratch + 24-DOF & 42-DOF Live GB10 Adjoint FD Parity
+        assert_equal(FS_SHAC_MAX_DOFS, 48, "#045: FS_SHAC_MAX_DOFS must be raised to 48")
+        var cols24 = List[BatchedColliderSpec]()
+        cols24.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+        # 24-DOF 4-limb branched humanoid tree (24 links, 24 revolute DOFs + 6-DOF free base = 30 total DOFs)
+        var world24 = GpuFeatherstoneBatchedWorld(
+            num_envs=4,
+            num_dofs=24,
+            colliders=cols24,
+            dt=Float32(0.01),
+            substeps=2,
+            use_free_base=True,
+            target_vx=Float32(1.0),
+            ball_joints=False,
+        )
+        assert_equal(world24.num_links, 24)
+        assert_equal(world24.num_dofs, 24, "#045: 24-link humanoid tree must have 24 DOFs (>16)")
+        for j in range(24):
+            var b = j // 6
+            var k = j % 6
+            world24.parent_idx[j] = Float32(-1) if k == 0 else Float32(j - 1)
+            world24.link_len[j] = Float32(0.22)
+            world24.link_mass[j] = Float32(2.0)
+            world24.joint_kp[j] = Float32(25.0)
+            world24.joint_kd[j] = Float32(2.5)
+            if k == 0:
+                world24.link_offset[j * 3 + 0] = Float32(-0.2) if (b % 2 == 0) else Float32(0.2)
+                world24.link_offset[j * 3 + 2] = Float32(-0.15) if (b < 2) else Float32(0.15)
+        for env_i in range(world24.num_envs):
+            world24.root_pos[env_i * 3 + 1] = Float32(1.35)
+            world24.root_vel[env_i * 3 + 0] = Float32(0.35)
+            world24.root_angvel[env_i * 3 + 2] = Float32(0.10)
+            for d in range(24):
+                world24.q[env_i * 24 + d] = Float32(0.06) * Float32((d % 5) - 2)
+                world24.qd[env_i * 24 + d] = Float32(0.04) * Float32((d % 3) - 1)
+        var act24 = List[Float32](capacity=24)
+        for d in range(24):
+            act24.append(Float32(0.15) * Float32((d % 4) - 1))
+        var fd24_step = verify_fs_aba6_adjoint_fd(world24, act24)
+        assert_true(fd24_step[2], "#045: 24-DOF 6-DOF ABA step adjoint must pass central FD check")
+        var fd24_param = verify_fs_aba6_param_adjoint_fd(world24, act24)
+        assert_true(fd24_param[2], "#045: 24-DOF SysID parameter adjoint must pass central FD check")
+
+        # Live NVIDIA GB10 GPU checkpointed SHAC rollout + adjoint FD parity on 24-DOF chain (global d_ckpt_scratch)
+        var fd24_gpu = verify_fs_shac_gpu_adjoint_fd(ctx18, world24, horizon=6, checkpoint_stride=3)
+        assert_true(fd24_gpu[2], "#045: 24-DOF live GPU SHAC checkpointed adjoint must match central FD on GB10")
+
+        # End-to-end 24-DOF GPU SHAC training via global device checkpoint scratch
+        var shac24 = GpuShacTrainer(horizon=8, target_vx=Float32(1.0))
+        var res24 = shac24.train_featherstone_gpu(
+            ctx18, world24, steps=6, lr=Float32(0.03), checkpoint_stride=4, critic_weight=Float32(0.1),
+        )
+        assert_equal(len(res24.policy_params), fs_shac_policy_param_count(24))
+        assert_true(isfinite(res24.initial_loss) and isfinite(res24.final_loss))
+        assert_true(res24.final_loss < res24.initial_loss, "#045: 24-DOF GPU SHAC must reduce loss on live GB10")
+
+        # 42-DOF (14-link 3-DOF ball-joint humanoid tree, testing full G1/SOMA scale under FS_SHAC_MAX_DOFS=48)
+        var world42 = GpuFeatherstoneBatchedWorld(
+            num_envs=2,
+            num_dofs=14,
+            colliders=cols24,
+            dt=Float32(0.01),
+            substeps=2,
+            use_free_base=True,
+            target_vx=Float32(1.0),
+            ball_joints=True,
+        )
+        assert_equal(world42.num_links, 14)
+        assert_equal(world42.num_dofs, 42, "#045: 14-link 3-DOF ball humanoid must have 42 DOFs (<=48)")
+        for j in range(14):
+            var b = j // 4
+            var k = j % 4
+            world42.parent_idx[j] = Float32(-1) if k == 0 else Float32(j - 1)
+            world42.link_len[j] = Float32(0.22)
+            world42.link_mass[j] = Float32(2.0)
+            world42.joint_kp[j] = Float32(25.0)
+            world42.joint_kd[j] = Float32(2.5)
+            if k == 0:
+                world42.link_offset[j * 3 + 0] = Float32(-0.2) if (b % 2 == 0) else Float32(0.2)
+                world42.link_offset[j * 3 + 2] = Float32(-0.15) if (b < 2) else Float32(0.15)
+        for env_i in range(world42.num_envs):
+            world42.root_pos[env_i * 3 + 1] = Float32(1.35)
+            world42.root_vel[env_i * 3 + 0] = Float32(0.30)
+            for d in range(42):
+                world42.q[env_i * 42 + d] = Float32(0.05) * Float32((d % 5) - 2)
+                world42.qd[env_i * 42 + d] = Float32(0.03) * Float32((d % 3) - 1)
+        var fd42_gpu = verify_fs_shac_gpu_adjoint_fd(ctx18, world42, horizon=6, checkpoint_stride=3)
+        assert_true(fd42_gpu[2], "#045: 42-DOF humanoid live GPU SHAC checkpointed adjoint must match central FD on GB10")
+
+    print("[PASS] v18-C Cutover: Pinned Neighbor Upload & BrushToolState.gpu_sdf_chunk_indirect (#075), Delassus Joint Limits & Warm-Started ArticPairWorkspace (#040) & 48-DOF Global Checkpoint GPU SHAC/SysID (#045)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -3276,4 +3562,5 @@ def main() raises:
     test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf()
     test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf()
     test_v17c_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (21/21)")
+    test_v18c_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (22/22)")

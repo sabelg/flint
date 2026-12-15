@@ -21,7 +21,7 @@ Pure-Mojo 1.2 + MAX GPU procedural geometry & terrain simulation engine with zer
 
 from std.collections import Dict, List
 from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
-from std.memory import stack_allocation
+from std.memory import bitcast, stack_allocation
 from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
@@ -1802,6 +1802,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
     var index_buffer_bytes: Int
     var required_vertex_floats: Int
     var required_index_words: Int
+    var required_chunk_indirect_words: Int
     var needs_staging_grow: Bool
     var allocated_bricks: Int
     var dirty_bricks_updated: Int
@@ -1809,6 +1810,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
     var max_vertex_slots: Int
     var triangle_count: Int
     var used_shared_gpu_buffer: Bool
+    var chunk_indirect_used_shared_buffer: Bool
     var zero_readback_ready: Bool
     var host_readbacks_performed: Int
 
@@ -1829,6 +1831,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
         self.index_buffer_bytes = 0
         self.required_vertex_floats = 0
         self.required_index_words = 0
+        self.required_chunk_indirect_words = 0
         self.needs_staging_grow = False
         self.allocated_bricks = 0
         self.dirty_bricks_updated = 0
@@ -1836,6 +1839,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
         self.max_vertex_slots = 0
         self.triangle_count = 0
         self.used_shared_gpu_buffer = False
+        self.chunk_indirect_used_shared_buffer = False
         self.zero_readback_ready = False
         self.host_readbacks_performed = 0
 
@@ -1875,9 +1879,14 @@ struct GpuSdfVolume(Movable):
     var d_dc_ids: DeviceBuffer[DType.int32]
     var h_dirty_staging: HostBuffer[DType.int32]
     var h_dc_ids_staging: HostBuffer[DType.int32]
+    var h_origins_staging: HostBuffer[DType.float32]
+    var h_neighbors_staging: HostBuffer[DType.int32]
     var _dirty_ring_slot: Int
     var _dc_ring_slot: Int
+    var _origins_ring_slot: Int
+    var _neighbors_ring_slot: Int
     var dirty_buf_allocs: Int
+    var pinned_neighbor_uploads: Int
     var d2d_capacity_copies: Int
     var host_sync_count: Int
     var total_strokes: Int
@@ -1888,12 +1897,14 @@ struct GpuSdfVolume(Movable):
 
     def _rebuild_neighbors_and_upload(mut self) raises:
         """Recomputes 7-way negative neighbor brick indices (`-x,-y,-z,-xy,-xz,-yz,-xyz`) and
-        uploads `d_origins` / `d_neighbors` asynchronously from reusable persistent staging buffers."""
+        uploads `d_origins` / `d_neighbors` asynchronously via persistent pinned ring-buffered
+        `HostBuffer`s (zero per-stroke `map_to_host()` allocations or pageable host staging)."""
         var need_nbrs = max(1, self.brick_count) * 7
         if len(self.brick_neighbors_host) < need_nbrs:
             self.brick_neighbors_host.resize(need_nbrs, Int32(-1))
         else:
             self.brick_neighbors_host.shrink(need_nbrs)
+        var nbr_off = (self._neighbors_ring_slot % _SDF_STAGING_RING) * (self.brick_capacity * 7)
         for b in range(self.brick_count):
             var bx = self.brick_coords_host[b * 3 + 0]
             var by = self.brick_coords_host[b * 3 + 1]
@@ -1905,19 +1916,27 @@ struct GpuSdfVolume(Movable):
             for k in range(7):
                 var key = _pack_brick_coord(bx + offs[k][0], by + offs[k][1], bz + offs[k][2])
                 var n_opt = self.brick_table.get(key)
-                self.brick_neighbors_host[b * 7 + k] = Int32(n_opt.value()) if n_opt else Int32(-1)
+                var n_val = Int32(n_opt.value()) if n_opt else Int32(-1)
+                self.brick_neighbors_host[b * 7 + k] = n_val
+                self.h_neighbors_staging[nbr_off + b * 7 + k] = n_val
         var n_orig = len(self.brick_origins_host)
         if n_orig > 0:
+            var orig_off = (self._origins_ring_slot % _SDF_STAGING_RING) * (self.brick_capacity * 3)
+            self._origins_ring_slot += 1
+            for i in range(n_orig):
+                self.h_origins_staging[orig_off + i] = self.brick_origins_host[i]
             self.ctx.enqueue_copy(
                 self.d_origins.create_sub_buffer[DType.float32](0, n_orig),
-                self.brick_origins_host.unsafe_ptr(),
+                self.h_origins_staging.create_sub_buffer[DType.float32](orig_off, n_orig),
             )
         var n_nbr = self.brick_count * 7
         if n_nbr > 0:
+            self._neighbors_ring_slot += 1
             self.ctx.enqueue_copy(
                 self.d_neighbors.create_sub_buffer[DType.int32](0, n_nbr),
-                self.brick_neighbors_host.unsafe_ptr(),
+                self.h_neighbors_staging.create_sub_buffer[DType.int32](nbr_off, n_nbr),
             )
+        self.pinned_neighbor_uploads += 1
 
     def _ensure_capacity(mut self, needed_bricks: Int) raises:
         """Grows persistent GPU VRAM buffers preserving existing `d_samples` via device-to-device
@@ -1950,8 +1969,12 @@ struct GpuSdfVolume(Movable):
         self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
         self.h_dirty_staging = self.ctx.enqueue_create_host_buffer[DType.int32](new_cap * _SDF_STAGING_RING)
         self.h_dc_ids_staging = self.ctx.enqueue_create_host_buffer[DType.int32](new_cap * _SDF_STAGING_RING)
+        self.h_origins_staging = self.ctx.enqueue_create_host_buffer[DType.float32](new_cap * 3 * _SDF_STAGING_RING)
+        self.h_neighbors_staging = self.ctx.enqueue_create_host_buffer[DType.int32](new_cap * 7 * _SDF_STAGING_RING)
         self._dirty_ring_slot = 0
         self._dc_ring_slot = 0
+        self._origins_ring_slot = 0
+        self._neighbors_ring_slot = 0
         self.dirty_buf_allocs += 1
         self.has_initial_dc = False
 
@@ -1974,7 +1997,10 @@ struct GpuSdfVolume(Movable):
         self.dirty_bricks = List[Int]()
         self._dirty_ring_slot = 0
         self._dc_ring_slot = 0
+        self._origins_ring_slot = 0
+        self._neighbors_ring_slot = 0
         self.dirty_buf_allocs = 0
+        self.pinned_neighbor_uploads = 0
         self.d2d_capacity_copies = 0
         self.host_sync_count = 0
         self.total_strokes = 0
@@ -2042,6 +2068,8 @@ struct GpuSdfVolume(Movable):
         self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
         self.h_dirty_staging = self.ctx.enqueue_create_host_buffer[DType.int32](self.brick_capacity * _SDF_STAGING_RING)
         self.h_dc_ids_staging = self.ctx.enqueue_create_host_buffer[DType.int32](self.brick_capacity * _SDF_STAGING_RING)
+        self.h_origins_staging = self.ctx.enqueue_create_host_buffer[DType.float32](self.brick_capacity * 3 * _SDF_STAGING_RING)
+        self.h_neighbors_staging = self.ctx.enqueue_create_host_buffer[DType.int32](self.brick_capacity * 7 * _SDF_STAGING_RING)
         self.dirty_buf_allocs = 1
 
         var d_nodes = self.ctx.enqueue_create_buffer[DType.float32](max(1, len(nodes_flat)))
@@ -2241,6 +2269,7 @@ struct GpuSdfVolume(Movable):
         shared_indirect_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
         readback_triangle_count: Bool = False,
         shared_chunk_indirect_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+        shared_chunk_indirect_ptr: Int = 0,
     ) raises -> SdfZeroReadbackDescriptor:
         """Run dirty-filtered (dirty + 1-ring `+1` neighbors) 128-thread GPU Jacobi QEF Dual Contouring
         + seam-free edge crossing with shorter-diagonal quad splits + GPU prefix-sum triangle compaction
@@ -2265,6 +2294,7 @@ struct GpuSdfVolume(Movable):
         var max_tris = self.brick_capacity * SDF_BRICK_CELLS * 6
         var req_i_words = self.brick_count * SDF_BRICK_CELLS * 18
         var used_sb = False
+        var chunk_used_sb = False
         var needs_grow = False
 
         if shared_verts_out:
@@ -2296,8 +2326,13 @@ struct GpuSdfVolume(Movable):
             if sbci.has_gpu_device_memory() and sbci.num_floats >= eff_max_chunks * 5:
                 p_chunk_ind = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(sbci.max_device_ptr()))
                 used_sb = True
+                chunk_used_sb = True
             else:
                 needs_grow = True
+        elif shared_chunk_indirect_ptr != 0:
+            p_chunk_ind = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=shared_chunk_indirect_ptr)
+            used_sb = True
+            chunk_used_sb = True
 
         # Build dirty + 1-ring `+1` neighbor dispatch set (or full volume on initial extract / buffer swap)
         var full_rebuild = (not self.has_initial_dc) or (Int(v_ptr) != self._last_vert_ptr)
@@ -2423,12 +2458,14 @@ struct GpuSdfVolume(Movable):
         desc.index_buffer_bytes = max_tris * 3 * 4
         desc.required_vertex_floats = req_v_floats
         desc.required_index_words = req_i_words
+        desc.required_chunk_indirect_words = eff_max_chunks * 5
         desc.needs_staging_grow = needs_grow
         desc.allocated_bricks = self.brick_count
         desc.dirty_bricks_updated = len(self.dirty_bricks)
         desc.dc_bricks_dispatched = n_dc
         desc.max_vertex_slots = req_v_slots
         desc.used_shared_gpu_buffer = used_sb
+        desc.chunk_indirect_used_shared_buffer = chunk_used_sb
         desc.zero_readback_ready = (
             desc.vertex_device_ptr != 0
             and desc.index_device_ptr != 0
@@ -2469,14 +2506,34 @@ struct GpuSdfVolume(Movable):
         with self.d_indirect_cmd.map_to_host() as hi:
             return (hi[0], hi[1], hi[2], hi[3], hi[4])
 
-    def read_chunk_indirect_commands(self) raises -> List[Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]]:
+    def read_chunk_indirect_commands(
+        self,
+        shared_chunk_indirect_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+    ) raises -> List[Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]]:
         """Diagnostic helper reading back all active `<=255`-triangle chunked
-        `VkDrawIndexedIndirectCommand` records populated directly on GPU."""
+        `VkDrawIndexedIndirectCommand` records populated directly on GPU (either from
+        `shared_chunk_indirect_out` or internal `d_chunk_indirect_cmds`)."""
         var n_chunks = self.read_active_chunk_count()
         var out = List[Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]](capacity=max(1, n_chunks))
         if n_chunks <= 0:
             return out^
         var lim = min(n_chunks, self.max_indirect_chunks)
+        if (
+            shared_chunk_indirect_out
+            and shared_chunk_indirect_out.value()[].has_gpu_device_memory()
+            and shared_chunk_indirect_out.value()[].num_floats >= lim * 5
+        ):
+            var raw = shared_chunk_indirect_out.value()[].read_host()
+            for ci in range(lim):
+                var bw = ci * 5
+                out.append((
+                    bitcast[DType.uint32](raw[bw + 0]),
+                    bitcast[DType.uint32](raw[bw + 1]),
+                    bitcast[DType.uint32](raw[bw + 2]),
+                    bitcast[DType.uint32](raw[bw + 3]),
+                    bitcast[DType.uint32](raw[bw + 4]),
+                ))
+            return out^
         with self.d_chunk_indirect_cmds.map_to_host() as hi:
             for ci in range(lim):
                 var bw = ci * 5
