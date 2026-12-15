@@ -35,6 +35,7 @@ from flint.audio.server import (
     BUS_UI,
     BUS_VOICE,
     DEFAULT_BUS_COUNT,
+    AudioMixPreset,
     AudioServer,
     KWeightedLufsMeter,
 )
@@ -56,6 +57,9 @@ comptime AUDIO_ACT_EVAL_CYCLES: Int = 1
 comptime AUDIO_ACT_MIXER_CHANGED: Int = 2
 comptime AUDIO_ACT_AUDITION_FOLEY: Int = 3
 comptime AUDIO_ACT_INSPECT_SPECTRUM: Int = 4
+comptime AUDIO_ACT_SAVE_FLMIX: Int = 5
+comptime AUDIO_ACT_LOAD_FLMIX: Int = 6
+comptime AUDIO_ACT_RECALL_SNAPSHOT: Int = 7
 
 comptime AUDIO_SPECTRUM_BANDS: Int = 8
 comptime _TWO_PI_F32: Float32 = 6.28318530718
@@ -318,16 +322,19 @@ struct AudioDeckAction(Copyable, Movable):
     var kind: Int
     var foley_material_id: Int
     var cycles_code: String
+    var file_path: String
 
     def __init__(out self, kind: Int = AUDIO_ACT_NONE, foley_material_id: Int = FOLEY_MAT_WOOD):
         self.kind = kind
         self.foley_material_id = foley_material_id
         self.cycles_code = String("")
+        self.file_path = String("")
 
 
 struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     """Cached per-track `CyclesEventTrigger` onset grid powering Tab 0 of `PANEL_AUDIO_DECK`
-    with real pattern steps, variable step counts (4/8/12/16), and click-to-toggle `cycles_code` editing."""
+    with real pattern steps, variable step counts (4/8/12/16), and non-destructive per-track
+    step-mute bitmasks (`track_step_mute_mask`) evaluated live in `CyclesEngine` (`#063`)."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41555354)
 
     var cached_code: String
@@ -339,6 +346,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     var track_step_sounds: List[List[String]]
     var track_default_sounds: List[String]
     var track_suffixes: List[String]
+    var track_step_mute_mask: List[UInt64]  # bit s == 1 means step s is muted non-destructively
 
     def __init__(out self):
         self.cached_code = String("")
@@ -350,6 +358,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         self.track_step_sounds = List[List[String]]()
         self.track_default_sounds = List[String]()
         self.track_suffixes = List[String]()
+        self.track_step_mute_mask = List[UInt64]()
 
     def __init__(out self, *, copy: Self):
         self.cached_code = copy.cached_code
@@ -367,6 +376,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
             self.track_step_sounds.append(copy.track_step_sounds[i].copy())
         self.track_default_sounds = copy.track_default_sounds.copy()
         self.track_suffixes = copy.track_suffixes.copy()
+        self.track_step_mute_mask = copy.track_step_mute_mask.copy()
 
     def set_num_steps(mut self, steps: Int):
         """Pins step resolution (clamped to `[4, 32]`) and invalidates cached quantization."""
@@ -436,11 +446,14 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         if len(prog.errors) > 0 or len(prog.tracks) == 0:
             return False
         self.cached_code = code
+        var prev_names = self.track_names.copy()
+        var prev_masks = self.track_step_mute_mask.copy()
         self.track_names.clear()
         self.track_triggers.clear()
         self.track_step_active.clear()
         self.track_step_sounds.clear()
         self.track_default_sounds.clear()
+        self.track_step_mute_mask.clear()
         var n_tr = len(prog.tracks)
         self.track_suffixes = Self._extract_track_suffixes(code, n_tr)
         var raw_trigs = List[List[CyclesEventTrigger]](capacity=n_tr)
@@ -467,19 +480,50 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
                 if not got_def:
                     def_snd = snd
                     got_def = True
+            var preserved_mask = UInt64(0)
+            for pi in range(len(prev_names)):
+                if prev_names[pi] == tname and pi < len(prev_masks):
+                    preserved_mask = prev_masks[pi]
+                    break
             self.track_names.append(tname)
             self.track_triggers.append(trigs.copy())
             self.track_step_active.append(active_row^)
             self.track_step_sounds.append(sound_row^)
             self.track_default_sounds.append(def_snd)
+            self.track_step_mute_mask.append(preserved_mask)
         return True
 
-    def is_step_active(self, lane_idx: Int, step_idx: Int) -> Bool:
+    def has_step_onset(self, lane_idx: Int, step_idx: Int) -> Bool:
+        """True if the compiled Tidal pattern has an onset at `(lane_idx, step_idx)`."""
         if lane_idx < 0 or lane_idx >= len(self.track_step_active):
             return False
         if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
             return False
         return self.track_step_active[lane_idx][step_idx]
+
+    def is_step_muted(self, lane_idx: Int, step_idx: Int) -> Bool:
+        """True if step `(lane_idx, step_idx)` is muted via the non-destructive bitmask."""
+        if lane_idx < 0 or lane_idx >= len(self.track_step_mute_mask):
+            return False
+        if step_idx < 0 or step_idx >= 64:
+            return False
+        return ((self.track_step_mute_mask[lane_idx] >> UInt64(step_idx)) & UInt64(1)) != UInt64(0)
+
+    def is_step_active(self, lane_idx: Int, step_idx: Int) -> Bool:
+        """True if step `(lane_idx, step_idx)` has an active unmuted onset."""
+        return self.has_step_onset(lane_idx, step_idx) and (not self.is_step_muted(lane_idx, step_idx))
+
+    def toggle_step_mute(mut self, lane_idx: Int, step_idx: Int) -> Bool:
+        """Non-destructively toggles step-mute bit `step_idx` on `track_step_mute_mask[lane_idx]`
+        without rewriting or flattening Tidal syntax (`*4`, `[...]`, Euclidean patterns) (`#063`)."""
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]) or step_idx >= 64:
+            return False
+        while len(self.track_step_mute_mask) <= lane_idx:
+            self.track_step_mute_mask.append(UInt64(0))
+        self.track_step_mute_mask[lane_idx] ^= UInt64(1) << UInt64(step_idx)
+        return True
 
     def toggle_step_and_rewrite_code(
         mut self,
@@ -487,40 +531,10 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         step_idx: Int,
         mut cycles_code: String,
     ) -> Bool:
-        """Click-toggles step `(lane_idx, step_idx)` and rewrites `cycles_code` in place."""
+        """Non-destructively toggles step `(lane_idx, step_idx)` in `track_step_mute_mask` while
+        preserving `cycles_code` Tidal combinator syntax (`*4`, `[...]`, Euclidean) intact (`#063`)."""
         _ = self.sync_from_cycles_code(cycles_code)
-        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
-            return False
-        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
-            return False
-        var next_on = not self.track_step_active[lane_idx][step_idx]
-        self.track_step_active[lane_idx][step_idx] = next_on
-        if next_on:
-            var def_s = self.track_default_sounds[lane_idx] if lane_idx < len(self.track_default_sounds) else String("bd")
-            self.track_step_sounds[lane_idx][step_idx] = def_s
-        else:
-            self.track_step_sounds[lane_idx][step_idx] = String("~")
-        var new_code = String("")
-        for ti in range(len(self.track_names)):
-            if ti > 0:
-                new_code += "\n"
-            var pat_s = String("")
-            for si in range(len(self.track_step_active[ti])):
-                if si > 0:
-                    pat_s += " "
-                if self.track_step_active[ti][si]:
-                    var tok = self.track_step_sounds[ti][si]
-                    pat_s += tok if (tok.byte_length() > 0 and tok != "~") else self.track_default_sounds[ti]
-                else:
-                    pat_s += "~"
-            var line = self.track_names[ti] + ' $ s "' + pat_s + '"'
-            if ti < len(self.track_suffixes) and self.track_suffixes[ti].byte_length() > 0:
-                line += " " + self.track_suffixes[ti]
-            new_code += line
-        cycles_code = new_code
-        self.cached_code = String("")
-        _ = self.sync_from_cycles_code(new_code)
-        return True
+        return self.toggle_step_mute(lane_idx, step_idx)
 
     def toggle_step_and_rewrite(
         mut self,
@@ -528,13 +542,12 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         step_idx: Int,
         mut ad_state: AudioDeckPanelState,
     ) -> Bool:
-        """Click-toggles step `(lane_idx, step_idx)` and writes the updated pattern back into `ad_state.cycles_code`."""
+        """Non-destructively toggles step `(lane_idx, step_idx)` on `track_step_mute_mask` and
+        flags `ad_state.dirty_audio_sync` without destroying `ad_state.cycles_code` (`#063`)."""
         var code_copy = ad_state.cycles_code
         if not self.toggle_step_and_rewrite_code(lane_idx, step_idx, code_copy):
             return False
-        ad_state.cycles_code = code_copy
-        ad_state.cycles_code_dirty = True
-        ad_state.code_cursor = code_copy.byte_length()
+        ad_state.dirty_audio_sync = True
         return True
 
 
@@ -584,6 +597,14 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var code_cursor: Int
     var user_rt60_override: Bool
     var step_grid: AudioDeckStepGridCache
+    var preset_name: String
+    var flmix_path: String
+    var snapshot_a: AudioMixPreset
+    var snapshot_b: AudioMixPreset
+    var has_snapshot_a: Bool
+    var has_snapshot_b: Bool
+    var active_snapshot: Int  # 0 = none, 1 = A, 2 = B
+    var last_io_message: String
 
     def __init__(out self):
         self.active_tab = AUDIO_TAB_CYCLES
@@ -629,15 +650,168 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.user_rt60_override = False
         self.step_grid = AudioDeckStepGridCache()
         _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
+        self.preset_name = String("studio_mix")
+        self.flmix_path = String("build/studio_mix.flmix")
+        self.snapshot_a = AudioMixPreset("Snapshot A")
+        self.snapshot_b = AudioMixPreset("Snapshot B")
+        self.has_snapshot_a = False
+        self.has_snapshot_b = False
+        self.active_snapshot = 0
+        self.last_io_message = String("")
 
     def toggle_step(mut self, lane_idx: Int, step_idx: Int) -> Bool:
-        """Click-toggles step `(lane_idx, step_idx)` on the consolidated `step_grid` and updates `cycles_code`."""
-        var code_copy = self.cycles_code
-        if not self.step_grid.toggle_step_and_rewrite_code(lane_idx, step_idx, code_copy):
+        """Non-destructively click-toggles step `(lane_idx, step_idx)` on `step_grid.track_step_mute_mask`
+        without rewriting `cycles_code` Tidal combinator syntax (`#063`)."""
+        _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
+        if not self.step_grid.toggle_step_mute(lane_idx, step_idx):
             return False
-        self.cycles_code = code_copy
-        self.cycles_code_dirty = True
-        self.code_cursor = code_copy.byte_length()
+        self.dirty_audio_sync = True
+        return True
+
+    def to_mix_preset(self, name: String = "") -> AudioMixPreset:
+        """Captures live Audio Deck mixer, FOA/biome, acoustic, Cycles & step-mute state as `AudioMixPreset`."""
+        var p = AudioMixPreset(name if name.byte_length() > 0 else self.preset_name)
+        p.cycles_code = self.cycles_code
+        p.bpm = self.bpm
+        p.swing = self.swing
+        p.cutoff_scale = self.cutoff_scale
+        p.bus_gains = self.bus_gains.copy()
+        p.bus_muted = self.bus_muted.copy()
+        p.bus_solo = self.bus_solo.copy()
+        p.foa_binaural = self.foa_binaural
+        p.wind = self.wind
+        p.rain = self.rain
+        p.biome_blend = self.biome_blend
+        p.portal_openness = self.portal_openness
+        p.room_rt60_sec = self.room_rt60_sec
+        p.wet_mix = self.wet_mix
+        p.track_muted = self.track_muted.copy()
+        p.track_solo = self.track_solo.copy()
+        p.step_grid_steps = self.step_grid.num_steps
+        p.track_step_mute_mask = self.step_grid.track_step_mute_mask.copy()
+        return p^
+
+    def apply_mix_preset(mut self, preset: AudioMixPreset):
+        """Restores Audio Deck state from an `AudioMixPreset` (`.flmix` or A/B snapshot) (`#063`)."""
+        if preset.name.byte_length() > 0:
+            self.preset_name = preset.name
+        if preset.cycles_code.byte_length() > 0:
+            self.cycles_code = preset.cycles_code
+            self.last_synced_cycles_code = preset.cycles_code
+            self.cycles_code_dirty = False
+            self.code_cursor = preset.cycles_code.byte_length()
+        self.bpm = max(Float32(30.0), min(Float32(300.0), preset.bpm))
+        self.swing = max(Float32(0.0), min(Float32(0.5), preset.swing))
+        self.cutoff_scale = max(Float32(0.1), min(Float32(2.0), preset.cutoff_scale))
+        for b in range(DEFAULT_BUS_COUNT):
+            if b < len(preset.bus_gains):
+                self.bus_gains[b] = preset.bus_gains[b]
+            if b < len(preset.bus_muted):
+                self.bus_muted[b] = preset.bus_muted[b]
+            if b < len(preset.bus_solo):
+                self.bus_solo[b] = preset.bus_solo[b]
+        self.foa_binaural = preset.foa_binaural
+        self.wind = max(Float32(0.0), min(Float32(1.0), preset.wind))
+        self.rain = max(Float32(0.0), min(Float32(1.0), preset.rain))
+        self.biome_blend = max(Float32(0.0), min(Float32(1.0), preset.biome_blend))
+        self.portal_openness = max(Float32(0.0), min(Float32(1.0), preset.portal_openness))
+        self.room_rt60_sec = max(Float32(0.08), min(Float32(6.5), preset.room_rt60_sec))
+        self.wet_mix = max(Float32(0.0), min(Float32(1.0), preset.wet_mix))
+        self.user_rt60_override = True
+        self.step_grid.set_num_steps(preset.step_grid_steps)
+        _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
+        var n_tr = max(1, len(self.step_grid.track_names))
+        self.track_count = n_tr
+        self.track_names = self.step_grid.track_names.copy() if len(self.step_grid.track_names) > 0 else [String("d1")]
+        self.track_muted = List[Bool](length=len(self.track_names), fill=False)
+        self.track_solo = List[Bool](length=len(self.track_names), fill=False)
+        for ti in range(len(self.track_names)):
+            if ti < len(preset.track_muted):
+                self.track_muted[ti] = preset.track_muted[ti]
+            if ti < len(preset.track_solo):
+                self.track_solo[ti] = preset.track_solo[ti]
+        self.step_grid.track_step_mute_mask = List[UInt64](length=len(self.track_names), fill=UInt64(0))
+        for ti in range(len(self.track_names)):
+            if ti < len(preset.track_step_mute_mask):
+                self.step_grid.track_step_mute_mask[ti] = preset.track_step_mute_mask[ti]
+        self.dirty_audio_sync = True
+
+    def capture_snapshot_a(mut self):
+        """Captures current Audio Deck mix state into A/B slot A (`#063`)."""
+        self.snapshot_a = self.to_mix_preset("Snapshot A")
+        self.has_snapshot_a = True
+        self.active_snapshot = 1
+        self.last_io_message = String("Captured Mix Snapshot A")
+
+    def capture_snapshot_b(mut self):
+        """Captures current Audio Deck mix state into A/B slot B (`#063`)."""
+        self.snapshot_b = self.to_mix_preset("Snapshot B")
+        self.has_snapshot_b = True
+        self.active_snapshot = 2
+        self.last_io_message = String("Captured Mix Snapshot B")
+
+    def recall_snapshot_a(mut self) -> Bool:
+        """Recalls Mix Snapshot A into live Audio Deck state (`#063`)."""
+        if not self.has_snapshot_a:
+            self.last_io_message = String("Snapshot A is empty")
+            return False
+        var snap = self.snapshot_a.copy()
+        self.apply_mix_preset(snap)
+        self.active_snapshot = 1
+        self.last_io_message = String("Recalled Mix Snapshot A")
+        return True
+
+    def recall_snapshot_b(mut self) -> Bool:
+        """Recalls Mix Snapshot B into live Audio Deck state (`#063`)."""
+        if not self.has_snapshot_b:
+            self.last_io_message = String("Snapshot B is empty")
+            return False
+        var snap = self.snapshot_b.copy()
+        self.apply_mix_preset(snap)
+        self.active_snapshot = 2
+        self.last_io_message = String("Recalled Mix Snapshot B")
+        return True
+
+    def toggle_ab_snapshot(mut self) -> Bool:
+        """Toggles between captured Mix Snapshots A and B."""
+        if self.active_snapshot == 1 and self.has_snapshot_b:
+            return self.recall_snapshot_b()
+        if self.has_snapshot_a:
+            return self.recall_snapshot_a()
+        if self.has_snapshot_b:
+            return self.recall_snapshot_b()
+        self.capture_snapshot_a()
+        return True
+
+    def save_flmix(mut self, path: String = "") -> Bool:
+        """Serializes and saves current Audio Deck mix state to a `.flmix` JSON file (`#063`)."""
+        var target = path if path.byte_length() > 0 else self.flmix_path
+        if target.byte_length() == 0:
+            self.last_io_message = String("Invalid .flmix path")
+            return False
+        var preset = self.to_mix_preset(self.preset_name)
+        var ok = preset.save_to_file(target)
+        if ok:
+            self.flmix_path = target
+            self.last_io_message = "Saved .flmix -> " + target
+        else:
+            self.last_io_message = "Failed to save .flmix: " + target
+        return ok
+
+    def load_flmix(mut self, path: String = "") -> Bool:
+        """Loads and applies a `.flmix` JSON preset file from disk into Audio Deck state (`#063`)."""
+        var target = path if path.byte_length() > 0 else self.flmix_path
+        if target.byte_length() == 0:
+            self.last_io_message = String("Invalid .flmix path")
+            return False
+        var res = AudioMixPreset.load_from_file(target)
+        if not res[0]:
+            self.last_io_message = "Failed to load .flmix: " + target
+            return False
+        self.apply_mix_preset(res[1])
+        self.flmix_path = target
+        self.active_snapshot = 0
+        self.last_io_message = "Loaded .flmix <- " + target
         return True
 
     def apply_cycles_text_edit(mut self, insert_text: String = "", backspace: Bool = False):
@@ -737,6 +911,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         var eng = CyclesEngine(sr)
         eng.set_cps(Float64(self.bpm) / 240.0)
         eng.set_live_modulation(self.bus_gains[BUS_MUSIC], self.cutoff_scale)
+        eng.set_all_track_step_mute_masks(self.step_grid.track_step_mute_mask, self.step_grid.num_steps)
         _ = eng.load_program(prog^)
         var pcm = eng.render(n_frames)
         self.cycle_phase = Float32(eng.now().to_float())
@@ -861,6 +1036,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                 var eng = CyclesEngine(sr)
                 eng.set_cps(Float64(self.bpm) / 240.0)
                 eng.set_live_modulation(music_gain, self.cutoff_scale)
+                eng.set_all_track_step_mute_masks(self.step_grid.track_step_mute_mask, self.step_grid.num_steps)
                 _ = eng.load_program(prog^)
                 var cyc = eng.render(n_frames)
                 var lim = min(len(pcm), len(cyc))
@@ -912,8 +1088,15 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                     srv.transition_cycles_stem(self.active_stem_id, self.last_synced_cycles_code, Float32(0.25))
                     self.last_server_cycles_code = self.last_synced_cycles_code
                     self.stem_transition_count += 1
-                # Lock-free instantaneous per-track mute/solo bitmask (zero re-parse, zero crossfade `#063`)
+                # Lock-free instantaneous per-track & per-step mute/solo bitmasks (zero re-parse, zero crossfade `#063`)
                 _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
+                for ti in range(len(self.step_grid.track_step_mute_mask)):
+                    _ = srv.set_cycles_step_mute_mask(
+                        self.active_stem_id,
+                        ti,
+                        self.step_grid.track_step_mute_mask[ti],
+                        self.step_grid.num_steps,
+                    )
                 var eff_stem_gain = (
                     self.bus_gains[BUS_MUSIC]
                     if (self.is_playing and cur_mask != UInt64(0))
@@ -929,6 +1112,14 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             elif mask_changed and self.active_stem_id >= 0:
                 _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
                 self.last_synced_track_mask = cur_mask
+            elif self.active_stem_id >= 0:
+                for ti in range(len(self.step_grid.track_step_mute_mask)):
+                    _ = srv.set_cycles_step_mute_mask(
+                        self.active_stem_id,
+                        ti,
+                        self.step_grid.track_step_mute_mask[ti],
+                        self.step_grid.num_steps,
+                    )
             _ = srv.set_cycles_swing(self.swing)
             _ = srv.set_bus_paused(BUS_MUSIC, not self.is_playing)
             var any_solo = False
@@ -1107,17 +1298,23 @@ def draw_audio_deck_panel(
     y += hdr_h + Float32(8.0)
 
     if state.active_tab == AUDIO_TAB_CYCLES:
-        # Live-editable Cycles Pattern code input backed by `ui.text_input` (UTF-8 grapheme cursor,
-        # clipboard Ctrl+C/V/X/A, mouse selection, horizontal scroll, IME composition).
-        # Never fires `transition_cycles_stem` mid-keystroke; only evaluates on Enter / Eval Cycles.
-        var inp_h = ui.theme.row_height + Float32(4.0)
+        # Live-editable multi-track Cycles Pattern editor backed by multiline `ui.text_area`
+        # (newlines via Enter, Up/Down line navigation, clipboard Ctrl+C/V/X/A, cursor rendering).
+        # Never fires `transition_cycles_stem` mid-keystroke; evaluates on Ctrl+Enter / Eval Cycles.
+        var inp_h = Float32(58.0) if rect.h >= Float32(280.0) else Float32(42.0)
         if len(ui.box_stack) > 0:
             var top_i = len(ui.box_stack) - 1
             var saved_cx = ui.box_stack[top_i].cursor_x
             var saved_cy = ui.box_stack[top_i].cursor_y
             ui.box_stack[top_i].cursor_x = x0
             ui.box_stack[top_i].cursor_y = y
-            var edited = ui.text_input("audio_cycles_code", state.cycles_code, w, "(click to type Cycles pattern)")
+            var edited = ui.text_area(
+                "audio_cycles_code",
+                state.cycles_code,
+                w,
+                inp_h,
+                "(click to type multi-track Cycles pattern; Ctrl+Enter to eval)",
+            )
             ui.box_stack[top_i].cursor_x = saved_cx
             ui.box_stack[top_i].cursor_y = saved_cy
             if edited:
@@ -1125,13 +1322,13 @@ def draw_audio_deck_panel(
                 state.code_cursor = state.cycles_code.byte_length()
         var wid_code = ui.widget_id("audio_cycles_code")
         state.code_editing = (not ui._blocked_by_modal()) and (ui.focused_id == wid_code)
-        if state.code_editing and ui.key_enter_pressed:
+        if state.code_editing and ui.key_ctrl and ui.key_enter_pressed:
             act.kind = AUDIO_ACT_EVAL_CYCLES
             act.cycles_code = state.cycles_code
 
         y += inp_h + Float32(3.0)
         var status_line = (
-            ("MODIFIED (Enter to eval) · " if state.cycles_code_dirty else ("EDIT · " if state.code_editing else "OK · "))
+            ("MODIFIED (Ctrl+Enter to eval) · " if state.cycles_code_dirty else ("EDIT · " if state.code_editing else "OK · "))
             + "BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count)
             + " · " + String(state.step_grid.num_steps) + " steps · Eval #" + String(state.eval_count)
             if state.last_parse_ok
@@ -1197,16 +1394,20 @@ def draw_audio_deck_panel(
             ui.draw_list.add_rect(grid_x, y, grid_w, lane_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
             for si in range(n_steps):
                 var sx = grid_x + Float32(3.0) + Float32(si) * (step_w + step_gap)
-                var has_onset = state.step_grid.is_step_active(li, si)
+                var raw_onset = state.step_grid.has_step_onset(li, si)
+                var step_muted = state.step_grid.is_step_muted(li, si)
+                var has_onset = raw_onset and (not step_muted)
                 var is_playhead = si == cur_step
                 var hov = _ad_hit(mx, my, sx, y, step_w, lane_h)
                 if click and hov:
                     if state.toggle_step(li, si):
-                        has_onset = state.step_grid.is_step_active(li, si)
-                        act.kind = AUDIO_ACT_EVAL_CYCLES
-                        act.cycles_code = state.cycles_code
+                        step_muted = state.step_grid.is_step_muted(li, si)
+                        has_onset = raw_onset and (not step_muted)
+                        act.kind = AUDIO_ACT_MIXER_CHANGED
                 var scol: UInt32
-                if is_playhead and has_onset:
+                if raw_onset and step_muted:
+                    scol = rgba8_with_alpha(theme.status_danger, 120)
+                elif is_playhead and has_onset:
                     scol = theme.accent_primary if lane_audible else theme.text_muted
                 elif has_onset:
                     scol = theme.accent_soft if lane_audible else theme.l3_raised
@@ -1368,6 +1569,79 @@ def draw_audio_deck_panel(
         _ad_draw_text(dl, font_slot, ui.font, diag_txt, x0, y, Float32(9.5), theme.text_secondary)
 
     elif state.active_tab == AUDIO_TAB_MIXER:
+        # Mix Snapshot A/B Recall + `.flmix` Save/Load Toolbar (`#063`)
+        var tb_h = Float32(20.0)
+        var tbx = x0
+        var cap_a_w = Float32(42.0)
+        var cap_a_hov = _ad_hit(mx, my, tbx, y, cap_a_w, tb_h)
+        dl.add_rect_styled(
+            tbx, y, cap_a_w, tb_h,
+            theme.l3_hover if cap_a_hov else theme.l2_card,
+            theme.border_strong if cap_a_hov else theme.border_subtle,
+            Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(dl, font_slot, ui.font, "Set A", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        if click and cap_a_hov:
+            state.capture_snapshot_a()
+        tbx += cap_a_w + Float32(3.0)
+
+        var cap_b_w = Float32(42.0)
+        var cap_b_hov = _ad_hit(mx, my, tbx, y, cap_b_w, tb_h)
+        dl.add_rect_styled(
+            tbx, y, cap_b_w, tb_h,
+            theme.l3_hover if cap_b_hov else theme.l2_card,
+            theme.border_strong if cap_b_hov else theme.border_subtle,
+            Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(dl, font_slot, ui.font, "Set B", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        if click and cap_b_hov:
+            state.capture_snapshot_b()
+        tbx += cap_b_w + Float32(4.0)
+
+        var ab_w = Float32(42.0)
+        var ab_lbl = "A/B:A" if state.active_snapshot == 1 else ("A/B:B" if state.active_snapshot == 2 else "A/B")
+        var ab_hov = _ad_hit(mx, my, tbx, y, ab_w, tb_h)
+        var ab_on = state.active_snapshot == 1 or state.active_snapshot == 2
+        dl.add_rect_styled(
+            tbx, y, ab_w, tb_h,
+            theme.accent_soft if ab_on else (theme.l3_hover if ab_hov else theme.l2_card),
+            theme.accent_primary if ab_on else theme.border_subtle,
+            Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(dl, font_slot, ui.font, ab_lbl, tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.accent_primary if ab_on else theme.text_primary)
+        if click and ab_hov:
+            if state.toggle_ab_snapshot():
+                act.kind = AUDIO_ACT_RECALL_SNAPSHOT
+        tbx += ab_w + Float32(6.0)
+
+        var sv_w = Float32(68.0)
+        var sv_hov = _ad_hit(mx, my, tbx, y, sv_w, tb_h)
+        dl.add_rect_styled(
+            tbx, y, sv_w, tb_h,
+            theme.l3_hover if sv_hov else theme.l2_card,
+            theme.border_strong if sv_hov else theme.border_subtle,
+            Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(dl, font_slot, ui.font, "Save .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        if click and sv_hov:
+            act.kind = AUDIO_ACT_SAVE_FLMIX
+            act.file_path = state.flmix_path
+        tbx += sv_w + Float32(4.0)
+
+        var ld_w = Float32(68.0)
+        var ld_hov = _ad_hit(mx, my, tbx, y, ld_w, tb_h)
+        dl.add_rect_styled(
+            tbx, y, ld_w, tb_h,
+            theme.l3_hover if ld_hov else theme.l2_card,
+            theme.border_strong if ld_hov else theme.border_subtle,
+            Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        _ad_draw_text(dl, font_slot, ui.font, "Load .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        if click and ld_hov:
+            act.kind = AUDIO_ACT_LOAD_FLMIX
+            act.file_path = state.flmix_path
+        y += tb_h + Float32(5.0)
+
         # 6-Bus Mixer Strips (logarithmic -60..+6 dB faders + per-bus live peak meter + dB readout)
         var strip_h = Float32(20.0)
         for b in range(DEFAULT_BUS_COUNT):

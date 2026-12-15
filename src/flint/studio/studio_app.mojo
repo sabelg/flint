@@ -5350,6 +5350,9 @@ struct FlintStudioState(Movable):
             )
             if mem_dir.byte_length() > 0:
                 _ = save_memory_scene_state(mem_diff_opt.value()[unsafe_offset=0], mem_dir)
+                _ = mem_diff_opt.value()[unsafe_offset=0].save_to_disk(mem_root)
+            elif mem_diff_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
+                _ = mem_diff_opt.value()[unsafe_offset=0].save_to_disk()
 
         if verdict.passed:
             var cp = self._capture_director_checkpoint("Critic ratchet pass")
@@ -5713,7 +5716,7 @@ struct FlintStudioState(Movable):
         var kim_req = self.menu.take_kimodo_request()
         if kim_req[0]:
             var km_dir = self.menu.kimodo_model_dir
-            _ = self.run_kimodo_generation(kim_req[1], 60, UInt32(1337), km_dir, async_mode=True)
+            _ = self.run_kimodo_generation(kim_req[1], kim_req[2], kim_req[3], km_dir, async_mode=True)
         _ = self.poll_kimodo_generation()
         _ = self.poll_mocap_capture()
         self.agent_runtime.poll_runtime(
@@ -6739,6 +6742,14 @@ struct FlintStudioState(Movable):
             self.menu.open_takes()
         elif action==scene_menu.KIMODO:
             self.menu.open_kimodo()
+        elif action==scene_menu.KIMODO_FRAMES_DEC:
+            _ = self.menu.step_kimodo_frames(-15)
+        elif action==scene_menu.KIMODO_FRAMES_INC:
+            _ = self.menu.step_kimodo_frames(15)
+        elif action==scene_menu.KIMODO_SEED_PREV:
+            _ = self.menu.step_kimodo_seed(-1)
+        elif action==scene_menu.KIMODO_SEED_NEXT:
+            _ = self.menu.step_kimodo_seed(1)
         elif action==scene_menu.LIBRARY:
             self.menu.open_library()
         elif action == scene_menu.PACKAGE and not in_play:

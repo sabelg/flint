@@ -16,7 +16,9 @@
 from std.collections import List
 from std.math import abs, cos, max, min, sin, sqrt
 
+from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
+from flint.studio.html_escape import script_safe_json
 from flint.procedural.cad_kit import (
     CadPart,
     cad_base_mount,
@@ -354,8 +356,10 @@ struct SimModelGraph(Copyable, Movable):
                 js += ","
             ref m = self.metrics[i]
             js += (
-                "{id:'" + m.id + "',label:'" + m.label + "',unit:'" + m.unit
-                + "',v:" + m.expr.compile_js(vnames) + "}"
+                "{id:" + script_safe_json(json_quote(m.id))
+                + ",label:" + script_safe_json(json_quote(m.label))
+                + ",unit:" + script_safe_json(json_quote(m.unit))
+                + ",v:" + m.expr.compile_js(vnames) + "}"
             )
         js += "];}"
         return js^

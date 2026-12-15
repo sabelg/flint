@@ -694,6 +694,8 @@ struct CyclesEngine(Movable):
     var last_beat_idx: Int
     var rt_noalloc: Bool
     var track_mute_mask: UInt64  # bit i == 1 means track i audible (lock-free mute/solo `#063`)
+    var step_grid_steps: Int  # step resolution for non-destructive step-mute mask (clamped 4..32)
+    var track_step_mute_mask: List[UInt64]  # per-track step-mute bitmask (bit s == 1 mutes step s)
 
     def __init__(out self, sample_rate: Int = 48000):
         var sr_safe = 48000 if sample_rate <= 0 else min(sample_rate, 384000)
@@ -738,10 +740,44 @@ struct CyclesEngine(Movable):
         self.last_beat_idx = -1
         self.rt_noalloc = False
         self.track_mute_mask = ~UInt64(0)
+        self.step_grid_steps = 8
+        self.track_step_mute_mask = List[UInt64](length=32, fill=UInt64(0))
 
     def set_track_mute_mask(mut self, mask: UInt64):
         """Sets per-track audibility bitmask instantaneously (bit `i` = 1 audible, 0 muted) without re-parsing."""
         self.track_mute_mask = mask
+
+    def set_step_grid_steps(mut self, num_steps: Int):
+        """Sets step grid resolution (clamped `[4, 32]`) used by `track_step_mute_mask` (`#063`)."""
+        self.step_grid_steps = max(4, min(32, num_steps))
+
+    def set_track_step_mute_mask(mut self, track_idx: Int, mask: UInt64, num_steps: Int = -1):
+        """Sets non-destructive per-track step-mute bitmask (bit `s` == 1 mutes step `s`) without heap alloc."""
+        if num_steps > 0:
+            self.step_grid_steps = max(4, min(32, num_steps))
+        if track_idx >= 0 and track_idx < len(self.track_step_mute_mask):
+            self.track_step_mute_mask[track_idx] = mask
+
+    def set_all_track_step_mute_masks(mut self, masks: List[UInt64], num_steps: Int = -1):
+        """Copies a per-track step-mute bitmask table into the preallocated RT buffer."""
+        if num_steps > 0:
+            self.step_grid_steps = max(4, min(32, num_steps))
+        for i in range(len(self.track_step_mute_mask)):
+            self.track_step_mute_mask[i] = masks[i] if i < len(masks) else UInt64(0)
+
+    def is_cycle_step_muted(self, track_idx: Int, cycle_pos: Float64) -> Bool:
+        """True if track `track_idx` has the quantized step for `cycle_pos` muted (`#063`)."""
+        if track_idx < 0 or track_idx >= len(self.track_step_mute_mask):
+            return False
+        var mask = self.track_step_mute_mask[track_idx]
+        if mask == UInt64(0):
+            return False
+        var n_steps = max(4, min(32, self.step_grid_steps))
+        var frac_c = cycle_pos - floor(cycle_pos)
+        if frac_c < 0.0:
+            frac_c += 1.0
+        var si = max(0, min(n_steps - 1, Int(floor(frac_c * Float64(n_steps) + 1.0e-6))))
+        return ((mask >> UInt64(si)) & UInt64(1)) != UInt64(0)
 
     def register_synthdef(mut self, var sd: SynthDef) -> Int:
         """Registers (or replaces by name) a compiled modular `SynthDef` for live pattern playback."""
@@ -1484,6 +1520,8 @@ struct CyclesEngine(Movable):
                 var def_orbit = ti % MAX_FX_ORBITS
                 for i in range(ev_n):
                     if not self.event_scratch[i].has_onset():
+                        continue
+                    if self.is_cycle_step_muted(ti, self.event_scratch[i].whole_b.to_float()):
                         continue
                     var off = Self._safe_int_f64(
                         (self.event_scratch[i].whole_b - begin).to_float() / span * Float64(frames),

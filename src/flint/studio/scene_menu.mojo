@@ -46,6 +46,10 @@ comptime HELP_SHORTCUTS = 41
 comptime HELP_PALETTE = 42
 comptime PIVOT_MODE = 43
 comptime TWEAKS = 44
+comptime KIMODO_FRAMES_DEC = 45
+comptime KIMODO_FRAMES_INC = 46
+comptime KIMODO_SEED_PREV = 47
+comptime KIMODO_SEED_NEXT = 48
 
 
 struct SceneMenu(Movable):
@@ -59,6 +63,8 @@ struct SceneMenu(Movable):
     var kimodo_in_process_requested: Bool
     var kimodo_prompt: String
     var kimodo_model_dir: String
+    var kimodo_frames: Int
+    var kimodo_seed: UInt32
 
     def __init__(out self, project_root: String = ""):
         self.bar = CommandMenu()
@@ -72,6 +78,8 @@ struct SceneMenu(Movable):
         self.kimodo_in_process_requested = False
         self.kimodo_prompt = String("a person walks forward confidently")
         self.kimodo_model_dir = env_value("FLINT_KIMODO_DIR")
+        self.kimodo_frames = 60
+        self.kimodo_seed = UInt32(1337)
         self.bar.add_group("File", 48)
         self.bar.item(SAVE, "Save scene", "Ctrl+S")
         self.bar.item(OPEN_SCENE, "Open scene...", "Ctrl+O")
@@ -104,7 +112,11 @@ struct SceneMenu(Movable):
         self.bar.add_group("Tools", 58)
         self.bar.item(LIBRARY, "Move Library", "", self.has_project and self.has_launcher)
         self.bar.item(SOURCE, "Source editor", "F8")
-        self.bar.item(KIMODO, "Kimodo motion", "", True, True)
+        self.bar.item(KIMODO, "Kimodo motion (60f, seed 1337)", "", True, True)
+        self.bar.item(KIMODO_FRAMES_DEC, "Kimodo frames -15")
+        self.bar.item(KIMODO_FRAMES_INC, "Kimodo frames +15")
+        self.bar.item(KIMODO_SEED_PREV, "Kimodo seed -1")
+        self.bar.item(KIMODO_SEED_NEXT, "Kimodo seed +1")
         self.bar.item(MOTION_TAKES, "Motion takes", "", self.has_launcher)
         self.bar.add_group("Scene", 58)
         self.bar.item(SPAWN_EMPTY, "Spawn Empty")
@@ -153,10 +165,62 @@ struct SceneMenu(Movable):
         self.kimodo_in_process_requested = existing.kimodo_in_process_requested
         self.kimodo_prompt = existing.kimodo_prompt^
         self.kimodo_model_dir = existing.kimodo_model_dir^
+        self.kimodo_frames = existing.kimodo_frames
+        self.kimodo_seed = existing.kimodo_seed
         existing.library_pid = -1
 
     def __deinit__(deinit self):
         self.close()
+
+    def _sync_kimodo_menu_label(mut self):
+        """Updates the Tools -> Kimodo menu label to reflect live `kimodo_frames` and `kimodo_seed` (`#054`)."""
+        var lbl = (
+            "Kimodo motion ("
+            + String(self.kimodo_frames)
+            + "f, seed "
+            + String(self.kimodo_seed)
+            + ")"
+        )
+        for gi in range(len(self.bar.groups)):
+            for ii in range(len(self.bar.groups[gi].items)):
+                if self.bar.groups[gi].items[ii].command == KIMODO:
+                    self.bar.groups[gi].items[ii].title = lbl
+                    return
+
+    def set_kimodo_params(mut self, frames: Int, seed: UInt32, prompt: String = ""):
+        """Sets interactive Kimodo menu frame count (`[15, 300]`), RNG seed, and optional prompt (`#054`)."""
+        var clamped = frames
+        if clamped < 15:
+            clamped = 15
+        elif clamped > 300:
+            clamped = 300
+        self.kimodo_frames = clamped
+        self.kimodo_seed = seed
+        if prompt.byte_length() > 0:
+            self.kimodo_prompt = prompt
+        self._sync_kimodo_menu_label()
+
+    def step_kimodo_frames(mut self, delta: Int) -> Int:
+        """Interactive menu stepper for `kimodo_frames` (clamped to `[15, 300]`)."""
+        var next_f = self.kimodo_frames + delta
+        if next_f < 15:
+            next_f = 15
+        elif next_f > 300:
+            next_f = 300
+        self.kimodo_frames = next_f
+        self._sync_kimodo_menu_label()
+        self.message = "Kimodo frames set to " + String(self.kimodo_frames)
+        return self.kimodo_frames
+
+    def step_kimodo_seed(mut self, delta: Int) -> UInt32:
+        """Interactive menu stepper for `kimodo_seed`."""
+        var next_s = Int64(self.kimodo_seed) + Int64(delta)
+        if next_s < 0:
+            next_s = 0
+        self.kimodo_seed = UInt32(next_s & Int64(0xFFFFFFFF))
+        self._sync_kimodo_menu_label()
+        self.message = "Kimodo seed set to " + String(self.kimodo_seed)
+        return self.kimodo_seed
 
     def open_library(mut self):
         self.poll()
@@ -165,26 +229,49 @@ struct SceneMenu(Movable):
         self.library_pid = _launch('cd -- "$FLINT_STUDIO_PROJECT" && exec bash "$FLINT_STUDIO_IDE_LAUNCHER" studio --moves')
         self.message = "Move Library is open" if self.library_pid > 0 else "Could not open Move Library"
 
-    def open_kimodo(mut self, prompt: String = "", prefer_in_process: Bool = True):
-        """Triggers in-process Pure-Mojo Kimodo generation inside Studio (only falling back to external
-        `--kimodo` shell-out when `prefer_in_process=False` and launcher is configured)."""
+    def open_kimodo(
+        mut self,
+        prompt: String = "",
+        prefer_in_process: Bool = True,
+        frames: Int = -1,
+        seed: Int = -1,
+    ):
+        """Triggers in-process Pure-Mojo Kimodo generation inside Studio using configurable
+        `kimodo_frames` and `kimodo_seed` (only falling back to external `--kimodo` shell-out
+        when `prefer_in_process=False` and launcher is configured)."""
         self.poll()
         if prompt.byte_length() > 0:
             self.kimodo_prompt = prompt
+        if frames > 0:
+            var clamped = frames
+            if clamped < 15:
+                clamped = 15
+            elif clamped > 300:
+                clamped = 300
+            self.kimodo_frames = clamped
+        if seed >= 0:
+            self.kimodo_seed = UInt32(seed)
+        self._sync_kimodo_menu_label()
         if prefer_in_process:
             self.kimodo_in_process_requested = True
-            self.message = "Kimodo in-process motion queued"
+            self.message = (
+                "Kimodo in-process motion queued ("
+                + String(self.kimodo_frames)
+                + "f, seed "
+                + String(self.kimodo_seed)
+                + ")"
+            )
             return
         if self.kimodo_pid <= 0 and self.has_launcher:
             self.kimodo_pid = _launch('cd -- "$FLINT_STUDIO_PROJECT" && exec bash "$FLINT_STUDIO_IDE_LAUNCHER" studio --kimodo')
             self.message = "Kimodo is open" if self.kimodo_pid > 0 else "Could not open Kimodo"
 
-    def take_kimodo_request(mut self) -> Tuple[Bool, String]:
-        """Consumes a queued in-process Kimodo invocation request from Studio's menu."""
+    def take_kimodo_request(mut self) -> Tuple[Bool, String, Int, UInt32]:
+        """Consumes a queued in-process Kimodo invocation request `(requested, prompt, frames, seed)`."""
         if not self.kimodo_in_process_requested:
-            return (False, String(""))
+            return (False, String(""), self.kimodo_frames, self.kimodo_seed)
         self.kimodo_in_process_requested = False
-        return (True, self.kimodo_prompt)
+        return (True, self.kimodo_prompt, self.kimodo_frames, self.kimodo_seed)
 
     def open_takes(mut self):
         self.poll()

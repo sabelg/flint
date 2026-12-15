@@ -19,12 +19,17 @@ from flint.assets.flmat import load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_MESH
 from flint.assets.glb_native import load_native_glb, parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
-from flint.assets.image import decode_png, encode_png, srgb_u8_to_linear, write_png
+from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote, json_text
 from flint.devtools.safe_fs import SAFE_FS_OK, read_agent_file
-from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb, rasterize_uv_atlas_mask
+from flint.ml.diff_material import (
+    MaterialFitConfig,
+    fit_material_from_rgb,
+    load_image_rgb_linear,
+    rasterize_uv_atlas_mask,
+)
 from flint.ml.neural_motion_bridge import (
     MotionBricksBridgeResource,
     MotionBricksWorker,
@@ -4085,9 +4090,10 @@ def mcp_tool_studio_fit_material_from_image(
     if not col_r[0]:
         return (True, '{"ok":false,"error":"invalid target_color"}')
 
-    var fit_w = 64 if use_gpu else 16
-    var fit_h = 64 if use_gpu else 16
-    var target_rgb = List[Float32](capacity=fit_w * fit_h * 3)
+    var max_fit_dim = 64 if use_gpu else 16
+    var fit_w = max_fit_dim
+    var fit_h = max_fit_dim
+    var target_rgb: List[Float32]
     var source_kind = String("swatch")
     if raw_img.byte_length() > 0:
         var img_abs: String
@@ -4095,20 +4101,15 @@ def mcp_tool_studio_fit_material_from_image(
             img_abs = sanitize_output_path(workspace_root, raw_img)
         except e:
             return (True, '{"ok":false,"error":' + json_quote("sandbox rejected image_path: " + String(e)) + "}")
-        var img_bytes = read_bytes(img_abs)
-        var dec = decode_png(img_bytes, 4096)
-        if not dec.valid or dec.width <= 0 or dec.height <= 0:
-            return (True, '{"ok":false,"error":"failed to decode PNG image_path"}')
-        source_kind = String("png")
-        for py in range(fit_h):
-            var sy = min(dec.height - 1, (py * dec.height) // fit_h)
-            for px in range(fit_w):
-                var sx = min(dec.width - 1, (px * dec.width) // fit_w)
-                var argb = dec.pixels[sy * dec.width + sx]
-                target_rgb.append(srgb_u8_to_linear(Int((argb >> UInt32(16)) & UInt32(0xFF))))
-                target_rgb.append(srgb_u8_to_linear(Int((argb >> UInt32(8)) & UInt32(0xFF))))
-                target_rgb.append(srgb_u8_to_linear(Int(argb & UInt32(0xFF))))
+        var raw_hdr = read_bytes(img_abs)
+        var is_jpeg = len(raw_hdr) >= 2 and raw_hdr[0] == 0xFF and raw_hdr[1] == 0xD8
+        try:
+            target_rgb = load_image_rgb_linear(img_abs, fit_w, fit_h, max_size=max_fit_dim)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        source_kind = String("jpeg") if is_jpeg else String("png")
     else:
+        target_rgb = List[Float32](capacity=fit_w * fit_h * 3)
         for py in range(fit_h):
             for px in range(fit_w):
                 var wave = Float32(0.92) + Float32(0.08) * sin(Float32(px + py) * Float32(0.5))

@@ -248,7 +248,10 @@ from flint.studio.audio_deck_panel import (
     AUDIO_ACT_AUDITION_FOLEY,
     AUDIO_ACT_EVAL_CYCLES,
     AUDIO_ACT_INSPECT_SPECTRUM,
+    AUDIO_ACT_LOAD_FLMIX,
     AUDIO_ACT_MIXER_CHANGED,
+    AUDIO_ACT_RECALL_SNAPSHOT,
+    AUDIO_ACT_SAVE_FLMIX,
     AudioDeckPanelState,
     draw_audio_deck_panel,
 )
@@ -4104,8 +4107,28 @@ def emit_studio_ui_draw_list(
                 ad_toast = "Auditioned Modal Foley: " + ad_state.last_foley_material
             elif ad_act.kind == AUDIO_ACT_MIXER_CHANGED:
                 ad_state.dirty_audio_sync = True
+            elif ad_act.kind == AUDIO_ACT_SAVE_FLMIX:
+                var save_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
+                if studio.project_root.byte_length() > 0 and not save_p.startswith("/"):
+                    save_p = studio.project_root + "/" + save_p
+                    _ = make_dirs(studio.project_root + "/build")
+                _ = ad_state.save_flmix(save_p)
+                ad_toast = ad_state.last_io_message
+            elif ad_act.kind == AUDIO_ACT_LOAD_FLMIX:
+                var load_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
+                if studio.project_root.byte_length() > 0 and not load_p.startswith("/"):
+                    load_p = studio.project_root + "/" + load_p
+                _ = ad_state.load_flmix(load_p)
+                ad_toast = ad_state.last_io_message
+            elif ad_act.kind == AUDIO_ACT_RECALL_SNAPSHOT:
+                ad_state.dirty_audio_sync = True
+                ad_toast = ad_state.last_io_message
             var srv_opt = studio.app.resources.get_ptr_mut[AudioServer]()
             if srv_opt:
+                if ad_act.kind == AUDIO_ACT_LOAD_FLMIX or ad_act.kind == AUDIO_ACT_RECALL_SNAPSHOT:
+                    _ = srv_opt.value()[unsafe_offset=0].apply_mix_preset(
+                        ad_state.to_mix_preset(), ad_state.active_stem_id
+                    )
                 ad_state.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
                 if ad_foley_mat >= 0:
                     _ = srv_opt.value()[unsafe_offset=0].trigger_foley_impact(ad_foley_mat, Float32(1.0), Float32(3.5))

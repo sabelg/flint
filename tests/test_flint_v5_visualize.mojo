@@ -45,6 +45,7 @@ from flint.studio.explainer import (
     EXPLAINER_ENGINE_CAD_3D,
     EXPLAINER_ENGINE_TACTILE_2D,
     SimExpr,
+    SimModelGraph,
     evaluate_explainer_sim,
     explainer_preset_by_name,
     explainer_preset_names,
@@ -370,6 +371,35 @@ def test_v12g_exploded_bitmap_font_and_flscn_rotation() raises:
     assert_true((p1_max_y - p1_min_y) > Float32(3.0) and (p1_max_x - p1_min_x) < Float32(1.5))
 
 
+def test_v20g_sim_telemetry_xss_escaping() raises:
+    """#105: SimModelGraph.compile_js_function must escape id/label/unit via script_safe_json(json_quote(...))."""
+    var g = SimModelGraph()
+    var expr = SimExpr()
+    _ = expr.const_f(Float32(42.0))
+    g.add_metric(
+        "rpm'</script><script>alert(1)</script>",
+        "Peak \"Temp\" & 'Thrust'\n</script>",
+        "°C'\\<!--",
+        "accent_orange",
+        expr^,
+    )
+    var js = g.compile_js_function()
+    assert_true(js.find("</script>") < 0, "#105: compile_js_function must never emit raw </script>")
+    assert_true(js.find("<script>") < 0, "#105: compile_js_function must never emit raw <script>")
+    assert_true(js.find("<!--") < 0, "#105: compile_js_function must never emit raw <!--")
+    assert_true(js.find("\\u003c/script\\u003e") >= 0, "#105: must escape </script> as \\u003c/script\\u003e: " + js)
+    assert_true(js.find("\\u0026") >= 0, "#105: must escape & as \\u0026: " + js)
+    assert_true(js.find('id:"') >= 0 and js.find('label:"') >= 0 and js.find('unit:"') >= 0)
+
+    # Full HTML5 export with adversarial SimTelemetryRule strings must remain XSS-safe
+    var deck = explainer_preset_by_name("turbofan")
+    deck.sim_graph = g^
+    var html = export_explainer_html(deck)
+    assert_true(html.byte_length() > 5000)
+    assert_true(html.find("alert(1)</script>") < 0, "#105: exported HTML must not contain raw injected </script>")
+    assert_true(html.find("\\u003c/script\\u003e") >= 0)
+
+
 def main() raises:
     test_cad_kit_primitives_color_lock_and_hard_edges()
     print("  [PASS] test_cad_kit_primitives_color_lock_and_hard_edges")
@@ -385,4 +415,6 @@ def main() raises:
     print("  [PASS] test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut")
     test_v12g_exploded_bitmap_font_and_flscn_rotation()
     print("  [PASS] test_v12g_exploded_bitmap_font_and_flscn_rotation")
-    print("ALL 7 VISUALIZE CAD & EXPLAINER TESTS PASSED")
+    test_v20g_sim_telemetry_xss_escaping()
+    print("  [PASS] test_v20g_sim_telemetry_xss_escaping")
+    print("ALL 8 VISUALIZE CAD & EXPLAINER TESTS PASSED")

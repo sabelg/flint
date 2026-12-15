@@ -59,7 +59,17 @@ from flint.studio.asset_index import (
     scan_multi_root_assets,
     workspace_relative_asset_path,
 )
-from flint.studio.audio_deck_panel import AudioDeckPanelState, AudioDeckStepGridCache
+from flint.audio.server import BUS_MUSIC, BUS_SFX
+from flint.studio.audio_deck_panel import (
+    AUDIO_ACT_LOAD_FLMIX,
+    AUDIO_ACT_RECALL_SNAPSHOT,
+    AUDIO_ACT_SAVE_FLMIX,
+    AUDIO_TAB_MIXER,
+    AudioDeckPanelState,
+    AudioDeckStepGridCache,
+    draw_audio_deck_panel,
+)
+import flint.studio.scene_menu as scene_menu
 from flint.studio.code_drawer import CodeDrawer, lsp_frame_jsonrpc
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
 from flint.studio.html_escape import html_escape, script_safe_json
@@ -106,8 +116,15 @@ from flint.studio.viewport_controller import (
     PaneRenderTarget,
     StudioViewportController,
 )
-from flint.ui.context import UI_CURSOR_POINTER
+from flint.ui.context import (
+    UI_CURSOR_POINTER,
+    UI_KEY_DOWN,
+    UI_KEY_ENTER,
+    UI_KEY_UP,
+    UiContext,
+)
 from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme
 
 
 def test_task1_persistent_pane_targets() raises:
@@ -209,11 +226,12 @@ def test_task3_and_task4_studio_integrations() raises:
     assert_true(len(cache.track_names) >= 1)
     assert_equal(len(cache.track_step_active[0]), cache.num_steps)
     assert_true(cache.num_steps == 8)
-    var before_val = cache.track_step_active[0][1]
+    var before_muted = cache.is_step_muted(0, 1)
     var old_code = ad.cycles_code
     assert_true(cache.toggle_step_and_rewrite(0, 1, ad))
-    assert_true(ad.cycles_code != old_code)
-    assert_equal(cache.track_step_active[0][1], not before_val)
+    assert_equal(ad.cycles_code, old_code, "#063: toggling step must preserve Tidal combinator syntax non-destructively")
+    assert_equal(cache.is_step_muted(0, 1), not before_muted)
+    assert_true((cache.track_step_mute_mask[0] & (UInt64(1) << UInt64(1))) != UInt64(0))
 
     # #102: Live Graph Inspector shader IR sync + WorldRecipe eval apply
     var studio = FlintStudioState()
@@ -1855,6 +1873,214 @@ def test_v19g_multipeer_coop_catchup_provenance_trust_and_loc() raises:
     assert_true(app_loc < 13800, "#100: studio_app.mojo must stay strictly < 13,800 LOC, got " + String(app_loc))
 
 
+def test_v20g_audio_flmix_ab_textarea_memory_flush_and_kimodo_menu() raises:
+    """V20-G verification:
+      1. #063: Non-destructive step-mute mask preserves Tidal `*4` / `[...]` / Euclidean syntax.
+      2. #063: A/B Mix Snapshot recall + `.flmix` save/load + Mixer tab toolbar actions.
+      3. #063: Multiline `UiContext.text_area` (Enter newline, Up/Down line navigation, cursor).
+      4. #090: Passing-turn `advance_turn_ttl(1)` flushes `age_turns` to disk across restarts.
+      5. #054: Interactive `SceneMenu` Kimodo frames/seed steppers forwarded into `run_kimodo_generation`.
+    """
+    # 1. #063: Non-destructive Tidal step mute preserves combinator syntax
+    var ad = AudioDeckPanelState()
+    var tidal = 'd1 $ s "bd [sn cp] hh*4 bd(3,8)" # gain 0.85\nd2 $ s "pad*2" # n "0 3 7 10"'
+    var ev = ad.eval_and_analyze_cycles(tidal, bpm=Float32(124.0), duration_sec=Float32(0.1))
+    assert_true(ev[0])
+    assert_true(ad.toggle_step(0, 0))
+    assert_equal(ad.cycles_code, tidal, "#063: toggle_step must NEVER flatten hh*4 / [sn cp] / bd(3,8)")
+    assert_true(ad.step_grid.is_step_muted(0, 0))
+    assert_false(ad.step_grid.is_step_active(0, 0))
+    assert_true(ad.toggle_step(0, 0))
+    assert_false(ad.step_grid.is_step_muted(0, 0))
+
+    # 2. #063: A/B Snapshot recall + .flmix persistence roundtrip
+    ad.bpm = Float32(118.0)
+    ad.bus_gains[BUS_MUSIC] = Float32(0.82)
+    ad.wind = Float32(0.25)
+    ad.room_rt60_sec = Float32(1.10)
+    ad.capture_snapshot_a()
+    assert_equal(ad.active_snapshot, 1)
+
+    ad.bpm = Float32(142.0)
+    ad.bus_gains[BUS_MUSIC] = Float32(0.45)
+    ad.bus_gains[BUS_SFX] = Float32(1.25)
+    ad.wind = Float32(0.80)
+    ad.room_rt60_sec = Float32(2.60)
+    ad.capture_snapshot_b()
+    assert_equal(ad.active_snapshot, 2)
+
+    assert_true(ad.recall_snapshot_a())
+    assert_equal(ad.active_snapshot, 1)
+    assert_true(abs(ad.bpm - Float32(118.0)) < Float32(0.01))
+    assert_true(abs(ad.bus_gains[BUS_MUSIC] - Float32(0.82)) < Float32(0.01))
+
+    assert_true(ad.toggle_ab_snapshot())
+    assert_equal(ad.active_snapshot, 2)
+    assert_true(abs(ad.bpm - Float32(142.0)) < Float32(0.01))
+    assert_true(abs(ad.wind - Float32(0.80)) < Float32(0.01))
+
+    var flmix_p = "/tmp/flint_v20g_deck_test.flmix"
+    assert_true(ad.save_flmix(flmix_p))
+    var ad2 = AudioDeckPanelState()
+    assert_true(ad2.load_flmix(flmix_p))
+    assert_equal(ad2.cycles_code, tidal)
+    assert_true(abs(ad2.bpm - Float32(142.0)) < Float32(0.01))
+    assert_true(abs(ad2.bus_gains[BUS_SFX] - Float32(1.25)) < Float32(0.01))
+    assert_true(abs(ad2.room_rt60_sec - Float32(2.60)) < Float32(0.01))
+    _ = remove_file(flmix_p)
+
+    # 3. #063: Multiline UiContext.text_area (Enter newline, Up/Down navigation, cursor rendering)
+    var ui = UiContext()
+    var theme = StudioTheme.flint_obsidian()
+    var inp = InputState()
+    var ta_text = String('d1 $ s "bd"')
+    var ta_wid = ui.widget_id("test_multiline_ta")
+    ui.focused_id = ta_wid
+    # Frame 1: Move cursor to end and press Enter to insert '\n'
+    var st0 = ui._get_state(ta_wid)
+    st0.cursor_cp = ta_text.byte_length()
+    ui.state_map[ta_wid] = st0
+    inp.begin_frame()
+    inp.set_key(UI_KEY_ENTER, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    assert_true(ui.text_area("test_multiline_ta", ta_text, 360.0, 72.0))
+    ui.end_frame()
+    assert_equal(ta_text, 'd1 $ s "bd"\n')
+
+    # Frame 2: Type second line
+    inp.begin_frame()
+    inp.set_key(UI_KEY_ENTER, False)
+    inp.text_input_utf8 = String('d2 $ s "hh*4"')
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    assert_true(ui.text_area("test_multiline_ta", ta_text, 360.0, 72.0))
+    ui.end_frame()
+    assert_equal(ta_text, 'd1 $ s "bd"\nd2 $ s "hh*4"')
+    var y_line1 = ui.text_caret_rect.y
+
+    # Frame 3: Press Up arrow -> cursor moves to line 0 (caret y decreases)
+    inp.begin_frame()
+    inp.set_key(UI_KEY_UP, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    _ = ui.text_area("test_multiline_ta", ta_text, 360.0, 72.0)
+    ui.end_frame()
+    var y_line0 = ui.text_caret_rect.y
+    assert_true(y_line0 < y_line1, "#063: Up arrow in text_area must move caret up to line 0")
+
+    # Frame 4: Press Down arrow -> cursor returns to line 1
+    inp.begin_frame()
+    inp.set_key(UI_KEY_UP, False)
+    inp.set_key(UI_KEY_DOWN, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    _ = ui.text_area("test_multiline_ta", ta_text, 360.0, 72.0)
+    ui.end_frame()
+    assert_true(abs(ui.text_caret_rect.y - y_line1) < Float32(1.0), "#063: Down arrow must move caret back to line 1")
+
+    # Verify draw_audio_deck_panel Tab 1 Save/Load .flmix & A/B buttons emit typed actions
+    ad.active_tab = AUDIO_TAB_MIXER
+    var deck_rect = RectF(0.0, 0.0, 420.0, 320.0)
+    # Click A/B button (x0=8, Set A=42+3, Set B=42+4 -> A/B at x=99..141, y=40..60)
+    inp.begin_frame()
+    inp.set_key(UI_KEY_DOWN, False)
+    inp.move_mouse(115.0, 48.0)
+    inp.set_mouse(0, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    var act_ab = draw_audio_deck_panel(ui, ad, deck_rect, theme)
+    ui.end_frame()
+    assert_equal(act_ab.kind, AUDIO_ACT_RECALL_SNAPSHOT)
+
+    # Click Save .flmix button (x=147..215, y=40..60)
+    inp.begin_frame()
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    inp.move_mouse(175.0, 48.0)
+    inp.set_mouse(0, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    var act_sv = draw_audio_deck_panel(ui, ad, deck_rect, theme)
+    ui.end_frame()
+    assert_equal(act_sv.kind, AUDIO_ACT_SAVE_FLMIX)
+
+    # Click Load .flmix button (x=219..287, y=40..60)
+    inp.begin_frame()
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    inp.move_mouse(245.0, 48.0)
+    inp.set_mouse(0, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    var act_ld = draw_audio_deck_panel(ui, ad, deck_rect, theme)
+    ui.end_frame()
+    assert_equal(act_ld.kind, AUDIO_ACT_LOAD_FLMIX)
+
+    # 4. #090: Passing-turn AgentMemoryStore.advance_turn_ttl(1) must flush age_turns to disk
+    var ws_mem = "/tmp/flint_v20g_mem_ttl_flush"
+    _ = make_dirs(ws_mem + "/.flint/memory")
+    _ = remove_file(ws_mem + "/.flint/memory/decisions.json")
+    var st_mem = FlintStudioState(headless=True, project_root=ws_mem)
+    st_mem.ensure_memory_loaded()
+    var mem_p = st_mem.app.resources.get_ptr_mut[AgentMemoryStore]()
+    assert_true(Bool(mem_p))
+    _ = mem_p.value()[unsafe_offset=0].upsert_decision(
+        key="lighting:v20g_ttl_key",
+        value="warm dusk key light",
+        category="lighting",
+        ttl_turns=5,
+        pinned=False,
+    )
+    assert_true(mem_p.value()[unsafe_offset=0].save_to_disk(ws_mem))
+    # Run a passing critic turn (baseline not yet regressed -> passes cleanly)
+    var passed = st_mem.run_live_critic_check(auto_rollback=False)
+    assert_true(passed, "#090: baseline critic check should pass")
+    # Reload from disk into a fresh AgentMemoryStore to verify age_turns persisted across restarts!
+    var reloaded = AgentMemoryStore(ws_mem)
+    assert_true(reloaded.load_from_disk(ws_mem), "#090: reloaded AgentMemoryStore must read decisions.json")
+    var found_aged = False
+    for di in range(len(reloaded.decisions)):
+        if reloaded.decisions[di].key == "lighting:v20g_ttl_key":
+            assert_true(
+                reloaded.decisions[di].age_turns >= 1,
+                "#090: passing-turn advance_turn_ttl(1) must persist age_turns >= 1 on disk, got "
+                + String(reloaded.decisions[di].age_turns),
+            )
+            found_aged = True
+    assert_true(found_aged, "#090: expected TTL decision in reloaded decisions.json")
+    _ = remove_file(ws_mem + "/.flint/memory/decisions.json")
+    _ = remove_file(ws_mem + "/.flint/memory/style_bible.md")
+    _ = remove_file(ws_mem + "/.flint/memory/materials.json")
+    _ = remove_file(ws_mem + "/.flint/memory/regressions.json")
+
+    # 5. #054: Interactive SceneMenu Kimodo frames & seed controls plumbed into run_kimodo_generation
+    var st_km = FlintStudioState(headless=True)
+    assert_equal(st_km.menu.kimodo_frames, 60)
+    assert_equal(st_km.menu.kimodo_seed, UInt32(1337))
+    assert_equal(st_km.menu.step_kimodo_frames(-15), 45)
+    assert_equal(st_km.menu.step_kimodo_frames(-15), 30)
+    assert_equal(st_km.menu.step_kimodo_seed(5), UInt32(1342))
+    st_km.menu.set_kimodo_params(24, UInt32(4242), "acrobatic leap forward")
+    var saw_km_item = False
+    var saw_fdec = False
+    var saw_snext = False
+    for gi in range(len(st_km.menu.bar.groups)):
+        for ii in range(len(st_km.menu.bar.groups[gi].items)):
+            var cmd = st_km.menu.bar.groups[gi].items[ii].command
+            if cmd == scene_menu.KIMODO:
+                saw_km_item = st_km.menu.bar.groups[gi].items[ii].title.find("24f, seed 4242") >= 0
+            elif cmd == scene_menu.KIMODO_FRAMES_DEC:
+                saw_fdec = True
+            elif cmd == scene_menu.KIMODO_SEED_NEXT:
+                saw_snext = True
+    assert_true(saw_km_item and saw_fdec and saw_snext, "#054: SceneMenu must expose Kimodo frame/seed steppers and live label")
+    st_km.menu.kimodo_model_dir = "/tmp/nonexistent_kimodo_v20g"
+    st_km.menu.open_kimodo()
+    st_km.poll_agent_runtime(Float32(0.016))
+    assert_true(len(st_km._kimodo_jobs) >= 1, "#054: poll_agent_runtime must launch Kimodo job from menu")
+    if st_km._kimodo_worker:
+        st_km._kimodo_worker.value().wait_all(st_km.app.pool)
+    _ = st_km.poll_kimodo_generation()
+    ref kj = st_km._kimodo_jobs[len(st_km._kimodo_jobs) - 1]
+    assert_equal(kj.prompt, "acrobatic leap forward")
+    assert_equal(kj.out_frames, 24, "#054: interactive Kimodo menu must forward configurable kimodo_frames")
+    assert_equal(kj.seed, UInt32(4242), "#054: interactive Kimodo menu must forward configurable kimodo_seed")
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -1867,4 +2093,5 @@ def main() raises:
     test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel()
     test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload()
     test_v19g_multipeer_coop_catchup_provenance_trust_and_loc()
-    print("PASS: test_flint_v11g_studio_hardening (11/11)")
+    test_v20g_audio_flmix_ab_textarea_memory_flush_and_kimodo_menu()
+    print("PASS: test_flint_v11g_studio_hardening (12/12)")

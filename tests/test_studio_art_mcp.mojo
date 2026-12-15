@@ -7,6 +7,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png, srgb_u8_to_linear, write_png
+from flint.assets.jpeg import encode_jpeg_baseline
 from flint.assets.json import parse_json
 from flint.assets.model import NativeModel, NativeNode
 from flint.procedural.shapes import box as proc_box
@@ -1636,6 +1637,57 @@ def test_v19g_multimesh_certify_srgb_sh9_and_uv_mask() raises:
     _ = remove_file(ws + "/swatch_v19g.png")
 
 
+def test_v20g_fit_material_load_image_rgb_linear_png_and_jpeg() raises:
+    """#085: studio.fit_material_from_image routes through load_image_rgb_linear for PNG + JPEG box-downsampling."""
+    var ws = _make_tmp_dir("v20g_lin_img")
+    var studio = FlintStudioState(headless=True, project_root=ws)
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # 1. Oversized non-square PNG (96x48) box-downsampled to max_size=16 (use_gpu=false -> 16x8)
+    var png_px = List[UInt32](length=96 * 48, fill=UInt32(0xFFB07850))
+    var png_p = ws + "/wide_brick.png"
+    assert_true(write_png(png_p, png_px, 96, 48))
+    var r_png = _mcp_call(
+        mcp, studio, assets, pool, 701,
+        "studio.fit_material_from_image",
+        '{"image_path":"wide_brick.png","name":"v20g_wide_png","steps":4,"num_starts":1,"use_gpu":false}',
+    )
+    assert_true(_extract_result_ok(r_png), "#085: oversized PNG fit via load_image_rgb_linear failed: " + r_png)
+    assert_true(r_png.find('"source":"png"') >= 0 or r_png.find('\\"source\\":\\"png\\"') >= 0)
+    assert_true(r_png.find('"fit_resolution":16') >= 0 or r_png.find('\\"fit_resolution\\":16') >= 0)
+
+    # 2. Baseline JPEG reference photo (32x32) decoded via load_image_rgb_linear
+    var jpg_px = List[UInt32](length=32 * 32, fill=UInt32(0xFF4090B8))
+    var jpg_bytes = encode_jpeg_baseline(jpg_px, 32, 32, quality=90)
+    assert_true(len(jpg_bytes) > 32)
+    var jpg_p = ws + "/ceramic_ref.jpg"
+    assert_true(write_bytes(jpg_p, jpg_bytes))
+    var r_jpg = _mcp_call(
+        mcp, studio, assets, pool, 702,
+        "studio.fit_material_from_image",
+        '{"image_path":"ceramic_ref.jpg","name":"v20g_jpeg_mat","steps":4,"num_starts":1,"use_gpu":false}',
+    )
+    assert_true(_extract_result_ok(r_jpg), "#085: JPEG fit via load_image_rgb_linear failed: " + r_jpg)
+    assert_true(r_jpg.find('"source":"jpeg"') >= 0 or r_jpg.find('\\"source\\":\\"jpeg\\"') >= 0)
+
+    # 3. Invalid non-PNG/JPEG file must fail cleanly
+    var bad_p = ws + "/not_an_image.bin"
+    var bad_b = List[UInt8](length=16, fill=UInt8(0x42))
+    assert_true(write_bytes(bad_p, bad_b))
+    var r_bad = _mcp_call(
+        mcp, studio, assets, pool, 703,
+        "studio.fit_material_from_image",
+        '{"image_path":"not_an_image.bin","name":"v20g_bad","steps":4,"num_starts":1,"use_gpu":false}',
+    )
+    assert_false(_extract_result_ok(r_bad), "#085: unsupported image format must fail cleanly")
+    _ = remove_file(png_p)
+    _ = remove_file(jpg_p)
+    _ = remove_file(bad_p)
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -1669,4 +1721,6 @@ def main() raises:
     print("[PASS] test_v16g_live_video_scene_path_and_extracted_mcp_art")
     test_v19g_multimesh_certify_srgb_sh9_and_uv_mask()
     print("[PASS] test_v19g_multimesh_certify_srgb_sh9_and_uv_mask")
-    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G..v19-G Regression Suite (16/16)")
+    test_v20g_fit_material_load_image_rgb_linear_png_and_jpeg()
+    print("[PASS] test_v20g_fit_material_load_image_rgb_linear_png_and_jpeg")
+    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G..v20-G Regression Suite (17/17)")

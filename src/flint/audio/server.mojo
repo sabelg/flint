@@ -27,10 +27,13 @@ from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
 from flint.core.memory import MEM_AUDIO, MemCharge
 from flint.app.engine_app import Resource
+from flint.assets.json import parse_json
+from flint.assets.json_write import json_quote
 from flint.ecs.world import comp_hash64
 from flint.platform.os import (
     close_fd,
     read_bytes,
+    write_bytes,
     get_time,
     list_directory,
     file_size,
@@ -244,6 +247,7 @@ comptime CMD_ADD_PCM_STREAM: UInt32 = 43
 comptime ACMD_SET_VOICE_TAP: UInt32 = 44
 comptime ACMD_SYNC_CYCLES_PHASE: UInt32 = 45
 comptime ACMD_SET_CYCLES_TRACK_MASK: UInt32 = 46
+comptime ACMD_SET_CYCLES_STEP_MUTE: UInt32 = 47
 comptime MAX_SNAP_FX_TARGETS: Int = 16
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
@@ -1741,6 +1745,254 @@ struct MixGraph(Copyable, Movable):
         return -1
 
 
+def _flmix_fmt_f32(v: Float32) -> String:
+    var c = v if isfinite(v) else Float32(0.0)
+    var neg = c < Float32(0.0)
+    var av = -c if neg else c
+    var scaled = Int(av * Float32(10000.0) + Float32(0.5))
+    var frac = scaled % 10000
+    var fs = String(frac)
+    while fs.byte_length() < 4:
+        fs = "0" + fs
+    return ("-" if neg else "") + String(scaled // 10000) + "." + fs
+
+
+struct AudioMixPreset(Copyable, Movable):
+    """Serializable `.flmix` audio mix preset covering 6-bus gains/mutes/solos, FOA/biome
+    soundscape, acoustic room/portal parameters, Cycles transport/code, and per-track step-mute masks (`#063`)."""
+    var name: String
+    var version: Int
+    var cycles_code: String
+    var bpm: Float32
+    var swing: Float32
+    var cutoff_scale: Float32
+    var bus_gains: List[Float32]
+    var bus_muted: List[Bool]
+    var bus_solo: List[Bool]
+    var foa_binaural: Bool
+    var wind: Float32
+    var rain: Float32
+    var biome_blend: Float32
+    var portal_openness: Float32
+    var room_rt60_sec: Float32
+    var wet_mix: Float32
+    var track_muted: List[Bool]
+    var track_solo: List[Bool]
+    var step_grid_steps: Int
+    var track_step_mute_mask: List[UInt64]
+
+    def __init__(out self, name: String = "default"):
+        self.name = name
+        self.version = 1
+        self.cycles_code = String('d1 $ s "bd sn hh*4" # gain 0.85')
+        self.bpm = Float32(120.0)
+        self.swing = Float32(0.0)
+        self.cutoff_scale = Float32(1.0)
+        self.bus_gains = List[Float32](length=DEFAULT_BUS_COUNT, fill=Float32(1.0))
+        self.bus_muted = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.bus_solo = List[Bool](length=DEFAULT_BUS_COUNT, fill=False)
+        self.foa_binaural = True
+        self.wind = Float32(0.35)
+        self.rain = Float32(0.20)
+        self.biome_blend = Float32(0.50)
+        self.portal_openness = Float32(0.85)
+        self.room_rt60_sec = Float32(1.25)
+        self.wet_mix = Float32(0.30)
+        self.track_muted = [False]
+        self.track_solo = [False]
+        self.step_grid_steps = 8
+        self.track_step_mute_mask = [UInt64(0)]
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.version = copy.version
+        self.cycles_code = copy.cycles_code
+        self.bpm = copy.bpm
+        self.swing = copy.swing
+        self.cutoff_scale = copy.cutoff_scale
+        self.bus_gains = copy.bus_gains.copy()
+        self.bus_muted = copy.bus_muted.copy()
+        self.bus_solo = copy.bus_solo.copy()
+        self.foa_binaural = copy.foa_binaural
+        self.wind = copy.wind
+        self.rain = copy.rain
+        self.biome_blend = copy.biome_blend
+        self.portal_openness = copy.portal_openness
+        self.room_rt60_sec = copy.room_rt60_sec
+        self.wet_mix = copy.wet_mix
+        self.track_muted = copy.track_muted.copy()
+        self.track_solo = copy.track_solo.copy()
+        self.step_grid_steps = copy.step_grid_steps
+        self.track_step_mute_mask = copy.track_step_mute_mask.copy()
+
+    def to_json(self) -> String:
+        """Serializes this `.flmix` preset to canonical JSON."""
+        var gains_s = String("[")
+        for i in range(DEFAULT_BUS_COUNT):
+            if i > 0:
+                gains_s += ","
+            var g = self.bus_gains[i] if i < len(self.bus_gains) else Float32(1.0)
+            gains_s += _flmix_fmt_f32(g)
+        gains_s += "]"
+
+        var mutes_s = String("[")
+        for i in range(DEFAULT_BUS_COUNT):
+            if i > 0:
+                mutes_s += ","
+            var m = self.bus_muted[i] if i < len(self.bus_muted) else False
+            mutes_s += "true" if m else "false"
+        mutes_s += "]"
+
+        var solos_s = String("[")
+        for i in range(DEFAULT_BUS_COUNT):
+            if i > 0:
+                solos_s += ","
+            var s = self.bus_solo[i] if i < len(self.bus_solo) else False
+            solos_s += "true" if s else "false"
+        solos_s += "]"
+
+        var tm_s = String("[")
+        for i in range(len(self.track_muted)):
+            if i > 0:
+                tm_s += ","
+            tm_s += "true" if self.track_muted[i] else "false"
+        tm_s += "]"
+
+        var ts_s = String("[")
+        for i in range(len(self.track_solo)):
+            if i > 0:
+                ts_s += ","
+            ts_s += "true" if self.track_solo[i] else "false"
+        ts_s += "]"
+
+        var sm_s = String("[")
+        for i in range(len(self.track_step_mute_mask)):
+            if i > 0:
+                sm_s += ","
+            sm_s += String(self.track_step_mute_mask[i])
+        sm_s += "]"
+
+        return (
+            '{"format":"flmix","version":' + String(self.version)
+            + ',"name":' + json_quote(self.name)
+            + ',"cycles_code":' + json_quote(self.cycles_code)
+            + ',"bpm":' + _flmix_fmt_f32(self.bpm)
+            + ',"swing":' + _flmix_fmt_f32(self.swing)
+            + ',"cutoff_scale":' + _flmix_fmt_f32(self.cutoff_scale)
+            + ',"bus_gains":' + gains_s
+            + ',"bus_muted":' + mutes_s
+            + ',"bus_solo":' + solos_s
+            + ',"foa_binaural":' + ("true" if self.foa_binaural else "false")
+            + ',"wind":' + _flmix_fmt_f32(self.wind)
+            + ',"rain":' + _flmix_fmt_f32(self.rain)
+            + ',"biome_blend":' + _flmix_fmt_f32(self.biome_blend)
+            + ',"portal_openness":' + _flmix_fmt_f32(self.portal_openness)
+            + ',"room_rt60_sec":' + _flmix_fmt_f32(self.room_rt60_sec)
+            + ',"wet_mix":' + _flmix_fmt_f32(self.wet_mix)
+            + ',"track_muted":' + tm_s
+            + ',"track_solo":' + ts_s
+            + ',"step_grid_steps":' + String(self.step_grid_steps)
+            + ',"track_step_mute_mask":' + sm_s
+            + "}"
+        )
+
+    @staticmethod
+    def from_json(text: String) -> Tuple[Bool, AudioMixPreset]:
+        """Deserializes a `.flmix` JSON payload into a validated `AudioMixPreset`."""
+        var out = AudioMixPreset()
+        if text.byte_length() == 0:
+            return (False, out^)
+        var raw = text.as_bytes()
+        var buf = List[UInt8](capacity=len(raw))
+        for i in range(len(raw)):
+            buf.append(raw[i])
+        var doc = parse_json(buf)
+        if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+            return (False, out^)
+        var root = doc.root
+        var fmt = doc.text(doc.object_get(root, "format"), "")
+        if fmt.byte_length() > 0 and fmt != "flmix":
+            return (False, out^)
+        out.version = max(1, doc.integer(doc.object_get(root, "version"), 1))
+        out.name = doc.text(doc.object_get(root, "name"), "default")
+        var cc_node = doc.object_get(root, "cycles_code")
+        if cc_node >= 0:
+            out.cycles_code = doc.text(cc_node, out.cycles_code)
+        var bpm_v = Float32(doc.number(doc.object_get(root, "bpm"), 120.0))
+        out.bpm = max(Float32(30.0), min(Float32(300.0), bpm_v if isfinite(bpm_v) else Float32(120.0)))
+        var sw_v = Float32(doc.number(doc.object_get(root, "swing"), 0.0))
+        out.swing = max(Float32(0.0), min(Float32(0.5), sw_v if isfinite(sw_v) else Float32(0.0)))
+        var ct_v = Float32(doc.number(doc.object_get(root, "cutoff_scale"), 1.0))
+        out.cutoff_scale = max(Float32(0.1), min(Float32(2.0), ct_v if isfinite(ct_v) else Float32(1.0)))
+
+        var bg_node = doc.object_get(root, "bus_gains")
+        if bg_node >= 0 and doc.nodes[bg_node].kind == 4:
+            for i in range(min(DEFAULT_BUS_COUNT, doc.array_size(bg_node))):
+                var gv = Float32(doc.number(doc.at(bg_node, i), 1.0))
+                out.bus_gains[i] = max(Float32(0.0), min(Float32(2.0), gv if isfinite(gv) else Float32(1.0)))
+        var bm_node = doc.object_get(root, "bus_muted")
+        if bm_node >= 0 and doc.nodes[bm_node].kind == 4:
+            for i in range(min(DEFAULT_BUS_COUNT, doc.array_size(bm_node))):
+                out.bus_muted[i] = doc.boolean(doc.at(bm_node, i), False)
+        var bs_node = doc.object_get(root, "bus_solo")
+        if bs_node >= 0 and doc.nodes[bs_node].kind == 4:
+            for i in range(min(DEFAULT_BUS_COUNT, doc.array_size(bs_node))):
+                out.bus_solo[i] = doc.boolean(doc.at(bs_node, i), False)
+
+        out.foa_binaural = doc.boolean(doc.object_get(root, "foa_binaural"), True)
+        var w_v = Float32(doc.number(doc.object_get(root, "wind"), 0.35))
+        out.wind = max(Float32(0.0), min(Float32(1.0), w_v if isfinite(w_v) else Float32(0.35)))
+        var r_v = Float32(doc.number(doc.object_get(root, "rain"), 0.20))
+        out.rain = max(Float32(0.0), min(Float32(1.0), r_v if isfinite(r_v) else Float32(0.20)))
+        var b_v = Float32(doc.number(doc.object_get(root, "biome_blend"), 0.50))
+        out.biome_blend = max(Float32(0.0), min(Float32(1.0), b_v if isfinite(b_v) else Float32(0.50)))
+        var p_v = Float32(doc.number(doc.object_get(root, "portal_openness"), 0.85))
+        out.portal_openness = max(Float32(0.0), min(Float32(1.0), p_v if isfinite(p_v) else Float32(0.85)))
+        var rt_v = Float32(doc.number(doc.object_get(root, "room_rt60_sec"), 1.25))
+        out.room_rt60_sec = max(Float32(0.08), min(Float32(6.5), rt_v if isfinite(rt_v) else Float32(1.25)))
+        var wt_v = Float32(doc.number(doc.object_get(root, "wet_mix"), 0.30))
+        out.wet_mix = max(Float32(0.0), min(Float32(1.0), wt_v if isfinite(wt_v) else Float32(0.30)))
+
+        var tm_node = doc.object_get(root, "track_muted")
+        if tm_node >= 0 and doc.nodes[tm_node].kind == 4:
+            out.track_muted.clear()
+            for i in range(min(32, doc.array_size(tm_node))):
+                out.track_muted.append(doc.boolean(doc.at(tm_node, i), False))
+        var ts_node = doc.object_get(root, "track_solo")
+        if ts_node >= 0 and doc.nodes[ts_node].kind == 4:
+            out.track_solo.clear()
+            for i in range(min(32, doc.array_size(ts_node))):
+                out.track_solo.append(doc.boolean(doc.at(ts_node, i), False))
+        out.step_grid_steps = max(4, min(32, doc.integer(doc.object_get(root, "step_grid_steps"), 8)))
+        var sm_node = doc.object_get(root, "track_step_mute_mask")
+        if sm_node >= 0 and doc.nodes[sm_node].kind == 4:
+            out.track_step_mute_mask.clear()
+            for i in range(min(32, doc.array_size(sm_node))):
+                var iv = doc.integer(doc.at(sm_node, i), 0)
+                out.track_step_mute_mask.append(UInt64(max(0, iv)))
+        return (True, out^)
+
+    def save_to_file(self, path: String) -> Bool:
+        """Persists this `.flmix` preset to disk at `path`."""
+        if path.byte_length() == 0:
+            return False
+        var txt = self.to_json() + "\n"
+        var raw = txt.as_bytes()
+        var buf = List[UInt8](capacity=len(raw))
+        for i in range(len(raw)):
+            buf.append(raw[i])
+        return write_bytes(path, buf)
+
+    @staticmethod
+    def load_from_file(path: String) -> Tuple[Bool, AudioMixPreset]:
+        """Reads and parses a `.flmix` preset file from `path`."""
+        var raw = read_bytes(path)
+        if len(raw) == 0:
+            return (False, AudioMixPreset())
+        var txt = String(unsafe_from_utf8=raw)
+        return AudioMixPreset.from_json(txt)
+
+
 @always_inline
 def _simd4_mix_add_scaled_ptr(dst_addr: Int, src_addr: Int, n_floats: Int, scale: Float32):
     """SIMD4 vectorized `dst[i] += src[i] * scale` over disjoint bus buffers (zero aliasing)."""
@@ -1920,6 +2172,8 @@ struct CyclesStemNode(Movable):
     var scratch_a: List[Float32]
     var scratch_b: List[Float32]
     var track_mute_mask: UInt64
+    var step_grid_steps: Int
+    var track_step_mute_mask: List[UInt64]
 
     def __init__(out self, sample_rate: Int = 48000, bus_id: Int = BUS_MUSIC):
         self.active = False
@@ -1942,6 +2196,8 @@ struct CyclesStemNode(Movable):
         self.scratch_a = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.scratch_b = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.track_mute_mask = ~UInt64(0)
+        self.step_grid_steps = 8
+        self.track_step_mute_mask = List[UInt64](length=32, fill=UInt64(0))
 
     @always_inline
     def active_engine_ptr(mut self) -> Pointer[CyclesEngine, MutAnyOrigin]:
@@ -1982,6 +2238,15 @@ struct CyclesStemNode(Movable):
         self.track_mute_mask = mask
         self.engine_a.set_track_mute_mask(mask)
         self.engine_b.set_track_mute_mask(mask)
+
+    def set_track_step_mute_mask(mut self, track_idx: Int, mask: UInt64, num_steps: Int = -1):
+        """Updates non-destructive per-track step-mute bitmask instantaneously on both engines (`#063`)."""
+        if num_steps > 0:
+            self.step_grid_steps = max(4, min(32, num_steps))
+        if track_idx >= 0 and track_idx < len(self.track_step_mute_mask):
+            self.track_step_mute_mask[track_idx] = mask
+        self.engine_a.set_track_step_mute_mask(track_idx, mask, self.step_grid_steps)
+        self.engine_b.set_track_step_mute_mask(track_idx, mask, self.step_grid_steps)
 
     def _sync_bank_and_defs_a_to_b(mut self):
         """Direction-safe bank/synthdef sync: ONLY populates the INACTIVE staging engine &
@@ -4178,6 +4443,18 @@ struct AudioRtEngine(Movable):
                         self.cycles_stem[si].set_track_mute_mask(mask)
                 elif sid < len(self.cycles_stem):
                     self.cycles_stem[sid].set_track_mute_mask(mask)
+            elif k == ACMD_SET_CYCLES_STEP_MUTE:
+                var sid = Int(cmd.slot)
+                var tid = Int(cmd.asset_id)
+                var nst = Int(cmd.flags) if cmd.flags >= UInt32(4) else 8
+                var lo = UInt64(bitcast[DType.uint32](cmd.p0))
+                var hi = UInt64(bitcast[DType.uint32](cmd.p1))
+                var smask = lo | (hi << UInt64(32))
+                if sid < 0:
+                    for si in range(len(self.cycles_stem)):
+                        self.cycles_stem[si].set_track_step_mute_mask(tid, smask, nst)
+                elif sid < len(self.cycles_stem):
+                    self.cycles_stem[sid].set_track_step_mute_mask(tid, smask, nst)
             elif k == ACMD_SET_CYCLES_SWING:
                 if isfinite(cmd.p0):
                     self.cycles_swing_local = max(Float32(0.0), min(Float32(0.5), cmd.p0))
@@ -7064,6 +7341,70 @@ struct AudioServer(Resource, Movable):
         cmd.p0 = bitcast[DType.float32](UInt32(mask & UInt64(0xFFFFFFFF)))
         cmd.p1 = bitcast[DType.float32](UInt32((mask >> UInt64(32)) & UInt64(0xFFFFFFFF)))
         return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_cycles_step_mute_mask(
+        self,
+        stem_idx: Int,
+        track_idx: Int,
+        mask: UInt64,
+        num_steps: Int = 8,
+    ) -> Bool:
+        """Sets non-destructive per-track step-mute bitmask on `CyclesStemNode` `stem_idx`
+        (or all stems when `< 0`) lock-free without rewriting or re-parsing Tidal syntax (`#063`)."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CYCLES_STEP_MUTE
+        cmd.slot = Int32(stem_idx)
+        cmd.asset_id = Int32(track_idx)
+        cmd.flags = UInt32(max(4, min(32, num_steps)))
+        cmd.p0 = bitcast[DType.float32](UInt32(mask & UInt64(0xFFFFFFFF)))
+        cmd.p1 = bitcast[DType.float32](UInt32((mask >> UInt64(32)) & UInt64(0xFFFFFFFF)))
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def apply_mix_preset(self, preset: AudioMixPreset, stem_idx: Int = -1) -> Bool:
+        """Applies an `AudioMixPreset` (`.flmix`) lock-free to 6-bus mixer gains/mutes/solos,
+        FOA/biome weather, acoustic portal/RT60/convolver, and Cycles swing/step-mute masks (`#063`)."""
+        if self.rt_core_addr == 0:
+            return False
+        var any_solo = False
+        for b in range(DEFAULT_BUS_COUNT):
+            if b < len(preset.bus_solo) and preset.bus_solo[b]:
+                any_solo = True
+                break
+        for b in range(DEFAULT_BUS_COUNT):
+            var g = preset.bus_gains[b] if b < len(preset.bus_gains) else Float32(1.0)
+            var m = preset.bus_muted[b] if b < len(preset.bus_muted) else False
+            var s = preset.bus_solo[b] if b < len(preset.bus_solo) else False
+            var eff_mute = m or (any_solo and b != BUS_MASTER and not s)
+            _ = self.set_bus_gain(b, g)
+            _ = self.set_bus_mute(b, eff_mute)
+        _ = self.set_foa_binaural(preset.foa_binaural)
+        _ = self.set_portal_openness(preset.portal_openness)
+        var rt = max(Float32(0.08), min(Float32(6.5), preset.room_rt60_sec))
+        var fdn_fb = max(Float32(0.22), min(Float32(0.93), exp(Float32(-6.907755) * Float32(0.0432) / rt)))
+        var fdn_damp = max(Float32(0.14), min(Float32(0.75), Float32(0.60) - rt * Float32(0.09)))
+        _ = self.set_room_probe(3, fdn_fb, fdn_damp, preset.wet_mix, rt)
+        _ = self.set_convolver_enabled(preset.wet_mix > Float32(0.01), preset.wet_mix, 3)
+        var weather = BiomeWeatherState()
+        weather.wind_speed_mps = preset.wind * Float32(25.0)
+        weather.rain_intensity = preset.rain
+        weather.foliage_density = preset.biome_blend
+        weather.wetness = min(Float32(1.0), preset.rain * Float32(0.85))
+        var amb_g = preset.bus_gains[BUS_AMBIENCE] if BUS_AMBIENCE < len(preset.bus_gains) else Float32(1.0)
+        _ = self.set_biome_weather(weather, enabled=True, gain=amb_g)
+        _ = self.set_cycles_swing(preset.swing)
+        var n_masks = min(32, len(preset.track_step_mute_mask))
+        for ti in range(n_masks):
+            _ = self.set_cycles_step_mute_mask(
+                stem_idx, ti, preset.track_step_mute_mask[ti], preset.step_grid_steps
+            )
+        if stem_idx >= 0:
+            var mus_g = preset.bus_gains[BUS_MUSIC] if BUS_MUSIC < len(preset.bus_gains) else Float32(1.0)
+            _ = self.set_cycles_stem_params(
+                stem_idx, mus_g, preset.bpm / Float32(240.0), preset.cutoff_scale
+            )
+        return True
 
     # ---- Lock-Free SIMD8 Modal Foley Bus (`ACMD_FOLEY_*`) ----
 

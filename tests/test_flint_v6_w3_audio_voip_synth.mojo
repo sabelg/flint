@@ -143,6 +143,7 @@ from flint.audio.server import (
     AUDIO_BACKEND_AAUDIO,
     AUDIO_FAR_REF_SAMPLE_RATE,
     AudioCmd,
+    AudioMixPreset,
     AudioServer,
     BUS_AMBIENCE,
     BUS_MASTER,
@@ -3246,8 +3247,90 @@ def test_v18_e_pure_planar_dsp_and_cycles_cutover() raises:
     print("  [PASS] v18-E Cutover: Pure-Planar DspEffectSlot & CyclesStemNode (Interleaved Legacy Purged, #055/#061)")
 
 
+def test_v20_g_flmix_preset_and_non_destructive_step_mute() raises:
+    """#063: Verifies AudioMixPreset (.flmix) JSON/disk roundtrip, AudioServer.apply_mix_preset,
+    and live non-destructive per-track step-mute bitmask evaluation in CyclesEngine + AudioServer."""
+    # 1. AudioMixPreset JSON & file roundtrip
+    var preset = AudioMixPreset("arena_night")
+    preset.cycles_code = 'd1 $ s "bd [sn cp] hh*4" # gain 0.85\nd2 $ s "bd(3,8)" # gain 0.7'
+    preset.bpm = Float32(138.5)
+    preset.swing = Float32(0.16)
+    preset.cutoff_scale = Float32(1.35)
+    preset.bus_gains[BUS_MASTER] = Float32(0.92)
+    preset.bus_gains[BUS_MUSIC] = Float32(0.75)
+    preset.bus_muted[BUS_VOICE] = True
+    preset.bus_solo[BUS_MUSIC] = False
+    preset.foa_binaural = False
+    preset.wind = Float32(0.62)
+    preset.rain = Float32(0.41)
+    preset.biome_blend = Float32(0.78)
+    preset.portal_openness = Float32(0.55)
+    preset.room_rt60_sec = Float32(2.35)
+    preset.wet_mix = Float32(0.44)
+    preset.step_grid_steps = 16
+    preset.track_step_mute_mask = [UInt64(0x0005), UInt64(0x00A0)]
+
+    var flmix_path = "/tmp/test_v20g_audio_mix_preset.flmix"
+    assert_true(preset.save_to_file(flmix_path))
+    var loaded = AudioMixPreset.load_from_file(flmix_path)
+    assert_true(loaded[0], "#063: AudioMixPreset.load_from_file must succeed")
+    ref lp = loaded[1]
+    assert_equal(lp.name, "arena_night")
+    assert_equal(lp.cycles_code, preset.cycles_code)
+    assert_true(abs(lp.bpm - Float32(138.5)) < Float32(0.01))
+    assert_true(abs(lp.swing - Float32(0.16)) < Float32(0.01))
+    assert_true(abs(lp.bus_gains[BUS_MUSIC] - Float32(0.75)) < Float32(0.01))
+    assert_true(lp.bus_muted[BUS_VOICE])
+    assert_false(lp.foa_binaural)
+    assert_true(abs(lp.room_rt60_sec - Float32(2.35)) < Float32(0.01))
+    assert_equal(lp.step_grid_steps, 16)
+    assert_equal(len(lp.track_step_mute_mask), 2)
+    assert_equal(lp.track_step_mute_mask[0], UInt64(0x0005))
+    assert_equal(lp.track_step_mute_mask[1], UInt64(0x00A0))
+    _ = remove_file(flmix_path)
+
+    # 2. Live non-destructive per-track step-mute bitmask in CyclesEngine
+    var pat_code = 'setcps 2.0\nd1 $ s "bd*4" # gain 0.9'
+    var eng_open = CyclesEngine(48000)
+    assert_true(eng_open.load_program(run_program(pat_code)))
+    var pcm_open = eng_open.render(24000)  # 1 full cycle at cps=2.0 -> 4 onsets at 0, 0.25, 0.5, 0.75
+    assert_equal(eng_open.events_played, 4)
+    var e_open = Float32(0.0)
+    for i in range(len(pcm_open)):
+        e_open += pcm_open[i] * pcm_open[i]
+    assert_true(e_open > Float32(1.0e-3), "#063: unmuted pattern must produce audible energy")
+
+    var eng_half = CyclesEngine(48000)
+    eng_half.set_track_step_mute_mask(0, (UInt64(1) << UInt64(0)) | (UInt64(1) << UInt64(4)), 8)
+    assert_true(eng_half.load_program(run_program(pat_code)))
+    _ = eng_half.render(24000)
+    assert_equal(eng_half.events_played, 2, "#063: muting steps 0 and 4 must silence 2 of 4 quarter-note onsets")
+
+    var eng_all = CyclesEngine(48000)
+    eng_all.set_track_step_mute_mask(0, UInt64(0xFF), 8)
+    assert_true(eng_all.load_program(run_program(pat_code)))
+    var pcm_all = eng_all.render(24000)
+    assert_equal(eng_all.events_played, 0, "#063: muting all 8 steps must play zero events")
+    var e_all = Float32(0.0)
+    for i in range(len(pcm_all)):
+        e_all += pcm_all[i] * pcm_all[i]
+    assert_true(e_all < Float32(1.0e-8), "#063: fully step-muted pattern must produce silence")
+
+    # 3. AudioServer.apply_mix_preset + lock-free set_cycles_step_mute_mask
+    var srv = AudioServer(48000)
+    var sid = srv.add_cycles_stem(pat_code, BUS_MUSIC)
+    assert_true(sid >= 0)
+    assert_true(srv.apply_mix_preset(lp, sid))
+    assert_true(srv.set_cycles_step_mute_mask(sid, 0, UInt64(0xFF), 8))
+    var blk = _render_offline_block(srv, 512)
+    assert_equal(len(blk), 1024)
+    for i in range(len(blk)):
+        assert_true(isfinite(blk[i]))
+    print("  [PASS] v20-G: AudioMixPreset (.flmix), AudioServer.apply_mix_preset & Non-Destructive Step-Mute Mask (#063)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E/v20-G Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3264,4 +3347,5 @@ def main() raises:
     test_v16_e_rfc6716_multistream_and_audio_cutover()
     test_v17_e_cycles_active_telemetry_and_wsola_voip()
     test_v18_e_pure_planar_dsp_and_cycles_cutover()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-13 v7..v18-E CUTOVERS PASSED!")
+    test_v20_g_flmix_preset_and_non_destructive_step_mute()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-14 v7..v20-G CUTOVERS PASSED!")

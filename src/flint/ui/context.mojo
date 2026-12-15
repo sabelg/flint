@@ -4666,6 +4666,449 @@ struct UiContext(Movable):
         self.draw_list.pop_clip()
         return edited
 
+    @staticmethod
+    def _filter_multi_line_codes(text: String) -> List[Int]:
+        """Filters UTF-8 input for multiline `text_area`, normalizing `\\r\\n`/`\\r` to `\\n`."""
+        var ins_codes = decode_utf8(text)
+        var filtered = List[Int]()
+        var i = 0
+        var n = len(ins_codes)
+        while i < n:
+            var c = ins_codes[i]
+            if c == 13:  # '\r' -> '\n' (coalescing \r\n)
+                filtered.append(10)
+                if i + 1 < n and ins_codes[i + 1] == 10:
+                    i += 1
+            elif c == 10:  # '\n'
+                filtered.append(10)
+            elif c == 9:  # '\t' -> 2 spaces
+                filtered.append(32)
+                filtered.append(32)
+            elif c >= 32 and c != 127:
+                filtered.append(c)
+            i += 1
+        return filtered^
+
+    @staticmethod
+    def _line_starts_of(codes: List[Int]) -> List[Int]:
+        """Returns the starting codepoint index of each `\\n`-delimited line."""
+        var starts = List[Int]()
+        starts.append(0)
+        for i in range(len(codes)):
+            if codes[i] == 10:
+                starts.append(i + 1)
+        return starts^
+
+    @staticmethod
+    def _line_end_of(codes: List[Int], line_starts: List[Int], line_idx: Int) -> Int:
+        """Returns the exclusive end codepoint index (excluding trailing `\\n`) of `line_idx`."""
+        if line_idx < 0 or line_idx >= len(line_starts):
+            return len(codes)
+        if line_idx + 1 < len(line_starts):
+            return max(line_starts[line_idx], line_starts[line_idx + 1] - 1)
+        return len(codes)
+
+    @staticmethod
+    def _cursor_line_col(codes: List[Int], line_starts: List[Int], cp: Int) -> Tuple[Int, Int]:
+        """Maps codepoint index `cp` to `(line_idx, col_cp)`."""
+        var clamped = max(0, min(len(codes), cp))
+        var line_idx = 0
+        for li in range(len(line_starts)):
+            if line_starts[li] <= clamped:
+                line_idx = li
+            else:
+                break
+        return (line_idx, clamped - line_starts[line_idx])
+
+    @staticmethod
+    def _cp_at_line_col(
+        codes: List[Int],
+        line_starts: List[Int],
+        line_idx: Int,
+        col_cp: Int,
+    ) -> Int:
+        """Maps `(line_idx, col_cp)` back to a clamped grapheme-aligned codepoint index."""
+        if len(line_starts) == 0:
+            return 0
+        var li = max(0, min(len(line_starts) - 1, line_idx))
+        var s = line_starts[li]
+        var e = Self._line_end_of(codes, line_starts, li)
+        var target = min(e, s + max(0, col_cp))
+        return Self._snap_to_grapheme_boundary(codes, target)
+
+    def _hit_test_line_x(mut self, codes: List[Int], line_start: Int, line_end: Int, local_x: Float32, font_size: Float32) -> Int:
+        """Hit-tests a horizontal pixel offset inside `[line_start, line_end]`."""
+        if local_x <= Float32(0.0) or line_end <= line_start:
+            return line_start
+        var best_cp = line_start
+        var best_dist = local_x
+        var cp = line_start
+        while cp < line_end:
+            var nxt = min(line_end, Self._next_grapheme_boundary(codes, cp))
+            if nxt <= cp:
+                nxt = cp + 1
+            var w_px = self._measure_text(encode_utf8(codes, line_start, nxt), font_size)
+            var d = abs(local_x - w_px)
+            if d <= best_dist:
+                best_dist = d
+                best_cp = nxt
+            cp = nxt
+        return best_cp
+
+    def text_area(
+        mut self,
+        id: String,
+        mut text: String,
+        w: Float32 = 260.0,
+        h: Float32 = 72.0,
+        placeholder: String = "",
+    ) -> Bool:
+        """UTF-8 multi-line text editor widget (`#063`): supports `\\n` newlines, multi-line
+        rendering, `Enter` newline insertion (`Ctrl+Enter` leaves submit to caller), `Up`/`Down`
+        line navigation, `Home`/`End` per-line jumps, clipboard `Ctrl+C/V/X/A`, mouse click
+        positioning, vertical/horizontal scroll, and blinking cursor rendering."""
+        var wid = self.widget_id(id)
+        var safe_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(260.0)
+        var safe_h = h if (isfinite(h) and h > Float32(20.0)) else Float32(72.0)
+        var r = self._alloc_item_rect(wid, safe_w, safe_h)
+        self._register_focusable(wid, allow_auto_focus=False)
+        self._text_widget_ids.append(wid)
+
+        var blocked = self._blocked_by_modal()
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var hovered = (not ptr_blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hovered:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if not self._cursor_shape_explicit:
+                self.cursor_shape = UI_CURSOR_TEXT
+            if self.mouse_pressed_l:
+                self._set_focused(wid)
+                self.active_id = wid
+
+        var codes = decode_utf8(text)
+        var st = self._get_state(wid)
+        st.cursor_cp = Self._snap_to_grapheme_boundary(codes, max(0, min(len(codes), st.cursor_cp)))
+        if st.select_anchor_cp >= 0:
+            st.select_anchor_cp = Self._snap_to_grapheme_boundary(codes, max(0, min(len(codes), st.select_anchor_cp)))
+
+        var pad_x = r.x + Float32(8.0)
+        var pad_y = r.y + Float32(5.0)
+        var inner_w = max(Float32(1.0), r.w - Float32(16.0))
+        var inner_h = max(Float32(12.0), r.h - Float32(10.0))
+        var font_size = self.studio_theme.font_body if self.dock_style_v2 else self.theme.font_size
+        var line_h = max(Float32(14.0), font_size * Float32(1.35))
+
+        var edited = False
+        var focused = (not blocked) and self.focused_id == wid
+        if focused:
+            self._focused_text_id = wid
+            self._focused_text_seen = True
+            self.virtual_keyboard.visible = True
+            self.virtual_keyboard_visible = True
+            self.set_focus_label(wid, id)
+
+        # Mouse wheel vertical scroll when hovered
+        if hovered and abs(self.mouse_wheel) > Float32(0.001) and not self._wheel_consumed:
+            st.scroll_y = max(Float32(0.0), st.scroll_y - self.mouse_wheel * line_h * Float32(2.0))
+            self._wheel_consumed = True
+
+        # Mouse click & drag positioning across lines
+        if not blocked:
+            if hovered and self.mouse_pressed_l:
+                var pre_starts = Self._line_starts_of(codes)
+                var raw_li = Int((self.mouse_y - pad_y + st.scroll_y) / line_h)
+                var li = max(0, min(len(pre_starts) - 1, raw_li))
+                var ls = pre_starts[li]
+                var le = Self._line_end_of(codes, pre_starts, li)
+                var hit_cp = self._hit_test_line_x(codes, ls, le, self.mouse_x - (pad_x - st.scroll_x), font_size)
+                if self.key_shift:
+                    if st.select_anchor_cp < 0:
+                        st.select_anchor_cp = st.cursor_cp
+                    st.cursor_cp = hit_cp
+                else:
+                    st.cursor_cp = hit_cp
+                    st.select_anchor_cp = hit_cp
+                st.drag_selecting = True
+                st.last_click_time = self.ui_time_sec
+                st.last_click_cp = hit_cp
+            elif self.active_id == wid and self.mouse_down_l and not self.mouse_pressed_l and st.drag_selecting:
+                var pre_starts = Self._line_starts_of(codes)
+                var raw_li = Int((self.mouse_y - pad_y + st.scroll_y) / line_h)
+                var li = max(0, min(len(pre_starts) - 1, raw_li))
+                var ls = pre_starts[li]
+                var le = Self._line_end_of(codes, pre_starts, li)
+                st.cursor_cp = self._hit_test_line_x(codes, ls, le, self.mouse_x - (pad_x - st.scroll_x), font_size)
+            if not self.mouse_down_l:
+                st.drag_selecting = False
+                if st.select_anchor_cp == st.cursor_cp:
+                    st.select_anchor_cp = -1
+
+        if focused:
+            var has_sel = st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp
+            var sel_lo = min(st.cursor_cp, st.select_anchor_cp) if has_sel else st.cursor_cp
+            var sel_hi = max(st.cursor_cp, st.select_anchor_cp) if has_sel else st.cursor_cp
+
+            if self.key_ctrl and self.key_a_pressed:
+                st.select_anchor_cp = 0
+                st.cursor_cp = len(codes)
+
+            if self.key_ctrl and self.key_c_pressed and has_sel:
+                var slice = encode_utf8(codes, sel_lo, sel_hi)
+                self.clipboard_text = slice
+                self.clipboard_out = slice
+                self.clipboard_out_dirty = True
+
+            if self.key_ctrl and self.key_x_pressed and has_sel:
+                var slice = encode_utf8(codes, sel_lo, sel_hi)
+                self.clipboard_text = slice
+                self.clipboard_out = slice
+                self.clipboard_out_dirty = True
+                codes = Self._delete_codepoint_range(codes, sel_lo, sel_hi)
+                st.cursor_cp = sel_lo
+                st.select_anchor_cp = -1
+                edited = True
+
+            if self.key_ctrl and self.key_v_pressed and self.clipboard_text.byte_length() > 0:
+                var ins = Self._filter_multi_line_codes(self.clipboard_text)
+                if len(ins) > 0:
+                    var lo = st.cursor_cp
+                    var hi = st.cursor_cp
+                    if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                        lo = min(st.cursor_cp, st.select_anchor_cp)
+                        hi = max(st.cursor_cp, st.select_anchor_cp)
+                    codes = Self._insert_codepoints_replacing(codes, lo, hi, ins)
+                    st.cursor_cp = lo + len(ins)
+                    st.select_anchor_cp = -1
+                    edited = True
+
+            if self.key_left_pressed:
+                if self.key_shift:
+                    if st.select_anchor_cp < 0:
+                        st.select_anchor_cp = st.cursor_cp
+                    st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
+                elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                    st.cursor_cp = min(st.cursor_cp, st.select_anchor_cp)
+                    st.select_anchor_cp = -1
+                else:
+                    st.select_anchor_cp = -1
+                    st.cursor_cp = Self._prev_grapheme_boundary(codes, st.cursor_cp)
+
+            if self.key_right_pressed:
+                if self.key_shift:
+                    if st.select_anchor_cp < 0:
+                        st.select_anchor_cp = st.cursor_cp
+                    st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
+                elif st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                    st.cursor_cp = max(st.cursor_cp, st.select_anchor_cp)
+                    st.select_anchor_cp = -1
+                else:
+                    st.select_anchor_cp = -1
+                    st.cursor_cp = Self._next_grapheme_boundary(codes, st.cursor_cp)
+
+            if self.key_up_pressed:
+                var ls_nav = Self._line_starts_of(codes)
+                var lc = Self._cursor_line_col(codes, ls_nav, st.cursor_cp)
+                if self.key_shift and st.select_anchor_cp < 0:
+                    st.select_anchor_cp = st.cursor_cp
+                elif not self.key_shift:
+                    st.select_anchor_cp = -1
+                if lc[0] > 0:
+                    st.cursor_cp = Self._cp_at_line_col(codes, ls_nav, lc[0] - 1, lc[1])
+                else:
+                    st.cursor_cp = 0
+
+            if self.key_down_pressed:
+                var ls_nav = Self._line_starts_of(codes)
+                var lc = Self._cursor_line_col(codes, ls_nav, st.cursor_cp)
+                if self.key_shift and st.select_anchor_cp < 0:
+                    st.select_anchor_cp = st.cursor_cp
+                elif not self.key_shift:
+                    st.select_anchor_cp = -1
+                if lc[0] + 1 < len(ls_nav):
+                    st.cursor_cp = Self._cp_at_line_col(codes, ls_nav, lc[0] + 1, lc[1])
+                else:
+                    st.cursor_cp = len(codes)
+
+            if self.key_home_pressed:
+                var ls_nav = Self._line_starts_of(codes)
+                var lc = Self._cursor_line_col(codes, ls_nav, st.cursor_cp)
+                if self.key_shift and st.select_anchor_cp < 0:
+                    st.select_anchor_cp = st.cursor_cp
+                elif not self.key_shift:
+                    st.select_anchor_cp = -1
+                st.cursor_cp = ls_nav[lc[0]]
+
+            if self.key_end_pressed:
+                var ls_nav = Self._line_starts_of(codes)
+                var lc = Self._cursor_line_col(codes, ls_nav, st.cursor_cp)
+                if self.key_shift and st.select_anchor_cp < 0:
+                    st.select_anchor_cp = st.cursor_cp
+                elif not self.key_shift:
+                    st.select_anchor_cp = -1
+                st.cursor_cp = Self._line_end_of(codes, ls_nav, lc[0])
+
+            # Enter inserts '\n' newline (Ctrl+Enter leaves submit to the caller)
+            if self.key_enter_pressed and not self.key_ctrl:
+                var nl_ins = List[Int]()
+                nl_ins.append(10)
+                var lo = st.cursor_cp
+                var hi = st.cursor_cp
+                if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                    lo = min(st.cursor_cp, st.select_anchor_cp)
+                    hi = max(st.cursor_cp, st.select_anchor_cp)
+                codes = Self._insert_codepoints_replacing(codes, lo, hi, nl_ins)
+                st.cursor_cp = lo + 1
+                st.select_anchor_cp = -1
+                edited = True
+
+            if self.key_bs_pressed:
+                if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                    var lo = min(st.cursor_cp, st.select_anchor_cp)
+                    var hi = max(st.cursor_cp, st.select_anchor_cp)
+                    codes = Self._delete_codepoint_range(codes, lo, hi)
+                    st.cursor_cp = lo
+                    st.select_anchor_cp = -1
+                    edited = True
+                elif st.cursor_cp > 0:
+                    var prev_b = Self._prev_grapheme_boundary(codes, st.cursor_cp)
+                    codes = Self._delete_codepoint_range(codes, prev_b, st.cursor_cp)
+                    st.cursor_cp = prev_b
+                    edited = True
+
+            if self.key_del_pressed:
+                if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                    var lo = min(st.cursor_cp, st.select_anchor_cp)
+                    var hi = max(st.cursor_cp, st.select_anchor_cp)
+                    codes = Self._delete_codepoint_range(codes, lo, hi)
+                    st.cursor_cp = lo
+                    st.select_anchor_cp = -1
+                    edited = True
+                elif st.cursor_cp < len(codes):
+                    var next_b = Self._next_grapheme_boundary(codes, st.cursor_cp)
+                    codes = Self._delete_codepoint_range(codes, st.cursor_cp, next_b)
+                    edited = True
+
+            if self.text_utf8.byte_length() > 0 and not self.key_ctrl:
+                var filtered = Self._filter_multi_line_codes(self.text_utf8)
+                if len(filtered) > 0:
+                    var lo = st.cursor_cp
+                    var hi = st.cursor_cp
+                    if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                        lo = min(st.cursor_cp, st.select_anchor_cp)
+                        hi = max(st.cursor_cp, st.select_anchor_cp)
+                    codes = Self._insert_codepoints_replacing(codes, lo, hi, filtered)
+                    st.cursor_cp = lo + len(filtered)
+                    st.select_anchor_cp = -1
+                    edited = True
+
+            if self.key_esc_pressed and self.modal_depth == 0:
+                self._focused_text_id = 0
+                self.focused_id = 0
+                focused = False
+
+        if edited:
+            text = encode_utf8(codes)
+
+        # Compute line layout, caret coordinates & scroll bounds
+        var line_starts = Self._line_starts_of(codes)
+        var n_lines = len(line_starts)
+        var cur_lc = Self._cursor_line_col(codes, line_starts, st.cursor_cp)
+        var cur_line = cur_lc[0]
+        var cur_line_start = line_starts[cur_line]
+        var caret_prefix = encode_utf8(codes, cur_line_start, st.cursor_cp)
+        var caret_px = self._measure_text(caret_prefix, font_size)
+        var caret_y_rel = Float32(cur_line) * line_h
+
+        if focused:
+            if caret_px < st.scroll_x:
+                st.scroll_x = caret_px
+            elif caret_px > st.scroll_x + inner_w - Float32(4.0):
+                st.scroll_x = caret_px - (inner_w - Float32(4.0))
+            if caret_y_rel < st.scroll_y:
+                st.scroll_y = caret_y_rel
+            elif caret_y_rel + line_h > st.scroll_y + inner_h:
+                st.scroll_y = caret_y_rel + line_h - inner_h
+
+        var total_h = Float32(n_lines) * line_h
+        st.scroll_max_y = max(Float32(0.0), total_h - inner_h)
+        st.scroll_y = max(Float32(0.0), min(st.scroll_max_y, st.scroll_y))
+        var max_line_w = Float32(0.0)
+        for li in range(n_lines):
+            var ls = line_starts[li]
+            var le = Self._line_end_of(codes, line_starts, li)
+            var lw = self._measure_text(encode_utf8(codes, ls, le), font_size)
+            if lw > max_line_w:
+                max_line_w = lw
+        st.scroll_x = max(Float32(0.0), min(max(Float32(0.0), max_line_w - inner_w + Float32(8.0)), st.scroll_x))
+
+        if focused:
+            self.text_caret_rect = RectF(
+                pad_x + caret_px - st.scroll_x,
+                pad_y + caret_y_rel - st.scroll_y,
+                Float32(2.0),
+                line_h,
+            )
+
+        self.state_map[wid] = st
+
+        # Draw recessed text area box
+        if self.dock_style_v2:
+            var sp_ta = self.animator.drive_widget(wid, hovered, focused, focused)
+            var brd_col = self.studio_theme.focus_ring if focused else lerp_rgba8(self.studio_theme.border_control, self.studio_theme.border_strong, sp_ta[0])
+            self.draw_list.add_recessed_well(
+                r.x, r.y, r.w, r.h,
+                self.studio_theme.l0_canvas,
+                brd_col,
+                RADIUS_XS, Float32(1.0),
+                focused, self.studio_theme.focus_ring,
+            )
+        else:
+            self.draw_list.add_rect(
+                r.x, r.y, r.w, r.h,
+                self.theme.bg_window,
+                self.theme.corner_radius,
+                Float32(2.0) if focused else Float32(1.0),
+                self.theme.focus_ring if focused else self.theme.border,
+            )
+
+        self.draw_list.push_clip_f(r.x + Float32(2.0), r.y + Float32(2.0), r.right() - Float32(2.0), r.bottom() - Float32(2.0))
+        var draw_x = pad_x - st.scroll_x
+        if len(codes) == 0 and placeholder.byte_length() > 0 and not focused:
+            var bl0 = self._optical_baseline(pad_y + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
+            var ph_disp = self._truncate_text_ellipsis_styled(placeholder, inner_w, font_size, UI_FONT_REGULAR)
+            self._draw_text_at_baseline(ph_disp, pad_x, bl0, font_size, self.studio_theme.text_muted if self.dock_style_v2 else self.theme.text_muted, UI_FONT_REGULAR)
+        else:
+            var has_sel = focused and st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp
+            var sel_lo = min(st.cursor_cp, st.select_anchor_cp) if has_sel else 0
+            var sel_hi = max(st.cursor_cp, st.select_anchor_cp) if has_sel else 0
+            for li in range(n_lines):
+                var ly = pad_y + Float32(li) * line_h - st.scroll_y
+                if ly + line_h < r.y or ly > r.bottom():
+                    continue
+                var ls = line_starts[li]
+                var le = Self._line_end_of(codes, line_starts, li)
+                if has_sel and sel_hi > ls and sel_lo <= le:
+                    var ov_lo = max(ls, sel_lo)
+                    var ov_hi = min(le, sel_hi)
+                    var sx0 = self._measure_text(encode_utf8(codes, ls, ov_lo), font_size)
+                    var sx1 = self._measure_text(encode_utf8(codes, ls, ov_hi), font_size)
+                    var sw = max(Float32(4.0), sx1 - sx0)
+                    self.draw_list.add_rect(draw_x + sx0, ly + Float32(1.0), sw, line_h - Float32(2.0), self.theme.accent_dim, Float32(2.0))
+                if le > ls:
+                    var line_str = encode_utf8(codes, ls, le)
+                    var bl = self._optical_baseline(ly + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
+                    self._draw_text_at_baseline(line_str, draw_x, bl, font_size, self.theme.text_primary, UI_FONT_REGULAR)
+            if focused:
+                var show_caret = (self.animator.mode == UI_ANIM_INSTANT) or (Int(self.ui_time_sec * Float32(2.0)) % 2 == 0)
+                if show_caret:
+                    var cx = draw_x + caret_px
+                    var cy0 = pad_y + caret_y_rel - st.scroll_y + Float32(1.0)
+                    self.draw_list.add_line(cx, cy0, cx, cy0 + line_h - Float32(2.0), Float32(1.6), self.theme.focus_ring)
+
+        self.draw_list.pop_clip()
+        return edited
+
     # ---- Tree Outliner (with < 0.1 ms 100k-item Offscreen Subtree Culling) ----
 
     @always_inline
