@@ -65,6 +65,7 @@ comptime _W32_ASSIGN_PROCESS_TO_JOB: Int = 47
 comptime _W32_TERMINATE_JOB_OBJECT: Int = 48
 comptime _W32_RESUME_THREAD: Int = 49
 comptime _W32_GET_FINAL_PATH_W: Int = 50
+comptime _W32_GET_MODULE_FILENAME_W: Int = 51
 
 
 def _init_win32_os_procs() -> Int:
@@ -122,6 +123,7 @@ def _init_win32_os_procs() -> Int:
             p[unsafe_offset=_W32_TERMINATE_JOB_OBJECT] = dl_sym(k32, "TerminateJobObject")
             p[unsafe_offset=_W32_RESUME_THREAD] = dl_sym(k32, "ResumeThread")
             p[unsafe_offset=_W32_GET_FINAL_PATH_W] = dl_sym(k32, "GetFinalPathNameByHandleW")
+            p[unsafe_offset=_W32_GET_MODULE_FILENAME_W] = dl_sym(k32, "GetModuleFileNameW")
         var synch = dl_open("API-MS-Win-Core-Synch-l1-2-0.dll")
         if synch == 0:
             synch = dl_open("kernelbase.dll")
@@ -894,6 +896,75 @@ def parent_directory(path: String) -> String:
     if cut == 0:
         return "/"
     return String(path[byte=0:cut])
+
+
+def executable_path() -> String:
+    """Returns the absolute filesystem path to the currently running executable, or `""` on failure.
+
+    Uses `_NSGetExecutablePath` on macOS, `GetModuleFileNameW` on Windows, and
+    `readlink("/proc/self/exe")` on Linux (#108).
+    """
+    comptime if CompilationTarget.is_macos():
+        var buf = List[UInt8](length=4096, fill=0)
+        var sz = UInt32(len(buf))
+        var rc = external_call["_NSGetExecutablePath", Int32](buf.unsafe_ptr(), Pointer(to=sz))
+        if rc != 0 and Int(sz) > len(buf) and Int(sz) <= 65536:
+            buf = List[UInt8](length=Int(sz) + 1, fill=0)
+            sz = UInt32(len(buf))
+            rc = external_call["_NSGetExecutablePath", Int32](buf.unsafe_ptr(), Pointer(to=sz))
+        if rc != 0:
+            return String("")
+        var out = List[UInt8]()
+        for i in range(len(buf)):
+            if buf[i] == 0:
+                break
+            out.append(buf[i])
+        return String(unsafe_from_utf8=out)
+    elif CompilationTarget.is_linux():
+        var cap = 4096
+        while cap <= 32768:
+            var buf = List[UInt8](length=cap, fill=0)
+            var link = String("/proc/self/exe")
+            var n = Int(external_call["readlink", Int64](link.as_c_string_span(), buf.unsafe_ptr(), Int64(cap)))
+            if n <= 0:
+                return String("")
+            if n < cap:
+                var out = List[UInt8](capacity=n)
+                for i in range(n):
+                    out.append(buf[i])
+                return String(unsafe_from_utf8=out)
+            cap *= 2
+        return String("")
+    else:
+        var fn_mod = _win32_proc(_W32_GET_MODULE_FILENAME_W)
+        if fn_mod == 0:
+            return String("")
+        comptime GetModFn = def(UInt64, Int, UInt32) thin abi("C") -> UInt32
+        var cap = 4096
+        while cap <= 32768:
+            var wbuf = List[UInt16](length=cap, fill=UInt16(0))
+            var got = Int(
+                Pointer(to=fn_mod).unsafe_bitcast[GetModFn]()[unsafe_offset=0](
+                    UInt64(0), Int(wbuf.unsafe_ptr()), UInt32(cap)
+                )
+            )
+            if got <= 0:
+                return String("")
+            if got < cap:
+                return _utf16le_to_utf8(wbuf, 0, got)
+            cap *= 2
+        return String("")
+
+
+def executable_dir() -> String:
+    """Returns the directory containing the currently running executable, or `""` on failure (#108)."""
+    var exe = executable_path()
+    if exe.byte_length() == 0:
+        return String("")
+    var dir = parent_directory(exe)
+    if dir == ".":
+        return String("")
+    return dir
 
 
 def file_mode(path: String) -> Int:

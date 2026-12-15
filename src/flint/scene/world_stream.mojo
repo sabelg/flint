@@ -29,10 +29,14 @@ from flint.core.math import Vec3
 from flint.core.memory import MEM_LEVEL, flint_heap_alloc_aligned, flint_heap_free_aligned
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
 from flint.ecs.world import (
+    ChunkView,
     Component,
+    ComponentBitSet,
     Entity,
+    MAX_CHUNK_QUERY_COLS,
     NULL_ENTITY,
     ParallelCommands,
+    QueryState,
     STORAGE_TABLE,
     World,
     comp_hash64,
@@ -91,12 +95,26 @@ struct CellActor(SerializableComponent):
         return Self(id, doc.text(doc.object_get(node, "target"), ""))
 
 
-@fieldwise_init
 struct WorldCell(Copyable, Movable):
     var id: String
     var x: Int
     var z: Int
     var scene_path: String
+    var hlod_scene: String
+
+    def __init__(
+        out self,
+        id: String,
+        x: Int,
+        z: Int,
+        scene_path: String,
+        hlod_scene: String = "",
+    ):
+        self.id = id
+        self.x = x
+        self.z = z
+        self.scene_path = scene_path
+        self.hlod_scene = hlod_scene
 
 
 @fieldwise_init
@@ -105,6 +123,49 @@ struct _ResidentCell(Copyable, Movable):
     var entities: List[Entity]
     var actor_ids: List[String]
     var baseline: UInt64
+
+
+@fieldwise_init
+struct _HlodResidentCell(Copyable, Movable):
+    var index: Int
+    var entities: List[Entity]
+
+
+struct _PendingCellCommit(Movable):
+    """Per-entity time-sliced commit queue entry for a decoded off-thread cell or HLOD proxy."""
+    var ctx_addr: Int
+    var cell_idx: Int
+    var origin_x: Float64
+    var origin_z: Float64
+    var next_slot: Int
+    var members: List[Entity]
+    var is_hlod: Bool
+    var prepared: Bool
+
+    def __init__(
+        out self,
+        ctx_addr: Int,
+        cell_idx: Int,
+        origin_x: Float64,
+        origin_z: Float64,
+        is_hlod: Bool = False,
+    ):
+        self.ctx_addr = ctx_addr
+        self.cell_idx = cell_idx
+        self.origin_x = origin_x
+        self.origin_z = origin_z
+        self.next_slot = 0
+        self.members = List[Entity]()
+        self.is_hlod = is_hlod
+        self.prepared = False
+
+
+@fieldwise_init
+struct _PendingCellEviction(Copyable, Movable):
+    """Per-entity time-sliced eviction queue entry for outgoing resident cells or HLOD proxies."""
+    var cell_idx: Int
+    var entities: List[Entity]
+    var is_hlod: Bool
 
 
 def _release_cell_source(mut assets: AssetServer, handle: Handle[RawBytesAsset]):
@@ -121,6 +182,7 @@ struct _CellLoadJobCtx(Movable):
     var raw_bytes: List[UInt8]
     var is_binary: Bool
     var compute_baseline: Bool
+    var is_hlod: Bool
     var registry: ComponentRegistry
     var staged_world: World
     var staged_entities: List[Entity]
@@ -141,6 +203,7 @@ struct _CellLoadJobCtx(Movable):
         is_binary: Bool,
         compute_baseline: Bool,
         var registry: ComponentRegistry,
+        is_hlod: Bool = False,
     ):
         self.cell_idx = cell_idx
         self.cell_id = cell_id
@@ -148,6 +211,7 @@ struct _CellLoadJobCtx(Movable):
         self.raw_bytes = raw_bytes^
         self.is_binary = is_binary
         self.compute_baseline = compute_baseline
+        self.is_hlod = is_hlod
         self.registry = registry^
         self.staged_world = World()
         self.staged_entities = List[Entity]()
@@ -277,35 +341,84 @@ struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
         # Advance world change tick so all shifted transforms receive a strictly newer dirty tick
         self.last_rebase_tick = world.advance_tick()
         var shift = Vec3(Float32(-sx), Float32(0.0), Float32(-sz))
-        var lt_mask = world.bit_for[LocalTransform]()
-        var lt_ents = world.query_entities(lt_mask)
-        for i in range(len(lt_ents)):
-            var e = lt_ents[i]
-            # Shift only root entities (children inherit parent's translation)
-            if not world.has[Parent](e):
-                var lt = world.get_ptr_mut[LocalTransform](e)
-                if lt:
-                    lt.value()[unsafe_offset=0].translation = lt.value()[unsafe_offset=0].translation + shift
-        var gt_mask = world.bit_for[GlobalTransform]()
-        var gt_ents = world.query_entities(gt_mask)
-        for i in range(len(gt_ents)):
-            var gt = world.get_ptr_mut[GlobalTransform](gt_ents[i])
-            if gt:
-                ref g = gt.value()[unsafe_offset=0]
-                g.translation = g.translation + shift
-                g.matrix.values[12] += shift.x
-                g.matrix.values[13] += shift.y
-                g.matrix.values[14] += shift.z
-        var pgt_mask = world.bit_for[PrevGlobalTransform]()
-        var pgt_ents = world.query_entities(pgt_mask)
-        for i in range(len(pgt_ents)):
-            var pgt = world.get_ptr_mut[PrevGlobalTransform](pgt_ents[i])
-            if pgt:
-                ref pg = pgt.value()[unsafe_offset=0].value
-                pg.translation = pg.translation + shift
-                pg.matrix.values[12] += shift.x
-                pg.matrix.values[13] += shift.y
-                pg.matrix.values[14] += shift.z
+        var tid_lt = world.find_component_by_hash(LocalTransform.COMPONENT_ID)
+        var tid_parent = world.find_component_by_hash(Parent.COMPONENT_ID)
+        if tid_lt >= 0:
+            var lt_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+            lt_req[0] = tid_lt
+            var lt_without = ComponentBitSet().with_bit(tid_parent) if tid_parent >= 0 else ComponentBitSet()
+            var lt_qs = QueryState()
+            var lt_idx = world.query_cache.checkout_into(lt_qs, lt_req, 1, lt_without)
+
+            def _rebase_lt(view: ChunkView) capturing:
+                var n = view.len()
+                var base = view.col_ptrs[0]
+                var stride = view.col_strides[0]
+                var is_sp = view.is_sparse_col(0)
+                for r in range(n):
+                    var p = (
+                        view.cell_ptr[LocalTransform](0, r)
+                        if is_sp
+                        else Pointer[LocalTransform, MutAnyOrigin](unsafe_from_address=base + r * stride)
+                    )
+                    p[unsafe_offset=0].translation = p[unsafe_offset=0].translation + shift
+
+            _ = world.for_each_chunk[_rebase_lt](lt_qs, ComponentBitSet().with_bit(tid_lt))
+            world.query_cache.checkin(lt_idx, lt_qs^)
+
+        var tid_gt = world.find_component_by_hash(GlobalTransform.COMPONENT_ID)
+        if tid_gt >= 0:
+            var gt_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+            gt_req[0] = tid_gt
+            var gt_qs = QueryState()
+            var gt_idx = world.query_cache.checkout_into(gt_qs, gt_req, 1, ComponentBitSet())
+
+            def _rebase_gt(view: ChunkView) capturing:
+                var n = view.len()
+                var base = view.col_ptrs[0]
+                var stride = view.col_strides[0]
+                var is_sp = view.is_sparse_col(0)
+                for r in range(n):
+                    var p = (
+                        view.cell_ptr[GlobalTransform](0, r)
+                        if is_sp
+                        else Pointer[GlobalTransform, MutAnyOrigin](unsafe_from_address=base + r * stride)
+                    )
+                    ref g = p[unsafe_offset=0]
+                    g.translation = g.translation + shift
+                    g.matrix.values[12] += shift.x
+                    g.matrix.values[13] += shift.y
+                    g.matrix.values[14] += shift.z
+
+            _ = world.for_each_chunk[_rebase_gt](gt_qs, ComponentBitSet().with_bit(tid_gt))
+            world.query_cache.checkin(gt_idx, gt_qs^)
+
+        var tid_pgt = world.find_component_by_hash(PrevGlobalTransform.COMPONENT_ID)
+        if tid_pgt >= 0:
+            var pgt_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+            pgt_req[0] = tid_pgt
+            var pgt_qs = QueryState()
+            var pgt_idx = world.query_cache.checkout_into(pgt_qs, pgt_req, 1, ComponentBitSet())
+
+            def _rebase_pgt(view: ChunkView) capturing:
+                var n = view.len()
+                var base = view.col_ptrs[0]
+                var stride = view.col_strides[0]
+                var is_sp = view.is_sparse_col(0)
+                for r in range(n):
+                    var p = (
+                        view.cell_ptr[PrevGlobalTransform](0, r)
+                        if is_sp
+                        else Pointer[PrevGlobalTransform, MutAnyOrigin](unsafe_from_address=base + r * stride)
+                    )
+                    ref pg = p[unsafe_offset=0].value
+                    pg.translation = pg.translation + shift
+                    pg.matrix.values[12] += shift.x
+                    pg.matrix.values[13] += shift.y
+                    pg.matrix.values[14] += shift.z
+
+            _ = world.for_each_chunk[_rebase_pgt](pgt_qs, ComponentBitSet().with_bit(tid_pgt))
+            world.query_cache.checkin(pgt_idx, pgt_qs^)
         if cache_addr != 0:
             Pointer[TransformPropagationCache, MutAnyOrigin](unsafe_from_address=cache_addr)[
                 unsafe_offset=0
@@ -436,7 +549,7 @@ def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):
             if ctx.registry.entries[ci].has_slot_hooks:
                 has_slot_hooks = True
                 break
-        if ctx.compute_baseline and not has_slot_hooks:
+        if ctx.compute_baseline and not ctx.is_hlod and not has_slot_hooks:
             scene.name = ctx.cell_id
             ctx.baseline = fnv64(scene.save_flscnb_entities(ctx.staged_world, ctx.registry, ctx.staged_entities))
         ctx.raw_bytes.clear()
@@ -474,19 +587,28 @@ struct WorldCellStreamer(Movable):
     var cell_size: Float32
     var radius: Int
     var unload_radius: Int
+    var hlod_radius: Int
     var save_directory: String
     var cells: List[WorldCell]
     var _grid: Dict[UInt64, Int]
     var _cell_ids: Dict[String, Int]
     var _resident: List[_ResidentCell]
+    var _hlod_resident: List[_HlodResidentCell]
     var _actors: Dict[String, Entity]
     var _inflight_loads: List[Int]
     var _inflight_saves: List[Int]
+    var _pending_commits: List[_PendingCellCommit]
+    var _pending_evictions: List[_PendingCellEviction]
+    var commit_entity_slice: Int
     var loads: Int
     var evictions: Int
+    var hlod_loads: Int
+    var hlod_evictions: Int
     var saves: Int
     var async_loads_dispatched: Int
     var async_saves_dispatched: Int
+    var time_sliced_commit_steps: Int
+    var time_sliced_evict_steps: Int
     var peak_cell_source_bytes: Int
 
     def __init__(
@@ -495,23 +617,34 @@ struct WorldCellStreamer(Movable):
         radius: Int = 1,
         save_directory: String = "",
         unload_radius: Int = -1,
+        hlod_radius: Int = -1,
+        commit_entity_slice: Int = 8,
     ):
         self.cell_size = cell_size
         self.radius = radius
         self.unload_radius = unload_radius
+        self.hlod_radius = hlod_radius
         self.save_directory = save_directory
         self.cells = List[WorldCell]()
         self._grid = Dict[UInt64, Int]()
         self._cell_ids = Dict[String, Int]()
         self._resident = List[_ResidentCell]()
+        self._hlod_resident = List[_HlodResidentCell]()
         self._actors = Dict[String, Entity]()
         self._inflight_loads = List[Int]()
         self._inflight_saves = List[Int]()
+        self._pending_commits = List[_PendingCellCommit]()
+        self._pending_evictions = List[_PendingCellEviction]()
+        self.commit_entity_slice = max(1, commit_entity_slice)
         self.loads = 0
         self.evictions = 0
+        self.hlod_loads = 0
+        self.hlod_evictions = 0
         self.saves = 0
         self.async_loads_dispatched = 0
         self.async_saves_dispatched = 0
+        self.time_sliced_commit_steps = 0
+        self.time_sliced_evict_steps = 0
         self.peak_cell_source_bytes = 0
 
     def __deinit__(deinit self):
@@ -526,6 +659,8 @@ struct WorldCellStreamer(Movable):
                     if spins > 2000:
                         os_sleep_ms(1)
             _free_load_ctx(addr)
+        for i in range(len(self._pending_commits)):
+            _free_load_ctx(self._pending_commits[i].ctx_addr)
         for i in range(len(self._inflight_saves)):
             var addr = self._inflight_saves[i]
             if addr != 0:
@@ -544,8 +679,17 @@ struct WorldCellStreamer(Movable):
     def pending_async_saves(self) -> Int:
         return len(self._inflight_saves)
 
+    def pending_commits(self) -> Int:
+        return len(self._pending_commits)
+
+    def pending_evictions(self) -> Int:
+        return len(self._pending_evictions)
+
     def _effective_unload_radius(self) -> Int:
         return max(self.radius, self.unload_radius) if self.unload_radius >= 0 else self.radius
+
+    def _effective_hlod_radius(self) -> Int:
+        return self.hlod_radius if self.hlod_radius > self.radius else -1
 
     @staticmethod
     def _key(x: Int, z: Int) -> UInt64:
@@ -559,6 +703,15 @@ struct WorldCellStreamer(Movable):
             or cell.x < -2147483648 or cell.x > 2147483647 or cell.z < -2147483648 or cell.z > 2147483647
         ):
             raise Error("invalid world cell ID, coordinates or scene path")
+        if cell.hlod_scene.byte_length() > 0:
+            var hnorm = normalize_asset_rel_path(cell.hlod_scene)
+            if (
+                not hnorm[0]
+                or hnorm[1].byte_length() == 0
+                or not (hnorm[1].endswith(".flscn") or hnorm[1].endswith(".flscnb"))
+            ):
+                raise Error("invalid world cell hlod_scene path")
+            cell.hlod_scene = hnorm[1]
         var key = Self._key(cell.x, cell.z)
         if key in self._grid or cell.id in self._cell_ids:
             raise Error("duplicate world cell ID or coordinates")
@@ -569,7 +722,11 @@ struct WorldCellStreamer(Movable):
 
     @staticmethod
     def from_manifest(
-        mut assets: AssetServer, path: String, radius: Int = 1, save_directory: String = "",
+        mut assets: AssetServer,
+        path: String,
+        radius: Int = 1,
+        save_directory: String = "",
+        hlod_radius: Int = -1,
     ) raises -> Self:
         var handle = assets.load_raw(path)
         var data = assets.raws.get_ptr(handle)
@@ -585,17 +742,58 @@ struct WorldCellStreamer(Movable):
             or not isfinite(size) or size <= 0 or radius < 0 or cells < 0 or doc.nodes[cells].kind != 4
         ):
             raise Error("invalid world grid manifest")
-        var out = Self(size, radius, save_directory)
+        var eff_hlod_r = hlod_radius
+        if eff_hlod_r < 0:
+            eff_hlod_r = doc.integer(doc.object_get(doc.root, "hlod_radius"), -1)
+        var out = Self(size, radius, save_directory, hlod_radius=eff_hlod_r)
         for i in range(doc.array_size(cells)):
             var c = doc.at(cells, i)
             out.define_cell(WorldCell(
-                doc.text(doc.object_get(c, "id"), ""), doc.integer(doc.object_get(c, "x"), 2147483648),
-                doc.integer(doc.object_get(c, "z"), 2147483648), doc.text(doc.object_get(c, "scene"), ""),
+                doc.text(doc.object_get(c, "id"), ""),
+                doc.integer(doc.object_get(c, "x"), 2147483648),
+                doc.integer(doc.object_get(c, "z"), 2147483648),
+                doc.text(doc.object_get(c, "scene"), ""),
+                doc.text(doc.object_get(c, "hlod_scene"), ""),
             ))
         return out^
 
     def resident_count(self) -> Int:
         return len(self._resident)
+
+    def hlod_resident_count(self) -> Int:
+        return len(self._hlod_resident)
+
+    def is_cell_resident(self, cell_id: String) -> Bool:
+        var hit = self._cell_ids.get(cell_id)
+        if not hit:
+            return False
+        var idx = hit.value()
+        for i in range(len(self._resident)):
+            if self._resident[i].index == idx:
+                return True
+        return False
+
+    def is_hlod_resident(self, cell_id: String) -> Bool:
+        var hit = self._cell_ids.get(cell_id)
+        if not hit:
+            return False
+        var idx = hit.value()
+        for i in range(len(self._hlod_resident)):
+            if self._hlod_resident[i].index == idx:
+                return True
+        return False
+
+    def _find_resident(self, cell_idx: Int) -> Int:
+        for i in range(len(self._resident)):
+            if self._resident[i].index == cell_idx:
+                return i
+        return -1
+
+    def _find_hlod_resident(self, cell_idx: Int) -> Int:
+        for i in range(len(self._hlod_resident)):
+            if self._hlod_resident[i].index == cell_idx:
+                return i
+        return -1
 
     def resident_entity_count(self, world: World) -> Int:
         var count = 0
@@ -685,6 +883,19 @@ struct WorldCellStreamer(Movable):
                 _ = world.despawn(cell.entities[j])
         _ = self._resident.pop(i)
 
+    def _unload_hlod(mut self, mut world: World, i: Int):
+        ref cell = self._hlod_resident[i]
+        for j in range(len(cell.entities) - 1, -1, -1):
+            if world.is_alive(cell.entities[j]):
+                _ = world.despawn(cell.entities[j])
+        _ = self._hlod_resident.pop(i)
+
+    def _queue_hlod_eviction(mut self, cell_idx: Int):
+        var slot = self._find_hlod_resident(cell_idx)
+        if slot >= 0:
+            var removed = self._hlod_resident.pop(slot)
+            self._pending_evictions.append(_PendingCellEviction(removed.index, removed.entities.copy(), is_hlod=True))
+
     def unload_all(
         mut self,
         mut world: World,
@@ -693,9 +904,59 @@ struct WorldCellStreamer(Movable):
         origin_z: Float64 = 0.0,
     ) raises:
         self.checkpoint(world, registry, origin_x, origin_z)
+        while len(self._pending_commits) > 0:
+            var pc = self._pending_commits.pop()
+            for j in range(len(pc.members) - 1, -1, -1):
+                if world.is_alive(pc.members[j]):
+                    _ = world.despawn(pc.members[j])
+            _free_load_ctx(pc.ctx_addr)
+        while len(self._pending_evictions) > 0:
+            var pe = self._pending_evictions.pop()
+            for j in range(len(pe.entities) - 1, -1, -1):
+                if world.is_alive(pe.entities[j]):
+                    _ = world.despawn(pe.entities[j])
+            if pe.is_hlod:
+                self.hlod_evictions += 1
+            else:
+                self.evictions += 1
+        while len(self._hlod_resident) > 0:
+            self._unload_hlod(world, len(self._hlod_resident) - 1)
+            self.hlod_evictions += 1
         while len(self._resident) > 0:
             self._unload(world, len(self._resident) - 1)
             self.evictions += 1
+
+    def _load_hlod(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        mut assets: AssetServer,
+        idx: Int,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+    ) raises:
+        var path = self.cells[idx].hlod_scene
+        if path.byte_length() == 0:
+            return
+        var scene = Scene(self.cells[idx].id + ".hlod")
+        var handle = assets.load_raw(path)
+        var data = assets.raws.get_ptr(handle)
+        if not data:
+            raise Error("missing world cell hlod scene: " + path)
+        self.peak_cell_source_bytes = max(self.peak_cell_source_bytes, len(data.value()[].bytes))
+        var members = List[Entity]()
+        try:
+            if path.endswith(".flscnb"):
+                members = scene.load_flscnb_bytes(world, registry, data.value()[].bytes, clear_existing=False)
+            else:
+                members = scene.load_flscn_bytes(world, registry, data.value()[].bytes, clear_existing=False)
+        except err:
+            _release_cell_source(assets, handle)
+            raise err^
+        _release_cell_source(assets, handle)
+        _shift_cell_transforms(world, members, -origin_x, -origin_z)
+        self._hlod_resident.append(_HlodResidentCell(idx, members^))
+        self.hlod_loads += 1
 
     def _load(
         mut self,
@@ -748,6 +1009,10 @@ struct WorldCellStreamer(Movable):
             baseline = fnv64(scene.save_flscnb_entities(world, registry, members))
         # Shift freshly loaded canonical world-space roots into the active local origin frame.
         _shift_cell_transforms(world, members, -origin_x, -origin_z)
+        var hslot = self._find_hlod_resident(idx)
+        if hslot >= 0:
+            self._unload_hlod(world, hslot)
+            self.hlod_evictions += 1
         self._resident.append(_ResidentCell(idx, members^, ids^, baseline))
 
     def update(
@@ -816,12 +1081,48 @@ struct WorldCellStreamer(Movable):
                 self._unload(world, i)
                 self.evictions += 1
         self.loads += added
+
+        # Manage HLOD proxy ring outside full-detail radius and inside `hlod_radius`.
+        var hlod_r = self._effective_hlod_radius()
+        for i in range(len(self._hlod_resident) - 1, -1, -1):
+            var cidx = self._hlod_resident[i].index
+            ref cell = self.cells[cidx]
+            var outside_hlod = hlod_r < 0 or abs(cell.x - x) > hlod_r or abs(cell.z - z) > hlod_r
+            if outside_hlod or self._find_resident(cidx) >= 0:
+                self._unload_hlod(world, i)
+                self.hlod_evictions += 1
+        if hlod_r > self.radius:
+            for i in range(len(self.cells)):
+                if self.cells[i].hlod_scene.byte_length() == 0:
+                    continue
+                var d = max(abs(self.cells[i].x - x), abs(self.cells[i].z - z))
+                if d <= self.radius or d > hlod_r:
+                    continue
+                if self._find_resident(i) >= 0 or self._find_hlod_resident(i) >= 0:
+                    continue
+                if time_budget_ms > 0 and Float64(monotonic() - started) >= time_budget_ms * 1e6:
+                    pending += 1
+                    continue
+                self._load_hlod(world, registry, assets, i, origin_x, origin_z)
         return pending == 0
 
     def _is_inflight_load(self, cell_idx: Int) -> Bool:
         for i in range(len(self._inflight_loads)):
             ref ctx = Pointer[_CellLoadJobCtx, ImmutAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
             if ctx.cell_idx == cell_idx:
+                return True
+        return False
+
+    def _is_inflight_load_kind(self, cell_idx: Int, is_hlod: Bool) -> Bool:
+        for i in range(len(self._inflight_loads)):
+            ref ctx = Pointer[_CellLoadJobCtx, ImmutAnyOrigin](unsafe_from_address=self._inflight_loads[i])[unsafe_offset=0]
+            if ctx.cell_idx == cell_idx and ctx.is_hlod == is_hlod:
+                return True
+        return False
+
+    def _is_pending_commit(self, cell_idx: Int, is_hlod: Bool) -> Bool:
+        for i in range(len(self._pending_commits)):
+            if self._pending_commits[i].cell_idx == cell_idx and self._pending_commits[i].is_hlod == is_hlod:
                 return True
         return False
 
@@ -877,6 +1178,7 @@ struct WorldCellStreamer(Movable):
         and `lz4_pack` execute completely off the main thread. Re-applies `(+origin_x, +origin_z)`
         so persisted cells always use canonical world coordinates."""
         registry.ensure_registered_in_world(staged)
+        staged.schema_registry = world.schema_registry.copy()
         staged_ents = staged.merge_from_staged(world, entities)
         # Remap intra-cell Parent links from live `world` handles onto `staged_ents`.
         var n_live = len(entities)
@@ -904,21 +1206,19 @@ struct WorldCellStreamer(Movable):
         """Waits for all off-thread cell eviction saves to complete durably."""
         self._retire_completed_saves(pool, wait_all=True)
 
-    def _commit_loaded_ctx(
+    def _finalize_pending_commit(
         mut self,
         mut world: World,
         registry: ComponentRegistry,
-        ctx_addr: Int,
-        origin_x: Float64 = 0.0,
-        origin_z: Float64 = 0.0,
+        var pc: _PendingCellCommit,
     ) raises:
+        var ctx_addr = pc.ctx_addr
+        var pc_cell_idx = pc.cell_idx
+        var pc_origin_x = pc.origin_x
+        var pc_origin_z = pc.origin_z
+        var pc_is_hlod = pc.is_hlod
         ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-        if not ctx.ok:
-            raise Error(ctx.error_msg if ctx.error_msg.byte_length() > 0 else "async cell load failed")
-        self.peak_cell_source_bytes = max(self.peak_cell_source_bytes, ctx.source_bytes_len)
-        registry.ensure_registered_in_world(world)
-        var members = world.merge_from_staged(ctx.staged_world, ctx.staged_entities)
-        # Remap Parent/Children hierarchy links from staged handles to newly committed live handles.
+        var members = pc.members.copy()
         var n_members = len(members)
         for slot in range(n_members):
             if world.has[Parent](members[slot]):
@@ -929,7 +1229,6 @@ struct WorldCellStreamer(Movable):
             var p = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
             if p >= 0 and p < n_members:
                 _ = set_parent(world, members[slot], members[p])
-        # Remap all non-Parent slot-hooked Entity handles (e.g. BoneSocketComponent) onto live `members`.
         var has_slot_hooks = False
         for ci in range(len(registry.entries)):
             if registry.entries[ci].has_slot_hooks:
@@ -937,15 +1236,25 @@ struct WorldCellStreamer(Movable):
                 for slot in range(n_members):
                     if registry.has_on_entity(ci, world, members[slot]):
                         registry.resolve_entity_slots(ci, world, members[slot], members)
+        if pc_is_hlod:
+            _shift_cell_transforms(world, members, -pc_origin_x, -pc_origin_z)
+            if self._find_resident(pc_cell_idx) >= 0 or self._find_hlod_resident(pc_cell_idx) >= 0:
+                for j in range(len(members) - 1, -1, -1):
+                    if world.is_alive(members[j]):
+                        _ = world.despawn(members[j])
+            else:
+                self._hlod_resident.append(_HlodResidentCell(pc_cell_idx, members.copy()))
+                self.hlod_loads += 1
+            _free_load_ctx(ctx_addr)
+            return
         var baseline = ctx.baseline
         if ctx.compute_baseline and has_slot_hooks:
             var bscene = Scene(self.cells[ctx.cell_idx].id)
             baseline = fnv64(bscene.save_flscnb_entities(world, registry, members))
-        # Shift freshly committed canonical world-space roots into the active local origin frame.
-        _shift_cell_transforms(world, members, -origin_x, -origin_z)
-        # Register CellActors and rollback cleanly on duplicate actor ID.
+        _shift_cell_transforms(world, members, -pc_origin_x, -pc_origin_z)
         var ids = List[String]()
-        for entity in members:
+        for mi in range(len(members)):
+            var entity = members[mi]
             var actor = world.get_ptr[CellActor](entity)
             if actor:
                 var id = self.cells[ctx.cell_idx].id + "/" + actor.value()[].id
@@ -954,11 +1263,156 @@ struct WorldCellStreamer(Movable):
                         _ = self._actors.pop(old, NULL_ENTITY)
                     for j in range(len(members) - 1, -1, -1):
                         _ = world.despawn(members[j])
+                    _free_load_ctx(ctx_addr)
                     raise Error("duplicate live world actor: " + id)
                 self._actors[id] = entity
                 ids.append(id)
-        self._resident.append(_ResidentCell(ctx.cell_idx, members^, ids^, baseline))
+        var res_cell_idx = ctx.cell_idx
+        self._resident.append(_ResidentCell(res_cell_idx, members.copy(), ids^, baseline))
         self.loads += 1
+        # Full-detail cell is now resident: schedule its HLOD proxy for time-sliced eviction.
+        self._queue_hlod_eviction(res_cell_idx)
+        _free_load_ctx(ctx_addr)
+
+    def _step_pending_commits(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        started_ns: Int,
+        budget_ns: Float64,
+        drain_all: Bool,
+    ) raises -> Int:
+        """Advances `_pending_commits` per-entity within `budget_ns` (always at least 1 slice per call)."""
+        var steps = 0
+        var slice_sz = max(1, self.commit_entity_slice)
+        while len(self._pending_commits) > 0:
+            if steps > 0 and not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
+                break
+            ref pc = self._pending_commits[0]
+            ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=pc.ctx_addr)[unsafe_offset=0]
+            if not pc.prepared:
+                if not ctx.ok:
+                    var err_msg = ctx.error_msg if ctx.error_msg.byte_length() > 0 else String("async cell load failed")
+                    var failed_pc = self._pending_commits.pop(0)
+                    _free_load_ctx(failed_pc.ctx_addr)
+                    raise Error(err_msg)
+                self.peak_cell_source_bytes = max(self.peak_cell_source_bytes, ctx.source_bytes_len)
+                registry.ensure_registered_in_world(world)
+                pc.prepared = True
+            var total = len(ctx.staged_entities)
+            while pc.next_slot < total:
+                if steps > 0 and not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
+                    return steps
+                var end_slot = total if drain_all else min(total, pc.next_slot + slice_sz)
+                var batch = List[Entity](capacity=end_slot - pc.next_slot)
+                for s in range(pc.next_slot, end_slot):
+                    batch.append(ctx.staged_entities[s])
+                var merged = world.merge_from_staged(ctx.staged_world, batch)
+                for m in merged:
+                    pc.members.append(m)
+                pc.next_slot = end_slot
+                self.time_sliced_commit_steps += 1
+                steps += 1
+                if not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
+                    break
+            if pc.next_slot >= total:
+                var done_pc = self._pending_commits.pop(0)
+                self._finalize_pending_commit(world, registry, done_pc^)
+                if steps == 0:
+                    self.time_sliced_commit_steps += 1
+                    steps += 1
+        return steps
+
+    def _step_pending_evictions(
+        mut self,
+        mut world: World,
+        started_ns: Int,
+        budget_ns: Float64,
+        drain_all: Bool,
+    ) -> Int:
+        """Advances `_pending_evictions` per-entity within `budget_ns` (always at least 1 slice per call)."""
+        var steps = 0
+        var slice_sz = max(1, self.commit_entity_slice)
+        while len(self._pending_evictions) > 0:
+            if steps > 0 and not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
+                break
+            ref pe = self._pending_evictions[0]
+            var target_despawns = len(pe.entities) if drain_all else min(len(pe.entities), slice_sz)
+            for _ in range(target_despawns):
+                var e = pe.entities.pop()
+                if world.is_alive(e):
+                    _ = world.despawn(e)
+            self.time_sliced_evict_steps += 1
+            steps += 1
+            if len(pe.entities) == 0:
+                var done_pe = self._pending_evictions.pop(0)
+                if done_pe.is_hlod:
+                    self.hlod_evictions += 1
+                else:
+                    self.evictions += 1
+        return steps
+
+    def _dispatch_async_load(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        mut assets: AssetServer,
+        mut pool: JobPool,
+        idx: Int,
+        is_hlod: Bool,
+        origin_x: Float64,
+        origin_z: Float64,
+    ) raises:
+        var disk_path = String("")
+        var raw_bytes = List[UInt8]()
+        var is_bin: Bool
+        var compute_baseline = False
+        if not is_hlod and self.save_directory.byte_length() > 0:
+            self._wait_inflight_save_for_cell(pool, idx)
+            compute_baseline = True
+        var saved = self._save_path(idx)
+        if not is_hlod and self.save_directory.byte_length() > 0 and file_size(saved) >= 0:
+            disk_path = saved
+            is_bin = True
+        else:
+            var rel_path = self.cells[idx].hlod_scene if is_hlod else self.cells[idx].scene_path
+            is_bin = rel_path.endswith(".flscnb")
+            var loose_candidate = (
+                assets.loose_root + "/" + rel_path if assets.loose_root.byte_length() > 0 else String("")
+            )
+            if loose_candidate.byte_length() > 0 and file_size(loose_candidate) >= 0:
+                disk_path = loose_candidate
+            else:
+                var handle = assets.load_raw(rel_path)
+                var data = assets.raws.get_ptr(handle)
+                if not data:
+                    raise Error("missing world cell scene: " + rel_path)
+                raw_bytes = data.value()[].bytes.copy()
+                _release_cell_source(assets, handle)
+
+        var cell_name = (self.cells[idx].id + ".hlod") if is_hlod else self.cells[idx].id
+        var ctx = _CellLoadJobCtx(
+            idx,
+            cell_name,
+            disk_path,
+            raw_bytes^,
+            is_bin,
+            compute_baseline,
+            registry.copy(),
+            is_hlod=is_hlod,
+        )
+        var ctx_addr = _alloc_load_ctx(ctx^)
+        if ctx_addr == 0:
+            raise Error("failed to allocate async world cell load context")
+        var job = pool.create(_world_cell_load_worker, ctx_addr, chunks=1)
+        if job == NO_JOB:
+            _world_cell_load_worker(ctx_addr, 0)
+            self._pending_commits.append(_PendingCellCommit(ctx_addr, idx, origin_x, origin_z, is_hlod=is_hlod))
+        else:
+            Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].job_handle = job
+            self._inflight_loads.append(ctx_addr)
+            pool.submit(job)
+            self.async_loads_dispatched += 1
 
     def update_async(
         mut self,
@@ -973,13 +1427,14 @@ struct WorldCellStreamer(Movable):
         origin_x: Float64 = 0.0,
         origin_z: Float64 = 0.0,
     ) raises -> Bool:
-        """Two-phase `JobPool`-backed async world streamer:
-        - Worker threads perform cell file I/O, LZ4/JSON/binary single-pass decode into a staged `World`,
+        """Two-phase `JobPool`-backed async world streamer with HLOD proxy ring & time-sliced commits/evictions:
+        - Worker threads perform cell & HLOD file I/O, LZ4/JSON/binary single-pass decode into a staged `World`,
           baseline digest calculation, and off-thread eviction serialization (`save_flscnb_entities` +
           `lz4_pack` + durable `fsync` + `rename`).
-        - Main thread commits completed staged cells via single-pass `World.merge_from_staged` within
+        - Main thread drains `_PendingCellCommit` and `_PendingCellEviction` queues per-entity within
           `time_budget_ms`, using `Float64` `WorldOrigin` offsets for unbounded open-world precision.
-        Returns `True` when all cells inside `radius` are resident and no async loads remain pending.
+        Returns `True` when all cells inside `radius` (and configured `hlod_radius`) are resident and no
+        async loads, pending commits, or pending evictions remain.
         """
         if (
             self.radius < 0
@@ -997,6 +1452,7 @@ struct WorldCellStreamer(Movable):
         var x = Int(fx)
         var z = Int(fz)
         var unload_r = self._effective_unload_radius()
+        var hlod_r = self._effective_hlod_radius()
 
         if registry.find_by_fourcc(CellActor.SCHEMA_FOURCC) < 0:
             registry.register[CellActor]()
@@ -1004,9 +1460,11 @@ struct WorldCellStreamer(Movable):
         # 1. Retire finished off-thread eviction saves.
         self._retire_completed_saves(pool, wait_all=False)
 
-        # 2. Commit finished off-thread cell loads within `time_budget_ms`.
-        var started = monotonic() if time_budget_ms > 0 else 0
-        var committed = 0
+        var started = monotonic()
+        var budget_ns = time_budget_ms * 1e6
+        var drain_all = (time_budget_ms == 0.0) or wait_for_loads
+
+        # 2. Move finished off-thread loads into the time-sliced `_pending_commits` queue.
         var li = 0
         while li < len(self._inflight_loads):
             var addr = self._inflight_loads[li]
@@ -1016,21 +1474,26 @@ struct WorldCellStreamer(Movable):
             if not pool.finished(ctx.job_handle):
                 li += 1
                 continue
-            if committed > 0 and time_budget_ms > 0 and Float64(monotonic() - started) >= time_budget_ms * 1e6:
-                break
             _ = self._inflight_loads.pop(li)
             ref cell_meta = self.cells[ctx.cell_idx]
-            var still_wanted = abs(cell_meta.x - x) <= unload_r and abs(cell_meta.z - z) <= unload_r
+            var d = max(abs(cell_meta.x - x), abs(cell_meta.z - z))
+            var still_wanted = (
+                (d > self.radius and d <= hlod_r and self._find_resident(ctx.cell_idx) < 0)
+                if ctx.is_hlod
+                else (d <= unload_r)
+            )
             if still_wanted:
-                try:
-                    self._commit_loaded_ctx(world, registry, addr, origin_x, origin_z)
-                    committed += 1
-                except err:
-                    _free_load_ctx(addr)
-                    raise err^
-            _free_load_ctx(addr)
+                self._pending_commits.append(
+                    _PendingCellCommit(addr, ctx.cell_idx, origin_x, origin_z, is_hlod=ctx.is_hlod)
+                )
+            else:
+                _free_load_ctx(addr)
 
-        # 3. Compute target cells inside `radius` and dispatch up to `load_budget` new worker jobs.
+        # Advance time-sliced commits and evictions within `time_budget_ms`.
+        _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all)
+        _ = self._step_pending_evictions(world, started, budget_ns, drain_all)
+
+        # 3. Compute target full-detail cells inside `radius` and dispatch up to `load_budget` worker jobs.
         var targets = List[Int]()
         if self.radius > 1024 or (2 * self.radius + 1) ** 2 > len(self.cells):
             for i in range(len(self.cells)):
@@ -1047,83 +1510,57 @@ struct WorldCellStreamer(Movable):
         var dispatched = 0
         var missing = 0
         for idx in targets:
-            var present = False
-            for i in range(len(self._resident)):
-                if self._resident[i].index == idx:
-                    present = True
-                    break
-            if present or self._is_inflight_load(idx):
+            if (
+                self._find_resident(idx) >= 0
+                or self._is_inflight_load_kind(idx, False)
+                or self._is_pending_commit(idx, False)
+            ):
                 continue
             if dispatched >= load_budget:
                 missing += 1
                 continue
-            var saved = self._save_path(idx)
-            var disk_path = String("")
-            var raw_bytes = List[UInt8]()
-            var is_bin: Bool
-            if self.save_directory.byte_length() > 0:
-                # Wait ONLY if this specific cell has an in-flight save (no global wait_all stall!).
-                self._wait_inflight_save_for_cell(pool, idx)
-            if self.save_directory.byte_length() > 0 and file_size(saved) >= 0:
-                disk_path = saved
-                is_bin = True
-            else:
-                var rel_path = self.cells[idx].scene_path
-                is_bin = rel_path.endswith(".flscnb")
-                var loose_candidate = (
-                    assets.loose_root + "/" + rel_path if assets.loose_root.byte_length() > 0 else String("")
-                )
-                if loose_candidate.byte_length() > 0 and file_size(loose_candidate) >= 0:
-                    disk_path = loose_candidate
-                else:
-                    var handle = assets.load_raw(rel_path)
-                    var data = assets.raws.get_ptr(handle)
-                    if not data:
-                        raise Error("missing world cell scene: " + rel_path)
-                    raw_bytes = data.value()[].bytes.copy()
-                    _release_cell_source(assets, handle)
-
-            var ctx = _CellLoadJobCtx(
-                idx,
-                self.cells[idx].id,
-                disk_path,
-                raw_bytes^,
-                is_bin,
-                self.save_directory.byte_length() > 0,
-                registry.copy(),
-            )
-            var ctx_addr = _alloc_load_ctx(ctx^)
-            if ctx_addr == 0:
-                raise Error("failed to allocate async world cell load context")
-            var job = pool.create(_world_cell_load_worker, ctx_addr, chunks=1)
-            if job == NO_JOB:
-                _world_cell_load_worker(ctx_addr, 0)
-                try:
-                    self._commit_loaded_ctx(world, registry, ctx_addr, origin_x, origin_z)
-                except err:
-                    _free_load_ctx(ctx_addr)
-                    raise err^
-                _free_load_ctx(ctx_addr)
-            else:
-                Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0].job_handle = job
-                self._inflight_loads.append(ctx_addr)
-                pool.submit(job)
-                self.async_loads_dispatched += 1
+            self._dispatch_async_load(world, registry, assets, pool, idx, False, origin_x, origin_z)
             dispatched += 1
 
+        # 3b. Dispatch HLOD proxy loads for cells in `(radius, hlod_radius]` that have `hlod_scene`.
+        if hlod_r > self.radius:
+            var hlod_dispatched = 0
+            for idx in range(len(self.cells)):
+                if self.cells[idx].hlod_scene.byte_length() == 0:
+                    continue
+                var d = max(abs(self.cells[idx].x - x), abs(self.cells[idx].z - z))
+                if d <= self.radius or d > hlod_r:
+                    continue
+                if (
+                    self._find_resident(idx) >= 0
+                    or self._find_hlod_resident(idx) >= 0
+                    or self._is_inflight_load_kind(idx, True)
+                    or self._is_pending_commit(idx, True)
+                    or self._is_inflight_load_kind(idx, False)
+                    or self._is_pending_commit(idx, False)
+                ):
+                    continue
+                if hlod_dispatched >= load_budget:
+                    missing += 1
+                    continue
+                self._dispatch_async_load(world, registry, assets, pool, idx, True, origin_x, origin_z)
+                hlod_dispatched += 1
+
+        # If inline fallback (`NO_JOB`) queued commits above or `wait_for_loads` was requested, advance commits.
         if wait_for_loads:
             while len(self._inflight_loads) > 0:
                 var addr = self._inflight_loads.pop(0)
                 ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
                 pool.wait(ctx.job_handle)
-                try:
-                    self._commit_loaded_ctx(world, registry, addr, origin_x, origin_z)
-                except err:
-                    _free_load_ctx(addr)
-                    raise err^
-                _free_load_ctx(addr)
+                self._pending_commits.append(
+                    _PendingCellCommit(addr, ctx.cell_idx, origin_x, origin_z, is_hlod=ctx.is_hlod)
+                )
+            _ = self._step_pending_commits(world, registry, started, budget_ns, True)
+        elif len(self._pending_commits) > 0:
+            _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all)
 
-        # 4. Evict cells outside `unload_radius`, offloading `save_flscnb_entities` + `lz4_pack` + `write_file_durable` to `JobPool`.
+        # 4. Schedule time-sliced evictions for full-detail cells outside `unload_radius`, offloading
+        #    `save_flscnb_entities` + `lz4_pack` + `write_file_durable` to `JobPool`.
         for i in range(len(self._resident) - 1, -1, -1):
             var cidx = self._resident[i].index
             ref cell = self.cells[cidx]
@@ -1166,10 +1603,34 @@ struct WorldCellStreamer(Movable):
                                 raise Error("could not save streamed cell: " + cell.id)
                             if wrote:
                                 self.saves += 1
-                self._unload(world, i)
-                self.evictions += 1
+                var outgoing = self._resident.pop(i)
+                for aid in outgoing.actor_ids:
+                    _ = self._actors.pop(aid, NULL_ENTITY)
+                self._pending_evictions.append(
+                    _PendingCellEviction(outgoing.index, outgoing.entities.copy(), is_hlod=False)
+                )
 
-        return missing == 0 and len(self._inflight_loads) == 0
+        # 4b. Schedule time-sliced evictions for HLOD proxies outside `hlod_radius` or promoted to full detail.
+        for i in range(len(self._hlod_resident) - 1, -1, -1):
+            var cidx = self._hlod_resident[i].index
+            ref cell = self.cells[cidx]
+            var outside_hlod = hlod_r < 0 or abs(cell.x - x) > hlod_r or abs(cell.z - z) > hlod_r
+            if outside_hlod or self._find_resident(cidx) >= 0:
+                var outgoing_h = self._hlod_resident.pop(i)
+                self._pending_evictions.append(
+                    _PendingCellEviction(outgoing_h.index, outgoing_h.entities.copy(), is_hlod=True)
+                )
+
+        # Advance time-sliced evictions within remaining `time_budget_ms` (or drain when `drain_all`).
+        if len(self._pending_evictions) > 0:
+            _ = self._step_pending_evictions(world, started, budget_ns, drain_all)
+
+        return (
+            missing == 0
+            and len(self._inflight_loads) == 0
+            and len(self._pending_commits) == 0
+            and len(self._pending_evictions) == 0
+        )
 
 
 struct WorldStreamingAnchorComponent(Component, Copyable, ImplicitlyCopyable, Movable):
@@ -1197,6 +1658,8 @@ struct WorldStreamingResource(Resource, Movable):
     var last_focus: Vec3
     var last_error: String
     var updates_executed: Int
+    var _cached_tid_anchor: Int
+    var _anchor_query: QueryState
 
     def __init__(
         out self,
@@ -1213,6 +1676,16 @@ struct WorldStreamingResource(Resource, Movable):
         self.last_focus = Vec3()
         self.last_error = ""
         self.updates_executed = 0
+        self._cached_tid_anchor = -1
+        self._anchor_query = QueryState()
+
+    def _ensure_anchor_query(mut self, tid_anchor: Int):
+        if self._cached_tid_anchor == tid_anchor:
+            return
+        self._cached_tid_anchor = tid_anchor
+        var req = List[Int](capacity=1)
+        req.append(tid_anchor)
+        self._anchor_query = QueryState(req)
 
 
 def _sys_world_streaming_update(
@@ -1232,27 +1705,44 @@ def _sys_world_streaming_update(
     if not ws.enabled or len(ws.streamer.cells) == 0:
         return
 
-    var anchor_mask = world.bit_for[WorldStreamingAnchorComponent]()
-    var ents = world.query_entities(anchor_mask)
+    var tid_anchor = world.find_component_by_hash(WorldStreamingAnchorComponent.COMPONENT_ID)
+    if tid_anchor < 0:
+        return
+    ws._ensure_anchor_query(tid_anchor)
     var best_prio = -2147483648
     var found_anchor = False
     var focus = ws.last_focus
-    for i in range(len(ents)):
-        var e = ents[i]
-        var a_opt = world.get_ptr[WorldStreamingAnchorComponent](e)
-        if not a_opt or not a_opt.value()[unsafe_offset=0].active:
-            continue
-        var prio = a_opt.value()[unsafe_offset=0].priority
-        if not found_anchor or prio >= best_prio:
-            var gt_opt = world.get_ptr[GlobalTransform](e)
-            if gt_opt:
-                focus = gt_opt.value()[unsafe_offset=0].translation
-            else:
-                var lt_opt = world.get_ptr[LocalTransform](e)
-                if lt_opt:
-                    focus = lt_opt.value()[unsafe_offset=0].translation
-            best_prio = prio
-            found_anchor = True
+    var world_addr = Int(world_ptr)
+
+    def _scan_anchors(view: ChunkView) capturing:
+        ref w = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+        var n = view.len()
+        var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+        var is_sp = view.is_sparse_col(0)
+        var base = view.col_ptrs[0]
+        var stride = view.col_strides[0]
+        for r in range(n):
+            var e = ents_p[unsafe_offset=r]
+            var a_ptr = (
+                view.cell_ptr[WorldStreamingAnchorComponent](0, r)
+                if is_sp
+                else Pointer[WorldStreamingAnchorComponent, MutAnyOrigin](unsafe_from_address=base + r * stride)
+            )
+            if not a_ptr[unsafe_offset=0].active:
+                continue
+            var prio = a_ptr[unsafe_offset=0].priority
+            if not found_anchor or prio >= best_prio:
+                var gt_opt = w.get_ptr[GlobalTransform](e)
+                if gt_opt:
+                    focus = gt_opt.value()[unsafe_offset=0].translation
+                else:
+                    var lt_opt = w.get_ptr[LocalTransform](e)
+                    if lt_opt:
+                        focus = lt_opt.value()[unsafe_offset=0].translation
+                best_prio = prio
+                found_anchor = True
+
+    _ = world.for_each_chunk[_scan_anchors](ws._anchor_query)
     if not found_anchor:
         return
     var origin_x = 0.0

@@ -1109,9 +1109,11 @@ def propagate_transforms_parallel_cached(
     cache.last_propagated_count = propagated
     cache.last_skipped_count = skipped
 
-    for a in range(len(world.archetypes)):
-        for ch in range(len(world.archetypes[a].chunks)):
-            world.archetypes[a].chunks[ch].keep_alive()
+    for mi in range(len(cache._lt_gt_query.matched_archetypes)):
+        var a = cache._lt_gt_query.matched_archetypes[mi]
+        if a >= 0 and a < len(world.archetypes):
+            for ch in range(len(world.archetypes[a].chunks)):
+                world.archetypes[a].chunks[ch].keep_alive()
     world.keep_alive()
     var anchor_buckets = len(cache.buckets)
     _ = anchor_buckets

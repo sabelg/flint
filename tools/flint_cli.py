@@ -1369,7 +1369,797 @@ def _write_text_file(path: Path, content: str, executable: bool = False) -> str:
 
 _STUDIO_GAME_RUN_SH = '#!/usr/bin/env bash\nset -euo pipefail\nAPP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"\nFLINT_ROOT="${FLINT_ROOT:-}"\nif [[ -z "$FLINT_ROOT" ]]; then\n    for cand in "${APP_ROOT}/../flint" "${HOME}/flint"; do\n        if [[ -d "${cand}/src/flint" ]]; then\n            FLINT_ROOT="$cand"\n            break\n        fi\n    done\nfi\nif [[ -z "$FLINT_ROOT" || ! -d "${FLINT_ROOT}/src/flint" ]]; then\n    echo "[Flint] ERROR: Set FLINT_ROOT=/path/to/flint before running." >&2\n    exit 1\nfi\nmkdir -p "${APP_ROOT}/build"\n\nMOJO_BIN="${MOJO:-}"\nif [[ -z "$MOJO_BIN" ]]; then\n    if [[ -x "${APP_ROOT}/.pixi/envs/default/bin/mojo" ]]; then\n        PFX="${APP_ROOT}/.pixi/envs/default"\n        export MOJO_PREFIX="$PFX"\n        export MODULAR_HOME="${PFX}/share/max"\n        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n        MOJO_BIN="${PFX}/bin/mojo"\n    elif [[ -x "${FLINT_ROOT}/.pixi/envs/default/bin/mojo" ]]; then\n        PFX="${FLINT_ROOT}/.pixi/envs/default"\n        export MOJO_PREFIX="$PFX"\n        export MODULAR_HOME="${PFX}/share/max"\n        export LD_LIBRARY_PATH="${PFX}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n        MOJO_BIN="${PFX}/bin/mojo"\n    else\n        MOJO_BIN="mojo"\n    fi\nfi\n\n_read_toml() {\n    local sec="[$1]" k="$2"\n    [[ -f "${APP_ROOT}/flint.toml" ]] || return 1\n    awk -v sec="$sec" -v k="$k" \'\n        function strip_toml_comment(s,    i, n, ch, q, esc, sq) {\n            sq = sprintf("%c", 39)\n            n = length(s)\n            q = ""\n            esc = 0\n            for (i = 1; i <= n; i++) {\n                ch = substr(s, i, 1)\n                if (q == "") {\n                    if (ch == "#") return substr(s, 1, i - 1)\n                    if (ch == "\\"" || ch == sq) { q = ch; esc = 0 }\n                } else if (q == "\\"") {\n                    if (esc) esc = 0\n                    else if (ch == "\\\\") esc = 1\n                    else if (ch == "\\"") q = ""\n                } else if (ch == sq) {\n                    q = ""\n                }\n            }\n            return s\n        }\n        BEGIN { in_sec = 0; found = 0 }\n        { gsub(/\\r$/, "") }\n        /^[[:space:]]*\\[/ {\n            hdr = strip_toml_comment($0); gsub(/^[[:space:]]+|[[:space:]]+$/, "", hdr)\n            in_sec = (hdr == sec); next\n        }\n        in_sec {\n            line = strip_toml_comment($0)\n            eq = index(line, "=")\n            if (eq > 0) {\n                key_part = substr(line, 1, eq - 1)\n                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key_part)\n                if (key_part == k) {\n                    val = substr(line, eq + 1)\n                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)\n                    n = length(val)\n                    q = sprintf("%c", 39)\n                    if (n >= 2 && ((substr(val, 1, 1) == "\\"" && substr(val, n, 1) == "\\"") || (substr(val, 1, 1) == q && substr(val, n, 1) == q))) {\n                        val = substr(val, 2, n - 2)\n                    }\n                    print val; found = 1; exit 0\n                }\n            }\n        }\n        END { if (!found) exit 1 }\n    \' "${APP_ROOT}/flint.toml"\n}\n\nPROJ_NAME="$(_read_toml project name || basename "$APP_ROOT")"\nPROJ_ENTRY="$(_read_toml project entry || echo "src/main.mojo")"\nTOML_FLINT_VER="$(_read_toml engine flint_version || true)"\nTOML_WERROR="$(_read_toml engine werror || echo "true")"\nTOML_DET_FP="$(_read_toml engine deterministic_fp || echo "true")"\n[[ -z "$PROJ_NAME" ]] && PROJ_NAME="$(basename "$APP_ROOT")"\n[[ -z "$PROJ_ENTRY" ]] && PROJ_ENTRY="src/main.mojo"\n\n_check_flint_version() {\n    local pin="$1"\n    pin="${pin#"${pin%%[![:space:]]*}"}"\n    pin="${pin%"${pin##*[![:space:]]}"}"\n    [[ -n "$pin" ]] || return 0\n    local engine_commit="dev"\n    if git -C "$FLINT_ROOT" rev-parse --short HEAD >/dev/null 2>&1; then\n        engine_commit="$(git -C "$FLINT_ROOT" rev-parse --short HEAD)"\n    elif [[ -f "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" ]]; then\n        engine_commit="$(awk -F\'"\' \'/BUILD_COMMIT/{print $2; exit}\' "${FLINT_ROOT}/src/flint/core/build_stamp.mojo" || echo "dev")"\n    fi\n    local op="" rest="$pin"\n    case "$rest" in\n        ">="*|"<="*|"=="*|"~="*) op="${rest:0:2}"; rest="${rest#??}" ;;\n        ">"*|"<"*|"="*|"~"*|"^"*) op="${rest:0:1}"; rest="${rest#?}" ;;\n    esac\n    rest="${rest#"${rest%%[![:space:]]*}"}"\n    if [[ "$rest" == v* || "$rest" == V* ]]; then\n        rest="${rest#?}"\n    fi\n    local ver_part="$rest" commit_part=""\n    if [[ "$rest" == *"+"* ]]; then\n        ver_part="${rest%%+*}"\n        commit_part="${rest#*+}"\n    fi\n    ver_part="${ver_part%%-*}"\n    if [[ ! "$ver_part" =~ ^[0-9]+(\\.[0-9]+){0,2}$ ]]; then\n        echo "[Flint] ERROR: flint_version invalid \'${pin}\'." >&2\n        return 1\n    fi\n    local maj="" min="0" pat="0" extra_ver=""\n    IFS=\'.\' read -r maj min pat extra_ver <<<"$ver_part"\n    min="${min:-0}"\n    pat="${pat:-0}"\n    if [[ -z "$maj" || -n "$extra_ver" || ! "$maj" =~ ^[0-9]+$ || ! "$min" =~ ^[0-9]+$ || ! "$pat" =~ ^[0-9]+$ ]]; then\n        echo "[Flint] ERROR: flint_version invalid \'${pin}\'." >&2\n        return 1\n    fi\n    local eng_maj=5 eng_min=0 eng_pat=0 cmp=0\n    if (( eng_maj != 10#$maj )); then\n        if (( eng_maj > 10#$maj )); then cmp=1; else cmp=-1; fi\n    elif (( eng_min != 10#$min )); then\n        if (( eng_min > 10#$min )); then cmp=1; else cmp=-1; fi\n    elif (( eng_pat != 10#$pat )); then\n        if (( eng_pat > 10#$pat )); then cmp=1; else cmp=-1; fi\n    fi\n    local ver_ok=0\n    case "$op" in\n        ">=") if (( cmp >= 0 )); then ver_ok=1; fi ;;\n        ">")  if (( cmp > 0 )); then ver_ok=1; fi ;;\n        "<=") if (( cmp <= 0 )); then ver_ok=1; fi ;;\n        "<")  if (( cmp < 0 )); then ver_ok=1; fi ;;\n        "^"|"~"|"~=") if (( 10#$maj == eng_maj && cmp >= 0 )); then ver_ok=1; fi ;;\n        *)    if (( cmp == 0 )); then ver_ok=1; fi ;;\n    esac\n    if [[ "$ver_ok" -ne 1 ]]; then\n        echo "[Flint] ERROR: flint_version mismatch: project requires \'${pin}\', incompatible with Flint Engine ${eng_maj}.${eng_min}.${eng_pat}+${engine_commit}." >&2\n        return 1\n    fi\n    commit_part="${commit_part#"${commit_part%%[![:space:]]*}"}"\n    commit_part="${commit_part%"${commit_part##*[![:space:]]}"}"\n    if [[ -n "$commit_part" && "$commit_part" != "dirty" && "$engine_commit" != "dev" && "$commit_part" != "$engine_commit" ]]; then\n        echo "[Flint] ERROR: flint_version commit mismatch: project pins \'${pin}\', engine commit is \'${engine_commit}\'." >&2\n        return 1\n    fi\n    return 0\n}\n_check_flint_version "$TOML_FLINT_VER" || exit 1\n\nBUILD_FLAGS=("-O3")\n[[ "$TOML_DET_FP" != "false" ]] && BUILD_FLAGS+=("--fp-mode" "contract=off")\n[[ "$TOML_WERROR" != "false" && "${FLINT_WERROR:-1}" != "0" ]] && BUILD_FLAGS+=("--Werror")\n\nBIN="${APP_ROOT}/build/${PROJ_NAME}"\nPKGS_INC=()\nif [[ -d "${APP_ROOT}/.flint/packages" ]]; then\n    PKGS_INC+=("-I" "${APP_ROOT}/.flint/packages")\n    for _kit_dir in "${APP_ROOT}/.flint/packages"/*; do\n        [[ -d "$_kit_dir" ]] || continue\n        if [[ -d "${_kit_dir}/src" ]]; then\n            PKGS_INC+=("-I" "${_kit_dir}/src")\n        elif compgen -G "${_kit_dir}/*.mojo" >/dev/null; then\n            PKGS_INC+=("-I" "${_kit_dir}")\n        fi\n    done\nfi\n"$MOJO_BIN" build "${APP_ROOT}/${PROJ_ENTRY}" -o "$BIN" \\\n    -I "${FLINT_ROOT}/src" -I "${APP_ROOT}/src" "${PKGS_INC[@]}" \\\n    "${BUILD_FLAGS[@]}"\ncd "$APP_ROOT"\nexec "$BIN" "$@"\n'
 
-_STUDIO_GAME_MAIN_MOJO = '"""Flint Engine v5 game: __FLINT_APP_NAME__.\n\n`add_game_plugins` installs the full engine (physics, audio, animation, navigation, AI, assets and\nthe Vulkan renderer that Studio uses), so the level you build in Studio is the level you ship.\nGameplay code can live here as ECS systems, or in `src/gameplay.mojo` as a hot-reloadable `.so`\n(`tools/flint.sh gameplay-so`, reloaded live in Studio\'s Play mode).\n"""\nfrom std.ffi import external_call\nfrom std.math import atan2, cos, max, min, sin, sqrt\nfrom std.sys import argv\nfrom std.sys.info import CompilationTarget\nfrom flint.app import (\n    AppConfig,\n    EngineApp,\n    FrameTime,\n    GameFlow,\n    Resource,\n    Resources,\n    STAGE_POST_UPDATE,\n    STAGE_UPDATE,\n)\nfrom flint.app.game_runtime import GameRuntimeConfig, add_game_plugins_with_kits, create_game_hot_reload_host, register_game_codecs\nfrom flint_kits_registry import register_installed_kit_plugins\nfrom flint.app.hot_reload import HotReloadHost, is_packaged_or_release_runtime, resolve_effective_plugin_pubkey\nfrom flint.app.settings import GameSettings\nfrom flint.app.window_plugin import WindowStateResource\nfrom flint.assets.image import write_png\nfrom flint.assets.server import AssetServer\nfrom flint.audio.server import AudioServer\nfrom flint.core.build_info import check_flint_version_pin\nfrom flint.core.jobs import JobPool\nfrom flint.core.log import flush_log, start_log\nfrom flint.core.math import Vec3\nfrom flint.devtools.tweaks import TweakPanel\nfrom flint.ecs import ParallelCommands, World, comp_hash64\nfrom flint.input.input_map import ACTION_BOOL, InputContext, InputMap\nfrom flint.input.plugin import InputStateResource\nfrom flint.platform.kms import on_virtual_console\nfrom flint.platform.os import (\n    env_flag,\n    env_value,\n    file_size,\n    get_time,\n    is_directory,\n    make_dirs,\n    parent_directory,\n    read_bytes,\n)\nfrom flint.render.font import SdfFont\nfrom flint.render.plugin import CameraComponent, RenderPluginStateResource\nfrom flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer\nfrom flint.scene import ComponentRegistry, LocalTransform\n\n\nstruct GameConfig(Copyable, Movable):\n    var app_name: String\n    var entry_scene: String\n    var gameplay_output: String\n    var flint_version: String\n    var window_title: String\n    var window_width: Int\n    var window_height: Int\n    var vsync: Bool\n    var fixed_hz: Int\n    var net_tick_hz: Int\n    var net_max_rollback_ticks: Int\n    var net_mtu_bytes: Int\n    var pack_output: String\n\n    def __init__(out self):\n        self.app_name = "__FLINT_APP_NAME__"\n        self.entry_scene = "assets/main.flscn"\n        comptime if CompilationTarget.is_macos():\n            self.gameplay_output = "Contents/Frameworks/gameplay.dylib"\n        elif CompilationTarget.is_linux():\n            self.gameplay_output = "build/gameplay.so"\n        else:\n            self.gameplay_output = "bin/gameplay.dll"\n        self.flint_version = ""\n        self.window_title = "__FLINT_APP_NAME__"\n        self.window_width = 1280\n        self.window_height = 720\n        self.vsync = True\n        self.fixed_hz = 60\n        self.net_tick_hz = 60\n        self.net_max_rollback_ticks = 8\n        self.net_mtu_bytes = 1180\n        self.pack_output = "build/assets.flpk"\n\n\ndef _trim_ascii(bytes: Span[UInt8, _], start: Int, end: Int) -> String:\n    var s = start\n    var e = end\n    while s < e and (bytes[s] == 32 or bytes[s] == 9):\n        s += 1\n    while e > s and (bytes[e - 1] == 32 or bytes[e - 1] == 9 or bytes[e - 1] == 13):\n        e -= 1\n    var out = List[UInt8](capacity=max(0, e - s))\n    for i in range(s, e):\n        out.append(bytes[i])\n    return String(unsafe_from_utf8=out)\n\n\ndef _unquote(text: String) -> String:\n    var b = text.as_bytes()\n    var n = len(b)\n    if n >= 2 and ((b[0] == 34 and b[n - 1] == 34) or (b[0] == 39 and b[n - 1] == 39)):\n        var out = List[UInt8](capacity=n - 2)\n        for i in range(1, n - 1):\n            out.append(b[i])\n        return String(unsafe_from_utf8=out)\n    return text\n\n\ndef _parse_int(text: String, fallback: Int) -> Int:\n    var b = text.as_bytes()\n    var n = len(b)\n    if n == 0:\n        return fallback\n    var i = 0\n    var sign = 1\n    if b[0] == 45:\n        sign = -1\n        i = 1\n    if i >= n:\n        return fallback\n    var val = 0\n    while i < n:\n        if b[i] < 48 or b[i] > 57:\n            return fallback\n        val = val * 10 + Int(b[i] - 48)\n        i += 1\n    return sign * val\n\n\ndef _load_flint_toml() -> GameConfig:\n    var cfg = GameConfig()\n    var raw = read_bytes("flint.toml")\n    if len(raw) == 0:\n        return cfg^\n    var section = String("")\n    var assets_pack_output = String("")\n    var project_pak_path = String("")\n    var assets_pak_path = String("")\n    var line_start = 0\n    var n = len(raw)\n    for idx in range(n + 1):\n        if idx < n and raw[idx] != 10:\n            continue\n        var line_end = idx\n        var quote_char: UInt8 = 0\n        var escaped = False\n        for c in range(line_start, line_end):\n            var ch = raw[c]\n            if quote_char == 0:\n                if ch == 34 or ch == 39:\n                    quote_char = ch\n                    escaped = False\n                elif ch == 35:\n                    line_end = c\n                    break\n            else:\n                if quote_char == 34 and escaped:\n                    escaped = False\n                elif quote_char == 34 and ch == 92:\n                    escaped = True\n                elif ch == quote_char:\n                    quote_char = 0\n        var trimmed = _trim_ascii(raw, line_start, line_end)\n        line_start = idx + 1\n        var tb = trimmed.as_bytes()\n        if len(tb) == 0:\n            continue\n        if len(tb) >= 2 and tb[0] == 91 and tb[len(tb) - 1] == 93:\n            section = _trim_ascii(tb, 1, len(tb) - 1)\n            continue\n        var eq_pos = -1\n        for c in range(len(tb)):\n            if tb[c] == 61:\n                eq_pos = c\n                break\n        if eq_pos <= 0:\n            continue\n        var key = _trim_ascii(tb, 0, eq_pos)\n        var val = _unquote(_trim_ascii(tb, eq_pos + 1, len(tb)))\n        if section == "project":\n            if key == "name" and val.byte_length() > 0:\n                cfg.app_name = val\n            elif key == "entry_scene" and val.byte_length() > 0:\n                cfg.entry_scene = val\n            elif key == "gameplay_output" and val.byte_length() > 0:\n                cfg.gameplay_output = val\n            elif key == "pak_path" and val.byte_length() > 0 and project_pak_path.byte_length() == 0:\n                project_pak_path = val\n        elif section == "engine" and key == "flint_version":\n            cfg.flint_version = val\n        elif section == "window":\n            if key == "title" and val.byte_length() > 0:\n                cfg.window_title = val\n            elif key == "width":\n                cfg.window_width = max(64, _parse_int(val, cfg.window_width))\n            elif key == "height":\n                cfg.window_height = max(64, _parse_int(val, cfg.window_height))\n            elif key == "vsync":\n                cfg.vsync = val == "true"\n        elif section == "physics" and key == "fixed_hz":\n            cfg.fixed_hz = max(1, _parse_int(val, cfg.fixed_hz))\n        elif section == "net":\n            if key == "tick_hz":\n                cfg.net_tick_hz = max(1, _parse_int(val, cfg.net_tick_hz))\n            elif key == "max_rollback_ticks":\n                cfg.net_max_rollback_ticks = max(0, _parse_int(val, cfg.net_max_rollback_ticks))\n            elif key == "mtu_bytes":\n                cfg.net_mtu_bytes = max(256, _parse_int(val, cfg.net_mtu_bytes))\n        elif section == "assets":\n            if key == "pack_output" and val.byte_length() > 0 and assets_pack_output.byte_length() == 0:\n                assets_pack_output = val\n            elif key == "pak_path" and val.byte_length() > 0 and assets_pak_path.byte_length() == 0:\n                assets_pak_path = val\n    if assets_pack_output.byte_length() > 0:\n        cfg.pack_output = assets_pack_output\n    elif project_pak_path.byte_length() > 0:\n        cfg.pack_output = project_pak_path\n    elif assets_pak_path.byte_length() > 0:\n        cfg.pack_output = assets_pak_path\n    return cfg^\n\n\nstruct GameStateResource(Resource, Movable):\n    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.game.GameStateResource")\n    var headless: Bool\n    var cam_yaw: Float32\n    var cam_dist: Float32\n    var cam_height: Float32\n    var cam_init: Bool\n    var init_yaw: Float32\n    var init_dist: Float32\n    var init_height: Float32\n    var last_tweak_rev: Int\n    var ui_font: SdfFont\n    var ui_font_slot: Int\n\n    def __init__(out self, headless: Bool, var ui_font: SdfFont = SdfFont(), ui_font_slot: Int = -1):\n        self.headless = headless\n        self.cam_yaw = Float32(0.785398)\n        self.cam_dist = Float32(8.485281)\n        self.cam_height = Float32(3.6)\n        self.cam_init = False\n        self.init_yaw = Float32(0.785398)\n        self.init_dist = Float32(8.485281)\n        self.init_height = Float32(3.6)\n        self.last_tweak_rev = 0\n        self.ui_font = ui_font^\n        self.ui_font_slot = ui_font_slot\n\n\ndef _init_camera_tweaks(mut app: EngineApp, headless: Bool):\n    var st_opt = app.resources.get_ptr_mut[GameStateResource]()\n    var tw_opt = app.resources.get_ptr_mut[TweakPanel]()\n    if not st_opt or not tw_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    ref tweaks = tw_opt.value()[unsafe_offset=0]\n    var cams = app.world.query_entities(app.world.bit_for[CameraComponent]().union(app.world.bit_for[LocalTransform]()))\n    for i in range(len(cams)):\n        var cc = app.world.get_ptr[CameraComponent](cams[i])\n        var lt = app.world.get_ptr[LocalTransform](cams[i])\n        if not cc or not lt or not cc.value()[unsafe_offset=0].active:\n            continue\n        var p = lt.value()[unsafe_offset=0].translation\n        state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))\n        state.init_yaw = atan2(p.z, p.x)\n        state.init_height = p.y\n        state.cam_dist = state.init_dist\n        state.cam_yaw = state.init_yaw\n        state.cam_height = state.init_height\n        state.cam_init = True\n        break\n    _ = tweaks.number("camera.distance", state.init_dist, Float32(2.0), Float32(40.0), Float32(0.25))\n    _ = tweaks.number("camera.height", state.init_height, Float32(0.5), Float32(20.0), Float32(0.25))\n    _ = tweaks.number("camera.orbit_speed", Float32(1.5), Float32(0.1), Float32(6.0), Float32(0.1))\n    _ = tweaks.toggle("camera.auto_orbit", False)\n    _ = tweaks.action("camera.reset_view")\n    if not headless:\n        _ = tweaks.load()\n\n\ndef _sys_game_update(\n    world_ptr: Pointer[World, MutAnyOrigin],\n    res_ptr: Pointer[Resources, MutAnyOrigin],\n    _pool_ptr: Pointer[JobPool, MutAnyOrigin],\n    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],\n    _ctx: Int,\n):\n    """Example gameplay: A/D (or arrows) orbit the scene camera; F6 opens the tweak panel; Esc quits."""\n    ref world = world_ptr[unsafe_offset=0]\n    ref resources = res_ptr[unsafe_offset=0]\n    var st_opt = resources.get_ptr_mut[GameStateResource]()\n    if not st_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    var dt = Float32(1.0 / 60.0)\n    var ft_opt = resources.get_ptr[FrameTime]()\n    if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):\n        dt = ft_opt.value()[unsafe_offset=0].delta_seconds\n\n    var tw_opt = resources.get_ptr_mut[TweakPanel]()\n    var panel_used = False\n    var imap_opt = resources.get_ptr[InputMap]()\n    if not state.headless:\n        if imap_opt and imap_opt.value()[unsafe_offset=0].just_pressed("quit"):\n            var win_opt = resources.get_ptr_mut[WindowStateResource]()\n            if win_opt:\n                win_opt.value()[unsafe_offset=0].request_close()\n            return\n        if tw_opt:\n            var in_opt = resources.get_ptr_mut[InputStateResource]()\n            if in_opt:\n                var pointer_scale = Float32(1.0)\n                var win_opt = resources.get_ptr[WindowStateResource]()\n                if win_opt and win_opt.value()[unsafe_offset=0].width > 0:\n                    pointer_scale = Float32(tw_opt.value()[unsafe_offset=0].canvas_w) / Float32(\n                        win_opt.value()[unsafe_offset=0].width\n                    )\n                panel_used = tw_opt.value()[unsafe_offset=0].handle_input(\n                    in_opt.value()[unsafe_offset=0].input, pointer_scale\n                )\n\n    var orbit = Float32(0.0)\n    var orbit_speed = Float32(1.5)\n    var camera_dirty = False\n    if not state.headless and tw_opt:\n        ref tw = tw_opt.value()[unsafe_offset=0]\n        if tw.find("camera.orbit_speed") >= 0:\n            orbit_speed = tw.get("camera.orbit_speed")\n        if tw.fired("camera.reset_view"):\n            state.cam_yaw = state.init_yaw\n            state.cam_dist = state.init_dist\n            state.cam_height = state.init_height\n            _ = tw.set("camera.distance", state.init_dist)\n            _ = tw.set("camera.height", state.init_height)\n            camera_dirty = True\n        if tw.on("camera.auto_orbit"):\n            orbit += orbit_speed * dt\n        if tw.revision != state.last_tweak_rev:\n            state.last_tweak_rev = tw.revision\n            if tw.find("camera.distance") >= 0:\n                state.cam_dist = tw.get("camera.distance")\n            if tw.find("camera.height") >= 0:\n                state.cam_height = tw.get("camera.height")\n            camera_dirty = True\n\n    if not state.headless and not panel_used and imap_opt:\n        ref imap = imap_opt.value()[unsafe_offset=0]\n        if imap.is_down("orbit_left"):\n            orbit -= orbit_speed * dt\n        if imap.is_down("orbit_right"):\n            orbit += orbit_speed * dt\n\n    var cams = world.query_entities(world.bit_for[CameraComponent]().union(world.bit_for[LocalTransform]()))\n    for i in range(len(cams)):\n        var cc = world.get_ptr_mut[CameraComponent](cams[i])\n        var lt = world.get_ptr_mut[LocalTransform](cams[i])\n        if not cc or not lt or not cc.value()[unsafe_offset=0].active:\n            continue\n        if not state.cam_init:\n            var p = lt.value()[unsafe_offset=0].translation\n            state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))\n            state.init_yaw = atan2(p.z, p.x)\n            state.init_height = p.y\n            state.cam_dist = state.init_dist\n            state.cam_yaw = state.init_yaw\n            state.cam_height = state.init_height\n            state.cam_init = True\n        if orbit != Float32(0.0) or camera_dirty:\n            state.cam_yaw += orbit\n            var eye = Vec3(cos(state.cam_yaw) * state.cam_dist, state.cam_height, sin(state.cam_yaw) * state.cam_dist)\n            lt.value()[unsafe_offset=0].translation = eye\n            cc.value()[unsafe_offset=0].look_target_offset = Vec3(0.0, 0.8, 0.0) - eye\n        break\n\n\ndef _sys_game_ui(\n    _world_ptr: Pointer[World, MutAnyOrigin],\n    res_ptr: Pointer[Resources, MutAnyOrigin],\n    _pool_ptr: Pointer[JobPool, MutAnyOrigin],\n    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],\n    _ctx: Int,\n):\n    """Emits `TweakPanel` into `RenderPluginStateResource.ui_draw_list` before `STAGE_LAST`."""\n    ref resources = res_ptr[unsafe_offset=0]\n    var st_opt = resources.get_ptr[GameStateResource]()\n    var tw_opt = resources.get_ptr_mut[TweakPanel]()\n    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()\n    var rend_opt = resources.get_ptr[ScalableRenderer]()\n    if not st_opt or not tw_opt or not rps_opt or not rend_opt:\n        return\n    ref state = st_opt.value()[unsafe_offset=0]\n    ref renderer = rend_opt.value()[unsafe_offset=0]\n    tw_opt.value()[unsafe_offset=0].render(\n        rps_opt.value()[unsafe_offset=0].ui_draw_list,\n        renderer.width,\n        renderer.height,\n        state.ui_font_slot,\n        state.ui_font,\n    )\n\n\ndef _setup_input(mut app: EngineApp, settings: GameSettings):\n    var imap_opt = app.resources.get_ptr_mut[InputMap]()\n    if not imap_opt:\n        return\n    ref imap = imap_opt.value()[unsafe_offset=0]\n    _ = imap.register_action("orbit_left", ACTION_BOOL)\n    _ = imap.register_action("orbit_right", ACTION_BOOL)\n    _ = imap.register_action("quit", ACTION_BOOL)\n    var ctx = InputContext("gameplay", priority=10)\n    ctx.bind_key("orbit_left", 65)    # A\n    ctx.bind_key("orbit_left", 263)   # Left\n    ctx.bind_key("orbit_right", 68)   # D\n    ctx.bind_key("orbit_right", 262)  # Right\n    ctx.bind_key("quit", 256)         # Esc\n    imap.add_context(ctx^)\n    imap.push_context("gameplay")\n    _ = settings.load_bindings(imap)  # the player\'s saved rebinding, if any\n\n\ndef _load_game_ui_font(mut ui_font: SdfFont) -> Bool:\n    """Loads a UI font from relative bundled/project assets first, then cross-OS system paths\n    (macOS, Linux, Windows) so `ui_font_slot` never stays `-1` on non-Linux hosts (#031, #035)."""\n    var candidates = List[String]()\n    candidates.append("assets/fonts/ui.ttf")\n    candidates.append("assets/fonts/DejaVuSansMono.ttf")\n    candidates.append("assets/ui.ttf")\n    candidates.append("Contents/Resources/assets/fonts/ui.ttf")\n    comptime if CompilationTarget.is_macos():\n        candidates.append("/System/Library/Fonts/SFNSMono.ttf")\n        candidates.append("/System/Library/Fonts/Supplemental/Courier New.ttf")\n        candidates.append("/System/Library/Fonts/Supplemental/Arial.ttf")\n        candidates.append("/Library/Fonts/Arial.ttf")\n        candidates.append("/System/Library/Fonts/Monaco.ttf")\n    elif CompilationTarget.is_linux():\n        candidates.append("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")\n        candidates.append("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf")\n        candidates.append("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf")\n        candidates.append("/usr/share/fonts/TTF/DejaVuSansMono.ttf")\n    else:\n        var windir = env_value("WINDIR")\n        if windir.byte_length() > 0:\n            candidates.append(windir + "/Fonts/consola.ttf")\n            candidates.append(windir + "/Fonts/segoeui.ttf")\n            candidates.append(windir + "/Fonts/arial.ttf")\n        candidates.append("C:/Windows/Fonts/consola.ttf")\n        candidates.append("C:/Windows/Fonts/segoeui.ttf")\n        candidates.append("C:/Windows/Fonts/arial.ttf")\n        candidates.append("C:/Windows/Fonts/lucon.ttf")\n    for i in range(len(candidates)):\n        var p = candidates[i]\n        if file_size(p) > 0:\n            if ui_font.load_msdf(p, 40, 6) or ui_font.load_ttf(p, 40, 6):\n                return True\n    return False\n\n\ndef _shutdown(mut app: EngineApp, mut gameplay: HotReloadHost) -> Int:\n    if gameplay.is_loaded():\n        _ = gameplay.unload(app.world, app.resources)\n    _ = flush_log()\n    app.shutdown()\n    return 0\n\n\ndef _run_game() -> Int:\n    var cfg = _load_flint_toml()\n    var ver_check = check_flint_version_pin(cfg.flint_version)\n    if not ver_check[0]:\n        print("[" + cfg.app_name + "] ERROR: " + ver_check[1])\n        return 1\n\n    _ = start_log(cfg.app_name)\n    var headless_smoke = False\n    var shots_mode = False\n    var out_png = String("")\n    var args = argv()\n    var ai = 1\n    while ai < len(args):\n        var a = String(args[ai])\n        if a == "--smoke" or a == "--headless-smoke":\n            headless_smoke = True\n        elif a == "--shots":\n            shots_mode = True\n        elif a == "--out" and ai + 1 < len(args):\n            out_png = String(args[ai + 1])\n            ai += 1\n        ai += 1\n\n    var no_display = env_flag("FLINT_HEADLESS")\n    comptime if CompilationTarget.is_linux():\n        if (\n            not no_display\n            and env_value("FLINT_BACKEND").byte_length() == 0\n            and env_value("WAYLAND_DISPLAY").byte_length() == 0\n            and env_value("DISPLAY").byte_length() == 0\n            and not on_virtual_console()\n        ):\n            no_display = True\n    var effective_headless = headless_smoke or shots_mode or no_display\n\n    # Player settings (resolution, volumes, bindings) live in this game\'s own user-data folder.\n    var settings = GameSettings.load(cfg.app_name)\n    if file_size(settings.path()) <= 0:\n        settings.width = cfg.window_width\n        settings.height = cfg.window_height\n        settings.vsync = cfg.vsync\n\n    # Packaged builds read from the .flpk pack first, then loose files under assets/.\n    var assets = AssetServer(enable_watcher=not effective_headless)\n    if file_size(cfg.pack_output) > 0:\n        _ = assets.mount_flpk(cfg.pack_output)\n    elif file_size("assets.flpk") > 0:\n        _ = assets.mount_flpk("assets.flpk")\n    if is_directory("assets", follow_symlinks=True):\n        assets.loose_root = "assets"\n        assets.index_loose_directory()\n\n    var app_cfg = AppConfig(\n        title=cfg.window_title,\n        headless=effective_headless,\n        fixed_hz=Float32(cfg.fixed_hz),\n        enable_crash_handler=True,\n    )\n    var app = EngineApp(app_cfg^)\n    app.insert_resource[AssetServer](assets^)  # AssetPlugin reuses this server and its mounts\n    var w = settings.width if not effective_headless else cfg.window_width\n    var h = settings.height if not effective_headless else cfg.window_height\n    var packaged_mode = env_flag("FLINT_PACKAGED") or cfg.gameplay_output == "lib/gameplay.so"\n    var release_mode = is_packaged_or_release_runtime(dev_mode=not packaged_mode, packaged=packaged_mode)\n    var plugin_pubkey = resolve_effective_plugin_pubkey("", ".", release_mode=release_mode)\n    _ = add_game_plugins_with_kits[register_installed_kit_plugins](\n        app,\n        GameRuntimeConfig(\n            title=cfg.window_title,\n            width=w,\n            height=h,\n            headless=effective_headless,\n            render_tier=RENDER_TIER_2_AAA_VISBUFFER_RT,\n            hot_reload_assets=not effective_headless,\n            vsync=settings.vsync,\n            project_root=".",\n            dev_mode=not release_mode,\n            packaged=release_mode,\n            plugin_ed25519_pubkey_hex=plugin_pubkey,\n        ),\n    )\n    var ui_font = SdfFont()\n    var ui_font_slot = -1\n    if not effective_headless:\n        var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()\n        if rend_opt:\n            if _load_game_ui_font(ui_font):\n                ui_font_slot = rend_opt.value()[unsafe_offset=0].register_ui_font(ui_font)\n                if ui_font_slot >= 0:\n                    ui_font.mark_clean()\n                else:\n                    ui_font = SdfFont()\n    app.insert_resource[GameStateResource](GameStateResource(effective_headless, ui_font^, ui_font_slot))\n    app.insert_resource[TweakPanel](TweakPanel())\n    app.insert_resource[GameFlow](GameFlow(game_id=cfg.app_name))\n    app.insert_resource[GameSettings](settings.copy())  # a settings menu edits this; render scale applies live\n    _ = app.add_system(STAGE_UPDATE, "game.update", _sys_game_update, exclusive=True)\n    _ = app.add_system(STAGE_POST_UPDATE, "game.ui", _sys_game_ui, exclusive=True)\n    _setup_input(app, settings)\n\n    var reg = ComponentRegistry.with_builtins()\n    register_game_codecs(reg)\n    reg.ensure_registered_in_world(app.world)\n\n    var loaded = False\n    var srv_opt = app.resources.get_ptr_mut[AssetServer]()\n    var flow_opt = app.resources.get_ptr_mut[GameFlow]()\n    if srv_opt and flow_opt:\n        loaded = flow_opt.value()[unsafe_offset=0].transition_to_scene(\n            app.world, reg, srv_opt.value()[unsafe_offset=0], cfg.entry_scene\n        )\n    if not loaded:\n        print("[" + cfg.app_name + "] ERROR: could not load entry_scene: " + cfg.entry_scene)\n        _ = flush_log()\n        app.shutdown()\n        return 1\n\n    _init_camera_tweaks(app, effective_headless)\n    app.startup()\n    var gameplay = create_game_hot_reload_host(app)\n    gameplay.trust_policy.add_standard_plugin_roots(".")\n    var plugin_path = env_value("FLINT_GAMEPLAY_PLUGIN")\n    var plugin_required = plugin_path.byte_length() > 0 or cfg.gameplay_output == "lib/gameplay.so"\n    if plugin_path.byte_length() == 0:\n        plugin_path = cfg.gameplay_output\n    if file_size(plugin_path) <= 0:\n        comptime if CompilationTarget.is_macos():\n            if file_size("Contents/Frameworks/gameplay.dylib") > 0:\n                plugin_path = "Contents/Frameworks/gameplay.dylib"\n            elif file_size("build/gameplay.dylib") > 0:\n                plugin_path = "build/gameplay.dylib"\n        elif CompilationTarget.is_linux():\n            if file_size("build/gameplay.so") > 0:\n                plugin_path = "build/gameplay.so"\n        else:\n            if file_size("bin/gameplay.dll") > 0:\n                plugin_path = "bin/gameplay.dll"\n            elif file_size("build/gameplay.dll") > 0:\n                plugin_path = "build/gameplay.dll"\n    if plugin_required or file_size(plugin_path) > 0:\n        if not gameplay.load_or_reload(plugin_path, app.world, app.resources):\n            print("[" + cfg.app_name + "] ERROR: " + gameplay.last_error)\n            _ = _shutdown(app, gameplay)\n            return 1\n    var au_opt = app.resources.get_ptr[AudioServer]()\n    if au_opt:\n        _ = settings.apply_audio(au_opt.value()[unsafe_offset=0])\n\n    if effective_headless:\n        var steps = 4 if headless_smoke else 2\n        for _ in range(steps):\n            var dt = Float32(1.0) / Float32(max(1, cfg.fixed_hz))\n            if gameplay.is_loaded():\n                _ = gameplay.step(app.world, app.resources, dt)\n            app.step_one_frame(dt)\n        var shot_target = out_png\n        if shots_mode and shot_target.byte_length() == 0:\n            shot_target = "build/shots/" + cfg.app_name + ".png"\n        if shot_target.byte_length() > 0:\n            var pdir = parent_directory(shot_target)\n            if pdir.byte_length() > 0 and pdir != ".":\n                _ = make_dirs(pdir)\n            var r_opt = app.resources.get_ptr[ScalableRenderer]()\n            if r_opt:\n                ref r = r_opt.value()[unsafe_offset=0]\n                var px = r.readback_pixels()\n                if not write_png(shot_target, px, r.width, r.height):\n                    print("[" + cfg.app_name + "] ERROR: could not write screenshot: " + shot_target)\n                    _ = _shutdown(app, gameplay)\n                    return 1\n            else:\n                _ = _shutdown(app, gameplay)\n                return 1\n        print(\n            "[" + cfg.app_name + "] Headless v5 frame loop OK ("\n            + String(cfg.window_width) + "x" + String(cfg.window_height)\n            + ", fixed_hz=" + String(cfg.fixed_hz)\n            + ", entities=" + String(len(app.world.entities)) + ")."\n        )\n        return _shutdown(app, gameplay)\n\n    var win_opt = app.resources.get_ptr_mut[WindowStateResource]()\n    if not win_opt or not win_opt.value()[unsafe_offset=0].is_open():\n        print("[" + cfg.app_name + "] No display available; exiting cleanly. Use \'--headless-smoke\' or \'--shots\'.")\n        return _shutdown(app, gameplay)\n    settings.apply_window(win_opt.value()[unsafe_offset=0])\n\n    var last_t = get_time()\n    while True:\n        var wo = app.resources.get_ptr[WindowStateResource]()\n        if not wo or not wo.value()[unsafe_offset=0].is_open():\n            break\n        var now = get_time()\n        var dt = Float32(min(0.05, max(0.001, now - last_t)))\n        last_t = now\n        if gameplay.is_loaded():\n            _ = gameplay.step(app.world, app.resources, dt)\n        app.step_one_frame(dt)\n\n    var live_opt = app.resources.get_ptr[GameSettings]()\n    if live_opt:\n        settings = live_opt.value()[unsafe_offset=0].copy()\n    var im_opt = app.resources.get_ptr[InputMap]()\n    if im_opt:\n        _ = settings.save_bindings(im_opt.value()[unsafe_offset=0])\n    _ = settings.save()\n    return _shutdown(app, gameplay)\n\n\ndef main():\n    var rc = _run_game()\n    if rc != 0:\n        external_call["exit", NoneType](Int32(rc))\n'
+_STUDIO_GAME_MAIN_MOJO = r'''"""Flint Engine v5 game: __FLINT_APP_NAME__.
+
+`add_game_plugins` installs the full engine (physics, audio, animation, navigation, AI, assets and
+the Vulkan renderer that Studio uses), so the level you build in Studio is the level you ship.
+Gameplay code can live here as ECS systems, or in `src/gameplay.mojo` as a hot-reloadable `.so`
+(`tools/flint.sh gameplay-so`, reloaded live in Studio's Play mode).
+"""
+from std.ffi import external_call
+from std.math import atan2, cos, max, min, sin, sqrt
+from std.sys import argv
+from std.sys.info import CompilationTarget
+from flint.app import (
+    AppConfig,
+    EngineApp,
+    FrameTime,
+    GameFlow,
+    Resource,
+    Resources,
+    STAGE_POST_UPDATE,
+    STAGE_UPDATE,
+)
+from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins_with_kits, create_game_hot_reload_host, register_game_codecs
+from flint_kits_registry import register_installed_kit_plugins
+from flint.app.hot_reload import HotReloadHost, is_packaged_or_release_runtime, resolve_effective_plugin_pubkey
+from flint.app.settings import GameSettings
+from flint.app.window_plugin import WindowStateResource
+from flint.assets.image import write_png
+from flint.assets.server import AssetServer
+from flint.audio.server import AudioServer
+from flint.core.build_info import check_flint_version_pin
+from flint.core.jobs import JobPool
+from flint.core.log import flush_log, start_log
+from flint.core.math import Vec3
+from flint.devtools.tweaks import TweakPanel
+from flint.ecs import ParallelCommands, World, comp_hash64
+from flint.input.input_map import ACTION_BOOL, InputContext, InputMap
+from flint.input.plugin import InputStateResource
+from flint.platform.kms import on_virtual_console
+from flint.platform.os import (
+    env_flag,
+    env_value,
+    executable_dir,
+    file_size,
+    get_time,
+    is_directory,
+    make_dirs,
+    parent_directory,
+    read_bytes,
+)
+from flint.render.font import SdfFont
+from flint.render.plugin import CameraComponent, RenderPluginStateResource
+from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
+from flint.scene import ComponentRegistry, LocalTransform
+
+
+struct GameConfig(Copyable, Movable):
+    var app_name: String
+    var entry_scene: String
+    var gameplay_output: String
+    var flint_version: String
+    var window_title: String
+    var window_width: Int
+    var window_height: Int
+    var vsync: Bool
+    var fixed_hz: Int
+    var net_tick_hz: Int
+    var net_max_rollback_ticks: Int
+    var net_mtu_bytes: Int
+    var pack_output: String
+
+    def __init__(out self):
+        self.app_name = "__FLINT_APP_NAME__"
+        self.entry_scene = "assets/main.flscn"
+        self.gameplay_output = ""
+        self.flint_version = ""
+        self.window_title = "__FLINT_APP_NAME__"
+        self.window_width = 1280
+        self.window_height = 720
+        self.vsync = True
+        self.fixed_hz = 60
+        self.net_tick_hz = 60
+        self.net_max_rollback_ticks = 8
+        self.net_mtu_bytes = 1180
+        self.pack_output = "build/assets.flpk"
+
+
+def _is_abs_path(path: String) -> Bool:
+    var b = path.as_bytes()
+    if len(b) == 0:
+        return False
+    if b[0] == 47 or b[0] == 92:
+        return True
+    if len(b) >= 2 and b[1] == 58:
+        return True
+    return False
+
+
+def _join_root(root: String, rel: String) -> String:
+    if rel.byte_length() == 0:
+        return root
+    if _is_abs_path(rel) or root.byte_length() == 0 or root == ".":
+        return rel
+    return root + "/" + rel
+
+
+def _has_project_content(dir_path: String) -> Bool:
+    if dir_path.byte_length() == 0:
+        return False
+    return (
+        file_size(dir_path + "/flint.toml") > 0
+        or file_size(dir_path + "/assets.flpk") > 0
+        or is_directory(dir_path + "/assets", follow_symlinks=True)
+    )
+
+
+def _resolve_content_root() -> Tuple[String, String, Bool]:
+    """Resolves `(content_root, bundle_root, is_bundle_layout)` relative to `executable_dir()`
+    so macOS `.app` (`Contents/Resources/`) and packaged `bin/` (`../`) builds launch cleanly
+    from any working directory (#108)."""
+    var exe_dir = executable_dir()
+    if exe_dir.byte_length() > 0:
+        var exe_parent = parent_directory(exe_dir)
+        if exe_parent.byte_length() > 0 and exe_parent != ".":
+            var mac_res = exe_parent + "/Resources"
+            if _has_project_content(mac_res):
+                return (mac_res, exe_parent, True)
+            var share_res = exe_parent + "/share/flint"
+            if _has_project_content(share_res):
+                return (share_res, exe_parent, True)
+            if _has_project_content(exe_parent):
+                var is_dev_build = exe_dir.endswith("/build") or exe_dir.endswith("\\build")
+                return (exe_parent, exe_parent, not is_dev_build)
+        if _has_project_content(exe_dir):
+            return (exe_dir, exe_dir, False)
+    return (String("."), String("."), False)
+
+
+def _trim_ascii(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
+    var s = start
+    var e = end
+    while s < e and (bytes[s] == 32 or bytes[s] == 9):
+        s += 1
+    while e > s and (bytes[e - 1] == 32 or bytes[e - 1] == 9 or bytes[e - 1] == 13):
+        e -= 1
+    var out = List[UInt8](capacity=max(0, e - s))
+    for i in range(s, e):
+        out.append(bytes[i])
+    return String(unsafe_from_utf8=out)
+
+
+def _unquote(text: String) -> String:
+    var b = text.as_bytes()
+    var n = len(b)
+    if n >= 2 and ((b[0] == 34 and b[n - 1] == 34) or (b[0] == 39 and b[n - 1] == 39)):
+        var out = List[UInt8](capacity=n - 2)
+        for i in range(1, n - 1):
+            out.append(b[i])
+        return String(unsafe_from_utf8=out)
+    return text
+
+
+def _parse_int(text: String, fallback: Int) -> Int:
+    var b = text.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return fallback
+    var i = 0
+    var sign = 1
+    if b[0] == 45:
+        sign = -1
+        i = 1
+    if i >= n:
+        return fallback
+    var val = 0
+    while i < n:
+        if b[i] < 48 or b[i] > 57:
+            return fallback
+        val = val * 10 + Int(b[i] - 48)
+        i += 1
+    return sign * val
+
+
+def _load_flint_toml(content_root: String = ".") -> GameConfig:
+    var cfg = GameConfig()
+    var raw = read_bytes(_join_root(content_root, "flint.toml"))
+    if len(raw) == 0 and content_root != ".":
+        raw = read_bytes("flint.toml")
+    if len(raw) == 0:
+        return cfg^
+    var section = String("")
+    var assets_pack_output = String("")
+    var project_pak_path = String("")
+    var assets_pak_path = String("")
+    var line_start = 0
+    var n = len(raw)
+    for idx in range(n + 1):
+        if idx < n and raw[idx] != 10:
+            continue
+        var line_end = idx
+        var quote_char: UInt8 = 0
+        var escaped = False
+        for c in range(line_start, line_end):
+            var ch = raw[c]
+            if quote_char == 0:
+                if ch == 34 or ch == 39:
+                    quote_char = ch
+                    escaped = False
+                elif ch == 35:
+                    line_end = c
+                    break
+            else:
+                if quote_char == 34 and escaped:
+                    escaped = False
+                elif quote_char == 34 and ch == 92:
+                    escaped = True
+                elif ch == quote_char:
+                    quote_char = 0
+        var trimmed = _trim_ascii(raw, line_start, line_end)
+        line_start = idx + 1
+        var tb = trimmed.as_bytes()
+        if len(tb) == 0:
+            continue
+        if len(tb) >= 2 and tb[0] == 91 and tb[len(tb) - 1] == 93:
+            section = _trim_ascii(tb, 1, len(tb) - 1)
+            continue
+        var eq_pos = -1
+        for c in range(len(tb)):
+            if tb[c] == 61:
+                eq_pos = c
+                break
+        if eq_pos <= 0:
+            continue
+        var key = _trim_ascii(tb, 0, eq_pos)
+        var val = _unquote(_trim_ascii(tb, eq_pos + 1, len(tb)))
+        if section == "project":
+            if key == "name" and val.byte_length() > 0:
+                cfg.app_name = val
+            elif key == "entry_scene" and val.byte_length() > 0:
+                cfg.entry_scene = val
+            elif key == "gameplay_output" and val.byte_length() > 0:
+                cfg.gameplay_output = val
+            elif key == "pak_path" and val.byte_length() > 0 and project_pak_path.byte_length() == 0:
+                project_pak_path = val
+        elif section == "engine" and key == "flint_version":
+            cfg.flint_version = val
+        elif section == "window":
+            if key == "title" and val.byte_length() > 0:
+                cfg.window_title = val
+            elif key == "width":
+                cfg.window_width = max(64, _parse_int(val, cfg.window_width))
+            elif key == "height":
+                cfg.window_height = max(64, _parse_int(val, cfg.window_height))
+            elif key == "vsync":
+                cfg.vsync = val == "true"
+        elif section == "physics" and key == "fixed_hz":
+            cfg.fixed_hz = max(1, _parse_int(val, cfg.fixed_hz))
+        elif section == "net":
+            if key == "tick_hz":
+                cfg.net_tick_hz = max(1, _parse_int(val, cfg.net_tick_hz))
+            elif key == "max_rollback_ticks":
+                cfg.net_max_rollback_ticks = max(0, _parse_int(val, cfg.net_max_rollback_ticks))
+            elif key == "mtu_bytes":
+                cfg.net_mtu_bytes = max(256, _parse_int(val, cfg.net_mtu_bytes))
+        elif section == "assets":
+            if key == "pack_output" and val.byte_length() > 0 and assets_pack_output.byte_length() == 0:
+                assets_pack_output = val
+            elif key == "pak_path" and val.byte_length() > 0 and assets_pak_path.byte_length() == 0:
+                assets_pak_path = val
+    if assets_pack_output.byte_length() > 0:
+        cfg.pack_output = assets_pack_output
+    elif project_pak_path.byte_length() > 0:
+        cfg.pack_output = project_pak_path
+    elif assets_pak_path.byte_length() > 0:
+        cfg.pack_output = assets_pak_path
+    return cfg^
+
+
+struct GameStateResource(Resource, Movable):
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.game.GameStateResource")
+    var headless: Bool
+    var cam_yaw: Float32
+    var cam_dist: Float32
+    var cam_height: Float32
+    var cam_init: Bool
+    var init_yaw: Float32
+    var init_dist: Float32
+    var init_height: Float32
+    var last_tweak_rev: Int
+    var ui_font: SdfFont
+    var ui_font_slot: Int
+
+    def __init__(out self, headless: Bool, var ui_font: SdfFont = SdfFont(), ui_font_slot: Int = -1):
+        self.headless = headless
+        self.cam_yaw = Float32(0.785398)
+        self.cam_dist = Float32(8.485281)
+        self.cam_height = Float32(3.6)
+        self.cam_init = False
+        self.init_yaw = Float32(0.785398)
+        self.init_dist = Float32(8.485281)
+        self.init_height = Float32(3.6)
+        self.last_tweak_rev = 0
+        self.ui_font = ui_font^
+        self.ui_font_slot = ui_font_slot
+
+
+def _init_camera_tweaks(mut app: EngineApp, headless: Bool):
+    var st_opt = app.resources.get_ptr_mut[GameStateResource]()
+    var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
+    if not st_opt or not tw_opt:
+        return
+    ref state = st_opt.value()[unsafe_offset=0]
+    ref tweaks = tw_opt.value()[unsafe_offset=0]
+    var cams = app.world.query_entities(app.world.bit_for[CameraComponent]().union(app.world.bit_for[LocalTransform]()))
+    for i in range(len(cams)):
+        var cc = app.world.get_ptr[CameraComponent](cams[i])
+        var lt = app.world.get_ptr[LocalTransform](cams[i])
+        if not cc or not lt or not cc.value()[unsafe_offset=0].active:
+            continue
+        var p = lt.value()[unsafe_offset=0].translation
+        state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
+        state.init_yaw = atan2(p.z, p.x)
+        state.init_height = p.y
+        state.cam_dist = state.init_dist
+        state.cam_yaw = state.init_yaw
+        state.cam_height = state.init_height
+        state.cam_init = True
+        break
+    _ = tweaks.number("camera.distance", state.init_dist, Float32(2.0), Float32(40.0), Float32(0.25))
+    _ = tweaks.number("camera.height", state.init_height, Float32(0.5), Float32(20.0), Float32(0.25))
+    _ = tweaks.number("camera.orbit_speed", Float32(1.5), Float32(0.1), Float32(6.0), Float32(0.1))
+    _ = tweaks.toggle("camera.auto_orbit", False)
+    _ = tweaks.action("camera.reset_view")
+    if not headless:
+        _ = tweaks.load()
+
+
+def _sys_game_update(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Example gameplay: A/D (or arrows) orbit the scene camera; F6 opens the tweak panel; Esc quits."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var st_opt = resources.get_ptr_mut[GameStateResource]()
+    if not st_opt:
+        return
+    ref state = st_opt.value()[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    var panel_used = False
+    var imap_opt = resources.get_ptr[InputMap]()
+    if not state.headless:
+        if imap_opt and imap_opt.value()[unsafe_offset=0].just_pressed("quit"):
+            var win_opt = resources.get_ptr_mut[WindowStateResource]()
+            if win_opt:
+                win_opt.value()[unsafe_offset=0].request_close()
+            return
+        if tw_opt:
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                var pointer_scale = Float32(1.0)
+                var win_opt = resources.get_ptr[WindowStateResource]()
+                if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
+                    pointer_scale = Float32(tw_opt.value()[unsafe_offset=0].canvas_w) / Float32(
+                        win_opt.value()[unsafe_offset=0].width
+                    )
+                panel_used = tw_opt.value()[unsafe_offset=0].handle_input(
+                    in_opt.value()[unsafe_offset=0].input, pointer_scale
+                )
+
+    var orbit = Float32(0.0)
+    var orbit_speed = Float32(1.5)
+    var camera_dirty = False
+    if not state.headless and tw_opt:
+        ref tw = tw_opt.value()[unsafe_offset=0]
+        if tw.find("camera.orbit_speed") >= 0:
+            orbit_speed = tw.get("camera.orbit_speed")
+        if tw.fired("camera.reset_view"):
+            state.cam_yaw = state.init_yaw
+            state.cam_dist = state.init_dist
+            state.cam_height = state.init_height
+            _ = tw.set("camera.distance", state.init_dist)
+            _ = tw.set("camera.height", state.init_height)
+            camera_dirty = True
+        if tw.on("camera.auto_orbit"):
+            orbit += orbit_speed * dt
+        if tw.revision != state.last_tweak_rev:
+            state.last_tweak_rev = tw.revision
+            if tw.find("camera.distance") >= 0:
+                state.cam_dist = tw.get("camera.distance")
+            if tw.find("camera.height") >= 0:
+                state.cam_height = tw.get("camera.height")
+            camera_dirty = True
+
+    if not state.headless and not panel_used and imap_opt:
+        ref imap = imap_opt.value()[unsafe_offset=0]
+        if imap.is_down("orbit_left"):
+            orbit -= orbit_speed * dt
+        if imap.is_down("orbit_right"):
+            orbit += orbit_speed * dt
+
+    var cams = world.query_entities(world.bit_for[CameraComponent]().union(world.bit_for[LocalTransform]()))
+    for i in range(len(cams)):
+        var cc = world.get_ptr_mut[CameraComponent](cams[i])
+        var lt = world.get_ptr_mut[LocalTransform](cams[i])
+        if not cc or not lt or not cc.value()[unsafe_offset=0].active:
+            continue
+        if not state.cam_init:
+            var p = lt.value()[unsafe_offset=0].translation
+            state.init_dist = max(Float32(1.0), sqrt(p.x * p.x + p.z * p.z))
+            state.init_yaw = atan2(p.z, p.x)
+            state.init_height = p.y
+            state.cam_dist = state.init_dist
+            state.cam_yaw = state.init_yaw
+            state.cam_height = state.init_height
+            state.cam_init = True
+        if orbit != Float32(0.0) or camera_dirty:
+            state.cam_yaw += orbit
+            var eye = Vec3(cos(state.cam_yaw) * state.cam_dist, state.cam_height, sin(state.cam_yaw) * state.cam_dist)
+            lt.value()[unsafe_offset=0].translation = eye
+            cc.value()[unsafe_offset=0].look_target_offset = Vec3(0.0, 0.8, 0.0) - eye
+        break
+
+
+def _sys_game_ui(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Emits `TweakPanel` into `RenderPluginStateResource.ui_draw_list` before `STAGE_LAST`."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var st_opt = resources.get_ptr[GameStateResource]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()
+    var rend_opt = resources.get_ptr[ScalableRenderer]()
+    if not st_opt or not tw_opt or not rps_opt or not rend_opt:
+        return
+    ref state = st_opt.value()[unsafe_offset=0]
+    ref renderer = rend_opt.value()[unsafe_offset=0]
+    tw_opt.value()[unsafe_offset=0].render(
+        rps_opt.value()[unsafe_offset=0].ui_draw_list,
+        renderer.width,
+        renderer.height,
+        state.ui_font_slot,
+        state.ui_font,
+    )
+
+
+def _setup_input(mut app: EngineApp, settings: GameSettings):
+    var imap_opt = app.resources.get_ptr_mut[InputMap]()
+    if not imap_opt:
+        return
+    ref imap = imap_opt.value()[unsafe_offset=0]
+    _ = imap.register_action("orbit_left", ACTION_BOOL)
+    _ = imap.register_action("orbit_right", ACTION_BOOL)
+    _ = imap.register_action("quit", ACTION_BOOL)
+    var ctx = InputContext("gameplay", priority=10)
+    ctx.bind_key("orbit_left", 65)    # A
+    ctx.bind_key("orbit_left", 263)   # Left
+    ctx.bind_key("orbit_right", 68)   # D
+    ctx.bind_key("orbit_right", 262)  # Right
+    ctx.bind_key("quit", 256)         # Esc
+    imap.add_context(ctx^)
+    imap.push_context("gameplay")
+    _ = settings.load_bindings(imap)  # the player's saved rebinding, if any
+
+
+def _load_game_ui_font(mut ui_font: SdfFont, content_root: String = ".") -> Bool:
+    """Loads a UI font from relative bundled/project assets first, then cross-OS system paths
+    (macOS, Linux, Windows) so `ui_font_slot` never stays `-1` on non-Linux hosts (#031, #035)."""
+    var candidates = List[String]()
+    candidates.append(_join_root(content_root, "assets/fonts/ui.ttf"))
+    candidates.append(_join_root(content_root, "assets/fonts/DejaVuSansMono.ttf"))
+    candidates.append(_join_root(content_root, "assets/ui.ttf"))
+    candidates.append("assets/fonts/ui.ttf")
+    candidates.append("assets/fonts/DejaVuSansMono.ttf")
+    candidates.append("assets/ui.ttf")
+    candidates.append("Contents/Resources/assets/fonts/ui.ttf")
+    comptime if CompilationTarget.is_macos():
+        candidates.append("/System/Library/Fonts/SFNSMono.ttf")
+        candidates.append("/System/Library/Fonts/Supplemental/Courier New.ttf")
+        candidates.append("/System/Library/Fonts/Supplemental/Arial.ttf")
+        candidates.append("/Library/Fonts/Arial.ttf")
+        candidates.append("/System/Library/Fonts/Monaco.ttf")
+    elif CompilationTarget.is_linux():
+        candidates.append("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf")
+        candidates.append("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf")
+        candidates.append("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf")
+        candidates.append("/usr/share/fonts/TTF/DejaVuSansMono.ttf")
+    else:
+        var windir = env_value("WINDIR")
+        if windir.byte_length() > 0:
+            candidates.append(windir + "/Fonts/consola.ttf")
+            candidates.append(windir + "/Fonts/segoeui.ttf")
+            candidates.append(windir + "/Fonts/arial.ttf")
+        candidates.append("C:/Windows/Fonts/consola.ttf")
+        candidates.append("C:/Windows/Fonts/segoeui.ttf")
+        candidates.append("C:/Windows/Fonts/arial.ttf")
+        candidates.append("C:/Windows/Fonts/lucon.ttf")
+    for i in range(len(candidates)):
+        var p = candidates[i]
+        if file_size(p) > 0:
+            if ui_font.load_msdf(p, 40, 6) or ui_font.load_ttf(p, 40, 6):
+                return True
+    return False
+
+
+def _shutdown(mut app: EngineApp, mut gameplay: HotReloadHost) -> Int:
+    if gameplay.is_loaded():
+        _ = gameplay.unload(app.world, app.resources)
+    _ = flush_log()
+    app.shutdown()
+    return 0
+
+
+def _run_game() -> Int:
+    var root_info = _resolve_content_root()
+    var content_root = root_info[0]
+    var bundle_root = root_info[1]
+    var bundle_layout = root_info[2]
+    var exe_dir = executable_dir()
+    var cfg = _load_flint_toml(content_root)
+    var ver_check = check_flint_version_pin(cfg.flint_version)
+    if not ver_check[0]:
+        print("[" + cfg.app_name + "] ERROR: " + ver_check[1])
+        return 1
+
+    _ = start_log(cfg.app_name)
+    var headless_smoke = False
+    var shots_mode = False
+    var out_png = String("")
+    var args = argv()
+    var ai = 1
+    while ai < len(args):
+        var a = String(args[ai])
+        if a == "--smoke" or a == "--headless-smoke":
+            headless_smoke = True
+        elif a == "--shots":
+            shots_mode = True
+        elif a == "--out" and ai + 1 < len(args):
+            out_png = String(args[ai + 1])
+            ai += 1
+        ai += 1
+
+    var no_display = env_flag("FLINT_HEADLESS")
+    comptime if CompilationTarget.is_linux():
+        if (
+            not no_display
+            and env_value("FLINT_BACKEND").byte_length() == 0
+            and env_value("WAYLAND_DISPLAY").byte_length() == 0
+            and env_value("DISPLAY").byte_length() == 0
+            and not on_virtual_console()
+        ):
+            no_display = True
+    var effective_headless = headless_smoke or shots_mode or no_display
+
+    # Player settings (resolution, volumes, bindings) live in this game's own user-data folder.
+    var settings = GameSettings.load(cfg.app_name)
+    if file_size(settings.path()) <= 0:
+        settings.width = cfg.window_width
+        settings.height = cfg.window_height
+        settings.vsync = cfg.vsync
+
+    # Packaged builds read from the .flpk pack first, then loose files under `<content_root>/assets/`.
+    var assets = AssetServer(enable_watcher=not effective_headless)
+    var pack_primary = _join_root(content_root, cfg.pack_output)
+    var pack_root = _join_root(content_root, "assets.flpk")
+    if file_size(pack_primary) > 0:
+        _ = assets.mount_flpk(pack_primary)
+    elif file_size(pack_root) > 0:
+        _ = assets.mount_flpk(pack_root)
+    elif file_size(cfg.pack_output) > 0:
+        _ = assets.mount_flpk(cfg.pack_output)
+    elif file_size("assets.flpk") > 0:
+        _ = assets.mount_flpk("assets.flpk")
+    var assets_dir = _join_root(content_root, "assets")
+    if is_directory(assets_dir, follow_symlinks=True):
+        assets.loose_root = assets_dir
+        assets.index_loose_directory()
+    elif is_directory("assets", follow_symlinks=True):
+        assets.loose_root = "assets"
+        assets.index_loose_directory()
+
+    var app_cfg = AppConfig(
+        title=cfg.window_title,
+        headless=effective_headless,
+        fixed_hz=Float32(cfg.fixed_hz),
+        enable_crash_handler=True,
+    )
+    var app = EngineApp(app_cfg^)
+    app.insert_resource[AssetServer](assets^)  # AssetPlugin reuses this server and its mounts
+    var w = settings.width if not effective_headless else cfg.window_width
+    var h = settings.height if not effective_headless else cfg.window_height
+    var packaged_mode = (
+        env_flag("FLINT_PACKAGED")
+        or bundle_layout
+        or cfg.gameplay_output == "lib/gameplay.so"
+        or cfg.gameplay_output == "Contents/Frameworks/gameplay.dylib"
+        or cfg.gameplay_output == "bin/gameplay.dll"
+    )
+    var release_mode = is_packaged_or_release_runtime(dev_mode=not packaged_mode, packaged=packaged_mode)
+    var trust_root = bundle_root if (bundle_layout and bundle_root.byte_length() > 0) else content_root
+    var plugin_pubkey = resolve_effective_plugin_pubkey("", content_root, release_mode=release_mode)
+    _ = add_game_plugins_with_kits[register_installed_kit_plugins](
+        app,
+        GameRuntimeConfig(
+            title=cfg.window_title,
+            width=w,
+            height=h,
+            headless=effective_headless,
+            render_tier=RENDER_TIER_2_AAA_VISBUFFER_RT,
+            asset_root=assets_dir,
+            hot_reload_assets=not effective_headless,
+            vsync=settings.vsync,
+            project_root=content_root,
+            dev_mode=not release_mode,
+            packaged=release_mode,
+            plugin_trust_root=trust_root,
+            plugin_ed25519_pubkey_hex=plugin_pubkey,
+        ),
+    )
+    var ui_font = SdfFont()
+    var ui_font_slot = -1
+    if not effective_headless:
+        var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()
+        if rend_opt:
+            if _load_game_ui_font(ui_font, content_root):
+                ui_font_slot = rend_opt.value()[unsafe_offset=0].register_ui_font(ui_font)
+                if ui_font_slot >= 0:
+                    ui_font.mark_clean()
+                else:
+                    ui_font = SdfFont()
+    app.insert_resource[GameStateResource](GameStateResource(effective_headless, ui_font^, ui_font_slot))
+    if not app.resources.has[TweakPanel]():
+        app.insert_resource[TweakPanel](TweakPanel())
+    app.insert_resource[GameFlow](GameFlow(game_id=cfg.app_name))
+    app.insert_resource[GameSettings](settings.copy())  # a settings menu edits this; render scale applies live
+    _ = app.add_system(STAGE_UPDATE, "game.update", _sys_game_update, exclusive=True)
+    _ = app.add_system(STAGE_POST_UPDATE, "game.ui", _sys_game_ui, exclusive=True)
+    _setup_input(app, settings)
+
+    var reg = ComponentRegistry.with_builtins()
+    register_game_codecs(reg)
+    reg.ensure_registered_in_world(app.world)
+
+    var loaded = False
+    var srv_opt = app.resources.get_ptr_mut[AssetServer]()
+    var flow_opt = app.resources.get_ptr_mut[GameFlow]()
+    if srv_opt and flow_opt:
+        loaded = flow_opt.value()[unsafe_offset=0].transition_to_scene(
+            app.world, reg, srv_opt.value()[unsafe_offset=0], cfg.entry_scene
+        )
+    if not loaded:
+        print("[" + cfg.app_name + "] ERROR: could not load entry_scene: " + cfg.entry_scene)
+        _ = flush_log()
+        app.shutdown()
+        return 1
+
+    _init_camera_tweaks(app, effective_headless)
+    app.startup()
+    var gameplay = create_game_hot_reload_host(app)
+    gameplay.trust_policy.add_standard_plugin_roots(trust_root)
+    if content_root != trust_root:
+        gameplay.trust_policy.add_standard_plugin_roots(content_root)
+    var env_plugin = env_value("FLINT_GAMEPLAY_PLUGIN")
+    var plugin_required = env_plugin.byte_length() > 0 or cfg.gameplay_output == "lib/gameplay.so"
+    var plugin_path = env_plugin
+    if plugin_path.byte_length() == 0 and cfg.gameplay_output.byte_length() > 0:
+        var cand_c = _join_root(content_root, cfg.gameplay_output)
+        var cand_b = _join_root(bundle_root, cfg.gameplay_output)
+        if file_size(cand_c) > 0:
+            plugin_path = cand_c
+        elif file_size(cand_b) > 0:
+            plugin_path = cand_b
+        else:
+            plugin_path = cand_c
+    if plugin_path.byte_length() == 0 or file_size(plugin_path) <= 0:
+        comptime if CompilationTarget.is_macos():
+            var p1 = _join_root(bundle_root, "Frameworks/gameplay.dylib")
+            var p2 = _join_root(content_root, "Contents/Frameworks/gameplay.dylib")
+            var p3 = _join_root(content_root, "build/gameplay.dylib")
+            if file_size(p1) > 0:
+                plugin_path = p1
+            elif file_size(p2) > 0:
+                plugin_path = p2
+            elif file_size(p3) > 0:
+                plugin_path = p3
+        elif CompilationTarget.is_linux():
+            var p1 = _join_root(bundle_root, "lib/gameplay.so")
+            var p2 = _join_root(content_root, "lib/gameplay.so")
+            var p3 = _join_root(content_root, "build/gameplay.so")
+            if file_size(p1) > 0:
+                plugin_path = p1
+            elif file_size(p2) > 0:
+                plugin_path = p2
+            elif file_size(p3) > 0:
+                plugin_path = p3
+        else:
+            var p1 = _join_root(exe_dir, "gameplay.dll")
+            var p2 = _join_root(bundle_root, "bin/gameplay.dll")
+            var p3 = _join_root(content_root, "build/gameplay.dll")
+            if file_size(p1) > 0:
+                plugin_path = p1
+            elif file_size(p2) > 0:
+                plugin_path = p2
+            elif file_size(p3) > 0:
+                plugin_path = p3
+    if plugin_required or (plugin_path.byte_length() > 0 and file_size(plugin_path) > 0):
+        if not gameplay.load_or_reload(plugin_path, app.world, app.resources):
+            print("[" + cfg.app_name + "] ERROR: " + gameplay.last_error)
+            _ = _shutdown(app, gameplay)
+            return 1
+    var au_opt = app.resources.get_ptr[AudioServer]()
+    if au_opt:
+        _ = settings.apply_audio(au_opt.value()[unsafe_offset=0])
+
+    if effective_headless:
+        var steps = 4 if headless_smoke else 2
+        for _ in range(steps):
+            var dt = Float32(1.0) / Float32(max(1, cfg.fixed_hz))
+            if gameplay.is_loaded():
+                _ = gameplay.step(app.world, app.resources, dt)
+            app.step_one_frame(dt)
+        var shot_target = out_png
+        if shots_mode and shot_target.byte_length() == 0:
+            shot_target = "build/shots/" + cfg.app_name + ".png"
+        if shot_target.byte_length() > 0:
+            var pdir = parent_directory(shot_target)
+            if pdir.byte_length() > 0 and pdir != ".":
+                _ = make_dirs(pdir)
+            var r_opt = app.resources.get_ptr[ScalableRenderer]()
+            if r_opt:
+                ref r = r_opt.value()[unsafe_offset=0]
+                var px = r.readback_pixels()
+                if not write_png(shot_target, px, r.width, r.height):
+                    print("[" + cfg.app_name + "] ERROR: could not write screenshot: " + shot_target)
+                    _ = _shutdown(app, gameplay)
+                    return 1
+            else:
+                _ = _shutdown(app, gameplay)
+                return 1
+        print(
+            "[" + cfg.app_name + "] Headless v5 frame loop OK ("
+            + String(cfg.window_width) + "x" + String(cfg.window_height)
+            + ", fixed_hz=" + String(cfg.fixed_hz)
+            + ", entities=" + String(len(app.world.entities)) + ")."
+        )
+        return _shutdown(app, gameplay)
+
+    var win_opt = app.resources.get_ptr_mut[WindowStateResource]()
+    if not win_opt or not win_opt.value()[unsafe_offset=0].is_open():
+        print("[" + cfg.app_name + "] No display available; exiting cleanly. Use '--headless-smoke' or '--shots'.")
+        return _shutdown(app, gameplay)
+    settings.apply_window(win_opt.value()[unsafe_offset=0])
+
+    var last_t = get_time()
+    while True:
+        var wo = app.resources.get_ptr[WindowStateResource]()
+        if not wo or not wo.value()[unsafe_offset=0].is_open():
+            break
+        var now = get_time()
+        var dt = Float32(min(0.05, max(0.001, now - last_t)))
+        last_t = now
+        if gameplay.is_loaded():
+            _ = gameplay.step(app.world, app.resources, dt)
+        app.step_one_frame(dt)
+
+    var live_opt = app.resources.get_ptr[GameSettings]()
+    if live_opt:
+        settings = live_opt.value()[unsafe_offset=0].copy()
+    var im_opt = app.resources.get_ptr[InputMap]()
+    if im_opt:
+        _ = settings.save_bindings(im_opt.value()[unsafe_offset=0])
+    _ = settings.save()
+    return _shutdown(app, gameplay)
+
+
+def main():
+    var rc = _run_game()
+    if rc != 0:
+        external_call["exit", NoneType](Int32(rc))
+'''
 
 
 def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
@@ -1403,7 +2193,7 @@ def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
         'version = "0.1.0"\n'
         'description = "Pure-Mojo 1.2 standalone project powered by Flint Engine v5"\n'
         'channels = ["https://conda.modular.com/max", "conda-forge"]\n'
-        'platforms = ["linux-64", "linux-aarch64", "osx-arm64"]\n\n'
+        'platforms = ["linux-64", "linux-aarch64", "osx-arm64", "win-64"]\n\n'
         "[dependencies]\n"
         'mojo = ">=1.2.0,<1.3"\n\n'
         + tasks_block
@@ -1590,8 +2380,7 @@ def _template_files(
             f'template = "{template}"\n'
             'entry = "src/main.mojo"\n'
             'entry_scene = "assets/main.flscn"\n'
-            'gameplay_entry = "src/gameplay.mojo"\n'
-            'gameplay_output = "build/gameplay.so"\n\n'
+            'gameplay_entry = "src/gameplay.mojo"\n\n'
             "[engine]\n"
             f'flint_version = "{flint_version}"\n'
             "deterministic_fp = true\n"
@@ -3131,6 +3920,26 @@ def _stage_native_release_payload(
     }
 
 
+def _write_sha256sums(dest: Path, paths: Sequence[Path]) -> Path:
+    lines: List[str] = []
+    seen: Set[str] = set()
+    for p in paths:
+        if not p.is_file():
+            continue
+        try:
+            rel = p.resolve().relative_to(dest.resolve()).as_posix()
+        except ValueError:
+            rel = p.name
+        if rel in seen:
+            continue
+        seen.add(rel)
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        lines.append(f"{digest}  {rel}")
+    sha_path = dest / "SHA256SUMS.txt"
+    _write_text_file(sha_path, ("\n".join(sorted(lines)) + "\n") if lines else "")
+    return sha_path
+
+
 def publish_project(
     target: str,
     *,
@@ -3140,6 +3949,7 @@ def publish_project(
     app_id: str = "",
     version: str = "",
     dry_run: bool = False,
+    dir_only: bool = False,
     hosted: bool = True,
     pwa: bool = False,
     scene_bin: Optional[Path] = None,
@@ -3509,9 +4319,31 @@ def publish_project(
         out_appimage = dest / f"{kebab}-{app_ver}-x86_64.AppImage"
         appimage_cmd = ["appimagetool", str(appdir), str(out_appimage)]
         commands.append(appimage_cmd)
-        if not dry_run and shutil.which("appimagetool"):
-            res = subprocess.run(appimage_cmd, capture_output=True, text=True, check=False)
-            executed.append({"cmd": appimage_cmd, "returncode": res.returncode})
+        bundle_built = False
+        bundle_error = ""
+        if not dry_run and not dir_only:
+            ai_bin = shutil.which("appimagetool")
+            if not ai_bin:
+                bundle_error = (
+                    "appimagetool not found on PATH; cannot build .AppImage bundle "
+                    "(install appimagetool or pass --dir-only / --dry-run to stage AppDir only)."
+                )
+            else:
+                exec_ai_cmd = [ai_bin, str(appdir), str(out_appimage)]
+                res = subprocess.run(exec_ai_cmd, capture_output=True, text=True, check=False)
+                executed.append({"cmd": appimage_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
+                if res.returncode != 0 or not out_appimage.is_file():
+                    detail = (res.stderr or res.stdout or "").strip()
+                    bundle_error = (
+                        f"appimagetool failed (exit {res.returncode}): {detail}"
+                        if detail
+                        else f"appimagetool failed (exit {res.returncode}) and did not produce {out_appimage}"
+                    )
+                else:
+                    bundle_built = True
+                    artifacts.append(str(out_appimage))
+                    sha_ai = _write_sha256sums(dest, [out_appimage])
+                    artifacts.append(str(sha_ai))
 
         manifest = {
             "target": "appimage",
@@ -3520,16 +4352,33 @@ def publish_project(
             "version": app_ver,
             "appdir": str(appdir),
             "output_appimage": str(out_appimage),
+            "bundle_built": bundle_built,
+            "dir_only": dir_only,
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
             "flpk_staged": payload["flpk_staged"],
             "dry_run": dry_run,
             "commands": commands,
         }
+        if bundle_error:
+            manifest["error"] = bundle_error
         mpath = dest / "appimage-manifest.json"
         _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
         artifacts.append(str(mpath))
-        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+        ok = (not bundle_error)
+        out_rep: Dict[str, Any] = {
+            "ok": ok,
+            "target": target,
+            "out_dir": str(dest),
+            "bundle_built": bundle_built,
+            "artifacts": artifacts,
+            "commands": commands,
+            "executed": executed,
+            "manifest": manifest,
+        }
+        if bundle_error:
+            out_rep["error"] = bundle_error
+        return out_rep
 
     if target == "flatpak":
         payload = _stage_native_release_payload(
@@ -3598,15 +4447,61 @@ def publish_project(
         )
         artifacts.append(str(metainfo_path))
 
-        fp_cmd = ["flatpak-builder", "--force-clean", str(dest / "build-dir"), str(yml_path)]
-        commands.append(fp_cmd)
-        if not dry_run and shutil.which("flatpak-builder"):
-            res = subprocess.run(fp_cmd, cwd=str(dest), capture_output=True, text=True, check=False)
-            executed.append({"cmd": fp_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
+        repo_dir = dest / "repo"
+        out_flatpak = dest / f"{kebab}-{app_ver}.flatpak"
+        fp_cmd = ["flatpak-builder", "--force-clean", f"--repo={repo_dir}", str(dest / "build-dir"), str(yml_path)]
+        bundle_cmd = ["flatpak", "build-bundle", str(repo_dir), str(out_flatpak), resolved_app_id]
+        commands.extend([fp_cmd, bundle_cmd])
+        bundle_built = False
+        bundle_error = ""
+        if not dry_run and not dir_only:
+            fpb_bin = shutil.which("flatpak-builder")
+            if not fpb_bin:
+                bundle_error = (
+                    "flatpak-builder not found on PATH; cannot build Flatpak bundle "
+                    "(install flatpak-builder or pass --dir-only / --dry-run to stage manifest only)."
+                )
+            else:
+                exec_fp_cmd = [fpb_bin, "--force-clean", f"--repo={repo_dir}", str(dest / "build-dir"), str(yml_path)]
+                res = subprocess.run(exec_fp_cmd, cwd=str(dest), capture_output=True, text=True, check=False)
+                executed.append({"cmd": fp_cmd, "returncode": res.returncode, "stderr": res.stderr.strip()})
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or "").strip()
+                    bundle_error = (
+                        f"flatpak-builder failed (exit {res.returncode}): {detail}"
+                        if detail
+                        else f"flatpak-builder failed (exit {res.returncode})"
+                    )
+                else:
+                    fp_bin = shutil.which("flatpak")
+                    if not fp_bin:
+                        bundle_error = (
+                            "flatpak CLI not found on PATH; cannot export single-file .flatpak bundle "
+                            "via `flatpak build-bundle`."
+                        )
+                    else:
+                        exec_bundle_cmd = [fp_bin, "build-bundle", str(repo_dir), str(out_flatpak), resolved_app_id]
+                        bres = subprocess.run(exec_bundle_cmd, cwd=str(dest), capture_output=True, text=True, check=False)
+                        executed.append({"cmd": bundle_cmd, "returncode": bres.returncode, "stderr": bres.stderr.strip()})
+                        if bres.returncode != 0 or not out_flatpak.is_file():
+                            detail = (bres.stderr or bres.stdout or "").strip()
+                            bundle_error = (
+                                f"flatpak build-bundle failed (exit {bres.returncode}): {detail}"
+                                if detail
+                                else f"flatpak build-bundle failed (exit {bres.returncode}) and did not produce {out_flatpak}"
+                            )
+                        else:
+                            bundle_built = True
+                            artifacts.append(str(out_flatpak))
+                            sha_fp = _write_sha256sums(dest, [out_flatpak])
+                            artifacts.append(str(sha_fp))
         manifest = {
             "target": "flatpak",
             "app_id": resolved_app_id,
             "manifest_yml": yml_path.name,
+            "output_flatpak": str(out_flatpak),
+            "bundle_built": bundle_built,
+            "dir_only": dir_only,
             "version": app_ver,
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
@@ -3614,10 +4509,25 @@ def publish_project(
             "dry_run": dry_run,
             "commands": commands,
         }
+        if bundle_error:
+            manifest["error"] = bundle_error
         mpath = dest / "flatpak-manifest.json"
         _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
         artifacts.append(str(mpath))
-        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+        ok = (not bundle_error)
+        fp_rep: Dict[str, Any] = {
+            "ok": ok,
+            "target": target,
+            "out_dir": str(dest),
+            "bundle_built": bundle_built,
+            "artifacts": artifacts,
+            "commands": commands,
+            "executed": executed,
+            "manifest": manifest,
+        }
+        if bundle_error:
+            fp_rep["error"] = bundle_error
+        return fp_rep
 
     if target == "windows":
         win_bin_dir = dest / "bin"
@@ -3652,6 +4562,25 @@ def publish_project(
         vdf_path = dest / f"steampipe_{slug}_windows.vdf"
         _write_text_file(vdf_path, vdf_steam)
         artifacts.append(str(vdf_path))
+        nsis_path = dest / f"{kebab}-{app_ver}-installer.nsi"
+        nsis_script = (
+            f'!define APP_NAME "{title}"\r\n'
+            f'!define APP_VERSION "{app_ver}"\r\n'
+            f'!define APP_EXE "bin\\{exe_name}"\r\n'
+            f'OutFile "{kebab}-{app_ver}-setup.exe"\r\n'
+            f'InstallDir "$PROGRAMFILES64\\{title}"\r\n'
+            'Section "Install"\r\n'
+            '  SetOutPath "$INSTDIR"\r\n'
+            '  File /r "bin"\r\n'
+            '  File "run.bat"\r\n'
+            '  File /nonfatal "flint.toml"\r\n'
+            '  File /nonfatal "assets.flpk"\r\n'
+            '  File /nonfatal /r "assets"\r\n'
+            '  WriteUninstaller "$INSTDIR\\Uninstall.exe"\r\n'
+            'SectionEnd\r\n'
+        )
+        _write_text_file(nsis_path, nsis_script)
+        artifacts.append(str(nsis_path))
         win_cert = os.environ.get("WINDOWS_SIGN_CERT", "").strip()
         win_pwd = os.environ.get("WINDOWS_SIGN_PASSWORD", "").strip()
         win_ts = os.environ.get("WINDOWS_TIMESTAMP_URL", "http://timestamp.digicert.com").strip()
@@ -3684,12 +4613,37 @@ def publish_project(
                 subprocess.run(sign_cmd_exec, check=True)
                 executed.append({"cmd": sign_cmd_log, "returncode": 0, "stderr": ""})
                 win_signed = True
+        out_zip = dest / f"{kebab}-{app_ver}-win64.zip"
+        bundle_built = False
+        sha_path: Optional[Path] = None
+        if not dry_run and not dir_only:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for root_dp, _dirs, fnames in os.walk(dest):
+                    for fn in sorted(fnames):
+                        fp = Path(root_dp) / fn
+                        if fp.resolve() == out_zip.resolve() or fn in ("SHA256SUMS.txt", "windows-manifest.json"):
+                            continue
+                        rel = fp.resolve().relative_to(dest.resolve()).as_posix()
+                        zf.write(fp, arcname=f"{kebab}-{app_ver}/{rel}")
+            bundle_built = out_zip.is_file()
+            if bundle_built:
+                artifacts.append(str(out_zip))
+            hash_targets = [out_zip, win_bin_dir / exe_name, bat_path, nsis_path]
+            if (win_bin_dir / "gameplay.dll").is_file():
+                hash_targets.append(win_bin_dir / "gameplay.dll")
+            sha_path = _write_sha256sums(dest, hash_targets)
+            artifacts.append(str(sha_path))
         manifest = {
             "target": "windows",
             "name": kebab,
             "title": title,
             "version": app_ver,
             "executable": f"bin/{exe_name}",
+            "portable_zip": str(out_zip),
+            "sha256sums": str(sha_path) if sha_path is not None else str(dest / "SHA256SUMS.txt"),
+            "nsis_script": str(nsis_path),
+            "bundle_built": bundle_built,
+            "dir_only": dir_only,
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
             "gameplay_bundled": payload["gameplay_bundled"],
@@ -3704,7 +4658,16 @@ def publish_project(
         mpath = dest / "windows-manifest.json"
         _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
         artifacts.append(str(mpath))
-        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+        return {
+            "ok": True,
+            "target": target,
+            "out_dir": str(dest),
+            "bundle_built": bundle_built,
+            "artifacts": artifacts,
+            "commands": commands,
+            "executed": executed,
+            "manifest": manifest,
+        }
 
     if target == "macos":
         app_bundle = dest / f"{title}.app"
@@ -3786,6 +4749,38 @@ def publish_project(
                         subprocess.run(ncmd, check=True)
                         executed.append({"cmd": ncmd, "returncode": 0, "stderr": ""})
                     mac_notarized = True
+        out_dmg = dest / f"{kebab}-{app_ver}-macos.dmg"
+        dmg_cmd = ["hdiutil", "create", "-volname", title, "-srcfolder", str(app_bundle), "-ov", "-format", "UDZO", str(out_dmg)]
+        commands.append(dmg_cmd)
+        bundle_built = False
+        dmg_error = ""
+        dmg_note = ""
+        if not dry_run and not dir_only:
+            if sys.platform == "darwin":
+                if not shutil.which("hdiutil"):
+                    dmg_error = "hdiutil not found on PATH on macOS; cannot create .dmg distributor."
+                else:
+                    dres = subprocess.run(dmg_cmd, capture_output=True, text=True, check=False)
+                    executed.append({"cmd": dmg_cmd, "returncode": dres.returncode, "stderr": dres.stderr.strip()})
+                    if dres.returncode != 0 or not out_dmg.is_file():
+                        detail = (dres.stderr or dres.stdout or "").strip()
+                        dmg_error = (
+                            f"hdiutil create failed (exit {dres.returncode}): {detail}"
+                            if detail
+                            else f"hdiutil create failed (exit {dres.returncode}) and did not produce {out_dmg}"
+                        )
+                    else:
+                        bundle_built = True
+                        artifacts.append(str(out_dmg))
+            else:
+                dmg_note = "hdiutil requires macOS host; .app bundle staged (run on macOS to emit .dmg)"
+        sha_path_mac: Optional[Path] = None
+        if not dry_run:
+            mac_hash_targets = [macos_bin_dir / slug, plist_path]
+            if out_dmg.is_file():
+                mac_hash_targets.append(out_dmg)
+            sha_path_mac = _write_sha256sums(dest, mac_hash_targets)
+            artifacts.append(str(sha_path_mac))
         manifest = {
             "target": "macos",
             "name": kebab,
@@ -3793,6 +4788,10 @@ def publish_project(
             "app_id": resolved_app_id,
             "version": app_ver,
             "app_bundle": str(app_bundle),
+            "output_dmg": str(out_dmg),
+            "sha256sums": str(sha_path_mac) if sha_path_mac is not None else str(dest / "SHA256SUMS.txt"),
+            "bundle_built": bundle_built,
+            "dir_only": dir_only,
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
             "gameplay_bundled": payload["gameplay_bundled"],
@@ -3806,10 +4805,27 @@ def publish_project(
             "dry_run": dry_run,
             "commands": commands,
         }
+        if dmg_note:
+            manifest["dmg_note"] = dmg_note
+        if dmg_error:
+            manifest["error"] = dmg_error
         mpath = dest / "macos-manifest.json"
         _write_text_file(mpath, json.dumps(manifest, indent=2) + "\n")
         artifacts.append(str(mpath))
-        return {"ok": True, "target": target, "out_dir": str(dest), "artifacts": artifacts, "commands": commands, "executed": executed, "manifest": manifest}
+        ok = (not dmg_error)
+        mac_rep: Dict[str, Any] = {
+            "ok": ok,
+            "target": target,
+            "out_dir": str(dest),
+            "bundle_built": bundle_built,
+            "artifacts": artifacts,
+            "commands": commands,
+            "executed": executed,
+            "manifest": manifest,
+        }
+        if dmg_error:
+            mac_rep["error"] = dmg_error
+        return mac_rep
 
     if target == "server":
         srv_bin_dir = dest / "bin"
@@ -4859,6 +5875,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--app-id", default="", help="Reverse-DNS application ID (e.g. org.flintengine.myapp).")
     p.add_argument("--version", default="", help="Override application version.")
     p.add_argument("--dry-run", action="store_true", help="Emit manifests/scripts and print commands without pushing.")
+    p.add_argument("--dir-only", action="store_true", help="Stage release directory / AppDir / .app without running external packager (appimagetool / flatpak-builder / hdiutil / zip).")
     p.add_argument("--single-file", action="store_true", help="For web: single offline HTML instead of hosted streaming.")
     p.add_argument("--pwa", action="store_true", help="For web: also emit PWA manifest.webmanifest, offline sw.js, and IndexedDB inventory_save bridge.")
     p.add_argument("--scene", type=Path, default=None, help="For web: pre-baked scene.bin to bundle.")
@@ -4903,6 +5920,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             app_id=args.app_id,
             version=args.version,
             dry_run=args.dry_run,
+            dir_only=args.dir_only,
             hosted=not args.single_file,
             pwa=args.pwa or (args.target == "pwa"),
             scene_bin=args.scene,
@@ -4942,7 +5960,9 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             print(f"[flint publish:{args.target}] {mode}:")
             for cmd in report["commands"]:
                 print(f"  $ {' '.join(cmd)}")
-    return 0
+        if not report.get("ok", True) and report.get("error"):
+            sys.stderr.write(f"[flint publish:{args.target}] ERROR: {report['error']}\n")
+    return 0 if report.get("ok", True) else 1
 
 
 def _detect_linux_distro() -> str:

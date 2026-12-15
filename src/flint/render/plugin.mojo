@@ -1942,10 +1942,20 @@ def extract_scene_meshes(
             for si in range(len(sk_qs._chunk_scratch)):
                 ref view = sk_qs._chunk_scratch[si]
                 var n = view.len()
+                var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+                var sk_is_sparse = view.is_sparse_col(0)
+                var sk_base = view.col_ptrs[0]
+                var sk_stride = view.col_strides[0]
                 for r in range(n):
+                    var se = ents_p[unsafe_offset=r]
+                    var sk_ptr = (
+                        view.cell_ptr[SkeletonComponent](0, r)
+                        if sk_is_sparse
+                        else Pointer[SkeletonComponent, MutAnyOrigin](unsafe_from_address=sk_base + r * sk_stride)
+                    )
                     _extract_one_skinned_mesh(
-                        view.entity(r),
-                        view.cell_ptr[SkeletonComponent](0, r),
+                        se,
+                        sk_ptr,
                         world,
                         anim_cache_opt.value()[unsafe_offset=0],
                         renderer,
@@ -1967,11 +1977,29 @@ def extract_scene_meshes(
         for si in range(len(m_qs._chunk_scratch)):
             ref view = m_qs._chunk_scratch[si]
             var n = view.len()
+            var ents_p = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            var mc_is_sparse = view.is_sparse_col(0)
+            var gt_is_sparse = view.is_sparse_col(1)
+            var mc_base = view.col_ptrs[0]
+            var mc_stride = view.col_strides[0]
+            var gt_base = view.col_ptrs[1]
+            var gt_stride = view.col_strides[1]
             for r in range(n):
+                var e = ents_p[unsafe_offset=r]
+                var mc_ptr = (
+                    view.cell_ptr[MeshRendererComponent](0, r)
+                    if mc_is_sparse
+                    else Pointer[MeshRendererComponent, MutAnyOrigin](unsafe_from_address=mc_base + r * mc_stride)
+                )
+                var gt_ptr = (
+                    view.cell_ptr[GlobalTransform](1, r)
+                    if gt_is_sparse
+                    else Pointer[GlobalTransform, MutAnyOrigin](unsafe_from_address=gt_base + r * gt_stride)
+                )
                 _extract_one_scene_mesh(
-                    view.entity(r),
-                    view.cell_ptr[MeshRendererComponent](0, r),
-                    view.cell_ptr[GlobalTransform](1, r),
+                    e,
+                    mc_ptr,
+                    gt_ptr,
                     world,
                     render_world,
                     renderer,

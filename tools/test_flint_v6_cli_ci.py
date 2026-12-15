@@ -846,7 +846,8 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
 
         ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("FLINT_HEADLESS=1 ./build/flint-studio-macos --headless-smoke", ci_yml)
-        self.assertIn("if cw_init and not sc_ok:", ci_yml)
+        self.assertIn("if not cw_init:", ci_yml)
+        self.assertIn("if not sc_ok:", ci_yml)
         self.assertIn("quantum_frames=256", ci_yml)
 
     def test_v12b_engine_so_dlopen_pkg_cache_sha256_multi_os_shipping_and_cli(self):
@@ -1135,7 +1136,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             self.assertIn("create_game_hot_reload_host(app)", main_mojo)
             self.assertIn("resolve_effective_plugin_pubkey", main_mojo)
             self.assertNotIn('trust_policy.add_trusted_root(".")', main_mojo)
-            self.assertIn('gameplay.trust_policy.add_standard_plugin_roots(".")', main_mojo)
+            self.assertIn("gameplay.trust_policy.add_standard_plugin_roots(trust_root)", main_mojo)
 
     def test_v14b_live_flint_engine_shim_mojo_guest_post_link_stamps_webgpu_and_pkg_cache(self):
         # 1. Zero compile-time `flint.core.build_stamp` imports in build_info.mojo & bench_suite.mojo (#027)
@@ -2354,6 +2355,161 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
         )
         self.assertTrue(fuzz_plan["ok"])
         self.assertTrue(fuzz_plan["run_fuzz"], "Editing tests/fuzz_corpus/flpk_minimal.flpk MUST set run_fuzz=True")
+
+    def test_v22g_publish_fail_closed_distributors_studio_game_and_ci_hardening(self) -> None:
+        """v22-G: fail-closed AppImage/Flatpak publish, Windows ZIP/SHA256/NSIS, studio-game executable_dir(), CI cache & smoke hardening."""
+        import hashlib
+        import zipfile
+        from unittest import mock
+
+        # 1. (#108) _STUDIO_GAME_MAIN_MOJO resolves Contents/Resources & ../ via executable_dir(), no hardcoded build/gameplay.so, win-64 in pixi.toml
+        self.assertIn("executable_dir", flint_cli._STUDIO_GAME_MAIN_MOJO)
+        self.assertIn("Contents/Resources", flint_cli._STUDIO_GAME_MAIN_MOJO)
+        self.assertIn("_resolve_content_root", flint_cli._STUDIO_GAME_MAIN_MOJO)
+
+        with tempfile.TemporaryDirectory(prefix="flint_v22g_cli_") as td:
+            base = Path(td)
+            scaf_dir = base / "studio_sample"
+            rep = flint_cli.scaffold_project(scaf_dir, template="studio-game", name="studio_sample")
+            self.assertTrue(rep["ok"])
+            flint_toml = (scaf_dir / "flint.toml").read_text(encoding="utf-8")
+            self.assertNotIn('gameplay_output = "build/gameplay.so"', flint_toml)
+            pixi_toml = (scaf_dir / "pixi.toml").read_text(encoding="utf-8")
+            self.assertIn('"win-64"', pixi_toml)
+
+            # Prepare a minimal publishable project with prebuilt fake binary (no flint.toml so Linux stages prebuilt ELF directly)
+            pub_proj = base / "pub_game"
+            (pub_proj / "build").mkdir(parents=True)
+            (pub_proj / "assets").mkdir(parents=True)
+            (pub_proj / "assets" / "hello.txt").write_text("hi\n", encoding="utf-8")
+            elf_bin = pub_proj / "build" / "pub_game"
+            elf_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            os.chmod(elf_bin, 0o755)
+            exe_bin = pub_proj / "build" / "pub_game.exe"
+            exe_bin.write_bytes(b"MZ" + b"\x00" * 64)
+
+            # 2. (#036) AppImage fails closed when appimagetool is missing or exits non-zero
+            orig_which = flint_cli.shutil.which
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=lambda c: None if c == "appimagetool" else orig_which(c)):
+                r_miss = flint_cli.publish_project(
+                    "appimage", project_dir=pub_proj, out_dir=base / "out_ai_miss",
+                    dry_run=False, root=ROOT,
+                )
+            self.assertFalse(r_miss["ok"])
+            self.assertFalse(r_miss["bundle_built"])
+            self.assertIn("appimagetool", r_miss.get("error", ""))
+
+            # Explicit dir_only=True succeeds with bundle_built=False
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=lambda c: None if c == "appimagetool" else orig_which(c)):
+                r_dir = flint_cli.publish_project(
+                    "appimage", project_dir=pub_proj, out_dir=base / "out_ai_dir",
+                    dry_run=False, dir_only=True, root=ROOT,
+                )
+            self.assertTrue(r_dir["ok"])
+            self.assertFalse(r_dir["bundle_built"])
+            self.assertTrue((Path(r_dir["manifest"]["appdir"]) / "AppRun").is_file())
+
+            # Failing appimagetool executable MUST fail closed
+            fake_bin_dir = base / "fake_tools"
+            fake_bin_dir.mkdir()
+            fail_ai = fake_bin_dir / "appimagetool"
+            fail_ai.write_text("#!/bin/sh\necho boom >&2\nexit 7\n", encoding="utf-8")
+            os.chmod(fail_ai, 0o755)
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=lambda c: str(fail_ai) if c == "appimagetool" else orig_which(c)):
+                r_fail = flint_cli.publish_project(
+                    "appimage", project_dir=pub_proj, out_dir=base / "out_ai_fail",
+                    dry_run=False, root=ROOT,
+                )
+            self.assertFalse(r_fail["ok"])
+            self.assertFalse(r_fail["bundle_built"])
+            self.assertIn("exit 7", r_fail.get("error", ""))
+
+            # Succeeding appimagetool sets ok=True, bundle_built=True, SHA256SUMS.txt
+            ok_ai = fake_bin_dir / "appimagetool_ok"
+            ok_ai.write_text('#!/bin/sh\nprintf "AI_BIN" > "$2"\nexit 0\n', encoding="utf-8")
+            os.chmod(ok_ai, 0o755)
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=lambda c: str(ok_ai) if c == "appimagetool" else orig_which(c)):
+                r_ok = flint_cli.publish_project(
+                    "appimage", project_dir=pub_proj, out_dir=base / "out_ai_ok",
+                    dry_run=False, root=ROOT,
+                )
+            self.assertTrue(r_ok["ok"])
+            self.assertTrue(r_ok["bundle_built"])
+            self.assertTrue((base / "out_ai_ok" / "SHA256SUMS.txt").is_file())
+
+            # 3. (#036) Flatpak fails closed when flatpak-builder is missing or fails, succeeds with flatpak build-bundle -> .flatpak
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=lambda c: None if c in ("flatpak-builder", "flatpak") else orig_which(c)):
+                r_fp_miss = flint_cli.publish_project(
+                    "flatpak", project_dir=pub_proj, out_dir=base / "out_fp_miss",
+                    dry_run=False, root=ROOT,
+                )
+            self.assertFalse(r_fp_miss["ok"])
+            self.assertFalse(r_fp_miss["bundle_built"])
+            self.assertIn("flatpak-builder", r_fp_miss.get("error", ""))
+
+            ok_fpb = fake_bin_dir / "flatpak-builder"
+            ok_fpb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(ok_fpb, 0o755)
+            ok_fp = fake_bin_dir / "flatpak"
+            ok_fp.write_text('#!/bin/sh\n# flatpak build-bundle <repo> <out.flatpak> <app_id>\nprintf "FLATPAK_BUNDLE" > "$3"\nexit 0\n', encoding="utf-8")
+            os.chmod(ok_fp, 0o755)
+
+            def _fp_which(cmd: str) -> Optional[str]:
+                if cmd == "flatpak-builder":
+                    return str(ok_fpb)
+                if cmd == "flatpak":
+                    return str(ok_fp)
+                return orig_which(cmd)
+
+            with mock.patch.object(flint_cli.shutil, "which", side_effect=_fp_which):
+                r_fp_ok = flint_cli.publish_project(
+                    "flatpak", project_dir=pub_proj, out_dir=base / "out_fp_ok",
+                    dry_run=False, root=ROOT,
+                )
+            self.assertTrue(r_fp_ok["ok"])
+            self.assertTrue(r_fp_ok["bundle_built"])
+            self.assertTrue(Path(r_fp_ok["manifest"]["output_flatpak"]).is_file())
+            self.assertTrue((base / "out_fp_ok" / "SHA256SUMS.txt").is_file())
+
+            # 4. (#036) Windows native distributor produces portable .zip + verified SHA256SUMS.txt + NSIS .nsi
+            r_win = flint_cli.publish_project(
+                "windows", project_dir=pub_proj, out_dir=base / "out_win",
+                dry_run=False, root=ROOT,
+            )
+            self.assertTrue(r_win["ok"])
+            self.assertTrue(r_win["bundle_built"])
+            win_zip = Path(r_win["manifest"]["portable_zip"])
+            self.assertTrue(win_zip.is_file())
+            with zipfile.ZipFile(win_zip, "r") as zf:
+                znames = set(zf.namelist())
+                self.assertTrue(any(n.endswith("bin/pub_game.exe") for n in znames))
+                self.assertTrue(any(n.endswith("assets/hello.txt") for n in znames))
+            win_sums = (base / "out_win" / "SHA256SUMS.txt").read_text(encoding="utf-8")
+            expected_digest = hashlib.sha256(win_zip.read_bytes()).hexdigest()
+            self.assertIn(f"{expected_digest}  {win_zip.name}", win_sums)
+            self.assertTrue(Path(r_win["manifest"]["nsis_script"]).is_file())
+
+        # 5. (#107 & #031) CI workflow cache sidecars, macos-smoke fail-closed assertions, out-of-root studio-game publish smoke, flint.sh .so freshness
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("build/*.deps.sha256", ci_yml)
+        self.assertIn("build/*.opt", ci_yml)
+        self.assertIn("build/graphics-qualification/flint-flip-check.sha256", ci_yml)
+        self.assertIn("if not cw_init:", ci_yml)
+        self.assertIn("if not sc_ok:", ci_yml)
+        self.assertIn("if not ca_opened or not ca_buf_configured:", ci_yml)
+        self.assertGreaterEqual(ci_yml.count("--template studio-game"), 2)
+        self.assertIn("publish macos", ci_yml)
+        self.assertIn("publish windows", ci_yml)
+
+        flint_sh = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        # Neither cmd_gameplay_so nor cmd_engine_so should pass redundant --no-fresh to compile_mojo --shared
+        for fn_hdr in ("cmd_gameplay_so() {", "cmd_engine_so() {"):
+            idx = flint_sh.find(fn_hdr)
+            self.assertNotEqual(idx, -1, f"Missing {fn_hdr} in tools/flint.sh")
+            end = flint_sh.find("\n}\n", idx)
+            fn_body = flint_sh[idx : end if end != -1 else idx + 8000]
+            self.assertIn("compile_mojo --shared", fn_body)
+            self.assertNotIn("compile_mojo --shared --no-fresh", fn_body)
 
 
 if __name__ == "__main__":

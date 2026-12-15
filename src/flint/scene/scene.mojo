@@ -2116,29 +2116,30 @@ struct Scene(Movable):
 
     # ---- .flscnb LZ4 Binary Format (BlobWriter + lz4_pack) ----
 
-    def save_flscnb_bytes(self, world: World, registry: ComponentRegistry) -> List[UInt8]:
-        """Serializes `world` into versioned `BlobWriter` chunks and compresses with `lz4_pack`."""
-        return self.save_flscnb_entities(world, registry, _collect_sorted_world_entities(world))
-
-    def save_flscnb_entities(
-        self, world: World, registry: ComponentRegistry, selection: List[Entity],
+    def _encode_flscnb_entities_raw(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        selection: List[Entity],
+        mut out_ents: List[Entity],
     ) -> List[UInt8]:
-        """Serialize live selected entities and their intra-selection hierarchy in selection order."""
+        """Encodes live selected entities and their intra-selection hierarchy into raw `FSCN`
+        `BlobWriter` bytes (never wrapped in an `FCK2` TLV envelope or LZ4 frame)."""
         var ent_to_slot = List[Int](length=max(1, len(world.entities)), fill=-1)
-        var ents = List[Entity](capacity=len(selection))
+        out_ents = List[Entity](capacity=len(selection))
         for entity in selection:
             if world.is_alive(entity) and ent_to_slot[Int(entity.index)] < 0:
-                ent_to_slot[Int(entity.index)] = len(ents)
-                ents.append(entity)
+                ent_to_slot[Int(entity.index)] = len(out_ents)
+                out_ents.append(entity)
 
         var sorted_codecs = registry.sorted_entry_indices()
         var writer = BlobWriter()
         writer.begin(SCENE_BIN_MAGIC, SCENE_SCHEMA_VERSION)
         writer.text(self.name)
-        writer.integer(len(ents))
+        writer.integer(len(out_ents))
 
-        for slot in range(len(ents)):
-            var e = ents[slot]
+        for slot in range(len(out_ents)):
+            var e = out_ents[slot]
             var parent_slot = -1
             var p_opt = world.get_ptr[Parent](e)
             if p_opt:
@@ -2182,38 +2183,46 @@ struct Scene(Movable):
                     writer.end()
 
         writer.end()
-        if self.preserved_unknown_fields.count() > 0:
-            comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
-            comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
-            comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
-            var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
-            tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
-            tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
-            tt.add_field_comptime["flscnb_blob"](CKPT_TYPE_BYTES, 1)
-            var tlv = SchemaTlvWriter(SCENE_SCHEMA_VERSION)
-            tlv.write_type_tree(tt)
-            tlv.write_string(TAG_SCENE_NAME, self.name)
-            tlv.write_int(TAG_ENTITY_CNT, len(ents))
-            tlv.write_bytes(TAG_FLSCNB_BLOB, writer.data)
-            tlv.write_unknown_bag(self.preserved_unknown_fields)
-            return lz4_pack(tlv.finish())
-        return lz4_pack(writer.data)
+        return writer.data.copy()
 
-    def save_flscnb_tlv_bytes(
+    def save_flscnb_bytes(self, world: World, registry: ComponentRegistry) -> List[UInt8]:
+        """Serializes `world` into versioned `BlobWriter` chunks (or single-envelope `SchemaTlv`
+        when `world.schema_registry`, `component_unknown_fields`, or `preserved_unknown_fields`
+        is non-empty) and compresses with `lz4_pack`."""
+        return self.save_flscnb_entities(world, registry, _collect_sorted_world_entities(world))
+
+    def save_flscnb_entities(
+        self, world: World, registry: ComponentRegistry, selection: List[Entity],
+    ) -> List[UInt8]:
+        """Serialize live selected entities and their intra-selection hierarchy in selection order.
+        Automatically upgrades to the single-envelope `SchemaTlv` container whenever
+        `world.schema_registry`, `component_unknown_fields`, or `preserved_unknown_fields` is active."""
+        if (
+            world.schema_registry.count() > 0
+            or world.component_unknown_fields.count() > 0
+            or self.component_unknown_fields.count() > 0
+            or self.preserved_unknown_fields.count() > 0
+        ):
+            return self.save_flscnb_tlv_entities(world, registry, selection)
+        var ents = List[Entity]()
+        var raw = self._encode_flscnb_entities_raw(world, registry, selection, ents)
+        return lz4_pack(raw)
+
+    def save_flscnb_tlv_entities(
         self,
         world: World,
         registry: ComponentRegistry,
+        selection: List[Entity],
         extra_unknown: UnknownFieldBag = UnknownFieldBag(),
     ) -> List[UInt8]:
-        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded
-        `TypeTreeSchema` and direct `SchemaRegistry` TLV component columns (#023)."""
+        """Serializes `selection` into a single LZ4-packed `SchemaTlv` (`FCK2`) `.flscnb` container
+        with embedded `TypeTreeSchema`, raw `FSCN` payload, and `STLV` schema columns (#022/#023)."""
         comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
         comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
         comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
         comptime TAG_SCHEMA_TLV_COLS = schema_tag["schema_tlv_columns"]()
-        var ents = _collect_sorted_world_entities(world)
-        var inner_packed = self.save_flscnb_entities(world, registry, ents)
-        var inner_raw = lz4_unpack(inner_packed)
+        var ents = List[Entity]()
+        var inner_raw = self._encode_flscnb_entities_raw(world, registry, selection, ents)
         var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
         tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
         tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
@@ -2283,8 +2292,29 @@ struct Scene(Movable):
             tlv.write_unknown_bag(extra_unknown)
         return lz4_pack(tlv.finish())
 
+    def save_flscnb_tlv_bytes(
+        self,
+        world: World,
+        registry: ComponentRegistry,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) -> List[UInt8]:
+        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded
+        `TypeTreeSchema` and direct `SchemaRegistry` TLV component columns (#023)."""
+        return self.save_flscnb_tlv_entities(
+            world, registry, _collect_sorted_world_entities(world), extra_unknown
+        )
+
     def save_flscnb_file(self, path: String, world: World, registry: ComponentRegistry) -> Bool:
-        var packed = self.save_flscnb_bytes(world, registry)
+        var packed = (
+            self.save_flscnb_tlv_bytes(world, registry)
+            if (
+                world.schema_registry.count() > 0
+                or world.component_unknown_fields.count() > 0
+                or self.component_unknown_fields.count() > 0
+                or self.preserved_unknown_fields.count() > 0
+            )
+            else self.save_flscnb_bytes(world, registry)
+        )
         return write_file_durable(path, packed)  # tmp + fsync + rename: a crash never leaves half a scene
 
     def load_flscnb_bytes(

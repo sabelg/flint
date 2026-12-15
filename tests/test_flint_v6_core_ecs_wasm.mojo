@@ -172,7 +172,8 @@ from flint.platform.ios_window import (
     _ios_imp_delete_backward,
     ios_bridge_reset,
 )
-from flint.platform.macos_window import CocoaWindow
+from flint.platform.macos_window import AppleGameControllerHub, CocoaWindow
+from flint.input.evdev import EvdevGamepad, EvdevHub
 from flint.platform.speech import SpeechQueueResource
 from flint.platform.traits import (
     AUDIO_INTERRUPTION_BEGAN,
@@ -355,7 +356,7 @@ from flint.devtools.mcp_server import (
 )
 from flint.devtools.overlays import FlintDevOverlays
 from flint.core.jobs import JobPool, NO_JOB, run_parallel_ctx
-from flint.core.lz4 import address_of
+from flint.core.lz4 import address_of, lz4_unpack
 from flint.core.memory import (
     FLINT_HEAP_TIER_LARGE,
     FLINT_HEAP_TIER_NONE,
@@ -416,13 +417,15 @@ from flint.ecs import (
 from flint.core.math import Quat, Vec3
 from flint.render.plugin import RenderPluginStateResource
 from flint.assets.json import JsonDocument
-from flint.platform.macos_window import CocoaWindow
 from flint.platform.win32_window import Win32Window
 from flint.platform.os import (
     OsBackgroundJob,
     OsPipeProcess,
+    executable_dir,
+    executable_path,
     file_size,
     get_time,
+    is_directory,
     make_dirs,
     os_sleep_ms,
     read_bytes,
@@ -5845,6 +5848,314 @@ def test_pillar22_v21b_dev_overlays_opt_out_and_proportional_caret() raises:
     print("  [PASS] (22) v21-B: dev_overlays Shipping Opt-Out & Proportional SdfFont Caret (#026)")
 
 
+def test_pillar23_v22g_core_scene_platform_haptics() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#022) Scene TLV save without double FCK2 + save_flscnb_file preserving STLV & unknown bags
+    var w_src = World()
+    _ = w_src.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    _ = w_src.register_schema[_V15BSparseBadgeV1]("SparseBadge", schema_version=1, min_reader_version=1)
+    var q_e = w_src.spawn_empty()
+    _ = w_src.insert[_V15BQuestCompV1](
+        q_e,
+        _V15BQuestCompV1(
+            303,
+            Float32(0.75),
+            "Lighthouse",
+            _V15BInnerV1(Float32(4.0), "copper", _V15BLeafMeta(88, "beacon")),
+        ),
+    )
+    _ = w_src.insert[_V15BSparseBadgeV1](q_e, _V15BSparseBadgeV1(9, "warden"))
+
+    # Add both scene-level preserved_unknown_fields AND world-level component_unknown_fields
+    var sc_reg = ComponentRegistry.with_builtins()
+    sc_reg.register[CellActor]()
+    var sc_out = Scene("v22g-tlv-disk")
+    var scene_unk_val = List[UInt8](capacity=4)
+    scene_unk_val.append(UInt8(0xAA))
+    scene_unk_val.append(UInt8(0xBB))
+    scene_unk_val.append(UInt8(0xCC))
+    scene_unk_val.append(UInt8(0xDD))
+    sc_out.preserved_unknown_fields.add_raw(
+        ckpt_field_tag("future.v22g.scene_meta"), UInt8(6), scene_unk_val
+    )
+
+    var comp_bag = UnknownFieldBag()
+    var comp_unk_val = List[UInt8](capacity=4)
+    comp_unk_val.append(UInt8(0x11))
+    comp_unk_val.append(UInt8(0x22))
+    comp_unk_val.append(UInt8(0x33))
+    comp_unk_val.append(UInt8(0x44))
+    comp_bag.add_raw(ckpt_field_tag("future.v22g.comp_extra"), UInt8(6), comp_unk_val)
+    w_src.set_component_unknown_fields(q_e, _V15BQuestCompV1.COMPONENT_ID, comp_bag)
+
+    var scene_dir = "/tmp/flint_v22g_scene_" + String(pid)
+    assert_true(make_dirs(scene_dir))
+    var scene_path = scene_dir + "/tlv_disk.flscnb"
+    assert_true(sc_out.save_flscnb_file(scene_path, w_src, sc_reg))
+
+    # Inspect raw bytes on disk: MUST be single FCK2 envelope whose inner flscnb_blob starts with FLSB (NOT double FCK2!)
+    var disk_packed = read_bytes(scene_path)
+    var disk_raw = lz4_unpack(disk_packed)
+    assert_true(len(disk_raw) > 16)
+    var r_env = BlobReader(disk_raw.copy())
+    assert_equal(r_env.u32(), fourcc("FCK2"))
+    var tlv_chk = SchemaTlvReader(disk_raw^)
+    comptime TAG_FLSCNB_BLOB_CHK = schema_tag["flscnb_blob"]()
+    comptime TAG_SCHEMA_TLV_COLS_CHK = schema_tag["schema_tlv_columns"]()
+    var inner_fscn = tlv_chk.read_bytes(TAG_FLSCNB_BLOB_CHK)
+    assert_true(len(inner_fscn) >= 4)
+    var r_inner = BlobReader(inner_fscn^)
+    var inner_magic = r_inner.u32()
+    assert_equal(inner_magic, fourcc("FSCN"))
+    assert_true(inner_magic != fourcc("FCK2"))
+    var stlv_blob = tlv_chk.read_bytes(TAG_SCHEMA_TLV_COLS_CHK)
+    assert_true(len(stlv_blob) >= 4)
+    var r_stlv = BlobReader(stlv_blob^)
+    assert_equal(r_stlv.u32(), fourcc("STLV"))
+
+    # Load from disk into V2 schema world -> both evolved fields AND unknown bags survive!
+    var w_dst = World()
+    _ = w_dst.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_dst.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    var sc_in = Scene("empty")
+    var loaded_ents = sc_in.load_flscnb_file(scene_path, w_dst, sc_reg, clear_existing=True)
+    assert_equal(len(loaded_ents), 1)
+    assert_equal(sc_in.name, "v22g-tlv-disk")
+    assert_equal(sc_in.preserved_unknown_fields.count(), 1)
+    var q2p = w_dst.get_ptr[_V15BQuestCompV2](loaded_ents[0])
+    assert_true(Bool(q2p))
+    assert_equal(q2p.value()[unsafe_offset=0].quest_id, 303)
+    assert_equal(q2p.value()[unsafe_offset=0].title, "Lighthouse")
+    assert_equal(q2p.value()[unsafe_offset=0].detail.leaf.tag_str, "beacon")
+    var dst_unk = w_dst.get_component_unknown_fields(loaded_ents[0], _V15BQuestCompV2.COMPONENT_ID)
+    # Must contain both the dropped V1 `progress` field AND our `future.v22g.comp_extra` tag!
+    assert_true(dst_unk.count() >= 2)
+    _ = remove_file(scene_path)
+
+    # 2. (#022 + #019) WorldCellStreamer HLOD proxy ring, time-sliced commit/evict & chunk-based WorldOrigin.maybe_rebase
+    var stream_dir = "/tmp/flint_v22g_stream_" + String(pid)
+    assert_true(make_dirs(stream_dir))
+    var full_cell_path = stream_dir + "/cell_0_0.flscnb"
+    var hlod_cell_path = stream_dir + "/cell_0_0_hlod.flscnb"
+    var manifest_path = stream_dir + "/world.json"
+
+    # Author a full cell with 10 entities so commit_entity_slice=3 takes multiple slices
+    var w_full = World()
+    register_transform_components(w_full)
+    for idx in range(10):
+        var fe = w_full.spawn_empty()
+        _ = w_full.insert[CellActor](fe, CellActor("actor_" + String(idx), ""))
+        _ = w_full.insert[LocalTransform](
+            fe, LocalTransform(Vec3(Float32(idx), Float32(0.0), Float32(0.0)), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        )
+        _ = w_full.insert[GlobalTransform](fe, GlobalTransform())
+    var sc_full = Scene("cell_0_0")
+    assert_true(sc_full.save_flscnb_file(full_cell_path, w_full, sc_reg))
+
+    # Author an HLOD proxy cell with 1 lightweight entity
+    var w_hlod = World()
+    register_transform_components(w_hlod)
+    var he = w_hlod.spawn_empty()
+    _ = w_hlod.insert[CellActor](he, CellActor("hlod_0_0", ""))
+    _ = w_hlod.insert[LocalTransform](
+        he, LocalTransform(Vec3(Float32(50.0), Float32(0.0), Float32(0.0)), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    )
+    var sc_hlod = Scene("cell_0_0_hlod")
+    assert_true(sc_hlod.save_flscnb_file(hlod_cell_path, w_hlod, sc_reg))
+
+    var manifest_json = String(
+        '{"format": "flint-world-grid", "version": 1, "cell_size": 100.0, "hlod_radius": 2, "cells": ['
+        '{"id": "cell_0_0", "x": 0, "z": 0, "scene": "cell_0_0.flscnb", "hlod_scene": "cell_0_0_hlod.flscnb"}'
+        ']}'
+    )
+    var manifest_bytes = List[UInt8](capacity=manifest_json.byte_length())
+    for bi in range(manifest_json.byte_length()):
+        manifest_bytes.append(UInt8(ord(manifest_json[byte=bi])))
+    assert_true(write_file_durable(manifest_path, manifest_bytes, sync=False))
+
+    var stream_assets = AssetServer()
+    _ = stream_assets.watch_loose_directory(stream_dir)
+    var streamer = WorldCellStreamer.from_manifest(stream_assets, "world.json", radius=0)
+    assert_equal(streamer.hlod_radius, 2)
+    assert_equal(streamer.cells[0].hlod_scene, "cell_0_0_hlod.flscnb")
+    streamer.commit_entity_slice = 3
+
+    var w_live = World()
+    register_transform_components(w_live)
+    var stream_jobs = JobPool()
+    assert_true(stream_jobs.start(2))
+
+    # Anchor at cell (2, 0): distance 2 is inside hlod_radius=2 -> loads HLOD proxy only!
+    _ = streamer.update_async(
+        w_live, sc_reg, stream_assets, stream_jobs,
+        Vec3(Float32(250.0), Float32(0.0), Float32(0.0)),
+        time_budget_ms=50.0, wait_for_loads=True,
+    )
+    assert_true(streamer.is_hlod_resident("cell_0_0"))
+    assert_false(streamer.is_cell_resident("cell_0_0"))
+    assert_equal(streamer.hlod_resident_count(), 1)
+    assert_equal(streamer.resident_count(), 0)
+    assert_equal(w_live.live_entities, 1)
+
+    # Move anchor to cell (0, 0): dispatches full-detail load, then time-slices commits in batches of 3!
+    _ = streamer.update_async(
+        w_live, sc_reg, stream_assets, stream_jobs,
+        Vec3(Float32(50.0), Float32(0.0), Float32(0.0)),
+        time_budget_ms=0.0001, wait_for_loads=False,
+    )
+    var spin_steps = 0
+    while not streamer.is_cell_resident("cell_0_0") and spin_steps < 200:
+        os_sleep_ms(1)
+        _ = streamer.update_async(
+            w_live, sc_reg, stream_assets, stream_jobs,
+            Vec3(Float32(50.0), Float32(0.0), Float32(0.0)),
+            time_budget_ms=0.0001, wait_for_loads=False,
+        )
+        spin_steps += 1
+    assert_true(streamer.is_cell_resident("cell_0_0"))
+    assert_false(streamer.is_hlod_resident("cell_0_0"))
+    assert_true(streamer.time_sliced_commit_steps >= 2)
+    assert_equal(w_live.live_entities, 10)
+
+    # Move anchor far away (cell 5, 0) -> triggers time-sliced eviction queue
+    var evict_spins = 0
+    while (streamer.resident_count() > 0 or streamer.pending_evictions() > 0) and evict_spins < 50:
+        _ = streamer.update_async(
+            w_live, sc_reg, stream_assets, stream_jobs,
+            Vec3(Float32(550.0), Float32(0.0), Float32(0.0)),
+            time_budget_ms=0.0001, wait_for_loads=False,
+        )
+        evict_spins += 1
+    assert_equal(streamer.resident_count(), 0)
+    assert_equal(streamer.pending_evictions(), 0)
+    assert_true(streamer.time_sliced_evict_steps >= 1)
+    assert_equal(w_live.live_entities, 0)
+    stream_jobs.stop()
+    _ = remove_file(full_cell_path)
+    _ = remove_file(hlod_cell_path)
+    _ = remove_file(manifest_path)
+
+    # Chunk-based WorldOrigin.maybe_rebase preserves child local offset while shifting root local + all global/prev transforms
+    var w_reb = World()
+    register_transform_components(w_reb)
+    var root_e = w_reb.spawn_empty()
+    var child_e = w_reb.spawn_empty()
+    _ = w_reb.insert[LocalTransform](
+        root_e, LocalTransform(Vec3(Float32(2000.0), Float32(10.0), Float32(-1000.0)), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    )
+    _ = w_reb.insert[GlobalTransform](root_e, GlobalTransform())
+    _ = w_reb.insert[PrevGlobalTransform](root_e, PrevGlobalTransform())
+    _ = w_reb.insert[LocalTransform](
+        child_e, LocalTransform(Vec3(Float32(5.0), Float32(2.0), Float32(0.0)), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    )
+    _ = w_reb.insert[GlobalTransform](child_e, GlobalTransform())
+    _ = w_reb.insert[PrevGlobalTransform](child_e, PrevGlobalTransform())
+    assert_true(set_parent(w_reb, child_e, root_e))
+    var tf_cache = TransformPropagationCache()
+    var tf_jobs = JobPool()
+    assert_true(tf_jobs.start(2))
+    propagate_transforms_parallel_cached(w_reb, tf_jobs, tf_cache)
+    snapshot_prev_global_transforms(w_reb, tf_jobs)
+    var origin = WorldOrigin(sector_size=Float64(1000.0), rebase_threshold=Float64(1000.0))
+    var reb_res = origin.maybe_rebase(w_reb, Vec3(Float32(2000.0), Float32(0.0), Float32(-1000.0)))
+    assert_true(reb_res[0])
+    assert_equal(origin.rebase_count, 1)
+    var r_lt = w_reb.get_ptr[LocalTransform](root_e).value()[unsafe_offset=0]
+    var c_lt = w_reb.get_ptr[LocalTransform](child_e).value()[unsafe_offset=0]
+    var c_gt_t = w_reb.get_ptr[GlobalTransform](child_e).value()[unsafe_offset=0].translation
+    assert_true(abs(r_lt.translation.x) < Float32(1e-3) and abs(r_lt.translation.z) < Float32(1e-3))
+    assert_true(abs(c_lt.translation.x - Float32(5.0)) < Float32(1e-3))
+    assert_true(abs(c_gt_t.x - Float32(5.0)) < Float32(1e-3))
+    tf_jobs.stop()
+
+    # 3. (#108) executable_path() & executable_dir() return non-empty existing path/directory
+    var exe_p = executable_path()
+    var exe_d = executable_dir()
+    assert_true(exe_p.byte_length() > 0)
+    assert_true(exe_d.byte_length() > 0)
+    assert_true(is_directory(exe_d))
+
+    # 4. (#026) add_game_plugins packaged default disables dev overlays unless dev_mode=True
+    var pkg_app = EngineApp(AppConfig(title="v22g-pkg", headless=True, worker_threads=0))
+    add_game_plugins(
+        pkg_app,
+        GameRuntimeConfig(
+            title="v22g-pkg",
+            width=320,
+            height=240,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+            packaged=True,
+            dev_mode=False,
+            dev_overlays=True,
+        ),
+    )
+    assert_false(pkg_app.resources.has[FlintDevOverlays]())
+    assert_false(pkg_app.resources.has[TweakPanel]())
+    pkg_app.shutdown()
+
+    var pkg_dev_app = EngineApp(AppConfig(title="v22g-pkg-dev", headless=True, worker_threads=0))
+    add_game_plugins(
+        pkg_dev_app,
+        GameRuntimeConfig(
+            title="v22g-pkg-dev",
+            width=320,
+            height=240,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+            packaged=True,
+            dev_mode=True,
+            dev_overlays=True,
+        ),
+    )
+    assert_true(pkg_dev_app.resources.has[FlintDevOverlays]())
+    assert_true(pkg_dev_app.resources.has[TweakPanel]())
+    pkg_dev_app.shutdown()
+
+    # 5. (#035) Delta-gated EvdevHub.flush_haptics + evdev_hub_owned + AppleGameControllerHub player tracking
+    var hub = EvdevHub(enable_hotplug=False)
+    hub.pads[0].connected = True
+    var inp = InputState()
+    hub.pads[0].sync_into_input_state(inp, 0)
+    assert_true(inp.pads[0].evdev_hub_owned)
+
+    # First non-zero rumble flushes once; identical frames are delta-gated (0 extra flushes!)
+    inp.pads[0].set_rumble(Float32(0.6), Float32(0.4))
+    assert_equal(hub.flush_haptics(inp), 1)
+    assert_equal(hub.haptic_flush_count, 1)
+    assert_equal(hub.flush_haptics(inp), 0)
+    assert_equal(hub.haptic_flush_count, 1)
+
+    # Changing rumble value flushes again
+    inp.pads[0].set_rumble(Float32(0.9), Float32(0.2))
+    assert_equal(hub.flush_haptics(inp), 1)
+    assert_equal(hub.haptic_flush_count, 2)
+
+    # Zero-stop calls stop_rumble once; repeating zero is a no-op
+    inp.pads[0].stop_rumble()
+    assert_equal(hub.flush_haptics(inp), 1)
+    assert_equal(hub.haptic_stop_count, 1)
+    assert_equal(hub.flush_haptics(inp), 0)
+    assert_equal(hub.haptic_stop_count, 1)
+
+    # Active rumble followed by unplug calls stop_rumble once and clears tracking
+    inp.pads[0].set_rumble(Float32(0.5), Float32(0.5))
+    assert_equal(hub.flush_haptics(inp), 1)
+    hub.pads[0].connected = False
+    assert_equal(hub.flush_haptics(inp), 1)
+    assert_equal(hub.haptic_stop_count, 2)
+    assert_equal(hub.flush_haptics(inp), 0)
+
+    # Compile-time + runtime check on AppleGameControllerHub CoreHaptics player release counter
+    var gc_hub = AppleGameControllerHub()
+    assert_equal(gc_hub.player_release_count, 0)
+    gc_hub.stop_and_release_slot_engine(0)
+    assert_equal(gc_hub.player_release_count, 0)
+
+    print("  [PASS] (23) v22-G: Scene TLV Save, WorldStream HLOD/Time-Slice, executable_dir, Packaged Overlays & Delta-Gated Haptics")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -5869,4 +6180,5 @@ def main() raises:
     test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate()
     test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble()
     test_pillar22_v21b_dev_overlays_opt_out_and_proportional_caret()
+    test_pillar23_v22g_core_scene_platform_haptics()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

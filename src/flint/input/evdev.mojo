@@ -688,6 +688,7 @@ struct EvdevGamepad(Movable):
                 input.pads[slot].ff_fd = -1
                 input.pads[slot].ff_writable = False
                 input.pads[slot].owns_ff_fd = False
+                input.pads[slot].evdev_hub_owned = False
                 input.pads[slot].vendor_id = UInt16(0)
                 input.pads[slot].clear()
             return
@@ -697,6 +698,7 @@ struct EvdevGamepad(Movable):
         input.pads[slot].ff_fd = self.fd
         input.pads[slot].ff_writable = self.writable
         input.pads[slot].owns_ff_fd = False
+        input.pads[slot].evdev_hub_owned = True
 
         # Copy raw calibrated axes and apply scaled radial deadzone to left & right sticks
         for a in range(8):
@@ -752,11 +754,15 @@ struct EvdevGamepad(Movable):
 
 
 struct EvdevHub(Movable):
-    """Multi-controller `/dev/input/event*` manager with non-blocking `inotify` hotplug
-    and companion motion-sensor/touchpad node tracking for `hidraw` pairing."""
+    """Multi-controller `/dev/input/event*` manager with non-blocking `inotify` hotplug,
+    delta-gated `EV_FF` rumble flushing, and companion motion-sensor/touchpad node tracking."""
     var pads: List[EvdevGamepad]
     var companion_nodes: List[EvdevCompanionNode]
     var synced_gen: Array[UInt64, MAX_EVDEV_PADS]
+    var last_flushed_low: Array[Float32, MAX_EVDEV_PADS]
+    var last_flushed_high: Array[Float32, MAX_EVDEV_PADS]
+    var haptic_flush_count: Int
+    var haptic_stop_count: Int
     var inotify_fd: Int32
     var watch_wd: Int32
     var scanned_once: Bool
@@ -767,6 +773,10 @@ struct EvdevHub(Movable):
             self.pads.append(EvdevGamepad())
         self.companion_nodes = List[EvdevCompanionNode]()
         self.synced_gen = Array[UInt64, MAX_EVDEV_PADS](fill=0)
+        self.last_flushed_low = Array[Float32, MAX_EVDEV_PADS](fill=Float32(0.0))
+        self.last_flushed_high = Array[Float32, MAX_EVDEV_PADS](fill=Float32(0.0))
+        self.haptic_flush_count = 0
+        self.haptic_stop_count = 0
         self.inotify_fd = Int32(-1)
         self.watch_wd = Int32(-1)
         self.scanned_once = False
@@ -791,6 +801,10 @@ struct EvdevHub(Movable):
         self.pads = existing.pads^
         self.companion_nodes = existing.companion_nodes^
         self.synced_gen = existing.synced_gen^
+        self.last_flushed_low = existing.last_flushed_low^
+        self.last_flushed_high = existing.last_flushed_high^
+        self.haptic_flush_count = existing.haptic_flush_count
+        self.haptic_stop_count = existing.haptic_stop_count
         self.inotify_fd = existing.inotify_fd
         self.watch_wd = existing.watch_wd
         self.scanned_once = existing.scanned_once
@@ -805,6 +819,8 @@ struct EvdevHub(Movable):
         for i in range(len(self.pads)):
             self.pads[i].close()
             self.synced_gen[i] = 0
+            self.last_flushed_low[i] = Float32(0.0)
+            self.last_flushed_high[i] = Float32(0.0)
         self.companion_nodes.clear()
         if self.inotify_fd >= 0:
             close_fd(Int(self.inotify_fd))
@@ -968,6 +984,53 @@ struct EvdevHub(Movable):
         if slot < 0 or slot >= len(self.pads) or not self.pads[slot].connected:
             return False
         return self.pads[slot].set_rumble(strong_motor, weak_motor, duration_ms)
+
+    def flush_haptics(mut self, mut input: InputState, duration_ms: Int = 1000) -> Int:
+        """Delta-gated `EV_FF` rumble flush from `InputState` into connected `EvdevGamepad` slots (#035).
+
+        Calls `EvdevGamepad.set_rumble` only when `(low, high)` changed, and invokes `stop_rumble()`
+        on zero-stop and unplug so `EvdevGamepad.ff_effect_id` stays strictly synchronized.
+        Returns the number of slots dispatched (updates + stops).
+        """
+        var dispatched = 0
+        var n_slots = min(len(self.pads), len(input.pads))
+        for s in range(n_slots):
+            var prev_low = self.last_flushed_low[s]
+            var prev_high = self.last_flushed_high[s]
+            var had_active = prev_low > Float32(1e-4) or prev_high > Float32(1e-4)
+            if not self.pads[s].connected:
+                if had_active:
+                    self.pads[s].stop_rumble()
+                    self.last_flushed_low[s] = Float32(0.0)
+                    self.last_flushed_high[s] = Float32(0.0)
+                    self.haptic_stop_count += 1
+                    dispatched += 1
+                continue
+            var raw_low = input.pads[s].rumble_strong
+            var raw_high = input.pads[s].rumble_weak
+            var low = max(Float32(0.0), min(Float32(1.0), raw_low)) if isfinite(raw_low) else Float32(0.0)
+            var high = max(Float32(0.0), min(Float32(1.0), raw_high)) if isfinite(raw_high) else Float32(0.0)
+            var is_zero = low <= Float32(1e-4) and high <= Float32(1e-4)
+            var changed = (
+                abs(low - prev_low) > Float32(1e-4)
+                or abs(high - prev_high) > Float32(1e-4)
+            )
+            if not changed:
+                continue
+            if is_zero:
+                if had_active:
+                    self.pads[s].stop_rumble()
+                    self.last_flushed_low[s] = Float32(0.0)
+                    self.last_flushed_high[s] = Float32(0.0)
+                    self.haptic_stop_count += 1
+                    dispatched += 1
+            else:
+                _ = self.pads[s].set_rumble(low, high, duration_ms)
+                self.last_flushed_low[s] = low
+                self.last_flushed_high[s] = high
+                self.haptic_flush_count += 1
+                dispatched += 1
+        return dispatched
 
     def _drain_hotplug_inotify(mut self) -> Bool:
         if self.inotify_fd < 0:

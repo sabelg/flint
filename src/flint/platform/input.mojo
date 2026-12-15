@@ -389,6 +389,7 @@ struct PadState(Copyable, Movable):
     var ff_fd: Int
     var ff_writable: Bool
     var owns_ff_fd: Bool
+    var evdev_hub_owned: Bool
     var sony_layout: Bool
     var vendor_id: UInt16
     var axes: List[Float32]
@@ -422,6 +423,7 @@ struct PadState(Copyable, Movable):
         self.ff_fd = -1
         self.ff_writable = False
         self.owns_ff_fd = False
+        self.evdev_hub_owned = False
         self.ff_effect_id = -1
         self.sony_layout = False
         self.vendor_id = UInt16(0)
@@ -673,7 +675,8 @@ struct PadState(Copyable, Movable):
         var w_in = max(Float32(0.0), min(Float32(1.0), weak_motor)) if isfinite(weak_motor) else Float32(0.0)
         self.rumble_weak = w_in
         self.rumble_strong = s_in
-        if self.ff_fd < 0 or not self.ff_writable:
+        # When `EvdevHub` owns this slot, delta-gated `EvdevHub.flush_haptics` is the single EVIOCSFF writer (#035).
+        if self.evdev_hub_owned or self.ff_fd < 0 or not self.ff_writable:
             return
         var effect = List[UInt8](length=48, fill=0)
         # type = FF_RUMBLE (0x0050)
@@ -708,6 +711,10 @@ struct PadState(Copyable, Movable):
             _ = external_call["write", Int64](Int32(self.ff_fd), play_ev.unsafe_ptr(), Int64(24))
 
     def stop_rumble(mut self):
+        self.rumble_weak = Float32(0.0)
+        self.rumble_strong = Float32(0.0)
+        if self.evdev_hub_owned:
+            return
         if self.ff_fd >= 0 and self.ff_writable and self.ff_effect_id >= 0:
             var stop_ev = List[UInt8](length=24, fill=0)
             stop_ev[16] = 0x15
@@ -1416,4 +1423,5 @@ struct InputState(Copyable, Movable):
             self.pads[slot].ff_fd = -1
             self.pads[slot].ff_writable = False
             self.pads[slot].owns_ff_fd = False
+            self.pads[slot].evdev_hub_owned = False
             self.pads[slot].connected = False

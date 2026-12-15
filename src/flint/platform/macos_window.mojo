@@ -681,9 +681,12 @@ struct AppleGameControllerHub(Movable):
     var slot_engines: Array[UInt64, MAX_PADS]
     var haptic_engines_left: Array[UInt64, MAX_PADS]
     var haptic_engines_right: Array[UInt64, MAX_PADS]
+    var haptic_players_left: Array[UInt64, MAX_PADS]
+    var haptic_players_right: Array[UInt64, MAX_PADS]
     var slot_engine_active: Array[Bool, MAX_PADS]
     var slot_rumble_dispatch_count: Array[Int, MAX_PADS]
     var slot_engine_teardown_count: Int
+    var player_release_count: Int
     var _owns_dl_handles: Bool
 
     def __init__(out self):
@@ -708,9 +711,12 @@ struct AppleGameControllerHub(Movable):
         self.slot_engines = Array[UInt64, MAX_PADS](fill=UInt64(0))
         self.haptic_engines_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
         self.haptic_engines_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        self.haptic_players_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        self.haptic_players_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
         self.slot_engine_active = Array[Bool, MAX_PADS](fill=False)
         self.slot_rumble_dispatch_count = Array[Int, MAX_PADS](fill=0)
         self.slot_engine_teardown_count = 0
+        self.player_release_count = 0
         self._owns_dl_handles = False
 
     def __moveinit__(out self, deinit existing: Self):
@@ -733,9 +739,12 @@ struct AppleGameControllerHub(Movable):
         self.slot_engines = existing.slot_engines
         self.haptic_engines_left = existing.haptic_engines_left
         self.haptic_engines_right = existing.haptic_engines_right
+        self.haptic_players_left = existing.haptic_players_left
+        self.haptic_players_right = existing.haptic_players_right
         self.slot_engine_active = existing.slot_engine_active
         self.slot_rumble_dispatch_count = existing.slot_rumble_dispatch_count
         self.slot_engine_teardown_count = existing.slot_engine_teardown_count
+        self.player_release_count = existing.player_release_count
         self._owns_dl_handles = existing._owns_dl_handles
         existing.objc_lib = 0
         existing.gc_lib = 0
@@ -745,6 +754,8 @@ struct AppleGameControllerHub(Movable):
         existing.slot_engines = Array[UInt64, MAX_PADS](fill=UInt64(0))
         existing.haptic_engines_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
         existing.haptic_engines_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        existing.haptic_players_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        existing.haptic_players_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
         existing.slot_engine_active = Array[Bool, MAX_PADS](fill=False)
 
     def __deinit__(deinit self):
@@ -1009,15 +1020,43 @@ struct AppleGameControllerHub(Movable):
             _ = input.uses_legacy_jsdev()
             return 0
 
+    def _release_ch_player(mut self, player: UInt64):
+        """Stops and releases a previously stored `CHHapticPatternPlayer` Objective-C object (#035)."""
+        if player == 0 or self.fn_msg_send == 0:
+            return
+        var fn_p = self.fn_msg_send
+        var err_slot = UInt64(0)
+        var sel_stop = self._sel("stopAtTime:error:")
+        if sel_stop != 0:
+            comptime StopAtFn = def(UInt64, UInt64, Float64, Int) thin abi("C") -> UInt8
+            _ = Pointer(to=fn_p).unsafe_bitcast[StopAtFn]()[unsafe_offset=0](
+                player, sel_stop, Float64(0.0), Int(Pointer(to=err_slot))
+            )
+        var sel_release = self._sel("release")
+        if sel_release != 0:
+            comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
+            _ = Pointer(to=fn_p).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](player, sel_release)
+        self.player_release_count += 1
+
     def _play_ch_motor(
         mut self,
         engine: UInt64,
         intensity: Float32,
         sharpness: Float32,
         duration_s: Float64,
+        slot: Int = -1,
+        is_right: Bool = False,
     ):
         if engine == 0 or self.fn_msg_send == 0 or self.ch_lib == 0:
             return
+        if slot >= 0 and slot < MAX_PADS:
+            var prev_player = self.haptic_players_right[slot] if is_right else self.haptic_players_left[slot]
+            if prev_player != 0:
+                self._release_ch_player(prev_player)
+                if is_right:
+                    self.haptic_players_right[slot] = UInt64(0)
+                else:
+                    self.haptic_players_left[slot] = UInt64(0)
         if intensity <= Float32(1e-4) or duration_s <= Float64(0.0):
             return
         var param_cls = self._cls("CHHapticEventParameter")
@@ -1074,10 +1113,18 @@ struct AppleGameControllerHub(Movable):
                 engine, sel_mk, pat, Int(Pointer(to=err_slot))
             )
             if player != 0:
+                _ = self._msg0(player, "retain")
                 var sel_start = self._sel("startAtTime:error:")
                 _ = Pointer(to=fn_p).unsafe_bitcast[StartAtFn]()[unsafe_offset=0](
                     player, sel_start, Float64(0.0), Int(Pointer(to=err_slot))
                 )
+                if slot >= 0 and slot < MAX_PADS:
+                    if is_right:
+                        self.haptic_players_right[slot] = player
+                    else:
+                        self.haptic_players_left[slot] = player
+                else:
+                    self._release_ch_player(player)
             _ = self._msg0(pat, "release")
         if ev != 0:
             _ = self._msg0(ev, "release")
@@ -1093,10 +1140,18 @@ struct AppleGameControllerHub(Movable):
         return self.slot_engines[slot]
 
     def stop_and_release_slot_engine(mut self, slot: Int):
-        """Cleanly stops & releases the per-slot `CHHapticEngine` handles (`slot_engines[slot]`,
-        left/right locality engines) on disconnect or zero-duration stop (#035)."""
+        """Cleanly stops & releases the per-slot `CHHapticPatternPlayer` and `CHHapticEngine`
+        handles (`slot_engines[slot]`, left/right locality engines) on disconnect or zero-stop (#035)."""
         if slot < 0 or slot >= MAX_PADS:
             return
+        var pl_l = self.haptic_players_left[slot]
+        var pl_r = self.haptic_players_right[slot]
+        if pl_l != 0:
+            self._release_ch_player(pl_l)
+            self.haptic_players_left[slot] = UInt64(0)
+        if pl_r != 0 and pl_r != pl_l:
+            self._release_ch_player(pl_r)
+        self.haptic_players_right[slot] = UInt64(0)
         var primary = self.slot_engines[slot]
         var left = self.haptic_engines_left[slot]
         var right = self.haptic_engines_right[slot]
@@ -1163,11 +1218,11 @@ struct AppleGameControllerHub(Movable):
         var dur_s = Float64(duration_ms) / Float64(1000.0)
         var left_eng = self.haptic_engines_left[slot] if self.haptic_engines_left[slot] != 0 else self.slot_engines[slot]
         if left_eng != 0:
-            self._play_ch_motor(left_eng, low, Float32(0.2), dur_s)
+            self._play_ch_motor(left_eng, low, Float32(0.2), dur_s, slot=slot, is_right=False)
         if self.haptic_engines_right[slot] != 0:
-            self._play_ch_motor(self.haptic_engines_right[slot], high, Float32(0.85), dur_s)
+            self._play_ch_motor(self.haptic_engines_right[slot], high, Float32(0.85), dur_s, slot=slot, is_right=True)
         elif left_eng != 0 and high > low:
-            self._play_ch_motor(left_eng, high, Float32(0.85), dur_s)
+            self._play_ch_motor(left_eng, high, Float32(0.85), dur_s, slot=slot, is_right=True)
 
     def set_rumble(
         mut self,

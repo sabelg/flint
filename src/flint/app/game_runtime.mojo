@@ -370,12 +370,13 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
         else String("cvars.cfg")
     )
     var auto_save_cfg = (not cfg.headless) or (cfg.project_root.byte_length() > 0 and cfg.project_root != ".")
+    var effective_dev_overlays = cfg.dev_overlays and not (cfg.packaged and not cfg.dev_mode)
     app.add_plugin(
         GamePresentPlugin(
             vsync=cfg.vsync,
             cvars_cfg_path=cfg_cvar_path,
             auto_save_cvars=auto_save_cfg,
-            dev_overlays=cfg.dev_overlays,
+            dev_overlays=effective_dev_overlays,
         )
     )
     _ = register_installed_kit_plugins(app, cfg.project_root)

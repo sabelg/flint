@@ -3720,7 +3720,7 @@ cmd_gameplay_so() {
 
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
     if ! FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" \
-        compile_mojo --shared --no-fresh "${shim_pre_inc[@]}" "$src_path" "$out_so" "$opt" "$gp_extra_inc"; then
+        compile_mojo --shared "${shim_pre_inc[@]}" "$src_path" "$out_so" "$opt" "$gp_extra_inc"; then
         echo "[Flint] ERROR: Failed to build gameplay plugin shared library." >&2
         return 1
     fi
@@ -4035,7 +4035,7 @@ def flint_engine_log_info(msg_ptr: Int, msg_len: Int32) abi("C") -> Int32:
     return Int32(n)
 EOF
     echo "[Flint] Building shared engine library -> ${out_so} (${opt}) ..."
-    if ! compile_mojo --shared --no-fresh "$entry_mojo" "$out_so" "$opt" ""; then
+    if ! compile_mojo --shared "$entry_mojo" "$out_so" "$opt" ""; then
         echo "[Flint] ERROR: Failed to build shared engine library ${out_so}." >&2
         return 1
     fi

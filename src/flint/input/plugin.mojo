@@ -101,7 +101,11 @@ def _sys_input_update(
     input_state.prepare_tick()
     input_state.tick_haptics(dt * Float32(1000.0))
 
-    # 3. Flush DualSense adaptive triggers & rumble/LED output reports AFTER pairing + `tick_haptics`.
+    # 3. Flush delta-gated evdev FF rumble and DualSense hidraw adaptive triggers AFTER `tick_haptics`.
+    if ev_opt:
+        ref ev_res = ev_opt.value()[unsafe_offset=0]
+        if ev_res.enabled:
+            _ = ev_res.hub.flush_haptics(input_state)
     if hid_opt:
         ref hid_res = hid_opt.value()[unsafe_offset=0]
         if hid_res.enabled:

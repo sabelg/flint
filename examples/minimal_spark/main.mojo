@@ -20,9 +20,11 @@ from flint.app import (
     Resource,
     Resources,
     STAGE_LAST,
+    STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
     STAGE_UPDATE,
 )
+from flint.app.game_runtime import emit_dev_overlays_ui_primitives, pump_dev_overlays_input
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.image import write_png
 from flint.assets.mesh_builder import MeshBuilder
@@ -101,8 +103,6 @@ struct SparkAppState(Resource, Movable):
     var shot_written: Bool
     var sample_tick_us: Int
     var sample_render_us: Int
-    var overlays: FlintDevOverlays
-    var tweaks: TweakPanel
     var burst_left: Float32
 
     def __init__(
@@ -120,26 +120,31 @@ struct SparkAppState(Resource, Movable):
         self.shot_written = False
         self.sample_tick_us = sample_tick_us
         self.sample_render_us = sample_render_us
-        self.overlays = FlintDevOverlays()
-        self.overlays.active_backend_name = "TIER0-SIMD"
-        self.overlays.show_profiler = True
-        self.overlays.show_memory = True
         self.burst_left = Float32(0.0)
-        # F6: the live tweak panel. Headless shots never read it, so they stay golden.
-        self.tweaks = TweakPanel(path="build/minimal_spark_tweaks.cfg")
-        _ = self.tweaks.number("camera.distance", 10.5, 4.0, 30.0, 0.25)
-        _ = self.tweaks.toggle("camera.auto_orbit", False)
-        _ = self.tweaks.number("camera.orbit_speed", 0.4, -2.0, 2.0, 0.05)
-        _ = self.tweaks.action("camera.reset_view")
-        _ = self.tweaks.number("sparks.speed", 1.0, 0.0, 4.0, 0.05)
-        _ = self.tweaks.toggle("sparks.paused", False)
-        _ = self.tweaks.action("sparks.burst")
-        _ = self.tweaks.number("crystal.bob", 0.18, 0.0, 1.0, 0.01)
-        _ = self.tweaks.number("crystal.spin", 0.85, 0.0, 6.0, 0.05)
-        _ = self.tweaks.number("lighting.sun_heading", 42.5, 0.0, 360.0, 1.0)
-        _ = self.tweaks.number("lighting.sun_height", 49.5, 5.0, 90.0, 0.5)
-        if not headless_shots:
-            _ = self.tweaks.load()
+
+
+def _setup_spark_overlays(mut app: EngineApp, headless_shots: Bool):
+    var ov = FlintDevOverlays()
+    ov.active_backend_name = "TIER0-SIMD"
+    ov.show_profiler = True
+    ov.show_memory = True
+    # F6: the live tweak panel. Headless shots never read it, so they stay golden.
+    var tw = TweakPanel(path="build/minimal_spark_tweaks.cfg")
+    _ = tw.number("camera.distance", 10.5, 4.0, 30.0, 0.25)
+    _ = tw.toggle("camera.auto_orbit", False)
+    _ = tw.number("camera.orbit_speed", 0.4, -2.0, 2.0, 0.05)
+    _ = tw.action("camera.reset_view")
+    _ = tw.number("sparks.speed", 1.0, 0.0, 4.0, 0.05)
+    _ = tw.toggle("sparks.paused", False)
+    _ = tw.action("sparks.burst")
+    _ = tw.number("crystal.bob", 0.18, 0.0, 1.0, 0.01)
+    _ = tw.number("crystal.spin", 0.85, 0.0, 6.0, 0.05)
+    _ = tw.number("lighting.sun_heading", 42.5, 0.0, 360.0, 1.0)
+    _ = tw.number("lighting.sun_height", 49.5, 5.0, 90.0, 0.5)
+    if not headless_shots:
+        _ = tw.load()
+    app.insert_resource[FlintDevOverlays](ov^)
+    app.insert_resource[TweakPanel](tw^)
 
 
 def _srgb_hex_to_linear_vec3(rgb_hex: UInt32) -> Vec3:
@@ -288,17 +293,13 @@ def _sys_spark_update(
 
     if not state.headless_shots:
         if in_opt and imap_opt:
-            ref input_state = in_opt.value()[unsafe_offset=0].input
             ref imap = imap_opt.value()[unsafe_offset=0]
             if imap.just_pressed("quit"):
                 if win_opt:
                     win_opt.value()[unsafe_offset=0].request_close()
                 return
-            var pointer_scale = Float32(1.0)
-            if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
-                pointer_scale = Float32(state.tweaks.canvas_w) / Float32(win_opt.value()[unsafe_offset=0].width)
-            var panel_used = state.tweaks.handle_input(input_state, pointer_scale)
-            if not panel_used and not state.overlays.handle_input(input_state):
+            var overlay_used = pump_dev_overlays_input(resources)
+            if not overlay_used:
                 if imap.is_down("orbit_left"):
                     state.yaw -= Float32(1.4) * dt
                 if imap.is_down("orbit_right"):
@@ -311,27 +312,31 @@ def _sys_spark_update(
     var step_dt = dt
     var bob = Float32(0.18)
     var spin = Float32(0.85)
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if state.headless_shots:
         state.sim_time = Float32(1.35)
         step_dt = Float32(0.75)
-    else:
-        if state.tweaks.fired("camera.reset_view"):
+    elif tw_opt:
+        ref tw = tw_opt.value()[unsafe_offset=0]
+        if tw.fired("camera.reset_view"):
             state.yaw = Float32(0.68)
             state.pitch = Float32(0.36)
-        if state.tweaks.fired("sparks.burst"):
+        if tw.fired("sparks.burst"):
             state.burst_left = Float32(1.2)
-        if state.tweaks.on("camera.auto_orbit"):
-            state.yaw += state.tweaks.get("camera.orbit_speed") * dt
-        state.dist = state.tweaks.get("camera.distance")
-        bob = state.tweaks.get("crystal.bob")
-        spin = state.tweaks.get("crystal.spin")
-        var speed = state.tweaks.get("sparks.speed")
+        if tw.on("camera.auto_orbit"):
+            state.yaw += tw.get("camera.orbit_speed") * dt
+        state.dist = tw.get("camera.distance")
+        bob = tw.get("crystal.bob")
+        spin = tw.get("crystal.spin")
+        var speed = tw.get("sparks.speed")
         if state.burst_left > 0:
             state.burst_left -= dt
             speed *= Float32(4.0)
-        if state.tweaks.on("sparks.paused"):
+        if tw.on("sparks.paused"):
             speed = Float32(0.0)
         step_dt = dt * speed
+        state.sim_time += step_dt
+    else:
         state.sim_time += step_dt
 
     var t0 = get_time()
@@ -385,20 +390,37 @@ def _sys_spark_update(
 
     var rw_opt = resources.get_ptr_mut[RenderWorld]()
     if rw_opt:
-        if state.headless_shots:
+        if state.headless_shots or not tw_opt:
             rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(0.48, 0.76, 0.44).normalized()
         else:
-            var heading = state.tweaks.get("lighting.sun_heading") * Float32(pi / 180.0)
-            var height = state.tweaks.get("lighting.sun_height") * Float32(pi / 180.0)
+            ref tw = tw_opt.value()[unsafe_offset=0]
+            var heading = tw.get("lighting.sun_heading") * Float32(pi / 180.0)
+            var height = tw.get("lighting.sun_height") * Float32(pi / 180.0)
             rw_opt.value()[unsafe_offset=0].sun_dir = Vec3(
                 cos(heading) * cos(height), sin(height), sin(heading) * cos(height)
             ).normalized()
 
-    state.overlays.tick_us = (
-        state.sample_tick_us if state.sample_tick_us >= 0
-        else max(1, Int((get_time() - t0) * 1_000_000.0))
-    )
-    state.overlays.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        ov.tick_us = (
+            state.sample_tick_us if state.sample_tick_us >= 0
+            else max(1, Int((get_time() - t0) * 1_000_000.0))
+        )
+        ov.fps = max(1, Int(Float32(1.0) / max(Float32(0.001), dt)))
+
+
+def _sys_spark_emit_dev_overlays(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var st_opt = resources.get_ptr[SparkAppState]()
+    if st_opt and not st_opt.value()[unsafe_offset=0].headless_shots:
+        _ = emit_dev_overlays_ui_primitives(resources)
 
 
 def _sys_spark_present_or_shot(
@@ -438,13 +460,15 @@ def _sys_spark_present_or_shot(
             2,
         )
 
-    state.overlays.render_us = (
-        state.sample_render_us if state.sample_render_us >= 0
-        else max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
-    )
-    state.overlays.render(renderer.cpu_canvas)
-    if not state.headless_shots:
-        state.tweaks.render(renderer.cpu_canvas)
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        ov.render_us = (
+            state.sample_render_us if state.sample_render_us >= 0
+            else max(1, Int((get_time() - t_ren) * 1_000_000.0) + 120)
+        )
+        if state.headless_shots:
+            ov.render(renderer.cpu_canvas)
 
     if state.headless_shots:
         if not state.shot_written:
@@ -701,9 +725,11 @@ def main() raises:
     app.insert_resource[SparkAppState](
         SparkAppState(is_headless_run, target_png, sample_tick_us, sample_render_us)
     )
+    _setup_spark_overlays(app, is_headless_run)
 
     _ = app.add_system(STAGE_PRE_UPDATE, "spark.pre_resize", _sys_spark_pre_resize, exclusive=True)
     _ = app.add_system(STAGE_UPDATE, "spark.update", _sys_spark_update, exclusive=True)
+    _ = app.add_system(STAGE_POST_UPDATE, "spark.dev_overlays_emit", _sys_spark_emit_dev_overlays, exclusive=True)
     _ = app.add_system(STAGE_LAST, "spark.present_or_shot", _sys_spark_present_or_shot, exclusive=True)
 
     _setup_spark_input(app)

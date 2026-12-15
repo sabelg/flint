@@ -61,7 +61,10 @@ jobs:
             build/flint-v6-build-dx-ci-test
             build/flint-v6-build-dx-ci-test.opt
             build/flint-v6-build-dx-ci-test.deps.sha256
+            build/*.deps.sha256
+            build/*.opt
             build/graphics-qualification/flint-flip-check
+            build/graphics-qualification/flint-flip-check.sha256
           key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
           restore-keys: |
             flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-
@@ -493,6 +496,7 @@ jobs:
               var ca_devs = enumerate_coreaudio_output_devices()
               var ca_sink = MacOsAudioUnitSink()
               var ca_opened = ca_sink.open(sample_rate=48000, quantum_frames=256)
+              var ca_buf_configured = ca_sink.buffer_frame_size_configured
               var cw = CocoaWindow()
               var cw_init = cw.initialize(320, 240, "Flint macOS Smoke")
               var vk = VulkanGpu()
@@ -512,6 +516,7 @@ jobs:
                   "sc_ok=", sc_ok,
                   "ca_devs=", len(ca_devs),
                   "ca_opened=", ca_opened,
+                  "ca_buf_cfg=", ca_buf_configured,
                   SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate,
               )
               var vk_err = vk.error
@@ -524,11 +529,27 @@ jobs:
               _ = ss^
               if not vk_ok:
                   raise Error("[macOS Live Smoke] ERROR: MoltenVK Vulkan device unavailable: " + vk_err)
-              if cw_init and not sc_ok:
+              if not cw_init:
+                  raise Error("[macOS Live Smoke] ERROR: CocoaWindow.initialize failed (cw_init=False)")
+              if not sc_ok:
                   raise Error("[macOS Live Smoke] ERROR: MoltenVK attach_macos_surface swapchain creation failed (sc_ok=False)")
+              if len(ca_devs) > 0 and ca_devs[0].device_id != 0:
+                  if not ca_opened or not ca_buf_configured:
+                      raise Error("[macOS Live Smoke] ERROR: CoreAudio MacOsAudioUnitSink open or buffer_frame_size_configured failed")
           EOF
           pixi run mojo build build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
           ./build/macos_platform_compile_smoke
+          # Out-of-root studio-game scaffold -> build -> publish macos (.app/.dmg) -> --headless-smoke from /tmp
+          rm -rf /tmp/flint-macos-studio-game /tmp/flint-macos-studio-pub
+          python3 tools/flint_cli.py new /tmp/flint-macos-studio-game --template studio-game --json
+          mkdir -p /tmp/flint-macos-studio-game/build/macos
+          pixi run mojo build /tmp/flint-macos-studio-game/src/main.mojo \
+            -I src -I /tmp/flint-macos-studio-game/src -I /tmp/flint-macos-studio-game/.flint/packages \
+            -O1 --fp-mode contract=off --Werror -o /tmp/flint-macos-studio-game/build/macos/flint-macos-studio-game
+          python3 tools/flint_cli.py publish macos --project /tmp/flint-macos-studio-game --out /tmp/flint-macos-studio-pub --json
+          APP_BIN="$(find /tmp/flint-macos-studio-pub -path '*.app/Contents/MacOS/*' -type f | head -n 1)"
+          test -x "$APP_BIN"
+          (cd /tmp && FLINT_HEADLESS=1 "$APP_BIN" --headless-smoke)
 
       - name: Upload macOS smoke artifacts
         if: always()
@@ -699,6 +720,37 @@ jobs:
           "@ | Set-Content -Path build/win_platform_compile_smoke.mojo -Encoding UTF8
           & $mojoCmd build build/win_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/win_platform_compile_smoke.exe
           & ./build/win_platform_compile_smoke.exe
+          # Out-of-root studio-game scaffold -> build -> publish windows (.zip + SHA256SUMS.txt) -> --headless-smoke from RUNNER_TEMP
+          $sgDir = Join-Path $env:RUNNER_TEMP "flint-win-studio-game"
+          $sgPub = Join-Path $env:RUNNER_TEMP "flint-win-studio-pub"
+          if (Test-Path $sgDir) { Remove-Item -Recurse -Force $sgDir }
+          if (Test-Path $sgPub) { Remove-Item -Recurse -Force $sgPub }
+          python tools/flint_cli.py new $sgDir --template studio-game --json
+          New-Item -ItemType Directory -Force -Path (Join-Path $sgDir "build") | Out-Null
+          & $mojoCmd build (Join-Path $sgDir "src/main.mojo") `
+            -I src -I (Join-Path $sgDir "src") -I (Join-Path $sgDir ".flint/packages") `
+            -O1 --fp-mode contract=off --Werror -o (Join-Path $sgDir "build/flint-win-studio-game.exe")
+          python tools/flint_cli.py publish windows --project $sgDir --out $sgPub --json
+          if (-not (Test-Path (Join-Path $sgPub "SHA256SUMS.txt"))) {
+            Write-Error "[Windows Smoke] ERROR: published SHA256SUMS.txt missing."
+            exit 1
+          }
+          $pubExe = Get-ChildItem -Path (Join-Path $sgPub "bin") -Filter "*.exe" | Select-Object -First 1
+          if (-not $pubExe) {
+            Write-Error "[Windows Smoke] ERROR: published studio-game .exe missing."
+            exit 1
+          }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            $env:FLINT_HEADLESS = "1"
+            & $pubExe.FullName --headless-smoke
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "[Windows Smoke] ERROR: out-of-root published studio-game --headless-smoke failed (exit $LASTEXITCODE)."
+              exit 1
+            }
+          } finally {
+            Pop-Location
+          }
 
       - name: Upload Windows smoke artifacts
         if: always()
