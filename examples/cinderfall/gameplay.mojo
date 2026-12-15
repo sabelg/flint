@@ -11,7 +11,7 @@ from flint.audio.foley import FOLEY_MAT_STEEL, FOLEY_MAT_STONE, ModalFoleyBank
 from flint.audio.server import AudioServer
 from flint.core.math import Quat, Vec3
 from flint.devtools.tweaks import TweakPanel
-from flint.ecs.world import Entity, comp_hash64
+from flint.ecs.world import Entity, World, comp_hash64
 from flint.gameplay.combat import (
     CombatStateComponent,
     HitboxComponent,
@@ -29,11 +29,11 @@ from flint.gameplay.dialogue_quest import (
     QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
-    GameplaySaveSnapshot,
     InventoryComponent,
     ItemCatalog,
     ItemDef,
     SaveSlotManager,
+    register_gameplay_codecs,
 )
 from flint.gameplay.plugin import (
     GameplayCatalogResource,
@@ -51,6 +51,7 @@ from flint.physics.destruction import (
 from flint.physics.world import PhysicsWorld
 from flint.render.plugin import MeshRendererComponent
 from flint.render.render_world import ScalableRenderer
+from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.traversal.parkour import PARKOUR_NONE, ParkourProbeResult, ParkourSolver
 from world import CinderfallWorldState, build_cinderfall_lookdev
@@ -480,10 +481,9 @@ def run_cinderfall_vertical_slice_choreography(mut app: EngineApp):
     if bus_opt:
         gp.combat_hits_landed = bus_opt.value()[unsafe_offset=0].total_hits_resolved
 
-    # 8. Advance quest completion & verify binary SaveSlotManager round-trip (re-fetch after ECS step!)
+    # 8. Advance quest completion & verify canonical WorldSaveSnapshot round-trip (re-fetch after ECS step!)
     var ql_opt2 = app.world.get_ptr_mut[QuestLogComponent](ws.player_entity)
     var inv_opt2 = app.world.get_ptr_mut[InventoryComponent](ws.player_entity)
-    var p_cs2 = app.world.get_ptr[CombatStateComponent](ws.player_entity)
     if ql_opt2 and inv_opt2:
         ref ql = ql_opt2.value()[unsafe_offset=0]
         ref inv = inv_opt2.value()[unsafe_offset=0]
@@ -498,21 +498,31 @@ def run_cinderfall_vertical_slice_choreography(mut app: EngineApp):
                 _ = inv.add_item(cat.items, pd.item_id, pd.delta_qty)
         ql.pending_item_deltas.clear()
 
-        # Round-trip save slot snapshot
-        var snap = GameplaySaveSnapshot("cinderfall_autosave", gp.sim_ticks)
-        snap.player_pos = Vec3(0.0, ws.ground_y + Float32(0.90), 2.5)
-        if p_cs2:
-            snap.combat = p_cs2.value()[unsafe_offset=0].copy()
-        snap.quest_log = ql.copy()
-        snap.inventory = inv.copy()
-        var saved = cat.saves.save_slot("cinderfall_slot0", snap)
+        # Round-trip canonical ECS WorldSaveSnapshot (`FSAV` v4)
+        var save_reg = ComponentRegistry()
+        save_reg.register[LocalTransform]()
+        register_gameplay_codecs(save_reg)
+        var saved = cat.saves.save_world_slot(
+            "cinderfall_slot0", app.world, save_reg, "cinderfall_autosave", gp.sim_ticks
+        )
         if saved:
             try:
-                var loaded = cat.saves.load_slot("cinderfall_slot0")
+                var restored_world = World()
+                var loaded = cat.saves.load_world_slot("cinderfall_slot0", restored_world, save_reg)
+                var has_quest_ok = False
+                var has_relic_ok = False
+                for rei in range(len(loaded[1])):
+                    var re = loaded[1][rei]
+                    var rql = restored_world.get_ptr[QuestLogComponent](re)
+                    if rql and rql.value()[unsafe_offset=0].get_quest_state("breach_cinderfall") == QUEST_COMPLETED:
+                        has_quest_ok = True
+                    var rinv = restored_world.get_ptr[InventoryComponent](re)
+                    if rinv and rinv.value()[unsafe_offset=0].count_item(ITEM_BASTION_RELIC) >= 1:
+                        has_relic_ok = True
                 gp.save_roundtrip_ok = (
-                    loaded.label == "cinderfall_autosave"
-                    and loaded.quest_log.get_quest_state("breach_cinderfall") == QUEST_COMPLETED
-                    and loaded.inventory.count_item(ITEM_BASTION_RELIC) >= 1
+                    loaded[0].label == "cinderfall_autosave"
+                    and has_quest_ok
+                    and has_relic_ok
                 )
             except:
                 gp.save_roundtrip_ok = False

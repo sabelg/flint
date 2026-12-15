@@ -49,6 +49,9 @@ from flint.procedural.foliage import (
 )
 from flint.procedural.forest_succession import PLANT_LOD_DISSOLVE
 from flint.procedural.shapes import box
+from flint.procedural.terrain_graph import PagedTerrainTile
+from flint.sketch.guest import Stage3D as GuestStage
+from flint.sketch.host import SketchHostBridgeResource, SketchHostContext
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
     _build_parcel_windowbox_quads,
@@ -777,6 +780,93 @@ def test_v14f_terrain_eviction_morph_and_clipped_windowboxes() raises:
                     assert_false(inside_u and inside_y, "windowbox quad must be clipped out of +Z portal openings")
 
 
+def test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge() raises:
+    # 1. #077 PagedTerrainTile.build_lod_mesh odd-odd morph interpolation matches (i01, i10) diagonal
+    var tile = PagedTerrainTile(0, 0, core_size=8, halo=1, cell_size=Float32(2.0))
+    for bz in range(tile.stride):
+        for bx in range(tile.stride):
+            var cx = bx - tile.halo
+            var cz = bz - tile.halo
+            # Saddle heightfield: h(0,0)=0, h(2,0)=0, h(0,2)=0, h(2,2)=12 -> (h00+h11)/2 = 6 vs (h01+h10)/2 = 0
+            # At (cx=1, cz=1): h00=h(0,0)=0, h10=h(2,0)=4, h01=h(0,2)=4, h11=h(2,2)=20
+            # Using h(x,z) = (x+z) + 2*x*z makes (h00+h11)/2 = (0+12)/2=6 while (h01+h10)/2 = (2+2)/2=2!
+            var fx = Float32(cx)
+            var fz = Float32(cz)
+            tile.heights[tile.buf_idx(bx, bz)] = fx + fz + Float32(2.0) * fx * fz
+    var mesh_morphed = tile.build_lod_mesh(lod_level=0, morph_factor=Float32(1.0))
+    # Core vertex (cx=1, cz=1) is at index 1 * (8 + 1) + 1 = 10
+    var y_11 = mesh_morphed.positions[10 * 3 + 1]
+    var h01 = tile.heights[tile.core_idx(0, 2)]  # 0 + 2 + 0 = 2.0
+    var h10 = tile.heights[tile.core_idx(2, 0)]  # 2 + 0 + 0 = 2.0
+    var expected_diag = (h01 + h10) * Float32(0.5)
+    assert_true(
+        abs(y_11 - expected_diag) < Float32(1.0e-4),
+        "odd-odd CDLOD morph must interpolate across the (i01, i10) triangulation diagonal",
+    )
+
+    # 2. #079 Zero ecology material leaks across repeated >2.5m camera moves + per-instance dissolve_factor via instance_param
+    var stage = Stage3D(width=96, height=64, headless=True, tier=0)
+    var scatter = BiomeScatterResult()
+    scatter.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 45.0),
+            Quat.identity(),
+            Vec3(1.0, 1.0, 1.0),
+            0, 0, -1,
+            Vec3(1.0, 1.0, 1.0),
+            Vec3(0.0, 1.0, 0.0),
+            Float32(55.0), Float32(2.5), Float32(1.0), 0,
+        )
+    )
+    scatter.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 150.0),
+            Quat.identity(),
+            Vec3(1.0, 1.0, 1.0),
+            0, 0, -1,
+            Vec3(1.0, 1.0, 1.0),
+            Vec3(0.0, 1.0, 0.0),
+            Float32(55.0), Float32(2.5), Float32(1.0), 0,
+        )
+    )
+    var eco = _EcologyStreamEntry(101, "temperate", scatter^, EcologyBatchRenderer(), Float32(40.0), Float32(80.0), 77)
+    ref ren = stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+    _update_ecology_stream(eco, Vec3(0.0, 2.0, 0.0), stage.app.world, ren)
+    var mat_count_after_warmup = len(ren.materials)
+    var saw_dissolve_param = False
+    for ei in range(len(eco.active_entities)):
+        var mrc_opt = stage.app.world.get_ptr[MeshRendererComponent](eco.active_entities[ei])
+        if mrc_opt and mrc_opt.value()[unsafe_offset=0].instance_param > Float32(0.01):
+            saw_dissolve_param = True
+    assert_true(saw_dissolve_param, "dissolve_factor must be passed per-instance via MeshRendererComponent.instance_param")
+    # Move camera by >2.5m six times across the dissolve band -> material count MUST NOT grow!
+    for step in range(1, 7):
+        _update_ecology_stream(eco, Vec3(0.0, 2.0, Float32(step * 4)), stage.app.world, ren)
+    assert_equal(
+        len(ren.materials),
+        mat_count_after_warmup,
+        "repeated >2.5m camera moves must not leak or register new ecology materials",
+    )
+    stage.app.shutdown()
+
+    # 3. #104 Slim guest.mojo `add_world_recipe` routes cleanly through SketchHostBridgeV6Ext
+    var host = SketchHostContext(width=96, height=64, headless=True, tier=0)
+    host._sync_bridge_addr()
+    var bridge = host.stage.app.resources.get_ptr[SketchHostBridgeResource]().value()
+    var guest = GuestStage._borrowed(Int(bridge), 0, 0)
+    var wg = WorldRecipeGraph()
+    var t_id = wg.add_paged_terrain_node("guest_bridge_terrain", 17)
+    _ = wg.set_param(t_id, "tiles_x", Float32(2.0))
+    _ = wg.set_param(t_id, "tiles_z", Float32(2.0))
+    _ = wg.set_param(t_id, "tile_core", Float32(8.0))
+    var gm = StageMaterial.pbr(Vec3(0.45, 0.5, 0.4))
+    var spawned = guest.add_world_recipe(wg, gm, gm, gm, gm, gm, gm)
+    assert_true(len(spawned.paged_terrain_atlas.tiles) >= 1, "GuestStage.add_world_recipe via V6Ext bridge must spawn paged terrain")
+    ref hst = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_equal(len(hst.paged_terrains), 1)
+    host.shutdown()
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
@@ -785,4 +875,5 @@ def main() raises:
     test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors()
     test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206()
     test_v14f_terrain_eviction_morph_and_clipped_windowboxes()
-    print("[PASS] test_flint_v5_city_world (7/7 tests)")
+    test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge()
+    print("[PASS] test_flint_v5_city_world (8/8 tests)")

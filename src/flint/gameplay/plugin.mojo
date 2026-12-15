@@ -272,9 +272,12 @@ def _sys_gameplay_fixed(
     def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) capturing:
         ref hb = hb_ptr[unsafe_offset=0]
         var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](ae)
-        if a_cs_opt and a_cs_opt.value()[unsafe_offset=0].is_attacking:
-            var atick = a_cs_opt.value()[unsafe_offset=0].attack_tick
-            hb.active = hb.is_window_active(atick)
+        if a_cs_opt:
+            if a_cs_opt.value()[unsafe_offset=0].is_attacking:
+                var atick = a_cs_opt.value()[unsafe_offset=0].attack_tick
+                hb.active = hb.is_window_active(atick)
+            else:
+                hb.active = False
         if not hb.active:
             return
         var hb_copy = hb.copy()
@@ -325,6 +328,10 @@ def _sys_gameplay_fixed(
                 )
                 if res[0]:
                     var ev = res[1]
+                    if not d_cs_ptr[unsafe_offset=0].is_attacking:
+                        var d_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](de)
+                        if d_hb_opt:
+                            d_hb_opt.value()[unsafe_offset=0].active = False
                     # Apply knockback velocity to defender's CharacterController or RigidBody
                     var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](de)
                     if kcc_opt:

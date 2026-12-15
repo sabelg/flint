@@ -969,6 +969,7 @@ struct ReplicationGraphResource(Resource, Movable):
     var spectator_observer_pos: Vec3
     var spectator_aoi_radius: Float32
     var spectator_frames_published: Int
+    var enforce_spectator_room_token: Bool
 
     def __init__(
         out self,
@@ -988,6 +989,12 @@ struct ReplicationGraphResource(Resource, Movable):
         self.spectator_observer_pos = Vec3()
         self.spectator_aoi_radius = low_freq_radius
         self.spectator_frames_published = 0
+        self.enforce_spectator_room_token = False
+
+    def set_spectator_room_token(mut self, token: UInt64):
+        """Enforces `room_token` authentication for spectator joins & DVR commands (`#093`)."""
+        self.spectator_fanout.set_required_room_token(token)
+        self.enforce_spectator_room_token = token != UInt64(0)
 
     def set_client_observer(
         mut self,
@@ -2484,6 +2491,16 @@ def _sys_net_poll(
         _ = tr.directory_relays[ri].poll(cfg.now_ms)
     for ri in range(len(tr.virtual_relays)):
         _ = tr.virtual_relays[ri].poll(cfg.now_ms)
+    if rg_opt:
+        ref rg_tok = rg_opt.value()[unsafe_offset=0]
+        if (
+            rg_tok.enforce_spectator_room_token
+            and rg_tok.spectator_fanout.required_room_token == UInt64(0)
+            and len(tr.room_sessions) > 0
+        ):
+            rg_tok.spectator_fanout.set_required_room_token(
+                tr.room_sessions[0].room_code.session_token()
+            )
     for bi in range(len(tr.ws_bridges)):
         if rg_opt:
             _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_bridges[bi])

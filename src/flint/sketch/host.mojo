@@ -46,6 +46,7 @@ from flint.physics.plugin import (
     TearableClothComponent,
     TearableRopeComponent,
 )
+from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
 from flint.render.shader_dsl import ShaderParamBlock
 from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.render.stage_material import StageMaterial
@@ -2025,6 +2026,36 @@ def _c_v6_submit_impostor_visbuffer(
     )
 
 
+def _c_v6_add_world_recipe(
+    host_ctx: Int,
+    recipe_addr: Int,
+    out_addr: Int,
+    terrain_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    road_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    river_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    bridge_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    settlement_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    sdf_mat_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    sdf_pos: Vec3,
+) abi("C") -> Int32:
+    if host_ctx == 0 or recipe_addr == 0 or out_addr == 0:
+        return Int32(0)
+    ref recipe = Pointer[WorldRecipeGraph, MutAnyOrigin](unsafe_from_address=recipe_addr)[unsafe_offset=0]
+    ref out = Pointer[WorldRecipeOutput, MutAnyOrigin](unsafe_from_address=out_addr)[unsafe_offset=0]
+    var res = _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_world_recipe(
+        recipe,
+        _mat_from_desc(terrain_mat_ptr),
+        _mat_from_desc(road_mat_ptr),
+        _mat_from_desc(river_mat_ptr),
+        _mat_from_desc(bridge_mat_ptr),
+        _mat_from_desc(settlement_mat_ptr),
+        _mat_from_desc(sdf_mat_ptr),
+        sdf_pos=sdf_pos,
+    )
+    out = res^
+    return Int32(1)
+
+
 def _build_v6_ext() -> SketchHostBridgeV6Ext:
     return SketchHostBridgeV6Ext(
         set_hdri=_c_v6_set_hdri,
@@ -2058,6 +2089,7 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         add_tearable_rope=_c_v6_add_tearable_rope,
         update_tearable_rope=_c_v6_update_tearable_rope,
         submit_impostor_visbuffer=_c_v6_submit_impostor_visbuffer,
+        add_world_recipe=_c_v6_add_world_recipe,
     )
 # END GENERATED SKETCH BRIDGE V6
 

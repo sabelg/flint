@@ -3,9 +3,11 @@ from std.ffi import external_call
 from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Mat4, Vec3
-from flint.assets.glb_writer import encode_native_glb
+from flint.assets.draco import decode_draco_mesh, encode_draco_mesh
+from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb, encode_native_glb_draco
 from flint.assets.image import decode_png
-from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture
+from flint.assets.model import NativeCamera, NativeLight, NativeMesh, NativeModel, NativeNode, NativeTexture
 from flint.assets.retopo_bake import RetopoConfig, retopo_mesh
 from flint.assets.server import AssetServer, CookedTextureAsset
 from flint.assets.uv_unwrap import uv_report
@@ -15,7 +17,7 @@ from flint.physics.plugin import (
     TearableRopeComponent,
 )
 from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
-from flint.platform.os import env_flag, make_dirs, read_bytes, remove_file, write_bytes
+from flint.platform.os import close_fd, env_flag, make_dirs, read_bytes, remove_file, write_bytes
 from flint.procedural.pbr_catalog import (
     bake_periodic_pbr_maps,
     bake_periodic_pbr_maps_parallel,
@@ -558,6 +560,173 @@ def test_v15f_assets_retopo_uv_glb_server_pbr() raises:
     assert_true(abs(p_ser.mean_roughness_after_aa - p_par.mean_roughness_after_aa) < Float32(1.0e-5))
 
 
+def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
+    # 1. #065 Pure-Mojo `encode_draco_mesh` -> `decode_draco_mesh` round-trip + KHR_draco_mesh_compression GLB
+    var sph = sphere(Float32(1.25), 12, True)
+    var vc = sph.vertex_count()
+    assert_true(vc >= 30 and len(sph.indices) >= 60)
+    sph.colors = List[UInt8](capacity=vc * 4)
+    for vi in range(vc):
+        sph.colors.append(UInt8((vi * 17) & 255))
+        sph.colors.append(UInt8((vi * 31 + 40) & 255))
+        sph.colors.append(UInt8((vi * 53 + 80) & 255))
+        sph.colors.append(UInt8(255))
+
+    var drc = encode_draco_mesh(sph, pos_bits=14, norm_bits=10, uv_bits=12)
+    assert_true(len(drc) > 20, "Draco bitstream must be non-empty")
+    assert_equal(Int(drc[0]), 0x44)  # 'D'
+    assert_equal(Int(drc[1]), 0x52)  # 'R'
+    assert_equal(Int(drc[2]), 0x41)  # 'A'
+    assert_equal(Int(drc[3]), 0x43)  # 'C'
+    assert_equal(Int(drc[4]), 0x4F)  # 'O'
+    var raw_sz = vc * (12 + 12 + 8 + 4) + len(sph.indices) * 4
+    assert_true(len(drc) < raw_sz, "Draco bitstream must compress smaller than raw vertex+index buffer")
+
+    var dec_res = decode_draco_mesh(drc)
+    assert_true(dec_res[0], "decode_draco_mesh must decode Pure-Mojo Draco bitstream")
+    ref dm = dec_res[1]
+    assert_equal(dm.vertex_count(), vc)
+    assert_equal(len(dm.indices), len(sph.indices))
+    for ii in range(len(sph.indices)):
+        assert_equal(dm.indices[ii], sph.indices[ii])
+    var max_pos_err = Float32(0.0)
+    for vi in range(vc * 3):
+        var err = abs(dm.positions[vi] - sph.positions[vi])
+        if err > max_pos_err:
+            max_pos_err = err
+    assert_true(max_pos_err < Float32(0.002), "Draco 14-bit position quantization error must stay < 2 mm")
+    assert_equal(len(dm.normals), vc * 3)
+    assert_equal(len(dm.texcoords), vc * 2)
+    assert_equal(len(dm.colors), vc * 4)
+    for ci in range(vc * 4):
+        assert_equal(dm.colors[ci], sph.colors[ci])
+
+    # GLB KHR_draco_mesh_compression round-trip via `encode_native_glb_draco` -> `parse_native_glb`
+    var draco_mdl = NativeModel()
+    draco_mdl.meshes.append(sph.copy())
+    var drc_glb = encode_native_glb_draco(draco_mdl)
+    assert_true(len(drc_glb) > 64)
+    var djlen = (
+        Int(drc_glb[12])
+        | (Int(drc_glb[13]) << 8)
+        | (Int(drc_glb[14]) << 16)
+        | (Int(drc_glb[15]) << 24)
+    )
+    var djbytes = List[UInt8](capacity=djlen)
+    for bi in range(djlen):
+        djbytes.append(drc_glb[20 + bi])
+    var djson = String(unsafe_from_utf8=djbytes)
+    assert_true(djson.find("KHR_draco_mesh_compression") >= 0)
+    var rt_draco = parse_native_glb(drc_glb)
+    assert_equal(len(rt_draco.meshes), 1)
+    assert_equal(rt_draco.meshes[0].vertex_count(), vc)
+    assert_equal(len(rt_draco.meshes[0].indices), len(sph.indices))
+
+    # 2. #064 NativeModel.{cameras,lights,material_variants} + NativeMesh.morph_tangents GLB round-trip
+    var full_mdl = NativeModel()
+    var bm = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var bvc = bm.vertex_count()
+    bm.morph_count = 1
+    bm.morph_names.append("Twist")
+    bm.morph_positions = List[Float32](length=bvc * 3, fill=Float32(0.05))
+    bm.morph_normals = List[Float32](length=bvc * 3, fill=Float32(0.0))
+    bm.morph_tangents = List[Float32](capacity=bvc * 3)
+    for _ in range(bvc):
+        bm.morph_tangents.append(Float32(0.125))
+        bm.morph_tangents.append(Float32(-0.25))
+        bm.morph_tangents.append(Float32(0.0625))
+    full_mdl.meshes.append(bm^)
+    var n_root = NativeNode()
+    n_root.name = "HeroMesh"
+    n_root.mesh = 0
+    var n_cam = NativeNode()
+    n_cam.name = "MainCam"
+    var n_light = NativeNode()
+    n_light.name = "KeyLight"
+    full_mdl.nodes.append(n_root^)
+    full_mdl.nodes.append(n_cam^)
+    full_mdl.nodes.append(n_light^)
+    full_mdl.cameras.append(
+        NativeCamera(
+            name="MainCam",
+            node_index=1,
+            is_perspective=True,
+            yfov=Float32(0.85),
+            aspect_ratio=Float32(1.777),
+            znear=Float32(0.05),
+            zfar=Float32(500.0),
+        )
+    )
+    full_mdl.lights.append(
+        NativeLight(
+            name="KeyLight",
+            node_index=2,
+            kind="spot",
+            color=Vec3(1.0, 0.9, 0.7),
+            intensity=Float32(12.5),
+            range=Float32(30.0),
+            inner_cone_angle=Float32(0.2),
+            outer_cone_angle=Float32(0.6),
+        )
+    )
+    full_mdl.material_variants.append("Daylight")
+    full_mdl.material_variants.append("Twilight")
+
+    var full_glb = encode_native_glb(full_mdl)
+    assert_true(len(full_glb) > 128)
+    var rt_full = parse_native_glb(full_glb)
+    assert_equal(len(rt_full.cameras), 1)
+    assert_equal(rt_full.cameras[0].name, "MainCam")
+    assert_equal(rt_full.cameras[0].node_index, 1)
+    assert_true(abs(rt_full.cameras[0].yfov - Float32(0.85)) < Float32(0.001))
+    assert_equal(len(rt_full.lights), 1)
+    assert_equal(rt_full.lights[0].name, "KeyLight")
+    assert_equal(rt_full.lights[0].kind, "spot")
+    assert_equal(rt_full.lights[0].node_index, 2)
+    assert_true(abs(rt_full.lights[0].intensity - Float32(12.5)) < Float32(0.01))
+    assert_equal(len(rt_full.material_variants), 2)
+    assert_equal(rt_full.material_variants[0], "Daylight")
+    assert_equal(rt_full.material_variants[1], "Twilight")
+    assert_equal(len(rt_full.meshes), 1)
+    assert_equal(rt_full.meshes[0].morph_count, 1)
+    assert_equal(len(rt_full.meshes[0].morph_tangents), bvc * 3)
+    assert_true(abs(rt_full.meshes[0].morph_tangents[0] - Float32(0.125)) < Float32(1.0e-4))
+    assert_true(abs(rt_full.meshes[0].morph_tangents[1] - Float32(-0.25)) < Float32(1.0e-4))
+
+    # 3. #068 AssetServer Pure-Mojo recursive `file_stamp` polling fallback when `watcher.fd < 0`
+    var poll_root = "/tmp/flint_v16f_poll_" + String(external_call["getpid", Int32]())
+    _ = make_dirs(poll_root + "/props")
+    var prop_path = poll_root + "/props/crate.glb"
+    assert_true(write_bytes(prop_path, full_glb))
+
+    var psrv = AssetServer(enable_watcher=True)
+    if psrv.watcher.fd >= 0:
+        close_fd(Int(psrv.watcher.fd))
+        psrv.watcher.fd = -1
+    psrv.watcher.enabled = True
+    _ = psrv.watch_loose_directory(poll_root)
+    var h_prop = psrv.load_mesh("props/crate.glb")
+    assert_true(psrv.meshes.is_loaded(h_prop))
+
+    # Mutate file size + content on disk so mtime/size stamp changes unambiguously
+    var full_mdl2 = NativeModel()
+    var b2 = sphere(Float32(0.9), 8, True)
+    b2.material_name = "UpdatedCrateMat"
+    full_mdl2.meshes.append(b2^)
+    var full_glb2 = encode_native_glb(full_mdl2)
+    assert_true(len(full_glb2) != len(full_glb))
+    assert_true(write_bytes(prop_path, full_glb2))
+
+    var reloaded_n = psrv.tick()
+    assert_true(psrv.poll_fallback_scans >= 1, "AssetServer polling fallback must run when watcher.fd < 0")
+    assert_true(reloaded_n >= 1 and psrv.hot_reloads_applied >= 1, "Polling fallback must hot-reload modified loose .glb")
+    var reloaded_ptr = psrv.meshes.get_ptr(h_prop)
+    assert_true(Bool(reloaded_ptr))
+    assert_true(len(reloaded_ptr.value()[unsafe_offset=0].materials) >= 1, "reloaded mesh must retain FLMAT materials")
+    _ = remove_file(prop_path)
+    _ = remove_file(prop_path + ".flmeta")
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -590,4 +759,5 @@ def main() raises:
     test_asset_reload()
     test_v13f_tearable_cloth_rope_cutover_and_trust_policy()
     test_v15f_assets_retopo_uv_glb_server_pbr()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR & shared material edits")
+    test_v16f_draco_encode_glb_extras_and_watcher_poll()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll & shared material edits")

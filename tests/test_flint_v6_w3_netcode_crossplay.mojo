@@ -66,6 +66,7 @@ from flint.camera.vcam import (
     VirtualCamera,
     eval_camera_blend_curve,
 )
+from flint.assets.flrp_ghost import decode_flrp_ghost
 from flint.core.math import Quat, Vec2, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
@@ -86,7 +87,6 @@ from flint.gameplay.dialogue_quest import (
 from flint.gameplay.inventory_save import (
     InventoryComponent,
     ItemDef,
-    SavedWorldEntity,
     WorldSaveSnapshot,
     register_gameplay_codecs,
 )
@@ -95,6 +95,7 @@ from flint.gameplay.plugin import (
     GameplayEventBus,
     GameplayPlugin,
     available_dialogue_choices_with_inventory,
+    register_gameplay_components,
     select_dialogue_choice_with_inventory,
 )
 from flint.input.input_map import (
@@ -3716,6 +3717,131 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
     c_app.shutdown()
 
 
+def test_v16_f_flat_rollback_32bit_dvr_token_and_hitbox_cancel() raises:
+    # 1. #092 Zero-copy flat `RollbackWorld` hooks bypass `BlobWriter` in `RollbackSession`
+    #    + zero-copy `EcsRollbackArena.custom_bin_span_reader` (`SnapshotReader`)
+    var rb_sim = VirtualNetSim(seed=4242, one_way_latency_ms=30.0, jitter_ms=0.0, loss_rate=0.0)
+    var ep0_tr = rb_sim.create_ipv4_peer(0)
+    var ep1_tr = rb_sim.create_ipv4_peer(1)
+    var rb_eps = List[NetEndpoint]()
+    rb_eps.append(ep0_tr.local_endpoint())
+    rb_eps.append(ep1_tr.local_endpoint())
+    var rb_sec = List[UInt8](length=32, fill=UInt8(0x5A))
+    var s0 = RollbackSession[PhysicsRollbackInput](0, rb_eps, input_delay_ticks=1, session_secret=rb_sec)
+    var s1 = RollbackSession[PhysicsRollbackInput](1, rb_eps, input_delay_ticks=1, session_secret=rb_sec)
+    var w0 = PhysicsRollbackAdapter.create_arena(2)
+    var w1 = PhysicsRollbackAdapter.create_arena(2)
+    s0.bind_world(w0)
+    s1.bind_world(w1)
+    assert_true(s0.flat_snapshots_saved >= 1)
+    for f in range(10):
+        var in0 = PhysicsRollbackInput(Float32(3.0 if f >= 2 else 0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var in1 = PhysicsRollbackInput(Float32(-2.0 if f >= 3 else 0.0), Float32(0.0), Float32(1.0), Float32(0.0), 0)
+        _ = s0.step_frame(in0, w0, ep0_tr, rb_sim.now_ms())
+        _ = s1.step_frame(in1, w1, ep1_tr, rb_sim.now_ms())
+        rb_sim.advance_ms(16.6667)
+    assert_true(s0.flat_snapshots_saved >= 8, "RollbackSession must use save_flat_snapshot on PhysicsRollbackAdapter")
+    assert_true(
+        s0.flat_snapshots_restored >= 1 or s1.flat_snapshots_restored >= 1,
+        "RollbackSession must restore via load_flat_snapshot",
+    )
+    var slot5 = 5 % len(s0.snapshots)
+    assert_true(s0.snapshots[slot5].is_flat, "flat snapshot ring slot must mark is_flat=True")
+    assert_equal(len(s0.snapshots[slot5].writer.data), 0, "flat snapshot must bypass BlobWriter")
+
+    # Zero-copy `custom_bin_span_reader` reads `custom_bin` directly via `SnapshotReader`
+    var arena = EcsRollbackArena(ring_capacity=4)
+    var w_cb = World()
+    register_gameplay_components(w_cb)
+    var e_cb = w_cb.spawn()
+    var ql_cb = QuestLogComponent()
+    ql_cb.set_flag("v16f_flat_zero_copy")
+    _ = w_cb.insert(e_cb, ql_cb^)
+    _ = arena.save_flat_snapshot(11, w_cb)
+    var sr = arena.custom_bin_span_reader(11, 0)
+    assert_true(sr.remaining() > 0, "custom_bin_span_reader must expose non-empty SnapshotReader span")
+    w_cb.get_ptr_mut[QuestLogComponent](e_cb).value()[unsafe_offset=0].clear_flag("v16f_flat_zero_copy")
+    assert_false(w_cb.get_ptr[QuestLogComponent](e_cb).value()[unsafe_offset=0].has_flag("v16f_flat_zero_copy"))
+    assert_true(arena.load_flat_snapshot(11, w_cb))
+    assert_true(w_cb.get_ptr[QuestLogComponent](e_cb).value()[unsafe_offset=0].has_flag("v16f_flat_zero_copy"))
+
+    # 2. #093 Real `det_atan2` yaw decoding from `u.rot`, 32-bit `full_net_id()` DVR/ghost clip & `room_token` enforcement
+    var rg = ReplicationGraph(shard_id=1, cell_size=64.0, active_radius=400.0, low_freq_radius=800.0)
+    var big_net_id = 0x0002BEEF  # 179,951 > 65535 (requires 32-bit net_id!)
+    var q_yaw_90 = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.5707963)).normalized()
+    rg.upsert_entity(big_net_id, Vec3(12.0, 2.0, -8.0), q_yaw_90)
+    var sf = SpectatorFanoutChannel(max_spectators=8)
+    sf.set_required_room_token(UInt64(0xABCDEF12))
+    # Wrong / missing room token must be rejected!
+    assert_equal(sf.add_spectator(UInt64(0)), -1)
+    assert_equal(sf.add_spectator(UInt64(0x11111111)), -1)
+    assert_equal(sf.rejected_room_tokens, 2)
+    assert_equal(sf.active_count, 0)
+    # Matching token succeeds!
+    assert_true(sf.add_spectator(UInt64(0xABCDEF12)) >= 0)
+    assert_equal(sf.active_count, 1)
+
+    var cam = CameraPathKnot(tick=1, eye=Vec3(12.0, 10.0, -20.0), target=Vec3(12.0, 2.0, -8.0), fov_y=60.0)
+    var deliv = sf.publish_from_rep_graph(
+        tick=1, time_ms=16.0, graph=rg, observer_pos=Vec3(12.0, 2.0, -8.0), aoi_radius=200.0, camera=cam, is_keyframe=True
+    )
+    assert_equal(deliv, 1)
+    var dec_yaw = decode_cinema_wire_frame(sf.dvr.slots[1 % sf.dvr.capacity].wire_payload)
+    assert_equal(len(dec_yaw.entities), 1)
+    assert_equal(dec_yaw.entities[0].full_net_id(), UInt32(big_net_id))
+    assert_true(
+        abs(dec_yaw.entities[0].yaw - Float32(1.5707963)) < Float32(0.05),
+        "publish_from_rep_graph must decode real yaw via det_atan2 from u.rot",
+    )
+    # 32-bit `export_ghost_clip` preserves entity with net_id > 65535 (distinct from another entity with same low 16 bits!)
+    var big_net_id_2 = 0x0003BEEF  # Same low 16 bits (0xBEEF) as big_net_id!
+    rg.upsert_entity(big_net_id_2, Vec3(14.0, 2.0, -8.0), Quat.identity())
+    _ = sf.publish_from_rep_graph(
+        tick=2, time_ms=32.0, graph=rg, observer_pos=Vec3(12.0, 2.0, -8.0), aoi_radius=200.0, camera=cam, is_keyframe=False
+    )
+    var clip = sf.dvr.export_ghost_clip(1, 2, max_tracks=4)
+    assert_true(len(clip[0]) > 16 and clip[1].byte_length() > 0, "32-bit DVR ghost clip export must succeed")
+    var parsed_ghost = decode_flrp_ghost(clip[0])
+    assert_equal(len(parsed_ghost), 2, "32-bit DVR export_ghost_clip must distinguish net_ids sharing low 16 bits")
+
+    # 3. #095 GameplayPlugin `_collect_hitboxes` clears `hb.active = False` when `is_attacking` is cancelled (stagger/death)
+    var gp_app = EngineApp(AppConfig(title="V16FHitboxCancel", headless=True, worker_threads=0))
+    gp_app.add_plugin(TransformPlugin())
+    gp_app.add_plugin(GameplayPlugin())
+    var atk_e = gp_app.world.spawn()
+    var def_e = gp_app.world.spawn()
+    _ = gp_app.world.insert(atk_e, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = gp_app.world.insert(atk_e, GlobalTransform())
+    var atk_cs = CombatStateComponent()
+    atk_cs.team = 1
+    atk_cs.is_attacking = False  # cancelled on stagger/death!
+    _ = gp_app.world.insert(atk_e, atk_cs^)
+    var stale_hb = HitboxComponent()
+    stale_hb.active = True
+    stale_hb.team = 1
+    stale_hb.radius = Float32(2.0)
+    stale_hb.base_damage = Float32(30.0)
+    _ = gp_app.world.insert(atk_e, stale_hb^)
+
+    _ = gp_app.world.insert(def_e, LocalTransform(Vec3(0.5, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = gp_app.world.insert(def_e, GlobalTransform())
+    var def_cs = CombatStateComponent()
+    def_cs.team = 2
+    def_cs.hp = Float32(100.0)
+    def_cs.max_hp = Float32(100.0)
+    _ = gp_app.world.insert(def_e, def_cs^)
+    var def_hurt = HurtboxComponent()
+    def_hurt.radius = Float32(1.0)
+    _ = gp_app.world.insert(def_e, def_hurt^)
+
+    gp_app.step_one_frame(Float32(1.0 / 60.0))
+    var hb_after = gp_app.world.get_ptr[HitboxComponent](atk_e).value()[unsafe_offset=0].active
+    assert_false(hb_after, "_collect_hitboxes must clear hb.active = False when is_attacking is False")
+    var def_hp_after = gp_app.world.get_ptr[CombatStateComponent](def_e).value()[unsafe_offset=0].hp
+    assert_equal(def_hp_after, Float32(100.0), "cancelled attacker hitbox must deal zero damage")
+    gp_app.shutdown()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -3745,4 +3871,6 @@ def main() raises:
     print("[PASS] Round 9 v13-E Cutover: Live Spectator poll_web_bridge + Matchmaking in NetPlugin, DialogueRunner.start Prereqs + Canonical FSAV v4 Delegate + Hot-Path ECS for_each1/2")
     test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset()
     print("[PASS] Round 10 v15-F Cutover: RFC 6347 DTLS 1.2 + Anti-Replay + WebBridgeGateway Return Bridging + Flat Handle RollbackDriver + FCIN v2 32-bit net_id + CameraPlugin Inactive Reset")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v16_f_flat_rollback_32bit_dvr_token_and_hitbox_cancel()
+    print("[PASS] Round 11 v16-F Cutover: Flat RollbackWorld Bypass + Zero-Copy SnapshotReader + 32-Bit DVR/Yaw/RoomToken + Hitbox Cancel")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

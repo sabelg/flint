@@ -1,38 +1,29 @@
-"""Grid/Slot Inventory & Versioned `BlobWriter`/`BlobReader` Save-Slot Manager (`flint.gameplay.inventory_save`).
+"""Grid/Slot Inventory & Canonical ECS `WorldSaveSnapshot` Save-Slot Manager (`flint.gameplay.inventory_save`).
 
 Provides:
   - `ItemDef`, `ItemCatalog`, `InventoryComponent` (`SerializableComponent`): 2D spatial
     grid packing (with 90-degree rotation support), stack limits, weight limits, and
     4 equipment slots.
-  - `GameplaySaveSnapshot` & `SaveSlotManager`: versioned nested `BlobWriter`/`BlobReader`
-    save slots with `hash_list` integrity verification, in-memory fast path + optional
-    durable `SaveSlotStore` disk backing.
+  - `SaveSlotManager`: canonical binary LZ4 `WorldSaveSnapshot` (`FSAV` v4) save slots
+    with `hash_list` integrity verification, in-memory fast path + optional durable
+    `SaveSlotStore` disk backing.
   - `register_gameplay_codecs(mut ComponentRegistry)`: registers all `flint.gameplay`
     components into Flint's `ComponentRegistry`.
 """
 from std.collections import List
 from std.math import isfinite, max, min
 from flint.app.engine_app import Resource
-from flint.core.math import Quat, Vec3
-from flint.ecs.world import Component, Entity, STORAGE_TABLE, World, comp_hash64
-from flint.core.lz4 import hash_list, lz4_pack, lz4_unpack
+from flint.ecs.world import Entity, STORAGE_TABLE, World, comp_hash64
+from flint.core.lz4 import hash_list
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.platform.os import make_dirs, read_bytes, write_file_durable
-from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent
+from flint.scene.transform_hierarchy import SerializableComponent
 from flint.scene.scene import ComponentRegistry
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.app.flow import (
-    CANONICAL_SAVE_BODY_TAG,
-    CANONICAL_SAVE_BODY_VERSION,
-    FLSAV_KIND_PAYLOAD,
-    FLSAV_KIND_WORLD,
-    SAVE_BLOB_TAG,
-    SAVE_BLOB_VERSION_V2,
-    SAVE_META_TAG,
     SaveSlotStore,
     WorldSaveSnapshot,
-    unpack_canonical_flsav,
 )
 from flint.gameplay.combat import (
     CombatStateComponent,
@@ -52,9 +43,6 @@ comptime EQUIP_SLOT_OFFHAND: Int = 1
 comptime EQUIP_SLOT_ARMOR: Int = 2
 comptime EQUIP_SLOT_ACCESSORY: Int = 3
 comptime EQUIP_SLOT_COUNT: Int = 4
-
-comptime SAVE_PAYLOAD_TAG: UInt32 = fourcc("SPAY")
-comptime SAVE_WORLD_ENT_TAG: UInt32 = fourcc("SWEN")
 
 
 @fieldwise_init
@@ -377,386 +365,6 @@ struct InventoryComponent(SerializableComponent):
 # ---------------------------------------------------------------------------
 
 
-struct SavedWorldEntity(Copyable, Movable):
-    """Serialized NPC / world entity record persisted inside multi-entity `GameplaySaveSnapshot` v2."""
-    var entity_id: Int
-    var name: String
-    var pos: Vec3
-    var rot: Quat
-    var has_combat: Bool
-    var combat: CombatStateComponent
-    var has_quest_log: Bool
-    var quest_log: QuestLogComponent
-    var has_inventory: Bool
-    var inventory: InventoryComponent
-    var visited_dialogue_nodes: List[Int]
-
-    def __init__(out self, entity_id: Int = 0, name: String = ""):
-        self.entity_id = entity_id
-        self.name = name
-        self.pos = Vec3()
-        self.rot = Quat()
-        self.has_combat = False
-        self.combat = CombatStateComponent()
-        self.has_quest_log = False
-        self.quest_log = QuestLogComponent()
-        self.has_inventory = False
-        self.inventory = InventoryComponent()
-        self.visited_dialogue_nodes = List[Int]()
-
-    def __init__(out self, *, copy: Self):
-        self.entity_id = copy.entity_id
-        self.name = copy.name
-        self.pos = copy.pos
-        self.rot = copy.rot
-        self.has_combat = copy.has_combat
-        self.combat = copy.combat.copy()
-        self.has_quest_log = copy.has_quest_log
-        self.quest_log = copy.quest_log.copy()
-        self.has_inventory = copy.has_inventory
-        self.inventory = copy.inventory.copy()
-        self.visited_dialogue_nodes = copy.visited_dialogue_nodes.copy()
-
-
-struct _LegacySaveMetaComponent(SerializableComponent, Copyable, Movable):
-    """Internal ECS component used by the deprecated `GameplaySaveSnapshot` wrapper when
-    delegating to canonical `WorldSaveSnapshot` (`FSAV` v4) (`#095`)."""
-    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay._LegacySaveMetaComponent")
-    comptime STORAGE_MODE: Int = STORAGE_TABLE
-    comptime SCHEMA_NAME: StaticString = "LegacySaveMeta"
-    comptime SCHEMA_FOURCC: UInt32 = fourcc("LGSM")
-    comptime SCHEMA_VERSION: Int = 1
-
-    var role: Int  # 0 = player, 1 = world entity
-    var order_idx: Int
-    var entity_id: Int
-    var name: String
-    var narrative_flags: List[String]
-
-    def __init__(
-        out self,
-        role: Int = 0,
-        order_idx: Int = 0,
-        entity_id: Int = 0,
-        name: String = "",
-    ):
-        self.role = role
-        self.order_idx = order_idx
-        self.entity_id = entity_id
-        self.name = name
-        self.narrative_flags = List[String]()
-
-    def __init__(out self, *, copy: Self):
-        self.role = copy.role
-        self.order_idx = copy.order_idx
-        self.entity_id = copy.entity_id
-        self.name = copy.name
-        self.narrative_flags = copy.narrative_flags.copy()
-
-    def write_bin(self, mut out: BlobWriter):
-        out.integer(self.role)
-        out.integer(self.order_idx)
-        out.integer(self.entity_id)
-        out.text(self.name)
-        out.integer(len(self.narrative_flags))
-        for i in range(len(self.narrative_flags)):
-            out.text(self.narrative_flags[i])
-
-    @staticmethod
-    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        var m = Self()
-        m.role = reader.integer()
-        m.order_idx = reader.integer()
-        m.entity_id = reader.integer()
-        m.name = reader.text()
-        var nf = max(0, reader.integer())
-        for _ in range(nf):
-            m.narrative_flags.append(reader.text())
-        return m^
-
-    def write_json(self) -> String:
-        var s = String('{"role":') + String(self.role)
-        s += ',"order_idx":' + String(self.order_idx)
-        s += ',"entity_id":' + String(self.entity_id)
-        s += ',"name":' + json_quote(self.name)
-        s += ',"narrative_flags":['
-        for i in range(len(self.narrative_flags)):
-            if i > 0:
-                s += ","
-            s += json_quote(self.narrative_flags[i])
-        s += "]}"
-        return s
-
-    @staticmethod
-    def read_json(doc: JsonDocument, node: Int) raises -> Self:
-        var m = Self()
-        m.role = doc.integer(doc.object_get(node, "role"), 0)
-        m.order_idx = doc.integer(doc.object_get(node, "order_idx"), 0)
-        m.entity_id = doc.integer(doc.object_get(node, "entity_id"), 0)
-        m.name = doc.text(doc.object_get(node, "name"), "")
-        var nf = doc.object_get(node, "narrative_flags")
-        for i in range(doc.array_size(nf)):
-            m.narrative_flags.append(doc.text(doc.at(nf, i), ""))
-        return m^
-
-
-def _make_legacy_snapshot_registry() -> ComponentRegistry:
-    var reg = ComponentRegistry()
-    reg.register[LocalTransform]()
-    register_gameplay_codecs(reg)
-    reg.register[_LegacySaveMetaComponent]()
-    return reg^
-
-
-struct GameplaySaveSnapshot(Copyable, Movable):
-    """Deprecated compatibility delegate over canonical `WorldSaveSnapshot` (`FSAV` v4) (`#095`).
-    Prefer `SaveSlotManager.save_world_slot` / `WorldSaveSnapshot.capture` directly for new code."""
-    var label: String
-    var tick: Int
-    var player_pos: Vec3
-    var player_rot: Quat
-    var combat: CombatStateComponent
-    var quest_log: QuestLogComponent
-    var inventory: InventoryComponent
-    var world_entities: List[SavedWorldEntity]
-    var dialogue_visited_nodes: List[Int]
-    var narrative_flags: List[String]
-
-    def __init__(out self, label: String = "autosave", tick: Int = 0):
-        self.label = label
-        self.tick = tick
-        self.player_pos = Vec3()
-        self.player_rot = Quat()
-        self.combat = CombatStateComponent()
-        self.quest_log = QuestLogComponent()
-        self.inventory = InventoryComponent()
-        self.world_entities = List[SavedWorldEntity]()
-        self.dialogue_visited_nodes = List[Int]()
-        self.narrative_flags = List[String]()
-
-    def __init__(out self, *, copy: Self):
-        self.label = copy.label
-        self.tick = copy.tick
-        self.player_pos = copy.player_pos
-        self.player_rot = copy.player_rot
-        self.combat = copy.combat.copy()
-        self.quest_log = copy.quest_log.copy()
-        self.inventory = copy.inventory.copy()
-        self.world_entities = copy.world_entities.copy()
-        self.dialogue_visited_nodes = copy.dialogue_visited_nodes.copy()
-        self.narrative_flags = copy.narrative_flags.copy()
-
-    def add_world_entity(mut self, var ent: SavedWorldEntity):
-        self.world_entities.append(ent^)
-
-    def to_world_snapshot(self) -> WorldSaveSnapshot:
-        """Builds a canonical `WorldSaveSnapshot` (`FSAV` v4) carrying this snapshot's ECS components."""
-        var reg = _make_legacy_snapshot_registry()
-        var w = World()
-        var pe = w.spawn()
-        _ = w.insert[LocalTransform](pe, LocalTransform(self.player_pos, self.player_rot))
-        _ = w.insert[CombatStateComponent](pe, self.combat.copy())
-        _ = w.insert[QuestLogComponent](pe, self.quest_log.copy())
-        _ = w.insert[InventoryComponent](pe, self.inventory.copy())
-        var pdr = DialogueRunnerComponent()
-        pdr.runner.visited_nodes = self.dialogue_visited_nodes.copy()
-        _ = w.insert[DialogueRunnerComponent](pe, pdr^)
-        var pmeta = _LegacySaveMetaComponent(role=0, order_idx=0, entity_id=0, name="player")
-        pmeta.narrative_flags = self.narrative_flags.copy()
-        _ = w.insert[_LegacySaveMetaComponent](pe, pmeta^)
-
-        for i in range(len(self.world_entities)):
-            ref we = self.world_entities[i]
-            var ne = w.spawn()
-            _ = w.insert[LocalTransform](ne, LocalTransform(we.pos, we.rot))
-            if we.has_combat:
-                _ = w.insert[CombatStateComponent](ne, we.combat.copy())
-            if we.has_quest_log:
-                _ = w.insert[QuestLogComponent](ne, we.quest_log.copy())
-            if we.has_inventory:
-                _ = w.insert[InventoryComponent](ne, we.inventory.copy())
-            if len(we.visited_dialogue_nodes) > 0:
-                var ndr = DialogueRunnerComponent()
-                ndr.runner.visited_nodes = we.visited_dialogue_nodes.copy()
-                _ = w.insert[DialogueRunnerComponent](ne, ndr^)
-            _ = w.insert[_LegacySaveMetaComponent](
-                ne, _LegacySaveMetaComponent(role=1, order_idx=i, entity_id=we.entity_id, name=we.name)
-            )
-
-        return WorldSaveSnapshot.capture(w, reg, self.label, self.tick)
-
-    def serialize_blob(self, compress: Bool = True) -> List[UInt8]:
-        """Delegates directly to canonical `WorldSaveSnapshot.serialize_blob()` (`FSAV` v4).
-        When `compress=False`, wraps the raw uncompressed scene payload inside `FSAV` v2 `CSAV`."""
-        var wsnap = self.to_world_snapshot()
-        if compress:
-            return wsnap.serialize_blob()
-
-        var raw_scene = lz4_unpack(wsnap.scene_lz4)
-        var body = BlobWriter()
-        body.begin(CANONICAL_SAVE_BODY_TAG, CANONICAL_SAVE_BODY_VERSION)
-        body.u8(FLSAV_KIND_WORLD)
-        body.integer(0)  # payload_version=0 denotes uncompressed scene bytes
-        body.text(self.label)
-        body.integer(self.tick)
-        body.integer(len(raw_scene))
-        for i in range(len(raw_scene)):
-            body.u8(raw_scene[i])
-        body.end()
-
-        var stored = body.data.copy()
-        var checksum = hash_list(stored)
-        var outer = BlobWriter()
-        outer.begin(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V2)
-        outer.begin(SAVE_META_TAG, SAVE_BLOB_VERSION_V2)
-        outer.u64(checksum)
-        outer.integer(len(stored))
-        outer.end()
-        for i in range(len(stored)):
-            outer.u8(stored[i])
-        outer.end()
-        return outer.data.copy()
-
-    @staticmethod
-    def _from_world_snapshot(wsnap: WorldSaveSnapshot) raises -> Self:
-        var reg = _make_legacy_snapshot_registry()
-        var w = World()
-        var ents = wsnap.restore(w, reg, True)
-        var snap = Self(wsnap.label, wsnap.tick)
-        var npcs = List[SavedWorldEntity]()
-        var npc_orders = List[Int]()
-        for i in range(len(ents)):
-            var e = ents[i]
-            var meta_opt = w.get_ptr[_LegacySaveMetaComponent](e)
-            var is_player = (not meta_opt) or meta_opt.value()[unsafe_offset=0].role == 0
-            if is_player:
-                var lt_opt = w.get_ptr[LocalTransform](e)
-                if lt_opt:
-                    snap.player_pos = lt_opt.value()[unsafe_offset=0].translation
-                    snap.player_rot = lt_opt.value()[unsafe_offset=0].rotation
-                var c_opt = w.get_ptr[CombatStateComponent](e)
-                if c_opt:
-                    snap.combat = c_opt.value()[unsafe_offset=0].copy()
-                var q_opt = w.get_ptr[QuestLogComponent](e)
-                if q_opt:
-                    snap.quest_log = q_opt.value()[unsafe_offset=0].copy()
-                var inv_opt = w.get_ptr[InventoryComponent](e)
-                if inv_opt:
-                    snap.inventory = inv_opt.value()[unsafe_offset=0].copy()
-                var dr_opt = w.get_ptr[DialogueRunnerComponent](e)
-                if dr_opt:
-                    snap.dialogue_visited_nodes = dr_opt.value()[unsafe_offset=0].runner.visited_nodes.copy()
-                if meta_opt:
-                    snap.narrative_flags = meta_opt.value()[unsafe_offset=0].narrative_flags.copy()
-            else:
-                ref meta = meta_opt.value()[unsafe_offset=0]
-                var we = SavedWorldEntity(meta.entity_id, meta.name)
-                var lt_opt = w.get_ptr[LocalTransform](e)
-                if lt_opt:
-                    we.pos = lt_opt.value()[unsafe_offset=0].translation
-                    we.rot = lt_opt.value()[unsafe_offset=0].rotation
-                var c_opt = w.get_ptr[CombatStateComponent](e)
-                if c_opt:
-                    we.has_combat = True
-                    we.combat = c_opt.value()[unsafe_offset=0].copy()
-                var q_opt = w.get_ptr[QuestLogComponent](e)
-                if q_opt:
-                    we.has_quest_log = True
-                    we.quest_log = q_opt.value()[unsafe_offset=0].copy()
-                var inv_opt = w.get_ptr[InventoryComponent](e)
-                if inv_opt:
-                    we.has_inventory = True
-                    we.inventory = inv_opt.value()[unsafe_offset=0].copy()
-                var dr_opt = w.get_ptr[DialogueRunnerComponent](e)
-                if dr_opt:
-                    we.visited_dialogue_nodes = dr_opt.value()[unsafe_offset=0].runner.visited_nodes.copy()
-                npcs.append(we^)
-                npc_orders.append(meta.order_idx)
-
-        # Deterministic restore order matching original insertion order
-        for a in range(len(npcs)):
-            for b in range(a + 1, len(npcs)):
-                if npc_orders[b] < npc_orders[a]:
-                    var tmp_o = npc_orders[a]
-                    npc_orders[a] = npc_orders[b]
-                    npc_orders[b] = tmp_o
-                    var tmp_e = npcs[a].copy()
-                    npcs[a] = npcs[b].copy()
-                    npcs[b] = tmp_e^
-        snap.world_entities = npcs^
-        return snap^
-
-    @staticmethod
-    def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
-        """Unpacks canonical `FSAV` v4 (`FLSAV_KIND_WORLD`) via `WorldSaveSnapshot` and keeps
-        a read-only fallback for legacy `SPAY` envelopes (`#095`)."""
-        var env = unpack_canonical_flsav(bytes^)
-        if env.kind == FLSAV_KIND_WORLD:
-            var wsnap = WorldSaveSnapshot(env.label, env.tick)
-            wsnap.scene_lz4 = (
-                env.payload.copy() if env.payload_version > 0 else lz4_pack(env.payload)
-            )
-            return Self._from_world_snapshot(wsnap)
-        if env.kind != FLSAV_KIND_PAYLOAD:
-            raise Error("GameplaySaveSnapshot: unsupported .flsav envelope kind")
-
-        # Read-only legacy SPAY v1/v2 migration path
-        var pr = BlobReader(env.payload.copy())
-        var pay_ver = pr.enter(SAVE_PAYLOAD_TAG, SAVE_BLOB_VERSION_V2)
-        var snap = Self()
-        snap.label = pr.text()
-        snap.tick = pr.integer()
-        snap.player_pos = pr.vec3()
-        snap.player_rot = pr.quat()
-        var cv = pr.enter(CombatStateComponent.SCHEMA_FOURCC, CombatStateComponent.SCHEMA_VERSION)
-        snap.combat = CombatStateComponent.read_bin(pr, cv)
-        pr.leave()
-        var qv = pr.enter(QuestLogComponent.SCHEMA_FOURCC, QuestLogComponent.SCHEMA_VERSION)
-        snap.quest_log = QuestLogComponent.read_bin(pr, qv)
-        pr.leave()
-        var iv = pr.enter(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
-        snap.inventory = InventoryComponent.read_bin(pr, iv)
-        pr.leave()
-
-        if pay_ver >= SAVE_BLOB_VERSION_V2:
-            var n_vis = max(0, pr.integer())
-            for _ in range(n_vis):
-                snap.dialogue_visited_nodes.append(pr.integer())
-            var n_nf = max(0, pr.integer())
-            for _ in range(n_nf):
-                snap.narrative_flags.append(pr.text())
-            var n_we = max(0, pr.integer())
-            for _ in range(n_we):
-                _ = pr.enter(SAVE_WORLD_ENT_TAG, SAVE_BLOB_VERSION_V2)
-                var we = SavedWorldEntity()
-                we.entity_id = pr.integer()
-                we.name = pr.text()
-                we.pos = pr.vec3()
-                we.rot = pr.quat()
-                we.has_combat = pr.boolean()
-                if we.has_combat:
-                    var wcv = pr.enter(CombatStateComponent.SCHEMA_FOURCC, CombatStateComponent.SCHEMA_VERSION)
-                    we.combat = CombatStateComponent.read_bin(pr, wcv)
-                    pr.leave()
-                we.has_quest_log = pr.boolean()
-                if we.has_quest_log:
-                    var wqv = pr.enter(QuestLogComponent.SCHEMA_FOURCC, QuestLogComponent.SCHEMA_VERSION)
-                    we.quest_log = QuestLogComponent.read_bin(pr, wqv)
-                    pr.leave()
-                we.has_inventory = pr.boolean()
-                if we.has_inventory:
-                    var wiv = pr.enter(InventoryComponent.SCHEMA_FOURCC, InventoryComponent.SCHEMA_VERSION)
-                    we.inventory = InventoryComponent.read_bin(pr, wiv)
-                    pr.leave()
-                var n_ev = max(0, pr.integer())
-                for _ in range(n_ev):
-                    we.visited_dialogue_nodes.append(pr.integer())
-                pr.leave()
-                snap.world_entities.append(we^)
-        pr.leave()
-        return snap^
-
-
 struct _MemSaveSlot(Copyable, Movable):
     var name: String
     var blob: List[UInt8]
@@ -836,13 +444,6 @@ struct SaveSlotManager(Copyable, Movable):
         var snap = WorldSaveSnapshot.deserialize_blob(raw^)
         var ents = snap.restore(world, registry, clear_existing)
         return (snap^, ents^)
-
-    def save_slot(mut self, slot_name: String, snapshot: GameplaySaveSnapshot) -> Bool:
-        return self._write_slot_bytes(slot_name, snapshot.serialize_blob())
-
-    def load_slot(self, slot_name: String) raises -> GameplaySaveSnapshot:
-        var raw = self._read_slot_bytes(slot_name)
-        return GameplaySaveSnapshot.deserialize_blob(raw^)
 
     def has_slot(self, slot_name: String) -> Bool:
         if self._find_mem(slot_name) >= 0:

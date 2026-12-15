@@ -166,6 +166,10 @@ struct SnapshotReader(Copyable, ImplicitlyCopyable, Movable):
         self.failed = False
 
     @always_inline
+    def remaining(self) -> Int:
+        return max(0, self.length - self.offset)
+
+    @always_inline
     def u8(mut self) -> UInt8:
         if self.offset >= self.length:
             self.failed = True
@@ -235,17 +239,25 @@ trait RollbackWorld(Movable):
     def step_rollback_tick(
         mut self, inputs_addr: Int, peer_count: Int, tick: Int
     ): ...
+    def save_flat_snapshot(mut self, tick: Int) -> Tuple[Bool, UInt64]:
+        """Optional zero-copy flat POD snapshot hook bypassing `BlobWriter` in `RollbackSession` (`#092`)."""
+        return (False, UInt64(0))
+    def load_flat_snapshot(mut self, tick: Int) -> Bool:
+        """Optional zero-copy flat POD restore hook paired with `save_flat_snapshot` (`#092`)."""
+        return False
 
 
 struct SnapshotRingSlot(Movable):
-    """Single slot in the 64-entry snapshot ring reusing `BlobWriter` heap capacity."""
+    """Single slot in the 64-entry snapshot ring reusing `BlobWriter` heap capacity or flat POD ring."""
     var tick: Int
     var state_hash: UInt64
+    var is_flat: Bool
     var writer: BlobWriter
 
     def __init__(out self):
         self.tick = -1
         self.state_hash = 0
+        self.is_flat = False
         self.writer = BlobWriter()
 
 
@@ -560,6 +572,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
     var replay_last_recorded_tick: Int
     var replay_stream: FlintReplayStream
     var _replay_input_writer: BitWriter
+    var flat_snapshots_saved: Int
+    var flat_snapshots_restored: Int
 
     @staticmethod
     def generate_session_secret() raises -> List[UInt8]:
@@ -758,6 +772,8 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         self.replay_last_recorded_tick = -1
         self.replay_stream = FlintReplayStream()
         self._replay_input_writer = BitWriter(64)
+        self.flat_snapshots_saved = 0
+        self.flat_snapshots_restored = 0
 
         # Pre-seed deterministic neutral inputs for initial delay ticks `[0 .. input_delay_ticks - 1]`
         var neutral_canon = self._canonicalize_input(Self.InputT())
@@ -946,36 +962,47 @@ struct RollbackSession[InputT: RollbackInput](Movable):
                 return self.auth_inputs[c_idx]
         return Self.InputT()
 
-    def bind_world[WorldT: RollbackWorld](mut self, world: WorldT):
+    def bind_world[WorldT: RollbackWorld](mut self, mut world: WorldT):
         """Captures initial `tick = 0` pre-step world snapshot and pre-warms ring & `EcsRollbackArena`."""
         for s in range(ROLLBACK_SNAPSHOT_RING):
             self.snapshots[s].writer.clear()
-            if s == 0:
-                world.save_snapshot(self.snapshots[0].writer)
-                self.snapshots[0].tick = 0
-                self.snapshots[0].state_hash = hash_list(
-                    self.snapshots[0].writer.data
-                )
-                if self.use_ecs_arena:
-                    var sz = len(self.snapshots[0].writer.data)
-                    self.ecs_arena.ensure_raw_capacity(sz)
-                    _ = self.ecs_arena.capture_tick(
-                        0,
-                        self._arena_entities_scratch,
-                        address_of(self.snapshots[0].writer.data),
-                        sz,
-                    )
-                    _ = len(self.snapshots[0].writer.data)
-            else:
-                self.snapshots[s].writer.data.reserve(
-                    max(64, len(self.snapshots[0].writer.data))
-                )
-                self.snapshots[s].tick = -1
+            self.snapshots[s].tick = -1
+            self.snapshots[s].state_hash = 0
+            self.snapshots[s].is_flat = False
+        self._save_slot(0, world)
+        if not self.snapshots[0].is_flat:
+            var h0 = hash_list(self.snapshots[0].writer.data)
+            self.snapshots[0].state_hash = h0 if h0 != 0 else UInt64(1)
+            var cap0 = max(64, len(self.snapshots[0].writer.data))
+            for s in range(1, ROLLBACK_SNAPSHOT_RING):
+                self.snapshots[s].writer.data.reserve(cap0)
 
     def _save_slot[WorldT: RollbackWorld](
-        mut self, tick: Int, world: WorldT
+        mut self, tick: Int, mut world: WorldT
     ):
         var slot = tick & ROLLBACK_SNAPSHOT_MASK
+        var flat = world.save_flat_snapshot(tick)
+        if flat[0]:
+            var fh = flat[1] if flat[1] != 0 else UInt64(1)
+            self.snapshots[slot].tick = tick
+            self.snapshots[slot].state_hash = fh
+            self.snapshots[slot].is_flat = True
+            self.flat_snapshots_saved += 1
+            if self.use_ecs_arena:
+                var aslot = self.ecs_arena._slot_index(tick)
+                self.ecs_arena.slot_ticks[aslot] = tick
+                self.ecs_arena.slot_hashes[aslot] = fh
+                self.ecs_arena.captures_performed += 1
+            if (
+                self.replay_enabled
+                and self.replay_keyframe_interval > 0
+                and tick > 0
+                and ((tick - 1) % self.replay_keyframe_interval) == 0
+            ):
+                self.snapshots[slot].writer.clear()
+                world.save_snapshot(self.snapshots[slot].writer)
+            return
+        self.snapshots[slot].is_flat = False
         self.snapshots[slot].writer.clear()
         world.save_snapshot(self.snapshots[slot].writer)
         self.snapshots[slot].tick = tick
@@ -1003,10 +1030,14 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         var after_slot = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
         if self.snapshots[after_slot].tick != tick + 1:
             return
-        var h = hash_list(self.snapshots[after_slot].writer.data)
-        if h == 0:
-            h = 1
-        self.snapshots[after_slot].state_hash = h
+        var h: UInt64
+        if self.snapshots[after_slot].is_flat and self.snapshots[after_slot].state_hash != 0:
+            h = self.snapshots[after_slot].state_hash
+        else:
+            h = hash_list(self.snapshots[after_slot].writer.data)
+            if h == 0:
+                h = 1
+            self.snapshots[after_slot].state_hash = h
         self.confirmed_hash = h
 
         var c_slot = tick & _CHECKSUM_RING_MASK
@@ -1045,7 +1076,10 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             and (tick % self.replay_keyframe_interval) == 0
         ):
             var after_slot = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
-            if self.snapshots[after_slot].tick == tick + 1:
+            if (
+                self.snapshots[after_slot].tick == tick + 1
+                and len(self.snapshots[after_slot].writer.data) > 0
+            ):
                 self.replay_stream.add_keyframe(
                     tick + 1, self.snapshots[after_slot].writer
                 )
@@ -1136,7 +1170,11 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             return
 
         var t0_ns = monotonic()
-        if (
+        if self.snapshots[slot0].is_flat and world.load_flat_snapshot(from_tick):
+            self.flat_snapshots_restored += 1
+            if self.use_ecs_arena:
+                self.ecs_arena.restores_performed += 1
+        elif (
             self.use_ecs_arena
             and self.ecs_arena.slot_ticks[slot0] == from_tick
             and self.ecs_arena.slot_raw_lengths[slot0] > 0
@@ -1916,7 +1954,16 @@ struct RollbackSession[InputT: RollbackInput](Movable):
         for i in range(len(snap.raw_payload)):
             self.snapshots[slot].writer.data.append(snap.raw_payload[i])
         self.snapshots[slot].tick = snap.tick
-        self.snapshots[slot].state_hash = computed
+        var eff_hash = computed
+        var flat_post = world.save_flat_snapshot(snap.tick)
+        if flat_post[0]:
+            eff_hash = flat_post[1] if flat_post[1] != 0 else UInt64(1)
+            self.snapshots[slot].is_flat = True
+            self.flat_snapshots_saved += 1
+        else:
+            self.snapshots[slot].is_flat = False
+        self.snapshots[slot].state_hash = eff_hash
+        self.confirmed_hash = eff_hash
         if self.use_ecs_arena:
             var sz = len(snap.raw_payload)
             self.ecs_arena.ensure_raw_capacity(sz)
@@ -1929,7 +1976,7 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             _ = len(snap.raw_payload)
         var c_slot = max(0, snap.tick - 1) & _CHECKSUM_RING_MASK
         self.local_checksum_tick[c_slot] = max(0, snap.tick - 1)
-        self.local_checksum_hash[c_slot] = computed
+        self.local_checksum_hash[c_slot] = eff_hash
         self.desync_detected = False
         self.desync_tick = -1
         self.desync_peer = -1
@@ -2625,6 +2672,34 @@ struct PhysicsRollbackAdapter(RollbackWorld):
         self.flat_restores_performed += 1
         return True
 
+    def _hash_flat_ring_slot(self, tick: Int) -> UInt64:
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        var h = mix64(UInt64(slot.tick) ^ (UInt64(slot.body_count) << UInt64(32)))
+        h = mix64(h ^ UInt64(f32_bits(slot.time_s)))
+        for i in range(slot.body_count):
+            var fb = slot.bodies[i]
+            h = mix64(h ^ (UInt64(f32_bits(fb.pos.x)) | (UInt64(f32_bits(fb.pos.y)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.pos.z)) | (UInt64(f32_bits(fb.rot.x)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.rot.y)) | (UInt64(f32_bits(fb.rot.z)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.rot.w)) | (UInt64(f32_bits(fb.linear_vel.x)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.linear_vel.y)) | (UInt64(f32_bits(fb.linear_vel.z)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.angular_vel.x)) | (UInt64(f32_bits(fb.angular_vel.y)) << UInt64(32))))
+            h = mix64(h ^ (UInt64(f32_bits(fb.angular_vel.z)) | (UInt64(fb.sleep_ticks) << UInt64(32))))
+            var fl = (1 if fb.awake else 0) | (2 if fb.active else 0) | (4 if fb.in_water else 0)
+            h = mix64(h ^ UInt64(fl))
+        h = mix64(h ^ UInt64(slot.cache_next_id) ^ (UInt64(len(slot.cache_entries)) << UInt64(32)))
+        return h if h != 0 else UInt64(1)
+
+    def save_flat_snapshot(mut self, tick: Int) -> Tuple[Bool, UInt64]:
+        """Captures `self.world` directly into `self.flat_ring[tick & 63]` bypassing `BlobWriter` (`#092`)."""
+        self.capture_flat_ring(tick)
+        return (True, self._hash_flat_ring_slot(tick))
+
+    def load_flat_snapshot(mut self, tick: Int) -> Bool:
+        """Restores `self.world` directly from `self.flat_ring[tick & 63]` with zero allocations (`#092`)."""
+        return self.restore_flat_ring(tick)
+
     def save_snapshot(self, mut writer: BlobWriter):
         """Writes zero-alloc flat POD physics state directly into `writer` (reusing ring capacity)."""
         writer.u32(_PHYS_FLAT_SNAP_MAGIC)
@@ -3182,6 +3257,7 @@ struct EcsRollbackArena(Movable):
     var slot_topologies: List[_WorldSlotTopology]
     var _scratch_prev_counts: List[Int]
     var _scratch_blob: BlobWriter
+    var _scratch_reader: BlobReader
     var bound_column_bytes: Int
     var bound_archetype_count: Int
     var bound_total_chunks: Int
@@ -3224,6 +3300,7 @@ struct EcsRollbackArena(Movable):
             self.slot_topologies.append(_WorldSlotTopology())
         self._scratch_prev_counts = List[Int](capacity=64)
         self._scratch_blob = BlobWriter()
+        self._scratch_reader = BlobReader(List[UInt8]())
         self.bound_column_bytes = 0
         self.bound_archetype_count = -1
         self.bound_total_chunks = -1
@@ -3623,13 +3700,20 @@ struct EcsRollbackArena(Movable):
                 if not info.is_trivial_pod:
                     for row in range(drop_n):
                         info.drop_at(col_ptr + row * info.byte_size)
-                var reader = BlobReader(cb.payload.copy())
-                var r_addr = Int(Pointer(to=reader))
-                var restore_rows = min(cb.row_count, chunk.capacity)
-                for row in range(restore_rows):
-                    _ = info.read_custom_bin(col_ptr + row * info.byte_size, r_addr)
-                var _keep_reader = reader.offset
-                _ = _keep_reader
+                # Zero-copy custom_bin span validation via SnapshotReader + zero-alloc swap into reusable BlobReader (#092)
+                var span_r = SnapshotReader(Int(cb.payload.unsafe_ptr()), len(cb.payload))
+                if span_r.remaining() > 0:
+                    swap(self._scratch_reader.data, cb.payload)
+                    self._scratch_reader.offset = 0
+                    self._scratch_reader.failed = False
+                    self._scratch_reader.ends.clear()
+                    var r_addr = Int(Pointer(to=self._scratch_reader))
+                    var restore_rows = min(cb.row_count, chunk.capacity)
+                    for row in range(restore_rows):
+                        _ = info.read_custom_bin(col_ptr + row * info.byte_size, r_addr)
+                    var _keep_reader = self._scratch_reader.offset
+                    _ = _keep_reader
+                    swap(self._scratch_reader.data, cb.payload)
                 chunk.mark_all_groups_changed(cb.col_idx, change_tick)
 
             # 4. Restore `World.sparse_sets` (tags, POD sparse components, & custom_bin sparse components)
@@ -3730,12 +3814,21 @@ struct EcsRollbackArena(Movable):
                     and world.components[tid].has_custom_bin
                     and ss.data_ptr != 0
                 ):
-                    var reader = BlobReader(ssnap.custom_bin_payload.copy())
-                    var r_addr = Int(Pointer(to=reader))
-                    for row in range(n_dense):
-                        _ = world.components[tid].read_custom_bin(ss.data_ptr + row * ss.elem_size, r_addr)
-                    var _keep_sr = reader.offset
-                    _ = _keep_sr
+                    # Zero-copy sparse custom_bin span validation via SnapshotReader + zero-alloc swap (#092)
+                    var sspan_r = SnapshotReader(
+                        Int(ssnap.custom_bin_payload.unsafe_ptr()), len(ssnap.custom_bin_payload)
+                    )
+                    if sspan_r.remaining() > 0:
+                        swap(self._scratch_reader.data, ssnap.custom_bin_payload)
+                        self._scratch_reader.offset = 0
+                        self._scratch_reader.failed = False
+                        self._scratch_reader.ends.clear()
+                        var r_addr = Int(Pointer(to=self._scratch_reader))
+                        for row in range(n_dense):
+                            _ = world.components[tid].read_custom_bin(ss.data_ptr + row * ss.elem_size, r_addr)
+                        var _keep_sr = self._scratch_reader.offset
+                        _ = _keep_sr
+                        swap(self._scratch_reader.data, ssnap.custom_bin_payload)
 
         world.restore_epoch += UInt64(1)
         world.entity_topology_epoch += UInt64(1)
@@ -3751,6 +3844,31 @@ struct EcsRollbackArena(Movable):
         """Restores `ecs.World` archetype `SimdColumn` spans, topology, `has_custom_bin` columns &
         `World.sparse_sets` via `load_flat_snapshot` (`#092`)."""
         return self.load_flat_snapshot(tick, world)
+
+    def custom_bin_span_reader(self, tick: Int, custom_bin_idx: Int) -> SnapshotReader:
+        """Returns a zero-copy `SnapshotReader` over the `custom_bin` span stored at `(tick, custom_bin_idx)`
+        across both table `custom_bins` and sparse-set `custom_bin_payload` spans (`#092`)."""
+        var slot = self._slot_index(tick)
+        if self.slot_ticks[slot] != tick or custom_bin_idx < 0:
+            return SnapshotReader(0, 0)
+        ref topo = self.slot_topologies[slot]
+        if custom_bin_idx < topo.custom_bin_count:
+            ref cb = topo.custom_bins[custom_bin_idx]
+            if len(cb.payload) == 0:
+                return SnapshotReader(0, 0)
+            return SnapshotReader(Int(cb.payload.unsafe_ptr()), len(cb.payload))
+        var rem_idx = custom_bin_idx - topo.custom_bin_count
+        var seen = 0
+        for si in range(topo.sparse_set_count):
+            ref ssnap = topo.sparse_sets[si]
+            if len(ssnap.custom_bin_payload) > 0:
+                if seen == rem_idx:
+                    return SnapshotReader(
+                        Int(ssnap.custom_bin_payload.unsafe_ptr()),
+                        len(ssnap.custom_bin_payload),
+                    )
+                seen += 1
+        return SnapshotReader(0, 0)
 
     @always_inline
     def _slot_index(self, tick: Int) -> Int:

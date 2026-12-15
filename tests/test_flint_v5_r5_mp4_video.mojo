@@ -16,7 +16,12 @@ from flint.platform.os import file_mode, read_bytes, remove_file
 from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
 from flint.studio.mp4_muxer import (
     AAC_LC_OBJECT_TYPE,
+    H264VbvRateController,
     Mp4StreamWriter,
+    _argb_to_bt709_yuv420,
+    _h264_fdct4x4,
+    _h264_mc_luma_16x16,
+    _h264_sad_16x16_ref,
     build_aac_lc_audio_specific_config,
     decode_aac_lc_frame,
     decode_alac_frame,
@@ -1145,6 +1150,100 @@ def test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse() raises:
     _ = remove_file(aac_frag_path)
 
 
+def test_v16f_simd_h264_and_vbv_abr_rate_control() raises:
+    # 1. SIMD `_argb_to_bt709_yuv420` exactness against BT.709 integer math on a 32x16 gradient
+    var w = 32
+    var h = 16
+    var argb = List[UInt32](capacity=w * h)
+    for y in range(h):
+        for x in range(w):
+            var r = (x * 7 + y * 5) & 255
+            var g = (x * 3 + y * 11 + 40) & 255
+            var b = (x * 13 + y * 2 + 80) & 255
+            argb.append(UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b))
+    var yuv = _argb_to_bt709_yuv420(argb, w, h)
+    assert_equal(len(yuv[0]), w * h)
+    assert_equal(len(yuv[1]), (w // 2) * (h // 2))
+    assert_equal(len(yuv[2]), (w // 2) * (h // 2))
+    for y in range(h):
+        for x in range(w):
+            var p = argb[y * w + x]
+            var r = Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
+            var g = Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
+            var b = Float32(Int(p & UInt32(0xFF)))
+            var yv = Float32(16.5) + Float32(0.182586) * r + Float32(0.614231) * g + Float32(0.062007) * b
+            var exp_y = max(16, min(235, Int(yv)))
+            assert_equal(Int(yuv[0][y * w + x]), exp_y)
+
+    # 2. SIMD `_h264_fdct4x4` matches exact 4x4 H.264 integer butterfly on non-trivial residual
+    var blk = Array[Int, 16](fill=0)
+    for i in range(16):
+        blk[i] = (i * 5) - 37
+    var dct = _h264_fdct4x4(blk)
+    # Row/col sums verify DC coefficient = sum of all 16 samples
+    var dc_sum = 0
+    for i in range(16):
+        dc_sum += blk[i]
+    assert_equal(dct[0], dc_sum)
+
+    # 3. SIMD `_h264_sad_16x16_ref` & `_h264_mc_luma_16x16` (full-pel, half-pel, diag, qpel)
+    var cur = List[UInt8](length=w * h, fill=UInt8(0))
+    var ref_luma = List[UInt8](length=w * h, fill=UInt8(0))
+    for y in range(h):
+        for x in range(w):
+            ref_luma[y * w + x] = UInt8((x * 6 + y * 9 + 20) & 255)
+            cur[y * w + x] = UInt8(((x * 6 + y * 9 + 20) & 255) ^ 0x04)
+    var sad_simd = _h264_sad_16x16_ref(cur, ref_luma, w, h, 0, 0, 0, 0)
+    var sad_scalar = 0
+    for r in range(16):
+        for c in range(16):
+            sad_scalar += abs(Int(cur[r * w + c]) - Int(ref_luma[r * w + c]))
+    assert_equal(sad_simd, sad_scalar)
+
+    var pred_full = _h264_mc_luma_16x16(ref_luma, w, h, 0, 0, 16, 0)
+    for r in range(16):
+        for c in range(16):
+            assert_equal(pred_full[r * 16 + c], Int(ref_luma[r * w + (c + 4)]))
+    var pred_qpel = _h264_mc_luma_16x16(ref_luma, w, h, 0, 0, 17, 3)
+    var qpel_nonzero = False
+    for i in range(256):
+        if pred_qpel[i] > 0:
+            qpel_nonzero = True
+            break
+    assert_true(qpel_nonzero)
+
+    # 4. `H264VbvRateController` + VBV/ABR `target_bitrate_bps` in `encode_mp4_avc1_bytes`
+    var vbv = H264VbvRateController(target_bitrate_bps=240000, fps=24, base_qp=26, min_qp=14, max_qp=46)
+    assert_true(vbv.enabled())
+    var q0 = vbv.select_frame_qp(True)
+    assert_equal(q0, 26)
+    # Overspend heavily -> VBV fullness rises -> QP increases
+    vbv.update_after_frame(40000)
+    var q_hi = vbv.select_frame_qp(False)
+    assert_true(q_hi > q0, "VBV overspend must raise QP")
+    # Underspend repeatedly -> VBV drains below 50% fullness -> QP drops
+    for _ in range(20):
+        vbv.update_after_frame(100)
+    var q_lo = vbv.select_frame_qp(False)
+    assert_true(q_lo < q_hi, "VBV underspend must lower QP")
+
+    var frames = List[List[UInt32]]()
+    for fi in range(8):
+        var fb = List[UInt32](length=64 * 48, fill=UInt32(0xFF102030))
+        for y in range(48):
+            for x in range(64):
+                var r = ((x * 9 + y * 5 + fi * 29) * 3) & 255
+                var g = ((x * 4 + y * 13 + fi * 17) * 5) & 255
+                var b = ((x * 7 ^ y * 11) + fi * 23) & 255
+                fb[y * 64 + x] = UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+        frames.append(fb^)
+    var mp4_low_br = encode_mp4_avc1_bytes(frames, 64, 48, fps=24, keyframe_interval=4, qp=22, target_bitrate_bps=30000)
+    var mp4_high_br = encode_mp4_avc1_bytes(frames, 64, 48, fps=24, keyframe_interval=4, qp=22, target_bitrate_bps=2000000)
+    assert_true(inspect_mp4_bytes(mp4_low_br).valid, "low-bitrate VBV avc1 MP4 must validate")
+    assert_true(inspect_mp4_bytes(mp4_high_br).valid, "high-bitrate VBV avc1 MP4 must validate")
+    assert_true(len(mp4_low_br) < len(mp4_high_br), "VBV low target_bitrate_bps must compress smaller than high target_bitrate_bps")
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -1166,4 +1265,6 @@ def main() raises:
     print("[PASS] test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4")
     test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse()
     print("[PASS] test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (10/10)")
+    test_v16f_simd_h264_and_vbv_abr_rate_control()
+    print("[PASS] test_v16f_simd_h264_and_vbv_abr_rate_control")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (11/11)")

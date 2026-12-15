@@ -1344,9 +1344,10 @@ struct PagedTerrainTile(Copyable, Movable):
                 var odd_x = (jx & 1) != 0 and jx > 0 and jx < gx_count - 1
                 var odd_z = (jz & 1) != 0 and jz > 0 and jz < gz_count - 1
                 if odd_x and odd_z:
-                    var h00 = self.heights[self.core_idx(max(0, cx - step), max(0, cz - step))]
-                    var h11 = self.heights[self.core_idx(min(self.core_size, cx + step), min(self.core_size, cz + step))]
-                    morph_dh = (h00 + h11) * Float32(0.5) - h_base
+                    # Coarse quad diagonal matches `(i01, i10)` triangulation below (#077)
+                    var h01 = self.heights[self.core_idx(max(0, cx - step), min(self.core_size, cz + step))]
+                    var h10 = self.heights[self.core_idx(min(self.core_size, cx + step), max(0, cz - step))]
+                    morph_dh = (h01 + h10) * Float32(0.5) - h_base
                 elif odd_x:
                     var hl = self.heights[self.core_idx(max(0, cx - step), cz)]
                     var hr = self.heights[self.core_idx(min(self.core_size, cx + step), cz)]

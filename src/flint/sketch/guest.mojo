@@ -54,9 +54,7 @@ from flint.physics.plugin import (
     TearableClothComponent,
     TearableRopeComponent,
 )
-from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
-from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
-from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
+from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -2398,232 +2396,27 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         sdf_mat: StageMaterial,
         sdf_pos: Vec3 = Vec3(),
     ) -> WorldRecipeOutput:
-        var out = recipe.evaluate()
-        if out.terrain_mesh.vertex_count() >= 3 and out.terrain_mesh.triangle_count() > 0:
-            if len(out.terrain_splats) == out.terrain_mesh.vertex_count():
-                _ = self.add_splat_mesh(out.terrain_mesh, out.terrain_splats, terrain_mat, name="recipe_terrain")
-            else:
-                _ = self.add(out.terrain_mesh, terrain_mat, name="recipe_terrain")
-        if out.road_mesh.vertex_count() >= 3 and out.road_mesh.triangle_count() > 0:
-            _ = self.add(out.road_mesh, road_mat, name="recipe_road")
-        if out.river_mesh.vertex_count() >= 3 and out.river_mesh.triangle_count() > 0:
-            _ = self.add(out.river_mesh, river_mat, name="recipe_river")
-        if out.bridge_mesh.vertex_count() >= 3 and out.bridge_mesh.triangle_count() > 0:
-            _ = self.add(out.bridge_mesh, bridge_mat, name="recipe_bridge")
-        if out.settlement_mesh.vertex_count() >= 3 and out.settlement_mesh.triangle_count() > 0:
-            if len(out.settlement_splats) == out.settlement_mesh.vertex_count():
-                _ = self.add_splat_mesh(
-                    out.settlement_mesh, out.settlement_splats, settlement_mat, name="recipe_settlement"
-                )
-            else:
-                _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
-        if out.urban_block_mesh.vertex_count() >= 3 and out.urban_block_mesh.triangle_count() > 0:
-            _ = self.add(out.urban_block_mesh, settlement_mat, name="recipe_urban_block")
-        if out.urban_block.windowbox_facade_mesh.triangle_count() > 0 and len(out.urban_block.windowbox_albedo_512) >= 512 * 512:
-            var wb_mat = StageMaterial.pbr(Vec3(0.85, 0.88, 0.92), roughness=Float32(0.24), metallic=Float32(0.12))
-            wb_mat.pending_albedo_px = out.urban_block.windowbox_albedo_512.copy()
-            wb_mat.pending_albedo_w = 512
-            wb_mat.pending_albedo_h = 512
-            if len(out.urban_block.windowbox_normal_512) >= 512 * 512:
-                wb_mat.pending_normal_px = out.urban_block.windowbox_normal_512.copy()
-                wb_mat.pending_normal_w = 512
-                wb_mat.pending_normal_h = 512
-            if len(out.urban_block.windowbox_orm_512) >= 512 * 512:
-                wb_mat.pending_orm_px = out.urban_block.windowbox_orm_512.copy()
-                wb_mat.pending_orm_w = 512
-                wb_mat.pending_orm_h = 512
-            if len(out.urban_block.windowbox_emissive_512) >= 512 * 512:
-                wb_mat.pending_emissive_px = out.urban_block.windowbox_emissive_512.copy()
-                wb_mat.pending_emissive_w = 512
-                wb_mat.pending_emissive_h = 512
-                wb_mat.asset.emissive = Vec3(1.0, 0.92, 0.78) * Float32(1.4)
-            _ = self.add(out.urban_block.windowbox_facade_mesh, wb_mat, name="recipe_urban_windowboxes")
-        if out.urban_block.billboard_sign_mesh.triangle_count() > 0 and len(out.urban_block.billboard_rgba_512) >= 512 * 512:
-            var bb_mat = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0), roughness=Float32(0.30), metallic=Float32(0.20))
-            bb_mat.pending_albedo_px = out.urban_block.billboard_rgba_512.copy()
-            bb_mat.pending_albedo_w = 512
-            bb_mat.pending_albedo_h = 512
-            bb_mat.pending_emissive_px = out.urban_block.billboard_rgba_512.copy()
-            bb_mat.pending_emissive_w = 512
-            bb_mat.pending_emissive_h = 512
-            bb_mat.asset.emissive = Vec3(1.0, 1.0, 1.0) * Float32(1.8)
-            _ = self.add(out.urban_block.billboard_sign_mesh, bb_mat, name="recipe_urban_billboards")
-        if out.city_program_mesh.vertex_count() >= 3 and out.city_program_mesh.triangle_count() > 0:
-            _ = self.add(out.city_program_mesh, settlement_mat, name="recipe_city_program")
-        if len(out.brush_level_material_meshes) > 0:
-            for bi in range(len(out.brush_level_material_meshes)):
-                ref bm = out.brush_level_material_meshes[bi]
-                if bm.vertex_count() >= 3 and bm.triangle_count() > 0:
-                    var mname = (
-                        out.brush_level_material_names[bi]
-                        if bi < len(out.brush_level_material_names)
-                        else String(bi)
-                    )
-                    _ = self.add(bm, settlement_mat, name="recipe_brush_" + mname)
-        elif out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
-            _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
-        if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
-            if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
-                _ = self.add_splat_mesh(
-                    out.sdf_prop_mesh, out.sdf_splats, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop"
-                )
-            else:
-                _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
-        var eco_scatter = out.scatter_result.copy()
-        var eco_biome = out.ecology_result.biome_name if out.ecology_result.biome_name.byte_length() > 0 else String("temperate")
-        if len(eco_scatter.instances) == 0 and len(out.ecology_result.plants) > 0:
-            eco_scatter = BiomeScatterResult(4)
-            for pi in range(len(out.ecology_result.plants)):
-                ref p = out.ecology_result.plants[pi]
-                eco_scatter.instances.append(
-                    BiomeInstance(
-                        Vec3(p.x, p.y, p.z),
-                        Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), p.yaw_rad),
-                        Vec3(p.scale, p.scale, p.scale),
-                        p.species_role,
-                        p.species_role,
-                        -1,
-                        Vec3(1.0, 1.0, 1.0),
-                        Vec3(0.0, 1.0, 0.0),
-                        p.age_years,
-                        p.canopy_radius,
-                        p.light_exposure,
-                        p.species_role,
-                    )
-                )
-        if len(eco_scatter.instances) > 0:
-            var prev_eco_n = Int(self.state_get_i64("__flint_guest_eco_n", Int64(0)))
-            for eh in range(max(0, prev_eco_n)):
-                var old_h = Int(self.state_get_i64("__flint_guest_eco_h_" + String(eh), Int64(-1)))
-                if old_h >= 0:
-                    _ = self.remove(old_h)
-            var active_cam = self.camera_eye()
-            _ = out.ecology_batches.build_batches(
-                eco_scatter,
-                eco_biome,
-                active_cam,
-                Float32(80.0),
-                Float32(120.0),
-                42,
-                True,
-            )
-            var bark_mat = StageMaterial.pbr(Vec3(0.38, 0.29, 0.22), roughness=Float32(0.88), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.bark_rgba_256) >= 256 * 256:
-                bark_mat.pending_albedo_px = out.ecology_batches.cache.bark_rgba_256.copy()
-                bark_mat.pending_albedo_w = 256
-                bark_mat.pending_albedo_h = 256
-            if len(out.ecology_batches.cache.bark_normal_rgba_256) >= 256 * 256:
-                bark_mat.pending_normal_px = out.ecology_batches.cache.bark_normal_rgba_256.copy()
-                bark_mat.pending_normal_w = 256
-                bark_mat.pending_normal_h = 256
-            var oak_mat = StageMaterial.pbr(Vec3(0.32, 0.50, 0.24), roughness=Float32(0.68), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.oak_sprig_rgba_512) >= 512 * 512:
-                oak_mat.pending_albedo_px = out.ecology_batches.cache.oak_sprig_rgba_512.copy()
-                oak_mat.pending_albedo_w = 512
-                oak_mat.pending_albedo_h = 512
-            if len(out.ecology_batches.cache.oak_sprig_normal_rgba_512) >= 512 * 512:
-                oak_mat.pending_normal_px = out.ecology_batches.cache.oak_sprig_normal_rgba_512.copy()
-                oak_mat.pending_normal_w = 512
-                oak_mat.pending_normal_h = 512
-            var conifer_mat = StageMaterial.pbr(Vec3(0.22, 0.38, 0.22), roughness=Float32(0.72), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.conifer_sprig_rgba_512) >= 512 * 512:
-                conifer_mat.pending_albedo_px = out.ecology_batches.cache.conifer_sprig_rgba_512.copy()
-                conifer_mat.pending_albedo_w = 512
-                conifer_mat.pending_albedo_h = 512
-            if len(out.ecology_batches.cache.conifer_sprig_normal_rgba_512) >= 512 * 512:
-                conifer_mat.pending_normal_px = out.ecology_batches.cache.conifer_sprig_normal_rgba_512.copy()
-                conifer_mat.pending_normal_w = 512
-                conifer_mat.pending_normal_h = 512
-            var palm_mat = StageMaterial.pbr(Vec3(0.38, 0.56, 0.24), roughness=Float32(0.62), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.palm_sprig_rgba_512) >= 512 * 512:
-                palm_mat.pending_albedo_px = out.ecology_batches.cache.palm_sprig_rgba_512.copy()
-                palm_mat.pending_albedo_w = 512
-                palm_mat.pending_albedo_h = 512
-            if len(out.ecology_batches.cache.palm_sprig_normal_rgba_512) >= 512 * 512:
-                palm_mat.pending_normal_px = out.ecology_batches.cache.palm_sprig_normal_rgba_512.copy()
-                palm_mat.pending_normal_w = 512
-                palm_mat.pending_normal_h = 512
-            var spawned_eco = List[Int]()
-            for bi in range(len(out.ecology_batches.batches)):
-                ref batch = out.ecology_batches.batches[bi]
-                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets) or len(batch.instances) == 0:
-                    continue
-                ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
-                var mats_list = List[Mat4](capacity=len(batch.instances))
-                for ii in range(len(batch.instances)):
-                    var tr = batch.instances[ii]
-                    var sc = max(Float32(0.25), tr.scale)
-                    mats_list.append(
-                        trs(
-                            Vec3(tr.x, tr.y, tr.z),
-                            Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
-                            Vec3(sc, sc, sc),
-                        )
-                    )
-                if batch.lod_state == PLANT_LOD_IMPOSTOR:
-                    var eff_grid_n = max(2, asset.impostor_grid_n)
-                    var ih = self.submit_impostor_visbuffer(
-                        mats_list,
-                        asset.impostor_radius,
-                        eff_grid_n,
-                        asset.impostor_rgba,
-                        asset.impostor_normal_rgba,
-                        asset.impostor_depth_rgba,
-                        asset.impostor_dim,
-                        asset.impostor_center,
-                        0,
-                    )
-                    if ih >= 0:
-                        spawned_eco.append(ih)
-                else:
-                    var leaf_mat = oak_mat.copy()
-                    if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
-                        leaf_mat = conifer_mat.copy()
-                    elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
-                        leaf_mat = palm_mat.copy()
-                    if asset.trunk_mesh.triangle_count() > 0:
-                        var th = self.instances(asset.trunk_mesh, bark_mat, mats_list)
-                        if th >= 0:
-                            spawned_eco.append(th)
-                    if asset.leaf_mesh.triangle_count() > 0:
-                        # Propagate `EcologyInstanceTransform.tint` into quantized guest foliage materials (#079)
-                        var tint_keys = List[Int]()
-                        var tint_rgb = List[Vec3]()
-                        var tint_buckets = List[List[Mat4]]()
-                        for ii in range(len(batch.instances)):
-                            var tr = batch.instances[ii]
-                            var t_r = max(Float32(0.05), min(Float32(2.0), tr.tint.x))
-                            var t_g = max(Float32(0.05), min(Float32(2.0), tr.tint.y))
-                            var t_b = max(Float32(0.05), min(Float32(2.0), tr.tint.z))
-                            var rq = Int(t_r * Float32(16.0) + Float32(0.5))
-                            var gq = Int(t_g * Float32(16.0) + Float32(0.5))
-                            var bq = Int(t_b * Float32(16.0) + Float32(0.5))
-                            var tkey = (rq << 16) | (gq << 8) | bq
-                            var b_found = -1
-                            for ti in range(len(tint_keys)):
-                                if tint_keys[ti] == tkey:
-                                    b_found = ti
-                                    break
-                            if b_found < 0:
-                                b_found = len(tint_keys)
-                                tint_keys.append(tkey)
-                                tint_rgb.append(Vec3(t_r, t_g, t_b))
-                                tint_buckets.append(List[Mat4]())
-                            tint_buckets[b_found].append(mats_list[ii].copy())
-                        for ti in range(len(tint_buckets)):
-                            var tinted_leaf = leaf_mat.copy()
-                            var tcol = tint_rgb[ti]
-                            tinted_leaf.base_color = Vec3(
-                                min(Float32(4.0), tinted_leaf.base_color.x * tcol.x),
-                                min(Float32(4.0), tinted_leaf.base_color.y * tcol.y),
-                                min(Float32(4.0), tinted_leaf.base_color.z * tcol.z),
-                            )
-                            var lh = self.instances(asset.leaf_mesh, tinted_leaf, tint_buckets[ti])
-                            if lh >= 0:
-                                spawned_eco.append(lh)
-            self.state_set_i64("__flint_guest_eco_n", Int64(len(spawned_eco)))
-            for eh in range(len(spawned_eco)):
-                self.state_set_i64("__flint_guest_eco_h_" + String(eh), Int64(spawned_eco[eh]))
+        var out = WorldRecipeOutput()
+        if not self._valid():
+            return out^
+        var d_ter = GuestMaterialDesc(); _fill_mat_desc(terrain_mat, d_ter)
+        var d_rd = GuestMaterialDesc(); _fill_mat_desc(road_mat, d_rd)
+        var d_rv = GuestMaterialDesc(); _fill_mat_desc(river_mat, d_rv)
+        var d_br = GuestMaterialDesc(); _fill_mat_desc(bridge_mat, d_br)
+        var d_st = GuestMaterialDesc(); _fill_mat_desc(settlement_mat, d_st)
+        var d_sd = GuestMaterialDesc(); _fill_mat_desc(sdf_mat, d_sd)
+        _ = self._bridge()[unsafe_offset=0].v6_ext.add_world_recipe(
+            self._host_ctx,
+            Int(Pointer(to=recipe)),
+            Int(Pointer(to=out)),
+            Pointer(to=d_ter).unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=d_rd).unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=d_rv).unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=d_br).unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=d_st).unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=d_sd).unsafe_origin_cast[MutAnyOrigin](),
+            sdf_pos,
+        )
         return out^
 
     def add_cloth(

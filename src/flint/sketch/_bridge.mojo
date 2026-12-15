@@ -534,6 +534,18 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Vec3,
         Int,
     ) thin abi("C") -> Int
+    var add_world_recipe: def(
+        Int,
+        Int,
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Vec3,
+    ) thin abi("C") -> Int32
 # END GENERATED SKETCH BRIDGE V6
 
 

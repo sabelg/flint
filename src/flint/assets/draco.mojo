@@ -2869,3 +2869,440 @@ def decode_draco_mesh(
         _compute_flat_normals_draco(mesh)
     mesh.ensure_bounds()
     return (True, mesh^)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Mojo Draco v2.2 Encoder (Sequential Connectivity + Delta/rANS Coding, #065)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def _zigzag_encode_i32(v: Int32) -> UInt32:
+    var i64 = Int64(v)
+    if i64 >= Int64(0):
+        return UInt32(i64 << Int64(1))
+    return UInt32(((-i64) << Int64(1)) - Int64(1))
+
+
+@always_inline
+def _draco_u32_bit_length(v: UInt32) -> Int:
+    var x = v
+    var bits = 0
+    while x != UInt32(0):
+        bits += 1
+        x >>= UInt32(1)
+    return bits
+
+
+def _draco_write_u16_le(mut out: List[UInt8], v: Int):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+def _draco_write_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _draco_write_f32_le(mut out: List[UInt8], v: Float32):
+    var clean = v if isfinite(v) else Float32(0.0)
+    _draco_write_u32_le(out, bitcast[DType.uint32](clean))
+
+
+def _draco_write_uleb128_u32(mut out: List[UInt8], value: Int):
+    var v = UInt64(max(0, value))
+    while True:
+        var b = UInt8(v & UInt64(0x7F))
+        v >>= UInt64(7)
+        if v != UInt64(0):
+            out.append(b | UInt8(0x80))
+        else:
+            out.append(b)
+            break
+
+
+def _draco_write_uleb128_u64(mut out: List[UInt8], value: UInt64):
+    var v = value
+    while True:
+        var b = UInt8(v & UInt64(0x7F))
+        v >>= UInt64(7)
+        if v != UInt64(0):
+            out.append(b | UInt8(0x80))
+        else:
+            out.append(b)
+            break
+
+
+def _draco_rans_encode_symbols(
+    mut out: List[UInt8],
+    ref syms: List[Int],
+    num_symbols: Int,
+    precision_bits: Int = 12,
+):
+    """Encodes `syms` in `0..num_symbols-1` using Draco spec-compliant 12-bit rANS symbol coding."""
+    var precision = 1 << precision_bits
+    var l_base = UInt64(precision) * UInt64(4)
+    var counts = List[Int](length=num_symbols, fill=0)
+    var total_n = len(syms)
+    for i in range(total_n):
+        var s = max(0, min(num_symbols - 1, syms[i]))
+        counts[s] += 1
+
+    # Normalize counts to exact sum `precision` with >= 1 for every active symbol
+    var probs = List[Int](length=num_symbols, fill=0)
+    var active = 0
+    for s in range(num_symbols):
+        if counts[s] > 0:
+            active += 1
+    if active == 0:
+        probs[0] = precision
+    else:
+        var sum_p = 0
+        var best_s = 0
+        var best_c = -1
+        for s in range(num_symbols):
+            if counts[s] > 0:
+                var p = Int((Int64(counts[s]) * Int64(precision)) // Int64(total_n))
+                if p < 1:
+                    p = 1
+                probs[s] = p
+                sum_p += p
+                if counts[s] > best_c:
+                    best_c = counts[s]
+                    best_s = s
+        if sum_p < precision:
+            probs[best_s] += precision - sum_p
+        elif sum_p > precision:
+            var excess = sum_p - precision
+            while excess > 0:
+                var reduced = False
+                for s in range(num_symbols):
+                    if probs[s] > 1 and excess > 0:
+                        var take = min(excess, probs[s] - 1)
+                        probs[s] -= take
+                        excess -= take
+                        reduced = True
+                if not reduced:
+                    break
+
+    var cum_probs = List[Int](length=num_symbols, fill=0)
+    var acc_p = 0
+    for s in range(num_symbols):
+        cum_probs[s] = acc_p
+        acc_p += probs[s]
+
+    # Write rANS probability table (zero-run tok=3, 6-bit tok=0, 14-bit tok=1)
+    var si = 0
+    while si < num_symbols:
+        if probs[si] == 0:
+            var run = 0
+            while si + run < num_symbols and probs[si + run] == 0 and run < 64:
+                run += 1
+            out.append(UInt8(((run - 1) << 2) | 3))
+            si += run
+        else:
+            var p = probs[si]
+            if p < 64:
+                out.append(UInt8((p << 2) | 0))
+            else:
+                out.append(UInt8(((p & 0x3F) << 2) | 1))
+                out.append(UInt8((p >> 6) & 0xFF))
+            si += 1
+
+    # Backward rANS coding loop (`state in [l_base, l_base * 256)`)
+    var state = l_base
+    var buf = List[UInt8](capacity=max(16, total_n))
+    var renorm_scale = (l_base >> UInt64(precision_bits)) << UInt64(8)  # 4 * 256 = 1024
+    var prec_u64 = UInt64(precision)
+    var idx = total_n - 1
+    while idx >= 0:
+        var s = max(0, min(num_symbols - 1, syms[idx]))
+        var p = UInt64(probs[s])
+        var c = UInt64(cum_probs[s])
+        var x_max = renorm_scale * p
+        while state >= x_max:
+            buf.append(UInt8(state & UInt64(0xFF)))
+            state >>= UInt64(8)
+        state = (state // p) * prec_u64 + (state % p) + c
+        idx -= 1
+
+    # Flush final state header `(raw_state = state - l_base)` matching `_RAnsSymbolDecoder.build`
+    var raw_state = state - l_base
+    var x = 0
+    if raw_state >= UInt64(1 << 22):
+        x = 3
+    elif raw_state >= UInt64(1 << 14):
+        x = 2
+    elif raw_state >= UInt64(64):
+        x = 1
+    for j in range(x):
+        buf.append(UInt8((raw_state >> UInt64(8 * j)) & UInt64(0xFF)))
+    buf.append(UInt8((x << 6) | Int((raw_state >> UInt64(8 * x)) & UInt64(0x3F))))
+
+    _draco_write_uleb128_u64(out, UInt64(len(buf)))
+    for bi in range(len(buf)):
+        out.append(buf[bi])
+
+
+def _encode_symbols_tagged(
+    mut out: List[UInt8],
+    ref syms: List[UInt32],
+    num_values: Int,
+    num_components: Int,
+):
+    """Encodes `num_values * num_components` unsigned symbols via Draco `SYMBOL_CODING_TAGGED` (0)."""
+    out.append(UInt8(0))  # SYMBOL_CODING_TAGGED
+    var tags = List[Int](capacity=num_values)
+    var max_bl = 0
+    var total_bits = 0
+    for i in range(num_values):
+        var base = i * num_components
+        var bl = 0
+        for k in range(num_components):
+            var b = _draco_u32_bit_length(syms[base + k])
+            if b > bl:
+                bl = b
+        tags.append(bl)
+        if bl > max_bl:
+            max_bl = bl
+        total_bits += bl * num_components
+
+    var num_tag_syms = max(1, min(33, max_bl + 1))
+    _draco_write_uleb128_u32(out, num_tag_syms)
+    _draco_rans_encode_symbols(out, tags, num_tag_syms, precision_bits=12)
+
+    var need_bytes = (total_bits + 7) >> 3
+    var bit_buf = List[UInt8](length=need_bytes, fill=UInt8(0))
+    var bit_pos = 0
+    for i in range(num_values):
+        var bl = tags[i]
+        if bl == 0:
+            continue
+        var base = i * num_components
+        for k in range(num_components):
+            var v = syms[base + k]
+            for b in range(bl):
+                if ((v >> UInt32(b)) & UInt32(1)) != UInt32(0):
+                    bit_buf[bit_pos >> 3] |= UInt8(1 << (bit_pos & 7))
+                bit_pos += 1
+    for bi in range(need_bytes):
+        out.append(bit_buf[bi])
+
+
+def _encode_quantized_float_attr_phase1(
+    mut out: List[UInt8],
+    ref values: List[Float32],
+    vc: Int,
+    comp: Int,
+    quant_bits: Int,
+    mut out_mins: List[Float32],
+    mut out_range: Float32,
+):
+    """Quantizes float attribute into `[0, (1 << quant_bits) - 1]`, delta-predicts, and emits Phase 1 bytes."""
+    var bits = max(1, min(24, quant_bits))
+    var max_q = (1 << bits) - 1
+    out_mins = List[Float32](length=comp, fill=Float32(0.0))
+    var maxs = List[Float32](length=comp, fill=Float32(0.0))
+    for k in range(comp):
+        var v0 = values[k] if k < len(values) and isfinite(values[k]) else Float32(0.0)
+        out_mins[k] = v0
+        maxs[k] = v0
+    for i in range(vc):
+        var base = i * comp
+        for k in range(comp):
+            var v = values[base + k] if base + k < len(values) and isfinite(values[base + k]) else Float32(0.0)
+            if v < out_mins[k]:
+                out_mins[k] = v
+            if v > maxs[k]:
+                maxs[k] = v
+    var span = Float32(0.0)
+    for k in range(comp):
+        var d = maxs[k] - out_mins[k]
+        if d > span:
+            span = d
+    if not isfinite(span) or span < Float32(1.0e-7):
+        span = Float32(1.0)
+    out_range = span
+    var inv_delta = Float64(max_q) / Float64(span)
+
+    var prev = List[Int32](length=comp, fill=Int32(0))
+    var syms = List[UInt32](capacity=vc * comp)
+    for i in range(vc):
+        var base = i * comp
+        for k in range(comp):
+            var v = values[base + k] if base + k < len(values) and isfinite(values[base + k]) else Float32(0.0)
+            var qf = (Float64(v) - Float64(out_mins[k])) * inv_delta
+            var qi = Int(floor(qf + 0.5))
+            if qi < 0:
+                qi = 0
+            elif qi > max_q:
+                qi = max_q
+            var q32 = Int32(qi)
+            var diff = q32 - prev[k]
+            prev[k] = q32
+            syms.append(_zigzag_encode_i32(diff))
+
+    out.append(UInt8(0))  # pred_scheme = _PRED_DIFFERENCE (0)
+    out.append(UInt8(0))  # pred_trans  = _TRANS_NONE (0)
+    out.append(UInt8(1))  # compressed  = 1
+    _encode_symbols_tagged(out, syms, vc, comp)
+
+
+def encode_draco_mesh(
+    mesh: NativeMesh,
+    pos_bits: Int = 14,
+    norm_bits: Int = 10,
+    uv_bits: Int = 12,
+) -> List[UInt8]:
+    """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream (`DRACO` magic +
+    sequential delta/rANS compressed connectivity + quantized attribute delta/rANS coding)
+    that round-trips cleanly through `decode_draco_raw` & `decode_draco_mesh` (#065)."""
+    var out = List[UInt8]()
+    var vc = mesh.vertex_count()
+    if vc <= 0 or vc > _DRACO_MAX_VERTS:
+        return out^
+
+    var has_idx = len(mesh.indices) >= 3
+    var num_faces = (len(mesh.indices) // 3) if has_idx else (vc // 3)
+    if num_faces <= 0 or num_faces > _DRACO_MAX_FACES:
+        return out^
+
+    var p_bits = max(2, min(24, pos_bits))
+    var n_bits = max(2, min(20, norm_bits))
+    var u_bits = max(2, min(20, uv_bits))
+
+    var has_normals = len(mesh.normals) >= vc * 3
+    var has_uvs = len(mesh.texcoords) >= vc * 2
+    var has_colors = False
+    if len(mesh.colors) >= vc * 4:
+        for ci in range(vc * 4):
+            if mesh.colors[ci] != UInt8(255):
+                has_colors = True
+                break
+
+    out.reserve(max(64, vc * 8 + num_faces * 4))
+
+    # 1. 11-byte Draco v2.2 Header
+    out.append(UInt8(0x44))  # 'D'
+    out.append(UInt8(0x52))  # 'R'
+    out.append(UInt8(0x41))  # 'A'
+    out.append(UInt8(0x43))  # 'C'
+    out.append(UInt8(0x4F))  # 'O'
+    out.append(UInt8(2))     # version_major = 2
+    out.append(UInt8(2))     # version_minor = 2
+    out.append(UInt8(DRACO_ENC_TRIANGULAR_MESH))  # encoder_type = 1
+    out.append(UInt8(DRACO_MESH_SEQUENTIAL))      # encoder_method = 0
+    _draco_write_u16_le(out, 0)                   # flags = 0 (no metadata)
+
+    # 2. Sequential Compressed Connectivity (`idx_method = 0`)
+    _draco_write_uleb128_u32(out, num_faces)
+    _draco_write_uleb128_u32(out, vc)
+    out.append(UInt8(0))  # SEQUENTIAL_COMPRESSED_INDICES
+    var total_idx = num_faces * 3
+    var idx_syms = List[UInt32](capacity=total_idx)
+    var last_idx = 0
+    for i in range(total_idx):
+        var vi = mesh.indices[i] if has_idx else i
+        if vi < 0:
+            vi = 0
+        elif vi >= vc:
+            vi = vc - 1
+        var delta = Int32(vi - last_idx)
+        last_idx = vi
+        idx_syms.append(_zigzag_encode_i32(delta))
+    _encode_symbols_tagged(out, idx_syms, total_idx, 1)
+
+    # 3. Attribute Decoder Header (1 sequential decoder)
+    out.append(UInt8(1))  # n_dec = 1
+    var n_attrs = 1 + (1 if has_normals else 0) + (1 if has_uvs else 0) + (1 if has_colors else 0)
+    out.append(UInt8(n_attrs))
+
+    # Attribute descriptors: (type, data_type, components, normalized, unique_id)
+    # unique_id: POSITION=0, NORMAL=1, TEXCOORD_0=2, COLOR_0=3
+    out.append(UInt8(DRACO_ATTR_POSITION))
+    out.append(UInt8(DRACO_DT_FLOAT32))
+    out.append(UInt8(3))
+    out.append(UInt8(0))
+    _draco_write_uleb128_u32(out, 0)
+
+    if has_normals:
+        out.append(UInt8(DRACO_ATTR_NORMAL))
+        out.append(UInt8(DRACO_DT_FLOAT32))
+        out.append(UInt8(3))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, 1)
+
+    if has_uvs:
+        out.append(UInt8(DRACO_ATTR_TEX_COORD))
+        out.append(UInt8(DRACO_DT_FLOAT32))
+        out.append(UInt8(2))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, 2)
+
+    if has_colors:
+        out.append(UInt8(DRACO_ATTR_COLOR))
+        out.append(UInt8(DRACO_DT_UINT8))
+        out.append(UInt8(4))
+        out.append(UInt8(1))
+        _draco_write_uleb128_u32(out, 3)
+
+    # Sequential attribute encoder types
+    out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # POSITION
+    if has_normals:
+        out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # NORMAL
+    if has_uvs:
+        out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # TEXCOORD_0
+    if has_colors:
+        out.append(UInt8(_SEQ_ENC_INTEGER))       # COLOR_0
+
+    # 4. Phase 1: Portable Predicted Attributes (delta + rANS tagged symbols)
+    var pos_mins = List[Float32]()
+    var pos_range = Float32(1.0)
+    _encode_quantized_float_attr_phase1(out, mesh.positions, vc, 3, p_bits, pos_mins, pos_range)
+
+    var norm_mins = List[Float32]()
+    var norm_range = Float32(1.0)
+    if has_normals:
+        _encode_quantized_float_attr_phase1(out, mesh.normals, vc, 3, n_bits, norm_mins, norm_range)
+
+    var uv_mins = List[Float32]()
+    var uv_range = Float32(1.0)
+    if has_uvs:
+        _encode_quantized_float_attr_phase1(out, mesh.texcoords, vc, 2, u_bits, uv_mins, uv_range)
+
+    if has_colors:
+        var c_prev = List[Int32](length=4, fill=Int32(0))
+        var c_syms = List[UInt32](capacity=vc * 4)
+        for i in range(vc):
+            var base = i * 4
+            for k in range(4):
+                var cv = Int32(mesh.colors[base + k])
+                var diff = cv - c_prev[k]
+                c_prev[k] = cv
+                c_syms.append(_zigzag_encode_i32(diff))
+        out.append(UInt8(0))  # _PRED_DIFFERENCE
+        out.append(UInt8(0))  # _TRANS_NONE
+        out.append(UInt8(1))  # compressed
+        _encode_symbols_tagged(out, c_syms, vc, 4)
+
+    # 5. Phase 2: Attribute Transform Metadata (quantization mins/range/bits)
+    for k in range(3):
+        _draco_write_f32_le(out, pos_mins[k])
+    _draco_write_f32_le(out, pos_range)
+    out.append(UInt8(p_bits))
+
+    if has_normals:
+        for k in range(3):
+            _draco_write_f32_le(out, norm_mins[k])
+        _draco_write_f32_le(out, norm_range)
+        out.append(UInt8(n_bits))
+
+    if has_uvs:
+        for k in range(2):
+            _draco_write_f32_le(out, uv_mins[k])
+        _draco_write_f32_le(out, uv_range)
+        out.append(UInt8(u_bits))
+
+    return out^

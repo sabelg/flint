@@ -27,9 +27,9 @@ from flint.assets.flrp_ghost import (
 )
 from flint.assets.json import parse_json
 from flint.assets.replay_stream import CameraPathKnot
-from flint.core.detmath import f32_bits, f32_from_bits
+from flint.core.detmath import det_atan2, f32_bits, f32_from_bits
 from flint.core.detsort import mix64
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.net.rep_graph import ReplicationGraph
 from flint.net.room import RoomCode
@@ -439,7 +439,7 @@ struct DvrRingBuffer(Movable):
             cw.integer(len(frame.entities))
             for i in range(len(frame.entities)):
                 var e = frame.entities[i]
-                cw.u32(UInt32(e.net_id))
+                cw.u32(e.full_net_id())
                 cw.vec3(e.pos)
                 cw.f32(e.yaw)
                 cw.u8(e.anim_state)
@@ -506,7 +506,7 @@ struct DvrRingBuffer(Movable):
             t0 = t1
             t1 = tmp
 
-        var net_ids = List[UInt16]()
+        var net_ids = List[UInt32]()
         var tracks = List[GhostTrack]()
         var origin_ms = Float64(-1.0)
         for tk in range(t0, t1 + 1):
@@ -518,17 +518,18 @@ struct DvrRingBuffer(Movable):
             var rel_s = Float32(max(0.0, (fr.time_ms - origin_ms) * 0.001))
             for ei in range(len(fr.entities)):
                 var ent = fr.entities[ei]
+                var fid = ent.full_net_id()
                 var found = -1
                 for ni in range(len(net_ids)):
-                    if net_ids[ni] == ent.net_id:
+                    if net_ids[ni] == fid:
                         found = ni
                         break
                 if found < 0:
                     if len(net_ids) >= max(1, max_tracks):
                         continue
                     found = len(net_ids)
-                    net_ids.append(ent.net_id)
-                    tracks.append(GhostTrack("entity_" + String(ent.net_id), self.tick_hz, seed))
+                    net_ids.append(fid)
+                    tracks.append(GhostTrack("entity_" + String(fid), self.tick_hz, seed))
                 tracks[found].record(rel_s, ent.pos, ent.yaw)
 
         var flrp = encode_flrp_ghost_v4(tracks, quantized=True, max_bytes=MAX_GHOST_URL_BYTES)
@@ -615,6 +616,13 @@ struct SpectatorSlot(Copyable, Movable):
         self.bytes_sent = 0
 
 
+@always_inline
+def _sf_quat_to_yaw(q: Quat) -> Float32:
+    var siny = Float32(2.0) * (q.w * q.y + q.x * q.z)
+    var cosy = Float32(1.0) - Float32(2.0) * (q.y * q.y + q.z * q.z)
+    return _sf_fin(det_atan2(siny, cosy), Float32(0.0))
+
+
 struct SpectatorFanoutChannel(Movable):
     """O(1)-encode ring-buffer broadcast channel supporting 200+ concurrent read-only spectators
     with 30 s 3D DVR scrub/rewind, `#ghost=` clipping, and 'Fork Here' timeline exports."""
@@ -623,6 +631,8 @@ struct SpectatorFanoutChannel(Movable):
     var active_count: Int
     var next_spectator_id: Int
     var dvr: DvrRingBuffer
+    var required_room_token: UInt64
+    var rejected_room_tokens: Int
     var total_ticks_encoded: Int
     var total_fanout_deliveries: UInt64
     var total_backpressure_drops: UInt64
@@ -639,6 +649,7 @@ struct SpectatorFanoutChannel(Movable):
         max_spectators: Int = SPECTATOR_DEFAULT_MAX,
         dvr_capacity_ticks: Int = DVR_DEFAULT_CAPACITY_TICKS,
         tick_hz: Int = DVR_DEFAULT_HZ,
+        required_room_token: UInt64 = 0,
     ):
         var cap = max(1, min(SPECTATOR_HARD_CAP, max_spectators))
         self.max_spectators = cap
@@ -648,6 +659,8 @@ struct SpectatorFanoutChannel(Movable):
         self.active_count = 0
         self.next_spectator_id = 1
         self.dvr = DvrRingBuffer(capacity=dvr_capacity_ticks, tick_hz=tick_hz)
+        self.required_room_token = required_room_token
+        self.rejected_room_tokens = 0
         self.total_ticks_encoded = 0
         self.total_fanout_deliveries = 0
         self.total_backpressure_drops = 0
@@ -659,6 +672,10 @@ struct SpectatorFanoutChannel(Movable):
         self.last_broadcast_wire_bytes = 0
         self.last_broadcast_ws_bytes = 0
 
+    def set_required_room_token(mut self, token: UInt64):
+        """Sets the required `room_token` (`0` disables enforcement; non-zero enforces exact match)."""
+        self.required_room_token = token
+
     def add_spectator(
         mut self,
         room_token: UInt64 = 0,
@@ -667,6 +684,9 @@ struct SpectatorFanoutChannel(Movable):
         tx_budget_bytes: Int = SPECTATOR_DEFAULT_TX_BUDGET_BYTES,
     ) -> Int:
         """Subscribes a read-only spectator (up to `max_spectators` >= 200); returns `spectator_id` or `-1`."""
+        if self.required_room_token != UInt64(0) and room_token != self.required_room_token:
+            self.rejected_room_tokens += 1
+            return -1
         for i in range(self.max_spectators):
             if not self.spectators[i].active:
                 var sid = self.next_spectator_id
@@ -880,7 +900,7 @@ struct SpectatorFanoutChannel(Movable):
                 CinemaEntityDelta.from_net_id32(
                     UInt32(u.net_id & 0xFFFFFFFF),
                     u.pos,
-                    Float32(0.0),
+                    _sf_quat_to_yaw(u.rot),
                     u.tier,
                     UInt8(u.state_flags & UInt32(0xFF)),
                 )
@@ -1017,14 +1037,27 @@ struct SpectatorFanoutChannel(Movable):
                 )
                 if is_spec_join:
                     var sid = self.find_spectator_by_endpoint(ep)
+                    var tok = UInt64(max(0, doc.integer(doc.object_get(root, "room_token"), 0)))
+                    var rc_str = doc.text(doc.object_get(root, "room"), "")
+                    if rc_str.byte_length() == 0 and gw.ws.conns[slot].room_code.byte_length() >= 6:
+                        rc_str = gw.ws.conns[slot].room_code
+                    if tok == UInt64(0) and rc_str.byte_length() >= 6:
+                        var parsed_rc = RoomCode.parse(rc_str)
+                        if parsed_rc[0]:
+                            tok = parsed_rc[1].session_token()
                     if sid < 0:
-                        var tok = UInt64(max(0, doc.integer(doc.object_get(root, "room_token"), 0)))
-                        var rc_str = doc.text(doc.object_get(root, "room"), "")
-                        if rc_str.byte_length() >= 6:
-                            var parsed_rc = RoomCode.parse(rc_str)
-                            if parsed_rc[0]:
-                                tok = parsed_rc[1].session_token()
                         sid = self.add_spectator(room_token=tok, ws_endpoint=ep, has_ws_endpoint=True)
+                    if sid < 0:
+                        var reason = (
+                            "invalid_room_token"
+                            if (self.required_room_token != UInt64(0) and tok != self.required_room_token)
+                            else "room_full"
+                        )
+                        _ = gw.ws.send_text(
+                            ep, '{"type":"spectator_rejected","reason":"' + reason + '"}'
+                        )
+                        handled += 1
+                        continue
                     var resp = (
                         '{"type":"spectator_joined","spectator_id":'
                         + String(sid)
@@ -1068,10 +1101,28 @@ struct SpectatorFanoutChannel(Movable):
                 var sid = self.find_spectator_by_endpoint(ep)
                 if sid < 0:
                     var explicit_sid = doc.integer(doc.object_get(root, "spectator_id"), -1)
-                    if explicit_sid >= 0 and self._find_slot(explicit_sid) >= 0:
+                    var explicit_idx = self._find_slot(explicit_sid) if explicit_sid >= 0 else -1
+                    if explicit_idx >= 0 and (
+                        self.required_room_token == UInt64(0)
+                        or self.spectators[explicit_idx].room_token == self.required_room_token
+                    ):
                         sid = explicit_sid
                     else:
-                        sid = self.add_spectator(room_token=UInt64(0), ws_endpoint=ep, has_ws_endpoint=True)
+                        var cmd_tok = UInt64(max(0, doc.integer(doc.object_get(root, "room_token"), 0)))
+                        var cmd_rc = doc.text(doc.object_get(root, "room"), "")
+                        if cmd_rc.byte_length() == 0 and gw.ws.conns[slot].room_code.byte_length() >= 6:
+                            cmd_rc = gw.ws.conns[slot].room_code
+                        if cmd_tok == UInt64(0) and cmd_rc.byte_length() >= 6:
+                            var parsed_cmd_rc = RoomCode.parse(cmd_rc)
+                            if parsed_cmd_rc[0]:
+                                cmd_tok = parsed_cmd_rc[1].session_token()
+                        sid = self.add_spectator(room_token=cmd_tok, ws_endpoint=ep, has_ws_endpoint=True)
+                if sid < 0:
+                    _ = gw.ws.send_text(
+                        ep, '{"type":"spectator_rejected","reason":"invalid_room_token"}'
+                    )
+                    handled += 1
+                    continue
 
                 if cmd == "dvr_seek":
                     var req_tick = doc.integer(doc.object_get(root, "tick"), self.dvr.latest_tick)

@@ -2,6 +2,7 @@
 from std.math import isfinite
 from flint.platform.os import write_bytes
 from flint.core.math import Mat4, Vec3
+from flint.assets.draco import encode_draco_mesh
 from flint.assets.glb_native import (
     GltfCamera,
     GltfMaterialExtension,
@@ -271,15 +272,22 @@ def encode_native_glb(
     quantize: Bool = False,
     compress_meshopt: Bool = False,
     scene_extras: GltfSceneExtras = GltfSceneExtras(),
+    compress_draco: Bool = False,
+    draco_pos_bits: Int = 14,
+    draco_norm_bits: Int = 10,
+    draco_uv_bits: Int = 12,
 ) -> List[UInt8]:
-    """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs, animations,
-    cameras, punctual lights, and KHR material extensions) into a standard GLB 2.0 binary.
+    """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs + morph tangents,
+    animations, cameras, punctual lights, material variants, and KHR material extensions) into a
+    standard GLB 2.0 binary.
 
     When `quantize=True`, enables `KHR_mesh_quantization` (INT16 SNORM positions with exact
     dequantizing node TRS on static meshes, INT8 SNORM normals/tangents, UINT16 UNORM `[0, 1]`
     UVs, and UINT16 indices when `vertex_count <= 65535`) for ~2x smaller geometry payloads.
     When `compress_meshopt=True`, compresses vertex attributes (`ATTRIBUTES` v1) and triangle
     indices (`TRIANGLES`) with `EXT_meshopt_compression`.
+    When `compress_draco=True`, compresses static mesh primitives with `KHR_draco_mesh_compression`
+    using Pure-Mojo Draco v2.2 encoding (`encode_draco_mesh`, #065).
     """
     var bin_data = List[UInt8]()
     var buffer_views = List[String]()
@@ -291,8 +299,8 @@ def encode_native_glb(
     var extensions_used = Dict[String, Bool]()
     var extensions_required = Dict[String, Bool]()
 
-    # Pre-compute shared quantization bounds for static meshes (no skins / no morph targets)
-    var can_quantize_pos = quantize and len(model.skins) == 0
+    # Pre-compute shared quantization bounds for static meshes (no skins / no morph targets / no Draco)
+    var can_quantize_pos = quantize and (not compress_draco) and len(model.skins) == 0
     if can_quantize_pos:
         for m_idx in range(len(model.meshes)):
             if len(model.meshes[m_idx].joints) > 0 or model.meshes[m_idx].morph_count > 0:
@@ -391,309 +399,392 @@ def encode_native_glb(
             prim_exports.append("")
             continue
 
-        # POSITION (VEC3 float32 or KHR_mesh_quantization INT16 SNORM + byteStride 8)
-        pad4(bin_data, 0)
-        var pos_off = len(bin_data)
-        var pos_acc: Int
-        if can_quantize_pos:
-            extensions_used["KHR_mesh_quantization"] = True
-            extensions_required["KHR_mesh_quantization"] = True
-            var qmin_x = 32767
-            var qmin_y = 32767
-            var qmin_z = 32767
-            var qmax_x = -32767
-            var qmax_y = -32767
-            var qmax_z = -32767
-            var inv_s = Float32(1.0) / q_scale
-            for v in range(vcount):
-                var px = mesh.positions[v * 3] if isfinite(mesh.positions[v * 3]) else Float32(0.0)
-                var py = mesh.positions[v * 3 + 1] if isfinite(mesh.positions[v * 3 + 1]) else Float32(0.0)
-                var pz = mesh.positions[v * 3 + 2] if isfinite(mesh.positions[v * 3 + 2]) else Float32(0.0)
-                var qx = _quant_snorm16((px - q_center.x) * inv_s)
-                var qy = _quant_snorm16((py - q_center.y) * inv_s)
-                var qz = _quant_snorm16((pz - q_center.z) * inv_s)
-                qmin_x = min(qmin_x, qx); qmin_y = min(qmin_y, qy); qmin_z = min(qmin_z, qz)
-                qmax_x = max(qmax_x, qx); qmax_y = max(qmax_y, qy); qmax_z = max(qmax_z, qz)
-                append_i16_le(bin_data, qx)
-                append_i16_le(bin_data, qy)
-                append_i16_le(bin_data, qz)
-                # 2-byte pad per vertex so VEC3 INT16 obeys 4-byte vertex attribute alignment
-                bin_data.append(0)
-                bin_data.append(0)
-            var pos_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                pos_off, vcount, 8, True, compress_meshopt,
-            )
-            pos_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(pos_bv)
-                + ', "componentType": 5122, "normalized": true, "count": ' + String(vcount)
-                + ', "type": "VEC3", "min": [' + String(qmin_x) + ", " + String(qmin_y) + ", " + String(qmin_z)
-                + '], "max": [' + String(qmax_x) + ", " + String(qmax_y) + ", " + String(qmax_z) + "]}"
-            )
-        else:
-            var min_x = Float32(0.0)
-            var min_y = Float32(0.0)
-            var min_z = Float32(0.0)
-            var max_x = Float32(0.0)
-            var max_y = Float32(0.0)
-            var max_z = Float32(0.0)
-            var has_pos = False
-            for v in range(vcount):
-                var px = mesh.positions[v * 3] if isfinite(mesh.positions[v * 3]) else Float32(0.0)
-                var py = mesh.positions[v * 3 + 1] if isfinite(mesh.positions[v * 3 + 1]) else Float32(0.0)
-                var pz = mesh.positions[v * 3 + 2] if isfinite(mesh.positions[v * 3 + 2]) else Float32(0.0)
-                if not has_pos:
-                    min_x = px; min_y = py; min_z = pz
-                    max_x = px; max_y = py; max_z = pz
-                    has_pos = True
-                else:
-                    min_x = min(min_x, px)
-                    min_y = min(min_y, py)
-                    min_z = min(min_z, pz)
-                    max_x = max(max_x, px)
-                    max_y = max(max_y, py)
-                    max_z = max(max_z, pz)
-                append_f32_le(bin_data, px)
-                append_f32_le(bin_data, py)
-                append_f32_le(bin_data, pz)
-            var pos_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                pos_off, vcount, 12, False, compress_meshopt,
-            )
-            pos_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(pos_bv)
-                + ', "componentType": 5126, "count": ' + String(vcount)
-                + ', "type": "VEC3", "min": [' + fmt_f32(min_x) + ", " + fmt_f32(min_y) + ", " + fmt_f32(min_z)
-                + '], "max": [' + fmt_f32(max_x) + ", " + fmt_f32(max_y) + ", " + fmt_f32(max_z) + "]}"
-            )
-
-        # NORMAL (VEC3 float32 or KHR_mesh_quantization INT8 SNORM + byteStride 4)
-        pad4(bin_data, 0)
-        var norm_off = len(bin_data)
-        var norm_acc: Int
-        if quantize:
-            extensions_used["KHR_mesh_quantization"] = True
-            extensions_required["KHR_mesh_quantization"] = True
-            for v in range(vcount):
-                var nx = mesh.normals[v * 3] if v * 3 + 2 < len(mesh.normals) else Float32(0)
-                var ny = mesh.normals[v * 3 + 1] if v * 3 + 2 < len(mesh.normals) else Float32(1)
-                var nz = mesh.normals[v * 3 + 2] if v * 3 + 2 < len(mesh.normals) else Float32(0)
-                var nvec = Vec3(nx, ny, nz).normalized()
-                if nvec.length_squared() < Float32(0.5):
-                    nvec = Vec3(0, 1, 0)
-                append_i8(bin_data, _quant_snorm8(nvec.x))
-                append_i8(bin_data, _quant_snorm8(nvec.y))
-                append_i8(bin_data, _quant_snorm8(nvec.z))
-                bin_data.append(0)  # 4-byte vertex stride alignment
-            var norm_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                norm_off, vcount, 4, True, compress_meshopt,
-            )
-            norm_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(norm_bv) + ', "componentType": 5120, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC3"}'
-            )
-        else:
-            for v in range(vcount):
-                var nx = mesh.normals[v * 3] if v * 3 + 2 < len(mesh.normals) else Float32(0)
-                var ny = mesh.normals[v * 3 + 1] if v * 3 + 2 < len(mesh.normals) else Float32(1)
-                var nz = mesh.normals[v * 3 + 2] if v * 3 + 2 < len(mesh.normals) else Float32(0)
-                append_f32_le(bin_data, nx)
-                append_f32_le(bin_data, ny)
-                append_f32_le(bin_data, nz)
-            var norm_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                norm_off, vcount, 12, False, compress_meshopt,
-            )
-            norm_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(norm_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC3"}'
-            )
-
-        # TEXCOORD_0 (VEC2 float32 or UINT16 UNORM when all UVs lie in [0, 1])
-        pad4(bin_data, 0)
-        var uv_off = len(bin_data)
-        var uv0_unit = quantize
-        if uv0_unit:
-            for v in range(vcount):
-                var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                if not isfinite(tu) or not isfinite(tv) or tu < Float32(0.0) or tu > Float32(1.0) or tv < Float32(0.0) or tv > Float32(1.0):
-                    uv0_unit = False
-                    break
-        var uv_acc: Int
-        if uv0_unit:
-            for v in range(vcount):
-                var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                append_u16_le(bin_data, _quant_unorm16(tu))
-                append_u16_le(bin_data, _quant_unorm16(tv))
-            var uv_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                uv_off, vcount, 4, False, compress_meshopt,
-            )
-            uv_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(uv_bv) + ', "componentType": 5123, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC2"}'
-            )
-        else:
-            for v in range(vcount):
-                var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
-                append_f32_le(bin_data, tu)
-                append_f32_le(bin_data, tv)
-            var uv_bv = _finalize_vertex_bv(
-                bin_data, buffer_views, extensions_used, extensions_required,
-                uv_off, vcount, 8, False, compress_meshopt,
-            )
-            uv_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(uv_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}'
-            )
-
-        # TANGENT (optional VEC4 float32 or KHR_mesh_quantization INT8 SNORM)
+        var pos_acc = -1
+        var norm_acc = -1
+        var uv_acc = -1
         var tang_acc = -1
-        if len(mesh.tangents) >= vcount * 4:
+        var uv1_acc = -1
+        var col_acc = -1
+        var idx_acc = -1
+        var draco_ext_json = String("")
+
+        var use_draco = (
+            compress_draco
+            and len(mesh.joints) == 0
+            and len(mesh.weights) == 0
+            and mesh.morph_count == 0
+        )
+        if use_draco:
+            var drc_bytes = encode_draco_mesh(mesh, draco_pos_bits, draco_norm_bits, draco_uv_bits)
+            if len(drc_bytes) > 0:
+                pad4(bin_data, 0)
+                var drc_off = len(bin_data)
+                for b in drc_bytes:
+                    bin_data.append(b)
+                var drc_len = len(drc_bytes)
+                pad4(bin_data, 0)
+                var drc_bv = len(buffer_views)
+                buffer_views.append(
+                    '{"buffer": 0, "byteOffset": ' + String(drc_off) + ', "byteLength": ' + String(drc_len) + "}"
+                )
+                extensions_used["KHR_draco_mesh_compression"] = True
+                extensions_required["KHR_draco_mesh_compression"] = True
+
+                var min_x = Float32(0.0)
+                var min_y = Float32(0.0)
+                var min_z = Float32(0.0)
+                var max_x = Float32(0.0)
+                var max_y = Float32(0.0)
+                var max_z = Float32(0.0)
+                for v in range(vcount):
+                    var px = mesh.positions[v * 3] if isfinite(mesh.positions[v * 3]) else Float32(0.0)
+                    var py = mesh.positions[v * 3 + 1] if isfinite(mesh.positions[v * 3 + 1]) else Float32(0.0)
+                    var pz = mesh.positions[v * 3 + 2] if isfinite(mesh.positions[v * 3 + 2]) else Float32(0.0)
+                    if v == 0:
+                        min_x = px; min_y = py; min_z = pz
+                        max_x = px; max_y = py; max_z = pz
+                    else:
+                        min_x = min(min_x, px); min_y = min(min_y, py); min_z = min(min_z, pz)
+                        max_x = max(max_x, px); max_y = max(max_y, py); max_z = max(max_z, pz)
+
+                pos_acc = len(accessors)
+                accessors.append(
+                    '{"componentType": 5126, "count": ' + String(vcount)
+                    + ', "type": "VEC3", "min": [' + fmt_f32(min_x) + ", " + fmt_f32(min_y) + ", " + fmt_f32(min_z)
+                    + '], "max": [' + fmt_f32(max_x) + ", " + fmt_f32(max_y) + ", " + fmt_f32(max_z) + "]}"
+                )
+                var drc_attrs = String('"POSITION": 0')
+                if len(mesh.normals) >= vcount * 3:
+                    norm_acc = len(accessors)
+                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC3"}')
+                    drc_attrs += ', "NORMAL": 1'
+                if len(mesh.texcoords) >= vcount * 2:
+                    uv_acc = len(accessors)
+                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}')
+                    drc_attrs += ', "TEXCOORD_0": 2'
+                if len(mesh.colors) >= vcount * 4:
+                    var d_nonwhite = False
+                    for c_i in range(vcount * 4):
+                        if mesh.colors[c_i] != 255:
+                            d_nonwhite = True
+                            break
+                    if d_nonwhite:
+                        col_acc = len(accessors)
+                        accessors.append(
+                            '{"componentType": 5121, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                        )
+                        drc_attrs += ', "COLOR_0": 3'
+                var d_icount = (len(mesh.indices) // 3) * 3 if len(mesh.indices) >= 3 else (vcount // 3) * 3
+                idx_acc = len(accessors)
+                accessors.append('{"componentType": 5125, "count": ' + String(d_icount) + ', "type": "SCALAR"}')
+                draco_ext_json = (
+                    ',"extensions":{"KHR_draco_mesh_compression":{"bufferView":'
+                    + String(drc_bv)
+                    + ',"attributes":{'
+                    + drc_attrs
+                    + "}}}"
+                )
+            else:
+                use_draco = False
+
+        if not use_draco:
+            # POSITION (VEC3 float32 or KHR_mesh_quantization INT16 SNORM + byteStride 8)
             pad4(bin_data, 0)
-            var tang_off = len(bin_data)
+            var pos_off = len(bin_data)
+            if can_quantize_pos:
+                extensions_used["KHR_mesh_quantization"] = True
+                extensions_required["KHR_mesh_quantization"] = True
+                var qmin_x = 32767
+                var qmin_y = 32767
+                var qmin_z = 32767
+                var qmax_x = -32767
+                var qmax_y = -32767
+                var qmax_z = -32767
+                var inv_s = Float32(1.0) / q_scale
+                for v in range(vcount):
+                    var px = mesh.positions[v * 3] if isfinite(mesh.positions[v * 3]) else Float32(0.0)
+                    var py = mesh.positions[v * 3 + 1] if isfinite(mesh.positions[v * 3 + 1]) else Float32(0.0)
+                    var pz = mesh.positions[v * 3 + 2] if isfinite(mesh.positions[v * 3 + 2]) else Float32(0.0)
+                    var qx = _quant_snorm16((px - q_center.x) * inv_s)
+                    var qy = _quant_snorm16((py - q_center.y) * inv_s)
+                    var qz = _quant_snorm16((pz - q_center.z) * inv_s)
+                    qmin_x = min(qmin_x, qx); qmin_y = min(qmin_y, qy); qmin_z = min(qmin_z, qz)
+                    qmax_x = max(qmax_x, qx); qmax_y = max(qmax_y, qy); qmax_z = max(qmax_z, qz)
+                    append_i16_le(bin_data, qx)
+                    append_i16_le(bin_data, qy)
+                    append_i16_le(bin_data, qz)
+                    # 2-byte pad per vertex so VEC3 INT16 obeys 4-byte vertex attribute alignment
+                    bin_data.append(0)
+                    bin_data.append(0)
+                var pos_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    pos_off, vcount, 8, True, compress_meshopt,
+                )
+                pos_acc = len(accessors)
+                accessors.append(
+                    '{"bufferView": ' + String(pos_bv)
+                    + ', "componentType": 5122, "normalized": true, "count": ' + String(vcount)
+                    + ', "type": "VEC3", "min": [' + String(qmin_x) + ", " + String(qmin_y) + ", " + String(qmin_z)
+                    + '], "max": [' + String(qmax_x) + ", " + String(qmax_y) + ", " + String(qmax_z) + "]}"
+                )
+            else:
+                var min_x = Float32(0.0)
+                var min_y = Float32(0.0)
+                var min_z = Float32(0.0)
+                var max_x = Float32(0.0)
+                var max_y = Float32(0.0)
+                var max_z = Float32(0.0)
+                var has_pos = False
+                for v in range(vcount):
+                    var px = mesh.positions[v * 3] if isfinite(mesh.positions[v * 3]) else Float32(0.0)
+                    var py = mesh.positions[v * 3 + 1] if isfinite(mesh.positions[v * 3 + 1]) else Float32(0.0)
+                    var pz = mesh.positions[v * 3 + 2] if isfinite(mesh.positions[v * 3 + 2]) else Float32(0.0)
+                    if not has_pos:
+                        min_x = px; min_y = py; min_z = pz
+                        max_x = px; max_y = py; max_z = pz
+                        has_pos = True
+                    else:
+                        min_x = min(min_x, px)
+                        min_y = min(min_y, py)
+                        min_z = min(min_z, pz)
+                        max_x = max(max_x, px)
+                        max_y = max(max_y, py)
+                        max_z = max(max_z, pz)
+                    append_f32_le(bin_data, px)
+                    append_f32_le(bin_data, py)
+                    append_f32_le(bin_data, pz)
+                var pos_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    pos_off, vcount, 12, False, compress_meshopt,
+                )
+                pos_acc = len(accessors)
+                accessors.append(
+                    '{"bufferView": ' + String(pos_bv)
+                    + ', "componentType": 5126, "count": ' + String(vcount)
+                    + ', "type": "VEC3", "min": [' + fmt_f32(min_x) + ", " + fmt_f32(min_y) + ", " + fmt_f32(min_z)
+                    + '], "max": [' + fmt_f32(max_x) + ", " + fmt_f32(max_y) + ", " + fmt_f32(max_z) + "]}"
+                )
+
+            # NORMAL (VEC3 float32 or KHR_mesh_quantization INT8 SNORM + byteStride 4)
+            pad4(bin_data, 0)
+            var norm_off = len(bin_data)
             if quantize:
                 extensions_used["KHR_mesh_quantization"] = True
                 extensions_required["KHR_mesh_quantization"] = True
                 for v in range(vcount):
-                    append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 0]))
-                    append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 1]))
-                    append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 2]))
-                    var tw = Float32(1.0) if mesh.tangents[v * 4 + 3] >= Float32(0.0) else Float32(-1.0)
-                    append_i8(bin_data, _quant_snorm8(tw))
-                var tang_bv = _finalize_vertex_bv(
+                    var nx = mesh.normals[v * 3] if v * 3 + 2 < len(mesh.normals) else Float32(0)
+                    var ny = mesh.normals[v * 3 + 1] if v * 3 + 2 < len(mesh.normals) else Float32(1)
+                    var nz = mesh.normals[v * 3 + 2] if v * 3 + 2 < len(mesh.normals) else Float32(0)
+                    var nvec = Vec3(nx, ny, nz).normalized()
+                    if nvec.length_squared() < Float32(0.5):
+                        nvec = Vec3(0, 1, 0)
+                    append_i8(bin_data, _quant_snorm8(nvec.x))
+                    append_i8(bin_data, _quant_snorm8(nvec.y))
+                    append_i8(bin_data, _quant_snorm8(nvec.z))
+                    bin_data.append(0)  # 4-byte vertex stride alignment
+                var norm_bv = _finalize_vertex_bv(
                     bin_data, buffer_views, extensions_used, extensions_required,
-                    tang_off, vcount, 4, False, compress_meshopt,
+                    norm_off, vcount, 4, True, compress_meshopt,
                 )
-                tang_acc = len(accessors)
+                norm_acc = len(accessors)
                 accessors.append(
-                    '{"bufferView": ' + String(tang_bv) + ', "componentType": 5120, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                    '{"bufferView": ' + String(norm_bv) + ', "componentType": 5120, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC3"}'
                 )
             else:
                 for v in range(vcount):
-                    append_f32_le(bin_data, mesh.tangents[v * 4 + 0])
-                    append_f32_le(bin_data, mesh.tangents[v * 4 + 1])
-                    append_f32_le(bin_data, mesh.tangents[v * 4 + 2])
-                    append_f32_le(bin_data, mesh.tangents[v * 4 + 3])
-                var tang_bv = _finalize_vertex_bv(
+                    var nx = mesh.normals[v * 3] if v * 3 + 2 < len(mesh.normals) else Float32(0)
+                    var ny = mesh.normals[v * 3 + 1] if v * 3 + 2 < len(mesh.normals) else Float32(1)
+                    var nz = mesh.normals[v * 3 + 2] if v * 3 + 2 < len(mesh.normals) else Float32(0)
+                    append_f32_le(bin_data, nx)
+                    append_f32_le(bin_data, ny)
+                    append_f32_le(bin_data, nz)
+                var norm_bv = _finalize_vertex_bv(
                     bin_data, buffer_views, extensions_used, extensions_required,
-                    tang_off, vcount, 16, False, compress_meshopt,
+                    norm_off, vcount, 12, False, compress_meshopt,
                 )
-                tang_acc = len(accessors)
+                norm_acc = len(accessors)
                 accessors.append(
-                    '{"bufferView": ' + String(tang_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                    '{"bufferView": ' + String(norm_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC3"}'
                 )
 
-        # TEXCOORD_1 (optional VEC2 float32)
-        var uv1_acc = -1
-        if len(mesh.texcoords1) >= vcount * 2:
+            # TEXCOORD_0 (VEC2 float32 or UINT16 UNORM when all UVs lie in [0, 1])
             pad4(bin_data, 0)
-            var uv1_off = len(bin_data)
-            for v in range(vcount):
-                append_f32_le(bin_data, mesh.texcoords1[v * 2 + 0])
-                append_f32_le(bin_data, mesh.texcoords1[v * 2 + 1])
-            var uv1_len = len(bin_data) - uv1_off
-            var uv1_bv = len(buffer_views)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(uv1_off) + ', "byteLength": ' + String(uv1_len) + ', "target": 34962}'
-            )
-            uv1_acc = len(accessors)
-            accessors.append(
-                '{"bufferView": ' + String(uv1_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}'
-            )
+            var uv_off = len(bin_data)
+            var uv0_unit = quantize
+            if uv0_unit:
+                for v in range(vcount):
+                    var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    if not isfinite(tu) or not isfinite(tv) or tu < Float32(0.0) or tu > Float32(1.0) or tv < Float32(0.0) or tv > Float32(1.0):
+                        uv0_unit = False
+                        break
+            if uv0_unit:
+                for v in range(vcount):
+                    var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    append_u16_le(bin_data, _quant_unorm16(tu))
+                    append_u16_le(bin_data, _quant_unorm16(tv))
+                var uv_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    uv_off, vcount, 4, False, compress_meshopt,
+                )
+                uv_acc = len(accessors)
+                accessors.append(
+                    '{"bufferView": ' + String(uv_bv) + ', "componentType": 5123, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC2"}'
+                )
+            else:
+                for v in range(vcount):
+                    var tu = mesh.texcoords[v * 2] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    var tv = mesh.texcoords[v * 2 + 1] if v * 2 + 1 < len(mesh.texcoords) else Float32(0)
+                    append_f32_le(bin_data, tu)
+                    append_f32_le(bin_data, tv)
+                var uv_bv = _finalize_vertex_bv(
+                    bin_data, buffer_views, extensions_used, extensions_required,
+                    uv_off, vcount, 8, False, compress_meshopt,
+                )
+                uv_acc = len(accessors)
+                accessors.append(
+                    '{"bufferView": ' + String(uv_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}'
+                )
 
-        # COLOR_0 (optional VEC4 normalized uint8 -> 5121 normalized)
-        var col_acc = -1
-        if len(mesh.colors) >= vcount * 4:
-            var has_nonwhite = False
-            for c_i in range(vcount * 4):
-                if mesh.colors[c_i] != 255:
-                    has_nonwhite = True
-                    break
-            if has_nonwhite:
+            # TANGENT (optional VEC4 float32 or KHR_mesh_quantization INT8 SNORM)
+            if len(mesh.tangents) >= vcount * 4:
                 pad4(bin_data, 0)
-                var col_off = len(bin_data)
+                var tang_off = len(bin_data)
+                if quantize:
+                    extensions_used["KHR_mesh_quantization"] = True
+                    extensions_required["KHR_mesh_quantization"] = True
+                    for v in range(vcount):
+                        append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 0]))
+                        append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 1]))
+                        append_i8(bin_data, _quant_snorm8(mesh.tangents[v * 4 + 2]))
+                        var tw = Float32(1.0) if mesh.tangents[v * 4 + 3] >= Float32(0.0) else Float32(-1.0)
+                        append_i8(bin_data, _quant_snorm8(tw))
+                    var tang_bv = _finalize_vertex_bv(
+                        bin_data, buffer_views, extensions_used, extensions_required,
+                        tang_off, vcount, 4, False, compress_meshopt,
+                    )
+                    tang_acc = len(accessors)
+                    accessors.append(
+                        '{"bufferView": ' + String(tang_bv) + ', "componentType": 5120, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                    )
+                else:
+                    for v in range(vcount):
+                        append_f32_le(bin_data, mesh.tangents[v * 4 + 0])
+                        append_f32_le(bin_data, mesh.tangents[v * 4 + 1])
+                        append_f32_le(bin_data, mesh.tangents[v * 4 + 2])
+                        append_f32_le(bin_data, mesh.tangents[v * 4 + 3])
+                    var tang_bv = _finalize_vertex_bv(
+                        bin_data, buffer_views, extensions_used, extensions_required,
+                        tang_off, vcount, 16, False, compress_meshopt,
+                    )
+                    tang_acc = len(accessors)
+                    accessors.append(
+                        '{"bufferView": ' + String(tang_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                    )
+
+            # TEXCOORD_1 (optional VEC2 float32)
+            if len(mesh.texcoords1) >= vcount * 2:
+                pad4(bin_data, 0)
+                var uv1_off = len(bin_data)
+                for v in range(vcount):
+                    append_f32_le(bin_data, mesh.texcoords1[v * 2 + 0])
+                    append_f32_le(bin_data, mesh.texcoords1[v * 2 + 1])
+                var uv1_len = len(bin_data) - uv1_off
+                var uv1_bv = len(buffer_views)
+                buffer_views.append(
+                    '{"buffer": 0, "byteOffset": ' + String(uv1_off) + ', "byteLength": ' + String(uv1_len) + ', "target": 34962}'
+                )
+                uv1_acc = len(accessors)
+                accessors.append(
+                    '{"bufferView": ' + String(uv1_bv) + ', "componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}'
+                )
+
+            # COLOR_0 (optional VEC4 normalized uint8 -> 5121 normalized)
+            if len(mesh.colors) >= vcount * 4:
+                var has_nonwhite = False
                 for c_i in range(vcount * 4):
-                    bin_data.append(mesh.colors[c_i])
-                var col_len = len(bin_data) - col_off
-                pad4(bin_data, 0)
-                var col_bv = len(buffer_views)
-                buffer_views.append(
-                    '{"buffer": 0, "byteOffset": ' + String(col_off) + ', "byteLength": ' + String(col_len) + ', "target": 34962}'
-                )
-                col_acc = len(accessors)
-                accessors.append(
-                    '{"bufferView": ' + String(col_bv) + ', "componentType": 5121, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
-                )
+                    if mesh.colors[c_i] != 255:
+                        has_nonwhite = True
+                        break
+                if has_nonwhite:
+                    pad4(bin_data, 0)
+                    var col_off = len(bin_data)
+                    for c_i in range(vcount * 4):
+                        bin_data.append(mesh.colors[c_i])
+                    var col_len = len(bin_data) - col_off
+                    pad4(bin_data, 0)
+                    var col_bv = len(buffer_views)
+                    buffer_views.append(
+                        '{"buffer": 0, "byteOffset": ' + String(col_off) + ', "byteLength": ' + String(col_len) + ', "target": 34962}'
+                    )
+                    col_acc = len(accessors)
+                    accessors.append(
+                        '{"bufferView": ' + String(col_bv) + ', "componentType": 5121, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                    )
 
-        # INDICES (SCALAR uint16 = 5123 when quantize and vcount <= 65535, else uint32 = 5125)
-        pad4(bin_data, 0)
-        var idx_off = len(bin_data)
-        var icount = len(mesh.indices) if len(mesh.indices) > 0 else vcount
-        var use_u16_idx = quantize and vcount <= 65535
-        var idx_stride = 2 if use_u16_idx else 4
-        var idx_bv = len(buffer_views)
-        var did_meshopt_idx = False
-        if compress_meshopt and icount > 0 and (icount % 3) == 0:
-            var idx_u32 = List[UInt32](capacity=icount)
-            if len(mesh.indices) > 0:
-                for idx_val in mesh.indices:
-                    idx_u32.append(UInt32(max(0, idx_val)))
-            else:
-                for idx_val in range(vcount):
-                    idx_u32.append(UInt32(idx_val))
-            var enc_idx = meshopt_encode_index_buffer(idx_u32)
-            if len(enc_idx) > 0:
-                for b in enc_idx:
-                    bin_data.append(b)
-                pad4(bin_data, 0)
-                extensions_used["EXT_meshopt_compression"] = True
-                extensions_required["EXT_meshopt_compression"] = True
-                buffer_views.append(
-                    '{"buffer": 0, "byteOffset": 0, "byteLength": '
-                    + String(icount * idx_stride)
-                    + ', "target": 34963, "extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": '
-                    + String(idx_off)
-                    + ', "byteLength": '
-                    + String(len(enc_idx))
-                    + ', "byteStride": '
-                    + String(idx_stride)
-                    + ', "count": '
-                    + String(icount)
-                    + ', "mode": "TRIANGLES"}}}'
-                )
-                did_meshopt_idx = True
-        if not did_meshopt_idx:
-            if use_u16_idx:
-                if len(mesh.indices) > 0:
-                    for idx_val in mesh.indices:
-                        append_u16_le(bin_data, idx_val)
-                else:
-                    for idx_val in range(vcount):
-                        append_u16_le(bin_data, idx_val)
-            else:
-                if len(mesh.indices) > 0:
-                    for idx_val in mesh.indices:
-                        append_u32_le(bin_data, idx_val)
-                else:
-                    for idx_val in range(vcount):
-                        append_u32_le(bin_data, idx_val)
-            var idx_len = len(bin_data) - idx_off
+            # INDICES (SCALAR uint16 = 5123 when quantize and vcount <= 65535, else uint32 = 5125)
             pad4(bin_data, 0)
-            buffer_views.append(
-                '{"buffer": 0, "byteOffset": ' + String(idx_off) + ', "byteLength": ' + String(idx_len) + ', "target": 34963}'
+            var idx_off = len(bin_data)
+            var icount = len(mesh.indices) if len(mesh.indices) > 0 else vcount
+            var use_u16_idx = quantize and vcount <= 65535
+            var idx_stride = 2 if use_u16_idx else 4
+            var idx_bv = len(buffer_views)
+            var did_meshopt_idx = False
+            if compress_meshopt and icount > 0 and (icount % 3) == 0:
+                var idx_u32 = List[UInt32](capacity=icount)
+                if len(mesh.indices) > 0:
+                    for idx_val in mesh.indices:
+                        idx_u32.append(UInt32(max(0, idx_val)))
+                else:
+                    for idx_val in range(vcount):
+                        idx_u32.append(UInt32(idx_val))
+                var enc_idx = meshopt_encode_index_buffer(idx_u32)
+                if len(enc_idx) > 0:
+                    for b in enc_idx:
+                        bin_data.append(b)
+                    pad4(bin_data, 0)
+                    extensions_used["EXT_meshopt_compression"] = True
+                    extensions_required["EXT_meshopt_compression"] = True
+                    buffer_views.append(
+                        '{"buffer": 0, "byteOffset": 0, "byteLength": '
+                        + String(icount * idx_stride)
+                        + ', "target": 34963, "extensions": {"EXT_meshopt_compression": {"buffer": 0, "byteOffset": '
+                        + String(idx_off)
+                        + ', "byteLength": '
+                        + String(len(enc_idx))
+                        + ', "byteStride": '
+                        + String(idx_stride)
+                        + ', "count": '
+                        + String(icount)
+                        + ', "mode": "TRIANGLES"}}}'
+                    )
+                    did_meshopt_idx = True
+            if not did_meshopt_idx:
+                if use_u16_idx:
+                    if len(mesh.indices) > 0:
+                        for idx_val in mesh.indices:
+                            append_u16_le(bin_data, idx_val)
+                    else:
+                        for idx_val in range(vcount):
+                            append_u16_le(bin_data, idx_val)
+                else:
+                    if len(mesh.indices) > 0:
+                        for idx_val in mesh.indices:
+                            append_u32_le(bin_data, idx_val)
+                    else:
+                        for idx_val in range(vcount):
+                            append_u32_le(bin_data, idx_val)
+                var idx_len = len(bin_data) - idx_off
+                pad4(bin_data, 0)
+                buffer_views.append(
+                    '{"buffer": 0, "byteOffset": ' + String(idx_off) + ', "byteLength": ' + String(idx_len) + ', "target": 34963}'
+                )
+            idx_acc = len(accessors)
+            var idx_ctype = "5123" if use_u16_idx else "5125"
+            accessors.append(
+                '{"bufferView": ' + String(idx_bv) + ', "componentType": ' + idx_ctype + ', "count": ' + String(icount) + ', "type": "SCALAR"}'
             )
-        var idx_acc = len(accessors)
-        var idx_ctype = "5123" if use_u16_idx else "5125"
-        accessors.append(
-            '{"bufferView": ' + String(idx_bv) + ', "componentType": ' + idx_ctype + ', "count": ' + String(icount) + ', "type": "SCALAR"}'
-        )
 
         # MATERIAL
         var bc = mesh.base_color
@@ -827,7 +918,11 @@ def encode_native_glb(
         var mat_idx = len(materials_json)
         materials_json.append(mat_str)
 
-        var attrs = '"POSITION":' + String(pos_acc) + ',"NORMAL":' + String(norm_acc) + ',"TEXCOORD_0":' + String(uv_acc)
+        var attrs = '"POSITION":' + String(pos_acc)
+        if norm_acc >= 0:
+            attrs += ',"NORMAL":' + String(norm_acc)
+        if uv_acc >= 0:
+            attrs += ',"TEXCOORD_0":' + String(uv_acc)
         if tang_acc >= 0:
             attrs += ',"TANGENT":' + String(tang_acc)
         if uv1_acc >= 0:
@@ -867,12 +962,15 @@ def encode_native_glb(
                 attrs += ',"WEIGHTS_1":' + String(_append_accessor(
                     bin_data, buffer_views, accessors, 0, 0, mesh.weights_extra, vcount, "VEC4", target=34962))
         var prim = '{"attributes":{' + attrs + '},"indices":' + String(idx_acc) + ',"material":' + String(mat_idx)
+        if draco_ext_json.byte_length() > 0:
+            prim += draco_ext_json
         if mesh.morph_count:
             var stride = vcount * 3
             var size = stride * mesh.morph_count
-            if (not mesh.morph_positions and not mesh.morph_normals
+            if ((not mesh.morph_positions and not mesh.morph_normals and not mesh.morph_tangents)
                     or (mesh.morph_positions and len(mesh.morph_positions) != size)
-                    or (mesh.morph_normals and len(mesh.morph_normals) != size)):
+                    or (mesh.morph_normals and len(mesh.morph_normals) != size)
+                    or (mesh.morph_tangents and len(mesh.morph_tangents) != size)):
                 print("[Flint GLB] Incomplete morph deltas on primitive", m_idx)
                 return List[UInt8]()
             var targets = List[String]()
@@ -899,9 +997,75 @@ def encode_native_glb(
                     var normal_index = _append_accessor(bin_data, buffer_views, accessors, 0, 0,
                                                         normals, vcount, "VEC3", target=34962)
                     attributes.append('"NORMAL":' + String(normal_index))
+                if mesh.morph_tangents:
+                    var tangents = List[Float32](mesh.morph_tangents[start:start + stride])
+                    var tangent_index = _append_accessor(bin_data, buffer_views, accessors, 0, 0,
+                                                         tangents, vcount, "VEC3", target=34962)
+                    attributes.append('"TANGENT":' + String(tangent_index))
                 targets.append("{" + ",".join(attributes) + "}")
             prim += ',"targets":[' + ",".join(targets) + "]"
         prim_exports.append(prim + "}")
+
+    # Merge first-class `NativeModel.{cameras,lights,material_variants}` with `scene_extras` (#064)
+    var eff_cameras = scene_extras.cameras.copy()
+    for mci in range(len(model.cameras)):
+        ref mc = model.cameras[mci]
+        var dup = False
+        for eci in range(len(eff_cameras)):
+            if (
+                eff_cameras[eci].name == mc.name
+                and eff_cameras[eci].node_index == mc.node_index
+            ):
+                dup = True
+                break
+        if not dup:
+            eff_cameras.append(
+                GltfCamera(
+                    name=mc.name,
+                    node_index=mc.node_index,
+                    is_perspective=mc.is_perspective,
+                    yfov=mc.yfov,
+                    aspect_ratio=mc.aspect_ratio,
+                    znear=mc.znear,
+                    zfar=mc.zfar,
+                    xmag=mc.xmag,
+                    ymag=mc.ymag,
+                )
+            )
+    var eff_lights = scene_extras.lights.copy()
+    for mli in range(len(model.lights)):
+        ref ml = model.lights[mli]
+        var dup = False
+        for eli in range(len(eff_lights)):
+            if (
+                eff_lights[eli].name == ml.name
+                and eff_lights[eli].node_index == ml.node_index
+            ):
+                dup = True
+                break
+        if not dup:
+            eff_lights.append(
+                GltfPunctualLight(
+                    name=ml.name,
+                    node_index=ml.node_index,
+                    kind=ml.kind,
+                    color=ml.color,
+                    intensity=ml.intensity,
+                    range=ml.range,
+                    inner_cone_angle=ml.inner_cone_angle,
+                    outer_cone_angle=ml.outer_cone_angle,
+                )
+            )
+    var eff_variants = scene_extras.variants.copy()
+    for mvi in range(len(model.material_variants)):
+        var mv = model.material_variants[mvi]
+        var dup = False
+        for evi in range(len(eff_variants)):
+            if eff_variants[evi] == mv:
+                dup = True
+                break
+        if not dup:
+            eff_variants.append(mv)
 
     var gltf_meshes_json = List[String]()
     var nodes_json = List[String]()
@@ -1027,12 +1191,12 @@ def encode_native_glb(
                         n_str += ", "
                     n_str += String(child_list[c_i])
                 n_str += "]"
-            for ci in range(len(scene_extras.cameras)):
-                if scene_extras.cameras[ci].node_index == n_idx:
+            for ci in range(len(eff_cameras)):
+                if eff_cameras[ci].node_index == n_idx:
                     n_str += ', "camera": ' + String(ci)
                     break
-            for li in range(len(scene_extras.lights)):
-                if scene_extras.lights[li].node_index == n_idx:
+            for li in range(len(eff_lights)):
+                if eff_lights[li].node_index == n_idx:
                     n_str += ', "extensions": {"KHR_lights_punctual": {"light": ' + String(li) + "}}"
                     break
             n_str += "}"
@@ -1048,8 +1212,8 @@ def encode_native_glb(
 
     # Emit standalone nodes for cameras/lights not bound to an existing model node
     var cameras_json = List[String]()
-    for ci in range(len(scene_extras.cameras)):
-        ref cam = scene_extras.cameras[ci]
+    for ci in range(len(eff_cameras)):
+        ref cam = eff_cameras[ci]
         if cam.is_perspective:
             var ps = (
                 '"yfov": ' + fmt_f32(cam.yfov)
@@ -1076,10 +1240,10 @@ def encode_native_glb(
             roots_json.append(nidx)
 
     var lights_json = List[String]()
-    if len(scene_extras.lights) > 0:
+    if len(eff_lights) > 0:
         extensions_used["KHR_lights_punctual"] = True
-        for li in range(len(scene_extras.lights)):
-            ref lt = scene_extras.lights[li]
+        for li in range(len(eff_lights)):
+            ref lt = eff_lights[li]
             var lstr = (
                 '{"name": ' + json_quote(lt.name)
                 + ', "type": ' + json_quote(lt.kind)
@@ -1102,6 +1266,12 @@ def encode_native_glb(
                     + ', "extensions": {"KHR_lights_punctual": {"light": ' + String(li) + "}}}"
                 )
                 roots_json.append(nidx)
+
+    var variants_json = List[String]()
+    if len(eff_variants) > 0:
+        extensions_used["KHR_materials_variants"] = True
+        for vi in range(len(eff_variants)):
+            variants_json.append('{"name":' + json_quote(eff_variants[vi]) + "}")
 
     var skins = List[String]()
     for skin in model.skins:
@@ -1183,8 +1353,13 @@ def encode_native_glb(
         json += ',"animations":[' + ",".join(animations) + "]"
     if cameras_json:
         json += ',"cameras":[' + ",".join(cameras_json) + "]"
+    var root_exts_json = List[String]()
     if lights_json:
-        json += ',"extensions":{"KHR_lights_punctual":{"lights":[' + ",".join(lights_json) + "]}}"
+        root_exts_json.append('"KHR_lights_punctual":{"lights":[' + ",".join(lights_json) + "]}")
+    if variants_json:
+        root_exts_json.append('"KHR_materials_variants":{"variants":[' + ",".join(variants_json) + "]}")
+    if root_exts_json:
+        json += ',"extensions":{' + ",".join(root_exts_json) + "}"
     json += "}"
 
     var json_bytes = List[UInt8]()
@@ -1223,6 +1398,24 @@ def encode_native_glb_meshopt(
 ) -> List[UInt8]:
     """Serialize a NativeModel using `EXT_meshopt_compression` (`ATTRIBUTES` v1 + `TRIANGLES`)."""
     return encode_native_glb(model, jpeg_texture_mask, quantize, True)
+
+
+def encode_native_glb_draco(
+    mut model: NativeModel,
+    jpeg_texture_mask: UInt64 = 0,
+    pos_bits: Int = 14,
+    norm_bits: Int = 10,
+    uv_bits: Int = 12,
+) -> List[UInt8]:
+    """Serialize a NativeModel using Pure-Mojo `KHR_draco_mesh_compression` (#065)."""
+    return encode_native_glb(
+        model,
+        jpeg_texture_mask=jpeg_texture_mask,
+        compress_draco=True,
+        draco_pos_bits=pos_bits,
+        draco_norm_bits=norm_bits,
+        draco_uv_bits=uv_bits,
+    )
 
 
 def write_native_glb(path: String, mut model: NativeModel, quantize: Bool = False) -> Bool:

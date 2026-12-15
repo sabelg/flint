@@ -1676,7 +1676,7 @@ def encode_h264_pps() -> List[UInt8]:
 def _argb_to_bt709_yuv420(
     pixels: List[UInt32], width: Int, height: Int
 ) -> Tuple[List[UInt8], List[UInt8], List[UInt8]]:
-    """Convert ARGB frame to BT.709 limited-range 4:2:0 macroblock-padded planes (Y, Cb, Cr)."""
+    """Convert ARGB frame to BT.709 limited-range 4:2:0 macroblock-padded planes (Y, Cb, Cr) with SIMD8 (#070)."""
     var w = max(2, width & (~1))
     var h = max(2, height & (~1))
     var mb_w = (w + 15) // 16
@@ -1689,25 +1689,100 @@ def _argb_to_bt709_yuv420(
     var cb_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
     var cr_plane = List[UInt8](length=cw * ch, fill=UInt8(128))
 
+    var px_ptr = pixels.unsafe_ptr()
+    var y_ptr = y_plane.unsafe_ptr()
+    var cb_ptr = cb_plane.unsafe_ptr()
+    var cr_ptr = cr_plane.unsafe_ptr()
+
+    var w8 = (min(pw, width) // 8) * 8
+    var c_y0 = SIMD[DType.float32, 8](16.5)
+    var c_yr = SIMD[DType.float32, 8](0.182586)
+    var c_yg = SIMD[DType.float32, 8](0.614231)
+    var c_yb = SIMD[DType.float32, 8](0.062007)
+    var lo_y = SIMD[DType.float32, 8](16.0)
+    var hi_y = SIMD[DType.float32, 8](235.0)
+
     for y in range(ph):
         var sy = min(height - 1, y)
-        for x in range(pw):
+        var src_row = sy * width
+        var dst_row = y * pw
+        var x = 0
+        while x < w8:
+            var p = px_ptr.unsafe_load[width=8](src_row + x)
+            var r = ((p >> UInt32(16)) & UInt32(0xFF)).cast[DType.float32]()
+            var g = ((p >> UInt32(8)) & UInt32(0xFF)).cast[DType.float32]()
+            var b = (p & UInt32(0xFF)).cast[DType.float32]()
+            var yv = c_y0 + c_yr * r + c_yg * g + c_yb * b
+            var yc = yv.clamp(lo_y, hi_y).cast[DType.int32]().cast[DType.uint8]()
+            y_ptr.unsafe_store(dst_row + x, yc)
+            x += 8
+        while x < pw:
             var sx = min(width - 1, x)
-            var p = pixels[sy * width + sx]
+            var p = pixels[src_row + sx]
             var r = Float32(Int((p >> UInt32(16)) & UInt32(0xFF)))
             var g = Float32(Int((p >> UInt32(8)) & UInt32(0xFF)))
             var b = Float32(Int(p & UInt32(0xFF)))
-            # BT.709 studio-range Y in [16..235]
             var yv = Float32(16.0) + Float32(0.182586) * r + Float32(0.614231) * g + Float32(0.062007) * b
-            y_plane[y * pw + x] = UInt8(max(16, min(235, Int(yv + Float32(0.5)))))
+            y_plane[dst_row + x] = UInt8(max(16, min(235, Int(yv + Float32(0.5)))))
+            x += 1
+
+    var cw8 = (min(cw, width // 2) // 8) * 8
+    var c_128 = SIMD[DType.float32, 8](128.5)
+    var c_cbr = SIMD[DType.float32, 8](-0.100644)
+    var c_cbg = SIMD[DType.float32, 8](-0.338572)
+    var c_cbb = SIMD[DType.float32, 8](0.439216)
+    var c_crr = SIMD[DType.float32, 8](0.439216)
+    var c_crg = SIMD[DType.float32, 8](-0.398942)
+    var c_crb = SIMD[DType.float32, 8](-0.040274)
+    var lo_c = SIMD[DType.float32, 8](16.0)
+    var hi_c = SIMD[DType.float32, 8](240.0)
+    var qtr = SIMD[DType.float32, 8](0.25)
 
     for cy in range(ch):
-        var sy = min(height - 1, cy * 2)
-        for cx in range(cw):
+        var sy0 = min(height - 1, cy * 2)
+        var sy1 = min(height - 1, sy0 + 1)
+        var r0_off = sy0 * width
+        var r1_off = sy1 * width
+        var c_row = cy * cw
+        var cx = 0
+        while cx < cw8:
+            var sx0 = cx * 2
+            var p0_lo = px_ptr.unsafe_load[width=8](r0_off + sx0)
+            var p0_hi = px_ptr.unsafe_load[width=8](r0_off + sx0 + 8)
+            var p1_lo = px_ptr.unsafe_load[width=8](r1_off + sx0)
+            var p1_hi = px_ptr.unsafe_load[width=8](r1_off + sx0 + 8)
+            var ev0 = p0_lo.deinterleave()[0].join(p0_hi.deinterleave()[0])
+            var od0 = p0_lo.deinterleave()[1].join(p0_hi.deinterleave()[1])
+            var ev1 = p1_lo.deinterleave()[0].join(p1_hi.deinterleave()[0])
+            var od1 = p1_lo.deinterleave()[1].join(p1_hi.deinterleave()[1])
+            var r_avg = (
+                ((ev0 >> UInt32(16)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((od0 >> UInt32(16)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((ev1 >> UInt32(16)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((od1 >> UInt32(16)) & UInt32(0xFF)).cast[DType.float32]()
+            ) * qtr
+            var g_avg = (
+                ((ev0 >> UInt32(8)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((od0 >> UInt32(8)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((ev1 >> UInt32(8)) & UInt32(0xFF)).cast[DType.float32]()
+                + ((od1 >> UInt32(8)) & UInt32(0xFF)).cast[DType.float32]()
+            ) * qtr
+            var b_avg = (
+                (ev0 & UInt32(0xFF)).cast[DType.float32]()
+                + (od0 & UInt32(0xFF)).cast[DType.float32]()
+                + (ev1 & UInt32(0xFF)).cast[DType.float32]()
+                + (od1 & UInt32(0xFF)).cast[DType.float32]()
+            ) * qtr
+            var cb_v = (c_128 + c_cbr * r_avg + c_cbg * g_avg + c_cbb * b_avg).clamp(lo_c, hi_c).cast[DType.int32]().cast[DType.uint8]()
+            var cr_v = (c_128 + c_crr * r_avg + c_crg * g_avg + c_crb * b_avg).clamp(lo_c, hi_c).cast[DType.int32]().cast[DType.uint8]()
+            cb_ptr.unsafe_store(c_row + cx, cb_v)
+            cr_ptr.unsafe_store(c_row + cx, cr_v)
+            cx += 8
+        while cx < cw:
             var sx = min(width - 1, cx * 2)
             var r_s = Float32(0.0); var g_s = Float32(0.0); var b_s = Float32(0.0)
             for dy in range(2):
-                var py = min(height - 1, sy + dy)
+                var py = min(height - 1, sy0 + dy)
                 for dx in range(2):
                     var px = min(width - 1, sx + dx)
                     var p = pixels[py * width + px]
@@ -1717,8 +1792,11 @@ def _argb_to_bt709_yuv420(
             var r = r_s * Float32(0.25); var g = g_s * Float32(0.25); var b = b_s * Float32(0.25)
             var cb = Float32(128.0) - Float32(0.100644) * r - Float32(0.338572) * g + Float32(0.439216) * b
             var cr = Float32(128.0) + Float32(0.439216) * r - Float32(0.398942) * g - Float32(0.040274) * b
-            cb_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cb + Float32(0.5)))))
-            cr_plane[cy * cw + cx] = UInt8(max(16, min(240, Int(cr + Float32(0.5)))))
+            cb_plane[c_row + cx] = UInt8(max(16, min(240, Int(cb + Float32(0.5)))))
+            cr_plane[c_row + cx] = UInt8(max(16, min(240, Int(cr + Float32(0.5)))))
+            cx += 1
+
+    keep(pixels)
     return (y_plane^, cb_plane^, cr_plane^)
 
 
@@ -1796,28 +1874,41 @@ def _h264_pos_type(idx: Int) -> Int:
 
 
 def _h264_fdct4x4(res: Array[Int, 16]) -> Array[Int, 16]:
-    """ISO/IEC 14496-10 4x4 forward integer DCT (`Cf * X * Cf^T`)."""
-    var t = Array[Int, 16](fill=0)
+    """ISO/IEC 14496-10 4x4 forward integer DCT (`Cf * X * Cf^T`) vectorized with SIMD4 (#070)."""
+    # Load 4 columns into 4-wide SIMD[int32, 4] lanes to transform all 4 rows in parallel
+    var c0 = SIMD[DType.int32, 4](Int32(res[0]), Int32(res[4]), Int32(res[8]), Int32(res[12]))
+    var c1 = SIMD[DType.int32, 4](Int32(res[1]), Int32(res[5]), Int32(res[9]), Int32(res[13]))
+    var c2 = SIMD[DType.int32, 4](Int32(res[2]), Int32(res[6]), Int32(res[10]), Int32(res[14]))
+    var c3 = SIMD[DType.int32, 4](Int32(res[3]), Int32(res[7]), Int32(res[11]), Int32(res[15]))
+    var hs0 = c0 + c3
+    var hs1 = c1 + c2
+    var hd0 = c0 - c3
+    var hd1 = c1 - c2
+    var ht0 = hs0 + hs1
+    var ht1 = (hd0 << Int32(1)) + hd1
+    var ht2 = hs0 - hs1
+    var ht3 = hd0 - (hd1 << Int32(1))
+
+    # Transpose horizontal results into 4 rows for parallel SIMD4 vertical butterfly
+    var r0 = SIMD[DType.int32, 4](ht0[0], ht1[0], ht2[0], ht3[0])
+    var r1 = SIMD[DType.int32, 4](ht0[1], ht1[1], ht2[1], ht3[1])
+    var r2 = SIMD[DType.int32, 4](ht0[2], ht1[2], ht2[2], ht3[2])
+    var r3 = SIMD[DType.int32, 4](ht0[3], ht1[3], ht2[3], ht3[3])
+    var vs0 = r0 + r3
+    var vs1 = r1 + r2
+    var vd0 = r0 - r3
+    var vd1 = r1 - r2
+    var o0 = vs0 + vs1
+    var o1 = (vd0 << Int32(1)) + vd1
+    var o2 = vs0 - vs1
+    var o3 = vd0 - (vd1 << Int32(1))
+
     var out = Array[Int, 16](fill=0)
-    for r in range(4):
-        var b = r * 4
-        var s0 = res[b + 0] + res[b + 3]
-        var s1 = res[b + 1] + res[b + 2]
-        var d0 = res[b + 0] - res[b + 3]
-        var d1 = res[b + 1] - res[b + 2]
-        t[b + 0] = s0 + s1
-        t[b + 1] = 2 * d0 + d1
-        t[b + 2] = s0 - s1
-        t[b + 3] = d0 - 2 * d1
-    for c in range(4):
-        var s0 = t[0 + c] + t[12 + c]
-        var s1 = t[4 + c] + t[8 + c]
-        var d0 = t[0 + c] - t[12 + c]
-        var d1 = t[4 + c] - t[8 + c]
-        out[0 + c] = s0 + s1
-        out[4 + c] = 2 * d0 + d1
-        out[8 + c] = s0 - s1
-        out[12 + c] = d0 - 2 * d1
+    comptime for k in range(4):
+        out[0 + k] = Int(o0[k])
+        out[4 + k] = Int(o1[k])
+        out[8 + k] = Int(o2[k])
+        out[12 + k] = Int(o3[k])
     return out^
 
 
@@ -3425,17 +3516,37 @@ def _h264_sad_16x16_ref(
     dx: Int,
     dy: Int,
 ) -> Int:
-    """Computes 16x16 luma SAD against `ref_y` shifted by integer-pel `(dx, dy)` with edge clamping."""
-    var sad = 0
+    """Computes 16x16 luma SAD against `ref_y` shifted by integer-pel `(dx, dy)` using SIMD16 (#070)."""
+    var y_ptr = y_plane.unsafe_ptr()
+    var r_ptr = ref_y.unsafe_ptr()
+    var rx0 = x0 + dx
+    var acc = SIMD[DType.int32, 16](0)
+    if rx0 >= 0 and rx0 + 16 <= pw and x0 >= 0 and x0 + 16 <= pw:
+        for r in range(16):
+            var sy = max(0, min(ph - 1, y0 + dy + r))
+            var cv = y_ptr.unsafe_load[width=16]((y0 + r) * pw + x0).cast[DType.int16]()
+            var rv = r_ptr.unsafe_load[width=16](sy * pw + rx0).cast[DType.int16]()
+            var diff = cv - rv
+            var adiff = abs(diff)
+            acc += adiff.cast[DType.int32]()
+        keep(y_plane)
+        keep(ref_y)
+        return Int(acc.reduce_add())
     for r in range(16):
         var sy = max(0, min(ph - 1, y0 + dy + r))
         var cur_row = (y0 + r) * pw + x0
         var ref_row = sy * pw
-        for c in range(16):
-            var sx = max(0, min(pw - 1, x0 + dx + c))
-            var d = Int(y_plane[cur_row + c]) - Int(ref_y[ref_row + sx])
-            sad += d if d >= 0 else -d
-    return sad
+        var cv = y_ptr.unsafe_load[width=16](cur_row).cast[DType.int16]()
+        var rv = SIMD[DType.int16, 16](0)
+        comptime for c in range(16):
+            var sx = max(0, min(pw - 1, rx0 + c))
+            rv[c] = Int16(ref_y[ref_row + sx])
+        var diff = cv - rv
+        var adiff = abs(diff)
+        acc += adiff.cast[DType.int32]()
+    keep(y_plane)
+    keep(ref_y)
+    return Int(acc.reduce_add())
 
 
 @always_inline
@@ -3476,6 +3587,43 @@ def _h264_wiener_clip(v: Int) -> Int:
     return 0 if v < 0 else (255 if v > 255 else v)
 
 
+@always_inline
+def _h264_load_ref_row16(ref_y: List[UInt8], pw: Int, ph: Int, x_start: Int, y: Int) -> SIMD[DType.int32, 16]:
+    var cy = max(0, min(ph - 1, y))
+    var row_off = cy * pw
+    if x_start >= 0 and x_start + 16 <= pw:
+        var v = ref_y.unsafe_ptr().unsafe_load[width=16](row_off + x_start).cast[DType.int32]()
+        keep(ref_y)
+        return v
+    var out = SIMD[DType.int32, 16](0)
+    comptime for c in range(16):
+        var cx = max(0, min(pw - 1, x_start + c))
+        out[c] = Int32(ref_y[row_off + cx])
+    return out
+
+
+@always_inline
+def _h264_wiener6_h_row16(ref_y: List[UInt8], pw: Int, ph: Int, x_start: Int, y: Int) -> SIMD[DType.int32, 16]:
+    var v0 = _h264_load_ref_row16(ref_y, pw, ph, x_start - 2, y)
+    var v1 = _h264_load_ref_row16(ref_y, pw, ph, x_start - 1, y)
+    var v2 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y)
+    var v3 = _h264_load_ref_row16(ref_y, pw, ph, x_start + 1, y)
+    var v4 = _h264_load_ref_row16(ref_y, pw, ph, x_start + 2, y)
+    var v5 = _h264_load_ref_row16(ref_y, pw, ph, x_start + 3, y)
+    return v0 - v1 * Int32(5) + v2 * Int32(20) + v3 * Int32(20) - v4 * Int32(5) + v5
+
+
+@always_inline
+def _h264_wiener6_v_row16(ref_y: List[UInt8], pw: Int, ph: Int, x_start: Int, y: Int) -> SIMD[DType.int32, 16]:
+    var v0 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y - 2)
+    var v1 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y - 1)
+    var v2 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y)
+    var v3 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y + 1)
+    var v4 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y + 2)
+    var v5 = _h264_load_ref_row16(ref_y, pw, ph, x_start, y + 3)
+    return v0 - v1 * Int32(5) + v2 * Int32(20) + v3 * Int32(20) - v4 * Int32(5) + v5
+
+
 def _h264_mc_luma_16x16(
     ref_y: List[UInt8],
     pw: Int,
@@ -3485,74 +3633,80 @@ def _h264_mc_luma_16x16(
     mvx_qpel: Int,
     mvy_qpel: Int,
 ) -> Array[Int, 256]:
-    """ISO/IEC 14496-10 Section 8.4.2.2.1 16x16 luma motion compensation with 6-tap Wiener
-    `[1, -5, 20, 20, -5, 1]` half-pel interpolation (and exact quarter-pel bilinear refinement)."""
+    """ISO/IEC 14496-10 Section 8.4.2.2.1 16x16 luma motion compensation with SIMD16 6-tap Wiener
+    `[1, -5, 20, 20, -5, 1]` half-pel interpolation & exact quarter-pel bilinear refinement (#070)."""
     var pred = Array[Int, 256](fill=128)
     var ix = mvx_qpel >> 2
     var iy = mvy_qpel >> 2
     var fx = mvx_qpel & 3
     var fy = mvy_qpel & 3
+    var bx = x0 + ix
+    var lo0 = SIMD[DType.int32, 16](0)
+    var hi255 = SIMD[DType.int32, 16](255)
 
     if fx == 0 and fy == 0:
         for r in range(16):
-            var sy = max(0, min(ph - 1, y0 + iy + r))
-            var ref_row = sy * pw
-            for c in range(16):
-                var sx = max(0, min(pw - 1, x0 + ix + c))
-                pred[r * 16 + c] = Int(ref_y[ref_row + sx])
+            var v = _h264_load_ref_row16(ref_y, pw, ph, bx, y0 + iy + r)
+            var base = r * 16
+            comptime for c in range(16):
+                pred[base + c] = Int(v[c])
         return pred^
 
     if fy == 0 and fx == 2:
         for r in range(16):
-            var sy = y0 + iy + r
-            for c in range(16):
-                pred[r * 16 + c] = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, x0 + ix + c, sy) + 16) >> 5)
+            var hv = ((_h264_wiener6_h_row16(ref_y, pw, ph, bx, y0 + iy + r) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            var base = r * 16
+            comptime for c in range(16):
+                pred[base + c] = Int(hv[c])
         return pred^
 
     if fx == 0 and fy == 2:
         for r in range(16):
-            var sy = y0 + iy + r
-            for c in range(16):
-                pred[r * 16 + c] = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, x0 + ix + c, sy) + 16) >> 5)
+            var vv = ((_h264_wiener6_v_row16(ref_y, pw, ph, bx, y0 + iy + r) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            var base = r * 16
+            comptime for c in range(16):
+                pred[base + c] = Int(vv[c])
         return pred^
 
     if fx == 2 and fy == 2:
-        # Exact Section 8.4.2.2.1 two-stage unrounded 6-tap H -> 6-tap V -> (j1 + 512) >> 10
-        var tmp = List[Int](length=21 * 16, fill=0)
+        # Exact Section 8.4.2.2.1 two-stage unrounded 6-tap H -> 6-tap V -> (j1 + 512) >> 10 in SIMD16
+        var tmp = Array[SIMD[DType.int32, 16], 21](fill=SIMD[DType.int32, 16](0))
         for tr in range(21):
-            var sy = y0 + iy + tr - 2
-            for c in range(16):
-                tmp[tr * 16 + c] = _h264_wiener6_h_raw(ref_y, pw, ph, x0 + ix + c, sy)
+            tmp[tr] = _h264_wiener6_h_row16(ref_y, pw, ph, bx, y0 + iy + tr - 2)
         for r in range(16):
-            for c in range(16):
-                var j1 = (
-                    tmp[r * 16 + c]
-                    - 5 * tmp[(r + 1) * 16 + c]
-                    + 20 * tmp[(r + 2) * 16 + c]
-                    + 20 * tmp[(r + 3) * 16 + c]
-                    - 5 * tmp[(r + 4) * 16 + c]
-                    + tmp[(r + 5) * 16 + c]
-                )
-                pred[r * 16 + c] = _h264_wiener_clip((j1 + 512) >> 10)
+            var j1 = (
+                tmp[r]
+                - tmp[r + 1] * Int32(5)
+                + tmp[r + 2] * Int32(20)
+                + tmp[r + 3] * Int32(20)
+                - tmp[r + 4] * Int32(5)
+                + tmp[r + 5]
+            )
+            var pv = ((j1 + Int32(512)) >> Int32(10)).clamp(lo0, hi255)
+            var base = r * 16
+            comptime for c in range(16):
+                pred[base + c] = Int(pv[c])
         return pred^
 
-    # General quarter-pel fallback (exact Section 8.4.2.2.1 averaging of integer & 6-tap half-pel positions)
+    # General quarter-pel fallback vectorized in SIMD16
     for r in range(16):
         var sy = y0 + iy + r
-        for c in range(16):
-            var sx = x0 + ix + c
-            var h_val = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, sx, sy) + 16) >> 5)
-            var v_val = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, sx, sy) + 16) >> 5)
-            if fy == 0:
-                var g = _h264_ref_px(ref_y, pw, ph, sx + (1 if fx == 3 else 0), sy)
-                pred[r * 16 + c] = (g + h_val + 1) >> 1
-            elif fx == 0:
-                var g = _h264_ref_px(ref_y, pw, ph, sx, sy + (1 if fy == 3 else 0))
-                pred[r * 16 + c] = (g + v_val + 1) >> 1
-            else:
-                var h2 = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, sx, sy + (1 if fy >= 2 else 0)) + 16) >> 5)
-                var v2 = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, sx + (1 if fx >= 2 else 0), sy) + 16) >> 5)
-                pred[r * 16 + c] = (h2 + v2 + 1) >> 1
+        var pv: SIMD[DType.int32, 16]
+        if fy == 0:
+            var h_vec = ((_h264_wiener6_h_row16(ref_y, pw, ph, bx, sy) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            var g = _h264_load_ref_row16(ref_y, pw, ph, bx + (1 if fx == 3 else 0), sy)
+            pv = (g + h_vec + Int32(1)) >> Int32(1)
+        elif fx == 0:
+            var v_vec = ((_h264_wiener6_v_row16(ref_y, pw, ph, bx, sy) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            var g = _h264_load_ref_row16(ref_y, pw, ph, bx, sy + (1 if fy == 3 else 0))
+            pv = (g + v_vec + Int32(1)) >> Int32(1)
+        else:
+            var h2 = ((_h264_wiener6_h_row16(ref_y, pw, ph, bx, sy + (1 if fy >= 2 else 0)) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            var v2 = ((_h264_wiener6_v_row16(ref_y, pw, ph, bx + (1 if fx >= 2 else 0), sy) + Int32(16)) >> Int32(5)).clamp(lo0, hi255)
+            pv = (h2 + v2 + Int32(1)) >> Int32(1)
+        var base = r * 16
+        comptime for c in range(16):
+            pred[base + c] = Int(pv[c])
     return pred^
 
 
@@ -5942,6 +6096,69 @@ def mux_mp4_avc1_frames(
     return out^
 
 
+struct H264VbvRateController(Copyable, Movable):
+    """Per-frame VBV/ABR H.264 QP controller maintaining a leaky-bucket bitrate budget (#070)."""
+    var target_bitrate_bps: Int
+    var fps: Int
+    var base_qp: Int
+    var min_qp: Int
+    var max_qp: Int
+    var current_qp: Int
+    var vbv_buf_bits: Float64
+    var vbv_fullness_bits: Float64
+    var total_bits_emitted: Int64
+    var frames_controlled: Int
+
+    def __init__(
+        out self,
+        target_bitrate_bps: Int = 0,
+        fps: Int = 30,
+        base_qp: Int = 26,
+        min_qp: Int = 14,
+        max_qp: Int = 46,
+        vbv_seconds: Float64 = 1.0,
+    ):
+        self.target_bitrate_bps = max(0, target_bitrate_bps)
+        self.fps = max(1, fps)
+        self.base_qp = max(0, min(51, base_qp))
+        self.min_qp = max(0, min(51, min_qp))
+        self.max_qp = max(self.min_qp, min(51, max_qp))
+        self.current_qp = self.base_qp
+        var buf = Float64(max(8192, self.target_bitrate_bps)) * max(0.25, vbv_seconds)
+        self.vbv_buf_bits = buf
+        self.vbv_fullness_bits = buf * 0.5
+        self.total_bits_emitted = Int64(0)
+        self.frames_controlled = 0
+
+    def enabled(self) -> Bool:
+        return self.target_bitrate_bps > 0
+
+    def select_frame_qp(mut self, is_idr: Bool) -> Int:
+        if self.target_bitrate_bps <= 0:
+            self.current_qp = self.base_qp
+            return self.current_qp
+        var ratio = self.vbv_fullness_bits / max(1.0, self.vbv_buf_bits)
+        # Positive (ratio - 0.5) => overspent budget => raise QP; negative => underspent => lower QP
+        var err = ratio - 0.5
+        var target_delta = Int(floor(err * 16.0 + 0.5))
+        var step = max(-3, min(3, target_delta))
+        var q = self.current_qp + step
+        if is_idr and self.frames_controlled > 0 and ratio < 0.65:
+            q -= 2
+        self.current_qp = max(self.min_qp, min(self.max_qp, q))
+        return self.current_qp
+
+    def update_after_frame(mut self, frame_bytes: Int):
+        var bits = Float64(max(0, frame_bytes) * 8)
+        self.total_bits_emitted += Int64(max(0, frame_bytes) * 8)
+        self.frames_controlled += 1
+        if self.target_bitrate_bps <= 0:
+            return
+        var budget_per_frame = Float64(self.target_bitrate_bps) / Float64(self.fps)
+        var next_fill = self.vbv_fullness_bits + bits - budget_per_frame
+        self.vbv_fullness_bits = max(0.0, min(self.vbv_buf_bits, next_fill))
+
+
 def encode_mp4_avc1_bytes(
     frames: List[List[UInt32]],
     width: Int,
@@ -5954,8 +6171,10 @@ def encode_mp4_avc1_bytes(
     qp: Int = 26,
     interleave_chunk_frames: Int = 0,
     audio_codec: String = "alac",
+    target_bitrate_bps: Int = 0,
 ) -> List[UInt8]:
-    """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT) BT.709 A/V `.mp4`."""
+    """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT)
+    BT.709 A/V `.mp4` with optional VBV/ABR per-frame QP control (`target_bitrate_bps > 0`, #070)."""
     var n = len(frames)
     if n == 0 or width < 2 or height < 2:
         return List[UInt8]()
@@ -5968,12 +6187,15 @@ def encode_mp4_avc1_bytes(
     var prev_cr = List[UInt8]()
     var gop = max(1, min(255, keyframe_interval))
     var idr_cnt = 0
+    var rc = H264VbvRateController(target_bitrate_bps=target_bitrate_bps, fps=fps, base_qp=qp)
 
     for fi in range(n):
         var yuv = _argb_to_bt709_yuv420(frames[fi], width, height)
         var is_idr = (fi == 0) or ((fi % gop) == 0)
+        var frame_qp = rc.select_frame_qp(is_idr)
         if is_idr:
-            var enc = _encode_h264_idr_frame_recon(yuv[0], yuv[1], yuv[2], width, height, idr_cnt, qp)
+            var enc = _encode_h264_idr_frame_recon(yuv[0], yuv[1], yuv[2], width, height, idr_cnt, frame_qp)
+            rc.update_after_frame(len(enc[0]))
             samples.append(enc[0].copy())
             prev_y = enc[1].copy()
             prev_cb = enc[2].copy()
@@ -5982,8 +6204,9 @@ def encode_mp4_avc1_bytes(
             idr_cnt += 1
         else:
             var enc = _encode_h264_p_frame_recon(
-                yuv[0], yuv[1], yuv[2], prev_y, prev_cb, prev_cr, width, height, fi % gop, 96, qp
+                yuv[0], yuv[1], yuv[2], prev_y, prev_cb, prev_cr, width, height, fi % gop, 96, frame_qp
             )
+            rc.update_after_frame(len(enc[0]))
             samples.append(enc[0].copy())
             prev_y = enc[1].copy()
             prev_cb = enc[2].copy()
@@ -6180,6 +6403,7 @@ struct Mp4StreamWriter(Movable):
     var fps: Int
     var gop: Int
     var qp: Int
+    var rate_ctrl: H264VbvRateController
     var audio_sample_rate: Int
     var audio_codec: String
     var chunk_frames: Int
@@ -6236,6 +6460,7 @@ struct Mp4StreamWriter(Movable):
         faststart: Bool = True,
         fragmented: Bool = False,
         audio_codec: String = "alac",
+        target_bitrate_bps: Int = 0,
     ):
         self.path = path
         self.staging_path = path + ".mdat.tmp"
@@ -6245,6 +6470,9 @@ struct Mp4StreamWriter(Movable):
         self.fps = max(1, min(1000000, fps))
         self.gop = max(1, min(255, keyframe_interval))
         self.qp = qp
+        self.rate_ctrl = H264VbvRateController(
+            target_bitrate_bps=target_bitrate_bps, fps=self.fps, base_qp=qp
+        )
         self.audio_sample_rate = audio_sample_rate
         self.audio_codec = audio_codec
         self.chunk_frames = max(1, chunk_frames)
@@ -6407,10 +6635,11 @@ struct Mp4StreamWriter(Movable):
         var fi = self.frame_count
         var yuv = _argb_to_bt709_yuv420(argb, self.width, self.height)
         var is_idr = (fi == 0) or ((fi % self.gop) == 0)
+        var frame_qp = self.rate_ctrl.select_frame_qp(is_idr)
         var sample: List[UInt8]
         if is_idr:
             var enc = _encode_h264_idr_frame_recon(
-                yuv[0], yuv[1], yuv[2], self.width, self.height, self.idr_count, self.qp
+                yuv[0], yuv[1], yuv[2], self.width, self.height, self.idr_count, frame_qp
             )
             sample = enc[0].copy()
             self.prev_y = enc[1].copy()
@@ -6421,12 +6650,13 @@ struct Mp4StreamWriter(Movable):
             var enc = _encode_h264_p_frame_recon(
                 yuv[0], yuv[1], yuv[2],
                 self.prev_y, self.prev_cb, self.prev_cr,
-                self.width, self.height, fi % self.gop, 96, self.qp,
+                self.width, self.height, fi % self.gop, 96, frame_qp,
             )
             sample = enc[0].copy()
             self.prev_y = enc[1].copy()
             self.prev_cb = enc[2].copy()
             self.prev_cr = enc[3].copy()
+        self.rate_ctrl.update_after_frame(len(sample))
         return self.push_encoded_video_sample(sample, is_idr)
 
     def flush_chunk(mut self, drain_audio_tail: Bool = False) -> Bool:
