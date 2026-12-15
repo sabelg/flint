@@ -96,7 +96,6 @@ from flint.gameplay import (
 )
 from flint.gameplay.plugin import (
     DIALOGUE_START_AT_ENTRY,
-    DialogueEntryRegistryResource,
     dialogue_entry_node_id,
     start_dialogue_at_entry,
     use_consumable_item,
@@ -1328,13 +1327,14 @@ def test_v20f_flitems_combat_stats_and_fldlg_entry_node_id() raises:
     np.add_dialogue_json(dlg_json)
     np.build(app)
 
-    var reg_opt = app.resources.get_ptr[DialogueEntryRegistryResource]()
-    assert_true(Bool(reg_opt), "NarrativePlugin.build must register DialogueEntryRegistryResource")
-    assert_true(reg_opt.value()[unsafe_offset=0].has_entry_node("blacksmith_talk"))
+    var cat_opt = app.resources.get_ptr[GameplayCatalogResource]()
+    assert_true(Bool(cat_opt), "NarrativePlugin.build must populate GameplayCatalogResource")
+    var gidx = cat_opt.value()[unsafe_offset=0].find_dialogue("blacksmith_talk")
+    assert_true(gidx >= 0)
     assert_equal(
-        reg_opt.value()[unsafe_offset=0].get_entry_node("blacksmith_talk", -1),
+        cat_opt.value()[unsafe_offset=0].dialogues[gidx].entry_node_id,
         2,
-        "NarrativePlugin.build must preserve non-zero authored .fldlg entry_node_id",
+        "NarrativePlugin.build must preserve non-zero authored .fldlg entry_node_id on DialogueGraph",
     )
     assert_equal(dialogue_entry_node_id(app.resources, "blacksmith_talk"), 2)
 

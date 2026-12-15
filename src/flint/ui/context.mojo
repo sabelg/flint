@@ -510,6 +510,15 @@ struct UiContext(Movable):
     var pad_layout: Int
     var action_prompts: Dict[String, String]
     var action_glyphs: Dict[String, ResolvedButtonGlyph]
+    var _action_glyph_cache_valid: Bool
+    var _cached_input_map_revision: UInt64
+    var _cached_input_map_device: Int
+    var _cached_pad_layout: Int
+    var _cached_input_map_actions: Int
+    var _cached_input_map_contexts: Int
+    var _cached_input_map_stack: Int
+    var action_glyph_cache_hits: Int
+    var action_glyph_cache_misses: Int
     var from_pad: Bool
     # Clipboard, IME & Timing (M4b F26)
     var ui_time_sec: Float32
@@ -695,6 +704,15 @@ struct UiContext(Movable):
         self.pad_layout = -1
         self.action_prompts = Dict[String, String]()
         self.action_glyphs = Dict[String, ResolvedButtonGlyph]()
+        self._action_glyph_cache_valid = False
+        self._cached_input_map_revision = UInt64(0)
+        self._cached_input_map_device = -1
+        self._cached_pad_layout = -2
+        self._cached_input_map_actions = -1
+        self._cached_input_map_contexts = -1
+        self._cached_input_map_stack = -1
+        self.action_glyph_cache_hits = 0
+        self.action_glyph_cache_misses = 0
         self.from_pad = False
         self.ui_time_sec = 0.0
         self.clipboard_text = ""
@@ -1101,23 +1119,44 @@ struct UiContext(Movable):
         self.pad_switch = input.pad_is_switch() or (input_map.active_device == INPUT_DEV_SWITCH)
         self.focused_label = ""
         var eff_pad_layout = self.effective_pad_layout()
-        self.action_prompts.clear()
-        self.action_glyphs.clear()
         for action in input_map.actions:
-            var rg = resolve_button_glyph_from_input_map(input_map, action.name, eff_pad_layout)
-            self.action_prompts[action.name] = rg.label
-            self.action_glyphs[action.name] = rg^
             if action.name == "ui_confirm":
                 self.pad_confirm = action.pressed
             elif action.name == "ui_cancel":
                 self.pad_cancel = action.pressed
-        for ci in range(len(input_map.contexts)):
-            for bi in range(len(input_map.contexts[ci].bindings)):
-                var aname = input_map.contexts[ci].bindings[bi].action_name
-                if aname.byte_length() > 0 and not Bool(self.action_glyphs.get(aname)):
-                    var rg_b = resolve_button_glyph_from_input_map(input_map, aname, eff_pad_layout)
-                    self.action_prompts[aname] = rg_b.label
-                    self.action_glyphs[aname] = rg_b^
+        var glyph_cache_hit = (
+            self._action_glyph_cache_valid
+            and self._cached_input_map_revision == input_map.revision
+            and self._cached_input_map_device == input_map.active_device
+            and self._cached_pad_layout == eff_pad_layout
+            and self._cached_input_map_actions == len(input_map.actions)
+            and self._cached_input_map_contexts == len(input_map.contexts)
+            and self._cached_input_map_stack == len(input_map.active_stack)
+        )
+        if glyph_cache_hit:
+            self.action_glyph_cache_hits += 1
+        else:
+            self.action_glyph_cache_misses += 1
+            self.action_prompts.clear()
+            self.action_glyphs.clear()
+            for action in input_map.actions:
+                var rg = resolve_button_glyph_from_input_map(input_map, action.name, eff_pad_layout)
+                self.action_prompts[action.name] = rg.label
+                self.action_glyphs[action.name] = rg^
+            for ci in range(len(input_map.contexts)):
+                for bi in range(len(input_map.contexts[ci].bindings)):
+                    var aname = input_map.contexts[ci].bindings[bi].action_name
+                    if aname.byte_length() > 0 and not Bool(self.action_glyphs.get(aname)):
+                        var rg_b = resolve_button_glyph_from_input_map(input_map, aname, eff_pad_layout)
+                        self.action_prompts[aname] = rg_b.label
+                        self.action_glyphs[aname] = rg_b^
+            self._action_glyph_cache_valid = True
+            self._cached_input_map_revision = input_map.revision
+            self._cached_input_map_device = input_map.active_device
+            self._cached_pad_layout = eff_pad_layout
+            self._cached_input_map_actions = len(input_map.actions)
+            self._cached_input_map_contexts = len(input_map.contexts)
+            self._cached_input_map_stack = len(input_map.active_stack)
         if pd_down or pd_up or self.pad_confirm or self.pad_cancel:
             self.from_pad = True
         elif input.any_key_pressed() or self.mouse_pressed_l:

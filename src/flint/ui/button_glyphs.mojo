@@ -17,6 +17,7 @@ from flint.input.input_map import (
     INPUT_DEV_SONY,
     INPUT_DEV_SWITCH,
     InputMap,
+    mouse_button_label,
 )
 from flint.platform.input import (
     PAD_A,
@@ -84,21 +85,6 @@ def resolve_pad_layout(
     if pad_sony or device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
         return PAD_LAYOUT_SONY
     return PAD_LAYOUT_XBOX
-
-
-def mouse_button_label(code: Int) -> String:
-    """Display label for `BIND_MOUSE_BUTTON` codes (`0=LMB, 1=RMB, 2=MMB, 3=MB4, 4=MB5`)."""
-    if code == 0:
-        return "LMB"
-    if code == 1:
-        return "RMB"
-    if code == 2:
-        return "MMB"
-    if code == 3:
-        return "MB4"
-    if code == 4:
-        return "MB5"
-    return "M" + String(code + 1)
 
 # Generic engine-standard prompt action IDs (games can also resolve arbitrary actions via `InputMap`).
 comptime ACTION_NONE: Int = -1
@@ -383,68 +369,6 @@ def button_from_pad_stick(stick_index: Int) -> Int:
     return BUTTON_NONE
 
 
-def _find_pad_binding_button(input_map: InputMap, action_name: String) -> Int:
-    """Searches active stack (top-down) then all contexts for a pad button, 1D axis, or 2D stick binding."""
-    var s_idx = len(input_map.active_stack) - 1
-    while s_idx >= 0:
-        var ci = input_map._context_index(input_map.active_stack[s_idx])
-        if ci >= 0:
-            for bi in range(len(input_map.contexts[ci].bindings)):
-                ref b = input_map.contexts[ci].bindings[bi]
-                if b.action_name != action_name:
-                    continue
-                if b.source_kind == BIND_PAD_BUTTON:
-                    return button_from_pad_code(b.code)
-                if b.source_kind == BIND_PAD_AXIS_1D:
-                    return button_from_pad_axis(b.code)
-                if b.source_kind == BIND_PAD_STICK_2D:
-                    return button_from_pad_stick(b.code)
-        s_idx -= 1
-    for ci in range(len(input_map.contexts)):
-        for bi in range(len(input_map.contexts[ci].bindings)):
-            ref b = input_map.contexts[ci].bindings[bi]
-            if b.action_name != action_name:
-                continue
-            if b.source_kind == BIND_PAD_BUTTON:
-                return button_from_pad_code(b.code)
-            if b.source_kind == BIND_PAD_AXIS_1D:
-                return button_from_pad_axis(b.code)
-            if b.source_kind == BIND_PAD_STICK_2D:
-                return button_from_pad_stick(b.code)
-    return BUTTON_NONE
-
-
-def _find_kbm_mouse_binding_label(input_map: InputMap, action_name: String) -> String:
-    """Searches active stack (top-down) then all contexts for a mouse button/wheel/delta binding."""
-    var s_idx = len(input_map.active_stack) - 1
-    while s_idx >= 0:
-        var ci = input_map._context_index(input_map.active_stack[s_idx])
-        if ci >= 0:
-            for bi in range(len(input_map.contexts[ci].bindings)):
-                ref b = input_map.contexts[ci].bindings[bi]
-                if b.action_name != action_name:
-                    continue
-                if b.source_kind == BIND_MOUSE_BUTTON:
-                    return mouse_button_label(b.code)
-                if b.source_kind == BIND_MOUSE_WHEEL_1D:
-                    return "Scroll"
-                if b.source_kind == BIND_MOUSE_DELTA_2D:
-                    return "Mouse"
-        s_idx -= 1
-    for ci in range(len(input_map.contexts)):
-        for bi in range(len(input_map.contexts[ci].bindings)):
-            ref b = input_map.contexts[ci].bindings[bi]
-            if b.action_name != action_name:
-                continue
-            if b.source_kind == BIND_MOUSE_BUTTON:
-                return mouse_button_label(b.code)
-            if b.source_kind == BIND_MOUSE_WHEEL_1D:
-                return "Scroll"
-            if b.source_kind == BIND_MOUSE_DELTA_2D:
-                return "Mouse"
-    return ""
-
-
 def resolve_button_glyph_from_input_map(
     input_map: InputMap,
     action_name: String,
@@ -468,8 +392,6 @@ def resolve_button_glyph_from_input_map(
             lbl = pg.label
         else:
             lbl = String("") if (pg.symbol_id < 0 and pg.label == "?") else pg.label
-        if lbl.byte_length() == 0:
-            lbl = _find_kbm_mouse_binding_label(input_map, action_name)
         return ResolvedButtonGlyph(
             SHAPE_KEYCAP, BUTTON_NONE, lbl, pg.color_rgba8 & UInt32(0x00FFFFFF)
         )
@@ -486,8 +408,6 @@ def resolve_button_glyph_from_input_map(
         btn = button_from_pad_axis(pg.symbol_id)
     elif pg.source_kind == BIND_PAD_STICK_2D:
         btn = button_from_pad_stick(pg.symbol_id)
-    if btn == BUTTON_NONE:
-        btn = _find_pad_binding_button(input_map, action_name)
     if btn == BUTTON_NONE and pg.source_kind < 0:
         btn = button_from_pad_code(pg.symbol_id)
     if btn == BUTTON_NONE and pg.symbol_id < 0:

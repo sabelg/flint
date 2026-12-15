@@ -50,7 +50,9 @@ from flint.app.engine_app import (
     STAGE_FIRST,
     STAGE_FIXED_UPDATE,
     STAGE_POST_UPDATE,
+    STAGE_PRE_UPDATE,
     STAGE_SHUTDOWN,
+    STAGE_UPDATE,
     SystemFn,
     _StageGraph,
 )
@@ -69,12 +71,16 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.ecs.world import Component
+from flint.gameplay.combat import CombatStateComponent
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.crypto import AeadKey, zeroize_bytes
 from flint.net.hub import NetHub
 from flint.net.kex import (
+    ED25519_PUBLIC_BYTES,
+    ED25519_SEED_BYTES,
     NOISE_PATTERN_XX,
     X25519_KEY_BYTES,
+    ed25519_public_key,
     fill_secure_random,
     is_all_zero,
     issue_connect_token,
@@ -722,6 +728,7 @@ struct NetTransportResource(Resource, Movable):
     var provisioned_room_shards: List[UInt32]
     var matchmaking_polls: Int
     var udp_noise_public: List[UInt8]
+    var udp_ed25519_public: List[UInt8]
     var udp_token_key: List[UInt8]
     var udp_protocol_id: UInt32
     var udp_secure_default_enabled: Bool
@@ -746,6 +753,7 @@ struct NetTransportResource(Resource, Movable):
         self.provisioned_room_shards = List[UInt32]()
         self.matchmaking_polls = 0
         self.udp_noise_public = List[UInt8]()
+        self.udp_ed25519_public = List[UInt8]()
         self.udp_token_key = List[UInt8]()
         self.udp_protocol_id = UInt32(0x464C4E54)
         self.udp_secure_default_enabled = False
@@ -905,8 +913,10 @@ struct NetTransportResource(Resource, Movable):
         token_protocol_id: UInt32 = UInt32(0x464C4E54),
         noise_static_priv: List[UInt8] = List[UInt8](),
         connect_token_key: List[UInt8] = List[UInt8](),
+        ed25519_seed: List[UInt8] = List[UInt8](),
     ) -> Bool:
-        """Binds a UDP `NetHub` with fail-closed Noise-XX PFS + stateless HMAC-SHA256 cookie +
+        """Binds a UDP `NetHub` with fail-closed Noise-XX PFS + auto-generated Ed25519 server
+        identity (`udp_ed25519_public` for client pinning) + stateless HMAC-SHA256 cookie +
         connect-token gating enabled by default (`#094`). Pass `require_secure_transport=False`
         only in legacy raw-framing tests."""
         var sock = UdpSocket()
@@ -916,6 +926,7 @@ struct NetTransportResource(Resource, Movable):
         zeroize_bytes(self.udp_token_key)
         self.udp_token_key.clear()
         self.udp_noise_public.clear()
+        self.udp_ed25519_public.clear()
         self.udp_protocol_id = token_protocol_id
         self.udp_secure_default_enabled = False
         if require_secure_transport:
@@ -926,14 +937,30 @@ struct NetTransportResource(Resource, Movable):
             if len(priv) != X25519_KEY_BYTES or is_all_zero(priv):
                 zeroize_bytes(priv)
                 return False
+            var ed_seed = ed25519_seed.copy()
+            if len(ed_seed) == 0:
+                if not fill_secure_random(ed_seed, ED25519_SEED_BYTES):
+                    zeroize_bytes(priv)
+                    return False
+            if len(ed_seed) != ED25519_SEED_BYTES or is_all_zero(ed_seed):
+                zeroize_bytes(priv)
+                zeroize_bytes(ed_seed)
+                return False
             var pfs_ok = hub.enable_noise_pfs_handshake(
-                priv, pattern=NOISE_PATTERN_XX, require_cookie=True
+                priv, ed25519_seed=ed_seed, pattern=NOISE_PATTERN_XX, require_cookie=True
             )
             var pub = x25519_public_key(priv) if pfs_ok else List[UInt8]()
+            var ed_pub = ed25519_public_key(ed_seed) if pfs_ok else List[UInt8]()
             zeroize_bytes(priv)
-            if not pfs_ok or len(pub) != X25519_KEY_BYTES:
+            zeroize_bytes(ed_seed)
+            if (
+                not pfs_ok
+                or len(pub) != X25519_KEY_BYTES
+                or len(ed_pub) != ED25519_PUBLIC_BYTES
+            ):
                 return False
             self.udp_noise_public = pub^
+            self.udp_ed25519_public = ed_pub^
             if require_connect_token:
                 var tkey = connect_token_key.copy()
                 if len(tkey) == 0:
@@ -1272,8 +1299,12 @@ struct RollbackDriverResource(Resource, Movable):
     ticks `[pending_restore_tick .. current_tick - 1]` inside `_sys_net_rollback_driver`.
     """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.RollbackDriverResource")
+    # Prefix layout (`enabled`, `auto_capture`, `stall_this_frame`) is mirrored by
+    # `flint.app.engine_app._RollbackDriverHeaderLayout` so `EngineApp.step_one_frame`
+    # clamps `due_steps = 0` while stalled without a circular import (`#092`).
     var enabled: Bool
     var auto_capture: Bool
+    var stall_this_frame: Bool
     var ecs_arena: EcsRollbackArena
     var physics_adapter: PhysicsRollbackAdapter
     var current_tick: Int
@@ -1305,7 +1336,6 @@ struct RollbackDriverResource(Resource, Movable):
     var last_resim_end_tick: Int
     var bind_tick_input_fn: Optional[RollbackBindInputFn]
     var resim_inputs_bound: Int
-    var stall_this_frame: Bool
     var stalled_frames: Int
     var auto_sync_fixed_systems: Bool
     var _synced_fixed_system_count: Int
@@ -1313,6 +1343,7 @@ struct RollbackDriverResource(Resource, Movable):
     def __init__(out self, capacity: Int = 64, slot_bytes: Int = 65536):
         self.enabled = True
         self.auto_capture = True
+        self.stall_this_frame = False
         self.ecs_arena = EcsRollbackArena(ring_capacity=capacity, raw_slot_capacity=slot_bytes)
         self.physics_adapter = PhysicsRollbackAdapter()
         self.current_tick = 0
@@ -1343,7 +1374,6 @@ struct RollbackDriverResource(Resource, Movable):
         self.last_resim_end_tick = -1
         self.bind_tick_input_fn = None
         self.resim_inputs_bound = 0
-        self.stall_this_frame = False
         self.stalled_frames = 0
         self.auto_sync_fixed_systems = True
         self._synced_fixed_system_count = 0
@@ -1996,11 +2026,28 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
     var buffer: ClientPredictionBuffer[Self.InputT]
     var smoother: VisualSmoother
     var clock_pacer: ClockPacer
+    var tracked_net_id: Int
+    var auto_apply_transform: Bool
+    var reconciliations: Int
+    var smoother_steps: Int
+    var last_reconciled_state: PredictedState
+    var last_reconciled_net_id: Int
 
-    def __init__(out self, capacity: Int = 128):
+    def __init__(
+        out self,
+        capacity: Int = 128,
+        tracked_net_id: Int = -1,
+        auto_apply_transform: Bool = True,
+    ):
         self.buffer = ClientPredictionBuffer[Self.InputT](capacity=capacity)
         self.smoother = VisualSmoother()
         self.clock_pacer = ClockPacer()
+        self.tracked_net_id = tracked_net_id
+        self.auto_apply_transform = auto_apply_transform
+        self.reconciliations = 0
+        self.smoother_steps = 0
+        self.last_reconciled_state = PredictedState()
+        self.last_reconciled_net_id = -1
 
     def predict_local(
         mut self,
@@ -2020,7 +2067,10 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         return True
 
     def _auth_state(
-        self, rep: NetReplicationResource, net_id: Int
+        self,
+        rep: NetReplicationResource,
+        net_id: Int,
+        auth_combat: Optional[CombatStateComponent] = None,
     ) -> Tuple[Bool, Int, PredictedState]:
         if not rep.receiver.has_acked_input_seq:
             return (False, -1, PredictedState())
@@ -2031,14 +2081,27 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         if not found[0] or not found[1].active:
             return (False, acked, PredictedState())
         var e = found[1]
-        return (True, acked, PredictedState(e.pos, e.vel, e.rot, e.state_flags))
+        var st = PredictedState(e.pos, e.vel, e.rot, e.state_flags)
+        if auth_combat:
+            ref cs = auth_combat.value()
+            st.hp = cs.hp
+            st.max_hp = cs.max_hp
+            st.poise = cs.poise
+            st.team = cs.team
+            st.hitstop_ticks = cs.hitstop_ticks
+            st.state_hash = st.compute_hash()
+        return (True, acked, st)
 
     def reconcile_from_server(
-        mut self, rep: NetReplicationResource, net_id: Int, rtt_ms: Float64 = 0.0
+        mut self,
+        rep: NetReplicationResource,
+        net_id: Int,
+        rtt_ms: Float64 = 0.0,
+        auth_combat: Optional[CombatStateComponent] = None,
     ) -> Tuple[Bool, PredictedState]:
         """Client: when a snapshot acked a newer input tick, rewinds to the server state of `net_id`,
         updates `ClockPacer`, and replays the unacked inputs (delta replay + `VisualSmoother` correction)."""
-        var a = self._auth_state(rep, net_id)
+        var a = self._auth_state(rep, net_id, auth_combat)
         if not a[0]:
             return (False, self.buffer.latest_predicted_state())
         var latest_seq = self.buffer.last_acked_input_seq
@@ -2047,6 +2110,9 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
             latest_seq = self.buffer.entries[tail].input_seq
         _ = self.clock_pacer.observe_server_tick(latest_seq, a[1], rtt_ms)
         var st = self.buffer.reconcile_smoothed(a[1], a[2], self.smoother)
+        self.reconciliations += 1
+        self.last_reconciled_state = st
+        self.last_reconciled_net_id = net_id
         return (True, st)
 
     def reconcile_from_server_with[
@@ -2080,6 +2146,9 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
                 self.smoother.smooth_pos(prev.pos), st.pos,
                 self.smoother.smooth_rot(prev.rot), st.rot,
             )
+        self.reconciliations += 1
+        self.last_reconciled_state = st
+        self.last_reconciled_net_id = net_id
         return (True, st)
 
     def latest(self) -> PredictedState:
@@ -4324,11 +4393,6 @@ def _sys_net_rollback_poll[InputT: RollbackInput](
     elif len(tr.relayed_hubs) > 0:
         _poll_rollback_session_transport(sess, rb, buf, tr.relayed_hubs[0].transport, now_ms, world_ptr, pw_opt)
 
-    if rb.stall_this_frame:
-        var cfg_mut_opt = resources.get_ptr_mut[NetConfigResource]()
-        if cfg_mut_opt:
-            cfg_mut_opt.value()[unsafe_offset=0].clock_step_delta = -1
-
 
 def _sys_net_rollback_bind_forward[InputT: RollbackInput](
     _world_ptr: Pointer[World, MutAnyOrigin],
@@ -4471,3 +4535,180 @@ struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicit
             )
         if rb_opt and self.auto_sync_fixed_systems:
             rb_opt.value()[unsafe_offset=0].sync_fixed_systems_from(app)
+
+
+def _find_prediction_target(
+    mut world: World, rep: NetReplicationResource, tracked_net_id: Int
+) -> Tuple[Int, Entity]:
+    """Resolves the target `(net_id, Entity)` for `PredictionPlugin[InputT]` reconciliation."""
+    if tracked_net_id >= 0:
+        var mapped = rep.net_id_to_entity.get(tracked_net_id)
+        if mapped:
+            var me = Entity.from_bits(mapped.value())
+            if world.is_alive(me):
+                return (tracked_net_id, me)
+        var b_nid = world.bit_for[NetworkIdentityComponent]()
+        var ents = world.query_entities(b_nid)
+        for i in range(len(ents)):
+            var nid_opt = world.get_ptr[NetworkIdentityComponent](ents[i])
+            if nid_opt and nid_opt.value()[unsafe_offset=0].net_id == tracked_net_id:
+                return (tracked_net_id, ents[i])
+        return (tracked_net_id, Entity())
+
+    var b_nid = world.bit_for[NetworkIdentityComponent]()
+    var ents = world.query_entities(b_nid)
+    for i in range(len(ents)):
+        var nid_opt = world.get_ptr[NetworkIdentityComponent](ents[i])
+        if nid_opt:
+            ref nid = nid_opt.value()[unsafe_offset=0]
+            if nid.is_local and nid.net_id >= 0:
+                return (nid.net_id, ents[i])
+    return (-1, Entity())
+
+
+def _sys_net_prediction_reconcile[InputT: RollbackInput](
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """`STAGE_PRE_UPDATE` system driving `PredictionResource[InputT].reconcile_from_server`
+    from `NetReplicationResource.receiver.last_acked_input_seq` + authoritative transform/combat state (`#092`)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var pred_opt = resources.get_ptr_mut[PredictionResource[InputT]]()
+    var rep_opt = resources.get_ptr[NetReplicationResource]()
+    if not pred_opt or not rep_opt:
+        return
+    ref pred = pred_opt.value()[unsafe_offset=0]
+    ref rep = rep_opt.value()[unsafe_offset=0]
+    var tgt = _find_prediction_target(world, rep, pred.tracked_net_id)
+    var target_nid = tgt[0]
+    var target_e = tgt[1]
+    if target_nid < 0:
+        return
+    var auth_combat: Optional[CombatStateComponent] = None
+    if not target_e.is_null() and world.is_alive(target_e):
+        var cs_opt = world.get_ptr[CombatStateComponent](target_e)
+        if cs_opt:
+            auth_combat = Optional[CombatStateComponent](cs_opt.value()[unsafe_offset=0].copy())
+    var res = pred.reconcile_from_server(rep, target_nid, rtt_ms=0.0, auth_combat=auth_combat)
+    if res[0] and pred.auto_apply_transform and not target_e.is_null() and world.is_alive(target_e):
+        var lt_opt = world.get_ptr_mut[LocalTransform](target_e)
+        if lt_opt:
+            lt_opt.value()[unsafe_offset=0].translation = pred.smoother.smooth_pos(res[1].pos)
+            lt_opt.value()[unsafe_offset=0].rotation = pred.smoother.smooth_rot(res[1].rot)
+
+
+def _sys_net_prediction_smooth[InputT: RollbackInput](
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """`STAGE_UPDATE` system stepping `PredictionResource[InputT].smoother.step(dt)` and applying
+    smoothed presentation poses onto the local predicted entity's `LocalTransform` (`#092`)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var pred_opt = resources.get_ptr_mut[PredictionResource[InputT]]()
+    if not pred_opt:
+        return
+    ref pred = pred_opt.value()[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt and ft_opt.value()[unsafe_offset=0].delta_seconds > Float32(0.0):
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    else:
+        var fix_opt = resources.get_ptr[FixedTime]()
+        if fix_opt and fix_opt.value()[unsafe_offset=0].dt > Float32(0.0):
+            dt = fix_opt.value()[unsafe_offset=0].dt
+    pred.smoother.step(dt)
+    pred.smoother_steps += 1
+    if not pred.auto_apply_transform or not pred.buffer.has_latest_state:
+        return
+    var rep_opt = resources.get_ptr[NetReplicationResource]()
+    if not rep_opt:
+        return
+    var lookup_nid = pred.tracked_net_id if pred.tracked_net_id >= 0 else pred.last_reconciled_net_id
+    var tgt = _find_prediction_target(world, rep_opt.value()[unsafe_offset=0], lookup_nid)
+    var target_e = tgt[1]
+    if not target_e.is_null() and world.is_alive(target_e):
+        var lt_opt = world.get_ptr_mut[LocalTransform](target_e)
+        if lt_opt:
+            var latest = pred.buffer.latest_predicted_state()
+            lt_opt.value()[unsafe_offset=0].translation = pred.smoother.smooth_pos(latest.pos)
+            lt_opt.value()[unsafe_offset=0].rotation = pred.smoother.smooth_rot(latest.rot)
+
+
+struct PredictionPlugin[InputT: RollbackInput](EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """ECS plugin driving `PredictionResource[InputT].reconcile_from_server` (in `STAGE_PRE_UPDATE`)
+    and `VisualSmoother.step(dt)` (in `STAGE_UPDATE`) automatically across frames (`#092`)."""
+    var capacity: Int
+    var tracked_net_id: Int
+    var auto_apply_transform: Bool
+
+    def __init__(
+        out self,
+        capacity: Int = 128,
+        tracked_net_id: Int = -1,
+        auto_apply_transform: Bool = True,
+    ):
+        self.capacity = max(8, capacity)
+        self.tracked_net_id = tracked_net_id
+        self.auto_apply_transform = auto_apply_transform
+
+    def build(self, mut app: EngineApp):
+        register_net_components(app.world)
+        if not app.resources.has[NetReplicationResource]():
+            app.insert_resource[NetReplicationResource](NetReplicationResource())
+        if not app.resources.has[PredictionResource[Self.InputT]]():
+            app.insert_resource[PredictionResource[Self.InputT]](
+                PredictionResource[Self.InputT](
+                    capacity=self.capacity,
+                    tracked_net_id=self.tracked_net_id,
+                    auto_apply_transform=self.auto_apply_transform,
+                )
+            )
+        else:
+            var pred_opt = app.resources.get_ptr_mut[PredictionResource[Self.InputT]]()
+            if pred_opt:
+                if self.tracked_net_id >= 0:
+                    pred_opt.value()[unsafe_offset=0].tracked_net_id = self.tracked_net_id
+                pred_opt.value()[unsafe_offset=0].auto_apply_transform = self.auto_apply_transform
+
+        var b_nid = app.world.bit_for[NetworkIdentityComponent]()
+        var b_lt = app.world.bit_for[LocalTransform]()
+        var b_cs = app.world.bit_for[CombatStateComponent]()
+
+        if not _has_net_system(app, STAGE_PRE_UPDATE, "flint.net.prediction_reconcile"):
+            var r_reads = List[UInt64]()
+            r_reads.append(NetReplicationResource.RESOURCE_ID)
+            var r_writes = List[UInt64]()
+            r_writes.append(PredictionResource[Self.InputT].RESOURCE_ID)
+            _ = app.add_system(
+                STAGE_PRE_UPDATE,
+                "flint.net.prediction_reconcile",
+                _sys_net_prediction_reconcile[Self.InputT],
+                reads=b_nid.union(b_cs),
+                writes=b_lt,
+                res_reads=r_reads,
+                res_writes=r_writes,
+            )
+        if not _has_net_system(app, STAGE_UPDATE, "flint.net.prediction_smooth"):
+            var s_reads = List[UInt64]()
+            s_reads.append(FrameTime.RESOURCE_ID)
+            s_reads.append(FixedTime.RESOURCE_ID)
+            s_reads.append(NetReplicationResource.RESOURCE_ID)
+            var s_writes = List[UInt64]()
+            s_writes.append(PredictionResource[Self.InputT].RESOURCE_ID)
+            _ = app.add_system(
+                STAGE_UPDATE,
+                "flint.net.prediction_smooth",
+                _sys_net_prediction_smooth[Self.InputT],
+                reads=b_nid,
+                writes=b_lt,
+                res_reads=s_reads,
+                res_writes=s_writes,
+            )

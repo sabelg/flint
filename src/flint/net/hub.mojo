@@ -58,6 +58,7 @@ from flint.net.channel import (
 
 comptime NET_HUB_DEFAULT_MAX_CHANNELS: Int = 256
 comptime NET_HUB_DEFAULT_IDLE_TIMEOUT_MS: Float64 = 30000.0
+comptime NET_HUB_DEFAULT_REKEY_INTERVAL_PACKETS: UInt64 = 4096
 comptime CHAN_NOISE_MSG1: UInt8 = 8
 comptime CHAN_NOISE_MSG2: UInt8 = 9
 comptime CHAN_NOISE_MSG3: UInt8 = 10
@@ -249,7 +250,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.tokens_rejected = 0
         self.kx_rejected = 0
         self.secure_sessions = 0
-        self.rekey_interval_packets = 0
+        self.rekey_interval_packets = NET_HUB_DEFAULT_REKEY_INTERVAL_PACKETS
         self.peer_client_ids = List[UInt64]()
         self.peer_ed_pubs = List[List[UInt8]]()
         self.kx_pending = False

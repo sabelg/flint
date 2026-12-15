@@ -38,7 +38,6 @@ from flint.gameplay.inventory_save import (
     ItemCatalog as GameplayItemCatalog,
     ItemDef as GameplayItemDef,
 )
-from flint.gameplay.plugin import DialogueEntryRegistryResource
 
 comptime QUEST_INACTIVE: Int = 0
 comptime QUEST_ACTIVE: Int = 1
@@ -691,10 +690,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
-        if not app.resources.has[DialogueEntryRegistryResource]():
-            app.insert_resource[DialogueEntryRegistryResource](DialogueEntryRegistryResource())
         var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
-        var entry_reg_opt = app.resources.get_ptr_mut[DialogueEntryRegistryResource]()
         if cat_opt:
             ref cat = cat_opt.value()[unsafe_offset=0]
             for i in range(len(self.items_jsons)):
@@ -713,13 +709,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                     cat.add_parse_error(msg)
             for i in range(len(self.dialogue_jsons)):
                 try:
-                    var dg = DialogueGraph.from_json(self.dialogue_jsons[i])
-                    var compiled = compile_dialogue_to_gameplay(dg)
-                    cat.add_dialogue(compiled[0].copy())
-                    if entry_reg_opt:
-                        entry_reg_opt.value()[unsafe_offset=0].set_entry_node(
-                            compiled[0].graph_id, compiled[1]
-                        )
+                    _ = compile_dialogue_json_to_catalog(self.dialogue_jsons[i], cat)
                 except e:
                     var msg = String("[NarrativePlugin] dialogue[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
@@ -735,12 +725,13 @@ def compile_dialogue_to_gameplay(
     src: DialogueGraph,
 ) -> Tuple[GameplayDialogueGraph, Int]:
     """Compiles a `.fldlg` JSON `DialogueGraph` into a canonical `flint.gameplay.DialogueGraph`
-    backed by `GameplayCondition`/`GameplayEffect` and returns `(compiled_graph, entry_node_id)`."""
-    var out = GameplayDialogueGraph(src.id)
+    with first-class `entry_node_id`, backed by `GameplayCondition`/`GameplayEffect`, and returns
+    `(compiled_graph, entry_node_id)` (`#095`)."""
     var id_to_int = Dict[String, Int]()
     for i in range(len(src.nodes)):
         id_to_int[src.nodes[i].id] = i
     var entry_id = id_to_int.get(src.entry_node, 0)
+    var out = GameplayDialogueGraph(src.id, entry_id)
 
     for i in range(len(src.nodes)):
         ref sn = src.nodes[i]

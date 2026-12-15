@@ -246,13 +246,8 @@ struct RichParser(Movable):
         self.spans.append(RichSpan(SPAN_TEXT, String(unsafe_from_utf8=self.pending), self.color(), self.face(), self.scale(), ACTION_NONE))
         self.pending = List[UInt8]()
 
-    def apply(
-        mut self,
-        tag: List[UInt8],
-        prompts: Dict[String, String],
-        glyphs: Dict[String, ResolvedButtonGlyph] = Dict[String, ResolvedButtonGlyph](),
-    ) -> Bool:
-        """Apply one tag's body (between the brackets); False if it is not a tag."""
+    def _apply_style_tag(mut self, tag: List[UInt8]) -> Bool:
+        """Applies styling tags (`[c=...]`, `[/c]`, `[d]`, `[/d]`, `[s=...]`, `[/s]`)."""
         if starts_with(tag, "c="):
             var value = hex_value(tail(tag, 2))
             if value < 0:
@@ -289,6 +284,17 @@ struct RichParser(Movable):
             self.flush()
             _ = self.scales.pop()
             return True
+        return False
+
+    def apply(
+        mut self,
+        tag: List[UInt8],
+        prompts: Dict[String, String],
+        glyphs: Dict[String, ResolvedButtonGlyph] = Dict[String, ResolvedButtonGlyph](),
+    ) -> Bool:
+        """Apply one tag's body (between the brackets); False if it is not a tag."""
+        if self._apply_style_tag(tag):
+            return True
         if starts_with(tag, "btn="):
             var name = String(unsafe_from_utf8=tail(tag, 4))
             var action = action_id(name)
@@ -315,6 +321,44 @@ struct RichParser(Movable):
                 return False
             self.flush()
             self.spans.append(RichSpan(SPAN_BUTTON, prompt.value() if prompt else String(), self.color(), self.face(), self.scale(), action))
+            return True
+        return False
+
+    def apply_from_input_map(
+        mut self,
+        tag: List[UInt8],
+        input_map: InputMap,
+        pad_layout: Int = -1,
+    ) -> Bool:
+        """Single-pass tag application resolving `[btn=...]` directly against `input_map` (`#099`)."""
+        if self._apply_style_tag(tag):
+            return True
+        if starts_with(tag, "btn="):
+            var name = String(unsafe_from_utf8=tail(tag, 4))
+            var action = action_id(name)
+            if input_map._action_index(name) >= 0:
+                var g = resolve_button_glyph_from_input_map(input_map, name, pad_layout)
+                self.flush()
+                self.spans.append(
+                    RichSpan(
+                        SPAN_BUTTON,
+                        g.label,
+                        self.color(),
+                        self.face(),
+                        self.scale(),
+                        action,
+                        g.shape,
+                        g.button_id,
+                        g.color_rgb,
+                    )
+                )
+                return True
+            if action == ACTION_NONE:
+                return False
+            self.flush()
+            self.spans.append(
+                RichSpan(SPAN_BUTTON, String(), self.color(), self.face(), self.scale(), action)
+            )
             return True
         return False
 
@@ -387,10 +431,44 @@ def action_glyphs_from_input_map(
 def parse_rich_from_input_map(
     text: String, input_map: InputMap, pad_layout: Int = -1
 ) -> List[RichSpan]:
-    """Parses rich text markup, routing all `[btn=...]` prompts dynamically via typed `ResolvedButtonGlyph`."""
-    var prompts = action_prompts_from_input_map(input_map)
-    var glyphs = action_glyphs_from_input_map(input_map, pad_layout)
-    return parse_rich(text, prompts, glyphs)
+    """Single-pass rich text parser resolving `[btn=...]` prompts directly from `input_map`
+    without building redundant full-map prompt dictionaries (`#099`)."""
+    var parser = RichParser()
+    var bytes = text.as_bytes()
+    var count = len(bytes)
+    var index = 0
+    while index < count:
+        var byte = bytes[index]
+        if byte != 91:  # '['
+            parser.pending.append(byte)
+            index += 1
+            continue
+        if index + 1 < count and bytes[index + 1] == 91:
+            parser.pending.append(91)
+            index += 2
+            continue
+        var close = -1
+        for probe in range(index + 1, count):
+            if bytes[probe] == 93:  # ']'
+                close = probe
+                break
+            if bytes[probe] == 91:
+                break
+        if close < 0:
+            parser.pending.append(byte)
+            index += 1
+            continue
+        var body = List[UInt8]()
+        for k in range(index + 1, close):
+            body.append(bytes[k])
+        if parser.apply_from_input_map(body, input_map, pad_layout):
+            index = close + 1
+        else:
+            parser.pending.append(byte)
+            index += 1
+    parser.flush()
+    var spans = parser.spans.copy()
+    return spans^
 
 
 def plain_text(spans: List[RichSpan]) -> String:

@@ -470,13 +470,23 @@ struct DialogueNode(Copyable, Movable):
 
 
 struct DialogueGraph(Copyable, Movable):
-    """Collection of branching dialogue nodes addressable by `node_id`."""
+    """Collection of branching dialogue nodes addressable by `node_id` with first-class `entry_node_id` (`#095`)."""
     var graph_id: String
+    var entry_node_id: Int
     var nodes: List[DialogueNode]
 
-    def __init__(out self, graph_id: String = "default"):
+    def __init__(out self, graph_id: String = "default", entry_node_id: Int = -1):
         self.graph_id = graph_id
+        self.entry_node_id = entry_node_id
         self.nodes = List[DialogueNode]()
+
+    def resolved_entry_node_id(self) -> Int:
+        """Returns explicit `entry_node_id` when `>= 0`, falling back to `nodes[0].node_id` or `0`."""
+        if self.entry_node_id >= 0:
+            return self.entry_node_id
+        if len(self.nodes) > 0:
+            return self.nodes[0].node_id
+        return 0
 
     def add_node(mut self, var node: DialogueNode) -> Int:
         var idx = len(self.nodes)

@@ -367,6 +367,21 @@ struct InputPromptGlyph(Copyable, ImplicitlyCopyable, Movable):
         self.source_kind = source_kind
 
 
+def mouse_button_label(code: Int) -> String:
+    """Display label for `BIND_MOUSE_BUTTON` codes (`0=LMB, 1=RMB, 2=MMB, 3=MB4, 4=MB5`)."""
+    if code == 0:
+        return "LMB"
+    if code == 1:
+        return "RMB"
+    if code == 2:
+        return "MMB"
+    if code == 3:
+        return "MB4"
+    if code == 4:
+        return "MB5"
+    return "M" + String(code + 1)
+
+
 def _keycode_display_name(key: Int) -> String:
     if key >= 65 and key <= 90:
         return chr(key)
@@ -496,6 +511,7 @@ struct InputMap(Resource, Copyable, Movable):
     var coyote_consumed: Bool
     var active_device: Int
     var pad_slot: Int
+    var revision: UInt64
 
     def __init__(out self):
         self.actions = List[ActionState]()
@@ -507,13 +523,16 @@ struct InputMap(Resource, Copyable, Movable):
         self.coyote_consumed = False
         self.active_device = INPUT_DEV_KBM
         self.pad_slot = 0
+        self.revision = UInt64(1)
 
     # ---- Action & Context Registration ----
 
     def register_action(mut self, name: String, kind: Int = ACTION_BOOL) -> Int:
         for i in range(len(self.actions)):
             if self.actions[i].name == name:
-                self.actions[i].kind = kind
+                if self.actions[i].kind != kind:
+                    self.actions[i].kind = kind
+                    self.revision += 1
                 return i
         var idx = len(self.actions)
         self.actions.append(ActionState(name, kind))
@@ -521,6 +540,7 @@ struct InputMap(Resource, Copyable, Movable):
             for bi in range(len(self.contexts[ci].bindings)):
                 if self.contexts[ci].bindings[bi].action_name == name:
                     self.contexts[ci].bindings[bi].action_index = idx
+        self.revision += 1
         return idx
 
     def _action_index(self, name: String) -> Int:
@@ -535,6 +555,7 @@ struct InputMap(Resource, Copyable, Movable):
 
     def add_context(mut self, var ctx: InputContext):
         self._resolve_context_bindings(ctx)
+        self.revision += 1
         for i in range(len(self.contexts)):
             if self.contexts[i].name == ctx.name:
                 self.contexts[i] = ctx^
@@ -553,17 +574,20 @@ struct InputMap(Resource, Copyable, Movable):
                 _ = self.active_stack.pop(i)
                 break
         self.active_stack.append(name)
+        self.revision += 1
 
     def pop_context(mut self, name: String = "") -> Bool:
         if len(self.active_stack) == 0:
             return False
         if name.byte_length() == 0:
             _ = self.active_stack.pop()
+            self.revision += 1
             return True
         var idx = len(self.active_stack) - 1
         while idx >= 0:
             if self.active_stack[idx] == name:
                 _ = self.active_stack.pop(idx)
+                self.revision += 1
                 return True
             idx -= 1
         return False
@@ -576,10 +600,12 @@ struct InputMap(Resource, Copyable, Movable):
             if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_KEY:
                 self.contexts[ci].bindings[bi].code = new_key
                 self.contexts[ci].bindings[bi].modifiers = new_modifiers
+                self.revision += 1
                 return True
         self.contexts[ci].bind_key(action_name, new_key, new_modifiers)
         var last_bi = len(self.contexts[ci].bindings) - 1
         self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
         return True
 
     def rebind_pad_button(mut self, context_name: String, action_name: String, new_pad_btn: Int) -> Bool:
@@ -589,15 +615,20 @@ struct InputMap(Resource, Copyable, Movable):
         for bi in range(len(self.contexts[ci].bindings)):
             if self.contexts[ci].bindings[bi].action_name == action_name and self.contexts[ci].bindings[bi].source_kind == BIND_PAD_BUTTON:
                 self.contexts[ci].bindings[bi].code = new_pad_btn
+                self.revision += 1
                 return True
         self.contexts[ci].bind_pad_button(action_name, new_pad_btn)
         var last_bi = len(self.contexts[ci].bindings) - 1
         self.contexts[ci].bindings[last_bi].action_index = self._action_index(action_name)
+        self.revision += 1
         return True
 
     def set_pad_slot(mut self, slot: Int):
         """Sets the default gamepad slot (`0..MAX_PADS-1`) used by bindings with `pad_slot < 0`."""
-        self.pad_slot = max(0, min(MAX_PADS - 1, slot))
+        var next_slot = max(0, min(MAX_PADS - 1, slot))
+        if next_slot != self.pad_slot:
+            self.pad_slot = next_slot
+            self.revision += 1
 
     def configure_action_triggers(
         mut self,
@@ -631,6 +662,7 @@ struct InputMap(Resource, Copyable, Movable):
             self.last_grounded_time = self.elapsed_time
 
         # Detect active device for prompt glyphs
+        var prev_device = self.active_device
         var pad_act = input.any_pad_pressed()
         if not pad_act and self.pad_slot >= 0 and self.pad_slot < len(input.pads):
             for ax in range(6):
@@ -651,6 +683,8 @@ struct InputMap(Resource, Copyable, Movable):
                 self.active_device = INPUT_DEV_XBOX
         elif input.any_key_pressed() or input.mouse_pressed(0) or input.mouse_pressed(1) or abs(input.mouse_delta_x()) + abs(input.mouse_delta_y()) > Float32(1.0):
             self.active_device = INPUT_DEV_KBM
+        if self.active_device != prev_device:
+            self.revision += 1
 
         # Snapshot previous Bool states & clear frame accumulators
         var prev_down = List[Bool](length=len(self.actions), fill=False)
@@ -1004,20 +1038,12 @@ struct InputMap(Resource, Copyable, Movable):
                 InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0), BIND_KEY),
             )
         if b.source_kind == BIND_MOUSE_BUTTON:
-            var mb_label: String
-            if b.code == 0:
-                mb_label = "LMB"
-            elif b.code == 1:
-                mb_label = "RMB"
-            elif b.code == 2:
-                mb_label = "MMB"
-            elif b.code == 3:
-                mb_label = "MB4"
-            elif b.code == 4:
-                mb_label = "MB5"
-            else:
-                mb_label = "M" + String(b.code + 1)
-            return (True, InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_BUTTON))
+            return (
+                True,
+                InputPromptGlyph(
+                    INPUT_DEV_KBM, mouse_button_label(b.code), b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_BUTTON
+                ),
+            )
         if b.source_kind == BIND_MOUSE_DELTA_2D:
             return (True, InputPromptGlyph(INPUT_DEV_KBM, "Mouse", b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_DELTA_2D))
         if b.source_kind == BIND_MOUSE_WHEEL_1D:
@@ -1254,4 +1280,5 @@ struct InputMap(Resource, Copyable, Movable):
                 var sn = doc.text(doc.at(stk_arr, si), "")
                 if sn.byte_length() > 0:
                     self.push_context(sn)
+        self.revision += 1
         return True

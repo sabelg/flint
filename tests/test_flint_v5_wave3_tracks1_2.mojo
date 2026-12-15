@@ -64,7 +64,6 @@ from flint.gameplay.inventory_save import (
 )
 from flint.gameplay.plugin import (
     DIALOGUE_START_AT_ENTRY,
-    DialogueEntryRegistryResource,
     GameplayPlugin,
     dialogue_entry_node_id,
 )
@@ -491,7 +490,12 @@ def test_narrative_fldlg_flquest_flitems_kit() raises:
     v20_np.add_items_json(v20_items_json)
     v20_np.add_dialogue_json(v20_dlg_json)
     v20_np.build(v20_app)
-    assert_true(v20_app.resources.has[DialogueEntryRegistryResource]())
+    var v20_cat_opt = v20_app.resources.get_ptr[GameplayCatalogResource]()
+    assert_true(Bool(v20_cat_opt))
+    ref v20_cat_res = v20_cat_opt.value()[unsafe_offset=0]
+    var v20_gidx = v20_cat_res.find_dialogue("elder_intro")
+    assert_true(v20_gidx >= 0)
+    assert_equal(v20_cat_res.dialogues[v20_gidx].entry_node_id, 2)
     assert_equal(dialogue_entry_node_id(v20_app.resources, "elder_intro"), 2)
     _ = DIALOGUE_START_AT_ENTRY
     v20_app.shutdown()

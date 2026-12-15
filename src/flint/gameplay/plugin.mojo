@@ -11,7 +11,7 @@ Provides:
   `ScalableRenderer`, hiding intact parent meshes, firing spatial shatter foley, and invalidating
   overlapping `NavMesh` bounds).
 """
-from std.collections import Dict, List
+from std.collections import List
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -114,44 +114,15 @@ def register_gameplay_components(mut world: World):
 comptime DIALOGUE_START_AT_ENTRY: Int = -2
 
 
-struct DialogueEntryRegistryResource(Resource, Copyable, Movable):
-    """Stores authored `.fldlg` `entry_node_id` per `graph_id` so `NarrativePlugin.build` and
-    `GameplayPlugin` preserve non-zero authored dialogue entry nodes (`#095`)."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.DialogueEntryRegistryResource")
-
-    var entry_nodes: Dict[String, Int]
-
-    def __init__(out self):
-        self.entry_nodes = Dict[String, Int]()
-
-    def __init__(out self, *, copy: Self):
-        self.entry_nodes = copy.entry_nodes.copy()
-
-    def set_entry_node(mut self, graph_id: String, entry_node_id: Int):
-        self.entry_nodes[graph_id] = entry_node_id
-
-    def get_entry_node(self, graph_id: String, default_node_id: Int = 0) -> Int:
-        var hit = self.entry_nodes.get(graph_id)
-        return hit.value() if hit else default_node_id
-
-    def has_entry_node(self, graph_id: String) -> Bool:
-        return Bool(self.entry_nodes.get(graph_id))
-
-
 def dialogue_entry_node_id(resources: Resources, graph_id: String) -> Int:
-    """Returns the authored `entry_node_id` preserved for `graph_id` in `DialogueEntryRegistryResource`,
-    falling back to the first node of the registered `DialogueGraph` or `0` (`#095`)."""
-    var reg_opt = resources.get_ptr[DialogueEntryRegistryResource]()
-    if reg_opt:
-        var hit = reg_opt.value()[unsafe_offset=0].entry_nodes.get(graph_id)
-        if hit:
-            return hit.value()
+    """Returns the first-class `DialogueGraph.entry_node_id` registered in `GameplayCatalogResource`,
+    falling back to the first node of the graph or `0` (`#095`)."""
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
     if cat_opt:
         ref cat = cat_opt.value()[unsafe_offset=0]
         var gidx = cat.find_dialogue(graph_id)
-        if gidx >= 0 and len(cat.dialogues[gidx].nodes) > 0:
-            return cat.dialogues[gidx].nodes[0].node_id
+        if gidx >= 0:
+            return cat.dialogues[gidx].resolved_entry_node_id()
     return 0
 
 
@@ -239,6 +210,17 @@ def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3
         ref lt = lt_opt.value()[unsafe_offset=0]
         return lt.translation + lt.rotation.rotate(local_offset)
     return local_offset
+
+
+def _world_forward_for_entity(world: World, e: Entity) -> Vec3:
+    """Extracts world-space forward (`+Z`) from `GlobalTransform` (preferred) or `LocalTransform` (`#095`)."""
+    var gt_opt = world.get_ptr[GlobalTransform](e)
+    if gt_opt:
+        return gt_opt.value()[unsafe_offset=0].rotation.normalized().rotate(Vec3(0.0, 0.0, 1.0))
+    var lt_opt = world.get_ptr[LocalTransform](e)
+    if lt_opt:
+        return lt_opt.value()[unsafe_offset=0].rotation.normalized().rotate(Vec3(0.0, 0.0, 1.0))
+    return Vec3(0.0, 0.0, 0.0)
 
 
 def available_dialogue_choices_with_inventory(
@@ -465,6 +447,7 @@ def _sys_gameplay_fixed(
                 return
             var d_cs_ptr = d_cs_opt.value()
             var hurt_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], de, hurt_copy.local_offset)
+            var def_fwd = _world_forward_for_entity(world_ptr[unsafe_offset=0], def_owner_e)
             var defender_id = Int(def_owner_e.to_bits() & UInt64(0x7FFFFFFF))
             for hi in range(len(active_hitboxes)):
                 var ae = active_hitboxes[hi].entity
@@ -488,6 +471,7 @@ def _sys_gameplay_fixed(
                         use_swept_hitbox=active_hitboxes[hi].use_swept,
                         hitbox_world_tip=active_hitboxes[hi].wtip,
                         use_blade_segment=active_hitboxes[hi].use_blade,
+                        defender_forward=def_fwd,
                     )
                     if has_att_state
                     else evaluate_combat_hit(
@@ -503,6 +487,7 @@ def _sys_gameplay_fixed(
                         use_swept_hitbox=active_hitboxes[hi].use_swept,
                         hitbox_world_tip=active_hitboxes[hi].wtip,
                         use_blade_segment=active_hitboxes[hi].use_blade,
+                        defender_forward=def_fwd,
                     )
                 )
                 if res[0]:
@@ -558,7 +543,6 @@ def _sys_gameplay_fixed(
     # 3a. Live DialogueRunnerComponent ticking (start queued graph with quest prereq check or execute queued choice)
     if cat_opt:
         var cat_ptr = cat_opt.value()
-        var entry_reg_opt = resources.get_ptr[DialogueEntryRegistryResource]()
 
         def _tick_dialogue(
             de: Entity,
@@ -572,18 +556,7 @@ def _sys_gameplay_fixed(
             if gidx < 0:
                 return
             if dr.pending_start_node == DIALOGUE_START_AT_ENTRY:
-                var fallback_nid = (
-                    cat.dialogues[gidx].nodes[0].node_id
-                    if len(cat.dialogues[gidx].nodes) > 0
-                    else 0
-                )
-                var start_nid = (
-                    entry_reg_opt.value()[unsafe_offset=0].get_entry_node(
-                        dr.graph_id, fallback_nid
-                    )
-                    if entry_reg_opt
-                    else fallback_nid
-                )
+                var start_nid = cat.dialogues[gidx].resolved_entry_node_id()
                 if dr.runner.start(cat.dialogues[gidx], start_nid, ql, cat.quests):
                     if bus_opt:
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
@@ -794,8 +767,6 @@ struct GameplayPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[GameplayEventBus](GameplayEventBus())
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
-        if not app.resources.has[DialogueEntryRegistryResource]():
-            app.insert_resource[DialogueEntryRegistryResource](DialogueEntryRegistryResource())
 
         var b_cs = app.world.bit_for[CombatStateComponent]()
         var b_hb = app.world.bit_for[HitboxComponent]()

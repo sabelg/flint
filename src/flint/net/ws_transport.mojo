@@ -24,6 +24,7 @@ from flint.net.crypto import (
     constant_time_eq,
     hmac_sha256,
     sha256,
+    zeroize_bytes,
 )
 from flint.net.kex import (
     ED25519_SEED_BYTES,
@@ -1643,6 +1644,8 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 join_pkt.append(UInt8((join_nonce >> UInt64(sh * 8)) & 0xFF))
             for mi in range(ROOM_CTRL_MAC_BYTES):
                 join_pkt.append(mac[mi])
+            zeroize_bytes(k)
+            zeroize_bytes(mac)
         _ = self.udp.send_raw(self.native_relay_ep, Int(join_pkt.unsafe_ptr()), len(join_pkt))
         _ = len(join_pkt)
 

@@ -1762,6 +1762,16 @@ trait EnginePlugin:
 
 
 comptime _NET_CONFIG_RESOURCE_ID: UInt64 = comp_hash64("flint.net.NetConfigResource")
+comptime _ROLLBACK_DRIVER_RESOURCE_ID: UInt64 = comp_hash64("flint.net.RollbackDriverResource")
+
+
+struct _RollbackDriverHeaderLayout(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible prefix view of `flint.net.plugin.RollbackDriverResource` (`enabled`,
+    `auto_capture`, `stall_this_frame`) so `EngineApp.step_one_frame` clamps `due_steps = 0`
+    on multi-step hitches while stalled without a circular import (`#092`)."""
+    var enabled: Bool
+    var auto_capture: Bool
+    var stall_this_frame: Bool
 
 
 struct _NetConfigClockLayout(Copyable, ImplicitlyCopyable, Movable):
@@ -2211,6 +2221,21 @@ struct EngineApp(Movable):
             return None
         return Pointer[_NetConfigClockLayout, MutAnyOrigin](unsafe_from_address=self.resources.slots[idx].ptr)
 
+    @always_inline
+    def _rollback_driver_stalled(self) -> Bool:
+        var idx = self.resources.find_index(_ROLLBACK_DRIVER_RESOURCE_ID)
+        if idx < 0:
+            return False
+        if (
+            self.resources.slots[idx].byte_size < size_of[_RollbackDriverHeaderLayout]()
+            or self.resources.slots[idx].ptr == 0
+        ):
+            return False
+        ref hdr = Pointer[_RollbackDriverHeaderLayout, ImmutAnyOrigin](
+            unsafe_from_address=self.resources.slots[idx].ptr
+        )[unsafe_offset=0]
+        return hdr.stall_this_frame
+
     def startup(mut self):
         if self.started:
             return
@@ -2309,9 +2334,17 @@ struct EngineApp(Movable):
         self.last_stage_ms[STAGE_PRE_UPDATE] = Float32(Float64(t_s2 - t_s1) * 1.0e-6)
 
         var due_steps = 0
+        var rb_stalled = self._rollback_driver_stalled()
         var fix_opt = self.resources.get_ptr_mut[FixedTime]()
         if fix_opt:
-            if force_one_tick:
+            if rb_stalled:
+                # Force due_steps = 0 while RollbackDriverResource.stall_this_frame is active
+                # so multi-step frame hitches never advance simulation while stalled (`#092`).
+                var net_cfg_opt = self._net_config_clock_ptr_mut()
+                if net_cfg_opt:
+                    net_cfg_opt.value()[unsafe_offset=0].clock_step_delta = 0
+                due_steps = 0
+            elif force_one_tick:
                 due_steps = 1
             else:
                 var paced_dt = game_dt

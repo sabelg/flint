@@ -1045,6 +1045,85 @@ struct CombatNetResource(Resource, Movable):
         self.cached_rigs[entity_id] = copy_rig^
 
 
+struct QueuedCombatAttackIntent(Copyable, Movable):
+    """Queued server-authoritative attack intent with optional target defender ID and dodge timestamp."""
+    var intent: CombatAttackIntent
+    var target_defender_id: Int
+    var defender_dodge_start_ms: Float64
+
+    def __init__(
+        out self,
+        intent: CombatAttackIntent = CombatAttackIntent(),
+        target_defender_id: Int = -1,
+        defender_dodge_start_ms: Float64 = -1.0e9,
+    ):
+        self.intent = intent.copy()
+        self.target_defender_id = target_defender_id
+        self.defender_dodge_start_ms = defender_dodge_start_ms
+
+
+struct CombatAttackIntentComponent(Component, Copyable, Movable):
+    """ECS Component holding a pending `CombatAttackIntent` dispatched automatically by `CombatNetPlugin` (`#092`)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.net.CombatAttackIntentComponent")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+
+    var intent: CombatAttackIntent
+    var target_defender_id: Int
+    var defender_dodge_start_ms: Float64
+    var pending: Bool
+
+    def __init__(
+        out self,
+        intent: CombatAttackIntent = CombatAttackIntent(),
+        target_defender_id: Int = -1,
+        defender_dodge_start_ms: Float64 = -1.0e9,
+        pending: Bool = True,
+    ):
+        self.intent = intent.copy()
+        self.target_defender_id = target_defender_id
+        self.defender_dodge_start_ms = defender_dodge_start_ms
+        self.pending = pending
+
+    def __init__(out self, *, copy: Self):
+        self.intent = copy.intent.copy()
+        self.target_defender_id = copy.target_defender_id
+        self.defender_dodge_start_ms = copy.defender_dodge_start_ms
+        self.pending = copy.pending
+
+
+struct CombatAttackIntentQueueResource(Resource, Movable):
+    """ECS queue Resource feeding `CombatAttackIntent`s directly into `_sys_combat_net_resolve` (`#092`)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.CombatAttackIntentQueueResource")
+
+    var pending: List[QueuedCombatAttackIntent]
+    var resolved_results: List[LagCompCombatResult]
+    var total_intents_processed: Int
+    var total_hits_resolved: Int
+    var total_killcams_triggered: Int
+
+    def __init__(out self):
+        self.pending = List[QueuedCombatAttackIntent]()
+        self.resolved_results = List[LagCompCombatResult]()
+        self.total_intents_processed = 0
+        self.total_hits_resolved = 0
+        self.total_killcams_triggered = 0
+
+    def enqueue(
+        mut self,
+        intent: CombatAttackIntent,
+        target_defender_id: Int = -1,
+        defender_dodge_start_ms: Float64 = -1.0e9,
+    ):
+        self.pending.append(
+            QueuedCombatAttackIntent(intent, target_defender_id, defender_dodge_start_ms)
+        )
+
+    def drain_results(mut self) -> List[LagCompCombatResult]:
+        var out = self.resolved_results^
+        self.resolved_results = List[LagCompCombatResult]()
+        return out^
+
+
 def _compute_static_physics_signature(pw: PhysicsWorld) -> UInt64:
     var h = UInt64(0x51A71C0CC1050001)
     var static_cnt = 0
@@ -1159,8 +1238,173 @@ def _sys_combat_net_record(
     cnr.resolver.latest_server_time_ms = cnr.sim_time_sec * 1000.0
 
 
+def _combat_entity_pose(world: World, e: Entity) -> Tuple[Vec3, Float32]:
+    var gt_opt = world.get_ptr[GlobalTransform](e)
+    if gt_opt:
+        return (
+            gt_opt.value()[unsafe_offset=0].translation,
+            _quat_to_yaw(gt_opt.value()[unsafe_offset=0].rotation),
+        )
+    var lt_opt = world.get_ptr[LocalTransform](e)
+    if lt_opt:
+        return (
+            lt_opt.value()[unsafe_offset=0].translation,
+            _quat_to_yaw(lt_opt.value()[unsafe_offset=0].rotation),
+        )
+    return (Vec3(), Float32(0.0))
+
+
+def _sys_combat_net_resolve(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Fixed-step system automatically resolving queued `CombatAttackIntentQueueResource` and
+    `CombatAttackIntentComponent` attacks via `ServerCombatLagCompResolver.resolve_attack` and
+    forwarding lethal hits into `KillcamRecorder.on_damage_event` (`#092`)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref res = res_ptr[unsafe_offset=0]
+    var cnr_opt = res.get_ptr_mut[CombatNetResource]()
+    var q_opt = res.get_ptr_mut[CombatAttackIntentQueueResource]()
+    if not cnr_opt or not q_opt:
+        return
+    ref cnr = cnr_opt.value()[unsafe_offset=0]
+    ref queue = q_opt.value()[unsafe_offset=0]
+
+    var batch = List[QueuedCombatAttackIntent]()
+    if len(queue.pending) > 0:
+        for i in range(len(queue.pending)):
+            batch.append(queue.pending[i].copy())
+        queue.pending.clear()
+
+    var b_intent = world.bit_for[CombatAttackIntentComponent]()
+    var intent_ents = world.query_entities(b_intent)
+    for i in range(len(intent_ents)):
+        var ic_opt = world.get_ptr_mut[CombatAttackIntentComponent](intent_ents[i])
+        if ic_opt and ic_opt.value()[unsafe_offset=0].pending:
+            ref ic = ic_opt.value()[unsafe_offset=0]
+            var copy_intent = ic.intent.copy()
+            if copy_intent.attacker_id < 0:
+                copy_intent.attacker_id = Int(intent_ents[i].index)
+            batch.append(
+                QueuedCombatAttackIntent(
+                    copy_intent, ic.target_defender_id, ic.defender_dodge_start_ms
+                )
+            )
+            ic.pending = False
+
+    if len(batch) == 0:
+        return
+
+    var b_cs = world.bit_for[CombatStateComponent]()
+    var combat_ents = world.query_entities(b_cs)
+    var eid_to_ent = Dict[Int, Entity]()
+    for i in range(len(combat_ents)):
+        eid_to_ent[Int(combat_ents[i].index)] = combat_ents[i]
+
+    var now_sec = Float32(cnr.sim_time_sec)
+    for bi in range(len(batch)):
+        ref req = batch[bi]
+        queue.total_intents_processed += 1
+        var att_e_opt = eid_to_ent.get(req.intent.attacker_id)
+        var has_att_e = Bool(att_e_opt) and world.is_alive(att_e_opt.value())
+        var dummy_att = CombatStateComponent()
+
+        var candidate_defs = List[Entity]()
+        if req.target_defender_id >= 0:
+            var de_opt = eid_to_ent.get(req.target_defender_id)
+            if de_opt and world.is_alive(de_opt.value()):
+                candidate_defs.append(de_opt.value())
+        else:
+            for ci in range(len(combat_ents)):
+                var ce = combat_ents[ci]
+                if Int(ce.index) != req.intent.attacker_id and world.is_alive(ce):
+                    candidate_defs.append(ce)
+
+        for di in range(len(candidate_defs)):
+            var def_e = candidate_defs[di]
+            var def_id = Int(def_e.index)
+            if def_id == req.intent.attacker_id:
+                continue
+            var def_cs_opt = world.get_ptr_mut[CombatStateComponent](def_e)
+            if not def_cs_opt:
+                continue
+            var rig_opt = world.get_ptr[MultiPartHurtboxRig](def_e)
+            var def_rig: MultiPartHurtboxRig
+            if rig_opt:
+                def_rig = rig_opt.value()[unsafe_offset=0].copy()
+                def_rig.entity_id = def_id
+            else:
+                var cached_opt = cnr.cached_rigs.get(def_id)
+                if cached_opt:
+                    def_rig = cached_opt.value().copy()
+                else:
+                    def_rig = MultiPartHurtboxRig.humanoid_default(def_id)
+                    cnr.cached_rigs[def_id] = def_rig.copy()
+
+            var result: LagCompCombatResult
+            if has_att_e:
+                var att_cs_opt = world.get_ptr_mut[CombatStateComponent](att_e_opt.value())
+                if att_cs_opt:
+                    result = cnr.resolver.resolve_attack(
+                        req.intent,
+                        att_cs_opt.value()[unsafe_offset=0],
+                        def_id,
+                        def_rig,
+                        def_cs_opt.value()[unsafe_offset=0],
+                        req.defender_dodge_start_ms,
+                    )
+                else:
+                    result = cnr.resolver.resolve_attack(
+                        req.intent,
+                        dummy_att,
+                        def_id,
+                        def_rig,
+                        def_cs_opt.value()[unsafe_offset=0],
+                        req.defender_dodge_start_ms,
+                    )
+            else:
+                result = cnr.resolver.resolve_attack(
+                    req.intent,
+                    dummy_att,
+                    def_id,
+                    def_rig,
+                    def_cs_opt.value()[unsafe_offset=0],
+                    req.defender_dodge_start_ms,
+                )
+
+            if result.hit:
+                queue.total_hits_resolved += 1
+                queue.resolved_results.append(result)
+                if result.damage_event.caused_kill:
+                    # Capture exact lethal-frame poses so killcam export is always populated even on tick 1
+                    if has_att_e:
+                        var ap = _combat_entity_pose(world, att_e_opt.value())
+                        cnr.killcam.record_pose(
+                            req.intent.attacker_id,
+                            "actor_" + String(req.intent.attacker_id),
+                            now_sec,
+                            ap[0],
+                            ap[1],
+                        )
+                    var dp = _combat_entity_pose(world, def_e)
+                    cnr.killcam.record_pose(
+                        def_id, "actor_" + String(def_id), now_sec, dp[0], dp[1]
+                    )
+                try:
+                    if cnr.killcam.on_damage_event(result.damage_event, now_sec):
+                        queue.total_killcams_triggered += 1
+                except:
+                    pass
+            elif req.target_defender_id >= 0 or result.occluded_by_wall or result.dodged_by_fairness:
+                queue.resolved_results.append(result)
+
+
 struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
-    """Registers `CombatNetResource`, `MultiPartHurtboxRig` component, and fixed-step lag-compensated hurtbox + killcam capture."""
+    """Registers `CombatNetResource`, `CombatAttackIntentQueueResource`, `MultiPartHurtboxRig`,
+    `CombatAttackIntentComponent`, and fixed-step hurtbox recording + lag-compensated attack resolution (`#092`)."""
     var max_rewind_ms: Float64
     var killcam_fps: Int
 
@@ -1176,13 +1420,22 @@ struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
         return "CombatNetPlugin"
 
     def build(self, mut app: EngineApp):
+        _ = app.world.register_component[CombatStateComponent]()
         _ = app.world.register_component[HurtboxComponent]()
         _ = app.world.register_component[MultiPartHurtboxRig]()
-        app.insert_resource[CombatNetResource](
-            CombatNetResource(self.max_rewind_ms, self.killcam_fps)
-        )
+        _ = app.world.register_component[CombatAttackIntentComponent]()
+        if not app.resources.has[CombatNetResource]():
+            app.insert_resource[CombatNetResource](
+                CombatNetResource(self.max_rewind_ms, self.killcam_fps)
+            )
+        if not app.resources.has[CombatAttackIntentQueueResource]():
+            app.insert_resource[CombatAttackIntentQueueResource](
+                CombatAttackIntentQueueResource()
+            )
+        var b_cs = app.world.bit_for[CombatStateComponent]()
         var b_hurt = app.world.bit_for[HurtboxComponent]()
         var b_rig = app.world.bit_for[MultiPartHurtboxRig]()
+        var b_intent = app.world.bit_for[CombatAttackIntentComponent]()
         var b_gt = app.world.bit_for[GlobalTransform]()
         var b_lt = app.world.bit_for[LocalTransform]()
         var r_reads = List[UInt64]()
@@ -1190,11 +1443,26 @@ struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
         r_reads.append(PhysicsWorld.RESOURCE_ID)
         var r_writes = List[UInt64]()
         r_writes.append(CombatNetResource.RESOURCE_ID)
-        _ = app.add_system(
+        var rec_id = app.add_system(
             STAGE_FIXED_UPDATE,
             "combat_net_record",
             _sys_combat_net_record,
             reads=b_hurt.union(b_rig).union(b_gt).union(b_lt),
             res_reads=r_reads,
             res_writes=r_writes,
+        )
+        var res_r_reads = List[UInt64]()
+        res_r_reads.append(FixedTime.RESOURCE_ID)
+        var res_r_writes = List[UInt64]()
+        res_r_writes.append(CombatNetResource.RESOURCE_ID)
+        res_r_writes.append(CombatAttackIntentQueueResource.RESOURCE_ID)
+        _ = app.add_system(
+            STAGE_FIXED_UPDATE,
+            "combat_net_resolve",
+            _sys_combat_net_resolve,
+            reads=b_hurt.union(b_rig).union(b_gt).union(b_lt),
+            writes=b_cs.union(b_intent),
+            res_reads=res_r_reads,
+            res_writes=res_r_writes,
+            after_system_id=rec_id,
         )
