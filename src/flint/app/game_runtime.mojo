@@ -45,6 +45,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
 from flint.audio.server import AudioServer
 from flint.camera.plugin import CameraPlugin, register_camera_codecs
+from flint.core.console import register_builtin_console_commands
 from flint.core.cvars import CVAR_FLAG_USER_SETTING, CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -1175,31 +1176,13 @@ def sync_renderer_cvars(
 
 
 def apply_window_settings(
-    settings: GameSettings,
+    mut settings: GameSettings,
     mut win_res: WindowStateResource,
     mut vsync_out: Bool,
 ) -> Bool:
-    """Applies `GameSettings` (`width`, `height`, `fullscreen`, `vsync`) onto `WindowStateResource`,
-    explicitly invoking `CocoaWindow.resize()` / `toggle_fullscreen()` and `Win32Window.resize()` /
-    `toggle_fullscreen()` before delegating to `settings.apply_window(...)` (#031)."""
-    if len(win_res.macos_windows) > 0:
-        if win_res.macos_windows[0].fullscreen != settings.fullscreen:
-            win_res.macos_windows[0].toggle_fullscreen()
-        if not settings.fullscreen and settings.width >= 320 and settings.height >= 200:
-            if (
-                win_res.macos_windows[0].width != settings.width
-                or win_res.macos_windows[0].height != settings.height
-            ):
-                win_res.macos_windows[0].resize(settings.width, settings.height)
-    if len(win_res.win32_windows) > 0:
-        if win_res.win32_windows[0].fullscreen != settings.fullscreen:
-            win_res.win32_windows[0].toggle_fullscreen()
-        if not settings.fullscreen and settings.width >= 320 and settings.height >= 200:
-            if (
-                win_res.win32_windows[0].width != settings.width
-                or win_res.win32_windows[0].height != settings.height
-            ):
-                win_res.win32_windows[0].resize(settings.width, settings.height)
+    """Applies `GameSettings` (`width`, `height`, `fullscreen`, `vsync`) onto `WindowStateResource`
+    via `settings.apply_window(...)`, invoking `CocoaWindow.resize()` / `Win32Window.resize()` and
+    `toggle_fullscreen()` only when requested settings changed vs last applied (#031)."""
     return settings.apply_window(win_res, vsync_out)
 
 
@@ -1210,12 +1193,13 @@ def sync_input_and_ui_cvars(
     a11y_res_opt: Optional[Pointer[HudAccessibilityResource, MutAnyOrigin]] = None,
 ):
     """Forwards `input.*` (`input.mouse_sensitivity`, `input.invert_y`) onto `InputMap` mouse-look
-    bindings and `ui.*` (`ui.subtitles`, `ui.caption_size`, `ui.text_scale`, `ui.hud_scale`,
-    `ui.high_contrast`, `ui.colorblind_mode`, `ui.language`) onto `HudAccessibilityConfig` &
-    `HudAccessibilityResource` (#026, #099) without conflating `ui.caption_size` and `ui.text_scale`."""
+    bindings and deduplicates `ui.*` accessibility CVars onto `HudAccessibilityConfig.from_cvars`
+    (with `isfinite` guards on `ui.hud_scale` & `ui.text_scale`) + `HudAccessibilityResource` (#026, #099)."""
     var h_ms = cvars.find_handle("input.mouse_sensitivity")
     if h_ms.valid():
-        st.applied_mouse_sensitivity = max(Float32(0.05), min(Float32(10.0), cvars.get_float(h_ms)))
+        var ms = cvars.get_float(h_ms)
+        if isfinite(ms):
+            st.applied_mouse_sensitivity = max(Float32(0.05), min(Float32(10.0), ms))
     var h_iy = cvars.find_handle("input.invert_y")
     if h_iy.valid():
         st.applied_invert_y = cvars.get_bool(h_iy)
@@ -1226,29 +1210,12 @@ def sync_input_and_ui_cvars(
                 if imap.contexts[ci].bindings[bi].source_kind == BIND_MOUSE_DELTA_2D:
                     imap.contexts[ci].bindings[bi].curve.sensitivity = st.applied_mouse_sensitivity
                     imap.contexts[ci].bindings[bi].curve.invert_y = st.applied_invert_y
-    var h_sub = cvars.find_handle("ui.subtitles")
-    if h_sub.valid():
-        st.hud_accessibility.subtitles_enabled = cvars.get_bool(h_sub)
-    var h_cap = cvars.find_handle("ui.caption_size")
-    if h_cap.valid():
-        st.hud_accessibility.caption_size = max(12, min(64, cvars.get_int(h_cap)))
-    var h_ts = cvars.find_handle("ui.text_scale")
-    if h_ts.valid():
-        var ts = cvars.get_float(h_ts)
-        if isfinite(ts):
-            st.hud_accessibility.text_scale = max(Float32(0.75), min(Float32(2.0), ts))
-    var h_hs = cvars.find_handle("ui.hud_scale")
-    if h_hs.valid():
-        st.hud_accessibility.hud_scale = max(Float32(0.75), min(Float32(1.75), cvars.get_float(h_hs)))
-    var h_hc = cvars.find_handle("ui.high_contrast")
-    if h_hc.valid():
-        st.hud_accessibility.high_contrast = cvars.get_bool(h_hc)
-    var h_cb = cvars.find_handle("ui.colorblind_mode")
-    if h_cb.valid():
-        st.hud_accessibility.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cvars.get_int(h_cb)))
-    var h_sr = cvars.find_handle("ui.screen_reader")
-    if h_sr.valid():
-        st.hud_accessibility.screen_reader = cvars.get_bool(h_sr)
+    var a11y = HudAccessibilityConfig.from_cvars(cvars)
+    if not isfinite(a11y.hud_scale):
+        a11y.hud_scale = Float32(1.0)
+    else:
+        a11y.hud_scale = max(Float32(0.75), min(Float32(1.75), a11y.hud_scale))
+    st.hud_accessibility = a11y
     var h_loc = cvars.find_handle("ui.locale")
     var h_lng = cvars.find_handle("ui.language")
     var chosen_lang = String()
@@ -1338,9 +1305,11 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             if defaults.apply_audio(aud_opt.value()[unsafe_offset=0]) > 0:
                 st.audio_settings_applied = True
     var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if ov_opt:
         ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
-    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+        if tw_opt:
+            ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
     if tw_opt:
         _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
     var a11y_opt = resources.get_ptr_mut[HudAccessibilityResource]()
@@ -1767,28 +1736,41 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             _ = cvars.register_bool(
                 "ui.screen_reader", False, a11y_flags, "narrate focused UI controls via screen reader"
             )
-            # Bind path-aware `save_cvars` / `load_cvars` ConCommands and load archived `cvars.cfg` BEFORE `FLINT_CVARS` (#026).
+            # Bind path-aware `save_cvars` / `load_cvars` and built-in console ConCommands (`list`/`log`/`mem`/`reset`/`crash`)
+            # and load archived `cvars.cfg` BEFORE `FLINT_CVARS` (#026).
             var cfg_path = self.cvars_cfg_path if self.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
             st.cvars_cfg_path = cfg_path
             st.cvars_auto_save = self.auto_save_cvars
             cvars.register_archive_commands(cfg_path)
+            _ = register_builtin_console_commands(cvars)
+            var prev_quality = set_opt.value()[unsafe_offset=0].quality if set_opt else defaults.quality
             var cfg_applied = cvars.load_archive(cfg_path)
             if cfg_applied == 0 and cfg_path != "cvars.cfg":
                 cfg_applied = cvars.load_archive("cvars.cfg")
             st.cvars_cfg_loaded_count = cfg_applied
             # Parse getenv("FLINT_CVARS") overrides at startup so CLI/env CVar overrides take immediate effect.
             var env_applied = cvars.apply_env("FLINT_CVARS")
-            st.cvars_last_saved_epoch = cvars.global_epoch
-            st.settings_last_saved_epoch = cvars.global_epoch
             if cfg_applied > 0 or env_applied > 0:
                 if set_opt:
                     _ = set_opt.value()[unsafe_offset=0].pull_from_cvars(cvars)
+                    if set_opt.value()[unsafe_offset=0].quality != prev_quality:
+                        set_opt.value()[unsafe_offset=0].sync_quality_preset_cvars(cvars)
+                        if env_applied > 0:
+                            # Re-apply explicit `FLINT_CVARS` overrides (e.g. `r.shadow_resolution`) over the preset defaults.
+                            _ = cvars.apply_env("FLINT_CVARS")
                     st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
                 else:
                     _ = defaults.pull_from_cvars(cvars)
+                    if defaults.quality != prev_quality:
+                        defaults.sync_quality_preset_cvars(cvars)
+                        if env_applied > 0:
+                            _ = cvars.apply_env("FLINT_CVARS")
+                    st.last_synced_quality = defaults.quality
                 var h_vs = cvars.find_handle("video.vsync")
                 if h_vs.valid():
                     st.vsync = cvars.get_bool(h_vs)
+            st.cvars_last_saved_epoch = cvars.global_epoch
+            st.settings_last_saved_epoch = cvars.global_epoch
             # Frame-1 unconditional audio bus gain push (#026 R8 regression fix).
             var aud_opt = app.resources.get_ptr[AudioServer]()
             if aud_opt:
@@ -1818,6 +1800,9 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
             if ov_opt:
                 ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
+                var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
+                if tw_opt:
+                    ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
         # Wire GPU pass profiling onto EngineApp's live ProfileTimeline (#024).
         _ = attach_renderer_profile_timeline(app)
         if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:

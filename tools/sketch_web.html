@@ -303,7 +303,10 @@
                   if (flintMeta.compute_workload && typeof webgpuRenderer.setComputeWorkload === "function") {
                     webgpuRenderer.setComputeWorkload(flintMeta.compute_workload);
                   }
-                } catch (_) {}
+                } catch (computeErr) {
+                  console.warn("[Flint WebGPU] Compute engine initialization failed; continuing without WebGPU compute:", computeErr);
+                  canvas.dataset.webgpuComputeError = String(computeErr?.message || computeErr);
+                }
               }
               if (typeof flintMeta.lut3d_cube === "string" && flintMeta.lut3d_cube.length > 0 && typeof webgpuRenderer.setLut3D === "function") {
                 webgpuRenderer.setLut3D(flintMeta.lut3d_cube);
@@ -311,6 +314,7 @@
             }
           } catch (wgpuErr) {
             console.warn("[Flint WebGPU] Tier-1 initialization failed; falling back to WebGL2 Tier-0:", wgpuErr);
+            canvas.dataset.webgpuFallbackReason = String(wgpuErr?.message || wgpuErr);
             webgpuRenderer = null;
           }
         }

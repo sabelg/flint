@@ -1318,11 +1318,19 @@ def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, re
     assert_equal(sha_txt.find("fallback"), -1)
     assert_equal(sha_txt.byte_length(), 64)
 
-    # 3. E2E runners no longer generate legacy build_stamp.mojo
+    # 3. E2E runners & E2E suites no longer reference deleted legacy build_stamp.mojo (#027)
     var c3d_src = _read_text(repo_root + "/tests/e2e_creative_3d/run_all.sh")
     var st_src = _read_text(repo_root + "/tests/e2e_studio/run_studio_e2e.sh")
     assert_equal(c3d_src.find("build_stamp.mojo"), -1)
     assert_equal(st_src.find("build_stamp.mojo"), -1)
+    for e2e_path in [
+        String("/tests/e2e/tier1_coverage/test_t1_m5_compat_gate.mojo"),
+        String("/tests/e2e/tier2_boundary/test_t2_m5_compat_gate.mojo"),
+        String("/tests/e2e/tier3_cross_feature/test_t3_platform_assets.mojo"),
+    ]:
+        var esrc = _read_text(repo_root + e2e_path)
+        assert_equal(esrc.find("from flint.core.build_stamp"), -1)
+        assert_true(esrc.find("from flint.core.build_info import") >= 0)
 
 
 def main() raises:

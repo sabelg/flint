@@ -1126,16 +1126,16 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             self.assertIn(method_sig, flint_sh_src, f"Missing FlintEngineShim method {method_sig} in tools/flint.sh")
         self.assertIn("--link-so", flint_sh_src)
 
-        # 4. Workspace-scoped HotReloadTrustPolicy installed in _STUDIO_GAME_MAIN_MOJO scaffold (#025)
+        # 4. Unified HotReloadTrustPolicy via create_game_hot_reload_host + resolve_effective_plugin_pubkey
+        #    + add_standard_plugin_roots installed in _STUDIO_GAME_MAIN_MOJO scaffold (#025, #108)
         with tempfile.TemporaryDirectory(prefix="flint_v13b_trust_") as tmp:
             proj = Path(tmp) / "trust_game"
             flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
             main_mojo = (proj / "src" / "main.mojo").read_text(encoding="utf-8")
-            self.assertIn("HotReloadTrustPolicy", main_mojo)
+            self.assertIn("create_game_hot_reload_host(app)", main_mojo)
+            self.assertIn("resolve_effective_plugin_pubkey", main_mojo)
             self.assertNotIn('trust_policy.add_trusted_root(".")', main_mojo)
-            self.assertIn('trust_policy.add_trusted_root("build")', main_mojo)
-            self.assertIn('trust_policy.add_trusted_root("lib")', main_mojo)
-            self.assertIn("gameplay.set_trust_policy(trust_policy)", main_mojo)
+            self.assertIn('gameplay.trust_policy.add_standard_plugin_roots(".")', main_mojo)
 
     def test_v14b_live_flint_engine_shim_mojo_guest_post_link_stamps_webgpu_and_pkg_cache(self):
         # 1. Zero compile-time `flint.core.build_stamp` imports in build_info.mojo & bench_suite.mojo (#027)
@@ -1644,6 +1644,142 @@ class TestFlintV17BMobilePkgOsMainSharedGraphAndGate(unittest.TestCase):
                 )
                 self.assertEqual(r2.returncode, 0, f"2nd --shared compile failed:\n{r2.stdout}\n{r2.stderr}")
                 self.assertIn("Up-to-date:", r2.stdout)
+
+
+class TestFlintV18BWasmSpeechHapticsFontsHotReloadCiMojopkg(unittest.TestCase):
+    def test_v18b_wasm_exports_runtime_js_webgpu_diag_cross_os_fonts_hotreload_ci_mojopkg(self):
+        """v18-B (#025, #027, #031, #033, #034, #035, #099, #107, #108): Verifies unstripped WASM
+        speech/haptics exports, sketch_runtime.js main-thread & worker forwarding, non-silent WebGPU
+        compute error diagnostics, cross-OS UI fonts + unified HotReloadHost in _STUDIO_GAME_MAIN_MOJO,
+        zero build_stamp in E2E tests, and FLINT_USE_MOJOPKG + .deps.sha256 caching in ci.yml."""
+        import re
+        import sketch_wasm
+
+        # 1. All 10 flint_speech_* and flint_world_*_haptic_rumble exports in WORLD_RUNTIME_EXPORTS
+        expected_exports = (
+            "flint_world_set_haptic_rumble",
+            "flint_world_get_haptic_rumble",
+            "flint_world_consume_haptic_rumble",
+            "flint_world_clear_haptic_rumble",
+            "flint_speech_enqueue",
+            "flint_speech_poll",
+            "flint_speech_clear",
+            "flint_speech_seq",
+            "flint_speech_rate",
+            "flint_speech_interrupt_flag",
+        )
+        for sym in expected_exports:
+            self.assertIn(sym, sketch_wasm.WORLD_RUNTIME_EXPORTS, f"Missing {sym} in WORLD_RUNTIME_EXPORTS")
+
+        # 2. Dedicated Worker bootstrap drains haptics & speech on step
+        worker_js = sketch_wasm.generate_worker_bootstrap_js(
+            sketch_wasm.build_worker_manifest({"world": "world.wasm"})
+        )
+        self.assertIn("flint_world_consume_haptic_rumble", worker_js)
+        self.assertIn("flint_speech_poll", worker_js)
+
+        # 3. sketch_runtime.js wires haptics & speech in loadFlintWorldRuntime.step & worker responses
+        rt_src = (TOOLS / "sketch_runtime.js").read_text(encoding="utf-8")
+        self.assertIn("flint_world_consume_haptic_rumble", rt_src)
+        self.assertIn("flint_speech_poll", rt_src)
+        self.assertIn("vibrationActuator", rt_src)
+        self.assertIn("navigator.vibrate", rt_src)
+        self.assertIn("window.speechSynthesis", rt_src)
+
+        # Live Node.js smoke executing _flintDispatchHapticRumble + _flintWebSpeechSpeak + worker step forwarding
+        node_script = (
+            rt_src
+            + "\n"
+            + r"""
+(async () => {
+  const events = [];
+  globalThis.window = {
+    speechSynthesis: {
+      cancel: () => events.push("speech:cancel"),
+      speak: (u) => events.push(`speech:speak:${u.text}:${u.rate}`),
+    },
+  };
+  globalThis.SpeechSynthesisUtterance = class {
+    constructor(text) { this.text = text; this.rate = 1; }
+  };
+  let padActive = true;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      getGamepads: () => (padActive ? [{
+        vibrationActuator: {
+          playEffect: (kind, opts) => {
+            events.push(`pad:${kind}:${opts.strongMagnitude}:${opts.weakMagnitude}:${opts.duration}`);
+            return Promise.resolve("complete");
+          },
+        },
+      }] : []),
+      vibrate: (ms) => { events.push(`vibrate:${ms}`); return true; },
+    },
+  });
+  // Direct dual-rumble path
+  if (_flintDispatchHapticRumble(0.75, 0.25, 120, 0) !== 1) throw Error("Expected vibrationActuator dispatch");
+  // Fallback navigator.vibrate path when no gamepad
+  padActive = false;
+  if (_flintDispatchHapticRumble(0.5, 0.5, 80, 0) !== 1) throw Error("Expected navigator.vibrate fallback");
+  // Worker step response forwarding in loadFlintWorldWorkerRuntime
+  padActive = true;
+  globalThis.createFlintUnifiedWasmWorker = () => ({
+    workerEnabled: true,
+    start: async () => ({ hasWorld: true, hasPcg: false, worldPtr: 65536 }),
+    readLatestSlab: () => ({ slab: new Float32Array(0), count: 0 }),
+    step: async () => ({
+      hash: "abcd",
+      haptic: { low: 0.9, high: 0.3, durationMs: 140 },
+      speech: { text: "Jump ready", interrupt: 1, rate: 1.25 },
+    }),
+    terminate: () => {},
+  });
+  const w = await loadFlintWorldWorkerRuntime({ flintModule: new Uint8Array([0, 97, 115, 109]) }, null, {});
+  w.step(1 / 60);
+  await new Promise((r) => setTimeout(r, 10));
+  const joined = events.join("|");
+  if (!joined.includes("pad:dual-rumble:0.75:0.25:120")) throw Error("Missing direct rumble: " + joined);
+  if (!joined.includes("vibrate:80")) throw Error("Missing vibrate fallback: " + joined);
+  if (!joined.includes("pad:dual-rumble:0.9:0.3:140")) throw Error("Missing worker rumble: " + joined);
+  if (!joined.includes("speech:cancel|speech:speak:Jump ready:1.25")) throw Error("Missing worker speech: " + joined);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        )
+        nres = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+        self.assertEqual(nres.returncode, 0, f"sketch_runtime.js haptics/speech Node test failed:\n{nres.stdout}\n{nres.stderr}")
+
+        # 4. tools/sketch_web.html removes silent `catch (_) {}` WebGPU init swallowing
+        html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"catch\s*\(\s*_\s*\)\s*\{\s*\}", html_src),
+            "tools/sketch_web.html must not contain silent catch (_) {}",
+        )
+        self.assertIn("webgpuComputeError", html_src)
+        self.assertIn("webgpuFallbackReason", html_src)
+
+        # 5. _STUDIO_GAME_MAIN_MOJO has Windows/macOS/relative UI fonts & unified hot-reload wiring
+        main_src = flint_cli._STUDIO_GAME_MAIN_MOJO
+        for tok in (
+            "assets/fonts/ui.ttf",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+            "create_game_hot_reload_host",
+            "resolve_effective_plugin_pubkey",
+            "add_standard_plugin_roots",
+        ):
+            self.assertIn(tok, main_src, f"Missing {tok} in _STUDIO_GAME_MAIN_MOJO")
+
+        # 6. .github/workflows/ci.yml enables FLINT_USE_MOJOPKG=1 + build/pkgs/.deps.sha256 caching across jobs
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("_ensure_build_stamp", ci_yml)
+        for job_name in ("cpu:", "studio:", "e2e-studio:", "e2e-creative-3d:"):
+            start = ci_yml.index(f"  {job_name}")
+            # Slice until next top-level job header (2 spaces + identifier + colon)
+            m_next = re.search(r"\n  [a-z0-9-]+:\n", ci_yml[start + 10 :])
+            block = ci_yml[start : start + 10 + m_next.start()] if m_next else ci_yml[start:]
+            self.assertIn('FLINT_USE_MOJOPKG: "1"', block, f"Missing FLINT_USE_MOJOPKG in job {job_name}")
+            self.assertIn("build/pkgs/.deps.sha256", block, f"Missing build/pkgs/.deps.sha256 cache in job {job_name}")
 
 
 if __name__ == "__main__":

@@ -1,13 +1,28 @@
 """Game-agnostic Flint DevTools overlays for telemetry, memory, GPU inspector, and CVars."""
 from flint.app.engine_app import Resource
 from flint.assets.meshlet import MESHLET_MAX_TRIS, MESHLET_MAX_VERTS
-from flint.core.console import DevConsole
+from flint.core.console import (
+    CONSOLE_LOG_LINE_H,
+    CONSOLE_LOG_TOP_Y,
+    CONSOLE_PANEL_HEIGHT,
+    DevConsole,
+    KEY_BACKSPACE,
+    KEY_DELETE,
+    KEY_END,
+    KEY_ESCAPE,
+    KEY_HOME,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KEY_TAB,
+    console_visible_log_window,
+    register_builtin_console_commands,
+)
 from flint.core.cvars import (
     CVAR_TYPE_BOOL,
     CVarHandle,
     CVarRegistry,
-    show_value,
 )
+from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import comp_hash64
 from flint.core.memory import (
     MEM_GPU_MESHES,
@@ -31,6 +46,8 @@ from flint.render.simd_canvas import SimdCanvas
 comptime KEY_GRAVE: Int = 96
 comptime KEY_MINUS: Int = 45
 comptime KEY_EQUAL: Int = 61
+comptime KEY_C: Int = 67
+comptime KEY_V: Int = 86
 comptime KEY_ENTER: Int = 257
 comptime KEY_RIGHT: Int = 262
 comptime KEY_LEFT: Int = 263
@@ -41,7 +58,11 @@ comptime KEY_F3: Int = 292
 comptime KEY_F4: Int = 293
 comptime KEY_F5: Int = 294
 comptime KEY_LEFT_SHIFT: Int = 340
+comptime KEY_LEFT_CTRL: Int = 341
+comptime KEY_LEFT_SUPER: Int = 343
 comptime KEY_RIGHT_SHIFT: Int = 344
+comptime KEY_RIGHT_CTRL: Int = 345
+comptime KEY_RIGHT_SUPER: Int = 347
 
 
 def console_caret_x(origin_x: Int, cursor: Int, line_len: Int, scale: Int = 2) -> Int:
@@ -172,16 +193,20 @@ struct GpuInspectorStats(Copyable, Movable):
 
 
 struct FlintDevOverlays(Resource, Movable):
-    """Unified ECS `Resource` DevTools overlay (profiler, memory, GPU inspector, console, CVars).
-    Reads and mutates the shared ECS `CVarRegistry` directly — zero duplicate CVar state."""
+    """Unified ECS `Resource` DevTools overlay (profiler, memory, GPU inspector, console).
+    Reads and mutates the shared ECS `CVarRegistry` directly — zero duplicate CVar state.
+    Interactive CVar tuning is consolidated into F6 `TweakPanel` (#026); `show_cvars` is a
+    deprecated compatibility field that routes F5 to the bound `TweakPanel`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.devtools.FlintDevOverlays")
     var console: DevConsole
     var _bound_cvars_addr: Int
+    var _bound_tweaks_addr: Int
+    var clipboard_buffer: String
     var show_profiler: Bool
     var show_memory: Bool
     var show_gpu_inspector: Bool
-    var show_cvars: Bool
-    var cvar_cursor: Int
+    var show_cvars: Bool  # Deprecated (#026): retired F5 CVar overlay; mirrors/routes to F6 TweakPanel.
+    var cvar_cursor: Int  # Deprecated (#026): legacy F5 cursor retained for compatibility only.
     var tick_us: Int
     var render_us: Int
     var fps: Int
@@ -191,6 +216,8 @@ struct FlintDevOverlays(Resource, Movable):
     def __init__(out self):
         self.console = DevConsole()
         self._bound_cvars_addr = 0
+        self._bound_tweaks_addr = 0
+        self.clipboard_buffer = String()
         self.show_profiler = False
         self.show_memory = False
         self.show_gpu_inspector = False
@@ -207,11 +234,28 @@ struct FlintDevOverlays(Resource, Movable):
         return self._bound_cvars_addr != 0
 
     def bind_cvars(mut self, mut reg: CVarRegistry):
-        """Binds this overlay directly to the live ECS `CVarRegistry` resource."""
+        """Binds this overlay directly to the live ECS `CVarRegistry` resource and registers
+        built-in console `ConCommand`s (`list`/`log`/`mem`/`reset`/`crash`)."""
         self._bound_cvars_addr = Int(Pointer(to=reg))
+        _ = register_builtin_console_commands(reg)
 
     def unbind_cvars(mut self):
         self._bound_cvars_addr = 0
+
+    def has_bound_tweaks(self) -> Bool:
+        return self._bound_tweaks_addr != 0
+
+    def bind_tweaks(mut self, mut panel: TweakPanel):
+        """Binds the unified F6 `TweakPanel` so F5 routes directly to `TweakPanel` (#026)."""
+        self._bound_tweaks_addr = Int(Pointer(to=panel))
+        self.show_cvars = panel.visible
+
+    def unbind_tweaks(mut self):
+        self._bound_tweaks_addr = 0
+
+    def set_clipboard(mut self, text: String):
+        """Sets the clipboard text used by `Ctrl+V` / `Cmd+V` paste in `DevConsole` (#026)."""
+        self.clipboard_buffer = text
 
     def sync_aaa_renderer(mut self, ren: FlintAaaVulkanRenderer):
         self.gpu_stats.attached = True
@@ -299,18 +343,96 @@ struct FlintDevOverlays(Resource, Movable):
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
             self.adjust_cvar_slider(direction, reg)
 
-    def handle_input(mut self, mut input: InputState, mut cvars: CVarRegistry) -> Bool:
-        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing directly against `CVarRegistry`."""
+    def _toggle_f5_tweaks_compat(mut self):
+        """Routes legacy F5 toggle directly to the unified F6 `TweakPanel` when bound (#026)."""
+        if self._bound_tweaks_addr != 0:
+            ref tw = Pointer[TweakPanel, MutAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
+            tw.visible = not tw.visible
+            self.show_cvars = tw.visible
+        else:
+            self.show_cvars = not self.show_cvars
+
+    def _pump_console_input(
+        mut self,
+        mut input: InputState,
+        mut cvars: CVarRegistry,
+        clipboard_text: String = "",
+    ):
+        """Feeds `InputState` UTF-8 text, clipboard paste (`Ctrl+V`/`Cmd+V`), and named control
+        keys into `self.console` without polling ASCII `32..310` (#026)."""
+        var ctrl = (
+            input.key_down(KEY_LEFT_CTRL)
+            or input.key_down(KEY_RIGHT_CTRL)
+            or input.key_down(KEY_LEFT_SUPER)
+            or input.key_down(KEY_RIGHT_SUPER)
+        )
+        if ctrl and input.key_pressed(KEY_V):
+            var clip = clipboard_text if clipboard_text.byte_length() > 0 else self.clipboard_buffer
+            if clip.byte_length() > 0:
+                self.console.paste(clip)
+            return
+        if ctrl and input.key_pressed(KEY_C):
+            self.clipboard_buffer = self.console.line
+            return
+
+        # Explicit named navigation & editing keys (zero 32..310 polling)
+        if input.key_pressed(KEY_ESCAPE):
+            self.console.key(KEY_ESCAPE, cvars)
+            return
+        if input.key_pressed(KEY_ENTER):
+            self.console.key(KEY_ENTER, cvars)
+        if input.key_pressed(KEY_TAB):
+            self.console.key(KEY_TAB, cvars)
+        if input.key_pressed(KEY_HOME):
+            self.console.key(KEY_HOME, cvars)
+        if input.key_pressed(KEY_END):
+            self.console.key(KEY_END, cvars)
+        if input.key_pressed_or_repeat(KEY_BACKSPACE):
+            self.console.key(KEY_BACKSPACE, cvars)
+        if input.key_pressed_or_repeat(KEY_DELETE):
+            self.console.key(KEY_DELETE, cvars)
+        if input.key_pressed_or_repeat(KEY_LEFT):
+            self.console.key(KEY_LEFT, cvars)
+        if input.key_pressed_or_repeat(KEY_RIGHT):
+            self.console.key(KEY_RIGHT, cvars)
+        if input.key_pressed_or_repeat(KEY_UP):
+            self.console.key(KEY_UP, cvars)
+        if input.key_pressed_or_repeat(KEY_DOWN):
+            self.console.key(KEY_DOWN, cvars)
+        if input.key_pressed_or_repeat(KEY_PAGE_UP):
+            self.console.key(KEY_PAGE_UP, cvars)
+        if input.key_pressed_or_repeat(KEY_PAGE_DOWN):
+            self.console.key(KEY_PAGE_DOWN, cvars)
+
+        # Prefer OS/IME UTF-8 text input (`text_input_utf8` / `ime_commit`) directly (#026).
+        var utf8_text = (
+            input.text_input_utf8
+            if input.text_input_utf8.byte_length() > 0
+            else input.ime_commit
+        )
+        if utf8_text.byte_length() > 0:
+            self.console.insert_text(utf8_text)
+        elif not ctrl:
+            # Headless/synthetic fallback when tests inject printable ASCII physical keys without UTF-8 events.
+            var shift = input.key_down(KEY_LEFT_SHIFT) or input.key_down(KEY_RIGHT_SHIFT)
+            for key_code in range(32, 127):
+                if key_code != KEY_GRAVE and input.key_pressed(key_code):
+                    var mapped = map_console_key_with_shift(key_code, shift)
+                    self.console.key(mapped, cvars, shift=shift)
+
+    def handle_input(
+        mut self,
+        mut input: InputState,
+        mut cvars: CVarRegistry,
+        clipboard_text: String = "",
+    ) -> Bool:
+        """Processes `~`, `F2`-`F4`, F5->`TweakPanel` routing, and UTF-8/clipboard `DevConsole` input (#026)."""
         if input.key_pressed(KEY_GRAVE):
             self.console.open = not self.console.open
             return self.console.open
 
         if self.console.open:
-            var shift = input.key_down(KEY_LEFT_SHIFT) or input.key_down(KEY_RIGHT_SHIFT)
-            for key_code in range(32, 310):
-                if key_code != KEY_GRAVE and input.key_pressed(key_code):
-                    var mapped = map_console_key_with_shift(key_code, shift)
-                    self.console.key(mapped, cvars, shift=shift)
+            self._pump_console_input(input, cvars, clipboard_text)
             return True
 
         if input.key_pressed(KEY_F2):
@@ -320,8 +442,9 @@ struct FlintDevOverlays(Resource, Movable):
         if input.key_pressed(KEY_F4):
             self.show_gpu_inspector = not self.show_gpu_inspector
         if input.key_pressed(KEY_F5):
-            self.show_cvars = not self.show_cvars
-        if self.show_cvars:
+            self._toggle_f5_tweaks_compat()
+        # Deprecated compatibility shim when no F6 TweakPanel is bound.
+        if self.show_cvars and self._bound_tweaks_addr == 0:
             if input.key_pressed(KEY_UP):
                 self.move_cvar_cursor(-1, cvars)
             if input.key_pressed(KEY_DOWN):
@@ -334,11 +457,11 @@ struct FlintDevOverlays(Resource, Movable):
                 self.adjust_cvar_slider(0, cvars)
         return False
 
-    def handle_input(mut self, mut input: InputState) -> Bool:
-        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing using the bound shared ECS `CVarRegistry`."""
+    def handle_input(mut self, mut input: InputState, clipboard_text: String = "") -> Bool:
+        """Processes `~`, `F2`-`F4`, F5->`TweakPanel` routing, and console typing using the bound `CVarRegistry`."""
         if self._bound_cvars_addr != 0:
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
-            return self.handle_input(input, reg)
+            return self.handle_input(input, reg, clipboard_text)
         if input.key_pressed(KEY_GRAVE):
             self.console.open = not self.console.open
             return self.console.open
@@ -351,7 +474,7 @@ struct FlintDevOverlays(Resource, Movable):
         if input.key_pressed(KEY_F4):
             self.show_gpu_inspector = not self.show_gpu_inspector
         if input.key_pressed(KEY_F5):
-            self.show_cvars = not self.show_cvars
+            self._toggle_f5_tweaks_compat()
         return False
 
     def render(self, mut canvas: SimdCanvas):
@@ -360,14 +483,23 @@ struct FlintDevOverlays(Resource, Movable):
             self.render(canvas, reg)
             return
         self._render_common_panels(canvas)
+        self._render_tweaks_or_retired_banner(canvas)
+
+    def _render_tweaks_or_retired_banner(self, mut canvas: SimdCanvas):
+        """Renders the unified F6 `TweakPanel` when bound; retires the redundant F5 CVar slider UI (#026)."""
+        if self._bound_tweaks_addr != 0:
+            ref tw = Pointer[TweakPanel, MutAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
+            if tw.visible:
+                tw.render(canvas)
+            return
         if self.show_cvars:
             var top_off = 232 if self.console.open else 46
-            var cx = canvas.width - 406
+            var cx = max(12, canvas.width - 406)
             var cy = top_off + (216 if self.show_memory else 0)
-            canvas.draw_panel(cx, cy, 392, 64, 0x140E1E, 0xC792EA)
-            canvas.draw_rect_dim(cx + 2, cy + 2, 388, 60, 0x140E1E)
-            canvas.draw_text(cx + 10, cy + 10, "INTERACTIVE CVAR SLIDERS [F5]", 0xC792EA, 2)
-            canvas.draw_text(cx + 10, cy + 34, "NO SHARED CVARREGISTRY BOUND", 0xFFD479, 1)
+            canvas.draw_panel(cx, cy, 392, 56, 0x140E1E, 0xC792EA)
+            canvas.draw_rect_dim(cx + 2, cy + 2, 388, 52, 0x140E1E)
+            canvas.draw_text(cx + 10, cy + 10, "CVAR TUNING MOVED TO TWEAK PANEL [F6]", 0xC792EA, 1)
+            canvas.draw_text(cx + 10, cy + 30, "F5 OVERLAY RETIRED - BIND TWEAKPANEL OR PRESS F6", 0xFFD479, 1)
 
     def _render_common_panels(self, mut canvas: SimdCanvas):
         var top_off = 232 if self.console.open else 46
@@ -505,15 +637,27 @@ struct FlintDevOverlays(Resource, Movable):
                 canvas.draw_text(gx + 10, gy + 148, "STATUS: " + self.active_backend_name + " | RENDER: " + String(self.render_us) + " US | FPS: " + String(self.fps), 0x4AD295, 1)
 
         if self.console.open:
-            var ch = 224
+            var ch = CONSOLE_PANEL_HEIGHT
             canvas.draw_rect(0, 0, canvas.width, ch, 0x0A1018)
             canvas.draw_rect(0, 0, canvas.width, 2, 0xF49E38)
             canvas.draw_rect(0, ch - 2, canvas.width, 2, 0xF49E38)
-            canvas.draw_text(14, 10, "FLINT DEV CONSOLE [~ TO CLOSE]", 0xF49E38, 2)
-            var ly = 36
-            for i in range(len(self.console.log)):
-                canvas.draw_text(16, ly, self.console.log[i], 0xCFD9E4, 1)
-                ly += 13
+            var total_log = len(self.console.log)
+            var win = console_visible_log_window(total_log, ch, self.console.scroll_offset)
+            var header = String("FLINT DEV CONSOLE [~ TO CLOSE]")
+            if total_log > (win[1] - win[0]):
+                header += " [" + String(win[0] + 1) + "-" + String(win[1]) + "/" + String(total_log) + "]"
+            canvas.draw_text(14, 10, header, 0xF49E38, 2)
+            var ly = CONSOLE_LOG_TOP_Y
+            var max_chars = max(8, (canvas.width - 32) // 6)
+            for i in range(win[0], win[1]):
+                if ly + 10 > ch - 32:
+                    break
+                var row_txt = self.console.log[i]
+                if row_txt.byte_length() > max_chars:
+                    var clipped = String(row_txt[byte=0:max_chars])
+                    row_txt = clipped^
+                canvas.draw_text(16, ly, row_txt, 0xCFD9E4, 1)
+                ly += CONSOLE_LOG_LINE_H
             canvas.draw_rect(12, ch - 30, canvas.width - 24, 22, 0x162232)
             var prompt_x = 18
             var prompt_y = ch - 23
@@ -523,34 +667,6 @@ struct FlintDevOverlays(Resource, Movable):
                 canvas.draw_rect(caret_x, ch - 26, 2, 16, 0xFFE082)
 
     def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
+        _ = cvars.count()
         self._render_common_panels(canvas)
-        var top_off = 232 if self.console.open else 46
-        if self.show_cvars:
-            var cx = canvas.width - 406
-            var cy = top_off + (216 if self.show_memory else 0)
-            var ids = cvars.interactive_slider_indices()
-            var vis_n = min(10, len(ids))
-            var panel_h = max(216, 48 + vis_n * 23)
-            canvas.draw_panel(cx, cy, 392, panel_h, 0x140E1E, 0xC792EA)
-            canvas.draw_rect_dim(cx + 2, cy + 2, 388, panel_h - 4, 0x140E1E)
-            canvas.draw_text(cx + 10, cy + 10, "INTERACTIVE CVAR SLIDERS [F5]", 0xC792EA, 2)
-            canvas.draw_text(cx + 10, cy + 28, "[UP/DN] SEL [LT/RT] ADJ [RET] TOGGLE", 0xB8C7D8, 1)
-            var start_idx = max(0, min(len(ids) - vis_n, self.cvar_cursor - vis_n // 2))
-            var item_y = cy + 44
-            for row in range(vis_n):
-                var idx = start_idx + row
-                var cid = ids[idx]
-                var m = cvars.meta(cid)
-                var bounds = cvars.slider_bounds(cid)
-                var val = cvars.get(cid)
-                var is_sel = (idx == self.cvar_cursor)
-                var prefix = String("> ") if is_sel else String("  ")
-                var txt_col = UInt32(0xFFE082) if is_sel else UInt32(0xF2F5F8)
-                canvas.draw_text(cx + 10, item_y, prefix + m.name + " = " + show_value(val), txt_col, 1)
-                canvas.draw_rect(cx + 10, item_y + 13, 220, 6, 0x2A1F3A)
-                var span = max(Float32(1e-5), bounds[1] - bounds[0])
-                var frac = max(Float32(0.0), min(Float32(1.0), (val - bounds[0]) / span))
-                var filled_w = Int(frac * Float32(220.0))
-                if filled_w > 0:
-                    canvas.draw_rect(cx + 10, item_y + 13, filled_w, 6, UInt32(0xFFE082) if is_sel else UInt32(0xC792EA))
-                item_y += 23
+        self._render_tweaks_or_retired_banner(canvas)

@@ -1175,6 +1175,8 @@ struct InputMap(Resource, Copyable, Movable):
                 out += ', "dz_out": ' + Self._fmt_f(b.curve.outer_deadzone)
                 out += ', "exp": ' + Self._fmt_f(b.curve.exponent)
                 out += ', "sens": ' + Self._fmt_f(b.curve.sensitivity)
+                out += ', "invert_x": ' + ("true" if b.curve.invert_x else "false")
+                out += ', "invert_y": ' + ("true" if b.curve.invert_y else "false")
                 out += ', "pad_slot": ' + String(b.pad_slot)
                 out += "}"
             out += "]}"
@@ -1232,12 +1234,16 @@ struct InputMap(Resource, Copyable, Movable):
                     var dz_out = Float32(doc.number(doc.object_get(bo, "dz_out"), 0.98))
                     var exp_v = Float32(doc.number(doc.object_get(bo, "exp"), 1.0))
                     var sens_v = Float32(doc.number(doc.object_get(bo, "sens"), 1.0))
+                    var inv_x = doc.boolean(doc.object_get(bo, "invert_x"), False)
+                    var inv_y = doc.boolean(doc.object_get(bo, "invert_y"), False)
                     var curve = AxisCurve(
                         doc.integer(doc.object_get(bo, "dz_mode"), DEADZONE_SCALED_RADIAL),
                         dz_in if isfinite(dz_in) else Float32(0.12),
                         dz_out if isfinite(dz_out) else Float32(0.98),
                         exp_v if isfinite(exp_v) else Float32(1.0),
                         sens_v if isfinite(sens_v) else Float32(1.0),
+                        inv_x,
+                        inv_y,
                     )
                     var pslot = doc.integer(doc.object_get(bo, "pad_slot"), -1)
                     ctx.bindings.append(InputBinding(act, sk, cd, md, sx, sy, cs, curve, -1, pslot))

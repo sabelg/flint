@@ -18,7 +18,7 @@ Verifies all 6 pillars under `-I src -I tests -O3 --fp-mode contract=off --Werro
 from std.atomic import Atomic, Ordering
 from std.collections import Dict, List
 from std.ffi import external_call
-from std.math import abs
+from std.math import abs, isfinite
 from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import (
     AppConfig,
@@ -116,16 +116,18 @@ from flint.core.build_info import (
     parse_macho_flint_stamp,
     parse_pe_flint_stamp,
 )
-from flint.devtools.overlays import console_caret_x
+from flint.devtools.overlays import KEY_F5, KEY_GRAVE, KEY_LEFT_CTRL, KEY_V, console_caret_x
 from flint.devtools.tweaks import TweakPanel
 from flint.input.input_map import (
     ACTION_AXIS1D,
     ACTION_AXIS2D,
     ACTION_BOOL,
+    AxisCurve,
     BIND_MOUSE_BUTTON,
     BIND_PAD_AXIS_1D,
     BIND_PAD_BUTTON,
     BIND_PAD_STICK_2D,
+    DEADZONE_AXIAL,
     INPUT_DEV_KBM,
     INPUT_DEV_SWITCH,
     InputContext,
@@ -167,6 +169,7 @@ from flint.platform.traits import (
     VirtualKeyboardConfig,
 )
 from flint.render.render_world import ScalableRenderer
+from flint.render.simd_canvas import SimdCanvas
 from flint.ui.button_glyphs import (
     BUTTON_LEFT_STICK_PRESS,
     BUTTON_LT,
@@ -247,6 +250,7 @@ from flint.assets.meshlet import AaaGeometryPool
 from flint.assets.manifest import ENGINE_FORMAT, parse_manifest
 from flint.assets.server import AssetServer
 from flint.core.console import (
+    CONSOLE_PANEL_HEIGHT,
     DevConsole,
     KEY_BACKSPACE,
     KEY_DELETE,
@@ -258,6 +262,8 @@ from flint.core.console import (
     KEY_RIGHT,
     KEY_TAB,
     KEY_UP,
+    console_visible_log_window,
+    register_builtin_console_commands,
 )
 from flint.core.cvars import (
     CVAR_DEBUG_DRAW,
@@ -5240,6 +5246,219 @@ def test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs() raises:
     print("  [PASS] (18) v17-B: Console save_cvars & 5 A11y Settings (#026), Retina Resize (#031), Mobile Clipboard & ANativeWindow Resize (#032), WASM Speech/Haptics & Unified Glyphs/Locale (#099, #108)")
 
 
+def test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload() raises:
+    # 1. (#026) DevConsole full ConCommand cutover (`list`/`log`/`mem`/`reset`/`crash`) & argument Tab-completion
+    var cv19 = CVarRegistry()
+    var reg_cnt = register_builtin_console_commands(cv19)
+    assert_equal(reg_cnt, 5)
+    for cname in [String("list"), String("log"), String("mem"), String("reset"), String("crash")]:
+        assert_true(cv19.find_command(cname) >= 0)
+
+    var con = DevConsole()
+    con.line = "reset debug.r"
+    con.complete(cv19)
+    assert_equal(con.line, "reset debug.range")
+
+    con.line = "log gp"
+    con.complete(cv19)
+    assert_equal(con.line, "log gpu ")
+    con.line = "log gpu d"
+    con.complete(cv19)
+    assert_equal(con.line, "log gpu debug")
+
+    con.line = "crash s"
+    con.complete(cv19)
+    assert_equal(con.line, "crash segv")
+
+    # Mutate debug.range, then reset via registered `reset` ConCommand through DevConsole.submit
+    var h_rng = cv19.find_handle("debug.range")
+    var default_rng = cv19.get(CVAR_DEBUG_RANGE)
+    _ = cv19.set_float(h_rng, Float32(123.0))
+    assert_true(abs(cv19.get(CVAR_DEBUG_RANGE) - Float32(123.0)) < Float32(1e-3))
+    con.line = "reset debug.range"
+    con.submit(cv19)
+    assert_true(abs(cv19.get(CVAR_DEBUG_RANGE) - default_rng) < Float32(1e-3))
+
+    # Multi-line `list` and `mem` ConCommands split cleanly into console scrollback lines
+    var before_log = len(con.log)
+    con.line = "list debug.range"
+    con.submit(cv19)
+    assert_true(len(con.log) >= before_log + 2)
+    con.line = "mem"
+    con.submit(cv19)
+    assert_true(len(con.log) >= before_log + 3)
+
+    # 2. (#026) FlintDevOverlays UTF-8 text_input_utf8, clipboard paste, tail-windowed scrollback & retired F5->TweakPanel
+    var ov = FlintDevOverlays()
+    var tw = TweakPanel()
+    ov.bind_cvars(cv19)
+    ov.bind_tweaks(tw)
+    assert_true(ov.has_bound_tweaks())
+
+    # F5 routes cleanly to unified F6 TweakPanel
+    var inp = InputState()
+    inp.begin_frame()
+    inp.set_key(KEY_F5, True)
+    assert_false(ov.handle_input(inp, cv19))
+    assert_true(tw.visible)
+    assert_true(ov.show_cvars)
+    inp.begin_frame()
+    inp.set_key(KEY_F5, False)
+    inp.begin_frame()
+    inp.set_key(KEY_F5, True)
+    _ = ov.handle_input(inp, cv19)
+    assert_false(tw.visible)
+    assert_false(ov.show_cvars)
+
+    # Open console and feed UTF-8 text via InputState.push_text_utf8 + UTF-8 Backspace + Ctrl+V clipboard paste
+    inp.begin_frame()
+    inp.set_key(KEY_F5, False)
+    inp.set_key(KEY_GRAVE, True)
+    assert_true(ov.handle_input(inp, cv19))
+    assert_true(ov.console.open)
+
+    inp.begin_frame()
+    inp.set_key(KEY_GRAVE, False)
+    inp.push_text_utf8("ui.locale café")
+    assert_true(ov.handle_input(inp, cv19))
+    assert_equal(ov.console.line, "ui.locale café")
+
+    # Backspace removes the full 2-byte UTF-8 'é' cleanly (not a broken half-byte)
+    inp.begin_frame()
+    inp.set_key(KEY_BACKSPACE, True)
+    assert_true(ov.handle_input(inp, cv19))
+    assert_equal(ov.console.line, "ui.locale caf")
+
+    # Clear line, test Ctrl+V clipboard paste (stops at newline, never types 'v')
+    ov.console.line = String()
+    inp.begin_frame()
+    inp.set_key(KEY_BACKSPACE, False)
+    inp.set_key(KEY_LEFT_CTRL, True)
+    inp.set_key(KEY_V, True)
+    assert_true(ov.handle_input(inp, cv19, clipboard_text="debug.range 77\nignored"))
+    assert_equal(ov.console.line, "debug.range 77")
+
+    # Tail-windowed scrollback clipping inside ch = 224 (40 lines never overflow below y = 224!)
+    for li in range(40):
+        ov.console.say("line_" + String(li))
+    var win0 = console_visible_log_window(len(ov.console.log), CONSOLE_PANEL_HEIGHT, 0)
+    assert_equal(win0[1], len(ov.console.log))
+    assert_true((win0[1] - win0[0]) >= 1 and (win0[1] - win0[0]) <= 12)
+    ov.console.scroll_log(5)
+    var win_up = console_visible_log_window(len(ov.console.log), CONSOLE_PANEL_HEIGHT, ov.console.scroll_offset)
+    assert_equal(win_up[1], len(ov.console.log) - 5)
+
+    var canvas = SimdCanvas(640, 320)
+    canvas.clear(0x000000, 0x000000)
+    ov.render(canvas, cv19)
+    # Every pixel strictly below ch = 224 must remain untouched (0x000000) despite 40+ log lines!
+    var leaked_below = 0
+    for py in range(CONSOLE_PANEL_HEIGHT + 2, 320):
+        for px in range(0, 640):
+            if (canvas.pixels[py * 640 + px] & 0x00FFFFFF) != 0:
+                leaked_below += 1
+    assert_equal(leaked_below, 0)
+
+    # 3. (#026) FLINT_CVARS="video.quality=0" triggers sync_quality_preset_cvars in GamePresentPlugin.build
+    var env_k = String("FLINT_CVARS")
+    var env_v = String("video.quality=0")
+    _ = external_call["setenv", Int32](env_k.as_c_string_span(), env_v.as_c_string_span(), Int32(1))
+    var q_app = EngineApp(AppConfig(title="v18b-quality", headless=True, worker_threads=0))
+    add_game_plugins(
+        q_app,
+        GameRuntimeConfig(title="v18b-quality", width=320, height=240, headless=True),
+    )
+    _ = external_call["unsetenv", Int32](env_k.as_c_string_span())
+    ref q_cv = q_app.resources.get_ptr[CVarRegistry]().value()[unsafe_offset=0]
+    assert_equal(q_cv.get_int(q_cv.find_handle("video.quality")), 0)
+    assert_equal(q_cv.get_int(q_cv.find_handle("r.shadow_resolution")), 512)
+    assert_false(q_cv.get_bool(q_cv.find_handle("r.ssr")))
+    assert_equal(q_cv.get_int(q_cv.find_handle("r.gi_bounces")), 0)
+    assert_equal(q_cv.get_int(q_cv.find_handle("r.anisotropy")), 2)
+    q_app.shutdown()
+
+    # 4. (#108) InputMap AxisCurve.invert_x / invert_y JSON save/load persistence
+    var im_src = InputMap()
+    _ = im_src.register_action("look", ACTION_AXIS2D)
+    var look_ctx = InputContext("camera", priority=5)
+    look_ctx.bind_pad_stick_2d(
+        "look",
+        1,
+        AxisCurve(DEADZONE_AXIAL, Float32(0.10), Float32(0.95), Float32(1.5), Float32(2.0), True, True),
+    )
+    look_ctx.bind_mouse_look("look", sensitivity=Float32(1.75), invert_y=True)
+    im_src.add_context(look_ctx^)
+    im_src.push_context("camera")
+    var im_json = im_src.save_json()
+    assert_true(im_json.find('"invert_x": true') >= 0)
+    assert_true(im_json.find('"invert_y": true') >= 0)
+    var im_dst = InputMap()
+    assert_true(im_dst.load_json(im_json))
+    assert_equal(len(im_dst.contexts), 1)
+    assert_equal(len(im_dst.contexts[0].bindings), 2)
+    assert_true(im_dst.contexts[0].bindings[0].curve.invert_x)
+    assert_true(im_dst.contexts[0].bindings[0].curve.invert_y)
+    assert_false(im_dst.contexts[0].bindings[1].curve.invert_x)
+    assert_true(im_dst.contexts[0].bindings[1].curve.invert_y)
+
+    # 5. (#099) sync_input_and_ui_cvars uses HudAccessibilityConfig.from_cvars & guards ui.hud_scale with isfinite
+    var cv_nan = CVarRegistry()
+    var gs_nan = GameSettings("v18b_nan_guard")
+    gs_nan.register_and_sync_cvars(cv_nan)
+    var h_hs = cv_nan.find_handle("ui.hud_scale")
+    assert_true(h_hs.valid())
+    var zero_f = Float32(0.0)
+    cv_nan.values[h_hs.index] = zero_f / zero_f  # NaN
+    var st_nan = GamePresentStateResource()
+    sync_input_and_ui_cvars(cv_nan, st_nan)
+    assert_true(isfinite(st_nan.hud_accessibility.hud_scale))
+    assert_true(abs(st_nan.hud_accessibility.hud_scale - Float32(1.0)) < Float32(1e-4))
+
+    # 6. (#031) GameSettings.apply_window preserves CocoaWindow user drag-resizes until settings actually change
+    var drag_win = WindowStateResource(headless=False, width=2560, height=1440, title="drag-resize-test")
+    var drag_cocoa = CocoaWindow()
+    drag_cocoa.width = 1280
+    drag_cocoa.height = 720
+    drag_cocoa.backing_scale = Float32(2.0)
+    drag_win.macos_windows.append(drag_cocoa^)
+    var drag_gs = GameSettings("drag_macos")
+    drag_gs.width = 1280
+    drag_gs.height = 720
+    var drag_vsync = True
+    _ = drag_gs.apply_window(drag_win, drag_vsync)
+    assert_equal(drag_win.macos_windows[0].width, 1280)
+    assert_equal(drag_win.macos_windows[0].height, 720)
+    # User drag-resizes CocoaWindow to 1440x900 logical (2880x1800 physical)
+    drag_win.macos_windows[0].resize(1440, 900)
+    var syncs_before = drag_win.macos_windows[0].metal_sync_count
+    drag_win.resized = False
+    _ = drag_gs.apply_window(drag_win, drag_vsync)
+    assert_equal(drag_win.macos_windows[0].width, 1440)
+    assert_equal(drag_win.macos_windows[0].height, 900)
+    assert_equal(drag_win.macos_windows[0].metal_sync_count, syncs_before)
+    assert_equal(drag_win.width, 2880)
+    assert_equal(drag_win.height, 1800)
+    # Only when GameSettings actually changes does apply_window call CocoaWindow.resize again
+    drag_gs.width = 1600
+    drag_gs.height = 900
+    _ = drag_gs.apply_window(drag_win, drag_vsync)
+    assert_equal(drag_win.macos_windows[0].width, 1600)
+    assert_equal(drag_win.macos_windows[0].height, 900)
+    assert_equal(drag_win.width, 3200)
+    assert_equal(drag_win.height, 1800)
+
+    # 7. (#025) HotReloadTrustPolicy.add_standard_plugin_roots adds standard subdirs without widening to "."
+    var pol19 = HotReloadTrustPolicy.release_default("", "")
+    pol19.add_standard_plugin_roots(".")
+    assert_equal(len(pol19.trusted_roots), 5)
+    pol19.add_standard_plugin_roots(".")  # idempotent
+    assert_equal(len(pol19.trusted_roots), 5)
+    for ri in range(len(pol19.trusted_roots)):
+        assert_true(pol19.trusted_roots[ri] != ".")
+
+    print("  [PASS] (19) v18-B: DevConsole ConCommands/UTF-8/Clip/Tail-Scrollback/F5->TweakPanel & FLINT_CVARS Quality (#026), InputMap invert_x/y (#108), HudA11y isfinite (#099), macOS Drag-Resize (#031) & HotReload Roots (#025)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -5260,4 +5479,5 @@ def main() raises:
     test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits()
     test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars_trust_a11y()
     test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs()
+    test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

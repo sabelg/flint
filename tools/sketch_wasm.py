@@ -117,6 +117,16 @@ WORLD_RUNTIME_EXPORTS = (
     "flint_world_sample_terrain_height",
     "flint_world_eval_sdf",
     "flint_world_broadphase_checks",
+    "flint_world_set_haptic_rumble",
+    "flint_world_get_haptic_rumble",
+    "flint_world_consume_haptic_rumble",
+    "flint_world_clear_haptic_rumble",
+    "flint_speech_enqueue",
+    "flint_speech_poll",
+    "flint_speech_clear",
+    "flint_speech_seq",
+    "flint_speech_rate",
+    "flint_speech_interrupt_flag",
 )
 WORLD_NET_HOST_IMPORTS = (
     "flint_net_join_room",
@@ -342,7 +352,7 @@ def generate_worker_bootstrap_js(manifest: dict) -> str:
     """Emits a zero-dependency Dedicated Web Worker + SharedArrayBuffer / double-buffered transform-slab host."""
     manifest_json = json.dumps(manifest, separators=(",", ":"))
     worker_body = r"""
-let worldEx = null, worldPtr = 0;
+let worldEx = null, worldPtr = 0, worldScratchPtr = 0;
 let pcgEx = null, pcgPtr = 0;
 let sharedWasmMem = null;
 let sharedMemoryBound = false;
@@ -527,6 +537,7 @@ async function handleMessage(msg) {
           _ensureWasmMemCapacity(wMem, worldPtr + sz + 4096);
         }
         worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
+        worldScratchPtr = (worldPtr + sz + 15) & ~15;
       }
       if (pcgEx) {
         const pMem = pcgImportsMem ? sharedWasmMem : pcgEx.memory;
@@ -635,6 +646,24 @@ async function handleMessage(msg) {
       const hashRaw = typeof worldEx.flint_world_state_hash === "function" ? worldEx.flint_world_state_hash(worldPtr) : 0;
       const hash = typeof hashRaw === "bigint" ? BigInt.asUintN(64,hashRaw).toString(16) : String(hashRaw >>> 0);
       const broadphaseChecks = typeof worldEx.flint_world_broadphase_checks === "function" ? worldEx.flint_world_broadphase_checks(worldPtr) : 0;
+      let haptic = null;
+      if (worldScratchPtr && typeof worldEx.flint_world_consume_haptic_rumble === "function") {
+        if ((worldEx.flint_world_consume_haptic_rumble(worldPtr, worldScratchPtr) | 0) > 0) {
+          const hv = new Float32Array(wMem.buffer, worldScratchPtr, 3);
+          if (hv[2] > 0) haptic = { low: hv[0], high: hv[1], durationMs: hv[2] };
+        }
+      }
+      let speech = null;
+      if (worldScratchPtr && typeof worldEx.flint_speech_poll === "function") {
+        const spPtr = worldScratchPtr + 16;
+        const spRate = typeof worldEx.flint_speech_rate === "function" ? Number(worldEx.flint_speech_rate(worldPtr)) : 1.0;
+        const spInt = typeof worldEx.flint_speech_interrupt_flag === "function" ? (worldEx.flint_speech_interrupt_flag(worldPtr) | 0) : 0;
+        const spLen = worldEx.flint_speech_poll(worldPtr, spPtr, 512) | 0;
+        if (spLen > 0) {
+          const text = _readWasmUtf8(spPtr, spLen);
+          if (text) speech = { text, interrupt: spInt, rate: spRate };
+        }
+      }
       if (sharedCtrl && sharedSlabs) {
         const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
         sharedSlabs[nextIdx].set(src);
@@ -642,10 +671,10 @@ async function handleMessage(msg) {
         Atomics.add(sharedCtrl, 2, 1);
         Atomics.store(sharedCtrl, 0, nextIdx);
         Atomics.notify(sharedCtrl, 0);
-        self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, broadphaseChecks, shared: true });
+        self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, broadphaseChecks, haptic, speech, shared: true });
       } else {
         const copy = new Float32Array(src);
-        self.postMessage({ type: "stepped", id: msg.id, count, slab: copy.buffer, hash, broadphaseChecks, shared: false }, [copy.buffer]);
+        self.postMessage({ type: "stepped", id: msg.id, count, slab: copy.buffer, hash, broadphaseChecks, haptic, speech, shared: false }, [copy.buffer]);
       }
       return;
     }
@@ -1266,6 +1295,16 @@ def _runtime_object(mojo, backend, work, source, name, exports, *, callback=Fals
     if direct:
         return obj  # LLD checks all required exports and the host import allowlist.
     ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+    if "flint_speech_poll" in exports or "flint_world_consume_haptic_rumble" in exports:
+        # Resolve direct push imports as internal no-op stubs inside world_runtime.o so
+        # haptics & speech flow exclusively via the pull/poll exports on both main thread
+        # and Dedicated Web Workers without adding extra mandatory WASM host imports or `.o` files.
+        ir_text = re.sub(
+            r"^\s*declare\b[^\n]*@(flint_gamepad_rumble|flint_haptic_pulse|flint_speech_speak|flint_speech_cancel)\(([^)]*)\)[^\n]*$",
+            r"define internal i32 @\1(\2) {\n  ret i32 0\n}",
+            ir_text,
+            flags=re.MULTILINE,
+        )
     for sym in exports:
         if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", ir_text, re.MULTILINE):
             raise ValueError(f'{name} must export {sym} with abi("C").')

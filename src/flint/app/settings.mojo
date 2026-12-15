@@ -95,6 +95,10 @@ struct GameSettings(Resource, Copyable, Movable):
     var high_contrast: Bool
     var colorblind_mode: Int
     var screen_reader: Bool
+    var _last_applied_window_valid: Bool
+    var _last_applied_width: Int
+    var _last_applied_height: Int
+    var _last_applied_fullscreen: Bool
 
     def __init__(out self, game_id: String = ""):
         self.game_id = game_id
@@ -120,6 +124,10 @@ struct GameSettings(Resource, Copyable, Movable):
         self.high_contrast = False
         self.colorblind_mode = 0
         self.screen_reader = False
+        self._last_applied_window_valid = False
+        self._last_applied_width = 0
+        self._last_applied_height = 0
+        self._last_applied_fullscreen = False
 
     def folder(self) -> String:
         return player_save_directory_for(self.game_id)
@@ -242,41 +250,75 @@ struct GameSettings(Resource, Copyable, Movable):
                 n += 1
         return n
 
-    def apply_window(self, mut win_res: WindowStateResource):
-        """Applies `width`, `height`, and `fullscreen` from settings onto `WindowStateResource`."""
+    def apply_window(mut self, mut win_res: WindowStateResource):
+        """Applies `width`, `height`, and `fullscreen` from settings onto `WindowStateResource`
+        only when requested settings actually changed vs last applied (#031)."""
         var _unused_vsync = self.vsync
         _ = self.apply_window(win_res, _unused_vsync)
 
-    def apply_window(self, mut win_res: WindowStateResource, mut vsync_out: Bool) -> Bool:
+    def apply_window(mut self, mut win_res: WindowStateResource, mut vsync_out: Bool) -> Bool:
         """Applies `width`, `height`, `fullscreen`, and `vsync` onto `WindowStateResource` and `vsync_out`.
         Returns True when `vsync_out` changed so the caller can update swapchain present mode.
+        Only invokes platform `resize` / `toggle_fullscreen` when requested settings actually changed
+        relative to the last applied values so user drag-resizes (e.g. `CocoaWindow` / `Win32Window`)
+        are never overwritten every frame (#031).
         On macOS Retina (`backing_scale > 1`), `CocoaWindow.width`/`height` are logical points while
-        `WindowStateResource.width`/`height` track physical framebuffer pixels (`framebuffer_size()`),
-        preventing logical-vs-physical resize thrashing every frame (#031)."""
+        `WindowStateResource.width`/`height` track physical framebuffer pixels (`framebuffer_size()`)."""
+        var want_size_apply = (
+            not self._last_applied_window_valid
+            or self.width != self._last_applied_width
+            or self.height != self._last_applied_height
+        )
+        var want_fs_apply = (
+            not self._last_applied_window_valid
+            or self.fullscreen != self._last_applied_fullscreen
+        )
+        var valid_dim = self.width >= 320 and self.height >= 200
+
         if len(win_res.windows) > 0:
-            if win_res.windows[0].fullscreen != self.fullscreen:
+            if want_fs_apply and win_res.windows[0].fullscreen != self.fullscreen:
                 win_res.windows[0].toggle_fullscreen()
-            if not self.fullscreen and self.width >= 320 and self.height >= 200:
+            if want_size_apply and not self.fullscreen and valid_dim:
                 win_res.windows[0].width = self.width
                 win_res.windows[0].height = self.height
+
         if len(win_res.macos_windows) > 0:
-            if not self.fullscreen and self.width >= 320 and self.height >= 200:
-                win_res.macos_windows[0].width = self.width
-                win_res.macos_windows[0].height = self.height
+            if want_fs_apply and win_res.macos_windows[0].fullscreen != self.fullscreen:
+                win_res.macos_windows[0].toggle_fullscreen()
+            if want_size_apply and not self.fullscreen and valid_dim:
+                if (
+                    win_res.macos_windows[0].width != self.width
+                    or win_res.macos_windows[0].height != self.height
+                ):
+                    win_res.macos_windows[0].resize(self.width, self.height)
             var fb = win_res.macos_windows[0].framebuffer_size()
             win_res.content_scale = win_res.macos_windows[0].content_scale()
             if fb[0] > 0 and fb[1] > 0 and (win_res.width != fb[0] or win_res.height != fb[1]):
                 win_res.width = fb[0]
                 win_res.height = fb[1]
                 win_res.resized = True
-        elif self.width >= 320 and self.height >= 200:
-            if len(win_res.win32_windows) > 0 and not self.fullscreen:
-                win_res.win32_windows[0].width = self.width
-                win_res.win32_windows[0].height = self.height
+
+        if len(win_res.win32_windows) > 0:
+            if want_fs_apply and win_res.win32_windows[0].fullscreen != self.fullscreen:
+                win_res.win32_windows[0].toggle_fullscreen()
+            if want_size_apply and not self.fullscreen and valid_dim:
+                if (
+                    win_res.win32_windows[0].width != self.width
+                    or win_res.win32_windows[0].height != self.height
+                ):
+                    win_res.win32_windows[0].resize(self.width, self.height)
+
+        if len(win_res.macos_windows) == 0 and want_size_apply and valid_dim:
             if win_res.width != self.width or win_res.height != self.height:
                 win_res.width = self.width
                 win_res.height = self.height
                 win_res.resized = True
+
+        self._last_applied_window_valid = True
+        self._last_applied_width = self.width
+        self._last_applied_height = self.height
+        self._last_applied_fullscreen = self.fullscreen
+
         var vsync_changed = vsync_out != self.vsync
         vsync_out = self.vsync
         return vsync_changed

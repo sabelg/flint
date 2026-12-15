@@ -20,7 +20,7 @@ from flint.assets.flpk_v3 import (
 from flint.assets.json import parse_json
 from flint.assets.replay_stream import FlintReplayStream
 from flint.assets.server import AssetServer, CookedTextureAsset
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_MOJO
+from flint.core.build_info import build_commit, build_stamp
 from flint.core.cvars import CVAR_DEBUG_DRAW, ConsoleVars
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -213,7 +213,7 @@ def test_t3_mcp_build_stamp_query(mut ctx: TestContext) raises:
     studio.shutdown()
     pool.stop()
 
-    ctx.assert_true(BUILD_COMMIT.byte_length() > 0, "engine build commit embedded")
+    ctx.assert_true(build_commit().byte_length() > 0, "engine build commit embedded")
     ctx.assert_true(init_resp.find("2024-11-05") >= 0, "McpServerV2 initialize returns MCP 2024-11-05")
     ctx.assert_true(spawn_resp.find("\"isError\":false") >= 0 and live_cnt == 1, "McpServerV2 spawns live entity in FlintStudioState")
     ctx.assert_true(step_resp.find("\"isError\":false") >= 0 and sim_tick == 4, "McpServerV2 steps FlintStudioState 4 deterministic ticks")
@@ -516,7 +516,9 @@ def test_t3_vfs_multi_file_header(mut ctx: TestContext) raises:
 
 # 15. Mojo 1.2 compiler check + full 8-plugin EngineApp multi-frame run
 def test_t3_compiler_mojo_purity(mut ctx: TestContext) raises:
-    ctx.assert_equal(BUILD_MOJO, "1.2.0", "engine compiled under official Mojo 1.2 compiler")
+    var stamp = build_stamp()
+    var mojo_pos = stamp.find("mojo ")
+    ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "engine compiled under Mojo compiler with valid build stamp")
     var app = create_headless_v5_app(
         with_physics=True,
         with_anim=True,

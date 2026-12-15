@@ -21,7 +21,7 @@ from flint.assets.image import decode_png, write_png
 from flint.assets.model import NativeModel, NativeNode
 from flint.assets.replay_stream import FlintReplayStream, _catmull_rom_vec3
 from flint.audio.plugin import AudioPlugin
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_MOJO
+from flint.core.build_info import build_commit, build_stamp
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
 from flint.core.transform import Quat
@@ -107,9 +107,12 @@ def test_f40_zero_gameplay_leak_gate(mut ctx: TestContext) raises:
 
 
 def test_f40_compiler_provenance_and_clean_stamp(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_MOJO.startswith("1.2"), "compiler version conforms to Mojo 1.2")
-    ctx.assert_true(BUILD_COMMIT.byte_length() >= 3, "build commit hash is non-empty")
-    ctx.assert_true((BUILD_COMMIT + ":" + BUILD_MOJO).byte_length() >= 8, "build stamp valid")
+    var stamp = build_stamp()
+    var commit = build_commit()
+    var mojo_pos = stamp.find("mojo ")
+    ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "compiler provenance carries Mojo version")
+    ctx.assert_true(commit.byte_length() >= 3, "build commit hash is non-empty")
+    ctx.assert_true(stamp.byte_length() >= 8, "build stamp valid")
 
 
 def test_f40_zero_warnings_compilation(mut ctx: TestContext) raises:

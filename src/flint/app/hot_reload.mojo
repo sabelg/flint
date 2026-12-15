@@ -786,6 +786,27 @@ struct HotReloadTrustPolicy(Copyable, Movable):
             self.trusted_roots.append(root_dir)
             self.enabled = True
 
+    def add_standard_plugin_roots(mut self, base_dir: String = "."):
+        """Adds standard game plugin subdirectories (`build`, `lib`, `plugins`, `bin`,
+        `Contents/Frameworks`) relative to `base_dir` without widening trust to `"."` (#025)."""
+        var clean = _strip_trailing_slash(String(base_dir.strip()))
+        var use_prefix = clean.byte_length() > 0 and clean != "."
+        for sub in [
+            String("build"),
+            String("lib"),
+            String("plugins"),
+            String("bin"),
+            String("Contents/Frameworks"),
+        ]:
+            var full = (clean + "/" + sub) if use_prefix else sub
+            var exists = False
+            for i in range(len(self.trusted_roots)):
+                if self.trusted_roots[i] == full:
+                    exists = True
+                    break
+            if not exists:
+                self.add_trusted_root(full)
+
     def is_enforced(self) -> Bool:
         return (
             self.enabled

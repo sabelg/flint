@@ -95,6 +95,7 @@ jobs:
     timeout-minutes: 90
     env:
       FLINT_CI_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -111,6 +112,20 @@ jobs:
           key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/pkgs/.deps.sha256
+            build/v5
+            build/*.deps.sha256
+            build/*.opt
+          key: flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          restore-keys: |
+            flint-mojopkg-cpu-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -139,6 +154,9 @@ jobs:
     # parallel with the CPU job.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      FLINT_CI_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -155,6 +173,20 @@ jobs:
           key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/pkgs/.deps.sha256
+            build/studio-tests
+            build/*.deps.sha256
+            build/*.opt
+          key: flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          restore-keys: |
+            flint-mojopkg-studio-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -179,6 +211,7 @@ jobs:
     timeout-minutes: 180
     env:
       FLINT_STUDIO_E2E_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -195,6 +228,21 @@ jobs:
           key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/pkgs/.deps.sha256
+            build/flint-studio
+            build/flint-studio.opt
+            build/flint-studio.deps.sha256
+            build/*.deps.sha256
+          key: flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          restore-keys: |
+            flint-mojopkg-e2e-studio-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -215,6 +263,7 @@ jobs:
     timeout-minutes: 90
     env:
       FLINT_CREATIVE_E2E_JOBS: "4"
+      FLINT_USE_MOJOPKG: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -231,6 +280,19 @@ jobs:
           key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Cache precompiled Flint .mojopkg layers & .deps.sha256
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            build/pkgs
+            build/pkgs/.deps.sha256
+            build/*.deps.sha256
+            build/*.opt
+          key: flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo') }}
+          restore-keys: |
+            flint-mojopkg-e2e-creative-3d-${{ runner.os }}-${{ runner.arch }}-
+            flint-mojopkg-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Install Mojo 1.2 toolchain
         run: pixi install
@@ -331,7 +393,7 @@ jobs:
             exit 1
           fi
           mkdir -p build
-          python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
+          export FLINT_NO_BUILD_STAMP_MOJO=1
           # Compile real flagship minimal_spark & Flint Studio on macOS arm64 under --Werror
           pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
           FLINT_HEADLESS=1 ./build/flint-spark-macos --headless-smoke --out build/flint_spark_macos_smoke.png
@@ -469,7 +531,7 @@ jobs:
             exit 1
           }
           New-Item -ItemType Directory -Force -Path build | Out-Null
-          python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
+          $env:FLINT_NO_BUILD_STAMP_MOJO = "1"
           # Compile & execute real flagship minimal_spark & Flint Studio on Windows x64 under --Werror
           & $mojoCmd build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-win.exe
           $env:FLINT_HEADLESS = "1"

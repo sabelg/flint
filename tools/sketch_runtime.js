@@ -27,6 +27,33 @@ function _flintWebSpeechCancel() {
   }
 }
 
+function _flintDispatchHapticRumble(low, high, durationMs, padIdx = 0) {
+  const ms = Math.max(0, Math.min(2000, Number(durationMs) || 0));
+  if (ms <= 0) return 0;
+  const strong = Math.max(0, Math.min(1, Number(low) || 0));
+  const weak = Math.max(0, Math.min(1, Number(high) || 0));
+  let fired = 0;
+  const pads = typeof navigator !== "undefined" && typeof navigator.getGamepads === "function" ? navigator.getGamepads() : null;
+  const pad = pads && padIdx >= 0 && padIdx < pads.length ? pads[padIdx] : null;
+  const act = pad?.vibrationActuator;
+  if (act && typeof act.playEffect === "function") {
+    try {
+      act.playEffect("dual-rumble", {
+        duration: ms,
+        weakMagnitude: weak,
+        strongMagnitude: strong,
+      }).catch?.(() => {});
+      fired = 1;
+    } catch {}
+  }
+  if (!fired && typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+    try {
+      if (navigator.vibrate(Math.max(1, Math.min(500, Math.round(ms))))) fired = 1;
+    } catch {}
+  }
+  return fired;
+}
+
 async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, lights, camera, pick, paint, shadows, spotShadow, ghost, audioWorklet, roomClient, webgpu}) {
   const edits = new Map();
   const keys = new Set();
@@ -739,6 +766,7 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
   }
   const rc = ex.flint_world_init(worldPtr, -9.81);
   if (rc !== 0) throw Error("flint_world_init failed: " + rc);
+  const scratchPtr = (worldPtr + worldBytes + 15) & ~15;
 
   const edits = new Map();
   const touches = new Map();
@@ -795,6 +823,34 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
     return count;
   }
 
+  function drainHapticsAndSpeech() {
+    let haptic = null;
+    let speech = null;
+    if (typeof ex.flint_world_consume_haptic_rumble === "function") {
+      if ((ex.flint_world_consume_haptic_rumble(worldPtr, scratchPtr) | 0) > 0) {
+        const hv = new Float32Array(ex.memory.buffer, scratchPtr, 3);
+        if (hv[2] > 0) {
+          haptic = { low: hv[0], high: hv[1], durationMs: hv[2] };
+          _flintDispatchHapticRumble(hv[0], hv[1], hv[2], 0);
+        }
+      }
+    }
+    if (typeof ex.flint_speech_poll === "function") {
+      const spPtr = scratchPtr + 16;
+      const spRate = typeof ex.flint_speech_rate === "function" ? Number(ex.flint_speech_rate(worldPtr)) : 1.0;
+      const spInt = typeof ex.flint_speech_interrupt_flag === "function" ? (ex.flint_speech_interrupt_flag(worldPtr) | 0) : 0;
+      const spLen = ex.flint_speech_poll(worldPtr, spPtr, 512) | 0;
+      if (spLen > 0) {
+        const text = readStr(spPtr, spLen);
+        if (text) {
+          speech = { text, interrupt: spInt, rate: spRate };
+          _flintWebSpeechSpeak(text, spInt, spRate);
+        }
+      }
+    }
+    return { haptic, speech };
+  }
+
   function step(dt) {
     const pads = typeof navigator !== "undefined" && typeof navigator.getGamepads === "function" ? navigator.getGamepads() : null;
     const pad = pads && pads[0] ? pads[0] : null;
@@ -822,6 +878,7 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
       }
     }
     ex.flint_world_step(worldPtr, dt);
+    drainHapticsAndSpeech();
     return syncSlab();
   }
 
@@ -830,6 +887,7 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
     worldPtr,
     step,
     syncSlab,
+    drainHapticsAndSpeech,
     setVirtualStick(lx, ly, rx, ry) {
       vstick.lx = lx; vstick.ly = ly; vstick.rx = rx; vstick.ry = ry;
     },
@@ -945,6 +1003,12 @@ async function loadFlintWorldWorkerRuntime(worldWasmSource, pcgWasmSource, canva
         inFlight = false;
         if (res && res.hash !== undefined) {
           try { lastHash = BigInt("0x" + String(res.hash).replace(/^0x/i, "")); } catch {}
+        }
+        if (res?.haptic && res.haptic.durationMs > 0) {
+          _flintDispatchHapticRumble(res.haptic.low, res.haptic.high, res.haptic.durationMs, 0);
+        }
+        if (res?.speech && res.speech.text) {
+          _flintWebSpeechSpeak(res.speech.text, res.speech.interrupt || 0, res.speech.rate || 1.0);
         }
         syncSlab();
       }).catch(() => { inFlight = false; });

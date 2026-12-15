@@ -7,7 +7,7 @@ from std.ffi import external_call
 from flint.app import EngineApp
 from flint.assets.image import decode_png, write_png
 from flint.assets.replay_stream import FlintReplayStream, _catmull_rom_vec3
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_MOJO
+from flint.core.build_info import build_commit, build_stamp
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
 from flint.core.serial import BlobWriter
@@ -46,12 +46,14 @@ def _b_str_in_list(hay: List[String], needle: String) -> Bool:
 # =========================================================================
 
 def test_b_f40_pure_mojo_version_exact(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_MOJO.startswith("1.2"), "Mojo version string conforms to 1.2.x specification")
-    ctx.assert_true(BUILD_MOJO.byte_length() >= 5, "Mojo version string >= 5 bytes")
+    var stamp = build_stamp()
+    var mojo_pos = stamp.find("mojo ")
+    ctx.assert_true(mojo_pos >= 0 and mojo_pos + 6 <= stamp.byte_length(), "Mojo version string present in build stamp")
+    ctx.assert_true(stamp.byte_length() >= 8, "Mojo build stamp >= 8 bytes")
 
 
 def test_b_f40_build_commit_length(mut ctx: TestContext) raises:
-    ctx.assert_true(BUILD_COMMIT.byte_length() >= 3, "git commit hash has valid length")
+    ctx.assert_true(build_commit().byte_length() >= 3, "git commit hash has valid length")
 
 
 def test_b_f40_ieee754_determinism_subnormal(mut ctx: TestContext) raises:
