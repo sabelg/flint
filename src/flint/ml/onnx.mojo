@@ -202,26 +202,35 @@ def _conv1d_im2col_gpu_kernel[
     col: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
     batch: Int32,
     cin: Int32,
+    cin_g: Int32,
+    group: Int32,
     t_in: Int32,
     t_out: Int32,
     kw: Int32,
+    stride: Int32,
     pad0: Int32,
     dil: Int32,
 ):
-    """Pure-Mojo `max.gpu` 1D im2col kernel: packs `x[batch, cin, t_in]` into `col[batch * t_out, cin * kw]`
-    for zero-roundtrip FP16/BF16/FP32 Conv1d Tensor-Core GEMM (`#083`)."""
+    """Pure-Mojo `max.gpu` 1D im2col kernel: packs `x[batch, cin, t_in]` into
+    `col[group, batch * t_out, cin_g * kw]` with arbitrary stride, dilation, and group
+    (including depthwise `group == cin`) for FP16/BF16/FP32 Conv1d GEMM (`#083`)."""
     var idx = Int(global_idx.x)
-    var j = Int(cin) * Int(kw)
-    var total = Int(batch) * Int(t_out) * j
+    var j_g = Int(cin_g) * Int(kw)
+    var m_total = Int(batch) * Int(t_out)
+    var per_grp = m_total * j_g
+    var total = Int(group) * per_grp
     if idx >= total:
         return
-    var bt = idx // j
-    var ck = idx - bt * j
+    var g = idx // per_grp
+    var rem = idx - g * per_grp
+    var bt = rem // j_g
+    var ck = rem - bt * j_g
     var b = bt // Int(t_out)
     var t = bt - b * Int(t_out)
-    var ci = ck // Int(kw)
-    var q = ck - ci * Int(kw)
-    var src = t + q * Int(dil) - Int(pad0)
+    var ci_local = ck // Int(kw)
+    var q = ck - ci_local * Int(kw)
+    var ci = g * Int(cin_g) + ci_local
+    var src = t * Int(stride) + q * Int(dil) - Int(pad0)
     if src >= 0 and src < Int(t_in):
         col.unsafe_offset(idx).unsafe_store(
             x.unsafe_offset((b * Int(cin) + ci) * Int(t_in) + src).unsafe_load()
@@ -237,9 +246,11 @@ def _conv1d_transpose_gpu_kernel[
     dst: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
     batch: Int32,
     cout: Int32,
+    cout_g: Int32,
     t_out: Int32,
 ):
-    """Pure-Mojo `max.gpu` Conv1d epilogue transpose: `[batch, t_out, cout]` -> `[batch, cout, t_out]` (`#083`)."""
+    """Pure-Mojo `max.gpu` Conv1d epilogue transpose:
+    `[group, batch * t_out, cout_g]` -> `[batch, cout, t_out]` (`#083`)."""
     var idx = Int(global_idx.x)
     var total = Int(batch) * Int(cout) * Int(t_out)
     if idx >= total:
@@ -248,9 +259,97 @@ def _conv1d_transpose_gpu_kernel[
     var bco = idx // Int(t_out)
     var b = bco // Int(cout)
     var co = bco - b * Int(cout)
-    dst.unsafe_offset(idx).unsafe_store(
-        tmp.unsafe_offset((b * Int(t_out) + t) * Int(cout) + co).unsafe_load()
-    )
+    var g = co // Int(cout_g)
+    var co_local = co - g * Int(cout_g)
+    var m_total = Int(batch) * Int(t_out)
+    var src_idx = (g * m_total + (b * Int(t_out) + t)) * Int(cout_g) + co_local
+    dst.unsafe_offset(idx).unsafe_store(tmp.unsafe_offset(src_idx).unsafe_load())
+
+
+def _conv2d_im2col_gpu_kernel[
+    ELEM_DTYPE: DType,
+](
+    x: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
+    col: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
+    batch: Int32,
+    cin: Int32,
+    cin_g: Int32,
+    group: Int32,
+    h_in: Int32,
+    w_in: Int32,
+    h_out: Int32,
+    w_out: Int32,
+    kh: Int32,
+    kw: Int32,
+    sh: Int32,
+    sw: Int32,
+    pt: Int32,
+    pl: Int32,
+    dh: Int32,
+    dw: Int32,
+):
+    """Pure-Mojo `max.gpu` 2D im2col kernel: packs `x[batch, cin, h_in, w_in]` into
+    `col[group, batch * h_out * w_out, cin_g * kh * kw]` with arbitrary kernel, stride,
+    padding, dilation, and group (including depthwise `group == cin`) (`#083`)."""
+    var idx = Int(global_idx.x)
+    var khw = Int(kh) * Int(kw)
+    var j_g = Int(cin_g) * khw
+    var hw_out = Int(h_out) * Int(w_out)
+    var m_total = Int(batch) * hw_out
+    var per_grp = m_total * j_g
+    var total = Int(group) * per_grp
+    if idx >= total:
+        return
+    var g = idx // per_grp
+    var rem = idx - g * per_grp
+    var m = rem // j_g
+    var ck = rem - m * j_g
+    var b = m // hw_out
+    var hw = m - b * hw_out
+    var oy = hw // Int(w_out)
+    var ox = hw - oy * Int(w_out)
+    var ci_local = ck // khw
+    var k_rem = ck - ci_local * khw
+    var ky = k_rem // Int(kw)
+    var kx = k_rem - ky * Int(kw)
+    var ci = g * Int(cin_g) + ci_local
+    var iy = oy * Int(sh) + ky * Int(dh) - Int(pt)
+    var ix = ox * Int(sw) + kx * Int(dw) - Int(pl)
+    if iy >= 0 and iy < Int(h_in) and ix >= 0 and ix < Int(w_in):
+        col.unsafe_offset(idx).unsafe_store(
+            x.unsafe_offset(((b * Int(cin) + ci) * Int(h_in) + iy) * Int(w_in) + ix).unsafe_load()
+        )
+    else:
+        col.unsafe_offset(idx).unsafe_store(Scalar[ELEM_DTYPE](0))
+
+
+def _conv2d_transpose_gpu_kernel[
+    ELEM_DTYPE: DType,
+](
+    tmp: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
+    dst: Pointer[Scalar[ELEM_DTYPE], MutAnyOrigin],
+    batch: Int32,
+    cout: Int32,
+    cout_g: Int32,
+    h_out: Int32,
+    w_out: Int32,
+):
+    """Pure-Mojo `max.gpu` Conv2d epilogue transpose:
+    `[group, batch * h_out * w_out, cout_g]` -> `[batch, cout, h_out, w_out]` (`#083`)."""
+    var idx = Int(global_idx.x)
+    var hw_out = Int(h_out) * Int(w_out)
+    var total = Int(batch) * Int(cout) * hw_out
+    if idx >= total:
+        return
+    var hw = idx % hw_out
+    var bco = idx // hw_out
+    var b = bco // Int(cout)
+    var co = bco - b * Int(cout)
+    var g = co // Int(cout_g)
+    var co_local = co - g * Int(cout_g)
+    var m_total = Int(batch) * hw_out
+    var src_idx = (g * m_total + (b * hw_out + hw)) * Int(cout_g) + co_local
+    dst.unsafe_offset(idx).unsafe_store(tmp.unsafe_offset(src_idx).unsafe_load())
 
 
 comptime _QTILE: Int = 16
@@ -1083,8 +1182,9 @@ struct OnnxModel(Movable):
     var q_weight_slots: Dict[Int, Int]
     var q_weight_uploads: Int
     var q_gpu_dispatches: Int
-    # Telemetry counter for GPU-native Conv1d im2col + transpose dispatches (`#083`)
+    # Telemetry counters for GPU-native Conv1d/Conv2d im2col + transpose dispatches (`#083`)
     var gpu_conv1d_im2col_dispatches: Int
+    var gpu_conv2d_im2col_dispatches: Int
 
     def __init__(out self):
         self.path = String()
@@ -1123,6 +1223,7 @@ struct OnnxModel(Movable):
         self.q_weight_uploads = 0
         self.q_gpu_dispatches = 0
         self.gpu_conv1d_im2col_dispatches = 0
+        self.gpu_conv2d_im2col_dispatches = 0
 
     def __deinit__(deinit self):
         if self.map_addr != 0:
@@ -2470,46 +2571,34 @@ struct OnnxModel(Movable):
             else:
                 self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
             return out^
-        # Conv1d: GPU-native im2col [batch*t_out, cin*kw] @ W^T [cin*kw, cout] + transpose epilogue (#083)
-        # Supports native DT_F16 / DT_BF16 / DT_F32 activations via `matmul_tc_typed_dev` and compact weights!
+        # Conv1d (rank 3) & Conv2d (rank 4): GPU-native im2col + grouped GEMM + transpose epilogue (#083)
+        # Supports arbitrary stride >= 1, dilation >= 1, padding, and group >= 1 (including depthwise)
+        # across DT_F16 / DT_BF16 / DT_F32 activations via `matmul_tc_typed_dev` and compact weights!
         if x_half and w_dt != x_dt:
             return Tensor()
-        if x.rank() != 3 or w.rank() != 3 or node.attr_i("group", 1) != 1:
+        var is_conv1d = (x.rank() == 3 and w.rank() == 3)
+        var is_conv2d = (x.rank() == 4 and w.rank() == 4)
+        if not is_conv1d and not is_conv2d:
             return Tensor()
         if node.attr_s("auto_pad").byte_length() > 0 and node.attr_s("auto_pad") != "NOTSET":
             return Tensor()
-        var strides = node.attr_ints("strides")
-        if len(strides) > 0 and strides[0] != 1:
+        var group = node.attr_i("group", 1)
+        if group < 1:
             return Tensor()
-        var pads = node.attr_ints("pads")
-        var dils = node.attr_ints("dilations")
-        var pad0 = pads[0] if len(pads) > 0 else 0
-        var pad1 = pads[1] if len(pads) > 1 else 0
-        var dil = dils[0] if len(dils) > 0 else 1
         var batch = x.shape[0]
         var cin = x.shape[1]
-        var t_in = x.shape[2]
         var cout = w.shape[0]
-        var kw = w.shape[2]
-        if w.shape[1] != cin or pad0 < 0 or pad1 < 0 or dil < 1 or kw < 1:
+        var cin_g = w.shape[1]
+        if batch <= 0 or cin <= 0 or cout <= 0 or cin_g <= 0:
             return Tensor()
-        if batch <= 0 or cin <= 0 or t_in < 0 or cout <= 0:
+        if cin_g * group != cin or cout % group != 0:
             return Tensor()
-        if kw - 1 > 0 and dil > 0x7FFFFFFF // (kw - 1):
-            return Tensor()
-        if t_in > 0x3FFFFFFF or pad0 > 0x3FFFFFFF or pad1 > 0x3FFFFFFF:
-            return Tensor()
-        var t_out = t_in + pad0 + pad1 - dil * (kw - 1)
-        if t_out <= 0:
-            return Tensor()
-        if cin > 0x7FFFFFFF // kw or batch > 0x7FFFFFFF // t_out:
-            return Tensor()
-        var j = cin * kw
-        var m_total = batch * t_out
-        if numel_of([batch, cout, t_out]) < 0 or numel_of([m_total, j]) < 0 or numel_of([m_total, cout]) < 0:
-            return Tensor()
-        if m_total > MAX_RANGE_ELEMS // max(j, cout) or batch > MAX_RANGE_ELEMS // max(1, cout * t_out):
-            return Tensor()
+        var cout_g = cout // group
+
+        var strides = node.attr_ints("strides")
+        var pads = node.attr_ints("pads")
+        var dils = node.attr_ints("dilations")
+
         var bi = self._in(k, 2)
         var bias = 0
         var bias_key = 0
@@ -2535,12 +2624,214 @@ struct OnnxModel(Movable):
         var w_sc = w.scale
         var w_zp = w.zero_point
         var x_src_host = x.raw_ptr() if x_half else x.fptr()
-
         var bpe = dtype_byte_size(x_dt)
-        var n_x = batch * cin * t_in
-        var n_col = m_total * j
-        var n_tmp = m_total * cout
-        var n_out = batch * cout * t_out
+
+        if is_conv1d:
+            var stride = strides[0] if len(strides) > 0 else 1
+            var pad0 = pads[0] if len(pads) > 0 else 0
+            var pad1 = pads[1] if len(pads) > 1 else 0
+            var dil = dils[0] if len(dils) > 0 else 1
+            var t_in = x.shape[2]
+            var kw = w.shape[2]
+            if stride < 1 or pad0 < 0 or pad1 < 0 or dil < 1 or kw < 1 or t_in < 0:
+                return Tensor()
+            if kw - 1 > 0 and dil > 0x7FFFFFFF // (kw - 1):
+                return Tensor()
+            if t_in > 0x3FFFFFFF or pad0 > 0x3FFFFFFF or pad1 > 0x3FFFFFFF:
+                return Tensor()
+            var eff_kw = dil * (kw - 1) + 1
+            var num_t = t_in + pad0 + pad1 - eff_kw
+            if num_t < 0:
+                return Tensor()
+            var t_out = num_t // stride + 1
+            if cin_g > 0x7FFFFFFF // kw or batch > 0x7FFFFFFF // t_out:
+                return Tensor()
+            var j_g = cin_g * kw
+            var m_total = batch * t_out
+            if numel_of([batch, cout, t_out]) < 0 or numel_of([group, m_total, j_g]) < 0 or numel_of([group, m_total, cout_g]) < 0:
+                return Tensor()
+            if m_total > MAX_RANGE_ELEMS // max(cin * kw, cout) or batch > MAX_RANGE_ELEMS // max(1, cout * t_out):
+                return Tensor()
+
+            var n_x = batch * cin * t_in
+            var n_col = group * m_total * j_g
+            var n_tmp = group * m_total * cout_g
+            var n_out = batch * cout * t_out
+            var sx_slot: Int
+            var sx_temp = False
+            if self.resident:
+                sx_slot = self._dev_slot(xi)
+            else:
+                sx_slot = self.gpu.value().alloc_bytes(max(1, n_x * bpe))
+                if n_x > 0:
+                    self.gpu.value().upload_bytes(sx_slot, x_src_host, n_x * bpe)
+                sx_temp = True
+            var s_col = self.gpu.value().alloc_bytes(n_col * bpe)
+            var s_tmp = self.gpu.value().alloc_bytes(n_tmp * bpe)
+
+            # 1. Pure-Mojo `max.gpu` 1D im2col: `x[batch, cin, t_in] -> col[group, batch * t_out, cin_g * kw]`
+            var im2col_grid = (n_col + _CONV1D_GPU_BLOCK - 1) // _CONV1D_GPU_BLOCK
+            var sx_addr = Int(self.gpu.value().ptr_bytes(sx_slot))
+            var scol_addr = Int(self.gpu.value().ptr_bytes(s_col))
+            if x_dt == DT_F16:
+                self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.float16]](
+                    Pointer[Float16, MutAnyOrigin](unsafe_from_address=sx_addr),
+                    Pointer[Float16, MutAnyOrigin](unsafe_from_address=scol_addr),
+                    Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                    Int32(t_in), Int32(t_out), Int32(kw), Int32(stride), Int32(pad0), Int32(dil),
+                    grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+            elif x_dt == DT_BF16:
+                self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.bfloat16]](
+                    Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sx_addr),
+                    Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=scol_addr),
+                    Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                    Int32(t_in), Int32(t_out), Int32(kw), Int32(stride), Int32(pad0), Int32(dil),
+                    grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+            else:
+                self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.float32]](
+                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=sx_addr),
+                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=scol_addr),
+                    Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                    Int32(t_in), Int32(t_out), Int32(kw), Int32(stride), Int32(pad0), Int32(dil),
+                    grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+
+            # 2. Grouped GPU GEMM + fused bias epilogue
+            self._gpu_conv_gemm_groups(
+                wid, bi, x_dt, x_half, w_dt, w_compact, w_raw, w_fp, w_sc, w_zp,
+                bias, bias_key, s_col, s_tmp, group, m_total, j_g, cout, cout_g,
+            )
+            var _ka_bt_conv = Int(Pointer(to=bias_tmp))
+            _ = _ka_bt_conv
+
+            # 3. GPU transpose epilogue: `tmp[group, batch * t_out, cout_g] -> out[batch, cout, t_out]`
+            var tr_grid = (n_out + _CONV1D_GPU_BLOCK - 1) // _CONV1D_GPU_BLOCK
+            var stmp_addr = Int(self.gpu.value().ptr_bytes(s_tmp))
+            if self.resident:
+                var outd = self._dev_out([batch, cout, t_out], x_dt)
+                var sout_addr = Int(self.gpu.value().ptr_bytes(self._pend_slot()))
+                if x_dt == DT_F16:
+                    self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float16]](
+                        Pointer[Float16, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                        Pointer[Float16, MutAnyOrigin](unsafe_from_address=sout_addr),
+                        Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                        grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                    )
+                elif x_dt == DT_BF16:
+                    self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.bfloat16]](
+                        Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                        Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sout_addr),
+                        Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                        grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                    )
+                else:
+                    self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float32]](
+                        Pointer[Float32, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                        Pointer[Float32, MutAnyOrigin](unsafe_from_address=sout_addr),
+                        Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                        grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                    )
+                self.gpu.value().release_bytes(s_tmp)
+                self.gpu.value().release_bytes(s_col)
+                if sx_temp:
+                    self.gpu.value().release_bytes(sx_slot)
+                self.gpu_conv1d_im2col_dispatches += 1
+                return outd^
+
+            var s_out = self.gpu.value().alloc_bytes(n_out * bpe)
+            var sout_addr = Int(self.gpu.value().ptr_bytes(s_out))
+            if x_dt == DT_F16:
+                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float16]](
+                    Pointer[Float16, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                    Pointer[Float16, MutAnyOrigin](unsafe_from_address=sout_addr),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                    grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+            elif x_dt == DT_BF16:
+                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.bfloat16]](
+                    Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                    Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sout_addr),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                    grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+            else:
+                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float32]](
+                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=stmp_addr),
+                    Pointer[Float32, MutAnyOrigin](unsafe_from_address=sout_addr),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(t_out),
+                    grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
+                )
+            self.gpu_conv1d_im2col_dispatches += 1
+            if x_half:
+                var out = Tensor()
+                out.dtype = x_dt
+                out.shape = [batch, cout, t_out]
+                out.raw = List[UInt8](length=n_out * bpe, fill=0)
+                self.gpu.value().download_bytes(s_out, Int(out.raw.unsafe_ptr()), n_out * bpe)
+                self.gpu.value().release_bytes(s_out)
+                self.gpu.value().release_bytes(s_tmp)
+                self.gpu.value().release_bytes(s_col)
+                if sx_temp:
+                    self.gpu.value().release_bytes(sx_slot)
+                out.f = List[Float32](length=n_out, fill=0.0)
+                var raddr = Int(out.raw.unsafe_ptr())
+                for ii in range(n_out):
+                    out.f[ii] = _read_compact_elem(raddr, x_dt, Float32(1.0), 0, ii)
+                return out^
+            var out = Tensor.zeros([batch, cout, t_out])
+            self.gpu.value().download_bytes(s_out, out.fptr(), n_out * 4)
+            self.gpu.value().release_bytes(s_out)
+            self.gpu.value().release_bytes(s_tmp)
+            self.gpu.value().release_bytes(s_col)
+            if sx_temp:
+                self.gpu.value().release_bytes(sx_slot)
+            return out^
+
+        # Conv2d (rank 4): `[batch, cin, h_in, w_in]` with `(kH, kW)`, `(sH, sW)`, pads, dilations, `group >= 1`
+        var h_in = x.shape[2]
+        var w_in = x.shape[3]
+        var kh = w.shape[2]
+        var kw = w.shape[3]
+        var sh = strides[0] if len(strides) >= 2 else 1
+        var sw = strides[1] if len(strides) >= 2 else 1
+        var pt = pads[0] if len(pads) >= 4 else 0
+        var pl = pads[1] if len(pads) >= 4 else 0
+        var pb = pads[2] if len(pads) >= 4 else 0
+        var pr = pads[3] if len(pads) >= 4 else 0
+        var dh = dils[0] if len(dils) >= 2 else 1
+        var dw = dils[1] if len(dils) >= 2 else 1
+        if sh < 1 or sw < 1 or pt < 0 or pl < 0 or pb < 0 or pr < 0 or dh < 1 or dw < 1 or kh < 1 or kw < 1 or h_in < 0 or w_in < 0:
+            return Tensor()
+        if (kh - 1 > 0 and dh > 0x7FFFFFFF // (kh - 1)) or (kw - 1 > 0 and dw > 0x7FFFFFFF // (kw - 1)):
+            return Tensor()
+        if h_in > 0x3FFFFFFF or w_in > 0x3FFFFFFF or pt > 0x3FFFFFFF or pb > 0x3FFFFFFF or pl > 0x3FFFFFFF or pr > 0x3FFFFFFF:
+            return Tensor()
+        var eff_kh = dh * (kh - 1) + 1
+        var eff_kw = dw * (kw - 1) + 1
+        var num_h = h_in + pt + pb - eff_kh
+        var num_w = w_in + pl + pr - eff_kw
+        if num_h < 0 or num_w < 0:
+            return Tensor()
+        var h_out = num_h // sh + 1
+        var w_out = num_w // sw + 1
+        if kh > 0x7FFFFFFF // kw or cin_g > 0x7FFFFFFF // (kh * kw):
+            return Tensor()
+        if h_out > 0x7FFFFFFF // w_out or batch > 0x7FFFFFFF // (h_out * w_out):
+            return Tensor()
+        var j_g = cin_g * kh * kw
+        var hw_out = h_out * w_out
+        var m_total = batch * hw_out
+        if numel_of([batch, cout, h_out, w_out]) < 0 or numel_of([group, m_total, j_g]) < 0 or numel_of([group, m_total, cout_g]) < 0:
+            return Tensor()
+        if m_total > MAX_RANGE_ELEMS // max(cin * kh * kw, cout) or batch > MAX_RANGE_ELEMS // max(1, cout * hw_out):
+            return Tensor()
+
+        var n_x = batch * cin * h_in * w_in
+        var n_col = group * m_total * j_g
+        var n_tmp = group * m_total * cout_g
+        var n_out = batch * cout * hw_out
         var sx_slot: Int
         var sx_temp = False
         if self.resident:
@@ -2553,146 +2844,108 @@ struct OnnxModel(Movable):
         var s_col = self.gpu.value().alloc_bytes(n_col * bpe)
         var s_tmp = self.gpu.value().alloc_bytes(n_tmp * bpe)
 
-        # 1. Pure-Mojo `max.gpu` 1D im2col: `x[batch, cin, t_in] -> col[batch * t_out, cin * kw]`
+        # 1. Pure-Mojo `max.gpu` 2D im2col: `x[batch, cin, h_in, w_in] -> col[group, batch * h_out * w_out, cin_g * kh * kw]`
         var im2col_grid = (n_col + _CONV1D_GPU_BLOCK - 1) // _CONV1D_GPU_BLOCK
         var sx_addr = Int(self.gpu.value().ptr_bytes(sx_slot))
         var scol_addr = Int(self.gpu.value().ptr_bytes(s_col))
         if x_dt == DT_F16:
-            self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.float16]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_im2col_gpu_kernel[DType.float16]](
                 Pointer[Float16, MutAnyOrigin](unsafe_from_address=sx_addr),
                 Pointer[Float16, MutAnyOrigin](unsafe_from_address=scol_addr),
-                Int32(batch), Int32(cin), Int32(t_in), Int32(t_out), Int32(kw), Int32(pad0), Int32(dil),
+                Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                Int32(h_in), Int32(w_in), Int32(h_out), Int32(w_out),
+                Int32(kh), Int32(kw), Int32(sh), Int32(sw), Int32(pt), Int32(pl), Int32(dh), Int32(dw),
                 grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
         elif x_dt == DT_BF16:
-            self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.bfloat16]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_im2col_gpu_kernel[DType.bfloat16]](
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sx_addr),
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=scol_addr),
-                Int32(batch), Int32(cin), Int32(t_in), Int32(t_out), Int32(kw), Int32(pad0), Int32(dil),
+                Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                Int32(h_in), Int32(w_in), Int32(h_out), Int32(w_out),
+                Int32(kh), Int32(kw), Int32(sh), Int32(sw), Int32(pt), Int32(pl), Int32(dh), Int32(dw),
                 grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
         else:
-            self.gpu.value().ctx.enqueue_function[_conv1d_im2col_gpu_kernel[DType.float32]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_im2col_gpu_kernel[DType.float32]](
                 Pointer[Float32, MutAnyOrigin](unsafe_from_address=sx_addr),
                 Pointer[Float32, MutAnyOrigin](unsafe_from_address=scol_addr),
-                Int32(batch), Int32(cin), Int32(t_in), Int32(t_out), Int32(kw), Int32(pad0), Int32(dil),
+                Int32(batch), Int32(cin), Int32(cin_g), Int32(group),
+                Int32(h_in), Int32(w_in), Int32(h_out), Int32(w_out),
+                Int32(kh), Int32(kw), Int32(sh), Int32(sw), Int32(pt), Int32(pl), Int32(dh), Int32(dw),
                 grid_dim=im2col_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
 
-        # 2. GPU GEMM + fused bias epilogue (`matmul_tc_typed_dev[True]` / compact / FP32)
-        var has_b = bias != 0
-        var use_tc_conv = self.use_tensor_cores or (m_total >= 16 and j >= 16 and cout >= 16)
-        if x_half:
-            var wb_slot = self.gpu.value().weight_typed_slot(wid * 4 + 1, w_dt, w_raw, cout, j)
-            var pb = self.gpu.value().wptr(self.gpu.value().weight(bias_key, bias, 1, cout, False)) if has_b else self.gpu.value().ptr_as_fp_bytes(wb_slot)
-            self.gpu.value().matmul_tc_typed_dev[True](
-                x_dt, s_col, wb_slot, s_tmp, pb, has_b, m_total, j, cout
-            )
-        elif w_compact:
-            var wkey = wid * 4 + 1
-            var widx: Int
-            if w_dt == DT_F16:
-                widx = self.gpu.value().weight_f16(wkey, w_raw, cout, j)
-            elif w_dt == DT_BF16:
-                widx = self.gpu.value().weight_bf16(wkey, w_raw, cout, j)
-            else:
-                widx = self.gpu.value().weight_i8(wkey, w_raw, cout, j, w_sc, w_zp)
-            self.gpu.value().matmul_compact_dev(
-                w_dt,
-                self.gpu.value().ptr_as_fp_bytes(s_col),
-                widx,
-                self.gpu.value().ptr_as_fp_bytes(s_tmp),
-                m_total,
-                j,
-                cout,
-                True,
-                bias,
-                bias_key,
-                use_tc_conv,
-            )
-        elif use_tc_conv:
-            var wb_slot = self.gpu.value().weight_typed_slot(wid * 4 + 3, DT_F32, w_fp, cout, j)
-            var pb = self.gpu.value().wptr(self.gpu.value().weight(bias_key, bias, 1, cout, False)) if has_b else self.gpu.value().ptr_as_fp_bytes(wb_slot)
-            self.gpu.value().matmul_tc_typed_dev[True](
-                DT_F32, s_col, wb_slot, s_tmp, pb, has_b, m_total, j, cout
-            )
-        else:
-            var widx = self.gpu.value().weight(wid * 4 + 1, w_fp, cout, j, True)
-            self.gpu.value().matmul_dev(
-                self.gpu.value().ptr_as_fp_bytes(s_col),
-                widx,
-                self.gpu.value().ptr_as_fp_bytes(s_tmp),
-                bias,
-                bias_key,
-                m_total,
-                j,
-                cout,
-            )
-        var _ka_bt_conv = Int(Pointer(to=bias_tmp))
-        _ = _ka_bt_conv
+        # 2. Grouped GPU GEMM + fused bias epilogue
+        self._gpu_conv_gemm_groups(
+            wid, bi, x_dt, x_half, w_dt, w_compact, w_raw, w_fp, w_sc, w_zp,
+            bias, bias_key, s_col, s_tmp, group, m_total, j_g, cout, cout_g,
+        )
+        var _ka_bt_conv2d = Int(Pointer(to=bias_tmp))
+        _ = _ka_bt_conv2d
 
-        # 3. GPU transpose epilogue: `tmp[batch, t_out, cout] -> out[batch, cout, t_out]`
+        # 3. GPU transpose epilogue: `tmp[group, batch * h_out * w_out, cout_g] -> out[batch, cout, h_out, w_out]`
         var tr_grid = (n_out + _CONV1D_GPU_BLOCK - 1) // _CONV1D_GPU_BLOCK
         var stmp_addr = Int(self.gpu.value().ptr_bytes(s_tmp))
         if self.resident:
-            var outd = self._dev_out([batch, cout, t_out], x_dt)
+            var outd = self._dev_out([batch, cout, h_out, w_out], x_dt)
             var sout_addr = Int(self.gpu.value().ptr_bytes(self._pend_slot()))
             if x_dt == DT_F16:
-                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float16]](
+                self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.float16]](
                     Pointer[Float16, MutAnyOrigin](unsafe_from_address=stmp_addr),
                     Pointer[Float16, MutAnyOrigin](unsafe_from_address=sout_addr),
-                    Int32(batch), Int32(cout), Int32(t_out),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                     grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
                 )
             elif x_dt == DT_BF16:
-                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.bfloat16]](
+                self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.bfloat16]](
                     Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=stmp_addr),
                     Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sout_addr),
-                    Int32(batch), Int32(cout), Int32(t_out),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                     grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
                 )
             else:
-                self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float32]](
+                self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.float32]](
                     Pointer[Float32, MutAnyOrigin](unsafe_from_address=stmp_addr),
                     Pointer[Float32, MutAnyOrigin](unsafe_from_address=sout_addr),
-                    Int32(batch), Int32(cout), Int32(t_out),
+                    Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                     grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
                 )
             self.gpu.value().release_bytes(s_tmp)
             self.gpu.value().release_bytes(s_col)
             if sx_temp:
                 self.gpu.value().release_bytes(sx_slot)
-            self.gpu_conv1d_im2col_dispatches += 1
+            self.gpu_conv2d_im2col_dispatches += 1
             return outd^
 
         var s_out = self.gpu.value().alloc_bytes(n_out * bpe)
         var sout_addr = Int(self.gpu.value().ptr_bytes(s_out))
         if x_dt == DT_F16:
-            self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float16]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.float16]](
                 Pointer[Float16, MutAnyOrigin](unsafe_from_address=stmp_addr),
                 Pointer[Float16, MutAnyOrigin](unsafe_from_address=sout_addr),
-                Int32(batch), Int32(cout), Int32(t_out),
+                Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                 grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
         elif x_dt == DT_BF16:
-            self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.bfloat16]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.bfloat16]](
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=stmp_addr),
                 Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sout_addr),
-                Int32(batch), Int32(cout), Int32(t_out),
+                Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                 grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
         else:
-            self.gpu.value().ctx.enqueue_function[_conv1d_transpose_gpu_kernel[DType.float32]](
+            self.gpu.value().ctx.enqueue_function[_conv2d_transpose_gpu_kernel[DType.float32]](
                 Pointer[Float32, MutAnyOrigin](unsafe_from_address=stmp_addr),
                 Pointer[Float32, MutAnyOrigin](unsafe_from_address=sout_addr),
-                Int32(batch), Int32(cout), Int32(t_out),
+                Int32(batch), Int32(cout), Int32(cout_g), Int32(h_out), Int32(w_out),
                 grid_dim=tr_grid, block_dim=_CONV1D_GPU_BLOCK,
             )
-        self.gpu_conv1d_im2col_dispatches += 1
+        self.gpu_conv2d_im2col_dispatches += 1
         if x_half:
             var out = Tensor()
             out.dtype = x_dt
-            out.shape = [batch, cout, t_out]
+            out.shape = [batch, cout, h_out, w_out]
             out.raw = List[UInt8](length=n_out * bpe, fill=0)
             self.gpu.value().download_bytes(s_out, Int(out.raw.unsafe_ptr()), n_out * bpe)
             self.gpu.value().release_bytes(s_out)
@@ -2705,7 +2958,7 @@ struct OnnxModel(Movable):
             for ii in range(n_out):
                 out.f[ii] = _read_compact_elem(raddr, x_dt, Float32(1.0), 0, ii)
             return out^
-        var out = Tensor.zeros([batch, cout, t_out])
+        var out = Tensor.zeros([batch, cout, h_out, w_out])
         self.gpu.value().download_bytes(s_out, out.fptr(), n_out * 4)
         self.gpu.value().release_bytes(s_out)
         self.gpu.value().release_bytes(s_tmp)
@@ -2713,6 +2966,144 @@ struct OnnxModel(Movable):
         if sx_temp:
             self.gpu.value().release_bytes(sx_slot)
         return out^
+
+    def _gpu_conv_gemm_groups(
+        mut self,
+        wid: Int,
+        bi: Int,
+        x_dt: Int,
+        x_half: Bool,
+        w_dt: Int,
+        w_compact: Bool,
+        w_raw: Int,
+        w_fp: Int,
+        w_sc: Float32,
+        w_zp: Int,
+        bias: Int,
+        bias_key: Int,
+        s_col: Int,
+        s_tmp: Int,
+        group: Int,
+        m_total: Int,
+        j_g: Int,
+        cout: Int,
+        cout_g: Int,
+    ) raises:
+        """Dispatches grouped im2col GEMM `s_col[group, m_total, j_g] @ W[group, cout_g, j_g]^T + bias`
+        into `s_tmp[group, m_total, cout_g]` across `DT_F16`/`DT_BF16`/`DT_F32` and compact weights (`#083`)."""
+        var has_b = bias != 0
+        var use_tc_conv = self.use_tensor_cores or (m_total >= 16 and j_g >= 16 and cout_g >= 16)
+        var bpe = dtype_byte_size(x_dt)
+        var scol_addr = Int(self.gpu.value().ptr_bytes(s_col))
+        var stmp_addr = Int(self.gpu.value().ptr_bytes(s_tmp))
+
+        if x_half or (not w_compact and use_tc_conv):
+            var wkey = wid * 4 + (1 if x_half else 3)
+            var w_src = w_raw if x_half else w_fp
+            var wb_slot = self.gpu.value().weight_typed_slot(wkey, x_dt, w_src, cout, j_g)
+            var pb = self.gpu.value().wptr(self.gpu.value().weight(bias_key, bias, 1, cout, False)) if has_b else self.gpu.value().ptr_as_fp_bytes(wb_slot)
+            if group == 1:
+                self.gpu.value().matmul_tc_typed_dev[True](
+                    x_dt, s_col, wb_slot, s_tmp, pb, has_b, m_total, j_g, cout_g
+                )
+            else:
+                var wb_base = Int(self.gpu.value().ptr_bytes(wb_slot))
+                for g in range(group):
+                    var col_g = self.gpu.value().alloc_external_typed_slot(
+                        scol_addr + g * m_total * j_g * bpe, m_total * j_g, x_dt
+                    )
+                    var wb_g = self.gpu.value().alloc_external_typed_slot(
+                        wb_base + g * cout_g * j_g * bpe, cout_g * j_g, x_dt
+                    )
+                    var tmp_g = self.gpu.value().alloc_external_typed_slot(
+                        stmp_addr + g * m_total * cout_g * bpe, m_total * cout_g, x_dt
+                    )
+                    var pb_g = pb.unsafe_offset(g * cout_g) if has_b else pb
+                    self.gpu.value().matmul_tc_typed_dev[True](
+                        x_dt, col_g, wb_g, tmp_g, pb_g, has_b, m_total, j_g, cout_g
+                    )
+                    self.gpu.value().unbind_external(tmp_g)
+                    self.gpu.value().unbind_external(wb_g)
+                    self.gpu.value().unbind_external(col_g)
+        elif w_compact:
+            var w_bpe = dtype_byte_size(w_dt)
+            if group == 1:
+                var wkey = wid * 4 + 1
+                var widx: Int
+                if w_dt == DT_F16:
+                    widx = self.gpu.value().weight_f16(wkey, w_raw, cout, j_g)
+                elif w_dt == DT_BF16:
+                    widx = self.gpu.value().weight_bf16(wkey, w_raw, cout, j_g)
+                else:
+                    widx = self.gpu.value().weight_i8(wkey, w_raw, cout, j_g, w_sc, w_zp)
+                self.gpu.value().matmul_compact_dev(
+                    w_dt,
+                    self.gpu.value().ptr_as_fp_bytes(s_col),
+                    widx,
+                    self.gpu.value().ptr_as_fp_bytes(s_tmp),
+                    m_total,
+                    j_g,
+                    cout_g,
+                    True,
+                    bias,
+                    bias_key,
+                    use_tc_conv,
+                )
+            else:
+                for g in range(group):
+                    var wkey_g = (5 << 40) + wid * 65536 + g
+                    var wsrc_g = w_raw + g * cout_g * j_g * w_bpe
+                    var widx_g: Int
+                    if w_dt == DT_F16:
+                        widx_g = self.gpu.value().weight_f16(wkey_g, wsrc_g, cout_g, j_g)
+                    elif w_dt == DT_BF16:
+                        widx_g = self.gpu.value().weight_bf16(wkey_g, wsrc_g, cout_g, j_g)
+                    else:
+                        widx_g = self.gpu.value().weight_i8(wkey_g, wsrc_g, cout_g, j_g, w_sc, w_zp)
+                    var b_g = (bias + g * cout_g * 4) if has_b else 0
+                    var bkey_g = ((6 << 40) + bi * 65536 + g) if has_b else 0
+                    self.gpu.value().matmul_compact_dev(
+                        w_dt,
+                        FP(unsafe_from_address=scol_addr + g * m_total * j_g * 4),
+                        widx_g,
+                        FP(unsafe_from_address=stmp_addr + g * m_total * cout_g * 4),
+                        m_total,
+                        j_g,
+                        cout_g,
+                        True,
+                        b_g,
+                        bkey_g,
+                        use_tc_conv,
+                    )
+        else:
+            if group == 1:
+                var widx = self.gpu.value().weight(wid * 4 + 1, w_fp, cout, j_g, True)
+                self.gpu.value().matmul_dev(
+                    self.gpu.value().ptr_as_fp_bytes(s_col),
+                    widx,
+                    self.gpu.value().ptr_as_fp_bytes(s_tmp),
+                    bias,
+                    bias_key,
+                    m_total,
+                    j_g,
+                    cout_g,
+                )
+            else:
+                for g in range(group):
+                    var wkey_g = (4 << 40) + wid * 65536 + g
+                    var widx_g = self.gpu.value().weight(wkey_g, w_fp + g * cout_g * j_g * 4, cout_g, j_g, True)
+                    var b_g = (bias + g * cout_g * 4) if has_b else 0
+                    var bkey_g = ((6 << 40) + bi * 65536 + g) if has_b else 0
+                    self.gpu.value().matmul_dev(
+                        FP(unsafe_from_address=scol_addr + g * m_total * j_g * 4),
+                        widx_g,
+                        FP(unsafe_from_address=stmp_addr + g * m_total * cout_g * 4),
+                        b_g,
+                        bkey_g,
+                        m_total,
+                        j_g,
+                        cout_g,
+                    )
 
     def enable_tensor_cores(mut self, enable: Bool = True):
         """Force mixed-precision Tensor-Core `mma` routing for all GPU MatMul/Gemm/Conv1d nodes (F32/F16/BF16/I8)."""
@@ -2992,7 +3383,7 @@ struct OnnxModel(Movable):
         if self.gpu and op0 == OP_MATMUL and has_fuse and self.fuse[k] == 3:
             out.append(self._gpu_gather_matmul(k))
             return out^
-        if self.gpu and (op0 == OP_MATMUL or op0 == OP_GEMM or op0 == OP_CONV):
+        if self.gpu and (op0 == OP_MATMUL or op0 == OP_GEMM or op0 == OP_CONV or op0 == OP_CONV2D):
             var g = self._gpu_product(k)
             if len(g.shape) > 0:
                 out.append(g^)

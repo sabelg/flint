@@ -76,7 +76,7 @@ from flint.platform.dsp import (
 )
 from flint.cycles.pattern import Event, Frac
 from flint.cycles.synth import CyclesEngine, SampleBank, Voice, VK_NONE
-from flint.cycles.script import Program, run_program
+from flint.cycles.script import Program, SynthDef, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import (
     AcousticEarlyReflection,
@@ -248,6 +248,7 @@ comptime ACMD_SET_VOICE_TAP: UInt32 = 44
 comptime ACMD_SYNC_CYCLES_PHASE: UInt32 = 45
 comptime ACMD_SET_CYCLES_TRACK_MASK: UInt32 = 46
 comptime ACMD_SET_CYCLES_STEP_MUTE: UInt32 = 47
+comptime CMD_SWAP_STEM_BANK: UInt32 = 48
 comptime MAX_SNAP_FX_TARGETS: Int = 16
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
@@ -2174,6 +2175,7 @@ struct CyclesStemNode(Movable):
     var track_mute_mask: UInt64
     var step_grid_steps: Int
     var track_step_mute_mask: List[UInt64]
+    var rt_bank_swaps: Int
 
     def __init__(out self, sample_rate: Int = 48000, bus_id: Int = BUS_MUSIC):
         self.active = False
@@ -2198,6 +2200,7 @@ struct CyclesStemNode(Movable):
         self.track_mute_mask = ~UInt64(0)
         self.step_grid_steps = 8
         self.track_step_mute_mask = List[UInt64](length=32, fill=UInt64(0))
+        self.rt_bank_swaps = 0
 
     @always_inline
     def active_engine_ptr(mut self) -> Pointer[CyclesEngine, MutAnyOrigin]:
@@ -2364,45 +2367,87 @@ struct CyclesStemNode(Movable):
             if isfinite(cps) and cps > Float32(0.01):
                 stg_eng.set_cps(Float64(cps))
 
+    def swap_staging_bank(mut self, mut prepared_bank: SampleBank) -> Bool:
+        """RT-safe O(1) move-swap of a main-thread-prepared `SampleBank` strictly into the
+        INACTIVE staging engine (`_staging_engine_ptr()` when active, `_active_engine_ptr()` when
+        inactive). Performs ZERO heap allocations and ZERO frees on the RT thread; the previous
+        bank is returned in `prepared_bank` for main-thread retirement via `_retire_ptr` (`#055`/`#061`)."""
+        if len(prepared_bank.clips) == 0 and len(prepared_bank.folders) == 0:
+            return False
+        if not self.active:
+            ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+            act_eng.swap_bank(prepared_bank)
+            self._active_clip_table_ptr()[unsafe_offset=0].populate_from_bank(act_eng.bank)
+        else:
+            ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
+            stg_eng.swap_bank(prepared_bank)
+            self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
+        self._refresh_clip_table_ptrs()
+        self.rt_bank_swaps += 1
+        return True
+
+    def queue_quantized_transition_swap(
+        mut self,
+        mut prog: Program,
+        mut prepared_bank: SampleBank,
+        has_bank: Bool,
+        mut prepared_synthdefs: List[SynthDef],
+        has_synthdefs: Bool,
+        crossfade_cycles: Float32 = 1.0,
+    ) -> Bool:
+        """Zero-RT-alloc transition installer: O(1) move-swaps main-thread-prepared `Program`,
+        `SampleBank`, and `SynthDef` table strictly into the INACTIVE staging engine slot so the
+        previous `Program`/`SampleBank`/`SynthDef`s are returned in-place for main-thread
+        reclamation via `_retire_ptr` (`#055`/`#061`)."""
+        if len(prog.errors) > 0:
+            return False
+        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
+        if not self.active:
+            if has_bank:
+                _ = self.swap_staging_bank(prepared_bank)
+            if has_synthdefs:
+                act_eng.swap_synthdefs(prepared_synthdefs)
+            if prog.cps_set:
+                act_eng.set_cps(prog.cps)
+            swap(act_eng.program, prog)
+            self.active = True
+            self.has_pending_transition = False
+            self.crossfading = False
+            return True
+        if has_bank:
+            _ = self.swap_staging_bank(prepared_bank)
+        if has_synthdefs:
+            stg_eng.swap_synthdefs(prepared_synthdefs)
+        if prog.cps_set:
+            stg_eng.set_cps(prog.cps)
+        swap(stg_eng.program, prog)
+        stg_eng.voices.clear()
+        var now_f = act_eng.now().to_float()
+        self.transition_start_cycle = Int(floor(now_f)) + 1
+        var sec_per_cycle = Float32(1.0 / max(0.05, act_eng.cps))
+        self.crossfade_frames_total = max(
+            64,
+            Int(max(Float32(0.125), crossfade_cycles) * sec_per_cycle * Float32(act_eng.sample_rate)),
+        )
+        self.crossfade_frames_done = 0
+        self.has_pending_transition = True
+        self.crossfading = False
+        return True
+
     def merge_preloaded_bank(mut self, preloaded: SampleBank):
-        """Merges off-thread preloaded query-horizon `Clip`s strictly into the INACTIVE staging
+        """Non-RT helper: merges off-thread preloaded `Clip`s strictly into the INACTIVE staging
         engine's `SampleBank` and fixed-capacity clip-handle table (NEVER overwriting the live RT
-        engine when `active_idx == 1` or `active_idx == 0`, `#061`)."""
+        engine). On the audio RT thread, `AudioServer` prepares & merges banks on the main thread
+        and calls zero-alloc `swap_staging_bank` instead (`#055`/`#061`)."""
         if len(preloaded.clips) == 0:
             return
         if not self.active and len(self.engine_a.bank.clips) == 0 and len(self.engine_b.bank.clips) == 0:
-            self.engine_a.bank.root = preloaded.root
-            self.engine_a.bank.folders.clear()
-            for i in range(len(preloaded.folders)):
-                self.engine_a.bank.folders.append(preloaded.folders[i].copy())
-            self.engine_a.bank.clips.clear()
-            for i in range(len(preloaded.clips)):
-                self.engine_a.bank.clips.append(preloaded.clips[i].copy())
+            self.engine_a.bank.merge_from(preloaded)
             self._sync_bank_and_defs_a_to_b()
             return
-        # Always append ONLY into the inactive staging engine so the live RT engine is never mutated.
         ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
-        if len(stg_eng.bank.clips) == 0:
-            stg_eng.bank.root = preloaded.root
-        if len(preloaded.folders) == 0:
-            for ci in range(len(preloaded.clips)):
-                stg_eng.bank.clips.append(preloaded.clips[ci].copy())
-        for fi in range(len(preloaded.folders)):
-            ref src_f = preloaded.folders[fi]
-            var dst_fi = -1
-            for existing in range(len(stg_eng.bank.folders)):
-                if stg_eng.bank.folders[existing].name == src_f.name:
-                    dst_fi = existing
-                    break
-            if dst_fi < 0:
-                var remapped = src_f.copy()
-                for ci in range(len(remapped.clip_ids)):
-                    var old_cid = remapped.clip_ids[ci]
-                    if old_cid >= 0 and old_cid < len(preloaded.clips):
-                        var new_cid = len(stg_eng.bank.clips)
-                        stg_eng.bank.clips.append(preloaded.clips[old_cid].copy())
-                        remapped.clip_ids[ci] = new_cid
-                stg_eng.bank.folders.append(remapped^)
+        stg_eng.bank.merge_from(preloaded)
         self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
         self._refresh_clip_table_ptrs()
 
@@ -2630,21 +2675,31 @@ comptime _RETIRE_BOX_MIX_SNAPSHOT: UInt32 = 10
 comptime _RETIRE_BOX_FX_SLOT: UInt32 = 11
 comptime _RETIRE_BOX_FOLEY_ASSET: UInt32 = 12
 comptime _RETIRE_BOX_FOA_NUPOLA_IR: UInt32 = 13
+comptime _RETIRE_BOX_STEM_BANK: UInt32 = 14
 
 
 struct _StemTransitionPayload(Movable):
     var program: Program
     var preloaded_bank: SampleBank
+    var has_bank: Bool
+    var synthdefs: List[SynthDef]
+    var has_synthdefs: Bool
     var crossfade_cycles: Float32
 
     def __init__(
         out self,
         var program: Program,
         var preloaded_bank: SampleBank,
+        has_bank: Bool,
+        var synthdefs: List[SynthDef],
+        has_synthdefs: Bool,
         crossfade_cycles: Float32,
     ):
         self.program = program^
         self.preloaded_bank = preloaded_bank^
+        self.has_bank = has_bank
+        self.synthdefs = synthdefs^
+        self.has_synthdefs = has_synthdefs
         self.crossfade_cycles = crossfade_cycles
 
     def take_program(deinit self) -> Program:
@@ -3621,6 +3676,12 @@ struct AudioRtEngine(Movable):
                     unsafe_from_address=ptr_addr
                 )
             )
+        elif rcmd.kind == _RETIRE_BOX_STEM_BANK:
+            _heap_box_free[SampleBank](
+                Pointer[SampleBank, MutAnyOrigin](
+                    unsafe_from_address=ptr_addr
+                )
+            )
 
     def _flush_retire_overflow(mut self):
         """Drains staged RT retirements into `retire_ring` without allocating."""
@@ -3829,14 +3890,34 @@ struct AudioRtEngine(Movable):
                         )
                         var tr = _heap_box_take_nofree[_StemTransitionPayload](p)
                         var xfade = tr.crossfade_cycles
-                        self.cycles_stem[sid].merge_preloaded_bank(tr.preloaded_bank)
-                        _ = self.cycles_stem[sid].queue_quantized_transition_program_swap(
-                            tr.program, xfade
+                        # Zero-alloc RT-thread swap: O(1) move-swap of main-thread-prepared
+                        # Program, SampleBank, and SynthDefs; old objects retired to main thread (#055/#061)
+                        _ = self.cycles_stem[sid].queue_quantized_transition_swap(
+                            tr.program,
+                            tr.preloaded_bank,
+                            tr.has_bank,
+                            tr.synthdefs,
+                            tr.has_synthdefs,
+                            xfade,
                         )
                         _heap_box_put[_StemTransitionPayload](p, tr^)
                         self._retire_ptr(_RETIRE_BOX_TRANSITION, ptr_addr)
                     else:
                         self._retire_ptr(_RETIRE_BOX_TRANSITION, ptr_addr)
+            elif k == CMD_SWAP_STEM_BANK:
+                var ptr_addr = _unpack_ptr_from_cmd(cmd)
+                if ptr_addr != 0:
+                    var sid = Int(cmd.slot)
+                    if sid >= 0 and sid < len(self.cycles_stem):
+                        var p = Pointer[SampleBank, MutAnyOrigin](
+                            unsafe_from_address=ptr_addr
+                        )
+                        var staged_bank = _heap_box_take_nofree[SampleBank](p)
+                        _ = self.cycles_stem[sid].swap_staging_bank(staged_bank)
+                        _heap_box_put[SampleBank](p, staged_bank^)
+                        self._retire_ptr(_RETIRE_BOX_STEM_BANK, ptr_addr)
+                    else:
+                        self._retire_ptr(_RETIRE_BOX_STEM_BANK, ptr_addr)
             elif k == ACMD_PLAY:
                 var s = Int(cmd.slot)
                 if (
@@ -4502,6 +4583,12 @@ struct AudioRtEngine(Movable):
             elif cmd.kind == CMD_TRANSITION_STEM:
                 _heap_box_free[_StemTransitionPayload](
                     Pointer[_StemTransitionPayload, MutAnyOrigin](
+                        unsafe_from_address=ptr_addr
+                    )
+                )
+            elif cmd.kind == CMD_SWAP_STEM_BANK:
+                _heap_box_free[SampleBank](
+                    Pointer[SampleBank, MutAnyOrigin](
                         unsafe_from_address=ptr_addr
                     )
                 )
@@ -6831,6 +6918,8 @@ struct AudioServer(Resource, Movable):
     var caller_next_asset_id: Int
     var caller_next_bus_id: Int
     var caller_next_stem_id: Int
+    var caller_stem_banks: List[SampleBank]
+    var caller_stem_synthdefs: List[List[SynthDef]]
     # Registered clips remain resident for the lifetime of this server.
     var clip_memory: MemCharge
     var path_cache: Dict[String, Int]
@@ -6875,6 +6964,8 @@ struct AudioServer(Resource, Movable):
         self.caller_next_asset_id = 0
         self.caller_next_bus_id = DEFAULT_BUS_COUNT
         self.caller_next_stem_id = 0
+        self.caller_stem_banks = List[SampleBank]()
+        self.caller_stem_synthdefs = List[List[SynthDef]]()
         self.clip_memory = MemCharge(MEM_AUDIO, 0, 0)
         self.path_cache = Dict[String, Int]()
         self.stream_pool_addr = Int(_heap_box_alloc[AudioStreamPool](AudioStreamPool()))
@@ -6910,6 +7001,8 @@ struct AudioServer(Resource, Movable):
         self.caller_next_asset_id = existing.caller_next_asset_id
         self.caller_next_bus_id = existing.caller_next_bus_id
         self.caller_next_stem_id = existing.caller_next_stem_id
+        self.caller_stem_banks = existing.caller_stem_banks^
+        self.caller_stem_synthdefs = existing.caller_stem_synthdefs^
         self.clip_memory = existing.clip_memory^
         self.path_cache = existing.path_cache^
         self.stream_pool_addr = existing.stream_pool_addr
@@ -7835,6 +7928,15 @@ struct AudioServer(Resource, Movable):
         self.caller_next_stem_id += 1
         var node = CyclesStemNode(self.sample_rate, bus_id)
         _ = node.load_pattern(code)
+        while len(self.caller_stem_banks) <= sid:
+            self.caller_stem_banks.append(SampleBank(node.engine_a.bank.root))
+        self.caller_stem_banks[sid] = node.engine_a.bank.clone()
+        while len(self.caller_stem_synthdefs) <= sid:
+            self.caller_stem_synthdefs.append(List[SynthDef]())
+        var defs_copy = List[SynthDef](capacity=len(node.engine_a.synthdefs))
+        for di in range(len(node.engine_a.synthdefs)):
+            defs_copy.append(node.engine_a.synthdefs[di].copy())
+        self.caller_stem_synthdefs[sid] = defs_copy^
         var boxed = _heap_box_alloc[CyclesStemNode](node^)
         var cmd = AudioCmd()
         cmd.kind = CMD_ADD_STEM
@@ -7854,28 +7956,123 @@ struct AudioServer(Resource, Movable):
         _pack_ptr_into_cmd(cmd, ring.base)
         self._enqueue_guaranteed(cmd)
 
-    def transition_cycles_stem(
+    def _prepare_stem_bank_main_thread(
+        mut self, stem_idx: Int, extra: SampleBank, mut out_bank: SampleBank
+    ) -> Bool:
+        """Merges `extra` into the main-thread accumulated `SampleBank` for `stem_idx` and clones
+        a complete staging snapshot into `out_bank` for zero-alloc O(1) RT swap (`#055`/`#061`)."""
+        if stem_idx < 0:
+            var has = len(extra.clips) > 0 or len(extra.folders) > 0
+            if has:
+                out_bank = extra.clone()
+            return has
+        while len(self.caller_stem_banks) <= stem_idx:
+            self.caller_stem_banks.append(SampleBank(extra.root))
+        self.caller_stem_banks[stem_idx].merge_from(extra)
+        var has_any = (
+            len(self.caller_stem_banks[stem_idx].clips) > 0
+            or len(self.caller_stem_banks[stem_idx].folders) > 0
+        )
+        if not has_any:
+            return False
+        out_bank = self.caller_stem_banks[stem_idx].clone()
+        return True
+
+    def _prepare_stem_synthdefs_main_thread(
+        mut self, stem_idx: Int, prog_defs: List[SynthDef], mut out_defs: List[SynthDef]
+    ) -> Bool:
+        """Merges `prog_defs` into the main-thread `SynthDef` table for `stem_idx` and clones a
+        complete snapshot into `out_defs` for zero-alloc O(1) RT swap (`#055`/`#061`)."""
+        if len(prog_defs) == 0:
+            return False
+        if stem_idx < 0:
+            out_defs = List[SynthDef](capacity=len(prog_defs))
+            for i in range(len(prog_defs)):
+                if prog_defs[i].validate():
+                    out_defs.append(prog_defs[i].copy())
+            return len(out_defs) > 0
+        while len(self.caller_stem_synthdefs) <= stem_idx:
+            self.caller_stem_synthdefs.append(List[SynthDef]())
+        ref dst_defs = self.caller_stem_synthdefs[stem_idx]
+        for i in range(len(prog_defs)):
+            if not prog_defs[i].validate():
+                continue
+            var replaced = False
+            for j in range(len(dst_defs)):
+                if dst_defs[j].name == prog_defs[i].name:
+                    dst_defs[j] = prog_defs[i].copy()
+                    replaced = True
+                    break
+            if not replaced:
+                dst_defs.append(prog_defs[i].copy())
+        out_defs = List[SynthDef](capacity=len(dst_defs))
+        for j in range(len(dst_defs)):
+            out_defs.append(dst_defs[j].copy())
+        return True
+
+    def swap_cycles_stem_bank(
+        mut self,
+        stem_idx: Int,
+        bank: SampleBank,
+    ) -> Bool:
+        """Prepares & merges `bank` on the main thread and queues a zero-alloc O(1) RT bank swap
+        on `CyclesStemNode` `stem_idx`; the previous RT staging bank is retired to the main thread
+        via `_retire_ptr` (`#055`/`#061`)."""
+        if stem_idx < 0 or (len(bank.clips) == 0 and len(bank.folders) == 0):
+            return False
+        var staged_bank = SampleBank(bank.root)
+        if not self._prepare_stem_bank_main_thread(stem_idx, bank, staged_bank):
+            return False
+        var boxed = _heap_box_alloc[SampleBank](staged_bank^)
+        var cmd = AudioCmd()
+        cmd.kind = CMD_SWAP_STEM_BANK
+        cmd.slot = Int32(stem_idx)
+        _pack_ptr_into_cmd(cmd, Int(boxed))
+        self._enqueue_guaranteed(cmd)
+        return True
+
+    def transition_cycles_stem_with_bank(
         mut self,
         stem_idx: Int,
         code: String,
+        extra_bank: SampleBank,
         crossfade_cycles: Float32 = 1.0,
-    ):
+    ) -> Bool:
+        """Main-thread transition preparation: parses `code`, preloads query-horizon clips, merges
+        `extra_bank` and `prog.synthdefs` strictly on the main thread, and dispatches a zero-RT-alloc
+        O(1) swap payload (`CMD_TRANSITION_STEM`, `#055`/`#061`)."""
         var prog = run_program(code)
         if len(prog.errors) > 0:
-            return
-        # Preload query-horizon disk `Clip`s off-thread so the RT crossfade never performs disk I/O
+            return False
         var preloaded = SampleBank()
         for ti in range(len(prog.tracks)):
             var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(4))
             preloaded.preload_events(evs)
+        preloaded.merge_from(extra_bank)
+        var staged_bank = SampleBank(preloaded.root)
+        var has_bank = self._prepare_stem_bank_main_thread(stem_idx, preloaded, staged_bank)
+        var staged_defs = List[SynthDef]()
+        var has_defs = self._prepare_stem_synthdefs_main_thread(stem_idx, prog.synthdefs, staged_defs)
         var boxed = _heap_box_alloc[_StemTransitionPayload](
-            _StemTransitionPayload(prog^, preloaded^, crossfade_cycles)
+            _StemTransitionPayload(
+                prog^, staged_bank^, has_bank, staged_defs^, has_defs, crossfade_cycles
+            )
         )
         var cmd = AudioCmd()
         cmd.kind = CMD_TRANSITION_STEM
         cmd.slot = Int32(stem_idx)
         _pack_ptr_into_cmd(cmd, Int(boxed))
         self._enqueue_guaranteed(cmd)
+        return True
+
+    def transition_cycles_stem(
+        mut self,
+        stem_idx: Int,
+        code: String,
+        crossfade_cycles: Float32 = 1.0,
+    ):
+        var empty_bank = SampleBank("")
+        _ = self.transition_cycles_stem_with_bank(stem_idx, code, empty_bank, crossfade_cycles)
 
     # ---- Command Submission API (Main-Thread-Only Handle Allocator + Lock-Free MPSC) ----
 

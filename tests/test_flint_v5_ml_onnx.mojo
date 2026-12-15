@@ -4546,6 +4546,457 @@ def test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb() raises:
     print("  v20-E #083/#085: GPU Conv1d im2col+TC (F32/F16/BF16), Hi3D linear_typed_dev, live Vulkan<->MAX typed staging & sRGB albedo bake: ok")
 
 
+def test_v21_e_gpu_conv2d_bt_v5_zero_copy_nav() raises:
+    """Stream v21-E end-to-end live GPU + unit verification:
+      1. `#083` Live GB10 GPU strided/grouped/depthwise Conv1d + standard/strided/dilated/grouped/depthwise Conv2d
+         (`DT_F32`/`DT_F16`/`DT_BF16`) via `matmul_tc_typed_dev` vs CPU reference (`< 1e-3`).
+      2. `#086` Lossless `BehaviorTreeComponent` v5 binary & JSON roundtrip preserving `EqsTest.use_threat_ref`,
+         `EnvQuery.los_filter`, `EnvQuery.custom_scores`, plus backwards-compatible v4 decoding.
+      3. `#087` Zero-copy `NavPlugin` follower scalar/velocity/event delta sync & multi-radius `nav_set`
+         without deep `state.navmesh.copy()`.
+    """
+    from flint.ml.ops_conv2d import conv2d_nchw
+    from flint.ml.ops_ext import conv1d_par
+    from flint.ai.behavior_tree import BehaviorTree, BehaviorTreeComponent, BtTaskLibrary
+    from flint.ai.eqs import EQS_GEN_RING, EQS_TEST_DISTANCE, EQS_TEST_LOS, EnvQuery, EqsTest
+    from flint.assets.json import parse_json
+    from flint.core.serial import BlobReader, BlobWriter
+    from flint.physics.filter import CAT_ALL, CollisionFilter
+    from flint.physics.world import PhysicsWorld
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.scene.transform_hierarchy import LocalTransform
+    from flint.nav.navmesh import NavMesh, NavMeshConfig
+    from flint.nav.pathfollow import NAV_EVT_ARRIVED, NavFollowEvent, NavMeshSet
+    from flint.nav.plugin import (
+        NavObstacleComponent,
+        NavPathFollowerComponent,
+        NavPlugin,
+        NavPluginStateResource,
+    )
+    from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCacheSet
+
+    var pid = Int(external_call["getpid", Int32]())
+    var jp = JobPool()
+
+    # ------------------------------------------------------------------
+    # 1. #083: Live GB10 GPU Strided/Grouped Conv1d & Standard/Strided/Depthwise Conv2d
+    # ------------------------------------------------------------------
+    def _max_abs_err(a: Tensor, b: Tensor) -> Float32:
+        var err = Float32(0.0)
+        for i in range(a.numel()):
+            var d = abs(a.fget(i) - b.fget(i))
+            if d > err:
+                err = d
+        return err
+
+    def _build_conv_graph(
+        t_w: List[UInt8],
+        t_b: List[UInt8],
+        pads: List[Int],
+        strides: List[Int],
+        dils: List[Int],
+        group: Int,
+    ) -> List[UInt8]:
+        var attrs = List[List[UInt8]]()
+        attrs.append(_pb_attr_ints("pads", pads))
+        attrs.append(_pb_attr_ints("strides", strides))
+        attrs.append(_pb_attr_ints("dilations", dils))
+        attrs.append(_pb_attr_int("group", group))
+        var nd = _make_node_pb("Conv", ["X", "W", "B"], ["Y"], attrs)
+        var vi_in = List[UInt8](); _pb_str(vi_in, 1, "X")
+        var vi_out = List[UInt8](); _pb_str(vi_out, 1, "Y")
+        var g = List[UInt8]()
+        _pb_bytes(g, 1, nd)
+        _pb_bytes(g, 5, t_w)
+        _pb_bytes(g, 5, t_b)
+        _pb_bytes(g, 11, vi_in)
+        _pb_bytes(g, 12, vi_out)
+        return g^
+
+    # 1a. Strided + Dilated Conv1d (stride=2, dil=2, pads=[1,1], group=1) across F32/F16/BF16
+    var b1 = 2; var cin1 = 4; var t1 = 15; var cout1 = 6; var kw1 = 3
+    var x1_vals = List[Float32](length=b1 * cin1 * t1, fill=Float32(0.0))
+    for i in range(len(x1_vals)):
+        x1_vals[i] = Float32(((i * 7) % 11) - 5) * Float32(0.125)
+    var w1_vals = List[Float32](length=cout1 * cin1 * kw1, fill=Float32(0.0))
+    for i in range(len(w1_vals)):
+        w1_vals[i] = Float32(((i * 5) % 9) - 4) * Float32(0.125)
+    var b1_vals = List[Float32](length=cout1, fill=Float32(0.0))
+    for i in range(cout1):
+        b1_vals[i] = Float32(i - 2) * Float32(0.25)
+
+    var x1_f32 = Tensor.floats([b1, cin1, t1], x1_vals.copy())
+    var w1_f32 = Tensor.floats([cout1, cin1, kw1], w1_vals.copy())
+    var b1_f32 = Tensor.floats([cout1], b1_vals.copy())
+    var ref1_f32 = conv1d_par(jp, x1_f32, w1_f32, b1_f32, True, 1, 1, 2, 2, 1)
+    var x1_f16 = Tensor.from_f32_as_f16([b1, cin1, t1], x1_vals.copy())
+    var w1_f16 = Tensor.from_f32_as_f16([cout1, cin1, kw1], w1_vals.copy())
+    var b1_f16 = Tensor.from_f32_as_f16([cout1], b1_vals.copy())
+    var x1_bf16 = Tensor.from_f32_as_bf16([b1, cin1, t1], x1_vals.copy())
+    var w1_bf16 = Tensor.from_f32_as_bf16([cout1, cin1, kw1], w1_vals.copy())
+    var b1_bf16 = Tensor.from_f32_as_bf16([cout1], b1_vals.copy())
+
+    var m_s1_32 = _load_temp_onnx(
+        "/tmp/flint_v21e_s1_32_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_f32_init("W", [cout1, cin1, kw1], w1_vals), _pb_f32_init("B", [cout1], b1_vals), [1, 1], [2], [2], 1),
+    )
+    var m_s1_16 = _load_temp_onnx(
+        "/tmp/flint_v21e_s1_16_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout1, cin1, kw1], DT_F16, w1_f16.raw), _pb_typed_init("B", [cout1], DT_F16, b1_f16.raw), [1, 1], [2], [2], 1),
+    )
+    var m_s1_bf = _load_temp_onnx(
+        "/tmp/flint_v21e_s1_bf_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout1, cin1, kw1], DT_BF16, w1_bf16.raw), _pb_typed_init("B", [cout1], DT_BF16, b1_bf16.raw), [1, 1], [2], [2], 1),
+    )
+
+    if m_s1_32.use_gpu() and m_s1_16.use_gpu() and m_s1_bf.use_gpu():
+        m_s1_32.enable_tensor_cores(True)
+        m_s1_32.set_input("X", x1_f32.copy()); m_s1_32.run()
+        var y_s1_32 = m_s1_32.output("Y")
+        assert_equal(m_s1_32.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(y_s1_32, ref1_f32) < Float32(1.0e-3), "#083 strided Conv1d F32 parity failed")
+
+        m_s1_16.set_input("X", x1_f16.copy()); m_s1_16.run()
+        var y_s1_16 = m_s1_16.output("Y")
+        assert_equal(y_s1_16.dtype, DT_F16)
+        assert_equal(m_s1_16.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(y_s1_16, ref1_f32) < Float32(1.0e-3), "#083 strided Conv1d F16 parity failed")
+
+        m_s1_bf.set_input("X", x1_bf16.copy()); m_s1_bf.run()
+        var y_s1_bf = m_s1_bf.output("Y")
+        assert_equal(y_s1_bf.dtype, DT_BF16)
+        assert_equal(m_s1_bf.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(y_s1_bf, ref1_f32) < Float32(1.0e-3), "#083 strided Conv1d BF16 parity failed")
+
+    # 1b. Grouped (group=2) Conv1d with stride=2 across F32/F16/BF16
+    var gw_vals = List[Float32](length=cout1 * (cin1 // 2) * kw1, fill=Float32(0.0))
+    for i in range(len(gw_vals)):
+        gw_vals[i] = Float32(((i * 3) % 9) - 4) * Float32(0.125)
+    var gw_f32 = Tensor.floats([cout1, cin1 // 2, kw1], gw_vals.copy())
+    var gw_f16 = Tensor.from_f32_as_f16([cout1, cin1 // 2, kw1], gw_vals.copy())
+    var gw_bf16 = Tensor.from_f32_as_bf16([cout1, cin1 // 2, kw1], gw_vals.copy())
+    var ref_g1_f32 = conv1d_par(jp, x1_f32, gw_f32, b1_f32, True, 1, 1, 1, 2, 2)
+
+    var m_g1_32 = _load_temp_onnx(
+        "/tmp/flint_v21e_g1_32_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_f32_init("W", [cout1, cin1 // 2, kw1], gw_vals), _pb_f32_init("B", [cout1], b1_vals), [1, 1], [2], [1], 2),
+    )
+    var m_g1_16 = _load_temp_onnx(
+        "/tmp/flint_v21e_g1_16_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout1, cin1 // 2, kw1], DT_F16, gw_f16.raw), _pb_typed_init("B", [cout1], DT_F16, b1_f16.raw), [1, 1], [2], [1], 2),
+    )
+    var m_g1_bf = _load_temp_onnx(
+        "/tmp/flint_v21e_g1_bf_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout1, cin1 // 2, kw1], DT_BF16, gw_bf16.raw), _pb_typed_init("B", [cout1], DT_BF16, b1_bf16.raw), [1, 1], [2], [1], 2),
+    )
+    if m_g1_32.use_gpu() and m_g1_16.use_gpu() and m_g1_bf.use_gpu():
+        m_g1_32.enable_tensor_cores(True)
+        m_g1_32.set_input("X", x1_f32.copy()); m_g1_32.run()
+        assert_equal(m_g1_32.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_g1_32.output("Y"), ref_g1_f32) < Float32(1.0e-3), "#083 grouped Conv1d F32 parity failed")
+        m_g1_16.set_input("X", x1_f16.copy()); m_g1_16.run()
+        assert_equal(m_g1_16.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_g1_16.output("Y"), ref_g1_f32) < Float32(1.0e-3), "#083 grouped Conv1d F16 parity failed")
+        m_g1_bf.set_input("X", x1_bf16.copy()); m_g1_bf.run()
+        assert_equal(m_g1_bf.gpu_conv1d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_g1_bf.output("Y"), ref_g1_f32) < Float32(1.0e-3), "#083 grouped Conv1d BF16 parity failed")
+
+    # 1c. Standard Conv2d (3x3, pads=[1,1,1,1], strides=[1,1], group=1) across F32/F16/BF16
+    var b2 = 2; var cin2 = 4; var h2 = 7; var w2 = 8; var cout2 = 6; var kh2 = 3; var kw2 = 3
+    var x2_vals = List[Float32](length=b2 * cin2 * h2 * w2, fill=Float32(0.0))
+    for i in range(len(x2_vals)):
+        x2_vals[i] = Float32(((i * 7) % 9) - 4) * Float32(0.125)
+    var w2_vals = List[Float32](length=cout2 * cin2 * kh2 * kw2, fill=Float32(0.0))
+    for i in range(len(w2_vals)):
+        w2_vals[i] = Float32(((i * 5) % 7) - 3) * Float32(0.125)
+    var b2_vals = List[Float32](length=cout2, fill=Float32(0.0))
+    for i in range(cout2):
+        b2_vals[i] = Float32(i - 2) * Float32(0.25)
+
+    var x2_f32 = Tensor.floats([b2, cin2, h2, w2], x2_vals.copy())
+    var w2_f32 = Tensor.floats([cout2, cin2, kh2, kw2], w2_vals.copy())
+    var b2_f32 = Tensor.floats([cout2], b2_vals.copy())
+    var x2_f16 = Tensor.from_f32_as_f16([b2, cin2, h2, w2], x2_vals.copy())
+    var w2_f16 = Tensor.from_f32_as_f16([cout2, cin2, kh2, kw2], w2_vals.copy())
+    var b2_f16 = Tensor.from_f32_as_f16([cout2], b2_vals.copy())
+    var x2_bf16 = Tensor.from_f32_as_bf16([b2, cin2, h2, w2], x2_vals.copy())
+    var w2_bf16 = Tensor.from_f32_as_bf16([cout2, cin2, kh2, kw2], w2_vals.copy())
+    var b2_bf16 = Tensor.from_f32_as_bf16([cout2], b2_vals.copy())
+
+    var ref2_std_f32 = conv2d_nchw(jp, x2_f32, w2_f32, b2_f32, True, [1, 1, 1, 1], [1, 1], [1, 1], 1)
+
+    var m_c2_32 = _load_temp_onnx(
+        "/tmp/flint_v21e_c2_32_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_f32_init("W", [cout2, cin2, kh2, kw2], w2_vals), _pb_f32_init("B", [cout2], b2_vals), [1, 1, 1, 1], [1, 1], [1, 1], 1),
+    )
+    var m_c2_16 = _load_temp_onnx(
+        "/tmp/flint_v21e_c2_16_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout2, cin2, kh2, kw2], DT_F16, w2_f16.raw), _pb_typed_init("B", [cout2], DT_F16, b2_f16.raw), [1, 1, 1, 1], [1, 1], [1, 1], 1),
+    )
+    var m_c2_bf = _load_temp_onnx(
+        "/tmp/flint_v21e_c2_bf_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout2, cin2, kh2, kw2], DT_BF16, w2_bf16.raw), _pb_typed_init("B", [cout2], DT_BF16, b2_bf16.raw), [1, 1, 1, 1], [1, 1], [1, 1], 1),
+    )
+    if m_c2_32.use_gpu() and m_c2_16.use_gpu() and m_c2_bf.use_gpu():
+        m_c2_32.enable_tensor_cores(True)
+        var tc_0 = m_c2_32.gpu.value().tc_products
+        m_c2_32.set_input("X", x2_f32.copy()); m_c2_32.run()
+        var y2_32 = m_c2_32.output("Y")
+        assert_equal(m_c2_32.gpu_conv2d_im2col_dispatches, 1, "#083 Conv2d F32 must increment gpu_conv2d_im2col_dispatches")
+        assert_true(m_c2_32.gpu.value().tc_products > tc_0, "#083 Conv2d F32 must route via matmul_tc_typed_dev")
+        assert_true(_max_abs_err(y2_32, ref2_std_f32) < Float32(1.0e-3), "#083 standard Conv2d F32 parity failed")
+
+        m_c2_16.set_input("X", x2_f16.copy()); m_c2_16.run()
+        var y2_16 = m_c2_16.output("Y")
+        assert_equal(y2_16.dtype, DT_F16)
+        assert_equal(m_c2_16.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(y2_16, ref2_std_f32) < Float32(1.0e-3), "#083 standard Conv2d F16 parity failed")
+
+        m_c2_bf.set_input("X", x2_bf16.copy()); m_c2_bf.run()
+        var y2_bf = m_c2_bf.output("Y")
+        assert_equal(y2_bf.dtype, DT_BF16)
+        assert_equal(m_c2_bf.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(y2_bf, ref2_std_f32) < Float32(1.0e-3), "#083 standard Conv2d BF16 parity failed")
+
+    # 1d. Strided + Dilated Conv2d (strides=[2,2], pads=[1,2,1,2], dilations=[2,1], group=1) across F32/F16/BF16
+    var ref2_str_f32 = conv2d_nchw(jp, x2_f32, w2_f32, b2_f32, True, [1, 2, 1, 2], [2, 2], [2, 1], 1)
+
+    var m_s2_32 = _load_temp_onnx(
+        "/tmp/flint_v21e_s2_32_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_f32_init("W", [cout2, cin2, kh2, kw2], w2_vals), _pb_f32_init("B", [cout2], b2_vals), [1, 2, 1, 2], [2, 2], [2, 1], 1),
+    )
+    var m_s2_16 = _load_temp_onnx(
+        "/tmp/flint_v21e_s2_16_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout2, cin2, kh2, kw2], DT_F16, w2_f16.raw), _pb_typed_init("B", [cout2], DT_F16, b2_f16.raw), [1, 2, 1, 2], [2, 2], [2, 1], 1),
+    )
+    var m_s2_bf = _load_temp_onnx(
+        "/tmp/flint_v21e_s2_bf_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [cout2, cin2, kh2, kw2], DT_BF16, w2_bf16.raw), _pb_typed_init("B", [cout2], DT_BF16, b2_bf16.raw), [1, 2, 1, 2], [2, 2], [2, 1], 1),
+    )
+    if m_s2_32.use_gpu() and m_s2_16.use_gpu() and m_s2_bf.use_gpu():
+        m_s2_32.enable_tensor_cores(True)
+        m_s2_32.set_input("X", x2_f32.copy()); m_s2_32.run()
+        assert_equal(m_s2_32.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_s2_32.output("Y"), ref2_str_f32) < Float32(1.0e-3), "#083 strided Conv2d F32 parity failed")
+        m_s2_16.set_input("X", x2_f16.copy()); m_s2_16.run()
+        assert_equal(m_s2_16.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_s2_16.output("Y"), ref2_str_f32) < Float32(1.0e-3), "#083 strided Conv2d F16 parity failed")
+        m_s2_bf.set_input("X", x2_bf16.copy()); m_s2_bf.run()
+        assert_equal(m_s2_bf.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_s2_bf.output("Y"), ref2_str_f32) < Float32(1.0e-3), "#083 strided Conv2d BF16 parity failed")
+
+    # 1e. Depthwise Conv2d (group=cin=4, cout=8 multiplier=2, strides=[2,2], pads=[1,1,1,1]) across F32/F16/BF16
+    var dw_cout = 8
+    var dw_vals = List[Float32](length=dw_cout * 1 * kh2 * kw2, fill=Float32(0.0))
+    for i in range(len(dw_vals)):
+        dw_vals[i] = Float32(((i * 3) % 7) - 3) * Float32(0.125)
+    var db_vals = List[Float32](length=dw_cout, fill=Float32(0.0))
+    for i in range(dw_cout):
+        db_vals[i] = Float32(i - 3) * Float32(0.125)
+    var dw_f32 = Tensor.floats([dw_cout, 1, kh2, kw2], dw_vals.copy())
+    var db_f32 = Tensor.floats([dw_cout], db_vals.copy())
+    var dw_f16 = Tensor.from_f32_as_f16([dw_cout, 1, kh2, kw2], dw_vals.copy())
+    var db_f16 = Tensor.from_f32_as_f16([dw_cout], db_vals.copy())
+    var dw_bf16 = Tensor.from_f32_as_bf16([dw_cout, 1, kh2, kw2], dw_vals.copy())
+    var db_bf16 = Tensor.from_f32_as_bf16([dw_cout], db_vals.copy())
+
+    var ref2_dw_f32 = conv2d_nchw(jp, x2_f32, dw_f32, db_f32, True, [1, 1, 1, 1], [2, 2], [1, 1], cin2)
+
+    var m_dw_32 = _load_temp_onnx(
+        "/tmp/flint_v21e_dw_32_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_f32_init("W", [dw_cout, 1, kh2, kw2], dw_vals), _pb_f32_init("B", [dw_cout], db_vals), [1, 1, 1, 1], [2, 2], [1, 1], cin2),
+    )
+    var m_dw_16 = _load_temp_onnx(
+        "/tmp/flint_v21e_dw_16_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [dw_cout, 1, kh2, kw2], DT_F16, dw_f16.raw), _pb_typed_init("B", [dw_cout], DT_F16, db_f16.raw), [1, 1, 1, 1], [2, 2], [1, 1], cin2),
+    )
+    var m_dw_bf = _load_temp_onnx(
+        "/tmp/flint_v21e_dw_bf_" + String(pid) + ".onnx",
+        _build_conv_graph(_pb_typed_init("W", [dw_cout, 1, kh2, kw2], DT_BF16, dw_bf16.raw), _pb_typed_init("B", [dw_cout], DT_BF16, db_bf16.raw), [1, 1, 1, 1], [2, 2], [1, 1], cin2),
+    )
+    if m_dw_32.use_gpu() and m_dw_16.use_gpu() and m_dw_bf.use_gpu():
+        m_dw_32.enable_tensor_cores(True)
+        m_dw_32.set_input("X", x2_f32.copy()); m_dw_32.run()
+        assert_equal(m_dw_32.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_dw_32.output("Y"), ref2_dw_f32) < Float32(1.0e-3), "#083 depthwise Conv2d F32 parity failed")
+        m_dw_16.set_input("X", x2_f16.copy()); m_dw_16.run()
+        assert_equal(m_dw_16.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_dw_16.output("Y"), ref2_dw_f32) < Float32(1.0e-3), "#083 depthwise Conv2d F16 parity failed")
+        m_dw_bf.set_input("X", x2_bf16.copy()); m_dw_bf.run()
+        assert_equal(m_dw_bf.gpu_conv2d_im2col_dispatches, 1)
+        assert_true(_max_abs_err(m_dw_bf.output("Y"), ref2_dw_f32) < Float32(1.0e-3), "#083 depthwise Conv2d BF16 parity failed")
+
+    # ------------------------------------------------------------------
+    # 2. #086: Lossless BehaviorTreeComponent v5 Binary & JSON Serialization
+    # ------------------------------------------------------------------
+    assert_equal(BehaviorTreeComponent.SCHEMA_VERSION, 5, "#086 BehaviorTreeComponent.SCHEMA_VERSION must be 5")
+    var bt = BehaviorTree()
+    _ = bt.add_action(10)
+    bt.subtree_names.append("patrol_sub")
+    bt.subtree_names.append("flank_sub")
+    var tasks = BtTaskLibrary()
+    var eq = EnvQuery.ring(Vec3(3.0, 0.0, -4.0), Float32(2.0), Float32(8.0), 3, 10)
+    eq.target_height = Float32(1.45)
+    eq.los_filter = CollisionFilter(UInt32(0x13), UInt32(0xCAFE0055), -7)
+    var cs0: List[Float32] = [Float32(0.25), Float32(0.75), Float32(1.0)]
+    var cs1: List[Float32] = [Float32(0.5), Float32(0.125)]
+    eq.custom_scores.append(cs0^)
+    eq.custom_scores.append(cs1^)
+    var t_dist = EqsTest(EQS_TEST_DISTANCE, Vec3(10.0, 0.0, 5.0), Float32(1.5), True)
+    t_dist.use_threat_ref = True
+    eq.tests.append(t_dist)
+    var t_los = EqsTest(EQS_TEST_LOS, Vec3(1.0, 1.6, 2.0), Float32(2.0), False)
+    t_los.filter_only = True
+    t_los.want_visible = False
+    t_los.use_threat_ref = False
+    eq.tests.append(t_los)
+    _ = tasks.add_run_eqs(10, 0, eq^)
+
+    var btc = BehaviorTreeComponent(bt^, tasks^, Float32(4.5), True)
+    btc.state.node_timer = [Float32(1.25), Float32(2.5)]
+    btc.state.node_counter = [3, 7]
+    btc.state.service_next = [Float32(0.5)]
+    btc.state.pending_services = [42]
+
+    # 2a. Binary v5 roundtrip
+    var bw = BlobWriter()
+    bw.begin(BehaviorTreeComponent.SCHEMA_FOURCC, BehaviorTreeComponent.SCHEMA_VERSION)
+    btc.write_bin(bw)
+    bw.end()
+    var br = BlobReader(bw.data.copy())
+    var ver_bin = br.enter(BehaviorTreeComponent.SCHEMA_FOURCC, BehaviorTreeComponent.SCHEMA_VERSION)
+    assert_equal(ver_bin, 5)
+    var btc_bin = BehaviorTreeComponent.read_bin(br, ver_bin)
+    assert_equal(len(btc_bin.tasks.eqs_queries), 1)
+    ref qb = btc_bin.tasks.eqs_queries[0]
+    assert_equal(qb.los_filter.category, UInt32(0x13))
+    assert_equal(qb.los_filter.mask, UInt32(0xCAFE0055))
+    assert_equal(qb.los_filter.group, -7)
+    assert_equal(len(qb.custom_scores), 2)
+    assert_equal(len(qb.custom_scores[0]), 3)
+    assert_true(abs(qb.custom_scores[0][1] - Float32(0.75)) < Float32(1.0e-5))
+    assert_true(abs(qb.custom_scores[1][1] - Float32(0.125)) < Float32(1.0e-5))
+    assert_equal(len(qb.tests), 2)
+    assert_true(qb.tests[0].use_threat_ref, "#086 v5 binary must preserve EqsTest.use_threat_ref == True")
+    assert_false(qb.tests[1].use_threat_ref, "#086 v5 binary must preserve EqsTest.use_threat_ref == False")
+
+    # 2b. Backwards-compatible v4 binary decode (reader stops before v5 tail -> clean defaults)
+    var br_v4 = BlobReader(bw.data.copy())
+    _ = br_v4.enter(BehaviorTreeComponent.SCHEMA_FOURCC, BehaviorTreeComponent.SCHEMA_VERSION)
+    var btc_v4 = BehaviorTreeComponent.read_bin(br_v4, 4)
+    assert_equal(len(btc_v4.tasks.eqs_queries), 1)
+    assert_equal(btc_v4.tasks.eqs_queries[0].los_filter.category, CAT_ALL)
+    assert_equal(btc_v4.tasks.eqs_queries[0].los_filter.mask, CAT_ALL)
+    assert_equal(btc_v4.tasks.eqs_queries[0].los_filter.group, 0)
+    assert_false(btc_v4.tasks.eqs_queries[0].tests[0].use_threat_ref)
+
+    # 2c. JSON lossless roundtrip
+    var js = btc.write_json()
+    var js_bytes = List[UInt8](js.as_bytes())
+    var jdoc = parse_json(js_bytes)
+    assert_true(jdoc.valid and jdoc.root >= 0, "#086 BehaviorTreeComponent.write_json must emit valid JSON")
+    var btc_js = BehaviorTreeComponent.read_json(jdoc, jdoc.root)
+    assert_equal(len(btc_js.tasks.eqs_queries), 1)
+    ref qj = btc_js.tasks.eqs_queries[0]
+    assert_equal(qj.los_filter.category, UInt32(0x13))
+    assert_equal(qj.los_filter.mask, UInt32(0xCAFE0055))
+    assert_equal(qj.los_filter.group, -7)
+    assert_equal(len(qj.custom_scores), 2)
+    assert_true(abs(qj.custom_scores[0][2] - Float32(1.0)) < Float32(1.0e-5))
+    assert_true(abs(qj.custom_scores[1][0] - Float32(0.5)) < Float32(1.0e-5))
+    assert_equal(len(qj.tests), 2)
+    assert_true(qj.tests[0].use_threat_ref, "#086 v5 JSON must preserve EqsTest.use_threat_ref == True")
+    assert_false(qj.tests[1].use_threat_ref, "#086 v5 JSON must preserve EqsTest.use_threat_ref == False")
+    assert_equal(len(btc_js.state.node_timer), 2)
+    assert_equal(len(btc_js.state.node_counter), 2)
+    assert_equal(btc_js.state.node_counter[1], 7)
+    assert_equal(len(btc_js.state.pending_services), 1)
+    assert_equal(btc_js.state.pending_services[0], 42)
+    assert_equal(len(btc_js.tree.subtree_names), 2)
+    assert_equal(btc_js.tree.subtree_names[1], "flank_sub")
+
+    # ------------------------------------------------------------------
+    # 3. #087: Zero-Copy NavPlugin Follower Sync & No Deep state.navmesh Copy
+    # ------------------------------------------------------------------
+    var nav_app = EngineApp(AppConfig(worker_threads=0))
+    nav_app.add_plugin(NavPlugin(draw_debug=False))
+    _ = nav_app.world.register_component[LocalTransform]()
+    var pw = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw.add_box(Vec3(4.0, -0.5, 4.0), Vec3(6.0, 0.5, 6.0), Float32(0.0))
+    nav_app.insert_resource(pw^)
+
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(8.0)
+    scfg.max_tiles_per_frame = 4
+    scfg.nav_cfg.cell_size = Float32(0.5)
+    var radii: List[Float32] = [Float32(0.4), Float32(0.9)]
+    var nset = NavMeshSet()
+    for ri in range(len(radii)):
+        var rcfg = scfg.nav_cfg
+        rcfg.walkable_radius = radii[ri]
+        nset.radii.append(radii[ri])
+        nset.meshes.append(NavMesh(rcfg))
+    var cset = StreamingNavTileCacheSet()
+    cset.configure_for_nav_set(nset, scfg)
+    _ = cset.register_tiles_in_aabb(Vec3(0.0, -1.0, 0.0), Vec3(7.5, 2.0, 7.5))
+    nav_app.resources.get_ptr_mut[NavPluginStateResource]().value()[unsafe_offset=0].nav_set = nset^
+    nav_app.insert_resource(cset^)
+
+    var e_pf = nav_app.world.spawn()
+    _ = nav_app.world.insert(e_pf, LocalTransform(Vec3(1.5, 0.0, 1.5)))
+    var pf_comp = NavPathFollowerComponent(
+        Float32(4.0), Float32(0.35), Vec3(6.5, 0.0, 6.5), True, True, Float32(0.4)
+    )
+    _ = nav_app.world.insert(e_pf, pf_comp^)
+
+    nav_app.startup()
+    nav_app.step_one_frame(Float32(1.0 / 60.0))
+    ref nav_st = nav_app.resources.get_ptr_mut[NavPluginStateResource]().value()[unsafe_offset=0]
+    assert_true(nav_st.baked and nav_st.nav_set.meshes[0].poly_count() > 0)
+    assert_equal(
+        nav_st.navmesh.poly_count(),
+        0,
+        "#087 multi-radius cache rebuild must NOT deep-copy nav_set.meshes[0] into state.navmesh!",
+    )
+    assert_equal(nav_st.primary_navmesh().poly_count(), nav_st.nav_set.meshes[0].poly_count())
+
+    # Step 20 ticks and verify follower advances with ZERO corridor buffer copies onto component
+    var start_pos = nav_app.world.get_ptr[LocalTransform](e_pf).value()[unsafe_offset=0].translation
+    for _ in range(20):
+        nav_app.step_one_frame(Float32(1.0 / 30.0))
+    var cur_pos = nav_app.world.get_ptr[LocalTransform](e_pf).value()[unsafe_offset=0].translation
+    assert_true((cur_pos - start_pos).length() > Float32(0.5), "#087 NavPathFollowerComponent must advance along nav_set path")
+    ref pf_live = nav_app.world.get_ptr_mut[NavPathFollowerComponent](e_pf).value()[unsafe_offset=0]
+    assert_true(pf_live.bridge_idx >= 0)
+    assert_equal(
+        len(pf_live.follower.corridor.path.waypoints),
+        0,
+        "#087 _visit_pf_wb must NOT deep-copy corridor path buffers into pf.follower per tick!",
+    )
+    assert_true((pf_live.follower.position - cur_pos).length() < Float32(0.5))
+
+    # Inject a delta event on the bridge follower and verify one-shot delta drain into pf.follower.events
+    nav_st.bridge.followers[pf_live.bridge_idx].events.append(
+        NavFollowEvent(NAV_EVT_ARRIVED, -1, UInt8(0), cur_pos, cur_pos, 0)
+    )
+    nav_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(len(nav_st.bridge.followers[pf_live.bridge_idx].events), 0, "#087 bridge follower events must drain after delta sync")
+    assert_true(len(pf_live.follower.events) >= 1, "#087 pf.follower.events must receive delta event")
+
+    # Verify bake_set_from_physics also avoids deep navmesh.copy()
+    var bake_st = NavPluginStateResource(draw_debug=False)
+    var pw_b = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_b.add_box(Vec3(0.0, -0.5, 0.0), Vec3(6.0, 0.5, 6.0), Float32(0.0))
+    var bcfg = NavMeshConfig()
+    bcfg.cell_size = Float32(0.5)
+    var n_baked = bake_st.bake_set_from_physics(pw_b, bcfg, radii)
+    assert_equal(n_baked, 2)
+    assert_true(bake_st.baked and bake_st.primary_navmesh().poly_count() > 0)
+    assert_equal(bake_st.navmesh.poly_count(), 0, "#087 bake_set_from_physics must NOT copy nav_set.meshes[0] into navmesh")
+
+    print("  v21-E #083/#086/#087: Live GB10 GPU Conv1d/Conv2d (Strided/Grouped/Depthwise F32/F16/BF16), Lossless BT v5 & Zero-Copy NavPlugin: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -4572,4 +5023,5 @@ def main() raises:
     test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin()
     test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist()
     test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb()
+    test_v21_e_gpu_conv2d_bt_v5_zero_copy_nav()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

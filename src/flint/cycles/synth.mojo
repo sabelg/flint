@@ -457,6 +457,74 @@ struct SampleBank(Movable):
         self.folders = List[Folder]()
         self.clips = List[Clip]()
 
+    def __init__(out self, root: String):
+        self.root = root
+        self.folders = List[Folder]()
+        self.clips = List[Clip]()
+
+    def clone(self) -> SampleBank:
+        """Non-RT deep clone for main-thread staging bank preparation (`#055`/`#061`)."""
+        var out = SampleBank(self.root)
+        out.folders = List[Folder](capacity=len(self.folders))
+        for i in range(len(self.folders)):
+            out.folders.append(self.folders[i].copy())
+        out.clips = List[Clip](capacity=len(self.clips))
+        for i in range(len(self.clips)):
+            out.clips.append(self.clips[i].copy())
+        return out^
+
+    def merge_from(mut self, other: SampleBank):
+        """Non-RT merge of folders & clips from `other` into `self` (strictly main-thread, `#055`/`#061`)."""
+        if len(other.clips) == 0 and len(other.folders) == 0:
+            return
+        if len(self.clips) == 0 and len(self.folders) == 0:
+            self.root = other.root
+        if len(other.folders) == 0:
+            for ci in range(len(other.clips)):
+                self.clips.append(other.clips[ci].copy())
+            return
+        for fi in range(len(other.folders)):
+            ref src_f = other.folders[fi]
+            var dst_fi = -1
+            for existing in range(len(self.folders)):
+                if self.folders[existing].name == src_f.name:
+                    dst_fi = existing
+                    break
+            if dst_fi < 0:
+                var remapped = src_f.copy()
+                for ci in range(len(remapped.clip_ids)):
+                    var old_cid = remapped.clip_ids[ci]
+                    if old_cid >= 0 and old_cid < len(other.clips):
+                        var new_cid = len(self.clips)
+                        self.clips.append(other.clips[old_cid].copy())
+                        remapped.clip_ids[ci] = new_cid
+                self.folders.append(remapped^)
+            else:
+                ref dst_f = self.folders[dst_fi]
+                if len(dst_f.clip_ids) == 0 and len(src_f.clip_ids) > 0:
+                    var remapped = src_f.copy()
+                    for ci in range(len(remapped.clip_ids)):
+                        var old_cid = remapped.clip_ids[ci]
+                        if old_cid >= 0 and old_cid < len(other.clips):
+                            var new_cid = len(self.clips)
+                            self.clips.append(other.clips[old_cid].copy())
+                            remapped.clip_ids[ci] = new_cid
+                    dst_f = remapped^
+                else:
+                    var n_match = min(len(src_f.clip_ids), len(dst_f.clip_ids))
+                    for ci in range(n_match):
+                        var old_cid = src_f.clip_ids[ci]
+                        if dst_f.clip_ids[ci] < 0 and old_cid >= 0 and old_cid < len(other.clips):
+                            var new_cid = len(self.clips)
+                            self.clips.append(other.clips[old_cid].copy())
+                            dst_f.clip_ids[ci] = new_cid
+
+    def swap_with(mut self, mut other: SampleBank):
+        """RT-safe O(1) move-swap with ZERO heap allocations and ZERO frees (`#055`/`#061`)."""
+        swap(self.root, other.root)
+        swap(self.folders, other.folders)
+        swap(self.clips, other.clips)
+
     @staticmethod
     def find_root() -> String:
         var env = env_value("FLINT_CYCLES_SAMPLES")
@@ -789,6 +857,16 @@ struct CyclesEngine(Movable):
                 return i
         self.synthdefs.append(sd^)
         return len(self.synthdefs) - 1
+
+    def swap_bank(mut self, mut bank: SampleBank):
+        """RT-safe O(1) move-swap of `self.bank` with `bank` (ZERO RT heap allocations/frees;
+        previous bank is returned in `bank` for main-thread retirement, `#055`/`#061`)."""
+        self.bank.swap_with(bank)
+
+    def swap_synthdefs(mut self, mut defs: List[SynthDef]):
+        """RT-safe O(1) move-swap of `self.synthdefs` with `defs` (ZERO RT heap allocations/frees;
+        previous table is returned in `defs` for main-thread retirement, `#055`/`#061`)."""
+        swap(self.synthdefs, defs)
 
     def find_synthdef(self, name: String) -> Int:
         """RT-safe zero-allocation `SynthDef` lookup by sound name; returns -1 if none."""

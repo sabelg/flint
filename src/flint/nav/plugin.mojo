@@ -154,10 +154,9 @@ struct NavPluginStateResource(Resource, Movable):
         cfg: NavMeshConfig,
         radii: List[Float32],
     ) -> Int:
-        """Bakes a multi-radius `NavMeshSet` (and syncs default `self.navmesh` to the first profile)."""
+        """Bakes a multi-radius `NavMeshSet` without duplicating `meshes[0]` into `self.navmesh` (`#087`)."""
         self.nav_set = NavMeshSet.build_from_physics(pw, cfg, radii)
-        if self.nav_set.count() > 0:
-            self.navmesh = self.nav_set.meshes[0].copy()
+        self.navmesh = NavMesh()
         self.crowd = CrowdSimulator()
         self.bridge = CrowdNavBridge()
         self.bridge.max_repaths_per_frame = self.max_repaths_per_frame
@@ -165,9 +164,42 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()
         self.entity_to_offmesh.clear()
-        self.last_poly_count = self.navmesh.poly_count()
+        self.last_poly_count = self.total_poly_count()
         self.baked = self.last_poly_count > 0
         return self.nav_set.count()
+
+    def primary_navmesh_ptr(self) -> Pointer[NavMesh, ImmutAnyOrigin]:
+        """Returns a zero-copy pointer to `nav_set.meshes[0]` when multi-radius mode is active,
+        falling back to single-radius `self.navmesh` (`#087`)."""
+        if self.nav_set.count() > 0:
+            return Pointer[NavMesh, ImmutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=self.nav_set.meshes[0]))
+            )
+        return Pointer[NavMesh, ImmutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.navmesh))
+        )
+
+    def primary_navmesh(self) -> ref [ImmutAnyOrigin] NavMesh:
+        """Returns a zero-copy reference to `nav_set.meshes[0]` when multi-radius mode is active,
+        falling back to single-radius `self.navmesh` (`#087`)."""
+        return self.primary_navmesh_ptr()[unsafe_offset=0]
+
+    def primary_navmesh_mut_ptr(mut self) -> Pointer[NavMesh, MutAnyOrigin]:
+        """Returns a mutable zero-copy pointer to `nav_set.meshes[0]` or `self.navmesh` (`#087`)."""
+        if self.nav_set.count() > 0:
+            return Pointer[NavMesh, MutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=self.nav_set.meshes[0]))
+            )
+        return Pointer[NavMesh, MutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.navmesh))
+        )
+
+    def primary_navmesh_mut(mut self) -> ref [MutAnyOrigin] NavMesh:
+        """Returns a mutable zero-copy reference to `nav_set.meshes[0]` or `self.navmesh` (`#087`)."""
+        return self.primary_navmesh_mut_ptr()[unsafe_offset=0]
+
+    def primary_poly_count(self) -> Int:
+        return self.primary_navmesh().poly_count()
 
     def nav_index_for_radius(self, radius: Float32) -> Int:
         return self.nav_set.mesh_index_for_radius(radius)
@@ -826,9 +858,10 @@ def _sys_nav_crowd_step(
             var oid = state.entity_to_obstacle.pop(bits, -1)
             _ = state.entity_obstacle_cache.pop(bits, NavObstacle.box(-1, Vec3(), Vec3(0.5, 0.5, 0.5)))
             if oid >= 0:
-                state.navmesh.remove_obstacle(oid)
                 if use_set:
                     state.nav_set.remove_obstacle(oid)
+                else:
+                    state.navmesh.remove_obstacle(oid)
 
         def _visit_obs(oe: Entity, oc_ptr: Pointer[NavObstacleComponent, MutAnyOrigin]) capturing:
             ref oc = oc_ptr[unsafe_offset=0]
@@ -875,9 +908,10 @@ def _sys_nav_crowd_step(
                 obs = NavObstacle.box(oid, opos, he, orot)
             obs.active = oc.active
             if is_new:
-                _ = state.navmesh.add_obstacle(obs)
                 if use_set:
                     state.nav_set.add_obstacle(obs)
+                else:
+                    _ = state.navmesh.add_obstacle(obs)
                 state.entity_obstacle_cache[bits] = obs
             else:
                 var cached = state.entity_obstacle_cache.get(bits)
@@ -897,10 +931,11 @@ def _sys_nav_crowd_step(
                         or rot_dot < Float32(0.9999)
                     )
                 if dirty_obs:
-                    state.navmesh.update_obstacle(obs)
                     if use_set:
                         for mi in range(state.nav_set.count()):
                             state.nav_set.meshes[mi].update_obstacle(obs)
+                    else:
+                        state.navmesh.update_obstacle(obs)
                     state.entity_obstacle_cache[bits] = obs
 
         _ = world.for_each1[NavObstacleComponent, _visit_obs]()
@@ -928,8 +963,8 @@ def _sys_nav_crowd_step(
                 else:
                     rebuilt = cache_set.step_rebuild_set_sync(ecs_pw, state.nav_set)
             if rebuilt > 0:
-                if state.nav_set.count() > 0:
-                    state.navmesh = state.nav_set.meshes[0].copy()
+                # Zero-copy multi-radius cache rebuild: reference `state.nav_set.meshes[0]` via
+                # `state.primary_navmesh()` instead of deep-copying into `state.navmesh` (`#087`).
                 state.last_poly_count = state.total_poly_count()
                 if state.last_poly_count > 0:
                     state.baked = True
@@ -991,10 +1026,11 @@ def _sys_nav_crowd_step(
     for bits in om_reap:
         var dead_slot = state.entity_to_offmesh.pop(bits, -1)
         if dead_slot >= 0:
-            _ = state.navmesh.set_off_mesh_link_enabled(dead_slot, False)
             if use_set:
                 for mi in range(state.nav_set.count()):
                     _ = state.nav_set.meshes[mi].set_off_mesh_link_enabled(dead_slot, False)
+            else:
+                _ = state.navmesh.set_off_mesh_link_enabled(dead_slot, False)
 
     def _visit_om(e: Entity, om_ptr: Pointer[OffMeshLinkComponent, MutAnyOrigin]) capturing:
         ref om = om_ptr[unsafe_offset=0]
@@ -1011,9 +1047,12 @@ def _sys_nav_crowd_step(
         var existing_slot = state.entity_to_offmesh.get(bits)
         if existing_slot:
             om.registered_slot = existing_slot.value()
-        if om.registered_slot < 0 or om.registered_slot >= len(state.navmesh.off_mesh_links):
+        var ref_link_count = (
+            len(state.nav_set.meshes[0].off_mesh_links) if use_set else len(state.navmesh.off_mesh_links)
+        )
+        if om.registered_slot < 0 or om.registered_slot >= ref_link_count:
             if om.enabled:
-                var link_id = len(state.navmesh.off_mesh_links) + 1
+                var link_id = ref_link_count + 1
                 var link = OffMeshLink(
                     link_id,
                     base_pos + om.start_offset,
@@ -1024,15 +1063,23 @@ def _sys_nav_crowd_step(
                     om.cost_scale,
                 )
                 link.enabled = om.enabled
-                var slot = state.navmesh.add_off_mesh_link(link.copy())
-                om.registered_slot = slot
-                state.entity_to_offmesh[bits] = slot
+                var slot = -1
                 if use_set:
                     for mi in range(state.nav_set.count()):
-                        _ = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
+                        var s_mi = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
+                        if mi == 0:
+                            slot = s_mi
+                else:
+                    slot = state.navmesh.add_off_mesh_link(link.copy())
+                om.registered_slot = slot
+                state.entity_to_offmesh[bits] = slot
         else:
             var slot = om.registered_slot
-            var link_id = state.navmesh.off_mesh_links[slot].id
+            var link_id = (
+                state.nav_set.meshes[0].off_mesh_links[slot].id
+                if use_set
+                else state.navmesh.off_mesh_links[slot].id
+            )
             var link = OffMeshLink(
                 link_id,
                 base_pos + om.start_offset,
@@ -1043,12 +1090,13 @@ def _sys_nav_crowd_step(
                 om.cost_scale,
             )
             link.enabled = om.enabled
-            _ = state.navmesh.update_off_mesh_link(slot, link)
             if use_set:
                 for mi in range(state.nav_set.count()):
                     _ = state.nav_set.meshes[mi].update_off_mesh_link(slot, link)
-            # Sync resolved state back to component bidirectionally
-            om.enabled = state.navmesh.off_mesh_links[slot].enabled
+                om.enabled = state.nav_set.meshes[0].off_mesh_links[slot].enabled
+            else:
+                _ = state.navmesh.update_off_mesh_link(slot, link)
+                om.enabled = state.navmesh.off_mesh_links[slot].enabled
 
     _ = world.for_each1[OffMeshLinkComponent, _visit_om]()
 
@@ -1235,7 +1283,33 @@ def _sys_nav_crowd_step(
             if not pf.enabled:
                 return
             if pf.bridge_idx >= 0 and pf.bridge_idx < state.bridge.agent_count():
-                pf.follower = state.bridge.followers[pf.bridge_idx].copy()
+                # Zero-copy scalar/velocity/event delta sync (never deep-copies corridor/query path buffers, `#087`)
+                ref src_f = state.bridge.followers[pf.bridge_idx]
+                ref dst_f = pf.follower
+                dst_f.state = src_f.state
+                dst_f.goal = src_f.goal
+                dst_f.has_goal = src_f.has_goal
+                dst_f.nav_epoch = src_f.nav_epoch
+                dst_f.desired_velocity = src_f.desired_velocity
+                dst_f.position = src_f.position
+                dst_f.offmesh_t = src_f.offmesh_t
+                dst_f.offmesh_duration = src_f.offmesh_duration
+                dst_f.offmesh_slot = src_f.offmesh_slot
+                dst_f.offmesh_from = src_f.offmesh_from
+                dst_f.offmesh_to = src_f.offmesh_to
+                dst_f.offmesh_kind = src_f.offmesh_kind
+                dst_f.offmesh_link_id = src_f.offmesh_link_id
+                dst_f.offmesh_landed = src_f.offmesh_landed
+                dst_f.stuck_timer = src_f.stuck_timer
+                dst_f.stuck_ref_dist = src_f.stuck_ref_dist
+                dst_f.stuck_ref_index = src_f.stuck_ref_index
+                dst_f.stuck_count = src_f.stuck_count
+                dst_f.repath_count = src_f.repath_count
+                dst_f.last_repath_reason = src_f.last_repath_reason
+                if len(src_f.events) > 0:
+                    for ei in range(len(src_f.events)):
+                        dst_f.events.append(src_f.events[ei])
+                    src_f.events.clear()
             var aid = pf.agent_id
             if aid < 0 or aid >= state.crowd.count:
                 return

@@ -2063,7 +2063,7 @@ struct BehaviorTreeComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AIBT")
-    comptime SCHEMA_VERSION: Int = 4
+    comptime SCHEMA_VERSION: Int = 5
 
     var tree: BehaviorTree
     var blackboard: Blackboard
@@ -2277,6 +2277,20 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.f32(self.ctx.follower.max_speed)
         out.f32(self.ctx.follower.arrival_radius)
         out.boolean(self.ctx.auto_integrate)
+        # 7. v5 extension: lossless EQS `los_filter`, `custom_scores`, and per-test `use_threat_ref` (#086)
+        for qi in range(len(self.tasks.eqs_queries)):
+            ref q = self.tasks.eqs_queries[qi]
+            out.u32(q.los_filter.category)
+            out.u32(q.los_filter.mask)
+            out.integer(q.los_filter.group)
+            out.u32(UInt32(len(q.custom_scores)))
+            for csi in range(len(q.custom_scores)):
+                ref slot_vals = q.custom_scores[csi]
+                out.u32(UInt32(len(slot_vals)))
+                for vi in range(len(slot_vals)):
+                    out.f32(slot_vals[vi])
+            for ti in range(len(q.tests)):
+                out.boolean(q.tests[ti].use_threat_ref)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -2516,6 +2530,29 @@ struct BehaviorTreeComponent(SerializableComponent):
             out.ctx.follower.max_speed = reader.f32()
             out.ctx.follower.arrival_radius = reader.f32()
             out.ctx.auto_integrate = reader.boolean()
+        if version >= 5:
+            for qi in range(len(out.tasks.eqs_queries)):
+                var lf_cat = reader.u32()
+                var lf_mask = reader.u32()
+                var lf_grp = reader.integer()
+                if reader.failed:
+                    raise Error("BehaviorTreeComponent: truncated eqs v5 los_filter")
+                out.tasks.eqs_queries[qi].los_filter = CollisionFilter(lf_cat, lf_mask, lf_grp)
+                var n_cs = Int(reader.u32())
+                if reader.failed or n_cs < 0 or n_cs > 256:
+                    raise Error("BehaviorTreeComponent: invalid eqs custom_scores count")
+                for _ in range(n_cs):
+                    var n_vals = Int(reader.u32())
+                    if reader.failed or n_vals < 0 or n_vals > 65536:
+                        raise Error("BehaviorTreeComponent: invalid eqs custom_scores slot len")
+                    var slot_vals = List[Float32](capacity=n_vals)
+                    for _ in range(n_vals):
+                        slot_vals.append(reader.f32())
+                    if reader.failed:
+                        raise Error("BehaviorTreeComponent: truncated eqs custom_scores")
+                    out.tasks.eqs_queries[qi].custom_scores.append(slot_vals^)
+                for ti in range(len(out.tasks.eqs_queries[qi].tests)):
+                    out.tasks.eqs_queries[qi].tests[ti].use_threat_ref = reader.boolean()
         if reader.failed:
             raise Error("BehaviorTreeComponent: truncated tail")
         return out^
@@ -2562,7 +2599,33 @@ struct BehaviorTreeComponent(SerializableComponent):
             if i > 0:
                 out += ", "
             out += String(self.state.action_exec_counts[i])
+        out += '], "node_timer": ['
+        for i in range(len(self.state.node_timer)):
+            if i > 0:
+                out += ", "
+            out += _bt_f32_s(self.state.node_timer[i])
+        out += '], "node_counter": ['
+        for i in range(len(self.state.node_counter)):
+            if i > 0:
+                out += ", "
+            out += String(self.state.node_counter[i])
+        out += '], "service_next": ['
+        for i in range(len(self.state.service_next)):
+            if i > 0:
+                out += ", "
+            out += _bt_f32_s(self.state.service_next[i])
+        out += '], "pending_services": ['
+        for i in range(len(self.state.pending_services)):
+            if i > 0:
+                out += ", "
+            out += String(self.state.pending_services[i])
         out += "]}"
+        out += ', "subtree_names": ['
+        for i in range(len(self.tree.subtree_names)):
+            if i > 0:
+                out += ", "
+            out += json_quote(self.tree.subtree_names[i])
+        out += "]"
         out += ', "tree_ref": ' + self.tree_ref.write_json()
         out += ', "tree_slot": ' + String(self.tree_slot)
         out += ', "tasks": {"specs": ['
@@ -2604,8 +2667,22 @@ struct BehaviorTreeComponent(SerializableComponent):
                 + ', "points_per_ring": ' + String(q.points_per_ring)
                 + ', "project_to_navmesh": ' + ("true" if q.project_to_navmesh else "false")
                 + ', "target_height": ' + _bt_f32_s(q.target_height)
-                + ', "tests": ['
+                + ', "los_filter": {"category": ' + String(q.los_filter.category)
+                + ', "mask": ' + String(q.los_filter.mask)
+                + ', "group": ' + String(q.los_filter.group)
+                + '}, "custom_scores": ['
             )
+            for csi in range(len(q.custom_scores)):
+                if csi > 0:
+                    out += ", "
+                out += "["
+                ref slot_vals = q.custom_scores[csi]
+                for vi in range(len(slot_vals)):
+                    if vi > 0:
+                        out += ", "
+                    out += _bt_f32_s(slot_vals[vi])
+                out += "]"
+            out += '], "tests": ['
             for ti in range(len(q.tests)):
                 if ti > 0:
                     out += ", "
@@ -2620,6 +2697,7 @@ struct BehaviorTreeComponent(SerializableComponent):
                     + ', "want_visible": ' + ("true" if t.want_visible else "false")
                     + ', "eye_height": ' + _bt_f32_s(t.eye_height)
                     + ', "custom_slot": ' + String(t.custom_slot)
+                    + ', "use_threat_ref": ' + ("true" if t.use_threat_ref else "false")
                     + "}"
                 )
             out += "]}"
@@ -2714,6 +2792,38 @@ struct BehaviorTreeComponent(SerializableComponent):
                 for i in range(doc.array_size(ae_n)):
                     out.state.action_exec_counts.append(doc.integer(doc.at(ae_n, i), 0))
 
+            var nt_n = doc.object_get(st_n, "node_timer")
+            if nt_n >= 0 and doc.nodes[nt_n].kind == 4:
+                out.state.node_timer = List[Float32](capacity=doc.array_size(nt_n))
+                for i in range(doc.array_size(nt_n)):
+                    var tv = Float32(doc.number(doc.at(nt_n, i), 0.0))
+                    out.state.node_timer.append(tv if isfinite(tv) else Float32(0.0))
+
+            var nc_n = doc.object_get(st_n, "node_counter")
+            if nc_n >= 0 and doc.nodes[nc_n].kind == 4:
+                out.state.node_counter = List[Int](capacity=doc.array_size(nc_n))
+                for i in range(doc.array_size(nc_n)):
+                    out.state.node_counter.append(doc.integer(doc.at(nc_n, i), 0))
+
+            var sn_n = doc.object_get(st_n, "service_next")
+            if sn_n >= 0 and doc.nodes[sn_n].kind == 4:
+                out.state.service_next = List[Float32](capacity=doc.array_size(sn_n))
+                for i in range(doc.array_size(sn_n)):
+                    var sv = Float32(doc.number(doc.at(sn_n, i), 0.0))
+                    out.state.service_next.append(sv if isfinite(sv) else Float32(0.0))
+
+            var ps_n = doc.object_get(st_n, "pending_services")
+            if ps_n >= 0 and doc.nodes[ps_n].kind == 4:
+                out.state.pending_services = List[Int](capacity=doc.array_size(ps_n))
+                for i in range(doc.array_size(ps_n)):
+                    out.state.pending_services.append(doc.integer(doc.at(ps_n, i), 0))
+
+        var sub_n = doc.object_get(node, "subtree_names")
+        if sub_n >= 0 and doc.nodes[sub_n].kind == 4:
+            out.tree.subtree_names = List[String](capacity=doc.array_size(sub_n))
+            for i in range(doc.array_size(sub_n)):
+                out.tree.subtree_names.append(doc.text(doc.at(sub_n, i), ""))
+
         var ref_n = doc.object_get(node, "tree_ref")
         if ref_n >= 0:
             out.tree_ref = AssetRef.read_json(doc, ref_n)
@@ -2782,6 +2892,29 @@ struct BehaviorTreeComponent(SerializableComponent):
                     q.points_per_ring = max(3, doc.integer(doc.object_get(qn, "points_per_ring"), 12))
                     q.project_to_navmesh = doc.boolean(doc.object_get(qn, "project_to_navmesh"), True)
                     q.target_height = Float32(doc.number(doc.object_get(qn, "target_height"), 1.0))
+                    var lf_n = doc.object_get(qn, "los_filter")
+                    if lf_n >= 0 and doc.nodes[lf_n].kind == 5:
+                        var cat_n = doc.object_get(lf_n, "category")
+                        if cat_n < 0:
+                            cat_n = doc.object_get(lf_n, "layer_bits")
+                        var mask_n = doc.object_get(lf_n, "mask")
+                        if mask_n < 0:
+                            mask_n = doc.object_get(lf_n, "mask_bits")
+                        var lf_cat = UInt32(doc.u64(cat_n, UInt64(CAT_ALL)))
+                        var lf_mask = UInt32(doc.u64(mask_n, UInt64(CAT_ALL)))
+                        var lf_grp = doc.integer(doc.object_get(lf_n, "group"), 0)
+                        q.los_filter = CollisionFilter(lf_cat, lf_mask, lf_grp)
+                    var cs_arr = doc.object_get(qn, "custom_scores")
+                    if cs_arr >= 0 and doc.nodes[cs_arr].kind == 4:
+                        for csi in range(doc.array_size(cs_arr)):
+                            var sn_cs = doc.at(cs_arr, csi)
+                            if sn_cs < 0 or doc.nodes[sn_cs].kind != 4:
+                                continue
+                            var slot_vals = List[Float32](capacity=doc.array_size(sn_cs))
+                            for vi in range(doc.array_size(sn_cs)):
+                                var cv = Float32(doc.number(doc.at(sn_cs, vi), 0.0))
+                                slot_vals.append(cv if isfinite(cv) else Float32(0.0))
+                            q.custom_scores.append(slot_vals^)
                     var t_arr = doc.object_get(qn, "tests")
                     if t_arr >= 0 and doc.nodes[t_arr].kind == 4:
                         for ti in range(doc.array_size(t_arr)):
@@ -2813,6 +2946,7 @@ struct BehaviorTreeComponent(SerializableComponent):
                             t.want_visible = doc.boolean(doc.object_get(tn, "want_visible"), True)
                             t.eye_height = Float32(doc.number(doc.object_get(tn, "eye_height"), 1.6))
                             t.custom_slot = doc.integer(doc.object_get(tn, "custom_slot"), -1)
+                            t.use_threat_ref = doc.boolean(doc.object_get(tn, "use_threat_ref"), False)
                             q.tests.append(t)
                     out.tasks.eqs_queries.append(q^)
             out.tasks.eqs_tasks_executed = doc.integer(doc.object_get(tasks_n, "eqs_tasks_executed"), 0)
@@ -2989,13 +3123,13 @@ def _tick_one_bt_entity(
                 btc.last_status = btc.tasks.tick_with_tactical(
                     reg.trees[btc.tree_slot],
                     btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, phys_ref,
+                    nav_ref.primary_navmesh(), phys_ref,
                     tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
                 )
             else:
                 btc.last_status = btc.tasks.tick_with_tactical(
                     btc.tree, btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, phys_ref,
+                    nav_ref.primary_navmesh(), phys_ref,
                     tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
                 )
         elif nav_addr != 0 and phys_addr != 0:
@@ -3006,12 +3140,12 @@ def _tick_one_bt_entity(
                 btc.last_status = btc.tasks.tick_with_physics(
                     reg.trees[btc.tree_slot],
                     btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, phys_ref, step_dt,
+                    nav_ref.primary_navmesh(), phys_ref, step_dt,
                 )
             else:
                 btc.last_status = btc.tasks.tick_with_physics(
                     btc.tree, btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, phys_ref, step_dt,
+                    nav_ref.primary_navmesh(), phys_ref, step_dt,
                 )
         elif nav_addr != 0:
             ref nav_ref = Pointer[NavPluginStateResource, ImmutAnyOrigin](unsafe_from_address=nav_addr)[unsafe_offset=0]
@@ -3020,12 +3154,12 @@ def _tick_one_bt_entity(
                 btc.last_status = btc.tasks.tick(
                     reg.trees[btc.tree_slot],
                     btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, step_dt,
+                    nav_ref.primary_navmesh(), step_dt,
                 )
             else:
                 btc.last_status = btc.tasks.tick(
                     btc.tree, btc.blackboard, btc.state, btc.ctx,
-                    nav_ref.navmesh, step_dt,
+                    nav_ref.primary_navmesh(), step_dt,
                 )
         else:
             ref empty_nav = Pointer[NavMesh, ImmutAnyOrigin](unsafe_from_address=empty_nav_addr)[unsafe_offset=0]
@@ -3104,7 +3238,7 @@ def _sys_ai_behavior_tree_tick(
     if tac_opt and nav_opt and phys_opt:
         _ = tac_opt.value()[unsafe_offset=0].eqs_manager.step_budgeted_ecs(
             world,
-            nav_opt.value()[unsafe_offset=0].navmesh,
+            nav_opt.value()[unsafe_offset=0].primary_navmesh(),
             phys_opt.value()[unsafe_offset=0],
         )
 

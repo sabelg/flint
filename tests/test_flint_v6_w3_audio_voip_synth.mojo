@@ -3329,8 +3329,116 @@ def test_v20_g_flmix_preset_and_non_destructive_step_mute() raises:
     print("  [PASS] v20-G: AudioMixPreset (.flmix), AudioServer.apply_mix_preset & Non-Destructive Step-Mute Mask (#063)")
 
 
+def test_v21_e_zero_alloc_cycles_rt_bank_swap_retirement() raises:
+    """#055/#061: Verifies main-thread SampleBank preparation + O(1) zero-RT-alloc bank swaps
+    in `CyclesStemNode` & `AudioServer` with main-thread retirement via `_retire_ptr`."""
+    from flint.cycles.synth import Folder
+
+    def _make_synth_bank(folder_name: String, amp_i16: Int16, n_frames: Int) -> SampleBank:
+        var b = SampleBank("")
+        var pcm = List[Int16](length=n_frames, fill=Int16(0))
+        for i in range(n_frames):
+            pcm[i] = amp_i16 if (i & 1) == 0 else -amp_i16
+        b.clips.append(Clip(1, 48000, pcm^))
+        var files: List[String] = [folder_name + "/0.wav"]
+        var cids: List[Int] = [0]
+        b.folders.append(Folder(folder_name, files^, cids^))
+        return b^
+
+    # 1. Direct pointer-identity proof of ZERO heap copies/allocations in `CyclesStemNode.swap_staging_bank`
+    var stem = CyclesStemNode(48000, BUS_MUSIC)
+    assert_true(stem.load_pattern('setcps 2.0\nd1 $ s "bd*4"'))
+    assert_equal(stem.active_idx, 0)
+    var prep_bank = _make_synth_bank("kit_zero_alloc", Int16(8000), 256)
+    var expected_pcm_ptr = Int(prep_bank.clips[0].data.unsafe_ptr())
+    var swaps_0 = stem.rt_bank_swaps
+    assert_true(stem.swap_staging_bank(prep_bank))
+    assert_equal(stem.rt_bank_swaps, swaps_0 + 1)
+    var swapped_pcm_ptr = Int(stem._staging_engine_ptr()[unsafe_offset=0].bank.clips[0].data.unsafe_ptr())
+    assert_equal(
+        swapped_pcm_ptr,
+        expected_pcm_ptr,
+        "#055/#061 swap_staging_bank MUST move-swap in O(1) with ZERO heap allocation/copy!",
+    )
+    assert_equal(
+        len(stem._active_engine_ptr()[unsafe_offset=0].bank.clips),
+        0,
+        "#061 swap_staging_bank must NEVER mutate the live active engine!",
+    )
+
+    # 2. Full AudioServer main-thread preparation + lock-free RT O(1) swap + main-thread retirement
+    var srv = AudioServer(48000, 256)
+    var sid = srv.add_cycles_stem('setcps 4.0\nd1 $ s "bd*4"', BUS_MUSIC)
+    assert_true(sid >= 0)
+    _ = _render_offline_block(srv, 256)
+    _ = srv.drain_retired()
+
+    # 2a. Standalone bank hot-swap (`CMD_SWAP_STEM_BANK` -> `_RETIRE_BOX_STEM_BANK`)
+    var qbuf_rt = List[Float32](length=512, fill=Float32(0.0))
+    var bank1 = _make_synth_bank("kit_a", Int16(9000), 512)
+    assert_true(srv.swap_cycles_stem_bank(sid, bank1))
+    srv._rt_core()[].render_quantum(qbuf_rt, 256)
+    ref rt_stem = srv._rt_core()[].cycles_stem[sid]
+    assert_equal(rt_stem.active_idx, 0)
+    assert_equal(rt_stem.rt_bank_swaps, 1, "#055/#061 CMD_SWAP_STEM_BANK must execute zero-alloc swap on RT thread")
+    assert_equal(len(rt_stem.engine_a.bank.clips), 0, "#061 active engine_a must remain untouched on swap")
+    assert_true(rt_stem.engine_b.bank.clip_cached("kit_a", 0) >= 0)
+    var freed_1 = srv.drain_retired()
+    assert_true(freed_1 >= 1, "#055/#061 previous staging SampleBank must be retired & freed on main thread!")
+
+    # 2b. Quantized transition with merged bank (`CMD_TRANSITION_STEM` -> `_RETIRE_BOX_TRANSITION`)
+    var bank2 = _make_synth_bank("kit_b", Int16(12000), 512)
+    assert_true(
+        srv.transition_cycles_stem_with_bank(
+            sid, 'setcps 4.0\nd1 $ s "kit_b*4" # gain 0.8', bank2, Float32(0.125)
+        )
+    )
+    assert_true(
+        srv.caller_stem_banks[sid].clip_cached("kit_a", 0) >= 0
+        and srv.caller_stem_banks[sid].clip_cached("kit_b", 0) >= 0,
+        "#055/#061 AudioServer must merge SampleBanks strictly on the main thread before RT handoff",
+    )
+    srv._rt_core()[].render_quantum(qbuf_rt, 256)
+    assert_equal(rt_stem.rt_bank_swaps, 2, "#055/#061 CMD_TRANSITION_STEM must swap staging bank in O(1)")
+    assert_equal(len(rt_stem.engine_a.bank.clips), 0, "#061 live engine_a must stay untouched while staging engine_b")
+    assert_true(rt_stem.engine_b.bank.clip_cached("kit_a", 0) >= 0)
+    assert_true(rt_stem.engine_b.bank.clip_cached("kit_b", 0) >= 0)
+    var freed_2 = srv.drain_retired()
+    assert_true(freed_2 >= 1, "#055/#061 old Program & SampleBank must be retired & freed on main thread!")
+
+    # Render past cycle boundary + crossfade so active_idx flips 0 -> 1 and kit_b plays live
+    var total_energy = Float32(0.0)
+    for _ in range(90):
+        var blk = _render_offline_block(srv, 256)
+        for j in range(len(blk)):
+            total_energy += blk[j] * blk[j]
+    assert_equal(rt_stem.active_idx, 1, "#061 crossfade must flip active_idx from 0 -> 1")
+    assert_true(total_energy > Float32(1.0e-3), "#055/#061 swapped SampleBank clip must render audible audio")
+
+    # 2c. Hot-swap a third bank while active_idx == 1: live engine_b pointer MUST remain untouched!
+    var live_b_ptr_before = Int(rt_stem.engine_b.bank.clips[0].data.unsafe_ptr())
+    var live_b_count_before = len(rt_stem.engine_b.bank.clips)
+    var bank3 = _make_synth_bank("kit_c", Int16(10000), 256)
+    assert_true(srv.swap_cycles_stem_bank(sid, bank3))
+    srv._rt_core()[].render_quantum(qbuf_rt, 256)
+    assert_equal(rt_stem.rt_bank_swaps, 3)
+    assert_equal(
+        Int(rt_stem.engine_b.bank.clips[0].data.unsafe_ptr()),
+        live_b_ptr_before,
+        "#061 live engine_b bank buffer pointer must NEVER be mutated while active_idx == 1!",
+    )
+    assert_equal(len(rt_stem.engine_b.bank.clips), live_b_count_before)
+    assert_true(rt_stem.engine_a.bank.clip_cached("kit_a", 0) >= 0)
+    assert_true(rt_stem.engine_a.bank.clip_cached("kit_b", 0) >= 0)
+    assert_true(rt_stem.engine_a.bank.clip_cached("kit_c", 0) >= 0)
+    var freed_3 = srv.drain_retired()
+    assert_true(freed_3 >= 1, "#055/#061 retired engine_a staging bank must be freed on main thread!")
+
+    print("  [PASS] v21-E: Zero-RT-Alloc CyclesStemNode Bank Swap & Main-Thread Retirement (#055/#061)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E/v20-G Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E/v17-E/v18-E/v20-G/v21-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3348,4 +3456,5 @@ def main() raises:
     test_v17_e_cycles_active_telemetry_and_wsola_voip()
     test_v18_e_pure_planar_dsp_and_cycles_cutover()
     test_v20_g_flmix_preset_and_non_destructive_step_mute()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-14 v7..v20-G CUTOVERS PASSED!")
+    test_v21_e_zero_alloc_cycles_rt_bank_swap_retirement()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-15 v7..v21-E CUTOVERS PASSED!")
