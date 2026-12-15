@@ -23,6 +23,11 @@ from flint.physics.shapes_v5 import HeightfieldCollider
 from flint.procedural.noise import simplex2d
 from flint.procedural.shapes import HeightFn
 from flint.procedural.terrain_graph import TerrainField
+from flint.render.aaa_npr_cel import (
+    AAA_CEL_ENTRY_WORDS,
+    AAA_GLOBALS_CEL_COUNT_WORD,
+    AAA_GLOBALS_CEL_TABLE_WORD,
+)
 from flint.render.aaa_sky_atmosphere import emit_oct_encode_normal_spv
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
 from flint.render.aaa_vsm import emit_vsm_pcss_shadow
@@ -1527,18 +1532,76 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var tip_col = GpuVec3(tint.x() * tip_r, tint.y() * tip_g, tint.z() * tip_b)
     var albedo = mix_vec3(tint * Float32(0.55), tip_col, h_frac)
 
-    # Two-sided wrapped Lambertian diffuse + backlit subsurface leaf transmission (+ cel ramp for species >= 3)
+    # Two-sided wrapped Lambertian diffuse + backlit subsurface leaf transmission (+ live AaaCelParams ramp for species >= 3)
     var ndl_raw = dot(n, sun_dir)
     var wrap_bias = select_f(is_fern, dsl.f32(0.45), dsl.f32(0.35))
     var wrap_ndl_pbr = clamp_f((max_f(ndl_raw, dsl.f32(0.0) - ndl_raw) + wrap_bias) * Float32(0.74), Float32(0.0), Float32(1.0))
-    var cel_ndl = select_f(wrap_ndl_pbr.gt(Float32(0.48)), dsl.f32(1.0), dsl.f32(0.32))
-    var wrap_ndl = select_f(is_cel, cel_ndl, wrap_ndl_pbr)
     var back_cos = clamp_f(dot(v_dir, dsl.vec3_const(0.0, 0.0, 0.0) - sun_dir), Float32(0.0), Float32(1.0))
     var sss_gain = select_f(is_fern, dsl.f32(0.78), select_f(is_reed, dsl.f32(0.35), dsl.f32(0.55)))
     var sss = pow_f(back_cos, dsl.f32(3.0)) * (Float32(0.25) + Float32(0.75) * h_frac) * sss_gain
 
-    var direct = sun_rgb * ((wrap_ndl * Float32(0.318309886) + sss) * vsm_vis)
-    var lit = albedo * (direct + sky_amb * Float32(0.85)) * root_ao
+    var direct = sun_rgb * ((wrap_ndl_pbr * Float32(0.318309886) + sss) * vsm_vis)
+    var lit_pbr = albedo * (direct + sky_amb * Float32(0.85)) * root_ao
+
+    # Read companion `AaaCelParams` table from `b_globals` (`AAA_GLOBALS_CEL_COUNT_WORD` / `AAA_GLOBALS_CEL_TABLE_WORD`)
+    # so stylized cel botanical blades (`species >= 3`) share authored shadow threshold, feather, SSS shadow tint,
+    # ambient floor, and stepped Fresnel rim light with hero cel characters (#015).
+    var lit_r = dsl.var_f32(lit_pbr.x())
+    var lit_g = dsl.var_f32(lit_pbr.y())
+    var lit_b = dsl.var_f32(lit_pbr.z())
+    dsl.if_then(is_cel)
+    var n_cel = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_CEL_COUNT_WORD)))
+    var has_cel = n_cel.ne(UInt32(0))
+    var cel_thresh = dsl.var_f32_const(0.48)
+    var cel_feather = dsl.var_f32_const(0.015)
+    var cel_amb = dsl.var_f32_const(0.32)
+    var cel_sh_r = dsl.var_f32_const(0.58)
+    var cel_sh_g = dsl.var_f32_const(0.40)
+    var cel_sh_b = dsl.var_f32_const(0.44)
+    var cel_rim_r = dsl.var_f32_const(0.0)
+    var cel_rim_g = dsl.var_f32_const(0.0)
+    var cel_rim_b = dsl.var_f32_const(0.0)
+    var cel_rim_pow = dsl.var_f32_const(3.5)
+    var cel_rim_th = dsl.var_f32_const(0.65)
+    dsl.if_then(has_cel)
+    var sp_off = species - UInt32(3)
+    var max_idx = n_cel - UInt32(1)
+    var cel_idx = GpuU32(dsl.mod_addr, raw[].umin(sp_off.id, max_idx.id))
+    var e_off = dsl.u32(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)) + cel_idx * UInt32(AAA_CEL_ENTRY_WORDS)
+    cel_sh_r.set(b_globals.load_f32(e_off + UInt32(2)))
+    cel_sh_g.set(b_globals.load_f32(e_off + UInt32(3)))
+    cel_sh_b.set(b_globals.load_f32(e_off + UInt32(4)))
+    cel_thresh.set(b_globals.load_f32(e_off + UInt32(5)))
+    cel_feather.set(max_f(b_globals.load_f32(e_off + UInt32(6)), Float32(0.001)))
+    cel_rim_r.set(b_globals.load_f32(e_off + UInt32(7)))
+    cel_rim_g.set(b_globals.load_f32(e_off + UInt32(8)))
+    cel_rim_b.set(b_globals.load_f32(e_off + UInt32(9)))
+    cel_rim_pow.set(max_f(b_globals.load_f32(e_off + UInt32(10)), Float32(0.5)))
+    cel_rim_th.set(clamp_f(b_globals.load_f32(e_off + UInt32(11)), Float32(0.05), Float32(0.98)))
+    cel_amb.set(max_f(b_globals.load_f32(e_off + UInt32(23)), Float32(0.02)))
+    dsl.end_if()
+    var cel_sig = wrap_ndl_pbr * vsm_vis
+    var c_th = cel_thresh.get()
+    var c_fe = cel_feather.get()
+    var c_t = clamp_f((cel_sig - (c_th - c_fe)) / (c_fe * Float32(2.0)), Float32(0.0), Float32(1.0))
+    var c_step = c_t * c_t * (Float32(3.0) - c_t * Float32(2.0))
+    var sh_tint = GpuVec3(cel_sh_r.get(), cel_sh_g.get(), cel_sh_b.get()) * cel_amb.get()
+    var cel_band = mix_vec3(sh_tint, dsl.vec3_const(1.0, 1.0, 1.0), c_step)
+    var ndv_abs = clamp_f(max_f(dot(n, v_dir), dsl.f32(0.0) - dot(n, v_dir)), Float32(0.0), Float32(1.0))
+    var rim_f = pow_f(max_f(dsl.f32(1.0) - ndv_abs, Float32(0.0)), cel_rim_pow.get())
+    var rim_mask = select_f(rim_f.gt(cel_rim_th.get()), dsl.f32(1.0), dsl.f32(0.0)) * c_step * h_frac
+    var rim_add = GpuVec3(cel_rim_r.get(), cel_rim_g.get(), cel_rim_b.get()) * rim_mask
+    var key_rad = sun_rgb * Float32(0.318309886) + sky_amb * Float32(0.65)
+    var lit_cel = GpuVec3(
+        albedo.x() * cel_band.x() * key_rad.x() * root_ao + rim_add.x(),
+        albedo.y() * cel_band.y() * key_rad.y() * root_ao + rim_add.y(),
+        albedo.z() * cel_band.z() * key_rad.z() * root_ao + rim_add.z(),
+    )
+    lit_r.set(lit_cel.x())
+    lit_g.set(lit_cel.y())
+    lit_b.set(lit_cel.z())
+    dsl.end_if()
+    var lit = GpuVec3(lit_r.get(), lit_g.get(), lit_b.get())
 
     var pix = py * render_w + px
     var h_off = b_hdr.base_word(pix)

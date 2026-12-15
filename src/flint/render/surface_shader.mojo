@@ -614,7 +614,7 @@ struct SurfaceShader(Copyable, Movable):
             road_paint_orm_v,
             false_b,
             m[].uint(0x3F),
-            enable_ray_query=enable_ray_query,
+            enable_ray_query=use_rq,
             is_all=False,
             emit_clearcoat=True,
             emit_iridescence=multilobe,

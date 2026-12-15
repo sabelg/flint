@@ -11,7 +11,7 @@
 """
 from std.collections import List
 from std.math import max, min, sqrt, tan
-from std.memory import Pointer
+from std.memory import Pointer, bitcast
 from flint.assets.city_gis import (
     HttpRangeRequest,
     TileBatchMetadata,
@@ -29,6 +29,7 @@ from flint.assets.virtual_mesh_pack import (
     FlvmClusterTocEntry,
     FlvmPackedMeshletArchive,
     decode_flvm_cluster_slice,
+    decode_flvm_page_words_slice,
     pack_flvm_meshlets_compressed,
     read_flvm_range,
     unpack_flvm_meshlets_compressed,
@@ -36,6 +37,7 @@ from flint.assets.virtual_mesh_pack import (
 from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Mat4, Vec3
 from flint.platform.os import read_bytes
+from flint.render.aaa_visbuffer import AAA_FLVM_RESIDENCY_WORDS
 from flint.render.render_world import RenderInstancePacket, RenderWorld, ScalableRenderer
 
 
@@ -449,6 +451,7 @@ struct VirtualMeshStreamer(Copyable, Movable):
     var gpu_page_pool_uploads: Int
     var gpu_page_pool_evictions: Int
     var flmp_compressed_bytes: Int
+    var flmp_zero_repack_uploads: Int
 
     def __init__(out self, toc: FlvmArchiveToc, budget_bytes: Int = 64 * 1024 * 1024):
         self.toc = toc.copy()
@@ -471,6 +474,7 @@ struct VirtualMeshStreamer(Copyable, Movable):
         self.gpu_page_pool_uploads = 0
         self.gpu_page_pool_evictions = 0
         self.flmp_compressed_bytes = 0
+        self.flmp_zero_repack_uploads = 0
 
     def bind_gpu_page_pool(mut self, mut renderer: ScalableRenderer, page_words: Int = 4096) -> Bool:
         """Binds this streamer to `FlintAaaVulkanRenderer`'s persistent `DEVICE_LOCAL` `FLVM` page-pool
@@ -504,7 +508,7 @@ struct VirtualMeshStreamer(Copyable, Movable):
             var slot = self.gpu_page_slots[toc_idx]
             if renderer.uses_vulkan():
                 var empty_pay = List[UInt32]()
-                var empty_res = List[UInt32](length=4, fill=0)
+                var empty_res = List[UInt32](length=AAA_FLVM_RESIDENCY_WORDS, fill=0)
                 _ = renderer.gpu_slot[0].upload_flvm_page_slot_async(slot, empty_pay, empty_res)
             self.gpu_page_slots[toc_idx] = -1
             self.cluster_mesh_ids[toc_idx] = -1
@@ -536,17 +540,46 @@ struct VirtualMeshStreamer(Copyable, Movable):
             self.arena.touch(toc_idx, self.frame_counter)
             return True
         var entry = self.toc.entries[toc_idx]
-        var built = _build_cluster_native_mesh(entry, slice_bytes, local_off)
-        if not built[0]:
-            return False
         var eff_mat = (
             entry.material_id
             if (entry.material_id >= 0 and entry.material_id < len(renderer.materials))
             else max(0, default_mat_id)
         )
         if self.use_gpu_page_pool and renderer.uses_vulkan():
-            # Persistent GPU `FLVM` page-pool + `FLMP` delta+LZ4 compressed meshlet path (#003/#065):
-            # zero `register_mesh` / `remove_mesh` churn!
+            # Persistent GPU `FLVM` page-pool path (#003/#065):
+            # Prefer offline-cooked `FLMP` GPU page words directly (zero runtime pack+unpack churn!).
+            var pay_words: List[UInt32]
+            var page_tris: Int
+            var ml_cnt = 1
+            var comp_bytes: Int
+            var cone_axis = Vec3(0.0, 1.0, 0.0)
+            var cone_sin = Float32(2.0)
+            var used_zero_repack = False
+            var dec_page = decode_flvm_page_words_slice(slice_bytes, local_off, entry)
+            if dec_page[0] and len(dec_page[1]) > 0 and dec_page[2] > 0:
+                pay_words = dec_page[1].copy()
+                page_tris = dec_page[2]
+                comp_bytes = dec_page[4]
+                cone_axis = dec_page[5]
+                cone_sin = dec_page[6]
+                used_zero_repack = True
+            else:
+                var built_fb = _build_cluster_native_mesh(entry, slice_bytes, local_off)
+                if not built_fb[0]:
+                    return False
+                var flmp = pack_flvm_meshlets_compressed(built_fb[1])
+                comp_bytes = len(flmp.compressed_bytes)
+                ml_cnt = max(1, flmp.meshlet_count)
+                var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
+                var packed_page = (
+                    pack_flvm_page_words(built_fb[1], dec_flmp[2], dec_flmp[3])
+                    if (dec_flmp[0] and flmp.meshlet_count == 1 and len(dec_flmp[2]) > 0 and len(dec_flmp[3]) > 0)
+                    else pack_flvm_page_words(built_fb[1])
+                )
+                pay_words = packed_page[0].copy()
+                page_tris = packed_page[1]
+            if len(pay_words) == 0 or page_tris <= 0:
+                return False
             var evicted = List[Int]()
             var ok = self.arena.insert_collecting_evictions(
                 toc_idx, entry.page_count, entry.byte_length, self.frame_counter, evicted, pin_forever=pin_forever
@@ -556,26 +589,20 @@ struct VirtualMeshStreamer(Copyable, Movable):
             if not ok or len(self.free_gpu_page_slots) == 0:
                 return False
             var page_slot = self.free_gpu_page_slots.pop()
-            var flmp = pack_flvm_meshlets_compressed(built[1])
-            var comp_bytes = len(flmp.compressed_bytes)
-            var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
-            # Emit exact 8-word page header + micro-indices + quantized vertices ABI consumed by
-            # `visbuffer_packed_meshlet_vertex_shader` (`aaa_visbuffer.mojo`, #003/#065)!
-            var packed_page = (
-                pack_flvm_page_words(built[1], dec_flmp[2], dec_flmp[3])
-                if (dec_flmp[0] and flmp.meshlet_count == 1 and len(dec_flmp[2]) > 0 and len(dec_flmp[3]) > 0)
-                else pack_flvm_page_words(built[1])
-            )
-            var pay_words = packed_page[0].copy()
-            var page_tris = packed_page[1]
-            if len(pay_words) == 0 or page_tris <= 0:
-                self.free_gpu_page_slots.append(page_slot)
-                return False
-            var res_words = List[UInt32](capacity=4)
+            # 12-word (`AAA_FLVM_RESIDENCY_WORDS`) residency entry with real sphere + cone bounds (#003/#065)
+            var res_words = List[UInt32](capacity=AAA_FLVM_RESIDENCY_WORDS)
             res_words.append(UInt32(toc_idx))
-            res_words.append(UInt32(page_tris & 0xFFFF) | (UInt32(max(1, flmp.meshlet_count) & 0xFFFF) << UInt32(16)))
+            res_words.append(UInt32(page_tris & 0xFFFF) | (UInt32(ml_cnt & 0xFFFF) << UInt32(16)))
             res_words.append(UInt32(len(pay_words) * 4))
             res_words.append(UInt32(1) | (UInt32(eff_mat & 0xFFFF) << UInt32(16)))
+            res_words.append(bitcast[DType.uint32](entry.bounds_center.x))
+            res_words.append(bitcast[DType.uint32](entry.bounds_center.y))
+            res_words.append(bitcast[DType.uint32](entry.bounds_center.z))
+            res_words.append(bitcast[DType.uint32](max(Float32(1e-4), entry.bounds_radius)))
+            res_words.append(bitcast[DType.uint32](cone_axis.x))
+            res_words.append(bitcast[DType.uint32](cone_axis.y))
+            res_words.append(bitcast[DType.uint32](cone_axis.z))
+            res_words.append(bitcast[DType.uint32](cone_sin))
             if not renderer.gpu_slot[0].upload_flvm_page_slot_async(page_slot, pay_words, res_words):
                 self.free_gpu_page_slots.append(page_slot)
                 return False
@@ -584,9 +611,14 @@ struct VirtualMeshStreamer(Copyable, Movable):
             self.cluster_mat_ids[toc_idx] = eff_mat
             self.resident_gpu_bytes += entry.byte_length
             self.flmp_compressed_bytes += comp_bytes
+            if used_zero_repack:
+                self.flmp_zero_repack_uploads += 1
             self.total_loads += 1
             self.gpu_page_pool_uploads += 1
             return True
+        var built = _build_cluster_native_mesh(entry, slice_bytes, local_off)
+        if not built[0]:
+            return False
         var mid = renderer.register_mesh(built[1], eff_mat, build_lods=False)
         if mid < 0:
             return False

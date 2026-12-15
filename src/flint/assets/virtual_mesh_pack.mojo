@@ -13,6 +13,8 @@ from std.ffi import external_call
 from std.math import abs, floor, max, min, sqrt
 from std.memory import bitcast
 from flint.assets.meshlet import (
+    FLVM_PAGE_HEADER_WORDS,
+    PACKED_VERTEX_BYTES,
     PackedMeshletBuffer,
     clusterize_triangles,
     pack_clusterized_meshlets,
@@ -26,10 +28,11 @@ from flint.platform.os import EINTR, close_fd, last_errno, open_read
 
 
 comptime FLVM_MAGIC: String = "FLVM"
-comptime FLVM_VERSION: UInt32 = 2
+comptime FLVM_VERSION: UInt32 = 3
 comptime FLVM_PAGE_BYTES: Int = 4096
 comptime _QUANT14_MAX: Float32 = 16383.0
 comptime _FLVM_FLAG_HAS_UV: UInt8 = 0x01
+comptime _FLMP_CLUSTER_HDR_BYTES: Int = 36
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +221,129 @@ def quantize_cluster_payload(c: VirtualCluster) -> List[UInt8]:
     return buf^
 
 
+def _pack_f16_le_flmp(v: Float32) -> Tuple[UInt8, UInt8]:
+    var h = Float16(v)
+    var bits = bitcast[DType.uint16, 1](SIMD[DType.float16, 1](h))[0]
+    return (UInt8(bits & UInt16(0xFF)), UInt8((bits >> UInt16(8)) & UInt16(0xFF)))
+
+
+def _unpack_f16_le_flmp(lo: UInt8, hi: UInt8) -> Float32:
+    var bits = UInt16(lo) | (UInt16(hi) << UInt16(8))
+    var h = bitcast[DType.float16, 1](SIMD[DType.uint16, 1](bits))[0]
+    return Float32(h)
+
+
+def pack_cluster_flmp_payload(c: VirtualCluster) -> List[UInt8]:
+    """Cooks a `VirtualCluster` (`<=255v/255t`) offline into an LZ4-compressed GPU-ready `FLMP`
+    page-words payload (`FLVM_PAGE_HEADER_WORDS` + `3 B/tri` micro-indices + `12 B/vert` quantized
+    vertices + normal cone), eliminating runtime pack+unpack churn during streaming (#003/#065)."""
+    var nv = c.vertex_count()
+    var nt = c.triangle_count()
+    if nv <= 0 or nt <= 0 or nv > 255 or nt > 255:
+        return quantize_cluster_payload(c)
+    var has_n = len(c.normals) >= nv * 3
+    var has_uv = len(c.texcoords) >= nv * 2
+
+    var aabb_min = Vec3(1.0e30, 1.0e30, 1.0e30)
+    var aabb_max = Vec3(-1.0e30, -1.0e30, -1.0e30)
+    for vi in range(nv):
+        var b = vi * 3
+        var px = c.positions[b]
+        var py = c.positions[b + 1]
+        var pz = c.positions[b + 2]
+        aabb_min = Vec3(min(aabb_min.x, px), min(aabb_min.y, py), min(aabb_min.z, pz))
+        aabb_max = Vec3(max(aabb_max.x, px), max(aabb_max.y, py), max(aabb_max.z, pz))
+    var ext = aabb_max - aabb_min
+    var inv_x = Float32(65535.0) / max(Float32(1.0e-6), ext.x)
+    var inv_y = Float32(65535.0) / max(Float32(1.0e-6), ext.y)
+    var inv_z = Float32(65535.0) / max(Float32(1.0e-6), ext.z)
+
+    var nb_i = nt * 3
+    var mi_words = (nb_i + 3) // 4
+    var nb_v = nv * PACKED_VERTEX_BYTES
+    var vtx_words = (nb_v + 3) // 4
+    var mi_byte_off = FLVM_PAGE_HEADER_WORDS * 4
+    var vtx_word_off = FLVM_PAGE_HEADER_WORDS + mi_words
+    var total_words = FLVM_PAGE_HEADER_WORDS + mi_words + vtx_words
+
+    # Build exact GPU page bytes (8-word header + micro-indices + 12 B/vert quantized vertices)
+    var raw = List[UInt8](capacity=total_words * 4)
+    _put_f32(raw, aabb_min.x)
+    _put_f32(raw, aabb_min.y)
+    _put_f32(raw, aabb_min.z)
+    _put_f32(raw, ext.x)
+    _put_f32(raw, ext.y)
+    _put_f32(raw, ext.z)
+    _put_u32(raw, UInt32(vtx_word_off))
+    _put_u32(raw, UInt32(mi_byte_off))
+    for k in range(nb_i):
+        raw.append(UInt8(c.indices[k] & 0xFF))
+    while len(raw) < vtx_word_off * 4:
+        raw.append(UInt8(0))
+    for vi in range(nv):
+        var b = vi * 3
+        var qx = UInt16(max(0, min(65535, Int(floor((c.positions[b] - aabb_min.x) * inv_x + Float32(0.5))))))
+        var qy = UInt16(max(0, min(65535, Int(floor((c.positions[b + 1] - aabb_min.y) * inv_y + Float32(0.5))))))
+        var qz = UInt16(max(0, min(65535, Int(floor((c.positions[b + 2] - aabb_min.z) * inv_z + Float32(0.5))))))
+        _put_u16(raw, qx); _put_u16(raw, qy); _put_u16(raw, qz)
+        var nrm = Vec3(c.normals[b], c.normals[b + 1], c.normals[b + 2]) if has_n else Vec3(0.0, 1.0, 0.0)
+        var oct = encode_oct_snorm8(nrm)
+        raw.append(oct[0]); raw.append(oct[1])
+        var u = c.texcoords[vi * 2] if has_uv else Float32(0.0)
+        var v = c.texcoords[vi * 2 + 1] if has_uv else Float32(0.0)
+        var hu = _pack_f16_le_flmp(u)
+        var hv = _pack_f16_le_flmp(v)
+        raw.append(hu[0]); raw.append(hu[1])
+        raw.append(hv[0]); raw.append(hv[1])
+    while len(raw) < total_words * 4:
+        raw.append(UInt8(0))
+
+    # Compute cluster normal cone (axis, sin(half_angle)) for GPU cone culling (#003/#065)
+    var tri_normals = List[Vec3](capacity=nt)
+    var n_sum = Vec3(0.0, 0.0, 0.0)
+    for ti in range(nt):
+        var i0 = c.indices[ti * 3]
+        var i1 = c.indices[ti * 3 + 1]
+        var i2 = c.indices[ti * 3 + 2]
+        var p0 = Vec3(c.positions[i0 * 3], c.positions[i0 * 3 + 1], c.positions[i0 * 3 + 2])
+        var p1 = Vec3(c.positions[i1 * 3], c.positions[i1 * 3 + 1], c.positions[i1 * 3 + 2])
+        var p2 = Vec3(c.positions[i2 * 3], c.positions[i2 * 3 + 1], c.positions[i2 * 3 + 2])
+        var cr = (p1 - p0).cross(p2 - p0)
+        var tn = cr.normalized() if cr.length_squared() > Float32(1.0e-12) else Vec3(0.0, 1.0, 0.0)
+        tri_normals.append(tn)
+        n_sum = n_sum + tn
+    var cone_axis = Vec3(0.0, 1.0, 0.0)
+    var cone_sin = Float32(2.0)
+    if n_sum.length_squared() > Float32(1.0e-6):
+        cone_axis = n_sum.normalized()
+        var mindp = Float32(1.0)
+        for ti in range(nt):
+            mindp = min(mindp, cone_axis.dot(tri_normals[ti]))
+        cone_sin = (
+            sqrt(max(Float32(0.0), Float32(1.0) - mindp * mindp))
+            if mindp > Float32(0.0)
+            else Float32(2.0)
+        )
+
+    var comp = lz4_pack(raw)
+    var out = List[UInt8](capacity=_FLMP_CLUSTER_HDR_BYTES + len(comp))
+    out.append(UInt8(70)); out.append(UInt8(76)); out.append(UInt8(77)); out.append(UInt8(80))  # "FLMP"
+    _put_u16(out, UInt16(nv))
+    _put_u16(out, UInt16(nt))
+    out.append(_FLVM_FLAG_HAS_UV if has_uv else UInt8(0))
+    out.append(UInt8(0))
+    _put_u16(out, UInt16(0))
+    _put_u32(out, UInt32(total_words))
+    _put_u32(out, UInt32(len(comp)))
+    _put_f32(out, cone_axis.x)
+    _put_f32(out, cone_axis.y)
+    _put_f32(out, cone_axis.z)
+    _put_f32(out, cone_sin)
+    for bi in range(len(comp)):
+        out.append(comp[bi])
+    return out^
+
+
 # ---------------------------------------------------------------------------
 # 3. 4 KB-Aligned Static Byte-Range `.flvm` Container
 # ---------------------------------------------------------------------------
@@ -310,14 +436,14 @@ def pack_flvm(dag: VirtualMeshDag) -> List[UInt8]:
             order[j] = oi; hkeys[j] = hi; sort_keys[j] = si
         gap //= 2
 
-    # Quantize payloads in Hilbert order
+    # Cook GPU-ready `FLMP` page-words payloads offline in Hilbert order (#003/#065)
     var payloads = List[List[UInt8]](capacity=nc)
     var toc_bytes = _FLVM_HEADER_BYTES + nc * _FLVM_TOC_ENTRY_BYTES
     var payload_start = ((toc_bytes + FLVM_PAGE_BYTES - 1) // FLVM_PAGE_BYTES) * FLVM_PAGE_BYTES
     var cur_off = payload_start
     var offsets = List[Int](capacity=nc)
     for k in range(nc):
-        var p = quantize_cluster_payload(dag.clusters[order[k]])
+        var p = pack_cluster_flmp_payload(dag.clusters[order[k]])
         offsets.append(cur_off)
         cur_off += len(p)
         payloads.append(p^)
@@ -380,7 +506,7 @@ def _parse_flvm_toc_checked(data: List[UInt8], archive_size: Int) -> Tuple[Bool,
     if data[0] != 70 or data[1] != 76 or data[2] != 86 or data[3] != 77:
         return (False, toc^)
     toc.version = _get_u32(data, 4)
-    if toc.version != 1 and toc.version != 2:
+    if toc.version != 1 and toc.version != 2 and toc.version != 3:
         return (False, toc^)
     toc.page_size = Int(_get_u32(data, 8))
     var nc = Int(_get_u32(data, 12))
@@ -515,7 +641,7 @@ def parse_flvm_toc_from_file(flvm_path: String) -> Tuple[Bool, FlvmArchiveToc]:
     if hdr[0] != 70 or hdr[1] != 76 or hdr[2] != 86 or hdr[3] != 77:
         return (False, FlvmArchiveToc())
     var ver = _get_u32(hdr, 4)
-    if ver != 1 and ver != 2:
+    if ver != 1 and ver != 2 and ver != 3:
         return (False, FlvmArchiveToc())
     var nc = Int(_get_u32(hdr, 12))
     if nc < 0 or nc > 4_000_000:
@@ -529,18 +655,128 @@ def parse_flvm_toc_from_file(flvm_path: String) -> Tuple[Bool, FlvmArchiveToc]:
     return _parse_flvm_toc_checked(toc_bytes, fsize)
 
 
+def decode_flvm_page_words_slice(
+    buf: List[UInt8],
+    local_off: Int,
+    entry: FlvmClusterTocEntry,
+) -> Tuple[Bool, List[UInt32], Int, Int, Int, Vec3, Float32]:
+    """Zero-repack decoder for offline-cooked `FLMP` GPU page payloads (#003/#065).
+    Returns `(ok, page_words, tri_count, vert_count, compressed_bytes, cone_axis, cone_sin)`."""
+    var empty = List[UInt32]()
+    if (
+        local_off < 0
+        or local_off > len(buf)
+        or entry.byte_length < _FLMP_CLUSTER_HDR_BYTES
+        or entry.byte_length > len(buf) - local_off
+    ):
+        return (False, empty^, 0, 0, 0, Vec3(0.0, 1.0, 0.0), Float32(2.0))
+    if (
+        buf[local_off] != UInt8(70)
+        or buf[local_off + 1] != UInt8(76)
+        or buf[local_off + 2] != UInt8(77)
+        or buf[local_off + 3] != UInt8(80)
+    ):
+        return (False, empty^, 0, 0, 0, Vec3(0.0, 1.0, 0.0), Float32(2.0))
+    var nv = Int(_get_u16(buf, local_off + 4))
+    var nt = Int(_get_u16(buf, local_off + 6))
+    var total_words = Int(_get_u32(buf, local_off + 12))
+    var comp_len = Int(_get_u32(buf, local_off + 16))
+    if (
+        nv <= 0
+        or nt <= 0
+        or total_words < FLVM_PAGE_HEADER_WORDS
+        or comp_len <= 0
+        or _FLMP_CLUSTER_HDR_BYTES + comp_len != entry.byte_length
+    ):
+        return (False, empty^, 0, 0, 0, Vec3(0.0, 1.0, 0.0), Float32(2.0))
+    var cone_axis = Vec3(
+        _get_f32(buf, local_off + 20),
+        _get_f32(buf, local_off + 24),
+        _get_f32(buf, local_off + 28),
+    )
+    var cone_sin = _get_f32(buf, local_off + 32)
+    var comp = List[UInt8](capacity=comp_len)
+    var c0 = local_off + _FLMP_CLUSTER_HDR_BYTES
+    for bi in range(comp_len):
+        comp.append(buf[c0 + bi])
+    var raw = lz4_unpack(comp)
+    if len(raw) < total_words * 4:
+        return (False, empty^, 0, 0, 0, Vec3(0.0, 1.0, 0.0), Float32(2.0))
+    var words = List[UInt32](capacity=total_words)
+    for wi in range(total_words):
+        words.append(_get_u32(raw, wi * 4))
+    return (True, words^, nt, nv, comp_len, cone_axis, cone_sin)
+
+
 def decode_flvm_cluster_slice(
     buf: List[UInt8],
     local_off: Int,
     entry: FlvmClusterTocEntry,
 ) -> Tuple[Bool, List[Float32], List[Float32], List[Float32], List[Int]]:
-    """Decodes one quantized cluster (positions, normals, optional Float32 UVs, indices) from a buffer slice."""
+    """Decodes one quantized cluster (offline `FLMP` v3 or legacy 14-bit v1/v2) from a buffer slice."""
     var pos = List[Float32]()
     var nrm = List[Float32]()
     var uvs = List[Float32]()
     var idx = List[Int]()
     if local_off < 0 or local_off > len(buf) or entry.byte_length < 6 or entry.byte_length > len(buf) - local_off:
         return (False, pos^, nrm^, uvs^, idx^)
+
+    # v3 offline-cooked `FLMP` GPU page payload path
+    if (
+        entry.byte_length >= _FLMP_CLUSTER_HDR_BYTES
+        and buf[local_off] == UInt8(70)
+        and buf[local_off + 1] == UInt8(76)
+        and buf[local_off + 2] == UInt8(77)
+        and buf[local_off + 3] == UInt8(80)
+    ):
+        var dec_p = decode_flvm_page_words_slice(buf, local_off, entry)
+        if dec_p[0]:
+            ref words = dec_p[1]
+            var nt_p = dec_p[2]
+            var nv_p = dec_p[3]
+            var has_uv_p = (buf[local_off + 8] & _FLVM_FLAG_HAS_UV) != 0
+            var min_x = bitcast[DType.float32](words[0])
+            var min_y = bitcast[DType.float32](words[1])
+            var min_z = bitcast[DType.float32](words[2])
+            var ext_x = bitcast[DType.float32](words[3])
+            var ext_y = bitcast[DType.float32](words[4])
+            var ext_z = bitcast[DType.float32](words[5])
+            var v_off = Int(words[6])
+            var mi_off = Int(words[7])
+            if v_off + nv_p * 3 > len(words) or ((mi_off + nt_p * 3 + 3) >> 2) > len(words):
+                return (False, pos^, nrm^, uvs^, idx^)
+            var inv16 = Float32(1.0 / 65535.0)
+            pos = List[Float32](capacity=nv_p * 3)
+            nrm = List[Float32](capacity=nv_p * 3)
+            if has_uv_p:
+                uvs = List[Float32](capacity=nv_p * 2)
+            for vi in range(nv_p):
+                var vw = v_off + vi * 3
+                var w0 = words[vw]
+                var w1 = words[vw + 1]
+                var w2 = words[vw + 2]
+                var qx = Float32(Int(w0 & UInt32(0xFFFF))) * inv16
+                var qy = Float32(Int(w0 >> UInt32(16))) * inv16
+                var qz = Float32(Int(w1 & UInt32(0xFFFF))) * inv16
+                pos.append(min_x + qx * ext_x)
+                pos.append(min_y + qy * ext_y)
+                pos.append(min_z + qz * ext_z)
+                var bx = UInt8((w1 >> UInt32(16)) & UInt32(0xFF))
+                var by = UInt8((w1 >> UInt32(24)) & UInt32(0xFF))
+                var n = decode_oct_snorm8(bx, by)
+                nrm.append(n.x); nrm.append(n.y); nrm.append(n.z)
+                if has_uv_p:
+                    uvs.append(_unpack_f16_le_flmp(UInt8(w2 & UInt32(0xFF)), UInt8((w2 >> UInt32(8)) & UInt32(0xFF))))
+                    uvs.append(_unpack_f16_le_flmp(UInt8((w2 >> UInt32(16)) & UInt32(0xFF)), UInt8((w2 >> UInt32(24)) & UInt32(0xFF))))
+            idx = List[Int](capacity=nt_p * 3)
+            for k in range(nt_p * 3):
+                var bpos = mi_off + k
+                var wi = bpos >> 2
+                var v_idx = Int((words[wi] >> UInt32((bpos & 3) * 8)) & UInt32(0xFF))
+                if v_idx < 0 or v_idx >= nv_p:
+                    return (False, List[Float32](), List[Float32](), List[Float32](), List[Int]())
+                idx.append(v_idx)
+            return (True, pos^, nrm^, uvs^, idx^)
 
     var nv = Int(_get_u16(buf, local_off))
     var nt = Int(_get_u16(buf, local_off + 2))

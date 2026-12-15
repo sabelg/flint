@@ -89,6 +89,12 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var hist_out_off = s.push_word(4)
     var scratch_out_off = s.push_word(5)
     var frame_idx = s.push_word(6)
+    var prev_w_raw = s.push_word(7)
+    var prev_h_raw = s.push_word(8)
+    var prev_w_u = s.select_u(s.ine(prev_w_raw, s.uint(0)), prev_w_raw, w_u)
+    var prev_h_u = s.select_u(s.ine(prev_h_raw, s.uint(0)), prev_h_raw, h_u)
+    var pfw = s.float_from_uint(prev_w_u)
+    var pfh = s.float_from_uint(prev_h_u)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
     var pix_idx = s.iadd(s.imul(py, w_u), px)
@@ -239,12 +245,12 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
         if attempt == 0:
             in_b = cand_in
         s.begin_if(in_b)
-        var hfx = s.nclamp(s.fsub(s.fmul(tu, fw), s.float(0.5)), s.float(0.0), s.fsub(fw, s.float(1.0)))
-        var hfy = s.nclamp(s.fsub(s.fmul(tv, fh), s.float(0.5)), s.float(0.0), s.fsub(fh, s.float(1.0)))
-        var hx0 = s.umin(s.isub(w_u, s.uint(1)), s.saturate_uint(s.ffloor(hfx)))
-        var hy0 = s.umin(s.isub(h_u, s.uint(1)), s.saturate_uint(s.ffloor(hfy)))
-        var hx1 = s.umin(s.isub(w_u, s.uint(1)), s.iadd(hx0, s.uint(1)))
-        var hy1 = s.umin(s.isub(h_u, s.uint(1)), s.iadd(hy0, s.uint(1)))
+        var hfx = s.nclamp(s.fsub(s.fmul(tu, pfw), s.float(0.5)), s.float(0.0), s.fsub(pfw, s.float(1.0)))
+        var hfy = s.nclamp(s.fsub(s.fmul(tv, pfh), s.float(0.5)), s.float(0.0), s.fsub(pfh, s.float(1.0)))
+        var hx0 = s.umin(s.isub(prev_w_u, s.uint(1)), s.saturate_uint(s.ffloor(hfx)))
+        var hy0 = s.umin(s.isub(prev_h_u, s.uint(1)), s.saturate_uint(s.ffloor(hfy)))
+        var hx1 = s.umin(s.isub(prev_w_u, s.uint(1)), s.iadd(hx0, s.uint(1)))
+        var hy1 = s.umin(s.isub(prev_h_u, s.uint(1)), s.iadd(hy0, s.uint(1)))
         var tx_f = s.nclamp(s.fsub(hfx, s.float_from_uint(hx0)), s.float(0.0), s.float(1.0))
         var ty_f = s.nclamp(s.fsub(hfy, s.float_from_uint(hy0)), s.float(0.0), s.float(1.0))
         var ox_f = s.fsub(s.float(1.0), tx_f)
@@ -252,10 +258,10 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
         var w00 = s.fmul(ox_f, oy_f); var w10 = s.fmul(tx_f, oy_f)
         var w01 = s.fmul(ox_f, ty_f); var w11 = s.fmul(tx_f, ty_f)
 
-        var b00 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, w_u), hx0), s.uint(4)))
-        var b10 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, w_u), hx1), s.uint(4)))
-        var b01 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, w_u), hx0), s.uint(4)))
-        var b11 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, w_u), hx1), s.uint(4)))
+        var b00 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, prev_w_u), hx0), s.uint(4)))
+        var b10 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, prev_w_u), hx1), s.uint(4)))
+        var b01 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, prev_w_u), hx0), s.uint(4)))
+        var b11 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, prev_w_u), hx1), s.uint(4)))
 
         # Per-tap 2x2 geometry + roughness-lobe weighted bilinear history validation!
         var z_denom = s.nmax(s.float(0.12), s.fmul(cur_z, s.float(0.12)))

@@ -39,6 +39,7 @@ from flint.platform.vulkan import (
 )
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    AAA_FLVM_RESIDENCY_WORDS,
     AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     emit_mat4_mul_dir,
@@ -175,12 +176,16 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     else:
         s.return_if(s.ine(s.bit_and(inst_w39, s.uint(0x00020000)), s.uint(0)))   # alpha-masked: own pass
     # --- end sota:E hook ---
-    # Flint v15/v16 #065: FLVM page-pool residency gate `(toc_idx, page_slot)` from `SOTA_BIND_FLVM_RESIDENCY`
+    # Flint v15/v17 #003/#065: FLVM page-pool residency gate + real per-page sphere/cone bounds from `SOTA_BIND_FLVM_RESIDENCY`
     var is_flvm_inst = s.ine(s.bit_and(inst_w39, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
     var flvm_tri_v = s.uvar(s.uint(0))
+    var flvm_cx_v = s.fvar(s.float(0.0)); var flvm_cy_v = s.fvar(s.float(0.0)); var flvm_cz_v = s.fvar(s.float(0.0))
+    var flvm_rad_v = s.fvar(s.float(1.0e5))
+    var flvm_ax_v = s.fvar(s.float(0.0)); var flvm_ay_v = s.fvar(s.float(1.0)); var flvm_az_v = s.fvar(s.float(0.0))
+    var flvm_csin_v = s.fvar(s.float(2.0))
     s.begin_if(is_flvm_inst)
     var flvm_slot = s.bit_and(ml_id, s.uint(0xFFFF))
-    var flvm_res_base = s.imul(flvm_slot, s.uint(4))
+    var flvm_res_base = s.imul(flvm_slot, s.uint(UInt32(AAA_FLVM_RESIDENCY_WORDS)))
     var flvm_w1 = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(1)))
     var flvm_flags = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(3)))
     var flvm_bytes = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(2)))
@@ -190,17 +195,27 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     )
     s.return_if(s.logical_not(flvm_resident))
     s.store(flvm_tri_v, s.umax(s.uint(1), s.bit_and(flvm_w1, s.uint(0xFFFF))))
+    var f_rad = s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(7)))
+    var has_bounds = s.fgt(f_rad, s.float(0.0))
+    s.store(flvm_cx_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(4))), s.float(0.0)))
+    s.store(flvm_cy_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(5))), s.float(0.0)))
+    s.store(flvm_cz_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(6))), s.float(0.0)))
+    s.store(flvm_rad_v, s.select_f(has_bounds, f_rad, s.float(1.0e5)))
+    s.store(flvm_ax_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(8))), s.float(0.0)))
+    s.store(flvm_ay_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(9))), s.float(1.0)))
+    s.store(flvm_az_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(10))), s.float(0.0)))
+    s.store(flvm_csin_v, s.select_f(has_bounds, s.load_float(b_flvm_res, s.iadd(flvm_res_base, s.uint(11))), s.float(2.0)))
     s.end_if()
 
     var ml_base = s.imul(ml_id, s.uint(12))
-    var lcx = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, ml_base))
-    var lcy = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1))))
-    var lcz = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(2))))
-    var lrad = s.select_f(is_flvm_inst, s.float(1.0e5), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(3))))
-    var lax = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(4))))
-    var lay = s.select_f(is_flvm_inst, s.float(1.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(5))))
-    var laz = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(6))))
-    var cone_sin = s.select_f(is_flvm_inst, s.float(2.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(7))))
+    var lcx = s.select_f(is_flvm_inst, s.load_f(flvm_cx_v), s.load_float(b_meshlets, ml_base))
+    var lcy = s.select_f(is_flvm_inst, s.load_f(flvm_cy_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1))))
+    var lcz = s.select_f(is_flvm_inst, s.load_f(flvm_cz_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(2))))
+    var lrad = s.select_f(is_flvm_inst, s.load_f(flvm_rad_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(3))))
+    var lax = s.select_f(is_flvm_inst, s.load_f(flvm_ax_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(4))))
+    var lay = s.select_f(is_flvm_inst, s.load_f(flvm_ay_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(5))))
+    var laz = s.select_f(is_flvm_inst, s.load_f(flvm_az_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(6))))
+    var cone_sin = s.select_f(is_flvm_inst, s.load_f(flvm_csin_v), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(7))))
     var first_tri = s.select_u(is_flvm_inst, s.uint(0), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8))))
     var tri_cnt = s.select_u(is_flvm_inst, s.load_u(flvm_tri_v), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9))))
     var lod_pack = s.select_u(is_flvm_inst, s.uint(0), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(10))))

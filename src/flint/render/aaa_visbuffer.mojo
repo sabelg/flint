@@ -15,6 +15,8 @@ Architecture:
      `(x, y+1)` to drive `OpImageSampleExplicitLod(..., Grad, ddx_uv, ddy_uv)` on
      bindless `16x` anisotropic `BC7` / `BC5` / `BC6H` `VkImage`s with zero quad overdraw!
 """
+from std.math import floor, max, min
+from flint.core.math import Vec3
 from flint.render.spirv import (
     AaaSpirvModule,
     DECORATION_BINDING,
@@ -41,6 +43,8 @@ comptime BIND_AAA_INDICES: Int = 1       # 3 UInt32s per triangle
 comptime BIND_AAA_MESHLETS: Int = 2      # AAA_MESHLET_WORDS (12) per meshlet
 comptime BIND_AAA_INSTANCES: Int = 3     # AAA_INSTANCE_WORDS (40) per instance (cur Mat4 + prev Mat4 + meshlet/skin range)
 comptime AAA_INSTANCE_PARAM_WORD: Int = 19  # Unused affine bottom-left entry of prev_world_mat (`16 + 3`), holds per-instance `instance_param: Float32`!
+comptime AAA_INSTANCE_TINT_WORD: Int = 23   # Unused affine bottom entry of prev_world_mat (`16 + 7`), holds packed per-instance RGB tint (`tint_rgb_u24`, #079)!
+comptime AAA_INSTANCE_TINT_VALID_BIT: UInt32 = UInt32(0x01000000)
 comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (28) per enterprise BSDF material
 comptime AAA_VIS_MATERIAL_WORDS: Int = 28
 comptime IMAGE_FORMAT_R32F: UInt32 = 3   # SPIR-V Image Format R32f (mandatory core Vulkan storage image format)
@@ -50,30 +54,31 @@ comptime BIND_AAA_HDR_OUT: Int = 7       # Linear RGBA32F (4 floats/pixel) HDR r
 comptime BIND_AAA_HISTORY: Int = 8       # TSR v2 / SVGF history RGBA32F + lock confidence
 comptime BIND_AAA_VSM_TABLE: Int = 9     # 128x128 Virtual Shadow Map page table + request flags
 comptime BIND_AAA_SURFCACHE: Int = 10    # Direct-lit Lumen-style per-triangle/meshlet Surface Cache RGBE/Float3
-comptime BIND_AAA_FLVM_PAGE_POOL: Int = 10  # Aliased in `desc_sets_packed` only: resident `FLVM` page-pool SSBO (#065)
 comptime BIND_AAA_OIT_NODES: Int = 11    # Per-pixel 4-layer exact short-stack OIT + 6-way volumetric plumes
-comptime BIND_AAA_FLVM_RESIDENCY: Int = 11  # Aliased in `desc_sets_packed` only: 4-word/slot `FLVM` residency table (#065)
-comptime AAA_INSTANCE_FLVM_PAGE_BIT: UInt32 = UInt32(0x00100000)  # Instance `w39` bit 20: stream from `FLVM` page pool
 comptime BIND_AAA_CLUSTERS: Int = 12     # 16x9x24 Log-Z Clustered Punctual & Heitz LTC Area Lights (V18)
 comptime BIND_AAA_SKINNING: Int = 13     # Dual-Quaternion Bone Palettes + Bind-Pose + Prev Skinned Verts (V18)
 comptime BIND_AAA_WORKLIST: Int = 13     # 1D Compacted Meshlet Cull Worklist (2 words/entry: `inst_idx, ml_id`)
 comptime BIND_AAA_POST_SCRATCH: Int = 14 # Auto-Exposure Histogram + 5-Mip Dual-Kawase Bloom + Bokeh DoF (V19)
 comptime BIND_AAA_CANDIDATES: Int = 14   # Two-Phase Hi-Z Occluded Candidates Queue (2 words/entry: `inst_idx, ml_id`)
 comptime BIND_AAA_DRAW_PAIRS: Int = 15   # GPU Draw `(inst_id, ml_id)` pairs indexed by `gl_InstanceIndex`
-comptime AAA_STORAGE_COUNT: Int = 16
+comptime BIND_AAA_FLVM_PAGE_POOL: Int = 16  # Dedicated non-aliased resident `FLVM` page-pool SSBO (#003/#065)
+comptime BIND_AAA_FLVM_RESIDENCY: Int = 17  # Dedicated non-aliased 12-word/slot `FLVM` residency + bounds table (#003/#065)
+comptime AAA_FLVM_RESIDENCY_WORDS: Int = 12 # [0..3]=toc/tri|ml/bytes/flags|mat, [4..7]=sphere(cx,cy,cz,r), [8..11]=cone(ax,ay,az,sin)
+comptime AAA_INSTANCE_FLVM_PAGE_BIT: UInt32 = UInt32(0x00100000)  # Instance `w39` bit 20: stream from `FLVM` page pool
+comptime AAA_STORAGE_COUNT: Int = 18
 
-comptime BIND_AAA_VIS_TEX: Int = 16      # usampler2D (VK_FORMAT_R32G32_UINT VisBuffer)
-comptime BIND_AAA_DEPTH_TEX: Int = 17    # sampler2D  (VK_FORMAT_D32_SFLOAT Reverse-Z Depth)
-comptime BIND_AAA_VSM_TEX: Int = 18      # sampler2D  (VK_FORMAT_R32_SFLOAT / D32_SFLOAT Physical VSM Page Pool)
-comptime BIND_AAA_ENV_CUBE: Int = 19     # samplerCube (VK_FORMAT_BC6H_UFLOAT 6-Mip Split-Sum GGX Cubemap)
-comptime BIND_AAA_BRDF_LUT: Int = 20     # sampler2D  (VK_FORMAT_R16G16_SFLOAT Split-Sum Multi-Scatter LUT)
-comptime BIND_AAA_LTC_LUT: Int = 21      # sampler2D  (VK_FORMAT_R16G16_SFLOAT Heitz LTC 64x64 Inverse-Matrix LUT)
+comptime BIND_AAA_VIS_TEX: Int = 18      # usampler2D (VK_FORMAT_R32G32_UINT VisBuffer)
+comptime BIND_AAA_DEPTH_TEX: Int = 19    # sampler2D  (VK_FORMAT_D32_SFLOAT Reverse-Z Depth)
+comptime BIND_AAA_VSM_TEX: Int = 20      # sampler2D  (VK_FORMAT_R32_SFLOAT / D32_SFLOAT Physical VSM Page Pool)
+comptime BIND_AAA_ENV_CUBE: Int = 21     # samplerCube (VK_FORMAT_BC6H_UFLOAT 6-Mip Split-Sum GGX Cubemap)
+comptime BIND_AAA_BRDF_LUT: Int = 22     # sampler2D  (VK_FORMAT_R16G16_SFLOAT Split-Sum Multi-Scatter LUT)
+comptime BIND_AAA_LTC_LUT: Int = 23      # sampler2D  (VK_FORMAT_R16G16_SFLOAT Heitz LTC 64x64 Inverse-Matrix LUT)
 comptime AAA_SINGLE_SAMPLERS: Int = 6
 
-comptime BIND_AAA_BINDLESS_TEX: Int = 22 # sampler2D[AAA_MAX_BINDLESS] (BC7_UNORM, BC7_SRGB, BC5_UNORM, BC6H_UFLOAT)
+comptime BIND_AAA_BINDLESS_TEX: Int = 24 # sampler2D[AAA_MAX_BINDLESS] (BC7_UNORM, BC7_SRGB, BC5_UNORM, BC6H_UFLOAT)
 comptime AAA_MAX_BINDLESS: Int = 4096
-comptime BIND_AAA_TLAS: Int = 23         # accelerationStructureKHR (Hardware BLAS/TLAS for SPV_KHR_ray_query)
-comptime BIND_AAA_SWAPCHAIN_IMG: Int = 24 # writeonly/readwrite storage image2D bound to acquired swapchain image
+comptime BIND_AAA_TLAS: Int = 25         # accelerationStructureKHR (Hardware BLAS/TLAS for SPV_KHR_ray_query)
+comptime BIND_AAA_SWAPCHAIN_IMG: Int = 26 # writeonly/readwrite storage image2D bound to acquired swapchain image
 
 comptime AAA_MAX_PACKED_MESHLET_ID: UInt32 = 0x3FFFFE  # 22-bit VisBuffer payload: 0 = sky, 1..0x3FFFFE = mesh ml_id + 1, 0x3FFFFF = impostor sentinel
 comptime AAA_IMPOSTOR_MESHLET_SENTINEL: UInt32 = AAA_MAX_PACKED_MESHLET_ID  # Reserved ml_id (`0x3FFFFE`) for hemi-octahedral impostor VisBuffer pixels
@@ -95,6 +100,53 @@ comptime AAA_PUSH_BYTES: Int = 64
 # [37]:     mesh_first_vertex (UInt32: CookedMeshEntry.first_vertex in BIND_AAA_VERTICES)
 # [38]: first index. [39]: material ID, draw flags and alpha threshold.
 comptime AAA_INSTANCE_WORDS: Int = 40
+
+
+@always_inline
+def pack_instance_tint_rgb(tint: Vec3) -> UInt32:
+    """Packs per-instance RGB shade tint `[0.0 .. ~1.992]` into `AAA_INSTANCE_TINT_WORD` (`u8/128` fixed-point + valid bit #079).
+    Exact at `0.0`, `0.5`, `1.0`, `1.5`; returns `0` for neutral `(1.0, 1.0, 1.0)` so untouched affine padding decodes identically."""
+    var r = max(Float32(0.0), min(Float32(255.0 / 128.0), tint.x))
+    var g = max(Float32(0.0), min(Float32(255.0 / 128.0), tint.y))
+    var b = max(Float32(0.0), min(Float32(255.0 / 128.0), tint.z))
+    var r8 = UInt32(max(0, min(255, Int(floor(r * Float32(128.0) + Float32(0.5))))))
+    var g8 = UInt32(max(0, min(255, Int(floor(g * Float32(128.0) + Float32(0.5))))))
+    var b8 = UInt32(max(0, min(255, Int(floor(b * Float32(128.0) + Float32(0.5))))))
+    if r8 == UInt32(128) and g8 == UInt32(128) and b8 == UInt32(128):
+        return UInt32(0)
+    return AAA_INSTANCE_TINT_VALID_BIT | r8 | (g8 << UInt32(8)) | (b8 << UInt32(16))
+
+
+@always_inline
+def unpack_instance_tint_rgb(packed: UInt32) -> Vec3:
+    """CPU reference decoder for `AAA_INSTANCE_TINT_WORD` (`0` -> neutral `(1.0, 1.0, 1.0)`, #079)."""
+    if packed == UInt32(0):
+        return Vec3(1.0, 1.0, 1.0)
+    var inv = Float32(1.0 / 128.0)
+    var r = Float32(Int(packed & UInt32(0xFF))) * inv
+    var g = Float32(Int((packed >> UInt32(8)) & UInt32(0xFF))) * inv
+    var b = Float32(Int((packed >> UInt32(16)) & UInt32(0xFF))) * inv
+    return Vec3(r, g, b)
+
+
+def emit_decode_instance_tint_rgb_spv(
+    mut s: AaaSpirvModule,
+    b_instances: UInt32,
+    inst_base: UInt32,
+    is_furnace: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Decodes per-instance RGB shade tint from `AAA_INSTANCE_TINT_WORD` (`0` or `is_furnace` -> `(1, 1, 1)`, #079)."""
+    var w = s.load_word(b_instances, s.iadd(inst_base, s.uint(UInt32(AAA_INSTANCE_TINT_WORD))))
+    var has_tint = s.logical_and(s.logical_not(is_furnace), s.ine(w, s.uint(0)))
+    var inv = s.float(1.0 / 128.0)
+    var tr = s.fmul(s.float_from_uint(s.bit_and(w, s.uint(0xFF))), inv)
+    var tg = s.fmul(s.float_from_uint(s.bit_and(s.shr(w, s.uint(8)), s.uint(0xFF))), inv)
+    var tb = s.fmul(s.float_from_uint(s.bit_and(s.shr(w, s.uint(16)), s.uint(0xFF))), inv)
+    return (
+        s.select_f(has_tint, tr, s.float(1.0)),
+        s.select_f(has_tint, tg, s.float(1.0)),
+        s.select_f(has_tint, tb, s.float(1.0)),
+    )
 
 # Instance word 39 uses bits 19..31 for an alpha threshold in units of 1/4096.
 # The raster passes forward these bits alongside the low-byte albedo texture index.
@@ -1097,11 +1149,64 @@ def emit_unpack_packed_meshlet_vertex(
     return (px, py, pz, uv[0], uv[1], nrm[0], nrm[1], nrm[2])
 
 
+def emit_unpack_flvm_page_vertex(
+    mut s: AaaSpirvModule,
+    b_flvm_pool: UInt32,
+    p_base: UInt32,
+    local_corner_idx: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """Unpacks one quantized vertex from a resident `FLVM` page in `BIND_AAA_FLVM_PAGE_POOL` (#003/#065),
+    returning `(pos_x, pos_y, pos_z, uv_u, uv_v, norm_x, norm_y, norm_z)` matching `emit_unpack_packed_meshlet_vertex`.
+    Page header at `p_base`: `[0..2]=aabb_min.xyz`, `[3..5]=aabb_ext.xyz`, `[6]=vtx_word_off`, `[7]=mi_byte_off`."""
+    var min_x = s.load_float(b_flvm_pool, p_base)
+    var min_y = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(1)))
+    var min_z = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(2)))
+    var ext_x = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(3)))
+    var ext_y = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(4)))
+    var ext_z = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(5)))
+    var v_off = s.load_word(b_flvm_pool, s.iadd(p_base, s.uint(6)))
+    var mi_off = s.load_word(b_flvm_pool, s.iadd(p_base, s.uint(7)))
+
+    var bpos = s.iadd(mi_off, local_corner_idx)
+    var iw = s.load_word(b_flvm_pool, s.iadd(p_base, s.shr(bpos, s.uint(2))))
+    var lv = s.bit_and(s.shr(iw, s.shl(s.bit_and(bpos, s.uint(3)), s.uint(3))), s.uint(0xFF))
+    var vw = s.iadd(s.iadd(p_base, v_off), s.imul(lv, s.uint(3)))
+    var w0 = s.load_word(b_flvm_pool, vw)
+    var w1 = s.load_word(b_flvm_pool, s.iadd(vw, s.uint(1)))
+    var w2 = s.load_word(b_flvm_pool, s.iadd(vw, s.uint(2)))
+
+    var inv_u16 = s.float(1.0 / 65535.0)
+    var qx = s.float_from_uint(s.bit_and(w0, s.uint(0xFFFF)))
+    var qy = s.float_from_uint(s.shr(w0, s.uint(16)))
+    var qz = s.float_from_uint(s.bit_and(w1, s.uint(0xFFFF)))
+    var px = s.fma(s.fmul(qx, inv_u16), ext_x, min_x)
+    var py = s.fma(s.fmul(qy, inv_u16), ext_y, min_y)
+    var pz = s.fma(s.fmul(qz, inv_u16), ext_z, min_z)
+    var uv = s.unpack_f16x2(w2)
+
+    var bx_u = s.bit_and(s.shr(w1, s.uint(16)), s.uint(0xFF))
+    var by_u = s.bit_and(s.shr(w1, s.uint(24)), s.uint(0xFF))
+    var bx_f = s.float_from_uint(bx_u)
+    var by_f = s.float_from_uint(by_u)
+    var sx_f = s.select_f(s.fge(bx_f, s.float(128.0)), s.fsub(bx_f, s.float(256.0)), bx_f)
+    var sy_f = s.select_f(s.fge(by_f, s.float(128.0)), s.fsub(by_f, s.float(256.0)), by_f)
+    var ox = s.nclamp(s.fmul(sx_f, s.float(1.0 / 127.0)), s.float(-1.0), s.float(1.0))
+    var oy = s.nclamp(s.fmul(sy_f, s.float(1.0 / 127.0)), s.float(-1.0), s.float(1.0))
+    var oz = s.fsub(s.fsub(s.float(1.0), s.fabs(ox)), s.fabs(oy))
+    var sign_x = s.select_f(s.fge(ox, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var sign_y = s.select_f(s.fge(oy, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var fold = s.flt(oz, s.float(0.0))
+    var rx = s.select_f(fold, s.fmul(s.fsub(s.float(1.0), s.fabs(oy)), sign_x), ox)
+    var ry = s.select_f(fold, s.fmul(s.fsub(s.float(1.0), s.fabs(ox)), sign_y), oy)
+    var nrm = emit_vec3_normalize(s, rx, ry, oz)
+    return (px, py, pz, uv[0], uv[1], nrm[0], nrm[1], nrm[2])
+
+
 def visbuffer_packed_meshlet_vertex_shader() -> List[UInt32]:
     """Vertex-Pull VisBuffer64 Vertex Shader reading `PackedMeshletBuffer` (`12 B/vert` + `3 B/tri`
     uint8 micro-indices) directly without unpacking to 48 B/vert + 12 B/tri on CPU, and reading
-    resident `(toc_idx, page_slot)` payloads from `BIND_AAA_FLVM_PAGE_POOL` / `BIND_AAA_FLVM_RESIDENCY`
-    when `AAA_INSTANCE_FLVM_PAGE_BIT` is set (#065)."""
+    resident `(toc_idx, page_slot)` payloads from dedicated `BIND_AAA_FLVM_PAGE_POOL` /
+    `BIND_AAA_FLVM_RESIDENCY` when `AAA_INSTANCE_FLVM_PAGE_BIT` is set (#003/#065)."""
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
     var b_packed_verts = s.buffer(BIND_AAA_VERTICES)
     var b_packed_micro = s.buffer(BIND_AAA_INDICES)
@@ -1133,44 +1238,28 @@ def visbuffer_packed_meshlet_vertex_shader() -> List[UInt32]:
     var vis_ml_v = s.uvar(ml_id)
 
     s.begin_if(is_flvm)
-    # Resident `(toc_idx, page_slot)` lookup in `BIND_AAA_FLVM_RESIDENCY` (`4` words/slot):
-    #   word 0 = toc_idx, word 1 = meshlet_count, word 2 = payload_bytes, word 3 = resident_bit | (mat_id << 16)
+    # Resident `page_slot` lookup in dedicated `BIND_AAA_FLVM_RESIDENCY` (`AAA_FLVM_RESIDENCY_WORDS` = 12 words/slot):
+    #   word 0 = toc_idx, word 1 = tri_cnt|(ml_cnt<<16), word 2 = payload_bytes, word 3 = resident_bit|(mat_id<<16),
+    #   words 4..7 = sphere(cx,cy,cz,r), words 8..11 = cone(ax,ay,az,sin)
     var page_slot = s.bit_and(ml_id, s.uint(0xFFFF))
-    var res_base = s.imul(page_slot, s.uint(4))
-    var res_toc = s.load_word(b_flvm_res, res_base)
+    var res_base = s.imul(page_slot, s.uint(UInt32(AAA_FLVM_RESIDENCY_WORDS)))
     var res_bytes = s.load_word(b_flvm_res, s.iadd(res_base, s.uint(2)))
     var res_flags = s.load_word(b_flvm_res, s.iadd(res_base, s.uint(3)))
     var is_res = s.logical_and(
         s.ine(s.bit_and(res_flags, s.uint(1)), s.uint(0)),
         s.ine(res_bytes, s.uint(0)),
     )
-    var page_words = s.umax(s.uint(64), s.push_word(5))
+    var pw_raw = s.push_word(5)
+    var page_words = s.select_u(s.ine(pw_raw, s.uint(0)), s.umax(s.uint(64), pw_raw), s.uint(4096))
     var p_base = s.imul(page_slot, page_words)
-    # FLVM page header: [0..2]=aabb_min.xyz, [3..5]=aabb_ext.xyz, [6]=vtx_word_off, [7]=mi_byte_off
-    var f_min_x = s.load_float(b_flvm_pool, p_base)
-    var f_min_y = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(1)))
-    var f_min_z = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(2)))
-    var f_ext_x = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(3)))
-    var f_ext_y = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(4)))
-    var f_ext_z = s.load_float(b_flvm_pool, s.iadd(p_base, s.uint(5)))
-    var f_v_off = s.load_word(b_flvm_pool, s.iadd(p_base, s.uint(6)))
-    var f_mi_off = s.load_word(b_flvm_pool, s.iadd(p_base, s.uint(7)))
-    var f_bpos = s.iadd(f_mi_off, corner_idx)
-    var f_iw = s.load_word(b_flvm_pool, s.iadd(p_base, s.shr(f_bpos, s.uint(2))))
-    var f_lv = s.bit_and(s.shr(f_iw, s.shl(s.bit_and(f_bpos, s.uint(3)), s.uint(3))), s.uint(0xFF))
-    var f_vw = s.iadd(s.iadd(p_base, f_v_off), s.imul(f_lv, s.uint(3)))
-    var fw0 = s.load_word(b_flvm_pool, f_vw)
-    var fw1 = s.load_word(b_flvm_pool, s.iadd(f_vw, s.uint(1)))
-    var f_inv16 = s.float(1.0 / 65535.0)
-    var fpx = s.fma(s.fmul(s.float_from_uint(s.bit_and(fw0, s.uint(0xFFFF))), f_inv16), f_ext_x, f_min_x)
-    var fpy = s.fma(s.fmul(s.float_from_uint(s.shr(fw0, s.uint(16))), f_inv16), f_ext_y, f_min_y)
-    var fpz = s.fma(s.fmul(s.float_from_uint(s.bit_and(fw1, s.uint(0xFFFF))), f_inv16), f_ext_z, f_min_z)
-    s.store(lpx_v, s.select_f(is_res, fpx, s.float(0.0)))
-    s.store(lpy_v, s.select_f(is_res, fpy, s.float(0.0)))
-    s.store(lpz_v, s.select_f(is_res, fpz, s.float(0.0)))
+    var f_unp = emit_unpack_flvm_page_vertex(s, b_flvm_pool, p_base, corner_idx)
+    s.store(lpx_v, s.select_f(is_res, f_unp[0], s.float(0.0)))
+    s.store(lpy_v, s.select_f(is_res, f_unp[1], s.float(0.0)))
+    s.store(lpz_v, s.select_f(is_res, f_unp[2], s.float(0.0)))
     var res_mat = s.shr(res_flags, s.uint(16))
     s.store(mat_v, s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), res_mat, mat_ov16))
-    s.store(vis_ml_v, res_toc)
+    # Store `page_slot` in VisBuffer0 so `emit_visbuffer_shade_preamble` decodes the resident FLVM page directly!
+    s.store(vis_ml_v, page_slot)
     s.begin_else()
     var unpacked = emit_unpack_packed_meshlet_vertex(
         s, b_packed_meta, b_packed_verts, b_packed_micro, ml_id, corner_idx
@@ -1222,6 +1311,8 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
     var b_sw_vis = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_flvm_pool = s.buffer(BIND_AAA_FLVM_PAGE_POOL)
+    var b_flvm_res = s.buffer(BIND_AAA_FLVM_RESIDENCY)
     var hw_depth_tex = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
 
     var cluster_idx = s.workgroup_axis(0)
@@ -1235,6 +1326,8 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var vp_off = s.push_word(6)
     var test_hw_depth = s.ine(s.push_word(7), s.uint(0))
     var packed_mode = s.ine(s.push_word(8), s.uint(0))
+    var flvm_pw_raw = s.push_word(9)
+    var flvm_page_words = s.select_u(s.ine(flvm_pw_raw, s.uint(0)), s.umax(s.uint(64), flvm_pw_raw), s.uint(4096))
 
     s.return_if(s.uge(cluster_idx, cluster_cnt))
 
@@ -1245,6 +1338,8 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
     var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
     var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
+    var inst_w39 = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+    var is_flvm = s.ine(s.bit_and(inst_w39, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
 
     var tri_count_v = s.uvar(s.uint(0))
     var ml_mat_v = s.uvar(s.uint(0))
@@ -1252,11 +1347,33 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var p1x_v = s.fvar(s.float(0.0)); var p1y_v = s.fvar(s.float(0.0)); var p1z_v = s.fvar(s.float(0.0))
     var p2x_v = s.fvar(s.float(0.0)); var p2y_v = s.fvar(s.float(0.0)); var p2z_v = s.fvar(s.float(0.0))
 
+    s.begin_if(is_flvm)
+    # Dedicated non-aliased `FLVM` page-pool micro-triangle decode (#003/#065)
+    var f_slot = s.bit_and(ml_id, s.uint(0xFFFF))
+    var f_res_base = s.imul(f_slot, s.uint(UInt32(AAA_FLVM_RESIDENCY_WORDS)))
+    var f_w1 = s.load_word(b_flvm_res, s.iadd(f_res_base, s.uint(1)))
+    var f_bytes = s.load_word(b_flvm_res, s.iadd(f_res_base, s.uint(2)))
+    var f_flags = s.load_word(b_flvm_res, s.iadd(f_res_base, s.uint(3)))
+    var f_res = s.logical_and(s.ine(s.bit_and(f_flags, s.uint(1)), s.uint(0)), s.ine(f_bytes, s.uint(0)))
+    var f_tc = s.select_u(f_res, s.bit_and(f_w1, s.uint(0xFFFF)), s.uint(0))
+    s.store(tri_count_v, f_tc)
+    s.store(ml_mat_v, s.shr(f_flags, s.uint(16)))
+    s.begin_if(s.ult(tri_local, f_tc))
+    var f_pbase = s.imul(f_slot, flvm_page_words)
+    var fc0_idx = s.imul(tri_local, s.uint(3))
+    var fu0 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, fc0_idx)
+    var fu1 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, s.iadd(fc0_idx, s.uint(1)))
+    var fu2 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, s.iadd(fc0_idx, s.uint(2)))
+    s.store(p0x_v, fu0[0]); s.store(p0y_v, fu0[1]); s.store(p0z_v, fu0[2])
+    s.store(p1x_v, fu1[0]); s.store(p1y_v, fu1[1]); s.store(p1z_v, fu1[2])
+    s.store(p2x_v, fu2[0]); s.store(p2y_v, fu2[1]); s.store(p2z_v, fu2[2])
+    s.end_if()
+    s.begin_else()
     s.begin_if(packed_mode)
     var pm_base = s.imul(ml_id, s.uint(8))
     var pm_tc = s.bit_and(s.load_word(b_meshlets, s.iadd(pm_base, s.uint(7))), s.uint(0xFF))
     s.store(tri_count_v, pm_tc)
-    s.store(ml_mat_v, s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(39))), s.uint(0xFFFF)))
+    s.store(ml_mat_v, s.bit_and(inst_w39, s.uint(0xFFFF)))
     s.begin_if(s.ult(tri_local, pm_tc))
     var c0_idx = s.imul(tri_local, s.uint(3))
     var u0 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, c0_idx)
@@ -1283,6 +1400,7 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     s.store(p0x_v, s.load_float(b_verts, v0b)); s.store(p0y_v, s.load_float(b_verts, s.iadd(v0b, s.uint(1)))); s.store(p0z_v, s.load_float(b_verts, s.iadd(v0b, s.uint(2))))
     s.store(p1x_v, s.load_float(b_verts, v1b)); s.store(p1y_v, s.load_float(b_verts, s.iadd(v1b, s.uint(1)))); s.store(p1z_v, s.load_float(b_verts, s.iadd(v1b, s.uint(2))))
     s.store(p2x_v, s.load_float(b_verts, v2b)); s.store(p2y_v, s.load_float(b_verts, s.iadd(v2b, s.uint(1)))); s.store(p2z_v, s.load_float(b_verts, s.iadd(v2b, s.uint(2))))
+    s.end_if()
     s.end_if()
     s.end_if()
 

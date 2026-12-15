@@ -740,6 +740,7 @@ struct RenderInstancePacket(Copyable, Movable):
     var batch_count: Int
     var instance_param: Float32
     var flvm_page_slot: Int  # >= 0 when streamed from GPU `FLVM` page pool (#003/#065)
+    var instance_tint_rgb: Vec3  # Per-instance albedo shade tint (`1,1,1` = neutral, zero material cloning #079)
 
     def __init__(
         out self,
@@ -755,6 +756,7 @@ struct RenderInstancePacket(Copyable, Movable):
         batch_count: Int = 0,
         instance_param: Float32 = Float32(0.0),
         flvm_page_slot: Int = -1,
+        instance_tint_rgb: Vec3 = Vec3(1.0, 1.0, 1.0),
     ):
         self.batch_start = batch_start
         self.batch_count = batch_count
@@ -768,6 +770,7 @@ struct RenderInstancePacket(Copyable, Movable):
         self.cast_shadows = cast_shadows
         self.instance_param = instance_param
         self.flvm_page_slot = flvm_page_slot
+        self.instance_tint_rgb = instance_tint_rgb
 
 
 @fieldwise_init
@@ -1095,6 +1098,7 @@ struct RenderExtractor(Copyable, Movable):
         material_id: Int = -1,
         cast_shadows: Bool = True,
         instance_param: Float32 = Float32(0.0),
+        instance_tint_rgb: Vec3 = Vec3(1.0, 1.0, 1.0),
     ):
         """Extracts `entity_id` with exact `prev_world_mat` lookup:
         - Existing entity: `prev_world_mat` is last frame's `world_mat`, `has_prev = True`.
@@ -1117,6 +1121,7 @@ struct RenderExtractor(Copyable, Movable):
                     True,
                     cast_shadows,
                     instance_param=instance_param,
+                    instance_tint_rgb=instance_tint_rgb,
                 )
             )
         else:
@@ -1136,6 +1141,7 @@ struct RenderExtractor(Copyable, Movable):
                     False,
                     cast_shadows,
                     instance_param=instance_param,
+                    instance_tint_rgb=instance_tint_rgb,
                 )
             )
 
@@ -1319,6 +1325,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var cpu_surface_shaders: List[Tuple[String, Int]]
     var cpu_surface_shader_spv: List[List[UInt32]]
     var cpu_surface_shader_wpo_spv: List[List[UInt32]]
+    var cpu_surface_shader_wpo_fwd_spv: List[List[UInt32]]
     var cpu_surface_shader_alpha_spv: List[List[UInt32]]
     var cpu_surface_shader_params: List[ShaderParamBlock]
     var cpu_surface_shader_glsl: List[String]
@@ -1411,6 +1418,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.cpu_surface_shaders = List[Tuple[String, Int]]()
         self.cpu_surface_shader_spv = List[List[UInt32]]()
         self.cpu_surface_shader_wpo_spv = List[List[UInt32]]()
+        self.cpu_surface_shader_wpo_fwd_spv = List[List[UInt32]]()
         self.cpu_surface_shader_alpha_spv = List[List[UInt32]]()
         self.cpu_surface_shader_params = List[ShaderParamBlock]()
         self.cpu_surface_shader_glsl = List[String]()
@@ -1897,14 +1905,24 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             return
         while len(self.cpu_surface_shader_wpo_spv) <= shader_id:
             self.cpu_surface_shader_wpo_spv.append(List[UInt32]())
+        while len(self.cpu_surface_shader_wpo_fwd_spv) <= shader_id:
+            self.cpu_surface_shader_wpo_fwd_spv.append(List[UInt32]())
         while len(self.cpu_surface_shader_alpha_spv) <= shader_id:
             self.cpu_surface_shader_alpha_spv.append(List[UInt32]())
         if len(wpo_spv) > 0:
             self.cpu_surface_shader_wpo_spv[shader_id] = wpo_spv.copy()
+        if len(wpo_fwd_spv) > 0:
+            self.cpu_surface_shader_wpo_fwd_spv[shader_id] = wpo_fwd_spv.copy()
         if len(alpha_spv) > 0:
             self.cpu_surface_shader_alpha_spv[shader_id] = alpha_spv.copy()
         if self.uses_vulkan() and (len(wpo_spv) > 0 or len(alpha_spv) > 0 or len(wpo_fwd_spv) > 0):
             _ = self.gpu_slot[0].register_surface_shader_aux_spirv(shader_id, wpo_spv, alpha_spv, wpo_fwd_spv)
+
+    def get_surface_shader_wpo_fwd_spirv(self, shader_id: Int) -> List[UInt32]:
+        """Returns cached `MODEL_VERTEX` forward-alpha WPO displacement SPIR-V words for `shader_id`."""
+        if shader_id < 0 or shader_id >= len(self.cpu_surface_shader_wpo_fwd_spv):
+            return List[UInt32]()
+        return self.cpu_surface_shader_wpo_fwd_spv[shader_id].copy()
 
     def get_surface_shader_wpo_spirv(self, shader_id: Int) -> List[UInt32]:
         """Returns cached `MODEL_VERTEX` WPO displacement SPIR-V words for `shader_id` (empty if no WPO)."""
@@ -2338,9 +2356,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 if sh_name.byte_length() > 0:
                     gpu.surface_shader_name_to_id[sh_name] = sh_i
                 var wpo_spv = self.cpu_surface_shader_wpo_spv[sh_i].copy() if sh_i < len(self.cpu_surface_shader_wpo_spv) else List[UInt32]()
+                var wpo_fwd_spv = self.cpu_surface_shader_wpo_fwd_spv[sh_i].copy() if sh_i < len(self.cpu_surface_shader_wpo_fwd_spv) else List[UInt32]()
                 var alpha_spv = self.cpu_surface_shader_alpha_spv[sh_i].copy() if sh_i < len(self.cpu_surface_shader_alpha_spv) else List[UInt32]()
-                if len(wpo_spv) > 0 or len(alpha_spv) > 0:
-                    _ = gpu.register_surface_shader_aux_spirv(sh_i, wpo_spv, alpha_spv)
+                if len(wpo_spv) > 0 or len(alpha_spv) > 0 or len(wpo_fwd_spv) > 0:
+                    _ = gpu.register_surface_shader_aux_spirv(sh_i, wpo_spv, alpha_spv, wpo_fwd_spv)
 
             for ki in range(len(self.cpu_meshes)):
                 var mat_k = self.cpu_mesh_materials[ki] if ki < len(self.cpu_mesh_materials) else -1
@@ -4110,6 +4129,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 inst.has_prev,
                 instance_param=inst.instance_param,
                 flvm_page_slot=inst.flvm_page_slot,
+                instance_tint_rgb=inst.instance_tint_rgb,
             )
         for v_i in range(len(world.vat_instances)):
             ref vi = world.vat_instances[v_i]

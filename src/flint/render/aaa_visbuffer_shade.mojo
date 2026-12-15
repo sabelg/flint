@@ -8,6 +8,7 @@ and SVGF/ReBLUR outputs without importing SVGF / SurfaceCache / PathTracer into 
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
     AAA_IMPOSTOR_VIS_ML_P1,
+    AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
@@ -16,6 +17,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_CLUSTERS,
     BIND_AAA_DEPTH_TEX,
     BIND_AAA_ENV_CUBE,
+    BIND_AAA_FLVM_PAGE_POOL,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
@@ -32,8 +34,10 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VIS_TEX,
     BIND_AAA_VSM_TABLE,
     BIND_AAA_VSM_TEX,
+    emit_decode_instance_tint_rgb_spv,
     emit_mat4_mul_point,
     emit_ray_barycentrics,
+    emit_unpack_flvm_page_vertex,
     emit_unpack_packed_meshlet_vertex,
     emit_camera_ray,
     emit_background_color,
@@ -684,13 +688,41 @@ def emit_visbuffer_shade_preamble(
     var u2: UInt32; var v2_t: UInt32
 
     if packed_meshlets:
+        var b_flvm_pool = s.buffer(BIND_AAA_FLVM_PAGE_POOL)
+        var inst_w39_p = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+        var is_flvm_p = s.ine(s.bit_and(inst_w39_p, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+        var flvm_pw_raw = s.push_word(10)
+        var flvm_pw = s.select_u(s.ine(flvm_pw_raw, s.uint(0)), s.umax(s.uint(64), flvm_pw_raw), s.uint(4096))
         var c0_idx = s.imul(local_prim, s.uint(3))
+        var l0x_v = s.fvar(s.float(0.0)); var l0y_v = s.fvar(s.float(0.0)); var l0z_v = s.fvar(s.float(0.0))
+        var l1x_v = s.fvar(s.float(0.0)); var l1y_v = s.fvar(s.float(0.0)); var l1z_v = s.fvar(s.float(0.0))
+        var l2x_v = s.fvar(s.float(0.0)); var l2y_v = s.fvar(s.float(0.0)); var l2z_v = s.fvar(s.float(0.0))
+        var n0x_v = s.fvar(s.float(0.0)); var n0y_v = s.fvar(s.float(1.0)); var n0z_v = s.fvar(s.float(0.0))
+        var n1x_v = s.fvar(s.float(0.0)); var n1y_v = s.fvar(s.float(1.0)); var n1z_v = s.fvar(s.float(0.0))
+        var n2x_v = s.fvar(s.float(0.0)); var n2y_v = s.fvar(s.float(1.0)); var n2z_v = s.fvar(s.float(0.0))
+        var u0_v = s.fvar(s.float(0.0)); var v0_v = s.fvar(s.float(0.0))
+        var u1_v = s.fvar(s.float(0.0)); var v1_v = s.fvar(s.float(0.0))
+        var u2_v = s.fvar(s.float(0.0)); var v2_v = s.fvar(s.float(0.0))
+        s.begin_if(is_flvm_p)
+        var f_slot = s.bit_and(ml_id, s.uint(0xFFFF))
+        var f_pbase = s.imul(f_slot, flvm_pw)
+        var fk0 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, c0_idx)
+        var fk1 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, s.iadd(c0_idx, s.uint(1)))
+        var fk2 = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, s.iadd(c0_idx, s.uint(2)))
+        s.store(l0x_v, fk0[0]); s.store(l0y_v, fk0[1]); s.store(l0z_v, fk0[2]); s.store(u0_v, fk0[3]); s.store(v0_v, fk0[4]); s.store(n0x_v, fk0[5]); s.store(n0y_v, fk0[6]); s.store(n0z_v, fk0[7])
+        s.store(l1x_v, fk1[0]); s.store(l1y_v, fk1[1]); s.store(l1z_v, fk1[2]); s.store(u1_v, fk1[3]); s.store(v1_v, fk1[4]); s.store(n1x_v, fk1[5]); s.store(n1y_v, fk1[6]); s.store(n1z_v, fk1[7])
+        s.store(l2x_v, fk2[0]); s.store(l2y_v, fk2[1]); s.store(l2z_v, fk2[2]); s.store(u2_v, fk2[3]); s.store(v2_v, fk2[4]); s.store(n2x_v, fk2[5]); s.store(n2y_v, fk2[6]); s.store(n2z_v, fk2[7])
+        s.begin_else()
         var pk0 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, c0_idx)
         var pk1 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(1)))
         var pk2 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(2)))
-        l0x = pk0[0]; l0y = pk0[1]; l0z = pk0[2]; u0 = pk0[3]; v0_t = pk0[4]; n0x = pk0[5]; n0y = pk0[6]; n0z = pk0[7]
-        l1x = pk1[0]; l1y = pk1[1]; l1z = pk1[2]; u1 = pk1[3]; v1_t = pk1[4]; n1x = pk1[5]; n1y = pk1[6]; n1z = pk1[7]
-        l2x = pk2[0]; l2y = pk2[1]; l2z = pk2[2]; u2 = pk2[3]; v2_t = pk2[4]; n2x = pk2[5]; n2y = pk2[6]; n2z = pk2[7]
+        s.store(l0x_v, pk0[0]); s.store(l0y_v, pk0[1]); s.store(l0z_v, pk0[2]); s.store(u0_v, pk0[3]); s.store(v0_v, pk0[4]); s.store(n0x_v, pk0[5]); s.store(n0y_v, pk0[6]); s.store(n0z_v, pk0[7])
+        s.store(l1x_v, pk1[0]); s.store(l1y_v, pk1[1]); s.store(l1z_v, pk1[2]); s.store(u1_v, pk1[3]); s.store(v1_v, pk1[4]); s.store(n1x_v, pk1[5]); s.store(n1y_v, pk1[6]); s.store(n1z_v, pk1[7])
+        s.store(l2x_v, pk2[0]); s.store(l2y_v, pk2[1]); s.store(l2z_v, pk2[2]); s.store(u2_v, pk2[3]); s.store(v2_v, pk2[4]); s.store(n2x_v, pk2[5]); s.store(n2y_v, pk2[6]); s.store(n2z_v, pk2[7])
+        s.end_if()
+        l0x = s.load_f(l0x_v); l0y = s.load_f(l0y_v); l0z = s.load_f(l0z_v); u0 = s.load_f(u0_v); v0_t = s.load_f(v0_v); n0x = s.load_f(n0x_v); n0y = s.load_f(n0y_v); n0z = s.load_f(n0z_v)
+        l1x = s.load_f(l1x_v); l1y = s.load_f(l1y_v); l1z = s.load_f(l1z_v); u1 = s.load_f(u1_v); v1_t = s.load_f(v1_v); n1x = s.load_f(n1x_v); n1y = s.load_f(n1y_v); n1z = s.load_f(n1z_v)
+        l2x = s.load_f(l2x_v); l2y = s.load_f(l2y_v); l2z = s.load_f(l2z_v); u2 = s.load_f(u2_v); v2_t = s.load_f(v2_v); n2x = s.load_f(n2x_v); n2y = s.load_f(n2y_v); n2z = s.load_f(n2z_v)
     else:
         var ml_base = s.imul(ml_id, s.uint(12))
         var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
@@ -1114,6 +1146,14 @@ def emit_visbuffer_shade_lighting_and_output(
     var ddy_v = pre.ddy_v
     var z_lin = pre.z_lin
     var cam_dist = pre.cam_dist
+
+    # Per-instance RGB shade tint from `AAA_INSTANCE_TINT_WORD` (zero material cloning #079)
+    var inst_tint = emit_decode_instance_tint_rgb_spv(
+        s, b_instances, s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS))), is_furnace
+    )
+    s.store(alb_r, s.fmul(s.load_f(alb_r), inst_tint[0]))
+    s.store(alb_g, s.fmul(s.load_f(alb_g), inst_tint[1]))
+    s.store(alb_b, s.fmul(s.load_f(alb_b), inst_tint[2]))
 
     var lx_n = s.load_f(tn_x); var ly_n = s.load_f(tn_y); var lz_n = s.load_f(tn_z)
     var wn = emit_vec3_normalize(

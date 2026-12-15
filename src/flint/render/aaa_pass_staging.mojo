@@ -117,6 +117,7 @@ struct AaaDrawInstance(Copyable, Movable):
     var uniform_scale: Float32
     var batched: Bool
     var flvm_page_slot: Int
+    var tint_rgb_u24: UInt32
 
     def __init__(
         out self,
@@ -128,9 +129,11 @@ struct AaaDrawInstance(Copyable, Movable):
         has_prev: Bool = False,
         batched: Bool = False,
         flvm_page_slot: Int = -1,
+        tint_rgb_u24: UInt32 = UInt32(0),
     ):
         self.batched = batched
         self.flvm_page_slot = flvm_page_slot
+        self.tint_rgb_u24 = tint_rgb_u24
         self.mesh_id = mesh_id
         self.world_mat = world_mat.copy()
         self.prev_world_mat = prev_world_mat.copy() if has_prev else world_mat.copy()

@@ -925,6 +925,38 @@ def test_v16_strict_ir_only_default_and_surface_shader() raises:
     assert_true(len(spv_rq) > 100 and spv_rq[0] == UInt32(0x07230203), "v16 #016: SurfaceShader.compile_spirv(enable_ray_query=True) IR SPIR-V valid")
 
 
+def test_v17_use_rq_fix_and_ir_only_svgf_gi() raises:
+    from flint.render.aaa_gi_svgf import (
+        sota_gi_path_bilateral_upsample_shader,
+        sota_gi_path_lowres_resolve_shader,
+        svgf_atrous_shader,
+        svgf_atrous_shader_specialized,
+    )
+
+    # #004: SurfaceShader.compile_spirv honors `use_rq` cleanly on both False and True paths
+    var sh17 = SurfaceShader("v17_use_rq_fix", _eval_v2_full_shader)
+    var spv_off = sh17.compile_spirv(enable_ray_query=False)
+    var spv_on = sh17.compile_spirv(enable_ray_query=True)
+    assert_true(validate_spirv_module(spv_off).valid, "v17 #004: SurfaceShader.compile_spirv(False) validates")
+    assert_true(validate_spirv_module(spv_on).valid, "v17 #004: SurfaceShader.compile_spirv(True) validates")
+
+    # #010: ir_only=True svgf_atrous_shader_specialized (with z_slope) + reduced-res GI resolve/upsample
+    var spv_at_on = svgf_atrous_shader_specialized[True]()
+    var spv_at_off = svgf_atrous_shader_specialized[False]()
+    var spv_at_def = svgf_atrous_shader()
+    assert_true(validate_spirv_module(spv_at_on).valid, "v17 #010: ir_only=True svgf_atrous_shader_specialized[True] validates")
+    assert_true(validate_spirv_module(spv_at_off).valid, "v17 #010: ir_only=True svgf_atrous_shader_specialized[False] validates")
+    assert_true(len(spv_at_on) > len(spv_at_off) and len(spv_at_on) == len(spv_at_def), "v17 #010: edge-stop z_slope specialization emits distinct IR")
+
+    var spv_gi_res = sota_gi_path_lowres_resolve_shader(enable_ray_query=False)
+    var spv_gi_res_rq = sota_gi_path_lowres_resolve_shader(enable_ray_query=True)
+    var spv_gi_up = sota_gi_path_bilateral_upsample_shader()
+    assert_true(validate_spirv_module(spv_gi_res).valid, "v17 #010: ir_only=True sota_gi_path_lowres_resolve_shader(False) validates")
+    assert_true(validate_spirv_module(spv_gi_res_rq).valid, "v17 #010: ir_only=True sota_gi_path_lowres_resolve_shader(True) validates")
+    assert_true(validate_spirv_module(spv_gi_up).valid, "v17 #010: ir_only=True sota_gi_path_bilateral_upsample_shader validates")
+    assert_true(len(spv_gi_res_rq) > len(spv_gi_res), "v17 #010: RQ low-res resolve emits ray query IR ops")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -947,4 +979,6 @@ def main() raises:
     print("  [PASS] (9) v15 #077 Split WPO VisBuffer/Forward SPIR-V, WGSL/GLSL instance_param+vertex_ao, 7-arg SotaMatGraph & IR_OP_RAY_QUERY")
     test_v16_strict_ir_only_default_and_surface_shader()
     print("  [PASS] (10) v16 #004/#016 Strict IR-only ShaderDsl default & SurfaceShader.compile_spirv(use_rq) IR lowering")
+    test_v17_use_rq_fix_and_ir_only_svgf_gi()
+    print("  [PASS] (11) v17 #004/#010 use_rq fix, ir_only=True svgf_atrous z_slope & reduced-res SOTA_GI_MODE_PATH resolve/upsample")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

@@ -85,8 +85,10 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     AAA_PUSH_WORDS,
+    BIND_AAA_FLVM_PAGE_POOL,
     BIND_AAA_GLOBALS,
     BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
@@ -96,6 +98,8 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VSM_TABLE,
     emit_instance_point,
     emit_mat4_mul_point,
+    emit_unpack_flvm_page_vertex,
+    emit_unpack_packed_meshlet_vertex,
 )
 from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
 from flint.render.aaa_pass_vsm import vsm_alphamask_fragment_shader_16bit
@@ -686,7 +690,10 @@ def _emit_page_transform(mut s: AaaSpirvModule, b: UInt32, b_globals: UInt32, pa
     s.write_clip_distances(cd)
 
 
-def sota_shadow_raster_vertex_shader(alpha: Bool) -> List[UInt32]:
+def sota_shadow_raster_vertex_shader(alpha: Bool, packed: Bool = False) -> List[UInt32]:
+    """Vertex-pulling VSM page raster vertex shader; when `packed=True` pulls directly from
+    `12 B/vert + 3 B/tri` `PackedMeshletBuffer` (or `BIND_AAA_FLVM_PAGE_POOL`) so standard VSM
+    frames NEVER force `48 B/vert` unpacked vertex materialization (#003/#065)."""
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
     var b_verts = s.buffer(BIND_AAA_VERTICES)
     var b_indices = s.buffer(BIND_AAA_INDICES)
@@ -707,6 +714,35 @@ def sota_shadow_raster_vertex_shader(alpha: Bool) -> List[UInt32]:
     var page = s.bit_and(s.shr(vi, s.uint(10)), s.uint(0x3FF))
     var inst = s.shr(ii, s.uint(17))
     var ml = s.bit_or(s.shl(s.shr(vi, s.uint(24)), s.uint(17)), s.bit_and(ii, s.uint(0x1FFFF)))
+    var inst_base = s.imul(inst, _u(s, AAA_INSTANCE_WORDS))
+    if packed:
+        var b_flvm_pool = s.buffer(BIND_AAA_FLVM_PAGE_POOL)
+        var inst_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+        var is_flvm = s.ine(s.bit_and(inst_flags, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+        var lpx_v = s.fvar(s.float(0.0)); var lpy_v = s.fvar(s.float(0.0)); var lpz_v = s.fvar(s.float(0.0))
+        var uvu_v = s.fvar(s.float(0.0)); var uvv_v = s.fvar(s.float(0.0))
+        s.begin_if(is_flvm)
+        var f_slot = s.bit_and(ml, s.uint(0xFFFF))
+        var f_pbase = s.imul(f_slot, s.uint(4096))
+        var fu = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, local)
+        s.store(lpx_v, fu[0]); s.store(lpy_v, fu[1]); s.store(lpz_v, fu[2])
+        s.store(uvu_v, fu[3]); s.store(uvv_v, fu[4])
+        s.begin_else()
+        var pu = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml, local)
+        s.store(lpx_v, pu[0]); s.store(lpy_v, pu[1]); s.store(lpz_v, pu[2])
+        s.store(uvu_v, pu[3]); s.store(uvv_v, pu[4])
+        s.end_if()
+        var wp = emit_mat4_mul_point(s, b_instances, inst_base, s.load_f(lpx_v), s.load_f(lpy_v), s.load_f(lpz_v))
+        _emit_page_transform(s, b, b_globals, page, wp[0], wp[1], wp[2])
+        if alpha:
+            var inst_mat = s.bit_and(inst_flags, s.uint(0xFFFF))
+            var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
+            var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), inst_mat, mat_ov)
+            var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, _u(s, AAA_MATERIAL_WORDS)), s.uint(24)))
+            var t_alb = s.bit_and(tex_pk, s.uint(0xFFFF))
+            emit(s.code, OP_STORE, out_uv[1], s.vec2(s.load_f(uvu_v), s.load_f(uvv_v)))
+            emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(inst_flags, s.uint(0xFFF80000))))
+        return s.finish()
     var local_prim = s.udiv(local, s.uint(3))
     var corner = s.umod(local, s.uint(3))
     var ml_base = s.imul(ml, s.uint(12))
@@ -716,7 +752,6 @@ def sota_shadow_raster_vertex_shader(alpha: Bool) -> List[UInt32]:
     var lpx = s.load_float(b_verts, v_base)
     var lpy = s.load_float(b_verts, s.iadd(v_base, s.uint(1)))
     var lpz = s.load_float(b_verts, s.iadd(v_base, s.uint(2)))
-    var inst_base = s.imul(inst, _u(s, AAA_INSTANCE_WORDS))
     var wp = emit_instance_point(s, b_instances, b_globals, b_verts, inst_base, v_base, lpx, lpy, lpz)
     _emit_page_transform(s, b, b_globals, page, wp[0], wp[1], wp[2])
     if alpha:
@@ -766,6 +801,8 @@ struct SotaShadowGpu(Movable):
     var pipe_clear: Int
     var pipe_opaque: Int
     var pipe_alpha: Int
+    var pipe_opaque_packed: Int
+    var pipe_alpha_packed: Int
     var buf: GpuBuffer
     var item_cap: Int
     var cap_opaque: Int  # draws the opaque list holds
@@ -803,6 +840,8 @@ struct SotaShadowGpu(Movable):
         self.pipe_clear = 0
         self.pipe_opaque = 0
         self.pipe_alpha = 0
+        self.pipe_opaque_packed = 0
+        self.pipe_alpha_packed = 0
         self.buf = GpuBuffer()
         self.item_cap = 0
         self.cap_opaque = 0
@@ -859,6 +898,16 @@ struct SotaShadowGpu(Movable):
             color_format=0, depth_format=FORMAT_D32_SFLOAT, depth_test=True, depth_write=True,
             depth_compare=COMPARE_LESS_OR_EQUAL, cull_mode=CULL_MODE_NONE, front_face=FRONT_FACE_CW,
         )
+        self.pipe_opaque_packed = vk.create_graphics_pipeline(
+            pipe_layout, sota_shadow_raster_vertex_shader(False, packed=True), List[UInt32](), has_color=False, color_format=0,
+            depth_format=FORMAT_D32_SFLOAT, depth_test=True, depth_write=True, depth_compare=COMPARE_LESS_OR_EQUAL,
+            cull_mode=CULL_MODE_BACK, front_face=FRONT_FACE_CW,
+        )
+        self.pipe_alpha_packed = vk.create_graphics_pipeline(
+            pipe_layout, sota_shadow_raster_vertex_shader(True, packed=True), vsm_alphamask_fragment_shader_16bit(), has_color=False,
+            color_format=0, depth_format=FORMAT_D32_SFLOAT, depth_test=True, depth_write=True,
+            depth_compare=COMPARE_LESS_OR_EQUAL, cull_mode=CULL_MODE_NONE, front_face=FRONT_FACE_CW,
+        )
         var ok = self.pipe_cull != 0 and self.pipe_clear != 0 and self.pipe_opaque != 0 and self.pipe_alpha != 0
         ok = ok and self.pipe_precull != 0 and self.pipe_retry != 0
         for p in self.pipe_alloc:
@@ -868,6 +917,9 @@ struct SotaShadowGpu(Movable):
             return False
         self.ready = True
         return True
+
+    def has_packed_pipes(self) -> Bool:
+        return self.ready and self.pipe_opaque_packed != 0 and self.pipe_alpha_packed != 0
 
     def list_needs(self) -> Tuple[Int, Int]:
         """Draws each list should hold: what any frame so far wanted, and at least the pre-size estimate from this
@@ -961,10 +1013,14 @@ struct SotaShadowGpu(Movable):
 
     def record(
         mut self, mut vk: VulkanGpu, frame: Int, slot: Int, pipe_layout: Int, desc_set: Int, mut vsm_img: VulkanImage,
-        atlas_texels: Int,
+        atlas_texels: Int, packed_desc_set: Int = 0,
     ):
         """Allocation + pre-cull + cull + raster, recorded after `VsmMarkPages`."""
         self.epoch += 1
+        var use_packed = packed_desc_set != 0 and self.has_packed_pipes()
+        var ras_ds = packed_desc_set if use_packed else desc_set
+        var ras_op = self.pipe_opaque_packed if use_packed else self.pipe_opaque
+        var ras_al = self.pipe_alpha_packed if use_packed else self.pipe_alpha
         var push = List[UInt32](length=AAA_PUSH_WORDS, fill=0)
         push[SOTA_SHADOW_PUSH_EPOCH] = UInt32(self.epoch)
         push[SOTA_SHADOW_PUSH_SLOT] = UInt32(slot)
@@ -1004,9 +1060,9 @@ struct SotaShadowGpu(Movable):
         var cmd_base = sota_shadow_cmd_base(self.item_cap)
         vk.bind_graphics_pipeline(frame, self.pipe_clear, pipe_layout, desc_set, push)
         vk.draw_indirect(frame, self.buf, SOTA_SHADOW_H_CLEAR * 4, 1, stride=16)
-        vk.bind_graphics_pipeline(frame, self.pipe_opaque, pipe_layout, desc_set, push)
+        vk.bind_graphics_pipeline(frame, ras_op, pipe_layout, ras_ds, push)
         vk.draw_indirect_count(frame, self.buf, cmd_base * 4, self.buf, SOTA_SHADOW_H_OPAQUE * 4, self.cap_opaque, stride=16)
-        vk.bind_graphics_pipeline(frame, self.pipe_alpha, pipe_layout, desc_set, push)
+        vk.bind_graphics_pipeline(frame, ras_al, pipe_layout, ras_ds, push)
         vk.draw_indirect_count(
             frame, self.buf, (cmd_base + self.cap_opaque * 4) * 4, self.buf, SOTA_SHADOW_H_ALPHA * 4, self.cap_alpha, stride=16
         )
@@ -1014,7 +1070,7 @@ struct SotaShadowGpu(Movable):
         if self.retry_pass and self.items_last > 0:
             self.retry_frames += 1
             for r in range(min(self.retry_rounds, 3)):
-                self._record_retry(vk, frame, pipe_layout, desc_set, push, vsm_img, atlas_texels, r + 1)
+                self._record_retry(vk, frame, pipe_layout, desc_set, push, vsm_img, atlas_texels, r + 1, packed_desc_set)
         vk.transition_image(
             frame, vsm_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE,
             PIPELINE_COMPUTE, ACCESS_SHADER_READ,
@@ -1022,11 +1078,15 @@ struct SotaShadowGpu(Movable):
 
     def _record_retry(
         mut self, mut vk: VulkanGpu, frame: Int, pipe_layout: Int, desc_set: Int, push: List[UInt32],
-        mut vsm_img: VulkanImage, atlas_texels: Int, round: Int,
+        mut vsm_img: VulkanImage, atlas_texels: Int, round: Int, packed_desc_set: Int = 0,
     ):
         """r3 pass B: pages whose draws overflowed pass A's lists are re-culled into the emptied lists and drawn
         on top (no clear) in the same frame. With nothing overflowed the pre-cull returns at once and the cull
         dispatch is {0, 1, 1}, so pass B costs a few empty dispatches and an empty render pass."""
+        var use_packed = packed_desc_set != 0 and self.has_packed_pipes()
+        var ras_ds = packed_desc_set if use_packed else desc_set
+        var ras_op = self.pipe_opaque_packed if use_packed else self.pipe_opaque
+        var ras_al = self.pipe_alpha_packed if use_packed else self.pipe_alpha
         var rw = Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         var pb = push.copy()
         pb[SOTA_SHADOW_PUSH_PASS] = UInt32(round)
@@ -1053,9 +1113,9 @@ struct SotaShadowGpu(Movable):
         vk.begin_rendering(frame, 0, 0, atlas_texels, atlas_texels, False, 0, False, 0, 0, True, vsm_img.view, False, 1.0)
         vk.set_viewport_and_scissor(frame, 0, 0, atlas_texels, atlas_texels, flip_y=True)
         var cmd_base = sota_shadow_cmd_base(self.item_cap)
-        vk.bind_graphics_pipeline(frame, self.pipe_opaque, pipe_layout, desc_set, pb)
+        vk.bind_graphics_pipeline(frame, ras_op, pipe_layout, ras_ds, pb)
         vk.draw_indirect_count(frame, self.buf, cmd_base * 4, self.buf, SOTA_SHADOW_H_OPAQUE * 4, self.cap_opaque, stride=16)
-        vk.bind_graphics_pipeline(frame, self.pipe_alpha, pipe_layout, desc_set, pb)
+        vk.bind_graphics_pipeline(frame, ras_al, pipe_layout, ras_ds, pb)
         vk.draw_indirect_count(
             frame, self.buf, (cmd_base + self.cap_opaque * 4) * 4, self.buf, SOTA_SHADOW_H_ALPHA * 4, self.cap_alpha, stride=16
         )
@@ -1079,11 +1139,17 @@ struct SotaShadowGpu(Movable):
             vk.destroy_pipeline(self.pipe_opaque)
         if self.pipe_alpha != 0:
             vk.destroy_pipeline(self.pipe_alpha)
+        if self.pipe_opaque_packed != 0:
+            vk.destroy_pipeline(self.pipe_opaque_packed)
+        if self.pipe_alpha_packed != 0:
+            vk.destroy_pipeline(self.pipe_alpha_packed)
         self.pipe_precull = 0
         self.pipe_cull = 0
         self.pipe_clear = 0
         self.pipe_opaque = 0
         self.pipe_alpha = 0
+        self.pipe_opaque_packed = 0
+        self.pipe_alpha_packed = 0
         if self.buf.size > 0:
             vk.destroy_buffer(self.buf)
             self.buf = GpuBuffer()

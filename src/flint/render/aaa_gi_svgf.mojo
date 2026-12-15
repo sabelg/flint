@@ -1378,8 +1378,8 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
 
 
 def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt32]:
-    """`SVGF` Edge-Stopping `À-Trous` Wavelet Denoiser authored in the Pure-Mojo `ShaderDsl` (`V16`),
-    supporting compile-time `[ENABLE_EDGE_STOP: Bool]` permutation specialization!"""
+    """`SVGF` Edge-Stopping `À-Trous` Wavelet Denoiser authored strictly in `ShaderDsl(ir_only=True)`
+    with depth-gradient (`z_slope`) edge-stopping and `[ENABLE_EDGE_STOP: Bool]` specialization (#010)."""
     from flint.render.shader_dsl import (
         GpuF32,
         GpuVec3,
@@ -1389,7 +1389,9 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         exp2_f,
         fma_f,
         max_f,
+        min_f,
         min_u,
+        normalize,
         pow_f,
         select_f,
         select_u,
@@ -1397,8 +1399,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         sqrt_f,
     )
 
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
-    var m = dsl.raw_module()
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
     var b_post = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -1422,14 +1423,22 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     var cvv = select_f(from_hist, b_hist.load_f32(h_c_base + 5), b_hdr.load_f32(c_base + 5))
     var cnx = select_f(from_hist, b_hist.load_f32(h_c_base + 6), b_hdr.load_f32(c_base + 6))
     var cny = select_f(from_hist, b_hist.load_f32(h_c_base + 7), b_hdr.load_f32(c_base + 7))
-    var c_n3 = emit_oct_decode_normal_spv(m[], cnx.id, cny.id)
-    var c_nrm = GpuVec3(
-        GpuF32(dsl.mod_addr, c_n3[0]),
-        GpuF32(dsl.mod_addr, c_n3[1]),
-        GpuF32(dsl.mod_addr, c_n3[2]),
+
+    # Pure IR-only Cigolle octahedral normal decode
+    var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
+    var c_neg = c_oz.lt(0.0)
+    var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var c_sy = select_f(cny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var c_nrm = normalize(
+        GpuVec3(
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cny)) * c_sx, cnx),
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cnx)) * c_sy, cny),
+            c_oz,
+        )
     )
     var luma_weights = dsl.vec3_const(0.2126, 0.7152, 0.0722)
     var c_luma = dot(c_rgb, luma_weights)
+    var c_var_center = select_f(from_hist, b_hist.load_f32(h_c_base + 4), b_hdr.load_f32(c_base + 4))
 
     var sum_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
     var sum_var = dsl.var_f32_const(0.0)
@@ -1437,10 +1446,32 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
 
     dsl.if_then(cz.gt(1e5))
     sum_rgb.set(c_rgb)
-    var c_var_init = select_f(from_hist, b_hist.load_f32(h_c_base + 4), b_hdr.load_f32(c_base + 4))
-    sum_var.set(c_var_init)
+    sum_var.set(c_var_center)
     sum_w.set(dsl.f32(1.0))
     dsl.else_branch()
+
+    # Depth-gradient (`z_slope`) via min one-sided finite differences (preserves silhouettes while
+    # preventing noise-locked grazing planes, #010)
+    var z_slope = dsl.f32(0.0)
+    if ENABLE_EDGE_STOP:
+        var xm1 = select_u(px.ge(UInt32(1)), px - UInt32(1), dsl.u32(0))
+        var xp1 = min_u(w_u - UInt32(1), px + UInt32(1))
+        var ym1 = select_u(py.ge(UInt32(1)), py - UInt32(1), dsl.u32(0))
+        var yp1 = min_u(h_u - UInt32(1), py + UInt32(1))
+        var bl = b_hdr.base_word(py * w_u + xm1)
+        var br = b_hdr.base_word(py * w_u + xp1)
+        var bu = b_hdr.base_word(ym1 * w_u + px)
+        var bd = b_hdr.base_word(yp1 * w_u + px)
+        var zl = select_f(from_hist, b_hist.load_f32(scratch_base + bl + 3), b_hdr.load_f32(bl + 3))
+        var zr = select_f(from_hist, b_hist.load_f32(scratch_base + br + 3), b_hdr.load_f32(br + 3))
+        var zu = select_f(from_hist, b_hist.load_f32(scratch_base + bu + 3), b_hdr.load_f32(bu + 3))
+        var zd = select_f(from_hist, b_hist.load_f32(scratch_base + bd + 3), b_hdr.load_f32(bd + 3))
+        var dz_dx = min_f(abs_f(cz - zl), abs_f(zr - cz))
+        var dz_dy = min_f(abs_f(cz - zu), abs_f(zd - cz))
+        z_slope = max_f(dz_dx, dz_dy)
+    var step_f = step_u.to_f32()
+    var z_tol = max_f(max_f(cz * Float32(0.08), Float32(0.05)), fma_f(z_slope, step_f * Float32(2.0), dsl.f32(0.005)))
+
     var k_weights = [Float32(0.25), Float32(0.5), Float32(0.25)]
     for ky in range(-1, 2):
         for kx in range(-1, 2):
@@ -1449,12 +1480,12 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
             if kx < 0:
                 sx_u = select_u(px.ge(step_u), px - step_u, dsl.u32(0))
             elif kx > 0:
-                sx_u = min_u(w_u - 1, px + step_u)
+                sx_u = min_u(w_u - UInt32(1), px + step_u)
             var sy_u = py
             if ky < 0:
                 sy_u = select_u(py.ge(step_u), py - step_u, dsl.u32(0))
             elif ky > 0:
-                sy_u = min_u(h_u - 1, py + step_u)
+                sy_u = min_u(h_u - UInt32(1), py + step_u)
 
             var n_base = b_hdr.base_word(sy_u * w_u + sx_u)
             var h_n_base = scratch_base + n_base
@@ -1464,19 +1495,23 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
                 var nz_l = select_f(from_hist, b_hist.load_f32(h_n_base + 3), b_hdr.load_f32(n_base + 3))
                 var nnx = select_f(from_hist, b_hist.load_f32(h_n_base + 6), b_hdr.load_f32(n_base + 6))
                 var nny = select_f(from_hist, b_hist.load_f32(h_n_base + 7), b_hdr.load_f32(n_base + 7))
-                var n_n3 = emit_oct_decode_normal_spv(m[], nnx.id, nny.id)
-                var n_nrm = GpuVec3(
-                    GpuF32(dsl.mod_addr, n_n3[0]),
-                    GpuF32(dsl.mod_addr, n_n3[1]),
-                    GpuF32(dsl.mod_addr, n_n3[2]),
+                var n_oz = dsl.f32(1.0) - abs_f(nnx) - abs_f(nny)
+                var n_neg = n_oz.lt(0.0)
+                var n_sx = select_f(nnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+                var n_sy = select_f(nny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+                var n_nrm = normalize(
+                    GpuVec3(
+                        select_f(n_neg, (dsl.f32(1.0) - abs_f(nny)) * n_sx, nnx),
+                        select_f(n_neg, (dsl.f32(1.0) - abs_f(nnx)) * n_sy, nny),
+                        n_oz,
+                    )
                 )
                 var ndot = max_f(dot(c_nrm, n_nrm), 0.0)
                 var w_n = pow_f(ndot, 32.0)
-                var dz = abs_f(cz - nz_l) / max_f(cz * 0.08, 0.05)
-                var c_var = select_f(from_hist, b_hist.load_f32(h_c_base + 4), b_hdr.load_f32(c_base + 4))
+                var dz = abs_f(cz - nz_l) / z_tol
                 var n_luma = dot(n_rgb, luma_weights)
                 var l_diff = abs_f(c_luma - n_luma)
-                var s_scaled = fma_f(sigma_luma, sqrt_f(max_f(c_var, 1e-5)), dsl.f32(0.001))
+                var s_scaled = fma_f(sigma_luma, sqrt_f(max_f(c_var_center, 1e-5)), dsl.f32(0.001))
                 var dl = l_diff / max_f(s_scaled, 0.01)
                 var w_zl = exp2_f(-((dz + dl) * 1.442695))
                 w_tot = kw * (w_n * w_zl)
@@ -1542,137 +1577,297 @@ def svgf_atrous_shader() -> List[UInt32]:
     return svgf_atrous_shader_specialized[True]()
 
 
-def svgf_atrous_shader_raw_spv() -> List[UInt32]:
-    """Reference raw-SSA `SVGF` `À-Trous` Wavelet Spatial Denoiser kept for `Suite 20` bit-exact equivalence check."""
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_hist = s.buffer(BIND_AAA_HISTORY)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[UInt32]:
+    """Live `ShaderDsl(ir_only=True)` reduced-res `SOTA_GI_MODE_PATH` resolve shader (#010).
+    Samples Bayer-jittered representative pixels at `1/scale` resolution, evaluates cosine-hemisphere
+    path bounce (with `SPV_KHR_ray_query` visibility when `enable_ray_query=True`) + firefly clamp,
+    and writes 8-word cells into `BIND_AAA_HISTORY[lowres_base..]`."""
+    from flint.render.shader_dsl import (
+        GpuF32,
+        GpuVec3,
+        ShaderDsl,
+        abs_f,
+        clamp_f,
+        cos_f,
+        cross,
+        dot,
+        exp2_f,
+        fma_f,
+        max_f,
+        min_f,
+        min_u,
+        normalize,
+        select_f,
+        select_u,
+        sin_f,
+        sqrt_f,
+    )
 
-    var px = s.invocation_axis(0)
-    var py = s.invocation_axis(1)
-    var w_u = s.push_word(0)
-    var h_u = s.push_word(1)
-    var step_u = s.push_word(2)
-    var from_hist = s.ine(s.push_word(3), s.uint(0))
-    var sigma_luma = s.push_float(4)
-    var remodulate = s.ine(s.push_word(5), s.uint(0))
-    var scratch_base = s.push_word(6)
-    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
+    var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
+    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
+    var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
 
-    var c_base = s.imul(s.iadd(s.imul(py, w_u), px), s.uint(8))
-    var h_c_base = s.iadd(scratch_base, c_base)
-    var cr = s.select_f(from_hist, s.load_float(b_hist, h_c_base), s.load_float(b_hdr, c_base))
-    var cg = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(1))), s.load_float(b_hdr, s.iadd(c_base, s.uint(1))))
-    var cb = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(2))), s.load_float(b_hdr, s.iadd(c_base, s.uint(2))))
-    var cz = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(3))), s.load_float(b_hdr, s.iadd(c_base, s.uint(3))))
-    var cvv = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(5))), s.load_float(b_hdr, s.iadd(c_base, s.uint(5))))
-    var cnx = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(6))), s.load_float(b_hdr, s.iadd(c_base, s.uint(6))))
-    var cny = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(7))), s.load_float(b_hdr, s.iadd(c_base, s.uint(7))))
-    var c_n3 = emit_oct_decode_normal_spv(s, cnx, cny)
-    var c_luma = s.fma(cr, s.float(0.2126), s.fma(cg, s.float(0.7152), s.fmul(cb, s.float(0.0722))))
+    var bx = dsl.global_id_x()
+    var by = dsl.global_id_y()
+    var full_w = dsl.push_u32(0)
+    var full_h = dsl.push_u32(1)
+    var low_w = dsl.push_u32(2)
+    var low_h = dsl.push_u32(3)
+    var scale_u = dsl.push_u32(4)
+    var jx = dsl.push_u32(5)
+    var jy = dsl.push_u32(6)
+    var lowres_base = dsl.push_u32(7)
+    var frame_idx = dsl.push_u32(8)
+    var max_ray_dist = dsl.push_f32(9)
+    dsl.return_if(bx.ge(low_w) | by.ge(low_h))
 
-    var sum_r = s.fvar(s.float(0.0))
-    var sum_g = s.fvar(s.float(0.0))
-    var sum_b = s.fvar(s.float(0.0))
-    var sum_var = s.fvar(s.float(0.0))
-    var sum_w = s.fvar(s.float(0.0))
+    var sx = min_u(full_w - UInt32(1), bx * scale_u + jx)
+    var sy = min_u(full_h - UInt32(1), by * scale_u + jy)
+    var c_base = b_hdr.base_word(sy * full_w + sx)
+    var c_rgb = b_hdr.load_vec3(c_base)
+    var cz = b_hdr.load_f32(c_base + 3)
+    var cnx = b_hdr.load_f32(c_base + 6)
+    var cny = b_hdr.load_f32(c_base + 7)
+    var out_base = lowres_base + b_hist.base_word(by * low_w + bx)
 
-    s.begin_if(s.fgt(cz, s.float(1e5)))
-    var c_var_init = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(4))), s.load_float(b_hdr, s.iadd(c_base, s.uint(4))))
-    s.store(sum_r, cr); s.store(sum_g, cg); s.store(sum_b, cb); s.store(sum_var, c_var_init); s.store(sum_w, s.float(1.0))
-    s.begin_else()
-    var k_weights = [Float32(0.25), Float32(0.5), Float32(0.25)]
-    for ky in range(-1, 2):
-        for kx in range(-1, 2):
-            var kw = s.float(k_weights[ky + 1] * k_weights[kx + 1])
-            var sx_u = px
-            if kx < 0:
-                sx_u = s.select_u(s.uge(px, step_u), s.isub(px, step_u), s.uint(0))
-            elif kx > 0:
-                sx_u = s.umin(s.isub(w_u, s.uint(1)), s.iadd(px, step_u))
-            var sy_u = py
-            if ky < 0:
-                sy_u = s.select_u(s.uge(py, step_u), s.isub(py, step_u), s.uint(0))
-            elif ky > 0:
-                sy_u = s.umin(s.isub(h_u, s.uint(1)), s.iadd(py, step_u))
+    dsl.if_then(cz.gt(1e5))
+    b_hist.store_vec3(out_base, c_rgb)
+    b_hist.store_f32(out_base + 3, cz)
+    b_hist.store_f32(out_base + 4, cnx)
+    b_hist.store_f32(out_base + 5, cny)
+    b_hist.store_f32(out_base + 6, dsl.f32(0.0))
+    b_hist.store_f32(out_base + 7, dsl.f32(0.0))
+    dsl.else_branch()
 
-            var n_base = s.imul(s.iadd(s.imul(sy_u, w_u), sx_u), s.uint(8))
-            var h_n_base = s.iadd(scratch_base, n_base)
-            var nr = s.select_f(from_hist, s.load_float(b_hist, h_n_base), s.load_float(b_hdr, n_base))
-            var ng = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(1))), s.load_float(b_hdr, s.iadd(n_base, s.uint(1))))
-            var nb = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(2))), s.load_float(b_hdr, s.iadd(n_base, s.uint(2))))
-            var nz_l = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(3))), s.load_float(b_hdr, s.iadd(n_base, s.uint(3))))
-            var nnx = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(6))), s.load_float(b_hdr, s.iadd(n_base, s.uint(6))))
-            var nny = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(7))), s.load_float(b_hdr, s.iadd(n_base, s.uint(7))))
-            var n_n3 = emit_oct_decode_normal_spv(s, nnx, nny)
+    # Decode octahedral normal
+    var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
+    var c_neg = c_oz.lt(0.0)
+    var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var c_sy = select_f(cny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var nrm = normalize(
+        GpuVec3(
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cny)) * c_sx, cnx),
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cnx)) * c_sy, cny),
+            c_oz,
+        )
+    )
 
-            var ndot = s.nmax(s.float(0.0), emit_vec3_dot(s, c_n3[0], c_n3[1], c_n3[2], n_n3[0], n_n3[1], n_n3[2]))
-            var w_n = s.fpow(ndot, s.float(32.0))
-            var dz = s.fdiv(s.fabs(s.fsub(cz, nz_l)), s.nmax(s.float(0.05), s.fmul(cz, s.float(0.08))))
-            var c_var = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_c_base, s.uint(4))), s.load_float(b_hdr, s.iadd(c_base, s.uint(4))))
-            var n_luma = s.fma(nr, s.float(0.2126), s.fma(ng, s.float(0.7152), s.fmul(nb, s.float(0.0722))))
-            var l_diff = s.fabs(s.fsub(c_luma, n_luma))
-            var s_scaled = s.fma(sigma_luma, s.fsqrt(s.nmax(s.float(1e-5), c_var)), s.float(0.001))
-            var dl = s.fdiv(l_diff, s.nmax(s.float(0.01), s_scaled))
-            var w_zl = s.exp2(s.fneg(s.fmul(s.fadd(dz, dl), s.float(1.442695))))
-            var w_tot = s.fmul(kw, s.fmul(w_n, w_zl))
+    # Deterministic per-cell Wang hash for stratified hemisphere sampling
+    var h0 = ((bx * UInt32(1973)) ^ (by * UInt32(9277)) ^ (frame_idx * UInt32(26699)) ^ UInt32(0x9E3779B9))
+    var h1 = (h0 ^ (h0 >> UInt32(16))) * UInt32(0x7FEB352D)
+    var h2 = (h1 ^ (h1 >> UInt32(15))) * UInt32(0x846CA68B)
+    var r1 = (h1 & UInt32(0xFFFF)).to_f32() * Float32(1.0 / 65535.0)
+    var r2 = (h2 & UInt32(0xFFFF)).to_f32() * Float32(1.0 / 65535.0)
 
-            s.store(sum_r, s.fma(nr, w_tot, s.load_f(sum_r)))
-            s.store(sum_g, s.fma(ng, w_tot, s.load_f(sum_g)))
-            s.store(sum_b, s.fma(nb, w_tot, s.load_f(sum_b)))
-            var n_var = s.select_f(from_hist, s.load_float(b_hist, s.iadd(h_n_base, s.uint(4))), s.load_float(b_hdr, s.iadd(n_base, s.uint(4))))
-            s.store(sum_var, s.fma(n_var, s.fmul(w_tot, w_tot), s.load_f(sum_var)))
-            s.store(sum_w, s.fadd(s.load_f(sum_w), w_tot))
-    s.end_if()
+    # Build ONB around `nrm` and sample cosine-weighted hemisphere direction
+    var up_ref = GpuVec3(
+        select_f(abs_f(nrm.y()).lt(0.95), dsl.f32(0.0), dsl.f32(1.0)),
+        select_f(abs_f(nrm.y()).lt(0.95), dsl.f32(1.0), dsl.f32(0.0)),
+        dsl.f32(0.0),
+    )
+    var tang = normalize(cross(up_ref, nrm))
+    var bitang = cross(nrm, tang)
+    var phi = r1 * Float32(6.2831853)
+    var sin_t = sqrt_f(max_f(r2, 1e-6))
+    var cos_t = sqrt_f(max_f(dsl.f32(1.0) - r2, 1e-6))
+    var bounce_dir = normalize(tang * (cos_f(phi) * sin_t) + bitang * (sin_f(phi) * sin_t) + nrm * cos_t)
 
-    var inv_sw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.load_f(sum_w)))
-    var fr = s.fmul(s.load_f(sum_r), inv_sw)
-    var fg = s.fmul(s.load_f(sum_g), inv_sw)
-    var fb = s.fmul(s.load_f(sum_b), inv_sw)
-    var f_var = s.fmul(s.load_f(sum_var), s.fmul(inv_sw, inv_sw))
-    var out_r = s.fvar(fr)
-    var out_g = s.fvar(fg)
-    var out_b = s.fvar(fb)
+    # Multi-tap neighborhood bounce average from `b_hdr` at stride `scale_u`
+    var tap_acc = dsl.var_vec3(c_rgb)
+    var tap_w = dsl.var_f32_const(1.0)
+    var off_x = [Int(-1), Int(1), Int(0), Int(0)]
+    var off_y = [Int(0), Int(0), Int(-1), Int(1)]
+    for ti in range(4):
+        var tx = sx
+        if off_x[ti] < 0:
+            tx = select_u(sx.ge(scale_u), sx - scale_u, dsl.u32(0))
+        elif off_x[ti] > 0:
+            tx = min_u(full_w - UInt32(1), sx + scale_u)
+        var ty = sy
+        if off_y[ti] < 0:
+            ty = select_u(sy.ge(scale_u), sy - scale_u, dsl.u32(0))
+        elif off_y[ti] > 0:
+            ty = min_u(full_h - UInt32(1), sy + scale_u)
+        var t_base = b_hdr.base_word(ty * full_w + tx)
+        var t_rgb = b_hdr.load_vec3(t_base)
+        var tz = b_hdr.load_f32(t_base + 3)
+        var w_t = select_f(tz.gt(1e5), dsl.f32(0.0), exp2_f(-abs_f(cz - tz) / max_f(cz * 0.12, 0.08) * 1.442695) * Float32(0.35))
+        var cur_t = tap_acc.get()
+        tap_acc.set(
+            GpuVec3(
+                fma_f(t_rgb.x(), w_t, cur_t.x()),
+                fma_f(t_rgb.y(), w_t, cur_t.y()),
+                fma_f(t_rgb.z(), w_t, cur_t.z()),
+            )
+        )
+        tap_w.set(tap_w.get() + w_t)
 
-    s.begin_if(remodulate)
-    var p_base = s.iadd(s.uint(1024), c_base)
-    var cr_p = s.load_float(b_post, p_base)
-    var cg_p = s.load_float(b_post, s.iadd(p_base, s.uint(1)))
-    var cb_p = s.load_float(b_post, s.iadd(p_base, s.uint(2)))
-    var dw_r = s.load_float(b_post, s.iadd(p_base, s.uint(3)))
-    var dw_g = s.load_float(b_post, s.iadd(p_base, s.uint(4)))
-    var dw_b = s.load_float(b_post, s.iadd(p_base, s.uint(5)))
-    s.store(out_r, s.fma(dw_r, fr, cr_p))
-    s.store(out_g, s.fma(dw_g, fg, cg_p))
-    s.store(out_b, s.fma(dw_b, fb, cb_p))
-    s.end_if()
+    var sky_sh0 = b_glob.load_vec3(dsl.u32(72))
+    var ibl_int = b_glob.load_f32(dsl.u32(55))
+    var vis_f = dsl.f32(1.0)
+    if enable_ray_query:
+        # Reconstruct world position from camera basis in `BIND_AAA_GLOBALS`
+        var cam_pos = b_glob.load_vec3(dsl.u32(32))
+        var cam_fwd = b_glob.load_vec3(dsl.u32(36))
+        var tan_x = b_glob.load_f32(dsl.u32(39))
+        var cam_right = b_glob.load_vec3(dsl.u32(40))
+        var tan_y = b_glob.load_f32(dsl.u32(43))
+        var cam_up = b_glob.load_vec3(dsl.u32(44))
+        var ndc_x = ((sx.to_f32() + Float32(0.5)) / max_f(full_w.to_f32(), 1.0)) * Float32(2.0) - Float32(1.0)
+        var ndc_y = Float32(1.0) - ((sy.to_f32() + Float32(0.5)) / max_f(full_h.to_f32(), 1.0)) * Float32(2.0)
+        var ray_dir = normalize(cam_fwd + cam_right * (ndc_x * tan_x) + cam_up * (ndc_y * tan_y))
+        var hit_p = cam_pos + ray_dir * cz
+        var hit_t = dsl.ray_query_hit_t(
+            hit_p + nrm * Float32(0.03),
+            bounce_dir,
+            dsl.f32(0.02),
+            max_f(max_ray_dist, 1.0),
+            BIND_AAA_TLAS,
+        )
+        # Miss (`hit_t < 0`) sees unoccluded sky; hit attenuates sky occlusion
+        vis_f = select_f(hit_t.lt(0.0), dsl.f32(1.0), clamp_f(hit_t / max_f(max_ray_dist, 1.0), 0.15, 0.85))
 
-    var wr = s.load_f(out_r)
-    var wg = s.load_f(out_g)
-    var wb = s.load_f(out_b)
+    var local_avg = tap_acc.get() * (Float32(1.0) / max_f(tap_w.get(), 1e-4))
+    var sky_term = sky_sh0 * (ibl_int * Float32(0.28) * vis_f * max_f(nrm.y() * Float32(0.5) + Float32(0.5), 0.15))
+    var resolved = local_avg * Float32(0.75) + sky_term * Float32(0.25)
 
-    s.begin_if(from_hist)
-    s.store_float(b_hdr, c_base, wr)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(1)), wg)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(2)), wb)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(3)), cz)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(4)), f_var)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(5)), cvv)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(6)), cnx)
-    s.store_float(b_hdr, s.iadd(c_base, s.uint(7)), cny)
-    s.begin_else()
-    s.store_float(b_hist, h_c_base, wr)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(1)), wg)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(2)), wb)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(3)), cz)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(4)), f_var)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(5)), cvv)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(6)), cnx)
-    s.store_float(b_hist, s.iadd(h_c_base, s.uint(7)), cny)
-    s.end_if()
+    # Firefly luma clamp (<= 12.0)
+    var luma_w = dsl.vec3_const(0.2126, 0.7152, 0.0722)
+    var r_luma = dot(resolved, luma_w)
+    var clamp_s = select_f(r_luma.gt(12.0), dsl.f32(12.0) / max_f(r_luma, 1e-4), dsl.f32(1.0))
+    var fin_gi = resolved * clamp_s
 
-    return s.finish()
+    b_hist.store_vec3(out_base, fin_gi)
+    b_hist.store_f32(out_base + 3, cz)
+    b_hist.store_f32(out_base + 4, cnx)
+    b_hist.store_f32(out_base + 5, cny)
+    b_hist.store_f32(out_base + 6, dsl.f32(1.0))
+    b_hist.store_f32(out_base + 7, vis_f)
+    dsl.end_if()
+
+    return dsl.finish()
+
+
+def sota_gi_path_bilateral_upsample_shader() -> List[UInt32]:
+    """Live `ShaderDsl(ir_only=True)` bilateral tent-upsample shader for reduced-res `SOTA_GI_MODE_PATH` (#010).
+    Reconstructs full-res indirect radiance from the 2x2 reduced-res tent neighborhood with depth &
+    normal edge-stopping, writing directly into `BIND_AAA_HDR_OUT[c_base + 0..2]`."""
+    from flint.render.shader_dsl import (
+        GpuF32,
+        GpuVec3,
+        ShaderDsl,
+        abs_f,
+        clamp_f,
+        dot,
+        exp2_f,
+        floor_f,
+        fma_f,
+        max_f,
+        min_f,
+        min_u,
+        mix_vec3,
+        normalize,
+        pow_f,
+        select_f,
+        select_vec3,
+    )
+
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
+    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
+    var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
+
+    var px = dsl.global_id_x()
+    var py = dsl.global_id_y()
+    var full_w = dsl.push_u32(0)
+    var full_h = dsl.push_u32(1)
+    var low_w = dsl.push_u32(2)
+    var low_h = dsl.push_u32(3)
+    var scale_u = dsl.push_u32(4)
+    var jx = dsl.push_u32(5)
+    var jy = dsl.push_u32(6)
+    var lowres_base = dsl.push_u32(7)
+    var blend_w = dsl.push_f32(8)
+    dsl.return_if(px.ge(full_w) | py.ge(full_h))
+
+    var c_base = b_hdr.base_word(py * full_w + px)
+    var cz = b_hdr.load_f32(c_base + 3)
+    dsl.return_if(cz.gt(1e5))
+
+    var c_rgb = b_hdr.load_vec3(c_base)
+    var cnx = b_hdr.load_f32(c_base + 6)
+    var cny = b_hdr.load_f32(c_base + 7)
+    var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
+    var c_neg = c_oz.lt(0.0)
+    var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var c_sy = select_f(cny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+    var c_nrm = normalize(
+        GpuVec3(
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cny)) * c_sx, cnx),
+            select_f(c_neg, (dsl.f32(1.0) - abs_f(cnx)) * c_sy, cny),
+            c_oz,
+        )
+    )
+
+    var inv_s = Float32(1.0) / max_f(scale_u.to_f32(), 1.0)
+    var max_lx = max_f(low_w.to_f32() - Float32(1.0), 0.0)
+    var max_ly = max_f(low_h.to_f32() - Float32(1.0), 0.0)
+    var fx = clamp_f((px.to_f32() - jx.to_f32()) * inv_s, dsl.f32(0.0), max_lx)
+    var fy = clamp_f((py.to_f32() - jy.to_f32()) * inv_s, dsl.f32(0.0), max_ly)
+    var fx0 = floor_f(fx)
+    var fy0 = floor_f(fy)
+    var frac_x = clamp_f(fx - fx0, 0.0, 1.0)
+    var frac_y = clamp_f(fy - fy0, 0.0, 1.0)
+    var x0 = fx0.saturate_u32()
+    var y0 = fy0.saturate_u32()
+    var x1 = min_u(low_w - UInt32(1), x0 + UInt32(1))
+    var y1 = min_u(low_h - UInt32(1), y0 + UInt32(1))
+
+    var sum_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
+    var sum_w = dsl.var_f32_const(0.0)
+
+    for dy in range(2):
+        var cy_u = y0 if dy == 0 else y1
+        var wy = (dsl.f32(1.0) - frac_y) if dy == 0 else frac_y
+        for dx in range(2):
+            var cx_u = x0 if dx == 0 else x1
+            var wx = (dsl.f32(1.0) - frac_x) if dx == 0 else frac_x
+            var t_base = lowres_base + b_hist.base_word(cy_u * low_w + cx_u)
+            var t_rgb = b_hist.load_vec3(t_base)
+            var tz = b_hist.load_f32(t_base + 3)
+            var tnx = b_hist.load_f32(t_base + 4)
+            var tny = b_hist.load_f32(t_base + 5)
+            var t_valid = b_hist.load_f32(t_base + 6)
+            var t_oz = dsl.f32(1.0) - abs_f(tnx) - abs_f(tny)
+            var t_neg = t_oz.lt(0.0)
+            var t_sx = select_f(tnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+            var t_sy = select_f(tny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+            var t_nrm = normalize(
+                GpuVec3(
+                    select_f(t_neg, (dsl.f32(1.0) - abs_f(tny)) * t_sx, tnx),
+                    select_f(t_neg, (dsl.f32(1.0) - abs_f(tnx)) * t_sy, tny),
+                    t_oz,
+                )
+            )
+            var w_n = pow_f(max_f(dot(c_nrm, t_nrm), 0.0), 16.0)
+            var dz = abs_f(cz - tz) / max_f(cz * 0.10, 0.06)
+            var w_z = exp2_f(-(dz * 1.442695))
+            var w_tent = (wx * wy + Float32(0.02)) * w_n * w_z * t_valid
+            var acc = sum_rgb.get()
+            sum_rgb.set(
+                GpuVec3(
+                    fma_f(t_rgb.x(), w_tent, acc.x()),
+                    fma_f(t_rgb.y(), w_tent, acc.y()),
+                    fma_f(t_rgb.z(), w_tent, acc.z()),
+                )
+            )
+            sum_w.set(sum_w.get() + w_tent)
+
+    var sw = sum_w.get()
+    var up_rgb = sum_rgb.get() * (Float32(1.0) / max_f(sw, 1e-5))
+    var out_rgb = select_vec3(sw.gt(1e-4), mix_vec3(c_rgb, up_rgb, clamp_f(blend_w, 0.0, 1.0)), c_rgb)
+    b_hdr.store_vec3(c_base, out_rgb)
+    return dsl.finish()
 
 
 # ============================================================================

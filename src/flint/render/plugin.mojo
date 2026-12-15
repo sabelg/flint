@@ -305,7 +305,7 @@ struct MeshRendererComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "MeshRendererComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("RMSH")
-    comptime SCHEMA_VERSION: Int = 3
+    comptime SCHEMA_VERSION: Int = 4
 
     var mesh_id: Int
     var material_id: Int
@@ -314,6 +314,7 @@ struct MeshRendererComponent(SerializableComponent):
     var mesh_ref: AssetRef
     var material_ref: AssetRef
     var instance_param: Float32
+    var instance_tint_rgb: Vec3
 
     def __init__(
         out self,
@@ -324,6 +325,7 @@ struct MeshRendererComponent(SerializableComponent):
         var mesh_ref: AssetRef = AssetRef(),
         var material_ref: AssetRef = AssetRef(),
         instance_param: Float32 = Float32(0.0),
+        instance_tint_rgb: Vec3 = Vec3(1.0, 1.0, 1.0),
     ):
         self.mesh_id = mesh_id
         self.material_id = material_id
@@ -332,6 +334,7 @@ struct MeshRendererComponent(SerializableComponent):
         self.mesh_ref = mesh_ref^
         self.material_ref = material_ref^
         self.instance_param = instance_param
+        self.instance_tint_rgb = instance_tint_rgb
 
     def __init__(out self, *, copy: Self):
         self.mesh_id = copy.mesh_id
@@ -341,6 +344,7 @@ struct MeshRendererComponent(SerializableComponent):
         self.mesh_ref = copy.mesh_ref.copy()
         self.material_ref = copy.material_ref.copy()
         self.instance_param = copy.instance_param
+        self.instance_tint_rgb = copy.instance_tint_rgb
 
     def write_bin(self, mut out: BlobWriter):
         out.integer(self.mesh_id)
@@ -350,6 +354,9 @@ struct MeshRendererComponent(SerializableComponent):
         self.mesh_ref.write_bin(out)
         self.material_ref.write_bin(out)
         out.f32(self.instance_param)
+        out.f32(self.instance_tint_rgb.x)
+        out.f32(self.instance_tint_rgb.y)
+        out.f32(self.instance_tint_rgb.z)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -363,9 +370,15 @@ struct MeshRendererComponent(SerializableComponent):
             mref = AssetRef.read_bin(reader, 1)
             matref = AssetRef.read_bin(reader, 1)
         var ip = reader.f32() if version >= 3 else Float32(0.0)
+        var tint = Vec3(1.0, 1.0, 1.0)
+        if version >= 4:
+            var tr = reader.f32()
+            var tg = reader.f32()
+            var tb = reader.f32()
+            tint = Vec3(tr, tg, tb)
         if reader.failed:
             raise Error("MeshRendererComponent: truncated blob")
-        return Self(mid, mat, cs, vis, mref^, matref^, ip)
+        return Self(mid, mat, cs, vis, mref^, matref^, ip, tint)
 
     def write_json(self) -> String:
         return (
@@ -376,6 +389,10 @@ struct MeshRendererComponent(SerializableComponent):
             + ", \"mesh_ref\": " + self.mesh_ref.write_json()
             + ", \"material_ref\": " + self.material_ref.write_json()
             + ", \"instance_param\": " + String(self.instance_param)
+            + ", \"instance_tint_rgb\": ["
+            + String(self.instance_tint_rgb.x) + ", "
+            + String(self.instance_tint_rgb.y) + ", "
+            + String(self.instance_tint_rgb.z) + "]"
             + "}"
         )
 
@@ -390,7 +407,8 @@ struct MeshRendererComponent(SerializableComponent):
         var mat_node = doc.object_get(node, "material_ref")
         var matref = AssetRef.read_json(doc, mat_node) if mat_node >= 0 else AssetRef()
         var ip = Float32(doc.number(doc.object_get(node, "instance_param"), 0.0))
-        return Self(mid, mat, cs, vis, mref^, matref^, ip)
+        var tint = _read_vec3_json(doc, doc.object_get(node, "instance_tint_rgb"), Vec3(1.0, 1.0, 1.0))
+        return Self(mid, mat, cs, vis, mref^, matref^, ip, tint)
 
 
 struct CameraComponent(SerializableComponent, ImplicitlyCopyable):
@@ -1866,6 +1884,7 @@ def _extract_one_scene_mesh(
         eff_mat,
         mc.cast_shadows,
         instance_param=mc.instance_param,
+        instance_tint_rgb=mc.instance_tint_rgb,
     )
 
     # Sibling primitives share the entity transform, including its previous

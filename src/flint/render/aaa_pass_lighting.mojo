@@ -417,8 +417,10 @@ def record_spec_reblur_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    prev_render_w: Int = 0,
+    prev_render_h: Int = 0,
 ):
-    """Records `NRD ReBLUR`-Lite Dual Virtual-Depth Spatiotemporal Specular Denoiser."""
+    """Records `NRD ReBLUR`-Lite Dual Virtual-Depth Spatiotemporal Specular Denoiser with DRS UV-rescaling (#007)."""
     var q_rb = next_q
     if use_prof and q_rb + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_rb, PIPELINE_TOP)
@@ -436,6 +438,8 @@ def record_spec_reblur_pass(
     push_scratch[4] = UInt32(spec_h_out)
     push_scratch[5] = UInt32(spec_scratch)
     push_scratch[6] = UInt32(eff_rb_frame)
+    push_scratch[7] = UInt32(prev_render_w if prev_render_w > 0 else render_w)
+    push_scratch[8] = UInt32(prev_render_h if prev_render_h > 0 else render_h)
     vk.dispatch_aaa(
         cur_slot,
         pipe_temp,
@@ -484,6 +488,101 @@ def record_spec_reblur_pass(
         )
     if use_prof and q_rb + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_rb + 1, PIPELINE_BOTTOM)
+
+
+def record_sota_gi_path_lowres_passes(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_resolve: Int,
+    pipe_upsample: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    scale: Int,
+    jx: Int,
+    jy: Int,
+    lowres_base: Int,
+    frame_index: Int,
+    max_ray_dist: Float32,
+    blend_weight: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Records live `ShaderDsl(ir_only=True)` reduced-res `SOTA_GI_MODE_PATH` resolve + bilateral
+    tent-upsample passes into `BIND_AAA_HISTORY[lowres_base..]` and `BIND_AAA_HDR_OUT` (#010)."""
+    if pipe_resolve == 0 or pipe_upsample == 0 or scale <= 1 or render_w <= 0 or render_h <= 0:
+        return False
+    var eff_s = max(2, min(4, scale))
+    var low_w = max(1, (render_w + eff_s - 1) // eff_s)
+    var low_h = max(1, (render_h + eff_s - 1) // eff_s)
+
+    var q_gi = next_q
+    if use_prof and q_gi + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_gi, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("SotaGiPathLowResResolveUpsample"), q_gi))
+
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(low_w)
+    push_scratch[3] = UInt32(low_h)
+    push_scratch[4] = UInt32(eff_s)
+    push_scratch[5] = UInt32(max(0, jx % eff_s))
+    push_scratch[6] = UInt32(max(0, jy % eff_s))
+    push_scratch[7] = UInt32(lowres_base)
+    push_scratch[8] = UInt32(frame_index)
+    push_scratch[9] = bitcast[DType.uint32](max(Float32(1.0), max_ray_dist))
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_resolve,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (low_w + 7) // 8,
+        (low_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(low_w)
+    push_scratch[3] = UInt32(low_h)
+    push_scratch[4] = UInt32(eff_s)
+    push_scratch[5] = UInt32(max(0, jx % eff_s))
+    push_scratch[6] = UInt32(max(0, jy % eff_s))
+    push_scratch[7] = UInt32(lowres_base)
+    push_scratch[8] = bitcast[DType.uint32](blend_weight)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_upsample,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (render_w + 7) // 8,
+        (render_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    if use_prof and q_gi + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_gi + 1, PIPELINE_BOTTOM)
+    return True
 
 
 def record_restir_di_passes(

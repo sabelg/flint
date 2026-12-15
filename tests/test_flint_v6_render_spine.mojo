@@ -2340,6 +2340,371 @@ def test_pillar16_v16_last_mile_cutover() raises:
     print("  [PASS] Pillar 16: v16-A Last-Mile Cutover (#065 #003 #001 #002 #005 #007 #010 #011 #015 #079 #004 #016 #096)")
 
 
+def test_pillar17_v17_a_tier_9_of_10() raises:
+    from flint.assets.json import parse_json
+    from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag
+    from flint.assets.virtual_mesh_pack import (
+        FLVM_VERSION,
+        decode_flvm_page_words_slice,
+        pack_flvm,
+        parse_flvm_toc,
+    )
+    from flint.core.serial import BlobReader, BlobWriter
+    from flint.render.aaa_gi_svgf import (
+        AAA_SHADE_CLASS_STANDARD_PBR,
+        aaa_deferred_shade_class_shader,
+        sota_gi_path_bilateral_upsample_shader,
+        sota_gi_path_lowres_resolve_shader,
+        svgf_atrous_shader_specialized,
+    )
+    from flint.render.aaa_post_tsr import halton_2_3_jitter_px
+    from flint.render.aaa_visbuffer import (
+        AAA_FLVM_RESIDENCY_WORDS,
+        AAA_INSTANCE_TINT_WORD,
+        AAA_STORAGE_COUNT,
+        BIND_AAA_FLVM_PAGE_POOL,
+        BIND_AAA_FLVM_RESIDENCY,
+        BIND_AAA_OIT_NODES,
+        BIND_AAA_SURFCACHE,
+        BIND_AAA_TLAS,
+        pack_instance_tint_rgb,
+        unpack_instance_tint_rgb,
+        visbuffer_packed_meshlet_vertex_shader,
+        visbuffer_sw_micro_tri_raster_shader,
+    )
+    from flint.render.sota_shadow_gpu import sota_shadow_raster_vertex_shader
+    from flint.render.virtual_mesh_stream import VirtualCamera, VirtualMeshStreamer
+
+    # 1. #003 & #065: Dedicated non-aliased FLVM bindings + FLVM VisBuffer/SW/Cull/Packed-VSM SPIR-V
+    assert_equal(BIND_AAA_FLVM_PAGE_POOL, 16, "v17 #003: BIND_AAA_FLVM_PAGE_POOL has dedicated binding 16")
+    assert_equal(BIND_AAA_FLVM_RESIDENCY, 17, "v17 #003: BIND_AAA_FLVM_RESIDENCY has dedicated binding 17")
+    assert_equal(AAA_STORAGE_COUNT, 18, "v17 #003: AAA_STORAGE_COUNT expanded to 18 non-aliased SSBOs")
+    assert_equal(BIND_AAA_TLAS, 25, "v17 #003: BIND_AAA_TLAS shifted cleanly to 25")
+    var b_flvm_p = BIND_AAA_FLVM_PAGE_POOL
+    var b_flvm_r = BIND_AAA_FLVM_RESIDENCY
+    assert_true(
+        b_flvm_p != BIND_AAA_SURFCACHE and b_flvm_r != BIND_AAA_OIT_NODES,
+        "v17 #003: FLVM bindings never alias SURFCACHE or OIT_NODES",
+    )
+    assert_equal(AAA_FLVM_RESIDENCY_WORDS, 12, "v17 #003: FLVM residency stores 12 words (header + sphere + cone)")
+    _assert_spv_valid(visbuffer_packed_meshlet_vertex_shader(), "v17 #003: packed VisBuffer vertex shader (non-aliased FLVM)")
+    _assert_spv_valid(visbuffer_sw_micro_tri_raster_shader(), "v17 #003: SW micro-tri raster shader (FLVM decode branch)")
+    _assert_spv_valid(
+        aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_STANDARD_PBR, True, packed_meshlets=True),
+        "v17 #003/#079: packed VisBuffer shade shader (FLVM decode + per-instance RGB tint)",
+    )
+    _assert_spv_valid(sota_cluster_cull_shader(), "v17 #003: sota_cluster_cull_shader (real FLVM sphere+cone culling)")
+    _assert_spv_valid(sota_shadow_raster_vertex_shader(False, packed=True), "v17 #065: packed VSM opaque shadow vertex shader")
+    _assert_spv_valid(sota_shadow_raster_vertex_shader(True, packed=True), "v17 #065: packed VSM alpha shadow vertex shader")
+
+    # 2. #003 & #065: Offline FLMP cooking directly inside pack_flvm + zero-repack decode_flvm_page_words_slice
+    var mb17 = MeshBuilder()
+    mb17.add_ellipsoid(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), 16, 12)
+    var sph17 = mb17^.finish()
+    var dag17 = build_virtual_mesh_dag(sph17, max_cluster_tris=32, max_levels=3)
+    var flvm_bytes = pack_flvm(dag17)
+    var parsed = parse_flvm_toc(flvm_bytes)
+    assert_true(parsed[0] and parsed[1].version == FLVM_VERSION and FLVM_VERSION == UInt32(3), "v17 #003: pack_flvm emits v3 FLMP container")
+    assert_true(len(parsed[1].entries) > 0, "v17 #003: FLVM TOC non-empty")
+    var e0 = parsed[1].entries[0]
+    assert_true(
+        flvm_bytes[e0.byte_offset] == UInt8(70)
+        and flvm_bytes[e0.byte_offset + 1] == UInt8(76)
+        and flvm_bytes[e0.byte_offset + 2] == UInt8(77)
+        and flvm_bytes[e0.byte_offset + 3] == UInt8(80),
+        "v17 #003: pack_flvm cooked FLMP magic directly offline",
+    )
+    var dec_pg = decode_flvm_page_words_slice(flvm_bytes, e0.byte_offset, e0)
+    assert_true(
+        dec_pg[0] and len(dec_pg[1]) > FLVM_PAGE_HEADER_WORDS and dec_pg[2] == e0.tri_count and dec_pg[3] == e0.vert_count,
+        "v17 #003: decode_flvm_page_words_slice decodes GPU page words directly without repack churn",
+    )
+    var dec_corners = unpack_flvm_page_corner_positions(dec_pg[1], dec_pg[2])
+    assert_equal(len(dec_corners), e0.tri_count * 3, "v17 #003: offline FLMP page words unpack all triangle corners")
+
+    # 3. #010: IR-only svgf_atrous (z_slope) + reduced-res SOTA_GI_MODE_PATH resolve & bilateral tent-upsample SPIR-V
+    _assert_spv_valid(svgf_atrous_shader_specialized[True](), "v17 #010: ir_only=True svgf_atrous_shader_specialized[True] (z_slope)")
+    _assert_spv_valid(svgf_atrous_shader_specialized[False](), "v17 #010: ir_only=True svgf_atrous_shader_specialized[False]")
+    _assert_spv_valid(sota_gi_path_lowres_resolve_shader(False), "v17 #010: ir_only=True SOTA_GI_MODE_PATH low-res resolve")
+    _assert_spv_valid(sota_gi_path_lowres_resolve_shader(True), "v17 #010: ir_only=True SOTA_GI_MODE_PATH low-res resolve (RQ)")
+    _assert_spv_valid(sota_gi_path_bilateral_upsample_shader(), "v17 #010: ir_only=True SOTA_GI_MODE_PATH bilateral tent-upsample")
+
+    # 4. #004, #015, #079: SurfaceShader use_rq, ScalableRenderer/RenderWorld wpo_fwd_spv, Foliage Cel+Dissolve, Per-Instance RGB Tint
+    var sh17_wpo = SurfaceShader("v17_wpo_rw", _eval_cdlod_geomorph_wpo)
+    _assert_spv_valid(sh17_wpo.compile_spirv(enable_ray_query=False), "v17 #004: SurfaceShader use_rq=False")
+    _assert_spv_valid(sh17_wpo.compile_spirv(enable_ray_query=True), "v17 #004: SurfaceShader use_rq=True")
+    _assert_spv_valid(foliage_forward_fragment_shader(), "v17 #015: foliage_forward_fragment_shader (AaaCelParams + dissolve_factor)")
+
+    var sr17 = ScalableRenderer()
+    var sh17_id = sr17.register_surface_shader(sh17_wpo)
+    assert_true(len(sr17.get_surface_shader_wpo_fwd_spirv(sh17_id)) > 0, "v17 #004: ScalableRenderer cached wpo_fwd_spv")
+    assert_true(sr17.try_enable_headless_vulkan(128, 72), "v17 #004: try_enable_headless_vulkan succeeded")
+    assert_true(
+        sh17_id < len(sr17.gpu_slot[0].surface_shader_wpo_pipes)
+        and sr17.gpu_slot[0].surface_shader_wpo_pipes[sh17_id] != 0
+        and len(sr17.get_surface_shader_wpo_fwd_spirv(sh17_id)) > 0,
+        "v17 #004: try_enable_headless_vulkan preserved wpo_fwd_spv & built live GPU WPO pipeline!",
+    )
+    # Also test VirtualMeshStreamer zero-repack FLMP GPU page-pool upload on live ScalableRenderer!
+    var vstream = VirtualMeshStreamer(parsed[1], budget_bytes=2 * 1024 * 1024)
+    assert_true(vstream.bind_gpu_page_pool(sr17), "v17 #003: VirtualMeshStreamer bound GPU FLVM page pool")
+    _ = vstream.update_from_bytes(
+        flvm_bytes,
+        VirtualCamera.perspective(Vec3(0.0, 0.0, 4.0), Float32(60.0), 720, Float32(1.0)),
+        sr17,
+        default_mat_id=0,
+    )
+    assert_true(vstream.flmp_zero_repack_uploads > 0, "v17 #003: VirtualMeshStreamer uploaded offline FLMP with zero repack churn")
+    assert_true(
+        sr17.gpu_slot[0].flvm_residency_buf.size >= vstream.arena.max_pages * AAA_FLVM_RESIDENCY_WORDS * 4,
+        "v17 #003: flvm_residency_buf sized for 12-word sphere+cone residency entries",
+    )
+    sr17.shutdown()
+
+    # #079: Per-instance RGB tint packing + MeshRendererComponent binary/JSON round-trip
+    var tint_in = Vec3(1.5, 0.5, 0.25)
+    var tint_pk = pack_instance_tint_rgb(tint_in)
+    var tint_up = unpack_instance_tint_rgb(tint_pk)
+    assert_true(
+        abs(tint_up.x - tint_in.x) < Float32(0.02)
+        and abs(tint_up.y - tint_in.y) < Float32(0.02)
+        and abs(tint_up.z - tint_in.z) < Float32(0.02),
+        "v17 #079: pack_instance_tint_rgb / unpack_instance_tint_rgb exact round-trip",
+    )
+    var neutral_up = unpack_instance_tint_rgb(UInt32(0))
+    assert_true(
+        abs(neutral_up.x - Float32(1.0)) < Float32(1e-5)
+        and abs(neutral_up.y - Float32(1.0)) < Float32(1e-5)
+        and abs(neutral_up.z - Float32(1.0)) < Float32(1e-5),
+        "v17 #079: tint_u24 == 0 decodes to neutral (1, 1, 1)",
+    )
+    var mrc = MeshRendererComponent(mesh_id=2, material_id=1, instance_tint_rgb=Vec3(1.25, 0.5, 0.75))
+    var bw = BlobWriter()
+    mrc.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var mrc_bin = MeshRendererComponent.read_bin(br, MeshRendererComponent.SCHEMA_VERSION)
+    assert_true((mrc_bin.instance_tint_rgb - mrc.instance_tint_rgb).length() < Float32(1e-5), "v17 #079: MeshRendererComponent binary round-trip")
+    var j_str = mrc.write_json()
+    var j_bytes = List[UInt8](capacity=j_str.byte_length())
+    for ji in range(j_str.byte_length()):
+        j_bytes.append(j_str.as_bytes()[ji])
+    var jdoc = parse_json(j_bytes)
+    var mrc_js = MeshRendererComponent.read_json(jdoc, jdoc.root)
+    assert_true((mrc_js.instance_tint_rgb - mrc.instance_tint_rgb).length() < Float32(1e-4), "v17 #079: MeshRendererComponent JSON round-trip")
+    assert_equal(AAA_INSTANCE_TINT_WORD, 23, "v17 #079: AAA_INSTANCE_TINT_WORD lives in unused prev_world_mat[7] (word 23)")
+
+    # 5. #065: Standard VSM frame + `_cook_dag_into_pool` MUST respect `packed_primary=True` (zero unpacked 48B sync!)
+    var ren_vsm = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren_vsm.active, "v17 #065: VSM packed renderer active")
+    ren_vsm.enable_rt_shadows = False
+    ren_vsm.enable_rt_reflections = False
+    ren_vsm.enable_rt_gi = False
+    ren_vsm.enable_vsm = True
+    var vsm_mat = ren_vsm.add_material(AaaMaterial(base_color=Vec3(0.75, 0.75, 0.75), roughness=Float32(0.5), metallic=Float32(0.0)))
+    # sph17 has >128 tris -> build_lods=True exercises `_cook_dag_into_pool`!
+    var vsm_me = ren_vsm.add_mesh(sph17, vsm_mat, build_lods=True)
+    assert_true(vsm_me.meshlet_count > 0, "v17 #065: _cook_dag_into_pool cooked DAG meshlets")
+    assert_equal(len(ren_vsm.geom.vertex_words), 0, "v17 #065: _cook_dag_into_pool respected packed_primary=True (0 unpacked verts)")
+    assert_true(ren_vsm.sota_shadow_gpu.has_packed_pipes(), "v17 #065: SotaShadowGpu built packed VSM raster pipelines")
+    ren_vsm.begin_frame(Vec3(0.0, 1.5, 4.2), Vec3(0.0, 0.0, 0.0))
+    ren_vsm.draw_instance(vsm_me.mesh_id, Mat4())
+    assert_true(ren_vsm.render_frame(capture_readback=True), "v17 #065: standard VSM frame succeeded via packed VSM pipeline")
+    assert_true(not ren_vsm.unpacked_gpu_synced, "v17 #065: standard VSM frame did NOT force unpacked_gpu_synced")
+    assert_equal(len(ren_vsm.geom.vertex_words), 0, "v17 #065: standard VSM frame kept 48 B/vert vertex_words at 0 bytes!")
+    ren_vsm.shutdown()
+
+    # 6. #007, #010, #011, #079: Live Vulkan verification of:
+    #    - DRS Normal-Lock UV fix + multi-frame ML-upscale parity <= 1e-2 (with captured b_post velocity!)
+    #    - ReBLUR specular history preserved across DRS set_render_scale
+    #    - Live SOTA_GI_MODE_PATH reduced-res resolve/upsample + light_changed SVGF history cap
+    #    - Live per-instance RGB tint with ZERO material cloning
+    #    - Live pt_mode == 2 1-spp PT temporal reprojection across smooth camera moves!
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v17: live Vulkan renderer active")
+    var mb_box = MeshBuilder()
+    mb_box.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.4, 1.4, 1.4), bevel=0.04)
+    var box17 = mb_box^.finish()
+    var mat_shared = ren.add_material(AaaMaterial(base_color=Vec3(0.8, 0.8, 0.8), roughness=Float32(0.45), metallic=Float32(0.0)))
+    var mat_count_before = len(ren.materials)
+    var me_box = ren.add_mesh(box17, mat_shared, build_lods=False)
+
+    # 6a. Live per-instance RGB tint with ZERO material cloning (#079)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.enable_spec_reblur = True
+    ren.foliage_dissolve_factor = Float32(0.25)
+    var cam_eye = Vec3(0.0, 0.3, 3.2)
+    var cam_tgt = Vec3(0.0, 0.0, 0.0)
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4(), instance_tint_rgb=Vec3(1.5, 0.25, 0.25))
+    assert_true(ren.render_frame(capture_readback=True), "v17 #079: red-tinted instance frame ok")
+    var c_px = (ren.output_h // 2) * ren.output_w + (ren.output_w // 2)
+    var red_hdr = ren.readback_resolved_hdr()
+    var red_r = red_hdr[c_px].x
+    var red_b = red_hdr[c_px].z
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4(), instance_tint_rgb=Vec3(0.25, 0.25, 1.5))
+    assert_true(ren.render_frame(capture_readback=True), "v17 #079: blue-tinted instance frame ok")
+    var blu_hdr = ren.readback_resolved_hdr()
+    var blu_r = blu_hdr[c_px].x
+    var blu_b = blu_hdr[c_px].z
+    assert_equal(len(ren.materials), mat_count_before, "v17 #079: per-instance tint required ZERO material cloning")
+    assert_true(
+        red_r > red_b * Float32(1.5) and blu_b > blu_r * Float32(1.5),
+        "v17 #079: live GPU render shifted red vs blue per-instance tint",
+    )
+
+    # 6b. Live SOTA_GI_MODE_PATH reduced-res resolve + bilateral tent-upsample & light_changed history cap (#010)
+    ren.sota_gi.mode = SOTA_GI_MODE_PATH
+    ren.sota_gi.resolve_scale = 2
+    ren.sota_gi.svgf_lowres_history = Float32(48.0)
+    ren.enable_rt_reflections = ren.vk.has_ray_query
+    ren.tsr_history_weight = Float32(0.85)
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v17 #010: SOTA_GI_MODE_PATH low-res frame 0 ok")
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v17 #010: SOTA_GI_MODE_PATH low-res frame 1 ok")
+    assert_true(ren.sota_gi_lowres_frames_executed >= 2, "v17 #010: live reduced-res SOTA_GI_MODE_PATH resolve+upsample executed")
+    assert_true(ren.last_svgf_history_cap >= Float32(47.5), "v17 #010: static lighting used elevated 48-frame SVGF history cap")
+    ren.sun_dir = Vec3(-0.6, 0.7, 0.35).normalized()
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v17 #010: light-changed frame ok")
+    assert_equal(ren.last_svgf_history_cap, Float32(0.0), "v17 #010: light_changed dropped SVGF history cap to 0.0 (24-frame fallback)")
+
+    # 6c. ReBLUR DRS Preservation + Multi-Frame ML-Upscale Temporal Parity <= 1e-2 with b_post velocity (#007/#011)
+    if ren.vk.has_ray_query:
+        assert_true(ren.spec_reblur_valid_frames > 0, "v17 #007: ReBLUR specular history populated before DRS scale")
+    else:
+        ren.spec_reblur_valid_frames = 3
+    var rb_before = ren.spec_reblur_valid_frames
+    var ml_w = SotaMlUpWeights(8)
+    for wi in range(len(ml_w.data)):
+        ml_w.set(wi, Float32(0.05) if (wi & 1) == 0 else Float32(-0.03))
+    ren.sota_ml_up.set_weights(ml_w.copy())
+    ren.sota_ml_up.capture = True
+    ren.enable_ml_upscale = True
+    ren.tsr_sharpness = Float32(0.0)
+    ren.sota_gi.mode = 0
+    assert_true(ren.set_render_scale(Float32(0.75)), "v17 #007: DRS set_render_scale(0.75) succeeded")
+    assert_equal(ren.spec_reblur_valid_frames, rb_before, "v17 #007: ReBLUR specular history PRESERVED across set_render_scale")
+
+    # Frame A (reset history) at DRS 0.75 -> capture post_cap_buf + cur hdr/normals to seed Frame B CPU history
+    ren.invalidate_temporal_history()
+    ren.tsr4_history_valid = False
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v17 #007: DRS multi-frame parity frame A ok")
+    assert_true(ren.sota_ml_up.ran_last_frame, "v17 #007: SotaMlUpscaler ran on frame A")
+    assert_true(ren.sota_ml_up.post_vel_cap_buf.cpu_address != 0, "v17 #007: SotaMlUpscaler captured b_post velocity")
+    var ow = ren.output_w
+    var oh = ren.output_h
+    var rw = ren.render_w
+    var rh = ren.render_h
+    var prev_hist_cpu = List[Float32](length=ow * oh * 4, fill=Float32(0.0))
+    var prev_lock_cpu = List[Float32](length=ow * oh * 4, fill=Float32(0.0))
+    var post_a = ren.sota_ml_up.post_cap_buf.cpu_address
+    var cap_a = ren.sota_ml_up.cap_buf.cpu_address
+    var vel_a = ren.sota_ml_up.post_vel_cap_buf.cpu_address
+    var hj_a = halton_2_3_jitter_px(ren.frame_index - 1)
+    for dy in range(oh):
+        for dx in range(ow):
+            var oi = dy * ow + dx
+            var p0 = oi * 8
+            var hr_a = bitcast[DType.float32](get32(post_a + (p0 + 0) * 4))
+            var hg_a = bitcast[DType.float32](get32(post_a + (p0 + 1) * 4))
+            var hb_a = bitcast[DType.float32](get32(post_a + (p0 + 2) * 4))
+            var hz_a = bitcast[DType.float32](get32(post_a + (p0 + 3) * 4))
+            prev_hist_cpu[oi * 4 + 0] = hr_a
+            prev_hist_cpu[oi * 4 + 1] = hg_a
+            prev_hist_cpu[oi * 4 + 2] = hb_a
+            prev_hist_cpu[oi * 4 + 3] = hz_a
+            var u_a = (Float32(dx) + Float32(0.5)) / Float32(ow)
+            var v_a = (Float32(dy) + Float32(0.5)) / Float32(oh)
+            var uc_a = max(Float32(0.5) / Float32(rw), min((Float32(rw) - Float32(0.5)) / Float32(rw), u_a + hj_a[0] / Float32(rw)))
+            var vc_a = max(Float32(0.5) / Float32(rh), min((Float32(rh) - Float32(0.5)) / Float32(rh), v_a - hj_a[1] / Float32(rh)))
+            var sx_a = min(rw - 1, max(0, Int(uc_a * Float32(rw))))
+            var sy_a = min(rh - 1, max(0, Int(vc_a * Float32(rh))))
+            var hb_src = (sy_a * rw + sx_a) * 8
+            prev_lock_cpu[oi * 4 + 0] = Float32(1.0)
+            prev_lock_cpu[oi * 4 + 1] = bitcast[DType.float32](get32(cap_a + (hb_src + 6) * 4))
+            prev_lock_cpu[oi * 4 + 2] = bitcast[DType.float32](get32(cap_a + (hb_src + 7) * 4))
+            prev_lock_cpu[oi * 4 + 3] = hz_a
+    _ = vel_a
+
+    # Frame B (hist_on=True, slight camera pan so b_post velocity is non-zero!) at DRS 0.75
+    var cam_eye_b = Vec3(0.05, 0.3, 3.2)
+    ren.begin_frame(cam_eye_b, cam_tgt)
+    ren.draw_instance(me_box.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v17 #007: DRS multi-frame parity frame B ok")
+    assert_true(ren.sota_ml_up.ran_last_frame, "v17 #007: SotaMlUpscaler ran on frame B")
+    var hj_b = halton_2_3_jitter_px(ren.frame_index - 1)
+    var f_cpu = SotaMlUpFrame(rw, rh, ow, oh)
+    f_cpu.hist_on = True
+    f_cpu.base_alpha = max(Float32(0.03), min(Float32(1.0), Float32(1.0) - ren.tsr_history_weight))
+    f_cpu.norm_thresh = Float32(0.05)
+    f_cpu.sharp = Float32(0.0)
+    f_cpu.jx = hj_b[0]
+    f_cpu.jy = hj_b[1]
+    f_cpu.hist = prev_hist_cpu.copy()
+    f_cpu.lock = prev_lock_cpu.copy()
+    f_cpu.meta = List[Float32](length=rw * rh * 4, fill=Float32(0.0))
+    var cap_b = ren.sota_ml_up.cap_buf.cpu_address
+    var vel_b = ren.sota_ml_up.post_vel_cap_buf.cpu_address
+    var post_b = ren.sota_ml_up.post_cap_buf.cpu_address
+    for pi in range(rw * rh):
+        for ch in range(8):
+            f_cpu.hdr[pi * 8 + ch] = bitcast[DType.float32](get32(cap_b + (pi * 8 + ch) * 4))
+        var vx_b = bitcast[DType.float32](get32(vel_b + (pi * 8 + 6) * 4))
+        var vy_b = bitcast[DType.float32](get32(vel_b + (pi * 8 + 7) * 4))
+        var cz_b = f_cpu.hdr[pi * 8 + 3]
+        var reac_b = max(Float32(0.0), min(Float32(1.0), f_cpu.hdr[pi * 8 + 4]))
+        f_cpu.meta[pi * 4 + 0] = vx_b
+        f_cpu.meta[pi * 4 + 1] = vy_b
+        f_cpu.meta[pi * 4 + 2] = cz_b
+        f_cpu.meta[pi * 4 + 3] = reac_b
+    var test_xs = [ow // 2 - 4, ow // 2, ow // 2 + 4, ow // 4, (ow * 3) // 4]
+    var test_ys = [oh // 2 - 4, oh // 2, oh // 2 + 4, oh // 4, (oh * 3) // 4]
+    for si in range(5):
+        var sx = test_xs[si]
+        var sy = test_ys[si]
+        var up_px = sota_ml_upscale_cpu_pixel(ml_w, f_cpu, sx, sy)
+        var post_i = (sy * ow + sx) * 8
+        var gr = bitcast[DType.float32](get32(post_b + (post_i + 0) * 4))
+        var gg = bitcast[DType.float32](get32(post_b + (post_i + 1) * 4))
+        var gb = bitcast[DType.float32](get32(post_b + (post_i + 2) * 4))
+        var max_diff = max(abs(up_px[0] - gr), max(abs(up_px[1] - gg), abs(up_px[2] - gb)))
+        assert_true(
+            isfinite(up_px[0]) and isfinite(gr) and max_diff <= Float32(1e-2),
+            "v17 #007/#011: multi-frame DRS ML-upscale GPU-vs-CPU parity <= 1e-2 (diff="
+            + String(max_diff)
+            + ")",
+        )
+
+    # 6d. Live `pt_mode == 2` 1-spp PT temporal reprojection across smooth moving-camera `ctx.pt_reset` (#011)
+    if ren.vk.has_ray_query:
+        ren.enable_ml_upscale = False
+        ren.enable_path_tracer = True
+        ren.sota_ml.enabled = True
+        ren.sota_ml.valid_frames = 0
+        ren.begin_frame(Vec3(0.0, 0.3, 3.2), cam_tgt)
+        ren.draw_instance(me_box.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "v17 #011: PT 1-spp frame 0 ok")
+        assert_true(ren.sota_ml.valid_frames >= 1, "v17 #011: sota_ml ran on PT frame 0")
+        # Smooth camera move triggers `ctx.pt_reset = True` (1-spp) WITHOUT `camera_cut` -> MUST keep `valid_frames >= 2`!
+        ren.begin_frame(Vec3(0.12, 0.3, 3.2), cam_tgt)
+        ren.draw_instance(me_box.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "v17 #011: PT 1-spp moving-camera frame 1 ok")
+        assert_true(
+            ren.sota_ml.valid_frames >= 2,
+            "v17 #011: live pt_mode==2 1-spp temporal reprojection preserved sota_ml.valid_frames across smooth pt_reset!",
+        )
+    ren.shutdown()
+
+    print("  [PASS] Pillar 17: v17-A 9/10 Wave (#007 #011 #003 #065 #010 #004 #015 #079)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -2358,4 +2723,5 @@ def main() raises:
     test_pillar14_v14_production_cutover()
     test_pillar15_v15_production_cutover()
     test_pillar16_v16_last_mile_cutover()
-    print("=== ALL 16 Flint v6..v16 Render Spine Pillars PASSED ===")
+    test_pillar17_v17_a_tier_9_of_10()
+    print("=== ALL 17 Flint v6..v17 Render Spine Pillars PASSED ===")

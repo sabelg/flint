@@ -717,7 +717,7 @@ struct _ShaderDslHost(Movable):
         dir_v3: UInt32,
         t_min: UInt32,
         t_max: UInt32,
-        tlas_binding: Int = 23,
+        tlas_binding: Int = 25,
     ) -> UInt32:
         self.ir.graph.is_portable = False
         self.ir.graph.non_portable_reason = String("ray_query")
@@ -758,7 +758,7 @@ struct _ShaderDslHost(Movable):
         dir_v3: UInt32,
         t_min: UInt32,
         t_max: UInt32,
-        tlas_binding: Int = 23,
+        tlas_binding: Int = 25,
     ) -> UInt32:
         self.ir.graph.is_portable = False
         self.ir.graph.non_portable_reason = String("ray_query")
@@ -4303,7 +4303,7 @@ struct ShaderDsl(Movable):
         dir: GpuVec3,
         t_min: GpuF32,
         t_max: GpuF32,
-        tlas_binding: Int = 23,
+        tlas_binding: Int = 25,
     ) -> GpuF32:
         """Traces a hardware `SPV_KHR_ray_query` ray and returns committed hit distance `t` (`-1.0` on miss)."""
         var h = _mod(self.mod_addr)
@@ -4318,7 +4318,7 @@ struct ShaderDsl(Movable):
         dir: GpuVec3,
         t_min: GpuF32,
         t_max: GpuF32,
-        tlas_binding: Int = 23,
+        tlas_binding: Int = 25,
     ) -> GpuBool:
         """Traces an opaque first-hit `SPV_KHR_ray_query` visibility ray and returns `True` if occluded."""
         var h = _mod(self.mod_addr)
@@ -5002,7 +5002,7 @@ struct ShaderIrBuilder(Copyable, Movable):
         dir_v3: UInt32,
         t_min_f32: UInt32,
         t_max_f32: UInt32,
-        tlas_binding: UInt32 = 23,
+        tlas_binding: UInt32 = 25,
     ) -> UInt32:
         self.graph.is_portable = False
         self.graph.non_portable_reason = String("ray_query")
@@ -5028,7 +5028,7 @@ struct ShaderIrBuilder(Copyable, Movable):
         dir_v3: UInt32,
         t_min_f32: UInt32,
         t_max_f32: UInt32,
-        tlas_binding: UInt32 = 23,
+        tlas_binding: UInt32 = 25,
     ) -> UInt32:
         self.graph.is_portable = False
         self.graph.non_portable_reason = String("ray_query")
