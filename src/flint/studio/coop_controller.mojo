@@ -359,7 +359,7 @@ struct StudioCoopTransport(Movable):
     def _has_open_or_pending_handshake(self, ep: NetEndpoint) -> Bool:
         if ep in self.hub.endpoint_to_cid:
             return True
-        if len(self.hub.noise_client_hs) > 0 and self.hub.noise_client_dst == ep:
+        if self.hub.has_pending_noise_handshake(ep):
             return True
         for i in range(len(self.hub.noise_server_hs_eps)):
             if self.hub.noise_server_hs_eps[i] == ep:

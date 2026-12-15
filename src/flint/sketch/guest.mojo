@@ -2153,7 +2153,15 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         layer_mats: List[StageMaterial],
         parent: Int = -1,
         cast_shadows: Bool = True,
+        biome_name: String = "temperate",
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
     ) -> Tuple[List[Int], BiomeScatterResult]:
+        _ = biome_name
+        _ = mesh_dist_m
+        _ = dissolve_dist_m
+        _ = seed
         var res = graph.evaluate(surface_mesh)
         var roots = List[Int]()
         var n_layers = min(len(graph.layers), min(len(layer_meshes), len(layer_mats)))

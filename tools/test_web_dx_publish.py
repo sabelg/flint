@@ -108,7 +108,7 @@ class TestFlintCliTemplatesAndDoctor(unittest.TestCase):
     def test_all_five_templates_compile_with_mojo_werror(self):
         """Compiles EVERY `flint new --template` starter under `-I src -I tests -O1 --fp-mode contract=off --Werror`."""
         mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
-        flint_cli._ensure_build_stamp(mojo_bin, mojo_env, ROOT)
+        # v17-B: zero build_stamp.mojo required (post-link ELF/Mach-O/PE notes only)
 
         with tempfile.TemporaryDirectory(prefix="flint-tmpl-build-") as tmp:
             base = Path(tmp)

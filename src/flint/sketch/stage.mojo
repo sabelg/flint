@@ -3833,6 +3833,7 @@ def _update_ecology_stream(
                             cast_shadows=False,
                             visible=show_fallback_card,
                             instance_param=inst_dissolve,
+                            instance_tint_rgb=clamped_t,
                         ),
                     )
                     eco.active_entities.append(e)
@@ -3958,6 +3959,7 @@ def _update_ecology_stream(
                             cast_shadows=want_shadows,
                             visible=True,
                             instance_param=inst_dissolve,
+                            instance_tint_rgb=clamped_t,
                         ),
                     )
                     eco.active_entities.append(el)

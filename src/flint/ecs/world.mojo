@@ -1893,19 +1893,25 @@ struct QueryCache(Resource, Copyable, Movable):
     """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ecs.QueryCache")
     var entries: List[QueryState]
+    var _in_use: List[Bool]
     var _hash_buckets: Dict[UInt64, List[Int]]
+    var _lock_buf: List[Int64]
     var hits: Int
     var misses: Int
 
     def __init__(out self):
         self.entries = List[QueryState]()
+        self._in_use = List[Bool]()
         self._hash_buckets = Dict[UInt64, List[Int]]()
+        self._lock_buf = List[Int64](length=1, fill=Int64(0))
         self.hits = 0
         self.misses = 0
 
     def __init__(out self, *, copy: Self):
         self.entries = copy.entries.copy()
+        self._in_use = List[Bool](length=len(self.entries), fill=False)
         self._hash_buckets = Dict[UInt64, List[Int]]()
+        self._lock_buf = List[Int64](length=1, fill=Int64(0))
         for i in range(len(self.entries)):
             var kh = _query_cache_key_hash(
                 self.entries[i].required_tids,
@@ -1924,18 +1930,46 @@ struct QueryCache(Resource, Copyable, Movable):
         self.hits = copy.hits
         self.misses = copy.misses
 
+    @always_inline
+    def _lock(mut self):
+        if len(self._lock_buf) == 0:
+            self._lock_buf.append(Int64(0))
+        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(self._lock_buf.unsafe_ptr())
+        )
+        while True:
+            var expected = Int64(0)
+            if lp[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+            ](expected, Int64(1)):
+                break
+
+    @always_inline
+    def _unlock(mut self):
+        if len(self._lock_buf) == 0:
+            return
+        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=Int(self._lock_buf.unsafe_ptr())
+        )
+        lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+
     def entry_count(self) -> Int:
         return len(self.entries)
 
     def invalidate_all(mut self):
+        self._lock()
         for i in range(len(self.entries)):
             self.entries[i].invalidate()
+        self._unlock()
 
     def clear(mut self):
+        self._lock()
         self.entries.clear()
+        self._in_use.clear()
         self._hash_buckets.clear()
+        self._unlock()
 
-    def get_or_create_index(
+    def _get_or_create_index_unlocked(
         mut self,
         required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
         required_count: Int,
@@ -1948,11 +1982,14 @@ struct QueryCache(Resource, Copyable, Movable):
             ref bucket = bucket_opt.value()
             for bi in range(len(bucket)):
                 var idx = bucket[bi]
-                if _query_key_matches(self.entries[idx], required_tids, n_req, excluded_mask):
+                if idx < len(self.entries) and _query_key_matches(
+                    self.entries[idx], required_tids, n_req, excluded_mask
+                ):
                     self.hits += 1
                     return idx
         var new_idx = len(self.entries)
         self.entries.append(QueryState(required_tids, n_req, excluded_mask))
+        self._in_use.append(False)
         if bucket_opt:
             var b = bucket_opt.value().copy()
             b.append(new_idx)
@@ -1963,6 +2000,48 @@ struct QueryCache(Resource, Copyable, Movable):
             self._hash_buckets[kh] = b^
         self.misses += 1
         return new_idx
+
+    def checkout_into(
+        mut self,
+        mut qs: QueryState,
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> Int:
+        """Thread-safe & re-entrancy-safe checkout of a cached `QueryState` slot into `qs`."""
+        var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+        self._lock()
+        var idx = self._get_or_create_index_unlocked(required_tids, n_req, excluded_mask)
+        if idx < len(self._in_use) and not self._in_use[idx]:
+            self._in_use[idx] = True
+            qs = QueryState(required_tids, n_req, excluded_mask)
+            swap(qs, self.entries[idx])
+            self._unlock()
+            return idx
+        self._unlock()
+        qs = QueryState(required_tids, n_req, excluded_mask)
+        return -1
+
+    def checkin(mut self, idx: Int, var qs: QueryState):
+        """Returns a checked-out `QueryState` back into `entries[idx]` safely."""
+        if idx < 0:
+            return
+        self._lock()
+        if idx < len(self.entries) and idx < len(self._in_use):
+            swap(qs, self.entries[idx])
+            self._in_use[idx] = False
+        self._unlock()
+
+    def get_or_create_index(
+        mut self,
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> Int:
+        self._lock()
+        var idx = self._get_or_create_index_unlocked(required_tids, required_count, excluded_mask)
+        self._unlock()
+        return idx
 
     def get_or_create_index(
         mut self,
@@ -3533,11 +3612,10 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ) -> Int:
         """Executes zero-heap-alloc sequential `for_each_chunk` using fixed-size `QueryCache` keys (#019)."""
-        var idx = self.query_cache.get_or_create_index(required_tids, required_count, excluded_mask)
         var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
+        var idx = self.query_cache.checkout_into(qs, required_tids, required_count, excluded_mask)
         var visited = self.for_each_chunk[body](qs, write_mask, changed_since)
-        swap(qs, self.query_cache.entries[idx])
+        self.query_cache.checkin(idx, qs^)
         return visited
 
     def par_for_each_cached_chunk_fixed[
@@ -3553,13 +3631,12 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ) -> Int:
         """Executes zero-heap-alloc `par_for_each_chunk` using fixed-size `QueryCache` keys (#019)."""
-        var idx = self.query_cache.get_or_create_index(required_tids, required_count, excluded_mask)
         var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
+        var idx = self.query_cache.checkout_into(qs, required_tids, required_count, excluded_mask)
         var visited = self.par_for_each_chunk[body](
             qs, pool, user_ctx, write_mask, changed_since
         )
-        swap(qs, self.query_cache.entries[idx])
+        self.query_cache.checkin(idx, qs^)
         return visited
 
     def for_each_cached_chunk[
@@ -3616,9 +3693,8 @@ struct World(Movable):
         req[0] = tid0
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0)
 
-        var idx = self.query_cache.get_or_create_index(req, 1, without_mask)
         var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
+        var idx = self.query_cache.checkout_into(qs, req, 1, without_mask)
         var visited = self._build_query_chunk_views(qs, wmask, changed_since)
         var n_slices = len(qs._chunk_scratch)
         for si in range(n_slices):
@@ -3637,7 +3713,7 @@ struct World(Movable):
             else:
                 for r in range(n):
                     body(ents[unsafe_offset=r], view.cell_ptr[C0](0, r))
-        swap(qs, self.query_cache.entries[idx])
+        self.query_cache.checkin(idx, qs^)
         return visited
 
     def for_each2[
@@ -3661,9 +3737,8 @@ struct World(Movable):
         req[1] = tid1
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0).with_bit(tid1)
 
-        var idx = self.query_cache.get_or_create_index(req, 2, without_mask)
         var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
+        var idx = self.query_cache.checkout_into(qs, req, 2, without_mask)
         var visited = self._build_query_chunk_views(qs, wmask, changed_since)
         var n_slices = len(qs._chunk_scratch)
         for si in range(n_slices):
@@ -3690,7 +3765,7 @@ struct World(Movable):
             else:
                 for r in range(n):
                     body(ents[unsafe_offset=r], view.cell_ptr[C0](0, r), view.cell_ptr[C1](1, r))
-        swap(qs, self.query_cache.entries[idx])
+        self.query_cache.checkin(idx, qs^)
         return visited
 
     def for_each3[
@@ -3726,9 +3801,8 @@ struct World(Movable):
             else ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
         )
 
-        var idx = self.query_cache.get_or_create_index(req, 3, without_mask)
         var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
+        var idx = self.query_cache.checkout_into(qs, req, 3, without_mask)
         var visited = self._build_query_chunk_views(qs, wmask, changed_since)
         var n_slices = len(qs._chunk_scratch)
         for si in range(n_slices):
@@ -3769,7 +3843,7 @@ struct World(Movable):
                         view.cell_ptr[C1](1, r),
                         view.cell_ptr[C2](2, r),
                     )
-        swap(qs, self.query_cache.entries[idx])
+        self.query_cache.checkin(idx, qs^)
         return visited
 
     def par_for_each1[C0: Component](

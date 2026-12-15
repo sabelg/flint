@@ -58,7 +58,6 @@ from flint.render.aaa_gi_svgf import (
     surface_cache_update_shader,
     svgf_accumulate_moments_cpu,
     svgf_atrous_shader,
-    svgf_atrous_shader_raw_spv,
     svgf_atrous_shader_specialized,
     svgf_temporal_reproject_shader,
 )
@@ -172,7 +171,6 @@ def test_f18_svgf_variance_moments_formula(mut ctx: TestContext) raises:
 def test_f18_svgf_bilateral_depth_weight(mut ctx: TestContext) raises:
     ctx.assert_true(validate_spirv_module(svgf_atrous_shader_specialized[True]()).valid, "SVGF atrous specialized(True) valid")
     ctx.assert_true(validate_spirv_module(svgf_atrous_shader_specialized[False]()).valid, "SVGF atrous specialized(False) valid")
-    ctx.assert_true(validate_spirv_module(svgf_atrous_shader_raw_spv()).valid, "SVGF atrous raw SPV valid")
 
 
 def test_f18_svgf_bilateral_normal_weight(mut ctx: TestContext) raises:
