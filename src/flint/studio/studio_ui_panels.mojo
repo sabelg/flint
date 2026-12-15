@@ -10,7 +10,8 @@ from std.collections import Dict
 from std.math import abs, ceil, isfinite, max, min
 from flint.ai import BehaviorTreeComponent
 from flint.ai.behavior_tree import BtExecutionState
-from flint.anim.choreography import MotionSequence
+from flint.anim.choreography import MotionSequence, cue_kind
+from flint.anim.procedural import Placement
 from flint.anim.combat_timing import CombatTiming
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, BoneSocketComponent, RigComponent, SkeletonComponent
 from flint.app.hot_reload import (
@@ -3690,8 +3691,9 @@ def emit_studio_ui_draw_list(
             mc_info[3],
             studio.studio_theme,
         )
+        _ = studio.poll_mocap_capture()
         if mc_res.run_capture_clicked:
-            studio._trigger_mocap_capture()
+            studio._trigger_mocap_capture(studio.mocap.max_frames)
         if mc_res.load_demo_clicked:
             studio.mocap.load_demo_take()
             studio.push_toast("Loaded 90f SOMA-77 RGBMocap demo take", 0, 2.5)
@@ -3932,11 +3934,56 @@ def emit_studio_ui_draw_list(
                     tl_tx_after = pending_tx[2]
                     tl_tx_label = pending_tx[3]
             if tl_act.scrubbed or (tstate.playing and studio.anim_mode != UI_ANIM_INSTANT):
+                var prev_tl_t = tstate.playhead_sec
                 var ev = (
                     tstate.scrub_to(tl_act.scrub_time_sec)
                     if tl_act.scrubbed
                     else tstate.step_playback(dt)
                 )
+                # Fire crossed MotionCue triggers & step MotionPlayer in Studio's viewport scrub loop (`#102`)
+                var crossed_cues = tstate.trigger_crossed_motion_cues(prev_tl_t, tstate.playhead_sec)
+                if len(crossed_cues) > 0:
+                    for cci in range(len(crossed_cues)):
+                        var cue_idx = crossed_cues[cci]
+                        var ck = tstate.motion_cue_kinds[cue_idx] if cue_idx < len(tstate.motion_cue_kinds) else 0
+                        if ck == 3:
+                            studio.preview_shockwave_active = True
+                            studio.preview_shockwave_radius = Float32(0.4)
+                            studio.preview_impact_blend = Float32(0.35)
+                        elif ck == 2:
+                            studio.preview_impact_blend = max(studio.preview_impact_blend, Float32(0.2))
+                        tl_toast = "MotionCue triggered: " + cue_kind(ck)
+                if tstate.motion_source_path.byte_length() > 0 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+                    var mp_ent = studio.resolve_entity(studio.selected_entity_id)
+                    var mp_sk = studio.app.world.get_ptr[SkeletonComponent](mp_ent)
+                    var mp_ac = studio.app.resources.get_ptr[AnimAssetCache]()
+                    if mp_sk and mp_ac:
+                        var mp_midx = mp_ac.value()[unsafe_offset=0].find_model(mp_sk.value()[unsafe_offset=0].model_id)
+                        if mp_midx >= 0:
+                            try:
+                                var mseq_live = MotionSequence(tstate.motion_source_path)
+                                tstate.sync_to_motion_sequence(mseq_live)
+                                var mp_wall = Placement(studio.entities[studio.selected_entity_id].translation)
+                                var mp_res = tstate.evaluate_motion_player_at(
+                                    mp_ac.value()[unsafe_offset=0].models[mp_midx],
+                                    mseq_live,
+                                    mp_wall,
+                                    prev_tl_t,
+                                    tstate.playhead_sec,
+                                    trigger_cues=False,
+                                )
+                                if mp_res[0]:
+                                    var cur_rot = studio.entities[studio.selected_entity_id].rotation
+                                    var cur_scale = studio.entities[studio.selected_entity_id].scale
+                                    _ = studio.set_entity_transform(
+                                        studio.selected_entity_id,
+                                        mp_res[1].position,
+                                        cur_rot,
+                                        cur_scale,
+                                        coalesce_key=UInt64(0x544C4D4F504C4159),
+                                    )
+                            except:
+                                pass
                 if ev.has_camera:
                     studio.cam_pos = ev.cam_eye
                     studio.cam_target = ev.cam_target

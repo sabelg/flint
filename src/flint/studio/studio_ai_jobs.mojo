@@ -9,8 +9,11 @@ Extracted out of `studio_app.mojo` (`#100`, `#101`, `#054`, `#053`, `#090`) to i
   - Agent prompt enrichment (`AgentMemoryStore` + `BrushToolState` + `DirectorGraph` + user edit diffs)
   - Async art-tool & gameplay hot-reload build polling
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List, Optional
 from std.math import max, min
+from std.memory import Pointer
+from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.anim.flanim_ecs import load_flanim_bytes
 from flint.anim.flrig import load_flrig_bytes
 from flint.anim.neural_motion import NeuralInbetweenComponent, NeuralMotionClip
@@ -64,6 +67,10 @@ from flint.devtools.problems import DIAG_ERROR as CODE_DIAG_ERROR
 from flint.devtools.problems import DIAG_SRC_BUILD as CODE_DIAG_SRC_BUILD
 from flint.devtools.problems import DIAG_WARNING as CODE_DIAG_WARNING
 from flint.devtools.problems import Diagnostic as CodeDiagnostic
+from flint.studio.asset_index import (
+    canonical_studio_siglip_roots,
+    update_asset_index_roots,
+)
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.brush_tool import BrushToolState
@@ -81,7 +88,7 @@ from flint.studio.timeline_panel import TimelinePanelState
 
 @fieldwise_init
 struct _PendingKimodoJob(Copyable, Movable):
-    """Tracks an in-flight non-blocking `KimodoWorker.submit_async` job (`#054`)."""
+    """Tracks an in-flight non-blocking `KimodoWorker.submit_prompt_async` job (`#054`)."""
     var job_id: Int
     var slot: Int
     var prompt: String
@@ -95,6 +102,96 @@ struct _PendingKimodoJob(Copyable, Movable):
     var out_frames: Int
     var out_channels: Int
     var status: String
+    var encoded_off_thread: Bool
+
+
+comptime MOCAP_JOB_IDLE: Int64 = 0
+comptime MOCAP_JOB_RUNNING: Int64 = 1
+comptime MOCAP_JOB_READY: Int64 = 2
+
+
+struct _MocapCaptureJobBox(Movable):
+    """Heap-pinned single-slot job state for background `JobPool` RGBMocap capture (`#053`)."""
+    var state: Atomic[Int64]
+    var jid: UInt64
+    var src: String
+    var model_dir: String
+    var b_name: String
+    var use_rtmpose: Bool
+    var eff_limit: Int
+    var prefer_gpu: Bool
+    var track_id: Int
+    var ok: Bool
+    var used_cpu_fallback: Bool
+    var error_msg: String
+    var take: MocapTake
+
+    def __init__(out self):
+        self.state = Atomic[Int64](MOCAP_JOB_IDLE)
+        self.jid = UInt64(0)
+        self.src = String("")
+        self.model_dir = String("")
+        self.b_name = String("GEM-X")
+        self.use_rtmpose = False
+        self.eff_limit = 600
+        self.prefer_gpu = True
+        self.track_id = 0
+        self.ok = False
+        self.used_cpu_fallback = False
+        self.error_msg = String("")
+        self.take = MocapTake()
+
+
+def _mocap_capture_worker_entry(box_addr: Int, _job_idx: Int):
+    ref box = Pointer[_MocapCaptureJobBox, origin=MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
+    try:
+        var frames = load_frames(box.src, limit=box.eff_limit)
+        var fw = frames[0].width
+        var fh = frames[0].height
+        var take: MocapTake
+        var used_cpu_fb = False
+        if box.prefer_gpu:
+            try:
+                take = (
+                    run_rtmpose_mbert_image_sequence(
+                        frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=True, selected_track_id=box.track_id
+                    )
+                    if box.use_rtmpose
+                    else run_gemx_image_sequence(
+                        frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=True, selected_track_id=box.track_id
+                    )
+                )
+            except:
+                used_cpu_fb = True
+                take = (
+                    run_rtmpose_mbert_image_sequence(
+                        frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=False, selected_track_id=box.track_id
+                    )
+                    if box.use_rtmpose
+                    else run_gemx_image_sequence(
+                        frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=False, selected_track_id=box.track_id
+                    )
+                )
+        else:
+            used_cpu_fb = True
+            take = (
+                run_rtmpose_mbert_image_sequence(
+                    frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=False, selected_track_id=box.track_id
+                )
+                if box.use_rtmpose
+                else run_gemx_image_sequence(
+                    frames, fw, fh, Float32(30.0), box.model_dir, MocapBBox(), use_gpu=False, selected_track_id=box.track_id
+                )
+            )
+        take.source_path = box.src
+        box.take = take^
+        box.used_cpu_fallback = used_cpu_fb
+        box.ok = True
+        box.error_msg = String("")
+    except err:
+        box.ok = False
+        box.error_msg = String(err)
+    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_READY)
 
 
 
@@ -256,7 +353,8 @@ def ai_canonical_siglip_cache_path(project_root: String, model_name: String) -> 
 
 
 def ai_index_creative_asset_siglip(project_root: String, asset: String) -> Bool:
-    """Updates canonical `.flint/gen/.siglip_<model>.flsg` when `FLINT_SIGLIP_DIR` is configured (`#090`)."""
+    """Updates canonical `.flint/gen/.siglip_<model>.flsg` across multi-root workspace directories
+    (`.flint/gen`, `creative/runs`, `assets`) when `FLINT_SIGLIP_DIR` is configured (`#090`)."""
     var siglip_dir = env_value("FLINT_SIGLIP_DIR")
     if siglip_dir.byte_length() == 0 or project_root.byte_length() == 0:
         return False
@@ -264,10 +362,10 @@ def ai_index_creative_asset_siglip(project_root: String, asset: String) -> Bool:
         return False
     try:
         var sm = SiglipModel.load(siglip_dir, False)
-        var gen_dir = project_root + "/.flint/gen"
         var cache_path = ai_canonical_siglip_cache_path(project_root, sm.name)
         var idx = AssetIndex.open(cache_path, sm)
-        _ = idx.update(sm, gen_dir)
+        var roots = canonical_studio_siglip_roots(project_root)
+        _ = update_asset_index_roots(idx, sm, project_root, roots)
         return idx.save(cache_path)
     except:
         return False
@@ -398,6 +496,155 @@ def _ai_hash_str_u64(s: String) -> UInt64:
 def _ai_basename(path: String) -> String:
     var slash = path.rfind("/")
     return String(path[byte=slash + 1 :]) if slash >= 0 else path
+
+
+def ai_submit_mocap_capture_async(
+    mut pool: JobPool,
+    mut job_box: List[_MocapCaptureJobBox],
+    mut job_handle: Int,
+    mut mocap: MocapStudioState,
+    mut job_tracker: JobProgressTracker,
+    eff_limit: Int,
+    prefer_gpu: Bool,
+    mut last_used_cpu_fallback: Bool,
+    mut last_frame_limit: Int,
+) -> Tuple[Bool, String, Int, Float32]:
+    """Submits RGBMocap capture (`#053`) onto background `JobPool` so ONNX inference never blocks
+    Studio's UI frame loop. Fast validation/demo paths resolve immediately.
+    Returns `(submitted_async, toast_msg, toast_level, toast_dur)`."""
+    last_frame_limit = eff_limit
+    if len(job_box) == 0:
+        job_box.append(_MocapCaptureJobBox())
+    var st = job_box[0].state.load[ordering=Ordering.ACQUIRE]()
+    if st == MOCAP_JOB_RUNNING:
+        return (True, "RGBMocap capture already running in background...", 1, Float32(2.0))
+    last_used_cpu_fallback = False
+    var b_idx = max(0, min(len(mocap.backends) - 1, mocap.selected_backend))
+    var has_backend = len(mocap.backends) > 0
+    var runner_ok = has_backend and mocap.backends[b_idx].runner_available
+    var has_weights = has_backend and mocap.backends[b_idx].weights_present
+    var b_name = mocap.backends[b_idx].name if has_backend else String("GEM-X")
+    var jid = job_tracker.start_job(
+        JOB_KIND_ASSET_IMPORT,
+        "RGBMocap: " + b_name,
+        cancellable=False,
+        always_show_pill=False,
+    )
+    if not runner_ok:
+        mocap.status_message = b_name + " runner unavailable (experimental — switch to GEM-X or Demo)"
+        _ = job_tracker.complete_job(jid, False, "Backend runner unavailable")
+        return (False, b_name + " ONNX runner is experimental/unavailable — switch to GEM-X or click Demo", 1, Float32(4.0))
+    if not has_weights:
+        var hint_cmd = (
+            "install RTMPose + MotionBERT ONNX weights"
+            if mocap.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT
+            else "run python tools/gemx/export.py"
+        )
+        if not mocap.has_take:
+            mocap.load_demo_take()
+        mocap.status_message = b_name + " cache empty — " + hint_cmd + " (demo take active)"
+        _ = job_tracker.complete_job(jid, True, "Demo take active (weights missing)")
+        return (False, b_name + " cache empty — " + hint_cmd + " (using 90f demo take)", 1, Float32(4.0))
+    var src = String(mocap.source_path.strip())
+    if src.byte_length() == 0 or src.startswith("demo://"):
+        job_tracker.update_job(jid, Float32(0.5), "Cleaning demo SOMA-77 take...")
+        if not mocap.has_take:
+            mocap.load_demo_take()
+        else:
+            mocap.recompute_cleanup()
+        mocap.status_message = (
+            "Cleaned " + String(mocap.clean_take.num_frames()) + "f demo take (set a PNG frame folder for live GEM-X capture)"
+        )
+        _ = job_tracker.complete_job(jid, True, "Demo take cleaned")
+        return (
+            False,
+            "Cleaned demo take (" + String(mocap.clean_take.num_frames()) + "f) — set a PNG frame folder in Source for live GEM-X capture",
+            0,
+            Float32(3.5),
+        )
+    var use_rtmpose = mocap.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT
+    if not is_directory(src, follow_symlinks=True) or len(png_frame_paths(src)) == 0:
+        mocap.status_message = b_name + " expects a PNG frame folder (no .png files in: " + src + ")"
+        _ = job_tracker.complete_job(jid, False, "Source is not a PNG frame folder")
+        return (False, b_name + " requires a PNG frame folder (ffmpeg -i video.mp4 frames/%05d.png): " + src, 1, Float32(4.5))
+    var model_dir = find_rtmpose_mbert_model_dir() if use_rtmpose else find_gemx_model_dir()
+    if model_dir.byte_length() == 0:
+        mocap.status_message = b_name + " weights directory not found in cache"
+        _ = job_tracker.complete_job(jid, False, "Model weights directory missing")
+        return (False, b_name + " model weights not found on disk — re-probe cache", 2, Float32(4.0))
+
+    job_tracker.update_job(jid, Float32(0.2), "Queued " + b_name + " capture on worker thread...")
+    ref box = job_box[0]
+    box.jid = jid
+    box.src = src
+    box.model_dir = model_dir
+    box.b_name = b_name
+    box.use_rtmpose = use_rtmpose
+    box.eff_limit = eff_limit
+    box.prefer_gpu = prefer_gpu
+    box.track_id = mocap.selected_track_id
+    box.ok = False
+    box.used_cpu_fallback = False
+    box.error_msg = String("")
+    box.take = MocapTake()
+    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_RUNNING)
+    var box_addr = Int(job_box.unsafe_ptr())
+    if pool.workers > 0 and pool.address != 0:
+        var h = pool.create(_mocap_capture_worker_entry, box_addr, chunks=1)
+        if h != NO_JOB:
+            job_handle = h
+            pool.submit(h, priority=JOB_PRIO_LOW)
+            mocap.status_message = "Running " + b_name + " capture in background (" + src + ")..."
+            return (True, "Started background " + b_name + " capture from " + src, 0, Float32(2.5))
+    # Fallback when JobPool has no worker threads (e.g. headless single-thread test)
+    _mocap_capture_worker_entry(box_addr, 0)
+    job_handle = NO_JOB
+    var polled = ai_poll_mocap_capture(pool, job_box, job_handle, mocap, job_tracker, last_used_cpu_fallback)
+    return (False, polled[1], polled[2], polled[3])
+
+
+def ai_poll_mocap_capture(
+    mut pool: JobPool,
+    mut job_box: List[_MocapCaptureJobBox],
+    mut job_handle: Int,
+    mut mocap: MocapStudioState,
+    mut job_tracker: JobProgressTracker,
+    mut last_used_cpu_fallback: Bool,
+) -> Tuple[Bool, String, Int, Float32]:
+    """Non-blocking per-frame poll for background RGBMocap capture (`#053`).
+    Returns `(completed_now, toast_msg, toast_level, toast_dur)`."""
+    if len(job_box) == 0:
+        return (False, String(""), 0, Float32(0.0))
+    if job_box[0].state.load[ordering=Ordering.ACQUIRE]() != MOCAP_JOB_READY:
+        return (False, String(""), 0, Float32(0.0))
+    if job_handle != NO_JOB and pool.address != 0:
+        pool.wait(job_handle)
+    job_handle = NO_JOB
+    ref box = job_box[0]
+    var b_name = box.b_name
+    var src = box.src
+    var jid = box.jid
+    var ok = box.ok
+    var used_cpu_fb = box.used_cpu_fallback
+    var err_msg = box.error_msg
+    var take_out = MocapTake()
+    if ok:
+        take_out = box.take.copy()
+    box.take = MocapTake()
+    box.state.store[ordering=Ordering.RELEASE](MOCAP_JOB_IDLE)
+    if ok:
+        last_used_cpu_fallback = used_cpu_fb
+        mocap.raw_take = take_out^
+        mocap.has_take = mocap.raw_take.num_frames() > 0
+        mocap.recompute_cleanup()
+        var nf = mocap.clean_take.num_frames()
+        var fb_tag = String(" [CPU fallback]") if used_cpu_fb else String("")
+        mocap.status_message = "Captured " + String(nf) + "f via " + b_name + fb_tag + " (" + src + ")"
+        _ = job_tracker.complete_job(jid, True, mocap.status_message)
+        return (True, b_name + " captured " + String(nf) + " frames" + fb_tag + " from " + src, 0, Float32(3.5))
+    mocap.status_message = b_name + " capture failed: " + err_msg
+    _ = job_tracker.complete_job(jid, False, mocap.status_message)
+    return (True, b_name + " capture failed: " + err_msg, 2, Float32(4.5))
 
 
 def ai_trigger_mocap_capture(
@@ -735,42 +982,72 @@ def ai_submit_kimodo_generation_async(
     eff_eid: Int,
     e_bits: UInt64,
 ) -> Tuple[Bool, Int, Int, Bool, String]:
-    """Non-blocking Kimodo submission via `KimodoWorker.submit_async(...)` (`#054`)."""
+    """Non-blocking Kimodo submission via `KimodoWorker.load_text_encoder` + `KimodoWorker.submit_prompt_async`
+    (`#054`): zero UI-thread Llama-3 text encoding!"""
     var eff_prompt = prompt if prompt.byte_length() > 0 else String("a person walks forward confidently")
     var n_frames = max(8, min(300, frames))
     var eff_fps = max(Float32(10.0), min(Float32(120.0), fps))
     var eff_dir = model_dir if model_dir.byte_length() > 0 else env_value("FLINT_KIMODO_DIR")
 
-    var cond = KimodoConditioner()
+    if not kimodo_worker or loaded_dir != eff_dir:
+        kimodo_worker = KimodoWorker.load_or_fallback(eff_dir, gpu=True)
+        loaded_dir = eff_dir
+        loaded_text_path = String("")
+        loaded_tok_path = String("")
+        worker_loads += 1
+
     var text_path = env_value("FLINT_KIMODO_TEXT_PATH")
     if text_path.byte_length() == 0 and eff_dir.byte_length() > 0:
         text_path = eff_dir + "/text_encoder_q4.bin"
     var tok_path = (eff_dir + "/tokenizer.json") if eff_dir.byte_length() > 0 else String("")
-    var used_text_enc = False
-    if text_path.byte_length() > 0 and file_size(text_path) > 0 and tok_path.byte_length() > 0 and file_size(tok_path) > 0:
-        try:
-            if not kimodo_tok or loaded_tok_path != tok_path:
-                kimodo_tok = KimodoTokenizer(tok_path)
-                loaded_tok_path = tok_path
-            if not kimodo_enc or loaded_text_path != text_path:
-                kimodo_enc = KimodoTextEncoder(text_path)
-                loaded_text_path = text_path
-            if kimodo_tok and kimodo_enc:
-                cond.encode_prompt_with_encoder(eff_prompt, kimodo_tok.value(), kimodo_enc.value())
-                used_text_enc = cond.used_neural_encoder
-            else:
-                cond.encode_prompt(eff_prompt)
-        except:
-            cond.encode_prompt(eff_prompt)
-    else:
-        cond.encode_prompt(eff_prompt)
+    if (
+        text_path.byte_length() > 0
+        and file_size(text_path) > 0
+        and tok_path.byte_length() > 0
+        and file_size(tok_path) > 0
+        and (
+            not kimodo_worker.value().has_text_encoder()
+            or loaded_text_path != text_path
+            or loaded_tok_path != tok_path
+        )
+    ):
+        if kimodo_worker.value().load_text_encoder(text_path, tok_path):
+            loaded_text_path = text_path
+            loaded_tok_path = tok_path
 
-    if not kimodo_worker or loaded_dir != eff_dir:
-        kimodo_worker = KimodoWorker.load_or_fallback(eff_dir, gpu=True)
-        loaded_dir = eff_dir
-        worker_loads += 1
+    # Dispatch strictly off-thread via `KimodoWorker.submit_prompt_async` so neither BPE nor
+    # 32-layer Llama-3 encoding ever blocks Studio's UI thread (`#054`). Passing unloaded local
+    # handles lets `KimodoWorker.submit_async` automatically bind its heap-pinned `encoder_box`
+    # and `tokenizer_box` populated by `load_text_encoder(...)` above.
+    _ = kimodo_tok
+    _ = kimodo_enc
     var used_onnx = kimodo_worker.value().has_model
-    var slot = kimodo_worker.value().submit_async(app.pool, e_bits, cond, frames=n_frames, steps=8, seed=seed)
+    var used_text_enc = kimodo_worker.value().has_text_encoder()
+    var slot: Int
+    try:
+        var dummy_tok = KimodoTokenizer()
+        var dummy_enc = KimodoTextEncoder()
+        slot = kimodo_worker.value().submit_prompt_async(
+            app.pool,
+            e_bits,
+            eff_prompt,
+            dummy_tok,
+            dummy_enc,
+            frames=n_frames,
+            steps=8,
+            seed=seed,
+        )
+    except:
+        var cond = KimodoConditioner()
+        slot = kimodo_worker.value().submit_async(
+            app.pool,
+            e_bits,
+            cond,
+            frames=n_frames,
+            steps=8,
+            seed=seed,
+            pending_prompt=eff_prompt,
+        )
     if slot < 0:
         last_status = "Kimodo worker busy (no free async slot)"
         return (False, -1, -1, used_onnx, "busy")
@@ -780,7 +1057,7 @@ def ai_submit_kimodo_generation_async(
     jobs.append(
         _PendingKimodoJob(
             jid, slot, eff_prompt, eff_eid, eff_fps, seed, used_onnx, used_text_enc,
-            False, False, 0, 0, "queued",
+            False, False, 0, 0, "queued", True,
         )
     )
     last_status = "Kimodo queued job #" + String(jid) + " ('" + eff_prompt + "')"

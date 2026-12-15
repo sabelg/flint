@@ -799,6 +799,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var motion_source_path: String
     var bound_combat_preset: Bool
     var bound_motion_preset: Bool
+    var last_motion_cue_eval_sec: Float32
+    var last_triggered_cue_indices: List[Int]
+    var last_triggered_cue_kinds: List[Int]
+    var motion_cue_trigger_count: Int
+    var motion_player_eval_count: Int
+    var motion_player_last_pos: Vec3
 
     def __init__(out self, name: String = "DirectorCut", fps: Int = 60, duration_sec: Float32 = 8.0):
         self.name = name
@@ -849,6 +855,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_source_path = String("")
         self.bound_combat_preset = False
         self.bound_motion_preset = False
+        self.last_motion_cue_eval_sec = Float32(0.0)
+        self.last_triggered_cue_indices = List[Int]()
+        self.last_triggered_cue_kinds = List[Int]()
+        self.motion_cue_trigger_count = 0
+        self.motion_player_eval_count = 0
+        self.motion_player_last_pos = Vec3()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -899,6 +911,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_source_path = copy.motion_source_path
         self.bound_combat_preset = copy.bound_combat_preset
         self.bound_motion_preset = copy.bound_motion_preset
+        self.last_motion_cue_eval_sec = copy.last_motion_cue_eval_sec
+        self.last_triggered_cue_indices = copy.last_triggered_cue_indices.copy()
+        self.last_triggered_cue_kinds = copy.last_triggered_cue_kinds.copy()
+        self.motion_cue_trigger_count = copy.motion_cue_trigger_count
+        self.motion_player_eval_count = copy.motion_player_eval_count
+        self.motion_player_last_pos = copy.motion_player_last_pos
 
     def is_dragging(self) -> Bool:
         """True while any dope-sheet keyframe/clip/combat-marker or curve-handle drag is active."""
@@ -1324,6 +1342,57 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             if from_sec < ct and ct <= to_sec:
                 out.append(i)
         return out^
+
+    def cycle_motion_cue_kind(mut self, idx: Int) -> Int:
+        """Cycles cue `idx`'s kind through `0..3` (`Footstep`, `Cloth`, `Dust`, `Shake`, `#102`).
+        Returns the new kind or `-1` if out of range."""
+        if idx < 0 or idx >= len(self.motion_cue_frames):
+            return -1
+        while len(self.motion_cue_kinds) < len(self.motion_cue_frames):
+            self.motion_cue_kinds.append(0)
+        while len(self.motion_cue_labels) < len(self.motion_cue_frames):
+            self.motion_cue_labels.append(cue_kind(0))
+        var next_k = (self.motion_cue_kinds[idx] + 1) % 4
+        if next_k < 0:
+            next_k = 0
+        self.motion_cue_kinds[idx] = next_k
+        self.motion_cue_labels[idx] = cue_kind(next_k)
+        self.dirty_json_save = True
+        return next_k
+
+    def trigger_crossed_motion_cues(mut self, from_sec: Float32, to_sec: Float32) -> List[Int]:
+        """Fires and records any `MotionCue` markers crossed in `(from_sec, to_sec]` (`#102`)."""
+        var crossed = self.crossed_motion_cues(from_sec, to_sec)
+        self.last_motion_cue_eval_sec = to_sec
+        self.last_triggered_cue_indices.clear()
+        self.last_triggered_cue_kinds.clear()
+        for i in range(len(crossed)):
+            var ci = crossed[i]
+            self.last_triggered_cue_indices.append(ci)
+            var k = self.motion_cue_kinds[ci] if ci < len(self.motion_cue_kinds) else 0
+            self.last_triggered_cue_kinds.append(k)
+            self.motion_cue_trigger_count += 1
+        return crossed^
+
+    def evaluate_motion_player_at(
+        mut self,
+        model: NativeModel,
+        sequence: MotionSequence,
+        wall: Placement,
+        prev_sec: Float32,
+        cur_sec: Float32,
+        trigger_cues: Bool = True,
+    ) -> Tuple[Bool, Placement, List[Int]]:
+        """Steps `MotionPlayer` for `sequence` at `cur_sec` and optionally triggers crossed cues (`#102`)."""
+        var crossed = self.trigger_crossed_motion_cues(prev_sec, cur_sec) if trigger_cues else List[Int]()
+        try:
+            var player = MotionPlayer(model, sequence)
+            var placed = player.sample(model, sequence, wall, max(Float32(0.0), cur_sec))
+            self.motion_player_eval_count += 1
+            self.motion_player_last_pos = placed.position
+            return (True, placed, crossed^)
+        except:
+            return (False, wall, crossed^)
 
     def sync_to_motion_sequence(self, mut seq: MotionSequence):
         """Writes edited motion overlap, cue phase, and full add/edit/delete cue events back into `seq` (`#102`)."""
@@ -2397,6 +2466,19 @@ def draw_timeline_panel(
                     )
                     if ci < len(state.motion_cue_labels) and cx_m + Float32(48.0) <= ruler_r.right():
                         _tl_draw_text(ui.draw_list, font_slot, ui.font, state.motion_cue_labels[ci], cx_m + Float32(6.0), my_row + Float32(6.0), Float32(8.5), theme.text_primary if is_sel_mc else theme.text_muted)
+            # Cue-kind cycler pill (`0..3`: Footstep / Cloth / Dust / Shake, `#102`)
+            if state.motion_selected_cue >= 0 and state.motion_selected_cue < len(state.motion_cue_frames):
+                var sel_ci = state.motion_selected_cue
+                var sel_k = state.motion_cue_kinds[sel_ci] if sel_ci < len(state.motion_cue_kinds) else 0
+                var cyc_r = RectF(max(rect.x + Float32(4.0), ruler_r.x - Float32(62.0)), my_row + Float32(2.0), Float32(58.0), max(Float32(14.0), row_h - Float32(4.0)))
+                var cyc_hov = cyc_r.contains(mx, my)
+                ui.draw_list.add_rect(cyc_r.x, cyc_r.y, cyc_r.w, cyc_r.h, rgba8(34, 211, 238, 120 if cyc_hov else 70), Float32(3.0))
+                _tl_draw_text(ui.draw_list, font_slot, ui.font, cue_kind(sel_k), cyc_r.x + Float32(4.0), cyc_r.y + Float32(3.0), Float32(8.5), theme.text_primary)
+                if pressed and cyc_hov:
+                    state.begin_timeline_tx("Cycle Motion Cue Kind")
+                    _ = state.cycle_motion_cue_kind(sel_ci)
+                    act.mutated = True
+                    act.mutation_label = String("Cycle Motion Cue Kind")
             if pressed and (not hit_existing_cue) and mx >= ruler_r.x and mx <= ruler_r.right() and my >= my_row and my <= my_row + row_h:
                 if abs(mx - ov_x1) <= Float32(6.0):
                     state.begin_timeline_tx("Timeline Motion Overlap")

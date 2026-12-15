@@ -425,6 +425,21 @@ struct LspClient(Movable):
         )
         self.outbound_queue.append(lsp_frame_jsonrpc(body))
 
+    def send_did_close(mut self, path: String):
+        """Queues `textDocument/didClose` notification and removes `uri` from `doc_versions` (`#103`)."""
+        var uri = _path_to_file_uri(path)
+        if uri in self.doc_versions:
+            try:
+                _ = self.doc_versions.pop(uri)
+            except:
+                pass
+        var body = (
+            '{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + "}}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+
     def send_completion(mut self, path: String, line_0based: Int, col_0based: Int) -> Int:
         """Queues `textDocument/completion` request at 0-based `(line, character)`."""
         var rid = self._alloc_id("textDocument/completion")
@@ -1784,7 +1799,8 @@ struct CodeDrawer(Movable):
         return changed
 
     def close_tab(mut self, idx: Int, force: Bool = False):
-        """Closes a tab. A dirty tab is only closed with `force`; otherwise it becomes
+        """Closes a tab, sends `textDocument/didClose`, clears `doc_versions` & LSP diagnostics for
+        the closed file (`#103`). A dirty tab is only closed with `force`; otherwise it becomes
         `pending_close_tab` and the drawer asks Save / Discard / Cancel."""
         if idx < 0 or idx >= len(self.tabs):
             return
@@ -1792,7 +1808,15 @@ struct CodeDrawer(Movable):
             self.pending_close_tab = idx
             self.active_tab = idx
             return
+        var closed_path = self.tabs[idx].path
         _ = self.tabs.pop(idx)
+        if self._pending_did_change_tab == idx:
+            self._pending_did_change_tab = -1
+        elif self._pending_did_change_tab > idx:
+            self._pending_did_change_tab -= 1
+        if closed_path.byte_length() > 0:
+            self.lsp.send_did_close(closed_path)
+            self.problems.replace_file_source(DIAG_SRC_LSP, closed_path, List[Diagnostic]())
         if self.pending_close_tab == idx:
             self.pending_close_tab = -1
         elif self.pending_close_tab > idx:

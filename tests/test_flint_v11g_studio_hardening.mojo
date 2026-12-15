@@ -17,15 +17,17 @@ from std.collections import List
 from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 from flint.app.window_plugin import WindowStateResource
+from flint.assets.image import decode_png
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
+from flint.ml.siglip.search import AssetIndex
 from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL, make_coop_editor_id
 from flint.net.hub import NetHub
-from flint.net.kex import NOISE_PATTERN_XX, NoiseHandshakeState
+from flint.net.kex import NOISE_PATTERN_XX, NoiseHandshakeState, ed25519_public_key
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.platform.input import InputState
-from flint.platform.os import file_size, read_bytes, remove_file, write_bytes
+from flint.platform.os import file_size, make_dirs, read_bytes, remove_file, write_bytes
 from flint.platform.text_input_v3 import TI3_CONTENT_PURPOSE_NUMBER
 from flint.platform.wayland import CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT
 from flint.procedural.world_recipe import (
@@ -36,7 +38,13 @@ from flint.procedural.world_recipe import (
 from flint.render.plugin import PointLightComponent
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.scene.transform_hierarchy import LocalTransform
-from flint.studio.agent_critic import AgentCritic, GATE_STATUS_UNRENDERED
+from flint.studio.agent_critic import AgentCritic, GATE_STATUS_GREEN, GATE_STATUS_UNRENDERED
+from flint.studio.asset_index import (
+    canonical_studio_siglip_roots,
+    prune_missing_entries_for_roots,
+    scan_multi_root_assets,
+    workspace_relative_asset_path,
+)
 from flint.studio.audio_deck_panel import AudioDeckPanelState, AudioDeckStepGridCache
 from flint.studio.code_drawer import CodeDrawer
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
@@ -44,6 +52,7 @@ from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
 from flint.studio.coop_controller import (
     StudioCoopTransport,
+    encode_coop_hex_bytes,
     establish_coop_noise_pfs_transport_pair,
 )
 from flint.studio.profiler_panel import ProfilerPanelState
@@ -571,21 +580,47 @@ def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
     )
     assert_true(r_poll.find('\\"done\\":true') >= 0 or r_poll.find('"done":true') >= 0, r_poll)
 
-    # 4. #090: Critic web preview auto-renders & caches .flint/web_preview.png when absent in workspace session
+    # 4. #089/#090: Software fallback caches .flint/web_preview.png with source="software_fallback"
+    # and keeps web_status == GATE_STATUS_UNRENDERED until a real tagged WebGPU capture is recorded.
     var ws_web = "build/test_v14g_web_preview_ws"
     var web_png = ws_web + "/.flint/web_preview.png"
+    var web_meta = ws_web + "/.flint/web_preview.meta"
+    var web_hash = ws_web + "/.flint/web_preview.hash"
     _ = remove_file(web_png)
+    _ = remove_file(web_meta)
+    _ = remove_file(web_hash)
     var st_web = FlintStudioState(headless=True, project_root=ws_web)
     _ = st_web.spawn_entity("PreviewBox", Vec3(0.0, 0.5, 0.0))
     _ = st_web.run_live_critic_check(auto_rollback=False)
     assert_true(file_size(web_png) > 0, "#090: run_live_critic_check must auto-render and cache .flint/web_preview.png")
+    assert_equal(
+        FlintStudioState.read_web_preview_source(web_meta),
+        "software_fallback",
+        "#089: software fallback preview must be tagged source=software_fallback",
+    )
     var ac_web = st_web.app.resources.get_ptr[AgentCritic]()
     assert_true(Bool(ac_web))
-    assert_true(
-        ac_web.value()[unsafe_offset=0].last_verdict.web_status != GATE_STATUS_UNRENDERED,
-        "#090: AgentCritic must exercise web_status instead of staying GATE_STATUS_UNRENDERED",
+    assert_equal(
+        ac_web.value()[unsafe_offset=0].last_verdict.web_status,
+        GATE_STATUS_UNRENDERED,
+        "#089: software fallback must NOT promote AgentCritic web_status out of GATE_STATUS_UNRENDERED",
+    )
+    # Now record a real tagged WebGPU capture matching the current rendered viewport pixels
+    var dec_web = decode_png(read_bytes(web_png))
+    assert_true(dec_web.valid and dec_web.width > 0 and dec_web.height > 0)
+    assert_true(st_web.record_webgpu_preview_capture(dec_web.pixels, dec_web.width, dec_web.height, ws_web))
+    assert_equal(FlintStudioState.read_web_preview_source(web_meta), "webgpu")
+    _ = st_web.run_live_critic_check(auto_rollback=False)
+    ac_web = st_web.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(ac_web))
+    assert_equal(
+        ac_web.value()[unsafe_offset=0].last_verdict.web_status,
+        GATE_STATUS_GREEN,
+        "#089: real tagged WebGPU preview capture must promote AgentCritic web_status to green",
     )
     _ = remove_file(web_png)
+    _ = remove_file(web_meta)
+    _ = remove_file(web_hash)
 
     # 5. #094: Noise-PFS co-op defaults enforce_ownership = True on transport pair
     var b_a = StudioCoopBridge(UInt16(1))
@@ -779,6 +814,148 @@ def test_v15g_live_coop_profiler_reel_siglip_and_featherstone() raises:
     _ = remove_file(hash_p)
 
 
+def test_v16g_last_mile_studio_9_of_10() raises:
+    # 1. #054: Off-thread Kimodo prompt encoding via KimodoWorker.submit_prompt_async
+    var st = FlintStudioState(headless=True)
+    var eid = st.spawn_entity("V16KimodoActor", Vec3(0.0, 0.0, 0.0))
+    var sub = st.submit_kimodo_generation_async("cartwheel backflip", frames=20, seed=UInt32(77), target_entity_id=eid)
+    assert_true(sub[0] and sub[1] > 0)
+    assert_equal(st.poll_kimodo_generation(), 1)
+    assert_true(
+        len(st._kimodo_jobs) >= 1 and st._kimodo_jobs[0].encoded_off_thread,
+        "#054: Kimodo prompt encoding must run off-thread via submit_prompt_async",
+    )
+
+    # 2. #053: self.mocap.max_frames wired into resolve_mocap_frame_limit + non-blocking poll_mocap_capture
+    st.mocap.max_frames = 420
+    assert_equal(st.resolve_mocap_frame_limit(), 420, "#053: self.mocap.max_frames must take precedence in resolve_mocap_frame_limit")
+    st.mocap.max_frames = 0
+    assert_equal(st.resolve_mocap_frame_limit(), st.mocap_max_frames)
+    assert_false(st.poll_mocap_capture(), "#053: idle poll_mocap_capture must return immediately without blocking")
+
+    # 3. #090: Multi-root workspace-relative SigLIP AssetIndex preserves entries across roots
+    var ws_sig = "build/test_v16g_multiroot_siglip"
+    _ = make_dirs(ws_sig + "/.flint/gen")
+    _ = make_dirs(ws_sig + "/creative/runs/r1")
+    _ = make_dirs(ws_sig + "/assets")
+    var p_gen = ws_sig + "/.flint/gen/hero.png"
+    var p_cre = ws_sig + "/creative/runs/r1/prop.png"
+    var p_ast = ws_sig + "/assets/crate.png"
+    var stub_png = List[UInt8](length=16, fill=UInt8(0x89))
+    _ = write_bytes(p_gen, stub_png)
+    _ = write_bytes(p_cre, stub_png)
+    _ = write_bytes(p_ast, stub_png)
+    var roots = canonical_studio_siglip_roots(ws_sig)
+    assert_equal(len(roots), 3)
+    var scanned = scan_multi_root_assets(ws_sig, roots)
+    assert_equal(len(scanned), 3, "#090: multi-root scan must discover assets across .flint/gen, creative/runs, and assets")
+    assert_equal(workspace_relative_asset_path(ws_sig, p_gen), ".flint/gen/hero.png")
+    assert_equal(workspace_relative_asset_path(ws_sig, p_cre), "creative/runs/r1/prop.png")
+    assert_equal(workspace_relative_asset_path(ws_sig, p_ast), "assets/crate.png")
+    # Pruning only creative/runs must NEVER wipe .flint/gen or assets entries
+    var idx = AssetIndex("siglip_test", 4, 32, Float32(10.0), Float32(-10.0))
+    var emb = List[Float32](length=4, fill=Float32(0.5))
+    idx.add(".flint/gen/hero.png", 0, 16, 1, emb)
+    idx.add("creative/runs/r1/ghost.png", 0, 16, 1, emb)
+    idx.add("assets/crate.png", 0, 16, 1, emb)
+    var only_cre = List[String]()
+    only_cre.append("creative/runs")
+    var live_cre = List[String]()
+    live_cre.append("creative/runs/r1/prop.png")
+    var pruned = prune_missing_entries_for_roots(idx, ws_sig, only_cre, live_cre)
+    assert_equal(pruned, 1, "#090: prune must remove only missing file inside scanned root")
+    assert_equal(len(idx.paths), 2)
+    assert_equal(idx.paths[0], ".flint/gen/hero.png")
+    assert_equal(idx.paths[1], "assets/crate.png")
+    _ = remove_file(p_gen)
+    _ = remove_file(p_cre)
+    _ = remove_file(p_ast)
+
+    # 4. #089: studio.publish_web enforces tagged WebGPU preview when require_webgpu_preview=true or execute=true
+    var ws_pub = "build/test_v16g_publish_gate"
+    var pub_png = ws_pub + "/.flint/web_preview.png"
+    var pub_meta = ws_pub + "/.flint/web_preview.meta"
+    var pub_hash = ws_pub + "/.flint/web_preview.hash"
+    _ = remove_file(pub_png)
+    _ = remove_file(pub_meta)
+    _ = remove_file(pub_hash)
+    var st_pub = FlintStudioState(headless=True, project_root=ws_pub)
+    _ = st_pub.spawn_entity("WebGateMesh", Vec3(0.0, 0.5, 0.0))
+    _ = st_pub.run_live_critic_check(auto_rollback=False)
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws_pub)
+    mcp.initialized = True
+    var r_blocked = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"GateTest","execute":false,"require_webgpu_preview":true}}}',
+        st_pub, assets, pool,
+    )
+    assert_true(r_blocked.find('"isError":true') >= 0, "#089: studio.publish_web must reject untagged/software_fallback preview: " + r_blocked)
+    var px = List[UInt32](length=32 * 24, fill=UInt32(0xFF335577))
+    assert_true(st_pub.record_webgpu_preview_capture(px, 32, 24, ws_pub))
+    var r_ok = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"GateTest","execute":false,"require_webgpu_preview":true}}}',
+        st_pub, assets, pool,
+    )
+    assert_true(
+        r_ok.find('"isError":false') >= 0 and (r_ok.find('\\"webgpu_preview_validated\\":true') >= 0 or r_ok.find('"webgpu_preview_validated":true') >= 0),
+        "#089: studio.publish_web must pass after real tagged WebGPU preview capture: " + r_ok,
+    )
+    _ = remove_file(pub_png)
+    _ = remove_file(pub_meta)
+    _ = remove_file(pub_hash)
+
+    # 5. #094: StudioCoopTransport CLI --coop-ed-seed / --coop-ed-pin fail-closed NetHub[UdpSocket]
+    var seed_a = List[UInt8](length=32, fill=UInt8(0x2A))
+    var seed_b = List[UInt8](length=32, fill=UInt8(0x3B))
+    var pub_b = ed25519_public_key(seed_b)
+    var st_cli = FlintStudioState(headless=True)
+    var cli_args = List[String]()
+    cli_args.append("--coop-port")
+    cli_args.append("0")
+    cli_args.append("--coop-ed-seed")
+    cli_args.append(encode_coop_hex_bytes(seed_a))
+    cli_args.append("--coop-ed-pin")
+    cli_args.append(encode_coop_hex_bytes(pub_b))
+    assert_true(st_cli.configure_coop_from_args(cli_args), "#094: configure_coop_from_args must accept --coop-ed-seed and --coop-ed-pin")
+    assert_equal(len(st_cli.coop_transport.ed_seed), 32)
+    assert_equal(len(st_cli.coop_transport.expected_peer_ed_pub), 32)
+    assert_true(st_cli.coop_transport.noise_pfs_required)
+    st_cli.coop_transport.close()
+
+    # 6. #101: Diffed BCMP component broadcast + coalesced Studio edit undo integrity
+    var st_u = FlintStudioState(headless=True)
+    var ue = st_u.spawn_entity("CoalesceTarget", Vec3(1.0, 2.0, 3.0))
+    var ueh = st_u.resolve_entity(ue)
+    var ued = make_coop_editor_id(UInt16(1), UInt64(16001))
+    _ = st_u.app.world.insert[StudioEditorIdComponent](ueh, StudioEditorIdComponent(ued))
+    st_u.coop_bridge.bind_entity(ueh, ued)
+    _ = st_u.app.world.insert[PointLightComponent](ueh, PointLightComponent(radiance=Vec3(6.0, 4.8, 2.4), radius=Float32(12.0), enabled=True))
+    var seq_before = len(st_u.coop_bridge.oplog.log)
+    st_u._broadcast_entity_components_coop(ue)
+    var seq_after1 = len(st_u.coop_bridge.oplog.log)
+    assert_true(seq_after1 > seq_before, "#101: initial BCMP broadcast must emit binary component op")
+    st_u._broadcast_entity_components_coop(ue)
+    var seq_after2 = len(st_u.coop_bridge.oplog.log)
+    assert_equal(seq_after2, seq_after1, "#101: unchanged BCMP broadcast must emit zero duplicate ops")
+
+    # Coalesced drag: 3 rapid transforms with same coalesce_key must preserve original pre-drag before_edlt_v2_op
+    var drag_key = UInt64(0xC0A1E5CE)
+    assert_true(st_u.set_entity_transform(ue, Vec3(2.0, 2.0, 3.0), Quat(), Vec3(1.0, 1.0, 1.0), coalesce_key=drag_key))
+    assert_true(st_u.set_entity_transform(ue, Vec3(3.0, 2.0, 3.0), Quat(), Vec3(1.0, 1.0, 1.0), coalesce_key=drag_key))
+    assert_true(st_u.set_entity_transform(ue, Vec3(5.0, 2.0, 3.0), Quat(), Vec3(1.0, 1.0, 1.0), coalesce_key=drag_key))
+    assert_true(abs(st_u.entities[ue].translation.x - Float32(5.0)) < Float32(0.01))
+    var top_tx = st_u.undo_stack[len(st_u.undo_stack) - 1].copy()
+    assert_true(len(top_tx.before_edlt_v2_op) > 0 and len(top_tx.after_edlt_v2_op) > 0)
+    assert_true(st_u.undo(), "#101: single undo after coalesced drag must revert to pre-drag position")
+    assert_true(
+        abs(st_u.entities[ue].translation.x - Float32(1.0)) < Float32(0.01),
+        "#101: coalesced undo must restore initial x=1.0, not intermediate x=3.0",
+    )
+    assert_true(st_u.redo(), "#101: single redo after coalesced undo must restore final drag position")
+    assert_true(abs(st_u.entities[ue].translation.x - Float32(5.0)) < Float32(0.01))
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -787,4 +964,5 @@ def main() raises:
     test_v15g_live_coop_profiler_reel_siglip_and_featherstone()
     test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
     test_v13g_activation_and_deletion()
-    print("PASS: test_flint_v11g_studio_hardening (5/5)")
+    test_v16g_last_mile_studio_9_of_10()
+    print("PASS: test_flint_v11g_studio_hardening (8/8)")

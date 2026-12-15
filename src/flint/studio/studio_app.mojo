@@ -469,7 +469,9 @@ from flint.studio.studio_pie import (
     pie_step_simulation,
     pie_teardown_runtime_subsystems,
 )
+from flint.core.jobs import NO_JOB
 from flint.studio.studio_ai_jobs import (
+    _MocapCaptureJobBox,
     _PendingKimodoJob,
     ai_apply_mocap_to_entity,
     ai_canonical_siglip_cache_path,
@@ -479,7 +481,9 @@ from flint.studio.studio_ai_jobs import (
     ai_index_creative_asset_siglip,
     ai_package_project,
     ai_poll_art_and_code_builds,
+    ai_poll_mocap_capture,
     ai_submit_kimodo_generation_async,
+    ai_submit_mocap_capture_async,
     ai_trigger_mocap_capture,
     ai_user_edits_since,
     ai_validate_asset_payload,
@@ -1570,6 +1574,7 @@ struct FlintStudioState(Movable):
     var last_web_preview_w: Int
     var last_web_preview_h: Int
     var last_web_preview_state_hash: UInt64
+    var last_web_preview_is_webgpu: Bool
     var _pre_ui_panes_frame_epoch: UInt64
     # Persistent lazy-loaded Kimodo text encoder + GPU motion worker (`#054`)
     var _kimodo_tok: Optional[KimodoTokenizer]
@@ -1581,10 +1586,12 @@ struct FlintStudioState(Movable):
     var _kimodo_worker_loads: Int
     var _kimodo_jobs: List[_PendingKimodoJob]
     var _next_kimodo_job_id: Int
-    # Configurable RGBMocap capture limit & CPU fallback tracking (`#053`)
+    # Configurable RGBMocap capture limit, async worker slot & CPU fallback tracking (`#053`)
     var mocap_max_frames: Int
     var _last_mocap_used_cpu_fallback: Bool
     var _last_mocap_frame_limit: Int
+    var _mocap_job_box: List[_MocapCaptureJobBox]
+    var _mocap_job_handle: Int
 
     def __init__(
         out self,
@@ -1838,6 +1845,7 @@ struct FlintStudioState(Movable):
         self.last_web_preview_w = 0
         self.last_web_preview_h = 0
         self.last_web_preview_state_hash = UInt64(0)
+        self.last_web_preview_is_webgpu = False
         self._pre_ui_panes_frame_epoch = UInt64(0)
         self._kimodo_tok = None
         self._kimodo_enc = None
@@ -1851,6 +1859,8 @@ struct FlintStudioState(Movable):
         self.mocap_max_frames = 600
         self._last_mocap_used_cpu_fallback = False
         self._last_mocap_frame_limit = 600
+        self._mocap_job_box = List[_MocapCaptureJobBox]()
+        self._mocap_job_handle = NO_JOB
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
@@ -1943,6 +1953,11 @@ struct FlintStudioState(Movable):
         self.configure_hot_reload_trust_policy(project_root)
 
     def shutdown(mut self):
+        if self._mocap_job_handle != NO_JOB and self.app.pool.address != 0:
+            self.app.pool.wait(self._mocap_job_handle)
+            self._mocap_job_handle = NO_JOB
+        if self._kimodo_worker:
+            self._kimodo_worker.value().wait_all(self.app.pool)
         self.art_jobs.cancel_all()
         if self.hot_reload_host.is_loaded():
             _ = self.hot_reload_host.unload(self.app.world, self.app.resources, is_reload=False)
@@ -2286,6 +2301,18 @@ struct FlintStudioState(Movable):
         self.cam_right = self.camera_rig.right()
         self.cam_up = self.camera_rig.up()
         self.fov_y_deg = self.camera_rig.fov_deg
+        self.viewport_ctrl.camera = StudioCameraState(
+            self.cam_pos,
+            self.cam_fwd,
+            self.cam_right,
+            self.cam_up,
+            self.cam_target,
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            self.cam_ortho,
+            self.cam_ortho_half_height,
+        )
 
     def look_at(mut self, eye: Vec3, target: Vec3):
         self.cam_target = target
@@ -3644,8 +3671,8 @@ struct FlintStudioState(Movable):
 
     def resolve_mocap_frame_limit(self, override_max_frames: Int = -1) -> Int:
         """Resolves configurable RGBMocap capture frame limit (`#053`):
-        explicit `override_max_frames` > `FLINT_MOCAP_MAX_FRAMES` env > `self.mocap_max_frames`
-        (default `600`, `0` maps to `-1` unlimited)."""
+        explicit `override_max_frames` > `FLINT_MOCAP_MAX_FRAMES` env > `self.mocap.max_frames`
+        (when > 0) > `self.mocap_max_frames` (default `600`, `0` maps to `-1` unlimited)."""
         if override_max_frames == 0:
             return -1
         if override_max_frames > 0:
@@ -3659,14 +3686,20 @@ struct FlintStudioState(Movable):
                 return parsed
             except:
                 pass
+        if self.mocap.max_frames > 0:
+            return self.mocap.max_frames
         if self.mocap_max_frames <= 0:
             return -1
         return self.mocap_max_frames
 
     def _trigger_mocap_capture(mut self, max_frames: Int = -1, prefer_gpu: Bool = True):
+        """Triggers RGBMocap capture off-thread via `app.pool` (`#053`) without blocking Studio's UI loop."""
         self.ensure_mocap_initialized()
         var eff_limit = self.resolve_mocap_frame_limit(max_frames)
-        var t = ai_trigger_mocap_capture(
+        var t = ai_submit_mocap_capture_async(
+            self.app.pool,
+            self._mocap_job_box,
+            self._mocap_job_handle,
             self.mocap,
             self.job_tracker,
             eff_limit,
@@ -3674,7 +3707,22 @@ struct FlintStudioState(Movable):
             self._last_mocap_used_cpu_fallback,
             self._last_mocap_frame_limit,
         )
-        self.push_toast(t[0], t[1], t[2])
+        self.push_toast(t[1], t[2], t[3])
+
+    def poll_mocap_capture(mut self) -> Bool:
+        """Non-blocking per-frame poll for background RGBMocap capture (`#053`)."""
+        var polled = ai_poll_mocap_capture(
+            self.app.pool,
+            self._mocap_job_box,
+            self._mocap_job_handle,
+            self.mocap,
+            self.job_tracker,
+            self._last_mocap_used_cpu_fallback,
+        )
+        if polled[0]:
+            self.push_toast(polled[1], polled[2], polled[3])
+            return True
+        return False
 
     def _apply_mocap_to_selected_entity(mut self) -> Bool:
         self.ensure_mocap_initialized()
@@ -4593,66 +4641,75 @@ struct FlintStudioState(Movable):
     ) -> Bool:
         return ecs_apply_coop_component_patch(self.app.world, e, comp_name, patch_json)
 
+    def _stamp_diffed_bcmp_on_top_or_new[
+        C: SerializableComponent
+    ](mut self, entity_id: Int, eh: Entity, comp: C, now_ms: UInt64, label: String) -> Bool:
+        """Emits a diffed binary `BCMP` patch for `comp`, attaching it to the top undo transaction
+        on `entity_id` (preserving initial `before_edlt_v2_op` + multi-op batches, `#101`) or pushing a new tx."""
+        var n_undo = len(self.undo_stack)
+        if (
+            n_undo > 0
+            and self.undo_stack[n_undo - 1].entity_id == entity_id
+            and self.undo_stack[n_undo - 1].op == TX_PATCH_ENTITY
+        ):
+            return self.coop_bridge.stamp_existing_tx_diffed_binary_component[C](
+                eh, comp, now_ms, self.undo_stack[n_undo - 1]
+            )
+        var tx = EditorTransaction(TX_PATCH_ENTITY, entity_id, label if label.byte_length() > 0 else String("Coop BCMP"))
+        tx.tx_id = self._next_tx_id
+        if self.coop_bridge.stamp_existing_tx_diffed_binary_component[C](eh, comp, now_ms, tx):
+            self._next_tx_id += UInt64(1)
+            self.undo_stack.append(tx^)
+            self.redo_stack.clear()
+            self._enforce_undo_budget()
+            return True
+        return False
+
     def _broadcast_entity_components_coop(mut self, entity_id: Int, label: String = ""):
-        """Broadcasts live ECS component edits on `entity_id` via canonical `EDLT_OP_PATCH_COMPONENT`."""
+        """Broadcasts ONLY changed live ECS component edits on `entity_id` via diffed binary `BCMP`
+        `EDLT_OP_PATCH_COMPONENT` patches (zero JSON builders, zero unchanged-component traffic, `#101`)."""
         if self._applying_remote_coop or not self.is_alive_id(entity_id):
             return
+        self._sync_coop_entity_bindings()
         var eh = self.resolve_entity(entity_id)
         if not eh.valid():
             return
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var lp = self.app.world.get_ptr[PointLightComponent](eh)
         if lp:
-            ref lc = lp.value()[unsafe_offset=0]
-            var j = (
-                '{"r":' + String(lc.radiance.x)
-                + ',"g":' + String(lc.radiance.y)
-                + ',"b":' + String(lc.radiance.z)
-                + ',"radius":' + String(lc.radius)
-                + ',"enabled":' + ("true" if lc.enabled else "false") + "}"
+            _ = self._stamp_diffed_bcmp_on_top_or_new[PointLightComponent](
+                entity_id, eh, lp.value()[unsafe_offset=0].copy(), now_ms, label
             )
-            _ = self.broadcast_component_patch_coop(entity_id, "LightComponent", j)
+        var slp = self.app.world.get_ptr[SpotLightComponent](eh)
+        if slp:
+            _ = self._stamp_diffed_bcmp_on_top_or_new[SpotLightComponent](
+                entity_id, eh, slp.value()[unsafe_offset=0].copy(), now_ms, label
+            )
         var cp = self.app.world.get_ptr[CameraComponent](eh)
         if cp:
-            ref cc = cp.value()[unsafe_offset=0]
-            var j = (
-                '{"fov_y_deg":' + String(cc.fov_y_deg)
-                + ',"near_z":' + String(cc.near_z)
-                + ',"far_z":' + String(cc.far_z)
-                + ',"active":' + ("true" if cc.active else "false") + "}"
+            _ = self._stamp_diffed_bcmp_on_top_or_new[CameraComponent](
+                entity_id, eh, cp.value()[unsafe_offset=0].copy(), now_ms, label
             )
-            _ = self.broadcast_component_patch_coop(entity_id, "CameraComponent", j)
         var sp = self.app.world.get_ptr[StudioStyleComponent](eh)
         if sp:
-            ref sc = sp.value()[unsafe_offset=0]
-            var j = (
-                '{"shading_mode":' + String(sc.shading_mode)
-                + ',"clearcoat":' + String(sc.clearcoat)
-                + ',"clearcoat_roughness":' + String(sc.clearcoat_roughness)
-                + ',"cel_outline_width_px":' + String(sc.cel_outline_width_px)
-                + ',"vfx_erosion":' + String(sc.vfx_erosion) + "}"
+            _ = self._stamp_diffed_bcmp_on_top_or_new[StudioStyleComponent](
+                entity_id, eh, sp.value()[unsafe_offset=0].copy(), now_ms, label
             )
-            _ = self.broadcast_component_patch_coop(entity_id, "StudioStyleComponent", j)
         var rbp = self.app.world.get_ptr[RigidBodyComponent](eh)
         if rbp:
-            ref rb = rbp.value()[unsafe_offset=0]
-            var m = rb.mass if rb.motion_mode == BODY_MOTION_DYNAMIC else Float32(0.0)
-            var j = (
-                '{"mass":' + String(m)
-                + ',"friction":' + String(rb.friction)
-                + ',"restitution":' + String(rb.restitution) + "}"
+            _ = self._stamp_diffed_bcmp_on_top_or_new[RigidBodyComponent](
+                entity_id, eh, rbp.value()[unsafe_offset=0].copy(), now_ms, label
             )
-            _ = self.broadcast_component_patch_coop(entity_id, "RigidBodyComponent", j)
         var col_p = self.app.world.get_ptr[ColliderComponent](eh)
         if col_p:
-            ref col = col_p.value()[unsafe_offset=0]
-            var j = (
-                '{"hx":' + String(col.half_extents.x)
-                + ',"hy":' + String(col.half_extents.y)
-                + ',"hz":' + String(col.half_extents.z)
-                + ',"is_trigger":' + ("true" if col.is_trigger else "false") + "}"
+            _ = self._stamp_diffed_bcmp_on_top_or_new[ColliderComponent](
+                entity_id, eh, col_p.value()[unsafe_offset=0].copy(), now_ms, label
             )
-            _ = self.broadcast_component_patch_coop(entity_id, "ColliderComponent", j)
-        _ = label
+        var env_p = self.app.world.get_ptr[EnvironmentComponent](eh)
+        if env_p:
+            _ = self._stamp_diffed_bcmp_on_top_or_new[EnvironmentComponent](
+                entity_id, eh, env_p.value()[unsafe_offset=0].copy(), now_ms, label
+            )
 
     def _apply_coop_post_ingest(mut self):
         """Propagates remote entity meta names, inbound `EDLT_OP_PATCH_COMPONENT` patches,
@@ -4723,9 +4780,27 @@ struct FlintStudioState(Movable):
             return fallback
 
     def configure_coop_from_args(mut self, args: List[String]) -> Bool:
-        """Parses Studio CLI co-op arguments (`--coop-host <port>`, `--coop-port <port>`, `--coop-peer <a.b.c.d:port>`)."""
+        """Parses Studio CLI co-op arguments (`--coop-ed-seed <hex64>`, `--coop-ed-pin <hex64>`,
+        `--coop-host <port>`, `--coop-port <port>`, `--coop-peer <a.b.c.d:port>`).
+        Identity/pin flags are applied in pass 1 before binding/connecting in pass 2 (`#094`)."""
         var did = False
+        # Pass 1: Ed25519 identity seed & remote pubkey pin (fail-closed Noise-PFS)
         var i = 0
+        while i < len(args):
+            var arg = args[i]
+            if arg == "--coop-ed-seed" and i + 1 < len(args):
+                if self.coop_transport.set_ed25519_seed_hex(args[i + 1]):
+                    did = True
+                i += 2
+                continue
+            elif arg == "--coop-ed-pin" and i + 1 < len(args):
+                if self.coop_transport.set_expected_peer_ed_pub_hex(args[i + 1]):
+                    did = True
+                i += 2
+                continue
+            i += 1
+        # Pass 2: Bind local Noise-PFS NetHub and connect peers
+        i = 0
         while i < len(args):
             var arg = args[i]
             if (arg == "--coop-host" or arg == "--coop-port") and i + 1 < len(args):
@@ -5079,14 +5154,96 @@ struct FlintStudioState(Movable):
             out.append(sb[i])
         return write_bytes(hash_path, out)
 
+    @staticmethod
+    def write_web_preview_meta(
+        meta_path: String, source: String, state_hash: UInt64, w: Int, h: Int
+    ) -> Bool:
+        """Writes `.flint/web_preview.meta` provenance tag (`source="webgpu"` vs `"software_fallback"`, `#089`)."""
+        if meta_path.byte_length() == 0 or source.byte_length() == 0:
+            return False
+        var pdir = parent_directory(meta_path)
+        if pdir.byte_length() > 0 and pdir != ".":
+            _ = make_dirs(pdir)
+        var body = (
+            '{"source":' + json_quote(source)
+            + ',"state_hash":"' + String(state_hash) + '"'
+            + ',"width":' + String(w)
+            + ',"height":' + String(h) + "}\n"
+        )
+        var sb = body.as_bytes()
+        var out = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            out.append(sb[i])
+        return write_bytes(meta_path, out)
+
+    @staticmethod
+    def read_web_preview_source(meta_path: String) -> String:
+        """Reads the provenance `source` tag (`"webgpu"` | `"software_fallback"` | `""`) from `.flint/web_preview.meta` (`#089`)."""
+        if meta_path.byte_length() == 0 or file_size(meta_path) <= 0:
+            return String("")
+        var raw = read_bytes(meta_path)
+        if len(raw) == 0:
+            return String("")
+        var doc = parse_json(raw)
+        if not doc.valid or doc.root < 0:
+            return String("")
+        return String(doc.text(doc.object_get(doc.root, "source"), "").strip()).lower()
+
+    @staticmethod
+    def has_real_webgpu_preview(root: String, expected_state_hash: UInt64 = UInt64(0)) -> Bool:
+        """Returns True ONLY when `.flint/web_preview.png` exists AND `.flint/web_preview.meta`
+        carries `source="webgpu"` (and matching state hash if `expected_state_hash != 0`, `#089`)."""
+        if root.byte_length() == 0:
+            return False
+        var png_path = root + "/.flint/web_preview.png"
+        var meta_path = root + "/.flint/web_preview.meta"
+        if file_size(png_path) <= 0:
+            return False
+        if Self.read_web_preview_source(meta_path) != "webgpu":
+            return False
+        if expected_state_hash != UInt64(0):
+            var hash_path = root + "/.flint/web_preview.hash"
+            if Self.read_web_preview_hash(hash_path) != expected_state_hash:
+                return False
+        return True
+
+    def record_webgpu_preview_capture(
+        mut self,
+        pixels: List[UInt32],
+        w: Int,
+        h: Int,
+        workspace_root: String = "",
+    ) -> Bool:
+        """Persists a real WebGPU preview capture to `.flint/web_preview.png` with `.flint/web_preview.hash`
+        and `.flint/web_preview.meta` (`source="webgpu"`), unlocking `AgentCritic` `web_status` & web publish gate (`#089`)."""
+        if w <= 0 or h <= 0 or len(pixels) < w * h:
+            return False
+        var root = (
+            workspace_root
+            if workspace_root.byte_length() > 0
+            else (self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root)
+        )
+        var cur_hash = self.compute_web_preview_state_hash(w, h)
+        if root.byte_length() > 0:
+            var png_path = root + "/.flint/web_preview.png"
+            var hash_path = root + "/.flint/web_preview.hash"
+            var meta_path = root + "/.flint/web_preview.meta"
+            if not cache_web_preview_png(png_path, pixels, w, h):
+                return False
+            _ = Self.write_web_preview_hash(hash_path, cur_hash)
+            _ = Self.write_web_preview_meta(meta_path, "webgpu", cur_hash, w, h)
+        self.set_web_preview_pixels(pixels, w, h, cur_hash, is_webgpu=True)
+        return True
+
     def set_web_preview_pixels(
         mut self,
         pixels: List[UInt32],
         w: Int,
         h: Int,
         state_hash: UInt64 = UInt64(0),
+        is_webgpu: Bool = True,
     ):
-        """Caches real rendered web/WebGPU preview pixels for `AgentCritic` web-parity evaluation."""
+        """Caches rendered web/WebGPU preview pixels (`is_webgpu=True` required for `AgentCritic` `web_status="green"`, `#089`)."""
         if w > 0 and h > 0 and len(pixels) >= w * h:
             self.last_web_preview_pixels = pixels.copy()
             self.last_web_preview_w = w
@@ -5094,22 +5251,29 @@ struct FlintStudioState(Movable):
             self.last_web_preview_state_hash = (
                 state_hash if state_hash != UInt64(0) else self.compute_web_preview_state_hash(w, h)
             )
+            self.last_web_preview_is_webgpu = is_webgpu
         else:
             self.last_web_preview_pixels.clear()
             self.last_web_preview_w = 0
             self.last_web_preview_h = 0
             self.last_web_preview_state_hash = UInt64(0)
+            self.last_web_preview_is_webgpu = False
 
     def load_web_preview_from_png(
         mut self,
         png_path: String,
         expected_state_hash: UInt64 = UInt64(0),
         hash_sidecar_path: String = "",
+        meta_sidecar_path: String = "",
+        require_webgpu_tag: Bool = False,
     ) -> Bool:
         """Decodes a rendered web/WebGPU preview PNG and caches it via `set_web_preview_pixels`.
-        When `expected_state_hash != 0` and `hash_sidecar_path` is provided, rejects stale caches
-        whose persisted state hash does not match (`#090`)."""
+        When `expected_state_hash != 0` and `hash_sidecar_path` is provided, rejects stale caches.
+        When `require_webgpu_tag=True`, rejects untagged or `software_fallback` captures (`#089`)."""
         if png_path.byte_length() == 0 or file_size(png_path) <= 0:
+            return False
+        var src_tag = Self.read_web_preview_source(meta_sidecar_path) if meta_sidecar_path.byte_length() > 0 else String("")
+        if require_webgpu_tag and src_tag != "webgpu":
             return False
         if expected_state_hash != UInt64(0) and hash_sidecar_path.byte_length() > 0:
             if Self.read_web_preview_hash(hash_sidecar_path) != expected_state_hash:
@@ -5120,16 +5284,19 @@ struct FlintStudioState(Movable):
         var img = decode_png(raw, 1024)
         if not img.valid or img.width <= 0 or img.height <= 0 or len(img.pixels) < img.width * img.height:
             return False
-        self.set_web_preview_pixels(img.pixels, img.width, img.height, expected_state_hash)
+        var is_wg = (src_tag == "webgpu") if meta_sidecar_path.byte_length() > 0 else (not require_webgpu_tag)
+        self.set_web_preview_pixels(img.pixels, img.width, img.height, expected_state_hash, is_webgpu=is_wg)
         return True
 
     def _auto_populate_web_preview_if_rendered(mut self, w: Int = 160, h: Int = 90) -> Bool:
-        """Auto-populates `last_web_preview_pixels` from rendered web preview artifacts when present,
-        or renders and caches `.flint/web_preview.png` via software preview when absent or stale
-        (invalidated by `compute_web_preview_state_hash`, `#090`)."""
+        """Loads a real tagged WebGPU preview capture into `last_web_preview_pixels` if present and fresh.
+        When absent or stale, caches a `software_fallback` preview (tagged in `.flint/web_preview.meta`)
+        for inspection WITHOUT marking `last_web_preview_is_webgpu=True`, so `AgentCritic` never falsely
+        reports `web_status="green"` from a software self-compare (`#089`)."""
         var cur_hash = self.compute_web_preview_state_hash(w, h)
         if (
-            len(self.last_web_preview_pixels) >= self.last_web_preview_w * self.last_web_preview_h
+            self.last_web_preview_is_webgpu
+            and len(self.last_web_preview_pixels) >= self.last_web_preview_w * self.last_web_preview_h
             and self.last_web_preview_w > 0
             and self.last_web_preview_h > 0
             and self.last_web_preview_state_hash == cur_hash
@@ -5140,15 +5307,22 @@ struct FlintStudioState(Movable):
             return False
         if self.creative.reviewed_id.byte_length() > 0:
             var run_dir = root + "/creative/runs/" + self.creative.reviewed_id
-            if self.load_web_preview_from_png(run_dir + "/web_preview.png", cur_hash):
+            if self.load_web_preview_from_png(
+                run_dir + "/web_preview.png", cur_hash, "", run_dir + "/web_preview.meta", require_webgpu_tag=True
+            ):
                 return True
-            if self.load_web_preview_from_png(run_dir + "/preview_web.png", cur_hash):
+            if self.load_web_preview_from_png(
+                run_dir + "/preview_web.png", cur_hash, "", run_dir + "/preview_web.meta", require_webgpu_tag=True
+            ):
                 return True
         var cached_path = root + "/.flint/web_preview.png"
         var hash_path = root + "/.flint/web_preview.hash"
-        if self.load_web_preview_from_png(cached_path, cur_hash, hash_path):
+        var meta_path = root + "/.flint/web_preview.meta"
+        if self.load_web_preview_from_png(
+            cached_path, cur_hash, hash_path, meta_path, require_webgpu_tag=True
+        ):
             return True
-        # Render & cache software preview PNG when `.flint/web_preview.png` is absent or state-hash stale (`#090`)
+        # Write tagged `software_fallback` preview for inspection/hash invalidation, but do NOT pass as WebGPU!
         var prev_lazy = self.allow_lazy_headless_vulkan
         self.allow_lazy_headless_vulkan = False
         var cap = self.render_viewport_capture(w, h, suppress_stdio=True)
@@ -5156,8 +5330,8 @@ struct FlintStudioState(Movable):
         if cap[0] > 0 and cap[1] > 0 and len(cap[2]) >= cap[0] * cap[1]:
             _ = cache_web_preview_png(cached_path, cap[2], cap[0], cap[1])
             _ = Self.write_web_preview_hash(hash_path, cur_hash)
-            self.set_web_preview_pixels(cap[2], cap[0], cap[1], cur_hash)
-            return True
+            _ = Self.write_web_preview_meta(meta_path, "software_fallback", cur_hash, cap[0], cap[1])
+        self.last_web_preview_is_webgpu = False
         return False
 
     def run_live_critic_check(
@@ -5254,12 +5428,12 @@ struct FlintStudioState(Movable):
                 metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
                 metrics.has_flip = True
         if len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0:
-            self.set_web_preview_pixels(web_pixels, web_w, web_h)
+            self.set_web_preview_pixels(web_pixels, web_w, web_h, is_webgpu=True)
         else:
             _ = self._auto_populate_web_preview_if_rendered()
-        var eff_web_px = self.last_web_preview_pixels.copy()
-        var eff_web_w = self.last_web_preview_w
-        var eff_web_h = self.last_web_preview_h
+        var eff_web_px = self.last_web_preview_pixels.copy() if self.last_web_preview_is_webgpu else List[UInt32]()
+        var eff_web_w = self.last_web_preview_w if self.last_web_preview_is_webgpu else 0
+        var eff_web_h = self.last_web_preview_h if self.last_web_preview_is_webgpu else 0
         critic.populate_derived_metrics(
             metrics,
             cap_px,
@@ -5639,6 +5813,7 @@ struct FlintStudioState(Movable):
             var km_dir = self.menu.kimodo_model_dir
             _ = self.run_kimodo_generation(kim_req[1], 60, UInt32(1337), km_dir, async_mode=True)
         _ = self.poll_kimodo_generation()
+        _ = self.poll_mocap_capture()
         self.agent_runtime.poll_runtime(
             self.agent_bus,
             self.code_drawer,
@@ -8600,16 +8775,17 @@ struct FlintStudioState(Movable):
                     var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
                     cm.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
                     cm.has_flip = True
-            _ = self._auto_populate_web_preview_if_rendered()
+            var has_wg = self._auto_populate_web_preview_if_rendered()
             var exp_h = critic.baseline_state_hash if (critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0)) else UInt64(0)
+            var empty_web_px = List[UInt32]()
             critic.populate_derived_metrics(
                 cm,
                 cap_px,
                 cap_w,
                 cap_h,
-                web_pixels=self.last_web_preview_pixels,
-                web_w=self.last_web_preview_w,
-                web_h=self.last_web_preview_h,
+                web_pixels=self.last_web_preview_pixels if (has_wg and self.last_web_preview_is_webgpu) else empty_web_px,
+                web_w=self.last_web_preview_w if (has_wg and self.last_web_preview_is_webgpu) else 0,
+                web_h=self.last_web_preview_h if (has_wg and self.last_web_preview_is_webgpu) else 0,
                 expected_hash=exp_h,
             )
             var verdict = critic.evaluate(cm, cap_px, cap_w, cap_h)
@@ -9302,20 +9478,34 @@ struct FlintStudioState(Movable):
             else Dict[String, UInt64]()
         )
         if coalesce_key != 0 and len(self.undo_stack) > 0 and len(self.redo_stack) == 0:
-            ref top = self.undo_stack[len(self.undo_stack) - 1]
+            var top_i = len(self.undo_stack) - 1
             if (
-                top.is_entity_delta
-                and top.op == op
-                and top.entity_id == entity_id
-                and top.coalesce_key == coalesce_key
+                self.undo_stack[top_i].is_entity_delta
+                and self.undo_stack[top_i].op == op
+                and self.undo_stack[top_i].entity_id == entity_id
+                and self.undo_stack[top_i].coalesce_key == coalesce_key
                 and len(after_delta) > 0
             ):
-                top.after_delta_blob = after_delta^
-                top.next_selected_id = self.selected_entity_id
-                top.next_selected_ids = self.selected_entity_ids.copy()
-                top.next_anchor_id = self.selection_anchor_id
-                top.external_mat_reload_epochs = ext_snap^
-                if top.tx_id == self._saved_tx_id:
+                self.undo_stack[top_i].after_delta_blob = after_delta^
+                self.undo_stack[top_i].next_selected_id = self.selected_entity_id
+                self.undo_stack[top_i].next_selected_ids = self.selected_entity_ids.copy()
+                self.undo_stack[top_i].next_anchor_id = self.selection_anchor_id
+                self.undo_stack[top_i].external_mat_reload_epochs = ext_snap^
+                # Preserve initial `before_edlt_v2_op` while advancing `after_edlt_v2_op` & co-op log (`#101`)
+                if not self._applying_remote_coop and op == TX_PATCH_ENTITY and entity_id >= 0 and self.is_alive_id(entity_id):
+                    var eh_c = self.resolve_entity(entity_id)
+                    var ed_c = self.editor_id_of(entity_id)
+                    if eh_c.valid() and ed_c != UInt64(0):
+                        self.coop_bridge.bind_entity(eh_c, ed_c)
+                        var now_ms_c = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+                        var pre_tr_c = decode_entity_delta_transform(before_delta)
+                        var bp = pre_tr_c[1] if pre_tr_c[0] else self.entities[entity_id].translation
+                        var br = pre_tr_c[2] if pre_tr_c[0] else self.entities[entity_id].rotation
+                        var bs = pre_tr_c[3] if pre_tr_c[0] else self.entities[entity_id].scale
+                        _ = self.coop_bridge.stamp_existing_tx_transform_edit(
+                            self.app.world, eh_c, bp, br, bs, now_ms_c, self.undo_stack[top_i]
+                        )
+                if self.undo_stack[top_i].tx_id == self._saved_tx_id:
                     self._saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)
                 self._enforce_undo_budget()
                 self.mark_dirty(True)
@@ -9389,14 +9579,36 @@ struct FlintStudioState(Movable):
             else Dict[String, UInt64]()
         )
         if coalesce_key != 0 and len(self.undo_stack) > 0 and len(self.redo_stack) == 0:
-            ref top = self.undo_stack[len(self.undo_stack) - 1]
-            if (not top.is_entity_delta) and top.op == op and top.entity_id == primary_id and top.coalesce_key == coalesce_key and len(after_blob) > 0:
-                top.after_world_blob = Self._pack_undo_blob(after_blob^)
-                top.next_selected_id = self.selected_entity_id
-                top.next_selected_ids = self.selected_entity_ids.copy()
-                top.next_anchor_id = self.selection_anchor_id
-                top.external_mat_reload_epochs = ext_snap^
-                if top.tx_id == self._saved_tx_id:
+            var top_i = len(self.undo_stack) - 1
+            if (
+                (not self.undo_stack[top_i].is_entity_delta)
+                and self.undo_stack[top_i].op == op
+                and self.undo_stack[top_i].entity_id == primary_id
+                and self.undo_stack[top_i].coalesce_key == coalesce_key
+                and len(after_blob) > 0
+            ):
+                self.undo_stack[top_i].after_world_blob = Self._pack_undo_blob(after_blob^)
+                if len(before_delta_opt) > 0 and primary_id >= 0 and self.is_alive_id(primary_id):
+                    self.undo_stack[top_i].after_delta_blob = self._capture_entity_delta_blob(primary_id)
+                self.undo_stack[top_i].next_selected_id = self.selected_entity_id
+                self.undo_stack[top_i].next_selected_ids = self.selected_entity_ids.copy()
+                self.undo_stack[top_i].next_anchor_id = self.selection_anchor_id
+                self.undo_stack[top_i].external_mat_reload_epochs = ext_snap^
+                # Preserve initial `before_edlt_v2_op` while advancing `after_edlt_v2_op` & co-op log (`#101`)
+                if not self._applying_remote_coop and op == TX_PATCH_ENTITY and primary_id >= 0 and self.is_alive_id(primary_id):
+                    var eh_c = self.resolve_entity(primary_id)
+                    var ed_c = self.editor_id_of(primary_id)
+                    if eh_c.valid() and ed_c != UInt64(0):
+                        self.coop_bridge.bind_entity(eh_c, ed_c)
+                        var now_ms_c = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+                        var pre_tr_c = decode_entity_delta_transform(before_delta_opt)
+                        var bp = pre_tr_c[1] if pre_tr_c[0] else self.entities[primary_id].translation
+                        var br = pre_tr_c[2] if pre_tr_c[0] else self.entities[primary_id].rotation
+                        var bs = pre_tr_c[3] if pre_tr_c[0] else self.entities[primary_id].scale
+                        _ = self.coop_bridge.stamp_existing_tx_transform_edit(
+                            self.app.world, eh_c, bp, br, bs, now_ms_c, self.undo_stack[top_i]
+                        )
+                if self.undo_stack[top_i].tx_id == self._saved_tx_id:
                     self._saved_tx_id = UInt64(0xFFFFFFFFFFFFFFFF)  # the saved entry now holds newer edits
                 self._enforce_undo_budget()  # the replaced after-blob can be larger than the old one
                 self.mark_dirty(True)
@@ -10613,8 +10825,12 @@ struct FlintStudioState(Movable):
 
     # ---- Viewport gizmo drag controller (host feeds mouse in physical pixels) ----
 
-    def _viewport_camera_snapshot(self) -> StudioCameraState:
-        return StudioCameraState(
+    def gizmo_pick(self, mx: Float32, my: Float32) -> Int:
+        """The gizmo handle under the mouse, delegated to `viewport_ctrl.gizmo`."""
+        var piv = self.selection_gizmo_pivot()
+        if not piv[0] or self.pie.mode != PIE_STOPPED or self.gizmo_mode == GIZMO_MODE_SELECT:
+            return GIZMO_AXIS_NONE
+        var cam = StudioCameraState(
             self.cam_pos,
             self.cam_fwd,
             self.cam_right,
@@ -10626,12 +10842,6 @@ struct FlintStudioState(Movable):
             self.cam_ortho,
             self.cam_ortho_half_height,
         )
-
-    def gizmo_pick(self, mx: Float32, my: Float32) -> Int:
-        """The gizmo handle under the mouse, delegated to `viewport_ctrl.gizmo`."""
-        var piv = self.selection_gizmo_pivot()
-        if not piv[0] or self.pie.mode != PIE_STOPPED or self.gizmo_mode == GIZMO_MODE_SELECT:
-            return GIZMO_AXIS_NONE
         return self.viewport_ctrl.gizmo.pick_handle(
             mx,
             my,
@@ -10639,7 +10849,7 @@ struct FlintStudioState(Movable):
             self.gizmo_mode,
             self.selection_gizmo_rotation(),
             self.viewport_xf,
-            self._viewport_camera_snapshot(),
+            cam,
         )
 
     def gizmo_try_begin(mut self, mx: Float32, my: Float32) -> Bool:
@@ -10648,7 +10858,18 @@ struct FlintStudioState(Movable):
         if h == GIZMO_AXIS_NONE:
             return False
         var piv = self.selection_gizmo_pivot()
-        var cam = self._viewport_camera_snapshot()
+        var cam = StudioCameraState(
+            self.cam_pos,
+            self.cam_fwd,
+            self.cam_right,
+            self.cam_up,
+            self.cam_target,
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            self.cam_ortho,
+            self.cam_ortho_half_height,
+        )
         self.viewport_ctrl.camera = cam
         self.viewport_ctrl.viewport_xf = self.viewport_xf
         self.viewport_ctrl.gizmo.local_space = self.gizmo_local_space
@@ -10675,7 +10896,18 @@ struct FlintStudioState(Movable):
         if self.gizmo_mode != self.viewport_ctrl.gizmo.drag_mode or self.pie.mode != PIE_STOPPED:
             self.gizmo_drag_cancel()
             return False
-        var cam = self._viewport_camera_snapshot()
+        var cam = StudioCameraState(
+            self.cam_pos,
+            self.cam_fwd,
+            self.cam_right,
+            self.cam_up,
+            self.cam_target,
+            self.fov_y_deg,
+            self.near_z,
+            Float32(1000.0),
+            self.cam_ortho,
+            self.cam_ortho_half_height,
+        )
         self.viewport_ctrl.camera = cam
         self.viewport_ctrl.viewport_xf = self.viewport_xf
         var step = self.viewport_ctrl.gizmo.step_drag(
@@ -11414,8 +11646,11 @@ struct FlintStudioState(Movable):
             var fps = self._kimodo_jobs[i].fps
             var sd = self._kimodo_jobs[i].seed
             var u_onnx = self._kimodo_jobs[i].used_onnx
-            var u_txt = self._kimodo_jobs[i].used_text_enc
+            var u_txt = self._kimodo_worker.value().last_slot_used_neural_encoder(slot)
+            var enc_off = self._kimodo_worker.value().last_slot_encoded_off_thread(slot)
             var committed = self._commit_kimodo_clip(clip^, pr, eid, fps, sd, u_onnx, u_txt)
+            self._kimodo_jobs[i].used_text_enc = u_txt
+            self._kimodo_jobs[i].encoded_off_thread = enc_off
             self._kimodo_jobs[i].completed = True
             self._kimodo_jobs[i].ok = True
             self._kimodo_jobs[i].out_frames = committed[0]
@@ -11453,6 +11688,8 @@ struct FlintStudioState(Movable):
             var waited = self._kimodo_worker.value().wait_slot(self.app.pool, slot)
             if waited:
                 var clip = waited.take()
+                var u_txt = self._kimodo_worker.value().last_slot_used_neural_encoder(slot)
+                var enc_off = self._kimodo_worker.value().last_slot_encoded_off_thread(slot)
                 for i in range(len(self._kimodo_jobs)):
                     if self._kimodo_jobs[i].job_id == jid:
                         var pr = self._kimodo_jobs[i].prompt
@@ -11460,8 +11697,9 @@ struct FlintStudioState(Movable):
                         var jfps = self._kimodo_jobs[i].fps
                         var jsd = self._kimodo_jobs[i].seed
                         var u_onnx = self._kimodo_jobs[i].used_onnx
-                        var u_txt = self._kimodo_jobs[i].used_text_enc
                         var committed = self._commit_kimodo_clip(clip^, pr, eid, jfps, jsd, u_onnx, u_txt)
+                        self._kimodo_jobs[i].used_text_enc = u_txt
+                        self._kimodo_jobs[i].encoded_off_thread = enc_off
                         self._kimodo_jobs[i].completed = True
                         self._kimodo_jobs[i].ok = True
                         self._kimodo_jobs[i].out_frames = committed[0]

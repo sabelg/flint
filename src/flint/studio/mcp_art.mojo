@@ -7,15 +7,54 @@ live shader hot-swap, and procedural primitive/forge mesh generation.
 """
 from std.collections import List
 from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
+from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
+from flint.anim.neural_motion import (
+    NEURAL_CONTEXT_FRAMES,
+    NEURAL_SAMPLE_RATE,
+    NeuralInbetweenComponent,
+)
 from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_MESH
-from flint.assets.glb_native import load_native_glb
+from flint.assets.glb_native import load_native_glb, parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument
-from flint.assets.json_write import json_quote
+from flint.assets.json_write import json_quote, json_text
+from flint.devtools.safe_fs import SAFE_FS_OK, read_agent_file
+from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.ml.neural_motion_bridge import (
+    MotionBricksBridgeResource,
+    MotionBricksWorker,
+    make_default_soma_skeleton,
+)
+from flint.procedural.biome_scatter import (
+    BiomeExclusionZone,
+    BiomeLayerRule,
+    BiomeScatterGraph,
+)
+from flint.procedural.model_assembly import (
+    ModelAssembly,
+    ModelPartCache,
+    evaluate_assembly_cached,
+    evaluate_model_source,
+    is_model_assembly,
+)
+from flint.procedural.model_edit import read_model_declaration
+from flint.procedural.model_recipe import parse_model_recipe
+from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+from flint.render.model_review import (
+    render_model_contact_sheet,
+    render_model_material_preview,
+)
+from flint.studio.agent_memory import AgentMemoryStore
+from flint.studio.mcp_studio2 import _ensure_memory_store
+from flint.studio.model_source import StudioModelSource
+from flint.studio.revision_artifacts import (
+    publish_revision_artifact,
+    revision_digest,
+)
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.assets.server import AssetServer
@@ -3507,3 +3546,737 @@ def dispatch_mcp_art_tool(
         )
 
     return (False, False, "")
+
+
+# ============================================================================
+# Extracted Procedural, Model-Source, Diff-Material & Neural Transition Tools (`#090`)
+# ============================================================================
+
+def _art_evaluate_agent_recipe(
+    mut model_part_cache: ModelPartCache, source: String, resolution: Int
+) raises -> ModelAssembly:
+    if is_model_assembly(source):
+        return evaluate_assembly_cached(source, resolution, 40, model_part_cache)
+    return evaluate_model_source(source, resolution, 40)
+
+
+def _art_model_proof(workspace_root: String, mut built: ModelAssembly, view: String) raises -> String:
+    var encoded = encode_native_glb(built.model)
+    var model = parse_native_glb(encoded)
+    if len(model.meshes) != len(built.model.meshes) or len(model.nodes) != len(built.model.nodes):
+        raise Error("candidate GLB could not be reopened for review")
+    var png = render_model_contact_sheet(model) if view == "sheet" else render_model_material_preview(model)
+    var path = "captures/model/" + revision_digest(png) + ".png"
+    publish_revision_artifact(workspace_root, path, png)
+    return path
+
+
+@no_inline
+def _art_model_declaration_call(
+    workspace_root: String,
+    mut model_part_cache: ModelPartCache,
+    mode: String,
+    doc: JsonDocument,
+    args: Int,
+    mut studio: FlintStudioState,
+    target: Int,
+    source: String,
+    path: String,
+    resolution: Int,
+    revision: String,
+    record_undo: Bool,
+) raises -> Tuple[Bool, String]:
+    if target < 0:
+        raise Error("a named model operation requires target_editor_id")
+    for name in doc.nodes[args].keys:
+        if (
+            name != "mode" and name != "target_editor_id" and name != "kind" and name != "key"
+            and name != "offset" and name != "field" and name != "value" and name != "proof"
+            and name != "expected_revision" and name != "preview_token" and name != "preview_revision"
+            and name != "rebase_subject_revision"
+        ):
+            raise Error("unexpected named model argument: " + name)
+    var kind = doc.text(doc.object_get(args, "kind"), "placement")
+    var key = doc.text(doc.object_get(args, "key"))
+    var offset = 0
+    if doc.object_get(args, "offset") >= 0:
+        var parsed = _parse_strict_json_int(doc, doc.object_get(args, "offset"))
+        if not parsed[0] or parsed[1] < 0 or parsed[1] > 2048:
+            raise Error("offset must be an integer in 0..2048")
+        offset = parsed[1]
+    if mode == "read" and not key and kind == "placement":
+        var id = _parse_strict_json_int(doc, doc.object_get(args, "target_editor_id"))
+        var picked = studio.resolve_entity(studio.slot_for_editor_id(UInt64(id[1])))
+        key = studio.app.world.get_ptr[StudioModelSource](picked).value()[].key.copy()
+    var decl = read_model_declaration(source, kind, key, offset, read_member=mode == "read")
+    var identity = ',"kind":' + json_quote(kind) + ',"key":' + json_quote(key)
+    var end = decl.body_end if kind == "part" else decl.start + decl.line.byte_length()
+    if end < decl.start:
+        raise Error("incomplete model declaration")
+    var subject_revision = String(FlintStudioState._hash_str_u64(String(source[byte=decl.start:end])))
+    var current = ',"revision":' + json_quote(revision) + ',"subject_revision":' + json_quote(subject_revision) + identity
+    if mode == "read":
+        return (False, '{"ok":true' + current + decl.evidence + "}")
+    var field = doc.text(doc.object_get(args, "field"))
+    var value = doc.object_get(args, "value")
+    var expected = doc.text(doc.object_get(args, "expected_revision"))
+    var proposed = doc.text(doc.object_get(args, "preview_revision"))
+    var token = doc.text(doc.object_get(args, "preview_token"))
+    if value < 0 or not expected:
+        raise Error("patch requires field, value and expected_revision")
+    var changed: String
+    var next: String
+    if field == "geometry":
+        next = decl.geometry_edit(source, doc.text(value))
+        changed = doc.text(value)
+    else:
+        changed = decl.edit(field, doc, value)
+        next = String(source[byte=0:decl.start]) + changed + String(source[byte=decl.start + decl.line.byte_length():])
+    var next_rev = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + path + "\n" + next))
+    if mode == "preview_patch" and revision != expected and doc.text(doc.object_get(args, "rebase_subject_revision")) == subject_revision:
+        expected = revision.copy()
+    var signature = String(studio.editor_id_of(target)) + "|" + kind + "|" + key + "|" + field + "|" + json_text(doc, value) + "|" + expected + "|" + next_rev
+    var receipt = String(FlintStudioState._hash_str_u64(signature))
+    var commit = mode == "apply_patch"
+    if commit and (not proposed or not token):
+        raise Error("apply_patch requires preview_revision and preview_token from preview_patch")
+    if revision != expected:
+        if commit and revision == proposed and next == source and receipt == token:
+            return (False, '{"ok":true,"already_applied":true' + current + "}")
+        return (True, '{"ok":false,"error":"stale source revision"' + current + decl.evidence + "}")
+    if commit and (proposed != next_rev or token != receipt):
+        raise Error("preview does not match this patch")
+    if commit and (studio.pie.mode != PIE_STOPPED or studio.agent_bus.time_travel_active):
+        raise Error("exit play or time travel to apply a model patch")
+    var built = evaluate_assembly_cached(next, resolution, 40, model_part_cache)
+    studio.validate_agent_model_update(target, built.model)
+    var evidence = ',"field":' + json_quote(field) + ',"after":' + json_quote(changed) + decl.evidence
+    if doc.object_get(args, "proof") >= 0:
+        if not record_undo:
+            raise Error("request image evidence outside a scene batch")
+        var proof = doc.text(doc.object_get(args, "proof"))
+        if mode != "preview_patch" or (proof != "finish" and proof != "sheet"):
+            raise Error("proof accepts finish or sheet on preview_patch")
+        var before = _art_evaluate_agent_recipe(model_part_cache, source, resolution)
+        var before_path = _art_model_proof(workspace_root, before, proof)
+        var after_path = _art_model_proof(workspace_root, built, proof)
+        evidence += ',"proof":{"before":' + json_quote(before_path) + ',"after":' + json_quote(after_path) + "}"
+    var result = '{"ok":true' + identity + ',"base_revision":' + json_quote(revision) + ',"revision":' + json_quote(next_rev) + ',"preview_token":' + json_quote(receipt) + evidence + ',"reused_parts":' + String(built.cache_hits) + ',"total_parts":' + String(len(built.part_names)) + "}"
+    if commit and source != next:
+        _ = studio.apply_model_source(built.model, next, resolution, path, target, Vec3(), "", record_undo)
+    return (False, result^)
+
+
+@no_inline
+def mcp_tool_model_source(
+    workspace_root: String,
+    mut model_part_cache: ModelPartCache,
+    mode: String,
+    doc: JsonDocument,
+    args: Int,
+    mut studio: FlintStudioState,
+    record_undo: Bool,
+) -> Tuple[Bool, String]:
+    var scoped = mode == "read" or mode == "preview_patch" or mode == "apply_patch"
+    if not scoped and mode != "inspect" and mode != "apply" and mode != "source":
+        return (True, '{"ok":false,"error":"unknown model mode"}')
+    var excluded: List[String] = ["ops", "preset", "spawn", "bounds_min", "bounds_max", "bake_weathering", "base_color"]
+    for key in excluded:
+        if doc.object_get(args, key) >= 0:
+            return (True, '{"ok":false,"error":' + json_quote(String(key) + " conflicts with recipe mode") + "}")
+    var target = -1
+    var old_source = String("")
+    var source_path = String("")
+    var resolution = 32
+    var old_revision = String("")
+    if doc.object_get(args, "target_editor_id") >= 0:
+        var id = _parse_strict_json_int(doc, doc.object_get(args, "target_editor_id"))
+        if id[0] and id[1] > 0:
+            var picked = studio.slot_for_editor_id(UInt64(id[1]))
+            if studio.is_alive_id(picked) and studio.app.world.has[StudioModelSource](studio.resolve_entity(picked)):
+                target = studio.model_root(picked)
+        if target < 0:
+            return (True, '{"ok":false,"error":"target_editor_id is not an editable model"}')
+        ref saved = studio.app.world.get_ptr[StudioModelSource](studio.resolve_entity(target)).value()[]
+        old_source = saved.source.copy()
+        source_path = saved.source_path.copy()
+        resolution = saved.resolution
+        old_revision = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + source_path + "\n" + old_source))
+    if scoped:
+        try:
+            return _art_model_declaration_call(
+                workspace_root, model_part_cache, mode, doc, args, studio, target, old_source, source_path, resolution, old_revision, record_undo
+            )
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+    if mode == "source":
+        if target < 0:
+            return (True, '{"ok":false,"error":"source requires target_editor_id"}')
+        return (
+            False,
+            '{"ok":true,"recipe":' + json_quote(old_source) + ',"recipe_path":' + json_quote(source_path)
+            + ',"revision":' + json_quote(old_revision)
+            + ',"editor_id":' + String(studio.editor_id_of(target)) + ',"resolution":' + String(resolution) + "}",
+        )
+    if mode == "apply":
+        if studio.pie.mode != PIE_STOPPED or studio.agent_bus.time_travel_active:
+            return (True, '{"ok":false,"error":"exit play or time travel to apply a model"}')
+        var expected = doc.object_get(args, "expected_revision")
+        if target >= 0 and (expected < 0 or doc.text(expected) != old_revision):
+            return (True, '{"ok":false,"error":"stale or missing expected_revision","revision":' + json_quote(old_revision) + "}")
+        if target < 0 and expected >= 0:
+            return (True, '{"ok":false,"error":"expected_revision requires target_editor_id"}')
+    var src_n = doc.object_get(args, "recipe")
+    var path_n = doc.object_get(args, "recipe_path")
+    if src_n >= 0 and path_n >= 0:
+        return (True, '{"ok":false,"error":"choose recipe or recipe_path"}')
+    if src_n < 0 and path_n < 0 and (mode == "apply" or target < 0):
+        return (True, '{"ok":false,"error":"provide recipe or recipe_path"}')
+    var source = doc.text(src_n) if src_n >= 0 else old_source.copy()
+    if path_n >= 0:
+        source_path = doc.text(path_n)
+        if source_path.startswith("/") or not source_path.endswith(".flmodel"):
+            return (True, '{"ok":false,"error":"expected a project-relative .flmodel path"}')
+        var project = studio.project_root if studio.project_root else workspace_root
+        var file = read_agent_file(project, source_path, 1024 * 1024)
+        if file[0] != SAFE_FS_OK:
+            return (True, '{"ok":false,"error":' + json_quote(file[2]) + "}")
+        try:
+            source = String(from_utf8=file[1].copy())
+        except:
+            return (True, '{"ok":false,"error":"recipe file must contain UTF-8 text"}')
+    var res_n = doc.object_get(args, "resolution")
+    if res_n >= 0:
+        var value = _parse_strict_json_int(doc, res_n)
+        if not value[0] or value[1] < 8 or value[1] > 96:
+            return (True, '{"ok":false,"error":"resolution must be an integer in 8..96"}')
+        resolution = value[1]
+    var position = _parse_vec3_arg(doc, doc.object_get(args, "position"), Vec3())
+    if not position[0] or (target >= 0 and doc.object_get(args, "position") >= 0):
+        return (True, '{"ok":false,"error":"position is a three-vector for a new model"}')
+    try:
+        var built = _art_evaluate_agent_recipe(model_part_cache, source, resolution)
+        var revision = String(FlintStudioState._hash_str_u64(String(resolution) + "\n" + source_path + "\n" + source))
+        if mode == "inspect":
+            var base = ',"expected_revision":' + json_quote(old_revision) if target >= 0 else String("")
+            return (False, '{"ok":true,"report":' + built.report + ',"revision":' + json_quote(revision) + base + "}")
+        var root = studio.apply_model_source(
+            built.model, source, resolution, source_path, target, position[1],
+            doc.text(doc.object_get(args, "name"), "Model"), record_undo,
+        )
+        return (
+            False,
+            '{"ok":true,"entity_id":' + String(root) + ',"editor_id":' + String(studio.editor_id_of(root))
+            + ',"revision":' + json_quote(revision) + ',"report":' + built.report + "}",
+        )
+    except e:
+        return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+
+@no_inline
+def mcp_tool_procedural_eval_sdf(
+    workspace_root: String,
+    mut model_part_cache: ModelPartCache,
+    doc: JsonDocument,
+    args_node: Int,
+    mut studio: FlintStudioState,
+    record_undo: Bool = True,
+) -> Tuple[Bool, String]:
+    var mode = doc.object_get(args_node, "mode")
+    if mode >= 0:
+        return mcp_tool_model_source(workspace_root, model_part_cache, doc.text(mode), doc, args_node, studio, record_undo)
+    var recipe_n = doc.object_get(args_node, "recipe")
+    var default_preset = String("recipe") if recipe_n >= 0 else String("arch")
+    var preset = String(doc.text(doc.object_get(args_node, "preset") if args_node >= 0 else -1, default_preset).strip()).lower()
+    var name = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "")
+    if name.byte_length() == 0:
+        name = "Sdf_" + preset
+    var res = max(8, min(40, doc.integer(doc.object_get(args_node, "resolution") if args_node >= 0 else -1, 32 if recipe_n >= 0 else 14)))
+    var do_weather = doc.boolean(doc.object_get(args_node, "bake_weathering") if args_node >= 0 else -1, True)
+    var do_spawn = doc.boolean(doc.object_get(args_node, "spawn") if args_node >= 0 else -1, True)
+    var pos_r = _parse_vec3_arg(doc, doc.object_get(args_node, "position") if args_node >= 0 else -1, Vec3(0.0, 0.0, 0.0))
+    var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "base_color") if args_node >= 0 else -1, Vec3(0.72, 0.68, 0.62))
+    var bmin_r = _parse_vec3_arg(doc, doc.object_get(args_node, "bounds_min") if args_node >= 0 else -1, Vec3(-1.2, -1.2, -1.2))
+    var bmax_r = _parse_vec3_arg(doc, doc.object_get(args_node, "bounds_max") if args_node >= 0 else -1, Vec3(1.2, 1.2, 1.2))
+    if not (pos_r[0] and col_r[0] and bmin_r[0] and bmax_r[0]):
+        return (True, '{"ok":false,"error":"invalid vector arguments for procedural.eval_sdf"}')
+
+    var g = SdfGraph()
+    var ops_n = doc.object_get(args_node, "ops") if args_node >= 0 else -1
+    var cur_root = -1
+    var bounds_min = bmin_r[1]
+    var bounds_max = bmax_r[1]
+    if recipe_n >= 0:
+        if ops_n >= 0 or doc.object_get(args_node, "preset") >= 0:
+            return (True, '{"ok":false,"error":"supply one of recipe, ops or preset"}')
+        try:
+            var recipe = parse_model_recipe(doc.text(recipe_n))
+            var config = recipe.config(res)
+            if doc.object_get(args_node, "bounds_min") < 0:
+                bounds_min = config.bounds_min
+            if doc.object_get(args_node, "bounds_max") < 0:
+                bounds_max = config.bounds_max
+            g = recipe.graph.copy()
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+    elif ops_n >= 0 and doc.nodes[ops_n].kind == 4 and doc.array_size(ops_n) > 0:
+        for oi in range(min(32, doc.array_size(ops_n))):
+            var on = doc.at(ops_n, oi)
+            if on < 0 or doc.nodes[on].kind != 5:
+                continue
+            var kind = String(doc.text(doc.object_get(on, "shape"), "sphere").strip()).lower()
+            var op_k = String(doc.text(doc.object_get(on, "op"), "union").strip()).lower()
+            var op_pos = _parse_vec3_arg(doc, doc.object_get(on, "pos"), Vec3(0.0, 0.0, 0.0))[1]
+            var op_sz = _parse_vec3_arg(doc, doc.object_get(on, "size"), Vec3(0.5, 0.5, 0.5))[1]
+            var rad = Float32(doc.number(doc.object_get(on, "radius"), 0.5))
+            var sm = Float32(doc.number(doc.object_get(on, "smoothness"), 0.12))
+            var nid: Int
+            if kind == "box":
+                nid = g.box(op_sz, op_pos)
+            elif kind == "round_box":
+                nid = g.round_box(op_sz, Float32(0.06), op_pos)
+            elif kind == "cylinder":
+                nid = g.cylinder(rad, max(Float32(0.1), op_sz.y), op_pos)
+            elif kind == "torus":
+                nid = g.torus(rad, max(Float32(0.05), rad * Float32(0.3)), op_pos)
+            elif kind == "capsule":
+                nid = g.capsule(op_pos - Vec3(0.0, op_sz.y, 0.0), op_pos + Vec3(0.0, op_sz.y, 0.0), rad)
+            else:
+                nid = g.sphere(rad, op_pos)
+            if cur_root < 0:
+                cur_root = nid
+            elif op_k == "subtract":
+                cur_root = g.subtract(cur_root, nid)
+            elif op_k == "smooth_subtract":
+                cur_root = g.smooth_subtract(cur_root, nid, sm)
+            elif op_k == "intersect":
+                cur_root = g.intersect(cur_root, nid)
+            elif op_k == "smooth_union":
+                cur_root = g.smooth_union(cur_root, nid, sm)
+            else:
+                cur_root = g.union(cur_root, nid)
+        if cur_root >= 0:
+            g.set_root(cur_root)
+    else:
+        if preset == "boulder":
+            var s0 = g.sphere(Float32(0.65), Vec3(0.0, 0.0, 0.0))
+            var s1 = g.sphere(Float32(0.45), Vec3(0.35, -0.1, 0.2))
+            g.set_root(g.smooth_union(s0, s1, Float32(0.22)))
+        elif preset == "lantern":
+            var body = g.round_box(Vec3(0.42, 0.55, 0.42), Float32(0.06), Vec3(0.0, 0.0, 0.0))
+            var core = g.sphere(Float32(0.38), Vec3(0.0, 0.0, 0.0))
+            g.set_root(g.smooth_subtract(body, core, Float32(0.06)))
+        elif preset == "crystal":
+            var c0 = g.cone(Float32(0.42), Float32(1.1), Vec3(0.0, -0.5, 0.0))
+            var c1 = g.sphere(Float32(0.45), Vec3(0.0, -0.35, 0.0))
+            g.set_root(g.smooth_union(c0, c1, Float32(0.10)))
+        else:
+            var base = g.round_box(Vec3(0.68, 0.72, 0.36), Float32(0.08), Vec3(0.0, 0.0, 0.0))
+            var hole = g.cylinder(Float32(0.34), Float32(0.9), Vec3(0.0, -0.15, 0.0))
+            var hole_r = g.rotate(hole, Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.5707963)))
+            g.set_root(g.smooth_subtract(base, hole_r, Float32(0.10)))
+
+    var mesh = contour_sdf(g, SdfDcConfig.default(resolution=res, bounds_min=bounds_min, bounds_max=bounds_max))
+    var v_cnt = mesh.vertex_count()
+    var t_cnt = mesh.triangle_count()
+    if v_cnt == 0 or t_cnt == 0:
+        return (True, '{"ok":false,"error":"contour_sdf produced an empty mesh; check bounds/ops"}')
+
+    var weathered = False
+    if do_weather:
+        var w_an = bake_weathering_masks(mesh, WeatheringConfig.default())
+        weathered = len(w_an.edge_wear) == v_cnt
+
+    var mesh_id = 0
+    var mat_id = 0
+    var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+    if rend_opt:
+        ref ren = rend_opt.value()[unsafe_offset=0]
+        mat_id = ren.register_material(MaterialAsset(base_color=col_r[1], roughness=0.72, metallic=0.04))
+        mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
+
+    var spawned_eid = -1
+    var spawned_ed_id = UInt64(0)
+    if do_spawn:
+        var prev_sup = studio._suppress_undo_record
+        studio._suppress_undo_record = not record_undo
+        spawned_eid = studio.spawn_entity(
+            name=name,
+            position=pos_r[1],
+            collider_half_extents=(bounds_max - bounds_min) * Float32(0.35),
+            base_color=col_r[1],
+            roughness=Float32(0.72),
+            metallic=Float32(0.04),
+            mesh_id=mesh_id,
+            record_undo=record_undo,
+        )
+        studio._suppress_undo_record = prev_sup
+        if spawned_eid >= 0:
+            spawned_ed_id = studio.editor_id_of(spawned_eid)
+        studio.invalidate_capture_cache()
+
+    return (
+        False,
+        '{"ok":true,"name":' + json_quote(name)
+        + ',"preset":' + json_quote(preset)
+        + ',"node_count":' + String(g.node_count())
+        + ',"vertex_count":' + String(v_cnt)
+        + ',"triangle_count":' + String(t_cnt)
+        + ',"weathered":' + ("true" if weathered else "false")
+        + ',"mesh_id":' + String(mesh_id)
+        + ',"entity_id":' + String(spawned_eid)
+        + ',"editor_id":' + String(spawned_ed_id)
+        + ',"undo_depth":' + String(len(studio.undo_stack))
+        + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+    )
+
+
+@no_inline
+def mcp_tool_procedural_biome_scatter(
+    doc: JsonDocument,
+    args_node: Int,
+    mut studio: FlintStudioState,
+    record_undo: Bool = True,
+) -> Tuple[Bool, String]:
+    var seed = max(1, doc.integer(doc.object_get(args_node, "seed") if args_node >= 0 else -1, 42))
+    var patch_sz = Float32(doc.number(doc.object_get(args_node, "patch_size") if args_node >= 0 else -1, 12.0))
+    if not isfinite(patch_sz) or patch_sz < Float32(1.0):
+        patch_sz = Float32(12.0)
+    var do_spawn = doc.boolean(doc.object_get(args_node, "spawn_entities") if args_node >= 0 else -1, True)
+    var spawn_cap = max(1, min(64, doc.integer(doc.object_get(args_node, "spawn_cap") if args_node >= 0 else -1, 24)))
+
+    var surf_eid = _resolve_entity_ref(studio, doc, args_node, "surface_entity_id", "surface_editor_id")
+    var surf_mesh = NativeMesh()
+    var got_mesh = False
+    if surf_eid >= 0 and studio.is_alive_id(surf_eid):
+        var mid = studio.entities[surf_eid].mesh_id
+        var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+        if rend_opt and mid >= 0 and mid < len(rend_opt.value()[unsafe_offset=0].cpu_meshes):
+            surf_mesh = rend_opt.value()[unsafe_offset=0].cpu_meshes[mid].copy()
+            got_mesh = surf_mesh.triangle_count() > 0
+    if not got_mesh:
+        var mb = MeshBuilder()
+        var half = patch_sz * Float32(0.5)
+        mb.add_beveled_box(Vec3(0.0, -0.1, 0.0), Vec3(half, 0.1, half), bevel=Float32(0.0))
+        surf_mesh = mb^.finish()
+
+    var bg = BiomeScatterGraph(seed=seed)
+    var layers_n = doc.object_get(args_node, "layers") if args_node >= 0 else -1
+    if layers_n >= 0 and doc.nodes[layers_n].kind == 4 and doc.array_size(layers_n) > 0:
+        for li in range(min(8, doc.array_size(layers_n))):
+            var ln = doc.at(layers_n, li)
+            if ln < 0 or doc.nodes[ln].kind != 5:
+                continue
+            var lname = doc.text(doc.object_get(ln, "name"), "layer_" + String(li))
+            var sp_id = doc.integer(doc.object_get(ln, "species_id"), li + 1)
+            var spc = Float32(doc.number(doc.object_get(ln, "min_spacing"), 1.5))
+            var smin = Float32(doc.number(doc.object_get(ln, "scale_min"), 0.5))
+            var smax = Float32(doc.number(doc.object_get(ln, "scale_max"), 1.1))
+            var max_i = max(1, min(512, doc.integer(doc.object_get(ln, "max_instances"), 32)))
+            var sl_max = Float32(doc.number(doc.object_get(ln, "max_slope_deg"), 45.0))
+            var rule = BiomeLayerRule.make(lname, sp_id, target_count=max_i, exclusion_radius=max(Float32(0.25), spc))
+            rule.min_slope_deg = Float32(0.0)
+            rule.max_slope_deg = sl_max
+            rule.scale_min = max(Float32(0.1), smin)
+            rule.scale_max = max(Float32(0.1), smax)
+            _ = bg.add_layer(rule^)
+    else:
+        var rule = BiomeLayerRule.make("rocks", 1, target_count=24, exclusion_radius=Float32(1.6))
+        rule.min_slope_deg = Float32(0.0)
+        rule.max_slope_deg = Float32(45.0)
+        rule.scale_min = Float32(0.4)
+        rule.scale_max = Float32(0.9)
+        _ = bg.add_layer(rule^)
+
+    var ex_n = doc.object_get(args_node, "exclusions") if args_node >= 0 else -1
+    if ex_n >= 0 and doc.nodes[ex_n].kind == 4:
+        for ei in range(min(16, doc.array_size(ex_n))):
+            var en = doc.at(ex_n, ei)
+            if en < 0 or doc.nodes[en].kind != 5:
+                continue
+            var ek = String(doc.text(doc.object_get(en, "kind"), "disc_xz").strip()).lower()
+            if ek == "aabb":
+                var mn = _parse_vec3_arg(doc, doc.object_get(en, "min"), Vec3(-1.0, -1.0, -1.0))[1]
+                var mx = _parse_vec3_arg(doc, doc.object_get(en, "max"), Vec3(1.0, 1.0, 1.0))[1]
+                bg.add_exclusion(BiomeExclusionZone.aabb(mn, mx))
+            elif ek == "corridor_xz":
+                var st = _parse_vec3_arg(doc, doc.object_get(en, "start"), Vec3(-2.0, 0.0, 0.0))[1]
+                var ed = _parse_vec3_arg(doc, doc.object_get(en, "end"), Vec3(2.0, 0.0, 0.0))[1]
+                var hw = Float32(doc.number(doc.object_get(en, "half_width"), 1.0))
+                bg.add_exclusion(BiomeExclusionZone.corridor_xz(st, ed, hw))
+            else:
+                var ctr = _parse_vec3_arg(doc, doc.object_get(en, "center"), Vec3(0.0, 0.0, 0.0))[1]
+                var rad = Float32(doc.number(doc.object_get(en, "radius"), 1.5))
+                bg.add_exclusion(BiomeExclusionZone.disc_xz(ctr, rad))
+
+    var res = bg.evaluate(surf_mesh)
+    var spawned_eids = List[Int]()
+    if do_spawn and res.total_count() > 0:
+        var n_spawn = min(spawn_cap, res.total_count())
+        var before_blob = studio._capture_world_blob() if record_undo else List[UInt8]()
+        var prev_ids = studio.selected_entity_ids.copy()
+        var prev_primary = studio.selected_entity_id
+        var prev_anchor = studio.selection_anchor_id
+        var prev_sup = studio._suppress_undo_record
+        studio._suppress_undo_record = True
+        for ii in range(n_spawn):
+            ref inst = res.instances[ii]
+            var eid = studio.spawn_entity(
+                name="Biome_" + String(inst.species_id) + "_" + String(ii + 1),
+                position=inst.pos + Vec3(0.0, inst.scale.y * Float32(0.35), 0.0),
+                rotation=inst.rot,
+                scale=inst.scale,
+                collider_half_extents=Vec3(0.35, 0.35, 0.35),
+                base_color=Vec3(0.45, 0.56, 0.36),
+                roughness=Float32(0.80),
+                metallic=Float32(0.0),
+                mesh_id=1,
+                record_undo=False,
+            )
+            if eid >= 0:
+                spawned_eids.append(eid)
+        studio._suppress_undo_record = prev_sup
+        studio._sync_ecs_and_physics()
+        studio.invalidate_capture_cache()
+        if record_undo and len(spawned_eids) > 0:
+            studio._record_world_tx(
+                TX_BATCH_EDIT,
+                spawned_eids[0],
+                spawned_eids.copy(),
+                before_blob^,
+                prev_ids,
+                prev_primary,
+                prev_anchor,
+                "Biome Scatter (" + String(len(spawned_eids)) + " props)",
+            )
+
+    var eids_json = String("[")
+    for i in range(len(spawned_eids)):
+        if i > 0:
+            eids_json += ","
+        eids_json += String(spawned_eids[i])
+    eids_json += "]"
+
+    return (
+        False,
+        '{"ok":true,"seed":' + String(seed)
+        + ',"layer_count":' + String(bg.layer_count())
+        + ',"total_instances":' + String(res.total_count())
+        + ',"spawned_count":' + String(len(spawned_eids))
+        + ',"entity_ids":' + eids_json
+        + ',"undo_depth":' + String(len(studio.undo_stack))
+        + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+    )
+
+
+@no_inline
+def mcp_tool_studio_fit_material_from_image(
+    workspace_root: String,
+    doc: JsonDocument,
+    args_node: Int,
+    mut studio: FlintStudioState,
+    record_undo: Bool = True,
+) -> Tuple[Bool, String]:
+    var raw_img = doc.text(doc.object_get(args_node, "image_path") if args_node >= 0 else -1, "")
+    var mname = doc.text(doc.object_get(args_node, "name") if args_node >= 0 else -1, "fitted_pbr")
+    var steps = max(4, min(80, doc.integer(doc.object_get(args_node, "steps") if args_node >= 0 else -1, 16)))
+    var starts = max(1, min(16, doc.integer(doc.object_get(args_node, "num_starts") if args_node >= 0 else -1, 8)))
+    var use_gpu = doc.boolean(doc.object_get(args_node, "use_gpu") if args_node >= 0 else -1, True)
+    var reg_tweaks = doc.boolean(doc.object_get(args_node, "register_tweaks") if args_node >= 0 else -1, True)
+    var col_r = _parse_vec3_arg(doc, doc.object_get(args_node, "target_color") if args_node >= 0 else -1, Vec3(0.62, 0.44, 0.32))
+    if not col_r[0]:
+        return (True, '{"ok":false,"error":"invalid target_color"}')
+
+    var fit_w = 64 if use_gpu else 16
+    var fit_h = 64 if use_gpu else 16
+    var target_rgb = List[Float32](capacity=fit_w * fit_h * 3)
+    var source_kind = String("swatch")
+    if raw_img.byte_length() > 0:
+        var img_abs: String
+        try:
+            img_abs = sanitize_output_path(workspace_root, raw_img)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote("sandbox rejected image_path: " + String(e)) + "}")
+        var img_bytes = read_bytes(img_abs)
+        var dec = decode_png(img_bytes, 4096)
+        if not dec.valid or dec.width <= 0 or dec.height <= 0:
+            return (True, '{"ok":false,"error":"failed to decode PNG image_path"}')
+        source_kind = String("png")
+        for py in range(fit_h):
+            var sy = min(dec.height - 1, (py * dec.height) // fit_h)
+            for px in range(fit_w):
+                var sx = min(dec.width - 1, (px * dec.width) // fit_w)
+                var argb = dec.pixels[sy * dec.width + sx]
+                var r = Float32((argb >> 16) & 0xFF) / Float32(255.0)
+                var g = Float32((argb >> 8) & 0xFF) / Float32(255.0)
+                var b = Float32(argb & 0xFF) / Float32(255.0)
+                target_rgb.append(r * r)
+                target_rgb.append(g * g)
+                target_rgb.append(b * b)
+    else:
+        for py in range(fit_h):
+            for px in range(fit_w):
+                var wave = Float32(0.92) + Float32(0.08) * sin(Float32(px + py) * Float32(0.5))
+                target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].x * wave)))
+                target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].y * wave)))
+                target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].z * wave)))
+
+    var cfg = MaterialFitConfig(num_starts=starts, steps=steps, use_gpu=use_gpu)
+    var fit = fit_material_from_rgb(target_rgb, fit_w, fit_h, cfg, mname)
+    var rjson = fit.recipe.to_json()
+    var ma = fit.recipe.to_material_asset()
+    var baked = fit.recipe.bake_to_canvas(64, 64)
+    var baked_mat_id = -1
+    var albedo_slot = -1
+    var normal_slot = -1
+    var orm_slot = -1
+    var rend_fit = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+    if rend_fit:
+        ref rf = rend_fit.value()[unsafe_offset=0]
+        albedo_slot = rf.upload_procedural_texture(baked.albedo.pixels, baked.albedo.width, baked.albedo.height, 0, srgb=True, generate_mips=True)
+        if albedo_slot >= 0:
+            ma.set_albedo_slot(albedo_slot)
+        normal_slot = rf.upload_procedural_texture(baked.normal.pixels, baked.normal.width, baked.normal.height, 1, srgb=False, generate_mips=True)
+        if normal_slot >= 0:
+            ma.set_normal_slot(normal_slot)
+        orm_slot = rf.upload_procedural_texture(baked.orm.pixels, baked.orm.width, baked.orm.height, 2, srgb=False, generate_mips=True)
+        if orm_slot >= 0:
+            ma.set_orm_slot(orm_slot)
+        baked_mat_id = rf.register_material(ma)
+
+    var tweak_ids = List[Int]()
+    if reg_tweaks:
+        tweak_ids = fit.recipe.register_tweaks(studio.pie_tweaks, prefix=mname)
+
+    _ensure_memory_store(workspace_root, studio)
+    var mem_mat = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+    if mem_mat:
+        mem_mat.value()[unsafe_offset=0].save_material_recipe(mname, rjson, raw_img, "diff_material,fitted")
+
+    var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+    var assigned = False
+    if eid >= 0 and studio.is_alive_id(eid):
+        var cur = studio.entities[eid].copy()
+        cur.base_color = ma.base_color
+        cur.roughness = ma.roughness
+        cur.metallic = ma.metallic
+        cur.clearcoat = ma.clearcoat
+        if baked_mat_id >= 0:
+            cur.material_id = baked_mat_id
+        var prev_sup = studio._suppress_undo_record
+        studio._suppress_undo_record = not record_undo
+        assigned = studio.commit_node_edit(eid, cur^, "Fit Material " + mname)
+        studio._suppress_undo_record = prev_sup
+        studio.invalidate_capture_cache()
+
+    return (
+        False,
+        '{"ok":true,"name":' + json_quote(mname)
+        + ',"source":' + json_quote(source_kind)
+        + ',"fit_resolution":' + String(fit_w)
+        + ',"requested_gpu":' + ("true" if use_gpu else "false")
+        + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
+        + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))
+        + ',"used_gpu":' + ("true" if fit.used_gpu else "false")
+        + ',"material_id":' + String(baked_mat_id)
+        + ',"albedo_slot":' + String(albedo_slot)
+        + ',"normal_slot":' + String(normal_slot)
+        + ',"orm_slot":' + String(orm_slot)
+        + ',"textures_baked":true'
+        + ',"recipe_bytes":' + String(rjson.byte_length())
+        + ',"recipe":' + rjson
+        + ',"tweaks_registered":' + String(len(tweak_ids))
+        + ',"entity_id":' + String(eid)
+        + ',"assigned":' + ("true" if assigned else "false")
+        + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+    )
+
+
+@no_inline
+def mcp_tool_studio_preview_neural_transition(
+    doc: JsonDocument,
+    args_node: Int,
+    mut studio: FlintStudioState,
+) -> Tuple[Bool, String]:
+    var dur_r = _parse_finite_f32_arg(doc, doc.object_get(args_node, "duration_sec") if args_node >= 0 else -1, Float32(0.6))
+    var duration_sec = max(Float32(0.1), min(Float32(5.0), dur_r[1] if dur_r[0] else Float32(0.6)))
+    var num_frames = max(4, min(120, doc.integer(doc.object_get(args_node, "num_frames") if args_node >= 0 else -1, 18)))
+    var attach = doc.boolean(doc.object_get(args_node, "attach_component") if args_node >= 0 else -1, True)
+    var head_x = Float32(1.0)
+    var head_z = Float32(0.0)
+    if args_node >= 0:
+        var hn = doc.object_get(args_node, "heading")
+        if hn >= 0 and doc.nodes[hn].kind == 4 and doc.array_size(hn) >= 2:
+            head_x = Float32(doc.number(doc.at(hn, 0), 1.0))
+            head_z = Float32(doc.number(doc.at(hn, 1), 0.0))
+
+    var comp = NeuralInbetweenComponent()
+    var n_joints = 8
+    for f in range(NEURAL_CONTEXT_FRAMES):
+        var pose = List[MbXform](capacity=n_joints)
+        for j in range(n_joints):
+            var px = Float32(f) * Float32(0.04) * head_x if j == 0 else Float32(0.0)
+            var py = Float32(0.92) if j == 0 else Float32(0.15) * Float32(j)
+            var pz = Float32(f) * Float32(0.04) * head_z if j == 0 else Float32(0.0)
+            pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+        comp.push_context_pose(pose)
+
+    var tgt_poses = List[List[MbXform]]()
+    var goal_pose = List[MbXform](capacity=n_joints)
+    for j in range(n_joints):
+        var px = Float32(1.0) * head_x if j == 0 else Float32(0.0)
+        var py = Float32(0.92) if j == 0 else Float32(0.15) * Float32(j)
+        var pz = Float32(1.0) * head_z if j == 0 else Float32(0.0)
+        goal_pose.append(MbXform(MbVec3(px, py, pz), MbQuat.identity()))
+    tgt_poses.append(goal_pose^)
+    var req_id = comp.enqueue_target(tgt_poses^, desired_heading_x=head_x, desired_heading_z=head_z, priority=2)
+
+    if not studio.app.resources.has[MotionBricksBridgeResource]():
+        studio.app.insert_resource(
+            MotionBricksBridgeResource(MotionBricksWorker.procedural(make_default_soma_skeleton()))
+        )
+    var mb_opt = studio.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
+    var pumped = False
+    if mb_opt:
+        pumped = mb_opt.value()[unsafe_offset=0].worker.pump_sync(comp)
+    if not pumped:
+        var fallback_w = MotionBricksWorker.procedural(make_default_soma_skeleton())
+        pumped = fallback_w.pump_sync(comp)
+    var swapped = comp.swap_buffers_if_ready(force=True)
+    var actual_frames = comp.front_clip.num_frames()
+    var from_model = comp.front_clip.from_neural_model
+    var samp = comp.sample_current(Float32(1.0) / NEURAL_SAMPLE_RATE)
+    var stance = comp.foot_stance_mask(samp.contacts)
+    var rem_sec = comp.remaining_seconds()
+
+    var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+    var attached = False
+    if attach and eid >= 0 and studio.is_alive_id(eid):
+        var ent = studio.resolve_entity(eid)
+        if ent.valid() and studio.app.world.is_alive(ent):
+            _ = studio.app.world.register_component[NeuralInbetweenComponent]()
+            _ = studio.app.world.insert[NeuralInbetweenComponent](ent, comp^)
+            attached = True
+
+    var st_json = String("[")
+    for si in range(len(stance)):
+        if si > 0:
+            st_json += ","
+        st_json += "true" if stance[si] else "false"
+    st_json += "]"
+
+    return (
+        False,
+        '{"ok":true,"request_id":' + String(req_id)
+        + ',"clip_frames":' + String(actual_frames)
+        + ',"requested_frames":' + String(num_frames)
+        + ',"duration_sec":' + _fmt_json_f64(Float64(duration_sec))
+        + ',"pumped":' + ("true" if pumped else "false")
+        + ',"swapped":' + ("true" if swapped else "false")
+        + ',"from_neural_model":' + ("true" if from_model else "false")
+        + ',"used_neural":' + ("true" if samp.used_neural else "false")
+        + ',"remaining_sec":' + _fmt_json_f64(Float64(rem_sec))
+        + ',"foot_stance_mask":' + st_json
+        + ',"entity_id":' + String(eid)
+        + ',"component_attached":' + ("true" if attached else "false") + "}",
+    )

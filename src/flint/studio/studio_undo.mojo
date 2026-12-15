@@ -124,6 +124,8 @@ struct EditorTransaction(Copyable, Movable):
     var coop_entity_id: UInt64
     var before_edlt_v2_op: List[UInt8]
     var after_edlt_v2_op: List[UInt8]
+    var before_edlt_v2_ops: List[List[UInt8]]
+    var after_edlt_v2_ops: List[List[UInt8]]
     # File edit transaction (shared by Rig panel & anim.*/gen.* MCP tools)
     var file_path: String
     var file_before: List[UInt8]
@@ -174,6 +176,8 @@ struct EditorTransaction(Copyable, Movable):
         self.coop_entity_id = UInt64(0)
         self.before_edlt_v2_op = List[UInt8]()
         self.after_edlt_v2_op = List[UInt8]()
+        self.before_edlt_v2_ops = List[List[UInt8]]()
+        self.after_edlt_v2_ops = List[List[UInt8]]()
         self.file_path = String()
         self.file_before = List[UInt8]()
         self.file_after = List[UInt8]()
@@ -222,6 +226,12 @@ struct EditorTransaction(Copyable, Movable):
         self.coop_entity_id = copy.coop_entity_id
         self.before_edlt_v2_op = copy.before_edlt_v2_op.copy()
         self.after_edlt_v2_op = copy.after_edlt_v2_op.copy()
+        self.before_edlt_v2_ops = List[List[UInt8]](capacity=len(copy.before_edlt_v2_ops))
+        for i in range(len(copy.before_edlt_v2_ops)):
+            self.before_edlt_v2_ops.append(copy.before_edlt_v2_ops[i].copy())
+        self.after_edlt_v2_ops = List[List[UInt8]](capacity=len(copy.after_edlt_v2_ops))
+        for i in range(len(copy.after_edlt_v2_ops)):
+            self.after_edlt_v2_ops.append(copy.after_edlt_v2_ops[i].copy())
         self.file_path = copy.file_path
         self.file_before = copy.file_before.copy()
         self.file_after = copy.file_after.copy()
@@ -230,6 +240,11 @@ struct EditorTransaction(Copyable, Movable):
         self.timeline_after_json = copy.timeline_after_json
 
     def approx_bytes(self) -> Int:
+        var extra_ops = 0
+        for i in range(len(self.before_edlt_v2_ops)):
+            extra_ops += len(self.before_edlt_v2_ops[i])
+        for i in range(len(self.after_edlt_v2_ops)):
+            extra_ops += len(self.after_edlt_v2_ops[i])
         return (
             len(self.before_world_blob)
             + len(self.after_world_blob)
@@ -237,6 +252,7 @@ struct EditorTransaction(Copyable, Movable):
             + len(self.after_delta_blob)
             + len(self.before_edlt_v2_op)
             + len(self.after_edlt_v2_op)
+            + extra_ops
             + len(self.file_before)
             + len(self.file_after)
             + self.timeline_before_json.byte_length()
@@ -419,6 +435,73 @@ def decode_entity_delta_transform(data: List[UInt8]) -> Tuple[Bool, Vec3, Quat, 
 # Causal `EDLT` v2 Co-Editing & Per-Peer Selective Undo Hooks
 # ============================================================================
 
+def _edlt_op_coalesce_signature(op: CoopOp) -> String:
+    """Identifies the target slot of an `EDLT` v2 op so coalesced edits preserve the initial
+    `before_edlt_v2_op` for the same target while preserving distinct ops as a multi-op batch (`#101`)."""
+    var base = String(Int(op.op_kind)) + ":" + String(op.entity_id)
+    if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+        var bin_chk = is_binary_component_payload(op.payload)
+        if bin_chk[0]:
+            return base + ":bcmp:" + String(bin_chk[1])
+        var dec_c = decode_component_patch_payload(op.payload)
+        if dec_c[0]:
+            return base + ":json:" + dec_c[1]
+    elif op.op_kind == EDLT_OP_TWEAK_SET:
+        var tw = decode_tweak_payload(op.payload)
+        if tw[0]:
+            return base + ":tweak:" + tw[1]
+    return base^
+
+
+def append_or_coalesce_transaction_hlc(
+    mut tx: EditorTransaction,
+    hlc: HybridLogicalClock,
+    coop_entity_id: UInt64,
+    before_op: CoopOp,
+    after_op: CoopOp,
+    preserve_initial_before: Bool = True,
+):
+    """Attaches or coalesces causal `EDLT` v2 HLC metadata and binary before/after ops onto `tx` (`#101`):
+    - First op populates `before_edlt_v2_op` / `after_edlt_v2_op` AND `before_edlt_v2_ops[0]` / `after_edlt_v2_ops[0]`.
+    - Repeated coalesced edits to the SAME `(op_kind, entity_id, component/tweak)` preserve the INITIAL
+      `before_edlt_v2_op` and advance only `after_edlt_v2_op`!
+    - Distinct ops within the same transaction/coalesced edit append to `before_edlt_v2_ops` / `after_edlt_v2_ops`
+      so multi-component or transform+component batches undo/redo atomically without clobbering."""
+    tx.peer_id = hlc.peer_id
+    tx.hlc_ms = hlc.ms
+    tx.hlc_ctr = hlc.ctr
+    if tx.coop_entity_id == UInt64(0) or coop_entity_id != UInt64(0):
+        tx.coop_entity_id = coop_entity_id
+    var b_enc = encode_edlt_v2(before_op)
+    var a_enc = encode_edlt_v2(after_op)
+    if len(tx.before_edlt_v2_ops) == 0 and len(tx.before_edlt_v2_op) > 0:
+        tx.before_edlt_v2_ops.append(tx.before_edlt_v2_op.copy())
+        tx.after_edlt_v2_ops.append(tx.after_edlt_v2_op.copy())
+    if len(tx.before_edlt_v2_ops) == 0:
+        tx.before_edlt_v2_op = b_enc.copy()
+        tx.after_edlt_v2_op = a_enc.copy()
+        tx.before_edlt_v2_ops.append(b_enc^)
+        tx.after_edlt_v2_ops.append(a_enc^)
+        return
+    var sig_new = _edlt_op_coalesce_signature(after_op)
+    for i in range(len(tx.before_edlt_v2_ops)):
+        var dec_ex = decode_edlt_v2(tx.before_edlt_v2_ops[i], 0)
+        if dec_ex[0] and _edlt_op_coalesce_signature(dec_ex[1]) == sig_new:
+            if not preserve_initial_before:
+                tx.before_edlt_v2_ops[i] = b_enc.copy()
+                if i == 0:
+                    tx.before_edlt_v2_op = b_enc.copy()
+            if i < len(tx.after_edlt_v2_ops):
+                tx.after_edlt_v2_ops[i] = a_enc.copy()
+            else:
+                tx.after_edlt_v2_ops.append(a_enc.copy())
+            if i == 0:
+                tx.after_edlt_v2_op = a_enc.copy()
+            return
+    tx.before_edlt_v2_ops.append(b_enc^)
+    tx.after_edlt_v2_ops.append(a_enc^)
+
+
 def stamp_transaction_hlc(
     mut tx: EditorTransaction,
     hlc: HybridLogicalClock,
@@ -426,13 +509,59 @@ def stamp_transaction_hlc(
     before_op: CoopOp,
     after_op: CoopOp,
 ):
-    """Attaches causal `EDLT` v2 HLC metadata and compact binary before/after ops to `tx`."""
-    tx.peer_id = hlc.peer_id
-    tx.hlc_ms = hlc.ms
-    tx.hlc_ctr = hlc.ctr
-    tx.coop_entity_id = coop_entity_id
-    tx.before_edlt_v2_op = encode_edlt_v2(before_op)
-    tx.after_edlt_v2_op = encode_edlt_v2(after_op)
+    """Attaches causal `EDLT` v2 HLC metadata and compact binary before/after ops to `tx`,
+    preserving initial `before_edlt_v2_op` and multi-op batches during coalesced edits (`#101`)."""
+    append_or_coalesce_transaction_hlc(tx, hlc, coop_entity_id, before_op, after_op, preserve_initial_before=True)
+
+
+def make_inverse_edlt_v2_ops(
+    tx: EditorTransaction, mut clock: HybridLogicalClock, physical_ms: UInt64
+) -> List[CoopOp]:
+    """Emits ALL inverse causal `EDLT` v2 ops (reverse order) stamped with fresh HLCs (`#101`)."""
+    var out = List[CoopOp]()
+    if len(tx.before_edlt_v2_ops) > 0:
+        for rev in range(len(tx.before_edlt_v2_ops) - 1, -1, -1):
+            var dec = decode_edlt_v2(tx.before_edlt_v2_ops[rev], 0)
+            if dec[0]:
+                var inv = dec[1].copy()
+                inv.hlc = clock.tick_local(physical_ms)
+                out.append(inv^)
+        return out^
+    if len(tx.before_edlt_v2_op) > 0:
+        var dec = decode_edlt_v2(tx.before_edlt_v2_op, 0)
+        if dec[0]:
+            var inv = dec[1].copy()
+            inv.hlc = clock.tick_local(physical_ms)
+            out.append(inv^)
+    return out^
+
+
+def make_forward_edlt_v2_ops(
+    tx: EditorTransaction, mut clock: HybridLogicalClock, physical_ms: UInt64
+) -> List[CoopOp]:
+    """Emits ALL forward causal `EDLT` v2 ops stamped with fresh HLCs for redo (`#101`)."""
+    var out = List[CoopOp]()
+    if len(tx.after_edlt_v2_ops) > 0:
+        for i in range(len(tx.after_edlt_v2_ops)):
+            var dec = decode_edlt_v2(tx.after_edlt_v2_ops[i], 0)
+            if dec[0]:
+                var op = dec[1].copy()
+                op.hlc = clock.tick_local(physical_ms)
+                out.append(op^)
+        return out^
+    if len(tx.after_edlt_v2_op) > 0:
+        var dec1 = decode_edlt_v2(tx.after_edlt_v2_op, 0)
+        if dec1[0]:
+            var op = dec1[1].copy()
+            op.hlc = clock.tick_local(physical_ms)
+            out.append(op^)
+            return out^
+        var dec = decode_edlt_v2_batch(tx.after_edlt_v2_op)
+        for i in range(len(dec)):
+            var op = dec[i].copy()
+            op.hlc = clock.tick_local(physical_ms)
+            out.append(op^)
+    return out^
 
 
 def pop_selective_peer_undo(
@@ -781,6 +910,7 @@ struct StudioCoopBridge(Movable):
     var component_patch_hlcs: Dict[String, HybridLogicalClock]
     var pending_component_applies: List[Tuple[UInt64, String, String]]
     var pending_binary_component_applies: List[Tuple[UInt64, UInt32, List[UInt8]]]
+    var last_binary_components: Dict[String, List[UInt8]]
     var latest_env_patch: String
     var autosave_journal: IncrementalAutosaveJournal
     var autosave_journal_cursor: Int
@@ -808,6 +938,7 @@ struct StudioCoopBridge(Movable):
         self.component_patch_hlcs = Dict[String, HybridLogicalClock]()
         self.pending_component_applies = List[Tuple[UInt64, String, String]]()
         self.pending_binary_component_applies = List[Tuple[UInt64, UInt32, List[UInt8]]]()
+        self.last_binary_components = Dict[String, List[UInt8]]()
         self.latest_env_patch = String("")
         self.autosave_journal = IncrementalAutosaveJournal()
         self.autosave_journal_cursor = 0
@@ -845,6 +976,60 @@ struct StudioCoopBridge(Movable):
         self.oplog.enforce_ownership = False
         self.oplog.bind_peer_client_id(remote_peer_id, remote_auth_client_id, caps)
 
+    @staticmethod
+    def _bytes_equal(a: List[UInt8], b: List[UInt8]) -> Bool:
+        if len(a) != len(b):
+            return False
+        for i in range(len(a)):
+            if a[i] != b[i]:
+                return False
+        return True
+
+    def stamp_existing_tx_diffed_binary_component[
+        C: SerializableComponent
+    ](
+        mut self,
+        e: Entity,
+        next_comp: C,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Diffs `next_comp` against the last-broadcast `BCMP` bytes for `(coop_id, C.SCHEMA_FOURCC)`.
+        Emits a binary `BCMP` `EDLT_OP_PATCH_COMPONENT` and appends/coalesces it onto `tx` ONLY when
+        the serialized component actually changed (zero traffic for untouched components, `#101`)."""
+        var cid = self.ensure_coop_id(e)
+        var next_bytes = encode_serializable_component_payload[C](next_comp)
+        var cache_key = String(cid) + ":" + String(C.SCHEMA_FOURCC)
+        var prev_opt = self.last_binary_components.get(cache_key)
+        var prev_bytes = prev_opt.value().copy() if prev_opt else next_bytes.copy()
+        if prev_opt and Self._bytes_equal(prev_bytes, next_bytes):
+            return False
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var before_hlc = HybridLogicalClock(ts.ms, ts.ctr, self.oplog.peer_id)
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            prev_bytes^,
+        )
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            next_bytes.copy(),
+        )
+        self.last_binary_components[cache_key] = next_bytes^
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        append_or_coalesce_transaction_hlc(tx, ts, cid, before_op, after_op, preserve_initial_before=True)
+        return True
+
     def record_binary_component_patch[
         C: SerializableComponent
     ](
@@ -859,6 +1044,8 @@ struct StudioCoopBridge(Movable):
         """Records a generic `SerializableComponent` binary `BlobWriter`/`BlobReader` `EDLT_OP_PATCH_COMPONENT`
         into `CoopOpLog`, `outbound_ops`, and stamps/coalesces `undo_stack`."""
         var cid = self.ensure_coop_id(e)
+        var prev_bytes = encode_serializable_component_payload[C](prev_comp)
+        var next_bytes = encode_serializable_component_payload[C](next_comp)
         var ts = self.oplog.clock.tick_local(physical_ms)
         var before_hlc = HybridLogicalClock(ts.ms, ts.ctr, self.oplog.peer_id)
         var before_op = CoopOp(
@@ -868,7 +1055,7 @@ struct StudioCoopBridge(Movable):
             cid,
             0,
             0,
-            encode_serializable_component_payload[C](prev_comp),
+            prev_bytes^,
         )
         var after_op = CoopOp(
             ts,
@@ -877,8 +1064,10 @@ struct StudioCoopBridge(Movable):
             cid,
             0,
             0,
-            encode_serializable_component_payload[C](next_comp),
+            next_bytes.copy(),
         )
+        var cache_key = String(cid) + ":" + String(C.SCHEMA_FOURCC)
+        self.last_binary_components[cache_key] = next_bytes^
         _ = self.oplog.apply_op(after_op, physical_ms)
         self.outbound_ops.append(after_op.copy())
         var tx = EditorTransaction(TX_PATCH_ENTITY, Int(cid), label)
@@ -1405,39 +1594,24 @@ struct StudioCoopBridge(Movable):
         return True
 
     def emit_tx_undo_op(mut self, tx: EditorTransaction, physical_ms: UInt64) -> Bool:
-        """Emits the inverse `EDLT` v2 op for a unified `undo()` transaction so remote peers stay converged."""
-        var ts = self.oplog.clock.tick_local(physical_ms)
-        var inv = make_inverse_edlt_v2_op(tx, ts)
-        if not inv[0]:
+        """Emits ALL inverse `EDLT` v2 ops for a unified `undo()` transaction so remote peers stay converged (`#101`)."""
+        var invs = make_inverse_edlt_v2_ops(tx, self.oplog.clock, physical_ms)
+        if len(invs) == 0:
             return False
-        _ = self.oplog.apply_op(inv[1], physical_ms)
-        self.outbound_ops.append(inv[1].copy())
+        for i in range(len(invs)):
+            _ = self.oplog.apply_op(invs[i], physical_ms)
+            self.outbound_ops.append(invs[i].copy())
         return True
 
     def emit_tx_redo_op(mut self, tx: EditorTransaction, physical_ms: UInt64) -> Bool:
-        """Re-emits the forward `EDLT` v2 op with a fresh HLC for a unified `redo()` transaction."""
-        if len(tx.after_edlt_v2_op) == 0:
+        """Re-emits ALL forward `EDLT` v2 ops with fresh HLCs for a unified `redo()` transaction (`#101`)."""
+        var fwds = make_forward_edlt_v2_ops(tx, self.oplog.clock, physical_ms)
+        if len(fwds) == 0:
             return False
-        # `stamp_transaction_hlc` encodes a single `EDLT` v2 op via `encode_edlt_v2`.
-        var dec1 = decode_edlt_v2(tx.after_edlt_v2_op, 0)
-        if dec1[0]:
-            var op = dec1[1].copy()
-            op.hlc = self.oplog.clock.tick_local(physical_ms)
-            _ = self.oplog.apply_op(op, physical_ms)
-            self.outbound_ops.append(op^)
-            return True
-        # Fallback if a multi-op `EDLT` v2 batch was stored.
-        var dec = decode_edlt_v2_batch(tx.after_edlt_v2_op)
-        if len(dec) == 0:
-            return False
-        var any_ok = False
-        for i in range(len(dec)):
-            var op = dec[i].copy()
-            op.hlc = self.oplog.clock.tick_local(physical_ms)
-            _ = self.oplog.apply_op(op, physical_ms)
-            self.outbound_ops.append(op^)
-            any_ok = True
-        return any_ok
+        for i in range(len(fwds)):
+            _ = self.oplog.apply_op(fwds[i], physical_ms)
+            self.outbound_ops.append(fwds[i].copy())
+        return True
 
     def record_component_patch(
         mut self,
@@ -1553,70 +1727,72 @@ struct StudioCoopBridge(Movable):
         mut redo_stack: List[EditorTransaction],
         physical_ms: UInt64,
     ) -> Tuple[Bool, CoopOp]:
-        """Unified selective undo: pops this peer's newest transaction, applies & broadcasts its
-        inverse `EDLT` v2 op, and pushes the transaction onto `redo_stack` so `redo()` works seamlessly."""
+        """Unified selective undo: pops this peer's newest transaction, applies & broadcasts ALL its
+        inverse `EDLT` v2 ops (including multi-op batches), and pushes the transaction onto `redo_stack` (`#101`)."""
         var popped = pop_selective_peer_undo(undo_stack, self.oplog.peer_id)
         if not popped[0]:
             return (False, CoopOp())
-        var ts = self.oplog.clock.tick_local(physical_ms)
-        var inv = make_inverse_edlt_v2_op(popped[1], ts)
-        if not inv[0]:
+        var invs = make_inverse_edlt_v2_ops(popped[1], self.oplog.clock, physical_ms)
+        if len(invs) == 0:
             undo_stack.append(popped[1].copy())
             return (False, CoopOp())
-        _ = self.oplog.apply_op(inv[1], physical_ms)
-        ref inv_op = inv[1]
-        if inv_op.op_kind == EDLT_OP_ENV_PATCH:
-            var eb = self.oplog.env_patch_blob.copy()
-            self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
-        elif inv_op.op_kind == EDLT_OP_TWEAK_SET:
-            var tw = decode_tweak_payload(inv_op.payload)
-            if tw[0]:
-                self.synced_tweaks[tw[1]] = tw[2]
-        elif inv_op.op_kind == EDLT_OP_PATCH_META:
-            var st_m = self.oplog.get_entity(inv_op.entity_id)
-            if st_m[0]:
-                self.entity_meta_names[inv_op.entity_id] = st_m[1].meta_name
+        for ii in range(len(invs)):
+            ref inv_op = invs[ii]
+            _ = self.oplog.apply_op(inv_op, physical_ms)
+            if inv_op.op_kind == EDLT_OP_ENV_PATCH:
+                var eb = self.oplog.env_patch_blob.copy()
+                self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
+            elif inv_op.op_kind == EDLT_OP_TWEAK_SET:
+                var tw = decode_tweak_payload(inv_op.payload)
+                if tw[0]:
+                    self.synced_tweaks[tw[1]] = tw[2]
+            elif inv_op.op_kind == EDLT_OP_PATCH_META:
+                var st_m = self.oplog.get_entity(inv_op.entity_id)
+                if st_m[0]:
+                    self.entity_meta_names[inv_op.entity_id] = st_m[1].meta_name
+                else:
+                    var pb = inv_op.payload.copy()
+                    self.entity_meta_names[inv_op.entity_id] = String(unsafe_from_utf8=pb) if len(pb) > 0 else String("")
+            elif inv_op.op_kind == EDLT_OP_PATCH_COMPONENT:
+                var bin_chk = is_binary_component_payload(inv_op.payload)
+                if bin_chk[0]:
+                    var ckey = String(inv_op.entity_id) + ":" + String(bin_chk[1])
+                    self.last_binary_components[ckey] = inv_op.payload.copy()
+                    self.pending_binary_component_applies.append((inv_op.entity_id, bin_chk[1], inv_op.payload.copy()))
+                else:
+                    var dec_c = decode_component_patch_payload(inv_op.payload)
+                    if dec_c[0]:
+                        var pkey = String(inv_op.entity_id) + ":" + dec_c[1]
+                        self.component_patches[pkey] = dec_c[2]
+                        self.component_patch_hlcs[pkey] = inv_op.hlc
+                        self.pending_component_applies.append((inv_op.entity_id, dec_c[1], dec_c[2]))
+            elif inv_op.op_kind == EDLT_OP_REPARENT:
+                var target_bits = self.coop_to_entity.get(inv_op.entity_id)
+                if target_bits:
+                    var e = Entity.from_bits(target_bits.value())
+                    if e.valid() and world.is_alive(e):
+                        if inv_op.parent_id == 0:
+                            _ = clear_parent(world, e)
+                        else:
+                            var pbits = self.coop_to_entity.get(inv_op.parent_id)
+                            if pbits:
+                                var pe = Entity.from_bits(pbits.value())
+                                if pe.valid() and world.is_alive(pe):
+                                    _ = set_parent(world, e, pe)
+            elif inv_op.op_kind == EDLT_OP_SPAWN:
+                var existing = self.coop_to_entity.get(inv_op.entity_id)
+                var e = Entity.from_bits(existing.value()) if existing else Entity()
+                if (not e.valid()) or (not world.is_alive(e)):
+                    e = world.spawn()
+                    self.bind_entity(e, inv_op.entity_id)
+                _ = apply_coop_edlt_v2_to_world(world, e, inv_op)
             else:
-                var pb = inv_op.payload.copy()
-                self.entity_meta_names[inv_op.entity_id] = String(unsafe_from_utf8=pb) if len(pb) > 0 else String("")
-        elif inv_op.op_kind == EDLT_OP_PATCH_COMPONENT:
-            var bin_chk = is_binary_component_payload(inv_op.payload)
-            if bin_chk[0]:
-                self.pending_binary_component_applies.append((inv_op.entity_id, bin_chk[1], inv_op.payload.copy()))
-            else:
-                var dec_c = decode_component_patch_payload(inv_op.payload)
-                if dec_c[0]:
-                    var pkey = String(inv_op.entity_id) + ":" + dec_c[1]
-                    self.component_patches[pkey] = dec_c[2]
-                    self.component_patch_hlcs[pkey] = inv_op.hlc
-                    self.pending_component_applies.append((inv_op.entity_id, dec_c[1], dec_c[2]))
-        elif inv_op.op_kind == EDLT_OP_REPARENT:
-            var target_bits = self.coop_to_entity.get(inv_op.entity_id)
-            if target_bits:
-                var e = Entity.from_bits(target_bits.value())
-                if e.valid() and world.is_alive(e):
-                    if inv_op.parent_id == 0:
-                        _ = clear_parent(world, e)
-                    else:
-                        var pbits = self.coop_to_entity.get(inv_op.parent_id)
-                        if pbits:
-                            var pe = Entity.from_bits(pbits.value())
-                            if pe.valid() and world.is_alive(pe):
-                                _ = set_parent(world, e, pe)
-        elif inv_op.op_kind == EDLT_OP_SPAWN:
-            var existing = self.coop_to_entity.get(inv_op.entity_id)
-            var e = Entity.from_bits(existing.value()) if existing else Entity()
-            if (not e.valid()) or (not world.is_alive(e)):
-                e = world.spawn()
-                self.bind_entity(e, inv_op.entity_id)
-            _ = apply_coop_edlt_v2_to_world(world, e, inv_op)
-        else:
-            var target_bits = self.coop_to_entity.get(inv_op.entity_id)
-            if target_bits:
-                _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv_op)
-        self.outbound_ops.append(inv_op.copy())
+                var target_bits = self.coop_to_entity.get(inv_op.entity_id)
+                if target_bits:
+                    _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv_op)
+            self.outbound_ops.append(inv_op.copy())
         redo_stack.append(popped[1].copy())
-        return (True, inv_op.copy())
+        return (True, invs[0].copy())
 
     def drain_outbound_batches(mut self, mtu_bytes: Int = EDLT_V2_MTU_BYTES) -> List[List[UInt8]]:
         """Encodes pending local ops into MTU-bounded `EDLT` v2 binary batches (Noise-PFS AEAD sealed when enabled)."""

@@ -1,9 +1,10 @@
-"""Flint Studio Live Multi-User Co-op UDP Transport & Unified Undo/Env/Tweak Controller
+"""Flint Studio Live Multi-User Co-op Noise-PFS `NetHub` Transport & Unified Undo/Env/Tweak Controller
 (`flint.studio.coop_controller`).
 
 Extracted out of `studio_app.mojo` to provide:
-  - `StudioCoopTransport`: non-blocking Pure-Mojo `UdpSocket` send/recv pump + 20 Hz
-    `CoopPeerPresence` heartbeat framing (`FLCP` magic) and `EDLT` v2 MTU batch delivery.
+  - `StudioCoopTransport`: fail-closed Noise-PFS `NetHub[UdpSocket]` transport + 20 Hz
+    `CoopPeerPresence` heartbeat framing (`FLCP` magic), Ed25519 identity/pinning (`--coop-ed-seed` /
+    `--coop-ed-pin`), and authenticated `EDLT` v2 MTU batch delivery (`#094`).
   - `encode_studio_art_env_patch` / `apply_studio_art_env_patch`: JSON serialization for
     `EDLT_OP_ENV_PATCH` replicating `StudioArtEnvState` exposure/mood/fog/bloom/IBL across peers.
   - `apply_coop_env_and_tweaks`: propagates `StudioCoopBridge.latest_env_patch` and
@@ -21,8 +22,17 @@ from flint.net.coop_oplog import (
     OP_CAP_ALL,
     decode_edlt_v2_batch,
 )
-from flint.net.crypto import AeadKey
+from flint.net.crypto import AeadKey, zeroize_bytes
 from flint.net.hub import NetHub
+from flint.net.kex import (
+    ED25519_PUBLIC_BYTES,
+    ED25519_SEED_BYTES,
+    NOISE_PATTERN_XX,
+    X25519_KEY_BYTES,
+    ed25519_public_key,
+    fill_secure_random,
+    is_all_zero,
+)
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport, UdpSocket
 from flint.studio.studio_scene_io import StudioArtEnvState
 from flint.studio.studio_undo import (
@@ -167,10 +177,50 @@ def apply_coop_env_and_tweaks(
     return (env_changed, tweaks_applied)
 
 
+def _hex_nibble(ch: UInt8) -> Int:
+    if ch >= 48 and ch <= 57:
+        return Int(ch - 48)
+    if ch >= 97 and ch <= 102:
+        return Int(ch - 87)
+    if ch >= 65 and ch <= 70:
+        return Int(ch - 55)
+    return -1
+
+
+def parse_coop_hex_bytes(hex_s: String, expected_bytes: Int = 32) -> List[UInt8]:
+    """Parses a fixed-length hex string (e.g. 64 hex chars for Ed25519 seed/pubkey) into bytes."""
+    var s = String(hex_s.strip())
+    if s.startswith("0x") or s.startswith("0X"):
+        var trimmed = String(s[byte=2:])
+        s = trimmed^
+    var sb = s.as_bytes()
+    if len(sb) != expected_bytes * 2:
+        return List[UInt8]()
+    var out = List[UInt8](capacity=expected_bytes)
+    for i in range(expected_bytes):
+        var hi = _hex_nibble(sb[i * 2])
+        var lo = _hex_nibble(sb[i * 2 + 1])
+        if hi < 0 or lo < 0:
+            return List[UInt8]()
+        out.append(UInt8((hi << 4) | lo))
+    return out^
+
+
+def encode_coop_hex_bytes(data: List[UInt8]) -> String:
+    comptime HEX = "0123456789abcdef"
+    var hb = HEX.as_bytes()
+    var out = List[UInt8](capacity=len(data) * 2)
+    for i in range(len(data)):
+        var b = Int(data[i])
+        out.append(hb[(b >> 4) & 0xF])
+        out.append(hb[b & 0xF])
+    return String(unsafe_from_utf8=out)
+
+
 struct StudioCoopTransport(Movable):
-    """Non-blocking `UdpSocket` transport pumping `StudioCoopBridge` `EDLT` v2 op batches
-    and 20 Hz `CoopPeerPresence` heartbeats directly inside Studio's frame loop."""
-    var socket: UdpSocket
+    """Fail-closed Noise-PFS `NetHub[UdpSocket]` transport pumping `StudioCoopBridge` `EDLT` v2 op
+    batches and 20 Hz `CoopPeerPresence` heartbeats directly inside Studio's frame loop (`#094`)."""
+    var hub: NetHub[UdpSocket]
     var bound: Bool
     var local_port: Int
     var peers: List[NetEndpoint]
@@ -184,9 +234,14 @@ struct StudioCoopTransport(Movable):
     var enforce_ownership_on_noise_pfs: Bool
     var authenticated_ops_applied: Int
     var unauthenticated_packets_dropped: Int
+    var static_priv: List[UInt8]
+    var ed_seed: List[UInt8]
+    var ed_pub: List[UInt8]
+    var expected_peer_ed_pub: List[UInt8]
+    var _pump_ticks: Int
 
     def __init__(out self):
-        self.socket = UdpSocket()
+        self.hub = NetHub[UdpSocket](UdpSocket(), accept=True)
         self.bound = False
         self.local_port = 0
         self.peers = List[NetEndpoint]()
@@ -196,10 +251,70 @@ struct StudioCoopTransport(Movable):
         self.presence_sent = 0
         self.presence_received = 0
         self.last_applied_env_patch = String("")
-        self.noise_pfs_required = False
+        self.noise_pfs_required = True
         self.enforce_ownership_on_noise_pfs = True
         self.authenticated_ops_applied = 0
         self.unauthenticated_packets_dropped = 0
+        self.static_priv = List[UInt8]()
+        self.ed_seed = List[UInt8]()
+        self.ed_pub = List[UInt8]()
+        self.expected_peer_ed_pub = List[UInt8]()
+        self._pump_ticks = 0
+
+    def _ensure_static_key(mut self) -> Bool:
+        if len(self.static_priv) == X25519_KEY_BYTES and not is_all_zero(self.static_priv):
+            return True
+        var raw = List[UInt8]()
+        if not fill_secure_random(raw, X25519_KEY_BYTES) or len(raw) != X25519_KEY_BYTES:
+            return False
+        raw[0] &= UInt8(248)
+        raw[31] = (raw[31] & UInt8(127)) | UInt8(64)
+        self.static_priv = raw^
+        return True
+
+    def set_ed25519_seed(mut self, seed: List[UInt8]) -> Bool:
+        """Configures this peer's 32-byte Ed25519 Noise identity seed (`--coop-ed-seed`, `#094`)."""
+        if len(seed) != ED25519_SEED_BYTES or is_all_zero(seed):
+            return False
+        self.ed_seed = seed.copy()
+        self.ed_pub = ed25519_public_key(seed)
+        if self.bound:
+            _ = self._configure_hub_noise()
+        return True
+
+    def set_ed25519_seed_hex(mut self, hex_s: String) -> Bool:
+        var parsed = parse_coop_hex_bytes(hex_s, ED25519_SEED_BYTES)
+        if len(parsed) != ED25519_SEED_BYTES:
+            return False
+        return self.set_ed25519_seed(parsed)
+
+    def set_expected_peer_ed_pub(mut self, pub_bytes: List[UInt8]) -> Bool:
+        """Pins the remote peer's 32-byte Ed25519 public key (`--coop-ed-pin`, fail-closed `#094`)."""
+        if len(pub_bytes) != ED25519_PUBLIC_BYTES or is_all_zero(pub_bytes):
+            return False
+        self.expected_peer_ed_pub = pub_bytes.copy()
+        if self.bound:
+            _ = self._configure_hub_noise()
+        return True
+
+    def set_expected_peer_ed_pub_hex(mut self, hex_s: String) -> Bool:
+        var parsed = parse_coop_hex_bytes(hex_s, ED25519_PUBLIC_BYTES)
+        if len(parsed) != ED25519_PUBLIC_BYTES:
+            return False
+        return self.set_expected_peer_ed_pub(parsed)
+
+    def _configure_hub_noise(mut self) -> Bool:
+        if not self._ensure_static_key():
+            return False
+        var pin_active = len(self.expected_peer_ed_pub) == ED25519_PUBLIC_BYTES
+        return self.hub.enable_noise_pfs_handshake(
+            self.static_priv,
+            ed25519_seed=self.ed_seed,
+            pattern=NOISE_PATTERN_XX,
+            require_cookie=True,
+            require_client_ed25519=pin_active,
+            expected_client_ed_pub=self.expected_peer_ed_pub,
+        )
 
     def install_noise_pfs_session(
         mut self,
@@ -222,31 +337,94 @@ struct StudioCoopTransport(Movable):
         self.enforce_ownership_on_noise_pfs = enforce_ownership
 
     def bind_local(mut self, port: Int = 0, loopback_only: Bool = True) -> Bool:
-        """Binds the non-blocking UDP co-op socket on `port` (`0` = OS-assigned ephemeral port)."""
+        """Binds the non-blocking `NetHub[UdpSocket]` co-op transport on `port` with fail-closed Noise-PFS."""
         self.close()
+        self.hub = NetHub[UdpSocket](UdpSocket(), accept=True)
         var ep = NetEndpoint.ipv4_loopback(port) if loopback_only else NetEndpoint.any_dual_stack(port)
-        if not self.socket.bind(ep):
+        if not self.hub.transport.bind(ep):
+            self.bound = False
+            self.local_port = 0
+            return False
+        if not self._configure_hub_noise():
+            self.hub.transport.close()
             self.bound = False
             self.local_port = 0
             return False
         self.bound = True
-        self.local_port = self.socket.local_port()
+        self.local_port = self.hub.transport.local_port()
+        self._pump_ticks = 0
         return True
+
+    def _has_open_or_pending_handshake(self, ep: NetEndpoint) -> Bool:
+        if ep in self.hub.endpoint_to_cid:
+            return True
+        if len(self.hub.noise_client_hs) > 0 and self.hub.noise_client_dst == ep:
+            return True
+        for i in range(len(self.hub.noise_server_hs_eps)):
+            if self.hub.noise_server_hs_eps[i] == ep:
+                return True
+        return False
+
+    def _initiate_peer_handshake(mut self, ep: NetEndpoint):
+        if not self.bound or self._has_open_or_pending_handshake(ep):
+            return
+        if not self._ensure_static_key():
+            return
+        var pin_active = len(self.expected_peer_ed_pub) == ED25519_PUBLIC_BYTES
+        _ = self.hub.begin_noise_pfs_connect(
+            ep,
+            self.static_priv,
+            client_id=UInt64(0),
+            expected_server_ed_pub=self.expected_peer_ed_pub,
+            pattern=NOISE_PATTERN_XX,
+            client_ed25519_seed=self.ed_seed,
+            require_server_ed25519=pin_active,
+        )
 
     def add_peer(mut self, ep: NetEndpoint):
         for i in range(len(self.peers)):
             if self.peers[i] == ep:
                 return
         self.peers.append(ep)
+        if self.bound and self.local_port <= Int(ep.port):
+            self._initiate_peer_handshake(ep)
 
     def add_peer_ipv4(mut self, a: Int, b: Int, c: Int, d: Int, port: Int):
         self.add_peer(NetEndpoint.ipv4(a, b, c, d, port))
 
+    def authenticated_peer_count(self) -> Int:
+        var n = 0
+        for cid in range(len(self.hub.chans)):
+            if self.hub.is_open(cid) and self.hub.peer_client_id(cid) != UInt64(0):
+                n += 1
+        return n
+
+    def has_authenticated_session(self) -> Bool:
+        return self.authenticated_peer_count() > 0
+
     def close(mut self):
         if self.bound:
-            self.socket.close()
+            self.hub.zeroize_secrets()
+            self.hub.transport.close()
             self.bound = False
             self.local_port = 0
+        self._pump_ticks = 0
+
+    @staticmethod
+    def _ensure_authenticated_peer_binding(
+        mut bridge: StudioCoopBridge, peer_id: UInt16, auth_cid: UInt64
+    ):
+        """Binds `peer_id` -> `auth_cid` on first message from a verified Noise-PFS session
+        (never overwriting an existing binding to prevent peer_id spoofing across sessions)."""
+        if auth_cid == UInt64(0) or peer_id == UInt16(0):
+            return
+        if Int(peer_id) in bridge.oplog.peer_client_bindings:
+            return
+        # Ensure `auth_cid` isn't already bound to a different peer_id
+        for item in bridge.oplog.peer_client_bindings.items():
+            if item.value == auth_cid and item.key != Int(peer_id):
+                return
+        bridge.oplog.bind_peer_client_id(peer_id, auth_cid, OP_CAP_ALL)
 
     def pump_frame(
         mut self,
@@ -257,65 +435,104 @@ struct StudioCoopTransport(Movable):
         local_presence: CoopPeerPresence,
         mtu_bytes: Int = EDLT_V2_MTU_BYTES,
     ) -> Tuple[Int, Int, Int]:
-        """Per-frame non-blocking co-op UDP pump:
-        1) Drains `bridge.drain_outbound_batches(mtu_bytes)` and transmits to all peers.
-        2) Sends 20 Hz `FLCP` `CoopPeerPresence` heartbeat to all peers.
-        3) Receives inbound datagrams, routing `FLCP` -> `upsert_remote_presence` and
-           `EDLT` v2 -> `ingest_remote_batch`.
+        """Per-frame non-blocking Noise-PFS `NetHub[UdpSocket]` co-op pump (`#094`):
+        1) Advances live in-band `Noise_XX` PFS handshakes (cookie + X25519 + optional Ed25519 pin).
+        2) Transmits `EDLT` v2 batches & 20 Hz `FLCP` presence heartbeats ONLY over authenticated
+           Noise-PFS `NetHub` channels (`hub.peer_client_id(cid) != 0`, fail-closed).
+        3) Ingests inbound messages strictly via `CoopOpLog.apply_remote_authenticated`.
         Returns `(batches_sent, remote_ops_applied, presence_updates_received)`."""
         if not self.bound:
             return (0, 0, 0)
+        self._pump_ticks += 1
+        var now_f = Float64(now_ms)
+        self.hub.poll(now_f)
+        for pi in range(len(self.peers)):
+            var ep_p = self.peers[pi]
+            if self.local_port <= Int(ep_p.port) or self._pump_ticks >= 6:
+                self._initiate_peer_handshake(ep_p)
+        self.hub.poll(now_f)
+
+        bridge.oplog.enforce_capabilities = True
+        if self.enforce_ownership_on_noise_pfs:
+            bridge.oplog.enforce_ownership = True
+
+        var open_auth = self.authenticated_peer_count()
         var sent_batches = 0
-        if len(self.peers) > 0:
+        if open_auth > 0:
             var batches = bridge.drain_outbound_batches(mtu_bytes)
             for bi in range(len(batches)):
-                for pi in range(len(self.peers)):
-                    if self.socket.send_to(self.peers[pi], batches[bi]):
+                var sent_any = False
+                for cid in range(len(self.hub.chans)):
+                    if not self.hub.is_open(cid):
+                        continue
+                    if self.hub.peer_client_id(cid) == UInt64(0):
+                        continue
+                    if self.hub.send_reliable(cid, batches[bi]):
                         self.packets_sent += 1
-                sent_batches += 1
+                        sent_any = True
+                if sent_any:
+                    sent_batches += 1
 
             var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
             self.presence_accum_sec += safe_dt
             if self.presence_accum_sec >= COOP_PRESENCE_INTERVAL_SEC:
                 self.presence_accum_sec = Float32(0.0)
                 var pres_pkt = encode_coop_presence_packet(local_presence)
-                for pi in range(len(self.peers)):
-                    if self.socket.send_to(self.peers[pi], pres_pkt):
+                for cid in range(len(self.hub.chans)):
+                    if not self.hub.is_open(cid):
+                        continue
+                    if self.hub.peer_client_id(cid) == UInt64(0):
+                        continue
+                    if self.hub.send_reliable(cid, pres_pkt):
                         self.packets_sent += 1
                         self.presence_sent += 1
+            if sent_batches > 0 or self.presence_sent > 0:
+                self.hub.poll(now_f)
 
-        var views = List[DatagramView]()
-        var n_rx = self.socket.recv_batch(views)
         var remote_ops = 0
         var pres_rx = 0
-        for vi in range(n_rx):
-            ref v = views[vi]
-            if v.length <= 0 or v.data_ptr == 0:
+        for cid in range(len(self.hub.chans)):
+            if not self.hub.is_open(cid):
                 continue
-            self.packets_received += 1
-            var pkt = List[UInt8](capacity=v.length)
-            for bi in range(v.length):
-                pkt.append(v.byte_at(bi))
-            var dec_pres = decode_coop_presence_packet(pkt)
-            if dec_pres[0]:
-                bridge.upsert_remote_presence(dec_pres[1])
-                self.presence_received += 1
-                pres_rx += 1
-            else:
-                if self.noise_pfs_required and not bridge.noise_pfs_enabled:
+            var auth_cid = self.hub.peer_client_id(cid)
+            while True:
+                var msg = self.hub.pop_reliable(cid)
+                if not msg[0]:
+                    break
+                self.packets_received += 1
+                if auth_cid == UInt64(0):
                     self.unauthenticated_packets_dropped += 1
+                    bridge.noise_auth_rejected += 1
                     continue
-                if bridge.noise_pfs_enabled:
-                    bridge.oplog.enforce_capabilities = True
-                    if self.enforce_ownership_on_noise_pfs:
-                        bridge.oplog.enforce_ownership = True
-                var n_app = bridge.ingest_remote_batch(world, pkt, now_ms)
-                remote_ops += n_app
-                if bridge.noise_pfs_enabled:
+                ref pkt = msg[1]
+                var dec_pres = decode_coop_presence_packet(pkt)
+                if dec_pres[0]:
+                    bridge.upsert_remote_presence(dec_pres[1])
+                    self.presence_received += 1
+                    pres_rx += 1
+                    continue
+                if bridge.noise_pfs_enabled and len(pkt) >= 4 and pkt[0] == UInt8(0x46) and pkt[1] == UInt8(0x4E):
+                    var n_app = bridge.ingest_remote_batch(world, pkt, now_ms)
+                    remote_ops += n_app
                     self.authenticated_ops_applied += n_app
+                    continue
+                var ops = decode_edlt_v2_batch(pkt)
+                for oi in range(len(ops)):
+                    ref op = ops[oi]
+                    Self._ensure_authenticated_peer_binding(bridge, op.hlc.peer_id, auth_cid)
+                    if not bridge.oplog.apply_remote_authenticated(op, auth_cid, now_ms):
+                        self.unauthenticated_packets_dropped += 1
+                        bridge.noise_auth_rejected += 1
+                        continue
+                    bridge.remote_ops_applied += 1
+                    _ = bridge.apply_verified_remote_op(world, op)
+                    remote_ops += 1
+                    self.authenticated_ops_applied += 1
         return (sent_batches, remote_ops, pres_rx)
 
     def __deinit__(deinit self):
+        zeroize_bytes(self.static_priv)
+        zeroize_bytes(self.ed_seed)
         self.close()
 
 

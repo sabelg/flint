@@ -9,8 +9,17 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import max
 from std.sys.info import CompilationTarget
+from std.time import perf_counter_ns
 from flint.devtools.problems import DIAG_SRC_BUILD, Diagnostic, parse_compiler_output
-from flint.platform.os import _current_process_id, close_fd, get_time, last_errno
+from flint.platform.os import (
+    OsBackgroundJob,
+    _current_process_id,
+    close_fd,
+    get_time,
+    last_errno,
+    read_bytes,
+    remove_file,
+)
 
 comptime JOB_IDLE: Int = 0
 comptime JOB_RUNNING: Int = 1
@@ -122,7 +131,9 @@ def _set_fd_nonblock_cloexec(fd: Int32):
 
 
 struct BackgroundJob(Movable):
-    """Single non-blocking subprocess job with streaming output and parsed diagnostics."""
+    """Cross-platform non-blocking subprocess job delegating to `flint.platform.os.OsBackgroundJob`
+    (`#030`), with streaming output, parsed diagnostics, and non-blocking process-group cancel/reap."""
+    var os_job: OsBackgroundJob
     var id: Int
     var kind: Int
     var title: String
@@ -141,6 +152,8 @@ struct BackgroundJob(Movable):
     var diagnostics: List[Diagnostic]
     var kill_deadline_sec: Float64
     """While > 0 the job was cancelled and its group gets SIGKILL at this time unless reaped first."""
+    var _log_path: String
+    var _log_read_offset: Int
 
     def __init__(
         out self,
@@ -150,6 +163,7 @@ struct BackgroundJob(Movable):
         cwd: String = ".",
         max_output_bytes: Int = DEFAULT_JOB_OUTPUT_LIMIT,
     ):
+        self.os_job = OsBackgroundJob()
         self.id = id
         self.kind = kind
         self.title = title
@@ -167,14 +181,26 @@ struct BackgroundJob(Movable):
         self.streamed_line_cursor = 0
         self.diagnostics = List[Diagnostic]()
         self.kill_deadline_sec = 0.0
+        self._log_path = String("")
+        self._log_read_offset = 0
+
+    def _cleanup_log(mut self):
+        if self._log_path.byte_length() > 0:
+            _ = remove_file(self._log_path)
+            self._log_path = String("")
+        self._log_read_offset = 0
 
     def __deinit__(deinit self):
         # Last chance to reap: no grace period here, the process group is killed outright.
         if self.pid > 0:
+            self.os_job.pid = -1
+            self.os_job.running = False
             signal_process_group(self.pid, _SIGKILL)
             _ = reap_child(self.pid, block=True)
         if self.pipe_fd >= 0:
             close_fd(Int(self.pipe_fd))
+        if self._log_path.byte_length() > 0:
+            _ = remove_file(self._log_path)
 
     def is_running(self) -> Bool:
         return self.state == JOB_RUNNING
@@ -211,9 +237,12 @@ struct BackgroundJob(Movable):
     def start_argv(mut self, argv: List[String], cwd: String = "", now_sec: Float64 = -1.0) -> Bool:
         self.cancel()
         if self.pid > 0:  # a previous run is still being reaped: finish it now
+            self.os_job.pid = -1
+            self.os_job.running = False
             signal_process_group(self.pid, _SIGKILL)
             _ = reap_child(self.pid, block=True)
             self.pid = -1
+        self._cleanup_log()
         if len(argv) == 0:
             return False
         if cwd.byte_length() > 0:
@@ -226,70 +255,36 @@ struct BackgroundJob(Movable):
             disp += argv[i]
         self.command_display = disp
 
-        comptime if CompilationTarget.is_linux():
-            var fds = List[Int32](length=2, fill=-1)
-            if external_call["pipe", Int32](fds.unsafe_ptr()) != 0:
-                return False
-            var rd = fds[0]
-            var wr = fds[1]
-
-            var args = List[List[UInt8]](capacity=len(argv))
-            for i in range(len(argv)):
-                args.append(_c_bytes(argv[i]))
-            var ptrs = List[Int](length=len(args) + 1, fill=0)
-            for i in range(len(args)):
-                ptrs[i] = Int(args[i].unsafe_ptr())
-            var dir_c = _c_bytes(self.cwd)
-            var devnull_c = _c_bytes("/dev/null")
-            var has_cwd = self.cwd.byte_length() > 0
-            var prelude = ChildExecPrelude()
-
-            var pid = external_call["fork", Int32]()
-            if pid == 0:
-                # Child: nothing below allocates (every buffer was built before fork).
-                child_exec_prelude(prelude)
-                var devnull = external_call["openat", Int32](
-                    Int32(-100), devnull_c.unsafe_ptr(), Int32(0), Int32(0)
-                )
-                if devnull >= 0:
-                    _ = external_call["dup2", Int32](devnull, Int32(0))
-                _ = external_call["dup2", Int32](wr, Int32(1))
-                _ = external_call["dup2", Int32](wr, Int32(2))
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
-                if has_cwd:
-                    _ = external_call["chdir", Int32](dir_c.unsafe_ptr())
-                _ = external_call["execvp", Int32](args[0].unsafe_ptr(), ptrs.unsafe_ptr())
-                external_call["_exit", NoneType](Int32(127))
-
-            if pid > 0:
-                # Also set the group from the parent, so a cancel right after fork cannot miss it.
-                _ = external_call["setpgid", Int32](pid, pid)
-            _ = len(args)
-            _ = ptrs[0]
-            _ = dir_c[0]
-            _ = devnull_c[0]
-            _ = prelude.sigdfl[0]
-
-            close_fd(Int(wr))
-            if pid < 0:
-                close_fd(Int(rd))
-                return False
-
-            _set_fd_nonblock_cloexec(rd)
-            self.pid = pid
-            self.pipe_fd = rd
-            self.state = JOB_RUNNING
-            self.exit_code = -1
-            self.started_sec = now_sec if now_sec >= 0.0 else get_time()
-            self.finished_sec = self.started_sec
-            self.truncated = False
-            self.output_bytes.clear()
-            self.streamed_line_cursor = 0
-            self.diagnostics.clear()
-            self.kill_deadline_sec = 0.0
-            return True
-        else:
+        var log_p = (
+            "/tmp/flint_bgjob_"
+            + String(Int(_current_process_id()))
+            + "_"
+            + String(self.id)
+            + "_"
+            + String(perf_counter_ns())
+            + ".log"
+        )
+        if not self.os_job.start(argv, self.cwd, log_p):
+            _ = remove_file(log_p)
             return False
+        comptime if CompilationTarget.is_linux():
+            if self.os_job.pid > 0:
+                # Also set the group from the parent, so a cancel right after fork cannot miss it.
+                _ = external_call["setpgid", Int32](self.os_job.pid, self.os_job.pid)
+        self._log_path = log_p
+        self._log_read_offset = 0
+        self.pid = self.os_job.pid
+        self.pipe_fd = -1
+        self.state = JOB_RUNNING
+        self.exit_code = -1
+        self.started_sec = now_sec if now_sec >= 0.0 else get_time()
+        self.finished_sec = self.started_sec
+        self.truncated = False
+        self.output_bytes.clear()
+        self.streamed_line_cursor = 0
+        self.diagnostics.clear()
+        self.kill_deadline_sec = 0.0
+        return True
 
     def start_shell(mut self, shell_cmd: String, cwd: String = "", now_sec: Float64 = -1.0) -> Bool:
         var argv = List[String]()
@@ -302,32 +297,19 @@ struct BackgroundJob(Movable):
         return ok
 
     def _drain_pipe(mut self) -> Bool:
-        comptime if CompilationTarget.is_linux():
-            if self.pipe_fd < 0:
-                return False
-            var got_any = False
-            var scratch = List[UInt8](length=16384, fill=0)
-            for _ in range(32):
-                var n = Int(external_call["read", Int64](self.pipe_fd, scratch.unsafe_ptr(), Int64(16384)))
-                if n > 0:
-                    self._append_bytes(scratch, n)
-                    got_any = True
-                    continue
-                if n == 0:
-                    close_fd(Int(self.pipe_fd))
-                    self.pipe_fd = -1
-                    break
-                var err = last_errno()
-                if err == _EINTR:
-                    continue
-                if err == _EAGAIN:
-                    break
-                close_fd(Int(self.pipe_fd))
-                self.pipe_fd = -1
-                break
-            return got_any
-        else:
+        if self._log_path.byte_length() == 0:
             return False
+        var raw = read_bytes(self._log_path)
+        var total = len(raw)
+        if total <= self._log_read_offset:
+            return False
+        var delta_len = total - self._log_read_offset
+        var delta = List[UInt8](capacity=delta_len)
+        for i in range(self._log_read_offset, total):
+            delta.append(raw[i])
+        self._log_read_offset = total
+        self._append_bytes(delta, delta_len)
+        return True
 
     def poll(mut self, now_sec: Float64 = -1.0) -> Bool:
         """Drains output and checks process exit. Returns True if output arrived or state changed."""
@@ -337,20 +319,17 @@ struct BackgroundJob(Movable):
         if self.state != JOB_RUNNING:
             return False
         var changed = self._drain_pipe()
-        if self.pid > 0:
-            var rr = reap_child(self.pid)
-            if rr[0]:
-                _ = self._drain_pipe()
-                if self.pipe_fd >= 0:
-                    close_fd(Int(self.pipe_fd))
-                    self.pipe_fd = -1
-                self.exit_code = rr[1]
-                self.pid = -1
-                self.finished_sec = now_sec if now_sec >= 0.0 else get_time()
-                # exit_code -1 = status unknown (ECHILD): a failure, never a success.
-                self.state = JOB_SUCCEEDED if self.exit_code == 0 else JOB_FAILED
-                self.diagnostics = parse_compiler_output(self.output_text(), self.cwd, DIAG_SRC_BUILD)
-                changed = True
+        var ex = self.os_job.poll_exit()
+        if ex[0]:
+            _ = self._drain_pipe()
+            self._cleanup_log()
+            self.exit_code = Int(ex[1])
+            self.pid = -1
+            self.finished_sec = now_sec if now_sec >= 0.0 else get_time()
+            # exit_code -1 = status unknown (ECHILD): a failure, never a success.
+            self.state = JOB_SUCCEEDED if self.exit_code == 0 else JOB_FAILED
+            self.diagnostics = parse_compiler_output(self.output_text(), self.cwd, DIAG_SRC_BUILD)
+            changed = True
         return changed
 
     def _reap_cancelled(mut self, now_sec: Float64 = -1.0):
@@ -362,6 +341,7 @@ struct BackgroundJob(Movable):
         if rr[0]:
             self.pid = -1
             self.kill_deadline_sec = 0.0
+            self._cleanup_log()
             return
         var t = now_sec if now_sec >= 0.0 else get_time()
         if self.kill_deadline_sec > 0.0 and t >= self.kill_deadline_sec:
@@ -407,13 +387,21 @@ struct BackgroundJob(Movable):
             var t = now_sec if now_sec >= 0.0 else get_time()
             self.state = JOB_CANCELLED
             self.finished_sec = t
-            if self.pid > 0:
-                signal_process_group(self.pid, _SIGTERM)
-                self.kill_deadline_sec = t + JOB_CANCEL_GRACE_SEC
-                self._reap_cancelled(t)
+            comptime if CompilationTarget.is_linux():
+                if self.pid > 0:
+                    self.os_job.pid = -1
+                    self.os_job.running = False
+                    signal_process_group(self.pid, _SIGTERM)
+                    self.kill_deadline_sec = t + JOB_CANCEL_GRACE_SEC
+                    self._reap_cancelled(t)
+            else:
+                self.os_job.cancel()
+                self.pid = -1
         if self.pipe_fd >= 0:
             close_fd(Int(self.pipe_fd))
             self.pipe_fd = -1
+        if self.pid <= 0:
+            self._cleanup_log()
 
     def feed_mock_output(mut self, text: String, finish_exit_code: Int = -999, now_sec: Float64 = 0.0):
         """Injects synthetic output and optional completion status for deterministic headless tests."""

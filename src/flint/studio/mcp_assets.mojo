@@ -1286,6 +1286,7 @@ def dispatch_mcp_assets_tool(
         )
     if tool_name == "studio.render_programmatic_video":
         var preset = doc.text(doc.object_get(args_node, "preset"), "flint_launch_reel")
+        var raw_scene = doc.text(doc.object_get(args_node, "scene_path"), "")
         var w = max(64, min(1280, doc.integer(doc.object_get(args_node, "width"), 320)))
         var h = max(64, min(720, doc.integer(doc.object_get(args_node, "height"), 180)))
         var fps = max(5, min(60, doc.integer(doc.object_get(args_node, "fps"), 24)))
@@ -1324,6 +1325,90 @@ def dispatch_mcp_assets_tool(
         except e:
             return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected video output path: " + String(e)) + "}")
 
+        if raw_scene.byte_length() > 0:
+            var src_mesh: NativeMesh
+            var src_label = String("scene:") + raw_scene
+            var live_meshes: Int
+            var live_tris: Int
+            if raw_scene == "live" or raw_scene == "current":
+                var live_col = _collect_live_scene_meshes(studio)
+                live_meshes = live_col[2]
+                live_tris = live_col[3]
+                if len(live_col[0]) == 0:
+                    src_mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0), bevel=Float32(0.05), smooth=True)
+                elif len(live_col[0]) == 1:
+                    src_mesh = live_col[0][0].copy()
+                else:
+                    src_mesh = proc_merge(live_col[0])
+                src_label = String("scene:live")
+            else:
+                var safe_sc: String
+                try:
+                    safe_sc = _sanitize_workspace_path(workspace_root, raw_scene, allow_root_dir=False)
+                except e:
+                    return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected scene_path: " + String(e)) + "}")
+                if safe_sc.endswith(".glb") or safe_sc.endswith(".gltf"):
+                    var mdl = load_native_glb(safe_sc)
+                    if len(mdl.meshes) == 0:
+                        return (True, True, '{"ok":false,"error":' + json_quote("failed to load scene glb: " + raw_scene) + "}")
+                    live_meshes = len(mdl.meshes)
+                    src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
+                    live_tris = len(src_mesh.indices) // 3
+                else:
+                    var sdeck = flscn_scene_to_explainer_deck(safe_sc)
+                    var smeshes = List[NativeMesh]()
+                    for pi in range(len(sdeck.parts)):
+                        if len(sdeck.parts[pi].mesh.positions) > 0:
+                            smeshes.append(sdeck.parts[pi].mesh.copy())
+                    live_meshes = len(smeshes)
+                    if len(smeshes) == 0:
+                        src_mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0), bevel=Float32(0.05), smooth=True)
+                    elif len(smeshes) == 1:
+                        src_mesh = smeshes[0].copy()
+                    else:
+                        src_mesh = proc_merge(smeshes)
+                    live_tris = len(src_mesh.indices) // 3
+            var rres = render_product_reel(
+                src_mesh,
+                ReelConfig(src_label, w, h, fps, frames),
+                gif_p,
+                y4m_p,
+                html_p,
+                String(""),
+                String(""),
+                mp4_p if use_avc1 else String(""),
+                mp4_with_audio=mp4_with_audio,
+            )
+            if (not use_avc1) and mp4_p.byte_length() > 0:
+                var pdir = parent_directory(mp4_p)
+                if pdir.byte_length() > 0:
+                    _ = make_dirs(pdir)
+                var mp4v_frames = List[List[UInt32]](capacity=frames)
+                for fi in range(frames):
+                    var t = Float32(fi) / Float32(max(1, frames - 1))
+                    mp4v_frames.append(render_reel_frame(src_mesh, t, w, h))
+                var mres = write_mp4_video(mp4_p, mp4v_frames, w, h, fps, 80)
+                rres.wrote_mp4 = mres[0]
+                rres.mp4_bytes = mres[1]
+            return (
+                True,
+                False,
+                '{"ok":' + ("true" if rres.ok else "false")
+                + ',"preset":' + json_quote(src_label)
+                + ',"scene_source":' + json_quote(src_label)
+                + ',"live_meshes":' + String(live_meshes)
+                + ',"live_triangles":' + String(live_tris)
+                + ',"codec":' + json_quote("avc1" if use_avc1 else "mp4v")
+                + ',"frames_rendered":' + String(rres.frames_rendered)
+                + ',"wrote_gif":' + ("true" if rres.wrote_gif else "false")
+                + ',"wrote_y4m":' + ("true" if rres.wrote_y4m else "false")
+                + ',"wrote_wav":false'
+                + ',"wrote_svg":false'
+                + ',"wrote_mp4":' + ("true" if rres.wrote_mp4 else "false")
+                + ',"mp4_bytes":' + String(rres.mp4_bytes)
+                + ',"wrote_preview_html":' + ("true" if rres.wrote_html else "false") + "}",
+            )
+
         var vcfg = VideoRenderConfig(preset, w, h, fps, frames, bpm)
         var vres = render_programmatic_video(
             vcfg, gif_p, y4m_p, wav_p, svg_p, svg_idx, html_p, mp4_p,
@@ -1334,6 +1419,7 @@ def dispatch_mcp_assets_tool(
             False,
             '{"ok":' + ("true" if vres.ok else "false")
             + ',"preset":' + json_quote(vres.preset)
+            + ',"scene_source":' + json_quote("preset:" + vres.preset)
             + ',"codec":' + json_quote("avc1" if use_avc1 else "mp4v")
             + ',"frames_rendered":' + String(vres.frames_rendered)
             + ',"wrote_gif":' + ("true" if vres.wrote_gif else "false")

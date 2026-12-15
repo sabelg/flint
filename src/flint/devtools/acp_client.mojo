@@ -25,8 +25,6 @@ from flint.assets.json_write import (
     json_text,
 )
 from flint.devtools.job_runner import (
-    ChildExecPrelude,
-    child_exec_prelude,
     reap_child,
     signal_process_group,
 )
@@ -36,7 +34,7 @@ from flint.devtools.mcp_auth import (
     sign_mcp_envelope,
     verify_mcp_envelope,
 )
-from flint.platform.os import close_fd, get_time, last_errno, open_path_fd
+from flint.platform.os import OsPipeProcess, close_fd, get_time, last_errno, open_path_fd
 
 comptime ACP_PROTOCOL_VERSION: Int = 1
 comptime MAX_RPC_MESSAGE_BYTES: Int = 32 * 1024 * 1024
@@ -448,7 +446,9 @@ def parse_command_argv(cmd: String) -> Tuple[Bool, List[String], String]:
 
 
 struct PipeProcess(Movable):
-    """Non-blocking child process with stdin/stdout pipes and RAII cleanup."""
+    """Cross-platform non-blocking child process with stdin/stdout pipes delegating to
+    `flint.platform.os.OsPipeProcess` (`#030`), with bounded outbox & non-blocking group reap."""
+    var os_proc: OsPipeProcess
     var pid: Int32
     var in_fd: Int32
     var out_fd: Int32
@@ -465,6 +465,7 @@ struct PipeProcess(Movable):
     var reap_kill_at: Float64
 
     def __init__(out self):
+        self.os_proc = OsPipeProcess()
         self.pid = -1
         self.in_fd = -1
         self.out_fd = -1
@@ -496,85 +497,29 @@ struct PipeProcess(Movable):
         self.force_reap()
         if len(argv) == 0:
             return False
+        _ = stderr_path
         comptime if CompilationTarget.is_linux():
             _ignore_sigpipe()
-
-            var stdin_pipe = List[Int32](length=2, fill=-1)
-            var stdout_pipe = List[Int32](length=2, fill=-1)
-            if external_call["pipe", Int32](stdin_pipe.unsafe_ptr()) != 0:
-                return False
-            if external_call["pipe", Int32](stdout_pipe.unsafe_ptr()) != 0:
-                close_fd(Int(stdin_pipe[0]))
-                close_fd(Int(stdin_pipe[1]))
-                return False
-
-            var in_r = stdin_pipe[0]
-            var in_w = stdin_pipe[1]
-            var out_r = stdout_pipe[0]
-            var out_w = stdout_pipe[1]
-
-            var args = List[List[UInt8]](capacity=len(argv))
-            for i in range(len(argv)):
-                args.append(_c_string_bytes(argv[i]))
-            var ptrs = List[Int](length=len(args) + 1, fill=0)
-            for i in range(len(args)):
-                ptrs[i] = Int(args[i].unsafe_ptr())
-            var dir_c = _c_string_bytes(cwd)
-            var err_c = _c_string_bytes(stderr_path if stderr_path.byte_length() > 0 else String("/dev/null"))
-            var has_cwd = cwd.byte_length() > 0
-            var prelude = ChildExecPrelude()
-
-            var pid = external_call["fork", Int32]()
-            if pid == 0:
-                # Child: nothing below allocates (every buffer was built before fork).
-                child_exec_prelude(prelude)
-                _ = external_call["dup2", Int32](in_r, Int32(0))
-                _ = external_call["dup2", Int32](out_w, Int32(1))
-                var efd = external_call["openat", Int32](
-                    Int32(-100), err_c.unsafe_ptr(), Int32(1 | 64 | 1024), Int32(438)
-                )
-                if efd >= 0:
-                    _ = external_call["dup2", Int32](efd, Int32(2))
-                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
-                if has_cwd:
-                    _ = external_call["chdir", Int32](dir_c.unsafe_ptr())
-                _ = external_call["execvp", Int32](args[0].unsafe_ptr(), ptrs.unsafe_ptr())
-                external_call["_exit", NoneType](Int32(127))
-
-            if pid > 0:
-                _ = external_call["setpgid", Int32](pid, pid)
-            # Keep buffers alive across fork
-            _ = len(args)
-            _ = ptrs[0]
-            _ = dir_c[0]
-            _ = err_c[0]
-            _ = prelude.sigdfl[0]
-
-            close_fd(Int(in_r))
-            close_fd(Int(out_w))
-            if pid < 0:
-                close_fd(Int(in_w))
-                close_fd(Int(out_r))
-                return False
-
-            _set_cloexec(in_w)
-            _set_cloexec(out_r)
-            _set_nonblocking(in_w)
-            _set_nonblocking(out_r)
-
-            self.pid = pid
-            self.in_fd = in_w
-            self.out_fd = out_r
-            self.running = True
-            self.eof = False
-            self.write_failed = False
-            self.exit_code = -1
-            self.inbox.clear()
-            self.outbox.clear()
-            self.out_off = 0
-            return True
-        else:
+        if not self.os_proc.spawn(argv, cwd):
             return False
+        comptime if CompilationTarget.is_linux():
+            if self.os_proc.pid > 0:
+                _ = external_call["setpgid", Int32](self.os_proc.pid, self.os_proc.pid)
+            _set_cloexec(self.os_proc.stdin_fd)
+            _set_cloexec(self.os_proc.stdout_fd)
+            _set_nonblocking(self.os_proc.stdin_fd)
+            _set_nonblocking(self.os_proc.stdout_fd)
+        self.pid = self.os_proc.pid
+        self.in_fd = self.os_proc.stdin_fd
+        self.out_fd = self.os_proc.stdout_fd
+        self.running = True
+        self.eof = False
+        self.write_failed = False
+        self.exit_code = -1
+        self.inbox.clear()
+        self.outbox.clear()
+        self.out_off = 0
+        return True
 
     def pending_out_bytes(self) -> Int:
         return len(self.outbox) - self.out_off
@@ -599,59 +544,59 @@ struct PipeProcess(Movable):
         self.flush()
 
     def flush(mut self):
-        comptime if CompilationTarget.is_linux():
-            if not self.running or self.write_failed or self.in_fd < 0 or self.pending_out_bytes() <= 0:
-                return
-            var off = self.out_off
-            var n = len(self.outbox)
-            while off < n:
-                var w = Int(
-                    external_call["write", Int64](
-                        self.in_fd, self.outbox.unsafe_ptr().unsafe_offset(off), Int64(n - off)
-                    )
-                )
-                if w > 0:
-                    off += w
-                    continue
+        if not self.running or self.write_failed or self.pending_out_bytes() <= 0:
+            return
+        var off = self.out_off
+        var n = len(self.outbox)
+        while off < n:
+            var chunk = Span(
+                unsafe_ptr=self.outbox.unsafe_ptr().unsafe_offset(off),
+                length=n - off,
+            )
+            var w = self.os_proc.write_stdin(chunk)
+            if w > 0:
+                off += w
+                continue
+            comptime if CompilationTarget.is_linux():
                 var err = last_errno()
                 if err == _EINTR:
                     continue
                 if err == _EAGAIN:
                     break
-                self.write_failed = True
-                break
-            if off >= n:
-                self.outbox.clear()
-                self.out_off = 0
-            else:
-                self.out_off = off
+            self.write_failed = True
+            break
+        if off >= n:
+            self.outbox.clear()
+            self.out_off = 0
+        else:
+            self.out_off = off
 
     def read_available(mut self) -> Int:
-        comptime if CompilationTarget.is_linux():
-            if not self.running or self.eof or self.out_fd < 0:
-                return 0
-            var scratch = List[UInt8](length=16384, fill=0)
-            var total = 0
-            for _ in range(32):
-                var n = Int(external_call["read", Int64](self.out_fd, scratch.unsafe_ptr(), Int64(16384)))
-                if n > 0:
-                    for k in range(n):
-                        self.inbox.append(scratch[k])
-                    total += n
-                    continue
-                if n == 0:
-                    self.eof = True
-                    break
-                var err = last_errno()
-                if err == _EINTR:
-                    continue
-                if err == _EAGAIN:
-                    break
-                self.eof = True
-                break
-            return total
-        else:
+        if not self.running or self.eof:
             return 0
+        var total = 0
+        for _ in range(32):
+            var chunk = self.os_proc.read_stdout_nonblocking(16384)
+            var n = len(chunk)
+            if n > 0:
+                for k in range(n):
+                    self.inbox.append(chunk[k])
+                total += n
+                continue
+            break
+        if total == 0:
+            var ex = self.os_proc.poll_exit()
+            if ex[0]:
+                # Drain any final bytes buffered before marking EOF
+                var tail = self.os_proc.read_stdout_nonblocking(16384)
+                for k in range(len(tail)):
+                    self.inbox.append(tail[k])
+                total += len(tail)
+                self.exit_code = Int(ex[1])
+                self.pid = -1
+                self.running = False
+                self.eof = True
+        return total
 
     def take_inbox(mut self) -> List[UInt8]:
         var out = List[UInt8]()
@@ -659,11 +604,11 @@ struct PipeProcess(Movable):
         return out^
 
     def poll_exit(mut self) -> Bool:
-        if self.pid <= 0:
+        if self.pid <= 0 and not self.os_proc.running:
             return True
-        var rr = reap_child(self.pid)
-        if rr[0]:
-            self.exit_code = rr[1]  # -1 = status unknown (ECHILD), never reported as success
+        var ex = self.os_proc.poll_exit()
+        if ex[0]:
+            self.exit_code = Int(ex[1])
             self.pid = -1
             self.running = False
             self.eof = True
@@ -673,19 +618,23 @@ struct PipeProcess(Movable):
     def stop(mut self):
         """Closes the agent's stdin and asks its whole process group to exit (SIGTERM), without
         waiting: `poll_reap` reaps it and sends SIGKILL after `ACP_STOP_GRACE_SEC`."""
-        if self.in_fd >= 0:
-            close_fd(Int(self.in_fd))
-            self.in_fd = -1
-        if self.pid > 0:
-            if not self.poll_exit():
-                self.force_reap()  # at most one group is kept waiting
-                signal_process_group(self.pid, _SIGTERM)
-                self.reap_pid = self.pid
-                self.reap_kill_at = get_time() + ACP_STOP_GRACE_SEC
-                self.pid = -1
-        if self.out_fd >= 0:
-            close_fd(Int(self.out_fd))
-            self.out_fd = -1
+        self.os_proc.close_stdin()
+        self.in_fd = -1
+        comptime if CompilationTarget.is_linux():
+            if self.pid > 0:
+                if not self.poll_exit():
+                    self.force_reap()  # at most one group is kept waiting
+                    signal_process_group(self.pid, _SIGTERM)
+                    self.reap_pid = self.pid
+                    self.reap_kill_at = get_time() + ACP_STOP_GRACE_SEC
+                    self.pid = -1
+                    self.os_proc.pid = -1
+                    self.os_proc.running = False
+            self.os_proc.close()
+        else:
+            self.os_proc.close()
+            self.pid = -1
+        self.out_fd = -1
         self.running = False
         self.eof = True
         self.outbox.clear()

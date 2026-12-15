@@ -721,21 +721,47 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
         except:
             wok = False
         if wok:
-            var wimg = decode_png(read_bytes(wsafe))
-            if wimg.valid and wimg.width > 0 and wimg.height > 0:
-                web_px = wimg.pixels.copy()
-                web_w = wimg.width
-                web_h = wimg.height
+            var wmeta = (
+                String(wsafe[byte = 0 : wsafe.byte_length() - 4]) + ".meta"
+                if wsafe.endswith(".png")
+                else (wsafe + ".meta")
+            )
+            var wsrc = FlintStudioState.read_web_preview_source(wmeta)
+            # Reject explicit software_fallback captures; accept tagged `webgpu` or explicit caller PNGs without fallback tag
+            if wsrc != "software_fallback":
+                var wimg = decode_png(read_bytes(wsafe))
+                if wimg.valid and wimg.width > 0 and wimg.height > 0:
+                    web_px = wimg.pixels.copy()
+                    web_w = wimg.width
+                    web_h = wimg.height
     elif mem_root.byte_length() > 0:
         var cached_web_path = mem_root + "/.flint/web_preview.png"
         var cached_hash_path = mem_root + "/.flint/web_preview.hash"
+        var cached_meta_path = mem_root + "/.flint/web_preview.meta"
         var cur_web_hash = studio.compute_web_preview_state_hash(cap_w, cap_h)
-        if not studio.load_web_preview_from_png(cached_web_path, cur_web_hash, cached_hash_path):
+        var has_real_webgpu = studio.load_web_preview_from_png(
+            cached_web_path,
+            cur_web_hash,
+            cached_hash_path,
+            cached_meta_path,
+            require_webgpu_tag=True,
+        )
+        if not has_real_webgpu:
+            # Write tagged `software_fallback` cache for inspection, but NEVER feed software pixels
+            # into `AgentCritic` as WebGPU parity (`#089` — `web_status` stays UNRENDERED until real WebGPU capture).
             var web_sw = _render_studio_software_preview(studio, cap_w, cap_h)
             _ = cache_web_preview_png(cached_web_path, web_sw.pixels, web_sw.width, web_sw.height)
             _ = FlintStudioState.write_web_preview_hash(cached_hash_path, cur_web_hash)
-            studio.set_web_preview_pixels(web_sw.pixels, web_sw.width, web_sw.height, cur_web_hash)
-        if len(studio.last_web_preview_pixels) >= studio.last_web_preview_w * studio.last_web_preview_h and studio.last_web_preview_w > 0 and studio.last_web_preview_h > 0:
+            _ = FlintStudioState.write_web_preview_meta(
+                cached_meta_path, "software_fallback", cur_web_hash, web_sw.width, web_sw.height
+            )
+            studio.last_web_preview_is_webgpu = False
+        if (
+            studio.last_web_preview_is_webgpu
+            and len(studio.last_web_preview_pixels) >= studio.last_web_preview_w * studio.last_web_preview_h
+            and studio.last_web_preview_w > 0
+            and studio.last_web_preview_h > 0
+        ):
             web_px = studio.last_web_preview_pixels.copy()
             web_w = studio.last_web_preview_w
             web_h = studio.last_web_preview_h

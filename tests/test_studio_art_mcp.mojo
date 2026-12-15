@@ -1479,6 +1479,71 @@ def test_v14g_unrender_auto_seed_and_mp4_schemas() raises:
         assert_true(found_tool, "#105: tools/list missing " + mname)
 
 
+def test_v16g_live_video_scene_path_and_extracted_mcp_art() raises:
+    var ws = _make_tmp_dir("v16g_art")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=128,
+        height=96,
+        worker_threads=0,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # 1. #105: studio.render_programmatic_video supports scene_path="live" and workspace .flscn
+    var mesh_r = _mcp_call(
+        mcp, studio, assets, pool, 501,
+        "procedural.create_mesh",
+        '{"name":"LiveVideoHero","shape":"box","position":[0,0.5,0]}',
+    )
+    assert_true(_extract_result_ok(mesh_r), mesh_r)
+    var vid_live = _mcp_call(
+        mcp, studio, assets, pool, 502,
+        "studio.render_programmatic_video",
+        '{"scene_path":"live","width":32,"height":24,"frames":4,"fps":12,"mp4_out":"live_vid.mp4","codec":"avc1","mp4_with_audio":false}',
+    )
+    assert_true(_extract_result_ok(vid_live), "#105: studio.render_programmatic_video(scene_path=live) failed: " + vid_live)
+    assert_true(vid_live.find("scene:live") >= 0, vid_live)
+    assert_true(file_size(ws + "/live_vid.mp4") > 0, "#105: live_vid.mp4 must be non-empty")
+
+    # Save live scene to .flscn and render via scene_path="<file>.flscn"
+    var save_r = _mcp_call(mcp, studio, assets, pool, 503, "scene.save", '{"path":"live_scene.flscn"}')
+    assert_true(_extract_result_ok(save_r), save_r)
+    var vid_flscn = _mcp_call(
+        mcp, studio, assets, pool, 504,
+        "studio.render_programmatic_video",
+        '{"scene_path":"live_scene.flscn","width":32,"height":24,"frames":4,"fps":12,"gif_out":"flscn_vid.gif"}',
+    )
+    assert_true(_extract_result_ok(vid_flscn), "#105: studio.render_programmatic_video(scene_path=.flscn) failed: " + vid_flscn)
+    assert_true(vid_flscn.find("scene:live_scene.flscn") >= 0, vid_flscn)
+    assert_true(file_size(ws + "/flscn_vid.gif") > 0, "#105: flscn_vid.gif must be non-empty")
+
+    # 2. #089: Extracted mcp_art.mojo handlers dispatch cleanly
+    var sdf_r = _mcp_call(
+        mcp, studio, assets, pool, 505,
+        "procedural.eval_sdf",
+        '{"name":"ExtractedSdf","shape":"sphere","radius":0.6,"resolution":10}',
+    )
+    assert_true(_extract_result_ok(sdf_r), "#089: extracted procedural.eval_sdf failed: " + sdf_r)
+
+    var bio_r = _mcp_call(
+        mcp, studio, assets, pool, 506,
+        "procedural.biome_scatter",
+        '{"name":"ExtractedBiome","count":6,"radius":4.0,"seed":7}',
+    )
+    assert_true(_extract_result_ok(bio_r), "#089: extracted procedural.biome_scatter failed: " + bio_r)
+
+    var trans_r = _mcp_call(
+        mcp, studio, assets, pool, 507,
+        "studio.preview_neural_transition",
+        '{"from_pose":"idle","to_pose":"sprint","frames":12}',
+    )
+    assert_true(_extract_result_ok(trans_r), "#089: extracted studio.preview_neural_transition failed: " + trans_r)
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -1508,4 +1573,6 @@ def main() raises:
     print("[PASS] test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input")
     test_v14g_unrender_auto_seed_and_mp4_schemas()
     print("[PASS] test_v14g_unrender_auto_seed_and_mp4_schemas")
-    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G Regression Suite (14/14)")
+    test_v16g_live_video_scene_path_and_extracted_mcp_art()
+    print("[PASS] test_v16g_live_video_scene_path_and_extracted_mcp_art")
+    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G..v16-G Regression Suite (15/15)")

@@ -20,6 +20,7 @@ Covers all audit items in Stream F:
     SemanticSceneDiff capture + compose_agent_prompt enrichment
 """
 from std.collections import List
+from std.ffi import external_call
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
@@ -27,6 +28,7 @@ from flint.anim.choreography import MotionSequence
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
+from flint.devtools.problems import DIAG_ERROR, DIAG_SRC_LSP, Diagnostic
 from flint.devtools.mcp_auth import (
     MCP_AUTH_ERR_BAD_SIGNATURE,
     MCP_AUTH_ERR_REPLAY_SEQ,
@@ -69,14 +71,16 @@ from flint.studio.graph_inspector_panel import (
     GRAPH_MODE_WORLD_RECIPE,
     GraphInspectorState,
 )
+from flint.studio.ide_grid import IdeGrid
 from flint.studio.ide_pty import IdePty
-from flint.studio.ide_view import strip_ansi_escapes
+from flint.studio.ide_view import draw_dockable_terminal_grid_ui, strip_ansi_escapes
 from flint.studio.picking import MAX_BOX_SLOTS, MarqueeSelectionRect, VisBufferGpuPicker
 from flint.studio.source_editor import EmbeddedIde
 from flint.studio.studio_app import FlintStudioState
 from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.timeline_panel import TimelineCurveTrack, TimelinePanelState
 from flint.studio.viewport_controller import StudioViewportController
+from flint.render.font import SdfFont
 from flint.render.shader_dsl import ShaderDsl
 from flint.render.surface_shader import (
     SURFACE_SHADING_PBR_STANDARD,
@@ -424,6 +428,18 @@ def test_coop_udp_transport_and_unified_undo() raises:
     peer_a.connect_coop_peer_ipv4(127, 0, 0, 1, port_b)
     peer_b.connect_coop_peer_ipv4(127, 0, 0, 1, port_a)
 
+    # Advance live Noise-PFS cookie + 3-message Noise_XX handshake over loopback NetHub[UdpSocket] (`#094`)
+    for _ in range(16):
+        _ = peer_a.pump_coop_transport(Float32(0.01))
+        _ = peer_b.pump_coop_transport(Float32(0.01))
+        if peer_a.coop_transport.has_authenticated_session() and peer_b.coop_transport.has_authenticated_session():
+            break
+        _ = external_call["usleep", Int32](UInt32(1000))
+    assert_true(
+        peer_a.coop_transport.has_authenticated_session() and peer_b.coop_transport.has_authenticated_session(),
+        "#094: loopback NetHub[UdpSocket] peers must complete live Noise-PFS handshake",
+    )
+
     # Register F6 tweak on both peers and mutate env + tweak on peer A
     _ = peer_a.pie_tweaks.number("gravity_scale", Float32(1.0), Float32(0.0), Float32(10.0))
     _ = peer_b.pie_tweaks.number("gravity_scale", Float32(1.0), Float32(0.0), Float32(10.0))
@@ -432,14 +448,23 @@ def test_coop_udp_transport_and_unified_undo() raises:
     peer_a.broadcast_art_env_coop()
     peer_a.broadcast_tweak_coop("gravity_scale", Float32(2.5))
 
-    # Pump A (sends EDLT batch + 20Hz FLCP presence) then pump B (receives both)
-    var tx_a = peer_a.pump_coop_transport(Float32(0.06))
-    assert_true(tx_a[0] >= 1, "Peer A must transmit EDLT v2 batch over UDP")
+    # Pump A (sends encrypted EDLT batch + 20Hz FLCP presence) then pump B (receives both over Noise-PFS)
+    var tx_batches = 0
+    var rx_ops = 0
+    var rx_pres = 0
+    for _ in range(6):
+        var ta = peer_a.pump_coop_transport(Float32(0.06))
+        tx_batches += ta[0]
+        _ = external_call["usleep", Int32](UInt32(1000))
+        var rb = peer_b.pump_coop_transport(Float32(0.06))
+        rx_ops += rb[1]
+        rx_pres += rb[2]
+        if rx_ops >= 2 and rx_pres >= 1:
+            break
+    assert_true(tx_batches >= 1, "Peer A must transmit EDLT v2 batch over Noise-PFS NetHub UDP")
     assert_true(peer_a.coop_transport.presence_sent >= 1, "Peer A must transmit 20Hz FLCP presence heartbeat")
-
-    var rx_b = peer_b.pump_coop_transport(Float32(0.06))
-    assert_true(rx_b[1] >= 2, "Peer B must ingest env + tweak EDLT v2 ops from UDP")
-    assert_true(rx_b[2] >= 1, "Peer B must receive FLCP CoopPeerPresence packet")
+    assert_true(rx_ops >= 2, "Peer B must ingest env + tweak EDLT v2 ops from Noise-PFS UDP")
+    assert_true(rx_pres >= 1, "Peer B must receive FLCP CoopPeerPresence packet")
     assert_equal(peer_b.art_env.mood_name, "nocturne_coop")
     assert_true(peer_b.art_env.exposure > Float32(1.7) and peer_b.art_env.exposure < Float32(1.8))
     assert_true(peer_b.pie_tweaks.get("gravity_scale") > Float32(2.4))
@@ -971,6 +996,78 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
     _ = EDLT_OP_PATCH_COMPONENT
 
 
+def test_v16g_motion_cues_lsp_didclose_and_terminal_ui() raises:
+    # 1. #102: TimelinePanelState MotionCue kind cycler (0..3) & trigger_crossed_motion_cues
+    var tl = TimelinePanelState()
+    tl.motion_fps = 30
+    tl.motion_cue_frames.append(15)
+    tl.motion_cue_kinds.append(0)
+    tl.motion_cue_labels.append("Footstep")
+    tl.motion_cue_frames.append(30)
+    tl.motion_cue_kinds.append(2)
+    tl.motion_cue_labels.append("Dust")
+    assert_equal(tl.cycle_motion_cue_kind(0), 1)
+    assert_equal(tl.motion_cue_kinds[0], 1)
+    assert_equal(tl.cycle_motion_cue_kind(0), 2)
+    assert_equal(tl.cycle_motion_cue_kind(0), 3)
+    assert_equal(tl.cycle_motion_cue_kind(0), 0)
+    assert_equal(tl.cycle_motion_cue_kind(99), -1)
+
+    var hit1 = tl.trigger_crossed_motion_cues(Float32(0.0), Float32(0.6))
+    assert_equal(len(hit1), 1, "#102: scrubbing 0.0..0.6s at 30fps must trigger cue at frame 15 (0.5s)")
+    assert_equal(hit1[0], 0)
+    assert_equal(tl.motion_cue_trigger_count, 1)
+    var hit2 = tl.trigger_crossed_motion_cues(Float32(0.6), Float32(1.1))
+    assert_equal(len(hit2), 1, "#102: scrubbing 0.6..1.1s at 30fps must trigger cue at frame 30 (1.0s)")
+    assert_equal(hit2[0], 1)
+    assert_equal(tl.motion_cue_trigger_count, 2)
+
+    # 2. #103: CodeDrawer.close_tab sends textDocument/didClose, removes doc_versions entry, and clears LSP diagnostics
+    var drawer = CodeDrawer()
+    var p1 = "/tmp/v16g_lsp_a.mojo"
+    var p2 = "/tmp/v16g_lsp_b.mojo"
+    drawer.tabs.append(CodeTab(p1, "def a(): pass\n"))
+    drawer.tabs.append(CodeTab(p2, "def b(): pass\n"))
+    drawer.active_tab = 0
+    drawer.lsp.send_did_open(p1, "def a(): pass\n")
+    drawer.lsp.send_did_open(p2, "def b(): pass\n")
+    var uri1 = String("file://") + p1
+    var uri2 = String("file://") + p2
+    assert_true(uri1 in drawer.lsp.doc_versions and uri2 in drawer.lsp.doc_versions)
+    var d1 = List[Diagnostic]()
+    d1.append(Diagnostic(DIAG_SRC_LSP, DIAG_ERROR, p1, 1, 1, "err a"))
+    var d2 = List[Diagnostic]()
+    d2.append(Diagnostic(DIAG_SRC_LSP, DIAG_ERROR, p2, 1, 1, "err b"))
+    drawer.problems.replace_file_source(DIAG_SRC_LSP, p1, d1)
+    drawer.problems.replace_file_source(DIAG_SRC_LSP, p2, d2)
+    assert_equal(len(drawer.problems.items), 2)
+
+    drawer.lsp.outbound_queue.clear()
+    drawer.close_tab(0, force=True)
+    assert_false(uri1 in drawer.lsp.doc_versions, "#103: close_tab must remove closed URI from lsp.doc_versions")
+    assert_true(uri2 in drawer.lsp.doc_versions, "#103: close_tab must keep other open URIs in lsp.doc_versions")
+    assert_true(len(drawer.lsp.outbound_queue) >= 1, "#103: close_tab must enqueue textDocument/didClose notification")
+    assert_true(
+        drawer.lsp.outbound_queue[0].find("textDocument/didClose") >= 0
+        and drawer.lsp.outbound_queue[0].find(uri1) >= 0,
+        "#103: didClose payload must reference closed document URI: " + drawer.lsp.outbound_queue[0],
+    )
+    assert_equal(len(drawer.problems.items), 1, "#103: close_tab must clear DIAG_SRC_LSP diagnostics for closed file")
+    assert_equal(drawer.problems.items[0].path, p2)
+
+    # 3. #103: GPU SDF dockable terminal grid UI renders cleanly without CPU pixel rasterizer
+    var dl = UiDrawList()
+    var fnt = SdfFont()
+    var pty = IdePty()
+    _ = pty.ingest_output_bytes(_str_bytes("flint> ready\n$ "))
+    var grid = IdeGrid()
+    var caret = draw_dockable_terminal_grid_ui(
+        dl, 0, fnt, pty, grid, Float32(10.0), Float32(20.0), Float32(360.0), Float32(180.0), "running", True
+    )
+    assert_true(caret[2] > Float32(0.0) and caret[3] > Float32(0.0), "#103: draw_dockable_terminal_grid_ui must return non-empty caret rect")
+    assert_true(len(dl.prims) > 0, "#103: draw_dockable_terminal_grid_ui must emit GPU UI primitives")
+
+
 def main() raises:
     test_audio_deck_dirty_gating_and_stems()
     test_code_drawer_incremental_lex_and_terminal()
@@ -984,4 +1081,5 @@ def main() raises:
     test_v9_creative_audio_code_timeline_kimodo_cutover()
     test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym()
     test_v15g_studio_modularization_and_quick_wins()
-    print("[PASS] test_flint_v5_studio_v7_modularization (all 12 Stream F + v8..v15-G audit groups verified)")
+    test_v16g_motion_cues_lsp_didclose_and_terminal_ui()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 13 Stream F + v8..v16-G audit groups verified)")
