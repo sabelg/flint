@@ -62,6 +62,9 @@ from flint.platform.os import (
     OS_TLS_INVALID_KEY,
 )
 from flint.platform.android_window import (
+    ANDROID_RUMBLE_TARGET_CONTROLLER,
+    ANDROID_RUMBLE_TARGET_NONE,
+    ANDROID_RUMBLE_TARGET_PHONE_FALLBACK,
     AKEYCODE_BUTTON_A,
     AKEYCODE_BUTTON_B,
     AKEYCODE_BUTTON_L1,
@@ -108,15 +111,20 @@ from flint.platform.android_window import (
     JNI_VM_ATTACH_CURRENT_THREAD,
     JNI_VM_DETACH_CURRENT_THREAD,
     JNI_VM_GET_ENV,
+    JNI_ENV_FIND_CLASS,
     JNI_ENV_DELETE_LOCAL_REF,
     JNI_ENV_GET_OBJECT_CLASS,
     JNI_ENV_GET_METHOD_ID,
+    JNI_ENV_GET_STATIC_METHOD_ID,
     JNI_ENV_CALL_OBJECT_METHOD_A,
+    JNI_ENV_CALL_STATIC_OBJECT_METHOD_A,
     JNI_ENV_CALL_BOOLEAN_METHOD_A,
+    JNI_ENV_CALL_VOID_METHOD_A,
     JNI_ENV_GET_FIELD_ID,
     JNI_ENV_GET_INT_FIELD,
     JNI_ENV_NEW_STRING_UTF,
     JNI_ENV_EXCEPTION_CHECK,
+    JNI_ENV_EXCEPTION_CLEAR,
 )
 from flint.platform.ios_window import (
     CAFrameRateRange,
@@ -497,8 +505,10 @@ from flint.ui.hud import (
     COLORBLIND_DEUTAN,
     COLORBLIND_TRITAN,
     HudAccessibilityConfig,
+    HudSubtitleEntry,
     HudSubtitleQueue,
     apply_hud_cvars_to_context,
+    build_subtitle_rich_spans,
     game_hud,
     game_hud_from_cvars,
     game_hud_with_input_map,
@@ -523,7 +533,7 @@ from flint.text.bidi import BIDI_AUTO, BIDI_LTR, BIDI_RTL, resolve_bidi, bidi_mi
 from flint.text.shaper import FontFallbackChain, TextShaper, shape_text
 from flint.text.line_break import wrap_shaped
 from flint.text.rich_text import parse_rich, layout_rich, layout_rich_shaped
-from flint.render.font import SdfFont
+from flint.render.font import Glyph, SdfFont
 from flint.platform.os import (
     is_directory,
     is_symlink,
@@ -7760,6 +7770,403 @@ def test_v20b_mobile_trampolines_and_gamepad_metadata() raises:
     aw.shutdown()
 
 
+def _cstr_eq(ptr: Int, target: String) -> Bool:
+    if ptr == 0:
+        return False
+    var tb = target.as_bytes()
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    for i in range(len(tb)):
+        if p[unsafe_offset=i] != tb[i]:
+            return False
+    return p[unsafe_offset=len(tb)] == UInt8(0)
+
+
+# --- Mock JNI callbacks for v21-B per-controller Android vibrator routing (#035) ---
+# Object handle conventions:
+#   0xA101 = InputDevice(101) with VibratorManager -> controller Vibrator 0xC101 (hasVibrator=True)
+#   0xA202 = InputDevice(202) with VibratorManager -> controller Vibrator 0xC202 (hasVibrator=False -> fallback!)
+#   0xA303 = InputDevice(303) API<31 -> getVibrator() -> controller Vibrator 0xC303 (hasVibrator=True)
+#   0xB101 / 0xB202 = VibratorManager handles
+#   0xF001 = Phone Vibrator service from Context.getSystemService("vibrator")
+#   env[1] = vibrate/cancel call count on controller vibrators, env[2] = call count on phone fallback vibrator
+def _v21b_jni_find_class(env: UInt64, name_p: Int) abi("C") -> UInt64:
+    _ = env
+    if _cstr_eq(name_p, "android/view/InputDevice"):
+        return UInt64(0x1001)
+    if _cstr_eq(name_p, "android/os/VibrationEffect"):
+        return UInt64(0x1002)
+    return UInt64(0x1099)
+
+
+def _v21b_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    _ = sig_p
+    if _cstr_eq(name_p, "getVibratorManager"):
+        return UInt64(0x2001)
+    if _cstr_eq(name_p, "getDefaultVibrator"):
+        return UInt64(0x2002)
+    if _cstr_eq(name_p, "getVibrator"):
+        return UInt64(0x2003)
+    if _cstr_eq(name_p, "hasVibrator"):
+        return UInt64(0x2004)
+    if _cstr_eq(name_p, "getSystemService"):
+        return UInt64(0x2005)
+    if _cstr_eq(name_p, "vibrate"):
+        return UInt64(0x2006)
+    if _cstr_eq(name_p, "cancel"):
+        return UInt64(0x2007)
+    return UInt64(0x2099)
+
+
+def _v21b_jni_get_smid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    _ = sig_p
+    if _cstr_eq(name_p, "getDevice"):
+        return UInt64(0x2101)
+    if _cstr_eq(name_p, "createOneShot"):
+        return UInt64(0x2102)
+    return UInt64(0)
+
+
+def _v21b_jni_call_static_obj_a(env: UInt64, cls: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = cls
+    if mid == UInt64(0x2101) and args_p != 0:
+        var dev_id = Int(Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=args_p)[unsafe_offset=0])
+        if dev_id == 101:
+            return UInt64(0xA101)
+        if dev_id == 202:
+            return UInt64(0xA202)
+        if dev_id == 303:
+            return UInt64(0xA303)
+        return UInt64(0)
+    if mid == UInt64(0x2102):
+        return UInt64(0xE001)
+    return UInt64(0)
+
+
+def _v21b_jni_call_obj_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = args_p
+    if mid == UInt64(0x2001):  # getVibratorManager
+        if obj == UInt64(0xA101):
+            return UInt64(0xB101)
+        if obj == UInt64(0xA202):
+            return UInt64(0xB202)
+        return UInt64(0)
+    if mid == UInt64(0x2002):  # getDefaultVibrator
+        if obj == UInt64(0xB101):
+            return UInt64(0xC101)
+        if obj == UInt64(0xB202):
+            return UInt64(0xC202)
+        return UInt64(0)
+    if mid == UInt64(0x2003):  # getVibrator (API < 31 / legacy)
+        if obj == UInt64(0xA303):
+            return UInt64(0xC303)
+        if obj == UInt64(0xA202):
+            return UInt64(0xC202)
+        return UInt64(0)
+    if mid == UInt64(0x2005):  # Context.getSystemService("vibrator")
+        return UInt64(0xF001)
+    return UInt64(0)
+
+
+def _v21b_jni_call_bool_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt8:
+    _ = env
+    _ = args_p
+    if mid == UInt64(0x2004):  # hasVibrator()
+        if obj == UInt64(0xC202):
+            return UInt8(0)  # Controller 202 has NO vibrator -> forces phone fallback!
+        return UInt8(1)
+    return UInt8(1)
+
+
+def _v21b_jni_call_void_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C"):
+    _ = args_p
+    if mid == UInt64(0x2006) or mid == UInt64(0x2007):
+        if obj == UInt64(0xF001):
+            var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 16)
+            p[unsafe_offset=0] += Int64(1)
+        else:
+            var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 8)
+            p[unsafe_offset=0] += Int64(1)
+
+
+def _v21b_jni_exc_clear(env: UInt64) abi("C"):
+    _ = env
+
+
+# --- Mock ObjC runtime callbacks for v21-B AppleGameControllerHub per-slot CHHapticEngine (#035) ---
+def _v21b_objc_get_class(name_p: Int) abi("C") -> UInt64:
+    if _cstr_eq(name_p, "GCController"):
+        return UInt64(0x8001)
+    if _cstr_eq(name_p, "NSString"):
+        return UInt64(0x8002)
+    return UInt64(0)
+
+
+def _v21b_objc_sel_reg(name_p: Int) abi("C") -> UInt64:
+    if _cstr_eq(name_p, "controllers"):
+        return UInt64(1)
+    if _cstr_eq(name_p, "count"):
+        return UInt64(2)
+    if _cstr_eq(name_p, "objectAtIndex:"):
+        return UInt64(3)
+    if _cstr_eq(name_p, "haptics"):
+        return UInt64(4)
+    if _cstr_eq(name_p, "stringWithUTF8String:"):
+        return UInt64(5)
+    if _cstr_eq(name_p, "createEngineWithLocality:"):
+        return UInt64(6)
+    if _cstr_eq(name_p, "startAndReturnError:"):
+        return UInt64(7)
+    if _cstr_eq(name_p, "stopWithCompletionHandler:"):
+        return UInt64(8)
+    if _cstr_eq(name_p, "release"):
+        return UInt64(9)
+    return UInt64(0)
+
+
+def _v21b_objc_msg_send(obj: UInt64, sel: UInt64, arg0: UInt64) abi("C") -> UInt64:
+    if sel == UInt64(1):  # [GCController controllers]
+        return UInt64(0x9000)
+    if sel == UInt64(2):  # [arr count]
+        return UInt64(2)
+    if sel == UInt64(3):  # [arr objectAtIndex:slot]
+        return UInt64(0x9100) + arg0
+    if sel == UInt64(4):  # [ctrl haptics] -> distinct haptics handle per controller slot!
+        return UInt64(0x9200) + (obj & UInt64(0xFF))
+    if sel == UInt64(5):  # [NSString stringWithUTF8String:]
+        if _cstr_eq(Int(arg0), "GCHapticsLocalityLeftHandle"):
+            return UInt64(0x5001)
+        if _cstr_eq(Int(arg0), "GCHapticsLocalityRightHandle"):
+            return UInt64(0x5002)
+        return UInt64(0x5003)
+    if sel == UInt64(6):  # [haptics createEngineWithLocality:] -> distinct engine handle per (slot, locality)!
+        var slot_id = obj & UInt64(0xFF)
+        var loc_id = arg0 & UInt64(0xFF)
+        return UInt64(0x7000) + (slot_id << 4) + loc_id
+    if sel == UInt64(7):  # startAndReturnError:
+        return UInt64(1)
+    return UInt64(0)
+
+
+def _make_v21b_subtitle_font() -> SdfFont:
+    """Builds a minimal valid pre-baked `SdfFont` covering ASCII letters/punctuation for `hud_subtitles` tests."""
+    var f = SdfFont()
+    f.valid = True
+    f.bake_px = Float32(16.0)
+    f.ascent = Float32(13.0)
+    f.descent = Float32(-3.0)
+    f.line_height = Float32(18.0)
+    f.atlas_width = 128
+    f.atlas_height = 64
+    f.lookup = List[Int](length=256, fill=-1)
+    for cp in range(32, 127):
+        var g = Glyph()
+        g.x = (cp - 32) % 32
+        g.y = (cp - 32) // 32
+        g.w = 6
+        g.h = 10
+        g.advance = Float32(8.0)
+        f.lookup[cp] = len(f.glyphs)
+        f.glyphs.append(g)
+    return f^
+
+
+def test_v21b_per_controller_haptics_and_subtitle_richspan() raises:
+    """Verifies v21-B (#035, #099):
+      1. Android `AndroidWindow.set_gamepad_rumble` routes via `InputDevice.getDevice(dev_id).getVibratorManager()`
+         (API 31+) / `getVibrator()` (API < 31) and falls back to phone `Vibrator` ONLY when no controller
+         vibrator exists, tracking `last_rumble_target_kind`.
+      2. Apple `AppleGameControllerHub.set_rumble(..., slot=slot)` lazily creates distinct per-slot
+         `CHHapticEngine` handles (`slot_engines[slot]`) and cleanly stops/tears them down on zero duration
+         or controller disconnect (delegated by `CocoaWindow` & `IosWindow`).
+      3. `hud_subtitles` & `build_subtitle_rich_spans` prepend an explicit accent-colored speaker `RichSpan`
+         ahead of `parse_rich(e.text, ...)` (zero bleed onto plain-text body, RTL-safe) and parse/layout ONCE.
+    """
+    # 1. (#035) Android per-controller InputDevice.getVibratorManager() / getVibrator() vs phone fallback
+    var vm_vtbl = List[UInt64](length=16, fill=UInt64(0))
+    vm_vtbl[JNI_VM_GET_ENV] = _v13b_fn_addr(_mock_jni_get_env)
+    vm_vtbl[JNI_VM_ATTACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_attach)
+    vm_vtbl[JNI_VM_DETACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_detach)
+
+    var env_vtbl = List[UInt64](length=240, fill=UInt64(0))
+    env_vtbl[JNI_ENV_FIND_CLASS] = _v13b_fn_addr(_v21b_jni_find_class)
+    env_vtbl[JNI_ENV_DELETE_LOCAL_REF] = _v13b_fn_addr(_mock_jni_del_local)
+    env_vtbl[JNI_ENV_GET_OBJECT_CLASS] = _v13b_fn_addr(_mock_jni_get_obj_cls)
+    env_vtbl[JNI_ENV_GET_METHOD_ID] = _v13b_fn_addr(_v21b_jni_get_mid)
+    env_vtbl[JNI_ENV_GET_STATIC_METHOD_ID] = _v13b_fn_addr(_v21b_jni_get_smid)
+    env_vtbl[JNI_ENV_CALL_OBJECT_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_obj_a)
+    env_vtbl[JNI_ENV_CALL_STATIC_OBJECT_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_static_obj_a)
+    env_vtbl[JNI_ENV_CALL_BOOLEAN_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_bool_a)
+    env_vtbl[JNI_ENV_CALL_VOID_METHOD_A] = _v13b_fn_addr(_v21b_jni_call_void_a)
+    env_vtbl[JNI_ENV_NEW_STRING_UTF] = _v13b_fn_addr(_mock_jni_new_str)
+    env_vtbl[JNI_ENV_EXCEPTION_CHECK] = _v13b_fn_addr(_mock_jni_exc_check)
+    env_vtbl[JNI_ENV_EXCEPTION_CLEAR] = _v13b_fn_addr(_v21b_jni_exc_clear)
+
+    var mock_env = List[UInt64](length=4, fill=UInt64(0))
+    mock_env[0] = UInt64(Int(env_vtbl.unsafe_ptr()))
+    var mock_vm = List[UInt64](length=4, fill=UInt64(0))
+    mock_vm[0] = UInt64(Int(vm_vtbl.unsafe_ptr()))
+    mock_vm[1] = UInt64(Int(mock_env.unsafe_ptr()))
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.contract.api_level = 34
+    aw.bind_native_activity(
+        activity_ptr=UInt64(0x1111),
+        java_vm_ptr=UInt64(Int(mock_vm.unsafe_ptr())),
+        activity_clazz_ptr=UInt64(0x2222),
+    )
+    # Slot 0 -> device 101 (API 34, has controller VibratorManager -> controller target!)
+    aw.set_gamepad_slot_metadata(0, UInt16(0x054C), "DualSense", device_id=101, connected=True)
+    # Slot 1 -> device 202 (hasVibrator() == False -> falls back to phone Vibrator service!)
+    aw.set_gamepad_slot_metadata(1, UInt16(0x057E), "NoRumblePad", device_id=202, connected=True)
+    # Slot 2 -> device 303 (API 29 legacy InputDevice.getVibrator() -> controller target!)
+    aw.set_gamepad_slot_metadata(2, UInt16(0x045E), "XboxPad", device_id=303, connected=True)
+
+    assert_true(aw.set_gamepad_rumble(Float32(0.8), Float32(0.5), 160, slot=0))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_CONTROLLER)
+    assert_equal(aw.last_rumble_device_id, 101)
+    assert_equal(aw.controller_vibrator_dispatch_count, 1)
+    assert_equal(aw.phone_vibrator_fallback_count, 0)
+    assert_equal(Int(mock_env[1]), 1)
+    assert_equal(Int(mock_env[2]), 0)
+
+    # Slot 1 has NO controller vibrator -> falls back cleanly to phone Vibrator service!
+    assert_true(aw.set_gamepad_rumble(Float32(0.6), Float32(0.3), 120, slot=1))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_PHONE_FALLBACK)
+    assert_equal(aw.last_rumble_device_id, 202)
+    assert_equal(aw.controller_vibrator_dispatch_count, 1)
+    assert_equal(aw.phone_vibrator_fallback_count, 1)
+    assert_equal(Int(mock_env[2]), 1)
+
+    # API 29 (< 31) on slot 2 -> routes via InputDevice.getVibrator() -> controller target!
+    aw.contract.api_level = 29
+    assert_true(aw.set_gamepad_rumble(Float32(0.7), Float32(0.4), 100, slot=2))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_CONTROLLER)
+    assert_equal(aw.controller_vibrator_dispatch_count, 2)
+    assert_equal(Int(mock_env[1]), 2)
+
+    # Slot 3 unbound (device_id == -1) -> phone fallback
+    assert_true(aw.set_gamepad_rumble(Float32(0.5), Float32(0.5), 80, slot=3))
+    assert_equal(aw.last_rumble_target_kind, ANDROID_RUMBLE_TARGET_PHONE_FALLBACK)
+    assert_equal(aw.phone_vibrator_fallback_count, 2)
+    _ = len(vm_vtbl)
+    _ = len(env_vtbl)
+    _ = len(mock_env)
+    _ = len(mock_vm)
+    aw.shutdown()
+
+    # 2. (#035) Apple per-slot CHHapticEngine (`slot_engines[slot]`) lazy creation + stop/teardown on zero/disconnect
+    var cw = CocoaWindow()
+    cw.game_controllers.initialized = True
+    cw.game_controllers.ch_lib = 1
+    cw.game_controllers.fn_get_class = Int(_v13b_fn_addr(_v21b_objc_get_class))
+    cw.game_controllers.fn_sel_reg = Int(_v13b_fn_addr(_v21b_objc_sel_reg))
+    cw.game_controllers.fn_msg_send = Int(_v13b_fn_addr(_v21b_objc_msg_send))
+    cw.game_controllers.set_slot_metadata(0, True, UInt16(0x054C), "DualSense", 0)
+    cw.game_controllers.set_slot_metadata(1, True, UInt16(0x045E), "Xbox", 1)
+
+    assert_equal(cw.gamepad_haptic_engine(0), UInt64(0))
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))
+    assert_true(cw.set_gamepad_rumble(Float32(0.8), Float32(0.4), 200, slot=0))
+    var eng0 = cw.gamepad_haptic_engine(0)
+    assert_true(eng0 != UInt64(0))
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))  # Lazy per-slot: slot 1 not created yet!
+    assert_true(cw.set_gamepad_rumble(Float32(0.6), Float32(0.7), 200, slot=1))
+    var eng1 = cw.gamepad_haptic_engine(1)
+    assert_true(eng1 != UInt64(0))
+    assert_true(eng1 != eng0)  # Distinct CHHapticEngine handles per slot!
+
+    # Zero-duration stop tears down ONLY slot 0's engine cleanly, leaving slot 1 active!
+    assert_true(cw.set_gamepad_rumble(Float32(0.0), Float32(0.0), 0, slot=0))
+    assert_equal(cw.gamepad_haptic_engine(0), UInt64(0))
+    assert_false(cw.game_controllers.slot_engine_active[0])
+    assert_equal(cw.gamepad_haptic_engine(1), eng1)
+    assert_true(cw.game_controllers.slot_engine_active[1])
+    assert_equal(cw.game_controllers.slot_engine_teardown_count, 1)
+
+    # Disconnecting slot 1 stops & releases slot 1's engine cleanly!
+    cw.game_controllers.set_slot_metadata(1, False)
+    assert_equal(cw.gamepad_haptic_engine(1), UInt64(0))
+    assert_false(cw.game_controllers.slot_engine_active[1])
+    assert_equal(cw.game_controllers.slot_engine_teardown_count, 2)
+    cw.shutdown()
+
+    # iOS wrapper mirrors identical per-slot CHHapticEngine lifecycle
+    var iw = IosWindow()
+    iw.game_controllers.initialized = True
+    iw.game_controllers.ch_lib = 1
+    iw.game_controllers.fn_get_class = Int(_v13b_fn_addr(_v21b_objc_get_class))
+    iw.game_controllers.fn_sel_reg = Int(_v13b_fn_addr(_v21b_objc_sel_reg))
+    iw.game_controllers.fn_msg_send = Int(_v13b_fn_addr(_v21b_objc_msg_send))
+    assert_true(iw.set_gamepad_rumble(Float32(0.7), Float32(0.5), 150, slot=0))
+    assert_true(iw.gamepad_haptic_engine(0) != UInt64(0))
+    iw.stop_gamepad_rumble(0)
+    assert_equal(iw.gamepad_haptic_engine(0), UInt64(0))
+    iw.shutdown()
+
+    # 3. (#099) Subtitle `RichSpan` explicit speaker coloring (no body bleed, RTL-safe) & single-pass layout
+    var sub_ctx = UiContext()
+    sub_ctx.screen_w = Float32(1280.0)
+    sub_ctx.screen_h = Float32(720.0)
+    sub_ctx.font = _make_v21b_subtitle_font()
+    sub_ctx.font_slot = 0
+    var a11y = HudAccessibilityConfig()
+    var sp_col = UInt32(0xFF33CC99)
+    var expected_sp_rgba = a11y.accent_color(sp_col)
+    var expected_body_rgba = a11y.text_primary()
+    assert_true(expected_sp_rgba != expected_body_rgba)
+
+    # 3a. Plain-text subtitle: speaker span has accent RGB24, body span has color == -1 (ZERO bleed!)
+    var plain_entry = HudSubtitleEntry("Nadia", "Watch out ahead!", Float32(3.0), sp_col)
+    var plain_spans = build_subtitle_rich_spans(plain_entry, a11y, sub_ctx)
+    assert_equal(len(plain_spans), 2)
+    assert_equal(plain_spans[0].text, "Nadia: ")
+    assert_equal(plain_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(plain_spans[1].text, "Watch out ahead!")
+    assert_equal(plain_spans[1].color, -1)
+
+    # 3b. Brackets in speaker name do NOT corrupt body markup parsing, and RTL speaker keeps explicit color
+    var brk_entry = HudSubtitleEntry("[c=FF0000]Guard", "Move [c=44AAFF]now[/c]", Float32(3.0), sp_col)
+    var brk_spans = build_subtitle_rich_spans(brk_entry, a11y, sub_ctx)
+    assert_equal(brk_spans[0].text, "[c=FF0000]Guard: ")
+    assert_equal(brk_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(brk_spans[1].text, "Move ")
+    assert_equal(brk_spans[1].color, -1)
+    assert_equal(brk_spans[2].text, "now")
+    assert_equal(brk_spans[2].color, 0x44AAFF)
+
+    var rtl_entry = HudSubtitleEntry("نادية", "مرحبا بك", Float32(3.0), sp_col)
+    var rtl_spans = build_subtitle_rich_spans(rtl_entry, a11y, sub_ctx)
+    assert_equal(len(rtl_spans), 2)
+    assert_equal(rtl_spans[0].color, Int(expected_sp_rgba & UInt32(0x00FFFFFF)))
+    assert_equal(rtl_spans[1].color, -1)
+
+    # 3c. End-to-end `hud_subtitles` on valid SdfFont emits BOTH speaker-colored and body-colored glyph prims!
+    var subq = HudSubtitleQueue()
+    subq.push("Nadia", "Watch out!", Float32(4.0), sp_col)
+    sub_ctx.draw_list.clear()
+    var emitted = hud_subtitles(sub_ctx, subq, a11y)
+    assert_true(emitted > 0)
+    var speaker_glyphs = 0
+    var body_glyphs = 0
+    for pi in range(len(sub_ctx.draw_list.prims)):
+        ref pr = sub_ctx.draw_list.prims[pi]
+        if (pr.header & UInt32(0xF)) == PRIM_GLYPH:
+            if pr.fill_rgba8 == expected_sp_rgba:
+                speaker_glyphs += 1
+            elif pr.fill_rgba8 == expected_body_rgba:
+                body_glyphs += 1
+    assert_true(speaker_glyphs >= 5, "Expected speaker glyphs tinted with speaker accent color")
+    assert_true(body_glyphs >= 8, "Expected plain-text body glyphs to keep text_primary (zero speaker bleed!)")
+    _ = ANDROID_RUMBLE_TARGET_NONE
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -7819,6 +8226,8 @@ def main() raises:
     print("[PASS] (y) v19-B Apple GameController/CoreHaptics, Android AInputEvent Gamepad/Vibrator JNI, iOS Swapchain Recreate & CoreAudio Buffer Frame Size")
     test_v20b_mobile_trampolines_and_gamepad_metadata()
     print("[PASS] (z) v20-B Android pthread_create Trampoline, iOS UIApplicationMain Bootstrap & Multi-Slot Gamepad Vendor/Product Metadata")
+    test_v21b_per_controller_haptics_and_subtitle_richspan()
+    print("[PASS] (aa) v21-B Per-Controller Android/Apple Haptics (#035) & Subtitle RichSpan + Single-Pass Layout (#099)")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

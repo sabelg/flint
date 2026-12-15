@@ -2188,6 +2188,173 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
         )
         self.assertIn("FLINT_FUZZ_REQUIRE_CORPUS=1", ci_sh_src)
 
+    def test_v21b_cli_kits_and_ci_fuzz_coverage(self):
+        """Verifies v21-B (#036, #107):
+          1. `scaffold_project(..., template='plugin-kit')` directly emits `entry`, `[exports]`,
+             defaultable `KitPlugin.__init__`, and `kit_verify_self()` matching `flint_pkg.ensure_plugin_kit_scaffold`.
+          2. `_STUDIO_GAME_RUN_SH` (`tools/run.sh`) includes `-I .flint/packages` and per-kit `-I .flint/packages/*/src`.
+          3. `_cmd_test`, `_is_binary_fresh`, `_compile_mojo_incremental`, and `_stage_native_release_payload`
+             wire `flint_pkg.collect_kit_include_paths(project_dir)` and detect kit edits cleanly.
+          4. EVERY suite in `CORE_TEST_SUITES` (including `test_flint_v11g_studio_hardening` and
+             `test_flint_v11g_media_and_ui`) maps into `compute_ci_plan` and `tools/ci.sh` with zero omissions.
+          5. Editing `tests/fuzz_corpus/flpk_minimal.flpk` triggers `run_fuzz=True` in `compute_ci_plan`.
+        """
+        import flint_pkg
+
+        # 1. (#036) Direct `scaffold_project(..., template="plugin-kit")` parity with `ensure_plugin_kit_scaffold`
+        with tempfile.TemporaryDirectory(prefix="flint-v21b-kits-") as tmp:
+            base = Path(tmp)
+            kit_proj = base / "direct-kit"
+            rep = flint_cli.scaffold_project(kit_proj, template="plugin-kit", sdk_root=ROOT)
+            self.assertTrue(rep["ok"])
+            meta = flint_pkg.parse_flint_pkg_toml(kit_proj / "flint-pkg.toml")
+            self.assertEqual(meta["package"].get("entry"), "src/direct_kit/plugin.mojo")
+            self.assertEqual(meta["exports"].get("plugins"), ["KitPlugin"])
+            psrc = (kit_proj / "src" / "direct_kit" / "plugin.mojo").read_text(encoding="utf-8")
+            self.assertIn("def __init__(out self, enabled: Bool = True):", psrc)
+            self.assertIn("def kit_verify_self() -> Bool:", psrc)
+            ens = flint_pkg.ensure_plugin_kit_scaffold(kit_proj)
+            self.assertTrue(ens["ok"])
+            self.assertFalse(ens["updated"], f"scaffold_project should already match ensure_plugin_kit_scaffold: {ens}")
+
+            # 2. (#036) `_STUDIO_GAME_RUN_SH` passes bash -n and adds per-kit `-I .flint/packages/*/src`
+            game_proj = base / "kit-game"
+            flint_cli.scaffold_project(game_proj, template="studio-game", sdk_root=ROOT)
+            run_sh = game_proj / "tools" / "run.sh"
+            run_sh_txt = run_sh.read_text(encoding="utf-8")
+            self.assertIn(".flint/packages", run_sh_txt)
+            self.assertIn("${_kit_dir}/src", run_sh_txt)
+            bn = subprocess.run(["bash", "-n", str(run_sh)], capture_output=True, text=True, check=False)
+            self.assertEqual(bn.returncode, 0, bn.stderr)
+
+            # 3. (#036) Wire multi-file kit into project -> `_cmd_test`, `_is_binary_fresh`, `_compile_mojo_incremental`
+            multi_src = base / "demo-kit"
+            (multi_src / "src" / "demo_kit").mkdir(parents=True)
+            (multi_src / "flint-pkg.toml").write_text(
+                '[package]\nname = "demo-kit"\nversion = "1.0.0"\nlicense = "Apache-2.0"\n'
+                'flint_version = ">=5.0.0"\nzero_c_deps = true\ntargets = ["native"]\n'
+                'entry = "src/demo_kit/plugin.mojo"\n\n[exports]\nplugins = ["DemoKitPlugin"]\n\n[dependencies]\n',
+                encoding="utf-8",
+            )
+            (multi_src / "src" / "demo_kit" / "__init__.mojo").write_text('"""demo_kit"""\n', encoding="utf-8")
+            (multi_src / "src" / "demo_kit" / "helper.mojo").write_text("def kit_val() -> Int:\n    return 77\n", encoding="utf-8")
+            (multi_src / "src" / "demo_kit" / "plugin.mojo").write_text(
+                "from flint.app.engine_app import EngineApp, EnginePlugin\n"
+                "from demo_kit.helper import kit_val\n\n"
+                "struct DemoKitPlugin(EnginePlugin, Copyable, Movable):\n"
+                "    var v: Int\n"
+                "    def __init__(out self):\n        self.v = kit_val()\n"
+                "    def build(self, mut app: EngineApp):\n        _ = app\n\n"
+                "def kit_verify_self() -> Bool:\n    return DemoKitPlugin().v == 77\n",
+                encoding="utf-8",
+            )
+            add_r = flint_pkg.pkg_add(game_proj, f"path:{multi_src}")
+            self.assertTrue(add_r["ok"], add_r)
+            kit_src_inc = str((game_proj / ".flint" / "packages" / "demo-kit" / "src").resolve())
+
+            # `_cmd_test --dry-run --json` includes per-kit `-I` paths!
+            (game_proj / "tests").mkdir(exist_ok=True)
+            test_mojo = game_proj / "tests" / "test_uses_kit.mojo"
+            test_mojo.write_text(
+                "from demo_kit.helper import kit_val\n"
+                "from std.testing import assert_equal\n\n"
+                "def main() raises:\n    assert_equal(kit_val(), 77)\n",
+                encoding="utf-8",
+            )
+            tproc = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "test", "--project", str(game_proj), "--dry-run", "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(tproc.returncode, 0, tproc.stdout + tproc.stderr)
+            tdata = json.loads(tproc.stdout)
+            self.assertTrue(tdata["ok"])
+            t_cmd = tdata["tests"][0]["build_cmd"]
+            self.assertIn(kit_src_inc, t_cmd, f"Expected per-kit -I in flint test build_cmd: {t_cmd}")
+
+            # `_is_binary_fresh` invalidates when a kit helper `.mojo` is modified (mtime & SHA-256 modes!)
+            fake_bin = game_proj / "build" / "test_uses_kit"
+            fake_bin.parent.mkdir(parents=True, exist_ok=True)
+            fake_bin.write_bytes(b"ELF")
+            os.chmod(fake_bin, 0o755)
+            env_base = dict(os.environ)
+            Path(f"{fake_bin}.opt").write_text(flint_cli._compute_opt_tag("-O1", env_base, ROOT) + "\n", encoding="utf-8")
+            kit_helper_installed = game_proj / ".flint" / "packages" / "demo-kit" / "src" / "demo_kit" / "helper.mojo"
+            now = time.time()
+            os.utime(test_mojo, (now - 20, now - 20))
+            os.utime(kit_helper_installed, (now - 20, now - 20))
+            os.utime(fake_bin, (now - 5, now - 5))
+            kit_incs = flint_pkg.collect_kit_include_paths(game_proj)
+            flint_import_graph.write_hash_manifest(test_mojo, fake_bin, [ROOT / "src", game_proj / "src", *kit_incs], exclude_build_stamp=True, root=ROOT)
+            self.assertTrue(
+                flint_cli._is_binary_fresh(test_mojo, fake_bin, "-O1", env_base, now - 30, now - 30, root=ROOT, cwd=game_proj)
+            )
+            # Editing the kit helper MUST mark binary stale (both SHA-256 and mtime fallback)!
+            kit_helper_installed.write_text("def kit_val() -> Int:\n    return 88\n", encoding="utf-8")
+            os.utime(kit_helper_installed, (now + 10, now + 10))
+            self.assertFalse(
+                flint_cli._is_binary_fresh(test_mojo, fake_bin, "-O1", env_base, now - 30, now - 30, root=ROOT, cwd=game_proj),
+                "SHA-256 freshness MUST invalidate binary when an installed kit source changes",
+            )
+            env_naive = dict(env_base, FLINT_NAIVE_FRESHNESS="1")
+            Path(f"{fake_bin}.opt").write_text(flint_cli._compute_opt_tag("-O1", env_naive, ROOT) + "\n", encoding="utf-8")
+            self.assertFalse(
+                flint_cli._is_binary_fresh(test_mojo, fake_bin, "-O1", env_naive, now - 30, now - 30, root=ROOT, cwd=game_proj),
+                "mtime freshness fallback MUST invalidate binary when an installed kit source changes",
+            )
+
+            # `_stage_native_release_payload` stages gameplay.so cleanly on Linux when prebuilt (without flint.sh package)
+            lin_proj = base / "lin_stage_proj"
+            (lin_proj / "build").mkdir(parents=True)
+            (lin_proj / "build" / "lin_stage_proj").write_bytes(b"\x7fELF" + b"\x00" * 32)
+            os.chmod(lin_proj / "build" / "lin_stage_proj", 0o755)
+            (lin_proj / "build" / "gameplay.so").write_bytes(b"\x7fELF" + b"\x00" * 32)
+            cmds_l: List[List[str]] = []
+            exec_l: List[Dict[str, Any]] = []
+            l_res = flint_cli._stage_native_release_payload(
+                lin_proj, "lin_stage_proj", "lin-stage-proj", {}, None,
+                base / "l_out" / "bin", base / "l_out" / "lib", base / "l_out" / "assets",
+                ROOT, False, cmds_l, exec_l, target_os="linux",
+            )
+            self.assertTrue(l_res["binary_staged"])
+            self.assertTrue(l_res["gameplay_bundled"])
+            self.assertTrue((base / "l_out" / "lib" / "gameplay.so").is_file())
+
+        # 4. (#107) EVERY suite in CORE_TEST_SUITES maps into compute_ci_plan AND tools/ci.sh (zero silent omissions!)
+        core_suites = flint_import_graph._parse_core_suites(ROOT)
+        self.assertGreaterEqual(len(core_suites), 15)
+        self.assertIn("test_flint_v11g_studio_hardening", core_suites)
+        self.assertIn("test_flint_v11g_media_and_ui", core_suites)
+
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("test_flint_v11g_studio_hardening", ci_sh_src)
+        self.assertIn("test_flint_v11g_media_and_ui", ci_sh_src)
+        self.assertIn("tests/test_flint_v*_*.mojo", ci_sh_src)
+
+        for suite_name in core_suites:
+            plan = flint_import_graph.compute_ci_plan(
+                root=ROOT, changed_files=[f"tests/{suite_name}.mojo"], base_ref="HEAD"
+            )
+            self.assertTrue(plan["ok"])
+            self.assertIn(suite_name, plan["impacted_core_suites"], f"CORE_TEST_SUITES entry missing from impacted_core_suites: {suite_name}")
+            self.assertTrue(
+                len(plan["ci_suite_tokens"]) > 0,
+                f"CORE_TEST_SUITES entry '{suite_name}' silently dropped from ci_suite_tokens!",
+            )
+            if suite_name == "test_flint_v11g_studio_hardening":
+                self.assertIn("v11g_studio_hardening", plan["ci_suite_tokens"])
+            elif suite_name == "test_flint_v11g_media_and_ui":
+                self.assertIn("v11g_media_and_ui", plan["ci_suite_tokens"])
+
+        # 5. (#107) Editing tests/fuzz_corpus/flpk_minimal.flpk triggers run_fuzz=True
+        fuzz_plan = flint_import_graph.compute_ci_plan(
+            root=ROOT, changed_files=["tests/fuzz_corpus/flpk_minimal.flpk"], base_ref="HEAD"
+        )
+        self.assertTrue(fuzz_plan["ok"])
+        self.assertTrue(fuzz_plan["run_fuzz"], "Editing tests/fuzz_corpus/flpk_minimal.flpk MUST set run_fuzz=True")
+
 
 if __name__ == "__main__":
     unittest.main()

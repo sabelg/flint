@@ -476,7 +476,7 @@ def compute_ci_plan(
 
     core_suite_names = _parse_core_suites(resolved_root)
     studio_suite_names = _parse_studio_suites(resolved_root)
-    v5_files = sorted((resolved_root / "tests").glob("test_flint_v[56]_*.mojo"))
+    v5_files = sorted((resolved_root / "tests").glob("test_flint_v*_*.mojo"))
     lab_files = sorted((resolved_root / "labs").glob("lab_*.mojo"))
 
     full_rebuild_triggers = (
@@ -544,6 +544,7 @@ def compute_ci_plan(
         or c.startswith("src/flint/net/")
         or c.startswith("src/flint/procedural/dxf")
         or c.startswith("src/flint/studio/mp4")
+        or c.startswith("tests/fuzz_corpus/")
         or c == "tools/fuzz_tool.mojo"
         for c in norm_changed
     )
@@ -573,7 +574,7 @@ def compute_ci_plan(
         est_min += 1.0
     est_min = round(est_min, 2)
 
-    # Map impacted suites into `FLINT_CI_SUITES` short names matching `tools/ci.sh`.
+    # Map impacted suites into `FLINT_CI_SUITES` short names matching `tools/ci.sh` (zero silent omissions, #107).
     ci_suite_tokens: List[str] = []
     core_to_ci = {
         "test_embedded_ide": "embedded_ide",
@@ -582,12 +583,20 @@ def compute_ci_plan(
         "test_flint": "unit_vulkan",
         "test_e2e": "e2e",
         "test_flint_v6_build_dx_ci": "v6_build_dx_ci",
+        "test_flint_v11g_studio_hardening": "v11g_studio_hardening",
+        "test_flint_v11g_media_and_ui": "v11g_media_and_ui",
     }
     for c in sorted(impacted_core):
         if c in core_to_ci:
             ci_suite_tokens.append(core_to_ci[c])
+        elif c.startswith("test_flint_"):
+            ci_suite_tokens.append(c.removeprefix("test_flint_"))
+        else:
+            ci_suite_tokens.append(c.removeprefix("test_"))
     for v in sorted(impacted_v5):
-        if v.startswith("test_flint_"):
+        if v == "test_flint_v6_build_dx_ci":
+            ci_suite_tokens.append("v6_build_dx_ci")
+        elif v.startswith("test_flint_"):
             ci_suite_tokens.append(v.removeprefix("test_flint_"))
     for s in sorted(impacted_studio):
         ci_suite_tokens.append(s.removeprefix("test_"))

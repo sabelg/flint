@@ -1464,8 +1464,16 @@ struct IosWindow(WindowBackend):
         duration_ms: Int = 150,
         slot: Int = 0,
     ) -> Bool:
-        """Dispatches dual-motor rumble to an iOS `GCController` via `CoreHaptics` (#035)."""
+        """Dispatches per-slot dual-motor rumble to an iOS `GCController` via `CoreHaptics` (#035)."""
         return self.game_controllers.set_rumble(low, high, duration_ms, slot)
+
+    def stop_gamepad_rumble(mut self, slot: Int = 0):
+        """Cleanly stops & tears down the per-slot `CHHapticEngine` handle for `slot` (#035)."""
+        self.game_controllers.stop_and_release_slot_engine(slot)
+
+    def gamepad_haptic_engine(self, slot: Int = 0) -> UInt64:
+        """Returns the active per-slot `CHHapticEngine` handle (`slot_engines[slot]`, #035)."""
+        return self.game_controllers.slot_engine(slot)
 
     def gamepad_vendor_id(self, slot: Int = 0) -> UInt16:
         """Returns the USB vendor ID for the controller in `slot` (#035)."""

@@ -1077,6 +1077,11 @@ def _read_f32_le(buf: List[UInt8], offset: Int) -> Float32:
     return Pointer(to=bits).unsafe_bitcast[Float32]()[unsafe_offset=0]
 
 
+comptime ANDROID_RUMBLE_TARGET_NONE: Int = 0
+comptime ANDROID_RUMBLE_TARGET_CONTROLLER: Int = 1
+comptime ANDROID_RUMBLE_TARGET_PHONE_FALLBACK: Int = 2
+
+
 struct AndroidWindow(WindowBackend):
     """Pure-Mojo Android NDK `ANativeActivity` + `ALooper` + `AInputQueue` + `ASensorManager` + `VK_KHR_android_surface` backend."""
     var lib_android: Int
@@ -1170,6 +1175,10 @@ struct AndroidWindow(WindowBackend):
     var jni_clipboard_get_count: Int
     var jni_clipboard_set_count: Int
     var jni_vibrator_dispatch_count: Int
+    var controller_vibrator_dispatch_count: Int
+    var phone_vibrator_fallback_count: Int
+    var last_rumble_target_kind: Int
+    var last_rumble_device_id: Int
     var rumble_dispatch_count: Int
     var last_rumble_low: Float32
     var last_rumble_high: Float32
@@ -1272,6 +1281,10 @@ struct AndroidWindow(WindowBackend):
         self.jni_clipboard_get_count = 0
         self.jni_clipboard_set_count = 0
         self.jni_vibrator_dispatch_count = 0
+        self.controller_vibrator_dispatch_count = 0
+        self.phone_vibrator_fallback_count = 0
+        self.last_rumble_target_kind = ANDROID_RUMBLE_TARGET_NONE
+        self.last_rumble_device_id = -1
         self.rumble_dispatch_count = 0
         self.last_rumble_low = Float32(0.0)
         self.last_rumble_high = Float32(0.0)
@@ -1376,6 +1389,10 @@ struct AndroidWindow(WindowBackend):
         self.jni_clipboard_get_count = existing.jni_clipboard_get_count
         self.jni_clipboard_set_count = existing.jni_clipboard_set_count
         self.jni_vibrator_dispatch_count = existing.jni_vibrator_dispatch_count
+        self.controller_vibrator_dispatch_count = existing.controller_vibrator_dispatch_count
+        self.phone_vibrator_fallback_count = existing.phone_vibrator_fallback_count
+        self.last_rumble_target_kind = existing.last_rumble_target_kind
+        self.last_rumble_device_id = existing.last_rumble_device_id
         self.rumble_dispatch_count = existing.rumble_dispatch_count
         self.last_rumble_low = existing.last_rumble_low
         self.last_rumble_high = existing.last_rumble_high
@@ -2660,9 +2677,10 @@ struct AndroidWindow(WindowBackend):
         self.pending_gamepad_events.append(AndroidGamepadEvent(slot, False, Int32(keycode), Float32(0.0), down))
 
     def set_gamepad_rumble(mut self, low: Float32, high: Float32, duration_ms: Int = 150, slot: Int = 0) -> Bool:
-        """Triggers Android haptic feedback via JNI `Context.getSystemService("vibrator")` ->
-        `VibrationEffect.createOneShot(duration_ms, amplitude)` (API 26+) with `Vibrator.vibrate(long)`
-        fallback and `Vibrator.cancel()` when intensity/duration is 0 (#035)."""
+        """Triggers per-controller Android haptic feedback via JNI
+        `InputDevice.getDevice(gamepad_device_ids[slot]).getVibratorManager()` (API 31+) /
+        `getVibrator()`, falling back to `Context.getSystemService("vibrator")` ONLY when no
+        controller vibrator exists, and tracking `last_rumble_target_kind` (#035)."""
         if slot < 0 or slot >= MAX_PADS:
             return False
         var c_low = max(Float32(0.0), min(Float32(1.0), low)) if isfinite(low) else Float32(0.0)
@@ -2675,27 +2693,108 @@ struct AndroidWindow(WindowBackend):
         self.slot_rumble_high[slot] = c_high
         self.slot_rumble_duration_ms[slot] = c_dur
         self.rumble_dispatch_count += 1
+        var dev_id = self.gamepad_device_ids[slot]
+        self.last_rumble_device_id = dev_id
+        self.last_rumble_target_kind = ANDROID_RUMBLE_TARGET_NONE
         var strength = max(c_low, c_high)
-        if self.contract.java_vm_ptr == 0 or self.activity_clazz_ptr == 0:
+        if self.contract.java_vm_ptr == 0:
             return False
         var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
         var env = att[0]
         var did_attach = att[1]
         self.jni_last_attached = did_attach
         var dispatched = False
+        var target_kind = ANDROID_RUMBLE_TARGET_NONE
         if env != 0:
             var env_vtbl = _jni_vtbl_ptr(env)
             if env_vtbl != 0:
-                var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
-                var mid_get_svc = _jni_get_method_id(
-                    env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
-                )
-                var svc_name = _jni_new_string_utf(env, env_vtbl, "vibrator")
-                var svc_args = List[Int64](length=1, fill=Int64(svc_name))
-                var vib = _jni_call_obj_a(
-                    env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr())
-                )
-                _ = len(svc_args)
+                var vib = UInt64(0)
+                # 1. Prefer per-controller vibrator via InputDevice.getDevice(deviceId) (#035)
+                if dev_id >= 0:
+                    var dev_cls = _jni_find_class(env, env_vtbl, "android/view/InputDevice")
+                    if dev_cls != 0:
+                        var mid_get = _jni_get_static_method_id(
+                            env, env_vtbl, dev_cls, "getDevice", "(I)Landroid/view/InputDevice;"
+                        )
+                        var dev_args = List[Int64](length=1, fill=Int64(dev_id))
+                        var dev_obj = _jni_call_static_obj_a(
+                            env, env_vtbl, dev_cls, mid_get, Int(dev_args.unsafe_ptr())
+                        )
+                        _ = len(dev_args)
+                        if dev_obj != 0:
+                            # API 31+: InputDevice.getVibratorManager().getDefaultVibrator()
+                            if self.contract.api_level >= 31:
+                                var mid_vmgr = _jni_get_method_id(
+                                    env, env_vtbl, dev_cls, "getVibratorManager", "()Landroid/os/VibratorManager;"
+                                )
+                                if mid_vmgr != 0:
+                                    var vib_mgr = _jni_call_obj_a(env, env_vtbl, dev_obj, mid_vmgr, 0)
+                                    if vib_mgr != 0:
+                                        var vmgr_cls = _jni_get_object_class(env, env_vtbl, vib_mgr)
+                                        var mid_def_vib = _jni_get_method_id(
+                                            env, env_vtbl, vmgr_cls, "getDefaultVibrator", "()Landroid/os/Vibrator;"
+                                        )
+                                        if mid_def_vib != 0:
+                                            var cand_vib = _jni_call_obj_a(env, env_vtbl, vib_mgr, mid_def_vib, 0)
+                                            if cand_vib != 0:
+                                                var cv_cls = _jni_get_object_class(env, env_vtbl, cand_vib)
+                                                var mid_has = _jni_get_method_id(
+                                                    env, env_vtbl, cv_cls, "hasVibrator", "()Z"
+                                                )
+                                                var has_v = True
+                                                if mid_has != 0:
+                                                    has_v = _jni_call_bool_a(env, env_vtbl, cand_vib, mid_has, 0)
+                                                _jni_del_local(env, env_vtbl, cv_cls)
+                                                if has_v:
+                                                    vib = cand_vib
+                                                    target_kind = ANDROID_RUMBLE_TARGET_CONTROLLER
+                                                else:
+                                                    _jni_del_local(env, env_vtbl, cand_vib)
+                                        _jni_del_local(env, env_vtbl, vmgr_cls)
+                                        _jni_del_local(env, env_vtbl, vib_mgr)
+                            # API < 31 or fallback when getVibratorManager() unavailable: InputDevice.getVibrator()
+                            if vib == 0:
+                                var mid_get_vib = _jni_get_method_id(
+                                    env, env_vtbl, dev_cls, "getVibrator", "()Landroid/os/Vibrator;"
+                                )
+                                if mid_get_vib != 0:
+                                    var cand_vib = _jni_call_obj_a(env, env_vtbl, dev_obj, mid_get_vib, 0)
+                                    if cand_vib != 0:
+                                        var cv_cls = _jni_get_object_class(env, env_vtbl, cand_vib)
+                                        var mid_has = _jni_get_method_id(
+                                            env, env_vtbl, cv_cls, "hasVibrator", "()Z"
+                                        )
+                                        var has_v = True
+                                        if mid_has != 0:
+                                            has_v = _jni_call_bool_a(env, env_vtbl, cand_vib, mid_has, 0)
+                                        _jni_del_local(env, env_vtbl, cv_cls)
+                                        if has_v:
+                                            vib = cand_vib
+                                            target_kind = ANDROID_RUMBLE_TARGET_CONTROLLER
+                                        else:
+                                            _jni_del_local(env, env_vtbl, cand_vib)
+                            _jni_del_local(env, env_vtbl, dev_obj)
+                        _jni_del_local(env, env_vtbl, dev_cls)
+                        _jni_clear_exception(env, env_vtbl)
+
+                # 2. Fallback to phone Vibrator service ONLY when no controller vibrator exists (#035)
+                if vib == 0 and self.activity_clazz_ptr != 0:
+                    var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+                    var mid_get_svc = _jni_get_method_id(
+                        env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
+                    )
+                    var svc_name = _jni_new_string_utf(env, env_vtbl, "vibrator")
+                    var svc_args = List[Int64](length=1, fill=Int64(svc_name))
+                    vib = _jni_call_obj_a(
+                        env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr())
+                    )
+                    _ = len(svc_args)
+                    if vib != 0:
+                        target_kind = ANDROID_RUMBLE_TARGET_PHONE_FALLBACK
+                    _jni_del_local(env, env_vtbl, svc_name)
+                    _jni_del_local(env, env_vtbl, act_cls)
+
+                # 3. Dispatch vibrate / cancel on the resolved Vibrator handle
                 if vib != 0:
                     var vib_cls = _jni_get_object_class(env, env_vtbl, vib)
                     if c_dur <= 0 or strength <= Float32(1.0e-4):
@@ -2746,11 +2845,14 @@ struct AndroidWindow(WindowBackend):
                     _jni_del_local(env, env_vtbl, vib_cls)
                     _jni_del_local(env, env_vtbl, vib)
                 _jni_clear_exception(env, env_vtbl)
-                _jni_del_local(env, env_vtbl, svc_name)
-                _jni_del_local(env, env_vtbl, act_cls)
             _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
         if dispatched:
             self.jni_vibrator_dispatch_count += 1
+            self.last_rumble_target_kind = target_kind
+            if target_kind == ANDROID_RUMBLE_TARGET_CONTROLLER:
+                self.controller_vibrator_dispatch_count += 1
+            elif target_kind == ANDROID_RUMBLE_TARGET_PHONE_FALLBACK:
+                self.phone_vibrator_fallback_count += 1
         return dispatched
 
     def drain_text_input(mut self) -> String:

@@ -18,13 +18,18 @@ from flint.core.cvars import CVarRegistry
 from flint.input.input_map import InputMap
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
+    RichLayout,
+    RichShapedLayout,
+    RichSpan,
     SPAN_BUTTON,
+    SPAN_TEXT,
     layout_rich,
     layout_rich_shaped,
     parse_rich,
     resolve_rich_button_prompt,
 )
 from flint.ui.button_glyphs import (
+    ACTION_NONE,
     CTRL_SYM_NONE,
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
@@ -371,6 +376,24 @@ def _wrap_subtitle_words(mut ctx: UiContext, text: String, font_px: Float32, max
     return out^
 
 
+def build_subtitle_rich_spans(
+    entry: HudSubtitleEntry,
+    a11y: HudAccessibilityConfig,
+    ctx: UiContext,
+) -> List[RichSpan]:
+    """Builds subtitle `RichSpan`s with an explicit accent-colored speaker `RichSpan` prepended
+    ahead of `parse_rich(entry.text, ...)` so speaker color never bleeds into plain-text body runs
+    and stays bound to the speaker across BiDi/RTL reordering (#099)."""
+    var spans = List[RichSpan]()
+    if entry.speaker.byte_length() > 0:
+        var sp_rgb = Int(a11y.accent_color(entry.speaker_color_rgba) & UInt32(0x00FFFFFF))
+        spans.append(RichSpan(SPAN_TEXT, entry.speaker + ": ", sp_rgb, -1, 100, ACTION_NONE))
+    var body_spans = parse_rich(entry.text, ctx.action_prompts, ctx.action_glyphs)
+    for si in range(len(body_spans)):
+        spans.append(body_spans[si])
+    return spans^
+
+
 def hud_subtitles(
     mut ctx: UiContext,
     queue: HudSubtitleQueue,
@@ -408,6 +431,7 @@ def hud_subtitles(
 
     # Route through `layout_rich_shaped` whenever a TrueType/shaper font is active so BiDi/RTL,
     # CJK line breaking, and inline `[btn=...]` prompts render accurately in subtitles.
+    # Parse & shape each entry ONCE per frame and reuse the cached `RichShapedLayout` (#099).
     if ctx.font.valid and (ctx.font.has_source or len(ctx.font.fallbacks) > 0):
         ctx.font.sync_shaper()
         var has_display = ctx.display_font.valid
@@ -416,20 +440,17 @@ def hud_subtitles(
         var max_w = Float32(120.0)
         var total_h = Float32(0.0)
         var entry_heights = List[Float32]()
-        var entry_layouts = List[Int]()
-        var markups = List[String]()
+        var layouts = List[RichShapedLayout]()
         for i in range(len(queue.entries)):
             ref e = queue.entries[i]
-            var markup = (e.speaker + ": " + e.text) if e.speaker.byte_length() > 0 else e.text
-            markups.append(markup)
-            var spans = parse_rich(markup, ctx.action_prompts, ctx.action_glyphs)
+            var spans = build_subtitle_rich_spans(e, a11y, ctx)
             var rls = layout_rich_shaped(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
             if rls.width > max_w:
                 max_w = rls.width
             var eh = max(line_h, rls.height)
             entry_heights.append(eh)
             total_h += eh
-            entry_layouts.append(i)
+            layouts.append(rls^)
         var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
         var box_h = max(line_h, total_h) + pad_y * Float32(2.0)
         var bx = ox + (sw - box_w) * Float32(0.5)
@@ -439,9 +460,8 @@ def hud_subtitles(
             Float32(8.0), Float32(1.45), Float32(0.02), Float32(8.0), Float32(0.0),
         )
         var cy = by + pad_y
-        for i in range(len(entry_layouts)):
-            var spans = parse_rich(markups[i], ctx.action_prompts, ctx.action_glyphs)
-            var rls = layout_rich_shaped(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display else layout_rich_shaped(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+        for i in range(len(layouts)):
+            ref rls = layouts[i]
             for ri in range(len(rls.runs)):
                 ref run = rls.runs[ri]
                 var rx = bx + pad_x + run.x
@@ -452,8 +472,6 @@ def hud_subtitles(
                     var col = a11y.text_primary()
                     if run.color >= 0:
                         col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
-                    elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
-                        col = a11y.accent_color(queue.entries[i].speaker_color_rgba)
                     if run.face == 1 and has_display:
                         UiContext._emit_shaped_glyphs(ctx.draw_list, ctx.font_slot, ctx.display_font, run.glyphs, rx, cy + run.baseline, run.px, col)
                     else:
@@ -461,25 +479,24 @@ def hud_subtitles(
             cy += entry_heights[i]
         return len(ctx.draw_list.prims) - start_prims
 
-    # Pre-baked SdfFont / headless fallback: still route through `parse_rich` so inline `[btn=...]`
-    # prompts and `[color=#...]` spans work identically without leaking raw markup tokens.
+    # Pre-baked SdfFont / headless fallback: route through `build_subtitle_rich_spans` + `layout_rich`
+    # ONCE per frame and reuse the cached `RichLayout` across box measurement and drawing (#099).
     var has_display_fb = ctx.display_font.valid
     if ctx.font.valid:
         var max_w_pb = Float32(120.0)
         var total_h_pb = Float32(0.0)
         var entry_heights_pb = List[Float32]()
-        var markups_pb = List[String]()
+        var layouts_pb = List[RichLayout]()
         for i in range(len(queue.entries)):
             ref e = queue.entries[i]
-            var markup = (e.speaker + ": " + e.text) if e.speaker.byte_length() > 0 else e.text
-            markups_pb.append(markup)
-            var spans = parse_rich(markup, ctx.action_prompts, ctx.action_glyphs)
+            var spans = build_subtitle_rich_spans(e, a11y, ctx)
             var rl = layout_rich(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display_fb else layout_rich(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
             if rl.width > max_w_pb:
                 max_w_pb = rl.width
             var eh = max(line_h, rl.height)
             entry_heights_pb.append(eh)
             total_h_pb += eh
+            layouts_pb.append(rl^)
         var box_w_pb = min(sw - Float32(32.0), max_w_pb + pad_x * Float32(2.0))
         var box_h_pb = max(line_h, total_h_pb) + pad_y * Float32(2.0)
         var bx_pb = ox + (sw - box_w_pb) * Float32(0.5)
@@ -489,9 +506,8 @@ def hud_subtitles(
             Float32(8.0), Float32(1.45), Float32(0.02), Float32(8.0), Float32(0.0),
         )
         var cy_pb = by_pb + pad_y
-        for i in range(len(markups_pb)):
-            var spans = parse_rich(markups_pb[i], ctx.action_prompts, ctx.action_glyphs)
-            var rl = layout_rich(spans, ctx.font, ctx.display_font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout) if has_display_fb else layout_rich(spans, ctx.font, ctx.font, font_px, 0, max_text_w, 0, ctx.from_pad, ctx.pad_sony, pad_layout=eff_layout)
+        for i in range(len(layouts_pb)):
+            ref rl = layouts_pb[i]
             for ri in range(len(rl.runs)):
                 ref run = rl.runs[ri]
                 var rx = bx_pb + pad_x + run.x
@@ -502,8 +518,6 @@ def hud_subtitles(
                     var col = a11y.text_primary()
                     if run.color >= 0:
                         col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
-                    elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
-                        col = a11y.accent_color(queue.entries[i].speaker_color_rgba)
                     ctx._draw_text(run.text, rx, ry, run.px, col)
             cy_pb += entry_heights_pb[i]
         return len(ctx.draw_list.prims) - start_prims

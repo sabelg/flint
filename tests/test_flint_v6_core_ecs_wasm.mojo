@@ -79,6 +79,7 @@ from flint.app.mod_sandbox import (
     verify_flmod_manifest_ed25519,
 )
 from flint.app.game_runtime import (
+    GamePresentPlugin,
     GamePresentStateResource,
     GameRuntimeConfig,
     GameUiContextResource,
@@ -119,7 +120,17 @@ from flint.core.build_info import (
     parse_macho_flint_stamp,
     parse_pe_flint_stamp,
 )
-from flint.devtools.overlays import KEY_C, KEY_F5, KEY_GRAVE, KEY_LEFT_CTRL, KEY_V, console_caret_x
+from flint.devtools.overlays import (
+    KEY_C,
+    KEY_F5,
+    KEY_GRAVE,
+    KEY_LEFT_CTRL,
+    KEY_V,
+    console_caret_x,
+    console_caret_x_font,
+)
+from flint.render.font import Glyph, SdfFont
+from flint.ui.draw_list import UiDrawList
 from flint.devtools.tweaks import TWEAK_KEY_TOGGLE, TweakPanel
 from flint.input.input_map import (
     ACTION_AXIS1D,
@@ -5700,6 +5711,140 @@ def test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble() raises:
     print("  [PASS] (21) v20-B: GamePresentPlugin Auto-Inserted FlintDevOverlays/TweakPanel (#026) & Live Runtime Gamepad Rumble -> Cocoa/iOS/Android (#035)")
 
 
+def _make_v21b_proportional_font() -> SdfFont:
+    """Constructs a deterministic proportional `SdfFont` (`i` narrow, `M` wide, `é` mid) for caret tests."""
+    var f = SdfFont()
+    f.valid = True
+    f.bake_px = Float32(20.0)
+    f.ascent = Float32(16.0)
+    f.descent = Float32(-4.0)
+    f.line_height = Float32(22.0)
+    f.atlas_width = 64
+    f.atlas_height = 64
+    f.lookup = List[Int](length=512, fill=-1)
+    var codes = List[Int]()
+    var advs = List[Float32]()
+    codes.append(63); advs.append(Float32(10.0))   # '?' fallback
+    codes.append(32); advs.append(Float32(6.0))    # ' '
+    codes.append(62); advs.append(Float32(12.0))   # '>'
+    codes.append(105); advs.append(Float32(5.0))   # 'i' (narrow)
+    codes.append(77); advs.append(Float32(18.0))   # 'M' (wide)
+    codes.append(99); advs.append(Float32(10.0))   # 'c'
+    codes.append(97); advs.append(Float32(11.0))   # 'a'
+    codes.append(102); advs.append(Float32(7.0))   # 'f'
+    codes.append(0xE9); advs.append(Float32(11.0)) # 'é' (U+00E9, 2-byte UTF-8)
+    for k in range(len(codes)):
+        var g = Glyph()
+        g.x = k * 4
+        g.y = 0
+        g.w = 4
+        g.h = 12
+        g.advance = advs[k]
+        f.lookup[codes[k]] = len(f.glyphs)
+        f.glyphs.append(g)
+    return f^
+
+
+def test_pillar22_v21b_dev_overlays_opt_out_and_proportional_caret() raises:
+    """Verifies v21-B (#026):
+      1. `GameRuntimeConfig(..., dev_overlays=False)` and `GamePresentPlugin(..., dev_overlays=False)`
+         cleanly opt out of auto-inserted `FlintDevOverlays` / `TweakPanel` for shipping release builds.
+      2. `console_caret_x_font(origin_x, line, cursor_byte, font, size_px)` measures proportional UTF-8
+         prefix widths via `font.measure(...)`, snaps mid-codepoint offsets safely, falls back to fixed-width
+         `console_caret_x` when invalid, and is wired into `FlintDevOverlays.render_ui` when `SdfFont` is active.
+    """
+    # 1. Shipping opt-out via GameRuntimeConfig(dev_overlays=False)
+    var ship_app = EngineApp(AppConfig(title="v21b-ship", headless=True, worker_threads=0))
+    add_game_plugins(
+        ship_app,
+        GameRuntimeConfig(
+            title="v21b-ship",
+            width=640,
+            height=360,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+            dev_overlays=False,
+        ),
+    )
+    assert_false(ship_app.resources.has[FlintDevOverlays]())
+    assert_false(ship_app.resources.has[TweakPanel]())
+    ship_app.startup()
+
+    # Pressing `~` or F6 in a shipping build MUST NOT open overlays or emit primitives
+    var inp_p = ship_app.resources.get_ptr_mut[InputStateResource]().value()
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_GRAVE, True)
+    inp_p[unsafe_offset=0].input.set_key(TWEAK_KEY_TOGGLE, True)
+    ship_app.step_one_frame(Float32(1.0 / 60.0))
+    var st_p = ship_app.resources.get_ptr[GamePresentStateResource]().value()
+    assert_equal(st_p[unsafe_offset=0].dev_overlays_pumped_frames, 0)
+    assert_equal(st_p[unsafe_offset=0].dev_overlay_primitives_emitted, 0)
+    ship_app.shutdown()
+
+    # Direct GamePresentPlugin(dev_overlays=False) opt-out
+    var direct_app = EngineApp(AppConfig(title="v21b-direct", headless=True, worker_threads=0))
+    direct_app.add_plugin(GamePresentPlugin(dev_overlays=False))
+    assert_false(direct_app.resources.has[FlintDevOverlays]())
+    assert_false(direct_app.resources.has[TweakPanel]())
+    direct_app.shutdown()
+
+    # 2. Proportional `console_caret_x_font` + UTF-8 snapping + bitmap fallback + render_ui wiring
+    var pfont = _make_v21b_proportional_font()
+    # "> " = 12 + 6 = 18 px; "> iii" = 18 + 15 = 33 px; "> MMM" = 18 + 54 = 72 px
+    var x_empty = console_caret_x_font(18, "iii", 0, pfont, Float32(20.0))
+    var x_iii = console_caret_x_font(18, "iii", 3, pfont, Float32(20.0))
+    var x_mmm = console_caret_x_font(18, "MMM", 3, pfont, Float32(20.0))
+    assert_equal(x_empty, 18 + 18)
+    assert_equal(x_iii, 18 + 33)
+    assert_equal(x_mmm, 18 + 72)
+    assert_true(x_iii < x_mmm)
+
+    # UTF-8 multi-byte "café" (5 bytes): "> café" = 18 + 10 + 11 + 7 + 11 = 57 px; mid-byte 4 snaps to "caf" (46 px)
+    var s_cafe = String("café")
+    assert_equal(console_caret_x_font(18, s_cafe, 5, pfont, Float32(20.0)), 18 + 57)
+    assert_equal(console_caret_x_font(18, s_cafe, 4, pfont, Float32(20.0)), 18 + 46)
+
+    # Invalid SdfFont falls back cleanly to fixed-width `console_caret_x`
+    var inv_font = SdfFont()
+    assert_equal(
+        console_caret_x_font(18, s_cafe, 5, inv_font, Float32(20.0)),
+        console_caret_x(18, s_cafe, 5, 2),
+    )
+
+    # `FlintDevOverlays.render_ui` with active `SdfFont` emits caret rect at proportional `console_caret_x_font` X!
+    var ov = FlintDevOverlays()
+    ov.console.open = True
+    ov.console.line = String("iii")
+    ov.console.cursor = 3
+    var ui_prop = UiDrawList()
+    _ = ov.render_ui(ui_prop, 640, 360, font_slot=0, font=pfont)
+    # Last rect emitted for the console prompt is the 2x16 caret rect
+    var found_prop_caret = False
+    for pi in range(len(ui_prop.prims)):
+        ref pr = ui_prop.prims[pi]
+        var pw = pr.x1 - pr.x0
+        var ph = pr.y1 - pr.y0
+        if abs(pw - Float32(2.0)) < Float32(0.1) and abs(ph - Float32(16.0)) < Float32(0.1):
+            assert_true(abs(pr.x0 - Float32(x_iii)) < Float32(0.5))
+            found_prop_caret = True
+    assert_true(found_prop_caret)
+
+    # Without active `SdfFont`, `render_ui` keeps fixed-width `console_caret_x` fallback
+    var ui_bmp = UiDrawList()
+    _ = ov.render_ui(ui_bmp, 640, 360, font_slot=-1, font=inv_font)
+    var expected_bmp_x = console_caret_x(18, "iii", 3, 2)
+    var found_bmp_caret = False
+    for pi in range(len(ui_bmp.prims)):
+        ref pr = ui_bmp.prims[pi]
+        var pw = pr.x1 - pr.x0
+        var ph = pr.y1 - pr.y0
+        if abs(pw - Float32(2.0)) < Float32(0.1) and abs(ph - Float32(16.0)) < Float32(0.1):
+            assert_true(abs(pr.x0 - Float32(expected_bmp_x)) < Float32(0.5))
+            found_bmp_caret = True
+    assert_true(found_bmp_caret)
+    print("  [PASS] (22) v21-B: dev_overlays Shipping Opt-Out & Proportional SdfFont Caret (#026)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -5723,4 +5868,5 @@ def main() raises:
     test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload()
     test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate()
     test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble()
+    test_pillar22_v21b_dev_overlays_opt_out_and_proportional_caret()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

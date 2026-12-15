@@ -147,6 +147,7 @@ struct GameRuntimeConfig(Copyable, Movable):
     var project_root: String
     var dev_mode: Bool
     var packaged: Bool
+    var dev_overlays: Bool
     var plugin_trust_root: String
     var plugin_ed25519_pubkey_hex: String
 
@@ -167,6 +168,7 @@ struct GameRuntimeConfig(Copyable, Movable):
         project_root: String = ".",
         dev_mode: Bool = False,
         packaged: Bool = False,
+        dev_overlays: Bool = True,
         plugin_trust_root: String = "",
         plugin_ed25519_pubkey_hex: String = "",
     ):
@@ -185,6 +187,7 @@ struct GameRuntimeConfig(Copyable, Movable):
         self.project_root = project_root
         self.dev_mode = dev_mode
         self.packaged = packaged
+        self.dev_overlays = dev_overlays
         self.plugin_trust_root = plugin_trust_root
         self.plugin_ed25519_pubkey_hex = plugin_ed25519_pubkey_hex
 
@@ -372,6 +375,7 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
             vsync=cfg.vsync,
             cvars_cfg_path=cfg_cvar_path,
             auto_save_cvars=auto_save_cfg,
+            dev_overlays=cfg.dev_overlays,
         )
     )
     _ = register_installed_kit_plugins(app, cfg.project_root)
@@ -1938,16 +1942,19 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
     var vsync: Bool
     var cvars_cfg_path: String
     var auto_save_cvars: Bool
+    var dev_overlays: Bool
 
     def __init__(
         out self,
         vsync: Bool = True,
         cvars_cfg_path: String = "cvars.cfg",
         auto_save_cvars: Bool = True,
+        dev_overlays: Bool = True,
     ):
         self.vsync = vsync
         self.cvars_cfg_path = cvars_cfg_path
         self.auto_save_cvars = auto_save_cvars
+        self.dev_overlays = dev_overlays
 
     def build(self, mut app: EngineApp):
         if not app.resources.has[CVarRegistry]():
@@ -1958,10 +1965,11 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             app.insert_resource[HudAccessibilityResource](HudAccessibilityResource())
         if not app.resources.has[SpeechQueueResource]():
             app.insert_resource[SpeechQueueResource](SpeechQueueResource())
-        if not app.resources.has[FlintDevOverlays]():
-            app.insert_resource[FlintDevOverlays](FlintDevOverlays())
-        if not app.resources.has[TweakPanel]():
-            app.insert_resource[TweakPanel](TweakPanel())
+        if self.dev_overlays:
+            if not app.resources.has[FlintDevOverlays]():
+                app.insert_resource[FlintDevOverlays](FlintDevOverlays())
+            if not app.resources.has[TweakPanel]():
+                app.insert_resource[TweakPanel](TweakPanel())
         var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
         var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
         if cv_opt and st_opt:
@@ -2052,14 +2060,15 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 ui_res.applied_locale = st.applied_ui_language
                 sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
                 sync_ui_context_insets(st, ui_res.ui, app.resources.get_ptr_mut[WindowStateResource]())
-            var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
-            var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
-            if ov_opt:
-                ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
+            if self.dev_overlays:
+                var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
+                var tw_opt = app.resources.get_ptr_mut[TweakPanel]()
+                if ov_opt:
+                    ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
+                    if tw_opt:
+                        ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
                 if tw_opt:
-                    ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
-            if tw_opt:
-                _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
+                    _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
         # Wire GPU pass profiling onto EngineApp's live ProfileTimeline (#024).
         _ = attach_renderer_profile_timeline(app)
         if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:
@@ -2069,7 +2078,7 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 _sys_cvar_runtime_sync,
                 exclusive=True,
             )
-        if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.dev_overlays_input") < 0:
+        if self.dev_overlays and _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.dev_overlays_input") < 0:
             var cvar_sync_id = _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync")
             _ = app.add_system(
                 STAGE_PRE_UPDATE,
@@ -2087,7 +2096,7 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 exclusive=True,
                 after_system_id=mod_drain_id,
             )
-        if _find_system_id(app, STAGE_POST_UPDATE, "flint.app.dev_overlays_emit") < 0:
+        if self.dev_overlays and _find_system_id(app, STAGE_POST_UPDATE, "flint.app.dev_overlays_emit") < 0:
             var mod_emit_id = _find_system_id(app, STAGE_POST_UPDATE, "flint.app.mod_ui_overlay_emit")
             _ = app.add_system(
                 STAGE_POST_UPDATE,

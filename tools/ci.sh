@@ -78,7 +78,7 @@ while [[ $# -gt 0 ]]; do
         --pr-fast) pr_fast=1; shift ;;
         --base) pr_base="${2:-HEAD~1}"; shift 2 ;;
         --list)
-            printf 'CPU suites (+ every tests/test_flint_v5_*.mojo):\n'; printf '  %s\n' "${CPU_SUITES[@]}"
+            printf 'CPU suites (+ every tests/test_flint_v*_*.mojo):\n'; printf '  %s\n' "${CPU_SUITES[@]}"
             printf 'Vulkan suites (lavapipe if installed, else build only):\n'; printf '  %s\n' "${VULKAN_SUITES[@]}"
             printf 'Studio suites (headless, -O1):\n'; printf '  %s\n' "${STUDIO_SUITES[@]}"
             exit 0 ;;
@@ -391,12 +391,15 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
                 test_hygiene_and_cooker) _enqueue_target "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/build/flint-hygiene-cooker-test" "-O3" "hygiene_cooker" ;;
                 test_cycles) _enqueue_target "${ROOT}/tests/test_cycles.mojo" "${ROOT}/build/flint-cycles-test" "-O3" "cycles" ;;
                 test_flint_v6_build_dx_ci) _enqueue_target "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" "v6_build_dx_ci" ;;
-                test_flint_v6_*) _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/v5/${_c}" "-O1" "${_c}" ;;
+                test_flint_v11g_studio_hardening) _enqueue_target "${ROOT}/tests/test_flint_v11g_studio_hardening.mojo" "${ROOT}/build/v5/test_flint_v11g_studio_hardening" "-O1" "test_flint_v11g_studio_hardening" ;;
+                test_flint_v11g_media_and_ui) _enqueue_target "${ROOT}/tests/test_flint_v11g_media_and_ui.mojo" "${ROOT}/build/v5/test_flint_v11g_media_and_ui" "-O1" "test_flint_v11g_media_and_ui" ;;
+                test_flint_v*_*) _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/v5/${_c}" "-O1" "${_c}" ;;
             esac
         done
         mapfile -t _imp_v5 < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_v5_suites", [])))')
         for _s in "${_imp_v5[@]}"; do
             [[ -n "$_s" && -f "${ROOT}/tests/${_s}.mojo" ]] || continue
+            [[ "$_s" == "test_flint_v6_build_dx_ci" ]] && continue
             _enqueue_target "${ROOT}/tests/${_s}.mojo" "${ROOT}/build/v5/${_s}" "-O3" "${_s}"
         done
         mapfile -t _imp_studio < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_studio_suites", [])))')
@@ -441,7 +444,16 @@ elif [[ "$studio" -ne 2 ]]; then
         bash tools/flint.sh build e2e &&
         bash tools/flint.sh build cycles -j 2 &&
         bash tools/flint.sh build sketch_host &&
-        bash tools/flint.sh build sketch_01
+        bash tools/flint.sh build sketch_01 &&
+        {
+            mkdir -p "${ROOT}/build/v5"
+            for _vsrc in "${ROOT}"/tests/test_flint_v*_*.mojo; do
+                [[ -f "$_vsrc" ]] || continue
+                _vbase="$(basename "$_vsrc" .mojo)"
+                [[ "$_vbase" == test_flint_v5_* || "$_vbase" == "test_flint_v6_build_dx_ci" ]] && continue
+                bash tools/flint.sh compile-one "$_vsrc" "${ROOT}/build/v5/${_vbase}" "-O1" "" || exit 1
+            done
+        }
     ) > "$LOG_DIR/build_core.log" 2>&1 &
     pid_core=$!
 fi
@@ -491,7 +503,7 @@ fi
 all_suites=()
 if [[ "$studio" -ne 2 ]]; then
     all_suites+=("${CPU_SUITES[@]}")
-    for src in tests/test_flint_v5_*.mojo tests/test_flint_v6_*.mojo; do
+    for src in tests/test_flint_v*_*.mojo; do
         [[ -f "$src" ]] || continue
         base="$(basename "$src" .mojo)"
         [[ "$base" == "test_flint_v6_build_dx_ci" ]] && continue

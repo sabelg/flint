@@ -1,4 +1,5 @@
 """Game-agnostic Flint DevTools overlays for telemetry, memory, GPU inspector, and CVars."""
+from std.math import isfinite
 from flint.app.engine_app import Resource
 from flint.assets.meshlet import MESHLET_MAX_TRIS, MESHLET_MAX_VERTS
 from flint.core.console import (
@@ -79,6 +80,31 @@ def console_caret_x(origin_x: Int, line: String, cursor_byte: Int, scale: Int = 
     (not raw UTF-8 byte offset) so multi-byte text carets align accurately (#026/#099)."""
     var col = utf8_scalar_count_prefix(line, cursor_byte)
     return origin_x + (2 + col) * (6 * max(1, scale))
+
+
+def console_caret_x_font(
+    origin_x: Int,
+    line: String,
+    cursor_byte: Int,
+    font: SdfFont,
+    size_px: Float32,
+) -> Int:
+    """Computes proportional pixel X position of the `DevConsole` caret for `"> " + line` using
+    `font.measure(...)` over the UTF-8 codepoint-aligned prefix, falling back to fixed-width
+    bitmap metrics when `font` is invalid or `size_px <= 0` (#026)."""
+    if not font.valid or not isfinite(size_px) or size_px <= Float32(0.0):
+        var fb_scale = max(1, Int((size_px + Float32(5.0)) / Float32(10.0))) if (isfinite(size_px) and size_px > Float32(0.0)) else 2
+        return console_caret_x(origin_x, line, cursor_byte, fb_scale)
+    var n = line.byte_length()
+    var cur = max(0, min(n, cursor_byte))
+    var b = line.as_bytes()
+    while cur > 0 and cur < n and (Int(b[cur]) & 0xC0) == 0x80:
+        cur -= 1
+    var prefix = String("> ")
+    if cur > 0:
+        prefix += String(line[byte=0:cur])
+    var measured = font.measure(prefix, size_px)
+    return origin_x + Int(measured + Float32(0.5))
 
 
 @always_inline
@@ -973,7 +999,11 @@ struct FlintDevOverlays(Resource, Movable):
             var prompt_x = 18
             var prompt_y = max(0, ch - 23)
             _ov_draw_ui_text(ui, prompt_x, prompt_y, "> " + self.console.line, 0xFFE082, 2, font_slot, font)
-            var caret_x = console_caret_x(prompt_x, self.console.line, self.console.cursor, 2)
+            var caret_x = (
+                console_caret_x_font(prompt_x, self.console.line, self.console.cursor, font, Float32(20.0))
+                if (font_slot >= 0 and font.valid)
+                else console_caret_x(prompt_x, self.console.line, self.console.cursor, 2)
+            )
             if caret_x < width - 14:
                 ui.add_rect(Float32(caret_x), Float32(max(0, ch - 26)), Float32(2), Float32(16), _ov_argb(0xFFE082, 255))
             ui.pop_clip()
