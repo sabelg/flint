@@ -3725,7 +3725,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         const times = new BigUint64Array(profileRead.getMappedRange());
         stats.gpuFrameMs = Number(times[1]-times[0])/1e6;
         profileRead.unmap();
-      }).catch(()=>{}).finally(()=>{profilePending=false;});
+      }).catch((err)=>{console.warn("[Flint WebGPU] GPU timestamp readback failed:", err);}).finally(()=>{profilePending=false;});
     }
     stats.drawCalls = drawCalls;
     stats.triangles = triangles;

@@ -1370,6 +1370,58 @@ class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCa
                 self.assertEqual(rres.returncode, 0, f"Compile-time kits run failed:\n{rres.stdout}\n{rres.stderr}")
                 self.assertIn("COMPTIME_KITS_OK", rres.stdout)
 
+    def test_v16b_kits_scaffold_and_itch_multi_channel(self):
+        """v16-B (#036, #108): Verifies scaffold_project() generates initial no-op
+        .flint/packages/flint_kits_registry.mojo, _STUDIO_GAME_MAIN_MOJO calls
+        add_game_plugins_with_kits[register_installed_kit_plugins], and publish_project(target='itch')
+        supports windows/macos/all channels."""
+        with tempfile.TemporaryDirectory(prefix="flint-v16b-scaffold-") as td:
+            proj = Path(td) / "kits_game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            reg_path = proj / ".flint" / "packages" / "flint_kits_registry.mojo"
+            self.assertTrue(reg_path.is_file(), "scaffold_project must emit initial flint_kits_registry.mojo")
+            reg_src = reg_path.read_text(encoding="utf-8")
+            self.assertIn("COMPILED_FLINT_KIT_PLUGIN_COUNT: Int = 0", reg_src)
+            self.assertIn("def register_installed_kit_plugins(mut app: EngineApp) -> Int:", reg_src)
+
+            main_src = (proj / "src" / "main.mojo").read_text(encoding="utf-8")
+            self.assertIn("from flint_kits_registry import register_installed_kit_plugins", main_src)
+            self.assertIn("add_game_plugins_with_kits[register_installed_kit_plugins](", main_src)
+
+            run_sh = (proj / "tools" / "run.sh").read_text(encoding="utf-8")
+            self.assertIn('.flint/packages', run_sh)
+
+            # Itch windows, macos, and all multi-channel publish manifests
+            win_res = flint_cli.publish_project(
+                "itch", project_dir=proj, dry_run=True, itch_channel="windows", itch_user="demo", itch_game="kits_game"
+            )
+            self.assertTrue(win_res["ok"])
+            self.assertEqual(win_res["manifest"]["channels"], ["windows"])
+            self.assertTrue((Path(win_res["out_dir"]) / ".itch.toml").is_file())
+            self.assertTrue((Path(win_res["out_dir"]) / "windows" / ".itch.toml").is_file())
+            self.assertTrue(any("demo/kits_game:windows" in " ".join(c) for c in win_res["commands"]))
+
+            mac_res = flint_cli.publish_project(
+                "itch", project_dir=proj, dry_run=True, itch_channel="macos", itch_user="demo", itch_game="kits_game"
+            )
+            self.assertTrue(mac_res["ok"])
+            self.assertEqual(mac_res["manifest"]["channels"], ["macos"])
+            self.assertTrue((Path(mac_res["out_dir"]) / ".itch.toml").is_file())
+            self.assertTrue((Path(mac_res["out_dir"]) / "macos" / ".itch.toml").is_file())
+            self.assertTrue(any("demo/kits_game:macos" in " ".join(c) for c in mac_res["commands"]))
+
+            all_res = flint_cli.publish_project(
+                "itch", project_dir=proj, dry_run=True, itch_channel="all", itch_user="demo", itch_game="kits_game"
+            )
+            self.assertTrue(all_res["ok"])
+            self.assertEqual(all_res["manifest"]["channels"], ["html5", "linux", "windows", "macos"])
+            butler_cmds = [c for c in all_res["commands"] if c and c[0] == "butler"]
+            self.assertEqual(len(butler_cmds), 4)
+            for ch in ("html5", "linux", "windows", "macos"):
+                self.assertTrue(any(f"demo/kits_game:{ch}" in " ".join(c) for c in butler_cmds))
+                sub = "web" if ch == "html5" else ch
+                self.assertTrue((Path(all_res["out_dir"]) / sub).is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

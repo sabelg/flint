@@ -43,6 +43,7 @@ from flint.app.hot_reload import (
     HotReloadHost,
     HotReloadTrustPolicyResource,
     hot_reload_library_sha256,
+    read_hot_reload_pubkey_from_toml,
     sign_hot_reload_library,
 )
 from flint.app.mod_sandbox import (
@@ -83,6 +84,7 @@ from flint.app.game_runtime import (
     GameUiContextResource,
     HudAccessibilityResource,
     InstalledKitPluginsResource,
+    _consume_lifecycle_transition,
     add_game_plugins,
     add_game_plugins_with_kits,
     apply_window_settings,
@@ -92,10 +94,20 @@ from flint.app.game_runtime import (
     emit_mod_ui_overlay_primitives,
     flush_cvars_archive,
     register_kit_plugin,
+    resolve_hot_reload_trust_policy,
     sync_input_and_ui_cvars,
     sync_ui_context_insets,
 )
 from flint.audio.server import AudioServer
+from flint.core.anchor import (
+    FLIGHT_RECORDER_BYTES,
+    T_FLIGHT_RECORDER,
+    T_STATUS,
+    anchor_shutdown,
+    get_text,
+    install_anchor,
+    set_text,
+)
 from flint.core.build_info import (
     build_commit,
     build_stamp,
@@ -104,15 +116,35 @@ from flint.core.build_info import (
     parse_macho_flint_stamp,
     parse_pe_flint_stamp,
 )
-from flint.platform.android_window import AndroidWindow
+from flint.devtools.overlays import console_caret_x
+from flint.platform.android_window import (
+    ANDROID_AUDIOFOCUS_GAIN,
+    ANDROID_AUDIOFOCUS_LOSS,
+    AndroidWindow,
+    android_bridge_reset,
+    android_keycode_to_unicode_fallback,
+    encode_unicode_codepoint_utf8,
+    flint_android_on_audio_focus_change,
+    flint_android_on_ime_delete_backward,
+    flint_android_on_ime_text_commit,
+)
 from flint.platform.input import InputState
 from flint.platform.ios_window import (
     AV_AUDIO_INTERRUPTION_BEGAN,
     AV_AUDIO_INTERRUPTION_ENDED,
     IosWindow,
+    _ios_imp_delete_backward,
     ios_bridge_reset,
 )
-from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
+from flint.platform.speech import SpeechQueueResource
+from flint.platform.traits import (
+    AUDIO_INTERRUPTION_BEGAN,
+    AUDIO_INTERRUPTION_ENDED,
+    LIFECYCLE_AUDIO_INTERRUPTION,
+    SafeAreaInsets,
+    VirtualKeyboardConfig,
+)
+from flint.render.render_world import ScalableRenderer
 from flint.ui.context import RectF
 from flint.ui.hud import COLORBLIND_TRITAN
 from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
@@ -192,6 +224,7 @@ from flint.core.cvars import (
     CVAR_FLAG_DEV,
     CVAR_FLAG_READONLY,
     CVAR_FLAG_RENDERER,
+    CVAR_FLAG_USER_SETTING,
     CVarRegistry,
 )
 from flint.core.crash import (
@@ -204,6 +237,7 @@ from flint.core.crash import (
     symbolize_address_elf,
     symbolize_crash_backtrace,
     symbolize_crash_log_file,
+    update_crash_flight_recorder,
 )
 from flint.core.detmath import (
     CANONICAL_QNAN_F32_BITS,
@@ -326,6 +360,7 @@ from flint.platform.os import (
     os_sleep_ms,
     read_bytes,
     remove_file,
+    write_bytes,
     win32_build_cmdline,
     win32_is_reserved_device_name,
     win32_normalize_canonical_path,
@@ -3793,30 +3828,30 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     _ = remove_file(in_so)
     _ = remove_file(out_so)
 
-    # 4. (#026, #099) Live cvars.cfg startup BEFORE FLINT_CVARS + HUD a11y & locale forwarded onto UiContext
+    # 4. (#026, #099) Live cvars.cfg startup BEFORE FLINT_CVARS + stale cvars.cfg never clobbers USER_SETTING + HUD a11y & locale forwarded onto UiContext
     var proj_dir = "/tmp/flint_v13c_cfg_" + String(pid)
     assert_true(make_dirs(proj_dir))
     var cfg_path = proj_dir + "/cvars.cfg"
     var cfg_text = String(
-        "# Flint archived cvars\n"
+        "# Flint archived cvars (CVAR_FLAG_ARCHIVE only; USER_SETTING entries must be ignored!)\n"
+        + "mem.budget.mesh = 512\n"
+        + "mem.budget.assets = 1024\n"
+        + "mem.budget.audio = 256\n"
         + "audio.master = 0.35\n"
         + "ui.language = \"ja\"\n"
-        + "ui.hud_scale = 1.5\n"
-        + "ui.high_contrast = true\n"
-        + "ui.colorblind_mode = 3\n"
-        + "ui.subtitles = false\n"
-        + "ui.caption_size = 27\n"
-        + "ui.text_scale = 1.5\n"
-        + "video.vsync = false\n"
     )
     var cfg_bytes = List[UInt8](capacity=cfg_text.byte_length())
     for b in cfg_text.as_bytes():
         cfg_bytes.append(b)
     assert_true(write_file_durable(cfg_path, cfg_bytes, sync=False))
 
-    # Set FLINT_CVARS env override: must win over cvars.cfg!
+    # Set FLINT_CVARS env override: must win over cvars.cfg and apply user/a11y settings cleanly!
     var env_k = String("FLINT_CVARS")
-    var env_v = String("audio.master=0.80,ui.language=fr")
+    var env_v = String(
+        "mem.budget.mesh=768,audio.master=0.80,ui.language=fr,video.vsync=false,"
+        + "ui.hud_scale=1.5,ui.high_contrast=true,ui.colorblind_mode=3,"
+        + "ui.subtitles=false,ui.caption_size=27,ui.text_scale=1.5"
+    )
     _ = external_call["setenv", Int32](env_k.as_c_string_span(), env_v.as_c_string_span(), Int32(1))
 
     var gapp = EngineApp(AppConfig(title="v13c-rt", headless=True, worker_threads=0))
@@ -3830,11 +3865,15 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
 
     ref cv = gapp.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
     ref pst = gapp.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
-    assert_true(pst.cvars_cfg_loaded_count >= 7)
+    # Only the 3 non-USER_SETTING CVAR_FLAG_ARCHIVE entries loaded from cvars.cfg (#026)!
+    assert_equal(pst.cvars_cfg_loaded_count, 3)
     # FLINT_CVARS overrides cvars.cfg cleanly
+    assert_true(abs(cv.get_float(cv.find_handle("mem.budget.mesh")) - Float32(768.0)) < Float32(1e-2))
+    assert_true(abs(cv.get_float(cv.find_handle("mem.budget.assets")) - Float32(1024.0)) < Float32(1e-2))
+    assert_true(abs(cv.get_float(cv.find_handle("mem.budget.audio")) - Float32(256.0)) < Float32(1e-2))
     assert_true(abs(cv.get_float(cv.find_handle("audio.master")) - Float32(0.80)) < Float32(1e-3))
     assert_equal(cv.get_string(cv.find_handle("ui.language")), "fr")
-    # Remaining cvars.cfg values survived intact
+    # Remaining user & a11y values survived intact
     assert_false(pst.vsync)
     assert_true(abs(cv.get_float(cv.find_handle("ui.hud_scale")) - Float32(1.5)) < Float32(1e-3))
     assert_true(cv.get_bool(cv.find_handle("ui.high_contrast")))
@@ -4096,21 +4135,26 @@ def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() 
     )
     gapp.startup()
     ref gcv = gapp.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    var h_rt_arch = gcv.register_string("dev.v14b_tag", "init", CVAR_FLAG_ARCHIVE, "archived dev tag")
+    _ = gcv.set_string(h_rt_arch, "de")
+    # Also mutate a CVAR_FLAG_USER_SETTING entry and verify it is NEVER archived into cvars.cfg (#026)
     _ = gcv.set_string(gcv.find_handle("ui.language"), "de")
     gapp.step_one_frame(Float32(1.0 / 60.0))
     assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves >= 1)
     assert_true(file_size(rt_cfg) > 0)
     assert_true(flush_cvars_archive(gapp.resources, force=True))
     # Mutate again right before shutdown -> STAGE_SHUTDOWN flushes via save_archive!
-    _ = gcv.set_string(gcv.find_handle("ui.language"), "ko")
+    _ = gcv.set_string(h_rt_arch, "ko")
     var saves_before_sd = gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves
     gapp.shutdown()
     assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves > saves_before_sd)
     var cv_check = CVarRegistry()
+    var h_rt_arch2 = cv_check.register_string("dev.v14b_tag", "init", CVAR_FLAG_ARCHIVE, "archived dev tag")
     var gs_check = GameSettings()
     gs_check.register_and_sync_cvars(cv_check)
     assert_true(cv_check.load_archive(rt_cfg) >= 1)
-    assert_equal(cv_check.get_string(cv_check.find_handle("ui.language")), "ko")
+    assert_equal(cv_check.get_string(h_rt_arch2), "ko")
+    assert_equal(cv_check.get_string(cv_check.find_handle("ui.language")), "en")
     _ = remove_file(rt_cfg)
 
     # 6. (#032) iOS keyboard frame notification (no 0.34 stub), audio interruption & mobile text commit drain
@@ -4423,7 +4467,8 @@ def test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits() r
     assert_equal(q1_back.value()[unsafe_offset=0].quest_id, 101)
     assert_equal(q1_back.value()[unsafe_offset=0].title, "Watchtower-V2")
     assert_equal(q1_back.value()[unsafe_offset=0].detail.leaf.tag_str, "sigil")
-    assert_true(abs(q1_back.value()[unsafe_offset=0].progress) < Float32(1e-5))  # default when absent in V2
+    # v16-B (#023): V1 `progress=0.5` survived V1 -> V2 -> V1 round-trip losslessly via World.component_unknown_fields!
+    assert_true(abs(q1_back.value()[unsafe_offset=0].progress - Float32(0.5)) < Float32(1e-5))
 
     # 3. (#023) Scene.save_flscnb_tlv_bytes / load_flscnb_bytes with SchemaRegistry TLV columns + V1->V2 evolution
     var sc_reg = ComponentRegistry.with_builtins()
@@ -4649,6 +4694,252 @@ def test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits() r
     print("  [PASS] (16) v15-B: Recursive SchemaRegistry TLV (#023), World mode_tag==3 & Scene evolution, batched TLS FlintHeap (#020), CVar settings.json & a11y fix (#026/#099), release trust default (#025), Cocoa/Win32 resize (#031), Win32 subprocess/confined-FS (#030) & compile-time Kits (#036)")
 
 
+def test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars_trust_a11y() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#032) Live Mobile Audio Interruption (iOS + Android) routed through _consume_lifecycle_transition -> AudioServer
+    ios_bridge_reset()
+    android_bridge_reset()
+    var mob_app = EngineApp(AppConfig(title="v16b-mob", headless=True, worker_threads=0))
+    add_game_plugins(
+        mob_app,
+        GameRuntimeConfig(title="v16b-mob", width=320, height=240, headless=True),
+    )
+    mob_app.startup()
+    var audio_ptr = mob_app.resources.get_ptr_mut[AudioServer]()
+    assert_true(Bool(audio_ptr))
+    ref mob_st = mob_app.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
+    ref mob_rend = mob_app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    iw.on_audio_session_interruption(AV_AUDIO_INTERRUPTION_BEGAN)
+    var ev_began = iw.poll_lifecycle_event()
+    assert_true(ev_began.is_audio_interruption_began())
+    assert_equal(ev_began.kind, LIFECYCLE_AUDIO_INTERRUPTION)
+    _consume_lifecycle_transition(ev_began, mob_st, mob_rend, audio_ptr)
+    assert_true(mob_st.audio_paused)
+    assert_true(audio_ptr.value()[unsafe_offset=0].is_audio_interrupted())
+
+    iw.on_audio_session_interruption(AV_AUDIO_INTERRUPTION_ENDED)
+    var ev_ended = iw.poll_lifecycle_event()
+    assert_true(ev_ended.is_audio_interruption_ended())
+    assert_true(ev_ended.should_resume_audio())
+    _consume_lifecycle_transition(ev_ended, mob_st, mob_rend, audio_ptr)
+    assert_false(mob_st.audio_paused)
+    assert_false(audio_ptr.value()[unsafe_offset=0].is_audio_interrupted())
+
+    # Android exported C-ABI audio focus change -> bridge -> poll_lifecycle_event -> AudioServer
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    flint_android_on_audio_focus_change(Int32(ANDROID_AUDIOFOCUS_LOSS))
+    aw.sync_native_activity_bridge()
+    assert_true(aw.audio_interrupted)
+    var aev_loss = aw.poll_lifecycle_event()
+    assert_true(aev_loss.is_audio_interruption_began())
+    _consume_lifecycle_transition(aev_loss, mob_st, mob_rend, audio_ptr)
+    assert_true(mob_st.audio_paused)
+    assert_true(audio_ptr.value()[unsafe_offset=0].is_audio_interrupted())
+
+    flint_android_on_audio_focus_change(Int32(ANDROID_AUDIOFOCUS_GAIN))
+    aw.sync_native_activity_bridge()
+    assert_false(aw.audio_interrupted)
+    var aev_gain = aw.poll_lifecycle_event()
+    assert_true(aev_gain.is_audio_interruption_ended())
+    assert_true(aev_gain.should_resume_audio())
+    _consume_lifecycle_transition(aev_gain, mob_st, mob_rend, audio_ptr)
+    assert_false(mob_st.audio_paused)
+    assert_false(audio_ptr.value()[unsafe_offset=0].is_audio_interrupted())
+    mob_app.shutdown()
+
+    # 2. (#032) Exported Android IME commit/delete + standalone poll_events() draining on BOTH AndroidWindow & IosWindow
+    var commit_bytes = String("ok!").as_bytes()
+    flint_android_on_ime_text_commit(UInt64(Int(commit_bytes.unsafe_ptr())), Int32(len(commit_bytes)))
+    flint_android_on_ime_delete_backward(Int32(2))
+    var a_inp = InputState()
+    aw.poll_events(a_inp)
+    assert_equal(a_inp.text_input_utf8, "ok!")
+    assert_equal(a_inp.ime_commit, "ok!")
+    assert_true(a_inp.key_down(259))  # KEY_BACKSPACE
+
+    iw.inject_text_commit("yo")
+    _ios_imp_delete_backward(UInt64(0), 0)
+    var i_inp = InputState()
+    iw.poll_events(i_inp)
+    assert_equal(i_inp.text_input_utf8, "yo")
+    assert_equal(i_inp.ime_commit, "yo")
+    assert_true(i_inp.key_down(259))  # KEY_BACKSPACE
+
+    # Android keycode -> Unicode fallback + UTF-8 multi-byte encoder
+    assert_equal(android_keycode_to_unicode_fallback(29, 0), 97)       # 'a'
+    assert_equal(android_keycode_to_unicode_fallback(29, 1), 65)       # 'A' (META_SHIFT_ON)
+    assert_equal(android_keycode_to_unicode_fallback(62, 0), 32)       # ' '
+    var euro = List[UInt8]()
+    assert_true(encode_unicode_codepoint_utf8(0x20AC, euro))
+    assert_equal(len(euro), 3)
+    assert_equal(String(unsafe_from_utf8=euro), "€")
+
+    # 3. (#023) Lossless per-(Entity, comp_hash) -> UnknownFieldBag across World snapshot/restore (table+sparse) AND Scene flscnb
+    var w_v2 = World()
+    _ = w_v2.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_v2.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    var e2 = w_v2.spawn_empty()
+    _ = w_v2.insert[_V15BQuestCompV2](
+        e2,
+        _V15BQuestCompV2(
+            707,
+            "Spire",
+            _V15BInnerV2(Float32(4.5), "torch", _V15BLeafMeta(88, "jade"), 13),
+            Int64(4200),
+        ),
+    )
+    _ = w_v2.insert[_V15BSparseBadgeV2](e2, _V15BSparseBadgeV2(9, "warden", False))
+    var snap_v2 = w_v2.snapshot_blob()
+
+    # Restore V2 snapshot into older V1 World -> unknown V2 fields (reward_gold, gilded) captured in World map!
+    var w_v1 = World()
+    _ = w_v1.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    _ = w_v1.register_schema[_V15BSparseBadgeV1]("SparseBadge", schema_version=1, min_reader_version=1)
+    w_v1.restore_blob(snap_v2)
+    assert_true(w_v1.component_unknown_field_count() >= 2)
+    assert_equal(w_v1.get_ptr[_V15BQuestCompV1](e2).value()[unsafe_offset=0].quest_id, 707)
+    # Re-snapshot from V1 World and restore back into V2 World -> reward_gold=4200 & gilded=False survive losslessly!
+    var snap_roundtrip = w_v1.snapshot_blob()
+    var w_v2_rt = World()
+    _ = w_v2_rt.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_v2_rt.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    w_v2_rt.restore_blob(snap_roundtrip)
+    var q_rt = w_v2_rt.get_ptr[_V15BQuestCompV2](e2).value()[unsafe_offset=0].copy()
+    assert_equal(q_rt.quest_id, 707)
+    assert_equal(q_rt.title, "Spire")
+    assert_equal(q_rt.reward_gold, Int64(4200))
+    var b_rt = w_v2_rt.get_ptr[_V15BSparseBadgeV2](e2).value()[unsafe_offset=0].copy()
+    assert_equal(b_rt.rank, 9)
+    assert_equal(b_rt.badge_name, "warden")
+    assert_false(b_rt.gilded)  # Default is True; surviving False proves unknown TLV field round-tripped!
+
+    # Same lossless forward-compat round-trip through Scene.save_flscnb_tlv_bytes / load_flscnb_bytes!
+    var sc_reg = ComponentRegistry.with_builtins()
+    var sc_v2 = Scene("v16b_scene")
+    var sc_bytes_v2 = sc_v2.save_flscnb_tlv_bytes(w_v2, sc_reg)
+    var w_sc_v1 = World()
+    _ = w_sc_v1.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    _ = w_sc_v1.register_schema[_V15BSparseBadgeV1]("SparseBadge", schema_version=1, min_reader_version=1)
+    var sc_v1 = Scene("v16b_scene_v1")
+    var ents_v1 = sc_v1.load_flscnb_bytes(w_sc_v1, sc_reg, sc_bytes_v2, clear_existing=True)
+    assert_equal(len(ents_v1), 1)
+    assert_true(sc_v1.component_unknown_field_count() >= 2)
+    var sc_bytes_rt = sc_v1.save_flscnb_tlv_bytes(w_sc_v1, sc_reg)
+    var w_sc_v2 = World()
+    _ = w_sc_v2.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_sc_v2.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    var sc_v2_rt = Scene("v16b_scene_v2_rt")
+    var ents_v2 = sc_v2_rt.load_flscnb_bytes(w_sc_v2, sc_reg, sc_bytes_rt, clear_existing=True)
+    assert_equal(len(ents_v2), 1)
+    var sq_rt = w_sc_v2.get_ptr[_V15BQuestCompV2](ents_v2[0]).value()[unsafe_offset=0].copy()
+    assert_equal(sq_rt.quest_id, 707)
+    assert_equal(sq_rt.reward_gold, Int64(4200))
+    var sb_rt = w_sc_v2.get_ptr[_V15BSparseBadgeV2](ents_v2[0]).value()[unsafe_offset=0].copy()
+    assert_false(sb_rt.gilded)
+
+    # 4. (#024) Dedicated 8 KiB T_FLIGHT_RECORDER area in anchor.mojo (no 640-byte T_STATUS truncation!)
+    assert_equal(FLIGHT_RECORDER_BYTES, 8192)
+    assert_true(install_anchor())
+    set_text(T_STATUS, "status_intact_sentinel")
+    var fr_tl = ProfileTimeline()
+    assert_true(fr_tl.start("", overlay=True, async_flush=False))
+    for _ in range(30):
+        fr_tl.begin_frame()
+        fr_tl.end_frame()
+    update_crash_flight_recorder(fr_tl, 30)
+    var got_fr = get_text(T_FLIGHT_RECORDER)
+    assert_true(got_fr.byte_length() > 700)  # Strictly exceeds old 640-byte T_STATUS limit!
+    assert_equal(get_text(T_STATUS), "status_intact_sentinel")
+    anchor_shutdown()
+
+    # 5. (#026) CVar Hygiene: USER_SETTING never archived, stale cvars.cfg cannot clobber settings.json,
+    #    path-bound save_cvars/load_cvars ConCommands, and console_caret_x cursor positioning!
+    var cvar_dir = "/tmp/flint_v16b_cvar_" + String(pid)
+    assert_true(make_dirs(cvar_dir))
+    var stale_cfg = cvar_dir + "/cvars.cfg"
+    var stale_txt = String('ui.language = "fr"\ndev.v16b_rate = 120\n')
+    var stale_bytes = List[UInt8]()
+    for b in stale_txt.as_bytes():
+        stale_bytes.append(b)
+    assert_true(write_bytes(stale_cfg, stale_bytes))
+
+    var cv_hyg = CVarRegistry()
+    var h_user_lang = cv_hyg.register_string(
+        "ui.language", "ja", CVAR_FLAG_ARCHIVE | CVAR_FLAG_USER_SETTING, "language"
+    )
+    var h_dev_rate = cv_hyg.register_int("dev.v16b_rate", 60, 1, 240, CVAR_FLAG_ARCHIVE, "dev rate")
+    assert_equal(cv_hyg.metas[h_user_lang.index].flags & CVAR_FLAG_ARCHIVE, 0)
+    assert_true((cv_hyg.metas[h_user_lang.index].flags & CVAR_FLAG_USER_SETTING) != 0)
+    assert_equal(cv_hyg.load_archive(stale_cfg), 1)  # Only dev.v16b_rate loaded; ui.language ignored!
+    assert_equal(cv_hyg.get_string(h_user_lang), "ja")
+    assert_equal(cv_hyg.get_int(h_dev_rate), 120)
+
+    # Path-bound save_cvars / load_cvars ConCommands
+    var cmd_cfg = cvar_dir + "/bound_cvars.cfg"
+    _ = remove_file(cmd_cfg)
+    cv_hyg.register_archive_commands(cmd_cfg)
+    var empty_args = List[String]()
+    assert_true(cv_hyg.exec_command("save_cvars", empty_args)[0])
+    assert_true(file_size(cmd_cfg) > 0)
+    _ = cv_hyg.set_int(h_dev_rate, 30)
+    assert_true(cv_hyg.exec_command("load_cvars", empty_args)[0])
+    assert_equal(cv_hyg.get_int(h_dev_rate), 120)
+    _ = remove_file(cmd_cfg)
+    _ = remove_file(stale_cfg)
+
+    # Caret x position moves with self.console.cursor (not stuck at end-of-line "_")
+    var cx0 = console_caret_x(18, 0, 11, 2)
+    var cx5 = console_caret_x(18, 5, 11, 2)
+    var cx11 = console_caret_x(18, 11, 11, 2)
+    assert_true(cx0 < cx5 and cx5 < cx11)
+
+    # 6. (#025) [hot_reload] pubkey in flint.toml wired into resolve_hot_reload_trust_policy
+    var toml_dir = "/tmp/flint_v16b_toml_" + String(pid)
+    assert_true(make_dirs(toml_dir))
+    var pk_hex = String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    var toml_txt = String('[project]\nname = "demo"\n\n[hot_reload]\npubkey = "' + pk_hex + '"\n')
+    var toml_bytes = List[UInt8]()
+    for b in toml_txt.as_bytes():
+        toml_bytes.append(b)
+    assert_true(write_bytes(toml_dir + "/flint.toml", toml_bytes))
+    assert_equal(read_hot_reload_pubkey_from_toml(toml_dir), pk_hex)
+    var tp_resolved = resolve_hot_reload_trust_policy(
+        GameRuntimeConfig(title="v16b-toml", width=128, height=128, headless=True, project_root=toml_dir)
+    )
+    assert_equal(tp_resolved.ed25519_public_key_hex, pk_hex)
+
+    # 7. (#099) ui.screen_reader in HudAccessibilityConfig + narrate_ui_focus wired into _run_cvar_runtime_sync
+    var sr_app = EngineApp(AppConfig(title="v16b-sr", headless=True, worker_threads=0))
+    sr_app.insert_resource[GameUiContextResource](GameUiContextResource())
+    add_game_plugins(
+        sr_app,
+        GameRuntimeConfig(title="v16b-sr", width=320, height=240, headless=True),
+    )
+    sr_app.startup()
+    ref sr_cv = sr_app.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    assert_true(sr_cv.find_handle("ui.screen_reader").index >= 0)
+    _ = sr_cv.set_bool(sr_cv.find_handle("ui.screen_reader"), True)
+    ref sr_ui = sr_app.resources.get_ptr_mut[GameUiContextResource]().value()[unsafe_offset=0].ui
+    sr_ui.focused_id = UInt64(42)
+    sr_ui.set_focus_label(UInt64(42), "Play Campaign")
+    sr_app.step_one_frame(Float32(1.0 / 60.0))
+    var a11y_ptr = sr_app.resources.get_ptr[HudAccessibilityResource]()
+    assert_true(Bool(a11y_ptr))
+    assert_true(a11y_ptr.value()[unsafe_offset=0].config.screen_reader)
+    var sp_ptr = sr_app.resources.get_ptr[SpeechQueueResource]()
+    assert_true(Bool(sp_ptr))
+    assert_equal(sp_ptr.value()[unsafe_offset=0].last_focus_id, UInt64(42))
+    assert_equal(sp_ptr.value()[unsafe_offset=0].last_focus_label, "Play Campaign")
+    sr_app.shutdown()
+
+    print("  [PASS] (17) v16-B: Mobile Audio Interruption & IME Parity (#032), Lossless UnknownFieldBag (#023), 8 KiB T_FLIGHT_RECORDER (#024), CVar Hygiene & Caret (#026), flint.toml pubkey (#025) & ui.screen_reader (#099)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -4667,4 +4958,5 @@ def main() raises:
     test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile()
     test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits()
+    test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars_trust_a11y()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

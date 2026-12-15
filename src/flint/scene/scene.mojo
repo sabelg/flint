@@ -33,6 +33,7 @@ from flint.core.schema import (
     CKPT_TYPE_I64,
     CKPT_TYPE_STRING,
     CKPT_V2_MAGIC,
+    EntityComponentUnknownMap,
     SchemaTlvReader,
     SchemaTlvWriter,
     TypeTreeSchema,
@@ -1808,6 +1809,7 @@ struct Scene(Movable):
     var has_pie_snapshot: Bool
     var migrations: SceneMigrationRegistry
     var preserved_unknown_fields: UnknownFieldBag
+    var component_unknown_fields: EntityComponentUnknownMap
 
     def __init__(out self, name: String = "UntitledScene"):
         self.name = name
@@ -1815,6 +1817,18 @@ struct Scene(Movable):
         self.has_pie_snapshot = False
         self.migrations = SceneMigrationRegistry()
         self.preserved_unknown_fields = UnknownFieldBag()
+        self.component_unknown_fields = EntityComponentUnknownMap()
+
+    def set_component_unknown_fields(mut self, entity: Entity, comp_hash: UInt64, bag: UnknownFieldBag):
+        """Attaches a preserved `UnknownFieldBag` to `(entity, comp_hash)` on this `Scene` (#023)."""
+        self.component_unknown_fields.set(entity.to_bits(), comp_hash, bag)
+
+    def get_component_unknown_fields(self, entity: Entity, comp_hash: UInt64) -> UnknownFieldBag:
+        """Returns the preserved `UnknownFieldBag` stored on this `Scene` for `(entity, comp_hash)` (#023)."""
+        return self.component_unknown_fields.get(entity.to_bits(), comp_hash)
+
+    def component_unknown_field_count(self) -> Int:
+        return self.component_unknown_fields.count()
 
     # ---- Instant Play-In-Editor (PIE) World Snapshot / Restore (<0.2 ms) ----
 
@@ -2241,7 +2255,11 @@ struct Scene(Movable):
                     if ptr == 0:
                         continue
                     try:
-                        var encoded = world.schema_registry.encode_raw_by_hash(chash, ptr)
+                        var row_unk = world.get_component_unknown_fields(ents[slot], chash)
+                        var scene_unk = self.component_unknown_fields.get(ents[slot].to_bits(), chash)
+                        if scene_unk.count() > 0:
+                            row_unk.merge_from(scene_unk)
+                        var encoded = world.schema_registry.encode_raw_by_hash(chash, ptr, row_unk)
                         slots.append(slot)
                         payloads.append(encoded^)
                     except:
@@ -2435,6 +2453,8 @@ struct Scene(Movable):
             final_spawned = live_spawned^
 
         # Apply SchemaRegistry TLV component columns (`TAG_SCHEMA_TLV_COLS`, #023) onto `final_spawned`.
+        if clear_existing:
+            self.component_unknown_fields.clear()
         if len(schema_tlv_cols_raw) > 0:
             var col_reader = BlobReader(schema_tlv_cols_raw^)
             var cver = col_reader.enter(fourcc("STLV"), 1)
@@ -2465,9 +2485,13 @@ struct Scene(Movable):
                         if not col_reader.read_bytes_raw(Int(pbuf.unsafe_ptr()), plen):
                             raise Error("truncated STLV component payload in .flscnb")
                     var row_unk = UnknownFieldBag()
-                    _ = world.insert_schema_tlv_raw(
+                    if world.insert_schema_tlv_raw(
                         final_spawned[slot], chash, pbuf, row_unk
-                    )
+                    ):
+                        if row_unk.count() > 0:
+                            self.component_unknown_fields.set(
+                                final_spawned[slot].to_bits(), chash, row_unk
+                            )
             col_reader.leave()
             if col_reader.failed:
                 raise Error("truncated STLV column tail in .flscnb")

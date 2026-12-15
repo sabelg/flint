@@ -15,6 +15,12 @@ comptime LIFECYCLE_SURFACE_LOST: Int = 3
 comptime LIFECYCLE_SURFACE_RESTORED: Int = 4
 comptime LIFECYCLE_LOW_MEMORY: Int = 5
 comptime LIFECYCLE_TERMINATE: Int = 6
+comptime LIFECYCLE_AUDIO_INTERRUPTION: Int = 7
+
+# Audio interruption payload flags stored in `LifecycleEvent.reason_code` for `LIFECYCLE_AUDIO_INTERRUPTION`.
+comptime AUDIO_INTERRUPTION_ENDED: Int = 0
+comptime AUDIO_INTERRUPTION_BEGAN: Int = 1
+comptime AUDIO_INTERRUPTION_ENDED_NO_RESUME: Int = 2
 
 # Thermal throttling tiers (aligned with Android PowerManager / iOS ProcessInfo.ThermalState).
 comptime THERMAL_NOMINAL: Int = 0
@@ -70,6 +76,18 @@ struct LifecycleEvent(Copyable, ImplicitlyCopyable, Movable):
     def is_terminate(self) -> Bool:
         return self.kind == LIFECYCLE_TERMINATE
 
+    def is_audio_interruption(self) -> Bool:
+        return self.kind == LIFECYCLE_AUDIO_INTERRUPTION
+
+    def is_audio_interruption_began(self) -> Bool:
+        return self.kind == LIFECYCLE_AUDIO_INTERRUPTION and self.reason_code == AUDIO_INTERRUPTION_BEGAN
+
+    def is_audio_interruption_ended(self) -> Bool:
+        return self.kind == LIFECYCLE_AUDIO_INTERRUPTION and self.reason_code != AUDIO_INTERRUPTION_BEGAN
+
+    def should_resume_audio(self) -> Bool:
+        return self.kind == LIFECYCLE_AUDIO_INTERRUPTION and self.reason_code == AUDIO_INTERRUPTION_ENDED
+
     def name(self) -> String:
         if self.kind == LIFECYCLE_PAUSE:
             return "pause"
@@ -83,6 +101,8 @@ struct LifecycleEvent(Copyable, ImplicitlyCopyable, Movable):
             return "low_memory"
         if self.kind == LIFECYCLE_TERMINATE:
             return "terminate"
+        if self.kind == LIFECYCLE_AUDIO_INTERRUPTION:
+            return "audio_interruption"
         return "none"
 
 

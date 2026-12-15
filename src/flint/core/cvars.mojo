@@ -321,6 +321,31 @@ def _parse_int_text(text: String) -> Tuple[Bool, Int64]:
         return (False, Int64(0))
 
 
+def _cmd_save_cvars(args: List[String], cv_ptr: Pointer[CVarRegistry, MutAnyOrigin]) -> String:
+    """Path-bound `save_cvars [path]` `ConCommand` persisting `CVAR_FLAG_ARCHIVE` CVars (#026)."""
+    ref reg = cv_ptr[unsafe_offset=0]
+    var target = (
+        args[0]
+        if (len(args) > 0 and args[0].byte_length() > 0)
+        else (reg.archive_path if reg.archive_path.byte_length() > 0 else String("cvars.cfg"))
+    )
+    if reg.save_archive(target):
+        return "saved archived cvars -> " + target
+    return "failed to save archived cvars -> " + target
+
+
+def _cmd_load_cvars(args: List[String], cv_ptr: Pointer[CVarRegistry, MutAnyOrigin]) -> String:
+    """Path-bound `load_cvars [path]` `ConCommand` loading `CVAR_FLAG_ARCHIVE` CVars (#026)."""
+    ref reg = cv_ptr[unsafe_offset=0]
+    var target = (
+        args[0]
+        if (len(args) > 0 and args[0].byte_length() > 0)
+        else (reg.archive_path if reg.archive_path.byte_length() > 0 else String("cvars.cfg"))
+    )
+    var n = reg.load_archive(target)
+    return "loaded " + String(n) + " archived cvars <- " + target
+
+
 struct CVarRegistry(Resource, Copyable, Movable):
     """Unified typed ECS `Resource` CVar & `ConCommand` registry (`Bool`/`Int`/`Float32`/`String`).
 
@@ -337,6 +362,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
     var dirty_epochs: List[UInt64]
     var global_epoch: UInt64
     var cheats_enabled: Bool
+    var archive_path: String
     var _name_to_idx: Dict[String, Int]
     var commands: List[ConCommand]
     var _cmd_to_idx: Dict[String, Int]
@@ -349,6 +375,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
         self.dirty_epochs = List[UInt64](capacity=CVAR_COUNT + 32)
         self.global_epoch = UInt64(1)
         self.cheats_enabled = False
+        self.archive_path = String("cvars.cfg")
         self._name_to_idx = Dict[String, Int]()
         self.commands = List[ConCommand]()
         self._cmd_to_idx = Dict[String, Int]()
@@ -385,9 +412,24 @@ struct CVarRegistry(Resource, Copyable, Movable):
         self.dirty_epochs = copy.dirty_epochs.copy()
         self.global_epoch = copy.global_epoch
         self.cheats_enabled = copy.cheats_enabled
+        self.archive_path = copy.archive_path
         self._name_to_idx = copy._name_to_idx.copy()
         self.commands = copy.commands.copy()
         self._cmd_to_idx = copy._cmd_to_idx.copy()
+
+    def register_archive_commands(mut self, path: String = "cvars.cfg"):
+        """Binds `self.archive_path` and registers path-bound `save_cvars` / `load_cvars` `ConCommand`s (#026)."""
+        self.archive_path = path if path.byte_length() > 0 else String("cvars.cfg")
+        _ = self.register_command(
+            "save_cvars",
+            "save archived CVars to " + self.archive_path + " (or explicit path)",
+            _cmd_save_cvars,
+        )
+        _ = self.register_command(
+            "load_cvars",
+            "load archived CVars from " + self.archive_path + " (or explicit path)",
+            _cmd_load_cvars,
+        )
 
     def count(self) -> Int:
         return len(self.values)
@@ -468,10 +510,17 @@ struct CVarRegistry(Resource, Copyable, Movable):
         flags: UInt32,
         help: String,
     ) -> CVarHandle:
+        # Enforce single-owner persistence (#026): `CVAR_FLAG_USER_SETTING` belongs exclusively to
+        # `settings.json` — strip `CVAR_FLAG_ARCHIVE` so stale `cvars.cfg` never overwrites it.
+        var eff_flags = flags
+        if (eff_flags & CVAR_FLAG_USER_SETTING) != 0:
+            eff_flags &= ~CVAR_FLAG_ARCHIVE
         var existing = self.find(name)
         if existing >= 0:
             # Merge flags/bounds if re-registered with richer metadata
-            self.metas[existing].flags |= flags
+            self.metas[existing].flags |= eff_flags
+            if (self.metas[existing].flags & CVAR_FLAG_USER_SETTING) != 0:
+                self.metas[existing].flags &= ~CVAR_FLAG_ARCHIVE
             if has_bounds and not self.metas[existing].has_bounds:
                 self.metas[existing].min_val = min(min_val, max_val)
                 self.metas[existing].max_val = max(min_val, max_val)
@@ -502,7 +551,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
         self.values.append(fval)
         self.int_values.append(ival)
         self.str_values.append(sval)
-        self.metas.append(CVarMeta(name, kind, flags, fval, ival, sval, lo, hi, has_bounds, help))
+        self.metas.append(CVarMeta(name, kind, eff_flags, fval, ival, sval, lo, hi, has_bounds, help))
         self.dirty_epochs.append(UInt64(0))
         if name.byte_length() > 0:
             self._name_to_idx[name] = idx
@@ -666,12 +715,16 @@ struct CVarRegistry(Resource, Copyable, Movable):
         return self.dirty_epoch(h) > since_epoch
 
     def has_dirty_archive_since(self, since_epoch: UInt64) -> Bool:
-        """Returns True if any writable `CVAR_FLAG_ARCHIVE` CVar was mutated after `since_epoch` (#026)."""
+        """Returns True if any writable non-user-setting `CVAR_FLAG_ARCHIVE` CVar was mutated after `since_epoch` (#026)."""
         if self.global_epoch <= since_epoch:
             return False
         for index in range(len(self.metas)):
             var fl = self.metas[index].flags
-            if (fl & CVAR_FLAG_ARCHIVE) != 0 and (fl & CVAR_FLAG_READONLY) == 0:
+            if (
+                (fl & CVAR_FLAG_ARCHIVE) != 0
+                and (fl & CVAR_FLAG_USER_SETTING) == 0
+                and (fl & CVAR_FLAG_READONLY) == 0
+            ):
                 if self.dirty_epochs[index] > since_epoch:
                     return True
         return False
@@ -924,7 +977,11 @@ struct CVarRegistry(Resource, Copyable, Movable):
         var out = String("# Flint Engine CVar archive (CVAR_FLAG_ARCHIVE)\n")
         for index in range(len(self.metas)):
             ref m = self.metas[index]
-            if (m.flags & CVAR_FLAG_ARCHIVE) == 0 or (m.flags & CVAR_FLAG_READONLY) != 0:
+            if (
+                (m.flags & CVAR_FLAG_ARCHIVE) == 0
+                or (m.flags & CVAR_FLAG_USER_SETTING) != 0
+                or (m.flags & CVAR_FLAG_READONLY) != 0
+            ):
                 continue
             if m.name.byte_length() == 0:
                 continue
@@ -975,7 +1032,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
             var index = self.find(name)
             if index < 0:
                 continue
-            if (self.metas[index].flags & CVAR_FLAG_READONLY) != 0:
+            if (self.metas[index].flags & (CVAR_FLAG_READONLY | CVAR_FLAG_USER_SETTING)) != 0:
                 continue
             var unquoted = _unquote_archive_val(val_str)
             var res = self.set_from_text(index, unquoted)

@@ -27,6 +27,7 @@ from flint.core.schema import (
     CKPT_TYPE_BYTES,
     CKPT_TYPE_I64,
     CKPT_V2_MAGIC,
+    EntityComponentUnknownMap,
     SchemaRegistry,
     SchemaTlvReader,
     SchemaTlvWriter,
@@ -2119,6 +2120,7 @@ struct World(Movable):
     var _on_remove_keys: List[UInt64]
     var query_cache: QueryCache
     var preserved_unknown_fields: UnknownFieldBag
+    var component_unknown_fields: EntityComponentUnknownMap
     var schema_registry: SchemaRegistry
 
     def __init__(out self, chunk_rows: Int = DEFAULT_CHUNK_ROWS):
@@ -2161,6 +2163,7 @@ struct World(Movable):
         self._on_remove_keys = List[UInt64]()
         self.query_cache = QueryCache()
         self.preserved_unknown_fields = UnknownFieldBag()
+        self.component_unknown_fields = EntityComponentUnknownMap()
         self.schema_registry = SchemaRegistry()
         self._index_archetype(0)
 
@@ -2628,7 +2631,23 @@ struct World(Movable):
             _ = self.schema_registry.decode_raw_by_hash(
                 comp_hash, raw_tlv, res[1], preserved_unknown, reader_version
             )
+        self.component_unknown_fields.set(entity.to_bits(), comp_hash, preserved_unknown)
         return True
+
+    def set_component_unknown_fields(mut self, entity: Entity, comp_hash: UInt64, bag: UnknownFieldBag):
+        """Attaches a preserved `UnknownFieldBag` to `(entity, comp_hash)` for lossless round-trip (#023)."""
+        if self.is_alive(entity):
+            self.component_unknown_fields.set(entity.to_bits(), comp_hash, bag)
+
+    def get_component_unknown_fields(self, entity: Entity, comp_hash: UInt64) -> UnknownFieldBag:
+        """Returns the preserved `UnknownFieldBag` attached to `(entity, comp_hash)` (empty if none, #023)."""
+        if not self.is_alive(entity):
+            return UnknownFieldBag()
+        return self.component_unknown_fields.get(entity.to_bits(), comp_hash)
+
+    def component_unknown_field_count(self) -> Int:
+        """Returns the number of `(entity, comp_hash)` slots holding preserved unknown TLV fields (#023)."""
+        return self.component_unknown_fields.count()
 
     def has_by_type_id(self, entity: Entity, tid: Int) -> Bool:
         if tid < 0 or tid >= len(self.components) or not self.is_alive(entity):
@@ -2907,6 +2926,7 @@ struct World(Movable):
         var ch_idx = Int(self.entities[idx].chunk_idx)
         var row = Int(self.entities[idx].row_in_chunk)
         var smask = self.entities[idx].sparse_mask.copy()
+        self.component_unknown_fields.remove_entity(entity.to_bits())
 
         # Drop table components at row, then swap-remove row in chunk
         for c in range(len(self.archetypes[arch_id].comp_type_ids)):
@@ -3177,6 +3197,7 @@ struct World(Movable):
             var sidx = self.comp_to_sparse[tid]
             var removed_ok = self.sparse_sets[sidx].remove(entity.index, info)
             if removed_ok:
+                self.component_unknown_fields.remove(entity.to_bits(), info.component_hash)
                 self._record_removed(entity, tid)
             return removed_ok
 
@@ -3198,6 +3219,7 @@ struct World(Movable):
         )
         if dst_loc[0] < 0 or dst_loc[1] < 0:
             return False
+        self.component_unknown_fields.remove(entity.to_bits(), info.component_hash)
         self._record_removed(entity, tid)
         return True
 
@@ -4051,6 +4073,7 @@ struct World(Movable):
                 info.copy_at(to, src.value_ptr(row))
         out.schema_registry = self.schema_registry.copy()
         out.preserved_unknown_fields = self.preserved_unknown_fields.copy()
+        out.component_unknown_fields = self.component_unknown_fields.copy()
         out._rebuild_archetype_indices()
         return out^
 
@@ -4181,8 +4204,14 @@ struct World(Movable):
                             if self.schema_registry.has_hash(info.component_hash):
                                 out.u8(WORLD_COL_MODE_TLV)
                                 for r in range(chunk.count):
+                                    var row_ent = chunk.entities[r]
+                                    var extra_unk = self.component_unknown_fields.get(
+                                        row_ent.to_bits(), info.component_hash
+                                    )
                                     var tlv_row = self.schema_registry.encode_raw_by_hash(
-                                        info.component_hash, col_ptr + r * info.byte_size
+                                        info.component_hash,
+                                        col_ptr + r * info.byte_size,
+                                        extra_unk,
                                     )
                                     out.u32(UInt32(len(tlv_row)))
                                     if len(tlv_row) > 0:
@@ -4213,8 +4242,14 @@ struct World(Movable):
                 if self.schema_registry.has_hash(info.component_hash):
                     out.u8(WORLD_COL_MODE_TLV)
                     for r in range(scnt):
+                        var row_ent = sset.dense_entities[r]
+                        var extra_unk = self.component_unknown_fields.get(
+                            row_ent.to_bits(), info.component_hash
+                        )
                         var tlv_row = self.schema_registry.encode_raw_by_hash(
-                            info.component_hash, sset.value_ptr(r)
+                            info.component_hash,
+                            sset.value_ptr(r),
+                            extra_unk,
                         )
                         out.u32(UInt32(len(tlv_row)))
                         if len(tlv_row) > 0:
@@ -4429,6 +4464,7 @@ struct World(Movable):
         staged_archetypes.append(Archetype(0, ComponentBitSet(), empty_ids, empty_sizes, self.chunk_rows))
         var staged_sparse = List[SparseSet]()
         var staged_sparse_sidx = List[Int]()
+        var staged_comp_unknown = EntityComponentUnknownMap()
 
         var reader_addr = Int(Pointer(to=reader))
         var num_archs = reader.integer()
@@ -4584,6 +4620,8 @@ struct World(Movable):
                                         self._abort_partial_chunk(chunk, col_ready, col_idx, r)
                                         self._drop_staged_state(staged_archetypes, staged_sparse)
                                         raise Error("World.restore_blob: TLV column decode failed: " + String(e))
+                                    if row_unk.count() > 0:
+                                        staged_comp_unknown.set(chunk.entities[r].to_bits(), chash, row_unk)
                             elif mode_tag == WORLD_COL_MODE_CUSTOM:
                                 if not info.has_custom_bin:
                                     self._abort_partial_chunk(chunk, col_ready, -1, 0)
@@ -4718,6 +4756,8 @@ struct World(Movable):
                                 info.drop_at(sset.data_ptr + prev_di * info.byte_size)
                             self._drop_staged_state(staged_archetypes, staged_sparse)
                             raise Error("World.restore_blob: sparse TLV decode failed: " + String(e))
+                        if row_unk.count() > 0:
+                            staged_comp_unknown.set(sp_ents[di].to_bits(), chash, row_unk)
                 elif mode_tag == WORLD_COL_MODE_CUSTOM:
                     if not info.has_custom_bin:
                         self._drop_staged_state(staged_archetypes, staged_sparse)
@@ -4789,6 +4829,7 @@ struct World(Movable):
         self.entities = staged_entities^
         self.free_indices = staged_free^
         self.archetypes = staged_archetypes^
+        self.component_unknown_fields = staged_comp_unknown^
         self._rebuild_archetype_indices()
         self.query_cache.invalidate_all()
         for i in range(len(staged_sparse)):

@@ -317,6 +317,19 @@ struct UnknownFieldBag(Copyable, Movable):
     def add_raw(mut self, tag: UInt32, type_id: UInt8, payload: List[UInt8]):
         self.entries.append(UnknownFieldEntry(tag, type_id, payload.copy()))
 
+    def has_tag(self, tag: UInt32) -> Bool:
+        for i in range(len(self.entries)):
+            if self.entries[i].tag == tag:
+                return True
+        return False
+
+    def merge_from(mut self, other: UnknownFieldBag):
+        """Appends any entries from `other` whose tag is not already present in `self`."""
+        for i in range(len(other.entries)):
+            ref e = other.entries[i]
+            if not self.has_tag(e.tag):
+                self.entries.append(UnknownFieldEntry(e.tag, e.type_id, e.payload.copy()))
+
     def write_to(self, mut writer: SchemaTlvWriter):
         """Re-emits every preserved unknown TLV entry verbatim into `writer`."""
         for i in range(len(self.entries)):
@@ -337,6 +350,95 @@ struct UnknownFieldBag(Copyable, Movable):
             return Self()
         var r = SchemaTlvReader(raw.copy())
         return r.extract_unknown_fields()
+
+
+@fieldwise_init
+struct EntityComponentUnknownEntry(Copyable, Movable):
+    """Associates a single `(entity_bits, comp_hash)` pair with its preserved `UnknownFieldBag` (#023)."""
+    var entity_bits: UInt64
+    var comp_hash: UInt64
+    var bag: UnknownFieldBag
+
+
+struct EntityComponentUnknownMap(Copyable, Movable):
+    """Lossless `(Entity, comp_hash) -> UnknownFieldBag` side-table for `World` and `Scene` (#023).
+
+    Fast-paths to zero cost when empty (`len(self.entries) == 0`), and guarantees collision-free
+    exact `(entity_bits, comp_hash)` matching across `World.snapshot_blob`/`restore_blob` and
+    `Scene.save_flscnb_tlv_bytes`/`load_flscnb_bytes` round-trips.
+    """
+    var entries: List[EntityComponentUnknownEntry]
+
+    def __init__(out self):
+        self.entries = List[EntityComponentUnknownEntry]()
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+
+    @always_inline
+    def count(self) -> Int:
+        return len(self.entries)
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return len(self.entries) == 0
+
+    def clear(mut self):
+        self.entries.clear()
+
+    def _find(self, entity_bits: UInt64, comp_hash: UInt64) -> Int:
+        for i in range(len(self.entries)):
+            if self.entries[i].entity_bits == entity_bits and self.entries[i].comp_hash == comp_hash:
+                return i
+        return -1
+
+    def has(self, entity_bits: UInt64, comp_hash: UInt64) -> Bool:
+        if len(self.entries) == 0:
+            return False
+        return self._find(entity_bits, comp_hash) >= 0
+
+    def get(self, entity_bits: UInt64, comp_hash: UInt64) -> UnknownFieldBag:
+        if len(self.entries) == 0:
+            return UnknownFieldBag()
+        var idx = self._find(entity_bits, comp_hash)
+        if idx < 0:
+            return UnknownFieldBag()
+        return self.entries[idx].bag.copy()
+
+    def set(mut self, entity_bits: UInt64, comp_hash: UInt64, bag: UnknownFieldBag):
+        var idx = self._find(entity_bits, comp_hash)
+        if bag.count() == 0:
+            if idx >= 0:
+                self._remove_at(idx)
+            return
+        if idx >= 0:
+            self.entries[idx].bag = bag.copy()
+        else:
+            self.entries.append(EntityComponentUnknownEntry(entity_bits, comp_hash, bag.copy()))
+
+    def _remove_at(mut self, idx: Int):
+        var last = len(self.entries) - 1
+        if idx < 0 or idx > last:
+            return
+        if idx != last:
+            self.entries[idx] = self.entries[last].copy()
+        _ = self.entries.pop()
+
+    def remove(mut self, entity_bits: UInt64, comp_hash: UInt64):
+        if len(self.entries) == 0:
+            return
+        var idx = self._find(entity_bits, comp_hash)
+        if idx >= 0:
+            self._remove_at(idx)
+
+    def remove_entity(mut self, entity_bits: UInt64):
+        if len(self.entries) == 0:
+            return
+        var i = len(self.entries) - 1
+        while i >= 0:
+            if self.entries[i].entity_bits == entity_bits:
+                self._remove_at(i)
+            i -= 1
 
 
 # ---------------------------------------------------------------------------

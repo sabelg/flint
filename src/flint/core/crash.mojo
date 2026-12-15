@@ -32,7 +32,7 @@ from flint.core.anchor import (
     A_REPLAY_PENDING, A_REPLAY_TICKS, A_TICK, AT_FDCWD, FORMAT_BUFFER, FORMAT_BYTES, IS_X86, O_READ, O_WRONLY_CREATE_APPEND,
     O_WRONLY_CREATE_TRUNC, RawText, SCRATCH_FRAMES, SCRATCH_PATH, SCRATCH_SIGNAL, SCRATCH_PATH2, SCRATCH_READ, STACKS, STACK_BYTES,
     STACK_SLOTS, SYS_CLOSE, SYS_GETPID, SYS_GETTID, SYS_LINKAT, SYS_MKDIRAT, SYS_NANOSLEEP, SYS_OPENAT, SYS_READ, SYS_READLINKAT,
-    SYS_TGKILL, SYS_WRITE, T_BUILD_ID, T_CVARS, T_EXE_PATH, T_REASON, T_REPLAY_PATH, T_STAMP, T_STATE_DIR, T_STATUS,
+    SYS_TGKILL, SYS_WRITE, T_BUILD_ID, T_CVARS, T_EXE_PATH, T_FLIGHT_RECORDER, T_REASON, T_REPLAY_PATH, T_STAMP, T_STATE_DIR, T_STATUS,
     anchor_add, anchor_base, anchor_ready, atomic_word, c_string, load, set_text, store, sys, text_length, wall_seconds,
     write_utc,
 )
@@ -478,6 +478,8 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     out.hex(pc)
     out.text("\ncvars:\n")
     out.area(T_CVARS)
+    out.text("\nflight_recorder:\n")
+    out.area(T_FLIGHT_RECORDER)
     out.text("\nlog:\n")
     if fd >= 0:
         _ = out.write_to(fd)
@@ -1249,9 +1251,9 @@ def format_profiler_flight_recorder(timeline: ProfileTimeline, max_frames: Int =
 
 
 def update_crash_flight_recorder(timeline: ProfileTimeline, max_frames: Int = 30):
-    """Publishes the latest 30-frame `ProfileTimeline` flight-recorder snapshot into crash status."""
+    """Publishes the latest 30-frame `ProfileTimeline` flight-recorder snapshot into dedicated 8 KiB `T_FLIGHT_RECORDER` (#024)."""
     if anchor_ready():
-        set_text(T_STATUS, format_profiler_flight_recorder(timeline, max_frames))
+        set_text(T_FLIGHT_RECORDER, format_profiler_flight_recorder(timeline, max_frames))
 
 
 def dump_crash_flight_recorder(

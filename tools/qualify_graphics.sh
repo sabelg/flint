@@ -307,12 +307,21 @@ try:
     ]
     seen = set()
     for mod in seed_modules:
-        mod_path = resolver._resolve_module(mod)
+        ancestors, mod_path = fig._resolve_module_parts(
+            mod.split("."), resolver.include_dirs
+        )
+        for anc in ancestors:
+            if anc is not None and anc.is_file():
+                seen.add(anc)
         if mod_path is not None and mod_path.is_file():
+            seen.add(mod_path)
             for p in resolver.transitive_deps(mod_path):
                 seen.add(p)
     deps = sorted(seen)
-except Exception:
+    if not deps:
+        raise RuntimeError("import graph returned empty flip dependency set")
+except Exception as exc:
+    sys.stderr.write(f"[qualify_graphics] import-graph sha256 fallback: {exc}\n")
     src_flint = root / "src" / "flint"
     if src_flint.is_dir():
         deps = sorted(

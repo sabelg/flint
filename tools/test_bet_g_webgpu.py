@@ -112,30 +112,84 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
 
 
 def _make_scene_v7_with_texture(tex_w: int = 512, tex_h: int = 512) -> bytes:
-    """Builds a valid compact Scene v7 binary with 1 quantized mesh and 1 texture."""
+    """Builds a valid compact Scene v7 binary with 1 quantized quad mesh, 1 checker texture, and 1 visible draw."""
     out = bytearray()
     # version=7, fps=60, frame_count=1
     out.extend(struct.pack("<III", 7, 60, 1))
     # eye(3), target(3), fov, ortho
     out.extend(struct.pack("<8f", 0.0, 2.0, 5.0, 0.0, 0.0, 0.0, 55.0, 0.0))
-    # mesh_count=1
+    # mesh_count=1: centered 2-triangle quad facing camera with non-trivial geometry
     out.extend(struct.pack("<I", 1))
-    positions = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
-    normals = struct.pack("<9f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
-    uvs = struct.pack("<6f", 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
-    colors = bytes([255, 255, 255, 255] * 3)
-    indices = struct.pack("<3I", 0, 1, 2)
+    positions = struct.pack(
+        "<12f",
+        -1.5, -1.2, 0.0,
+         1.5, -1.2, 0.0,
+         1.5,  1.4, 0.0,
+        -1.5,  1.4, 0.0,
+    )
+    normals = struct.pack(
+        "<12f",
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+    )
+    uvs = struct.pack(
+        "<8f",
+        0.0, 0.0,
+        1.0, 0.0,
+        1.0, 1.0,
+        0.0, 1.0,
+    )
+    colors = bytes([
+        240, 220, 200, 255,
+        220, 240, 200, 255,
+        200, 220, 240, 255,
+        255, 240, 220, 255,
+    ])
+    indices = struct.pack("<6I", 0, 1, 2, 0, 2, 3)
     out.extend(sketch_hosted.pack_scene_v7_mesh(positions, normals, uvs, colors, indices, quantize=True))
-    # texture_count=1
+    # texture_count=1: checkerboard RGBA so textured WebGPU/WebGL2 renders produce non-flat pixels
     out.extend(struct.pack("<III", 1, tex_w, tex_h))
-    out.extend(bytes([180, 120, 60, 255]) * (tex_w * tex_h))
+    cell = max(1, min(tex_w, tex_h) // 8)
+    tex_bytes = bytearray(tex_w * tex_h * 4)
+    c_a = bytes([210, 130, 64, 255])
+    c_b = bytes([44, 118, 186, 255])
+    for y in range(tex_h):
+        by = (y // cell) & 1
+        row_off = y * tex_w * 4
+        for x in range(tex_w):
+            pix = c_a if (((x // cell) & 1) ^ by) == 0 else c_b
+            o = row_off + x * 4
+            tex_bytes[o:o + 4] = pix
+    out.extend(tex_bytes)
     # probe_count=0
     out.extend(struct.pack("<I", 0))
     # frame 0 env: sun(3), sunlight(3), environment(2), sky(2), probe(1), light_count(0)
     out.extend(struct.pack("<8f4I", -0.5, 0.9, 0.7, 3.0, 3.0, 3.0, 1.0, 1.0, 0x102030, 0x081018, 0, 0))
-    # draw_count=0
-    out.extend(struct.pack("<I", 0))
-    # hierarchy: name_count=0, node_count=0
+    # draw_count=1: real textured draw referencing mesh 0 and albedo texture 1
+    out.extend(struct.pack("<I", 1))
+    # owner, path, id, castsShadow
+    out.extend(struct.pack("<4I", 1, 0, 0, 1))
+    # 4x4 column-major identity matrix
+    out.extend(struct.pack(
+        "<16f",
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ))
+    # color(3), emission(3), surface(4: rough, metal, ao, alpha), uvScale(2), coat(2)
+    out.extend(struct.pack("<3f", 0.92, 0.64, 0.38))
+    out.extend(struct.pack("<3f", 0.04, 0.02, 0.01))
+    out.extend(struct.pack("<4f", 0.35, 0.15, 1.0, 0.0))
+    out.extend(struct.pack("<2f", 1.0, 1.0))
+    out.extend(struct.pack("<2f", 0.1, 0.08))
+    # blend(1), maps(4: albedo=1), uvMask(1)
+    out.extend(struct.pack("<6I", 0, 1, 0, 0, 0, 0))
+    # specular(1), sheen(4), customShaderId(1: -1u => default PBR)
+    out.extend(struct.pack("<5fI", 1.0, 0.0, 0.0, 0.0, 0.0, 0xFFFFFFFF))
+    # hierarchy: name_count=0, node_count=0 (paths[0] == [])
     out.extend(struct.pack("<II", 0, 0))
     return bytes(out)
 
@@ -151,6 +205,15 @@ class TestBetGWebGPUAndSceneV7(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"node --check failed for {js_name}:\n{proc.stderr}")
 
         # Verify inline JS inside tools/sketch_web.html parses cleanly and contains NO dummy probeCanvas lie
+        wgpu_js_text = (TOOLS / "sketch_webgpu.js").read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(r"\.catch\s*\(\s*\([^)]*\)\s*=>\s*\{\s*\}\s*\)", wgpu_js_text),
+            "tools/sketch_webgpu.js must not silently swallow errors with empty .catch(()=>{})",
+        )
+        self.assertIsNone(
+            re.search(r"catch\s*\([^)]*\)\s*\{\s*\}", wgpu_js_text),
+            "tools/sketch_webgpu.js must not silently swallow errors with empty catch (_) {}",
+        )
         html_text = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
         self.assertNotIn("probeCanvas", html_text, "Detached probeCanvas lie must be removed!")
         self.assertIn("webgpuRenderer.renderFrame(", html_text)
@@ -1882,16 +1945,60 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
                         args=["--enable-unsafe-webgpu", "--use-angle=swiftshader"],
                     )
                     try:
-                        page_gl = browser.new_page(viewport={"width": 160, "height": 120})
-                        page_gl.goto(out_html.as_uri() + "?flintBackend=webgl2", wait_until="load")
-                        page_gl.wait_for_timeout(400)
-                        gl_backend = page_gl.evaluate("document.querySelector('canvas')?.dataset?.renderBackend || ''")
-                        self.assertEqual(gl_backend, "webgl2")
-                        page_gpu = browser.new_page(viewport={"width": 160, "height": 120})
-                        page_gpu.goto(out_html.as_uri() + "?flintBackend=webgpu", wait_until="load")
-                        page_gpu.wait_for_timeout(400)
-                        gpu_backend = page_gpu.evaluate("document.querySelector('canvas')?.dataset?.renderBackend || ''")
-                        self.assertIn(gpu_backend, ("webgpu", "webgl2"))
+                        def _capture_parity_page(url_suffix: str):
+                            page = browser.new_page(viewport={"width": 160, "height": 120})
+                            page_errors: list[str] = []
+                            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+                            page.goto(out_html.as_uri() + url_suffix, wait_until="load")
+                            page.wait_for_timeout(500)
+                            res = page.evaluate("""async () => {
+                                const c = document.querySelector('canvas');
+                                const backend = c?.dataset?.renderBackend || '';
+                                let hasAdapter = false;
+                                try {
+                                  hasAdapter = !!(navigator.gpu && (await navigator.gpu.requestAdapter()));
+                                } catch (err) {
+                                  hasAdapter = false;
+                                }
+                                const off = document.createElement('canvas');
+                                off.width = 64; off.height = 48;
+                                const ctx2 = off.getContext('2d');
+                                ctx2.drawImage(c, 0, 0, 64, 48);
+                                const px = ctx2.getImageData(0, 0, 64, 48).data;
+                                const luma = [];
+                                for (let i = 0; i < px.length; i += 4) {
+                                  luma.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+                                }
+                                return { backend, hasAdapter, luma };
+                            }""")
+                            page.close()
+                            res["pageErrors"] = page_errors
+                            return res
+
+                        gl_cap = _capture_parity_page("?flintBackend=webgl2")
+                        gpu_cap = _capture_parity_page("?flintBackend=webgpu")
+                        self.assertEqual(gl_cap["pageErrors"], [], f"WebGL2 pageerror: {gl_cap['pageErrors']}")
+                        self.assertEqual(gpu_cap["pageErrors"], [], f"WebGPU pageerror: {gpu_cap['pageErrors']}")
+                        self.assertEqual(gl_cap["backend"], "webgl2")
+                        # Real textured quad draw must produce non-flat pixel luminance (not empty sky)
+                        gl_spread = max(gl_cap["luma"]) - min(gl_cap["luma"])
+                        self.assertGreater(gl_spread, 5.0, f"WebGL2 rendered flat frame (luma spread={gl_spread:.2f})")
+                        if gpu_cap["hasAdapter"]:
+                            self.assertEqual(
+                                gpu_cap["backend"],
+                                "webgpu",
+                                "WebGPU adapter was available but renderer silently fell back to WebGL2!",
+                            )
+                            gpu_spread = max(gpu_cap["luma"]) - min(gpu_cap["luma"])
+                            self.assertGreater(gpu_spread, 5.0, f"WebGPU rendered flat frame (luma spread={gpu_spread:.2f})")
+                            ssim = compute_ssim_luma(gl_cap["luma"], gpu_cap["luma"])
+                            self.assertGreaterEqual(ssim, 0.96, f"WebGPU vs WebGL2 SSIM {ssim:.4f} < 0.96")
+                        else:
+                            self.assertEqual(
+                                gpu_cap["backend"],
+                                "webgl2",
+                                "Expected explicit WebGL2 fallback only when navigator.gpu.requestAdapter() returns null",
+                            )
                     finally:
                         browser.close()
 
@@ -2063,12 +2170,20 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                     try:
                         def _capture_luma(url_suffix: str):
                             page = browser.new_page(viewport={"width": 160, "height": 120})
+                            page_errors: list[str] = []
+                            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
                             page.goto(out_html.as_uri() + url_suffix, wait_until="load")
                             page.wait_for_timeout(600)
                             res = page.evaluate("""async () => {
                                 const c = document.querySelector('canvas');
                                 const backend = c?.dataset?.renderBackend || '';
                                 const pcgInst = Number(c?.dataset?.pcgInstances || 0);
+                                let hasAdapter = false;
+                                try {
+                                  hasAdapter = !!(navigator.gpu && (await navigator.gpu.requestAdapter()));
+                                } catch (err) {
+                                  hasAdapter = false;
+                                }
                                 let validationErrors = 0;
                                 const r = window.flintWebGPURenderer;
                                 if (r && r.device && typeof r.device.pushErrorScope === 'function') {
@@ -2090,18 +2205,34 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                                 for (let i = 0; i < px.length; i += 4) {
                                   luma.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
                                 }
-                                return { backend, pcgInst, validationErrors, luma };
+                                return { backend, hasAdapter, pcgInst, validationErrors, luma };
                             }""")
                             page.close()
+                            res["pageErrors"] = page_errors
                             return res
 
                         gl_cap = _capture_luma("?flintBackend=webgl2")
                         gpu_cap = _capture_luma("?flintBackend=webgpu")
+                        self.assertEqual(gl_cap["pageErrors"], [], f"WebGL2 pageerror: {gl_cap['pageErrors']}")
+                        self.assertEqual(gpu_cap["pageErrors"], [], f"WebGPU pageerror: {gpu_cap['pageErrors']}")
                         self.assertEqual(gl_cap["backend"], "webgl2")
-                        self.assertIn(gpu_cap["backend"], ("webgpu", "webgl2"))
+                        self.assertGreater(max(gl_cap["luma"]) - min(gl_cap["luma"]), 5.0, "WebGL2 rendered flat frame")
                         self.assertEqual(gpu_cap["validationErrors"], 0)
-                        ssim = compute_ssim_luma(gl_cap["luma"], gpu_cap["luma"])
-                        self.assertGreaterEqual(ssim, 0.96, f"WebGPU vs WebGL2 SSIM {ssim:.4f} < 0.96")
+                        if gpu_cap["hasAdapter"]:
+                            self.assertEqual(
+                                gpu_cap["backend"],
+                                "webgpu",
+                                "WebGPU adapter was available but renderer silently fell back to WebGL2!",
+                            )
+                            self.assertGreater(max(gpu_cap["luma"]) - min(gpu_cap["luma"]), 5.0, "WebGPU rendered flat frame")
+                            ssim = compute_ssim_luma(gl_cap["luma"], gpu_cap["luma"])
+                            self.assertGreaterEqual(ssim, 0.96, f"WebGPU vs WebGL2 SSIM {ssim:.4f} < 0.96")
+                        else:
+                            self.assertEqual(
+                                gpu_cap["backend"],
+                                "webgl2",
+                                "Expected explicit WebGL2 fallback only when navigator.gpu.requestAdapter() returns null",
+                            )
                     finally:
                         browser.close()
 

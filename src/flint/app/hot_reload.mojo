@@ -12,7 +12,7 @@ from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call, _Global
 from std.math import isfinite, max
-from std.sys import size_of
+from std.sys import get_defined_string, size_of
 from std.sys.info import CompilationTarget
 from flint.core.crash import elf_build_id
 from flint.core.memory import _mmap_anon, _OS_PAGE_BYTES
@@ -76,6 +76,8 @@ from flint.platform.os import (
 
 comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
 comptime FLINT_PLUGIN_API_V2_MAGIC: UInt32 = 0x32415046  # "FPA2"
+# Compile-time pinned Ed25519 public key for packaged/release hot-reload verification (-D FLINT_EMBEDDED_PLUGIN_PUBKEY=...) (#025).
+comptime FLINT_EMBEDDED_PLUGIN_PUBKEY = get_defined_string["FLINT_EMBEDDED_PLUGIN_PUBKEY", ""]()
 
 
 # Host C-ABI vtable function pointer types
@@ -842,6 +844,106 @@ def _hr_env_is_true(key: String) -> Bool:
     return v == "1" or v == "true" or v == "yes" or v == "on"
 
 
+def _hr_unquote_toml(val: String) -> String:
+    var s = String(val.strip())
+    var n = s.byte_length()
+    if n >= 2:
+        var b = s.as_bytes()
+        if (b[0] == UInt8(34) and b[n - 1] == UInt8(34)) or (b[0] == UInt8(39) and b[n - 1] == UInt8(39)):
+            return String(s[byte=1 : n - 1])
+    return s^
+
+
+def _hr_strip_toml_comment(line: String) -> String:
+    var b = line.as_bytes()
+    var q: UInt8 = 0
+    var esc = False
+    for i in range(len(b)):
+        var c = b[i]
+        if q == 0:
+            if c == UInt8(35):  # '#'
+                return String(line[byte=0:i])
+            if c == UInt8(34) or c == UInt8(39):
+                q = c
+                esc = False
+        elif q == UInt8(34):
+            if esc:
+                esc = False
+            elif c == UInt8(92):
+                esc = True
+            elif c == UInt8(34):
+                q = 0
+        elif c == q:
+            q = 0
+    return line
+
+
+def read_hot_reload_pubkey_from_toml(project_root: String = ".") -> String:
+    """Reads `[hot_reload] pubkey` (or `ed25519_pubkey`) from `<project_root>/flint.toml` (#025)."""
+    var root = String(project_root.strip())
+    var toml_path = (
+        root + "/flint.toml"
+        if (root.byte_length() > 0 and root != ".")
+        else String("flint.toml")
+    )
+    var raw = read_bytes(toml_path)
+    if len(raw) == 0:
+        return String()
+    var content = String(unsafe_from_utf8=raw)
+    var section = String()
+    for raw_line in content.split("\n"):
+        var cleaned = String(_hr_strip_toml_comment(String(raw_line)).strip())
+        if cleaned.byte_length() == 0:
+            continue
+        if cleaned.startswith("[") and cleaned.endswith("]") and cleaned.byte_length() >= 2:
+            section = String(String(cleaned[byte=1 : cleaned.byte_length() - 1]).strip())
+            continue
+        if section != "hot_reload":
+            continue
+        var eq = cleaned.find("=")
+        if eq <= 0:
+            continue
+        var key = String(String(cleaned[byte=0:eq]).strip())
+        if key == "pubkey" or key == "ed25519_pubkey" or key == "ed25519_public_key":
+            var val = _hr_unquote_toml(String(cleaned[byte=eq + 1:]))
+            if val.byte_length() > 0:
+                return val^
+    return String()
+
+
+def resolve_effective_plugin_pubkey(
+    explicit_pubkey: String = "",
+    project_root: String = ".",
+    release_mode: Bool = False,
+) -> String:
+    """Resolves the Ed25519 hot-reload public key from compile-time `FLINT_EMBEDDED_PLUGIN_PUBKEY`,
+    explicit config, `[hot_reload] pubkey` in `flint.toml`, and `FLINT_PLUGIN_ED25519_PUBKEY` (#025).
+
+    In release/packaged mode, a non-empty compile-time `FLINT_EMBEDDED_PLUGIN_PUBKEY` takes highest
+    precedence so untrusted environment variables cannot downgrade the pinned signing key.
+    """
+    var embedded = String(FLINT_EMBEDDED_PLUGIN_PUBKEY)
+    var expl = String(explicit_pubkey.strip())
+    var env_pub = String(env_now("FLINT_PLUGIN_ED25519_PUBKEY").strip())
+    if release_mode:
+        if embedded.byte_length() > 0:
+            return embedded^
+        if expl.byte_length() > 0:
+            return expl^
+        var toml_pub = read_hot_reload_pubkey_from_toml(project_root)
+        if toml_pub.byte_length() > 0:
+            return toml_pub^
+        return env_pub^
+    if expl.byte_length() > 0:
+        return expl^
+    if env_pub.byte_length() > 0:
+        return env_pub^
+    var toml_pub = read_hot_reload_pubkey_from_toml(project_root)
+    if toml_pub.byte_length() > 0:
+        return toml_pub^
+    return embedded^
+
+
 def is_packaged_or_release_runtime(dev_mode: Bool = False, packaged: Bool = False) -> Bool:
     """Returns True for packaged/non-dev builds where fail-closed `HotReloadTrustPolicy.release_default`
     must be enforced (#025)."""
@@ -1022,7 +1124,7 @@ struct HotReloadHost(Movable):
         if not eff_policy.is_enforced() and is_packaged_or_release_runtime(dev_mode=True, packaged=False):
             eff_policy = HotReloadTrustPolicy.release_default(
                 env_now("FLINT_PLUGIN_TRUST_ROOT"),
-                env_now("FLINT_PLUGIN_ED25519_PUBKEY"),
+                resolve_effective_plugin_pubkey("", ".", release_mode=True),
             )
 
         # Fail-closed trust policy check on canonical source path before staging (#025).

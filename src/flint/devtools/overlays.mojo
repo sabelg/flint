@@ -44,6 +44,12 @@ comptime KEY_LEFT_SHIFT: Int = 340
 comptime KEY_RIGHT_SHIFT: Int = 344
 
 
+def console_caret_x(origin_x: Int, cursor: Int, line_len: Int, scale: Int = 2) -> Int:
+    """Computes pixel X position of the `DevConsole` caret for `"> " + line` at `self.console.cursor` (#026)."""
+    var cur = max(0, min(max(0, line_len), cursor))
+    return origin_x + (2 + cur) * (6 * max(1, scale))
+
+
 def map_console_key_with_shift(key_code: Int, shift: Bool) -> Int:
     """Maps US-ANSI shifted physical keycodes (`-` -> `_`, `;` -> `:`, `'` -> `\"`, `=` -> `+`, etc.)
     for `DevConsole` input while passing letters (`65..90`) through for `DevConsole.key(..., shift=shift)`."""
@@ -509,7 +515,12 @@ struct FlintDevOverlays(Resource, Movable):
                 canvas.draw_text(16, ly, self.console.log[i], 0xCFD9E4, 1)
                 ly += 13
             canvas.draw_rect(12, ch - 30, canvas.width - 24, 22, 0x162232)
-            canvas.draw_text(18, ch - 23, "> " + self.console.line + "_", 0xFFE082, 2)
+            var prompt_x = 18
+            var prompt_y = ch - 23
+            canvas.draw_text(prompt_x, prompt_y, "> " + self.console.line, 0xFFE082, 2)
+            var caret_x = console_caret_x(prompt_x, self.console.cursor, self.console.line.byte_length(), 2)
+            if caret_x < canvas.width - 14:
+                canvas.draw_rect(caret_x, ch - 26, 2, 16, 0xFFE082)
 
     def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
         self._render_common_panels(canvas)

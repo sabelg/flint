@@ -66,13 +66,16 @@ comptime T_REASON: Int = 5
 comptime T_STATUS: Int = 6
 comptime T_CVARS: Int = 7
 comptime T_BUILD_ID: Int = 8
-comptime TEXT_AREAS: Int = 9
+comptime T_FLIGHT_RECORDER: Int = 9
+comptime TEXT_AREAS: Int = 10
 
 comptime SCRATCH_FRAMES: Int = 16384  # 64 return addresses
 comptime SCRATCH_SIGNAL: Int = 16896  # a struct sigaction and a timespec for the handler
 comptime SCRATCH_PATH: Int = 17408  # 1 KiB
 comptime SCRATCH_PATH2: Int = 18432  # 1 KiB
 comptime SCRATCH_READ: Int = 19456  # 4 KiB
+comptime FLIGHT_RECORDER_OFFSET: Int = 24576  # dedicated 8 KiB profiler flight recorder (24576..32768)
+comptime FLIGHT_RECORDER_BYTES: Int = 8192
 comptime FORMAT_BUFFER: Int = 32768
 comptime FORMAT_BYTES: Int = 65536  # the log's flush buffer (core/log.mojo) follows it
 comptime LOG_RING: Int = 131072
@@ -172,6 +175,10 @@ def text_offset(area: Int) -> Int:
         return base + 1152 + (area - 1) * 512
     if area == T_CVARS:
         return base + 4352
+    if area == T_BUILD_ID:
+        return base + 12544
+    if area == T_FLIGHT_RECORDER:
+        return base + FLIGHT_RECORDER_OFFSET
     return base + 12544
 
 
@@ -184,6 +191,10 @@ def text_capacity(area: Int) -> Int:
         return 640
     if area == T_CVARS:
         return 8192
+    if area == T_BUILD_ID:
+        return 64
+    if area == T_FLIGHT_RECORDER:
+        return FLIGHT_RECORDER_BYTES
     return 64
 
 

@@ -36,6 +36,7 @@ from flint.app.hot_reload import (
     HotReloadTrustPolicy,
     HotReloadTrustPolicyResource,
     is_packaged_or_release_runtime,
+    resolve_effective_plugin_pubkey,
 )
 from flint.app.settings import GameSettings, QUALITY_HIGH
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
@@ -44,7 +45,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
 from flint.audio.server import AudioServer
 from flint.camera.plugin import CameraPlugin, register_camera_codecs
-from flint.core.cvars import CVAR_FLAG_ARCHIVE, CVAR_FLAG_USER_SETTING, CVarRegistry
+from flint.core.cvars import CVAR_FLAG_USER_SETTING, CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.devtools.overlays import FlintDevOverlays
@@ -80,7 +81,12 @@ from flint.ui.theme import (
     TYPE_SECTION_PX,
     TYPE_TITLE_PX,
 )
+from flint.platform.speech import SpeechQueueResource, narrate_ui_focus
 from flint.platform.traits import (
+    AUDIO_INTERRUPTION_BEGAN,
+    AUDIO_INTERRUPTION_ENDED,
+    AUDIO_INTERRUPTION_ENDED_NO_RESUME,
+    LIFECYCLE_AUDIO_INTERRUPTION,
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_PAUSE,
     LIFECYCLE_RESUME,
@@ -284,20 +290,19 @@ def register_installed_kit_plugins(mut app: EngineApp, project_root: String = ".
 
 def resolve_hot_reload_trust_policy(cfg: GameRuntimeConfig) -> HotReloadTrustPolicy:
     """Resolves the runtime `HotReloadTrustPolicy` (#025): enforces `HotReloadTrustPolicy.release_default(...)`
-    on packaged and non-dev builds (fail-closed: canonical root allowlist + Ed25519 signature required)."""
+    on packaged and non-dev builds (fail-closed: canonical root allowlist + Ed25519 signature required),
+    wiring `[hot_reload] pubkey` in `flint.toml` and compile-time `FLINT_EMBEDDED_PLUGIN_PUBKEY`."""
     var env_root = env_now("FLINT_PLUGIN_TRUST_ROOT")
     var trust_root = (
         cfg.plugin_trust_root
         if cfg.plugin_trust_root.byte_length() > 0
         else (env_root if env_root.byte_length() > 0 else cfg.project_root)
     )
-    var env_pub = env_now("FLINT_PLUGIN_ED25519_PUBKEY")
-    var pubkey = (
-        cfg.plugin_ed25519_pubkey_hex
-        if cfg.plugin_ed25519_pubkey_hex.byte_length() > 0
-        else env_pub
+    var release_mode = is_packaged_or_release_runtime(dev_mode=cfg.dev_mode, packaged=cfg.packaged)
+    var pubkey = resolve_effective_plugin_pubkey(
+        cfg.plugin_ed25519_pubkey_hex, cfg.project_root, release_mode=release_mode
     )
-    if is_packaged_or_release_runtime(dev_mode=cfg.dev_mode, packaged=cfg.packaged):
+    if release_mode:
         return HotReloadTrustPolicy.release_default(trust_root, pubkey)
     return HotReloadTrustPolicy.workspace_default(
         trust_root,
@@ -316,7 +321,7 @@ def create_game_hot_reload_host(app: EngineApp, stage_prefix: String = "") -> Ho
         if pol_opt
         else HotReloadTrustPolicy.release_default(
             env_now("FLINT_PLUGIN_TRUST_ROOT"),
-            env_now("FLINT_PLUGIN_ED25519_PUBKEY"),
+            resolve_effective_plugin_pubkey("", ".", release_mode=True),
         )
     )
     return HotReloadHost(stage_prefix=stage_prefix, trust_policy=pol)
@@ -595,9 +600,10 @@ def _consume_lifecycle_transition(
     lc: LifecycleEvent,
     mut st: GamePresentStateResource,
     mut renderer: ScalableRenderer,
-    audio_opt: Optional[Pointer[AudioServer, ImmutAnyOrigin]] = None,
+    audio_opt: Optional[Pointer[AudioServer, MutAnyOrigin]] = None,
 ):
-    """Applies pause/resume/surface-loss/restoration/low-memory transitions to present, GPU, and audio state."""
+    """Applies pause/resume/surface-loss/restoration/low-memory/audio-interruption transitions
+    to present, GPU, and audio state (#032)."""
     if lc.kind == LIFECYCLE_PAUSE:
         st.app_paused = True
         st.audio_paused = True
@@ -612,6 +618,20 @@ def _consume_lifecycle_transition(
             _ = set_audio_session_active(True)
         if audio_opt:
             _ = audio_opt.value()[unsafe_offset=0].resume_all()
+    elif lc.kind == LIFECYCLE_AUDIO_INTERRUPTION:
+        if lc.reason_code == AUDIO_INTERRUPTION_BEGAN:
+            st.audio_paused = True
+            if audio_opt:
+                _ = audio_opt.value()[unsafe_offset=0].on_audio_interruption_began()
+            elif current_target_os() == TARGET_OS_IOS:
+                _ = set_audio_session_active(False)
+        else:
+            var should_resume = lc.reason_code != AUDIO_INTERRUPTION_ENDED_NO_RESUME
+            st.audio_paused = not should_resume
+            if audio_opt:
+                _ = audio_opt.value()[unsafe_offset=0].on_audio_interruption_ended(should_resume)
+            elif should_resume and current_target_os() == TARGET_OS_IOS:
+                _ = set_audio_session_active(True)
     elif lc.kind == LIFECYCLE_SURFACE_LOST:
         st.surface_paused = True
         st.attached = False
@@ -642,6 +662,19 @@ def _consume_lifecycle_transition(
             _ = set_audio_session_active(False)
         if renderer.uses_vulkan():
             renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
+
+
+def _consume_lifecycle_transition(
+    lc: LifecycleEvent,
+    mut st: GamePresentStateResource,
+    mut renderer: ScalableRenderer,
+    audio_opt: Optional[Pointer[AudioServer, ImmutAnyOrigin]],
+):
+    """Backward-compatible overload for callers passing `Optional[Pointer[AudioServer, ImmutAnyOrigin]]`."""
+    var mut_opt = Optional[Pointer[AudioServer, MutAnyOrigin]](None)
+    if audio_opt:
+        mut_opt = Pointer[AudioServer, MutAnyOrigin](unsafe_from_address=Int(audio_opt.value()))
+    _consume_lifecycle_transition(lc, st, renderer, mut_opt)
 
 
 def flush_cvars_archive(mut resources: Resources, force: Bool = False) -> Bool:
@@ -891,7 +924,7 @@ def _pump_android_mobile_present(
     var thermal = st.android_windows[0].thermal_power_state()
     var vkb = st.android_windows[0].vkb
     var fb = st.android_windows[0].framebuffer_size()
-    var audio_opt = resources.get_ptr[AudioServer]()
+    var audio_opt = resources.get_ptr_mut[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
     _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
@@ -936,7 +969,7 @@ def _pump_ios_mobile_present(
     var thermal = st.ios_windows[0].thermal_power_state()
     var vkb = st.ios_windows[0].vkb
     var fb = st.ios_windows[0].framebuffer_size()
-    var audio_opt = resources.get_ptr[AudioServer]()
+    var audio_opt = resources.get_ptr_mut[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
     _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
@@ -1205,6 +1238,9 @@ def sync_input_and_ui_cvars(
     var h_cb = cvars.find_handle("ui.colorblind_mode")
     if h_cb.valid():
         st.hud_accessibility.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cvars.get_int(h_cb)))
+    var h_sr = cvars.find_handle("ui.screen_reader")
+    if h_sr.valid():
+        st.hud_accessibility.screen_reader = cvars.get_bool(h_sr)
     var h_lng = cvars.find_handle("ui.language")
     if h_lng.valid():
         var lang = cvars.get_string(h_lng)
@@ -1283,6 +1319,10 @@ def _run_cvar_runtime_sync(mut resources: Resources):
         ui_res.applied_locale = st.applied_ui_language
         sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
         sync_ui_context_insets(st, ui_res.ui, resources.get_ptr_mut[WindowStateResource]())
+        if eff_a11y.screen_reader:
+            var speech_opt = resources.get_ptr_mut[SpeechQueueResource]()
+            if speech_opt:
+                _ = narrate_ui_focus(speech_opt.value()[unsafe_offset=0], ui_res.ui)
     var inp_mut = resources.get_ptr_mut[InputStateResource]()
     if inp_mut:
         _ = drain_mobile_text_commits(st, inp_mut.value()[unsafe_offset=0].input)
@@ -1469,7 +1509,7 @@ def _sys_game_present(
         while lc_mac.kind != 0:
             if lc_mac.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
                 _ = mac_win.detach_vulkan(renderer.gpu_slot[0].vk)
-            _consume_lifecycle_transition(lc_mac, st, renderer, resources.get_ptr[AudioServer]())
+            _consume_lifecycle_transition(lc_mac, st, renderer, resources.get_ptr_mut[AudioServer]())
             lc_mac = mac_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
             st,
@@ -1514,7 +1554,7 @@ def _sys_game_present(
         while lc.kind != 0:
             if lc.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
                 _ = lin_win.detach_vulkan(renderer.gpu_slot[0].vk)
-            _consume_lifecycle_transition(lc, st, renderer, resources.get_ptr[AudioServer]())
+            _consume_lifecycle_transition(lc, st, renderer, resources.get_ptr_mut[AudioServer]())
             lc = lin_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
             st,
@@ -1571,7 +1611,7 @@ def _sys_game_present(
         while lc_w.kind != 0:
             if lc_w.kind == LIFECYCLE_SURFACE_LOST and renderer.uses_vulkan():
                 _ = win32_win.detach_vulkan(renderer.gpu_slot[0].vk)
-            _consume_lifecycle_transition(lc_w, st, renderer, resources.get_ptr[AudioServer]())
+            _consume_lifecycle_transition(lc_w, st, renderer, resources.get_ptr_mut[AudioServer]())
             lc_w = win32_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
             st,
@@ -1656,6 +1696,8 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             app.insert_resource[GamePresentStateResource](GamePresentStateResource(self.vsync))
         if not app.resources.has[HudAccessibilityResource]():
             app.insert_resource[HudAccessibilityResource](HudAccessibilityResource())
+        if not app.resources.has[SpeechQueueResource]():
+            app.insert_resource[SpeechQueueResource](SpeechQueueResource())
         var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
         var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
         if cv_opt and st_opt:
@@ -1670,8 +1712,8 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             else:
                 defaults.vsync = self.vsync
                 defaults.register_and_sync_cvars(cvars)
-            # Ensure HUD accessibility CVars exist prior to loading `cvars.cfg` & `FLINT_CVARS` (#026, #099).
-            var a11y_flags = CVAR_FLAG_USER_SETTING | CVAR_FLAG_ARCHIVE
+            # Ensure HUD accessibility CVars exist (user-settings only, never duplicated into cvars.cfg, #026, #099).
+            var a11y_flags = CVAR_FLAG_USER_SETTING
             _ = cvars.register_float(
                 "ui.text_scale", Float32(1.0), Float32(0.75), Float32(2.0), a11y_flags, "UI text scale multiplier"
             )
@@ -1682,10 +1724,14 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             _ = cvars.register_int(
                 "ui.colorblind_mode", COLORBLIND_NONE, COLORBLIND_NONE, COLORBLIND_TRITAN, a11y_flags, "colorblind filter"
             )
-            # Load archived `cvars.cfg` via CVarRegistry.load_archive BEFORE `FLINT_CVARS` env overrides (#026).
+            _ = cvars.register_bool(
+                "ui.screen_reader", False, a11y_flags, "narrate focused UI controls via screen reader"
+            )
+            # Bind path-aware `save_cvars` / `load_cvars` ConCommands and load archived `cvars.cfg` BEFORE `FLINT_CVARS` (#026).
             var cfg_path = self.cvars_cfg_path if self.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
             st.cvars_cfg_path = cfg_path
             st.cvars_auto_save = self.auto_save_cvars
+            cvars.register_archive_commands(cfg_path)
             var cfg_applied = cvars.load_archive(cfg_path)
             if cfg_applied == 0 and cfg_path != "cvars.cfg":
                 cfg_applied = cvars.load_archive("cvars.cfg")

@@ -51,13 +51,14 @@ comptime COLORBLIND_TRITAN: Int = 3
 
 
 struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
-    """Player-facing HUD accessibility settings (scale, high contrast, colorblind palettes, subtitles & caption_size)."""
+    """Player-facing HUD accessibility settings (scale, high contrast, colorblind palettes, subtitles, caption_size & screen_reader)."""
     var text_scale: Float32
     var hud_scale: Float32
     var high_contrast: Bool
     var colorblind_mode: Int
     var subtitles_enabled: Bool
     var caption_size: Int
+    var screen_reader: Bool
 
     def __init__(
         out self,
@@ -67,6 +68,7 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         colorblind_mode: Int = COLORBLIND_NONE,
         subtitles_enabled: Bool = True,
         caption_size: Int = 22,
+        screen_reader: Bool = False,
     ):
         self.text_scale = max(Float32(0.75), min(Float32(2.0), text_scale)) if isfinite(text_scale) else Float32(1.0)
         self.hud_scale = max(Float32(0.75), min(Float32(1.75), hud_scale)) if isfinite(hud_scale) else Float32(1.0)
@@ -74,6 +76,7 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         self.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, colorblind_mode))
         self.subtitles_enabled = subtitles_enabled
         self.caption_size = max(12, min(64, caption_size))
+        self.screen_reader = screen_reader
 
     def effective_text_scale(self) -> Float32:
         var ts = max(Float32(0.75), min(Float32(2.0), self.text_scale)) if isfinite(self.text_scale) else Float32(1.0)
@@ -126,6 +129,9 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         var h_cap = cvars.find_handle("ui.caption_size")
         if h_cap.valid():
             cfg.caption_size = max(12, min(64, cvars.get_int(h_cap)))
+        var h_sr = cvars.find_handle("ui.screen_reader")
+        if h_sr.valid():
+            cfg.screen_reader = cvars.get_bool(h_sr)
         return cfg
 
     def hp_color(self, ratio: Float32) -> UInt32:
@@ -176,6 +182,7 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
             + ",\"colorblind_mode\":" + String(cb)
             + ",\"subtitles_enabled\":" + ("true" if self.subtitles_enabled else "false")
             + ",\"caption_size\":" + String(cs)
+            + ",\"screen_reader\":" + ("true" if self.screen_reader else "false")
             + "}"
         )
 
@@ -207,7 +214,8 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         cb = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cb))
         var subs = doc.boolean(doc.object_get(doc.root, "subtitles_enabled"), True)
         var cs = max(12, min(64, doc.integer(doc.object_get(doc.root, "caption_size"), 22)))
-        return Self(ts, hs, hc, cb, subs, cs)
+        var sr = doc.boolean(doc.object_get(doc.root, "screen_reader"), False)
+        return Self(ts, hs, hc, cb, subs, cs, sr)
 
 
 comptime AccessibilityProfile = HudAccessibilityConfig

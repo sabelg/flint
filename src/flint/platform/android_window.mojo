@@ -34,6 +34,10 @@ from flint.platform.os import (
     sandboxed_save_directory,
 )
 from flint.platform.traits import (
+    AUDIO_INTERRUPTION_BEGAN,
+    AUDIO_INTERRUPTION_ENDED,
+    AUDIO_INTERRUPTION_ENDED_NO_RESUME,
+    LIFECYCLE_AUDIO_INTERRUPTION,
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_NONE,
     LIFECYCLE_PAUSE,
@@ -104,6 +108,7 @@ comptime JNI_VERSION_1_6: Int32 = 0x00010006
 comptime JNI_VM_ATTACH_CURRENT_THREAD: Int = 4
 comptime JNI_VM_DETACH_CURRENT_THREAD: Int = 5
 comptime JNI_VM_GET_ENV: Int = 6
+comptime JNI_ENV_FIND_CLASS: Int = 6
 comptime JNI_ENV_EXCEPTION_CLEAR: Int = 17
 comptime JNI_ENV_DELETE_LOCAL_REF: Int = 23
 comptime JNI_ENV_GET_OBJECT_CLASS: Int = 31
@@ -113,11 +118,21 @@ comptime JNI_ENV_CALL_BOOLEAN_METHOD_A: Int = 39
 comptime JNI_ENV_CALL_INT_METHOD_A: Int = 51
 comptime JNI_ENV_GET_FIELD_ID: Int = 94
 comptime JNI_ENV_GET_INT_FIELD: Int = 100
+comptime JNI_ENV_GET_STATIC_METHOD_ID: Int = 113
+comptime JNI_ENV_CALL_STATIC_OBJECT_METHOD_A: Int = 115
 comptime JNI_ENV_NEW_STRING_UTF: Int = 167
 comptime JNI_ENV_EXCEPTION_CHECK: Int = 228
 comptime ANDROID_WINDOW_INSETS_TYPE_IME: Int32 = 8  # `WindowInsets.Type.ime()` (API 30+)
 comptime ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT: Int32 = 1
 comptime ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY: Int32 = 1
+
+# Android `AudioManager.AUDIOFOCUS_*` & `AMETA_*` constants.
+comptime ANDROID_AUDIOFOCUS_GAIN: Int = 1
+comptime ANDROID_AUDIOFOCUS_LOSS: Int = -1
+comptime ANDROID_AUDIOFOCUS_LOSS_TRANSIENT: Int = -2
+comptime ANDROID_AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK: Int = -3
+comptime AMETA_SHIFT_ON: Int = 1
+comptime AMETA_CAPS_LOCK_ON: Int = 0x100000
 
 comptime ANATIVE_CB_OFF_START: Int = 0
 comptime ANATIVE_CB_OFF_RESUME: Int = 8
@@ -159,15 +174,22 @@ comptime _AB_ACTIVITY_CLAZZ: Int = 18
 comptime _AB_IME_INSET_HEIGHT: Int = 19
 comptime _AB_IME_VISIBLE: Int = 20
 comptime _AB_IME_DIRTY: Int = 21
+comptime _AB_AUDIO_INTERRUPTED: Int = 22
+comptime _AB_AUDIO_INTERRUPT_COUNT: Int = 23
+comptime _AB_IME_TEXT_WR: Int = 24
+comptime _AB_IME_TEXT_RD: Int = 25
+comptime _AB_IME_DELETE_COUNT: Int = 26
 comptime _AB_LIFECYCLE_RING_BASE: Int = 32
 comptime _AB_LIFECYCLE_RING_CAP: Int = 64
+comptime _AB_IME_TEXT_RING_BASE: Int = 128
+comptime _AB_IME_TEXT_RING_CAP: Int = 256
 
 
 def _init_android_bridge_page() -> Int:
     var page = os_virtual_alloc(4096)
     if page != 0:
         var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=page)
-        for i in range(128):
+        for i in range(512):
             p[unsafe_offset=i] = Int64(0)
     return page
 
@@ -200,11 +222,18 @@ def _ab_load(slot: Int) -> Int64:
     ].load[ordering=Ordering.ACQUIRE]()
 
 
-def _ab_push_lifecycle(kind: Int):
+def _ab_push_lifecycle(kind: Int, reason_code: Int = 0):
     var wr = Int(_ab_load(_AB_LIFECYCLE_WR))
     var idx = wr % _AB_LIFECYCLE_RING_CAP
-    _ab_store(_AB_LIFECYCLE_RING_BASE + idx, Int64(kind))
+    var packed = (Int64(reason_code & 0xFFFFFFFF) << Int64(32)) | Int64(kind & 0xFFFFFFFF)
+    _ab_store(_AB_LIFECYCLE_RING_BASE + idx, packed)
     _ab_store(_AB_LIFECYCLE_WR, Int64(wr + 1))
+
+
+def _ab_push_ime_byte(b: UInt8):
+    var wr = Int(_ab_load(_AB_IME_TEXT_WR))
+    _ab_store(_AB_IME_TEXT_RING_BASE + (wr % _AB_IME_TEXT_RING_CAP), Int64(b))
+    _ab_store(_AB_IME_TEXT_WR, Int64(wr + 1))
 
 
 def android_bridge_reset():
@@ -212,7 +241,7 @@ def android_bridge_reset():
     var base = _android_bridge_addr()
     if base == 0:
         return
-    for i in range(128):
+    for i in range(512):
         _ab_store(i, Int64(0))
 
 
@@ -363,6 +392,51 @@ def flint_android_on_window_insets_ime(ime_height_px: Int32, ime_visible: Int32)
     _ab_store(_AB_IME_INSET_HEIGHT, h)
     _ab_store(_AB_IME_VISIBLE, vis)
     _ab_store(_AB_IME_DIRTY, Int64(1))
+
+
+@export("flint_android_on_audio_focus_change")
+def flint_android_on_audio_focus_change(focus_change: Int32) abi("C"):
+    """C-ABI hook for Android `AudioManager.OnAudioFocusChangeListener.onAudioFocusChange` (#032).
+
+    Maps `AUDIOFOCUS_LOSS` (-1), `AUDIOFOCUS_LOSS_TRANSIENT` (-2), and
+    `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` (-3) to `LIFECYCLE_AUDIO_INTERRUPTION` began, and
+    `AUDIOFOCUS_GAIN` (+1) to `LIFECYCLE_AUDIO_INTERRUPTION` ended so `GameRuntime` calls
+    `AudioServer.on_audio_interruption_began()` / `on_audio_interruption_ended()`.
+    """
+    _ab_store(_AB_AUDIO_INTERRUPT_COUNT, _ab_load(_AB_AUDIO_INTERRUPT_COUNT) + Int64(1))
+    if Int(focus_change) <= 0:
+        _ab_store(_AB_AUDIO_INTERRUPTED, Int64(1))
+        _ab_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, AUDIO_INTERRUPTION_BEGAN)
+    else:
+        _ab_store(_AB_AUDIO_INTERRUPTED, Int64(0))
+        _ab_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, AUDIO_INTERRUPTION_ENDED)
+
+
+@export("flint_android_on_ime_text_commit")
+def flint_android_on_ime_text_commit(utf8_ptr: UInt64, byte_len: Int32) abi("C"):
+    """C-ABI hook for Android IME `InputConnection.commitText` UTF-8 text delivery (#032)."""
+    if utf8_ptr == 0:
+        return
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(utf8_ptr))
+    if byte_len >= Int32(0):
+        var n = min(256, Int(byte_len))
+        for i in range(n):
+            _ab_push_ime_byte(p[unsafe_offset=i])
+    else:
+        for i in range(256):
+            var b = p[unsafe_offset=i]
+            if b == UInt8(0):
+                break
+            _ab_push_ime_byte(b)
+
+
+@export("flint_android_on_ime_delete_backward")
+def flint_android_on_ime_delete_backward(count: Int32) abi("C"):
+    """C-ABI hook for Android IME `InputConnection.deleteSurroundingText` / backspace (#032)."""
+    var n = Int(count)
+    if n <= 0:
+        return
+    _ab_store(_AB_IME_DELETE_COUNT, _ab_load(_AB_IME_DELETE_COUNT) + Int64(n))
 
 
 def _jni_vtbl_ptr(handle: UInt64) -> UInt64:
@@ -525,6 +599,97 @@ def _jni_get_int_field(env: UInt64, env_vtbl: UInt64, obj: UInt64, fid: UInt64) 
     return Pointer(to=fn_gf).unsafe_bitcast[GetIntFieldFn]()[unsafe_offset=0](env, obj, fid)
 
 
+def _jni_find_class(env: UInt64, env_vtbl: UInt64, name: String) -> UInt64:
+    var fn_fc = _jni_fn_at(env_vtbl, JNI_ENV_FIND_CLASS)
+    if fn_fc == 0:
+        return UInt64(0)
+    var owned = name
+    comptime FindClsFn = def(UInt64, Int) thin abi("C") -> UInt64
+    var cls = Pointer(to=fn_fc).unsafe_bitcast[FindClsFn]()[unsafe_offset=0](
+        env, Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return cls
+
+
+def _jni_get_static_method_id(env: UInt64, env_vtbl: UInt64, cls: UInt64, name: String, sig: String) -> UInt64:
+    if cls == 0:
+        return UInt64(0)
+    var fn_mid = _jni_fn_at(env_vtbl, JNI_ENV_GET_STATIC_METHOD_ID)
+    if fn_mid == 0:
+        return UInt64(0)
+    var n_owned = name
+    var s_owned = sig
+    comptime GetSMidFn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt64
+    var mid = Pointer(to=fn_mid).unsafe_bitcast[GetSMidFn]()[unsafe_offset=0](
+        env, cls, Int(n_owned.as_c_string_span().ptr()), Int(s_owned.as_c_string_span().ptr())
+    )
+    _ = n_owned.byte_length()
+    _ = s_owned.byte_length()
+    return mid
+
+
+def _jni_call_static_obj_a(env: UInt64, env_vtbl: UInt64, cls: UInt64, mid: UInt64, args_ptr: Int) -> UInt64:
+    if cls == 0 or mid == 0:
+        return UInt64(0)
+    var fn_call = _jni_fn_at(env_vtbl, JNI_ENV_CALL_STATIC_OBJECT_METHOD_A)
+    if fn_call == 0:
+        return UInt64(0)
+    comptime CallSObjAFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> UInt64
+    return Pointer(to=fn_call).unsafe_bitcast[CallSObjAFn]()[unsafe_offset=0](env, cls, mid, args_ptr)
+
+
+def _jni_call_int_a(env: UInt64, env_vtbl: UInt64, obj: UInt64, mid: UInt64, args_ptr: Int) -> Int32:
+    if obj == 0 or mid == 0:
+        return Int32(0)
+    var fn_call = _jni_fn_at(env_vtbl, JNI_ENV_CALL_INT_METHOD_A)
+    if fn_call == 0:
+        return Int32(0)
+    comptime CallIntAFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> Int32
+    return Pointer(to=fn_call).unsafe_bitcast[CallIntAFn]()[unsafe_offset=0](env, obj, mid, args_ptr)
+
+
+def encode_unicode_codepoint_utf8(cp: Int, mut dst: List[UInt8]) -> Bool:
+    """Encodes a printable Unicode scalar value (`0x20..0x10FFFF`, excluding UTF-16 surrogates) as UTF-8."""
+    if cp < 0x20 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+        return False
+    if cp < 0x80:
+        dst.append(UInt8(cp))
+    elif cp < 0x800:
+        dst.append(UInt8(0xC0 | (cp >> 6)))
+        dst.append(UInt8(0x80 | (cp & 0x3F)))
+    elif cp < 0x10000:
+        dst.append(UInt8(0xE0 | (cp >> 12)))
+        dst.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        dst.append(UInt8(0x80 | (cp & 0x3F)))
+    else:
+        dst.append(UInt8(0xF0 | (cp >> 18)))
+        dst.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+        dst.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+        dst.append(UInt8(0x80 | (cp & 0x3F)))
+    return True
+
+
+def android_keycode_to_unicode_fallback(keycode: Int, meta_state: Int = 0) -> Int:
+    """Fallback ASCII codepoint mapping for hardware `AKeyEvent` when JNI `KeyCharacterMap` is unavailable."""
+    var shift = (meta_state & (AMETA_SHIFT_ON | AMETA_CAPS_LOCK_ON)) != 0
+    if keycode >= 29 and keycode <= 54:  # AKEYCODE_A..Z
+        return (65 if shift else 97) + (keycode - 29)
+    if keycode >= 7 and keycode <= 16:  # AKEYCODE_0..9
+        return 48 + (keycode - 7)
+    if keycode == 62:  # SPACE
+        return 32
+    if keycode == 55:  # COMMA
+        return 60 if shift else 44
+    if keycode == 56:  # PERIOD
+        return 62 if shift else 46
+    if keycode == 69:  # MINUS
+        return 95 if shift else 45
+    if keycode == 70:  # EQUALS
+        return 43 if shift else 61
+    return 0
+
+
 @fieldwise_init
 struct PendingTouchEvent(Copyable, ImplicitlyCopyable, Movable):
     """Queued touch event from Android `AInputQueue` or synthetic host test harness."""
@@ -657,6 +822,8 @@ struct AndroidWindow(WindowBackend):
     var fn_me_get_size: Int
     var fn_ke_get_action: Int
     var fn_ke_get_keycode: Int
+    var fn_ke_get_meta_state: Int
+    var fn_ie_get_device_id: Int
     var fn_am_open: Int
     var fn_asset_len: Int
     var fn_asset_read: Int
@@ -674,6 +841,8 @@ struct AndroidWindow(WindowBackend):
     var jni_ime_dispatch_count: Int
     var jni_last_attached: Bool
     var ime_inset_from_window_insets: Bool
+    var audio_interrupted: Bool
+    var audio_interruption_count: Int
 
     def __init__(out self):
         self.lib_android = 0
@@ -736,6 +905,8 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_size = 0
         self.fn_ke_get_action = 0
         self.fn_ke_get_keycode = 0
+        self.fn_ke_get_meta_state = 0
+        self.fn_ie_get_device_id = 0
         self.fn_am_open = 0
         self.fn_asset_len = 0
         self.fn_asset_read = 0
@@ -753,6 +924,8 @@ struct AndroidWindow(WindowBackend):
         self.jni_ime_dispatch_count = 0
         self.jni_last_attached = False
         self.ime_inset_from_window_insets = False
+        self.audio_interrupted = False
+        self.audio_interruption_count = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.lib_android = existing.lib_android
@@ -815,6 +988,8 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_size = existing.fn_me_get_size
         self.fn_ke_get_action = existing.fn_ke_get_action
         self.fn_ke_get_keycode = existing.fn_ke_get_keycode
+        self.fn_ke_get_meta_state = existing.fn_ke_get_meta_state
+        self.fn_ie_get_device_id = existing.fn_ie_get_device_id
         self.fn_am_open = existing.fn_am_open
         self.fn_asset_len = existing.fn_asset_len
         self.fn_asset_read = existing.fn_asset_read
@@ -832,6 +1007,8 @@ struct AndroidWindow(WindowBackend):
         self.jni_ime_dispatch_count = existing.jni_ime_dispatch_count
         self.jni_last_attached = existing.jni_last_attached
         self.ime_inset_from_window_insets = existing.ime_inset_from_window_insets
+        self.audio_interrupted = existing.audio_interrupted
+        self.audio_interruption_count = existing.audio_interruption_count
         existing.lib_android = 0
         existing.sensor_queue_ptr = 0
         existing.input_queue_ptr = 0
@@ -869,6 +1046,8 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_size = dl_sym(self.lib_android, "AMotionEvent_getSize")
         self.fn_ke_get_action = dl_sym(self.lib_android, "AKeyEvent_getAction")
         self.fn_ke_get_keycode = dl_sym(self.lib_android, "AKeyEvent_getKeyCode")
+        self.fn_ke_get_meta_state = dl_sym(self.lib_android, "AKeyEvent_getMetaState")
+        self.fn_ie_get_device_id = dl_sym(self.lib_android, "AInputEvent_getDeviceId")
         self.fn_am_open = dl_sym(self.lib_android, "AAssetManager_open")
         self.fn_asset_len = dl_sym(self.lib_android, "AAsset_getLength")
         self.fn_asset_read = dl_sym(self.lib_android, "AAsset_read")
@@ -948,8 +1127,30 @@ struct AndroidWindow(WindowBackend):
         elif kind == LIFECYCLE_RESUME:
             self.paused = False
             self.focused = True
+        elif kind == LIFECYCLE_AUDIO_INTERRUPTION:
+            if reason_code == AUDIO_INTERRUPTION_BEGAN:
+                self.audio_interrupted = True
+            else:
+                self.audio_interrupted = False
         elif kind == LIFECYCLE_TERMINATE:
             self.close_requested = True
+
+    def on_audio_focus_change(mut self, focus_change: Int):
+        """Handles an Android `AudioManager.OnAudioFocusChangeListener` transition deterministically (#032)."""
+        self.audio_interruption_count += 1
+        _ab_store(_AB_AUDIO_INTERRUPT_COUNT, Int64(self.audio_interruption_count))
+        if focus_change <= 0:
+            self.audio_interrupted = True
+            _ab_store(_AB_AUDIO_INTERRUPTED, Int64(1))
+            self.push_lifecycle_event(
+                LIFECYCLE_AUDIO_INTERRUPTION, self.width, self.height, AUDIO_INTERRUPTION_BEGAN
+            )
+        else:
+            self.audio_interrupted = False
+            _ab_store(_AB_AUDIO_INTERRUPTED, Int64(0))
+            self.push_lifecycle_event(
+                LIFECYCLE_AUDIO_INTERRUPTION, self.width, self.height, AUDIO_INTERRUPTION_ENDED
+            )
 
     def on_pause(mut self):
         self.push_lifecycle_event(LIFECYCLE_PAUSE, self.width, self.height)
@@ -1113,11 +1314,67 @@ struct AndroidWindow(WindowBackend):
         if wr - rd > _AB_LIFECYCLE_RING_CAP:
             rd = wr - _AB_LIFECYCLE_RING_CAP
         while rd < wr:
-            var kind = Int(_ab_load(_AB_LIFECYCLE_RING_BASE + (rd % _AB_LIFECYCLE_RING_CAP)))
+            var packed = _ab_load(_AB_LIFECYCLE_RING_BASE + (rd % _AB_LIFECYCLE_RING_CAP))
+            var kind = Int(packed & Int64(0xFFFFFFFF))
+            var reason = Int((packed >> Int64(32)) & Int64(0xFFFFFFFF))
             if kind != LIFECYCLE_NONE:
-                self.push_lifecycle_event(kind, self.width, self.height)
+                self.push_lifecycle_event(kind, self.width, self.height, reason)
             rd += 1
         _ab_store(_AB_LIFECYCLE_RD, Int64(rd))
+
+        var twr = Int(_ab_load(_AB_IME_TEXT_WR))
+        var trd = Int(_ab_load(_AB_IME_TEXT_RD))
+        if twr - trd > _AB_IME_TEXT_RING_CAP:
+            trd = twr - _AB_IME_TEXT_RING_CAP
+        while trd < twr:
+            var b = UInt8(_ab_load(_AB_IME_TEXT_RING_BASE + (trd % _AB_IME_TEXT_RING_CAP)) & Int64(0xFF))
+            self.pending_text_bytes.append(b)
+            trd += 1
+        _ab_store(_AB_IME_TEXT_RD, Int64(trd))
+        var dels = Int(_ab_load(_AB_IME_DELETE_COUNT))
+        if dels > 0:
+            self.pending_delete_backwards += dels
+            _ab_store(_AB_IME_DELETE_COUNT, Int64(0))
+        self.audio_interrupted = _ab_load(_AB_AUDIO_INTERRUPTED) != Int64(0)
+        self.audio_interruption_count = Int(_ab_load(_AB_AUDIO_INTERRUPT_COUNT))
+
+    def map_keycode_to_unicode_jni(mut self, device_id: Int, keycode: Int, meta_state: Int) -> Int:
+        """Maps an Android `AKeyEvent` `(device_id, keycode, meta_state)` to a Unicode scalar via JNI
+        `KeyCharacterMap.load(deviceId).getUnicodeChar(keycode, metaState)` (#032)."""
+        if self.contract.java_vm_ptr == 0 or keycode <= 0:
+            return 0
+        var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+        var env = att[0]
+        var did_attach = att[1]
+        self.jni_last_attached = did_attach
+        if env == 0:
+            return 0
+        var env_vtbl = _jni_vtbl_ptr(env)
+        var codepoint = 0
+        if env_vtbl != 0:
+            var kcm_cls = _jni_find_class(env, env_vtbl, "android/view/KeyCharacterMap")
+            if kcm_cls != 0:
+                var mid_load = _jni_get_static_method_id(
+                    env, env_vtbl, kcm_cls, "load", "(I)Landroid/view/KeyCharacterMap;"
+                )
+                var load_args = List[Int64](length=1, fill=Int64(device_id))
+                var kcm = _jni_call_static_obj_a(env, env_vtbl, kcm_cls, mid_load, Int(load_args.unsafe_ptr()))
+                _ = len(load_args)
+                if kcm != 0:
+                    var mid_uc = _jni_get_method_id(env, env_vtbl, kcm_cls, "getUnicodeChar", "(II)I")
+                    var uc_args = List[Int64](length=2, fill=Int64(0))
+                    uc_args[0] = Int64(keycode)
+                    uc_args[1] = Int64(meta_state)
+                    var raw_cp = Int(_jni_call_int_a(env, env_vtbl, kcm, mid_uc, Int(uc_args.unsafe_ptr())))
+                    _ = len(uc_args)
+                    # Mask out Android KeyCharacterMap.COMBINING_ACCENT (0x80000000) dead-key bit
+                    if raw_cp > 0 and (raw_cp & 0x7FFFFFFF) >= 0x20:
+                        codepoint = raw_cp & 0x7FFFFFFF
+                    _jni_del_local(env, env_vtbl, kcm)
+                _jni_del_local(env, env_vtbl, kcm_cls)
+            _jni_clear_exception(env, env_vtbl)
+        _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+        return codepoint
 
     def initialize(mut self, width: Int, height: Int) -> Bool:
         """Initializes `ALooper`, `ASensorManager` (accelerometer + gyroscope), and NDK symbol table."""
@@ -1234,6 +1491,26 @@ struct AndroidWindow(WindowBackend):
                     self.pending_keys.append(flint_k)
                     self.pending_key_down.append(kact == AKEY_EVENT_ACTION_DOWN)
                     handled = Int32(1)
+                if kact == AKEY_EVENT_ACTION_DOWN:
+                    if kcode == 67:  # AKEYCODE_DEL
+                        self.pending_delete_backwards += 1
+                        handled = Int32(1)
+                    else:
+                        var meta = (
+                            Int(Pointer(to=self.fn_ke_get_meta_state).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                            if self.fn_ke_get_meta_state != 0
+                            else 0
+                        )
+                        var dev_id = (
+                            Int(Pointer(to=self.fn_ie_get_device_id).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                            if self.fn_ie_get_device_id != 0
+                            else -1
+                        )
+                        var cp = self.map_keycode_to_unicode_jni(dev_id, kcode, meta)
+                        if cp == 0 and self.contract.java_vm_ptr == 0:
+                            cp = android_keycode_to_unicode_fallback(kcode, meta)
+                        if cp > 0 and encode_unicode_codepoint_utf8(cp, self.pending_text_bytes):
+                            handled = Int32(1)
             if self.fn_iq_finish_event != 0:
                 Pointer(to=self.fn_iq_finish_event).unsafe_bitcast[FinishFn]()[unsafe_offset=0](
                     self.input_queue_ptr, ev_ptr, handled
@@ -1311,6 +1588,17 @@ struct AndroidWindow(WindowBackend):
             input.set_key(self.pending_keys[i], self.pending_key_down[i])
         self.pending_keys.clear()
         self.pending_key_down.clear()
+
+        if len(self.pending_text_bytes) > 0:
+            var txt = String(unsafe_from_utf8=self.pending_text_bytes)
+            self.pending_text_bytes.clear()
+            if txt.byte_length() > 0:
+                input.push_text_utf8(txt)
+                input.ime_commit += txt
+        if self.pending_delete_backwards > 0:
+            input.ime_delete_before += self.pending_delete_backwards
+            input.set_key(259, True)  # KEY_BACKSPACE
+            self.pending_delete_backwards = 0
 
         if self.imu_dirty:
             input.set_imu_sample(
@@ -1651,6 +1939,7 @@ struct AndroidWindow(WindowBackend):
 
     def drain_text_input(mut self) -> String:
         """Drains UTF-8 text committed by Android IME since the last call (#032)."""
+        self.sync_native_activity_bridge()
         if len(self.pending_text_bytes) == 0:
             return String()
         var out = String(unsafe_from_utf8=self.pending_text_bytes)
@@ -1659,6 +1948,7 @@ struct AndroidWindow(WindowBackend):
 
     def drain_delete_backward_count(mut self) -> Int:
         """Drains queued Android IME delete-backward counts since the last call (#032)."""
+        self.sync_native_activity_bridge()
         var cnt = self.pending_delete_backwards
         self.pending_delete_backwards = 0
         return cnt

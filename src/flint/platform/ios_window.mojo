@@ -32,6 +32,10 @@ from flint.platform.os import (
     sandboxed_save_directory,
 )
 from flint.platform.traits import (
+    AUDIO_INTERRUPTION_BEGAN,
+    AUDIO_INTERRUPTION_ENDED,
+    AUDIO_INTERRUPTION_ENDED_NO_RESUME,
+    LIFECYCLE_AUDIO_INTERRUPTION,
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_PAUSE,
     LIFECYCLE_RESUME,
@@ -214,9 +218,10 @@ def _ib_load(slot: Int) -> Int64:
     ].load[ordering=Ordering.ACQUIRE]()
 
 
-def _ib_push_lifecycle(kind: Int):
+def _ib_push_lifecycle(kind: Int, reason_code: Int = 0):
     var wr = Int(_ib_load(_IB_LIFECYCLE_WR))
-    _ib_store(_IB_LIFECYCLE_RING_BASE + (wr % _IB_LIFECYCLE_RING_CAP), Int64(kind))
+    var packed = (Int64(reason_code & 0xFFFFFFFF) << Int64(32)) | Int64(kind & 0xFFFFFFFF)
+    _ib_store(_IB_LIFECYCLE_RING_BASE + (wr % _IB_LIFECYCLE_RING_CAP), packed)
     _ib_store(_IB_LIFECYCLE_WR, Int64(wr + 1))
 
 
@@ -525,11 +530,11 @@ def _ios_imp_audio_session_interruption(self_obj: UInt64, cmd: Int, notif: UInt6
     if interruption_type == AV_AUDIO_INTERRUPTION_BEGAN:
         _ib_store(_IB_AUDIO_INTERRUPTED, Int64(1))
         _ = set_audio_session_active(False)
-        _ib_push_lifecycle(LIFECYCLE_PAUSE)
+        _ib_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, AUDIO_INTERRUPTION_BEGAN)
     else:
         _ib_store(_IB_AUDIO_INTERRUPTED, Int64(0))
         _ = set_audio_session_active(True)
-        _ib_push_lifecycle(LIFECYCLE_RESUME)
+        _ib_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, AUDIO_INTERRUPTION_ENDED)
 
 
 def _ios_imp_touches_phase(self_obj: UInt64, touches_set: UInt64, ui_phase: Int):
@@ -1004,32 +1009,31 @@ struct IosWindow(WindowBackend):
     def _load_ios_frameworks(mut self) -> Bool:
         if self.objc_lib != 0:
             return True
-        comptime if CompilationTarget.is_macos():
-            self.objc_lib = dl_open("/usr/lib/libobjc.A.dylib")
-            if self.objc_lib == 0:
-                return False
-            self.fn_get_class = dl_sym(self.objc_lib, "objc_getClass")
-            self.fn_sel_reg = dl_sym(self.objc_lib, "sel_registerName")
-            self.fn_msg_send = dl_sym(self.objc_lib, "objc_msgSend")
-            self.fn_msg_send_stret = dl_sym(self.objc_lib, "objc_msgSend_stret")
-            self.fn_alloc_class_pair = dl_sym(self.objc_lib, "objc_allocateClassPair")
-            self.fn_reg_class_pair = dl_sym(self.objc_lib, "objc_registerClassPair")
-            self.fn_class_add_method = dl_sym(self.objc_lib, "class_addMethod")
-            self.fn_object_get_class = dl_sym(self.objc_lib, "object_getClass")
-            self.uikit_lib = dl_open("/System/Library/Frameworks/UIKit.framework/UIKit")
-            self.quartz_lib = dl_open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
-            self.coremotion_lib = dl_open("/System/Library/Frameworks/CoreMotion.framework/CoreMotion")
-            var metal_cls = self._cls("CAMetalLayer")
-            ios_bridge_bind_objc_runtime(
-                self.fn_sel_reg,
-                self.fn_msg_send,
-                self.fn_msg_send_stret,
-                self.backing_scale,
-                metal_cls,
-            )
-            return self.fn_msg_send != 0 and self.uikit_lib != 0
-        else:
+        # Load Darwin ObjC & UIKit frameworks dynamically without a macOS-only compile gate
+        # so real iOS / iOS Simulator / Mac Catalyst / macOS Darwin targets all resolve cleanly (#032).
+        self.objc_lib = dl_open("/usr/lib/libobjc.A.dylib")
+        if self.objc_lib == 0:
             return False
+        self.fn_get_class = dl_sym(self.objc_lib, "objc_getClass")
+        self.fn_sel_reg = dl_sym(self.objc_lib, "sel_registerName")
+        self.fn_msg_send = dl_sym(self.objc_lib, "objc_msgSend")
+        self.fn_msg_send_stret = dl_sym(self.objc_lib, "objc_msgSend_stret")
+        self.fn_alloc_class_pair = dl_sym(self.objc_lib, "objc_allocateClassPair")
+        self.fn_reg_class_pair = dl_sym(self.objc_lib, "objc_registerClassPair")
+        self.fn_class_add_method = dl_sym(self.objc_lib, "class_addMethod")
+        self.fn_object_get_class = dl_sym(self.objc_lib, "object_getClass")
+        self.uikit_lib = dl_open("/System/Library/Frameworks/UIKit.framework/UIKit")
+        self.quartz_lib = dl_open("/System/Library/Frameworks/QuartzCore.framework/QuartzCore")
+        self.coremotion_lib = dl_open("/System/Library/Frameworks/CoreMotion.framework/CoreMotion")
+        var metal_cls = self._cls("CAMetalLayer")
+        ios_bridge_bind_objc_runtime(
+            self.fn_sel_reg,
+            self.fn_msg_send,
+            self.fn_msg_send_stret,
+            self.backing_scale,
+            metal_cls,
+        )
+        return self.fn_msg_send != 0 and self.uikit_lib != 0
 
     def _msg0_cmvec3(self, target: UInt64, sel_name: String) -> CMVec3:
         """Invokes an ObjC getter returning 3xFloat64 (`CMAcceleration` / `CMRotationRate`)."""
@@ -1169,9 +1173,11 @@ struct IosWindow(WindowBackend):
         if lwr - lrd > _IB_LIFECYCLE_RING_CAP:
             lrd = lwr - _IB_LIFECYCLE_RING_CAP
         while lrd < lwr:
-            var kind = Int(_ib_load(_IB_LIFECYCLE_RING_BASE + (lrd % _IB_LIFECYCLE_RING_CAP)))
+            var packed = _ib_load(_IB_LIFECYCLE_RING_BASE + (lrd % _IB_LIFECYCLE_RING_CAP))
+            var kind = Int(packed & Int64(0xFFFFFFFF))
+            var reason = Int((packed >> Int64(32)) & Int64(0xFFFFFFFF))
             if kind > 0:
-                self.push_lifecycle_event(kind, self.width, self.height)
+                self.push_lifecycle_event(kind, self.width, self.height, reason)
             lrd += 1
         _ib_store(_IB_LIFECYCLE_RD, Int64(lrd))
 
@@ -1235,7 +1241,7 @@ struct IosWindow(WindowBackend):
         self.keyboard_inset_from_notification = True
         ios_record_keyboard_frame_px(self.vkb.inset_height_px, vis)
 
-    def on_audio_session_interruption(mut self, interruption_type: Int):
+    def on_audio_session_interruption(mut self, interruption_type: Int, should_resume: Bool = True):
         """Handles an `AVAudioSessionInterruptionNotification` begin/end event deterministically (#032)."""
         self.audio_interruption_count += 1
         _ib_store(_IB_AUDIO_INTERRUPT_COUNT, Int64(self.audio_interruption_count))
@@ -1243,12 +1249,16 @@ struct IosWindow(WindowBackend):
             self.audio_interrupted = True
             _ib_store(_IB_AUDIO_INTERRUPTED, Int64(1))
             _ = set_audio_session_active(False)
-            self.push_lifecycle_event(LIFECYCLE_PAUSE, self.width, self.height, AV_AUDIO_INTERRUPTION_BEGAN)
+            self.push_lifecycle_event(
+                LIFECYCLE_AUDIO_INTERRUPTION, self.width, self.height, AUDIO_INTERRUPTION_BEGAN
+            )
         else:
             self.audio_interrupted = False
             _ib_store(_IB_AUDIO_INTERRUPTED, Int64(0))
-            _ = set_audio_session_active(True)
-            self.push_lifecycle_event(LIFECYCLE_RESUME, self.width, self.height, AV_AUDIO_INTERRUPTION_ENDED)
+            var flag = AUDIO_INTERRUPTION_ENDED if should_resume else AUDIO_INTERRUPTION_ENDED_NO_RESUME
+            if should_resume:
+                _ = set_audio_session_active(True)
+            self.push_lifecycle_event(LIFECYCLE_AUDIO_INTERRUPTION, self.width, self.height, flag)
 
     def bind_uikit_surface(
         mut self,
@@ -1371,6 +1381,13 @@ struct IosWindow(WindowBackend):
             self.focused = True
         elif kind == LIFECYCLE_SURFACE_LOST:
             self.gpu_swapchain = 0
+        elif kind == LIFECYCLE_AUDIO_INTERRUPTION:
+            if reason_code == AUDIO_INTERRUPTION_BEGAN:
+                self.audio_interrupted = True
+                self.paused = True
+            else:
+                self.audio_interrupted = False
+                self.paused = False
         elif kind == LIFECYCLE_TERMINATE:
             self.close_requested = True
 
@@ -1637,8 +1654,16 @@ struct IosWindow(WindowBackend):
                 _ = self.configure_promotion_pacing(self.promotion_enabled)
         self.sync_objc_responder_bridge()
 
+        if len(self.pending_text_bytes) > 0:
+            var txt = String(unsafe_from_utf8=self.pending_text_bytes)
+            self.pending_text_bytes.clear()
+            if txt.byte_length() > 0:
+                input.push_text_utf8(txt)
+                input.ime_commit += txt
         if self.pending_delete_backwards > 0:
+            input.ime_delete_before += self.pending_delete_backwards
             input.set_key(259, True)  # KEY_BACKSPACE
+            self.pending_delete_backwards = 0
 
         for i in range(len(self.pending_touches)):
             var te = self.pending_touches[i]

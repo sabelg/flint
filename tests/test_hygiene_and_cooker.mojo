@@ -1284,6 +1284,47 @@ def test_model_recipe_cook(tmp: String) raises:
     pool.stop()
 
 
+def test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root: String, repo_root: String) raises:
+    print("  [v16-B] Committed fuzz seeds, qualify_graphics.sh SHA-256 & zero legacy build_stamp.mojo in E2E scripts...")
+    # 1. All 6 committed fuzz seeds exist under tests/fuzz_seeds/ and have non-empty magic headers
+    var seed_names = List[String]()
+    seed_names.append("seed.flpk")
+    seed_names.append("seed.b3dm")
+    seed_names.append("seed.webp")
+    seed_names.append("seed.mp4")
+    seed_names.append("seed.dxf")
+    seed_names.append("seed.net")
+    for i in range(len(seed_names)):
+        var sp = repo_root + "/tests/fuzz_seeds/" + seed_names[i]
+        assert_true(file_size(sp) >= 16, "missing or empty fuzz seed: " + sp)
+
+    # 2. tools/qualify_graphics.sh uses _resolve_module_parts (never nonexistent _resolve_module)
+    var q_src = _read_text(repo_root + "/tools/qualify_graphics.sh")
+    assert_true(q_src.find("_resolve_module_parts") >= 0)
+    assert_equal(q_src.find("resolver._resolve_module("), -1)
+
+    # Verify _compute_flip_source_sha256 runs cleanly without hitting the exception fallback
+    var sha_out = tmp_root + "/v16b_qualify_sha.out"
+    var sha_rc = _run_sh(
+        "bash -c 'ROOT="
+        + _sh_quote(repo_root)
+        + "; eval \"$(awk \"/^_compute_flip_source_sha256\\(\\)/,/^}/\" "
+        + _sh_quote(repo_root + "/tools/qualify_graphics.sh")
+        + ")\"; _compute_flip_source_sha256'",
+        sha_out,
+    )
+    assert_equal(sha_rc, 0)
+    var sha_txt = String(_read_text(sha_out).strip())
+    assert_equal(sha_txt.find("fallback"), -1)
+    assert_equal(sha_txt.byte_length(), 64)
+
+    # 3. E2E runners no longer generate legacy build_stamp.mojo
+    var c3d_src = _read_text(repo_root + "/tests/e2e_creative_3d/run_all.sh")
+    var st_src = _read_text(repo_root + "/tests/e2e_studio/run_studio_e2e.sh")
+    assert_equal(c3d_src.find("build_stamp.mojo"), -1)
+    assert_equal(st_src.find("build_stamp.mojo"), -1)
+
+
 def main() raises:
     var pid = Int(external_call["getpid", Int32]())
     var tmp_root = "/tmp/flint-hygiene-cooker-" + String(pid)
@@ -1300,6 +1341,7 @@ def main() raises:
         test_f26c_asset_server_flpk_assets_prefix_alias(tmp_root, repo_root)
         test_t5_hot_reload_texture_role_and_zero_byte_loose_parity(tmp_root, repo_root)
         test_f16_build_stamp_freshness_invalidation(tmp_root, repo_root)
+        test_v16b_fuzz_seeds_qualify_sha256_and_no_legacy_stamp(tmp_root, repo_root)
         print("[PASS] All M1 Hygiene & Cooker tests passed.")
     finally:
         _rm_rf_tmp(tmp_root)
