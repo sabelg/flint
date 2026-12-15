@@ -7,6 +7,7 @@ compact and eliminate per-frame heap allocations across TSR v3, Bokeh DoF, NPR P
 from std.math import exp2
 from std.memory import bitcast
 from std.utils import StaticTuple
+from flint.camera.physical import CameraOpticsPacket
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import (
     ACCESS_HOST_READ,
@@ -26,13 +27,13 @@ from flint.render.spirv import AaaSpirvModule, IMAGE_FORMAT_RGBA16F, MODEL_GL_CO
 from flint.render.aaa_post_tsr import (
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
-    AaaPhysicalCamera,
     BIND_TSR4_CUR_TEX,
     BIND_TSR4_HDR,
     BIND_TSR4_OUT_IMG,
     LUT3D_FLAG_CDL_ENABLE,
     TSR4_PUSH_WORDS,
     bloom_mip_word_offset,
+    camera_optics_coc_scale_px,
     dof_scratch_word_offset,
     tsr_v4_mip_bias,
 )
@@ -80,14 +81,25 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     var rh = s.select_u(s.ine(rh_in, s.uint(0)), rh_in, h)
     s.return_if(s.logical_or(s.uge(dx, w), s.uge(dy, h)))
 
+    var frw = s.float_from_uint(rw)
+    var frh = s.float_from_uint(rh)
     var iw_out = s.fdiv(s.float(1.0), s.float_from_uint(w))
     var ih_out = s.fdiv(s.float(1.0), s.float_from_uint(h))
-    var iw_src = s.fdiv(s.float(1.0), s.float_from_uint(rw))
-    var ih_src = s.fdiv(s.float(1.0), s.float_from_uint(rh))
-    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw_out)
-    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih_out)
-    var u_w = s.fsub(u, iw_src); var u_e = s.fadd(u, iw_src)
-    var v_n = s.fsub(v, ih_src); var v_s = s.fadd(v, ih_src)
+    var u_out = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw_out)
+    var v_out = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih_out)
+    # Map into active `[0..rw, 0..rh]` subrect of full-capacity `output_w x output_h` `tsr4_cur_img` (#007)
+    var u_lo = s.fmul(s.float(0.5), iw_out)
+    var v_lo = s.fmul(s.float(0.5), ih_out)
+    var u_hi = s.nmax(u_lo, s.fmul(s.fsub(frw, s.float(0.5)), iw_out))
+    var v_hi = s.nmax(v_lo, s.fmul(s.fsub(frh, s.float(0.5)), ih_out))
+    var u = s.nclamp(s.fmul(u_out, s.fmul(frw, iw_out)), u_lo, u_hi)
+    var v = s.nclamp(s.fmul(v_out, s.fmul(frh, ih_out)), v_lo, v_hi)
+    var iw_src = iw_out
+    var ih_src = ih_out
+    var u_w = s.nclamp(s.fsub(u, iw_src), u_lo, u_hi)
+    var u_e = s.nclamp(s.fadd(u, iw_src), u_lo, u_hi)
+    var v_n = s.nclamp(s.fsub(v, ih_src), v_lo, v_hi)
+    var v_s = s.nclamp(s.fadd(v, ih_src), v_lo, v_hi)
 
     # Full 3x3 neighborhood fetch (M, N, S, E, W, NW, NE, SW, SE)
     var cm = s.sample_2d_lod(tex_src, s.vec2(u, v), s.float(0.0))
@@ -315,31 +327,37 @@ def record_bokeh_dof_pass(
     output_w: Int,
     output_h: Int,
     max_pix: Int,
-    camera_lens: AaaPhysicalCamera,
+    camera_optics: CameraOpticsPacket,
     mut push_scratch: List[UInt32],
     use_prof: Bool,
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    aperture_blades: Int = 6,
+    blade_curvature: Float32 = Float32(0.0),
+    max_coc_px: Float32 = Float32(8.0),
 ):
-    """Records Thin-Lens Polygonal Diaphragm Bokeh Depth-of-Field (2-pass CoC + gather)."""
+    """Records Thin-Lens Polygonal Diaphragm Bokeh Depth-of-Field (2-pass CoC + gather)
+    directly from canonical `CameraOpticsPacket` (#096)."""
     var q_dof = next_q
     if use_prof and q_dof + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_dof, PIPELINE_TOP)
         next_q += 2
         prof_pairs.append((String("PolygonalBokehDoF"), q_dof))
     var dof_off = dof_scratch_word_offset(max_pix)
-    var coc_sc = camera_lens.compute_coc_scale_px(output_h)
+    var coc_sc = camera_optics_coc_scale_px(camera_optics, output_h)
+    var eff_blades = Float32(max(5, min(12, aperture_blades)))
     for dof_mode in range(2):
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(output_w)
         push_scratch[1] = UInt32(output_h)
         push_scratch[2] = UInt32(dof_mode)
         push_scratch[3] = UInt32(dof_off)
-        push_scratch[4] = bitcast[DType.uint32](camera_lens.focus_distance_m)
+        push_scratch[4] = bitcast[DType.uint32](camera_optics.focus_distance_m)
         push_scratch[5] = bitcast[DType.uint32](coc_sc)
-        push_scratch[6] = bitcast[DType.uint32](camera_lens.max_coc_px)
-        push_scratch[7] = bitcast[DType.uint32](Float32(camera_lens.diaphragm_blades))
+        push_scratch[6] = bitcast[DType.uint32](max(Float32(1.0), max_coc_px))
+        push_scratch[7] = bitcast[DType.uint32](eff_blades)
+        push_scratch[8] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), blade_curvature)))
         vk.dispatch_aaa(
             cur_slot,
             pipe_bokeh_dof,

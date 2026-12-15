@@ -739,6 +739,7 @@ struct RenderInstancePacket(Copyable, Movable):
     var batch_start: Int
     var batch_count: Int
     var instance_param: Float32
+    var flvm_page_slot: Int  # >= 0 when streamed from GPU `FLVM` page pool (#003/#065)
 
     def __init__(
         out self,
@@ -753,6 +754,7 @@ struct RenderInstancePacket(Copyable, Movable):
         batch_start: Int = 0,
         batch_count: Int = 0,
         instance_param: Float32 = Float32(0.0),
+        flvm_page_slot: Int = -1,
     ):
         self.batch_start = batch_start
         self.batch_count = batch_count
@@ -765,6 +767,7 @@ struct RenderInstancePacket(Copyable, Movable):
         self.has_prev = has_prev
         self.cast_shadows = cast_shadows
         self.instance_param = instance_param
+        self.flvm_page_slot = flvm_page_slot
 
 
 @fieldwise_init
@@ -4059,17 +4062,18 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         gpu.exposure = world.camera.exposure
         ref opt = world.camera.optics
         if opt.use_physical_lens:
-            gpu.camera_lens.focal_length_mm = max(Float32(8.0), opt.focal_length_mm)
-            gpu.camera_lens.aperture_fstop = max(Float32(0.7), opt.aperture_fstop)
-            gpu.camera_lens.focus_distance_m = max(Float32(0.1), opt.focus_distance_m)
-            gpu.camera_lens.shutter_seconds = max(Float32(1.0e-5), opt.shutter_speed_s)
-            gpu.camera_lens.iso = max(Float32(10.0), opt.iso)
-            gpu.camera_lens.sensor_height_mm = max(Float32(1.0), opt.sensor_height_mm)
-            gpu.camera_lens.vignette_strength = max(Float32(0.0), min(Float32(2.0), opt.vignette_intensity))
+            gpu.camera_optics = opt
             gpu.enable_bokeh_dof = opt.coc_scale_mm > Float32(0.0) and opt.aperture_fstop < Float32(16.0)
             gpu.motion_blur_shutter = max(Float32(0.0), min(Float32(1.0), opt.shutter_angle_deg / Float32(360.0)))
             if isfinite(opt.exposure_scale) and opt.exposure_scale > Float32(1.0e-4):
                 gpu.exposure = opt.exposure_scale
+        else:
+            if gpu.camera_optics.use_physical_lens:
+                gpu.camera_optics = CameraOpticsPacket()
+                gpu.enable_bokeh_dof = False
+                gpu.motion_blur_shutter = Float32(0.0)
+                gpu.camera_aperture_blades = 6
+                gpu.camera_blade_curvature = Float32(0.0)
         gpu.solid_background = self.solid_background
         if self.hdri_active:
             gpu.hdri_active = True
@@ -4105,6 +4109,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 inst.uniform_scale,
                 inst.has_prev,
                 instance_param=inst.instance_param,
+                flvm_page_slot=inst.flvm_page_slot,
             )
         for v_i in range(len(world.vat_instances)):
             ref vi = world.vat_instances[v_i]

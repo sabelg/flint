@@ -74,7 +74,7 @@ struct _ShaderDslHost(Movable):
         early_depth: Bool = True,
         enable_subgroups: Bool = False,
         enable_storage_image_formats: Bool = False,
-        ir_only: Bool = False,
+        ir_only: Bool = True,
     ):
         self.mod = AaaSpirvModule(
             exec_model=exec_model,
@@ -3889,7 +3889,7 @@ struct ShaderDsl(Movable):
         early_depth: Bool = True,
         enable_subgroups: Bool = False,
         enable_storage_image_formats: Bool = False,
-        ir_only: Bool = False,
+        ir_only: Bool = True,
     ):
         self._box = List[_ShaderDslHost](capacity=1)
         self._box.append(

@@ -914,6 +914,17 @@ def test_v15_wpo_vis_vs_forward_transpile_and_ray_query() raises:
     assert_true(validate_spirv_module(rq_spv).valid, "v15: IR_OP_RAY_QUERY lowers to valid SPIR-V")
 
 
+def test_v16_strict_ir_only_default_and_surface_shader() raises:
+    # #004/#016: ShaderDsl defaults to `ir_only=True` and SurfaceShader.compile_spirv lowers strictly via IR (including enable_ray_query)
+    var dsl_def = ShaderDsl(push_words=4)
+    assert_true(dsl_def._box[0].ir_only, "v16 #004: ShaderDsl() defaults to ir_only=True")
+    var sh_ir = SurfaceShader("v16_strict_ir", _eval_v2_full_shader)
+    var spv_no_rq = sh_ir.compile_spirv(enable_ray_query=False)
+    var spv_rq = sh_ir.compile_spirv(enable_ray_query=True)
+    assert_true(len(spv_no_rq) > 100 and spv_no_rq[0] == UInt32(0x07230203), "v16 #016: SurfaceShader.compile_spirv(enable_ray_query=False) IR SPIR-V valid")
+    assert_true(len(spv_rq) > 100 and spv_rq[0] == UInt32(0x07230203), "v16 #016: SurfaceShader.compile_spirv(enable_ray_query=True) IR SPIR-V valid")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -934,4 +945,6 @@ def main() raises:
     print("  [PASS] (8) v9 Single-path ShaderDsl->IR, zero WGSL binding-6 collision, WPO/alpha SPIR-V & LIFO/dominance validator")
     test_v15_wpo_vis_vs_forward_transpile_and_ray_query()
     print("  [PASS] (9) v15 #077 Split WPO VisBuffer/Forward SPIR-V, WGSL/GLSL instance_param+vertex_ao, 7-arg SotaMatGraph & IR_OP_RAY_QUERY")
+    test_v16_strict_ir_only_default_and_surface_shader()
+    print("  [PASS] (10) v16 #004/#016 Strict IR-only ShaderDsl default & SurfaceShader.compile_spirv(use_rq) IR lowering")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

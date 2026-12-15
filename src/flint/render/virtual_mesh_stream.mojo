@@ -21,6 +21,7 @@ from flint.assets.city_gis import (
     parse_pnts_payload,
 )
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.meshlet import pack_flvm_page_words
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.virtual_mesh_pack import (
     FLVM_PAGE_BYTES,
@@ -558,20 +559,22 @@ struct VirtualMeshStreamer(Copyable, Movable):
             var flmp = pack_flvm_meshlets_compressed(built[1])
             var comp_bytes = len(flmp.compressed_bytes)
             var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
-            var pay_src = dec_flmp[2].copy() if dec_flmp[0] and len(dec_flmp[2]) > 0 else flmp.compressed_bytes.copy()
-            var n_pay_w = max(1, (len(pay_src) + 3) // 4)
-            var pay_words = List[UInt32](capacity=n_pay_w)
-            for wi in range(n_pay_w):
-                var bo = wi * 4
-                var b0 = UInt32(pay_src[bo]) if bo < len(pay_src) else UInt32(0)
-                var b1 = UInt32(pay_src[bo + 1]) if bo + 1 < len(pay_src) else UInt32(0)
-                var b2 = UInt32(pay_src[bo + 2]) if bo + 2 < len(pay_src) else UInt32(0)
-                var b3 = UInt32(pay_src[bo + 3]) if bo + 3 < len(pay_src) else UInt32(0)
-                pay_words.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+            # Emit exact 8-word page header + micro-indices + quantized vertices ABI consumed by
+            # `visbuffer_packed_meshlet_vertex_shader` (`aaa_visbuffer.mojo`, #003/#065)!
+            var packed_page = (
+                pack_flvm_page_words(built[1], dec_flmp[2], dec_flmp[3])
+                if (dec_flmp[0] and flmp.meshlet_count == 1 and len(dec_flmp[2]) > 0 and len(dec_flmp[3]) > 0)
+                else pack_flvm_page_words(built[1])
+            )
+            var pay_words = packed_page[0].copy()
+            var page_tris = packed_page[1]
+            if len(pay_words) == 0 or page_tris <= 0:
+                self.free_gpu_page_slots.append(page_slot)
+                return False
             var res_words = List[UInt32](capacity=4)
             res_words.append(UInt32(toc_idx))
-            res_words.append(UInt32(flmp.meshlet_count))
-            res_words.append(UInt32(len(pay_src)))
+            res_words.append(UInt32(page_tris & 0xFFFF) | (UInt32(max(1, flmp.meshlet_count) & 0xFFFF) << UInt32(16)))
+            res_words.append(UInt32(len(pay_words) * 4))
             res_words.append(UInt32(1) | (UInt32(eff_mat & 0xFFFF) << UInt32(16)))
             if not renderer.gpu_slot[0].upload_flvm_page_slot_async(page_slot, pay_words, res_words):
                 self.free_gpu_page_slots.append(page_slot)
@@ -788,6 +791,11 @@ struct VirtualMeshStreamer(Copyable, Movable):
             if mid < 0:
                 continue
             var mat_id = material_override if material_override >= 0 else self.cluster_mat_ids[ti]
+            var flvm_slot = (
+                self.gpu_page_slots[ti]
+                if (self.use_gpu_page_pool and ti >= 0 and ti < len(self.gpu_page_slots))
+                else -1
+            )
             rw.instances.append(
                 RenderInstancePacket(
                     entity_base ^ UInt64(ti + 1),
@@ -798,6 +806,7 @@ struct VirtualMeshStreamer(Copyable, Movable):
                     uniform_scale,
                     has_prev,
                     True,
+                    flvm_page_slot=flvm_slot,
                 )
             )
 

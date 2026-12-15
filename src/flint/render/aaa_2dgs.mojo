@@ -396,6 +396,7 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
@@ -591,6 +592,7 @@ def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
     var keys_in_off = dsl.push_u32(0)
@@ -650,6 +652,7 @@ def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
     var keys_in = dsl.push_u32(0)
@@ -712,6 +715,7 @@ def surfel_2dgs_raster_shader() -> List[UInt32]:
         group_width=8,
         group_height=8,
         push_words=AAA_PUSH_WORDS,
+         ir_only=False,
     )
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer(BIND_AAA_HDR_OUT)

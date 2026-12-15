@@ -884,9 +884,11 @@ def aaa_deferred_shade_class_shader(
     enable_ray_query: Bool,
     shade_class: Int,
     use_tile_list: Bool = True,
+    packed_meshlets: Bool = False,
 ) -> List[UInt32]:
     """Specialized AAA Deferred `VisBuffer` Compute Material & Lighting Shader for `shade_class`
-    (`STANDARD_PBR`, `FOLIAGE_SSS`, `COMPLEX`, or `ALL`)."""
+    (`STANDARD_PBR`, `FOLIAGE_SSS`, `COMPLEX`, or `ALL`). Supports direct `PackedMeshletBuffer`
+    unpacking when `packed_meshlets=True` (#065)."""
     var is_all = shade_class == AAA_SHADE_CLASS_ALL
     var emit_terrain = is_all or (shade_class == AAA_SHADE_CLASS_STANDARD_PBR)
     var emit_clearcoat = is_all or (shade_class == AAA_SHADE_CLASS_COMPLEX)
@@ -904,7 +906,9 @@ def aaa_deferred_shade_class_shader(
         enable_bindless=True,
         enable_ray_query=enable_ray_query,
     )
-    var pre = emit_visbuffer_shade_preamble(s, enable_ray_query, shade_class, use_tile_list=use_tile_list)
+    var pre = emit_visbuffer_shade_preamble(
+        s, enable_ray_query, shade_class, use_tile_list=use_tile_list, packed_meshlets=packed_meshlets
+    )
     var b_materials = pre.b_materials
     var b_globals = pre.b_globals
     var bindless_arr = pre.bindless_arr
@@ -1231,7 +1235,7 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
         select_vec3,
     )
 
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
 
@@ -1242,6 +1246,8 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     var hist_in_off = dsl.push_u32(2)
     var hist_out_off = dsl.push_u32(3)
     var frame_idx = dsl.push_u32(4)
+    var hist_cap_raw = dsl.push_f32(6)
+    var hist_cap = select_f(hist_cap_raw.gt(0.5), hist_cap_raw, dsl.f32(24.0))
     dsl.return_if(px.ge(w_u) | py.ge(h_u))
 
     var pix_idx = py * w_u + px
@@ -1334,7 +1340,7 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     var prev_len = acc_len.get() * inv_w
     var prev_m1 = acc_m1.get() * inv_w
     var prev_m2 = acc_m2.get() * inv_w
-    var new_len = min_f(prev_len + dsl.f32(1.0), 24.0)
+    var new_len = min_f(prev_len + dsl.f32(1.0), hist_cap)
     var alpha = dsl.f32(1.0) / new_len
     var om_a = dsl.f32(1.0) - alpha
     res_rgb.set(cur_rgb * alpha + prev_rgb * om_a)
@@ -1391,7 +1397,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         sqrt_f,
     )
 
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var m = dsl.raw_module()
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)

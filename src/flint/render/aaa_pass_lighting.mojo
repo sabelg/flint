@@ -332,6 +332,7 @@ def record_svgf_denoise_pass(
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
     svgf_atrous_scratch: Int = 0,
+    svgf_history_cap: Float32 = Float32(24.0),
 ):
     """Records `SVGF` Temporal Reprojection + Moments Variance Edge-Stopping `À-Trous` Wavelet Denoiser."""
     var q_sv = next_q
@@ -349,6 +350,7 @@ def record_svgf_denoise_pass(
     push_scratch[3] = UInt32(svgf_hist_out)
     push_scratch[4] = UInt32(0 if camera_cut else frame_index)
     push_scratch[5] = UInt32(1 if svgf_jitter_depth else 0)
+    push_scratch[6] = bitcast[DType.uint32](max(Float32(1.0), svgf_history_cap))
     vk.dispatch_aaa(
         cur_slot,
         pipe_reproject,

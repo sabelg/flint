@@ -1168,6 +1168,7 @@ def gs3d_project_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_splats = dsl.buffer(BIND_3DGS_SPLATS)
     var b_clouds = dsl.buffer(BIND_3DGS_CLOUDS)
@@ -1496,6 +1497,7 @@ def gs3d_radix_hist_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_keys_a = dsl.buffer(BIND_3DGS_KEYS_A)
     var b_keys_b = dsl.buffer(BIND_3DGS_KEYS_B)
@@ -1551,6 +1553,7 @@ def gs3d_radix_scan_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_meta = dsl.buffer(BIND_3DGS_META)
     var max_blocks = dsl.push_u32(0)
@@ -1620,6 +1623,7 @@ def gs3d_radix_scatter_shader() -> List[UInt32]:
         group_height=1,
         push_words=AAA_PUSH_WORDS,
         enable_subgroups=True,
+         ir_only=False,
     )
     var b_keys_a = dsl.buffer(BIND_3DGS_KEYS_A)
     var b_vals_a = dsl.buffer(BIND_3DGS_VALS_A)
@@ -1695,6 +1699,7 @@ def gs3d_raster_shader() -> List[UInt32]:
         group_width=GS3D_TILE_SIZE,
         group_height=GS3D_TILE_SIZE,
         push_words=AAA_PUSH_WORDS,
+         ir_only=False,
     )
     var b_proj = dsl.buffer(BIND_3DGS_PROJ)
     var b_vals_a = dsl.buffer(BIND_3DGS_VALS_A)
@@ -2009,7 +2014,7 @@ def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
       `BIND_3DGS_META (7)`   = `[0]=vis_n`, `[1]=expanded_keys`, `[2..4]=dispatch_indirect`, `[offsets_off + gid]=exclusive prefix sum`
     Push[0]=max_vis_n, Push[1]=tiles_x, Push[2]=max_expanded_keys, Push[3]=z_far_bits, Push[4]=offsets_off.
     """
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=256, group_height=1, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_proj = dsl.buffer(BIND_3DGS_PROJ)
     var b_keys = dsl.buffer(BIND_3DGS_KEYS_A)
     var b_vals = dsl.buffer(BIND_3DGS_VALS_A)

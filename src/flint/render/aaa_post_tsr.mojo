@@ -6,6 +6,7 @@
     Physical Display Output (`AgX Rec.709`, `HDR10 PQ`, `IEC sRGB`) & `CIEDE2000` (`ΔE2000`).
 """
 from std.math import atan2, cos, exp, isfinite, log, log2, max, min, sin, sqrt
+from flint.camera.physical import CameraOpticsPacket
 from flint.core.math import Vec3
 from flint.render.spirv import (
     AaaSpirvModule,
@@ -115,6 +116,17 @@ struct AaaPhysicalCamera(Copyable, Movable):
         var denom = max(Float32(0.02), self.aperture_fstop * max(Float32(0.05), self.focus_distance_m - f_m))
         var coc_sensor_m = (f_m * f_m) / denom
         return (coc_sensor_m / sensor_m) * Float32(render_h) * Float32(0.5)
+
+
+def camera_optics_coc_scale_px(opt: CameraOpticsPacket, render_h: Int) -> Float32:
+    """Thin-lens Circle-of-Confusion radius scale directly from canonical `CameraOpticsPacket` (#096)."""
+    var f_m = max(Float32(0.008), opt.focal_length_mm * Float32(0.001))
+    var sensor_m = max(Float32(0.001), opt.sensor_height_mm * Float32(0.001))
+    var fstop = max(Float32(0.7), opt.aperture_fstop)
+    var focus_m = max(Float32(0.1), opt.focus_distance_m)
+    var denom = max(Float32(0.02), fstop * max(Float32(0.05), focus_m - f_m))
+    var coc_sensor_m = (f_m * f_m) / denom
+    return (coc_sensor_m / sensor_m) * Float32(render_h) * Float32(0.5)
 
 
 def bloom_mip_word_offset(max_pix: Int, mip: Int) -> Int:
@@ -2043,6 +2055,7 @@ def aaa_lut3d_grade_shader() -> List[UInt32]:
         group_height=8,
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
+        ir_only=False,
     )
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var bindless = dsl.bindless_tex2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
@@ -2164,13 +2177,21 @@ def emit_tsr_dilate_velocity_3x3_spv(
     tex_meta: Tuple[UInt32, UInt32],
     u_cur: UInt32,
     v_cur: UInt32,
-    inv_rw: UInt32,
-    inv_rh: UInt32,
+    step_u: UInt32,
+    step_v: UInt32,
+    u_min: UInt32 = 0,
+    u_max: UInt32 = 0,
+    v_min: UInt32 = 0,
+    v_max: UInt32 = 0,
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
     """Shared 3x3 closest-depth velocity dilation helper across TSR4 and `SotaMlUpscaler` (#007):
     samples `tex_meta` (`vel_x, vel_y, linear_z, reactive`) across the 3x3 neighborhood around
-    `(u_cur, v_cur)` and returns `(best_vx, best_vy, best_z, max_reactive)` from the closest
-    foreground sample (minimum linear depth) to keep moving silhouettes razor-sharp."""
+    `(u_cur, v_cur)` clamped to `[u_min..u_max] x [v_min..v_max]` (for zero-stall DRS full-capacity
+    `tsr4_meta_img`), returning `(best_vx, best_vy, best_z, max_reactive)`."""
+    var lo_u = u_min if u_min != 0 else s.float(0.0)
+    var hi_u = u_max if u_max != 0 else s.float(1.0)
+    var lo_v = v_min if v_min != 0 else s.float(0.0)
+    var hi_v = v_max if v_max != 0 else s.float(1.0)
     var m_mid = s.sample_2d_lod(tex_meta, s.vec2(u_cur, v_cur), s.float(0.0))
     var best_vx = s.fvar(s.extract_f(m_mid, 0))
     var best_vy = s.fvar(s.extract_f(m_mid, 1))
@@ -2180,8 +2201,8 @@ def emit_tsr_dilate_velocity_3x3_spv(
         for dx_i in range(-1, 2):
             if dx_i == 0 and dy_i == 0:
                 continue
-            var su = s.nclamp(s.fma(s.float(Float32(dx_i)), inv_rw, u_cur), s.float(0.0), s.float(1.0))
-            var sv = s.nclamp(s.fma(s.float(Float32(dy_i)), inv_rh, v_cur), s.float(0.0), s.float(1.0))
+            var su = s.nclamp(s.fma(s.float(Float32(dx_i)), step_u, u_cur), lo_u, hi_u)
+            var sv = s.nclamp(s.fma(s.float(Float32(dy_i)), step_v, v_cur), lo_v, hi_v)
             var mt = s.sample_2d_lod(tex_meta, s.vec2(su, sv), s.float(0.0))
             var tz = s.extract_f(mt, 2)
             var closer = s.flt(tz, s.load_f(best_z))
@@ -2256,21 +2277,34 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
 
-    # Halton sub-pixel unjittered coordinate aligned with `visbuffer_vertex_shader` (`+jx`, `-jy`)
-    var u_cur = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
-    var v_cur = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
+    # Halton sub-pixel unjittered coordinate mapped into active `[0..ren_w, 0..ren_h]` subrect of
+    # full-capacity `output_w x output_h` `tsr4_cur_img` / `tsr4_meta_img` (zero-stall DRS, #007)
+    var u_norm = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
+    var v_norm = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
+    var drs_sx = s.fmul(frw, inv_ow)
+    var drs_sy = s.fmul(frh, inv_oh)
+    var u_lo = s.fmul(s.float(0.5), inv_ow)
+    var v_lo = s.fmul(s.float(0.5), inv_oh)
+    var u_hi = s.nmax(u_lo, s.fmul(s.fsub(frw, s.float(0.5)), inv_ow))
+    var v_hi = s.nmax(v_lo, s.fmul(s.fsub(frh, s.float(0.5)), inv_oh))
+    var u_cur = s.nclamp(s.fmul(u_norm, drs_sx), u_lo, u_hi)
+    var v_cur = s.nclamp(s.fmul(v_norm, drs_sy), v_lo, v_hi)
     var uv_cur = s.vec2(u_cur, v_cur)
+    var u_l = s.nclamp(s.fsub(u_cur, inv_ow), u_lo, u_hi)
+    var u_r = s.nclamp(s.fadd(u_cur, inv_ow), u_lo, u_hi)
+    var v_t = s.nclamp(s.fsub(v_cur, inv_oh), v_lo, v_hi)
+    var v_b = s.nclamp(s.fadd(v_cur, inv_oh), v_lo, v_hi)
 
     # Full 3x3 neighborhood sampling around unjittered current pixel for Blackman-Harris + YCoCg variance clipping
     var c_mid = s.sample_2d_lod(tex_cur, uv_cur, s.float(0.0))
-    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), v_cur), s.float(0.0))
-    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), v_cur), s.float(0.0))
-    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fadd(v_cur, inv_rh)), s.float(0.0))
-    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
-    var c_br = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_l = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_cur), s.float(0.0))
+    var c_r = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_cur), s.float(0.0))
+    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, v_t), s.float(0.0))
+    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, v_b), s.float(0.0))
+    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_t), s.float(0.0))
+    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_t), s.float(0.0))
+    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_b), s.float(0.0))
+    var c_br = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_b), s.float(0.0))
 
     var cr = s.extract_f(c_mid, 0); var cg = s.extract_f(c_mid, 1); var cb = s.extract_f(c_mid, 2)
     var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
@@ -2309,7 +2343,7 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var sig_cg = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_cg), inv9), s.fmul(mu_cg, mu_cg))))
 
     # Shared 3x3 closest-depth velocity dilation (`emit_tsr_dilate_velocity_3x3_spv`, #007)
-    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_rw, inv_rh)
+    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_ow, inv_oh, u_lo, u_hi, v_lo, v_hi)
     var vx = dil_meta[0]
     var vy = dil_meta[1]
     var cur_z = dil_meta[2]

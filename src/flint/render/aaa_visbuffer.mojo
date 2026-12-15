@@ -631,6 +631,7 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     var out_vis = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec2, location=0, flat=True)
     var out_uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=1, flat=False)
     var out_talb = s.add_stage_io(STORAGE_OUTPUT, s.type_uint, location=2, flat=True)
+    var out_dissolve = s.add_stage_io(STORAGE_OUTPUT, s.type_float, location=3, flat=True)
 
     var real_vtx = s.vertex_index()
     var draw_slot = s.instance_index()
@@ -679,12 +680,15 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
     var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
     emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
+    var inst_param = s.load_float(b_instances, s.iadd(inst_base, s.uint(UInt32(AAA_INSTANCE_PARAM_WORD))))
+    emit(s.code, OP_STORE, out_dissolve[1], inst_param)
     return s.finish()
 
 
 def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
     """Two-Bucket Alpha-Cutout Fragment Shader (`early_depth = False`, `enable_bindless = True`):
-    Samples `bindless_arr[t_alb]` alpha with mip-coverage preservation `a * (1.0 + 0.18 * mip_est)`
+    Samples `bindless_arr[t_alb]` alpha with mip-coverage preservation `a * (1.0 + 0.18 * mip_est)`,
+    evaluates 4x4 Bayer screen-door LOD dissolve from per-instance `instance_param` (`#079`),
     and discards (`OpKill`) below the authored alpha cutoff, keeping `pipe_visbuffer_gfx` (`early_depth=True`) 100% untouched!"""
     var s = AaaSpirvModule(
         MODEL_FRAGMENT,
@@ -697,6 +701,7 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
     var in_vis = s.add_stage_io(STORAGE_INPUT, s.type_uvec2, location=0, flat=True)
     var in_uv = s.add_stage_io(STORAGE_INPUT, s.type_vec2, location=1, flat=False)
     var in_talb = s.add_stage_io(STORAGE_INPUT, s.type_uint, location=2, flat=True)
+    var in_dissolve = s.add_stage_io(STORAGE_INPUT, s.type_float, location=3, flat=True)
     var out_col = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec4, location=0, flat=False)
 
     var uv_val = s.fresh()
@@ -713,6 +718,21 @@ def visbuffer_alphamask_fragment_shader() -> List[UInt32]:
     var gy2 = s.fma(ddy_u, ddy_u, s.fmul(ddy_v, ddy_v))
     var px_foot = s.fmul(s.fsqrt(s.nmax(s.float(1e-8), s.nmax(gx2, gy2))), s.float(512.0))
     var mip_est = s.nclamp(s.log2(s.nmax(s.float(1.0), px_foot)), s.float(0.0), s.float(6.0))
+
+    # Per-instance 4x4 Bayer screen-door dither from `instance_param` (`0.0 = opaque`, `1.0 = dissolved`, #079)
+    var diss_raw = s.fresh()
+    emit(s.code, OP_LOAD, s.type_float, diss_raw, in_dissolve[1])
+    var diss_f = s.nclamp(diss_raw, s.float(0.0), s.float(1.0))
+    var fc = s.frag_coord()
+    var bx = s.bit_and(s.saturate_uint(s.extract_f(fc, 0)), s.uint(3))
+    var by = s.bit_and(s.saturate_uint(s.extract_f(fc, 1)), s.uint(3))
+    var b_xv = s.bit_xor(bx, by)
+    var bayer_u = s.bit_or(
+        s.bit_or(s.shl(s.bit_and(b_xv, s.uint(1)), s.uint(3)), s.shl(s.bit_and(by, s.uint(1)), s.uint(2))),
+        s.bit_or(s.bit_and(b_xv, s.uint(2)), s.bit_and(s.shr(by, s.uint(1)), s.uint(1))),
+    )
+    var bayer_th = s.fmul(s.fadd(s.float_from_uint(bayer_u), s.float(0.5)), s.float(1.0 / 16.0))
+    s.discard_if(s.logical_and(s.fgt(diss_f, s.float(1.0e-5)), s.fge(diss_f, bayer_th)))
 
     var packed = s.fresh()
     emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])

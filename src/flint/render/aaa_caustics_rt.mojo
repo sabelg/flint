@@ -170,6 +170,7 @@ def caustics_photon_splat_shader(enable_ray_query: Bool = False) -> List[UInt32]
         group_height=8,
         push_words=AAA_PUSH_WORDS,
         enable_ray_query=enable_ray_query,
+         ir_only=False,
     )
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)
@@ -433,7 +434,7 @@ def caustics_composite_shader() -> List[UInt32]:
     Push[0]=render_w, Push[1]=render_h, Push[2]=map_off, Push[3]=map_dim,
     Push[4]=origin_x_f32, Push[5]=origin_z_f32, Push[6]=inv_extent_f32, Push[7]=water_y_f32.
     """
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_globals = dsl.buffer(BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer(BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer(BIND_AAA_HISTORY)

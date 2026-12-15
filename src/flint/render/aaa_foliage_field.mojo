@@ -736,15 +736,25 @@ struct FoliageFieldSystem(Copyable, Movable):
         return disp^
 
     def pack_tramples_words(self) -> List[UInt32]:
-        """Packs `[count, stamp_0 (8w), ...]` for `BIND_FOLIAGE_TRAMPLES` SSBO upload."""
-        var n = min(FOLIAGE_MAX_TRAMPLE_STAMPS, len(self.trample_stamps))
-        var out = List[UInt32](capacity=1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS)
-        out.append(UInt32(n))
-        for i in range(n):
+        """Packs `[cur_count, cur_stamps (64x8w), prev_count, prev_stamps (64x8w)]` for `BIND_FOLIAGE_TRAMPLES`
+        SSBO upload so `foliage_forward_vertex_shader` evaluates exact `wpo_prev` velocity (#015)."""
+        var stride_words = 1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS
+        var n_cur = min(FOLIAGE_MAX_TRAMPLE_STAMPS, len(self.trample_stamps))
+        var n_prev = min(FOLIAGE_MAX_TRAMPLE_STAMPS, len(self.prev_trample_stamps))
+        var out = List[UInt32](capacity=stride_words * 2)
+        out.append(UInt32(n_cur))
+        for i in range(n_cur):
             var pw = self.trample_stamps[i].pack_words()
             for wi in range(FOLIAGE_TRAMPLE_WORDS):
                 out.append(pw[wi])
-        while len(out) < 1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS:
+        while len(out) < stride_words:
+            out.append(UInt32(0))
+        out.append(UInt32(n_prev))
+        for i in range(n_prev):
+            var pw = self.prev_trample_stamps[i].pack_words()
+            for wi in range(FOLIAGE_TRAMPLE_WORDS):
+                out.append(pw[wi])
+        while len(out) < stride_words * 2:
             out.append(UInt32(0))
         return out^
 
@@ -957,15 +967,22 @@ def emit_foliage_wind_wpo_dsl(
     return GpuVec3(dx, dy, dz)
 
 
+comptime FOLIAGE_TRAMPLE_PREV_WORD_BASE: Int = 1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS
+comptime FOLIAGE_TRAMPLE_TOTAL_WORDS: Int = FOLIAGE_TRAMPLE_PREV_WORD_BASE * 2
+
+
 def emit_foliage_trample_wpo_dsl(
     mut dsl: ShaderDsl,
     b_tramples: BufferRef[1],
     base_pos: GpuVec3,
     height_frac: GpuF32,
+    table_base_word: Int = 0,
 ) -> GpuVec3:
-    """Evaluates up to `FOLIAGE_MAX_TRAMPLE_STAMPS` GPU trample stamps against `base_pos`."""
+    """Evaluates up to `FOLIAGE_MAX_TRAMPLE_STAMPS` GPU trample stamps against `base_pos` starting at
+    `table_base_word` (`0` = current frame, `FOLIAGE_TRAMPLE_PREV_WORD_BASE` = previous frame, #015)."""
     var h = clamp_f(height_frac, Float32(0.0), Float32(1.0))
-    var cnt = min_f(b_tramples.load_u32(dsl.u32(0)).to_f32(), dsl.f32(Float32(FOLIAGE_MAX_TRAMPLE_STAMPS)))
+    var t_base = dsl.u32(UInt32(table_base_word))
+    var cnt = min_f(b_tramples.load_u32(t_base).to_f32(), dsl.f32(Float32(FOLIAGE_MAX_TRAMPLE_STAMPS)))
     var ox = dsl.var_f32_const(0.0)
     var oy = dsl.var_f32_const(0.0)
     var oz = dsl.var_f32_const(0.0)
@@ -973,7 +990,7 @@ def emit_foliage_trample_wpo_dsl(
     dsl.begin_loop()
     var i_cur = idx.get()
     dsl.break_if(i_cur.to_f32().ge(cnt))
-    var base = dsl.u32(1) + i_cur * UInt32(FOLIAGE_TRAMPLE_WORDS)
+    var base = t_base + dsl.u32(1) + i_cur * UInt32(FOLIAGE_TRAMPLE_WORDS)
     var cx = b_tramples.load_f32(base)
     var cz = b_tramples.load_f32(base + UInt32(2))
     var rad = max_f(b_tramples.load_f32(base + UInt32(3)), Float32(0.05))
@@ -994,6 +1011,28 @@ def emit_foliage_trample_wpo_dsl(
     idx.set(i_cur + UInt32(1))
     dsl.end_loop()
     return GpuVec3(ox.get(), oy.get(), oz.get())
+
+
+def emit_foliage_screen_door_dither_discard_dsl(
+    mut dsl: ShaderDsl,
+    dissolve_factor: GpuF32,
+    px: GpuU32,
+    py: GpuU32,
+):
+    """4x4 ordered Bayer screen-door dither discard driven by per-instance `dissolve_factor` (`0.0 = opaque`,
+    `1.0 = fully dissolved`, matching `bayer4(x, y)` / `eval_foliage_lod_dither_fade`, #079)."""
+    var bx = px & UInt32(3)
+    var by = py & UInt32(3)
+    var xv = bx ^ by
+    var bayer_u = (
+        ((xv & UInt32(1)) << UInt32(3))
+        | ((by & UInt32(1)) << UInt32(2))
+        | (xv & UInt32(2))
+        | ((by >> UInt32(1)) & UInt32(1))
+    )
+    var thresh = (bayer_u.to_f32() + dsl.f32(0.5)) * dsl.f32(Float32(1.0 / 16.0))
+    var drop = dissolve_factor.gt(Float32(1.0e-5)) & dissolve_factor.ge(thresh)
+    dsl.raw_module()[].discard_if(drop.id)
 
 
 def foliage_stochastic_dissolve_keep(
@@ -1102,7 +1141,7 @@ def foliage_cull_indirect_compute_shader() -> List[UInt32]:
 def foliage_visbuffer_vertex_shader() -> List[UInt32]:
     """Pure-Mojo `ShaderDsl` grass blade vertex shader with non-colliding foliage bindings,
     full 32-bit `blade_id` (no 18-bit wrap below 500K!), GPU `TrampleStamp` WPO, and coherent wind."""
-    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_FOLIAGE_BLADES)
     var b_visible = dsl.buffer[1](BIND_FOLIAGE_VISIBLE)
     var b_tramples = dsl.buffer[1](BIND_FOLIAGE_TRAMPLES)
@@ -1174,13 +1213,16 @@ def foliage_visbuffer_vertex_shader() -> List[UInt32]:
     var gust_wl = dsl.push_f32(7)
     var turb = dsl.f32(0.28)
 
-    var trample_wpo = emit_foliage_trample_wpo_dsl(dsl, b_tramples, base_pos, h_frac)
+    var trample_wpo_cur = emit_foliage_trample_wpo_dsl(dsl, b_tramples, base_pos, h_frac, table_base_word=0)
+    var trample_wpo_prev = emit_foliage_trample_wpo_dsl(
+        dsl, b_tramples, base_pos, h_frac, table_base_word=FOLIAGE_TRAMPLE_PREV_WORD_BASE
+    )
     var wpo_cur = emit_foliage_wind_wpo_dsl(
         dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, time_s
-    ) + trample_wpo
+    ) + trample_wpo_cur
     var wpo_prev = emit_foliage_wind_wpo_dsl(
         dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, prev_time_s
-    ) + trample_wpo
+    ) + trample_wpo_prev
     var mvec = wpo_cur - wpo_prev
 
     var world_p = GpuVec3(
@@ -1223,7 +1265,7 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
       - `push[8..9]`: render_w, render_h
       - `push[10]`: base_visible_offset (0 for LOD0, lod1_base for LOD1)
     """
-    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_FOLIAGE_BLADES)
     var b_visible = dsl.buffer[1](BIND_FOLIAGE_VISIBLE)
     var b_tramples = dsl.buffer[1](BIND_FOLIAGE_TRAMPLES)
@@ -1306,13 +1348,16 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
     var gust_wl = dsl.push_f32(7)
     var turb = dsl.f32(0.28)
 
-    var trample_wpo = emit_foliage_trample_wpo_dsl(dsl, b_tramples, base_pos, h_frac)
+    var trample_wpo_cur = emit_foliage_trample_wpo_dsl(dsl, b_tramples, base_pos, h_frac, table_base_word=0)
+    var trample_wpo_prev = emit_foliage_trample_wpo_dsl(
+        dsl, b_tramples, base_pos, h_frac, table_base_word=FOLIAGE_TRAMPLE_PREV_WORD_BASE
+    )
     var wpo_cur = emit_foliage_wind_wpo_dsl(
         dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, time_s
-    ) + trample_wpo
+    ) + trample_wpo_cur
     var wpo_prev = emit_foliage_wind_wpo_dsl(
         dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, prev_time_s
-    ) + trample_wpo
+    ) + trample_wpo_prev
 
     var world_p = GpuVec3(
         base_pos.x() + rot_x + wpo_cur.x(),
@@ -1374,7 +1419,7 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     """Forward-deferred grass fragment shader writing VSM-shadowed, species-branched two-sided SSS RGB,
     linear Z, analytic wind+trample velocity, and normal XY directly into `buf_hdr_out` (`BIND_FOLIAGE_HDR_OUT`).
     Runs with hardware Reverse-Z early-depth against opaque VisBuffer depth (zero payload collision!)."""
-    var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_globals = dsl.buffer[1](BIND_FOLIAGE_GLOBALS)
     var b_hdr = dsl.buffer[8](BIND_FOLIAGE_HDR_OUT)
     var b_vsm = dsl.buffer[1](BIND_FOLIAGE_VSM_TABLE)
@@ -1390,10 +1435,12 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
 
     var render_w = dsl.push_u32(8)
     var render_h = dsl.push_u32(9)
+    var dissolve_factor = clamp_f(dsl.push_f32(11), Float32(0.0), Float32(1.0))
     var fc = raw[].frag_coord()
     var px = GpuU32(dsl.mod_addr, raw[].saturate_uint(raw[].extract_f(fc, 0)))
     var py = GpuU32(dsl.mod_addr, raw[].saturate_uint(raw[].extract_f(fc, 1)))
     dsl.return_if(px.ge(render_w) | py.ge(render_h))
+    emit_foliage_screen_door_dither_discard_dsl(dsl, dissolve_factor, px, py)
 
     var n_id = raw[].fresh()
     emit(raw[].code, OP_LOAD, raw[].type_vec3, n_id, in_normal[1])

@@ -34,6 +34,7 @@ from flint.platform.vulkan import (
     LAYOUT_TRANSFER_TARGET,
     LAYOUT_UNDEFINED,
     PIPELINE_ALL_COMMANDS,
+    PIPELINE_BOTTOM,
     PIPELINE_COLOR_ATTACHMENT_OUTPUT,
     PIPELINE_COMPUTE,
     PIPELINE_DRAW_INDIRECT,
@@ -437,6 +438,11 @@ struct RgPassNode(Copyable, Movable):
         self.has_callback = has_callback
 
 
+comptime RG_QFOT_NONE: Int = 0
+comptime RG_QFOT_RELEASE: Int = 1  # Producer-queue release barrier (emitted after producer pass, #002)
+comptime RG_QFOT_ACQUIRE: Int = 2  # Consumer-queue acquire barrier (emitted before consumer pass, #002)
+
+
 struct RgBarrierRecord(Copyable, Movable):
     var pass_index: Int
     var resource_id: Int
@@ -454,6 +460,7 @@ struct RgBarrierRecord(Copyable, Movable):
     var buffer_size: Int
     var src_queue_kind: Int
     var dst_queue_kind: Int
+    var qfot_role: Int
 
     def __init__(
         out self,
@@ -473,6 +480,7 @@ struct RgBarrierRecord(Copyable, Movable):
         buffer_size: Int = 0,
         src_queue_kind: Int = RG_QUEUE_GRAPHICS,
         dst_queue_kind: Int = RG_QUEUE_GRAPHICS,
+        qfot_role: Int = RG_QFOT_NONE,
     ):
         self.pass_index = pass_index
         self.resource_id = resource_id
@@ -490,6 +498,7 @@ struct RgBarrierRecord(Copyable, Movable):
         self.buffer_size = buffer_size
         self.src_queue_kind = src_queue_kind
         self.dst_queue_kind = dst_queue_kind
+        self.qfot_role = qfot_role
 
 
 struct AaaGpuPassTiming(Copyable, Movable):
@@ -572,6 +581,8 @@ struct AaaRenderGraph(Movable):
     var ssa_edges: List[RgSsaEdge]
     var merge_groups: List[RgDynamicRenderingMergeGroup]
     var culled_pass_count: Int
+    var qfot_release_barriers_compiled: Int
+    var qfot_acquire_barriers_compiled: Int
 
     def __init__(out self):
         self.resources = List[RgResourceDesc]()
@@ -603,6 +614,8 @@ struct AaaRenderGraph(Movable):
         self.ssa_edges = List[RgSsaEdge]()
         self.merge_groups = List[RgDynamicRenderingMergeGroup]()
         self.culled_pass_count = 0
+        self.qfot_release_barriers_compiled = 0
+        self.qfot_acquire_barriers_compiled = 0
 
     def begin_frame(mut self):
         self.barriers_emitted_last_frame = 0
@@ -883,6 +896,8 @@ struct AaaRenderGraph(Movable):
         self.max_handoff_count = 0
         self.async_compute_handoff_count = 0
         self.aliasing_barriers_compiled = 0
+        self.qfot_release_barriers_compiled = 0
+        self.qfot_acquire_barriers_compiled = 0
 
         var n_res = len(self.resources)
         var n_passes = len(self.passes)
@@ -1314,15 +1329,20 @@ struct AaaRenderGraph(Movable):
         self.aliased_peak_bytes = self.aliased_buf_peak_bytes + self.aliased_img_peak_bytes
 
         # 2. Automatic `VK_KHR_synchronization2` RAW / WAR / WAW hazard barrier synthesis
+        #    with paired producer-release + consumer-acquire QFOT `RgBarrierRecord` entries (#002)
         var last_write_stage = List[Int](length=n_res, fill=0)
         var last_write_access = List[Int](length=n_res, fill=0)
         var last_write_queue = List[Int](length=n_res, fill=RG_QUEUE_GRAPHICS)
+        var last_write_pass = List[Int](length=n_res, fill=-1)
         var synced_stages_q0 = List[Int](length=n_res, fill=0)
         var synced_stages_q1 = List[Int](length=n_res, fill=0)
         var synced_stages_q2 = List[Int](length=n_res, fill=0)
         var read_stages_q0 = List[Int](length=n_res, fill=0)
         var read_stages_q1 = List[Int](length=n_res, fill=0)
         var read_stages_q2 = List[Int](length=n_res, fill=0)
+        var last_read_pass_q0 = List[Int](length=n_res, fill=-1)
+        var last_read_pass_q1 = List[Int](length=n_res, fill=-1)
+        var last_read_pass_q2 = List[Int](length=n_res, fill=-1)
         var last_layout = List[UInt32](length=n_res, fill=LAYOUT_SHADER_READ_ONLY)
         for r in range(n_res):
             if self.resources[r].is_image and self.resources[r].transient:
@@ -1353,6 +1373,30 @@ struct AaaRenderGraph(Movable):
                                     self.max_handoff_count += 1
                                 elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                                     self.async_compute_handoff_count += 1
+                                if last_read_pass_q0[rid] >= 0:
+                                    self.barriers.append(
+                                        RgBarrierRecord(
+                                            last_read_pass_q0[rid],
+                                            rid,
+                                            read_stages_q0[rid],
+                                            0,
+                                            PIPELINE_BOTTOM,
+                                            0,
+                                            True,
+                                            is_img,
+                                            prev_layout,
+                                            tgt_layout,
+                                            False,
+                                            r_vk_buf,
+                                            r_b_off,
+                                            r_b_sz,
+                                            RG_QUEUE_GRAPHICS,
+                                            cur_q,
+                                            RG_QFOT_RELEASE,
+                                        )
+                                    )
+                                    self.qfot_release_barriers_compiled += 1
+                                self.qfot_acquire_barriers_compiled += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -1371,6 +1415,7 @@ struct AaaRenderGraph(Movable):
                                     r_b_sz,
                                     RG_QUEUE_GRAPHICS,
                                     cur_q,
+                                    RG_QFOT_ACQUIRE if xq0 else RG_QFOT_NONE,
                                 )
                             )
                         if read_stages_q1[rid] != 0:
@@ -1380,6 +1425,30 @@ struct AaaRenderGraph(Movable):
                                     self.max_handoff_count += 1
                                 else:
                                     self.async_compute_handoff_count += 1
+                                if last_read_pass_q1[rid] >= 0:
+                                    self.barriers.append(
+                                        RgBarrierRecord(
+                                            last_read_pass_q1[rid],
+                                            rid,
+                                            read_stages_q1[rid],
+                                            0,
+                                            PIPELINE_BOTTOM,
+                                            0,
+                                            True,
+                                            is_img,
+                                            prev_layout,
+                                            tgt_layout,
+                                            False,
+                                            r_vk_buf,
+                                            r_b_off,
+                                            r_b_sz,
+                                            RG_QUEUE_ASYNC_COMPUTE,
+                                            cur_q,
+                                            RG_QFOT_RELEASE,
+                                        )
+                                    )
+                                    self.qfot_release_barriers_compiled += 1
+                                self.qfot_acquire_barriers_compiled += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -1398,12 +1467,37 @@ struct AaaRenderGraph(Movable):
                                     r_b_sz,
                                     RG_QUEUE_ASYNC_COMPUTE,
                                     cur_q,
+                                    RG_QFOT_ACQUIRE if xq1 else RG_QFOT_NONE,
                                 )
                             )
                         if read_stages_q2[rid] != 0:
                             var xq2 = RG_QUEUE_MAX_COMPUTE != cur_q
                             if xq2:
                                 self.max_handoff_count += 1
+                                if last_read_pass_q2[rid] >= 0:
+                                    self.barriers.append(
+                                        RgBarrierRecord(
+                                            last_read_pass_q2[rid],
+                                            rid,
+                                            read_stages_q2[rid],
+                                            0,
+                                            PIPELINE_BOTTOM,
+                                            0,
+                                            True,
+                                            is_img,
+                                            prev_layout,
+                                            tgt_layout,
+                                            False,
+                                            r_vk_buf,
+                                            r_b_off,
+                                            r_b_sz,
+                                            RG_QUEUE_MAX_COMPUTE,
+                                            cur_q,
+                                            RG_QFOT_RELEASE,
+                                        )
+                                    )
+                                    self.qfot_release_barriers_compiled += 1
+                                self.qfot_acquire_barriers_compiled += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -1422,6 +1516,7 @@ struct AaaRenderGraph(Movable):
                                     r_b_sz,
                                     RG_QUEUE_MAX_COMPUTE,
                                     cur_q,
+                                    RG_QFOT_ACQUIRE if xq2 else RG_QFOT_NONE,
                                 )
                             )
                     elif last_write_stage[rid] != 0:
@@ -1432,6 +1527,30 @@ struct AaaRenderGraph(Movable):
                                 self.max_handoff_count += 1
                             else:
                                 self.async_compute_handoff_count += 1
+                            if last_write_pass[rid] >= 0:
+                                self.barriers.append(
+                                    RgBarrierRecord(
+                                        last_write_pass[rid],
+                                        rid,
+                                        last_write_stage[rid],
+                                        last_write_access[rid],
+                                        PIPELINE_BOTTOM,
+                                        0,
+                                        True,
+                                        is_img,
+                                        prev_layout,
+                                        tgt_layout,
+                                        False,
+                                        r_vk_buf,
+                                        r_b_off,
+                                        r_b_sz,
+                                        src_q,
+                                        cur_q,
+                                        RG_QFOT_RELEASE,
+                                    )
+                                )
+                                self.qfot_release_barriers_compiled += 1
+                            self.qfot_acquire_barriers_compiled += 1
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
@@ -1450,6 +1569,7 @@ struct AaaRenderGraph(Movable):
                                 r_b_sz,
                                 src_q,
                                 cur_q,
+                                RG_QFOT_ACQUIRE if xqw else RG_QFOT_NONE,
                             )
                         )
                     elif is_img and prev_layout != tgt_layout and not aliased_img_init[rid]:
@@ -1477,6 +1597,7 @@ struct AaaRenderGraph(Movable):
                     last_write_stage[rid] = dst_st
                     last_write_access[rid] = dst_ac
                     last_write_queue[rid] = cur_q
+                    last_write_pass[rid] = p_idx
                     if is_img:
                         last_layout[rid] = tgt_layout
                     synced_stages_q0[rid] = 0
@@ -1485,6 +1606,9 @@ struct AaaRenderGraph(Movable):
                     read_stages_q0[rid] = 0
                     read_stages_q1[rid] = 0
                     read_stages_q2[rid] = 0
+                    last_read_pass_q0[rid] = -1
+                    last_read_pass_q1[rid] = -1
+                    last_read_pass_q2[rid] = -1
                 else:
                     if last_write_stage[rid] != 0:
                         var need_barrier = False
@@ -1508,6 +1632,30 @@ struct AaaRenderGraph(Movable):
                                     self.max_handoff_count += 1
                                 else:
                                     self.async_compute_handoff_count += 1
+                                if last_write_pass[rid] >= 0:
+                                    self.barriers.append(
+                                        RgBarrierRecord(
+                                            last_write_pass[rid],
+                                            rid,
+                                            last_write_stage[rid],
+                                            last_write_access[rid],
+                                            PIPELINE_BOTTOM,
+                                            0,
+                                            True,
+                                            is_img,
+                                            prev_layout,
+                                            tgt_layout,
+                                            False,
+                                            r_vk_buf,
+                                            r_b_off,
+                                            r_b_sz,
+                                            src_q,
+                                            cur_q,
+                                            RG_QFOT_RELEASE,
+                                        )
+                                    )
+                                    self.qfot_release_barriers_compiled += 1
+                                self.qfot_acquire_barriers_compiled += 1
                             self.barriers.append(
                                 RgBarrierRecord(
                                     p_idx,
@@ -1526,6 +1674,7 @@ struct AaaRenderGraph(Movable):
                                     r_b_sz,
                                     src_q,
                                     cur_q,
+                                    RG_QFOT_ACQUIRE if xqr else RG_QFOT_NONE,
                                 )
                             )
                     elif is_img and not self.resources[rid].transient:
@@ -1556,10 +1705,13 @@ struct AaaRenderGraph(Movable):
                         last_layout[rid] = tgt_layout
                     if cur_q == RG_QUEUE_GRAPHICS:
                         read_stages_q0[rid] |= dst_st
+                        last_read_pass_q0[rid] = p_idx
                     elif cur_q == RG_QUEUE_ASYNC_COMPUTE:
                         read_stages_q1[rid] |= dst_st
+                        last_read_pass_q1[rid] = p_idx
                     else:
                         read_stages_q2[rid] |= dst_st
+                        last_read_pass_q2[rid] = p_idx
 
         # 3. Multi-queue `RgCommandBatch` splits across Graphics, Async Compute & MAX GPU timeline semaphores,
         #    with exact `ssa_edges`-derived `wait_batch_mask` / `signal_batch_mask` for cross-queue overlap!
@@ -1670,19 +1822,23 @@ struct AaaRenderGraph(Movable):
         compute_family: UInt32 = 0,
         include_images: Bool = True,
     ) -> VkBarrierBatch:
-        """Builds a single coalesced `VkBarrierBatch` (`VkDependencyInfo`) for all barriers before `pass_index`."""
+        """Builds a single coalesced `VkBarrierBatch` (`VkDependencyInfo`) for all pre-pass barriers
+        (including cross-queue consumer-acquire QFOT barriers, skipping producer-release barriers) before `pass_index`."""
         var batch = VkBarrierBatch()
         for b in self.barriers:
-            if b.pass_index != pass_index:
+            if b.pass_index != pass_index or b.qfot_role == RG_QFOT_RELEASE:
                 continue
             var sq = VK_QUEUE_FAMILY_IGNORED
             var dq = VK_QUEUE_FAMILY_IGNORED
             if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind:
                 sq = self._queue_family_for_kind(b.src_queue_kind, graphics_family, compute_family)
                 dq = self._queue_family_for_kind(b.dst_queue_kind, graphics_family, compute_family)
-                if sq == VK_QUEUE_FAMILY_IGNORED or dq == VK_QUEUE_FAMILY_IGNORED:
+                if sq == VK_QUEUE_FAMILY_IGNORED or dq == VK_QUEUE_FAMILY_IGNORED or sq == dq:
                     sq = VK_QUEUE_FAMILY_IGNORED
                     dq = VK_QUEUE_FAMILY_IGNORED
+            var is_distinct_qfot_acq = (b.qfot_role == RG_QFOT_ACQUIRE) and (sq != dq)
+            var b_src_st = PIPELINE_TOP if is_distinct_qfot_acq else b.src_stage
+            var b_src_ac = 0 if is_distinct_qfot_acq else b.src_access
             if b.is_image_barrier:
                 if not include_images:
                     continue
@@ -1690,8 +1846,8 @@ struct AaaRenderGraph(Movable):
                 if res.vk_image != 0:
                     var old_l = LAYOUT_UNDEFINED if b.is_aliasing_barrier else res.image_layout
                     if old_l != b.new_layout or b.is_aliasing_barrier or sq != dq:
-                        var eff_src_stage = PIPELINE_TOP if old_l == LAYOUT_UNDEFINED else b.src_stage
-                        var eff_src_access = 0 if old_l == LAYOUT_UNDEFINED else b.src_access
+                        var eff_src_stage = PIPELINE_TOP if old_l == LAYOUT_UNDEFINED else b_src_st
+                        var eff_src_access = 0 if old_l == LAYOUT_UNDEFINED else b_src_ac
                         batch.add_image(
                             res.vk_image,
                             old_l,
@@ -1709,11 +1865,11 @@ struct AaaRenderGraph(Movable):
                             dq,
                         )
                     elif b.old_layout != LAYOUT_UNDEFINED:
-                        batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+                        batch.add_memory(b_src_st, b_src_ac, b.dst_stage, b.dst_access)
                 else:
-                    batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+                    batch.add_memory(b_src_st, b_src_ac, b.dst_stage, b.dst_access)
             elif b.is_aliasing_barrier:
-                batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+                batch.add_memory(b_src_st, b_src_ac, b.dst_stage, b.dst_access)
             else:
                 var rid = b.resource_id
                 var buf_h = b.buffer_handle if b.buffer_handle != 0 else self.resources[rid].vk_buffer
@@ -1722,15 +1878,68 @@ struct AaaRenderGraph(Movable):
                     var b_sz = b.buffer_size if b.buffer_handle != 0 else (
                         self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes
                     )
-                    batch.add_buffer(buf_h, b_off, b_sz, b.src_stage, b.src_access, b.dst_stage, b.dst_access, sq, dq)
+                    batch.add_buffer(buf_h, b_off, b_sz, b_src_st, b_src_ac, b.dst_stage, b.dst_access, sq, dq)
                 else:
-                    batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
+                    batch.add_memory(b_src_st, b_src_ac, b.dst_stage, b.dst_access)
+        return batch^
+
+    def build_pass_release_barrier_batch(
+        self,
+        pass_index: Int,
+        graphics_family: UInt32 = 0,
+        compute_family: UInt32 = 0,
+        include_images: Bool = True,
+    ) -> VkBarrierBatch:
+        """Builds a coalesced `VkBarrierBatch` for all post-pass cross-queue producer-release QFOT barriers
+        emitted after `pass_index` when `graphics_family != compute_family` (#002)."""
+        var batch = VkBarrierBatch()
+        for b in self.barriers:
+            if b.pass_index != pass_index or b.qfot_role != RG_QFOT_RELEASE:
+                continue
+            var sq = self._queue_family_for_kind(b.src_queue_kind, graphics_family, compute_family)
+            var dq = self._queue_family_for_kind(b.dst_queue_kind, graphics_family, compute_family)
+            if sq == VK_QUEUE_FAMILY_IGNORED or dq == VK_QUEUE_FAMILY_IGNORED or sq == dq:
+                continue
+            if b.is_image_barrier:
+                if not include_images:
+                    continue
+                ref res = self.resources[b.resource_id]
+                if res.vk_image != 0:
+                    batch.add_image(
+                        res.vk_image,
+                        res.image_layout,
+                        b.new_layout,
+                        b.src_stage,
+                        b.src_access,
+                        PIPELINE_BOTTOM,
+                        0,
+                        res.image_aspect,
+                        0,
+                        res.image_mip_levels,
+                        0,
+                        res.image_layers,
+                        sq,
+                        dq,
+                    )
+            else:
+                var rid = b.resource_id
+                var buf_h = b.buffer_handle if b.buffer_handle != 0 else self.resources[rid].vk_buffer
+                if buf_h != 0:
+                    var b_off = b.buffer_offset if b.buffer_handle != 0 else self.resources[rid].bind_offset
+                    var b_sz = b.buffer_size if b.buffer_handle != 0 else (
+                        self.resources[rid].bind_size if self.resources[rid].bind_size > 0 else self.resources[rid].size_bytes
+                    )
+                    batch.add_buffer(buf_h, b_off, b_sz, b.src_stage, b.src_access, PIPELINE_BOTTOM, 0, sq, dq)
         return batch^
 
     def _advance_pass_image_layouts(mut self, pass_index: Int):
         """Updates tracked `RgResourceDesc.image_layout` after emitting `include_images=True` barriers."""
         for i in range(len(self.barriers)):
-            if self.barriers[i].pass_index == pass_index and self.barriers[i].is_image_barrier:
+            if (
+                self.barriers[i].pass_index == pass_index
+                and self.barriers[i].qfot_role != RG_QFOT_RELEASE
+                and self.barriers[i].is_image_barrier
+            ):
                 var rid = self.barriers[i].resource_id
                 if rid >= 0 and rid < len(self.resources) and self.resources[rid].vk_image != 0:
                     self.resources[rid].image_layout = self.barriers[i].new_layout

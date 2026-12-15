@@ -633,7 +633,7 @@ def impostor_visbuffer_vertex_shader() -> List[UInt32]:
       - `push[8]`: bindless_depth_slot (UInt32, >= AAA_MAX_BINDLESS uses slot 3)
       - `push[9]`: parallax_scale_f32 (Float32, default 0.18 when 0)
     """
-    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_inst = dsl.buffer[AAA_INSTANCE_WORDS](BIND_AAA_INSTANCES)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
 
@@ -732,6 +732,7 @@ def impostor_visbuffer_fragment_shader() -> List[UInt32]:
         exec_model=MODEL_FRAGMENT,
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
+         ir_only=False,
     )
     var b_mats = dsl.buffer[AAA_MATERIAL_WORDS](BIND_AAA_MATERIALS)
     var raw = dsl.raw_module()
@@ -843,7 +844,7 @@ def impostor_vsm_shadow_vertex_shader() -> List[UInt32]:
     Push[0]=first_inst, Push[1]=grid_n, Push[2]=radius, Push[3]=cov_slot, Push[4]=cascade_idx,
     Push[5]=depth_slot, Push[6]=parallax_scale.
     """
-    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_inst = dsl.buffer[AAA_INSTANCE_WORDS](BIND_AAA_INSTANCES)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
 
@@ -913,6 +914,7 @@ def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
         exec_model=MODEL_FRAGMENT,
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
+         ir_only=False,
     )
     var raw = dsl.raw_module()
     var bindless_arr = raw[].bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)

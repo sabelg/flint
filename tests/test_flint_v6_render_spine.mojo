@@ -47,6 +47,7 @@ from flint.platform.vulkan import (
     VkBarrierBatch,
     VulkanAccelStruct,
     VulkanGpu,
+    VulkanImage,
     put32,
     put64,
 )
@@ -69,10 +70,13 @@ from flint.render.aaa_3dgs import (
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.meshlet import (
     AaaGeometryPool,
+    FLVM_PAGE_HEADER_WORDS,
     PackedMeshletBuffer,
     clusterize_triangles,
     export_packed_meshlet_buffer_gpu_words,
     pack_clusterized_meshlets,
+    pack_flvm_page_words,
+    unpack_flvm_page_corner_positions,
     unpack_packed_meshlet_positions,
     weld_positions,
 )
@@ -90,11 +94,14 @@ from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_composit
 from flint.render.aaa_visbuffer import (
     AAA_IMPOSTOR_MESHLET_SENTINEL,
     AAA_IMPOSTOR_VIS_ML_P1,
+    AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_MAX_PACKED_MESHLET_ID,
     AAA_PUSH_WORDS,
     AAA_SDF_CHUNK_MAX_TRIS,
     aaa_sdf_chunk_indirect_shader,
     forward_alpha_surface_vertex_shader,
+    visbuffer_alphamask_fragment_shader,
+    visbuffer_alphamask_vertex_shader,
     visbuffer_packed_meshlet_vertex_shader,
     visbuffer_sw_micro_tri_merge_fragment_shader,
     visbuffer_sw_micro_tri_raster_shader,
@@ -109,6 +116,8 @@ from flint.render.aaa_clustered_lights import (
     restir_di_spatial_reuse_shader,
 )
 from flint.render.aaa_foliage_field import (
+    FOLIAGE_TRAMPLE_PREV_WORD_BASE,
+    FOLIAGE_TRAMPLE_TOTAL_WORDS,
     FoliageFieldSystem,
     TrampleStamp,
     foliage_cull_indirect_compute_shader,
@@ -192,10 +201,13 @@ from flint.render.aaa_post_tsr import (
     aaa_display_tonemap_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
+    camera_optics_coc_scale_px,
     hdr_composite_ui_paper_white_cpu,
     hdr_display_encode_cpu,
     tsr_v4_mip_bias,
 )
+from flint.camera.physical import CameraOpticsPacket
+from flint.render.sota_gi_world_cache import SOTA_GI_MODE_PATH, SotaGiSettings
 from flint.render.aaa_pathtrace import (
     AAA_PT_FLAG_DEMOD_ALBEDO,
     aaa_pathtrace_shader,
@@ -203,6 +215,8 @@ from flint.render.aaa_pathtrace import (
 )
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
+    RG_QFOT_ACQUIRE,
+    RG_QFOT_RELEASE,
     RG_QUEUE_ASYNC_COMPUTE,
     RG_QUEUE_GRAPHICS,
     RG_USAGE_COLOR_ATT_WRITE,
@@ -247,7 +261,13 @@ from flint.render.octa_impostor import (
 )
 from flint.render.plugin import MeshRendererComponent, RenderPlugin, RenderPluginStateResource
 from flint.render.render_world import RenderInstancePacket, ScalableRenderer
-from flint.render.sota_ml_denoise import SOTA_ML_MODE_PT_DENOISE, SotaMlWeights, sota_ml_atrous_shader
+from flint.render.sota_ml_denoise import (
+    SOTA_ML_MODE_PT_DENOISE,
+    SotaMlWeights,
+    sota_ml_atrous_shader,
+    sota_ml_fused_shader,
+    sota_ml_temporal_shader,
+)
 from flint.render.sota_ml_upscale import SotaMlUpFrame, SotaMlUpWeights, sota_ml_upscale_cpu_pixel, sota_ml_upscale_shader
 from flint.platform.vulkan import get32
 from flint.app.engine_app import AppConfig, EngineApp
@@ -2100,24 +2120,60 @@ def test_pillar15_v15_production_cutover() raises:
     assert_true(ren.last_local_vsm_regions >= 1, "v15 #006: live local-light VSM shadow region allocated")
     assert_true(ren.tsr4_history_valid, "v15 #007: TSR4 temporal history valid after frame 0")
 
-    # #007 DRS: set_render_scale(0.75) MUST preserve output-res TSR4 temporal history!
+    # #007 DRS: set_render_scale(0.75) MUST preserve output-res TSR4 temporal history AND run active-weight ML upscale!
+    var ml_w = SotaMlUpWeights(8)
+    for wi in range(len(ml_w.data)):
+        ml_w.set(wi, Float32(0.05) if (wi & 1) == 0 else Float32(-0.03))
+    ren.sota_ml_up.set_weights(ml_w.copy())
+    ren.enable_ml_upscale = True
+    ren.tsr_sharpness = Float32(0.0)
     assert_true(ren.set_render_scale(Float32(0.75)), "v15 #007: DRS set_render_scale(0.75) succeeded")
     assert_true(ren.tsr4_history_valid, "v15 #007: DRS set_render_scale preserved tsr4_history_valid")
     ren.begin_frame(cam_eye, cam_tgt)
     ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
     assert_true(ren.render_frame(capture_readback=True), "v15 #007: DRS post-scale frame 1 ok")
+    assert_true(ren.sota_ml_up.ran_last_frame, "v16 #007/#011: active-weight SotaMlUpscaler executed on live DRS frame")
+    assert_true(
+        ren.sota_ml_up.cap_buf.cpu_address != 0 and ren.sota_ml_up.post_cap_buf.cpu_address != 0,
+        "v16 #007/#011: live pre- & post-resolve ML upscale captures available",
+    )
+    # Also run one reset-history active-weight ML-upscale frame so `sota_ml_upscale_cpu_pixel(ml_w, hist_on=False)`
+    # matches the live GPU post-resolve output pixel-for-pixel across multiple output coordinates!
+    ren.invalidate_temporal_history()
+    ren.tsr4_history_valid = False
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
+    assert_true(ren.render_frame(capture_readback=True), "v16 #011: active-weight ML-upscale reset parity frame ok")
+    assert_true(ren.sota_ml_up.ran_last_frame, "v16 #011: active-weight ML-upscale executed on parity frame")
     var cap_w = ren.render_w
     var cap_h = ren.render_h
     var cap_addr = ren.sota_ml_up.cap_buf.cpu_address
-    assert_true(cap_addr != 0, "v15 #007: live DRS GPU HDR capture available")
+    var post_addr = ren.sota_ml_up.post_cap_buf.cpu_address
     var f_cpu = SotaMlUpFrame(cap_w, cap_h, ren.output_w, ren.output_h)
     f_cpu.hist_on = False
+    f_cpu.sharp = Float32(0.0)
+    f_cpu.jx = Float32(0.0)
+    f_cpu.jy = Float32(0.0)
     for pi in range(cap_w * cap_h):
         for ch in range(8):
             f_cpu.hdr[pi * 8 + ch] = bitcast[DType.float32](get32(cap_addr + (pi * 8 + ch) * 4))
-    var up_px = sota_ml_upscale_cpu_pixel(SotaMlUpWeights(8), f_cpu, ren.output_w // 2, ren.output_h // 2)
-    var gpu_c = f_cpu.hdr[((cap_h // 2) * cap_w + (cap_w // 2)) * 8 + 0]
-    assert_true(isfinite(up_px[0]) and abs(up_px[0] - gpu_c) < Float32(1.5), "v15 #007: live GPU-vs-CPU TSR4/ML parity matches")
+    var sample_xs = [ren.output_w // 4, ren.output_w // 2, (ren.output_w * 3) // 4]
+    var sample_ys = [ren.output_h // 4, ren.output_h // 2, (ren.output_h * 3) // 4]
+    for si in range(3):
+        var sx = sample_xs[si]
+        var sy = sample_ys[si]
+        var up_px = sota_ml_upscale_cpu_pixel(ml_w, f_cpu, sx, sy)
+        var post_i = (sy * ren.output_w + sx) * 8
+        var post_r = bitcast[DType.float32](get32(post_addr + (post_i + 0) * 4))
+        var post_g = bitcast[DType.float32](get32(post_addr + (post_i + 1) * 4))
+        var post_b = bitcast[DType.float32](get32(post_addr + (post_i + 2) * 4))
+        assert_true(
+            isfinite(up_px[0]) and isfinite(post_r)
+            and abs(up_px[0] - post_r) < Float32(0.25)
+            and abs(up_px[1] - post_g) < Float32(0.25)
+            and abs(up_px[2] - post_b) < Float32(0.25),
+            "v16 #011: active-weight ML-upscale live GPU post-resolve parity matches CPU reference",
+        )
 
     # #083: Enable live ML image post-process hook in render_frame (safe graceful pass even without CUDA/MAX surface interop)
     ren.enable_ml_image_filter = True
@@ -2127,6 +2183,161 @@ def test_pillar15_v15_production_cutover() raises:
     ren.shutdown()
 
     print("  [PASS] Pillar 15: v15-A Production Cutover (#001 #065 #077 #008 #010 #006 #007 #011 #012 #013 #015 #083)")
+
+
+def test_pillar16_v16_last_mile_cutover() raises:
+    # 1. #065 & #003: Live default `packed_primary=True` on FlintAaaVulkanRenderer, aligned FLVM 8-word page-pool ABI,
+    #    and `AAA_INSTANCE_FLVM_PAGE_BIT` emission via RenderInstancePacket -> draw_instance
+    var mb16 = MeshBuilder()
+    mb16.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), bevel=0.02)
+    var box16 = mb16^.finish()
+    var pg = pack_flvm_page_words(box16)
+    assert_true(len(pg[0]) > FLVM_PAGE_HEADER_WORDS and pg[1] > 0 and pg[2] > 0, "v16 #003: pack_flvm_page_words emits 8-word header + micro-indices + quantized verts")
+    assert_equal(Int(pg[0][7]), FLVM_PAGE_HEADER_WORDS * 4, "v16 #003: mi_byte_off == 32 (8-word header)")
+    assert_true(Int(pg[0][6]) >= FLVM_PAGE_HEADER_WORDS, "v16 #003: vtx_word_off follows micro-indices")
+    var decoded_corners = unpack_flvm_page_corner_positions(pg[0], pg[1])
+    assert_equal(len(decoded_corners), pg[1] * 3, "v16 #003: unpack_flvm_page_corner_positions decodes all triangle corners")
+    for ci in range(min(len(decoded_corners), len(box16.indices))):
+        var vi = box16.indices[ci]
+        var ref_p = Vec3(box16.positions[vi * 3], box16.positions[vi * 3 + 1], box16.positions[vi * 3 + 2])
+        assert_true(
+            (decoded_corners[ci] - ref_p).length() < Float32(0.01),
+            "v16 #003: FLVM page-pool vertex dequantization matches source mesh within 16-bit precision",
+        )
+
+    # 2. #001 & #002: CommandRecorder overflow-slab fallback + write_timestamp/transition_image/copy_to_image/bind+draw
+    #    helpers, and AaaRenderGraph paired cross-queue QFOT release + acquire barriers
+    var rec16 = CommandRecorder()
+    var first_p = rec16.scratch(2048)
+    var over_p = rec16.scratch(rec16.arena_capacity + 4096)
+    assert_true(first_p != 0 and over_p != 0, "v16 #001: CommandRecorder.scratch allocates primary + overflow slab")
+    assert_true(rec16.overflow_allocs >= 1, "v16 #001: CommandRecorder.scratch tracked overflow-slab fallback")
+    var dummy_img = VulkanImage()
+    rec16.write_timestamp(0)
+    rec16.transition_image(dummy_img, LAYOUT_GENERAL, PIPELINE_COMPUTE, 0, PIPELINE_COMPUTE, 0)
+    rec16.copy_to_image(GpuBuffer(), 0, dummy_img, 16, 16)
+    rec16.bind_descriptor_set(0, 0, 0)
+    rec16.bind_compute_pipeline(0, 0, 0)
+    rec16.bind_and_draw(0, 0, 0, 3)
+    rec16.bind_and_draw_indexed(0, 0, 0, GpuBuffer(), 3)
+    rec16.rewind()
+    assert_equal(len(rec16.overflow_slabs), 0, "v16 #001: CommandRecorder.rewind frees overflow slabs cleanly")
+
+    var g16 = AaaRenderGraph()
+    var r_cross = g16.add_resource("CrossQueueBuf", 4096, transient=True, is_image=False)
+    g16.resources[r_cross].vk_buffer = 0x1234
+    var r_out16 = g16.add_resource("OutCross", 4096, transient=False, is_image=False, exported=True)
+    var w_cross = g16.ssa_write(r_cross, RG_USAGE_COMPUTE_WRITE)
+    var w_out16 = g16.ssa_write(r_out16, RG_USAGE_COMPUTE_WRITE)
+    var acc_prod = List[RgResourceAccess]()
+    acc_prod.append(w_cross[0].copy())
+    var p_prod = g16.add_pass_ssa("AsyncProducer", acc_prod, RG_QUEUE_ASYNC_COMPUTE)
+    var acc_cons = List[RgResourceAccess]()
+    acc_cons.append(g16.ssa_read(w_cross[1], RG_USAGE_COMPUTE_READ))
+    acc_cons.append(w_out16[0].copy())
+    var p_cons = g16.add_pass_ssa("GfxConsumer", acc_cons, RG_QUEUE_GRAPHICS)
+    assert_true(g16.compile(), "v16 #002: cross-queue AaaRenderGraph compiled")
+    assert_true(
+        g16.qfot_release_barriers_compiled >= 1 and g16.qfot_acquire_barriers_compiled == g16.qfot_release_barriers_compiled,
+        "v16 #002: AaaRenderGraph.compile emitted paired QFOT release and acquire barriers",
+    )
+    var found_rel = False
+    var found_acq = False
+    for bi in range(len(g16.barriers)):
+        if g16.barriers[bi].qfot_role == RG_QFOT_RELEASE:
+            found_rel = True
+        elif g16.barriers[bi].qfot_role == RG_QFOT_ACQUIRE:
+            found_acq = True
+    assert_true(found_rel and found_acq, "v16 #002: RG_QFOT_RELEASE and RG_QFOT_ACQUIRE records both present")
+    var rel_batch = g16.build_pass_release_barrier_batch(p_prod, graphics_family=0, compute_family=1, include_images=True)
+    var acq_batch = g16.build_pass_barrier_batch(p_cons, graphics_family=0, compute_family=1, include_images=True)
+    assert_true(
+        len(rel_batch.buffer_barriers) >= 1 and rel_batch.buffer_barriers[0].src_queue_family == UInt32(1) and rel_batch.buffer_barriers[0].dst_queue_family == UInt32(0),
+        "v16 #002: build_pass_release_barrier_batch emits QFOT release (1 -> 0)",
+    )
+    assert_true(
+        len(acq_batch.buffer_barriers) >= 1 and acq_batch.buffer_barriers[0].src_queue_family == UInt32(1) and acq_batch.buffer_barriers[0].dst_queue_family == UInt32(0),
+        "v16 #002: build_pass_barrier_batch emits paired QFOT acquire (1 -> 0)",
+    )
+
+    # 3. #010, #011, #015, #079: SVGF history cap + PT 1-spp temporal reprojection + Foliage prev_trample_stamps + dissolve SPIR-V
+    var gi_s = SotaGiSettings()
+    gi_s.cur_scale = 2
+    assert_true(gi_s.svgf_history_cap(SOTA_GI_MODE_PATH, False) >= Float32(24.0), "v16 #010: SotaGiSettings.svgf_history_cap half-res extended cap")
+    assert_equal(gi_s.svgf_history_cap(SOTA_GI_MODE_PATH, True), Float32(0.0), "v16 #010: SotaGiSettings.svgf_history_cap resets to default on light change")
+    _assert_spv_valid(svgf_temporal_reproject_shader(), "v16 #010: svgf_temporal_reproject_shader(push_f32(6) hist_cap)")
+    _assert_spv_valid(sota_ml_temporal_shader(), "v16 #011: sota_ml_temporal_shader(1-spp PT MV reprojection)")
+    _assert_spv_valid(sota_ml_fused_shader[8, 8](SotaMlWeights(3, 8), False), "v16 #011: sota_ml_fused_shader(1-spp PT MV reprojection)")
+    _assert_spv_valid(foliage_forward_vertex_shader(), "v16 #015: foliage_forward_vertex_shader(prev_trample_stamps)")
+    _assert_spv_valid(foliage_forward_fragment_shader(), "v16 #079: foliage_forward_fragment_shader(screen-door dissolve)")
+    _assert_spv_valid(visbuffer_alphamask_vertex_shader(), "v16 #079: visbuffer_alphamask_vertex_shader(instance_param dissolve)")
+    _assert_spv_valid(visbuffer_alphamask_fragment_shader(), "v16 #079: visbuffer_alphamask_fragment_shader(Bayer dissolve)")
+
+    var fsys = FoliageFieldSystem()
+    _ = fsys.push_trample_stamp(TrampleStamp.make(Vec3(1.0, 0.0, 2.0), radius=Float32(1.2), strength=Float32(0.8)))
+    fsys.step_wind(Float32(0.016))
+    _ = fsys.push_trample_stamp(TrampleStamp.make(Vec3(1.5, 0.0, 2.5), radius=Float32(1.2), strength=Float32(0.9)))
+    var tw = fsys.pack_tramples_words()
+    assert_equal(len(tw), FOLIAGE_TRAMPLE_TOTAL_WORDS, "v16 #015: pack_tramples_words packs current + prev stamps")
+    assert_true(tw[0] >= UInt32(1) and tw[FOLIAGE_TRAMPLE_PREV_WORD_BASE] >= UInt32(1), "v16 #015: both current & prev_trample_stamps populated")
+
+    # 4. #096: Direct CameraOpticsPacket consumption & ScalableRenderer else-reset
+    var opt16 = CameraOpticsPacket()
+    opt16.use_physical_lens = True
+    opt16.focal_length_mm = Float32(85.0)
+    opt16.aperture_fstop = Float32(2.0)
+    opt16.focus_distance_m = Float32(4.0)
+    opt16.vignette_intensity = Float32(0.35)
+    assert_true(camera_optics_coc_scale_px(opt16, 1080) > Float32(0.0), "v16 #096: camera_optics_coc_scale_px positive")
+
+    # 5. Live Vulkan Renderer verification: #065 packed_primary live default, #003 FLVM page bit, #007 Zero-Stall DRS!
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v16: live Vulkan renderer active")
+    assert_true(ren.geom.packed_primary, "v16 #065: FlintAaaVulkanRenderer defaults to AaaGeometryPool(packed_primary=True)")
+    ren.enable_rt_shadows = False
+    ren.enable_rt_reflections = False
+    ren.enable_rt_gi = False
+    ren.enable_vsm = False
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.6, 0.7, 0.8), roughness=Float32(0.4), metallic=Float32(0.1)))
+    var me0 = ren.add_mesh(box16, mat0, build_lods=False)
+    assert_true(me0.meshlet_count > 0, "v16 #065: packed_primary add_mesh cooked meshlets")
+    assert_equal(len(ren.geom.vertex_words), 0, "v16 #065: packed_primary live default deferred 48 B/vert allocation on add_mesh")
+    assert_true(ren.geom.packed_primary_deferred_bytes > 0, "v16 #065: deferred 48 B/vert savings recorded on live renderer")
+
+    # Render frame 0 with pure packed-primary mesh + one FLVM page-pool instance -> zero 48B unpack + FLVM bit emitted!
+    ren.camera_optics = opt16
+    ren.camera_aperture_blades = 7
+    ren.camera_blade_curvature = Float32(0.25)
+    ren.tsr_history_weight = Float32(0.85)
+    ren.begin_frame(Vec3(0.0, 1.2, 4.0), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    ren.draw_instance(-1, Mat4(), material_override=mat0, flvm_page_slot=0)
+    assert_true(ren.render_frame(capture_readback=True), "v16 #065/#003: packed-primary + FLVM frame 0 ok")
+    assert_equal(len(ren.geom.vertex_words), 0, "v16 #065: pure packed-primary frame kept 48 B/vert vertex_words at 0 bytes!")
+    assert_true(ren.last_flvm_instances_emitted >= 1, "v16 #003: AAA_INSTANCE_FLVM_PAGE_BIT instance emitted")
+    assert_true(ren.tsr4_history_valid, "v16 #007: TSR4 history valid before zero-stall DRS")
+
+    # #007 Zero-Stall DRS: backing images allocated at output_w x output_h -> ZERO reallocation & ZERO handle change!
+    var h_vis = ren.vis_img.image
+    var h_dep = ren.depth_img.image
+    var h_hiz = ren.hiz_img.image
+    var h_cur = ren.tsr4_cur_img.image
+    var h_meta = ren.tsr4_meta_img.image
+    assert_true(ren.set_render_scale(Float32(0.75)), "v16 #007: zero-stall DRS set_render_scale(0.75) succeeded")
+    assert_true(ren.drs_zero_stall_transitions >= 1, "v16 #007: zero-stall DRS fast-path taken (zero vk.wait_idle)")
+    assert_equal(ren.vis_img.image, h_vis, "v16 #007: vis_img handle preserved (zero reallocation)")
+    assert_equal(ren.depth_img.image, h_dep, "v16 #007: depth_img handle preserved (zero reallocation)")
+    assert_equal(ren.hiz_img.image, h_hiz, "v16 #007: hiz_img handle preserved (zero reallocation)")
+    assert_equal(ren.tsr4_cur_img.image, h_cur, "v16 #007: tsr4_cur_img handle preserved (zero reallocation)")
+    assert_equal(ren.tsr4_meta_img.image, h_meta, "v16 #007: tsr4_meta_img handle preserved (zero reallocation)")
+    assert_true(ren.render_w < ren.output_w and ren.render_h < ren.output_h, "v16 #007: active render subrect scaled")
+    assert_true(ren.tsr4_history_valid, "v16 #007: TSR4 temporal history preserved across zero-stall DRS")
+    ren.begin_frame(Vec3(0.0, 1.2, 4.0), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v16 #007: post zero-stall DRS frame 1 ok")
+    ren.shutdown()
+
+    print("  [PASS] Pillar 16: v16-A Last-Mile Cutover (#065 #003 #001 #002 #005 #007 #010 #011 #015 #079 #004 #016 #096)")
 
 
 def main() raises:
@@ -2146,4 +2357,5 @@ def main() raises:
     test_pillar13_v13_final_activation_and_deletion()
     test_pillar14_v14_production_cutover()
     test_pillar15_v15_production_cutover()
-    print("=== ALL 15 Flint v6..v15 Render Spine Pillars PASSED ===")
+    test_pillar16_v16_last_mile_cutover()
+    print("=== ALL 16 Flint v6..v16 Render Spine Pillars PASSED ===")

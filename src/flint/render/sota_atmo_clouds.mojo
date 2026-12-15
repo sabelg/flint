@@ -896,7 +896,7 @@ def cloud_march_cpu(
 def sota_cloud_march_shader() -> List[UInt32]:
     """Push: 0 cw, 1 ch, 2 div, 3 cur_off, 4 prev_off, 5 trans_off, 6 ap_off, 7 base_off, 8 detail_off,
     9 weather_off, 10 render_w, 11 render_h, 12 ap_max (f32 km). Output per cloud pixel: S' rgb, T (2 = no sky)."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer[1](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)

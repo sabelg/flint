@@ -210,20 +210,32 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var sdy = s.fsub(fy_raw, near_y)
     var sub_d2 = s.nmin(s.float(1.0), s.fma(sdx, sdx, s.fmul(sdy, sdy)))
 
-    var u_cur = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
-    var v_cur = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
+    var u_norm = s.nclamp(s.fma(jit_x_px, inv_rw, u), s.float(0.0), s.float(1.0))
+    var v_norm = s.nclamp(s.fma(s.fneg(jit_y_px), inv_rh, v), s.float(0.0), s.float(1.0))
+    var drs_sx = s.fmul(frw, inv_ow)
+    var drs_sy = s.fmul(frh, inv_oh)
+    var u_lo = s.fmul(s.float(0.5), inv_ow)
+    var v_lo = s.fmul(s.float(0.5), inv_oh)
+    var u_hi = s.nmax(u_lo, s.fmul(s.fsub(frw, s.float(0.5)), inv_ow))
+    var v_hi = s.nmax(v_lo, s.fmul(s.fsub(frh, s.float(0.5)), inv_oh))
+    var u_cur = s.nclamp(s.fmul(u_norm, drs_sx), u_lo, u_hi)
+    var v_cur = s.nclamp(s.fmul(v_norm, drs_sy), v_lo, v_hi)
     var uv_cur = s.vec2(u_cur, v_cur)
+    var u_l = s.nclamp(s.fsub(u_cur, inv_ow), u_lo, u_hi)
+    var u_r = s.nclamp(s.fadd(u_cur, inv_ow), u_lo, u_hi)
+    var v_t = s.nclamp(s.fsub(v_cur, inv_oh), v_lo, v_hi)
+    var v_b = s.nclamp(s.fadd(v_cur, inv_oh), v_lo, v_hi)
 
-    # 3x3 hardware-bilinear neighborhood around unjittered current pixel
+    # 3x3 hardware-bilinear neighborhood around unjittered current pixel inside active DRS subrect (#007)
     var c_mid = s.sample_2d_lod(tex_cur, uv_cur, s.float(0.0))
-    var c_l = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), v_cur), s.float(0.0))
-    var c_r = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), v_cur), s.float(0.0))
-    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, s.fadd(v_cur, inv_rh)), s.float(0.0))
-    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fsub(v_cur, inv_rh)), s.float(0.0))
-    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(s.fsub(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
-    var c_br = s.sample_2d_lod(tex_cur, s.vec2(s.fadd(u_cur, inv_rw), s.fadd(v_cur, inv_rh)), s.float(0.0))
+    var c_l = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_cur), s.float(0.0))
+    var c_r = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_cur), s.float(0.0))
+    var c_t = s.sample_2d_lod(tex_cur, s.vec2(u_cur, v_t), s.float(0.0))
+    var c_b = s.sample_2d_lod(tex_cur, s.vec2(u_cur, v_b), s.float(0.0))
+    var c_tl = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_t), s.float(0.0))
+    var c_tr = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_t), s.float(0.0))
+    var c_bl = s.sample_2d_lod(tex_cur, s.vec2(u_l, v_b), s.float(0.0))
+    var c_br = s.sample_2d_lod(tex_cur, s.vec2(u_r, v_b), s.float(0.0))
 
     var cr = s.extract_f(c_mid, 0); var cg = s.extract_f(c_mid, 1); var cb = s.extract_f(c_mid, 2)
     var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
@@ -264,7 +276,7 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var sig_cg = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_cg), inv_swk), s.fmul(mu_cg, mu_cg))))
 
     # Shared 3x3 closest-depth velocity dilation (`emit_tsr_dilate_velocity_3x3_spv`, #007)
-    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_rw, inv_rh)
+    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_ow, inv_oh, u_lo, u_hi, v_lo, v_hi)
     var vel_u = dil_meta[0]
     var vel_v = dil_meta[1]
     var cur_z = dil_meta[2]
@@ -832,6 +844,7 @@ struct SotaMlUpscaler(Movable):
     var status: String
     var capture: Bool
     var cap_buf: GpuBuffer
+    var post_cap_buf: GpuBuffer
 
     def __init__(out self):
         self.enabled = env_now("FLINT_SOTA_ML_UPSCALE") == "1"
@@ -846,6 +859,7 @@ struct SotaMlUpscaler(Movable):
         self.status = String("idle")
         self.capture = False
         self.cap_buf = GpuBuffer()
+        self.post_cap_buf = GpuBuffer()
 
     def record_capture(mut self, mut vk: VulkanGpu, slot: Int, hdr_out: GpuBuffer, max_pix: Int, w: Int, h: Int):
         """Copy the resolve's render-resolution input (when `capture`); before the TSR / learned resolve."""
@@ -856,6 +870,18 @@ struct SotaMlUpscaler(Movable):
             self.cap_buf = vk.create_buffer(max_pix * 8 * 4, local=False, cpu_reads=True)
         vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
         vk.copy_buffer(slot, hdr_out, 0, self.cap_buf, 0, w * h * 8 * 4)
+        vk.memory_barrier2(slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ), PIPELINE_TRANSFER | PIPELINE_COMPUTE, Int(ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE))
+
+    def record_post_capture(mut self, mut vk: VulkanGpu, slot: Int, hdr_out: GpuBuffer, max_pix: Int, out_w: Int, out_h: Int):
+        """Copy the resolve's output-resolution post-resolve HDR (when `capture`); right after TSR / learned resolve."""
+        if not self.capture:
+            return
+        var need_bytes = max(max_pix, out_w * out_h) * 8 * 4
+        if self.post_cap_buf.size < need_bytes:
+            vk.destroy_buffer(self.post_cap_buf)
+            self.post_cap_buf = vk.create_buffer(need_bytes, local=False, cpu_reads=True)
+        vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        vk.copy_buffer(slot, hdr_out, 0, self.post_cap_buf, 0, out_w * out_h * 8 * 4)
         vk.memory_barrier2(slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ), PIPELINE_TRANSFER | PIPELINE_COMPUTE, Int(ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE))
 
     def set_weights(mut self, var w: SotaMlUpWeights):
@@ -897,6 +923,8 @@ struct SotaMlUpscaler(Movable):
     def destroy(mut self, mut vk: VulkanGpu):
         vk.destroy_buffer(self.cap_buf)
         self.cap_buf = GpuBuffer()
+        vk.destroy_buffer(self.post_cap_buf)
+        self.post_cap_buf = GpuBuffer()
         if self.pipe != 0:
             vk.destroy_pipeline(self.pipe)
             self.pipe = 0

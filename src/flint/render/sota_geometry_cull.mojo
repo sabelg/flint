@@ -175,11 +175,13 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     else:
         s.return_if(s.ine(s.bit_and(inst_w39, s.uint(0x00020000)), s.uint(0)))   # alpha-masked: own pass
     # --- end sota:E hook ---
-    # Flint v15 #065: FLVM page-pool residency gate `(toc_idx, page_slot)` from `SOTA_BIND_FLVM_RESIDENCY`
+    # Flint v15/v16 #065: FLVM page-pool residency gate `(toc_idx, page_slot)` from `SOTA_BIND_FLVM_RESIDENCY`
     var is_flvm_inst = s.ine(s.bit_and(inst_w39, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+    var flvm_tri_v = s.uvar(s.uint(0))
     s.begin_if(is_flvm_inst)
     var flvm_slot = s.bit_and(ml_id, s.uint(0xFFFF))
     var flvm_res_base = s.imul(flvm_slot, s.uint(4))
+    var flvm_w1 = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(1)))
     var flvm_flags = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(3)))
     var flvm_bytes = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(2)))
     var flvm_resident = s.logical_and(
@@ -187,20 +189,21 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
         s.ine(flvm_bytes, s.uint(0)),
     )
     s.return_if(s.logical_not(flvm_resident))
+    s.store(flvm_tri_v, s.umax(s.uint(1), s.bit_and(flvm_w1, s.uint(0xFFFF))))
     s.end_if()
 
     var ml_base = s.imul(ml_id, s.uint(12))
-    var lcx = s.load_float(b_meshlets, ml_base)
-    var lcy = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1)))
-    var lcz = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(2)))
-    var lrad = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(3)))
-    var lax = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(4)))
-    var lay = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(5)))
-    var laz = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(6)))
-    var cone_sin = s.load_float(b_meshlets, s.iadd(ml_base, s.uint(7)))
-    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
-    var tri_cnt = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9)))
-    var lod_pack = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(10)))
+    var lcx = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, ml_base))
+    var lcy = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(1))))
+    var lcz = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(2))))
+    var lrad = s.select_f(is_flvm_inst, s.float(1.0e5), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(3))))
+    var lax = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(4))))
+    var lay = s.select_f(is_flvm_inst, s.float(1.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(5))))
+    var laz = s.select_f(is_flvm_inst, s.float(0.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(6))))
+    var cone_sin = s.select_f(is_flvm_inst, s.float(2.0), s.load_float(b_meshlets, s.iadd(ml_base, s.uint(7))))
+    var first_tri = s.select_u(is_flvm_inst, s.uint(0), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8))))
+    var tri_cnt = s.select_u(is_flvm_inst, s.load_u(flvm_tri_v), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9))))
+    var lod_pack = s.select_u(is_flvm_inst, s.uint(0), s.load_word(b_meshlets, s.iadd(ml_base, s.uint(10))))
 
     var uscale = s.load_float(b_instances, s.iadd(inst_base, s.uint(35)))
     var wc = emit_mat4_mul_point(s, b_instances, inst_base, lcx, lcy, lcz)
@@ -786,6 +789,40 @@ struct SotaGeometryGpu(Movable):
                 vk.write_descriptor(self.sets_p2[f], SOTA_BIND_DRAW_PAIRS, ring_draw_pairs[f])
             if depth_view != 0 and sampler != 0:
                 vk.write_aaa_texture(self.sets_p2[f], SOTA_BIND_DEPTH, 0, sampler, depth_view)
+
+    def update_hiz_viewport(mut self, render_w: Int, render_h: Int) -> Bool:
+        """Updates active Hi-Z pyramid dimensions in-place inside `buf_hiz` header for zero-stall DRS
+        (`#007`, zero `vk.wait_idle()` or buffer reallocation) when `render_w x render_h` fits in `buf_hiz`."""
+        if not self.active or self.buf_hiz.cpu_address == 0 or render_w <= 0 or render_h <= 0:
+            return False
+        var new_off = List[Int]()
+        var new_w = List[Int]()
+        var new_h = List[Int]()
+        var cw = render_w
+        var ch = render_h
+        var cur = SOTA_HIZ_HEADER_WORDS
+        while True:
+            new_off.append(cur)
+            new_w.append(cw)
+            new_h.append(ch)
+            cur += cw * ch
+            if (cw <= 1 and ch <= 1) or len(new_off) >= SOTA_HIZ_MAX_LEVELS:
+                break
+            cw = (cw + 1) // 2
+            ch = (ch + 1) // 2
+        if cur * 4 > self.buf_hiz.size:
+            return False
+        self.hiz_off = new_off^
+        self.hiz_w = new_w^
+        self.hiz_h = new_h^
+        self.hiz_levels = len(self.hiz_off)
+        var ha = self.buf_hiz.cpu_address
+        for l in range(self.hiz_levels):
+            put32(ha + l * 4, UInt32(self.hiz_off[l]))
+            put32(ha + (16 + l) * 4, UInt32(self.hiz_w[l]) | (UInt32(self.hiz_h[l]) << 16))
+        put32(ha + 32 * 4, UInt32(self.hiz_levels))
+        self.hiz_valid = False
+        return True
 
     # -- DAG records ---------------------------------------------------------------------------------------
     def write_dag_records(mut self, first_meshlet: Int, records: List[UInt32]):

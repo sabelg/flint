@@ -116,6 +116,7 @@ struct AaaDrawInstance(Copyable, Movable):
     var material_override: Int
     var uniform_scale: Float32
     var batched: Bool
+    var flvm_page_slot: Int
 
     def __init__(
         out self,
@@ -126,8 +127,10 @@ struct AaaDrawInstance(Copyable, Movable):
         uniform_scale: Float32 = 1.0,
         has_prev: Bool = False,
         batched: Bool = False,
+        flvm_page_slot: Int = -1,
     ):
         self.batched = batched
+        self.flvm_page_slot = flvm_page_slot
         self.mesh_id = mesh_id
         self.world_mat = world_mat.copy()
         self.prev_world_mat = prev_world_mat.copy() if has_prev else world_mat.copy()

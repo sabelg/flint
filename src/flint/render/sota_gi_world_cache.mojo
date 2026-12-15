@@ -173,8 +173,6 @@ struct SotaGiSettings(Copyable, Movable):
     var resolve_jitter: Bool  # rotate the traced pixel of each block every frame (Bayer order) so history sees all
     # Runtime state (not cvars)
     var pipe_wrc: Int
-    var pipe_resolve: Int
-    var pipe_upsample: Int
     var cur_scale: Int  # effective resolve scale of the frame being recorded
     var cur_jx: Int
     var cur_jy: Int
@@ -247,8 +245,6 @@ struct SotaGiSettings(Copyable, Movable):
         elif env_tent == "1":
             self.upsample_tent = Float32(1.0)
         self.pipe_wrc = 0
-        self.pipe_resolve = 0
-        self.pipe_upsample = 0
         self.cur_scale = 1
         self.cur_jx = 0
         self.cur_jy = 0

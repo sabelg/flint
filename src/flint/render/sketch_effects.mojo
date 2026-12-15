@@ -570,7 +570,7 @@ def compile_post_pass(pass_fn: PostPassFn) -> List[UInt32]:
     """Compiles a neighborhood + G-buffer-aware post pass reading ping-pong HDR (`BIND_AAA_POST_SCRATCH`)
     and `BIND_AAA_VIS_TEX` (safely mapped across TSR upscaling via optional `Push[11..12]=render_w,render_h`),
     writing to `BIND_AAA_HDR_OUT`."""
-    var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_hdr = d.buffer[8](BIND_AAA_HDR_OUT)
     var b_post = d.buffer[1](BIND_AAA_POST_SCRATCH)
     var vis_pair = d.raw_module()[].sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
@@ -638,7 +638,7 @@ def stylized_crease_ink_shader() -> List[UInt32]:
     Push[0]=w, Push[1]=h, Push[2]=flags, Push[3]=strength (0..1), Push[4]=depth_thresh,
     Push[5]=normal_thresh, Push[6]=thickness_px (1..6), Push[7..9]=ink_rgb, Push[10]=use_visbuffer_id (0|1),
     Push[11]=render_w (0->w), Push[12]=render_h (0->h)."""
-    var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var d = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_hdr = d.buffer[8](BIND_AAA_HDR_OUT)
     var b_post = d.buffer[1](BIND_AAA_POST_SCRATCH)
     var vis_pair = d.raw_module()[].sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)

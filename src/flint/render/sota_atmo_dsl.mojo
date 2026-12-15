@@ -12,6 +12,7 @@ from flint.render.shader_dsl import (
     GpuVec3,
     ShaderDsl,
     abs_f,
+    atan2_f,
     clamp_f,
     exp2_f,
     floor_f,
@@ -58,7 +59,7 @@ def _gexp3(v: GpuVec3) -> GpuVec3:
 
 
 def _gatan2(mut dsl: ShaderDsl, y: GpuF32, x: GpuF32) -> GpuF32:
-    return GpuF32(dsl.mod_addr, dsl.raw_module()[].fatan2(y.id, x.id))
+    return atan2_f(y, x)
 
 
 def _gacos(mut dsl: ShaderDsl, c: GpuF32) -> GpuF32:

@@ -430,7 +430,7 @@ def sota_atmo_aerial_shader() -> List[UInt32]:
 
 def sota_atmo_apply_shader() -> List[UInt32]:
     """Push: 0 W, 1 H, 2 trans_off, 3 sky_off, 4 ap_off, 5 cloud image offset, 6 cloud w, 7 cloud h, 8 cloud div."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer[1](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)

@@ -146,7 +146,7 @@ struct BrushedSpunMetalNode(SotaLayeredMaterialNode):
 def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: NodeT) -> List[UInt32]:
     """Surface + layer outputs, 12 words per texel: 0..2 colour + emissive, 3 roughness, 4 metallic, 5 coat,
     6 opacity, 7 |n_ts.z|, 8 anisotropy, 9 rotation / pi, 10 transmission, 11 coat multiplier (1)."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, enable_bindless=True)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, enable_bindless=True, ir_only=False)
     var spec_cc = GpuBool(dsl.mod_addr, dsl.raw_module()[].spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_CLEARCOAT), True))
     var spec_dom = GpuU32(dsl.mod_addr, dsl.raw_module()[].spec_constant_u32(Int(SOTA_MAT_GRAPH_SPEC_DOMAIN), 0))
     var spec_lay = GpuBool(dsl.mod_addr, dsl.raw_module()[].spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_LAYERS), True))

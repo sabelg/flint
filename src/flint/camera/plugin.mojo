@@ -27,7 +27,6 @@ from flint.core.detmath import det_atan2
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.world import PhysicsWorld
-from flint.render.aaa_post_tsr import AaaPhysicalCamera
 from flint.render.render_world import RenderCameraPacket, RenderWorld, ScalableRenderer
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import SequencePlayerComponent
@@ -41,54 +40,6 @@ from flint.camera.vcam import (
     VCAM_FIXED,
     VCAM_LOCK_ON,
 )
-
-
-def sync_aaa_physical_camera(
-    lens: PhysicalCameraModel, mut aaa_cam: AaaPhysicalCamera, enabled: Bool = True
-):
-    """Projects canonical `PhysicalCameraModel` optics onto `AaaPhysicalCamera` (v11-E `#096`).
-
-    Eliminates duplicate drifting lens parameters between `CameraRig`/`CameraBrain` and the
-    renderer's `AaaPhysicalCamera` so focal length, aperture, shutter, ISO, sensor height,
-    focus plane, diaphragm blades, and optical vignetting share one canonical source of truth.
-    """
-    aaa_cam.focal_length_mm = max(Float32(8.0), lens.focal_length_mm)
-    aaa_cam.aperture_fstop = max(Float32(0.7), lens.fstop)
-    aaa_cam.shutter_seconds = max(Float32(1.0e-5), lens.shutter_s)
-    aaa_cam.iso = max(Float32(10.0), lens.iso)
-    aaa_cam.sensor_height_mm = max(Float32(1.0), lens.sensor_height_mm)
-    aaa_cam.focus_distance_m = max(Float32(0.15), lens.focus_distance_m)
-    aaa_cam.diaphragm_blades = max(5, min(12, lens.aperture_blades))
-    aaa_cam.vignette_strength = (
-        max(Float32(0.0), min(Float32(1.0), lens.optical_vignette_strength()))
-        if enabled
-        else Float32(0.0)
-    )
-
-
-def to_aaa_physical_camera(
-    lens: PhysicalCameraModel, enabled: Bool = True
-) -> AaaPhysicalCamera:
-    """Builds an `AaaPhysicalCamera` directly from canonical `PhysicalCameraModel`."""
-    var cam = AaaPhysicalCamera()
-    sync_aaa_physical_camera(lens, cam, enabled)
-    return cam^
-
-
-def from_aaa_physical_camera(
-    aaa_cam: AaaPhysicalCamera, sensor_width_mm: Float32 = Float32(36.0)
-) -> PhysicalCameraModel:
-    """Converts an `AaaPhysicalCamera` snapshot back into canonical `PhysicalCameraModel`."""
-    return PhysicalCameraModel(
-        focal_length_mm=aaa_cam.focal_length_mm,
-        fstop=aaa_cam.aperture_fstop,
-        shutter_s=aaa_cam.shutter_seconds,
-        iso=aaa_cam.iso,
-        focus_distance_m=aaa_cam.focus_distance_m,
-        sensor_width_mm=sensor_width_mm,
-        sensor_height_mm=aaa_cam.sensor_height_mm,
-        aperture_blades=aaa_cam.diaphragm_blades,
-    )
 
 
 @always_inline
@@ -348,7 +299,8 @@ struct CameraBrainResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.camera.CameraBrainResource")
     var brain: CameraBrain
     var optics: CameraOpticsPacket
-    var aaa_camera: AaaPhysicalCamera  # v11-E `#096`: synced directly from `brain.lens`
+    var aperture_blades: Int
+    var blade_curvature: Float32
     var entity_to_vcam: Dict[UInt64, Int]
     var fallback_world: PhysicsWorld
     var was_physical_lens: Bool
@@ -358,18 +310,21 @@ struct CameraBrainResource(Resource, Movable):
     def __init__(out self):
         self.brain = CameraBrain()
         self.optics = CameraOpticsPacket()
-        self.aaa_camera = to_aaa_physical_camera(self.brain.lens, False)
+        self.aperture_blades = self.brain.lens.aperture_blades
+        self.blade_curvature = self.brain.lens.blade_curvature
         self.entity_to_vcam = Dict[UInt64, Int]()
         self.fallback_world = PhysicsWorld()
         self.was_physical_lens = False
         self.enable_bokeh_dof = False
         self.motion_blur_shutter = Float32(0.0)
 
-    def sync_canonical_lens(mut self):
-        """Projects `self.brain.lens` onto `self.aaa_camera` so both share one lens source."""
-        sync_aaa_physical_camera(
-            self.brain.lens, self.aaa_camera, self.brain.has_physical_lens
+    def sync_canonical_lens(mut self, frame_dt_s: Float32 = Float32(1.0 / 60.0)):
+        """Projects `self.brain.lens` directly into canonical `self.optics` (`CameraOpticsPacket`, #096)."""
+        self.optics = CameraOpticsPacket.from_lens(
+            self.brain.lens, self.brain.has_physical_lens, frame_dt_s
         )
+        self.aperture_blades = max(5, min(12, self.brain.lens.aperture_blades))
+        self.blade_curvature = max(Float32(0.0), min(Float32(1.0), self.brain.lens.blade_curvature))
 
     def add_trauma(mut self, amount: Float32):
         self.brain.add_trauma(amount)
@@ -542,12 +497,9 @@ def _sys_camera_brain(
     if not has_enabled_vcam:
         st.brain.active_id = -1
 
-    # Sync active blended CameraBrain pose & full PhysicalCameraModel optics into CameraBrainResource, AaaPhysicalCamera & RenderWorld
+    # Sync active blended CameraBrain pose & full CameraOpticsPacket directly into CameraBrainResource, Renderer & RenderWorld (#096)
     if st.brain.active_id >= 0:
-        st.optics = CameraOpticsPacket.from_lens(
-            st.brain.lens, st.brain.has_physical_lens, dt
-        )
-        st.sync_canonical_lens()
+        st.sync_canonical_lens(dt)
         if st.brain.has_physical_lens:
             st.enable_bokeh_dof = st.optics.coc_scale_mm > Float32(0.0)
             st.motion_blur_shutter = st.optics.shutter_angle_deg / Float32(360.0)
@@ -556,7 +508,9 @@ def _sys_camera_brain(
             if sr_opt:
                 ref sr = sr_opt.value()[unsafe_offset=0]
                 if len(sr.gpu_slot) > 0:
-                    sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, True)
+                    sr.gpu_slot[0].camera_optics = st.optics
+                    sr.gpu_slot[0].camera_aperture_blades = st.aperture_blades
+                    sr.gpu_slot[0].camera_blade_curvature = st.blade_curvature
                     sr.gpu_slot[0].enable_bokeh_dof = st.enable_bokeh_dof
                     sr.gpu_slot[0].motion_blur_shutter = st.motion_blur_shutter
         else:
@@ -572,7 +526,9 @@ def _sys_camera_brain(
                 if sr_opt:
                     ref sr = sr_opt.value()[unsafe_offset=0]
                     if len(sr.gpu_slot) > 0:
-                        sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, False)
+                        sr.gpu_slot[0].camera_optics = CameraOpticsPacket()
+                        sr.gpu_slot[0].camera_aperture_blades = 6
+                        sr.gpu_slot[0].camera_blade_curvature = Float32(0.0)
                         sr.gpu_slot[0].enable_bokeh_dof = False
                         sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()
@@ -611,6 +567,8 @@ def _sys_camera_brain(
         st.brain.has_physical_lens = False
         st.brain.blend_stack.clear()
         st.optics = CameraOpticsPacket()
+        st.aperture_blades = 6
+        st.blade_curvature = Float32(0.0)
         st.enable_bokeh_dof = False
         st.motion_blur_shutter = Float32(0.0)
         if st.was_physical_lens:
@@ -619,7 +577,9 @@ def _sys_camera_brain(
             if sr_opt:
                 ref sr = sr_opt.value()[unsafe_offset=0]
                 if len(sr.gpu_slot) > 0:
-                    sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, False)
+                    sr.gpu_slot[0].camera_optics = CameraOpticsPacket()
+                    sr.gpu_slot[0].camera_aperture_blades = 6
+                    sr.gpu_slot[0].camera_blade_curvature = Float32(0.0)
                     sr.gpu_slot[0].enable_bokeh_dof = False
                     sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()

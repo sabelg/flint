@@ -395,6 +395,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
         enable_ray_query=enable_ray_query,
+         ir_only=False,
     )
     ref s = dsl.raw_module()[]
 

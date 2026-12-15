@@ -1297,6 +1297,11 @@ struct CommandRecorder(Movable):
     var fn_draw_indexed_indirect: Int
     var fn_draw_indexed_indirect_count: Int
     var fn_draw_indirect_count: Int
+    var fn_write_timestamp: Int
+    var fn_copy_buffer_to_image: Int
+    var query_pool: Int
+    var overflow_slabs: List[Int]
+    var overflow_allocs: Int
     var batch: VkBarrierBatch
     var recorded_commands: Int
     var barrier_batches_flushed: Int
@@ -1340,6 +1345,11 @@ struct CommandRecorder(Movable):
         self.fn_draw_indexed_indirect = 0
         self.fn_draw_indexed_indirect_count = 0
         self.fn_draw_indirect_count = 0
+        self.fn_write_timestamp = 0
+        self.fn_copy_buffer_to_image = 0
+        self.query_pool = 0
+        self.overflow_slabs = List[Int]()
+        self.overflow_allocs = 0
         self.batch = VkBarrierBatch()
         self.recorded_commands = 0
         self.barrier_batches_flushed = 0
@@ -1377,6 +1387,11 @@ struct CommandRecorder(Movable):
         self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
         self.fn_draw_indexed_indirect_count = existing.fn_draw_indexed_indirect_count
         self.fn_draw_indirect_count = existing.fn_draw_indirect_count
+        self.fn_write_timestamp = existing.fn_write_timestamp
+        self.fn_copy_buffer_to_image = existing.fn_copy_buffer_to_image
+        self.query_pool = existing.query_pool
+        self.overflow_slabs = existing.overflow_slabs^
+        self.overflow_allocs = existing.overflow_allocs
         self.batch = existing.batch^
         self.recorded_commands = existing.recorded_commands
         self.barrier_batches_flushed = existing.barrier_batches_flushed
@@ -1386,28 +1401,48 @@ struct CommandRecorder(Movable):
         existing.arena_used = 0
         existing.cmd_buffer = 0
 
+    def _free_overflow_slabs(mut self):
+        for i in range(len(self.overflow_slabs)):
+            var p = self.overflow_slabs[i]
+            if p != 0:
+                external_call["free", NoneType](p)
+        self.overflow_slabs.clear()
+
     def rebind(mut self, cmd_buffer: Int, queue_family: UInt32 = 0):
         """Reuses this pooled `CommandRecorder`'s scratch arena on another command buffer (zero calloc/free)."""
         self.cmd_buffer = cmd_buffer
         self.queue_family = queue_family
         self.arena_used = 0
+        self._free_overflow_slabs()
         self.batch.clear()
 
     def __deinit__(deinit self):
+        for i in range(len(self.overflow_slabs)):
+            var p = self.overflow_slabs[i]
+            if p != 0:
+                external_call["free", NoneType](p)
         if self.arena != 0:
             external_call["free", NoneType](self.arena)
 
     def rewind(mut self):
         self.arena_used = 0
+        if len(self.overflow_slabs) > 0:
+            self._free_overflow_slabs()
 
     def scratch(mut self, bytes: Int) -> Int:
+        var req = max(1, bytes)
         var aligned = (self.arena_used + 7) & ~7
-        if self.arena == 0 or aligned + bytes > self.arena_capacity:
-            return 0
-        var ptr = self.arena + aligned
-        _ = external_call["memset", Int](ptr, Int32(0), bytes)
-        self.arena_used = aligned + bytes
-        return ptr
+        if self.arena != 0 and aligned + req <= self.arena_capacity:
+            var ptr = self.arena + aligned
+            _ = external_call["memset", Int](ptr, Int32(0), req)
+            self.arena_used = aligned + req
+            return ptr
+        # Overflow-slab fallback: guarantees large batched barrier/descriptor arrays never fail silently (#001)
+        var slab = external_call["calloc", Int](Int(1), max(4096, (req + 15) & ~15))
+        if slab != 0:
+            self.overflow_slabs.append(slab)
+            self.overflow_allocs += 1
+        return slab
 
     def begin(mut self, one_time: Bool = True) -> Bool:
         self.rewind()
@@ -2015,6 +2050,165 @@ struct CommandRecorder(Movable):
             _ = call5(self.fn_cmd_fill_buffer, self.cmd_buffer, dst.vk_buffer, dst_offset, byte_count, Int(data))
         self.recorded_commands += 1
 
+    def write_timestamp(mut self, query: Int, stage: Int = PIPELINE_TOP, query_pool: Int = 0):
+        """Records `vkCmdWriteTimestamp` into `query_pool` (defaulting to this recorder's `query_pool`, #001)."""
+        var qp = query_pool if query_pool != 0 else self.query_pool
+        if self.cmd_buffer != 0 and self.fn_write_timestamp != 0 and qp != 0 and query >= 0:
+            _ = call4(self.fn_write_timestamp, self.cmd_buffer, stage, qp, query)
+        self.recorded_commands += 1
+
+    def transition_image(
+        mut self,
+        mut img: VulkanImage,
+        new_layout: UInt32,
+        src_stage: Int,
+        src_access: Int,
+        dst_stage: Int,
+        dst_access: Int,
+        aspect: UInt32 = 0,
+    ):
+        """Transitions `img` to `new_layout` through this recorder's isolated Sync2 barrier batcher (#001)."""
+        if img.image == 0:
+            return
+        var default_aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
+        var eff_aspect = aspect if aspect != UInt32(0) else default_aspect
+        self.add_image_barrier2(
+            img.image,
+            img.layout,
+            new_layout,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+            eff_aspect,
+            0,
+            UInt32(max(1, img.mip_levels)),
+            0,
+            UInt32(max(1, img.layers)),
+        )
+        _ = self.flush_barriers()
+        img.layout = new_layout
+
+    def copy_to_image(
+        mut self,
+        src: GpuBuffer,
+        buf_offset: Int,
+        dst_img: VulkanImage,
+        width: Int,
+        height: Int,
+        mip_level: Int = 0,
+        base_layer: Int = 0,
+        layer_count: Int = 1,
+        dst_layout: UInt32 = LAYOUT_TRANSFER_TARGET,
+    ):
+        """Records `vkCmdCopyBufferToImage` through this recorder's isolated scratch arena (#001)."""
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if (
+            self.cmd_buffer != 0
+            and self.fn_copy_buffer_to_image != 0
+            and src.vk_buffer != 0
+            and dst_img.image != 0
+            and width > 0
+            and height > 0
+        ):
+            self.rewind()
+            var region = self.scratch(56)
+            put64(region, buf_offset)
+            var dst_aspect = ASPECT_DEPTH if dst_img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
+            put32(region + 16, dst_aspect)
+            put32(region + 20, UInt32(mip_level))
+            put32(region + 24, UInt32(base_layer))
+            put32(region + 28, UInt32(max(1, layer_count)))
+            put32(region + 44, UInt32(width))
+            put32(region + 48, UInt32(height))
+            put32(region + 52, 1)
+            _ = call6(
+                self.fn_copy_buffer_to_image,
+                self.cmd_buffer,
+                src.vk_buffer,
+                dst_img.image,
+                Int(dst_layout),
+                1,
+                region,
+            )
+        self.recorded_commands += 1
+
+    def bind_descriptor_set(
+        mut self,
+        bind_point: Int,
+        pipeline_layout: Int,
+        descriptor_set: Int,
+        first_set: Int = 0,
+    ):
+        """Records `vkCmdBindDescriptorSets` through this recorder's isolated scratch arena (#001)."""
+        if self.cmd_buffer != 0 and self.fn_bind_descriptor_sets != 0 and pipeline_layout != 0 and descriptor_set != 0:
+            self.rewind()
+            var ds_ptr = self.scratch(8)
+            put64(ds_ptr, descriptor_set)
+            _ = call8(self.fn_bind_descriptor_sets, self.cmd_buffer, bind_point, pipeline_layout, first_set, 1, ds_ptr, 0, 0)
+        self.recorded_commands += 1
+
+    def bind_compute_pipeline(
+        mut self,
+        pipeline: Int,
+        pipeline_layout: Int,
+        descriptor_set: Int,
+        push: List[UInt32] = List[UInt32](),
+    ):
+        """Records compute `vkCmdBindPipeline` + `vkCmdBindDescriptorSets` + optional `vkCmdPushConstants` (#001)."""
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if self.cmd_buffer != 0 and self.fn_bind_pipeline != 0 and pipeline != 0:
+            self.rewind()
+            _ = call3(self.fn_bind_pipeline, self.cmd_buffer, BIND_POINT_COMPUTE, pipeline)
+            if self.fn_bind_descriptor_sets != 0 and pipeline_layout != 0 and descriptor_set != 0:
+                var sets = self.scratch(8)
+                put64(sets, descriptor_set)
+                _ = call8(self.fn_bind_descriptor_sets, self.cmd_buffer, BIND_POINT_COMPUTE, pipeline_layout, 0, 1, sets, 0, 0)
+            if len(push) > 0 and self.fn_push_constants != 0 and pipeline_layout != 0:
+                var all_stages = Int(STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER | STAGE_COMPUTE_SHADER)
+                var pbuf = self.scratch(len(push) * 4)
+                for i in range(len(push)):
+                    put32(pbuf + i * 4, push[i])
+                _ = call6(self.fn_push_constants, self.cmd_buffer, pipeline_layout, all_stages, 0, len(push) * 4, pbuf)
+        self.recorded_commands += 1
+
+    def bind_and_draw(
+        mut self,
+        pipeline: Int,
+        pipeline_layout: Int,
+        descriptor_set: Int,
+        vertex_count: Int,
+        instance_count: Int = 1,
+        first_vertex: Int = 0,
+        first_instance: Int = 0,
+        push: List[UInt32] = List[UInt32](),
+    ):
+        """Binds graphics pipeline/descriptor/push constants and records `vkCmdDraw` (#001)."""
+        self.bind_graphics_pipeline(pipeline, pipeline_layout, descriptor_set, push)
+        self.draw(vertex_count, instance_count, first_vertex, first_instance)
+
+    def bind_and_draw_indexed(
+        mut self,
+        pipeline: Int,
+        pipeline_layout: Int,
+        descriptor_set: Int,
+        index_buffer: GpuBuffer,
+        index_count: Int,
+        instance_count: Int = 1,
+        first_index: Int = 0,
+        vertex_offset: Int = 0,
+        first_instance: Int = 0,
+        push: List[UInt32] = List[UInt32](),
+        index_offset: Int = 0,
+        index_type: UInt32 = INDEX_TYPE_UINT32,
+    ):
+        """Binds graphics pipeline/descriptor/push constants + index buffer and records `vkCmdDrawIndexed` (#001)."""
+        self.bind_graphics_pipeline(pipeline, pipeline_layout, descriptor_set, push)
+        self.bind_index_buffer(index_buffer, index_offset, index_type)
+        self.draw_indexed(index_count, instance_count, first_index, vertex_offset, first_instance)
+
 
 def sota_e_spirv_hash(code: List[UInt32]) -> UInt64:
     """64-bit hash of a SPIR-V word stream (splitmix-style mix per word)."""
@@ -2174,6 +2368,7 @@ struct VulkanGpu(Movable):
     var fn_draw_indirect_count: Int
     var fn_pipeline_barrier: Int
     var fn_write_timestamp: Int
+    var fn_copy_buffer_to_image: Int
     var fn_reset_query_pool: Int
     var fn_get_query_results: Int
     var fn_queue_submit: Int
@@ -2350,6 +2545,7 @@ struct VulkanGpu(Movable):
         self.fn_draw_indirect_count = 0
         self.fn_pipeline_barrier = 0
         self.fn_write_timestamp = 0
+        self.fn_copy_buffer_to_image = 0
         self.fn_reset_query_pool = 0
         self.fn_get_query_results = 0
         self.fn_queue_submit = 0
@@ -2491,6 +2687,7 @@ struct VulkanGpu(Movable):
         self.fn_draw_indirect_count = existing.fn_draw_indirect_count
         self.fn_pipeline_barrier = existing.fn_pipeline_barrier
         self.fn_write_timestamp = existing.fn_write_timestamp
+        self.fn_copy_buffer_to_image = existing.fn_copy_buffer_to_image
         self.fn_reset_query_pool = existing.fn_reset_query_pool
         self.fn_get_query_results = existing.fn_get_query_results
         self.fn_queue_submit = existing.fn_queue_submit
@@ -2732,6 +2929,9 @@ struct VulkanGpu(Movable):
         rec.fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
         rec.fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
         rec.fn_draw_indirect_count = self.fn_draw_indirect_count
+        rec.fn_write_timestamp = self.fn_write_timestamp
+        rec.fn_copy_buffer_to_image = self.fn_copy_buffer_to_image
+        rec.query_pool = self.query_pool
         return rec^
 
     def make_command_recorder(self, frame: Int, arena_bytes: Int = 65536) -> CommandRecorder:
@@ -2882,6 +3082,9 @@ struct VulkanGpu(Movable):
         self.recorder_pool[slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
         self.recorder_pool[slot].fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
         self.recorder_pool[slot].fn_draw_indirect_count = self.fn_draw_indirect_count
+        self.recorder_pool[slot].fn_write_timestamp = self.fn_write_timestamp
+        self.recorder_pool[slot].fn_copy_buffer_to_image = self.fn_copy_buffer_to_image
+        self.recorder_pool[slot].query_pool = self.query_pool
         return Pointer[CommandRecorder, MutAnyOrigin](
             unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(slot))
         )
@@ -2919,6 +3122,9 @@ struct VulkanGpu(Movable):
         self.recorder_pool[worker_slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
         self.recorder_pool[worker_slot].fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
         self.recorder_pool[worker_slot].fn_draw_indirect_count = self.fn_draw_indirect_count
+        self.recorder_pool[worker_slot].fn_write_timestamp = self.fn_write_timestamp
+        self.recorder_pool[worker_slot].fn_copy_buffer_to_image = self.fn_copy_buffer_to_image
+        self.recorder_pool[worker_slot].query_pool = self.query_pool
         return Pointer[CommandRecorder, MutAnyOrigin](
             unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(worker_slot))
         )
@@ -3700,6 +3906,7 @@ struct VulkanGpu(Movable):
             self.fn_draw_indirect_count = self.device_call("vkCmdDrawIndirectCount")
         self.fn_pipeline_barrier = self.device_call("vkCmdPipelineBarrier")
         self.fn_write_timestamp = self.device_call("vkCmdWriteTimestamp")
+        self.fn_copy_buffer_to_image = self.device_call("vkCmdCopyBufferToImage")
         self.fn_reset_query_pool = self.device_call("vkCmdResetQueryPool")
         self.fn_get_query_results = self.device_call("vkGetQueryPoolResults")
         self.fn_queue_submit = self.device_call("vkQueueSubmit")
