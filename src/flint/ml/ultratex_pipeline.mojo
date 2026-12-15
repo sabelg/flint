@@ -13,7 +13,7 @@ from std.collections import List, Optional
 from std.math import abs, max, min, sqrt
 from flint.assets.image import NativeImage
 from flint.assets.model import NativeMesh, NativeModel, NativeTexture
-from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs
+from flint.assets.uv_unwrap import UvUnwrapConfig, generate_mikkt_tangents, unwrap_mesh_uvs
 from flint.core.math import Vec3
 from flint.ml.hi3d_io import hi3d_read_rows
 from flint.ml.mesh_render import render_model_rgba
@@ -80,8 +80,32 @@ def delight_albedo_texture(mut tex: NativeTexture, strength: Float32 = Float32(0
             tex.pixels[idx] = a | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
 
 
-def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float32(1.4)) -> NativeTexture:
-    """Bakes a tangent-space RGB normal map (`[128, 128, 255]` flat) from micro-detail luminance gradients."""
+@always_inline
+def _pack_tangent_normal_px(nx: Float32, ny: Float32, nz: Float32) -> UInt32:
+    var len2 = nx * nx + ny * ny + nz * nz
+    var inv_l = Float32(1.0) / sqrt(len2) if len2 > Float32(1.0e-12) else Float32(1.0)
+    var ux = nx * inv_l
+    var uy = ny * inv_l
+    var uz = nz * inv_l
+    var r = UInt32(min(Float32(255.0), max(Float32(0.0), (ux * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    var g = UInt32(min(Float32(255.0), max(Float32(0.0), (uy * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    var b = UInt32(min(Float32(255.0), max(Float32(0.0), (uz * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    return UInt32(0xFF000000) | (r << UInt32(16)) | (g << UInt32(8)) | b
+
+
+def bake_tangent_normal_texture(
+    albedo: NativeTexture,
+    strength: Float32 = Float32(1.4),
+    mesh: Optional[NativeMesh] = None,
+    world_normals: Optional[NativeTexture] = None,
+) -> NativeTexture:
+    """Bakes a true MikkTSpace tangent-space RGB normal map (`[128, 128, 255]` flat).
+
+    When `mesh` is supplied, uses its vertex `tangents` (or computes exact MikkTSpace/UV-gradient
+    TBN frames via `unwrap_mesh_uvs` / `generate_mikkt_tangents`) to transform world-space normals
+    (`world_normals` and/or Jacobian-mapped luminance height gradients) into each UV triangle's true
+    local orthonormal `(T, B, N)` tangent basis — preserving rotated and mirrored UV shells (#085).
+    """
     var tex = NativeTexture()
     tex.width = albedo.width
     tex.height = albedo.height
@@ -91,6 +115,7 @@ def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float
     tex.pixels = List[UInt32](length=n, fill=UInt32(0xFF8080FF))
     if w < 2 or h < 2 or len(albedo.pixels) < n:
         return tex^
+
     var lum = List[Float32](length=n, fill=Float32(0.0))
     for i in range(n):
         var p = albedo.pixels[i]
@@ -99,6 +124,158 @@ def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float
             + Float32(0.587) * Float32((p >> 8) & 0xFF)
             + Float32(0.114) * Float32(p & 0xFF)
         ) / Float32(255.0)
+
+    if mesh:
+        var m = mesh.value().copy()
+        var vc = m.vertex_count()
+        var fc = len(m.indices) // 3
+        if vc >= 3 and fc > 0:
+            if len(m.texcoords) < vc * 2:
+                var uw = unwrap_mesh_uvs(m, UvUnwrapConfig(generate_tangents=True))
+                m = uw.mesh.copy()
+                vc = m.vertex_count()
+                fc = len(m.indices) // 3
+            elif len(m.tangents) < vc * 4 or len(m.normals) < vc * 3:
+                generate_mikkt_tangents(m)
+
+            if vc >= 3 and fc > 0 and len(m.texcoords) >= vc * 2 and len(m.normals) >= vc * 3 and len(m.tangents) >= vc * 4:
+                var has_world = Bool(world_normals) and len(world_normals.value().pixels) >= n
+                var covered = List[Bool](length=n, fill=False)
+                var covered_cnt = 0
+                var wf = Float32(w)
+                var hf = Float32(h)
+
+                for f in range(fc):
+                    var i0 = m.indices[f * 3]
+                    var i1 = m.indices[f * 3 + 1]
+                    var i2 = m.indices[f * 3 + 2]
+                    if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+                        continue
+                    var u0_uv = m.texcoords[i0 * 2]
+                    var v0_uv = m.texcoords[i0 * 2 + 1]
+                    var u1_uv = m.texcoords[i1 * 2]
+                    var v1_uv = m.texcoords[i1 * 2 + 1]
+                    var u2_uv = m.texcoords[i2 * 2]
+                    var v2_uv = m.texcoords[i2 * 2 + 1]
+
+                    var u0 = u0_uv * wf
+                    var v0 = v0_uv * hf
+                    var u1 = u1_uv * wf
+                    var v1 = v1_uv * hf
+                    var u2 = u2_uv * wf
+                    var v2 = v2_uv * hf
+                    var det = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2)
+                    if abs(det) < Float32(1.0e-8):
+                        continue
+                    var inv_det = Float32(1.0) / det
+
+                    var p0 = Vec3(m.positions[i0 * 3], m.positions[i0 * 3 + 1], m.positions[i0 * 3 + 2])
+                    var p1 = Vec3(m.positions[i1 * 3], m.positions[i1 * 3 + 1], m.positions[i1 * 3 + 2])
+                    var p2 = Vec3(m.positions[i2 * 3], m.positions[i2 * 3 + 1], m.positions[i2 * 3 + 2])
+                    var e1 = p1 - p0
+                    var e2 = p2 - p0
+                    var du1 = u1_uv - u0_uv
+                    var dv1 = v1_uv - v0_uv
+                    var du2 = u2_uv - u0_uv
+                    var dv2 = v2_uv - v0_uv
+                    var uv_det = du1 * dv2 - du2 * dv1
+                    var has_uv_jac = abs(uv_det) > Float32(1.0e-10)
+                    var dp_du = Vec3(0.0, 0.0, 0.0)
+                    var dp_dv = Vec3(0.0, 0.0, 0.0)
+                    if has_uv_jac:
+                        var inv_uv = Float32(1.0) / uv_det
+                        dp_du = (e1 * dv2 - e2 * dv1) * inv_uv
+                        dp_dv = (e2 * du1 - e1 * du2) * inv_uv
+
+                    var n0 = Vec3(m.normals[i0 * 3], m.normals[i0 * 3 + 1], m.normals[i0 * 3 + 2])
+                    var n1 = Vec3(m.normals[i1 * 3], m.normals[i1 * 3 + 1], m.normals[i1 * 3 + 2])
+                    var n2 = Vec3(m.normals[i2 * 3], m.normals[i2 * 3 + 1], m.normals[i2 * 3 + 2])
+
+                    var t0 = Vec3(m.tangents[i0 * 4], m.tangents[i0 * 4 + 1], m.tangents[i0 * 4 + 2])
+                    var t1 = Vec3(m.tangents[i1 * 4], m.tangents[i1 * 4 + 1], m.tangents[i1 * 4 + 2])
+                    var t2 = Vec3(m.tangents[i2 * 4], m.tangents[i2 * 4 + 1], m.tangents[i2 * 4 + 2])
+                    var w0 = m.tangents[i0 * 4 + 3]
+                    var w1 = m.tangents[i1 * 4 + 3]
+                    var w2 = m.tangents[i2 * 4 + 3]
+
+                    var min_x = max(0, Int(min(u0, min(u1, u2))))
+                    var max_x = min(w - 1, Int(max(u0, max(u1, u2))))
+                    var min_y = max(0, Int(min(v0, min(v1, v2))))
+                    var max_y = min(h - 1, Int(max(v0, max(v1, v2))))
+
+                    for ty in range(min_y, max_y + 1):
+                        var dy_b = Float32(ty) + Float32(0.5) - v2
+                        var ym = max(0, ty - 1)
+                        var yp = min(h - 1, ty + 1)
+                        for tx in range(min_x, max_x + 1):
+                            var dx_b = Float32(tx) + Float32(0.5) - u2
+                            var wa = ((v1 - v2) * dx_b + (u2 - u1) * dy_b) * inv_det
+                            var wb = ((v2 - v0) * dx_b + (u0 - u2) * dy_b) * inv_det
+                            var wc = Float32(1.0) - wa - wb
+                            if wa < Float32(-1.0e-4) or wb < Float32(-1.0e-4) or wc < Float32(-1.0e-4):
+                                continue
+
+                            # Orthonormal MikkTSpace (T, B, N) frame at this UV texel
+                            var nv = n0 * wa + n1 * wb + n2 * wc
+                            var N = nv.normalized() if nv.length_squared() > Float32(1.0e-12) else Vec3(0.0, 0.0, 1.0)
+                            var tv = t0 * wa + t1 * wb + t2 * wc
+                            var t_ortho = tv - N * N.dot(tv)
+                            var T: Vec3
+                            if t_ortho.length_squared() > Float32(1.0e-10):
+                                T = t_ortho.normalized()
+                            else:
+                                var ref_up = Vec3(0.0, 1.0, 0.0) if abs(N.y) < Float32(0.9) else Vec3(1.0, 0.0, 0.0)
+                                T = ref_up.cross(N).normalized()
+                            var handed = Float32(-1.0) if (w0 * wa + w1 * wb + w2 * wc) < Float32(0.0) else Float32(1.0)
+                            var B = N.cross(T) * handed
+
+                            var idx = ty * w + tx
+                            var nw_base = N
+                            if has_world:
+                                var wp = world_normals.value().pixels[idx]
+                                var wx = Float32((wp >> 16) & 0xFF) / Float32(127.5) - Float32(1.0)
+                                var wy = Float32((wp >> 8) & 0xFF) / Float32(127.5) - Float32(1.0)
+                                var wz = Float32(wp & 0xFF) / Float32(127.5) - Float32(1.0)
+                                var wv = Vec3(wx, wy, wz)
+                                if wv.length_squared() > Float32(1.0e-8):
+                                    nw_base = wv.normalized()
+
+                            var nw = nw_base
+                            if strength > Float32(0.0):
+                                var xm = max(0, tx - 1)
+                                var xp = min(w - 1, tx + 1)
+                                var dl_du = (lum[ty * w + xp] - lum[ty * w + xm]) * strength
+                                var dl_dv = (lum[yp * w + tx] - lum[ym * w + tx]) * strength
+                                if has_uv_jac:
+                                    var eu_t = dp_du.dot(T)
+                                    var eu_b = dp_du.dot(B)
+                                    var ev_t = dp_dv.dot(T)
+                                    var ev_b = dp_dv.dot(B)
+                                    var j_det = eu_t * ev_b - eu_b * ev_t
+                                    if abs(j_det) > Float32(1.0e-10):
+                                        var inv_j = sqrt(abs(j_det)) / j_det
+                                        var dh_dt = (ev_b * dl_du - eu_b * dl_dv) * inv_j
+                                        var dh_db = (-ev_t * dl_du + eu_t * dl_dv) * inv_j
+                                        nw = (nw_base - T * dh_dt - B * dh_db).normalized()
+                                    else:
+                                        nw = (nw_base - T * dl_du - B * dl_dv).normalized()
+                                else:
+                                    nw = (nw_base - T * dl_du - B * dl_dv).normalized()
+
+                            # Project world-space normal into local orthonormal MikkTSpace (T, B, N) basis
+                            var ts_x = nw.dot(T)
+                            var ts_y = nw.dot(B)
+                            var ts_z = nw.dot(N)
+                            tex.pixels[idx] = _pack_tangent_normal_px(ts_x, ts_y, ts_z)
+                            if not covered[idx]:
+                                covered[idx] = True
+                                covered_cnt += 1
+
+                if covered_cnt > 0:
+                    ultratex_pad(tex, covered^, 4, UInt32(0xFF8080FF))
+                    return tex^
+
+    # Fallback (no mesh provided): tangent-aligned UV luminance gradients
     for y in range(h):
         var ym = max(0, y - 1)
         var yp = min(h - 1, y + 1)
@@ -107,17 +284,7 @@ def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float
             var xp = min(w - 1, x + 1)
             var dx = (lum[y * w + xp] - lum[y * w + xm]) * strength
             var dy = (lum[yp * w + x] - lum[ym * w + x]) * strength
-            var nx = -dx
-            var ny = -dy
-            var nz = Float32(1.0)
-            var inv_l = Float32(1.0) / sqrt(nx * nx + ny * ny + nz * nz)
-            nx *= inv_l
-            ny *= inv_l
-            nz *= inv_l
-            var r = UInt32(min(Float32(255.0), max(Float32(0.0), (nx * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
-            var g = UInt32(min(Float32(255.0), max(Float32(0.0), (ny * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
-            var b = UInt32(min(Float32(255.0), max(Float32(0.0), (nz * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
-            tex.pixels[y * w + x] = UInt32(0xFF000000) | (r << 16) | (g << 8) | b
+            tex.pixels[y * w + x] = _pack_tangent_normal_px(-dx, -dy, Float32(1.0))
     return tex^
 
 
@@ -379,7 +546,13 @@ def ultratex_texture(
             model.textures.append(base_tex^)
             if bake_tangent_normal:
                 mesh.normal_orm_texture = len(model.textures)
-                model.textures.append(bake_tangent_normal_texture(model.textures[mesh.texture]))
+                model.textures.append(
+                    bake_tangent_normal_texture(
+                        model.textures[mesh.texture],
+                        Float32(1.4),
+                        Optional[NativeMesh](mesh.copy()),
+                    )
+                )
         else:
             mesh.orm_texture = len(model.textures)
             mesh.metallic = 1

@@ -2178,8 +2178,27 @@ def _par_adapter_chunk1[C0: Component](view: ChunkView, lane: Int, ctx_addr: Int
     var ctx = Pointer[_ParAdapterCtx1[C0], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
-    for r in range(n):
-        kfn(lane, view.global_offset + r, view.entity(r), view.cell_ptr[C0](0, r), ctx.user_ctx)
+    if n <= 0:
+        return
+    var base_off = view.global_offset
+    var uctx = ctx.user_ctx
+    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    if view.col_is_sparse[0] == 0:
+        var stride0 = view.col_strides[0]
+        var base0 = view.col_ptrs[0]
+        var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+        for r in range(n):
+            kfn(
+                lane,
+                base_off + r,
+                ents[unsafe_offset=r],
+                Pointer[C0, MutAnyOrigin](unsafe_from_address=p0),
+                uctx,
+            )
+            p0 += stride0
+    else:
+        for r in range(n):
+            kfn(lane, base_off + r, ents[unsafe_offset=r], view.cell_ptr[C0](0, r), uctx)
 
 
 @fieldwise_init
@@ -2194,15 +2213,39 @@ def _par_adapter_chunk2[C0: Component, C1: Component](view: ChunkView, lane: Int
     var ctx = Pointer[_ParAdapterCtx2[C0, C1], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
-    for r in range(n):
-        kfn(
-            lane,
-            view.global_offset + r,
-            view.entity(r),
-            view.cell_ptr[C0](0, r),
-            view.cell_ptr[C1](1, r),
-            ctx.user_ctx,
-        )
+    if n <= 0:
+        return
+    var base_off = view.global_offset
+    var uctx = ctx.user_ctx
+    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    if view.col_is_sparse[0] == 0 and view.col_is_sparse[1] == 0:
+        var stride0 = view.col_strides[0]
+        var stride1 = view.col_strides[1]
+        var base0 = view.col_ptrs[0]
+        var base1 = view.col_ptrs[1]
+        var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+        var p1 = base1 if (base1 != 0 or stride1 != 0) else view.entities_ptr
+        for r in range(n):
+            kfn(
+                lane,
+                base_off + r,
+                ents[unsafe_offset=r],
+                Pointer[C0, MutAnyOrigin](unsafe_from_address=p0),
+                Pointer[C1, MutAnyOrigin](unsafe_from_address=p1),
+                uctx,
+            )
+            p0 += stride0
+            p1 += stride1
+    else:
+        for r in range(n):
+            kfn(
+                lane,
+                base_off + r,
+                ents[unsafe_offset=r],
+                view.cell_ptr[C0](0, r),
+                view.cell_ptr[C1](1, r),
+                uctx,
+            )
 
 
 @fieldwise_init
@@ -2225,16 +2268,49 @@ def _par_adapter_chunk3[C0: Component, C1: Component, C2: Component](
     var ctx = Pointer[_ParAdapterCtx3[C0, C1, C2], ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var kfn = ctx.kernel
     var n = view.len()
-    for r in range(n):
-        kfn(
-            lane,
-            view.global_offset + r,
-            view.entity(r),
-            view.cell_ptr[C0](0, r),
-            view.cell_ptr[C1](1, r),
-            view.cell_ptr[C2](2, r),
-            ctx.user_ctx,
-        )
+    if n <= 0:
+        return
+    var base_off = view.global_offset
+    var uctx = ctx.user_ctx
+    var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+    if (
+        view.col_is_sparse[0] == 0
+        and view.col_is_sparse[1] == 0
+        and view.col_is_sparse[2] == 0
+    ):
+        var stride0 = view.col_strides[0]
+        var stride1 = view.col_strides[1]
+        var stride2 = view.col_strides[2]
+        var base0 = view.col_ptrs[0]
+        var base1 = view.col_ptrs[1]
+        var base2 = view.col_ptrs[2]
+        var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+        var p1 = base1 if (base1 != 0 or stride1 != 0) else view.entities_ptr
+        var p2 = base2 if (base2 != 0 or stride2 != 0) else view.entities_ptr
+        for r in range(n):
+            kfn(
+                lane,
+                base_off + r,
+                ents[unsafe_offset=r],
+                Pointer[C0, MutAnyOrigin](unsafe_from_address=p0),
+                Pointer[C1, MutAnyOrigin](unsafe_from_address=p1),
+                Pointer[C2, MutAnyOrigin](unsafe_from_address=p2),
+                uctx,
+            )
+            p0 += stride0
+            p1 += stride1
+            p2 += stride2
+    else:
+        for r in range(n):
+            kfn(
+                lane,
+                base_off + r,
+                ents[unsafe_offset=r],
+                view.cell_ptr[C0](0, r),
+                view.cell_ptr[C1](1, r),
+                view.cell_ptr[C2](2, r),
+                uctx,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -3579,18 +3655,67 @@ struct World(Movable):
         self.query_entities_into(with_mask, out, without_mask)
         return out^
 
-    def query_changed_entities[C: Component](
+    def _collect_changed_in_archetype(
+        self,
+        arch_id: Int,
+        tid: Int,
+        is_sparse: Bool,
+        since_tick: UInt32,
+        check_sparse: Bool,
+        req_sparse: ComponentBitSet,
+        ex_sparse: ComponentBitSet,
+        mut out: List[Entity],
+    ):
+        ref arch = self.archetypes[arch_id]
+        var col_c = -1 if is_sparse else arch.col_index(tid)
+        for ch in range(len(arch.chunks)):
+            ref chunk = arch.chunks[ch]
+            if chunk.count <= 0:
+                continue
+            if not is_sparse and since_tick > 0 and not chunk.any_group_changed_since(col_c, since_tick):
+                continue
+            if not is_sparse and since_tick > 0:
+                var active_groups = (chunk.count + (SIMD_LANES - 1)) >> 3
+                for g in range(active_groups):
+                    if chunk.group_changed_tick(col_c, g) <= since_tick:
+                        continue
+                    var r_start = g << 3
+                    var r_end = min(chunk.count, r_start + SIMD_LANES)
+                    for r in range(r_start, r_end):
+                        var e = chunk.entities[r]
+                        if check_sparse:
+                            ref sm = self.entities[Int(e.index)].sparse_mask
+                            if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
+                                continue
+                        out.append(e)
+            else:
+                for r in range(chunk.count):
+                    var e = chunk.entities[r]
+                    if check_sparse:
+                        ref sm = self.entities[Int(e.index)].sparse_mask
+                        if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
+                            continue
+                    if is_sparse and since_tick > 0:
+                        ref sset = self.sparse_sets[self.comp_to_sparse[tid]]
+                        var di = sset.dense_index_of(e.index)
+                        if di < 0 or sset.changed_ticks[di] <= since_tick:
+                            continue
+                    out.append(e)
+
+    def query_changed_entities_into[C: Component](
         self,
         since_tick: UInt32,
+        mut out: List[Entity],
         with_mask: ComponentBitSet = ComponentBitSet(),
         without_mask: ComponentBitSet = ComponentBitSet(),
-    ) -> List[Entity]:
-        """Collects all live entities with `C` (plus `with_mask`, excluding `without_mask`)
-        whose `C` changed after `since_tick`, skipping unchanged chunks and 8-row SIMD groups."""
-        var out = List[Entity]()
+    ):
+        """Zero-allocation collection into caller-owned `out` buffer (clears `out` first) of all
+        live entities with `C` (plus `with_mask`, excluding `without_mask`) whose `C` changed
+        after `since_tick`, using `comp_to_archetypes` inverted index & 8-row SIMD change ticks (#019)."""
+        out.clear()
         var tid = self.find_component_by_hash(C.COMPONENT_ID)
         if tid < 0:
-            return out^
+            return
         var full_with = with_mask.with_bit(tid)
         var req_table = full_with.intersection(self.table_comp_mask)
         var req_sparse = full_with.intersection(self.sparse_comp_mask)
@@ -3598,14 +3723,14 @@ struct World(Movable):
         var ex_sparse = without_mask.intersection(self.sparse_comp_mask)
         var known = self.table_comp_mask.union(self.sparse_comp_mask)
         if not known.contains_all(full_with):
-            return out^
+            return
 
         var is_sparse = (C.STORAGE_MODE == STORAGE_SPARSE)
         if not req_sparse.is_empty():
             var drv = self._smallest_sparse_driver(req_sparse)
             if drv[0] >= 0:
                 if drv[1] == 0:
-                    return out^
+                    return
                 var use_sparse = req_table.is_empty() or (
                     drv[1] < self._matching_archetype_entity_count(req_table, ex_table)
                 )
@@ -3641,49 +3766,44 @@ struct World(Movable):
                                 ):
                                     continue
                         out.append(e)
-                    return out^
+                    return
 
         var check_sparse = (not req_sparse.is_empty()) or (not ex_sparse.is_empty())
+        var best_tid = self._smallest_table_archetype_driver(req_table)
+        if best_tid >= 0:
+            ref candidates = self.comp_to_archetypes[best_tid]
+            for ci in range(len(candidates)):
+                var a = candidates[ci]
+                ref arch = self.archetypes[a]
+                if not arch.table_mask.contains_all(req_table):
+                    continue
+                if arch.table_mask.intersects(ex_table):
+                    continue
+                self._collect_changed_in_archetype(
+                    a, tid, is_sparse, since_tick, check_sparse, req_sparse, ex_sparse, out
+                )
+            return
+
         for a in range(len(self.archetypes)):
             ref arch = self.archetypes[a]
             if not arch.table_mask.contains_all(req_table):
                 continue
             if arch.table_mask.intersects(ex_table):
                 continue
-            var col_c = -1 if is_sparse else arch.col_index(tid)
-            for ch in range(len(arch.chunks)):
-                ref chunk = arch.chunks[ch]
-                if chunk.count <= 0:
-                    continue
-                if not is_sparse and since_tick > 0 and not chunk.any_group_changed_since(col_c, since_tick):
-                    continue
-                if not is_sparse and since_tick > 0:
-                    var active_groups = (chunk.count + (SIMD_LANES - 1)) >> 3
-                    for g in range(active_groups):
-                        if chunk.group_changed_tick(col_c, g) <= since_tick:
-                            continue
-                        var r_start = g << 3
-                        var r_end = min(chunk.count, r_start + SIMD_LANES)
-                        for r in range(r_start, r_end):
-                            var e = chunk.entities[r]
-                            if check_sparse:
-                                ref sm = self.entities[Int(e.index)].sparse_mask
-                                if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
-                                    continue
-                            out.append(e)
-                else:
-                    for r in range(chunk.count):
-                        var e = chunk.entities[r]
-                        if check_sparse:
-                            ref sm = self.entities[Int(e.index)].sparse_mask
-                            if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
-                                continue
-                        if is_sparse and since_tick > 0:
-                            ref sset = self.sparse_sets[self.comp_to_sparse[tid]]
-                            var di = sset.dense_index_of(e.index)
-                            if di < 0 or sset.changed_ticks[di] <= since_tick:
-                                continue
-                        out.append(e)
+            self._collect_changed_in_archetype(
+                a, tid, is_sparse, since_tick, check_sparse, req_sparse, ex_sparse, out
+            )
+
+    def query_changed_entities[C: Component](
+        self,
+        since_tick: UInt32,
+        with_mask: ComponentBitSet = ComponentBitSet(),
+        without_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> List[Entity]:
+        """Collects all live entities with `C` (plus `with_mask`, excluding `without_mask`)
+        whose `C` changed after `since_tick`, skipping unchanged chunks and 8-row SIMD groups."""
+        var out = List[Entity]()
+        self.query_changed_entities_into[C](since_tick, out, with_mask, without_mask)
         return out^
 
     def for_each_cached_chunk_fixed[
@@ -5411,12 +5531,21 @@ struct World(Movable):
                 rt_base,
             )
             run_parallel_ctx(pool, n_slices, disp, _par_chunk_worker[body])
-        for a in range(len(self.archetypes)):
-            for ch in range(len(self.archetypes[a].chunks)):
-                self.archetypes[a].chunks[ch].keep_alive()
-        for s in range(len(self.sparse_sets)):
-            self.sparse_sets[s].keep_alive()
-        self.keep_alive()
+            # Scope ASAP-destructor keep_alive() strictly to matched archetypes & referenced sparse sets (#019).
+            for mi in range(len(query.matched_archetypes)):
+                var a = query.matched_archetypes[mi]
+                if a >= 0 and a < len(self.archetypes):
+                    for ch in range(len(self.archetypes[a].chunks)):
+                        self.archetypes[a].chunks[ch].keep_alive()
+            var n_cols = min(query.required_count, MAX_CHUNK_QUERY_COLS)
+            for k in range(n_cols):
+                if query.col_is_sparse[k] != 0:
+                    var sidx = Int(query.col_sparse_sidx[k])
+                    if sidx >= 0 and sidx < len(self.sparse_sets):
+                        self.sparse_sets[sidx].keep_alive()
+            if query.sparse_driver_sidx >= 0 and query.sparse_driver_sidx < len(self.sparse_sets):
+                self.sparse_sets[query.sparse_driver_sidx].keep_alive()
+            self.keep_alive()
         var keep_scratch = len(query._chunk_scratch)
         _ = keep_scratch
         return total_visited

@@ -1,18 +1,74 @@
 """FLUX.2 VAE for UltraTex. Native CPU inference, HWC feature maps."""
 from std.collections import Dict
 from std.math import exp, sqrt
+from max.gpu import global_idx
 from flint.ml.gen3d_gpu import (
     gen3d_cfg_euler_step_dev,
     gen3d_segmented_attention_dev,
     gen3d_sparse_subm_conv3d_dev,
 )
 from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
+from flint.ml.gpu import FP
 from flint.ml.ultratex_gpu_vae import UltraTexVaeGpu
 from flint.platform.os import env_now, file_size
 from flint.core.jobs import JobPool, default_worker_count
 from flint.ml.ops import matmul_2d
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import Tensor, DT_F32
+
+
+def _slice_view_f32_gpu_kernel(
+    src: FP,
+    dst: FP,
+    offset_i: Int32,
+    n_i: Int32,
+):
+    """Device-to-device slice of a single `[H*W, C]` view from a batched `[V, H*W, C]` GPU buffer."""
+    var i = Int(global_idx.x)
+    if i < Int(n_i):
+        dst.unsafe_offset(i).unsafe_store(src.unsafe_offset(Int(offset_i) + i).unsafe_load())
+
+
+def slice_view_device(
+    mut rt: Gen3dGpuRuntime,
+    views_z_dev: DeviceActHandle,
+    view_idx: Int,
+    view_rows: Int,
+    cols: Int = 128,
+) raises -> DeviceActHandle:
+    """Extracts view `view_idx` (`[view_rows, cols]`) from a batched `[V * view_rows, cols]`
+    `DeviceActHandle` strictly on GPU with zero host readback (falls back to host slice off-GPU)."""
+    var view_elems = view_rows * cols
+    var elem_offset = view_idx * view_elems
+    if view_idx < 0 or view_rows < 1 or cols < 1 or (view_idx + 1) * view_rows > views_z_dev.rows or views_z_dev.cols != cols:
+        raise Error("slice_view_device: view slice out of bounds")
+    var out = DeviceActHandle()
+    out.rows = view_rows
+    out.cols = cols
+    out.dtype = DT_F32
+    if views_z_dev.on_device and rt.has_gpu():
+        var src_addr = rt.device_ptr(views_z_dev)
+        ref gm = rt.gpu.value()
+        var slot = gm.alloc_bytes(view_elems * 4)
+        var dst_addr = Int(gm.ptr_bytes(slot))
+        gm.ctx.enqueue_function[_slice_view_f32_gpu_kernel](
+            FP(unsafe_from_address=src_addr),
+            FP(unsafe_from_address=dst_addr),
+            Int32(elem_offset),
+            Int32(view_elems),
+            grid_dim=(view_elems + 255) // 256,
+            block_dim=256,
+        )
+        rt.gpu_ops += 1
+        out.slot = slot
+        out.on_device = True
+        return out^
+    out.host = List[Float32](length=view_elems, fill=Float32(0.0))
+    if len(views_z_dev.host) >= elem_offset + view_elems:
+        for i in range(view_elems):
+            out.host[i] = views_z_dev.host[elem_offset + i]
+    out.on_device = False
+    return out^
 
 
 def ultratex_encoder_path(weights_dir: String) -> String:
@@ -230,6 +286,8 @@ struct UltraTexVAE(Movable):
     var layer_keys: Dict[String, Int]
     var mean: Tensor
     var scale: Tensor
+    var gpu_dit_to_vae_zero_copy_handoffs: Int
+    var host_stalls: Int
 
     def __init__(out self, base_path: String, decoder_path: String, use_gpu: Bool = False) raises:
         """`use_gpu` (or FLINT_ULTRATEX_GPU=1) runs the convolutions and attention on an NVIDIA GPU."""
@@ -256,6 +314,8 @@ struct UltraTexVAE(Movable):
         self.gpu = List[UltraTexVaeGpu]()
         self.rt = Gen3dGpuRuntime(use_gpu=use_gpu)
         self.layer_keys = Dict[String, Int]()
+        self.gpu_dit_to_vae_zero_copy_handoffs = 0
+        self.host_stalls = 0
         if use_gpu:
             var device = UltraTexVaeGpu()
             if device.ctx.target.is_nvidia_gpu():
@@ -566,6 +626,34 @@ struct UltraTexVAE(Movable):
         var rgb_dev = self._conv_dec_dev(n_out, cur_h, cur_w, cur_c, 3, 3, "conv_out")
         self.rt.release_act(n_out)
         return rgb_dev^
+
+    def decode_views_device(
+        mut self,
+        views_z_dev: DeviceActHandle,
+        num_views: Int,
+        h: Int,
+        w: Int,
+        seg_offsets: List[Int32] = List[Int32](),
+    ) raises -> List[DeviceActHandle]:
+        """Batched 100% GPU-resident multi-view UltraTex VAE decoder (`[V * h * w, 128]` -> `V` device RGB handles).
+
+        Slices each view strictly device-to-device on `Gen3dGpuRuntime` and runs `decode_device`
+        with ZERO host readback between DiT scatter and VAE decode (#085).
+        """
+        if num_views < 1 or h < 1 or w < 1 or views_z_dev.cols != 128 or views_z_dev.rows != num_views * h * w:
+            raise Error("UltraTexVAE.decode_views_device: expected [num_views * h * w, 128] DeviceActHandle")
+        var out_views = List[DeviceActHandle](capacity=num_views)
+        var zero_copy = views_z_dev.on_device and self.rt.has_gpu()
+        for v in range(num_views):
+            var z_v = slice_view_device(self.rt, views_z_dev, v, h * w, 128)
+            var rgb_v = self.decode_device(z_v, h, w, seg_offsets)
+            self.rt.release_act(z_v)
+            out_views.append(rgb_v^)
+        if zero_copy:
+            self.gpu_dit_to_vae_zero_copy_handoffs += 1
+        else:
+            self.host_stalls += 1
+        return out_views^
 
     def sparse_feature_conv_dev(
         mut self,

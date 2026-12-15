@@ -82,6 +82,8 @@ from flint.render.shader_dsl import (
     IR_OP_MAT4_CONSTRUCT,
     IR_OP_MAT4_MUL_MAT4,
     IR_OP_MAT4_MUL_VEC4,
+    IR_OP_MEMORY_BARRIER,
+    IR_OP_PACK_F16X2,
     IR_OP_PARAM_F32,
     IR_OP_POW,
     IR_OP_PUSH_F32,
@@ -101,6 +103,8 @@ from flint.render.shader_dsl import (
     IR_OP_SIN,
     IR_OP_SLT,
     IR_OP_SMUL,
+    IR_OP_SPEC_CONST_BOOL,
+    IR_OP_SPEC_CONST_U32,
     IR_OP_SQRT,
     IR_OP_SSUB,
     IR_OP_STAGE_INPUT,
@@ -121,6 +125,7 @@ from flint.render.shader_dsl import (
     IR_OP_UMAX,
     IR_OP_UMIN,
     IR_OP_UMOD,
+    IR_OP_UNPACK_F16X2,
     IR_OP_U_TO_F,
     IR_OP_VAR_F32,
     IR_OP_VAR_U32,
@@ -144,6 +149,106 @@ from flint.render.shader_dsl import (
     ShaderIrGraph,
     ShaderIrInst,
 )
+
+# Extended IR opcodes lowered by WGSL & GLSL transpilers (#016):
+# - `IR_OP_SPEC_CONST_F32`: `const_u32` = specialization constant id, `const_f32` = default f32 value.
+# - `IR_OP_DISCARD_IF`: `a` = bool SSA id (or 0 for unconditional discard).
+comptime IR_OP_SPEC_CONST_F32: Int = 136
+comptime IR_OP_DISCARD_IF: Int = 137
+
+
+def _spec_const_id(ins: ShaderIrInst) -> Int:
+    if ins.op == IR_OP_SPEC_CONST_F32:
+        return Int(ins.const_u32)
+    return max(0, Int(ins.const_f32))
+
+
+def _is_hoisted_op(op: Int) -> Bool:
+    return (
+        op == IR_OP_INPUT
+        or op == IR_OP_PARAM_F32
+        or op == IR_OP_CONST_F32
+        or op == IR_OP_CONST_U32
+        or op == IR_OP_CONST_I32
+        or op == IR_OP_CONST_BOOL
+        or op == IR_OP_SPEC_CONST_BOOL
+        or op == IR_OP_SPEC_CONST_U32
+        or op == IR_OP_SPEC_CONST_F32
+        or op == IR_OP_VAR_F32
+        or op == IR_OP_VAR_U32
+    )
+
+
+def _emit_wgsl_spec_consts(ir: ShaderIrGraph) -> String:
+    """Emits deduplicated module-scope WGSL `@id(N) override` specialization constants."""
+    var s = String("")
+    var seen = Dict[Int, Bool]()
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if op != IR_OP_SPEC_CONST_BOOL and op != IR_OP_SPEC_CONST_U32 and op != IR_OP_SPEC_CONST_F32:
+            continue
+        var sid = _spec_const_id(ins)
+        if seen.get(sid):
+            continue
+        seen[sid] = True
+        if op == IR_OP_SPEC_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "@id(" + String(sid) + ") override flint_spec_" + String(sid) + ": bool = " + bl + ";\n"
+        elif op == IR_OP_SPEC_CONST_U32:
+            s += "@id(" + String(sid) + ") override flint_spec_" + String(sid) + ": u32 = " + String(ins.const_u32) + "u;\n"
+        else:
+            s += "@id(" + String(sid) + ") override flint_spec_" + String(sid) + ": f32 = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+    return s^
+
+
+def _emit_glsl_spec_consts(ir: ShaderIrGraph) -> String:
+    """Emits deduplicated module-scope GLSL `layout(constant_id = N) const` specialization constants."""
+    var s = String("")
+    var seen = Dict[Int, Bool]()
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        var op = ins.op
+        if op != IR_OP_SPEC_CONST_BOOL and op != IR_OP_SPEC_CONST_U32 and op != IR_OP_SPEC_CONST_F32:
+            continue
+        var sid = _spec_const_id(ins)
+        if seen.get(sid):
+            continue
+        seen[sid] = True
+        if op == IR_OP_SPEC_CONST_BOOL:
+            var bl = String("true") if ins.const_u32 != 0 else String("false")
+            s += "layout(constant_id = " + String(sid) + ") const bool flint_spec_" + String(sid) + " = " + bl + ";\n"
+        elif op == IR_OP_SPEC_CONST_U32:
+            s += "layout(constant_id = " + String(sid) + ") const uint flint_spec_" + String(sid) + " = " + String(ins.const_u32) + "u;\n"
+        else:
+            s += "layout(constant_id = " + String(sid) + ") const float flint_spec_" + String(sid) + " = " + _fmt_f32_literal(ins.const_f32) + ";\n"
+    return s^
+
+
+def _emit_wgsl_spec_const_bindings(ir: ShaderIrGraph) -> String:
+    var s = String("")
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_SPEC_CONST_BOOL:
+            s += "    let " + _ssa(ins.result_id) + ": bool = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+        elif ins.op == IR_OP_SPEC_CONST_U32:
+            s += "    let " + _ssa(ins.result_id) + ": u32 = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+        elif ins.op == IR_OP_SPEC_CONST_F32:
+            s += "    let " + _ssa(ins.result_id) + ": f32 = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+    return s^
+
+
+def _emit_glsl_spec_const_bindings(ir: ShaderIrGraph) -> String:
+    var s = String("")
+    for i in range(len(ir.insts)):
+        ref ins = ir.insts[i]
+        if ins.op == IR_OP_SPEC_CONST_BOOL:
+            s += "    bool " + _ssa(ins.result_id) + " = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+        elif ins.op == IR_OP_SPEC_CONST_U32:
+            s += "    uint " + _ssa(ins.result_id) + " = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+        elif ins.op == IR_OP_SPEC_CONST_F32:
+            s += "    float " + _ssa(ins.result_id) + " = flint_spec_" + String(_spec_const_id(ins)) + ";\n"
+    return s^
 
 
 def _fmt_f32_literal(v: Float32) -> String:
@@ -417,6 +522,18 @@ def _emit_wgsl_inst(
         return pad + "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
     if op == IR_OP_WORKGROUP_BARRIER:
         return pad + "workgroupBarrier();\n"
+    if op == IR_OP_MEMORY_BARRIER:
+        var has_wg = (ins.const_u32 & UInt32(0x100)) != 0
+        var has_st = (ins.const_u32 & UInt32(0x40)) != 0
+        if has_wg and not has_st:
+            return pad + "workgroupBarrier();\n"
+        if has_st and not has_wg:
+            return pad + "storageBarrier();\n"
+        return pad + "storageBarrier();\n" + pad + "workgroupBarrier();\n"
+    if op == IR_OP_DISCARD_IF:
+        if ins.a == 0:
+            return pad + "discard;\n"
+        return pad + "if (" + _ssa(ins.a) + ") { discard; }\n"
 
     var rhs: String
     if op == IR_OP_LOAD_VAR:
@@ -547,6 +664,15 @@ def _emit_wgsl_inst(
         rhs = "bitcast<f32>(" + _ssa(ins.a) + ")"
     elif op == IR_OP_BITCAST_U32:
         rhs = "bitcast<u32>(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_PACK_F16X2:
+        if ins.b != 0:
+            rhs = "pack2x16float(vec2<f32>(" + _ssa(ins.a) + ", " + _ssa(ins.b) + "))"
+        else:
+            rhs = "pack2x16float(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_UNPACK_F16X2:
+        rhs = "unpack2x16float(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_SPEC_CONST_BOOL or op == IR_OP_SPEC_CONST_U32 or op == IR_OP_SPEC_CONST_F32:
+        rhs = "flint_spec_" + String(_spec_const_id(ins))
     elif op == IR_OP_IEQ:
         rhs = "(" + _ssa(ins.a) + " == " + _ssa(ins.b) + ")"
     elif op == IR_OP_INE:
@@ -659,6 +785,7 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
         s += "@group(1) @binding(5) var flint_normal_tex: texture_2d<f32>;\n"
         s += "@group(1) @binding(6) var flint_orm_tex: texture_2d<f32>;\n"
         s += "@group(1) @binding(7) var flint_detail_tex: texture_2d<f32>;\n"
+    s += _emit_wgsl_spec_consts(ir)
 
     s += "\nstruct FlintSurfaceIn {\n"
     s += "    world_pos: vec3<f32>,\n"
@@ -764,21 +891,14 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
             s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    s += _emit_wgsl_spec_const_bindings(ir)
 
     # Pass 2: Emit structured SSA body instructions.
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT
-            or op == IR_OP_PARAM_F32
-            or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32
-            or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32
-            or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -891,6 +1011,18 @@ def _emit_glsl_inst(
         return pad + "flint_lds_" + String(ins.const_u32) + "[" + _ssa(ins.a) + "] = " + _ssa(ins.b) + ";\n"
     if op == IR_OP_WORKGROUP_BARRIER:
         return pad + "barrier();\n" + pad + "memoryBarrierShared();\n"
+    if op == IR_OP_MEMORY_BARRIER:
+        var has_wg = (ins.const_u32 & UInt32(0x100)) != 0
+        var has_st = (ins.const_u32 & UInt32(0x40)) != 0
+        if has_wg and not has_st:
+            return pad + "memoryBarrierShared();\n" + pad + "barrier();\n"
+        if has_st and not has_wg:
+            return pad + "memoryBarrierBuffer();\n" + pad + "memoryBarrier();\n"
+        return pad + "memoryBarrier();\n" + pad + "barrier();\n"
+    if op == IR_OP_DISCARD_IF:
+        if ins.a == 0:
+            return pad + "discard;\n"
+        return pad + "if (" + _ssa(ins.a) + ") { discard; }\n"
 
     var rhs: String
     if op == IR_OP_LOAD_VAR:
@@ -1022,6 +1154,15 @@ def _emit_glsl_inst(
         rhs = "true"
     elif op == IR_OP_BITCAST_U32:
         rhs = "floatBitsToUint(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_PACK_F16X2:
+        if ins.b != 0:
+            rhs = "packHalf2x16(vec2(" + _ssa(ins.a) + ", " + _ssa(ins.b) + "))"
+        else:
+            rhs = "packHalf2x16(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_UNPACK_F16X2:
+        rhs = "unpackHalf2x16(" + _ssa(ins.a) + ")"
+    elif op == IR_OP_SPEC_CONST_BOOL or op == IR_OP_SPEC_CONST_U32 or op == IR_OP_SPEC_CONST_F32:
+        rhs = "flint_spec_" + String(_spec_const_id(ins))
     elif op == IR_OP_IEQ:
         rhs = "(" + _ssa(ins.a) + " == " + _ssa(ins.b) + ")"
     elif op == IR_OP_INE:
@@ -1140,6 +1281,7 @@ def emit_surface_glsl_es300(
         s += "uniform sampler2D u_flint_normal_tex;\n"
         s += "uniform sampler2D u_flint_orm_tex;\n"
         s += "uniform sampler2D u_flint_detail_tex;\n"
+    s += _emit_glsl_spec_consts(ir)
 
     var should_emit_structs = emit_struct_defs
     if should_emit_structs:
@@ -1247,21 +1389,14 @@ def emit_surface_glsl_es300(
             s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    s += _emit_glsl_spec_const_bindings(ir)
 
     # Pass 2: Emit structured SSA body instructions.
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT
-            or op == IR_OP_PARAM_F32
-            or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32
-            or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32
-            or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1369,6 +1504,7 @@ def emit_image_effect_wgsl(ir: ShaderIrGraph) -> String:
         s += "    data: array<vec4<f32>, 4>,\n"
         s += "};\n"
         s += "@group(0) @binding(5) var<uniform> flint_audio: FlintAudioTelemetry;\n"
+    s += _emit_wgsl_spec_consts(ir)
 
     s += "\nstruct FlintImageEffectIn {\n"
     s += "    color: vec3<f32>,\n"
@@ -1406,20 +1542,13 @@ def emit_image_effect_wgsl(ir: ShaderIrGraph) -> String:
             s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    s += _emit_wgsl_spec_const_bindings(ir)
 
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT
-            or op == IR_OP_PARAM_F32
-            or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32
-            or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32
-            or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1494,6 +1623,7 @@ def emit_image_effect_glsl_es300(
     s += "uniform sampler2D u_flint_prev_tex;\n"
     s += "uniform float u_time;\n"
     s += "uniform float u_dt;\n"
+    s += _emit_glsl_spec_consts(ir)
     s += "in vec2 v_uv;\n"
     s += "out vec4 fragColor;\n\n"
 
@@ -1533,20 +1663,13 @@ def emit_image_effect_glsl_es300(
             s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    s += _emit_glsl_spec_const_bindings(ir)
 
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT
-            or op == IR_OP_PARAM_F32
-            or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32
-            or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32
-            or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1671,6 +1794,7 @@ def emit_compute_wgsl(ir: ShaderIrGraph) -> String:
             "var<workgroup> flint_lds_" + String(ld.id) + ": array<"
             + _wgsl_type(ld.elem_type) + ", " + String(ld.count) + ">; // " + ld.name + "\n"
         )
+    s += _emit_wgsl_spec_consts(ir)
     s += (
         "\n@compute @workgroup_size("
         + String(max(1, ir.stage_meta.workgroup_x)) + ", "
@@ -1697,14 +1821,12 @@ def emit_compute_wgsl(ir: ShaderIrGraph) -> String:
             s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    s += _emit_wgsl_spec_const_bindings(ir)
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1755,6 +1877,7 @@ def emit_compute_glsl(ir: ShaderIrGraph, include_version_header: Bool = True) ->
         )
     if ir.uses_texture:
         s += "uniform sampler2D u_flint_albedo_tex;\n"
+    s += _emit_glsl_spec_consts(ir)
     s += "\nvoid main() {\n"
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
@@ -1771,14 +1894,12 @@ def emit_compute_glsl(ir: ShaderIrGraph, include_version_header: Bool = True) ->
             s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    s += _emit_glsl_spec_const_bindings(ir)
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1803,6 +1924,7 @@ def emit_surface_wpo_wgsl(ir: ShaderIrGraph) -> String:
         s += "    data: array<vec4<f32>, 4>,\n"
         s += "};\n"
         s += "@group(1) @binding(3) var<uniform> flint_audio: FlintAudioTelemetry;\n"
+    s += _emit_wgsl_spec_consts(wpo_ir)
     s += "\nstruct FlintSurfaceIn {\n"
     s += "    world_pos: vec3<f32>,\n"
     s += "    local_pos: vec3<f32>,\n"
@@ -1848,15 +1970,12 @@ def emit_surface_wpo_wgsl(ir: ShaderIrGraph) -> String:
             s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    s += _emit_wgsl_spec_const_bindings(wpo_ir)
     var indent = 1
     for i in range(len(wpo_ir.insts)):
         ref ins = wpo_ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT or op == IR_OP_PARAM_F32 or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32 or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1894,6 +2013,7 @@ def emit_surface_wpo_glsl_es300(
     s += "uniform vec4 u_flint_params[4];\n"
     if _ir_uses_audio(wpo_ir):
         s += "uniform vec4 u_audio[4];\n"
+    s += _emit_glsl_spec_consts(wpo_ir)
     if emit_struct_defs:
         s += "\nstruct FlintSurfaceIn {\n"
         s += "    vec3 world_pos;\n"
@@ -1940,15 +2060,12 @@ def emit_surface_wpo_glsl_es300(
             s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    s += _emit_glsl_spec_const_bindings(wpo_ir)
     var indent = 1
     for i in range(len(wpo_ir.insts)):
         ref ins = wpo_ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_INPUT or op == IR_OP_PARAM_F32 or op == IR_OP_CONST_F32
-            or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32 or op == IR_OP_CONST_BOOL
-            or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -1990,6 +2107,7 @@ def emit_stage_wgsl(ir: ShaderIrGraph) -> String:
         ref im = ir.images[i]
         var im_access = String("read") if im.read_only else String("read_write")
         s += "@group(0) @binding(" + String(im.binding) + ") var flint_img_" + String(im.binding) + ": texture_storage_2d<rgba16float, " + im_access + ">;\n"
+    s += _emit_wgsl_spec_consts(ir)
 
     s += "\nstruct StageIn {\n"
     var has_in = False
@@ -2040,14 +2158,12 @@ def emit_stage_wgsl(ir: ShaderIrGraph) -> String:
             s += "    var " + _lvar(ins.result_id) + ": f32 = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    var " + _lvar(ins.result_id) + ": u32 = 0u;\n"
+    s += _emit_wgsl_spec_const_bindings(ir)
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32
-            or op == IR_OP_CONST_BOOL or op == IR_OP_PARAM_F32 or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:
@@ -2073,6 +2189,7 @@ def emit_stage_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = True
     s += "uniform vec4 u_flint_params[4];\n"
     if ir.uses_texture:
         s += "uniform sampler2D u_flint_albedo_tex;\n"
+    s += _emit_glsl_spec_consts(ir)
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         if ins.op == IR_OP_STAGE_INPUT:
@@ -2108,14 +2225,12 @@ def emit_stage_glsl_es300(ir: ShaderIrGraph, include_version_header: Bool = True
             s += "    float " + _lvar(ins.result_id) + " = 0.0;\n"
         elif ins.op == IR_OP_VAR_U32:
             s += "    uint " + _lvar(ins.result_id) + " = 0u;\n"
+    s += _emit_glsl_spec_const_bindings(ir)
     var indent = 1
     for i in range(len(ir.insts)):
         ref ins = ir.insts[i]
         var op = ins.op
-        if (
-            op == IR_OP_CONST_F32 or op == IR_OP_CONST_U32 or op == IR_OP_CONST_I32
-            or op == IR_OP_CONST_BOOL or op == IR_OP_PARAM_F32 or op == IR_OP_VAR_F32 or op == IR_OP_VAR_U32
-        ):
+        if _is_hoisted_op(op):
             continue
         if op == IR_OP_ELSE or op == IR_OP_IF_END or op == IR_OP_LOOP_END:
             if indent > 1:

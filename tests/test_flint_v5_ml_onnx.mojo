@@ -27,7 +27,7 @@ from flint.ml.gen3d_gpu import (
     gen3d_segmented_attention_dev,
     gen3d_sparse_subm_conv3d_dev,
 )
-from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.gpu import (
     GB_ADD,
     GU_RELU,
@@ -40,7 +40,12 @@ from flint.ml.gpu import (
 )
 from flint.ml.hi3d_gpu import Hi3DGpuTransformer
 from flint.ml.trellis2 import TrellisStructureDecoder
-from flint.ml.ultratex_vae import UltraTexVAE
+from flint.ml.ultratex import (
+    scatter_dit_tokens_to_vae_views_cpu,
+    scatter_dit_tokens_to_vae_views_dev,
+)
+from flint.ml.ultratex_gpu_blocks import DeviceRows
+from flint.ml.ultratex_vae import UltraTexVAE, slice_view_device
 from flint.ml.splat_gpu import (
     blelloch_exclusive_scan_u32_gpu,
     eval_2dgs_tile_loss_and_grad_cpu,
@@ -54,8 +59,46 @@ from flint.ml.ultratex_gpu import UltraTexGpu, _project_tiled
 from flint.ml.vision_ops import VisionGpuOps, vision_attention
 from flint.render.aaa_2dgs import SurfelGpu, pack_surfels_flat
 from flint.assets.image import NativeImage
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeTexture
 from flint.assets.uv_unwrap import unwrap_mesh_uvs
+from flint.ecs.world import (
+    Component,
+    ComponentBitSet,
+    Entity,
+    STORAGE_TABLE,
+    World,
+    comp_hash64,
+)
+from flint.render.shader_dsl import (
+    IR_OP_CONST_F32,
+    IR_OP_FLT,
+    IR_OP_MEMORY_BARRIER,
+    IR_OP_PACK_F16X2,
+    IR_OP_SPEC_CONST_BOOL,
+    IR_OP_SPEC_CONST_U32,
+    IR_OP_STAGE_INPUT,
+    IR_OP_STAGE_OUTPUT,
+    IR_OP_STORAGE_STORE_U32,
+    IR_OP_UNPACK_F16X2,
+    IR_STAGE_COMPUTE,
+    IR_STAGE_FRAGMENT,
+    IR_TYPE_BOOL,
+    IR_TYPE_F32,
+    IR_TYPE_U32,
+    IR_TYPE_VEC2,
+    IR_TYPE_VEC4,
+    IrBufferBinding,
+    ShaderIrGraph,
+    ShaderIrInst,
+)
+from flint.render.shader_transpile import (
+    IR_OP_DISCARD_IF,
+    IR_OP_SPEC_CONST_F32,
+    emit_glsl_es300,
+    emit_wgsl,
+    validate_glsl_es300_source,
+    validate_wgsl_source,
+)
 from flint.ml.diff_material import (
     MaterialFitConfig,
     eval_sh9_ibl,
@@ -65,7 +108,11 @@ from flint.ml.diff_material import (
 )
 from flint.ml.ultratex_mesh import UltraTexProjector
 from flint.ml.ultratex_dit import UltraTexDiT
-from flint.ml.ultratex_pipeline import bake_views_to_lscm_atlas, _inpaint_occluded_texels
+from flint.ml.ultratex_pipeline import (
+    bake_tangent_normal_texture,
+    bake_views_to_lscm_atlas,
+    _inpaint_occluded_texels,
+)
 from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
 from flint.ml.direct3d_v3 import Direct3DRefineOptions
 from flint.ml.pixal3d_flow import PixalFlow
@@ -3626,6 +3673,406 @@ def test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin() raise
     print("  v18-E #086/#087: Default Zero-Alloc PerceptionPlugin & Live Contour-Tracked NavPlugin Obstacle Sync: ok")
 
 
+@fieldwise_init
+struct _V19Pos(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.v19e.Pos")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var x: Float32
+    var y: Float32
+
+
+@fieldwise_init
+struct _V19Vel(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.v19e.Vel")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var vx: Float32
+    var vy: Float32
+
+
+@fieldwise_init
+struct _V19Acc(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.v19e.Acc")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var ax: Float32
+    var ay: Float32
+
+
+@fieldwise_init
+struct _V19Dummy(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.v19e.Dummy")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var tag: Int32
+
+
+def _v19_par1_kernel(
+    lane: Int, idx: Int, e: Entity, p: Pointer[_V19Pos, MutAnyOrigin], uctx: Int
+):
+    _ = lane
+    _ = idx
+    _ = e
+    p[unsafe_offset=0].x += Float32(uctx)
+
+
+def _v19_par2_kernel(
+    lane: Int,
+    idx: Int,
+    e: Entity,
+    p: Pointer[_V19Pos, MutAnyOrigin],
+    v: Pointer[_V19Vel, MutAnyOrigin],
+    uctx: Int,
+):
+    _ = lane
+    _ = idx
+    _ = e
+    _ = uctx
+    p[unsafe_offset=0].x += v[unsafe_offset=0].vx
+    p[unsafe_offset=0].y += v[unsafe_offset=0].vy
+
+
+def _v19_par3_kernel(
+    lane: Int,
+    idx: Int,
+    e: Entity,
+    p: Pointer[_V19Pos, MutAnyOrigin],
+    v: Pointer[_V19Vel, MutAnyOrigin],
+    a: Pointer[_V19Acc, MutAnyOrigin],
+    uctx: Int,
+):
+    _ = lane
+    _ = idx
+    _ = e
+    _ = uctx
+    v[unsafe_offset=0].vx += a[unsafe_offset=0].ax
+    v[unsafe_offset=0].vy += a[unsafe_offset=0].ay
+    p[unsafe_offset=0].x += v[unsafe_offset=0].vx
+    p[unsafe_offset=0].y += v[unsafe_offset=0].vy
+
+
+def test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist() raises:
+    # ------------------------------------------------------------------
+    # 1. #085: GPU-Resident UltraTex DiT->VAE Token Scatter + View Slice
+    # ------------------------------------------------------------------
+    var tile_n = 2
+    var tile_tokens = tile_n * tile_n
+    var channels = 128
+    var bg_tile = Tensor.zeros([tile_tokens, channels])
+    for j in range(tile_tokens):
+        for c in range(channels):
+            bg_tile.f[j * channels + c] = Float32(-0.5) + Float32(j) * Float32(0.05) + Float32(c) * Float32(0.002)
+
+    # Foreground atlas rows spanning all 6 views (2x3 atlas of 2x2 tiles -> atlas width 6, height 4)
+    var fg_positions: List[Int] = [0, 2, 5, 7, 10, 12, 15, 17, 20, 23]
+    var n_fg = len(fg_positions)
+    var fg_vals = Tensor.zeros([n_fg, channels])
+    for tok in range(n_fg):
+        for c in range(channels):
+            fg_vals.f[tok * channels + c] = Float32(BFloat16(Float32(tok + 1) * Float32(0.25) + Float32(c) * Float32(0.01)))
+
+    var ref_pair = scatter_dit_tokens_to_vae_views_cpu(fg_vals, fg_positions, bg_tile, tile_n, 6, channels)
+    var ref_views = ref_pair[0].copy()
+    assert_equal(ref_pair[1].host_stalls, 1)
+    assert_equal(ref_pair[1].gpu_dit_to_vae_zero_copy_handoffs, 0)
+
+    var rt = Gen3dGpuRuntime(use_gpu=True)
+    if rt.has_gpu():
+        var fg_dev = DeviceRows.upload(rt.gpu.value().ctx, fg_vals)
+        rt.gpu.value().ctx.synchronize()
+        rt.reset_counters()
+        var dev_pair = scatter_dit_tokens_to_vae_views_dev(
+            rt,
+            Int(fg_dev.buf.unsafe_ptr()),
+            fg_positions,
+            bg_tile,
+            tile_n,
+            6,
+            channels,
+        )
+        var views_z_dev = dev_pair[0].copy()
+        var telem = dev_pair[1]
+        assert_true(views_z_dev.on_device, "#085 scatter output must stay strictly GPU-resident")
+        assert_equal(telem.gpu_dit_to_vae_zero_copy_handoffs, 1)
+        assert_equal(telem.host_stalls, 0)
+        assert_equal(telem.scattered_tokens, n_fg)
+        assert_equal(telem.view_count, 6)
+        assert_equal(rt.host_downloads, 0)
+        assert_true(rt.gpu_ops >= 2, "#085 must launch GPU bg-fill and token-scatter kernels")
+
+        # Slice all 6 per-view [tile_tokens, 128] DeviceActHandles on GPU (still 0 host downloads!)
+        var sliced_views = List[DeviceActHandle](capacity=6)
+        for v in range(6):
+            var z_v = slice_view_device(rt, views_z_dev, v, tile_tokens, channels)
+            assert_true(z_v.on_device, "#085 per-view slice must stay GPU-resident")
+            sliced_views.append(z_v^)
+        assert_equal(rt.host_downloads, 0)
+        for v in range(6):
+            var got = rt.download_f32(sliced_views[v])
+            rt.release_act(sliced_views[v])
+            var v_off = v * tile_tokens * channels
+            for i in range(tile_tokens * channels):
+                assert_true(
+                    abs(got[i] - ref_views.host[v_off + i]) < Float32(1.0e-5),
+                    "#085 GPU scattered & sliced view must match BF16 CPU reference exactly",
+                )
+        rt.release_act(views_z_dev)
+        _ = fg_dev.buf.unsafe_ptr()
+    _ = UltraTexVAE.decode_views_device
+
+    # ------------------------------------------------------------------
+    # 2. #085: True MikkTSpace TBN Normal Baking on Rotated & Mirrored UV Shells
+    # ------------------------------------------------------------------
+    # Quad in XY plane (N = +Z) with 90-deg rotated UV shell: +u -> world +Y, +v -> world -X
+    var rot_quad = NativeMesh()
+    # v0=(1,0,0) uv=(0,0); v1=(1,1,0) uv=(1,0); v2=(0,1,0) uv=(1,1); v3=(0,0,0) uv=(0,1)
+    rot_quad.positions = [
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0),
+    ]
+    rot_quad.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    rot_quad.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0),
+        Float32(0.0), Float32(1.0),
+    ]
+    rot_quad.indices = [0, 1, 2, 0, 2, 3]
+    # Note: rot_quad.tangents intentionally empty -> bake_tangent_normal_texture computes MikkTSpace TBN!
+
+    var sz = 16
+    var flat_alb = NativeTexture()
+    flat_alb.width = sz
+    flat_alb.height = sz
+    flat_alb.pixels = List[UInt32](length=sz * sz, fill=UInt32(0xFF808080))
+
+    # World-space normal tilted toward +X: Nw = normalize(0.5, 0.0, 1.0)
+    var nw_exp = Vec3(0.5, 0.0, 1.0).normalized()
+    var wr = UInt32(min(Float32(255.0), max(Float32(0.0), (nw_exp.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    var wg = UInt32(min(Float32(255.0), max(Float32(0.0), (nw_exp.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    var wb = UInt32(min(Float32(255.0), max(Float32(0.0), (nw_exp.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+    var world_tex = NativeTexture()
+    world_tex.width = sz
+    world_tex.height = sz
+    world_tex.pixels = List[UInt32](length=sz * sz, fill=UInt32(0xFF000000) | (wr << 16) | (wg << 8) | wb)
+
+    var baked_tbn = bake_tangent_normal_texture(
+        flat_alb,
+        Float32(0.0),
+        Optional[NativeMesh](rot_quad.copy()),
+        Optional[NativeTexture](world_tex.copy()),
+    )
+    var cp = baked_tbn.pixels[(sz // 2) * sz + (sz // 2)]
+    var ts_x = Float32((cp >> 16) & 0xFF) / Float32(127.5) - Float32(1.0)
+    var ts_y = Float32((cp >> 8) & 0xFF) / Float32(127.5) - Float32(1.0)
+    var ts_z = Float32(cp & 0xFF) / Float32(127.5) - Float32(1.0)
+    # T = +Y, B = cross(+Z, +Y) = -X, N = +Z => dot(Nw, T) = 0, dot(Nw, B) = -nw_exp.x, dot(Nw, N) = nw_exp.z
+    assert_true(abs(ts_x) < Float32(0.03), "#085 rotated UV shell tangent X must be ~0, not naive +0.447")
+    assert_true(ts_y < Float32(-0.40), "#085 rotated UV shell tangent Y must carry -Nw.x projection")
+    assert_true(ts_z > Float32(0.85), "#085 rotated UV shell tangent Z must remain near +0.894")
+    var T_rot = Vec3(0.0, 1.0, 0.0)
+    var B_rot = Vec3(-1.0, 0.0, 0.0)
+    var N_rot = Vec3(0.0, 0.0, 1.0)
+    var nw_rec = (T_rot * ts_x + B_rot * ts_y + N_rot * ts_z).normalized()
+    assert_true(nw_rec.dot(nw_exp) > Float32(0.998), "#085 reconstructed world normal from TBN must match Nw")
+
+    # Mirrored UV shell (+u -> +X, +v -> -Y, handedness w = -1) with luminance ramp along +v
+    var mir_quad = NativeMesh()
+    mir_quad.positions = [
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0),
+    ]
+    mir_quad.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    mir_quad.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0),
+        Float32(0.0), Float32(1.0),
+    ]
+    # Winding produces +Z normal: (0,1,0)->(0,0,0)->(1,0,0) has cross((0,-1,0),(1,-1,0)) = +Z
+    mir_quad.indices = [0, 3, 2, 0, 2, 1]
+    var ramp_alb = NativeTexture()
+    ramp_alb.width = sz
+    ramp_alb.height = sz
+    ramp_alb.pixels = List[UInt32](length=sz * sz, fill=UInt32(0xFF000000))
+    for y in range(sz):
+        var v_byte = UInt32((y * 255) // (sz - 1))
+        var px = UInt32(0xFF000000) | (v_byte << 16) | (v_byte << 8) | v_byte
+        for x in range(sz):
+            ramp_alb.pixels[y * sz + x] = px
+    var baked_mir = bake_tangent_normal_texture(ramp_alb, Float32(2.0), Optional[NativeMesh](mir_quad.copy()))
+    var mp = baked_mir.pixels[(sz // 2) * sz + (sz // 2)]
+    var m_x = Float32((mp >> 16) & 0xFF) / Float32(127.5) - Float32(1.0)
+    var m_y = Float32((mp >> 8) & 0xFF) / Float32(127.5) - Float32(1.0)
+    var m_z = Float32(mp & 0xFF) / Float32(127.5) - Float32(1.0)
+    assert_true(abs(m_x) < Float32(0.03), "#085 vertical luminance ramp must have ~0 tangent X slope")
+    assert_true(m_y < Float32(-0.15) and m_z > Float32(0.80), "#085 mirrored UV shell must bake valid -B slope")
+
+    # ------------------------------------------------------------------
+    # 3. #016: Complete WGSL & GLSL Lowering (pack/unpack f16x2, spec consts, memory_barrier, discard_if)
+    # ------------------------------------------------------------------
+    var comp_ir = ShaderIrGraph("v19e_pack_spec_barrier")
+    comp_ir.stage_meta.stage_kind = IR_STAGE_COMPUTE
+    comp_ir.stage_meta.workgroup_x = 64
+    comp_ir.buffers.append(IrBufferBinding(0, "out_buf", IR_TYPE_U32, False, False))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_SPEC_CONST_BOOL, result_id=1, result_type=IR_TYPE_BOOL, const_u32=UInt32(1), const_f32=Float32(0.0)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_SPEC_CONST_U32, result_id=2, result_type=IR_TYPE_U32, const_u32=UInt32(64), const_f32=Float32(1.0)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_SPEC_CONST_F32, result_id=3, result_type=IR_TYPE_F32, const_u32=UInt32(2), const_f32=Float32(0.5)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_CONST_F32, result_id=4, result_type=IR_TYPE_F32, const_f32=Float32(1.25)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_PACK_F16X2, result_id=5, result_type=IR_TYPE_U32, a=3, b=4))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_UNPACK_F16X2, result_id=6, result_type=IR_TYPE_VEC2, a=5))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_MEMORY_BARRIER, const_u32=UInt32(0x100), const_f32=Float32(2.0)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_MEMORY_BARRIER, const_u32=UInt32(0x40), const_f32=Float32(1.0)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_MEMORY_BARRIER, const_u32=UInt32(0x140), const_f32=Float32(1.0)))
+    comp_ir.insts.append(ShaderIrInst.make(IR_OP_STORAGE_STORE_U32, a=2, b=5, const_u32=UInt32(0)))
+
+    var comp_wgsl = emit_wgsl(comp_ir)
+    var comp_glsl = emit_glsl_es300(comp_ir)
+    var v_cw = validate_wgsl_source(comp_wgsl)
+    var v_cg = validate_glsl_es300_source(comp_glsl)
+    assert_true(v_cw.valid, "#016 compute WGSL must validate: " + v_cw.error)
+    assert_true(v_cg.valid, "#016 compute GLSL must validate: " + v_cg.error)
+    assert_true(comp_wgsl.find("@id(0) override flint_spec_0: bool = true;") >= 0)
+    assert_true(comp_wgsl.find("@id(1) override flint_spec_1: u32 = 64u;") >= 0)
+    assert_true(comp_wgsl.find("@id(2) override flint_spec_2: f32 = 0.5;") >= 0)
+    assert_true(comp_wgsl.find("pack2x16float(vec2<f32>(s3, s4))") >= 0)
+    assert_true(comp_wgsl.find("unpack2x16float(s5)") >= 0)
+    assert_true(comp_wgsl.find("workgroupBarrier();") >= 0)
+    assert_true(comp_wgsl.find("storageBarrier();") >= 0)
+    assert_true(comp_glsl.find("layout(constant_id = 0) const bool flint_spec_0 = true;") >= 0)
+    assert_true(comp_glsl.find("layout(constant_id = 1) const uint flint_spec_1 = 64u;") >= 0)
+    assert_true(comp_glsl.find("layout(constant_id = 2) const float flint_spec_2 = 0.5;") >= 0)
+    assert_true(comp_glsl.find("packHalf2x16(vec2(s3, s4))") >= 0)
+    assert_true(comp_glsl.find("unpackHalf2x16(s5)") >= 0)
+    assert_true(comp_glsl.find("memoryBarrier();") >= 0)
+    assert_true(comp_glsl.find("barrier();") >= 0)
+
+    var frag_ir = ShaderIrGraph("v19e_alpha_discard")
+    frag_ir.stage_meta.stage_kind = IR_STAGE_FRAGMENT
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_SPEC_CONST_F32, result_id=1, result_type=IR_TYPE_F32, const_u32=UInt32(0), const_f32=Float32(0.5)))
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_STAGE_INPUT, result_id=2, result_type=IR_TYPE_F32, const_u32=UInt32(0), label="alpha_in"))
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_FLT, result_id=3, result_type=IR_TYPE_BOOL, a=2, b=1))
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_DISCARD_IF, a=3))
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_STAGE_INPUT, result_id=4, result_type=IR_TYPE_VEC4, const_u32=UInt32(1), label="color_in"))
+    frag_ir.insts.append(ShaderIrInst.make(IR_OP_STAGE_OUTPUT, result_type=IR_TYPE_VEC4, a=4, const_u32=UInt32(0), label="frag_color"))
+
+    var frag_wgsl = emit_wgsl(frag_ir)
+    var frag_glsl = emit_glsl_es300(frag_ir)
+    var v_fw = validate_wgsl_source(frag_wgsl)
+    var v_fg = validate_glsl_es300_source(frag_glsl)
+    assert_true(v_fw.valid, "#016 fragment WGSL must validate: " + v_fw.error)
+    assert_true(v_fg.valid, "#016 fragment GLSL must validate: " + v_fg.error)
+    assert_true(frag_wgsl.find("if (s3) { discard; }") >= 0)
+    assert_true(frag_glsl.find("if (s3) { discard; }") >= 0)
+
+    # ------------------------------------------------------------------
+    # 4. #019: ECS Hoisted par_for_each1/2/3 + query_changed_entities_into + Scoped keep_alive
+    # ------------------------------------------------------------------
+    var w = World()
+    var tid_pos = w.register_component[_V19Pos]()
+    var tid_vel = w.register_component[_V19Vel]()
+    var tid_acc = w.register_component[_V19Acc]()
+    var tid_dum = w.register_component[_V19Dummy]()
+    _ = tid_pos
+
+    var ents_1 = List[Entity]()
+    var ents_2 = List[Entity]()
+    var ents_3 = List[Entity]()
+    for i in range(12):
+        var e1 = w.spawn()
+        _ = w.insert(e1, _V19Pos(Float32(i), Float32(0.0)))
+        ents_1.append(e1)
+
+        var e2 = w.spawn()
+        _ = w.insert(e2, _V19Pos(Float32(i), Float32(1.0)))
+        _ = w.insert(e2, _V19Vel(Float32(2.0), Float32(3.0)))
+        ents_2.append(e2)
+
+        var e3 = w.spawn()
+        _ = w.insert(e3, _V19Pos(Float32(i), Float32(2.0)))
+        _ = w.insert(e3, _V19Vel(Float32(1.0), Float32(1.0)))
+        _ = w.insert(e3, _V19Acc(Float32(0.5), Float32(1.5)))
+        ents_3.append(e3)
+
+        # Non-matching archetype that must be skipped by comp_to_archetypes & scoped keep_alive
+        var ed = w.spawn()
+        _ = w.insert(ed, _V19Dummy(Int32(i)))
+
+    var pool = JobPool()
+    _ = pool.start(2)
+
+    w.par_for_each1[_V19Pos](pool, _v19_par1_kernel, 10)
+    for i in range(12):
+        assert_true(abs(w.get[_V19Pos](ents_1[i]).x - Float32(i + 10)) < Float32(1.0e-5))
+
+    w.par_for_each2[_V19Pos, _V19Vel](pool, _v19_par2_kernel)
+    for i in range(12):
+        assert_true(abs(w.get[_V19Pos](ents_2[i]).x - Float32(i + 12)) < Float32(1.0e-5))
+        assert_true(abs(w.get[_V19Pos](ents_2[i]).y - Float32(4.0)) < Float32(1.0e-5))
+
+    w.par_for_each3[_V19Pos, _V19Vel, _V19Acc](pool, _v19_par3_kernel)
+    for i in range(12):
+        # e3 started at (i+10 + 1, 2 + 1) after par1+par2; par3 adds acc (0.5, 1.5) to vel -> (1.5, 2.5), then adds to pos
+        assert_true(abs(w.get[_V19Pos](ents_3[i]).x - Float32(Float32(i) + Float32(12.5))) < Float32(1.0e-5))
+        assert_true(abs(w.get[_V19Pos](ents_3[i]).y - Float32(5.5)) < Float32(1.0e-5))
+
+    pool.stop()
+
+    # Indexed zero-alloc query_changed_entities_into + reuse + with_mask / without_mask
+    var t_before = w.advance_tick()
+    _ = w.advance_tick()
+    # Mutate 1 entity in ents_1 and 1 entity in ents_3 (with _V19Acc)
+    w.get_ptr_mut[_V19Pos](ents_1[0]).value()[unsafe_offset=0].x = Float32(999.0)
+    w.get_ptr_mut[_V19Pos](ents_3[0]).value()[unsafe_offset=0].x = Float32(888.0)
+
+    var changed_buf = List[Entity](capacity=64)
+    changed_buf.append(ents_2[0])  # stale element must be cleared by query_changed_entities_into
+    w.query_changed_entities_into[_V19Pos](t_before, changed_buf)
+    var changed_vec = w.query_changed_entities[_V19Pos](t_before)
+    assert_equal(len(changed_buf), len(changed_vec))
+    assert_true(len(changed_buf) >= 2 and len(changed_buf) <= 16)
+
+    # Filter with with_mask=_V19Acc -> only ents_3 chunk group should match!
+    w.query_changed_entities_into[_V19Pos](
+        t_before,
+        changed_buf,
+        with_mask=ComponentBitSet().with_bit(tid_acc),
+    )
+    var found_e3 = False
+    for i in range(len(changed_buf)):
+        assert_true(w.has[_V19Acc](changed_buf[i]), "#019 with_mask filter must hold")
+        assert_false(w.has[_V19Dummy](changed_buf[i]))
+        if changed_buf[i] == ents_3[0]:
+            found_e3 = True
+    assert_true(found_e3, "#019 changed entity in ents_3 must be found via comp_to_archetypes")
+
+    # Filter with without_mask=_V19Vel -> ents_3 excluded, ents_1 included!
+    w.query_changed_entities_into[_V19Pos](
+        t_before,
+        changed_buf,
+        without_mask=ComponentBitSet().with_bit(tid_vel),
+    )
+    var found_e1 = False
+    for i in range(len(changed_buf)):
+        assert_false(w.has[_V19Vel](changed_buf[i]), "#019 without_mask filter must exclude _V19Vel")
+        if changed_buf[i] == ents_1[0]:
+            found_e1 = True
+    assert_true(found_e1, "#019 changed entity in ents_1 must be found when _V19Vel is excluded")
+    _ = tid_dum
+    print("  v19-E #085/#016/#019: GPU UltraTex DiT->VAE scatter+TBN, WGSL/GLSL full op lowering & ECS hoisted parallel/indexed changed query: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -3650,4 +4097,5 @@ def main() raises:
     test_v16e_onnx_trellis_eqs_nav_rl()
     test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo()
     test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin()
+    test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

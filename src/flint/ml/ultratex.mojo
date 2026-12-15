@@ -1,15 +1,211 @@
 """Image-guided UltraTex FLUX.2 inference. Six views in TexVerse's 2-by-3 layout."""
 from flint.platform.os import env_now
+from std.ffi import external_call
 from std.math import cos, exp, fma, isfinite, log, sin, sqrt
 from max.gpu.host import DeviceAttribute, DeviceContext
 from max.gpu import global_idx
 from std.sys._assembly import inlined_assembly
 from flint.assets.image import NativeImage
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
+from flint.ml.gpu import FP
 from flint.ml.tensor import DT_F32, Tensor
 from flint.ml.ultratex_attention import _precision
 from flint.ml.ultratex_dit import UltraTexDiT, _rows
 from flint.ml.ultratex_gpu_blocks import DeviceRows
 from flint.ml.ultratex_vae import UltraTexVAE
+
+
+@fieldwise_init
+struct UltraTexHandoffTelemetry(Copyable, ImplicitlyCopyable, Movable):
+    """Tracks zero-copy GPU DiT->VAE handoffs vs CPU host-stall fallbacks (#085)."""
+
+    var gpu_dit_to_vae_zero_copy_handoffs: Int
+    var host_stalls: Int
+    var scattered_tokens: Int
+    var view_count: Int
+
+
+def _fill_vae_views_from_bg_gpu_kernel(
+    bg_tile: FP,
+    dst_views: FP,
+    num_views_i: Int32,
+    tile_tokens_i: Int32,
+    channels_i: Int32,
+    has_bg_i: Int32,
+):
+    """Broadcasts the BF16-quantized background latent tile `[tile_tokens, C]` into `[V, tile_tokens, C]` on GPU."""
+    var idx = Int(global_idx.x)
+    var tile_elems = Int(tile_tokens_i) * Int(channels_i)
+    var total = Int(num_views_i) * tile_elems
+    if idx >= total:
+        return
+    if has_bg_i != 0:
+        var local_off = idx % tile_elems
+        dst_views.unsafe_offset(idx).unsafe_store(
+            Float32(BFloat16(bg_tile.unsafe_offset(local_off).unsafe_load()))
+        )
+    else:
+        dst_views.unsafe_offset(idx).unsafe_store(Float32(0.0))
+
+
+def _scatter_dit_tokens_to_vae_grid_gpu_kernel(
+    fg_bf16: Pointer[BFloat16, MutAnyOrigin],
+    fg_positions: Pointer[Int32, MutAnyOrigin],
+    dst_views: FP,
+    n_fg_i: Int32,
+    tile_n_i: Int32,
+    channels_i: Int32,
+    num_views_i: Int32,
+):
+    """Zero-copy GPU scatter of denoised BF16 DiT foreground tokens `[n_fg, C]` directly into
+    contiguous `[num_views, tile_n * tile_n, C]` F32 per-view VAE latent slices (#085)."""
+    var idx = Int(global_idx.x)
+    var channels = Int(channels_i)
+    var total = Int(n_fg_i) * channels
+    if idx >= total:
+        return
+    var tok = idx // channels
+    var c = idx % channels
+    var tile_n = Int(tile_n_i)
+    var atlas_w = 3 * tile_n
+    var atlas_row = Int(fg_positions.unsafe_load(tok))
+    var atlas_y = atlas_row // atlas_w
+    var atlas_x = atlas_row % atlas_w
+    var tile = (atlas_y // tile_n) * 3 + (atlas_x // tile_n)
+    if tile < 0 or tile >= Int(num_views_i):
+        return
+    var local_j = (atlas_y % tile_n) * tile_n + (atlas_x % tile_n)
+    var dst_idx = (tile * tile_n * tile_n + local_j) * channels + c
+    dst_views.unsafe_offset(dst_idx).unsafe_store(Float32(fg_bf16.unsafe_load(idx)))
+
+
+def scatter_dit_tokens_to_vae_views_dev(
+    mut rt: Gen3dGpuRuntime,
+    fg_bf16_ptr: Int,
+    fg_positions: List[Int],
+    bg_tile: Tensor,
+    tile_n: Int,
+    num_views: Int = 6,
+    channels: Int = 128,
+) raises -> Tuple[DeviceActHandle, UltraTexHandoffTelemetry]:
+    """Scatters device-resident BF16 DiT tokens directly into a GPU `[num_views * tile_n^2, channels]`
+    `DeviceActHandle` ready for `UltraTexVAE.decode_views_device` with ZERO host readback (#085)."""
+    var tile_tokens = tile_n * tile_n
+    var total_rows = num_views * tile_tokens
+    var total_elems = total_rows * channels
+    var n_fg = len(fg_positions)
+    var out = DeviceActHandle()
+    out.rows = total_rows
+    out.cols = channels
+    out.dtype = DT_F32
+
+    if rt.has_gpu() and fg_bf16_ptr != 0 and total_elems > 0:
+        ref gm = rt.gpu.value()
+        var dst_slot = gm.alloc_bytes(total_elems * 4)
+        var dst_addr = Int(gm.ptr_bytes(dst_slot))
+        var has_bg = len(bg_tile.f) >= tile_tokens * channels
+        var bg_dev = DeviceActHandle()
+        var bg_addr = dst_addr
+        if has_bg:
+            bg_dev = rt.upload_ptr_f32(bg_tile.fptr(), tile_tokens, channels)
+            bg_addr = rt.device_ptr(bg_dev)
+        gm.ctx.enqueue_function[_fill_vae_views_from_bg_gpu_kernel](
+            FP(unsafe_from_address=bg_addr),
+            FP(unsafe_from_address=dst_addr),
+            Int32(num_views),
+            Int32(tile_tokens),
+            Int32(channels),
+            Int32(1) if has_bg else Int32(0),
+            grid_dim=(total_elems + 255) // 256,
+            block_dim=256,
+        )
+        rt.gpu_ops += 1
+
+        if n_fg > 0:
+            var pos_i32 = List[Int32](capacity=n_fg)
+            for i in range(n_fg):
+                pos_i32.append(Int32(fg_positions[i]))
+            var pos_buf = gm.ctx.enqueue_create_buffer[DType.int32](n_fg)
+            with pos_buf.map_to_host() as h_pos:
+                _ = external_call["memcpy", Int](
+                    Int(h_pos.unsafe_ptr()), Int(pos_i32.unsafe_ptr()), n_fg * 4
+                )
+            var fg_elems = n_fg * channels
+            gm.ctx.enqueue_function[_scatter_dit_tokens_to_vae_grid_gpu_kernel](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=fg_bf16_ptr),
+                pos_buf.unsafe_ptr(),
+                FP(unsafe_from_address=dst_addr),
+                Int32(n_fg),
+                Int32(tile_n),
+                Int32(channels),
+                Int32(num_views),
+                grid_dim=(fg_elems + 255) // 256,
+                block_dim=256,
+            )
+            rt.gpu_ops += 1
+            # Stream completion fence before releasing temporary index/bg buffers (zero tensor readback).
+            gm.ctx.synchronize()
+            _ = pos_buf.unsafe_ptr()
+        else:
+            gm.ctx.synchronize()
+
+        if has_bg:
+            rt.release_act(bg_dev)
+        out.slot = dst_slot
+        out.on_device = True
+        return (out^, UltraTexHandoffTelemetry(1, 0, n_fg, num_views))
+
+    # CPU fallback when GPU context is unavailable.
+    out.host = List[Float32](length=total_elems, fill=Float32(0.0))
+    if len(bg_tile.f) >= tile_tokens * channels:
+        var tile_elems = tile_tokens * channels
+        for v in range(num_views):
+            var v_off = v * tile_elems
+            for i in range(tile_elems):
+                out.host[v_off + i] = Float32(BFloat16(bg_tile.f[i]))
+    out.on_device = False
+    return (out^, UltraTexHandoffTelemetry(0, 1, n_fg, num_views))
+
+
+def scatter_dit_tokens_to_vae_views_cpu(
+    fg_values: Tensor,
+    fg_positions: List[Int],
+    bg_tile: Tensor,
+    tile_n: Int,
+    num_views: Int = 6,
+    channels: Int = 128,
+) -> Tuple[DeviceActHandle, UltraTexHandoffTelemetry]:
+    """CPU reference token scatter mirroring `_scatter_dit_tokens_to_vae_grid_gpu_kernel`."""
+    var tile_tokens = tile_n * tile_n
+    var tile_elems = tile_tokens * channels
+    var total_rows = num_views * tile_tokens
+    var total_elems = total_rows * channels
+    var out = DeviceActHandle()
+    out.rows = total_rows
+    out.cols = channels
+    out.dtype = DT_F32
+    out.on_device = False
+    out.host = List[Float32](length=total_elems, fill=Float32(0.0))
+    if len(bg_tile.f) >= tile_elems:
+        for v in range(num_views):
+            var v_off = v * tile_elems
+            for i in range(tile_elems):
+                out.host[v_off + i] = Float32(BFloat16(bg_tile.f[i]))
+    var atlas_w = 3 * tile_n
+    var n_fg = len(fg_positions)
+    for tok in range(n_fg):
+        var atlas_row = fg_positions[tok]
+        var atlas_y = atlas_row // atlas_w
+        var atlas_x = atlas_row % atlas_w
+        var tile = (atlas_y // tile_n) * 3 + (atlas_x // tile_n)
+        if tile < 0 or tile >= num_views:
+            continue
+        var local_j = (atlas_y % tile_n) * tile_n + (atlas_x % tile_n)
+        var dst_base = (tile * tile_tokens + local_j) * channels
+        var src_base = tok * channels
+        for c in range(channels):
+            out.host[dst_base + c] = Float32(BFloat16(fg_values.f[src_base + c]))
+    return (out^, UltraTexHandoffTelemetry(0, 1, n_fg, num_views))
 
 
 def _filtered(
@@ -171,6 +367,57 @@ def ultratex_time(step: Int, steps: Int, side: Int) raises -> Float32:
     return Float32(exp(mu) * u / (1 - u + exp(mu) * u))
 
 
+def _denoise_device(
+    mut net: UltraTexDiT,
+    target: _Foreground,
+    refs: Tensor,
+    ids: Tensor,
+    ctx: Tensor,
+    positive: Tensor,
+    side: Int,
+    steps: Int,
+    guidance: Float32,
+) raises -> DeviceRows:
+    """Runs all UltraTex DiT Euler/CFG denoising steps strictly GPU-resident and returns the
+    device `DeviceRows` latent buffer with ZERO host readback (#085)."""
+    var progress = env_now("FLINT_ULTRATEX_PROGRESS") == "1"
+    var device = net._ctx()
+    var target_dev = DeviceRows.upload(device, target.values)
+    var refs_dev = DeviceRows.upload(device, refs)
+    var n_target_elems = target.values.numel()
+    var has_cfg = len(positive.f) > 0
+    for step in range(steps):
+        if progress:
+            print("UltraTex denoising step (GPU-resident)", step + 1, "of", steps)
+        var t = ultratex_time(step, steps, side)
+        var dt = ultratex_time(step + 1, steps, side) - t
+        var time = Float32(BFloat16(t))
+        var input_dev = DeviceRows.join(device, target_dev, refs_dev)
+        var vel_u = net.velocity_device(input_dev, ids, ctx, time)
+        if has_cfg:
+            var vel_p = net.velocity_device(input_dev, ids, positive, time)
+            net.euler_cfg_step_bf16_dev(
+                target_dev,
+                vel_u,
+                vel_p,
+                n_target_elems,
+                guidance,
+                dt,
+                True,
+            )
+        else:
+            net.euler_cfg_step_bf16_dev(
+                target_dev,
+                vel_u,
+                vel_u,
+                n_target_elems,
+                guidance,
+                dt,
+                False,
+            )
+    return target_dev^
+
+
 def _denoise(
     mut net: UltraTexDiT,
     mut target: _Foreground,
@@ -184,41 +431,9 @@ def _denoise(
 ) raises:
     var progress = env_now("FLINT_ULTRATEX_PROGRESS") == "1"
     if net.can_run_device():
-        # Keep latents & reference tokens strictly GPU-resident across all Euler/CFG steps!
-        var device = net._ctx()
-        var target_dev = DeviceRows.upload(device, target.values)
-        var refs_dev = DeviceRows.upload(device, refs)
-        var n_target_elems = target.values.numel()
-        var has_cfg = len(positive.f) > 0
-        for step in range(steps):
-            if progress:
-                print("UltraTex denoising step (GPU-resident)", step + 1, "of", steps)
-            var t = ultratex_time(step, steps, side)
-            var dt = ultratex_time(step + 1, steps, side) - t
-            var time = Float32(BFloat16(t))
-            var input_dev = DeviceRows.join(device, target_dev, refs_dev)
-            var vel_u = net.velocity_device(input_dev, ids, ctx, time)
-            if has_cfg:
-                var vel_p = net.velocity_device(input_dev, ids, positive, time)
-                net.euler_cfg_step_bf16_dev(
-                    target_dev,
-                    vel_u,
-                    vel_p,
-                    n_target_elems,
-                    guidance,
-                    dt,
-                    True,
-                )
-            else:
-                net.euler_cfg_step_bf16_dev(
-                    target_dev,
-                    vel_u,
-                    vel_u,
-                    n_target_elems,
-                    guidance,
-                    dt,
-                    False,
-                )
+        var target_dev = _denoise_device(
+            net, target, refs, ids, ctx, positive, side, steps, guidance
+        )
         target.values = target_dev.host()
         return
 
@@ -326,10 +541,62 @@ def ultratex_views(
     for i in range(len(target.values.f)):
         target.values.f[i] = Float32(BFloat16(target.values.f[i]))
     var ids = _rows(target.ids, _rows(normal.ids, photo.ids))
+    var refs = _rows(normal.values, photo.values)
+
+    var black = Tensor.zeros([side, side, 3])
+    for i in range(len(black.f)):
+        black.f[i] = -1
+    var background = vae.encode(black)
+
+    var out = NativeImage()
+    out.valid = True
+    out.width = side * 3
+    out.height = side * 2
+    out.pixels = List[UInt32](length=out.width * out.height, fill=0xFFFFFFFF)
+
+    if net.can_run_device() and vae.rt.has_gpu():
+        # 100% GPU-resident DiT -> token-scatter -> batched VAE decode with ZERO host readback (#085).
+        var target_dev = _denoise_device(
+            net, target, refs, ids, empty_ctx, positive_ctx, side, steps, guidance
+        )
+        net._ctx().synchronize()
+        var scattered = scatter_dit_tokens_to_vae_views_dev(
+            vae.rt,
+            Int(target_dev.buf.unsafe_ptr()),
+            target.positions,
+            background,
+            n,
+            6,
+            128,
+        )
+        var views_z_dev = scattered[0].copy()
+        var rgb_views_dev = vae.decode_views_device(views_z_dev, 6, n, n)
+        vae.rt.release_act(views_z_dev)
+        _ = target_dev.buf.unsafe_ptr()
+        var image = Tensor.zeros([side, side, 3])
+        for tile in range(6):
+            vae.rt.download_into_ptr(rgb_views_dev[tile], image.fptr())
+            vae.rt.release_act(rgb_views_dev[tile])
+            for i in range(side * side):
+                var row = _index(tile, i, side)
+                if alpha[row]:
+                    var p = UInt32(0xFF000000)
+                    comptime for c in range(3):
+                        p |= UInt32(
+                            max(
+                                Float32(0),
+                                min(Float32(255), (image.f[3 * i + c] + 1) * 127.5),
+                            )
+                        ) << UInt32(8 * (2 - c))
+                    out.pixels[row] = p
+        return out^
+
+    # CPU fallback when GPU context is unavailable.
+    vae.host_stalls += 1
     _denoise(
         net,
         target,
-        _rows(normal.values, photo.values),
+        refs,
         ids,
         empty_ctx,
         positive_ctx,
@@ -337,10 +604,6 @@ def ultratex_views(
         steps,
         guidance,
     )
-    var black = Tensor.zeros([side, side, 3])
-    for i in range(len(black.f)):
-        black.f[i] = -1
-    var background = vae.encode(black)
     for tile in range(6):
         for j in range(n * n):
             var row = _index(tile, j, n)
@@ -351,11 +614,6 @@ def ultratex_views(
     for i in range(len(target.positions)):
         for c in range(128):
             grid.f[target.positions[i] * 128 + c] = target.values.f[i * 128 + c]
-    var out = NativeImage()
-    out.valid = True
-    out.width = side * 3
-    out.height = side * 2
-    out.pixels = List[UInt32](length=out.width * out.height, fill=0xFFFFFFFF)
     for tile in range(6):
         var z = Tensor.zeros([n, n, 128])
         for j in range(n * n):
