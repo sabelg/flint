@@ -27,6 +27,10 @@ trait TrellisVelocity:
         """Predicted flow velocity for `x` at time `model_time` (0..1000)."""
         ...
 
+    def velocity_dev(mut self, mut gpu: TrellisGpu, x_dev: Rows, model_time: Float32, conditional: Bool) raises -> Rows:
+        """Device-resident flow velocity for `x_dev` at `model_time` (0..1000) with zero per-step host round-trip (`#084`)."""
+        ...
+
 
 # ---------------------------------------------------------------- shared pieces
 
@@ -157,6 +161,7 @@ struct TrellisStructureFlow(Movable, TrellisVelocity):
     var cond: Rows
     var neg: Rows
     var pos: Tensor
+    var pos_dev: Rows
     var segments: Int
     var context_segments: Int
 
@@ -169,8 +174,30 @@ struct TrellisStructureFlow(Movable, TrellisVelocity):
         self.cond = gpu.upload(_half_copy(cond))
         self.neg = gpu.upload(_half_copy(neg))
         self.pos = self.weights.tensor("pos_emb", [4096, WIDTH])
+        self.pos_dev = gpu.upload(_half_copy(self.pos))
         self.segments = gpu.full_segments(4096, 4096)
         self.context_segments = gpu.full_segments(4096, 77)
+
+    def velocity_dev(mut self, mut gpu: TrellisGpu, x_dev: Rows, model_time: Float32, conditional: Bool) raises -> Rows:
+        """Device-resident structure flow velocity `[4096, 8] -> [4096, 8]` with zero per-step host round-trip (`#084`)."""
+        if x_dev.rows != 4096 or x_dev.cols != 8:
+            raise Error("Expected a device-resident [4096, 8] structure latent")
+        var in_w = gpu.vector(self.weights, "input_layer.weight", [WIDTH, 8])
+        var in_b = gpu.vector(self.weights, "input_layer.bias", [WIDTH])
+        var d = gpu.dense32(x_dev, in_w, in_b, WIDTH)
+        gpu.add(d, self.pos_dev)
+        var temb = timestep_embedding(self.weights, self.pool, model_time)
+        if conditional:
+            cross_blocks(gpu, self.weights, d, temb, self.cond, True, self.segments, self.context_segments)
+        else:
+            cross_blocks(gpu, self.weights, d, temb, self.neg, True, self.segments, self.context_segments)
+        var d_norm = gpu.norm(d, 1e-5)
+        var out_w = gpu.vector(self.weights, "out_layer.weight", [8, WIDTH])
+        var out_b = gpu.vector(self.weights, "out_layer.bias", [8])
+        var out_dev = gpu.dense32(d_norm, out_w, out_b, 8)
+        gpu.flush()
+        _ = d.count() + d_norm.count()
+        return out_dev^
 
     def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
         if x.shape != [8, 16, 16, 16]:
@@ -179,20 +206,10 @@ struct TrellisStructureFlow(Movable, TrellisVelocity):
         for r in range(4096):
             for c in range(8):
                 rows.f[r * 8 + c] = x.fget(c * 4096 + r)
-        var h = weighted_linear(self.weights, self.pool, rows, "input_layer", WIDTH)
-        for i in range(len(h.f)):
-            h.f[i] = half(h.f[i] + self.pos.f[i])
-        var temb = timestep_embedding(self.weights, self.pool, model_time)
-        var d = gpu.upload(h)
-        if conditional:
-            cross_blocks(gpu, self.weights, d, temb, self.cond, True, self.segments, self.context_segments)
-        else:
-            cross_blocks(gpu, self.weights, d, temb, self.neg, True, self.segments, self.context_segments)
-        # Keep final LayerNorm GPU-resident via `Gen3dGpuRuntime`-backed `TrellisGpu.norm` (#084)
-        var d_norm = gpu.norm(d, 1e-5)
-        h = gpu.download(d_norm)
-        _ = d.count() + d_norm.count()
-        var out = weighted_linear(self.weights, self.pool, h, "out_layer", 8)
+        var x_dev = gpu.upload(rows)
+        var v_dev = self.velocity_dev(gpu, x_dev, model_time, conditional)
+        var out = gpu.download(v_dev)
+        _ = x_dev.count() + v_dev.count()
         var v = Tensor.zeros([8, 16, 16, 16])
         for r in range(4096):
             for c in range(8):
@@ -335,14 +352,15 @@ struct TrellisLatentFlow(Movable, TrellisVelocity):
         _ = emb.count() + n1.count() + c1.count() + n2.count()
         return h^
 
-    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
-        if x.shape != [self.rows, 8]:
-            raise Error("Expected [N, 8] structured latent features")
-        var h0 = weighted_linear(self.weights, self.pool, x, "input_layer", 256)
-        _round_half(h0)
+    def velocity_dev(mut self, mut gpu: TrellisGpu, x_dev: Rows, model_time: Float32, conditional: Bool) raises -> Rows:
+        """Device-resident SLat flow velocity `[N, 8] -> [N, 8]` with zero per-step host round-trip (`#084`)."""
+        if x_dev.rows != self.rows or x_dev.cols != 8:
+            raise Error("Expected device-resident [N, 8] structured latent features")
+        var in_w = gpu.vector(self.weights, "input_layer.weight", [256, 8])
+        var in_b = gpu.vector(self.weights, "input_layer.bias", [256])
+        var h = gpu.dense32(x_dev, in_w, in_b, 256)
         var temb = timestep_embedding(self.weights, self.pool, model_time)
         var act = gpu.upload(_silu_half(temb))
-        var h = gpu.upload(h0)
         var skip0 = self._res(gpu, h, "input_blocks.0.", 256, self.fine_map, act)
         var skip1 = self._res(gpu, skip0, "input_blocks.1.", 256, self.fine_map, act)
         var pooled = gpu.mean_children(skip1, self.first, self.child, self.coarse_rows)
@@ -361,9 +379,25 @@ struct TrellisLatentFlow(Movable, TrellisVelocity):
         var j2 = gpu.concat(o1, skip0)
         var o2 = self._res(gpu, j2, "out_blocks.2.", 256, self.fine_map, act)
         var normed = gpu.norm(o2, 1e-5)
-        var out = gpu.download(normed)
-        _ = h.count() + pooled.count() + joined.count() + fine.count() + j1.count() + j2.count() + act.count()
-        return weighted_linear(self.weights, self.pool, out, "out_layer", 8)
+        var out_w = gpu.vector(self.weights, "out_layer.weight", [8, 256])
+        var out_b = gpu.vector(self.weights, "out_layer.bias", [8])
+        var out_dev = gpu.dense32(normed, out_w, out_b, 8)
+        gpu.flush()
+        _ = (
+            h.count() + skip0.count() + skip1.count() + pooled.count() + skip2.count()
+            + t.count() + joined.count() + fine.count() + o0.count() + j1.count()
+            + o1.count() + j2.count() + o2.count() + normed.count() + act.count()
+        )
+        return out_dev^
+
+    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, model_time: Float32, conditional: Bool) raises -> Tensor:
+        if x.shape != [self.rows, 8]:
+            raise Error("Expected [N, 8] structured latent features")
+        var x_dev = gpu.upload(x)
+        var v_dev = self.velocity_dev(gpu, x_dev, model_time, conditional)
+        var out = gpu.download(v_dev)
+        _ = x_dev.count() + v_dev.count()
+        return out^
 
 
 # ---------------------------------------------------------------- sampler
@@ -410,16 +444,67 @@ def trellis_euler_cfg_step_rt(
         x_dev.host[i] -= dt * v
 
 
-def sample_trellis_flow[M: TrellisVelocity](
+def sample_trellis_flow_dev[M: TrellisVelocity](
     mut model: M, mut gpu: TrellisGpu, var x: Tensor, steps: Int, verbose: Bool = False
 ) raises -> Tensor:
-    """FlowEulerGuidanceIntervalSampler: CFG 7.5 for t in [0.5, 0.95], plain Euler elsewhere,
-    dispatching CFG Euler updates onto `Gen3dGpuRuntime` (`gpu.euler_cfg_step_dev`, `#084`)."""
+    """Device-resident FlowEulerGuidanceIntervalSampler: uploads latent ONCE into `Rows`,
+    executes all `steps` via `model.velocity_dev` + `gpu.euler_cfg_step_dev` with ZERO per-step
+    host round-trips, and downloads the final denoised latent ONCE (`#084`)."""
     if steps < 1:
         raise Error("Need at least one sampling step")
     if x.ext != 0:
         x = Tensor.floats(x.shape.copy(), x.owned_floats())
-    var n_total = x.numel()
+    var is_struct = x.shape == [8, 16, 16, 16]
+    var x_dev: Rows
+    if is_struct:
+        var rows = Tensor.zeros([4096, 8])
+        for r in range(4096):
+            for c in range(8):
+                rows.f[r * 8 + c] = x.fget(c * 4096 + r)
+        x_dev = gpu.upload(rows)
+    else:
+        x_dev = gpu.upload(x)
+    for i in range(steps):
+        var t = trellis_time(i, steps)
+        var dt = Float32(t - trellis_time(i + 1, steps))
+        var mt = Float32(1000 * t)
+        var v_dev = model.velocity_dev(gpu, x_dev, mt, True)
+        if t >= 0.5 and t <= 0.95:
+            var neg_dev = model.velocity_dev(gpu, x_dev, mt, False)
+            # v_eff = neg + 8.5 * (v - neg) = 8.5 * v - 7.5 * neg
+            gpu.euler_cfg_step_dev(x_dev, neg_dev, v_dev, Float32(8.5), dt)
+            gpu.flush()
+            _ = neg_dev.count()
+        else:
+            # Plain Euler on-device: v + 1.0 * (v - v) == v
+            gpu.euler_cfg_step_dev(x_dev, v_dev, v_dev, Float32(1.0), dt)
+            gpu.flush()
+        _ = v_dev.count()
+        if verbose:
+            print("  step", i + 1, "of", steps)
+    var done = gpu.download(x_dev)
+    _ = x_dev.count()
+    if is_struct:
+        var out = Tensor.zeros([8, 16, 16, 16])
+        for r in range(4096):
+            for c in range(8):
+                out.f[c * 4096 + r] = done.f[r * 8 + c]
+        return out^
+    return done^
+
+
+def sample_trellis_flow[M: TrellisVelocity](
+    mut model: M, mut gpu: TrellisGpu, var x: Tensor, steps: Int, verbose: Bool = False
+) raises -> Tensor:
+    """FlowEulerGuidanceIntervalSampler: CFG 7.5 for t in [0.5, 0.95], plain Euler elsewhere.
+    Uses fully device-resident `sample_trellis_flow_dev` (`velocity_dev` + `euler_cfg_step_dev`,
+    zero per-step host round-trips, `#084`) whenever the GPU runtime is active."""
+    if steps < 1:
+        raise Error("Need at least one sampling step")
+    if gpu.rt.has_gpu() and (x.shape == [8, 16, 16, 16] or (x.rank() == 2 and x.shape[1] == 8)):
+        return sample_trellis_flow_dev(model, gpu, x^, steps, verbose)
+    if x.ext != 0:
+        x = Tensor.floats(x.shape.copy(), x.owned_floats())
     for i in range(steps):
         var t = trellis_time(i, steps)
         var dt = Float32(t - trellis_time(i + 1, steps))
@@ -427,19 +512,8 @@ def sample_trellis_flow[M: TrellisVelocity](
         var v = model.velocity(gpu, x, mt, True)
         if t >= 0.5 and t <= 0.95:
             var neg = model.velocity(gpu, x, mt, False)
-            if n_total > 0 and gpu.rt.has_gpu():
-                var dx = gpu.upload(x.reshaped([1, n_total]))
-                var dv = gpu.upload(v.reshaped([1, n_total]))
-                var dn = gpu.upload(neg.reshaped([1, n_total]))
-                # v_eff = neg + 8.5 * (v - neg) = 8.5 * v - 7.5 * neg
-                gpu.euler_cfg_step_dev(dx, dn, dv, Float32(8.5), dt)
-                var stepped = gpu.download(dx)
-                _ = dx.count() + dv.count() + dn.count()
-                for p in range(len(x.f)):
-                    x.f[p] = stepped.f[p]
-            else:
-                for p in range(len(x.f)):
-                    x.f[p] -= dt * (Float32(8.5) * v.f[p] - Float32(7.5) * neg.f[p])
+            for p in range(len(x.f)):
+                x.f[p] -= dt * (Float32(8.5) * v.f[p] - Float32(7.5) * neg.f[p])
         else:
             for p in range(len(x.f)):
                 x.f[p] -= dt * v.f[p]

@@ -45,7 +45,7 @@ from flint.audio.opus import (
 from flint.audio.vorbis import VorbisStreamCursor, probe_vorbis_region_fd
 
 comptime STREAM_MAX_CHANNELS: Int = 16
-comptime STREAM_MAX_RING_CHANS: Int = 6
+comptime STREAM_MAX_RING_CHANS: Int = 8
 comptime STREAM_RING_FRAMES: Int = 16384
 comptime STREAM_RING_MASK: Int = STREAM_RING_FRAMES - 1
 comptime STREAM_CHUNK_FRAMES: Int = 2048
@@ -179,10 +179,22 @@ def stream_ring_sample(ctrl_base: Int, ch: Int, idx: Int, lr: Int) -> Float32:
         ]
     var base = (idx & STREAM_RING_MASK) * rch
     var ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
+    if rch == 3:
+        # 3.0 (FL, C, FR) -> stereo
+        var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+        var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+        return (fl_or_fr + center) * Float32(0.70710678)
     if rch == 4:
         # Quad (FL, FR, RL, RR) -> stereo
         return ptr[unsafe_offset=base + lr] + ptr[unsafe_offset=base + 2 + lr] * Float32(0.70710678)
-    # 5.1 Vorbis/WAVE channel layout: Vorbis 6-ch is FL, C, FR, RL, RR, LFE
+    if rch >= 7:
+        # 6.1/7.1 Vorbis/RFC 7845 channel layout: FL, C, FR, SL, SR, RL, RR [, LFE]
+        var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
+        var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
+        var side = ptr[unsafe_offset=base + (3 if lr == 0 else 4)] * Float32(0.5)
+        var rear = ptr[unsafe_offset=base + (5 if lr == 0 else (6 if rch >= 7 else 5))] * Float32(0.5)
+        return (fl_or_fr + center + side + rear) * Float32(0.70710678)
+    # 5.0/5.1 Vorbis/RFC 7845 channel layout: FL, C, FR, RL, RR [, LFE]
     var fl_or_fr = ptr[unsafe_offset=base + (0 if lr == 0 else 2)]
     var center = ptr[unsafe_offset=base + 1] * Float32(0.70710678)
     var rear = ptr[unsafe_offset=base + (3 if lr == 0 else 4)] * Float32(0.70710678)
@@ -580,7 +592,7 @@ struct AudioStreamPool(Movable):
                 p.fd = -1
                 stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
                 return -1
-            var need_o = STREAM_CHUNK_FRAMES * 2
+            var need_o = STREAM_CHUNK_FRAMES * max(2, info.channels)
             if len(p.opus_scratch) < need_o:
                 p.opus_scratch.resize(need_o, Float32(0.0))
         else:
@@ -765,17 +777,27 @@ struct AudioStreamPool(Movable):
         if p.opus_cursor.cur_frame != f:
             p.opus_cursor.seek_frame(f)
         var want_f = min(run, STREAM_CHUNK_FRAMES)
-        var got_f = p.opus_cursor.read_stereo_frames(p.opus_scratch, want_f)
+        var got_f = p.opus_cursor.read_frames(p.opus_scratch, want_f)
         if got_f <= 0:
             return 0
         var rptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ring)
         var rch = max(2, p.ring_channels)
+        var src_ch = max(1, min(8, p.channels))
         for k in range(got_f):
             var slot = ((s + k) & STREAM_RING_MASK) * rch
-            rptr[unsafe_offset=slot + 0] = p.opus_scratch[k * 2 + 0]
-            rptr[unsafe_offset=slot + 1] = p.opus_scratch[k * 2 + 1]
-            for cc in range(2, rch):
-                rptr[unsafe_offset=slot + cc] = 0.0
+            var sb = k * src_ch
+            if src_ch == 1:
+                var v = p.opus_scratch[sb]
+                rptr[unsafe_offset=slot + 0] = v
+                rptr[unsafe_offset=slot + 1] = v
+                for cc in range(2, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
+            else:
+                var copy_c = min(src_ch, rch)
+                for cc in range(copy_c):
+                    rptr[unsafe_offset=slot + cc] = p.opus_scratch[sb + cc]
+                for cc in range(copy_c, rch):
+                    rptr[unsafe_offset=slot + cc] = 0.0
         return got_f
 
     def _load_qoa_frame(mut self, ch: Int, qf: Int) -> Bool:

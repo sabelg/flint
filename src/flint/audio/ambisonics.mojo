@@ -333,13 +333,15 @@ struct FoaDecoder(Movable):
         mut out_r: List[Float32],
         frames: Int,
         additive: Bool = False,
+        dst_off: Int = 0,
     ):
-        """Zero-alloc SIMD4 planar `(out_l[N], out_r[N])` stereo decode from FOA `(W, Y, Z, X)` (`#055`)."""
+        """Zero-alloc SIMD4 planar `(out_l[dst_off..], out_r[dst_off..])` stereo decode from FOA `(W, Y, Z, X)` (`#055`)."""
         var n = min(bus.frames, max(0, frames))
-        if len(out_l) < n:
-            out_l.resize(n, Float32(0.0))
-        if len(out_r) < n:
-            out_r.resize(n, Float32(0.0))
+        var off = max(0, dst_off)
+        if len(out_l) < off + n:
+            out_l.resize(off + n, Float32(0.0))
+        if len(out_r) < off + n:
+            out_r.resize(off + n, Float32(0.0))
         var c_w = SIMD[DType.float32, 4](0.5)
         var c_y = SIMD[DType.float32, 4](0.4330127)
         var c_x = SIMD[DType.float32, 4](0.25)
@@ -356,24 +358,26 @@ struct FoaDecoder(Movable):
             var base_wx = c_w * w + c_x * x
             var l4 = base_wx + c_y * y
             var r4 = base_wx - c_y * y
+            var d = off + i
             if additive:
-                out_l[i] += l4[0]; out_l[i + 1] += l4[1]; out_l[i + 2] += l4[2]; out_l[i + 3] += l4[3]
-                out_r[i] += r4[0]; out_r[i + 1] += r4[1]; out_r[i + 2] += r4[2]; out_r[i + 3] += r4[3]
+                out_l[d] += l4[0]; out_l[d + 1] += l4[1]; out_l[d + 2] += l4[2]; out_l[d + 3] += l4[3]
+                out_r[d] += r4[0]; out_r[d + 1] += r4[1]; out_r[d + 2] += r4[2]; out_r[d + 3] += r4[3]
             else:
-                out_l[i] = l4[0]; out_l[i + 1] = l4[1]; out_l[i + 2] = l4[2]; out_l[i + 3] = l4[3]
-                out_r[i] = r4[0]; out_r[i + 1] = r4[1]; out_r[i + 2] = r4[2]; out_r[i + 3] = r4[3]
+                out_l[d] = l4[0]; out_l[d + 1] = l4[1]; out_l[d + 2] = l4[2]; out_l[d + 3] = l4[3]
+                out_r[d] = r4[0]; out_r[d + 1] = r4[1]; out_r[d + 2] = r4[2]; out_r[d + 3] = r4[3]
             i += 4
         while i < n:
             var f = bus.get_frame(i)
             var base_wx = Float32(0.5) * f[0] + Float32(0.25) * f[3]
             var l = base_wx + Float32(0.4330127) * f[1]
             var r = base_wx - Float32(0.4330127) * f[1]
+            var d = off + i
             if additive:
-                out_l[i] += l
-                out_r[i] += r
+                out_l[d] += l
+                out_r[d] += r
             else:
-                out_l[i] = l
-                out_r[i] = r
+                out_l[d] = l
+                out_r[d] = r
             i += 1
 
     def decode_stereo_frames(self, bus: FoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False):
@@ -474,6 +478,52 @@ struct FoaDecoder(Movable):
             else:
                 out_lr[i * 2 + 0] = l_out
                 out_lr[i * 2 + 1] = r_out
+
+    def decode_binaural_planar(
+        mut self,
+        bus: FoaBus,
+        mut out_l: List[Float32],
+        mut out_r: List[Float32],
+        frames: Int,
+        additive: Bool = False,
+        dst_off: Int = 0,
+    ):
+        """RT-safe zero-alloc planar `(out_l[dst_off..], out_r[dst_off..])` tetrahedral binaural decode (`#055`)."""
+        var n = min(bus.frames, max(0, frames))
+        var off = max(0, dst_off)
+        if len(out_l) < off + n:
+            out_l.resize(off + n, Float32(0.0))
+        if len(out_r) < off + n:
+            out_r.resize(off + n, Float32(0.0))
+        var k = Float32(0.57735027)
+        var d_samp = self.itd_delay_samples
+        for i in range(n):
+            var f = bus.get_frame(i)
+            var w = f[0]
+            var y = f[1]
+            var z = f[2]
+            var x = f[3]
+            var sp_fl = Float32(0.25) * (w + k * (y + z + x))
+            var sp_fr = Float32(0.25) * (w + k * (-y - z + x))
+            var sp_bl = Float32(0.25) * (w + k * (y - z - x))
+            var sp_br = Float32(0.25) * (w + k * (-y + z - x))
+            var ipsi_l = sp_fl * Float32(1.05) + sp_bl * Float32(0.88)
+            var ipsi_r = sp_fr * Float32(1.05) + sp_br * Float32(0.88)
+            var contra_for_l = self.shadow_l.process(sp_fr + sp_br * Float32(0.85))
+            var contra_for_r = self.shadow_r.process(sp_fl + sp_bl * Float32(0.85))
+            self.itd_buf_l[self.itd_write] = contra_for_l
+            self.itd_buf_r[self.itd_write] = contra_for_r
+            var r_idx = (self.itd_write - d_samp) & 63
+            self.itd_write = (self.itd_write + 1) & 63
+            var l_out = soft_clip_tanh(ipsi_l + self.itd_buf_l[r_idx] * Float32(0.55) + z * Float32(0.04))
+            var r_out = soft_clip_tanh(ipsi_r + self.itd_buf_r[r_idx] * Float32(0.55) + z * Float32(0.04))
+            var d = off + i
+            if additive:
+                out_l[d] += l_out
+                out_r[d] += r_out
+            else:
+                out_l[d] = l_out
+                out_r[d] = r_out
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +922,54 @@ struct HoaDecoder(Movable):
             else:
                 out_lr[i * 2 + 0] = out_l
                 out_lr[i * 2 + 1] = out_r
+
+    def decode_dualband_stereo_planar(
+        mut self,
+        bus: HoaBus,
+        mut out_l: List[Float32],
+        mut out_r: List[Float32],
+        frames: Int,
+        additive: Bool = False,
+        dst_off: Int = 0,
+    ):
+        """Zero-alloc planar `(out_l[dst_off..], out_r[dst_off..])` dual-band Max-rE HOA stereo decode (`#055`)."""
+        var n = min(bus.frames, max(0, frames))
+        var off = max(0, dst_off)
+        if len(out_l) < off + n:
+            out_l.resize(off + n, Float32(0.0))
+        if len(out_r) < off + n:
+            out_r.resize(off + n, Float32(0.0))
+        var beam_l = hoa_encode_az_el(Float32(DSP_PI / 3.0), Float32(0.0))
+        var beam_r = hoa_encode_az_el(Float32(-DSP_PI / 3.0), Float32(0.0))
+        var norm = Float32(0.25)
+        for i in range(n):
+            var base = i * HOA_CHANNELS
+            var lo_l = Float32(0.0)
+            var lo_r = Float32(0.0)
+            var hi_l = Float32(0.0)
+            var hi_r = Float32(0.0)
+            for ch in range(HOA_CHANNELS):
+                var s = bus.samples[base + ch]
+                var bl = beam_l[ch] * norm
+                var br = beam_r[ch] * norm
+                lo_l += s * bl
+                lo_r += s * br
+                var w = self.max_re_w[ch]
+                hi_l += s * bl * w
+                hi_r += s * br * w
+            var l_low = self.xover_l.process(lo_l)
+            var l_hi = hi_l - self.xover_l.lp
+            var r_low = self.xover_r.process(lo_r)
+            var r_hi = hi_r - self.xover_r.lp
+            var lv = soft_clip_tanh(l_low + l_hi)
+            var rv = soft_clip_tanh(r_low + r_hi)
+            var d = off + i
+            if additive:
+                out_l[d] += lv
+                out_r[d] += rv
+            else:
+                out_l[d] = lv
+                out_r[d] = rv
 
 
 # ---------------------------------------------------------------------------
@@ -1943,3 +2041,146 @@ struct HrirBinauralDecoder(Copyable, Movable):
                 else:
                     out_lr[i * 2 + 0] = l_out
                     out_lr[i * 2 + 1] = r_out
+
+    def decode_hoa_binaural_planar(
+        mut self,
+        bus: HoaBus,
+        mut out_l: List[Float32],
+        mut out_r: List[Float32],
+        frames: Int,
+        additive: Bool = False,
+        dst_off: Int = 0,
+    ):
+        """Zero-alloc planar `(out_l[dst_off..], out_r[dst_off..])` MagLS SH binaural decode of 3rd-order `HoaBus` (`#055`)."""
+        var n = min(bus.frames, max(0, frames))
+        if n <= 0:
+            return
+        var off = max(0, dst_off)
+        if len(out_l) < off + n:
+            out_l.resize(off + n, Float32(0.0))
+        if len(out_r) < off + n:
+            out_r.resize(off + n, Float32(0.0))
+        var bs = self.fft_block_size
+        var pos = 0
+        while pos + bs <= n:
+            for i in range(bs):
+                self.fft_acc_l[i] = Float32(0.0)
+                self.fft_acc_r[i] = Float32(0.0)
+            for ch in range(HOA_CHANNELS):
+                for i in range(bs):
+                    self.fft_in_buf[i] = bus.samples[(pos + i) * HOA_CHANNELS + ch]
+                self.sh_conv_l[ch].process_block(self.fft_in_buf, self.fft_out_l)
+                self.sh_conv_r[ch].process_block(self.fft_in_buf, self.fft_out_r)
+                for i in range(bs):
+                    self.fft_acc_l[i] += self.fft_out_l[i]
+                    self.fft_acc_r[i] += self.fft_out_r[i]
+            for i in range(bs):
+                var l_out = soft_clip_tanh(self.fft_acc_l[i] * Float32(0.25))
+                var r_out = soft_clip_tanh(self.fft_acc_r[i] * Float32(0.25))
+                var d = off + pos + i
+                if additive:
+                    out_l[d] += l_out
+                    out_r[d] += r_out
+                else:
+                    out_l[d] = l_out
+                    out_r[d] = r_out
+            self.fft_blocks_processed += 1
+            pos += bs
+        if pos < n:
+            var tlen = self.ir_len
+            var mask = tlen - 1
+            for i in range(pos, n):
+                var src_base = i * HOA_CHANNELS
+                for ch in range(HOA_CHANNELS):
+                    self.sh_hist[ch * tlen + self.sh_hist_head] = bus.samples[src_base + ch]
+                var acc_l = Float32(0.0)
+                var acc_r = Float32(0.0)
+                for ch in range(HOA_CHANNELS):
+                    var h_off = ch * tlen
+                    for k in range(tlen):
+                        var idx = (self.sh_hist_head - k) & mask
+                        var x = self.sh_hist[h_off + idx]
+                        acc_l += x * self.sh_hrir_l[h_off + k]
+                        acc_r += x * self.sh_hrir_r[h_off + k]
+                self.sh_hist_head = (self.sh_hist_head + 1) & mask
+                var l_out = soft_clip_tanh(acc_l * Float32(0.25))
+                var r_out = soft_clip_tanh(acc_r * Float32(0.25))
+                var d = off + i
+                if additive:
+                    out_l[d] += l_out
+                    out_r[d] += r_out
+                else:
+                    out_l[d] = l_out
+                    out_r[d] = r_out
+
+    def decode_foa_binaural_planar(
+        mut self,
+        bus: FoaBus,
+        mut out_l: List[Float32],
+        mut out_r: List[Float32],
+        frames: Int,
+        additive: Bool = False,
+        dst_off: Int = 0,
+    ):
+        """Zero-alloc planar `(out_l[dst_off..], out_r[dst_off..])` MagLS SH binaural decode of 1st-order `FoaBus` (`#055`)."""
+        var n = min(bus.frames, max(0, frames))
+        if n <= 0:
+            return
+        var off = max(0, dst_off)
+        if len(out_l) < off + n:
+            out_l.resize(off + n, Float32(0.0))
+        if len(out_r) < off + n:
+            out_r.resize(off + n, Float32(0.0))
+        var bs = self.fft_block_size
+        var pos = 0
+        while pos + bs <= n:
+            for i in range(bs):
+                self.fft_acc_l[i] = Float32(0.0)
+                self.fft_acc_r[i] = Float32(0.0)
+            for ch in range(FOA_CHANNELS):
+                for i in range(bs):
+                    var f = bus.get_frame(pos + i)
+                    self.fft_in_buf[i] = f[ch]
+                self.sh_conv_l[ch].process_block(self.fft_in_buf, self.fft_out_l)
+                self.sh_conv_r[ch].process_block(self.fft_in_buf, self.fft_out_r)
+                for i in range(bs):
+                    self.fft_acc_l[i] += self.fft_out_l[i]
+                    self.fft_acc_r[i] += self.fft_out_r[i]
+            for i in range(bs):
+                var l_out = soft_clip_tanh(self.fft_acc_l[i] * Float32(0.5))
+                var r_out = soft_clip_tanh(self.fft_acc_r[i] * Float32(0.5))
+                var d = off + pos + i
+                if additive:
+                    out_l[d] += l_out
+                    out_r[d] += r_out
+                else:
+                    out_l[d] = l_out
+                    out_r[d] = r_out
+            self.fft_blocks_processed += 1
+            pos += bs
+        if pos < n:
+            var tlen = self.ir_len
+            var mask = tlen - 1
+            for i in range(pos, n):
+                var f = bus.get_frame(i)
+                for ch in range(FOA_CHANNELS):
+                    self.sh_hist[ch * tlen + self.sh_hist_head] = f[ch]
+                var acc_l = Float32(0.0)
+                var acc_r = Float32(0.0)
+                for ch in range(FOA_CHANNELS):
+                    var h_off = ch * tlen
+                    for k in range(tlen):
+                        var idx = (self.sh_hist_head - k) & mask
+                        var x = self.sh_hist[h_off + idx]
+                        acc_l += x * self.sh_hrir_l[h_off + k]
+                        acc_r += x * self.sh_hrir_r[h_off + k]
+                self.sh_hist_head = (self.sh_hist_head + 1) & mask
+                var l_out = soft_clip_tanh(acc_l * Float32(0.5))
+                var r_out = soft_clip_tanh(acc_r * Float32(0.5))
+                var d = off + i
+                if additive:
+                    out_l[d] += l_out
+                    out_r[d] += r_out
+                else:
+                    out_l[d] = l_out
+                    out_r[d] = r_out

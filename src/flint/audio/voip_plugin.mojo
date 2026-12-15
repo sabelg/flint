@@ -54,6 +54,7 @@ from flint.ecs.world import (
 from flint.audio.opus import OPUS_MODE_CELT, OpusDecoder, OpusEncoder
 from flint.net.crypto import AeadKey
 from flint.net.voip import (
+    FarEndReferenceFifo,
     HangoverVad,
     NlmsEchoCanceller,
     VOIP_CH_PROXIMITY,
@@ -189,7 +190,9 @@ struct VoipRuntimeResource(Resource, Movable):
     var current_music_gain: Float32
     var outbound_queue: List[List[UInt8]]
     var inbound_queue: List[List[UInt8]]
-    var last_far_ref: List[Int16]
+    var far_ref_fifo: FarEndReferenceFifo
+    var far_ref_scratch: List[Int16]
+    var aec_out_scratch: List[Int16]
     var capture_scratch: List[Int16]
     var push_scratch: List[Float32]
     var packets_tx: Int
@@ -232,8 +235,10 @@ struct VoipRuntimeResource(Resource, Movable):
         self.current_music_gain = Float32(1.0)
         self.outbound_queue = List[List[UInt8]]()
         self.inbound_queue = List[List[UInt8]]()
-        self.last_far_ref = List[Int16]()
-        self.capture_scratch = List[Int16](capacity=fs)
+        self.far_ref_fifo = FarEndReferenceFifo(max(4096, fs * 16))
+        self.far_ref_scratch = List[Int16](length=fs, fill=Int16(0))
+        self.aec_out_scratch = List[Int16](length=fs, fill=Int16(0))
+        self.capture_scratch = List[Int16](length=fs, fill=Int16(0))
         self.push_scratch = List[Float32](capacity=fs)
         self.packets_tx = 0
         self.packets_rx = 0
@@ -281,19 +286,29 @@ struct VoipRuntimeResource(Resource, Movable):
         return self.capture.open_system(self.sample_rate, 1, self.frame_samples, source)
 
     def set_far_end_reference(mut self, ref_pcm: List[Int16]):
-        """Feeds loudspeaker playback reference into `NlmsEchoCanceller`."""
-        self.last_far_ref = ref_pcm.copy()
+        """Pushes loudspeaker playback reference samples into the persistent zero-alloc far-end FIFO (`#062`)."""
+        _ = self.far_ref_fifo.push(ref_pcm)
+
+    def far_end_reference_buffered(self) -> Int:
+        """Returns number of far-end speaker reference samples currently queued in `far_ref_fifo`."""
+        return self.far_ref_fifo.available()
 
     def pull_far_end_reference(mut self, server: AudioServer) -> Int:
-        """Taps `AudioServer`'s mixed stereo output (24 kHz mono far-end ring) into `set_far_end_reference`."""
+        """Taps `AudioServer`'s mixed stereo output (24 kHz mono far-end ring) into `far_ref_fifo` with zero heap allocation (`#062`)."""
         var avail = server.far_end_reference_available()
         if avail <= 0:
             return 0
-        var ref_buf = List[Int16](capacity=self.frame_samples)
-        var got = server.read_far_end_reference(ref_buf, self.frame_samples)
-        if got > 0:
-            self.set_far_end_reference(ref_buf)
-        return got
+        var total = 0
+        var remaining = min(avail, self.far_ref_fifo.capacity())
+        while remaining > 0:
+            var want = min(remaining, self.frame_samples)
+            var got = server.read_far_end_reference(self.far_ref_scratch, want)
+            if got <= 0:
+                break
+            _ = self.far_ref_fifo.push(self.far_ref_scratch, got)
+            total += got
+            remaining -= got
+        return total
 
     def capture_and_encode(
         mut self,
@@ -301,8 +316,9 @@ struct VoipRuntimeResource(Resource, Movable):
         max_range: Float32 = 35.0,
         max_frames: Int = 4,
     ) -> Int:
-        """Captures mic frames, runs NLMS AEC + Hangover VAD, encodes 4:1 IMA-ADPCM into
-        `VoipChannelPacket` datagrams, and appends them to `outbound_queue`."""
+        """Captures mic frames, drains persistent far-end FIFO 1:1 per frame into zero-alloc
+        `NlmsEchoCanceller.process_frame_into` + Hangover VAD, encodes Opus/IMA-ADPCM into
+        `VoipChannelPacket` datagrams, and appends them to `outbound_queue` (`#062`)."""
         if not self.capture.is_open():
             return 0
         var produced = 0
@@ -312,25 +328,50 @@ struct VoipRuntimeResource(Resource, Movable):
             var got = self.capture.read_frame(self.capture_scratch, self.frame_samples)
             if got < self.frame_samples:
                 break
-            var clean_pcm = self.capture_scratch.copy()
-            if self.aec_enabled and len(self.last_far_ref) > 0:
-                clean_pcm = self.aec.process_frame(clean_pcm, self.last_far_ref)
-            if self.vad_enabled and not self.vad.process_frame(clean_pcm):
+            var use_aec_out = False
+            if self.aec_enabled and self.far_ref_fifo.available() > 0:
+                _ = self.far_ref_fifo.pop_into(self.far_ref_scratch, self.frame_samples)
+                self.aec.process_frame_into(
+                    self.capture_scratch, self.far_ref_scratch, self.aec_out_scratch
+                )
+                use_aec_out = True
+            var vad_pass = True
+            if self.vad_enabled:
+                vad_pass = (
+                    self.vad.process_frame(self.aec_out_scratch)
+                    if use_aec_out
+                    else self.vad.process_frame(self.capture_scratch)
+                )
+            if not vad_pass:
                 self.frames_suppressed_vad += 1
                 continue
             var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
             var tx_salt = self._effective_salt(self.local_talker_id)
-            var encoded_voice = (
-                encode_voice_frame_opus_with(
-                    self.opus_encoder,
-                    clean_pcm,
-                    self.local_seq,
-                    key_opt,
-                    tx_salt,
+            var encoded_voice: List[UInt8]
+            if use_aec_out:
+                encoded_voice = (
+                    encode_voice_frame_opus_with(
+                        self.opus_encoder,
+                        self.aec_out_scratch,
+                        self.local_seq,
+                        key_opt,
+                        tx_salt,
+                    )
+                    if self.use_opus_codec
+                    else encode_voice_frame(self.aec_out_scratch, self.local_seq)
                 )
-                if self.use_opus_codec
-                else encode_voice_frame(clean_pcm, self.local_seq)
-            )
+            else:
+                encoded_voice = (
+                    encode_voice_frame_opus_with(
+                        self.opus_encoder,
+                        self.capture_scratch,
+                        self.local_seq,
+                        key_opt,
+                        tx_salt,
+                    )
+                    if self.use_opus_codec
+                    else encode_voice_frame(self.capture_scratch, self.local_seq)
+                )
             var pkt = VoipChannelPacket(
                 self.local_talker_id,
                 self.local_channel,

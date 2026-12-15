@@ -77,6 +77,26 @@ def _read_compact_elem(addr: Int, dtype: Int, scale: Float32, zp: Int, idx: Int)
     return Float32(0.0)
 
 
+@always_inline
+def _read_compact_simd8(addr: Int, dtype: Int, scale: Float32, zp: Int, idx: Int) -> SIMD[DType.float32, 8]:
+    """Loads 8 contiguous elements from a compact F32/F16/BF16/INT8/UINT8 tensor into SIMD8 float32 (`#082`)."""
+    if dtype == DT_F32:
+        return Pointer[Float32, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[width=8, alignment=1]()
+    if dtype == DT_F16:
+        var v = Pointer[Float16, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[width=8, alignment=1]()
+        return v.cast[DType.float32]()
+    if dtype == DT_BF16:
+        var v = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[width=8, alignment=1]()
+        return v.cast[DType.float32]()
+    if dtype == DT_I8:
+        var v = Pointer[Int8, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[width=8, alignment=1]()
+        return (v.cast[DType.float32]() - SIMD[DType.float32, 8](Float32(zp))) * SIMD[DType.float32, 8](scale)
+    if dtype == DT_U8:
+        var v = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[width=8, alignment=1]()
+        return (v.cast[DType.float32]() - SIMD[DType.float32, 8](Float32(zp))) * SIMD[DType.float32, 8](scale)
+    return SIMD[DType.float32, 8](0.0)
+
+
 @fieldwise_init
 struct _DequantMatCtx(Copyable, Movable):
     var a_addr: Int
@@ -96,6 +116,7 @@ struct _DequantMatCtx(Copyable, Movable):
 
 
 def _dequant_mat_worker(ctx_addr: Int, job_id: Int):
+    """SIMD8-vectorized JobPool worker for on-the-fly dequantizing 2D matmul (`#082`)."""
     var ctx = Pointer[_DequantMatCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job_id * ctx[].rows_per_job
     var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
@@ -116,20 +137,247 @@ def _dequant_mat_worker(ctx_addr: Int, job_id: Int):
     for r in range(r0, r1):
         var a_base = r * k
         var c_base = r * n
-        for col in range(n):
-            var acc = Float32(0.0)
-            if tb:
+        if tb:
+            for col in range(n):
                 var b_base = col * k
-                for kk in range(k):
+                var acc_v = SIMD[DType.float32, 8](0.0)
+                var kk = 0
+                while kk + 8 <= k:
+                    var av = _read_compact_simd8(a_addr, a_dt, a_sc, a_zp, a_base + kk)
+                    var bv = _read_compact_simd8(b_addr, b_dt, b_sc, b_zp, b_base + kk)
+                    acc_v = av.fma(bv, acc_v)
+                    kk += 8
+                var acc = acc_v.reduce_add()
+                while kk < k:
                     acc += _read_compact_elem(a_addr, a_dt, a_sc, a_zp, a_base + kk) * _read_compact_elem(
                         b_addr, b_dt, b_sc, b_zp, b_base + kk
                     )
-            else:
+                    kk += 1
+                c_ptr.unsafe_offset(c_base + col).unsafe_store(acc)
+        else:
+            var col = 0
+            while col + 8 <= n:
+                var acc_v = SIMD[DType.float32, 8](0.0)
+                for kk in range(k):
+                    var av = SIMD[DType.float32, 8](_read_compact_elem(a_addr, a_dt, a_sc, a_zp, a_base + kk))
+                    var bv = _read_compact_simd8(b_addr, b_dt, b_sc, b_zp, kk * n + col)
+                    acc_v = av.fma(bv, acc_v)
+                c_ptr.unsafe_offset(c_base + col).unsafe_store[width=8, alignment=1](acc_v)
+                col += 8
+            while col < n:
+                var acc = Float32(0.0)
                 for kk in range(k):
                     acc += _read_compact_elem(a_addr, a_dt, a_sc, a_zp, a_base + kk) * _read_compact_elem(
                         b_addr, b_dt, b_sc, b_zp, kk * n + col
                     )
-            c_ptr.unsafe_offset(c_base + col).unsafe_store(acc)
+                c_ptr.unsafe_offset(c_base + col).unsafe_store(acc)
+                col += 1
+
+
+@fieldwise_init
+struct _MatMulNBitsCtx(Copyable, Movable):
+    var x_addr: Int
+    var x_t_addr: Int
+    var bp_addr: Int
+    var bp_len: Int
+    var bsc_addr: Int
+    var bsc_len: Int
+    var zp_addr: Int
+    var zp_len: Int
+    var zp_t_addr: Int
+    var has_zp: Bool
+    var dst_addr: Int
+    var m: Int
+    var kk: Int
+    var n_out: Int
+    var bits: Int
+    var block_size: Int
+    var n_blocks: Int
+    var blob_bytes: Int
+    var rows_per_job: Int
+
+
+def _matmul_nbits_worker(ctx_addr: Int, job_id: Int):
+    """JobPool-parallel SIMD8 INT4/INT8 block-quantized MatMulNBits row worker (`#082`)."""
+    var ctx = Pointer[_MatMulNBitsCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var r0 = job_id * ctx[].rows_per_job
+    var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
+    if r0 >= r1:
+        return
+    var kk = ctx[].kk
+    var n_out = ctx[].n_out
+    var bits = ctx[].bits
+    var block_size = ctx[].block_size
+    var n_blocks = ctx[].n_blocks
+    var blob_bytes = ctx[].blob_bytes
+    var bp_addr = ctx[].bp_addr
+    var bp_len = ctx[].bp_len
+    var x_addr = ctx[].x_addr
+    var xp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_addr)
+    var x_ref = Pointer[Tensor, ImmutAnyOrigin](unsafe_from_address=ctx[].x_t_addr)
+    var bpp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr)
+    var bscp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].bsc_addr)
+    var bsc_len = ctx[].bsc_len
+    var dstp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].dst_addr)
+    var zp_addr = ctx[].zp_addr
+    var zp_len = ctx[].zp_len
+    var has_zp = ctx[].has_zp
+    for r in range(r0, r1):
+        var row_base = r * kk
+        for col in range(n_out):
+            var acc_v = SIMD[DType.float32, 8](0.0)
+            var acc = Float32(0.0)
+            for bi in range(n_blocks):
+                var sc_idx = col * n_blocks + bi
+                var sc_v = bscp.unsafe_offset(sc_idx).unsafe_load() if (ctx[].bsc_addr != 0 and sc_idx < bsc_len) else Float32(1.0)
+                var zp_v = Float32(8.0) if bits == 4 else Float32(128.0)
+                if has_zp:
+                    if bits == 4:
+                        var zbyte_i = sc_idx // 2
+                        var zb = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=zp_addr).unsafe_offset(zbyte_i).unsafe_load()) if (zp_addr != 0 and zbyte_i < zp_len) else 0x88
+                        zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
+                    elif ctx[].zp_t_addr != 0:
+                        ref zt = Pointer[Tensor, ImmutAnyOrigin](unsafe_from_address=ctx[].zp_t_addr)[unsafe_offset=0]
+                        if sc_idx < zt.numel():
+                            zp_v = Float32(zt.int_at(sc_idx))
+                var b_base = (col * n_blocks + bi) * blob_bytes
+                var k_start = bi * block_size
+                var k_end = min(kk, k_start + block_size)
+                var ki = k_start
+                if bits == 4 and bp_addr != 0 and x_addr != 0:
+                    var zp_vec = SIMD[DType.float32, 8](zp_v)
+                    var sc_vec = SIMD[DType.float32, 8](sc_v)
+                    while ki + 8 <= k_end and (b_base + ((ki - k_start) >> 1) + 4) <= bp_len:
+                        var bo = b_base + ((ki - k_start) >> 1)
+                        var b0 = Int(bpp.unsafe_offset(bo + 0).unsafe_load())
+                        var b1 = Int(bpp.unsafe_offset(bo + 1).unsafe_load())
+                        var b2 = Int(bpp.unsafe_offset(bo + 2).unsafe_load())
+                        var b3 = Int(bpp.unsafe_offset(bo + 3).unsafe_load())
+                        var qv = SIMD[DType.float32, 8](
+                            Float32(b0 & 0xF), Float32((b0 >> 4) & 0xF),
+                            Float32(b1 & 0xF), Float32((b1 >> 4) & 0xF),
+                            Float32(b2 & 0xF), Float32((b2 >> 4) & 0xF),
+                            Float32(b3 & 0xF), Float32((b3 >> 4) & 0xF),
+                        )
+                        var xv = xp.unsafe_offset(row_base + ki).unsafe_load[width=8, alignment=1]()
+                        acc_v = xv.fma((qv - zp_vec) * sc_vec, acc_v)
+                        ki += 8
+                elif bits == 8 and bp_addr != 0 and x_addr != 0:
+                    var zp_vec = SIMD[DType.float32, 8](zp_v)
+                    var sc_vec = SIMD[DType.float32, 8](sc_v)
+                    while ki + 8 <= k_end and (b_base + (ki - k_start) + 8) <= bp_len:
+                        var bo = b_base + (ki - k_start)
+                        var qv = bpp.unsafe_offset(bo).unsafe_load[width=8, alignment=1]().cast[DType.float32]()
+                        var xv = xp.unsafe_offset(row_base + ki).unsafe_load[width=8, alignment=1]()
+                        acc_v = xv.fma((qv - zp_vec) * sc_vec, acc_v)
+                        ki += 8
+                while ki < k_end:
+                    var local_k = ki - k_start
+                    var qv_s: Float32
+                    if bits == 4:
+                        var byte_idx = b_base + (local_k >> 1)
+                        var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                        qv_s = Float32((bval & 0xF) if (local_k & 1) == 0 else ((bval >> 4) & 0xF))
+                    else:
+                        var byte_idx = b_base + local_k
+                        var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                        qv_s = Float32(bval)
+                    var xv_s = xp.unsafe_offset(row_base + ki).unsafe_load() if x_addr != 0 else x_ref[].fget(row_base + ki)
+                    acc += xv_s * ((qv_s - zp_v) * sc_v)
+                    ki += 1
+            dstp.unsafe_offset(r * n_out + col).unsafe_store(acc + acc_v.reduce_add())
+
+
+@fieldwise_init
+struct _QLinearMatMulCtx(Copyable, Movable):
+    var a_addr: Int
+    var bt_addr: Int
+    var out_addr: Int
+    var m: Int
+    var kk: Int
+    var n: Int
+    var comb_scale: Float32
+    var yzp: Int
+    var is_signed: Bool
+    var rows_per_job: Int
+
+
+def _qlinear_matmul_worker(ctx_addr: Int, job_id: Int):
+    """JobPool-parallel SIMD8 QLinearMatMul row worker (`#082`)."""
+    var ctx = Pointer[_QLinearMatMulCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var r0 = job_id * ctx[].rows_per_job
+    var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
+    if r0 >= r1:
+        return
+    var kk = ctx[].kk
+    var n = ctx[].n
+    var comb_scale = ctx[].comb_scale
+    var yzp = ctx[].yzp
+    var is_signed = ctx[].is_signed
+    var ap = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_addr)
+    var bp_f = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].bt_addr)
+    var outp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx[].out_addr)
+    for r in range(r0, r1):
+        var ar = r * kk
+        for c in range(n):
+            var br = c * kk
+            var acc_v = SIMD[DType.float32, 8](0.0)
+            var q = 0
+            while q + 8 <= kk:
+                acc_v = ap.unsafe_offset(ar + q).unsafe_load[width=8, alignment=1]().fma(
+                    bp_f.unsafe_offset(br + q).unsafe_load[width=8, alignment=1](), acc_v
+                )
+                q += 8
+            var acc = acc_v.reduce_add()
+            while q < kk:
+                acc += ap.unsafe_offset(ar + q).unsafe_load() * bp_f.unsafe_offset(br + q).unsafe_load()
+                q += 1
+            var qf = acc * comb_scale + Float32(yzp)
+            var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
+            if is_signed:
+                qi = max(-128, min(127, qi))
+            else:
+                qi = max(0, min(255, qi))
+            outp.unsafe_offset(r * n + c).unsafe_store(UInt8(qi & 0xFF))
+
+
+@fieldwise_init
+struct _MatMulIntegerCtx(Copyable, Movable):
+    var a_addr: Int
+    var bt_addr: Int
+    var dst_addr: Int
+    var m: Int
+    var kk: Int
+    var n: Int
+    var rows_per_job: Int
+
+
+def _matmul_integer_worker(ctx_addr: Int, job_id: Int):
+    """JobPool-parallel SIMD8 INT32 MatMulInteger row worker (`#082`)."""
+    var ctx = Pointer[_MatMulIntegerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var r0 = job_id * ctx[].rows_per_job
+    var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
+    if r0 >= r1:
+        return
+    var kk = ctx[].kk
+    var n = ctx[].n
+    var ap = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_addr)
+    var bp_i = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ctx[].bt_addr)
+    var dstp = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx[].dst_addr)
+    for r in range(r0, r1):
+        var ar = r * kk
+        for c in range(n):
+            var br = c * kk
+            var acc_v = SIMD[DType.int32, 8](0)
+            var q = 0
+            while q + 8 <= kk:
+                acc_v += ap.unsafe_offset(ar + q).unsafe_load[width=8, alignment=1]() * bp_i.unsafe_offset(br + q).unsafe_load[width=8, alignment=1]()
+                q += 8
+            var acc = Int(acc_v.reduce_add())
+            while q < kk:
+                acc += Int(ap.unsafe_offset(ar + q).unsafe_load()) * Int(bp_i.unsafe_offset(br + q).unsafe_load())
+                q += 1
+            dstp.unsafe_offset(r * n + c).unsafe_store(acc)
 
 
 def dequantize_matmul_parallel(
@@ -2542,65 +2790,31 @@ struct OnnxModel(Movable):
                 )
                 out.append(dst^)
                 return out^
-            # SIMD8 vectorized CPU INT4/INT8 block-quantized MatMulNBits
+            # SIMD8 vectorized + JobPool-parallel CPU INT4/INT8 block-quantized MatMulNBits (`#082`)
             var x_addr = x.fptr() if x.dtype == DT_F32 else 0
-            var xp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_addr)
-            var bpp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr)
-            for r in range(m):
-                var row_base = r * kk
-                for col in range(n_out):
-                    var acc_v = SIMD[DType.float32, 8](0.0)
-                    var acc = Float32(0.0)
-                    for bi in range(n_blocks):
-                        var sc_idx = col * n_blocks + bi
-                        var sc_v = bsc.fget(sc_idx) if sc_idx < bsc.numel() else Float32(1.0)
-                        var zp_v = Float32(8.0) if bits == 4 else Float32(128.0)
-                        if zpi >= 0:
-                            ref zt = self.values[zpi]
-                            if bits == 4:
-                                var zbyte_i = sc_idx // 2
-                                var z_addr = zt.ext if zt.ext != 0 else (Int(zt.raw.unsafe_ptr()) if len(zt.raw) > 0 else 0)
-                                var z_len = zt.numel() if zt.ext != 0 else len(zt.raw)
-                                var zb = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=z_addr).unsafe_offset(zbyte_i).unsafe_load()) if (z_addr != 0 and zbyte_i < z_len) else 0x88
-                                zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
-                            elif sc_idx < zt.numel():
-                                zp_v = Float32(zt.int_at(sc_idx))
-                        var b_base = (col * n_blocks + bi) * blob_bytes
-                        var k_start = bi * block_size
-                        var k_end = min(kk, k_start + block_size)
-                        var ki = k_start
-                        if bits == 4 and bp_addr != 0 and x_addr != 0:
-                            var zp_vec = SIMD[DType.float32, 8](zp_v)
-                            var sc_vec = SIMD[DType.float32, 8](sc_v)
-                            while ki + 8 <= k_end and (b_base + ((ki - k_start) >> 1) + 4) <= bp_len:
-                                var bo = b_base + ((ki - k_start) >> 1)
-                                var b0 = Int(bpp.unsafe_offset(bo + 0).unsafe_load())
-                                var b1 = Int(bpp.unsafe_offset(bo + 1).unsafe_load())
-                                var b2 = Int(bpp.unsafe_offset(bo + 2).unsafe_load())
-                                var b3 = Int(bpp.unsafe_offset(bo + 3).unsafe_load())
-                                var qv = SIMD[DType.float32, 8](
-                                    Float32(b0 & 0xF), Float32((b0 >> 4) & 0xF),
-                                    Float32(b1 & 0xF), Float32((b1 >> 4) & 0xF),
-                                    Float32(b2 & 0xF), Float32((b2 >> 4) & 0xF),
-                                    Float32(b3 & 0xF), Float32((b3 >> 4) & 0xF),
-                                )
-                                var xv = xp.unsafe_offset(row_base + ki).unsafe_load[width=8]()
-                                acc_v = xv.fma((qv - zp_vec) * sc_vec, acc_v)
-                                ki += 8
-                        while ki < k_end:
-                            var local_k = ki - k_start
-                            var qv_s: Float32
-                            if bits == 4:
-                                var byte_idx = b_base + (local_k >> 1)
-                                var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
-                                qv_s = Float32((bval & 0xF) if (local_k & 1) == 0 else ((bval >> 4) & 0xF))
-                            else:
-                                var byte_idx = b_base + local_k
-                                var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
-                                qv_s = Float32(bval)
-                            acc += x.fget(row_base + ki) * ((qv_s - zp_v) * sc_v)
-                            ki += 1
-                    dst.f[r * n_out + col] = acc + acc_v.reduce_add()
+            var zp_addr_cpu = 0
+            var zp_len_cpu = 0
+            var zp_t_addr = 0
+            if zpi >= 0:
+                ref zt_c = self.values[zpi]
+                zp_addr_cpu = zt_c.ext if zt_c.ext != 0 else (Int(zt_c.raw.unsafe_ptr()) if len(zt_c.raw) > 0 else 0)
+                zp_len_cpu = zt_c.numel() if zt_c.ext != 0 else len(zt_c.raw)
+                zp_t_addr = Int(Pointer(to=zt_c))
+            var bsc_addr = bsc.fptr() if bsc.dtype == DT_F32 else 0
+            var n_jobs = min(m, max(2, default_worker_count() * 2))
+            var rows_per_job = (m + n_jobs - 1) // n_jobs
+            var total_jobs = (m + rows_per_job - 1) // rows_per_job
+            var nb_ctx = _MatMulNBitsCtx(
+                x_addr, Int(Pointer(to=x)), bp_addr, bp_len, bsc_addr, bsc.numel(),
+                zp_addr_cpu, zp_len_cpu, zp_t_addr, zpi >= 0, dst.fptr(),
+                m, kk, n_out, bits, block_size, n_blocks, blob_bytes, rows_per_job,
+            )
+            if m >= 2 and m * n_out * n_blocks >= 64 and self.pool.ready():
+                run_parallel_ctx(self.pool, total_jobs, nb_ctx, _matmul_nbits_worker)
+            else:
+                for jid in range(total_jobs):
+                    _matmul_nbits_worker(Int(Pointer(to=nb_ctx)), jid)
+            _ = x_addr + bp_addr + bsc_addr + dst.fptr()
             out.append(dst^)
         elif op == OP_QLINEAR_MATMUL:
             # Inputs: a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp
@@ -2632,7 +2846,7 @@ struct OnnxModel(Movable):
                     asc, azp, bsc, bzp, ysc, yzp, x.dtype == DT_I8, b_t.dtype == DT_I8, is_signed,
                 )
             else:
-                # SIMD8 vectorized CPU QLinearMatMul with transposed B packing
+                # SIMD8 vectorized + JobPool-parallel CPU QLinearMatMul with transposed B packing (`#082`)
                 var a_f = List[Float32](length=m * kk, fill=Float32(0.0))
                 var bt_f = List[Float32](length=n * kk, fill=Float32(0.0))
                 var comb_scale = (asc * bsc) / ysc
@@ -2642,29 +2856,19 @@ struct OnnxModel(Movable):
                 for q in range(kk):
                     for c in range(n):
                         bt_f[c * kk + q] = Float32(b_t.int_at(q * n + c) - bzp)
-                var ap = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(a_f.unsafe_ptr()))
-                var bp_f = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(bt_f.unsafe_ptr()))
-                for r in range(m):
-                    var ar = r * kk
-                    for c in range(n):
-                        var br = c * kk
-                        var acc_v = SIMD[DType.float32, 8](0.0)
-                        var q = 0
-                        while q + 8 <= kk:
-                            acc_v = ap.unsafe_offset(ar + q).unsafe_load[width=8]().fma(bp_f.unsafe_offset(br + q).unsafe_load[width=8](), acc_v)
-                            q += 8
-                        var acc = acc_v.reduce_add()
-                        while q < kk:
-                            acc += a_f[ar + q] * bt_f[br + q]
-                            q += 1
-                        var qf = acc * comb_scale + Float32(yzp)
-                        var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
-                        if is_signed:
-                            qi = max(-128, min(127, qi))
-                        else:
-                            qi = max(0, min(255, qi))
-                        raw[r * n + c] = UInt8(qi & 0xFF)
-                _ = len(a_f); _ = len(bt_f)
+                var n_jobs = min(m, max(2, default_worker_count() * 2))
+                var rows_per_job = (m + n_jobs - 1) // n_jobs
+                var total_jobs = (m + rows_per_job - 1) // rows_per_job
+                var ql_ctx = _QLinearMatMulCtx(
+                    Int(a_f.unsafe_ptr()), Int(bt_f.unsafe_ptr()), Int(raw.unsafe_ptr()),
+                    m, kk, n, comb_scale, yzp, is_signed, rows_per_job,
+                )
+                if m >= 2 and m * n * kk >= (1 << 12) and self.pool.ready():
+                    run_parallel_ctx(self.pool, total_jobs, ql_ctx, _qlinear_matmul_worker)
+                else:
+                    for jid in range(total_jobs):
+                        _qlinear_matmul_worker(Int(Pointer(to=ql_ctx)), jid)
+                _ = len(a_f); _ = len(bt_f); _ = len(raw)
             if is_signed:
                 out.append(Tensor.int8([m, n], raw^, ysc, yzp))
             else:
@@ -2679,7 +2883,7 @@ struct OnnxModel(Movable):
             var kk = x.shape[1]
             var n = b_t.shape[1]
             var dst = List[Int](length=m * n, fill=0)
-            # SIMD8 vectorized INT32 MatMulInteger with transposed B packing
+            # SIMD8 vectorized + JobPool-parallel INT32 MatMulInteger with transposed B packing (`#082`)
             var a_i = List[Int32](length=m * kk, fill=Int32(0))
             var bt_i = List[Int32](length=n * kk, fill=Int32(0))
             for r in range(m):
@@ -2688,23 +2892,19 @@ struct OnnxModel(Movable):
             for q in range(kk):
                 for c in range(n):
                     bt_i[c * kk + q] = Int32(b_t.int_at(q * n + c) - bzp)
-            var ap = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(a_i.unsafe_ptr()))
-            var bp_i = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(bt_i.unsafe_ptr()))
-            for r in range(m):
-                var ar = r * kk
-                for c in range(n):
-                    var br = c * kk
-                    var acc_v = SIMD[DType.int32, 8](0)
-                    var q = 0
-                    while q + 8 <= kk:
-                        acc_v += ap.unsafe_offset(ar + q).unsafe_load[width=8]() * bp_i.unsafe_offset(br + q).unsafe_load[width=8]()
-                        q += 8
-                    var acc = Int(acc_v.reduce_add())
-                    while q < kk:
-                        acc += Int(a_i[ar + q]) * Int(bt_i[br + q])
-                        q += 1
-                    dst[r * n + c] = acc
-            _ = len(a_i); _ = len(bt_i)
+            var n_jobs = min(m, max(2, default_worker_count() * 2))
+            var rows_per_job = (m + n_jobs - 1) // n_jobs
+            var total_jobs = (m + rows_per_job - 1) // rows_per_job
+            var mi_ctx = _MatMulIntegerCtx(
+                Int(a_i.unsafe_ptr()), Int(bt_i.unsafe_ptr()), Int(dst.unsafe_ptr()),
+                m, kk, n, rows_per_job,
+            )
+            if m >= 2 and m * n * kk >= (1 << 12) and self.pool.ready():
+                run_parallel_ctx(self.pool, total_jobs, mi_ctx, _matmul_integer_worker)
+            else:
+                for jid in range(total_jobs):
+                    _matmul_integer_worker(Int(Pointer(to=mi_ctx)), jid)
+            _ = len(a_i); _ = len(bt_i); _ = len(dst)
             out.append(Tensor.ints(DT_I32, [m, n], dst^))
         else:
             raise Error("operator not implemented")

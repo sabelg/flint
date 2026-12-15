@@ -6,10 +6,12 @@
   - `run_arena_benchmark`: head-to-head headless tournament comparing `random`, `q_learning`,
     `mc_lookahead`, and `heuristic` policies across deterministic seeds in milliseconds.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.math import abs, exp, log, max, min, sqrt
 
 from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.core.memory import MEM_ENTITIES, global_flint_heap
 from flint.app.engine_app import EngineApp
 from flint.ai.agent_env import (
     AgentEnv,
@@ -411,6 +413,32 @@ struct VecAgentEnv[E: AgentEnv](Copyable, Movable):
     var action_count: Int
     var total_steps: Int
 
+    @staticmethod
+    def from_envs(var envs: List[Self.E], base_seed: UInt64 = 1000) -> VecAgentEnv[Self.E]:
+        """Constructs a `VecAgentEnv` from pre-built isolated `AgentEnv` instances (e.g. distinct
+        per-worker `EngineAppEnvAdapter`s with disjoint `EngineApp` worlds, `#088`)."""
+        var out = VecAgentEnv[Self.E]()
+        var n = len(envs)
+        if n == 0:
+            return out^
+        var m = envs[0].meta()
+        out.obs_dim = max(1, m.obs_dim)
+        out.action_count = max(1, m.action_count)
+        out.envs = envs^
+        out.seeds = List[UInt64](capacity=n)
+        for i in range(n):
+            var s = base_seed + UInt64(i * 97 + 13)
+            _ = out.envs[i].replay(s)
+            out.seeds.append(s)
+        return out^
+
+    def __init__(out self):
+        self.envs = List[Self.E]()
+        self.seeds = List[UInt64]()
+        self.obs_dim = 1
+        self.action_count = 1
+        self.total_steps = 0
+
     def __init__(out self, template_env: Self.E, num_envs: Int = 8, base_seed: UInt64 = 1000):
         var n = max(1, num_envs)
         var m = template_env.meta()
@@ -763,6 +791,7 @@ comptime EngineAppActionFn = def(app_addr: Int, user_ctx: Int, action: Int) thin
 comptime EngineAppObsFn = def(app_addr: Int, user_ctx: Int, mut obs_out: List[Float32]) thin -> None
 comptime EngineAppRewardFn = def(app_addr: Int, user_ctx: Int, step_idx: Int) thin -> Tuple[Float32, Bool, Bool, Float32]
 comptime EngineAppHeuristicFn = def(app_addr: Int, user_ctx: Int) thin -> Int
+comptime EngineAppCloneFn = def(src_app_addr: Int, user_ctx: Int, worker_slot: Int) thin -> Int
 
 
 def _default_app_reset(_app_addr: Int, _user_ctx: Int, _seed: UInt64):
@@ -792,10 +821,77 @@ def _default_app_heuristic(_app_addr: Int, _user_ctx: Int) -> Int:
     return 0
 
 
+def _default_app_clone(_src_app_addr: Int, _user_ctx: Int, _worker_slot: Int) -> Int:
+    return 0
+
+
+# Refcounted 64-byte atomic guard block for `EngineAppEnvAdapter`:
+#   [0]: spinlock (0 = unlocked, 1 = locked)
+#   [8]: refcount
+#   [16]: next_worker_slot cursor
+def _app_guard_alloc() -> Int:
+    var heap_opt = global_flint_heap()
+    if not heap_opt:
+        return 0
+    var addr = heap_opt.value()[unsafe_offset=0].alloc_tagged(64, MEM_ENTITIES).ptr
+    if addr != 0:
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)[unsafe_offset=0].store(Int64(0))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 8)[unsafe_offset=0].store(Int64(1))
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 16)[unsafe_offset=0].store(Int64(0))
+    return addr
+
+
+@always_inline
+def _app_guard_retain(addr: Int):
+    if addr != 0:
+        _ = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 8)[unsafe_offset=0].fetch_add(Int64(1))
+
+
+@always_inline
+def _app_guard_release(addr: Int):
+    if addr != 0:
+        var prev = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 8)[unsafe_offset=0].fetch_sub(Int64(1))
+        if prev <= Int64(1):
+            var heap_opt = global_flint_heap()
+            if heap_opt:
+                _ = heap_opt.value()[unsafe_offset=0].free(addr)
+
+
+@always_inline
+def _app_guard_next_slot(addr: Int) -> Int:
+    if addr == 0:
+        return 0
+    return Int(Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 16)[unsafe_offset=0].fetch_add(Int64(1)))
+
+
+@always_inline
+def _app_guard_lock(addr: Int):
+    if addr == 0:
+        return
+    var p = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)
+    while True:
+        var expected = Int64(0)
+        if p[unsafe_offset=0].compare_exchange[success_ordering=Ordering.ACQUIRE, failure_ordering=Ordering.RELAXED](expected, Int64(1)):
+            return
+
+
+@always_inline
+def _app_guard_unlock(addr: Int):
+    if addr == 0:
+        return
+    Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + 0)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+
+
 struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
     """Wraps any live `EngineApp` / ECS scene as a standard `AgentEnv` (`#088`),
     compatible with `VecAgentEnv[EngineAppEnvAdapter]`, `TabularQPolicy`, `run_arena_benchmark`,
-    and `collect_batched_ppo_rollout`."""
+    and `collect_batched_ppo_rollout`.
+    Guards against unsynchronized `app_addr` shallow-copy aliasing across `VecAgentEnv` workers:
+      - If `worker_app_addrs` or `clone_app_fn` is provided, each copied worker receives its own
+        isolated `EngineApp` address (`is_shared_app = False`).
+      - Otherwise, copies pointing to a shared `app_addr` serialize all `EngineApp` mutations
+        through a refcounted per-app `Atomic[Int64]` spinlock (`guard_addr`, `is_shared_app = True`)
+        so parallel `JobPool` rollouts never trigger data races (`#088`)."""
     var env_id: String
     var title: String
     var app_addr: Int
@@ -814,6 +910,11 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
     var obs_fn: EngineAppObsFn
     var reward_fn: EngineAppRewardFn
     var heuristic_fn: EngineAppHeuristicFn
+    var clone_app_fn: EngineAppCloneFn
+    var worker_app_addrs: List[Int]
+    var worker_slot: Int
+    var is_shared_app: Bool
+    var guard_addr: Int
     var last_obs: List[Float32]
 
     def __init__(
@@ -832,6 +933,8 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
         obs_fn: EngineAppObsFn = _default_app_obs,
         reward_fn: EngineAppRewardFn = _default_app_reward,
         heuristic_fn: EngineAppHeuristicFn = _default_app_heuristic,
+        clone_app_fn: EngineAppCloneFn = _default_app_clone,
+        var worker_app_addrs: List[Int] = List[Int](),
     ):
         self.env_id = env_id
         self.title = title
@@ -851,12 +954,16 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
         self.obs_fn = obs_fn
         self.reward_fn = reward_fn
         self.heuristic_fn = heuristic_fn
+        self.clone_app_fn = clone_app_fn
+        self.worker_app_addrs = worker_app_addrs^
+        self.worker_slot = 0
+        self.is_shared_app = False
+        self.guard_addr = _app_guard_alloc() if (app_addr != 0 or len(self.worker_app_addrs) > 0) else 0
         self.last_obs = List[Float32](length=self.obs_dim, fill=Float32(0.0))
 
     def __init__(out self, *, copy: Self):
         self.env_id = copy.env_id
         self.title = copy.title
-        self.app_addr = copy.app_addr
         self.user_ctx = copy.user_ctx
         self.obs_dim = copy.obs_dim
         self.action_count = copy.action_count
@@ -872,16 +979,53 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
         self.obs_fn = copy.obs_fn
         self.reward_fn = copy.reward_fn
         self.heuristic_fn = copy.heuristic_fn
+        self.clone_app_fn = copy.clone_app_fn
+        self.worker_app_addrs = copy.worker_app_addrs.copy()
+        self.guard_addr = copy.guard_addr
+        _app_guard_retain(self.guard_addr)
+        var slot = _app_guard_next_slot(self.guard_addr)
+        self.worker_slot = slot
+        # Isolate per-worker EngineApp when pool addresses or a clone factory are provided;
+        # otherwise mark shared so every EngineApp access acquires the refcounted spinlock (`#088`).
+        var cloned_addr = copy.clone_app_fn(copy.app_addr, copy.user_ctx, slot)
+        if cloned_addr != 0 and cloned_addr != copy.app_addr:
+            self.app_addr = cloned_addr
+            self.is_shared_app = False
+        elif len(self.worker_app_addrs) > 0:
+            self.app_addr = self.worker_app_addrs[slot % len(self.worker_app_addrs)]
+            self.is_shared_app = slot >= len(self.worker_app_addrs)
+        else:
+            self.app_addr = copy.app_addr
+            self.is_shared_app = copy.app_addr != 0
         self.last_obs = copy.last_obs.copy()
+
+    def __deinit__(deinit self):
+        _app_guard_release(self.guard_addr)
+
+    @always_inline
+    def _lock_if_shared(self):
+        if self.is_shared_app and self.guard_addr != 0:
+            _app_guard_lock(self.guard_addr)
+
+    @always_inline
+    def _unlock_if_shared(self):
+        if self.is_shared_app and self.guard_addr != 0:
+            _app_guard_unlock(self.guard_addr)
 
     def _build_mask(self) -> List[Bool]:
         return List[Bool](length=self.action_count, fill=True)
 
-    def _sample_obs(mut self) -> List[Float32]:
+    def _sample_obs_unlocked(mut self) -> List[Float32]:
         if len(self.last_obs) != self.obs_dim:
             self.last_obs = List[Float32](length=self.obs_dim, fill=Float32(0.0))
         self.obs_fn(self.app_addr, self.user_ctx, self.last_obs)
         return self.last_obs.copy()
+
+    def _sample_obs(mut self) -> List[Float32]:
+        self._lock_if_shared()
+        var out = self._sample_obs_unlocked()
+        self._unlock_if_shared()
+        return out^
 
     def meta(self) -> EnvMeta:
         return EnvMeta(
@@ -902,9 +1046,12 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
         self.step_idx = 0
         self.total_score = Float32(0.0)
         self.state = GAME_STATE_READY
+        self._lock_if_shared()
         self.reset_fn(self.app_addr, self.user_ctx, seed)
+        var obs = self._sample_obs_unlocked()
+        self._unlock_if_shared()
         var res = EnvStepResult()
-        res.observation = self._sample_obs()
+        res.observation = obs^
         res.action_mask = self._build_mask()
         res.lifecycle_state = self.state
         return res^
@@ -947,13 +1094,16 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
             res.terminated = self.state == GAME_STATE_FINISHED
             return res^
         var act = max(0, min(self.action_count - 1, action))
+        self.step_idx += 1
+        self._lock_if_shared()
         self.action_fn(self.app_addr, self.user_ctx, act)
         if self.app_addr != 0:
             ref app = Pointer[EngineApp, MutAnyOrigin](unsafe_from_address=self.app_addr)[unsafe_offset=0]
             for _ in range(self.substeps):
                 app.step_one_frame(self.fixed_dt)
-        self.step_idx += 1
         var eval_r = self.reward_fn(self.app_addr, self.user_ctx, self.step_idx)
+        var obs = self._sample_obs_unlocked()
+        self._unlock_if_shared()
         res.reward = eval_r[0]
         res.terminated = eval_r[1]
         res.won = eval_r[2]
@@ -964,11 +1114,14 @@ struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
             self.state = GAME_STATE_FINISHED
         res.step_index = self.step_idx
         res.lifecycle_state = self.state
-        res.observation = self._sample_obs()
+        res.observation = obs^
         return res^
 
     def heuristic_action(self) -> Int:
-        return max(0, min(self.action_count - 1, self.heuristic_fn(self.app_addr, self.user_ctx)))
+        self._lock_if_shared()
+        var a = self.heuristic_fn(self.app_addr, self.user_ctx)
+        self._unlock_if_shared()
+        return max(0, min(self.action_count - 1, a))
 
     def state_bucket(self) -> Int:
         var h = 0

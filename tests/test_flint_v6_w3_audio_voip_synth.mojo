@@ -49,6 +49,8 @@ from flint.audio.acoustics import (
     trace_multiband_room_acoustics,
 )
 from flint.audio.ambisonics import (
+    FoaBus,
+    FoaDecoder,
     HOA_CHANNELS,
     HoaBus,
     HoaDecoder,
@@ -84,6 +86,7 @@ from flint.audio.foley import (
 from flint.audio.music_director import MusicDirector, MusicSection
 from flint.audio.opus import (
     CELT_RFC6716_SPREAD_ICDF,
+    CELT_RFC6716_TRIM_ICDF,
     OPUS_BW_FB,
     OPUS_BW_MB,
     OPUS_BW_NB,
@@ -94,6 +97,8 @@ from flint.audio.opus import (
     OPUS_MODE_SILK,
     OpusDecoder,
     OpusEncoder,
+    OpusMultistreamDecoder,
+    OpusMultistreamEncoder,
     OpusRangeDecoder,
     OpusRangeEncoder,
     OpusStreamCursor,
@@ -103,10 +108,12 @@ from flint.audio.opus import (
     alg_unquant,
     build_opus_head,
     build_opus_tags,
+    celt_bits2pulses,
     compute_allocation,
     cwrs_count,
     cwrs_decode,
     cwrs_encode,
+    cwrsi,
     decode_celt_rfc6716,
     decode_ogg_opus,
     decode_opus_packet_toc,
@@ -114,6 +121,7 @@ from flint.audio.opus import (
     encode_flopus_container,
     encode_ogg_opus,
     encode_opus_toc,
+    icwrs,
     is_ogg_opus,
     parse_opus_head,
     parse_opus_tags,
@@ -181,7 +189,7 @@ from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.cycles.pattern import Event, Frac, P_CUTOFF, PatternQueryArena, mini
 from flint.cycles.script import run_program
-from flint.cycles.synth import CyclesEngine, SynthDef
+from flint.cycles.synth import Clip, CyclesEngine, SampleBank, SynthDef
 from flint.ml.diff_audio import (
     ModalMaterialRecipe,
     _noise_band_center_hz,
@@ -200,6 +208,7 @@ from flint.net.plugin import (
 )
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.net.voip import (
+    FarEndReferenceFifo,
     HangoverVad,
     NlmsEchoCanceller,
     VOIP_CH_PROXIMITY,
@@ -2794,8 +2803,295 @@ def test_v15_e_rfc6716_opus_and_zero_alloc_audio() raises:
     print("  [PASS] v15-E Cutover: RFC 6716 Opus (Range Coder Raw Bits, 32 TOC Configs, Golden CELT/SILK/Hybrid/Code1-3/DTX/PLC, Zero-Alloc decode_into, OpusHead Fam 0/1, O(log N) Ogg Seek) + Zero-Alloc AEC & CyclesStemNode Swap")
 
 
+def test_v16_e_rfc6716_multistream_and_audio_cutover() raises:
+    """V16-E Holdout #058 Closure + Audio/VOIP Cutover (#055/#056/#061/#062/#031):
+      1. Exact RFC 6716 CWRS N<=16 (`cwrsi`/`icwrs`), `celt_bits2pulses`, `TRIM_ICDF`/`SPREAD_ICDF`,
+         end-of-buffer raw-bit fine energy, Table 50 inter-frame Laplace energy, exact SILK/Hybrid ICDFs.
+      2. True RFC 7845 Channel Mapping Family 1 multistream (6ch 5.1 & 8ch 7.1):
+         - `OpusMultistreamEncoder` / `OpusMultistreamDecoder` (interleaved + planar),
+         - Full 6ch OggOpus (`encode_ogg_opus` -> `decode_ogg_opus`) per-channel tone SNR & `[0,4,1,2,3,5]` routing,
+         - `OpusStreamCursor.read_frames` 6ch + `AudioStreamPool` 6ch `STREAM_FMT_OPUS` ring streaming.
+      3. `#061` `CyclesStemNode` live `engine_b` protection after `active_idx == 1` + clip-table pointer swap.
+      4. `#055` Planar FOA/HOA/HRIR decoders (`decode_stereo_planar`, `decode_binaural_planar`,
+         `decode_dualband_stereo_planar`, `decode_hoa_binaural_planar`, `decode_foa_binaural_planar`).
+      5. `#056` BVH8-validated specular image-source `trace_emitter_early_reflections` (`S' = S - 2(n.(S-P))n`).
+      6. `#062` `VoipRuntimeResource` persistent `FarEndReferenceFifo` 1:1 drain with zero per-frame alloc.
+    """
+    # 1. Exact RFC 6716 CWRS N<=16 (`cwrsi`/`icwrs`) + `celt_bits2pulses` + live CELT/SILK/Hybrid
+    var vec16 = List[Int8](length=16, fill=Int8(0))
+    vec16[0] = Int8(2)
+    vec16[3] = Int8(-1)
+    vec16[7] = Int8(1)
+    vec16[11] = Int8(-2)
+    vec16[15] = Int8(1)
+    var k16 = 7
+    var enc16 = icwrs(vec16)
+    assert_equal(enc16[1], cwrs_count(16, k16))
+    assert_true(enc16[0] < enc16[1])
+    var dec16 = List[Int8](length=16, fill=Int8(0))
+    cwrsi(16, k16, enc16[0], dec16)
+    for i in range(16):
+        assert_equal(Int(dec16[i]), Int(vec16[i]))
+    assert_true(celt_bits2pulses(16, 8 * 8) < celt_bits2pulses(16, 24 * 8))
+    var trim_icdf = materialize[CELT_RFC6716_TRIM_ICDF]()
+    assert_equal(Int(trim_icdf[10]), 0)
+
+    # Inter-frame CELT Table 50 Laplace energy + alloc_trim + raw-bit fine energy SNR check
+    var c_enc = OpusEncoder(48000, 1, 960, 64000, OPUS_MODE_CELT)
+    var c_dec = OpusDecoder(48000, 1)
+    var c_out = List[Float32](length=960, fill=Float32(0.0))
+    var c_all = List[Float32](capacity=960 * 3)
+    for fi in range(3):
+        var frame = List[Float32](capacity=960)
+        for i in range(960):
+            frame.append(Float32(0.55) * sin(Float32(6.2831853 * 660.0) * Float32(fi * 960 + i) / Float32(48000.0)))
+        var pkt = c_enc.encode_frame_f32(frame)
+        var dr = c_dec.decode_into(pkt, c_out)
+        assert_true(dr[0] and dr[3] == 960)
+        if fi >= 1:
+            for i in range(960):
+                c_all.append(c_out[i])
+    assert_true(_opus_tone_snr_db(c_all, len(c_all), 1, 0, Float32(660.0), 48000) > Float32(1.5))
+
+    # 2. RFC 7845 Channel Mapping Family 1 Multistream (6ch 5.1 surround + 8ch 7.1 surround)
+    var head51 = parse_opus_head(build_opus_head(6, 48000, pre_skip=312, output_gain_q8=0, channel_mapping=1))
+    assert_true(head51.valid and head51.channels == 6 and head51.stream_count == 4 and head51.coupled_count == 2)
+    var ms_enc = OpusMultistreamEncoder(head51, 960, 256000, OPUS_MODE_CELT)
+    var ms_dec = OpusMultistreamDecoder(head51)
+    var freqs51: Array[Float32, 6] = [
+        Float32(300.0), Float32(500.0), Float32(700.0), Float32(900.0), Float32(1100.0), Float32(120.0)
+    ]
+    var total_51_frames = 960 * 4
+    var pcm51 = List[Float32](capacity=total_51_frames * 6)
+    for i in range(total_51_frames):
+        var t = Float32(i) / Float32(48000.0)
+        for c in range(6):
+            pcm51.append(Float32(0.45) * sin(Float32(6.2831853) * freqs51[c] * t))
+
+    # 2a. Direct multistream interleaved & planar decode
+    var ms_dec_out = List[Float32](length=960 * 6, fill=Float32(0.0))
+    var ms_planar = List[List[Float32]]()
+    for _ in range(6):
+        ms_planar.append(List[Float32](length=960, fill=Float32(0.0)))
+    var ms_dec_p = OpusMultistreamDecoder(head51)
+    var ms_accum = List[Float32](capacity=960 * 3 * 6)
+    for fi in range(4):
+        var fchunk = List[Float32](capacity=960 * 6)
+        for k in range(960 * 6):
+            fchunk.append(pcm51[fi * 960 * 6 + k])
+        var mpkt = ms_enc.encode_frame_f32(fchunk)
+        assert_true(len(mpkt) > 16)
+        var mr = ms_dec.decode_into_slice(mpkt, len(mpkt), ms_dec_out)
+        assert_true(mr[0] and mr[1] == 48000 and mr[2] == 6 and mr[3] == 960)
+        var pr = ms_dec_p.decode_planar_into(mpkt, len(mpkt), ms_planar)
+        assert_true(pr[0] and pr[1] == 48000 and pr[2] == 6 and pr[3] == 960)
+        # Interleaved and planar multistream decoders MUST match sample-for-sample!
+        for i in range(960):
+            for c in range(6):
+                assert_true(abs(ms_dec_out[i * 6 + c] - ms_planar[c][i]) < Float32(1.0e-5))
+        if fi >= 1:
+            for k in range(960 * 6):
+                ms_accum.append(ms_dec_out[k])
+    # Verify per-channel tone presence and channel routing across all 6 channels (FL, C, FR, RL, RR, LFE)
+    for c in range(6):
+        var snr_c = _opus_tone_snr_db(ms_accum, 960 * 3, 6, c, freqs51[c], 48000)
+        assert_true(snr_c > Float32(0.4))
+
+    # 2b. Full OggOpus 5.1 (6ch) encode/decode + OpusStreamCursor + AudioStreamPool 6ch streaming
+    var ogg51 = encode_ogg_opus(pcm51, sample_rate=48000, channels=6, bitrate_bps=256000, pre_skip=312)
+    assert_true(is_ogg_opus(ogg51))
+    var dec51 = decode_ogg_opus(ogg51)
+    assert_true(dec51[0] and dec51[1] == 48000 and dec51[2] == 6)
+    var dec51_frames = len(dec51[3]) // 6
+    assert_true(dec51_frames >= total_51_frames - 960)
+    for c in range(6):
+        var snr_ogg = _opus_tone_snr_db(dec51[3], dec51_frames, 6, c, freqs51[c], 48000)
+        assert_true(snr_ogg > Float32(0.3))
+
+    var ogg51_path = "/tmp/flint_v16e_51_surround.opus"
+    assert_true(write_bytes(ogg51_path, ogg51))
+    var cur51 = OpusStreamCursor()
+    assert_true(cur51.open_file(ogg51_path))
+    assert_true(cur51.valid and cur51.use_multistream and cur51.header.channels == 6)
+    var cur51_buf = List[Float32](length=1920 * 6, fill=Float32(0.0))
+    var got51 = cur51.read_frames(cur51_buf, 1920)
+    assert_equal(got51, 1920)
+    for c in range(6):
+        var ch_rms = Float32(0.0)
+        for i in range(got51):
+            var v = cur51_buf[i * 6 + c]
+            assert_true(isfinite(v))
+            ch_rms += v * v
+        assert_true(sqrt(ch_rms / Float32(got51)) > Float32(0.05))
+    cur51.close()
+
+    # AudioStreamPool 6-channel Opus streaming (verifies 1..8ch ring without 2ch clamping!)
+    var sinfo51 = probe_stream_source(ogg51_path)
+    assert_true(sinfo51.valid and sinfo51.format == STREAM_FMT_OPUS and sinfo51.channels == 6)
+    var spool51 = AudioStreamPool()
+    var sch51 = spool51.claim(sinfo51, looping=False, owner_slot=0, owner_gen=UInt32(1))
+    assert_true(sch51 >= 0)
+    assert_equal(spool51.producers[sch51].ring_channels, 6)
+    for c in range(6):
+        var ring_e = Float32(0.0)
+        for fi in range(64, 1024):
+            var s = stream_ring_channel_sample(spool51.ctrl_addr, sch51, fi, c)
+            ring_e += s * s
+        assert_true(sqrt(ring_e / Float32(960)) > Float32(0.05))
+    var stereo_dm = stream_ring_sample(spool51.ctrl_addr, sch51, 256, 0)
+    assert_true(isfinite(stereo_dm))
+    spool51.destroy()
+    _ = remove_file(ogg51_path)
+
+    # 2c. 8-channel (7.1 surround) Family 1 multistream round-trip
+    var head71 = parse_opus_head(build_opus_head(8, 48000, pre_skip=312, output_gain_q8=0, channel_mapping=1))
+    assert_true(head71.valid and head71.channels == 8 and head71.stream_count == 5 and head71.coupled_count == 3)
+    var enc71 = OpusMultistreamEncoder(head71, 960, 320000, OPUS_MODE_CELT)
+    var dec71 = OpusMultistreamDecoder(head71)
+    var pcm71 = List[Float32](capacity=960 * 8)
+    for i in range(960):
+        var t = Float32(i) / Float32(48000.0)
+        for c in range(8):
+            pcm71.append(Float32(0.35) * sin(Float32(6.2831853) * Float32(200 + c * 150) * t))
+    var p71_1 = enc71.encode_frame_f32(pcm71)
+    var p71_2 = enc71.encode_frame_f32(pcm71)
+    var out71 = List[Float32](length=960 * 8, fill=Float32(0.0))
+    _ = dec71.decode_into_slice(p71_1, len(p71_1), out71)
+    var r71 = dec71.decode_into_slice(p71_2, len(p71_2), out71)
+    assert_true(r71[0] and r71[2] == 8 and r71[3] == 960)
+    for c in range(8):
+        var rms71 = Float32(0.0)
+        for i in range(960):
+            rms71 += out71[i * 8 + c] * out71[i * 8 + c]
+        assert_true(sqrt(rms71 / Float32(960)) > Float32(0.03))
+
+    # 3. `#061`: `CyclesStemNode` NEVER overwrites live `engine_b` after `active_idx == 1`
+    var stem = CyclesStemNode(48000, BUS_MUSIC)
+    var bank1 = SampleBank()
+    var clip1_data = List[Int16](length=64, fill=Int16(1000))
+    bank1.clips.append(Clip(1, 48000, clip1_data^))
+    stem.merge_preloaded_bank(bank1)
+    assert_true(stem.load_pattern('d1 $ s "bd"'))
+    assert_equal(stem.active_idx, 0)
+    assert_true(stem.queue_quantized_transition('d1 $ s "sd"', Float32(0.125)))
+    var dst_l = List[Float32](length=256, fill=Float32(0.0))
+    var dst_r = List[Float32](length=256, fill=Float32(0.0))
+    for _ in range(520):
+        stem.mix_into_bus_planar(dst_l, dst_r, 0, 256)
+    assert_equal(stem.active_idx, 1)
+    var live_b_clips_before = len(stem.engine_b.bank.clips)
+    var active_tbl_before = stem.active_clip_table_addr
+    assert_true(active_tbl_before != 0)
+    # Merge another bank while `engine_b` is LIVE (`active_idx == 1`): MUST only touch staging `engine_a`!
+    var bank2 = SampleBank()
+    var clip2_data = List[Int16](length=128, fill=Int16(2000))
+    bank2.clips.append(Clip(1, 48000, clip2_data^))
+    var clip3_data = List[Int16](length=96, fill=Int16(3000))
+    bank2.clips.append(Clip(1, 48000, clip3_data^))
+    stem.merge_preloaded_bank(bank2)
+    stem._sync_bank_and_defs_a_to_b()
+    assert_equal(len(stem.engine_b.bank.clips), live_b_clips_before)
+    assert_true(len(stem.engine_a.bank.clips) > live_b_clips_before)
+    assert_equal(stem.active_clip_table_addr, active_tbl_before)
+    # Transition back 1 -> 0 swaps active_clip_table_addr pointer to the staged table
+    assert_true(stem.queue_quantized_transition('d1 $ s "bd"', Float32(0.125)))
+    for _ in range(520):
+        stem.mix_into_bus_planar(dst_l, dst_r, 0, 256)
+    assert_equal(stem.active_idx, 0)
+    assert_true(stem.active_clip_table_addr != active_tbl_before)
+
+    # 4. `#055`: Planar FOA / HOA / HRIR decoders directly into planar L/R buffers
+    var foa_bus = FoaBus(64)
+    foa_bus.clear()
+    for i in range(64):
+        var s = Float32(0.5) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0))
+        foa_bus.samples[i * 4 + 0] = s * Float32(0.70710678)
+        foa_bus.samples[i * 4 + 1] = s * Float32(0.5)
+    var foa_dec = FoaDecoder()
+    var pl_l = List[Float32](length=128, fill=Float32(0.0))
+    var pl_r = List[Float32](length=128, fill=Float32(0.0))
+    foa_dec.decode_stereo_planar(foa_bus, pl_l, pl_r, 64, dst_off=32)
+    var foa_e = Float32(0.0)
+    for i in range(64):
+        assert_true(isfinite(pl_l[32 + i]) and isfinite(pl_r[32 + i]))
+        foa_e += pl_l[32 + i] * pl_l[32 + i] + pl_r[32 + i] * pl_r[32 + i]
+    assert_true(foa_e > Float32(0.5))
+    foa_dec.decode_binaural_planar(foa_bus, pl_l, pl_r, 64, dst_off=0)
+    assert_true(isfinite(pl_l[10]) and isfinite(pl_r[10]))
+
+    var hoa_bus = HoaBus(64)
+    hoa_bus.clear()
+    var hoa_g = hoa_encode_dir(Vec3(0.8, 0.0, 0.6))
+    for i in range(64):
+        var s = Float32(0.4) * sin(Float32(6.2831853 * 520.0) * Float32(i) / Float32(48000.0))
+        for ch_i in range(HOA_CHANNELS):
+            hoa_bus.samples[i * HOA_CHANNELS + ch_i] = s * hoa_g[ch_i]
+    var hoa_dec = HoaDecoder(48000)
+    var hoa_l = List[Float32](length=64, fill=Float32(0.0))
+    var hoa_r = List[Float32](length=64, fill=Float32(0.0))
+    hoa_dec.decode_dualband_stereo_planar(hoa_bus, hoa_l, hoa_r, 64)
+    var hoa_e = Float32(0.0)
+    for i in range(64):
+        hoa_e += hoa_l[i] * hoa_l[i] + hoa_r[i] * hoa_r[i]
+    assert_true(hoa_e > Float32(0.1))
+
+    var hrir_dec = HrirBinauralDecoder(48000)
+    var hr_l = List[Float32](length=64, fill=Float32(0.0))
+    var hr_r = List[Float32](length=64, fill=Float32(0.0))
+    hrir_dec.decode_hoa_binaural_planar(hoa_bus, hr_l, hr_r, 64)
+    hrir_dec.decode_foa_binaural_planar(foa_bus, hr_l, hr_r, 64)
+    var hr_e = Float32(0.0)
+    for i in range(64):
+        assert_true(isfinite(hr_l[i]) and isfinite(hr_r[i]))
+        hr_e += hr_l[i] * hr_l[i] + hr_r[i] * hr_r[i]
+    assert_true(hr_e > Float32(0.01))
+
+    # 5. `#056`: BVH8-validated specular image-source `trace_emitter_early_reflections`
+    var room_bvh = _make_box_room_bvh(Float32(5.0), Float32(3.0), Float32(5.0), MAT_CONCRETE)
+    var mats = AcousticMaterialTable()
+    var l_pos = Vec3(0.0, 0.0, 0.0)
+    var e_pos = Vec3(2.0, 0.0, 0.0)
+    var spec_taps = trace_emitter_early_reflections(room_bvh, mats, l_pos, e_pos, 32, Float32(30.0), 12)
+    assert_true(len(spec_taps) >= 4)
+    # In [-5,5]x[-3,3]x[-5,5], floor/ceiling mirror image of (2,0,0) is (2,+-6,0) -> distance sqrt(4+36)=6.3246 m
+    # +X wall mirror image is (8,0,0) -> distance 8.0 m (delay = 8.0 / 343.0 = 0.02332 s)
+    var found_floor_or_ceil = False
+    var found_x_wall = False
+    var expected_fc_delay = sqrt(Float32(40.0)) / Float32(343.0)
+    var expected_xw_delay = Float32(8.0) / Float32(343.0)
+    for ti in range(len(spec_taps)):
+        var d_s = spec_taps[ti].delay_sec
+        if abs(d_s - expected_fc_delay) < Float32(0.0015):
+            found_floor_or_ceil = True
+        if abs(d_s - expected_xw_delay) < Float32(0.0015):
+            found_x_wall = True
+    assert_true(found_floor_or_ceil and found_x_wall)
+
+    # 6. `#062`: `VoipRuntimeResource` persistent `FarEndReferenceFifo` 1:1 drain + zero per-frame alloc
+    var vr = VoipRuntimeResource(local_talker_id=UInt32(7), sample_rate=VOIP_SAMPLE_RATE, frame_samples=VOIP_FRAME_SAMPLES)
+    vr.capture.open_loopback(VOIP_SAMPLE_RATE, 1, VOIP_FRAME_SAMPLES)
+    var far_3x = List[Int16](capacity=VOIP_FRAME_SAMPLES * 3)
+    for i in range(VOIP_FRAME_SAMPLES * 3):
+        far_3x.append(Int16(Int(Float32(9000.0) * sin(Float32(6.2831853 * 360.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE)))))
+    vr.set_far_end_reference(far_3x)
+    assert_equal(vr.far_ref_fifo.available(), VOIP_FRAME_SAMPLES * 3)
+    var far_scr_ptr = Int(vr.far_ref_scratch.unsafe_ptr())
+    var aec_scr_ptr = Int(vr.aec_out_scratch.unsafe_ptr())
+    var mic_frame = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    for i in range(VOIP_FRAME_SAMPLES):
+        mic_frame.append(Int16(Int(Float32(14000.0) * sin(Float32(6.2831853 * 520.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE)))))
+    for step_i in range(3):
+        vr.capture.push_loopback_pcm(mic_frame)
+        _ = vr.capture_and_encode()
+        assert_equal(vr.far_ref_fifo.available(), VOIP_FRAME_SAMPLES * (2 - step_i))
+        assert_equal(Int(vr.far_ref_scratch.unsafe_ptr()), far_scr_ptr)
+        assert_equal(Int(vr.aec_out_scratch.unsafe_ptr()), aec_scr_ptr)
+
+    print("  [PASS] v16-E Cutover: Exact RFC 6716 CWRS-16/Tables/Raw-Bits + RFC 7845 5.1/7.1 Multistream & StreamPool + CyclesStemNode Live Guard (#061) + Planar FOA/HOA/HRIR (#055) + Specular ER (#056) + Persistent VOIP FIFO (#062)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E/v16-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -2809,4 +3105,5 @@ def main() raises:
     test_v12_e_audio_voip_acoustics_celt_flpk()
     test_v13_e_unified_opus_flintheap_foreach()
     test_v15_e_rfc6716_opus_and_zero_alloc_audio()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-10 v7..v15-E CUTOVERS PASSED!")
+    test_v16_e_rfc6716_multistream_and_audio_cutover()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-11 v7..v16-E CUTOVERS PASSED!")

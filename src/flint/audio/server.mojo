@@ -1975,16 +1975,51 @@ struct AudioBus(Copyable, Movable):
 # 5. Zero-Allocation Cycle-Quantized CyclesStemNode
 # ==============================================================================
 
+comptime CYCLES_CLIP_TABLE_CAP: Int = 64
+
+
+struct _CyclesClipHandleTable(Copyable, Movable):
+    """Fixed-capacity main-thread-populated clip-handle descriptor table swapped by pointer on
+    `CyclesStemNode` transition so the active RT engine's bank is NEVER overwritten (`#061`)."""
+
+    var count: Int
+    var clip_addrs: Array[Int, CYCLES_CLIP_TABLE_CAP]
+    var clip_lens: Array[Int, CYCLES_CLIP_TABLE_CAP]
+    var generation: Int
+
+    def __init__(out self):
+        self.count = 0
+        self.clip_addrs = Array[Int, CYCLES_CLIP_TABLE_CAP](fill=0)
+        self.clip_lens = Array[Int, CYCLES_CLIP_TABLE_CAP](fill=0)
+        self.generation = 0
+
+    def populate_from_bank(mut self, bank: SampleBank):
+        var n = min(CYCLES_CLIP_TABLE_CAP, len(bank.clips))
+        self.count = n
+        for i in range(n):
+            var l = len(bank.clips[i].data)
+            self.clip_lens[i] = l
+            self.clip_addrs[i] = Int(bank.clips[i].data.unsafe_ptr()) if l > 0 else 0
+        for i in range(n, CYCLES_CLIP_TABLE_CAP):
+            self.clip_lens[i] = 0
+            self.clip_addrs[i] = 0
+        self.generation += 1
+
+
 struct CyclesStemNode(Movable):
     """Dual-engine cycle-quantized crossfading live-coded `CyclesEngine` music stem.
     Preserves `SampleBank` and custom `SynthDef`s cleanly across transitions without
-    whole-engine swaps or dead prebake tables."""
+    whole-engine swaps or mutating the active RT engine after `active_idx` flips (`#061`)."""
     var active: Bool
     var bus_id: Int
     var gain: Float32
     var engine_a: CyclesEngine
     var engine_b: CyclesEngine
-    var active_idx: Int  # 0 = engine_a active / engine_b staging, 1 = engine_b active / engine_a staging (#055)
+    var active_idx: Int  # 0 = engine_a active / engine_b staging, 1 = engine_b active / engine_a staging (#055/#061)
+    var clip_table_a: _CyclesClipHandleTable
+    var clip_table_b: _CyclesClipHandleTable
+    var active_clip_table_addr: Int
+    var staging_clip_table_addr: Int
     var has_pending_transition: Bool
     var crossfading: Bool
     var transition_start_cycle: Int
@@ -2003,6 +2038,10 @@ struct CyclesStemNode(Movable):
         self.engine_a.rt_noalloc = True
         self.engine_b.rt_noalloc = True
         self.active_idx = 0
+        self.clip_table_a = _CyclesClipHandleTable()
+        self.clip_table_b = _CyclesClipHandleTable()
+        self.active_clip_table_addr = 0
+        self.staging_clip_table_addr = 0
         self.has_pending_transition = False
         self.crossfading = False
         self.transition_start_cycle = 0
@@ -2029,6 +2068,23 @@ struct CyclesStemNode(Movable):
             unsafe_from_address=Int(Pointer(to=self.engine_b)) if self.active_idx == 0 else Int(Pointer(to=self.engine_a))
         )
 
+    @always_inline
+    def _active_clip_table_ptr(mut self) -> Pointer[_CyclesClipHandleTable, MutAnyOrigin]:
+        return Pointer[_CyclesClipHandleTable, MutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.clip_table_a)) if self.active_idx == 0 else Int(Pointer(to=self.clip_table_b))
+        )
+
+    @always_inline
+    def _staging_clip_table_ptr(mut self) -> Pointer[_CyclesClipHandleTable, MutAnyOrigin]:
+        return Pointer[_CyclesClipHandleTable, MutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.clip_table_b)) if self.active_idx == 0 else Int(Pointer(to=self.clip_table_a))
+        )
+
+    @always_inline
+    def _refresh_clip_table_ptrs(mut self):
+        self.active_clip_table_addr = Int(self._active_clip_table_ptr())
+        self.staging_clip_table_addr = Int(self._staging_clip_table_ptr())
+
     def set_track_mute_mask(mut self, mask: UInt64):
         """Updates per-track audibility bitmask instantaneously on both `engine_a` and `engine_b` (`#063`)."""
         self.track_mute_mask = mask
@@ -2036,30 +2092,49 @@ struct CyclesStemNode(Movable):
         self.engine_b.set_track_mute_mask(mask)
 
     def _sync_bank_and_defs_a_to_b(mut self):
-        """Mirrors `engine_a`'s loaded `SampleBank` and `SynthDef`s into `engine_b` so transitions
-        never lose preloaded samples or custom synth graphs."""
-        for i in range(len(self.engine_a.synthdefs)):
-            _ = self.engine_b.register_synthdef(self.engine_a.synthdefs[i].copy())
-        if len(self.engine_b.bank.clips) != len(self.engine_a.bank.clips):
-            self.engine_b.bank.root = self.engine_a.bank.root
-            self.engine_b.bank.folders.clear()
-            for i in range(len(self.engine_a.bank.folders)):
-                self.engine_b.bank.folders.append(self.engine_a.bank.folders[i].copy())
-            self.engine_b.bank.clips.clear()
-            for i in range(len(self.engine_a.bank.clips)):
-                self.engine_b.bank.clips.append(self.engine_a.bank.clips[i].copy())
+        """Direction-safe bank/synthdef sync: ONLY populates the INACTIVE staging engine &
+        fixed-capacity clip-handle table, NEVER overwriting live `engine_b` when `active_idx == 1` (`#061`)."""
+        ref src_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref dst_eng = self._staging_engine_ptr()[unsafe_offset=0]
+        for i in range(len(src_eng.synthdefs)):
+            _ = dst_eng.register_synthdef(src_eng.synthdefs[i].copy())
+        if len(dst_eng.bank.clips) < len(src_eng.bank.clips):
+            dst_eng.bank.root = src_eng.bank.root
+            dst_eng.bank.folders.clear()
+            for i in range(len(src_eng.bank.folders)):
+                dst_eng.bank.folders.append(src_eng.bank.folders[i].copy())
+            dst_eng.bank.clips.clear()
+            for i in range(len(src_eng.bank.clips)):
+                dst_eng.bank.clips.append(src_eng.bank.clips[i].copy())
+        self._active_clip_table_ptr()[unsafe_offset=0].populate_from_bank(src_eng.bank)
+        self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(dst_eng.bank)
+        self._refresh_clip_table_ptrs()
 
     def load_pattern(mut self, code: String) -> Bool:
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return False
+        if self.active:
+            # Never overwrite the currently live engine; stage onto the inactive engine & swap cleanly (`#061`).
+            ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
+            for ti in range(len(prog.tracks)):
+                var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(2))
+                stg_eng.bank.preload_events(evs)
+            if not stg_eng.load_program(prog^):
+                return False
+            self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
+            self.active_idx = 1 - self.active_idx
+            self._refresh_clip_table_ptrs()
+            self.has_pending_transition = False
+            self.crossfading = False
+            return True
         for ti in range(len(prog.tracks)):
             var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(2))
             self.engine_a.bank.preload_events(evs)
         if not self.engine_a.load_program(prog^):
             return False
-        self._sync_bank_and_defs_a_to_b()
         self.active_idx = 0
+        self._sync_bank_and_defs_a_to_b()
         self.active = True
         self.has_pending_transition = False
         self.crossfading = False
@@ -2133,10 +2208,12 @@ struct CyclesStemNode(Movable):
                 stg_eng.set_cps(Float64(cps))
 
     def merge_preloaded_bank(mut self, preloaded: SampleBank):
-        """Merges off-thread preloaded query-horizon `Clip`s into `engine_b.bank` & `engine_a.bank` with zero disk I/O."""
+        """Merges off-thread preloaded query-horizon `Clip`s strictly into the INACTIVE staging
+        engine's `SampleBank` and fixed-capacity clip-handle table (NEVER overwriting the live RT
+        engine when `active_idx == 1` or `active_idx == 0`, `#061`)."""
         if len(preloaded.clips) == 0:
             return
-        if len(self.engine_a.bank.clips) == 0 and len(self.engine_b.bank.clips) == 0:
+        if not self.active and len(self.engine_a.bank.clips) == 0 and len(self.engine_b.bank.clips) == 0:
             self.engine_a.bank.root = preloaded.root
             self.engine_a.bank.folders.clear()
             for i in range(len(preloaded.folders)):
@@ -2146,12 +2223,18 @@ struct CyclesStemNode(Movable):
                 self.engine_a.bank.clips.append(preloaded.clips[i].copy())
             self._sync_bank_and_defs_a_to_b()
             return
-        # Append any newly preloaded folders & clips into both banks
+        # Always append ONLY into the inactive staging engine so the live RT engine is never mutated.
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
+        if len(stg_eng.bank.clips) == 0:
+            stg_eng.bank.root = preloaded.root
+        if len(preloaded.folders) == 0:
+            for ci in range(len(preloaded.clips)):
+                stg_eng.bank.clips.append(preloaded.clips[ci].copy())
         for fi in range(len(preloaded.folders)):
             ref src_f = preloaded.folders[fi]
             var dst_fi = -1
-            for existing in range(len(self.engine_a.bank.folders)):
-                if self.engine_a.bank.folders[existing].name == src_f.name:
+            for existing in range(len(stg_eng.bank.folders)):
+                if stg_eng.bank.folders[existing].name == src_f.name:
                     dst_fi = existing
                     break
             if dst_fi < 0:
@@ -2159,11 +2242,12 @@ struct CyclesStemNode(Movable):
                 for ci in range(len(remapped.clip_ids)):
                     var old_cid = remapped.clip_ids[ci]
                     if old_cid >= 0 and old_cid < len(preloaded.clips):
-                        var new_cid = len(self.engine_a.bank.clips)
-                        self.engine_a.bank.clips.append(preloaded.clips[old_cid].copy())
+                        var new_cid = len(stg_eng.bank.clips)
+                        stg_eng.bank.clips.append(preloaded.clips[old_cid].copy())
                         remapped.clip_ids[ci] = new_cid
-                self.engine_a.bank.folders.append(remapped^)
-        self._sync_bank_and_defs_a_to_b()
+                stg_eng.bank.folders.append(remapped^)
+        self._staging_clip_table_ptr()[unsafe_offset=0].populate_from_bank(stg_eng.bank)
+        self._refresh_clip_table_ptrs()
 
     def mix_into_bus_planar(
         mut self,
@@ -2226,8 +2310,9 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done += 1
 
         if self.crossfade_frames_done >= total:
-            # Lock-free / zero-allocation double-buffer pointer flip (no RT synthdef copy or realloc!)
+            # Lock-free / zero-allocation double-buffer pointer flip (engine + clip-handle table, `#061`)
             self.active_idx = 1 - self.active_idx
+            self._refresh_clip_table_ptrs()
             self.crossfading = False
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
@@ -2267,7 +2352,34 @@ struct CyclesStemNode(Movable):
 
         if self.crossfade_frames_done >= total:
             self.active_idx = 1 - self.active_idx
+            self._refresh_clip_table_ptrs()
             self.crossfading = False
+
+
+def _mix_pcm_stream_ring_planar(
+    ring: PcmStreamRing,
+    mut dst_l: List[Float32],
+    mut dst_r: List[Float32],
+    dst_off: Int,
+    frames: Int,
+    gain: Float32,
+):
+    """Zero-alloc planar mix directly from a lock-free `PcmStreamRing` into `CompiledMixGraph`
+    planar `(dst_l[dst_off..], dst_r[dst_off..])`, eliminating `scratch_interleaved_lr` (`#055`)."""
+    if ring.base == 0 or frames <= 0:
+        return
+    var r = Int(ring._ctr(64)[unsafe_offset=0].load())
+    var w = Int(ring._ctr(0)[unsafe_offset=0].load())
+    var n = min(frames, max(0, w - r))
+    var mask = ring.capacity - 1
+    var d = ring._data()
+    for i in range(n):
+        var slot = ((r + i) & mask) * 2
+        dst_l[dst_off + i] += d.unsafe_offset(slot).unsafe_load() * gain
+        dst_r[dst_off + i] += d.unsafe_offset(slot + 1).unsafe_load() * gain
+    ring._ctr(64)[unsafe_offset=0].store(Int64(r + n))
+    if n < frames:
+        _ = ring._ctr(128)[unsafe_offset=0].fetch_add(Int64(frames - n))
 
 
 # ==============================================================================
@@ -2679,7 +2791,6 @@ struct AudioRtEngine(Movable):
     var voice_tap_generations: Array[UInt32, MAX_VOICE_TAP_SLOTS]
     var voice_tap_voice_ids: Array[Int, MAX_VOICE_TAP_SLOTS]
     var voice_tap_rr: Int
-    var scratch_interleaved_lr: List[Float32]
     var reverb_zones: List[StereoReverbFDN]
     var aux_gains: Array[Float32, AUX_REVERB_ZONES]
     var reverb_target_fb: Array[Float32, AUX_REVERB_ZONES]
@@ -2906,7 +3017,6 @@ struct AudioRtEngine(Movable):
         self.voice_tap_generations = Array[UInt32, MAX_VOICE_TAP_SLOTS](fill=UInt32(0))
         self.voice_tap_voice_ids = Array[Int, MAX_VOICE_TAP_SLOTS](fill=-1)
         self.voice_tap_rr = 0
-        self.scratch_interleaved_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=Float32(0.0))
         self.reverb_zones = List[StereoReverbFDN](capacity=AUX_REVERB_ZONES)
         self.reverb_zones.append(StereoReverbFDN(0.58, 0.48))
         self.reverb_zones.append(StereoReverbFDN(0.84, 0.28))
@@ -5297,12 +5407,14 @@ struct AudioRtEngine(Movable):
         for pi in range(len(self.pcm_streams)):
             var pb = max(0, min(n_buses - 1, self.pcm_stream_bus[pi]))
             var pb_off = self.compiled_graphs[cg_idx].bus_offset(pb)
-            for i in range(n_frames * 2):
-                self.scratch_interleaved_lr[i] = Float32(0.0)
-            self.pcm_streams[pi].mix_into(self.scratch_interleaved_lr, n_frames, self.pcm_stream_gain[pi])
-            for f in range(n_frames):
-                self.compiled_graphs[cg_idx].bus_planar_l[pb_off + f] += self.scratch_interleaved_lr[f * 2]
-                self.compiled_graphs[cg_idx].bus_planar_r[pb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
+            _mix_pcm_stream_ring_planar(
+                self.pcm_streams[pi],
+                self.compiled_graphs[cg_idx].bus_planar_l,
+                self.compiled_graphs[cg_idx].bus_planar_r,
+                pb_off,
+                n_frames,
+                self.pcm_stream_gain[pi],
+            )
 
         # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX with per-voice Woodworth ITD + BVH8 occlusion LPF + FOA wet send
         var active_foley_imp = self.foley_bank.active_impact_count()
@@ -5548,19 +5660,24 @@ struct AudioRtEngine(Movable):
                 if hoa_has_signal or foa_dry_has_signal or self.foa_convolver_enabled:
                     var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
                     var amb_off = self.compiled_graphs[cg_idx].bus_offset(amb_bus)
-                    for i in range(n_frames * 2):
-                        self.scratch_interleaved_lr[i] = Float32(0.0)
                     if self.foa_binaural and self.use_hrir_binaural:
-                        self.hrir_decoder.decode_hoa_binaural_frames(
-                            self.hoa_bus, self.scratch_interleaved_lr, n_frames, additive=True
+                        self.hrir_decoder.decode_hoa_binaural_planar(
+                            self.hoa_bus,
+                            self.compiled_graphs[cg_idx].bus_planar_l,
+                            self.compiled_graphs[cg_idx].bus_planar_r,
+                            n_frames,
+                            additive=True,
+                            dst_off=amb_off,
                         )
                     else:
-                        self.hoa_decoder.decode_dualband_stereo_frames(
-                            self.hoa_bus, self.scratch_interleaved_lr, n_frames, additive=True
+                        self.hoa_decoder.decode_dualband_stereo_planar(
+                            self.hoa_bus,
+                            self.compiled_graphs[cg_idx].bus_planar_l,
+                            self.compiled_graphs[cg_idx].bus_planar_r,
+                            n_frames,
+                            additive=True,
+                            dst_off=amb_off,
                         )
-                    for f in range(n_frames):
-                        self.compiled_graphs[cg_idx].bus_planar_l[amb_off + f] += self.scratch_interleaved_lr[f * 2]
-                        self.compiled_graphs[cg_idx].bus_planar_r[amb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
             else:
                 # 1st-order FOA path: single head-orientation rotation
                 var rot = FoaRotator.from_basis(
@@ -5596,23 +5713,33 @@ struct AudioRtEngine(Movable):
                 if foa_dry_has_signal or self.foa_convolver_enabled:
                     var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
                     var amb_off = self.compiled_graphs[cg_idx].bus_offset(amb_bus)
-                    for i in range(n_frames * 2):
-                        self.scratch_interleaved_lr[i] = Float32(0.0)
                     if self.foa_binaural and self.use_hrir_binaural:
-                        self.hrir_decoder.decode_foa_binaural_frames(
-                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
+                        self.hrir_decoder.decode_foa_binaural_planar(
+                            self.foa_bus,
+                            self.compiled_graphs[cg_idx].bus_planar_l,
+                            self.compiled_graphs[cg_idx].bus_planar_r,
+                            n_frames,
+                            additive=True,
+                            dst_off=amb_off,
                         )
                     elif self.foa_binaural:
-                        self.foa_decoder.decode_binaural_frames(
-                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
+                        self.foa_decoder.decode_binaural_planar(
+                            self.foa_bus,
+                            self.compiled_graphs[cg_idx].bus_planar_l,
+                            self.compiled_graphs[cg_idx].bus_planar_r,
+                            n_frames,
+                            additive=True,
+                            dst_off=amb_off,
                         )
                     else:
-                        self.foa_decoder.decode_stereo_frames(
-                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
+                        self.foa_decoder.decode_stereo_planar(
+                            self.foa_bus,
+                            self.compiled_graphs[cg_idx].bus_planar_l,
+                            self.compiled_graphs[cg_idx].bus_planar_r,
+                            n_frames,
+                            additive=True,
+                            dst_off=amb_off,
                         )
-                    for f in range(n_frames):
-                        self.compiled_graphs[cg_idx].bus_planar_l[amb_off + f] += self.scratch_interleaved_lr[f * 2]
-                        self.compiled_graphs[cg_idx].bus_planar_r[amb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
 
         # Advance equal-power MixSnapshot bus transition (cos/sin curve)
         if self.snap_active:
@@ -6462,8 +6589,11 @@ struct AudioRtEngine(Movable):
                 if not self.coreaudio_sink.connected():
                     self._drop_backend()
                     continue
+                if self.coreaudio_sink.writable_frames() < qf:
+                    _rt_sleep_ns(quantum_ns // 2)
+                    continue
                 self.render_quantum(float_lr, qf)
-                var pushed = self.coreaudio_sink.write_float_frames(float_lr, qf)
+                var pushed = self.coreaudio_sink.push_quantum_gated(float_lr, qf)
                 if pushed < 0:
                     self._drop_backend()
                 elif pushed == 0:

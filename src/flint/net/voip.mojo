@@ -1416,6 +1416,86 @@ struct NlmsEchoCanceller(Copyable, Movable):
         return out^
 
 
+struct FarEndReferenceFifo(Copyable, Movable):
+    """Fixed-capacity zero-allocation persistent far-end speaker reference FIFO for 1:1
+    frame-aligned NLMS/PBFDAF acoustic echo cancellation (`#062`)."""
+
+    var buf: List[Int16]
+    var mask: Int
+    var read_pos: Int
+    var write_pos: Int
+    var total_pushed: Int
+    var total_popped: Int
+    var dropped_samples: Int
+
+    def __init__(out self, min_capacity: Int = 8192):
+        var cap = 256
+        while cap < min_capacity:
+            cap <<= 1
+        self.buf = List[Int16](length=cap, fill=Int16(0))
+        self.mask = cap - 1
+        self.read_pos = 0
+        self.write_pos = 0
+        self.total_pushed = 0
+        self.total_popped = 0
+        self.dropped_samples = 0
+
+    def __init__(out self, *, copy: Self):
+        self.buf = copy.buf.copy()
+        self.mask = copy.mask
+        self.read_pos = copy.read_pos
+        self.write_pos = copy.write_pos
+        self.total_pushed = copy.total_pushed
+        self.total_popped = copy.total_popped
+        self.dropped_samples = copy.dropped_samples
+
+    @always_inline
+    def capacity(self) -> Int:
+        return self.mask + 1
+
+    @always_inline
+    def available(self) -> Int:
+        return max(0, self.write_pos - self.read_pos)
+
+    def clear(mut self):
+        self.read_pos = 0
+        self.write_pos = 0
+
+    def push(mut self, samples: List[Int16], count: Int = -1) -> Int:
+        """Appends `samples[0..n)` into the ring FIFO with zero heap allocation.
+        If the FIFO overflows, advances `read_pos` to keep the freshest far-end samples."""
+        var n = len(samples) if count < 0 else min(len(samples), max(0, count))
+        if n <= 0:
+            return 0
+        var cap = self.capacity()
+        var cur = self.write_pos - self.read_pos
+        if cur + n > cap:
+            var overflow = (cur + n) - cap
+            self.read_pos += overflow
+            self.dropped_samples += overflow
+        for i in range(n):
+            self.buf[(self.write_pos + i) & self.mask] = samples[i]
+        self.write_pos += n
+        self.total_pushed += n
+        return n
+
+    def pop_into(mut self, mut dst: List[Int16], count: Int) -> Int:
+        """Drains up to `count` far-end samples 1:1 into preallocated `dst[0..count)`
+        (zero-padding any trailing shortage without heap reallocation)."""
+        var n = max(0, count)
+        if len(dst) < n:
+            dst.resize(n, Int16(0))
+        var avail = self.available()
+        var take = min(n, avail)
+        for i in range(take):
+            dst[i] = self.buf[(self.read_pos + i) & self.mask]
+        for i in range(take, n):
+            dst[i] = Int16(0)
+        self.read_pos += take
+        self.total_popped += take
+        return take
+
+
 struct HangoverVad(Copyable, ImplicitlyCopyable, Movable):
     """Adaptive noise-floor Voice Activity Detector with configurable syllable hangover."""
 

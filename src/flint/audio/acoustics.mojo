@@ -1043,8 +1043,9 @@ def trace_emitter_early_reflections(
     max_ray_dist: Float32 = 40.0,
     max_taps: Int = 8,
 ) -> List[AcousticEarlyReflection]:
-    """Traces per-emitter 1st-order specular/scattered early-reflection taps from `emitter_pos`
-    to `listener_pos` over `Bvh8MeshCollider`, returning delay-sorted directional 3-band taps."""
+    """Traces per-emitter 1st-order BVH8-validated specular image-source early-reflection taps
+    (`S' = S - 2(n.(S-P))n`) from `emitter_pos` to `listener_pos` over `Bvh8MeshCollider` (`#056`),
+    returning delay-sorted directional 3-band taps."""
     var taps = List[AcousticEarlyReflection]()
     if (
         len(bvh.nodes) == 0
@@ -1058,38 +1059,97 @@ def trace_emitter_early_reflections(
     var safe_max = max(Float32(0.5), min(Float32(120.0), max_ray_dist)) if isfinite(max_ray_dist) else Float32(40.0)
     var eps = Float32(0.025)
 
-    for ri in range(rays):
+    # Deduplicated candidate reflecting planes (unit normal n, plane offset d = n.P)
+    var plane_normals = List[Vec3](capacity=rays * 2)
+    var plane_offsets = List[Float32](capacity=rays * 2)
+    var plane_pts = List[Vec3](capacity=rays * 2)
+    var plane_mats = List[UInt16](capacity=rays * 2)
+
+    # Discover candidate wall/floor/ceiling planes around emitter & listener via Fibonacci rays
+    for pass_i in range(2):
+        var probe_orig = emitter_pos if pass_i == 0 else listener_pos
+        for ri in range(rays):
+            var rdir = _fibonacci_sphere_dir(ri, rays)
+            var orig = probe_orig + rdir * eps
+            var hit = bvh.raycast(orig, rdir, safe_max)
+            if not hit.hit or not isfinite(hit.t):
+                continue
+            var d_hit = max(Float32(0.05), min(safe_max, hit.t))
+            var hit_pt = orig + rdir * d_hit
+            var nrm = hit.normal.normalized()
+            if nrm.length_squared() < Float32(0.5):
+                continue
+            if nrm.dot(rdir) > Float32(0.0):
+                nrm = nrm * Float32(-1.0)
+            var plane_d = nrm.dot(hit_pt)
+            # Deduplicate coplanar surfaces so the same wall/floor isn't mirrored multiple times
+            var dup = False
+            for pi in range(len(plane_normals)):
+                if plane_normals[pi].dot(nrm) > Float32(0.985) and abs(plane_offsets[pi] - plane_d) < Float32(0.15):
+                    dup = True
+                    break
+            if not dup:
+                plane_normals.append(nrm)
+                plane_offsets.append(plane_d)
+                plane_pts.append(hit_pt)
+                plane_mats.append(hit.material_id)
+
+    # Exact 1st-order image-source projection S' = S - 2(n.(S - P))n + BVH8 visibility validation
+    for pi in range(len(plane_normals)):
         if len(taps) >= cap:
             break
-        var rdir = _fibonacci_sphere_dir(ri, rays)
-        var orig = emitter_pos + rdir * eps
-        var hit = bvh.raycast(orig, rdir, safe_max)
-        if not hit.hit or not isfinite(hit.t):
+        var nrm = plane_normals[pi]
+        var p_ref = plane_pts[pi]
+        var d_s = (emitter_pos - p_ref).dot(nrm)
+        var d_l = (listener_pos - p_ref).dot(nrm)
+        if d_s <= Float32(0.05) or d_l <= Float32(0.05):
             continue
-        var d1 = max(Float32(0.1), min(safe_max, hit.t))
-        var hit_pt = orig + rdir * d1
-        var nrm = hit.normal
-        if nrm.dot(rdir) > Float32(0.0):
-            nrm = nrm * Float32(-1.0)
-        var to_l = listener_pos - hit_pt
-        var d2 = to_l.length()
-        if d2 <= Float32(0.08):
+        # Mirror image source across plane (P, n): S' = S - 2(n.(S - P))n
+        var img_s = emitter_pos - nrm * (Float32(2.0) * d_s)
+        var s_prime_to_l = listener_pos - img_s
+        var total_d = s_prime_to_l.length()
+        if total_d <= Float32(0.2) or total_d > safe_max * Float32(2.0):
             continue
-        var total_d = d1 + d2
         var delay_s = total_d / SPEED_OF_SOUND_MPS
         if delay_s < Float32(0.0015) or delay_s > Float32(0.16):
             continue
-        if not _bvh_segment_clear(bvh, True, hit_pt + nrm * eps, listener_pos, eps):
+
+        # Exact specular reflection point R = S' + t * (L - S') where t = d_s / (d_s + d_l)
+        var t_spec = d_s / (d_s + d_l)
+        var refl_pt = img_s + s_prime_to_l * t_spec
+        var to_r = refl_pt - listener_pos
+        var d_lr = to_r.length()
+        if d_lr <= Float32(0.08):
             continue
-        var mat = materials.get(hit.material_id)
+        var ray_lr = to_r * (Float32(1.0) / d_lr)
+
+        # Validate listener -> specular point R actually strikes the finite reflecting polygon without occlusion
+        var spec_hit = bvh.raycast(listener_pos + ray_lr * eps, ray_lr, d_lr + Float32(0.12))
+        if not spec_hit.hit or not isfinite(spec_hit.t):
+            continue
+        var actual_d_lr = spec_hit.t + eps
+        if abs(actual_d_lr - d_lr) > Float32(0.18):
+            continue
+        var hit_n = spec_hit.normal.normalized()
+        if hit_n.dot(ray_lr) > Float32(0.0):
+            hit_n = hit_n * Float32(-1.0)
+        if hit_n.dot(nrm) < Float32(0.85):
+            continue
+        var validated_pt = listener_pos + ray_lr * actual_d_lr
+
+        # Validate specular point R -> emitter S is unobstructed
+        if not _bvh_segment_clear(bvh, True, validated_pt + nrm * eps, emitter_pos, eps):
+            continue
+
+        var mat = materials.get(spec_hit.material_id if spec_hit.material_id != 0 else plane_mats[pi])
         var a_lo = max(Float32(0.01), min(Float32(0.99), mat.absorption_low))
         var a_mid = max(Float32(0.01), min(Float32(0.99), mat.absorption_mid))
         var a_hi = max(Float32(0.01), min(Float32(0.99), mat.absorption_high))
         var scat = max(Float32(0.0), min(Float32(1.0), mat.scattering))
         var dist_att = Float32(1.0) / max(Float32(1.0), total_d * Float32(0.65))
         var air_hi = exp(-total_d * Float32(0.008))
-        # Direction arriving at listener from the reflection point
-        var arrival_dir = (hit_pt - listener_pos) * (Float32(1.0) / d2)
+        # Specular arrival direction at listener points toward the mirror image source S'
+        var arrival_dir = ray_lr
         taps.append(
             AcousticEarlyReflection(
                 delay_s,

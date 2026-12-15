@@ -87,6 +87,88 @@ struct EqsResult(Copyable, Movable):
         return n
 
 
+def _eval_eqs_item_test(
+    query: EnvQuery,
+    ti: Int,
+    item_idx: Int,
+    pos: Vec3,
+    nav: NavMesh,
+    world: PhysicsWorld,
+) -> Tuple[Float32, Bool]:
+    """Single canonical Pure-Mojo per-item EQS evaluator shared by both `EnvQuery.score`
+    and `EnvQueryManager.step_budgeted` (`#086`). Returns `(raw_value, item_stays_valid)`."""
+    ref t = query.tests[ti]
+    if t.kind == EQS_TEST_DISTANCE:
+        return ((pos - t.ref_point).length(), True)
+    if t.kind == EQS_TEST_DOT:
+        var d = pos - t.ref_point
+        d.y = Float32(0.0)
+        var l = d.length()
+        return (d.dot(t.direction) / l if l > Float32(1.0e-5) else Float32(0.0), True)
+    if t.kind == EQS_TEST_PATH_LENGTH:
+        var path = nav.find_path(t.ref_point, pos)
+        if not path.found:
+            return (Float32(1.0e6), False)
+        return (path.total_length, True)
+    if t.kind == EQS_TEST_LOS:
+        var tgt = pos + Vec3(Float32(0.0), query.target_height, Float32(0.0))
+        var dvec = tgt - t.ref_point
+        var dist = dvec.length()
+        var visible = True
+        if dist > Float32(1.0e-4):
+            var hit = world.raycast(t.ref_point, dvec * (Float32(1.0) / dist), dist, query.los_filter)
+            visible = (not hit.hit) or hit.distance >= dist - Float32(0.05)
+        var good = visible == t.want_visible
+        if t.filter_only:
+            return (Float32(1.0) if good else Float32(0.0), good)
+        return (Float32(1.0) if good else Float32(0.0), True)
+    var slot = t.custom_slot
+    if slot >= 0 and slot < len(query.custom_scores) and item_idx < len(query.custom_scores[slot]):
+        return (query.custom_scores[slot][item_idx], True)
+    return (Float32(0.0), True)
+
+
+def _normalize_eqs_test_scores(
+    mut items: List[EqsItem],
+    raw_vals: List[Float32],
+    t: EqsTest,
+):
+    """Single canonical Pure-Mojo min-max normalizer & weighted score accumulator shared by
+    both `EnvQuery.score` and `EnvQueryManager.step_budgeted` (`#086`)."""
+    if t.kind == EQS_TEST_LOS and t.filter_only:
+        return
+    if t.filter_only:
+        return
+    var n = len(items)
+    var lo = Float32(1.0e30)
+    var hi = Float32(-1.0e30)
+    for i in range(n):
+        if items[i].valid:
+            if raw_vals[i] < lo:
+                lo = raw_vals[i]
+            if raw_vals[i] > hi:
+                hi = raw_vals[i]
+    var span = hi - lo
+    for i in range(n):
+        if not items[i].valid:
+            continue
+        var norm = (raw_vals[i] - lo) / span if span > Float32(1.0e-6) else Float32(1.0)
+        if not t.prefer_high:
+            norm = (Float32(1.0) - norm) if span > Float32(1.0e-6) else Float32(1.0)
+        items[i].score += t.weight * norm
+
+
+def _select_best_eqs_item(items: List[EqsItem]) -> Int:
+    """Returns index of highest-scoring valid item (first wins ties) or -1."""
+    var best = -1
+    var best_s = Float32(-1.0e30)
+    for i in range(len(items)):
+        if items[i].valid and items[i].score > best_s:
+            best_s = items[i].score
+            best = i
+    return best
+
+
 struct EnvQuery(Copyable, Movable):
     var gen_kind: Int
     var center: Vec3
@@ -211,72 +293,21 @@ struct EnvQuery(Copyable, Movable):
         return items^
 
     def score(self, mut items: List[EqsItem], nav: NavMesh, world: PhysicsWorld) -> Int:
-        """Runs all tests over `items`; returns the best valid index (first wins ties) or -1."""
+        """Runs all tests over `items` via the shared Pure-Mojo EQS evaluator & normalizer (`#086`);
+        returns the best valid index (first wins ties) or -1."""
         var n = len(items)
         var raw = List[Float32](length=n, fill=Float32(0.0))
         for ti in range(len(self.tests)):
-            var t = self.tests[ti]
+            ref t = self.tests[ti]
             for i in range(n):
                 if not items[i].valid:
                     continue
-                var p = items[i].pos
-                if t.kind == EQS_TEST_DISTANCE:
-                    raw[i] = (p - t.ref_point).length()
-                elif t.kind == EQS_TEST_DOT:
-                    var d = p - t.ref_point
-                    d.y = 0.0
-                    var l = d.length()
-                    raw[i] = d.dot(t.direction) / l if l > Float32(1.0e-5) else Float32(0.0)
-                elif t.kind == EQS_TEST_PATH_LENGTH:
-                    var path = nav.find_path(t.ref_point, p)
-                    if not path.found:
-                        items[i].valid = False
-                        continue
-                    raw[i] = path.total_length
-                elif t.kind == EQS_TEST_LOS:
-                    var tgt = p + Vec3(0.0, self.target_height, 0.0)
-                    var dvec = tgt - t.ref_point
-                    var dist = dvec.length()
-                    var visible = True
-                    if dist > Float32(1.0e-4):
-                        var hit = world.raycast(t.ref_point, dvec * (Float32(1.0) / dist), dist, self.los_filter)
-                        visible = (not hit.hit) or hit.distance >= dist - Float32(0.05)
-                    var good = visible == t.want_visible
-                    if t.filter_only:
-                        if not good:
-                            items[i].valid = False
-                        continue
-                    raw[i] = Float32(1.0) if good else Float32(0.0)
-                else:
-                    var slot = t.custom_slot
-                    if slot >= 0 and slot < len(self.custom_scores) and i < len(self.custom_scores[slot]):
-                        raw[i] = self.custom_scores[slot][i]
-                    else:
-                        raw[i] = 0.0
-            if t.kind == EQS_TEST_LOS and t.filter_only:
-                continue
-            # Min-max normalise over valid items and accumulate weighted score
-            var lo = Float32(1.0e30)
-            var hi = Float32(-1.0e30)
-            for i in range(n):
-                if items[i].valid:
-                    lo = min(lo, raw[i])
-                    hi = max(hi, raw[i])
-            var span = hi - lo
-            for i in range(n):
-                if not items[i].valid:
-                    continue
-                var norm = (raw[i] - lo) / span if span > Float32(1.0e-6) else Float32(1.0)
-                if not t.prefer_high:
-                    norm = Float32(1.0) - norm if span > Float32(1.0e-6) else Float32(1.0)
-                items[i].score += t.weight * norm
-        var best = -1
-        var best_s = Float32(-1.0e30)
-        for i in range(n):
-            if items[i].valid and items[i].score > best_s:
-                best_s = items[i].score
-                best = i
-        return best
+                var ev = _eval_eqs_item_test(self, ti, i, items[i].pos, nav, world)
+                raw[i] = ev[0]
+                if not ev[1]:
+                    items[i].valid = False
+            _normalize_eqs_test_scores(items, raw, t)
+        return _select_best_eqs_item(items)
 
     def run(self, nav: NavMesh, world: PhysicsWorld) -> EqsResult:
         var res = EqsResult()
@@ -662,35 +693,19 @@ struct EnvQueryManager(Copyable, Movable):
     @staticmethod
     def _finalize_test_for_job(mut job: _PendingEqsJob, ti: Int):
         ref t = job.query.tests[ti]
-        var n_items = len(job.items)
-        if not t.filter_only:
-            var lo = Float32(1.0e30)
-            var hi = Float32(-1.0e30)
-            for k in range(n_items):
-                if job.items[k].valid:
-                    if job.raw_vals[k] < lo: lo = job.raw_vals[k]
-                    if job.raw_vals[k] > hi: hi = job.raw_vals[k]
-            var span = hi - lo
-            for k in range(n_items):
-                if not job.items[k].valid:
-                    continue
-                var norm = (job.raw_vals[k] - lo) / span if span > Float32(1.0e-6) else Float32(0.5)
-                if not t.prefer_high:
-                    norm = Float32(1.0) - norm
-                job.items[k].score += norm * t.weight
+        _normalize_eqs_test_scores(job.items, job.raw_vals, t)
         job.cur_test += 1
         job.cur_item = 0
 
     def step_budgeted(mut self, nav: NavMesh, world: PhysicsWorld, reset_budget: Bool = True) -> Int:
         """Advances pending EQS queries up to the global `self.max_ops_per_frame` budget across all
-        active queries using round-robin fair slicing so no single query starves peers.
-        Returns number of queries completed this frame."""
+        active queries using round-robin fair slicing and the single shared Pure-Mojo EQS item
+        evaluator & min-max normalizer (`#086`). Returns number of queries completed this frame."""
         if reset_budget:
             self.ops_this_frame = 0
         if self.ops_this_frame >= self.max_ops_per_frame or len(self.jobs) == 0:
             return 0
         var newly_done = 0
-        var filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
         var n_jobs = len(self.jobs)
         var running_cnt = self.active_count()
         if running_cnt == 0:
@@ -718,59 +733,22 @@ struct EnvQueryManager(Copyable, Movable):
                 )
                 while job.cur_test < len(job.test_order) and self.ops_this_frame < job_cap:
                     var ti = job.test_order[job.cur_test]
-                    ref t = job.query.tests[ti]
                     while job.cur_item < n_items and self.ops_this_frame < job_cap:
                         var ii = job.cur_item
                         job.cur_item += 1
                         if not job.items[ii].valid:
                             continue
                         self.ops_this_frame += 1
-                        var val = Float32(0.0)
-                        var pass_filter = True
-                        if t.kind == EQS_TEST_DISTANCE:
-                            val = (job.items[ii].pos - t.ref_point).length()
-                        elif t.kind == EQS_TEST_DOT:
-                            var dv = job.items[ii].pos - t.ref_point
-                            var l = dv.length()
-                            val = (dv * (Float32(1.0) / l)).dot(t.direction) if l > Float32(1.0e-5) else Float32(0.0)
-                        elif t.kind == EQS_TEST_LOS:
-                            var eye = t.ref_point + Vec3(0.0, t.eye_height, 0.0)
-                            var target = job.items[ii].pos + Vec3(0.0, t.eye_height, 0.0)
-                            var dv = target - eye
-                            var dist = dv.length()
-                            var visible = True
-                            if dist > Float32(1.0e-3):
-                                var hit = world.raycast(eye, dv * (Float32(1.0) / dist), dist, filt)
-                                visible = not hit.hit or hit.distance >= dist - Float32(0.05)
-                            val = Float32(1.0) if visible else Float32(0.0)
-                            pass_filter = (visible == t.want_visible)
-                        elif t.kind == EQS_TEST_PATH_LENGTH:
-                            var path = nav.find_path(t.ref_point, job.items[ii].pos)
-                            if not path.found:
-                                pass_filter = False
-                                val = Float32(1.0e6)
-                            else:
-                                val = path.total_length
-                        elif t.kind == EQS_TEST_CUSTOM:
-                            if t.custom_slot >= 0 and t.custom_slot < len(job.query.custom_scores):
-                                ref cs = job.query.custom_scores[t.custom_slot]
-                                val = cs[ii] if ii < len(cs) else Float32(0.0)
-
-                        if t.filter_only and not pass_filter:
+                        var ev = _eval_eqs_item_test(job.query, ti, ii, job.items[ii].pos, nav, world)
+                        job.raw_vals[ii] = ev[0]
+                        if not ev[1]:
                             job.items[ii].valid = False
-                        job.raw_vals[ii] = val
 
                     if job.cur_item >= n_items:
                         Self._finalize_test_for_job(job, ti)
 
                 if job.cur_test >= len(job.test_order):
-                    var best_i = -1
-                    var best_s = Float32(-1.0e30)
-                    for k in range(n_items):
-                        if job.items[k].valid and job.items[k].score > best_s:
-                            best_s = job.items[k].score
-                            best_i = k
-                    job.best_index = best_i
+                    job.best_index = _select_best_eqs_item(job.items)
                     job.status = EQS_STATUS_DONE
                     self.completed_queries += 1
                     newly_done += 1

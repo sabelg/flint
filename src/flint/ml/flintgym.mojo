@@ -5197,6 +5197,8 @@ struct VecPolicyTrainer(Movable):
     var log_std_step: Int
     var gamma: Float32
     var gae_lambda: Float32
+    var minibatch_size: Int
+    var shuffle_rng: UInt64
     var total_env_steps: Int
     var updates_run: Int
 
@@ -5209,6 +5211,7 @@ struct VecPolicyTrainer(Movable):
         lr_critic: Float32 = 5.0e-3,
         seed: UInt32 = 1337,
         action_spec: ActionSpec = ActionSpec.discrete(0),
+        minibatch_size: Int = 32,
     ):
         var spec = action_spec.copy()
         var out_dim = max(1, act_dim)
@@ -5234,8 +5237,42 @@ struct VecPolicyTrainer(Movable):
         self.log_std_step = 0
         self.gamma = Float32(0.99)
         self.gae_lambda = Float32(0.95)
+        self.minibatch_size = max(4, minibatch_size)
+        self.shuffle_rng = UInt64(seed) ^ UInt64(0x9E3779B97F4A7C15)
         self.total_env_steps = 0
         self.updates_run = 0
+
+    def _shuffle_indices(mut self, mut perm: List[Int], n: Int):
+        """Deterministic Fisher-Yates shuffle over `perm[0..n)` for PPO minibatch slicing (`#088`)."""
+        if len(perm) != n:
+            perm = List[Int](capacity=n)
+            for i in range(n):
+                perm.append(i)
+        else:
+            for i in range(n):
+                perm[i] = i
+        var i = n - 1
+        while i > 0:
+            self.shuffle_rng = self.shuffle_rng * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+            var j = Int((self.shuffle_rng >> UInt64(32)) % UInt64(i + 1))
+            var tmp = perm[i]
+            perm[i] = perm[j]
+            perm[j] = tmp
+            i -= 1
+
+    @staticmethod
+    def _zero_grad_simd8(mut g: List[Float32]):
+        var n = len(g)
+        var ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(g.unsafe_ptr()))
+        var z8 = SIMD[DType.float32, 8](0.0)
+        var i = 0
+        while i + 8 <= n:
+            ptr.unsafe_offset(i).unsafe_store[width=8, alignment=1](z8)
+            i += 8
+        while i < n:
+            g[i] = Float32(0.0)
+            i += 1
+        _ = len(g)
 
     def _adam_update_log_std(mut self, g_ls: List[Float32], lr: Float32):
         self.log_std_step += 1
@@ -5396,50 +5433,112 @@ struct VecPolicyTrainer(Movable):
         var eps = self.trainer.clip_eps
         var ent_c = self.trainer.entropy_coef
         var n_ep = max(1, ppo_epochs)
+        var mb_size = max(1, min(total_samples, self.minibatch_size))
+        var perm = List[Int](capacity=total_samples)
+        var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_probs = List[Float32](length=mb_size * act_dim, fill=Float32(0.0))
+        var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
 
         for _ in range(n_ep):
-            for k in range(len(g_actor)):
-                g_actor[k] = Float32(0.0)
-            for k in range(len(g_critic)):
-                g_critic[k] = Float32(0.0)
+            self._shuffle_indices(perm, total_samples)
             var p_loss_acc = Float32(0.0)
             var v_loss_acc = Float32(0.0)
             var kl_acc = Float32(0.0)
-            for idx in range(total_samples):
-                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, logits)
-                _masked_softmax_probs(logits, mask_buf[idx], act_dim, probs)
-                var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
-                var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
-                var kl = old_lp_buf[idx] - new_lp
-                kl_acc += abs(kl)
-                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
-                var a_val = adv[idx]
-                var s1 = ratio * a_val
-                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
-                var s2 = r_clip * a_val
-                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
-                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
-                )
-                p_loss_acc += -min(s1, s2)
-                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
-                for a in range(act_dim):
-                    var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
-                    var p_a = probs[a]
-                    var g_ent = Float32(0.0)
-                    if p_a > Float32(1.0e-7):
-                        g_ent = ent_c * inv_n * p_a * (log(p_a) + Float32(1.0))
-                    d_logits[a] = coeff * (one_hot - p_a) + g_ent
-                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_logits, g_actor)
+            var mb_start = 0
+            while mb_start < total_samples:
+                var mb_end = min(total_samples, mb_start + mb_size)
+                var mb_len = mb_end - mb_start
+                var inv_mb = Float32(1.0) / Float32(max(1, mb_len))
+                Self._zero_grad_simd8(g_actor)
+                Self._zero_grad_simd8(g_critic)
 
-                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                var v_err = val_out[0] - ret[idx]
-                v_loss_acc += Float32(0.5) * v_err * v_err
-                d_val[0] = v_err * inv_n
-                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                # Phase 1: forward minibatch slice and cache activations / log-probs
+                for m in range(mb_len):
+                    var idx = perm[mb_start + m]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, logits)
+                    _masked_softmax_probs(logits, mask_buf[idx], act_dim, probs)
+                    var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
+                    mb_new_lp[m] = log(max(Float32(1.0e-8), probs[a_taken]))
+                    mb_old_lp[m] = old_lp_buf[idx]
+                    mb_adv[m] = adv[idx]
+                    for a in range(act_dim):
+                        mb_probs[m * act_dim + a] = probs[a]
+                    for h in range(hid_dim):
+                        mb_h0_a[m * hid_dim + h] = h0_a[h]
+                        mb_h1_a[m * hid_dim + h] = h1_a[h]
 
-            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
-            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+                # Phase 2: SIMD8 vectorized PPO ratio, clip, KL & policy coefficient over minibatch
+                var eps_v = SIMD[DType.float32, 8](eps)
+                var one_v = SIMD[DType.float32, 8](1.0)
+                var zero_v = SIMD[DType.float32, 8](0.0)
+                var neg10 = SIMD[DType.float32, 8](-10.0)
+                var pos10 = SIMD[DType.float32, 8](10.0)
+                var inv_v = SIMD[DType.float32, 8](inv_mb)
+                var m = 0
+                while m + 8 <= mb_len:
+                    var nlp = mb_new_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var olp = mb_old_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var av = mb_adv.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var kl_v = olp - nlp
+                    kl_acc += abs(kl_v).reduce_add()
+                    var diff_lp = min(pos10, max(neg10, nlp - olp))
+                    var ratio_v = exp(diff_lp)
+                    var r_clip_v = min(one_v + eps_v, max(one_v - eps_v, ratio_v))
+                    var s1_v = ratio_v * av
+                    var s2_v = r_clip_v * av
+                    p_loss_acc += (-min(s1_v, s2_v)).reduce_add()
+                    var clipped_hi = av.ge(zero_v) & ratio_v.gt(one_v + eps_v)
+                    var clipped_lo = av.lt(zero_v) & ratio_v.lt(one_v - eps_v)
+                    var coeff_v = (clipped_hi | clipped_lo).select(zero_v, -ratio_v * av * inv_v)
+                    mb_coeff.unsafe_ptr().unsafe_offset(m).unsafe_store[width=8, alignment=1](coeff_v)
+                    m += 8
+                while m < mb_len:
+                    var kl = mb_old_lp[m] - mb_new_lp[m]
+                    kl_acc += abs(kl)
+                    var ratio = exp(_clamp(mb_new_lp[m] - mb_old_lp[m], Float32(-10.0), Float32(10.0)))
+                    var a_val = mb_adv[m]
+                    var s1 = ratio * a_val
+                    var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                    var s2 = r_clip * a_val
+                    var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                        a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                    )
+                    p_loss_acc += -min(s1, s2)
+                    mb_coeff[m] = Float32(0.0) if clipped else (-ratio * a_val * inv_mb)
+                    m += 1
+
+                # Phase 3: accumulate actor + critic gradients over minibatch and step Adam
+                for mi in range(mb_len):
+                    var idx = perm[mb_start + mi]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    var a_taken = max(0, min(act_dim - 1, act_buf[idx]))
+                    var coeff = mb_coeff[mi]
+                    for a in range(act_dim):
+                        var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
+                        var p_a = mb_probs[mi * act_dim + a]
+                        var g_ent = Float32(0.0)
+                        if p_a > Float32(1.0e-7):
+                            g_ent = ent_c * inv_mb * p_a * (log(p_a) + Float32(1.0))
+                        d_logits[a] = coeff * (one_hot - p_a) + g_ent
+                    for h in range(hid_dim):
+                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
+                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
+                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_logits, g_actor)
+
+                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                    var v_err = val_out[0] - ret[idx]
+                    v_loss_acc += Float32(0.5) * v_err * v_err
+                    d_val[0] = v_err * inv_mb
+                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+                self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+                self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+                mb_start = mb_end
             last_p_loss = p_loss_acc * inv_n
             last_v_loss = v_loss_acc * inv_n
             last_kl = kl_acc * inv_n
@@ -5507,61 +5606,113 @@ struct VecPolicyTrainer(Movable):
         var eps = self.trainer.clip_eps
         var ent_c = self.trainer.entropy_coef
         var n_ep = max(1, ppo_epochs)
+        var mb_size = max(1, min(total_samples, self.minibatch_size))
+        var perm = List[Int](capacity=total_samples)
+        var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_mu = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
+        var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
 
         for _ in range(n_ep):
-            for k in range(len(g_actor)):
-                g_actor[k] = Float32(0.0)
-            for k in range(len(g_critic)):
-                g_critic[k] = Float32(0.0)
-            for k in range(len(g_ls)):
-                g_ls[k] = Float32(0.0)
+            self._shuffle_indices(perm, total_samples)
             var p_loss_acc = Float32(0.0)
             var v_loss_acc = Float32(0.0)
             var kl_acc = Float32(0.0)
-            for idx in range(total_samples):
-                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, mu_out)
-                var new_lp = Float32(0.0)
-                for d in range(cdim):
-                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
-                    var sigma = exp(ls)
-                    var a_d = cont_act_buf[idx * cdim + d]
-                    var z = (a_d - mu_out[d]) / max(Float32(1.0e-4), sigma)
-                    new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
-                var kl = old_lp_buf[idx] - new_lp
-                kl_acc += abs(kl)
-                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
-                var a_val = adv[idx]
-                var s1 = ratio * a_val
-                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
-                var s2 = r_clip * a_val
-                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
-                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
-                )
-                p_loss_acc += -min(s1, s2)
-                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
-                for d in range(out_dim):
-                    d_mu[d] = Float32(0.0)
-                for d in range(cdim):
-                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
-                    var sigma = exp(ls)
-                    var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
-                    var diff = cont_act_buf[idx * cdim + d] - mu_out[d]
-                    d_mu[d] = coeff * (diff * inv_var)
-                    if d < len(g_ls):
-                        # d(log_prob)/d(log_std) = (diff^2 / sigma^2) - 1; d(-ent_c * H)/d(log_std) = -ent_c
-                        g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_n
-                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_mu, g_actor)
+            var mb_start = 0
+            while mb_start < total_samples:
+                var mb_end = min(total_samples, mb_start + mb_size)
+                var mb_len = mb_end - mb_start
+                var inv_mb = Float32(1.0) / Float32(max(1, mb_len))
+                Self._zero_grad_simd8(g_actor)
+                Self._zero_grad_simd8(g_critic)
+                Self._zero_grad_simd8(g_ls)
 
-                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                var v_err = val_out[0] - ret[idx]
-                v_loss_acc += Float32(0.5) * v_err * v_err
-                d_val[0] = v_err * inv_n
-                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                for m in range(mb_len):
+                    var idx = perm[mb_start + m]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, mu_out)
+                    var new_lp = Float32(0.0)
+                    for d in range(cdim):
+                        var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var a_d = cont_act_buf[idx * cdim + d]
+                        var z = (a_d - mu_out[d]) / max(Float32(1.0e-4), sigma)
+                        new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                    mb_new_lp[m] = new_lp
+                    mb_old_lp[m] = old_lp_buf[idx]
+                    mb_adv[m] = adv[idx]
+                    for d in range(out_dim):
+                        mb_mu[m * out_dim + d] = mu_out[d]
+                    for h in range(hid_dim):
+                        mb_h0_a[m * hid_dim + h] = h0_a[h]
+                        mb_h1_a[m * hid_dim + h] = h1_a[h]
 
-            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
-            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
-            self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+                var eps_v = SIMD[DType.float32, 8](eps)
+                var one_v = SIMD[DType.float32, 8](1.0)
+                var zero_v = SIMD[DType.float32, 8](0.0)
+                var neg10 = SIMD[DType.float32, 8](-10.0)
+                var pos10 = SIMD[DType.float32, 8](10.0)
+                var inv_v = SIMD[DType.float32, 8](inv_mb)
+                var m = 0
+                while m + 8 <= mb_len:
+                    var nlp = mb_new_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var olp = mb_old_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var av = mb_adv.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    kl_acc += abs(olp - nlp).reduce_add()
+                    var ratio_v = exp(min(pos10, max(neg10, nlp - olp)))
+                    var r_clip_v = min(one_v + eps_v, max(one_v - eps_v, ratio_v))
+                    p_loss_acc += (-min(ratio_v * av, r_clip_v * av)).reduce_add()
+                    var clipped_hi = av.ge(zero_v) & ratio_v.gt(one_v + eps_v)
+                    var clipped_lo = av.lt(zero_v) & ratio_v.lt(one_v - eps_v)
+                    var coeff_v = (clipped_hi | clipped_lo).select(zero_v, -ratio_v * av * inv_v)
+                    mb_coeff.unsafe_ptr().unsafe_offset(m).unsafe_store[width=8, alignment=1](coeff_v)
+                    m += 8
+                while m < mb_len:
+                    kl_acc += abs(mb_old_lp[m] - mb_new_lp[m])
+                    var ratio = exp(_clamp(mb_new_lp[m] - mb_old_lp[m], Float32(-10.0), Float32(10.0)))
+                    var a_val = mb_adv[m]
+                    var s1 = ratio * a_val
+                    var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                    var s2 = r_clip * a_val
+                    var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                        a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                    )
+                    p_loss_acc += -min(s1, s2)
+                    mb_coeff[m] = Float32(0.0) if clipped else (-ratio * a_val * inv_mb)
+                    m += 1
+
+                for mi in range(mb_len):
+                    var idx = perm[mb_start + mi]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    var coeff = mb_coeff[mi]
+                    for d in range(out_dim):
+                        d_mu[d] = Float32(0.0)
+                    for d in range(cdim):
+                        var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
+                        var diff = cont_act_buf[idx * cdim + d] - mb_mu[mi * out_dim + d]
+                        d_mu[d] = coeff * (diff * inv_var)
+                        if d < len(g_ls):
+                            g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_mb
+                    for h in range(hid_dim):
+                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
+                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
+                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_mu, g_actor)
+
+                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                    var v_err = val_out[0] - ret[idx]
+                    v_loss_acc += Float32(0.5) * v_err * v_err
+                    d_val[0] = v_err * inv_mb
+                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+                self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+                self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+                self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+                mb_start = mb_end
             last_p_loss = p_loss_acc * inv_n
             last_v_loss = v_loss_acc * inv_n
             last_kl = kl_acc * inv_n
@@ -5635,73 +5786,130 @@ struct VecPolicyTrainer(Movable):
         var eps = self.trainer.clip_eps
         var ent_c = self.trainer.entropy_coef
         var n_ep = max(1, ppo_epochs)
+        var mb_size = max(1, min(total_samples, self.minibatch_size))
+        var perm = List[Int](capacity=total_samples)
+        var mb_new_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_old_lp = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_adv = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_coeff = List[Float32](length=mb_size, fill=Float32(0.0))
+        var mb_raw = List[Float32](length=mb_size * out_dim, fill=Float32(0.0))
+        var mb_probs = List[Float32](length=mb_size * nd, fill=Float32(0.0))
+        var mb_h0_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
+        var mb_h1_a = List[Float32](length=mb_size * hid_dim, fill=Float32(0.0))
 
         for _ in range(n_ep):
-            for k in range(len(g_actor)):
-                g_actor[k] = Float32(0.0)
-            for k in range(len(g_critic)):
-                g_critic[k] = Float32(0.0)
-            for k in range(len(g_ls)):
-                g_ls[k] = Float32(0.0)
+            self._shuffle_indices(perm, total_samples)
             var p_loss_acc = Float32(0.0)
             var v_loss_acc = Float32(0.0)
             var kl_acc = Float32(0.0)
-            for idx in range(total_samples):
-                var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
-                self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, raw_out)
-                for a in range(nd):
-                    disc_logits[a] = raw_out[a]
-                _masked_softmax_probs(disc_logits, mask_buf[idx], nd, probs)
-                var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
-                var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
-                for d in range(cdim):
-                    var mu_d = raw_out[nd + d] if (nd + d) < out_dim else Float32(0.0)
-                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
-                    var sigma = exp(ls)
-                    var z = (cont_act_buf[idx * cdim + d] - mu_d) / max(Float32(1.0e-4), sigma)
-                    new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
-                var kl = old_lp_buf[idx] - new_lp
-                kl_acc += abs(kl)
-                var ratio = exp(_clamp(new_lp - old_lp_buf[idx], Float32(-10.0), Float32(10.0)))
-                var a_val = adv[idx]
-                var s1 = ratio * a_val
-                var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
-                var s2 = r_clip * a_val
-                var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
-                    a_val < Float32(0.0) and ratio < Float32(1.0) - eps
-                )
-                p_loss_acc += -min(s1, s2)
-                var coeff = Float32(0.0) if clipped else (-ratio * a_val * inv_n)
-                for k in range(out_dim):
-                    d_raw[k] = Float32(0.0)
-                for a in range(nd):
-                    var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
-                    var p_a = probs[a]
-                    var g_ent = Float32(0.0)
-                    if p_a > Float32(1.0e-7):
-                        g_ent = ent_c * inv_n * p_a * (log(p_a) + Float32(1.0))
-                    d_raw[a] = coeff * (one_hot - p_a) + g_ent
-                for d in range(cdim):
-                    if nd + d >= out_dim:
-                        break
-                    var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
-                    var sigma = exp(ls)
-                    var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
-                    var diff = cont_act_buf[idx * cdim + d] - raw_out[nd + d]
-                    d_raw[nd + d] = coeff * (diff * inv_var)
-                    if d < len(g_ls):
-                        g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_n
-                self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_raw, g_actor)
+            var mb_start = 0
+            while mb_start < total_samples:
+                var mb_end = min(total_samples, mb_start + mb_size)
+                var mb_len = mb_end - mb_start
+                var inv_mb = Float32(1.0) / Float32(max(1, mb_len))
+                Self._zero_grad_simd8(g_actor)
+                Self._zero_grad_simd8(g_critic)
+                Self._zero_grad_simd8(g_ls)
 
-                self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
-                var v_err = val_out[0] - ret[idx]
-                v_loss_acc += Float32(0.5) * v_err * v_err
-                d_val[0] = v_err * inv_n
-                self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+                for m in range(mb_len):
+                    var idx = perm[mb_start + m]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    self.trainer.actor.forward_into(x_ptr, h0_a, h1_a, raw_out)
+                    for a in range(nd):
+                        disc_logits[a] = raw_out[a]
+                    _masked_softmax_probs(disc_logits, mask_buf[idx], nd, probs)
+                    var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
+                    var new_lp = log(max(Float32(1.0e-8), probs[a_taken]))
+                    for d in range(cdim):
+                        var mu_d = raw_out[nd + d] if (nd + d) < out_dim else Float32(0.0)
+                        var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var z = (cont_act_buf[idx * cdim + d] - mu_d) / max(Float32(1.0e-4), sigma)
+                        new_lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                    mb_new_lp[m] = new_lp
+                    mb_old_lp[m] = old_lp_buf[idx]
+                    mb_adv[m] = adv[idx]
+                    for k in range(out_dim):
+                        mb_raw[m * out_dim + k] = raw_out[k]
+                    for a in range(nd):
+                        mb_probs[m * nd + a] = probs[a]
+                    for h in range(hid_dim):
+                        mb_h0_a[m * hid_dim + h] = h0_a[h]
+                        mb_h1_a[m * hid_dim + h] = h1_a[h]
 
-            self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
-            self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
-            self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+                var eps_v = SIMD[DType.float32, 8](eps)
+                var one_v = SIMD[DType.float32, 8](1.0)
+                var zero_v = SIMD[DType.float32, 8](0.0)
+                var neg10 = SIMD[DType.float32, 8](-10.0)
+                var pos10 = SIMD[DType.float32, 8](10.0)
+                var inv_v = SIMD[DType.float32, 8](inv_mb)
+                var m = 0
+                while m + 8 <= mb_len:
+                    var nlp = mb_new_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var olp = mb_old_lp.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    var av = mb_adv.unsafe_ptr().unsafe_offset(m).unsafe_load[width=8, alignment=1]()
+                    kl_acc += abs(olp - nlp).reduce_add()
+                    var ratio_v = exp(min(pos10, max(neg10, nlp - olp)))
+                    var r_clip_v = min(one_v + eps_v, max(one_v - eps_v, ratio_v))
+                    p_loss_acc += (-min(ratio_v * av, r_clip_v * av)).reduce_add()
+                    var clipped_hi = av.ge(zero_v) & ratio_v.gt(one_v + eps_v)
+                    var clipped_lo = av.lt(zero_v) & ratio_v.lt(one_v - eps_v)
+                    var coeff_v = (clipped_hi | clipped_lo).select(zero_v, -ratio_v * av * inv_v)
+                    mb_coeff.unsafe_ptr().unsafe_offset(m).unsafe_store[width=8, alignment=1](coeff_v)
+                    m += 8
+                while m < mb_len:
+                    kl_acc += abs(mb_old_lp[m] - mb_new_lp[m])
+                    var ratio = exp(_clamp(mb_new_lp[m] - mb_old_lp[m], Float32(-10.0), Float32(10.0)))
+                    var a_val = mb_adv[m]
+                    var s1 = ratio * a_val
+                    var r_clip = _clamp(ratio, Float32(1.0) - eps, Float32(1.0) + eps)
+                    var s2 = r_clip * a_val
+                    var clipped = (a_val >= Float32(0.0) and ratio > Float32(1.0) + eps) or (
+                        a_val < Float32(0.0) and ratio < Float32(1.0) - eps
+                    )
+                    p_loss_acc += -min(s1, s2)
+                    mb_coeff[m] = Float32(0.0) if clipped else (-ratio * a_val * inv_mb)
+                    m += 1
+
+                for mi in range(mb_len):
+                    var idx = perm[mb_start + mi]
+                    var x_ptr = FP(unsafe_from_address=Int(obs_buf.unsafe_ptr()) + idx * obs_dim * 4)
+                    var a_taken = max(0, min(nd - 1, disc_act_buf[idx]))
+                    var coeff = mb_coeff[mi]
+                    for k in range(out_dim):
+                        d_raw[k] = Float32(0.0)
+                    for a in range(nd):
+                        var one_hot = Float32(1.0) if a == a_taken else Float32(0.0)
+                        var p_a = mb_probs[mi * nd + a]
+                        var g_ent = Float32(0.0)
+                        if p_a > Float32(1.0e-7):
+                            g_ent = ent_c * inv_mb * p_a * (log(p_a) + Float32(1.0))
+                        d_raw[a] = coeff * (one_hot - p_a) + g_ent
+                    for d in range(cdim):
+                        if nd + d >= out_dim:
+                            break
+                        var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var inv_var = Float32(1.0) / max(Float32(1.0e-6), sigma * sigma)
+                        var diff = cont_act_buf[idx * cdim + d] - mb_raw[mi * out_dim + nd + d]
+                        d_raw[nd + d] = coeff * (diff * inv_var)
+                        if d < len(g_ls):
+                            g_ls[d] += coeff * (diff * diff * inv_var - Float32(1.0)) - ent_c * inv_mb
+                    for h in range(hid_dim):
+                        h0_a[h] = mb_h0_a[mi * hid_dim + h]
+                        h1_a[h] = mb_h1_a[mi * hid_dim + h]
+                    self.trainer.actor.backward_accum(x_ptr, h0_a, h1_a, d_raw, g_actor)
+
+                    self.trainer.critic.forward_into(x_ptr, h0_c, h1_c, val_out)
+                    var v_err = val_out[0] - ret[idx]
+                    v_loss_acc += Float32(0.5) * v_err * v_err
+                    d_val[0] = v_err * inv_mb
+                    self.trainer.critic.backward_accum(x_ptr, h0_c, h1_c, d_val, g_critic)
+
+                self.trainer.actor.adam_update(g_actor, self.trainer.lr_actor)
+                self.trainer.critic.adam_update(g_critic, self.trainer.lr_critic)
+                self._adam_update_log_std(g_ls, self.trainer.lr_actor * Float32(0.5))
+                mb_start = mb_end
             last_p_loss = p_loss_acc * inv_n
             last_v_loss = v_loss_acc * inv_n
             last_kl = kl_acc * inv_n

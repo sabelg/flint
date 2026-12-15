@@ -16,7 +16,7 @@ from test_kimodo import test_kimodo
 from test_trellis2 import test_trellis2
 from test_hi3d import test_hi3d
 from std.ffi import external_call
-from std.math import abs, isfinite, isnan, sqrt
+from std.math import abs, isfinite, isnan, round, sqrt
 from std.memory import bitcast
 from std.testing import assert_true, assert_false, assert_equal
 from std.utils import StaticTuple
@@ -47,7 +47,8 @@ from flint.ml.splat_gpu import (
     fit_2dgs_surfels_gpu,
     project_and_tile_sort_surfels_gpu,
 )
-from flint.ml.trellis_gpu import TrellisGpu
+from flint.ml.trellis_gpu import Rows, TrellisGpu
+from flint.ml.trellis_flow import TrellisVelocity, sample_trellis_flow, sample_trellis_flow_dev, trellis_time
 from flint.ml.triposg_gpu import TgGpu
 from flint.ml.ultratex_gpu import UltraTexGpu, _project_tiled
 from flint.ml.vision_ops import VisionGpuOps, vision_attention
@@ -2703,6 +2704,406 @@ def test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav() raises:
     print("  v15-E #082/#084/#086/#087/#088: mixed-dtype ONNX (Cast/Gather/Concat/Split), Gen3dGpuRuntime TRELLIS CFG, live BT EQS threat_key, .flnavt base_area & EngineAppEnvAdapter PPO: ok")
 
 
+struct _MockTrellisFlow(Movable, TrellisVelocity):
+    """Lightweight `TrellisVelocity` mock for testing device-resident `sample_trellis_flow_dev`."""
+    var cond_bias: Float32
+    var neg_bias: Float32
+    var dev_calls: Int
+    var host_calls: Int
+
+    def __init__(out self, cond_bias: Float32 = 0.25, neg_bias: Float32 = 0.05):
+        self.cond_bias = cond_bias
+        self.neg_bias = neg_bias
+        self.dev_calls = 0
+        self.host_calls = 0
+
+    def velocity(mut self, mut gpu: TrellisGpu, x: Tensor, t: Float32, positive: Bool) raises -> Tensor:
+        _ = gpu
+        _ = t
+        self.host_calls += 1
+        var v = self.cond_bias if positive else self.neg_bias
+        return Tensor.floats(x.shape.copy(), List[Float32](length=x.numel(), fill=v))
+
+    def velocity_dev(mut self, mut gpu: TrellisGpu, x_dev: Rows, t: Float32, positive: Bool) raises -> Rows:
+        _ = t
+        self.dev_calls += 1
+        var v = self.cond_bias if positive else self.neg_bias
+        var n = x_dev.count()
+        var c = x_dev.cols
+        return gpu.upload(Tensor.floats([n, c], List[Float32](length=n * c, fill=v)))
+
+
+def test_v16e_onnx_trellis_eqs_nav_rl() raises:
+    """V16-E #082/#084/#086/#087/#088 verification:
+      1. `#082` SIMD8 `_dequant_mat_worker` (`trans_b=False` & `True`, non-8-multiple tails) +
+         JobPool-parallel `OP_MATMUL_INTEGER`, `OP_QLINEAR_MATMUL`, and `OP_MATMUL_NBITS` (4-bit).
+      2. `#084` Device-resident `sample_trellis_flow_dev` & `TrellisVelocity.velocity_dev` contract.
+      3. `#086` Unified Pure-Mojo EQS per-item evaluator & min-max normalizer parity between
+         `EnvQuery.score` and `EnvQueryManager.step_budgeted`.
+      4. `#087` `StreamingNavTileCache._rebuild_tile_item` sub-polygon carving with active `NavObstacle` & `NavConvexVolume`.
+      5. `#088` `EngineAppEnvAdapter` shared-app spinlock + isolated `worker_app_addrs` / `VecAgentEnv.from_envs`,
+         plus vectorized shuffled-minibatch `VecPolicyTrainer._ppo_update_*` (discrete, continuous, hybrid).
+    """
+    from flint.ai.arena import EngineAppEnvAdapter, VecAgentEnv
+    from flint.ai.eqs import EQS_STATUS_RUNNING, EnvQuery, EnvQueryManager
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.ml.flintgym import ActionSpec, VecPolicyTrainer
+    from flint.ml.tensor import DT_U8
+    from flint.nav.navmesh import (
+        NAV_AREA_NULL,
+        NAV_AREA_WALKABLE,
+        NavConvexVolume,
+        NavMesh,
+        NavObstacle,
+        NavPoly,
+    )
+    from flint.nav.streaming_cache import NAV_AREA_BRIDGE, StreamingNavConfig, StreamingNavTileCache
+    from flint.physics.world import PhysicsWorld
+
+    var pid = external_call["getpid", Int32]()
+
+    # 1. #082 SIMD8 `_dequant_mat_worker` (trans_b=False & trans_b=True with non-multiple-of-8 tail N=19)
+    var pool = JobPool()
+    _ = pool.start(2)
+    var m_rows = 10
+    var k_cols = 16
+    var n_cols = 19
+    var a_vals = List[Float32](capacity=m_rows * k_cols)
+    for i in range(m_rows * k_cols):
+        a_vals.append(Float32((i % 7) - 3) * Float32(0.25))
+    var a_ten = Tensor.floats([m_rows, k_cols], a_vals.copy())
+
+    # 1a. trans_b = False: B[K, N] in F16
+    var b_f32 = List[Float32](capacity=k_cols * n_cols)
+    for i in range(k_cols * n_cols):
+        b_f32.append(Float32((i % 5) - 2) * Float32(0.5))
+    var b_ten_f32 = Tensor.floats([k_cols, n_cols], b_f32.copy())
+    var b_ten_f16 = cast(b_ten_f32, DT_F16)
+    var dq_out = dequantize_matmul_parallel(pool, a_ten, b_ten_f16, trans_b=False)
+    assert_equal(dq_out.shape, [m_rows, n_cols])
+    for r in range(m_rows):
+        for c in range(n_cols):
+            var ref_s = Float32(0.0)
+            for k in range(k_cols):
+                ref_s += a_vals[r * k_cols + k] * b_f32[k * n_cols + c]
+            assert_true(abs(dq_out.fget(r * n_cols + c) - ref_s) < Float32(1.0e-2))
+
+    # 1b. trans_b = True: B[N, K] in BF16
+    var bt_f32 = List[Float32](capacity=n_cols * k_cols)
+    for i in range(n_cols * k_cols):
+        bt_f32.append(Float32((i % 9) - 4) * Float32(0.25))
+    var bt_bf16 = cast(Tensor.floats([n_cols, k_cols], bt_f32.copy()), DT_BF16)
+    var dq_t = dequantize_matmul_parallel(pool, a_ten, bt_bf16, trans_b=True)
+    assert_equal(dq_t.shape, [m_rows, n_cols])
+    for r in range(m_rows):
+        for c in range(n_cols):
+            var ref_s = Float32(0.0)
+            for k in range(k_cols):
+                ref_s += a_vals[r * k_cols + k] * bt_f32[c * k_cols + k]
+            assert_true(abs(dq_t.fget(r * n_cols + c) - ref_s) < Float32(2.0e-2))
+
+    # 1c. JobPool-parallel ONNX `MatMulInteger`, `QLinearMatMul`, and `MatMulNBits` (4-bit)
+    # MatMulInteger: A[10, 16] (U8), B[16, 18] (U8), a_zp=2, b_zp=3
+    var mm_m = 10
+    var mm_k = 16
+    var mm_n = 18
+    var g_qmm = List[UInt8]()
+    var t_b_u8 = List[UInt8]()
+    _pb_varint(t_b_u8, (1 << 3) | 0); _pb_varint(t_b_u8, mm_k)
+    _pb_varint(t_b_u8, (1 << 3) | 0); _pb_varint(t_b_u8, mm_n)
+    _pb_varint(t_b_u8, (2 << 3) | 0); _pb_varint(t_b_u8, DT_U8)
+    _pb_str(t_b_u8, 8, "B")
+    var b_u8_raw = List[UInt8](capacity=mm_k * mm_n)
+    for i in range(mm_k * mm_n):
+        b_u8_raw.append(UInt8(3 + (i % 7)))
+    _pb_bytes(t_b_u8, 9, b_u8_raw)
+
+    var t_azp = List[UInt8]()
+    _pb_varint(t_azp, (2 << 3) | 0); _pb_varint(t_azp, DT_U8)
+    _pb_str(t_azp, 8, "AZP")
+    _pb_bytes(t_azp, 9, [UInt8(2)])
+
+    var t_bzp = List[UInt8]()
+    _pb_varint(t_bzp, (2 << 3) | 0); _pb_varint(t_bzp, DT_U8)
+    _pb_str(t_bzp, 8, "BZP")
+    _pb_bytes(t_bzp, 9, [UInt8(3)])
+
+    var t_sc = List[UInt8]()
+    _pb_varint(t_sc, (2 << 3) | 0); _pb_varint(t_sc, DT_F32)
+    _pb_str(t_sc, 8, "SC")
+    var sc_bits = bitcast[DType.uint32](Float32(0.5))
+    var sc_raw = List[UInt8]()
+    sc_raw.append(UInt8(sc_bits & UInt32(0xFF)))
+    sc_raw.append(UInt8((sc_bits >> UInt32(8)) & UInt32(0xFF)))
+    sc_raw.append(UInt8((sc_bits >> UInt32(16)) & UInt32(0xFF)))
+    sc_raw.append(UInt8((sc_bits >> UInt32(24)) & UInt32(0xFF)))
+    _pb_bytes(t_sc, 9, sc_raw)
+
+    var t_ysc = List[UInt8]()
+    _pb_varint(t_ysc, (2 << 3) | 0); _pb_varint(t_ysc, DT_F32)
+    _pb_str(t_ysc, 8, "YSC")
+    var ysc_bits = bitcast[DType.uint32](Float32(2.0))
+    var ysc_raw = List[UInt8]()
+    ysc_raw.append(UInt8(ysc_bits & UInt32(0xFF)))
+    ysc_raw.append(UInt8((ysc_bits >> UInt32(8)) & UInt32(0xFF)))
+    ysc_raw.append(UInt8((ysc_bits >> UInt32(16)) & UInt32(0xFF)))
+    ysc_raw.append(UInt8((ysc_bits >> UInt32(24)) & UInt32(0xFF)))
+    _pb_bytes(t_ysc, 9, ysc_raw)
+
+    var t_yzp = List[UInt8]()
+    _pb_varint(t_yzp, (2 << 3) | 0); _pb_varint(t_yzp, DT_U8)
+    _pb_str(t_yzp, 8, "YZP")
+    _pb_bytes(t_yzp, 9, [UInt8(10)])
+
+    var empty_attrs = List[List[UInt8]]()
+    _pb_bytes(g_qmm, 1, _make_node_pb("MatMulInteger", [String("A"), String("B"), String("AZP"), String("BZP")], [String("Y_INT")], empty_attrs))
+    _pb_bytes(
+        g_qmm,
+        1,
+        _make_node_pb(
+            "QLinearMatMul",
+            [String("A"), String("SC"), String("AZP"), String("B"), String("SC"), String("BZP"), String("YSC"), String("YZP")],
+            [String("Y_QL")],
+            empty_attrs,
+        ),
+    )
+    _pb_bytes(g_qmm, 5, t_b_u8)
+    _pb_bytes(g_qmm, 5, t_azp)
+    _pb_bytes(g_qmm, 5, t_bzp)
+    _pb_bytes(g_qmm, 5, t_sc)
+    _pb_bytes(g_qmm, 5, t_ysc)
+    _pb_bytes(g_qmm, 5, t_yzp)
+    var inp_a = List[UInt8](); _pb_str(inp_a, 1, "A")
+    var out_yi = List[UInt8](); _pb_str(out_yi, 1, "Y_INT")
+    var out_yq = List[UInt8](); _pb_str(out_yq, 1, "Y_QL")
+    _pb_bytes(g_qmm, 11, inp_a)
+    _pb_bytes(g_qmm, 12, out_yi)
+    _pb_bytes(g_qmm, 12, out_yq)
+
+    var a_u8_raw = List[UInt8](capacity=mm_m * mm_k)
+    for i in range(mm_m * mm_k):
+        a_u8_raw.append(UInt8(2 + (i % 5)))
+    var a_u8_ten = Tensor.uint8([mm_m, mm_k], a_u8_raw.copy())
+
+    var mq = _load_temp_onnx("/tmp/flint_v16e_qmm_" + String(pid) + ".onnx", g_qmm)
+    mq.set_input("A", a_u8_ten^)
+    mq.run()
+    var y_int = mq.output("Y_INT")
+    var y_ql = mq.output("Y_QL")
+    assert_equal(y_int.shape, [mm_m, mm_n])
+    assert_equal(y_ql.shape, [mm_m, mm_n])
+    for r in range(mm_m):
+        for c in range(mm_n):
+            var ref_i = 0
+            for k in range(mm_k):
+                ref_i += (Int(a_u8_raw[r * mm_k + k]) - 2) * (Int(b_u8_raw[k * mm_n + c]) - 3)
+            assert_equal(y_int.int_at(r * mm_n + c), ref_i)
+            var exp_q = Int(round(Float32(ref_i) * Float32(0.5 * 0.5 / 2.0))) + 10
+            exp_q = max(0, min(255, exp_q))
+            assert_true(abs(Int(y_ql.raw[r * mm_n + c]) - exp_q) <= 1)
+
+    # 1d. JobPool-parallel ONNX `MatMulNBits` (4-bit, block_size=32, M=8, K=32, N=18)
+    var nb_m = 8
+    var nb_k = 32
+    var nb_n = 18
+    var g_nb = List[UInt8]()
+    var t_nb_b = List[UInt8]()
+    _pb_varint(t_nb_b, (1 << 3) | 0); _pb_varint(t_nb_b, nb_n)
+    _pb_varint(t_nb_b, (1 << 3) | 0); _pb_varint(t_nb_b, 1)
+    _pb_varint(t_nb_b, (1 << 3) | 0); _pb_varint(t_nb_b, 16)
+    _pb_varint(t_nb_b, (2 << 3) | 0); _pb_varint(t_nb_b, DT_U8)
+    _pb_str(t_nb_b, 8, "NB_B")
+    var nb_b_raw = List[UInt8](capacity=nb_n * 16)
+    for n_i in range(nb_n):
+        for byte_i in range(16):
+            var lo_nib = (n_i + byte_i * 2) % 16
+            var hi_nib = (n_i + byte_i * 2 + 1) % 16
+            nb_b_raw.append(UInt8(lo_nib | (hi_nib << 4)))
+    _pb_bytes(t_nb_b, 9, nb_b_raw)
+
+    var t_nb_sc = List[UInt8]()
+    _pb_varint(t_nb_sc, (1 << 3) | 0); _pb_varint(t_nb_sc, nb_n)
+    _pb_varint(t_nb_sc, (2 << 3) | 0); _pb_varint(t_nb_sc, DT_F32)
+    _pb_str(t_nb_sc, 8, "NB_SC")
+    var nb_sc_raw = List[UInt8](capacity=nb_n * 4)
+    var s_bits = bitcast[DType.uint32](Float32(0.25))
+    for _ in range(nb_n):
+        nb_sc_raw.append(UInt8(s_bits & UInt32(0xFF)))
+        nb_sc_raw.append(UInt8((s_bits >> UInt32(8)) & UInt32(0xFF)))
+        nb_sc_raw.append(UInt8((s_bits >> UInt32(16)) & UInt32(0xFF)))
+        nb_sc_raw.append(UInt8((s_bits >> UInt32(24)) & UInt32(0xFF)))
+    _pb_bytes(t_nb_sc, 9, nb_sc_raw)
+
+    var nb_attrs = List[List[UInt8]]()
+    nb_attrs.append(_pb_attr_int("K", nb_k))
+    nb_attrs.append(_pb_attr_int("N", nb_n))
+    nb_attrs.append(_pb_attr_int("bits", 4))
+    nb_attrs.append(_pb_attr_int("block_size", 32))
+    _pb_bytes(g_nb, 1, _make_node_pb("MatMulNBits", [String("AX"), String("NB_B"), String("NB_SC")], [String("Y_NB")], nb_attrs))
+    _pb_bytes(g_nb, 5, t_nb_b)
+    _pb_bytes(g_nb, 5, t_nb_sc)
+    var inp_ax = List[UInt8](); _pb_str(inp_ax, 1, "AX")
+    var out_ynb = List[UInt8](); _pb_str(out_ynb, 1, "Y_NB")
+    _pb_bytes(g_nb, 11, inp_ax)
+    _pb_bytes(g_nb, 12, out_ynb)
+
+    var ax_vals = List[Float32](capacity=nb_m * nb_k)
+    for i in range(nb_m * nb_k):
+        ax_vals.append(Float32((i % 5) - 2) * Float32(0.5))
+    var m_nb = _load_temp_onnx("/tmp/flint_v16e_nbits_" + String(pid) + ".onnx", g_nb)
+    m_nb.set_input("AX", Tensor.floats([nb_m, nb_k], ax_vals.copy()))
+    m_nb.run()
+    var y_nb = m_nb.output("Y_NB")
+    assert_equal(y_nb.shape, [nb_m, nb_n])
+    for r in range(nb_m):
+        for c in range(nb_n):
+            var ref_s = Float32(0.0)
+            for k in range(nb_k):
+                var q = (c + k) % 16
+                ref_s += ax_vals[r * nb_k + k] * Float32(q - 8) * Float32(0.25)
+            assert_true(abs(y_nb.fget(r * nb_n + c) - ref_s) < Float32(1.0e-3))
+
+    # 2. #084 Device-resident TRELLIS Flow Euler/CFG sampler (`sample_trellis_flow_dev` + `velocity_dev`)
+    var tgpu = TrellisGpu()
+    if tgpu.rt.has_gpu():
+        var x_init = Tensor.floats([4, 8], [
+            Float32(1.0), Float32(0.5), Float32(-0.5), Float32(0.25), Float32(0.1), Float32(0.2), Float32(0.3), Float32(0.4),
+            Float32(0.2), Float32(0.4), Float32(0.6), Float32(0.8), Float32(-0.1), Float32(-0.2), Float32(-0.3), Float32(-0.4),
+            Float32(0.9), Float32(-0.9), Float32(0.3), Float32(-0.3), Float32(0.5), Float32(0.5), Float32(0.5), Float32(0.5),
+            Float32(0.0), Float32(0.1), Float32(0.2), Float32(0.3), Float32(0.4), Float32(0.5), Float32(0.6), Float32(0.7),
+        ])
+        var mflow = _MockTrellisFlow(Float32(0.4), Float32(0.1))
+        var out_dev = sample_trellis_flow_dev(mflow, tgpu, x_init.copy(), steps=4)
+        assert_true(mflow.dev_calls >= 4 and mflow.host_calls == 0)
+        # Verify exact match with analytic Euler+CFG formula across all 4 steps
+        var exp_delta = Float32(0.0)
+        for si in range(4):
+            var tt = trellis_time(si, 4)
+            var dt_s = Float32(tt - trellis_time(si + 1, 4))
+            var v_eff = (Float32(8.5) * Float32(0.4) - Float32(7.5) * Float32(0.1)) if (tt >= 0.5 and tt <= 0.95) else Float32(0.4)
+            exp_delta += dt_s * v_eff
+        assert_true(abs(out_dev.fget(0) - (Float32(1.0) - exp_delta)) < Float32(2.0e-3))
+        # Also verify `sample_trellis_flow` routes through `sample_trellis_flow_dev` automatically
+        var mflow2 = _MockTrellisFlow(Float32(0.4), Float32(0.1))
+        var out_auto = sample_trellis_flow(mflow2, tgpu, x_init.copy(), steps=4)
+        assert_true(mflow2.dev_calls >= 4 and mflow2.host_calls == 0)
+        assert_true(abs(out_auto.fget(0) - out_dev.fget(0)) < Float32(1.0e-5))
+
+    # 3. #086 Unified Pure-Mojo EQS per-item evaluator & normalizer parity (`EnvQuery.score` vs `EnvQueryManager.step_budgeted`)
+    var nav_eqs = NavMesh()
+    var peq = NavPoly()
+    peq.verts.append(Vec3(-12.0, 0.0, -12.0))
+    peq.verts.append(Vec3(12.0, 0.0, -12.0))
+    peq.verts.append(Vec3(12.0, 0.0, 12.0))
+    peq.verts.append(Vec3(-12.0, 0.0, 12.0))
+    peq.center = Vec3(0.0, 0.0, 0.0)
+    peq.plane_n = Vec3(0.0, 1.0, 0.0)
+    peq.area = NAV_AREA_WALKABLE
+    nav_eqs.polys.append(peq.copy())
+    var phys_eqs = PhysicsWorld()
+    var q_par = EnvQuery.grid(Vec3(0.0, 0.0, 0.0), Float32(6.0), Float32(3.0))
+    _ = q_par.add_distance_test(Vec3(5.0, 0.0, 2.0), Float32(1.5), prefer_far=True)
+    _ = q_par.add_distance_test(Vec3(-4.0, 0.0, -1.0), Float32(0.75), prefer_far=False)
+    _ = q_par.add_dot_test(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Float32(0.5))
+    var res_sync = q_par.run(nav_eqs, phys_eqs)
+    var eq_mgr = EnvQueryManager(max_ops_per_frame=3)
+    var h_eq = eq_mgr.submit(q_par, nav_eqs)
+    var ticks = 0
+    while eq_mgr.status(h_eq) == EQS_STATUS_RUNNING and ticks < 1024:
+        _ = eq_mgr.step_budgeted(nav_eqs, phys_eqs, True)
+        ticks += 1
+    assert_true(ticks > 1)
+    var res_async = eq_mgr.take_result(h_eq)
+    assert_equal(res_async.best_index, res_sync.best_index)
+    assert_equal(len(res_async.items), len(res_sync.items))
+    for ii in range(len(res_sync.items)):
+        assert_equal(res_async.items[ii].valid, res_sync.items[ii].valid)
+        assert_true(abs(res_async.items[ii].score - res_sync.items[ii].score) < Float32(1.0e-5))
+
+    # 4. #087 `StreamingNavTileCache._rebuild_tile_item` sub-polygon carving with active `NavObstacle` & `NavConvexVolume`
+    var phys_nav = PhysicsWorld()
+    _ = phys_nav.add_box(Vec3(4.0, -0.5, 4.0), Vec3(6.0, 0.5, 6.0), Float32(0.0))
+    var nav_cfg = StreamingNavConfig()
+    nav_cfg.tile_world_size = Float32(8.0)
+    nav_cfg.tile_pad_m = Float32(0.5)
+    nav_cfg.nav_cfg.cell_size = Float32(0.5)
+    var ncache = StreamingNavTileCache(nav_cfg)
+    var nav_live = NavMesh(nav_cfg.nav_cfg)
+    _ = ncache.ensure_tile(0, 0)
+    var rebuilt0 = ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=1)
+    assert_equal(rebuilt0, 1)
+    assert_true(len(nav_live.polys) >= 1)
+    # Add a central obstacle and a bridge convex volume inside tile (0, 0) [0..8, 0..8] and rebuild!
+    _ = nav_live.add_obstacle(NavObstacle.cylinder(101, Vec3(4.0, 0.0, 4.0), Float32(1.2), Float32(2.0)))
+    var wverts = List[Vec3]()
+    wverts.append(Vec3(0.5, 0.0, 0.5))
+    wverts.append(Vec3(3.0, 0.0, 0.5))
+    wverts.append(Vec3(3.0, 0.0, 3.0))
+    wverts.append(Vec3(0.5, 0.0, 3.0))
+    _ = nav_live.mark_area(NavConvexVolume(wverts, Float32(-1.0), Float32(2.0), NAV_AREA_BRIDGE))
+    _ = ncache.mark_bounds_dirty(Vec3(0.0, -1.0, 0.0), Vec3(8.0, 2.0, 8.0))
+    var rebuilt1 = ncache.step_rebuild_sync(phys_nav, nav_live, max_tiles_override=1)
+    assert_equal(rebuilt1, 1)
+    var saw_bridge = False
+    var saw_carved = False
+    for pi in range(len(nav_live.polys)):
+        if nav_live.polys[pi].area == NAV_AREA_BRIDGE:
+            saw_bridge = True
+        if nav_live.polys[pi].area == NAV_AREA_NULL:
+            saw_carved = True
+    assert_true(saw_bridge, "Rebuilt tile must preserve NavConvexVolume NAV_AREA_BRIDGE")
+    # Center of obstacle (4, 0, 4) must either be carved (NAV_AREA_NULL) or removed from walkable contour
+    var center_poly = nav_live.find_nearest_poly(Vec3(4.0, 0.0, 4.0), Float32(0.4))[0]
+    assert_true(saw_carved or center_poly < 0 or nav_live.polys[center_poly].area == NAV_AREA_NULL)
+
+    # 5. #088 `EngineAppEnvAdapter` parallel isolation + vectorized shuffled-minibatch `VecPolicyTrainer`
+    var app0 = EngineApp(AppConfig(worker_threads=0))
+    var app1 = EngineApp(AppConfig(worker_threads=0))
+    var a_iso0 = EngineAppEnvAdapter(Int(Pointer(to=app0)), obs_dim=4, action_count=3, max_steps=16)
+    var a_iso1 = EngineAppEnvAdapter(Int(Pointer(to=app1)), obs_dim=4, action_count=3, max_steps=16)
+    var env_list = List[EngineAppEnvAdapter]()
+    env_list.append(a_iso0^)
+    env_list.append(a_iso1^)
+    var venv_iso = VecAgentEnv[EngineAppEnvAdapter].from_envs(env_list^, base_seed=55)
+    var trainer_d = VecPolicyTrainer(obs_dim=4, act_dim=3, hid_dim=16, minibatch_size=8)
+    var met_d = trainer_d.train_iteration(venv_iso, horizon=12, ppo_epochs=2, base_seed=101, pool_address=Int(Pointer(to=pool)))
+    assert_true(isfinite(met_d.policy_loss) and isfinite(met_d.value_loss) and isfinite(met_d.approx_kl))
+    assert_true(app0._step_frame_counter >= 12 and app1._step_frame_counter >= 12)
+
+    # Also test shared-app spinlock guard with JobPool parallel stepping
+    var app_shared = EngineApp(AppConfig(worker_threads=0))
+    var a_sh = EngineAppEnvAdapter(Int(Pointer(to=app_shared)), obs_dim=4, action_count=3, max_steps=16)
+    var venv_sh = VecAgentEnv[EngineAppEnvAdapter](a_sh, 2, base_seed=77)
+    assert_true(venv_sh.envs[0].is_shared_app and venv_sh.envs[0].guard_addr != 0)
+    var met_sh = trainer_d.train_iteration(venv_sh, horizon=8, ppo_epochs=2, base_seed=202, pool_address=Int(Pointer(to=pool)))
+    assert_true(isfinite(met_sh.policy_loss) and app_shared._step_frame_counter >= 16)
+
+    # Test shuffled-minibatch PPO update on continuous & hybrid ActionSpecs directly
+    var trainer_c = VecPolicyTrainer(obs_dim=4, act_dim=2, hid_dim=16, action_spec=ActionSpec.continuous(2), minibatch_size=8)
+    var n_steps_m = 12
+    var n_envs_m = 2
+    var n_tot = n_steps_m * n_envs_m
+    var obs_s = List[Float32](length=n_tot * 4, fill=Float32(0.25))
+    var c_acts = List[Float32](length=n_tot * 2, fill=Float32(0.1))
+    var old_lp = List[Float32](length=n_tot, fill=Float32(-1.2))
+    var rew_s = List[Float32](length=n_tot, fill=Float32(0.5))
+    var val_s = List[Float32](length=n_tot, fill=Float32(0.2))
+    var done_s = List[Bool](length=n_tot, fill=False)
+    var mc = trainer_c._ppo_update_continuous(obs_s, c_acts, old_lp, rew_s, val_s, done_s, 2, n_steps_m, n_envs_m, 2)
+    assert_true(isfinite(mc.policy_loss) and isfinite(mc.value_loss))
+
+    var trainer_h = VecPolicyTrainer(obs_dim=4, act_dim=5, hid_dim=16, action_spec=ActionSpec.hybrid(3, 2), minibatch_size=8)
+    var d_acts = List[Int](length=n_tot, fill=1)
+    var masks_h = List[List[Bool]](capacity=n_tot)
+    for _ in range(n_tot):
+        masks_h.append([True, True, True])
+    var mh = trainer_h._ppo_update_hybrid(obs_s, masks_h, d_acts, c_acts, old_lp, rew_s, val_s, done_s, 3, 2, n_steps_m, n_envs_m, 2)
+    assert_true(isfinite(mh.policy_loss) and isfinite(mh.value_loss))
+
+    pool.stop()
+    print("  v16-E #082/#084/#086/#087/#088: SIMD8/JobPool Quantized ONNX, Device-Resident TRELLIS, Unified EQS Parity, Sub-Polygon Nav Carving & Safe Parallel Minibatch PPO: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -2724,4 +3125,5 @@ def main() raises:
     test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs()
     test_v14e_native_fp16_cusurfobject_and_wide_attn()
     test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav()
+    test_v16e_onnx_trellis_eqs_nav_rl()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

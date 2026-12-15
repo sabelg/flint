@@ -23,8 +23,10 @@ from flint.ecs.world import comp_hash64
 from flint.nav.navmesh import (
     NAV_AREA_WALKABLE,
     NAV_FLAG_WALK,
+    NavConvexVolume,
     NavMesh,
     NavMeshConfig,
+    NavObstacle,
     NavPath,
     NavPoly,
     OFFMESH_CLIMB,
@@ -361,6 +363,8 @@ struct _TileBuildJobItem(Copyable, Movable):
     var tri_a: List[Vec3]
     var tri_b: List[Vec3]
     var tri_c: List[Vec3]
+    var obstacles: List[NavObstacle]
+    var area_volumes: List[NavConvexVolume]
     var out_polys: List[NavPoly]
     var out_breach_polys: Int
     var out_links: List[OffMeshLink]
@@ -376,6 +380,8 @@ struct _TileBuildJobItem(Copyable, Movable):
         self.tri_a = List[Vec3]()
         self.tri_b = List[Vec3]()
         self.tri_c = List[Vec3]()
+        self.obstacles = List[NavObstacle]()
+        self.area_volumes = List[NavConvexVolume]()
         self.out_polys = List[NavPoly]()
         self.out_breach_polys = 0
         self.out_links = List[OffMeshLink]()
@@ -393,9 +399,19 @@ struct _TileRebuildCtx(Movable):
 
 
 def _rebuild_tile_item(mut item: _TileBuildJobItem, nav_cfg: NavMeshConfig):
+    """Rebuilds one tile's voxel heightfield, applies overlapping `NavConvexVolume` area marks
+    and active `NavObstacle` span carving for true sub-polygon contour carving (`#087`), and
+    extracts the tile's owned walkable polygons."""
     if len(item.tri_a) == 0:
         return
     var local_nav = NavMesh.build_from_triangle_lists(item.tri_a, item.tri_b, item.tri_c, nav_cfg)
+    # Apply overlapping area volumes & active dynamic obstacles at voxel-span resolution
+    # BEFORE extracting polygons so obstacles carve true sub-polygon contours (`#087`).
+    for vi in range(len(item.area_volumes)):
+        _ = local_nav.mark_area(item.area_volumes[vi].copy())
+    for oi in range(len(item.obstacles)):
+        if item.obstacles[oi].active:
+            _ = local_nav.add_obstacle(item.obstacles[oi])
     var eps = Float32(0.05)
     for pi in range(len(local_nav.polys)):
         ref p = local_nav.polys[pi]
@@ -1363,6 +1379,27 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         self.last_rebuilt_this_frame = rebuilt
         return rebuilt
 
+    def _collect_tile_carvers(self, nav: NavMesh, mut item: _TileBuildJobItem):
+        """Populates `item.obstacles` and `item.area_volumes` with active carvers overlapping
+        this tile's padded XZ footprint for true sub-polygon contour carving (`#087`)."""
+        var pad = self.cfg.tile_pad_m + self.cfg.nav_cfg.walkable_radius
+        var px0 = item.x0 - pad
+        var pz0 = item.z0 - pad
+        var px1 = item.x1 + pad
+        var pz1 = item.z1 + pad
+        for oi in range(len(nav.obstacles)):
+            ref obs = nav.obstacles[oi]
+            if not obs.active:
+                continue
+            var ab = obs.world_aabb(self.cfg.nav_cfg.walkable_radius)
+            if _aabb_overlap_xz(px0, pz0, px1, pz1, ab[0].x, ab[0].z, ab[1].x, ab[1].z):
+                item.obstacles.append(obs)
+        for vi in range(len(nav.area_volumes)):
+            ref vol = nav.area_volumes[vi]
+            var ab = vol.world_aabb()
+            if _aabb_overlap_xz(px0, pz0, px1, pz1, ab[0].x, ab[0].z, ab[1].x, ab[1].z):
+                item.area_volumes.append(vol.copy())
+
     def step_rebuild(
         mut self,
         physics: PhysicsWorld,
@@ -1371,8 +1408,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         max_tiles_override: Int = 0,
     ) -> Int:
         """Advances one frame: dispatches up to `max_tiles_per_frame` highest-priority dirty
-        tiles across `pool` (`run_parallel_ctx`), generates breach polygons & `ParkourSolver`
-        `OffMeshLink`s, and stitches rebuilt tiles into `nav`."""
+        tiles across `pool` (`run_parallel_ctx`), generates carved polygons, breach polygons &
+        `ParkourSolver` `OffMeshLink`s, and stitches rebuilt tiles into `nav`."""
         self.frame_index += 1
         var budget = max_tiles_override if max_tiles_override > 0 else self.cfg.max_tiles_per_frame
         var picked = self._select_dirty_tiles(budget)
@@ -1390,6 +1427,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             self._extract_tile_triangles(
                 physics, item.x0, item.z0, item.x1, item.z1, item.tri_a, item.tri_b, item.tri_c
             )
+            self._collect_tile_carvers(nav, item)
             items.append(item^)
 
         if len(items) > 1:
@@ -1425,6 +1463,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             self._extract_tile_triangles(
                 physics, item.x0, item.z0, item.x1, item.z1, item.tri_a, item.tri_b, item.tri_c
             )
+            self._collect_tile_carvers(nav, item)
             items.append(item^)
 
         for i in range(len(items)):
