@@ -49,11 +49,7 @@ from flint.camera.plugin import (
     CameraOpticsPacket,
     CameraPlugin,
     VirtualCameraComponent,
-    from_aaa_physical_camera,
-    sync_aaa_physical_camera,
-    to_aaa_physical_camera,
 )
-from flint.render.aaa_post_tsr import AaaPhysicalCamera
 from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CAM_MODE_RAIL_DOLLY, CameraRig
 from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
 from flint.camera.vcam import (
@@ -2680,14 +2676,6 @@ def test_v11_e_netcode_saves_camera_bidi_cutover() raises:
         sensor_height_mm=Float32(24.0),
         aperture_blades=8,
     )
-    var aaa_proj = to_aaa_physical_camera(canon_lens, True)
-    assert_true(abs(aaa_proj.focal_length_mm - Float32(85.0)) < Float32(1.0e-3))
-    assert_true(abs(aaa_proj.aperture_fstop - Float32(1.8)) < Float32(1.0e-3))
-    assert_true(abs(aaa_proj.compute_ev100() - canon_lens.ev100()) < Float32(1.0e-3))
-    assert_equal(aaa_proj.diaphragm_blades, 8)
-    var roundtrip_lens = from_aaa_physical_camera(aaa_proj, Float32(36.0))
-    assert_true(abs(roundtrip_lens.focal_length_mm - Float32(85.0)) < Float32(1.0e-3))
-
     var cam_v11 = EngineApp(AppConfig(headless=True, worker_threads=0))
     cam_v11.add_plugin(TransformPlugin())
     cam_v11.add_plugin(CameraPlugin())
@@ -2699,9 +2687,11 @@ def test_v11_e_netcode_saves_camera_bidi_cutover() raises:
     _ = cam_v11.world.insert(ce11, vc11)
     cam_v11.step_one_frame(Float32(1.0 / 60.0))
     ref br11 = cam_v11.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
-    assert_true(abs(br11.aaa_camera.focal_length_mm - Float32(85.0)) < Float32(0.05))
-    assert_true(abs(br11.aaa_camera.aperture_fstop - Float32(1.8)) < Float32(0.05))
-    assert_true(abs(br11.aaa_camera.compute_ev100() - br11.brain.lens.ev100()) < Float32(0.05))
+    assert_true(br11.optics.use_physical_lens)
+    assert_true(abs(br11.optics.focal_length_mm - Float32(85.0)) < Float32(0.05))
+    assert_true(abs(br11.optics.aperture_fstop - Float32(1.8)) < Float32(0.05))
+    assert_equal(br11.brain.lens.aperture_blades, 8)
+    assert_true(abs(br11.optics.exposure_scale - br11.brain.lens.exposure_scale()) < Float32(0.05))
     cam_v11.shutdown()
 
     # ------------------------------------------------------------------

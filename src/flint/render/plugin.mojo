@@ -28,8 +28,9 @@ from flint.anim.skinning import (
     effective_method,
     fill_palette,
     matrix_rigid,
-    skin_vertex,
-    skin_vertex_8,
+    skin_mesh_position_exact,
+    skin_mesh_to_buffers_exact,
+    skin_mesh_vertex_exact,
 )
 from flint.assets.meshlet import AAA_VERTEX_BYTES, AAA_VERTEX_WORDS
 from flint.assets.model import NativeMesh, NativeModel, NativeSkin
@@ -1213,40 +1214,6 @@ def _skin_palette(
     return palette^
 
 
-def _skin_tangent_dir(
-    palette: List[Float32],
-    draw: SkinDraw,
-    p: Vec3,
-    t: Vec3,
-    center: Vec3,
-    joints_at: Int,
-    weights_at: Int,
-) -> Vec3:
-    """Transforms a bind-space tangent direction matching `draw.method` (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`)."""
-    if draw.method != SKIN_LBS:
-        return skin_vertex(draw, p, t, center, joints_at, weights_at)[1]
-    var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_at)
-    var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_at)
-    var acc = Vec3(0.0, 0.0, 0.0)
-    var total = Float32(0.0)
-    for k in range(4):
-        var w = weights[unsafe_offset=k]
-        var ji = Int(joints[unsafe_offset=k])
-        if w > Float32(0.0) and ji < draw.joint_count:
-            var m = ji * PALETTE_FLOATS
-            var tk = Vec3(
-                palette[m + 0] * t.x + palette[m + 1] * t.y + palette[m + 2] * t.z,
-                palette[m + 4] * t.x + palette[m + 5] * t.y + palette[m + 6] * t.z,
-                palette[m + 8] * t.x + palette[m + 9] * t.y + palette[m + 10] * t.z,
-            )
-            acc = acc + tk * w
-            total += w
-    if total <= Float32(1.0e-5):
-        return t
-    var l = acc.length()
-    return acc * (Float32(1.0) / l) if l > Float32(1.0e-6) else t
-
-
 def _skin_cpu_mesh_with_palette(
     mut renderer: ScalableRenderer,
     skin_entry: AaaSkinnedMeshEntry,
@@ -1257,7 +1224,7 @@ def _skin_cpu_mesh_with_palette(
     method: Int,
     morph_weights: List[Float32],
 ):
-    """Exact CPU affine / `SKIN_LBS` / `SKIN_COR` / `SKIN_DQS` skinning path for Tier 0 (full UInt16 joints)."""
+    """Exact 8-influence + morph-tangent CPU skinning path for Tier 0 (`#046`)."""
     var mid = skin_entry.mesh_entry.mesh_id
     if mid < 0 or mid >= len(renderer.cpu_meshes) or len(skin.joints) == 0:
         return
@@ -1269,85 +1236,18 @@ def _skin_cpu_mesh_with_palette(
     var vc = len(bind_pos) // 3
     if vc <= 0 or len(m.positions) < vc * 3:
         return
-    var palette = List[Float32](length=len(skin.joints) * PALETTE_FLOATS, fill=Float32(0.0))
-    var draw = SkinDraw()
-    draw.palette = Int(palette.unsafe_ptr())
-    draw.joint_count = len(skin.joints)
-    var rigid = fill_palette(draw.palette, skin, matrices, mesh_inverse)
-    var has_centers = len(bind_mesh.centers) == vc * 3
-    draw.method = effective_method(method, rigid, has_centers)
-    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4
-    var has_bind_nrm = len(bind_mesh.normals) >= vc * 3
-    var has_dst_nrm = len(m.normals) >= vc * 3
-    var targets = min(
-        len(morph_weights),
-        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
+    var out_tan = List[Float32]()
+    skin_mesh_to_buffers_exact(
+        bind_mesh,
+        skin,
+        matrices,
+        mesh_inverse,
+        method,
+        morph_weights,
+        m.positions,
+        m.normals,
+        out_tan,
     )
-    var has_mnrm = targets > 0 and len(bind_mesh.morph_normals) >= targets * vc * 3
-    var j_base = Int(bind_mesh.joints.unsafe_ptr())
-    var w_base = Int(bind_mesh.weights.unsafe_ptr())
-    var has_extra = bind_mesh.has_extra_influences()
-    var j8_tmp = List[UInt16](length=8, fill=UInt16(0))
-    var w8_tmp = List[Float32](length=8, fill=Float32(0.0))
-    for vi in range(vc):
-        var p = Vec3(bind_pos[vi * 3], bind_pos[vi * 3 + 1], bind_pos[vi * 3 + 2])
-        var n = (
-            Vec3(bind_mesh.normals[vi * 3], bind_mesh.normals[vi * 3 + 1], bind_mesh.normals[vi * 3 + 2])
-            if has_bind_nrm
-            else Vec3(0.0, 1.0, 0.0)
-        )
-        for j in range(targets):
-            var mw = morph_weights[j]
-            if mw == Float32(0.0):
-                continue
-            var offset = (j * vc + vi) * 3
-            p = p + Vec3(
-                bind_mesh.morph_positions[offset],
-                bind_mesh.morph_positions[offset + 1],
-                bind_mesh.morph_positions[offset + 2],
-            ) * mw
-            if has_mnrm:
-                n = n + Vec3(
-                    bind_mesh.morph_normals[offset],
-                    bind_mesh.morph_normals[offset + 1],
-                    bind_mesh.morph_normals[offset + 2],
-                ) * mw
-        if targets > 0 and has_mnrm:
-            var nl = n.length()
-            if nl > Float32(1.0e-6):
-                n = n * (Float32(1.0) / nl)
-        if not rigged:
-            m.positions[vi * 3] = p.x
-            m.positions[vi * 3 + 1] = p.y
-            m.positions[vi * 3 + 2] = p.z
-            if has_dst_nrm:
-                m.normals[vi * 3] = n.x
-                m.normals[vi * 3 + 1] = n.y
-                m.normals[vi * 3 + 2] = n.z
-            continue
-        var center = (
-            Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
-            if has_centers
-            else p
-        )
-        var res: Tuple[Vec3, Vec3]
-        if has_extra:
-            for k in range(4):
-                j8_tmp[k] = bind_mesh.joints[vi * 4 + k]
-                w8_tmp[k] = bind_mesh.weights[vi * 4 + k]
-                j8_tmp[4 + k] = bind_mesh.joints_extra[vi * 4 + k]
-                w8_tmp[4 + k] = bind_mesh.weights_extra[vi * 4 + k]
-            res = skin_vertex_8(draw, p, n, center, Int(j8_tmp.unsafe_ptr()), Int(w8_tmp.unsafe_ptr()))
-        else:
-            res = skin_vertex(draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
-        m.positions[vi * 3 + 0] = res[0].x
-        m.positions[vi * 3 + 1] = res[0].y
-        m.positions[vi * 3 + 2] = res[0].z
-        if has_dst_nrm:
-            m.normals[vi * 3 + 0] = res[1].x
-            m.normals[vi * 3 + 1] = res[1].y
-            m.normals[vi * 3 + 2] = res[1].z
-    _ = len(palette) + len(j8_tmp) + len(w8_tmp)
 
 
 def _pack_mesh_extra4_words(bind_mesh: NativeMesh) -> List[UInt32]:
@@ -1546,101 +1446,37 @@ def _skin_and_upload_vulkan_exact(
         var prev_rigid = fill_palette(prev_draw.palette, skin, prev_matrices, prev_mesh_inv)
         prev_draw.method = effective_method(method, prev_rigid, has_centers)
 
-    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4
-    var has_nrm = len(bind_mesh.normals) >= vc * 3
-    var has_tan = len(bind_mesh.tangents) >= vc * 4
-    var cur_targets = min(
-        len(cur_morphs),
-        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
-    )
-    var has_cmnrm = cur_targets > 0 and len(bind_mesh.morph_normals) >= cur_targets * vc * 3
     var use_prev_m = len(prev_morphs) > 0
-    var prev_m_len = len(prev_morphs) if use_prev_m else len(cur_morphs)
-    var prev_targets = min(
-        prev_m_len,
-        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // (vc * 3)),
-    )
-
-    var j_base = Int(bind_mesh.joints.unsafe_ptr())
-    var w_base = Int(bind_mesh.weights.unsafe_ptr())
+    var has_extra = bind_mesh.has_extra_influences()
+    var j8_tmp = List[UInt16](length=8, fill=UInt16(0))
+    var w8_tmp = List[Float32](length=8, fill=Float32(0.0))
     var first_v = skin_entry.mesh_entry.first_vertex
     var prev_pos_words = List[UInt32](length=vc * 3, fill=0)
     var has_cpu_mirror = mid < len(renderer.cpu_meshes) and len(renderer.cpu_meshes[mid].positions) >= vc * 3
     var has_cpu_nrm = has_cpu_mirror and len(renderer.cpu_meshes[mid].normals) >= vc * 3
 
     for vi in range(vc):
-        var bp = Vec3(bind_mesh.positions[vi * 3], bind_mesh.positions[vi * 3 + 1], bind_mesh.positions[vi * 3 + 2])
-        var bn = (
-            Vec3(bind_mesh.normals[vi * 3], bind_mesh.normals[vi * 3 + 1], bind_mesh.normals[vi * 3 + 2])
-            if has_nrm
-            else Vec3(0.0, 1.0, 0.0)
+        var cur_res = skin_mesh_vertex_exact(
+            bind_mesh, vi, vc, cur_draw, cur_morphs, has_extra, has_centers, j8_tmp, w8_tmp
         )
-        var bt: Vec3
-        if has_tan:
-            bt = Vec3(bind_mesh.tangents[vi * 4], bind_mesh.tangents[vi * 4 + 1], bind_mesh.tangents[vi * 4 + 2])
-        else:
-            var ref_v = Vec3(0.0, 0.0, 1.0) if abs(bn.y) > Float32(0.9) else Vec3(0.0, 1.0, 0.0)
-            bt = ref_v.cross(bn).normalized()
-
-        var p = bp
-        var n = bn
-        for mi in range(cur_targets):
-            var mw = cur_morphs[mi]
-            if mw == Float32(0.0):
-                continue
-            var off = (mi * vc + vi) * 3
-            p = p + Vec3(
-                bind_mesh.morph_positions[off],
-                bind_mesh.morph_positions[off + 1],
-                bind_mesh.morph_positions[off + 2],
-            ) * mw
-            if has_cmnrm:
-                n = n + Vec3(
-                    bind_mesh.morph_normals[off],
-                    bind_mesh.morph_normals[off + 1],
-                    bind_mesh.morph_normals[off + 2],
-                ) * mw
-        if cur_targets > 0 and has_cmnrm:
-            var nl = n.length()
-            if nl > Float32(1.0e-6):
-                n = n * (Float32(1.0) / nl)
-
-        var out_p = p
-        var out_n = n
-        var out_t = bt
-        var center = (
-            Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
-            if has_centers
-            else p
+        var out_p = cur_res[0]
+        var out_n = cur_res[1]
+        var out_t = cur_res[2]
+        var out_pp = (
+            skin_mesh_position_exact(
+                bind_mesh,
+                vi,
+                vc,
+                prev_draw,
+                prev_morphs if use_prev_m else cur_morphs,
+                has_extra,
+                has_centers,
+                j8_tmp,
+                w8_tmp,
+            )
+            if has_prev
+            else out_p
         )
-        if rigged:
-            var res = skin_vertex(cur_draw, p, n, center, j_base + vi * 8, w_base + vi * 16)
-            out_p = res[0]
-            out_n = res[1]
-            out_t = _skin_tangent_dir(cur_palette, cur_draw, p, bt, center, j_base + vi * 8, w_base + vi * 16)
-
-        var out_pp = out_p
-        if has_prev:
-            var pp = bp
-            for mi in range(prev_targets):
-                var mw = prev_morphs[mi] if use_prev_m else cur_morphs[mi]
-                if mw == Float32(0.0):
-                    continue
-                var off = (mi * vc + vi) * 3
-                pp = pp + Vec3(
-                    bind_mesh.morph_positions[off],
-                    bind_mesh.morph_positions[off + 1],
-                    bind_mesh.morph_positions[off + 2],
-                ) * mw
-            if rigged:
-                var p_center = (
-                    Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
-                    if has_centers
-                    else pp
-                )
-                out_pp = skin_vertex(prev_draw, pp, bn, p_center, j_base + vi * 8, w_base + vi * 16)[0]
-            else:
-                out_pp = pp
 
         var dst_w = (first_v + vi) * AAA_VERTEX_WORDS
         gpu.geom.vertex_words[dst_w + 0] = bitcast[DType.uint32](out_p.x)

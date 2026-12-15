@@ -10141,7 +10141,13 @@ struct FlintAaaVulkanRenderer(Movable):
                 dag_records = cooked[1].copy()
                 used_dag = entry.meshlet_count > 0
         if not used_dag:
-            entry = self.geom.append_mesh_reusing(mesh, material_id, build_lods=build_lods)
+            if allow_update and self.geom.packed_primary:
+                _ = self._ensure_unpacked_geometry_materialized(build_missing_blas=False)
+                self.geom.packed_primary = False
+                entry = self.geom.append_mesh_reusing(mesh, material_id, build_lods=build_lods)
+                self.geom.packed_primary = True
+            else:
+                entry = self.geom.append_mesh_reusing(mesh, material_id, build_lods=build_lods)
         if expand_bounds > Float32(0.0):
             for m_idx in range(entry.first_meshlet, entry.first_meshlet + entry.meshlet_count):
                 var w_rad = self.geom.meshlets[m_idx].radius + expand_bounds
@@ -10529,11 +10535,13 @@ struct FlintAaaVulkanRenderer(Movable):
         self.skin_bind_cursor = self.skin_arena.vertex_cursor
         self.skin_bone_cursor = self.skin_arena.bone_cursor
 
+        # Skinned meshes require exact 0..v_cnt-1 mutable 48 B/vert unpacked vertices in `buf_vertices` (#065)
+        if self.geom.packed_primary:
+            _ = self._ensure_unpacked_geometry_materialized(build_missing_blas=False)
+        var saved_packed_primary = self.geom.packed_primary
+        self.geom.packed_primary = False
         var entry = self.geom.append_mesh_reusing(mesh, material_id, build_lods=False)
-        if entry.vertex_count == 0 and entry.meshlet_count > 0:
-            # Skinned meshes require mutable 48 B/vert unpacked vertices in `buf_vertices` (#065)
-            _ = self.geom.materialize_unpacked_vertices()
-            entry = self.geom.meshes[entry.mesh_id].copy()
+        self.geom.packed_primary = saved_packed_primary
         var span = self.geom.mesh_spans[entry.mesh_id] if entry.mesh_id < len(self.geom.mesh_spans) else self.geom.last_written
         var v_words_before = span.first_vertex * AAA_VERTEX_WORDS
         var i_words_before = span.first_index

@@ -404,17 +404,21 @@ def fuzz_net(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def _load_corpus_seeds(prefix: String, suffix: String) -> List[List[UInt8]]:
-    """Loads committed deterministic seeds from `tests/fuzz_corpus/` matching `prefix` or `suffix`."""
+    """Loads committed deterministic seeds from `tests/fuzz_corpus/` and `tests/fuzz_seeds/`."""
     var seeds = List[List[UInt8]]()
-    var corpus_dir = "tests/fuzz_corpus"
-    var entries = list_directory(corpus_dir)
-    for i in range(len(entries)):
-        var name = entries[i]
-        var low = name.lower()
-        if (prefix.byte_length() > 0 and low.startswith(prefix)) or (suffix.byte_length() > 0 and low.endswith(suffix)):
-            var raw = read_bytes(corpus_dir + "/" + name)
-            if len(raw) > 0:
-                seeds.append(raw^)
+    var dirs = List[String]()
+    dirs.append("tests/fuzz_corpus")
+    dirs.append("tests/fuzz_seeds")
+    for di in range(len(dirs)):
+        var corpus_dir = dirs[di]
+        var entries = list_directory(corpus_dir)
+        for i in range(len(entries)):
+            var name = entries[i]
+            var low = name.lower()
+            if (prefix.byte_length() > 0 and low.startswith(prefix)) or (suffix.byte_length() > 0 and low.endswith(suffix)):
+                var raw = read_bytes(corpus_dir + "/" + name)
+                if len(raw) > 0:
+                    seeds.append(raw^)
     return seeds^
 
 

@@ -123,7 +123,7 @@ class TestFlintCliTemplatesAndDoctor(unittest.TestCase):
                     extra_inc = [str(proj)]
                 elif tmpl == "studio-game":
                     entry = proj / "src" / "main.mojo"
-                    extra_inc = [str(proj / "src")]
+                    extra_inc = [str(proj / "src"), str(proj / ".flint" / "packages")]
                 elif tmpl == "multiplayer-sandbox":
                     entry = proj / "src" / "main.mojo"
                     extra_inc = [str(proj / "src")]
