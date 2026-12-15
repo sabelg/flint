@@ -37,6 +37,7 @@ Client/server session features:
   (`net_peer_id_for_client`), announced to it with a reliable welcome message.
 """
 from std.collections import Dict, List
+from std.ffi import external_call
 from std.math import isfinite, max, min
 from std.reflection import reflect
 from flint.app.engine_app import (
@@ -58,7 +59,9 @@ from flint.core.jobs import JobPool
 from flint.core.math import Vec3, Quat
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
+    ComponentBitSet,
     Entity,
+    EntityRecord,
     ParallelCommands,
     STORAGE_TABLE,
     World,
@@ -105,13 +108,20 @@ from flint.net.replicator import (
 )
 from flint.net.rollback import (
     ROLLBACK_SNAPSHOT_MASK,
+    ROLLBACK_SNAPSHOT_RING,
     ClockPacer,
+    EcsColumnSpanBinding,
     EcsRollbackArena,
+    PhysicsFlatBodyState,
     PhysicsRollbackAdapter,
     RollbackInput,
     RollbackSession,
     RollbackWorld,
+    SnapshotReader,
     VisualSmoother,
+    _ChunkSnapshotMeta,
+    _CustomBinColSnapshot,
+    _SparseSetSnapshot,
 )
 from flint.net.room import (
     ROOM_MAX_DYNAMIC_PEERS,
@@ -127,6 +137,7 @@ from flint.net.virtual_sim import VirtualEndpoint
 from flint.net.voip import VoipChannelPacket, VoipPeerAoi, filter_voip_aoi_recipients
 from flint.net.ws_transport import WebBridgeGateway, WsTransport
 from flint.audio.voip_plugin import VoipRuntimeResource
+from flint.physics.events import CachedContact
 from flint.physics.plugin import RigidBodyComponent
 from flint.physics.world import PhysicsWorld
 from flint.scene.scene import ComponentRegistry
@@ -1247,6 +1258,9 @@ struct RollbackStepEntry(Copyable, Movable):
     var active: Bool
 
 
+comptime _DRIVER_SNAPSHOT_MAGIC: UInt32 = 0x53565244  # "DRVS"
+
+
 struct RollbackDriverResource(Resource, Movable):
     """Zero-allocation ECS + Physics rollback driver (`EcsRollbackArena` + `PhysicsRollbackAdapter`)
     built on a flat value/handle-based resimulation step table (zero raw `_StageGraph` pointer
@@ -1264,12 +1278,19 @@ struct RollbackDriverResource(Resource, Movable):
     var current_tick: Int
     var last_captured_tick: Int
     var last_ecs_hash: UInt64
+    var last_physics_hash: UInt64
+    var last_combined_hash: UInt64
+    var has_physics_world: Bool
+    var slot_combined_ticks: List[Int]
+    var slot_combined_hashes: List[UInt64]
     var pending_restore_tick: Int
     var pending_resim_end_tick: Int
     var ecs_captures: Int
     var physics_captures: Int
     var ecs_restores: Int
     var physics_restores: Int
+    var snapshot_blobs_written: Int
+    var snapshot_blobs_loaded: Int
     # Flat value/handle-based multi-tick resimulation step table & buffered per-tick inputs (`#092`)
     var input_history: Dict[Int, List[UInt8]]
     var resim_steps: List[RollbackStepEntry]
@@ -1292,12 +1313,19 @@ struct RollbackDriverResource(Resource, Movable):
         self.current_tick = 0
         self.last_captured_tick = -1
         self.last_ecs_hash = UInt64(0)
+        self.last_physics_hash = UInt64(0)
+        self.last_combined_hash = UInt64(0)
+        self.has_physics_world = False
+        self.slot_combined_ticks = List[Int](length=ROLLBACK_SNAPSHOT_RING, fill=-1)
+        self.slot_combined_hashes = List[UInt64](length=ROLLBACK_SNAPSHOT_RING, fill=UInt64(0))
         self.pending_restore_tick = -1
         self.pending_resim_end_tick = -1
         self.ecs_captures = 0
         self.physics_captures = 0
         self.ecs_restores = 0
         self.physics_restores = 0
+        self.snapshot_blobs_written = 0
+        self.snapshot_blobs_loaded = 0
         self.input_history = Dict[Int, List[UInt8]]()
         self.resim_steps = List[RollbackStepEntry]()
         self.next_step_handle = 1
@@ -1383,21 +1411,60 @@ struct RollbackDriverResource(Resource, Movable):
         self.pending_restore_tick = tick
         self.pending_resim_end_tick = resim_through_tick
 
+    @staticmethod
+    def _combine_hashes(ecs_h: UInt64, phys_h: UInt64) -> UInt64:
+        if phys_h == UInt64(0):
+            return ecs_h if ecs_h != UInt64(0) else UInt64(1)
+        var combined = mix64(ecs_h ^ mix64(phys_h ^ UInt64(0x504859535F524235)))
+        return combined if combined != UInt64(0) else UInt64(1)
+
+    def state_hash_for_tick(self, tick: Int) -> UInt64:
+        """Returns the real combined ECS (+ Physics when present) checksum for `tick` (`#092`)."""
+        if tick >= 0:
+            var s = tick & ROLLBACK_SNAPSHOT_MASK
+            if (
+                s < len(self.slot_combined_ticks)
+                and self.slot_combined_ticks[s] == tick
+                and self.slot_combined_hashes[s] != UInt64(0)
+            ):
+                return self.slot_combined_hashes[s]
+            var aslot = self.ecs_arena._slot_index(tick)
+            if self.ecs_arena.slot_ticks[aslot] == tick and self.ecs_arena.slot_hashes[aslot] != UInt64(0):
+                var eh = self.ecs_arena.slot_hashes[aslot]
+                var ph = UInt64(0)
+                if self.has_physics_world and self.physics_adapter.flat_ring[s].tick == tick:
+                    ph = self.physics_adapter._hash_flat_ring_slot(tick)
+                return Self._combine_hashes(eh, ph)
+        if self.last_combined_hash != UInt64(0):
+            return self.last_combined_hash
+        return self.last_ecs_hash
+
     def capture_tick(
         mut self,
         tick: Int,
         mut world: World,
         pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
     ) -> Bool:
-        """Captures `World` flat snapshot (POD columns, topology, `has_custom_bin`, `sparse_sets`) and `PhysicsWorld` at `tick`."""
+        """Captures `World` flat snapshot (POD columns, topology, `has_custom_bin`, `sparse_sets`) and
+        `PhysicsWorld` at `tick`, computing the combined ECS + Physics state checksum (`#092`)."""
         var h = self.ecs_arena.save_flat_snapshot(tick, world)
         self.last_ecs_hash = h
         self.last_captured_tick = tick
         self.current_tick = tick
         self.ecs_captures += 1
+        var phys_h = UInt64(0)
         if pw_opt:
+            self.has_physics_world = True
             self.physics_adapter.capture_flat_ring_from(tick, pw_opt.value()[unsafe_offset=0])
             self.physics_captures += 1
+            phys_h = self.physics_adapter._hash_flat_ring_slot(tick)
+        self.last_physics_hash = phys_h
+        var combined = Self._combine_hashes(h, phys_h)
+        self.last_combined_hash = combined
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        if s < len(self.slot_combined_ticks):
+            self.slot_combined_ticks[s] = tick
+            self.slot_combined_hashes[s] = combined
         return True
 
     def restore_now(
@@ -1412,6 +1479,7 @@ struct RollbackDriverResource(Resource, Movable):
             self.ecs_restores += 1
         var ok_phys = True
         if pw_opt:
+            self.has_physics_world = True
             ok_phys = self.physics_adapter.restore_flat_ring_into(
                 tick, pw_opt.value()[unsafe_offset=0]
             )
@@ -1419,7 +1487,471 @@ struct RollbackDriverResource(Resource, Movable):
                 self.physics_restores += 1
         if ok_ecs:
             self.current_tick = tick
+            var aslot = self.ecs_arena._slot_index(tick)
+            if self.ecs_arena.slot_ticks[aslot] == tick:
+                self.last_ecs_hash = self.ecs_arena.slot_hashes[aslot]
+            var s = tick & ROLLBACK_SNAPSHOT_MASK
+            if pw_opt and self.physics_adapter.flat_ring[s].tick == tick:
+                self.last_physics_hash = self.physics_adapter._hash_flat_ring_slot(tick)
+            elif not pw_opt:
+                self.last_physics_hash = UInt64(0)
+            self.last_combined_hash = Self._combine_hashes(self.last_ecs_hash, self.last_physics_hash)
+            if s < len(self.slot_combined_ticks):
+                self.slot_combined_ticks[s] = tick
+                self.slot_combined_hashes[s] = self.last_combined_hash
         return ok_ecs and ok_phys
+
+    def write_snapshot_blob(self, tick: Int, mut writer: BlobWriter):
+        """Serializes `EcsRollbackArena` + optional `PhysicsRollbackAdapter` flat slot at `tick`
+        into `writer` for `RollbackSession` resync & replay keyframes (`#092`)."""
+        var eff_tick = tick if tick >= 0 else (self.last_captured_tick if self.last_captured_tick >= 0 else self.current_tick)
+        var aslot = self.ecs_arena._slot_index(eff_tick)
+        var has_ecs = eff_tick >= 0 and self.ecs_arena.slot_ticks[aslot] == eff_tick
+        var pslot = eff_tick & ROLLBACK_SNAPSHOT_MASK
+        var has_phys = self.has_physics_world and eff_tick >= 0 and self.physics_adapter.flat_ring[pslot].tick == eff_tick
+        var ecs_h = self.ecs_arena.slot_hashes[aslot] if has_ecs else self.last_ecs_hash
+        var phys_h = self.physics_adapter._hash_flat_ring_slot(eff_tick) if has_phys else UInt64(0)
+        var comb_h = Self._combine_hashes(ecs_h, phys_h)
+
+        writer.u32(_DRIVER_SNAPSHOT_MAGIC)
+        writer.u32(UInt32(1))
+        writer.integer(eff_tick)
+        writer.u64(ecs_h)
+        writer.u64(phys_h)
+        writer.u64(comb_h)
+        writer.boolean(has_ecs)
+        writer.boolean(has_phys)
+
+        if has_ecs:
+            var raw_len = self.ecs_arena.slot_raw_lengths[aslot]
+            var raw_base = aslot * self.ecs_arena.raw_slot_capacity
+            writer.integer(raw_len)
+            if raw_len > 0:
+                writer.write_bytes_raw(Int(self.ecs_arena.raw_flat.unsafe_ptr()) + raw_base, raw_len)
+            ref bindings = self.ecs_arena.slot_bindings[aslot]
+            writer.integer(len(bindings))
+            for bi in range(len(bindings)):
+                var bd = bindings[bi]
+                writer.integer(bd.arch_idx)
+                writer.integer(bd.chunk_idx)
+                writer.integer(bd.col_idx)
+                writer.integer(bd.comp_type_id)
+                writer.integer(bd.byte_offset_in_slot)
+                writer.integer(bd.byte_len)
+                writer.integer(bd.row_count)
+
+            ref topo = self.ecs_arena.slot_topologies[aslot]
+            writer.boolean(topo.valid)
+            writer.integer(topo.live_entities)
+            writer.integer(len(topo.entities))
+            for ei in range(len(topo.entities)):
+                ref er = topo.entities[ei]
+                writer.u32(er.generation)
+                writer.boolean(er.alive)
+                writer.integer(Int(er.archetype_id))
+                writer.integer(Int(er.chunk_idx))
+                writer.integer(Int(er.row_in_chunk))
+                writer.u64(er.sparse_mask.w0)
+                writer.u64(er.sparse_mask.w1)
+                writer.u64(er.sparse_mask.w2)
+                writer.u64(er.sparse_mask.w3)
+                writer.integer(len(er.sparse_mask.overflow))
+                for oi in range(len(er.sparse_mask.overflow)):
+                    writer.u64(er.sparse_mask.overflow[oi])
+            writer.integer(len(topo.free_indices))
+            for fi in range(len(topo.free_indices)):
+                writer.u32(topo.free_indices[fi])
+            writer.integer(topo.chunk_count)
+            for ci in range(topo.chunk_count):
+                ref cm = topo.chunks[ci]
+                writer.integer(cm.arch_idx)
+                writer.integer(cm.chunk_idx)
+                writer.integer(cm.row_count)
+                writer.integer(len(cm.entities))
+                for cei in range(len(cm.entities)):
+                    writer.u64(cm.entities[cei].to_bits())
+            writer.integer(topo.custom_bin_count)
+            for cbi in range(topo.custom_bin_count):
+                ref cb = topo.custom_bins[cbi]
+                writer.integer(cb.arch_idx)
+                writer.integer(cb.chunk_idx)
+                writer.integer(cb.col_idx)
+                writer.integer(cb.comp_type_id)
+                writer.integer(cb.row_count)
+                writer.integer(len(cb.payload))
+                if len(cb.payload) > 0:
+                    writer.write_bytes_raw(Int(cb.payload.unsafe_ptr()), len(cb.payload))
+            writer.integer(topo.sparse_set_count)
+            for ssi in range(topo.sparse_set_count):
+                ref ss = topo.sparse_sets[ssi]
+                writer.integer(ss.sparse_idx)
+                writer.integer(ss.comp_type_id)
+                writer.integer(ss.elem_size)
+                writer.integer(ss.dense_count)
+                writer.integer(ss.raw_data_offset)
+                writer.integer(ss.raw_data_len)
+                for di in range(ss.dense_count):
+                    writer.u64(ss.dense_entities[di].to_bits())
+                    writer.u32(ss.changed_ticks[di] if di < len(ss.changed_ticks) else UInt32(0))
+                writer.integer(len(ss.custom_bin_payload))
+                if len(ss.custom_bin_payload) > 0:
+                    writer.write_bytes_raw(Int(ss.custom_bin_payload.unsafe_ptr()), len(ss.custom_bin_payload))
+
+        if has_phys:
+            ref pf = self.physics_adapter.flat_ring[pslot]
+            writer.f32(pf.time_s)
+            writer.integer(pf.body_count)
+            for bi in range(pf.body_count):
+                var fb = pf.bodies[bi]
+                writer.vec3(fb.pos)
+                writer.quat(fb.rot)
+                writer.vec3(fb.linear_vel)
+                writer.vec3(fb.angular_vel)
+                writer.vec3(fb.force_accum)
+                writer.vec3(fb.torque_accum)
+                writer.boolean(fb.awake)
+                writer.integer(fb.sleep_ticks)
+                writer.boolean(fb.in_water)
+                writer.integer(fb.water_volume_id)
+                writer.boolean(fb.active)
+            writer.integer(pf.cache_next_id)
+            writer.integer(len(pf.cache_entries))
+            for ci in range(len(pf.cache_entries)):
+                ref c = pf.cache_entries[ci]
+                writer.integer(c.a)
+                writer.integer(c.b)
+                writer.integer(c.feature)
+                writer.integer(c.id)
+                writer.integer(c.ticks)
+                writer.vec3(c.normal)
+                writer.vec3(c.anchor)
+                writer.f32(c.impulse)
+                writer.vec3(c.tangent)
+                writer.boolean(c.seen)
+            writer.integer(len(pf.touching_a))
+            for ti in range(len(pf.touching_a)):
+                writer.integer(pf.touching_a[ti])
+                writer.integer(pf.touching_b[ti])
+            writer.integer(len(pf.island_labels))
+            for li in range(len(pf.island_labels)):
+                writer.integer(pf.island_labels[li])
+            writer.integer(len(pf.island_link_a))
+            for lki in range(len(pf.island_link_a)):
+                writer.integer(pf.island_link_a[lki])
+                writer.integer(pf.island_link_b[lki])
+            writer.integer(len(pf.island_pending))
+            for pi in range(len(pf.island_pending)):
+                writer.integer(pf.island_pending[pi])
+            writer.integer(pf.island_splits)
+            writer.integer(pf.island_merges)
+            writer.integer(len(pf.graph_keys))
+            for gi in range(len(pf.graph_keys)):
+                writer.integer(pf.graph_keys[gi])
+                writer.integer(pf.graph_colours[gi])
+            writer.integer(pf.graph_overflow)
+            writer.integer(pf.graph_used)
+
+    def read_snapshot_blob(
+        mut self,
+        addr: Int,
+        length: Int,
+        world_opt: Optional[Pointer[World, MutAnyOrigin]] = None,
+        pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
+    ) -> Tuple[Bool, Int]:
+        """Restores an `EcsRollbackArena` + optional `PhysicsRollbackAdapter` snapshot slot from
+        `(addr, length)` and applies it into `world_opt`/`pw_opt` when provided (`#092`).
+        Returns `(ok, snap_tick)`."""
+        if addr == 0 or length < 42:
+            return (False, -1)
+        var r = SnapshotReader(addr, length)
+        var magic = r.u32()
+        var ver = r.u32()
+        if r.failed or magic != _DRIVER_SNAPSHOT_MAGIC or ver != UInt32(1):
+            return (False, -1)
+        var snap_tick = r.integer()
+        var ecs_h = r.u64()
+        var phys_h = r.u64()
+        var comb_h = r.u64()
+        var has_ecs = r.boolean()
+        var has_phys = r.boolean()
+        if r.failed or snap_tick < 0:
+            return (False, -1)
+
+        var aslot = self.ecs_arena._slot_index(snap_tick)
+        var pslot = snap_tick & ROLLBACK_SNAPSHOT_MASK
+
+        if has_ecs:
+            var raw_len = r.integer()
+            if r.failed or raw_len < 0 or raw_len > r.remaining():
+                return (False, -1)
+            self.ecs_arena.ensure_raw_capacity(max(64, raw_len))
+            var raw_base = aslot * self.ecs_arena.raw_slot_capacity
+            if raw_len > 0:
+                _ = external_call["memcpy", Int](
+                    Int(self.ecs_arena.raw_flat.unsafe_ptr()) + raw_base,
+                    r.addr + r.offset,
+                    raw_len,
+                )
+                r.offset += raw_len
+            self.ecs_arena.slot_raw_lengths[aslot] = raw_len
+
+            var n_bind = r.integer()
+            if r.failed or n_bind < 0 or n_bind > 65536:
+                return (False, -1)
+            ref sb = self.ecs_arena.slot_bindings[aslot]
+            sb.clear()
+            for _ in range(n_bind):
+                var ai = r.integer()
+                var chi = r.integer()
+                var coi = r.integer()
+                var tid = r.integer()
+                var boff = r.integer()
+                var blen = r.integer()
+                var rcnt = r.integer()
+                if r.failed:
+                    return (False, -1)
+                sb.append(EcsColumnSpanBinding(ai, chi, coi, tid, boff, blen, rcnt))
+
+            ref topo = self.ecs_arena.slot_topologies[aslot]
+            topo.valid = r.boolean()
+            topo.live_entities = r.integer()
+            var n_ent = r.integer()
+            if r.failed or n_ent < 0 or n_ent > 1_048_576:
+                return (False, -1)
+            topo.entities.clear()
+            for _ in range(n_ent):
+                var gen = r.u32()
+                var alive = r.boolean()
+                var arch_id = Int32(r.integer())
+                var ch_idx = Int32(r.integer())
+                var row_i = Int32(r.integer())
+                var w0 = r.u64()
+                var w1 = r.u64()
+                var w2 = r.u64()
+                var w3 = r.u64()
+                var n_ov = r.integer()
+                if r.failed or n_ov < 0 or n_ov > 4096:
+                    return (False, -1)
+                var bs = ComponentBitSet(w0, w1, w2, w3)
+                for _ in range(n_ov):
+                    bs.overflow.append(r.u64())
+                if r.failed:
+                    return (False, -1)
+                topo.entities.append(EntityRecord(gen, alive, arch_id, ch_idx, row_i, bs^))
+
+            var n_free = r.integer()
+            if r.failed or n_free < 0 or n_free > 1_048_576:
+                return (False, -1)
+            topo.free_indices.clear()
+            for _ in range(n_free):
+                topo.free_indices.append(r.u32())
+
+            var n_ch = r.integer()
+            if r.failed or n_ch < 0 or n_ch > 65536:
+                return (False, -1)
+            topo.chunk_count = n_ch
+            for ci in range(n_ch):
+                var ai = r.integer()
+                var chi = r.integer()
+                var rc = r.integer()
+                var n_ce = r.integer()
+                if r.failed or n_ce < 0 or n_ce > 1_048_576:
+                    return (False, -1)
+                if ci >= len(topo.chunks):
+                    topo.chunks.append(_ChunkSnapshotMeta(ai, chi, rc))
+                ref cm = topo.chunks[ci]
+                cm.arch_idx = ai
+                cm.chunk_idx = chi
+                cm.row_count = rc
+                cm.entities.clear()
+                for _ in range(n_ce):
+                    cm.entities.append(Entity.from_bits(r.u64()))
+                if r.failed:
+                    return (False, -1)
+
+            var n_cb = r.integer()
+            if r.failed or n_cb < 0 or n_cb > 65536:
+                return (False, -1)
+            topo.custom_bin_count = n_cb
+            for cbi in range(n_cb):
+                var ai = r.integer()
+                var chi = r.integer()
+                var coi = r.integer()
+                var tid = r.integer()
+                var rc = r.integer()
+                var plen = r.integer()
+                if r.failed or plen < 0 or plen > r.remaining():
+                    return (False, -1)
+                if cbi >= len(topo.custom_bins):
+                    topo.custom_bins.append(_CustomBinColSnapshot(ai, chi, coi, tid, rc))
+                ref cb = topo.custom_bins[cbi]
+                cb.arch_idx = ai
+                cb.chunk_idx = chi
+                cb.col_idx = coi
+                cb.comp_type_id = tid
+                cb.row_count = rc
+                cb.payload.resize(unsafe_uninit_length=plen)
+                if plen > 0:
+                    _ = external_call["memcpy", Int](
+                        Int(cb.payload.unsafe_ptr()),
+                        r.addr + r.offset,
+                        plen,
+                    )
+                    r.offset += plen
+
+            var n_ss = r.integer()
+            if r.failed or n_ss < 0 or n_ss > 65536:
+                return (False, -1)
+            topo.sparse_set_count = n_ss
+            for ssi in range(n_ss):
+                var si = r.integer()
+                var tid = r.integer()
+                var esz = r.integer()
+                var dcnt = r.integer()
+                var roff = r.integer()
+                var rlen = r.integer()
+                if r.failed or dcnt < 0 or dcnt > 1_048_576:
+                    return (False, -1)
+                if ssi >= len(topo.sparse_sets):
+                    topo.sparse_sets.append(_SparseSetSnapshot())
+                ref ss = topo.sparse_sets[ssi]
+                ss.sparse_idx = si
+                ss.comp_type_id = tid
+                ss.elem_size = esz
+                ss.dense_count = dcnt
+                ss.raw_data_offset = roff
+                ss.raw_data_len = rlen
+                ss.dense_entities.clear()
+                ss.changed_ticks.clear()
+                for _ in range(dcnt):
+                    ss.dense_entities.append(Entity.from_bits(r.u64()))
+                    ss.changed_ticks.append(r.u32())
+                var cplen = r.integer()
+                if r.failed or cplen < 0 or cplen > r.remaining():
+                    return (False, -1)
+                ss.custom_bin_payload.resize(unsafe_uninit_length=cplen)
+                if cplen > 0:
+                    _ = external_call["memcpy", Int](
+                        Int(ss.custom_bin_payload.unsafe_ptr()),
+                        r.addr + r.offset,
+                        cplen,
+                    )
+                    r.offset += cplen
+
+            self.ecs_arena.slot_ticks[aslot] = snap_tick
+            self.ecs_arena.slot_hashes[aslot] = ecs_h if ecs_h != UInt64(0) else UInt64(1)
+
+        if has_phys:
+            var time_s = r.f32()
+            var nb = r.integer()
+            if r.failed or nb < 0 or nb > 65536:
+                return (False, -1)
+            ref pf = self.physics_adapter.flat_ring[pslot]
+            if nb > len(pf.bodies):
+                pf.bodies.resize(nb, PhysicsFlatBodyState())
+            pf.tick = snap_tick
+            pf.time_s = time_s
+            pf.body_count = nb
+            for bi in range(nb):
+                var pos = r.vec3()
+                var rot = r.quat()
+                var lv = r.vec3()
+                var av = r.vec3()
+                var fa = r.vec3()
+                var ta = r.vec3()
+                var awk = r.boolean()
+                var slp = r.integer()
+                var inw = r.boolean()
+                var wvid = r.integer()
+                var act = r.boolean()
+                if r.failed:
+                    return (False, -1)
+                pf.bodies[bi] = PhysicsFlatBodyState(
+                    pos, rot, lv, av, fa, ta, awk, slp, inw, wvid, act
+                )
+            pf.cache_next_id = r.integer()
+            var nc = r.integer()
+            if r.failed or nc < 0 or nc > 65536:
+                return (False, -1)
+            pf.cache_entries.clear()
+            for _ in range(nc):
+                var ca = r.integer()
+                var cb = r.integer()
+                var cf = r.integer()
+                var cid = r.integer()
+                var ct = r.integer()
+                var cn = r.vec3()
+                var can = r.vec3()
+                var cimp = r.f32()
+                var ctan = r.vec3()
+                var cseen = r.boolean()
+                if r.failed:
+                    return (False, -1)
+                var cc = CachedContact(ca, cb, cf, cid, cn, can, cimp)
+                cc.ticks = ct
+                cc.tangent = ctan
+                cc.seen = cseen
+                pf.cache_entries.append(cc)
+            var nt = r.integer()
+            if r.failed or nt < 0 or nt > 65536:
+                return (False, -1)
+            pf.touching_a.clear()
+            pf.touching_b.clear()
+            for _ in range(nt):
+                pf.touching_a.append(r.integer())
+                pf.touching_b.append(r.integer())
+            var nl = r.integer()
+            if r.failed or nl < 0 or nl > 65536:
+                return (False, -1)
+            pf.island_labels.clear()
+            for _ in range(nl):
+                pf.island_labels.append(r.integer())
+            var nlk = r.integer()
+            if r.failed or nlk < 0 or nlk > 65536:
+                return (False, -1)
+            pf.island_link_a.clear()
+            pf.island_link_b.clear()
+            for _ in range(nlk):
+                pf.island_link_a.append(r.integer())
+                pf.island_link_b.append(r.integer())
+            var np = r.integer()
+            if r.failed or np < 0 or np > 65536:
+                return (False, -1)
+            pf.island_pending.clear()
+            for _ in range(np):
+                pf.island_pending.append(r.integer())
+            pf.island_splits = r.integer()
+            pf.island_merges = r.integer()
+            var ng = r.integer()
+            if r.failed or ng < 0 or ng > 65536:
+                return (False, -1)
+            pf.graph_keys.clear()
+            pf.graph_colours.clear()
+            for _ in range(ng):
+                pf.graph_keys.append(r.integer())
+                pf.graph_colours.append(r.integer())
+            pf.graph_overflow = r.integer()
+            pf.graph_used = r.integer()
+            if r.failed:
+                return (False, -1)
+            self.has_physics_world = True
+
+        self.last_ecs_hash = ecs_h
+        self.last_physics_hash = phys_h
+        self.last_combined_hash = comb_h if comb_h != UInt64(0) else Self._combine_hashes(ecs_h, phys_h)
+        self.last_captured_tick = snap_tick
+        self.current_tick = snap_tick
+        if pslot < len(self.slot_combined_ticks):
+            self.slot_combined_ticks[pslot] = snap_tick
+            self.slot_combined_hashes[pslot] = self.last_combined_hash
+        self.snapshot_blobs_loaded += 1
+
+        if world_opt:
+            _ = self.restore_now(snap_tick, world_opt.value()[unsafe_offset=0], pw_opt)
+        elif has_phys and pw_opt:
+            if self.physics_adapter.restore_flat_ring_into(snap_tick, pw_opt.value()[unsafe_offset=0]):
+                self.physics_restores += 1
+        return (True, snap_tick)
 
 
 struct PredictionResource[InputT: RollbackInput](Resource, Movable):
@@ -3480,31 +4012,83 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
 # ---------------------------------------------------------------------------
 
 struct _DriverBridgeRollbackWorld[InputT: RollbackInput](RollbackWorld, Movable):
-    """Lightweight `RollbackWorld` bridge used by `NetRollbackPlugin[InputT]` in `STAGE_FIRST`
-    to harvest misprediction restore ticks and canonical per-tick `InputT` slices from
-    `RollbackSession[InputT].poll_network` without double-stepping the ECS `World` (`#092`)."""
+    """Real `RollbackWorld` bridge used by `NetRollbackPlugin[InputT]` in `STAGE_FIRST`
+    to harvest misprediction restore ticks, canonical per-tick `InputT` slices, real combined
+    ECS+Physics checksums, and full `EcsRollbackArena` + `PhysicsRollbackAdapter` snapshots
+    for `RollbackSession[InputT]` desync detection & authoritative resync (`#092`)."""
     var rb_addr: Int
+    var world_addr: Int
+    var pw_addr: Int
     var restore_tick: Int
     var last_step_tick: Int
+    var snapshot_loads: Int
 
-    def __init__(out self, rb_addr: Int):
+    def __init__(out self, rb_addr: Int, world_addr: Int = 0, pw_addr: Int = 0):
         self.rb_addr = rb_addr
+        self.world_addr = world_addr
+        self.pw_addr = pw_addr
         self.restore_tick = -1
         self.last_step_tick = -1
+        self.snapshot_loads = 0
 
     def save_snapshot(self, mut writer: BlobWriter):
-        _ = writer
+        """Serializes the current `RollbackDriverResource` (`EcsRollbackArena` + optional
+        `PhysicsRollbackAdapter`) snapshot slot into `writer` (`#092`)."""
+        if self.rb_addr == 0:
+            return
+        ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
+            unsafe_from_address=self.rb_addr
+        )[unsafe_offset=0]
+        var tick = rb.last_captured_tick if rb.last_captured_tick >= 0 else rb.current_tick
+        if rb.last_captured_tick < 0 and self.world_addr != 0:
+            ref w = Pointer[World, MutAnyOrigin](unsafe_from_address=self.world_addr)[unsafe_offset=0]
+            var pw_opt = (
+                Optional[Pointer[PhysicsWorld, MutAnyOrigin]](
+                    Pointer[PhysicsWorld, MutAnyOrigin](unsafe_from_address=self.pw_addr)
+                )
+                if self.pw_addr != 0
+                else None
+            )
+            tick = max(0, rb.current_tick)
+            _ = rb.capture_tick(tick, w, pw_opt)
+        rb.write_snapshot_blob(tick, writer)
+        rb.snapshot_blobs_written += 1
 
     def load_snapshot(mut self, addr: Int, length: Int):
-        _ = addr
-        _ = length
+        """Restores `EcsRollbackArena` + optional `PhysicsRollbackAdapter` slot from `(addr, length)`,
+        applying directly into `World`/`PhysicsWorld` when bound or queueing restore (`#092`)."""
+        if self.rb_addr == 0 or addr == 0 or length <= 0:
+            return
+        ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
+            unsafe_from_address=self.rb_addr
+        )[unsafe_offset=0]
+        var world_opt = (
+            Optional[Pointer[World, MutAnyOrigin]](
+                Pointer[World, MutAnyOrigin](unsafe_from_address=self.world_addr)
+            )
+            if self.world_addr != 0
+            else None
+        )
+        var pw_opt = (
+            Optional[Pointer[PhysicsWorld, MutAnyOrigin]](
+                Pointer[PhysicsWorld, MutAnyOrigin](unsafe_from_address=self.pw_addr)
+            )
+            if self.pw_addr != 0
+            else None
+        )
+        var res = rb.read_snapshot_blob(addr, length, world_opt, pw_opt)
+        if res[0]:
+            self.snapshot_loads += 1
+            if self.world_addr == 0 and res[1] >= 0:
+                rb.request_restore(res[1], res[1])
 
     def save_flat_snapshot(mut self, tick: Int) -> Tuple[Bool, UInt64]:
         if self.rb_addr != 0:
             ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
                 unsafe_from_address=self.rb_addr
             )[unsafe_offset=0]
-            return (True, rb.last_ecs_hash if rb.last_ecs_hash != UInt64(0) else UInt64(tick + 1))
+            var h = rb.state_hash_for_tick(tick)
+            return (True, h if h != UInt64(0) else UInt64(tick + 1))
         return (True, UInt64(tick + 1))
 
     def load_flat_snapshot(mut self, tick: Int) -> Bool:
@@ -3526,6 +4110,21 @@ struct _DriverBridgeRollbackWorld[InputT: RollbackInput](RollbackWorld, Movable)
         rb.record_tick_input(
             tick, RollbackStepInputBuffer[Self.InputT].encode_tick_inputs(slice)
         )
+
+
+def _sync_session_snapshot_hashes[InputT: RollbackInput](
+    mut sess: RollbackSession[InputT], rb: RollbackDriverResource
+):
+    """Propagates all real combined ECS + Physics checksums captured in `RollbackDriverResource`
+    into `sess.snapshots[slot].state_hash` so confirmed-tick desync detection hashes live state (`#092`)."""
+    for s in range(ROLLBACK_SNAPSHOT_RING):
+        var t = rb.slot_combined_ticks[s]
+        var h = rb.slot_combined_hashes[s]
+        if t >= 0 and h != UInt64(0):
+            if sess.snapshots[s].tick == t or t <= sess.current_tick:
+                if sess.snapshots[s].tick == t:
+                    sess.snapshots[s].is_flat = True
+                    sess.snapshots[s].state_hash = h
 
 
 def _bind_rollback_step_inputs[InputT: RollbackInput](
@@ -3570,15 +4169,47 @@ def _poll_rollback_session_transport[
     mut buf: RollbackStepInputBuffer[InputT],
     mut transport: TransT,
     now_ms: Float64,
+    world_ptr: Pointer[World, MutAnyOrigin],
+    pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]],
 ):
-    if sess.current_tick == 0 and sess.snapshots[0].tick != 0:
-        sess.snapshots[0].tick = 0
-        sess.snapshots[0].is_flat = True
-    var bridge = _DriverBridgeRollbackWorld[InputT](Int(Pointer(to=rb)))
+    # Capture post-step state for `sess.current_tick` BEFORE polling/confirming so
+    # `sess.snapshots[sess.current_tick & 63].state_hash` always holds the real ECS+Physics hash (`#092`).
+    if rb.pending_restore_tick < 0 and rb.last_captured_tick < sess.current_tick:
+        _ = rb.capture_tick(sess.current_tick, world_ptr[unsafe_offset=0], pw_opt)
+    var cur_slot = sess.current_tick & ROLLBACK_SNAPSHOT_MASK
+    var cur_h = rb.state_hash_for_tick(sess.current_tick)
+    if cur_h != UInt64(0):
+        sess.snapshots[cur_slot].tick = sess.current_tick
+        sess.snapshots[cur_slot].is_flat = True
+        sess.snapshots[cur_slot].state_hash = cur_h
+    _sync_session_snapshot_hashes(sess, rb)
+
+    var prev_confirmed = sess.confirmed_tick
+    var prev_desync = sess.desync_detected
+    var pw_addr = Int(pw_opt.value()) if pw_opt else 0
+    var bridge = _DriverBridgeRollbackWorld[InputT](
+        Int(Pointer(to=rb)), Int(world_ptr), pw_addr
+    )
     sess.poll_network(bridge, transport, now_ms)
 
-    # Forward misprediction restore tick & canonical per-tick input slices into RollbackDriverResource
+    # Forward misprediction restore tick & canonical per-tick input slices into RollbackDriverResource.
+    # Defer confirming ticks >= bridge.restore_tick until `_sys_net_rollback_driver` completes ECS+Physics
+    # resimulation so confirmed checksums never hash stale pre-resimulation state (`#092`).
     if bridge.restore_tick >= 0 and bridge.restore_tick < sess.current_tick:
+        if sess.confirmed_tick >= bridge.restore_tick:
+            sess.confirmed_tick = min(prev_confirmed, bridge.restore_tick - 1)
+            for rt in range(bridge.restore_tick, sess.current_tick):
+                var c_slot = rt & 255
+                if sess.local_checksum_tick[c_slot] == rt:
+                    sess.local_checksum_tick[c_slot] = -1
+                    sess.local_checksum_hash[c_slot] = UInt64(0)
+            var keep_hist = max(0, sess.confirmed_tick + 1)
+            while len(sess.confirmed_hash_history) > keep_hist:
+                _ = sess.confirmed_hash_history.pop()
+        if not prev_desync and sess.desync_detected and sess.desync_tick >= bridge.restore_tick:
+            sess.desync_detected = False
+            sess.desync_tick = -1
+            sess.desync_peer = -1
         for sim_t in range(bridge.restore_tick, sess.current_tick):
             var slice = List[InputT](capacity=sess.num_peers)
             for p in range(sess.num_peers):
@@ -3604,7 +4235,7 @@ def _poll_rollback_session_transport[
 
 
 def _sys_net_rollback_poll[InputT: RollbackInput](
-    _world_ptr: Pointer[World, MutAnyOrigin],
+    world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
     _pool_ptr: Pointer[JobPool, MutAnyOrigin],
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
@@ -3627,17 +4258,18 @@ def _sys_net_rollback_poll[InputT: RollbackInput](
     var cfg_opt = resources.get_ptr[NetConfigResource]()
     if cfg_opt:
         now_ms = cfg_opt.value()[unsafe_offset=0].now_ms
+    var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
 
     if len(tr.rollback_virtual) > 0:
-        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_virtual[0], now_ms)
+        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_virtual[0], now_ms, world_ptr, pw_opt)
     elif len(tr.rollback_udp) > 0:
-        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_udp[0], now_ms)
+        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_udp[0], now_ms, world_ptr, pw_opt)
     elif len(tr.virtual_hubs) > 0:
-        _poll_rollback_session_transport(sess, rb, buf, tr.virtual_hubs[0].transport, now_ms)
+        _poll_rollback_session_transport(sess, rb, buf, tr.virtual_hubs[0].transport, now_ms, world_ptr, pw_opt)
     elif len(tr.udp_hubs) > 0:
-        _poll_rollback_session_transport(sess, rb, buf, tr.udp_hubs[0].transport, now_ms)
+        _poll_rollback_session_transport(sess, rb, buf, tr.udp_hubs[0].transport, now_ms, world_ptr, pw_opt)
     elif len(tr.relayed_hubs) > 0:
-        _poll_rollback_session_transport(sess, rb, buf, tr.relayed_hubs[0].transport, now_ms)
+        _poll_rollback_session_transport(sess, rb, buf, tr.relayed_hubs[0].transport, now_ms, world_ptr, pw_opt)
 
 
 def _sys_net_rollback_bind_forward[InputT: RollbackInput](
@@ -3649,7 +4281,8 @@ def _sys_net_rollback_bind_forward[InputT: RollbackInput](
 ):
     """`STAGE_FIXED_UPDATE` forward-tick input binder: runs right after `_sys_net_rollback_driver`,
     binds canonical per-peer `InputT` for the live tick into `RollbackStepInputBuffer[InputT]`,
-    records `RollbackDriverResource.input_history[tick]`, and advances `RollbackSession` state (`#092`)."""
+    records `RollbackDriverResource.input_history[tick]`, propagates real combined ECS+Physics
+    checksums into `sess.snapshots[slot].state_hash`, and advances `RollbackSession` state (`#092`)."""
     ref resources = res_ptr[unsafe_offset=0]
     var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
     var buf_opt = resources.get_ptr_mut[RollbackStepInputBuffer[InputT]]()
@@ -3686,15 +4319,33 @@ def _sys_net_rollback_bind_forward[InputT: RollbackInput](
         rb.record_tick_input(
             tick, RollbackStepInputBuffer[InputT].encode_tick_inputs(slice)
         )
-        # Keep RollbackSession flat snapshot markers synchronized with RollbackDriverResource
+        # Propagate real combined ECS + Physics checksums captured by RollbackDriverResource
+        # (including every post-resimulation tick) into RollbackSession snapshot slots (`#092`).
+        if rb.last_resim_start_tick >= 0 and rb.last_resim_end_tick > rb.last_resim_start_tick:
+            for rt in range(rb.last_resim_start_tick, rb.last_resim_end_tick + 1):
+                var rh = rb.state_hash_for_tick(rt)
+                if rh != UInt64(0):
+                    var rslot = rt & ROLLBACK_SNAPSHOT_MASK
+                    sess.snapshots[rslot].tick = rt
+                    sess.snapshots[rslot].is_flat = True
+                    sess.snapshots[rslot].state_hash = rh
         var slot_t = tick & ROLLBACK_SNAPSHOT_MASK
+        var h_t = rb.state_hash_for_tick(tick)
         sess.snapshots[slot_t].tick = tick
         sess.snapshots[slot_t].is_flat = True
+        if h_t != UInt64(0):
+            sess.snapshots[slot_t].state_hash = h_t
+        _sync_session_snapshot_hashes(sess, rb)
+        # Advance confirmed ticks up through `tick - 1` whose post-step `after_slot = tick` is now captured!
+        sess.current_tick = tick
+        sess._advance_confirmed_ticks()
+        # Advance `current_tick` for the upcoming live step (`tick`); `slot_next` (`tick + 1`) will be
+        # populated with its real post-step combined hash once `tick`'s simulation systems complete.
         sess.current_tick = tick + 1
         var slot_next = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
-        sess.snapshots[slot_next].tick = tick + 1
+        sess.snapshots[slot_next].tick = -1
+        sess.snapshots[slot_next].state_hash = UInt64(0)
         sess.snapshots[slot_next].is_flat = True
-        sess._advance_confirmed_ticks()
     else:
         _ = _bind_rollback_step_inputs[InputT](res_ptr, tick, False)
 

@@ -11,7 +11,7 @@ Provides:
   `ScalableRenderer`, hiding intact parent meshes, firing spatial shatter foley, and invalidating
   overlapping `NavMesh` bounds).
 """
-from std.collections import List
+from std.collections import Dict, List
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -109,6 +109,62 @@ def register_gameplay_components(mut world: World):
     _register_gameplay_bin_hooks[QuestLogComponent](world)
     _register_gameplay_bin_hooks[InventoryComponent](world)
     _register_gameplay_bin_hooks[DialogueRunnerComponent](world)
+
+
+comptime DIALOGUE_START_AT_ENTRY: Int = -2
+
+
+struct DialogueEntryRegistryResource(Resource, Copyable, Movable):
+    """Stores authored `.fldlg` `entry_node_id` per `graph_id` so `NarrativePlugin.build` and
+    `GameplayPlugin` preserve non-zero authored dialogue entry nodes (`#095`)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.DialogueEntryRegistryResource")
+
+    var entry_nodes: Dict[String, Int]
+
+    def __init__(out self):
+        self.entry_nodes = Dict[String, Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.entry_nodes = copy.entry_nodes.copy()
+
+    def set_entry_node(mut self, graph_id: String, entry_node_id: Int):
+        self.entry_nodes[graph_id] = entry_node_id
+
+    def get_entry_node(self, graph_id: String, default_node_id: Int = 0) -> Int:
+        var hit = self.entry_nodes.get(graph_id)
+        return hit.value() if hit else default_node_id
+
+    def has_entry_node(self, graph_id: String) -> Bool:
+        return Bool(self.entry_nodes.get(graph_id))
+
+
+def dialogue_entry_node_id(resources: Resources, graph_id: String) -> Int:
+    """Returns the authored `entry_node_id` preserved for `graph_id` in `DialogueEntryRegistryResource`,
+    falling back to the first node of the registered `DialogueGraph` or `0` (`#095`)."""
+    var reg_opt = resources.get_ptr[DialogueEntryRegistryResource]()
+    if reg_opt:
+        var hit = reg_opt.value()[unsafe_offset=0].entry_nodes.get(graph_id)
+        if hit:
+            return hit.value()
+    var cat_opt = resources.get_ptr[GameplayCatalogResource]()
+    if cat_opt:
+        ref cat = cat_opt.value()[unsafe_offset=0]
+        var gidx = cat.find_dialogue(graph_id)
+        if gidx >= 0 and len(cat.dialogues[gidx].nodes) > 0:
+            return cat.dialogues[gidx].nodes[0].node_id
+    return 0
+
+
+def start_dialogue_at_entry(
+    mut world: World, entity: Entity, resources: Resources, graph_id: String
+) -> Bool:
+    """Queues `entity`'s `DialogueRunnerComponent` to start `graph_id` at its preserved authored `entry_node_id` (`#095`)."""
+    var dr_opt = world.get_ptr_mut[DialogueRunnerComponent](entity)
+    if not dr_opt:
+        return False
+    var entry_id = dialogue_entry_node_id(resources, graph_id)
+    dr_opt.value()[unsafe_offset=0].queue_start(graph_id, entry_id)
+    return True
 
 
 struct GameplayEventBus(Resource, Movable):
@@ -503,6 +559,7 @@ def _sys_gameplay_fixed(
     # 3a. Live DialogueRunnerComponent ticking (start queued graph with quest prereq check or execute queued choice)
     if cat_opt:
         var cat_ptr = cat_opt.value()
+        var entry_reg_opt = resources.get_ptr[DialogueEntryRegistryResource]()
 
         def _tick_dialogue(
             de: Entity,
@@ -515,7 +572,24 @@ def _sys_gameplay_fixed(
             var gidx = cat.find_dialogue(dr.graph_id)
             if gidx < 0:
                 return
-            if dr.pending_start_node >= 0:
+            if dr.pending_start_node == DIALOGUE_START_AT_ENTRY:
+                var fallback_nid = (
+                    cat.dialogues[gidx].nodes[0].node_id
+                    if len(cat.dialogues[gidx].nodes) > 0
+                    else 0
+                )
+                var start_nid = (
+                    entry_reg_opt.value()[unsafe_offset=0].get_entry_node(
+                        dr.graph_id, fallback_nid
+                    )
+                    if entry_reg_opt
+                    else fallback_nid
+                )
+                if dr.runner.start(cat.dialogues[gidx], start_nid, ql, cat.quests):
+                    if bus_opt:
+                        bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
+                dr.pending_start_node = -1
+            elif dr.pending_start_node >= 0:
                 if dr.runner.start(cat.dialogues[gidx], dr.pending_start_node, ql, cat.quests):
                     if bus_opt:
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
@@ -721,6 +795,8 @@ struct GameplayPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[GameplayEventBus](GameplayEventBus())
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
+        if not app.resources.has[DialogueEntryRegistryResource]():
+            app.insert_resource[DialogueEntryRegistryResource](DialogueEntryRegistryResource())
 
         var b_cs = app.world.bit_for[CombatStateComponent]()
         var b_hb = app.world.bit_for[HitboxComponent]()

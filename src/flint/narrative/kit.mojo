@@ -38,6 +38,7 @@ from flint.gameplay.inventory_save import (
     ItemCatalog as GameplayItemCatalog,
     ItemDef as GameplayItemDef,
 )
+from flint.gameplay.plugin import DialogueEntryRegistryResource
 
 comptime QUEST_INACTIVE: Int = 0
 comptime QUEST_ACTIVE: Int = 1
@@ -201,9 +202,14 @@ struct DialogueGraph(Copyable, Movable):
         var doc = parse_json(buf)
         if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
             raise Error("DialogueGraph: malformed .fldlg JSON")
+        var entry_node = doc.object_get(doc.root, "entry")
+        if entry_node < 0:
+            entry_node = doc.object_get(doc.root, "entry_node")
+        if entry_node < 0:
+            entry_node = doc.object_get(doc.root, "entry_node_id")
         var g = Self(
             doc.text(doc.object_get(doc.root, "id"), "dialogue"),
-            doc.text(doc.object_get(doc.root, "entry"), "start"),
+            doc.text(entry_node, "start"),
         )
         var narr = doc.object_get(doc.root, "nodes")
         if narr >= 0 and doc.nodes[narr].kind == 4:
@@ -483,6 +489,13 @@ struct ItemDef(Copyable, Movable):
     var grid_h: Int
     var weight: Float32
     var equip_slot: Int
+    var weapon_damage_bonus: Float32
+    var armor_mitigation: Float32
+    var heal_hp: Float32
+    var restore_stamina: Float32
+    var damage_buff_mult: Float32
+    var damage_buff_sec: Float32
+    var consumable: Bool
     var tags: List[String]
 
     def __init__(
@@ -495,6 +508,13 @@ struct ItemDef(Copyable, Movable):
         grid_h: Int = 1,
         weight: Float32 = Float32(-1.0),
         equip_slot: Int = -1,
+        weapon_damage_bonus: Float32 = Float32(0.0),
+        armor_mitigation: Float32 = Float32(0.0),
+        heal_hp: Float32 = Float32(0.0),
+        restore_stamina: Float32 = Float32(0.0),
+        damage_buff_mult: Float32 = Float32(1.0),
+        damage_buff_sec: Float32 = Float32(0.0),
+        consumable: Bool = False,
     ):
         self.id = id
         self.name = name
@@ -504,6 +524,13 @@ struct ItemDef(Copyable, Movable):
         self.grid_h = max(1, grid_h)
         self.weight = weight
         self.equip_slot = equip_slot
+        self.weapon_damage_bonus = weapon_damage_bonus
+        self.armor_mitigation = armor_mitigation
+        self.heal_hp = heal_hp
+        self.restore_stamina = restore_stamina
+        self.damage_buff_mult = damage_buff_mult
+        self.damage_buff_sec = damage_buff_sec
+        self.consumable = consumable
         self.tags = List[String]()
 
     def __init__(out self, *, copy: Self):
@@ -515,6 +542,13 @@ struct ItemDef(Copyable, Movable):
         self.grid_h = copy.grid_h
         self.weight = copy.weight
         self.equip_slot = copy.equip_slot
+        self.weapon_damage_bonus = copy.weapon_damage_bonus
+        self.armor_mitigation = copy.armor_mitigation
+        self.heal_hp = copy.heal_hp
+        self.restore_stamina = copy.restore_stamina
+        self.damage_buff_mult = copy.damage_buff_mult
+        self.damage_buff_sec = copy.damage_buff_sec
+        self.consumable = copy.consumable
         self.tags = copy.tags.copy()
 
     def has_tag(self, tag: String) -> Bool:
@@ -579,6 +613,14 @@ struct ItemDatabase(Copyable, Movable):
                         es = _parse_equip_slot_name(doc.text(es_node, ""))
                     else:
                         es = doc.integer(es_node, -1)
+                var wdb = Float32(doc.number(doc.object_get(n, "weapon_damage_bonus"), 0.0))
+                var amit = Float32(doc.number(doc.object_get(n, "armor_mitigation"), 0.0))
+                var hhp = Float32(doc.number(doc.object_get(n, "heal_hp"), 0.0))
+                var rst = Float32(doc.number(doc.object_get(n, "restore_stamina"), 0.0))
+                var dbm = Float32(doc.number(doc.object_get(n, "damage_buff_mult"), 1.0))
+                var dbs = Float32(doc.number(doc.object_get(n, "damage_buff_sec"), 0.0))
+                var cons_node = doc.object_get(n, "consumable")
+                var cons_explicit = doc.boolean(cons_node, False) if cons_node >= 0 else False
                 var it = ItemDef(
                     doc.text(doc.object_get(n, "id"), ""),
                     doc.text(doc.object_get(n, "name"), ""),
@@ -588,11 +630,25 @@ struct ItemDatabase(Copyable, Movable):
                     grid_h=gh,
                     weight=wt,
                     equip_slot=es,
+                    weapon_damage_bonus=wdb,
+                    armor_mitigation=amit,
+                    heal_hp=hhp,
+                    restore_stamina=rst,
+                    damage_buff_mult=dbm,
+                    damage_buff_sec=dbs,
+                    consumable=cons_explicit,
                 )
                 var tarr = doc.object_get(n, "tags")
                 if tarr >= 0 and doc.nodes[tarr].kind == 4:
                     for ti in range(doc.array_size(tarr)):
                         it.tags.append(doc.text(doc.at(tarr, ti), ""))
+                if cons_node < 0:
+                    it.consumable = (
+                        it.has_tag("consumable")
+                        or hhp > Float32(0.0)
+                        or rst > Float32(0.0)
+                        or dbs > Float32(0.0)
+                    )
                 self.items.append(it^)
                 loaded += 1
         return loaded
@@ -635,7 +691,10 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
+        if not app.resources.has[DialogueEntryRegistryResource]():
+            app.insert_resource[DialogueEntryRegistryResource](DialogueEntryRegistryResource())
         var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
+        var entry_reg_opt = app.resources.get_ptr_mut[DialogueEntryRegistryResource]()
         if cat_opt:
             ref cat = cat_opt.value()[unsafe_offset=0]
             for i in range(len(self.items_jsons)):
@@ -654,7 +713,13 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                     cat.add_parse_error(msg)
             for i in range(len(self.dialogue_jsons)):
                 try:
-                    _ = compile_dialogue_json_to_catalog(self.dialogue_jsons[i], cat)
+                    var dg = DialogueGraph.from_json(self.dialogue_jsons[i])
+                    var compiled = compile_dialogue_to_gameplay(dg)
+                    cat.add_dialogue(compiled[0].copy())
+                    if entry_reg_opt:
+                        entry_reg_opt.value()[unsafe_offset=0].set_entry_node(
+                            compiled[0].graph_id, compiled[1]
+                        )
                 except e:
                     var msg = String("[NarrativePlugin] dialogue[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
@@ -774,10 +839,25 @@ def compile_items_to_gameplay(db: ItemDatabase, mut catalog: GameplayItemCatalog
                 grid_h=max(1, src.grid_h),
                 weight=weight,
                 equip_slot=equip_slot,
+                weapon_damage_bonus=src.weapon_damage_bonus,
+                armor_mitigation=src.armor_mitigation,
+                heal_hp=src.heal_hp,
+                restore_stamina=src.restore_stamina,
+                damage_buff_mult=src.damage_buff_mult,
+                damage_buff_sec=src.damage_buff_sec,
+                consumable=src.consumable,
             )
         )
         added += 1
     return added
+
+
+def compile_items_to_gameplay_catalog(
+    db: ItemDatabase, mut catalog: GameplayCatalogResource
+) -> Int:
+    """Compiles all `.flitems` `ItemDef`s (including weapon/armor/consumable combat stats) from
+    `ItemDatabase` directly into `GameplayCatalogResource.items` (`#095`)."""
+    return compile_items_to_gameplay(db, catalog.items)
 
 
 def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
@@ -800,10 +880,10 @@ def compile_quest_to_gameplay(src: QuestDef) -> GameplayQuestDef:
 def compile_items_json_to_catalog(
     json_str: String, mut catalog: GameplayCatalogResource
 ) raises -> Int:
-    """Parses a `.flitems` JSON document and compiles all items directly into `GameplayCatalogResource`."""
+    """Parses a `.flitems` JSON document and compiles all items (including combat stats) into `GameplayCatalogResource`."""
     var db = ItemDatabase()
     _ = db.load_json(json_str)
-    return compile_items_to_gameplay(db, catalog.items)
+    return compile_items_to_gameplay_catalog(db, catalog)
 
 
 def compile_quests_json_to_catalog(

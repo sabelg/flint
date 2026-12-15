@@ -432,6 +432,67 @@ def room_ctrl_verify_envelope(
     return (True, False, nonce)
 
 
+def room_relay_build_register_packet(
+    code: RoomCode,
+    src_peer: Int,
+    nonce: UInt64,
+    seq: UInt16 = 0,
+) -> List[UInt8]:
+    """Builds an HMAC-SHA256-authenticated `RELAY_FLAG_REGISTER` packet (`18 B header + 40 B [nonce|mac]`, `#094`)."""
+    var hdr = RelayForwardHeader(
+        session_token=code.session_token(),
+        src_peer=src_peer,
+        dst_peer=0,
+        flags=RELAY_FLAG_REGISTER,
+        seq=seq,
+        hop_ttl=1,
+    )
+    var pkt = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES)
+    hdr.write_into(pkt)
+    var eff_nonce = nonce if nonce != UInt64(0) else UInt64(1)
+    var k = code.ctrl_auth_key()
+    var mac = room_ctrl_envelope_mac(k, pkt, eff_nonce)
+    zeroize_bytes(k)
+    _rm_put_u64_le(pkt, eff_nonce)
+    for mi in range(ROOM_CTRL_MAC_BYTES):
+        pkt.append(mac[mi])
+    zeroize_bytes(mac)
+    return pkt^
+
+
+def room_relay_verify_register(
+    auth_key: List[UInt8],
+    data_ptr: Int,
+    length: Int,
+    mut replay_win: ReplayWindow64,
+) -> Tuple[Bool, Bool, UInt64]:
+    """Verifies an HMAC-SHA256-authenticated `RELAY_FLAG_REGISTER` envelope (`18 B header + 40 B [nonce|mac]`, `#094`).
+    Returns `(ok, was_replay, nonce)`."""
+    if (
+        len(auth_key) != ROOM_CTRL_MAC_BYTES
+        or data_ptr == 0
+        or length != RELAY_HEADER_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES
+    ):
+        return (False, False, UInt64(0))
+    var nonce = _rm_u64_le(data_ptr, RELAY_HEADER_BYTES)
+    if nonce == UInt64(0):
+        return (False, False, UInt64(0))
+    if not replay_win.would_accept(nonce):
+        return (False, True, nonce)
+    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var recv_tag = List[UInt8](capacity=ROOM_CTRL_MAC_BYTES)
+    for i in range(ROOM_CTRL_MAC_BYTES):
+        recv_tag.append(p[unsafe_offset=RELAY_HEADER_BYTES + ROOM_CTRL_NONCE_BYTES + i])
+    var expected = room_ctrl_envelope_mac_ptr(auth_key, data_ptr, RELAY_HEADER_BYTES, nonce)
+    var eq = constant_time_eq(expected, recv_tag)
+    zeroize_bytes(expected)
+    zeroize_bytes(recv_tag)
+    if not eq:
+        return (False, False, nonce)
+    replay_win.record(nonce)
+    return (True, False, nonce)
+
+
 def _room_ctrl_mac_fingerprint(data_ptr: Int, mac_offset: Int) -> UInt64:
     var h = _rm_u64_le(data_ptr, mac_offset) ^ mix64(_rm_u64_le(data_ptr, mac_offset + 8))
     h ^= mix64(_rm_u64_le(data_ptr, mac_offset + 16) ^ _rm_u64_le(data_ptr, mac_offset + 24))
@@ -967,6 +1028,10 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
             self.rooms[ridx].record_ctrl_mac(fp)
             self.ctrl_hmac_verified += 1
             return True
+        if self.require_ctrl_hmac:
+            # Fail closed: never accept unverified control envelopes when require_ctrl_hmac=True (#094)
+            self.auth_rejected_packets += 1
+            return False
         var nonce = _rm_u64_le(data_ptr, length - ROOM_CTRL_AUTH_TRAILER_BYTES)
         if nonce == UInt64(0) or not _room_ctrl_mac_nonzero(data_ptr, mac_off):
             self.auth_rejected_packets += 1
@@ -1047,7 +1112,36 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         if hdr.src_peer < 0 or hdr.src_peer >= cap_lim:
                             self.auth_rejected_packets += 1
                             continue
-                        if ridx < 0:
+                        # `#094`: Fail-closed HMAC-SHA256 authentication on RELAY_FLAG_REGISTER
+                        # preventing unauthenticated room creation or peer slot hijacking/claiming!
+                        if self.require_ctrl_hmac or (ridx >= 0 and self.rooms[ridx].has_ctrl_auth_key):
+                            if ridx < 0 or not self.rooms[ridx].has_ctrl_auth_key:
+                                self.auth_rejected_packets += 1
+                                continue
+                            if v.length != RELAY_HEADER_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES:
+                                self.auth_rejected_packets += 1
+                                continue
+                            var rmac_off = v.length - ROOM_CTRL_MAC_BYTES
+                            var rfp = _room_ctrl_mac_fingerprint(v.data_ptr, rmac_off)
+                            if self.rooms[ridx].has_seen_ctrl_mac(rfp):
+                                self.ctrl_replay_drops += 1
+                                self.auth_rejected_packets += 1
+                                continue
+                            var rep_slot = self.rooms[ridx]._replay_slot_for_ep(v.sender)
+                            var rver = room_relay_verify_register(
+                                self.rooms[ridx].ctrl_auth_key,
+                                v.data_ptr,
+                                v.length,
+                                self.rooms[ridx].ctrl_ep_replays[rep_slot],
+                            )
+                            if not rver[0]:
+                                if rver[1]:
+                                    self.ctrl_replay_drops += 1
+                                self.auth_rejected_packets += 1
+                                continue
+                            self.rooms[ridx].record_ctrl_mac(rfp)
+                            self.ctrl_hmac_verified += 1
+                        elif ridx < 0:
                             if self._count_rooms_for_endpoint(v.sender) >= self.max_rooms_per_endpoint:
                                 self.rate_limited_packets += 1
                                 continue
@@ -1156,6 +1250,11 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     else:
                         self.auth_rejected_packets += 1
                 else:
+                    if self.require_ctrl_hmac:
+                        # `#094`: Fail closed when require_ctrl_hmac=True: reject unprovisioned dynamic
+                        # ROOM_MSG_CREATE that lacks a pre-provisioned verified ctrl_auth_key!
+                        self.auth_rejected_packets += 1
+                        continue
                     var nonce = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
                     var mac_off = v.length - ROOM_CTRL_MAC_BYTES
                     if nonce == UInt64(0) or not _room_ctrl_mac_nonzero(v.data_ptr, mac_off):
@@ -1315,6 +1414,9 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                         self.auth_rejected_packets += 1
                         continue
                     if is_hb and (self.require_ctrl_hmac or self.rooms[ridx].has_ctrl_auth_key):
+                        if v.length != ROOM_CTRL_HEADER_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES:
+                            self.auth_rejected_packets += 1
+                            continue
                         if not self._verify_room_ctrl_envelope(ridx, v.sender, v.data_ptr, v.length):
                             continue
                     self.rooms[ridx].last_activity_ms = now_ms
@@ -1426,6 +1528,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
     var session_token: UInt64
     var join_token: UInt32
     var ctrl_auth_key: List[UInt8]
+    var require_ctrl_hmac: Bool
     var ctrl_nonce_seq: UInt64
     var roster_replay_win: ReplayWindow64
     var peer_ctrl_replay_windows: List[ReplayWindow64]
@@ -1486,6 +1589,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         max_peers: Int = ROOM_MAX_PEERS,
         require_noise_pfs: Bool = True,
         require_cookie_and_token: Bool = True,
+        require_ctrl_hmac: Bool = True,
     ):
         self.transport = transport^
         self.relay_endpoint = relay_endpoint
@@ -1493,6 +1597,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         self.session_token = room_code.session_token()
         self.join_token = room_code.join_token()
         self.ctrl_auth_key = room_code.ctrl_auth_key()
+        self.require_ctrl_hmac = require_ctrl_hmac
         self.ctrl_nonce_seq = UInt64(1)
         self.roster_replay_win = ReplayWindow64()
         self.ctrl_hmac_verified = 0
@@ -1592,6 +1697,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         max_peers: Int = ROOM_MAX_PEERS,
         require_noise_pfs: Bool = True,
         require_cookie_and_token: Bool = True,
+        require_ctrl_hmac: Bool = True,
     ) -> Self:
         var code = RoomCode.from_seed(seed)
         var sess = Self(
@@ -1604,6 +1710,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             max_peers,
             require_noise_pfs,
             require_cookie_and_token,
+            require_ctrl_hmac,
         )
         sess._send_ctrl(ROOM_MSG_CREATE, UInt32(0), UInt16(sess.max_peers))
         return sess^
@@ -1618,6 +1725,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         max_peers: Int = ROOM_MAX_PEERS,
         require_noise_pfs: Bool = True,
         require_cookie_and_token: Bool = True,
+        require_ctrl_hmac: Bool = True,
     ) -> Self:
         var sess = Self(
             transport^,
@@ -1629,6 +1737,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             max_peers,
             require_noise_pfs,
             require_cookie_and_token,
+            require_ctrl_hmac,
         )
         sess._send_ctrl(ROOM_MSG_JOIN, UInt32(0))
         return sess^
@@ -1994,7 +2103,11 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         var my_ep = self.transport.local_endpoint()
         for i in range(n):
             var v = self.rx_views[i]
-            if v.data_ptr == 0 or v.length < ROOM_CTRL_HEADER_BYTES or v.length > UDP_MAX_DATAGRAM_BYTES:
+            if v.data_ptr == 0 or v.length <= 0 or v.length > UDP_MAX_DATAGRAM_BYTES:
+                continue
+            if v.length < ROOM_CTRL_HEADER_BYTES:
+                if v.length >= 4 and _rm_u32_le(v.data_ptr, 0) == ROOM_WIRE_MAGIC:
+                    self.ctrl_hmac_failures += 1
                 continue
             if self.relay_endpoint.port != 0 and v.sender != self.relay_endpoint:
                 continue
@@ -2011,6 +2124,7 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
 
             if kind == ROOM_MSG_ROSTER:
                 if v.length < ROOM_CTRL_HEADER_BYTES + 4:
+                    self.ctrl_hmac_failures += 1
                     continue
                 if extra_u16 > self.max_peers or arg_pid < 0 or arg_pid >= self.max_peers:
                     continue
@@ -2026,7 +2140,8 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                         self.ctrl_hmac_failures += 1
                         continue
                     self.ctrl_hmac_verified += 1
-                elif v.length != roster_body_len:
+                elif self.require_ctrl_hmac or v.length != roster_body_len:
+                    # `#094`: Reject short/truncated/unauthenticated ROOM_MSG_ROSTER frames!
                     self.ctrl_hmac_failures += 1
                     continue
                 var rseq = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
@@ -2086,27 +2201,35 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                         self.ctrl_hmac_failures += 1
                         continue
                     self.ctrl_hmac_verified += 1
+                elif self.require_ctrl_hmac or v.length != ROOM_CTRL_HEADER_BYTES:
+                    # `#094`: Reject short/truncated/unauthenticated ROOM_MSG_HEARTBEAT frames!
+                    self.ctrl_hmac_failures += 1
+                    continue
                 if self.peers[arg_pid].active:
                     self.peers[arg_pid].last_seen_ms = now_ms
                 if arg_pid == self.host_peer_id:
                     self.last_host_heard_ms = now_ms
             elif kind == ROOM_MSG_HOST_ELECT:
+                if arg_pid < 0 or arg_pid >= self.max_peers:
+                    continue
+                if v.length == ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES:
+                    var ever = room_ctrl_verify_envelope(
+                        self.ctrl_auth_key, v.data_ptr, v.length, self.peer_ctrl_replay_windows[arg_pid]
+                    )
+                    if not ever[0]:
+                        if ever[1]:
+                            self.ctrl_replay_drops += 1
+                        self.ctrl_hmac_failures += 1
+                        continue
+                    self.ctrl_hmac_verified += 1
+                elif self.require_ctrl_hmac or v.length != ROOM_CTRL_HEADER_BYTES + 12:
+                    # `#094`: Reject short/truncated/unauthenticated ROOM_MSG_HOST_ELECT frames!
+                    self.ctrl_hmac_failures += 1
+                    continue
                 if (
-                    arg_pid >= 0
-                    and arg_pid < self.max_peers
-                    and epoch > self.host_epoch
+                    epoch > self.host_epoch
                     and epoch <= self.host_epoch + ROOM_MAX_EPOCH_JUMP
                 ):
-                    if v.length == ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES:
-                        var ever = room_ctrl_verify_envelope(
-                            self.ctrl_auth_key, v.data_ptr, v.length, self.peer_ctrl_replay_windows[arg_pid]
-                        )
-                        if not ever[0]:
-                            if ever[1]:
-                                self.ctrl_replay_drops += 1
-                            self.ctrl_hmac_failures += 1
-                            continue
-                        self.ctrl_hmac_verified += 1
                     var old_host = self.host_peer_id
                     if old_host >= 0 and old_host < self.max_peers:
                         self.peers[old_host].active = False
@@ -2115,9 +2238,8 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     self.is_host = (self.local_peer_id == arg_pid)
                     self.last_host_heard_ms = now_ms
                     self.migrations_completed += 1
-                    if v.length >= ROOM_CTRL_HEADER_BYTES + 12:
-                        self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
-                        self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
+                    self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
+                    self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
             elif kind == ROOM_MSG_DATA:
                 if arg_pid < 0 or arg_pid >= self.max_peers or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
                     self.aead_auth_failures += 1

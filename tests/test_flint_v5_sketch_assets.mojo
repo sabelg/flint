@@ -6,8 +6,13 @@ from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Vec3
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
+    CookedAssetBundle,
+    _load_bundle_from_cache,
+    _save_bundle_to_cache,
     cook_png_texture_bundle,
     cook_png_texture_bundle_with_pool,
+    cook_workspace,
+    pack_workspace_incremental,
 )
 from flint.assets.draco import (
     DRACO_MESH_EDGEBREAKER,
@@ -16,7 +21,16 @@ from flint.assets.draco import (
     encode_draco_mesh,
     encode_draco_mesh_with_remap,
 )
-from flint.assets.flpk_v3 import AssetMeta, AssetUuid
+from flint.assets.flpk_v3 import (
+    ASSET_KIND_RAW,
+    ASSET_KIND_TEXTURE,
+    CHUNK_COMP_LZ4,
+    AssetMeta,
+    AssetUuid,
+    FlpkBuildChunk,
+    FlpkV3MappedArchive,
+    write_flmeta,
+)
 from flint.assets.glb_native import parse_native_glb, parse_native_glb_with_pool
 from flint.assets.glb_writer import encode_native_glb, encode_native_glb_draco
 from flint.assets.image import decode_png, encode_png
@@ -646,8 +660,14 @@ def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
     assert_true(djson.find("KHR_draco_mesh_compression") >= 0)
     var rt_draco = parse_native_glb(drc_glb)
     assert_equal(len(rt_draco.meshes), 1)
-    assert_equal(rt_draco.meshes[0].vertex_count(), vc)
+    # #065 v20-F: Edgebreaker is now default (seam-aware corner splitting yields >= vc vertices)
+    assert_true(rt_draco.meshes[0].vertex_count() >= vc)
     assert_equal(len(rt_draco.meshes[0].indices), len(sph.indices))
+    var drc_seq_glb = encode_native_glb_draco(draco_mdl, edgebreaker=False)
+    var rt_draco_seq = parse_native_glb(drc_seq_glb)
+    assert_equal(len(rt_draco_seq.meshes), 1)
+    assert_equal(rt_draco_seq.meshes[0].vertex_count(), vc)
+    assert_equal(len(rt_draco_seq.meshes[0].indices), len(sph.indices))
 
     # 2. #064 NativeModel.{cameras,lights,material_variants} + NativeMesh.morph_tangents GLB round-trip
     var full_mdl = NativeModel()
@@ -1176,6 +1196,189 @@ def test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph() r
     _ = remove_file(dg_path)
 
 
+def test_v20f_bulk_cook_cache_incremental_flpk_and_edgebreaker_default() raises:
+    # 1. #065 Default `draco_edgebreaker=True` in `encode_native_glb` & `encode_native_glb_draco`
+    var bm = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var bvc = bm.vertex_count()
+    var eb_mdl = NativeModel()
+    eb_mdl.meshes.append(bm.copy())
+    var default_drc_glb = encode_native_glb_draco(eb_mdl)
+    var default_gen_glb = encode_native_glb(eb_mdl, compress_draco=True)
+    assert_true(len(default_drc_glb) > 64 and len(default_gen_glb) > 64)
+    # Locate the raw "DRACO" magic inside the GLB binary chunk and verify Edgebreaker is active by default!
+    var found_eb_drc = False
+    for i in range(20, len(default_drc_glb) - 10):
+        if (
+            default_drc_glb[i] == UInt8(68)
+            and default_drc_glb[i + 1] == UInt8(82)
+            and default_drc_glb[i + 2] == UInt8(65)
+            and default_drc_glb[i + 3] == UInt8(67)
+            and default_drc_glb[i + 4] == UInt8(79)
+        ):
+            # Draco header byte [8] is encoder_method (1 = DRACO_MESH_EDGEBREAKER)
+            if Int(default_drc_glb[i + 8]) == DRACO_MESH_EDGEBREAKER:
+                found_eb_drc = True
+                break
+    assert_true(found_eb_drc, "encode_native_glb_draco must default to DRACO_MESH_EDGEBREAKER (#065)")
+    var found_eb_gen = False
+    for i in range(20, len(default_gen_glb) - 10):
+        if (
+            default_gen_glb[i] == UInt8(68)
+            and default_gen_glb[i + 1] == UInt8(82)
+            and default_gen_glb[i + 2] == UInt8(65)
+            and default_gen_glb[i + 3] == UInt8(67)
+            and default_gen_glb[i + 4] == UInt8(79)
+        ):
+            if Int(default_gen_glb[i + 8]) == DRACO_MESH_EDGEBREAKER:
+                found_eb_gen = True
+                break
+    assert_true(found_eb_gen, "encode_native_glb(compress_draco=True) must default to DRACO_MESH_EDGEBREAKER (#065)")
+    var rt_eb = parse_native_glb(default_drc_glb)
+    assert_equal(len(rt_eb.meshes), 1)
+    assert_true(rt_eb.meshes[0].vertex_count() >= bvc)
+    assert_equal(len(rt_eb.meshes[0].indices), len(bm.indices))
+
+    # 2. #068 Bulk-span `_save_bundle_to_cache` / `_load_bundle_from_cache` (72 KiB payload memcpy round-trip)
+    var pid_s = String(external_call["getpid", Int32]())
+    var root = "/tmp/flint_v20f_cook_" + pid_s
+    var src_dir = root + "/assets"
+    var cache_dir = root + "/cache"
+    var flpk_path = root + "/game.flpk"
+    _ = make_dirs(src_dir)
+    _ = make_dirs(cache_dir)
+
+    var big_bundle = CookedAssetBundle()
+    big_bundle.valid = True
+    big_bundle.uuid = AssetUuid.from_path("bulk/payload.bin")
+    big_bundle.rel_path = "bulk/payload.bin"
+    big_bundle.asset_kind = ASSET_KIND_RAW
+    var big_pay = List[UInt8](capacity=73728)
+    for i in range(73728):
+        big_pay.append(UInt8(((i * 37) ^ (i >> 5) ^ 0xA5) & 0xFF))
+    big_bundle.chunks.append(
+        FlpkBuildChunk(big_bundle.uuid, big_bundle.rel_path, 0, ASSET_KIND_RAW, big_pay.copy(), CHUNK_COMP_LZ4)
+    )
+    var bulk_cache_path = cache_dir + "/bulk_test.flcook"
+    assert_true(_save_bundle_to_cache(bulk_cache_path, big_bundle))
+    var loaded_bundle = _load_bundle_from_cache(bulk_cache_path, "bulk/payload.bin")
+    assert_true(loaded_bundle.valid)
+    assert_equal(len(loaded_bundle.chunks), 1)
+    assert_equal(len(loaded_bundle.chunks[0].raw_payload), 73728)
+    for i in range(0, 73728, 257):
+        assert_equal(loaded_bundle.chunks[0].raw_payload[i], big_pay[i])
+    _ = remove_file(bulk_cache_path)
+
+    # 3. #068 Incremental `.flpk` chunk-copy fast path (`pack_workspace_incremental`) + persisted dep stamps
+    var px_a = List[UInt32](length=16 * 16, fill=UInt32(0xFFCC4422))
+    var px_b = List[UInt32](length=16 * 16, fill=UInt32(0xFF22CC66))
+    var px_b2 = List[UInt32](length=16 * 16, fill=UInt32(0xFF3366FF))
+    var png_a = encode_png(px_a, 16, 16)
+    var png_b = encode_png(px_b, 16, 16)
+    var png_b2 = encode_png(px_b2, 16, 16)
+    assert_true(write_bytes(src_dir + "/tex_a.png", png_a))
+    assert_true(write_bytes(src_dir + "/tex_b.png", png_b))
+    # Enable LZ4 on tex_a so we explicitly prove raw pre-compressed LZ4 slabs are copied without decompress/recompress!
+    var meta_a = AssetMeta()
+    meta_a.uuid = AssetUuid.from_path("tex_a.png")
+    meta_a.asset_kind = ASSET_KIND_TEXTURE
+    meta_a.compress_lz4 = True
+    meta_a.source_path = "tex_a.png"
+    assert_true(write_flmeta(src_dir + "/tex_a.png.flmeta", meta_a))
+
+    # Add a loose `.gltf` referencing external `tri.bin` to verify persisted dependency stamps!
+    var tri_bin1 = List[UInt8](length=36, fill=UInt8(0))
+    # 3 vertices: (0,0,0), (1,0,0), (0,1,0) as IEEE-754 f32 LE (1.0 = 0x3F800000)
+    tri_bin1[15] = UInt8(0x3F); tri_bin1[14] = UInt8(0x80)  # v1.x = 1.0
+    tri_bin1[31] = UInt8(0x3F); tri_bin1[30] = UInt8(0x80)  # v2.y = 1.0
+    assert_true(write_bytes(src_dir + "/tri.bin", tri_bin1))
+    var gltf_txt = String(
+        '{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],'
+        + '"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],'
+        + '"buffers":[{"uri":"tri.bin","byteLength":36}],'
+        + '"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],'
+        + '"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",'
+        + '"min":[0,0,0],"max":[1,1,0]}]}'
+    )
+    var gltf_bytes = List[UInt8](capacity=gltf_txt.byte_length())
+    for b in gltf_txt.as_bytes():
+        gltf_bytes.append(b)
+    assert_true(write_bytes(src_dir + "/loose_tri.gltf", gltf_bytes))
+
+    var pool = JobPool()
+    assert_true(pool.allocate() and pool.start(2))
+    # Cold cook
+    var rep1 = cook_workspace(src_dir, flpk_path, pool, cache_dir=cache_dir)
+    assert_true(rep1.ok)
+    assert_equal(rep1.total_assets, 3)
+    assert_equal(rep1.cooked_count, 3)
+
+    # Read baseline payload for tex_a from the initial pack
+    var arch1 = FlpkV3MappedArchive.open(flpk_path)
+    assert_true(arch1.valid)
+    var ta_toc1 = arch1.find_by_path("tex_a.png", 0)
+    assert_true(ta_toc1 >= 0)
+    var ta_entry1 = arch1.toc_entry(ta_toc1)
+    var ta_pay1 = arch1.read_payload_by_toc(ta_toc1, verify_crc=True)
+    assert_true(ta_pay1[0] and len(ta_pay1[1]) > 0)
+    arch1.close()
+
+    # Unchanged second cook -> 100% cache hit
+    var rep2 = cook_workspace(src_dir, flpk_path, pool, cache_dir=cache_dir)
+    assert_true(rep2.ok)
+    assert_equal(rep2.cooked_count, 0)
+    assert_equal(rep2.cache_hits, 3)
+
+    # Edit ONLY `tex_b.png` -> incremental chunk-copy fast path MUST reuse `tex_a.png` & `loose_tri.gltf` slabs!
+    assert_true(write_bytes(src_dir + "/tex_b.png", png_b2))
+    var rep3 = cook_workspace(src_dir, flpk_path, pool, cache_dir=cache_dir)
+    assert_true(rep3.ok)
+    assert_true(rep3.used_incremental_pack, "editing 1 of 3 assets must use incremental .flpk chunk-copy fast path (#068)")
+    assert_true(rep3.chunks_reused_from_pack >= 2, "unchanged asset chunks must be raw-copied from prior .flpk")
+    assert_equal(rep3.cooked_count, 1)
+
+    var arch3 = FlpkV3MappedArchive.open(flpk_path)
+    assert_true(arch3.valid, "incrementally packed .flpk must pass full header/TOC/Robin-Hood/CRC64 validation")
+    var ta_toc3 = arch3.find_by_path("tex_a.png", 0)
+    var tb_toc3 = arch3.find_by_path("tex_b.png", 0)
+    var gl_toc3 = arch3.find_by_path("loose_tri.gltf", 0)
+    assert_true(ta_toc3 >= 0 and tb_toc3 >= 0 and gl_toc3 >= 0)
+    assert_true(arch3.verify_entry_crc64(ta_toc3))
+    assert_true(arch3.verify_entry_crc64(tb_toc3))
+    assert_true(arch3.verify_entry_crc64(gl_toc3))
+    var ta_entry3 = arch3.toc_entry(ta_toc3)
+    assert_equal(ta_entry3.payload_crc64, ta_entry1.payload_crc64, "reused compressed slab CRC must match prior archive")
+    assert_equal(ta_entry3.compressed_bytes, ta_entry1.compressed_bytes)
+    var ta_pay3 = arch3.read_payload_by_toc(ta_toc3, verify_crc=True)
+    assert_true(ta_pay3[0] and len(ta_pay3[1]) == len(ta_pay1[1]))
+    arch3.close()
+
+    # Edit ONLY external dependency `tri.bin` (without touching `loose_tri.gltf`) -> persisted dep stamp catches it!
+    var tri_bin2 = tri_bin1.copy()
+    tri_bin2[15] = UInt8(0x40); tri_bin2[14] = UInt8(0x00)  # v1.x = 2.0
+    assert_true(write_bytes(src_dir + "/tri.bin", tri_bin2))
+    var rep4 = cook_workspace(src_dir, flpk_path, pool, cache_dir=cache_dir)
+    assert_true(rep4.ok)
+    assert_true(rep4.used_incremental_pack, "external dep edit must re-cook only dependent asset & reuse others")
+    assert_equal(rep4.cooked_count, 1)
+    assert_true(rep4.chunks_reused_from_pack >= 2)
+    var arch4 = FlpkV3MappedArchive.open(flpk_path)
+    assert_true(arch4.valid)
+    arch4.close()
+
+    # Direct `pack_workspace_incremental` smoke check
+    var keep = List[AssetUuid]()
+    keep.append(meta_a.uuid)
+    var inc_direct = pack_workspace_incremental(flpk_path, keep, List[FlpkBuildChunk]())
+    assert_true(inc_direct.ok and inc_direct.reused_chunks >= 1 and inc_direct.fresh_chunks == 0)
+
+    _ = remove_file(src_dir + "/tex_a.png")
+    _ = remove_file(src_dir + "/tex_a.png.flmeta")
+    _ = remove_file(src_dir + "/tex_b.png")
+    _ = remove_file(src_dir + "/tri.bin")
+    _ = remove_file(src_dir + "/loose_tri.gltf")
+    _ = remove_file(flpk_path)
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -1212,4 +1415,5 @@ def main() raises:
     test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases()
     test_v18f_live_ktx2_bc7_parallel_cooker_and_glb()
     test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB & shared material edits")
+    test_v20f_bulk_cook_cache_incremental_flpk_and_edgebreaker_default()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB, bulk .flcook/incremental .flpk & Edgebreaker default")

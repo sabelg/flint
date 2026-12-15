@@ -62,11 +62,17 @@ from flint.gameplay.inventory_save import (
     InventoryComponent,
     ItemCatalog,
 )
-from flint.gameplay.plugin import GameplayPlugin
+from flint.gameplay.plugin import (
+    DIALOGUE_START_AT_ENTRY,
+    DialogueEntryRegistryResource,
+    GameplayPlugin,
+    dialogue_entry_node_id,
+)
 from flint.narrative.kit import (
     ItemDatabase,
     NarrativePlugin,
     compile_items_to_gameplay,
+    compile_items_to_gameplay_catalog,
     narrative_item_id_hash,
 )
 from flint.nav.navmesh import NavMeshConfig
@@ -444,6 +450,52 @@ def test_narrative_fldlg_flquest_flitems_kit() raises:
     assert_true(_classify_asset_ext("quests/main.flquest")[0])
     assert_true(_classify_asset_ext("db/loot.flitems")[0])
     assert_true(_classify_asset_ext("audio/theme.ogg")[0])
+
+    # #095 v20-F: .flitems combat/consumable stats forwarding & .fldlg authored entry_node_id preservation
+    var v20_items_json = (
+        '{"items":['
+        + '{"id":"rune_axe","name":"Rune Axe","max_stack":1,"equip_slot":"weapon","weapon_damage_bonus":22.5},'
+        + '{"id":"aegis_plate","name":"Aegis Plate","max_stack":1,"equip_slot":"armor","armor_mitigation":0.40},'
+        + '{"id":"vital_tonic","name":"Vital Tonic","max_stack":10,"heal_hp":35.0,"restore_stamina":20.0,'
+        + '"damage_buff_mult":1.35,"damage_buff_sec":6.0,"consumable":true}'
+        + "]}"
+    )
+    var v20_db = ItemDatabase()
+    assert_equal(v20_db.load_json(v20_items_json), 3)
+    var v20_cat = GameplayCatalogResource()
+    assert_equal(compile_items_to_gameplay_catalog(v20_db, v20_cat), 3)
+    var axe_idx = v20_cat.items.find(narrative_item_id_hash("rune_axe"))
+    var aegis_idx = v20_cat.items.find(narrative_item_id_hash("aegis_plate"))
+    var tonic_idx = v20_cat.items.find(narrative_item_id_hash("vital_tonic"))
+    assert_true(axe_idx >= 0 and aegis_idx >= 0 and tonic_idx >= 0)
+    assert_true(abs(v20_cat.items.items[axe_idx].weapon_damage_bonus - Float32(22.5)) < Float32(1e-4))
+    assert_true(abs(v20_cat.items.items[aegis_idx].armor_mitigation - Float32(0.40)) < Float32(1e-4))
+    assert_true(abs(v20_cat.items.items[tonic_idx].heal_hp - Float32(35.0)) < Float32(1e-4))
+    assert_true(abs(v20_cat.items.items[tonic_idx].restore_stamina - Float32(20.0)) < Float32(1e-4))
+    assert_true(abs(v20_cat.items.items[tonic_idx].damage_buff_mult - Float32(1.35)) < Float32(1e-4))
+    assert_true(abs(v20_cat.items.items[tonic_idx].damage_buff_sec - Float32(6.0)) < Float32(1e-4))
+    assert_true(v20_cat.items.items[tonic_idx].consumable)
+
+    var v20_dlg_json = (
+        '{"id":"elder_intro","entry":"greeting","nodes":['
+        + '{"id":"bye","speaker":"Elder","text":"Safe travels."},'
+        + '{"id":"middle","speaker":"Elder","text":"Hear my tale."},'
+        + '{"id":"greeting","speaker":"Elder","text":"Welcome back!","set_flag":"elder_greeted",'
+        + '"choices":[{"text":"Continue","next":"middle"}]}'
+        + "]}"
+    )
+    var v20_app = EngineApp(AppConfig(headless=True))
+    var v20_gp = GameplayPlugin()
+    v20_gp.build(v20_app)
+    var v20_np = NarrativePlugin()
+    v20_np.add_items_json(v20_items_json)
+    v20_np.add_dialogue_json(v20_dlg_json)
+    v20_np.build(v20_app)
+    assert_true(v20_app.resources.has[DialogueEntryRegistryResource]())
+    assert_equal(dialogue_entry_node_id(v20_app.resources, "elder_intro"), 2)
+    _ = DIALOGUE_START_AT_ENTRY
+    v20_app.shutdown()
+
     print("[PASS] test_narrative_fldlg_flquest_flitems_kit")
 
 

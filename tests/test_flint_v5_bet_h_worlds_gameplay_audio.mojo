@@ -93,11 +93,20 @@ from flint.gameplay import (
     register_gameplay_codecs,
     step_combat_tick,
 )
-from flint.gameplay.plugin import use_consumable_item
+from flint.gameplay.plugin import (
+    DIALOGUE_START_AT_ENTRY,
+    DialogueEntryRegistryResource,
+    dialogue_entry_node_id,
+    start_dialogue_at_entry,
+    use_consumable_item,
+)
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.narrative.kit import (
+    ItemDatabase,
+    NarrativePlugin,
     compile_dialogue_json_to_catalog,
     compile_items_json_to_catalog,
+    compile_items_to_gameplay_catalog,
     narrative_item_id_hash,
 )
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, Parent
@@ -1267,6 +1276,112 @@ def test_v19f_swept_combat_guard_parry_equipment_and_save_remap() raises:
     print("[PASS] test_v19f_swept_combat_guard_parry_equipment_and_save_remap")
 
 
+def test_v20f_flitems_combat_stats_and_fldlg_entry_node_id() raises:
+    # #095: End-to-end .flitems JSON combat/consumable stats -> NarrativePlugin -> GameplayPlugin live combat
+    var items_json = (
+        '{"items":['
+        + '{"id":"flame_blade","name":"Flame Blade","max_stack":1,"grid_w":2,"grid_h":1,"weight":4.5,'
+        + '"equip_slot":"weapon","weapon_damage_bonus":18.5},'
+        + '{"id":"warden_mail","name":"Warden Mail","max_stack":1,"grid_w":2,"grid_h":2,"weight":11.0,'
+        + '"equip_slot":"armor","armor_mitigation":0.35},'
+        + '{"id":"crimson_draught","name":"Crimson Draught","max_stack":5,"grid_w":1,"grid_h":1,"weight":0.4,'
+        + '"heal_hp":40.0,"restore_stamina":25.0,"damage_buff_mult":1.5,"damage_buff_sec":8.0,"consumable":true}'
+        + "]}"
+    )
+    var dlg_json = (
+        '{"id":"blacksmith_talk","entry":"forge_greeting","nodes":['
+        + '{"id":"farewell","speaker":"Smith","text":"Strike true."},'
+        + '{"id":"shop","speaker":"Smith","text":"Fine steel here."},'
+        + '{"id":"forge_greeting","speaker":"Smith","text":"Ah, a warrior!","set_flag":"met_smith",'
+        + '"choices":[{"text":"Show wares","next":"shop"},{"text":"Leave","next":"farewell"}]}'
+        + "]}"
+    )
+
+    # 1. Verify direct ItemDatabase + compile_items_to_gameplay_catalog
+    var db = ItemDatabase()
+    assert_equal(db.load_json(items_json), 3)
+    var direct_cat = GameplayCatalogResource()
+    assert_equal(compile_items_to_gameplay_catalog(db, direct_cat), 3)
+    var blade_id = narrative_item_id_hash("flame_blade")
+    var mail_id = narrative_item_id_hash("warden_mail")
+    var pot_id = narrative_item_id_hash("crimson_draught")
+    ref b_def = direct_cat.items.items[direct_cat.items.find(blade_id)]
+    ref m_def = direct_cat.items.items[direct_cat.items.find(mail_id)]
+    ref p_def = direct_cat.items.items[direct_cat.items.find(pot_id)]
+    assert_true(abs(b_def.weapon_damage_bonus - Float32(18.5)) < Float32(1e-4))
+    assert_true(abs(m_def.armor_mitigation - Float32(0.35)) < Float32(1e-4))
+    assert_true(abs(p_def.heal_hp - Float32(40.0)) < Float32(1e-4))
+    assert_true(abs(p_def.restore_stamina - Float32(25.0)) < Float32(1e-4))
+    assert_true(abs(p_def.damage_buff_mult - Float32(1.5)) < Float32(1e-4))
+    assert_true(abs(p_def.damage_buff_sec - Float32(8.0)) < Float32(1e-4))
+    assert_true(p_def.consumable)
+
+    # 2. Verify live NarrativePlugin.build + GameplayPlugin preserves BOTH item stats AND .fldlg entry_node_id!
+    var app = EngineApp(AppConfig(headless=True))
+    var gp = GameplayPlugin()
+    gp.build(app)
+    var np = NarrativePlugin()
+    np.add_items_json(items_json)
+    np.add_dialogue_json(dlg_json)
+    np.build(app)
+
+    var reg_opt = app.resources.get_ptr[DialogueEntryRegistryResource]()
+    assert_true(Bool(reg_opt), "NarrativePlugin.build must register DialogueEntryRegistryResource")
+    assert_true(reg_opt.value()[unsafe_offset=0].has_entry_node("blacksmith_talk"))
+    assert_equal(
+        reg_opt.value()[unsafe_offset=0].get_entry_node("blacksmith_talk", -1),
+        2,
+        "NarrativePlugin.build must preserve non-zero authored .fldlg entry_node_id",
+    )
+    assert_equal(dialogue_entry_node_id(app.resources, "blacksmith_talk"), 2)
+
+    # Live entity equips authored .flitems weapon+armor, drinks authored potion, and starts dialogue at authored entry!
+    var hero = app.world.spawn()
+    var cs = CombatStateComponent(max_hp=100.0, max_poise=50.0, team=1)
+    cs.hp = Float32(45.0)
+    cs.stamina = Float32(30.0)
+    var inv = InventoryComponent(8, 6, 100.0)
+    var cat_copy = app.resources.get_ptr[GameplayCatalogResource]().value()[unsafe_offset=0].items.copy()
+    assert_equal(inv.add_item(cat_copy, blade_id, 1), 1)
+    assert_equal(inv.add_item(cat_copy, mail_id, 1), 1)
+    assert_equal(inv.add_item(cat_copy, pot_id, 1), 1)
+    assert_true(inv.equip_item(cat_copy, blade_id))
+    assert_true(inv.equip_item(cat_copy, mail_id))
+    _ = app.world.insert[CombatStateComponent](hero, cs^)
+    _ = app.world.insert[InventoryComponent](hero, inv^)
+    _ = app.world.insert[QuestLogComponent](hero, QuestLogComponent())
+    _ = app.world.insert[DialogueRunnerComponent](
+        hero, DialogueRunnerComponent("blacksmith_talk", DIALOGUE_START_AT_ENTRY)
+    )
+
+    # Step fixed tick: equipment syncs into CombatStateComponent AND DialogueRunner starts at authored node 2!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    ref cs_after = app.world.get_ptr[CombatStateComponent](hero).value()[unsafe_offset=0]
+    assert_true(abs(cs_after.weapon_damage_bonus - Float32(18.5)) < Float32(1e-4))
+    assert_true(abs(cs_after.armor_mitigation - Float32(0.35)) < Float32(1e-4))
+    ref dr_after = app.world.get_ptr[DialogueRunnerComponent](hero).value()[unsafe_offset=0]
+    assert_true(dr_after.runner.active)
+    assert_equal(dr_after.runner.current_node_id, 2, "DIALOGUE_START_AT_ENTRY must enter authored entry_node_id=2")
+    assert_true(
+        app.world.get_ptr[QuestLogComponent](hero).value()[unsafe_offset=0].has_flag("met_smith"),
+        "entering authored entry node must fire on_enter_effects",
+    )
+
+    # Verify start_dialogue_at_entry helper also queues authored entry_node_id=2
+    assert_true(start_dialogue_at_entry(app.world, hero, app.resources, "blacksmith_talk"))
+    assert_equal(app.world.get_ptr[DialogueRunnerComponent](hero).value()[unsafe_offset=0].pending_start_node, 2)
+
+    # Verify authored consumable potion applies heal_hp + restore_stamina + damage_buff_mult/sec!
+    assert_true(use_consumable_item(app.world, hero, cat_copy, pot_id))
+    ref cs_pot = app.world.get_ptr[CombatStateComponent](hero).value()[unsafe_offset=0]
+    assert_true(abs(cs_pot.hp - Float32(85.0)) < Float32(1e-2))
+    assert_true(cs_pot.stamina >= Float32(54.0))
+    assert_true(abs(cs_pot.damage_buff_mult - Float32(1.5)) < Float32(1e-4))
+    assert_true(abs(cs_pot.damage_buff_sec - Float32(8.0)) < Float32(1e-4))
+    app.shutdown()
+    print("[PASS] test_v20f_flitems_combat_stats_and_fldlg_entry_node_id")
+
+
 def main() raises:
     test_terrain_erosion_and_spline_carving()
     test_wfc_backtracking_and_split_grammar()
@@ -1279,4 +1394,5 @@ def main() raises:
     test_biome_and_vehicle_soundscapes()
     test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions()
     test_v19f_swept_combat_guard_parry_equipment_and_save_remap()
+    test_v20f_flitems_combat_stats_and_fldlg_entry_node_id()
     print("ALL BET H WORLDS, GAMEPLAY, PARKOUR, DESTRUCTION & SPATIAL AUDIO TESTS PASSED!")

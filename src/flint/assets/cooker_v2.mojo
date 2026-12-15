@@ -17,7 +17,7 @@ from std.memory import bitcast
 from flint.core.detsort import stable_order
 from flint.core.ecs import run_parallel_ctx
 from flint.core.jobs import JobPool, default_worker_count
-from flint.core.lz4 import hash_list
+from flint.core.lz4 import address_of, hash_list, lz4_compress
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.json import JsonDocument, parse_json
@@ -53,7 +53,17 @@ from flint.assets.flpk_v3 import (
     ASSET_KIND_TEXTURE,
     CHUNK_COMP_LZ4,
     CHUNK_COMP_NONE,
+    CHUNK_COMP_TOMBSTONE,
+    FLPK_EMPTY_SLOT_SENTINEL,
+    FLPK_FLAG_PAGE_ALIGNED,
+    FLPK_FLAG_WIDE_STR_POOL,
     FLPK_HEADER_BYTES,
+    FLPK_MAX_ENTRIES,
+    FLPK_MAX_HASH_CAP,
+    FLPK_MAX_PATH_BYTES,
+    FLPK_PATH_SLOT_BYTES,
+    FLPK_TOC_ENTRY_BYTES,
+    FLPK_UUID_SLOT_BYTES,
     FLPK_V3_MAGIC,
     FLPK_V3_VERSION,
     SUB_ID_SOURCE_GLB,
@@ -70,7 +80,9 @@ from flint.assets.flpk_v3 import (
     AssetMeta,
     AssetUuid,
     FlpkBuildChunk,
+    FlpkV3MappedArchive,
     crc64_ecma,
+    crc64_ecma_ptr,
     encode_audio_pcm_slab,
     encode_audio_page_hashes,
     encode_bvh8_collider_slab,
@@ -78,6 +90,7 @@ from flint.assets.flpk_v3 import (
     encode_cooked_rig_slab,
     encode_flpk_v3,
     encode_texture_tail_slab,
+    fnv64_str,
     load_or_init_flmeta,
     mip_to_sub_id,
 )
@@ -343,8 +356,9 @@ def _save_bundle_to_cache(cache_path: String, bundle: CookedAssetBundle) -> Bool
         w.u8(ch.asset_kind)
         w.u8(ch.compression)
         w.u32(UInt32(len(ch.raw_payload)))
-        for b in ch.raw_payload:
-            w.u8(b)
+        if len(ch.raw_payload) > 0:
+            w.write_bytes_raw(Int(ch.raw_payload.unsafe_ptr()), len(ch.raw_payload))
+            _ = len(ch.raw_payload)
     w.end()
     return write_file_durable(cache_path, w.data, sync=False)
 
@@ -587,11 +601,13 @@ def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") 
             var ak = r.u8()
             var comp = r.u8()
             var plen = Int(r.u32())
-            if r.failed or plen < 0 or plen > r.remaining():
+            if r.failed or plen < 0 or plen > r.limit() - r.offset:
                 return CookedAssetBundle()
-            var pay = List[UInt8](capacity=plen)
-            for _ in range(plen):
-                pay.append(r.u8())
+            var pay = List[UInt8](unsafe_uninit_length=plen)
+            if plen > 0:
+                if not r.read_bytes_raw(Int(pay.unsafe_ptr()), plen):
+                    return CookedAssetBundle()
+                _ = len(pay)
             b.chunks.append(FlpkBuildChunk(b.uuid, b.rel_path, sub_id, ak, pay^, comp))
         r.leave()
         if not r.failed:
@@ -1683,6 +1699,600 @@ def _matches_workspace(
     return _workspace_signature(rel_paths, hashes, page_align) == expected
 
 
+@always_inline
+def _inc_mix64(x: UInt64) -> UInt64:
+    var z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+
+
+@always_inline
+def _inc_robin_uuid_hash(uuid: AssetUuid, sub_id: UInt16) -> UInt64:
+    return _inc_mix64(uuid.hash64() ^ (UInt64(sub_id) * 0x9E3779B97F4A7C15))
+
+
+@always_inline
+def _inc_robin_path_hash(path_fnv: UInt64, sub_id: UInt16) -> UInt64:
+    return _inc_mix64(path_fnv ^ (UInt64(sub_id) * 0xBF58476D1CE4E5B9))
+
+
+@always_inline
+def _inc_align_up(val: Int, align: Int) -> Int:
+    return (val + align - 1) & ~(align - 1)
+
+
+@always_inline
+def _inc_put_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+@always_inline
+def _inc_put_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _inc_put_u64_le(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & 0xFF))
+
+
+@always_inline
+def _inc_write_u64_at(mut out: List[UInt8], at: Int, v: UInt64):
+    for s in range(8):
+        out[at + s] = UInt8((v >> UInt64(s * 8)) & 0xFF)
+
+
+struct _IncSlabEntry(Copyable, Movable):
+    var uuid: AssetUuid
+    var rel_path: String
+    var sub_id: UInt16
+    var asset_kind: UInt8
+    var compression: UInt8
+    var uncompressed_bytes: UInt64
+    var payload_crc64: UInt64
+    var prior_offset: Int
+    var prior_len: Int
+    var fresh_stored: List[UInt8]
+
+    def __init__(
+        out self,
+        uuid: AssetUuid,
+        rel_path: String,
+        sub_id: UInt16,
+        asset_kind: UInt8,
+        compression: UInt8,
+        uncompressed_bytes: UInt64,
+        payload_crc64: UInt64,
+        prior_offset: Int,
+        prior_len: Int,
+        var fresh_stored: List[UInt8] = List[UInt8](),
+    ):
+        self.uuid = uuid
+        self.rel_path = rel_path
+        self.sub_id = sub_id
+        self.asset_kind = asset_kind
+        self.compression = compression
+        self.uncompressed_bytes = uncompressed_bytes
+        self.payload_crc64 = payload_crc64
+        self.prior_offset = prior_offset
+        self.prior_len = prior_len
+        self.fresh_stored = fresh_stored^
+
+    def __init__(out self, *, copy: Self):
+        self.uuid = copy.uuid
+        self.rel_path = copy.rel_path
+        self.sub_id = copy.sub_id
+        self.asset_kind = copy.asset_kind
+        self.compression = copy.compression
+        self.uncompressed_bytes = copy.uncompressed_bytes
+        self.payload_crc64 = copy.payload_crc64
+        self.prior_offset = copy.prior_offset
+        self.prior_len = copy.prior_len
+        self.fresh_stored = copy.fresh_stored.copy()
+
+    @always_inline
+    def stored_len(self) -> Int:
+        return self.prior_len if self.prior_offset >= 0 else len(self.fresh_stored)
+
+
+struct IncrementalPackResult(Copyable, Movable):
+    """Output of `pack_workspace_incremental` raw compressed chunk-copy fast path (`#068`)."""
+    var ok: Bool
+    var flpk_bytes: List[UInt8]
+    var total_chunks: Int
+    var reused_chunks: Int
+    var fresh_chunks: Int
+
+    def __init__(out self):
+        self.ok = False
+        self.flpk_bytes = List[UInt8]()
+        self.total_chunks = 0
+        self.reused_chunks = 0
+        self.fresh_chunks = 0
+
+    def __init__(out self, *, copy: Self):
+        self.ok = copy.ok
+        self.flpk_bytes = copy.flpk_bytes.copy()
+        self.total_chunks = copy.total_chunks
+        self.reused_chunks = copy.reused_chunks
+        self.fresh_chunks = copy.fresh_chunks
+
+
+def pack_workspace_incremental(
+    prior_flpk_path: String,
+    keep_asset_uuids: List[AssetUuid],
+    fresh_chunks: List[FlpkBuildChunk],
+    page_align: Bool = True,
+) -> IncrementalPackResult:
+    """Builds a valid `.flpk` v3 archive by raw-copying unchanged pre-compressed entry slabs
+    directly from `prior_flpk_path` (zero decompression, zero LZ4 re-compression!) and appending
+    only `fresh_chunks` for dirty/new assets (`#068`)."""
+    var res = IncrementalPackResult()
+    var prior = FlpkV3MappedArchive.open(prior_flpk_path)
+    if not prior.valid:
+        return res^
+
+    var keep_set = Dict[String, Int]()
+    for i in range(len(keep_asset_uuids)):
+        keep_set[keep_asset_uuids[i].format()] = 0
+
+    var fresh_override = Dict[String, Bool]()
+    for i in range(len(fresh_chunks)):
+        ref ch = fresh_chunks[i]
+        fresh_override[ch.uuid.format() + "#" + String(Int(ch.sub_id))] = True
+
+    var entries = List[_IncSlabEntry]()
+    var n_prior = prior.toc_count()
+    for ti in range(n_prior):
+        var e = prior.toc_entry(ti)
+        var ukey = e.uuid.format()
+        var hit = keep_set.get(ukey)
+        if not hit:
+            continue
+        var ov_key = ukey + "#" + String(Int(e.sub_id))
+        if fresh_override.get(ov_key, False):
+            continue
+        var p_off = Int(e.payload_offset)
+        var p_len = Int(e.compressed_bytes)
+        if p_off < 0 or p_len < 0 or p_off + p_len > prior.size:
+            prior.close()
+            return res^
+        var epath = prior.entry_path(ti)
+        if epath.byte_length() > FLPK_MAX_PATH_BYTES:
+            prior.close()
+            return res^
+        entries.append(
+            _IncSlabEntry(
+                e.uuid,
+                epath,
+                e.sub_id,
+                e.asset_kind,
+                e.compression,
+                e.uncompressed_bytes,
+                e.payload_crc64,
+                p_off,
+                p_len,
+            )
+        )
+        keep_set[ukey] = hit.value() + 1
+        res.reused_chunks += 1
+
+    # Verify every unchanged asset we expected to reuse actually existed in the prior pack
+    for i in range(len(keep_asset_uuids)):
+        var ukey = keep_asset_uuids[i].format()
+        if keep_set.get(ukey, 0) <= 0:
+            prior.close()
+            return res^
+
+    # Append newly cooked/dirty chunks (LZ4-compressing only fresh chunks as requested)
+    for i in range(len(fresh_chunks)):
+        ref ch = fresh_chunks[i]
+        if ch.rel_path.byte_length() > FLPK_MAX_PATH_BYTES:
+            prior.close()
+            return res^
+        var stored: List[UInt8]
+        var comp_mode: UInt8
+        if ch.compression == CHUNK_COMP_TOMBSTONE:
+            stored = List[UInt8]()
+            comp_mode = CHUNK_COMP_TOMBSTONE
+        elif ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
+            var lz = lz4_compress(ch.raw_payload)
+            if len(lz) > 0 and len(lz) < len(ch.raw_payload):
+                stored = lz^
+                comp_mode = CHUNK_COMP_LZ4
+            else:
+                stored = ch.raw_payload.copy()
+                comp_mode = CHUNK_COMP_NONE
+        else:
+            stored = ch.raw_payload.copy()
+            comp_mode = CHUNK_COMP_NONE
+        var slab_crc = crc64_ecma(stored)
+        entries.append(
+            _IncSlabEntry(
+                ch.uuid,
+                ch.rel_path,
+                ch.sub_id,
+                ch.asset_kind,
+                comp_mode,
+                UInt64(len(ch.raw_payload)),
+                slab_crc,
+                -1,
+                0,
+                stored^,
+            )
+        )
+        res.fresh_chunks += 1
+
+    var n = len(entries)
+    if UInt64(n) > FLPK_MAX_ENTRIES:
+        prior.close()
+        return res^
+    var hcap = 0 if n == 0 else 16
+    while n > 0 and hcap < max(16, n * 2):
+        if UInt64(hcap) > FLPK_MAX_HASH_CAP // 2:
+            prior.close()
+            return res^
+        hcap <<= 1
+    if UInt64(hcap) > FLPK_MAX_HASH_CAP:
+        prior.close()
+        return res^
+    var hmask = (hcap - 1) if hcap > 0 else 0
+
+    var seen_paths = Dict[String, UInt32]()
+    var compact_bytes = 0
+    var wide_bytes = 0
+    var max_path_len = 0
+    for i in range(n):
+        ref p = entries[i].rel_path
+        var plen = p.byte_length()
+        if plen > max_path_len:
+            max_path_len = plen
+        if not seen_paths.get(p):
+            seen_paths[p] = UInt32(0)
+            compact_bytes += plen
+            wide_bytes += 4 + plen
+
+    var wide_str = (compact_bytes > 0xFFFFF) or (max_path_len > 4095)
+    if wide_str and UInt64(wide_bytes) > UInt64(0xFFFFFFFF):
+        prior.close()
+        return res^
+
+    var str_pool = List[UInt8](capacity=wide_bytes if wide_str else compact_bytes)
+    var str_packed = List[UInt32](capacity=n)
+    var path_offsets = Dict[String, UInt32]()
+    for i in range(n):
+        ref e = entries[i]
+        var cached_off = path_offsets.get(e.rel_path)
+        if cached_off:
+            str_packed.append(cached_off.value())
+        else:
+            var p_off = len(str_pool)
+            var pb = e.rel_path.as_bytes()
+            var p_len = len(pb)
+            var packed: UInt32
+            if wide_str:
+                _inc_put_u32_le(str_pool, UInt32(p_len))
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off)
+            else:
+                for k in range(p_len):
+                    str_pool.append(pb[k])
+                packed = UInt32(p_off & 0xFFFFF) | (UInt32(p_len & 0xFFF) << 20)
+            path_offsets[e.rel_path] = packed
+            str_packed.append(packed)
+
+    var toc_off = FLPK_HEADER_BYTES
+    var uuid_tbl_off = toc_off + n * FLPK_TOC_ENTRY_BYTES
+    var path_tbl_off = uuid_tbl_off + hcap * FLPK_UUID_SLOT_BYTES
+    var str_pool_off = path_tbl_off + hcap * FLPK_PATH_SLOT_BYTES
+    var meta_end = _inc_align_up(str_pool_off + len(str_pool), 64)
+
+    var slab_align = 4096 if page_align else 64
+    var cur_off = _inc_align_up(meta_end, slab_align) if n > 0 else meta_end
+    var offsets = List[Int](capacity=n)
+    for i in range(n):
+        var slen = entries[i].stored_len()
+        cur_off = _inc_align_up(cur_off, slab_align if slen >= 4096 and page_align else 64)
+        offsets.append(cur_off)
+        cur_off += slen
+    var total_bytes = _inc_align_up(cur_off, 64)
+
+    # Build Robin-Hood UUID & Path-FNV64 hash tables
+    var u_hi = List[UInt64](length=hcap, fill=0)
+    var u_lo = List[UInt64](length=hcap, fill=0)
+    var u_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+    var u_psl = List[UInt32](length=hcap, fill=0)
+    var u_sub = List[UInt16](length=hcap, fill=0)
+
+    var p_fnv = List[UInt64](length=hcap, fill=0)
+    var p_toc = List[UInt32](length=hcap, fill=FLPK_EMPTY_SLOT_SENTINEL)
+    var p_psl = List[UInt16](length=hcap, fill=0)
+    var p_sub = List[UInt16](length=hcap, fill=0)
+
+    for i in range(n):
+        ref e = entries[i]
+        var ins_hi = e.uuid.hi
+        var ins_lo = e.uuid.lo
+        var ins_toc = UInt32(i)
+        var ins_sub = e.sub_id
+        var ins_psl = UInt32(1)
+        var slot = Int(_inc_robin_uuid_hash(e.uuid, e.sub_id)) & hmask
+        for _ in range(hcap):
+            if u_psl[slot] == 0:
+                u_hi[slot] = ins_hi
+                u_lo[slot] = ins_lo
+                u_toc[slot] = ins_toc
+                u_psl[slot] = ins_psl
+                u_sub[slot] = ins_sub
+                break
+            if u_psl[slot] < ins_psl:
+                var th = u_hi[slot]; var tl = u_lo[slot]; var tt = u_toc[slot]; var tp = u_psl[slot]; var ts = u_sub[slot]
+                u_hi[slot] = ins_hi; u_lo[slot] = ins_lo; u_toc[slot] = ins_toc; u_psl[slot] = ins_psl; u_sub[slot] = ins_sub
+                ins_hi = th; ins_lo = tl; ins_toc = tt; ins_psl = tp; ins_sub = ts
+            slot = (slot + 1) & hmask
+            ins_psl += 1
+
+        var fnv = fnv64_str(e.rel_path)
+        var pk_fnv = fnv
+        var pk_toc = UInt32(i)
+        var pk_sub = e.sub_id
+        var pk_psl = UInt16(1)
+        var pslot = Int(_inc_robin_path_hash(fnv, e.sub_id)) & hmask
+        for _ in range(hcap):
+            if p_psl[pslot] == 0:
+                p_fnv[pslot] = pk_fnv
+                p_toc[pslot] = pk_toc
+                p_psl[pslot] = pk_psl
+                p_sub[pslot] = pk_sub
+                break
+            if p_psl[pslot] < pk_psl:
+                var tf = p_fnv[pslot]; var tt2 = p_toc[pslot]; var tp2 = p_psl[pslot]; var ts2 = p_sub[pslot]
+                p_fnv[pslot] = pk_fnv; p_toc[pslot] = pk_toc; p_psl[pslot] = pk_psl; p_sub[pslot] = pk_sub
+                pk_fnv = tf; pk_toc = tt2; pk_psl = tp2; pk_sub = ts2
+            pslot = (pslot + 1) & hmask
+            pk_psl += 1
+
+    # Emit header + TOC + Robin-Hood tables + string pool
+    var hdr_flags = (FLPK_FLAG_PAGE_ALIGNED if page_align else UInt32(0)) | (
+        FLPK_FLAG_WIDE_STR_POOL if wide_str else UInt32(0)
+    )
+    var out = List[UInt8](capacity=total_bytes)
+    _inc_put_u32_le(out, FLPK_V3_MAGIC)
+    _inc_put_u32_le(out, FLPK_V3_VERSION)
+    _inc_put_u32_le(out, hdr_flags)
+    _inc_put_u32_le(out, UInt32(n))
+    _inc_put_u64_le(out, UInt64(toc_off))
+    _inc_put_u64_le(out, UInt64(uuid_tbl_off))
+    _inc_put_u64_le(out, UInt64(path_tbl_off))
+    _inc_put_u32_le(out, UInt32(hcap))
+    _inc_put_u32_le(out, UInt32(len(str_pool)))
+    _inc_put_u64_le(out, UInt64(total_bytes))
+    _inc_put_u64_le(out, UInt64(0))
+
+    for i in range(n):
+        ref e = entries[i]
+        _inc_put_u64_le(out, e.uuid.hi)
+        _inc_put_u64_le(out, e.uuid.lo)
+        _inc_put_u64_le(out, fnv64_str(e.rel_path))
+        _inc_put_u64_le(out, UInt64(offsets[i]))
+        _inc_put_u64_le(out, UInt64(e.stored_len()))
+        _inc_put_u64_le(out, e.uncompressed_bytes)
+        _inc_put_u64_le(out, e.payload_crc64)
+        _inc_put_u16_le(out, e.sub_id)
+        out.append(e.asset_kind)
+        out.append(e.compression)
+        _inc_put_u32_le(out, str_packed[i])
+
+    for s in range(hcap):
+        _inc_put_u64_le(out, u_hi[s])
+        _inc_put_u64_le(out, u_lo[s])
+        _inc_put_u32_le(out, u_toc[s])
+        _inc_put_u32_le(out, u_psl[s])
+        _inc_put_u16_le(out, u_sub[s])
+        _inc_put_u16_le(out, 0)
+        _inc_put_u32_le(out, 0)
+
+    for s in range(hcap):
+        _inc_put_u64_le(out, p_fnv[s])
+        _inc_put_u32_le(out, p_toc[s])
+        _inc_put_u16_le(out, p_psl[s])
+        _inc_put_u16_le(out, p_sub[s])
+
+    if len(str_pool) > 0:
+        var sp_dst = len(out)
+        out.resize(unsafe_uninit_length=sp_dst + len(str_pool))
+        _ = external_call["memcpy", Int](
+            Int(out.unsafe_ptr()) + sp_dst, Int(str_pool.unsafe_ptr()), len(str_pool)
+        )
+        _ = len(str_pool)
+    while len(out) < meta_end:
+        out.append(0)
+
+    var hdr_crc = crc64_ecma_ptr(address_of(out), 56, 0)
+    var meta_crc = crc64_ecma_ptr(address_of(out) + 64, meta_end - 64, hdr_crc)
+    _inc_write_u64_at(out, 56, meta_crc)
+
+    # Zero-extend to full archive size, then bulk-memcpy raw slabs directly from prior mmap or fresh buffers!
+    out.resize(total_bytes, UInt8(0))
+    var out_base = Int(out.unsafe_ptr())
+    for i in range(n):
+        ref e = entries[i]
+        var slen = e.stored_len()
+        if slen <= 0:
+            continue
+        if e.prior_offset >= 0:
+            _ = external_call["memcpy", Int](
+                out_base + offsets[i],
+                prior.addr + e.prior_offset,
+                slen,
+            )
+        else:
+            _ = external_call["memcpy", Int](
+                out_base + offsets[i],
+                Int(e.fresh_stored.unsafe_ptr()),
+                slen,
+            )
+    _ = len(out)
+    prior.close()
+
+    res.ok = True
+    res.flpk_bytes = out^
+    res.total_chunks = n
+    return res^
+
+
+struct _SavedDepStamp(Copyable, Movable):
+    var rel_path: String
+    var size: Int
+    var mtime: Int
+    var ctime: Int
+    var ino: Int
+
+    def __init__(out self, rel_path: String, size: Int, mtime: Int, ctime: Int, ino: Int):
+        self.rel_path = rel_path
+        self.size = size
+        self.mtime = mtime
+        self.ctime = ctime
+        self.ino = ino
+
+    def __init__(out self, *, copy: Self):
+        self.rel_path = copy.rel_path
+        self.size = copy.size
+        self.mtime = copy.mtime
+        self.ctime = copy.ctime
+        self.ino = copy.ino
+
+
+struct _SavedAssetStamp(Copyable, Movable):
+    var uuid: AssetUuid
+    var rel_path: String
+    var src_hash: UInt64
+    var settings_hash: UInt64
+    var s_sz: Int
+    var s_mt: Int
+    var s_ct: Int
+    var s_in: Int
+    var m_sz: Int
+    var m_mt: Int
+    var m_ct: Int
+    var m_in: Int
+    var deps: List[_SavedDepStamp]
+
+    def __init__(
+        out self,
+        uuid: AssetUuid,
+        rel_path: String,
+        src_hash: UInt64,
+        settings_hash: UInt64,
+        s_sz: Int,
+        s_mt: Int,
+        s_ct: Int,
+        s_in: Int,
+        m_sz: Int,
+        m_mt: Int,
+        m_ct: Int,
+        m_in: Int,
+        var deps: List[_SavedDepStamp] = List[_SavedDepStamp](),
+    ):
+        self.uuid = uuid
+        self.rel_path = rel_path
+        self.src_hash = src_hash
+        self.settings_hash = settings_hash
+        self.s_sz = s_sz
+        self.s_mt = s_mt
+        self.s_ct = s_ct
+        self.s_in = s_in
+        self.m_sz = m_sz
+        self.m_mt = m_mt
+        self.m_ct = m_ct
+        self.m_in = m_in
+        self.deps = deps^
+
+    def __init__(out self, *, copy: Self):
+        self.uuid = copy.uuid
+        self.rel_path = copy.rel_path
+        self.src_hash = copy.src_hash
+        self.settings_hash = copy.settings_hash
+        self.s_sz = copy.s_sz
+        self.s_mt = copy.s_mt
+        self.s_ct = copy.s_ct
+        self.s_in = copy.s_in
+        self.m_sz = copy.m_sz
+        self.m_mt = copy.m_mt
+        self.m_ct = copy.m_ct
+        self.m_in = copy.m_in
+        self.deps = copy.deps.copy()
+
+
+def _write_workspace_stamp_v4(
+    index_path: String,
+    page_align: Bool,
+    workspace_sig: UInt64,
+    flpk_bytes: List[UInt8],
+    output_flpk: String,
+    total_chunks: Int,
+    uuids: List[AssetUuid],
+    rel_paths: List[String],
+    full_paths: List[String],
+    input_hashes: List[Tuple[UInt64, UInt64]],
+    clean_src_root: String,
+    dep_graph: AssetDepGraph,
+):
+    var new_out_st = _file_stat_tuple(output_flpk)
+    var out_toc_crc = _read_u64_le_buf(flpk_bytes, 56)
+    var iw = BlobWriter()
+    iw.begin(_COOK_INDEX_TAG, 4)
+    iw.boolean(page_align)
+    iw.u64(workspace_sig)
+    iw.integer(len(flpk_bytes))
+    iw.integer(new_out_st[1])
+    iw.integer(new_out_st[2])
+    iw.integer(new_out_st[3])
+    iw.u64(out_toc_crc)
+    iw.u64(hash_list(flpk_bytes))
+    iw.u32(UInt32(total_chunks))
+    iw.u32(UInt32(len(uuids)))
+    for i in range(len(uuids)):
+        iw.u64(uuids[i].hi)
+        iw.u64(uuids[i].lo)
+        iw.text(rel_paths[i])
+        iw.u64(input_hashes[i][0])
+        iw.u64(input_hashes[i][1])
+        var s_st = _file_stat_tuple(full_paths[i])
+        iw.integer(s_st[0])
+        iw.integer(s_st[1])
+        iw.integer(s_st[2])
+        iw.integer(s_st[3])
+        var m_st = _file_stat_tuple(full_paths[i] + ".flmeta")
+        iw.integer(m_st[0])
+        iw.integer(m_st[1])
+        iw.integer(m_st[2])
+        iw.integer(m_st[3])
+        var deps = dep_graph.dependencies_of(rel_paths[i])
+        var ext_deps = List[String]()
+        for di in range(len(deps)):
+            if not deps[di].endswith(".flmeta"):
+                ext_deps.append(deps[di])
+        iw.u32(UInt32(len(ext_deps)))
+        for di in range(len(ext_deps)):
+            var drel = ext_deps[di]
+            var dfull = (clean_src_root + "/" + drel) if clean_src_root.byte_length() > 0 else drel
+            var dst = _file_stat_tuple(dfull)
+            iw.text(drel)
+            iw.integer(dst[0])
+            iw.integer(dst[1])
+            iw.integer(dst[2])
+            iw.integer(dst[3])
+    iw.end()
+    _ = write_file_durable(index_path, iw.data, sync=False)
+
+
 struct CookWorkspaceReport(Copyable, Movable):
     var ok: Bool
     var total_assets: Int
@@ -1692,6 +2302,9 @@ struct CookWorkspaceReport(Copyable, Movable):
     var total_chunks: Int
     var archive_bytes: Int
     var elapsed_ms: Float64
+    var chunks_reused_from_pack: Int
+    var chunks_recompressed: Int
+    var used_incremental_pack: Bool
     var uuids: List[AssetUuid]
     var rel_paths: List[String]
 
@@ -1704,6 +2317,9 @@ struct CookWorkspaceReport(Copyable, Movable):
         self.total_chunks = 0
         self.archive_bytes = 0
         self.elapsed_ms = 0.0
+        self.chunks_reused_from_pack = 0
+        self.chunks_recompressed = 0
+        self.used_incremental_pack = False
         self.uuids = List[AssetUuid]()
         self.rel_paths = List[String]()
 
@@ -1718,7 +2334,9 @@ def cook_workspace(
     page_align: Bool = True,
 ) -> CookWorkspaceReport:
     """Incrementally cooks all supported assets in `source_dir` (+ optional `procedural_items`) across
-    `JobPool` worker threads, caching per-asset `.flcook` bundles in `cache_dir` and writing `output_flpk`."""
+    `JobPool` worker threads, caching per-asset `.flcook` bundles in `cache_dir` and using the
+    incremental `.flpk` chunk-copy fast path (`pack_workspace_incremental`) + persisted dependency
+    stamps when a prior `output_flpk` exists (`#068`)."""
     var t0 = get_time()
     var rep = CookWorkspaceReport()
 
@@ -1730,10 +2348,10 @@ def cook_workspace(
     var full_paths = List[String]()
     var rel_paths = List[String]()
     var kinds = List[UInt8]()
-    if source_dir.byte_length() > 0:
-        var clean_src = _strip_trailing_slashes(source_dir)
-        if not is_symlink(clean_src):
-            _collect_workspace_sources(clean_src, "", full_paths, rel_paths, kinds)
+    var clean_src_root = _strip_trailing_slashes(source_dir) if source_dir.byte_length() > 0 else String()
+    if clean_src_root.byte_length() > 0:
+        if not is_symlink(clean_src_root):
+            _collect_workspace_sources(clean_src_root, "", full_paths, rel_paths, kinds)
 
     var total_n = len(full_paths) + len(procedural_items)
     rep.total_assets = total_n
@@ -1744,58 +2362,54 @@ def cook_workspace(
         rep.elapsed_ms = (get_time() - t0) * 1000.0
         return rep^
 
-    # Fast `(mtime, ctime, size, inode)` + 64B output header-CRC check before reading/hashing
-    # source files or the entire `.flpk` into RAM. Files within the coarse-clock racy-clean window
-    # (50 ms of index write) or `.gltf` files with external references fall back to content hashes.
+    # Load persisted v4 workspace stamp index (with per-asset source/meta/dependency stamps).
+    # Supports both:
+    #   (1) 100% unchanged fast path (< 1 ms, zero decompression/re-packing)
+    #   (2) Partial-change incremental `.flpk` chunk-copy fast path (`pack_workspace_incremental`),
+    #       reusing unchanged pre-compressed slabs directly from `output_flpk`!
     var out_u = AssetUuid.from_path(output_flpk)
     var index_path = cache_dir + "/workspace_stamp_" + String(out_u.hi) + "_" + String(out_u.lo) + ".bin"
     var out_st = _file_stat_tuple(output_flpk)
+    var prev_stamps = List[_SavedAssetStamp]()
+    var prev_by_rel = Dict[String, Int]()
+    var has_prior_index = False
+    var saved_page_align = False
+    var saved_sig = UInt64(0)
+    var saved_pack_size = -1
+    var saved_pack_mtime = -1
+    var saved_pack_ctime = -1
+    var saved_pack_ino = -1
+    var saved_pack_toc_crc = UInt64(0)
+    var saved_pack_hash = UInt64(0)
+    var saved_chunks = 0
+    var idx_time_ns = 0
+    comptime RACY_WINDOW_NS: Int = 50_000_000
+
     if (not force_recook) and len(procedural_items) == 0 and out_st[0] >= FLPK_HEADER_BYTES:
         var idx_st = _file_stat_tuple(index_path)
         var idx_raw = read_bytes(index_path)
         if idx_st[0] >= 12 and len(idx_raw) >= 12:
             try:
                 var ir = BlobReader(idx_raw^)
-                if ir.enter(_COOK_INDEX_TAG, 3) != 3:
-                    raise Error("obsolete workspace index")
-                var saved_page_align = ir.boolean()
-                var saved_sig = ir.u64()
-                var saved_pack_size = ir.integer()
-                var saved_pack_mtime = ir.integer()
-                var saved_pack_ctime = ir.integer()
-                var saved_pack_ino = ir.integer()
-                var saved_pack_toc_crc = ir.u64()
-                var saved_pack_hash = ir.u64()
-                var saved_chunks = Int(ir.u32())
-                var saved_cnt = Int(ir.u32())
-                var hdr_chk = _read_flpk_header_crc(output_flpk, out_st[0])
-                if (
-                    not ir.failed
-                    and saved_page_align == page_align
-                    and saved_pack_size == out_st[0]
-                    and saved_pack_mtime == out_st[1]
-                    and saved_pack_ctime == out_st[2]
-                    and saved_pack_ino == out_st[3]
-                    and hdr_chk[0]
-                    and hdr_chk[1] == saved_pack_toc_crc
-                    and saved_cnt == total_n
-                ):
-                    var idx_time_ns = max(idx_st[1], idx_st[2])
-                    comptime RACY_WINDOW_NS: Int = 50_000_000
-                    var all_stamps_match = True
-                    var needs_src_hash = False
-                    var needs_pack_hash = (
-                        out_st[1] >= idx_time_ns - RACY_WINDOW_NS
-                        or out_st[2] >= idx_time_ns - RACY_WINDOW_NS
-                    )
-                    var dep_graph_loaded = False
-                    var dep_graph = AssetDepGraph()
-                    var clean_src_root = _strip_trailing_slashes(source_dir)
-                    var cached_uuids = List[AssetUuid](capacity=saved_cnt)
-                    for i in range(saved_cnt):
+                var idx_ver = ir.enter(_COOK_INDEX_TAG, 4)
+                if idx_ver == 4:
+                    saved_page_align = ir.boolean()
+                    saved_sig = ir.u64()
+                    saved_pack_size = ir.integer()
+                    saved_pack_mtime = ir.integer()
+                    saved_pack_ctime = ir.integer()
+                    saved_pack_ino = ir.integer()
+                    saved_pack_toc_crc = ir.u64()
+                    saved_pack_hash = ir.u64()
+                    saved_chunks = Int(ir.u32())
+                    var saved_cnt = Int(ir.u32())
+                    idx_time_ns = max(idx_st[1], idx_st[2])
+                    for _ in range(saved_cnt):
                         var u_hi = ir.u64()
                         var u_lo = ir.u64()
-                        var saved_rel = ir.text()
+                        var s_rel = ir.text()
+                        var sh_src = ir.u64()
+                        var sh_set = ir.u64()
                         var s_sz = ir.integer()
                         var s_mt = ir.integer()
                         var s_ct = ir.integer()
@@ -1804,82 +2418,243 @@ def cook_workspace(
                         var m_mt = ir.integer()
                         var m_ct = ir.integer()
                         var m_in = ir.integer()
-                        if ir.failed or saved_rel != rel_paths[i]:
-                            all_stamps_match = False
-                            break
-                        var cur_s = _file_stat_tuple(full_paths[i])
-                        if (
-                            cur_s[0] != s_sz
-                            or cur_s[1] != s_mt
-                            or cur_s[2] != s_ct
-                            or cur_s[3] != s_in
-                        ):
-                            all_stamps_match = False
-                            break
-                        var cur_m = _file_stat_tuple(full_paths[i] + ".flmeta")
-                        if (
-                            cur_m[0] != m_sz
-                            or cur_m[1] != m_mt
-                            or cur_m[2] != m_ct
-                            or cur_m[3] != m_in
-                        ):
-                            all_stamps_match = False
-                            break
-                        var gltf_dep_dirty = False
-                        if full_paths[i].endswith(".gltf"):
-                            if not dep_graph_loaded:
-                                dep_graph = AssetDepGraph.load_bin(cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE)
-                                dep_graph_loaded = True
-                            var deps = dep_graph.dependencies_of(rel_paths[i])
-                            if len(deps) == 0:
-                                gltf_dep_dirty = True
-                            else:
-                                for di in range(len(deps)):
-                                    if deps[di].endswith(".flmeta"):
-                                        continue
-                                    var dfull = clean_src_root + "/" + deps[di]
-                                    var dst = _file_stat_tuple(dfull)
-                                    if (
-                                        dst[0] < 0
-                                        or dst[1] >= idx_time_ns - RACY_WINDOW_NS
-                                        or dst[2] >= idx_time_ns - RACY_WINDOW_NS
-                                    ):
-                                        gltf_dep_dirty = True
-                                        break
-                        if (
-                            gltf_dep_dirty
-                            or cur_s[1] >= idx_time_ns - RACY_WINDOW_NS
-                            or cur_s[2] >= idx_time_ns - RACY_WINDOW_NS
-                            or (
-                                cur_m[0] >= 0
-                                and (
-                                    cur_m[1] >= idx_time_ns - RACY_WINDOW_NS
-                                    or cur_m[2] >= idx_time_ns - RACY_WINDOW_NS
-                                )
+                        var n_deps = Int(ir.u32())
+                        if ir.failed or n_deps < 0 or n_deps > 4096:
+                            raise Error("corrupt dep stamp count")
+                        var deps = List[_SavedDepStamp](capacity=n_deps)
+                        for _ in range(n_deps):
+                            var drel = ir.text()
+                            var d_sz = ir.integer()
+                            var d_mt = ir.integer()
+                            var d_ct = ir.integer()
+                            var d_in = ir.integer()
+                            deps.append(_SavedDepStamp(drel, d_sz, d_mt, d_ct, d_in))
+                        if ir.failed:
+                            raise Error("truncated workspace stamp")
+                        prev_by_rel[s_rel] = len(prev_stamps)
+                        prev_stamps.append(
+                            _SavedAssetStamp(
+                                AssetUuid(u_hi, u_lo),
+                                s_rel,
+                                sh_src,
+                                sh_set,
+                                s_sz,
+                                s_mt,
+                                s_ct,
+                                s_in,
+                                m_sz,
+                                m_mt,
+                                m_ct,
+                                m_in,
+                                deps^,
                             )
-                        ):
-                            needs_src_hash = True
-                        cached_uuids.append(AssetUuid(u_hi, u_lo))
+                        )
                     ir.leave()
-                    if all_stamps_match and not ir.failed:
-                        var src_ok = True
-                        if needs_src_hash:
-                            src_ok = _matches_workspace(full_paths, rel_paths, kinds, page_align, saved_sig)
-                        var pack_ok = True
-                        if src_ok and needs_pack_hash:
-                            pack_ok = saved_pack_hash == hash_list(read_bytes(output_flpk))
-                        if src_ok and pack_ok:
-                            rep.uuids = cached_uuids^
-                            rep.rel_paths = rel_paths.copy()
-                            rep.ok = True
-                            rep.cache_hits = total_n
-                            rep.cooked_count = 0
-                            rep.total_chunks = saved_chunks
-                            rep.archive_bytes = out_st[0]
-                            rep.elapsed_ms = (get_time() - t0) * 1000.0
-                            return rep^
+                    if not ir.failed:
+                        has_prior_index = True
             except:
-                pass
+                prev_stamps.clear()
+                prev_by_rel = Dict[String, Int]()
+                has_prior_index = False
+
+    var hdr_chk = _read_flpk_header_crc(output_flpk, out_st[0]) if has_prior_index else (False, UInt64(0))
+    var prior_pack_valid = (
+        has_prior_index
+        and saved_page_align == page_align
+        and saved_pack_size == out_st[0]
+        and saved_pack_mtime == out_st[1]
+        and saved_pack_ctime == out_st[2]
+        and saved_pack_ino == out_st[3]
+        and hdr_chk[0]
+        and hdr_chk[1] == saved_pack_toc_crc
+    )
+    if prior_pack_valid:
+        var needs_pack_hash = (
+            out_st[1] >= idx_time_ns - RACY_WINDOW_NS
+            or out_st[2] >= idx_time_ns - RACY_WINDOW_NS
+        )
+        if needs_pack_hash:
+            prior_pack_valid = saved_pack_hash == hash_list(read_bytes(output_flpk))
+
+    # Classify each asset against persisted stamps + dependency stamps!
+    if prior_pack_valid:
+        var all_unchanged = (len(prev_stamps) == total_n)
+        var asset_unchanged = List[Bool](length=len(full_paths), fill=False)
+        var asset_uuids = List[AssetUuid](length=len(full_paths), fill=AssetUuid())
+        var asset_hashes = List[Tuple[UInt64, UInt64]](length=len(full_paths), fill=(UInt64(0), UInt64(0)))
+        var keep_uuids = List[AssetUuid]()
+        var dirty_indices = List[Int]()
+
+        for i in range(len(full_paths)):
+            var p_opt = prev_by_rel.get(rel_paths[i])
+            if not p_opt:
+                all_unchanged = False
+                dirty_indices.append(i)
+                continue
+            var p_idx = p_opt.value()
+            if p_idx != i:
+                all_unchanged = False
+            ref ps = prev_stamps[p_idx]
+            var cur_s = _file_stat_tuple(full_paths[i])
+            var cur_m = _file_stat_tuple(full_paths[i] + ".flmeta")
+            var stamp_ok = (
+                cur_s[0] == ps.s_sz
+                and cur_s[1] == ps.s_mt
+                and cur_s[2] == ps.s_ct
+                and cur_s[3] == ps.s_in
+                and cur_m[0] == ps.m_sz
+                and cur_m[1] == ps.m_mt
+                and cur_m[2] == ps.m_ct
+                and cur_m[3] == ps.m_in
+            )
+            var racy = (
+                cur_s[1] >= idx_time_ns - RACY_WINDOW_NS
+                or cur_s[2] >= idx_time_ns - RACY_WINDOW_NS
+                or (
+                    cur_m[0] >= 0
+                    and (
+                        cur_m[1] >= idx_time_ns - RACY_WINDOW_NS
+                        or cur_m[2] >= idx_time_ns - RACY_WINDOW_NS
+                    )
+                )
+            )
+            if stamp_ok:
+                for di in range(len(ps.deps)):
+                    ref dp = ps.deps[di]
+                    var dfull = (clean_src_root + "/" + dp.rel_path) if clean_src_root.byte_length() > 0 else dp.rel_path
+                    var cur_d = _file_stat_tuple(dfull)
+                    if (
+                        cur_d[0] != dp.size
+                        or cur_d[1] != dp.mtime
+                        or cur_d[2] != dp.ctime
+                        or cur_d[3] != dp.ino
+                    ):
+                        stamp_ok = False
+                        break
+                    if (
+                        cur_d[0] >= 0
+                        and (
+                            cur_d[1] >= idx_time_ns - RACY_WINDOW_NS
+                            or cur_d[2] >= idx_time_ns - RACY_WINDOW_NS
+                        )
+                    ):
+                        racy = True
+            if stamp_ok and (racy or (full_paths[i].endswith(".gltf") and len(ps.deps) == 0)):
+                # Verify exact content + external-dep preimage hash inside coarse-clock racy window
+                var raw_chk = List[UInt8]()
+                if _read_raw_cook_source(full_paths[i], kinds[i], raw_chk):
+                    var meta_chk = load_or_init_flmeta(
+                        full_paths[i], rel_paths[i], kinds[i], persist_if_missing=False
+                    )
+                    var cur_sh = _cook_source_preimage_hash(raw_chk, full_paths[i])
+                    if cur_sh != ps.src_hash or meta_chk.settings_hash() != ps.settings_hash:
+                        stamp_ok = False
+                else:
+                    stamp_ok = False
+
+            if stamp_ok:
+                asset_unchanged[i] = True
+                asset_uuids[i] = ps.uuid
+                asset_hashes[i] = (ps.src_hash, ps.settings_hash)
+                keep_uuids.append(ps.uuid)
+            else:
+                all_unchanged = False
+                dirty_indices.append(i)
+
+        # Fast path 1: 100% of workspace assets & dependencies are unchanged!
+        if all_unchanged and len(dirty_indices) == 0:
+            if _workspace_signature(rel_paths, asset_hashes, page_align) == saved_sig:
+                rep.uuids = asset_uuids^
+                rep.rel_paths = rel_paths.copy()
+                rep.ok = True
+                rep.cache_hits = total_n
+                rep.cooked_count = 0
+                rep.total_chunks = saved_chunks
+                rep.archive_bytes = out_st[0]
+                rep.elapsed_ms = (get_time() - t0) * 1000.0
+                return rep^
+
+        # Fast path 2: Partial change -> cook ONLY dirty assets & raw-copy unchanged pre-compressed
+        # slabs directly from the prior `.flpk` via `pack_workspace_incremental` (`#068`)!
+        if len(keep_uuids) > 0:
+            var dirty_tasks = List[_CookTaskSlot](capacity=len(dirty_indices))
+            for di in range(len(dirty_indices)):
+                var idx = dirty_indices[di]
+                dirty_tasks.append(_CookTaskSlot(full_paths[idx], rel_paths[idx], kinds[idx], cache_dir, force_recook))
+
+            var dirty_chunks = List[FlpkBuildChunk]()
+            var dirty_cache_hits = 0
+            var dirty_cooked = 0
+            var dirty_failed = 0
+            if len(dirty_tasks) > 0:
+                var dctx = _CookParallelCtx(dirty_tasks^)
+                var nd = len(dctx.tasks)
+                if pool.allocated() and pool.workers > 0 and nd > 1:
+                    run_parallel_ctx(pool, nd, dctx, _cook_worker_body)
+                    dctx.keep_alive()
+                else:
+                    for ti in range(nd):
+                        _cook_worker_body(Int(Pointer(to=dctx)), ti)
+                    dctx.keep_alive()
+                for ti in range(nd):
+                    ref slot = dctx.tasks[ti]
+                    var idx = dirty_indices[ti]
+                    if slot.result.valid:
+                        asset_uuids[idx] = slot.result.uuid
+                        asset_hashes[idx] = (slot.source_hash, slot.settings_hash)
+                        if slot.was_cache_hit:
+                            dirty_cache_hits += 1
+                        else:
+                            dirty_cooked += 1
+                        for ci in range(len(slot.result.chunks)):
+                            dirty_chunks.append(slot.result.chunks[ci].copy())
+                    else:
+                        dirty_failed += 1
+
+            if dirty_failed > 0:
+                rep.failed_count = dirty_failed
+                rep.elapsed_ms = (get_time() - t0) * 1000.0
+                return rep^
+
+            var inc_res = pack_workspace_incremental(
+                output_flpk, keep_uuids, dirty_chunks, page_align=page_align
+            )
+            if inc_res.ok and len(inc_res.flpk_bytes) >= FLPK_HEADER_BYTES:
+                rep.ok = write_file_durable(output_flpk, inc_res.flpk_bytes)
+                rep.uuids = asset_uuids^
+                rep.rel_paths = rel_paths.copy()
+                rep.cache_hits = len(keep_uuids) + dirty_cache_hits
+                rep.cooked_count = dirty_cooked
+                rep.total_chunks = inc_res.total_chunks
+                rep.archive_bytes = len(inc_res.flpk_bytes)
+                rep.chunks_reused_from_pack = inc_res.reused_chunks
+                rep.chunks_recompressed = inc_res.fresh_chunks
+                rep.used_incremental_pack = True
+                if rep.ok:
+                    var dep_path = cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE
+                    var dep_graph = AssetDepGraph.load_bin(dep_path)
+                    for di in range(len(dirty_indices)):
+                        var idx = dirty_indices[di]
+                        dep_graph.scan_asset_dependencies(full_paths[idx], rel_paths[idx])
+                    _ = dep_graph.save_bin(dep_path)
+                    _write_workspace_stamp_v4(
+                        index_path,
+                        page_align,
+                        _workspace_signature(rel_paths, asset_hashes, page_align),
+                        inc_res.flpk_bytes,
+                        output_flpk,
+                        rep.total_chunks,
+                        rep.uuids,
+                        rep.rel_paths,
+                        full_paths,
+                        asset_hashes,
+                        clean_src_root,
+                        dep_graph,
+                    )
+                if cache_dir.byte_length() > 0:
+                    _ = prune_cook_cache_lru(cache_dir, DEFAULT_COOK_CACHE_MAX_BYTES)
+                rep.elapsed_ms = (get_time() - t0) * 1000.0
+                return rep^
 
     var tasks = List[_CookTaskSlot](capacity=total_n)
     for i in range(len(full_paths)):
@@ -1931,47 +2706,34 @@ def cook_workspace(
         return rep^
     rep.ok = write_file_durable(output_flpk, flpk_bytes)
     rep.total_chunks = len(all_chunks)
+    rep.chunks_recompressed = len(all_chunks)
     rep.archive_bytes = len(flpk_bytes)
 
-    if rep.ok and len(procedural_items) == 0:
-        var new_out_st = _file_stat_tuple(output_flpk)
-        var out_toc_crc = _read_u64_le_buf(flpk_bytes, 56)
-        var iw = BlobWriter()
-        iw.begin(_COOK_INDEX_TAG, 3)
-        iw.boolean(page_align)
-        iw.u64(_workspace_signature(rel_paths, input_hashes, page_align))
-        iw.integer(len(flpk_bytes))
-        iw.integer(new_out_st[1])
-        iw.integer(new_out_st[2])
-        iw.integer(new_out_st[3])
-        iw.u64(out_toc_crc)
-        iw.u64(hash_list(flpk_bytes))
-        iw.u32(UInt32(rep.total_chunks))
-        iw.u32(UInt32(len(rep.uuids)))
-        for i in range(len(rep.uuids)):
-            iw.u64(rep.uuids[i].hi)
-            iw.u64(rep.uuids[i].lo)
-            iw.text(rep.rel_paths[i])
-            var s_st = _file_stat_tuple(full_paths[i])
-            iw.integer(s_st[0])
-            iw.integer(s_st[1])
-            iw.integer(s_st[2])
-            iw.integer(s_st[3])
-            var m_st = _file_stat_tuple(full_paths[i] + ".flmeta")
-            iw.integer(m_st[0])
-            iw.integer(m_st[1])
-            iw.integer(m_st[2])
-            iw.integer(m_st[3])
-        iw.end()
-        _ = write_file_durable(index_path, iw.data, sync=False)
-
-    # Persist transitive asset dependency graph (`dep_graph.bin`) for incremental cooker & live hot-reload.
-    if rep.ok and source_dir.byte_length() > 0:
+    # Persist transitive asset dependency graph (`dep_graph.bin`) BEFORE writing v4 workspace stamps
+    # so external dependency stamps are captured accurately on the very first cook (`#068`).
+    var dep_graph = AssetDepGraph()
+    if rep.ok and clean_src_root.byte_length() > 0:
         var dep_path = cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE
-        var dep_graph = AssetDepGraph.load_bin(dep_path)
+        dep_graph = AssetDepGraph.load_bin(dep_path)
         for i in range(len(full_paths)):
             dep_graph.scan_asset_dependencies(full_paths[i], rel_paths[i])
         _ = dep_graph.save_bin(dep_path)
+
+    if rep.ok and len(procedural_items) == 0:
+        _write_workspace_stamp_v4(
+            index_path,
+            page_align,
+            _workspace_signature(rel_paths, input_hashes, page_align),
+            flpk_bytes,
+            output_flpk,
+            rep.total_chunks,
+            rep.uuids,
+            rep.rel_paths,
+            full_paths,
+            input_hashes,
+            clean_src_root,
+            dep_graph,
+        )
 
     if cache_dir.byte_length() > 0:
         _ = prune_cook_cache_lru(cache_dir, DEFAULT_COOK_CACHE_MAX_BYTES)

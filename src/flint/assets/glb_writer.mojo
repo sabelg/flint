@@ -276,7 +276,7 @@ def encode_native_glb(
     draco_pos_bits: Int = 14,
     draco_norm_bits: Int = 10,
     draco_uv_bits: Int = 12,
-    draco_edgebreaker: Bool = False,
+    draco_edgebreaker: Bool = True,
 ) -> List[UInt8]:
     """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs + morph tangents,
     animations, cameras, punctual lights, material variants, and KHR material extensions) into a
@@ -1469,9 +1469,9 @@ def encode_native_glb_draco(
     pos_bits: Int = 14,
     norm_bits: Int = 10,
     uv_bits: Int = 12,
-    edgebreaker: Bool = False,
+    edgebreaker: Bool = True,
 ) -> List[UInt8]:
-    """Serialize a NativeModel using Pure-Mojo `KHR_draco_mesh_compression` (#065)."""
+    """Serialize a NativeModel using Pure-Mojo `KHR_draco_mesh_compression` with Edgebreaker default (#065)."""
     return encode_native_glb(
         model,
         jpeg_texture_mask=jpeg_texture_mask,
