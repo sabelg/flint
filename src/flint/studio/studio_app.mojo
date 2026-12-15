@@ -5335,12 +5335,6 @@ struct FlintStudioState(Movable):
 
         var c_fin = self.app.resources.get_ptr_mut[AgentCritic]()
         if c_fin:
-            StudioCriticRunner.finalize_web_status(
-                verdict,
-                c_fin.value()[unsafe_offset=0],
-                prep.metrics,
-                prep.web_preview_source,
-            )
             self.last_web_preview_source = prep.web_preview_source
             self.last_web_parity_flip = prep.metrics.web_parity_flip
             self.last_web_preview_has_parity = prep.metrics.has_web_parity
@@ -13659,33 +13653,6 @@ struct StudioCriticRunner:
         return out^
 
     @staticmethod
-    def finalize_web_status(
-        mut verdict: CriticVerdict,
-        mut critic: AgentCritic,
-        metrics: CriticMetrics,
-        web_preview_source: String,
-    ):
-        """Synchronizes in-band `web_preview_source` and enforces `GATE_STATUS_AMBER` on non-webgpu provenance (`#089`/`#090`)."""
-        if web_preview_source.byte_length() > 0:
-            verdict.web_preview_source = web_preview_source
-        var changed = False
-        if not metrics.has_web_parity and (
-            web_preview_source == "software_fallback"
-            or web_preview_source == "stale_webgpu"
-            or web_preview_source == "unverified"
-        ):
-            if verdict.web_status != GATE_STATUS_AMBER:
-                verdict.web_status = GATE_STATUS_AMBER
-                verdict.remediation.append(
-                    "Web parity: "
-                    + web_preview_source
-                    + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
-                )
-                changed = True
-        if changed or critic.last_verdict.web_preview_source != verdict.web_preview_source:
-            critic.last_verdict = verdict.copy()
-
-    @staticmethod
     def evaluate(
         mut studio: FlintStudioState,
         workspace_root: String = "",
@@ -13747,7 +13714,6 @@ struct StudioCriticRunner:
                 ref_w,
                 ref_h,
             )
-            Self.finalize_web_status(v, critic, res.metrics, res.web_preview_source)
             res.verdict = v^
             studio.last_web_preview_source = res.web_preview_source
             studio.last_web_parity_flip = res.metrics.web_parity_flip

@@ -13,7 +13,7 @@ live `NavMesh` while bumping `NavMesh.epoch` for instant enemy squad re-routing.
 
 100% Pure Mojo 1.2 — zero C/C++ wrapper libraries, zero ML imports.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, floor, isfinite, max, min, sqrt
 from flint.app.engine_app import Resource
 from flint.core.jobs import JobPool, run_parallel_ctx
@@ -85,6 +85,14 @@ def _tile_coord(x: Float32, tile_size_m: Float32) -> Int:
     if not isfinite(x) or not isfinite(tile_size_m) or tile_size_m <= Float32(1.0e-3):
         return 0
     return Int(floor(Float64(x) / Float64(tile_size_m)))
+
+
+@always_inline
+def _tile_key(tx: Int, tz: Int) -> Int64:
+    """Packs signed `(tx, tz)` coordinates into a collision-free 64-bit hash key (`#087`)."""
+    var ux = UInt64(Int64(tx)) & UInt64(0xFFFFFFFF)
+    var uz = UInt64(Int64(tz)) & UInt64(0xFFFFFFFF)
+    return Int64((ux << UInt64(32)) | uz)
 
 
 @always_inline
@@ -631,6 +639,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
 
     var cfg: StreamingNavConfig
     var tiles: List[StreamingNavTile]
+    var tile_index: Dict[Int64, Int]
     var breaches: List[BreachFootprint]
     var bridges: List[SplineBridgeSpan]
     var sdf_edits: List[SdfEditFootprint]
@@ -656,6 +665,7 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     def __init__(out self, cfg: StreamingNavConfig = StreamingNavConfig()):
         self.cfg = cfg
         self.tiles = List[StreamingNavTile]()
+        self.tile_index = Dict[Int64, Int]()
         self.breaches = List[BreachFootprint]()
         self.bridges = List[SplineBridgeSpan]()
         self.sdf_edits = List[SdfEditFootprint]()
@@ -695,9 +705,12 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         return cnt
 
     def find_tile(self, tx: Int, tz: Int) -> Int:
-        for i in range(len(self.tiles)):
-            if self.tiles[i].tx == tx and self.tiles[i].tz == tz:
-                return i
+        """O(1) `(tx, tz)` lookup via `tile_index` (`#087`)."""
+        var hit = self.tile_index.get(_tile_key(tx, tz))
+        if hit:
+            var idx = hit.value()
+            if idx >= 0 and idx < len(self.tiles) and self.tiles[idx].tx == tx and self.tiles[idx].tz == tz:
+                return idx
         return -1
 
     def ensure_tile(mut self, tx: Int, tz: Int, priority: Int = TILE_PRIO_NORMAL) -> Int:
@@ -716,6 +729,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                     oldest_frame = self.tiles[i].last_used_frame
                     evict_idx = i
             if evict_idx >= 0:
+                var old_key = _tile_key(self.tiles[evict_idx].tx, self.tiles[evict_idx].tz)
+                _ = self.tile_index.pop(old_key, -1)
                 if evict_idx < len(self.tile_poly_ids):
                     for pi in range(len(self.tile_poly_ids[evict_idx])):
                         self._evicted_poly_ids.append(self.tile_poly_ids[evict_idx][pi])
@@ -724,14 +739,17 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
                 self.tiles[evict_idx].priority = priority
                 self.tiles[evict_idx].last_used_frame = self.frame_index
                 self.tiles[evict_idx].dirty_frame = self.frame_index
+                self.tile_index[_tile_key(tx, tz)] = evict_idx
                 return evict_idx
 
         var tile = StreamingNavTile(tx, tz, self.cfg.tile_world_size)
         tile.priority = priority
         tile.last_used_frame = self.frame_index
         tile.dirty_frame = self.frame_index
+        var new_idx = len(self.tiles)
         self.tiles.append(tile^)
-        return len(self.tiles) - 1
+        self.tile_index[_tile_key(tx, tz)] = new_idx
+        return new_idx
 
     def update_anchors(mut self, anchors: List[Vec3]) -> Int:
         """Streams in tiles within `cfg.stream_radius_m` around `anchors` and marks them LRU-fresh."""
@@ -1441,13 +1459,48 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
 
     def invalidate_aabb(mut self, lo: Vec3, hi: Vec3, priority: Int = TILE_PRIO_NORMAL) -> Int:
         """Marks ONLY existing cached tiles overlapping `[lo, hi]` (with walkable/pad margin) dirty
-        without spawning out-of-range tiles (`#087`)."""
+        in O(affected_tiles) via `tile_index` without spawning out-of-range tiles (`#087`)."""
         var pad = max(Float32(0.25), self.cfg.tile_pad_m) + self.cfg.nav_cfg.walkable_radius
         var ax0 = min(lo.x, hi.x) - pad
         var az0 = min(lo.z, hi.z) - pad
         var ax1 = max(lo.x, hi.x) + pad
         var az1 = max(lo.z, hi.z) + pad
+        var ts = max(Float32(1.0), self.cfg.tile_world_size)
+        var tx0 = _tile_coord(ax0 - Float32(1.0e-4), ts)
+        var tx1 = _tile_coord(ax1 + Float32(1.0e-4), ts)
+        var tz0 = _tile_coord(az0 - Float32(1.0e-4), ts)
+        var tz1 = _tile_coord(az1 + Float32(1.0e-4), ts)
+        var span_x = tx1 - tx0 + 1
+        var span_z = tz1 - tz0 + 1
         var marked = 0
+        if (
+            span_x > 0
+            and span_z > 0
+            and span_x <= 1024
+            and span_z <= 1024
+            and span_x * span_z <= len(self.tiles) * 2 + 16
+        ):
+            for tz in range(tz0, tz1 + 1):
+                for tx in range(tx0, tx1 + 1):
+                    var i = self.find_tile(tx, tz)
+                    if i < 0:
+                        continue
+                    if _aabb_overlap_xz(
+                        self.tiles[i].world_min.x,
+                        self.tiles[i].world_min.z,
+                        self.tiles[i].world_max.x,
+                        self.tiles[i].world_max.z,
+                        ax0,
+                        az0,
+                        ax1,
+                        az1,
+                    ):
+                        self.tiles[i].dirty = True
+                        self.tiles[i].dirty_frame = self.frame_index
+                        if priority > self.tiles[i].priority:
+                            self.tiles[i].priority = priority
+                        marked += 1
+            return marked
         for i in range(len(self.tiles)):
             if _aabb_overlap_xz(
                 self.tiles[i].world_min.x,
@@ -1768,6 +1821,23 @@ struct StreamingNavTileCacheSet(Resource, Copyable, Movable):
         for i in range(len(self.caches)):
             total += self.caches[i].notify_sdf_edit_bounds(lo, hi)
         return total
+
+    def consume_destruction_queue(mut self, mut dq: DestructionQueueResource) -> Int:
+        """Consumes pending `NavDirtyBoundsEvent`s across ALL radius caches in the set (`#087`)."""
+        var n = len(dq.nav_dirty_bounds)
+        if n == 0:
+            return 0
+        var n_caches = len(self.caches)
+        for i in range(n):
+            ref ev = dq.nav_dirty_bounds[i]
+            var fy = min(ev.bounds_min.y, ev.bounds_max.y)
+            for ci in range(n_caches):
+                _ = self.caches[ci].notify_breach_bounds(
+                    ev.bounds_min, ev.bounds_max, floor_y=fy, rubble_height=Float32(0.75)
+                )
+            dq.total_nav_invalidations += 1
+        dq.nav_dirty_bounds.clear()
+        return n
 
     def dirty_tile_count(self) -> Int:
         var total = 0

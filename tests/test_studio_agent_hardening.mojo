@@ -116,7 +116,8 @@ from flint.studio.agent_launch import (
     trust_project_agent_command,
 )
 from flint.studio.notifications import ToastManager
-from flint.studio.studio_app import FlintStudioState
+from flint.studio.studio_app import FlintStudioState, StudioCriticRunner
+from flint.studio.studio_memory_io import load_critic_verdict_state, save_critic_verdict_state
 
 
 def _bytes(s: String) -> List[UInt8]:
@@ -1503,6 +1504,108 @@ def test_v21g_mcp_tool_spec_readonly_gate_and_ratchet_schema() raises:
         )
 
 
+def test_v22e_critic_provenance_restart_ratchet_ttl_and_cluster_dag_mcp() raises:
+    """Flint v22-E regressions (`#090`, `#065`):
+      1. `load_critic_verdict_state` restores `critic.last_verdict.web_preview_source` BEFORE move
+         so Studio restarts preserve verdict provenance.
+      2. Single-source `AgentCritic.evaluate()` enforces `web_status` & `web_preview_source`
+         without duplicate `StudioCriticRunner.finalize_web_status`.
+      3. Headless `_tool_studio_ratchet_verify` advances decision TTL (`advance_turn_ttl(1)`)
+         and persists decayed TTL state to disk via `save_to_disk(mem_root)`.
+      4. `assets.build_virtual_mesh` MCP routes cleanly through canonical `ClusterDag` -> `.flvm`.
+    """
+    var ws = _tmp_dir("v22e_critic_ttl_dag")
+    var mem_dir = ws + "/.flint/memory"
+
+    # 1. #090: Critic web_preview_source survives save_critic_verdict_state -> load_critic_verdict_state restart
+    var c_orig = AgentCritic()
+    var m_fb = CriticMetrics()
+    m_fb.web_preview_source = "software_fallback"
+    var v_fb = c_orig.evaluate(m_fb)
+    assert_equal(v_fb.web_status, GATE_STATUS_AMBER)
+    assert_equal(v_fb.web_preview_source, "software_fallback")
+    assert_true(save_critic_verdict_state(c_orig, "software_fallback", Float64(0.125), mem_dir))
+
+    var c_reloaded = AgentCritic()
+    var out_src = String("")
+    var out_flip = Float64(0.0)
+    assert_true(load_critic_verdict_state(c_reloaded, out_src, out_flip, mem_dir))
+    assert_equal(out_src, "software_fallback")
+    assert_equal(
+        c_reloaded.last_verdict.web_preview_source,
+        "software_fallback",
+        "#090: load_critic_verdict_state must restore v.web_preview_source BEFORE critic.last_verdict = v^",
+    )
+    assert_equal(c_reloaded.last_verdict.web_status, GATE_STATUS_AMBER)
+
+    # 2. #090: StudioCriticRunner.evaluate relies solely on AgentCritic.evaluate() for provenance
+    var studio = FlintStudioState(
+        project_root=ws, headless=True, render_tier=RENDER_TIER_0_HEADLESS_SIMD, width=160, height=96, worker_threads=0
+    )
+    studio.ensure_memory_loaded()
+    var run_fb = StudioCriticRunner.evaluate(
+        studio,
+        workspace_root=ws,
+        web_source_in="stale_webgpu",
+        default_w=64,
+        default_h=64,
+        persist_verdict=True,
+    )
+    assert_equal(run_fb.verdict.web_status, GATE_STATUS_AMBER)
+    assert_equal(run_fb.verdict.web_preview_source, "stale_webgpu")
+
+    # 3. #090: Headless MCP studio.ratchet_verify calls advance_turn_ttl(1) and save_to_disk(mem_root)
+    var m_ptr = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+    assert_true(Bool(m_ptr))
+    _ = m_ptr.value()[unsafe_offset=0].upsert_decision(
+        key="v22e.ephemeral_hint",
+        value="test_ttl_decay",
+        category="lookdev",
+        pinned=False,
+        ttl_turns=2,
+    )
+    assert_equal(m_ptr.value()[unsafe_offset=0].decisions[len(m_ptr.value()[unsafe_offset=0].decisions) - 1].age_turns, 0)
+
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    mcp.require_initialize = False
+    var rv1 = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"width":64,"height":64}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(rv1.find('\\"ok\\":true') >= 0, "#090: studio.ratchet_verify must succeed: " + rv1)
+
+    # Reload a fresh AgentMemoryStore directly from disk and verify age_turns advanced to 1 and persisted!
+    var disk_mem = AgentMemoryStore()
+    assert_true(disk_mem.load_from_disk(ws), "#090: ratchet_verify must persist decisions.json via save_to_disk(mem_root)")
+    var found_age = -1
+    for di in range(len(disk_mem.decisions)):
+        if disk_mem.decisions[di].key == "v22e.ephemeral_hint":
+            found_age = disk_mem.decisions[di].age_turns
+            break
+    assert_equal(found_age, 1, "#090: headless ratchet_verify must advance_turn_ttl(1) and save_to_disk(mem_root)")
+
+    # 4. #065: MCP assets.build_virtual_mesh uses canonical ClusterDag backend & emits valid .flvm
+    var vm_r = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"assets.build_virtual_mesh","arguments":{"preset":"sphere","group_size":4,"max_lods":4,"flvm_out":"v22e_sphere.flvm"}}}',
+        studio,
+        assets,
+        pool,
+    )
+    assert_true(
+        vm_r.find('\\"ok\\":true') >= 0
+        and vm_r.find('\\"dag_backend\\":\\"cluster_dag\\"') >= 0
+        and vm_r.find('\\"cluster_dag_monotonic\\":true') >= 0
+        and vm_r.find('\\"wrote_flvm\\":true') >= 0,
+        "#065: assets.build_virtual_mesh must route cleanly through ClusterDag -> .flvm: " + vm_r,
+    )
+    assert_true(file_size(ws + "/v22e_sphere.flvm") > 56, "#065: written .flvm must be non-empty")
+    assets.close()
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -1522,4 +1625,5 @@ def main() raises:
     test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel()
     test_v19g_inband_critic_provenance_and_director_artifact()
     test_v21g_mcp_tool_spec_readonly_gate_and_ratchet_schema()
-    print("[PASS] All 15 agent hardening + v8 + v9 + v13-G + v14-G + v19-G + v21-G suites PASSED!")
+    test_v22e_critic_provenance_restart_ratchet_ttl_and_cluster_dag_mcp()
+    print("[PASS] All 16 agent hardening + v8..v22-E suites PASSED!")

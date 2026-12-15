@@ -98,8 +98,13 @@ from flint.assets.sfm_io import (
     parse_colmap_points3d_txt,
     parse_tum_trajectory,
 )
-from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag, validate_virtual_mesh_dag
+from flint.assets.virtual_mesh_dag import (
+    build_virtual_mesh_dag,
+    validate_virtual_mesh_dag,
+    virtual_mesh_dag_from_cluster_dag,
+)
 from flint.assets.virtual_mesh_pack import pack_flvm
+from flint.render.sota_geometry_cluster_dag import build_cluster_dag, dag_check_monotonic
 from flint.camera.spline_sequencer import build_waterfront_flyover_path
 from flint.platform.os import (
     env_value,
@@ -1504,7 +1509,13 @@ def dispatch_mcp_assets_tool(
             src_mesh = brep_to_mesh(solid)
             src_label = "cad:" + solid.name
 
-        var dag = build_virtual_mesh_dag(src_mesh, max_tris, group_size, max_lods)
+        var cdag = build_cluster_dag(src_mesh, group_size, max_lods)
+        var cdag_monotonic = dag_check_monotonic(cdag)
+        var dag = (
+            virtual_mesh_dag_from_cluster_dag(src_mesh, cdag)
+            if len(cdag.clusters) > 0
+            else build_virtual_mesh_dag(src_mesh, max_tris, group_size, max_lods)
+        )
         var val = validate_virtual_mesh_dag(dag)
         var flvm = pack_flvm(dag)
         var wrote_flvm = False
@@ -1524,8 +1535,10 @@ def dispatch_mcp_assets_tool(
         return (
             True,
             False,
-            '{"ok":' + ("true" if val[0] else "false")
+            '{"ok":' + ("true" if (val[0] and cdag_monotonic) else "false")
             + ',"source":' + json_quote(src_label)
+            + ',"dag_backend":"cluster_dag"'
+            + ',"cluster_dag_monotonic":' + ("true" if cdag_monotonic else "false")
             + ',"clusters":' + String(len(dag.clusters))
             + ',"groups":' + String(len(dag.groups))
             + ',"max_lod":' + String(dag.max_lod)

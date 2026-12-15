@@ -578,6 +578,20 @@ struct BtExecutionState(Copyable, Movable):
         if self.running_node >= lo and self.running_node < hi:
             self._sync_running_node()
 
+    def abort_subtree_range(mut self, lo: Int, hi: Int):
+        """Clears running flags and resets `node_timer`, `node_counter`, and `service_next` across `[lo, hi)` (`#086`)."""
+        var lo_c = max(0, lo)
+        self.clear_running_in_range(lo, hi)
+        var hi_t = min(hi, len(self.node_timer))
+        for k in range(lo_c, hi_t):
+            self.node_timer[k] = Float32(-1.0)
+        var hi_c = min(hi, len(self.node_counter))
+        for k in range(lo_c, hi_c):
+            self.node_counter[k] = 0
+        var hi_s = min(hi, len(self.service_next))
+        for k in range(lo_c, hi_s):
+            self.service_next[k] = Float32(0.0)
+
 
 comptime BtServiceCallback = def(mut Blackboard, Int, Float32) thin -> None
 
@@ -817,24 +831,23 @@ struct BehaviorTree(Copyable, Movable):
                         state.aborts_triggered += 1
                         state.last_aborted_node = r_node
                         state.last_aborted_action_id = Int(self.nodes[r_node].action_id)
-                        state.clear_running_in_range(scope[0], scope[1])
+                        state.abort_subtree_range(scope[0], scope[1])
                         if state.running_node < 0:
                             state.active_action_id = -1
-                        return
 
             # 2. BT_ABORT_SELF / BT_ABORT_BOTH: condition became FALSE while its own guarded Sequence is running!
             if (nd.abort_mode == BT_ABORT_SELF or nd.abort_mode == BT_ABORT_BOTH) and (not cond_ok):
                 var p = Int(nd.parent_idx)
                 if p >= 0:
-                    var r_node = state.first_running_in_range(i + 1, Int(self.nodes[p].subtree_skip))
+                    var sub_end = Int(self.nodes[p].subtree_skip)
+                    var r_node = state.first_running_in_range(i + 1, sub_end)
                     if r_node >= 0:
                         state.aborts_triggered += 1
                         state.last_aborted_node = r_node
                         state.last_aborted_action_id = Int(self.nodes[r_node].action_id)
-                        state.clear_running_in_range(i + 1, Int(self.nodes[p].subtree_skip))
+                        state.abort_subtree_range(i + 1, sub_end)
                         if state.running_node < 0:
                             state.active_action_id = -1
-                        return
 
     def _eval_node(self, idx: Int, bb: Blackboard, mut state: BtExecutionState) -> UInt8:
         ref nd = self.nodes[idx]
@@ -899,7 +912,7 @@ struct BehaviorTree(Copyable, Movable):
             var cs = self._eval_node(idx + 1, bb, state)
             if cs == BT_RUNNING:
                 if state.time_s - state.node_timer[idx] >= nd.param_f32:
-                    state.clear_running_in_range(idx + 1, end_sub)
+                    state.abort_subtree_range(idx + 1, end_sub)
                     state.node_timer[idx] = Float32(-1.0)
                     return BT_FAILURE
                 return BT_RUNNING
@@ -986,18 +999,80 @@ struct BehaviorTree(Copyable, Movable):
                     run_cnt += 1
                 child = Int(self.nodes[child].subtree_skip)
             if succ_cnt >= req_succ:
-                state.clear_running_in_range(idx + 1, end_sub)
+                state.abort_subtree_range(idx + 1, end_sub)
                 return BT_SUCCESS
             if run_cnt > 0:
                 return BT_RUNNING
-            state.clear_running_in_range(idx + 1, end_sub)
+            state.abort_subtree_range(idx + 1, end_sub)
             return BT_FAILURE
 
         if nd.kind == BT_NODE_UTILITY_SELECT:
+            comptime _UTIL_STACK_CAP: Int = 64
             var s_idx = Int(nd.action_id)
-            var child_starts = List[Int]()
-            var child_scores = List[Float32]()
+            var s_starts = Array[Int, _UTIL_STACK_CAP](fill=0)
+            var s_scores = Array[Float32, _UTIL_STACK_CAP](fill=Float32(0.0))
+            var s_order = Array[Int, _UTIL_STACK_CAP](fill=0)
+            var n_opts = 0
+            var overflow = False
             var child = idx + 1
+            while child < end_sub:
+                var sc = Float32(0.0)
+                if s_idx >= 0 and s_idx < len(self.utility_scorers):
+                    sc = self.utility_scorers[s_idx].score_option(n_opts, bb)
+                if n_opts < _UTIL_STACK_CAP:
+                    s_starts[n_opts] = child
+                    s_scores[n_opts] = sc
+                    s_order[n_opts] = n_opts
+                else:
+                    overflow = True
+                child = Int(self.nodes[child].subtree_skip)
+                n_opts += 1
+
+            if not overflow:
+                for i in range(1, n_opts):
+                    var key = s_order[i]
+                    var j = i - 1
+                    while j >= 0 and s_scores[s_order[j]] < s_scores[key]:
+                        s_order[j + 1] = s_order[j]
+                        j -= 1
+                    s_order[j + 1] = key
+
+                for i in range(n_opts):
+                    var ci = s_order[i]
+                    if s_scores[ci] <= Float32(0.0):
+                        break
+                    var c_start = s_starts[ci]
+                    var c_end = Int(self.nodes[c_start].subtree_skip)
+                    var cs = self._eval_node(c_start, bb, state)
+                    if cs != BT_FAILURE:
+                        if c_start > idx + 1:
+                            var r_lo = state.first_running_in_range(idx + 1, c_start)
+                            if r_lo >= 0:
+                                state.aborts_triggered += 1
+                                state.last_aborted_node = r_lo
+                                state.last_aborted_action_id = Int(self.nodes[r_lo].action_id)
+                            state.abort_subtree_range(idx + 1, c_start)
+                        if c_end < end_sub:
+                            var r_hi = state.first_running_in_range(c_end, end_sub)
+                            if r_hi >= 0:
+                                state.aborts_triggered += 1
+                                state.last_aborted_node = r_hi
+                                state.last_aborted_action_id = Int(self.nodes[r_hi].action_id)
+                            state.abort_subtree_range(c_end, end_sub)
+                        return cs
+                var r_all = state.first_running_in_range(idx + 1, end_sub)
+                if r_all >= 0:
+                    state.aborts_triggered += 1
+                    state.last_aborted_node = r_all
+                    state.last_aborted_action_id = Int(self.nodes[r_all].action_id)
+                state.abort_subtree_range(idx + 1, end_sub)
+                return BT_FAILURE
+
+            # Rare overflow path (> 64 utility branches)
+            var child_starts = List[Int](capacity=n_opts)
+            var child_scores = List[Float32](capacity=n_opts)
+            var order = List[Int](capacity=n_opts)
+            child = idx + 1
             var k_opt = 0
             while child < end_sub:
                 child_starts.append(child)
@@ -1005,13 +1080,9 @@ struct BehaviorTree(Copyable, Movable):
                 if s_idx >= 0 and s_idx < len(self.utility_scorers):
                     sc = self.utility_scorers[s_idx].score_option(k_opt, bb)
                 child_scores.append(sc)
+                order.append(k_opt)
                 child = Int(self.nodes[child].subtree_skip)
                 k_opt += 1
-
-            # Sort children descending by compensated utility score
-            var order = List[Int](capacity=len(child_starts))
-            for i in range(len(child_starts)):
-                order.append(i)
             for i in range(1, len(order)):
                 var key = order[i]
                 var j = i - 1
@@ -1019,14 +1090,35 @@ struct BehaviorTree(Copyable, Movable):
                     order[j + 1] = order[j]
                     j -= 1
                 order[j + 1] = key
-
             for i in range(len(order)):
                 var ci = order[i]
                 if child_scores[ci] <= Float32(0.0):
                     break
-                var cs = self._eval_node(child_starts[ci], bb, state)
+                var c_start = child_starts[ci]
+                var c_end = Int(self.nodes[c_start].subtree_skip)
+                var cs = self._eval_node(c_start, bb, state)
                 if cs != BT_FAILURE:
+                    if c_start > idx + 1:
+                        var r_lo = state.first_running_in_range(idx + 1, c_start)
+                        if r_lo >= 0:
+                            state.aborts_triggered += 1
+                            state.last_aborted_node = r_lo
+                            state.last_aborted_action_id = Int(self.nodes[r_lo].action_id)
+                        state.abort_subtree_range(idx + 1, c_start)
+                    if c_end < end_sub:
+                        var r_hi = state.first_running_in_range(c_end, end_sub)
+                        if r_hi >= 0:
+                            state.aborts_triggered += 1
+                            state.last_aborted_node = r_hi
+                            state.last_aborted_action_id = Int(self.nodes[r_hi].action_id)
+                        state.abort_subtree_range(c_end, end_sub)
                     return cs
+            var r_all = state.first_running_in_range(idx + 1, end_sub)
+            if r_all >= 0:
+                state.aborts_triggered += 1
+                state.last_aborted_node = r_all
+                state.last_aborted_action_id = Int(self.nodes[r_all].action_id)
+            state.abort_subtree_range(idx + 1, end_sub)
             return BT_FAILURE
 
         return BT_FAILURE
@@ -1068,6 +1160,7 @@ struct BehaviorTree(Copyable, Movable):
         self.nodes = parsed[1].copy()
         self.open_stack.clear()
         self.utility_scorers = parsed[2].copy()
+        self.subtree_names = parsed[3].copy()
         return True
 
 
@@ -1130,63 +1223,69 @@ def _bt_to_json(tree: BehaviorTree) -> String:
                 )
             out += "]}"
         out += "]}"
+    out += '], "subtree_names": ['
+    for sni in range(len(tree.subtree_names)):
+        if sni > 0:
+            out += ", "
+        out += json_quote(tree.subtree_names[sni])
     out += "]}"
     return out^
 
 
 def _bt_parse_json_node(
     doc: JsonDocument, node: Int
-) -> Tuple[Bool, List[BtNode], List[UtilityAiScorer]]:
+) -> Tuple[Bool, List[BtNode], List[UtilityAiScorer], List[String]]:
     var empty_nodes = List[BtNode]()
     var empty_scorers = List[UtilityAiScorer]()
+    var empty_subtrees = List[String]()
     if node < 0 or node >= len(doc.nodes) or doc.nodes[node].kind != 5:
-        return (False, empty_nodes^, empty_scorers^)
+        return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
 
     var nodes_arr = doc.object_get(node, "nodes")
     if nodes_arr < 0 or nodes_arr >= len(doc.nodes) or doc.nodes[nodes_arr].kind != 4:
-        return (False, empty_nodes^, empty_scorers^)
+        return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
 
     var new_scorers = List[UtilityAiScorer]()
     var scorers_arr = doc.object_get(node, "utility_scorers")
     if scorers_arr >= 0:
         if scorers_arr >= len(doc.nodes) or doc.nodes[scorers_arr].kind != 4:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var n_sc = doc.array_size(scorers_arr)
         if n_sc > 4096:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         for si in range(n_sc):
             var sc_n = doc.at(scorers_arr, si)
             if sc_n < 0 or doc.nodes[sc_n].kind != 5:
-                return (False, empty_nodes^, empty_scorers^)
+                return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
             var use_geo = doc.boolean(doc.object_get(sc_n, "use_geometric_mean"), True)
             var scorer = UtilityAiScorer(use_geo)
             var opts_n = doc.object_get(sc_n, "options")
             if opts_n >= 0:
                 if doc.nodes[opts_n].kind != 4:
-                    return (False, empty_nodes^, empty_scorers^)
+                    return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                 var n_op = doc.array_size(opts_n)
                 if n_op > 4096:
-                    return (False, empty_nodes^, empty_scorers^)
+                    return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                 for oi in range(n_op):
                     var op_n = doc.at(opts_n, oi)
                     if op_n < 0 or doc.nodes[op_n].kind != 5:
-                        return (False, empty_nodes^, empty_scorers^)
+                        return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                     var oid = doc.integer(doc.object_get(op_n, "option_id"), 0)
                     var w_d = doc.number(doc.object_get(op_n, "weight"), 1.0)
                     if not isfinite(w_d) or not isfinite(Float32(w_d)):
-                        return (False, empty_nodes^, empty_scorers^)
+                        return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                     var opt = UtilityOption(oid, Float32(w_d))
                     var cons_n = doc.object_get(op_n, "considerations")
                     if cons_n >= 0:
                         if doc.nodes[cons_n].kind != 4:
-                            return (False, empty_nodes^, empty_scorers^)
+                            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                         var n_con = doc.array_size(cons_n)
                         if n_con > 4096:
-                            return (False, empty_nodes^, empty_scorers^)
+                            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                         for ci in range(n_con):
                             var cn = doc.at(cons_n, ci)
                             if cn < 0 or doc.nodes[cn].kind != 5:
-                                return (False, empty_nodes^, empty_scorers^)
+                                return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                             var c_bb = doc.integer(doc.object_get(cn, "bb_key"), -1)
                             var c_min = doc.number(doc.object_get(cn, "input_min"), 0.0)
                             var c_max = doc.number(doc.object_get(cn, "input_max"), 1.0)
@@ -1203,7 +1302,7 @@ def _bt_parse_json_node(
                                 or not isfinite(c_exp)
                                 or not isfinite(Float32(c_exp))
                             ):
-                                return (False, empty_nodes^, empty_scorers^)
+                                return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
                             opt.add_consideration(
                                 UtilityConsideration(
                                     c_bb,
@@ -1217,39 +1316,51 @@ def _bt_parse_json_node(
                     _ = scorer.add_option(opt^)
             new_scorers.append(scorer^)
 
+    var new_subtrees = List[String]()
+    var sub_arr = doc.object_get(node, "subtree_names")
+    if sub_arr >= 0:
+        if sub_arr >= len(doc.nodes) or doc.nodes[sub_arr].kind != 4:
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
+        var n_sub = doc.array_size(sub_arr)
+        if n_sub > 4096:
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
+        new_subtrees = List[String](capacity=n_sub)
+        for sni in range(n_sub):
+            new_subtrees.append(doc.text(doc.at(sub_arr, sni), ""))
+
     var n_nodes = doc.array_size(nodes_arr)
     if n_nodes > 65536:
-        return (False, empty_nodes^, empty_scorers^)
+        return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
     var new_nodes = List[BtNode](capacity=n_nodes)
     for i in range(n_nodes):
         var nd_n = doc.at(nodes_arr, i)
         if nd_n < 0 or doc.nodes[nd_n].kind != 5:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var k_n = doc.object_get(nd_n, "kind")
         if k_n < 0 or doc.nodes[k_n].kind != 2:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var kind = doc.integer(k_n, -1)
         if kind < 0 or kind > Int(BT_NODE_LAST):
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var abort_mode = doc.integer(doc.object_get(nd_n, "abort_mode"), Int(BT_ABORT_NONE))
         if abort_mode < 0 or abort_mode > Int(BT_ABORT_BOTH):
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var cmp_op = doc.integer(doc.object_get(nd_n, "cmp_op"), Int(BT_CMP_EQ))
         if cmp_op < 0 or cmp_op > Int(BT_CMP_LAST):
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var subtree_skip = doc.integer(doc.object_get(nd_n, "subtree_skip"), i + 1)
         if subtree_skip <= i or subtree_skip > n_nodes:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var parent_idx = doc.integer(doc.object_get(nd_n, "parent_idx"), -1)
         if parent_idx < -1 or parent_idx >= i:
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         var bb_key = doc.integer(doc.object_get(nd_n, "bb_key"), -1)
         var action_id = doc.integer(doc.object_get(nd_n, "action_id"), -1)
         var pf_d = doc.number(doc.object_get(nd_n, "param_f32"), 0.0)
         if not isfinite(pf_d) or not isfinite(Float32(pf_d)):
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         if kind == Int(BT_NODE_UTILITY_SELECT) and action_id >= len(new_scorers):
-            return (False, empty_nodes^, empty_scorers^)
+            return (False, empty_nodes^, empty_scorers^, empty_subtrees^)
         new_nodes.append(
             BtNode(
                 UInt8(kind),
@@ -1262,7 +1373,7 @@ def _bt_parse_json_node(
                 Float32(pf_d),
             )
         )
-    return (True, new_nodes^, new_scorers^)
+    return (True, new_nodes^, new_scorers^, new_subtrees^)
 
 
 # =========================================================================
@@ -2730,6 +2841,7 @@ struct BehaviorTreeComponent(SerializableComponent):
                 raise Error("BehaviorTreeComponent: invalid tree JSON")
             out.tree.nodes = parsed[1].copy()
             out.tree.utility_scorers = parsed[2].copy()
+            out.tree.subtree_names = parsed[3].copy()
 
         var bb_n = doc.object_get(node, "blackboard")
         if bb_n >= 0 and doc.nodes[bb_n].kind == 4:

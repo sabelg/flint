@@ -111,8 +111,9 @@ struct NavPluginStateResource(Resource, Movable):
     var entity_to_bridge: Dict[UInt64, Int]
     var entity_to_obstacle: Dict[UInt64, Int]
     var entity_obstacle_cache: Dict[UInt64, NavObstacle]
-    var entity_to_offmesh: Dict[UInt64, Int]
+    var entity_to_offmesh_id: Dict[UInt64, Int]
     var next_obstacle_id: Int
+    var next_offmesh_link_id: Int
     var max_repaths_per_frame: Int
 
     def __init__(out self, draw_debug: Bool = True, max_repaths_per_frame: Int = 32):
@@ -127,8 +128,9 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge = Dict[UInt64, Int]()
         self.entity_to_obstacle = Dict[UInt64, Int]()
         self.entity_obstacle_cache = Dict[UInt64, NavObstacle]()
-        self.entity_to_offmesh = Dict[UInt64, Int]()
+        self.entity_to_offmesh_id = Dict[UInt64, Int]()
         self.next_obstacle_id = 1
+        self.next_offmesh_link_id = 100_000
         self.max_repaths_per_frame = max_repaths_per_frame
 
     def bake_from_physics(
@@ -143,7 +145,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge.clear()
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()
-        self.entity_to_offmesh.clear()
+        self.entity_to_offmesh_id.clear()
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
         return self.last_poly_count
@@ -163,7 +165,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge.clear()
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()
-        self.entity_to_offmesh.clear()
+        self.entity_to_offmesh_id.clear()
         self.last_poly_count = self.total_poly_count()
         self.baked = self.last_poly_count > 0
         return self.nav_set.count()
@@ -582,7 +584,7 @@ struct NavPathFollowerComponent(Component, Copyable, Movable):
 
 
 struct OffMeshLinkComponent(Component, Copyable, ImplicitlyCopyable, Movable):
-    """Authorable off-mesh jump/ladder/portal link synced into `NavPluginStateResource.navmesh`."""
+    """Authorable off-mesh jump/ladder/portal link synced into `NavPluginStateResource.navmesh` via stable `link_id` (`#087`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.nav.OffMeshLinkComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
 
@@ -593,6 +595,7 @@ struct OffMeshLinkComponent(Component, Copyable, ImplicitlyCopyable, Movable):
     var bidirectional: Bool
     var cost_scale: Float32
     var enabled: Bool
+    var link_id: Int
     var registered_slot: Int
 
     def __init__(
@@ -612,6 +615,7 @@ struct OffMeshLinkComponent(Component, Copyable, ImplicitlyCopyable, Movable):
         self.bidirectional = bidirectional
         self.cost_scale = cost_scale
         self.enabled = enabled
+        self.link_id = -1
         self.registered_slot = -1
 
 
@@ -774,7 +778,6 @@ def _sys_nav_crowd_step(
         ref cache_set = cache_set_opt.value()[unsafe_offset=0]
         if dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
             ref dq = dq_opt.value()[unsafe_offset=0]
-            var n_caches = len(cache_set.caches)
             for i in range(len(dq.nav_dirty_bounds)):
                 var ev = dq.nav_dirty_bounds[i]
                 var obs_opt = state.entity_to_obstacle.get(ev.parent_entity_bits)
@@ -787,15 +790,7 @@ def _sys_nav_crowd_step(
                         _ = state.entity_obstacle_cache.pop(ev.parent_entity_bits)
                     except:
                         pass
-                var fy = min(ev.bounds_min.y, ev.bounds_max.y)
-                for ci in range(n_caches - 1):
-                    _ = cache_set.caches[ci].notify_breach_bounds(
-                        ev.bounds_min, ev.bounds_max, floor_y=fy, rubble_height=Float32(0.75)
-                    )
-            if n_caches > 0:
-                _ = cache_set.caches[n_caches - 1].consume_destruction_queue(dq)
-            else:
-                dq.nav_dirty_bounds.clear()
+            _ = cache_set.consume_destruction_queue(dq)
     elif cache_opt and (
         cache_opt.value()[unsafe_offset=0].tile_count() > 0
         or (dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0)
@@ -1018,19 +1013,40 @@ def _sys_nav_crowd_step(
         return
 
     # Bidirectional sync of OffMeshLinkComponent entities <-> `state.navmesh` & `state.nav_set`
+    # keyed strictly by monotonic stable `link_id` (`#087`) so swap-pops never alias active links.
     var om_reap = List[UInt64]()
-    for bits in state.entity_to_offmesh.keys():
+    for bits in state.entity_to_offmesh_id.keys():
         var e_chk = Entity.from_bits(bits)
         if not world.is_alive(e_chk) or not world.has[OffMeshLinkComponent](e_chk):
             om_reap.append(bits)
     for bits in om_reap:
-        var dead_slot = state.entity_to_offmesh.pop(bits, -1)
-        if dead_slot >= 0:
+        var dead_id = state.entity_to_offmesh_id.pop(bits, -1)
+        if dead_id >= 0:
             if use_set:
                 for mi in range(state.nav_set.count()):
-                    _ = state.nav_set.meshes[mi].set_off_mesh_link_enabled(dead_slot, False)
+                    _ = state.nav_set.meshes[mi].remove_off_mesh_link_by_id(dead_id)
             else:
-                _ = state.navmesh.set_off_mesh_link_enabled(dead_slot, False)
+                _ = state.navmesh.remove_off_mesh_link_by_id(dead_id)
+
+    def _sync_offmesh_on_nav(mut nm: NavMesh, link: OffMeshLink) -> Int:
+        var cur_slot = nm.find_off_mesh_link_by_id(link.id)
+        if cur_slot < 0:
+            return nm.upsert_off_mesh_link(link.copy())
+        ref cur = nm.off_mesh_links[cur_slot]
+        var changed = (
+            (cur.start_pos - link.start_pos).length_squared() > Float32(1.0e-5)
+            or (cur.end_pos - link.end_pos).length_squared() > Float32(1.0e-5)
+            or abs(cur.radius - link.radius) > Float32(1.0e-4)
+            or cur.kind != link.kind
+            or cur.bidirectional != link.bidirectional
+            or abs(cur.cost_scale - link.cost_scale) > Float32(1.0e-4)
+            or cur.enabled != link.enabled
+            or cur.start_poly < 0
+            or cur.end_poly < 0
+        )
+        if changed:
+            return nm.upsert_off_mesh_link(link.copy())
+        return cur_slot
 
     def _visit_om(e: Entity, om_ptr: Pointer[OffMeshLinkComponent, MutAnyOrigin]) capturing:
         ref om = om_ptr[unsafe_offset=0]
@@ -1044,59 +1060,42 @@ def _sys_nav_crowd_step(
             var lt_opt = w_ro.get_ptr[LocalTransform](e)
             if lt_opt:
                 base_pos = lt_opt.value()[unsafe_offset=0].translation
-        var existing_slot = state.entity_to_offmesh.get(bits)
-        if existing_slot:
-            om.registered_slot = existing_slot.value()
-        var ref_link_count = (
-            len(state.nav_set.meshes[0].off_mesh_links) if use_set else len(state.navmesh.off_mesh_links)
+        var existing_id = state.entity_to_offmesh_id.get(bits)
+        if existing_id:
+            om.link_id = existing_id.value()
+        if om.link_id < 0:
+            if not om.enabled:
+                om.registered_slot = -1
+                return
+            om.link_id = state.next_offmesh_link_id
+            state.next_offmesh_link_id += 1
+            state.entity_to_offmesh_id[bits] = om.link_id
+        elif not existing_id:
+            state.entity_to_offmesh_id[bits] = om.link_id
+
+        var link = OffMeshLink(
+            om.link_id,
+            base_pos + om.start_offset,
+            base_pos + om.end_offset,
+            om.radius,
+            om.kind,
+            om.bidirectional,
+            om.cost_scale,
         )
-        if om.registered_slot < 0 or om.registered_slot >= ref_link_count:
-            if om.enabled:
-                var link_id = ref_link_count + 1
-                var link = OffMeshLink(
-                    link_id,
-                    base_pos + om.start_offset,
-                    base_pos + om.end_offset,
-                    om.radius,
-                    om.kind,
-                    om.bidirectional,
-                    om.cost_scale,
-                )
-                link.enabled = om.enabled
-                var slot = -1
-                if use_set:
-                    for mi in range(state.nav_set.count()):
-                        var s_mi = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
-                        if mi == 0:
-                            slot = s_mi
-                else:
-                    slot = state.navmesh.add_off_mesh_link(link.copy())
-                om.registered_slot = slot
-                state.entity_to_offmesh[bits] = slot
-        else:
-            var slot = om.registered_slot
-            var link_id = (
-                state.nav_set.meshes[0].off_mesh_links[slot].id
-                if use_set
-                else state.navmesh.off_mesh_links[slot].id
-            )
-            var link = OffMeshLink(
-                link_id,
-                base_pos + om.start_offset,
-                base_pos + om.end_offset,
-                om.radius,
-                om.kind,
-                om.bidirectional,
-                om.cost_scale,
-            )
-            link.enabled = om.enabled
-            if use_set:
-                for mi in range(state.nav_set.count()):
-                    _ = state.nav_set.meshes[mi].update_off_mesh_link(slot, link)
+        link.enabled = om.enabled
+        var slot = -1
+        if use_set:
+            for mi in range(state.nav_set.count()):
+                var s_mi = _sync_offmesh_on_nav(state.nav_set.meshes[mi], link)
+                if mi == 0:
+                    slot = s_mi
+            if slot >= 0 and slot < len(state.nav_set.meshes[0].off_mesh_links):
                 om.enabled = state.nav_set.meshes[0].off_mesh_links[slot].enabled
-            else:
-                _ = state.navmesh.update_off_mesh_link(slot, link)
+        else:
+            slot = _sync_offmesh_on_nav(state.navmesh, link)
+            if slot >= 0 and slot < len(state.navmesh.off_mesh_links):
                 om.enabled = state.navmesh.off_mesh_links[slot].enabled
+        om.registered_slot = slot
 
     _ = world.for_each1[OffMeshLinkComponent, _visit_om]()
 

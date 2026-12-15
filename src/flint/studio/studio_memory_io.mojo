@@ -256,10 +256,11 @@ def load_critic_verdict_state(
             var rs = doc.text(doc.at(r_arr, i), "")
             if rs.byte_length() > 0:
                 v.remediation.append(rs)
-    critic.last_verdict = v^
     var ws = doc.text(doc.object_get(doc.root, "web_preview_source"), "")
     if ws.byte_length() > 0:
+        v.web_preview_source = ws
         web_preview_source = ws
+    critic.last_verdict = v^
     web_parity_flip = max(0.0, doc.number(doc.object_get(doc.root, "web_parity_flip"), web_parity_flip))
     return True
 

@@ -2633,6 +2633,7 @@ def cook_workspace(
                 if rep.ok:
                     var dep_path = cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE
                     var dep_graph = AssetDepGraph.load_bin(dep_path)
+                    _ = dep_graph.prune_missing(rel_paths)
                     for di in range(len(dirty_indices)):
                         var idx = dirty_indices[di]
                         dep_graph.scan_asset_dependencies(full_paths[idx], rel_paths[idx])
@@ -2715,6 +2716,7 @@ def cook_workspace(
     if rep.ok and clean_src_root.byte_length() > 0:
         var dep_path = cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE
         dep_graph = AssetDepGraph.load_bin(dep_path)
+        _ = dep_graph.prune_missing(rel_paths)
         for i in range(len(full_paths)):
             dep_graph.scan_asset_dependencies(full_paths[i], rel_paths[i])
         _ = dep_graph.save_bin(dep_path)
@@ -2792,7 +2794,85 @@ def _looks_like_asset_ref(s: String) -> Bool:
         or s.endswith(".qoa")
         or s.endswith(".ttf")
         or s.endswith(".flmeta")
+        or s.endswith(".usda")
+        or s.endswith(".usdc")
+        or s.endswith(".usdz")
+        or s.endswith(".usd")
+        or s.endswith(".fbx")
     )
+
+
+def _collect_usda_asset_refs(raw: List[UInt8]) -> List[String]:
+    """Scans ASCII `.usda` source bytes for `@...@` and `@@@...@@@` SdfAssetPath references (`#068`),
+    ignoring `#` line comments and double-quoted string literals."""
+    var out = List[String]()
+    var n = len(raw)
+    var i = 0
+    while i < n:
+        var b = raw[i]
+        # Skip `#` line comments
+        if b == 35:
+            while i < n and raw[i] != 10:
+                i += 1
+            continue
+        # Skip double-quoted string literals (avoiding emails/text containing `@`)
+        if b == 34:
+            i += 1
+            while i < n:
+                if raw[i] == 92 and i + 1 < n:
+                    i += 2
+                    continue
+                if raw[i] == 34:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if b == 64:  # '@'
+            var is_triple = (i + 2 < n and raw[i + 1] == 64 and raw[i + 2] == 64)
+            var start = i + 3 if is_triple else i + 1
+            var end = start
+            var closed = False
+            if is_triple:
+                while end + 2 < n:
+                    if raw[end] == 64 and raw[end + 1] == 64 and raw[end + 2] == 64:
+                        closed = True
+                        break
+                    end += 1
+                i = (end + 3) if closed else n
+            else:
+                while end < n and raw[end] != 10 and raw[end] != 13:
+                    if raw[end] == 64:
+                        closed = True
+                        break
+                    end += 1
+                i = (end + 1) if closed else end
+            if closed and end > start:
+                var lo = start
+                var hi = end
+                while lo < hi and (raw[lo] == 32 or raw[lo] == 9):
+                    lo += 1
+                while hi > lo and (raw[hi - 1] == 32 or raw[hi - 1] == 9):
+                    hi -= 1
+                if hi > lo:
+                    var has_bad = False
+                    var ref_bytes = List[UInt8](capacity=hi - lo)
+                    for k in range(lo, hi):
+                        var ch = raw[k]
+                        if ch < 32:
+                            has_bad = True
+                            break
+                        ref_bytes.append(ch)
+                    if not has_bad:
+                        var ref_str = String(unsafe_from_utf8=ref_bytes)
+                        if (
+                            ref_str.byte_length() > 0
+                            and not ref_str.startswith("http")
+                            and not ref_str.startswith("data:")
+                        ):
+                            out.append(ref_str^)
+            continue
+        i += 1
+    return out^
 
 
 def _collect_json_asset_refs(doc: JsonDocument, node: Int, mut out: List[String], depth: Int = 0):
@@ -2874,6 +2954,36 @@ struct AssetDepGraph(Copyable, Movable):
                 self.reverse_edges[dep] = rl^
         self.edges[c_asset] = List[String]()
 
+    def prune_missing(mut self, active_rel_paths: List[String]) -> Int:
+        """Removes dependency graph entries for deleted/missing assets not present in `active_rel_paths`,
+        clearing reverse edges and popping stale keys from `edges` (`#068`). Returns pruned asset count."""
+        var active = Dict[String, Bool]()
+        for i in range(len(active_rel_paths)):
+            var norm = Self._norm_dep_key(active_rel_paths[i])
+            if norm.byte_length() > 0:
+                active[norm] = True
+        var stale = List[String]()
+        for key in self.edges.keys():
+            if not active.get(key, False):
+                stale.append(key)
+        for i in range(len(stale)):
+            var k = stale[i]
+            self.clear_asset(k)
+            try:
+                _ = self.edges.pop(k)
+            except:
+                pass
+        var empty_rev = List[String]()
+        for ritem in self.reverse_edges.items():
+            if len(ritem.value) == 0:
+                empty_rev.append(ritem.key)
+        for i in range(len(empty_rev)):
+            try:
+                _ = self.reverse_edges.pop(empty_rev[i])
+            except:
+                pass
+        return len(stale)
+
     def dependencies_of(self, asset_rel: String) -> List[String]:
         var c_asset = Self._norm_dep_key(asset_rel)
         var hit = self.edges.get(c_asset)
@@ -2948,6 +3058,15 @@ struct AssetDepGraph(Copyable, Movable):
                     var resolved = _dep_join_rel(clean_rel, refs[i])
                     if resolved.byte_length() > 0:
                         self.add_edge(clean_rel, resolved)
+        elif clean_rel.endswith(".usda"):
+            var raw = read_bytes(full_path)
+            if len(raw) == 0:
+                return
+            var refs = _collect_usda_asset_refs(raw)
+            for i in range(len(refs)):
+                var resolved = _dep_join_rel(clean_rel, refs[i])
+                if resolved.byte_length() > 0:
+                    self.add_edge(clean_rel, resolved)
 
     def edge_count(self) -> Int:
         var total = 0

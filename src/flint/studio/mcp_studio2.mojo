@@ -871,11 +871,16 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 run_res.web_parity_flip,
                 mem_dir,
             )
-        var m_save = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
-        if m_save:
-            var snap_now = _capture_studio_scene_snap(studio, "ratchet_verify")
-            _ = m_save.value()[unsafe_offset=0].compute_and_store_diff(snap_now, flip_delta=verdict.flip_mean)
+    var m_save = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+    if m_save:
+        var snap_now = _capture_studio_scene_snap(studio, "ratchet_verify")
+        _ = m_save.value()[unsafe_offset=0].compute_and_store_diff(snap_now, flip_delta=verdict.flip_mean)
+        _ = m_save.value()[unsafe_offset=0].advance_turn_ttl(1)
+        if mem_dir.byte_length() > 0:
             _ = save_memory_scene_state(m_save.value()[unsafe_offset=0], mem_dir)
+            _ = m_save.value()[unsafe_offset=0].save_to_disk(mem_root)
+        elif m_save.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
+            _ = m_save.value()[unsafe_offset=0].save_to_disk()
 
     return (
         False,

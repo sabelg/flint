@@ -58,6 +58,8 @@ comptime SOTA_DAG_MAX_LEVELS: Int = 24
 struct DagCluster(Copyable, Movable):
     var tris: List[Int]          # wedge-index triplets
     var level: Int
+    var group_id: Int
+    var parent_group_id: Int
     var self_center: Vec3
     var self_radius: Float32
     var self_error: Float32
@@ -68,6 +70,8 @@ struct DagCluster(Copyable, Movable):
     def __init__(out self, var tris: List[Int], level: Int):
         self.tris = tris^
         self.level = level
+        self.group_id = -1
+        self.parent_group_id = -1
         self.self_center = Vec3()
         self.self_radius = Float32(0.0)
         self.self_error = Float32(0.0)
@@ -700,16 +704,30 @@ def _sota_group_cannot_simplify(pid: List[Int], locked: List[Bool], ctx: _DagLev
     return Float32(n_in - n_free) > Float32(n_in) * Float32(0.85)
 
 
-def build_cluster_dag_mt(mesh: NativeMesh, mut pool: JobPool, group_size: Int = SOTA_DAG_GROUP_SIZE) -> ClusterDag:
+def build_cluster_dag_mt(
+    mesh: NativeMesh,
+    mut pool: JobPool,
+    group_size: Int = SOTA_DAG_GROUP_SIZE,
+    max_levels: Int = SOTA_DAG_MAX_LEVELS,
+) -> ClusterDag:
     """`build_cluster_dag` with each level's group simplifications spread over `pool` (bit-identical result)."""
-    return _build_cluster_dag(mesh, group_size, Int(Pointer(to=pool)))
+    return _build_cluster_dag(mesh, group_size, Int(Pointer(to=pool)), max_levels)
 
 
-def build_cluster_dag(mesh: NativeMesh, group_size: Int = SOTA_DAG_GROUP_SIZE) -> ClusterDag:
-    return _build_cluster_dag(mesh, group_size, 0)
+def build_cluster_dag(
+    mesh: NativeMesh,
+    group_size: Int = SOTA_DAG_GROUP_SIZE,
+    max_levels: Int = SOTA_DAG_MAX_LEVELS,
+) -> ClusterDag:
+    return _build_cluster_dag(mesh, group_size, 0, max_levels)
 
 
-def _build_cluster_dag(mesh: NativeMesh, group_size: Int, pool_addr: Int) -> ClusterDag:
+def _build_cluster_dag(
+    mesh: NativeMesh,
+    group_size: Int,
+    pool_addr: Int,
+    max_levels: Int = SOTA_DAG_MAX_LEVELS,
+) -> ClusterDag:
     var dag = ClusterDag()
     var nv = mesh.vertex_count()
     var nt = len(mesh.indices) // 3
@@ -744,7 +762,8 @@ def _build_cluster_dag(mesh: NativeMesh, group_size: Int, pool_addr: Int) -> Clu
     var open_pid = List[Bool](length=n_pid, fill=False)  # --- sota:perf hook ---
     var seen = List[Int](length=n_pid, fill=0)
     var first_wedge = List[Int](length=n_pid, fill=0)
-    while len(pending) > 1 and level < SOTA_DAG_MAX_LEVELS:
+    var level_cap = max(1, min(SOTA_DAG_MAX_LEVELS, max_levels))
+    while len(pending) > 1 and level < level_cap:
         var groups = _partition_clusters(mesh, pid, n_pid, dag.clusters, pending, group_size, open_pid, True)  # sota:perf hook
         # vertices used by more than one group are locked
         for p in range(n_pid):
@@ -831,6 +850,7 @@ def _build_cluster_dag(mesh: NativeMesh, group_size: Int, pool_addr: Int) -> Clu
                     next_pending.append(ci)
                 continue
             any_built = True
+            var grp_id = dag.groups_built
             dag.groups_built += 1
             var gc = g_center[g]
             var gr = g_radius[g]
@@ -840,11 +860,13 @@ def _build_cluster_dag(mesh: NativeMesh, group_size: Int, pool_addr: Int) -> Clu
             gerr = max(gerr, child_err * Float32(1.0001) + Float32(1e-7))
             for ci in members:
                 ref c = dag.clusters[ci]
+                c.parent_group_id = grp_id
                 c.parent_center = gc
                 c.parent_radius = gr
                 c.parent_error = gerr
             for pt in o_parts[g]:
                 var nc = DagCluster(pt.copy(), level + 1)
+                nc.group_id = grp_id
                 nc.self_center = gc
                 nc.self_radius = gr
                 nc.self_error = gerr

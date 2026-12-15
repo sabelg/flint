@@ -4997,6 +4997,135 @@ def test_v21_e_gpu_conv2d_bt_v5_zero_copy_nav() raises:
     print("  v21-E #083/#086/#087: Live GB10 GPU Conv1d/Conv2d (Strided/Grouped/Depthwise F32/F16/BF16), Lossless BT v5 & Zero-Copy NavPlugin: ok")
 
 
+def test_v22e_bt_subtree_abort_utility_select_and_json_subtrees() raises:
+    """Flint v22-E `#086` regressions:
+      1. Multi-guard reactive abort inside `BT_NODE_PARALLEL` evaluates ALL triggered guards in one
+         tick (no early return) and resets `BT_NODE_REPEAT` counters, `node_timer`, and `service_next`
+         via `BtExecutionState.abort_subtree_range`.
+      2. Zero-alloc stack `BT_NODE_UTILITY_SELECT` aborts preempted sibling branches via
+         `abort_subtree_range` (resetting repeat/wait state cleanly).
+      3. `BehaviorTree.save_json()` / `BehaviorTree.load_json()` round-trips `subtree_names`.
+    """
+    from flint.ai.behavior_tree import (
+        BT_ABORT_SELF,
+        BT_CMP_IS_TRUE,
+        BT_RUNNING,
+        BT_SUCCESS,
+        BehaviorTree,
+        Blackboard,
+        BtExecutionState,
+        CURVE_LINEAR,
+        UtilityAiScorer,
+        UtilityConsideration,
+        UtilityOption,
+    )
+
+    # 1. Multi-guard reactive abort in BT_NODE_PARALLEL resets BOTH branches' Repeat/Wait/Service state
+    var bb = Blackboard()
+    var k_g1 = bb.def_bool_key("guard_a", True)
+    var k_g2 = bb.def_bool_key("guard_b", True)
+
+    var bt = BehaviorTree()
+    _ = bt.begin_parallel(required_successes=2)
+    # Branch 1: guard_a (BT_ABORT_SELF) -> Service(101) -> Repeat(5) -> Action(1)
+    _ = bt.begin_sequence()
+    _ = bt.add_blackboard_cmp(k_g1, BT_CMP_IS_TRUE, Float32(0.0), BT_ABORT_SELF)
+    var svc1 = bt.begin_service(101, Float32(10.0))
+    var rep1 = bt.begin_repeat(5)
+    _ = bt.add_action(1)
+    bt.end_composite()  # repeat
+    bt.end_composite()  # service
+    bt.end_composite()  # seq 1
+    # Branch 2: guard_b (BT_ABORT_SELF) -> Repeat(4) -> Wait(2.0)
+    _ = bt.begin_sequence()
+    _ = bt.add_blackboard_cmp(k_g2, BT_CMP_IS_TRUE, Float32(0.0), BT_ABORT_SELF)
+    var rep2 = bt.begin_repeat(4)
+    var w2 = bt.add_wait(Float32(2.0))
+    bt.end_composite()  # repeat
+    bt.end_composite()  # seq 2
+    bt.end_composite()  # parallel
+
+    var st = BtExecutionState()
+    st.set_action_status(1, BT_SUCCESS)  # Repeat(5) runs 1 iter per tick -> RUNNING until 5 iters
+    var r1 = bt.tick(bb, st, Float32(0.25))
+    assert_equal(r1, BT_RUNNING)
+    var r2 = bt.tick(bb, st, Float32(0.25))
+    assert_equal(r2, BT_RUNNING)
+    assert_equal(st.node_counter[rep1], 2, "#086: repeat 1 must have counter == 2 before abort")
+    assert_true(st.service_next[svc1] > Float32(0.0), "#086: service 1 must have scheduled next time")
+    assert_true(st.node_timer[w2] >= Float32(0.0), "#086: wait 2 must have active node_timer")
+    assert_true(st.is_node_running(rep1) and st.is_node_running(w2))
+
+    # Drop BOTH guards on the same tick -> BOTH guards MUST fire and reset BOTH subtrees!
+    bb.set_bool(k_g1, False)
+    bb.set_bool(k_g2, False)
+    _ = bt.tick(bb, st, Float32(0.25))
+    assert_true(st.aborts_triggered >= 2, "#086: multi-guard _check_reactive_aborts must fire BOTH guards (no early return)")
+    assert_equal(st.node_counter[rep1], 0, "#086: abort_subtree_range must reset rep1 node_counter to 0")
+    assert_equal(st.service_next[svc1], Float32(0.0), "#086: abort_subtree_range must reset svc1 service_next to 0.0")
+    assert_true(st.node_timer[w2] < Float32(0.0), "#086: abort_subtree_range must reset w2 node_timer to -1.0")
+    assert_equal(st.node_counter[rep2], 0)
+    assert_false(st.is_node_running(rep1))
+    assert_false(st.is_node_running(w2))
+
+    # 2. Zero-alloc stack BT_NODE_UTILITY_SELECT preempting running sibling aborts sibling Repeat/Wait state
+    var ubb = Blackboard()
+    var k_u0 = ubb.def_key("score_a", Float32(0.9))
+    var k_u1 = ubb.def_key("score_b", Float32(0.2))
+    var scorer = UtilityAiScorer(use_geometric_mean=True)
+    var opt0 = UtilityOption(0, Float32(1.0))
+    opt0.add_consideration(UtilityConsideration(k_u0, Float32(0.0), Float32(1.0), CURVE_LINEAR, Float32(1.0), False))
+    var opt1 = UtilityOption(1, Float32(1.0))
+    opt1.add_consideration(UtilityConsideration(k_u1, Float32(0.0), Float32(1.0), CURVE_LINEAR, Float32(1.0), False))
+    _ = scorer.add_option(opt0^)
+    _ = scorer.add_option(opt1^)
+
+    var ubt = BehaviorTree()
+    _ = ubt.begin_utility_select(scorer^)
+    var urep0 = ubt.begin_repeat(5)
+    _ = ubt.add_action(2)
+    ubt.end_composite()  # repeat 0
+    _ = ubt.add_action(3)
+    ubt.end_composite()  # utility select
+
+    var ust = BtExecutionState()
+    ust.set_action_status(2, BT_SUCCESS)
+    ust.set_action_status(3, BT_RUNNING)
+    assert_equal(ubt.tick(ubb, ust, Float32(0.1)), BT_RUNNING)
+    assert_equal(ubt.tick(ubb, ust, Float32(0.1)), BT_RUNNING)
+    assert_equal(ust.node_counter[urep0], 2, "#086: branch 0 repeat must reach counter == 2")
+    assert_true(ust.is_node_running(urep0))
+
+    # Flip utility scores so branch 1 preempts branch 0 -> branch 0 must be aborted cleanly!
+    ubb.set_float(k_u0, Float32(0.1))
+    ubb.set_float(k_u1, Float32(0.95))
+    assert_equal(ubt.tick(ubb, ust, Float32(0.1)), BT_RUNNING)
+    assert_equal(ust.active_action_id, 3)
+    assert_equal(ust.node_counter[urep0], 0, "#086: BT_NODE_UTILITY_SELECT must abort preempted sibling repeat counter")
+    assert_false(ust.is_node_running(urep0), "#086: BT_NODE_UTILITY_SELECT must clear preempted sibling running flag")
+    assert_true(ust.aborts_triggered >= 1)
+
+    # 3. BehaviorTree.save_json / load_json round-trips subtree_names
+    var sub_a = BehaviorTree()
+    _ = sub_a.add_action(7)
+    var sub_b = BehaviorTree()
+    _ = sub_b.add_action(8)
+    var parent_bt = BehaviorTree()
+    _ = parent_bt.begin_sequence()
+    _ = parent_bt.add_subtree(sub_a, "patrol_sector_a")
+    _ = parent_bt.add_subtree(sub_b, "flank_cover_b")
+    parent_bt.end_composite()
+    var saved_json = parent_bt.save_json()
+    assert_true(saved_json.find("patrol_sector_a") >= 0 and saved_json.find("flank_cover_b") >= 0)
+    var loaded_bt = BehaviorTree()
+    assert_true(loaded_bt.load_json(saved_json), "#086: BehaviorTree.load_json must parse saved JSON with subtree_names")
+    assert_equal(len(loaded_bt.subtree_names), 2)
+    assert_equal(loaded_bt.subtree_names[0], "patrol_sector_a")
+    assert_equal(loaded_bt.subtree_names[1], "flank_cover_b")
+    assert_equal(len(loaded_bt.nodes), len(parent_bt.nodes))
+    print("  v22-E #086: Multi-Guard Subtree Abort, Zero-Alloc UtilitySelect Sibling Abort & JSON subtree_names: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -5024,4 +5153,5 @@ def main() raises:
     test_v19_e_gpu_ultratex_tbn_shader_transpile_ecs_hoist()
     test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb()
     test_v21_e_gpu_conv2d_bt_v5_zero_copy_nav()
+    test_v22e_bt_subtree_abort_utility_select_and_json_subtrees()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

@@ -19,12 +19,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh, NativeModel, NativeTexture
 from flint.assets.meshlet import (
-    AAA_MAX_MESH_LODS,
-    AaaGeometryPool,
-    CookedMeshEntry,
-    MeshLodSlice,
     clusterize_triangles,
-    simplify_mesh_qem,
     weld_positions,
 )
 from flint.assets.bc_compress import downsample_argb_2x, downsample_normals_2x, encode_bc5_normals, encode_bc7_rgba
@@ -93,7 +88,6 @@ comptime SOTA_PREP_NORMAL = 1  # BC5 tangent normals
 comptime SOTA_PREP_ORM = 2  # BC7 UNORM, AO forced to 255 when 0
 comptime SOTA_PREP_DAG = 3
 comptime SOTA_PREP_SORT = 4  # `_spatial_sort_triangles_sah` of a DAG mesh (the vertex-pack order)
-comptime SOTA_PREP_LODS = 5  # legacy QEM LOD 1..3 chain + every level's spatial sort
 
 
 struct SotaPreparedTexture(Copyable, Movable):
@@ -216,10 +210,6 @@ struct SotaPreparedModel(Movable):
     var dag_ready: List[Bool]
     var sorted: List[List[Int]]  # SOTA_PREP_SORT
     var sorted_ready: List[Bool]
-    var lods: List[List[NativeMesh]]  # SOTA_PREP_LODS: levels 1.. (level 0 is the mesh itself)
-    var lod_errs: List[List[Float32]]  # levels 0..
-    var lod_sorts: List[List[List[Int]]]  # levels 0..
-    var lods_ready: List[Bool]
     var current_mesh: Int  # mesh index `upload_native_model` is cooking (-1 outside it)
     var prepare_s: Float64
     var jobs: Int
@@ -234,10 +224,6 @@ struct SotaPreparedModel(Movable):
         self.dag_ready = List[Bool]()
         self.sorted = List[List[Int]]()
         self.sorted_ready = List[Bool]()
-        self.lods = List[List[NativeMesh]]()
-        self.lod_errs = List[List[Float32]]()
-        self.lod_sorts = List[List[List[Int]]]()
-        self.lods_ready = List[Bool]()
         self.current_mesh = -1
         self.prepare_s = 0.0
         self.jobs = 0
@@ -252,10 +238,6 @@ struct SotaPreparedModel(Movable):
         self.dag_ready = List[Bool]()
         self.sorted = List[List[Int]]()
         self.sorted_ready = List[Bool]()
-        self.lods = List[List[NativeMesh]]()
-        self.lod_errs = List[List[Float32]]()
-        self.lod_sorts = List[List[List[Int]]]()
-        self.lods_ready = List[Bool]()
         self.current_mesh = -1
 
     def has_sorted(self, m: Int) -> Bool:
@@ -266,9 +248,6 @@ struct SotaPreparedModel(Movable):
         var r = self.sorted[m].copy()
         self.sorted[m] = List[Int]()
         return r^
-
-    def has_lods(self, m: Int) -> Bool:
-        return self.active and m >= 0 and m < len(self.lods_ready) and self.lods_ready[m]
 
     def has_texture(self, role: Int, t: Int) -> Bool:
         if not self.active or t < 0:
@@ -369,9 +348,6 @@ def _prep_worker(ctx_addr: Int, job: Int):
         prep[].sorted[i] = _clusterize_indices_flat(model[].meshes[i])
         prep[].sorted_ready[i] = True
         return
-    if k == SOTA_PREP_LODS:
-        _prep_lod_chain(model[].meshes[i], prep[], i)
-        return
     var t = sota_prepare_texture(model[].textures[i], k, c[].cap_dim)
     if k == SOTA_PREP_ALBEDO:
         prep[].albedo[i] = t^
@@ -379,79 +355,6 @@ def _prep_worker(ctx_addr: Int, job: Int):
         prep[].normal[i] = t^
     else:
         prep[].orm[i] = t^
-
-
-def _prep_lod_chain(mesh: NativeMesh, mut prep: SotaPreparedModel, i: Int):
-    """The LOD chain of `AaaGeometryPool._append_mesh_internal` (non-splat, build_lods, >= 32 tris), using
-    canonical `clusterize_triangles` order on every level."""
-    var raw_tris = len(mesh.indices) // 3
-    var levels = List[NativeMesh]()
-    var errs = List[Float32]()
-    var sorts = List[List[Int]]()
-    errs.append(Float32(0.0))
-    sorts.append(_clusterize_indices_flat(mesh))
-    var cur_m = mesh.copy()
-    var prev_err = Float32(0.0)
-    for lvl in range(1, AAA_MAX_MESH_LODS):
-        var tgt = max(8, raw_tris >> lvl)
-        if len(cur_m.indices) // 3 <= tgt + 2:
-            break
-        var simp = simplify_mesh_qem(cur_m, tgt, lock_boundaries=False)
-        var simp_tris = len(simp[0].indices) // 3
-        if simp_tris <= 0 or simp_tris >= len(cur_m.indices) // 3:
-            break
-        var mono_err = max(prev_err * Float32(1.65) + Float32(0.002), prev_err + simp[1])
-        cur_m = simp[0].copy()
-        sorts.append(_clusterize_indices_flat(simp[0]))
-        levels.append(simp[0].copy())
-        errs.append(mono_err)
-        prev_err = mono_err
-    prep.lods[i] = levels^
-    prep.lod_errs[i] = errs^
-    prep.lod_sorts[i] = sorts^
-    prep.lods_ready[i] = True
-
-
-def sota_append_mesh_prepared(
-    mut pool: AaaGeometryPool, mesh: NativeMesh, material_id: Int, mut prep: SotaPreparedModel, m: Int
-) -> CookedMeshEntry:
-    """`pool.append_mesh(mesh, material_id, build_lods=True)` from a prepared LOD chain."""
-    prep.lods_ready[m] = False
-    var entry = CookedMeshEntry()
-    var mesh_id = len(pool.meshes)
-    var slot_v = pool.total_vertices()
-    var slot_i = len(pool.index_words)
-    var slot_m = len(pool.meshlets)
-    var n_lods = len(prep.lod_errs[m])
-    var first_ml_all = len(pool.meshlets)
-    var empty = List[UInt32]()
-    for lvl in range(n_lods):
-        var s_err = prep.lod_errs[m][lvl]
-        var p_err = prep.lod_errs[m][lvl + 1] if (lvl + 1 < n_lods) else Float32(65504.0)
-        var sl: Tuple[Int, Int, Int, Int, Int, Int, Vec3, Float32]
-        if lvl == 0:
-            sl = pool._append_single_lod_geometry_ex(mesh, mesh_id, material_id, lvl, s_err, p_err, False, empty)
-        else:
-            sl = pool._append_single_lod_geometry_ex(prep.lods[m][lvl - 1], mesh_id, material_id, lvl, s_err, p_err, False, empty)
-        entry.lods[lvl] = MeshLodSlice(sl[4], sl[5], sl[3], s_err)
-        if lvl == 0:
-            entry.first_vertex = sl[0]
-            entry.vertex_count = sl[1]
-            entry.first_index = sl[2]
-            entry.triangle_count = sl[3]
-            entry.lod0_meshlet_count = sl[5]
-            entry.bounds_center = sl[6]
-            entry.bounds_radius = sl[7]
-    entry.mesh_id = mesh_id
-    entry.material_id = material_id
-    entry.first_meshlet = first_ml_all
-    entry.meshlet_count = len(pool.meshlets) - first_ml_all
-    entry.lod_count = n_lods
-    pool.meshes.append(entry.copy())
-    pool._record_slot(slot_v, slot_i, slot_m)
-    prep.lods[m] = List[NativeMesh]()
-    prep.lod_sorts[m] = List[List[Int]]()
-    return entry^
 
 
 def sota_upload_worker_count() -> Int:
@@ -480,7 +383,6 @@ def sota_prepare_model(
     want_normal: List[Bool],
     want_orm: List[Bool],
     want_dag: List[Bool],
-    want_lods: List[Bool],
     cap_dim: Int,
     cache_dir: String,
     mt_pool_addr: Int = 0,
@@ -498,10 +400,6 @@ def sota_prepare_model(
     prep.dag_ready = List[Bool](length=n_mesh, fill=False)
     prep.sorted = List[List[Int]](length=n_mesh, fill=List[Int]())
     prep.sorted_ready = List[Bool](length=n_mesh, fill=False)
-    prep.lods = List[List[NativeMesh]](length=n_mesh, fill=List[NativeMesh]())
-    prep.lod_errs = List[List[Float32]](length=n_mesh, fill=List[Float32]())
-    prep.lod_sorts = List[List[List[Int]]](length=n_mesh, fill=List[List[Int]]())
-    prep.lods_ready = List[Bool](length=n_mesh, fill=False)
     var kinds = List[Int]()
     var items = List[Int]()
     var cost = List[Int]()
@@ -528,10 +426,6 @@ def sota_prepare_model(
             kinds.append(SOTA_PREP_SORT)
             items.append(m)
             cost.append(len(model.meshes[m].indices))
-        elif m < len(want_lods) and want_lods[m]:
-            kinds.append(SOTA_PREP_LODS)
-            items.append(m)
-            cost.append(len(model.meshes[m].indices) * 6)
     # largest first: the pool hands jobs out in index order, so the long DAG builds start at once
     var neg = List[Int](capacity=len(cost))
     for c in cost:

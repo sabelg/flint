@@ -15,7 +15,12 @@ from flint.assets.meshlet import PackedMeshletBuffer, pack_clusterized_meshlets,
 from flint.assets.model import NativeMesh
 from flint.core.detsort import stable_order_f32
 from flint.core.math import Vec3
-from flint.render.sota_geometry_cluster_dag import clusterize_triangles, weld_positions
+from flint.render.sota_geometry_cluster_dag import (
+    ClusterDag,
+    SOTA_DAG_INF_ERROR,
+    clusterize_triangles,
+    weld_positions,
+)
 
 
 comptime VIRTUAL_CLUSTER_MAX_TRIS: Int = 128
@@ -153,8 +158,17 @@ def _ensure_normals(mut mesh: NativeMesh):
         mesh.normals.append(n.x); mesh.normals.append(n.y); mesh.normals.append(n.z)
 
 
+@always_inline
+def _fem_grid_key(cx: Int, cy: Int, cz: Int) -> Int64:
+    var ux = UInt64(Int64(cx + 1048576) & Int64(0x1FFFFF))
+    var uy = UInt64(Int64(cy + 1048576) & Int64(0x1FFFFF))
+    var uz = UInt64(Int64(cz + 1048576) & Int64(0x1FFFFF))
+    return Int64((ux << UInt64(42)) | (uy << UInt64(21)) | uz)
+
+
 def project_fem_l2_normals(high_mesh: NativeMesh, mut coarse_mesh: NativeMesh):
-    """Exact 3-point degree-2 Hammer-Stroud FEM L2 normal projection onto `coarse_mesh`."""
+    """Exact 3-point degree-2 Hammer-Stroud FEM L2 normal projection onto `coarse_mesh`,
+    accelerated by a 3D intrusive linked-list spatial hash grid (`#065`)."""
     var c_nv = len(coarse_mesh.positions) // 3
     var c_nt = len(coarse_mesh.indices) // 3
     var h_nv = len(high_mesh.positions) // 3
@@ -166,6 +180,8 @@ def project_fem_l2_normals(high_mesh: NativeMesh, mut coarse_mesh: NativeMesh):
     var has_h_norm = len(high_mesh.normals) >= h_nv * 3
     var h_cent = List[Vec3](capacity=h_nt)
     var h_norm = List[Vec3](capacity=h_nt)
+    var h_min = Vec3(Float32(1.0e30), Float32(1.0e30), Float32(1.0e30))
+    var h_max = Vec3(Float32(-1.0e30), Float32(-1.0e30), Float32(-1.0e30))
     for ti in range(h_nt):
         var i0 = high_mesh.indices[ti * 3]
         var i1 = high_mesh.indices[ti * 3 + 1]
@@ -173,7 +189,14 @@ def project_fem_l2_normals(high_mesh: NativeMesh, mut coarse_mesh: NativeMesh):
         var p0 = _vert_pos(high_mesh.positions, i0)
         var p1 = _vert_pos(high_mesh.positions, i1)
         var p2 = _vert_pos(high_mesh.positions, i2)
-        h_cent.append((p0 + p1 + p2) * Float32(1.0 / 3.0))
+        var cent = (p0 + p1 + p2) * Float32(1.0 / 3.0)
+        h_cent.append(cent)
+        if cent.x < h_min.x: h_min.x = cent.x
+        if cent.y < h_min.y: h_min.y = cent.y
+        if cent.z < h_min.z: h_min.z = cent.z
+        if cent.x > h_max.x: h_max.x = cent.x
+        if cent.y > h_max.y: h_max.y = cent.y
+        if cent.z > h_max.z: h_max.z = cent.z
         if has_h_norm:
             var n0 = _vert_pos(high_mesh.normals, i0)
             var n1 = _vert_pos(high_mesh.normals, i1)
@@ -183,6 +206,29 @@ def project_fem_l2_normals(high_mesh: NativeMesh, mut coarse_mesh: NativeMesh):
             var e1 = p1 - p0
             var e2 = p2 - p0
             h_norm.append(_safe_norm(Vec3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x)))
+
+    var use_grid = h_nt > 32
+    var cell_size = Float32(1.0)
+    var inv_cell = Float32(1.0)
+    var grid_head = Dict[Int64, Int]()
+    var grid_next = List[Int]()
+    if use_grid:
+        var span = h_max - h_min
+        var max_ext = max(Float32(1.0e-4), max(span.x, max(span.y, span.z)))
+        var grid_res = max(Float32(2.0), min(Float32(64.0), sqrt(Float32(h_nt)) * Float32(0.5)))
+        cell_size = max(Float32(1.0e-4), max_ext / grid_res)
+        inv_cell = Float32(1.0) / cell_size
+        grid_next = List[Int](length=h_nt, fill=-1)
+        for hi in range(h_nt):
+            ref hc = h_cent[hi]
+            var cx = Int(floor(Float64((hc.x - h_min.x) * inv_cell)))
+            var cy = Int(floor(Float64((hc.y - h_min.y) * inv_cell)))
+            var cz = Int(floor(Float64((hc.z - h_min.z) * inv_cell)))
+            var key = _fem_grid_key(cx, cy, cz)
+            var prev = grid_head.get(key)
+            if prev:
+                grid_next[hi] = prev.value()
+            grid_head[key] = hi
 
     var rhs_x = List[Float32](length=c_nv, fill=Float32(0.0))
     var rhs_y = List[Float32](length=c_nv, fill=Float32(0.0))
@@ -217,13 +263,50 @@ def project_fem_l2_normals(high_mesh: NativeMesh, mut coarse_mesh: NativeMesh):
         for qi in range(3):
             var qp = qpts[qi]
             var best_d2 = Float32(1e30)
-            var best_hi = 0
-            for hi in range(h_nt):
-                var d = qp - h_cent[hi]
-                var d2 = d.x * d.x + d.y * d.y + d.z * d.z
-                if d2 < best_d2:
-                    best_d2 = d2
-                    best_hi = hi
+            var best_hi = -1
+            if use_grid:
+                var qx = Int(floor(Float64((qp.x - h_min.x) * inv_cell)))
+                var qy = Int(floor(Float64((qp.y - h_min.y) * inv_cell)))
+                var qz = Int(floor(Float64((qp.z - h_min.z) * inv_cell)))
+                var exact_done = False
+                for ring in range(5):
+                    for dz in range(-ring, ring + 1):
+                        for dy in range(-ring, ring + 1):
+                            for dx in range(-ring, ring + 1):
+                                if ring > 0 and max(abs(dx), max(abs(dy), abs(dz))) != ring:
+                                    continue
+                                var hit = grid_head.get(_fem_grid_key(qx + dx, qy + dy, qz + dz))
+                                if not hit:
+                                    continue
+                                var hi = hit.value()
+                                while hi >= 0:
+                                    var d = qp - h_cent[hi]
+                                    var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+                                    if d2 < best_d2:
+                                        best_d2 = d2
+                                        best_hi = hi
+                                    hi = grid_next[hi]
+                    if best_hi >= 0 and ring >= 1:
+                        var min_outside = Float32(ring) * cell_size
+                        if best_d2 <= min_outside * min_outside:
+                            exact_done = True
+                            break
+                if not exact_done:
+                    for hi in range(h_nt):
+                        var d = qp - h_cent[hi]
+                        var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+                        if d2 < best_d2:
+                            best_d2 = d2
+                            best_hi = hi
+            else:
+                for hi in range(h_nt):
+                    var d = qp - h_cent[hi]
+                    var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_hi = hi
+            if best_hi < 0:
+                best_hi = 0
             var hn = h_norm[best_hi]
             for ki in range(3):
                 var phi = B_HI if ki == qi else B_LO
@@ -556,6 +639,116 @@ def build_virtual_mesh_dag(
 
     dag.max_lod = level
     dag.root_cluster_ids = frontier^
+    return dag^
+
+
+def virtual_mesh_dag_from_cluster_dag(
+    mesh_in: NativeMesh,
+    cdag: ClusterDag,
+    material_id: Int = 0,
+) -> VirtualMeshDag:
+    """Converts a canonical `sota_geometry_cluster_dag.ClusterDag` into a `.flvm`-packable
+    `VirtualMeshDag` preserving exact cluster spheres, monotonic errors, and group topology (`#065`)."""
+    var dag = VirtualMeshDag(mesh_in.name if mesh_in.name.byte_length() > 0 else "vmesh")
+    var base = mesh_in.copy()
+    _ensure_normals(base)
+    var nv = len(base.positions) // 3
+    if nv == 0 or len(cdag.clusters) == 0:
+        return dag^
+
+    var mn = _vert_pos(base.positions, 0)
+    var mx = mn
+    for i in range(1, nv):
+        var p = _vert_pos(base.positions, i)
+        mn = Vec3(min(mn.x, p.x), min(mn.y, p.y), min(mn.z, p.z))
+        mx = Vec3(max(mx.x, p.x), max(mx.y, p.y), max(mx.z, p.z))
+    dag.bounds_min = mn
+    dag.bounds_max = mx
+    dag.total_lod0_tris = cdag.lod0_tris
+
+    var has_n = len(base.normals) >= nv * 3
+    var has_uv = len(base.texcoords) >= nv * 2
+    var nc = len(cdag.clusters)
+    var max_lod = 0
+    var max_gid = -1
+
+    for ci in range(nc):
+        ref dc = cdag.clusters[ci]
+        var c = VirtualCluster(ci, dc.level, dc.group_id, material_id)
+        c.parent_group_id = dc.parent_group_id
+        if dc.level > max_lod:
+            max_lod = dc.level
+        if dc.group_id > max_gid:
+            max_gid = dc.group_id
+        if dc.parent_group_id > max_gid:
+            max_gid = dc.parent_group_id
+
+        var vmap = Dict[Int, Int]()
+        for ti in range(len(dc.tris)):
+            var gi = dc.tris[ti]
+            if gi < 0 or gi >= nv:
+                continue
+            var li: Int
+            var hit = vmap.get(gi)
+            if hit:
+                li = hit.value()
+            else:
+                li = c.vertex_count()
+                vmap[gi] = li
+                var b = gi * 3
+                c.positions.append(base.positions[b])
+                c.positions.append(base.positions[b + 1])
+                c.positions.append(base.positions[b + 2])
+                if has_n:
+                    c.normals.append(base.normals[b])
+                    c.normals.append(base.normals[b + 1])
+                    c.normals.append(base.normals[b + 2])
+                else:
+                    c.normals.append(Float32(0.0)); c.normals.append(Float32(1.0)); c.normals.append(Float32(0.0))
+                if has_uv:
+                    var uvb = gi * 2
+                    c.texcoords.append(base.texcoords[uvb])
+                    c.texcoords.append(base.texcoords[uvb + 1])
+            c.indices.append(li)
+
+        _compute_cluster_bounds(c)
+        if dc.self_radius > Float32(0.0):
+            c.bounds_center = dc.self_center
+            c.bounds_radius = dc.self_radius
+        c.self_error = dc.self_error
+        var is_root = dc.parent_error >= SOTA_DAG_INF_ERROR * Float32(0.5)
+        c.parent_error = VIRTUAL_DAG_ROOT_ERR if is_root else max(dc.self_error + Float32(1.0e-7), dc.parent_error)
+        c.parent_bounds_center = dc.parent_center if dc.parent_radius > Float32(0.0) else c.bounds_center
+        c.parent_bounds_radius = dc.parent_radius if dc.parent_radius > Float32(0.0) else c.bounds_radius
+        if is_root:
+            dag.root_cluster_ids.append(ci)
+        dag.clusters.append(c^)
+
+    if max_gid >= 0:
+        var n_grps = max_gid + 1
+        var raw_groups = List[VirtualClusterGroup](capacity=n_grps)
+        for gi in range(n_grps):
+            raw_groups.append(VirtualClusterGroup(gi, 0))
+        for ci in range(nc):
+            ref c = dag.clusters[ci]
+            if c.parent_group_id >= 0 and c.parent_group_id < n_grps:
+                var pg = c.parent_group_id
+                if len(raw_groups[pg].child_cluster_ids) == 0:
+                    raw_groups[pg].lod_level = c.lod_level
+                    raw_groups[pg].bounds_center = c.parent_bounds_center
+                    raw_groups[pg].bounds_radius = c.parent_bounds_radius
+                    raw_groups[pg].error = c.parent_error
+                raw_groups[pg].child_cluster_ids.append(ci)
+            if c.group_id >= 0 and c.group_id < n_grps:
+                raw_groups[c.group_id].parent_cluster_ids.append(ci)
+        for gi in range(n_grps):
+            if len(raw_groups[gi].child_cluster_ids) > 0 and len(raw_groups[gi].parent_cluster_ids) > 0:
+                for pi in range(len(raw_groups[gi].parent_cluster_ids)):
+                    var pid = raw_groups[gi].parent_cluster_ids[pi]
+                    dag.clusters[pid].child_ids = raw_groups[gi].child_cluster_ids.copy()
+                dag.groups.append(raw_groups[gi].copy())
+
+    dag.max_lod = max_lod
     return dag^
 
 

@@ -498,7 +498,8 @@ struct AssetWatcher(Movable):
 
     def poll_throttled(mut self, now_sec: Float64 = -1.0) -> Tuple[List[String], List[String]]:
         """Returns `(changed, deleted)` paths. Uses `inotify` when `fd >= 0`, or throttled `0.25s`
-        recursive `file_stamp` snapshot diffing directly inside `AssetWatcher` when `fd < 0` (`#068`)."""
+        recursive `file_stamp` snapshot diffing routed through `_enqueue_pending` / `_enqueue_deleted`
+        and debounced over `QUIET_SECONDS` / `MAX_COALESCE_SECONDS` when `fd < 0` (`#068`)."""
         var changed = List[String]()
         var deleted = List[String]()
         if not self.enabled:
@@ -510,30 +511,45 @@ struct AssetWatcher(Movable):
             return (changed^, deleted^)
         if len(self.fallback_roots) == 0:
             return (changed^, deleted^)
-        if (
-            self.snapshot_seeded
-            and self.last_snapshot_poll_at >= 0.0
-            and t >= self.last_snapshot_poll_at
-            and (t - self.last_snapshot_poll_at) < self.poll_interval_sec
-        ):
-            return (changed^, deleted^)
-        var cur = Dict[String, Tuple[Int, Int]]()
-        for ri in range(len(self.fallback_roots)):
-            self._scan_dir_stamps(self.fallback_roots[ri], "", cur)
-        self.snapshot_scans += 1
-        self.last_snapshot_poll_at = t
-        if not self.snapshot_seeded:
+        var scan_due = (
+            not self.snapshot_seeded
+            or self.last_snapshot_poll_at < 0.0
+            or t < self.last_snapshot_poll_at
+            or (t - self.last_snapshot_poll_at) >= self.poll_interval_sec
+        )
+        if scan_due:
+            var cur = Dict[String, Tuple[Int, Int]]()
+            for ri in range(len(self.fallback_roots)):
+                self._scan_dir_stamps(self.fallback_roots[ri], "", cur)
+            self.snapshot_scans += 1
+            self.last_snapshot_poll_at = t
+            if not self.snapshot_seeded:
+                self.snapshot_stamps = cur^
+                self.snapshot_seeded = True
+                return (changed^, deleted^)
+            var new_changed = List[String]()
+            for item in cur.items():
+                var prev = self.snapshot_stamps.get(item.key)
+                if not prev or prev.value()[0] != item.value[0] or prev.value()[1] != item.value[1]:
+                    new_changed.append(item.key)
+            var new_deleted = List[String]()
+            for old_item in self.snapshot_stamps.items():
+                if not cur.get(old_item.key):
+                    new_deleted.append(old_item.key)
             self.snapshot_stamps = cur^
-            self.snapshot_seeded = True
-            return (changed^, deleted^)
-        for item in cur.items():
-            var prev = self.snapshot_stamps.get(item.key)
-            if not prev or prev.value()[0] != item.value[0] or prev.value()[1] != item.value[1]:
-                changed.append(item.key)
-        for old_item in self.snapshot_stamps.items():
-            if not cur.get(old_item.key):
-                deleted.append(old_item.key)
-        self.snapshot_stamps = cur^
+            for i in range(len(new_changed)):
+                self._enqueue_pending(new_changed[i], t)
+            for i in range(len(new_deleted)):
+                self._enqueue_deleted(new_deleted[i], t)
+
+        if len(self.pending_paths) > 0 or len(self.pending_deletes) > 0:
+            if (t - self.last_event_at) >= QUIET_SECONDS or (t - self.first_event_at) >= MAX_COALESCE_SECONDS:
+                for p in self.pending_paths:
+                    changed.append(p)
+                self.pending_paths.clear()
+                for p in self.pending_deletes:
+                    deleted.append(p)
+                self.pending_deletes.clear()
         return (changed^, deleted^)
 
     def consume_overflow_resync(mut self) -> Bool:
