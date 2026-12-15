@@ -19,8 +19,9 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.anim.choreography import MotionSequence
 from flint.anim.pose import SkeletonInstance
 from flint.anim.procedural import Placement
+from flint.app.hot_reload import HotReloadTrustPolicyResource
 from flint.app.window_plugin import WindowStateResource
-from flint.assets.image import decode_png
+from flint.assets.image import decode_png, encode_png
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel, NativeNode
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
@@ -40,6 +41,7 @@ from flint.platform.input import InputState
 from flint.platform.os import file_size, make_dirs, read_bytes, remove_file, write_bytes
 from flint.platform.text_input_v3 import TI3_CONTENT_PURPOSE_NUMBER
 from flint.platform.wayland import CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT
+from flint.procedural.shapes import torus
 from flint.procedural.world_recipe import (
     RECIPE_OP_TERRAIN,
     RECIPE_OP_WFC_SETTLEMENT,
@@ -59,6 +61,7 @@ from flint.studio.asset_index import (
 from flint.studio.audio_deck_panel import AudioDeckPanelState, AudioDeckStepGridCache
 from flint.studio.code_drawer import CodeDrawer, lsp_frame_jsonrpc
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
+from flint.studio.html_escape import html_escape, script_safe_json
 from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
 from flint.studio.coop_controller import (
@@ -67,9 +70,10 @@ from flint.studio.coop_controller import (
     establish_coop_noise_pfs_transport_pair,
 )
 from flint.studio.profiler_panel import ProfilerPanelState
-from flint.studio.render_reel import export_reel_preview_html
+from flint.studio.render_reel import ReelConfig, export_reel_preview_html, render_product_reel
 from flint.studio.studio_app import (
     FlintStudioState,
+    StudioCriticRunner,
     StudioEditorIdComponent,
     StudioStyleComponent,
 )
@@ -1443,6 +1447,226 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
     _ = remove_file(f_target)
 
 
+def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
+    # 1. #105: Shared flint.studio.html_escape + per-frame beat telemetry + interactive Canvas2D reel scrubber
+    assert_equal(html_escape('<a href="x">&\'y\'</a>'), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;y&#39;&lt;/a&gt;")
+    var sj = script_safe_json('{"s":"</script><!--&"}')
+    assert_true(sj.find("</script>") < 0 and sj.find("\\u003c/script\\u003e") >= 0 and sj.find("\\u0026") >= 0)
+    var reel_src = _v17g_bytes_str(read_bytes("src/flint/studio/render_reel.mojo"))
+    var exp_src = _v17g_bytes_str(read_bytes("src/flint/studio/explainer_html.mojo"))
+    assert_true(
+        reel_src.find("from flint.studio.html_escape import") >= 0
+        and reel_src.find("def _html_escape(") < 0
+        and reel_src.find("def _script_safe_json(") < 0,
+        "#105: render_reel.mojo must use shared flint.studio.html_escape without local duplicates",
+    )
+    assert_true(
+        exp_src.find("from flint.studio.html_escape import") >= 0
+        and exp_src.find("def _html_escape(") < 0
+        and exp_src.find("def _script_safe_json(") < 0,
+        "#105: explainer_html.mojo must use shared flint.studio.html_escape without local duplicates",
+    )
+
+    var ws_r = "/tmp/flint_v18g_reel"
+    _ = make_dirs(ws_r)
+    var r_mp4 = ws_r + "/demo.mp4"
+    var r_gif = ws_r + "/demo.gif"
+    var r_tl = ws_r + "/demo_tl.png"
+    var r_html = ws_r + "/demo.html"
+    var r_beats = ws_r + "/demo_beats.json"
+    _ = remove_file(r_mp4)
+    _ = remove_file(r_gif)
+    _ = remove_file(r_tl)
+    _ = remove_file(r_html)
+    _ = remove_file(r_beats)
+    var t_mesh = torus(Float32(0.8), Float32(0.28), 12, 8, True)
+    var rres = render_product_reel(
+        t_mesh,
+        ReelConfig("v18g_scrubber", 64, 48, 12, 8, Float32(0.15)),
+        gif_out=r_gif,
+        html_out=r_html,
+        beats_out=r_beats,
+        timeline_png_out=r_tl,
+        mp4_out=r_mp4,
+        mp4_with_audio=False,
+    )
+    assert_true(rres.ok and rres.wrote_mp4 and rres.wrote_gif and rres.wrote_timeline_png and rres.wrote_html)
+    assert_true(
+        rres.beats_json.find('"motion_energy":[') >= 0
+        and rres.beats_json.find('"brightness":[') >= 0
+        and rres.beats_json.find('"colorfulness":[') >= 0,
+        "#105: reel_beats_to_json must serialize per-frame motion_energy, brightness, and colorfulness arrays",
+    )
+    var html_disk = _v17g_bytes_str(read_bytes(r_html))
+    assert_true(
+        html_disk.find("<canvas id='scrubber'") >= 0
+        and html_disk.find("<video id='reel-video'") >= 0
+        and html_disk.find("src='demo.mp4'") >= 0
+        and html_disk.find("<img id='reel-gif' src='demo.gif'") >= 0
+        and html_disk.find("<img id='reel-timeline-img' src='demo_tl.png'") >= 0
+        and html_disk.find("shot-markers") >= 0
+        and html_disk.find("window.__reelScrubber") >= 0,
+        "#105: export_reel_preview_html must render interactive Canvas2D scrubber synced to video/gif/timeline & shots",
+    )
+    var xss_media_html = export_reel_preview_html(
+        'Reel"><svg/onload=1>',
+        rres.beats_json,
+        mp4_path="a'onerror='alert(1).mp4",
+        gif_path='b"onload="x.gif',
+        timeline_png_path="<img/src=x>.png",
+    )
+    assert_true(xss_media_html.find("<svg/onload=1>") < 0 and xss_media_html.find("onerror='alert(1)") < 0)
+    _ = remove_file(r_mp4)
+    _ = remove_file(r_gif)
+    _ = remove_file(r_tl)
+    _ = remove_file(r_html)
+    _ = remove_file(r_beats)
+
+    # 2. #089 & #090: Fail-closed WebGPU critic provenance & dead heavy import purge
+    var ws_w = "/tmp/flint_v18g_webgpu_prov"
+    _ = make_dirs(ws_w + "/.flint")
+    _ = remove_file(ws_w + "/.flint/web_preview.png")
+    _ = remove_file(ws_w + "/.flint/web_preview.meta")
+    _ = remove_file(ws_w + "/.flint/web_preview.hash")
+    _ = remove_file(ws_w + "/untagged_web.png")
+    _ = remove_file(ws_w + "/untagged_web.meta")
+    var st_w = FlintStudioState(headless=True, project_root=ws_w)
+    var box_e = st_w.spawn_entity("ProvBox", Vec3(0.0, 0.5, 0.0))
+    var srv_w = McpServerV2(workspace_root=ws_w)
+    srv_w.initialized = True
+    var assets_w = AssetServer()
+    var pool_w = JobPool()
+
+    # 2a. Raw caller-supplied web_parity_flip=0.0 WITHOUT verified WebGPU capture must NEVER self-certify GREEN!
+    var r_spoof = srv_w.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":180,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"auto_rollback":false,"web_parity_flip":0.0}}}',
+        st_w,
+        assets_w,
+        pool_w,
+    )
+    assert_true(r_spoof.find('"isError":false') >= 0, r_spoof)
+    assert_true(
+        r_spoof.find('\\"webgpu_preview_validated\\":false') >= 0 or r_spoof.find('"webgpu_preview_validated":false') >= 0,
+        "#089/#090: raw caller web_parity_flip must not validate WebGPU provenance: " + r_spoof,
+    )
+    var ac_spoof = st_w.app.resources.get_ptr[AgentCritic]()
+    assert_true(
+        Bool(ac_spoof) and ac_spoof.value()[unsafe_offset=0].last_verdict.web_status != GATE_STATUS_GREEN,
+        "#089/#090: caller web_parity_flip without .flint/web_preview.meta(source=webgpu) must NOT certify GATE_STATUS_GREEN",
+    )
+
+    # 2b. StudioCriticRunner.prepare with caller_has_web_parity=True and no WebGPU meta fails closed
+    var prep_spoof = StudioCriticRunner.prepare(
+        st_w,
+        workspace_root=ws_w,
+        caller_has_web_parity=True,
+        caller_web_parity_flip=Float64(0.0),
+    )
+    assert_false(prep_spoof.webgpu_preview_validated, "#089: StudioCriticRunner.prepare must reject spoofed caller web_parity_flip")
+    assert_false(prep_spoof.metrics.has_web_parity)
+
+    # 2c. Explicit web_capture_path WITHOUT .meta sidecar must fail closed (unverified -> AMBER, never GREEN)
+    var fake_px = List[UInt32](length=32 * 24, fill=UInt32(0xFF446688))
+    var fake_png_bytes = encode_png(fake_px, 32, 24, "untagged", alpha=False)
+    _ = write_bytes(ws_w + "/untagged_web.png", fake_png_bytes)
+    var r_untagged = srv_w.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":181,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"auto_rollback":false,"web_capture_path":"untagged_web.png","web_parity_flip":0.0}}}',
+        st_w,
+        assets_w,
+        pool_w,
+    )
+    assert_true(
+        r_untagged.find('\\"webgpu_preview_validated\\":false') >= 0 or r_untagged.find('"webgpu_preview_validated":false') >= 0,
+        "#089/#090: untagged web_capture_path must fail closed: " + r_untagged,
+    )
+    var ac_untag = st_w.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(ac_untag) and ac_untag.value()[unsafe_offset=0].last_verdict.web_status == GATE_STATUS_AMBER)
+
+    # 2d. Real WebGPU capture -> mutate scene -> stale hash MUST block studio.publish_web(require_webgpu_preview=true)
+    assert_true(st_w.record_webgpu_preview_capture(fake_px, 32, 24, ws_w))
+    _ = st_w.set_entity_transform(box_e, Vec3(4.0, 1.5, -2.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    var r_pub_stale = srv_w.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":182,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"StaleWeb","output_dir":"dist_v18g","execute":false,"require_webgpu_preview":true}}}',
+        st_w,
+        assets_w,
+        pool_w,
+    )
+    assert_true(r_pub_stale.find('"isError":true') >= 0, "#089/#090: stale WebGPU state_hash must block studio.publish_web: " + r_pub_stale)
+    # Refresh WebGPU capture for current scene state -> studio.publish_web succeeds!
+    assert_true(st_w.record_webgpu_preview_capture(fake_px, 32, 24, ws_w))
+    var r_pub_fresh = srv_w.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":183,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"FreshWeb","output_dir":"dist_v18g","execute":false,"require_webgpu_preview":true}}}',
+        st_w,
+        assets_w,
+        pool_w,
+    )
+    assert_true(
+        r_pub_fresh.find('"isError":false') >= 0
+        and (r_pub_fresh.find('\\"webgpu_preview_validated\\":true') >= 0 or r_pub_fresh.find('"webgpu_preview_validated":true') >= 0),
+        "#089/#090: fresh verified WebGPU capture must unlock studio.publish_web: " + r_pub_fresh,
+    )
+    _ = remove_file(ws_w + "/.flint/web_preview.png")
+    _ = remove_file(ws_w + "/.flint/web_preview.meta")
+    _ = remove_file(ws_w + "/.flint/web_preview.hash")
+    _ = remove_file(ws_w + "/untagged_web.png")
+
+    # 2e. Dead heavy imports purged from studio_mcp_handlers.mojo
+    var h_src = _v17g_bytes_str(read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
+    assert_true(
+        h_src.find("from flint.procedural.sdf import") < 0
+        and h_src.find("from flint.ml.diff_material import") < 0
+        and h_src.find("from flint.studio.render_reel import") < 0
+        and h_src.find("from flint.render.material_graph import") < 0
+        and h_src.find("from flint.render.render_world import") < 0,
+        "#089/#090: dead heavy imports must be purged from studio_mcp_handlers.mojo",
+    )
+
+    # 3. #096: TimelineKeyframe.blend_curve clamp includes CAM_BLEND_CUBIC_IN_OUT = 5 (0..5) + .flseq roundtrip
+    var kf5 = TimelineKeyframe(time_sec=Float32(1.0), blend_sec=Float32(0.5), blend_curve=5)
+    assert_equal(kf5.blend_curve, 5, "#096: TimelineKeyframe must preserve CAM_BLEND_CUBIC_IN_OUT = 5")
+    var kf_hi = TimelineKeyframe(time_sec=Float32(1.0), blend_curve=99)
+    assert_equal(kf_hi.blend_curve, 5, "#096: TimelineKeyframe.blend_curve must clamp upper bound to 5")
+    var kf_lo = TimelineKeyframe(time_sec=Float32(1.0), blend_curve=-3)
+    assert_equal(kf_lo.blend_curve, 0, "#096: TimelineKeyframe.blend_curve must clamp lower bound to 0")
+    var tl_bc = TimelinePanelState()
+    tl_bc.tracks.clear()
+    var cam_tr = TimelineTrack(18, TRACK_CAMERA_CUT, "CamCubic")
+    cam_tr.add_keyframe_sorted(kf5^)
+    tl_bc.tracks.append(cam_tr^)
+    var bc_json = tl_bc.to_flseq_json()
+    var tl_bc2 = TimelinePanelState()
+    assert_true(tl_bc2.load_flseq_json(bc_json), "#096: load_flseq_json must roundtrip blend_curve=5")
+    assert_equal(tl_bc2.tracks[0].keyframes[0].blend_curve, 5)
+    var tl_bc3 = TimelinePanelState()
+    assert_true(
+        tl_bc3.load_flseq_json(
+            '{"name":"StrCurve","duration":2.0,"tracks":[{"name":"C","kind":0,"keyframes":[{"t":0.0,"v":[0,1,2,0,0,0],"fov":50.0,"blend_sec":0.3,"blend_curve":"cubic_in_out"}]}]}'
+        )
+    )
+    assert_equal(tl_bc3.tracks[0].keyframes[0].blend_curve, 5, "#096: string cubic_in_out must parse to 5")
+
+    # 4. #025 & #100: Unified Hot-Reload Host via create_game_hot_reload_host & resolve_effective_plugin_pubkey + studio_app < 13,800 LOC
+    var ws_hr = "/tmp/flint_v18g_hot_reload_toml"
+    _ = make_dirs(ws_hr)
+    var test_pub = String("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    var toml_bytes = _v17g_str_bytes('[hot_reload]\npubkey = "' + test_pub + '"\n')
+    _ = write_bytes(ws_hr + "/flint.toml", toml_bytes)
+    var st_hr = FlintStudioState(headless=True, project_root=ws_hr)
+    var pol_res = st_hr.app.resources.get_ptr[HotReloadTrustPolicyResource]()
+    assert_true(Bool(pol_res), "#025: FlintStudioState must install HotReloadTrustPolicyResource on self.app.resources")
+    assert_true(st_hr.hot_reload_host.trust_policy.require_signature, "#025: [hot_reload] pubkey in flint.toml must enable require_signature")
+    assert_equal(
+        st_hr.hot_reload_host.trust_policy.ed25519_public_key_hex,
+        test_pub,
+        "#025: Studio HotReloadHost must resolve [hot_reload] pubkey via resolve_effective_plugin_pubkey & create_game_hot_reload_host",
+    )
+    _ = remove_file(ws_hr + "/flint.toml")
+
+    var app_src = _v17g_bytes_str(read_bytes("src/flint/studio/studio_app.mojo"))
+    var app_loc = len(app_src.split("\n"))
+    assert_true(app_loc < 13800, "#100: studio_app.mojo must stay strictly < 13,800 LOC, got " + String(app_loc))
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -1453,4 +1677,5 @@ def main() raises:
     test_v13g_activation_and_deletion()
     test_v16g_last_mile_studio_9_of_10()
     test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel()
-    print("PASS: test_flint_v11g_studio_hardening (9/9)")
+    test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload()
+    print("PASS: test_flint_v11g_studio_hardening (10/10)")

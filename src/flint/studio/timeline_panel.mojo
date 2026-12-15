@@ -194,7 +194,7 @@ struct TimelineKeyframe(Copyable, Movable):
         self.rot_y = rot_y
         self.rot_z = rot_z
         self.blend_sec = max(Float32(0.0), blend_sec) if isfinite(blend_sec) else Float32(0.0)
-        self.blend_curve = max(0, min(4, blend_curve))
+        self.blend_curve = max(0, min(5, blend_curve))
         self.priority = priority
         self.target_vcam_id = target_vcam_id
 
@@ -272,16 +272,20 @@ def _copy_motion_tools_state(src: MotionTools) -> MotionTools:
 def _parse_tl_blend_curve(doc_kind: Int, int_val: Int, str_val: String) -> Int:
     if doc_kind == 3:
         var low = String(str_val.strip()).lower()
-        if low == "cut":
+        if low == "cut" or low == "step":
             return 0
         if low == "linear":
+            return 1
+        if low == "smoothstep" or low == "smooth":
             return 2
         if low == "ease_in" or low == "easein":
             return 3
         if low == "ease_out" or low == "easeout":
             return 4
-        return 1
-    return max(0, min(4, int_val))
+        if low == "cubic_in_out" or low == "cubicinout" or low == "ease_in_out" or low == "easeinout":
+            return 5
+        return 2
+    return max(0, min(5, int_val))
 
 
 struct BezierKeyframe(Copyable, ImplicitlyCopyable, Movable):

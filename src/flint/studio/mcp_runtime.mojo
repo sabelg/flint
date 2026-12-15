@@ -1125,6 +1125,27 @@ def mcp_tool_studio_publish_web(
         title = String("flint-scene")
     var remix = doc.boolean(doc.object_get(args_node, "remix") if args_node >= 0 else -1, True)
     var execute = doc.boolean(doc.object_get(args_node, "execute") if args_node >= 0 else -1, False)
+    var require_wg = doc.boolean(
+        doc.object_get(args_node, "require_webgpu_preview") if args_node >= 0 else -1,
+        doc.boolean(doc.object_get(args_node, "validate_webgpu_preview") if args_node >= 0 else -1, False),
+    )
+
+    var wg_root = workspace_root if workspace_root.byte_length() > 0 else studio.project_root
+    var wg_meta_path = (wg_root + "/.flint/web_preview.meta") if wg_root.byte_length() > 0 else String("")
+    var wg_source = FlintStudioState.read_web_preview_source(wg_meta_path) if wg_meta_path.byte_length() > 0 else String("")
+    var expected_wg_hash = studio.compute_web_preview_state_hash()
+    var wg_valid = FlintStudioState.has_real_webgpu_preview(wg_root, expected_state_hash=expected_wg_hash)
+    if wg_source == "webgpu" and not wg_valid:
+        wg_source = String("stale_webgpu")
+    elif wg_source.byte_length() == 0:
+        wg_source = studio.last_web_preview_source if studio.last_web_preview_source.byte_length() > 0 else String("missing")
+    if target == "web" and (execute or require_wg) and not wg_valid:
+        return (
+            True,
+            '{"ok":false,"webgpu_preview_validated":false,"web_preview_source":'
+            + json_quote(wg_source)
+            + ',"error":"WebGPU preview validation failed: real tagged .flint/web_preview.png with .flint/web_preview.meta (source=webgpu) and matching scene state_hash is required before publishing web builds"}',
+        )
 
     var remix_hash = String("#remix=lut:") + studio.stylized_lookdev.lut_preset
     if len(studio.pie_tweaks.tweaks) > 0:
@@ -1141,13 +1162,7 @@ def mcp_tool_studio_publish_web(
     for ei in range(len(studio.entities)):
         if studio.entities[ei].alive:
             alive_n += 1
-    var wg_root = workspace_root if workspace_root.byte_length() > 0 else studio.project_root
-    var wg_meta_path = (wg_root + "/.flint/web_preview.meta") if wg_root.byte_length() > 0 else String("")
-    var wg_source = FlintStudioState.read_web_preview_source(wg_meta_path) if wg_meta_path.byte_length() > 0 else String("")
-    if wg_source.byte_length() == 0:
-        wg_source = studio.last_web_preview_source if studio.last_web_preview_source.byte_length() > 0 else String("missing")
-    var wg_valid = FlintStudioState.has_real_webgpu_preview(wg_root)
-    var web_flip = studio.last_web_parity_flip if isfinite(studio.last_web_parity_flip) else Float64(0.0)
+    var web_flip = studio.last_web_parity_flip if (wg_valid and isfinite(studio.last_web_parity_flip)) else Float64(0.0)
     var manifest_json = (
         '{"target":' + json_quote(target)
         + ',"title":' + json_quote(title)

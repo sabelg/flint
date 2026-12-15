@@ -19,6 +19,7 @@ from flint.studio.explainer import (
     KIN_NONE,
     resolve_deck_sim_graph,
 )
+from flint.studio.html_escape import html_escape, script_safe_json
 
 
 def _fmt_f3(v: Float32) -> String:
@@ -281,38 +282,6 @@ def _serialize_deck_payload(deck: ExplainerDeck) -> String:
     )
 
 
-def _html_escape(text: String) -> String:
-    """Escapes HTML special characters (`&`, `<`, `>`, `\"`, `'`) for safe interpolation."""
-    var out = List[UInt8](capacity=text.byte_length() + 16)
-    for b in text.as_bytes():
-        if b == UInt8(38):  # &
-            for c in "&amp;".as_bytes(): out.append(c)
-        elif b == UInt8(60):  # <
-            for c in "&lt;".as_bytes(): out.append(c)
-        elif b == UInt8(62):  # >
-            for c in "&gt;".as_bytes(): out.append(c)
-        elif b == UInt8(34):  # "
-            for c in "&quot;".as_bytes(): out.append(c)
-        elif b == UInt8(39):  # '
-            for c in "&#39;".as_bytes(): out.append(c)
-        else:
-            out.append(b)
-    return String(unsafe_from_utf8=out)
-
-
-def _script_safe_json(json_str: String) -> String:
-    """Escapes `<` and `>` inside script-embedded JSON so `</script>` or `<!--` cannot break out."""
-    var out = List[UInt8](capacity=json_str.byte_length() + 16)
-    for b in json_str.as_bytes():
-        if b == UInt8(60):  # <
-            for c in "\\u003c".as_bytes(): out.append(c)
-        elif b == UInt8(62):  # >
-            for c in "\\u003e".as_bytes(): out.append(c)
-        else:
-            out.append(b)
-    return String(unsafe_from_utf8=out)
-
-
 def _compile_kinematics_js(deck: ExplainerDeck) -> String:
     """Compiles per-part `SimExpr` kinematic rate & amplitude ASTs to JS without hand-duplicated math."""
     var empty_vars = List[String]()
@@ -334,11 +303,11 @@ def _compile_kinematics_js(deck: ExplainerDeck) -> String:
 
 def export_explainer_html(deck: ExplainerDeck) -> String:
     """Emits a zero-dependency standalone offline HTML5 interactive 3D/2D explainer compiled from `SimExpr` AST."""
-    var payload = _script_safe_json(_serialize_deck_payload(deck))
+    var payload = script_safe_json(_serialize_deck_payload(deck))
     var sim_js = resolve_deck_sim_graph(deck).compile_js_function()
     var kin_js = _compile_kinematics_js(deck)
-    var safe_title = _html_escape(deck.title)
-    var safe_subtitle = _html_escape(deck.subtitle)
+    var safe_title = html_escape(deck.title)
+    var safe_subtitle = html_escape(deck.subtitle)
     var sb = _compute_deck_section_bounds(deck)
     var cut_x_min_s = _fmt_f3(sb[0])
     var cut_x_max_s = _fmt_f3(sb[1])

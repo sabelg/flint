@@ -740,6 +740,8 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
     var web_w = 0
     var web_h = 0
     var web_src_hint = String("")
+    var web_meta_arg = String("")
+    var expected_web_hash = studio.compute_web_preview_state_hash(cap_w, cap_h)
     if web_rel.byte_length() > 0:
         var wsafe = String("")
         var wok: Bool
@@ -754,16 +756,30 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 if wsafe.endswith(".png")
                 else (wsafe + ".meta")
             )
+            var whash = (
+                String(wsafe[byte = 0 : wsafe.byte_length() - 4]) + ".hash"
+                if wsafe.endswith(".png")
+                else (wsafe + ".hash")
+            )
             var wsrc = FlintStudioState.read_web_preview_source(wmeta)
-            if wsrc == "software_fallback":
-                web_src_hint = String("software_fallback")
-            else:
+            if FlintStudioState.verify_webgpu_capture_meta(wmeta, expected_web_hash, whash):
                 var wimg = decode_png(read_bytes(wsafe))
                 if wimg.valid and wimg.width > 0 and wimg.height > 0:
                     web_px = wimg.pixels.copy()
                     web_w = wimg.width
                     web_h = wimg.height
-                    web_src_hint = wsrc if wsrc.byte_length() > 0 else String("webgpu")
+                    web_src_hint = String("webgpu")
+                    web_meta_arg = wmeta
+                else:
+                    web_src_hint = String("unverified")
+            elif wsrc == "software_fallback":
+                web_src_hint = String("software_fallback")
+            elif wsrc == "webgpu":
+                web_src_hint = String("stale_webgpu")
+            else:
+                web_src_hint = String("unverified")
+        else:
+            web_src_hint = String("unverified")
 
     var run_res = StudioCriticRunner.evaluate(
         studio,
@@ -778,6 +794,7 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
         web_w_in=web_w,
         web_h_in=web_h,
         web_source_in=web_src_hint,
+        web_meta_path=web_meta_arg,
         min_floating=min_fl,
         min_penetration=min_pen,
         min_playtest_violations=min_pv,
@@ -862,6 +879,8 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
         + String(run_res.health.floating_count)
         + ',"live_penetrations":'
         + String(run_res.health.penetration_count)
+        + ',"webgpu_preview_validated":'
+        + ("true" if run_res.webgpu_preview_validated else "false")
         + ',"web_preview_source":'
         + json_quote(run_res.web_preview_source)
         + ',"web_parity_flip":'

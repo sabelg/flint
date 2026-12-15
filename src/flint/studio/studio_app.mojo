@@ -25,50 +25,38 @@ from flint.studio.autosave import (
     read_delta_journal,
     recovery_directory,
     recovery_original,
-    snapshot_original,
     snapshot_path,
     write_delta_journal,
     write_snapshot,
 )
 from std.collections import Dict, Optional
 from std.ffi import external_call
-from std.math import abs, acos, asin, ceil, cos, isfinite, isinf, isnan, max, min, sin, sqrt, tan
+from std.math import abs, acos, cos, isfinite, max, min, sin, sqrt, tan
 from std.memory import bitcast
-from flint.ai import AiPlugin, BehaviorTreeComponent, register_ai_codecs
-from flint.ai.behavior_tree import BtExecutionState
+from flint.ai import AiPlugin, register_ai_codecs
+from flint.app.game_runtime import create_game_hot_reload_host
 from flint.app.hot_reload import (
     HotReloadHost,
     HotReloadTrustPolicy,
-    POD_FIELD_BOOL,
-    POD_FIELD_COLOR_RGB,
-    POD_FIELD_F32,
-    POD_FIELD_INT,
-    POD_FIELD_QUAT,
-    POD_FIELD_STRING,
-    POD_FIELD_VEC3,
+    HotReloadTrustPolicyResource,
     PodComponentSchema,
     PodSchemaRegistryResource,
+    resolve_effective_plugin_pubkey,
 )
 from flint.anim.flanim_ecs import (
-    BoneSocketAttachment,
     SteppedAnimClock,
-    compute_volume_preserving_smear_scale,
     load_flanim_bytes,
-    load_flanim_file,
 )
-from flint.anim.flrig import FrigRigDef, load_flrig_bytes, load_flrig_file
+from flint.anim.flrig import load_flrig_bytes
 from flint.anim.plugin import (
     AnimAssetCache,
     AnimPlugin,
     AnimatorComponent,
-    BoneSocketComponent,
     RigComponent,
     SkeletonComponent,
     register_anim_codecs,
 )
-from flint.anim.pose import SkeletonInstance, sample_pose
-from flint.anim.procedural import Placement
-from flint.anim.sync import wrap_time
+from flint.anim.pose import SkeletonInstance
 from flint.assets.asset_plugin import (
     AssetPlugin,
     PieResolverEpochSnapshot,
@@ -78,9 +66,6 @@ from flint.assets.asset_plugin import (
 from flint.assets.asset_ref import AssetRef, normalize_asset_rel_path
 from flint.assets.flmat import (
     FlmatAsset,
-    MAT_SHADING_NPR_CEL,
-    MAT_SHADING_PBR,
-    MAT_SHADING_STYLIZED_VFX,
     load_flmat_bytes,
     load_flmat_file,
     save_flmat_file,
@@ -89,19 +74,13 @@ from flint.assets.server import AssetServer
 from flint.audio.plugin import (
     AudioEmitterComponent,
     AudioPlugin,
-    AudioSyncStateResource,
     register_audio_codecs,
 )
-from flint.audio.server import AudioServer, SoundHandle
+from flint.audio.server import SoundHandle
 from flint.app.engine_app import (
     AppConfig,
     EngineApp,
     FixedTime,
-    FrameTime,
-    Resource,
-    Resources,
-    STAGE_FIRST,
-    STAGE_FIXED_UPDATE,
     STAGE_LAST,
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
@@ -111,14 +90,13 @@ from flint.app.engine_app import (
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.core.log import state_directory
 from flint.assets.checkpoint import pack_checkpoint_lz4, unpack_checkpoint_lz4
-from flint.core.lz4 import lz4_pack, lz4_packed_raw_size, lz4_unpack
+from flint.core.lz4 import lz4_packed_raw_size, lz4_unpack
 from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
     ASSET_KIND_MESH,
     ASSET_KIND_RAW,
     ASSET_KIND_TEXTURE,
     FlpkV3MappedArchive,
-    UntypedHandle,
     decode_cooked_rig_slab,
     load_or_init_flmeta,
     read_flmeta,
@@ -137,19 +115,15 @@ from flint.studio.creative_panel import CreativePanel
 from flint.studio.model_inspector import ModelInspectorState
 from flint.audio.qoa import decode_qoa
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW, CameraRig
-from flint.core.detmath import PI, det_atan2, set_sim_float_mode
-from flint.core.jobs import JobPool
+from flint.core.detmath import PI, det_atan2
 from flint.core.math import Quat, Vec3
 from flint.platform.audio import decode_wav
-from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
-from flint.core.transform import Mat4, trs
+from flint.core.serial import BlobReader, BlobWriter, fnv64
+from flint.core.transform import Mat4
 from flint.ecs.world import (
     Entity,
     NULL_ENTITY,
-    ParallelCommands,
-    STORAGE_TABLE,
     World,
-    comp_hash64,
 )
 from flint.input.input_map import (
     ACTION_AXIS2D,
@@ -162,27 +136,21 @@ from flint.input.input_map import (
     InputMap,
     MOD_ALT,
     MOD_CTRL,
-    MOD_NONE,
     MOD_SHIFT,
     _keycode_display_name,
 )
 from flint.input.plugin import InputPlugin
 from flint.physics.bvh import Bvh8MeshCollider
-from flint.physics.filter import CollisionFilter
 from flint.physics.narrowphase import ConvexHull
 from flint.physics.plugin import (
     ColliderComponent,
     PhysicsPlugin,
     PhysicsSyncStateResource,
     RigidBodyComponent,
-    TriggerEventsResource,
     register_physics_codecs,
 )
 from flint.physics.world import (
     BODY_MOTION_DYNAMIC,
-    BODY_MOTION_KINEMATIC,
-    BODY_MOTION_STATIC,
-    BODY_SHAPE_BOX,
     BODY_SHAPE_CAPSULE,
     BODY_SHAPE_CONVEX_HULL,
     BODY_SHAPE_SPHERE,
@@ -198,12 +166,10 @@ from flint.devtools.safe_fs import (
     text_hash64,
     write_confined_durable,
 )
-from flint.devtools.tweaks import TWEAK_ACTION, TWEAK_DEFAULT_PATH, TWEAK_KEY_TOGGLE, TweakPanel
+from flint.devtools.tweaks import TWEAK_ACTION, TWEAK_KEY_TOGGLE, TweakPanel
 from flint.nav.navmesh import NavMesh
 from flint.camera.plugin import (
-    CameraBrainResource,
     CameraPlugin,
-    VirtualCameraComponent,
     register_camera_codecs,
 )
 from flint.nav.plugin import NavPlugin, NavPluginStateResource, register_nav_codecs
@@ -251,31 +217,14 @@ from flint.platform.os import (
     write_bytes,
     write_file_durable,
 )
-from flint.procedural.arch_kit import (
-    build_colonnade_arcade_bay,
-    build_street_bollard_and_grate,
-)
-from flint.procedural.foliage import (
-    build_botanical_oak,
-    build_botanical_pine,
-)
-from flint.procedural.subd import SubdCage, subdivide_to_mesh
-from flint.assets.glb_writer import encode_native_glb, write_native_glb
-from flint.render.aaa_bsdf import AaaMaterial
+from flint.procedural.arch_kit import build_colonnade_arcade_bay
+from flint.procedural.foliage import build_botanical_pine
 from flint.render.aaa_clustered_lights import AaaClusterLight
-from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9
-from flint.render.aaa_npr_cel import AaaCelParams
-from flint.render.aaa_npr_vfx import AaaImpactFrameParams, AaaShockwaveRing, AaaStylizedVfxParams
 from flint.render.aaa_post_tsr import AAA_DISPLAY_AGX_REC709
-from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
-from flint.render.stage_material import STAGE_MAT_CEL, STAGE_MAT_GLASS, STAGE_MAT_PBR, StageMaterial
 from flint.render.font import SdfFont
 from flint.render.material_graph import (
     GpuDecalVolume,
-    MAT_DOMAIN_CLEARCOAT,
-    MAT_DOMAIN_STANDARD_PBR,
-    MAT_FLAG_CLEARCOAT,
     MaterialAsset,
 )
 from flint.render.plugin import (
@@ -288,7 +237,6 @@ from flint.render.plugin import (
     RenderPlugin,
     RenderPluginStateResource,
     SpotLightComponent,
-    build_overridden_material,
     register_render_codecs,
 )
 from flint.render.render_world import (
@@ -296,8 +244,6 @@ from flint.render.render_world import (
     RenderCameraPacket,
     RenderWorld,
     ScalableRenderer,
-    make_rh_look_at,
-    make_rh_reverse_z_perspective,
     material_asset_from_native_mesh,
 )
 from flint.scene.scene import (
@@ -305,15 +251,12 @@ from flint.scene.scene import (
     Prefab,
     PrefabInstanceComponent,
     Scene,
-    UnknownComponentsComponent,
     duplicate_entities,
-    load_flprefab_bytes,
     load_flprefab_file,
 )
 from flint.scene.transform_hierarchy import (
     Children,
     GlobalTransform,
-    HierarchyDepth,
     LocalTransform,
     Parent,
     PrevGlobalTransform,
@@ -328,42 +271,20 @@ from flint.scene.transform_hierarchy import (
 from flint.devtools.mcp_transport import McpToolEvent
 from flint.studio.agent_bridge import StudioAgentRuntime
 from flint.studio.studio_scene_io import (
-    StudioArtCameraMeta,
     StudioArtEnvState,
     _copy_str_u64_dict,
-    _f32_json,
-    _is_internal_structural_component,
-    _parse_signed_int64,
     _read_blob_bytes,
-    _read_finite_f32_json,
-    _read_finite_vec3_json,
-    _studio_pod_read_f32,
-    _studio_pod_read_i32,
-    _studio_pod_read_i64,
-    _studio_pod_read_u32,
-    _studio_pod_read_u64,
-    _studio_pod_read_u8,
-    _studio_pod_write_f32,
-    _studio_pod_write_i32,
-    _studio_pod_write_i64,
-    _studio_pod_write_u32,
-    _studio_pod_write_u64,
-    _studio_pod_write_u8,
-    _vec3_json_safe,
     _write_blob_bytes,
-    _write_filter_canon,
     compose_flscn_with_art_json,
     compose_flscnb_with_art_meta,
     format_art_camera_json,
     is_valid_profile_name,
-    parse_art_camera_json,
     parse_art_meta_from_flscnb_bytes,
     parse_art_meta_from_json_nodes,
     raw_starts_with_json_object,
     read_package_log_tail,
     resolve_default_scene_path,
     resolve_scene_io_path,
-    scene_display_name,
     studio_tweaks_cfg_path,
     untitled_save_suggestion,
     unwrap_autosave_payload,
@@ -403,21 +324,14 @@ from flint.studio.studio_ecs_sync import (
     StudioSemanticHealth,
     StudioStyleComponent,
     _apply_flmat_to_studio_style,
-    _build_studio_material_asset,
     _copy_proc_mat_dict,
     _copy_u64_style_epoch_dict,
     _euler_deg_to_quat,
-    _f32_s,
     _fmt_f32_2dp,
-    _make_beveled_unit_box_mesh,
-    _push_unique_free_slot,
     _quat_to_euler_deg,
-    _read_vec3_json,
-    _studio_mat_hash,
     _studio_mat_ref_key,
     _sync_studio_flmat_styles,
     _sys_studio_sync_flmat_styles,
-    _vec3_json,
     bake_procedural_to_glb,
     build_studio_reference_grid_mesh,
     build_studio_unit_cube_mesh,
@@ -444,15 +358,12 @@ from flint.studio.studio_ecs_sync import (
     studio_wheel_dolly_factor,
 )
 from flint.studio.studio_pie import (
-    MAX_PIE_TRIGGER_EVENT_BUFFER,
     PIE_PAUSED,
     PIE_PLAYING,
     PIE_STOPPED,
-    BufferedTriggerEvent,
     PieAuthoringMetaSnapshot,
     PieSession,
     PieTriggerEventBuffer,
-    _clone_physics_sync,
     pie_advance_frame_time,
     pie_apply_tweaks,
     pie_capture_trigger_events,
@@ -474,7 +385,6 @@ from flint.studio.studio_ai_jobs import (
     _MocapCaptureJobBox,
     _PendingKimodoJob,
     ai_apply_mocap_to_entity,
-    ai_canonical_siglip_cache_path,
     ai_commit_kimodo_clip,
     ai_compose_agent_prompt,
     ai_export_mocap_take,
@@ -484,7 +394,6 @@ from flint.studio.studio_ai_jobs import (
     ai_poll_mocap_capture,
     ai_submit_kimodo_generation_async,
     ai_submit_mocap_capture_async,
-    ai_trigger_mocap_capture,
     ai_user_edits_since,
     ai_validate_asset_payload,
 )
@@ -535,15 +444,12 @@ from flint.studio.agent_bus import (
     AGENT_STATUS_BUILDING,
     AGENT_STATUS_EDITING_SCENE,
     AGENT_STATUS_ERROR,
-    AGENT_STATUS_IDLE,
     AGENT_STATUS_PLANNING,
     AGENT_STATUS_TESTING_PIE,
     AGENT_STATUS_THINKING,
     AGENT_STATUS_WAITING_APPROVAL,
     AGENT_STATUS_WRITING_CODE,
-    APPROVAL_AUTO,
     APPROVAL_EDITS,
-    APPROVAL_SRC_ACP_WRITE,
     APPROVAL_SRC_MCP_TOOL,
     GHOST_TRANSFORM,
     APPROVAL_STEP,
@@ -567,7 +473,6 @@ from flint.studio.agent_critic import (
 )
 from flint.studio.agent_director import (
     DirectorGraph,
-    NODE_RUNNING,
     close_hmac_secret_fd,
     format_mcp_servers_with_secret_fd,
     provision_hmac_secret_fd,
@@ -615,47 +520,33 @@ from flint.studio.agent_panel import (
     PANEL_ACT_TRUST_PROJECT_AGENT,
 )
 from flint.studio.brush_tool import BrushToolState
-from flint.studio.profiler_panel import ProfilerPanelState
 from flint.studio.timeline_panel import TimelinePanelState
 from flint.studio.agent_theatre_3d import (
-    HIT_KIND_APPROVE,
-    HIT_KIND_CALLOUT_FOCUS,
-    HIT_KIND_PRESENCE,
-    HIT_KIND_REJECT,
     TheatrePillHit,
     emit_agent_viewport_3d_overlays,
-    emit_agent_viewport_hud_overlays_with_font,
     emit_coop_peer_3d_overlays,
 )
-from flint.devtools.job_runner import JOB_KIND_TASK, JOB_SUCCEEDED, JobRunner
+from flint.devtools.job_runner import JOB_KIND_TASK, JobRunner
 from flint.devtools.mcp_transport import pid_is_descendant_of
-from flint.anim.retarget import clip_to_animation
-from flint.anim.retarget_ik import retarget_mb_clip_ik
 from flint.ml.gpu import try_create_max_context
 from flint.ml.kimodo import KimodoConditioner
 from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.neural_motion_bridge import (
     KimodoWorker,
-    NEURAL_SAMPLE_RATE,
-    NeuralInbetweenComponent,
     NeuralMotionClip,
 )
-from flint.ml.siglip.model import SiglipModel
 from flint.ml.siglip.search import AssetIndex
-from flint.ml.vk_interop import SharedGpuBuffer
 from flint.render.flip import hdr_flip_error
 from flint.render.nbv_planner import certify_asset
-from flint.procedural.brush_level import BrushLevel, compile_brush_to_mesh, compile_level_meshes_by_material
+from flint.procedural.brush_level import BrushLevel, compile_level_meshes_by_material
 from flint.platform.vulkan import VulkanGpu
 from flint.studio.picking import ViewportPickResult
 from flint.platform.wayland import (
     CURSOR_SHAPE_CROSSHAIR,
-    CURSOR_SHAPE_DEFAULT,
     CURSOR_SHAPE_EW_RESIZE,
     CURSOR_SHAPE_GRABBING,
     CURSOR_SHAPE_MOVE,
     CURSOR_SHAPE_NS_RESIZE,
-    CURSOR_SHAPE_POINTER,
     CURSOR_SHAPE_TEXT,
 )
 from flint.platform.text_input_v3 import (
@@ -664,99 +555,35 @@ from flint.platform.text_input_v3 import (
     TI3_CONTENT_PURPOSE_NORMAL,
     TI3_CONTENT_PURPOSE_NUMBER,
 )
-from flint.devtools.problems import DIAG_ERROR as CODE_DIAG_ERROR
-from flint.devtools.problems import DIAG_SRC_BUILD as CODE_DIAG_SRC_BUILD
-from flint.devtools.problems import DIAG_WARNING as CODE_DIAG_WARNING
-from flint.devtools.problems import Diagnostic as CodeDiagnostic
 from flint.platform.os import get_time as code_build_now
 from flint.studio.code_drawer import (
     BUILD_STATUS_BUILDING,
     BUILD_STATUS_ERROR,
     BUILD_STATUS_OK,
-    CODE_ACT_ACCEPT_ALL_DIFF,
-    CODE_ACT_ACCEPT_HUNK,
-    CODE_ACT_ASK_AGENT_FIX,
-    CODE_ACT_BUILD_HOT_RELOAD,
-    CODE_ACT_CLOSE_TAB,
-    CODE_ACT_JUMP_DIAGNOSTIC,
-    CODE_ACT_OPEN_EXTERNAL_IDE,
-    CODE_ACT_REJECT_ALL_DIFF,
-    CODE_ACT_REJECT_HUNK,
-    CODE_ACT_RELOAD_FROM_DISK,
-    CODE_ACT_SAVE_TAB,
     CODE_MODE_DIFF_UNIFIED,
     CodeDrawer,
-    CodeDrawerAction,
 )
 from flint.studio.viewport_transform import (
     OffscreenViewportTarget,
-    QuadViewLayout,
-    VP_PANE_PIP,
-    ViewportPaneDesc,
     ViewportTransform,
 )
 from flint.studio.picking import (
     MarqueeSelectionRect,
     ViewportPickFeedback,
-    box_pick_ids,
 )
 from flint.studio.gizmo import (
     GIZMO_AXIS_NONE,
-    GIZMO_AXIS_VIEW,
-    GIZMO_AXIS_X,
-    GIZMO_AXIS_Y,
-    GIZMO_AXIS_Z,
     GIZMO_MODE_ROTATE,
     GIZMO_MODE_SCALE,
     GIZMO_MODE_SELECT,
     GIZMO_MODE_TRANSLATE,
-    GIZMO_PLANE_XY,
-    GIZMO_PLANE_XZ,
-    GIZMO_PLANE_YZ,
-    GIZMO_SCALE_UNIFORM,
-    GIZMO_TARGET_PX,
-    GIZMO_SPACE_LOCAL,
-    GIZMO_SPACE_WORLD,
     ViewportRay,
-    emit_gizmo_draw_list,
-    gizmo_rotation_delta_rad,
-    clamp_gizmo_param,
-    gizmo_drag_param_limit,
-    gizmo_scale_drag,
-    gizmo_uniform_scale_screen,
-    gizmo_world_scale,
-    gizmo_world_scale_ortho,
-    pick_gizmo_handle,
     project_world_to_viewport,
     project_world_to_viewport_ortho,
-    ray_axis_closest_param,
     ray_plane_hit,
-    snap_angle_deg,
-    snap_constrained_delta,
-    snap_scalar,
 )
-from flint.ml.gemx import load_frames, png_frame_paths
-from flint.ml.rgbmocap import (
-    MOCAP_BACKEND_RTMPOSE_MBERT,
-    MocapBBox,
-    MocapTake,
-    export_mocap_take_bvh,
-    export_mocap_take_glb,
-    find_gemx_model_dir,
-    find_rtmpose_mbert_model_dir,
-    mocap_take_to_mb_clip,
-    mocap_take_to_native_animation,
-    mocap_take_to_native_model,
-    run_gemx_image_sequence,
-    run_rtmpose_mbert_image_sequence,
-)
-from flint.studio.mocap_panel import (
-    MocapStudioState,
-    draw_mocap_panel,
-    emit_mocap_viewport_overlay,
-)
+from flint.studio.mocap_panel import MocapStudioState
 from flint.studio.notifications import (
-    JOB_KIND_ASSET_IMPORT,
     JobProgressTracker,
     TOAST_AGENT,
     TOAST_ERROR,
@@ -764,24 +591,16 @@ from flint.studio.notifications import (
     TOAST_SUCCESS,
     TOAST_WARN,
     ToastManager,
-    draw_job_progress_pills,
-    draw_toast_stack,
 )
 from flint.studio.interaction_export import export_plate_gate
 from flint.studio.palette import (
     KeyChordHud,
-    PALETTE_AGENTS,
     PALETTE_ALL,
-    PALETTE_ITEM_AGENT,
     PALETTE_ITEM_ASSET,
-    PALETTE_ITEM_COMMAND,
     PALETTE_ITEM_ENTITY,
-    PALETTE_ITEM_SPAWN,
     PALETTE_SPAWN,
     PaletteActionResult,
     StudioCommandPalette,
-    draw_command_palette,
-    draw_key_chord_hud,
 )
 from flint.studio.hero_library import (
     find_hero_asset,
@@ -892,7 +711,6 @@ from flint.studio.palette_registry import (
     populate_studio_palette,
 )
 from flint.studio.studio_panels import (
-    ASSET_FILTER_ALL,
     AssetBrowserPanelState,
     ENTITY_KIND_AUDIO,
     ENTITY_KIND_CAMERA,
@@ -905,14 +723,6 @@ from flint.studio.studio_panels import (
     ENTITY_KIND_PREFAB,
     InspectorPanelState,
     OutlinerPanelState,
-    OutlinerRowView,
-    asset_filter_accent,
-    classify_asset_filter,
-    draw_asset_empty_deck,
-    draw_inspector_identity,
-    draw_outliner_panel_v2,
-    draw_studio_stats_panel,
-    outliner_row_window,
     ascii_contains_ci,
 )
 from flint.studio.studio_workspace import (
@@ -926,76 +736,24 @@ from flint.studio.studio_workspace import (
     PANEL_MOCAP,
     PANEL_RIG,
     PANEL_PROFILER,
-    PANEL_SCENE_VIEWPORT,
     PANEL_TIMELINE,
     WorkspacePresetManager,
     build_workspace_dockspace,
     build_creative_dockspace,
 )
 from flint.studio.viewport_hud import (
-    HDR_ACT_AGENT_TOGGLE,
-    HDR_ACT_BUILD,
-    HDR_ACT_COMMAND_PALETTE,
-    HDR_ACT_MENU,
-    HDR_ACT_NONE,
-    HDR_ACT_SAVE,
-    HDR_ACT_THEME_CYCLE,
-    HDR_ACT_WIN_CLOSE,
-    HDR_ACT_WIN_DRAG_MOVE,
-    HDR_ACT_WIN_MAXIMIZE,
-    HDR_ACT_WIN_MINIMIZE,
-    HDR_ACT_WORKSPACE,
-    HDR_ACT_WORKSPACE_PICKER,
     STUDIO_HEADER_BAR_H,
     STUDIO_STATUS_BAR_H,
     StudioHeaderBar,
-    VHUD_ACT_CAM_MODE,
-    VHUD_ACT_NONE,
-    VHUD_ACT_PIE_EJECT,
-    VHUD_ACT_PIE_PAUSE,
-    VHUD_ACT_PIE_PLAY,
-    VHUD_ACT_PIE_STEP,
-    VHUD_ACT_PIE_STOP,
-    VHUD_ACT_PIE_TWEAKS,
-    VHUD_ACT_SNAP_VIEW,
-    VHUD_ACT_TOGGLE_COLLIDERS,
-    VHUD_ACT_TOGGLE_GRID,
-    VHUD_ACT_TOGGLE_NAVMESH,
-    VHUD_ACT_TOGGLE_ORTHO,
-    VHUD_ACT_TOGGLE_PERF,
-    VHUD_ACT_TOGGLE_SNAP,
-    VHUD_ACT_TOGGLE_SPACE,
-    VHUD_ACT_TOOL_MOVE,
-    VHUD_ACT_TOOL_ROTATE,
-    VHUD_ACT_TOOL_SCALE,
-    VHUD_ACT_TOOL_SELECT,
-    VHUD_PIE_PAUSED,
-    VHUD_PIE_PLAYING,
-    VHUD_PIE_STOPPED,
-    VHUD_TOOL_MOVE,
-    VHUD_TOOL_ROTATE,
-    VHUD_TOOL_SCALE,
-    VHUD_TOOL_SELECT,
     ViewportHud,
     WORKSPACE_AGENT_STUDIO,
     WORKSPACE_CODE_SCENE,
-    WORKSPACE_COUNT,
     WORKSPACE_EDIT,
     WORKSPACE_LOOKDEV,
     WORKSPACE_PLAY,
 )
-from flint.ui.animator import UI_ANIM_INSTANT, UI_ANIM_NORMAL, UI_ANIM_REDUCED
+from flint.ui.animator import UI_ANIM_INSTANT, UI_ANIM_NORMAL
 from flint.ui.context import (
-    BTN_DANGER,
-    BTN_GHOST,
-    BTN_PRIMARY,
-    BTN_SECONDARY,
-    UI_ALIGN_CENTER,
-    UI_ALIGN_LEFT,
-    UI_ALIGN_RIGHT,
-    UI_FONT_BOLD,
-    UI_FONT_MONO,
-    UI_FONT_REGULAR,
     utf8_drop_last_char,
     UI_KEY_BACKSPACE,
     UI_KEY_DOWN,
@@ -1005,49 +763,26 @@ from flint.ui.context import (
     UI_KEY_UP,
     UiContext,
     hash_ui_id,
-    pack_rgba8,
 )
-from flint.ui.draw_list import PRIM_GLYPH, UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
-from flint.ui.hud import game_hud
-from flint.ui.icons import draw_studio_chevron, draw_studio_icon
+from flint.ui.draw_list import UiDrawList
 from flint.ui.theme import (
-    ICON_AUDIO, ICON_CAMERA, ICON_CUBE, ICON_EMPTY, ICON_FOLDER, ICON_LIGHT_POINT,
-    ICON_LIGHT_SPOT, ICON_PLUS, ICON_REFRESH, ICON_SEARCH, icon_for_path,
-    AGENT_STATE_BUILDING,
     AGENT_STATE_EDITING_SCENE,
     AGENT_STATE_ERROR,
     AGENT_STATE_IDLE,
-    AGENT_STATE_PLANNING,
     AGENT_STATE_TESTING_PIE,
     AGENT_STATE_THINKING,
     AGENT_STATE_WAITING_APPROVAL,
     AGENT_STATE_WRITING_CODE,
-    ICON_COLLIDER,
-    ICON_FOCUS_CAM,
-    ICON_GRID,
-    ICON_MATERIAL,
-    ICON_MOVE,
-    ICON_REVERT,
-    ICON_SPARK,
-    RADIUS_MD,
-    RADIUS_SM,
-    RADIUS_XS,
     StudioTheme,
     THEME_FLINT_OBSIDIAN,
     THEME_MIDNIGHT_STUDIO,
     THEME_OKABE_ITO,
     THEME_PAPER_LIGHT,
-    rgba8_scale_alpha,
-    rgba8_with_alpha,
 )
 from flint.ui.flexbox_dock import (
-    DOCK_SPLIT_H,
-    DOCK_SPLIT_V,
     DOCK_TABS,
     DockSpace,
-    FlexStyle,
     RectF,
-    RectF as _RectF,
 )
 
 comptime PIVOT_BOUNDS_CENTER: Int = 0
@@ -1741,7 +1476,7 @@ struct FlintStudioState(Movable):
         self.input_rebind_active = False
         self.input_rebind_context = ""
         self.input_rebind_action = ""
-        self.hot_reload_host = HotReloadHost()
+        self.hot_reload_host = create_game_hot_reload_host(self.app)
         self._hot_reload_policy_root = String()
         self.gameplay_so_path = String()
         self._synced_pod_schema_epoch = UInt64(0)
@@ -5245,22 +4980,59 @@ struct FlintStudioState(Movable):
         return String(doc.text(doc.object_get(doc.root, "source"), "").strip()).lower()
 
     @staticmethod
+    def read_web_preview_meta_state_hash(meta_path: String) -> UInt64:
+        """Reads the provenance `state_hash` recorded in `.flint/web_preview.meta` (`#089`/`#090`)."""
+        if meta_path.byte_length() == 0 or file_size(meta_path) <= 0:
+            return UInt64(0)
+        var raw = read_bytes(meta_path)
+        if len(raw) == 0:
+            return UInt64(0)
+        var doc = parse_json(raw)
+        if not doc.valid or doc.root < 0:
+            return UInt64(0)
+        var sh_n = doc.object_get(doc.root, "state_hash")
+        if sh_n < 0:
+            return UInt64(0)
+        if doc.nodes[sh_n].kind == 3:
+            return Self._parse_u64_hash_str(doc.text(sh_n, "0"))
+        var iv = doc.integer(sh_n, 0)
+        return UInt64(iv) if iv > 0 else UInt64(0)
+
+    @staticmethod
+    def verify_webgpu_capture_meta(
+        meta_path: String, expected_state_hash: UInt64, hash_sidecar_path: String = ""
+    ) -> Bool:
+        """Fail-closed check: requires `source == "webgpu"` in `meta_path` AND matching `expected_state_hash` (`#089`/`#090`)."""
+        if Self.read_web_preview_source(meta_path) != "webgpu":
+            return False
+        if expected_state_hash == UInt64(0):
+            return True
+        var meta_h = Self.read_web_preview_meta_state_hash(meta_path)
+        var side_h = (
+            Self.read_web_preview_hash(hash_sidecar_path)
+            if hash_sidecar_path.byte_length() > 0
+            else UInt64(0)
+        )
+        if meta_h != UInt64(0) and meta_h != expected_state_hash:
+            return False
+        if side_h != UInt64(0) and side_h != expected_state_hash:
+            return False
+        return meta_h == expected_state_hash or side_h == expected_state_hash
+
+    @staticmethod
     def has_real_webgpu_preview(root: String, expected_state_hash: UInt64 = UInt64(0)) -> Bool:
         """Returns True ONLY when `.flint/web_preview.png` exists AND `.flint/web_preview.meta`
-        carries `source="webgpu"` (and matching state hash if `expected_state_hash != 0`, `#089`)."""
+        carries `source="webgpu"` AND matching state hash when `expected_state_hash != 0` (`#089`/`#090`)."""
         if root.byte_length() == 0:
             return False
         var png_path = root + "/.flint/web_preview.png"
-        var meta_path = root + "/.flint/web_preview.meta"
         if file_size(png_path) <= 0:
             return False
-        if Self.read_web_preview_source(meta_path) != "webgpu":
-            return False
-        if expected_state_hash != UInt64(0):
-            var hash_path = root + "/.flint/web_preview.hash"
-            if Self.read_web_preview_hash(hash_path) != expected_state_hash:
-                return False
-        return True
+        return Self.verify_webgpu_capture_meta(
+            root + "/.flint/web_preview.meta",
+            expected_state_hash,
+            root + "/.flint/web_preview.hash",
+        )
 
     def record_webgpu_preview_capture(
         mut self,
@@ -5332,9 +5104,10 @@ struct FlintStudioState(Movable):
         if png_path.byte_length() == 0 or file_size(png_path) <= 0:
             return False
         var src_tag = Self.read_web_preview_source(meta_sidecar_path) if meta_sidecar_path.byte_length() > 0 else String("")
-        if require_webgpu_tag and src_tag != "webgpu":
-            return False
-        if expected_state_hash != UInt64(0) and hash_sidecar_path.byte_length() > 0:
+        if require_webgpu_tag:
+            if not Self.verify_webgpu_capture_meta(meta_sidecar_path, expected_state_hash, hash_sidecar_path):
+                return False
+        elif expected_state_hash != UInt64(0) and hash_sidecar_path.byte_length() > 0:
             if Self.read_web_preview_hash(hash_sidecar_path) != expected_state_hash:
                 return False
         var raw = read_bytes(png_path)
@@ -13094,16 +12867,22 @@ struct FlintStudioState(Movable):
         require_signature: Bool = False,
         ed25519_public_key_hex: String = "",
     ):
-        """Installs a workspace-scoped fail-closed `HotReloadTrustPolicy` on `self.hot_reload_host` (`#025`).
+        """Installs a workspace-scoped fail-closed `HotReloadTrustPolicy` routed through
+        `resolve_effective_plugin_pubkey` and `create_game_hot_reload_host` (`#025`).
 
         Never adds bare `.` (arbitrary CWD) to `trusted_roots`: when `workspace_root` / `project_root`
         is empty or `.`, trusts only explicit workspace/plugin subdirectories (`build`, `plugins`).
         """
         var root = workspace_root if workspace_root.byte_length() > 0 else self.project_root
+        var toml_root = root if root.byte_length() > 0 else String(".")
+        var eff_pubkey = resolve_effective_plugin_pubkey(
+            ed25519_public_key_hex, toml_root, release_mode=False
+        )
+        var eff_req_sig = require_signature or eff_pubkey.byte_length() > 0
         var policy = HotReloadTrustPolicy(
             enabled=True,
-            require_signature=require_signature,
-            ed25519_public_key_hex=ed25519_public_key_hex,
+            require_signature=eff_req_sig,
+            ed25519_public_key_hex=eff_pubkey,
         )
         if root.byte_length() > 0 and root != ".":
             policy.add_trusted_root(root)
@@ -13116,7 +12895,13 @@ struct FlintStudioState(Movable):
             and self.project_root != root
         ):
             policy.add_trusted_root(self.project_root)
-        self.hot_reload_host.set_trust_policy(policy)
+        self.app.insert_resource[HotReloadTrustPolicyResource](
+            HotReloadTrustPolicyResource(policy, eff_req_sig)
+        )
+        if not self.hot_reload_host.is_loaded():
+            self.hot_reload_host = create_game_hot_reload_host(self.app)
+        else:
+            self.hot_reload_host.set_trust_policy(policy)
         self._hot_reload_policy_root = root
 
     def load_gameplay_plugin(mut self, so_path: String) -> Bool:
@@ -13564,6 +13349,7 @@ struct StudioCriticRunner:
         web_w_in: Int = 0,
         web_h_in: Int = 0,
         web_source_in: String = "",
+        web_meta_path: String = "",
         min_floating: Int = 0,
         min_penetration: Int = 0,
         min_playtest_violations: Int = 0,
@@ -13636,26 +13422,59 @@ struct StudioCriticRunner:
                             exp_hash = parsed_h
                             break
 
-        # 4. Strict WebGPU preview resolution (`source == "webgpu"` vs `"software_fallback"` vs `"missing"`)
+        # 4. Strict fail-closed WebGPU preview resolution (`source == "webgpu"` + matching state hash)
         var eff_web_px = List[UInt32]()
         var eff_web_w = 0
         var eff_web_h = 0
         var resolved_src = String(web_source_in.strip()).lower()
+        var expected_web_hash = studio.compute_web_preview_state_hash(
+            max(1, out.cap_w) if out.cap_w > 0 else default_w,
+            max(1, out.cap_h) if out.cap_h > 0 else default_h,
+        )
         if len(web_pixels_in) >= web_w_in * web_h_in and web_w_in > 0 and web_h_in > 0:
-            if resolved_src == "software_fallback":
-                studio.last_web_preview_is_webgpu = False
-                studio.last_web_preview_source = String("software_fallback")
-            else:
-                if resolved_src.byte_length() == 0:
-                    resolved_src = String("webgpu")
-                studio.set_web_preview_pixels(web_pixels_in, web_w_in, web_h_in, is_webgpu=(resolved_src == "webgpu"))
-                if resolved_src == "webgpu":
+            if resolved_src == "webgpu":
+                var disk_provenance_ok: Bool
+                if web_meta_path.byte_length() > 0:
+                    var whash_sidecar = (
+                        String(web_meta_path[byte=0 : web_meta_path.byte_length() - 5]) + ".hash"
+                        if web_meta_path.endswith(".meta")
+                        else String("")
+                    )
+                    disk_provenance_ok = FlintStudioState.verify_webgpu_capture_meta(
+                        web_meta_path, expected_web_hash, whash_sidecar
+                    )
+                elif eff_root.byte_length() > 0:
+                    disk_provenance_ok = FlintStudioState.has_real_webgpu_preview(
+                        eff_root, expected_state_hash=expected_web_hash
+                    )
+                else:
+                    disk_provenance_ok = (
+                        studio.last_web_preview_is_webgpu
+                        and studio.last_web_preview_state_hash == expected_web_hash
+                    )
+                if disk_provenance_ok:
+                    studio.set_web_preview_pixels(
+                        web_pixels_in, web_w_in, web_h_in, expected_web_hash, is_webgpu=True
+                    )
                     eff_web_px = web_pixels_in.copy()
                     eff_web_w = web_w_in
                     eff_web_h = web_h_in
-        elif resolved_src == "software_fallback":
+                else:
+                    studio.last_web_preview_is_webgpu = False
+                    studio.last_web_preview_source = String("unverified")
+                    resolved_src = String("unverified")
+            else:
+                if resolved_src.byte_length() == 0:
+                    resolved_src = String("unverified")
+                studio.last_web_preview_is_webgpu = False
+                studio.last_web_preview_source = resolved_src
+        elif (
+            resolved_src == "software_fallback"
+            or resolved_src == "stale_webgpu"
+            or resolved_src == "unverified"
+        ):
             studio.last_web_preview_is_webgpu = False
-            studio.last_web_preview_source = String("software_fallback")
+            studio.last_web_preview_source = resolved_src
         else:
             var prev_root = studio.project_root
             if prev_root.byte_length() == 0 and eff_root.byte_length() > 0:
@@ -13665,7 +13484,7 @@ struct StudioCriticRunner:
                 max(1, out.cap_h) if out.cap_h > 0 else default_h,
             )
             studio.project_root = prev_root
-            if has_wg and studio.last_web_preview_is_webgpu:
+            if has_wg and studio.last_web_preview_is_webgpu and studio.last_web_preview_state_hash == expected_web_hash:
                 resolved_src = String("webgpu")
                 eff_web_px = studio.last_web_preview_pixels.copy()
                 eff_web_w = studio.last_web_preview_w
@@ -13728,10 +13547,11 @@ struct StudioCriticRunner:
             )
             metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, prev_ht)
             if caller_has_web_parity:
-                metrics.has_web_parity = True
-                metrics.web_parity_flip = max(metrics.web_parity_flip, max(0.0, caller_web_parity_flip))
-                if resolved_src != "software_fallback":
-                    resolved_src = String("webgpu")
+                if metrics.has_web_parity and resolved_src == "webgpu":
+                    metrics.web_parity_flip = max(metrics.web_parity_flip, max(0.0, caller_web_parity_flip))
+                # Fail-closed (#089/#090): caller-supplied `web_parity_flip` can NEVER
+                # self-certify `metrics.has_web_parity` or promote `resolved_src` to `"webgpu"`
+                # without verified `.flint/web_preview.meta` (`source == "webgpu"`) + matching state hash.
 
         out.web_preview_source = resolved_src
         out.webgpu_preview_validated = (resolved_src == "webgpu" and metrics.has_web_parity)
@@ -13746,12 +13566,18 @@ struct StudioCriticRunner:
         metrics: CriticMetrics,
         web_preview_source: String,
     ):
-        """Enforces strict `source == "webgpu"` policy: `software_fallback` reports `GATE_STATUS_AMBER`
-        (distinct from missing `GATE_STATUS_UNRENDERED` and never promoted to `GATE_STATUS_GREEN`, `#089`)."""
-        if not metrics.has_web_parity and web_preview_source == "software_fallback":
+        """Enforces strict `source == "webgpu"` + state-hash provenance policy: `software_fallback`,
+        `stale_webgpu`, or `unverified` reports `GATE_STATUS_AMBER` (never `GATE_STATUS_GREEN`, `#089`/`#090`)."""
+        if not metrics.has_web_parity and (
+            web_preview_source == "software_fallback"
+            or web_preview_source == "stale_webgpu"
+            or web_preview_source == "unverified"
+        ):
             verdict.web_status = GATE_STATUS_AMBER
             verdict.remediation.append(
-                "Web parity: software_fallback preview is not a verified WebGPU capture (source=webgpu required)"
+                "Web parity: "
+                + web_preview_source
+                + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
             )
             critic.last_verdict = verdict.copy()
 
@@ -13769,6 +13595,7 @@ struct StudioCriticRunner:
         web_w_in: Int = 0,
         web_h_in: Int = 0,
         web_source_in: String = "",
+        web_meta_path: String = "",
         min_floating: Int = 0,
         min_penetration: Int = 0,
         min_playtest_violations: Int = 0,
@@ -13793,6 +13620,7 @@ struct StudioCriticRunner:
             web_w_in=web_w_in,
             web_h_in=web_h_in,
             web_source_in=web_source_in,
+            web_meta_path=web_meta_path,
             min_floating=min_floating,
             min_penetration=min_penetration,
             min_playtest_violations=min_playtest_violations,

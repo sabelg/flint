@@ -20,30 +20,13 @@ from std.math import (
     isfinite,
     max,
     min,
-    sin,
-)
-from flint.anim.mocap_types import (
-    MbQuat,
-    MbVec3,
-    MbXform,
-)
-from flint.anim.neural_motion import (
-    NEURAL_CONTEXT_FRAMES,
-    NEURAL_SAMPLE_RATE,
-    NeuralInbetweenComponent,
 )
 from flint.assets.geometry_kit import (
     KitOptions,
     process_model,
 )
-from flint.assets.glb_native import (
-    load_native_glb,
-    parse_native_glb,
-)
-from flint.assets.glb_writer import (
-    encode_native_glb,
-    write_native_glb,
-)
+from flint.assets.glb_native import load_native_glb
+from flint.assets.glb_writer import write_native_glb
 from flint.devtools.mcp_anim import (
     AnimToolState,
     dispatch_anim_tool,
@@ -59,7 +42,6 @@ from flint.ml.siglip.search import (
     AssetIndex,
     ASSET_GLB,
 )
-from flint.assets.image import decode_png
 from flint.studio.creative_jobs import (
     _receipt,
     _reserve,
@@ -80,15 +62,10 @@ from flint.assets.json_write import (
     json_quote,
     json_text,
 )
-from flint.assets.mesh_builder import MeshBuilder
-from flint.assets.model import NativeMesh
 from flint.assets.server import AssetServer
 from flint.core.build_info import build_stamp
 from flint.core.jobs import JobPool
-from flint.core.math import (
-    Quat,
-    Vec3,
-)
+from flint.core.math import Vec3
 from flint.devtools.job_runner import (
     JOB_SUCCEEDED,
     JobRunner,
@@ -142,7 +119,6 @@ from flint.devtools.mcp_transport import (
     _mcp_tool_result,
     _mcp_tool_result_with_images,
     _mcp_tools_list_json,
-    _parse_finite_f32_arg,
     _parse_strict_json_int,
     _parse_vec3_arg,
     _realpath_existing,
@@ -171,16 +147,6 @@ from flint.devtools.problems import (
     severity_label,
 )
 from flint.devtools.tweaks import TweakPanel
-from flint.ecs.world import Entity
-from flint.ml.diff_material import (
-    MaterialFitConfig,
-    fit_material_from_rgb,
-)
-from flint.ml.neural_motion_bridge import (
-    MotionBricksBridgeResource,
-    MotionBricksWorker,
-    make_default_soma_skeleton,
-)
 from flint.nav.plugin import NavPluginStateResource
 from flint.platform.os import (
     env_now,
@@ -188,7 +154,6 @@ from flint.platform.os import (
     file_size,
     get_time,
     is_directory,
-    is_symlink,
     last_errno,
     list_directory,
     make_dirs,
@@ -197,48 +162,13 @@ from flint.platform.os import (
     real_path,
     write_file_durable,
 )
-from flint.procedural.biome_scatter import (
-    BiomeExclusionZone,
-    BiomeLayerRule,
-    BiomeScatterGraph,
-)
 from flint.procedural.layout_solver import solve_layout
-from flint.procedural.model_assembly import (
-    ModelAssembly,
-    ModelPartCache,
-    evaluate_assembly_cached,
-    evaluate_model_source,
-    is_model_assembly,
-)
-from flint.procedural.model_edit import read_model_declaration
-from flint.procedural.model_recipe import parse_model_recipe
-from flint.studio.video_render import render_programmatic_video
-from flint.studio.render_reel import render_product_reel
-from flint.studio.model_source import StudioModelSource
-from flint.studio.revision_artifacts import (
-    publish_revision_artifact,
-    revision_digest,
-)
-from flint.render.model_review import (
-    render_model_contact_sheet,
-    render_model_material_preview,
-)
-from flint.procedural.sdf import (
-    SdfDcConfig,
-    SdfGraph,
-    contour_sdf,
-)
-from flint.procedural.weathering import (
-    WeatheringConfig,
-    bake_weathering_masks,
-)
+from flint.procedural.model_assembly import ModelPartCache
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
-from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     PointLightComponent,
     SpotLightComponent,
 )
-from flint.render.render_world import ScalableRenderer
 from flint.render.simd_canvas import pack_argb
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
@@ -271,10 +201,7 @@ from flint.studio.mcp_assets import (
     dispatch_mcp_assets_tool,
     mcp_package_result_json,
 )
-from flint.studio.mcp_ecs import (
-    _resolve_entity_ref,
-    dispatch_mcp_ecs_tool,
-)
+from flint.studio.mcp_ecs import dispatch_mcp_ecs_tool
 from flint.studio.mcp_runtime import (
     _append_tweaks_from_panel,
     dispatch_mcp_runtime_tool,
@@ -1818,24 +1745,6 @@ struct McpServerV2(Movable, McpTransportHandler):
         if art_r[0]:
             return art_r^
         if tool_name == "studio.publish_web":
-            var pub_target = String(doc.text(doc.object_get(args_node, "target") if args_node >= 0 else -1, "web").strip()).lower()
-            var pub_exec = doc.boolean(doc.object_get(args_node, "execute") if args_node >= 0 else -1, False)
-            var pub_req_wg = doc.boolean(
-                doc.object_get(args_node, "require_webgpu_preview") if args_node >= 0 else -1,
-                doc.boolean(doc.object_get(args_node, "validate_webgpu_preview") if args_node >= 0 else -1, False),
-            )
-            var wg_root = self.workspace_root if self.workspace_root.byte_length() > 0 else studio.project_root
-            var wg_meta_path = wg_root + "/.flint/web_preview.meta"
-            var wg_source = FlintStudioState.read_web_preview_source(wg_meta_path)
-            var wg_valid = FlintStudioState.has_real_webgpu_preview(wg_root)
-            if pub_target == "web" and (pub_exec or pub_req_wg) and not wg_valid:
-                return (
-                    True,
-                    True,
-                    '{"ok":false,"webgpu_preview_validated":false,"web_preview_source":'
-                    + json_quote(wg_source if wg_source.byte_length() > 0 else String("missing"))
-                    + ',"error":"WebGPU preview validation failed: real tagged .flint/web_preview.png with .flint/web_preview.meta (source=webgpu) is required before publishing web builds"}',
-                )
             var pr = mcp_tool_studio_publish_web(doc, args_node, self.workspace_root, self.build_jobs, studio)
             return (True, pr[0], pr[1])
         if tool_name == "procedural.eval_sdf":

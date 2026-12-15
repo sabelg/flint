@@ -21,6 +21,7 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
+from flint.studio.html_escape import html_escape, script_safe_json
 from flint.studio.mp4_muxer import (
     Jpeg420EncoderContext,
     Mp4StreamWriter,
@@ -566,6 +567,16 @@ def analyze_reel_frames(
     return sheet^
 
 
+def _f32_series_json(vals: List[Float32]) -> String:
+    var out = String("[")
+    for i in range(len(vals)):
+        if i > 0:
+            out += ","
+        out += String(Float64(vals[i]))
+    out += "]"
+    return out^
+
+
 def reel_beats_to_json(sheet: ReelBeatSheet) -> String:
     var cuts_s = String("[")
     for i in range(len(sheet.cut_frames)):
@@ -595,6 +606,9 @@ def reel_beats_to_json(sheet: ReelBeatSheet) -> String:
         + ',"frame_count":' + String(sheet.frame_count)
         + ',"duration_sec":' + String(Float64(sheet.duration_sec))
         + ',"cuts":' + cuts_s
+        + ',"motion_energy":' + _f32_series_json(sheet.motion_energy)
+        + ',"brightness":' + _f32_series_json(sheet.brightness)
+        + ',"colorfulness":' + _f32_series_json(sheet.colorfulness)
         + ',"shots":' + shots_s + "}"
     )
 
@@ -691,78 +705,163 @@ struct ReelRenderResult(Copyable, Movable):
         self.beats_json = "{}"
 
 
-def _html_escape(s: String) -> String:
-    """Escapes HTML special characters so untrusted reel names cannot inject markup or scripts (`#105`)."""
-    var b = s.as_bytes()
-    var out = List[UInt8](capacity=len(b) + 16)
-    for i in range(len(b)):
-        var c = b[i]
-        if c == UInt8(38):  # '&'
-            for ch in String("&amp;").as_bytes():
-                out.append(ch)
-        elif c == UInt8(60):  # '<'
-            for ch in String("&lt;").as_bytes():
-                out.append(ch)
-        elif c == UInt8(62):  # '>'
-            for ch in String("&gt;").as_bytes():
-                out.append(ch)
-        elif c == UInt8(34):  # '"'
-            for ch in String("&quot;").as_bytes():
-                out.append(ch)
-        elif c == UInt8(39):  # '\''
-            for ch in String("&#39;").as_bytes():
-                out.append(ch)
-        else:
-            out.append(c)
-    return String(unsafe_from_utf8=out)
+def _relative_media_href(html_path: String, media_path: String) -> String:
+    """Computes a clean relative href from `html_path`'s parent directory to `media_path`."""
+    if media_path.byte_length() == 0:
+        return String("")
+    var hdir = parent_directory(html_path)
+    if hdir.byte_length() > 0 and hdir != ".":
+        var pref = hdir if hdir.endswith("/") else (hdir + "/")
+        if media_path.startswith(pref):
+            return String(media_path[byte=pref.byte_length():media_path.byte_length()])
+    return media_path
 
 
-def _script_safe_json(s: String) -> String:
-    """Makes embedded JSON safe inside an inline `<script>` tag (`</script>`, `<!--`, U+2028/U+2029, `#105`)."""
-    var b = s.as_bytes()
-    var n = len(b)
-    var out = List[UInt8](capacity=n + 16)
-    var i = 0
-    while i < n:
-        var c = b[i]
-        if c == UInt8(60):  # '<' -> \u003c
-            for ch in String("\\u003c").as_bytes():
-                out.append(ch)
-            i += 1
-        elif c == UInt8(62):  # '>' -> \u003e
-            for ch in String("\\u003e").as_bytes():
-                out.append(ch)
-            i += 1
-        elif c == UInt8(38):  # '&' -> \u0026
-            for ch in String("\\u0026").as_bytes():
-                out.append(ch)
-            i += 1
-        elif c == UInt8(0xE2) and i + 2 < n and b[i + 1] == UInt8(0x80) and (b[i + 2] == UInt8(0xA8) or b[i + 2] == UInt8(0xA9)):
-            var rep = String("\\u2028") if b[i + 2] == UInt8(0xA8) else String("\\u2029")
-            for ch in rep.as_bytes():
-                out.append(ch)
-            i += 3
-        else:
-            out.append(c)
-            i += 1
-    return String(unsafe_from_utf8=out)
+def export_reel_preview_html(
+    name: String,
+    beats_json: String,
+    mp4_path: String = "",
+    gif_path: String = "",
+    timeline_png_path: String = "",
+) -> String:
+    """Emits a standalone offline HTML5 3D render-reel preview with an interactive Canvas2D
+    beat/cut/luma/motion waveform scrubber synced to shot markers and an embedded `<video>`/`<img>` player (`#105`)."""
+    var safe_name = html_escape(name)
+    var safe_beats = script_safe_json(beats_json)
+    var safe_mp4 = html_escape(mp4_path)
+    var safe_gif = html_escape(gif_path)
+    var safe_tl = html_escape(timeline_png_path)
 
+    var media_html = String("")
+    if mp4_path.byte_length() > 0 or gif_path.byte_length() > 0 or timeline_png_path.byte_length() > 0:
+        media_html += "<div class='stage-grid'>"
+        if mp4_path.byte_length() > 0:
+            media_html += (
+                "<div class='media-card'><div class='card-hdr'><span>MP4 Preview</span><span class='mono muted'>"
+                + safe_mp4 + "</span></div>"
+                + "<video id='reel-video' controls loop muted playsinline preload='metadata' src='"
+                + safe_mp4 + "'></video></div>"
+            )
+        if gif_path.byte_length() > 0:
+            media_html += (
+                "<div class='media-card'><div class='card-hdr'><span>Animated GIF</span><span class='mono muted'>"
+                + safe_gif + "</span></div>"
+                + "<img id='reel-gif' src='" + safe_gif + "' alt='Animated reel preview for " + safe_name + "'/></div>"
+            )
+        if timeline_png_path.byte_length() > 0:
+            media_html += (
+                "<div class='media-card'><div class='card-hdr'><span>Rendered Timeline PNG</span><span class='mono muted'>"
+                + safe_tl + "</span></div>"
+                + "<img id='reel-timeline-img' src='" + safe_tl + "' alt='Beat timeline chart for " + safe_name + "'/></div>"
+            )
+        media_html += "</div>"
 
-def export_reel_preview_html(name: String, beats_json: String) -> String:
-    var safe_name = _html_escape(name)
-    var safe_beats = _script_safe_json(beats_json)
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
+        + "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
         + "<title>Flint 3D Render Reel — " + safe_name + "</title>"
-        + "<style>body{margin:0;background:#121318;color:#eef1f6;font-family:system-ui,sans-serif;padding:24px}"
-        + ".bar{display:flex;gap:10px;margin:14px 0}.pill{padding:6px 12px;border-radius:999px;background:#232632;border:1px solid #353a4d;font-size:13px}"
-        + "pre{background:#181a22;padding:14px;border-radius:10px;overflow:auto;font-size:12px}</style></head><body>"
+        + "<style>"
+        + "*{box-sizing:border-box}"
+        + "body{margin:0;background:#101218;color:#eef1f6;font-family:system-ui,-apple-system,sans-serif;padding:24px;max-width:1120px}"
+        + ".mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}"
+        + ".muted{color:#8c95a8;font-size:12px}"
+        + ".bar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 18px}"
+        + ".pill{padding:6px 12px;border-radius:999px;background:#1e2230;border:1px solid #32384c;font-size:12px;color:#e4e8f2}"
+        + ".stage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin-bottom:18px}"
+        + ".media-card,.scrubber-card{background:#161922;border:1px solid #2b3042;border-radius:12px;padding:14px;margin-bottom:16px}"
+        + ".card-hdr{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;font-size:13px;font-weight:600}"
+        + "video,img{width:100%;max-height:360px;object-fit:contain;border-radius:8px;background:#0b0d12;display:block}"
+        + "#scrubber{width:100%;height:200px;display:block;border-radius:8px;background:#0d0f15;cursor:ew-resize;touch-action:none}"
+        + ".ctl-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}"
+        + "button{background:#232838;color:#eef1f6;border:1px solid #394058;border-radius:7px;padding:6px 11px;font-size:12px;cursor:pointer}"
+        + "button:hover,button.active{border-color:#f27629;color:#ff9e5e}"
+        + ".legend{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:#aeb6c8;margin-left:auto}"
+        + ".sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:middle}"
+        + "#shot-markers{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}"
+        + ".readout{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;background:#11131b;border:1px solid #252a3a;border-radius:8px;padding:8px 12px;margin-top:8px}"
+        + "pre{background:#161922;border:1px solid #2b3042;padding:14px;border-radius:10px;overflow:auto;font-size:12px;max-height:300px}"
+        + "</style></head><body>"
         + "<h2>Flint 3D Render Reel: " + safe_name + "</h2>"
         + "<div class='bar'><span class='pill'>Pass 0: Coral Light-Box</span><span class='pill'>Pass 1: Mono Mirror</span>"
         + "<span class='pill'>Pass 2: Scan-Line Finish Swap</span><span class='pill'>Pass 3: Wireframe -&gt; Dust -&gt; Solid</span></div>"
+        + media_html
+        + "<section class='scrubber-card'>"
+        + "<div class='card-hdr'><span>Interactive Beat / Cut / Luma / Motion Scrubber</span>"
+        + "<span id='scrubber-meta' class='mono muted'></span></div>"
+        + "<canvas id='scrubber' width='960' height='200'></canvas>"
+        + "<div class='ctl-row'>"
+        + "<button id='btn-play' type='button'>Play</button>"
+        + "<button id='btn-prev-cut' type='button'>Prev Cut</button>"
+        + "<button id='btn-next-cut' type='button'>Next Cut</button>"
+        + "<div class='legend'>"
+        + "<span><i class='sw' style='background:#f4f7ff'></i>Motion</span>"
+        + "<span><i class='sw' style='background:#f2ce48'></i>Luma</span>"
+        + "<span><i class='sw' style='background:#f0724c'></i>Color</span>"
+        + "<span><i class='sw' style='background:#e83a3e'></i>Cut</span>"
+        + "</div></div>"
+        + "<div id='shot-markers'></div>"
+        + "<div id='scrubber-readout' class='readout mono'></div>"
+        + "</section>"
         + "<h3>Beat-Sheet Telemetry</h3><pre id='beats'></pre>"
-        + "<script>const B=" + safe_beats + ";document.getElementById('beats').textContent=JSON.stringify(B,null,2);</script>"
-        + "</body></html>"
+        + "<script>"
+        + "const B=" + safe_beats + ";"
+        + "document.getElementById('beats').textContent=JSON.stringify(B,null,2);"
+        + "(function(){"
+        + "const cv=document.getElementById('scrubber');if(!cv)return;const ctx=cv.getContext('2d');"
+        + "const vid=document.getElementById('reel-video');"
+        + "const btnPlay=document.getElementById('btn-play'),btnPrev=document.getElementById('btn-prev-cut'),btnNext=document.getElementById('btn-next-cut');"
+        + "const shotBox=document.getElementById('shot-markers'),readout=document.getElementById('scrubber-readout'),metaEl=document.getElementById('scrubber-meta');"
+        + "const fps=Math.max(1,Number(B.fps)||24);"
+        + "const mot=Array.isArray(B.motion_energy)?B.motion_energy:[];"
+        + "const lum=Array.isArray(B.brightness)?B.brightness:[];"
+        + "const col=Array.isArray(B.colorfulness)?B.colorfulness:[];"
+        + "const cuts=Array.isArray(B.cuts)?B.cuts:[];"
+        + "const shots=Array.isArray(B.shots)?B.shots:[];"
+        + "const nf=Math.max(1,Number(B.frame_count)||mot.length||lum.length||1);"
+        + "if(metaEl){metaEl.textContent=nf+' frames @ '+fps+' fps ('+(nf/fps).toFixed(2)+'s) | '+cuts.length+' cuts | '+shots.length+' shots';}"
+        + "let curFrame=0,dragging=false,playing=false,lastTs=0;"
+        + "function clampF(f){return Math.max(0,Math.min(nf-1,Math.round(f)));}"
+        + "function findShot(f){for(let i=0;i<shots.length;i++){const s=shots[i];if(f>=s.start_frame&&f<s.end_frame)return s;}return shots[shots.length-1]||null;}"
+        + "function syncVideoToFrame(f){if(vid&&isFinite(vid.duration)&&vid.duration>0){const t=Math.min(vid.duration,f/fps);if(Math.abs(vid.currentTime-t)>0.015)vid.currentTime=t;}}"
+        + "function setFrame(f,pushVid){curFrame=clampF(f);if(pushVid)syncVideoToFrame(curFrame);render();}"
+        + "function buildShotPills(){if(!shotBox)return;shotBox.innerHTML='';shots.forEach((s,idx)=>{"
+        + "const b=document.createElement('button');b.type='button';b.dataset.shotIdx=String(idx);"
+        + "b.textContent='Shot '+s.index+' ['+s.start_frame+'-'+Math.max(s.start_frame,s.end_frame-1)+'] '+s.pacing;"
+        + "b.onclick=()=>setFrame(s.start_frame,true);shotBox.appendChild(b);});}"
+        + "function drawCurve(arr,scale,color,w,h,padX,padY){if(!arr.length)return;ctx.strokeStyle=color;ctx.lineWidth=1.8;ctx.beginPath();"
+        + "const pw=w-padX*2,ph=h-padY*2,denom=Math.max(1,nf-1);"
+        + "for(let i=0;i<arr.length;i++){const x=padX+(i/denom)*pw;const v=Math.max(0,Math.min(1,(Number(arr[i])||0)*scale));const y=h-padY-v*ph;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}ctx.stroke();}"
+        + "function render(){const dpr=window.devicePixelRatio||1;const cw=Math.max(240,cv.clientWidth||960),ch=Math.max(120,cv.clientHeight||200);"
+        + "const tw=Math.round(cw*dpr),th=Math.round(ch*dpr);if(cv.width!==tw||cv.height!==th){cv.width=tw;cv.height=th;}"
+        + "ctx.setTransform(dpr,0,0,dpr,0,0);const padX=14,padY=18,pw=cw-padX*2,ph=ch-padY*2,denom=Math.max(1,nf-1);"
+        + "ctx.fillStyle='#0d0f15';ctx.fillRect(0,0,cw,ch);"
+        + "shots.forEach((s,idx)=>{const x0=padX+(s.start_frame/denom)*pw,x1=padX+(Math.min(nf-1,s.end_frame)/denom)*pw;"
+        + "ctx.fillStyle=idx%2===0?'rgba(56,66,96,0.16)':'rgba(242,118,41,0.09)';ctx.fillRect(x0,padY,Math.max(2,x1-x0),ph);"
+        + "ctx.fillStyle='#7f8aa3';ctx.font='10px ui-monospace,monospace';ctx.fillText('S'+s.index,x0+4,padY+11);});"
+        + "ctx.strokeStyle='rgba(255,255,255,0.08)';ctx.lineWidth=1;for(let g=0;g<=4;g++){const gy=padY+(g/4)*ph;ctx.beginPath();ctx.moveTo(padX,gy);ctx.lineTo(cw-padX,gy);ctx.stroke();}"
+        + "cuts.forEach(cf=>{const cx=padX+(cf/denom)*pw;ctx.strokeStyle='rgba(232,58,62,0.9)';ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(cx,padY);ctx.lineTo(cx,ch-padY);ctx.stroke();});"
+        + "drawCurve(col,2.0,'#f0724c',cw,ch,padX,padY);drawCurve(lum,1.0,'#f2ce48',cw,ch,padX,padY);drawCurve(mot,2.5,'#f4f7ff',cw,ch,padX,padY);"
+        + "const px=padX+(curFrame/denom)*pw;ctx.strokeStyle='#4cc9f0';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(px,6);ctx.lineTo(px,ch-6);ctx.stroke();"
+        + "ctx.fillStyle='#4cc9f0';ctx.beginPath();ctx.arc(px,10,4,0,Math.PI*2);ctx.fill();"
+        + "const sh=findShot(curFrame);if(shotBox){const btns=shotBox.querySelectorAll('button');btns.forEach((b,bi)=>b.classList.toggle('active',!!sh&&bi===sh.index));}"
+        + "if(readout){const mv=(curFrame<mot.length?Number(mot[curFrame]):0).toFixed(3),lv=(curFrame<lum.length?Number(lum[curFrame]):0).toFixed(3),cvv=(curFrame<col.length?Number(col[curFrame]):0).toFixed(3);"
+        + "readout.textContent='Frame '+curFrame+'/'+(nf-1)+' | '+(curFrame/fps).toFixed(2)+'s | Shot '+(sh?(sh.index+' ('+sh.pacing+')'):'-')+' | motion='+mv+' luma='+lv+' color='+cvv;}}"
+        + "function frameFromEvent(e){const r=cv.getBoundingClientRect();const padX=14,pw=Math.max(1,r.width-padX*2);const u=Math.max(0,Math.min(1,(e.clientX-r.left-padX)/pw));return clampF(u*(nf-1));}"
+        + "cv.addEventListener('pointerdown',e=>{dragging=true;cv.setPointerCapture(e.pointerId);setFrame(frameFromEvent(e),true);});"
+        + "cv.addEventListener('pointermove',e=>{if(!dragging)return;setFrame(frameFromEvent(e),true);});"
+        + "cv.addEventListener('pointerup',()=>{dragging=false;});"
+        + "if(vid){vid.addEventListener('timeupdate',()=>{if(!dragging)setFrame(Math.round(vid.currentTime*fps),false);});"
+        + "vid.addEventListener('play',()=>{playing=true;if(btnPlay)btnPlay.textContent='Pause';});"
+        + "vid.addEventListener('pause',()=>{playing=false;if(btnPlay)btnPlay.textContent='Play';});}"
+        + "function tick(ts){if(playing&&!vid){if(!lastTs)lastTs=ts;if(ts-lastTs>=1000/fps){lastTs=ts;setFrame((curFrame+1)%nf,false);}requestAnimationFrame(tick);}}"
+        + "if(btnPlay){btnPlay.onclick=()=>{if(vid){if(vid.paused)vid.play();else vid.pause();}else{playing=!playing;btnPlay.textContent=playing?'Pause':'Play';lastTs=0;if(playing)requestAnimationFrame(tick);}};}"
+        + "if(btnPrev){btnPrev.onclick=()=>{const prev=cuts.filter(c=>c<curFrame);setFrame(prev.length?prev[prev.length-1]:0,true);};}"
+        + "if(btnNext){btnNext.onclick=()=>{const nxt=cuts.find(c=>c>curFrame);setFrame(nxt!==undefined?nxt:nf-1,true);};}"
+        + "window.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')setFrame(curFrame-1,true);else if(e.key==='ArrowRight')setFrame(curFrame+1,true);else if(e.key===' '&&btnPlay){e.preventDefault();btnPlay.click();}});"
+        + "window.addEventListener('resize',render);buildShotPills();render();"
+        + "window.__reelScrubber={getFrame:()=>curFrame,setFrame:(f)=>setFrame(f,true),frameCount:nf,cuts,shots};"
+        + "})();"
+        + "</script></body></html>"
     )
 
 
@@ -986,8 +1085,6 @@ def render_product_reel(
         else:
             res.wrote_mp4 = False
             res.mp4_bytes = 0
-    if html_out.byte_length() > 0:
-        res.wrote_html = _write_str_file(html_out, export_reel_preview_html(cfg.name, res.beats_json))
     if beats_out.byte_length() > 0:
         res.wrote_beats = _write_str_file(beats_out, res.beats_json)
     if timeline_png_out.byte_length() > 0:
@@ -996,6 +1093,20 @@ def render_product_reel(
             _ = make_dirs(pdir)
         var png = render_reel_timeline_png(sheet)
         res.wrote_timeline_png = write_file_durable(timeline_png_out, png)
+    if html_out.byte_length() > 0:
+        var rel_mp4 = _relative_media_href(html_out, effective_mp4_out) if res.wrote_mp4 else String("")
+        var rel_gif = _relative_media_href(html_out, gif_out) if res.wrote_gif else String("")
+        var rel_tl = _relative_media_href(html_out, timeline_png_out) if res.wrote_timeline_png else String("")
+        res.wrote_html = _write_str_file(
+            html_out,
+            export_reel_preview_html(
+                cfg.name,
+                res.beats_json,
+                mp4_path=rel_mp4,
+                gif_path=rel_gif,
+                timeline_png_path=rel_tl,
+            ),
+        )
 
     res.ok = res.frames_rendered > 0
     return res^
