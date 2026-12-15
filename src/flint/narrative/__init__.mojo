@@ -3,8 +3,6 @@ from flint.narrative.kit import (
     DialogueChoice,
     DialogueGraph,
     DialogueNode,
-    Inventory,
-    InventorySlot,
     ItemDatabase,
     ItemDef,
     NarrativePlugin,

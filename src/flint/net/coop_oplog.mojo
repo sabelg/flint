@@ -38,6 +38,7 @@ comptime OP_CAP_ENV_TWEAK: UInt32 = 1 << 6
 comptime OP_CAP_ADMIN_ANY_ENTITY: UInt32 = 1 << 7
 comptime OP_CAP_COMPONENT: UInt32 = 1 << 8
 comptime OP_CAP_ALL: UInt32 = 0x1FF
+comptime OP_CAP_NON_ADMIN: UInt32 = OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY
 
 comptime EDLT_OP_SPAWN: UInt8 = 1
 comptime EDLT_OP_DESPAWN: UInt8 = 2
@@ -589,7 +590,7 @@ struct CoopOpLog(Movable):
         self.peer_capabilities[Int(peer_id)] = UInt32(0)
 
     def bind_peer_client_id(
-        mut self, peer_id: UInt16, authenticated_client_id: UInt64, caps: UInt32 = OP_CAP_ALL
+        mut self, peer_id: UInt16, authenticated_client_id: UInt64, caps: UInt32 = OP_CAP_NON_ADMIN
     ):
         """Binds a CoopOpLog `peer_id` to a `NetHub.peer_client_id(cid)` identity to block spoofing."""
         self.peer_client_bindings[Int(peer_id)] = authenticated_client_id

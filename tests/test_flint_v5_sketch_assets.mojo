@@ -3,7 +3,13 @@ from std.ffi import external_call
 from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Mat4, Vec3
-from flint.assets.draco import decode_draco_mesh, encode_draco_mesh
+from flint.assets.cooker_v2 import AssetDepGraph
+from flint.assets.draco import (
+    DRACO_MESH_EDGEBREAKER,
+    decode_draco_mesh,
+    decode_draco_raw,
+    encode_draco_mesh,
+)
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb, encode_native_glb_draco
 from flint.assets.image import decode_png
@@ -727,6 +733,135 @@ def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
     _ = remove_file(prop_path + ".flmeta")
 
 
+def test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases() raises:
+    # 1. #065 Edgebreaker connectivity + JOINTS_0/WEIGHTS_0 skinning + morph target Draco round-trip
+    # Build a clean closed manifold tetrahedron + multi-component box with skinning & morph targets
+    var tet = NativeMesh()
+    tet.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    tet.normals = [
+        Float32(-0.577), Float32(-0.577), Float32(-0.577),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    tet.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0),
+        Float32(1.0), Float32(1.0),
+    ]
+    tet.indices = [
+        0, 2, 1,
+        0, 1, 3,
+        1, 2, 3,
+        2, 0, 3,
+    ]
+    tet.joints = [
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(1), UInt16(2), UInt16(0), UInt16(0),
+        UInt16(2), UInt16(3), UInt16(0), UInt16(0),
+        UInt16(3), UInt16(0), UInt16(0), UInt16(0),
+    ]
+    tet.weights = [
+        Float32(0.75), Float32(0.25), Float32(0.0), Float32(0.0),
+        Float32(0.60), Float32(0.40), Float32(0.0), Float32(0.0),
+        Float32(0.80), Float32(0.20), Float32(0.0), Float32(0.0),
+        Float32(0.50), Float32(0.50), Float32(0.0), Float32(0.0),
+    ]
+    tet.morph_count = 1
+    tet.morph_positions = [
+        Float32(0.0), Float32(0.1), Float32(0.0),
+        Float32(0.2), Float32(0.0), Float32(-0.1),
+        Float32(-0.1), Float32(0.3), Float32(0.0),
+        Float32(0.0), Float32(-0.2), Float32(0.25),
+    ]
+    tet.morph_normals = [
+        Float32(0.0), Float32(0.05), Float32(0.0),
+        Float32(0.05), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.05), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.05),
+    ]
+
+    var eb_bytes = encode_draco_mesh(tet, pos_bits=14, norm_bits=10, uv_bits=12, use_edgebreaker=True)
+    assert_true(len(eb_bytes) > 20)
+    var eb_raw = decode_draco_raw(eb_bytes)
+    assert_true(eb_raw[0], "Edgebreaker Draco bitstream must decode cleanly")
+    assert_equal(eb_raw[1].encoder_method, DRACO_MESH_EDGEBREAKER, "must encode with DRACO_MESH_EDGEBREAKER")
+    var eb_dec = decode_draco_mesh(eb_bytes)
+    assert_true(eb_dec[0], "decode_draco_mesh must decode Edgebreaker skinned+morph mesh")
+    ref dm = eb_dec[1]
+    assert_equal(dm.vertex_count(), 4)
+    assert_equal(len(dm.indices), 12)
+    assert_equal(len(dm.joints), 16)
+    assert_equal(len(dm.weights), 16)
+    assert_equal(dm.morph_count, 1)
+    assert_equal(len(dm.morph_positions), 12)
+    assert_equal(len(dm.morph_normals), 12)
+    # Match each decoded vertex back to original vertex by position and verify exact joints/weights/morphs!
+    for dv in range(4):
+        var dp = Vec3(dm.positions[dv * 3], dm.positions[dv * 3 + 1], dm.positions[dv * 3 + 2])
+        var matched = -1
+        for ov in range(4):
+            var op = Vec3(tet.positions[ov * 3], tet.positions[ov * 3 + 1], tet.positions[ov * 3 + 2])
+            if (dp - op).length() < Float32(0.002):
+                matched = ov
+                break
+        assert_true(matched >= 0, "every Edgebreaker vertex must match an original position")
+        for c4 in range(4):
+            assert_equal(dm.joints[dv * 4 + c4], tet.joints[matched * 4 + c4])
+            assert_true(abs(dm.weights[dv * 4 + c4] - tet.weights[matched * 4 + c4]) < Float32(0.002))
+        for c3 in range(3):
+            assert_true(abs(dm.morph_positions[dv * 3 + c3] - tet.morph_positions[matched * 3 + c3]) < Float32(0.002))
+            assert_true(abs(dm.morph_normals[dv * 3 + c3] - tet.morph_normals[matched * 3 + c3]) < Float32(0.002))
+
+    # Multi-component manifold box with Edgebreaker + GLB skinned Draco round-trip
+    var b = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var bvc = b.vertex_count()
+    b.joints = List[UInt16](capacity=bvc * 4)
+    b.weights = List[Float32](capacity=bvc * 4)
+    for vi in range(bvc):
+        b.joints.append(UInt16(vi & 3)); b.joints.append(UInt16(0)); b.joints.append(UInt16(0)); b.joints.append(UInt16(0))
+        b.weights.append(Float32(1.0)); b.weights.append(Float32(0.0)); b.weights.append(Float32(0.0)); b.weights.append(Float32(0.0))
+    var box_eb = encode_draco_mesh(b, use_edgebreaker=True)
+    var box_raw = decode_draco_raw(box_eb)
+    assert_true(box_raw[0] and box_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+    var skin_mdl = NativeModel()
+    skin_mdl.meshes.append(b.copy())
+    var skin_glb = encode_native_glb_draco(skin_mdl, edgebreaker=True)
+    assert_true(len(skin_glb) > 64)
+    var rt_skin = parse_native_glb(skin_glb)
+    assert_equal(len(rt_skin.meshes), 1)
+    assert_equal(rt_skin.meshes[0].vertex_count(), bvc)
+    assert_equal(len(rt_skin.meshes[0].joints), bvc * 4)
+    assert_equal(len(rt_skin.meshes[0].weights), bvc * 4)
+
+    # 2. #068 AssetDepGraph internal `assets/` prefix alias normalization across multi-hop transitive chains
+    var dg = AssetDepGraph()
+    # Mix `assets/` and bare paths across a 3-hop chain: tex.png <- assets/mat.flmat <- prefab.flprefab <- assets/scene.flscn
+    dg.add_edge("assets/materials/hero.flmat", "textures/albedo.png")
+    dg.add_edge("prefabs/hero.flprefab", "materials/hero.flmat")
+    dg.add_edge("assets/scenes/level1.flscn", "assets/prefabs/hero.flprefab")
+
+    var deps_pref = dg.dependencies_of("materials/hero.flmat")
+    var deps_with = dg.dependencies_of("assets/materials/hero.flmat")
+    assert_equal(len(deps_pref), 1)
+    assert_equal(len(deps_with), 1)
+    assert_equal(deps_pref[0], "textures/albedo.png")
+    assert_equal(deps_with[0], "textures/albedo.png")
+
+    var rev_bare = dg.dependents_of("textures/albedo.png")
+    var rev_pref = dg.dependents_of("assets/textures/albedo.png")
+    assert_equal(len(rev_bare), 3, "multi-hop transitive dependents must bridge mixed assets/ prefixes")
+    assert_equal(len(rev_pref), 3, "dependents_of with assets/ prefix must match bare query identically")
+    dg.clear_asset("materials/hero.flmat")
+    assert_equal(len(dg.dependents_of("assets/textures/albedo.png")), 0, "clear_asset must normalize assets/ prefix")
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -760,4 +895,5 @@ def main() raises:
     test_v13f_tearable_cloth_rope_cutover_and_trust_policy()
     test_v15f_assets_retopo_uv_glb_server_pbr()
     test_v16f_draco_encode_glb_extras_and_watcher_poll()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll & shared material edits")
+    test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph Draco, AssetDepGraph aliases & shared material edits")

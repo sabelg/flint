@@ -188,6 +188,16 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var noise_require_client_ed: Bool
     var noise_expected_client_ed_pub: List[UInt8]
     var noise_client_hs: List[NoiseHandshakeState]
+    var noise_client_hs_eps: List[NetEndpoint]
+    var noise_client_ids: List[UInt64]
+    var noise_client_m1s: List[List[UInt8]]
+    var noise_client_framed_m1s: List[List[UInt8]]
+    var noise_client_tokens: List[List[UInt8]]
+    var noise_client_hs_ts: List[Float64]
+    var noise_client_last_tx_ts: List[Float64]
+    var noise_client_retries: List[Int]
+    var noise_client_retransmit_ms: Float64
+    var noise_client_retransmits: Int
     var noise_client_dst: NetEndpoint
     var noise_client_id: UInt64
     var noise_client_m1: List[UInt8]
@@ -263,6 +273,16 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.noise_require_client_ed = False
         self.noise_expected_client_ed_pub = List[UInt8]()
         self.noise_client_hs = List[NoiseHandshakeState]()
+        self.noise_client_hs_eps = List[NetEndpoint]()
+        self.noise_client_ids = List[UInt64]()
+        self.noise_client_m1s = List[List[UInt8]]()
+        self.noise_client_framed_m1s = List[List[UInt8]]()
+        self.noise_client_tokens = List[List[UInt8]]()
+        self.noise_client_hs_ts = List[Float64]()
+        self.noise_client_last_tx_ts = List[Float64]()
+        self.noise_client_retries = List[Int]()
+        self.noise_client_retransmit_ms = 250.0
+        self.noise_client_retransmits = 0
         self.noise_client_dst = NetEndpoint()
         self.noise_client_id = 0
         self.noise_client_m1 = List[UInt8]()
@@ -286,6 +306,22 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         for i in range(len(self.noise_client_hs)):
             self.noise_client_hs[i].zeroize_secrets()
         self.noise_client_hs.clear()
+        for i in range(len(self.noise_client_m1s)):
+            zeroize_bytes(self.noise_client_m1s[i])
+        self.noise_client_m1s.clear()
+        for i in range(len(self.noise_client_framed_m1s)):
+            zeroize_bytes(self.noise_client_framed_m1s[i])
+        self.noise_client_framed_m1s.clear()
+        for i in range(len(self.noise_client_tokens)):
+            zeroize_bytes(self.noise_client_tokens[i])
+        self.noise_client_tokens.clear()
+        self.noise_client_hs_eps.clear()
+        self.noise_client_ids.clear()
+        self.noise_client_hs_ts.clear()
+        self.noise_client_last_tx_ts.clear()
+        self.noise_client_retries.clear()
+        self.noise_client_dst = NetEndpoint()
+        self.noise_client_id = 0
         for i in range(len(self.noise_server_hs)):
             self.noise_server_hs[i].zeroize_secrets()
         self.noise_server_hs.clear()
@@ -303,6 +339,12 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             self.chans[i].zeroize_secrets()
         for i in range(len(self.noise_client_hs)):
             self.noise_client_hs[i].zeroize_secrets()
+        for i in range(len(self.noise_client_m1s)):
+            zeroize_bytes(self.noise_client_m1s[i])
+        for i in range(len(self.noise_client_framed_m1s)):
+            zeroize_bytes(self.noise_client_framed_m1s[i])
+        for i in range(len(self.noise_client_tokens)):
+            zeroize_bytes(self.noise_client_tokens[i])
         for i in range(len(self.noise_server_hs)):
             self.noise_server_hs[i].zeroize_secrets()
 
@@ -517,8 +559,56 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         )
         return (True, info.client_id)
 
+    def _find_noise_client_hs(self, ep: NetEndpoint) -> Int:
+        for i in range(len(self.noise_client_hs_eps)):
+            if self.noise_client_hs_eps[i] == ep:
+                return i
+        return -1
+
+    def has_pending_noise_handshake(self, ep: NetEndpoint) -> Bool:
+        """Returns True if a client Noise-PFS handshake is currently pending for `ep` (`#094`)."""
+        return self._find_noise_client_hs(ep) >= 0
+
+    def pending_noise_client_count(self) -> Int:
+        """Returns the number of concurrent pending client Noise-PFS handshakes."""
+        return len(self.noise_client_hs)
+
+    def _sync_legacy_noise_client_fields(mut self):
+        """Keeps legacy scalar `noise_client_dst`/`noise_client_id`/`noise_client_m1` synced with the
+        most recent pending client handshake entry for callers inspecting single-endpoint fields."""
+        var n = len(self.noise_client_hs_eps)
+        if n > 0:
+            var last = n - 1
+            self.noise_client_dst = self.noise_client_hs_eps[last]
+            self.noise_client_id = self.noise_client_ids[last]
+            self.noise_client_m1 = self.noise_client_m1s[last].copy()
+        else:
+            self.noise_client_dst = NetEndpoint()
+            self.noise_client_id = 0
+            zeroize_bytes(self.noise_client_m1)
+
+    def _remove_noise_client_hs_at(mut self, idx: Int, zeroize_hs: Bool = True):
+        if idx < 0 or idx >= len(self.noise_client_hs):
+            return
+        var old_hs = self.noise_client_hs.pop(idx)
+        if zeroize_hs:
+            old_hs.zeroize_secrets()
+        _ = self.noise_client_hs_eps.pop(idx)
+        _ = self.noise_client_ids.pop(idx)
+        var old_m1 = self.noise_client_m1s.pop(idx)
+        zeroize_bytes(old_m1)
+        var old_fm1 = self.noise_client_framed_m1s.pop(idx)
+        zeroize_bytes(old_fm1)
+        var old_tok = self.noise_client_tokens.pop(idx)
+        zeroize_bytes(old_tok)
+        _ = self.noise_client_hs_ts.pop(idx)
+        _ = self.noise_client_last_tx_ts.pop(idx)
+        _ = self.noise_client_retries.pop(idx)
+        self._sync_legacy_noise_client_fields()
+
     def _evict_expired_noise_handshakes(mut self, now_ms: Float64):
-        """Evicts stale pending `Noise_XX` responder handshakes past `noise_hs_ttl_ms` and wipes secrets."""
+        """Evicts stale pending server & client Noise handshakes past `noise_hs_ttl_ms` (wiping secrets)
+        and retransmits pending client `CHAN_NOISE_MSG1` frames over UDP every `noise_client_retransmit_ms` (`#094`)."""
         var i = len(self.noise_server_hs) - 1
         while i >= 0:
             if (now_ms - self.noise_server_hs_ts[i]) >= self.noise_hs_ttl_ms:
@@ -529,6 +619,31 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 _ = self.noise_server_hs_ts.pop(i)
                 self.noise_hs_expired += 1
             i -= 1
+
+        var ci = len(self.noise_client_hs) - 1
+        while ci >= 0:
+            if self.noise_client_hs_ts[ci] < 0.0:
+                self.noise_client_hs_ts[ci] = now_ms
+                self.noise_client_last_tx_ts[ci] = now_ms
+            elif (now_ms - self.noise_client_hs_ts[ci]) >= self.noise_hs_ttl_ms:
+                self._remove_noise_client_hs_at(ci, zeroize_hs=True)
+                self.noise_hs_expired += 1
+            elif (
+                self.noise_client_retransmit_ms > 0.0
+                and (now_ms - self.noise_client_last_tx_ts[ci]) >= self.noise_client_retransmit_ms
+            ):
+                var dst_ep = self.noise_client_hs_eps[ci]
+                var tx_payload = (
+                    self.noise_client_framed_m1s[ci].copy()
+                    if len(self.noise_client_framed_m1s[ci]) > 0
+                    else self.noise_client_m1s[ci].copy()
+                )
+                if len(tx_payload) > 0:
+                    _ = self._send_noise_frame(dst_ep, CHAN_NOISE_MSG1, tx_payload)
+                    self.noise_client_last_tx_ts[ci] = now_ms
+                    self.noise_client_retries[ci] += 1
+                    self.noise_client_retransmits += 1
+            ci -= 1
 
     def enable_noise_pfs_handshake(
         mut self,
@@ -601,6 +716,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         pattern: Int = NOISE_PATTERN_XX,
         client_ed25519_seed: List[UInt8] = List[UInt8](),
         require_server_ed25519: Bool = False,
+        now_ms: Float64 = -1.0,
     ) -> Bool:
         """Client: initiates live in-band `Noise_XX` / `Noise_IK` PFS handshake with `dst`.
         Signs the client handshake transcript with `client_ed25519_seed` (or `self.noise_ed_seed` if set)
@@ -644,11 +760,21 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         if not m1[0]:
             self.kx_rejected += 1
             return False
-        self.noise_client_hs.clear()
+        var existing_ci = self._find_noise_client_hs(dst)
+        if existing_ci >= 0:
+            self._remove_noise_client_hs_at(existing_ci, zeroize_hs=True)
+        elif len(self.noise_client_hs) >= _NOISE_MAX_PENDING_HS:
+            self._remove_noise_client_hs_at(0, zeroize_hs=True)
         self.noise_client_hs.append(hs^)
-        self.noise_client_dst = dst
-        self.noise_client_id = client_id
-        self.noise_client_m1 = m1[1].copy()
+        self.noise_client_hs_eps.append(dst)
+        self.noise_client_ids.append(client_id)
+        self.noise_client_m1s.append(m1[1].copy())
+        self.noise_client_framed_m1s.append(List[UInt8]())
+        self.noise_client_tokens.append(connect_token.copy())
+        self.noise_client_hs_ts.append(now_ms)
+        self.noise_client_last_tx_ts.append(now_ms)
+        self.noise_client_retries.append(0)
+        self._sync_legacy_noise_client_fields()
         self.kx_token = connect_token.copy()
         self.kx_dst = dst
         self.kx_pending = True
@@ -1186,31 +1312,42 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                     continue
 
                 if kind == CHAN_NOISE_MSG2:
-                    if (
-                        len(self.noise_client_hs) > 0
-                        and v.sender == self.noise_client_dst
-                        and v.length > WIRE_HEADER_BYTES
-                    ):
+                    var c_idx = self._find_noise_client_hs(v.sender)
+                    if c_idx >= 0 and v.length > WIRE_HEADER_BYTES:
                         var body = _copy_ptr_bytes(v.data_ptr, WIRE_HEADER_BYTES, v.length - WIRE_HEADER_BYTES)
-                        var hs = self.noise_client_hs.pop()
-                        zeroize_bytes(self.noise_client_m1)
+                        var hs = self.noise_client_hs.pop(c_idx)
+                        _ = self.noise_client_hs_eps.pop(c_idx)
+                        var entry_cid = self.noise_client_ids.pop(c_idx)
+                        var entry_m1 = self.noise_client_m1s.pop(c_idx)
+                        zeroize_bytes(entry_m1)
+                        var entry_fm1 = self.noise_client_framed_m1s.pop(c_idx)
+                        zeroize_bytes(entry_fm1)
+                        var entry_tok = self.noise_client_tokens.pop(c_idx)
+                        _ = self.noise_client_hs_ts.pop(c_idx)
+                        _ = self.noise_client_last_tx_ts.pop(c_idx)
+                        _ = self.noise_client_retries.pop(c_idx)
+                        self._sync_legacy_noise_client_fields()
                         var r2 = hs.read_message(body)
                         if not r2[0]:
                             hs.zeroize_secrets()
+                            zeroize_bytes(entry_tok)
                             self.kx_rejected += 1
                             continue
                         if not hs.complete:
-                            var payload = Self._encode_noise_client_payload(self.noise_client_id, self.kx_token)
+                            var payload = Self._encode_noise_client_payload(entry_cid, entry_tok)
                             var m3 = hs.write_message(payload)
+                            zeroize_bytes(entry_tok)
                             if not m3[0]:
                                 hs.zeroize_secrets()
                                 self.kx_rejected += 1
                                 continue
                             _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG3, m3[1])
-                        var ncid = self.install_noise_pfs_session(v.sender, hs, self.noise_client_id)
+                        else:
+                            zeroize_bytes(entry_tok)
+                        var ncid = self.install_noise_pfs_session(v.sender, hs, entry_cid)
                         if ncid >= 0:
                             self.kx_established = True
-                            self.kx_pending = False
+                            self.kx_pending = len(self.noise_client_hs) > 0
                             self.kx_cid = ncid
                             self.last_rx_ms[ncid] = now_ms
                             self.datagrams_routed += 1
@@ -1256,18 +1393,21 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
 
                 # Client side: echo server handshake cookies ONLY when a handshake to `v.sender` is pending
                 if kind == CHAN_HANDSHAKE_COOKIE:
+                    var ck_cidx = self._find_noise_client_hs(v.sender)
                     if (
-                        len(self.noise_client_hs) > 0
-                        and v.sender == self.noise_client_dst
-                        and len(self.noise_client_m1) > 0
+                        ck_cidx >= 0
+                        and len(self.noise_client_m1s[ck_cidx]) > 0
                         and v.length >= WIRE_HEADER_BYTES + _COOKIE_BYTES
                     ):
-                        # Re-send Noise MSG1 prefixed with the server's stateless 16-byte cookie
-                        var framed = List[UInt8](capacity=_COOKIE_BYTES + len(self.noise_client_m1))
+                        # Re-send Noise MSG1 prefixed with the server's stateless 16-byte cookie & cache for retransmit
+                        var raw_m1_len = len(self.noise_client_m1s[ck_cidx])
+                        var framed = List[UInt8](capacity=_COOKIE_BYTES + raw_m1_len)
                         for ci in range(_COOKIE_BYTES):
                             framed.append(v.byte_at(WIRE_HEADER_BYTES + ci))
-                        for mi in range(len(self.noise_client_m1)):
-                            framed.append(self.noise_client_m1[mi])
+                        for mi in range(raw_m1_len):
+                            framed.append(self.noise_client_m1s[ck_cidx][mi])
+                        self.noise_client_framed_m1s[ck_cidx] = framed.copy()
+                        self.noise_client_last_tx_ts[ck_cidx] = now_ms
                         _ = self._send_noise_frame(v.sender, CHAN_NOISE_MSG1, framed)
                         continue
                     if self.kx_pending and v.sender == self.kx_dst:

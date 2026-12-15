@@ -16,7 +16,7 @@ and LZ4 checkpoints (`flint.assets.checkpoint`):
   - `WebBridgeGateway` integration (`poll_web_bridge`) handling browser spectator commands
     (`dvr_seek`, `dvr_rewind`, `dvr_live`, `dvr_speed`, `clip_ghost`, `fork_here`).
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import abs, isfinite, max, min
 from flint.assets.checkpoint import pack_checkpoint_lz4, unpack_checkpoint_lz4
 from flint.assets.flrp_ghost import (
@@ -58,6 +58,8 @@ comptime CINEMA_FORK_MAGIC: UInt32 = fourcc("FFRK")
 comptime SPECTATOR_DEFAULT_MAX: Int = 200
 comptime SPECTATOR_HARD_CAP: Int = 256
 comptime SPECTATOR_DEFAULT_TX_BUDGET_BYTES: Int = 65536
+comptime SPECTATOR_MAX_PENDING_FORKS: Int = 32
+comptime SPECTATOR_MAX_FORK_BLOBS: Int = 64
 
 comptime DVR_DEFAULT_HZ: Int = 20
 comptime DVR_DEFAULT_WINDOW_SEC: Int = 30
@@ -637,12 +639,16 @@ struct SpectatorFanoutChannel(Movable):
     var total_fanout_deliveries: UInt64
     var total_backpressure_drops: UInt64
     var total_forks_minted: Int
+    var total_forks_provisioned: Int
     var total_clips_exported: Int
     var total_ws_commands_handled: Int
     var last_clip_ghost_hash: String
     var last_fork_room_code: String
     var last_broadcast_wire_bytes: Int
     var last_broadcast_ws_bytes: Int
+    var pending_forks: List[TimelineForkSnapshot]
+    var fork_blobs: Dict[String, List[UInt8]]
+    var fork_blob_keys: List[String]
 
     def __init__(
         out self,
@@ -665,12 +671,45 @@ struct SpectatorFanoutChannel(Movable):
         self.total_fanout_deliveries = 0
         self.total_backpressure_drops = 0
         self.total_forks_minted = 0
+        self.total_forks_provisioned = 0
         self.total_clips_exported = 0
         self.total_ws_commands_handled = 0
         self.last_clip_ghost_hash = String()
         self.last_fork_room_code = String()
         self.last_broadcast_wire_bytes = 0
         self.last_broadcast_ws_bytes = 0
+        self.pending_forks = List[TimelineForkSnapshot]()
+        self.fork_blobs = Dict[String, List[UInt8]]()
+        self.fork_blob_keys = List[String]()
+
+    def _record_fork(mut self, fork: TimelineForkSnapshot):
+        """Queues a minted `TimelineForkSnapshot` (bounded) and caches its packed `FFRK` blob for lookup (`#093`)."""
+        var code = fork.fork_room_code
+        self.last_fork_room_code = code
+        if len(self.pending_forks) >= SPECTATOR_MAX_PENDING_FORKS:
+            _ = self.pending_forks.pop(0)
+        self.pending_forks.append(fork.copy())
+        if code.byte_length() > 0:
+            var existed = Bool(self.fork_blobs.get(code))
+            self.fork_blobs[code] = pack_timeline_fork(fork)
+            if not existed:
+                if len(self.fork_blob_keys) >= SPECTATOR_MAX_FORK_BLOBS:
+                    var old_key = self.fork_blob_keys.pop(0)
+                    _ = self.fork_blobs.pop(old_key, List[UInt8]())
+                self.fork_blob_keys.append(code)
+
+    def drain_pending_forks(mut self) -> List[TimelineForkSnapshot]:
+        """Drains and returns all queued `TimelineForkSnapshot`s awaiting `RoomDirectoryRelay.provision_room`."""
+        var out = self.pending_forks.copy()
+        self.pending_forks.clear()
+        return out^
+
+    def fork_blob(self, room_code: String) -> Tuple[Bool, List[UInt8]]:
+        """Returns `(True, packed_ffrk_bytes)` for a previously minted fork `room_code`, or `(False, empty)`."""
+        var hit = self.fork_blobs.get(room_code)
+        if hit:
+            return (True, hit.value().copy())
+        return (False, List[UInt8]())
 
     def set_required_room_token(mut self, token: UInt64):
         """Sets the required `room_token` (`0` disables enforcement; non-zero enforces exact match)."""
@@ -869,6 +908,7 @@ struct SpectatorFanoutChannel(Movable):
         )
         var fork = self.dvr.fork_timeline_at_tick(target_tick, remix_seed, spectator_id)
         self.total_forks_minted += 1
+        self._record_fork(fork)
         return fork^
 
     def publish_from_rep_graph(
@@ -1230,6 +1270,7 @@ struct SpectatorFanoutChannel(Movable):
                             var req_t = doc.integer(tick_node, self.dvr.latest_tick)
                             fork = self.dvr.fork_timeline_at_tick(req_t, seed_v, sid)
                             self.total_forks_minted += 1
+                            self._record_fork(fork)
                         else:
                             fork = self.fork_spectator_here(sid, seed_v)
                         self.last_fork_room_code = fork.fork_room_code

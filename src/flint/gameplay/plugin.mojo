@@ -273,9 +273,9 @@ def _sys_gameplay_fixed(
         ref hb = hb_ptr[unsafe_offset=0]
         var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](ae)
         if a_cs_opt:
-            if a_cs_opt.value()[unsafe_offset=0].is_attacking:
-                var atick = a_cs_opt.value()[unsafe_offset=0].attack_tick
-                hb.active = hb.is_window_active(atick)
+            ref acs = a_cs_opt.value()[unsafe_offset=0]
+            if acs.is_attacking and not acs.is_staggered and not acs.is_dead:
+                hb.active = hb.is_window_active(acs.attack_tick)
             else:
                 hb.active = False
         if not hb.active:

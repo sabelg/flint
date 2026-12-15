@@ -43,17 +43,30 @@ from flint.app.flow import (
 from flint.assets.cooker_v2 import _classify_asset_ext
 from flint.core.math import Quat, Vec3
 from flint.ml.neural_motion_bridge import MotionBricksWorker, make_default_soma_skeleton
+from flint.gameplay.combat import (
+    CombatStateComponent,
+    HitboxComponent,
+    HurtboxComponent,
+    evaluate_combat_hit,
+)
 from flint.gameplay.dialogue_quest import (
     DialogueRunner,
     QUEST_ACTIVE as GP_QUEST_ACTIVE,
     QUEST_COMPLETED as GP_QUEST_COMPLETED,
     QuestLogComponent,
 )
-from flint.gameplay.inventory_save import GameplayCatalogResource, InventoryComponent
+from flint.gameplay.inventory_save import (
+    EQUIP_SLOT_ARMOR,
+    EQUIP_SLOT_WEAPON,
+    GameplayCatalogResource,
+    InventoryComponent,
+    ItemCatalog,
+)
+from flint.gameplay.plugin import GameplayPlugin
 from flint.narrative.kit import (
-    Inventory,
     ItemDatabase,
     NarrativePlugin,
+    compile_items_to_gameplay,
     narrative_item_id_hash,
 )
 from flint.nav.navmesh import NavMeshConfig
@@ -302,15 +315,129 @@ def test_narrative_fldlg_flquest_flitems_kit() raises:
     var gold_id = narrative_item_id_hash("gold_coin")
     assert_equal(inv_comp.count_item(gold_id), 75)
 
-    # Also verify standalone authoring ItemDatabase + Inventory stack splitting
+    # Verify canonical ItemDatabase -> compile_items_to_gameplay -> InventoryComponent stack splitting + grid/weight/equip (#095)
+    var rich_items_json = (
+        '{"items":['
+        + '{"id":"gold_coin","name":"Gold Coin","max_stack":50,"value":1,"weight":0.05},'
+        + '{"id":"great_blade","name":"Great Blade","max_stack":1,"value":250,"grid_w":2,"grid_h":3,"weight":6.5,"equip_slot":"weapon"},'
+        + '{"id":"plate_mail","name":"Plate Mail","max_stack":1,"value":400,"grid_w":2,"grid_h":2,"weight":14.0,"equip_slot":"armor"}'
+        + "]}"
+    )
     var idb = ItemDatabase()
-    assert_equal(idb.load_json(items_json), 2)
-    var inv = Inventory(8)
-    assert_true(inv.add_item(idb, "gold_coin", 75))
-    assert_equal(inv.count_item("gold_coin"), 75)
-    assert_equal(len(inv.slots), 2)
-    assert_true(inv.remove_item("gold_coin", 30))
-    assert_equal(inv.count_item("gold_coin"), 45)
+    assert_equal(idb.load_json(rich_items_json), 3)
+    var gp_cat = ItemCatalog()
+    assert_equal(compile_items_to_gameplay(idb, gp_cat), 3)
+    var blade_id = narrative_item_id_hash("great_blade")
+    var plate_id = narrative_item_id_hash("plate_mail")
+    var blade_idx = gp_cat.find(blade_id)
+    assert_true(blade_idx >= 0)
+    assert_equal(gp_cat.items[blade_idx].grid_w, 2)
+    assert_equal(gp_cat.items[blade_idx].grid_h, 3)
+    assert_true(abs(gp_cat.items[blade_idx].weight - Float32(6.5)) < Float32(1e-4))
+    assert_equal(gp_cat.items[blade_idx].equip_slot, EQUIP_SLOT_WEAPON)
+    var plate_idx = gp_cat.find(plate_id)
+    assert_true(plate_idx >= 0)
+    assert_equal(gp_cat.items[plate_idx].grid_w, 2)
+    assert_equal(gp_cat.items[plate_idx].grid_h, 2)
+    assert_true(abs(gp_cat.items[plate_idx].weight - Float32(14.0)) < Float32(1e-4))
+    assert_equal(gp_cat.items[plate_idx].equip_slot, EQUIP_SLOT_ARMOR)
+
+    var inv = InventoryComponent(8, 4)
+    assert_equal(inv.add_item(gp_cat, gold_id, 75), 75)
+    assert_equal(inv.count_item(gold_id), 75)
+    assert_equal(len(inv.entries), 2)
+    assert_equal(inv.remove_item(gold_id, 30), 30)
+    assert_equal(inv.count_item(gold_id), 45)
+    assert_equal(inv.add_item(gp_cat, blade_id, 1), 1)
+    assert_true(inv.equip_item(gp_cat, blade_id))
+
+    # Verify #095 multi-attacker interleaved hit dedup ring + staggered/dead _collect_hitboxes guard
+    var att1 = CombatStateComponent(100.0, 50.0, team=1)
+    var att2 = CombatStateComponent(100.0, 50.0, team=1)
+    var defn = CombatStateComponent(500.0, 500.0, team=2)
+    var hb1 = HitboxComponent()
+    hb1.active = True
+    hb1.attack_id = UInt64(101)
+    hb1.team = 1
+    hb1.radius = Float32(2.0)
+    hb1.base_damage = Float32(10.0)
+    hb1.poise_damage = Float32(1.0)
+    hb1.iframe_grant_ticks = 0
+    hb1.active_start_tick = 0
+    hb1.active_end_tick = 10
+    var hb2 = HitboxComponent()
+    hb2.active = True
+    hb2.attack_id = UInt64(202)
+    hb2.team = 1
+    hb2.radius = Float32(2.0)
+    hb2.base_damage = Float32(15.0)
+    hb2.poise_damage = Float32(1.0)
+    hb2.iframe_grant_ticks = 0
+    hb2.active_start_tick = 0
+    hb2.active_end_tick = 10
+    var hurt = HurtboxComponent()
+    hurt.radius = Float32(2.0)
+    var r1 = evaluate_combat_hit(hb1, Vec3(0.0, 0.0, 0.0), att1, hurt, Vec3(0.5, 0.0, 0.0), defn, 11, 99)
+    assert_true(r1[0], "attacker 1 first swing must connect")
+    var r2 = evaluate_combat_hit(hb2, Vec3(0.0, 0.0, 0.0), att2, hurt, Vec3(0.5, 0.0, 0.0), defn, 22, 99)
+    assert_true(r2[0], "attacker 2 interleaved swing must connect")
+    var r1_dup = evaluate_combat_hit(hb1, Vec3(0.0, 0.0, 0.0), att1, hurt, Vec3(0.5, 0.0, 0.0), defn, 11, 99)
+    assert_true(not r1_dup[0], "attacker 1 same swing must NOT re-hit after attacker 2 interleaved")
+    var r2_dup = evaluate_combat_hit(hb2, Vec3(0.0, 0.0, 0.0), att2, hurt, Vec3(0.5, 0.0, 0.0), defn, 22, 99)
+    assert_true(not r2_dup[0], "attacker 2 same swing must NOT re-hit")
+    assert_true(abs(defn.hp - Float32(475.0)) < Float32(1e-3))
+
+    # Staggered & dead attackers must have their hitboxes deactivated by _collect_hitboxes in GameplayPlugin
+    var c_app = EngineApp(AppConfig(worker_threads=0))
+    c_app.add_plugin(TransformPlugin())
+    c_app.add_plugin(GameplayPlugin())
+    var e_stag = c_app.world.spawn()
+    var cs_stag = CombatStateComponent(100.0, 50.0, team=1)
+    cs_stag.is_attacking = True
+    cs_stag.is_staggered = True
+    cs_stag.stagger_ticks = 10
+    cs_stag.attack_tick = 2
+    var hb_stag = HitboxComponent()
+    hb_stag.active = True
+    hb_stag.attack_id = UInt64(501)
+    hb_stag.team = 1
+    hb_stag.radius = Float32(3.0)
+    hb_stag.base_damage = Float32(20.0)
+    hb_stag.poise_damage = Float32(5.0)
+    hb_stag.active_start_tick = 0
+    hb_stag.active_end_tick = 10
+    _ = c_app.world.insert[LocalTransform](e_stag, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = c_app.world.insert[CombatStateComponent](e_stag, cs_stag^)
+    _ = c_app.world.insert[HitboxComponent](e_stag, hb_stag^)
+
+    var e_dead = c_app.world.spawn()
+    var cs_dead = CombatStateComponent(100.0, 50.0, team=1)
+    cs_dead.hp = Float32(0.0)
+    cs_dead.is_attacking = True
+    cs_dead.is_dead = True
+    cs_dead.attack_tick = 2
+    var hb_dead = HitboxComponent()
+    hb_dead.active = True
+    hb_dead.attack_id = UInt64(502)
+    hb_dead.team = 1
+    hb_dead.radius = Float32(3.0)
+    hb_dead.base_damage = Float32(20.0)
+    hb_dead.poise_damage = Float32(5.0)
+    hb_dead.active_start_tick = 0
+    hb_dead.active_end_tick = 10
+    _ = c_app.world.insert[LocalTransform](e_dead, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = c_app.world.insert[CombatStateComponent](e_dead, cs_dead^)
+    _ = c_app.world.insert[HitboxComponent](e_dead, hb_dead^)
+
+    var e_tgt = c_app.world.spawn()
+    _ = c_app.world.insert[LocalTransform](e_tgt, LocalTransform(Vec3(0.5, 0.0, 0.0)))
+    _ = c_app.world.insert[CombatStateComponent](e_tgt, CombatStateComponent(100.0, 50.0, team=2))
+    _ = c_app.world.insert[HurtboxComponent](e_tgt, HurtboxComponent())
+    c_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(not c_app.world.get_ptr[HitboxComponent](e_stag).value()[unsafe_offset=0].active, "staggered attacker hitbox must be deactivated")
+    assert_true(not c_app.world.get_ptr[HitboxComponent](e_dead).value()[unsafe_offset=0].active, "dead attacker hitbox must be deactivated")
+    assert_true(abs(c_app.world.get_ptr[CombatStateComponent](e_tgt).value()[unsafe_offset=0].hp - Float32(100.0)) < Float32(1e-3), "staggered/dead attackers must deal zero damage")
+    c_app.shutdown()
 
     # Verify asset cooker recognizes .fldlg, .flquest, .flitems, and .ogg
     assert_true(_classify_asset_ext("story/guard.fldlg")[0])

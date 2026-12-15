@@ -16,6 +16,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, floor, log2, max, min, pow, sin, sqrt
 
+from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.platform.os import close_fd, fsync_path, make_dirs, open_read, open_write, parent_directory, remove_file, write_file_durable
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 
@@ -3882,16 +3883,19 @@ def _emit_p_l0_16x16_cavlc_macroblock(
     mut nnz_y: List[Int],
     mut nnz_cb: List[Int],
     mut nnz_cr: List[Int],
+    ref_y_offset: Int = 0,
 ):
     """Emits a compliant `P_L0_16x16` (`mb_type=0`) macroblock with `mvd_l0` and 4x4 CAVLC inter residuals."""
     var x0 = mbx * 16
     var y0 = mby * 16
     var cx0 = mbx * 8
     var cy0 = mby * 8
+    var ref_y0 = y0 + ref_y_offset
+    var ref_cy0 = cy0 + (ref_y_offset >> 1)
 
-    var y_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, mvx_qpel, mvy_qpel)
-    var cb_pred = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
-    var cr_pred = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
+    var y_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, ref_y0, mvx_qpel, mvy_qpel)
+    var cb_pred = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, ref_cy0, mvx_qpel, mvy_qpel)
+    var cr_pred = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, ref_cy0, mvx_qpel, mvy_qpel)
 
     var qp_per = qp_c // 6
     var qp_rem = qp_c % 6
@@ -4383,6 +4387,416 @@ def _h264_deblock_frame(
                             _h264_deblock_chroma_edge(recon_cr, cpy * cw + cpx, cw, bS, alpha_c, beta_c, tc0)
 
 
+struct _H264IdrSliceJobCtx(Movable):
+    var y_addr: Int
+    var cb_addr: Int
+    var cr_addr: Int
+    var mb_w: Int
+    var pw: Int
+    var cw: Int
+    var idr_pic_id: Int
+    var qp_c: Int
+    var slice_mby0: List[Int]
+    var slice_mby1: List[Int]
+    var out_nalus: List[List[UInt8]]
+    var out_recon_y: List[List[UInt8]]
+    var out_recon_cb: List[List[UInt8]]
+    var out_recon_cr: List[List[UInt8]]
+    var out_nnz_y: List[List[Int]]
+
+    def __init__(
+        out self,
+        y_addr: Int,
+        cb_addr: Int,
+        cr_addr: Int,
+        mb_w: Int,
+        pw: Int,
+        cw: Int,
+        idr_pic_id: Int,
+        qp_c: Int,
+        var slice_mby0: List[Int],
+        var slice_mby1: List[Int],
+    ):
+        var ns = len(slice_mby0)
+        self.y_addr = y_addr
+        self.cb_addr = cb_addr
+        self.cr_addr = cr_addr
+        self.mb_w = mb_w
+        self.pw = pw
+        self.cw = cw
+        self.idr_pic_id = idr_pic_id
+        self.qp_c = qp_c
+        self.slice_mby0 = slice_mby0^
+        self.slice_mby1 = slice_mby1^
+        self.out_nalus = List[List[UInt8]](capacity=ns)
+        self.out_recon_y = List[List[UInt8]](capacity=ns)
+        self.out_recon_cb = List[List[UInt8]](capacity=ns)
+        self.out_recon_cr = List[List[UInt8]](capacity=ns)
+        self.out_nnz_y = List[List[Int]](capacity=ns)
+        for _ in range(ns):
+            self.out_nalus.append(List[UInt8]())
+            self.out_recon_y.append(List[UInt8]())
+            self.out_recon_cb.append(List[UInt8]())
+            self.out_recon_cr.append(List[UInt8]())
+            self.out_nnz_y.append(List[Int]())
+
+
+def _h264_idr_slice_worker(ctx_addr: Int, s_idx: Int):
+    ref ctx = Pointer[_H264IdrSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    var mby0 = ctx.slice_mby0[s_idx]
+    var mby1 = ctx.slice_mby1[s_idx]
+    var s_mb_h = mby1 - mby0
+    var mb_w = ctx.mb_w
+    var pw = ctx.pw
+    var cw = ctx.cw
+    var qp_c = ctx.qp_c
+    var s_ph = s_mb_h * 16
+    var s_ch = s_mb_h * 8
+
+    # Slice-local YUV planes so `local_mby == 0` enforces exact H.264 top-of-slice neighbor unavailability
+    var s_y = List[UInt8](capacity=pw * s_ph)
+    var y_start = mby0 * 16 * pw
+    for i in range(pw * s_ph):
+        s_y.append(y_full[y_start + i])
+    var s_cb = List[UInt8](capacity=cw * s_ch)
+    var s_cr = List[UInt8](capacity=cw * s_ch)
+    var c_start = mby0 * 8 * cw
+    for i in range(cw * s_ch):
+        s_cb.append(cb_full[c_start + i])
+        s_cr.append(cr_full[c_start + i])
+
+    var recon_y = List[UInt8](length=pw * s_ph, fill=UInt8(128))
+    var recon_cb = List[UInt8](length=cw * s_ch, fill=UInt8(128))
+    var recon_cr = List[UInt8](length=cw * s_ch, fill=UInt8(128))
+    var nnz_y = List[Int](length=mb_w * 4 * s_mb_h * 4, fill=0)
+    var nnz_cb = List[Int](length=mb_w * 2 * s_mb_h * 2, fill=0)
+    var nnz_cr = List[Int](length=mb_w * 2 * s_mb_h * 2, fill=0)
+    var intra4x4_modes = List[Int](length=mb_w * 4 * s_mb_h * 4, fill=2)
+    var y_grid_w = mb_w * 4
+
+    var bw = _H264BitWriter(mb_w * s_mb_h * 64 + 64)
+    bw.write_ue(mby0 * mb_w)           # first_mb_in_slice
+    bw.write_ue(7)                     # slice_type = 7 (All-I)
+    bw.write_ue(0)                     # pic_parameter_set_id
+    bw.write_bits(0, 8)                # 8-bit frame_num = 0 for IDR
+    bw.write_ue(ctx.idr_pic_id & 255)  # idr_pic_id
+    bw.write_bit(0)                    # no_output_of_prior_pics_flag
+    bw.write_bit(0)                    # long_term_reference_flag
+    bw.write_se(qp_c - 26)             # slice_qp_delta
+    bw.write_ue(0)                     # disable_deblocking_filter_idc = 0 (frame-level Section 8.7 deblock)
+    bw.write_se(0)                     # slice_alpha_c0_offset_div2 = 0
+    bw.write_se(0)                     # slice_beta_offset_div2 = 0
+
+    for lmby in range(s_mb_h):
+        for mbx in range(mb_w):
+            var sad16 = _h264_estimate_i16x16_best_sad(s_y, recon_y, pw, mbx, lmby)
+            var cost4 = _h264_estimate_i4x4_mb_cost(s_y, recon_y, pw, mbx, lmby, mb_w, qp_c)
+            if cost4 < sad16:
+                _emit_intra4x4_cavlc_macroblock(
+                    bw, mbx, lmby, mb_w, pw, cw, qp_c, False,
+                    s_y, s_cb, s_cr,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                    intra4x4_modes,
+                )
+            else:
+                for sy in range(4):
+                    for sx in range(4):
+                        intra4x4_modes[(lmby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                _emit_intra16x16_cavlc_macroblock(
+                    bw, mbx, lmby, mb_w, pw, cw, qp_c, False,
+                    s_y, s_cb, s_cr,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                )
+    bw.finish_rbsp()
+    ctx.out_nalus[s_idx] = bw.to_nalu(UInt8(0x65))
+    ctx.out_recon_y[s_idx] = recon_y^
+    ctx.out_recon_cb[s_idx] = recon_cb^
+    ctx.out_recon_cr[s_idx] = recon_cr^
+    ctx.out_nnz_y[s_idx] = nnz_y^
+
+
+struct _H264PSliceJobCtx(Movable):
+    var y_addr: Int
+    var cb_addr: Int
+    var cr_addr: Int
+    var ref_y_addr: Int
+    var ref_cb_addr: Int
+    var ref_cr_addr: Int
+    var mb_w: Int
+    var pw: Int
+    var ph: Int
+    var cw: Int
+    var ch: Int
+    var frame_num: Int
+    var skip_sad_thresh: Int
+    var qp_c: Int
+    var slice_mby0: List[Int]
+    var slice_mby1: List[Int]
+    var out_nalus: List[List[UInt8]]
+    var out_recon_y: List[List[UInt8]]
+    var out_recon_cb: List[List[UInt8]]
+    var out_recon_cr: List[List[UInt8]]
+    var out_nnz_y: List[List[Int]]
+    var out_mv_x: List[List[Int]]
+    var out_mv_y: List[List[Int]]
+    var out_is_intra: List[List[Bool]]
+
+    def __init__(
+        out self,
+        y_addr: Int,
+        cb_addr: Int,
+        cr_addr: Int,
+        ref_y_addr: Int,
+        ref_cb_addr: Int,
+        ref_cr_addr: Int,
+        mb_w: Int,
+        pw: Int,
+        ph: Int,
+        cw: Int,
+        ch: Int,
+        frame_num: Int,
+        skip_sad_thresh: Int,
+        qp_c: Int,
+        var slice_mby0: List[Int],
+        var slice_mby1: List[Int],
+    ):
+        var ns = len(slice_mby0)
+        self.y_addr = y_addr
+        self.cb_addr = cb_addr
+        self.cr_addr = cr_addr
+        self.ref_y_addr = ref_y_addr
+        self.ref_cb_addr = ref_cb_addr
+        self.ref_cr_addr = ref_cr_addr
+        self.mb_w = mb_w
+        self.pw = pw
+        self.ph = ph
+        self.cw = cw
+        self.ch = ch
+        self.frame_num = frame_num
+        self.skip_sad_thresh = skip_sad_thresh
+        self.qp_c = qp_c
+        self.slice_mby0 = slice_mby0^
+        self.slice_mby1 = slice_mby1^
+        self.out_nalus = List[List[UInt8]](capacity=ns)
+        self.out_recon_y = List[List[UInt8]](capacity=ns)
+        self.out_recon_cb = List[List[UInt8]](capacity=ns)
+        self.out_recon_cr = List[List[UInt8]](capacity=ns)
+        self.out_nnz_y = List[List[Int]](capacity=ns)
+        self.out_mv_x = List[List[Int]](capacity=ns)
+        self.out_mv_y = List[List[Int]](capacity=ns)
+        self.out_is_intra = List[List[Bool]](capacity=ns)
+        for _ in range(ns):
+            self.out_nalus.append(List[UInt8]())
+            self.out_recon_y.append(List[UInt8]())
+            self.out_recon_cb.append(List[UInt8]())
+            self.out_recon_cr.append(List[UInt8]())
+            self.out_nnz_y.append(List[Int]())
+            self.out_mv_x.append(List[Int]())
+            self.out_mv_y.append(List[Int]())
+            self.out_is_intra.append(List[Bool]())
+
+
+def _h264_p_slice_worker(ctx_addr: Int, s_idx: Int):
+    ref ctx = Pointer[_H264PSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    ref ref_y = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_y_addr)[unsafe_offset=0]
+    ref ref_cb = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cb_addr)[unsafe_offset=0]
+    ref ref_cr = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cr_addr)[unsafe_offset=0]
+
+    var mby0 = ctx.slice_mby0[s_idx]
+    var mby1 = ctx.slice_mby1[s_idx]
+    var s_mb_h = mby1 - mby0
+    var mb_w = ctx.mb_w
+    var pw = ctx.pw
+    var ph = ctx.ph
+    var cw = ctx.cw
+    var ch = ctx.ch
+    var qp_c = ctx.qp_c
+    var skip_sad_thresh = ctx.skip_sad_thresh
+    var s_ph = s_mb_h * 16
+    var s_ch = s_mb_h * 8
+    var ref_y_off = mby0 * 16
+
+    var s_y = List[UInt8](capacity=pw * s_ph)
+    var recon_y = List[UInt8](capacity=pw * s_ph)
+    var y_start = mby0 * 16 * pw
+    for i in range(pw * s_ph):
+        s_y.append(y_full[y_start + i])
+        recon_y.append(ref_y[y_start + i])
+    var s_cb = List[UInt8](capacity=cw * s_ch)
+    var s_cr = List[UInt8](capacity=cw * s_ch)
+    var recon_cb = List[UInt8](capacity=cw * s_ch)
+    var recon_cr = List[UInt8](capacity=cw * s_ch)
+    var c_start = mby0 * 8 * cw
+    for i in range(cw * s_ch):
+        s_cb.append(cb_full[c_start + i])
+        s_cr.append(cr_full[c_start + i])
+        recon_cb.append(ref_cb[c_start + i])
+        recon_cr.append(ref_cr[c_start + i])
+
+    var nnz_y = List[Int](length=mb_w * 4 * s_mb_h * 4, fill=0)
+    var nnz_cb = List[Int](length=mb_w * 2 * s_mb_h * 2, fill=0)
+    var nnz_cr = List[Int](length=mb_w * 2 * s_mb_h * 2, fill=0)
+    var intra4x4_modes = List[Int](length=mb_w * 4 * s_mb_h * 4, fill=2)
+    var mv_x = List[Int](length=mb_w * s_mb_h, fill=0)
+    var mv_y = List[Int](length=mb_w * s_mb_h, fill=0)
+    var ref_idx_grid = List[Int](length=mb_w * s_mb_h, fill=-1)
+    var is_intra_mb = List[Bool](length=mb_w * s_mb_h, fill=False)
+
+    var bw = _H264BitWriter(mb_w * s_mb_h * 48 + 32)
+    bw.write_ue(mby0 * mb_w)              # first_mb_in_slice
+    bw.write_ue(5)                        # slice_type = 5 (All-P)
+    bw.write_ue(0)                        # pic_parameter_set_id
+    bw.write_bits(ctx.frame_num & 255, 8) # 8-bit frame_num
+    bw.write_bit(0)                       # num_ref_idx_active_override_flag
+    bw.write_bit(0)                       # ref_pic_list_modification_flag_l0
+    bw.write_bit(0)                       # adaptive_ref_pic_marking_mode_flag
+    bw.write_se(qp_c - 26)                # slice_qp_delta
+    bw.write_ue(0)                        # disable_deblocking_filter_idc = 0
+    bw.write_se(0)                        # slice_alpha_c0_offset_div2 = 0
+    bw.write_se(0)                        # slice_beta_offset_div2 = 0
+
+    var skip_run = 0
+    var y_grid_w = mb_w * 4
+    var c_grid_w = mb_w * 2
+    for lmby in range(s_mb_h):
+        var full_y0 = (mby0 + lmby) * 16
+        var full_cy0 = (mby0 + lmby) * 8
+        var ly0 = lmby * 16
+        var lcy0 = lmby * 8
+        for mbx in range(mb_w):
+            var mb_idx = lmby * mb_w + mbx
+            var x0 = mbx * 16
+            var cx0 = mbx * 8
+
+            var skip_mv = _h264_skip_mv_16x16(mbx, lmby, mb_w, mv_x, mv_y, ref_idx_grid)
+            var can_skip = False
+            var skip_y_p = _h264_mc_luma_16x16(ref_y, pw, ph, x0, full_y0, skip_mv[0], skip_mv[1])
+            var skip_sad_y = _h264_sad_16x16_pred(y_full, pw, x0, full_y0, skip_y_p)
+            if skip_sad_y <= skip_sad_thresh:
+                var cb_p = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, full_cy0, skip_mv[0], skip_mv[1])
+                var cr_p = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, full_cy0, skip_mv[0], skip_mv[1])
+                var skip_sad_c = 0
+                for r in range(8):
+                    for c in range(8):
+                        var db = Int(cb_full[(full_cy0 + r) * cw + cx0 + c]) - cb_p[r * 8 + c]
+                        var dr = Int(cr_full[(full_cy0 + r) * cw + cx0 + c]) - cr_p[r * 8 + c]
+                        skip_sad_c += (db if db >= 0 else -db) + (dr if dr >= 0 else -dr)
+                if skip_sad_c <= skip_sad_thresh:
+                    can_skip = True
+                    skip_run += 1
+                    mv_x[mb_idx] = skip_mv[0]
+                    mv_y[mb_idx] = skip_mv[1]
+                    ref_idx_grid[mb_idx] = 0
+                    is_intra_mb[mb_idx] = False
+                    for r in range(16):
+                        for c in range(16):
+                            recon_y[(ly0 + r) * pw + x0 + c] = UInt8(skip_y_p[r * 16 + c])
+                    for r in range(8):
+                        for c in range(8):
+                            recon_cb[(lcy0 + r) * cw + cx0 + c] = UInt8(cb_p[r * 8 + c])
+                            recon_cr[(lcy0 + r) * cw + cx0 + c] = UInt8(cr_p[r * 8 + c])
+                    for sy in range(4):
+                        for sx in range(4):
+                            nnz_y[(lmby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+                            intra4x4_modes[(lmby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                    for sy in range(2):
+                        for sx in range(2):
+                            nnz_cb[(lmby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                            nnz_cr[(lmby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+
+            if can_skip:
+                continue
+
+            bw.write_ue(skip_run)
+            skip_run = 0
+
+            var mvp = _h264_predict_mv_16x16(mbx, lmby, mb_w, mv_x, mv_y, ref_idx_grid)
+            var me = _h264_diamond_me_16x16(y_full, ref_y, pw, ph, x0, full_y0, mvp[0], mvp[1], qp_c, 16)
+            var mvx_q = me[0]
+            var mvy_q = me[1]
+            var inter_sad = me[2]
+
+            var intra16_sad = _h264_estimate_i16x16_best_sad(s_y, recon_y, pw, mbx, lmby)
+            var intra4_cost = _h264_estimate_i4x4_mb_cost(s_y, recon_y, pw, mbx, lmby, mb_w, qp_c)
+            var best_intra_cost = min(intra16_sad, intra4_cost)
+
+            var mv_penalty = _h264_mv_cost_bits(mvx_q - mvp[0], mvy_q - mvp[1]) * 4
+            if inter_sad + mv_penalty <= best_intra_cost + 128:
+                mv_x[mb_idx] = mvx_q
+                mv_y[mb_idx] = mvy_q
+                ref_idx_grid[mb_idx] = 0
+                is_intra_mb[mb_idx] = False
+                for sy in range(4):
+                    for sx in range(4):
+                        intra4x4_modes[(lmby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                _emit_p_l0_16x16_cavlc_macroblock(
+                    bw, mbx, lmby, mb_w, pw, ph, cw, ch, qp_c,
+                    mvx_q, mvy_q, mvp[0], mvp[1],
+                    s_y, s_cb, s_cr,
+                    ref_y, ref_cb, ref_cr,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                    ref_y_offset=ref_y_off,
+                )
+            else:
+                mv_x[mb_idx] = 0
+                mv_y[mb_idx] = 0
+                ref_idx_grid[mb_idx] = -1
+                is_intra_mb[mb_idx] = True
+                if intra4_cost < intra16_sad:
+                    _emit_intra4x4_cavlc_macroblock(
+                        bw, mbx, lmby, mb_w, pw, cw, qp_c, True,
+                        s_y, s_cb, s_cr,
+                        recon_y, recon_cb, recon_cr,
+                        nnz_y, nnz_cb, nnz_cr,
+                        intra4x4_modes,
+                    )
+                else:
+                    for sy in range(4):
+                        for sx in range(4):
+                            intra4x4_modes[(lmby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                    _emit_intra16x16_cavlc_macroblock(
+                        bw, mbx, lmby, mb_w, pw, cw, qp_c, True,
+                        s_y, s_cb, s_cr,
+                        recon_y, recon_cb, recon_cr,
+                        nnz_y, nnz_cb, nnz_cr,
+                    )
+    if skip_run > 0:
+        bw.write_ue(skip_run)
+    bw.finish_rbsp()
+    ctx.out_nalus[s_idx] = bw.to_nalu(UInt8(0x41))
+    ctx.out_recon_y[s_idx] = recon_y^
+    ctx.out_recon_cb[s_idx] = recon_cb^
+    ctx.out_recon_cr[s_idx] = recon_cr^
+    ctx.out_nnz_y[s_idx] = nnz_y^
+    ctx.out_mv_x[s_idx] = mv_x^
+    ctx.out_mv_y[s_idx] = mv_y^
+    ctx.out_is_intra[s_idx] = is_intra_mb^
+
+
+def _h264_partition_row_slices(mb_h: Int, num_slices: Int) -> Tuple[List[Int], List[Int]]:
+    var ns = max(1, min(mb_h, num_slices))
+    var mby0 = List[Int](capacity=ns)
+    var mby1 = List[Int](capacity=ns)
+    var base = mb_h // ns
+    var rem = mb_h % ns
+    var cur = 0
+    for s in range(ns):
+        var h_s = base + (1 if s < rem else 0)
+        mby0.append(cur)
+        cur += h_s
+        mby1.append(cur)
+    return (mby0^, mby1^)
+
+
 def _encode_h264_idr_frame_recon(
     y_plane: List[UInt8],
     cb_plane: List[UInt8],
@@ -4391,8 +4805,11 @@ def _encode_h264_idr_frame_recon(
     height: Int,
     idr_pic_id: Int,
     qp: Int,
+    pool_addr: Int = 0,
+    num_slices: Int = 1,
 ) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
-    """Encodes a compressed H.264 IDR I-slice (`I_16x16` + 4x4 DCT/Hadamard + CAVLC + in-loop deblocking) and returns reconstructed YUV."""
+    """Encodes a compressed H.264 IDR I-frame (`I_16x16`/`I_4x4` + 4x4 DCT/Hadamard + CAVLC + Section 8.7 deblocking),
+    with optional `JobPool` multi-slice row-group encoding when `num_slices > 1` (`#070`)."""
     var w = max(2, width & (~1))
     var h = max(2, height & (~1))
     var mb_w = (w + 15) // 16
@@ -4402,6 +4819,71 @@ def _encode_h264_idr_frame_recon(
     var cw = pw // 2
     var ch = ph // 2
     var qp_c = max(0, min(51, qp))
+
+    var eff_slices = max(1, min(mb_h, num_slices))
+    if eff_slices > 1:
+        var parts = _h264_partition_row_slices(mb_h, eff_slices)
+        var ctx = _H264IdrSliceJobCtx(
+            Int(Pointer(to=y_plane)),
+            Int(Pointer(to=cb_plane)),
+            Int(Pointer(to=cr_plane)),
+            mb_w,
+            pw,
+            cw,
+            idr_pic_id,
+            qp_c,
+            parts[0].copy(),
+            parts[1].copy(),
+        )
+        if pool_addr != 0:
+            ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+            run_parallel_ctx(pool, eff_slices, ctx, _h264_idr_slice_worker)
+        else:
+            var ctx_addr = Int(Pointer(to=ctx))
+            for s in range(eff_slices):
+                _h264_idr_slice_worker(ctx_addr, s)
+        keep(y_plane)
+        keep(cb_plane)
+        keep(cr_plane)
+
+        var recon_y = List[UInt8](length=pw * ph, fill=UInt8(128))
+        var recon_cb = List[UInt8](length=cw * ch, fill=UInt8(128))
+        var recon_cr = List[UInt8](length=cw * ch, fill=UInt8(128))
+        var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
+        var total_nalu_bytes = 160
+        for s in range(eff_slices):
+            var y0 = ctx.slice_mby0[s] * 16 * pw
+            ref sy = ctx.out_recon_y[s]
+            for i in range(len(sy)):
+                recon_y[y0 + i] = sy[i]
+            var c0 = ctx.slice_mby0[s] * 8 * cw
+            ref scb = ctx.out_recon_cb[s]
+            ref scr = ctx.out_recon_cr[s]
+            for i in range(len(scb)):
+                recon_cb[c0 + i] = scb[i]
+                recon_cr[c0 + i] = scr[i]
+            var n0 = ctx.slice_mby0[s] * 4 * mb_w * 4
+            ref sn = ctx.out_nnz_y[s]
+            for i in range(len(sn)):
+                nnz_y[n0 + i] = sn[i]
+            total_nalu_bytes += 4 + len(ctx.out_nalus[s])
+
+        var is_intra = List[Bool](length=mb_w * mb_h, fill=True)
+        var zero_mv = List[Int](length=mb_w * mb_h, fill=0)
+        _h264_deblock_frame(recon_y, recon_cb, recon_cr, mb_w, mb_h, qp_c, is_intra, nnz_y, zero_mv, zero_mv)
+
+        var sample = List[UInt8](capacity=total_nalu_bytes)
+        if idr_pic_id == 0:
+            var sei = _encode_h264_sei_encoder_info(w, h, qp_c)
+            _append_be32(sample, len(sei))
+            for i in range(len(sei)):
+                sample.append(sei[i])
+        for s in range(eff_slices):
+            ref nalu = ctx.out_nalus[s]
+            _append_be32(sample, len(nalu))
+            for i in range(len(nalu)):
+                sample.append(nalu[i])
+        return (sample^, recon_y^, recon_cb^, recon_cr^)
 
     var recon_y = List[UInt8](length=pw * ph, fill=UInt8(128))
     var recon_cb = List[UInt8](length=cw * ch, fill=UInt8(128))
@@ -4475,9 +4957,13 @@ def encode_h264_idr_frame(
     height: Int,
     idr_pic_id: Int = 0,
     qp: Int = 26,
+    pool_addr: Int = 0,
+    num_slices: Int = 1,
 ) -> List[UInt8]:
-    """Encode a compressed IDR I-slice (`nal_unit_type=5`, `I_16x16` 4x4 DCT/Hadamard + CAVLC) with 4-byte AVCC length prefix."""
-    var res = _encode_h264_idr_frame_recon(y_plane, cb_plane, cr_plane, width, height, idr_pic_id, qp)
+    """Encode a compressed IDR I-frame (`nal_unit_type=5`) with optional `JobPool` multi-slice encoding (`#070`)."""
+    var res = _encode_h264_idr_frame_recon(
+        y_plane, cb_plane, cr_plane, width, height, idr_pic_id, qp, pool_addr=pool_addr, num_slices=num_slices
+    )
     return res[0].copy()
 
 
@@ -4493,9 +4979,11 @@ def _encode_h264_p_frame_recon(
     frame_num: Int,
     skip_sad_thresh: Int = 96,
     qp: Int = 26,
+    pool_addr: Int = 0,
+    num_slices: Int = 1,
 ) -> Tuple[List[UInt8], List[UInt8], List[UInt8], List[UInt8]]:
-    """Encodes a compressed P-slice with diamond integer-pel motion estimation (`P_L0_16x16` + `mvd_l0` +
-    4x4 CAVLC inter residuals), exact `P_Skip` derivation, `I_16x16` intra fallback, and Section 8.7 in-loop deblocking."""
+    """Encodes a compressed P-frame with diamond ME (`P_L0_16x16`), exact `P_Skip`, `I_16x16`/`I_4x4` intra fallback,
+    Section 8.7 in-loop deblocking, and optional `JobPool` multi-slice row-group encoding when `num_slices > 1` (`#070`)."""
     var w = max(2, width & (~1))
     var h = max(2, height & (~1))
     var mb_w = (w + 15) // 16
@@ -4509,6 +4997,84 @@ def _encode_h264_p_frame_recon(
     var ref_y = prev_y.copy() if len(prev_y) == pw * ph else List[UInt8](length=pw * ph, fill=UInt8(128))
     var ref_cb = prev_cb.copy() if len(prev_cb) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
     var ref_cr = prev_cr.copy() if len(prev_cr) == cw * ch else List[UInt8](length=cw * ch, fill=UInt8(128))
+
+    var eff_slices = max(1, min(mb_h, num_slices))
+    if eff_slices > 1:
+        var parts = _h264_partition_row_slices(mb_h, eff_slices)
+        var ctx = _H264PSliceJobCtx(
+            Int(Pointer(to=y_plane)),
+            Int(Pointer(to=cb_plane)),
+            Int(Pointer(to=cr_plane)),
+            Int(Pointer(to=ref_y)),
+            Int(Pointer(to=ref_cb)),
+            Int(Pointer(to=ref_cr)),
+            mb_w,
+            pw,
+            ph,
+            cw,
+            ch,
+            frame_num,
+            skip_sad_thresh,
+            qp_c,
+            parts[0].copy(),
+            parts[1].copy(),
+        )
+        if pool_addr != 0:
+            ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+            run_parallel_ctx(pool, eff_slices, ctx, _h264_p_slice_worker)
+        else:
+            var ctx_addr = Int(Pointer(to=ctx))
+            for s in range(eff_slices):
+                _h264_p_slice_worker(ctx_addr, s)
+        keep(y_plane)
+        keep(cb_plane)
+        keep(cr_plane)
+        keep(ref_y)
+        keep(ref_cb)
+        keep(ref_cr)
+
+        var recon_y = List[UInt8](length=pw * ph, fill=UInt8(128))
+        var recon_cb = List[UInt8](length=cw * ch, fill=UInt8(128))
+        var recon_cr = List[UInt8](length=cw * ch, fill=UInt8(128))
+        var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
+        var mv_x = List[Int](length=mb_w * mb_h, fill=0)
+        var mv_y = List[Int](length=mb_w * mb_h, fill=0)
+        var is_intra_mb = List[Bool](length=mb_w * mb_h, fill=False)
+        var total_nalu_bytes = 16
+        for s in range(eff_slices):
+            var y0 = ctx.slice_mby0[s] * 16 * pw
+            ref sy = ctx.out_recon_y[s]
+            for i in range(len(sy)):
+                recon_y[y0 + i] = sy[i]
+            var c0 = ctx.slice_mby0[s] * 8 * cw
+            ref scb = ctx.out_recon_cb[s]
+            ref scr = ctx.out_recon_cr[s]
+            for i in range(len(scb)):
+                recon_cb[c0 + i] = scb[i]
+                recon_cr[c0 + i] = scr[i]
+            var n0 = ctx.slice_mby0[s] * 4 * mb_w * 4
+            ref sn = ctx.out_nnz_y[s]
+            for i in range(len(sn)):
+                nnz_y[n0 + i] = sn[i]
+            var mb0 = ctx.slice_mby0[s] * mb_w
+            ref smvx = ctx.out_mv_x[s]
+            ref smvy = ctx.out_mv_y[s]
+            ref sintra = ctx.out_is_intra[s]
+            for i in range(len(smvx)):
+                mv_x[mb0 + i] = smvx[i]
+                mv_y[mb0 + i] = smvy[i]
+                is_intra_mb[mb0 + i] = sintra[i]
+            total_nalu_bytes += 4 + len(ctx.out_nalus[s])
+
+        _h264_deblock_frame(recon_y, recon_cb, recon_cr, mb_w, mb_h, qp_c, is_intra_mb, nnz_y, mv_x, mv_y)
+
+        var sample = List[UInt8](capacity=total_nalu_bytes)
+        for s in range(eff_slices):
+            ref nalu = ctx.out_nalus[s]
+            _append_be32(sample, len(nalu))
+            for i in range(len(nalu)):
+                sample.append(nalu[i])
+        return (sample^, recon_y^, recon_cb^, recon_cr^)
 
     var recon_y = ref_y.copy()
     var recon_cb = ref_cb.copy()
@@ -4666,10 +5232,24 @@ def encode_h264_p_frame(
     frame_num: Int,
     skip_sad_thresh: Int = 96,
     qp: Int = 26,
+    pool_addr: Int = 0,
+    num_slices: Int = 1,
 ) -> List[UInt8]:
-    """Encode a compressed Inter P-slice (`nal_unit_type=1`) using `P_Skip` and `I_16x16` CAVLC macroblocks."""
+    """Encode a compressed Inter P-frame (`nal_unit_type=1`) with optional `JobPool` multi-slice encoding (`#070`)."""
     var res = _encode_h264_p_frame_recon(
-        y_plane, cb_plane, cr_plane, prev_y, cb_plane, cr_plane, width, height, frame_num, skip_sad_thresh, qp
+        y_plane,
+        cb_plane,
+        cr_plane,
+        prev_y,
+        cb_plane,
+        cr_plane,
+        width,
+        height,
+        frame_num,
+        skip_sad_thresh,
+        qp,
+        pool_addr=pool_addr,
+        num_slices=num_slices,
     )
     return res[0].copy()
 

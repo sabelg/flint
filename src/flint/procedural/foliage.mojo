@@ -1832,6 +1832,10 @@ struct EcologyBatchRenderer(Copyable, Movable):
         if bake_atlases:
             self.cache.ensure_species_atlases()
 
+        var profs = List[BotanySpeciesProfile](capacity=4)
+        for r in range(4):
+            profs.append(species_profile_for_biome_role(forest.biome_name, r))
+
         for i in range(len(forest.plants)):
             ref p = forest.plants[i]
             var ab = ecology_age_bin(p.age_years)
@@ -1853,9 +1857,13 @@ struct EcologyBatchRenderer(Copyable, Movable):
                 var pdz = p.z - cam_pos.z
                 var pdist = sqrt(max(Float32(0.0), pdx * pdx + pdy * pdy + pdz * pdz))
                 dissolve_f = max(Float32(0.0), min(Float32(1.0), (pdist - md) / max(Float32(1.0e-4), dd - md)))
+            var role = max(0, min(3, p.species_role))
+            ref prof = profs[role]
+            var light = max(Float32(0.05), min(Float32(1.0), p.light_exposure))
+            var shade_tint = prof.leaf_inner_color * (Float32(1.0) - light) + prof.leaf_outer_color * light
             self.batches[b_idx].instances.append(
                 EcologyInstanceTransform(
-                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, Vec3(1.0, 1.0, 1.0), dissolve_f
+                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, shade_tint, dissolve_f
                 )
             )
         return len(self.batches)

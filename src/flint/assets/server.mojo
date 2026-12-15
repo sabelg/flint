@@ -3202,13 +3202,10 @@ struct AssetServer(Resource, Movable):
             var norm_p = normalize_asset_rel_path(rel_p_raw)
             var rel_p = norm_p[1] if (norm_p[0] and norm_p[1].byte_length() > 0) else rel_p_raw
             var alt_p = Self._assets_prefix_alt(rel_p)
-            # Rescan outgoing dependency edges for modified files so edited manifests/materials/scenes
-            # immediately drop removed dependencies and register newly added ones.
+            # Rescan outgoing dependency edges for modified files; `AssetDepGraph` normalizes `assets/` aliases internally (#068).
             if self.loose_root.byte_length() > 0:
                 var full_changed = self._resolve_loose_disk_path(rel_p, allow_empty=True)
                 self.dep_graph.clear_asset(rel_p)
-                if alt_p.byte_length() > 0:
-                    self.dep_graph.clear_asset(alt_p)
                 if full_changed.byte_length() > 0:
                     self.dep_graph.scan_asset_dependencies(full_changed, rel_p)
             if not reloaded_set.get(rel_p, False):
@@ -3220,10 +3217,6 @@ struct AssetServer(Resource, Movable):
                 elif self._hot_reload_path(rel_p):
                     work_done += 1
             var dependents = self.dep_graph.dependents_of(rel_p)
-            if alt_p.byte_length() > 0:
-                var alt_deps = self.dep_graph.dependents_of(alt_p)
-                for adi in range(len(alt_deps)):
-                    dependents.append(alt_deps[adi])
             for di in range(len(dependents)):
                 var dep_rel = dependents[di]
                 var dep_alt = Self._assets_prefix_alt(dep_rel)

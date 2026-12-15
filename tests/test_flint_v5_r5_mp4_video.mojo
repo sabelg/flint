@@ -12,6 +12,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.jpeg import decode_jpeg
 from flint.core.detmath import quiet_nan
+from flint.core.jobs import JobPool
 from flint.platform.os import file_mode, read_bytes, remove_file
 from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
 from flint.studio.mp4_muxer import (
@@ -19,6 +20,8 @@ from flint.studio.mp4_muxer import (
     H264VbvRateController,
     Mp4StreamWriter,
     _argb_to_bt709_yuv420,
+    _encode_h264_idr_frame_recon,
+    _encode_h264_p_frame_recon,
     _h264_fdct4x4,
     _h264_mc_luma_16x16,
     _h264_sad_16x16_ref,
@@ -27,6 +30,8 @@ from flint.studio.mp4_muxer import (
     decode_alac_frame,
     encode_aac_lc_frame,
     encode_alac_frame,
+    encode_h264_idr_frame,
+    encode_h264_p_frame,
     encode_h264_pps,
     encode_mp4_avc1_bytes,
     encode_mp4_video,
@@ -1244,6 +1249,103 @@ def test_v16f_simd_h264_and_vbv_abr_rate_control() raises:
     assert_true(len(mp4_low_br) < len(mp4_high_br), "VBV low target_bitrate_bps must compress smaller than high target_bitrate_bps")
 
 
+def _count_avcc_nalus_by_type(avcc: List[UInt8], expected_nal_type: Int) -> Int:
+    var count = 0
+    var pos = 0
+    while pos + 4 <= len(avcc):
+        var nlen = (
+            (Int(avcc[pos]) << 24)
+            | (Int(avcc[pos + 1]) << 16)
+            | (Int(avcc[pos + 2]) << 8)
+            | Int(avcc[pos + 3])
+        )
+        pos += 4
+        if nlen <= 0 or pos + nlen > len(avcc):
+            return -1
+        var ntype = Int(avcc[pos]) & 0x1F
+        if ntype == expected_nal_type:
+            count += 1
+        pos += nlen
+    return count if pos == len(avcc) else -1
+
+
+def test_v17f_jobpool_multi_slice_h264_idr_and_p_frames() raises:
+    """#070: Optional `JobPool` multi-slice H.264 row-group encoding in IDR & P frames."""
+    var w = 128
+    var h = 96  # mb_w=8, mb_h=6 -> 4 row slices
+    var fb0 = List[UInt32](length=w * h, fill=UInt32(0xFF000000))
+    var fb1 = List[UInt32](length=w * h, fill=UInt32(0xFF000000))
+    for y in range(h):
+        for x in range(w):
+            var r0 = (x * 5 + y * 3 + 17) & 255
+            var g0 = (x * 2 + y * 7 + 43) & 255
+            var b0 = ((x ^ y) * 3 + 91) & 255
+            fb0[y * w + x] = UInt32(0xFF000000) | (UInt32(r0) << 16) | (UInt32(g0) << 8) | UInt32(b0)
+            # Frame 1: translate pattern by (+4, +2) with local detail so ME + intra + skip all exercise
+            var sx = (x + 4) % w
+            var sy = (y + 2) % h
+            var r1 = (sx * 5 + sy * 3 + 17) & 255
+            var g1 = (sx * 2 + sy * 7 + 43) & 255
+            var b1 = ((sx ^ sy) * 3 + 91) & 255
+            if x >= 80 and y >= 48:
+                r1 = (r1 ^ 0x5A) & 255
+                g1 = (g1 + 60) & 255
+            fb1[y * w + x] = UInt32(0xFF000000) | (UInt32(r1) << 16) | (UInt32(g1) << 8) | UInt32(b1)
+
+    var yuv0 = _argb_to_bt709_yuv420(fb0, w, h)
+    var yuv1 = _argb_to_bt709_yuv420(fb1, w, h)
+
+    # 1. Serial multi-slice IDR vs parallel JobPool multi-slice IDR (must be bit-for-bit identical!)
+    var idr_serial = _encode_h264_idr_frame_recon(
+        yuv0[0], yuv0[1], yuv0[2], w, h, 0, 24, pool_addr=0, num_slices=4
+    )
+    var pool = JobPool()
+    assert_true(pool.start(2), "JobPool(2) must start for multi-slice H.264")
+    var pool_addr = Int(Pointer(to=pool))
+    var idr_par = _encode_h264_idr_frame_recon(
+        yuv0[0], yuv0[1], yuv0[2], w, h, 0, 24, pool_addr=pool_addr, num_slices=4
+    )
+    assert_equal(_count_avcc_nalus_by_type(idr_serial[0], 5), 4, "serial multi-slice IDR must emit 4 slice NALUs")
+    assert_equal(_count_avcc_nalus_by_type(idr_par[0], 5), 4, "JobPool multi-slice IDR must emit 4 slice NALUs")
+    assert_equal(len(idr_serial[0]), len(idr_par[0]), "JobPool IDR bitstream length must match serial multi-slice")
+    for i in range(len(idr_serial[0])):
+        assert_equal(idr_serial[0][i], idr_par[0][i], "JobPool IDR bitstream must be bit-identical to serial")
+    assert_equal(len(idr_serial[1]), len(idr_par[1]))
+    for i in range(len(idr_serial[1])):
+        assert_equal(idr_serial[1][i], idr_par[1][i], "JobPool IDR recon_y must be bit-identical to serial")
+    for i in range(len(idr_serial[2])):
+        assert_equal(idr_serial[2][i], idr_par[2][i], "JobPool IDR recon_cb must match serial")
+        assert_equal(idr_serial[3][i], idr_par[3][i], "JobPool IDR recon_cr must match serial")
+
+    # 2. Serial multi-slice P-frame vs parallel JobPool multi-slice P-frame (bit-for-bit identical!)
+    var p_serial = _encode_h264_p_frame_recon(
+        yuv1[0], yuv1[1], yuv1[2], idr_par[1], idr_par[2], idr_par[3], w, h, 1, 96, 24, pool_addr=0, num_slices=4
+    )
+    var p_par = _encode_h264_p_frame_recon(
+        yuv1[0], yuv1[1], yuv1[2], idr_par[1], idr_par[2], idr_par[3], w, h, 1, 96, 24, pool_addr=pool_addr, num_slices=4
+    )
+    assert_equal(_count_avcc_nalus_by_type(p_serial[0], 1), 4, "serial multi-slice P must emit 4 slice NALUs")
+    assert_equal(_count_avcc_nalus_by_type(p_par[0], 1), 4, "JobPool multi-slice P must emit 4 slice NALUs")
+    assert_equal(len(p_serial[0]), len(p_par[0]), "JobPool P bitstream length must match serial multi-slice")
+    for i in range(len(p_serial[0])):
+        assert_equal(p_serial[0][i], p_par[0][i], "JobPool P bitstream must be bit-identical to serial")
+    for i in range(len(p_serial[1])):
+        assert_equal(p_serial[1][i], p_par[1][i], "JobPool P recon_y must be bit-identical to serial")
+    for i in range(len(p_serial[2])):
+        assert_equal(p_serial[2][i], p_par[2][i], "JobPool P recon_cb must match serial")
+        assert_equal(p_serial[3][i], p_par[3][i], "JobPool P recon_cr must match serial")
+
+    # Public wrapper forwarding check
+    var idr_wrap = encode_h264_idr_frame(yuv0[0], yuv0[1], yuv0[2], w, h, 0, 24, pool_addr=pool_addr, num_slices=3)
+    assert_equal(_count_avcc_nalus_by_type(idr_wrap, 5), 3, "encode_h264_idr_frame wrapper must forward num_slices")
+    var p_wrap = encode_h264_p_frame(
+        yuv1[0], yuv1[1], yuv1[2], idr_par[1], w, h, 2, 96, 24, pool_addr=pool_addr, num_slices=3
+    )
+    assert_equal(_count_avcc_nalus_by_type(p_wrap, 1), 3, "encode_h264_p_frame wrapper must forward num_slices")
+
+    pool.stop()
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -1267,4 +1369,6 @@ def main() raises:
     print("[PASS] test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse")
     test_v16f_simd_h264_and_vbv_abr_rate_control()
     print("[PASS] test_v16f_simd_h264_and_vbv_abr_rate_control")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (11/11)")
+    test_v17f_jobpool_multi_slice_h264_idr_and_p_frames()
+    print("[PASS] test_v17f_jobpool_multi_slice_h264_idr_and_p_frames")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (12/12)")

@@ -18,7 +18,7 @@ from flint.assets.city_gis import (
     wgs84_to_enu,
 )
 from flint.assets.glb_writer import encode_native_glb
-from flint.assets.model import NativeModel
+from flint.assets.model import NativeMesh, NativeModel
 from flint.camera.spline_sequencer import (
     apply_velocity_motion_blur,
     build_waterfront_flyover_path,
@@ -41,15 +41,15 @@ from flint.procedural.arch_kit import (
     CGA_FACADE_WALL_Z_M,
     CGA_FACADE_WINDOWBOX_OFFSET_M,
 )
-from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterResult
+from flint.procedural.biome_scatter import BiomeInstance, BiomeLayerRule, BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.foliage import (
     EcologyBatchRenderer,
     eval_foliage_lod_dither_fade,
     eval_trample_stamp_spatial_offset,
 )
-from flint.procedural.forest_succession import PLANT_LOD_DISSOLVE
-from flint.procedural.shapes import box
-from flint.procedural.terrain_graph import PagedTerrainTile
+from flint.procedural.forest_succession import ForestSuccessionResult, PLANT_LOD_DISSOLVE, PlantInstance
+from flint.procedural.shapes import box, grid
+from flint.procedural.terrain_graph import PagedTerrainAtlas, PagedTerrainTile
 from flint.sketch.guest import Stage3D as GuestStage
 from flint.sketch.host import SketchHostBridgeResource, SketchHostContext
 from flint.procedural.urban_twilight import (
@@ -556,18 +556,22 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     assert_equal(eco.batches.cache.assets[0].impostor_dim, 512)
     var saw_warm_leaf = False
     var saw_cool_imp = False
+    assert_equal(len(eco.active_instance_tints), len(eco.active_entities))
     for ei in range(len(eco.active_entities)):
         var mrc_opt = stage.app.world.get_ptr[MeshRendererComponent](eco.active_entities[ei])
         if mrc_opt:
-            var mid = mrc_opt.value()[unsafe_offset=0].material_id
-            if mid >= 0 and mid < len(ren_mut.materials):
-                var bc = ren_mut.materials[mid].base_color
-                if bc.x > bc.y * Float32(1.15) and bc.x > bc.z * Float32(2.0):
+            var mesh_id = mrc_opt.value()[unsafe_offset=0].mesh_id
+            var itint = eco.active_instance_tints[ei]
+            if mesh_id >= 0 and mesh_id < len(ren_mut.cpu_meshes) and len(ren_mut.cpu_meshes[mesh_id].colors) >= 4:
+                var vr = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[0]))
+                var vg = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[1]))
+                var vb = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[2]))
+                if vr > vg * Float32(1.15) and vr > vb * Float32(2.0) and itint.x > Float32(1.2):
                     saw_warm_leaf = True
-                if bc.z > bc.x * Float32(2.0):
+                if vb > vr * Float32(2.0) and itint.z > Float32(1.2):
                     saw_cool_imp = True
-    assert_true(saw_warm_leaf, "near ecology MESH foliage must propagate EcologyInstanceTransform.tint")
-    assert_true(saw_cool_imp, "far ecology IMPOSTOR material must propagate EcologyInstanceTransform.tint")
+    assert_true(saw_warm_leaf, "near ecology MESH foliage must propagate EcologyInstanceTransform.tint via vertex/instance data")
+    assert_true(saw_cool_imp, "far ecology IMPOSTOR mesh must propagate EcologyInstanceTransform.tint via vertex/instance data")
 
     # 3. #067 Pure-Mojo HTTP/1.1 + Tls13Session `206 Partial Content` 3D Tiles Fetcher
     var cube_model = NativeModel()
@@ -867,6 +871,98 @@ def test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge() raises:
     host.shutdown()
 
 
+def test_v17f_block_lod_diagonal_shade_tint_zero_clone_and_scatter_biome() raises:
+    # 1. #077 PagedTerrainAtlas.build_block_lod_mesh odd-odd morph matches (h01 + h10) * 0.5 diagonal
+    var atlas = PagedTerrainAtlas(tiles_x=2, tiles_z=2, tile_core=8, halo=1, cell_size=Float32(2.0))
+    var tile_span = Float32(atlas.tile_core) * atlas.cell_size
+    for tz in range(atlas.tiles_z):
+        for tx in range(atlas.tiles_x):
+            var ti = atlas.tile_index(tx, tz)
+            ref tile = atlas.tiles[ti]
+            for bz in range(tile.stride):
+                for bx in range(tile.stride):
+                    var wx = atlas.origin.x + Float32(tx) * tile_span + Float32(bx - tile.halo) * atlas.cell_size
+                    var wz = atlas.origin.z + Float32(tz) * tile_span + Float32(bz - tile.halo) * atlas.cell_size
+                    # Saddle surface h(x,z) = 0.25*x + 0.25*z + 0.125*x*z where (h01+h10)/2 != (h00+h10+h01+h11)/4
+                    tile.heights[tile.buf_idx(bx, bz)] = (
+                        Float32(0.25) * wx + Float32(0.25) * wz + Float32(0.125) * wx * wz
+                    )
+    var blk_base = atlas.build_block_lod_mesh(0, 0, span_tiles=2, lod_level=1, morph_factor=Float32(0.0))
+    var blk_morph = atlas.build_block_lod_mesh(0, 0, span_tiles=2, lod_level=1, morph_factor=Float32(1.0))
+    # quads_x = quads_z = 8 -> nx = 9, odd-odd vertex (ix=1, iz=1) at index 1*9 + 1 = 10
+    var nx = 9
+    var h01 = blk_base.positions[(2 * nx + 0) * 3 + 1]
+    var h10 = blk_base.positions[(0 * nx + 2) * 3 + 1]
+    var h00 = blk_base.positions[(0 * nx + 0) * 3 + 1]
+    var h11 = blk_base.positions[(2 * nx + 2) * 3 + 1]
+    var expected_diag = (h01 + h10) * Float32(0.5)
+    var wrong_avg4 = (h00 + h10 + h01 + h11) * Float32(0.25)
+    assert_true(abs(expected_diag - wrong_avg4) > Float32(0.5), "saddle test must separate diag vs 4-corner avg")
+    var morphed_y = blk_morph.positions[(1 * nx + 1) * 3 + 1]
+    assert_true(
+        abs(morphed_y - expected_diag) < Float32(1.0e-3),
+        "PagedTerrainAtlas.build_block_lod_mesh odd-odd morph must match (h01 + h10) * 0.5",
+    )
+
+    # 2. #079 EcologyBatchRenderer.build_batches(ForestSuccessionResult) computes light_exposure shade tint
+    var forest = ForestSuccessionResult("temperate")
+    forest.plants.append(PlantInstance(Float32(0.0), Float32(0.0), Float32(5.0), Float32(1.0), Float32(0.0), 0, 1, 0, Float32(45.0), Float32(3.0), Float32(1.0)))
+    forest.plants.append(PlantInstance(Float32(4.0), Float32(0.0), Float32(5.0), Float32(1.0), Float32(0.0), 0, 1, 0, Float32(45.0), Float32(3.0), Float32(0.1)))
+    var ebr = EcologyBatchRenderer()
+    assert_true(ebr.build_batches(forest, Vec3(0.0, 2.0, 0.0), Float32(80.0), Float32(120.0), 42, False) >= 1)
+    assert_equal(len(ebr.batches[0].instances), 2)
+    var sun_t = ebr.batches[0].instances[0].tint
+    var shade_t = ebr.batches[0].instances[1].tint
+    assert_true(
+        abs(sun_t.x - shade_t.x) + abs(sun_t.y - shade_t.y) + abs(sun_t.z - shade_t.z) > Float32(0.02),
+        "EcologyBatchRenderer(ForestSuccessionResult) must modulate shade tint by light_exposure",
+    )
+
+    # 3. #079 Zero tint material cloning across diverse tints + Stage3D.scatter_biome unified on _EcologyStreamEntry
+    var stage = Stage3D(width=96, height=64, headless=True, tier=0)
+    var sc_div = BiomeScatterResult()
+    for k in range(6):
+        var fk = Float32(k)
+        sc_div.instances.append(
+            BiomeInstance(
+                Vec3(fk * Float32(3.0), Float32(0.0), Float32(10.0) + fk * Float32(2.0)),
+                Quat.identity(),
+                Vec3(1.0, 1.0, 1.0),
+                0, 0, -1,
+                Vec3(Float32(0.4) + fk * Float32(0.2), Float32(0.9) - fk * Float32(0.08), Float32(0.3) + fk * Float32(0.15)),
+                Vec3(0.0, 1.0, 0.0),
+                Float32(45.0), Float32(2.0), Float32(0.2) + fk * Float32(0.15), 0,
+            )
+        )
+    var eco = _EcologyStreamEntry(202, "temperate", sc_div^, EcologyBatchRenderer(), Float32(40.0), Float32(80.0), 42)
+    ref ren = stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+    _update_ecology_stream(eco, Vec3(0.0, 2.0, 0.0), stage.app.world, ren)
+    var mats_after_first = len(ren.materials)
+    for k in range(len(eco.scatter.instances)):
+        var fk = Float32(k)
+        eco.scatter.instances[k].tint = Vec3(Float32(1.5) - fk * Float32(0.15), Float32(0.4) + fk * Float32(0.1), Float32(1.2) - fk * Float32(0.1))
+    eco.dirty = True
+    _update_ecology_stream(eco, Vec3(0.0, 2.0, 6.0), stage.app.world, ren)
+    assert_equal(len(ren.materials), mats_after_first, "zero material cloning when ecology instance tints change")
+
+    # Stage3D.scatter_biome routes cleanly through _EcologyStreamEntry
+    var surf = grid(Float32(32.0), Float32(32.0), 4, 4)
+    var graph = BiomeScatterGraph(seed=77)
+    var layer = BiomeLayerRule.make("oak_layer", 0, target_count=8, exclusion_radius=Float32(1.5))
+    _ = graph.add_layer(layer^)
+    var lmeshes = List[NativeMesh]()
+    lmeshes.append(box(Float32(1.0), Float32(2.0), Float32(1.0)))
+    var lmats = List[StageMaterial]()
+    lmats.append(StageMaterial.pbr(Vec3(0.3, 0.55, 0.25)))
+    var sb_res = stage.scatter_biome(graph, surf, lmeshes, lmats)
+    assert_equal(len(sb_res[0]), 1)
+    assert_true(sb_res[0][0] >= 0, "scatter_biome must return valid _EcologyStreamEntry handle")
+    ref st_after = stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_equal(len(st_after.ecology_streams), 1, "scatter_biome must register a live _EcologyStreamEntry")
+    assert_true(len(st_after.ecology_streams[0].active_entities) > 0)
+    stage.app.shutdown()
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
@@ -876,4 +972,5 @@ def main() raises:
     test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206()
     test_v14f_terrain_eviction_morph_and_clipped_windowboxes()
     test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge()
-    print("[PASS] test_flint_v5_city_world (8/8 tests)")
+    test_v17f_block_lod_diagonal_shade_tint_zero_clone_and_scatter_biome()
+    print("[PASS] test_flint_v5_city_world (9/9 tests)")

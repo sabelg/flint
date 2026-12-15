@@ -276,6 +276,7 @@ def encode_native_glb(
     draco_pos_bits: Int = 14,
     draco_norm_bits: Int = 10,
     draco_uv_bits: Int = 12,
+    draco_edgebreaker: Bool = False,
 ) -> List[UInt8]:
     """Serialize a NativeModel (meshes, nodes, materials, textures, skins, morphs + morph tangents,
     animations, cameras, punctual lights, material variants, and KHR material extensions) into a
@@ -405,17 +406,32 @@ def encode_native_glb(
         var tang_acc = -1
         var uv1_acc = -1
         var col_acc = -1
+        var jnt0_acc = -1
+        var wgt0_acc = -1
         var idx_acc = -1
         var draco_ext_json = String("")
+        var draco_encoded_skin = False
 
+        var has_valid_skin = (
+            len(mesh.joints) == vcount * 4
+            and len(mesh.weights) == vcount * 4
+            and len(mesh.joints_extra) == 0
+        )
         var use_draco = (
             compress_draco
-            and len(mesh.joints) == 0
-            and len(mesh.weights) == 0
-            and mesh.morph_count == 0
+            and (len(mesh.joints) == 0 and len(mesh.weights) == 0 or has_valid_skin)
+            and len(mesh.joints_extra) == 0
         )
         if use_draco:
-            var drc_bytes = encode_draco_mesh(mesh, draco_pos_bits, draco_norm_bits, draco_uv_bits)
+            # Preserve exact vertex order when glTF morph targets are attached; otherwise honor `draco_edgebreaker`
+            var eff_eb = draco_edgebreaker and mesh.morph_count == 0
+            var drc_bytes = encode_draco_mesh(
+                mesh,
+                draco_pos_bits,
+                draco_norm_bits,
+                draco_uv_bits,
+                use_edgebreaker=eff_eb,
+            )
             if len(drc_bytes) > 0:
                 pad4(bin_data, 0)
                 var drc_off = len(bin_data)
@@ -474,6 +490,13 @@ def encode_native_glb(
                             '{"componentType": 5121, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
                         )
                         drc_attrs += ', "COLOR_0": 3'
+                if has_valid_skin:
+                    jnt0_acc = len(accessors)
+                    accessors.append('{"componentType": 5123, "count": ' + String(vcount) + ', "type": "VEC4"}')
+                    wgt0_acc = len(accessors)
+                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC4"}')
+                    drc_attrs += ', "JOINTS_0": 4, "WEIGHTS_0": 5'
+                    draco_encoded_skin = True
                 var d_icount = (len(mesh.indices) // 3) * 3 if len(mesh.indices) >= 3 else (vcount // 3) * 3
                 idx_acc = len(accessors)
                 accessors.append('{"componentType": 5125, "count": ' + String(d_icount) + ', "type": "SCALAR"}')
@@ -929,7 +952,10 @@ def encode_native_glb(
             attrs += ',"TEXCOORD_1":' + String(uv1_acc)
         if col_acc >= 0:
             attrs += ',"COLOR_0":' + String(col_acc)
-        if mesh.joints or mesh.weights:
+        if draco_encoded_skin and jnt0_acc >= 0 and wgt0_acc >= 0:
+            attrs += ',"JOINTS_0":' + String(jnt0_acc)
+            attrs += ',"WEIGHTS_0":' + String(wgt0_acc)
+        elif mesh.joints or mesh.weights:
             if len(mesh.joints) != vcount * 4 or len(mesh.weights) != vcount * 4:
                 print("[Flint GLB] Incomplete joint indices or weights on primitive", m_idx)
                 return List[UInt8]()
@@ -1406,6 +1432,7 @@ def encode_native_glb_draco(
     pos_bits: Int = 14,
     norm_bits: Int = 10,
     uv_bits: Int = 12,
+    edgebreaker: Bool = False,
 ) -> List[UInt8]:
     """Serialize a NativeModel using Pure-Mojo `KHR_draco_mesh_compression` (#065)."""
     return encode_native_glb(
@@ -1415,6 +1442,7 @@ def encode_native_glb_draco(
         draco_pos_bits=pos_bits,
         draco_norm_bits=norm_bits,
         draco_uv_bits=uv_bits,
+        draco_edgebreaker=edgebreaker,
     )
 
 

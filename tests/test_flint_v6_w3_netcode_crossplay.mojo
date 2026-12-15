@@ -141,10 +141,13 @@ from flint.net.coop_oplog import (
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
     MAX_HLC_DRIFT_MS,
+    OP_CAP_ADMIN_ANY_ENTITY,
     OP_CAP_ALL,
+    OP_CAP_NON_ADMIN,
     OP_CAP_SPAWN,
     OP_CAP_TRANSFORM,
     encode_transform_payload,
+    make_coop_editor_id,
 )
 from flint.net.crypto import AeadKey, constant_time_eq, sha512, zeroize_bytes
 from flint.net.hub import NetHub
@@ -223,6 +226,7 @@ from flint.net.spectator_fanout import (
     CinemaEntityDelta,
     CinemaWorldFrame,
     SpectatorFanoutChannel,
+    unpack_timeline_fork,
     decode_cinema_wire_frame,
 )
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
@@ -3832,6 +3836,120 @@ def test_v16_f_flat_rollback_32bit_dvr_token_and_hitbox_cancel() raises:
     gp_app.shutdown()
 
 
+def test_v17_f_spectator_fork_provision_op_cap_non_admin_and_noise_hs_map() raises:
+    # 1. #093 SpectatorFanoutChannel bounded pending_forks + fork_blob lookup + _sys_net_poll -> RoomDirectoryRelay.provision_room
+    var f_app = EngineApp(AppConfig(worker_threads=0))
+    f_app.add_plugin(NetPlugin())
+    var f_sim = VirtualNetSim(seed=9871, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var vrelay = RoomDirectoryRelay[VirtualEndpoint](f_sim.create_ipv4_peer(0, 9871))
+    f_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_relay(vrelay^)
+
+    var rg_ptr = f_app.resources.get_ptr_mut[ReplicationGraphResource]().value()
+    ref sf = rg_ptr[unsafe_offset=0].spectator_fanout
+    var sid = sf.add_spectator()
+    assert_true(sid >= 1)
+    for tk in range(5):
+        var fr = CinemaWorldFrame(tk, Float64(tk * 50), tk == 0)
+        fr.entities.append(CinemaEntityDelta(UInt16(7), Vec3(Float32(tk), Float32(1.0), Float32(2.0)), Float32(0.5), UInt8(1), UInt8(0)))
+        _ = sf.publish_live_frame(fr^)
+    var fork_snap = sf.fork_spectator_here(sid, remix_seed=UInt32(4242))
+    assert_equal(len(sf.pending_forks), 1, "fork_spectator_here must enqueue pending_forks")
+    var blob_hit = sf.fork_blob(fork_snap.fork_room_code)
+    assert_true(blob_hit[0] and len(blob_hit[1]) > 16, "fork_blob lookup must return packed FFRK bytes")
+    var unpacked = unpack_timeline_fork(blob_hit[1])
+    assert_equal(unpacked.fork_room_code, fork_snap.fork_room_code)
+    assert_equal(unpacked.source_tick, fork_snap.source_tick)
+
+    # Step EngineApp so _sys_net_poll drains pending_forks into RoomDirectoryRelay.provision_room
+    f_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(len(f_app.resources.get_ptr[ReplicationGraphResource]().value()[unsafe_offset=0].spectator_fanout.pending_forks), 0)
+    assert_equal(f_app.resources.get_ptr[ReplicationGraphResource]().value()[unsafe_offset=0].spectator_fanout.total_forks_provisioned, 1)
+    ref relay_after = f_app.resources.get_ptr[NetTransportResource]().value()[unsafe_offset=0].virtual_relays[0]
+    assert_true(relay_after.rooms_created >= 1, "_sys_net_poll must provision forked room on attached virtual_relay")
+    var parsed_code = RoomCode.parse(fork_snap.fork_room_code)
+    assert_true(parsed_code[0])
+    assert_true(relay_after._find_room(parsed_code[1].session_token()) >= 0)
+    f_app.shutdown()
+
+    # 2. #094 OP_CAP_NON_ADMIN default in CoopOpLog.bind_peer_client_id
+    assert_equal(OP_CAP_NON_ADMIN, OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY)
+    var oplog = CoopOpLog(UInt16(1))
+    oplog.enable_anti_cheat(enforce_capabilities=True, enforce_ownership=True)
+    oplog.bind_peer_client_id(UInt16(2), UInt64(2222))
+    assert_equal(oplog.peer_capabilities.get(2, UInt32(0)), OP_CAP_NON_ADMIN)
+    # Peer 2 can edit its own entity, but CANNOT edit Peer 1's entity without explicit OP_CAP_ADMIN_ANY_ENTITY
+    var peer1_ent = make_coop_editor_id(UInt16(1), UInt64(1))
+    var peer2_ent = make_coop_editor_id(UInt16(2), UInt64(1))
+    var op_own = CoopOp(
+        HybridLogicalClock(100, 0, UInt16(2)),
+        EDLT_OP_PATCH_TRANSFORM,
+        0,
+        peer2_ent,
+        0,
+        FIELD_MASK_TRANSFORM_ALL,
+        encode_transform_payload(Vec3(1.0, 2.0, 3.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)),
+    )
+    var op_foreign = CoopOp(
+        HybridLogicalClock(101, 0, UInt16(2)),
+        EDLT_OP_PATCH_TRANSFORM,
+        0,
+        peer1_ent,
+        0,
+        FIELD_MASK_TRANSFORM_ALL,
+        encode_transform_payload(Vec3(9.0, 9.0, 9.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)),
+    )
+    assert_true(oplog.apply_remote_authenticated(op_own, UInt64(2222), 100), "non-admin peer must be allowed to edit own entity")
+    assert_false(oplog.apply_remote_authenticated(op_foreign, UInt64(2222), 101), "non-admin peer must be blocked from editing foreign entity")
+    assert_true(oplog.capability_rejected >= 1)
+
+    # 3. #094 Per-endpoint NetHub.noise_client_hs: concurrent handshakes + UDP retransmit + TTL expiry
+    var n_sim = VirtualNetSim(seed=9880, one_way_latency_ms=2.0, jitter_ms=0.0, loss_rate=0.0)
+    var c_tr = n_sim.create_ipv4_peer(1, 9880)
+    var s1_tr = n_sim.create_ipv4_peer(2, 9881)
+    var s2_tr = n_sim.create_ipv4_peer(3, 9882)
+    var s1_ep = s1_tr.local_endpoint()
+    var s2_ep = s2_tr.local_endpoint()
+    var dead_ep = NetEndpoint.ipv4(10, 0, 0, 99, 9883)
+    var c_hub = NetHub[VirtualEndpoint](c_tr^, accept=False)
+    var s1_hub = NetHub[VirtualEndpoint](s1_tr^, accept=True)
+    var s2_hub = NetHub[VirtualEndpoint](s2_tr^, accept=True)
+    var c_priv = List[UInt8](length=32, fill=UInt8(0x11))
+    var s1_priv = List[UInt8](length=32, fill=UInt8(0x22))
+    var s2_priv = List[UInt8](length=32, fill=UInt8(0x33))
+    assert_true(s1_hub.enable_noise_pfs_handshake(s1_priv, pattern=NOISE_PATTERN_XX, require_cookie=False))
+    assert_true(s2_hub.enable_noise_pfs_handshake(s2_priv, pattern=NOISE_PATTERN_XX, require_cookie=False))
+    c_hub.noise_client_retransmit_ms = 50.0
+    c_hub.noise_hs_ttl_ms = 200.0
+
+    # Drop first MSG1 to s1 by initiating while loss_rate=1.0, then restore loss_rate=0.0 and start s2 + dead concurrently
+    n_sim._storage[0].loss_rate = 1.0
+    assert_true(c_hub.begin_noise_pfs_connect(s1_ep, c_priv, client_id=101, pattern=NOISE_PATTERN_XX, now_ms=n_sim.now_ms()))
+    assert_true(c_hub.has_pending_noise_handshake(s1_ep))
+    n_sim._storage[0].loss_rate = 0.0
+    assert_true(c_hub.begin_noise_pfs_connect(s2_ep, c_priv, client_id=102, pattern=NOISE_PATTERN_XX, now_ms=n_sim.now_ms()))
+    assert_true(c_hub.begin_noise_pfs_connect(dead_ep, c_priv, client_id=103, pattern=NOISE_PATTERN_XX, now_ms=n_sim.now_ms()))
+    assert_equal(c_hub.pending_noise_client_count(), 3, "per-endpoint noise_client_hs must retain all 3 concurrent handshakes")
+
+    # Step through retransmit + 3-way Noise_XX RTT -> s1 recovers dropped MSG1 while s2 completes concurrently
+    for _ in range(6):
+        n_sim.advance_ms(30.0)
+        c_hub.poll(n_sim.now_ms())
+        s1_hub.poll(n_sim.now_ms())
+        s2_hub.poll(n_sim.now_ms())
+    assert_true(c_hub.noise_client_retransmits >= 1, "client must retransmit unacknowledged Noise MSG1 over UDP")
+    assert_true(s1_hub.noise_pfs_sessions >= 1, "s1 must complete Noise-PFS handshake via UDP retransmission")
+    assert_true(s2_hub.noise_pfs_sessions >= 1, "s2 must complete concurrent Noise-PFS handshake independently")
+    assert_true(c_hub.has_pending_noise_handshake(dead_ep))
+
+    # Advance past TTL -> dead_ep expires and is zeroized/evicted
+    n_sim.advance_ms(250.0)
+    c_hub.poll(n_sim.now_ms())
+    assert_false(c_hub.has_pending_noise_handshake(dead_ep), "expired client Noise handshake must be evicted")
+    assert_equal(c_hub.pending_noise_client_count(), 0)
+    assert_true(c_hub.noise_hs_expired >= 1)
+    _ = n_sim.now_ms()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -3863,4 +3981,6 @@ def main() raises:
     print("[PASS] Round 10 v15-F Cutover: RFC 6347 DTLS 1.2 + Anti-Replay + WebBridgeGateway Return Bridging + Flat Handle RollbackDriver + FCIN v2 32-bit net_id + CameraPlugin Inactive Reset")
     test_v16_f_flat_rollback_32bit_dvr_token_and_hitbox_cancel()
     print("[PASS] Round 11 v16-F Cutover: Flat RollbackWorld Bypass + Zero-Copy SnapshotReader + 32-Bit DVR/Yaw/RoomToken + Hitbox Cancel")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v17_f_spectator_fork_provision_op_cap_non_admin_and_noise_hs_map()
+    print("[PASS] Round 12 v17-F Cutover: Spectator Fork Queue -> Relay Provision, OP_CAP_NON_ADMIN Default & Per-Endpoint Noise Handshake Map + Retransmit/TTL")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

@@ -24,6 +24,7 @@ comptime DMG_LIGHTNING: Int = 3
 comptime DMG_TRUE: Int = 4
 comptime DMG_TYPE_COUNT: Int = 5
 comptime MAX_DAMAGE_EVENTS: Int = 256
+comptime COMBAT_HIT_DEDUP_SLOTS: Int = 8
 
 
 @always_inline
@@ -84,7 +85,7 @@ struct CombatStateComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "CombatStateComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GCBT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var hp: Float32
     var max_hp: Float32
@@ -102,6 +103,9 @@ struct CombatStateComponent(SerializableComponent):
     var is_dead: Bool
     var team: Int
     var last_hit_attack_id: UInt64
+    var recent_hit_attackers: SIMD[DType.int32, 8]
+    var recent_hit_attack_ids: SIMD[DType.uint64, 8]
+    var recent_hit_cursor: Int
     var damage_table: DamageTable
 
     def __init__(
@@ -128,7 +132,36 @@ struct CombatStateComponent(SerializableComponent):
         self.is_dead = False
         self.team = team
         self.last_hit_attack_id = UInt64(0)
+        self.recent_hit_attackers = SIMD[DType.int32, 8](0)
+        self.recent_hit_attack_ids = SIMD[DType.uint64, 8](0)
+        self.recent_hit_cursor = 0
         self.damage_table = DamageTable()
+
+    def has_recent_hit(self, attacker_id: Int, attack_id: UInt64) -> Bool:
+        """Returns True if `(attacker_id, attack_id)` is present in the 8-slot dedup ring."""
+        if attack_id == UInt64(0):
+            return False
+        var aid32 = Int32(attacker_id)
+        for i in range(COMBAT_HIT_DEDUP_SLOTS):
+            if self.recent_hit_attack_ids[i] == attack_id and self.recent_hit_attackers[i] == aid32:
+                return True
+        return False
+
+    def record_recent_hit(mut self, attacker_id: Int, attack_id: UInt64):
+        """Records `(attacker_id, attack_id)` into the 8-slot dedup ring (and syncs `last_hit_attack_id`)."""
+        self.last_hit_attack_id = attack_id
+        if attack_id == UInt64(0):
+            return
+        var slot = self.recent_hit_cursor & (COMBAT_HIT_DEDUP_SLOTS - 1)
+        self.recent_hit_attackers[slot] = Int32(attacker_id)
+        self.recent_hit_attack_ids[slot] = attack_id
+        self.recent_hit_cursor = (slot + 1) & (COMBAT_HIT_DEDUP_SLOTS - 1)
+
+    def clear_recent_hits(mut self):
+        self.recent_hit_attackers = SIMD[DType.int32, 8](0)
+        self.recent_hit_attack_ids = SIMD[DType.uint64, 8](0)
+        self.recent_hit_cursor = 0
+        self.last_hit_attack_id = UInt64(0)
 
     def write_bin(self, mut out: BlobWriter):
         out.f32(self.hp)
@@ -148,6 +181,10 @@ struct CombatStateComponent(SerializableComponent):
         out.integer(self.team)
         out.u64(self.last_hit_attack_id)
         self.damage_table.write_bin(out)
+        out.integer(self.recent_hit_cursor & (COMBAT_HIT_DEDUP_SLOTS - 1))
+        for i in range(COMBAT_HIT_DEDUP_SLOTS):
+            out.integer(Int(self.recent_hit_attackers[i]))
+            out.u64(self.recent_hit_attack_ids[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -169,6 +206,11 @@ struct CombatStateComponent(SerializableComponent):
         c.team = reader.integer()
         c.last_hit_attack_id = reader.u64()
         c.damage_table = DamageTable.read_bin(reader)
+        if version >= 2:
+            c.recent_hit_cursor = reader.integer() & (COMBAT_HIT_DEDUP_SLOTS - 1)
+            for i in range(COMBAT_HIT_DEDUP_SLOTS):
+                c.recent_hit_attackers[i] = Int32(reader.integer())
+                c.recent_hit_attack_ids[i] = reader.u64()
         return c^
 
     def write_json(self) -> String:
@@ -189,7 +231,18 @@ struct CombatStateComponent(SerializableComponent):
         s += ',"is_dead":' + ("true" if self.is_dead else "false")
         s += ',"team":' + String(self.team)
         s += ',"last_hit_attack_id":' + String(self.last_hit_attack_id)
-        s += ',"damage_table":{"multipliers":['
+        s += ',"recent_hit_cursor":' + String(self.recent_hit_cursor & (COMBAT_HIT_DEDUP_SLOTS - 1))
+        s += ',"recent_hit_attackers":['
+        for i in range(COMBAT_HIT_DEDUP_SLOTS):
+            if i > 0:
+                s += ","
+            s += String(Int(self.recent_hit_attackers[i]))
+        s += '],"recent_hit_attack_ids":['
+        for i in range(COMBAT_HIT_DEDUP_SLOTS):
+            if i > 0:
+                s += ","
+            s += String(self.recent_hit_attack_ids[i])
+        s += '],"damage_table":{"multipliers":['
         for i in range(DMG_TYPE_COUNT):
             if i > 0:
                 s += ","
@@ -218,6 +271,17 @@ struct CombatStateComponent(SerializableComponent):
         c.is_dead = doc.boolean(doc.object_get(node, "is_dead"), False)
         c.team = doc.integer(doc.object_get(node, "team"), 0)
         c.last_hit_attack_id = doc.u64(doc.object_get(node, "last_hit_attack_id"), UInt64(0))
+        c.recent_hit_cursor = doc.integer(doc.object_get(node, "recent_hit_cursor"), 0) & (COMBAT_HIT_DEDUP_SLOTS - 1)
+        var r_att = doc.object_get(node, "recent_hit_attackers")
+        if r_att >= 0:
+            var rn = min(COMBAT_HIT_DEDUP_SLOTS, doc.array_size(r_att))
+            for i in range(rn):
+                c.recent_hit_attackers[i] = Int32(doc.integer(doc.at(r_att, i), 0))
+        var r_ids = doc.object_get(node, "recent_hit_attack_ids")
+        if r_ids >= 0:
+            var rn = min(COMBAT_HIT_DEDUP_SLOTS, doc.array_size(r_ids))
+            for i in range(rn):
+                c.recent_hit_attack_ids[i] = doc.u64(doc.at(r_ids, i), UInt64(0))
         var dt_node = doc.object_get(node, "damage_table")
         if dt_node >= 0:
             var m_arr = doc.object_get(dt_node, "multipliers")
@@ -508,7 +572,7 @@ def evaluate_combat_hit(
         return (False, ev)
     if defender_state.iframe_ticks > 0:
         return (False, ev)
-    if hitbox.attack_id != UInt64(0) and defender_state.last_hit_attack_id == hitbox.attack_id:
+    if defender_state.has_recent_hit(attacker_id, hitbox.attack_id):
         return (False, ev)
 
     var delta = hurtbox_world_pos - hitbox_world_pos
@@ -528,7 +592,7 @@ def evaluate_combat_hit(
     defender_state.hp = max(Float32(0.0), defender_state.hp - final_dmg)
     defender_state.poise = max(Float32(0.0), defender_state.poise - p_dmg)
     defender_state.poise_regen_delay_ticks = 30
-    defender_state.last_hit_attack_id = hitbox.attack_id
+    defender_state.record_recent_hit(attacker_id, hitbox.attack_id)
     defender_state.iframe_ticks = max(defender_state.iframe_ticks, hitbox.iframe_grant_ticks)
     defender_state.hitstop_ticks = max(defender_state.hitstop_ticks, hitbox.hitstop_ticks)
     attacker_state.hitstop_ticks = max(attacker_state.hitstop_ticks, hitbox.hitstop_ticks)

@@ -2314,12 +2314,10 @@ struct PagedTerrainAtlas(Copyable, Movable):
                 var odd_z = (iz & 1) != 0 and iz > 0 and iz < nz - 1
                 var dh = Float32(0.0)
                 if odd_x and odd_z:
-                    var parent_h = (
-                        hs[(iz - 1) * nx + (ix - 1)]
-                        + hs[(iz - 1) * nx + (ix + 1)]
-                        + hs[(iz + 1) * nx + (ix - 1)]
-                        + hs[(iz + 1) * nx + (ix + 1)]
-                    ) * Float32(0.25)
+                    # Match the coarse quad triangulation diagonal (i01=(ix-1, iz+1), i10=(ix+1, iz-1))
+                    var h01 = hs[(iz + 1) * nx + (ix - 1)]
+                    var h10 = hs[(iz - 1) * nx + (ix + 1)]
+                    var parent_h = (h01 + h10) * Float32(0.5)
                     dh = parent_h - hs[iz * nx + ix]
                 elif odd_x:
                     var parent_h = (hs[iz * nx + (ix - 1)] + hs[iz * nx + (ix + 1)]) * Float32(0.5)

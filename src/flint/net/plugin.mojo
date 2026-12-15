@@ -2509,6 +2509,26 @@ def _sys_net_poll(
         if rg_opt:
             _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_virtual_bridges[bi])
         _ = tr.ws_virtual_bridges[bi].poll()
+    # Drain queued spectator 'Fork Here' snapshots into attached RoomDirectoryRelays (`#093`)
+    if (
+        rg_opt
+        and len(rg_opt.value()[unsafe_offset=0].spectator_fanout.pending_forks) > 0
+        and (len(tr.directory_relays) > 0 or len(tr.virtual_relays) > 0)
+    ):
+        var forks = rg_opt.value()[unsafe_offset=0].spectator_fanout.drain_pending_forks()
+        for fi in range(len(forks)):
+            var parsed = RoomCode.parse(forks[fi].fork_room_code)
+            if not parsed[0]:
+                continue
+            var provisioned_any = False
+            for ri in range(len(tr.directory_relays)):
+                if tr.directory_relays[ri].provision_room(parsed[1], now_ms=cfg.now_ms) >= 0:
+                    provisioned_any = True
+            for ri in range(len(tr.virtual_relays)):
+                if tr.virtual_relays[ri].provision_room(parsed[1], now_ms=cfg.now_ms) >= 0:
+                    provisioned_any = True
+            if provisioned_any:
+                rg_opt.value()[unsafe_offset=0].spectator_fanout.total_forks_provisioned += 1
     # Live matchmaking queue polling & shard-weighted room provisioning (`#093`)
     if len(tr.matchmaking.tickets) > 0:
         var now_sec = cfg.now_ms * 0.001

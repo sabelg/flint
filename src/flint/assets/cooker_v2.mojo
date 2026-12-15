@@ -2090,10 +2090,19 @@ struct AssetDepGraph(Copyable, Movable):
                 return
         lst.append(item)
 
+    @staticmethod
+    def _norm_dep_key(path: String) -> String:
+        """Canonicalizes path and strips leading `assets/` prefix aliases so `assets/x` and `x` unify (#068)."""
+        var c = canonicalize_asset_rel_path(path)
+        while c.startswith("assets/") and c.byte_length() > 7:
+            var stripped = String(c[byte=7:])
+            c = stripped^
+        return c^
+
     def add_edge(mut self, asset_rel: String, dep_rel: String):
         """Records that canonical `asset_rel` depends on canonical `dep_rel`."""
-        var c_asset = canonicalize_asset_rel_path(asset_rel)
-        var c_dep = canonicalize_asset_rel_path(dep_rel)
+        var c_asset = Self._norm_dep_key(asset_rel)
+        var c_dep = Self._norm_dep_key(dep_rel)
         if c_asset.byte_length() == 0 or c_dep.byte_length() == 0 or c_asset == c_dep:
             return
         var fwd = self.edges.get(c_asset)
@@ -2108,7 +2117,7 @@ struct AssetDepGraph(Copyable, Movable):
 
     def clear_asset(mut self, asset_rel: String):
         """Removes all outgoing dependency edges for canonical `asset_rel` (keeping reverse edges consistent)."""
-        var c_asset = canonicalize_asset_rel_path(asset_rel)
+        var c_asset = Self._norm_dep_key(asset_rel)
         var old_opt = self.edges.get(c_asset)
         if not old_opt:
             return
@@ -2127,13 +2136,13 @@ struct AssetDepGraph(Copyable, Movable):
         self.edges[c_asset] = List[String]()
 
     def dependencies_of(self, asset_rel: String) -> List[String]:
-        var c_asset = canonicalize_asset_rel_path(asset_rel)
+        var c_asset = Self._norm_dep_key(asset_rel)
         var hit = self.edges.get(c_asset)
         return hit.value().copy() if hit else List[String]()
 
     def dependents_of(self, dep_rel: String) -> List[String]:
         """BFS transitive closure of all assets affected when canonical `dep_rel` changes."""
-        var c_dep = canonicalize_asset_rel_path(dep_rel)
+        var c_dep = Self._norm_dep_key(dep_rel)
         var visited = Dict[String, Bool]()
         var queue = List[String]()
         var out = List[String]()
@@ -2158,18 +2167,21 @@ struct AssetDepGraph(Copyable, Movable):
     def scan_asset_dependencies(mut self, full_path: String, rel_path: String):
         """Extracts and updates direct dependency edges for `rel_path` (`.flmeta`, `.gltf`,
         `.flmat`, `.flprefab`, `.flscn`, `.flanim`)."""
-        self.clear_asset(rel_path)
-        if not rel_path.endswith(".flmeta"):
-            self.add_edge(rel_path, rel_path + ".flmeta")
+        var clean_rel = Self._norm_dep_key(rel_path)
+        self.clear_asset(clean_rel)
+        if clean_rel.byte_length() == 0:
+            return
+        if not clean_rel.endswith(".flmeta"):
+            self.add_edge(clean_rel, clean_rel + ".flmeta")
         if full_path.byte_length() == 0:
             return
         if (
-            rel_path.endswith(".gltf")
-            or rel_path.endswith(".flmat")
-            or rel_path.endswith(".flprefab")
-            or rel_path.endswith(".flscn")
-            or rel_path.endswith(".flanim")
-            or rel_path.endswith(".flmodel")
+            clean_rel.endswith(".gltf")
+            or clean_rel.endswith(".flmat")
+            or clean_rel.endswith(".flprefab")
+            or clean_rel.endswith(".flscn")
+            or clean_rel.endswith(".flanim")
+            or clean_rel.endswith(".flmodel")
         ):
             var raw = read_bytes(full_path)
             if len(raw) == 0:
@@ -2177,26 +2189,26 @@ struct AssetDepGraph(Copyable, Movable):
             var doc = parse_json(raw)
             if not doc.valid:
                 return
-            if rel_path.endswith(".gltf"):
+            if clean_rel.endswith(".gltf"):
                 var buffers = doc.object_get(doc.root, "buffers")
                 for i in range(doc.array_size(buffers)):
                     var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
-                    var resolved = _dep_join_rel(rel_path, uri)
+                    var resolved = _dep_join_rel(clean_rel, uri)
                     if resolved.byte_length() > 0:
-                        self.add_edge(rel_path, resolved)
+                        self.add_edge(clean_rel, resolved)
                 var images = doc.object_get(doc.root, "images")
                 for i in range(doc.array_size(images)):
                     var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
-                    var resolved = _dep_join_rel(rel_path, uri)
+                    var resolved = _dep_join_rel(clean_rel, uri)
                     if resolved.byte_length() > 0:
-                        self.add_edge(rel_path, resolved)
+                        self.add_edge(clean_rel, resolved)
             else:
                 var refs = List[String]()
                 _collect_json_asset_refs(doc, doc.root, refs)
                 for i in range(len(refs)):
-                    var resolved = _dep_join_rel(rel_path, refs[i])
+                    var resolved = _dep_join_rel(clean_rel, refs[i])
                     if resolved.byte_length() > 0:
-                        self.add_edge(rel_path, resolved)
+                        self.add_edge(clean_rel, resolved)
 
     def edge_count(self) -> Int:
         var total = 0

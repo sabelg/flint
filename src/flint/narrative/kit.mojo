@@ -375,6 +375,10 @@ struct ItemDef(Copyable, Movable):
     var name: String
     var max_stack: Int
     var value: Int
+    var grid_w: Int
+    var grid_h: Int
+    var weight: Float32
+    var equip_slot: Int
     var tags: List[String]
 
     def __init__(
@@ -383,11 +387,19 @@ struct ItemDef(Copyable, Movable):
         name: String = "",
         max_stack: Int = 99,
         value: Int = 0,
+        grid_w: Int = 1,
+        grid_h: Int = 1,
+        weight: Float32 = Float32(-1.0),
+        equip_slot: Int = -1,
     ):
         self.id = id
         self.name = name
         self.max_stack = max(1, max_stack)
         self.value = max(0, value)
+        self.grid_w = max(1, grid_w)
+        self.grid_h = max(1, grid_h)
+        self.weight = weight
+        self.equip_slot = equip_slot
         self.tags = List[String]()
 
     def __init__(out self, *, copy: Self):
@@ -395,6 +407,10 @@ struct ItemDef(Copyable, Movable):
         self.name = copy.name
         self.max_stack = copy.max_stack
         self.value = copy.value
+        self.grid_w = copy.grid_w
+        self.grid_h = copy.grid_h
+        self.weight = copy.weight
+        self.equip_slot = copy.equip_slot
         self.tags = copy.tags.copy()
 
     def has_tag(self, tag: String) -> Bool:
@@ -402,6 +418,20 @@ struct ItemDef(Copyable, Movable):
             if self.tags[i] == tag:
                 return True
         return False
+
+
+def _parse_equip_slot_name(name: String) -> Int:
+    if name == "weapon":
+        return EQUIP_SLOT_WEAPON
+    if name == "offhand" or name == "shield":
+        return EQUIP_SLOT_OFFHAND
+    if name == "armor":
+        return EQUIP_SLOT_ARMOR
+    if name == "accessory" or name == "ring":
+        return EQUIP_SLOT_ACCESSORY
+    if name == "none":
+        return EQUIP_SLOT_NONE
+    return -1
 
 
 struct ItemDatabase(Copyable, Movable):
@@ -434,11 +464,26 @@ struct ItemDatabase(Copyable, Movable):
                 var n = doc.at(arr, ii)
                 if n < 0 or doc.nodes[n].kind != 5:
                     continue
+                var gw = max(1, doc.integer(doc.object_get(n, "grid_w"), 1))
+                var gh = max(1, doc.integer(doc.object_get(n, "grid_h"), 1))
+                var w_node = doc.object_get(n, "weight")
+                var wt = Float32(doc.number(w_node, -1.0)) if w_node >= 0 else Float32(-1.0)
+                var es_node = doc.object_get(n, "equip_slot")
+                var es = -1
+                if es_node >= 0:
+                    if doc.nodes[es_node].kind == 3:
+                        es = _parse_equip_slot_name(doc.text(es_node, ""))
+                    else:
+                        es = doc.integer(es_node, -1)
                 var it = ItemDef(
                     doc.text(doc.object_get(n, "id"), ""),
                     doc.text(doc.object_get(n, "name"), ""),
                     doc.integer(doc.object_get(n, "max_stack"), 99),
                     doc.integer(doc.object_get(n, "value"), 0),
+                    grid_w=gw,
+                    grid_h=gh,
+                    weight=wt,
+                    equip_slot=es,
                 )
                 var tarr = doc.object_get(n, "tags")
                 if tarr >= 0 and doc.nodes[tarr].kind == 4:
@@ -447,77 +492,6 @@ struct ItemDatabase(Copyable, Movable):
                 self.items.append(it^)
                 loaded += 1
         return loaded
-
-
-struct InventorySlot(Copyable, Movable):
-    var item_id: String
-    var count: Int
-
-    def __init__(out self, item_id: String = "", count: Int = 0):
-        self.item_id = item_id
-        self.count = max(0, count)
-
-    def __init__(out self, *, copy: Self):
-        self.item_id = copy.item_id
-        self.count = copy.count
-
-
-struct Inventory(Copyable, Movable):
-    var capacity: Int
-    var slots: List[InventorySlot]
-
-    def __init__(out self, capacity: Int = 32):
-        self.capacity = max(1, capacity)
-        self.slots = List[InventorySlot]()
-
-    def __init__(out self, *, copy: Self):
-        self.capacity = copy.capacity
-        self.slots = copy.slots.copy()
-
-    def count_item(self, item_id: String) -> Int:
-        var total = 0
-        for i in range(len(self.slots)):
-            if self.slots[i].item_id == item_id:
-                total += self.slots[i].count
-        return total
-
-    def add_item(mut self, db: ItemDatabase, item_id: String, amount: Int) -> Int:
-        """Adds up to `amount` items respecting `max_stack` and `capacity`; returns actual amount added."""
-        if amount <= 0:
-            return 0
-        var idx = db.find_item(item_id)
-        var max_stack = db.items[idx].max_stack if idx >= 0 else 99
-        var rem = amount
-        for i in range(len(self.slots)):
-            if rem <= 0:
-                break
-            if self.slots[i].item_id == item_id and self.slots[i].count < max_stack:
-                var take = min(rem, max_stack - self.slots[i].count)
-                self.slots[i].count += take
-                rem -= take
-        while rem > 0 and len(self.slots) < self.capacity:
-            var take = min(rem, max_stack)
-            self.slots.append(InventorySlot(item_id, take))
-            rem -= take
-        return amount - rem
-
-    def remove_item(mut self, item_id: String, amount: Int) -> Bool:
-        if amount <= 0:
-            return True
-        if self.count_item(item_id) < amount:
-            return False
-        var rem = amount
-        var keep = List[InventorySlot]()
-        for i in range(len(self.slots)):
-            var sl = self.slots[i].copy()
-            if rem > 0 and sl.item_id == item_id:
-                var take = min(rem, sl.count)
-                sl.count -= take
-                rem -= take
-            if sl.count > 0:
-                keep.append(sl^)
-        self.slots = keep^
-        return True
 
 
 # ---------------------------------------------------------------------------
@@ -652,24 +626,30 @@ def compile_items_to_gameplay(db: ItemDatabase, mut catalog: GameplayItemCatalog
         if src.id.byte_length() == 0:
             continue
         var iid = _narrative_item_id_hash(src.id)
-        var equip_slot = EQUIP_SLOT_NONE
-        if src.has_tag("weapon"):
-            equip_slot = EQUIP_SLOT_WEAPON
-        elif src.has_tag("offhand") or src.has_tag("shield"):
-            equip_slot = EQUIP_SLOT_OFFHAND
-        elif src.has_tag("armor"):
-            equip_slot = EQUIP_SLOT_ARMOR
-        elif src.has_tag("accessory") or src.has_tag("ring"):
-            equip_slot = EQUIP_SLOT_ACCESSORY
+        var equip_slot = src.equip_slot
+        if equip_slot < 0:
+            equip_slot = EQUIP_SLOT_NONE
+            if src.has_tag("weapon"):
+                equip_slot = EQUIP_SLOT_WEAPON
+            elif src.has_tag("offhand") or src.has_tag("shield"):
+                equip_slot = EQUIP_SLOT_OFFHAND
+            elif src.has_tag("armor"):
+                equip_slot = EQUIP_SLOT_ARMOR
+            elif src.has_tag("accessory") or src.has_tag("ring"):
+                equip_slot = EQUIP_SLOT_ACCESSORY
         var disp_name = src.name if src.name.byte_length() > 0 else src.id
-        var weight = Float32(0.5) if src.has_tag("light") else Float32(1.0)
+        var weight = (
+            max(Float32(0.0), src.weight)
+            if src.weight >= Float32(0.0)
+            else (Float32(0.5) if src.has_tag("light") else Float32(1.0))
+        )
         catalog.register(
             GameplayItemDef.make(
                 item_id=iid,
                 name=disp_name,
                 max_stack=max(1, src.max_stack),
-                grid_w=1,
-                grid_h=1,
+                grid_w=max(1, src.grid_w),
+                grid_h=max(1, src.grid_h),
                 weight=weight,
                 equip_slot=equip_slot,
             )
