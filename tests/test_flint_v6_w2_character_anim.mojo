@@ -44,6 +44,8 @@ from flint.anim.flanim_ecs import (
 )
 from flint.anim.flrig import (
     FRIG_FOURCC,
+    FRIG_IK_FABRIK,
+    FRIG_IK_ROLE_ARM,
     FRIG_IK_TWO_BONE,
     FRIG_VERSION,
     FrigConstraintDef,
@@ -82,9 +84,10 @@ from flint.anim.graph import (
     parse_anim_graph,
 )
 from flint.anim.helper_joints import HELPER_HALF, HelperJoints
-from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration
+from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration, quat_from_scaled_angle_axis
 from flint.anim.sync import ClipEventInfo, ClipInfo
 from flint.anim.jacobian_ik import (
+    FullBodyIkChain,
     FullBodyIkSolver,
     IkChain,
     IkEffectorTarget,
@@ -212,7 +215,7 @@ from flint.ml.kimodo import (
     KIMODO_TOKEN_DIM,
     KimodoConditioner,
 )
-from flint.ml.kimodo_text import KimodoTextEncoder
+from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.rgbmocap import generate_demo_mocap_take, mocap_take_to_mb_clip
 from flint.procedural.brush_level import BrushLevel
 from flint.render.aaa_skinning_rt import (
@@ -1272,7 +1275,7 @@ def test_round3_v7_character_anim_cutover() raises:
     assert_true(hlim.is_hinge)
     var eff = IkEffectorTarget(2, 0, Vec3(0.0, 0.8, 0.3), Float32(1.0), Quat.identity(), Float32(0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 0.0), Float32(0.0), False, True, Vec3(0.0, 0.8, 1.0), Float32(0.5))
     var effs = List[IkEffectorTarget]()
-    effs.append(eff)
+    effs.append(eff^)
     var fbik = FullBodyIkSolver()
     fbik.add_joint_limit(hlim)
     var sk = SkeletonInstance()
@@ -2294,6 +2297,87 @@ def test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach() raises:
     app_fe.shutdown()
 
 
+def test_v19d_cutover_chain_ik_correctives_and_kimodo_lru() raises:
+    print("  [12/12] v19-D Cutover: Live Chain IK/v4 Codec (#049/#052), Multi-Channel Correctives (#046) & Kimodo Scratch/LRU (#054)...")
+    # 1. #049/#052: Live ECS `_sys_anim_full_body_ik` named FABRIK chain + v4 codec roundtrip
+    var m_h = _make_test_humanoid_model()
+    var fb_c = FullBodyIkComponent(pelvis_node=1, max_iters=20, tol=Float32(1.0e-3))
+    fb_c.solver.pelvis_pull_gain = Float32(0.0)
+    fb_c.solver.add_chain(
+        FullBodyIkChain("r_arm_fabrik", 11, 12, 14, Vec3(0.0, 0.0, -1.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM)
+    )
+    var arm_tgt = Vec3(0.32, 1.32, 0.28)
+    fb_c.effectors.append(IkEffectorTarget.for_chain("r_arm_fabrik", arm_tgt))
+
+    assert_equal(FullBodyIkComponent.SCHEMA_VERSION, 4)
+    var bw = BlobWriter()
+    fb_c.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var fb_rt = FullBodyIkComponent.read_bin(br, FullBodyIkComponent.SCHEMA_VERSION)
+    assert_equal(len(fb_rt.solver.chains), 1)
+    assert_equal(fb_rt.solver.chains[0].name, "r_arm_fabrik")
+    assert_equal(fb_rt.effectors[0].chain_name, "r_arm_fabrik")
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(19052)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid, m_h.copy())
+    var e = app.world.spawn()
+    _ = app.world.insert[LocalTransform](e, LocalTransform(Vec3()))
+    _ = app.world.insert[SkeletonComponent](e, SkeletonComponent(mid))
+    _ = app.world.insert[FullBodyIkComponent](e, fb_rt^)
+
+    # 2. #046: Multi-channel PostIkDeformationComponent driving multiple morph targets in live ECS
+    var dc = PostIkDeformationComponent(PostIkDeformationStack(morph_node=0), True)
+    var rbf = RbfPoseDriver(11, False)
+    rbf.add_sculpted_pose(Float32(0.8), Float32(0.0), 0)
+    rbf.add_sculpted_pose(Float32(0.0), Float32(0.8), 1)
+    rbf.finalize()
+    dc.stack.add_rbf_driver(rbf^)
+    dc.stack.add_swing_twist_corrective(12, 2, Float32(1.0), Float32(0.0), Float32(0.0))
+    dc.stack.add_swing_twist_corrective(12, 3, Float32(0.0), Float32(0.0), Float32(1.0))
+    _ = app.world.insert[PostIkDeformationComponent](e, dc^)
+
+    # Step 1: IK solves named FABRIK arm chain, then Pose bone angles drive multi-channel correctives
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var fb_live = app.world.get_ptr[FullBodyIkComponent](e)
+    assert_true(Bool(fb_live))
+    assert_equal(fb_live.value()[].chain_solves_executed, 1)
+
+    # Pose shoulder & forearm explicitly and step again to verify simultaneous multi-channel emission
+    var sk_mut = app.world.get_ptr_mut[SkeletonComponent](e).value()
+    sk_mut[].skeleton.pose.r[11] = quat_from_scaled_angle_axis(Vec3(0.8, 0.0, 0.0))
+    sk_mut[].skeleton.pose.r[12] = quat_from_scaled_angle_axis(Vec3(0.7, 0.7, 0.0))
+    app.world.get_ptr_mut[FullBodyIkComponent](e).value()[].enabled = False
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var dc_live = app.world.get_ptr[PostIkDeformationComponent](e).value()
+    assert_true(len(dc_live[].morph_channel_indices) >= 3)
+    assert_true(dc_live[].morph_weight_by_channel(0) > Float32(0.8))
+    assert_true(dc_live[].morph_weight_by_channel(2) > Float32(0.4))
+    assert_true(dc_live[].morph_weight_by_channel(3) > Float32(0.4))
+    assert_true(dc_live[].morph_weight > Float32(0.8))
+    app.shutdown()
+
+    # 3. #054: KimodoTextEncoder zero-alloc scratch reuse + KimodoWorker LRU cache hit/eviction
+    var enc = KimodoTextEncoder()
+    enc.ensure_scratch(4)
+    var p_ord = Int(enc.scratch.ordered.unsafe_ptr())
+    enc.ensure_scratch(4)
+    assert_equal(enc.scratch.allocations, 1)
+    assert_equal(Int(enc.scratch.ordered.unsafe_ptr()), p_ord)
+
+    var kw = KimodoWorker(slots=2, max_cache_entries=2)
+    var dummy_tok = KimodoTokenizer()
+    _ = kw.sample_prompt_sync("walk steady", dummy_tok, enc, frames=12, steps=4)
+    _ = kw.sample_prompt_sync("walk steady", dummy_tok, enc, frames=12, steps=4)
+    assert_equal(kw.prompt_cache_misses(), 1)
+    assert_equal(kw.prompt_cache_hits(), 1)
+    _ = kw.sample_prompt_sync("run fast", dummy_tok, enc, frames=12, steps=4)
+    _ = kw.sample_prompt_sync("jump high", dummy_tok, enc, frames=12, steps=4)
+    assert_equal(kw.prompt_cache_evictions(), 1)
+    assert_equal(kw.prompt_cache_size(), 2)
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -2307,4 +2391,5 @@ def main() raises:
     test_v11_cutover_unified_mm_flrig_skinning()
     test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap()
     test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach()
-    print("[PASS] test_flint_v6_w2_character_anim (all 11 suites verified)")
+    test_v19d_cutover_chain_ik_correctives_and_kimodo_lru()
+    print("[PASS] test_flint_v6_w2_character_anim (all 12 suites verified)")

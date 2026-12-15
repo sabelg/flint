@@ -824,6 +824,149 @@ struct MotionBricksBridgeResource(Resource):
 # ---------------------------------------------------------------------------
 
 
+def _hash_token_ids(ids: List[Int]) -> UInt64:
+    """Deterministic FNV-1a 64-bit hash over LLM2Vec token IDs (`0` when empty)."""
+    if len(ids) == 0:
+        return UInt64(0)
+    var h: UInt64 = UInt64(14695981039346656037)
+    h ^= UInt64(len(ids))
+    h *= UInt64(1099511628211)
+    for i in range(len(ids)):
+        h ^= UInt64(ids[i]) + UInt64(0x9E3779B97F4A7C15)
+        h *= UInt64(1099511628211)
+    return h
+
+
+struct _PromptCacheEntry(Copyable, Movable):
+    """Single cached `[T, 4096]` prompt embedding entry inside `KimodoWorker`'s LRU cache."""
+
+    var prompt: String
+    var token_ids_hash: UInt64
+    var num_tokens: Int
+    var embeddings: List[Float32]
+    var used_neural_encoder: Bool
+    var last_used_tick: UInt64
+
+    def __init__(
+        out self,
+        prompt: String,
+        token_ids_hash: UInt64,
+        num_tokens: Int,
+        var embeddings: List[Float32],
+        used_neural_encoder: Bool,
+        last_used_tick: UInt64,
+    ):
+        self.prompt = prompt
+        self.token_ids_hash = token_ids_hash
+        self.num_tokens = num_tokens
+        self.embeddings = embeddings^
+        self.used_neural_encoder = used_neural_encoder
+        self.last_used_tick = last_used_tick
+
+    def __init__(out self, *, copy: Self):
+        self.prompt = copy.prompt
+        self.token_ids_hash = copy.token_ids_hash
+        self.num_tokens = copy.num_tokens
+        self.embeddings = copy.embeddings.copy()
+        self.used_neural_encoder = copy.used_neural_encoder
+        self.last_used_tick = copy.last_used_tick
+
+
+struct _PromptEmbeddingLruCache(Movable):
+    """Bounded LRU `[T, 4096]` prompt-embedding cache keyed by `(prompt, token_ids_hash)`.
+
+    Heap-pinned inside `KimodoWorker.prompt_cache_box` and serialized via `cache_lock_box`
+    so repeated or spatially-edited prompts with unchanged text skip the 32-layer Llama-3
+    text encoder completely across both sync and async worker slots."""
+
+    var max_entries: Int
+    var entries: List[_PromptCacheEntry]
+    var tick: UInt64
+    var hits: Int
+    var misses: Int
+    var evictions: Int
+
+    def __init__(out self, max_entries: Int = 16):
+        self.max_entries = max(0, max_entries)
+        self.entries = List[_PromptCacheEntry](capacity=max(1, self.max_entries))
+        self.tick = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def set_max_entries(mut self, max_entries: Int):
+        self.max_entries = max(0, max_entries)
+        while len(self.entries) > self.max_entries:
+            var victim = self._find_lru_victim()
+            _ = self.entries.pop(victim)
+            self.evictions += 1
+
+    def clear(mut self):
+        self.entries.clear()
+
+    def _find_lru_victim(self) -> Int:
+        var victim = 0
+        var min_tick = self.entries[0].last_used_tick
+        for i in range(1, len(self.entries)):
+            if self.entries[i].last_used_tick < min_tick:
+                min_tick = self.entries[i].last_used_tick
+                victim = i
+        return victim
+
+    def lookup_into(
+        mut self,
+        prompt: String,
+        token_ids_hash: UInt64,
+        mut cond: KimodoConditioner,
+    ) raises -> Bool:
+        if self.max_entries <= 0:
+            self.misses += 1
+            return False
+        for i in range(len(self.entries)):
+            if self.entries[i].token_ids_hash == token_ids_hash and self.entries[i].prompt == prompt:
+                self.tick += 1
+                self.entries[i].last_used_tick = self.tick
+                self.hits += 1
+                cond.set_token_embeddings(self.entries[i].embeddings)
+                cond.used_neural_encoder = self.entries[i].used_neural_encoder
+                return True
+        self.misses += 1
+        return False
+
+    def insert(
+        mut self,
+        prompt: String,
+        token_ids_hash: UInt64,
+        embeddings: List[Float32],
+        num_tokens: Int,
+        used_neural_encoder: Bool,
+    ):
+        if self.max_entries <= 0 or num_tokens <= 0 or len(embeddings) == 0:
+            return
+        self.tick += 1
+        for i in range(len(self.entries)):
+            if self.entries[i].token_ids_hash == token_ids_hash and self.entries[i].prompt == prompt:
+                self.entries[i].embeddings = embeddings.copy()
+                self.entries[i].num_tokens = num_tokens
+                self.entries[i].used_neural_encoder = used_neural_encoder
+                self.entries[i].last_used_tick = self.tick
+                return
+        var entry = _PromptCacheEntry(
+            prompt,
+            token_ids_hash,
+            num_tokens,
+            embeddings.copy(),
+            used_neural_encoder,
+            self.tick,
+        )
+        if len(self.entries) >= self.max_entries:
+            var victim = self._find_lru_victim()
+            self.entries[victim] = entry^
+            self.evictions += 1
+        else:
+            self.entries.append(entry^)
+
+
 struct _KimodoJobBox(Movable):
     """Heap-pinned single-slot job state for background `KimodoWorker` sampling."""
 
@@ -835,6 +978,8 @@ struct _KimodoJobBox(Movable):
     var encoder_addr: Int
     var tokenizer_addr: Int
     var encoder_lock_addr: Int
+    var cache_addr: Int
+    var cache_lock_addr: Int
     var has_model: Bool
     var conditioner: KimodoConditioner
     var pending_prompt: String
@@ -842,6 +987,7 @@ struct _KimodoJobBox(Movable):
     var encode_prompt_off_thread: Bool
     var encoded_off_thread: Bool
     var used_neural_encoder: Bool
+    var prompt_cache_hit: Bool
     var frames: Int
     var steps: Int
     var seed: UInt32
@@ -860,6 +1006,8 @@ struct _KimodoJobBox(Movable):
         self.encoder_addr = 0
         self.tokenizer_addr = 0
         self.encoder_lock_addr = 0
+        self.cache_addr = 0
+        self.cache_lock_addr = 0
         self.has_model = False
         self.conditioner = KimodoConditioner()
         self.pending_prompt = String()
@@ -867,6 +1015,7 @@ struct _KimodoJobBox(Movable):
         self.encode_prompt_off_thread = False
         self.encoded_off_thread = False
         self.used_neural_encoder = False
+        self.prompt_cache_hit = False
         self.frames = 30
         self.steps = 20
         self.seed = 0
@@ -1097,33 +1246,67 @@ def _kimodo_clip_from_mb(clip_in: MbClip, generation_id: UInt64) -> NeuralMotion
 def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
     ref box = Pointer[_KimodoJobBox, origin=MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
     try:
-        # 1. Off-thread prompt encoding so 32-layer KimodoTextEncoder never blocks UI/main thread (#054)
+        # 1. Off-thread prompt encoding with bounded LRU `[T, 4096]` cache so repeated or
+        #    spatially-edited prompts with unchanged text skip the 32-layer Llama-3 encoder (#054)
         if box.encode_prompt_off_thread:
-            if box.encoder_addr != 0:
-                if box.encoder_lock_addr != 0:
-                    Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].lock()
+            var tok_hash = _hash_token_ids(box.pending_token_ids)
+            var cache_hit = False
+            if box.cache_addr != 0:
+                if box.cache_lock_addr != 0:
+                    Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.cache_lock_addr)[unsafe_offset=0].lock()
                 try:
-                    ref enc = Pointer[KimodoTextEncoder, MutAnyOrigin](unsafe_from_address=box.encoder_addr)[unsafe_offset=0]
-                    if enc.is_loaded():
-                        if len(box.pending_token_ids) >= 2:
-                            box.conditioner.encode_prompt_ids_with_encoder(
-                                box.pending_token_ids, enc, box.pending_prompt
-                            )
-                        elif box.tokenizer_addr != 0:
-                            ref tok = Pointer[KimodoTokenizer, ImmutAnyOrigin](unsafe_from_address=box.tokenizer_addr)[unsafe_offset=0]
-                            if tok.is_loaded():
-                                box.conditioner.encode_prompt_with_encoder(box.pending_prompt, tok, enc)
+                    ref pcache = Pointer[_PromptEmbeddingLruCache, MutAnyOrigin](unsafe_from_address=box.cache_addr)[unsafe_offset=0]
+                    cache_hit = pcache.lookup_into(box.pending_prompt, tok_hash, box.conditioner)
+                finally:
+                    if box.cache_lock_addr != 0:
+                        Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.cache_lock_addr)[unsafe_offset=0].unlock()
+
+            if cache_hit:
+                box.prompt_cache_hit = True
+            else:
+                box.prompt_cache_hit = False
+                if box.encoder_addr != 0:
+                    if box.encoder_lock_addr != 0:
+                        Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].lock()
+                    try:
+                        ref enc = Pointer[KimodoTextEncoder, MutAnyOrigin](unsafe_from_address=box.encoder_addr)[unsafe_offset=0]
+                        if enc.is_loaded():
+                            if len(box.pending_token_ids) >= 2:
+                                box.conditioner.encode_prompt_ids_with_encoder(
+                                    box.pending_token_ids, enc, box.pending_prompt
+                                )
+                            elif box.tokenizer_addr != 0:
+                                ref tok = Pointer[KimodoTokenizer, ImmutAnyOrigin](unsafe_from_address=box.tokenizer_addr)[unsafe_offset=0]
+                                if tok.is_loaded():
+                                    box.conditioner.encode_prompt_with_encoder(box.pending_prompt, tok, enc)
+                                else:
+                                    box.conditioner.encode_prompt(box.pending_prompt)
                             else:
                                 box.conditioner.encode_prompt(box.pending_prompt)
                         else:
                             box.conditioner.encode_prompt(box.pending_prompt)
-                    else:
-                        box.conditioner.encode_prompt(box.pending_prompt)
-                finally:
-                    if box.encoder_lock_addr != 0:
-                        Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].unlock()
-            else:
-                box.conditioner.encode_prompt(box.pending_prompt)
+                    finally:
+                        if box.encoder_lock_addr != 0:
+                            Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].unlock()
+                else:
+                    box.conditioner.encode_prompt(box.pending_prompt)
+
+                if box.cache_addr != 0 and box.conditioner.num_tokens > 0:
+                    if box.cache_lock_addr != 0:
+                        Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.cache_lock_addr)[unsafe_offset=0].lock()
+                    try:
+                        ref pcache = Pointer[_PromptEmbeddingLruCache, MutAnyOrigin](unsafe_from_address=box.cache_addr)[unsafe_offset=0]
+                        pcache.insert(
+                            box.pending_prompt,
+                            tok_hash,
+                            box.conditioner.token_embeddings,
+                            box.conditioner.num_tokens,
+                            box.conditioner.used_neural_encoder,
+                        )
+                    finally:
+                        if box.cache_lock_addr != 0:
+                            Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.cache_lock_addr)[unsafe_offset=0].unlock()
+
             box.used_neural_encoder = box.conditioner.used_neural_encoder
             box.encoded_off_thread = True
 
@@ -1177,22 +1360,27 @@ struct KimodoWorker(Movable):
     """Non-blocking `JobPool` + synchronous worker bridging `flint.ml.kimodo.Kimodo`
     (`KimodoConditioner`) into `NeuralInbetweenComponent` / `NeuralMotionClip`.
 
-    Serializes shared `OnnxModel` execution and off-thread `KimodoTextEncoder` runs via
-    heap-pinned atomic spinlocks (`model_lock_box`, `encoder_lock_box`) so concurrent
-    multi-slot async submissions never race on ONNX tensors or block the UI thread."""
+    Serializes shared `OnnxModel` execution, off-thread `KimodoTextEncoder` runs, and a
+    bounded LRU `[T, 4096]` prompt-embedding cache (`max_cache_entries: Int = 16`, keyed by
+    `(prompt, token_ids_hash)`) via heap-pinned atomic spinlocks (`model_lock_box`,
+    `encoder_lock_box`, `cache_lock_box`) so concurrent multi-slot async submissions never
+    race on ONNX tensors or re-run the 32-layer Llama-3 text encoder on unchanged prompts."""
 
     var model_box: List[Kimodo]
     var model_lock_box: List[_AtomicMutexBox]
     var encoder_box: List[KimodoTextEncoder]
     var tokenizer_box: List[KimodoTokenizer]
     var encoder_lock_box: List[_AtomicMutexBox]
+    var prompt_cache_box: List[_PromptEmbeddingLruCache]
+    var cache_lock_box: List[_AtomicMutexBox]
+    var max_cache_entries: Int
     var has_model: Bool
     var box_store: List[_KimodoJobBox]
     var job_handles: List[Int]
     var next_gen_id: UInt64
     var completions: Int
 
-    def __init__(out self, slots: Int = DEFAULT_WORKER_SLOTS):
+    def __init__(out self, slots: Int = DEFAULT_WORKER_SLOTS, max_cache_entries: Int = 16):
         self.model_box = List[Kimodo](capacity=1)
         self.model_lock_box = List[_AtomicMutexBox](capacity=1)
         self.model_lock_box.append(_AtomicMutexBox())
@@ -1200,6 +1388,11 @@ struct KimodoWorker(Movable):
         self.tokenizer_box = List[KimodoTokenizer](capacity=1)
         self.encoder_lock_box = List[_AtomicMutexBox](capacity=1)
         self.encoder_lock_box.append(_AtomicMutexBox())
+        self.max_cache_entries = max(0, max_cache_entries)
+        self.prompt_cache_box = List[_PromptEmbeddingLruCache](capacity=1)
+        self.prompt_cache_box.append(_PromptEmbeddingLruCache(self.max_cache_entries))
+        self.cache_lock_box = List[_AtomicMutexBox](capacity=1)
+        self.cache_lock_box.append(_AtomicMutexBox())
         self.has_model = False
         var n_slots = max(1, slots)
         self.box_store = List[_KimodoJobBox](capacity=n_slots)
@@ -1210,16 +1403,23 @@ struct KimodoWorker(Movable):
         self.completions = 0
 
     @staticmethod
-    def from_kimodo(var model: Kimodo, slots: Int = DEFAULT_WORKER_SLOTS) -> Self:
+    def from_kimodo(
+        var model: Kimodo, slots: Int = DEFAULT_WORKER_SLOTS, max_cache_entries: Int = 16
+    ) -> Self:
         """Wraps a pre-constructed `Kimodo` model in a thread-safe, move-safe `KimodoWorker`."""
-        var w = Self(slots)
+        var w = Self(slots, max_cache_entries)
         w.model_box.append(model^)
         w.has_model = True
         return w^
 
     @staticmethod
-    def load_or_fallback(model_dir: String = "", gpu: Bool = True, slots: Int = DEFAULT_WORKER_SLOTS) -> Self:
-        var w = Self(slots)
+    def load_or_fallback(
+        model_dir: String = "",
+        gpu: Bool = True,
+        slots: Int = DEFAULT_WORKER_SLOTS,
+        max_cache_entries: Int = 16,
+    ) -> Self:
+        var w = Self(slots, max_cache_entries)
         if model_dir.byte_length() > 0 and file_size(model_dir + "/denoiser.onnx") > 0:
             try:
                 var k = Kimodo(model_dir, gpu=gpu)
@@ -1292,6 +1492,47 @@ struct KimodoWorker(Movable):
             return 0
         return self.box_store[slot].windows_executed
 
+    def last_slot_prompt_cache_hit(self, slot: Int) -> Bool:
+        """Returns True if `slot`'s last async submission hit the bounded LRU prompt-embedding cache."""
+        if slot < 0 or slot >= len(self.box_store):
+            return False
+        return self.box_store[slot].prompt_cache_hit
+
+    def prompt_cache_hits(self) -> Int:
+        if len(self.prompt_cache_box) == 0:
+            return 0
+        return self.prompt_cache_box[0].hits
+
+    def prompt_cache_misses(self) -> Int:
+        if len(self.prompt_cache_box) == 0:
+            return 0
+        return self.prompt_cache_box[0].misses
+
+    def prompt_cache_evictions(self) -> Int:
+        if len(self.prompt_cache_box) == 0:
+            return 0
+        return self.prompt_cache_box[0].evictions
+
+    def prompt_cache_size(self) -> Int:
+        if len(self.prompt_cache_box) == 0:
+            return 0
+        return len(self.prompt_cache_box[0].entries)
+
+    def clear_prompt_cache(mut self):
+        if len(self.prompt_cache_box) == 0:
+            return
+        self.cache_lock_box[0].lock()
+        self.prompt_cache_box[0].clear()
+        self.cache_lock_box[0].unlock()
+
+    def set_max_cache_entries(mut self, max_entries: Int):
+        self.max_cache_entries = max(0, max_entries)
+        if len(self.prompt_cache_box) == 0:
+            return
+        self.cache_lock_box[0].lock()
+        self.prompt_cache_box[0].set_max_entries(self.max_cache_entries)
+        self.cache_lock_box[0].unlock()
+
     def sample_sync(
         mut self,
         conditioner: KimodoConditioner,
@@ -1311,18 +1552,40 @@ struct KimodoWorker(Movable):
         var eff_seed = UInt32(conditioner.seed) if (seed == 0 and conditioner.seed != 0) else seed
         var eff_cond = conditioner.copy()
         if eff_cond.num_tokens == 0 and eff_cond.pending_prompt.byte_length() > 0:
-            if self.has_text_encoder() and len(self.tokenizer_box) > 0 and self.tokenizer_box[0].is_loaded():
-                self.encoder_lock_box[0].lock()
+            var prompt_key = eff_cond.pending_prompt
+            var tok_hash = UInt64(0)
+            var cache_hit = False
+            if len(self.prompt_cache_box) > 0:
+                self.cache_lock_box[0].lock()
                 try:
-                    eff_cond.encode_prompt_with_encoder(
-                        eff_cond.pending_prompt, self.tokenizer_box[0], self.encoder_box[0]
-                    )
+                    cache_hit = self.prompt_cache_box[0].lookup_into(prompt_key, tok_hash, eff_cond)
                 except:
-                    eff_cond.encode_prompt(eff_cond.pending_prompt)
+                    cache_hit = False
                 finally:
-                    self.encoder_lock_box[0].unlock()
-            else:
-                eff_cond.encode_prompt(eff_cond.pending_prompt)
+                    self.cache_lock_box[0].unlock()
+            if not cache_hit:
+                if self.has_text_encoder() and len(self.tokenizer_box) > 0 and self.tokenizer_box[0].is_loaded():
+                    self.encoder_lock_box[0].lock()
+                    try:
+                        eff_cond.encode_prompt_with_encoder(
+                            prompt_key, self.tokenizer_box[0], self.encoder_box[0]
+                        )
+                    except:
+                        eff_cond.encode_prompt(prompt_key)
+                    finally:
+                        self.encoder_lock_box[0].unlock()
+                else:
+                    eff_cond.encode_prompt(prompt_key)
+                if len(self.prompt_cache_box) > 0 and eff_cond.num_tokens > 0:
+                    self.cache_lock_box[0].lock()
+                    self.prompt_cache_box[0].insert(
+                        prompt_key,
+                        tok_hash,
+                        eff_cond.token_embeddings,
+                        eff_cond.num_tokens,
+                        eff_cond.used_neural_encoder,
+                    )
+                    self.cache_lock_box[0].unlock()
         if self.has_model and len(self.model_box) > 0:
             self.model_lock_box[0].lock()
             try:
@@ -1403,12 +1666,15 @@ struct KimodoWorker(Movable):
         box.encoder_addr = eff_enc_addr
         box.tokenizer_addr = eff_tok_addr
         box.encoder_lock_addr = Int(self.encoder_lock_box.unsafe_ptr()) if len(self.encoder_lock_box) > 0 else 0
+        box.cache_addr = Int(self.prompt_cache_box.unsafe_ptr()) if len(self.prompt_cache_box) > 0 else 0
+        box.cache_lock_addr = Int(self.cache_lock_box.unsafe_ptr()) if len(self.cache_lock_box) > 0 else 0
         box.conditioner = conditioner.copy()
         box.pending_prompt = eff_prompt
         box.pending_token_ids = pending_token_ids.copy()
         box.encode_prompt_off_thread = do_off_thread_encode
         box.encoded_off_thread = False
         box.used_neural_encoder = False
+        box.prompt_cache_hit = False
         box.windows_executed = 0
         box.frames = max(6, min(KIMODO_MAX_CHAINED_FRAMES, frames))
         box.steps = max(2, min(1000, eff_steps))
@@ -1581,13 +1847,43 @@ struct KimodoWorker(Movable):
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> NeuralMotionClip:
-        """Synchronously encodes `prompt` via `KimodoTextEncoder.encode_sequence` and produces a
-        live `NeuralMotionClip` ready for `NeuralInbetweenComponent` or Studio timeline pose buffers."""
+        """Synchronously encodes `prompt` via the bounded LRU prompt cache + `KimodoTextEncoder.encode_sequence`
+        and produces a live `NeuralMotionClip` ready for `NeuralInbetweenComponent` or Studio timeline pose buffers."""
         var cond = KimodoConditioner(
             steps=steps, text_guidance=text_guidance, spatial_guidance=spatial_guidance, seed=Int(seed)
         )
         cond.first_heading_angle = heading_rad
-        cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
+        var tok_ids = List[Int]()
+        if encoder.is_loaded() and tokenizer.is_loaded():
+            tok_ids = tokenizer.encode(prompt)
+            if len(tok_ids) > KIMODO_MAX_TOKENS + 1:
+                var trimmed = List[Int](capacity=KIMODO_MAX_TOKENS + 1)
+                for i in range(KIMODO_MAX_TOKENS + 1):
+                    trimmed.append(tok_ids[i])
+                tok_ids = trimmed^
+        var tok_hash = _hash_token_ids(tok_ids)
+        var cache_hit = False
+        if len(self.prompt_cache_box) > 0:
+            self.cache_lock_box[0].lock()
+            try:
+                cache_hit = self.prompt_cache_box[0].lookup_into(prompt, tok_hash, cond)
+            finally:
+                self.cache_lock_box[0].unlock()
+        if not cache_hit:
+            if encoder.is_loaded() and len(tok_ids) >= 2:
+                cond.encode_prompt_ids_with_encoder(tok_ids, encoder, prompt)
+            else:
+                cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
+            if len(self.prompt_cache_box) > 0 and cond.num_tokens > 0:
+                self.cache_lock_box[0].lock()
+                self.prompt_cache_box[0].insert(
+                    prompt,
+                    tok_hash,
+                    cond.token_embeddings,
+                    cond.num_tokens,
+                    cond.used_neural_encoder,
+                )
+                self.cache_lock_box[0].unlock()
         return self.sample_sync(cond, frames, steps, seed, text_guidance, spatial_guidance)
 
     def poll_slot(mut self, mut pool: JobPool, slot: Int) -> Optional[NeuralMotionClip]:

@@ -45,17 +45,26 @@ def corrective_weight(x: Float32, z: Float32, rotation: Quat, rest: Quat) -> Flo
     return max(Float32(0), min(Float32(1), x * swing.x + z * swing.z))
 
 
+def corrective_weight_swing_twist(
+    x: Float32, z: Float32, twist: Float32, rotation: Quat, rest: Quat
+) -> Float32:
+    var swing = swing_twist_y(rotation, rest)
+    return max(Float32(0), min(Float32(1), x * swing.x + z * swing.z + twist * swing.twist))
+
+
 struct Corrective(Copyable, ImplicitlyCopyable, Movable):
     var node: Int
     var morph: Int
     var x: Float32
     var z: Float32
+    var twist: Float32
 
     def __init__(out self):
         self.node = -1
         self.morph = -1
         self.x = 0
         self.z = 0
+        self.twist = 0
 
 
 struct Correctives(Copyable, Movable):
@@ -71,12 +80,13 @@ struct Correctives(Copyable, Movable):
     def count(self) -> Int:
         return len(self.rows)
 
-    def add_row(mut self, node: Int, morph: Int, x: Float32, z: Float32):
+    def add_row(mut self, node: Int, morph: Int, x: Float32, z: Float32, twist: Float32 = Float32(0.0)):
         var row = Corrective()
         row.node = node
         row.morph = morph
         row.x = x
         row.z = z
+        row.twist = twist
         self.rows.append(row)
         self.weights.append(Float32(0.0))
 
@@ -96,29 +106,38 @@ struct Correctives(Copyable, Movable):
                 continue
             row.x = entry.x
             row.z = entry.z
+            row.twist = Float32(0.0)
             self.rows.append(row)
             self.weights.append(0)
 
     def apply(mut self, mut model: NativeModel):
         for index in range(len(self.rows)):
             var row = self.rows[index]
-            if row.node >= len(model.nodes):
+            if row.node < 0 or row.node >= len(model.nodes):
                 continue
-            var weight = corrective_weight(row.x, row.z, model.nodes[row.node].rotation, model.nodes[row.node].base_rotation)
+            var weight = corrective_weight_swing_twist(
+                row.x, row.z, row.twist, model.nodes[row.node].rotation, model.nodes[row.node].base_rotation
+            )
             self.weights[index] = weight
             model.set_morph_weight(row.morph, weight)
 
     def apply_to_pose(mut self, pose: Pose, model: NativeModel, mut out_morph_weights: List[Float32]):
-        if len(out_morph_weights) < len(model.morph_names):
-            out_morph_weights.resize(len(model.morph_names), Float32(0.0))
+        var req_len = len(model.morph_names)
+        for index in range(len(self.rows)):
+            if self.rows[index].morph + 1 > req_len:
+                req_len = self.rows[index].morph + 1
+        if len(out_morph_weights) < req_len:
+            out_morph_weights.resize(req_len, Float32(0.0))
         for index in range(len(self.rows)):
             var row = self.rows[index]
             if row.node < 0 or row.node >= pose.count() or row.node >= len(model.nodes):
                 continue
-            var weight = corrective_weight(row.x, row.z, pose.r[row.node], model.nodes[row.node].base_rotation)
+            var weight = corrective_weight_swing_twist(
+                row.x, row.z, row.twist, pose.r[row.node], model.nodes[row.node].base_rotation
+            )
             self.weights[index] = weight
             if row.morph >= 0 and row.morph < len(out_morph_weights):
-                out_morph_weights[row.morph] = weight
+                out_morph_weights[row.morph] = max(out_morph_weights[row.morph], weight)
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +502,12 @@ struct RbfPoseDriver(Copyable, Movable):
             model.set_morph_weight(self.morph_targets[m], self.weights[m])
 
     def apply_to_pose(mut self, pose: Pose, model: NativeModel, mut out_morph_weights: List[Float32]):
-        if len(out_morph_weights) < len(model.morph_names):
-            out_morph_weights.resize(len(model.morph_names), Float32(0.0))
+        var req_len = len(model.morph_names)
+        for m in range(len(self.morph_targets)):
+            if self.morph_targets[m] + 1 > req_len:
+                req_len = self.morph_targets[m] + 1
+        if len(out_morph_weights) < req_len:
+            out_morph_weights.resize(req_len, Float32(0.0))
         if len(self.driver_nodes) > 1:
             if not self.is_bound:
                 self.finalize()
@@ -628,14 +651,22 @@ def bind_manifest_rbf_drivers(model: NativeModel, specs: List[ManifestRbfDriver]
 
 
 struct PostIkDeformationStack(Copyable, Movable):
-    """Unified post-IK deformation stage executing:
-    `HelperJoints.apply_to_pose` -> multi-bone zero-alloc `RbfPoseDriver`s -> `Correctives.apply_to_pose`,
-    and writing the resulting morph weights into `skel.pose.morphs[morph_node]`."""
+    """Unified multi-channel post-IK deformation stage executing:
+    `HelperJoints.apply_to_pose` -> multi-bone zero-alloc `RbfPoseDriver`s -> swing/twist `Correctives`,
+    emitting per-channel corrective arrays (`morph_channel_indices`, `morph_channel_weights`,
+    `morph_weight_by_channel`) plus backwards-compatible scalar `morph_weight`, and writing ALL
+    active corrective morph channels into `skel.pose.morphs[morph_node]`."""
     var helpers: HelperJoints
     var rbf_drivers: List[RbfPoseDriver]
     var correctives: Correctives
     var morph_node: Int
+    var extra_morph_nodes: List[Int]
     var morph_buffer: List[Float32]
+    var morph_channel_indices: List[Int]
+    var morph_channel_weights: List[Float32]
+    var morph_weight: Float32
+    var _driver_buffer: List[Float32]
+    var _driven_mask: List[Bool]
     var evaluations: Int
 
     def __init__(out self, morph_node: Int = 0):
@@ -643,8 +674,97 @@ struct PostIkDeformationStack(Copyable, Movable):
         self.rbf_drivers = List[RbfPoseDriver]()
         self.correctives = Correctives()
         self.morph_node = morph_node
+        self.extra_morph_nodes = List[Int]()
         self.morph_buffer = List[Float32]()
+        self.morph_channel_indices = List[Int]()
+        self.morph_channel_weights = List[Float32]()
+        self.morph_weight = Float32(0.0)
+        self._driver_buffer = List[Float32]()
+        self._driven_mask = List[Bool]()
         self.evaluations = 0
+
+    def add_rbf_driver(mut self, var driver: RbfPoseDriver):
+        """Registers a finalized (or auto-finalized) Gaussian RBF corrective driver."""
+        self.rbf_drivers.append(driver^)
+
+    def add_swing_twist_corrective(
+        mut self,
+        node: Int,
+        morph: Int,
+        x: Float32,
+        z: Float32,
+        twist: Float32 = Float32(0.0),
+    ):
+        """Registers a per-bone swing/twist corrective targeting morph channel `morph`."""
+        self.correctives.add_row(node, morph, x, z, twist)
+
+    def active_channel_count(self) -> Int:
+        return len(self.morph_channel_indices)
+
+    def morph_weight_by_channel(self, channel: Int) -> Float32:
+        """Returns the last evaluated corrective weight for morph `channel` (0.0 if inactive)."""
+        for i in range(len(self.morph_channel_indices)):
+            if self.morph_channel_indices[i] == channel:
+                return self.morph_channel_weights[i]
+        if channel >= 0 and channel < len(self._driver_buffer):
+            return self._driver_buffer[channel]
+        return Float32(0.0)
+
+    def _required_morph_count(self, model: NativeModel) -> Int:
+        var n_morphs = len(model.morph_names)
+        if self.morph_node >= 0 and self.morph_node < len(model.nodes):
+            n_morphs = max(n_morphs, len(model.nodes[self.morph_node].base_morph_weights))
+            var mi = model.nodes[self.morph_node].mesh
+            if mi >= 0 and mi < len(model.meshes):
+                n_morphs = max(n_morphs, model.meshes[mi].morph_count)
+        for di in range(len(self.rbf_drivers)):
+            ref drv = self.rbf_drivers[di]
+            for m in range(len(drv.morph_targets)):
+                if drv.morph_targets[m] + 1 > n_morphs:
+                    n_morphs = drv.morph_targets[m] + 1
+        for ri in range(len(self.correctives.rows)):
+            if self.correctives.rows[ri].morph + 1 > n_morphs:
+                n_morphs = self.correctives.rows[ri].morph + 1
+        return n_morphs
+
+    def _prepare_channel_buffers(mut self, n_morphs: Int):
+        if len(self.morph_buffer) < n_morphs:
+            self.morph_buffer.resize(n_morphs, Float32(0.0))
+        if len(self._driver_buffer) < n_morphs:
+            self._driver_buffer.resize(n_morphs, Float32(0.0))
+        if len(self._driven_mask) < n_morphs:
+            self._driven_mask.resize(n_morphs, False)
+        for i in range(n_morphs):
+            self._driver_buffer[i] = Float32(0.0)
+            self._driven_mask[i] = False
+        for di in range(len(self.rbf_drivers)):
+            ref drv = self.rbf_drivers[di]
+            for m in range(len(drv.morph_targets)):
+                var ch = drv.morph_targets[m]
+                if ch >= 0 and ch < n_morphs:
+                    self._driven_mask[ch] = True
+        for ri in range(len(self.correctives.rows)):
+            var ch = self.correctives.rows[ri].morph
+            if ch >= 0 and ch < n_morphs:
+                self._driven_mask[ch] = True
+
+    def _emit_active_channels(mut self, n_morphs: Int):
+        self.morph_channel_indices.clear()
+        self.morph_channel_weights.clear()
+        var max_w = Float32(0.0)
+        for ch in range(n_morphs):
+            var w = max(Float32(0.0), min(Float32(1.0), self._driver_buffer[ch]))
+            self._driver_buffer[ch] = w
+            if self._driven_mask[ch]:
+                self.morph_buffer[ch] = w
+            elif w > self.morph_buffer[ch]:
+                self.morph_buffer[ch] = w
+            if w > Float32(1.0e-6):
+                self.morph_channel_indices.append(ch)
+                self.morph_channel_weights.append(w)
+                if w > max_w:
+                    max_w = w
+        self.morph_weight = max_w
 
     def bind_manifest(mut self, model: NativeModel, handle: Int, manifest: AssetManifest) -> Int:
         """Auto-binds `manifest.skeleton` helper joints, `manifest.rbf_drivers`, and
@@ -665,18 +785,20 @@ struct PostIkDeformationStack(Copyable, Movable):
         return self.helpers.count() + len(self.rbf_drivers) + self.correctives.count()
 
     def apply_to_skeleton(mut self, mut skel: SkeletonInstance, model: NativeModel):
-        """Runs HelperJoints -> RbfPoseDrivers -> Correctives into `skel`."""
+        """Runs HelperJoints -> multi-driver RbfPoseDrivers -> swing/twist Correctives into `skel`,
+        emitting per-channel `morph_channel_indices`/`morph_channel_weights` and writing ALL active
+        morph channels into `skel.pose.morphs[morph_node]`."""
         skel.ensure_topology(model)
         if self.helpers.count() > 0:
             self.helpers.apply_to_pose(skel.pose, model)
             skel.update_matrices(model)
 
-        var n_morphs = len(model.morph_names)
-        if self.morph_node >= 0 and self.morph_node < len(model.nodes):
-            n_morphs = max(n_morphs, len(model.nodes[self.morph_node].base_morph_weights))
+        var n_morphs = self._required_morph_count(model)
+        self.morph_channel_indices.clear()
+        self.morph_channel_weights.clear()
+        self.morph_weight = Float32(0.0)
         if n_morphs > 0:
-            if len(self.morph_buffer) < n_morphs:
-                self.morph_buffer.resize(n_morphs, Float32(0.0))
+            self._prepare_channel_buffers(n_morphs)
             if self.morph_node in skel.pose.morphs:
                 try:
                     ref cur_m = skel.pose.morphs[self.morph_node]
@@ -690,10 +812,44 @@ struct PostIkDeformationStack(Copyable, Movable):
                     self.morph_buffer[i] = Float32(0.0)
 
             for di in range(len(self.rbf_drivers)):
-                self.rbf_drivers[di].apply_to_pose(skel.pose, model, self.morph_buffer)
+                self.rbf_drivers[di].apply_to_pose(skel.pose, model, self._driver_buffer)
             if self.correctives.count() > 0:
-                self.correctives.apply_to_pose(skel.pose, model, self.morph_buffer)
+                self.correctives.apply_to_pose(skel.pose, model, self._driver_buffer)
+
+            self._emit_active_channels(n_morphs)
 
             if self.morph_node >= 0 and self.morph_node < skel.node_count:
                 skel.pose.morphs[self.morph_node] = self.morph_buffer.copy()
+            for ei in range(len(self.extra_morph_nodes)):
+                var en = self.extra_morph_nodes[ei]
+                if en >= 0 and en < skel.node_count and en != self.morph_node:
+                    skel.pose.morphs[en] = self.morph_buffer.copy()
+        self.evaluations += 1
+
+    def apply_to_model(mut self, mut model: NativeModel):
+        """Evaluates all helper joints, RBF drivers, and swing/twist correctives directly onto
+        `model`, writing every driven morph channel via `model.set_morph_weight`."""
+        if self.helpers.count() > 0:
+            self.helpers.apply(model)
+        var n_morphs = self._required_morph_count(model)
+        self.morph_channel_indices.clear()
+        self.morph_channel_weights.clear()
+        self.morph_weight = Float32(0.0)
+        if n_morphs > 0:
+            self._prepare_channel_buffers(n_morphs)
+            for i in range(n_morphs):
+                self.morph_buffer[i] = model.morph_weights[i] if i < len(model.morph_weights) else Float32(0.0)
+            var tmp_pose = Pose(len(model.nodes))
+            for ni in range(len(model.nodes)):
+                tmp_pose.t[ni] = model.nodes[ni].translation
+                tmp_pose.r[ni] = model.nodes[ni].rotation
+                tmp_pose.s[ni] = model.nodes[ni].scale
+            for di in range(len(self.rbf_drivers)):
+                self.rbf_drivers[di].apply_to_pose(tmp_pose, model, self._driver_buffer)
+            if self.correctives.count() > 0:
+                self.correctives.apply_to_pose(tmp_pose, model, self._driver_buffer)
+            self._emit_active_channels(n_morphs)
+            for ch in range(n_morphs):
+                if self._driven_mask[ch]:
+                    model.set_morph_weight(ch, self.morph_buffer[ch])
         self.evaluations += 1

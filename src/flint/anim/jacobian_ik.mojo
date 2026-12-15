@@ -17,7 +17,7 @@ from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_a
 from flint.anim.pose import SkeletonInstance
 from flint.assets.model import NativeModel
 from flint.core.detmath import PI as _PI, det_acos, det_asin, det_atan2, det_cos, det_sin, det_sqrt_f64
-from flint.core.ik import fabrik_constrained, shortest_arc_quat
+from flint.core.ik import fabrik_constrained, shortest_arc_quat, solve_two_bone_pole
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
 
@@ -583,7 +583,9 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
         else:
             q_h = Quat.identity()
         var ang = quat_to_scaled_angle_axis(q_h).dot(hax)
-        var ang_c = max(limit.hinge_min_rad, min(limit.hinge_max_rad, ang))
+        var h_min = min(limit.hinge_min_rad, limit.hinge_max_rad)
+        var h_max = max(limit.hinge_min_rad, limit.hinge_max_rad)
+        var ang_c = max(h_min, min(h_max, ang))
         return (rest_n * quat_from_scaled_angle_axis(hax * ang_c)).normalized()
 
     var axis = limit.twist_axis.normalized()
@@ -617,7 +619,9 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
         if vp.length() > Float32(1.0e-6):
             ang = det_atan2(axis.cross(vp).dot(hax), axis.dot(vp))
         var off = det_asin(max(Float32(-1.0), min(Float32(1.0), dir_v.dot(hax))))
-        var a2 = max(limit.hinge_min_rad, min(limit.hinge_max_rad, ang))
+        var h_min = min(limit.hinge_min_rad, limit.hinge_max_rad)
+        var h_max = max(limit.hinge_min_rad, limit.hinge_max_rad)
+        var a2 = max(h_min, min(h_max, ang))
         var o2 = max(-limit.hinge_off_axis_rad, min(limit.hinge_off_axis_rad, off))
         var q_sw_c = q_swing
         if abs(a2 - ang) > Float32(1.0e-6) or abs(o2 - off) > Float32(1.0e-6):
@@ -756,8 +760,8 @@ def _joint_was_clamped_at_bound(q_unclamped: Quat, q_clamped: Quat, limit: Joint
     return (dx * dx + dy * dy + dz * dz + dw * dw) > Float32(1.0e-10)
 
 
-struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
-    """6-DOF (position + orientation) + look-at + pole-vector + priority tier effector task for `FullBodyIkSolver`."""
+struct IkEffectorTarget(Copyable, Movable):
+    """6-DOF (position + orientation) + look-at + pole-vector + priority tier + optional named-chain effector task for `FullBodyIkSolver`."""
     var bone_node: Int
     var chain_root_node: Int   # -1: climb all the way to pelvis/root
     var target_pos: Vec3
@@ -772,6 +776,7 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
     var pole_pos: Vec3
     var pole_weight: Float32
     var priority: Int          # 0 = highest priority tier; higher numbers solved in null-space of lower numbers
+    var chain_name: String     # non-empty: dispatch directly through `FullBodyIkSolver.solve_chain(...)`
 
     def __init__(
         out self,
@@ -789,6 +794,7 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
         pole_pos: Vec3 = Vec3(),
         pole_weight: Float32 = Float32(0.0),
         priority: Int = 0,
+        chain_name: String = "",
     ):
         self.bone_node = bone_node
         self.chain_root_node = chain_root_node
@@ -804,6 +810,24 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
         self.pole_pos = pole_pos
         self.pole_weight = pole_weight
         self.priority = priority
+        self.chain_name = chain_name
+
+    def __init__(out self, *, copy: Self):
+        self.bone_node = copy.bone_node
+        self.chain_root_node = copy.chain_root_node
+        self.target_pos = copy.target_pos
+        self.pos_weight = copy.pos_weight
+        self.target_rot = copy.target_rot
+        self.rot_weight = copy.rot_weight
+        self.look_axis_local = copy.look_axis_local
+        self.look_target = copy.look_target
+        self.look_weight = copy.look_weight
+        self.is_foot = copy.is_foot
+        self.has_pole = copy.has_pole
+        self.pole_pos = copy.pole_pos
+        self.pole_weight = copy.pole_weight
+        self.priority = copy.priority
+        self.chain_name = copy.chain_name
 
     @staticmethod
     def position_rot(
@@ -818,6 +842,7 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
         pole_pos: Vec3 = Vec3(),
         pole_weight: Float32 = 0.35,
         priority: Int = 0,
+        chain_name: String = "",
     ) -> Self:
         return Self(
             bone_node=bone_node,
@@ -834,6 +859,7 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
             pole_pos=pole_pos,
             pole_weight=pole_weight,
             priority=priority,
+            chain_name=chain_name,
         )
 
     @staticmethod
@@ -844,6 +870,7 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
         look_weight: Float32 = 0.75,
         chain_root_node: Int = -1,
         priority: Int = 0,
+        chain_name: String = "",
     ) -> Self:
         return Self(
             bone_node=bone_node,
@@ -860,6 +887,24 @@ struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):
             pole_pos=Vec3(),
             pole_weight=Float32(0.0),
             priority=priority,
+            chain_name=chain_name,
+        )
+
+    @staticmethod
+    def for_chain(
+        chain_name: String,
+        target_pos: Vec3,
+        pos_weight: Float32 = 1.0,
+        priority: Int = 0,
+    ) -> Self:
+        """Creates an effector that dispatches directly through a named `FullBodyIkChain`."""
+        return Self(
+            bone_node=-1,
+            chain_root_node=-1,
+            target_pos=target_pos,
+            pos_weight=pos_weight,
+            priority=priority,
+            chain_name=chain_name,
         )
 
 
@@ -1000,6 +1045,15 @@ struct FullBodyIkSolver(Copyable, Movable):
     var _ns_dq: List[Float32]
     var _ns_basis_rows: List[Float32]
     var _ns_basis_count: Int
+    # Pre-allocated reusable chain-solve / FABRIK scratch workspace (zero per-solve heap allocations)
+    var _chain_rev_nodes: List[Int]
+    var _chain_nodes: List[Int]
+    var _chain_pts: List[Vec3]
+    var _chain_rest_pts: List[Vec3]
+    var _chain_cone_limits: List[Float32]
+    var _chain_out_rots: List[Quat]
+    var _chain_len_scratch: List[Float32]
+    var _chain_single_eff: List[IkEffectorTarget]
     var _prepared_nodes: Int
 
     def __init__(out self, pelvis_node: Int = 0):
@@ -1035,10 +1089,18 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._ns_dq = List[Float32]()
         self._ns_basis_rows = List[Float32]()
         self._ns_basis_count = 0
+        self._chain_rev_nodes = List[Int]()
+        self._chain_nodes = List[Int]()
+        self._chain_pts = List[Vec3]()
+        self._chain_rest_pts = List[Vec3]()
+        self._chain_cone_limits = List[Float32]()
+        self._chain_out_rots = List[Quat]()
+        self._chain_len_scratch = List[Float32]()
+        self._chain_single_eff = List[IkEffectorTarget]()
         self._prepared_nodes = 0
 
     def prepare(mut self, node_count: Int):
-        """Pre-allocates all per-node scratch buffers so `solve()` runs zero-allocation."""
+        """Pre-allocates all per-node scratch buffers so `solve()` and `solve_chain()` run zero-allocation."""
         if self._prepared_nodes == node_count and len(self._scratch_rot_acc) == node_count:
             return
         self._prepared_nodes = node_count
@@ -1066,6 +1128,16 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._ns_y = List[Float32](capacity=64)
         self._ns_basis_rows = List[Float32](capacity=24 * max_d)
         self._ns_basis_count = 0
+        var chain_cap = max(16, node_count)
+        self._chain_rev_nodes = List[Int](capacity=chain_cap)
+        self._chain_nodes = List[Int](capacity=chain_cap)
+        self._chain_pts = List[Vec3](capacity=chain_cap)
+        self._chain_rest_pts = List[Vec3](capacity=chain_cap)
+        self._chain_cone_limits = List[Float32](capacity=chain_cap)
+        self._chain_out_rots = List[Quat](capacity=chain_cap)
+        self._chain_len_scratch = List[Float32](capacity=chain_cap)
+        self._chain_single_eff = List[IkEffectorTarget](capacity=1)
+        self._chain_single_eff.append(IkEffectorTarget())
         for i in range(len(self.joint_limits)):
             var bn = self.joint_limits[i].bone_node
             if bn >= 0 and bn < node_count:
@@ -1191,6 +1263,24 @@ struct FullBodyIkSolver(Copyable, Movable):
                 return i
         return -1
 
+    def find_chain_for_effector(self, eff: IkEffectorTarget) -> Int:
+        """Resolves a registered chain index for `eff`:
+        1. Explicit `eff.chain_name` match when non-empty.
+        2. Dedicated non-full-body chain (`TWO_BONE`/`FABRIK`/`SDLS`) matching `(root_node, end_node)`
+           when `eff` specifies a position-only sub-chain (`chain_root_node >= 0`)."""
+        if eff.chain_name.byte_length() > 0:
+            return self.find_chain(eff.chain_name)
+        if eff.chain_root_node >= 0 and eff.rot_weight <= Float32(0.0) and eff.look_weight <= Float32(0.0):
+            for i in range(len(self.chains)):
+                ref ch = self.chains[i]
+                if (
+                    ch.chain_kind != 3
+                    and ch.end_node == eff.bone_node
+                    and ch.root_node == eff.chain_root_node
+                ):
+                    return i
+        return -1
+
     def solve_chain(
         mut self,
         mut skel: SkeletonInstance,
@@ -1200,9 +1290,11 @@ struct FullBodyIkSolver(Copyable, Movable):
         max_iters: Int = 20,
         tol: Float32 = 1e-3,
     ) -> FullBodyIkResult:
-        """Solves a registered `FullBodyIkChain` on `skel`, dispatching `FRIG_IK_FABRIK` (1)
-        through `flint.core.ik.fabrik_constrained` and `SDLS`/`FULL_BODY`/`TWO_BONE` chains
-        through coupled damped Jacobian IK."""
+        """Zero-allocation solver for a registered `FullBodyIkChain` on `skel`, dispatching:
+        - `FRIG_IK_TWO_BONE` (0): analytic 2-bone pole IK (`solve_two_bone_pole`) + cone/hinge clamping.
+        - `FRIG_IK_FABRIK` (1): `flint.core.ik.fabrik_constrained` using preallocated solver scratch
+          with proper asymmetric hinge range `hinge_max_rad - hinge_min_rad` & `[hinge_min_rad, hinge_max_rad]` clamping.
+        - `FRIG_IK_SDLS` (2) / `FRIG_IK_FULL_BODY` (3): coupled damped Jacobian IK via preallocated scratch."""
         if chain_idx < 0 or chain_idx >= len(self.chains):
             return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
         skel.ensure_topology(model)
@@ -1211,58 +1303,143 @@ struct FullBodyIkSolver(Copyable, Movable):
             return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
         self.prepare(n)
         skel.update_matrices(model)
-        var ch = self.chains[chain_idx].copy()
-        if ch.end_node < 0 or ch.end_node >= n:
+        # Copy scalar chain metadata without allocating `String` name
+        var ch_root = self.chains[chain_idx].root_node
+        var ch_mid = self.chains[chain_idx].mid_node
+        var ch_end = self.chains[chain_idx].end_node
+        var ch_pole = self.chains[chain_idx].pole_local
+        var ch_kind = self.chains[chain_idx].chain_kind
+        var ch_role = self.chains[chain_idx].role
+        if ch_end < 0 or ch_end >= n:
             return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
 
-        if ch.chain_kind == 1:  # FRIG_IK_FABRIK
-            var rev_nodes = List[Int]()
-            var cur = ch.end_node
+        if (
+            ch_kind == 0  # FRIG_IK_TWO_BONE / analytic 2-bone
+            and ch_root >= 0
+            and ch_root < n
+            and ch_mid >= 0
+            and ch_mid < n
+            and ch_root != ch_mid
+            and ch_mid != ch_end
+            and skel.parents[ch_end] == ch_mid
+            and skel.parents[ch_mid] == ch_root
+        ):
+            var p_root = skel.global_position(ch_root)
+            var p_mid = skel.global_position(ch_mid)
+            var p_end = skel.global_position(ch_end)
+            var gr_root = skel.global_rotation(ch_root)
+            var gr_mid = skel.global_rotation(ch_mid)
+            var pole_w = p_mid + Vec3(0.0, 0.0, 1.0)
+            if ch_pole.length_squared() > Float32(1.0e-6):
+                var par_r = skel.parents[ch_root]
+                var ref_q = skel.global_rotation(par_r) if (par_r >= 0 and par_r < n) else Quat.identity()
+                pole_w = p_root + ref_q.rotate(ch_pole).normalized()
+            var dq = solve_two_bone_pole(p_root, p_mid, p_end, target_pos, pole_w, gr_root, gr_mid)
+            var new_r_root = (skel.pose.r[ch_root] * dq[0]).normalized()
+            var new_r_mid = (skel.pose.r[ch_mid] * dq[1]).normalized()
+            var lim_r = self.node_to_limit[ch_root]
+            if lim_r >= 0 and lim_r < len(self.joint_limits):
+                new_r_root = clamp_swing_twist_cone(new_r_root, self.joint_limits[lim_r])
+            var lim_m = self.node_to_limit[ch_mid]
+            if lim_m >= 0 and lim_m < len(self.joint_limits):
+                new_r_mid = clamp_swing_twist_cone(new_r_mid, self.joint_limits[lim_m])
+            skel.pose.r[ch_root] = new_r_root
+            skel.pose.r[ch_mid] = new_r_mid
+            skel.update_matrices(model)
+            var end_err_2b = (target_pos - skel.global_position(ch_end)).length()
+            return FullBodyIkResult(
+                converged=end_err_2b <= tol * Float32(5.0),
+                iterations=1,
+                max_pos_err_m=end_err_2b,
+                max_rot_err_rad=Float32(0.0),
+                com_pos=self.compute_com(skel),
+                pelvis_delta=Vec3(),
+            )
+
+        if ch_kind == 1:  # FRIG_IK_FABRIK (zero-alloc via preallocated `_chain_*` scratch)
+            self._chain_rev_nodes.clear()
+            var cur = ch_end
             var guard = 0
             while cur >= 0 and cur < n and guard < n:
-                rev_nodes.append(cur)
-                if cur == ch.root_node:
+                self._chain_rev_nodes.append(cur)
+                if cur == ch_root:
                     break
                 cur = skel.parents[cur]
                 guard += 1
-            var k = len(rev_nodes)
+            var k = len(self._chain_rev_nodes)
             if k < 2:
-                return FullBodyIkResult(False, 0, (target_pos - skel.global_position(ch.end_node)).length(), Float32(0.0), self.compute_com(skel), Vec3())
-            var nodes = List[Int](capacity=k)
-            var pts = List[Vec3](capacity=k)
+                return FullBodyIkResult(False, 0, (target_pos - skel.global_position(ch_end)).length(), Float32(0.0), self.compute_com(skel), Vec3())
+            self._chain_nodes.clear()
+            self._chain_pts.clear()
+            self._chain_rest_pts.clear()
+            self._chain_out_rots.clear()
             for i in range(k):
-                var nid = rev_nodes[k - 1 - i]
-                nodes.append(nid)
-                pts.append(skel.global_position(nid))
+                var nid = self._chain_rev_nodes[k - 1 - i]
+                var gp = skel.global_position(nid)
+                self._chain_nodes.append(nid)
+                self._chain_pts.append(gp)
+                self._chain_rest_pts.append(gp)
+                self._chain_out_rots.append(Quat.identity())
             var segs = k - 1
-            var cone_limits = List[Float32](length=segs, fill=_PI)
-            for i in range(1, segs):
-                var lim_idx = self.node_to_limit[nodes[i]]
-                if lim_idx >= 0 and lim_idx < len(self.joint_limits):
-                    ref lim = self.joint_limits[lim_idx]
-                    cone_limits[i] = max(Float32(0.05), min(_PI, max(lim.swing_x_rad, lim.swing_z_rad)))
-            var rest_pts = pts.copy()
-            var out_rots = List[Quat](length=k, fill=Quat.identity())
-            var len_scratch = List[Float32](length=segs, fill=Float32(0.0))
+            self._chain_cone_limits.clear()
+            self._chain_len_scratch.clear()
+            for i in range(segs):
+                var cone_val = _PI
+                if i > 0:
+                    var lim_idx = self.node_to_limit[self._chain_nodes[i]]
+                    if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                        ref lim = self.joint_limits[lim_idx]
+                        if lim.is_hinge:
+                            # Use full asymmetric hinge range `hinge_max_rad - hinge_min_rad`
+                            # (never the 0.02 rad placeholder swing_x_rad!) so FABRIK can sweep
+                            # across `[hinge_min_rad, hinge_max_rad]` before exact hinge clamping.
+                            var h_min = min(lim.hinge_min_rad, lim.hinge_max_rad)
+                            var h_max = max(lim.hinge_min_rad, lim.hinge_max_rad)
+                            var h_range = max(Float32(0.0), h_max - h_min)
+                            var h_reach = max(h_range, max(abs(h_min), abs(h_max))) + lim.hinge_off_axis_rad
+                            cone_val = min(_PI, h_reach) if h_range <= Float32(1.0e-4) else max(Float32(0.05), min(_PI, h_reach))
+                        else:
+                            cone_val = max(Float32(0.05), min(_PI, max(lim.swing_x_rad, lim.swing_z_rad)))
+                self._chain_cone_limits.append(cone_val)
+                self._chain_len_scratch.append(Float32(0.0))
             _ = fabrik_constrained(
-                pts,
-                rest_pts,
+                self._chain_pts,
+                self._chain_rest_pts,
                 target_pos,
-                cone_limits,
-                out_rots,
-                len_scratch,
+                self._chain_cone_limits,
+                self._chain_out_rots,
+                self._chain_len_scratch,
                 iterations=max(1, max_iters),
                 tolerance=tol,
             )
-            # Reconstruct minimal-twist local rotations along the solved chain
+            # Reconstruct minimal-twist local rotations along the solved chain with exact
+            # in-plane hinge projection and `[hinge_min_rad, hinge_max_rad]` / swing-twist clamping.
             for i in range(segs):
-                var jn = nodes[i]
-                var child = nodes[i + 1]
+                var jn = self._chain_nodes[i]
+                var child = self._chain_nodes[i + 1]
                 var p_j = skel.global_position(jn)
                 var cur_dir = (skel.global_position(child) - p_j).normalized()
-                var want_dir = (pts[i + 1] - p_j).normalized()
+                var want_dir = (self._chain_pts[i + 1] - p_j).normalized()
                 if cur_dir.length_squared() > Float32(1.0e-8) and want_dir.length_squared() > Float32(1.0e-8):
-                    var dq_w = shortest_arc_quat(cur_dir, want_dir)
+                    var lim_idx = self.node_to_limit[jn]
+                    var dq_w: Quat
+                    if (
+                        lim_idx >= 0
+                        and lim_idx < len(self.joint_limits)
+                        and _is_strict_hinge(self.joint_limits[lim_idx])
+                    ):
+                        var hw = _world_hinge_axis(skel, jn, self.joint_limits[lim_idx])
+                        var c_p = cur_dir - hw * cur_dir.dot(hw)
+                        var w_p = want_dir - hw * want_dir.dot(hw)
+                        if c_p.length_squared() > Float32(1.0e-8) and w_p.length_squared() > Float32(1.0e-8):
+                            var cu = c_p.normalized()
+                            var wu = w_p.normalized()
+                            var d_ang = det_atan2(cu.cross(wu).dot(hw), cu.dot(wu))
+                            dq_w = quat_from_scaled_angle_axis(hw * d_ang)
+                        else:
+                            dq_w = Quat.identity()
+                    else:
+                        dq_w = shortest_arc_quat(cur_dir, want_dir)
                     var new_w = (dq_w * skel.global_rotation(jn)).normalized()
                     var par = skel.parents[jn]
                     var new_local = (
@@ -1270,12 +1447,11 @@ struct FullBodyIkSolver(Copyable, Movable):
                         if par >= 0 and par < n
                         else new_w
                     )
-                    var lim_idx = self.node_to_limit[jn]
                     if lim_idx >= 0 and lim_idx < len(self.joint_limits):
                         new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
                     skel.pose.r[jn] = new_local
                     skel.update_matrices(model)
-            var end_err = (target_pos - skel.global_position(ch.end_node)).length()
+            var end_err = (target_pos - skel.global_position(ch_end)).length()
             return FullBodyIkResult(
                 converged=end_err <= tol * Float32(5.0),
                 iterations=max(1, max_iters),
@@ -1285,28 +1461,29 @@ struct FullBodyIkSolver(Copyable, Movable):
                 pelvis_delta=Vec3(),
             )
 
-        var effs = List[IkEffectorTarget](capacity=1)
-        var has_pole = ch.pole_local.length_squared() > Float32(1.0e-6)
+        # FRIG_IK_SDLS (2), FRIG_IK_FULL_BODY (3), or multi-segment fallback: zero-alloc single-effector DLS
+        var has_pole = ch_pole.length_squared() > Float32(1.0e-6)
         var pole_w = (
-            skel.global_position(ch.root_node) + ch.pole_local.normalized()
-            if (has_pole and ch.root_node >= 0 and ch.root_node < n)
+            skel.global_position(ch_root) + ch_pole.normalized()
+            if (has_pole and ch_root >= 0 and ch_root < n)
             else Vec3()
         )
-        effs.append(
-            IkEffectorTarget.position_rot(
-                bone_node=ch.end_node,
-                target_pos=target_pos,
-                pos_weight=Float32(1.0),
-                rot_weight=Float32(0.0),
-                chain_root_node=ch.root_node,
-                is_foot=(ch.role == 1),
-                has_pole=has_pole,
-                pole_pos=pole_w,
-                pole_weight=Float32(0.35) if has_pole else Float32(0.0),
-                priority=0,
-            )
-        )
-        return self.solve(skel, model, effs, max_iters=max_iters, tol=tol)
+        if len(self._chain_single_eff) == 0:
+            self._chain_single_eff.append(IkEffectorTarget())
+        self._chain_single_eff[0].bone_node = ch_end
+        self._chain_single_eff[0].chain_root_node = ch_root
+        self._chain_single_eff[0].target_pos = target_pos
+        self._chain_single_eff[0].pos_weight = Float32(1.0)
+        self._chain_single_eff[0].target_rot = Quat.identity()
+        self._chain_single_eff[0].rot_weight = Float32(0.0)
+        self._chain_single_eff[0].look_weight = Float32(0.0)
+        self._chain_single_eff[0].is_foot = (ch_role == 1)
+        self._chain_single_eff[0].has_pole = has_pole
+        self._chain_single_eff[0].pole_pos = pole_w
+        self._chain_single_eff[0].pole_weight = Float32(0.35) if has_pole else Float32(0.0)
+        self._chain_single_eff[0].priority = 0
+        var eff_addr = Int(self._chain_single_eff.unsafe_ptr())
+        return self._solve_from_addr(skel, model, eff_addr, 1, max_iters=max_iters, tol=tol)
 
     def set_bone_stiffness(mut self, bone_node: Int, stiffness: Float32):
         if bone_node >= 0 and bone_node < len(self.bone_stiffness):
@@ -1335,12 +1512,30 @@ struct FullBodyIkSolver(Copyable, Movable):
     ) -> FullBodyIkResult:
         """Solves simultaneous 6-DOF effectors, look-at tasks, CoM/pelvis coupling, and
         swing-twist joint cone limits directly on `skel` with zero per-iteration allocations."""
+        var eff_count = len(effectors)
+        if eff_count == 0:
+            return FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+        var eff_addr = Int(effectors.unsafe_ptr())
+        var res = self._solve_from_addr(skel, model, eff_addr, eff_count, max_iters=max_iters, tol=tol)
+        _ = len(effectors)
+        return res
+
+    def _solve_from_addr(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        eff_addr: Int,
+        eff_count: Int,
+        max_iters: Int = 20,
+        tol: Float32 = 1e-3,
+    ) -> FullBodyIkResult:
         skel.ensure_topology(model)
         var n = skel.node_count
-        if n == 0 or len(effectors) == 0:
+        if n == 0 or eff_count <= 0 or eff_addr == 0:
             return FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
         self.prepare(n)
         skel.update_matrices(model)
+        var eff_ptr = Pointer[IkEffectorTarget, ImmutAnyOrigin](unsafe_from_address=eff_addr)
 
         var pelvis_init = (
             skel.pose.t[self.pelvis_node]
@@ -1353,8 +1548,8 @@ struct FullBodyIkSolver(Copyable, Movable):
 
         # Collect sorted unique priority tiers (zero-alloc via reusable `_scratch_tiers`)
         self._scratch_tiers.clear()
-        for ei in range(len(effectors)):
-            var p = effectors[ei].priority
+        for ei in range(eff_count):
+            var p = eff_ptr[unsafe_offset=ei].priority
             var seen = False
             for ti in range(len(self._scratch_tiers)):
                 if self._scratch_tiers[ti] == p:
@@ -1376,8 +1571,8 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._ns_active_joints.clear()
         for i in range(n):
             self._ns_node_to_col[i] = -1
-        for ei in range(len(effectors)):
-            ref eff = effectors[ei]
+        for ei in range(eff_count):
+            ref eff = eff_ptr[unsafe_offset=ei]
             var eb = eff.bone_node
             if eb < 0 or eb >= n:
                 continue
@@ -1426,8 +1621,8 @@ struct FullBodyIkSolver(Copyable, Movable):
                 var top_prio = self._scratch_tiers[0]
                 var pull_sum = Vec3()
                 var pull_w = Float32(0.0)
-                for ei in range(len(effectors)):
-                    ref eff = effectors[ei]
+                for ei in range(eff_count):
+                    ref eff = eff_ptr[unsafe_offset=ei]
                     if eff.pos_weight > Float32(0.0) and eff.bone_node >= 0 and eff.bone_node < n:
                         var cur_ep = skel.global_position(eff.bone_node)
                         var err_e = eff.target_pos - cur_ep
@@ -1466,8 +1661,8 @@ struct FullBodyIkSolver(Copyable, Movable):
 
                 # First pass: assemble coupled Jacobian rows `J_tier` [R x D] and residual vector `rhs` [R]
                 # for ALL active effectors in `cur_tier` simultaneously.
-                for ei in range(len(effectors)):
-                    ref eff = effectors[ei]
+                for ei in range(eff_count):
+                    ref eff = eff_ptr[unsafe_offset=ei]
                     if eff.priority != cur_tier:
                         continue
                     var eb = eff.bone_node
@@ -1755,8 +1950,8 @@ struct FullBodyIkSolver(Copyable, Movable):
         # Final residual check
         var max_pos_err = Float32(0.0)
         var max_rot_err = Float32(0.0)
-        for ei in range(len(effectors)):
-            ref eff = effectors[ei]
+        for ei in range(eff_count):
+            ref eff = eff_ptr[unsafe_offset=ei]
             if eff.bone_node < 0 or eff.bone_node >= n:
                 continue
             if eff.pos_weight > Float32(0.0):

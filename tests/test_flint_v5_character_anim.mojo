@@ -20,6 +20,7 @@ from std.testing import assert_equal, assert_true
 
 from flint.anim.animator import Animator
 from flint.anim.apparel_transfer import TransferConfig, morph_distance_attenuation, transfer_skin_weights
+from flint.anim.correctives import PostIkDeformationStack, RbfPoseDriver
 from flint.anim.facial import (
     ARKIT_JAW_OPEN,
     Audio2FaceResource,
@@ -44,7 +45,7 @@ from flint.anim.flrig import (
     load_flrig_bytes,
     save_flrig_bytes,
 )
-from flint.anim.inertialize import quat_from_scaled_angle_axis
+from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_angle_axis
 from flint.anim.geodesic_rig import (
     RigBoneSegment,
     bind_mesh_geodesic_voxel,
@@ -67,6 +68,7 @@ from flint.anim.graph import (
     TransitionDef,
 )
 from flint.anim.jacobian_ik import (
+    FullBodyIkChain,
     FullBodyIkSolver,
     IkEffectorTarget,
     JointConeLimit,
@@ -3179,8 +3181,544 @@ def test_v18d_ik_roles_leg_only_footplant_glb_skin_and_unirig_skip() raises:
     )
 
 
+# ---------------------------------------------------------------------------
+# 18. v19-D #049/#052 Live ECS Chain IK Dispatch, Asymmetric Hinge & v4 Codec
+# ---------------------------------------------------------------------------
+
+
+def _make_v19d_chain_model() -> NativeModel:
+    var m = NativeModel()
+    var names: List[String] = [
+        "hips", "spine", "chest", "head",
+        "l_upper_arm", "l_forearm", "l_hand",
+        "r_upper_arm", "r_forearm", "r_hand",
+        "tail_0", "tail_1", "tail_2",
+    ]
+    var parents: List[Int] = [-1, 0, 1, 2, 2, 4, 5, 2, 7, 8, 0, 10, 11]
+    var trans: List[Vec3] = [
+        Vec3(0.0, 0.95, 0.0), Vec3(0.0, 0.20, 0.0), Vec3(0.0, 0.25, 0.0), Vec3(0.0, 0.25, 0.0),
+        Vec3(-0.20, 0.0, 0.0), Vec3(-0.30, 0.0, 0.0), Vec3(-0.28, 0.0, 0.0),
+        Vec3(0.20, 0.0, 0.0), Vec3(0.30, 0.0, 0.0), Vec3(0.28, 0.0, 0.0),
+        Vec3(0.0, 0.0, -0.15), Vec3(0.0, 0.0, -0.25), Vec3(0.0, 0.0, -0.25),
+    ]
+    for i in range(len(names)):
+        var nd = NativeNode()
+        nd.name = names[i]
+        nd.translation = trans[i]
+        nd.base_translation = trans[i]
+        m.nodes.append(nd^)
+    for i in range(len(parents)):
+        if parents[i] >= 0:
+            m.nodes[parents[i]].children.append(i)
+        else:
+            m.roots.append(i)
+    return m^
+
+
+def test_v19d_live_chain_ik_v4_codec_asymmetric_hinge_and_scratch() raises:
+    print("  [18/20] v19-D #049/#052 live ECS chain IK dispatch, asymmetric hinge, zero-alloc scratch & v4 codec...")
+    var mdl = _make_v19d_chain_model()
+
+    # (a) Asymmetric hinge clamping in `solve_chain` (FRIG_IK_FABRIK) + zero-alloc scratch invariance
+    var solver = FullBodyIkSolver(pelvis_node=0)
+    solver.pelvis_pull_gain = Float32(0.0)
+    solver.add_chain(
+        FullBodyIkChain("l_arm_fab", 4, 5, 6, Vec3(0.0, 0.0, -1.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM)
+    )
+    solver.add_chain(
+        FullBodyIkChain("r_arm_2b", 7, 8, 9, Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM)
+    )
+    solver.add_chain(
+        FullBodyIkChain("tail_sdls", 10, 11, 12, Vec3(0.0, 1.0, 0.0), FRIG_IK_SDLS, FRIG_IK_ROLE_TAIL)
+    )
+    var d2r = _PI / Float32(180.0)
+    # Asymmetric elbow hinge on l_forearm (node 5): strictly [+15 deg, +130 deg] around Y axis
+    # (bend forward in +Z -> positive rotation around +Y rotates (-1,0,0) toward (0,0,+1)!)
+    solver.add_joint_limit(
+        JointConeLimit.make_hinge(
+            bone_node=5,
+            hinge_axis=Vec3(0.0, 1.0, 0.0),
+            hinge_min_deg=Float32(15.0),
+            hinge_max_deg=Float32(130.0),
+            stiffness=Float32(0.05),
+        )
+    )
+
+    var sk = SkeletonInstance()
+    sk.reset_to_rest(mdl)
+    sk.update_matrices(mdl)
+    solver.prepare(sk.node_count)
+
+    # Capture preallocated scratch buffer pointers BEFORE solves
+    var p_rev = Int(solver._chain_rev_nodes.unsafe_ptr())
+    var p_nod = Int(solver._chain_nodes.unsafe_ptr())
+    var p_pts = Int(solver._chain_pts.unsafe_ptr())
+    var p_rst = Int(solver._chain_rest_pts.unsafe_ptr())
+    var p_con = Int(solver._chain_cone_limits.unsafe_ptr())
+    var p_rot = Int(solver._chain_out_rots.unsafe_ptr())
+    var p_len = Int(solver._chain_len_scratch.unsafe_ptr())
+    var p_eff = Int(solver._chain_single_eff.unsafe_ptr())
+
+    # Allowed flexion target (+Z forward bend, well inside [15 deg, 130 deg])
+    var c_fab = solver.find_chain("l_arm_fab")
+    var c_2b = solver.find_chain("r_arm_2b")
+    var c_sdls = solver.find_chain("tail_sdls")
+    var res_allow = solver.solve_chain(sk, mdl, c_fab, Vec3(-0.46, 1.40, 0.32), max_iters=24, tol=Float32(1.0e-3))
+    assert_true(
+        res_allow.max_pos_err_m < Float32(0.04),
+        "#049: FABRIK asymmetric hinge must reach allowed flexion target (not frozen at 0.02 rad)",
+    )
+    var ang_allow = quat_to_scaled_angle_axis(sk.pose.r[5]).dot(Vec3(0.0, 1.0, 0.0))
+    assert_true(
+        ang_allow >= Float32(15.0) * d2r - Float32(1.0e-3) and ang_allow <= Float32(130.0) * d2r + Float32(1.0e-3),
+        "#049: FABRIK elbow hinge must stay strictly inside asymmetric [15 deg, 130 deg]",
+    )
+
+    # Forbidden hyperextension target (-Z backward bend -> would need negative Y angle)
+    sk.reset_to_rest(mdl)
+    sk.update_matrices(mdl)
+    _ = solver.solve_chain(sk, mdl, c_fab, Vec3(-0.50, 1.40, -0.35), max_iters=24, tol=Float32(1.0e-3))
+    var ang_forbid = quat_to_scaled_angle_axis(sk.pose.r[5]).dot(Vec3(0.0, 1.0, 0.0))
+    assert_true(
+        ang_forbid >= Float32(15.0) * d2r - Float32(1.0e-3),
+        "#049: FABRIK must clamp forbidden negative bend to hinge_min_rad (+15 deg)",
+    )
+
+    # Extreme fold target (near shoulder -> would exceed +130 deg)
+    sk.reset_to_rest(mdl)
+    sk.update_matrices(mdl)
+    _ = solver.solve_chain(sk, mdl, c_fab, Vec3(-0.22, 1.40, 0.04), max_iters=24, tol=Float32(1.0e-3))
+    var ang_max = quat_to_scaled_angle_axis(sk.pose.r[5]).dot(Vec3(0.0, 1.0, 0.0))
+    assert_true(
+        ang_max <= Float32(130.0) * d2r + Float32(1.0e-3),
+        "#049: FABRIK must clamp extreme flexion to hinge_max_rad (+130 deg)",
+    )
+
+    # Solve analytic 2-bone and SDLS chains as well and confirm ZERO scratch reallocation
+    var res_2b = solver.solve_chain(sk, mdl, c_2b, Vec3(0.50, 1.40, 0.28), max_iters=20, tol=Float32(1.0e-3))
+    assert_true(res_2b.max_pos_err_m < Float32(0.02), "#049: analytic 2-bone chain must converge tightly")
+    var res_sdls = solver.solve_chain(sk, mdl, c_sdls, Vec3(0.18, 1.12, -0.52), max_iters=24, tol=Float32(1.0e-3))
+    assert_true(res_sdls.max_pos_err_m < Float32(0.03), "#049: SDLS chain must converge tightly")
+
+    assert_equal(Int(solver._chain_rev_nodes.unsafe_ptr()), p_rev, "#049: _chain_rev_nodes must not reallocate")
+    assert_equal(Int(solver._chain_nodes.unsafe_ptr()), p_nod, "#049: _chain_nodes must not reallocate")
+    assert_equal(Int(solver._chain_pts.unsafe_ptr()), p_pts, "#049: _chain_pts must not reallocate")
+    assert_equal(Int(solver._chain_rest_pts.unsafe_ptr()), p_rst, "#049: _chain_rest_pts must not reallocate")
+    assert_equal(Int(solver._chain_cone_limits.unsafe_ptr()), p_con, "#049: _chain_cone_limits must not reallocate")
+    assert_equal(Int(solver._chain_out_rots.unsafe_ptr()), p_rot, "#049: _chain_out_rots must not reallocate")
+    assert_equal(Int(solver._chain_len_scratch.unsafe_ptr()), p_len, "#049: _chain_len_scratch must not reallocate")
+    assert_equal(Int(solver._chain_single_eff.unsafe_ptr()), p_eff, "#049: _chain_single_eff must not reallocate")
+
+    # (b) Live ECS `_sys_anim_full_body_ik` dispatching named FABRIK + TWO_BONE + SDLS + full-body look-at
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(19049)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid, mdl.copy())
+    var ent = app.world.spawn()
+    _ = app.world.insert[LocalTransform](ent, LocalTransform(Vec3()))
+    _ = app.world.insert[SkeletonComponent](ent, SkeletonComponent(mid))
+
+    var fbik_c = FullBodyIkComponent(pelvis_node=0, max_iters=24, tol=Float32(1.0e-3), enabled=True)
+    fbik_c.solver.pelvis_pull_gain = Float32(0.0)
+    fbik_c.solver.add_chain(
+        FullBodyIkChain("l_arm_fab", 4, 5, 6, Vec3(0.0, 0.0, -1.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM)
+    )
+    fbik_c.solver.add_chain(
+        FullBodyIkChain("r_arm_2b", 7, 8, 9, Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM)
+    )
+    fbik_c.solver.add_chain(
+        FullBodyIkChain("tail_sdls", 10, 11, 12, Vec3(0.0, 1.0, 0.0), FRIG_IK_SDLS, FRIG_IK_ROLE_TAIL)
+    )
+    var l_tgt = Vec3(-0.48, 1.40, 0.30)
+    var r_tgt = Vec3(0.48, 1.40, 0.30)
+    var t_tgt = Vec3(0.16, 1.08, -0.52)
+    fbik_c.effectors.append(IkEffectorTarget.for_chain("l_arm_fab", l_tgt))
+    fbik_c.effectors.append(IkEffectorTarget.for_chain("r_arm_2b", r_tgt))
+    fbik_c.effectors.append(IkEffectorTarget.for_chain("tail_sdls", t_tgt))
+    # Plus an unnamed full-body SDLS look-at effector on head (node 3)
+    fbik_c.effectors.append(
+        IkEffectorTarget.look_at(3, Vec3(0.4, 1.75, 1.0), Vec3(0.0, 0.0, 1.0), Float32(0.8), chain_root_node=1)
+    )
+
+    # (c) `FullBodyIkComponent` v4 binary + JSON roundtrip (chains + effector.chain_name) + v1/v2/v3 compat
+    assert_equal(FullBodyIkComponent.SCHEMA_VERSION, 4, "#052: FullBodyIkComponent must be schema v4")
+    var bw_v4 = BlobWriter()
+    fbik_c.write_bin(bw_v4)
+    var br_v4 = BlobReader(bw_v4.data.copy())
+    var fbik_rt = FullBodyIkComponent.read_bin(br_v4, FullBodyIkComponent.SCHEMA_VERSION)
+    assert_equal(len(fbik_rt.solver.chains), 3, "#052: v4 binary roundtrip must preserve all 3 chains")
+    assert_equal(fbik_rt.solver.chains[0].name, "l_arm_fab")
+    assert_equal(fbik_rt.solver.chains[0].chain_kind, FRIG_IK_FABRIK)
+    assert_equal(fbik_rt.solver.chains[1].name, "r_arm_2b")
+    assert_equal(fbik_rt.solver.chains[1].chain_kind, FRIG_IK_TWO_BONE)
+    assert_equal(fbik_rt.solver.chains[2].name, "tail_sdls")
+    assert_equal(fbik_rt.solver.chains[2].chain_kind, FRIG_IK_SDLS)
+    assert_equal(len(fbik_rt.effectors), 4)
+    assert_equal(fbik_rt.effectors[0].chain_name, "l_arm_fab")
+    assert_equal(fbik_rt.effectors[1].chain_name, "r_arm_2b")
+    assert_equal(fbik_rt.effectors[2].chain_name, "tail_sdls")
+    assert_equal(fbik_rt.effectors[3].chain_name, "")
+
+    var j_str = fbik_c.write_json()
+    var j_doc = parse_json(List[UInt8](j_str.as_bytes()))
+    var fbik_jrt = FullBodyIkComponent.read_json(j_doc, j_doc.root)
+    assert_equal(len(fbik_jrt.solver.chains), 3, "#052: JSON roundtrip must preserve solver.chains")
+    assert_equal(fbik_jrt.solver.chains[0].name, "l_arm_fab")
+    assert_equal(fbik_jrt.effectors[0].chain_name, "l_arm_fab")
+    assert_equal(fbik_jrt.effectors[3].chain_name, "")
+
+    # Backwards-compatible v3 binary blob (no effector.chain_name, no solver.chains)
+    var bw_v3 = BlobWriter()
+    bw_v3.boolean(True); bw_v3.integer(16); bw_v3.f32(Float32(1.0e-3)); bw_v3.integer(0)
+    bw_v3.vec3(Vec3()); bw_v3.f32(Float32(0.0)); bw_v3.f32(Float32(0.25)); bw_v3.f32(Float32(0.35))
+    bw_v3.f32(Float32(0.18)); bw_v3.f32(Float32(0.30))
+    bw_v3.u32(UInt32(0))  # 0 limits
+    bw_v3.u32(UInt32(1))  # 1 effector (v3 layout: ends with priority, no chain_name)
+    bw_v3.integer(6); bw_v3.integer(4); bw_v3.vec3(l_tgt); bw_v3.f32(Float32(1.0))
+    bw_v3.quat(Quat.identity()); bw_v3.f32(Float32(0.0)); bw_v3.vec3(Vec3(0.0, 0.0, 1.0))
+    bw_v3.vec3(Vec3()); bw_v3.f32(Float32(0.0)); bw_v3.boolean(False); bw_v3.boolean(False)
+    bw_v3.vec3(Vec3()); bw_v3.f32(Float32(0.0)); bw_v3.integer(2)
+    var br_v3 = BlobReader(bw_v3.data.copy())
+    var fbik_v3 = FullBodyIkComponent.read_bin(br_v3, 3)
+    assert_equal(len(fbik_v3.effectors), 1)
+    assert_equal(fbik_v3.effectors[0].priority, 2)
+    assert_equal(fbik_v3.effectors[0].chain_name, "")
+    assert_equal(len(fbik_v3.solver.chains), 0)
+
+    # Insert roundtripped v4 component into live ECS and step one frame
+    _ = app.world.insert[FullBodyIkComponent](ent, fbik_rt^)
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    var fbik_live = app.world.get_ptr[FullBodyIkComponent](ent)
+    var sk_live = app.world.get_ptr[SkeletonComponent](ent)
+    assert_true(Bool(fbik_live) and Bool(sk_live))
+    assert_equal(fbik_live.value()[].solves_executed, 1)
+    assert_equal(
+        fbik_live.value()[].chain_solves_executed,
+        3,
+        "#049: _sys_anim_full_body_ik must dispatch all 3 named chains through solve_chain",
+    )
+    var l_hand_pos = sk_live.value()[].skeleton.global_position(6)
+    var r_hand_pos = sk_live.value()[].skeleton.global_position(9)
+    var t_tip_pos = sk_live.value()[].skeleton.global_position(12)
+    assert_true((l_hand_pos - l_tgt).length() < Float32(0.04), "#049: live ECS FABRIK chain must reach target")
+    assert_true((r_hand_pos - r_tgt).length() < Float32(0.03), "#049: live ECS TWO_BONE chain must reach target")
+    assert_true((t_tip_pos - t_tgt).length() < Float32(0.04), "#049: live ECS SDLS chain must reach target")
+    app.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 19. v19-D #046 Multi-Channel Per-Bone Post-IK Deformation Stack
+# ---------------------------------------------------------------------------
+
+
+def test_v19d_multichannel_post_ik_correctives() raises:
+    print("  [19/20] v19-D #046 multi-channel per-bone PostIkDeformationStack & Component ECS...")
+    var mdl = NativeModel()
+    var bnames: List[String] = ["body_mesh", "l_shoulder", "r_shoulder", "l_elbow", "l_forearm"]
+    var bpar: List[Int] = [-1, 0, 0, 1, 3]
+    for i in range(len(bnames)):
+        var nd = NativeNode()
+        nd.name = bnames[i]
+        nd.base_rotation = Quat.identity()
+        nd.rotation = Quat.identity()
+        if i == 0:
+            nd.mesh = 0
+            nd.base_morph_weights = List[Float32](length=6, fill=Float32(0.0))
+        mdl.nodes.append(nd^)
+    for i in range(len(bpar)):
+        if bpar[i] >= 0:
+            mdl.nodes[bpar[i]].children.append(i)
+        else:
+            mdl.roots.append(i)
+    var mesh0 = NativeMesh()
+    mesh0.morph_count = 6
+    mdl.meshes.append(mesh0^)
+    mdl.morph_names = [
+        String("l_sh_up"),
+        String("l_sh_fwd"),
+        String("r_sh_up"),
+        String("l_elbow_bend"),
+        String("l_forearm_twist"),
+        String("facial_smile"),
+    ]
+    mdl.morph_weights = List[Float32](length=6, fill=Float32(0.0))
+
+    var stack = PostIkDeformationStack(morph_node=0)
+    # Driver 1: Left shoulder RBF targeting channels 0 (swing_x) & 1 (swing_z)
+    var rbf_l = RbfPoseDriver(1, False)
+    rbf_l.add_sculpted_pose(Float32(1.0), Float32(0.0), 0)
+    rbf_l.add_sculpted_pose(Float32(0.0), Float32(1.0), 1)
+    rbf_l.finalize()
+    stack.add_rbf_driver(rbf_l^)
+    # Driver 2: Right shoulder RBF targeting channel 2
+    var rbf_r = RbfPoseDriver(2, False)
+    rbf_r.add_sculpted_pose(Float32(0.9), Float32(0.0), 2)
+    rbf_r.finalize()
+    stack.add_rbf_driver(rbf_r^)
+    # Driver 3 & 4: Linear swing (elbow -> ch 3) and axial Y twist (forearm -> ch 4)
+    stack.add_swing_twist_corrective(3, 3, Float32(1.0), Float32(0.0), Float32(0.0))
+    stack.add_swing_twist_corrective(4, 4, Float32(0.0), Float32(0.0), Float32(1.0))
+
+    # Roundtrip PostIkDeformationComponent v2 (binary + JSON) & v1 compatibility
+    var dc = PostIkDeformationComponent(stack^, True)
+    var bw = BlobWriter()
+    dc.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var dc_rt = PostIkDeformationComponent.read_bin(br, PostIkDeformationComponent.SCHEMA_VERSION)
+    assert_equal(len(dc_rt.stack.rbf_drivers), 2)
+    assert_equal(dc_rt.stack.correctives.count(), 2)
+    assert_true(abs(dc_rt.stack.correctives.rows[1].twist - Float32(1.0)) < Float32(1.0e-5))
+
+    var dj_s = dc.write_json()
+    var dj_doc = parse_json(List[UInt8](dj_s.as_bytes()))
+    var dc_jrt = PostIkDeformationComponent.read_json(dj_doc, dj_doc.root)
+    assert_true(abs(dc_jrt.stack.correctives.rows[1].twist - Float32(1.0)) < Float32(1.0e-5))
+
+    # Live ECS evaluation via AnimPlugin
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(19046)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid, mdl.copy())
+    var ent = app.world.spawn()
+    _ = app.world.insert[LocalTransform](ent, LocalTransform(Vec3()))
+    var skc = SkeletonComponent(mid)
+    skc.skeleton.reset_to_rest(mdl)
+    # Pose all 4 bones simultaneously and seed non-driven facial channel 5 = 0.65
+    skc.skeleton.pose.r[1] = quat_from_scaled_angle_axis(Vec3(1.0, 0.0, 0.0))       # l_shoulder swing_x ~ 1.0 -> ch 0
+    skc.skeleton.pose.r[2] = quat_from_scaled_angle_axis(Vec3(0.9, 0.0, 0.0))       # r_shoulder swing_x ~ 0.9 -> ch 2
+    skc.skeleton.pose.r[3] = quat_from_scaled_angle_axis(Vec3(0.75, 0.0, 0.0))      # l_elbow swing_x ~ 0.75 -> ch 3
+    skc.skeleton.pose.r[4] = quat_from_scaled_angle_axis(Vec3(0.0, 0.80, 0.0))      # l_forearm twist_y ~ 0.80 -> ch 4
+    var init_m = List[Float32](length=6, fill=Float32(0.0))
+    init_m[5] = Float32(0.65)
+    skc.skeleton.pose.morphs[0] = init_m^
+    _ = app.world.insert[SkeletonComponent](ent, skc^)
+    _ = app.world.insert[PostIkDeformationComponent](ent, dc_rt^)
+
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    var dc_ptr = app.world.get_ptr[PostIkDeformationComponent](ent)
+    var sk_ptr = app.world.get_ptr[SkeletonComponent](ent)
+    assert_true(Bool(dc_ptr) and Bool(sk_ptr))
+    ref d_live = dc_ptr.value()[unsafe_offset=0]
+    ref s_live = sk_ptr.value()[unsafe_offset=0]
+    assert_true(
+        len(d_live.morph_channel_indices) >= 4
+        and len(d_live.morph_channel_indices) == len(d_live.morph_channel_weights),
+        "#046: PostIkDeformationComponent must emit all 4 active corrective morph channels",
+    )
+    assert_true(d_live.morph_weight_by_channel(0) > Float32(0.85), "#046: ch 0 (l_sh_up) must fire")
+    assert_true(d_live.morph_weight_by_channel(2) > Float32(0.85), "#046: ch 2 (r_sh_up) must fire")
+    assert_true(d_live.morph_weight_by_channel(3) > Float32(0.65), "#046: ch 3 (l_elbow_bend) must fire")
+    assert_true(d_live.morph_weight_by_channel(4) > Float32(0.70), "#046: ch 4 (l_forearm_twist) must fire")
+    assert_true(d_live.morph_weight > Float32(0.85), "#046: scalar morph_weight summary must reflect max active weight")
+
+    ref morphs_out = s_live.skeleton.pose.morphs[0]
+    assert_equal(len(morphs_out), 6)
+    assert_true(morphs_out[0] > Float32(0.85) and morphs_out[2] > Float32(0.85))
+    assert_true(morphs_out[3] > Float32(0.65) and morphs_out[4] > Float32(0.70))
+    assert_true(abs(morphs_out[5] - Float32(0.65)) < Float32(1.0e-5), "#046: non-driven facial channel must be preserved")
+
+    # Frame 2: return elbow (node 3) to rest -> channel 3 must reset to 0 while ch 0, 2, 4 & facial ch 5 stay active
+    app.world.get_ptr_mut[SkeletonComponent](ent).value()[].skeleton.pose.r[3] = Quat.identity()
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var dc_f2 = app.world.get_ptr[PostIkDeformationComponent](ent).value()
+    var m_f2 = app.world.get_ptr[SkeletonComponent](ent).value()[].skeleton.pose.morphs[0].copy()
+    assert_true(dc_f2[].morph_weight_by_channel(3) < Float32(1.0e-4), "#046: unbent elbow must reset ch 3 to 0")
+    assert_true(m_f2[3] < Float32(1.0e-4) and m_f2[0] > Float32(0.85) and m_f2[4] > Float32(0.70))
+    assert_true(abs(m_f2[5] - Float32(0.65)) < Float32(1.0e-5))
+    app.shutdown()
+
+    # Direct `apply_to_model` multi-channel writeback verification
+    var mdl_direct = mdl.copy()
+    mdl_direct.nodes[1].rotation = quat_from_scaled_angle_axis(Vec3(1.0, 0.0, 0.0))
+    mdl_direct.nodes[4].rotation = quat_from_scaled_angle_axis(Vec3(0.0, 0.85, 0.0))
+    var st_direct = dc_jrt.stack.copy()
+    st_direct.apply_to_model(mdl_direct)
+    assert_true(mdl_direct.morph_weights[0] > Float32(0.85) and mdl_direct.morph_weights[4] > Float32(0.75))
+
+
+# ---------------------------------------------------------------------------
+# 20. v19-D #054 Kimodo Zero-Alloc Text Scratch & Bounded Prompt LRU Cache
+# ---------------------------------------------------------------------------
+
+
+def test_v19d_kimodo_zero_alloc_scratch_and_lru_cache() raises:
+    print("  [20/20] v19-D #054 KimodoTextEncoder scratch reuse, GPU Q4 fallback & KimodoWorker LRU cache...")
+    # (a) KimodoTextEncoder zero-alloc KimodoTextScratch + Q4/128 numeric parity + GPU fallback
+    var enc = KimodoTextEncoder()
+    enc.ensure_scratch(8)
+    assert_equal(enc.scratch.allocations, 1)
+    var p_hid = Int(enc.scratch.hidden.unsafe_ptr())
+    var p_nrm = Int(enc.scratch.norm.unsafe_ptr())
+    var p_q = Int(enc.scratch.q.unsafe_ptr())
+    var p_k = Int(enc.scratch.k.unsafe_ptr())
+    var p_v = Int(enc.scratch.v.unsafe_ptr())
+    var p_att = Int(enc.scratch.attn.unsafe_ptr())
+    var p_prj = Int(enc.scratch.proj.unsafe_ptr())
+    var p_gt = Int(enc.scratch.mlp_gate.unsafe_ptr())
+    var p_up = Int(enc.scratch.mlp_up.unsafe_ptr())
+    var p_ord = Int(enc.scratch.ordered.unsafe_ptr())
+
+    # Synthetic Q4/128 projection: tokens=2, k=128, n=16
+    var tokens = 2
+    var k_dim = 128
+    var n_dim = 16
+    var packed = List[UInt8](length=n_dim * (k_dim // 2), fill=UInt8(0))
+    var scales = List[Float32](length=n_dim * (k_dim // 128), fill=Float32(0.25))
+    var x_in = List[Float32](length=tokens * k_dim, fill=Float32(0.0))
+    for t in range(tokens):
+        for j in range(k_dim):
+            x_in[t * k_dim + j] = Float32((t + 1) * ((j % 7) - 3)) * Float32(0.1)
+    for row in range(n_dim):
+        scales[row] = Float32(0.125) * Float32(1 + (row % 4))
+        for u in range(64):
+            var lo_nib = UInt8((row + u) % 16)
+            var hi_nib = UInt8((row * 3 + u + 5) % 16)
+            packed[row * 64 + u] = lo_nib | (hi_nib << UInt8(4))
+
+    var out_cpu = List[Float32](length=tokens * n_dim, fill=Float32(0.0))
+    enc.run_q4_linear_scratch(Int(packed.unsafe_ptr()), Int(scales.unsafe_ptr()), x_in, out_cpu, tokens, k_dim, n_dim)
+    assert_equal(enc.cpu_q4_dispatches, 1)
+
+    # Brute-force reference check on deinterleaved nibble layout
+    for row in range(n_dim):
+        var sc = scales[row]
+        for t in range(tokens):
+            var acc = Float32(0.0)
+            for u in range(64):
+                var pk = packed[row * 64 + u]
+                var lo = Float32(Int(pk & UInt8(15))) - Float32(8.0)
+                var hi = Float32(Int(pk >> UInt8(4))) - Float32(8.0)
+                acc += (lo * x_in[t * k_dim + 2 * u] + hi * x_in[t * k_dim + 2 * u + 1]) * sc
+            assert_true(
+                abs(out_cpu[t * n_dim + row] - acc) < Float32(1.0e-3),
+                "#054: run_q4_linear_scratch must match exact Q4/128 dot product",
+            )
+
+    # Second run & optional `set_use_gpu_q4(True)` must reuse scratch with zero reallocations
+    var out_2 = List[Float32](length=tokens * n_dim, fill=Float32(0.0))
+    _ = enc.set_use_gpu_q4(True)
+    enc.run_q4_linear_scratch(Int(packed.unsafe_ptr()), Int(scales.unsafe_ptr()), x_in, out_2, tokens, k_dim, n_dim)
+    for i in range(len(out_cpu)):
+        assert_true(
+            abs(out_2[i] - out_cpu[i]) < Float32(1.0e-3),
+            "#054: GPU/CPU Q4 path must agree within float32 tolerance",
+        )
+    assert_equal(enc.scratch.allocations, 1, "#054: KimodoTextScratch must not reallocate for tokens <= 8")
+    assert_equal(Int(enc.scratch.hidden.unsafe_ptr()), p_hid)
+    assert_equal(Int(enc.scratch.norm.unsafe_ptr()), p_nrm)
+    assert_equal(Int(enc.scratch.q.unsafe_ptr()), p_q)
+    assert_equal(Int(enc.scratch.k.unsafe_ptr()), p_k)
+    assert_equal(Int(enc.scratch.v.unsafe_ptr()), p_v)
+    assert_equal(Int(enc.scratch.attn.unsafe_ptr()), p_att)
+    assert_equal(Int(enc.scratch.proj.unsafe_ptr()), p_prj)
+    assert_equal(Int(enc.scratch.mlp_gate.unsafe_ptr()), p_gt)
+    assert_equal(Int(enc.scratch.mlp_up.unsafe_ptr()), p_up)
+    assert_equal(Int(enc.scratch.ordered.unsafe_ptr()), p_ord)
+    _ = packed[0]
+    _ = scales[0]
+
+    # (b) KimodoWorker bounded LRU prompt-embedding cache (default cap=16, eviction at cap=3)
+    var worker_def = KimodoWorker()
+    assert_equal(worker_def.max_cache_entries, 16, "#054: default KimodoWorker LRU cache capacity must be 16")
+
+    var worker = KimodoWorker(slots=4, max_cache_entries=3)
+    var dummy_enc = KimodoTextEncoder()
+    var dummy_tok = KimodoTokenizer()
+    worker.attach_text_encoder(dummy_enc^, dummy_tok^)
+
+    var pool = JobPool()
+    _ = pool.start(2)
+
+    # 1. First async submission of prompt A -> MISS (acquires encoder lock once)
+    var cond_a1 = KimodoConditioner(steps=6, text_guidance=Float32(3.5), spatial_guidance=Float32(2.0), seed=11)
+    cond_a1.set_pending_prompt("person walks briskly forward")
+    var s1 = worker.submit_async(pool, UInt64(1), cond_a1, frames=18, steps=6, seed=11)
+    assert_true(s1 >= 0)
+    var clip1 = worker.wait_slot(pool, s1)
+    assert_true(Bool(clip1))
+    assert_true(not worker.last_slot_prompt_cache_hit(s1))
+    assert_equal(worker.prompt_cache_misses(), 1)
+    assert_equal(worker.prompt_cache_hits(), 0)
+    assert_equal(worker.prompt_cache_size(), 1)
+    var enc_locks_after_miss = worker.encoder_lock_acquisitions()
+    assert_equal(enc_locks_after_miss, Int64(1))
+
+    # 2. Repeat prompt A with EDITED spatial waypoint & seed -> CACHE HIT, skips encoder completely!
+    var cond_a2 = KimodoConditioner(steps=6, text_guidance=Float32(4.0), spatial_guidance=Float32(2.5), seed=29)
+    cond_a2.set_pending_prompt("person walks briskly forward")
+    cond_a2.add_root_waypoint(17, MbVec3(1.2, 0.92, 2.4))
+    var s2 = worker.submit_async(pool, UInt64(2), cond_a2, frames=18, steps=6, seed=29)
+    assert_true(s2 >= 0)
+    var clip2 = worker.wait_slot(pool, s2)
+    assert_true(Bool(clip2))
+    assert_true(worker.last_slot_prompt_cache_hit(s2), "#054: repeated prompt with edited waypoints must hit LRU cache")
+    assert_equal(worker.prompt_cache_hits(), 1)
+    assert_equal(worker.prompt_cache_misses(), 1)
+    assert_equal(
+        worker.encoder_lock_acquisitions(),
+        enc_locks_after_miss,
+        "#054: LRU cache hit must skip text encoder lock completely",
+    )
+
+    # 3. Same prompt text with distinct token_ids_hash -> MISS (keyed by (prompt, token_ids_hash))
+    var cond_a_tok = KimodoConditioner(steps=6, seed=31)
+    var tok_ids_custom: List[Int] = [128000, 42, 99]
+    var s3 = worker.submit_async(
+        pool,
+        UInt64(3),
+        cond_a_tok,
+        frames=18,
+        steps=6,
+        seed=31,
+        pending_prompt="person walks briskly forward",
+        pending_token_ids=tok_ids_custom,
+    )
+    assert_true(s3 >= 0)
+    _ = worker.wait_slot(pool, s3)
+    assert_true(not worker.last_slot_prompt_cache_hit(s3), "#054: distinct token_ids_hash must miss cache")
+    assert_equal(worker.prompt_cache_misses(), 2)
+    assert_equal(worker.prompt_cache_size(), 2)
+
+    # 4. Bounded LRU eviction test (cap = 3): clear, insert A, B, C -> touch A -> insert D -> B evicted!
+    worker.clear_prompt_cache()
+    assert_equal(worker.prompt_cache_size(), 0)
+    var misses0 = worker.prompt_cache_misses()
+    var hits0 = worker.prompt_cache_hits()
+    var ev0 = worker.prompt_cache_evictions()
+
+    var ca = KimodoConditioner(steps=6); ca.set_pending_prompt("prompt alpha")
+    var cb = KimodoConditioner(steps=6); cb.set_pending_prompt("prompt beta")
+    var cc = KimodoConditioner(steps=6); cc.set_pending_prompt("prompt gamma")
+    var cd = KimodoConditioner(steps=6); cd.set_pending_prompt("prompt delta")
+    _ = worker.sample_sync(ca, frames=12, steps=6)  # miss -> [A]
+    _ = worker.sample_sync(cb, frames=12, steps=6)  # miss -> [A, B]
+    _ = worker.sample_sync(cc, frames=12, steps=6)  # miss -> [A, B, C]
+    assert_equal(worker.prompt_cache_misses() - misses0, 3)
+    assert_equal(worker.prompt_cache_size(), 3)
+
+    # Touch A so B becomes the least-recently-used victim
+    _ = worker.sample_sync(ca, frames=12, steps=6)  # hit -> B is LRU
+    assert_equal(worker.prompt_cache_hits() - hits0, 1)
+
+    # Insert D -> evicts B, keeping {A, C, D}
+    _ = worker.sample_sync(cd, frames=12, steps=6)  # miss + evict B
+    assert_equal(worker.prompt_cache_evictions() - ev0, 1, "#054: inserting 4th prompt at cap=3 must evict 1 LRU entry")
+    assert_equal(worker.prompt_cache_size(), 3)
+
+    # Verify A and C are still cached (hits), while B was evicted (miss)
+    _ = worker.sample_sync(ca, frames=12, steps=6)  # hit
+    _ = worker.sample_sync(cc, frames=12, steps=6)  # hit
+    assert_equal(worker.prompt_cache_hits() - hits0, 3, "#054: A and C must remain resident after evicting B")
+    var misses_before_b = worker.prompt_cache_misses()
+    _ = worker.sample_sync(cb, frames=12, steps=6)  # miss (evicted!)
+    assert_equal(worker.prompt_cache_misses(), misses_before_b + 1, "#054: LRU victim B must miss after eviction")
+    pool.stop()
+
+
 def main() raises:
-    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D + v18-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D + v18-D + v19-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -3198,4 +3736,7 @@ def main() raises:
     test_v17d_kimodo_multi_window_600f_and_conditioning_params()
     test_v18d_hinge_jacobian_clamp_mask_fabrik_and_fbik_codec()
     test_v18d_ik_roles_leg_only_footplant_glb_skin_and_unirig_skip()
-    print("[PASS] test_flint_v5_character_anim (all 17 v14-D..v18-D suites verified)")
+    test_v19d_live_chain_ik_v4_codec_asymmetric_hinge_and_scratch()
+    test_v19d_multichannel_post_ik_correctives()
+    test_v19d_kimodo_zero_alloc_scratch_and_lru_cache()
+    print("[PASS] test_flint_v5_character_anim (all 20 v14-D..v19-D suites verified)")

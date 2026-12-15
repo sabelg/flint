@@ -45,6 +45,7 @@ from flint.anim.geodesic_rig import RigConstraint, solve_rig_constraints
 from flint.anim.graph import AnimGraphDef, Condition
 from flint.anim.helper_joints import HelperJoint
 from flint.anim.jacobian_ik import (
+    FullBodyIkChain,
     FullBodyIkResult,
     FullBodyIkSolver,
     IkEffectorTarget,
@@ -1338,18 +1339,21 @@ struct SecondaryMotionComponent(SerializableComponent):
 
 
 struct PostIkDeformationComponent(SerializableComponent):
-    """Per-entity post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
+    """Per-entity multi-channel post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
     evaluated automatically in `STAGE_UPDATE` after foot-planting and synced to `SkeletonInstance`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PostIkDeformationComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "PostIkDeformationComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("APIK")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var stack: PostIkDeformationStack
     var enabled: Bool
     var bound_manifest_model_id: UInt64
     var bound_manifest_version: Int
+    var morph_channel_indices: List[Int]
+    var morph_channel_weights: List[Float32]
+    var morph_weight: Float32
 
     def __init__(
         out self,
@@ -1360,12 +1364,34 @@ struct PostIkDeformationComponent(SerializableComponent):
         self.enabled = enabled
         self.bound_manifest_model_id = 0
         self.bound_manifest_version = 0
+        self.morph_channel_indices = List[Int]()
+        self.morph_channel_weights = List[Float32]()
+        self.morph_weight = Float32(0.0)
 
     def __init__(out self, *, copy: Self):
         self.stack = copy.stack.copy()
         self.enabled = copy.enabled
         self.bound_manifest_model_id = copy.bound_manifest_model_id
         self.bound_manifest_version = copy.bound_manifest_version
+        self.morph_channel_indices = copy.morph_channel_indices.copy()
+        self.morph_channel_weights = copy.morph_channel_weights.copy()
+        self.morph_weight = copy.morph_weight
+
+    def sync_channel_outputs(mut self):
+        """Mirrors evaluated per-channel corrective morph arrays and scalar summary from `self.stack`."""
+        self.morph_channel_indices.clear()
+        self.morph_channel_weights.clear()
+        for i in range(len(self.stack.morph_channel_indices)):
+            self.morph_channel_indices.append(self.stack.morph_channel_indices[i])
+            self.morph_channel_weights.append(self.stack.morph_channel_weights[i])
+        self.morph_weight = self.stack.morph_weight
+
+    def morph_weight_by_channel(self, channel: Int) -> Float32:
+        """Returns the last evaluated corrective weight for morph `channel` (0.0 if inactive)."""
+        for i in range(len(self.morph_channel_indices)):
+            if self.morph_channel_indices[i] == channel:
+                return self.morph_channel_weights[i]
+        return self.stack.morph_weight_by_channel(channel)
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.enabled)
@@ -1388,10 +1414,10 @@ struct PostIkDeformationComponent(SerializableComponent):
             out.integer(c.morph)
             out.f32(c.x)
             out.f32(c.z)
+            out.f32(c.twist)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var en = reader.boolean()
         var mnode = reader.integer()
         var st = PostIkDeformationStack(mnode)
@@ -1419,7 +1445,8 @@ struct PostIkDeformationComponent(SerializableComponent):
             var cm = reader.integer()
             var cx = reader.f32()
             var cz = reader.f32()
-            st.correctives.add_row(cn, cm, cx, cz)
+            var ctw = reader.f32() if version >= 2 else Float32(0.0)
+            st.correctives.add_row(cn, cm, cx, cz, ctw)
         if reader.failed:
             raise Error("PostIkDeformationComponent: truncated blob")
         return Self(st^, en)
@@ -1449,6 +1476,7 @@ struct PostIkDeformationComponent(SerializableComponent):
                 + ", \"morph\": " + String(c.morph)
                 + ", \"x\": " + _f32_s(c.x)
                 + ", \"z\": " + _f32_s(c.z)
+                + ", \"twist\": " + _f32_s(c.twist)
                 + "}"
             )
         cs += "]"
@@ -1540,6 +1568,7 @@ struct PostIkDeformationComponent(SerializableComponent):
                     doc.integer(doc.object_get(it, "morph"), -1),
                     Float32(doc.number(doc.object_get(it, "x"), 0.0)),
                     Float32(doc.number(doc.object_get(it, "z"), 0.0)),
+                    Float32(doc.number(doc.object_get(it, "twist"), 0.0)),
                 )
         var rnode = doc.object_get(node, "rbf_drivers")
         if rnode >= 0:
@@ -1586,12 +1615,14 @@ struct PostIkDeformationComponent(SerializableComponent):
 
 struct FullBodyIkComponent(SerializableComponent):
     """Per-entity Full-Body Branched-Tree 6-DOF IK component backed by `FullBodyIkSolver`,
-    evaluated in `STAGE_UPDATE` after `flint.anim.foot_plant` and before post-IK deformation."""
+    evaluated in `STAGE_UPDATE` after `flint.anim.foot_plant` and before post-IK deformation.
+    Supports named-chain dispatch (`FRIG_IK_TWO_BONE`/`FRIG_IK_FABRIK`/`FRIG_IK_SDLS`) and
+    full-body SDLS with v4 binary/JSON serialization (v1/v2/v3 backwards-compatible)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.FullBodyIkComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "FullBodyIkComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AFBK")
-    comptime SCHEMA_VERSION: Int = 3
+    comptime SCHEMA_VERSION: Int = 4
 
     var solver: FullBodyIkSolver
     var effectors: List[IkEffectorTarget]
@@ -1600,6 +1631,7 @@ struct FullBodyIkComponent(SerializableComponent):
     var enabled: Bool
     var last_result: FullBodyIkResult
     var solves_executed: Int
+    var chain_solves_executed: Int
 
     def __init__(
         out self,
@@ -1615,6 +1647,7 @@ struct FullBodyIkComponent(SerializableComponent):
         self.enabled = enabled
         self.last_result = FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
         self.solves_executed = 0
+        self.chain_solves_executed = 0
 
     def __init__(out self, *, copy: Self):
         self.solver = copy.solver.copy()
@@ -1624,6 +1657,7 @@ struct FullBodyIkComponent(SerializableComponent):
         self.enabled = copy.enabled
         self.last_result = copy.last_result
         self.solves_executed = copy.solves_executed
+        self.chain_solves_executed = copy.chain_solves_executed
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.enabled)
@@ -1671,6 +1705,17 @@ struct FullBodyIkComponent(SerializableComponent):
             out.vec3(ef.pole_pos)
             out.f32(ef.pole_weight)
             out.integer(ef.priority)
+            out.text(ef.chain_name)
+        out.u32(UInt32(len(self.solver.chains)))
+        for i in range(len(self.solver.chains)):
+            ref ch = self.solver.chains[i]
+            out.text(ch.name)
+            out.integer(ch.root_node)
+            out.integer(ch.mid_node)
+            out.integer(ch.end_node)
+            out.vec3(ch.pole_local)
+            out.integer(ch.chain_kind)
+            out.integer(ch.role)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1726,8 +1771,24 @@ struct FullBodyIkComponent(SerializableComponent):
                 pole_pos=reader.vec3(),
                 pole_weight=reader.f32(),
                 priority=reader.integer() if version >= 2 else 0,
+                chain_name=reader.text() if version >= 4 else String(""),
             )
-            out.effectors.append(ef)
+            out.effectors.append(ef^)
+        if version >= 4:
+            var nc = Int(reader.u32())
+            if reader.failed or nc < 0 or nc > 256:
+                raise Error("FullBodyIkComponent: invalid chain count")
+            for _ in range(nc):
+                var ch = FullBodyIkChain(
+                    name=reader.text(),
+                    root_node=reader.integer(),
+                    mid_node=reader.integer(),
+                    end_node=reader.integer(),
+                    pole_local=reader.vec3(),
+                    chain_kind=reader.integer(),
+                    role=reader.integer(),
+                )
+                out.solver.add_chain(ch)
         if reader.failed:
             raise Error("FullBodyIkComponent: truncated blob")
         return out^
@@ -1777,9 +1838,26 @@ struct FullBodyIkComponent(SerializableComponent):
                 + ", \"pole_pos\": " + _vec3_json(ef.pole_pos)
                 + ", \"pole_weight\": " + _f32_s(ef.pole_weight)
                 + ", \"priority\": " + String(ef.priority)
+                + ", \"chain_name\": " + json_quote(ef.chain_name)
                 + "}"
             )
         effs += "]"
+        var chs = String("[")
+        for i in range(len(self.solver.chains)):
+            if i > 0:
+                chs += ", "
+            ref ch = self.solver.chains[i]
+            chs += (
+                "{\"name\": " + json_quote(ch.name)
+                + ", \"root_node\": " + String(ch.root_node)
+                + ", \"mid_node\": " + String(ch.mid_node)
+                + ", \"end_node\": " + String(ch.end_node)
+                + ", \"pole_local\": " + _vec3_json(ch.pole_local)
+                + ", \"chain_kind\": " + String(ch.chain_kind)
+                + ", \"role\": " + String(ch.role)
+                + "}"
+            )
+        chs += "]"
         return (
             "{\"enabled\": " + ("true" if self.enabled else "false")
             + ", \"pelvis_node\": " + String(self.solver.pelvis_node)
@@ -1793,6 +1871,7 @@ struct FullBodyIkComponent(SerializableComponent):
             + ", \"max_step_rad\": " + _f32_s(self.solver.max_step_rad)
             + ", \"joint_limits\": " + lims
             + ", \"effectors\": " + effs
+            + ", \"chains\": " + chs
             + "}"
         )
 
@@ -1850,8 +1929,23 @@ struct FullBodyIkComponent(SerializableComponent):
                     pole_pos=_read_vec3_json(doc, doc.object_get(it, "pole_pos"), Vec3()),
                     pole_weight=Float32(doc.number(doc.object_get(it, "pole_weight"), 0.35)),
                     priority=doc.integer(doc.object_get(it, "priority"), 0),
+                    chain_name=doc.text(doc.object_get(it, "chain_name"), ""),
                 )
-                out.effectors.append(ef)
+                out.effectors.append(ef^)
+        var cnode = doc.object_get(node, "chains")
+        if cnode >= 0:
+            for i in range(min(256, doc.array_size(cnode))):
+                var it = doc.at(cnode, i)
+                var ch = FullBodyIkChain(
+                    name=doc.text(doc.object_get(it, "name"), ""),
+                    root_node=doc.integer(doc.object_get(it, "root_node"), -1),
+                    mid_node=doc.integer(doc.object_get(it, "mid_node"), -1),
+                    end_node=doc.integer(doc.object_get(it, "end_node"), -1),
+                    pole_local=_read_vec3_json(doc, doc.object_get(it, "pole_local"), Vec3(0.0, 0.0, 1.0)),
+                    chain_kind=doc.integer(doc.object_get(it, "chain_kind"), 3),
+                    role=doc.integer(doc.object_get(it, "role"), 0),
+                )
+                out.solver.add_chain(ch)
         return out^
 
 
@@ -2828,6 +2922,8 @@ def _sys_anim_update(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         ref model = cache.models[m_idx]
         sk.skeleton.snapshot_prev_matrices()
         if sk.dirty_topology:
@@ -2937,6 +3033,8 @@ def _sys_anim_foot_plant(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         ref w_ro = world_ptr[unsafe_offset=0]
         var rag = w_ro.get_ptr[RagdollComponent](e)
         if rag and rag.value()[].state_machine.state != RAGDOLL_SM_ANIMATED:
@@ -3319,6 +3417,8 @@ def _sys_anim_motion_matching(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         ref w_ro = world_ptr[unsafe_offset=0]
 
         var root_pos = Vec3()
@@ -3443,6 +3543,8 @@ def _sys_anim_specialized_ik(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         var dom_pos = sk.skeleton.global_position(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Vec3()
         var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
         var has_pole = g.off_elbow_pole.length_squared() > Float32(1.0e-8)
@@ -3548,6 +3650,8 @@ def _sys_anim_specialized_ik(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         _ = f.driver.apply_to_skeleton(sk.skeleton, cache.models[m_idx], f.crank_angle)
 
     _ = world.for_each2[FourBarLinkageComponent, SkeletonComponent, _visit_fb]()
@@ -3564,6 +3668,8 @@ def _sys_anim_specialized_ik(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         var placement = _placement_from_world(world_ptr[unsafe_offset=0], e)
         for li in range(len(d.legs)):
             var st = d.in_stance[li] if li < len(d.in_stance) else True
@@ -3587,13 +3693,17 @@ def _sys_anim_full_body_ik(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Evaluates `FullBodyIkComponent` effectors via `FullBodyIkSolver` directly on `SkeletonInstance`."""
+    """Evaluates `FullBodyIkComponent` effectors via `FullBodyIkSolver` directly on `SkeletonInstance`:
+    - Any effector with non-empty `chain_name` (or matching a dedicated chain in `fbik.solver.chains`)
+      dispatches directly through `fbik.solver.solve_chain(...)` (`FRIG_IK_TWO_BONE`/`FRIG_IK_FABRIK`/`FRIG_IK_SDLS`).
+    - All other effectors continue through coupled full-body SDLS (`fbik.solver.solve(...)`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var cache_opt = resources.get_ptr[AnimAssetCache]()
     if not cache_opt:
         return
     ref cache = cache_opt.value()[unsafe_offset=0]
+    var sdls_scratch = List[IkEffectorTarget](capacity=8)
 
     def _visit_fbik(
         _e: Entity,
@@ -3607,8 +3717,76 @@ def _sys_anim_full_body_ik(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
-        fbik.last_result = fbik.solver.solve(
-            sk.skeleton, cache.models[m_idx], fbik.effectors, fbik.max_iters, fbik.tol
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
+
+        # Fast path when no chains are registered on the solver
+        if len(fbik.solver.chains) == 0:
+            fbik.last_result = fbik.solver.solve(
+                sk.skeleton, cache.models[m_idx], fbik.effectors, fbik.max_iters, fbik.tol
+            )
+            fbik.solves_executed += 1
+            return
+
+        var has_chain_dispatch = False
+        var ne = len(fbik.effectors)
+        for ei in range(ne):
+            if fbik.solver.find_chain_for_effector(fbik.effectors[ei]) >= 0:
+                has_chain_dispatch = True
+                break
+
+        if not has_chain_dispatch:
+            fbik.last_result = fbik.solver.solve(
+                sk.skeleton, cache.models[m_idx], fbik.effectors, fbik.max_iters, fbik.tol
+            )
+            fbik.solves_executed += 1
+            return
+
+        # Partition: run coupled full-body SDLS on unnamed/non-chain effectors first (updating pelvis/spine),
+        # then dispatch named/matched chain effectors directly via `fbik.solver.solve_chain(...)`.
+        sdls_scratch.clear()
+        for ei in range(ne):
+            if fbik.solver.find_chain_for_effector(fbik.effectors[ei]) < 0:
+                sdls_scratch.append(fbik.effectors[ei].copy())
+
+        var all_conv = True
+        var max_iters_used = 0
+        var max_pos_err = Float32(0.0)
+        var max_rot_err = Float32(0.0)
+        var pelvis_delta = Vec3()
+        if len(sdls_scratch) > 0:
+            var r_sdls = fbik.solver.solve(
+                sk.skeleton, cache.models[m_idx], sdls_scratch, fbik.max_iters, fbik.tol
+            )
+            all_conv = all_conv and r_sdls.converged
+            max_iters_used = max(max_iters_used, r_sdls.iterations)
+            max_pos_err = max(max_pos_err, r_sdls.max_pos_err_m)
+            max_rot_err = max(max_rot_err, r_sdls.max_rot_err_rad)
+            pelvis_delta = r_sdls.pelvis_delta
+
+        for ei in range(ne):
+            var c_idx = fbik.solver.find_chain_for_effector(fbik.effectors[ei])
+            if c_idx < 0:
+                continue
+            if fbik.effectors[ei].pos_weight <= Float32(0.0):
+                continue
+            var tgt_p = fbik.effectors[ei].target_pos
+            var r_ch = fbik.solver.solve_chain(
+                sk.skeleton, cache.models[m_idx], c_idx, tgt_p, fbik.max_iters, fbik.tol
+            )
+            fbik.chain_solves_executed += 1
+            all_conv = all_conv and r_ch.converged
+            max_iters_used = max(max_iters_used, r_ch.iterations)
+            max_pos_err = max(max_pos_err, r_ch.max_pos_err_m)
+            max_rot_err = max(max_rot_err, r_ch.max_rot_err_rad)
+
+        fbik.last_result = FullBodyIkResult(
+            converged=all_conv,
+            iterations=max_iters_used,
+            max_pos_err_m=max_pos_err,
+            max_rot_err_rad=max_rot_err,
+            com_pos=fbik.solver.compute_com(sk.skeleton),
+            pelvis_delta=pelvis_delta,
         )
         fbik.solves_executed += 1
 
@@ -3624,7 +3802,9 @@ def _sys_anim_post_ik_deformation(
 ):
     """Post-IK deformation stage executing:
     1. Auto-binding `AssetManifest.rbf_drivers` / `correctives` / helper joints from `AnimAssetCache`.
-    2. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`).
+    2. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`), syncing
+       per-channel corrective weight arrays (`morph_channel_indices`, `morph_channel_weights`,
+       scalar `morph_weight`) and writing all active channels to `skel.pose.morphs`.
     3. `FacialRigComponent` hybrid jaw/eye bone & additive `skel.pose.morphs` sync
        (never clobbering post-IK morphs and never mutating shared `AnimAssetCache.models`)."""
     ref world = world_ptr[unsafe_offset=0]
@@ -3647,6 +3827,8 @@ def _sys_anim_post_ik_deformation(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         var mf_idx = cache.find_manifest(sk.model_id)
         if mf_idx >= 0:
             var mf_ver = cache.manifest_versions[mf_idx]
@@ -3655,6 +3837,7 @@ def _sys_anim_post_ik_deformation(
                 dc.bound_manifest_model_id = sk.model_id
                 dc.bound_manifest_version = mf_ver
         dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
+        dc.sync_channel_outputs()
 
     _ = world.for_each2[PostIkDeformationComponent, SkeletonComponent, _visit_def]()
 
@@ -3685,6 +3868,7 @@ def _sys_anim_post_ik_deformation(
                 dc.bound_manifest_model_id = sk.model_id
                 dc.bound_manifest_version = mf_ver
                 dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
+                dc.sync_channel_outputs()
                 cmds.insert[PostIkDeformationComponent](0, e, dc^)
 
         _ = world.for_each1[SkeletonComponent, _visit_skel_manifest]()
@@ -3699,6 +3883,8 @@ def _sys_anim_post_ik_deformation(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        if sk.skeleton.node_count == 0:
+            sk.skeleton.reset_to_rest(cache.models[m_idx])
         fac.apply_to_skeleton(sk.skeleton, cache.models[m_idx], additive=True)
 
     _ = world.for_each2[FacialRigComponent, SkeletonComponent, _visit_fac]()
