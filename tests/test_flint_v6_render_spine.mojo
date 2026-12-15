@@ -2705,6 +2705,261 @@ def test_pillar17_v17_a_tier_9_of_10() raises:
     print("  [PASS] Pillar 17: v17-A 9/10 Wave (#007 #011 #003 #065 #010 #004 #015 #079)")
 
 
+def test_pillar18_v18a_deep_render_9_of_10() raises:
+    """Pillar 18: v18-A Deep 9/10 Wave — FLVM shadow-caster cull/raster + is_dag guard + packed
+    alpha-mask VisBuffer (#003), UE5-grade Blackman-Harris TSR4 + 2x2 normal-lock + 3x3 spatial
+    disocclusion (#007), IR_OP_PACK_F16X2/UNPACK_F16X2 + ir_only=True SVGF temporal (#010),
+    true multi-bounce SOTA_GI_MODE_PATH + skip full-res GI + resolve_jitter/upsample_tent (#016),
+    direct Vulkan SDF chunk_indirect_vk_buffer (#075), impostor per-instance RGB tint (#079),
+    and shared unrender reference matting/merge helpers (#017)."""
+    from std.memory import bitcast
+    from flint.assets.meshlet import pack_flvm_page_words
+    from flint.assets.model import NativeMesh, NativeModel
+    from flint.assets.image import srgb_u8_to_linear
+    from flint.platform.vulkan import put32
+    from flint.render.aaa_gi_svgf import (
+        sota_gi_path_bilateral_upsample_shader,
+        sota_gi_path_lowres_resolve_shader,
+        svgf_temporal_reproject_shader,
+    )
+    from flint.render.aaa_visbuffer import (
+        AAA_FLVM_RESIDENCY_WORDS,
+        visbuffer_alphamask_vertex_shader,
+    )
+    from flint.render.octa_impostor import impostor_visbuffer_resolve_shader
+    from flint.render.sota_geometry_cull import sota_cluster_cull_shader
+    from flint.render.sota_gi_core import SOTA_GI_MODE_PATH
+    from flint.render.sota_shadow_gpu import (
+        sota_shadow_cull_shader,
+        sota_shadow_raster_vertex_shader,
+    )
+    from flint.render.unrender_fit import (
+        merge_native_model_meshes,
+        prepare_unrender_reference_hdr_mask,
+    )
+
+    # 1. SPIR-V validation of ALL v18-A upgraded shaders (#003, #007, #010, #016, #079)
+    _assert_spv_valid(sota_cluster_cull_shader(0), "v18 #003: sota_cluster_cull_shader(0) is_dag guard")
+    _assert_spv_valid(sota_cluster_cull_shader(1), "v18 #003: sota_cluster_cull_shader(1) alpha route")
+    _assert_spv_valid(sota_shadow_cull_shader(), "v18 #003: sota_shadow_cull_shader FLVM residency")
+    _assert_spv_valid(sota_shadow_raster_vertex_shader(False, packed=True), "v18 #003: packed shadow raster opaque (push flvm_page_words)")
+    _assert_spv_valid(sota_shadow_raster_vertex_shader(True, packed=True), "v18 #003: packed shadow raster alpha (push flvm_page_words)")
+    _assert_spv_valid(visbuffer_alphamask_vertex_shader(packed=True), "v18 #003: visbuffer_alphamask_vertex_shader(packed=True)")
+    _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "v18 #007: Blackman-Harris TSR4 + 2x2 lock + 3x3 disocclusion")
+    _assert_spv_valid(svgf_temporal_reproject_shader(), "v18 #010: ir_only=True svgf_temporal_reproject_shader")
+    _assert_spv_valid(sota_gi_path_lowres_resolve_shader(False), "v18 #016: multi-bounce low-res GI resolve (non-RQ)")
+    _assert_spv_valid(sota_gi_path_lowres_resolve_shader(True), "v18 #016: multi-bounce low-res GI resolve (RQ + NEE + WRC)")
+    _assert_spv_valid(sota_gi_path_bilateral_upsample_shader(), "v18 #016: bilateral tent-upsample (upsample_tent)")
+    _assert_spv_valid(impostor_visbuffer_resolve_shader(), "v18 #079: impostor_visbuffer_resolve_shader per-instance tint")
+
+    # 2. #017: Shared `prepare_unrender_reference_hdr_mask` (area downsample + bilinear upsample + corner matting) & `merge_native_model_meshes`
+    var ref_rgba = List[UInt8](length=16 * 16 * 4, fill=UInt8(0))
+    for y in range(16):
+        for x in range(16):
+            var off = (y * 16 + x) * 4
+            var is_fg = x >= 4 and x < 12 and y >= 4 and y < 12
+            ref_rgba[off + 0] = UInt8(200) if is_fg else UInt8(20)
+            ref_rgba[off + 1] = UInt8(100) if is_fg else UInt8(20)
+            ref_rgba[off + 2] = UInt8(50) if is_fg else UInt8(20)
+            ref_rgba[off + 3] = UInt8(255)
+    var down_hm = prepare_unrender_reference_hdr_mask(ref_rgba, 16, 16, 8, 8)
+    assert_equal(len(down_hm[0]), 8 * 8 * 3, "v18 #017: area downsample HDR length")
+    assert_equal(len(down_hm[1]), 8 * 8, "v18 #017: area downsample mask length")
+    assert_equal(Int(down_hm[1][0]), 0, "v18 #017: corner pixel matted as background (0)")
+    assert_equal(Int(down_hm[1][4 * 8 + 4]), 255, "v18 #017: center pixel matted as foreground (255)")
+    var exp_r_lin = srgb_u8_to_linear(200)
+    assert_true(
+        abs(down_hm[0][(4 * 8 + 4) * 3] - exp_r_lin) < Float32(1e-3),
+        "v18 #017: prepare_unrender_reference_hdr_mask matches exact srgb_u8_to_linear",
+    )
+    var up_hm = prepare_unrender_reference_hdr_mask(ref_rgba, 16, 16, 20, 20)
+    assert_equal(len(up_hm[0]), 20 * 20 * 3, "v18 #017: bilinear upsample HDR length")
+    assert_equal(Int(up_hm[1][10 * 20 + 10]), 255, "v18 #017: bilinear upsample preserves center foreground mask")
+
+    var m_a = MeshBuilder()
+    m_a.add_beveled_box(Vec3(-1.0, 0.0, 0.0), Vec3(0.5, 0.5, 0.5), bevel=0.02)
+    var m_b = MeshBuilder()
+    m_b.add_beveled_box(Vec3(1.0, 0.0, 0.0), Vec3(0.5, 0.5, 0.5), bevel=0.02)
+    var mesh_a = m_a^.finish()
+    var mesh_b = m_b^.finish()
+    var mdl = NativeModel()
+    mdl.meshes.append(mesh_a.copy())
+    mdl.meshes.append(mesh_b.copy())
+    var merged = merge_native_model_meshes(mdl, "v18_merged")
+    assert_equal(merged.vertex_count(), mesh_a.vertex_count() + mesh_b.vertex_count(), "v18 #017: merge_native_model_meshes vertex sum")
+    assert_equal(len(merged.indices), len(mesh_a.indices) + len(mesh_b.indices), "v18 #017: merge_native_model_meshes index sum")
+    assert_equal(len(merged.normals), merged.vertex_count() * 3, "v18 #017: merged normals aligned")
+    assert_equal(len(merged.texcoords), merged.vertex_count() * 2, "v18 #017: merged texcoords aligned")
+
+    # 3. #003 (Packed Alpha-Mask VisBuffer + FLVM Shadow Casters on live Vulkan with ZERO 48B CPU materialization!)
+    var ren_pk = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren_pk.active, "v18 #003: packed alpha-mask + FLVM shadow renderer active")
+    ren_pk.enable_rt_shadows = False
+    ren_pk.enable_rt_reflections = False
+    ren_pk.enable_rt_gi = False
+    ren_pk.enable_vsm = True
+    var am_tex_rgba = List[UInt8](length=16 * 16 * 4, fill=UInt8(0))
+    for pi in range(16 * 16):
+        am_tex_rgba[pi * 4 + 0] = UInt8(68)
+        am_tex_rgba[pi * 4 + 1] = UInt8(204)
+        am_tex_rgba[pi * 4 + 2] = UInt8(68)
+        am_tex_rgba[pi * 4 + 3] = UInt8(255)
+    var am_tex_slot = ren_pk.upload_rgba8_texture(am_tex_rgba, 16, 16)
+    var am_mat_cfg = AaaMaterial(base_color=Vec3(0.9, 0.9, 0.9), roughness=Float32(0.5), metallic=Float32(0.0))
+    am_mat_cfg.albedo_tex = am_tex_slot
+    am_mat_cfg.alpha_cutoff = Float32(0.5)
+    var am_mat = ren_pk.add_material(am_mat_cfg)
+    var mb_am = MeshBuilder()
+    mb_am.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.2, 1.2, 1.2), bevel=0.03)
+    var box_am = mb_am^.finish()
+    var me_am = ren_pk.add_mesh(box_am, am_mat, build_lods=False)
+    assert_equal(len(ren_pk.geom.vertex_words), 0, "v18 #003: alpha-mask mesh stayed packed-primary (0 unpacked verts)")
+
+    # Upload a live FLVM page into slot 0 and draw BOTH the alpha-masked packed mesh AND the FLVM shadow caster!
+    var flvm_pay = pack_flvm_page_words(box_am)
+    assert_true(ren_pk.ensure_flvm_page_pool_buffers(4, 2048), "v18 #003: ensure_flvm_page_pool_buffers(4, 2048) ok")
+    var res_entry = List[UInt32](length=AAA_FLVM_RESIDENCY_WORDS, fill=UInt32(0))
+    res_entry[0] = UInt32(0)
+    res_entry[1] = UInt32(flvm_pay[2]) | (UInt32(1) << UInt32(16))
+    res_entry[2] = UInt32(len(flvm_pay[0]) * 4)
+    res_entry[3] = UInt32(1) | (UInt32(0) << UInt32(16))
+    res_entry[4] = bitcast[DType.uint32](Float32(0.0))
+    res_entry[5] = bitcast[DType.uint32](Float32(0.0))
+    res_entry[6] = bitcast[DType.uint32](Float32(0.0))
+    res_entry[7] = bitcast[DType.uint32](Float32(1.5))
+    res_entry[8] = bitcast[DType.uint32](Float32(0.0))
+    res_entry[9] = bitcast[DType.uint32](Float32(1.0))
+    res_entry[10] = bitcast[DType.uint32](Float32(0.0))
+    res_entry[11] = bitcast[DType.uint32](Float32(2.0))
+    assert_true(ren_pk.upload_flvm_page_slot_async(0, flvm_pay[0], res_entry), "v18 #003: FLVM page uploaded to slot 0")
+
+    ren_pk.begin_frame(Vec3(0.0, 1.2, 4.5), Vec3(0.0, 0.0, 0.0))
+    var m_left = Mat4()
+    m_left.values[12] = Float32(-1.0)
+    var m_right = Mat4()
+    m_right.values[12] = Float32(1.0)
+    ren_pk.draw_instance(me_am.mesh_id, m_left)
+    ren_pk.draw_instance(-1, m_right, flvm_page_slot=0)
+    assert_true(ren_pk.render_frame(capture_readback=True), "v18 #003: packed alpha-mask + FLVM shadow frame ok")
+    assert_true(not ren_pk.unpacked_gpu_synced, "v18 #003: alpha-cutout + FLVM frame did NOT force unpacked 48B CPU materialization!")
+    assert_true(ren_pk.last_packed_alphamask_draws >= 1, "v18 #003: packed alpha-mask VisBuffer path executed on GPU")
+    assert_true(ren_pk.last_flvm_instances_emitted >= 1, "v18 #003: FLVM instance emitted")
+    assert_true(ren_pk.last_flvm_shadow_casters_emitted >= 1, "v18 #003: FLVM shadow-caster item emitted into GPU VSM")
+    ren_pk.shutdown()
+
+    # 4. #007 (Blackman-Harris TSR4 + 2x2 lock + disocclusion), #016 (multi-bounce GI + resolve_jitter/upsample_tent),
+    #    #075 (direct GPU SDF chunk_indirect_vk_buffer), & #079 (impostor per-instance RGB tint) on LIVE Vulkan!
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v18: live Vulkan renderer active")
+    var mat_w = ren.add_material(AaaMaterial(base_color=Vec3(0.8, 0.8, 0.8), roughness=Float32(0.5), metallic=Float32(0.0)))
+    var me_b = ren.add_mesh(box_am, mat_w, build_lods=False)
+
+    # 4a. #016: SOTA_GI_MODE_PATH honors resolve_jitter=False/True, upsample_tent & skips full-res GI
+    ren.sota_gi.mode = SOTA_GI_MODE_PATH
+    ren.sota_gi.resolve_scale = 2
+    ren.sota_gi.pt_bounces = 2
+    ren.sota_gi.resolve_jitter = False
+    ren.sota_gi.upsample_tent = Float32(0.75)
+    ren.tsr_history_weight = Float32(0.85)
+    ren.begin_frame(Vec3(0.0, 0.5, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me_b.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v18 #016: SOTA_GI_MODE_PATH resolve_jitter=False frame ok")
+    assert_equal(ren.sota_gi.cur_jx, 0, "v18 #016: resolve_jitter=False pins cur_jx == 0")
+    assert_equal(ren.sota_gi.cur_jy, 0, "v18 #016: resolve_jitter=False pins cur_jy == 0")
+    ren.sota_gi.resolve_jitter = True
+    ren.begin_frame(Vec3(0.25, 0.5, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me_b.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v18 #007/#016: moving-camera TSR4 disocclusion + jittered multi-bounce GI frame ok")
+    assert_true(ren.sota_gi_lowres_frames_executed >= 2, "v18 #016: multi-bounce low-res GI path executed >= 2 frames")
+    var hdr_gi = ren.readback_resolved_hdr()
+    var gi_cpx = hdr_gi[(ren.output_h // 2) * ren.output_w + (ren.output_w // 2)]
+    assert_true(
+        gi_cpx.x >= Float32(0.0) and gi_cpx.x < Float32(1000.0) and gi_cpx.y >= Float32(0.0),
+        "v18 #007/#016: resolved HDR center pixel finite after Blackman-Harris TSR4 + multi-bounce GI",
+    )
+
+    # 4b. #075: Direct GPU `chunk_indirect_vk_buffer` consumes 2 chunks without num_chunks=1 fallback!
+    var sdf_vb = ren.vk.create_buffer(48 * 6, local=False)
+    var sdf_ib = ren.vk.create_buffer(4 * 3 * 300, local=False)  # 300 tris -> 2 chunks (<=255 each)
+    var sdf_chunk_ind = ren.vk.create_buffer(2 * 20, local=False)
+    assert_true(sdf_vb.vk_buffer != 0 and sdf_ib.vk_buffer != 0 and sdf_chunk_ind.vk_buffer != 0, "v18 #075: created SDF GPU buffers")
+    # Chunk 0: 0 active indices (valid indirect draw with 0 verts), Chunk 1: 0 active indices
+    for w_i in range(10):
+        put32(sdf_chunk_ind.cpu_address + w_i * 4, UInt32(0))
+    put32(sdf_chunk_ind.cpu_address + 1 * 4, UInt32(1))
+    put32(sdf_chunk_ind.cpu_address + 6 * 4, UInt32(1))
+    var zdesc = SdfZeroReadbackDescriptor()
+    zdesc.zero_readback_ready = True
+    zdesc.vertex_stride_bytes = 48
+    zdesc.max_vertex_slots = 6
+    zdesc.chunk_max_tris = 255
+    zdesc.max_indirect_chunks = 2
+    zdesc.active_indirect_chunks = 2
+    zdesc.chunk_indirect_bytes = 40
+    zdesc.indirect_cmd_bytes = 20
+    var zslot = ren.register_sdf_zero_readback_slot(
+        zdesc,
+        index_buf=sdf_ib,
+        material_id=mat_w,
+        vertex_buf=sdf_vb,
+        chunk_indirect_buf=sdf_chunk_ind,
+        chunk_indirect_count=2,
+    )
+    assert_equal(zslot, 0, "v18 #075: registered SDF slot with direct chunk_indirect_buf")
+    ren.sota_gi.mode = 0
+    ren.begin_frame(Vec3(0.0, 0.5, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me_b.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v18 #075: frame with direct chunk_indirect_vk_buffer ok")
+    assert_true(ren.last_sdf_direct_chunk_indirect_slots >= 1, "v18 #075: _prepare_sdf_zero_readback_slots consumed chunk_indirect_vk_buffer directly")
+    assert_equal(ren.sdf_zero_readback_slots[zslot].vis_chunk_count, 2, "v18 #075: preserved vis_chunk_count == 2 (retired num_chunks=1 fallback!)")
+    ren.clear_sdf_zero_readback_slots()
+    ren.vk.wait_idle()
+    ren.vk.destroy_buffer(sdf_vb)
+    ren.vk.destroy_buffer(sdf_ib)
+    ren.vk.destroy_buffer(sdf_chunk_ind)
+
+    # 4c. #079: Live Impostor Per-Instance RGB Tint (`upload_impostor_instances` / `submit_impostor_visbuffer`)!
+    var imp_white = List[UInt8](length=32 * 32 * 4, fill=UInt8(255))
+    var imp_nrm = List[UInt8](length=32 * 32 * 4, fill=UInt8(0))
+    for pi in range(32 * 32):
+        imp_nrm[pi * 4 + 0] = UInt8(128)
+        imp_nrm[pi * 4 + 1] = UInt8(220)
+        imp_nrm[pi * 4 + 2] = UInt8(220)
+        imp_nrm[pi * 4 + 3] = UInt8(255)
+    var imp_alb_slot = ren.upload_rgba8_texture(imp_white, 32, 32)
+    var imp_nrm_slot = ren.upload_rgba8_texture(imp_nrm, 32, 32)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.begin_frame(Vec3(0.0, 0.0, 4.0), Vec3(0.0, 0.0, 0.0))
+    var imp_xforms = List[Mat4]()
+    var imp_m0 = Mat4()
+    imp_m0.values[12] = Float32(1.8)
+    var imp_m1 = Mat4()
+    imp_m1.values[12] = Float32(-1.8)
+    imp_xforms.append(imp_m0^)
+    imp_xforms.append(imp_m1^)
+    var imp_tints = List[Vec3]()
+    imp_tints.append(Vec3(1.6, 0.2, 0.2))  # Left: red tint
+    imp_tints.append(Vec3(0.2, 0.2, 1.6))  # Right: blue tint
+    var first_imp = ren.upload_impostor_instances(imp_xforms, tints=imp_tints)
+    ren.submit_impostor_visbuffer(
+        first_imp, 2, grid_n=4, radius=Float32(1.1), tex_slot=imp_alb_slot, normal_slot=imp_nrm_slot
+    )
+    assert_true(ren.render_frame(capture_readback=True), "v18 #079: live tinted impostor frame ok")
+    var imp_hdr = ren.readback_resolved_hdr()
+    var mid_y = ren.output_h // 2
+    var left_x = ren.output_w // 4
+    var right_x = (ren.output_w * 3) // 4
+    var lp = imp_hdr[mid_y * ren.output_w + left_x]
+    var rp = imp_hdr[mid_y * ren.output_w + right_x]
+    assert_true(
+        lp.x > lp.z * Float32(1.5) and rp.z > rp.x * Float32(1.5),
+        "v18 #079: live impostor resolve shaded distinct red vs blue per-instance RGB tints!",
+    )
+    ren.shutdown()
+
+    print("  [PASS] Pillar 18: v18-A Deep 9/10 Wave (#003 #007 #010 #016 #017 #075 #079)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -2724,4 +2979,5 @@ def main() raises:
     test_pillar15_v15_production_cutover()
     test_pillar16_v16_last_mile_cutover()
     test_pillar17_v17_a_tier_9_of_10()
-    print("=== ALL 17 Flint v6..v17 Render Spine Pillars PASSED ===")
+    test_pillar18_v18a_deep_render_9_of_10()
+    print("=== ALL 18 Flint v6..v18 Render Spine Pillars PASSED ===")

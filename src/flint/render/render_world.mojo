@@ -4381,6 +4381,49 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 self.xpbd_tet_mesh_ids[entity_bits] = new_mid
         return new_mid
 
+    def upload_impostor_instances(
+        mut self,
+        transforms: List[Mat4],
+        material_override: Int = -1,
+        tints: List[Vec3] = List[Vec3](),
+    ) -> Int:
+        """Uploads impostor transforms (with optional per-instance RGB `tints`, #079) into the live Vulkan renderer."""
+        if self.uses_vulkan():
+            return self.gpu_slot[0].upload_impostor_instances(transforms, material_override, tints)
+        return -1
+
+    def submit_impostor_visbuffer(
+        mut self,
+        first_instance_id: Int,
+        instance_count: Int,
+        grid_n: Int,
+        radius: Float32,
+        tex_slot: Int,
+        meshlet_id_base: Int = 0,
+        lod_start: Float32 = 0.0,
+        lod_end: Float32 = 0.0,
+        normal_slot: Int = -1,
+        depth_slot: Int = -1,
+        parallax_scale: Float32 = 0.18,
+        tints: List[Vec3] = List[Vec3](),
+    ):
+        """Submits a hemi-octahedral impostor VisBuffer batch (with optional per-instance RGB `tints`, #079)."""
+        if self.uses_vulkan():
+            self.gpu_slot[0].submit_impostor_visbuffer(
+                first_instance_id,
+                instance_count,
+                grid_n,
+                radius,
+                tex_slot,
+                meshlet_id_base=meshlet_id_base,
+                lod_start=lod_start,
+                lod_end=lod_end,
+                normal_slot=normal_slot,
+                depth_slot=depth_slot,
+                parallax_scale=parallax_scale,
+                tints=tints,
+            )
+
     def readback_pixels(self) -> List[UInt32]:
         if self.uses_vulkan():
             return self.gpu_slot[0].readback_pixels()

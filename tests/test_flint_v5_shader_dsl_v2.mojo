@@ -957,6 +957,49 @@ def test_v17_use_rq_fix_and_ir_only_svgf_gi() raises:
     assert_true(len(spv_gi_res_rq) > len(spv_gi_res), "v17 #010: RQ low-res resolve emits ray query IR ops")
 
 
+def test_v18_pack_f16x2_ir_and_svgf_temporal_ir_only() raises:
+    from flint.render.shader_dsl import (
+        IR_OP_PACK_F16X2,
+        IR_OP_UNPACK_F16X2,
+        ShaderDsl,
+        ShaderIrOutput,
+        ir_op_name,
+        pack_f16x2,
+        unpack_f16x2,
+        validate_ir,
+    )
+    from flint.render.aaa_gi_svgf import svgf_temporal_reproject_shader
+    from flint.render.spirv import MODEL_GL_COMPUTE
+
+    # #010: Direct IR_OP_PACK_F16X2 & IR_OP_UNPACK_F16X2 in ir_only=True ShaderDsl
+    assert_equal(ir_op_name(IR_OP_PACK_F16X2), "pack_f16x2", "v18 #010: IR_OP_PACK_F16X2 name")
+    assert_equal(ir_op_name(IR_OP_UNPACK_F16X2), "unpack_f16x2", "v18 #010: IR_OP_UNPACK_F16X2 name")
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=1, push_words=4, ir_only=True)
+    var buf = dsl.buffer[2](0)
+    var gid = dsl.global_id_x()
+    var a = dsl.push_f32(0)
+    var b = dsl.push_f32(1)
+    var pk1 = pack_f16x2(a, b)
+    var pk2 = pack_f16x2(a, b)  # Pure CSE candidate
+    var unp = unpack_f16x2(pk1)
+    buf.store_u32(gid * UInt32(2), pk2)
+    buf.store_f32(gid * UInt32(2) + UInt32(1), unp[0] + unp[1])
+    var graph = dsl.build_ir("v18_pack_f16x2_test", List[ShaderIrOutput]())
+    assert_true(graph.has_op(IR_OP_PACK_F16X2), "v18 #010: IR graph contains IR_OP_PACK_F16X2")
+    assert_true(graph.has_op(IR_OP_UNPACK_F16X2), "v18 #010: IR graph contains IR_OP_UNPACK_F16X2")
+    var vres = validate_ir(graph)
+    assert_true(vres.valid, "v18 #010: IR_OP_PACK_F16X2 / IR_OP_UNPACK_F16X2 graph passes SSA validation")
+    var spv_pk = dsl.finish()
+    assert_true(validate_spirv_module(spv_pk).valid, "v18 #010: pack_f16x2/unpack_f16x2 SPIR-V validates")
+
+    # #010: svgf_temporal_reproject_shader migrated to ir_only=True!
+    var spv_reproj = svgf_temporal_reproject_shader()
+    assert_true(
+        validate_spirv_module(spv_reproj).valid,
+        "v18 #010: ir_only=True svgf_temporal_reproject_shader validates cleanly",
+    )
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -981,4 +1024,6 @@ def main() raises:
     print("  [PASS] (10) v16 #004/#016 Strict IR-only ShaderDsl default & SurfaceShader.compile_spirv(use_rq) IR lowering")
     test_v17_use_rq_fix_and_ir_only_svgf_gi()
     print("  [PASS] (11) v17 #004/#010 use_rq fix, ir_only=True svgf_atrous z_slope & reduced-res SOTA_GI_MODE_PATH resolve/upsample")
+    test_v18_pack_f16x2_ir_and_svgf_temporal_ir_only()
+    print("  [PASS] (12) v18 #010 IR_OP_PACK_F16X2/UNPACK_F16X2 lowering & ir_only=True svgf_temporal_reproject_shader")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

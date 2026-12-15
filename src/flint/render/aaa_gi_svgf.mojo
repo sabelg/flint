@@ -54,10 +54,20 @@ from flint.render.aaa_raytracing import (
     emit_window_suite_prng_spv,
 )
 from flint.render.sota_gi_core import (
+    SOTA_CTRL_CLAMP,
     SOTA_CTRL_CUR_BANK,
+    SOTA_CTRL_FLAGS,
+    SOTA_CTRL_PT_BOUNCES,
+    SOTA_FLAG_PT_WRC_TERMINATE,
+    SOTA_FLAG_WRC_VALID,
     _ctrl,
+    _ctrl_f,
     emit_sota_gi_mode,
     emit_sota_wrc_irradiance,
+)
+from flint.render.sota_gi_world_cache import (
+    emit_sota_direct_at,
+    emit_sota_trace_surface,
 )
 from flint.render.sota_gi_restir import (
     emit_sota_disk_offset,
@@ -1215,7 +1225,8 @@ def aaa_deferred_shade_class_shader(
 
 
 def svgf_temporal_reproject_shader() -> List[UInt32]:
-    """Pass 1: SVGF Temporal Reprojection & Moments Accumulation authored in Pure-Mojo ShaderDsl.
+    """Pass 1: SVGF Temporal Reprojection & Moments Accumulation authored strictly in Pure-Mojo `ShaderDsl(ir_only=True)`
+    using native `IR_OP_PACK_F16X2` / `IR_OP_UNPACK_F16X2` (#010).
     Push[0] = w_u, Push[1] = h_u, Push[2] = hist_in_words, Push[3] = hist_out_words, Push[4] = frame_index, Push[5] enables slope-aware rejection under jitter.
     """
     from flint.render.shader_dsl import (
@@ -1230,12 +1241,14 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
         max_f,
         min_f,
         min_u,
+        pack_f16x2,
         select_u,
         select_f,
         select_vec3,
+        unpack_f16x2,
     )
 
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
 
@@ -1301,7 +1314,6 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     dsl.end_if()
     var tol_v = tolerance.get()
 
-    var raw_s = dsl.raw_module()
     var acc_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
     var acc_len = dsl.var_f32_const(0.0)
     var acc_m1 = dsl.var_f32_const(0.0)
@@ -1314,9 +1326,9 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
         var cb = hist_in_off + (c_ys[ci] * w_u + c_xs[ci]) * dsl.u32(8)
         var cz_p = b_hist.load_f32(cb + 6)
         var oct_pk = b_hist.load_u32(cb + 7)
-        var oct_unp = raw_s[].unpack_f16x2(oct_pk.id)
-        var pnx_c = GpuF32(dsl.mod_addr, oct_unp[0])
-        var pny_c = GpuF32(dsl.mod_addr, oct_unp[1])
+        var oct_unp = unpack_f16x2(oct_pk)
+        var pnx_c = oct_unp[0]
+        var pny_c = oct_unp[1]
         var nd_c = abs_f(cur_nx - pnx_c) + abs_f(cur_ny - pny_c)
         var tap_ok = in_bounds & abs_f(cur_z - cz_p).lt(tol_v) & nd_c.lt(0.32) & cur_z.lt(1e5)
         var tw = select_f(tap_ok, c_ws[ci], dsl.f32(0.0))
@@ -1372,7 +1384,7 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     b_hist.store_f32(out_base + 4, fin_m1)
     b_hist.store_f32(out_base + 5, fin_m2)
     b_hist.store_f32(out_base + 6, cur_z)
-    b_hist.store_u32(out_base + 7, GpuU32(dsl.mod_addr, raw_s[].pack_f16x2(cur_nx.id, cur_ny.id)))
+    b_hist.store_u32(out_base + 7, pack_f16x2(cur_nx, cur_ny))
 
     return dsl.finish()
 
@@ -1578,175 +1590,279 @@ def svgf_atrous_shader() -> List[UInt32]:
 
 
 def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[UInt32]:
-    """Live `ShaderDsl(ir_only=True)` reduced-res `SOTA_GI_MODE_PATH` resolve shader (#010).
-    Samples Bayer-jittered representative pixels at `1/scale` resolution, evaluates cosine-hemisphere
-    path bounce (with `SPV_KHR_ray_query` visibility when `enable_ray_query=True`) + firefly clamp,
-    and writes 8-word cells into `BIND_AAA_HISTORY[lowres_base..]`."""
-    from flint.render.shader_dsl import (
-        GpuF32,
-        GpuVec3,
-        ShaderDsl,
-        abs_f,
-        clamp_f,
-        cos_f,
-        cross,
-        dot,
-        exp2_f,
-        fma_f,
-        max_f,
-        min_f,
-        min_u,
-        normalize,
-        select_f,
-        select_u,
-        sin_f,
-        sqrt_f,
+    """True multi-bounce reduced-res `SOTA_GI_MODE_PATH` diffuse path-tracing resolve shader (#016).
+    Traces `SOTA_CTRL_PT_BOUNCES` cosine-weighted hemisphere bounces at `1/scale` Bayer-jittered
+    representative pixels with NEE sun shadows + clustered local lighting (`emit_sota_direct_at`),
+    `emit_sota_wrc_irradiance` path termination on the final bounce, environment sky miss sampling,
+    and firefly luma clamping (`SOTA_CTRL_CLAMP`), writing 8-word cells into `BIND_AAA_HISTORY[lowres_base..]`."""
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+        enable_ray_query=enable_ray_query,
     )
-
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
-    var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
-    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
-    var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
-
-    var bx = dsl.global_id_x()
-    var by = dsl.global_id_y()
-    var full_w = dsl.push_u32(0)
-    var full_h = dsl.push_u32(1)
-    var low_w = dsl.push_u32(2)
-    var low_h = dsl.push_u32(3)
-    var scale_u = dsl.push_u32(4)
-    var jx = dsl.push_u32(5)
-    var jy = dsl.push_u32(6)
-    var lowres_base = dsl.push_u32(7)
-    var frame_idx = dsl.push_u32(8)
-    var max_ray_dist = dsl.push_f32(9)
-    dsl.return_if(bx.ge(low_w) | by.ge(low_h))
-
-    var sx = min_u(full_w - UInt32(1), bx * scale_u + jx)
-    var sy = min_u(full_h - UInt32(1), by * scale_u + jy)
-    var c_base = b_hdr.base_word(sy * full_w + sx)
-    var c_rgb = b_hdr.load_vec3(c_base)
-    var cz = b_hdr.load_f32(c_base + 3)
-    var cnx = b_hdr.load_f32(c_base + 6)
-    var cny = b_hdr.load_f32(c_base + 7)
-    var out_base = lowres_base + b_hist.base_word(by * low_w + bx)
-
-    dsl.if_then(cz.gt(1e5))
-    b_hist.store_vec3(out_base, c_rgb)
-    b_hist.store_f32(out_base + 3, cz)
-    b_hist.store_f32(out_base + 4, cnx)
-    b_hist.store_f32(out_base + 5, cny)
-    b_hist.store_f32(out_base + 6, dsl.f32(0.0))
-    b_hist.store_f32(out_base + 7, dsl.f32(0.0))
-    dsl.else_branch()
-
-    # Decode octahedral normal
-    var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
-    var c_neg = c_oz.lt(0.0)
-    var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
-    var c_sy = select_f(cny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
-    var nrm = normalize(
-        GpuVec3(
-            select_f(c_neg, (dsl.f32(1.0) - abs_f(cny)) * c_sx, cnx),
-            select_f(c_neg, (dsl.f32(1.0) - abs_f(cnx)) * c_sy, cny),
-            c_oz,
-        )
-    )
-
-    # Deterministic per-cell Wang hash for stratified hemisphere sampling
-    var h0 = ((bx * UInt32(1973)) ^ (by * UInt32(9277)) ^ (frame_idx * UInt32(26699)) ^ UInt32(0x9E3779B9))
-    var h1 = (h0 ^ (h0 >> UInt32(16))) * UInt32(0x7FEB352D)
-    var h2 = (h1 ^ (h1 >> UInt32(15))) * UInt32(0x846CA68B)
-    var r1 = (h1 & UInt32(0xFFFF)).to_f32() * Float32(1.0 / 65535.0)
-    var r2 = (h2 & UInt32(0xFFFF)).to_f32() * Float32(1.0 / 65535.0)
-
-    # Build ONB around `nrm` and sample cosine-weighted hemisphere direction
-    var up_ref = GpuVec3(
-        select_f(abs_f(nrm.y()).lt(0.95), dsl.f32(0.0), dsl.f32(1.0)),
-        select_f(abs_f(nrm.y()).lt(0.95), dsl.f32(1.0), dsl.f32(0.0)),
-        dsl.f32(0.0),
-    )
-    var tang = normalize(cross(up_ref, nrm))
-    var bitang = cross(nrm, tang)
-    var phi = r1 * Float32(6.2831853)
-    var sin_t = sqrt_f(max_f(r2, 1e-6))
-    var cos_t = sqrt_f(max_f(dsl.f32(1.0) - r2, 1e-6))
-    var bounce_dir = normalize(tang * (cos_f(phi) * sin_t) + bitang * (sin_f(phi) * sin_t) + nrm * cos_t)
-
-    # Multi-tap neighborhood bounce average from `b_hdr` at stride `scale_u`
-    var tap_acc = dsl.var_vec3(c_rgb)
-    var tap_w = dsl.var_f32_const(1.0)
-    var off_x = [Int(-1), Int(1), Int(0), Int(0)]
-    var off_y = [Int(0), Int(0), Int(-1), Int(1)]
-    for ti in range(4):
-        var tx = sx
-        if off_x[ti] < 0:
-            tx = select_u(sx.ge(scale_u), sx - scale_u, dsl.u32(0))
-        elif off_x[ti] > 0:
-            tx = min_u(full_w - UInt32(1), sx + scale_u)
-        var ty = sy
-        if off_y[ti] < 0:
-            ty = select_u(sy.ge(scale_u), sy - scale_u, dsl.u32(0))
-        elif off_y[ti] > 0:
-            ty = min_u(full_h - UInt32(1), sy + scale_u)
-        var t_base = b_hdr.base_word(ty * full_w + tx)
-        var t_rgb = b_hdr.load_vec3(t_base)
-        var tz = b_hdr.load_f32(t_base + 3)
-        var w_t = select_f(tz.gt(1e5), dsl.f32(0.0), exp2_f(-abs_f(cz - tz) / max_f(cz * 0.12, 0.08) * 1.442695) * Float32(0.35))
-        var cur_t = tap_acc.get()
-        tap_acc.set(
-            GpuVec3(
-                fma_f(t_rgb.x(), w_t, cur_t.x()),
-                fma_f(t_rgb.y(), w_t, cur_t.y()),
-                fma_f(t_rgb.z(), w_t, cur_t.z()),
-            )
-        )
-        tap_w.set(tap_w.get() + w_t)
-
-    var sky_sh0 = b_glob.load_vec3(dsl.u32(72))
-    var ibl_int = b_glob.load_f32(dsl.u32(55))
-    var vis_f = dsl.f32(1.0)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_glob = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_sc = s.buffer(BIND_AAA_SURFCACHE)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
+    var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+    var tlas_var: UInt32 = 0
     if enable_ray_query:
-        # Reconstruct world position from camera basis in `BIND_AAA_GLOBALS`
-        var cam_pos = b_glob.load_vec3(dsl.u32(32))
-        var cam_fwd = b_glob.load_vec3(dsl.u32(36))
-        var tan_x = b_glob.load_f32(dsl.u32(39))
-        var cam_right = b_glob.load_vec3(dsl.u32(40))
-        var tan_y = b_glob.load_f32(dsl.u32(43))
-        var cam_up = b_glob.load_vec3(dsl.u32(44))
-        var ndc_x = ((sx.to_f32() + Float32(0.5)) / max_f(full_w.to_f32(), 1.0)) * Float32(2.0) - Float32(1.0)
-        var ndc_y = Float32(1.0) - ((sy.to_f32() + Float32(0.5)) / max_f(full_h.to_f32(), 1.0)) * Float32(2.0)
-        var ray_dir = normalize(cam_fwd + cam_right * (ndc_x * tan_x) + cam_up * (ndc_y * tan_y))
-        var hit_p = cam_pos + ray_dir * cz
-        var hit_t = dsl.ray_query_hit_t(
-            hit_p + nrm * Float32(0.03),
-            bounce_dir,
-            dsl.f32(0.02),
-            max_f(max_ray_dist, 1.0),
-            BIND_AAA_TLAS,
+        tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
+
+    var bx = s.invocation_axis(0)
+    var by = s.invocation_axis(1)
+    var full_w = s.push_word(0)
+    var full_h = s.push_word(1)
+    var low_w = s.push_word(2)
+    var low_h = s.push_word(3)
+    var scale_u = s.umax(s.uint(1), s.push_word(4))
+    var jx = s.push_word(5)
+    var jy = s.push_word(6)
+    var lowres_base = s.push_word(7)
+    var frame_idx = s.push_word(8)
+    var max_ray_dist = s.nmax(s.float(1.0), s.push_float(9))
+    s.return_if(s.logical_or(s.uge(bx, low_w), s.uge(by, low_h)))
+
+    var sx = s.umin(s.isub(full_w, s.uint(1)), s.iadd(s.imul(bx, scale_u), jx))
+    var sy = s.umin(s.isub(full_h, s.uint(1)), s.iadd(s.imul(by, scale_u), jy))
+    var c_base = s.imul(s.iadd(s.imul(sy, full_w), sx), s.uint(8))
+    var c_r = s.load_float(b_hdr, c_base)
+    var c_g = s.load_float(b_hdr, s.iadd(c_base, s.uint(1)))
+    var c_b = s.load_float(b_hdr, s.iadd(c_base, s.uint(2)))
+    var cz = s.load_float(b_hdr, s.iadd(c_base, s.uint(3)))
+    var cnx = s.load_float(b_hdr, s.iadd(c_base, s.uint(6)))
+    var cny = s.load_float(b_hdr, s.iadd(c_base, s.uint(7)))
+    var out_base = s.iadd(lowres_base, s.imul(s.iadd(s.imul(by, low_w), bx), s.uint(8)))
+
+    s.begin_if(s.fgt(cz, s.float(1e5)))
+    s.store_float(b_hist, out_base, c_r)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(1)), c_g)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(2)), c_b)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(3)), cz)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(4)), cnx)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(5)), cny)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(6)), s.float(0.0))
+    s.store_float(b_hist, s.iadd(out_base, s.uint(7)), s.float(0.0))
+    s.begin_else()
+
+    var nrm = emit_oct_decode_normal_spv(s, cnx, cny)
+    var nx = nrm[0]
+    var ny = nrm[1]
+    var nz = nrm[2]
+
+    # Exact primary world position from view-space linear depth `cz` (`dot(P - cam, fwd) == cz`)
+    var cam_x = s.load_float(b_glob, s.uint(32))
+    var cam_y = s.load_float(b_glob, s.uint(33))
+    var cam_z = s.load_float(b_glob, s.uint(34))
+    var fwd_x = s.load_float(b_glob, s.uint(36))
+    var fwd_y = s.load_float(b_glob, s.uint(37))
+    var fwd_z = s.load_float(b_glob, s.uint(38))
+    var tan_x = s.load_float(b_glob, s.uint(39))
+    var rgt_x = s.load_float(b_glob, s.uint(40))
+    var rgt_y = s.load_float(b_glob, s.uint(41))
+    var rgt_z = s.load_float(b_glob, s.uint(42))
+    var tan_y = s.load_float(b_glob, s.uint(43))
+    var up_x = s.load_float(b_glob, s.uint(44))
+    var up_y = s.load_float(b_glob, s.uint(45))
+    var up_z = s.load_float(b_glob, s.uint(46))
+    var ndc_x = s.fma(
+        s.fdiv(s.fadd(s.float_from_uint(sx), s.float(0.5)), s.nmax(s.float_from_uint(full_w), s.float(1.0))),
+        s.float(2.0),
+        s.float(-1.0),
+    )
+    var ndc_y = s.fsub(
+        s.float(1.0),
+        s.fmul(
+            s.fdiv(s.fadd(s.float_from_uint(sy), s.float(0.5)), s.nmax(s.float_from_uint(full_h), s.float(1.0))),
+            s.float(2.0),
+        ),
+    )
+    var vx_u = s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x))
+    var vy_u = s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y))
+    var vz_u = s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z))
+    var hit_px = s.fma(vx_u, cz, cam_x)
+    var hit_py = s.fma(vy_u, cz, cam_y)
+    var hit_pz = s.fma(vz_u, cz, cam_z)
+
+    # Control block words (`SOTA_CTRL_PT_BOUNCES`, `SOTA_CTRL_FLAGS`, `SOTA_CTRL_CUR_BANK`, `SOTA_CTRL_CLAMP`)
+    var ctrl_flags = _ctrl(s, b_sc, SOTA_CTRL_FLAGS)
+    var wrc_valid = s.ine(s.bit_and(ctrl_flags, s.uint(SOTA_FLAG_WRC_VALID)), s.uint(0))
+    var wrc_term = s.logical_and(
+        wrc_valid,
+        s.ine(s.bit_and(ctrl_flags, s.uint(SOTA_FLAG_PT_WRC_TERMINATE)), s.uint(0)),
+    )
+    var cur_bank = _ctrl(s, b_sc, SOTA_CTRL_CUR_BANK)
+    var raw_bounces = _ctrl(s, b_sc, SOTA_CTRL_PT_BOUNCES)
+    var max_bounces = s.select_u(s.ine(raw_bounces, s.uint(0)), s.umin(raw_bounces, s.uint(8)), s.uint(2))
+    var raw_clamp = _ctrl_f(s, b_sc, SOTA_CTRL_CLAMP)
+    var firefly_clamp = s.select_f(s.fgt(raw_clamp, s.float(0.1)), raw_clamp, s.float(12.0))
+    var ibl_int = s.load_float(b_glob, s.uint(55))
+
+    var rad_r = s.fvar(s.float(0.0))
+    var rad_g = s.fvar(s.float(0.0))
+    var rad_b = s.fvar(s.float(0.0))
+    var vis_v = s.fvar(s.float(1.0))
+
+    if enable_ray_query:
+        var thr_r = s.fvar(s.float(1.0))
+        var thr_g = s.fvar(s.float(1.0))
+        var thr_b = s.fvar(s.float(1.0))
+        var cur_px = s.fvar(hit_px)
+        var cur_py = s.fvar(hit_py)
+        var cur_pz = s.fvar(hit_pz)
+        var cur_nx_v = s.fvar(nx)
+        var cur_ny_v = s.fvar(ny)
+        var cur_nz_v = s.fvar(nz)
+        var seed_init = s.bit_xor(
+            s.bit_xor(s.imul(bx, s.uint(1973)), s.imul(by, s.uint(9277))),
+            s.bit_xor(s.imul(frame_idx, s.uint(26699)), s.uint(0x9E3779B9)),
         )
-        # Miss (`hit_t < 0`) sees unoccluded sky; hit attenuates sky occlusion
-        vis_f = select_f(hit_t.lt(0.0), dsl.f32(1.0), clamp_f(hit_t / max_f(max_ray_dist, 1.0), 0.15, 0.85))
+        var rng_v = s.uvar(seed_init)
+        var bounce_v = s.uvar(s.uint(0))
 
-    var local_avg = tap_acc.get() * (Float32(1.0) / max_f(tap_w.get(), 1e-4))
-    var sky_term = sky_sh0 * (ibl_int * Float32(0.28) * vis_f * max_f(nrm.y() * Float32(0.5) + Float32(0.5), 0.15))
-    var resolved = local_avg * Float32(0.75) + sky_term * Float32(0.25)
+        s.begin_loop()
+        var b_cur = s.load_u(bounce_v)
+        s.break_if(s.uge(b_cur, max_bounces))
 
-    # Firefly luma clamp (<= 12.0)
-    var luma_w = dsl.vec3_const(0.2126, 0.7152, 0.0722)
-    var r_luma = dot(resolved, luma_w)
-    var clamp_s = select_f(r_luma.gt(12.0), dsl.f32(12.0) / max_f(r_luma, 1e-4), dsl.f32(1.0))
-    var fin_gi = resolved * clamp_s
+        var h1 = emit_pcg_hash_f01(s, s.iadd(s.load_u(rng_v), s.imul(b_cur, s.uint(747796405))))
+        var h2 = emit_pcg_hash_f01(s, h1[0])
+        s.store(rng_v, h2[0])
 
-    b_hist.store_vec3(out_base, fin_gi)
-    b_hist.store_f32(out_base + 3, cz)
-    b_hist.store_f32(out_base + 4, cnx)
-    b_hist.store_f32(out_base + 5, cny)
-    b_hist.store_f32(out_base + 6, dsl.f32(1.0))
-    b_hist.store_f32(out_base + 7, vis_f)
-    dsl.end_if()
+        var cnx_l = s.load_f(cur_nx_v)
+        var cny_l = s.load_f(cur_ny_v)
+        var cnz_l = s.load_f(cur_nz_v)
+        var bdir = emit_cosine_hemisphere_dir(s, cnx_l, cny_l, cnz_l, h1[1], h2[1])
+        var ro_x = s.fma(cnx_l, s.float(0.015), s.load_f(cur_px))
+        var ro_y = s.fma(cny_l, s.float(0.015), s.load_f(cur_py))
+        var ro_z = s.fma(cnz_l, s.float(0.015), s.load_f(cur_pz))
 
-    return dsl.finish()
+        var hit = emit_sota_trace_surface(
+            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr,
+            ro_x, ro_y, ro_z, bdir[0], bdir[1], bdir[2], max_ray_dist,
+        )
+        var tr = s.load_f(thr_r)
+        var tg = s.load_f(thr_g)
+        var tb = s.load_f(thr_b)
+        var done_v = s.uvar(s.uint(0))
+
+        s.begin_if(s.logical_not(hit.hit))
+        # Sky miss: evaluate environment cubemap along bounce ray
+        var env = s.sample_cube_lod(env_cube, s.vec3(bdir[0], bdir[1], bdir[2]), s.float(1.0))
+        s.store(rad_r, s.fma(tr, s.fmul(s.extract_f(env, 0), ibl_int), s.load_f(rad_r)))
+        s.store(rad_g, s.fma(tg, s.fmul(s.extract_f(env, 1), ibl_int), s.load_f(rad_g)))
+        s.store(rad_b, s.fma(tb, s.fmul(s.extract_f(env, 2), ibl_int), s.load_f(rad_b)))
+        s.store(done_v, s.uint(1))
+        s.begin_else()
+        s.begin_if(hit.backface)
+        s.begin_if(s.ieq(b_cur, s.uint(0)))
+        s.store(vis_v, s.float(0.0))
+        s.end_if()
+        s.store(done_v, s.uint(1))
+        s.begin_else()
+        s.begin_if(s.ieq(b_cur, s.uint(0)))
+        s.store(vis_v, s.nclamp(s.fdiv(hit.t, max_ray_dist), s.float(0.15), s.float(0.85)))
+        s.end_if()
+        # Hit emission + NEE direct lighting (sun RT shadow + clustered lights)
+        var hox = s.fma(hit.nx, s.float(0.004), hit.px)
+        var hoy = s.fma(hit.ny, s.float(0.004), hit.py)
+        var hoz = s.fma(hit.nz, s.float(0.004), hit.pz)
+        var dl = emit_sota_direct_at(
+            s, tlas_var, b_verts, b_indices, b_instances, b_materials, b_glob, b_clusters, bindless_arr,
+            hox, hoy, hoz, hit.nx, hit.ny, hit.nz,
+        )
+        s.store(rad_r, s.fma(tr, s.fma(hit.kd_r, dl[0], hit.em_r), s.load_f(rad_r)))
+        s.store(rad_g, s.fma(tg, s.fma(hit.kd_g, dl[1], hit.em_g), s.load_f(rad_g)))
+        s.store(rad_b, s.fma(tb, s.fma(hit.kd_b, dl[2], hit.em_b), s.load_f(rad_b)))
+
+        var next_b = s.iadd(b_cur, s.uint(1))
+        var is_last = s.uge(next_b, max_bounces)
+        s.begin_if(is_last)
+        # Terminate final bounce into the World Radiance Cache (`emit_sota_wrc_irradiance`) when valid
+        s.begin_if(wrc_term)
+        var wi = emit_sota_wrc_irradiance(s, b_sc, cur_bank, hit.px, hit.py, hit.pz, hit.nx, hit.ny, hit.nz)
+        s.begin_if(s.fgt(wi[3], s.float(1e-4)))
+        s.store(rad_r, s.fma(s.fmul(tr, hit.kd_r), wi[0], s.load_f(rad_r)))
+        s.store(rad_g, s.fma(s.fmul(tg, hit.kd_g), wi[1], s.load_f(rad_g)))
+        s.store(rad_b, s.fma(s.fmul(tb, hit.kd_b), wi[2], s.load_f(rad_b)))
+        s.end_if()
+        s.end_if()
+        s.store(done_v, s.uint(1))
+        s.begin_else()
+        var n_tr = s.fmul(tr, hit.kd_r)
+        var n_tg = s.fmul(tg, hit.kd_g)
+        var n_tb = s.fmul(tb, hit.kd_b)
+        s.store(thr_r, n_tr)
+        s.store(thr_g, n_tg)
+        s.store(thr_b, n_tb)
+        s.store(cur_px, hit.px)
+        s.store(cur_py, hit.py)
+        s.store(cur_pz, hit.pz)
+        s.store(cur_nx_v, hit.nx)
+        s.store(cur_ny_v, hit.ny)
+        s.store(cur_nz_v, hit.nz)
+        var max_thr = s.nmax(n_tr, s.nmax(n_tg, n_tb))
+        s.begin_if(s.flt(max_thr, s.float(1e-3)))
+        s.store(done_v, s.uint(1))
+        s.end_if()
+        s.end_if()
+        s.end_if()
+        s.end_if()
+
+        s.break_if(s.ine(s.load_u(done_v), s.uint(0)))
+        s.store(bounce_v, s.iadd(b_cur, s.uint(1)))
+        s.end_loop()
+    else:
+        # Non-RT fallback: WRC probe lookup when available, else depth-aware neighborhood + sky SH0
+        var used_wrc = s.uvar(s.uint(0))
+        s.begin_if(wrc_valid)
+        var wi0 = emit_sota_wrc_irradiance(s, b_sc, cur_bank, hit_px, hit_py, hit_pz, nx, ny, nz)
+        s.begin_if(s.fgt(wi0[3], s.float(1e-4)))
+        s.store(rad_r, wi0[0])
+        s.store(rad_g, wi0[1])
+        s.store(rad_b, wi0[2])
+        s.store(used_wrc, s.uint(1))
+        s.end_if()
+        s.end_if()
+        s.begin_if(s.ieq(s.load_u(used_wrc), s.uint(0)))
+        var sky_r = s.load_float(b_glob, s.uint(72))
+        var sky_g = s.load_float(b_glob, s.uint(73))
+        var sky_b = s.load_float(b_glob, s.uint(74))
+        var hemi_k = s.fmul(ibl_int, s.fmul(s.float(0.28), s.nmax(s.fma(ny, s.float(0.5), s.float(0.5)), s.float(0.15))))
+        s.store(rad_r, s.fma(c_r, s.float(0.75), s.fmul(s.fmul(sky_r, hemi_k), s.float(0.25))))
+        s.store(rad_g, s.fma(c_g, s.float(0.75), s.fmul(s.fmul(sky_g, hemi_k), s.float(0.25))))
+        s.store(rad_b, s.fma(c_b, s.float(0.75), s.fmul(s.fmul(sky_b, hemi_k), s.float(0.25))))
+        s.end_if()
+
+    # Firefly luma clamp (`SOTA_CTRL_CLAMP`, default 12.0)
+    var rr = s.nmax(s.float(0.0), s.load_f(rad_r))
+    var rg = s.nmax(s.float(0.0), s.load_f(rad_g))
+    var rb = s.nmax(s.float(0.0), s.load_f(rad_b))
+    var r_luma = s.fma(rr, s.float(0.2126), s.fma(rg, s.float(0.7152), s.fmul(rb, s.float(0.0722))))
+    var clamp_s = s.select_f(
+        s.fgt(r_luma, firefly_clamp),
+        s.fdiv(firefly_clamp, s.nmax(r_luma, s.float(1e-4))),
+        s.float(1.0),
+    )
+    s.store_float(b_hist, out_base, s.fmul(rr, clamp_s))
+    s.store_float(b_hist, s.iadd(out_base, s.uint(1)), s.fmul(rg, clamp_s))
+    s.store_float(b_hist, s.iadd(out_base, s.uint(2)), s.fmul(rb, clamp_s))
+    s.store_float(b_hist, s.iadd(out_base, s.uint(3)), cz)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(4)), cnx)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(5)), cny)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(6)), s.float(1.0))
+    s.store_float(b_hist, s.iadd(out_base, s.uint(7)), s.load_f(vis_v))
+    s.end_if()
+
+    return s.finish()
 
 
 def sota_gi_path_bilateral_upsample_shader() -> List[UInt32]:
@@ -1788,6 +1904,9 @@ def sota_gi_path_bilateral_upsample_shader() -> List[UInt32]:
     var jy = dsl.push_u32(6)
     var lowres_base = dsl.push_u32(7)
     var blend_w = dsl.push_f32(8)
+    var tent_raw = dsl.push_f32(9)
+    var tent_r = select_f(tent_raw.gt(0.05), clamp_f(tent_raw, 0.1, 2.0), dsl.f32(1.0))
+    var inv_tent_r = dsl.f32(1.0) / tent_r
     dsl.return_if(px.ge(full_w) | py.ge(full_h))
 
     var c_base = b_hdr.base_word(py * full_w + px)
@@ -1828,10 +1947,12 @@ def sota_gi_path_bilateral_upsample_shader() -> List[UInt32]:
 
     for dy in range(2):
         var cy_u = y0 if dy == 0 else y1
-        var wy = (dsl.f32(1.0) - frac_y) if dy == 0 else frac_y
+        var dist_y = frac_y if dy == 0 else (dsl.f32(1.0) - frac_y)
+        var wy = clamp_f(dsl.f32(1.0) - dist_y * inv_tent_r, 0.04, 1.0)
         for dx in range(2):
             var cx_u = x0 if dx == 0 else x1
-            var wx = (dsl.f32(1.0) - frac_x) if dx == 0 else frac_x
+            var dist_x = frac_x if dx == 0 else (dsl.f32(1.0) - frac_x)
+            var wx = clamp_f(dsl.f32(1.0) - dist_x * inv_tent_r, 0.04, 1.0)
             var t_base = lowres_base + b_hist.base_word(cy_u * low_w + cx_u)
             var t_rgb = b_hist.load_vec3(t_base)
             var tz = b_hist.load_f32(t_base + 3)

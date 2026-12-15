@@ -11,8 +11,9 @@ zero Blender/Python/external deps):
 """
 from std.collections import List
 from std.math import abs, atan, atan2, cos, exp, floor, log, max, min, sin, sqrt, tan
+from flint.assets.image import srgb_u8_to_linear
 from flint.assets.json_write import json_quote
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeModel
 from flint.core.math import Vec2, Vec3
 from flint.render.nbv_planner import NbvPlanResult, plan_next_best_views
 from flint.render.qa_score import score_hdr_flip_and_chamfer
@@ -1356,6 +1357,232 @@ def _hdr_rgb_to_srgb_rgba(hdr_rgb: List[Float32], width: Int, height: Int) -> Li
             rgba[b4 + c] = UInt8(max(0, min(255, Int(s * Float32(255.0) + Float32(0.5)))))
         rgba[b4 + 3] = UInt8(255)
     return rgba^
+
+
+def prepare_unrender_reference_hdr_mask(
+    src_rgba: List[UInt8],
+    src_w: Int,
+    src_h: Int,
+    dst_w: Int,
+    dst_h: Int,
+    bg_l1_threshold: Int = 18,
+    alpha_threshold: Int = 127,
+) -> Tuple[List[Float32], List[UInt8]]:
+    """Shared reference-image preparation for `optimize_unrender_closed_loop` (#017).
+
+    Resamples `src_rgba` (`src_w x src_h x 4` sRGB RGBA8) to `dst_w x dst_h` using exact box/area
+    averaging when downsampling (avoiding nearest-neighbor aliasing) or bilinear interpolation when
+    upsampling, converts RGB to linear HDR via exact `srgb_u8_to_linear`, and produces a foreground
+    silhouette mask using 4-corner background color matting (`L1 >= bg_l1_threshold` and
+    `alpha > alpha_threshold`, with full-frame non-transparent fallback for uniform images)."""
+    var dw = max(1, dst_w)
+    var dh = max(1, dst_h)
+    var n_dst = dw * dh
+    var hdr = List[Float32](length=n_dst * 3, fill=Float32(0.0))
+    var mask = List[UInt8](length=n_dst, fill=UInt8(0))
+    if src_w <= 0 or src_h <= 0 or len(src_rgba) < src_w * src_h * 4:
+        return (hdr^, mask^)
+
+    var res_r8 = List[Int](length=n_dst, fill=0)
+    var res_g8 = List[Int](length=n_dst, fill=0)
+    var res_b8 = List[Int](length=n_dst, fill=0)
+    var res_a8 = List[Int](length=n_dst, fill=255)
+
+    var use_area = (dw < src_w) or (dh < src_h)
+    if dw == src_w and dh == src_h:
+        for i in range(n_dst):
+            var sb = i * 4
+            var r8 = Int(src_rgba[sb])
+            var g8 = Int(src_rgba[sb + 1])
+            var b8 = Int(src_rgba[sb + 2])
+            var a8 = Int(src_rgba[sb + 3])
+            hdr[i * 3 + 0] = srgb_u8_to_linear(r8)
+            hdr[i * 3 + 1] = srgb_u8_to_linear(g8)
+            hdr[i * 3 + 2] = srgb_u8_to_linear(b8)
+            res_r8[i] = r8
+            res_g8[i] = g8
+            res_b8[i] = b8
+            res_a8[i] = a8
+    elif use_area:
+        var sx_scale = Float32(src_w) / Float32(dw)
+        var sy_scale = Float32(src_h) / Float32(dh)
+        for y in range(dh):
+            var fy0 = Float32(y) * sy_scale
+            var fy1 = Float32(y + 1) * sy_scale
+            var iy0 = max(0, min(src_h - 1, Int(floor(fy0))))
+            var iy1 = max(iy0 + 1, min(src_h, Int(floor(fy1 - Float32(1e-5))) + 1))
+            for x in range(dw):
+                var fx0 = Float32(x) * sx_scale
+                var fx1 = Float32(x + 1) * sx_scale
+                var ix0 = max(0, min(src_w - 1, Int(floor(fx0))))
+                var ix1 = max(ix0 + 1, min(src_w, Int(floor(fx1 - Float32(1e-5))) + 1))
+                var acc_lr = Float32(0.0)
+                var acc_lg = Float32(0.0)
+                var acc_lb = Float32(0.0)
+                var acc_r8 = Float32(0.0)
+                var acc_g8 = Float32(0.0)
+                var acc_b8 = Float32(0.0)
+                var acc_a8 = Float32(0.0)
+                var w_sum = Float32(0.0)
+                for sy in range(iy0, iy1):
+                    var oy = min(fy1, Float32(sy + 1)) - max(fy0, Float32(sy))
+                    if oy <= Float32(0.0):
+                        continue
+                    for sx in range(ix0, ix1):
+                        var ox = min(fx1, Float32(sx + 1)) - max(fx0, Float32(sx))
+                        if ox <= Float32(0.0):
+                            continue
+                        var w = ox * oy
+                        var sb = (sy * src_w + sx) * 4
+                        var r8 = Int(src_rgba[sb])
+                        var g8 = Int(src_rgba[sb + 1])
+                        var b8 = Int(src_rgba[sb + 2])
+                        var a8 = Int(src_rgba[sb + 3])
+                        acc_lr += srgb_u8_to_linear(r8) * w
+                        acc_lg += srgb_u8_to_linear(g8) * w
+                        acc_lb += srgb_u8_to_linear(b8) * w
+                        acc_r8 += Float32(r8) * w
+                        acc_g8 += Float32(g8) * w
+                        acc_b8 += Float32(b8) * w
+                        acc_a8 += Float32(a8) * w
+                        w_sum += w
+                var inv_w = Float32(1.0) / max(Float32(1e-6), w_sum)
+                var di = y * dw + x
+                hdr[di * 3 + 0] = acc_lr * inv_w
+                hdr[di * 3 + 1] = acc_lg * inv_w
+                hdr[di * 3 + 2] = acc_lb * inv_w
+                res_r8[di] = max(0, min(255, Int(acc_r8 * inv_w + Float32(0.5))))
+                res_g8[di] = max(0, min(255, Int(acc_g8 * inv_w + Float32(0.5))))
+                res_b8[di] = max(0, min(255, Int(acc_b8 * inv_w + Float32(0.5))))
+                res_a8[di] = max(0, min(255, Int(acc_a8 * inv_w + Float32(0.5))))
+    else:
+        for y in range(dh):
+            var fy = max(Float32(0.0), min(Float32(src_h - 1), (Float32(y) + Float32(0.5)) * Float32(src_h) / Float32(dh) - Float32(0.5)))
+            var y0 = min(src_h - 1, Int(floor(fy)))
+            var y1 = min(src_h - 1, y0 + 1)
+            var ty = fy - Float32(y0)
+            for x in range(dw):
+                var fx = max(Float32(0.0), min(Float32(src_w - 1), (Float32(x) + Float32(0.5)) * Float32(src_w) / Float32(dw) - Float32(0.5)))
+                var x0 = min(src_w - 1, Int(floor(fx)))
+                var x1 = min(src_w - 1, x0 + 1)
+                var tx = fx - Float32(x0)
+                var ws = [
+                    (Float32(1.0) - tx) * (Float32(1.0) - ty),
+                    tx * (Float32(1.0) - ty),
+                    (Float32(1.0) - tx) * ty,
+                    tx * ty,
+                ]
+                var sbs = [
+                    (y0 * src_w + x0) * 4,
+                    (y0 * src_w + x1) * 4,
+                    (y1 * src_w + x0) * 4,
+                    (y1 * src_w + x1) * 4,
+                ]
+                var lr = Float32(0.0); var lg = Float32(0.0); var lb = Float32(0.0)
+                var r8f = Float32(0.0); var g8f = Float32(0.0); var b8f = Float32(0.0); var a8f = Float32(0.0)
+                for k in range(4):
+                    var r8 = Int(src_rgba[sbs[k]])
+                    var g8 = Int(src_rgba[sbs[k] + 1])
+                    var b8 = Int(src_rgba[sbs[k] + 2])
+                    var a8 = Int(src_rgba[sbs[k] + 3])
+                    lr += srgb_u8_to_linear(r8) * ws[k]
+                    lg += srgb_u8_to_linear(g8) * ws[k]
+                    lb += srgb_u8_to_linear(b8) * ws[k]
+                    r8f += Float32(r8) * ws[k]
+                    g8f += Float32(g8) * ws[k]
+                    b8f += Float32(b8) * ws[k]
+                    a8f += Float32(a8) * ws[k]
+                var di = y * dw + x
+                hdr[di * 3 + 0] = lr
+                hdr[di * 3 + 1] = lg
+                hdr[di * 3 + 2] = lb
+                res_r8[di] = max(0, min(255, Int(r8f + Float32(0.5))))
+                res_g8[di] = max(0, min(255, Int(g8f + Float32(0.5))))
+                res_b8[di] = max(0, min(255, Int(b8f + Float32(0.5))))
+                res_a8[di] = max(0, min(255, Int(a8f + Float32(0.5))))
+
+    var c0 = 0
+    var c1 = dw - 1
+    var c2 = (dh - 1) * dw
+    var c3 = n_dst - 1
+    var bg_r = (res_r8[c0] + res_r8[c1] + res_r8[c2] + res_r8[c3]) // 4
+    var bg_g = (res_g8[c0] + res_g8[c1] + res_g8[c2] + res_g8[c3]) // 4
+    var bg_b = (res_b8[c0] + res_b8[c1] + res_b8[c2] + res_b8[c3]) // 4
+    var fg_cnt = 0
+    for i in range(n_dst):
+        var l1_diff = abs(res_r8[i] - bg_r) + abs(res_g8[i] - bg_g) + abs(res_b8[i] - bg_b)
+        if res_a8[i] > alpha_threshold and l1_diff >= bg_l1_threshold:
+            mask[i] = UInt8(255)
+            fg_cnt += 1
+        else:
+            mask[i] = UInt8(0)
+    if fg_cnt == 0:
+        for i in range(n_dst):
+            mask[i] = UInt8(255) if res_a8[i] > alpha_threshold else UInt8(0)
+    return (hdr^, mask^)
+
+
+def prepare_unrender_reference_hdr_mask_from_argb(
+    argb_pixels: List[UInt32],
+    src_w: Int,
+    src_h: Int,
+    dst_w: Int,
+    dst_h: Int,
+    bg_l1_threshold: Int = 18,
+    alpha_threshold: Int = 127,
+) -> Tuple[List[Float32], List[UInt8]]:
+    """Unpacks `0xAARRGGBB` `NativeImage.pixels` and delegates to `prepare_unrender_reference_hdr_mask` (#017)."""
+    var n = max(0, src_w * src_h)
+    var rgba = List[UInt8](capacity=n * 4)
+    var lim = min(n, len(argb_pixels))
+    for i in range(lim):
+        var px = argb_pixels[i]
+        rgba.append(UInt8((px >> UInt32(16)) & UInt32(0xFF)))
+        rgba.append(UInt8((px >> UInt32(8)) & UInt32(0xFF)))
+        rgba.append(UInt8(px & UInt32(0xFF)))
+        rgba.append(UInt8((px >> UInt32(24)) & UInt32(0xFF)))
+    while len(rgba) < n * 4:
+        rgba.append(UInt8(0))
+    return prepare_unrender_reference_hdr_mask(
+        rgba, src_w, src_h, dst_w, dst_h, bg_l1_threshold=bg_l1_threshold, alpha_threshold=alpha_threshold
+    )
+
+
+def merge_native_model_meshes(model: NativeModel, name: String = "merged_model") -> NativeMesh:
+    """Shared multi-submesh merger concatenating all valid `NativeModel.meshes` into one `NativeMesh`
+    with aligned positions, normals, UVs, and re-indexed triangles (#017)."""
+    var merged = NativeMesh()
+    merged.name = name
+    var vert_base = 0
+    for mi in range(len(model.meshes)):
+        ref m = model.meshes[mi]
+        var vc = m.vertex_count()
+        if vc <= 0 or len(m.indices) < 3:
+            continue
+        var has_nrm = len(m.normals) >= vc * 3
+        var has_uv = len(m.texcoords) >= vc * 2
+        for v in range(vc):
+            merged.positions.append(m.positions[v * 3 + 0])
+            merged.positions.append(m.positions[v * 3 + 1])
+            merged.positions.append(m.positions[v * 3 + 2])
+            if has_nrm:
+                merged.normals.append(m.normals[v * 3 + 0])
+                merged.normals.append(m.normals[v * 3 + 1])
+                merged.normals.append(m.normals[v * 3 + 2])
+            else:
+                merged.normals.append(Float32(0.0))
+                merged.normals.append(Float32(1.0))
+                merged.normals.append(Float32(0.0))
+            if has_uv:
+                merged.texcoords.append(m.texcoords[v * 2 + 0])
+                merged.texcoords.append(m.texcoords[v * 2 + 1])
+            else:
+                merged.texcoords.append(Float32(0.0))
+                merged.texcoords.append(Float32(0.0))
+        for ii in range(len(m.indices)):
+            merged.indices.append(vert_base + m.indices[ii])
+        vert_base += vc
+    return merged^
 
 
 def _build_default_pbr_sphere_mesh(segs: Int = 16, rings: Int = 10) -> NativeMesh:

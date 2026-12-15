@@ -253,7 +253,11 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
 
     var dag_base = s.imul(ml_id, s.uint(UInt32(SOTA_DAG_RECORD_WORDS)))
     var dag_flags = s.load_word(b_dag, s.iadd(dag_base, s.uint(10)))
-    var is_dag = s.ine(s.bit_and(dag_flags, s.uint(1)), s.uint(0))
+    # Guard `is_dag` against `is_flvm_inst` so FLVM page slots never misroute into cluster-DAG culling (#003)
+    var is_dag = s.logical_and(
+        s.logical_not(is_flvm_inst),
+        s.ine(s.bit_and(dag_flags, s.uint(1)), s.uint(0)),
+    )
 
     # ---- Phase 1: LOD cut + cone + frustum ----------------------------------------------------
     s.begin_if(is_p1)
@@ -291,7 +295,7 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var e_max = s.select_f(s.fgt(lod_px, s.float(0.0)), s.fdiv(lod_px, s.nmax(s.float(1e-5), px_per_m)), s.float(0.0))
     var too_coarse = s.fgt(self_err, e_max)
     var too_fine = s.logical_and(s.flt(parent_err, s.float(65000.0)), s.fge(e_max, parent_err))
-    s.store(lod_ok_var, s.select_u(s.logical_or(too_coarse, too_fine), s.uint(0), s.uint(1)))
+    s.store(lod_ok_var, s.select_u(is_flvm_inst, s.uint(1), s.select_u(s.logical_or(too_coarse, too_fine), s.uint(0), s.uint(1))))
     s.end_if()
     s.begin_if(s.ieq(s.load_u(lod_ok_var), s.uint(0)))
     s.begin_if(stats_on)

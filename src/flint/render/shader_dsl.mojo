@@ -256,6 +256,16 @@ struct _ShaderDslHost(Movable):
         self._record(ShaderIrInst.make(IR_OP_BITCAST_U32, result_id=id, result_type=IR_TYPE_U32, a=a))
         return id
 
+    def pack_f16x2(mut self, x: UInt32, y: UInt32) -> UInt32:
+        var id = self._alloc_ir_id() if self.ir_only else self.mod.pack_f16x2(x, y)
+        self._record(ShaderIrInst.make(IR_OP_PACK_F16X2, result_id=id, result_type=IR_TYPE_U32, a=x, b=y))
+        return id
+
+    def unpack_f16x2(mut self, packed: UInt32) -> Tuple[UInt32, UInt32]:
+        var v2_id = self._alloc_ir_id() if self.ir_only else self.mod.unpack_half2x16(packed)
+        self._record(ShaderIrInst.make(IR_OP_UNPACK_F16X2, result_id=v2_id, result_type=IR_TYPE_VEC2, a=packed))
+        return (self.extract_f(v2_id, 0), self.extract_f(v2_id, 1))
+
     def uint_from_float(mut self, a: UInt32) -> UInt32:
         var id = self._alloc_ir_id() if self.ir_only else self.mod.uint_from_float(a)
         self._record(ShaderIrInst.make(IR_OP_F_TO_U, result_id=id, result_type=IR_TYPE_U32, a=a))
@@ -1855,6 +1865,19 @@ def fract_f(a: GpuF32) -> GpuF32:
 
 
 @always_inline
+def pack_f16x2(x: GpuF32, y: GpuF32) -> GpuU32:
+    """Packs two `f32` scalars into a `u32` via `IR_OP_PACK_F16X2` (`GLSL.std.450 PackHalf2x16`)."""
+    return GpuU32(x.mod_addr, _mod(x.mod_addr)[].pack_f16x2(x.id, y.id))
+
+
+@always_inline
+def unpack_f16x2(packed: GpuU32) -> Tuple[GpuF32, GpuF32]:
+    """Unpacks a `u32` into two `f32` scalars via `IR_OP_UNPACK_F16X2` (`GLSL.std.450 UnpackHalf2x16`)."""
+    var pair = _mod(packed.mod_addr)[].unpack_f16x2(packed.id)
+    return (GpuF32(packed.mod_addr, pair[0]), GpuF32(packed.mod_addr, pair[1]))
+
+
+@always_inline
 def min_f(a: GpuF32, b: GpuF32) -> GpuF32:
     return GpuF32(a.mod_addr, _mod(a.mod_addr)[].nmin(a.id, b.id))
 
@@ -2793,6 +2816,8 @@ comptime IR_OP_SAMPLE_2D: Int = 130
 comptime IR_OP_SPEC_CONST_BOOL: Int = 131
 comptime IR_OP_SPEC_CONST_U32: Int = 132
 comptime IR_OP_MEMORY_BARRIER: Int = 133
+comptime IR_OP_PACK_F16X2: Int = 134
+comptime IR_OP_UNPACK_F16X2: Int = 135
 
 
 struct IrOp:
@@ -2848,6 +2873,8 @@ struct IrOp:
     comptime PUSH_U32 = IR_OP_PUSH_U32
     comptime PUSH_F32 = IR_OP_PUSH_F32
     comptime ATOMIC_ADD_U32 = IR_OP_ATOMIC_ADD_U32
+    comptime PACK_F16X2 = IR_OP_PACK_F16X2
+    comptime UNPACK_F16X2 = IR_OP_UNPACK_F16X2
 
 
 def ir_type_name(kind: Int) -> String:
@@ -2922,6 +2949,8 @@ def ir_op_name(op: Int) -> String:
     if op == IR_OP_F_TO_U: return String("f_to_u")
     if op == IR_OP_BITCAST_F32: return String("bitcast_f32")
     if op == IR_OP_BITCAST_U32: return String("bitcast_u32")
+    if op == IR_OP_PACK_F16X2: return String("pack_f16x2")
+    if op == IR_OP_UNPACK_F16X2: return String("unpack_f16x2")
     if op == IR_OP_IEQ: return String("ieq")
     if op == IR_OP_INE: return String("ine")
     if op == IR_OP_ULT: return String("ult")
@@ -3166,6 +3195,7 @@ def _ir_op_is_pure_cse(op: Int) -> Bool:
         or op == IR_OP_UMIN or op == IR_OP_UMAX
         or op == IR_OP_U_TO_F or op == IR_OP_S_TO_F or op == IR_OP_F_TO_U or op == IR_OP_F_TO_S
         or op == IR_OP_BITCAST_F32 or op == IR_OP_BITCAST_U32
+        or op == IR_OP_PACK_F16X2 or op == IR_OP_UNPACK_F16X2
         or op == IR_OP_IEQ or op == IR_OP_INE or op == IR_OP_ULT or op == IR_OP_UGE
         or op == IR_OP_FLT or op == IR_OP_FGT or op == IR_OP_FGE or op == IR_OP_FLE
         or op == IR_OP_LOGICAL_AND or op == IR_OP_LOGICAL_OR or op == IR_OP_LOGICAL_NOT
@@ -4548,8 +4578,11 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
             var tb = defined.get(Int(ins.b))
             if Bool(ta) and Bool(tb) and ta.value() != tb.value():
                 res.fail("inst[" + String(i) + "] ieq/ine operand type mismatch (" + String(ta.value()) + " vs " + String(tb.value()) + ")")
-        elif op == IR_OP_U_TO_F or op == IR_OP_BITCAST_F32 or op == IR_OP_SUBGROUP_ADD_U32:
+        elif op == IR_OP_U_TO_F or op == IR_OP_BITCAST_F32 or op == IR_OP_SUBGROUP_ADD_U32 or op == IR_OP_UNPACK_F16X2:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_U32)
+        elif op == IR_OP_PACK_F16X2:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_F32)
         elif op == IR_OP_SADD or op == IR_OP_SSUB or op == IR_OP_SMUL or op == IR_OP_SLT or op == IR_OP_SGE:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_I32)
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_I32)
@@ -4896,6 +4929,16 @@ struct ShaderIrBuilder(Copyable, Movable):
     def extract(mut self, vec_id: UInt32, comp: UInt32, result_type: Int = IR_TYPE_F32) -> UInt32:
         var id = self._alloc_id()
         self.graph.insts.append(ShaderIrInst.make(IR_OP_EXTRACT, result_id=id, result_type=result_type, a=vec_id, const_u32=comp))
+        return id
+
+    def pack_f16x2(mut self, x: UInt32, y: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_PACK_F16X2, result_id=id, result_type=IR_TYPE_U32, a=x, b=y))
+        return id
+
+    def unpack_f16x2(mut self, packed: UInt32) -> UInt32:
+        var id = self._alloc_id()
+        self.graph.insts.append(ShaderIrInst.make(IR_OP_UNPACK_F16X2, result_id=id, result_type=IR_TYPE_VEC2, a=packed))
         return id
 
     def vec_dot(mut self, a: UInt32, b: UInt32) -> UInt32:
@@ -5488,6 +5531,10 @@ def lower_ir_body_into_spirv(
             out_id = m.bitcast_float(a)
         elif op == IR_OP_BITCAST_U32:
             out_id = m.bitcast_uint(a)
+        elif op == IR_OP_PACK_F16X2:
+            out_id = m.pack_f16x2(a, b)
+        elif op == IR_OP_UNPACK_F16X2:
+            out_id = m.unpack_half2x16(a)
         elif op == IR_OP_IEQ:
             out_id = m.ieq(a, b)
         elif op == IR_OP_INE:

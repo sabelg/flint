@@ -139,10 +139,20 @@ struct SotaEGpuDriven(Movable):
         if outline_buf.cpu_address != 0:
             put32(outline_buf.cpu_address, 0)
 
+    def bind_flvm_residency(mut self, mut vk: VulkanGpu, buf: GpuBuffer):
+        """Binds dedicated `FLVM` residency table (`SOTA_BIND_FLVM_RESIDENCY`) to alpha/outline cull sets (#003)."""
+        if not self.active or buf.vk_buffer == 0:
+            return
+        for i in range(len(self.sets_alpha)):
+            vk.write_descriptor(self.sets_alpha[i], SOTA_BIND_FLVM_RESIDENCY, buf)
+        for i in range(len(self.sets_outline)):
+            vk.write_descriptor(self.sets_outline[i], SOTA_BIND_FLVM_RESIDENCY, buf)
+
     def record(
         mut self, mut vk: VulkanGpu, geom: SotaGeometryGpu, slot: Int, n_inst: Int, max_ml_per_inst: Int,
         render_w: Int, render_h: Int, lod_px: Float32, do_alpha: Bool, do_outline: Bool,
         max_draws: Int = SOTA_E_ROUTE_MAX_DRAWS,  # --- sota:perf hook --- ring capacity (grows with the scene)
+        packed_alpha_mode: Bool = False,
     ):
         """Records the route dispatches; the caller's compute -> DRAW_INDIRECT barrier covers them."""
         if n_inst <= 0 or max_ml_per_inst <= 0:
@@ -156,8 +166,10 @@ struct SotaEGpuDriven(Movable):
         var gx = (n_inst + 7) // 8
         var gy = (max_ml_per_inst + 7) // 8
         if do_alpha:
+            push[12] = UInt32(1) if packed_alpha_mode else UInt32(0)
             vk.dispatch_aaa(slot, self.pipe_alpha, geom.layout, self.sets_alpha[slot], push, gx, gy)
         if do_outline:
+            push[12] = UInt32(0)
             vk.dispatch_aaa(slot, self.pipe_outline, geom.layout, self.sets_outline[slot], push, gx, gy)
 
     def shutdown(mut self, mut vk: VulkanGpu):

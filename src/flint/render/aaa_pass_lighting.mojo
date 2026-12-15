@@ -511,9 +511,10 @@ def record_sota_gi_path_lowres_passes(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    upsample_tent: Float32 = Float32(0.5),
 ) -> Bool:
-    """Records live `ShaderDsl(ir_only=True)` reduced-res `SOTA_GI_MODE_PATH` resolve + bilateral
-    tent-upsample passes into `BIND_AAA_HISTORY[lowres_base..]` and `BIND_AAA_HDR_OUT` (#010)."""
+    """Records live reduced-res multi-bounce `SOTA_GI_MODE_PATH` resolve + `ShaderDsl(ir_only=True)`
+    bilateral tent-upsample passes into `BIND_AAA_HISTORY[lowres_base..]` and `BIND_AAA_HDR_OUT` (#010/#016)."""
     if pipe_resolve == 0 or pipe_upsample == 0 or scale <= 1 or render_w <= 0 or render_h <= 0:
         return False
     var eff_s = max(2, min(4, scale))
@@ -564,6 +565,7 @@ def record_sota_gi_path_lowres_passes(
     push_scratch[6] = UInt32(max(0, jy % eff_s))
     push_scratch[7] = UInt32(lowres_base)
     push_scratch[8] = bitcast[DType.uint32](blend_weight)
+    push_scratch[9] = bitcast[DType.uint32](max(Float32(0.1), min(Float32(2.0), upsample_tent)))
     vk.dispatch_aaa(
         cur_slot,
         pipe_upsample,

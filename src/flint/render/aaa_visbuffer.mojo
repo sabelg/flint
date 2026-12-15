@@ -666,10 +666,13 @@ def visbuffer_fragment_shader() -> List[UInt32]:
     return s.finish()
 
 
-def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
+def visbuffer_alphamask_vertex_shader(packed: Bool = False) -> List[UInt32]:
     """Two-Bucket Alpha-Masked Hardware Vertex Shader (`alpha_cutoff > 0.0`):
     Passes `flat uvec2(pay0, pay1_base)` (`location=0`), smooth `vec2 uv` (`location=1`),
-    and `flat uint t_alb` (`location=2`) to `visbuffer_alphamask_fragment_shader`."""
+    `flat uint t_alb` (`location=2`), and `flat float dissolve` (`location=3`) to
+    `visbuffer_alphamask_fragment_shader`. When `packed=True`, vertex-pulls directly from
+    `12 B/vert + 3 B/tri` `PackedMeshletBuffer` or `BIND_AAA_FLVM_PAGE_POOL` so alpha-cutout
+    scenes never force full-scene 48 B/vert CPU vertex materialization (#003)."""
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
     var b_verts = s.buffer(BIND_AAA_VERTICES)
     var b_indices = s.buffer(BIND_AAA_INDICES)
@@ -678,37 +681,88 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
-    _ = b_indices
 
     var out_vis = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec2, location=0, flat=True)
     var out_uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=1, flat=False)
     var out_talb = s.add_stage_io(STORAGE_OUTPUT, s.type_uint, location=2, flat=True)
     var out_dissolve = s.add_stage_io(STORAGE_OUTPUT, s.type_float, location=3, flat=True)
 
-    var real_vtx = s.vertex_index()
+    var vtx_or_corner = s.vertex_index()
     var draw_slot = s.instance_index()
     var dp_off = s.imul(draw_slot, s.uint(2))
     var inst_id = s.load_word(b_draw_pairs, dp_off)
     var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
 
-    var ml_base = s.imul(ml_id, s.uint(12))
-    var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
-
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
     var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
     var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
-    var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
+    var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+
+    var lpx: UInt32
+    var lpy: UInt32
+    var lpz: UInt32
+    var uv_u: UInt32
+    var uv_v: UInt32
+    var final_mat: UInt32
+    var final_ml: UInt32
+
+    if packed:
+        var b_flvm_pool = s.buffer(BIND_AAA_FLVM_PAGE_POOL)
+        var b_flvm_res = s.buffer(BIND_AAA_FLVM_RESIDENCY)
+        var inst_mat16 = s.bit_and(flags, s.uint(0xFFFF))
+        var is_flvm = s.ine(s.bit_and(flags, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+        var lpx_v = s.fvar(s.float(0.0)); var lpy_v = s.fvar(s.float(0.0)); var lpz_v = s.fvar(s.float(0.0))
+        var uvu_v = s.fvar(s.float(0.0)); var uvv_v = s.fvar(s.float(0.0))
+        var mat_v = s.uvar(s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), inst_mat16, mat_ov16))
+        var vis_ml_v = s.uvar(ml_id)
+
+        s.begin_if(is_flvm)
+        var page_slot = s.bit_and(ml_id, s.uint(0xFFFF))
+        var res_base = s.imul(page_slot, s.uint(UInt32(AAA_FLVM_RESIDENCY_WORDS)))
+        var res_bytes = s.load_word(b_flvm_res, s.iadd(res_base, s.uint(2)))
+        var res_flags = s.load_word(b_flvm_res, s.iadd(res_base, s.uint(3)))
+        var is_res = s.logical_and(
+            s.ine(s.bit_and(res_flags, s.uint(1)), s.uint(0)),
+            s.ine(res_bytes, s.uint(0)),
+        )
+        var pw_raw = s.push_word(5)
+        var page_words = s.select_u(s.ine(pw_raw, s.uint(0)), s.umax(s.uint(64), pw_raw), s.uint(4096))
+        var p_base = s.imul(page_slot, page_words)
+        var f_unp = emit_unpack_flvm_page_vertex(s, b_flvm_pool, p_base, vtx_or_corner)
+        s.store(lpx_v, s.select_f(is_res, f_unp[0], s.float(0.0)))
+        s.store(lpy_v, s.select_f(is_res, f_unp[1], s.float(0.0)))
+        s.store(lpz_v, s.select_f(is_res, f_unp[2], s.float(0.0)))
+        s.store(uvu_v, s.select_f(is_res, f_unp[3], s.float(0.0)))
+        s.store(uvv_v, s.select_f(is_res, f_unp[4], s.float(0.0)))
+        var res_mat = s.shr(res_flags, s.uint(16))
+        s.store(mat_v, s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), res_mat, mat_ov16))
+        s.store(vis_ml_v, page_slot)
+        s.begin_else()
+        var unp = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, vtx_or_corner)
+        s.store(lpx_v, unp[0]); s.store(lpy_v, unp[1]); s.store(lpz_v, unp[2])
+        s.store(uvu_v, unp[3]); s.store(uvv_v, unp[4])
+        s.end_if()
+
+        lpx = s.load_f(lpx_v); lpy = s.load_f(lpy_v); lpz = s.load_f(lpz_v)
+        uv_u = s.load_f(uvu_v); uv_v = s.load_f(uvv_v)
+        final_mat = s.load_u(mat_v)
+        final_ml = s.load_u(vis_ml_v)
+    else:
+        _ = b_indices
+        var ml_base = s.imul(ml_id, s.uint(12))
+        var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
+        final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
+        final_ml = ml_id
+        var v_base = s.imul(vtx_or_corner, s.uint(12))
+        lpx = s.load_float(b_verts, v_base)
+        lpy = s.load_float(b_verts, s.iadd(v_base, s.uint(1)))
+        lpz = s.load_float(b_verts, s.iadd(v_base, s.uint(2)))
+        uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
+        uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
 
     var m_base = s.imul(final_mat, s.uint(UInt32(AAA_VIS_MATERIAL_WORDS)))
     var tex_pk_u16 = s.load_word(b_materials, s.iadd(m_base, s.uint(24)))
     var t_alb = s.bit_and(tex_pk_u16, s.uint(0xFFFF))
-
-    var v_base = s.imul(real_vtx, s.uint(12))
-    var lpx = s.load_float(b_verts, v_base)
-    var lpy = s.load_float(b_verts, s.iadd(v_base, s.uint(1)))
-    var lpz = s.load_float(b_verts, s.iadd(v_base, s.uint(2)))
-    var uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
-    var uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
 
     var wp = emit_mat4_mul_point(s, b_instances, inst_base, lpx, lpy, lpz)
     var vp_off = s.push_word(0)
@@ -722,7 +776,7 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
 
     var pay0 = s.bit_or(
         s.shl(s.bit_and(inst_id, s.uint(0x3FF)), s.uint(22)),
-        s.umin(s.iadd(ml_id, s.uint(1)), s.uint(0x3FFFFF)),
+        s.umin(s.iadd(final_ml, s.uint(1)), s.uint(0x3FFFFF)),
     )
     var pay1_base = s.bit_or(
         s.shl(final_mat, s.uint(16)),
@@ -730,7 +784,6 @@ def visbuffer_alphamask_vertex_shader() -> List[UInt32]:
     )
     emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1_base))
     emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-    var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
     emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
     var inst_param = s.load_float(b_instances, s.iadd(inst_base, s.uint(UInt32(AAA_INSTANCE_PARAM_WORD))))
     emit(s.code, OP_STORE, out_dissolve[1], inst_param)

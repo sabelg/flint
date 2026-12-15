@@ -85,10 +85,12 @@ from flint.render.spirv import (
     emit,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_FLVM_RESIDENCY_WORDS,
     AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     AAA_PUSH_WORDS,
     BIND_AAA_FLVM_PAGE_POOL,
+    BIND_AAA_FLVM_RESIDENCY,
     BIND_AAA_GLOBALS,
     BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
@@ -176,6 +178,7 @@ comptime SOTA_SHADOW_PUSH_CMD_BASE: Int = 5
 comptime SOTA_SHADOW_PUSH_CAP_ALPHA: Int = 6  # r3: draws in the alpha list (the lists are sized separately)
 comptime SOTA_SHADOW_PUSH_CLIST: Int = 7  # r3: word offset of the pre-culled item list
 comptime SOTA_SHADOW_PUSH_PASS: Int = 8  # r3: 0 = main cull, 1 = retry of the pages that overflowed the lists
+comptime SOTA_SHADOW_PUSH_FLVM_PAGE_WORDS: Int = 9  # #003: FLVM page stride in UInt32 words (0 -> default 4096)
 
 
 def sota_shadow_clist_base(item_cap: Int) -> Int:
@@ -547,6 +550,7 @@ def sota_shadow_cull_shader() -> List[UInt32]:
     var b_ml = s.buffer(BIND_AAA_MESHLETS)
     var b_inst = s.buffer(BIND_AAA_INSTANCES)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_flvm_res = s.buffer(BIND_AAA_FLVM_RESIDENCY)
     var wg = s.workgroup_axis(0)
     var lt = s.local_axis(0)
     s.return_if(s.uge(wg, s.load_word(b, _u(s, SOTA_SHADOW_H_CULL_ARGS))))
@@ -560,13 +564,45 @@ def sota_shadow_cull_shader() -> List[UInt32]:
     var inst = s.bit_and(w0, s.uint(0x7FFFFFFF))
     var is_alpha = s.ine(s.shr(w0, s.uint(31)), s.uint(0))
     var ml = s.iadd(first_ml, lt)
-    var mb = s.imul(ml, s.uint(12))
-    var tri_cnt = s.load_word(b_ml, s.iadd(mb, s.uint(9)))
-    s.return_if(s.ieq(tri_cnt, s.uint(0)))
     var ibase = s.imul(inst, _u(s, AAA_INSTANCE_WORDS))
+    var inst_w39 = s.load_word(b_inst, s.iadd(ibase, s.uint(39)))
+    var is_flvm = s.ine(s.bit_and(inst_w39, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+    var tri_cnt_v = s.uvar(s.uint(0))
+    var lcx_v = s.fvar(s.float(0.0))
+    var lcy_v = s.fvar(s.float(0.0))
+    var lcz_v = s.fvar(s.float(0.0))
+    var lrad_v = s.fvar(s.float(0.0))
+    s.begin_if(is_flvm)
+    # Streamed FLVM shadow-caster residency + bounds lookup in `BIND_AAA_FLVM_RESIDENCY` (#003)
+    var flvm_slot = s.bit_and(ml, s.uint(0xFFFF))
+    var flvm_rb = s.imul(flvm_slot, _u(s, AAA_FLVM_RESIDENCY_WORDS))
+    var flvm_w1 = s.load_word(b_flvm_res, s.iadd(flvm_rb, s.uint(1)))
+    var flvm_bytes = s.load_word(b_flvm_res, s.iadd(flvm_rb, s.uint(2)))
+    var flvm_flags = s.load_word(b_flvm_res, s.iadd(flvm_rb, s.uint(3)))
+    var flvm_ok = s.logical_and(
+        s.ine(s.bit_and(flvm_flags, s.uint(1)), s.uint(0)),
+        s.ine(flvm_bytes, s.uint(0)),
+    )
+    var f_tri = s.select_u(flvm_ok, s.bit_and(flvm_w1, s.uint(0xFFFF)), s.uint(0))
+    var f_rad = s.load_float(b_flvm_res, s.iadd(flvm_rb, s.uint(7)))
+    var has_fb = s.fgt(f_rad, s.float(0.0))
+    s.store(tri_cnt_v, f_tri)
+    s.store(lcx_v, s.select_f(has_fb, s.load_float(b_flvm_res, s.iadd(flvm_rb, s.uint(4))), s.float(0.0)))
+    s.store(lcy_v, s.select_f(has_fb, s.load_float(b_flvm_res, s.iadd(flvm_rb, s.uint(5))), s.float(0.0)))
+    s.store(lcz_v, s.select_f(has_fb, s.load_float(b_flvm_res, s.iadd(flvm_rb, s.uint(6))), s.float(0.0)))
+    s.store(lrad_v, s.select_f(has_fb, f_rad, s.float(16.0)))
+    s.begin_else()
+    var mb = s.imul(ml, s.uint(12))
+    s.store(tri_cnt_v, s.load_word(b_ml, s.iadd(mb, s.uint(9))))
+    s.store(lcx_v, s.load_float(b_ml, mb))
+    s.store(lcy_v, s.load_float(b_ml, s.iadd(mb, s.uint(1))))
+    s.store(lcz_v, s.load_float(b_ml, s.iadd(mb, s.uint(2))))
+    s.store(lrad_v, s.load_float(b_ml, s.iadd(mb, s.uint(3))))
+    s.end_if()
+    var tri_cnt = s.load_u(tri_cnt_v)
+    s.return_if(s.ieq(tri_cnt, s.uint(0)))
     var wc = emit_mat4_mul_point(
-        s, b_inst, ibase,
-        s.load_float(b_ml, mb), s.load_float(b_ml, s.iadd(mb, s.uint(1))), s.load_float(b_ml, s.iadd(mb, s.uint(2))),
+        s, b_inst, ibase, s.load_f(lcx_v), s.load_f(lcy_v), s.load_f(lcz_v),
     )
     var sc2 = List[UInt32]()
     for col in range(3):
@@ -575,7 +611,7 @@ def sota_shadow_cull_shader() -> List[UInt32]:
         var z = s.load_float(b_inst, s.iadd(ibase, _u(s, col * 4 + 2)))
         sc2.append(s.fma(x, x, s.fma(y, y, s.fmul(z, z))))
     var max_sc = s.fsqrt(s.nmax(s.float(1e-6), s.nmax(sc2[0], s.nmax(sc2[1], sc2[2]))))
-    var wr = s.fmul(s.load_float(b_ml, s.iadd(mb, s.uint(3))), max_sc)
+    var wr = s.fmul(s.load_f(lrad_v), max_sc)
     var cmd0 = s.imul(tri_cnt, s.uint(3))
     var inst_word = s.bit_or(s.shl(inst, s.uint(17)), s.bit_and(ml, s.uint(0x1FFFF)))
     var ml_hi = s.shl(s.shr(ml, s.uint(17)), s.uint(24))
@@ -717,16 +753,24 @@ def sota_shadow_raster_vertex_shader(alpha: Bool, packed: Bool = False) -> List[
     var inst_base = s.imul(inst, _u(s, AAA_INSTANCE_WORDS))
     if packed:
         var b_flvm_pool = s.buffer(BIND_AAA_FLVM_PAGE_POOL)
+        var b_flvm_res = s.buffer(BIND_AAA_FLVM_RESIDENCY)
         var inst_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
         var is_flvm = s.ine(s.bit_and(inst_flags, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
         var lpx_v = s.fvar(s.float(0.0)); var lpy_v = s.fvar(s.float(0.0)); var lpz_v = s.fvar(s.float(0.0))
         var uvu_v = s.fvar(s.float(0.0)); var uvv_v = s.fvar(s.float(0.0))
+        var flvm_mat_v = s.uvar(s.bit_and(inst_flags, s.uint(0xFFFF)))
         s.begin_if(is_flvm)
         var f_slot = s.bit_and(ml, s.uint(0xFFFF))
-        var f_pbase = s.imul(f_slot, s.uint(4096))
+        var pw_raw = s.push_word(SOTA_SHADOW_PUSH_FLVM_PAGE_WORDS)
+        var page_words = s.select_u(s.ine(pw_raw, s.uint(0)), s.umax(s.uint(64), pw_raw), s.uint(4096))
+        var f_pbase = s.imul(f_slot, page_words)
         var fu = emit_unpack_flvm_page_vertex(s, b_flvm_pool, f_pbase, local)
         s.store(lpx_v, fu[0]); s.store(lpy_v, fu[1]); s.store(lpz_v, fu[2])
         s.store(uvu_v, fu[3]); s.store(uvv_v, fu[4])
+        if alpha:
+            var f_rb = s.imul(f_slot, _u(s, AAA_FLVM_RESIDENCY_WORDS))
+            var f_rflags = s.load_word(b_flvm_res, s.iadd(f_rb, s.uint(3)))
+            s.store(flvm_mat_v, s.shr(f_rflags, s.uint(16)))
         s.begin_else()
         var pu = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml, local)
         s.store(lpx_v, pu[0]); s.store(lpy_v, pu[1]); s.store(lpz_v, pu[2])
@@ -735,7 +779,7 @@ def sota_shadow_raster_vertex_shader(alpha: Bool, packed: Bool = False) -> List[
         var wp = emit_mat4_mul_point(s, b_instances, inst_base, s.load_f(lpx_v), s.load_f(lpy_v), s.load_f(lpz_v))
         _emit_page_transform(s, b, b_globals, page, wp[0], wp[1], wp[2])
         if alpha:
-            var inst_mat = s.bit_and(inst_flags, s.uint(0xFFFF))
+            var inst_mat = s.load_u(flvm_mat_v)
             var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
             var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), inst_mat, mat_ov)
             var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, _u(s, AAA_MATERIAL_WORDS)), s.uint(24)))
@@ -1013,7 +1057,7 @@ struct SotaShadowGpu(Movable):
 
     def record(
         mut self, mut vk: VulkanGpu, frame: Int, slot: Int, pipe_layout: Int, desc_set: Int, mut vsm_img: VulkanImage,
-        atlas_texels: Int, packed_desc_set: Int = 0,
+        atlas_texels: Int, packed_desc_set: Int = 0, flvm_page_words: Int = 0,
     ):
         """Allocation + pre-cull + cull + raster, recorded after `VsmMarkPages`."""
         self.epoch += 1
@@ -1030,6 +1074,7 @@ struct SotaShadowGpu(Movable):
         push[SOTA_SHADOW_PUSH_CMD_BASE] = UInt32(sota_shadow_cmd_base(self.item_cap))
         push[SOTA_SHADOW_PUSH_CAP_ALPHA] = UInt32(self.cap_alpha)
         push[SOTA_SHADOW_PUSH_CLIST] = UInt32(sota_shadow_clist_base(self.item_cap))
+        push[SOTA_SHADOW_PUSH_FLVM_PAGE_WORDS] = UInt32(flvm_page_words)
         var rw = Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         # the previous frame's raster / shading and this frame's mark pass are done with the table
         vk.memory_barrier2(frame, PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE, PIPELINE_COMPUTE, rw)

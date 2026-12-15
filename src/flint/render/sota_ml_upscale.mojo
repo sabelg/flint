@@ -47,6 +47,7 @@ from flint.render.aaa_post_tsr import (
     emit_tsr4_drs_uv_and_cur_3x3_spv,
     emit_tsr4_karis_rcas_store_spv,
     emit_tsr4_normal_lock_spv,
+    emit_tsr4_spatial_disocclusion_3x3_spv,
     emit_tsr_dilate_velocity_3x3_spv,
 )
 
@@ -205,15 +206,6 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
     var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
 
-    # Sub-pixel unjittered coordinate + squared distance to nearest render texel
-    var fx_raw = s.fsub(s.fadd(s.fmul(u, frw), jit_x_px), s.float(0.5))
-    var fy_raw = s.fsub(s.fsub(s.fmul(v, frh), jit_y_px), s.float(0.5))
-    var near_x = s.ffloor(s.fadd(fx_raw, s.float(0.5)))
-    var near_y = s.ffloor(s.fadd(fy_raw, s.float(0.5)))
-    var sdx = s.fsub(fx_raw, near_x)
-    var sdy = s.fsub(fy_raw, near_y)
-    var sub_d2 = s.nmin(s.float(1.0), s.fma(sdx, sdx, s.fmul(sdy, sdy)))
-
     var cur_pkg = emit_tsr4_drs_uv_and_cur_3x3_spv(
         s, tex_cur, u, v, jit_x_px, jit_y_px, frw, frh, inv_ow, inv_oh, inv_rw, inv_rh
     )
@@ -227,6 +219,7 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var cur_r = cur_pkg[7]
     var cur_g = cur_pkg[8]
     var cur_b = cur_pkg[9]
+    var sub_d2 = cur_pkg[10]
 
     # Karis-weighted 3x3 YCoCg first & second moments (`m1`, `m2`)
     var sum_wk = s.fvar(s.float(0.0))
@@ -274,7 +267,9 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var hg = hist_rgb[1]
     var hb = hist_rgb[2]
 
-    var nl = emit_tsr4_normal_lock_spv(s, b_hdr, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh)
+    var nl = emit_tsr4_normal_lock_spv(
+        s, b_hdr, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
+    )
     var prev_conf = nl[0]
     var prev_z = nl[1]
     var cur_nx = nl[2]
@@ -328,14 +323,24 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var hco = s.fma(d_co, clip_s, mu_co)
     var hcg = s.fma(d_cg, clip_s, mu_cg)
     var tmp_yc = s.fsub(hy_c, hcg)
-    var chr = s.nmax(s.float(0.0), s.fadd(tmp_yc, hco))
-    var chg = s.nmax(s.float(0.0), s.fadd(hy_c, hcg))
-    var chb = s.nmax(s.float(0.0), s.fsub(tmp_yc, hco))
+    var chr_raw = s.nmax(s.float(0.0), s.fadd(tmp_yc, hco))
+    var chg_raw = s.nmax(s.float(0.0), s.fadd(hy_c, hcg))
+    var chb_raw = s.nmax(s.float(0.0), s.fsub(tmp_yc, hco))
 
-    var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(prev_conf, s.float(1.0))), s.float(1.0))
+    var dis_rgb = emit_tsr4_spatial_disocclusion_3x3_spv(s, taps)
+    var chr = s.select_f(valid_h, chr_raw, dis_rgb[0])
+    var chg = s.select_f(valid_h, chg_raw, dis_rgb[1])
+    var chb = s.select_f(valid_h, chb_raw, dis_rgb[2])
+
+    var bh_prox = s.exp2(s.fmul(sub_d2, s.float(-3.30377)))
+    var vel_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(s.nmin(vel_px, s.float(8.0)), s.float(0.06))), s.float(0.50), s.float(1.0))
+    var react_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(reactive, s.float(0.75))), s.float(0.25), s.float(1.0))
+    var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(s.fmul(prev_conf, s.fmul(vel_decay, react_decay)), bh_prox)), s.float(1.0))
     var react_atten = s.nclamp(s.fsub(s.float(1.0), s.fmul(reactive, s.float(1.85))), s.float(0.0), s.float(1.0))
-    var hw_ml = s.fmul(s.fsub(s.float(1.0), s.nmax(w_cur, base_alpha)), react_atten)
-    var blend_a = s.select_f(valid_h, s.nclamp(s.fsub(s.float(1.0), hw_ml), s.float(0.02), s.float(1.0)), s.float(1.0))
+    var bh_base = s.fmul(base_alpha, s.fma(bh_prox, s.float(0.55), s.float(0.45)))
+    var hw_ml = s.fmul(s.fsub(s.float(1.0), s.nmax(w_cur, bh_base)), react_atten)
+    var dis_alpha = s.select_f(reset_h, s.float(1.0), s.float(0.65))
+    var blend_a = s.select_f(valid_h, s.nclamp(s.fsub(s.float(1.0), hw_ml), s.float(0.02), s.float(1.0)), dis_alpha)
 
     emit_tsr4_karis_rcas_store_spv(
         s, b_hdr, img_out, img_lock, dx, dy, out_w,
@@ -563,9 +568,18 @@ def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy
     var c_bl = _src_hdr_bilinear(fr, u_cur - inv_rw, v_cur + inv_rh)
     var c_br = _src_hdr_bilinear(fr, u_cur + inv_rw, v_cur + inv_rh)
 
-    var cur_r = c_mid[0] * Float32(0.52) + (c_l[0] + c_r[0] + c_t[0] + c_b[0]) * Float32(0.12)
-    var cur_g = c_mid[1] * Float32(0.52) + (c_l[1] + c_r[1] + c_t[1] + c_b[1]) * Float32(0.12)
-    var cur_b = c_mid[2] * Float32(0.52) + (c_l[2] + c_r[2] + c_t[2] + c_b[2]) * Float32(0.12)
+    # Sub-pixel Blackman-Harris 5-tap weights (`exp(-2.29 * d^2)`) matching `emit_tsr4_drs_uv_and_cur_3x3_spv` (#007)
+    var w0_bh = exp(Float32(-2.29) * sub_d2)
+    var dxl = sdx + Float32(1.0); var dxr = sdx - Float32(1.0)
+    var dyt = sdy + Float32(1.0); var dyb = sdy - Float32(1.0)
+    var wl_bh = exp(Float32(-2.29) * min(Float32(2.25), dxl * dxl + sdy * sdy))
+    var wr_bh = exp(Float32(-2.29) * min(Float32(2.25), dxr * dxr + sdy * sdy))
+    var wt_bh = exp(Float32(-2.29) * min(Float32(2.25), sdx * sdx + dyt * dyt))
+    var wb_bh = exp(Float32(-2.29) * min(Float32(2.25), sdx * sdx + dyb * dyb))
+    var inv_bh = Float32(1.0) / max(Float32(1e-5), w0_bh + wl_bh + wr_bh + wt_bh + wb_bh)
+    var cur_r = (c_mid[0] * w0_bh + c_l[0] * wl_bh + c_r[0] * wr_bh + c_t[0] * wt_bh + c_b[0] * wb_bh) * inv_bh
+    var cur_g = (c_mid[1] * w0_bh + c_l[1] * wl_bh + c_r[1] * wr_bh + c_t[1] * wt_bh + c_b[1] * wb_bh) * inv_bh
+    var cur_b = (c_mid[2] * w0_bh + c_l[2] * wl_bh + c_r[2] * wr_bh + c_t[2] * wt_bh + c_b[2] * wb_bh) * inv_bh
 
     # Karis-weighted 3x3 YCoCg moments
     var taps = [c_mid, c_l, c_r, c_t, c_b, c_tl, c_tr, c_bl, c_br]
@@ -612,18 +626,39 @@ def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy
     var in_hist = hist_u >= Float32(0.0) and hist_u < Float32(1.0) and hist_v >= Float32(0.0) and hist_v < Float32(1.0)
     var h = _catmull_rom_hist(fr, hist_u, hist_v)
 
-    var prev_lock = _dst_lock_bilinear(fr, hist_u, hist_v)
-    var prev_nx = prev_lock[1]
-    var prev_ny = prev_lock[2]
-    var prev_z = prev_lock[3]
-    var rel_dz = abs(cur_z - prev_z) / max(Float32(0.1), cur_z)
-    var z_ok = rel_dz < Float32(0.10)
-
     var sx_n = min(sw - 1, max(0, Int(u_cur * f_sw)))
     var sy_n = min(sh - 1, max(0, Int(v_cur * f_sh)))
     var src_hb = (sy_n * sw + sx_n) * 8
     var cur_nx = fr.hdr[src_hb + 6]
     var cur_ny = fr.hdr[src_hb + 7]
+
+    # 2x2 nearest/min-depth-normal `tex_lock` validation matching `emit_tsr4_normal_lock_spv` (#007)
+    var prev_nx = Float32(0.0)
+    var prev_ny = Float32(0.0)
+    var prev_z = h[3]
+    if len(fr.lock) >= fr.dst_w * fr.dst_h * 4:
+        var hx_f = max(Float32(0.0), min(hist_u * f_dw - Float32(0.5), max(Float32(0.0), f_dw - Float32(1.0))))
+        var hy_f = max(Float32(0.0), min(hist_v * f_dh - Float32(0.5), max(Float32(0.0), f_dh - Float32(1.0))))
+        var lx0 = min(fr.dst_w - 1, Int(floor(hx_f)))
+        var ly0 = min(fr.dst_h - 1, Int(floor(hy_f)))
+        var lx1 = min(fr.dst_w - 1, lx0 + 1)
+        var ly1 = min(fr.dst_h - 1, ly0 + 1)
+        var lxs = [lx0, lx1, lx0, lx1]
+        var lys = [ly0, ly0, ly1, ly1]
+        var best_sc = Float32(1.0e30)
+        for ti in range(4):
+            var lidx = (lys[ti] * fr.dst_w + lxs[ti]) * 4
+            var t_nx = fr.lock[lidx + 1]
+            var t_ny = fr.lock[lidx + 2]
+            var t_z = fr.lock[lidx + 3]
+            var sc = abs(cur_z - t_z) + Float32(0.25) * (abs(cur_nx - t_nx) + abs(cur_ny - t_ny))
+            if sc < best_sc:
+                best_sc = sc
+                prev_nx = t_nx
+                prev_ny = t_ny
+                prev_z = t_z
+    var rel_dz = abs(cur_z - prev_z) / max(Float32(0.1), cur_z)
+    var z_ok = rel_dz < Float32(0.10)
     var n_err = abs(cur_nx - prev_nx) + abs(cur_ny - prev_ny)
     var n_ok = (Float32(1.0) - n_err * Float32(0.5)) >= max(Float32(0.0), min(Float32(1.0), fr.norm_thresh))
     if len(fr.lock) < fr.dst_w * fr.dst_h * 4:
@@ -659,14 +694,35 @@ def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy
     var hco = d_co * clip_s + mu_co
     var hcg = d_cg * clip_s + mu_cg
     var tmp_yc = hy_c - hcg
-    var chr = max(Float32(0.0), tmp_yc + hco)
-    var chg = max(Float32(0.0), hy_c + hcg)
-    var chb = max(Float32(0.0), tmp_yc - hco)
+    var chr_raw = max(Float32(0.0), tmp_yc + hco)
+    var chg_raw = max(Float32(0.0), hy_c + hcg)
+    var chb_raw = max(Float32(0.0), tmp_yc - hco)
 
+    # 3x3 Karis Gaussian spatial fallback on disocclusion matching `emit_tsr4_spatial_disocclusion_3x3_spv` (#007)
+    var g_ws = [
+        Float32(0.25), Float32(0.125), Float32(0.125), Float32(0.125), Float32(0.125),
+        Float32(0.0625), Float32(0.0625), Float32(0.0625), Float32(0.0625),
+    ]
+    var d_sr = Float32(0.0); var d_sg = Float32(0.0); var d_sb = Float32(0.0); var d_sw = Float32(0.0)
+    for ti in range(9):
+        var tr_d = max(Float32(0.0), taps[ti][0])
+        var tg_d = max(Float32(0.0), taps[ti][1])
+        var tb_d = max(Float32(0.0), taps[ti][2])
+        var lum_d = tr_d * Float32(0.2126) + tg_d * Float32(0.7152) + tb_d * Float32(0.0722)
+        var wd = g_ws[ti] / (Float32(1.0) + lum_d)
+        d_sr += tr_d * wd; d_sg += tg_d * wd; d_sb += tb_d * wd; d_sw += wd
+    var inv_dsw = Float32(1.0) / max(Float32(1e-5), d_sw)
+    var chr = chr_raw if valid_h else (d_sr * inv_dsw)
+    var chg = chg_raw if valid_h else (d_sg * inv_dsw)
+    var chb = chb_raw if valid_h else (d_sb * inv_dsw)
+
+    var bh_prox = exp(Float32(-2.29) * sub_d2)
     var base_alpha = max(Float32(0.03), min(Float32(1.0), fr.base_alpha))
+    var bh_base = base_alpha * (bh_prox * Float32(0.55) + Float32(0.45))
     var react_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - reactive * Float32(1.85)))
-    var hw_ml = (Float32(1.0) - max(w_cur, base_alpha)) * react_atten
-    var blend_a = max(Float32(0.02), min(Float32(1.0), Float32(1.0) - hw_ml)) if valid_h else Float32(1.0)
+    var hw_ml = (Float32(1.0) - max(w_cur, bh_base)) * react_atten
+    var dis_alpha = Float32(1.0) if (not fr.hist_on) else Float32(0.65)
+    var blend_a = max(Float32(0.02), min(Float32(1.0), Float32(1.0) - hw_ml)) if valid_h else dis_alpha
 
     # Karis-tonemapped temporal blend
     var cur_l = cur_r * Float32(0.2126) + cur_g * Float32(0.7152) + cur_b * Float32(0.0722)

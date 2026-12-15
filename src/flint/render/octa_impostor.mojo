@@ -56,6 +56,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VSM_TABLE,
     BIND_AAA_VSM_TEX,
     emit_camera_ray,
+    emit_decode_instance_tint_rgb_spv,
     emit_mat4_mul_point,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -1220,9 +1221,16 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0))
     var a1_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0))
     var a2_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv2, s.float(0.0))
-    var ar = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 0), s.fma(w1, s.extract_f(a1_s, 0), s.fmul(w2, s.extract_f(a2_s, 0)))))
-    var ag = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 1), s.fma(w1, s.extract_f(a1_s, 1), s.fmul(w2, s.extract_f(a2_s, 1)))))
-    var ab = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 2), s.fma(w1, s.extract_f(a1_s, 2), s.fmul(w2, s.extract_f(a2_s, 2)))))
+    var ar_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 0), s.fma(w1, s.extract_f(a1_s, 0), s.fmul(w2, s.extract_f(a2_s, 0)))))
+    var ag_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 1), s.fma(w1, s.extract_f(a1_s, 1), s.fmul(w2, s.extract_f(a2_s, 1)))))
+    var ab_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 2), s.fma(w1, s.extract_f(a1_s, 2), s.fmul(w2, s.extract_f(a2_s, 2)))))
+    # Per-instance RGB albedo tint (`AAA_INSTANCE_TINT_WORD`, neutral `(1,1,1)` when 0 or furnace, #079)
+    var r_flags = s.load_word(b_globals, s.uint(99))
+    var is_furnace = s.ine(s.bit_and(r_flags, s.uint(16)), s.uint(0))
+    var inst_tint = emit_decode_instance_tint_rgb_spv(s, b_inst, ib, is_furnace)
+    var ar = s.fmul(ar_raw, inst_tint[0])
+    var ag = s.fmul(ag_raw, inst_tint[1])
+    var ab = s.fmul(ab_raw, inst_tint[2])
     var ao_val = s.nclamp(
         s.fma(w0, s.extract_f(a0_s, 3), s.fma(w1, s.extract_f(a1_s, 3), s.fmul(w2, s.extract_f(a2_s, 3)))),
         s.float(0.15),
@@ -1272,3 +1280,8 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(hb, s.uint(4)), vel_u)
     s.store_float(b_hdr, s.iadd(hb, s.uint(5)), vel_v)
     return s.finish()
+
+
+def impostor_visbuffer_resolve_shader() -> List[UInt32]:
+    """Alias for `impostor_resolve_normal_ao_shader` with per-instance RGB tint (`#079`)."""
+    return impostor_resolve_normal_ao_shader()
