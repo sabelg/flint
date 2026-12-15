@@ -49,7 +49,7 @@ from flint.physics.world import (
 
 comptime KCC_DEG_TO_RAD: Float32 = 0.01745329252
 comptime KCC_BLOB_TAG: UInt32 = fourcc("KCC5")
-comptime KCC_BLOB_VERSION: Int = 1
+comptime KCC_BLOB_VERSION: Int = 2
 
 
 @always_inline
@@ -893,10 +893,13 @@ struct CharacterController(Copyable, Movable):
         w.quat(self.ground_prev_rot)
         w.boolean(self.has_ground_frame)
         w.vec3(self.platform_velocity)
+        w.integer(len(self.pushed_body_ids))
+        for i in range(len(self.pushed_body_ids)):
+            w.integer(self.pushed_body_ids[i])
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
-        _ = r.enter(KCC_BLOB_TAG, KCC_BLOB_VERSION)
+        var ver = r.enter(KCC_BLOB_TAG, KCC_BLOB_VERSION)
         self.pos = r.vec3()
         self.yaw = r.f32()
         self.velocity = r.vec3()
@@ -912,6 +915,12 @@ struct CharacterController(Copyable, Movable):
         self.ground_prev_rot = r.quat()
         self.has_ground_frame = r.boolean()
         self.platform_velocity = r.vec3()
+        self.pushed_body_ids.clear()
+        if ver >= 2:
+            var n_pushed = r.integer()
+            if n_pushed > 0 and n_pushed <= 4096:
+                for _ in range(n_pushed):
+                    self.pushed_body_ids.append(r.integer())
         r.leave()
 
     def try_set_capsule_height(

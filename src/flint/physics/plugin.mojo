@@ -1329,6 +1329,9 @@ struct CharacterControllerComponent(SerializableComponent):
         out.boolean(self.active)
         out.f32(self.target_half_height)
         out.boolean(self.parkour_override)
+        out.vec3(self.root_motion_local)
+        out.f32(self.root_motion_yaw)
+        out.vec3(self.actual_displacement)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1358,21 +1361,63 @@ struct CharacterControllerComponent(SerializableComponent):
         if reader.remaining() >= 5:
             out.target_half_height = reader.f32()
             out.parkour_override = reader.boolean()
+        if reader.remaining() >= 28:
+            out.root_motion_local = reader.vec3()
+            out.root_motion_yaw = reader.f32()
+            out.actual_displacement = reader.vec3()
         if reader.failed:
             raise Error("CharacterControllerComponent: truncated blob")
         return out^
 
     def write_json(self) -> String:
-        ref cfg = self.controller.cfg
+        ref c = self.controller
+        ref cfg = c.cfg
+        var pushed_s = String("[")
+        for i in range(len(c.pushed_body_ids)):
+            if i > 0:
+                pushed_s += ", "
+            pushed_s += String(c.pushed_body_ids[i])
+        pushed_s += "]"
         return (
-            "{\"pos\": " + _vec3_json(self.controller.pos)
+            "{\"pos\": " + _vec3_json(c.pos)
+            + ", \"yaw\": " + _f32_s(c.yaw)
+            + ", \"velocity\": " + _vec3_json(c.velocity)
+            + ", \"vertical_vel\": " + _f32_s(c.vertical_vel)
+            + ", \"grounded\": " + ("true" if c.grounded else "false")
+            + ", \"on_steep_slope\": " + ("true" if c.on_steep_slope else "false")
+            + ", \"stepped_up\": " + ("true" if c.stepped_up else "false")
+            + ", \"hit_wall\": " + ("true" if c.hit_wall else "false")
+            + ", \"hit_ceiling\": " + ("true" if c.hit_ceiling else "false")
+            + ", \"ground_normal\": " + _vec3_json(c.ground_normal)
+            + ", \"ground_body_id\": " + String(c.ground_body_id)
+            + ", \"ground_prev_pos\": " + _vec3_json(c.ground_prev_pos)
+            + ", \"ground_prev_rot\": " + _quat_json(c.ground_prev_rot)
+            + ", \"has_ground_frame\": " + ("true" if c.has_ground_frame else "false")
+            + ", \"platform_velocity\": " + _vec3_json(c.platform_velocity)
+            + ", \"pushed_body_ids\": " + pushed_s
             + ", \"radius\": " + _f32_s(cfg.radius)
             + ", \"half_height\": " + _f32_s(cfg.half_height)
+            + ", \"skin_width\": " + _f32_s(cfg.skin_width)
+            + ", \"max_slope_deg\": " + _f32_s(cfg.max_slope_deg)
+            + ", \"step_height\": " + _f32_s(cfg.step_height)
+            + ", \"snap_down_dist\": " + _f32_s(cfg.snap_down_dist)
+            + ", \"max_slides\": " + String(cfg.max_slides)
+            + ", \"depenetration_iters\": " + String(cfg.depenetration_iters)
             + ", \"mass\": " + _f32_s(cfg.mass)
+            + ", \"push_force_scale\": " + _f32_s(cfg.push_force_scale)
+            + ", \"max_push_mass_ratio\": " + _f32_s(cfg.max_push_mass_ratio)
+            + ", \"gravity\": " + _f32_s(cfg.gravity)
+            + ", \"up\": " + _vec3_json(cfg.up)
+            + ", \"filter\": " + _filter_json(cfg.filter)
+            + ", \"ignore_body_id\": " + String(cfg.ignore_body_id)
             + ", \"desired_vel\": " + _vec3_json(self.desired_vel)
+            + ", \"jump_speed\": " + _f32_s(self.jump_speed)
             + ", \"active\": " + ("true" if self.active else "false")
             + ", \"target_half_height\": " + _f32_s(self.target_half_height)
             + ", \"parkour_override\": " + ("true" if self.parkour_override else "false")
+            + ", \"root_motion_local\": " + _vec3_json(self.root_motion_local)
+            + ", \"root_motion_yaw\": " + _f32_s(self.root_motion_yaw)
+            + ", \"actual_displacement\": " + _vec3_json(self.actual_displacement)
             + "}"
         )
 
@@ -1381,13 +1426,52 @@ struct CharacterControllerComponent(SerializableComponent):
         var cfg = CharacterControllerConfig()
         cfg.radius = Float32(doc.number(doc.object_get(node, "radius"), 0.35))
         cfg.half_height = Float32(doc.number(doc.object_get(node, "half_height"), 0.55))
+        cfg.skin_width = Float32(doc.number(doc.object_get(node, "skin_width"), 0.02))
+        cfg.max_slope_deg = Float32(doc.number(doc.object_get(node, "max_slope_deg"), 50.0))
+        cfg.step_height = Float32(doc.number(doc.object_get(node, "step_height"), 0.35))
+        cfg.snap_down_dist = Float32(doc.number(doc.object_get(node, "snap_down_dist"), 0.30))
+        cfg.max_slides = Int(doc.number(doc.object_get(node, "max_slides"), 4.0))
+        cfg.depenetration_iters = Int(doc.number(doc.object_get(node, "depenetration_iters"), 4.0))
         cfg.mass = Float32(doc.number(doc.object_get(node, "mass"), 80.0))
+        cfg.push_force_scale = Float32(doc.number(doc.object_get(node, "push_force_scale"), 1.0))
+        cfg.max_push_mass_ratio = Float32(doc.number(doc.object_get(node, "max_push_mass_ratio"), 4.0))
+        cfg.gravity = Float32(doc.number(doc.object_get(node, "gravity"), 9.81))
+        cfg.up = _read_vec3_json(doc, doc.object_get(node, "up"), Vec3(0.0, 1.0, 0.0))
+        cfg.filter = _read_filter_json(doc, doc.object_get(node, "filter"), cfg.filter)
+        cfg.ignore_body_id = Int(doc.number(doc.object_get(node, "ignore_body_id"), -1.0))
         var pos = _read_vec3_json(doc, doc.object_get(node, "pos"), Vec3(0.0, 1.0, 0.0))
         var dv = _read_vec3_json(doc, doc.object_get(node, "desired_vel"), Vec3())
+        var js = Float32(doc.number(doc.object_get(node, "jump_speed"), 0.0))
         var act = doc.boolean(doc.object_get(node, "active"), True)
-        var out = Self(pos, cfg, dv, Float32(0.0), act)
+        var out = Self(pos, cfg, dv, js, act)
+        out.controller.yaw = Float32(doc.number(doc.object_get(node, "yaw"), 0.0))
+        out.controller.velocity = _read_vec3_json(doc, doc.object_get(node, "velocity"), Vec3())
+        out.controller.vertical_vel = Float32(doc.number(doc.object_get(node, "vertical_vel"), 0.0))
+        out.controller.grounded = doc.boolean(doc.object_get(node, "grounded"), False)
+        out.controller.on_steep_slope = doc.boolean(doc.object_get(node, "on_steep_slope"), False)
+        out.controller.stepped_up = doc.boolean(doc.object_get(node, "stepped_up"), False)
+        out.controller.hit_wall = doc.boolean(doc.object_get(node, "hit_wall"), False)
+        out.controller.hit_ceiling = doc.boolean(doc.object_get(node, "hit_ceiling"), False)
+        out.controller.ground_normal = _read_vec3_json(
+            doc, doc.object_get(node, "ground_normal"), out.controller.ground_normal
+        )
+        out.controller.ground_body_id = Int(doc.number(doc.object_get(node, "ground_body_id"), -1.0))
+        out.controller.ground_prev_pos = _read_vec3_json(doc, doc.object_get(node, "ground_prev_pos"), Vec3())
+        var gp_rot_n = doc.object_get(node, "ground_prev_rot")
+        if gp_rot_n >= 0:
+            out.controller.ground_prev_rot = _read_quat_json(doc, gp_rot_n)
+        out.controller.has_ground_frame = doc.boolean(doc.object_get(node, "has_ground_frame"), False)
+        out.controller.platform_velocity = _read_vec3_json(doc, doc.object_get(node, "platform_velocity"), Vec3())
+        var pushed_n = doc.object_get(node, "pushed_body_ids")
+        if pushed_n >= 0:
+            var np = doc.array_size(pushed_n)
+            for i in range(np):
+                out.controller.pushed_body_ids.append(doc.integer(doc.at(pushed_n, i), -1))
         out.target_half_height = Float32(doc.number(doc.object_get(node, "target_half_height"), 0.0))
         out.parkour_override = doc.boolean(doc.object_get(node, "parkour_override"), False)
+        out.root_motion_local = _read_vec3_json(doc, doc.object_get(node, "root_motion_local"), Vec3())
+        out.root_motion_yaw = Float32(doc.number(doc.object_get(node, "root_motion_yaw"), 0.0))
+        out.actual_displacement = _read_vec3_json(doc, doc.object_get(node, "actual_displacement"), Vec3())
         return out^
 
 

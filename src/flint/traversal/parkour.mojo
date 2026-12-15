@@ -763,9 +763,26 @@ struct ParkourSolver(SerializableComponent):
         kcc.velocity = safe_vel
         kcc.vertical_vel = safe_vel.dot(up)
         if prog >= Float32(1.0):
+            var is_vm = (self.action == PARKOUR_LEDGE_MANTLE or self.action == PARKOUR_VAULT)
             self.active = False
             self.action = PARKOUR_NONE
-            kcc.grounded = (sample.action == PARKOUR_LEDGE_MANTLE or sample.action == PARKOUR_VAULT)
+            kcc.grounded = is_vm
+            kcc.on_steep_slope = False
+            kcc.stepped_up = False
+            kcc.hit_wall = False
+            kcc.hit_ceiling = False
+            kcc.platform_velocity = Vec3()
+            if is_vm:
+                kcc.ground_normal = up
+                kcc.vertical_vel = Float32(0.0)
+                kcc.velocity = safe_vel - up * safe_vel.dot(up)
+                sample.velocity = kcc.velocity
+            else:
+                kcc.ground_body_id = -1
+                kcc.has_ground_frame = False
+            sample.active = False
+            sample.action = PARKOUR_NONE
+            sample.wall_tilt_rad = Float32(0.0)
         return sample
 
     def step(
@@ -887,6 +904,12 @@ struct ParkourSolver(SerializableComponent):
             kcc.velocity = safe_vel
             kcc.vertical_vel = safe_vel.dot(up)
             kcc.grounded = hit_normal.dot(up) >= self.cfg.min_walkable_normal_y
+            kcc.on_steep_slope = False
+            kcc.stepped_up = False
+            kcc.hit_wall = not kcc.grounded
+            kcc.hit_ceiling = False
+            kcc.platform_velocity = Vec3()
+            kcc.has_ground_frame = False
             if kcc.grounded:
                 kcc.ground_normal = hit_normal
                 var blk_bid = hit_body_id if hit_body_id >= 0 else self.anchor_body_id
@@ -897,6 +920,8 @@ struct ParkourSolver(SerializableComponent):
                         kcc.ground_prev_pos = physics.bodies[bslot].pos
                         kcc.ground_prev_rot = physics.bodies[bslot].rot
                         kcc.has_ground_frame = True
+            else:
+                kcc.ground_body_id = -1
             sample.active = False
             sample.action = PARKOUR_NONE
             sample.wall_tilt_rad = Float32(0.0)
@@ -913,15 +938,24 @@ struct ParkourSolver(SerializableComponent):
             kcc.velocity = safe_vel - up * safe_vel.dot(up)
             kcc.vertical_vel = Float32(0.0)
             kcc.grounded = True
+            kcc.on_steep_slope = False
+            kcc.stepped_up = False
+            kcc.hit_wall = False
+            kcc.hit_ceiling = False
+            kcc.platform_velocity = Vec3()
             kcc.ground_normal = hit_normal
             var land_bid = hit_body_id if hit_body_id >= 0 else self.anchor_body_id
             kcc.ground_body_id = land_bid
+            kcc.has_ground_frame = False
             if land_bid >= 0:
                 var aslot = physics.find_slot_by_id(land_bid)
                 if aslot >= 0 and aslot < len(physics.bodies) and physics.bodies[aslot].active:
                     kcc.ground_prev_pos = physics.bodies[aslot].pos
                     kcc.ground_prev_rot = physics.bodies[aslot].rot
                     kcc.has_ground_frame = True
+            sample.active = False
+            sample.action = PARKOUR_NONE
+            sample.wall_tilt_rad = Float32(0.0)
             sample.progress = Float32(1.0)
             sample.position = cur_pos
             sample.velocity = kcc.velocity
@@ -937,8 +971,17 @@ struct ParkourSolver(SerializableComponent):
             self.active = False
             self.action = PARKOUR_NONE
             kcc.grounded = is_vault_or_mantle
+            kcc.on_steep_slope = False
+            kcc.stepped_up = False
+            kcc.hit_wall = False
+            kcc.hit_ceiling = False
+            kcc.platform_velocity = Vec3()
+            kcc.has_ground_frame = False
             if is_vault_or_mantle:
                 kcc.ground_normal = up
+                kcc.vertical_vel = Float32(0.0)
+                kcc.velocity = safe_vel - up * safe_vel.dot(up)
+                sample.velocity = kcc.velocity
                 kcc.ground_body_id = self.anchor_body_id
                 if self.anchor_body_id >= 0:
                     var aslot = physics.find_slot_by_id(self.anchor_body_id)
@@ -946,6 +989,11 @@ struct ParkourSolver(SerializableComponent):
                         kcc.ground_prev_pos = physics.bodies[aslot].pos
                         kcc.ground_prev_rot = physics.bodies[aslot].rot
                         kcc.has_ground_frame = True
+            else:
+                kcc.ground_body_id = -1
+            sample.active = False
+            sample.action = PARKOUR_NONE
+            sample.wall_tilt_rad = Float32(0.0)
 
         if is_wall_run and self.active:
             # Verify wall still exists laterally beside character (swept sphere along -wall_normal)
@@ -965,6 +1013,13 @@ struct ParkourSolver(SerializableComponent):
                 self.active = False
                 self.action = PARKOUR_NONE
                 kcc.grounded = False
+                kcc.on_steep_slope = False
+                kcc.stepped_up = False
+                kcc.hit_wall = False
+                kcc.hit_ceiling = False
+                kcc.platform_velocity = Vec3()
+                kcc.ground_body_id = -1
+                kcc.has_ground_frame = False
                 sample.active = False
                 sample.action = PARKOUR_NONE
                 sample.wall_tilt_rad = Float32(0.0)

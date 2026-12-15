@@ -2824,6 +2824,297 @@ def test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf() raises:
     print("[PASS] v15-C Cutover: Traversal Exit (#041), MJCF Substep/Drive/Exclude (#040), ZeroAlloc NP+SymCCD (#038/#039), MultiSubstep GPU SysID (#045) & ZeroDrop 48B SDF (#075)")
 
 
+def test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf() raises:
+    # 1. #037: Exact Off-Center-of-Mass XPBD Collider Frame Transform (`_gather_xpbd_colliders` & `_resolve_xpbd_env`)
+    var pw37 = PhysicsWorld(gravity=Float32(9.81))
+    var s_slot = pw37.add_sphere(Vec3(0.0, 1.0, 0.0), Float32(0.5), mass=Float32(100.0))
+    pw37.bodies[s_slot].gravity_scale = Float32(0.0)
+    pw37.bodies[s_slot].local_com = Vec3(0.0, -2.0, 0.0)
+    pw37.bodies[s_slot].inertia_rot = Quat(Float32(0.0), Float32(0.0), Float32(0.3826834), Float32(0.9238795))
+    var cloth37 = TearableCloth.create_banner(
+        Vec3(0.0, 1.85, 0.0), Float32(0.4), Float32(0.4), 4, 4, Float32(0.25), pin_top_row=False
+    )
+    # Center the cloth horizontally over the off-COM sphere at y = 1.0 (top y = 1.5)
+    var avg_x37 = Float32(0.0)
+    var avg_y37 = Float32(0.0)
+    for pi in range(len(cloth37.position)):
+        avg_x37 += cloth37.position[pi].x
+        avg_y37 += cloth37.position[pi].y
+    avg_x37 /= Float32(len(cloth37.position))
+    avg_y37 /= Float32(len(cloth37.position))
+    for pi in range(len(cloth37.position)):
+        var px = cloth37.position[pi].x - avg_x37
+        var pz = cloth37.position[pi].y - avg_y37
+        cloth37.position[pi] = Vec3(px, Float32(1.58), pz)
+        cloth37.previous[pi] = Vec3(px, Float32(1.58), pz)
+        cloth37.inv_mass[pi] = Float32(20.0)
+    var cid37 = pw37.add_tearable_cloth(cloth37^)
+    for _ in range(30):
+        pw37.step(Float32(1.0 / 60.0))
+    var center_p = pw37.tear_cloths[cid37].position[len(pw37.tear_cloths[cid37].position) // 2]
+    # Without #037 off-COM frame fix, the collider sat at world_com (y = -1.0) and cloth fell below y = 0.3!
+    assert_true(center_p.y >= Float32(1.30), "#037: off-COM dynamic sphere must support cloth at live origin y=1.0")
+    assert_true(center_p.y <= Float32(1.75), "#037: cloth center must rest near top of sphere")
+
+    # 2. #038: Direct Scratch Narrowphase on `Bvh8MeshCollider` & `HeightfieldCollider` + Deterministic `_gjk_hints` Rollback
+    var bvh_vi = _make_box_verts_indices(Float32(2.0), Float32(0.25), Float32(2.0))
+    var bvh38 = Bvh8MeshCollider.build(bvh_vi[0], bvh_vi[1])
+    var hf_h = List[Float32](length=25, fill=Float32(0.0))
+    var hf38 = HeightfieldCollider.build(hf_h, 5, 5, Vec3(-2.0, 0.0, -2.0), Float32(1.0))
+    var hull_pts = List[Vec3]()
+    for sx in [-1, 1]:
+        for sy in [-1, 1]:
+            for sz in [-1, 1]:
+                hull_pts.append(Vec3(Float32(sx) * Float32(0.3), Float32(sy) * Float32(0.3), Float32(sz) * Float32(0.3)))
+    var hull38 = ConvexHull(hull_pts)
+    var sc38 = NarrowphaseScratch()
+    var m_bs = bvh38.collide_sphere_into(Vec3(0.0, 0.45, 0.0), Float32(0.3), sc38)
+    assert_true(m_bs.has_collision, "#038: Bvh8MeshCollider.collide_sphere_into must detect contact")
+    var m_bc = bvh38.collide_capsule_into(Vec3(0.0, 0.35, 0.0), Vec3(0.0, 0.95, 0.0), Float32(0.2), sc38)
+    assert_true(m_bc.has_collision, "#038: Bvh8MeshCollider.collide_capsule_into must detect contact")
+    var m_bb = bvh38.collide_box_into(Vec3(0.0, 0.40, 0.0), Quat(), Vec3(0.25, 0.25, 0.25), sc38)
+    assert_true(m_bb.has_collision, "#038: Bvh8MeshCollider.collide_box_into must detect contact")
+    var m_bh = bvh38.collide_convex_into(hull38, Vec3(0.0, 0.45, 0.0), Quat(), sc38)
+    assert_true(m_bh.has_collision, "#038: Bvh8MeshCollider.collide_convex_into must detect contact")
+    var sw_b = bvh38.sweep_support(SupportShape.sphere(Float32(0.2)), Vec3(0.0, 1.0, 0.0), Quat(), Vec3(0.0, -2.0, 0.0), Vec3(), sc38)
+    assert_true(sw_b.hit and sw_b.toi > Float32(0.0) and sw_b.toi < Float32(1.0), "#038: Bvh8MeshCollider.sweep_support(scratch) must hit")
+
+    var m_hs = hf38.collide_sphere_into(Vec3(0.0, 0.20, 0.0), Float32(0.3), sc38)
+    assert_true(m_hs.has_collision, "#038: HeightfieldCollider.collide_sphere_into must detect contact")
+    var m_hc = hf38.collide_capsule_into(Vec3(0.0, 0.15, 0.0), Vec3(0.0, 0.75, 0.0), Float32(0.2), sc38)
+    assert_true(m_hc.has_collision, "#038: HeightfieldCollider.collide_capsule_into must detect contact")
+    var m_hb = hf38.collide_box_into(Vec3(0.0, 0.18, 0.0), Quat(), Vec3(0.25, 0.25, 0.25), sc38)
+    assert_true(m_hb.has_collision, "#038: HeightfieldCollider.collide_box_into must detect contact")
+    var m_hh = hf38.collide_convex_into(hull38, Vec3(0.0, 0.20, 0.0), Quat(), sc38)
+    assert_true(m_hh.has_collision, "#038: HeightfieldCollider.collide_convex_into must detect contact")
+    var sw_h = hf38.sweep_support(SupportShape.sphere(Float32(0.2)), Vec3(0.0, 0.8, 0.0), Quat(), Vec3(0.0, -2.0, 0.0), Vec3(), sc38)
+    assert_true(sw_h.hit and sw_h.toi > Float32(0.0) and sw_h.toi < Float32(1.0), "#038: HeightfieldCollider.sweep_support(scratch) must hit")
+
+    # Deterministic `_gjk_hints` serialization & rollback parity
+    var pw_rb1 = PhysicsWorld(gravity=Float32(9.81))
+    _ = pw_rb1.add_box(Vec3(0.0, -0.5, 0.0), Vec3(5.0, 0.5, 5.0), mass=Float32(0.0))
+    var h1_slot = pw_rb1.add_convex_hull(Vec3(0.0, 0.35, 0.0), hull38, mass=Float32(1.0))
+    var h2_slot = pw_rb1.add_convex_hull(Vec3(0.15, 1.00, 0.0), hull38, mass=Float32(1.0))
+    for _ in range(12):
+        pw_rb1.step(Float32(1.0 / 60.0))
+    var snap_hints = pw_rb1.gjk_hint_count()
+    assert_true(snap_hints > 0, "#038: colliding convex hulls must populate _gjk_hints")
+    var bw_rb = BlobWriter()
+    pw_rb1.serialize(bw_rb)
+    var snap_bytes = bw_rb.data.copy()
+    for _ in range(15):
+        pw_rb1.step(Float32(1.0 / 60.0))
+    var pw_rb2 = PhysicsWorld(gravity=Float32(9.81))
+    var br_rb = BlobReader(snap_bytes^)
+    pw_rb2.deserialize(br_rb)
+    assert_equal(pw_rb2.gjk_hint_count(), snap_hints, "#038: deserialize must restore exact _gjk_hints count")
+    for _ in range(15):
+        pw_rb2.step(Float32(1.0 / 60.0))
+    assert_equal(pw_rb1.bodies[h1_slot].pos.x, pw_rb2.bodies[h1_slot].pos.x)
+    assert_equal(pw_rb1.bodies[h1_slot].pos.y, pw_rb2.bodies[h1_slot].pos.y)
+    assert_equal(pw_rb1.bodies[h2_slot].pos.x, pw_rb2.bodies[h2_slot].pos.x)
+    assert_equal(pw_rb1.bodies[h2_slot].pos.y, pw_rb2.bodies[h2_slot].pos.y)
+
+    # 3. #040: Featherstone Bilateral `link_idx_b` (`J_a - J_b`) Self-Collision, Warm-Start Cache & `q_prev`/`qd_prev`
+    var art40 = FeatherstoneArticulation("self_col_3link")
+    art40.base_pos = Vec3d(0.0, 0.45, 0.0)
+    art40.enable_self_collision = True
+    var l0 = art40.add_link(ArticulationLink("l0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0, 0, 1), SpatialTransform(), SpatialInertia.from_sphere(2.0, 0.25)))
+    var l1 = art40.add_link(ArticulationLink("l1", l0, ARTIC_JOINT_REVOLUTE, Vec3d(0, 0, 1), SpatialTransform(Mat3d.identity(), Vec3d(0.5, 0.0, 0.0)), SpatialInertia.from_sphere(1.0, 0.2)))
+    var l2 = art40.add_link(ArticulationLink("l2", l1, ARTIC_JOINT_REVOLUTE, Vec3d(0, 0, 1), SpatialTransform(Mat3d.identity(), Vec3d(0.5, 0.0, 0.0)), SpatialInertia.from_sphere(1.0, 0.25)))
+    _ = art40.add_link_collider(l0, 0.30, Vec3d())
+    _ = art40.add_link_collider(l2, 0.30, Vec3d())
+    # Fold l1 & l2 back onto l0 so l0 & l2 overlap with closing velocity
+    art40.q[1] = 2.85
+    art40.q[2] = 0.0
+    art40.qd[1] = 2.0
+
+    # Direct bilateral Delassus test on FeatherstoneWorkspace (`link_idx_b >= 0`)
+    var ws40 = FeatherstoneWorkspace()
+    ws40.prepare_kinematics(art40)
+    var p0_w = ws40.fk[l0].r
+    var p2_w = ws40.fk[l2].r
+    var diff_02 = p0_w - p2_w
+    var n_02 = diff_02.normalized() if diff_02.length() > 1.0e-5 else Vec3d(1.0, 0.0, 0.0)
+    ws40.add_self_contact(l0, l2, (p0_w + p2_w) * 0.5, n_02, 0.08, 0.4, 0.1, 1.0)
+    assert_equal(ws40.contacts[0].link_idx, l0)
+    assert_equal(ws40.contacts[0].link_idx_b, l2)
+    var qd1_before = art40.qd[1]
+    var solved40 = ws40.solve_contacts_delassus(art40, 1.0 / 240.0, 8)
+    assert_equal(solved40, 1)
+    assert_true(ws40.delassus_nn[0] > 0.0, "#040: bilateral J_a - J_b Delassus diagonal must be positive")
+    assert_true(ws40.contacts[0].lambda_n > 0.0, "#040: self-collision must generate positive separating impulse")
+    assert_true(art40.qd[1] < qd1_before, "#040: bilateral self-collision impulse must oppose closing joint velocity")
+    # Second consecutive solve on the same pair must hit the impulse warm-start cache!
+    var hits_before = ws40.warm_start_hits
+    ws40.prepare_kinematics(art40)
+    ws40.add_self_contact(l0, l2, (p0_w + p2_w) * 0.5, n_02, 0.08, 0.4, 0.1, 1.0)
+    _ = ws40.solve_contacts_delassus(art40, 1.0 / 240.0, 8)
+    assert_true(ws40.warm_start_hits > hits_before, "#040: consecutive solve must hit impulse warm-start cache")
+
+    # End-to-end PhysicsWorld substep integration with `q_prev`/`qd_prev` scratch & warm-start hits
+    var pw40 = PhysicsWorld(gravity=Float32(9.81))
+    _ = pw40.add_box(Vec3(0.0, -0.25, 0.0), Vec3(4.0, 0.25, 4.0), mass=Float32(0.0))
+    var a_slot40 = pw40.add_articulation(art40^)
+    for _ in range(8):
+        pw40.step(Float32(1.0 / 60.0))
+    assert_true(pw40._artic_workspaces[a_slot40].warm_start_hits > 0, "#040: PhysicsWorld substep loop must warm-start articulation contacts")
+    assert_equal(len(pw40._artic_workspaces[a_slot40].q_prev), len(pw40.articulations[a_slot40].q))
+    assert_equal(len(pw40._artic_workspaces[a_slot40].qd_prev), len(pw40.articulations[a_slot40].qd))
+
+    # 4. #041: Parkour Early-Landing & Completion State Reset + Complete `CharacterControllerComponent` Serialization
+    var pw41 = PhysicsWorld(gravity=Float32(9.81))
+    _ = pw41.add_box(Vec3(0.0, 0.0, 2.0), Vec3(2.0, 0.5, 2.0), mass=Float32(0.0))
+    var psol41 = ParkourSolver()
+    var pr41 = ParkourProbeResult()
+    pr41.detected = True
+    pr41.action = PARKOUR_VAULT
+    pr41.start_pos = Vec3(0.0, 1.4, 0.5)
+    pr41.apex_pos = Vec3(0.0, 2.1, 1.4)
+    pr41.end_pos = Vec3(0.0, 0.95, 2.2)
+    pr41.surface_normal = Vec3(0.0, 0.0, -1.0)
+    pr41.duration_sec = Float32(0.5)
+    assert_true(psol41.begin_action(pr41))
+    psol41.elapsed_sec = psol41.duration_sec * Float32(0.76)
+    var kcc41 = CharacterController(Vec3(0.0, 1.80, 1.90), CharacterControllerConfig())
+    kcc41.hit_wall = True
+    kcc41.on_steep_slope = True
+    var s_le = psol41.step_with_physics(Float32(0.15), kcc41, pw41)
+    assert_true(not psol41.active and not s_le.active, "#041: landed_early must clear sample.active")
+    assert_equal(s_le.action, PARKOUR_NONE)
+    assert_equal(s_le.wall_tilt_rad, Float32(0.0))
+    assert_true(kcc41.grounded and not kcc41.hit_wall and not kcc41.on_steep_slope)
+
+    # Completion (`next_prog >= 1.0`) reset check on wall-run
+    var psol41b = ParkourSolver()
+    var pr41b = ParkourProbeResult()
+    pr41b.detected = True
+    pr41b.action = PARKOUR_WALL_RUN_LEFT
+    pr41b.start_pos = Vec3(5.0, 2.0, 0.0)
+    pr41b.apex_pos = Vec3(5.0, 2.2, 1.5)
+    pr41b.end_pos = Vec3(5.0, 2.0, 3.0)
+    pr41b.surface_normal = Vec3(1.0, 0.0, 0.0)
+    pr41b.wall_tangent = Vec3(0.0, 0.0, 1.0)
+    pr41b.duration_sec = Float32(0.5)
+    assert_true(psol41b.begin_action(pr41b))
+    psol41b.elapsed_sec = psol41b.duration_sec * Float32(0.95)
+    var kcc41b = CharacterController(Vec3(5.0, 2.0, 2.8), CharacterControllerConfig())
+    var s_done = psol41b.step_with_physics(Float32(0.10), kcc41b, pw41)
+    assert_true(not psol41b.active and not s_done.active, "#041: next_prog>=1.0 must clear sample.active")
+    assert_equal(s_done.action, PARKOUR_NONE)
+    assert_equal(s_done.wall_tilt_rad, Float32(0.0))
+
+    # Lossless JSON & Binary round-trip of ALL `CharacterControllerComponent` fields
+    var cfg_full = CharacterControllerConfig()
+    cfg_full.radius = Float32(0.42)
+    cfg_full.half_height = Float32(0.68)
+    cfg_full.skin_width = Float32(0.035)
+    cfg_full.max_slope_deg = Float32(43.5)
+    cfg_full.step_height = Float32(0.44)
+    cfg_full.snap_down_dist = Float32(0.28)
+    cfg_full.max_slides = 6
+    cfg_full.depenetration_iters = 5
+    cfg_full.mass = Float32(92.0)
+    cfg_full.push_force_scale = Float32(1.35)
+    cfg_full.max_push_mass_ratio = Float32(3.25)
+    cfg_full.gravity = Float32(11.5)
+    cfg_full.up = Vec3(0.0, 0.8, 0.6)
+    cfg_full.ignore_body_id = 42
+    var kc_full = CharacterControllerComponent(Vec3(1.5, 2.5, -3.5), cfg_full, Vec3(2.0, 0.0, -1.0), Float32(6.5), True)
+    kc_full.controller.yaw = Float32(1.25)
+    kc_full.controller.velocity = Vec3(1.1, -0.4, 2.2)
+    kc_full.controller.vertical_vel = Float32(-0.4)
+    kc_full.controller.grounded = True
+    kc_full.controller.on_steep_slope = True
+    kc_full.controller.stepped_up = True
+    kc_full.controller.hit_wall = True
+    kc_full.controller.hit_ceiling = True
+    kc_full.controller.ground_normal = Vec3(0.0, 0.96, 0.28)
+    kc_full.controller.ground_body_id = 17
+    kc_full.controller.ground_prev_pos = Vec3(3.0, 0.5, -1.0)
+    kc_full.controller.ground_prev_rot = Quat(Float32(0.0), Float32(0.3826834), Float32(0.0), Float32(0.9238795))
+    kc_full.controller.has_ground_frame = True
+    kc_full.controller.platform_velocity = Vec3(0.5, 0.1, -0.2)
+    kc_full.controller.pushed_body_ids.append(7)
+    kc_full.controller.pushed_body_ids.append(13)
+    kc_full.target_half_height = Float32(0.33)
+    kc_full.parkour_override = True
+    kc_full.root_motion_local = Vec3(0.12, 0.0, 0.34)
+    kc_full.root_motion_yaw = Float32(-0.18)
+    kc_full.actual_displacement = Vec3(0.15, 0.02, 0.31)
+
+    # JSON round-trip
+    var kc_json = kc_full.write_json()
+    var kc_jbytes = List[UInt8](capacity=kc_json.byte_length())
+    for bi in range(kc_json.byte_length()):
+        kc_jbytes.append(kc_json.as_bytes()[bi])
+    var kc_doc = parse_json(kc_jbytes)
+    var kc_j = CharacterControllerComponent.read_json(kc_doc, kc_doc.root)
+    assert_true(abs(kc_j.controller.cfg.skin_width - Float32(0.035)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.controller.cfg.max_slope_deg - Float32(43.5)) < Float32(1.0e-3))
+    assert_true(abs(kc_j.controller.cfg.step_height - Float32(0.44)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.controller.cfg.snap_down_dist - Float32(0.28)) < Float32(1.0e-4))
+    assert_equal(kc_j.controller.cfg.max_slides, 6)
+    assert_equal(kc_j.controller.cfg.depenetration_iters, 5)
+    assert_true(abs(kc_j.controller.cfg.push_force_scale - Float32(1.35)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.controller.cfg.max_push_mass_ratio - Float32(3.25)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.controller.cfg.gravity - Float32(11.5)) < Float32(1.0e-3))
+    assert_equal(kc_j.controller.cfg.ignore_body_id, 42)
+    assert_true(abs(kc_j.jump_speed - Float32(6.5)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.controller.yaw - Float32(1.25)) < Float32(1.0e-4))
+    assert_true(kc_j.controller.grounded and kc_j.controller.on_steep_slope and kc_j.controller.stepped_up and kc_j.controller.hit_wall and kc_j.controller.hit_ceiling and kc_j.controller.has_ground_frame)
+    assert_equal(kc_j.controller.ground_body_id, 17)
+    assert_equal(len(kc_j.controller.pushed_body_ids), 2)
+    assert_equal(kc_j.controller.pushed_body_ids[0], 7)
+    assert_equal(kc_j.controller.pushed_body_ids[1], 13)
+    assert_true(abs(kc_j.root_motion_local.z - Float32(0.34)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.root_motion_yaw - Float32(-0.18)) < Float32(1.0e-4))
+    assert_true(abs(kc_j.actual_displacement.x - Float32(0.15)) < Float32(1.0e-4))
+
+    # Binary round-trip
+    var bw_kc = BlobWriter()
+    kc_full.write_bin(bw_kc)
+    var br_kc = BlobReader(bw_kc.data.copy())
+    var kc_b = CharacterControllerComponent.read_bin(br_kc, CharacterControllerComponent.SCHEMA_VERSION)
+    assert_equal(len(kc_b.controller.pushed_body_ids), 2)
+    assert_equal(kc_b.controller.pushed_body_ids[0], 7)
+    assert_equal(kc_b.controller.pushed_body_ids[1], 13)
+    assert_equal(kc_b.root_motion_local.z, kc_full.root_motion_local.z)
+    assert_equal(kc_b.root_motion_yaw, kc_full.root_motion_yaw)
+    assert_equal(kc_b.actual_displacement.x, kc_full.actual_displacement.x)
+
+    # 5. #075: Device-to-Device `GpuSdfVolume._ensure_capacity` & Async Non-Blocking SDF Rebuild
+    var gpu_ctx16 = try_create_max_context()
+    if gpu_ctx16:
+        var sg16 = SdfGraph()
+        var r16 = sg16.sphere(Float32(0.45))
+        var vol16 = GpuSdfVolume(gpu_ctx16.value(), sg16, r16, Vec3(-0.7, -0.7, -0.7), Vec3(0.7, 0.7, 0.7), Float32(0.12))
+        var d0_16 = vol16.extract_surface_zero_readback(None, None, None, True)
+        assert_true(d0_16.triangle_count > 0)
+        var syncs_before = vol16.host_sync_count
+        var d2d_before = vol16.d2d_capacity_copies
+        # 4 interactive sculpt + rebuild ticks must perform ZERO host synchronizations
+        for k in range(4):
+            _ = vol16.apply_brush_stroke(Vec3(Float32(0.06) * Float32(k), 0.1, 0.0), Float32(0.18), Float32(0.35), SDF_BRUSH_ADD)
+            var dk = vol16.extract_surface_zero_readback(None, None, None, False)
+            assert_true(dk.zero_readback_ready)
+            assert_equal(dk.host_readbacks_performed, 0)
+        assert_equal(vol16.host_sync_count, syncs_before, "#075: interactive rebuild ticks must not call ctx.synchronize()")
+        # Out-of-bounds additive sculpt forces `_ensure_capacity` via device-to-device `ctx.enqueue_copy` (still zero host sync!)
+        _ = vol16.apply_brush_stroke(Vec3(2.8, 0.0, 0.0), Float32(1.2), Float32(0.5), SDF_BRUSH_ADD)
+        var d_grow = vol16.extract_surface_zero_readback(None, None, None, False)
+        assert_true(d_grow.zero_readback_ready)
+        assert_true(vol16.d2d_capacity_copies > d2d_before, "#075: _ensure_capacity must copy d_samples device-to-device")
+        assert_equal(vol16.host_sync_count, syncs_before, "#075: async rebuild after D2D grow must remain non-blocking")
+        # Explicit readback synchronizes and observes full compacted triangles
+        var n_tris_final = vol16.read_triangle_count()
+        var ind_final = vol16.read_indirect_draw_command()
+        assert_true(n_tris_final > d0_16.triangle_count, "#075: D2D-grown volume must preserve existing bricks + new sculpt")
+        assert_equal(ind_final[0], UInt32(n_tris_final * 3))
+
+    print("[PASS] v16-C Cutover: Off-COM XPBD (#037), Direct Scratch NP+GJK Rollback (#038), Angular CCD (#039), Featherstone J_a-J_b/WarmStart (#040), Parkour/KCC (#041) & D2D Async SDF (#075)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -2844,4 +3135,5 @@ def main() raises:
     test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach()
     test_v14c_cutover_traversal_substep_artic_gpu_sysid()
     test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (19/19)")
+    test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (20/20)")

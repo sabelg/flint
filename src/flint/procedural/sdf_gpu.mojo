@@ -1794,7 +1794,11 @@ struct GpuSdfVolume(Movable):
     var d_tri_indices: DeviceBuffer[DType.uint32]
     var d_dirty: DeviceBuffer[DType.int32]
     var d_dc_ids: DeviceBuffer[DType.int32]
+    var h_dirty_staging: List[Int32]
+    var h_dc_ids_staging: List[Int32]
     var dirty_buf_allocs: Int
+    var d2d_capacity_copies: Int
+    var host_sync_count: Int
     var total_strokes: Int
     var total_dirty_updates: Int
     var dynamic_bricks_allocated: Int
@@ -1802,8 +1806,13 @@ struct GpuSdfVolume(Movable):
     var _last_vert_ptr: Int
 
     def _rebuild_neighbors_and_upload(mut self) raises:
-        """Recomputes 7-way negative neighbor brick indices (`-x,-y,-z,-xy,-xz,-yz,-xyz`) and uploads metadata."""
-        self.brick_neighbors_host = List[Int32](length=max(1, self.brick_count) * 7, fill=Int32(-1))
+        """Recomputes 7-way negative neighbor brick indices (`-x,-y,-z,-xy,-xz,-yz,-xyz`) and
+        uploads `d_origins` / `d_neighbors` asynchronously from reusable persistent staging buffers."""
+        var need_nbrs = max(1, self.brick_count) * 7
+        if len(self.brick_neighbors_host) < need_nbrs:
+            self.brick_neighbors_host.resize(need_nbrs, Int32(-1))
+        else:
+            self.brick_neighbors_host.shrink(need_nbrs)
         for b in range(self.brick_count):
             var bx = self.brick_coords_host[b * 3 + 0]
             var by = self.brick_coords_host[b * 3 + 1]
@@ -1816,27 +1825,37 @@ struct GpuSdfVolume(Movable):
                 var key = _pack_brick_coord(bx + offs[k][0], by + offs[k][1], bz + offs[k][2])
                 var n_opt = self.brick_table.get(key)
                 self.brick_neighbors_host[b * 7 + k] = Int32(n_opt.value()) if n_opt else Int32(-1)
-        with self.d_origins.map_to_host() as ho:
-            for i in range(len(self.brick_origins_host)):
-                ho[i] = self.brick_origins_host[i]
-        with self.d_neighbors.map_to_host() as hn:
-            for i in range(self.brick_count * 7):
-                hn[i] = self.brick_neighbors_host[i]
+        var n_orig = len(self.brick_origins_host)
+        if n_orig > 0:
+            self.ctx.enqueue_copy(
+                self.d_origins.create_sub_buffer[DType.float32](0, n_orig),
+                self.brick_origins_host.unsafe_ptr(),
+            )
+        var n_nbr = self.brick_count * 7
+        if n_nbr > 0:
+            self.ctx.enqueue_copy(
+                self.d_neighbors.create_sub_buffer[DType.int32](0, n_nbr),
+                self.brick_neighbors_host.unsafe_ptr(),
+            )
 
     def _ensure_capacity(mut self, needed_bricks: Int) raises:
-        """Grows persistent GPU VRAM buffers preserving existing `d_samples` when brush strokes allocate new bricks."""
+        """Grows persistent GPU VRAM buffers preserving existing `d_samples` via device-to-device
+        `ctx.enqueue_copy` (zero host readback / staging round-trip)."""
         if needed_bricks <= self.brick_capacity:
             return
         var new_cap = max(needed_bricks, max(8, self.brick_capacity * 2))
-        var old_samples_host = List[Float32](length=self.brick_count * SDF_BRICK_SAMPLES, fill=Float32(0.0))
+        var new_d_samples = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_SAMPLES)
         if self.brick_count > 0:
-            with self.d_samples.map_to_host() as hs:
-                for i in range(self.brick_count * SDF_BRICK_SAMPLES):
-                    old_samples_host[i] = hs[i]
+            var copy_n = self.brick_count * SDF_BRICK_SAMPLES
+            self.ctx.enqueue_copy(
+                new_d_samples.create_sub_buffer[DType.float32](0, copy_n),
+                self.d_samples.create_sub_buffer[DType.float32](0, copy_n),
+            )
+            self.d2d_capacity_copies += 1
         self.brick_capacity = new_cap
         self.d_origins = self.ctx.enqueue_create_buffer[DType.float32](new_cap * 3)
         self.d_neighbors = self.ctx.enqueue_create_buffer[DType.int32](new_cap * 7)
-        self.d_samples = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_SAMPLES)
+        self.d_samples = new_d_samples^
         self.d_verts = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
         self.d_active = self.ctx.enqueue_create_buffer[DType.float32](new_cap * SDF_BRICK_CELLS)
         self.d_cell_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](new_cap * SDF_BRICK_CELLS)
@@ -1845,12 +1864,12 @@ struct GpuSdfVolume(Movable):
         self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](new_cap * SDF_BRICK_CELLS * 18)
         self.d_dirty = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
         self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
+        if len(self.h_dirty_staging) < new_cap:
+            self.h_dirty_staging.resize(new_cap, Int32(0))
+        if len(self.h_dc_ids_staging) < new_cap:
+            self.h_dc_ids_staging.resize(new_cap, Int32(0))
         self.dirty_buf_allocs += 1
         self.has_initial_dc = False
-        if self.brick_count > 0:
-            with self.d_samples.map_to_host() as hs_new:
-                for i in range(self.brick_count * SDF_BRICK_SAMPLES):
-                    hs_new[i] = old_samples_host[i]
 
     def __init__(
         out self,
@@ -1869,7 +1888,11 @@ struct GpuSdfVolume(Movable):
         self.brick_origins_host = List[Float32]()
         self.brick_neighbors_host = List[Int32]()
         self.dirty_bricks = List[Int]()
+        self.h_dirty_staging = List[Int32]()
+        self.h_dc_ids_staging = List[Int32]()
         self.dirty_buf_allocs = 0
+        self.d2d_capacity_copies = 0
+        self.host_sync_count = 0
         self.total_strokes = 0
         self.total_dirty_updates = 0
         self.dynamic_bricks_allocated = 0
@@ -1929,12 +1952,17 @@ struct GpuSdfVolume(Movable):
         self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](self.brick_capacity * SDF_BRICK_CELLS * 18)
         self.d_dirty = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
         self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
+        self.h_dirty_staging = List[Int32](length=self.brick_capacity, fill=Int32(0))
+        self.h_dc_ids_staging = List[Int32](length=self.brick_capacity, fill=Int32(0))
         self.dirty_buf_allocs = 1
 
         var d_nodes = self.ctx.enqueue_create_buffer[DType.float32](max(1, len(nodes_flat)))
-        with d_nodes.map_to_host() as hn:
-            for i in range(len(nodes_flat)):
-                hn[i] = nodes_flat[i]
+        if len(nodes_flat) > 0:
+            self.ctx.enqueue_copy(
+                d_nodes.create_sub_buffer[DType.float32](0, len(nodes_flat)),
+                nodes_flat.unsafe_ptr(),
+            )
+            _ = len(nodes_flat)
         self._rebuild_neighbors_and_upload()
 
         self.ctx.enqueue_function[_sdf_eval_bricks_gpu_kernel](
@@ -2092,9 +2120,14 @@ struct GpuSdfVolume(Movable):
         self.total_dirty_updates += len(dirty)
         if len(dirty) == 0:
             return 0
-        with self.d_dirty.map_to_host() as hd:
-            for i in range(len(dirty)):
-                hd[i] = Int32(dirty[i])
+        if len(self.h_dirty_staging) < len(dirty):
+            self.h_dirty_staging.resize(len(dirty), Int32(0))
+        for i in range(len(dirty)):
+            self.h_dirty_staging[i] = Int32(dirty[i])
+        self.ctx.enqueue_copy(
+            self.d_dirty.create_sub_buffer[DType.int32](0, len(dirty)),
+            self.h_dirty_staging.unsafe_ptr(),
+        )
         self.ctx.enqueue_function[_sdf_dirty_brush_gpu_kernel](
             _dptr(self.d_origins),
             Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_dirty.unsafe_ptr())),
@@ -2210,9 +2243,14 @@ struct GpuSdfVolume(Movable):
                 block_dim=_SDF_GPU_BLK,
             )
         elif n_dc > 0:
-            with self.d_dc_ids.map_to_host() as hdc:
-                for i in range(n_dc):
-                    hdc[i] = Int32(dc_bricks[i])
+            if len(self.h_dc_ids_staging) < n_dc:
+                self.h_dc_ids_staging.resize(n_dc, Int32(0))
+            for i in range(n_dc):
+                self.h_dc_ids_staging[i] = Int32(dc_bricks[i])
+            self.ctx.enqueue_copy(
+                self.d_dc_ids.create_sub_buffer[DType.int32](0, n_dc),
+                self.h_dc_ids_staging.unsafe_ptr(),
+            )
             var p_dc = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_dc_ids.unsafe_ptr()))
             self.ctx.enqueue_function[_sdf_dc_cells_dirty_gpu_kernel](
                 _dptr(self.d_origins),
@@ -2259,7 +2297,6 @@ struct GpuSdfVolume(Movable):
             grid_dim=self.brick_count,
             block_dim=_SDF_GPU_BLK,
         )
-        self.ctx.synchronize()
         self.has_initial_dc = True
         self._last_vert_ptr = Int(v_ptr)
 
@@ -2284,6 +2321,8 @@ struct GpuSdfVolume(Movable):
             and desc.indirect_cmd_device_ptr != 0
         )
         if readback_triangle_count:
+            self.ctx.synchronize()
+            self.host_sync_count += 1
             desc.triangle_count = self.read_triangle_count()
             desc.host_readbacks_performed = 1
         else:
@@ -2291,13 +2330,20 @@ struct GpuSdfVolume(Movable):
         self.dirty_bricks.clear()
         return desc^
 
+    def synchronize(mut self) raises:
+        """Explicitly synchronizes the GPU stream when a caller requires host completion."""
+        self.ctx.synchronize()
+        self.host_sync_count += 1
+
     def read_triangle_count(self) raises -> Int:
         """Optional diagnostic helper reading back the 4-byte compacted GPU triangle count."""
+        self.ctx.synchronize()
         with self.d_total_tris.map_to_host() as ht:
             return Int(ht[0])
 
     def read_indirect_draw_command(self) raises -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
         """Diagnostic helper reading back the 20-byte `VkDrawIndexedIndirectCommand` populated on GPU."""
+        self.ctx.synchronize()
         with self.d_indirect_cmd.map_to_host() as hi:
             return (hi[0], hi[1], hi[2], hi[3], hi[4])
 

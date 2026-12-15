@@ -14,6 +14,7 @@ and bit-exact `serialize` / `deserialize` snapshots for rollback & PIE.
 """
 from std.collections import Dict, List
 from std.math import sqrt, abs, isfinite, min, max
+from std.memory import bitcast
 from flint.core.math import Vec3, Quat
 from flint.core.detmath import set_sim_float_mode, det_acos, det_atan, det_sin, det_cos, PI
 from flint.core.ik import angle_axis
@@ -210,7 +211,7 @@ comptime SLEEP_LIN_SPEED: Float32 = 0.05
 comptime SLEEP_ANG_SPEED: Float32 = 0.08
 
 comptime WORLD_BLOB_TAG: UInt32 = fourcc("PHYW")
-comptime WORLD_BLOB_VERSION: Int = 7
+comptime WORLD_BLOB_VERSION: Int = 8
 
 
 @always_inline
@@ -1282,15 +1283,20 @@ def _run_ccd_sweep_job(context: Int, chunk: Int):
     var end = min(sh.n_cand, first + _CCD_SWEEP_PAIRS_PER_JOB)
     var dt = sh.dt
     var inv_dt = sh.inv_dt
+    var np_scratch = NarrowphaseScratch()
     for ck in range(first, end):
         var mover = cand_a[ck]
         var obstacle = cand_b[ck]
         var tgt_awake = world.bodies[obstacle].awake and not world.bodies[obstacle].is_static
         var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
-        var wb = w_eff_all[obstacle] if tgt_awake else Vec3()
+        var wb = (
+            (axis_all[obstacle] * (angle_all[obstacle] * inv_dt))
+            if (tgt_awake and is_ang_fast[obstacle])
+            else (w_eff_all[obstacle] if tgt_awake else Vec3())
+        )
         var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
         var rca = world._sweep_pair_rca(
-            mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, Float32(1.0)
+            mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, np_scratch, Float32(1.0)
         )
         if not rca.hit:
             continue
@@ -1309,7 +1315,7 @@ def _run_ccd_sweep_job(context: Int, chunk: Int):
             rca.point.x, rca.point.y, rca.point.z,
             rca.normal.x, rca.normal.y, rca.normal.z,
             tgt_delta.x, tgt_delta.y, tgt_delta.z,
-            is_ang_fast[mover],
+            is_ang_fast[mover] or (tgt_awake and is_ang_fast[obstacle]),
         )
 
 
@@ -2861,6 +2867,24 @@ struct PhysicsWorld(Resource, Movable):
             out.append(att)
         return out^
 
+    @always_inline
+    def _live_body_frame(self, slot: Int, s_idx: Int, sbodies: SolverBodies) -> Tuple[Vec3, Quat]:
+        """Converts live solver COM / principal-inertia frame `(sbodies.center, sbodies.orientation)`
+        back to exact collider origin frame `(live_pos, live_rot)` for off-COM / rotated-inertia bodies (#037)."""
+        ref cb = self.bodies[slot]
+        if s_idx < 0 or s_idx >= sbodies.count:
+            return (cb.pos, cb.rot)
+        var q_in = sbodies.orientation(s_idx)
+        var has_irot = (
+            abs(cb.inertia_rot.x) + abs(cb.inertia_rot.y) + abs(cb.inertia_rot.z)
+        ) > Float32(1.0e-7)
+        var live_rot = (q_in * cb.inertia_rot.conjugate()).normalized() if has_irot else q_in
+        var com_w = sbodies.center(s_idx)
+        var live_pos = (
+            com_w - live_rot.rotate(cb.local_com)
+        ) if cb.local_com.length_squared() > Float32(1.0e-12) else com_w
+        return (live_pos, live_rot)
+
     def _gather_xpbd_colliders(
         self,
         positions: List[Vec3],
@@ -2897,9 +2921,9 @@ struct PhysicsWorld(Resource, Movable):
             if not cb.active:
                 continue
             var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
-            var has_live = s_idx >= 0 and s_idx < sbodies.count
-            var live_pos = sbodies.center(s_idx) if has_live else cb.pos
-            var live_rot = sbodies.orientation(s_idx) if has_live else cb.rot
+            var live_fr = self._live_body_frame(cs, s_idx, sbodies)
+            var live_pos = live_fr[0]
+            var live_rot = live_fr[1]
             if cb.shape == BODY_SHAPE_SPHERE:
                 out_colliders.append(ChainCollider.sphere(live_pos, cb.radius, s_idx, cb.id))
             elif cb.shape == BODY_SHAPE_CAPSULE:
@@ -2935,20 +2959,21 @@ struct PhysicsWorld(Resource, Movable):
         sbodies: SolverBodies,
     ):
         """Resolves particle vs `BODY_SHAPE_MESH_BVH8` / `BODY_SHAPE_HEIGHTFIELD` contacts
-        for canonical tearable cloth, ropes, and tetrahedral soft bodies using live poses."""
+        for canonical tearable cloth, ropes, and tetrahedral soft bodies using exact live poses."""
         if len(env_slots) == 0 or dt <= Float32(1.0e-7):
             return
         var pr = max(Float32(0.01), particle_radius)
         var pr2 = pr * pr
         var n_p = min(len(position), min(len(previous), min(len(velocity), len(inv_mass))))
+        var np_scratch = NarrowphaseScratch()
         for si in range(len(env_slots)):
             var cs = env_slots[si]
             if cs < 0 or cs >= len(self.bodies) or not self.bodies[cs].active:
                 continue
             var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
-            var has_live = s_idx >= 0 and s_idx < sbodies.count
-            var eb_pos = sbodies.center(s_idx) if has_live else self.bodies[cs].pos
-            var eb_rot = sbodies.orientation(s_idx) if has_live else self.bodies[cs].rot
+            var eb_fr = self._live_body_frame(cs, s_idx, sbodies)
+            var eb_pos = eb_fr[0]
+            var eb_rot = eb_fr[1]
             var eb_shape = self.bodies[cs].shape
             var eb_si = self.bodies[cs].shape_index
             var inv_r = eb_rot.conjugate()
@@ -2995,9 +3020,9 @@ struct PhysicsWorld(Resource, Movable):
 
                 var m = ContactManifold()
                 if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                    m = self.meshes[eb_si].collide_sphere(lp1, pr)
+                    m = self.meshes[eb_si].collide_sphere_into(lp1, pr, np_scratch)
                 elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                    m = self.heightfields[eb_si].collide_sphere(lp1, pr)
+                    m = self.heightfields[eb_si].collide_sphere_into(lp1, pr, np_scratch)
                 if m.has_collision and m.count > 0:
                     for k in range(m.count):
                         var cp = m.get_point(k)
@@ -3068,12 +3093,13 @@ struct PhysicsWorld(Resource, Movable):
         for ai in range(len(self.articulations)):
             var n_links = len(self.articulations[ai].links)
             if len(self.articulations[ai].colliders) == 0:
-                var q_prev = self.articulations[ai].q.copy()
-                var qd_prev = self.articulations[ai].qd.copy()
+                self._artic_workspaces[ai].save_prev_state(self.articulations[ai])
                 self._artic_workspaces[ai].step_articulation_ws(
                     self.articulations[ai], sub_h_d, grav_d, use_step_ext=False, substeps=1
                 )
-                self.articulations[ai].record_drive_torques(q_prev, qd_prev, sub_h_d)
+                self.articulations[ai].record_drive_torques(
+                    self._artic_workspaces[ai].q_prev, self._artic_workspaces[ai].qd_prev, sub_h_d
+                )
                 continue
 
             self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
@@ -3277,33 +3303,12 @@ struct PhysicsWorld(Resource, Movable):
                             Float64(cp.depth), col.friction, col.restitution,
                             b_arm, v_body, b_inv_n, b_inv_t1, b_inv_t2, inv_pts,
                         )
-            # Assemble articulated Delassus matrix ONCE (zero-alloc ABA) and iteratively solve multi-contact impulses + friction
-            var n_solved = self._artic_workspaces[ai].solve_contacts_delassus(self.articulations[ai], sub_h_d, 8)
-            for ci_s in range(n_solved):
-                var c_sol = self._artic_workspaces[ai].contacts[ci_s]
-                if not c_sol.b_is_static and (c_sol.lambda_n > 1.0e-8 or abs(c_sol.lambda_t1) > 1.0e-8 or abs(c_sol.lambda_t2) > 1.0e-8):
-                    var j_body = (-c_sol.net_world_impulse()).to_vec3()
-                    var bs_s = c_sol.body_slot
-                    if bs_s >= 0 and bs_s < len(row_to_solver) and row_to_solver[bs_s] >= 0 and row_to_solver[bs_s] < sbodies.count:
-                        var sbi = row_to_solver[bs_s]
-                        var imp_b = j_body * Float32(c_sol.b_inv_mass)
-                        var dw_b = sbodies.inertia(sbi).apply(c_sol.b_arm.cross(j_body))
-                        sbodies.vx[sbi] += imp_b.x
-                        sbodies.vy[sbi] += imp_b.y
-                        sbodies.vz[sbi] += imp_b.z
-                        sbodies.wx[sbi] += dw_b.x
-                        sbodies.wy[sbi] += dw_b.y
-                        sbodies.wz[sbi] += dw_b.z
-                    elif bs_s >= 0 and bs_s < len(self.bodies):
-                        self.wake(bs_s)
-                        self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
-
-            # Articulation self-collision honoring MJCF `<exclude>` & `<pair>` rules (#040)
+            # Collect articulation self-collision contacts honoring MJCF `<exclude>` & `<pair>` rules
+            # into the SAME Delassus matrix (`link_idx_b >= 0`, bilateral `J_a - J_b`) (#040)
             if (
                 self.articulations[ai].enable_self_collision
                 or len(self.articulations[ai].pair_collider_a) > 0
             ) and n_cols >= 2:
-                self._artic_workspaces[ai].refresh_velocities(self.articulations[ai])
                 for ca in range(n_cols):
                     for cb in range(ca + 1, n_cols):
                         if not self.articulations[ai].allows_self_collision_pair(ca, cb):
@@ -3362,53 +3367,46 @@ struct PhysicsWorld(Resource, Movable):
                         var fric_ov = self.articulations[ai].pair_friction_override(ca, cb)
                         var mu_pair = fric_ov if fric_ov >= 0.0 else sqrt(max(0.0, col_a.friction * col_b.friction))
                         var rest_pair = max(col_a.restitution, col_b.restitution)
+                        var inv_pts_sc = 1.0 / Float64(scm.count)
                         for cpi in range(scm.count):
                             var cp = scm.get_point(cpi)
                             if cp.depth <= Float32(0.0):
                                 continue
                             var n_a = Vec3d.from_vec3(-cp.normal).normalized()
                             var cp_w = Vec3d.from_vec3(cp.point)
-                            var loc_a = self._artic_workspaces[ai].fk[la].E.mul_vec(cp_w - self._artic_workspaces[ai].fk[la].r)
-                            var loc_b = self._artic_workspaces[ai].fk[lb].E.mul_vec(cp_w - self._artic_workspaces[ai].fk[lb].r)
-                            var va = self.articulations[ai].link_point_world_velocity(
-                                la, loc_a, self._artic_workspaces[ai].fk, self._artic_workspaces[ai].v_links
+                            self._artic_workspaces[ai].add_self_contact(
+                                la, lb, cp_w, n_a, Float64(cp.depth), mu_pair, rest_pair, inv_pts_sc
                             )
-                            var vb = self.articulations[ai].link_point_world_velocity(
-                                lb, loc_b, self._artic_workspaces[ai].fk, self._artic_workspaces[ai].v_links
-                            )
-                            var v_rel = va - vb
-                            var vn = v_rel.dot(n_a)
-                            var w_n = (
-                                self.articulations[ai].operational_space_inv_mass(la, cp_w, n_a, self._artic_workspaces[ai].fk)
-                                + self.articulations[ai].operational_space_inv_mass(lb, cp_w, n_a, self._artic_workspaces[ai].fk)
-                            )
-                            var bias = 0.25 * max(0.0, Float64(cp.depth) - 0.002) / max(1.0e-4, sub_h_d)
-                            var rest_v = -rest_pair * vn if vn < -0.5 else 0.0
-                            var jn = max(0.0, (-vn + max(bias, rest_v)) / max(1.0e-8, w_n))
-                            if jn <= 1.0e-9:
-                                continue
-                            var j_vec = n_a * jn
-                            if mu_pair > 1.0e-6:
-                                var vt = v_rel - n_a * vn
-                                var vt_len = vt.length()
-                                if vt_len > 1.0e-6:
-                                    var t_dir = vt * (1.0 / vt_len)
-                                    var w_t = (
-                                        self.articulations[ai].operational_space_inv_mass(la, cp_w, t_dir, self._artic_workspaces[ai].fk)
-                                        + self.articulations[ai].operational_space_inv_mass(lb, cp_w, t_dir, self._artic_workspaces[ai].fk)
-                                    )
-                                    var jt = min(mu_pair * jn, vt_len / max(1.0e-8, w_t))
-                                    j_vec = j_vec - t_dir * jt
-                            self.articulations[ai].apply_world_impulse(la, cp_w, j_vec)
-                            self.articulations[ai].apply_world_impulse(lb, cp_w, -j_vec)
-                            self._artic_workspaces[ai].refresh_velocities(self.articulations[ai])
 
-            var q_prev_c = self.articulations[ai].q.copy()
-            var qd_prev_c = self.articulations[ai].qd.copy()
+            # Assemble articulated Delassus matrix ONCE (zero-alloc ABA, world + bilateral self-collision)
+            # and iteratively solve multi-contact impulses + friction with warm-start cache (#040)
+            var n_solved = self._artic_workspaces[ai].solve_contacts_delassus(self.articulations[ai], sub_h_d, 8)
+            for ci_s in range(n_solved):
+                var c_sol = self._artic_workspaces[ai].contacts[ci_s]
+                if c_sol.link_idx_b < 0 and not c_sol.b_is_static and (c_sol.lambda_n > 1.0e-8 or abs(c_sol.lambda_t1) > 1.0e-8 or abs(c_sol.lambda_t2) > 1.0e-8):
+                    var j_body = (-c_sol.net_world_impulse()).to_vec3()
+                    var bs_s = c_sol.body_slot
+                    if bs_s >= 0 and bs_s < len(row_to_solver) and row_to_solver[bs_s] >= 0 and row_to_solver[bs_s] < sbodies.count:
+                        var sbi = row_to_solver[bs_s]
+                        var imp_b = j_body * Float32(c_sol.b_inv_mass)
+                        var dw_b = sbodies.inertia(sbi).apply(c_sol.b_arm.cross(j_body))
+                        sbodies.vx[sbi] += imp_b.x
+                        sbodies.vy[sbi] += imp_b.y
+                        sbodies.vz[sbi] += imp_b.z
+                        sbodies.wx[sbi] += dw_b.x
+                        sbodies.wy[sbi] += dw_b.y
+                        sbodies.wz[sbi] += dw_b.z
+                    elif bs_s >= 0 and bs_s < len(self.bodies):
+                        self.wake(bs_s)
+                        self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
+
+            self._artic_workspaces[ai].save_prev_state(self.articulations[ai])
             self._artic_workspaces[ai].step_articulation_ws(
                 self.articulations[ai], sub_h_d, grav_d, use_step_ext=True, substeps=1
             )
-            self.articulations[ai].record_drive_torques(q_prev_c, qd_prev_c, sub_h_d)
+            self.articulations[ai].record_drive_torques(
+                self._artic_workspaces[ai].q_prev, self._artic_workspaces[ai].qd_prev, sub_h_d
+            )
 
         self._np_scratch = scratch^
         self._np_scratch.cand_slots = cand_slots^
@@ -3515,9 +3513,8 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                        var bp = sbodies.center(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].pos
-                        var bq = sbodies.orientation(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].rot
-                        self.tear_ropes[ri].anchors[ai].world_pos = bp + bq.rotate(self.tear_ropes[ri].anchors[ai].local_offset)
+                        var a_fr = self._live_body_frame(slot, sbi, sbodies)
+                        self.tear_ropes[ri].anchors[ai].world_pos = a_fr[0] + a_fr[1].rotate(self.tear_ropes[ri].anchors[ai].local_offset)
                         if sbi >= 0:
                             attached_sb_r.append(sbi)
             var rope_atts = self.tear_ropes[ri].rigid_attachments.copy()
@@ -5416,29 +5413,8 @@ struct PhysicsWorld(Resource, Movable):
         radius: Float32,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc sphere vs BVH8 mesh collision reusing `scratch.np.cand_tris` & `scratch.np.cands`."""
-        var m = ContactManifold(0, -1)
-        var r_vec = Vec3(radius, radius, radius)
-        scratch.np.cand_tris.clear()
-        bvh._query_aabb_triangles(center - r_vec, center + r_vec, scratch.np.cand_tris)
-        if len(scratch.np.cand_tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        var r2 = radius * radius
-        for k in range(len(scratch.np.cand_tris)):
-            var ti = scratch.np.cand_tris[k]
-            ref tri = bvh.triangles[ti]
-            var cp = tri.closest_point(center)
-            var diff = center - cp[0]
-            var d2 = diff.length_squared()
-            if d2 <= r2:
-                var dist = sqrt(d2)
-                var n = cp[1]
-                if dist > Float32(1.0e-5) and diff.dot(n) < Float32(0.0):
-                    n = -n
-                scratch.np.cands.append(NarrowContactPoint(cp[0], n, radius - dist, UInt32(ti)))
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `Bvh8MeshCollider.collide_sphere_into` (#038)."""
+        return bvh.collide_sphere_into(center, radius, scratch.np)
 
     @staticmethod
     def _collide_bvh8_capsule_scratch(
@@ -5448,47 +5424,8 @@ struct PhysicsWorld(Resource, Movable):
         radius: Float32,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc capsule vs BVH8 mesh collision reusing `scratch.np.cand_tris` & `scratch.np.cands`."""
-        var m = ContactManifold(0, -1)
-        var lo = Vec3(min(p0.x, p1.x) - radius, min(p0.y, p1.y) - radius, min(p0.z, p1.z) - radius)
-        var hi = Vec3(max(p0.x, p1.x) + radius, max(p0.y, p1.y) + radius, max(p0.z, p1.z) + radius)
-        scratch.np.cand_tris.clear()
-        bvh._query_aabb_triangles(lo, hi, scratch.np.cand_tris)
-        if len(scratch.np.cand_tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        var r2 = radius * radius
-        var seg_ok = (p1 - p0).length_squared() > Float32(1.0e-6)
-        for k in range(len(scratch.np.cand_tris)):
-            var ti = scratch.np.cand_tris[k]
-            ref tri = bvh.triangles[ti]
-            var cp_a = tri.closest_point(p0)
-            var da2 = (p0 - cp_a[0]).length_squared()
-            if da2 <= r2:
-                var dist = sqrt(da2)
-                var n = cp_a[1]
-                if dist > Float32(1.0e-5) and (p0 - cp_a[0]).dot(n) < Float32(0.0):
-                    n = -n
-                scratch.np.cands.append(NarrowContactPoint(cp_a[0], n, radius - dist, UInt32(ti * 4)))
-            if seg_ok:
-                var cp_b = tri.closest_point(p1)
-                var db2 = (p1 - cp_b[0]).length_squared()
-                if db2 <= r2:
-                    var dist = sqrt(db2)
-                    var n = cp_b[1]
-                    if dist > Float32(1.0e-5) and (p1 - cp_b[0]).dot(n) < Float32(0.0):
-                        n = -n
-                    scratch.np.cands.append(NarrowContactPoint(cp_b[0], n, radius - dist, UInt32(ti * 4 + 1)))
-            var st_cp = Bvh8MeshCollider._segment_triangle_closest(p0, p1, tri)
-            var ds2 = (st_cp[0] - st_cp[1]).length_squared()
-            if ds2 <= r2:
-                var dist = sqrt(ds2)
-                var n = st_cp[2]
-                if dist > Float32(1.0e-5) and (st_cp[0] - st_cp[1]).dot(n) < Float32(0.0):
-                    n = -n
-                scratch.np.cands.append(NarrowContactPoint(st_cp[1], n, radius - dist, UInt32(ti * 4 + 2)))
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `Bvh8MeshCollider.collide_capsule_into` (#038)."""
+        return bvh.collide_capsule_into(p0, p1, radius, scratch.np)
 
     @staticmethod
     def _collide_bvh8_box_scratch(
@@ -5498,32 +5435,8 @@ struct PhysicsWorld(Resource, Movable):
         half_extents: Vec3,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc OBB vs BVH8 mesh collision reusing `scratch.np.cand_tris` & `scratch.np.cands`."""
-        var m = ContactManifold(0, -1)
-        var axes = get_box_axes(rot)
-        var u0 = axes[0]; var u1 = axes[1]; var u2 = axes[2]
-        var wx = abs(u0.x) * half_extents.x + abs(u1.x) * half_extents.y + abs(u2.x) * half_extents.z
-        var wy = abs(u0.y) * half_extents.x + abs(u1.y) * half_extents.y + abs(u2.y) * half_extents.z
-        var wz = abs(u0.z) * half_extents.x + abs(u1.z) * half_extents.y + abs(u2.z) * half_extents.z
-        var w_ext = Vec3(wx, wy, wz)
-        scratch.np.cand_tris.clear()
-        bvh._query_aabb_triangles(center - w_ext, center + w_ext, scratch.np.cand_tris)
-        if len(scratch.np.cand_tris) == 0:
-            return m^
-        var inv_q = rot.conjugate()
-        scratch.np.cands.clear()
-        for k in range(len(scratch.np.cand_tris)):
-            var ti = scratch.np.cand_tris[k]
-            ref tri = bvh.triangles[ti]
-            var lv0 = inv_q.rotate(tri.v0 - center)
-            var lv1 = inv_q.rotate(tri.v1 - center)
-            var lv2 = inv_q.rotate(tri.v2 - center)
-            var ln = inv_q.rotate(tri.normal)
-            Bvh8MeshCollider._collide_local_box_tri(
-                half_extents, lv0, lv1, lv2, ln, tri.active_edges, center, rot, ti, scratch.np.cands
-            )
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `Bvh8MeshCollider.collide_box_into` (#038)."""
+        return bvh.collide_box_into(center, rot, half_extents, scratch.np)
 
     @staticmethod
     def _collide_bvh8_convex_scratch(
@@ -5535,46 +5448,10 @@ struct PhysicsWorld(Resource, Movable):
         mut hint_a: Int,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc ConvexHull vs BVH8 mesh collision persisting `hint_a` across all candidate triangles."""
-        var m = ContactManifold(0, -1)
-        if len(hull.vertices) == 0 or len(bvh.triangles) == 0:
-            return m^
-        var spec = max(Float32(0.0), speculative_dist)
-        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
-        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
-        for i in range(len(hull.vertices)):
-            var wp = center + rot.rotate(hull.vertices[i])
-            if wp.x < wmin.x: wmin.x = wp.x
-            if wp.y < wmin.y: wmin.y = wp.y
-            if wp.z < wmin.z: wmin.z = wp.z
-            if wp.x > wmax.x: wmax.x = wp.x
-            if wp.y > wmax.y: wmax.y = wp.y
-            if wp.z > wmax.z: wmax.z = wp.z
-        var pad_v = Float32(1.0e-3) + spec
-        var pad = Vec3(pad_v, pad_v, pad_v)
-        scratch.np.cand_tris.clear()
-        bvh._query_aabb_triangles(wmin - pad, wmax + pad, scratch.np.cand_tris)
-        if len(scratch.np.cand_tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        for k in range(len(scratch.np.cand_tris)):
-            var ti = scratch.np.cand_tris[k]
-            ref tri = bvh.triangles[ti]
-            var hint_b = 0
-            var tm = collide_convex_triangle_cached(
-                hull, center, rot, tri.v0, tri.v1, tri.v2, hint_a, hint_b, 0, -1, spec
-            )
-            if tm.has_collision:
-                for pi in range(tm.count):
-                    var cp = tm.get_point(pi)
-                    var n_out = -cp.normal
-                    if tri.active_edges != EDGE_ACTIVE_ALL:
-                        if n_out.dot(tri.normal) > Float32(0.35):
-                            n_out = tri.normal
-                    elif n_out.dot(tri.normal) < Float32(0.0):
-                        continue
-                    scratch.np.cands.append(NarrowContactPoint(cp.point, n_out, cp.depth, UInt32(ti * 16 + pi)))
-        reduce_manifold_candidates(m, scratch.np.cands)
+        """Delegates directly to zero-alloc `Bvh8MeshCollider.collide_convex_into`, syncing `hint_a` (#038)."""
+        scratch.np.hint_a = hint_a
+        var m = bvh.collide_convex_into(hull, center, rot, scratch.np, speculative_dist)
+        hint_a = scratch.np.hint_a
         return m^
 
     @staticmethod
@@ -5584,31 +5461,8 @@ struct PhysicsWorld(Resource, Movable):
         s_radius: Float32,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc sphere vs HeightfieldCollider reusing `scratch.tris`, `scratch.np.tri_ids`, `scratch.np.cands`."""
-        var m = ContactManifold()
-        var rv = Vec3(s_radius, s_radius, s_radius)
-        scratch.tris.clear()
-        scratch.np.tri_ids.clear()
-        hf._query_aabb_triangles(s_pos - rv, s_pos + rv, scratch.tris, scratch.np.tri_ids)
-        if len(scratch.tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        var r2 = s_radius * s_radius
-        for i in range(len(scratch.tris)):
-            ref tri = scratch.tris[i]
-            var cp = tri.closest_point(s_pos)
-            var diff = s_pos - cp[0]
-            var d2 = diff.length_squared()
-            if d2 <= r2:
-                var d = sqrt(d2)
-                var n = cp[1]
-                if d > Float32(1.0e-5) and (tri.active_edges == EDGE_ACTIVE_ALL):
-                    n = diff * (Float32(1.0) / d)
-                if n.y < Float32(0.0):
-                    n = -n
-                scratch.np.cands.append(NarrowContactPoint(cp[0], n, s_radius - d, UInt32(scratch.np.tri_ids[i])))
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `HeightfieldCollider.collide_sphere_into` (#038)."""
+        return hf.collide_sphere_into(s_pos, s_radius, scratch.np)
 
     @staticmethod
     def _collide_hf_capsule_scratch(
@@ -5618,55 +5472,8 @@ struct PhysicsWorld(Resource, Movable):
         cap_radius: Float32,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc capsule vs HeightfieldCollider reusing scratch buffers and stack sample arrays."""
-        var m = ContactManifold()
-        var rv = Vec3(cap_radius, cap_radius, cap_radius)
-        var q_lo = Vec3(min(cap_a.x, cap_b.x), min(cap_a.y, cap_b.y), min(cap_a.z, cap_b.z)) - rv
-        var q_hi = Vec3(max(cap_a.x, cap_b.x), max(cap_a.y, cap_b.y), max(cap_a.z, cap_b.z)) + rv
-        scratch.tris.clear()
-        scratch.np.tri_ids.clear()
-        hf._query_aabb_triangles(q_lo, q_hi, scratch.tris, scratch.np.tri_ids)
-        if len(scratch.tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        var seg = cap_b - cap_a
-        var seg2 = seg.length_squared()
-        var samples: Array[Float32, 3] = [Float32(0.0), Float32(0.5), Float32(1.0)]
-        var r2 = cap_radius * cap_radius
-        for i in range(len(scratch.tris)):
-            ref tri = scratch.tris[i]
-            var best_d2 = Float32(1.0e30)
-            var best_cp = tri.v0
-            var best_n = tri.normal
-            if seg2 > Float32(1.0e-8):
-                var e0 = closest_points_segments(cap_a, cap_b, tri.v0, tri.v1)
-                var e1 = closest_points_segments(cap_a, cap_b, tri.v1, tri.v2)
-                var e2 = closest_points_segments(cap_a, cap_b, tri.v2, tri.v0)
-                var t_extra: Array[Float32, 3] = [
-                    max(Float32(0.0), min(Float32(1.0), (e0[0] - cap_a).dot(seg) / seg2)),
-                    max(Float32(0.0), min(Float32(1.0), (e1[0] - cap_a).dot(seg) / seg2)),
-                    max(Float32(0.0), min(Float32(1.0), (e2[0] - cap_a).dot(seg) / seg2)),
-                ]
-                for k in range(3):
-                    var p_s = cap_a + seg * t_extra[k]
-                    var cp = tri.closest_point(p_s)
-                    var d2 = (p_s - cp[0]).length_squared()
-                    if d2 < best_d2:
-                        best_d2 = d2; best_cp = cp[0]; best_n = cp[1]
-            for k in range(3):
-                var p_s = cap_a + seg * samples[k]
-                var cp = tri.closest_point(p_s)
-                var d2 = (p_s - cp[0]).length_squared()
-                if d2 < best_d2:
-                    best_d2 = d2; best_cp = cp[0]; best_n = cp[1]
-            if best_d2 <= r2:
-                var d = sqrt(best_d2)
-                var n = best_n
-                if n.y < Float32(0.0):
-                    n = -n
-                scratch.np.cands.append(NarrowContactPoint(best_cp, n, cap_radius - d, UInt32(scratch.np.tri_ids[i])))
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `HeightfieldCollider.collide_capsule_into` (#038)."""
+        return hf.collide_capsule_into(cap_a, cap_b, cap_radius, scratch.np)
 
     @staticmethod
     def _collide_hf_box_scratch(
@@ -5676,31 +5483,8 @@ struct PhysicsWorld(Resource, Movable):
         b_half: Vec3,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc OBB vs HeightfieldCollider reusing scratch buffers."""
-        var m = ContactManifold()
-        var axes = get_box_axes(b_rot)
-        var wx = abs(axes[0].x) * b_half.x + abs(axes[1].x) * b_half.y + abs(axes[2].x) * b_half.z
-        var wy = abs(axes[0].y) * b_half.x + abs(axes[1].y) * b_half.y + abs(axes[2].y) * b_half.z
-        var wz = abs(axes[0].z) * b_half.x + abs(axes[1].z) * b_half.y + abs(axes[2].z) * b_half.z
-        var ext = Vec3(wx, wy, wz)
-        scratch.tris.clear()
-        scratch.np.tri_ids.clear()
-        hf._query_aabb_triangles(b_pos - ext, b_pos + ext, scratch.tris, scratch.np.tri_ids)
-        if len(scratch.tris) == 0:
-            return m^
-        var inv_q = b_rot.conjugate()
-        scratch.np.cands.clear()
-        for i in range(len(scratch.tris)):
-            ref tri = scratch.tris[i]
-            var lv0 = inv_q.rotate(tri.v0 - b_pos)
-            var lv1 = inv_q.rotate(tri.v1 - b_pos)
-            var lv2 = inv_q.rotate(tri.v2 - b_pos)
-            var ln = inv_q.rotate(tri.normal)
-            Bvh8MeshCollider._collide_local_box_tri(
-                b_half, lv0, lv1, lv2, ln, tri.active_edges, b_pos, b_rot, scratch.np.tri_ids[i], scratch.np.cands
-            )
-        reduce_manifold_candidates(m, scratch.np.cands)
-        return m^
+        """Delegates directly to zero-alloc `HeightfieldCollider.collide_box_into` (#038)."""
+        return hf.collide_box_into(b_pos, b_rot, b_half, scratch.np)
 
     @staticmethod
     def _collide_hf_convex_scratch(
@@ -5712,44 +5496,10 @@ struct PhysicsWorld(Resource, Movable):
         mut hint_a: Int,
         mut scratch: _WorldNarrowphaseScratch,
     ) -> ContactManifold:
-        """Zero-alloc ConvexHull vs HeightfieldCollider persisting `hint_a` across all triangles."""
-        var m = ContactManifold()
-        if len(hull.vertices) == 0:
-            return m^
-        var spec = max(Float32(0.0), speculative_dist)
-        var wmin = Vec3(1.0e30, 1.0e30, 1.0e30)
-        var wmax = Vec3(-1.0e30, -1.0e30, -1.0e30)
-        for i in range(len(hull.vertices)):
-            var wp = h_pos + h_rot.rotate(hull.vertices[i])
-            if wp.x < wmin.x: wmin.x = wp.x
-            if wp.y < wmin.y: wmin.y = wp.y
-            if wp.z < wmin.z: wmin.z = wp.z
-            if wp.x > wmax.x: wmax.x = wp.x
-            if wp.y > wmax.y: wmax.y = wp.y
-            if wp.z > wmax.z: wmax.z = wp.z
-        var pad = Vec3(spec, spec, spec)
-        scratch.tris.clear()
-        scratch.np.tri_ids.clear()
-        hf._query_aabb_triangles(wmin - pad, wmax + pad, scratch.tris, scratch.np.tri_ids)
-        if len(scratch.tris) == 0:
-            return m^
-        scratch.np.cands.clear()
-        for i in range(len(scratch.tris)):
-            ref tri = scratch.tris[i]
-            var hint_b = 0
-            var tm = collide_convex_triangle_cached(
-                hull, h_pos, h_rot, tri.v0, tri.v1, tri.v2, hint_a, hint_b, 0, -1, spec
-            )
-            if tm.has_collision:
-                for pi in range(tm.count):
-                    var cp = tm.get_point(pi)
-                    var n_out = -cp.normal
-                    if abs(n_out.dot(tri.normal)) > Float32(0.45):
-                        n_out = tri.normal
-                    elif n_out.y < Float32(0.0):
-                        n_out = -n_out
-                    scratch.np.cands.append(NarrowContactPoint(cp.point, n_out, cp.depth, UInt32(scratch.np.tri_ids[i] * 8 + pi)))
-        reduce_manifold_candidates(m, scratch.np.cands)
+        """Delegates directly to zero-alloc `HeightfieldCollider.collide_convex_into`, syncing `hint_a` (#038)."""
+        scratch.np.hint_a = hint_a
+        var m = hf.collide_convex_into(hull, h_pos, h_rot, scratch.np, speculative_dist)
+        hint_a = scratch.np.hint_a
         return m^
 
     def _support_terrain_contacts_scratch(
@@ -6582,11 +6332,11 @@ struct PhysicsWorld(Resource, Movable):
         vel_b: Vec3,
         ang_vel_b: Vec3,
         dt: Float32,
+        mut scratch: NarrowphaseScratch,
         max_toi: Float32,
     ) -> RcaHit:
-        """Routes a single stack `SupportShape` against any obstacle shape (convex core,
-        compound children, BVH8 mesh leaf triangles, or heightfield leaf triangles) through
-        unified `swept_support_rca`."""
+        """Zero-alloc RCA sweep routing a single stack `SupportShape` against any obstacle shape
+        (convex core, compound children, BVH8 mesh leaves, or heightfield leaves) reusing `scratch`."""
         ref ob = self.bodies[obstacle_slot]
         if ob.shape == BODY_SHAPE_MESH_BVH8:
             if ob.shape_index < 0 or ob.shape_index >= len(self.meshes):
@@ -6596,7 +6346,7 @@ struct PhysicsWorld(Resource, Movable):
             var l_rot = (inv_q * rot_a0).normalized()
             var l_vel = inv_q.rotate(vel_a - vel_b)
             var l_ang = inv_q.rotate(ang_vel_a)
-            var sh = self.meshes[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, dt, max_toi)
+            var sh = self.meshes[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
             if not sh.hit:
                 return RcaHit.miss()
             var wp = ob.pos + ob.rot.rotate(sh.point)
@@ -6610,7 +6360,7 @@ struct PhysicsWorld(Resource, Movable):
             var l_rot = (inv_q * rot_a0).normalized()
             var l_vel = inv_q.rotate(vel_a - vel_b)
             var l_ang = inv_q.rotate(ang_vel_a)
-            var sh = self.heightfields[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, dt, max_toi)
+            var sh = self.heightfields[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
             if not sh.hit:
                 return RcaHit.miss()
             var wp = ob.pos + ob.rot.rotate(sh.point)
@@ -6643,6 +6393,25 @@ struct PhysicsWorld(Resource, Movable):
             dt, Float32(1.5e-3), 64, max_toi,
         )
 
+    def _sweep_support_vs_body_rca(
+        self,
+        shape_a: SupportShape,
+        pos_a0: Vec3,
+        rot_a0: Quat,
+        vel_a: Vec3,
+        ang_vel_a: Vec3,
+        obstacle_slot: Int,
+        vel_b: Vec3,
+        ang_vel_b: Vec3,
+        dt: Float32,
+        max_toi: Float32,
+    ) -> RcaHit:
+        var scratch = NarrowphaseScratch()
+        return self._sweep_support_vs_body_rca(
+            shape_a, pos_a0, rot_a0, vel_a, ang_vel_a,
+            obstacle_slot, vel_b, ang_vel_b, dt, scratch, max_toi,
+        )
+
     def _sweep_pair_rca(
         self,
         mover_slot: Int,
@@ -6652,10 +6421,10 @@ struct PhysicsWorld(Resource, Movable):
         vel_b: Vec3,
         ang_vel_b: Vec3,
         dt: Float32,
+        mut scratch: NarrowphaseScratch,
         max_toi: Float32 = Float32(1.0),
     ) -> RcaHit:
-        """Unified bilateral RCA sweep for ALL shape combinations (convex cores, compound
-        children, BVH8 mesh leaves, and heightfield leaves) via `swept_support_rca`."""
+        """Zero-alloc unified bilateral RCA sweep for ALL shape combinations reusing `scratch`."""
         ref a = self.bodies[mover_slot]
         if a.shape == BODY_SHAPE_COMPOUND:
             if a.shape_index < 0 or a.shape_index >= len(self.compounds):
@@ -6670,7 +6439,7 @@ struct PhysicsWorld(Resource, Movable):
                 var sa = self._child_as_support(ch)
                 var h = self._sweep_support_vs_body_rca(
                     sa, wp_wr[0], wp_wr[1], ch_vel, ang_vel_a,
-                    obstacle_slot, vel_b, ang_vel_b, dt, cur_max,
+                    obstacle_slot, vel_b, ang_vel_b, dt, scratch, cur_max,
                 )
                 if h.hit and h.toi < cur_max:
                     best = h
@@ -6679,7 +6448,25 @@ struct PhysicsWorld(Resource, Movable):
         var sa = self._body_as_support(mover_slot)
         return self._sweep_support_vs_body_rca(
             sa, a.pos, a.rot, vel_a, ang_vel_a,
-            obstacle_slot, vel_b, ang_vel_b, dt, max_toi,
+            obstacle_slot, vel_b, ang_vel_b, dt, scratch, max_toi,
+        )
+
+    def _sweep_pair_rca(
+        self,
+        mover_slot: Int,
+        obstacle_slot: Int,
+        vel_a: Vec3,
+        ang_vel_a: Vec3,
+        vel_b: Vec3,
+        ang_vel_b: Vec3,
+        dt: Float32,
+        max_toi: Float32 = Float32(1.0),
+    ) -> RcaHit:
+        """Unified bilateral RCA sweep for ALL shape combinations (convex cores, compound
+        children, BVH8 mesh leaves, and heightfield leaves) via `swept_support_rca`."""
+        var scratch = NarrowphaseScratch()
+        return self._sweep_pair_rca(
+            mover_slot, obstacle_slot, vel_a, ang_vel_a, vel_b, ang_vel_b, dt, scratch, max_toi
         )
 
     def _cast_angular_ccd(
@@ -6848,6 +6635,7 @@ struct PhysicsWorld(Resource, Movable):
         var rem_frac = max(Float32(0.0), min(Float32(1.0), initial_rem_frac))
         var last_hit_slot = first_hit_slot
         var last_n = first_sep_normal.normalized()
+        var np_scratch = NarrowphaseScratch()
         for _bounce in range(2):
             if rem_frac <= Float32(0.05):
                 break
@@ -6883,7 +6671,7 @@ struct PhysicsWorld(Resource, Movable):
                     var s2_isl = body_to_island[s2] if s2 < len(body_to_island) else -1
                     if s2_isl >= 0 and s2_isl != isl_i:
                         continue
-                var rca2 = self._sweep_pair_rca(body_slot, s2, v_next, w_next, Vec3(), Vec3(), dt_rem, toi2)
+                var rca2 = self._sweep_pair_rca(body_slot, s2, v_next, w_next, Vec3(), Vec3(), dt_rem, np_scratch, toi2)
                 if rca2.hit and rca2.toi < toi2:
                     toi2 = rca2.toi
                     n2 = rca2.normal
@@ -7007,30 +6795,18 @@ struct PhysicsWorld(Resource, Movable):
                             angle_axis(rot_b_angle * best_toi, rot_b_axis) * self.bodies[best_slot].rot
                         ).normalized()
                 self._apply_ccd_impulse_impl(i, best_slot, best_point, best_normal, parallel_mode, wake_slots)
+                # Full angular `1 - best_toi` bounce/slide continuation on BOTH static and dynamic hits (#039)
+                self._continue_ccd_body_bounce(
+                    i, best_slot, best_normal, rem_frac, r_core, True,
+                    isl_i, body_to_island, dt, parallel_mode,
+                    cands2, ccd_pos_scale, wake_slots, defer_impulses,
+                )
                 if best_is_dyn:
-                    # Symmetric bilateral `1 - best_toi` continuation for both spinning mover & dynamic partner (#039)
-                    self._continue_ccd_body_bounce(
-                        i, best_slot, best_normal, rem_frac, r_core, True,
-                        isl_i, body_to_island, dt, parallel_mode,
-                        cands2, ccd_pos_scale, wake_slots, defer_impulses,
-                    )
                     self._continue_ccd_body_bounce(
                         best_slot, i, -best_normal, rem_frac, r_core_all[best_slot], True,
                         isl_i, body_to_island, dt, parallel_mode,
                         cands2, ccd_pos_scale, wake_slots, defer_impulses,
                     )
-                elif best_toi > Float32(0.05):
-                    # Preserve exact angular impact pose against static obstacles at `best_toi`
-                    ccd_pos_scale[i] = Float32(0.0)
-                else:
-                    var v_post_len = self.bodies[i].linear_vel.length()
-                    var w_post_len = self.bodies[i].angular_vel.length()
-                    var post_travel = (v_post_len + w_post_len * self.bodies[i].radius) * dt
-                    var safe_travel = max(Float32(0.005), r_core * Float32(0.5))
-                    var scale = rem_frac
-                    if post_travel * scale > safe_travel:
-                        scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
-                    ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
             else:
                 var impact_pos = p0 + step_vec * best_toi
                 var tgt_p0 = self.bodies[best_slot].pos
@@ -7246,15 +7022,20 @@ struct PhysicsWorld(Resource, Movable):
             _ = len(pair_has_hit)
             _ = len(pair_events)
         else:
+            var np_scratch = NarrowphaseScratch()
             for ck in range(n_cand):
                 var mover = cand_a[ck]
                 var obstacle = cand_b[ck]
                 var tgt_awake = self.bodies[obstacle].awake and not self.bodies[obstacle].is_static
                 var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
-                var wb = w_eff_all[obstacle] if tgt_awake else Vec3()
+                var wb = (
+                    (axis_all[obstacle] * (angle_all[obstacle] * inv_dt))
+                    if (tgt_awake and is_ang_fast[obstacle])
+                    else (w_eff_all[obstacle] if tgt_awake else Vec3())
+                )
                 var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
                 var rca = self._sweep_pair_rca(
-                    mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, Float32(1.0)
+                    mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, np_scratch, Float32(1.0)
                 )
                 if not rca.hit:
                     continue
@@ -7274,7 +7055,7 @@ struct PhysicsWorld(Resource, Movable):
                         rca.point.x, rca.point.y, rca.point.z,
                         rca.normal.x, rca.normal.y, rca.normal.z,
                         tgt_delta.x, tgt_delta.y, tgt_delta.z,
-                        is_ang_fast[mover],
+                        is_ang_fast[mover] or (tgt_awake and is_ang_fast[obstacle]),
                     )
                 )
 
@@ -9169,6 +8950,30 @@ struct PhysicsWorld(Resource, Movable):
         for ti in range(len(self.tet_meshes)):
             self.tet_meshes[ti].serialize(w)
 
+        # 11. Deterministic GJK support-hint cache & Featherstone warm-start caches (WORLD_BLOB_VERSION >= 8) (#038/#040)
+        var hint_keys = List[Int](capacity=len(self._gjk_hints))
+        var hint_vals = List[Int](capacity=len(self._gjk_hints))
+        for kv in self._gjk_hints.items():
+            hint_keys.append(kv.key)
+            hint_vals.append(kv.value)
+        var hint_order = stable_order(hint_keys)
+        w.integer(len(hint_order))
+        for hi in range(len(hint_order)):
+            var idx = hint_order[hi]
+            w.integer(hint_keys[idx])
+            w.integer(hint_vals[idx])
+
+        w.integer(len(self._artic_workspaces))
+        for wi in range(len(self._artic_workspaces)):
+            ref ws = self._artic_workspaces[wi]
+            var n_w = min(len(ws.warm_prev_keys), len(ws.warm_prev_imp))
+            w.integer(n_w)
+            for k in range(n_w):
+                w.integer(ws.warm_prev_keys[k])
+                w.u64(bitcast[DType.uint64](ws.warm_prev_imp[k].x))
+                w.u64(bitcast[DType.uint64](ws.warm_prev_imp[k].y))
+                w.u64(bitcast[DType.uint64](ws.warm_prev_imp[k].z))
+
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -9507,6 +9312,34 @@ struct PhysicsWorld(Resource, Movable):
                 raise Error("physics world blob: invalid tet mesh count")
             for _ in range(n_tm):
                 self.tet_meshes.append(TetMesh.deserialize(r))
+
+        self._gjk_hints.clear()
+        for wi in range(len(self._artic_workspaces)):
+            self._artic_workspaces[wi].clear_warm_cache()
+        if ver >= 8:
+            var n_hints = r.integer()
+            if r.failed or n_hints < 0 or n_hints > (1 << 16):
+                raise Error("physics world blob: invalid gjk_hints count")
+            for _ in range(n_hints):
+                var hk = r.integer()
+                var hv = r.integer()
+                self._gjk_hints[hk] = hv
+            var n_ws = r.integer()
+            if r.failed or n_ws < 0 or n_ws > (1 << 14):
+                raise Error("physics world blob: invalid articulation workspace count")
+            while len(self._artic_workspaces) < n_ws:
+                self._artic_workspaces.append(FeatherstoneWorkspace())
+            for wi in range(n_ws):
+                var n_we = r.integer()
+                if r.failed or n_we < 0 or n_we > (1 << 14):
+                    raise Error("physics world blob: invalid articulation warm-cache count")
+                for _ in range(n_we):
+                    var wk = r.integer()
+                    var wx = bitcast[DType.float64](r.u64())
+                    var wy = bitcast[DType.float64](r.u64())
+                    var wz = bitcast[DType.float64](r.u64())
+                    self._artic_workspaces[wi].warm_prev_keys.append(wk)
+                    self._artic_workspaces[wi].warm_prev_imp.append(Vec3d(wx, wy, wz))
 
         r.leave()
 

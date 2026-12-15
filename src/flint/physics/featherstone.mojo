@@ -23,13 +23,17 @@ from flint.physics.articulation import (
 
 @fieldwise_init
 struct ArticulatedContact(Copyable, ImplicitlyCopyable, Movable):
-    """Single contact constraint between an articulation link and a `PhysicsWorld` body."""
+    """Single contact constraint between an articulation link and either a `PhysicsWorld` body
+    (`link_idx_b < 0`) or a second link of the same articulation (`link_idx_b >= 0`, bilateral
+    `J_a - J_b` self-collision)."""
     var link_idx: Int
+    var link_idx_b: Int
     var body_slot: Int
     var b_is_static: Bool
     var b_inv_mass: Float64
     var point_w: Vec3d
     var point_local: Vec3d
+    var point_local_b: Vec3d
     var normal_out: Vec3d
     var t1: Vec3d
     var t2: Vec3d
@@ -45,6 +49,7 @@ struct ArticulatedContact(Copyable, ImplicitlyCopyable, Movable):
     var lambda_t1: Float64
     var lambda_t2: Float64
     var inv_pt_weight: Float64
+    var warm_key: Int
 
     def net_world_impulse(self) -> Vec3d:
         return self.normal_out * self.lambda_n + self.t1 * self.lambda_t1 + self.t2 * self.lambda_t2
@@ -92,6 +97,16 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     var cand_slots: List[Int]
     var solve_count: Int
     var aba_ws_calls: Int
+    # Preallocated generalized state snapshots for zero-alloc drive torque recording (#040)
+    var q_prev: List[Float64]
+    var qd_prev: List[Float64]
+    # Impulse warm-start cache keyed by `(link_idx, link_idx_b / body_slot, ordinal)` (#040)
+    var warm_prev_keys: List[Int]
+    var warm_prev_imp: List[Vec3d]
+    var warm_cur_keys: List[Int]
+    var warm_cur_imp: List[Vec3d]
+    var warm_start_hits: Int
+    var warm_start_scale: Float64
     # 18 preallocated ABA scratch buffers (zero heap allocations in Delassus assembly & step)
     var aba_qdd: List[Float64]
     var aba_x_up: List[SpatialTransform]
@@ -137,6 +152,14 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self.cand_slots = List[Int]()
         self.solve_count = 0
         self.aba_ws_calls = 0
+        self.q_prev = List[Float64]()
+        self.qd_prev = List[Float64]()
+        self.warm_prev_keys = List[Int]()
+        self.warm_prev_imp = List[Vec3d]()
+        self.warm_cur_keys = List[Int]()
+        self.warm_cur_imp = List[Vec3d]()
+        self.warm_start_hits = 0
+        self.warm_start_scale = 0.85
         self.aba_qdd = List[Float64]()
         self.aba_x_up = List[SpatialTransform]()
         self.aba_x_w = List[SpatialTransform]()
@@ -230,6 +253,43 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.qd_zero[d] = 0.0
             self.tau_zero[d] = 0.0
             self.dq_accum[d] = 0.0
+
+    def save_prev_state(mut self, art: FeatherstoneArticulation):
+        """Copies `art.q` and `art.qd` into reusable `q_prev`/`qd_prev` buffers with zero heap allocations."""
+        var nq = len(art.q)
+        if len(self.q_prev) < nq:
+            self.q_prev.resize(nq, 0.0)
+        else:
+            self.q_prev.shrink(nq)
+        for i in range(nq):
+            self.q_prev[i] = art.q[i]
+        var nqd = len(art.qd)
+        if len(self.qd_prev) < nqd:
+            self.qd_prev.resize(nqd, 0.0)
+        else:
+            self.qd_prev.shrink(nqd)
+        for i in range(nqd):
+            self.qd_prev[i] = art.qd[i]
+
+    def clear_warm_cache(mut self):
+        """Clears cached contact warm-start impulses (used on reset / rollback)."""
+        self.warm_prev_keys.clear()
+        self.warm_prev_imp.clear()
+        self.warm_cur_keys.clear()
+        self.warm_cur_imp.clear()
+
+    def _make_warm_key(self, link_idx: Int, link_idx_b: Int, body_slot: Int) -> Int:
+        var partner_tag = ((link_idx_b + 1) * 2 + 1) if link_idx_b >= 0 else ((body_slot + 1) * 2)
+        var base = ((link_idx & 0xFFFF) << 36) | ((partner_tag & 0xFFFFFF) << 12)
+        var ord_idx = 0
+        for i in range(len(self.contacts)):
+            if (
+                self.contacts[i].link_idx == link_idx
+                and self.contacts[i].link_idx_b == link_idx_b
+                and self.contacts[i].body_slot == body_slot
+            ):
+                ord_idx += 1
+        return base | (ord_idx & 0xFFF)
 
     def _aba_forward_dynamics_core(
         mut self,
@@ -636,14 +696,17 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     ):
         var local_p = self.fk[link_idx].E.mul_vec(point_w - self.fk[link_idx].r)
         var basis = _orthonormal_basis_d(normal_out)
+        var wkey = self._make_warm_key(link_idx, -1, body_slot)
         self.contacts.append(
             ArticulatedContact(
                 link_idx=link_idx,
+                link_idx_b=-1,
                 body_slot=body_slot,
                 b_is_static=b_is_static,
                 b_inv_mass=b_inv_mass,
                 point_w=point_w,
                 point_local=local_p,
+                point_local_b=Vec3d(),
                 normal_out=normal_out,
                 t1=basis[0],
                 t2=basis[1],
@@ -659,6 +722,53 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 lambda_t1=0.0,
                 lambda_t2=0.0,
                 inv_pt_weight=inv_pt_weight,
+                warm_key=wkey,
+            )
+        )
+
+    def add_self_contact(
+        mut self,
+        link_idx_a: Int,
+        link_idx_b: Int,
+        point_w: Vec3d,
+        normal_a: Vec3d,
+        depth: Float64,
+        friction: Float64,
+        restitution: Float64,
+        inv_pt_weight: Float64 = 1.0,
+    ):
+        """Appends a bilateral link-vs-link self-collision contact (`J_a - J_b`) solved directly
+        inside the coupled Delassus matrix alongside all world contacts (#040)."""
+        var local_a = self.fk[link_idx_a].E.mul_vec(point_w - self.fk[link_idx_a].r)
+        var local_b = self.fk[link_idx_b].E.mul_vec(point_w - self.fk[link_idx_b].r)
+        var basis = _orthonormal_basis_d(normal_a)
+        var wkey = self._make_warm_key(link_idx_a, link_idx_b, -1)
+        self.contacts.append(
+            ArticulatedContact(
+                link_idx=link_idx_a,
+                link_idx_b=link_idx_b,
+                body_slot=-1,
+                b_is_static=True,
+                b_inv_mass=0.0,
+                point_w=point_w,
+                point_local=local_a,
+                point_local_b=local_b,
+                normal_out=normal_a,
+                t1=basis[0],
+                t2=basis[1],
+                depth=depth,
+                friction=friction,
+                restitution=restitution,
+                b_arm=Vec3(),
+                b_vel=Vec3d(),
+                b_inv_eff_n=0.0,
+                b_inv_eff_t1=0.0,
+                b_inv_eff_t2=0.0,
+                lambda_n=0.0,
+                lambda_t1=0.0,
+                lambda_t2=0.0,
+                inv_pt_weight=inv_pt_weight,
+                warm_key=wkey,
             )
         )
 
@@ -701,13 +811,16 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         pgs_iters: Int = 8,
     ) -> Int:
         """Computes the articulated Delassus matrix `G = J M(q)^{-1} J^T + W_body` once for
-        all `K` collected contacts, runs `pgs_iters` coupled Projected Gauss-Seidel normal +
-        Coulomb friction impulse sweeps, updates `art.qd` & `self.v_links` in-place, and
-        accumulates compliance/Baumgarte stabilization wrenches into `self.step_ext`.
-        Returns the number of solved contacts."""
+        all `K` collected contacts (including bilateral `J_a - J_b` self-collisions), warm-starts
+        impulses from the previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`,
+        runs `pgs_iters` coupled Projected Gauss-Seidel normal + Coulomb friction impulse sweeps,
+        updates `art.qd` & `self.v_links` in-place, and accumulates stabilization wrenches into
+        `self.step_ext`. Returns the number of solved contacts."""
         var k = len(self.contacts)
         var dof = art.total_dof
         if k == 0 or dof == 0:
+            self.warm_prev_keys.clear()
+            self.warm_prev_imp.clear()
             return 0
         var n_links = len(art.links)
         self._ensure_contact_buffers(k, dof)
@@ -717,67 +830,121 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         # 1. Compute unit-impulse ABA responses M(q)^{-1} J_c^T ONCE per contact step
         for c in range(k):
             var li = self.contacts[c].link_idx
+            var lib = self.contacts[c].link_idx_b
             var pw = self.contacts[c].point_w
             var n_out = self.contacts[c].normal_out
             var t1 = self.contacts[c].t1
             var t2 = self.contacts[c].t2
+            var inv_m_fallback = 1.0 / max(0.25, art.links[li].inertia.mass)
+            if lib >= 0 and lib < n_links:
+                inv_m_fallback += 1.0 / max(0.25, art.links[lib].inertia.mass)
 
-            # Initial relative velocity at contact c
+            # Initial relative velocity at contact c (bilateral v_a - v_b for self-collision)
             var v_link = art.link_point_world_velocity(li, self.contacts[c].point_local, self.fk, self.v_links)
-            var v_rel = v_link - self.contacts[c].b_vel
+            var v_b = (
+                art.link_point_world_velocity(lib, self.contacts[c].point_local_b, self.fk, self.v_links)
+                if lib >= 0
+                else self.contacts[c].b_vel
+            )
+            var v_rel = v_link - v_b
             self.init_vn[c] = v_rel.dot(n_out)
             self.init_vt1[c] = v_rel.dot(t1)
             self.init_vt2[c] = v_rel.dot(t2)
 
-            # Normal unit test-impulse response (zero-alloc via workspace ABA scratch)
+            # Normal bilateral unit test-impulse response (J_a - J_b)^T (zero-alloc ABA scratch)
             self.unit_forces[li] = SpatialVec6(pw.cross(n_out), n_out)
+            if lib >= 0:
+                self.unit_forces[lib] = SpatialVec6(pw.cross(-n_out), -n_out)
             self._aba_unit_impulse_ws(art)
             for d in range(dof):
                 self.contact_dq_n[c * dof + d] = self.aba_qdd[d]
             self._propagate_dq_to_dv(art, 0, c * dof)
             for r in range(k):
                 var r_li = self.contacts[r].link_idx
+                var r_lib = self.contacts[r].link_idx_b
                 var dv_r = art.link_point_world_velocity(r_li, self.contacts[r].point_local, self.fk, self.dv_links)
+                if r_lib >= 0:
+                    dv_r = dv_r - art.link_point_world_velocity(r_lib, self.contacts[r].point_local_b, self.fk, self.dv_links)
                 var g_rn = dv_r.dot(self.contacts[r].normal_out)
                 if r == c:
                     if g_rn < 1.0e-8:
-                        g_rn = 1.0 / max(0.25, art.links[li].inertia.mass)
+                        g_rn = inv_m_fallback
                     g_rn += self.contacts[r].b_inv_eff_n
                 self.delassus_nn[r * k + c] = g_rn
 
-            # Tangent-1 unit test-impulse response (zero-alloc via workspace ABA scratch)
+            # Tangent-1 bilateral unit test-impulse response
             self.unit_forces[li] = SpatialVec6(pw.cross(t1), t1)
+            if lib >= 0:
+                self.unit_forces[lib] = SpatialVec6(pw.cross(-t1), -t1)
             self._aba_unit_impulse_ws(art)
             for d in range(dof):
                 self.contact_dq_t1[c * dof + d] = self.aba_qdd[d]
             self._propagate_dq_to_dv(art, 1, c * dof)
             for r in range(k):
                 var r_li = self.contacts[r].link_idx
+                var r_lib = self.contacts[r].link_idx_b
                 var dv_r = art.link_point_world_velocity(r_li, self.contacts[r].point_local, self.fk, self.dv_links)
+                if r_lib >= 0:
+                    dv_r = dv_r - art.link_point_world_velocity(r_lib, self.contacts[r].point_local_b, self.fk, self.dv_links)
                 self.delassus_nt1[r * k + c] = dv_r.dot(self.contacts[r].normal_out)
                 if r == c:
                     var g_t1 = dv_r.dot(t1)
                     if g_t1 < 1.0e-8:
-                        g_t1 = 1.0 / max(0.25, art.links[li].inertia.mass)
+                        g_t1 = inv_m_fallback
                     self.delassus_t1t1[c] = g_t1 + self.contacts[c].b_inv_eff_t1
 
-            # Tangent-2 unit test-impulse response (zero-alloc via workspace ABA scratch)
+            # Tangent-2 bilateral unit test-impulse response
             self.unit_forces[li] = SpatialVec6(pw.cross(t2), t2)
+            if lib >= 0:
+                self.unit_forces[lib] = SpatialVec6(pw.cross(-t2), -t2)
             self._aba_unit_impulse_ws(art)
             for d in range(dof):
                 self.contact_dq_t2[c * dof + d] = self.aba_qdd[d]
             self._propagate_dq_to_dv(art, 2, c * dof)
             for r in range(k):
                 var r_li = self.contacts[r].link_idx
+                var r_lib = self.contacts[r].link_idx_b
                 var dv_r = art.link_point_world_velocity(r_li, self.contacts[r].point_local, self.fk, self.dv_links)
+                if r_lib >= 0:
+                    dv_r = dv_r - art.link_point_world_velocity(r_lib, self.contacts[r].point_local_b, self.fk, self.dv_links)
                 self.delassus_nt2[r * k + c] = dv_r.dot(self.contacts[r].normal_out)
                 if r == c:
                     var g_t2 = dv_r.dot(t2)
                     if g_t2 < 1.0e-8:
-                        g_t2 = 1.0 / max(0.25, art.links[li].inertia.mass)
+                        g_t2 = inv_m_fallback
                     self.delassus_t2t2[c] = g_t2 + self.contacts[c].b_inv_eff_t2
 
             self.unit_forces[li] = SpatialVec6()
+            if lib >= 0:
+                self.unit_forces[lib] = SpatialVec6()
+
+        # 1.5. Warm-start PGS impulses from previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`
+        var n_prev_warm = len(self.warm_prev_keys)
+        if n_prev_warm > 0 and self.warm_start_scale > 0.0:
+            for c in range(k):
+                var wkey = self.contacts[c].warm_key
+                for wi in range(n_prev_warm):
+                    if self.warm_prev_keys[wi] == wkey:
+                        var j_prev = self.warm_prev_imp[wi] * self.warm_start_scale
+                        var ln0 = max(0.0, j_prev.dot(self.contacts[c].normal_out))
+                        var lt1_0 = j_prev.dot(self.contacts[c].t1)
+                        var lt2_0 = j_prev.dot(self.contacts[c].t2)
+                        var mu0 = self.contacts[c].friction
+                        if mu0 > 0.0 and ln0 > 0.0:
+                            var max_lt0 = mu0 * ln0
+                            var lt_n0 = sqrt(lt1_0 * lt1_0 + lt2_0 * lt2_0)
+                            if lt_n0 > max_lt0 and lt_n0 > 1.0e-12:
+                                var s0 = max_lt0 / lt_n0
+                                lt1_0 *= s0
+                                lt2_0 *= s0
+                        else:
+                            lt1_0 = 0.0
+                            lt2_0 = 0.0
+                        self.contacts[c].lambda_n = ln0
+                        self.contacts[c].lambda_t1 = lt1_0
+                        self.contacts[c].lambda_t2 = lt2_0
+                        self.warm_start_hits += 1
+                        break
 
         # 2. Iterative Projected Gauss-Seidel (PGS) solve over the articulated Delassus matrix
         var safe_h = max(1.0e-4, sub_h)
@@ -826,7 +993,9 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     self.contacts[c].lambda_t1 = 0.0
                     self.contacts[c].lambda_t2 = 0.0
 
-        # 3. Apply converged generalized impulses to `art.qd`, refresh `v_links`, and add steady support wrenches
+        # 3. Apply converged generalized impulses to `art.qd`, refresh `v_links`, add steady support wrenches & cache warm impulses
+        self.warm_cur_keys.clear()
+        self.warm_cur_imp.clear()
         for c in range(k):
             var ln = self.contacts[c].lambda_n
             var lt1 = self.contacts[c].lambda_t1
@@ -838,14 +1007,24 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     + self.contact_dq_t1[base + d] * lt1
                     + self.contact_dq_t2[base + d] * lt2
                 )
+            if ln > 1.0e-9:
+                self.warm_cur_keys.append(self.contacts[c].warm_key)
+                self.warm_cur_imp.append(self.contacts[c].net_world_impulse())
             # Mild continuous penalty support wrench for resting contact penetration stability
             var li = self.contacts[c].link_idx
+            var lib = self.contacts[c].link_idx_b
             var diag_n = max(1.0e-6, self.delassus_nn[c * k + c])
             var eff_m = (1.0 / diag_n) * self.contacts[c].inv_pt_weight
             var f_pen = max(0.0, eff_m * (0.20 / (safe_h * safe_h)) * self.contacts[c].depth)
             if f_pen > 0.0:
                 var fw = self.contacts[c].normal_out * f_pen
-                self.step_ext[li] = self.step_ext[li] + SpatialVec6(self.contacts[c].point_w.cross(fw), fw)
+                var wrench = SpatialVec6(self.contacts[c].point_w.cross(fw), fw)
+                self.step_ext[li] = self.step_ext[li] + wrench
+                if lib >= 0:
+                    self.step_ext[lib] = self.step_ext[lib] - wrench
+
+        swap(self.warm_prev_keys, self.warm_cur_keys)
+        swap(self.warm_prev_imp, self.warm_cur_imp)
 
         for d in range(dof):
             art.qd[d] += self.dq_accum[d]

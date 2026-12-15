@@ -19,9 +19,11 @@ from flint.physics.solver_bodies import F8, I8, LANES
 from flint.physics.narrowphase import (
     ContactPoint,
     ContactManifold,
+    NarrowphaseScratch,
     ConvexHull,
     SupportShape,
     collide_convex_triangle,
+    collide_convex_triangle_cached,
     reduce_manifold_candidates,
     get_box_axes,
     closest_points_segments,
@@ -1189,19 +1191,21 @@ struct Bvh8MeshCollider(Copyable, Movable):
                         stack[sp] = Int32(c_idx)
                         sp += 1
 
-    def collide_sphere(self, center: Vec3, radius: Float32) -> ContactManifold:
-        """Discrete sphere vs BVH8 mesh collision manifold (normal points outward from mesh toward sphere)."""
+    def collide_sphere_into(
+        self, center: Vec3, radius: Float32, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc discrete sphere vs BVH8 mesh collision manifold reusing `scratch`."""
         var m = ContactManifold(0, -1)
         var r_vec = Vec3(radius, radius, radius)
-        var cand_tris = List[Int]()
-        self._query_aabb_triangles(center - r_vec, center + r_vec, cand_tris)
-        if len(cand_tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_triangles(center - r_vec, center + r_vec, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return m^
 
-        var cands = List[ContactPoint]()
+        scratch.cands.clear()
         var r2 = radius * radius
-        for k in range(len(cand_tris)):
-            var ti = cand_tris[k]
+        for k in range(len(scratch.cand_tris)):
+            var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
             var cp = tri.closest_point(center)
             var diff = center - cp[0]
@@ -1212,10 +1216,15 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 if dist > Float32(1.0e-5) and diff.dot(n) < Float32(0.0):
                     n = -n
                 var depth = radius - dist
-                cands.append(ContactPoint(cp[0], n, depth, UInt32(ti)))
+                scratch.cands.append(ContactPoint(cp[0], n, depth, UInt32(ti)))
 
-        reduce_manifold_candidates(m, cands)
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
+
+    def collide_sphere(self, center: Vec3, radius: Float32) -> ContactManifold:
+        """Discrete sphere vs BVH8 mesh collision manifold (normal points outward from mesh toward sphere)."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_sphere_into(center, radius, scratch)
 
     @staticmethod
     def _segment_triangle_closest(p0: Vec3, p1: Vec3, tri: MeshTriangle) -> Tuple[Vec3, Vec3, Vec3]:
@@ -1235,7 +1244,7 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 return (hit_p, hit_p, tri.normal)
 
         # 2. Segment endpoints against triangle
-        var ends = [p0, p1]
+        var ends: Array[Vec3, 2] = [p0, p1]
         for ei in range(2):
             var cp = tri.closest_point(ends[ei])
             var d2 = (ends[ei] - cp[0]).length_squared()
@@ -1248,7 +1257,7 @@ struct Bvh8MeshCollider(Copyable, Movable):
         # 3. Triangle vertices projected onto segment
         var seg_l2 = seg.length_squared()
         if seg_l2 > Float32(1.0e-8):
-            var tverts = [tri.v0, tri.v1, tri.v2]
+            var tverts: Array[Vec3, 3] = [tri.v0, tri.v1, tri.v2]
             for vi in range(3):
                 var t_proj = max(Float32(0.0), min(Float32(1.0), (tverts[vi] - p0).dot(seg) / seg_l2))
                 var sp = p0 + seg * t_proj
@@ -1261,15 +1270,17 @@ struct Bvh8MeshCollider(Copyable, Movable):
                     best_n = cp[1]
 
         # 4. Segment against 3 triangle edges
-        var edges = [(tri.v0, tri.v1, EDGE_ACTIVE_01), (tri.v1, tri.v2, EDGE_ACTIVE_12), (tri.v2, tri.v0, EDGE_ACTIVE_20)]
+        var ev0: Array[Vec3, 3] = [tri.v0, tri.v1, tri.v2]
+        var ev1: Array[Vec3, 3] = [tri.v1, tri.v2, tri.v0]
+        var ebits: Array[UInt8, 3] = [EDGE_ACTIVE_01, EDGE_ACTIVE_12, EDGE_ACTIVE_20]
         for ei in range(3):
-            var cps = closest_points_segments(p0, p1, edges[ei][0], edges[ei][1])
+            var cps = closest_points_segments(p0, p1, ev0[ei], ev1[ei])
             var d2 = (cps[0] - cps[1]).length_squared()
             if d2 < best_d2:
                 best_d2 = d2
                 best_s = cps[0]
                 best_t = cps[1]
-                var active = (tri.active_edges & edges[ei][2]) != 0
+                var active = (tri.active_edges & ebits[ei]) != 0
                 if active and d2 > Float32(1.0e-8):
                     best_n = (cps[0] - cps[1]) * (Float32(1.0) / sqrt(d2))
                 else:
@@ -1277,20 +1288,23 @@ struct Bvh8MeshCollider(Copyable, Movable):
 
         return (best_s, best_t, best_n)
 
-    def collide_capsule(self, p0: Vec3, p1: Vec3, radius: Float32) -> ContactManifold:
-        """Discrete capsule vs BVH8 mesh collision manifold (normal points outward from mesh toward capsule)."""
+    def collide_capsule_into(
+        self, p0: Vec3, p1: Vec3, radius: Float32, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc discrete capsule vs BVH8 mesh collision manifold reusing `scratch`."""
         var m = ContactManifold(0, -1)
         var lo = Vec3(min(p0.x, p1.x) - radius, min(p0.y, p1.y) - radius, min(p0.z, p1.z) - radius)
         var hi = Vec3(max(p0.x, p1.x) + radius, max(p0.y, p1.y) + radius, max(p0.z, p1.z) + radius)
-        var cand_tris = List[Int]()
-        self._query_aabb_triangles(lo, hi, cand_tris)
-        if len(cand_tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_triangles(lo, hi, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return m^
 
-        var cands = List[ContactPoint]()
+        scratch.cands.clear()
         var r2 = radius * radius
-        for k in range(len(cand_tris)):
-            var ti = cand_tris[k]
+        var seg_ok = (p1 - p0).length_squared() > Float32(1.0e-6)
+        for k in range(len(scratch.cand_tris)):
+            var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
             # Check both endpoints for parallel lying-flat support + minimum segment-triangle point
             var cp_a = tri.closest_point(p0)
@@ -1300,16 +1314,17 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 var n = cp_a[1]
                 if dist > Float32(1.0e-5) and (p0 - cp_a[0]).dot(n) < Float32(0.0):
                     n = -n
-                cands.append(ContactPoint(cp_a[0], n, radius - dist, UInt32(ti * 4)))
+                scratch.cands.append(ContactPoint(cp_a[0], n, radius - dist, UInt32(ti * 4)))
 
-            var cp_b = tri.closest_point(p1)
-            var db2 = (p1 - cp_b[0]).length_squared()
-            if db2 <= r2 and (p1 - p0).length_squared() > Float32(1.0e-6):
-                var dist = sqrt(db2)
-                var n = cp_b[1]
-                if dist > Float32(1.0e-5) and (p1 - cp_b[0]).dot(n) < Float32(0.0):
-                    n = -n
-                cands.append(ContactPoint(cp_b[0], n, radius - dist, UInt32(ti * 4 + 1)))
+            if seg_ok:
+                var cp_b = tri.closest_point(p1)
+                var db2 = (p1 - cp_b[0]).length_squared()
+                if db2 <= r2:
+                    var dist = sqrt(db2)
+                    var n = cp_b[1]
+                    if dist > Float32(1.0e-5) and (p1 - cp_b[0]).dot(n) < Float32(0.0):
+                        n = -n
+                    scratch.cands.append(ContactPoint(cp_b[0], n, radius - dist, UInt32(ti * 4 + 1)))
 
             var st_cp = Self._segment_triangle_closest(p0, p1, tri)
             var ds2 = (st_cp[0] - st_cp[1]).length_squared()
@@ -1318,10 +1333,15 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 var n = st_cp[2]
                 if dist > Float32(1.0e-5) and (st_cp[0] - st_cp[1]).dot(n) < Float32(0.0):
                     n = -n
-                cands.append(ContactPoint(st_cp[1], n, radius - dist, UInt32(ti * 4 + 2)))
+                scratch.cands.append(ContactPoint(st_cp[1], n, radius - dist, UInt32(ti * 4 + 2)))
 
-        reduce_manifold_candidates(m, cands)
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
+
+    def collide_capsule(self, p0: Vec3, p1: Vec3, radius: Float32) -> ContactManifold:
+        """Discrete capsule vs BVH8 mesh collision manifold (normal points outward from mesh toward capsule)."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_capsule_into(p0, p1, radius, scratch)
 
     @staticmethod
     def _collide_local_box_tri(
@@ -1380,9 +1400,9 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 best_n = Vec3(0.0, 0.0, sz)
 
         # 3. Test 9 cross-product edge axes (box_axis x tri_edge)
-        var edges = [lv1 - lv0, lv2 - lv1, lv0 - lv2]
-        var ebits = [EDGE_ACTIVE_01, EDGE_ACTIVE_12, EDGE_ACTIVE_20]
-        var b_axes = [Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1)]
+        var edges: Array[Vec3, 3] = [lv1 - lv0, lv2 - lv1, lv0 - lv2]
+        var ebits: Array[UInt8, 3] = [EDGE_ACTIVE_01, EDGE_ACTIVE_12, EDGE_ACTIVE_20]
+        var b_axes: Array[Vec3, 3] = [Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1)]
 
         for ei in range(3):
             var e_active = (active_edges & ebits[ei]) != 0
@@ -1439,7 +1459,7 @@ struct Bvh8MeshCollider(Copyable, Movable):
                                 cands.append(ContactPoint(wc, wn, max(Float32(0.0), min(best_pen, pen_c)), UInt32(tri_id * 16 + corner_idx)))
 
         # Also check triangle vertices inside local box [-half, +half]
-        var tvs = [lv0, lv1, lv2]
+        var tvs: Array[Vec3, 3] = [lv0, lv1, lv2]
         for vi in range(3):
             var tv = tvs[vi]
             if abs(tv.x) <= half.x + Float32(1.0e-3) and abs(tv.y) <= half.y + Float32(1.0e-3) and abs(tv.z) <= half.z + Float32(1.0e-3):
@@ -1468,8 +1488,10 @@ struct Bvh8MeshCollider(Copyable, Movable):
             )
             cands.append(ContactPoint(box_center + box_rot.rotate(mid_l), wn, best_pen, UInt32(tri_id * 16 + 15)))
 
-    def collide_box(self, center: Vec3, rot: Quat, half_extents: Vec3) -> ContactManifold:
-        """Discrete oriented box vs BVH8 mesh collision manifold (normal points outward from mesh toward box)."""
+    def collide_box_into(
+        self, center: Vec3, rot: Quat, half_extents: Vec3, mut scratch: NarrowphaseScratch
+    ) -> ContactManifold:
+        """Zero-alloc discrete oriented box vs BVH8 mesh collision manifold reusing `scratch`."""
         var m = ContactManifold(0, -1)
         var axes = get_box_axes(rot)
         var u0 = axes[0]; var u1 = axes[1]; var u2 = axes[2]
@@ -1478,30 +1500,40 @@ struct Bvh8MeshCollider(Copyable, Movable):
         var wz = abs(u0.z) * half_extents.x + abs(u1.z) * half_extents.y + abs(u2.z) * half_extents.z
         var w_ext = Vec3(wx, wy, wz)
 
-        var cand_tris = List[Int]()
-        self._query_aabb_triangles(center - w_ext, center + w_ext, cand_tris)
-        if len(cand_tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_triangles(center - w_ext, center + w_ext, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return m^
 
         var inv_q = rot.conjugate()
-        var cands = List[ContactPoint]()
-        for k in range(len(cand_tris)):
-            var ti = cand_tris[k]
+        scratch.cands.clear()
+        for k in range(len(scratch.cand_tris)):
+            var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
             var lv0 = inv_q.rotate(tri.v0 - center)
             var lv1 = inv_q.rotate(tri.v1 - center)
             var lv2 = inv_q.rotate(tri.v2 - center)
             var ln = inv_q.rotate(tri.normal)
-            Self._collide_local_box_tri(half_extents, lv0, lv1, lv2, ln, tri.active_edges, center, rot, ti, cands)
+            Self._collide_local_box_tri(half_extents, lv0, lv1, lv2, ln, tri.active_edges, center, rot, ti, scratch.cands)
 
-        reduce_manifold_candidates(m, cands)
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
 
-    def collide_convex(
-        self, hull: ConvexHull, center: Vec3, rot: Quat, speculative_dist: Float32 = 0.0
+    def collide_box(self, center: Vec3, rot: Quat, half_extents: Vec3) -> ContactManifold:
+        """Discrete oriented box vs BVH8 mesh collision manifold (normal points outward from mesh toward box)."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_box_into(center, rot, half_extents, scratch)
+
+    def collide_convex_into(
+        self,
+        hull: ConvexHull,
+        center: Vec3,
+        rot: Quat,
+        mut scratch: NarrowphaseScratch,
+        speculative_dist: Float32 = 0.0,
     ) -> ContactManifold:
-        """Discrete + speculative ConvexHull vs BVH8 static triangle mesh collision manifold with
-        signed-dihedral active-edge normal clamping (normal points outward from mesh toward hull)."""
+        """Zero-alloc discrete + speculative ConvexHull vs BVH8 static triangle mesh collision
+        reusing `scratch` and persisting `scratch.hint_a` across candidate triangles."""
         var m = ContactManifold(0, -1)
         if len(hull.vertices) == 0 or len(self.triangles) == 0:
             return m^
@@ -1518,16 +1550,20 @@ struct Bvh8MeshCollider(Copyable, Movable):
             if wp.z > wmax.z: wmax.z = wp.z
         var pad_v = Float32(1.0e-3) + spec
         var pad = Vec3(pad_v, pad_v, pad_v)
-        var cand_tris = List[Int]()
-        self._query_aabb_triangles(wmin - pad, wmax + pad, cand_tris)
-        if len(cand_tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_triangles(wmin - pad, wmax + pad, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return m^
 
-        var cands = List[ContactPoint]()
-        for k in range(len(cand_tris)):
-            var ti = cand_tris[k]
+        scratch.cands.clear()
+        var hint_a = scratch.hint_a
+        for k in range(len(scratch.cand_tris)):
+            var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
-            var tm = collide_convex_triangle(hull, center, rot, tri.v0, tri.v1, tri.v2, 0, -1, spec)
+            var hint_b = 0
+            var tm = collide_convex_triangle_cached(
+                hull, center, rot, tri.v0, tri.v1, tri.v2, hint_a, hint_b, 0, -1, spec
+            )
             if tm.has_collision:
                 for pi in range(tm.count):
                     var cp = tm.get_point(pi)
@@ -1537,9 +1573,18 @@ struct Bvh8MeshCollider(Copyable, Movable):
                             n_out = tri.normal
                     elif n_out.dot(tri.normal) < Float32(0.0):
                         continue
-                    cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(ti * 16 + pi)))
-        reduce_manifold_candidates(m, cands)
+                    scratch.cands.append(ContactPoint(cp.point, n_out, cp.depth, UInt32(ti * 16 + pi)))
+        scratch.hint_a = hint_a
+        reduce_manifold_candidates(m, scratch.cands)
         return m^
+
+    def collide_convex(
+        self, hull: ConvexHull, center: Vec3, rot: Quat, speculative_dist: Float32 = 0.0
+    ) -> ContactManifold:
+        """Discrete + speculative ConvexHull vs BVH8 static triangle mesh collision manifold with
+        signed-dihedral active-edge normal clamping (normal points outward from mesh toward hull)."""
+        var scratch = NarrowphaseScratch()
+        return self.collide_convex_into(hull, center, rot, scratch, speculative_dist)
 
     def sweep_support(
         self,
@@ -1548,11 +1593,12 @@ struct Bvh8MeshCollider(Copyable, Movable):
         rot0: Quat,
         vel: Vec3,
         ang_vel: Vec3,
+        mut scratch: NarrowphaseScratch,
         dt: Float32 = Float32(1.0),
         max_t: Float32 = Float32(1.0),
     ) -> SweepHit:
         """Zero-alloc continuous rotating + translating RCA sweep of any `SupportShape`
-        against this BVH8 static mesh via `swept_support_rca` over leaf triangle proxies."""
+        against this BVH8 static mesh via `swept_support_rca` reusing `scratch.cand_tris`."""
         var best = SweepHit()
         best.toi = max_t
         if not shape.is_valid() or len(self.triangles) == 0 or dt <= Float32(0.0):
@@ -1563,13 +1609,13 @@ struct Bvh8MeshCollider(Copyable, Movable):
         var p1 = pos0 + move
         var wmin = Vec3(min(pos0.x, p1.x) - r_bound, min(pos0.y, p1.y) - r_bound, min(pos0.z, p1.z) - r_bound)
         var wmax = Vec3(max(pos0.x, p1.x) + r_bound, max(pos0.y, p1.y) + r_bound, max(pos0.z, p1.z) + r_bound)
-        var cand_tris = List[Int]()
-        self._query_aabb_triangles(wmin, wmax, cand_tris)
-        if len(cand_tris) == 0:
+        scratch.cand_tris.clear()
+        self._query_aabb_triangles(wmin, wmax, scratch.cand_tris)
+        if len(scratch.cand_tris) == 0:
             return best
 
-        for k in range(len(cand_tris)):
-            var ti = cand_tris[k]
+        for k in range(len(scratch.cand_tris)):
+            var ti = scratch.cand_tris[k]
             ref tri = self.triangles[ti]
             var tri_shape = SupportShape.triangle(tri.v0, tri.v1, tri.v2)
             var rca = swept_support_rca(
@@ -1584,6 +1630,20 @@ struct Bvh8MeshCollider(Copyable, Movable):
                 best.normal = tri.normal if rca.normal.dot(tri.normal) >= Float32(0.0) else rca.normal
                 best.triangle_index = ti
         return best
+
+    def sweep_support(
+        self,
+        shape: SupportShape,
+        pos0: Vec3,
+        rot0: Quat,
+        vel: Vec3,
+        ang_vel: Vec3,
+        dt: Float32 = Float32(1.0),
+        max_t: Float32 = Float32(1.0),
+    ) -> SweepHit:
+        """Continuous rotating + translating RCA sweep of any `SupportShape` against this BVH8 mesh."""
+        var scratch = NarrowphaseScratch()
+        return self.sweep_support(shape, pos0, rot0, vel, ang_vel, scratch, dt, max_t)
 
     def sweep_convex(
         self,
