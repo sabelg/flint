@@ -216,6 +216,7 @@ def test_web_bridge_gateway_all_five_fixes() raises:
 
     var code = RoomCode.from_seed(UInt64(0x99887766))
     var code_str = code.to_string()
+    _ = relay.provision_room(code, max_peers=16)
 
     # Bug 3: Connect 10 virtual browser clients (>7!) to same room -> verify ZERO peer_id collisions
     var slots = List[Int]()

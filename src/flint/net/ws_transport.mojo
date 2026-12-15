@@ -52,9 +52,12 @@ from flint.net.relay import (
 )
 from flint.net.room import (
     ROOM_CTRL_HEADER_BYTES,
+    ROOM_CTRL_MAC_BYTES,
     ROOM_MSG_JOIN,
     ROOM_WIRE_MAGIC,
     RoomCode,
+    room_ctrl_envelope_mac,
+    room_relay_build_register_packet,
 )
 from flint.net.socket_udp import (
     CURRENT_SOCK_OS,
@@ -1583,24 +1586,39 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 return candidate
         return 1
 
-    def _send_udp_register(mut self, tok: UInt64, peer_id: Int, join_token: UInt32 = 0):
-        """Registers the bridged browser peer with the native relay so return UDP traffic routes back."""
+    def _send_udp_register(
+        mut self,
+        tok: UInt64,
+        peer_id: Int,
+        join_token: UInt32 = 0,
+        code_opt: Optional[RoomCode] = None,
+    ):
+        """Registers the bridged browser peer with the native relay so return UDP traffic routes back.
+        When `code_opt` is provided, signs both `RELAY_FLAG_REGISTER` and `ROOM_MSG_JOIN` with HMAC-SHA256 (`#094`)."""
         self.seq += 1
-        var hdr = RelayForwardHeader(
-            session_token=tok,
-            src_peer=peer_id,
-            dst_peer=0,
-            flags=RELAY_FLAG_REGISTER,
-            seq=self.seq,
-            hop_ttl=1,
-        )
-        var reg = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES)
-        hdr.write_into(reg)
-        _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
-        _ = len(reg)
+        var reg_nonce = UInt64(self.seq) * UInt64(2) - UInt64(1)
+        if code_opt:
+            var reg = room_relay_build_register_packet(
+                code_opt.value(), peer_id, reg_nonce, seq=self.seq
+            )
+            _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
+            _ = len(reg)
+        else:
+            var hdr = RelayForwardHeader(
+                session_token=tok,
+                src_peer=peer_id,
+                dst_peer=0,
+                flags=RELAY_FLAG_REGISTER,
+                seq=self.seq,
+                hop_ttl=1,
+            )
+            var reg = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES)
+            hdr.write_into(reg)
+            _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
+            _ = len(reg)
 
-        # Also send ROOM_MSG_JOIN with authenticated join_token for RoomDirectoryRelay compatibility
-        var join_pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES)
+        # Also send ROOM_MSG_JOIN with authenticated join_token (and HMAC trailer when RoomCode is known)
+        var join_pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 40)
         join_pkt.append(UInt8(ROOM_WIRE_MAGIC & 0xFF))
         join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 8) & 0xFF))
         join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 16) & 0xFF))
@@ -1615,6 +1633,14 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         join_pkt.append(UInt8((join_token >> 8) & 0xFF))
         join_pkt.append(UInt8((join_token >> 16) & 0xFF))
         join_pkt.append(UInt8((join_token >> 24) & 0xFF))
+        if code_opt:
+            var join_nonce = UInt64(self.seq) * UInt64(2)
+            var k = code_opt.value().ctrl_auth_key()
+            var mac = room_ctrl_envelope_mac(k, join_pkt, join_nonce)
+            for sh in range(8):
+                join_pkt.append(UInt8((join_nonce >> UInt64(sh * 8)) & 0xFF))
+            for mi in range(ROOM_CTRL_MAC_BYTES):
+                join_pkt.append(mac[mi])
         _ = self.udp.send_raw(self.native_relay_ep, Int(join_pkt.unsafe_ptr()), len(join_pkt))
         _ = len(join_pkt)
 
@@ -1693,7 +1719,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             parsed[1].to_string(),
         )
         if self.auto_register_relay:
-            self._send_udp_register(tok, eff_pid, jtok)
+            self._send_udp_register(tok, eff_pid, jtok, parsed[1])
         return True
 
     def set_peer_route(mut self, ws_slot: Int, dst_peer: Int) -> Bool:
@@ -1772,7 +1798,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         self.rtc_sessions[slot].bridge_peer_id = pid
         self.rtc_sessions[slot].bridge_default_dst_peer = default_dst_peer
         if self.auto_register_relay:
-            self._send_udp_register(tok, pid, parsed[1].join_token())
+            self._send_udp_register(tok, pid, parsed[1].join_token(), parsed[1])
         return True
 
     def _handle_dtls_datagram(mut self, sender: NetEndpoint, pkt: List[UInt8]) -> Int:
@@ -1954,11 +1980,14 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                             _ = self.bind_browser_peer(slot, jroom, -1)
                     if self.bridge_peers[slot].active:
                         var tok = self.bridge_peers[slot].session_token
+                        var rc_parsed = RoomCode.parse(self.bridge_peers[slot].room_code)
+                        var code_opt: Optional[RoomCode] = rc_parsed[1] if rc_parsed[0] else None
                         # Always register joining browser peer with native UDP relay on `{type:'join'}`
                         self._send_udp_register(
                             tok,
                             self.bridge_peers[slot].peer_id,
                             self.bridge_peers[slot].join_token,
+                            code_opt,
                         )
                         # Reply `{type:'roster', peerId, peers, room}` to joining peer & update room peers
                         for other in range(len(self.bridge_peers)):
