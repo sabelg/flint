@@ -30,6 +30,8 @@ comptime DRACO_UID_TEXCOORD_0: Int = 2
 comptime DRACO_UID_COLOR_0: Int = 3
 comptime DRACO_UID_JOINTS_0: Int = 4
 comptime DRACO_UID_WEIGHTS_0: Int = 5
+comptime DRACO_UID_JOINTS_1: Int = 6
+comptime DRACO_UID_WEIGHTS_1: Int = 7
 comptime DRACO_UID_MORPH_POS_BASE: Int = 100
 comptime DRACO_UID_MORPH_NORM_BASE: Int = 101
 
@@ -2776,9 +2778,11 @@ def decode_draco_mesh(
     joints_id: Int = DRACO_UID_JOINTS_0,
     weights_id: Int = DRACO_UID_WEIGHTS_0,
     decode_morphs: Bool = True,
+    joints1_id: Int = DRACO_UID_JOINTS_1,
+    weights1_id: Int = DRACO_UID_WEIGHTS_1,
 ) -> Tuple[Bool, NativeMesh]:
     """Convenience Draco decoder returning a populated `NativeMesh` in local glTF coordinates
-    (including optional `JOINTS_0`/`WEIGHTS_0` skinning and morph target position/normal deltas, `#065`)."""
+    (including optional 4/8-bone `JOINTS_0`/`WEIGHTS_0`/`JOINTS_1`/`WEIGHTS_1` skinning and morph target position/normal deltas, `#065`)."""
     _ = batch_id
     var mesh = NativeMesh()
     var res = decode_draco_raw(data)
@@ -2800,6 +2804,15 @@ def decode_draco_mesh(
         and wgt_idx >= 0
         and raw.attributes[jnt_idx].num_components == 4
         and raw.attributes[wgt_idx].num_components == 4
+    )
+    var jnt1_idx = raw.find_by_unique_id(joints1_id) if joints1_id >= 0 else -1
+    var wgt1_idx = raw.find_by_unique_id(weights1_id) if weights1_id >= 0 else -1
+    var has_skin_extra = (
+        has_skin
+        and jnt1_idx >= 0
+        and wgt1_idx >= 0
+        and raw.attributes[jnt1_idx].num_components == 4
+        and raw.attributes[wgt1_idx].num_components == 4
     )
 
     var morph_pos_idxs = List[Int]()
@@ -2832,6 +2845,11 @@ def decode_draco_mesh(
             has_seams = True
         if len(raw.attributes[wgt_idx].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
             has_seams = True
+    if has_skin_extra:
+        if len(raw.attributes[jnt1_idx].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
+            has_seams = True
+        if len(raw.attributes[wgt1_idx].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
+            has_seams = True
     for mk in range(len(morph_pos_idxs)):
         var mp = morph_pos_idxs[mk]
         var mn = morph_nrm_idxs[mk]
@@ -2850,6 +2868,9 @@ def decode_draco_mesh(
         if has_skin:
             mesh.joints.reserve(vc * 4)
             mesh.weights.reserve(vc * 4)
+        if has_skin_extra:
+            mesh.joints_extra.reserve(vc * 4)
+            mesh.weights_extra.reserve(vc * 4)
 
         for v in range(vc):
             mesh.positions.append(_read_attr_float(pos_attr, v, 0))
@@ -2883,6 +2904,10 @@ def decode_draco_mesh(
                 for c4 in range(4):
                     mesh.joints.append(_read_attr_u16(raw.attributes[jnt_idx], v, c4))
                     mesh.weights.append(_read_attr_float(raw.attributes[wgt_idx], v, c4))
+            if has_skin_extra:
+                for c4 in range(4):
+                    mesh.joints_extra.append(_read_attr_u16(raw.attributes[jnt1_idx], v, c4))
+                    mesh.weights_extra.append(_read_attr_float(raw.attributes[wgt1_idx], v, c4))
 
         if len(morph_pos_idxs) > 0:
             mesh.morph_count = len(morph_pos_idxs)
@@ -2935,6 +2960,9 @@ def decode_draco_mesh(
         if has_skin:
             mesh.joints.reserve(nc * 4)
             mesh.weights.reserve(nc * 4)
+        if has_skin_extra:
+            mesh.joints_extra.reserve(nc * 4)
+            mesh.weights_extra.reserve(nc * 4)
         mesh.indices.reserve(nc)
 
         for c in range(nc):
@@ -2976,6 +3004,12 @@ def decode_draco_mesh(
                 for c4 in range(4):
                     mesh.joints.append(_read_attr_u16(raw.attributes[jnt_idx], jv_i, c4))
                     mesh.weights.append(_read_attr_float(raw.attributes[wgt_idx], wv_i, c4))
+            if has_skin_extra:
+                var jv1_i = raw.attributes[jnt1_idx].corner_to_value[c] if len(raw.attributes[jnt1_idx].corner_to_value) == nc else base_v
+                var wv1_i = raw.attributes[wgt1_idx].corner_to_value[c] if len(raw.attributes[wgt1_idx].corner_to_value) == nc else base_v
+                for c4 in range(4):
+                    mesh.joints_extra.append(_read_attr_u16(raw.attributes[jnt1_idx], jv1_i, c4))
+                    mesh.weights_extra.append(_read_attr_float(raw.attributes[wgt1_idx], wv1_i, c4))
             mesh.indices.append(c)
 
         if len(morph_pos_idxs) > 0:
@@ -4122,19 +4156,19 @@ def encode_draco_mesh_with_remap(
     pos_bits: Int = 14,
     norm_bits: Int = 10,
     uv_bits: Int = 12,
-    use_edgebreaker: Bool = False,
+    use_edgebreaker: Bool = True,
     weight_bits: Int = 12,
     allow_seams: Bool = True,
 ) -> Tuple[List[UInt8], List[Int]]:
     """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream with:
-    - Sequential OR seam-aware (`n_ad = 0/1`) Standard Edgebreaker connectivity
+    - Standard Edgebreaker connectivity by default (`n_ad = 0/1` seam-aware, or Sequential)
     - `_PRED_PARALLELOGRAM` (`1`) position & float attribute prediction under Edgebreaker
     - `_SEQ_ENC_NORMALS` + `_TRANS_OCTAHEDRON_CANONICALIZED` (`3`) normal quantization
-    - `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`, `JOINTS_0`/`WEIGHTS_0`, and morph targets.
+    - `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`, 4/8-bone `JOINTS_0`/`WEIGHTS_0`/`JOINTS_1`/`WEIGHTS_1`, and morph targets.
 
     Returns `(drc_bytes, dec_to_orig_verts)` where `dec_to_orig_verts[dv]` is the original
     `NativeMesh` vertex index corresponding to decoded vertex `dv` (used by `glb_writer.mojo`
-    to remap glTF morph targets across Edgebreaker reordering, `#065`)."""
+    to remap glTF morph targets across Edgebreaker reordering & split-seam unrolling, `#065`)."""
     var out = List[UInt8]()
     var remap = List[Int]()
     var vc = mesh.vertex_count()
@@ -4160,6 +4194,7 @@ def encode_draco_mesh_with_remap(
                 has_colors = True
                 break
     var has_skin = len(mesh.joints) >= vc * 4 and len(mesh.weights) >= vc * 4
+    var has_skin_extra = has_skin and len(mesh.joints_extra) >= vc * 4 and len(mesh.weights_extra) >= vc * 4
     var morph_cnt = max(0, min(24, mesh.morph_count))
     var has_morph_pos = morph_cnt > 0 and len(mesh.morph_positions) >= morph_cnt * vc * 3
     var has_morph_nrm = morph_cnt > 0 and len(mesh.morph_normals) >= morph_cnt * vc * 3
@@ -4171,6 +4206,7 @@ def encode_draco_mesh_with_remap(
         + (1 if has_uvs else 0)
         + (1 if has_colors else 0)
         + (2 if has_skin else 0)
+        + (2 if has_skin_extra else 0)
         + (morph_cnt if has_morph_pos else 0)
         + (morph_cnt if has_morph_nrm else 0)
     )
@@ -4291,6 +4327,19 @@ def encode_draco_mesh_with_remap(
         out.append(UInt8(0))
         _draco_write_uleb128_u32(out, DRACO_UID_WEIGHTS_0)
 
+    if has_skin_extra:
+        out.append(UInt8(DRACO_ATTR_GENERIC))
+        out.append(UInt8(DRACO_DT_UINT16))
+        out.append(UInt8(4))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, DRACO_UID_JOINTS_1)
+
+        out.append(UInt8(DRACO_ATTR_GENERIC))
+        out.append(UInt8(DRACO_DT_FLOAT32))
+        out.append(UInt8(4))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, DRACO_UID_WEIGHTS_1)
+
     for mk in range(morph_cnt):
         if has_morph_pos:
             out.append(UInt8(DRACO_ATTR_GENERIC))
@@ -4317,6 +4366,9 @@ def encode_draco_mesh_with_remap(
     if has_skin:
         out.append(UInt8(_SEQ_ENC_INTEGER))       # JOINTS_0
         out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # WEIGHTS_0
+    if has_skin_extra:
+        out.append(UInt8(_SEQ_ENC_INTEGER))       # JOINTS_1
+        out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # WEIGHTS_1
     for _ in range(morph_cnt):
         if has_morph_pos:
             out.append(UInt8(_SEQ_ENC_QUANTIZATION))
@@ -4434,6 +4486,43 @@ def encode_draco_mesh_with_remap(
             trav_first_corner=eb.attr_first_corners,
         )
 
+    var wgt1_mins = List[Float32]()
+    var wgt1_range = Float32(1.0)
+    if has_skin_extra:
+        var j1_prev = List[Int32](length=4, fill=Int32(0))
+        var j1_syms = List[UInt32](capacity=attr_n * 4)
+        var use_ord1 = len(attr_ord) == attr_n
+        for ti in range(attr_n):
+            var vi = attr_ord[ti] if use_ord1 else ti
+            var base = vi * 4
+            for k in range(4):
+                var jv = Int32(Int(mesh.joints_extra[base + k]))
+                var diff = jv - j1_prev[k]
+                j1_prev[k] = jv
+                j1_syms.append(_zigzag_encode_i32(diff))
+        out.append(UInt8(_PRED_DIFFERENCE))
+        out.append(UInt8(_TRANS_NONE))
+        out.append(UInt8(1))
+        _encode_symbols_tagged(out, j1_syms, attr_n, 4)
+
+        _encode_quantized_float_attr_phase1(
+            out,
+            mesh.weights_extra,
+            attr_n,
+            4,
+            w_bits,
+            wgt1_mins,
+            wgt1_range,
+            attr_ord,
+            use_parallelogram=did_eb,
+            ct=eb.dec_ct,
+            attr_c2v=eb.attr_c2v,
+            seam_mask=eb.seam_mask,
+            use_seam=use_attr_seam,
+            v_to_trav=eb.attr_v_to_trav,
+            trav_first_corner=eb.attr_first_corners,
+        )
+
     var mp_mins_all = List[List[Float32]]()
     var mp_ranges_all = List[Float32]()
     var mn_mins_all = List[List[Float32]]()
@@ -4508,6 +4597,12 @@ def encode_draco_mesh_with_remap(
         _draco_write_f32_le(out, wgt_range)
         out.append(UInt8(w_bits))
 
+    if has_skin_extra:
+        for k in range(4):
+            _draco_write_f32_le(out, wgt1_mins[k])
+        _draco_write_f32_le(out, wgt1_range)
+        out.append(UInt8(w_bits))
+
     for mk in range(morph_cnt):
         if has_morph_pos:
             for k in range(3):
@@ -4528,14 +4623,14 @@ def encode_draco_mesh(
     pos_bits: Int = 14,
     norm_bits: Int = 10,
     uv_bits: Int = 12,
-    use_edgebreaker: Bool = False,
+    use_edgebreaker: Bool = True,
     weight_bits: Int = 12,
 ) -> List[UInt8]:
     """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream (`DRACO` magic +
-    Sequential OR seam-aware Standard Edgebreaker connectivity + `_PRED_PARALLELOGRAM` +
+    seam-aware Standard Edgebreaker connectivity by default [or Sequential] + `_PRED_PARALLELOGRAM` +
     `_TRANS_OCTAHEDRON_CANONICALIZED` normals + rANS coding for `POSITION`, `NORMAL`,
-    `TEXCOORD_0`, `COLOR_0`, `JOINTS_0`/`WEIGHTS_0`, and morph targets) that round-trips cleanly
-    through `decode_draco_raw` & `decode_draco_mesh` (#065)."""
+    `TEXCOORD_0`, `COLOR_0`, 4/8-bone `JOINTS_0`/`WEIGHTS_0`/`JOINTS_1`/`WEIGHTS_1`, and morph targets)
+    that round-trips cleanly through `decode_draco_raw` & `decode_draco_mesh` (#065)."""
     var res = encode_draco_mesh_with_remap(
         mesh,
         pos_bits=pos_bits,

@@ -708,7 +708,9 @@ struct _AsyncJobSlot(Copyable, ImplicitlyCopyable, Movable):
     var inline_done: Bool
 
 
-def _decode_embedded_texture_payload(payload: List[UInt8]) -> Tuple[Bool, CookedTextureAsset]:
+def _decode_embedded_texture_payload(
+    payload: List[UInt8], allow_auto_pool: Bool = True
+) -> Tuple[Bool, CookedTextureAsset]:
     """Decodes a cooked `SUB_ID_EMBEDDED_TEX_BASE + i` texture tail slab (with legacy raw PNG/JPEG fallback)."""
     var dec = decode_texture_tail_slab(payload)
     if dec[0]:
@@ -723,12 +725,12 @@ def _decode_embedded_texture_payload(payload: List[UInt8]) -> Tuple[Bool, Cooked
         tex.mip_sizes = hdr.mip_sizes.copy()
         tex.mips = dec[2].copy()
         return (True, tex^)
-    # Legacy raw PNG/JPEG embedded texture fallback: transcode on the fly
+    # Legacy raw PNG/JPEG embedded texture fallback: transcode on the fly (never spawn nested JobPool on workers, #068)
     var tmeta = AssetMeta()
     tmeta.asset_kind = ASSET_KIND_TEXTURE
     tmeta.generate_mips = True
     tmeta.tail_first_mip = 0
-    var cooked = cook_png_texture_bundle(payload, tmeta, "embedded.png")
+    var cooked = cook_png_texture_bundle(payload, tmeta, "embedded.png", allow_auto_pool=allow_auto_pool)
     if cooked.valid and len(cooked.chunks) > 0:
         var dec2 = decode_texture_tail_slab(cooked.chunks[0].raw_payload)
         if dec2[0]:
@@ -746,7 +748,9 @@ def _decode_embedded_texture_payload(payload: List[UInt8]) -> Tuple[Bool, Cooked
     return (False, CookedTextureAsset())
 
 
-def _apply_mesh_bundle_subchunks(mut asset: CookedMeshAsset, b: CookedAssetBundle):
+def _apply_mesh_bundle_subchunks(
+    mut asset: CookedMeshAsset, b: CookedAssetBundle, allow_auto_pool: Bool = True
+):
     """Decodes BVH8 collider, cooked `SUB_ID_FLMAT_MATERIALS` (`23`), and cooked
     `SUB_ID_EMBEDDED_TEX_BASE` (`32+`) sub-chunks from `b` onto `asset` (#071)."""
     for ci in range(1, len(b.chunks)):
@@ -758,7 +762,9 @@ def _apply_mesh_bundle_subchunks(mut asset: CookedMeshAsset, b: CookedAssetBundl
         elif sid == SUB_ID_FLMAT_MATERIALS:
             asset.materials = decode_flmat_materials_chunk(b.chunks[ci].raw_payload)
         elif sid >= SUB_ID_EMBEDDED_TEX_BASE and sid < SUB_ID_EMBEDDED_TEX_BASE + UInt16(32):
-            var tdec = _decode_embedded_texture_payload(b.chunks[ci].raw_payload)
+            var tdec = _decode_embedded_texture_payload(
+                b.chunks[ci].raw_payload, allow_auto_pool=allow_auto_pool
+            )
             if tdec[0]:
                 asset.embedded_textures.append(tdec[1].copy())
 
@@ -781,7 +787,7 @@ def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
         if len(job.material_bytes) > 0:
             job.asset.materials = decode_flmat_materials_chunk(job.material_bytes)
         for eti in range(len(job.embedded_tex_bytes)):
-            var tdec = _decode_embedded_texture_payload(job.embedded_tex_bytes[eti])
+            var tdec = _decode_embedded_texture_payload(job.embedded_tex_bytes[eti], allow_auto_pool=False)
             if tdec[0]:
                 job.asset.embedded_textures.append(tdec[1].copy())
         job.ok = True
@@ -791,7 +797,7 @@ def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
         job.ok = False
         return
     var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_MESH, persist_if_missing=False)
-    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir, allow_auto_pool=False)
     job.used_ddc = True
     job.was_ddc_hit = ddc[1]
     ref b = ddc[0]
@@ -802,7 +808,7 @@ def _mesh_async_job_worker(box_addr: Int, _chunk: Int):
     if not dec[0]:
         job.ok = False
         return
-    _apply_mesh_bundle_subchunks(job.asset, b)
+    _apply_mesh_bundle_subchunks(job.asset, b, allow_auto_pool=False)
     job.ok = True
 
 
@@ -861,7 +867,7 @@ def _tex_async_job_worker(box_addr: Int, _chunk: Int):
         job.ok = False
         return
     var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_TEXTURE, persist_if_missing=False)
-    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+    var ddc = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir, allow_auto_pool=False)
     job.used_ddc = True
     job.was_ddc_hit = ddc[1]
     ref cooked = ddc[0]
@@ -971,7 +977,13 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
         if not job.has_flmeta and (job.role == 1 or job.role == 2):
             meta.srgb = False
         var ddc_t = lookup_or_cook_ddc(
-            raw, meta, job.tex_rel, job.full_path, job.cache_dir, force_normal=(not job.has_flmeta and job.role == 1)
+            raw,
+            meta,
+            job.tex_rel,
+            job.full_path,
+            job.cache_dir,
+            force_normal=(not job.has_flmeta and job.role == 1),
+            allow_auto_pool=False,
         )
         job.used_ddc = True
         job.was_ddc_hit = ddc_t[1]
@@ -1002,7 +1014,7 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
     if job.kind == _HOT_RELOAD_MESH:
         var mesh_rel = job.tex_rel if job.tex_rel.byte_length() > 0 else job.rel_path
         var meta = load_or_init_flmeta(job.full_path, mesh_rel, ASSET_KIND_MESH, persist_if_missing=False)
-        var ddc_m = lookup_or_cook_ddc(raw, meta, mesh_rel, job.full_path, job.cache_dir)
+        var ddc_m = lookup_or_cook_ddc(raw, meta, mesh_rel, job.full_path, job.cache_dir, allow_auto_pool=False)
         job.used_ddc = True
         job.was_ddc_hit = ddc_m[1]
         ref b = ddc_m[0]
@@ -1013,13 +1025,13 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
         if not dec[0]:
             job.ok = False
             return
-        _apply_mesh_bundle_subchunks(job.mesh_asset, b)
+        _apply_mesh_bundle_subchunks(job.mesh_asset, b, allow_auto_pool=False)
         job.ok = True
         return
 
     if job.kind == _HOT_RELOAD_HDR:
         var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_HDR, persist_if_missing=False)
-        var ddc_h = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+        var ddc_h = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir, allow_auto_pool=False)
         job.used_ddc = True
         job.was_ddc_hit = ddc_h[1]
         ref cooked = ddc_h[0]
@@ -1051,7 +1063,7 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
             job.font_asset.dsf_data = raw.copy()
         else:
             var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_FONT, persist_if_missing=False)
-            var ddc_f = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+            var ddc_f = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir, allow_auto_pool=False)
             job.used_ddc = True
             job.was_ddc_hit = ddc_f[1]
             ref cooked = ddc_f[0]

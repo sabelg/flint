@@ -408,24 +408,40 @@ def encode_native_glb(
         var col_acc = -1
         var jnt0_acc = -1
         var wgt0_acc = -1
+        var jnt1_acc = -1
+        var wgt1_acc = -1
         var idx_acc = -1
         var draco_ext_json = String("")
         var draco_encoded_skin = False
         var draco_remap = List[Int]()
 
+        var has_valid_skin_extra = (
+            len(mesh.joints_extra) == vcount * 4
+            and len(mesh.weights_extra) == vcount * 4
+        )
         var has_valid_skin = (
             len(mesh.joints) == vcount * 4
             and len(mesh.weights) == vcount * 4
-            and len(mesh.joints_extra) == 0
+            and (
+                (len(mesh.joints_extra) == 0 and len(mesh.weights_extra) == 0)
+                or has_valid_skin_extra
+            )
         )
         var use_draco = (
             compress_draco
-            and (len(mesh.joints) == 0 and len(mesh.weights) == 0 or has_valid_skin)
-            and len(mesh.joints_extra) == 0
+            and (
+                (
+                    len(mesh.joints) == 0
+                    and len(mesh.weights) == 0
+                    and len(mesh.joints_extra) == 0
+                    and len(mesh.weights_extra) == 0
+                )
+                or has_valid_skin
+            )
         )
         if use_draco:
-            # #065: Edgebreaker works with morph targets too via vertex-order remapping of glTF target accessors.
-            # Keep `allow_seams=(mesh.morph_count == 0)` so glTF morph target primitives stay single-decoder for glb_native.
+            # #065: Seam-aware Edgebreaker works with morph targets (via `draco_remap` over
+            # single/split-decoder vertex order) and 4/8-bone skinning (`JOINTS_0`/`JOINTS_1`).
             var eff_eb = draco_edgebreaker
             var drc_res = encode_draco_mesh_with_remap(
                 mesh,
@@ -433,7 +449,7 @@ def encode_native_glb(
                 draco_norm_bits,
                 draco_uv_bits,
                 use_edgebreaker=eff_eb,
-                allow_seams=(mesh.morph_count == 0),
+                allow_seams=True,
             )
             var drc_bytes = drc_res[0].copy()
             draco_remap = drc_res[1].copy()
@@ -502,6 +518,12 @@ def encode_native_glb(
                     wgt0_acc = len(accessors)
                     accessors.append('{"componentType": 5126, "count": ' + String(draco_vcount) + ', "type": "VEC4"}')
                     drc_attrs += ', "JOINTS_0": 4, "WEIGHTS_0": 5'
+                    if has_valid_skin_extra:
+                        jnt1_acc = len(accessors)
+                        accessors.append('{"componentType": 5123, "count": ' + String(draco_vcount) + ', "type": "VEC4"}')
+                        wgt1_acc = len(accessors)
+                        accessors.append('{"componentType": 5126, "count": ' + String(draco_vcount) + ', "type": "VEC4"}')
+                        drc_attrs += ', "JOINTS_1": 6, "WEIGHTS_1": 7'
                     draco_encoded_skin = True
                 var d_icount = (len(mesh.indices) // 3) * 3 if len(mesh.indices) >= 3 else (vcount // 3) * 3
                 idx_acc = len(accessors)
@@ -961,6 +983,9 @@ def encode_native_glb(
         if draco_encoded_skin and jnt0_acc >= 0 and wgt0_acc >= 0:
             attrs += ',"JOINTS_0":' + String(jnt0_acc)
             attrs += ',"WEIGHTS_0":' + String(wgt0_acc)
+            if jnt1_acc >= 0 and wgt1_acc >= 0:
+                attrs += ',"JOINTS_1":' + String(jnt1_acc)
+                attrs += ',"WEIGHTS_1":' + String(wgt1_acc)
         elif mesh.joints or mesh.weights:
             if len(mesh.joints) != vcount * 4 or len(mesh.weights) != vcount * 4:
                 print("[Flint GLB] Incomplete joint indices or weights on primitive", m_idx)

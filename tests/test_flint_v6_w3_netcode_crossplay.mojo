@@ -233,12 +233,15 @@ from flint.net.room import (
     ROOM_MSG_HEARTBEAT,
     ROOM_MSG_HOST_ELECT,
     ROOM_MSG_JOIN,
+    ROOM_MSG_NOISE_PFS,
     ROOM_MSG_ROSTER,
+    ROOM_PFS_MSG1,
     ROOM_WIRE_MAGIC,
     RoomCode,
     RoomDirectoryRelay,
     RoomSession,
     VirtualNetPieHarness,
+    room_ctrl_envelope_mac,
     room_ctrl_verify_envelope,
     room_relay_build_register_packet,
 )
@@ -4619,6 +4622,316 @@ def test_v20_f_rollback_checksums_snapshots_and_fail_closed_room_relay() raises:
     _ = rsim.now_ms()
 
 
+def _sys_v21f_noop_post_build_step(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    pass
+
+
+def test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect() raises:
+    # 1. #092 Dynamic post-build `resim_steps` sync + `sess.should_stall_frame()` enforcement in `NetRollbackPlugin`
+    var sim = VirtualNetSim(seed=21092, one_way_latency_ms=17.0, jitter_ms=0.0, loss_rate=0.0)
+    var ep0 = sim.create_ipv4_peer(1, 21100)
+    var ep1 = sim.create_ipv4_peer(2, 21101)
+    var addr0 = ep0.local_endpoint()
+    var addr1 = ep1.local_endpoint()
+
+    var app0 = EngineApp(AppConfig(headless=True))
+    var app1 = EngineApp(AppConfig(headless=True))
+    # Default `auto_sync_fixed_systems=True` — NO manual `sync_fixed_systems_from` call after adding game systems!
+    var rbp0 = NetRollbackPlugin[PhysicsRollbackInput](peer_count=2)
+    var rbp1 = NetRollbackPlugin[PhysicsRollbackInput](peer_count=2)
+    rbp0.build(app0)
+    rbp1.build(app1)
+    assert_equal(
+        app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].active_resim_step_count(),
+        0,
+        "no game fixed systems registered before build()",
+    )
+
+    var peer_eps = List[NetEndpoint]()
+    peer_eps.append(addr0)
+    peer_eps.append(addr1)
+    var sess0 = RollbackSession[PhysicsRollbackInput](0, peer_eps, input_delay_ticks=0, max_rollback_ticks=4)
+    app0.insert_resource[RollbackSessionResource[PhysicsRollbackInput]](
+        RollbackSessionResource[PhysicsRollbackInput](sess0^)
+    )
+    app0.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_rollback_virtual(ep0^)
+
+    var sess1 = RollbackSession[PhysicsRollbackInput](1, peer_eps, input_delay_ticks=0, max_rollback_ticks=4)
+    app1.insert_resource[RollbackSessionResource[PhysicsRollbackInput]](
+        RollbackSessionResource[PhysicsRollbackInput](sess1^)
+    )
+    app1.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_rollback_virtual(ep1^)
+
+    # Add deterministic gameplay fixed systems AFTER `NetRollbackPlugin.build()`!
+    var bf0_id = app0.find_system_id(STAGE_FIXED_UPDATE, "flint.net.rollback_bind_forward")
+    var bf1_id = app1.find_system_id(STAGE_FIXED_UPDATE, "flint.net.rollback_bind_forward")
+    _ = app0.add_system(
+        STAGE_FIXED_UPDATE, "game.v21f.rb_sim", _sys_v19f_rb_move_sim, exclusive=True, after_system_id=bf0_id
+    )
+    _ = app1.add_system(
+        STAGE_FIXED_UPDATE, "game.v21f.rb_sim", _sys_v19f_rb_move_sim, exclusive=True, after_system_id=bf1_id
+    )
+
+    var e0_p0 = app0.world.spawn()
+    var e0_p1 = app0.world.spawn()
+    _ = app0.world.insert[NetworkIdentityComponent](e0_p0, NetworkIdentityComponent(net_id=300, owner_peer_id=0))
+    _ = app0.world.insert[LocalTransform](e0_p0, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = app0.world.insert[NetworkIdentityComponent](e0_p1, NetworkIdentityComponent(net_id=301, owner_peer_id=1))
+    _ = app0.world.insert[LocalTransform](e0_p1, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+
+    var e1_p0 = app1.world.spawn()
+    var e1_p1 = app1.world.spawn()
+    _ = app1.world.insert[NetworkIdentityComponent](e1_p0, NetworkIdentityComponent(net_id=300, owner_peer_id=0))
+    _ = app1.world.insert[LocalTransform](e1_p0, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = app1.world.insert[NetworkIdentityComponent](e1_p1, NetworkIdentityComponent(net_id=301, owner_peer_id=1))
+    _ = app1.world.insert[LocalTransform](e1_p1, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+
+    var dt = Float32(1.0 / 60.0)
+    var dt_ms = 1000.0 / 60.0
+
+    # Step peer 0 ALONE for 8 frames while peer 1 is paused:
+    # - Tick 0 dynamically syncs `"game.v21f.rb_sim"` into `resim_steps`!
+    # - Once peer 0 reaches `max_rollback_ticks = 4`, `should_stall_frame()` stalls peer 0!
+    for t in range(8):
+        var in0 = PhysicsRollbackInput(Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        app0.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app0.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(in0)
+        app0.step_one_frame(dt)
+        sim.advance_ms(dt_ms)
+        if t == 0:
+            assert_equal(
+                app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].active_resim_step_count(),
+                1,
+                "post-build STAGE_FIXED_UPDATE system must auto-sync on tick 0 (#092)",
+            )
+            # Dynamically add another STAGE_FIXED_UPDATE system at runtime -> must auto-sync on tick 1!
+            _ = app0.add_system(
+                STAGE_FIXED_UPDATE, "game.v21f.extra_step", _sys_v21f_noop_post_build_step, exclusive=True
+            )
+
+    ref drv0_stalled = app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0]
+    ref s0_stalled = app0.resources.get_ptr[RollbackSessionResource[PhysicsRollbackInput]]().value()[unsafe_offset=0].session
+    assert_equal(drv0_stalled.active_resim_step_count(), 2, "runtime-added STAGE_FIXED_UPDATE system must auto-sync (#092)")
+    assert_true(drv0_stalled.stall_this_frame, "peer 0 must report stall_this_frame=True at max_rollback_ticks cap (#092)")
+    assert_true(drv0_stalled.stalled_frames >= 4, "peer 0 must increment stalled_frames while capped (#092)")
+    assert_true(s0_stalled.stall_frames >= 4, "RollbackSession.stall_frames must track stalls (#092)")
+    assert_true(
+        s0_stalled.current_tick <= 4,
+        "peer 0 must NEVER overrun max_rollback_ticks=4 while remote peer is silent (#092)",
+    )
+
+    # Now resume peer 1 with non-zero input -> peer 0 unstalls, rolls back using auto-synced post-build system, and converges!
+    for t in range(8, 28):
+        var in0 = PhysicsRollbackInput(Float32(1.0) if t < 14 else Float32(-0.5), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var in1 = PhysicsRollbackInput(Float32(0.0), Float32(0.0), Float32(1.0) if t < 16 else Float32(-1.0), Float32(0.0), 0)
+        app0.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app1.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app0.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(in0)
+        app1.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(in1)
+        app0.step_one_frame(dt)
+        app1.step_one_frame(dt)
+        sim.advance_ms(dt_ms)
+
+    ref drv0_resumed = app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0]
+    ref drv1_resumed = app1.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0]
+    assert_false(drv0_resumed.stall_this_frame, "peer 0 must clear stall_this_frame once peer 1 catches up")
+    assert_true(drv0_resumed.resimulations_performed >= 1, "peer 0 must resimulate using post-build auto-synced system")
+    assert_equal(drv1_resumed.active_resim_step_count(), 1)
+
+    # Verify Rift drift pacing stall triggers `stall_this_frame=True` live in `NetRollbackPlugin`
+    ref s0_rift = app0.resources.get_ptr_mut[RollbackSessionResource[PhysicsRollbackInput]]().value()[unsafe_offset=0].session
+    s0_rift.enable_rift_pacing = True
+    s0_rift.rift_advantage_ticks = Float32(4.5)
+    s0_rift.rift_stall_threshold = Float32(1.5)
+    var stalls_before_rift = app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].stalled_frames
+    app0.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(29) * dt_ms
+    app0.step_one_frame(dt)
+    assert_true(
+        app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].stall_this_frame,
+        "Rift drift advantage > threshold must trigger stall_this_frame=True (#092)",
+    )
+    assert_equal(
+        app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].stalled_frames,
+        stalls_before_rift + 1,
+    )
+    app0.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].close()
+    app1.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].close()
+    _ = sim.now_ms()
+
+    # 2. #094 Close Room Crypto Msg1 cleartext leak (Msg1 wire payload MUST be empty = 32B ephemeral key only!)
+    var psim = VirtualNetSim(seed=21094, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var r_ep = psim.create_ipv4_peer(1, 21200)
+    var r_addr = r_ep.local_endpoint()
+    var j_ep = psim.create_ipv4_peer(2, 21201)
+    var h_ep = psim.create_ipv4_peer(3, 21202)
+    var pcode = RoomCode.from_seed(UInt64(0x21F09401))
+
+    # Capture Msg1 directly from joiner to spoofed relay endpoint and verify body is 32B (empty Noise payload!)
+    var joiner_probe = RoomSession[VirtualEndpoint].join(j_ep^, r_addr, pcode, 1, host_timeout_ms=600.0)
+    joiner_probe.connected = True
+    joiner_probe.local_peer_id = 1
+    joiner_probe.host_peer_id = 0
+    joiner_probe._start_joiner_noise_pfs(10.0)
+    psim.advance_ms(5.0)
+    var cap_views = List[DatagramView]()
+    var n_cap = r_ep.recv_batch(cap_views)
+    var saw_m1 = False
+    for ci in range(n_cap):
+        var cv = cap_views[ci]
+        if cv.length >= ROOM_CTRL_HEADER_BYTES:
+            var cp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cv.data_ptr)
+            if cp[unsafe_offset=12] == ROOM_MSG_NOISE_PFS:
+                var extra = Int(cp[unsafe_offset=14]) | (Int(cp[unsafe_offset=15]) << 8)
+                var sub = (extra >> 8) & 0xFF
+                if sub == ROOM_PFS_MSG1:
+                    saw_m1 = True
+                    # Noise_XX Msg1 (`-> e`) with EMPTY payload is EXACTLY 32 bytes (X25519 pubkey only; ZERO PSK MAC leak!)
+                    assert_equal(
+                        cv.length - ROOM_CTRL_HEADER_BYTES,
+                        32,
+                        "ROOM_PFS_MSG1 cleartext payload MUST be empty (32B ephemeral pubkey only, #094)",
+                    )
+    assert_true(saw_m1, "must capture ROOM_PFS_MSG1 packet on wire")
+
+    # Host must reject a non-empty cleartext Msg1 payload (e.g. legacy 64B Msg1 carrying a PSK MAC)
+    var host_probe = RoomSession[VirtualEndpoint].host(h_ep^, r_addr, UInt64(0x21F09401), host_timeout_ms=600.0)
+    var bad_m1 = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 64)
+    _append_u32_le_v20(bad_m1, ROOM_WIRE_MAGIC)
+    _append_u64_le_v20(bad_m1, pcode.session_token())
+    bad_m1.append(ROOM_MSG_NOISE_PFS)
+    bad_m1.append(UInt8(1))
+    _append_u16_le_v20(bad_m1, UInt16((ROOM_PFS_MSG1 << 8) | 0))
+    _append_u32_le_v20(bad_m1, UInt32(1))
+    for k in range(64):
+        bad_m1.append(UInt8((k + 1) & 0xFF))
+    var fail_before = host_probe.pfs_handshakes_failed
+    host_probe._handle_pfs_packet(1, ROOM_PFS_MSG1, 0, Int(bad_m1.unsafe_ptr()), len(bad_m1), 20.0)
+    assert_equal(
+        host_probe.pfs_handshakes_failed,
+        fail_before + 1,
+        "host must reject non-empty cleartext ROOM_PFS_MSG1 payload (#094)",
+    )
+    _ = len(bad_m1)
+    _ = r_ep.local_endpoint()
+    _ = psim.now_ms()
+
+    # 3. #094 Host-timeout + AEAD gating on `ROOM_MSG_HOST_ELECT`
+    var pie = VirtualNetPieHarness(peer_count=3, seed=UInt64(0x21F09402), host_timeout_ms=600.0)
+    for _ in range(15):
+        pie.step_ms(20.0)
+    assert_true(pie.peers[0].pfs_established and pie.peers[1].pfs_established and pie.peers[2].pfs_established)
+    assert_equal(pie.peers[0].host_peer_id, 0)
+    assert_equal(pie.peers[1].host_peer_id, 0)
+    assert_equal(pie.peers[2].host_peer_id, 0)
+
+    # Premature host-stealing election from peer 1 while host 0 is ALIVE and sending heartbeats:
+    # MUST be rejected by BOTH RoomDirectoryRelay AND live RoomSessions!
+    var relay_rej_before = pie.relay.auth_rejected_packets
+    pie.peers[1]._broadcast_host_election(UInt32(2))
+    pie.step_ms(10.0)
+    pie.step_ms(10.0)
+    assert_true(
+        pie.relay.auth_rejected_packets > relay_rej_before,
+        "RoomDirectoryRelay must reject premature ROOM_MSG_HOST_ELECT while host 0 is alive (#094)",
+    )
+    assert_equal(pie.peers[0].host_peer_id, 0, "live host 0 must NOT be stolen by premature election")
+    assert_equal(pie.peers[2].host_peer_id, 0, "peer 2 must stay anchored on live host 0")
+    assert_equal(pie.peers[2].host_epoch, UInt32(1))
+
+    # Plaintext (non-AEAD) HMAC-signed ROOM_MSG_HOST_ELECT sent directly to peer 2 must be rejected when PFS is active!
+    var plain_elect = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES)
+    _append_u32_le_v20(plain_elect, ROOM_WIRE_MAGIC)
+    _append_u64_le_v20(plain_elect, pie.peers[1].session_token)
+    plain_elect.append(ROOM_MSG_HOST_ELECT)
+    plain_elect.append(UInt8(1))
+    _append_u16_le_v20(plain_elect, UInt16(0))  # plaintext extra_u16=0 (no AEAD!)
+    _append_u32_le_v20(plain_elect, UInt32(2))
+    _append_u32_le_v20(plain_elect, UInt32(10))
+    _append_u64_le_v20(plain_elect, UInt64(0xCAFE))
+    var pe_nonce = UInt64(777)
+    var pe_mac = room_ctrl_envelope_mac(pie.peers[1].ctrl_auth_key, plain_elect, pe_nonce)
+    _append_u64_le_v20(plain_elect, pe_nonce)
+    for mi in range(32):
+        plain_elect.append(pe_mac[mi])
+    var p2_aead_fail_before = pie.peers[2].aead_auth_failures
+    _ = pie.relay.transport.send_raw(
+        pie.peers[2].transport.local_endpoint(), Int(plain_elect.unsafe_ptr()), len(plain_elect)
+    )
+    _ = len(plain_elect)
+    pie.step_ms(10.0)
+    assert_true(
+        pie.peers[2].aead_auth_failures > p2_aead_fail_before,
+        "RoomSession with PFS active must reject non-AEAD plaintext ROOM_MSG_HOST_ELECT (#094)",
+    )
+    assert_equal(pie.peers[2].host_peer_id, 0)
+
+    # Now legitimately kill host 0 and advance past host_timeout_ms -> AEAD+HMAC election succeeds!
+    pie.kill_host()
+    for _ in range(45):
+        pie.step_ms(20.0)
+    assert_equal(pie.peers[1].host_peer_id, 1, "legitimate host migration after timeout must elect peer 1")
+    assert_equal(pie.peers[2].host_peer_id, 1, "peer 2 must accept AEAD+HMAC ROOM_MSG_HOST_ELECT after timeout")
+    assert_true(pie.peers[2].host_epoch >= UInt32(2))
+    assert_true(pie.peers[2].migrations_completed >= 1)
+
+    # 4. #094 WebBridgeGateway._send_udp_register zero-epoch (`epoch == 0`) HMAC ROOM_MSG_JOIN match
+    var wsim = VirtualNetSim(seed=21095, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var wr_tr = wsim.create_ipv4_peer(1, 21300)
+    var wr_ep = wr_tr.local_endpoint()
+    var wb_udp = wsim.create_ipv4_peer(2, 21301)
+    var sniff_tr = wsim.create_ipv4_peer(3, 21302)
+    var sniff_ep = sniff_tr.local_endpoint()
+    var wb_udp2 = wsim.create_ipv4_peer(4, 21303)
+    var wcode = RoomCode.from_seed(UInt64(0x21F09499))
+
+    # Inspect raw ROOM_MSG_JOIN bytes emitted by `_send_udp_register`: bytes 16..19 MUST be 0 (not join_token!)
+    var ws_s = WsTransport(21310)
+    var gw_s = WebBridgeGateway[VirtualEndpoint](ws_s^, wb_udp2^, sniff_ep, auto_register_relay=True)
+    gw_s._send_udp_register(wcode.session_token(), 2, wcode.join_token(), wcode)
+    wsim.advance_ms(5.0)
+    var s_views = List[DatagramView]()
+    var n_sv = sniff_tr.recv_batch(s_views)
+    var saw_wb_join = False
+    for si in range(n_sv):
+        var sv = s_views[si]
+        if sv.length == ROOM_CTRL_HEADER_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES:
+            var sp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sv.data_ptr)
+            if sp[unsafe_offset=12] == ROOM_MSG_JOIN:
+                saw_wb_join = True
+                var ep_u32 = (
+                    UInt32(sp[unsafe_offset=16])
+                    | (UInt32(sp[unsafe_offset=17]) << 8)
+                    | (UInt32(sp[unsafe_offset=18]) << 16)
+                    | (UInt32(sp[unsafe_offset=19]) << 24)
+                )
+                assert_equal(
+                    ep_u32,
+                    UInt32(0),
+                    "WebBridgeGateway HMAC-signed ROOM_MSG_JOIN must zero epoch bytes 16..19 (#094)",
+                )
+    assert_true(saw_wb_join, "must capture WebBridgeGateway 60B HMAC-signed ROOM_MSG_JOIN")
+
+    # End-to-end WebBridgeGateway -> RoomDirectoryRelay (`require_ctrl_hmac=True`): 0 auth rejections!
+    var wrelay = RoomDirectoryRelay[VirtualEndpoint](wr_tr^, require_ctrl_hmac=True)
+    assert_true(wrelay.provision_room(wcode, max_peers=8) >= 0)
+    var ws_live = WsTransport(21311)
+    var gw_live = WebBridgeGateway[VirtualEndpoint](ws_live^, wb_udp^, wr_ep, auto_register_relay=True)
+    gw_live._send_udp_register(wcode.session_token(), 2, wcode.join_token(), wcode)
+    wsim.advance_ms(5.0)
+    var wh = wrelay.poll(wsim.now_ms())
+    assert_true(wh >= 1, "RoomDirectoryRelay must accept WebBridgeGateway HMAC ROOM_MSG_JOIN with epoch=0 (#094)")
+    assert_equal(wrelay.auth_rejected_packets, 0, "WebBridgeGateway ROOM_MSG_JOIN must incur 0 auth rejections (#094)")
+    assert_true(wrelay.ctrl_hmac_verified >= 1)
+    _ = sniff_tr.local_endpoint()
+    _ = wsim.now_ms()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -4658,4 +4971,6 @@ def main() raises:
     print("[PASS] Round 14 v19-F Cutover: Live NetRollbackPlugin[InputT] + Canonical Per-Tick Resim Input Binding + HMAC-SHA256 Room Control Plane")
     test_v20_f_rollback_checksums_snapshots_and_fail_closed_room_relay()
     print("[PASS] Round 15 v20-F Cutover: Real Rollback Combined ECS+Physics Checksums & Bridge Snapshots + Fail-Closed Relay Register & Short Control-Frame Guard")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect()
+    print("[PASS] Round 16 v21-F Cutover: GGPO should_stall_frame + Post-Build resim_steps Sync + Noise Msg1 Empty Payload + Host-Elect Timeout/AEAD Gate + WebBridge Zero-Epoch JOIN")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

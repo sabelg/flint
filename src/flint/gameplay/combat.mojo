@@ -128,7 +128,7 @@ struct CombatStateComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "CombatStateComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GCBT")
-    comptime SCHEMA_VERSION: Int = 3
+    comptime SCHEMA_VERSION: Int = 4
 
     var hp: Float32
     var max_hp: Float32
@@ -152,6 +152,9 @@ struct CombatStateComponent(SerializableComponent):
     var damage_table: DamageTable
     var stamina: Float32
     var max_stamina: Float32
+    var stamina_regen_per_sec: Float32
+    var stamina_regen_delay_ticks: Int
+    var guard_stamina_cost_scale: Float32
     var guarding: Bool
     var guard_damage_mitigation: Float32
     var guard_poise_mitigation: Float32
@@ -191,6 +194,9 @@ struct CombatStateComponent(SerializableComponent):
         self.damage_table = DamageTable()
         self.stamina = Float32(100.0)
         self.max_stamina = Float32(100.0)
+        self.stamina_regen_per_sec = Float32(25.0)
+        self.stamina_regen_delay_ticks = 0
+        self.guard_stamina_cost_scale = Float32(1.0)
         self.guarding = False
         self.guard_damage_mitigation = Float32(0.65)
         self.guard_poise_mitigation = Float32(0.50)
@@ -267,6 +273,9 @@ struct CombatStateComponent(SerializableComponent):
         out.f32(self.damage_buff_sec)
         out.f32(self.armor_mitigation)
         out.f32(self.weapon_damage_bonus)
+        out.f32(self.stamina_regen_per_sec)
+        out.integer(self.stamina_regen_delay_ticks)
+        out.f32(self.guard_stamina_cost_scale)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -304,6 +313,10 @@ struct CombatStateComponent(SerializableComponent):
             c.damage_buff_sec = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
             c.armor_mitigation = max(Float32(0.0), min(Float32(0.85), _fin_f32(reader.f32(), 0.0)))
             c.weapon_damage_bonus = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
+        if version >= 4:
+            c.stamina_regen_per_sec = max(Float32(0.0), _fin_f32(reader.f32(), 25.0))
+            c.stamina_regen_delay_ticks = max(0, reader.integer())
+            c.guard_stamina_cost_scale = max(Float32(0.0), _fin_f32(reader.f32(), 1.0))
         return c^
 
     def write_json(self) -> String:
@@ -344,6 +357,9 @@ struct CombatStateComponent(SerializableComponent):
         s += ',"poise_resistance":' + _f32_str(self.damage_table.poise_resistance)
         s += '},"stamina":' + _f32_str(self.stamina)
         s += ',"max_stamina":' + _f32_str(self.max_stamina)
+        s += ',"stamina_regen_per_sec":' + _f32_str(self.stamina_regen_per_sec)
+        s += ',"stamina_regen_delay_ticks":' + String(self.stamina_regen_delay_ticks)
+        s += ',"guard_stamina_cost_scale":' + _f32_str(self.guard_stamina_cost_scale)
         s += ',"guarding":' + ("true" if self.guarding else "false")
         s += ',"guard_damage_mitigation":' + _f32_str(self.guard_damage_mitigation)
         s += ',"guard_poise_mitigation":' + _f32_str(self.guard_poise_mitigation)
@@ -400,6 +416,13 @@ struct CombatStateComponent(SerializableComponent):
             )
         c.stamina = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "stamina"), 100.0)))
         c.max_stamina = max(Float32(1.0), Float32(doc.number(doc.object_get(node, "max_stamina"), 100.0)))
+        c.stamina_regen_per_sec = max(
+            Float32(0.0), Float32(doc.number(doc.object_get(node, "stamina_regen_per_sec"), 25.0))
+        )
+        c.stamina_regen_delay_ticks = max(0, doc.integer(doc.object_get(node, "stamina_regen_delay_ticks"), 0))
+        c.guard_stamina_cost_scale = max(
+            Float32(0.0), Float32(doc.number(doc.object_get(node, "guard_stamina_cost_scale"), 1.0))
+        )
         c.guarding = doc.boolean(doc.object_get(node, "guarding"), False)
         c.guard_damage_mitigation = max(
             Float32(0.0), min(Float32(0.95), Float32(doc.number(doc.object_get(node, "guard_damage_mitigation"), 0.65)))
@@ -717,6 +740,7 @@ struct DamageEvent(Copyable, ImplicitlyCopyable, Movable):
     var damage_type: Int
     var was_blocked: Bool
     var was_parried: Bool
+    var caused_guard_break: Bool
 
     def __init__(out self):
         self.attacker_id = -1
@@ -732,11 +756,12 @@ struct DamageEvent(Copyable, ImplicitlyCopyable, Movable):
         self.damage_type = DMG_PHYSICAL
         self.was_blocked = False
         self.was_parried = False
+        self.caused_guard_break = False
 
 
 def step_combat_tick(mut state: CombatStateComponent, dt_sec: Float32):
     """Advances one fixed simulation tick with hit-stop freeze, i-frames, stagger, guard/parry window,
-    consumable damage buff decay, and poise regen (`#095`)."""
+    consumable damage buff decay, poise regen, and stamina regen (`#095`)."""
     if state.is_dead:
         return
     if state.hitstop_ticks > 0:
@@ -761,6 +786,12 @@ def step_combat_tick(mut state: CombatStateComponent, dt_sec: Float32):
         state.poise_regen_delay_ticks -= 1
     elif not state.is_staggered and state.poise < state.max_poise:
         state.poise = min(state.max_poise, state.poise + state.poise_regen_per_sec * safe_dt)
+    if state.stamina_regen_delay_ticks > 0:
+        state.stamina_regen_delay_ticks -= 1
+    elif not state.is_staggered and state.stamina < state.max_stamina:
+        var regen_scale = Float32(0.35) if state.guarding else Float32(1.0)
+        var regen_rate = max(Float32(0.0), _fin_f32(state.stamina_regen_per_sec, 25.0))
+        state.stamina = min(state.max_stamina, state.stamina + regen_rate * regen_scale * safe_dt)
 
 
 def evaluate_combat_hit(
@@ -779,10 +810,14 @@ def evaluate_combat_hit(
     hitbox_world_tip: Vec3 = Vec3(0.0, 0.0, 0.0),
     use_blade_segment: Bool = False,
     parry_stun_ticks: Int = 36,
+    defender_forward: Vec3 = Vec3(0.0, 0.0, 0.0),
+    guard_arc_cos: Float32 = Float32(0.0),
+    guard_stamina_cost: Float32 = Float32(-1.0),
 ) -> Tuple[Bool, DamageEvent]:
     """Deterministically resolves one hitbox vs hurtbox overlap with swept-capsule / blade-segment
-    anti-tunneling, equipment/buff scaling, guard partial mitigation, perfect-parry stun, `DamageTable`,
-    poise/stagger break, i-frame immunity, duplicate-swing protection, and hit-stop (`#095`)."""
+    anti-tunneling, equipment/buff scaling, directional guard-arc & stamina guard-break stagger,
+    perfect-parry stun, `DamageTable`, poise/stagger break, i-frame immunity, duplicate-swing
+    protection, and hit-stop (`#095`)."""
     var ev = DamageEvent()
     if not hitbox.active or not hurtbox.enabled or defender_state.is_dead:
         return (False, ev)
@@ -825,10 +860,26 @@ def evaluate_combat_hit(
     var delta = best[2] - best[1]
     var dir = delta.normalized() if delta.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, 1.0)
 
-    # Perfect parry: active guard within `parry_window_sec` negates all damage and stuns attacker
+    # Directional guard-arc check when non-zero `defender_forward` is supplied (`#095`)
+    var guard_arc_ok = True
+    var fwd_len2 = defender_forward.length_squared()
+    if fwd_len2 > Float32(1.0e-8):
+        var fwd_n = defender_forward * (Float32(1.0) / sqrt(fwd_len2))
+        var to_att = hitbox_world_pos - hurtbox_world_pos
+        if to_att.length_squared() <= Float32(1.0e-8):
+            to_att = best[1] - best[2]
+        if to_att.length_squared() <= Float32(1.0e-8):
+            to_att = swept_origin - hurtbox_world_pos
+        if to_att.length_squared() > Float32(1.0e-8):
+            var to_att_n = to_att.normalized()
+            var min_cos = max(Float32(-1.0), min(Float32(1.0), _fin_f32(guard_arc_cos, 0.0)))
+            guard_arc_ok = fwd_n.dot(to_att_n) >= min_cos
+
+    # Perfect parry: active guard within `parry_window_sec` & guard arc negates all damage and stuns attacker
     if (
         defender_state.guarding
         and not defender_state.is_staggered
+        and guard_arc_ok
         and defender_state.parry_window_sec > Float32(0.0)
     ):
         defender_state.parry_window_sec = Float32(0.0)
@@ -852,6 +903,7 @@ def evaluate_combat_hit(
             damage_type=hitbox.damage_type,
             was_blocked=True,
             was_parried=True,
+            caused_guard_break=False,
         )
         return (True, ev)
 
@@ -872,13 +924,34 @@ def evaluate_combat_hit(
     )
     var kb_scale = Float32(1.0)
     var was_blocked = False
-    if defender_state.guarding and not defender_state.is_staggered:
-        was_blocked = True
-        var g_dmg_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_damage_mitigation, 0.65)))
-        var g_poise_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_poise_mitigation, 0.50)))
-        final_dmg *= (Float32(1.0) - g_dmg_mit)
-        p_dmg *= (Float32(1.0) - g_poise_mit)
-        kb_scale = Float32(0.4)
+    var caused_guard_break = False
+    if defender_state.guarding and not defender_state.is_staggered and guard_arc_ok:
+        var stam_cost = (
+            max(Float32(0.0), _fin_f32(guard_stamina_cost, 0.0))
+            if guard_stamina_cost >= Float32(0.0)
+            else max(
+                Float32(5.0),
+                (final_dmg * Float32(0.6) + p_dmg * Float32(0.8))
+                * max(Float32(0.0), _fin_f32(defender_state.guard_stamina_cost_scale, 1.0)),
+            )
+        )
+        var stam_before = max(Float32(0.0), _fin_f32(defender_state.stamina, 0.0))
+        if stam_before > Float32(0.0):
+            was_blocked = True
+            var g_dmg_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_damage_mitigation, 0.65)))
+            var g_poise_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_poise_mitigation, 0.50)))
+            final_dmg *= (Float32(1.0) - g_dmg_mit)
+            p_dmg *= (Float32(1.0) - g_poise_mit)
+            kb_scale = Float32(0.4)
+        defender_state.stamina = max(Float32(0.0), stam_before - stam_cost)
+        if defender_state.stamina <= Float32(0.0):
+            caused_guard_break = True
+            defender_state.guarding = False
+            defender_state.parry_window_sec = Float32(0.0)
+            defender_state.stamina_regen_delay_ticks = 30
+            kb_scale = Float32(1.0)
+        else:
+            defender_state.stamina_regen_delay_ticks = 20
 
     defender_state.hp = max(Float32(0.0), defender_state.hp - final_dmg)
     defender_state.poise = max(Float32(0.0), defender_state.poise - p_dmg)
@@ -889,14 +962,15 @@ def evaluate_combat_hit(
     attacker_state.hitstop_ticks = max(attacker_state.hitstop_ticks, hitbox.hitstop_ticks)
 
     var caused_stagger = False
-    if defender_state.poise <= Float32(0.0) and defender_state.hp > Float32(0.0):
+    if (defender_state.poise <= Float32(0.0) or caused_guard_break) and defender_state.hp > Float32(0.0):
         caused_stagger = True
         defender_state.is_staggered = True
         defender_state.is_attacking = False
         defender_state.guarding = False
         defender_state.parry_window_sec = Float32(0.0)
-        defender_state.stagger_ticks = max(1, stagger_duration_ticks)
-        defender_state.poise = defender_state.max_poise
+        defender_state.stagger_ticks = max(defender_state.stagger_ticks, max(1, stagger_duration_ticks))
+        if defender_state.poise <= Float32(0.0):
+            defender_state.poise = defender_state.max_poise
 
     var caused_kill = False
     if defender_state.hp <= Float32(0.0):
@@ -919,6 +993,7 @@ def evaluate_combat_hit(
         damage_type=hitbox.damage_type,
         was_blocked=was_blocked,
         was_parried=False,
+        caused_guard_break=caused_guard_break,
     )
     return (True, ev)
 
@@ -945,9 +1020,9 @@ def append_capped_damage_event(
 
 
 def drain_damage_events(mut events: List[DamageEvent]) -> List[DamageEvent]:
-    """Moves all queued `DamageEvent`s out of `events` and clears the buffer for the next frame."""
-    var out = events.copy()
-    events.clear()
+    """Zero-copy moves all queued `DamageEvent`s out of `events` and resets the buffer (`#095`)."""
+    var out = List[DamageEvent]()
+    swap(out, events)
     return out^
 
 

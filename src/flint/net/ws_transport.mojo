@@ -1617,7 +1617,9 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             _ = self.udp.send_raw(self.native_relay_ep, Int(reg.unsafe_ptr()), len(reg))
             _ = len(reg)
 
-        # Also send ROOM_MSG_JOIN with authenticated join_token (and HMAC trailer when RoomCode is known)
+        # Also send ROOM_MSG_JOIN: zero the `u32_arg`/`epoch` slot (bytes 16..19) when HMAC-signed
+        # so `RoomDirectoryRelay.poll` (`epoch == 0`) accepts it and never leaks `join_token` (#094).
+        var eff_u32 = UInt32(0) if code_opt else join_token
         var join_pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 40)
         join_pkt.append(UInt8(ROOM_WIRE_MAGIC & 0xFF))
         join_pkt.append(UInt8((ROOM_WIRE_MAGIC >> 8) & 0xFF))
@@ -1629,10 +1631,10 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         join_pkt.append(UInt8(peer_id & 0xFF))
         join_pkt.append(0)
         join_pkt.append(0)
-        join_pkt.append(UInt8(join_token & 0xFF))
-        join_pkt.append(UInt8((join_token >> 8) & 0xFF))
-        join_pkt.append(UInt8((join_token >> 16) & 0xFF))
-        join_pkt.append(UInt8((join_token >> 24) & 0xFF))
+        join_pkt.append(UInt8(eff_u32 & 0xFF))
+        join_pkt.append(UInt8((eff_u32 >> 8) & 0xFF))
+        join_pkt.append(UInt8((eff_u32 >> 16) & 0xFF))
+        join_pkt.append(UInt8((eff_u32 >> 24) & 0xFF))
         if code_opt:
             var join_nonce = UInt64(self.seq) * UInt64(2)
             var k = code_opt.value().ctrl_auth_key()

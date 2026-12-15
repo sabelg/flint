@@ -168,12 +168,11 @@ def start_dialogue_at_entry(
 
 
 struct GameplayEventBus(Resource, Movable):
-    """Stores bounded `DamageEvent`s in a `DamageEventRing` across multi-substep frames until consumed
-    (`#095`), plus gameplay telemetry counters."""
+    """Stores bounded `DamageEvent`s in a zero-copy `DamageEventRing` across multi-substep frames
+    until drained (`#095`), plus gameplay telemetry counters."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.GameplayEventBus")
 
     var damage_ring: DamageEventRing
-    var damage_events: List[DamageEvent]
     var total_hits_resolved: Int
     var total_kills: Int
     var total_staggers: Int
@@ -184,7 +183,6 @@ struct GameplayEventBus(Resource, Movable):
 
     def __init__(out self, max_damage_events: Int = MAX_DAMAGE_EVENTS):
         self.damage_ring = DamageEventRing(max_damage_events)
-        self.damage_events = List[DamageEvent]()
         self.total_hits_resolved = 0
         self.total_kills = 0
         self.total_staggers = 0
@@ -194,15 +192,16 @@ struct GameplayEventBus(Resource, Movable):
         self.fixed_ticks_stepped = 0
 
     def record_damage_event(mut self, ev: DamageEvent):
-        """Appends `ev` to the bounded `DamageEventRing` and keeps `damage_events` synchronized."""
+        """Appends `ev` directly to the bounded `DamageEventRing` in O(1) without per-hit copy (`#095`)."""
         self.damage_ring.push(ev)
-        self.damage_events = self.damage_ring.events.copy()
+
+    def pending_damage_count(self) -> Int:
+        """Returns the number of queued `DamageEvent`s in `damage_ring` without copying."""
+        return len(self.damage_ring.events)
 
     def drain_damage_events(mut self) -> List[DamageEvent]:
-        """Drains and returns all accumulated bounded `DamageEvent`s across multi-substep frames (`#095`)."""
-        var out = self.damage_ring.drain()
-        self.damage_events.clear()
-        return out^
+        """Zero-copy drains and returns all accumulated bounded `DamageEvent`s across multi-substep frames (`#095`)."""
+        return self.damage_ring.drain()
 
 
 def _resolve_combat_owner_entity(

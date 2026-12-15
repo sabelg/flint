@@ -3054,9 +3054,11 @@ def lookup_or_cook_ddc(
     full_path: String = "",
     cache_dir: String = DEFAULT_COOK_CACHE_DIR,
     force_normal: Bool = False,
+    allow_auto_pool: Bool = True,
 ) -> Tuple[CookedAssetBundle, Bool]:
     """Shared `.flcook` Derived Data Cache (DDC) lookup/store for both `cook_workspace` and
-    `AssetServer` loose-loading. Returns `(bundle, was_cache_hit)`."""
+    `AssetServer` loose-loading. Pass `allow_auto_pool=False` from worker threads to prevent
+    nested transient `JobPool` oversubscription (`#068`). Returns `(bundle, was_cache_hit)`."""
     var key = compute_cook_cache_key(source_bytes, meta, full_path)
     var effective_key = (key + "_nrm") if force_normal else key
     var cache_file = (cache_dir + "/" + effective_key + ".flcook") if cache_dir.byte_length() > 0 else String()
@@ -3066,9 +3068,13 @@ def lookup_or_cook_ddc(
             return (cached^, True)
     var cooked: CookedAssetBundle
     if force_normal:
-        cooked = cook_png_texture_bundle(source_bytes, meta, rel_path, force_normal=True)
+        cooked = cook_png_texture_bundle(
+            source_bytes, meta, rel_path, force_normal=True, allow_auto_pool=allow_auto_pool
+        )
     else:
-        cooked = cook_single_source_bytes(source_bytes, meta, rel_path, full_path, cache_dir)
+        cooked = cook_single_source_bytes(
+            source_bytes, meta, rel_path, full_path, cache_dir, allow_auto_pool=allow_auto_pool
+        )
     if cooked.valid and cache_file.byte_length() > 0:
         _ = make_dirs(cache_dir)
         _ = _save_bundle_to_cache(cache_file, cooked)

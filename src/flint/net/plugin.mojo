@@ -52,6 +52,7 @@ from flint.app.engine_app import (
     STAGE_POST_UPDATE,
     STAGE_SHUTDOWN,
     SystemFn,
+    _StageGraph,
 )
 from flint.assets.json import JsonDocument
 from flint.core.detsort import mix64
@@ -1304,6 +1305,10 @@ struct RollbackDriverResource(Resource, Movable):
     var last_resim_end_tick: Int
     var bind_tick_input_fn: Optional[RollbackBindInputFn]
     var resim_inputs_bound: Int
+    var stall_this_frame: Bool
+    var stalled_frames: Int
+    var auto_sync_fixed_systems: Bool
+    var _synced_fixed_system_count: Int
 
     def __init__(out self, capacity: Int = 64, slot_bytes: Int = 65536):
         self.enabled = True
@@ -1338,6 +1343,10 @@ struct RollbackDriverResource(Resource, Movable):
         self.last_resim_end_tick = -1
         self.bind_tick_input_fn = None
         self.resim_inputs_bound = 0
+        self.stall_this_frame = False
+        self.stalled_frames = 0
+        self.auto_sync_fixed_systems = True
+        self._synced_fixed_system_count = 0
 
     def set_input_binder(mut self, fn_ptr: RollbackBindInputFn):
         """Registers the typed `RollbackStepInputBuffer[InputT]` pre-step binder called before every resim tick."""
@@ -1381,6 +1390,32 @@ struct RollbackDriverResource(Resource, Movable):
         """Registers a deterministic `STAGE_FIXED_UPDATE` system into the flat resimulation table."""
         _ = self.register_resim_step(name, fn_ptr, user_ctx, len(self.resim_steps))
 
+    def _auto_sync_fixed_systems_from_stage(mut self, stage: _StageGraph):
+        """Dynamically syncs newly added `STAGE_FIXED_UPDATE` systems into `resim_steps` by value
+        without resurrecting explicitly unregistered steps (`#092`)."""
+        ref sys = stage.systems
+        for i in range(len(sys)):
+            var nm = sys[i].name
+            if (
+                nm == "flint.net.rollback_driver"
+                or nm == "flint.net.fixed_step"
+                or nm == "flint.net.rollback_bind_forward"
+            ):
+                continue
+            var found_idx = -1
+            for ri in range(len(self.resim_steps)):
+                if self.resim_steps[ri].name == nm:
+                    found_idx = ri
+                    break
+            if found_idx >= 0:
+                if self.resim_steps[found_idx].active:
+                    self.resim_steps[found_idx].fn_ptr = sys[i].fn_ptr
+                    self.resim_steps[found_idx].user_ctx = sys[i].user_ctx
+                    self.resim_steps[found_idx].order = i
+            else:
+                _ = self.register_resim_step(nm, sys[i].fn_ptr, sys[i].user_ctx, i)
+        self._synced_fixed_system_count = len(sys)
+
     def sync_fixed_systems_from(mut self, app: EngineApp):
         """Safely snapshots all `STAGE_FIXED_UPDATE` systems by value into the flat `resim_steps`
         table without retaining any raw pointer to `app.schedule` (`#092`)."""
@@ -1394,6 +1429,7 @@ struct RollbackDriverResource(Resource, Movable):
             ):
                 continue
             _ = self.register_resim_step(nm, sys[i].fn_ptr, sys[i].user_ctx, i)
+        self._synced_fixed_system_count = len(sys)
 
     def record_tick_input(mut self, tick: Int, payload: List[UInt8]):
         """Buffers canonical input bytes for `tick` so rollback resimulation replays identical inputs."""
@@ -3815,6 +3851,10 @@ def _sys_net_rollback_driver(
     if not rb.enabled or rb.is_resimulating:
         return
     var tick = Int(fix.tick_count)
+    if rb.auto_sync_fixed_systems and _ctx != 0:
+        ref fixed_stage = Pointer[_StageGraph, ImmutAnyOrigin](unsafe_from_address=_ctx)[unsafe_offset=0]
+        if tick == 0 or len(fixed_stage.systems) != rb._synced_fixed_system_count:
+            rb._auto_sync_fixed_systems_from_stage(fixed_stage)
     var step_dt = fix.dt if fix.dt > Float32(1.0e-6) else Float32(1.0 / 60.0)
     var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
     if rb.pending_restore_tick >= 0:
@@ -3977,11 +4017,13 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 exclusive=True,
             )
         if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_driver"):
+            var fixed_stage_addr = Int(Pointer(to=app.schedule.stages[STAGE_FIXED_UPDATE]))
             _ = app.add_system(
                 STAGE_FIXED_UPDATE,
                 "flint.net.rollback_driver",
                 _sys_net_rollback_driver,
                 exclusive=True,
+                user_ctx=fixed_stage_addr,
             )
         if not _has_net_system(app, STAGE_POST_UPDATE, "flint.net.replicate"):
             var after_trans_id = -1
@@ -4219,6 +4261,16 @@ def _poll_rollback_session_transport[
             )
         rb.request_restore(bridge.restore_tick, sess.current_tick)
 
+    # Enforce GGPO prediction-window cap & Rift drift pacing (`should_stall_frame()`, #092)
+    # Only stall when no rollback restore is pending so `_sys_net_rollback_driver` always completes resim!
+    if rb.pending_restore_tick < 0 and sess.should_stall_frame():
+        rb.stall_this_frame = True
+        rb.stalled_frames += 1
+        sess.stall_frames += 1
+        sess._broadcast_packet(transport, now_ms)
+        return
+    rb.stall_this_frame = False
+
     # Schedule & transmit local input frames for the upcoming tick
     var sched_t = sess.current_tick + sess.input_delay_ticks
     if buf.has_pending_local_input or sess.local_scheduled_tick < sched_t:
@@ -4259,6 +4311,7 @@ def _sys_net_rollback_poll[InputT: RollbackInput](
     if cfg_opt:
         now_ms = cfg_opt.value()[unsafe_offset=0].now_ms
     var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
+    rb.stall_this_frame = False
 
     if len(tr.rollback_virtual) > 0:
         _poll_rollback_session_transport(sess, rb, buf, tr.rollback_virtual[0], now_ms, world_ptr, pw_opt)
@@ -4270,6 +4323,11 @@ def _sys_net_rollback_poll[InputT: RollbackInput](
         _poll_rollback_session_transport(sess, rb, buf, tr.udp_hubs[0].transport, now_ms, world_ptr, pw_opt)
     elif len(tr.relayed_hubs) > 0:
         _poll_rollback_session_transport(sess, rb, buf, tr.relayed_hubs[0].transport, now_ms, world_ptr, pw_opt)
+
+    if rb.stall_this_frame:
+        var cfg_mut_opt = resources.get_ptr_mut[NetConfigResource]()
+        if cfg_mut_opt:
+            cfg_mut_opt.value()[unsafe_offset=0].clock_step_delta = -1
 
 
 def _sys_net_rollback_bind_forward[InputT: RollbackInput](
@@ -4376,8 +4434,7 @@ struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicit
         var rb_opt = app.resources.get_ptr_mut[RollbackDriverResource]()
         if rb_opt:
             rb_opt.value()[unsafe_offset=0].set_input_binder(_bind_rollback_step_inputs[Self.InputT])
-            if self.auto_sync_fixed_systems:
-                rb_opt.value()[unsafe_offset=0].sync_fixed_systems_from(app)
+            rb_opt.value()[unsafe_offset=0].auto_sync_fixed_systems = self.auto_sync_fixed_systems
 
         if not _has_net_system(app, STAGE_FIRST, "flint.net.rollback_poll"):
             _ = app.add_system(
@@ -4386,6 +4443,7 @@ struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicit
                 _sys_net_rollback_poll[Self.InputT],
                 exclusive=True,
             )
+        var fixed_stage_addr = Int(Pointer(to=app.schedule.stages[STAGE_FIXED_UPDATE]))
         var drv_id = -1
         if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_driver"):
             drv_id = app.add_system(
@@ -4393,12 +4451,15 @@ struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicit
                 "flint.net.rollback_driver",
                 _sys_net_rollback_driver,
                 exclusive=True,
+                user_ctx=fixed_stage_addr,
             )
         else:
             ref fsys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
             for i in range(len(fsys)):
                 if fsys[i].name == "flint.net.rollback_driver":
                     drv_id = fsys[i].id
+                    if fsys[i].user_ctx == 0:
+                        fsys[i].user_ctx = fixed_stage_addr
                     break
         if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_bind_forward"):
             _ = app.add_system(
@@ -4408,3 +4469,5 @@ struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicit
                 exclusive=True,
                 after_system_id=drv_id,
             )
+        if rb_opt and self.auto_sync_fixed_systems:
+            rb_opt.value()[unsafe_offset=0].sync_fixed_systems_from(app)

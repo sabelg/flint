@@ -839,6 +839,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
     var ctrl_hmac_verified: Int
     var ctrl_replay_drops: Int
     var idle_timeout_ms: Float64
+    var host_elect_timeout_ms: Float64
 
     def __init__(
         out self,
@@ -849,6 +850,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
         max_rooms_per_endpoint: Int = ROOM_DEFAULT_MAX_ROOMS_PER_ENDPOINT,
         default_max_peers: Int = ROOM_MAX_PEERS,
         require_ctrl_hmac: Bool = True,
+        host_elect_timeout_ms: Float64 = 300.0,
     ):
         self.transport = transport^
         self.default_max_peers = max(1, min(ROOM_MAX_DYNAMIC_PEERS, default_max_peers))
@@ -869,6 +871,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
         self.ctrl_hmac_verified = 0
         self.ctrl_replay_drops = 0
         self.idle_timeout_ms = max(0.0, idle_timeout_ms)
+        self.host_elect_timeout_ms = max(0.0, host_elect_timeout_ms)
 
     def _check_rate_limit(mut self, ep: NetEndpoint, now_ms: Float64, is_ctrl: Bool) -> Bool:
         var slot = -1
@@ -1323,7 +1326,7 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
             elif msg_kind == ROOM_MSG_HOST_ELECT:
                 if not self._check_rate_limit(v.sender, now_ms, True):
                     continue
-                if v.length > ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES:
+                if v.length > ROOM_CTRL_HEADER_BYTES + 8 + 12 + AEAD_TAG_BYTES + ROOM_CTRL_AUTH_TRAILER_BYTES:
                     self.auth_rejected_packets += 1
                     continue
                 var ridx = self._find_room(tok)
@@ -1340,6 +1343,17 @@ struct RoomDirectoryRelay[T: NetTransport & Deinitable](Movable):
                     if self.require_ctrl_hmac or self.rooms[ridx].has_ctrl_auth_key:
                         if not self._verify_room_ctrl_envelope(ridx, v.sender, v.data_ptr, v.length):
                             continue
+                    # `#094`: Host-timeout gate — reject premature host-stealing elections while current host is alive!
+                    var cur_host = self.rooms[ridx].host_peer_id
+                    if (
+                        cur_host >= 0
+                        and cur_host < r_cap
+                        and cur_host != sender_pid
+                        and self.rooms[ridx].peers[cur_host].active
+                        and (now_ms - self.rooms[ridx].peers[cur_host].last_seen_ms) < self.host_elect_timeout_ms
+                    ):
+                        self.auth_rejected_packets += 1
+                        continue
                     if epoch > self.rooms[ridx].host_epoch and epoch <= self.rooms[ridx].host_epoch + ROOM_MAX_EPOCH_JUMP:
                         self.rooms[ridx].last_activity_ms = now_ms
                         self.rooms[ridx].host_epoch = epoch
@@ -1774,11 +1788,10 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         self.joiner_hs.clear()
         var hs = NoiseHandshakeState(NOISE_PATTERN_XX, True, self.noise_static_priv)
         hs._mix_hash(self.room_psk_bytes)
-        var m1_payload = _room_pfs_psk_mac(
-            self.room_psk_bytes, "flint-room-m1", self.session_token, self.local_peer_id, self.join_token
-        )
-        var m1 = hs.write_message(m1_payload)
-        zeroize_bytes(m1_payload)
+        # `#094`: Send an EMPTY payload in cleartext Noise_XX Msg1 (`-> e`) so the 25-bit
+        # RoomCode PSK MAC is NEVER exposed to offline brute-force from eavesdropped Msg1!
+        var empty_m1 = List[UInt8]()
+        var m1 = hs.write_message(empty_m1)
         if not m1[0]:
             self.pfs_handshakes_failed += 1
             return
@@ -1829,15 +1842,8 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             var hs = NoiseHandshakeState(NOISE_PATTERN_XX, False, self.noise_static_priv)
             hs._mix_hash(self.room_psk_bytes)
             var r1 = hs.read_message(body)
-            if not r1[0]:
-                self.pfs_handshakes_failed += 1
-                return
-            var expected_m1 = _room_pfs_psk_mac(
-                self.room_psk_bytes, "flint-room-m1", self.session_token, src_pid, self.join_token
-            )
-            var mac_ok = constant_time_eq(r1[1], expected_m1)
-            zeroize_bytes(expected_m1)
-            if not mac_ok:
+            # `#094`: Cleartext Msg1 MUST carry an empty payload (PSK MAC verified only in encrypted Msg2/Msg3).
+            if not r1[0] or len(r1[1]) != 0:
                 self.pfs_handshakes_failed += 1
                 return
             # Build Msg2 payload encrypted under ephemeral X25519 Noise_XX (ee + es):
@@ -1893,12 +1899,18 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                 self.pfs_handshakes_failed += 1
                 self.joiner_hs.clear()
                 return
-            var cookie_echo = List[UInt8](capacity=ROOM_PFS_COOKIE_BYTES)
+            # Send Noise_XX Msg3 (s, se) encrypted payload: [stateless_cookie(16) | psk_mac_m3(32)] (`#094`)
+            var m3_mac = _room_pfs_psk_mac(
+                self.room_psk_bytes, "flint-room-m3", self.session_token, self.local_peer_id, self.join_token
+            )
+            var m3_pt = List[UInt8](capacity=ROOM_PFS_COOKIE_BYTES + 32)
             for i in range(ROOM_PFS_COOKIE_BYTES):
-                cookie_echo.append(r2[1][64 + i])
-            # Send Noise_XX Msg3 (s, se) echoing stateless cookie + mutual static authentication
-            var m3 = self.joiner_hs[0].write_message(cookie_echo)
-            zeroize_bytes(cookie_echo)
+                m3_pt.append(r2[1][64 + i])
+            for i in range(32):
+                m3_pt.append(m3_mac[i])
+            zeroize_bytes(m3_mac)
+            var m3 = self.joiner_hs[0].write_message(m3_pt)
+            zeroize_bytes(m3_pt)
             if not m3[0]:
                 self.pfs_handshakes_failed += 1
                 self.joiner_hs.clear()
@@ -1919,15 +1931,33 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             if hidx < 0:
                 return
             var r3 = self.host_hs_states[hidx].read_message(body)
-            if not r3[0]:
+            if not r3[0] or len(r3[1]) != ROOM_PFS_COOKIE_BYTES + 32:
                 self.pfs_handshakes_failed += 1
                 self._remove_host_hs(hidx)
                 return
             if self.require_cookie_and_token:
-                if not constant_time_eq(r3[1], self.host_hs_cookies[hidx]):
+                var recv_cookie = List[UInt8](capacity=ROOM_PFS_COOKIE_BYTES)
+                for i in range(ROOM_PFS_COOKIE_BYTES):
+                    recv_cookie.append(r3[1][i])
+                var cookie_ok = constant_time_eq(recv_cookie, self.host_hs_cookies[hidx])
+                zeroize_bytes(recv_cookie)
+                if not cookie_ok:
                     self.pfs_handshakes_failed += 1
                     self._remove_host_hs(hidx)
                     return
+            var recv_m3_mac = List[UInt8](capacity=32)
+            for i in range(32):
+                recv_m3_mac.append(r3[1][ROOM_PFS_COOKIE_BYTES + i])
+            var expected_m3 = _room_pfs_psk_mac(
+                self.room_psk_bytes, "flint-room-m3", self.session_token, src_pid, self.join_token
+            )
+            var m3_mac_ok = constant_time_eq(recv_m3_mac, expected_m3)
+            zeroize_bytes(recv_m3_mac)
+            zeroize_bytes(expected_m3)
+            if not m3_mac_ok:
+                self.pfs_handshakes_failed += 1
+                self._remove_host_hs(hidx)
+                return
             _ = self.host_hs_states[hidx].split_transport_keys()
             self._remove_host_hs(hidx)
             self.pfs_handshakes_completed += 1
@@ -2062,15 +2092,32 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         return self.local_peer_id
 
     def _broadcast_host_election(mut self, new_epoch: UInt32):
-        var pkt = List[UInt8](capacity=ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES)
+        var aead_body_len = 8 + 12 + AEAD_TAG_BYTES
+        var use_aead = self.pfs_established or not self.require_noise_pfs
+        var pkt = List[UInt8](
+            capacity=ROOM_CTRL_HEADER_BYTES
+            + (aead_body_len if use_aead else 12)
+            + ROOM_CTRL_AUTH_TRAILER_BYTES
+        )
         _rm_put_u32_le(pkt, ROOM_WIRE_MAGIC)
         _rm_put_u64_le(pkt, self.session_token)
         pkt.append(ROOM_MSG_HOST_ELECT)
         pkt.append(UInt8(self.local_peer_id & 0xFF))
-        _rm_put_u16_le(pkt, UInt16(0))
+        _rm_put_u16_le(pkt, UInt16(aead_body_len) if use_aead else UInt16(0))
         _rm_put_u32_le(pkt, new_epoch)
-        _rm_put_u32_le(pkt, self.last_confirmed_tick)
-        _rm_put_u64_le(pkt, self.last_state_hash)
+        if use_aead:
+            var aad = pkt.copy()
+            var pt = List[UInt8](capacity=12)
+            _rm_put_u32_le(pt, self.last_confirmed_tick)
+            _rm_put_u64_le(pt, self.last_state_hash)
+            var nonce64 = (UInt64(self.local_peer_id & 0xFF) << 48) | self.tx_nonce_seq
+            self.tx_nonce_seq += 1
+            _rm_put_u64_le(pkt, nonce64)
+            aead_seal(self.room_key, nonce64, aad, pt, pkt, salt=new_epoch)
+            self.aead_packets_sent += 1
+        else:
+            _rm_put_u32_le(pkt, self.last_confirmed_tick)
+            _rm_put_u64_le(pkt, self.last_state_hash)
         self._append_ctrl_hmac_trailer(pkt)
         _ = self.transport.send_raw(self.relay_endpoint, Int(pkt.unsafe_ptr()), len(pkt))
         _ = len(pkt)
@@ -2089,6 +2136,8 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
         if self.connected and (now_ms - self.last_heartbeat_sent_ms) >= self.heartbeat_interval_ms:
             self._send_ctrl(ROOM_MSG_HEARTBEAT, self.host_epoch)
             self.last_heartbeat_sent_ms = now_ms
+            if self.is_host:
+                self.last_host_heard_ms = now_ms
         # Retry joiner Noise_XX PFS handshake until established (resilient to 4G/WiFi packet loss)
         if (
             self.require_noise_pfs
@@ -2212,7 +2261,16 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
             elif kind == ROOM_MSG_HOST_ELECT:
                 if arg_pid < 0 or arg_pid >= self.max_peers:
                     continue
-                if v.length == ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES:
+                var aead_body_len = 8 + 12 + AEAD_TAG_BYTES
+                var has_hmac_aead = (
+                    v.length == ROOM_CTRL_HEADER_BYTES + aead_body_len + ROOM_CTRL_AUTH_TRAILER_BYTES
+                    and extra_u16 == aead_body_len
+                )
+                var has_hmac_plain = (
+                    v.length == ROOM_CTRL_HEADER_BYTES + 12 + ROOM_CTRL_AUTH_TRAILER_BYTES
+                    and extra_u16 == 0
+                )
+                if has_hmac_aead or has_hmac_plain:
                     var ever = room_ctrl_verify_envelope(
                         self.ctrl_auth_key, v.data_ptr, v.length, self.peer_ctrl_replay_windows[arg_pid]
                     )
@@ -2224,6 +2282,49 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     self.ctrl_hmac_verified += 1
                 elif self.require_ctrl_hmac or v.length != ROOM_CTRL_HEADER_BYTES + 12:
                     # `#094`: Reject short/truncated/unauthenticated ROOM_MSG_HOST_ELECT frames!
+                    self.ctrl_hmac_failures += 1
+                    continue
+                var elect_tick: UInt32
+                var elect_hash: UInt64
+                if has_hmac_aead:
+                    var nonce64 = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
+                    var nonce_pid = Int((nonce64 >> 48) & UInt64(0xFF))
+                    var nonce_seq = nonce64 & UInt64(0x0000FFFFFFFFFFFF)
+                    if nonce_pid != arg_pid:
+                        self.aead_auth_failures += 1
+                        continue
+                    if not self.peer_replay_windows[arg_pid].would_accept(nonce_seq):
+                        self.aead_replay_drops += 1
+                        continue
+                    var pt = List[UInt8]()
+                    if not self._decrypt_body(
+                        v.data_ptr, ROOM_CTRL_HEADER_BYTES + aead_body_len, extra_u16, epoch, pt
+                    ) or len(pt) != 12:
+                        continue
+                    self.peer_replay_windows[arg_pid].record(nonce_seq)
+                    var pt_ptr = Int(pt.unsafe_ptr())
+                    elect_tick = _rm_u32_le(pt_ptr, 0)
+                    elect_hash = _rm_u64_le(pt_ptr, 4)
+                    _ = len(pt)
+                elif self.require_noise_pfs or self.pfs_established:
+                    # `#094`: Reject plaintext ROOM_MSG_HOST_ELECT when PFS AEAD is active!
+                    self.aead_auth_failures += 1
+                    self.ctrl_hmac_failures += 1
+                    continue
+                else:
+                    elect_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
+                    elect_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
+                # `#094`: Host-timeout gate — reject premature host-stealing elections while current host is alive!
+                if self.is_host:
+                    self.ctrl_hmac_failures += 1
+                    continue
+                if (
+                    self.host_peer_id >= 0
+                    and self.host_peer_id < self.max_peers
+                    and self.peers[self.host_peer_id].active
+                    and arg_pid != self.host_peer_id
+                    and (now_ms - self.last_host_heard_ms) < self.host_timeout_ms * 0.5
+                ):
                     self.ctrl_hmac_failures += 1
                     continue
                 if (
@@ -2238,8 +2339,8 @@ struct RoomSession[T: NetTransport & Deinitable](Movable):
                     self.is_host = (self.local_peer_id == arg_pid)
                     self.last_host_heard_ms = now_ms
                     self.migrations_completed += 1
-                    self.last_confirmed_tick = _rm_u32_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES)
-                    self.last_state_hash = _rm_u64_le(v.data_ptr, ROOM_CTRL_HEADER_BYTES + 4)
+                    self.last_confirmed_tick = elect_tick
+                    self.last_state_hash = elect_hash
             elif kind == ROOM_MSG_DATA:
                 if arg_pid < 0 or arg_pid >= self.max_peers or v.length < ROOM_CTRL_HEADER_BYTES + 8 + AEAD_TAG_BYTES:
                     self.aead_auth_failures += 1
@@ -2349,7 +2450,9 @@ struct VirtualNetPieHarness(Movable):
         var relay_addr = relay_ep_tr.local_endpoint()
         var clamped_n = max(2, min(ROOM_MAX_DYNAMIC_PEERS, peer_count))
         self.relay = RoomDirectoryRelay[VirtualEndpoint](
-            relay_ep_tr^, default_max_peers=max(ROOM_MAX_PEERS, clamped_n)
+            relay_ep_tr^,
+            default_max_peers=max(ROOM_MAX_PEERS, clamped_n),
+            host_elect_timeout_ms=max(150.0, host_timeout_ms * 0.5),
         )
         self.peers = List[RoomSession[VirtualEndpoint]](capacity=clamped_n)
         self.peer_checksums = Array[UInt64, ROOM_MAX_PEERS](fill=0)

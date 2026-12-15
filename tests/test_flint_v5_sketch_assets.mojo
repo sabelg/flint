@@ -1,6 +1,7 @@
 """Scene-level GLB instances, animation isolation, file textures, and live material edits."""
 from std.ffi import external_call
 from std.math import abs, sqrt
+from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Vec3
@@ -12,15 +13,19 @@ from flint.assets.cooker_v2 import (
     cook_png_texture_bundle,
     cook_png_texture_bundle_with_pool,
     cook_workspace,
+    lookup_or_cook_ddc,
     pack_workspace_incremental,
 )
 from flint.assets.draco import (
     DRACO_MESH_EDGEBREAKER,
+    DRACO_UID_JOINTS_1,
+    DRACO_UID_WEIGHTS_1,
     decode_draco_mesh,
     decode_draco_raw,
     encode_draco_mesh,
     encode_draco_mesh_with_remap,
 )
+from flint.assets.json import parse_json
 from flint.assets.flpk_v3 import (
     ASSET_KIND_RAW,
     ASSET_KIND_TEXTURE,
@@ -613,7 +618,16 @@ def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
         sph.colors.append(UInt8((vi * 53 + 80) & 255))
         sph.colors.append(UInt8(255))
 
-    var drc = encode_draco_mesh(sph, pos_bits=14, norm_bits=10, uv_bits=12)
+    # Default `encode_draco_mesh` now uses Edgebreaker (`use_edgebreaker=True`, #065);
+    # test both default Edgebreaker AND explicit Sequential exact-order round-trips.
+    var drc_eb = encode_draco_mesh(sph, pos_bits=14, norm_bits=10, uv_bits=12)
+    assert_true(len(drc_eb) > 20, "Default Edgebreaker Draco bitstream must be non-empty")
+    var drc_eb_raw = decode_draco_raw(drc_eb)
+    assert_true(drc_eb_raw[0] and drc_eb_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+    var drc_eb_dec = decode_draco_mesh(drc_eb)
+    assert_true(drc_eb_dec[0] and len(drc_eb_dec[1].indices) == len(sph.indices))
+
+    var drc = encode_draco_mesh(sph, pos_bits=14, norm_bits=10, uv_bits=12, use_edgebreaker=False)
     assert_true(len(drc) > 20, "Draco bitstream must be non-empty")
     assert_equal(Int(drc[0]), 0x44)  # 'D'
     assert_equal(Int(drc[1]), 0x52)  # 'R'
@@ -1379,6 +1393,252 @@ def test_v20f_bulk_cook_cache_incremental_flpk_and_edgebreaker_default() raises:
     _ = remove_file(flpk_path)
 
 
+def test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool() raises:
+    # 1. #065 Canonical `use_edgebreaker=True` default on `encode_draco_mesh` & `encode_draco_mesh_with_remap`
+    var cube = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var def_eb = encode_draco_mesh(cube)
+    var def_raw = decode_draco_raw(def_eb)
+    assert_true(def_raw[0], "default encode_draco_mesh must decode cleanly")
+    assert_equal(
+        def_raw[1].encoder_method,
+        DRACO_MESH_EDGEBREAKER,
+        "encode_draco_mesh must default to use_edgebreaker=True (#065)",
+    )
+    var def_rm = encode_draco_mesh_with_remap(cube)
+    var def_rm_raw = decode_draco_raw(def_rm[0])
+    assert_true(def_rm_raw[0] and def_rm_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+
+    # 2. #065 8-bone `JOINTS_1`/`WEIGHTS_1` Draco encode & decode + GLB `KHR_draco_mesh_compression`
+    var m8 = box(Float32(1.2), Float32(0.8), Float32(0.9))
+    var vc8 = m8.vertex_count()
+    m8.joints = List[UInt16](capacity=vc8 * 4)
+    m8.weights = List[Float32](capacity=vc8 * 4)
+    m8.joints_extra = List[UInt16](capacity=vc8 * 4)
+    m8.weights_extra = List[Float32](capacity=vc8 * 4)
+    for vi in range(vc8):
+        var b0 = UInt16(vi & 3)
+        m8.joints.append(b0)
+        m8.joints.append(UInt16(1))
+        m8.joints.append(UInt16(2))
+        m8.joints.append(UInt16(3))
+        m8.weights.append(Float32(0.30))
+        m8.weights.append(Float32(0.20))
+        m8.weights.append(Float32(0.15))
+        m8.weights.append(Float32(0.10))
+        m8.joints_extra.append(UInt16(4 + (vi & 1)))
+        m8.joints_extra.append(UInt16(6))
+        m8.joints_extra.append(UInt16(7))
+        m8.joints_extra.append(UInt16(8))
+        m8.weights_extra.append(Float32(0.10))
+        m8.weights_extra.append(Float32(0.08))
+        m8.weights_extra.append(Float32(0.05))
+        m8.weights_extra.append(Float32(0.02))
+
+    var drc8 = encode_draco_mesh(m8)
+    var raw8 = decode_draco_raw(drc8)
+    assert_true(raw8[0] and raw8[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+    assert_true(raw8[1].find_by_unique_id(DRACO_UID_JOINTS_1) >= 0, "Draco bitstream must contain JOINTS_1 attribute")
+    assert_true(raw8[1].find_by_unique_id(DRACO_UID_WEIGHTS_1) >= 0, "Draco bitstream must contain WEIGHTS_1 attribute")
+    var dec8 = decode_draco_mesh(drc8)
+    assert_true(dec8[0], "decode_draco_mesh must decode 8-bone seam-aware Edgebreaker mesh")
+    ref dm8 = dec8[1]
+    assert_equal(len(dm8.joints), dm8.vertex_count() * 4)
+    assert_equal(len(dm8.weights), dm8.vertex_count() * 4)
+    assert_equal(len(dm8.joints_extra), dm8.vertex_count() * 4)
+    assert_equal(len(dm8.weights_extra), dm8.vertex_count() * 4)
+    for vi in range(dm8.vertex_count()):
+        assert_equal(dm8.joints[vi * 4 + 1], UInt16(1))
+        assert_equal(dm8.joints_extra[vi * 4 + 1], UInt16(6))
+        assert_equal(dm8.joints_extra[vi * 4 + 2], UInt16(7))
+        assert_equal(dm8.joints_extra[vi * 4 + 3], UInt16(8))
+        assert_true(abs(dm8.weights_extra[vi * 4 + 0] - Float32(0.10)) < Float32(0.002))
+        assert_true(abs(dm8.weights_extra[vi * 4 + 1] - Float32(0.08)) < Float32(0.002))
+        assert_true(abs(dm8.weights_extra[vi * 4 + 2] - Float32(0.05)) < Float32(0.002))
+        assert_true(abs(dm8.weights_extra[vi * 4 + 3] - Float32(0.02)) < Float32(0.002))
+
+    # GLB export of >4-bone mesh must KEEP `KHR_draco_mesh_compression` and emit JOINTS_1/WEIGHTS_1!
+    var mdl8 = NativeModel()
+    mdl8.meshes.append(m8.copy())
+    var glb8 = encode_native_glb_draco(mdl8)
+    assert_true(len(glb8) > 64)
+    var jlen8 = (
+        Int(glb8[12]) | (Int(glb8[13]) << 8) | (Int(glb8[14]) << 16) | (Int(glb8[15]) << 24)
+    )
+    var jbytes8 = List[UInt8](capacity=jlen8)
+    for bi in range(jlen8):
+        jbytes8.append(glb8[20 + bi])
+    var json8 = String(unsafe_from_utf8=jbytes8)
+    assert_true(json8.find("KHR_draco_mesh_compression") >= 0, ">4-bone GLB must still use Draco compression (#065)")
+    assert_true(json8.find('"JOINTS_1": 6') >= 0, "Draco extension must map JOINTS_1 -> uid 6")
+    assert_true(json8.find('"WEIGHTS_1": 7') >= 0, "Draco extension must map WEIGHTS_1 -> uid 7")
+    var doc8 = parse_json(jbytes8)
+    var bv_arr8 = doc8.object_get(doc8.root, "bufferViews")
+    var meshes8 = doc8.object_get(doc8.root, "meshes")
+    var prim8 = doc8.at(doc8.object_get(doc8.at(meshes8, 0), "primitives"), 0)
+    var ext8 = doc8.object_get(doc8.object_get(prim8, "extensions"), "KHR_draco_mesh_compression")
+    var drc_bv8 = doc8.integer(doc8.object_get(ext8, "bufferView"), -1)
+    assert_true(drc_bv8 >= 0)
+    var bin_hdr8 = 20 + jlen8
+    var bin_off8 = bin_hdr8 + 8
+    var bv8_node = doc8.at(bv_arr8, drc_bv8)
+    var bv8_off = doc8.integer(doc8.object_get(bv8_node, "byteOffset"), 0)
+    var bv8_len = doc8.integer(doc8.object_get(bv8_node, "byteLength"), 0)
+    var emb_drc8 = List[UInt8](capacity=bv8_len)
+    for bi in range(bv8_len):
+        emb_drc8.append(glb8[bin_off8 + bv8_off + bi])
+    var emb_dec8 = decode_draco_mesh(emb_drc8)
+    assert_true(emb_dec8[0] and len(emb_dec8[1].joints_extra) == emb_dec8[1].vertex_count() * 4)
+    assert_equal(emb_dec8[1].joints_extra[3], UInt16(8))
+
+    # 3. #065 Morphed primitives with seams (`allow_seams=True`) in `glb_writer.mojo`
+    var cm = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var cm_vc = cm.vertex_count()
+    cm.morph_count = 1
+    cm.morph_names.append("Stretch")
+    cm.morph_positions = List[Float32](capacity=cm_vc * 3)
+    cm.morph_normals = List[Float32](capacity=cm_vc * 3)
+    for vi in range(cm_vc):
+        cm.morph_positions.append(cm.positions[vi * 3] * Float32(0.25))
+        cm.morph_positions.append(cm.positions[vi * 3 + 1] * Float32(-0.15))
+        cm.morph_positions.append(cm.positions[vi * 3 + 2] * Float32(0.35))
+        cm.morph_normals.append(Float32(0.05))
+        cm.morph_normals.append(Float32(0.0))
+        cm.morph_normals.append(Float32(-0.05))
+    var cm_mdl = NativeModel()
+    cm_mdl.meshes.append(cm.copy())
+    var cm_glb = encode_native_glb_draco(cm_mdl)
+    assert_true(len(cm_glb) > 64)
+    var cjlen = (
+        Int(cm_glb[12]) | (Int(cm_glb[13]) << 8) | (Int(cm_glb[14]) << 16) | (Int(cm_glb[15]) << 24)
+    )
+    var cjbytes = List[UInt8](capacity=cjlen)
+    for bi in range(cjlen):
+        cjbytes.append(cm_glb[20 + bi])
+    var cjson = String(unsafe_from_utf8=cjbytes)
+    assert_true(cjson.find("KHR_draco_mesh_compression") >= 0)
+    assert_true(cjson.find('"targets"') >= 0)
+    var cdoc = parse_json(cjbytes)
+    var cbvs = cdoc.object_get(cdoc.root, "bufferViews")
+    var caccs = cdoc.object_get(cdoc.root, "accessors")
+    var cprim = cdoc.at(cdoc.object_get(cdoc.at(cdoc.object_get(cdoc.root, "meshes"), 0), "primitives"), 0)
+    var cext = cdoc.object_get(cdoc.object_get(cprim, "extensions"), "KHR_draco_mesh_compression")
+    var cdrc_bv = cdoc.integer(cdoc.object_get(cext, "bufferView"), -1)
+    var cbin_off = 20 + cjlen + 8
+    var cdrc_node = cdoc.at(cbvs, cdrc_bv)
+    var cdrc_off = cdoc.integer(cdoc.object_get(cdrc_node, "byteOffset"), 0)
+    var cdrc_len = cdoc.integer(cdoc.object_get(cdrc_node, "byteLength"), 0)
+    var cm_drc = List[UInt8](capacity=cdrc_len)
+    for bi in range(cdrc_len):
+        cm_drc.append(cm_glb[cbin_off + cdrc_off + bi])
+    var cm_raw = decode_draco_raw(cm_drc)
+    assert_true(cm_raw[0] and cm_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+    assert_true(
+        cm_raw[1].attributes[0].num_entries < cm_vc,
+        "morphed hard-edge cube GLB must weld seam positions (`allow_seams=True`, #065)",
+    )
+    var cm_dec = decode_draco_mesh(cm_drc)
+    assert_true(cm_dec[0])
+    var expected_unrolled = cm_dec[1].vertex_count()
+    var tgt0 = cdoc.at(cdoc.object_get(cprim, "targets"), 0)
+    var tgt_pos_acc_idx = cdoc.integer(cdoc.object_get(tgt0, "POSITION"), -1)
+    assert_true(tgt_pos_acc_idx >= 0)
+    var tgt_pos_acc = cdoc.at(caccs, tgt_pos_acc_idx)
+    assert_equal(
+        cdoc.integer(cdoc.object_get(tgt_pos_acc, "count"), -1),
+        expected_unrolled,
+        "glTF morph target accessor count must match split-seam unrolled Draco vertex count (#065)",
+    )
+    var tgt_bv_idx = cdoc.integer(cdoc.object_get(tgt_pos_acc, "bufferView"), -1)
+    var tgt_bv = cdoc.at(cbvs, tgt_bv_idx)
+    var tgt_off = cdoc.integer(cdoc.object_get(tgt_bv, "byteOffset"), 0)
+    for dv in range(expected_unrolled):
+        var px = cm_dec[1].positions[dv * 3]
+        var py = cm_dec[1].positions[dv * 3 + 1]
+        var pz = cm_dec[1].positions[dv * 3 + 2]
+        var f_off = cbin_off + tgt_off + dv * 12
+        var dx = bitcast[DType.float32](
+            UInt32(cm_glb[f_off])
+            | (UInt32(cm_glb[f_off + 1]) << 8)
+            | (UInt32(cm_glb[f_off + 2]) << 16)
+            | (UInt32(cm_glb[f_off + 3]) << 24)
+        )
+        var dy = bitcast[DType.float32](
+            UInt32(cm_glb[f_off + 4])
+            | (UInt32(cm_glb[f_off + 5]) << 8)
+            | (UInt32(cm_glb[f_off + 6]) << 16)
+            | (UInt32(cm_glb[f_off + 7]) << 24)
+        )
+        var dz = bitcast[DType.float32](
+            UInt32(cm_glb[f_off + 8])
+            | (UInt32(cm_glb[f_off + 9]) << 8)
+            | (UInt32(cm_glb[f_off + 10]) << 16)
+            | (UInt32(cm_glb[f_off + 11]) << 24)
+        )
+        assert_true(abs(dx - px * Float32(0.25)) < Float32(0.004))
+        assert_true(abs(dy - py * Float32(-0.15)) < Float32(0.004))
+        assert_true(abs(dz - pz * Float32(0.35)) < Float32(0.004))
+
+    # 4. #068 `allow_auto_pool=False` in `lookup_or_cook_ddc` & zero nested `JobPool` in `AssetServer` workers
+    var pid = String(external_call["getpid", Int32]())
+    var ddc_root = "/tmp/flint_v21f_nopool_" + pid
+    var ddc_cache = ddc_root + "/cache"
+    _ = make_dirs(ddc_root)
+    _ = make_dirs(ddc_cache)
+    var px64 = List[UInt32](capacity=64 * 64)
+    for y in range(64):
+        for x in range(64):
+            var r = UInt32((x * 4) & 255)
+            var g = UInt32((y * 4) & 255)
+            var b = UInt32(((x + y) * 2) & 255)
+            px64.append(UInt32(0xFF000000) | (b << 16) | (g << 8) | r)
+    var png64 = encode_png(px64, 64, 64)
+    var meta64 = AssetMeta()
+    meta64.asset_kind = ASSET_KIND_TEXTURE
+    meta64.generate_mips = True
+    var ddc_serial = lookup_or_cook_ddc(
+        png64, meta64, "t64.png", "", "", force_normal=False, allow_auto_pool=False
+    )
+    var ddc_auto = lookup_or_cook_ddc(
+        png64, meta64, "t64.png", "", "", force_normal=False, allow_auto_pool=True
+    )
+    assert_true(ddc_serial[0].valid and ddc_auto[0].valid)
+    assert_equal(len(ddc_serial[0].chunks), len(ddc_auto[0].chunks))
+    assert_equal(len(ddc_serial[0].chunks[0].raw_payload), len(ddc_auto[0].chunks[0].raw_payload))
+    var ddc_nrm = lookup_or_cook_ddc(
+        png64, meta64, "t64_n.png", "", "", force_normal=True, allow_auto_pool=False
+    )
+    assert_true(ddc_nrm[0].valid and len(ddc_nrm[0].chunks) >= 1)
+
+    # Concurrent AssetServer async texture/mesh loads + hot-reload on a shared JobPool (no nested pools!)
+    assert_true(write_bytes(ddc_root + "/a.png", png64))
+    assert_true(write_bytes(ddc_root + "/b.png", png64))
+    var m_glb_bytes = encode_native_glb(mdl8)
+    assert_true(write_bytes(ddc_root + "/m.glb", m_glb_bytes))
+    var srv = AssetServer(enable_watcher=False)
+    srv.loose_root = ddc_root
+    srv.cook_cache_dir = ddc_cache
+    var pool = JobPool()
+    _ = pool.allocate()
+    _ = pool.start(2)
+    srv.attach_job_pool(pool)
+    var ha = srv.load_texture_async("a.png", pool, progressive=False)
+    var hb = srv.load_texture_async("b.png", pool, progressive=False)
+    var hm = srv.load_mesh_async("m.glb", pool)
+    var flushed = srv.flush_async_loads(pool)
+    assert_true(flushed >= 3)
+    assert_true(Bool(srv.textures.get_ptr(ha)))
+    assert_true(Bool(srv.textures.get_ptr(hb)))
+    assert_true(Bool(srv.meshes.get_ptr(hm)))
+    assert_true(srv.enqueue_hot_reload_async("a.png", pool))
+    _ = srv.flush_async_loads(pool)
+    assert_true(Bool(srv.textures.get_ptr(ha)))
+    srv.detach_job_pool()
+    pool.stop()
+    _ = remove_file(ddc_root + "/a.png")
+    _ = remove_file(ddc_root + "/b.png")
+    _ = remove_file(ddc_root + "/m.glb")
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -1416,4 +1676,5 @@ def main() raises:
     test_v18f_live_ktx2_bc7_parallel_cooker_and_glb()
     test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph()
     test_v20f_bulk_cook_cache_incremental_flpk_and_edgebreaker_default()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB, bulk .flcook/incremental .flpk & Edgebreaker default")
+    test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB, bulk .flcook/incremental .flpk, Edgebreaker default, Draco morphed seams/8-bone & zero nested JobPool")

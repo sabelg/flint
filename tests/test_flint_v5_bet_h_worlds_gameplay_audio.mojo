@@ -13,6 +13,7 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.assets.json import parse_json
+from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
 from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import Entity, World
@@ -949,13 +950,15 @@ def test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions() r
     assert_true(abs(app.world.get_ptr[CombatStateComponent](defender).value()[unsafe_offset=0].hp - Float32(50.0)) < Float32(0.01))
 
     ref bus = app.resources.get_ptr_mut[GameplayEventBus]().value()[unsafe_offset=0]
-    assert_equal(len(bus.damage_events), 2, "DamageEventRing must preserve all hits across multiple substeps until drained")
+    assert_equal(len(bus.damage_ring.events), 2, "DamageEventRing must preserve all hits across multiple substeps until drained")
+    assert_equal(bus.pending_damage_count(), 2)
     assert_equal(bus.damage_ring.total_recorded, 2)
-    assert_true(abs(bus.damage_events[0].final_damage - Float32(40.0)) < Float32(0.01))
-    assert_true(abs(bus.damage_events[1].final_damage - Float32(10.0)) < Float32(0.01))
+    assert_true(abs(bus.damage_ring.events[0].final_damage - Float32(40.0)) < Float32(0.01))
+    assert_true(abs(bus.damage_ring.events[1].final_damage - Float32(10.0)) < Float32(0.01))
     var drained = bus.drain_damage_events()
     assert_equal(len(drained), 2)
-    assert_equal(len(bus.damage_events), 0)
+    assert_equal(len(bus.damage_ring.events), 0)
+    assert_equal(bus.pending_damage_count(), 0)
 
     # 2. #095 InventoryComponent full ops: move_item, rotate_item, split_stack, transfer_item
     var cat = ItemCatalog()
@@ -1382,6 +1385,185 @@ def test_v20f_flitems_combat_stats_and_fldlg_entry_node_id() raises:
     print("[PASS] test_v20f_flitems_combat_stats_and_fldlg_entry_node_id")
 
 
+def test_v21f_zero_copy_damage_ring_and_directional_stamina_guard() raises:
+    # 1. #095 Zero-copy `DamageEventRing` in `GameplayEventBus` (no per-hit O(N) mirror copy)
+    var bus = GameplayEventBus(max_damage_events=256)
+    for i in range(300):
+        var ev = DamageEvent()
+        ev.attacker_id = 1
+        ev.defender_id = 2
+        ev.attack_id = UInt64(i + 1)
+        ev.final_damage = Float32(i + 1)
+        bus.record_damage_event(ev)
+    assert_equal(bus.pending_damage_count(), 256)
+    assert_equal(len(bus.damage_ring.events), 256)
+    assert_equal(bus.damage_ring.total_recorded, 300)
+    assert_equal(bus.damage_ring.total_evicted, 44)
+    assert_true(abs(bus.damage_ring.events[0].final_damage - Float32(45.0)) < Float32(1e-4))
+    assert_true(abs(bus.damage_ring.events[255].final_damage - Float32(300.0)) < Float32(1e-4))
+    var drained = bus.drain_damage_events()
+    assert_equal(len(drained), 256)
+    assert_equal(bus.pending_damage_count(), 0)
+    assert_equal(len(bus.damage_ring.events), 0)
+
+    # 2. #095 Directional guard-arc check (`defender_forward` + `guard_arc_cos`)
+    var att = CombatStateComponent(max_hp=100.0, max_poise=50.0, team=1)
+    var defn = CombatStateComponent(max_hp=200.0, max_poise=200.0, team=2)
+    defn.stamina = Float32(100.0)
+    defn.max_stamina = Float32(100.0)
+    defn.stamina_regen_per_sec = Float32(30.0)
+    var hb = HitboxComponent()
+    hb.active = True
+    hb.team = 1
+    hb.radius = Float32(0.4)
+    hb.base_damage = Float32(20.0)
+    hb.poise_damage = Float32(10.0)
+    var hurt = HurtboxComponent(enabled=True, local_offset=Vec3(0.0, 0.0, 0.0), radius=Float32(0.4))
+    var fwd_z = Vec3(0.0, 0.0, 1.0)
+
+    # Backstab from behind (z=-0.3 while facing +Z) must bypass BOTH parry and guard!
+    defn.start_guard(parry_window_sec=Float32(0.20))
+    hb.attack_id = UInt64(2101)
+    var backstab = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, -0.3),
+        att,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        defn,
+        1,
+        2,
+        defender_forward=fwd_z,
+        guard_arc_cos=Float32(0.0),
+    )
+    assert_true(backstab[0])
+    assert_false(backstab[1].was_parried, "backstab outside guard arc must NOT be parried (#095)")
+    assert_false(backstab[1].was_blocked, "backstab outside guard arc must NOT be blocked (#095)")
+    assert_true(abs(backstab[1].final_damage - Float32(20.0)) < Float32(1e-3))
+
+    # Tight 90-degree shield cone (`guard_arc_cos = 0.707`): 60-degree flank bypasses guard
+    defn.iframe_ticks = 0
+    defn.parry_window_sec = Float32(0.0)
+    hb.attack_id = UInt64(2102)
+    var flank = evaluate_combat_hit(
+        hb,
+        Vec3(0.26, 1.0, 0.15),  # ~60 deg off +Z (cos ~= 0.5 < 0.707)
+        att,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        defn,
+        1,
+        2,
+        defender_forward=fwd_z,
+        guard_arc_cos=Float32(0.707),
+    )
+    assert_true(flank[0])
+    assert_false(flank[1].was_blocked, "flank hit outside tight guard_arc_cos must bypass guard (#095)")
+    assert_true(abs(flank[1].final_damage - Float32(20.0)) < Float32(1e-3))
+
+    # Frontal hit within cone (`z=+0.3`, cos=1.0 >= 0.5) triggers perfect parry!
+    defn.iframe_ticks = 0
+    defn.start_guard(parry_window_sec=Float32(0.20))
+    hb.attack_id = UInt64(2103)
+    var front_parry = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, 0.3),
+        att,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        defn,
+        1,
+        2,
+        defender_forward=fwd_z,
+        guard_arc_cos=Float32(0.5),
+    )
+    assert_true(front_parry[0] and front_parry[1].was_parried and front_parry[1].was_blocked)
+    assert_true(abs(front_parry[1].final_damage) < Float32(1e-5))
+    assert_true(att.is_staggered)
+
+    # 3. #095 Stamina guard cost, guard-break stagger (`stamina <= 0`), and `stamina_regen_per_sec`
+    att.is_staggered = False
+    att.stagger_ticks = 0
+    defn.iframe_ticks = 0
+    defn.hitstop_ticks = 0
+    defn.parry_window_sec = Float32(0.0)
+    defn.guarding = True
+    defn.stamina = Float32(40.0)
+    defn.poise = Float32(200.0)
+
+    # Hit 1 drains 25 stamina (40 -> 15): guard holds, no stagger
+    hb.attack_id = UInt64(2104)
+    var blk1 = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, 0.3),
+        att,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        defn,
+        1,
+        2,
+        defender_forward=fwd_z,
+        guard_arc_cos=Float32(0.0),
+        guard_stamina_cost=Float32(25.0),
+    )
+    assert_true(blk1[0] and blk1[1].was_blocked and not blk1[1].caused_guard_break and not blk1[1].caused_stagger)
+    assert_true(defn.guarding)
+    assert_true(abs(defn.stamina - Float32(15.0)) < Float32(1e-3))
+
+    # Hit 2 drains 25 stamina (15 -> 0): GUARD BREAK triggers stagger and drops guard!
+    defn.iframe_ticks = 0
+    defn.hitstop_ticks = 0
+    hb.attack_id = UInt64(2105)
+    var blk2 = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, 0.3),
+        att,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        defn,
+        1,
+        2,
+        stagger_duration_ticks=20,
+        defender_forward=fwd_z,
+        guard_arc_cos=Float32(0.0),
+        guard_stamina_cost=Float32(25.0),
+    )
+    assert_true(blk2[0] and blk2[1].was_blocked)
+    assert_true(blk2[1].caused_guard_break, "draining stamina to 0 while blocking must set caused_guard_break=True (#095)")
+    assert_true(blk2[1].caused_stagger, "guard break must stagger defender (#095)")
+    assert_false(defn.guarding, "guard break must drop guard stance")
+    assert_true(defn.is_staggered and defn.stagger_ticks >= 20)
+    assert_true(abs(defn.stamina) < Float32(1e-5))
+
+    # Advance `step_combat_tick`: after stagger & regen delay expire, stamina regenerates via `stamina_regen_per_sec`
+    for _ in range(90):
+        step_combat_tick(defn, Float32(1.0 / 60.0))
+    assert_false(defn.is_staggered)
+    assert_true(defn.stamina > Float32(15.0), "stamina must regenerate via stamina_regen_per_sec in step_combat_tick (#095)")
+
+    # CombatStateComponent v4 binary + JSON codec round-trip for new stamina fields
+    defn.stamina_regen_per_sec = Float32(37.5)
+    defn.stamina_regen_delay_ticks = 14
+    defn.guard_stamina_cost_scale = Float32(1.25)
+    var bw = BlobWriter()
+    defn.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var rt_bin = CombatStateComponent.read_bin(br, CombatStateComponent.SCHEMA_VERSION)
+    assert_true(abs(rt_bin.stamina_regen_per_sec - Float32(37.5)) < Float32(1e-4))
+    assert_equal(rt_bin.stamina_regen_delay_ticks, 14)
+    assert_true(abs(rt_bin.guard_stamina_cost_scale - Float32(1.25)) < Float32(1e-4))
+    var js = defn.write_json()
+    var js_bytes = List[UInt8](capacity=js.byte_length())
+    for b in js.as_bytes():
+        js_bytes.append(b)
+    var jdoc = parse_json(js_bytes)
+    var rt_js = CombatStateComponent.read_json(jdoc, jdoc.root)
+    assert_true(abs(rt_js.stamina_regen_per_sec - Float32(37.5)) < Float32(1e-4))
+    assert_equal(rt_js.stamina_regen_delay_ticks, 14)
+    assert_true(abs(rt_js.guard_stamina_cost_scale - Float32(1.25)) < Float32(1e-4))
+    print("[PASS] test_v21f_zero_copy_damage_ring_and_directional_stamina_guard")
+
+
 def main() raises:
     test_terrain_erosion_and_spline_carving()
     test_wfc_backtracking_and_split_grammar()
@@ -1395,4 +1577,5 @@ def main() raises:
     test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions()
     test_v19f_swept_combat_guard_parry_equipment_and_save_remap()
     test_v20f_flitems_combat_stats_and_fldlg_entry_node_id()
+    test_v21f_zero_copy_damage_ring_and_directional_stamina_guard()
     print("ALL BET H WORLDS, GAMEPLAY, PARKOUR, DESTRUCTION & SPATIAL AUDIO TESTS PASSED!")
