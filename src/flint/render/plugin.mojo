@@ -1936,9 +1936,8 @@ def extract_scene_meshes(
         if anim_cache_opt:
             var sk_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
             sk_req[0] = sk_tid
-            var sk_idx = world.query_cache.get_or_create_index(sk_req, 1, ComponentBitSet())
             var sk_qs = QueryState()
-            swap(sk_qs, world.query_cache.entries[sk_idx])
+            var sk_idx = world.query_cache.checkout_into(sk_qs, sk_req, 1, ComponentBitSet())
             _ = world._build_query_chunk_views(sk_qs, ComponentBitSet(), 0)
             for si in range(len(sk_qs._chunk_scratch)):
                 ref view = sk_qs._chunk_scratch[si]
@@ -1952,7 +1951,7 @@ def extract_scene_meshes(
                         renderer,
                         state,
                     )
-            swap(sk_qs, world.query_cache.entries[sk_idx])
+            world.query_cache.checkin(sk_idx, sk_qs^)
 
     # 2. Extract MeshRendererComponents (+ isolated per-entity MaterialOverrideComponent slots, zero-alloc QueryCache)
     var frame_tag = state.rendered_frames + 1
@@ -1962,9 +1961,8 @@ def extract_scene_meshes(
         var m_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
         m_req[0] = mc_tid
         m_req[1] = gt_tid
-        var m_idx = world.query_cache.get_or_create_index(m_req, 2, ComponentBitSet())
         var m_qs = QueryState()
-        swap(m_qs, world.query_cache.entries[m_idx])
+        var m_idx = world.query_cache.checkout_into(m_qs, m_req, 2, ComponentBitSet())
         _ = world._build_query_chunk_views(m_qs, ComponentBitSet(), 0)
         for si in range(len(m_qs._chunk_scratch)):
             ref view = m_qs._chunk_scratch[si]
@@ -1981,7 +1979,7 @@ def extract_scene_meshes(
                     frame_tag,
                     alpha,
                 )
-        swap(m_qs, world.query_cache.entries[m_idx])
+        world.query_cache.checkin(m_idx, m_qs^)
 
     var stale_ov_keys = List[UInt64]()
     for item in state.override_slots.items():

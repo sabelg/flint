@@ -5571,8 +5571,16 @@ struct FlintStudioState(Movable):
         if not b_opt:
             return 0
         ref brush = b_opt.value()[unsafe_offset=0]
-        if not brush.gpu_sdf_desc.zero_readback_ready or brush.gpu_sdf_desc.indirect_cmd_bytes < 20:
+        var has_chunk_ind = brush.gpu_sdf_chunk_indirect.vk_buffer.vk_buffer != 0
+        if not brush.gpu_sdf_desc.zero_readback_ready or (
+            brush.gpu_sdf_desc.indirect_cmd_bytes < 20 and not has_chunk_ind
+        ):
             return 0
+        var chunk_cnt = (
+            brush.gpu_sdf_desc.active_indirect_chunks
+            if brush.gpu_sdf_desc.active_indirect_chunks > 0
+            else brush.gpu_sdf_desc.max_indirect_chunks
+        )
         var slot = gpu.register_sdf_zero_readback_slot(
             brush.gpu_sdf_desc,
             brush.gpu_sdf_indices.vk_buffer,
@@ -5580,6 +5588,8 @@ struct FlintStudioState(Movable):
             0,
             0,
             brush.gpu_sdf_verts.vk_buffer,
+            chunk_indirect_buf=brush.gpu_sdf_chunk_indirect.vk_buffer,
+            chunk_indirect_count=chunk_cnt if has_chunk_ind else 0,
         )
         return len(gpu.sdf_zero_readback_slots) if slot >= 0 else 0
 

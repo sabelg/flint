@@ -2818,14 +2818,14 @@ def test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin() raises:
         _ = w_qc.insert[PrevGlobalTransform](e, PrevGlobalTransform())
         if i < 3:
             _ = w_qc.insert[R2SparseBoost](e, R2SparseBoost(Float32(2.0)))
-    var hits0 = w_qc.query_cache.hits
+    var hits0 = w_qc.query_cache.hit_count()
     w_qc.par_for_each1[CompA](qc_pool, _r2_par1_kernel, 0)
     w_qc.par_for_each1[CompA](qc_pool, _r2_par1_kernel, 0)
-    assert_true(w_qc.query_cache.hits > hits0)
-    var hits1 = w_qc.query_cache.hits
+    assert_true(w_qc.query_cache.hit_count() > hits0)
+    var hits1 = w_qc.query_cache.hit_count()
     snapshot_prev_global_transforms(w_qc, qc_pool)
     snapshot_prev_global_transforms(w_qc, qc_pool)
-    assert_true(w_qc.query_cache.hits > hits1)
+    assert_true(w_qc.query_cache.hit_count() > hits1)
     # _smallest_sparse_driver fast path: 64 table entities, only 3 sparse entities
     var qs_sp = QueryState([tid_a_qc, tid_sp_qc])
     _ = qs_sp.sync(w_qc)
@@ -3306,11 +3306,11 @@ def test_pillar12_v11c_ecs_heap_schema_crash_modhost() raises:
             sum1 += Float64(pa[unsafe_offset=r].v)
     var vis1 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
     assert_equal(vis1, 10)  # even i in [0..39] with i%4 != 0 -> 10 entities
-    assert_equal(w.query_cache.misses, 1)
-    assert_equal(w.query_cache.hits, 0)
+    assert_equal(w.query_cache.miss_count(), 1)
+    assert_equal(w.query_cache.hit_count(), 0)
     var vis2 = for_each_cached_chunk[_accum_ab](w, req_ab, ex_c)
     assert_equal(vis2, 10)
-    assert_equal(w.query_cache.hits, 1)
+    assert_equal(w.query_cache.hit_count(), 1)
     assert_true(sum1 > 100.0)
 
     # Fast query_entities via comp_to_archetypes inverted index matches exact count
@@ -3465,12 +3465,12 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
         sum1 += Float64(pa[unsafe_offset=0].v)
     var n1 = w.for_each1[CompA, _fe1]()
     assert_equal(n1, 30)
-    assert_equal(w.query_cache.misses, 1)
-    assert_equal(w.query_cache.hits, 0)
+    assert_equal(w.query_cache.miss_count(), 1)
+    assert_equal(w.query_cache.hit_count(), 0)
     # Second call hits cached fixed-array QueryCache with zero misses added
     var n1_hit = for_each1[CompA, _fe1](w)
     assert_equal(n1_hit, 30)
-    assert_equal(w.query_cache.hits, 1)
+    assert_equal(w.query_cache.hit_count(), 1)
     assert_true(sum1 > 900.0)
 
     var sum2 = Float64(0.0)

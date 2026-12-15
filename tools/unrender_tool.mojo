@@ -14,10 +14,10 @@ from std.ffi import external_call
 from std.math import abs, max, min
 from std.sys import argv
 from flint.assets.glb_native import load_native_model_file
-from flint.assets.image import NativeImage, srgb_u8_to_linear
+from flint.assets.image import NativeImage
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json_write import json_quote
-from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.model import NativeMesh
 from flint.core.math import Vec2, Vec3
 from flint.platform.os import read_bytes
 from flint.render.nbv_planner import certify_asset
@@ -26,7 +26,9 @@ from flint.render.unrender_fit import (
     WalkClearanceConfig,
     audit_walk_clearance,
     estimate_camera_from_image_lines,
+    merge_native_model_meshes,
     optimize_unrender_closed_loop,
+    prepare_unrender_reference_hdr_mask,
     rank_image_residuals,
     render_closed_loop_hdr,
     seed_closed_loop_params_from_image,
@@ -147,74 +149,6 @@ def _resample_rgba_nn(src: List[UInt8], sw: Int, sh: Int, dw: Int, dh: Int) -> L
             out[db + 2] = src[sb + 2]
             out[db + 3] = src[sb + 3]
     return out^
-
-
-def _rgba_to_hdr_and_mask(rgba: List[UInt8], w: Int, h: Int) -> Tuple[List[Float32], List[UInt8]]:
-    var n = w * h
-    var hdr = List[Float32](capacity=n * 3)
-    var mask = List[UInt8](capacity=n)
-    # Estimate background color from the four image corners
-    var bg_r = Int(rgba[0])
-    var bg_g = Int(rgba[1])
-    var bg_b = Int(rgba[2])
-    if n >= 4:
-        var c1 = (w - 1) * 4
-        var c2 = ((h - 1) * w) * 4
-        var c3 = (n - 1) * 4
-        bg_r = (Int(rgba[0]) + Int(rgba[c1]) + Int(rgba[c2]) + Int(rgba[c3])) // 4
-        bg_g = (Int(rgba[1]) + Int(rgba[c1 + 1]) + Int(rgba[c2 + 1]) + Int(rgba[c3 + 1])) // 4
-        bg_b = (Int(rgba[2]) + Int(rgba[c1 + 2]) + Int(rgba[c2 + 2]) + Int(rgba[c3 + 2])) // 4
-    var fg_cnt = 0
-    for i in range(n):
-        var b = i * 4
-        var r8 = Int(rgba[b])
-        var g8 = Int(rgba[b + 1])
-        var b8 = Int(rgba[b + 2])
-        var a8 = Int(rgba[b + 3])
-        hdr.append(srgb_u8_to_linear(r8))
-        hdr.append(srgb_u8_to_linear(g8))
-        hdr.append(srgb_u8_to_linear(b8))
-        var diff = abs(r8 - bg_r) + abs(g8 - bg_g) + abs(b8 - bg_b)
-        var is_fg = (a8 > 127) and (diff >= 18)
-        if is_fg:
-            mask.append(UInt8(255))
-            fg_cnt += 1
-        else:
-            mask.append(UInt8(0))
-    # If image is uniform/full-frame, treat non-transparent pixels as foreground
-    if fg_cnt == 0:
-        for i in range(n):
-            mask[i] = UInt8(255) if rgba[i * 4 + 3] > UInt8(127) else UInt8(0)
-    return (hdr^, mask^)
-
-
-def _merge_model_meshes(model: NativeModel) -> NativeMesh:
-    var merged = NativeMesh()
-    merged.name = "merged_glb"
-    var vert_base = 0
-    for mi in range(len(model.meshes)):
-        ref m = model.meshes[mi]
-        var vc = m.vertex_count()
-        if vc <= 0 or len(m.indices) < 3:
-            continue
-        var has_nrm = len(m.normals) >= vc * 3
-        for v in range(vc):
-            merged.positions.append(m.positions[v * 3])
-            merged.positions.append(m.positions[v * 3 + 1])
-            merged.positions.append(m.positions[v * 3 + 2])
-            if has_nrm:
-                merged.normals.append(m.normals[v * 3])
-                merged.normals.append(m.normals[v * 3 + 1])
-                merged.normals.append(m.normals[v * 3 + 2])
-            else:
-                merged.normals.append(Float32(0.0))
-                merged.normals.append(Float32(1.0))
-                merged.normals.append(Float32(0.0))
-        for ii in range(len(m.indices)):
-            merged.indices.append(vert_base + m.indices[ii])
-        vert_base += vc
-    merged.ensure_bounds()
-    return merged^
 
 
 def _build_unit_cube_mesh() -> NativeMesh:
@@ -442,7 +376,7 @@ def _run_fit(args: List[String], w: Int, h: Int, iters: Int):
             print('{"action":"fit","ok":false,"error":' + json_quote("failed to load glb: " + glb_path) + "}")
             _exit_code(1)
             return
-        mesh = _merge_model_meshes(model)
+        mesh = merge_native_model_meshes(model, name="merged_glb")
 
     var fw = max(8, min(128, w))
     var fh = max(8, min(128, h))
@@ -472,17 +406,15 @@ def _run_fit(args: List[String], w: Int, h: Int, iters: Int):
             detected_lines = seeded[3]
             if seeded[0]:
                 init_p = seeded[1]
-        var fit_rgba = loaded[3].copy()
         fw = loaded[1]
         fh = loaded[2]
         if fw > 64 or fh > 64:
             fw = min(64, max(16, w))
             fh = min(64, max(16, h))
-            fit_rgba = _resample_rgba_nn(loaded[3], loaded[1], loaded[2], fw, fh)
             init_p.center_x = Float32(fw) * Float32(0.5)
             init_p.center_y = Float32(fh) * Float32(0.5)
             init_p.radius_px = Float32(min(fw, fh)) * Float32(0.32)
-        var hm = _rgba_to_hdr_and_mask(fit_rgba, fw, fh)
+        var hm = prepare_unrender_reference_hdr_mask(loaded[3], loaded[1], loaded[2], fw, fh)
         ref_hdr = hm[0].copy()
         ref_mask = hm[1].copy()
     else:
@@ -543,7 +475,7 @@ def _run_certify(args: List[String]):
             print('{"action":"certify","ok":false,"error":' + json_quote("failed to load glb: " + glb_path) + "}")
             _exit_code(1)
             return
-        mesh = _merge_model_meshes(model)
+        mesh = merge_native_model_meshes(model, name="merged_glb")
         asset_name = glb_path
     else:
         mesh = _build_unit_cube_mesh()

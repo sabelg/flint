@@ -852,10 +852,12 @@ def snapshot_prev_global_transforms_cached(
     var req = List[Int](capacity=2)
     req.append(tid_gt)
     req.append(tid_prev)
-    var qidx = cache.get_or_create_index(req)
+    var qs = QueryState()
+    var qidx = cache.checkout_into(qs, req)
     _ = world.par_for_each_chunk[_copy_gt_to_prev_chunk](
-        cache.entries[qidx], pool, 0, BitSet256().with_bit(tid_prev)
+        qs, pool, 0, BitSet256().with_bit(tid_prev)
     )
+    cache.checkin(qidx, qs^)
 
 
 def propagate_transforms_parallel_cached(

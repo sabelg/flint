@@ -91,7 +91,9 @@ from flint.render.nbv_planner import certify_asset
 from flint.render.sketch_effects import FlookLookdevProfile
 from flint.render.unrender_fit import (
     ClosedLoopSceneParams,
+    merge_native_model_meshes,
     optimize_unrender_closed_loop,
+    prepare_unrender_reference_hdr_mask_from_argb,
     render_closed_loop_hdr,
     seed_closed_loop_params_from_image,
 )
@@ -1826,7 +1828,7 @@ def dispatch_mcp_art_tool(
                 var safe_g = _sanitize_workspace_path(workspace_root, raw_glb, allow_root_dir=False)
                 var mdl = load_native_glb(safe_g)
                 if len(mdl.meshes) > 0:
-                    fit_mesh = mdl.meshes[0].copy()
+                    fit_mesh = merge_native_model_meshes(mdl)
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
         elif mesh_preset == "box":
@@ -1873,22 +1875,17 @@ def dispatch_mcp_art_tool(
                 init_p.center_x = Float32(w) * Float32(0.5)
                 init_p.center_y = Float32(h) * Float32(0.5)
                 init_p.radius_px = Float32(min(w, h)) * Float32(0.32)
-                ref_hdr = List[Float32](capacity=w * h * 3)
-                ref_mask = List[UInt8](capacity=w * h)
-                var inv255 = Float32(1.0 / 255.0)
-                for y in range(h):
-                    var sy = (y * img.height) // h
-                    for x in range(w):
-                        var sx = (x * img.width) // w
-                        var px = img.pixels[sy * img.width + sx]
-                        var a = Int((px >> 24) & 255)
-                        var r = Float32((px >> 16) & 255) * inv255
-                        var g = Float32((px >> 8) & 255) * inv255
-                        var b = Float32(px & 255) * inv255
-                        ref_hdr.append(r * r)
-                        ref_hdr.append(g * g)
-                        ref_hdr.append(b * b)
-                        ref_mask.append(UInt8(255) if (a > 16 and (r + g + b) > Float32(0.06)) else UInt8(0))
+                var hm = prepare_unrender_reference_hdr_mask_from_argb(
+                    img.pixels,
+                    img.width,
+                    img.height,
+                    w,
+                    h,
+                    bg_l1_threshold=18,
+                    alpha_threshold=16,
+                )
+                ref_hdr = hm[0].copy()
+                ref_mask = hm[1].copy()
                 used_image = True
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")

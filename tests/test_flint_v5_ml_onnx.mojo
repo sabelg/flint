@@ -3389,7 +3389,7 @@ def test_v17_e_tiled_quant_gpu_zero_alloc_ai_dirty_nav_batched_ppo() raises:
     var perc_res = ai_app.resources.get_ptr[PerceptionResource]().value()
     var mems = perc_res[unsafe_offset=0].memories_of(e_root.to_bits())
     assert_true(len(mems) >= 1, "Zero-alloc for_each perception must detect stimulus in FOV")
-    assert_true(len(ai_app.world.query_cache.entries) >= 3)
+    assert_true(ai_app.world.query_cache.entry_count() >= 3)
 
     # 3. `#087`: Automatic dirty-tile obstacle tracking (spawn / move / de-spawn) on StreamingNavTileCache
     var phys_nav = PhysicsWorld()
@@ -3534,7 +3534,7 @@ def test_v18_e_default_zero_alloc_perception_and_live_contour_nav_plugin() raise
     p_app.startup()
     p_app.step_one_frame(Float32(1.0 / 60.0))
     assert_true(
-        len(p_app.world.query_cache.entries) >= 2,
+        p_app.world.query_cache.entry_count() >= 2,
         "Default PerceptionPlugin must use zero-alloc World.for_each cached chunk queries",
     )
     var pres = p_app.resources.get_ptr[PerceptionResource]().value()

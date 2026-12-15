@@ -3957,7 +3957,9 @@ def _submit_impostor_draw_batch(
     if n_inst <= 0 or d.albedo_slot < 0 or not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
         return
     ref gpu = renderer.gpu_slot[0]
-    var first_inst = gpu.upload_impostor_instances(d.transforms, material_override=d.material_id)
+    var first_inst = gpu.upload_impostor_instances(
+        d.transforms, material_override=d.material_id, tints=d.tints
+    )
     var uploaded_n = len(gpu.frame_instances) - first_inst
     if uploaded_n <= 0:
         return

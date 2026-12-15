@@ -15,6 +15,7 @@ from std.math import exp, floor, isfinite, max, min, sin
 from flint.assets.json_write import json_quote
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
+from flint.studio.html_escape import html_escape, script_safe_json
 from flint.studio.mp4_muxer import (
     Jpeg420EncoderContext,
     Mp4StreamWriter,
@@ -389,43 +390,6 @@ def write_beat_wav(
 # ---------------------------------------------------------------------------
 
 
-def _html_escape(text: String) -> String:
-    """Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent markup/script injection (#070)."""
-    var out = String("")
-    var bs = text.as_bytes()
-    for i in range(len(bs)):
-        var b = bs[i]
-        if b == UInt8(38):  # '&'
-            out += "&amp;"
-        elif b == UInt8(60):  # '<'
-            out += "&lt;"
-        elif b == UInt8(62):  # '>'
-            out += "&gt;"
-        elif b == UInt8(34):  # '"'
-            out += "&quot;"
-        elif b == UInt8(39):  # "'"
-            out += "&#39;"
-        else:
-            out += chr(Int(b))
-    return out
-
-
-def _escape_script_close(s: String) -> String:
-    """Prevents literal `</` sequences inside inline `<script>` JSON literals from terminating the tag."""
-    var out = String("")
-    var bs = s.as_bytes()
-    var n = len(bs)
-    var i = 0
-    while i < n:
-        if bs[i] == UInt8(60) and i + 1 < n and bs[i + 1] == UInt8(47):  # '</'
-            out += "<\\/"
-            i += 2
-        else:
-            out += chr(Int(bs[i]))
-            i += 1
-    return out
-
-
 def export_video_preview_html(
     preset: String,
     frames_svg: List[String],
@@ -439,10 +403,10 @@ def export_video_preview_html(
     for i in range(len(frames_svg)):
         if i > 0:
             arr += ","
-        arr += _escape_script_close(json_quote(frames_svg[i]))
+        arr += script_safe_json(json_quote(frames_svg[i]))
     arr += "]"
 
-    var safe_title = _html_escape(preset)
+    var safe_title = html_escape(preset)
     var html = String("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
     html += "<title>" + safe_title + " — Flint Video Studio Preview</title>\n"
     html += "<style>*{box-sizing:border-box;margin:0;padding:0}body{background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:18px}"

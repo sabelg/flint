@@ -1883,35 +1883,30 @@ def _query_key_matches(
     return qs.excluded_mask == excluded_mask
 
 
-struct QueryCache(Resource, Copyable, Movable):
-    """Persistent ECS `QueryState` cache resource keyed by fixed-size
-    `(Array[Int, MAX_CHUNK_QUERY_COLS], required_count, excluded_mask)` (#019).
-
-    Eliminates per-call `QueryState` & `List[Int]` allocations in `for_each1/2/3`,
-    `par_for_each1/2/3`, `snapshot_prev_global_transforms`, and ad-hoc systems while
-    validating against `World.archetype_generation` in O(1).
-    """
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ecs.QueryCache")
+struct _QueryCacheInner(Copyable, Movable):
+    """Heap-pinned storage for `QueryCache`. Keeping `lock_word` at offset 0 on a stable
+    heap address prevents Mojo `mut self` copy-in/copy-out register promotion from racing
+    concurrent `JobPool` ECS systems on `entries` or `_hash_buckets`."""
+    var lock_word: Int64
     var entries: List[QueryState]
     var _in_use: List[Bool]
     var _hash_buckets: Dict[UInt64, List[Int]]
-    var _lock_buf: List[Int64]
     var hits: Int
     var misses: Int
 
     def __init__(out self):
+        self.lock_word = Int64(0)
         self.entries = List[QueryState]()
         self._in_use = List[Bool]()
         self._hash_buckets = Dict[UInt64, List[Int]]()
-        self._lock_buf = List[Int64](length=1, fill=Int64(0))
         self.hits = 0
         self.misses = 0
 
     def __init__(out self, *, copy: Self):
+        self.lock_word = Int64(0)
         self.entries = copy.entries.copy()
         self._in_use = List[Bool](length=len(self.entries), fill=False)
         self._hash_buckets = Dict[UInt64, List[Int]]()
-        self._lock_buf = List[Int64](length=1, fill=Int64(0))
         for i in range(len(self.entries)):
             var kh = _query_cache_key_hash(
                 self.entries[i].required_tids,
@@ -1930,121 +1925,211 @@ struct QueryCache(Resource, Copyable, Movable):
         self.hits = copy.hits
         self.misses = copy.misses
 
-    @always_inline
-    def _lock(mut self):
-        if len(self._lock_buf) == 0:
-            self._lock_buf.append(Int64(0))
-        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
-            unsafe_from_address=Int(self._lock_buf.unsafe_ptr())
-        )
-        while True:
-            var expected = Int64(0)
-            if lp[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
-            ](expected, Int64(1)):
-                break
+
+def _qc_lock(inner_addr: Int):
+    var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=inner_addr)
+    while True:
+        var expected = Int64(0)
+        if lp[unsafe_offset=0].compare_exchange[
+            failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+        ](expected, Int64(1)):
+            break
+
+
+def _qc_unlock(inner_addr: Int):
+    var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=inner_addr)
+    lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+
+
+def _qc_get_or_create_unlocked(
+    mut inner: _QueryCacheInner,
+    required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+    required_count: Int,
+    excluded_mask: ComponentBitSet,
+) -> Int:
+    var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+    var kh = _query_cache_key_hash(required_tids, n_req, excluded_mask)
+    var bucket_opt = inner._hash_buckets.get(kh)
+    if bucket_opt:
+        ref bucket = bucket_opt.value()
+        for bi in range(len(bucket)):
+            var idx = bucket[bi]
+            if idx < len(inner.entries) and _query_key_matches(
+                inner.entries[idx], required_tids, n_req, excluded_mask
+            ):
+                inner.hits += 1
+                return idx
+    var new_idx = len(inner.entries)
+    inner.entries.append(QueryState(required_tids, n_req, excluded_mask))
+    inner._in_use.append(False)
+    if bucket_opt:
+        var b = bucket_opt.value().copy()
+        b.append(new_idx)
+        inner._hash_buckets[kh] = b^
+    else:
+        var b = List[Int](capacity=2)
+        b.append(new_idx)
+        inner._hash_buckets[kh] = b^
+    inner.misses += 1
+    return new_idx
+
+
+def _qc_checkout_into(
+    inner_addr: Int,
+    mut qs: QueryState,
+    required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+    required_count: Int,
+    excluded_mask: ComponentBitSet,
+) -> Int:
+    var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+    _qc_lock(inner_addr)
+    ref inner = Pointer[_QueryCacheInner, MutAnyOrigin](unsafe_from_address=inner_addr)[unsafe_offset=0]
+    var idx = _qc_get_or_create_unlocked(inner, required_tids, n_req, excluded_mask)
+    if idx < len(inner._in_use) and not inner._in_use[idx]:
+        inner._in_use[idx] = True
+        qs = QueryState(required_tids, n_req, excluded_mask)
+        swap(qs, inner.entries[idx])
+        _qc_unlock(inner_addr)
+        return idx
+    _qc_unlock(inner_addr)
+    qs = QueryState(required_tids, n_req, excluded_mask)
+    return -1
+
+
+def _qc_checkin(inner_addr: Int, idx: Int, var qs: QueryState):
+    if idx < 0:
+        return
+    _qc_lock(inner_addr)
+    ref inner = Pointer[_QueryCacheInner, MutAnyOrigin](unsafe_from_address=inner_addr)[unsafe_offset=0]
+    if idx < len(inner.entries) and idx < len(inner._in_use):
+        swap(qs, inner.entries[idx])
+        inner._in_use[idx] = False
+    _qc_unlock(inner_addr)
+
+
+struct QueryCache(Resource, Copyable, Movable):
+    """Persistent, thread-safe ECS `QueryState` cache resource keyed by fixed-size
+    `(Array[Int, MAX_CHUNK_QUERY_COLS], required_count, excluded_mask)` (#019).
+
+    Eliminates per-call `QueryState` & `List[Int]` allocations in `for_each1/2/3`,
+    `par_for_each1/2/3`, `snapshot_prev_global_transforms`, and ad-hoc systems while
+    validating against `World.archetype_generation` in O(1).
+    """
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ecs.QueryCache")
+    var _slot: List[_QueryCacheInner]
+
+    def __init__(out self):
+        self._slot = List[_QueryCacheInner](capacity=1)
+        self._slot.append(_QueryCacheInner())
+
+    def __init__(out self, *, copy: Self):
+        self._slot = List[_QueryCacheInner](capacity=1)
+        if len(copy._slot) > 0:
+            self._slot.append(copy._slot[0].copy())
+        else:
+            self._slot.append(_QueryCacheInner())
 
     @always_inline
-    def _unlock(mut self):
-        if len(self._lock_buf) == 0:
-            return
-        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
-            unsafe_from_address=Int(self._lock_buf.unsafe_ptr())
-        )
-        lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+    def _inner_addr(self) -> Int:
+        return Int(self._slot.unsafe_ptr())
 
     def entry_count(self) -> Int:
-        return len(self.entries)
+        if len(self._slot) == 0:
+            return 0
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        var n = len(Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].entries)
+        _qc_unlock(addr)
+        return n
 
-    def invalidate_all(mut self):
-        self._lock()
-        for i in range(len(self.entries)):
-            self.entries[i].invalidate()
-        self._unlock()
+    def hit_count(self) -> Int:
+        if len(self._slot) == 0:
+            return 0
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        var n = Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].hits
+        _qc_unlock(addr)
+        return n
 
-    def clear(mut self):
-        self._lock()
-        self.entries.clear()
-        self._in_use.clear()
-        self._hash_buckets.clear()
-        self._unlock()
+    def miss_count(self) -> Int:
+        if len(self._slot) == 0:
+            return 0
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        var n = Pointer[_QueryCacheInner, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].misses
+        _qc_unlock(addr)
+        return n
 
-    def _get_or_create_index_unlocked(
-        mut self,
-        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
-        required_count: Int,
-        excluded_mask: ComponentBitSet = ComponentBitSet(),
-    ) -> Int:
-        var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
-        var kh = _query_cache_key_hash(required_tids, n_req, excluded_mask)
-        var bucket_opt = self._hash_buckets.get(kh)
-        if bucket_opt:
-            ref bucket = bucket_opt.value()
-            for bi in range(len(bucket)):
-                var idx = bucket[bi]
-                if idx < len(self.entries) and _query_key_matches(
-                    self.entries[idx], required_tids, n_req, excluded_mask
-                ):
-                    self.hits += 1
-                    return idx
-        var new_idx = len(self.entries)
-        self.entries.append(QueryState(required_tids, n_req, excluded_mask))
-        self._in_use.append(False)
-        if bucket_opt:
-            var b = bucket_opt.value().copy()
-            b.append(new_idx)
-            self._hash_buckets[kh] = b^
-        else:
-            var b = List[Int](capacity=2)
-            b.append(new_idx)
-            self._hash_buckets[kh] = b^
-        self.misses += 1
-        return new_idx
+    def invalidate_all(self):
+        if len(self._slot) == 0:
+            return
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        ref inner = Pointer[_QueryCacheInner, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        for i in range(len(inner.entries)):
+            inner.entries[i].invalidate()
+        _qc_unlock(addr)
+
+    def clear(self):
+        if len(self._slot) == 0:
+            return
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        ref inner = Pointer[_QueryCacheInner, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        inner.entries.clear()
+        inner._in_use.clear()
+        inner._hash_buckets.clear()
+        _qc_unlock(addr)
 
     def checkout_into(
-        mut self,
+        self,
         mut qs: QueryState,
         required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
         required_count: Int,
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ) -> Int:
         """Thread-safe & re-entrancy-safe checkout of a cached `QueryState` slot into `qs`."""
-        var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
-        self._lock()
-        var idx = self._get_or_create_index_unlocked(required_tids, n_req, excluded_mask)
-        if idx < len(self._in_use) and not self._in_use[idx]:
-            self._in_use[idx] = True
+        if len(self._slot) == 0:
+            var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
             qs = QueryState(required_tids, n_req, excluded_mask)
-            swap(qs, self.entries[idx])
-            self._unlock()
-            return idx
-        self._unlock()
-        qs = QueryState(required_tids, n_req, excluded_mask)
-        return -1
+            return -1
+        return _qc_checkout_into(self._inner_addr(), qs, required_tids, required_count, excluded_mask)
 
-    def checkin(mut self, idx: Int, var qs: QueryState):
+    def checkout_into(
+        self,
+        mut qs: QueryState,
+        required_tids: List[Int],
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> Int:
+        var arr = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
+        for i in range(n_req):
+            arr[i] = required_tids[i]
+        return self.checkout_into(qs, arr, n_req, excluded_mask)
+
+    def checkin(self, idx: Int, var qs: QueryState):
         """Returns a checked-out `QueryState` back into `entries[idx]` safely."""
-        if idx < 0:
+        if idx < 0 or len(self._slot) == 0:
             return
-        self._lock()
-        if idx < len(self.entries) and idx < len(self._in_use):
-            swap(qs, self.entries[idx])
-            self._in_use[idx] = False
-        self._unlock()
+        _qc_checkin(self._inner_addr(), idx, qs^)
 
     def get_or_create_index(
-        mut self,
+        self,
         required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
         required_count: Int,
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ) -> Int:
-        self._lock()
-        var idx = self._get_or_create_index_unlocked(required_tids, required_count, excluded_mask)
-        self._unlock()
+        if len(self._slot) == 0:
+            return -1
+        var addr = self._inner_addr()
+        _qc_lock(addr)
+        ref inner = Pointer[_QueryCacheInner, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0]
+        var idx = _qc_get_or_create_unlocked(inner, required_tids, required_count, excluded_mask)
+        _qc_unlock(addr)
         return idx
 
     def get_or_create_index(
-        mut self,
+        self,
         required_tids: List[Int],
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ) -> Int:
