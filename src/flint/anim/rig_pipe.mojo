@@ -33,13 +33,14 @@ from flint.anim.geodesic_rig import (
 )
 from flint.anim.inertialize import InertializeScalar
 from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls, solve_two_bone_positions
-from flint.anim.skinning import compute_cor
+from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import encode_png
-from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin, bake_mesh_instance
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
+from flint.core.transform import Mat4
 from flint.ml.make_it_animatable import MakeItAnimatable, mia_parents, rig_native_model
 from flint.ml.unirig import UrGenConfig, UrSkeleton
 from flint.ml.unirig_rig import UniRig, rig_native_model as unirig_rig_native_model, top_influences
@@ -374,6 +375,314 @@ def _bones_from_res_joints(res: RigPipeResult) -> List[RigBoneSegment]:
     return bones^
 
 
+def _starts_with(s: String, prefix: String) -> Bool:
+    var sb = s.as_bytes()
+    var pb = prefix.as_bytes()
+    if len(pb) > len(sb):
+        return False
+    for i in range(len(pb)):
+        if sb[i] != pb[i]:
+            return False
+    return True
+
+
+def _is_reeb_limb_name(name: String) -> Bool:
+    return _starts_with(name, "reeb_limb_") or _starts_with(name, "reeb_branch_")
+
+
+def _compute_mesh_cor(mesh: NativeMesh) -> List[Float32]:
+    """Computes bind-space Center-of-Rotation pivots using full 8-influence `compute_cor_n`
+    when `joints_extra`/`weights_extra` are present, otherwise 4-influence `compute_cor`."""
+    var vc = mesh.vertex_count()
+    if vc == 0 or len(mesh.indices) < 3 or len(mesh.joints) < vc * 4 or len(mesh.weights) < vc * 4:
+        return List[Float32]()
+    if mesh.has_extra_influences():
+        var j8 = List[UInt16](length=vc * 8, fill=UInt16(0))
+        var w8 = List[Float32](length=vc * 8, fill=Float32(0.0))
+        for i in range(vc):
+            for k in range(4):
+                j8[i * 8 + k] = mesh.joints[i * 4 + k]
+                w8[i * 8 + k] = mesh.weights[i * 4 + k]
+                j8[i * 8 + 4 + k] = mesh.joints_extra[i * 4 + k]
+                w8[i * 8 + 4 + k] = mesh.weights_extra[i * 4 + k]
+        return compute_cor_n(mesh.positions, mesh.indices, j8, w8, 8)
+    return compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
+
+
+def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
+    """Bakes and merges ALL mesh instances of `mdl` into world space, preserving normals, UVs,
+    8-influence skinning (`joints`/`weights` + `joints_extra`/`weights_extra`), and CoR pivots."""
+    var inst_mesh = List[Int]()
+    var inst_xf = List[Mat4]()
+    if len(mdl.nodes) > 0:
+        var wxf = mdl.global_transforms()
+        for n in range(len(mdl.nodes)):
+            var ms = mdl.nodes[n].mesh_indices.copy()
+            if len(ms) == 0 and mdl.nodes[n].mesh >= 0:
+                ms.append(mdl.nodes[n].mesh)
+            for mi in ms:
+                if mi >= 0 and mi < len(mdl.meshes):
+                    inst_mesh.append(mi)
+                    inst_xf.append(wxf[n].copy())
+    if len(inst_mesh) == 0:
+        for mi in range(len(mdl.meshes)):
+            inst_mesh.append(mi)
+            inst_xf.append(Mat4())
+    var k_count = len(inst_mesh)
+    if k_count == 0:
+        return NativeMesh()
+
+    var baked = List[NativeMesh](capacity=k_count)
+    var any_normals = False
+    var any_uvs = False
+    var any_skin = False
+    var any_extra = False
+    var any_colors = False
+    var all_centers = True
+    var total_v = 0
+    var total_idx = 0
+    for k in range(k_count):
+        var bm = bake_mesh_instance(mdl.meshes[inst_mesh[k]], inst_xf[k])
+        var nv = bm.vertex_count()
+        total_v += nv
+        total_idx += len(bm.indices)
+        if len(bm.normals) >= nv * 3 and nv > 0:
+            any_normals = True
+        if len(bm.texcoords) >= nv * 2 and nv > 0:
+            any_uvs = True
+        if len(bm.joints) >= nv * 4 and len(bm.weights) >= nv * 4 and nv > 0:
+            any_skin = True
+        if bm.has_extra_influences():
+            any_extra = True
+        if len(bm.colors) >= nv * 4 and nv > 0:
+            any_colors = True
+        if len(bm.centers) != nv * 3:
+            all_centers = False
+        baked.append(bm^)
+
+    if k_count == 1:
+        var single = baked[0].copy()
+        if all_centers and len(single.centers) == single.vertex_count() * 3:
+            ref xf0 = inst_xf[0]
+            for vi in range(single.vertex_count()):
+                var cp = xf0.transform_point(
+                    Vec3(single.centers[vi * 3], single.centers[vi * 3 + 1], single.centers[vi * 3 + 2])
+                )
+                single.centers[vi * 3] = cp.x
+                single.centers[vi * 3 + 1] = cp.y
+                single.centers[vi * 3 + 2] = cp.z
+        return single^
+
+    var out = NativeMesh()
+    out.skin = baked[0].skin
+    out.positions = List[Float32](capacity=total_v * 3)
+    out.indices = List[Int](capacity=total_idx)
+    if any_normals:
+        out.normals = List[Float32](capacity=total_v * 3)
+    if any_uvs:
+        out.texcoords = List[Float32](capacity=total_v * 2)
+    if any_colors:
+        out.colors = List[UInt8](capacity=total_v * 4)
+    if any_skin:
+        out.joints = List[UInt16](capacity=total_v * 4)
+        out.weights = List[Float32](capacity=total_v * 4)
+    if any_extra:
+        out.joints_extra = List[UInt16](capacity=total_v * 4)
+        out.weights_extra = List[Float32](capacity=total_v * 4)
+    if all_centers and total_v > 0:
+        out.centers = List[Float32](capacity=total_v * 3)
+
+    for k in range(k_count):
+        ref bm = baked[k]
+        ref xfk = inst_xf[k]
+        var vbase = len(out.positions) // 3
+        var nv = bm.vertex_count()
+        if out.skin < 0 and bm.skin >= 0:
+            out.skin = bm.skin
+        for i in range(nv * 3):
+            out.positions.append(bm.positions[i])
+        for idx in bm.indices:
+            out.indices.append(vbase + idx)
+        if any_normals:
+            if len(bm.normals) >= nv * 3:
+                for i in range(nv * 3):
+                    out.normals.append(bm.normals[i])
+            else:
+                for _ in range(nv):
+                    out.normals.append(Float32(0.0))
+                    out.normals.append(Float32(1.0))
+                    out.normals.append(Float32(0.0))
+        if any_uvs:
+            if len(bm.texcoords) >= nv * 2:
+                for i in range(nv * 2):
+                    out.texcoords.append(bm.texcoords[i])
+            else:
+                for _ in range(nv * 2):
+                    out.texcoords.append(Float32(0.0))
+        if any_colors:
+            if len(bm.colors) >= nv * 4:
+                for i in range(nv * 4):
+                    out.colors.append(bm.colors[i])
+            else:
+                for _ in range(nv * 4):
+                    out.colors.append(UInt8(255))
+        if any_skin:
+            if len(bm.joints) >= nv * 4 and len(bm.weights) >= nv * 4:
+                for i in range(nv * 4):
+                    out.joints.append(bm.joints[i])
+                    out.weights.append(bm.weights[i])
+            else:
+                for _ in range(nv):
+                    out.joints.append(UInt16(0))
+                    out.joints.append(UInt16(0))
+                    out.joints.append(UInt16(0))
+                    out.joints.append(UInt16(0))
+                    out.weights.append(Float32(1.0))
+                    out.weights.append(Float32(0.0))
+                    out.weights.append(Float32(0.0))
+                    out.weights.append(Float32(0.0))
+        if any_extra:
+            if bm.has_extra_influences():
+                for i in range(nv * 4):
+                    out.joints_extra.append(bm.joints_extra[i])
+                    out.weights_extra.append(bm.weights_extra[i])
+            else:
+                for _ in range(nv * 4):
+                    out.joints_extra.append(UInt16(0))
+                    out.weights_extra.append(Float32(0.0))
+        if all_centers and total_v > 0:
+            for vi in range(nv):
+                var cp = xfk.transform_point(
+                    Vec3(bm.centers[vi * 3], bm.centers[vi * 3 + 1], bm.centers[vi * 3 + 2])
+                )
+                out.centers.append(cp.x)
+                out.centers.append(cp.y)
+                out.centers.append(cp.z)
+    return out^
+
+
+def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
+    """Auto-generates `FrigIkChainDef` 2-bone IK chains with pole-vector heuristics for all
+    2+ bone `reeb_limb_*` / `reeb_branch_*` subtrees extracted by Reeb medial-axis rigging."""
+    var nj = len(rig.joints)
+    if nj < 3:
+        return
+    # World positions of each joint by accumulating parent translations
+    var j_world = List[Vec3](length=nj, fill=Vec3())
+    for i in range(nj):
+        var p = Vec3()
+        var cur = i
+        var guard = 0
+        while cur >= 0 and cur < nj and guard < nj:
+            p = p + rig.joints[cur].translation
+            cur = rig.joints[cur].parent_index
+            guard += 1
+        j_world[i] = p
+
+    # Build child lists
+    var children = List[List[Int]](capacity=nj)
+    for _ in range(nj):
+        children.append(List[Int]())
+    for i in range(nj):
+        var par = rig.joints[i].parent_index
+        if par >= 0 and par < nj:
+            children[par].append(i)
+
+    # Longest downward path from each node (bottom-up over topological depth via iterative relaxation)
+    var best_len = List[Int](length=nj, fill=1)
+    var best_child = List[Int](length=nj, fill=-1)
+    for _ in range(nj):
+        var changed = False
+        for u in range(nj):
+            for ci in range(len(children[u])):
+                var v = children[u][ci]
+                if best_len[v] + 1 > best_len[u]:
+                    best_len[u] = best_len[v] + 1
+                    best_child[u] = v
+                    changed = True
+        if not changed:
+            break
+
+    for ji in range(nj):
+        ref jdef = rig.joints[ji]
+        if not _is_reeb_limb_name(jdef.name):
+            continue
+        var par = jdef.parent_index
+        if par >= 0 and par < nj and _is_reeb_limb_name(rig.joints[par].name):
+            continue  # Interior node of an already-rooted Reeb limb/branch subtree
+
+        var chain = List[Int]()
+        var cur = ji
+        var guard = 0
+        while cur >= 0 and cur < nj and guard < nj:
+            chain.append(cur)
+            cur = best_child[cur]
+            guard += 1
+        var clen = len(chain)
+        if clen < 2:
+            continue
+
+        var root_idx: Int
+        var mid_idx: Int
+        var end_idx: Int
+        if clen >= 3:
+            root_idx = chain[0]
+            mid_idx = chain[clen // 2]
+            end_idx = chain[clen - 1]
+        else:
+            if par >= 0 and par < nj:
+                root_idx = par
+                mid_idx = chain[0]
+                end_idx = chain[1]
+            else:
+                continue
+
+        if root_idx == mid_idx or mid_idx == end_idx or root_idx == end_idx:
+            continue
+        var r_name = rig.joints[root_idx].name
+        var m_name = rig.joints[mid_idx].name
+        var e_name = rig.joints[end_idx].name
+
+        # Deduplicate against existing IK chains
+        var exists = False
+        for ci in range(len(rig.ik_chains)):
+            ref ex = rig.ik_chains[ci]
+            if ex.root_joint == r_name and ex.mid_joint == m_name and ex.end_joint == e_name:
+                exists = True
+                break
+        if exists:
+            continue
+
+        # Geometric pole-vector heuristic: prefer natural pre-bend; fallback to limb orientation
+        var p_root = j_world[root_idx]
+        var p_mid = j_world[mid_idx]
+        var p_end = j_world[end_idx]
+        var d_re = p_end - p_root
+        var pole = Vec3(0.0, 0.0, 1.0)
+        if d_re.length_squared() > Float32(1.0e-6):
+            var u_re = d_re.normalized()
+            var bend = (p_mid - p_root) - u_re * (p_mid - p_root).dot(u_re)
+            if bend.length() > Float32(0.015):
+                pole = bend.normalized()
+            else:
+                var ax = abs(u_re.x)
+                var ay = abs(u_re.y)
+                var az = abs(u_re.z)
+                if ay >= ax and ay >= az:
+                    # Vertical limb (leg): bend forward (+Z)
+                    pole = Vec3(0.0, 0.0, 1.0)
+                elif ax >= az:
+                    # Lateral limb (T-pose arm): bend backward (-Z)
+                    pole = Vec3(0.0, 0.0, -1.0)
+                else:
+                    # Fore-aft limb (tail/neck): bend upward (+Y)
+                    var up_p = Vec3(0.0, 1.0, 0.0) - u_re * u_re.y
+                    pole = up_p.normalized() if up_p.length_squared() > Float32(1.0e-6) else Vec3(0.0, 1.0, 0.0)
+        rig.ik_chains.append(
+            FrigIkChainDef(jdef.name + "_ik", r_name, m_name, e_name, pole, FRIG_IK_TWO_BONE)
+        )
+
+
 def _compile_flrig_from_state(
     name: String,
     bones: List[RigBoneSegment],
@@ -405,6 +714,7 @@ def _compile_flrig_from_state(
                 c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness
             )
         )
+    _auto_generate_reeb_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
 
 
@@ -495,21 +805,20 @@ def extract_rig_pipe_from_native_model(
     from a skinned `NativeModel` (e.g. produced by `unirig_rig.rig_native_model`)."""
     if len(mdl.meshes) == 0 or len(mdl.skins) == 0:
         return False
-    var wxf = mdl.global_transforms()
-    ref sk_joints = mdl.skins[0].joints
-    var nj = len(sk_joints)
+    var nj = len(mdl.skins[0].joints)
     if nj == 0:
         return False
 
-    var bound_m = mdl.meshes[0].copy()
+    var bound_m = _merge_world_baked_meshes(mdl)
     if len(bound_m.centers) != bound_m.vertex_count() * 3 and bound_m.vertex_count() > 0:
-        bound_m.centers = compute_cor(
-            bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
-        )
+        bound_m.centers = _compute_mesh_cor(bound_m)
     res.bound_vertices = bound_m.vertex_count()
     res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
     res.bound_mesh = bound_m^
     res.has_bound_mesh = True
+
+    var wxf = mdl.global_transforms()
+    ref sk_joints = mdl.skins[0].joints
 
     var n_nodes = len(mdl.nodes)
     var node_parent = List[Int](length=n_nodes, fill=-1)
@@ -571,6 +880,7 @@ def extract_rig_pipe_from_native_model(
         if par >= 0 and par < nj:
             res.edges_a.append(par)
             res.edges_b.append(ji)
+    _auto_generate_reeb_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
     return True
 
@@ -656,8 +966,11 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     res.ok = False
                     res.errors.append("load_glb_no_meshes:" + glb_path)
                 else:
-                    active_mesh = mdl.meshes[0].copy()
-                    res.summary = "load_glb(verts=" + String(active_mesh.vertex_count()) + ")"
+                    active_mesh = _merge_world_baked_meshes(mdl)
+                    res.summary = (
+                        "load_glb(meshes=" + String(len(mdl.meshes))
+                        + ",verts=" + String(active_mesh.vertex_count()) + ")"
+                    )
 
         elif op == "autorig" or op == "auto_rig":
             var kind = toks[1] if len(toks) > 1 else String("humanoid")
@@ -709,13 +1022,9 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         mia, src_mdl, rest=True, seed=0, centers=True, cleanup=True
                     )
                     if len(mia_mdl.meshes) > 0 and len(mia_mdl.skins) > 0:
-                        var bound_m = mia_mdl.meshes[0].copy()
-                        bound_m.joints_extra.clear()
-                        bound_m.weights_extra.clear()
-                        if len(bound_m.centers) != bound_m.vertex_count() * 3:
-                            bound_m.centers = compute_cor(
-                                bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
-                            )
+                        var bound_m = _merge_world_baked_meshes(mia_mdl)
+                        if len(bound_m.centers) != bound_m.vertex_count() * 3 and bound_m.vertex_count() > 0:
+                            bound_m.centers = _compute_mesh_cor(bound_m)
                         res.bound_vertices = bound_m.vertex_count()
                         res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
                         res.bound_mesh = bound_m^
@@ -828,7 +1137,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     smooth_iterations=2,
                     compute_cor_pivots=True,
                 )
-                # When `kind == "unirig"` without ONNX weights, refine top-4 fallback via UniRig voxel_skin prior
+                # When `kind == "unirig"` without ONNX weights, refine up to 8 influences via UniRig voxel_skin prior
                 if kind == "unirig" and len(bones) > 0 and active_mesh.vertex_count() > 0:
                     var j_flat = List[Float32](capacity=len(bones) * 3)
                     for bi in range(len(bones)):
@@ -841,14 +1150,14 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         if len(vskin_w) == active_mesh.vertex_count() * len(bones):
                             var j4 = List[UInt16]()
                             var w4 = List[Float32]()
-                            top_influences(vskin_w, len(bones), j4, w4)
+                            var j_ex = List[UInt16]()
+                            var w_ex = List[Float32]()
+                            top_influences(vskin_w, len(bones), j4, w4, j_ex, w_ex)
                             bound.mesh.joints = j4^
                             bound.mesh.weights = w4^
-                            bound.mesh.joints_extra.clear()
-                            bound.mesh.weights_extra.clear()
-                            bound.mesh.centers = compute_cor(
-                                bound.mesh.positions, bound.mesh.indices, bound.mesh.joints, bound.mesh.weights
-                            )
+                            bound.mesh.joints_extra = j_ex^
+                            bound.mesh.weights_extra = w_ex^
+                            bound.mesh.centers = _compute_mesh_cor(bound.mesh)
                             bound.cor_computed = len(bound.mesh.centers) == bound.mesh.vertex_count() * 3
                             res.autorig_mode = "unirig_voxel_skin"
                     except:

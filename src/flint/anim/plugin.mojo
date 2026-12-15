@@ -983,6 +983,9 @@ struct RigComponent(SerializableComponent):
     var constraints: List[FrigConstraintDef]
     var sockets: List[FrigSocketDef]
     var twist_axes: List[Vec3]
+    var joint_limits: List[JointConeLimit]
+    var grip_solver: FullBodyIkSolver
+    var grip_limits_synced: Int
 
     def __init__(
         out self,
@@ -999,6 +1002,9 @@ struct RigComponent(SerializableComponent):
         self.constraints = List[FrigConstraintDef]()
         self.sockets = List[FrigSocketDef]()
         self.twist_axes = List[Vec3]()
+        self.joint_limits = List[JointConeLimit]()
+        self.grip_solver = FullBodyIkSolver(0)
+        self.grip_limits_synced = 0
 
     def __init__(out self, *, copy: Self):
         self.rig_ref = copy.rig_ref.copy()
@@ -1009,6 +1015,19 @@ struct RigComponent(SerializableComponent):
         self.constraints = copy.constraints.copy()
         self.sockets = copy.sockets.copy()
         self.twist_axes = copy.twist_axes.copy()
+        self.joint_limits = copy.joint_limits.copy()
+        self.grip_solver = copy.grip_solver.copy()
+        self.grip_limits_synced = copy.grip_limits_synced
+
+    def sync_grip_solver(mut self):
+        """Populates `self.grip_solver` with all stored `.flrig` `JointConeLimit`s."""
+        if self.grip_limits_synced == len(self.joint_limits) and len(self.grip_solver.joint_limits) == len(self.joint_limits):
+            return
+        self.grip_solver.joint_limits.clear()
+        self.grip_solver._prepared_nodes = 0
+        for i in range(len(self.joint_limits)):
+            self.grip_solver.add_joint_limit(self.joint_limits[i])
+        self.grip_limits_synced = len(self.joint_limits)
 
     def write_bin(self, mut out: BlobWriter):
         self.rig_ref.write_bin(out)
@@ -3420,8 +3439,14 @@ def _sys_anim_specialized_ik(
         var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
         var has_pole = g.off_elbow_pole.length_squared() > Float32(1.0e-8)
         var fbik_opt = world_ptr[unsafe_offset=0].get_ptr_mut[FullBodyIkComponent](e)
+        var rig_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigComponent](e)
         if fbik_opt:
             ref fbik = fbik_opt.value()[unsafe_offset=0]
+            if len(fbik.solver.joint_limits) == 0 and rig_opt and len(rig_opt.value()[unsafe_offset=0].joint_limits) > 0:
+                ref rlim = rig_opt.value()[unsafe_offset=0].joint_limits
+                fbik.solver._prepared_nodes = 0
+                for li in range(len(rlim)):
+                    fbik.solver.add_joint_limit(rlim[li])
             _ = solve_two_hand_grip_skeleton(
                 fbik.solver,
                 sk.skeleton,
@@ -3434,6 +3459,27 @@ def _sys_anim_specialized_ik(
                 g.foregrip_local_offset,
                 g.off_shoulder_node,
                 max_iters=max(20, fbik.max_iters),
+                dominant_chain_root=g.dominant_chain_root,
+                off_shoulder_node=g.off_shoulder_node,
+                foregrip_local_rot=g.foregrip_local_rot,
+                off_elbow_pole=g.off_elbow_pole,
+                has_off_pole=has_pole,
+                weight=g.weight,
+            )
+        elif rig_opt and len(rig_opt.value()[unsafe_offset=0].joint_limits) > 0:
+            ref rc = rig_opt.value()[unsafe_offset=0]
+            rc.sync_grip_solver()
+            _ = solve_two_hand_grip_skeleton(
+                rc.grip_solver,
+                sk.skeleton,
+                cache.models[m_idx],
+                g.dominant_hand_node,
+                g.off_hand_node,
+                dom_pos,
+                dom_rot,
+                Vec3(),
+                g.foregrip_local_offset,
+                g.off_shoulder_node,
                 dominant_chain_root=g.dominant_chain_root,
                 off_shoulder_node=g.off_shoulder_node,
                 foregrip_local_rot=g.foregrip_local_rot,
@@ -3619,7 +3665,7 @@ def _sys_anim_post_ik_deformation(
             if mf_idx < 0:
                 return
             ref mf = cache.manifests[mf_idx]
-            if len(mf.rbf_drivers) == 0 and len(mf.correctives) == 0:
+            if len(mf.rbf_drivers) == 0 and len(mf.correctives) == 0 and len(mf.skeleton) == 0:
                 return
             var m_idx = cache.find_model(sk.model_id)
             if m_idx < 0:
@@ -3843,6 +3889,7 @@ def _sys_anim_flrig_runtime(
                 var tmp_model = NativeModel()
                 var tmp_fbik = FullBodyIkSolver()
                 var tmp_fp = FootPlantSolver()
+                var prev_ik_lim_n = len(ik_opt.value()[unsafe_offset=0].solver.joint_limits) if ik_opt else 0
                 if m_idx >= 0:
                     if ik_opt and an_opt:
                         _ = apply_flrig_v2_to_model_and_ik(
@@ -3883,6 +3930,20 @@ def _sys_anim_flrig_runtime(
                         _ = apply_flrig_v2_to_model_and_ik(
                             rig_copy, tmp_model, tmp_fbik, an_opt.value()[unsafe_offset=0].foot_plant
                         )
+                    else:
+                        _ = apply_flrig_v2_to_model_and_ik(rig_copy, tmp_model, tmp_fbik, tmp_fp)
+                # Persist `.flrig` JointConeLimits on `RigComponent` and sync `rc.grip_solver`
+                # so `_visit_grip` enforces anatomical rig limits even without `FullBodyIkComponent` (#049).
+                rc.joint_limits.clear()
+                if ik_opt:
+                    ref src_lims = ik_opt.value()[unsafe_offset=0].solver.joint_limits
+                    for li in range(prev_ik_lim_n, len(src_lims)):
+                        rc.joint_limits.append(src_lims[li])
+                else:
+                    for li in range(len(tmp_fbik.joint_limits)):
+                        rc.joint_limits.append(tmp_fbik.joint_limits[li])
+                rc.grip_limits_synced = -1
+                rc.sync_grip_solver()
                 rc.constraints = rig_copy.constraints.copy()
                 rc.sockets = rig_copy.sockets.copy()
                 rc.twist_axes.clear()
@@ -4350,8 +4411,8 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             STAGE_UPDATE,
             "flint.anim.specialized_ik",
             _sys_anim_specialized_ik,
-            reads=b_lt.union(b_skel).union(b_fbik).union(b_grip).union(b_fbar).union(b_digi),
-            writes=b_skel.union(b_fbik).union(b_digi),
+            reads=b_lt.union(b_skel).union(b_fbik).union(b_rig).union(b_grip).union(b_fbar).union(b_digi),
+            writes=b_skel.union(b_fbik).union(b_rig).union(b_digi),
             exclusive=False,
             after_system_id=id_fbik,
             res_reads=spik_r_reads,

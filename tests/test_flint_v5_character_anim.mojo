@@ -26,7 +26,7 @@ from flint.anim.facial import (
     FacialRigComponent,
     VoiceMorphStream,
 )
-from flint.anim.flrig import FrigRigDef
+from flint.anim.flrig import FRIG_IK_TWO_BONE, FrigJointDef, FrigRigDef, load_flrig_bytes
 from flint.anim.geodesic_rig import (
     RigBoneSegment,
     bind_mesh_geodesic_voxel,
@@ -48,7 +48,7 @@ from flint.anim.graph import (
     TRANS_BLEND_CROSSFADE,
     TransitionDef,
 )
-from flint.anim.jacobian_ik import JointConeLimit, clamp_swing_twist_cone
+from flint.anim.jacobian_ik import FullBodyIkSolver, IkEffectorTarget, JointConeLimit, clamp_swing_twist_cone
 from flint.anim.mm_controller import MmController, MmControllerConfig, MmInput, mm_stick_biped_model, mm_stick_biped_skeleton
 from flint.anim.mm_database import MmDatabase, MmDatabaseBuilder
 from flint.anim.mocap_types import (
@@ -72,6 +72,7 @@ from flint.anim.plugin import (
     ModularApparelComponent,
     PhysicalAnimComponent,
     PostIkDeformationComponent,
+    RigComponent,
     SecondaryMotionComponent,
     SkeletonComponent,
     TwoHandGripComponent,
@@ -84,6 +85,7 @@ from flint.anim.retarget import RetargetClip
 from flint.anim.retarget_ik import JointLimit, limit_rotation, soma_rest_local
 from flint.anim.rig_pipe import (
     RigPipeResult,
+    eval_rig_pipe,
     eval_rig_pipe_with_mesh,
     extract_rig_pipe_from_native_model,
     rig_pipe_spec,
@@ -105,9 +107,11 @@ from flint.anim.spring_bones import DirectSpringChain
 from flint.anim.sync import ClipInfo
 from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb
 from flint.assets.json import parse_json
 from flint.assets.manifest import (
     AssetManifest,
+    ManifestBone,
     ManifestCorrective,
     ManifestRbfCenter,
     ManifestRbfDriver,
@@ -130,7 +134,7 @@ from flint.ml.kimodo import (
     Kimodo,
     KimodoConditioner,
 )
-from flint.ml.kimodo_text import KimodoTextEncoder
+from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.neural_motion_bridge import KimodoWorker
 from flint.ml.onnx import OnnxModel
 from flint.ml.rgbmocap import (
@@ -141,7 +145,7 @@ from flint.ml.rgbmocap import (
 )
 from flint.ml.tensor import DT_F32, DT_I64
 from flint.ml.unirig import UrSkeleton, UrVec3
-from flint.ml.unirig_rig import bake_native_model, skin_baked_model
+from flint.ml.unirig_rig import bake_native_model, skin_baked_model, top_influences
 from flint.physics.character import CharacterController
 from flint.physics.plugin import PhysicsPlugin
 from flint.scene.scene import ComponentRegistry
@@ -233,7 +237,7 @@ def test_rig_pipe_native_skin_glb_and_hygiene() raises:
                     "W_rest * IBM must equal identity for joint " + String(ji),
                 )
 
-    # (c) voxel_skin fallback clears stale joints_extra/weights_extra and recomputes CoR
+    # (c) voxel_skin fallback replaces stale joints_extra/weights_extra with normalized 8-inf weights and recomputes CoR
     var stale_mesh = biped.copy()
     var vc = stale_mesh.vertex_count()
     stale_mesh.joints_extra = List[UInt16](length=vc * 4, fill=UInt16(7))
@@ -242,8 +246,18 @@ def test_rig_pipe_native_skin_glb_and_hygiene() raises:
     var rp_uni = eval_rig_pipe_with_mesh("autorig unirig /tmp/no_such_unirig_v14d 20", stale_mesh)
     assert_true(rp_uni.ok and rp_uni.has_bound_mesh)
     assert_equal(rp_uni.autorig_mode, "unirig_voxel_skin")
-    assert_equal(len(rp_uni.bound_mesh.joints_extra), 0, "voxel_skin fallback must clear stale joints_extra")
-    assert_equal(len(rp_uni.bound_mesh.weights_extra), 0, "voxel_skin fallback must clear stale weights_extra")
+    var has_ex = rp_uni.bound_mesh.has_extra_influences()
+    assert_true(
+        len(rp_uni.bound_mesh.joints_extra) == 0 or len(rp_uni.bound_mesh.joints_extra) == vc * 4,
+        "voxel_skin extra influences must be empty or full vc*4",
+    )
+    for vi in range(vc):
+        var wsum = Float32(0.0)
+        for k in range(4):
+            wsum += rp_uni.bound_mesh.weights[vi * 4 + k]
+            if has_ex:
+                wsum += rp_uni.bound_mesh.weights_extra[vi * 4 + k]
+        assert_true(abs(wsum - Float32(1.0)) < Float32(1.0e-3), "voxel_skin 8-inf weights must normalize to 1.0")
     assert_true(rp_uni.cor_computed, "voxel_skin fallback must recompute CoR centers")
     assert_equal(len(rp_uni.bound_mesh.centers), vc * 3)
     var max_cor = Float32(0.0)
@@ -2117,8 +2131,483 @@ def test_v16d_reeb_graph_medial_skeleton_forking() raises:
     assert_equal(c_forks, 0, "Simple column mesh must emit a clean unbranched spine chain")
 
 
+# ---------------------------------------------------------------------------
+# 13. v17-D #049 & #046: W-Consistent Clamped-Joint Null-Space IK, RigComponent
+#     .flrig Limits in _visit_grip (No FullBodyIkComponent) & Skeleton-Only Guard
+# ---------------------------------------------------------------------------
+
+
+def _make_chain_model_v17d() -> NativeModel:
+    """4-node chain along +Y: 0(root) -> 1(j1) -> 2(j2) -> 3(tip)."""
+    var mdl = NativeModel()
+    var n0 = NativeNode()
+    n0.name = "root"
+    n0.children.append(1)
+    mdl.nodes.append(n0^)
+    var n1 = NativeNode()
+    n1.name = "j1"
+    n1.translation = Vec3(0.0, 0.5, 0.0)
+    n1.base_translation = n1.translation
+    n1.children.append(2)
+    mdl.nodes.append(n1^)
+    var n2 = NativeNode()
+    n2.name = "j2"
+    n2.translation = Vec3(0.0, 0.5, 0.0)
+    n2.base_translation = n2.translation
+    n2.children.append(3)
+    mdl.nodes.append(n2^)
+    var n3 = NativeNode()
+    n3.name = "tip"
+    n3.translation = Vec3(0.0, 0.5, 0.0)
+    n3.base_translation = n3.translation
+    mdl.nodes.append(n3^)
+    mdl.roots.append(0)
+    return mdl^
+
+
+def test_v17d_w_consistent_nullspace_ik_rig_limits_and_skeleton_guard() raises:
+    print("  [13/15] v17-D #049 & #046 W-consistent clamped-joint null-space IK, RigComponent grip limits & skeleton guard...")
+
+    # (a) W-consistent null-space projection with non-uniform stiffness & clamped joint masking
+    var mdl = _make_chain_model_v17d()
+    var skel_a = SkeletonInstance()
+    skel_a.ensure_topology(mdl)
+    skel_a.update_matrices(mdl)
+    var skel_b = skel_a.copy()
+
+    # Non-uniform stiffness + tight cone limit on j1 (node 1: max swing = 8 deg)
+    var solver_a = FullBodyIkSolver(pelvis_node=-1)
+    solver_a.pelvis_pull_gain = Float32(0.0)
+    solver_a.damping = Float32(0.08)
+    solver_a.prepare(4)
+    solver_a.set_bone_stiffness(0, Float32(0.75))
+    solver_a.add_joint_limit(
+        JointConeLimit.make(
+            bone_node=1,
+            twist_axis=Vec3(0.0, 1.0, 0.0),
+            swing_deg=Float32(8.0),
+            twist_min_deg=Float32(-5.0),
+            twist_max_deg=Float32(5.0),
+            stiffness=Float32(0.10),
+        )
+    )
+    solver_a.set_bone_stiffness(2, Float32(0.05))
+    var solver_b = solver_a.copy()
+
+    # Tier 0: pull tip strongly sideways (+X) so j1 hits its 8-deg cone clamp
+    var t0_target = Vec3(1.15, 0.70, 0.0)
+    var effs_t0 = List[IkEffectorTarget]()
+    effs_t0.append(IkEffectorTarget.position_rot(3, t0_target, pos_weight=Float32(1.0), priority=0))
+    var res_t0 = solver_a.solve(skel_a, mdl, effs_t0, max_iters=24, tol=Float32(1.0e-3))
+
+    # Tier 0 + Tier 1 (priority=1 look-at tilting +Z toward +Y/+Z) on same clamped chain
+    var effs_both = List[IkEffectorTarget]()
+    effs_both.append(IkEffectorTarget.position_rot(3, t0_target, pos_weight=Float32(1.0), priority=0))
+    effs_both.append(
+        IkEffectorTarget.look_at(
+            3,
+            Vec3(1.15, 2.5, 0.5),
+            look_axis_local=Vec3(0.0, 0.0, 1.0),
+            look_weight=Float32(0.85),
+            priority=1,
+        )
+    )
+    var res_both = solver_b.solve(skel_b, mdl, effs_both, max_iters=24, tol=Float32(1.0e-3))
+
+    # Verify j1 was masked in `_ns_dof_comp` when clamped at its JointConeLimit bound
+    var col_j1 = solver_b._ns_node_to_col[1]
+    assert_true(col_j1 >= 0, "j1 must be an active joint in solver_b")
+    assert_true(
+        solver_b._ns_dof_comp[col_j1 * 3] == Float32(0.0)
+        and solver_b._ns_dof_comp[col_j1 * 3 + 1] == Float32(0.0)
+        and solver_b._ns_dof_comp[col_j1 * 3 + 2] == Float32(0.0),
+        "#049: clamped j1 must have _ns_dof_comp masked to 0.0 during solve",
+    )
+    # Verify j1 strictly obeys its 8-degree cone limit
+    var clamped_j1 = clamp_swing_twist_cone(skel_b.pose.r[1], solver_b.joint_limits[0])
+    assert_true(
+        abs(clamped_j1.dot(skel_b.pose.r[1])) > Float32(0.9999),
+        "#049: j1 must remain strictly within JointConeLimit after W-consistent multi-tier solve",
+    )
+    # Verify Tier 1 did NOT degrade Tier 0 position convergence
+    assert_true(
+        res_both.max_pos_err_m <= res_t0.max_pos_err_m + Float32(0.03),
+        "#049: W-consistent null-space Tier 1 must not degrade Tier 0 position residual",
+    )
+
+    # (b) RigComponent stores .flrig JointConeLimits & populates grip_solver so _visit_grip
+    #     enforces anatomical rig limits even on entities WITHOUT FullBodyIkComponent (#049)
+    var arm_mdl = NativeModel()
+    var r0 = NativeNode(); r0.name = "chest"; r0.children.append(1); r0.children.append(4)
+    arm_mdl.nodes.append(r0^)
+    var r1 = NativeNode(); r1.name = "r_shoulder"; r1.translation = Vec3(0.2, 0.0, 0.0); r1.base_translation = r1.translation; r1.children.append(2)
+    arm_mdl.nodes.append(r1^)
+    var r2 = NativeNode(); r2.name = "r_elbow"; r2.translation = Vec3(0.3, 0.0, 0.0); r2.base_translation = r2.translation; r2.children.append(3)
+    arm_mdl.nodes.append(r2^)
+    var r3 = NativeNode(); r3.name = "r_hand"; r3.translation = Vec3(0.3, 0.0, 0.0); r3.base_translation = r3.translation
+    arm_mdl.nodes.append(r3^)
+    var l1 = NativeNode(); l1.name = "l_shoulder"; l1.translation = Vec3(-0.2, 0.0, 0.0); l1.base_translation = l1.translation; l1.children.append(5)
+    arm_mdl.nodes.append(l1^)
+    var l2 = NativeNode(); l2.name = "l_elbow"; l2.translation = Vec3(-0.3, 0.0, 0.0); l2.base_translation = l2.translation; l2.children.append(6)
+    arm_mdl.nodes.append(l2^)
+    var l3 = NativeNode(); l3.name = "l_hand"; l3.translation = Vec3(-0.3, 0.0, 0.0); l3.base_translation = l3.translation
+    arm_mdl.nodes.append(l3^)
+    arm_mdl.roots.append(0)
+
+    # Author a .flrig with tight swing limit on l_elbow (max 10 deg = 0.1745 rad)
+    var flrig = FrigRigDef("grip_limit_rig")
+    var j_names: List[String] = ["chest", "r_shoulder", "r_elbow", "r_hand", "l_shoulder", "l_elbow", "l_hand"]
+    var j_pars: List[Int] = [-1, 0, 1, 2, 0, 4, 5]
+    for ji in range(len(j_names)):
+        var jd = FrigJointDef(j_names[ji], j_pars[ji], arm_mdl.nodes[ji].translation, Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        if j_names[ji] == "l_elbow":
+            jd.set_dof_limits(Float32(0.1745), Float32(0.1745), Float32(-0.08), Float32(0.08), Vec3(-1.0, 0.0, 0.0))
+        flrig.joints.append(jd^)
+    flrig.compute_inverse_bind_matrices()
+
+    var app = EngineApp(AppConfig())
+    var apl = AnimPlugin()
+    apl.build(app)
+    var cache_ptr = app.resources.get_ptr_mut[AnimAssetCache]()
+    assert_true(Bool(cache_ptr))
+    var mid = UInt64(17049)
+    var rid = UInt64(17050)
+    cache_ptr.value()[unsafe_offset=0].register_model(mid, arm_mdl^)
+    cache_ptr.value()[unsafe_offset=0].register_rig(rid, flrig^)
+
+    var e_grip = app.world.spawn()
+    var skc = SkeletonComponent(mid)
+    _ = app.world.insert[SkeletonComponent](e_grip, skc^)
+    var rcomp = RigComponent(bound=True, joint_count=7, rig_id=rid)
+    _ = app.world.insert[RigComponent](e_grip, rcomp^)
+    # Intentionally NO FullBodyIkComponent on e_grip!
+    var grip = TwoHandGripComponent(
+        dominant_hand_node=3,
+        off_hand_node=6,
+        foregrip_local_offset=Vec3(0.0, 0.45, 0.25),
+        weight=Float32(1.0),
+        enabled=True,
+        dominant_chain_root=1,
+        off_shoulder_node=4,
+    )
+    _ = app.world.insert[TwoHandGripComponent](e_grip, grip^)
+
+    # (c) Also verify #046 skeleton-only AssetManifest auto-bind guard in _sys_anim_post_ik_deformation
+    var helper_mdl = _make_chain_model_v17d()
+    var h_nd = NativeNode()
+    h_nd.name = "j1_half"
+    h_nd.translation = Vec3(0.0, 0.5, 0.0)
+    h_nd.base_translation = h_nd.translation
+    helper_mdl.nodes[0].children.append(4)
+    helper_mdl.nodes.append(h_nd^)
+
+    var h_mf = AssetManifest()
+    # Zero rbf_drivers, zero correctives — ONLY skeleton helper bone!
+    var mb_h = ManifestBone("j1_half", "root", Vec3(0.0, 0.5, 0.0))
+    mb_h.helper_kind = 1  # HELPER_HALF
+    mb_h.helper_source = "j1"
+    mb_h.helper_amount = Float32(0.5)
+    h_mf.skeleton.append(mb_h^)
+    var h_mid = UInt64(17046)
+    cache_ptr.value()[unsafe_offset=0].register_model(h_mid, helper_mdl^)
+    cache_ptr.value()[unsafe_offset=0].register_manifest(h_mid, h_mf^)
+
+    var e_help = app.world.spawn()
+    _ = app.world.insert[SkeletonComponent](e_help, SkeletonComponent(h_mid))
+
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    # Verify (b): RigComponent stored .flrig JointConeLimit & enforced it during _visit_grip
+    var rc_after = app.world.get_ptr[RigComponent](e_grip)
+    assert_true(Bool(rc_after))
+    assert_true(rc_after.value()[unsafe_offset=0].v2_applied, "flrig v2 must apply onto RigComponent")
+    assert_true(
+        len(rc_after.value()[unsafe_offset=0].joint_limits) >= 1,
+        "#049: RigComponent must persist .flrig JointConeLimits",
+    )
+    assert_equal(
+        len(rc_after.value()[unsafe_offset=0].grip_solver.joint_limits),
+        len(rc_after.value()[unsafe_offset=0].joint_limits),
+        "#049: RigComponent.grip_solver must be populated from .flrig JointConeLimits",
+    )
+    var sk_after = app.world.get_ptr[SkeletonComponent](e_grip)
+    assert_true(Bool(sk_after))
+    var l_elbow_q = sk_after.value()[unsafe_offset=0].skeleton.pose.r[5]
+    var l_elbow_clamped = clamp_swing_twist_cone(
+        l_elbow_q, rc_after.value()[unsafe_offset=0].joint_limits[0]
+    )
+    assert_true(
+        abs(l_elbow_q.dot(l_elbow_clamped)) > Float32(0.999),
+        "#049: _visit_grip must enforce RigComponent .flrig cone limits without FullBodyIkComponent",
+    )
+
+    # Verify (c): skeleton-only AssetManifest auto-attached PostIkDeformationComponent (#046)
+    assert_true(
+        app.world.has[PostIkDeformationComponent](e_help),
+        "#046: skeleton-only AssetManifest (len(mf.skeleton) > 0) must auto-bind PostIkDeformationComponent",
+    )
+    var dc_help = app.world.get_ptr[PostIkDeformationComponent](e_help)
+    assert_true(
+        Bool(dc_help) and dc_help.value()[unsafe_offset=0].stack.helpers.count() >= 1,
+        "#046: auto-bound PostIkDeformationComponent must bind manifest.skeleton helper joints",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 14. v17-D #052: Reeb IK Chains Auto-Generation, Multi-Mesh World-Baked
+#     load_glb & extract_rig_pipe_from_native_model, 8-Inf top_influences & CoR
+# ---------------------------------------------------------------------------
+
+
+def test_v17d_reeb_ik_chains_multimesh_8inf_cor_and_unirig() raises:
+    print("  [14/15] v17-D #052 Reeb IK chains, multi-mesh world-baked load_glb/extract & 8-inf CoR/unirig...")
+
+    # (a) Auto-generated FrigIkChainDef entries for 2+ bone reeb_limb_*/reeb_branch_* subtrees
+    var hum = NativeMesh()
+    _append_box_mesh(hum, Vec3(-0.22, 0.88, -0.11), Vec3(0.22, 1.50, 0.11), segs_y=3)
+    _append_box_mesh(hum, Vec3(-0.12, 1.48, -0.10), Vec3(0.12, 1.76, 0.10), segs_y=2)
+    _append_box_mesh(hum, Vec3(-0.22, 0.0, -0.09), Vec3(-0.06, 0.92, 0.09), segs_y=4)
+    _append_box_mesh(hum, Vec3(0.06, 0.0, -0.09), Vec3(0.22, 0.92, 0.09), segs_y=4)
+    _append_box_mesh(hum, Vec3(-0.68, 1.30, -0.07), Vec3(-0.20, 1.46, 0.07), segs_y=2)
+    _append_box_mesh(hum, Vec3(0.20, 1.30, -0.07), Vec3(0.68, 1.46, 0.07), segs_y=2)
+    _weld_close_verts(hum, Float32(0.03))
+
+    var rp_med = eval_rig_pipe_with_mesh("autorig medial 20 | build_flrig reeb_hero", hum)
+    assert_true(rp_med.ok and rp_med.has_flrig, "autorig medial + build_flrig must succeed")
+    assert_true(
+        len(rp_med.rig.ik_chains) >= 2,
+        "#052: _compile_flrig_from_state must auto-generate >= 2 FrigIkChainDef entries for Reeb limbs",
+    )
+    for ci in range(len(rp_med.rig.ik_chains)):
+        ref ch = rp_med.rig.ik_chains[ci]
+        assert_equal(ch.chain_kind, FRIG_IK_TWO_BONE)
+        assert_true(
+            abs(ch.pole_local.length() - Float32(1.0)) < Float32(1.0e-3),
+            "#052: auto-generated Reeb IK pole heuristic must be unit-length",
+        )
+        var found_r = False
+        var found_m = False
+        var found_e = False
+        for ji in range(len(rp_med.rig.joints)):
+            var jn = rp_med.rig.joints[ji].name
+            if jn == ch.root_joint:
+                found_r = True
+            if jn == ch.mid_joint:
+                found_m = True
+            if jn == ch.end_joint:
+                found_e = True
+        assert_true(found_r and found_m and found_e, "#052: Reeb IK chain joints must exist in compiled rig")
+    # Verify .flrig v2 round-trip preserves auto-generated Reeb IK chains
+    var rt_rig = load_flrig_bytes(rp_med.flrig_bytes)
+    assert_equal(len(rt_rig.ik_chains), len(rp_med.rig.ik_chains))
+
+    # (b) Multi-mesh world-baked load_glb preserves ALL meshes (not just meshes[0])
+    var lvl_a = BrushLevel()
+    _ = lvl_a.add_box(Vec3(-0.2, 0.0, -0.2), Vec3(0.2, 0.6, 0.2))
+    var m_a = lvl_a.build_mesh()
+    var lvl_b = BrushLevel()
+    _ = lvl_b.add_box(Vec3(-0.15, 0.0, -0.15), Vec3(0.15, 0.4, 0.15))
+    var m_b = lvl_b.build_mesh()
+    var multi_mdl = NativeModel()
+    multi_mdl.meshes.append(m_a.copy())
+    multi_mdl.meshes.append(m_b.copy())
+    var nd0 = NativeNode(); nd0.name = "lower_part"; nd0.mesh = 0
+    var nd1 = NativeNode(); nd1.name = "upper_part"; nd1.mesh = 1
+    nd1.translation = Vec3(0.0, 1.5, 0.0)
+    nd1.base_translation = nd1.translation
+    multi_mdl.nodes.append(nd0^)
+    multi_mdl.nodes.append(nd1^)
+    multi_mdl.roots.append(0)
+    multi_mdl.roots.append(1)
+
+    var pid = Int(external_call["getpid", Int32]())
+    var glb_path = "/tmp/flint_v17d_multimesh_" + String(pid) + ".glb"
+    var glb_bytes = encode_native_glb(multi_mdl)
+    assert_true(len(glb_bytes) >= 12 and write_bytes(glb_path, glb_bytes))
+    var rp_glb = eval_rig_pipe("load_glb " + glb_path + " | autorig geodesic 16")
+    _ = remove_file(glb_path)
+    assert_true(rp_glb.ok and rp_glb.has_bound_mesh)
+    var expected_total_v = m_a.vertex_count() + m_b.vertex_count()
+    assert_equal(
+        rp_glb.bound_vertices,
+        expected_total_v,
+        "#052: load_glb must merge ALL world-baked meshes (not only mdl.meshes[0])",
+    )
+    var max_y = Float32(-1.0e9)
+    for vi in range(rp_glb.bound_mesh.vertex_count()):
+        var py = rp_glb.bound_mesh.positions[vi * 3 + 1]
+        if py > max_y:
+            max_y = py
+    assert_true(max_y > Float32(1.8), "#052: load_glb must bake node world transforms onto merged meshes")
+
+    # (c) 8-influence unirig_rig.top_influences (6-arg) + multi-mesh skin_baked_model + extract_rig_pipe_from_native_model + compute_cor_n
+    var dense_10 = List[Float32](length=2 * 10, fill=Float32(0.0))
+    # Vertex 0: 10 weights (top 8 are joints 0..7; smallest 2 are joints 8, 9)
+    var w10_vals: List[Float32] = [0.22, 0.18, 0.15, 0.13, 0.11, 0.09, 0.07, 0.04, 0.006, 0.004]
+    for j in range(10):
+        dense_10[j] = w10_vals[j]
+    # Vertex 1: 6 weights
+    for j in range(6):
+        dense_10[10 + j] = Float32(6 - j)
+    var tj4 = List[UInt16]()
+    var tw4 = List[Float32]()
+    var tj_ex = List[UInt16]()
+    var tw_ex = List[Float32]()
+    top_influences(dense_10, 10, tj4, tw4, tj_ex, tw_ex)
+    assert_equal(len(tj4), 8)
+    assert_equal(len(tj_ex), 8)
+    var v0_sum = Float32(0.0)
+    for s in range(4):
+        v0_sum += tw4[s] + tw_ex[s]
+        assert_true(Int(tj4[s]) < 8 and Int(tj_ex[s]) < 8, "top_influences 8-inf must drop smallest 2 weights")
+    assert_true(abs(v0_sum - Float32(1.0)) < Float32(1.0e-5), "8-inf top_influences must renormalize to 1.0")
+    assert_true(tw_ex[3] > Float32(0.0), "8th influence lane must be preserved")
+
+    # End-to-end 2-mesh 8-bone UniRig bake -> skin_baked_model (8-inf + compute_cor_n) -> extract_rig_pipe_from_native_model
+    var baked = bake_native_model(multi_mdl)
+    var sk8 = UrSkeleton()
+    for bi in range(8):
+        sk8.joints.append(UrVec3(Float32(0.0), Float32(0.0), Float32(bi) * Float32(0.25)))
+        sk8.tails.append(UrVec3(Float32(0.0), Float32(0.0), Float32(bi + 1) * Float32(0.25)))
+        sk8.parents.append(bi - 1)
+        sk8.names.append("ur_bone_" + String(bi))
+    var total_v = len(baked.v) // 3
+    var dense_8 = List[Float32](length=total_v * 8, fill=Float32(0.0))
+    for vi in range(total_v):
+        for bi in range(8):
+            dense_8[vi * 8 + bi] = Float32(8 - ((vi + bi) % 8))
+    var skinned8 = skin_baked_model(baked, sk8, dense_8, centers=True)
+    assert_equal(skinned8.max_influences, 8, "#052: skin_baked_model must set max_influences=8 when >4 weights active")
+    assert_equal(len(skinned8.meshes), 2)
+    assert_true(skinned8.meshes[0].has_extra_influences() and skinned8.meshes[1].has_extra_influences())
+    assert_equal(len(skinned8.meshes[0].centers), m_a.vertex_count() * 3)
+    assert_equal(len(skinned8.meshes[1].centers), m_b.vertex_count() * 3)
+
+    # Clear centers on mesh 1 to force extract_rig_pipe_from_native_model to recompute 8-inf compute_cor_n
+    skinned8.meshes[1].centers.clear()
+    var ex_bones = List[RigBoneSegment]()
+    var ex_rig = FrigRigDef()
+    var ex_res = RigPipeResult()
+    var ok_ex = extract_rig_pipe_from_native_model(skinned8, "multi8", ex_bones, ex_rig, ex_res)
+    assert_true(ok_ex and ex_res.has_bound_mesh and ex_res.cor_computed)
+    assert_equal(
+        ex_res.bound_vertices,
+        expected_total_v,
+        "#052: extract_rig_pipe_from_native_model must merge ALL world-baked meshes",
+    )
+    assert_true(
+        ex_res.bound_mesh.has_extra_influences(),
+        "#052: extract_rig_pipe_from_native_model must preserve 8-influence joints_extra/weights_extra",
+    )
+    assert_equal(len(ex_res.bound_mesh.centers), expected_total_v * 3)
+    for ci in range(len(ex_res.bound_mesh.centers)):
+        assert_true(isfinite(ex_res.bound_mesh.centers[ci]))
+
+
+# ---------------------------------------------------------------------------
+# 15. v17-D #054: Multi-Window 301..600-Frame Kimodo Chaining & Full Conditioning Params
+# ---------------------------------------------------------------------------
+
+
+def test_v17d_kimodo_multi_window_600f_and_conditioning_params() raises:
+    print("  [15/15] v17-D #054 450f/600f multi-window Kimodo chaining & conditioning parameters...")
+
+    # (a) Verify KimodoConditioner default conditioning parameters
+    var c_def = KimodoConditioner()
+    assert_equal(c_def.steps, 20)
+    assert_true(abs(c_def.text_guidance - Float32(3.5)) < Float32(1.0e-5))
+    assert_true(abs(c_def.spatial_guidance - Float32(2.0)) < Float32(1.0e-5))
+    assert_equal(c_def.seed, 0)
+
+    # (b) 450-frame multi-window ONNX KimodoWorker chaining via set_prefix_features
+    var pid = Int(external_call["getpid", Int32]())
+    var onnx_path = "/tmp/flint_v17d_kimodo_chain_" + String(pid) + ".onnx"
+    var denoiser = _build_synthetic_kimodo_denoiser(onnx_path)
+    var mean = List[Float32](length=KIMODO_FEATURES, fill=Float32(0.0))
+    var scale = List[Float32](length=KIMODO_FEATURES, fill=Float32(1.0))
+    var rest = List[Float32](length=90, fill=Float32(0.0))
+    for j in range(30):
+        rest[j * 3 + 1] = Float32(j) * Float32(0.05)
+    var kim = Kimodo(denoiser^, mean^, scale^, rest^)
+    var worker = KimodoWorker.from_kimodo(kim^, slots=2)
+
+    var pool = JobPool()
+    _ = pool.start(2)
+    var cond450 = KimodoConditioner(steps=2, text_guidance=Float32(3.5), spatial_guidance=Float32(2.0), seed=17)
+    cond450.encode_prompt("walk steadily across the courtyard and turn gently")
+    cond450.add_root_waypoint(420, MbVec3(0.0, 0.95, 2.5), Float32(0.0), True)
+    var seed_int: Int = 17
+    var sl450 = worker.submit_async(
+        pool,
+        entity_bits=UInt64(5401),
+        conditioner=cond450,
+        frames=450,
+        steps=2,
+        seed=seed_int,
+        text_guidance=Float32(3.5),
+        spatial_guidance=Float32(2.0),
+    )
+    assert_true(sl450 >= 0, "#054: submit_async(frames=450) must allocate a slot")
+    var res450 = worker.wait_slot(pool, sl450)
+    assert_true(Bool(res450), "#054: 450-frame multi-window KimodoWorker job must complete")
+    var clip450 = res450.take()
+    assert_equal(len(clip450.poses), 450, "#054: 450-frame request must not truncate at 300")
+    assert_true(clip450.from_neural_model, "#054: ONNX KimodoWorker multi-window output must use neural model")
+    assert_equal(worker.last_slot_windows(sl450), 2, "#054: 450-frame clip must execute 2 chained windows")
+    # Seam continuity across the 300-frame window boundary (frame 299 -> 300)
+    var p299 = clip450.poses[299][0].p
+    var p300 = clip450.poses[300][0].p
+    var seam_jump = MbVec3(p300.x - p299.x, p300.y - p299.y, p300.z - p299.z).length()
+    assert_true(
+        isfinite(seam_jump) and seam_jump < Float32(0.25),
+        "#054: 450-frame multi-window seam jump across 299->300 must be continuous (< 0.25m)",
+    )
+    for fi in range(450):
+        assert_true(
+            isfinite(clip450.poses[fi][0].p.x)
+            and isfinite(clip450.poses[fi][0].p.y)
+            and isfinite(clip450.poses[fi][0].p.z),
+            "All 450 multi-window frames must have finite root positions",
+        )
+
+    # (c) 600-frame procedural fallback multi-window chaining via submit_prompt_async with Int seed & full params
+    var fb_worker = KimodoWorker(slots=2)
+    var tok = KimodoTokenizer()
+    var enc = KimodoTextEncoder()
+    var seed600: Int = 55
+    var sl600 = fb_worker.submit_prompt_async(
+        pool,
+        entity_bits=UInt64(5402),
+        prompt="jog smoothly down a long hallway",
+        tokenizer=tok,
+        encoder=enc,
+        frames=600,
+        steps=12,
+        seed=seed600,
+        text_guidance=Float32(4.0),
+        spatial_guidance=Float32(1.5),
+    )
+    assert_true(sl600 >= 0)
+    var res600 = fb_worker.wait_slot(pool, sl600)
+    assert_true(Bool(res600))
+    var clip600 = res600.take()
+    assert_equal(len(clip600.poses), 600, "#054: 600-frame procedural request must emit all 600 frames")
+    assert_true(fb_worker.last_slot_windows(sl600) >= 2, "#054: 600-frame clip must chain >= 2 windows")
+    var q299 = clip600.poses[299][0].p
+    var q300 = clip600.poses[300][0].p
+    var jump_300 = MbVec3(q300.x - q299.x, q300.y - q299.y, q300.z - q299.z).length()
+    var q584 = clip600.poses[584][0].p
+    var q585 = clip600.poses[585][0].p
+    var jump_585 = MbVec3(q585.x - q584.x, q585.y - q584.y, q585.z - q584.z).length()
+    assert_true(
+        jump_300 < Float32(0.15) and jump_585 < Float32(0.15),
+        "#054: 600-frame chained procedural seams must be continuous (< 0.15m per frame)",
+    )
+    pool.stop()
+
+
 def main() raises:
-    print("=== Flint v5 v14-D + v15-D + v16-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -2131,4 +2620,7 @@ def main() raises:
     test_v16d_two_hand_grip_ik_and_unified_limits()
     test_v16d_physical_anim_single_eval_and_modular_apparel()
     test_v16d_reeb_graph_medial_skeleton_forking()
-    print("[PASS] test_flint_v5_character_anim (all 12 v14-D + v15-D + v16-D suites verified)")
+    test_v17d_w_consistent_nullspace_ik_rig_limits_and_skeleton_guard()
+    test_v17d_reeb_ik_chains_multimesh_8inf_cor_and_unirig()
+    test_v17d_kimodo_multi_window_600f_and_conditioning_params()
+    print("[PASS] test_flint_v5_character_anim (all 15 v14-D + v15-D + v16-D + v17-D suites verified)")

@@ -1,7 +1,7 @@
 # SOMA representation and DDIM adapted from NVIDIA Kimodo, Apache-2.0.
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 """Kimodo SOMA RP v1.1 text-conditioned generation in native Mojo, at 30 Hz."""
-from std.math import cos, sin, sqrt, log, isfinite
+from std.math import atan2, cos, sin, sqrt, log, isfinite
 from flint.ml.motionbricks import (
     MbClip,
     MbXform,
@@ -18,6 +18,9 @@ from flint.platform.os import read_bytes
 comptime KIMODO_FEATURES = 369
 comptime KIMODO_MAX_TOKENS = 50
 comptime KIMODO_TOKEN_DIM = 4096
+comptime KIMODO_WINDOW_MAX_FRAMES = 300
+comptime KIMODO_MAX_CHAINED_FRAMES = 600
+comptime KIMODO_CHAIN_OVERLAP = 15
 comptime _PI = 3.141592653589793
 
 
@@ -127,8 +130,18 @@ struct KimodoConditioner(Copyable, Movable):
     var first_heading_angle: Float32
     var spatial_constraints: List[KimodoSpatialConstraint]
     var prefix_frames: List[List[Float32]]
+    var steps: Int
+    var text_guidance: Float32
+    var spatial_guidance: Float32
+    var seed: Int
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        steps: Int = 20,
+        text_guidance: Float32 = Float32(3.5),
+        spatial_guidance: Float32 = Float32(2.0),
+        seed: Int = 0,
+    ):
         self.token_embeddings = List[Float32]()
         self.num_tokens = 0
         self.used_neural_encoder = False
@@ -136,6 +149,45 @@ struct KimodoConditioner(Copyable, Movable):
         self.first_heading_angle = Float32(0.0)
         self.spatial_constraints = List[KimodoSpatialConstraint]()
         self.prefix_frames = List[List[Float32]]()
+        self.steps = max(2, min(1000, steps))
+        self.text_guidance = text_guidance if isfinite(text_guidance) else Float32(3.5)
+        self.spatial_guidance = spatial_guidance if isfinite(spatial_guidance) else Float32(2.0)
+        self.seed = seed
+
+    def set_sampling_params(
+        mut self,
+        steps: Int = 20,
+        text_guidance: Float32 = Float32(3.5),
+        spatial_guidance: Float32 = Float32(2.0),
+        seed: Int = 0,
+    ):
+        """Configures DDIM step count, CFG guidance weights, and deterministic RNG seed."""
+        self.steps = max(2, min(1000, steps))
+        self.text_guidance = text_guidance if isfinite(text_guidance) else Float32(3.5)
+        self.spatial_guidance = spatial_guidance if isfinite(spatial_guidance) else Float32(2.0)
+        self.seed = seed
+
+    def window_slice(self, start_frame: Int, window_frames: Int) -> KimodoConditioner:
+        """Creates a per-window copy of this conditioner for sliding-window generation over
+        `[start_frame, start_frame + window_frames)` with spatial constraints shifted to window-local frames."""
+        var out = KimodoConditioner(
+            steps=self.steps,
+            text_guidance=self.text_guidance,
+            spatial_guidance=self.spatial_guidance,
+            seed=self.seed,
+        )
+        out.token_embeddings = self.token_embeddings.copy()
+        out.num_tokens = self.num_tokens
+        out.used_neural_encoder = self.used_neural_encoder
+        out.pending_prompt = self.pending_prompt
+        out.first_heading_angle = self.first_heading_angle
+        for ci in range(len(self.spatial_constraints)):
+            var c = self.spatial_constraints[ci]
+            var local_f = c.frame - start_frame
+            if local_f >= 0 and local_f < window_frames:
+                c.frame = local_f
+                out.spatial_constraints.append(c)
+        return out^
 
     def set_pending_prompt(mut self, prompt: String):
         """Stages `prompt` for deferred off-thread encoding inside `KimodoWorker.submit_async`."""
@@ -465,6 +517,7 @@ struct Kimodo(Movable):
     var mean: List[Float32]
     var scale: List[Float32]
     var rest: List[Float32]
+    var last_windows_chained: Int
 
     def __init__(out self, dir: String, gpu: Bool = True) raises:
         self.mean = List[Float32]()
@@ -481,6 +534,7 @@ struct Kimodo(Movable):
         self.denoiser = OnnxModel.load(dir + "/denoiser.onnx")
         if gpu:
             _ = self.denoiser.use_gpu()
+        self.last_windows_chained = 0
 
     def __init__(
         out self,
@@ -493,26 +547,28 @@ struct Kimodo(Movable):
         self.mean = mean^
         self.scale = scale^
         self.rest = rest^
+        self.last_windows_chained = 0
 
-    def sample_conditioned(
+    def sample_conditioned_window_features(
         mut self,
         conditioner: KimodoConditioner,
         frames: Int,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
-    ) raises -> MbClip:
-        """Full 3-branch CFG conditioned sampling with multi-token text, heading, and spatial masks."""
+    ) raises -> List[Float32]:
+        """Single-window (`2..300` frames) 3-branch CFG conditioned DDIM denoising returning
+        denormalized `[frames * KIMODO_FEATURES]` raw SOMA-30 feature frames."""
         if (
             frames < 2
-            or frames > 300
+            or frames > KIMODO_WINDOW_MAX_FRAMES
             or steps < 2
             or steps > 1000
             or not isfinite(text_guidance)
             or not isfinite(spatial_guidance)
         ):
-            raise Error("Kimodo needs 2-300 frames, 2-1000 steps and finite guidance weights")
+            raise Error("Kimodo window needs 2-300 frames, 2-1000 steps and finite guidance weights")
         var cond = conditioner.build_conditioning_tensors(frames, self.mean, self.scale)
         var n = frames * KIMODO_FEATURES
         var noise = _normal_noise(seed, n)
@@ -591,7 +647,153 @@ struct Kimodo(Movable):
             noise[i] = noise[i] * self.scale[k] + self.mean[k]
             if not isfinite(noise[i]):
                 raise Error("Nonfinite Kimodo motion")
-        return self._decode(noise, frames)
+        return noise^
+
+    def sample_conditioned_multi_window(
+        mut self,
+        conditioner: KimodoConditioner,
+        frames: Int,
+        steps: Int = 20,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
+        spatial_guidance: Float32 = 2.0,
+        overlap_frames: Int = KIMODO_CHAIN_OVERLAP,
+    ) raises -> MbClip:
+        """Generates a continuous `2..600`-frame motion clip by chaining `<=300`-frame Kimodo
+        windows with `KimodoConditioner.set_prefix_features` overlap conditioning and root-aligned
+        Hermite cross-fading across seams."""
+        if (
+            frames < 2
+            or frames > KIMODO_MAX_CHAINED_FRAMES
+            or steps < 2
+            or steps > 1000
+            or not isfinite(text_guidance)
+            or not isfinite(spatial_guidance)
+        ):
+            raise Error("Kimodo needs 2-600 frames, 2-1000 steps and finite guidance weights")
+        if frames <= KIMODO_WINDOW_MAX_FRAMES:
+            var raw0 = self.sample_conditioned_window_features(
+                conditioner, frames, steps, seed, text_guidance, spatial_guidance
+            )
+            self.last_windows_chained = 1
+            return self._decode(raw0, frames)
+
+        var w0 = min(KIMODO_WINDOW_MAX_FRAMES, frames)
+        var w0_cond = conditioner.window_slice(0, w0)
+        if len(conditioner.prefix_frames) > 0:
+            w0_cond.set_prefix_features(conditioner.prefix_frames)
+        var stitched = self.sample_conditioned_window_features(
+            w0_cond, w0, steps, seed, text_guidance, spatial_guidance
+        )
+        var emitted = w0
+        var win_idx = 1
+
+        while emitted < frames:
+            var ov = max(2, min(overlap_frames, min(emitted, KIMODO_WINDOW_MAX_FRAMES // 2)))
+            var remaining = frames - emitted
+            var win_len = min(KIMODO_WINDOW_MAX_FRAMES, ov + remaining)
+            var win_start = emitted - ov
+
+            # Feed the trailing `ov` raw 369-dim feature frames as autoregressive prefix conditioning
+            var prefix = List[List[Float32]](capacity=ov)
+            for k in range(ov):
+                var src_base = (emitted - ov + k) * KIMODO_FEATURES
+                var pf = List[Float32](capacity=KIMODO_FEATURES)
+                for c in range(KIMODO_FEATURES):
+                    pf.append(stitched[src_base + c])
+                prefix.append(pf^)
+
+            var w_cond = conditioner.window_slice(win_start, win_len)
+            w_cond.set_prefix_features(prefix)
+            var hc = prefix[0][3]
+            var hs = prefix[0][4]
+            if hc * hc + hs * hs > Float32(1.0e-6):
+                w_cond.set_heading(Float32(atan2(Float64(hs), Float64(hc))))
+
+            var win_seed = seed ^ UInt32(win_idx * 2654435761)
+            var raw_w = self.sample_conditioned_window_features(
+                w_cond, win_len, steps, win_seed, text_guidance, spatial_guidance
+            )
+
+            # Align world root XYZ offset at seam `ov - 1` <-> `emitted - 1` for C0 continuity
+            var seam_prev = (emitted - 1) * KIMODO_FEATURES
+            var seam_next = (ov - 1) * KIMODO_FEATURES
+            var dx = (stitched[seam_prev + 0] + stitched[seam_prev + 5]) - (raw_w[seam_next + 0] + raw_w[seam_next + 5])
+            var dy = stitched[seam_prev + 6] - raw_w[seam_next + 6]
+            var dz = (stitched[seam_prev + 2] + stitched[seam_prev + 7]) - (raw_w[seam_next + 2] + raw_w[seam_next + 7])
+            for f in range(win_len):
+                var fb = f * KIMODO_FEATURES
+                raw_w[fb + 0] += dx
+                raw_w[fb + 6] += dy
+                raw_w[fb + 2] += dz
+
+            # Hermite smoothstep cross-fade across the `ov`-frame overlap region
+            for k in range(ov):
+                var u = Float32(k + 1) / Float32(ov + 1)
+                var alpha = u * u * (Float32(3.0) - Float32(2.0) * u)
+                var inv_a = Float32(1.0) - alpha
+                var dst_b = (emitted - ov + k) * KIMODO_FEATURES
+                var src_b = k * KIMODO_FEATURES
+                for c in range(95):
+                    stitched[dst_b + c] = stitched[dst_b + c] * inv_a + raw_w[src_b + c] * alpha
+                # Ortho-6D joint rotation bases (channels 95..274): blend + re-orthonormalize
+                for j in range(30):
+                    var roff = 95 + j * 6
+                    var ax = MbVec3(
+                        stitched[dst_b + roff + 0] * inv_a + raw_w[src_b + roff + 0] * alpha,
+                        stitched[dst_b + roff + 1] * inv_a + raw_w[src_b + roff + 1] * alpha,
+                        stitched[dst_b + roff + 2] * inv_a + raw_w[src_b + roff + 2] * alpha,
+                    )
+                    var ay = MbVec3(
+                        stitched[dst_b + roff + 3] * inv_a + raw_w[src_b + roff + 3] * alpha,
+                        stitched[dst_b + roff + 4] * inv_a + raw_w[src_b + roff + 4] * alpha,
+                        stitched[dst_b + roff + 5] * inv_a + raw_w[src_b + roff + 5] * alpha,
+                    )
+                    if ax.length() < Float32(1.0e-4):
+                        ax = _vec(raw_w, src_b + roff)
+                    ax = ax.normalized()
+                    var ay_orth = ay - ax * (ax.x * ay.x + ax.y * ay.y + ax.z * ay.z)
+                    if ay_orth.length() < Float32(1.0e-4):
+                        ay_orth = _vec(raw_w, src_b + roff + 3)
+                    ay_orth = ay_orth.normalized()
+                    stitched[dst_b + roff + 0] = ax.x
+                    stitched[dst_b + roff + 1] = ax.y
+                    stitched[dst_b + roff + 2] = ax.z
+                    stitched[dst_b + roff + 3] = ay_orth.x
+                    stitched[dst_b + roff + 4] = ay_orth.y
+                    stitched[dst_b + roff + 5] = ay_orth.z
+                for c in range(275, 365):
+                    stitched[dst_b + c] = stitched[dst_b + c] * inv_a + raw_w[src_b + c] * alpha
+                for c in range(365, KIMODO_FEATURES):
+                    if alpha >= Float32(0.5):
+                        stitched[dst_b + c] = raw_w[src_b + c]
+
+            # Append new post-overlap frames `[ov .. win_len - 1]`
+            var new_frames = win_len - ov
+            for f in range(ov, win_len):
+                var fb = f * KIMODO_FEATURES
+                for c in range(KIMODO_FEATURES):
+                    stitched.append(raw_w[fb + c])
+            emitted += new_frames
+            win_idx += 1
+
+        self.last_windows_chained = win_idx
+        return self._decode(stitched, frames)
+
+    def sample_conditioned(
+        mut self,
+        conditioner: KimodoConditioner,
+        frames: Int,
+        steps: Int = 20,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
+        spatial_guidance: Float32 = 2.0,
+    ) raises -> MbClip:
+        """Full 3-branch CFG conditioned sampling with multi-token text, heading, spatial masks,
+        and automatic sliding-window `set_prefix_features` chaining for `301..600` frames."""
+        return self.sample_conditioned_multi_window(
+            conditioner, frames, steps, seed, text_guidance, spatial_guidance
+        )
 
     def sample(
         mut self,
@@ -604,7 +806,7 @@ struct Kimodo(Movable):
         """Backwards-compatible sampling supporting 1-token `[4096]` or multi-token `[T*4096]` embeddings."""
         if (
             frames < 2
-            or frames > 300
+            or frames > KIMODO_MAX_CHAINED_FRAMES
             or steps < 2
             or steps > 1000
             or len(embedding) == 0
@@ -612,7 +814,7 @@ struct Kimodo(Movable):
             or not isfinite(guidance)
         ):
             raise Error(
-                "Kimodo needs 2-300 frames, 2-1000 steps and 1..50 x 4096-value"
+                "Kimodo needs 2-600 frames, 2-1000 steps and 1..50 x 4096-value"
                 " text embeddings"
             )
         var cond = KimodoConditioner()
@@ -620,7 +822,7 @@ struct Kimodo(Movable):
         return self.sample_conditioned(cond, frames, steps, seed, guidance, Float32(0.0))
 
     def _decode(self, data: List[Float32], frames: Int) raises -> MbClip:
-        if frames < 1 or frames > 300 or len(data) != frames * KIMODO_FEATURES:
+        if frames < 1 or frames > KIMODO_MAX_CHAINED_FRAMES or len(data) != frames * KIMODO_FEATURES:
             raise Error("Invalid denormalized SOMA feature buffer")
         var clip = MbClip()
         clip.skeleton.names = soma_joint_names()

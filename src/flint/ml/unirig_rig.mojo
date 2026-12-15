@@ -13,7 +13,7 @@ from std.time import perf_counter_ns
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
 from flint.assets.model import NativeModel, NativeMesh, NativeNode, NativeSkin, bake_mesh_instance
-from flint.anim.skinning import compute_cor
+from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.anim.skin_cleanup import SkinCleanupConfig, SkinCleanupReport, cleanup_skin_weights
 from flint.ml.tensor import Tensor
 from flint.ml.onnx import OnnxModel
@@ -25,6 +25,7 @@ comptime UR_SKEL_SAMPLES: Int = 65536
 comptime UR_SKEL_VERTEX_SAMPLES: Int = 8192
 comptime UR_SKEL_TOKENS: Int = 1024
 comptime UR_MAX_INFLUENCES: Int = 4
+comptime UR_MAX_INFLUENCES_8: Int = 8
 comptime UR_MAX_SKIN_JOINTS: Int = 256   # render/gpu_skinning SKIN_MAX_JOINTS, gpu_layout GPU_SKIN_MAX_JOINTS
 
 
@@ -165,6 +166,65 @@ def top_influences(weights: List[Float32], J: Int, mut joints: List[UInt16], mut
                 out_w[i * UR_MAX_INFLUENCES + s] = weights[i * J + best[s]] / tot
 
 
+def top_influences(
+    weights: List[Float32],
+    J: Int,
+    mut joints: List[UInt16],
+    mut out_w: List[Float32],
+    mut joints_extra: List[UInt16],
+    mut out_w_extra: List[Float32],
+):
+    """Dense `[V, J]` weights -> up to 8 largest per vertex (`joints`/`out_w` slots 0..3 plus
+    `joints_extra`/`out_w_extra` slots 4..7 when any vertex uses >4 bones), renormalized to 1."""
+    var nv = len(weights) // J if J > 0 else 0
+    joints = List[UInt16](length=nv * 4, fill=0)
+    out_w = List[Float32](length=nv * 4, fill=Float32(0.0))
+    var ex_j = List[UInt16](length=nv * 4, fill=0)
+    var ex_w = List[Float32](length=nv * 4, fill=Float32(0.0))
+    var has_extra = False
+    for i in range(nv):
+        var best = List[Int](length=UR_MAX_INFLUENCES_8, fill=-1)
+        for j in range(J):
+            var wj = weights[i * J + j]
+            if wj <= Float32(0.0):
+                continue
+            var slot = UR_MAX_INFLUENCES_8
+            while slot > 0 and (best[slot - 1] < 0 or weights[i * J + best[slot - 1]] < wj):
+                slot -= 1
+            if slot < UR_MAX_INFLUENCES_8:
+                var k = UR_MAX_INFLUENCES_8 - 1
+                while k > slot:
+                    best[k] = best[k - 1]
+                    k -= 1
+                best[slot] = j
+        var tot = Float32(0.0)
+        for s in range(UR_MAX_INFLUENCES_8):
+            if best[s] >= 0:
+                tot += weights[i * J + best[s]]
+        if tot <= Float32(0.0):
+            out_w[i * 4] = Float32(1.0)
+            continue
+        var inv_tot = Float32(1.0) / tot
+        for s in range(4):
+            if best[s] >= 0:
+                joints[i * 4 + s] = UInt16(best[s])
+                out_w[i * 4 + s] = weights[i * J + best[s]] * inv_tot
+        for s in range(4):
+            var bi = best[4 + s]
+            if bi >= 0:
+                var wn = weights[i * J + bi] * inv_tot
+                if wn > Float32(0.0):
+                    ex_j[i * 4 + s] = UInt16(bi)
+                    ex_w[i * 4 + s] = wn
+                    has_extra = True
+    if has_extra:
+        joints_extra = ex_j^
+        out_w_extra = ex_w^
+    else:
+        joints_extra = List[UInt16]()
+        out_w_extra = List[Float32]()
+
+
 @always_inline
 def _yup_to_zup(p: Vec3) -> Vec3:
     """glTF Y-up -> UniRig Z-up (Blender's importer: (x, -z, y))."""
@@ -258,7 +318,10 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32],
                     + " joints per skin (joint indices ride as bytes)")
     var jt = List[UInt16]()
     var jw = List[Float32]()
-    top_influences(weights, J, jt, jw)
+    var jt_ex = List[UInt16]()
+    var jw_ex = List[Float32]()
+    top_influences(weights, J, jt, jw, jt_ex, jw_ex)
+    var has_extra = len(jt_ex) > 0 and len(jt_ex) == len(jt) and len(jw_ex) == len(jw)
     var out = sc.out^
     sc.out = NativeModel()
     # mesh nodes, then joint nodes
@@ -270,14 +333,38 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32],
         out.roots.append(k)
         var nv = out.meshes[k].vertex_count()
         var b = sc.base[k]
-        out.meshes[k].joints = List[UInt16](length=nv * UR_MAX_INFLUENCES, fill=0)
-        out.meshes[k].weights = List[Float32](length=nv * UR_MAX_INFLUENCES, fill=0.0)
-        for e in range(nv * UR_MAX_INFLUENCES):
-            out.meshes[k].joints[e] = jt[b * UR_MAX_INFLUENCES + e]
-            out.meshes[k].weights[e] = jw[b * UR_MAX_INFLUENCES + e]
+        out.meshes[k].joints = List[UInt16](length=nv * 4, fill=0)
+        out.meshes[k].weights = List[Float32](length=nv * 4, fill=Float32(0.0))
+        for e in range(nv * 4):
+            out.meshes[k].joints[e] = jt[b * 4 + e]
+            out.meshes[k].weights[e] = jw[b * 4 + e]
+        if has_extra:
+            out.meshes[k].joints_extra = List[UInt16](length=nv * 4, fill=0)
+            out.meshes[k].weights_extra = List[Float32](length=nv * 4, fill=Float32(0.0))
+            for e in range(nv * 4):
+                out.meshes[k].joints_extra[e] = jt_ex[b * 4 + e]
+                out.meshes[k].weights_extra[e] = jw_ex[b * 4 + e]
+        else:
+            out.meshes[k].joints_extra.clear()
+            out.meshes[k].weights_extra.clear()
         out.meshes[k].skin = 0
         if centers:
-            out.meshes[k].centers = compute_cor(out.meshes[k].positions, out.meshes[k].indices, out.meshes[k].joints, out.meshes[k].weights)
+            if out.meshes[k].has_extra_influences():
+                var j8 = List[UInt16](length=nv * 8, fill=0)
+                var w8 = List[Float32](length=nv * 8, fill=Float32(0.0))
+                for vi in range(nv):
+                    for s in range(4):
+                        j8[vi * 8 + s] = out.meshes[k].joints[vi * 4 + s]
+                        w8[vi * 8 + s] = out.meshes[k].weights[vi * 4 + s]
+                        j8[vi * 8 + 4 + s] = out.meshes[k].joints_extra[vi * 4 + s]
+                        w8[vi * 8 + 4 + s] = out.meshes[k].weights_extra[vi * 4 + s]
+                out.meshes[k].centers = compute_cor_n(
+                    out.meshes[k].positions, out.meshes[k].indices, j8, w8, 8
+                )
+            else:
+                out.meshes[k].centers = compute_cor(
+                    out.meshes[k].positions, out.meshes[k].indices, out.meshes[k].joints, out.meshes[k].weights
+                )
     var first_joint = len(out.nodes)
     var skin = NativeSkin()
     for j in range(J):
@@ -306,7 +393,7 @@ def skin_baked_model(mut sc: BakedScene, sk: UrSkeleton, weights: List[Float32],
         else:
             out.roots.append(first_joint + j)
     out.skins.append(skin^)
-    out.max_influences = UR_MAX_INFLUENCES
+    out.max_influences = UR_MAX_INFLUENCES_8 if has_extra else UR_MAX_INFLUENCES
     return out^
 
 

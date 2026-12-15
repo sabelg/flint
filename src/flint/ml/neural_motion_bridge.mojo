@@ -37,7 +37,15 @@ from flint.anim.neural_motion import (
 from flint.app.engine_app import Resource
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.ecs.world import Entity, World, comp_hash64
-from flint.ml.kimodo import KIMODO_MAX_TOKENS, Kimodo, KimodoConditioner
+from flint.ml.kimodo import (
+    KIMODO_CHAIN_OVERLAP,
+    KIMODO_FEATURES,
+    KIMODO_MAX_CHAINED_FRAMES,
+    KIMODO_MAX_TOKENS,
+    KIMODO_WINDOW_MAX_FRAMES,
+    Kimodo,
+    KimodoConditioner,
+)
 from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.motionbricks import (
     MB_MAX_TOKENS,
@@ -98,6 +106,21 @@ def _mb_quat_align(q: MbQuat, ref_q: MbQuat) -> MbQuat:
     if u.x * r.x + u.y * r.y + u.z * r.z + u.w * r.w < Float32(0.0):
         return MbQuat(-u.x, -u.y, -u.z, -u.w)
     return u
+
+
+@always_inline
+def _slerp_q(a: MbQuat, b: MbQuat, t: Float32) -> MbQuat:
+    var qa = _mb_quat_unit(a)
+    var qb = _mb_quat_align(b, qa)
+    var inv = Float32(1.0) - t
+    return _mb_quat_unit(
+        MbQuat(
+            qa.x * inv + qb.x * t,
+            qa.y * inv + qb.y * t,
+            qa.z * inv + qb.z * t,
+            qa.w * inv + qb.w * t,
+        )
+    )
 
 
 @always_inline
@@ -824,6 +847,7 @@ struct _KimodoJobBox(Movable):
     var seed: UInt32
     var text_guidance: Float32
     var spatial_guidance: Float32
+    var windows_executed: Int
     var output: NeuralMotionClip
     var error_msg: String
 
@@ -845,23 +869,62 @@ struct _KimodoJobBox(Movable):
         self.used_neural_encoder = False
         self.frames = 30
         self.steps = 20
-        self.seed = 1
-        self.text_guidance = Float32(2.0)
+        self.seed = 0
+        self.text_guidance = Float32(3.5)
         self.spatial_guidance = Float32(2.0)
+        self.windows_executed = 0
         self.output = NeuralMotionClip(NEURAL_SAMPLE_RATE)
         self.error_msg = String()
 
 
-def _synthesize_procedural_kimodo_clip(
+def _encode_pose_to_kimodo_feature(
+    pose: List[MbXform],
+    contacts: SIMD[DType.float32, 4],
+    heading: Float32,
+) -> List[Float32]:
+    """Packs a SOMA-30 pose + foot contacts into a raw 369-dim Kimodo feature frame for
+    `KimodoConditioner.set_prefix_features` sliding-window chaining."""
+    var feat = List[Float32](length=KIMODO_FEATURES, fill=Float32(0.0))
+    if len(pose) > 0:
+        feat[0] = pose[0].p.x
+        feat[1] = Float32(0.0)
+        feat[2] = pose[0].p.z
+        feat[6] = pose[0].p.y
+    feat[3] = cos(heading)
+    feat[4] = sin(heading)
+    var nj = min(30, len(pose))
+    for j in range(nj):
+        var q = pose[j].q.normalized()
+        var ax = q.rotate(MbVec3(Float32(1.0), Float32(0.0), Float32(0.0)))
+        var ay = q.rotate(MbVec3(Float32(0.0), Float32(1.0), Float32(0.0)))
+        var roff = 95 + j * 6
+        feat[roff + 0] = ax.x
+        feat[roff + 1] = ax.y
+        feat[roff + 2] = ax.z
+        feat[roff + 3] = ay.x
+        feat[roff + 4] = ay.y
+        feat[roff + 5] = ay.z
+    feat[365] = contacts[0]
+    feat[366] = contacts[1]
+    feat[367] = contacts[2]
+    feat[368] = contacts[3]
+    return feat^
+
+
+def _synthesize_procedural_kimodo_window(
     conditioner: KimodoConditioner,
     num_frames: Int,
     generation_id: UInt64,
+    seed: UInt32 = 0,
+    text_guidance: Float32 = 3.5,
+    spatial_guidance: Float32 = 2.0,
+    frame_offset: Int = 0,
 ) -> NeuralMotionClip:
-    """Deterministic procedural SOMA-30 motion synthesis honoring Kimodo heading and root waypoints
-    when `denoiser.onnx` weights are absent."""
+    """Deterministic procedural SOMA-30 single-window synthesis honoring heading, root waypoints,
+    `prefix_frames`, guidance weights, and seed when `denoiser.onnx` weights are absent."""
     var skel = make_default_soma_skeleton()
     var nj = skel.num_joints()
-    var nf = max(6, min(300, num_frames))
+    var nf = max(6, min(KIMODO_WINDOW_MAX_FRAMES, num_frames))
     var clip = NeuralMotionClip(NEURAL_SAMPLE_RATE)
     clip.generation_id = generation_id
     clip.from_neural_model = False
@@ -869,29 +932,40 @@ def _synthesize_procedural_kimodo_clip(
     var fwd_x = sin(heading)
     var fwd_z = cos(heading)
     var start_root = MbVec3(Float32(0.0), Float32(0.92), Float32(0.0))
-    var stride_gain = Float32(0.035)
+    if len(conditioner.prefix_frames) > 0 and len(conditioner.prefix_frames[0]) == KIMODO_FEATURES:
+        ref pf0 = conditioner.prefix_frames[0]
+        start_root = MbVec3(pf0[0] + pf0[5], pf0[6], pf0[2] + pf0[7])
+    var tg_scale = max(Float32(0.25), min(Float32(3.0), text_guidance / Float32(3.5)))
+    var sg_scale = max(Float32(0.0), min(Float32(2.0), spatial_guidance / Float32(2.0)))
+    var seed_jitter = Float32(Int(seed & UInt32(0xFF))) * Float32(0.00008)
+    var stride_gain = Float32(0.035) + seed_jitter
     if len(conditioner.token_embeddings) >= 16:
         var emb_energy = Float32(0.0)
         for k in range(min(32, len(conditioner.token_embeddings))):
             emb_energy += abs(conditioner.token_embeddings[k])
-        stride_gain = Float32(0.028) + min(Float32(0.04), emb_energy * Float32(0.004))
-    var end_root = MbVec3(fwd_x * Float32(nf) * stride_gain, Float32(0.92), fwd_z * Float32(nf) * stride_gain)
-    if len(conditioner.spatial_constraints) > 0:
+        stride_gain = Float32(0.028) + min(Float32(0.045), emb_energy * Float32(0.004) * tg_scale) + seed_jitter
+    var end_root = MbVec3(
+        start_root.x + fwd_x * Float32(nf - 1) * stride_gain,
+        start_root.y,
+        start_root.z + fwd_z * Float32(nf - 1) * stride_gain,
+    )
+    if len(conditioner.spatial_constraints) > 0 and sg_scale > Float32(0.0):
         for ci in range(len(conditioner.spatial_constraints)):
             ref c = conditioner.spatial_constraints[ci]
             if c.has_root_pos:
-                if c.frame == 0:
+                if c.frame == 0 and len(conditioner.prefix_frames) == 0:
                     start_root = c.root_pos
                 elif c.frame >= nf - 1 or ci == len(conditioner.spatial_constraints) - 1:
-                    end_root = c.root_pos
+                    end_root = _lerp3(end_root, c.root_pos, min(Float32(1.0), sg_scale))
     var half_h = heading * Float32(0.5)
     var root_q = MbQuat(Float32(0.0), sin(half_h), Float32(0.0), cos(half_h))
+    var use_linear_u = len(conditioner.prefix_frames) > 0
     for f in range(nf):
         var u = Float32(f) / Float32(max(1, nf - 1))
         var pose = skel.reference.copy()
-        var phase = Float32(f) * Float32(0.28)
+        var phase = Float32(frame_offset + f) * Float32(0.28)
         var bob = Float32(0.025) * abs(sin(phase))
-        var rp = _lerp3(start_root, end_root, _smoothstep(u))
+        var rp = _lerp3(start_root, end_root, u if use_linear_u else _smoothstep(u))
         pose[0] = MbXform(MbVec3(rp.x, rp.y + bob, rp.z), root_q)
         # Mild deterministic limb swing
         var sw = Float32(0.22) * sin(phase)
@@ -906,6 +980,104 @@ def _synthesize_procedural_kimodo_clip(
         clip.contacts.append(SIMD[DType.float32, 4](l_c, l_c, r_c, r_c))
     clip.sanitize_quaternions()
     return clip^
+
+
+def _synthesize_procedural_kimodo_clip(
+    conditioner: KimodoConditioner,
+    num_frames: Int,
+    generation_id: UInt64,
+    seed: UInt32 = 0,
+    text_guidance: Float32 = 3.5,
+    spatial_guidance: Float32 = 2.0,
+) -> NeuralMotionClip:
+    """Deterministic procedural SOMA-30 synthesis (`6..600` frames) with sliding-window
+    `KimodoConditioner.set_prefix_features` chaining for `301..600`-frame clips."""
+    var dummy_wins = 0
+    return _synthesize_procedural_kimodo_clip_chained(
+        conditioner, num_frames, generation_id, seed, text_guidance, spatial_guidance, dummy_wins
+    )
+
+
+def _synthesize_procedural_kimodo_clip_chained(
+    conditioner: KimodoConditioner,
+    num_frames: Int,
+    generation_id: UInt64,
+    seed: UInt32,
+    text_guidance: Float32,
+    spatial_guidance: Float32,
+    mut windows_executed: Int,
+) -> NeuralMotionClip:
+    """Chained sliding-window procedural SOMA-30 fallback supporting `6..600` frames seamlessly."""
+    var nf = max(6, min(KIMODO_MAX_CHAINED_FRAMES, num_frames))
+    if nf <= KIMODO_WINDOW_MAX_FRAMES:
+        windows_executed = 1
+        return _synthesize_procedural_kimodo_window(
+            conditioner, nf, generation_id, seed, text_guidance, spatial_guidance, 0
+        )
+
+    var w0 = min(KIMODO_WINDOW_MAX_FRAMES, nf)
+    var w0_cond = conditioner.window_slice(0, w0)
+    if len(conditioner.prefix_frames) > 0:
+        try:
+            w0_cond.set_prefix_features(conditioner.prefix_frames)
+        except:
+            pass
+    var out = _synthesize_procedural_kimodo_window(
+        w0_cond, w0, generation_id, seed, text_guidance, spatial_guidance, 0
+    )
+    var win_idx = 1
+    var heading = conditioner.first_heading_angle
+
+    while len(out.poses) < nf:
+        var emitted = len(out.poses)
+        var ov = max(2, min(KIMODO_CHAIN_OVERLAP, min(emitted, KIMODO_WINDOW_MAX_FRAMES // 2)))
+        var remaining = nf - emitted
+        var win_len = min(KIMODO_WINDOW_MAX_FRAMES, ov + remaining)
+        var win_start = emitted - ov
+
+        var prefix = List[List[Float32]](capacity=ov)
+        for k in range(ov):
+            var fi = emitted - ov + k
+            prefix.append(_encode_pose_to_kimodo_feature(out.poses[fi], out.contacts[fi], heading))
+
+        var w_cond = conditioner.window_slice(win_start, win_len)
+        try:
+            w_cond.set_prefix_features(prefix)
+        except:
+            pass
+        var next_clip = _synthesize_procedural_kimodo_window(
+            w_cond, win_len, generation_id, seed, text_guidance, spatial_guidance, win_start
+        )
+
+        # Align seam root position `next_clip.poses[ov - 1][0].p` <-> `out.poses[emitted - 1][0].p`
+        var p_prev = out.poses[emitted - 1][0].p
+        var p_next = next_clip.poses[ov - 1][0].p
+        var d_root = MbVec3(p_prev.x - p_next.x, p_prev.y - p_next.y, p_prev.z - p_next.z)
+        for f in range(len(next_clip.poses)):
+            var rp = next_clip.poses[f][0].p
+            next_clip.poses[f][0].p = MbVec3(rp.x + d_root.x, rp.y + d_root.y, rp.z + d_root.z)
+
+        # Hermite cross-fade across the `ov`-frame overlap region
+        for k in range(ov):
+            var u = Float32(k + 1) / Float32(ov + 1)
+            var alpha = _smoothstep(u)
+            var dst_i = emitted - ov + k
+            var nj_b = min(len(out.poses[dst_i]), len(next_clip.poses[k]))
+            for j in range(nj_b):
+                out.poses[dst_i][j].p = _lerp3(out.poses[dst_i][j].p, next_clip.poses[k][j].p, alpha)
+                out.poses[dst_i][j].q = _slerp_q(out.poses[dst_i][j].q, next_clip.poses[k][j].q, alpha)
+            if alpha >= Float32(0.5):
+                out.contacts[dst_i] = next_clip.contacts[k]
+
+        # Append post-overlap frames `[ov .. win_len - 1]`
+        for f in range(ov, len(next_clip.poses)):
+            out.poses.append(next_clip.poses[f].copy())
+            out.contacts.append(next_clip.contacts[f])
+        win_idx += 1
+
+    windows_executed = win_idx
+    out.sanitize_quaternions()
+    return out^
 
 
 def _kimodo_clip_from_mb(clip_in: MbClip, generation_id: UInt64) -> NeuralMotionClip:
@@ -955,7 +1127,8 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
             box.used_neural_encoder = box.conditioner.used_neural_encoder
             box.encoded_off_thread = True
 
-        # 2. Strictly serialized ONNX/GPU Kimodo sampling across all worker slots (#054)
+        # 2. Strictly serialized ONNX/GPU Kimodo sampling (with automatic 301..600f sliding-window
+        #    `set_prefix_features` chaining) across all worker slots (#054)
         if box.has_model and box.model_addr != 0:
             if box.model_lock_addr != 0:
                 Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_addr)[unsafe_offset=0].lock()
@@ -969,16 +1142,33 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
                     box.text_guidance,
                     box.spatial_guidance,
                 )
+                box.windows_executed = mdl.last_windows_chained
                 box.output = _kimodo_clip_from_mb(mb, box.generation_id)
             finally:
                 if box.model_lock_addr != 0:
                     Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_addr)[unsafe_offset=0].unlock()
         else:
-            box.output = _synthesize_procedural_kimodo_clip(box.conditioner, box.frames, box.generation_id)
+            box.output = _synthesize_procedural_kimodo_clip_chained(
+                box.conditioner,
+                box.frames,
+                box.generation_id,
+                box.seed,
+                box.text_guidance,
+                box.spatial_guidance,
+                box.windows_executed,
+            )
         box.error_msg = String()
         box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
     except e:
-        box.output = _synthesize_procedural_kimodo_clip(box.conditioner, box.frames, box.generation_id)
+        box.output = _synthesize_procedural_kimodo_clip_chained(
+            box.conditioner,
+            box.frames,
+            box.generation_id,
+            box.seed,
+            box.text_guidance,
+            box.spatial_guidance,
+            box.windows_executed,
+        )
         box.error_msg = String(e)
         box.state.store[ordering=Ordering.RELEASE](WORKER_READY)
 
@@ -1096,18 +1286,29 @@ struct KimodoWorker(Movable):
             return False
         return self.box_store[slot].used_neural_encoder
 
+    def last_slot_windows(self, slot: Int) -> Int:
+        """Returns the number of chained Kimodo windows executed for `slot` (`>=2` for `301..600` frames)."""
+        if slot < 0 or slot >= len(self.box_store):
+            return 0
+        return self.box_store[slot].windows_executed
+
     def sample_sync(
         mut self,
         conditioner: KimodoConditioner,
         frames: Int = 30,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
     ) -> NeuralMotionClip:
         var gen = self.next_gen_id
         self.next_gen_id += 1
         self.completions += 1
+        var eff_frames = max(6, min(KIMODO_MAX_CHAINED_FRAMES, frames))
+        var eff_steps = conditioner.steps if (steps == 20 and conditioner.steps != 20) else steps
+        var eff_tg = conditioner.text_guidance if (text_guidance == Float32(3.5) and conditioner.text_guidance != Float32(3.5)) else text_guidance
+        var eff_sg = conditioner.spatial_guidance if (spatial_guidance == Float32(2.0) and conditioner.spatial_guidance != Float32(2.0)) else spatial_guidance
+        var eff_seed = UInt32(conditioner.seed) if (seed == 0 and conditioner.seed != 0) else seed
         var eff_cond = conditioner.copy()
         if eff_cond.num_tokens == 0 and eff_cond.pending_prompt.byte_length() > 0:
             if self.has_text_encoder() and len(self.tokenizer_box) > 0 and self.tokenizer_box[0].is_loaded():
@@ -1126,14 +1327,27 @@ struct KimodoWorker(Movable):
             self.model_lock_box[0].lock()
             try:
                 var mb = self.model_box[0].sample_conditioned(
-                    eff_cond, frames, steps, seed, text_guidance, spatial_guidance
+                    eff_cond, eff_frames, eff_steps, eff_seed, eff_tg, eff_sg
                 )
                 return _kimodo_clip_from_mb(mb, gen)
             except:
                 pass
             finally:
                 self.model_lock_box[0].unlock()
-        return _synthesize_procedural_kimodo_clip(eff_cond, frames, gen)
+        var wins = 0
+        return _synthesize_procedural_kimodo_clip_chained(eff_cond, eff_frames, gen, eff_seed, eff_tg, eff_sg, wins)
+
+    def sample_sync(
+        mut self,
+        conditioner: KimodoConditioner,
+        frames: Int = 30,
+        steps: Int = 20,
+        *,
+        seed: Int,
+        text_guidance: Float32 = 3.5,
+        spatial_guidance: Float32 = 2.0,
+    ) -> NeuralMotionClip:
+        return self.sample_sync(conditioner, frames, steps, UInt32(seed), text_guidance, spatial_guidance)
 
     def submit_async(
         mut self,
@@ -1142,15 +1356,16 @@ struct KimodoWorker(Movable):
         conditioner: KimodoConditioner,
         frames: Int = 30,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
         pending_prompt: String = "",
         pending_token_ids: List[Int] = List[Int](),
         encoder_addr: Int = 0,
         tokenizer_addr: Int = 0,
     ) -> Int:
-        """Submits an async Kimodo conditioned generation job on `pool`; returns slot index or -1.
+        """Submits an async Kimodo conditioned generation job (`6..600` frames with sliding-window
+        `set_prefix_features` chaining above 300 frames) on `pool`; returns slot index or -1.
 
         When `pending_prompt` / `conditioner.pending_prompt` or `pending_token_ids` are supplied,
         text encoding (including 32-layer `KimodoTextEncoder.encode_sequence`) runs off-thread
@@ -1174,6 +1389,11 @@ struct KimodoWorker(Movable):
         if do_off_thread_encode and eff_tok_addr == 0 and len(self.tokenizer_box) > 0:
             eff_tok_addr = Int(self.tokenizer_box.unsafe_ptr())
 
+        var eff_steps = conditioner.steps if (steps == 20 and conditioner.steps != 20) else steps
+        var eff_tg = conditioner.text_guidance if (text_guidance == Float32(3.5) and conditioner.text_guidance != Float32(3.5)) else text_guidance
+        var eff_sg = conditioner.spatial_guidance if (spatial_guidance == Float32(2.0) and conditioner.spatial_guidance != Float32(2.0)) else spatial_guidance
+        var eff_seed = UInt32(conditioner.seed) if (seed == 0 and conditioner.seed != 0) else seed
+
         ref box = self.box_store[slot]
         box.entity_bits = entity_bits
         box.generation_id = gen
@@ -1189,11 +1409,12 @@ struct KimodoWorker(Movable):
         box.encode_prompt_off_thread = do_off_thread_encode
         box.encoded_off_thread = False
         box.used_neural_encoder = False
-        box.frames = max(6, min(300, frames))
-        box.steps = max(2, min(1000, steps))
-        box.seed = seed
-        box.text_guidance = text_guidance
-        box.spatial_guidance = spatial_guidance
+        box.windows_executed = 0
+        box.frames = max(6, min(KIMODO_MAX_CHAINED_FRAMES, frames))
+        box.steps = max(2, min(1000, eff_steps))
+        box.seed = eff_seed
+        box.text_guidance = eff_tg
+        box.spatial_guidance = eff_sg
         box.state.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
         var box_addr = Int(Pointer(to=self.box_store[slot]))
         if pool.workers > 0 and pool.address != 0:
@@ -1208,6 +1429,37 @@ struct KimodoWorker(Movable):
             self.job_handles[slot] = NO_JOB
         return slot
 
+    def submit_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        conditioner: KimodoConditioner,
+        frames: Int = 30,
+        steps: Int = 20,
+        *,
+        seed: Int,
+        text_guidance: Float32 = 3.5,
+        spatial_guidance: Float32 = 2.0,
+        pending_prompt: String = "",
+        pending_token_ids: List[Int] = List[Int](),
+        encoder_addr: Int = 0,
+        tokenizer_addr: Int = 0,
+    ) -> Int:
+        return self.submit_async(
+            pool,
+            entity_bits,
+            conditioner,
+            frames,
+            steps,
+            UInt32(seed),
+            text_guidance,
+            spatial_guidance,
+            pending_prompt,
+            pending_token_ids,
+            encoder_addr,
+            tokenizer_addr,
+        )
+
     def submit_prompt_async(
         mut self,
         mut pool: JobPool,
@@ -1217,14 +1469,16 @@ struct KimodoWorker(Movable):
         mut encoder: KimodoTextEncoder,
         frames: Int = 30,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> Int:
-        """Dispatches off-thread `KimodoTextEncoder.encode_sequence` + Kimodo diffusion on `pool`
-        so 32-layer text encoding never blocks Studio's UI thread."""
-        var cond = KimodoConditioner()
+        """Dispatches off-thread `KimodoTextEncoder.encode_sequence` + Kimodo diffusion (`6..600` frames)
+        on `pool` so 32-layer text encoding never blocks Studio's UI thread."""
+        var cond = KimodoConditioner(
+            steps=steps, text_guidance=text_guidance, spatial_guidance=spatial_guidance, seed=Int(seed)
+        )
         cond.first_heading_angle = heading_rad
         var tok_ids = List[Int]()
         var enc_addr = 0
@@ -1251,6 +1505,35 @@ struct KimodoWorker(Movable):
             encoder_addr=enc_addr,
         )
 
+    def submit_prompt_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        prompt: String,
+        tokenizer: KimodoTokenizer,
+        mut encoder: KimodoTextEncoder,
+        frames: Int = 30,
+        steps: Int = 20,
+        *,
+        seed: Int,
+        text_guidance: Float32 = 3.5,
+        spatial_guidance: Float32 = 2.0,
+        heading_rad: Float32 = 0.0,
+    ) raises -> Int:
+        return self.submit_prompt_async(
+            pool,
+            entity_bits,
+            prompt,
+            tokenizer,
+            encoder,
+            frames,
+            steps,
+            UInt32(seed),
+            text_guidance,
+            spatial_guidance,
+            heading_rad,
+        )
+
     def submit_prompt_ids_async(
         mut self,
         mut pool: JobPool,
@@ -1260,14 +1543,16 @@ struct KimodoWorker(Movable):
         mut encoder: KimodoTextEncoder,
         frames: Int = 30,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> Int:
         """Dispatches off-thread `KimodoTextEncoder.encode_sequence(token_ids)` + Kimodo diffusion
         on `pool` (falling back off-thread to deterministic semantic embeddings when weights are unloaded)."""
-        var cond = KimodoConditioner()
+        var cond = KimodoConditioner(
+            steps=steps, text_guidance=text_guidance, spatial_guidance=spatial_guidance, seed=Int(seed)
+        )
         cond.first_heading_angle = heading_rad
         var enc_addr = Int(Pointer(to=encoder)) if encoder.is_loaded() else 0
         return self.submit_async(
@@ -1291,14 +1576,16 @@ struct KimodoWorker(Movable):
         mut encoder: KimodoTextEncoder,
         frames: Int = 30,
         steps: Int = 20,
-        seed: UInt32 = 1,
-        text_guidance: Float32 = 2.0,
+        seed: UInt32 = 0,
+        text_guidance: Float32 = 3.5,
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> NeuralMotionClip:
         """Synchronously encodes `prompt` via `KimodoTextEncoder.encode_sequence` and produces a
         live `NeuralMotionClip` ready for `NeuralInbetweenComponent` or Studio timeline pose buffers."""
-        var cond = KimodoConditioner()
+        var cond = KimodoConditioner(
+            steps=steps, text_guidance=text_guidance, spatial_guidance=spatial_guidance, seed=Int(seed)
+        )
         cond.first_heading_angle = heading_rad
         cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
         return self.sample_sync(cond, frames, steps, seed, text_guidance, spatial_guidance)
