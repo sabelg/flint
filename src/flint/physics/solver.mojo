@@ -70,11 +70,13 @@ comptime STAGE_RELAX: Int = 4
 comptime STAGE_RESTITUTION: Int = 5
 comptime STAGE_REFRESH_MASSES: Int = 6
 comptime STAGE_SUBSTEP_HOOK: Int = 7
+comptime STAGE_HOOK_PRE: Int = -1
+comptime STAGE_HOOK_POST: Int = -2
 
-comptime SubstepHookFn = def(Int, Int, Float32, Float32) thin -> None
+comptime SubstepHookFn = def(Int, Int, Float32, Float32, Int, Int) thin -> None
 
 
-def _noop_substep_hook(ctx: Int, sbodies_addr: Int, h: Float32, sub_t: Float32):
+def _noop_substep_hook(ctx: Int, sbodies_addr: Int, h: Float32, sub_t: Float32, block: Int, n_blocks: Int):
     pass
 
 # Lane fields (one value per manifold).
@@ -868,6 +870,7 @@ struct SolverRun(Movable):
     var substep_hook_fn: SubstepHookFn
     var substep_hook_ctx: Int
     var has_substep_hook: Bool
+    var substep_hook_blocks: Int
 
     def __init__(out self):
         self.bodies = 0
@@ -898,6 +901,7 @@ struct SolverRun(Movable):
         self.substep_hook_fn = _noop_substep_hook
         self.substep_hook_ctx = 0
         self.has_substep_hook = False
+        self.substep_hook_blocks = 1
 
     @always_inline
     def word(self, slot: Int) -> Pointer[Atomic[Int64], origin=MutAnyOrigin]:
@@ -909,7 +913,9 @@ struct SolverRun(Movable):
 def execute_block(run: SolverRun, stage: SolverStage, block: Int):
     if stage.kind == STAGE_SUBSTEP_HOOK:
         if run.has_substep_hook:
-            run.substep_hook_fn(run.substep_hook_ctx, run.bodies, run.h, Float32(stage.first) * run.h)
+            run.substep_hook_fn(
+                run.substep_hook_ctx, run.bodies, run.h, Float32(stage.first) * run.h, block, stage.blocks
+            )
         return
     ref bodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=run.bodies)[unsafe_offset=0]
     ref contacts = Pointer[WideContacts, origin=MutAnyOrigin](unsafe_from_address=run.contacts)[unsafe_offset=0]
@@ -1131,23 +1137,33 @@ def work_stage(run: SolverRun, index: Int):
 
 def lead(run: SolverRun):
     for index in range(len(run.stages)):
+        var st = run.stages[index]
+        if st.kind == STAGE_SUBSTEP_HOOK and run.has_substep_hook:
+            run.substep_hook_fn(
+                run.substep_hook_ctx, run.bodies, run.h, Float32(st.first) * run.h, STAGE_HOOK_PRE, st.blocks
+            )
         run.word(0)[unsafe_offset=0].store(Int64(index + 1))
         work_stage(run, index)
         var done = run.word(2 + index * 2)
-        var blocks = Int64(run.stages[index].blocks)
+        var blocks = Int64(st.blocks)
         var spins = 0
         while done[unsafe_offset=0].load() < blocks:
             spins += 1
             if spins > 2000:
                 os_yield_thread()
+        if st.kind == STAGE_SUBSTEP_HOOK and run.has_substep_hook:
+            run.substep_hook_fn(
+                run.substep_hook_ctx, run.bodies, run.h, Float32(st.first) * run.h, STAGE_HOOK_POST, st.blocks
+            )
     run.word(0)[unsafe_offset=0].store(Int64(STAGE_DONE))
 
 
 def help(run: SolverRun):
     """A helping task: runs the blocks of each stage the leader publishes."""
-    var cpu = Int(external_call["sched_getcpu", Int32]())
-    if cpu >= 0 and cpu < len(run.cpus) and not run.cpus[cpu]:
-        return
+    if not (run.has_substep_hook and run.substep_hook_blocks > 1):
+        var cpu = Int(external_call["sched_getcpu", Int32]())
+        if cpu >= 0 and cpu < len(run.cpus) and not run.cpus[cpu]:
+            return
     var seen = Int64(0)
     var spins = 0
     while True:
@@ -1820,6 +1836,7 @@ def _solve_impl(
     substep_hook_ctx: Int = 0,
     has_substep_hook: Bool = False,
     attach_bodies: List[Int] = List[Int](),
+    substep_hook_blocks: Int = 1,
 ) -> SolveResult:
     """Unified Soft-Step solver over loaded bodies, coloured manifolds, coloured standard `Joint`s,
     and coloured `SixDofMotorJoint`s with island-parallel lock-free substep dispatch and live
@@ -2169,9 +2186,11 @@ def _solve_impl(
     ws.run.has_body_skip = hybrid_used and bodies.count > 0
     ws.run.body_skip_ptr = Int(ws.body_skip_mask.unsafe_ptr()) if ws.run.has_body_skip else 0
     ws.run.body_skip_count = bodies.count if ws.run.has_body_skip else 0
+    var hook_blocks = max(1, substep_hook_blocks) if (has_substep_hook and not settings.force_serial) else 1
     ws.run.substep_hook_fn = substep_hook_fn
     ws.run.substep_hook_ctx = substep_hook_ctx
     ws.run.has_substep_hook = has_substep_hook
+    ws.run.substep_hook_blocks = hook_blocks
     ws.run.stages.clear()
 
     var body_batches = bodies.padded // LANES
@@ -2193,7 +2212,9 @@ def _solve_impl(
                 if body_batches > 0:
                     ws.run.stages.append(SolverStage(STAGE_INTEGRATE_POSITIONS, 0, body_batches, body_blocks, False, False))
                 if has_substep_hook:
-                    ws.run.stages.append(SolverStage(STAGE_SUBSTEP_HOOK, substep, 1, 1, True, False))
+                    ws.run.stages.append(
+                        SolverStage(STAGE_SUBSTEP_HOOK, substep, hook_blocks, hook_blocks, hook_blocks <= 1, False)
+                    )
                 if not settings.relax:
                     continue
             if serial_batches > 0:
@@ -2235,13 +2256,20 @@ def _solve_impl(
 
     var tasks = 1
     var work = result.batches + body_batches + (len(ws.rows) + n_s6) // 4
-    if work >= PARALLEL_MIN_BATCHES and pool_address != 0:
-        tasks = min(1 + pool_workers(pool_address), max(1, count_cpus(cpus) // 2))
-        tasks = max(1, min(tasks, work // 4))
+    if not settings.force_serial and pool_address != 0:
+        if work >= PARALLEL_MIN_BATCHES:
+            tasks = min(1 + pool_workers(pool_address), max(1, count_cpus(cpus) // 2))
+            tasks = max(1, min(tasks, work // 4))
+        if has_substep_hook and hook_blocks > 1:
+            var hook_tasks = min(1 + pool_workers(pool_address), hook_blocks)
+            if hook_tasks > tasks:
+                tasks = hook_tasks
     result.tasks = tasks
     if tasks <= 1:
         lead(ws.run)
     else:
+        ref pool_ref = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        pool_ref.rouse()
         run_jobs(pool_address, run_solver_task, Int(Pointer(to=ws.run)), tasks, ZONE_SOLVER)
     _ = ws.run.tasks_run
     _ = len(ws.pos_scale)
@@ -2285,13 +2313,14 @@ def solve_with_workspace(
     substep_hook_ctx: Int = 0,
     has_substep_hook: Bool = False,
     attach_bodies: List[Int] = List[Int](),
+    substep_hook_blocks: Int = 1,
 ) -> SolveResult:
     """One tick of the Soft Step reusing a caller-owned `SolverWorkspace`."""
     return _solve_impl(
         bodies, manifolds, joints, joint_rows,
         0, 0, 0, 0, 0, False,
         settings, dt, pool_address, cpus, ws,
-        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies,
+        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies, substep_hook_blocks,
     )
 
 
@@ -2333,6 +2362,7 @@ def solve_with_six_dof_workspace(
     substep_hook_ctx: Int = 0,
     has_substep_hook: Bool = False,
     attach_bodies: List[Int] = List[Int](),
+    substep_hook_blocks: Int = 1,
 ) -> SolveResult:
     """One tick of the Soft Step with `SixDofMotorJoint`s reusing a caller-owned `SolverWorkspace`."""
     if not settings.warm_starting:
@@ -2347,7 +2377,7 @@ def solve_with_six_dof_workspace(
         Int(Pointer(to=broken_s6_out)),
         len(s6_indices) > 0,
         settings, dt, pool_address, cpus, ws,
-        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies,
+        substep_hook_fn, substep_hook_ctx, has_substep_hook, attach_bodies, substep_hook_blocks,
     )
     _ = len(s6_indices)
     _ = len(s6_sa)

@@ -3168,7 +3168,7 @@ def _sys_physics_pre_update(
         if pid < 0 or physics.find_kcc_proxy_slot(pid) < 0:
             pid = physics.find_kcc_proxy_by_owner(e.to_bits())
             if pid < 0:
-                if has_pose:
+                if has_pose and not kc.parkour_override:
                     var pose_non_zero = (pose_pos - Vec3()).length_squared() > Float32(1.0e-8)
                     var kcc_is_default = (kc.controller.pos - Vec3(0.0, 1.0, 0.0)).length_squared() <= Float32(1.0e-8)
                     if pose_non_zero or kcc_is_default:
@@ -3182,8 +3182,11 @@ def _sys_physics_pre_update(
                     kc.active,
                     e.to_bits(),
                 )
-            sync.record_kcc(e, pid, pose_pos, kc.controller.pos)
-        else:
+            if kc.parkour_override:
+                sync.record_kcc(e, pid, kc.controller.pos, kc.controller.pos)
+            else:
+                sync.record_kcc(e, pid, pose_pos, kc.controller.pos)
+        elif not kc.parkour_override:
             if has_pose:
                 var lt_moved = (pose_pos - prev_sync[1]).length_squared() > Float32(1.0e-8)
                 var kcc_moved = (kc.controller.pos - prev_sync[2]).length_squared() > Float32(1.0e-8)
@@ -3192,7 +3195,7 @@ def _sys_physics_pre_update(
             sync.record_kcc(e, pid, pose_pos, kc.controller.pos)
         _ = physics.sync_kcc_proxy(
             pid,
-            kc.controller.pos,
+            pose_pos if kc.parkour_override else kc.controller.pos,
             kc.controller.cfg.radius,
             kc.controller.cfg.half_height,
             kc.controller.cfg.up,
@@ -3346,7 +3349,68 @@ def _sys_physics_fixed_step(
 
     def _visit_kcc_step(e: Entity, kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin]) capturing:
         ref kc = kc_ptr[unsafe_offset=0]
-        if not kc.active or kc.parkour_override:
+        if not kc.active:
+            return
+        if kc.parkour_override:
+            # Clear transient KCC inputs so stale jump/root motion never fires on parkour exit (#041)
+            kc.jump_speed = Float32(0.0)
+            kc.root_motion_local = Vec3()
+            kc.root_motion_yaw = Float32(0.0)
+            ref w_ro = world_ptr[unsafe_offset=0]
+            var has_pose = w_ro.has[LocalTransform](e) or w_ro.has[GlobalTransform](e)
+            var world_pos = _entity_world_pose(w_ro, e)[0] if has_pose else kc.controller.pos
+            var external_delta = world_pos - kc.controller.pos
+            var up_len = kc.controller.cfg.up.length()
+            var up = (kc.controller.cfg.up * (Float32(1.0) / up_len)) if up_len > Float32(1.0e-6) else Vec3(0.0, 1.0, 0.0)
+            if external_delta.length_squared() > Float32(1.0e-10):
+                # Entity transform moved externally under parkour_override: track displacement,
+                # sync controller position & velocity, and clear stale pre-parkour ground contact state.
+                kc.actual_displacement = external_delta
+                kc.controller.pos = world_pos
+                kc.controller.velocity = external_delta * (Float32(1.0) / dt)
+                kc.controller.vertical_vel = kc.controller.velocity.dot(up)
+                kc.controller.grounded = False
+                kc.controller.on_steep_slope = False
+                kc.controller.stepped_up = False
+                kc.controller.has_ground_frame = False
+                kc.controller.ground_body_id = -1
+                kc.controller.platform_velocity = Vec3()
+                kc.controller.pushed_body_ids.clear()
+            else:
+                var disp = Vec3()
+                if sync_opt:
+                    var prev_sync = sync_opt.value()[unsafe_offset=0].find_kcc_sync(e)
+                    if prev_sync[0] >= 0:
+                        disp = world_pos - prev_sync[2]
+                kc.actual_displacement = disp
+                if disp.length_squared() <= Float32(1.0e-10):
+                    kc.controller.velocity = Vec3()
+                    kc.controller.vertical_vel = Float32(0.0)
+            if sync_opt:
+                ref sync_r = sync_opt.value()[unsafe_offset=0]
+                var pid = sync_r.find_kcc_proxy(e)
+                if pid < 0 or physics.find_kcc_proxy_slot(pid) < 0:
+                    pid = physics.find_kcc_proxy_by_owner(e.to_bits())
+                    if pid < 0:
+                        pid = physics.register_kcc_proxy(
+                            kc.controller.pos,
+                            kc.controller.cfg.radius,
+                            kc.controller.cfg.half_height,
+                            kc.controller.cfg.up,
+                            kc.controller.cfg.filter,
+                            kc.active,
+                            e.to_bits(),
+                        )
+                sync_r.record_kcc(e, pid, world_pos, kc.controller.pos)
+                _ = physics.sync_kcc_proxy(
+                    pid,
+                    kc.controller.pos,
+                    kc.controller.cfg.radius,
+                    kc.controller.cfg.half_height,
+                    kc.controller.cfg.up,
+                    kc.controller.cfg.filter,
+                    kc.active,
+                )
             return
         if kc.target_half_height > Float32(0.0) and abs(
             kc.target_half_height - kc.controller.cfg.half_height

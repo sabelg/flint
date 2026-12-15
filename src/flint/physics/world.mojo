@@ -105,6 +105,8 @@ from flint.physics.solver import (
     SolverWorkspace,
     SPECULATIVE_DISTANCE,
     MAX_TURN_PER_SUBSTEP,
+    STAGE_HOOK_PRE,
+    STAGE_HOOK_POST,
     solve_with_workspace,
     solve_with_six_dof_workspace,
     ccd_cpus,
@@ -1290,14 +1292,22 @@ def _run_ccd_sweep_job(context: Int, chunk: Int):
     for ck in range(first, end):
         var mover = cand_a[ck]
         var obstacle = cand_b[ck]
-        var tgt_awake = world.bodies[obstacle].awake and not world.bodies[obstacle].is_static
+        var tgt_kin = world.bodies[obstacle].motion_mode == BODY_MOTION_KINEMATIC and (
+            world.bodies[obstacle].linear_vel.length_squared() > Float32(0.0)
+            or world.bodies[obstacle].angular_vel.length_squared() > Float32(0.0)
+        )
+        var tgt_awake = (world.bodies[obstacle].awake and not world.bodies[obstacle].is_static) or tgt_kin
         var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
         var wb = (
             (axis_all[obstacle] * (angle_all[obstacle] * inv_dt))
             if (tgt_awake and is_ang_fast[obstacle])
             else (w_eff_all[obstacle] if tgt_awake else Vec3())
         )
-        var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
+        var wa = (
+            (axis_all[mover] * (angle_all[mover] * inv_dt))
+            if is_ang_fast[mover]
+            else w_eff_all[mover]
+        )
         var rca = world._sweep_pair_rca(
             mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, np_scratch, Float32(1.0)
         )
@@ -1310,6 +1320,7 @@ def _run_ccd_sweep_job(context: Int, chunk: Int):
             if rca.min_distance <= Float32(1.0e-5) or rel_pt_v.dot(rca.normal) >= Float32(0.0):
                 continue
         var tgt_delta = vb * dt
+        var obs_rot = tgt_awake and (is_ang_fast[obstacle] or wb.length_squared() > Float32(1.0e-6))
         has_hit[ck] = True
         events[ck] = CcdToiEvent(
             rca.toi,
@@ -1318,7 +1329,7 @@ def _run_ccd_sweep_job(context: Int, chunk: Int):
             rca.point.x, rca.point.y, rca.point.z,
             rca.normal.x, rca.normal.y, rca.normal.z,
             tgt_delta.x, tgt_delta.y, tgt_delta.z,
-            is_ang_fast[mover] or (tgt_awake and is_ang_fast[obstacle]),
+            is_ang_fast[mover] or obs_rot,
         )
 
 
@@ -1637,62 +1648,28 @@ struct _SubstepHookIslandState(Movable):
         self.last_worker_slot = -1
 
 
-struct _SubstepHookJobShared(Movable):
-    var world_addr: Int
-    var r2s_addr: Int
-    var sbodies_addr: Int
-    var islands_addr: Int
-    var states_addr: Int
-    var order_addr: Int
-    var pool_addr: Int
-    var n_chunks: Int
-    var next_chunk: Atomic[Int64]
-    var sub_h: Float32
-    var sub_t: Float32
-
-    def __init__(
-        out self,
-        world_addr: Int,
-        r2s_addr: Int,
-        sbodies_addr: Int,
-        islands_addr: Int,
-        states_addr: Int,
-        order_addr: Int,
-        pool_addr: Int,
-        n_chunks: Int,
-        start_chunk: Int,
-        sub_h: Float32,
-        sub_t: Float32,
-    ):
-        self.world_addr = world_addr
-        self.r2s_addr = r2s_addr
-        self.sbodies_addr = sbodies_addr
-        self.islands_addr = islands_addr
-        self.states_addr = states_addr
-        self.order_addr = order_addr
-        self.pool_addr = pool_addr
-        self.n_chunks = n_chunks
-        self.next_chunk = Atomic[Int64](Int64(start_chunk))
-        self.sub_h = sub_h
-        self.sub_t = sub_t
-
-
-def _run_substep_hook_island_job(shared_addr: Int, chunk_idx: Int):
-    ref sh = Pointer[_SubstepHookJobShared, origin=MutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
-    ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
-    ref r2s = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=sh.r2s_addr)[unsafe_offset=0]
-    ref sbodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=sh.sbodies_addr)[unsafe_offset=0]
-    ref islands = Pointer[List[_SubstepHookIsland], origin=MutAnyOrigin](unsafe_from_address=sh.islands_addr)[unsafe_offset=0]
-    ref states = Pointer[List[_SubstepHookIslandState], origin=MutAnyOrigin](unsafe_from_address=sh.states_addr)[unsafe_offset=0]
+def _run_substep_hook_island_block(
+    ctx: _XpbdSubstepCtx,
+    mut world: PhysicsWorld,
+    r2s: List[Int],
+    mut sbodies: SolverBodies,
+    islands: List[_SubstepHookIsland],
+    mut states: List[_SubstepHookIslandState],
+    chunk_idx: Int,
+    sub_h: Float32,
+    sub_t: Float32,
+):
     var isl_idx = chunk_idx
-    if sh.order_addr != 0:
-        ref order = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=sh.order_addr)[unsafe_offset=0]
+    if ctx.order_addr != 0:
+        ref order = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.order_addr)[unsafe_offset=0]
         if chunk_idx >= 0 and chunk_idx < len(order):
             isl_idx = order[chunk_idx]
+    if isl_idx < 0 or isl_idx >= len(islands):
+        return
     ref isl = islands[isl_idx]
     ref st = states[isl_idx]
-    if sh.pool_addr != 0:
-        ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=sh.pool_addr)[unsafe_offset=0]
+    if ctx.pool_address != 0:
+        ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=ctx.pool_address)[unsafe_offset=0]
         st.last_worker_slot = pool.current_thread_index()
     else:
         st.last_worker_slot = 0
@@ -1701,7 +1678,7 @@ def _run_substep_hook_island_job(shared_addr: Int, chunk_idx: Int):
         world._step_articulations_substep_island(
             isl.artics,
             isl.coupled_slots,
-            sh.sub_h,
+            sub_h,
             r2s,
             sbodies,
             st.np_scratch,
@@ -1715,22 +1692,14 @@ def _run_substep_hook_island_job(shared_addr: Int, chunk_idx: Int):
             isl.ropes,
             isl.tets,
             isl.coupled_slots,
-            sh.sub_h,
-            sh.sub_t,
+            sub_h,
+            sub_t,
             r2s,
             sbodies,
             st.colliders,
             st.env_slots,
             st.cand_slots,
         )
-
-
-def _run_substep_hook_worker_job(shared_addr: Int, _chunk: Int):
-    """Lock-free dynamic LPT ticket worker for `STAGE_SUBSTEP_HOOK` parallel island fan-out (#037)."""
-    ref sh = Pointer[_SubstepHookJobShared, origin=MutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
-    var k = Int(sh.next_chunk.fetch_add(1))
-    if k >= 0 and k < sh.n_chunks:
-        _run_substep_hook_island_job(shared_addr, k)
 
 
 struct _XpbdSubstepCtx(Movable):
@@ -1740,6 +1709,7 @@ struct _XpbdSubstepCtx(Movable):
     var islands_addr: Int
     var states_addr: Int
     var order_addr: Int
+    var has_pair_isl: Bool
 
     def __init__(
         out self,
@@ -1756,14 +1726,27 @@ struct _XpbdSubstepCtx(Movable):
         self.islands_addr = islands_addr
         self.states_addr = states_addr
         self.order_addr = order_addr
+        self.has_pair_isl = False
 
 
-def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t: Float32):
+def _world_xpbd_substep_hook(
+    ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t: Float32, block: Int, n_blocks: Int
+):
+    """Outer-barrier-native `STAGE_SUBSTEP_HOOK` callback (#037).
+
+    Eliminates nested `JobPool` submission inside the solver barrier:
+    - `STAGE_HOOK_PRE` (`block == -1`): leader-only pre-substep setup before barrier release.
+    - `block in 0..n_blocks-1`: disjoint LPT-ordered hook islands executed directly by the outer
+      solver barrier worker team (`lead` + `help` threads), with zero nested pool starvation.
+    - `STAGE_HOOK_POST` (`block == -2`): leader-only deterministic post-join wake & pair-cache drain.
+    """
     ref ctx = Pointer[_XpbdSubstepCtx, origin=MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=ctx.world_addr)[unsafe_offset=0]
     ref r2s = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.row_to_solver_addr)[unsafe_offset=0]
     ref sbodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=sbodies_addr)[unsafe_offset=0]
     if ctx.islands_addr == 0 or ctx.states_addr == 0:
+        if block != 0:
+            return
         if len(world.articulations) > 0:
             world._step_articulations_substep_coupled(h, r2s, sbodies)
         if len(world.tear_cloths) > 0 or len(world.tear_ropes) > 0 or len(world.tet_meshes) > 0:
@@ -1774,101 +1757,65 @@ def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t
     var n_isl = len(islands)
     if n_isl == 0:
         return
-    if len(world.articulations) > 0 and h > Float32(1.0e-8):
-        world._artic_substep_invocations += 1
-        while len(world._artic_workspaces) < len(world.articulations):
-            world._artic_workspaces.append(FeatherstoneWorkspace())
-    var has_pair_isl = False
-    for k in range(n_isl):
-        states[k].last_worker_slot = -1
-        if len(islands[k].artics) >= 2:
-            has_pair_isl = True
-            states[k].pair_ws.warm_prev_keys = world._artic_pair_ws.warm_prev_keys.copy()
-            states[k].pair_ws.warm_prev_imp = world._artic_pair_ws.warm_prev_imp.copy()
-            states[k].pair_ws.warm_start_scale = world._artic_pair_ws.warm_start_scale
-            states[k].pair_ws.warm_start_hits = 0
-            states[k].pair_ws.pair_solve_count = 0
-            states[k].pair_ws.pair_contacts_solved = 0
-            states[k].pair_ws.begin_substep()
-    var job_sh = _SubstepHookJobShared(
-        ctx.world_addr,
-        ctx.row_to_solver_addr,
-        sbodies_addr,
-        ctx.islands_addr,
-        ctx.states_addr,
-        ctx.order_addr,
-        ctx.pool_address,
-        n_isl,
-        1,
-        h,
-        sub_t,
-    )
-    if ctx.pool_address != 0 and n_isl > 1 and not world.settings.force_serial:
-        world._substep_hook_parallel_dispatches += 1
-        ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=ctx.pool_address)[unsafe_offset=0]
-        var job_sh_addr = Int(Pointer(to=job_sh))
-        if pool.allocated() and pool.workers > 0:
-            # LPT-ordered balanced dynamic worker fan-out (#037):
-            # Wake sleeping workers upfront and post independent 1-chunk worker jobs for islands 1..n_isl-1
-            # so every idle worker grabs an island immediately without single-worker starvation or
-            # static-slice imbalance; calling thread runs the heaviest island (0) concurrently and helps drain.
-            pool.rouse()
-            if n_isl <= 64:
-                var handles = List[Int](capacity=n_isl)
-                for _ in range(1, n_isl):
-                    var h_job = pool.create(_run_substep_hook_worker_job, job_sh_addr, 1, ZONE_SOLVER)
-                    if h_job != NO_JOB:
-                        handles.append(h_job)
-                        pool.submit(h_job)
-                _run_substep_hook_island_job(job_sh_addr, 0)
-                for hi in range(len(handles)):
-                    pool.wait(handles[hi])
-                # Fallback drain if any create() returned NO_JOB under extreme job-table pressure
-                while True:
-                    var rem = Int(job_sh.next_chunk.fetch_add(1))
-                    if rem >= n_isl:
-                        break
-                    _run_substep_hook_island_job(job_sh_addr, rem)
-            else:
-                pool.run(_run_substep_hook_island_job, job_sh_addr, n_isl, ZONE_SOLVER)
-        else:
-            for k in range(n_isl):
-                _run_substep_hook_island_job(job_sh_addr, k)
-        var _keep_sh = Int(Pointer(to=job_sh))
-        _ = _keep_sh
-    else:
+    if block == STAGE_HOOK_PRE:
+        if len(world.articulations) > 0 and h > Float32(1.0e-8):
+            world._artic_substep_invocations += 1
+            while len(world._artic_workspaces) < len(world.articulations):
+                world._artic_workspaces.append(FeatherstoneWorkspace())
+        ctx.has_pair_isl = False
         for k in range(n_isl):
-            _run_substep_hook_island_job(Int(Pointer(to=job_sh)), k)
-    var seen_mask: UInt64 = 0
-    var n_workers_used = 0
-    for k in range(n_isl):
-        var ws_id = states[k].last_worker_slot
-        if ws_id >= 0 and ws_id < 64:
-            var bit = UInt64(1) << UInt64(ws_id)
-            if (seen_mask & bit) == 0:
-                seen_mask |= bit
-                n_workers_used += 1
-    if n_workers_used > world._substep_hook_max_workers:
-        world._substep_hook_max_workers = n_workers_used
-    # Deterministic post-join drain of deferred sleeping-body impulses & pairwise warm-start cache
-    for k in range(n_isl):
-        ref dw = states[k].deferred_wakes
-        for wi in range(len(dw)):
-            world.wake(dw[wi].body_slot)
-            world.apply_impulse_at(dw[wi].body_slot, dw[wi].impulse, dw[wi].point)
-    if has_pair_isl:
-        world._artic_pair_ws.begin_substep()
-        for k in range(n_isl):
+            states[k].last_worker_slot = -1
             if len(islands[k].artics) >= 2:
-                ref pw = states[k].pair_ws
-                var n_wc = min(len(pw.warm_cur_keys), len(pw.warm_cur_imp))
-                for wi in range(n_wc):
-                    world._artic_pair_ws.warm_cur_keys.append(pw.warm_cur_keys[wi])
-                    world._artic_pair_ws.warm_cur_imp.append(pw.warm_cur_imp[wi])
-                world._artic_pair_ws.warm_start_hits += pw.warm_start_hits
-                world._artic_pair_ws.pair_solve_count += pw.pair_solve_count
-                world._artic_pair_ws.pair_contacts_solved += pw.pair_contacts_solved
-        world._artic_pair_ws.end_substep()
+                ctx.has_pair_isl = True
+                states[k].pair_ws.warm_prev_keys = world._artic_pair_ws.warm_prev_keys.copy()
+                states[k].pair_ws.warm_prev_imp = world._artic_pair_ws.warm_prev_imp.copy()
+                states[k].pair_ws.warm_start_scale = world._artic_pair_ws.warm_start_scale
+                states[k].pair_ws.warm_start_hits = 0
+                states[k].pair_ws.pair_solve_count = 0
+                states[k].pair_ws.pair_contacts_solved = 0
+                states[k].pair_ws.begin_substep()
+        if n_blocks > 1 and ctx.pool_address != 0 and not world.settings.force_serial:
+            world._substep_hook_parallel_dispatches += 1
+        return
+    if block == STAGE_HOOK_POST:
+        var seen_mask: UInt64 = 0
+        var n_workers_used = 0
+        for k in range(n_isl):
+            var ws_id = states[k].last_worker_slot
+            if ws_id >= 0 and ws_id < 64:
+                var bit = UInt64(1) << UInt64(ws_id)
+                if (seen_mask & bit) == 0:
+                    seen_mask |= bit
+                    n_workers_used += 1
+        if n_workers_used > world._substep_hook_max_workers:
+            world._substep_hook_max_workers = n_workers_used
+        # Deterministic post-join drain of deferred sleeping-body impulses & pairwise warm-start cache
+        for k in range(n_isl):
+            ref dw = states[k].deferred_wakes
+            for wi in range(len(dw)):
+                world.wake(dw[wi].body_slot)
+                world.apply_impulse_at(dw[wi].body_slot, dw[wi].impulse, dw[wi].point)
+        if ctx.has_pair_isl:
+            world._artic_pair_ws.begin_substep()
+            for k in range(n_isl):
+                if len(islands[k].artics) >= 2:
+                    ref pw = states[k].pair_ws
+                    var n_wc = min(len(pw.warm_cur_keys), len(pw.warm_cur_imp))
+                    for wi in range(n_wc):
+                        world._artic_pair_ws.warm_cur_keys.append(pw.warm_cur_keys[wi])
+                        world._artic_pair_ws.warm_cur_imp.append(pw.warm_cur_imp[wi])
+                    world._artic_pair_ws.warm_start_hits += pw.warm_start_hits
+                    world._artic_pair_ws.pair_solve_count += pw.pair_solve_count
+                    world._artic_pair_ws.pair_contacts_solved += pw.pair_contacts_solved
+            world._artic_pair_ws.end_substep()
+        return
+    if n_blocks <= 1:
+        if block == 0:
+            for k in range(n_isl):
+                _run_substep_hook_island_block(ctx, world, r2s, sbodies, islands, states, k, h, sub_t)
+        return
+    if block >= 0 and block < n_isl:
+        _run_substep_hook_island_block(ctx, world, r2s, sbodies, islands, states, block, h, sub_t)
 
 
 struct PhysicsWorld(Resource, Movable):
@@ -6911,6 +6858,98 @@ struct PhysicsWorld(Resource, Movable):
             elif b.motion_mode == BODY_MOTION_STATIC and (not b.is_static) and b.inv_mass > Float32(0.0):
                 b.motion_mode = BODY_MOTION_DYNAMIC
 
+    def _sweep_support_vs_body_rca_at(
+        self,
+        shape_a: SupportShape,
+        pos_a0: Vec3,
+        rot_a0: Quat,
+        vel_a: Vec3,
+        ang_vel_a: Vec3,
+        obstacle_slot: Int,
+        pos_b0: Vec3,
+        rot_b0: Quat,
+        vel_b: Vec3,
+        ang_vel_b: Vec3,
+        dt: Float32,
+        mut scratch: NarrowphaseScratch,
+        max_toi: Float32,
+    ) -> RcaHit:
+        """Zero-alloc RCA sweep routing a single stack `SupportShape` against any obstacle shape
+        (convex core, compound children, BVH8 mesh leaves, or heightfield leaves) with explicit
+        obstacle starting pose `(pos_b0, rot_b0)` and full `ang_vel_b` rotational advancement (#039)."""
+        ref ob = self.bodies[obstacle_slot]
+        var wb_len = ang_vel_b.length()
+        var has_rot = ang_vel_a.length_squared() > Float32(1.0e-6) or wb_len > Float32(1.0e-3)
+        var rca_iters = 160 if has_rot else 64
+        if ob.shape == BODY_SHAPE_MESH_BVH8:
+            if ob.shape_index < 0 or ob.shape_index >= len(self.meshes):
+                return RcaHit.miss()
+            var inv_q = rot_b0.conjugate()
+            var rel_p0 = pos_a0 - pos_b0
+            var l_pos = inv_q.rotate(rel_p0)
+            var l_rot = (inv_q * rot_a0).normalized()
+            var l_vel = inv_q.rotate(vel_a - vel_b - ang_vel_b.cross(rel_p0))
+            var l_ang = inv_q.rotate(ang_vel_a - ang_vel_b)
+            var sh = self.meshes[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
+            if not sh.hit:
+                return RcaHit.miss()
+            var t_hit = sh.toi * dt
+            var qb_hit = (
+                (angle_axis(wb_len * t_hit, ang_vel_b * (Float32(1.0) / wb_len)) * rot_b0).normalized()
+                if wb_len > Float32(1.0e-6)
+                else rot_b0
+            )
+            var wp = pos_b0 + vel_b * t_hit + qb_hit.rotate(sh.point)
+            var wn = qb_hit.rotate(sh.normal).normalized()
+            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
+        if ob.shape == BODY_SHAPE_HEIGHTFIELD:
+            if ob.shape_index < 0 or ob.shape_index >= len(self.heightfields):
+                return RcaHit.miss()
+            var inv_q = rot_b0.conjugate()
+            var rel_p0 = pos_a0 - pos_b0
+            var l_pos = inv_q.rotate(rel_p0)
+            var l_rot = (inv_q * rot_a0).normalized()
+            var l_vel = inv_q.rotate(vel_a - vel_b - ang_vel_b.cross(rel_p0))
+            var l_ang = inv_q.rotate(ang_vel_a - ang_vel_b)
+            var sh = self.heightfields[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
+            if not sh.hit:
+                return RcaHit.miss()
+            var t_hit = sh.toi * dt
+            var qb_hit = (
+                (angle_axis(wb_len * t_hit, ang_vel_b * (Float32(1.0) / wb_len)) * rot_b0).normalized()
+                if wb_len > Float32(1.0e-6)
+                else rot_b0
+            )
+            var wp = pos_b0 + vel_b * t_hit + qb_hit.rotate(sh.point)
+            var wn = qb_hit.rotate(sh.normal).normalized()
+            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
+        if ob.shape == BODY_SHAPE_COMPOUND:
+            if ob.shape_index < 0 or ob.shape_index >= len(self.compounds):
+                return RcaHit.miss()
+            ref cmp = self.compounds[ob.shape_index]
+            var best = RcaHit.miss()
+            var cur_max = max_toi
+            for ci in range(len(cmp.children)):
+                ref ch = cmp.children[ci]
+                var wp_wr = ch.world_pose(pos_b0, rot_b0)
+                var ch_vel = vel_b + ang_vel_b.cross(wp_wr[0] - pos_b0)
+                var sb = self._child_as_support(ch)
+                var h = swept_support_rca(
+                    shape_a, pos_a0, rot_a0, vel_a, ang_vel_a,
+                    sb, wp_wr[0], wp_wr[1], ch_vel, ang_vel_b,
+                    dt, Float32(1.5e-3), rca_iters, cur_max,
+                )
+                if h.hit and h.toi < cur_max:
+                    best = h
+                    cur_max = h.toi
+            return best
+        var sb = self._body_as_support(obstacle_slot)
+        return swept_support_rca(
+            shape_a, pos_a0, rot_a0, vel_a, ang_vel_a,
+            sb, pos_b0, rot_b0, vel_b, ang_vel_b,
+            dt, Float32(1.5e-3), rca_iters, max_toi,
+        )
+
     def _sweep_support_vs_body_rca(
         self,
         shape_a: SupportShape,
@@ -6928,59 +6967,10 @@ struct PhysicsWorld(Resource, Movable):
         """Zero-alloc RCA sweep routing a single stack `SupportShape` against any obstacle shape
         (convex core, compound children, BVH8 mesh leaves, or heightfield leaves) reusing `scratch`."""
         ref ob = self.bodies[obstacle_slot]
-        if ob.shape == BODY_SHAPE_MESH_BVH8:
-            if ob.shape_index < 0 or ob.shape_index >= len(self.meshes):
-                return RcaHit.miss()
-            var inv_q = ob.rot.conjugate()
-            var l_pos = inv_q.rotate(pos_a0 - ob.pos)
-            var l_rot = (inv_q * rot_a0).normalized()
-            var l_vel = inv_q.rotate(vel_a - vel_b)
-            var l_ang = inv_q.rotate(ang_vel_a)
-            var sh = self.meshes[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
-            if not sh.hit:
-                return RcaHit.miss()
-            var wp = ob.pos + ob.rot.rotate(sh.point)
-            var wn = ob.rot.rotate(sh.normal).normalized()
-            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
-        if ob.shape == BODY_SHAPE_HEIGHTFIELD:
-            if ob.shape_index < 0 or ob.shape_index >= len(self.heightfields):
-                return RcaHit.miss()
-            var inv_q = ob.rot.conjugate()
-            var l_pos = inv_q.rotate(pos_a0 - ob.pos)
-            var l_rot = (inv_q * rot_a0).normalized()
-            var l_vel = inv_q.rotate(vel_a - vel_b)
-            var l_ang = inv_q.rotate(ang_vel_a)
-            var sh = self.heightfields[ob.shape_index].sweep_support(shape_a, l_pos, l_rot, l_vel, l_ang, scratch, dt, max_toi)
-            if not sh.hit:
-                return RcaHit.miss()
-            var wp = ob.pos + ob.rot.rotate(sh.point)
-            var wn = ob.rot.rotate(sh.normal).normalized()
-            return RcaHit(True, sh.toi, 1, wp, wn, Float32(0.0))
-        if ob.shape == BODY_SHAPE_COMPOUND:
-            if ob.shape_index < 0 or ob.shape_index >= len(self.compounds):
-                return RcaHit.miss()
-            ref cmp = self.compounds[ob.shape_index]
-            var best = RcaHit.miss()
-            var cur_max = max_toi
-            for ci in range(len(cmp.children)):
-                ref ch = cmp.children[ci]
-                var wp_wr = ch.world_pose(ob.pos, ob.rot)
-                var ch_vel = vel_b + ang_vel_b.cross(wp_wr[0] - ob.pos)
-                var sb = self._child_as_support(ch)
-                var h = swept_support_rca(
-                    shape_a, pos_a0, rot_a0, vel_a, ang_vel_a,
-                    sb, wp_wr[0], wp_wr[1], ch_vel, ang_vel_b,
-                    dt, Float32(1.5e-3), 64, cur_max,
-                )
-                if h.hit and h.toi < cur_max:
-                    best = h
-                    cur_max = h.toi
-            return best
-        var sb = self._body_as_support(obstacle_slot)
-        return swept_support_rca(
+        return self._sweep_support_vs_body_rca_at(
             shape_a, pos_a0, rot_a0, vel_a, ang_vel_a,
-            sb, ob.pos, ob.rot, vel_b, ang_vel_b,
-            dt, Float32(1.5e-3), 64, max_toi,
+            obstacle_slot, ob.pos, ob.rot, vel_b, ang_vel_b,
+            dt, scratch, max_toi,
         )
 
     def _sweep_support_vs_body_rca(
@@ -7002,6 +6992,47 @@ struct PhysicsWorld(Resource, Movable):
             obstacle_slot, vel_b, ang_vel_b, dt, scratch, max_toi,
         )
 
+    def _sweep_pair_rca_at_b(
+        self,
+        mover_slot: Int,
+        obstacle_slot: Int,
+        vel_a: Vec3,
+        ang_vel_a: Vec3,
+        pos_b0: Vec3,
+        rot_b0: Quat,
+        vel_b: Vec3,
+        ang_vel_b: Vec3,
+        dt: Float32,
+        mut scratch: NarrowphaseScratch,
+        max_toi: Float32 = Float32(1.0),
+    ) -> RcaHit:
+        """Zero-alloc unified bilateral RCA sweep with explicit obstacle pose `(pos_b0, rot_b0)` (#039)."""
+        ref a = self.bodies[mover_slot]
+        if a.shape == BODY_SHAPE_COMPOUND:
+            if a.shape_index < 0 or a.shape_index >= len(self.compounds):
+                return RcaHit.miss()
+            ref cmp = self.compounds[a.shape_index]
+            var best = RcaHit.miss()
+            var cur_max = max_toi
+            for ci in range(len(cmp.children)):
+                ref ch = cmp.children[ci]
+                var wp_wr = ch.world_pose(a.pos, a.rot)
+                var ch_vel = vel_a + ang_vel_a.cross(wp_wr[0] - a.pos)
+                var sa = self._child_as_support(ch)
+                var h = self._sweep_support_vs_body_rca_at(
+                    sa, wp_wr[0], wp_wr[1], ch_vel, ang_vel_a,
+                    obstacle_slot, pos_b0, rot_b0, vel_b, ang_vel_b, dt, scratch, cur_max,
+                )
+                if h.hit and h.toi < cur_max:
+                    best = h
+                    cur_max = h.toi
+            return best
+        var sa = self._body_as_support(mover_slot)
+        return self._sweep_support_vs_body_rca_at(
+            sa, a.pos, a.rot, vel_a, ang_vel_a,
+            obstacle_slot, pos_b0, rot_b0, vel_b, ang_vel_b, dt, scratch, max_toi,
+        )
+
     def _sweep_pair_rca(
         self,
         mover_slot: Int,
@@ -7015,30 +7046,10 @@ struct PhysicsWorld(Resource, Movable):
         max_toi: Float32 = Float32(1.0),
     ) -> RcaHit:
         """Zero-alloc unified bilateral RCA sweep for ALL shape combinations reusing `scratch`."""
-        ref a = self.bodies[mover_slot]
-        if a.shape == BODY_SHAPE_COMPOUND:
-            if a.shape_index < 0 or a.shape_index >= len(self.compounds):
-                return RcaHit.miss()
-            ref cmp = self.compounds[a.shape_index]
-            var best = RcaHit.miss()
-            var cur_max = max_toi
-            for ci in range(len(cmp.children)):
-                ref ch = cmp.children[ci]
-                var wp_wr = ch.world_pose(a.pos, a.rot)
-                var ch_vel = vel_a + ang_vel_a.cross(wp_wr[0] - a.pos)
-                var sa = self._child_as_support(ch)
-                var h = self._sweep_support_vs_body_rca(
-                    sa, wp_wr[0], wp_wr[1], ch_vel, ang_vel_a,
-                    obstacle_slot, vel_b, ang_vel_b, dt, scratch, cur_max,
-                )
-                if h.hit and h.toi < cur_max:
-                    best = h
-                    cur_max = h.toi
-            return best
-        var sa = self._body_as_support(mover_slot)
-        return self._sweep_support_vs_body_rca(
-            sa, a.pos, a.rot, vel_a, ang_vel_a,
-            obstacle_slot, vel_b, ang_vel_b, dt, scratch, max_toi,
+        ref ob = self.bodies[obstacle_slot]
+        return self._sweep_pair_rca_at_b(
+            mover_slot, obstacle_slot, vel_a, ang_vel_a,
+            ob.pos, ob.rot, vel_b, ang_vel_b, dt, scratch, max_toi,
         )
 
     def _sweep_pair_rca(
@@ -7232,6 +7243,7 @@ struct PhysicsWorld(Resource, Movable):
             var v_next = self.bodies[body_slot].linear_vel
             var w_next = self.bodies[body_slot].angular_vel if include_angular else Vec3()
             var dt_rem = dt * rem_frac
+            var t_elapsed = max(Float32(0.0), Float32(1.0) - rem_frac) * dt
             var step_rem = v_next * dt_rem
             var w_len = w_next.length()
             var rot_r = (
@@ -7253,6 +7265,11 @@ struct PhysicsWorld(Resource, Movable):
             var n2 = Vec3(0.0, 1.0, 0.0)
             var pt2 = p_cur
             var slot2 = -1
+            var hit_vb2 = Vec3()
+            var hit_wb2 = Vec3()
+            var hit_s2_pos0 = Vec3()
+            var hit_s2_rot0 = Quat()
+            var hit_s2_moves = False
             for ck2 in range(len(cands_scratch)):
                 var s2 = cands_scratch[ck2]
                 if s2 == body_slot or s2 == last_hit_slot or not self.bodies[s2].active:
@@ -7261,12 +7278,42 @@ struct PhysicsWorld(Resource, Movable):
                     var s2_isl = body_to_island[s2] if s2 < len(body_to_island) else -1
                     if s2_isl >= 0 and s2_isl != isl_i:
                         continue
-                var rca2 = self._sweep_pair_rca(body_slot, s2, v_next, w_next, Vec3(), Vec3(), dt_rem, np_scratch, toi2)
-                if rca2.hit and rca2.toi < toi2:
+                var s2_kin = self.bodies[s2].motion_mode == BODY_MOTION_KINEMATIC and (
+                    self.bodies[s2].linear_vel.length_squared() > Float32(0.0)
+                    or self.bodies[s2].angular_vel.length_squared() > Float32(0.0)
+                )
+                var s2_moves = (self.bodies[s2].awake and not self.bodies[s2].is_static) or s2_kin
+                var vb2 = self.bodies[s2].linear_vel if s2_moves else Vec3()
+                var wb2 = self.bodies[s2].angular_vel if s2_moves else Vec3()
+                var pos_b0 = self.bodies[s2].pos
+                var rot_b0 = self.bodies[s2].rot
+                var s2_at_t0 = s2_kin or (s2 >= len(ccd_pos_scale)) or (ccd_pos_scale[s2] >= Float32(0.9999))
+                if s2_moves and s2_at_t0 and t_elapsed > Float32(1.0e-7):
+                    pos_b0 = pos_b0 + vb2 * t_elapsed
+                    var wb2_len = wb2.length()
+                    if wb2_len > Float32(1.0e-6):
+                        rot_b0 = (angle_axis(wb2_len * t_elapsed, wb2 * (Float32(1.0) / wb2_len)) * rot_b0).normalized()
+                var rca2 = self._sweep_pair_rca_at_b(
+                    body_slot, s2, v_next, w_next, pos_b0, rot_b0, vb2, wb2, dt_rem, np_scratch, toi2
+                )
+                if not rca2.hit:
+                    continue
+                if rca2.toi <= Float32(1.0e-6):
+                    var rel_pt_v2 = (v_next + w_next.cross(rca2.point - p_cur)) - (
+                        vb2 + wb2.cross(rca2.point - pos_b0) if s2_moves else Vec3()
+                    )
+                    if rel_pt_v2.dot(rca2.normal) >= Float32(0.0):
+                        continue
+                if rca2.toi < toi2:
                     toi2 = rca2.toi
                     n2 = rca2.normal
                     pt2 = rca2.point
                     slot2 = s2
+                    hit_vb2 = vb2
+                    hit_wb2 = wb2
+                    hit_s2_pos0 = pos_b0
+                    hit_s2_rot0 = rot_b0
+                    hit_s2_moves = s2_moves
             if slot2 < 0 or toi2 >= Float32(1.0):
                 self.bodies[body_slot].pos = p_cur + step_rem
                 if include_angular and w_len > Float32(1.0e-6):
@@ -7291,6 +7338,20 @@ struct PhysicsWorld(Resource, Movable):
                 defer_impulses.append(_CcdDeferredImpulse(body_slot, slot2, pt2, nn2))
                 rem_frac = rem_frac * (Float32(1.0) - toi2)
                 break
+            if hit_s2_moves and not self.bodies[slot2].is_static:
+                var dt_s2_hit = dt_rem * toi2
+                self.bodies[slot2].pos = hit_s2_pos0 + hit_vb2 * dt_s2_hit
+                var hit_wb2_len = hit_wb2.length()
+                if hit_wb2_len > Float32(1.0e-6):
+                    self.bodies[slot2].rot = (
+                        angle_axis(hit_wb2_len * dt_s2_hit, hit_wb2 * (Float32(1.0) / hit_wb2_len)) * hit_s2_rot0
+                    ).normalized()
+                else:
+                    self.bodies[slot2].rot = hit_s2_rot0
+                if slot2 < len(ccd_pos_scale):
+                    var s2_rem = max(Float32(0.0), rem_frac * (Float32(1.0) - toi2))
+                    if s2_rem < ccd_pos_scale[slot2]:
+                        ccd_pos_scale[slot2] = s2_rem
             self._apply_ccd_impulse_impl(body_slot, slot2, pt2, nn2, parallel_mode, wake_slots)
             last_hit_slot = slot2
             last_n = nn2
@@ -7453,9 +7514,10 @@ struct PhysicsWorld(Resource, Movable):
         if n_bodies < 2 or dt <= Float32(0.0):
             return
 
-        # 1. Identify CCD-fast dynamic bodies and compute their post-force predicted velocities
+        # 1. Identify CCD-fast dynamic bodies (and fast moving/spinning kinematic obstacles, #039)
         var is_fast = List[Bool](length=n_bodies, fill=False)
         var is_ang_fast = List[Bool](length=n_bodies, fill=False)
+        var kin_fast = List[Bool](length=n_bodies, fill=False)
         var v_eff_all = List[Vec3](length=n_bodies, fill=Vec3())
         var w_eff_all = List[Vec3](length=n_bodies, fill=Vec3())
         var axis_all = List[Vec3](length=n_bodies, fill=Vec3(0, 1, 0))
@@ -7464,7 +7526,34 @@ struct PhysicsWorld(Resource, Movable):
         var any_fast = False
 
         for i in range(n_bodies):
-            if not self.bodies[i].active or self.bodies[i].is_static or not self.bodies[i].awake:
+            if not self.bodies[i].active:
+                continue
+            var is_kin_mov = self.bodies[i].motion_mode == BODY_MOTION_KINEMATIC and (
+                self.bodies[i].linear_vel.length_squared() > Float32(0.0)
+                or self.bodies[i].angular_vel.length_squared() > Float32(0.0)
+            )
+            if is_kin_mov:
+                v_eff_all[i] = self.bodies[i].linear_vel
+                w_eff_all[i] = self.bodies[i].angular_vel
+                var kr_core = self.bodies[i].radius if (
+                    self.bodies[i].shape == BODY_SHAPE_SPHERE or self.bodies[i].shape == BODY_SHAPE_CAPSULE
+                ) else min(
+                    self.bodies[i].half_extents.x, min(self.bodies[i].half_extents.y, self.bodies[i].half_extents.z)
+                )
+                r_core_all[i] = max(Float32(1.0e-3), kr_core)
+                var k_lin_fast = (v_eff_all[i] * dt).length_squared() > kr_core * kr_core
+                var k_w_spd = w_eff_all[i].length()
+                var k_rot_rad = (
+                    (self.bodies[i].radius + self.bodies[i].half_height)
+                    if self.bodies[i].shape == BODY_SHAPE_CAPSULE
+                    else self.bodies[i].radius
+                )
+                var k_ang_fast = (k_w_spd * dt * k_rot_rad) > max(Float32(0.0015), kr_core * Float32(0.25))
+                if k_lin_fast or k_ang_fast:
+                    kin_fast[i] = True
+                    any_fast = True
+                continue
+            if self.bodies[i].is_static or not self.bodies[i].awake:
                 continue
             var g_y = Float32(0.0) if (i < len(is_veh) and is_veh[i]) else -(self.gravity * self.bodies[i].gravity_scale)
             var dv_ext = Vec3(Float32(0.0), g_y, Float32(0.0)) * dt + self.bodies[i].force_accum * (self.bodies[i].inv_mass * dt)
@@ -7541,7 +7630,11 @@ struct PhysicsWorld(Resource, Movable):
                 continue
             if not self.bodies[ra].active or not self.bodies[rb].active:
                 continue
-            if not is_fast[ra] and not is_fast[rb]:
+            var dyn_vs_kin_fast = (
+                (kin_fast[ra] and not self.bodies[rb].is_static)
+                or (kin_fast[rb] and not self.bodies[ra].is_static)
+            )
+            if not is_fast[ra] and not is_fast[rb] and not dyn_vs_kin_fast:
                 continue
             var lo = min(ra, rb)
             var hi = max(ra, rb)
@@ -7554,8 +7647,14 @@ struct PhysicsWorld(Resource, Movable):
                 body_moves[lo] = True
             if not self.bodies[hi].is_static:
                 body_moves[hi] = True
-            # Canonical dynamic-dynamic pair `(lo, hi)` emitted once; single-fast pair puts mover first
+            # Canonical dynamic-dynamic pair `(lo, hi)` emitted once; single-fast pair puts dynamic mover first
             if is_fast[lo]:
+                cand_a.append(lo)
+                cand_b.append(hi)
+            elif is_fast[hi]:
+                cand_a.append(hi)
+                cand_b.append(lo)
+            elif not self.bodies[lo].is_static:
                 cand_a.append(lo)
                 cand_b.append(hi)
             else:
@@ -7616,14 +7715,22 @@ struct PhysicsWorld(Resource, Movable):
             for ck in range(n_cand):
                 var mover = cand_a[ck]
                 var obstacle = cand_b[ck]
-                var tgt_awake = self.bodies[obstacle].awake and not self.bodies[obstacle].is_static
+                var tgt_kin = self.bodies[obstacle].motion_mode == BODY_MOTION_KINEMATIC and (
+                    self.bodies[obstacle].linear_vel.length_squared() > Float32(0.0)
+                    or self.bodies[obstacle].angular_vel.length_squared() > Float32(0.0)
+                )
+                var tgt_awake = (self.bodies[obstacle].awake and not self.bodies[obstacle].is_static) or tgt_kin
                 var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
                 var wb = (
                     (axis_all[obstacle] * (angle_all[obstacle] * inv_dt))
                     if (tgt_awake and is_ang_fast[obstacle])
                     else (w_eff_all[obstacle] if tgt_awake else Vec3())
                 )
-                var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
+                var wa = (
+                    (axis_all[mover] * (angle_all[mover] * inv_dt))
+                    if is_ang_fast[mover]
+                    else w_eff_all[mover]
+                )
                 var rca = self._sweep_pair_rca(
                     mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, np_scratch, Float32(1.0)
                 )
@@ -7637,6 +7744,7 @@ struct PhysicsWorld(Resource, Movable):
                     if rca.min_distance <= Float32(1.0e-5) or rel_pt_v.dot(rca.normal) >= Float32(0.0):
                         continue
                 var tgt_delta = vb * dt
+                var obs_rot = tgt_awake and (is_ang_fast[obstacle] or wb.length_squared() > Float32(1.0e-6))
                 ccd_partition.push_ccd_event(
                     CcdToiEvent(
                         rca.toi,
@@ -7645,7 +7753,7 @@ struct PhysicsWorld(Resource, Movable):
                         rca.point.x, rca.point.y, rca.point.z,
                         rca.normal.x, rca.normal.y, rca.normal.z,
                         tgt_delta.x, tgt_delta.y, tgt_delta.z,
-                        is_ang_fast[mover] or (tgt_awake and is_ang_fast[obstacle]),
+                        is_ang_fast[mover] or obs_rot,
                     )
                 )
 
@@ -9254,6 +9362,7 @@ struct PhysicsWorld(Resource, Movable):
             Int(Pointer(to=hook_states)) if len(hook_states) > 0 else 0,
             Int(Pointer(to=hook_order)) if len(hook_order) > 0 else 0,
         )
+        var hook_blocks = max(1, len(hook_islands)) if has_substep_hook else 1
         var solve_res: SolveResult
         if len(s6_indices) == 0:
             solve_res = solve_with_workspace(
@@ -9270,6 +9379,7 @@ struct PhysicsWorld(Resource, Movable):
                 Int(Pointer(to=xpbd_ctx)),
                 has_substep_hook,
                 xpbd_attach_bodies,
+                hook_blocks,
             )
         else:
             solve_res = solve_with_six_dof_workspace(
@@ -9291,6 +9401,7 @@ struct PhysicsWorld(Resource, Movable):
                 Int(Pointer(to=xpbd_ctx)),
                 has_substep_hook,
                 xpbd_attach_bodies,
+                hook_blocks,
             )
         _ = xpbd_ctx.world_addr
         _ = len(row_to_solver)

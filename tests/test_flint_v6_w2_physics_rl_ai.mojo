@@ -106,6 +106,7 @@ from flint.nav.plugin import (
 )
 from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
 from flint.physics.featherstone import (
+    ArticTendon,
     ArticulatedContact,
     FeatherstoneWorkspace,
     _rotvec_to_quat_d,
@@ -4196,6 +4197,276 @@ def test_v20c_cutover() raises:
     print("[PASS] v20-C Cutover: 108-D GPU SHAC & Scratch-Backed Adjoint (#045), Off-COM RigidAttachment & Balanced Hook Workers (#037) & Spherical Delassus Cone/Twist Limits (#040)")
 
 
+def _build_v21c_heavy_rigid_plus_four_hook_world(mut pw: PhysicsWorld):
+    """Builds a world with `work >= 32` rigid-body solver batches (72 coupled dynamic boxes in a
+    single mega-island > 64 bodies so they run on the outer 24-colour barrier team!) PLUS 4
+    spatially disjoint Featherstone articulation hook islands (#037)."""
+    pw.settings.substeps = 4
+    _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(120.0, 0.5, 120.0), Float32(0.0))
+    # 72 touching dynamic boxes in a 3-layer 6x4x3 mega-island (> 64 bodies => staged outer barrier path!)
+    for ly in range(3):
+        for ix in range(6):
+            for iz in range(4):
+                var px = Float32(-6.0) + Float32(ix) * Float32(0.80)
+                var py = Float32(0.41) + Float32(ly) * Float32(0.82)
+                var pz = Float32(-2.0) + Float32(iz) * Float32(0.80)
+                _ = pw.add_box(Vec3(px, py, pz), Vec3(0.42, 0.41, 0.42), Float32(1.5))
+    # 4 spatially disjoint multi-link Featherstone articulations (each forms an independent hook island)
+    for k in range(4):
+        var cx = Float32(25.0 + Float64(k) * 20.0)
+        var art = FeatherstoneArticulation("v21c_hook_art_" + String(k))
+        art.base_pos = Vec3d(Float64(cx), 2.5, 0.0)
+        for li in range(4):
+            var lk = ArticulationLink(
+                "l_" + String(li),
+                li - 1,
+                ARTIC_JOINT_REVOLUTE,
+                Vec3d(0.0, 0.0, 1.0),
+                SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.45 if li > 0 else 0.0, 0.0)),
+                SpatialInertia(1.5, Vec3d(0.0, -0.22, 0.0), Mat3d.diag(0.08, 0.05, 0.08)),
+            )
+            lk.damping = 0.05
+            _ = art.add_link(lk^)
+            art.colliders.append(ArticulationCollider(li, 0.12, Vec3d(0.0, -0.45, 0.0)))
+        art.q[0] = 0.35 + 0.1 * Float64(k)
+        art.q[1] = -0.25
+        art.qd[0] = 0.8 * Float64(k + 1)
+        _ = pw.add_articulation(art^)
+    pw.rebuild_broadphase()
+
+
+def test_v21c_cutover() raises:
+    # =========================================================================
+    # 1. #037: Zero JobPool Worker Starvation During `STAGE_SUBSTEP_HOOK` with `work >= 32` Rigid Bodies
+    # =========================================================================
+    var pw_s = PhysicsWorld(gravity=Float32(9.81))
+    var pw_p = PhysicsWorld(gravity=Float32(9.81))
+    _build_v21c_heavy_rigid_plus_four_hook_world(pw_s)
+    _build_v21c_heavy_rigid_plus_four_hook_world(pw_p)
+    var pool_37 = JobPool()
+    _ = pool_37.start(4)
+    for _ in range(6):
+        pw_s.step(Float32(1.0 / 60.0), 0)
+        pw_p.step(Float32(1.0 / 60.0), Int(Pointer(to=pool_37)))
+    pool_37.stop()
+    assert_true(
+        pw_p.last_solve_result.batches >= 24,
+        "#037: rigid-body mega-island must exceed PARALLEL_MIN_BATCHES (24+) on the outer barrier path",
+    )
+    assert_true(
+        pw_p.last_solve_result.tasks >= 2,
+        "#037: outer solver barrier team must launch multiple worker tasks",
+    )
+    assert_equal(pw_p.last_substep_hook_islands, 4, "#037: 4 spatially disjoint articulations must form 4 hook blocks")
+    assert_equal(pw_p._substep_hook_parallel_dispatches, 24, "#037: parallel STAGE_SUBSTEP_HOOK must fire on all 6*4 substeps")
+    assert_true(
+        pw_p._substep_hook_max_workers >= 2,
+        "#037: STAGE_SUBSTEP_HOOK must execute concurrently across outer barrier workers with ZERO starvation even when rigid work >= 24",
+    )
+    for ai in range(len(pw_s.articulations)):
+        for d in range(len(pw_s.articulations[ai].q)):
+            assert_equal(
+                bitcast[DType.uint64](pw_s.articulations[ai].q[d]),
+                bitcast[DType.uint64](pw_p.articulations[ai].q[d]),
+                "#037: outer-barrier multi-block STAGE_SUBSTEP_HOOK must be bit-identical to serial (q)",
+            )
+            assert_equal(
+                bitcast[DType.uint64](pw_s.articulations[ai].qd[d]),
+                bitcast[DType.uint64](pw_p.articulations[ai].qd[d]),
+                "#037: outer-barrier multi-block STAGE_SUBSTEP_HOOK must be bit-identical to serial (qd)",
+            )
+    for bi in range(len(pw_s.bodies)):
+        assert_equal(
+            bitcast[DType.uint32](pw_s.bodies[bi].pos.x),
+            bitcast[DType.uint32](pw_p.bodies[bi].pos.x),
+            "#037: rigid-body positions must remain bit-identical vs serial",
+        )
+        assert_equal(
+            bitcast[DType.uint32](pw_s.bodies[bi].pos.y),
+            bitcast[DType.uint32](pw_p.bodies[bi].pos.y),
+            "#037: rigid-body Y positions must remain bit-identical vs serial",
+        )
+
+    # =========================================================================
+    # 2. #039: Moving & Rotating Secondary Bounce CCD + Rotating Box/Blade Sweep
+    # =========================================================================
+    # 2a. Secondary CCD bounce off static wall into a MOVING dynamic target (initially off the bounce axis!)
+    var pw_mv = PhysicsWorld(gravity=Float32(0.0))
+    var wall_mv = pw_mv.add_box(Vec3(0.0, 0.0, 0.0), Vec3(0.05, 3.0, 3.0), Float32(0.0))
+    pw_mv.bodies[wall_mv].restitution = Float32(1.0)
+    var proj_mv = pw_mv.add_sphere(Vec3(-0.4, 0.0, 0.0), Float32(0.10), Float32(1.0))
+    pw_mv.bodies[proj_mv].enable_ccd = True
+    pw_mv.bodies[proj_mv].restitution = Float32(1.0)
+    pw_mv.bodies[proj_mv].linear_damping = Float32(0.0)
+    pw_mv.set_velocity(proj_mv, Vec3(90.0, 0.0, 0.0), Vec3())
+    # Dynamic target starts at z = -0.7 (off the z=0 bounce line!) and crosses z=0 mid-step at vz = +70
+    var tgt_mv = pw_mv.add_box(Vec3(-0.85, 0.0, -0.70), Vec3(0.15, 0.25, 0.25), Float32(1.0))
+    pw_mv.bodies[tgt_mv].restitution = Float32(1.0)
+    pw_mv.bodies[tgt_mv].linear_damping = Float32(0.0)
+    pw_mv.set_velocity(tgt_mv, Vec3(0.0, 0.0, 70.0), Vec3())
+    pw_mv.rebuild_broadphase()
+    pw_mv.step(Float32(1.0 / 60.0))
+    assert_true(
+        pw_mv.bodies[tgt_mv].linear_vel.x < Float32(-10.0),
+        "#039: secondary CCD bounce must catch moving dynamic target entering bounce path and impart -X impulse",
+    )
+    assert_true(
+        pw_mv.bodies[proj_mv].linear_vel.x > Float32(-60.0),
+        "#039: bounced projectile must deflect off moving dynamic target instead of tunneling through it",
+    )
+
+    # 2b. Swept sphere hitting a rapidly rotating box/fan blade (`ang_vel_b != 0`) without tunneling
+    var pw_rot = PhysicsWorld(gravity=Float32(0.0))
+    var blade = pw_rot.add_kinematic_box(
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(1.5, 0.15, 0.06),
+        Quat(),
+        Vec3(),
+        Vec3(0.0, 45.0, 0.0),
+        Float32(0.2),
+        Float32(0.8),
+    )
+    var sp_rot = pw_rot.add_sphere(Vec3(1.0, 0.0, -0.45), Float32(0.10), Float32(1.0))
+    pw_rot.bodies[sp_rot].enable_ccd = True
+    pw_rot.bodies[sp_rot].restitution = Float32(0.8)
+    pw_rot.bodies[sp_rot].linear_damping = Float32(0.0)
+    pw_rot.set_velocity(sp_rot, Vec3(0.0, 0.0, 10.0), Vec3())
+    pw_rot.rebuild_broadphase()
+    # Verify `_sweep_pair_rca` / `_sweep_support_vs_body_rca` detects rotating blade (`ang_vel_b != 0`)
+    var hit_static_blade = pw_rot._sweep_pair_rca(
+        sp_rot, blade, Vec3(0.0, 0.0, 10.0), Vec3(), Vec3(), Vec3(), Float32(1.0 / 60.0), Float32(1.0)
+    )
+    var hit_spin_blade = pw_rot._sweep_pair_rca(
+        sp_rot, blade, Vec3(0.0, 0.0, 10.0), Vec3(), Vec3(), Vec3(0.0, 45.0, 0.0), Float32(1.0 / 60.0), Float32(1.0)
+    )
+    assert_true(not hit_static_blade.hit, "#039: sphere at z=-0.45 with vz=10 must miss stationary blade in 1/60s")
+    assert_true(
+        hit_spin_blade.hit and hit_spin_blade.toi > Float32(0.0) and hit_spin_blade.toi < Float32(1.0),
+        "#039: `_sweep_support_vs_body_rca` must catch swept sphere against rapidly rotating box blade (`ang_vel_b != 0`)",
+    )
+    # Full world step must catch sphere on the spinning blade without tunneling and launch it in -Z
+    pw_rot.step(Float32(1.0 / 60.0))
+    assert_true(
+        pw_rot.bodies[sp_rot].linear_vel.z < Float32(-10.0),
+        "#039: spinning kinematic fan blade must catch swept sphere in full step without tunneling",
+    )
+
+    # =========================================================================
+    # 3. #041: Clean KCC `parkour_override` State Clearing & Displacement Tracking
+    # =========================================================================
+    var app_kcc = EngineApp(AppConfig(worker_threads=0))
+    app_kcc.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    PhysicsPlugin().build(app_kcc)
+    var fl_e = app_kcc.world.spawn()
+    _ = app_kcc.world.insert[LocalTransform](fl_e, LocalTransform(Vec3(0.0, -0.5, 0.0)))
+    _ = app_kcc.world.insert[RigidBodyComponent](fl_e, RigidBodyComponent.static_body())
+    _ = app_kcc.world.insert[ColliderComponent](fl_e, ColliderComponent.box(Vec3(20.0, 0.5, 20.0)))
+    var ch_e = app_kcc.world.spawn()
+    _ = app_kcc.world.insert[LocalTransform](ch_e, LocalTransform(Vec3(0.0, 1.0, 0.0)))
+    _ = app_kcc.world.insert[CharacterControllerComponent](ch_e, CharacterControllerComponent(Vec3(0.0, 1.0, 0.0)))
+    # Settle on floor so grounded == True before entering parkour override
+    for _ in range(15):
+        app_kcc.step_one_frame(Float32(1.0 / 60.0))
+    var kc_ref = app_kcc.world.get_ptr_mut[CharacterControllerComponent](ch_e).value()
+    var lt_ref = app_kcc.world.get_ptr_mut[LocalTransform](ch_e).value()
+    assert_true(kc_ref[].controller.grounded, "#041: KCC must settle on floor prior to parkour override")
+    var pos_before_pk = kc_ref[].controller.pos
+    var pk_delta = Vec3(0.65, 1.25, -0.30)
+    var pk_target = pos_before_pk + pk_delta
+    # Enter parkour override with stale jump/root-motion inputs + external transform vault delta
+    kc_ref[].parkour_override = True
+    kc_ref[].jump_speed = Float32(8.5)
+    kc_ref[].root_motion_local = Vec3(0.40, 0.0, 0.75)
+    kc_ref[].root_motion_yaw = Float32(0.42)
+    lt_ref[].translation = pk_target
+    app_kcc.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(kc_ref[].jump_speed == Float32(0.0), "#041: parkour_override must clear stale jump_speed")
+    assert_true(
+        kc_ref[].root_motion_local.length_squared() == Float32(0.0),
+        "#041: parkour_override must clear stale root_motion_local",
+    )
+    assert_true(kc_ref[].root_motion_yaw == Float32(0.0), "#041: parkour_override must clear stale root_motion_yaw")
+    assert_true(
+        (kc_ref[].actual_displacement - pk_delta).length() < Float32(1.0e-4),
+        "#041: parkour_override must compute accurate actual_displacement from entity transform delta",
+    )
+    assert_true(
+        (kc_ref[].controller.pos - pk_target).length() < Float32(1.0e-4),
+        "#041: parkour_override must keep controller.pos synchronized with entity transform",
+    )
+    assert_true(
+        not kc_ref[].controller.grounded,
+        "#041: moving entity under parkour_override must clear stale pre-parkour grounded state",
+    )
+    # Stationary parkour-override tick must zero displacement & stale launch velocity
+    app_kcc.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(kc_ref[].actual_displacement.length() < Float32(1.0e-5), "#041: stationary parkour tick must report zero displacement")
+    assert_true(kc_ref[].controller.velocity.length() < Float32(1.0e-5), "#041: stationary parkour tick must clear stale velocity")
+    # Exit parkour override: character must fall under gravity with ZERO phantom jump
+    var y_at_exit = kc_ref[].controller.pos.y
+    kc_ref[].parkour_override = False
+    app_kcc.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(
+        kc_ref[].controller.pos.y < y_at_exit,
+        "#041: exiting parkour_override must NOT trigger cleared stale jump_speed",
+    )
+    app_kcc.shutdown()
+
+    # =========================================================================
+    # 4. #040: Unilateral Delassus Rows for `ArticTendon` `[lower, upper]` Range Limits
+    # =========================================================================
+    var td_art = FeatherstoneArticulation("v21c_tendon_delassus")
+    var tl0 = ArticulationLink(
+        "link0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(), SpatialInertia(2.0, Vec3d(0.0, 0.25, 0.0), Mat3d.diag(0.15, 0.15, 0.20)),
+    )
+    var tl1 = ArticulationLink(
+        "link1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.5, 0.0)),
+        SpatialInertia(1.5, Vec3d(0.0, 0.25, 0.0), Mat3d.diag(0.10, 0.10, 0.14)),
+    )
+    _ = td_art.add_link(tl0^)
+    _ = td_art.add_link(tl1^)
+    var td_ws = FeatherstoneWorkspace()
+    # Pure range-limited tendon `L = q0 - q1 in [-0.40, +0.40]` (zero stiffness/damping -> pure Delassus!)
+    var td_lim = ArticTendon("coupled_range", 0.0, 0.0, 0.0, True, -0.40, 0.40)
+    td_lim.add_term(0, 0, 1.0)
+    td_lim.add_term(1, 1, -1.0)
+    td_ws.add_tendon(td_lim^)
+
+    # Test BOTH upper and lower bounds across both small dt=0.005 AND large dt=0.05 (where penalty springs explode!)
+    for dt_case in range(2):
+        var step_h = 0.005 if dt_case == 0 else 0.05
+        for dir_case in range(2):
+            td_art.q[0] = 0.0
+            td_art.q[1] = 0.0
+            td_art.qd[0] = 5.0 if dir_case == 0 else -5.0
+            td_art.qd[1] = -3.0 if dir_case == 0 else 3.0
+            var e_init = td_art.total_energy(Vec3d())
+            var steps = 30 if dt_case == 0 else 12
+            for _ in range(steps):
+                var e_before = td_art.total_energy(Vec3d())
+                td_ws.step_articulation_ws(td_art, step_h, Vec3d(), use_step_ext=False, substeps=1)
+                var e_after = td_art.total_energy(Vec3d())
+                var cur_L = td_ws.tendons[0].length(td_art.q)
+                assert_true(isfinite(e_after) and isfinite(cur_L), "#040: tendon Delassus step must remain finite even at large dt")
+                assert_true(
+                    e_after <= e_before + 1.0e-5,
+                    "#040: ArticTendon unilateral Delassus limit must be strictly passive (no energy injection at any dt)",
+                )
+                assert_true(
+                    cur_L >= -0.40 - 1.0e-4 and cur_L <= 0.40 + 1.0e-4,
+                    "#040: ArticTendon length must stay strictly within [lower, upper] via Delassus rows",
+                )
+            assert_true(
+                td_art.total_energy(Vec3d()) <= e_init + 1.0e-5,
+                "#040: net energy after tendon range-limit arrest must not exceed initial energy",
+            )
+    assert_true(td_ws.limit_rows_solved > 0, "#040: ArticTendon range limits must emit active Delassus limit rows")
+
+    print("[PASS] v21-C Cutover: Zero-Starvation Outer-Barrier STAGE_SUBSTEP_HOOK (#037), Moving/Rotating CCD (#039), Clean KCC parkour_override (#041) & Passive Delassus Tendon Range Limits (#040)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -4221,4 +4492,5 @@ def main() raises:
     test_v18c_cutover()
     test_v19c_cutover()
     test_v20c_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (24/24)")
+    test_v21c_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (25/25)")

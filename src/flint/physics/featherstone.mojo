@@ -180,17 +180,12 @@ struct ArticTendon(Copyable, Movable):
         return s
 
     def compute_force(self, q: List[Float64], qd: List[Float64]) -> Float64:
+        """Computes the passive linear spring-damper tendon force. Range limits `[lower, upper]`
+        (`limited == True`) are enforced via strictly passive unilateral Delassus rows inside the
+        coupled Featherstone Delassus solver rather than stiff explicit penalty springs (#040)."""
         var L = self.length(q)
         var Ld = self.velocity(qd)
-        var f = -self.stiffness * (L - self.springlength) - self.damping * Ld
-        if self.limited:
-            var k_lim = max(200.0, self.stiffness * 4.0)
-            var c_lim = max(10.0, self.damping * 2.0)
-            if L < self.lower:
-                f += k_lim * (self.lower - L) - c_lim * min(0.0, Ld)
-            elif L > self.upper:
-                f += -k_lim * (L - self.upper) - c_lim * max(0.0, Ld)
-        return f
+        return -self.stiffness * (L - self.springlength) - self.damping * Ld
 
 
 def _assemble_effective_tau_into(
@@ -799,9 +794,28 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             art, ArticulatedJointLimit(0, dof_idx, sign, 0.0, 0.0, 0.0, 0.0, 1, sign, 0.0, 0.0)
         )
 
+    def _limit_row_dot_ws(self, lim: ArticulatedJointLimit, vec: List[Float64], base_off: Int = 0) -> Float64:
+        """Evaluates `J_l . vec` for 1-DOF (`dof_count == 1`), 3-DOF spherical (`dof_count == 3`),
+        or fixed linear `ArticTendon` (`dof_count < 0`, `dof_idx == tendon_idx`) Delassus rows (#040)."""
+        if lim.dof_count < 0:
+            var ti = lim.dof_idx
+            if ti < 0 or ti >= len(self.tendons):
+                return 0.0
+            ref td = self.tendons[ti]
+            var s = 0.0
+            var n_terms = min(len(td.dof_indices), len(td.coefs))
+            var vlen = len(vec)
+            for k in range(n_terms):
+                var d = td.dof_indices[k]
+                var idx = base_off + d
+                if d >= 0 and idx < vlen:
+                    s += td.coefs[k] * vec[idx]
+            return lim.sign * s
+        return _limit_row_dot(lim, vec, base_off)
+
     def _aba_unit_limit_ws(mut self, art: FeatherstoneArticulation, lim: ArticulatedJointLimit):
-        """Zero-allocation ABA unit-generalized-impulse response `M(q)^{-1} J_l^T` for 1-DOF
-        or 3-DOF spherical cone/twist Delassus joint-limit rows (#040)."""
+        """Zero-allocation ABA unit-generalized-impulse response `M(q)^{-1} J_l^T` for 1-DOF,
+        3-DOF spherical cone/twist, or fixed linear `ArticTendon` Delassus limit rows (#040)."""
         var n_links = len(art.links)
         var dof = art.total_dof
         if n_links == 0 or dof == 0:
@@ -814,7 +828,16 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         if len(self.unit_forces) < n_links:
             self.unit_forces.resize(n_links, SpatialVec6())
         var off = lim.dof_idx
-        if lim.dof_count == 3 and off + 2 < dof:
+        if lim.dof_count < 0:
+            var ti = lim.dof_idx
+            if ti >= 0 and ti < len(self.tendons):
+                ref td = self.tendons[ti]
+                var n_terms = min(len(td.dof_indices), len(td.coefs))
+                for k in range(n_terms):
+                    var d = td.dof_indices[k]
+                    if d >= 0 and d < dof:
+                        self.tau_zero[d] += lim.sign * td.coefs[k]
+        elif lim.dof_count == 3 and off + 2 < dof:
             self.tau_zero[off] = lim.jx
             self.tau_zero[off + 1] = lim.jy
             self.tau_zero[off + 2] = lim.jz
@@ -825,7 +848,16 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             art, art.q, True, art.qd, False, self.tau_zero, Vec3d(),
             self.unit_forces, 0.0, self.aba_scratch, self.aba_qdd,
         )
-        if lim.dof_count == 3 and off + 2 < dof:
+        if lim.dof_count < 0:
+            var ti = lim.dof_idx
+            if ti >= 0 and ti < len(self.tendons):
+                ref td = self.tendons[ti]
+                var n_terms = min(len(td.dof_indices), len(td.coefs))
+                for k in range(n_terms):
+                    var d = td.dof_indices[k]
+                    if d >= 0 and d < dof:
+                        self.tau_zero[d] = 0.0
+        elif lim.dof_count == 3 and off + 2 < dof:
             self.tau_zero[off] = 0.0
             self.tau_zero[off + 1] = 0.0
             self.tau_zero[off + 2] = 0.0
@@ -1415,6 +1447,43 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         self.active_limits.append(
                             ArticulatedJointLimit(i, off, -1.0, dist_tw_hi, v_tw_hi, tv_tw_hi, 0.0, 3, -j_tw.x, -j_tw.y, -j_tw.z)
                         )
+
+        # 3. Unilateral Delassus range limits for fixed linear `ArticTendon`s (`lower <= L <= upper`, #040)
+        var n_tendons = len(self.tendons)
+        for ti in range(n_tendons):
+            ref td = self.tendons[ti]
+            if not td.limited or td.upper < td.lower:
+                continue
+            var n_terms = min(len(td.dof_indices), len(td.coefs))
+            var j_norm2 = 0.0
+            var first_link = -1
+            for k in range(n_terms):
+                var d = td.dof_indices[k]
+                if d >= 0 and d < art.total_dof:
+                    j_norm2 += td.coefs[k] * td.coefs[k]
+                    if first_link < 0 and k < len(td.link_indices):
+                        var li_k = td.link_indices[k]
+                        if li_k >= 0 and li_k < n_links:
+                            first_link = li_k
+            if j_norm2 <= 1.0e-12:
+                continue
+            var L = td.length(art.q)
+            var Ld = td.velocity(art.qd)
+            # Lower range limit: L >= td.lower => J_lo = +sum_k coef_k * e_{q_k}, strictly passive tv <= 0
+            var dist_lo = L - td.lower
+            if (dist_lo < 0.0 and Ld < 0.0) or (dist_lo >= 0.0 and (dist_lo + safe_h * Ld) < 0.0):
+                var tv_lo = (-dist_lo / safe_h) if dist_lo >= 0.0 else 0.0
+                self.active_limits.append(
+                    ArticulatedJointLimit(first_link, ti, 1.0, dist_lo, Ld, tv_lo, 0.0, -1, 0.0, 0.0, 0.0)
+                )
+            # Upper range limit: L <= td.upper => J_hi = -sum_k coef_k * e_{q_k}, strictly passive tv <= 0
+            var dist_hi = td.upper - L
+            var v_hi = -Ld
+            if (dist_hi < 0.0 and v_hi < 0.0) or (dist_hi >= 0.0 and (dist_hi + safe_h * v_hi) < 0.0):
+                var tv_hi = (-dist_hi / safe_h) if dist_hi >= 0.0 else 0.0
+                self.active_limits.append(
+                    ArticulatedJointLimit(first_link, ti, -1.0, dist_hi, v_hi, tv_hi, 0.0, -1, 0.0, 0.0, 0.0)
+                )
         return len(self.active_limits)
 
     def solve_joint_limits_delassus(
@@ -1448,9 +1517,10 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             for d in range(dof):
                 self.limit_dq[base + d] = self.aba_qdd[d]
             for r in range(l_cnt):
-                var g_rl = _limit_row_dot(self.active_limits[r], self.aba_qdd)
+                var g_rl = self._limit_row_dot_ws(self.active_limits[r], self.aba_qdd)
                 if r == l and g_rl < 1.0e-8:
-                    g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
+                    var r_li = self.active_limits[r].link_idx
+                    g_rl = (1.0 / max(0.05, art.links[r_li].inertia.mass)) if (r_li >= 0 and r_li < len(art.links)) else 1.0
                 self.delassus_ll[r * l_cnt + l] = g_rl
 
         var n_iters = max(1, pgs_iters)
@@ -1615,15 +1685,16 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             for d in range(dof):
                 self.limit_dq[base_l + d] = self.aba_qdd[d]
             for r in range(l_cnt):
-                var g_rl = _limit_row_dot(self.active_limits[r], self.aba_qdd)
+                var g_rl = self._limit_row_dot_ws(self.active_limits[r], self.aba_qdd)
                 if r == l and g_rl < 1.0e-8:
-                    g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
+                    var r_li = self.active_limits[r].link_idx
+                    g_rl = (1.0 / max(0.05, art.links[r_li].inertia.mass)) if (r_li >= 0 and r_li < len(art.links)) else 1.0
                 self.delassus_ll[r * l_cnt + l] = g_rl
             # Exact symmetry: (J_c M^{-1} J_l^T)[c, l] == (J_l M^{-1} J_c^T)[l, c] == J_l . contact_dq[c]
             for c in range(k):
-                self.delassus_lcn[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_n, c * dof)
-                self.delassus_lct1[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_t1, c * dof)
-                self.delassus_lct2[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_t2, c * dof)
+                self.delassus_lcn[l * k + c] = self._limit_row_dot_ws(lim_l, self.contact_dq_n, c * dof)
+                self.delassus_lct1[l * k + c] = self._limit_row_dot_ws(lim_l, self.contact_dq_t1, c * dof)
+                self.delassus_lct2[l * k + c] = self._limit_row_dot_ws(lim_l, self.contact_dq_t2, c * dof)
 
         # 1.5. Warm-start PGS impulses from previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`
         var n_prev_warm = len(self.warm_prev_keys)
