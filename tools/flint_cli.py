@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import hmac
 import json
 import os
 import platform
@@ -1148,6 +1149,7 @@ PROJECT_TEMPLATES = (
     "studio-game",
     "multiplayer-sandbox",
     "plugin-kit",
+    "mod-wasm",
 )
 PUBLISH_TARGETS = ("web", "pwa", "steamdeck", "appimage", "flatpak", "itch", "windows", "macos", "server")
 
@@ -1158,10 +1160,11 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "run", "handler": "native", "category": "Project & Workflow", "usage": "run [--fast|-O1] [--project <dir>] [-- <args>]", "summary": "Build and run a Flint game project incrementally"},
     {"name": "test", "handler": "native", "category": "Project & Workflow", "usage": "test [unit|e2e|v5|studio|--check-orphans|--project <dir>]", "summary": "Run engine or project verification suites"},
     {"name": "pkg", "handler": "native", "category": "Project & Workflow", "usage": "pkg <add|remove|install|list|verify|search|init>", "summary": "Manage pure-Mojo Flint Kits & transitive dependencies"},
+    {"name": "mod", "handler": "native", "category": "Project & Workflow", "usage": "mod <new|inspect|sign|verify> [args]", "summary": "Scaffold, inspect, sign & verify sandboxed Wasm 2.0 .flmod mods"},
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
     {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
-    {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd]", "summary": "Run deterministic pure-Mojo binary decoder fuzzer"},
+    {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd|wasm]", "summary": "Run deterministic pure-Mojo binary decoder & Wasm JIT fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
     {"name": "crash", "handler": "native", "category": "Toolchain & CI", "usage": "crash symbolize <crash_log> [--binary PATH] [--symbols-dir PATH] [--json]", "summary": "Symbolize Flint crash logs against ELF binaries or split debug archives"},
     {"name": "toml-get", "handler": "native", "category": "Toolchain & CI", "usage": "toml-get <flint.toml> <section> <key>", "summary": "Query typed fields from flint.toml"},
@@ -2585,6 +2588,130 @@ def _template_files(
             ),
         }
 
+    if template == "mod-wasm":
+        mod_id = f"com.flint.{kebab}"
+        mod_toml = (
+            "[mod]\n"
+            f'mod_id = "{mod_id}"\n'
+            'version = "0.1.0"\n'
+            'capabilities = ["ecs_read", "events", "log"]\n'
+            "fuel_limit = 50000\n"
+            "max_events = 64\n"
+            "max_spawns = 16\n"
+            "max_memory_pages = 4\n"
+            'wasm_path = "build/mod.wasm"\n'
+            'signature = ""\n'
+        )
+        wat_src = (
+            f";; {title} — Flint Engine Sandboxed Wasm 2.0 Mod (WAT)\n"
+            ";; Compile with: wat2wasm src/mod.wat -o build/mod.wasm\n"
+            "(module\n"
+            '  (import "env" "flint_get_time" (func $flint_get_time (result f64)))\n'
+            '  (import "env" "flint_ecs_entity_count" (func $flint_ecs_entity_count (result i32)))\n'
+            '  (import "env" "flint_emit_event" (func $flint_emit_event (param i32 f64) (result i32)))\n'
+            '  (import "env" "flint_log" (func $flint_log (param i32 i32) (result i32)))\n\n'
+            '  (memory (export "memory") 1 4)\n'
+            '  (data (i32.const 0) "Flint Wasm mod initialized")\n\n'
+            '  (func (export "on_init") (result i32)\n'
+            "    (drop (call $flint_log (i32.const 0) (i32.const 26)))\n"
+            "    (call $flint_ecs_entity_count)\n"
+            "  )\n\n"
+            '  (func (export "on_tick") (param $tick i32) (result i32)\n'
+            "    (local $t f64)\n"
+            "    (local.set $t (call $flint_get_time))\n"
+            "    (drop (call $flint_emit_event (local.get $tick) (local.get $t)))\n"
+            "    (i32.add (local.get $tick) (i32.const 1))\n"
+            "  )\n"
+            ")\n"
+        )
+        cargo_toml = (
+            "[package]\n"
+            f'name = "{slug}"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            "[lib]\n"
+            'crate-type = ["cdylib"]\n\n'
+            "[profile.release]\n"
+            'opt-level = "z"\n'
+            "lto = true\n"
+            'panic = "abort"\n'
+        )
+        rust_lib = (
+            f"//! {title} — Flint Engine Sandboxed Wasm 2.0 Mod (Rust wasm32-unknown-unknown)\n"
+            "//!\n"
+            "//! Build with:\n"
+            "//!   rustup target add wasm32-unknown-unknown\n"
+            "//!   cargo build --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --release\n"
+            f"//!   cp rust/target/wasm32-unknown-unknown/release/{slug}.wasm build/mod.wasm\n\n"
+            "#![no_std]\n\n"
+            'extern "C" {\n'
+            "    fn flint_get_time() -> f64;\n"
+            "    fn flint_ecs_entity_count() -> i32;\n"
+            "    fn flint_emit_event(event_id: i32, payload: f64) -> i32;\n"
+            "    fn flint_log(ptr: i32, len: i32) -> i32;\n"
+            "}\n\n"
+            'static INIT_MSG: &[u8] = b"Flint Rust Wasm mod initialized";\n\n'
+            "#[no_mangle]\n"
+            'pub extern "C" fn on_init() -> i32 {\n'
+            "    unsafe {\n"
+            "        flint_log(INIT_MSG.as_ptr() as i32, INIT_MSG.len() as i32);\n"
+            "        flint_ecs_entity_count()\n"
+            "    }\n"
+            "}\n\n"
+            "#[no_mangle]\n"
+            'pub extern "C" fn on_tick(tick: i32) -> i32 {\n'
+            "    unsafe {\n"
+            "        let t = flint_get_time();\n"
+            "        flint_emit_event(tick, t);\n"
+            "    }\n"
+            "    tick.wrapping_add(1)\n"
+            "}\n\n"
+            "#[panic_handler]\n"
+            "fn panic(_info: &core::panic::PanicInfo) -> ! {\n"
+            "    core::arch::wasm32::unreachable()\n"
+            "}\n"
+        )
+        build_sh = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "mkdir -p build\n"
+            'if command -v wat2wasm >/dev/null 2>&1; then\n'
+            '    wat2wasm src/mod.wat -o build/mod.wasm\n'
+            '    echo "[mod] Compiled src/mod.wat -> build/mod.wasm"\n'
+            'elif command -v cargo >/dev/null 2>&1; then\n'
+            '    cargo build --manifest-path rust/Cargo.toml --target wasm32-unknown-unknown --release\n'
+            f'    cp "rust/target/wasm32-unknown-unknown/release/{slug}.wasm" build/mod.wasm\n'
+            '    echo "[mod] Compiled rust/src/lib.rs -> build/mod.wasm"\n'
+            "else\n"
+            '    echo "[mod] Install wat2wasm (wabt) or Rust wasm32-unknown-unknown to recompile build/mod.wasm." >&2\n'
+            "    exit 1\n"
+            "fi\n"
+        )
+        return {
+            **common,
+            "flint.toml": base_toml,
+            "flint_mod.toml": mod_toml,
+            "src/mod.wat": wat_src,
+            "rust/Cargo.toml": cargo_toml,
+            "rust/src/lib.rs": rust_lib,
+            "tools/build_mod.sh": build_sh,
+            "README.md": (
+                f"# {title}\n\n"
+                "Sandboxed WebAssembly 2.0 mod project for **Flint Engine** (`mod-wasm` template).\n\n"
+                "## Quick Start\n"
+                "```bash\n"
+                "# 1. Inspect starter Wasm exports, imports & required capabilities\n"
+                "flint mod inspect flint_mod.toml\n\n"
+                "# 2. Rebuild from WAT (wat2wasm) or Rust (wasm32-unknown-unknown)\n"
+                "bash tools/build_mod.sh\n\n"
+                "# 3. Sign & pack into a verified .flmod container (Ed25519 or HMAC-SHA256)\n"
+                "flint mod sign flint_mod.toml --key dev-secret --out build/mod.flmod --update-manifest\n\n"
+                "# 4. Verify signature, Wasm validity & capability policy\n"
+                "flint mod verify build/mod.flmod --key dev-secret\n"
+                "```\n"
+            ),
+        }
+
     # plugin-kit
     entry_rel = f"src/{slug}/plugin.mojo"
     pkg_toml = (
@@ -2648,6 +2775,8 @@ def _ide_and_mcp_files(project_name: str, template: str, sdk_root: Path, flint_v
         entry_file = "src/gameplay.mojo"
     elif template == "plugin-kit":
         entry_file = f"src/{_slugify(project_name)}/plugin.mojo"
+    elif template == "mod-wasm":
+        entry_file = "src/mod.wat"
 
     vscode_settings = json.dumps(
         {
@@ -2729,6 +2858,27 @@ def _ide_and_mcp_files(project_name: str, template: str, sdk_root: Path, flint_v
                 "label": "Flint: Doctor",
                 "type": "shell",
                 "command": "flint doctor --fix",
+                "group": "test",
+            },
+        ]
+    elif template == "mod-wasm":
+        tasks_list = [
+            {
+                "label": "Flint: Inspect Wasm Mod",
+                "type": "shell",
+                "command": "flint mod inspect flint_mod.toml",
+                "group": {"kind": "build", "isDefault": True},
+            },
+            {
+                "label": "Flint: Build Wasm Mod",
+                "type": "shell",
+                "command": "bash tools/build_mod.sh",
+                "group": "build",
+            },
+            {
+                "label": "Flint: Verify Wasm Mod",
+                "type": "shell",
+                "command": "flint mod verify flint_mod.toml",
                 "group": "test",
             },
         ]
@@ -2877,6 +3027,11 @@ def scaffold_project(
     for rel_path, content in sorted(files.items()):
         _write_text_file(resolved_dir / rel_path, content, executable=(rel_path.endswith(".sh")))
         created.append(rel_path)
+    if template == "mod-wasm":
+        starter_wasm = resolved_dir / "build" / "mod.wasm"
+        starter_wasm.parent.mkdir(parents=True, exist_ok=True)
+        starter_wasm.write_bytes(_build_starter_mod_wasm())
+        created.append("build/mod.wasm")
 
     return {
         "ok": True,
@@ -6567,7 +6722,7 @@ def _cmd_fuzz(argv: Sequence[str]) -> int:
     p.add_argument(
         "--target",
         default="all",
-        choices=("all", "flpk", "b3dm", "webp", "mp4", "dxf", "net", "exr", "glb", "usd"),
+        choices=("all", "flpk", "b3dm", "webp", "mp4", "dxf", "net", "exr", "glb", "usd", "wasm"),
         help="Decoder target to fuzz (default: all).",
     )
     p.add_argument("--opt", default="-O3", choices=("-O0", "-O1", "-O2", "-O3"), help="Mojo optimization level.")
@@ -7119,6 +7274,790 @@ def _cmd_crash(argv: Sequence[str]) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Sandboxed Wasm 2.0 Mod Authoring SDK (`flint mod <new|inspect|sign|verify>`)
+# Wire-compatible with `src/flint/app/mod_sandbox.mojo` (`FLMD` v1 + `flmod.v2`)
+# ---------------------------------------------------------------------------
+
+_FLMOD_MAGIC = 0x444D4C46  # "FLMD" little-endian
+_FLMOD_VERSION = 1
+
+_MOD_CAP_MAP: Dict[str, int] = {
+    "none": 0,
+    "ecs_read": 1 << 0,
+    "events": 1 << 1,
+    "ecs_write": 1 << 2,
+    "ui": 1 << 3,
+    "log": 1 << 4,
+    "all": 0x1F,
+}
+
+_MOD_HOST_REQUIRED_CAP: Dict[str, str] = {
+    "flint_get_time": "ecs_read",
+    "flint_ecs_entity_count": "ecs_read",
+    "flint_ecs_entity_handle": "ecs_read",
+    "flint_ecs_read_f32": "ecs_read",
+    "flint_ecs_read_i32": "ecs_read",
+    "flint_ecs_write_f32": "ecs_write",
+    "flint_ecs_write_i32": "ecs_write",
+    "flint_ecs_spawn": "ecs_write",
+    "flint_ecs_despawn": "ecs_write",
+    "flint_emit_event": "events",
+    "flint_ui_draw_label": "ui",
+    "flint_log": "log",
+}
+
+_WASM_VALTYPE_NAMES: Dict[int, str] = {
+    0x7F: "i32",
+    0x7E: "i64",
+    0x7D: "f32",
+    0x7C: "f64",
+    0x7B: "v128",
+    0x70: "funcref",
+    0x6F: "externref",
+}
+
+_WASM_KIND_NAMES: Dict[int, str] = {
+    0x00: "func",
+    0x01: "table",
+    0x02: "memory",
+    0x03: "global",
+}
+
+
+def _wasm_uleb_encode(val: int) -> bytes:
+    out = bytearray()
+    v = int(val)
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _wasm_uleb_decode(buf: bytes, off: int) -> Tuple[int, int]:
+    res = 0
+    shift = 0
+    n = len(buf)
+    while off < n and shift < 35:
+        b = buf[off]
+        off += 1
+        res |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return res, off
+        shift += 7
+    raise ValueError("Truncated or malformed Wasm ULEB128 integer")
+
+
+def _wasm_read_name(buf: bytes, off: int) -> Tuple[str, int]:
+    length, off = _wasm_uleb_decode(buf, off)
+    if off + length > len(buf):
+        raise ValueError("Truncated Wasm UTF-8 name")
+    return buf[off : off + length].decode("utf-8", errors="replace"), off + length
+
+
+def _build_starter_mod_wasm() -> bytes:
+    """Builds a minimal valid Wasm 2.0 binary exporting `memory`, `on_init() -> i32`, and `on_tick(i32) -> i32`."""
+    def sec(sec_id: int, payload: bytes) -> bytes:
+        return bytes([sec_id]) + _wasm_uleb_encode(len(payload)) + payload
+
+    def enc_name(s: str) -> bytes:
+        raw = s.encode("utf-8")
+        return _wasm_uleb_encode(len(raw)) + raw
+
+    # Type section: [0]: () -> i32, [1]: (i32) -> i32
+    tsec = bytes([2, 0x60, 0, 1, 0x7F, 0x60, 1, 0x7F, 1, 0x7F])
+    # Import section: env.flint_ecs_entity_count : func type 0
+    isec = bytes([1]) + enc_name("env") + enc_name("flint_ecs_entity_count") + bytes([0x00, 0x00])
+    # Function section: 2 defined functions (types 0, 1)
+    fsec = bytes([2, 0x00, 0x01])
+    # Memory section: min=1, max=4 pages
+    msec = bytes([1, 0x01, 0x01, 0x04])
+    # Export section: memory (0), on_init (func 1), on_tick (func 2)
+    esec = (
+        bytes([3])
+        + enc_name("memory") + bytes([0x02, 0x00])
+        + enc_name("on_init") + bytes([0x00, 0x01])
+        + enc_name("on_tick") + bytes([0x00, 0x02])
+    )
+    # Code section: body0 = call 0; end; body1 = local.get 0; i32.const 1; i32.add; end
+    body0 = bytes([0x00, 0x10, 0x00, 0x0B])
+    body1 = bytes([0x00, 0x20, 0x00, 0x41, 0x01, 0x6A, 0x0B])
+    csec = bytes([2]) + _wasm_uleb_encode(len(body0)) + body0 + _wasm_uleb_encode(len(body1)) + body1
+
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + sec(1, tsec)
+        + sec(2, isec)
+        + sec(3, fsec)
+        + sec(5, msec)
+        + sec(7, esec)
+        + sec(10, csec)
+    )
+
+
+def inspect_wasm_binary(wasm_bytes: bytes) -> Dict[str, Any]:
+    """Pure-Python Wasm 2.0 binary inspector (types, imports, exports, memory, required Flint caps)."""
+    if len(wasm_bytes) < 8 or wasm_bytes[:4] != b"\x00asm":
+        raise ValueError("Invalid Wasm binary magic (expected \\0asm)")
+    version = struct.unpack("<I", wasm_bytes[4:8])[0]
+    if version != 1:
+        raise ValueError(f"Unsupported Wasm binary version: {version}")
+
+    off = 8
+    n = len(wasm_bytes)
+    types: List[Dict[str, Any]] = []
+    imports: List[Dict[str, Any]] = []
+    func_type_indices: List[int] = []
+    import_func_types: List[int] = []
+    exports: List[Dict[str, Any]] = []
+    memories: List[Dict[str, Any]] = []
+    sections_seen: List[int] = []
+    code_bodies = 0
+
+    def _fmt_sig(tidx: int) -> str:
+        if 0 <= tidx < len(types):
+            t = types[tidx]
+            return f"({', '.join(t['params'])}) -> ({', '.join(t['results'])})"
+        return f"type[{tidx}]"
+
+    while off < n:
+        sec_id = wasm_bytes[off]
+        off += 1
+        sec_len, off = _wasm_uleb_decode(wasm_bytes, off)
+        sec_end = off + sec_len
+        if sec_end > n:
+            raise ValueError(f"Truncated Wasm section {sec_id}")
+        sections_seen.append(sec_id)
+        cur = off
+        if sec_id == 1:  # Type
+            count, cur = _wasm_uleb_decode(wasm_bytes, cur)
+            for _ in range(count):
+                if cur >= sec_end or wasm_bytes[cur] != 0x60:
+                    raise ValueError("Expected 0x60 functype tag in Type section")
+                cur += 1
+                np, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                params = [_WASM_VALTYPE_NAMES.get(wasm_bytes[cur + i], f"0x{wasm_bytes[cur + i]:02x}") for i in range(np)]
+                cur += np
+                nr, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                results = [_WASM_VALTYPE_NAMES.get(wasm_bytes[cur + i], f"0x{wasm_bytes[cur + i]:02x}") for i in range(nr)]
+                cur += nr
+                types.append({"params": params, "results": results})
+        elif sec_id == 2:  # Import
+            count, cur = _wasm_uleb_decode(wasm_bytes, cur)
+            for _ in range(count):
+                mod_name, cur = _wasm_read_name(wasm_bytes, cur)
+                field_name, cur = _wasm_read_name(wasm_bytes, cur)
+                kind = wasm_bytes[cur]
+                cur += 1
+                rec: Dict[str, Any] = {
+                    "module": mod_name,
+                    "name": field_name,
+                    "kind": _WASM_KIND_NAMES.get(kind, f"0x{kind:02x}"),
+                }
+                if kind == 0x00:
+                    tidx, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                    import_func_types.append(tidx)
+                    rec["type_idx"] = tidx
+                    rec["signature"] = _fmt_sig(tidx)
+                elif kind == 0x01:  # table
+                    cur += 1  # elemtype
+                    fl = wasm_bytes[cur]; cur += 1
+                    _, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                    if fl & 1:
+                        _, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                elif kind == 0x02:  # memory
+                    fl = wasm_bytes[cur]; cur += 1
+                    mn, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                    mx = None
+                    if fl & 1:
+                        mx, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                    rec["min_pages"] = mn
+                    rec["max_pages"] = mx
+                elif kind == 0x03:  # global
+                    cur += 2
+                if field_name in _MOD_HOST_REQUIRED_CAP:
+                    rec["required_cap"] = _MOD_HOST_REQUIRED_CAP[field_name]
+                imports.append(rec)
+        elif sec_id == 3:  # Function
+            count, cur = _wasm_uleb_decode(wasm_bytes, cur)
+            for _ in range(count):
+                tidx, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                func_type_indices.append(tidx)
+        elif sec_id == 5:  # Memory
+            count, cur = _wasm_uleb_decode(wasm_bytes, cur)
+            for _ in range(count):
+                fl = wasm_bytes[cur]; cur += 1
+                mn, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                mx = None
+                if fl & 1:
+                    mx, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                memories.append({"min_pages": mn, "max_pages": mx})
+        elif sec_id == 7:  # Export
+            count, cur = _wasm_uleb_decode(wasm_bytes, cur)
+            all_func_types = import_func_types + func_type_indices
+            for _ in range(count):
+                ename, cur = _wasm_read_name(wasm_bytes, cur)
+                kind = wasm_bytes[cur]; cur += 1
+                idx, cur = _wasm_uleb_decode(wasm_bytes, cur)
+                rec = {
+                    "name": ename,
+                    "kind": _WASM_KIND_NAMES.get(kind, f"0x{kind:02x}"),
+                    "index": idx,
+                }
+                if kind == 0x00 and 0 <= idx < len(all_func_types):
+                    rec["signature"] = _fmt_sig(all_func_types[idx])
+                exports.append(rec)
+        elif sec_id == 10:  # Code
+            code_bodies, cur = _wasm_uleb_decode(wasm_bytes, cur)
+        off = sec_end
+
+    req_caps = sorted({imp["required_cap"] for imp in imports if "required_cap" in imp})
+    return {
+        "valid_wasm": True,
+        "wasm_version": version,
+        "byte_length": len(wasm_bytes),
+        "sha256": hashlib.sha256(wasm_bytes).hexdigest(),
+        "sections": sections_seen,
+        "type_count": len(types),
+        "defined_func_count": len(func_type_indices),
+        "code_body_count": code_bodies,
+        "memories": memories,
+        "imports": imports,
+        "exports": exports,
+        "required_capabilities": req_caps,
+    }
+
+
+# Pure-Python RFC 8032 Ed25519 (stdlib-only, bit-identical to `flint.net.kex.ed25519_*`)
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if x % 2 != 0:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_B = (_ED_BX % _ED_P, _ED_BY % _ED_P, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_point_add(p1: Tuple[int, int, int, int], p2: Tuple[int, int, int, int]) -> Tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (2 * t1 * t2 * _ED_D) % _ED_P
+    d = (2 * z1 * z2) % _ED_P
+    e, f, g, h = (b - a) % _ED_P, (d - c) % _ED_P, (d + c) % _ED_P, (b + a) % _ED_P
+    return (e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P
+
+
+def _ed_scalar_mul(pt: Tuple[int, int, int, int], s: int) -> Tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    cur = pt
+    k = s % _ED_L
+    while k > 0:
+        if k & 1:
+            q = _ed_point_add(q, cur)
+        cur = _ed_point_add(cur, cur)
+        k >>= 1
+    return q
+
+
+def _ed_encode_point(pt: Tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, _ED_P - 2, _ED_P)
+    rx = (x * zi) % _ED_P
+    ry = (y * zi) % _ED_P
+    return (ry | ((rx & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode_point(enc: bytes) -> Optional[Tuple[int, int, int, int]]:
+    if len(enc) != 32:
+        return None
+    v = int.from_bytes(enc, "little")
+    y = v & ((1 << 255) - 1)
+    sign = (v >> 255) & 1
+    if y >= _ED_P:
+        return None
+    u = (y * y - 1) % _ED_P
+    vv = (_ED_D * y * y + 1) % _ED_P
+    x = pow((u * pow(vv, _ED_P - 2, _ED_P)) % _ED_P, (_ED_P + 3) // 8, _ED_P)
+    if (vv * x * x - u) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+        if (vv * x * x - u) % _ED_P != 0:
+            return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = _ED_P - x
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed25519_public_key(seed32: bytes) -> bytes:
+    h = hashlib.sha512(seed32).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _ed_encode_point(_ed_scalar_mul(_ED_B, a))
+
+
+def _ed25519_sign(seed32: bytes, msg: bytes) -> bytes:
+    h = hashlib.sha512(seed32).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    prefix = h[32:]
+    pub = _ed_encode_point(_ed_scalar_mul(_ED_B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % _ED_L
+    r_enc = _ed_encode_point(_ed_scalar_mul(_ED_B, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + msg).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def _ed25519_verify(pub32: bytes, msg: bytes, sig64: bytes) -> bool:
+    if len(pub32) != 32 or len(sig64) != 64:
+        return False
+    a_pt = _ed_decode_point(pub32)
+    r_pt = _ed_decode_point(sig64[:32])
+    s = int.from_bytes(sig64[32:], "little")
+    if a_pt is None or r_pt is None or s >= _ED_L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig64[:32] + pub32 + msg).digest(), "little") % _ED_L
+    lhs = _ed_scalar_mul(_ED_B, s)
+    rhs = _ed_point_add(r_pt, _ed_scalar_mul(a_pt, k))
+    return _ed_encode_point(lhs) == _ed_encode_point(rhs)
+
+
+def _caps_mask_from_value(val: Any) -> int:
+    if isinstance(val, int):
+        return val & 0x1F
+    if isinstance(val, str):
+        parts = [p.strip().lower() for p in val.split(",") if p.strip()]
+    elif isinstance(val, (list, tuple)):
+        parts = [str(p).strip().lower() for p in val if str(p).strip()]
+    else:
+        return 0
+    mask = 0
+    for p in parts:
+        if p.isdigit():
+            mask |= int(p)
+        elif p in _MOD_CAP_MAP:
+            mask |= _MOD_CAP_MAP[p]
+        else:
+            raise ValueError(f"Unknown mod capability '{p}'")
+    return mask & 0x1F
+
+
+def _caps_names_from_mask(mask: int) -> List[str]:
+    names: List[str] = []
+    for cap_name in ("ecs_read", "events", "ecs_write", "ui", "log"):
+        if mask & _MOD_CAP_MAP[cap_name]:
+            names.append(cap_name)
+    return names
+
+
+def _parse_flint_mod_toml(toml_path: Path) -> Dict[str, Any]:
+    text = toml_path.read_text(encoding="utf-8")
+    in_mod = False
+    raw: Dict[str, str] = {}
+    for line in text.splitlines():
+        s = line.split("#", 1)[0].strip()
+        if not s:
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            in_mod = s == "[mod]"
+            continue
+        if in_mod and "=" in s:
+            k, v = s.split("=", 1)
+            raw[k.strip()] = v.strip()
+
+    def _unquote(v: str, default: str = "") -> str:
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+            return v[1:-1]
+        return v or default
+
+    caps_raw = raw.get("capabilities", '["ecs_read"]')
+    if caps_raw.startswith("[") and caps_raw.endswith("]"):
+        caps_items = [_unquote(tok.strip()) for tok in caps_raw[1:-1].split(",") if tok.strip()]
+        granted_caps = _caps_mask_from_value(caps_items)
+    elif caps_raw.isdigit():
+        granted_caps = int(caps_raw) & 0x1F
+    else:
+        granted_caps = _caps_mask_from_value(_unquote(caps_raw))
+
+    return {
+        "mod_id": _unquote(raw.get("mod_id", '"mod"'), "mod"),
+        "version": _unquote(raw.get("version", '"0.1.0"'), "0.1.0"),
+        "granted_caps": granted_caps,
+        "fuel_limit": int(raw.get("fuel_limit", "50000")),
+        "max_events": int(raw.get("max_events", "64")),
+        "max_spawns": int(raw.get("max_spawns", "16")),
+        "max_memory_pages": int(raw.get("max_memory_pages", "16")),
+        "wasm_path": _unquote(raw.get("wasm_path", '"build/mod.wasm"'), "build/mod.wasm"),
+        "signature_hex": _unquote(raw.get("signature", '""'), ""),
+    }
+
+
+def _flmod_signing_payload(manifest: Dict[str, Any], wasm_bytes: bytes) -> str:
+    """Exact canonical `flmod.v2` signing payload matching `src/flint/app/mod_sandbox.mojo`."""
+    wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
+    return (
+        f"flmod.v2|{manifest['mod_id']}|{manifest['version']}|{int(manifest['granted_caps'])}"
+        f"|{int(manifest['fuel_limit'])}|{int(manifest['max_events'])}|{int(manifest['max_spawns'])}"
+        f"|{int(manifest['max_memory_pages'])}|{len(wasm_bytes)}|{wasm_sha256}"
+    )
+
+
+def _encode_flmod_package(manifest: Dict[str, Any], wasm_bytes: bytes) -> bytes:
+    """Exact binary `.flmod` v1 container matching `encode_flmod_package` in `mod_sandbox.mojo`."""
+    def put_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<I", len(b)) + b
+
+    return (
+        struct.pack("<IHH", _FLMOD_MAGIC, _FLMOD_VERSION, 0)
+        + put_str(str(manifest["mod_id"]))
+        + put_str(str(manifest["version"]))
+        + struct.pack(
+            "<IIIII",
+            int(manifest["granted_caps"]) & 0xFFFFFFFF,
+            int(manifest["fuel_limit"]) & 0xFFFFFFFF,
+            int(manifest["max_events"]) & 0xFFFFFFFF,
+            int(manifest["max_spawns"]) & 0xFFFFFFFF,
+            int(manifest["max_memory_pages"]) & 0xFFFFFFFF,
+        )
+        + put_str(str(manifest.get("signature_hex", "")))
+        + struct.pack("<I", len(wasm_bytes))
+        + wasm_bytes
+    )
+
+
+def _decode_flmod_package(pkg: bytes) -> Tuple[Dict[str, Any], bytes]:
+    """Exact binary `.flmod` v1 decoder matching `decode_flmod_package` in `mod_sandbox.mojo`."""
+    if len(pkg) < 8:
+        raise ValueError("flmod: truncated header")
+    magic, ver, _flags = struct.unpack("<IHH", pkg[:8])
+    if magic != _FLMOD_MAGIC or ver != _FLMOD_VERSION:
+        raise ValueError(f"flmod: bad magic/version (0x{magic:08x}, v{ver})")
+    off = 8
+
+    def get_str() -> str:
+        nonlocal off
+        if off + 4 > len(pkg):
+            raise ValueError("flmod: truncated string length")
+        slen = struct.unpack("<I", pkg[off : off + 4])[0]
+        off += 4
+        if off + slen > len(pkg):
+            raise ValueError("flmod: truncated string payload")
+        s = pkg[off : off + slen].decode("utf-8", errors="replace")
+        off += slen
+        return s
+
+    mod_id = get_str()
+    version = get_str()
+    if off + 20 > len(pkg):
+        raise ValueError("flmod: truncated manifest numeric fields")
+    caps, fuel, max_ev, max_sp, max_pg = struct.unpack("<IIIII", pkg[off : off + 20])
+    off += 20
+    sig = get_str()
+    if off + 4 > len(pkg):
+        raise ValueError("flmod: truncated wasm length")
+    wlen = struct.unpack("<I", pkg[off : off + 4])[0]
+    off += 4
+    if off + wlen > len(pkg):
+        raise ValueError("flmod: truncated wasm bytecode")
+    wasm_bytes = pkg[off : off + wlen]
+    manifest = {
+        "mod_id": mod_id,
+        "version": version,
+        "granted_caps": caps,
+        "fuel_limit": fuel,
+        "max_events": max_ev,
+        "max_spawns": max_sp,
+        "max_memory_pages": max_pg,
+        "signature_hex": sig,
+    }
+    return manifest, wasm_bytes
+
+
+def _load_mod_target(target: Path, wasm_override: Optional[Path] = None) -> Tuple[Optional[Dict[str, Any]], bytes, str]:
+    """Loads either a `.flmod` archive, a `flint_mod.toml` (or project dir), or a raw `.wasm` binary."""
+    p = target.resolve()
+    if p.is_dir():
+        cand = p / "flint_mod.toml"
+        if not cand.is_file():
+            raise FileNotFoundError(f"No flint_mod.toml found in directory: {p}")
+        p = cand
+    if not p.is_file():
+        raise FileNotFoundError(f"Mod path not found: {p}")
+    raw = p.read_bytes()
+    if p.suffix == ".flmod" or (len(raw) >= 4 and struct.unpack("<I", raw[:4])[0] == _FLMOD_MAGIC):
+        manifest, wasm_bytes = _decode_flmod_package(raw)
+        return manifest, wasm_bytes, "flmod"
+    if p.suffix == ".toml" or p.name == "flint_mod.toml":
+        manifest = _parse_flint_mod_toml(p)
+        wpath = wasm_override.resolve() if wasm_override else (p.parent / manifest["wasm_path"]).resolve()
+        if not wpath.is_file():
+            raise FileNotFoundError(f"Wasm binary referenced by {p} not found: {wpath}")
+        return manifest, wpath.read_bytes(), "manifest"
+    return None, raw, "wasm"
+
+
+def _cmd_mod(argv: Sequence[str]) -> int:
+    """Sandboxed Wasm 2.0 Mod Authoring SDK (`flint mod <new|inspect|sign|verify>`)."""
+    p = argparse.ArgumentParser(
+        prog="flint mod",
+        description="Scaffold, inspect, sign, and verify sandboxed Wasm 2.0 .flmod mods.",
+    )
+    sub = p.add_subparsers(dest="mod_action", required=True)
+
+    p_new = sub.add_parser("new", help="Scaffold a new Wasm 2.0 mod project (`mod-wasm` template).")
+    p_new.add_argument("directory", type=Path, help="Target directory for the new mod project.")
+    p_new.add_argument("--name", default="", help="Override mod display/package name.")
+    p_new.add_argument("--force", action="store_true", help="Allow scaffolding into a non-empty directory.")
+    p_new.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_ins = sub.add_parser("inspect", help="Inspect Wasm 2.0 exports, imports, memory & required Flint capabilities.")
+    p_ins.add_argument("target", type=Path, help="Path to .wasm, .flmod, flint_mod.toml, or mod directory.")
+    p_ins.add_argument("--wasm", type=Path, default=None, help="Override Wasm file when inspecting flint_mod.toml.")
+    p_ins.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_sign = sub.add_parser("sign", help="Sign a Wasm mod manifest (Ed25519 or HMAC-SHA256) and optionally pack .flmod.")
+    p_sign.add_argument("target", type=Path, help="Path to flint_mod.toml, mod directory, or .wasm.")
+    p_sign.add_argument("--wasm", type=Path, default=None, help="Override .wasm path.")
+    p_sign.add_argument("--key", default="", help="HMAC-SHA256 signing secret key.")
+    p_sign.add_argument("--key-env", default="", help="Environment variable holding HMAC-SHA256 secret key.")
+    p_sign.add_argument("--ed25519-seed-hex", default="", help="64-hex (32-byte) RFC 8032 Ed25519 signing seed.")
+    p_sign.add_argument("--out", type=Path, default=None, help="Write packed signed .flmod binary package.")
+    p_sign.add_argument("--update-manifest", action="store_true", help="Write computed signature back into flint_mod.toml.")
+    p_sign.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_ver = sub.add_parser("verify", help="Verify .flmod or flint_mod.toml + .wasm signature, structure & capabilities.")
+    p_ver.add_argument("target", type=Path, help="Path to .flmod, flint_mod.toml, or mod directory.")
+    p_ver.add_argument("--wasm", type=Path, default=None, help="Override .wasm path when verifying flint_mod.toml.")
+    p_ver.add_argument("--key", default="", help="HMAC-SHA256 verification key.")
+    p_ver.add_argument("--key-env", default="", help="Environment variable holding HMAC-SHA256 verification key.")
+    p_ver.add_argument("--ed25519-pubkey-hex", default="", help="64-hex (32-byte) RFC 8032 Ed25519 public key.")
+    p_ver.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    args = p.parse_args(argv)
+
+    if args.mod_action == "new":
+        try:
+            rep = scaffold_project(
+                args.directory,
+                template="mod-wasm",
+                name=args.name,
+                force=args.force,
+            )
+            rep["command"] = "mod new"
+        except (ValueError, FileExistsError, OSError) as exc:
+            sys.stderr.write(f"[flint mod new] ERROR: {exc}\n")
+            return 1
+        if args.json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(f"[flint mod new] Scaffolded Wasm 2.0 mod '{rep['name']}' at {rep['project_dir']}")
+            for rel in rep["created_files"]:
+                print(f"  + {rel}")
+        return 0
+
+    if args.mod_action == "inspect":
+        try:
+            manifest, wasm_bytes, kind = _load_mod_target(args.target, args.wasm)
+            info = inspect_wasm_binary(wasm_bytes)
+        except Exception as exc:
+            sys.stderr.write(f"[flint mod inspect] ERROR: {exc}\n")
+            return 1
+        payload: Dict[str, Any] = {"ok": True, "source_kind": kind, "target": str(args.target), "wasm": info}
+        if manifest is not None:
+            sig = manifest.get("signature_hex", "")
+            scheme = "ed25519" if sig.startswith("ed25519:") else ("hmac-sha256" if len(sig) == 64 else "unsigned")
+            payload["manifest"] = {
+                **manifest,
+                "capabilities": _caps_names_from_mask(int(manifest["granted_caps"])),
+                "signature_scheme": scheme,
+            }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"[flint mod inspect] {args.target} ({kind}, {info['byte_length']} B, sha256={info['sha256'][:16]}...)")
+            if manifest is not None:
+                print(
+                    f"  manifest: {manifest['mod_id']}@{manifest['version']} "
+                    f"caps={payload['manifest']['capabilities']} fuel={manifest['fuel_limit']} "
+                    f"mem_pages<={manifest['max_memory_pages']} sig={payload['manifest']['signature_scheme']}"
+                )
+            print(f"  imports ({len(info['imports'])}):")
+            for imp in info["imports"]:
+                cap_note = f" [requires {imp['required_cap']}]" if "required_cap" in imp else ""
+                print(f"    - {imp['module']}.{imp['name']} ({imp['kind']} {imp.get('signature', '')}){cap_note}")
+            print(f"  exports ({len(info['exports'])}):")
+            for exp in info["exports"]:
+                print(f"    - {exp['name']} ({exp['kind']} #{exp['index']} {exp.get('signature', '')})")
+        return 0
+
+    if args.mod_action == "sign":
+        try:
+            manifest, wasm_bytes, kind = _load_mod_target(args.target, args.wasm)
+            if manifest is None:
+                manifest = {
+                    "mod_id": f"com.flint.{_kebabify(args.target.stem)}",
+                    "version": "0.1.0",
+                    "granted_caps": _MOD_CAP_MAP["ecs_read"],
+                    "fuel_limit": 50000,
+                    "max_events": 64,
+                    "max_spawns": 16,
+                    "max_memory_pages": 16,
+                    "signature_hex": "",
+                }
+            _ = inspect_wasm_binary(wasm_bytes)
+            signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
+            pub_hex = ""
+            if args.ed25519_seed_hex:
+                seed_bytes = bytes.fromhex(args.ed25519_seed_hex.strip())
+                if len(seed_bytes) != 32:
+                    raise ValueError("--ed25519-seed-hex must decode to exactly 32 bytes (64 hex chars)")
+                sig_bytes = _ed25519_sign(seed_bytes, signing_payload.encode("utf-8"))
+                pub_hex = _ed25519_public_key(seed_bytes).hex()
+                sig_hex = "ed25519:" + sig_bytes.hex()
+                scheme = "ed25519"
+            else:
+                secret = args.key or (os.environ.get(args.key_env, "") if args.key_env else "")
+                if not secret:
+                    raise ValueError("Provide --ed25519-seed-hex, --key <secret>, or --key-env <VAR>")
+                sig_hex = hmac.new(secret.encode("utf-8"), signing_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+                scheme = "hmac-sha256"
+
+            manifest["signature_hex"] = sig_hex
+            if args.update_manifest:
+                mpath = args.target / "flint_mod.toml" if args.target.is_dir() else args.target
+                if mpath.is_file() and mpath.suffix == ".toml":
+                    lines = mpath.read_text(encoding="utf-8").splitlines()
+                    replaced = False
+                    for idx_l, ln in enumerate(lines):
+                        if ln.strip().startswith("signature") and "=" in ln:
+                            lines[idx_l] = f'signature = "{sig_hex}"'
+                            replaced = True
+                            break
+                    if not replaced:
+                        lines.append(f'signature = "{sig_hex}"')
+                    mpath.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            out_flmod = ""
+            if args.out is not None:
+                pkg = _encode_flmod_package(manifest, wasm_bytes)
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_bytes(pkg)
+                out_flmod = str(args.out.resolve())
+        except Exception as exc:
+            sys.stderr.write(f"[flint mod sign] ERROR: {exc}\n")
+            return 1
+
+        res: Dict[str, Any] = {
+            "ok": True,
+            "scheme": scheme,
+            "mod_id": manifest["mod_id"],
+            "version": manifest["version"],
+            "signature": sig_hex,
+            "wasm_sha256": hashlib.sha256(wasm_bytes).hexdigest(),
+        }
+        if pub_hex:
+            res["ed25519_public_key_hex"] = pub_hex
+        if out_flmod:
+            res["flmod_path"] = out_flmod
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[flint mod sign] Signed {manifest['mod_id']}@{manifest['version']} ({scheme})")
+            print(f"  signature: {sig_hex}")
+            if pub_hex:
+                print(f"  ed25519_public_key_hex: {pub_hex}")
+            if out_flmod:
+                print(f"  packed: {out_flmod}")
+        return 0
+
+    # verify
+    try:
+        manifest, wasm_bytes, kind = _load_mod_target(args.target, args.wasm)
+        if manifest is None:
+            raise ValueError("Verification requires a .flmod package or flint_mod.toml manifest")
+        info = inspect_wasm_binary(wasm_bytes)
+        sig_hex = str(manifest.get("signature_hex", ""))
+        signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
+        sig_ok = False
+        scheme = "unsigned"
+        reason = ""
+        if sig_hex.startswith("ed25519:"):
+            scheme = "ed25519"
+            if not args.ed25519_pubkey_hex:
+                reason = "missing --ed25519-pubkey-hex for Ed25519-signed mod"
+            else:
+                pub = bytes.fromhex(args.ed25519_pubkey_hex.strip())
+                sig_raw = bytes.fromhex(sig_hex[8:])
+                sig_ok = _ed25519_verify(pub, signing_payload.encode("utf-8"), sig_raw)
+                if not sig_ok:
+                    reason = "Ed25519 signature verification failed"
+        elif len(sig_hex) == 64:
+            scheme = "hmac-sha256"
+            secret = args.key or (os.environ.get(args.key_env, "") if args.key_env else "")
+            if not secret:
+                reason = "missing --key or --key-env for HMAC-SHA256-signed mod"
+            else:
+                expected = hmac.new(secret.encode("utf-8"), signing_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+                sig_ok = hmac.compare_digest(sig_hex.lower(), expected.lower())
+                if not sig_ok:
+                    reason = "HMAC-SHA256 signature mismatch"
+        else:
+            reason = "mod manifest is unsigned (fail-closed)"
+
+        granted_caps = int(manifest["granted_caps"])
+        missing_caps = [c for c in info["required_capabilities"] if (granted_caps & _MOD_CAP_MAP[c]) == 0]
+        caps_ok = len(missing_caps) == 0
+        ok = sig_ok and caps_ok
+        if sig_ok and not caps_ok:
+            reason = f"Wasm imports require ungranted capabilities: {', '.join(missing_caps)}"
+    except Exception as exc:
+        sys.stderr.write(f"[flint mod verify] ERROR: {exc}\n")
+        return 1
+
+    out_obj = {
+        "ok": ok,
+        "source_kind": kind,
+        "mod_id": manifest["mod_id"],
+        "version": manifest["version"],
+        "scheme": scheme,
+        "signature_valid": sig_ok,
+        "capabilities_valid": caps_ok,
+        "missing_capabilities": missing_caps,
+        "wasm_sha256": info["sha256"],
+        "reason": reason,
+    }
+    if args.json:
+        print(json.dumps(out_obj, indent=2))
+    elif ok:
+        print(f"[flint mod verify] PASS {manifest['mod_id']}@{manifest['version']} ({scheme}, caps={_caps_names_from_mask(granted_caps)})")
+    else:
+        sys.stderr.write(f"[flint mod verify] FAIL {manifest['mod_id']}@{manifest['version']}: {reason}\n")
+    return 0 if ok else 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -7141,6 +8080,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_test(rest)
         if sub == "pkg":
             return _cmd_pkg(rest)
+        if sub == "mod":
+            return _cmd_mod(rest)
         if sub == "publish":
             return _cmd_publish(rest)
         if sub == "ci-plan":

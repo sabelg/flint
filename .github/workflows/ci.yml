@@ -4,10 +4,16 @@ on:
   push:
     branches: [main, v5]
   pull_request:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       full_gate:
         description: "Also run the full `tools/flint.sh gate` on the self-hosted GPU runner"
+        type: boolean
+        default: false
+      run_soak_fuzz:
+        description: "Run the extended 2,000-iteration soak + Wasm/decoder fuzz job"
         type: boolean
         default: false
 
@@ -26,6 +32,7 @@ jobs:
     env:
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
+      FLINT_STRICT_GOLDEN: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -99,6 +106,7 @@ jobs:
     env:
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
+      FLINT_STRICT_GOLDEN: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -138,6 +146,12 @@ jobs:
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
+      - name: Run x86_64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
+        run: |
+          mkdir -p build
+          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-test
+          ./build/flint-v6-wasm-jit-test
+
       - name: Run CPU-only CI subset
         run: bash tools/ci.sh --no-studio
 
@@ -160,6 +174,7 @@ jobs:
     env:
       FLINT_CI_JOBS: "4"
       FLINT_USE_MOJOPKG: "1"
+      FLINT_STRICT_GOLDEN: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -374,7 +389,7 @@ jobs:
         run: pixi install
 
       - name: Setup Android SDK build-tools (aapt2, zipalign, apksigner) & Android NDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
           packages: "build-tools;34.0.0 platforms;android-34"
 
@@ -571,6 +586,9 @@ jobs:
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
+          # Compile and run Apple Silicon ARM64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
+          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
+          ./build/flint-v6-wasm-jit-macos
           # Exercise live CocoaWindow + MacOsAudioUnitSink + MoltenVK attach_macos_surface + SwapchainSurface on macOS
           cat << 'EOF' > build/macos_platform_compile_smoke.mojo
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
@@ -852,6 +870,85 @@ jobs:
           path: |
             build/flint_spark_win_smoke.png
             build/flint-studio-win.exe
+          if-no-files-found: ignore
+
+  arm64-linux-jit:
+    name: ARM64 Linux W^X Wasm 2.0 JIT (-O3 --Werror)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (Linux aarch64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain (aarch64)
+        run: pixi install
+
+      - name: Build & run ARM64 Pure-Mojo Wasm 2.0 W^X JIT suite (-O3 --Werror)
+        run: |
+          mkdir -p build
+          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-arm64
+          ./build/flint-v6-wasm-jit-arm64
+
+      - name: Run ARM64 Wasm Parser/Validator/JIT Fuzzer (64 iters)
+        run: |
+          pixi run mojo build tools/fuzz_tool.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/fuzz_tool_arm64
+          ./build/fuzz_tool_arm64 --target wasm --iters 64
+
+  nightly-soak-fuzz:
+    name: Nightly Soak & 10-Target Fuzz (--iters 2000, incl. wasm)
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_soak_fuzz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Run 2,000-iteration Pure-Mojo Fuzz Soak across all 10 targets (including wasm)
+        run: |
+          mkdir -p build/ci-logs
+          FLINT_FUZZ_REQUIRE_CORPUS=1 python3 tools/flint_cli.py fuzz --iters 2000 --target all --opt -O3 | tee build/ci-logs/nightly_fuzz_2000.log
+
+      - name: Run x86_64 Wasm 2.0 W^X JIT Differential & Benchmark Suite (-O3 --Werror)
+        run: |
+          mkdir -p build
+          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-nightly
+          ./build/flint-v6-wasm-jit-nightly
+
+      - name: Upload nightly soak logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-logs-nightly-soak-fuzz
+          path: build/ci-logs/
           if-no-files-found: ignore
 
   gate:

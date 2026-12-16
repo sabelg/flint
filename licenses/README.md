@@ -80,6 +80,10 @@ Model weights are obtained separately. The Klein Base 9B checkpoint is subject t
 
 `src/flint/studio/render_reel.mojo`, `src/flint/studio/exploded_view.mojo`, `src/flint/studio/motion_prep.mojo`, and `.agents/skills/flint-3d-reel/SKILL.md` are 100% pure-Mojo clean-room adaptations of workflows and techniques from [Moh4696/open-3d-skills](https://github.com/Moh4696/open-3d-skills) (MIT License): 4-pass 3D product render reels and reference beat-sheet analysis, staged exploded-view mechanical explainers with x-ray shells, section cuts and non-overlapping side-margin leader-line callouts, edge-unmixing chroma-plate alpha keying with Safari-compatible stacked-alpha packing, and pairwise loop-point seam detection. No Node/Three.js/OpenCV/Playwright/FFmpeg dependencies are bundled.
 
+## clever-wasm
+
+`src/flint/wasm_jit/` (`types.mojo`, `exec_mem.mojo`, `arm64.mojo`, `x86_64.mojo`) and the native W^X JIT integration in `src/flint/app/mod_sandbox.mojo` are 100% pure-Mojo clean-room implementations whose single-pass WebAssembly 2.0 JIT architecture is inspired by [cleverlang/clever-wasm](https://github.com/cleverlang/clever-wasm), licensed under the **Apache License, Version 2.0 with LLVM Exceptions**. No upstream code, C/C++ wrapper libraries, or external JIT runtimes are bundled.
+
 ## SmartImposter
 
 `src/flint/render/octa_impostor.mojo`, `src/flint/procedural/fluvial_erosion.mojo`, and `src/flint/procedural/forest_succession.mojo` are 100% pure-Mojo clean-room adaptations of algorithms from [SamG-Coder/SmartImposter](https://github.com/SamG-Coder/SmartImposter) (MIT License): hemi-octahedral parallax impostor baking (albedo+AO, normal+spread, depth+coverage) with finite-shell ray-marching and coherent stochastic LOD dissolve, Braun & Willett (2013) / Cordonnier et al. (2016) priority-flood tectonic uplift & implicit stream-power fluvial erosion with Chaikin river extraction, and 8-biome seed-dispersal forest succession. No Rust, C++, or NVIDIA NGX/DLSS SDK dependencies are bundled.

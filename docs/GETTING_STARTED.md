@@ -4,14 +4,22 @@ From a fresh checkout (or Linux SDK tarball) to a running 3D sketch, a Flint Stu
 
 ## 1. Requirements
 
-- **Linux, x86_64 or aarch64.** `pixi.toml` only lists `linux-64` and `linux-aarch64`. Windows is
-  reached through a WSL2 bundle (see [Packaging](#7-packaging)); browser `<flint-stage>` WebGL2/WASM
-  bundles reach macOS, Windows, and mobile visitors with zero install.
+- **Linux (`x86_64` or `aarch64`), macOS (`arm64` Apple Silicon), or Windows (`x86_64`).**
+  `pixi.toml` pins `linux-64`, `linux-aarch64`, and `osx-arm64`; Windows supports native Mojo SDK builds
+  (`Win32Window` + WASAPI + Vulkan 1.3) as well as WSL2 release bundles. Mobile targets ship via
+  `flint publish` / `flint_pkg.py` (Android APK & iOS IPA), and browser `<flint-stage>` WebGL2/WebGPU/WASM
+  bundles run everywhere with zero install.
 - **[Pixi](https://pixi.sh)**, which installs Mojo `>=1.2,<1.3` and `max-core` (used by `flint.ml`
   for GPU kernels). A `mojo` 1.2 on `PATH`, or `MOJO=/path/to/mojo`, also works.
-- **Optional:** a Wayland or X11 session (or a text console for DRM/KMS) for windows, a Vulkan
-  driver for the GPU renderer, PulseAudio/PipeWire or ALSA for sound. Without them Flint runs
-  headless and renders with the CPU `SimdCanvas` (render tier 0).
+- **Optional:** a Wayland/X11/DRM-KMS display on Linux (or Cocoa/MoltenVK on macOS, Win32 on Windows),
+  a Vulkan 1.3 driver for the GPU renderer, and PulseAudio/PipeWire/ALSA/CoreAudio/WASAPI for sound.
+  Without a display or GPU, Flint runs headless and renders with the CPU `SimdCanvas` (render tier 0).
+- **Wasm 2.0 Mod JIT:** Linux (`x86_64`/`aarch64`) and macOS (`arm64`) automatically accelerate signed
+  `.flmod` WebAssembly mods through Flint's Pure-Mojo W^X native JIT (`flint.wasm_jit`); see
+  [MOD_AUTHORING_SDK.md](MOD_AUTHORING_SDK.md).
+
+> Want a guided end-to-end build? Follow [FIRST_3D_GAME_15MIN.md](FIRST_3D_GAME_15MIN.md) to go from
+> `flint new` to a playable, hot-reloading, packaged 3D game in 15 minutes.
 
 ## 2. Install the global `flint` CLI & check prerequisites
 
@@ -61,7 +69,7 @@ Every build uses `-O3 --fp-mode contract=off --Werror`. `FLINT_WERROR=0` and
 
 ## 3. Create a project (`flint new --template`)
 
-`flint new` scaffolds 5 compiling pure-Mojo templates — every template auto-generates VS Code (`.vscode/settings.json`, `.vscode/tasks.json`), Zed (`.zed/settings.json`), TurboMojo (`.turbomojo.toml`), and AI agent MCP (`.mcp.json`) workspace configs:
+`flint new` scaffolds 6 compiling templates — every template auto-generates VS Code (`.vscode/settings.json`, `.vscode/tasks.json`), Zed (`.zed/settings.json`), TurboMojo (`.turbomojo.toml`), and AI agent MCP (`.mcp.json`) workspace configs:
 
 ```bash
 flint new ../my-sketch --template sketch                 # Creative 3D Stage3D sketch + F6 tweaks
@@ -69,6 +77,7 @@ flint new ../my-web --template web-interactive           # Dual-target Vulkan + 
 flint new ../my-game --template studio-game              # Full EngineApp + v2 .flscn + hot-reloadable gameplay.so
 flint new ../my-arena --template multiplayer-sandbox     # 2-peer GGPO RollbackSession + VirtualNetSim
 flint new ../my-kit --template plugin-kit                # Reusable EnginePlugin package (flint-pkg.toml)
+flint new ../my-mod --template mod-wasm                  # Sandboxed Wasm 2.0 .flmod project (WAT + Rust + flint_mod.toml)
 ```
 
 For the classic standalone `tools/flint.sh new` game template:

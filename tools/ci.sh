@@ -175,6 +175,11 @@ if [[ "$pr_fast" -eq 1 ]]; then
                 && [[ -f "$_flip_cand" ]]; then
                 export FLINT_PR_FLIP_CANDIDATE="$_flip_cand"
             else
+                if [[ "${FLINT_STRICT_GOLDEN:-0}" == "1" ]]; then
+                    cat "$LOG_DIR/flip_render_build.log" "$LOG_DIR/flip_render.log" 2>/dev/null || true
+                    stamp "FAIL: Lavapipe candidate render failed with FLINT_STRICT_GOLDEN=1 (refusing WARN+SKIP downgrade)"
+                    exit 1
+                fi
                 stamp "WARN: Lavapipe candidate render unavailable (see build/ci-logs/flip_render*.log); leaving FLIP candidate unset"
                 _flip_cand=""
             fi
@@ -391,8 +396,18 @@ if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
                 test_hygiene_and_cooker) _enqueue_target "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/build/flint-hygiene-cooker-test" "-O3" "hygiene_cooker" ;;
                 test_cycles) _enqueue_target "${ROOT}/tests/test_cycles.mojo" "${ROOT}/build/flint-cycles-test" "-O3" "cycles" ;;
                 test_flint_v6_build_dx_ci) _enqueue_target "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" "v6_build_dx_ci" ;;
-                test_flint_v11g_studio_hardening) _enqueue_target "${ROOT}/tests/test_flint_v11g_studio_hardening.mojo" "${ROOT}/build/v5/test_flint_v11g_studio_hardening" "-O1" "test_flint_v11g_studio_hardening" ;;
-                test_flint_v11g_media_and_ui) _enqueue_target "${ROOT}/tests/test_flint_v11g_media_and_ui.mojo" "${ROOT}/build/v5/test_flint_v11g_media_and_ui" "-O1" "test_flint_v11g_media_and_ui" ;;
+                test_flint_v11g_studio_hardening) _enqueue_target "${ROOT}/tests/test_flint_v11g_studio_hardening.mojo" "${ROOT}/build/flint-v11g-studio-hardening-test" "-O1" "test_flint_v11g_studio_hardening" ;;
+                test_flint_v11g_media_and_ui) _enqueue_target "${ROOT}/tests/test_flint_v11g_media_and_ui.mojo" "${ROOT}/build/flint-v11g-media-and-ui-test" "-O1" "test_flint_v11g_media_and_ui" ;;
+                test_flint_v6_*)
+                    _kebab="${_c#test_flint_}"
+                    _kebab="${_kebab//_/-}"
+                    _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/flint-${_kebab}-test" "-O3" "${_c}"
+                    ;;
+                test_flint_v11g_*)
+                    _kebab="${_c#test_flint_}"
+                    _kebab="${_kebab//_/-}"
+                    _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/flint-${_kebab}-test" "-O1" "${_c}"
+                    ;;
                 test_flint_v*_*) _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/v5/${_c}" "-O1" "${_c}" ;;
             esac
         done
@@ -446,11 +461,19 @@ elif [[ "$studio" -ne 2 ]]; then
         bash tools/flint.sh build sketch_host &&
         bash tools/flint.sh build sketch_01 &&
         {
+            # All test_flint_v6_*.mojo and test_flint_v11g_*.mojo suites are already compiled ONCE
+            # by `flint.sh build unit` above into `build/flint-<kebab>-test` (no redundant -O1 rebuild).
+            # Compile only any future non-v5/non-unit `test_flint_v*_*.mojo` missing a unit binary.
             mkdir -p "${ROOT}/build/v5"
             for _vsrc in "${ROOT}"/tests/test_flint_v*_*.mojo; do
                 [[ -f "$_vsrc" ]] || continue
                 _vbase="$(basename "$_vsrc" .mojo)"
-                [[ "$_vbase" == test_flint_v5_* || "$_vbase" == "test_flint_v6_build_dx_ci" ]] && continue
+                [[ "$_vbase" == test_flint_v5_* ]] && continue
+                _vkebab="${_vbase#test_flint_}"
+                _vkebab="${_vkebab//_/-}"
+                if [[ -x "${ROOT}/build/flint-${_vkebab}-test" ]]; then
+                    continue
+                fi
                 bash tools/flint.sh compile-one "$_vsrc" "${ROOT}/build/v5/${_vbase}" "-O1" "" || exit 1
             done
         }
@@ -508,7 +531,17 @@ if [[ "$studio" -ne 2 ]]; then
         base="$(basename "$src" .mojo)"
         [[ "$base" == "test_flint_v6_build_dx_ci" ]] && continue
         [[ " ${V5_EXCLUDE[*]-} " == *" ${base} "* ]] && continue
-        all_suites+=("${base#test_flint_}  build/v5/${base}")
+        if [[ "$base" == test_flint_v5_* ]]; then
+            all_suites+=("${base#test_flint_}  build/v5/${base}")
+        else
+            _kebab="${base#test_flint_}"
+            _kebab="${_kebab//_/-}"
+            if [[ -x "${ROOT}/build/flint-${_kebab}-test" || "$base" == test_flint_v6_* || "$base" == test_flint_v11g_* ]]; then
+                all_suites+=("${base#test_flint_}  build/flint-${_kebab}-test")
+            else
+                all_suites+=("${base#test_flint_}  build/v5/${base}")
+            fi
+        fi
     done
 fi
 if [[ "$studio" -ne 0 ]]; then

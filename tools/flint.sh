@@ -1270,6 +1270,8 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_w1_render_vfx.mojo"
             "${ROOT}/tests/test_flint_v6_w4_assets_proc_media.mojo"
             "${ROOT}/tests/test_flint_v6_w5_net_gameplay_ui.mojo"
+            "${ROOT}/tests/test_flint_v11g_studio_hardening.mojo"
+            "${ROOT}/tests/test_flint_v11g_media_and_ui.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -1291,6 +1293,8 @@ cmd_build() {
             "${ROOT}/build/flint-v6-w1-render-vfx-test"
             "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
             "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+            "${ROOT}/build/flint-v11g-studio-hardening-test"
+            "${ROOT}/build/flint-v11g-media-and-ui-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -1312,6 +1316,8 @@ cmd_build() {
             "tests/test_flint_v6_w1_render_vfx.mojo -> build/flint-v6-w1-render-vfx-test"
             "tests/test_flint_v6_w4_assets_proc_media.mojo -> build/flint-v6-w4-assets-proc-media-test"
             "tests/test_flint_v6_w5_net_gameplay_ui.mojo -> build/flint-v6-w5-net-gameplay-ui-test"
+            "tests/test_flint_v11g_studio_hardening.mojo -> build/flint-v11g-studio-hardening-test"
+            "tests/test_flint_v11g_media_and_ui.mojo -> build/flint-v11g-media-and-ui-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1722,6 +1728,10 @@ cmd_test() {
         "${ROOT}/build/flint-v6-render-spine-test"
         echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+        echo "[Flint] Running Flint v6 Wasm W^X JIT test suite..."
+        "${ROOT}/build/flint-v6-wasm-jit-test"
+        echo "[Flint] Running Flint v6 W1 Render/VFX test suite..."
+        "${ROOT}/build/flint-v6-w1-render-vfx-test"
         echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
         "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
         echo "[Flint] Running Flint v6 W2 Studio/UI/i18n test suite..."
@@ -1738,6 +1748,14 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
         echo "[Flint] Running Flint v6 W3 Netcode/Crossplay/Gameplay test suite..."
         "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
+        echo "[Flint] Running Flint v6 W4 Assets/Procedural/Media test suite..."
+        "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
+        echo "[Flint] Running Flint v6 W5 Net/Gameplay/UI test suite..."
+        "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+        echo "[Flint] Running Flint v11g Studio Hardening test suite..."
+        "${ROOT}/build/flint-v11g-studio-hardening-test"
+        echo "[Flint] Running Flint v11g Media & UI test suite..."
+        "${ROOT}/build/flint-v11g-media-and-ui-test"
     elif [[ "$sub" == "v5" ]]; then
         cmd_build v5
         run_v5_suites
@@ -1794,6 +1812,10 @@ cmd_test() {
         "${ROOT}/build/flint-v6-render-spine-test"
         echo "[Flint] Running Flint v6 Core/ECS/Wasm test suite..."
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+        echo "[Flint] Running Flint v6 Wasm W^X JIT test suite..."
+        "${ROOT}/build/flint-v6-wasm-jit-test"
+        echo "[Flint] Running Flint v6 W1 Render/VFX test suite..."
+        "${ROOT}/build/flint-v6-w1-render-vfx-test"
         echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
         "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
         echo "[Flint] Running Flint v6 W2 Studio/UI/i18n test suite..."
@@ -1810,6 +1832,14 @@ cmd_test() {
         "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
         echo "[Flint] Running Flint v6 W3 Netcode/Crossplay/Gameplay test suite..."
         "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
+        echo "[Flint] Running Flint v6 W4 Assets/Procedural/Media test suite..."
+        "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
+        echo "[Flint] Running Flint v6 W5 Net/Gameplay/UI test suite..."
+        "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+        echo "[Flint] Running Flint v11g Studio Hardening test suite..."
+        "${ROOT}/build/flint-v11g-studio-hardening-test"
+        echo "[Flint] Running Flint v11g Media & UI test suite..."
+        "${ROOT}/build/flint-v11g-media-and-ui-test"
         echo "[Flint] Running Flint Engine E2E test suite..."
         "${ROOT}/build/flint-e2e"
         run_v5_suites
@@ -2633,6 +2663,8 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-build-dx-ci-test"
     "${ROOT}/build/flint-v6-render-spine-test"
     "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+    "${ROOT}/build/flint-v6-wasm-jit-test"
+    "${ROOT}/build/flint-v6-w1-render-vfx-test"
     "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
     "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
     "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
@@ -2641,6 +2673,10 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
     "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
     "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
+    "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
+    "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
+    "${ROOT}/build/flint-v11g-studio-hardening-test"
+    "${ROOT}/build/flint-v11g-media-and-ui-test"
     bash "${ROOT}/tests/test_studio_ide.sh"
     bash "${ROOT}/tests/test_studio_profile_compare.sh"
     build_studio_suites
