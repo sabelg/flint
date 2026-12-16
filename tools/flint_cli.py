@@ -7701,7 +7701,7 @@ def _parse_flint_mod_toml(toml_path: Path) -> Dict[str, Any]:
     else:
         granted_caps = _caps_mask_from_value(_unquote(caps_raw))
 
-    return {
+    return _clamp_flmod_manifest({
         "mod_id": _unquote(raw.get("mod_id", '"mod"'), "mod"),
         "version": _unquote(raw.get("version", '"0.1.0"'), "0.1.0"),
         "granted_caps": granted_caps,
@@ -7711,38 +7711,73 @@ def _parse_flint_mod_toml(toml_path: Path) -> Dict[str, Any]:
         "max_memory_pages": int(raw.get("max_memory_pages", "16")),
         "wasm_path": _unquote(raw.get("wasm_path", '"build/mod.wasm"'), "build/mod.wasm"),
         "signature_hex": _unquote(raw.get("signature", '""'), ""),
-    }
+    })
+
+
+_MOD_CAP_ALL_MASK = 0x1F
+_MOD_MAX_FUEL_LIMIT = 10_000_000
+_MOD_MAX_EVENTS = 1024
+_MOD_MAX_SPAWNS = 256
+_MOD_MAX_MEMORY_PAGES = 64
+_FLMOD_FORBIDDEN_FIELD_BYTES = (0x7C, 0x00, 0x0A, 0x0D)  # '|', '\0', '\n', '\r'
+
+
+def _flmod_field_safe(s: str) -> bool:
+    """Rejects `|`, `\\0`, `\\n`, `\\r` byte-for-byte matching `_flmod_field_safe` in `mod_sandbox.mojo`."""
+    raw = str(s).encode("utf-8")
+    return not any(b in _FLMOD_FORBIDDEN_FIELD_BYTES for b in raw)
+
+
+def _validate_flmod_fields(manifest: Dict[str, Any]) -> None:
+    if not _flmod_field_safe(str(manifest.get("mod_id", ""))) or not _flmod_field_safe(str(manifest.get("version", ""))):
+        raise ValueError("flmod: mod_id and version must not contain '|', NUL, CR, or LF")
+
+
+def _clamp_flmod_manifest(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Clamps capability mask & quotas identically to `ModManifest.__init__` in `mod_sandbox.mojo`."""
+    clamped = dict(manifest)
+    clamped["granted_caps"] = int(clamped.get("granted_caps", 0)) & _MOD_CAP_ALL_MASK
+    clamped["fuel_limit"] = min(max(1, int(clamped.get("fuel_limit", 50000))), _MOD_MAX_FUEL_LIMIT)
+    clamped["max_events"] = min(max(0, int(clamped.get("max_events", 64))), _MOD_MAX_EVENTS)
+    clamped["max_spawns"] = min(max(0, int(clamped.get("max_spawns", 16))), _MOD_MAX_SPAWNS)
+    clamped["max_memory_pages"] = min(max(1, int(clamped.get("max_memory_pages", 16))), _MOD_MAX_MEMORY_PAGES)
+    return clamped
 
 
 def _flmod_signing_payload(manifest: Dict[str, Any], wasm_bytes: bytes) -> str:
     """Exact canonical `flmod.v2` signing payload matching `src/flint/app/mod_sandbox.mojo`."""
+    _validate_flmod_fields(manifest)
+    m = _clamp_flmod_manifest(manifest)
     wasm_sha256 = hashlib.sha256(wasm_bytes).hexdigest()
     return (
-        f"flmod.v2|{manifest['mod_id']}|{manifest['version']}|{int(manifest['granted_caps'])}"
-        f"|{int(manifest['fuel_limit'])}|{int(manifest['max_events'])}|{int(manifest['max_spawns'])}"
-        f"|{int(manifest['max_memory_pages'])}|{len(wasm_bytes)}|{wasm_sha256}"
+        f"flmod.v2|{m['mod_id']}|{m['version']}|{int(m['granted_caps'])}"
+        f"|{int(m['fuel_limit'])}|{int(m['max_events'])}|{int(m['max_spawns'])}"
+        f"|{int(m['max_memory_pages'])}|{len(wasm_bytes)}|{wasm_sha256}"
     )
 
 
 def _encode_flmod_package(manifest: Dict[str, Any], wasm_bytes: bytes) -> bytes:
     """Exact binary `.flmod` v1 container matching `encode_flmod_package` in `mod_sandbox.mojo`."""
+    _validate_flmod_fields(manifest)
+    m = _clamp_flmod_manifest(manifest)
+
     def put_str(s: str) -> bytes:
         b = s.encode("utf-8")
         return struct.pack("<I", len(b)) + b
 
     return (
         struct.pack("<IHH", _FLMOD_MAGIC, _FLMOD_VERSION, 0)
-        + put_str(str(manifest["mod_id"]))
-        + put_str(str(manifest["version"]))
+        + put_str(str(m["mod_id"]))
+        + put_str(str(m["version"]))
         + struct.pack(
             "<IIIII",
-            int(manifest["granted_caps"]) & 0xFFFFFFFF,
-            int(manifest["fuel_limit"]) & 0xFFFFFFFF,
-            int(manifest["max_events"]) & 0xFFFFFFFF,
-            int(manifest["max_spawns"]) & 0xFFFFFFFF,
-            int(manifest["max_memory_pages"]) & 0xFFFFFFFF,
+            int(m["granted_caps"]) & 0xFFFFFFFF,
+            int(m["fuel_limit"]) & 0xFFFFFFFF,
+            int(m["max_events"]) & 0xFFFFFFFF,
+            int(m["max_spawns"]) & 0xFFFFFFFF,
+            int(m["max_memory_pages"]) & 0xFFFFFFFF,
         )
-        + put_str(str(manifest.get("signature_hex", "")))
+        + put_str(str(m.get("signature_hex", "")))
         + struct.pack("<I", len(wasm_bytes))
         + wasm_bytes
     )
@@ -7783,7 +7818,7 @@ def _decode_flmod_package(pkg: bytes) -> Tuple[Dict[str, Any], bytes]:
     if off + wlen > len(pkg):
         raise ValueError("flmod: truncated wasm bytecode")
     wasm_bytes = pkg[off : off + wlen]
-    manifest = {
+    manifest = _clamp_flmod_manifest({
         "mod_id": mod_id,
         "version": version,
         "granted_caps": caps,
@@ -7792,7 +7827,7 @@ def _decode_flmod_package(pkg: bytes) -> Tuple[Dict[str, Any], bytes]:
         "max_spawns": max_sp,
         "max_memory_pages": max_pg,
         "signature_hex": sig,
-    }
+    })
     return manifest, wasm_bytes
 
 
@@ -7927,6 +7962,8 @@ def _cmd_mod(argv: Sequence[str]) -> int:
                     "max_memory_pages": 16,
                     "signature_hex": "",
                 }
+            _validate_flmod_fields(manifest)
+            manifest = _clamp_flmod_manifest(manifest)
             _ = inspect_wasm_binary(wasm_bytes)
             signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
             pub_hex = ""
@@ -7998,14 +8035,16 @@ def _cmd_mod(argv: Sequence[str]) -> int:
         manifest, wasm_bytes, kind = _load_mod_target(args.target, args.wasm)
         if manifest is None:
             raise ValueError("Verification requires a .flmod package or flint_mod.toml manifest")
+        manifest = _clamp_flmod_manifest(manifest)
         info = inspect_wasm_binary(wasm_bytes)
         sig_hex = str(manifest.get("signature_hex", ""))
-        signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
         sig_ok = False
-        scheme = "unsigned"
+        scheme = "ed25519" if sig_hex.startswith("ed25519:") else ("hmac-sha256" if len(sig_hex) == 64 else "unsigned")
         reason = ""
-        if sig_hex.startswith("ed25519:"):
-            scheme = "ed25519"
+        if not _flmod_field_safe(str(manifest.get("mod_id", ""))) or not _flmod_field_safe(str(manifest.get("version", ""))):
+            reason = "mod_id/version contains forbidden delimiter or control character ('|', NUL, CR, LF)"
+        elif sig_hex.startswith("ed25519:"):
+            signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
             if not args.ed25519_pubkey_hex:
                 reason = "missing --ed25519-pubkey-hex for Ed25519-signed mod"
             else:
@@ -8015,7 +8054,7 @@ def _cmd_mod(argv: Sequence[str]) -> int:
                 if not sig_ok:
                     reason = "Ed25519 signature verification failed"
         elif len(sig_hex) == 64:
-            scheme = "hmac-sha256"
+            signing_payload = _flmod_signing_payload(manifest, wasm_bytes)
             secret = args.key or (os.environ.get(args.key_env, "") if args.key_env else "")
             if not secret:
                 reason = "missing --key or --key-env for HMAC-SHA256-signed mod"

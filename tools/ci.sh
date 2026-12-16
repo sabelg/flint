@@ -171,7 +171,7 @@ if [[ "$pr_fast" -eq 1 ]]; then
             stamp "Rendering real Lavapipe candidate frame -> ${_flip_cand#${ROOT}/}"
             if bash "${ROOT}/tools/flint.sh" build spark > "$LOG_DIR/flip_render_build.log" 2>&1 \
                 && env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_flip_lvp" VK_DRIVER_FILES="$_flip_lvp" FLINT_HEADLESS=1 \
-                    "${ROOT}/build/flint-spark" --shots --out "$_flip_cand" > "$LOG_DIR/flip_render.log" 2>&1 \
+                    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 --out "$_flip_cand" > "$LOG_DIR/flip_render.log" 2>&1 \
                 && [[ -f "$_flip_cand" ]]; then
                 export FLINT_PR_FLIP_CANDIDATE="$_flip_cand"
             else

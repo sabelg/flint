@@ -215,7 +215,7 @@ jobs:
       - name: Build & smoke precompiled macOS SDK binaries (--Werror)
         run: |
           mkdir -p build/release-bin
-          python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
+          export FLINT_NO_BUILD_STAMP_MOJO=1
           pixi run mojo build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio
           FLINT_HEADLESS=1 ./build/release-bin/flint-studio --headless-smoke
           pixi run mojo build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
@@ -345,7 +345,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build/release-bin | Out-Null
-          python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
+          $env:FLINT_NO_BUILD_STAMP_MOJO = "1"
           & "${{ steps.mojo.outputs.mojo_bin }}" build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio.exe
           & "${{ steps.mojo.outputs.mojo_bin }}" build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify.exe
 
@@ -466,24 +466,34 @@ jobs:
               return h.hexdigest()
 
           spdx_pkgs = []
+          spdx_describes = []
+          spdx_relationships = []
           cdx_components = []
           for idx, f in enumerate(archive_files, start=1):
               digest = sha256_hex(f)
+              spdx_id = f"SPDXRef-Package-{idx}"
+              spdx_describes.append(spdx_id)
+              spdx_relationships.append({
+                  "spdxElementId": "SPDXRef-DOCUMENT",
+                  "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": spdx_id,
+              })
               spdx_pkgs.append({
                   "name": f.name,
-                  "SPDXID": f"SPDXRef-Package-{idx}",
+                  "SPDXID": spdx_id,
                   "versionInfo": ver,
                   "downloadLocation": f"https://github.com/{repo}/releases/download/{tag}/{f.name}",
                   "filesAnalyzed": False,
                   "licenseConcluded": "Apache-2.0 WITH LLVM-exception",
                   "licenseDeclared": "Apache-2.0 WITH LLVM-exception",
+                  "copyrightText": "NOASSERTION",
                   "checksums": [{"algorithm": "SHA256", "checksumValue": digest}],
               })
               cdx_components.append({
                   "type": "application",
                   "name": f.name,
                   "version": ver,
-                  "licenses": [{"license": {"id": "Apache-2.0 WITH LLVM-exception"}}],
+                  "licenses": [{"expression": "Apache-2.0 WITH LLVM-exception"}],
                   "hashes": [{"alg": "SHA-256", "content": digest}],
               })
 
@@ -497,7 +507,9 @@ jobs:
                   "created": created,
                   "creators": ["Tool: flint-release-sbom-generator"],
               },
+              "documentDescribes": spdx_describes,
               "packages": spdx_pkgs,
+              "relationships": spdx_relationships,
           }
           cdx = {
               "bomFormat": "CycloneDX",
@@ -509,7 +521,7 @@ jobs:
                       "type": "application",
                       "name": "flint-sdk",
                       "version": ver,
-                      "licenses": [{"license": {"id": "Apache-2.0 WITH LLVM-exception"}}],
+                      "licenses": [{"expression": "Apache-2.0 WITH LLVM-exception"}],
                   },
               },
               "components": cdx_components,

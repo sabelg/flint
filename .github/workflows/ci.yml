@@ -146,14 +146,17 @@ jobs:
       - name: Install lavapipe (software Vulkan)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
-      - name: Run x86_64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
-        run: |
-          mkdir -p build
-          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-test
-          ./build/flint-v6-wasm-jit-test
-
-      - name: Run CPU-only CI subset
+      - name: Run CPU-only CI subset (includes x86_64 Wasm 2.0 W^X JIT Differential Suite)
         run: bash tools/ci.sh --no-studio
+
+      - name: Verify x86_64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
+        run: |
+          if [[ ! -x build/flint-v6-wasm-jit-test ]]; then
+            bash tools/flint.sh compile-one tests/test_flint_v6_wasm_jit.mojo build/flint-v6-wasm-jit-test -O3 ""
+            ./build/flint-v6-wasm-jit-test
+          else
+            tail -n 20 build/ci-logs/v6_wasm_jit.log
+          fi
 
       - name: Upload suite logs
         if: always()
@@ -692,45 +695,60 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain via Pixi or native Windows SDK
+      - name: Resolve Mojo 1.2 toolchain via native Windows SDK or Pixi win-64
+        id: mojo
         shell: pwsh
         run: |
           # pixi.toml pins linux-64 / linux-aarch64 / osx-arm64 until Modular publishes win-64 packages.
-          # Try `pixi install` first (succeeds once win-64 is enabled), otherwise fall back to preinstalled
-          # native Mojo SDK (`FLINT_MOJO_BIN` or `mojo` on PATH) and fail closed in the next step if absent.
+          # Use preinstalled native Mojo SDK (`FLINT_MOJO_BIN` or `mojo` on PATH) when present, or run
+          # `pixi install` only when `pixi.toml` explicitly enables `win-64` in `platforms = [...]`.
           $mojoBin = $env:FLINT_MOJO_BIN
           if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
             $mojoBin = (Get-Command mojo).Source
           }
+          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
+          if (-not $mojoBin -and $pixiHasWin64) {
+            pixi install
+            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+          }
           if ($mojoBin) {
             Write-Host "[Windows Smoke] Using native Mojo SDK: $mojoBin"
             "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           } else {
-            pixi install
+            Write-Host "[Windows Smoke] Native win-64 Mojo toolchain not present (pixi.toml omits win-64 and FLINT_MOJO_BIN/mojo unavailable); running Windows Python/CLI/packaging verification."
+            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
 
-      - name: Verify CLI, bridge parity, templates & import graph on Windows
+      - name: Verify CLI, bridge parity, templates, packaging & import graph on Windows
         shell: pwsh
         run: |
           python tools/gen_sketch_bridge.py --check
+          python tools/flint_cli.py --check-orphans
           python tools/flint_cli.py version
           python tools/flint_cli.py ci-plan --changed src/flint/platform/win32_window.mojo --json
           $smokeDir = Join-Path $env:RUNNER_TEMP "flint-win-smoke"
-          python tools/flint_cli.py new $smokeDir --template plugin-kit --json
+          python tools/flint_cli.py new $smokeDir --template plugin-kit --force --json
           python tools/flint_cli.py test --project $smokeDir --dry-run --json
+          $pubDir = Join-Path $env:RUNNER_TEMP "flint-win-studio-dry"
+          $pubOut = Join-Path $env:RUNNER_TEMP "flint-win-studio-dry-out"
+          python tools/flint_cli.py new $pubDir --template studio-game --force --json
+          python tools/flint_cli.py publish windows --project $pubDir --out $pubOut --dry-run --json
 
       - name: Native Mojo Windows engine modules (minimal_spark, JobPool, AudioServer, SwapchainSurface) compile + smoke
+        if: steps.mojo.outputs.has_native_mojo == 'true'
         shell: pwsh
         run: |
           $mojoCmd = $env:FLINT_MOJO_BIN
           if (-not $mojoCmd) {
-            $mojoCmd = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+            $mojoCmd = "${{ steps.mojo.outputs.mojo_bin }}"
           }
           if (-not $mojoCmd -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
             $mojoCmd = (Get-Command mojo).Source
           }
           if (-not $mojoCmd) {
-            Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing (neither win-64 pixi nor native FLINT_MOJO_BIN/mojo on PATH); refusing silent skip."
+            Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing after has_native_mojo=true; refusing silent skip."
             exit 1
           }
           New-Item -ItemType Directory -Force -Path build | Out-Null

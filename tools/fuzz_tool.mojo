@@ -22,9 +22,11 @@ from std.benchmark import keep
 from std.collections import List
 from std.sys import argv
 from flint.app.mod_sandbox import (
-    MOD_CAP_NONE,
+    MOD_CAP_LOG,
     ModManifest,
     ModSandboxVm,
+    TRAP_NONE,
+    TRAP_OUT_OF_FUEL,
     WASM_VAL_F32,
     WASM_VAL_F64,
     WASM_VAL_I32,
@@ -32,6 +34,7 @@ from flint.app.mod_sandbox import (
     WasmModule,
     WasmVal,
 )
+from flint.core.detmath import is_nan, is_nan_f64
 from flint.assets.city_gis import parse_3dtiles_tileset, parse_b3dm_glb_payload
 from flint.assets.draco import decode_draco_raw
 from flint.assets.flpk_v3 import (
@@ -782,10 +785,7 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
     # Seed 6: minimal Wasm header with truncated section (adversarial)
     seeds.append(_str_to_bytes("\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x00"))
 
-    # Embedded deterministic Wasm regression corpus guarantees non-empty seeds under
-    # FLINT_FUZZ_REQUIRE_CORPUS=1 even when no external `.wasm` fixture is staged.
-    var effective_corpus = corpus_n if corpus_n > 0 else 5
-    return (seeds^, effective_corpus)
+    return (seeds^, corpus_n)
 
 
 def _wasm_module_to_jit_input(mod: WasmModule) -> WasmJitModuleInput:
@@ -835,9 +835,20 @@ def _default_args_for_export(mod: WasmModule, global_fidx: Int) -> Tuple[Bool, L
     return (True, args^)
 
 
-def fuzz_wasm(iters: Int, seed: UInt64) -> FuzzStats:
+def _wasm_val_eq(a: WasmVal, b: WasmVal) -> Bool:
+    if a.kind != b.kind:
+        return False
+    if a.kind == WASM_VAL_F32 and is_nan(a.as_f32()) and is_nan(b.as_f32()):
+        return True
+    if a.kind == WASM_VAL_F64 and is_nan_f64(a.as_f64()) and is_nan_f64(b.as_f64()):
+        return True
+    return a.bits == b.bits
+
+
+def fuzz_wasm(iters: Int, seed: UInt64) raises -> FuzzStats:
     """Fuzzes `WasmModule.parse`, `ModSandboxVm.load_wasm(..., allow_unsigned=True)` + bounded-fuel
-    `call_export`, and `jit_compile_arm64` / `jit_compile_x86_64` on mutated Wasm binaries."""
+    `call_export` with exact differential interp-vs-JIT trap & return-value parity, and
+    `jit_compile_arm64` / `jit_compile_x86_64` on mutated Wasm binaries."""
     var loaded = _wasm_seeds()
     ref seeds = loaded[0]
     var stats = FuzzStats("wasm", loaded[1])
@@ -845,58 +856,139 @@ def fuzz_wasm(iters: Int, seed: UInt64) -> FuzzStats:
     var total_iters = max(iters, len(seeds))
     for i in range(total_iters):
         var data = _next_fuzz_input(rng, seeds, i, max_len=1024)
-        var parsed_ok = False
         var jit_arm_len = 0
         var jit_x64_len = 0
         var trap_acc: UInt64 = 0
 
         # 1. Fuzz WasmModule.parse + both ARM64 & x86_64 JIT compilers on parsed modules
+        var parsed_ok = False
+        var mod = WasmModule()
         try:
-            var mod = WasmModule.parse(data, 4)
+            mod = WasmModule.parse(data, 4)
             parsed_ok = mod.valid
-            if mod.valid:
-                var jit_in = _wasm_module_to_jit_input(mod)
-                var arm_out = jit_compile_arm64(jit_in)
-                var x64_out = jit_compile_x86_64(jit_in)
-                jit_arm_len = len(arm_out.code_bytes)
-                jit_x64_len = len(x64_out.code_bytes)
-
-                # 2. Fuzz ModSandboxVm.load_wasm (allow_unsigned=True) + bounded-fuel call_export
-                #    across both interpreter and native W^X JIT modes.
-                for jit_mode in range(2):
-                    var manifest = ModManifest(
-                        mod_id="fuzz_wasm",
-                        version="0.1.0",
-                        granted_caps=MOD_CAP_NONE,
-                        fuel_limit=1000,
-                        max_events=8,
-                        max_spawns=4,
-                        max_memory_pages=4,
-                    )
-                    var vm = ModSandboxVm(manifest^)
-                    vm.enable_jit = jit_mode == 1
-                    try:
-                        vm.load_wasm(data, allow_unsigned=True)
-                        var called = 0
-                        for entry in vm.module.exports.items():
-                            if called >= 4:
-                                break
-                            var exp_name = entry.key
-                            var fidx = entry.value
-                            var arg_pack = _default_args_for_export(vm.module, fidx)
-                            if arg_pack[0]:
-                                var trap = vm.call_export(
-                                    exp_name,
-                                    arg_pack[1],
-                                    call_fuel_cap=500,
-                                    call_memory_pages_cap=4,
-                                )
-                                trap_acc = (trap_acc * UInt64(31)) ^ UInt64(trap + 1)
-                                called += 1
-                    except:
-                        trap_acc ^= UInt64(0x1357)
         except:
             trap_acc ^= UInt64(0x2468)
+
+        if parsed_ok:
+            var jit_in = _wasm_module_to_jit_input(mod)
+            var arm_out = jit_compile_arm64(jit_in)
+            var x64_out = jit_compile_x86_64(jit_in)
+            jit_arm_len = len(arm_out.code_bytes)
+            jit_x64_len = len(x64_out.code_bytes)
+
+            # 2. Differential ModSandboxVm.load_wasm + bounded-fuel call_export parity:
+            #    vm_interp (enable_jit=False) vs vm_jit (enable_jit=True)
+            var manifest_i = ModManifest(
+                mod_id="fuzz_wasm",
+                version="0.1.0",
+                granted_caps=MOD_CAP_LOG,
+                fuel_limit=1000,
+                max_events=8,
+                max_spawns=4,
+                max_memory_pages=4,
+            )
+            var manifest_j = manifest_i.copy()
+            var vm_interp = ModSandboxVm(manifest_i^)
+            vm_interp.enable_jit = False
+            var vm_jit = ModSandboxVm(manifest_j^)
+            vm_jit.enable_jit = True
+
+            var load_ok_i = False
+            var load_ok_j = False
+            try:
+                vm_interp.load_wasm(data, allow_unsigned=True)
+                load_ok_i = True
+            except:
+                trap_acc ^= UInt64(0x1357)
+            try:
+                vm_jit.load_wasm(data, allow_unsigned=True)
+                load_ok_j = True
+            except:
+                trap_acc ^= UInt64(0x1359)
+
+            if load_ok_i != load_ok_j:
+                if vm_interp.last_trap != TRAP_OUT_OF_FUEL and vm_jit.last_trap != TRAP_OUT_OF_FUEL:
+                    raise Error(
+                        "Wasm fuzz differential load_wasm mismatch at iter="
+                        + String(i)
+                        + " interp_ok="
+                        + String(load_ok_i)
+                        + " jit_ok="
+                        + String(load_ok_j)
+                        + " interp_trap="
+                        + String(vm_interp.last_trap)
+                        + " jit_trap="
+                        + String(vm_jit.last_trap)
+                    )
+            elif load_ok_i and load_ok_j:
+                var exp_names = List[String]()
+                var exp_fidxs = List[Int]()
+                for entry in vm_interp.module.exports.items():
+                    if len(exp_names) >= 4:
+                        break
+                    exp_names.append(entry.key)
+                    exp_fidxs.append(entry.value)
+                for ei in range(len(exp_names)):
+                    var exp_name = exp_names[ei]
+                    var fidx = exp_fidxs[ei]
+                    var arg_pack = _default_args_for_export(vm_interp.module, fidx)
+                    if arg_pack[0]:
+                        var trap_i = vm_interp.call_export(
+                            exp_name,
+                            arg_pack[1],
+                            call_fuel_cap=500,
+                            call_memory_pages_cap=4,
+                        )
+                        var trap_j = vm_jit.call_export(
+                            exp_name,
+                            arg_pack[1],
+                            call_fuel_cap=500,
+                            call_memory_pages_cap=4,
+                        )
+                        trap_acc = (trap_acc * UInt64(31)) ^ UInt64(trap_i + 1) ^ (UInt64(trap_j + 1) << 4)
+                        if trap_i == TRAP_OUT_OF_FUEL or trap_j == TRAP_OUT_OF_FUEL:
+                            # Per-opcode vs per-block fuel accounting may exhaust at different steps.
+                            break
+                        if trap_i != trap_j:
+                            raise Error(
+                                "Wasm fuzz differential trap mismatch at iter="
+                                + String(i)
+                                + " export="
+                                + exp_name
+                                + " interp="
+                                + String(trap_i)
+                                + " jit="
+                                + String(trap_j)
+                            )
+                        if trap_i == TRAP_NONE:
+                            if len(vm_interp.last_results) != len(vm_jit.last_results):
+                                raise Error(
+                                    "Wasm fuzz differential result arity mismatch at iter="
+                                    + String(i)
+                                    + " export="
+                                    + exp_name
+                                    + " interp_len="
+                                    + String(len(vm_interp.last_results))
+                                    + " jit_len="
+                                    + String(len(vm_jit.last_results))
+                                )
+                            for rk in range(len(vm_interp.last_results)):
+                                if not _wasm_val_eq(vm_interp.last_results[rk], vm_jit.last_results[rk]):
+                                    raise Error(
+                                        "Wasm fuzz differential return value mismatch at iter="
+                                        + String(i)
+                                        + " export="
+                                        + exp_name
+                                        + " result_idx="
+                                        + String(rk)
+                                        + " interp_bits="
+                                        + String(vm_interp.last_results[rk].bits)
+                                        + " jit_bits="
+                                        + String(vm_jit.last_results[rk].bits)
+                                    )
+                        else:
+                            # Both trapped identically; stop calling further exports on post-trap state.
+                            break
 
         # 3. Also fuzz ARM64 & x86_64 JIT compilers directly on raw mutated bytecode streams
         #    wrapped in a minimal single-function WasmJitModuleInput (capped to 128 bytes).
@@ -933,7 +1025,7 @@ def fuzz_wasm(iters: Int, seed: UInt64) -> FuzzStats:
     return stats^
 
 
-def run_fuzz_suite(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
+def run_fuzz_suite(target: String, iters: Int, seed: UInt64) raises -> List[FuzzStats]:
     var results = List[FuzzStats]()
     if target == "all" or target == "flpk":
         results.append(fuzz_flpk(iters, seed))
@@ -958,7 +1050,7 @@ def run_fuzz_suite(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
     return results^
 
 
-def run_fuzz(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
+def run_fuzz(target: String, iters: Int, seed: UInt64) raises -> List[FuzzStats]:
     """Canonical entry point executing committed `tests/fuzz_corpus/` seeds + mutations across all 10 targets."""
     return run_fuzz_suite(target, iters, seed)
 

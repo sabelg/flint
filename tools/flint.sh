@@ -2561,7 +2561,13 @@ cmd_gate() {
         echo "[Flint Gate] Verifying Stage3D <-> guest bridge & signature parity (tools/gen_sketch_bridge.py --check)..."
         python3 "${ROOT}/tools/gen_sketch_bridge.py" --check
     fi
-    echo "[Flint Gate] Verifying zero flint.ml imports in non-ML core subsystems (allowlist: src/flint/procedural/sdf_gpu.mojo)..."
+    # Intentional opt-in ML-interop bridge allowlist (non-ML core modules outside this list MUST NOT import flint.ml):
+    #   - src/flint/procedural/sdf_gpu.mojo     (GPU SDF interop via flint.ml.gpu / vk_interop)
+    #   - src/flint/anim/facial.mojo            (Audio2Face blendshape driver bridge)
+    #   - src/flint/anim/skin_cleanup.mojo      (UniRig voxel geodesic skinning helper)
+    #   - src/flint/anim/rig_pipe.mojo          (MakeItAnimatable / UniRig auto-rigging pipeline)
+    #   - src/flint/audio/formant_tts/api.mojo  (G2P grapheme-to-phoneme bridge)
+    echo "[Flint Gate] Verifying zero unauthorized flint.ml imports in non-ML core subsystems..."
     local ml_leaks=""
     ml_leaks="$(grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
         "${ROOT}/src/flint/anim" \
@@ -2573,7 +2579,8 @@ cmd_gate() {
         "${ROOT}/src/flint/wasm" \
         "${ROOT}/src/flint/net" \
         "${ROOT}/src/flint/nav" 2>/dev/null \
-        | grep -v "^${ROOT}/src/flint/procedural/sdf_gpu\.mojo:" || true)"
+        | sed "s|^${ROOT}/||" \
+        | grep -vE '^(src/flint/procedural/sdf_gpu\.mojo|src/flint/anim/facial\.mojo|src/flint/anim/skin_cleanup\.mojo|src/flint/anim/rig_pipe\.mojo|src/flint/audio/formant_tts/api\.mojo):' || true)"
     if [[ -n "$ml_leaks" ]]; then
         echo "$ml_leaks" >&2
         echo "[Flint Gate] ERROR: Disallowed flint.ml import found in non-ML subsystem!" >&2
@@ -2598,6 +2605,10 @@ cmd_gate() {
     if [[ -f "${ROOT}/tools/test_flint_pkg.py" ]] && command -v python3 >/dev/null 2>&1; then
         echo "[Flint Gate] Running tools/test_flint_pkg.py..."
         python3 -m unittest "${ROOT}/tools/test_flint_pkg.py"
+    fi
+    if [[ -f "${ROOT}/tools/test_flint_v6_cli_ci.py" ]] && command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] Running tools/test_flint_v6_cli_ci.py..."
+        python3 "${ROOT}/tools/test_flint_v6_cli_ci.py"
     fi
     if [[ -f "${ROOT}/examples/art_gallery/build.sh" ]]; then
         echo "[Flint Gate] Syntax-checking examples/art_gallery/build.sh..."

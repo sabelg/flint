@@ -475,8 +475,15 @@ def compute_ci_plan(
     resolver = ImportGraphResolver(include_dirs, exclude_build_stamp=True)
 
     core_suite_names = _parse_core_suites(resolved_root)
+    core_suite_set = set(core_suite_names)
     studio_suite_names = _parse_studio_suites(resolved_root)
-    v5_files = sorted((resolved_root / "tests").glob("test_flint_v*_*.mojo"))
+    v5_files = [
+        f
+        for f in sorted((resolved_root / "tests").glob("test_flint_v*_*.mojo"))
+        if f.stem not in core_suite_set
+        and not f.stem.startswith("test_flint_v6_")
+        and not f.stem.startswith("test_flint_v11g_")
+    ]
     lab_files = sorted((resolved_root / "labs").glob("lab_*.mojo"))
 
     full_rebuild_triggers = (
