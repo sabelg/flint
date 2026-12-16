@@ -37,8 +37,8 @@ from flint.wasm_jit.types import (
     JIT_MAX_CALL_DEPTH,
     JIT_MAX_LOCALS,
     JIT_MAX_PARAMS,
+    JIT_MAX_RESULTS,
     JIT_VSTACK_SLOTS,
-    WASM_BT_VOID,
     WASM_TRAP_BOUNDS,
     WASM_TRAP_DIV_BY_ZERO,
     WASM_TRAP_INT_OVERFLOW,
@@ -47,12 +47,9 @@ from flint.wasm_jit.types import (
     WASM_TRAP_OUT_OF_FUEL,
     WASM_TRAP_STACK_OVERFLOW,
     WASM_TRAP_UNREACHABLE,
-    WASM_VT_F32,
-    WASM_VT_F64,
-    WASM_VT_I32,
-    WASM_VT_I64,
     WasmJitModuleInput,
     jit_count_entry_bb_ops,
+    jit_decode_blocktype,
     jit_is_scalar_valtype,
     jit_read_i32_leb,
     jit_read_i64_leb,
@@ -364,6 +361,10 @@ struct Arm64Emitter(Copyable, Movable):
         # LDR Xt, [Xn, Xm, LSL #3]
         self.emit(UInt32(0xF8607800) | (rm << 16) | (rn << 5) | rt)
 
+    def ldrsw_x_reg(mut self, rt: UInt32, rn: UInt32, rm: UInt32):
+        # LDRSW Xt, [Xn, Xm, LSL #2]
+        self.emit(UInt32(0xB8A07800) | (rm << 16) | (rn << 5) | rt)
+
     def str_x_reg(mut self, rt: UInt32, rn: UInt32, rm: UInt32):
         # STR Xt, [Xn, Xm, LSL #3]
         self.emit(UInt32(0xF8207800) | (rm << 16) | (rn << 5) | rt)
@@ -471,6 +472,30 @@ struct Arm64Emitter(Copyable, Movable):
         self.emit(UInt32(0xB5000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | rn)
         return idx
 
+    def adr(mut self, rd: UInt32, rel_bytes: Int = 0) -> Int:
+        var idx = self.pc()
+        if rel_bytes < -1048576 or rel_bytes > 1048575:
+            self.overflow = True
+        var imm = UInt32(rel_bytes) & 0x1FFFFF
+        var immlo = imm & 3
+        var immhi = (imm >> 2) & 0x7FFFF
+        self.emit(UInt32(0x10000000) | (immlo << 29) | (immhi << 5) | (rd & 31))
+        return idx
+
+    def patch_adr(mut self, patch_idx: Int, target_word: Int):
+        var rel_bytes = (target_word - patch_idx) * 4
+        if rel_bytes < -1048576 or rel_bytes > 1048575:
+            self.overflow = True
+            return
+        var rd = self.words[patch_idx] & 31
+        var imm = UInt32(rel_bytes) & 0x1FFFFF
+        var immlo = imm & 3
+        var immhi = (imm >> 2) & 0x7FFFF
+        self.words[patch_idx] = UInt32(0x10000000) | (immlo << 29) | (immhi << 5) | rd
+
+    def br(mut self, rn: UInt32):
+        self.emit(UInt32(0xD61F0000) | ((rn & 31) << 5))
+
     def blr(mut self, rn: UInt32):
         self.emit(UInt32(0xD63F0000) | (rn << 5))
 
@@ -557,6 +582,7 @@ comptime _CTRL_IF: Int = 3
 
 struct _Arm64CtrlBlock(Copyable, Movable):
     var kind: Int
+    var param_arity: Int
     var result_arity: Int
     var stack_depth: Int
     var start_word: Int           # For LOOP target
@@ -564,8 +590,16 @@ struct _Arm64CtrlBlock(Copyable, Movable):
     var end_patches: List[Int]    # All forward `b` patches targeting `end`
     var unreachable: Bool
 
-    def __init__(out self, kind: Int, result_arity: Int, stack_depth: Int, start_word: Int):
+    def __init__(
+        out self,
+        kind: Int,
+        param_arity: Int,
+        result_arity: Int,
+        stack_depth: Int,
+        start_word: Int,
+    ):
         self.kind = kind
+        self.param_arity = param_arity
         self.result_arity = result_arity
         self.stack_depth = stack_depth
         self.start_word = start_word
@@ -575,6 +609,7 @@ struct _Arm64CtrlBlock(Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.kind = copy.kind
+        self.param_arity = copy.param_arity
         self.result_arity = copy.result_arity
         self.stack_depth = copy.stack_depth
         self.start_word = copy.start_word
@@ -639,13 +674,20 @@ def _emit_branch_unwind(
     arity: Int,
 ):
     """Unwinds operand stack (`x24`) on branch from `cur_depth` to `target_depth + arity`,
-    preserving the top `arity` values (0 or 1)."""
+    preserving the top `arity` values (0..`JIT_MAX_PARAMS`/`JIT_MAX_RESULTS`) overlap-safely.
+    Uses only scratch regs `x12..x15` so caller values in `x0..x11` remain intact."""
     var drop_slots = cur_depth - (target_depth + arity)
     if drop_slots <= 0:
         return
-    if arity == 1:
+    var drop_bytes = drop_slots * 8
+    if arity <= 0:
+        if drop_bytes < 4096:
+            e.sub_x_imm(_R24, _R24, UInt32(drop_bytes))
+        else:
+            e.mov_imm32(_R13, UInt32(drop_bytes))
+            e.sub_x(_R24, _R24, _R13)
+    elif arity == 1:
         _emit_pop_x(e, _R12)
-        var drop_bytes = drop_slots * 8
         if drop_bytes < 4096:
             e.sub_x_imm(_R24, _R24, UInt32(drop_bytes))
         else:
@@ -653,12 +695,31 @@ def _emit_branch_unwind(
             e.sub_x(_R24, _R24, _R13)
         _emit_push_x(e, _R12)
     else:
-        var drop_bytes = drop_slots * 8
+        # Ascending copy (low -> high) when shifting downward by drop_bytes > 0 is 100% overlap-safe!
+        var arity_bytes = arity * 8
+        e.sub_x_imm(_R13, _R24, UInt32(arity_bytes))  # x13 = src_base
         if drop_bytes < 4096:
             e.sub_x_imm(_R24, _R24, UInt32(drop_bytes))
         else:
-            e.mov_imm32(_R13, UInt32(drop_bytes))
-            e.sub_x(_R24, _R24, _R13)
+            e.mov_imm32(_R15, UInt32(drop_bytes))
+            e.sub_x(_R24, _R24, _R15)
+        e.sub_x_imm(_R14, _R24, UInt32(arity_bytes))  # x14 = dst_base
+        for i in range(arity):
+            e.ldr_x(_R12, _R13, i * 8)
+            e.str_x(_R12, _R14, i * 8)
+
+
+def _emit_tail_teardown(mut e: Arm64Emitter, frame_bytes: Int):
+    """Tears down the current Wasm stack frame in preparation for a tail-call `B`/`BR`."""
+    e.sub_x_imm(_R21, _R21, 1)  # call_depth -= 1 (callee prologue increments it back)
+    if frame_bytes > 0:
+        if frame_bytes < 4096:
+            e.add_x_imm(_SP, _SP, UInt32(frame_bytes))
+        else:
+            e.mov_imm32(_R13, UInt32(frame_bytes))
+            e.add_sp_reg(_R13)
+    e.ldp_post_sp(_R23, _R19, 16)
+    e.ldp_post_sp(_FP, _LR, 16)
 
 
 def _emit_return_epilogue(
@@ -669,15 +730,7 @@ def _emit_return_epilogue(
 ):
     if cur_depth > result_arity:
         _emit_branch_unwind(e, cur_depth, 0, result_arity)
-    e.sub_x_imm(_R21, _R21, 1)  # call_depth -= 1
-    if frame_bytes > 0:
-        if frame_bytes < 4096:
-            e.add_x_imm(_SP, _SP, UInt32(frame_bytes))
-        else:
-            e.mov_imm32(_R13, UInt32(frame_bytes))
-            e.add_sp_reg(_R13)
-    e.ldp_post_sp(_R23, _R19, 16)
-    e.ldp_post_sp(_FP, _LR, 16)
+    _emit_tail_teardown(e, frame_bytes)
     e.ret()
 
 
@@ -768,7 +821,7 @@ def _compile_arm64_func(
     var n_params = len(ft.params)
     var n_results = len(ft.results)
     var n_locals = n_params + len(fb.local_types)
-    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > 1:
+    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > JIT_MAX_RESULTS:
         e.overflow = prev_overflow
         return False
     # Reject reference/non-scalar params, results, or locals (prevents forged funcref(0) via zero-init)
@@ -827,7 +880,7 @@ def _compile_arm64_func(
 
     # 2. Single-pass structured Wasm bytecode -> ARM64 codegen
     var ctrl = List[_Arm64CtrlBlock](capacity=16)
-    ctrl.append(_Arm64CtrlBlock(_CTRL_FUNC, n_results, 0, saved_pc))
+    ctrl.append(_Arm64CtrlBlock(_CTRL_FUNC, 0, n_results, 0, saved_pc))
     var depth = 0
     var max_depth = 0
     ref code = fb.code
@@ -844,44 +897,47 @@ def _compile_arm64_func(
 
         # Structured control flow must still be parsed cleanly when unreachable
         if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
-            if pc >= clen:
+            var bt_res = jit_decode_blocktype(mod, code, pc)
+            if not bt_res[0]:
                 ok = False
                 break
-            var bt = code[pc]
-            pc += 1
-            if (
-                bt != WASM_BT_VOID
-                and bt != WASM_VT_I32
-                and bt != WASM_VT_I64
-                and bt != WASM_VT_F32
-                and bt != WASM_VT_F64
-            ):
-                ok = False
-                break
-            var arity = 0 if bt == WASM_BT_VOID else 1
+            var param_arity = bt_res[1]
+            var result_arity = bt_res[2]
             if op == 0x04:  # if
                 if not is_dead:
                     _emit_pop_x(e, _R0)
                     depth -= 1
+                var base_depth = depth - param_arity if not is_dead else depth
+                if not is_dead and base_depth < 0:
+                    ok = False
+                    break
                 var b_else = -1
                 if not is_dead:
                     b_else = e.cbz_w(_R0, 0)
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_IF, arity, depth, e.pc())
+                var blk = _Arm64CtrlBlock(_CTRL_IF, param_arity, result_arity, base_depth, e.pc())
                 blk.else_patch_idx = b_else
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             elif op == 0x03:  # loop
+                var base_depth = depth - param_arity if not is_dead else depth
+                if not is_dead and base_depth < 0:
+                    ok = False
+                    break
                 var loop_start = e.pc()
                 if not is_dead:
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_LOOP, arity, depth, loop_start)
+                var blk = _Arm64CtrlBlock(_CTRL_LOOP, param_arity, result_arity, base_depth, loop_start)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             else:  # block
+                var base_depth = depth - param_arity if not is_dead else depth
+                if not is_dead and base_depth < 0:
+                    ok = False
+                    break
                 if not is_dead:
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_BLOCK, arity, depth, e.pc())
+                var blk = _Arm64CtrlBlock(_CTRL_BLOCK, param_arity, result_arity, base_depth, e.pc())
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             continue
@@ -895,7 +951,7 @@ def _compile_arm64_func(
             if ctrl[top_idx].else_patch_idx >= 0:
                 e.patch_cond_or_cbz(ctrl[top_idx].else_patch_idx, e.pc())
                 ctrl[top_idx].else_patch_idx = -1
-            depth = ctrl[top_idx].stack_depth
+            depth = ctrl[top_idx].stack_depth + ctrl[top_idx].param_arity
             var parent_dead = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
             ctrl[top_idx].unreachable = parent_dead
             if not parent_dead:
@@ -929,6 +985,7 @@ def _compile_arm64_func(
                 op == 0x0C
                 or op == 0x0D
                 or op == 0x10
+                or op == 0x12
                 or (op >= 0x20 and op <= 0x26)
                 or op == 0xD2
             ):
@@ -941,7 +998,7 @@ def _compile_arm64_func(
                 var n_t = Int(jit_read_u32_leb(code, pc))
                 for _ in range(n_t + 1):
                     _ = jit_read_u32_leb(code, pc)
-            elif op == 0x11:
+            elif op == 0x11 or op == 0x13:
                 _ = jit_read_u32_leb(code, pc)
                 _ = jit_read_u32_leb(code, pc)
             elif op == 0x1C:
@@ -969,9 +1026,9 @@ def _compile_arm64_func(
                 elif sub == 8:
                     _ = jit_read_u32_leb(code, pc)
                     pc += 1
-                elif sub == 9 or (sub >= 15 and sub <= 17):
+                elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
                     _ = jit_read_u32_leb(code, pc)
-                elif sub == 14:
+                elif sub == 12 or sub == 14:
                     _ = jit_read_u32_leb(code, pc)
                     _ = jit_read_u32_leb(code, pc)
             continue
@@ -989,7 +1046,7 @@ def _compile_arm64_func(
                 ok = False
                 break
             var t_kind = ctrl[ti].kind
-            var t_arity = 0 if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
+            var t_arity = ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
             _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
             if t_kind == _CTRL_LOOP:
                 _ = e.b(ctrl[ti].start_word - e.pc())
@@ -1006,49 +1063,94 @@ def _compile_arm64_func(
             depth -= 1
             var p_skip = e.cbz_w(_R0, 0)
             var t_kind = ctrl[ti].kind
-            var t_arity = 0 if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
+            var t_arity = ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
             _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
             if t_kind == _CTRL_LOOP:
                 _ = e.b(ctrl[ti].start_word - e.pc())
             else:
                 ctrl[ti].end_patches.append(e.b(0))
             e.patch_cond_or_cbz(p_skip, e.pc())
-        elif op == 0x0E:  # br_table
+        elif op == 0x0E:  # br_table (O(1) PC-relative jump table for >= 4 cases!)
             var n_t = Int(jit_read_u32_leb(code, pc))
             var labels = List[Int](capacity=n_t + 1)
             for _ in range(n_t + 1):
                 labels.append(Int(jit_read_u32_leb(code, pc)))
-            _emit_pop_x(e, _R0)  # selector index in w0
-            depth -= 1
-            for case_i in range(n_t):
-                e.mov_imm32(_R1, UInt32(case_i))
-                e.cmp_w(_R0, _R1)
-                var p_next = e.b_cond(COND_NE, 0)
-                var ti = top_idx - labels[case_i]
-                if ti < 0:
+            for li in range(n_t + 1):
+                if top_idx - labels[li] < 0:
                     ok = False
                     break
-                var t_kind = ctrl[ti].kind
-                var t_arity = 0 if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
-                _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
-                if t_kind == _CTRL_LOOP:
-                    _ = e.b(ctrl[ti].start_word - e.pc())
-                else:
-                    ctrl[ti].end_patches.append(e.b(0))
-                e.patch_cond_or_cbz(p_next, e.pc())
             if not ok:
                 break
-            var def_ti = top_idx - labels[n_t]
-            if def_ti < 0:
-                ok = False
-                break
-            var dt_kind = ctrl[def_ti].kind
-            var dt_arity = 0 if dt_kind == _CTRL_LOOP else ctrl[def_ti].result_arity
-            _emit_branch_unwind(e, depth, ctrl[def_ti].stack_depth, dt_arity)
-            if dt_kind == _CTRL_LOOP:
-                _ = e.b(ctrl[def_ti].start_word - e.pc())
+            _emit_pop_x(e, _R0)  # selector index in w0
+            depth -= 1
+            if n_t >= 4 and n_t <= 16384:
+                # O(1) bounds-clamped PC-relative jump table:
+                #   x0 = min_u(u32(w0), n_t)
+                #   adr x1, table
+                #   ldrsw x2, [x1, x0, lsl #2]
+                #   add x1, x1, x2
+                #   br x1
+                e.mov_w(_R0, _R0)
+                e.mov_imm32(_R1, UInt32(n_t))
+                e.cmp_x(_R0, _R1)
+                e.csel_x(_R0, _R0, _R1, COND_CC)
+                var adr_idx = e.adr(_R1, 0)
+                e.ldrsw_x_reg(_R2, _R1, _R0)
+                e.add_x(_R1, _R1, _R2)
+                e.br(_R1)
+                var table_word = e.pc()
+                e.patch_adr(adr_idx, table_word)
+                for _ in range(n_t + 1):
+                    e.emit(UInt32(0))
+                # Deduplicate target stubs by unique label depth
+                var uniq_labels = List[Int]()
+                var uniq_stubs = List[Int]()
+                for ci in range(n_t + 1):
+                    var lbl_d = labels[ci]
+                    var found_stub = -1
+                    for ui in range(len(uniq_labels)):
+                        if uniq_labels[ui] == lbl_d:
+                            found_stub = uniq_stubs[ui]
+                            break
+                    if found_stub < 0:
+                        var ti = top_idx - lbl_d
+                        var t_kind = ctrl[ti].kind
+                        var t_arity = ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
+                        if t_kind == _CTRL_LOOP and depth == ctrl[ti].stack_depth + t_arity:
+                            found_stub = ctrl[ti].start_word
+                        else:
+                            found_stub = e.pc()
+                            _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
+                            if t_kind == _CTRL_LOOP:
+                                _ = e.b(ctrl[ti].start_word - e.pc())
+                            else:
+                                ctrl[ti].end_patches.append(e.b(0))
+                        uniq_labels.append(lbl_d)
+                        uniq_stubs.append(found_stub)
+                    var rel_bytes = (found_stub - table_word) * 4
+                    e.words[table_word + ci] = UInt32(Int32(rel_bytes))
             else:
-                ctrl[def_ti].end_patches.append(e.b(0))
+                for case_i in range(n_t):
+                    e.mov_imm32(_R1, UInt32(case_i))
+                    e.cmp_w(_R0, _R1)
+                    var p_next = e.b_cond(COND_NE, 0)
+                    var ti = top_idx - labels[case_i]
+                    var t_kind = ctrl[ti].kind
+                    var t_arity = ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
+                    _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
+                    if t_kind == _CTRL_LOOP:
+                        _ = e.b(ctrl[ti].start_word - e.pc())
+                    else:
+                        ctrl[ti].end_patches.append(e.b(0))
+                    e.patch_cond_or_cbz(p_next, e.pc())
+                var def_ti = top_idx - labels[n_t]
+                var dt_kind = ctrl[def_ti].kind
+                var dt_arity = ctrl[def_ti].param_arity if dt_kind == _CTRL_LOOP else ctrl[def_ti].result_arity
+                _emit_branch_unwind(e, depth, ctrl[def_ti].stack_depth, dt_arity)
+                if dt_kind == _CTRL_LOOP:
+                    _ = e.b(ctrl[def_ti].start_word - e.pc())
+                else:
+                    ctrl[def_ti].end_patches.append(e.b(0))
             ctrl[top_idx].unreachable = True
         elif op == 0x0F:  # return
             _emit_return_epilogue(e, frame_bytes, depth, n_results)
@@ -1147,6 +1249,105 @@ def _compile_arm64_func(
             e.blr(_R16)
             e.patch_b_or_bl(p_done_ind, e.pc())
             depth = depth - c_np + c_nr
+        elif op == 0x12:  # return_call (Wasm 3.0 true tail call!)
+            var callee_global = Int(jit_read_u32_leb(code, pc))
+            var c_tidx = mod.func_type_idx(callee_global)
+            if c_tidx < 0 or c_tidx >= len(mod.types):
+                ok = False
+                break
+            var c_np = len(mod.types[c_tidx].params)
+            var c_nr = len(mod.types[c_tidx].results)
+            if c_nr != n_results:
+                ok = False
+                break
+            if depth > c_np:
+                _emit_branch_unwind(e, depth, 0, c_np)
+            if callee_global < n_imports:
+                e.str_x(_R25, _R28, JCTX_FUEL)
+                e.mov_x(_R0, _R28)
+                e.mov_imm32(_R1, UInt32(callee_global))
+                e.mov_x(_R2, _R24)
+                e.ldr_x(_R16, _R28, JCTX_HOST_CALL_FN)
+                e.blr(_R16)
+                e.mov_x(_R24, _R0)
+                e.ldr_x(_R25, _R28, JCTX_FUEL)
+                e.ldr_x(_R27, _R28, JCTX_MEM_BASE)
+                e.ldr_x(_R26, _R28, JCTX_MEM_SIZE)
+                e.ldr_x(_R0, _R28, JCTX_TRAP_CODE)
+                var p_no_trap = e.cbz_x(_R0, 0)
+                _ = e.b(trap_exit_word - e.pc())
+                e.patch_cond_or_cbz(p_no_trap, e.pc())
+                _emit_return_epilogue(e, frame_bytes, c_nr, c_nr)
+            else:
+                _emit_tail_teardown(e, frame_bytes)
+                call_patches.append((e.b(0), callee_global - n_imports))
+            ctrl[top_idx].unreachable = True
+        elif op == 0x13:  # return_call_indirect (Wasm 3.0 true indirect tail call!)
+            var exp_tidx = Int(jit_read_u32_leb(code, pc))
+            _ = jit_read_u32_leb(code, pc)  # table idx (0)
+            if exp_tidx < 0 or exp_tidx >= len(mod.types):
+                ok = False
+                break
+            var exp_canon = mod.canonical_type_id(exp_tidx)
+            var c_np = len(mod.types[exp_tidx].params)
+            var c_nr = len(mod.types[exp_tidx].results)
+            if c_nr != n_results:
+                ok = False
+                break
+            _emit_pop_x(e, _R0)  # table index in w0
+            depth -= 1
+            e.mov_w(_R0, _R0)
+            e.ldr_x(_R1, _R28, JCTX_TABLE_LEN)
+            e.cmp_x(_R0, _R1)
+            var p_tb_ok = e.b_cond(COND_CC, 0)
+            _emit_trap(e, WASM_TRAP_BOUNDS, trap_exit_word)
+            e.patch_cond_or_cbz(p_tb_ok, e.pc())
+            e.ldr_x(_R2, _R28, JCTX_TABLE_PTR)
+            e.ldr_x_reg(_R0, _R2, _R0)
+            e.ldr_x(_R1, _R28, JCTX_N_TOTAL_FUNCS)
+            e.cmp_x(_R0, _R1)
+            var p_fn_ok = e.b_cond(COND_CC, 0)
+            _emit_trap(e, WASM_TRAP_UNREACHABLE, trap_exit_word)
+            e.patch_cond_or_cbz(p_fn_ok, e.pc())
+            e.ldr_x(_R2, _R28, JCTX_FUNC_TYPES_PTR)
+            e.ldr_x_reg(_R3, _R2, _R0)
+            e.mov_imm32(_R4, UInt32(exp_canon))
+            e.cmp_x(_R3, _R4)
+            var p_sig_ok = e.b_cond(COND_EQ, 0)
+            _emit_trap(e, WASM_TRAP_INVALID_OP, trap_exit_word)
+            e.patch_cond_or_cbz(p_sig_ok, e.pc())
+            # Unwind vstack preserving c_np args (only clobbers x12..x15; x0 stays intact!)
+            if depth > c_np:
+                _emit_branch_unwind(e, depth, 0, c_np)
+            e.ldr_x(_R1, _R28, JCTX_N_IMPORTS)
+            e.cmp_x(_R0, _R1)
+            var p_is_defined = e.b_cond(COND_CS, 0)
+            # Import path
+            e.str_x(_R25, _R28, JCTX_FUEL)
+            e.mov_x(_R1, _R0)
+            e.mov_x(_R0, _R28)
+            e.mov_x(_R2, _R24)
+            e.ldr_x(_R16, _R28, JCTX_HOST_CALL_FN)
+            e.blr(_R16)
+            e.mov_x(_R24, _R0)
+            e.ldr_x(_R25, _R28, JCTX_FUEL)
+            e.ldr_x(_R27, _R28, JCTX_MEM_BASE)
+            e.ldr_x(_R26, _R28, JCTX_MEM_SIZE)
+            e.ldr_x(_R0, _R28, JCTX_TRAP_CODE)
+            var p_imp_ok = e.cbz_x(_R0, 0)
+            _ = e.b(trap_exit_word - e.pc())
+            e.patch_cond_or_cbz(p_imp_ok, e.pc())
+            _emit_return_epilogue(e, frame_bytes, c_nr, c_nr)
+            # Defined function true indirect tail jump via BR x16
+            e.patch_cond_or_cbz(p_is_defined, e.pc())
+            e.ldr_x(_R2, _R28, JCTX_FUNC_ADDRS_PTR)
+            e.ldr_x_reg(_R16, _R2, _R0)
+            var p_addr_ok = e.cbnz_x(_R16, 0)
+            _emit_trap(e, WASM_TRAP_BOUNDS, trap_exit_word)
+            e.patch_cond_or_cbz(p_addr_ok, e.pc())
+            _emit_tail_teardown(e, frame_bytes)
+            e.br(_R16)
+            ctrl[top_idx].unreachable = True
         elif op == 0x1A:  # drop
             e.sub_x_imm(_R24, _R24, 8)
             depth -= 1

@@ -44,15 +44,18 @@ from flint.wasm_jit.exec_mem import (
     WasmJitCompiledModule,
     WasmJitExecMemory,
     current_jit_arch,
+    is_win64_jit_target,
     wasm_jit_host_supported,
 )
 from flint.wasm_jit.arm64 import Arm64Emitter, jit_compile_arm64
-from flint.wasm_jit.x86_64 import X86_64Emitter, jit_compile_x86_64
+from flint.wasm_jit.x86_64 import X86_64Emitter, jit_compile_x86_64, jit_compile_x86_64_win64
 
 
 def jit_compile_native(mod: WasmJitModuleInput) -> WasmJitCompiledModule:
-    """Compiles `mod` for the active native host ISA (`aarch64` or `x86_64`)."""
+    """Compiles `mod` for the active native host ISA (`aarch64`, System V `x86_64`, or Win64 `x86_64`)."""
     comptime if CompilationTarget.is_x86():
+        if is_win64_jit_target():
+            return jit_compile_x86_64_win64(mod)
         return jit_compile_x86_64(mod)
     elif CompilationTarget.has_neon():
         return jit_compile_arm64(mod)

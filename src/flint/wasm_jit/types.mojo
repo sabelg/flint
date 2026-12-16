@@ -288,6 +288,60 @@ def jit_read_i64_leb(code: List[UInt8], mut pc: Int) -> Int64:
     return Int64(result)
 
 
+def jit_read_s33_leb(code: List[UInt8], mut pc: Int) -> Int64:
+    """Decodes a Wasm 2.0 `s33` signed LEB128 blocktype immediate (up to 5 bytes)."""
+    var result: UInt64 = 0
+    var shift: UInt64 = 0
+    var n = len(code)
+    var b: UInt8 = 0
+    var steps = 0
+    while pc < n and steps < 5:
+        b = code[pc]
+        pc += 1
+        steps += 1
+        result |= UInt64(b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            break
+    if shift < 64 and (b & 0x40) != 0:
+        result |= (~UInt64(0)) << shift
+    return Int64(result)
+
+
+def jit_decode_blocktype(
+    mod: WasmJitModuleInput, code: List[UInt8], mut pc: Int
+) -> Tuple[Bool, Int, Int]:
+    """Decodes a Wasm 2.0 blocktype (`0x40`, scalar valtype, or `s33 >= 0` type index).
+    Returns `(ok, param_arity, result_arity)`, rejecting non-scalar ref types and arity overflows."""
+    if pc >= len(code):
+        return (False, 0, 0)
+    var b0 = code[pc]
+    if b0 == WASM_BT_VOID:
+        pc += 1
+        return (True, 0, 0)
+    if jit_is_scalar_valtype(b0):
+        pc += 1
+        return (True, 0, 1)
+    if b0 == WASM_VT_FUNCREF or b0 == WASM_VT_EXTERNREF:
+        pc += 1
+        return (False, 0, 0)
+    var tidx = Int(jit_read_s33_leb(code, pc))
+    if tidx < 0 or tidx >= len(mod.types):
+        return (False, 0, 0)
+    ref bt_sig = mod.types[tidx]
+    var np = len(bt_sig.params)
+    var nr = len(bt_sig.results)
+    if np > JIT_MAX_PARAMS or nr > JIT_MAX_RESULTS:
+        return (False, 0, 0)
+    for pi in range(np):
+        if not jit_is_scalar_valtype(bt_sig.params[pi]):
+            return (False, 0, 0)
+    for ri in range(nr):
+        if not jit_is_scalar_valtype(bt_sig.results[ri]):
+            return (False, 0, 0)
+    return (True, np, nr)
+
+
 def jit_read_u32_le(code: List[UInt8], mut pc: Int) -> UInt32:
     if pc + 4 > len(code):
         pc = len(code)
@@ -318,8 +372,14 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
         var op = code[pc]
         pc += 1
         count += 1
-        # Stop at structured control-flow boundaries (including loop/block/if/br/return/end)
-        if op == 0x00 or (op >= 0x02 and op <= 0x05) or (op >= 0x0B and op <= 0x0F):
+        # Stop at structured control-flow boundaries (including loop/block/if/br/return/return_call/end)
+        if (
+            op == 0x00
+            or (op >= 0x02 and op <= 0x05)
+            or (op >= 0x0B and op <= 0x0F)
+            or op == 0x12
+            or op == 0x13
+        ):
             break
         if op == 0x10 or (op >= 0x20 and op <= 0x26) or op == 0xD2:
             _ = jit_read_u32_leb(code, pc)
@@ -377,11 +437,24 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
         pc += 1
         if op == 0x02 or op == 0x03 or op == 0x04:
             var bt = code[pc] if pc < n else WASM_BT_VOID
-            pc += 1
+            var b_arity: Int
+            if bt == WASM_BT_VOID:
+                pc += 1
+                b_arity = 0
+            elif (
+                jit_is_scalar_valtype(bt)
+                or bt == WASM_VT_FUNCREF
+                or bt == WASM_VT_EXTERNREF
+            ):
+                pc += 1
+                b_arity = 1
+            else:
+                _ = jit_read_s33_leb(code, pc)
+                b_arity = JIT_MAX_RESULTS  # Conservative upper bound without signature table
             if op == 0x04 and depth > 0:
                 depth -= 1
             block_depths.append(depth)
-            block_arities.append(0 if bt == WASM_BT_VOID else 1)
+            block_arities.append(b_arity)
         elif op == 0x05:
             if len(block_depths) > 0:
                 depth = block_depths[len(block_depths) - 1]
@@ -404,14 +477,13 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
                 _ = jit_read_u32_leb(code, pc)
             if depth > 0:
                 depth -= 1
-        elif op == 0x10:
+        elif op == 0x10 or op == 0x12:
             _ = jit_read_u32_leb(code, pc)
-            depth += 1  # Conservative upper bound without signature table
-        elif op == 0x11:
+            depth += JIT_MAX_RESULTS  # Conservative upper bound for multi-value calls
+        elif op == 0x11 or op == 0x13:
             _ = jit_read_u32_leb(code, pc)
             _ = jit_read_u32_leb(code, pc)
-            # Pops selector, may push 1 result -> net <= 0, keep conservative +1
-            depth += 1
+            depth += JIT_MAX_RESULTS
         elif op == 0x1A:
             if depth > 0:
                 depth -= 1

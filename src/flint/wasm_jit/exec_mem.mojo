@@ -60,11 +60,21 @@ def current_jit_arch() -> String:
 
 
 def wasm_jit_host_supported() -> Bool:
-    """Returns True when the current compilation target supports live native W^X JIT execution.
-    Gated to Linux & macOS (System V AMD64 / AAPCS64) until Win64 ABI emission lands in v27."""
+    """Returns True when the current compilation target supports live native W^X JIT execution
+    (Linux/macOS AAPCS64 & System V AMD64, plus Windows x64 Microsoft x64 ABI)."""
     comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
         comptime if CompilationTarget.has_neon() or CompilationTarget.is_x86():
             return True
+    elif _JIT_IS_WINDOWS:
+        comptime if CompilationTarget.is_x86():
+            return True
+    return False
+
+
+def is_win64_jit_target() -> Bool:
+    """Returns True iff the active compilation target uses the Windows x64 (Win64) calling convention."""
+    comptime if _JIT_IS_WINDOWS and CompilationTarget.is_x86():
+        return True
     return False
 
 
