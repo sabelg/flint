@@ -188,12 +188,14 @@ def _generate_rows[o: MutOrigin](params: WasmPcgParams, first: Int, end: Int,
     """The serial world and compact worker use identical lane and arithmetic order."""
     comptime lanes = 4 if is_defined["FLINT_WASM_SIMD"]() else 1
     comptime V = SIMD[DType.float32, lanes]
-    var res = Int(params.grid_res)
+    var res = max(8, min(PCG_MAX_GRID, Int(params.grid_res)))
+    var f = max(0, min(res, first))
+    var e = max(f, min(res, end))
     var ws = params.world_size
     var half = ws * Float32(0.5)
     var hscale = params.height_scale
     var seed = params.seed
-    for gz in range(first, end):
+    for gz in range(f, e):
         var wz = -half + (Float32(gz) / Float32(res - 1)) * ws
         var nz = wz / max(Float32(8.0), ws * Float32(0.35))
         for gx in range(0, res, lanes):
@@ -222,7 +224,7 @@ def _generate_rows[o: MutOrigin](params: WasmPcgParams, first: Int, end: Int,
             else:
                 h = (fbm * V(0.42) + ridge * V(0.58)) * falloff * hscale
             for lane in range(min(lanes, res - gx)):
-                output[unsafe_offset=(gz - first) * res + gx + lane] = h[lane]
+                output[unsafe_offset=(gz - f) * res + gx + lane] = h[lane]
 
 
 # Named-field reflection uses the same compiler attribute on the pinned and experimental SDKs.
@@ -441,9 +443,14 @@ struct WasmPcgWorld(Copyable, Movable):
             self.road_spline[rb + 3] = self.params.road_width
 
     def generate_rows(mut self, first: Int, end: Int):
-        var res = Int(self.params.grid_res)
+        var res = max(8, min(PCG_MAX_GRID, Int(self.params.grid_res)))
+        self.params.grid_res = Int32(res)
+        var f = max(0, min(res, first))
+        var e = max(f, min(res, end))
+        if f >= e:
+            return
         var recipe = self.params
-        _generate_rows(recipe, first, end, self.heights.unsafe_ptr().unsafe_offset(first * res))
+        _generate_rows(recipe, f, e, self.heights.unsafe_ptr().unsafe_offset(f * res))
 
     def _carve_river_and_road(mut self, res: Int):
         var ws = self.params.world_size
@@ -936,11 +943,13 @@ struct WasmPcgWorld(Copyable, Movable):
     def cook(mut self) -> Int32:
         """Deterministically cooks heightfield, splines, erosion, SDF props, and biome scatter in-place."""
         var res = max(8, min(PCG_MAX_GRID, Int(self.params.grid_res)))
+        self.params.grid_res = Int32(res)
         self.generate_rows(0, res)
         return self.finish_rows()
 
     def finish_rows(mut self) -> Int32:
-        var res = Int(self.params.grid_res)
+        var res = max(8, min(PCG_MAX_GRID, Int(self.params.grid_res)))
+        self.params.grid_res = Int32(res)
         self.grid_res = Int32(res)
         self.vertex_count = 0
         self.index_count = 0
@@ -1110,7 +1119,8 @@ def flint_pcg_rows(ptr: Int, first: Int, end: Int) abi("C") -> Int:
     if ptr == 0:
         return 0
     ref w = Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
-    if first < 0 or first > end or end > Int(w.params.grid_res):
+    var res = max(8, min(PCG_MAX_GRID, Int(w.params.grid_res)))
+    if first < 0 or first > end or end > res:
         return 0
     w.generate_rows(first, end)
     return Int(w.heights.unsafe_ptr())
@@ -1120,7 +1130,7 @@ def flint_pcg_grid_res(ptr: Int) abi("C") -> Int:
     if ptr == 0:
         return 0
     ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=ptr)[unsafe_offset=0]
-    return Int(w.params.grid_res)
+    return max(8, min(PCG_MAX_GRID, Int(w.params.grid_res)))
 
 @export("flint_pcg_finish_rows")
 def flint_pcg_finish_rows(ptr: Int) abi("C") -> Int32:

@@ -10,6 +10,7 @@ Strictly enforces W^X:
 from std.collections import List
 from std.ffi import external_call
 from std.memory import Pointer
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.wasm_jit.types import WasmJitCtx
 
@@ -29,7 +30,11 @@ comptime _WIN_MEM_COMMIT_RESERVE: UInt32 = 0x3000
 comptime _WIN_MEM_RELEASE: UInt32 = 0x8000
 comptime _WIN_PAGE_READWRITE: UInt32 = 0x04
 comptime _WIN_PAGE_EXECUTE_READ: UInt32 = 0x20
-comptime _JIT_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+comptime _JIT_IS_WINDOWS: Bool = (
+    is_defined["FLINT_TARGET_WINDOWS"]()
+    and (not CompilationTarget.is_linux())
+    and (not CompilationTarget.is_macos())
+)
 
 
 def _os_page_size() -> Int:
@@ -55,8 +60,9 @@ def current_jit_arch() -> String:
 
 
 def wasm_jit_host_supported() -> Bool:
-    """Returns True when the current compilation target supports live native W^X JIT execution."""
-    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos() or _JIT_IS_WINDOWS:
+    """Returns True when the current compilation target supports live native W^X JIT execution.
+    Gated to Linux & macOS (System V AMD64 / AAPCS64) until Win64 ABI emission lands in v27."""
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
         comptime if CompilationTarget.has_neon() or CompilationTarget.is_x86():
             return True
     return False
@@ -200,7 +206,7 @@ struct WasmJitExecMemory(Movable):
                 addr,
                 Int64(map_len),
                 _WIN_PAGE_EXECUTE_READ,
-                Int(Pointer(to=old_prot)),
+                Pointer(to=old_prot),
             )
             if ok == 0:
                 _ = external_call["VirtualFree", Int32](addr, Int64(0), _WIN_MEM_RELEASE)

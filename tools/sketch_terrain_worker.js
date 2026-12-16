@@ -62,7 +62,12 @@ async function runTerrainJob(script, message, lane = 0) {
 async function prepareTerrain(msg) {
   const isRow = !!msg.range;
   if (!scratch || scratch.generation !== msg.generation) {
-    const memory = new WebAssembly.Memory({initial:msg.minPages, maximum:256});
+    const isShared = Boolean(msg.shared);
+    const memory = new WebAssembly.Memory({
+      initial: msg.minPages,
+      maximum: isShared ? Math.max(msg.minPages || 1, 4096) : Math.max(msg.minPages || 1, 256),
+      shared: isShared,
+    });
     if (!WebAssembly.Module.imports(msg.module).some(i=>i.kind==="memory" && i.module==="env" && i.name==="memory"))
       throw Error("Candidate must import env.memory");
     const ex = (await WebAssembly.instantiate(msg.module,{env:{..._mathEnv,memory}})).exports;
@@ -139,7 +144,7 @@ async function stageTerrain(msg) {
   const nextGeneration = msg.bytes ? ++generation : activeGeneration;
   const dispatched = performance.now();
   const result = await runTerrainJob(terrainScript, {type:"prepareTerrain", module, size,
-    workers, calls:terrainCalls, minPages:terrainMinPages, layout:terrainABI, generation:nextGeneration, params:msg.params, recipe, script:terrainScript});
+    workers, calls:terrainCalls, minPages:terrainMinPages, shared: Boolean(typeof FLINT_WASM_MANIFEST !== "undefined" && FLINT_WASM_MANIFEST.atomics), layout:terrainABI, generation:nextGeneration, params:msg.params, recipe, script:terrainScript});
   const received = performance.now();
   const {header,verts,idxs,insts} = result;
   const target = terrainStandby;

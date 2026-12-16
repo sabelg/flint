@@ -450,6 +450,154 @@ def _mod_get_u32(buf: List[UInt8], off: Int) -> UInt32:
     )
 
 
+def _is_valid_utf8_bytes(data: List[UInt8]) -> Bool:
+    """Validates RFC 3629 UTF-8 byte sequence (rejecting overlong encodings, surrogates, and >U+10FFFF)."""
+    var n = len(data)
+    var i = 0
+    while i < n:
+        var b0 = data[i]
+        if b0 <= 0x7F:
+            i += 1
+        elif b0 >= 0xC2 and b0 <= 0xDF:
+            if i + 1 >= n or (data[i + 1] & 0xC0) != 0x80:
+                return False
+            i += 2
+        elif b0 == 0xE0:
+            if i + 2 >= n or data[i + 1] < 0xA0 or data[i + 1] > 0xBF or (data[i + 2] & 0xC0) != 0x80:
+                return False
+            i += 3
+        elif (b0 >= 0xE1 and b0 <= 0xEC) or (b0 >= 0xEE and b0 <= 0xEF):
+            if i + 2 >= n or (data[i + 1] & 0xC0) != 0x80 or (data[i + 2] & 0xC0) != 0x80:
+                return False
+            i += 3
+        elif b0 == 0xED:
+            if i + 2 >= n or data[i + 1] < 0x80 or data[i + 1] > 0x9F or (data[i + 2] & 0xC0) != 0x80:
+                return False
+            i += 3
+        elif b0 == 0xF0:
+            if (
+                i + 3 >= n
+                or data[i + 1] < 0x90
+                or data[i + 1] > 0xBF
+                or (data[i + 2] & 0xC0) != 0x80
+                or (data[i + 3] & 0xC0) != 0x80
+            ):
+                return False
+            i += 4
+        elif b0 >= 0xF1 and b0 <= 0xF3:
+            if (
+                i + 3 >= n
+                or (data[i + 1] & 0xC0) != 0x80
+                or (data[i + 2] & 0xC0) != 0x80
+                or (data[i + 3] & 0xC0) != 0x80
+            ):
+                return False
+            i += 4
+        elif b0 == 0xF4:
+            if (
+                i + 3 >= n
+                or data[i + 1] < 0x80
+                or data[i + 1] > 0x8F
+                or (data[i + 2] & 0xC0) != 0x80
+                or (data[i + 3] & 0xC0) != 0x80
+            ):
+                return False
+            i += 4
+        else:
+            return False
+    return True
+
+
+def _bytes_to_safe_utf8_string(mut data: List[UInt8], truncated: Bool) -> String:
+    """Converts raw guest bytes to a valid UTF-8 `String`, backing off any partial trailing UTF-8
+    codepoint when truncated at the log cap and replacing invalid sequences with U+FFFD."""
+    if truncated and len(data) > 0:
+        var n = len(data)
+        var back = 0
+        while back < 3 and back < n and (data[n - 1 - back] & 0xC0) == 0x80:
+            back += 1
+        var lead_idx = n - 1 - back
+        if lead_idx >= 0:
+            var lead = data[lead_idx]
+            var expected = 1
+            if lead >= 0xC2 and lead <= 0xDF:
+                expected = 2
+            elif lead >= 0xE0 and lead <= 0xEF:
+                expected = 3
+            elif lead >= 0xF0 and lead <= 0xF4:
+                expected = 4
+            var have = n - lead_idx
+            if expected > 1 and have < expected:
+                for _ in range(have):
+                    _ = data.pop()
+    if _is_valid_utf8_bytes(data):
+        return String(unsafe_from_utf8=data)
+    var clean = List[UInt8](capacity=len(data))
+    var n = len(data)
+    var i = 0
+    while i < n:
+        var b0 = data[i]
+        if b0 <= 0x7F:
+            clean.append(b0)
+            i += 1
+        elif b0 >= 0xC2 and b0 <= 0xDF and i + 1 < n and (data[i + 1] & 0xC0) == 0x80:
+            clean.append(b0)
+            clean.append(data[i + 1])
+            i += 2
+        elif (
+            (b0 == 0xE0 and i + 2 < n and data[i + 1] >= 0xA0 and data[i + 1] <= 0xBF and (data[i + 2] & 0xC0) == 0x80)
+            or (
+                ((b0 >= 0xE1 and b0 <= 0xEC) or (b0 >= 0xEE and b0 <= 0xEF))
+                and i + 2 < n
+                and (data[i + 1] & 0xC0) == 0x80
+                and (data[i + 2] & 0xC0) == 0x80
+            )
+            or (b0 == 0xED and i + 2 < n and data[i + 1] >= 0x80 and data[i + 1] <= 0x9F and (data[i + 2] & 0xC0) == 0x80)
+        ):
+            clean.append(b0)
+            clean.append(data[i + 1])
+            clean.append(data[i + 2])
+            i += 3
+        elif (
+            (
+                b0 == 0xF0
+                and i + 3 < n
+                and data[i + 1] >= 0x90
+                and data[i + 1] <= 0xBF
+                and (data[i + 2] & 0xC0) == 0x80
+                and (data[i + 3] & 0xC0) == 0x80
+            )
+            or (
+                b0 >= 0xF1
+                and b0 <= 0xF3
+                and i + 3 < n
+                and (data[i + 1] & 0xC0) == 0x80
+                and (data[i + 2] & 0xC0) == 0x80
+                and (data[i + 3] & 0xC0) == 0x80
+            )
+            or (
+                b0 == 0xF4
+                and i + 3 < n
+                and data[i + 1] >= 0x80
+                and data[i + 1] <= 0x8F
+                and (data[i + 2] & 0xC0) == 0x80
+                and (data[i + 3] & 0xC0) == 0x80
+            )
+        ):
+            clean.append(b0)
+            clean.append(data[i + 1])
+            clean.append(data[i + 2])
+            clean.append(data[i + 3])
+            i += 4
+        else:
+            # UTF-8 replacement character U+FFFD
+            clean.append(0xEF)
+            clean.append(0xBF)
+            clean.append(0xBD)
+            i += 1
+    return String(unsafe_from_utf8=clean)
+
+
 def _mod_get_str(buf: List[UInt8], mut off: Int) raises -> String:
     if off + 4 > len(buf):
         raise Error("flmod: truncated string length")
@@ -461,6 +609,8 @@ def _mod_get_str(buf: List[UInt8], mut off: Int) raises -> String:
     for i in range(n):
         out.append(buf[off + i])
     off += n
+    if not _is_valid_utf8_bytes(out):
+        raise Error("flmod: invalid UTF-8 string")
     return String(unsafe_from_utf8=out)
 
 
@@ -857,6 +1007,8 @@ struct _WasmBinReader(Copyable, Movable):
         for i in range(n):
             out.append(self.data[self.pos + i])
         self.pos += n
+        if not _is_valid_utf8_bytes(out):
+            raise Error("wasm: invalid UTF-8 name")
         return String(unsafe_from_utf8=out)
 
     def read_bytes(mut self, n: Int) raises -> List[UInt8]:
@@ -1224,6 +1376,13 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             var t2 = _val_pop_any(stack, ctrl[top])
             var t1 = _val_pop_any(stack, ctrl[top])
+            if (
+                t1 == WASM_VAL_FUNCREF
+                or t1 == WASM_VAL_EXTERNREF
+                or t2 == WASM_VAL_FUNCREF
+                or t2 == WASM_VAL_EXTERNREF
+            ):
+                raise Error("wasm validate: untyped select disallowed on reference types")
             if t1 != _WASM_VAL_UNKNOWN and t2 != _WASM_VAL_UNKNOWN and t1 != t2:
                 raise Error("wasm validate: select operand type mismatch")
             stack.append(t2 if t1 == _WASM_VAL_UNKNOWN else t1)
@@ -2247,12 +2406,14 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     for i in range(n_params):
         tmp_stack.append(WasmVal(ft.params[i], sp_ptr[unsafe_offset=i]))
 
+    var host_fuel = Int(ctx.fuel)
     var trap: Int
     if ctx.exposed_tids_addr != 0:
         ref tids = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
-        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), tids)
+        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), tids, host_fuel)
     else:
-        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int]())
+        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int](), host_fuel)
+    ctx.fuel = Int64(host_fuel)
 
     # Sync vm.globals -> JIT shadow globals after host call
     for gi in range(n_globs):
@@ -2678,12 +2839,15 @@ struct ModSandboxVm(Copyable, Movable):
         self._data_dropped = data_drop^
         self.wasi_exit_code = 0
         self.wasi_exited = False
+        self._wasi_rng_state = UInt64(0x9E3779B97F4A7C15)
         self.wasm_loaded = True
         self._compile_wasm_jit()
         if start_fidx >= 0:
             var st_trap = self._exec_wasm_func_idx(start_fidx, List[WasmVal](), 0, List[Int]())
             if st_trap != TRAP_NONE:
                 self.wasm_loaded = False
+                self.jit_module.release_exec()
+                self.jit_module = WasmJitCompiledModule()
                 raise Error("wasm: start function trapped: " + self.last_trap_msg)
 
     def mem_size_pages(self) -> Int:
@@ -2734,6 +2898,8 @@ struct ModSandboxVm(Copyable, Movable):
         var bytes = List[UInt8](capacity=n)
         for i in range(n):
             bytes.append(self.memory[p + i])
+        if not _is_valid_utf8_bytes(bytes):
+            return (False, String(""))
         return (True, String(unsafe_from_utf8=bytes))
 
     def register_entity_handle(mut self, e: Entity) -> Int32:
@@ -2931,6 +3097,7 @@ struct ModSandboxVm(Copyable, Movable):
         mut stack: List[WasmVal],
         host_handle: Int,
         exposed_tids: List[Int],
+        mut fuel: Int,
     ) -> Int:
         var req = _wasm_host_required_cap(host_id)
         var granted = self.manifest.granted_caps & MOD_CAP_ALL
@@ -3007,7 +3174,13 @@ struct ModSandboxVm(Copyable, Movable):
                 return TRAP_MEMORY_OOB
             var msg_bytes = List[UInt8]()
             var total_written: UInt32 = 0
+            var truncated = False
             for ii in range(iov_cnt):
+                if fuel <= 0:
+                    self.last_trap_msg = "wasm instruction fuel exhausted"
+                    return TRAP_OUT_OF_FUEL
+                fuel -= 1
+                self.last_fuel_used += 1
                 var off = Int(iov_base) + ii * 8
                 var bptr = (
                     UInt32(self.memory[off])
@@ -3025,12 +3198,18 @@ struct ModSandboxVm(Copyable, Movable):
                 var bend = bstart + UInt64(blen)
                 if bend < bstart or bend > UInt64(len(self.memory)):
                     return TRAP_MEMORY_OOB
-                for k in range(Int(blen)):
-                    if len(msg_bytes) < 512:
+                var remaining_cap = 512 - len(msg_bytes)
+                if remaining_cap > 0:
+                    var copy_len = min(Int(blen), remaining_cap)
+                    for k in range(copy_len):
                         msg_bytes.append(self.memory[Int(bstart) + k])
+                    if Int(blen) > copy_len:
+                        truncated = True
+                elif blen > UInt32(0):
+                    truncated = True
                 total_written += blen
             if len(self.log_messages) < MOD_MAX_LOG_LINES:
-                self.log_messages.append(String(unsafe_from_utf8=msg_bytes))
+                self.log_messages.append(_bytes_to_safe_utf8_string(msg_bytes, truncated))
             var nw_off = nw_chk[1]
             self.memory[nw_off] = UInt8(total_written & 0xFF)
             self.memory[nw_off + 1] = UInt8((total_written >> 8) & 0xFF)
@@ -3044,7 +3223,10 @@ struct ModSandboxVm(Copyable, Movable):
                 return TRAP_BOUNDS
             var time_ptr = stack.pop().as_u32()
             _ = stack.pop()  # precision (i64)
-            _ = stack.pop()  # clock_id (i32)
+            var clock_id = stack.pop().as_i32()
+            if clock_id != Int32(0) and clock_id != Int32(1):
+                stack.append(WasmVal.i32(28))  # WASI EINVAL
+                return TRAP_NONE
             var t_chk = self._mem_bounds_ok(time_ptr, UInt32(0), 8)
             if not t_chk[0]:
                 return TRAP_MEMORY_OOB
@@ -3067,6 +3249,13 @@ struct ModSandboxVm(Copyable, Movable):
             var bend = bstart + UInt64(buf_len)
             if bend < bstart or bend > UInt64(len(self.memory)):
                 return TRAP_MEMORY_OOB
+            var rng_fuel = 1 + Int(buf_len) // 64
+            if fuel < rng_fuel:
+                fuel = 0
+                self.last_trap_msg = "wasm instruction fuel exhausted"
+                return TRAP_OUT_OF_FUEL
+            fuel -= rng_fuel
+            self.last_fuel_used += rng_fuel
             var st = self._wasi_rng_state
             for k in range(Int(buf_len)):
                 # Deterministic SplitMix64 step
@@ -3086,7 +3275,7 @@ struct ModSandboxVm(Copyable, Movable):
             var code = Int(stack.pop().as_i32())
             self.wasi_exit_code = code
             self.wasi_exited = True
-            self.last_trap_msg = "wasi proc_exit(" + String(code) + ")"
+            self.last_trap_msg = "" if code == 0 else ("wasi proc_exit(" + String(code) + ")")
             return TRAP_UNREACHABLE
 
         var world_addr = self._resolve_host_world_addr(host_handle)
@@ -3282,9 +3471,9 @@ struct ModSandboxVm(Copyable, Movable):
         var type_idx = self.module.functions[local_fidx].type_idx
         var n_params = len(self.module.types[type_idx].params)
         var n_results = len(self.module.types[type_idx].results)
-        if len(args) < n_params:
+        if len(args) != n_params:
             self.last_trap = TRAP_BOUNDS
-            self.last_trap_msg = "insufficient arguments for wasm export"
+            self.last_trap_msg = "argument count mismatch for wasm export"
             return self.last_trap
 
         # Ensure scratch value stack & shadow arrays are sized
@@ -3364,6 +3553,7 @@ struct ModSandboxVm(Copyable, Movable):
         if trap != TRAP_NONE:
             if self.wasi_exited and self.wasi_exit_code == 0:
                 self.last_trap = TRAP_NONE
+                self.last_trap_msg = ""
                 self.jit_calls += 1
                 return TRAP_NONE
             self.last_trap = trap
@@ -3447,15 +3637,22 @@ struct ModSandboxVm(Copyable, Movable):
             self.last_trap_msg = "invalid wasm function index"
             return self.last_trap
         if global_fidx < n_imports:
+            var imp_tidx = self.module.imports[global_fidx].type_idx
+            var imp_n_params = len(self.module.types[imp_tidx].params)
+            if len(args) != imp_n_params:
+                self.last_trap = TRAP_BOUNDS
+                self.last_trap_msg = "argument count mismatch for wasm export"
+                return self.last_trap
             var imp_stack = List[WasmVal](capacity=len(args) + 2)
             for i in range(len(args)):
                 imp_stack.append(args[i])
             var htrap = self._invoke_wasm_host(
-                self.module.imports[global_fidx].host_id, imp_stack, host_handle, exposed_tids
+                self.module.imports[global_fidx].host_id, imp_stack, host_handle, exposed_tids, fuel
             )
             if htrap != TRAP_NONE:
                 if self.wasi_exited and self.wasi_exit_code == 0:
                     self.last_trap = TRAP_NONE
+                    self.last_trap_msg = ""
                     return TRAP_NONE
                 self.last_trap = htrap
                 return self.last_trap
@@ -3467,6 +3664,12 @@ struct ModSandboxVm(Copyable, Movable):
             self.last_trap_msg = "export does not refer to a defined wasm function"
             return self.last_trap
         var entry_local_fidx = global_fidx - n_imports
+        var entry_tidx = self.module.functions[entry_local_fidx].type_idx
+        var entry_n_params = len(self.module.types[entry_tidx].params)
+        if len(args) != entry_n_params:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "argument count mismatch for wasm export"
+            return self.last_trap
 
         # Fast native W^X ARM64 / x86_64 JIT tier (falls back cleanly to interpreter on any miss or reentrancy)
         if self.enable_jit and not self._in_jit_call and wasm_jit_host_supported():
@@ -3655,10 +3858,11 @@ struct ModSandboxVm(Copyable, Movable):
                 frames[top_fi].pc = pc
                 if target_fn < n_imports:
                     var hid = self.module.imports[target_fn].host_id
-                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
+                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids, fuel)
                     if htrap != TRAP_NONE:
                         if self.wasi_exited and self.wasi_exit_code == 0:
                             self.last_trap = TRAP_NONE
+                            self.last_trap_msg = ""
                             return TRAP_NONE
                         self.last_trap = htrap
                         return self.last_trap
@@ -3721,10 +3925,11 @@ struct ModSandboxVm(Copyable, Movable):
                     return self.last_trap
                 if target_fn < n_imports:
                     var hid = self.module.imports[target_fn].host_id
-                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
+                    var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids, fuel)
                     if htrap != TRAP_NONE:
                         if self.wasi_exited and self.wasi_exit_code == 0:
                             self.last_trap = TRAP_NONE
+                            self.last_trap_msg = ""
                             return TRAP_NONE
                         self.last_trap = htrap
                         return self.last_trap

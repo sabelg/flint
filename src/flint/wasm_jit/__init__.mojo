@@ -27,8 +27,10 @@ from flint.wasm_jit.types import (
     WASM_TRAP_SIGNATURE_INVALID,
     WASM_TRAP_STACK_OVERFLOW,
     WASM_TRAP_UNREACHABLE,
+    WASM_VT_EXTERNREF,
     WASM_VT_F32,
     WASM_VT_F64,
+    WASM_VT_FUNCREF,
     WASM_VT_I32,
     WASM_VT_I64,
     WasmJitCtx,
@@ -36,6 +38,7 @@ from flint.wasm_jit.types import (
     WasmJitModuleInput,
     WasmJitTypeSig,
     jit_compute_max_stack_depth,
+    jit_count_entry_bb_ops,
 )
 from flint.wasm_jit.exec_mem import (
     WasmJitCompiledModule,

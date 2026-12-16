@@ -60,7 +60,7 @@ struct WasmSharedArena(Copyable, Movable):
 
     def reset(mut self, base_addr: Int, capacity_bytes: Int):
         """Initializes or resets the shared arena over `[base_addr, base_addr + capacity_bytes)`."""
-        if base_addr < 0 or capacity_bytes <= 0:
+        if base_addr < 0 or capacity_bytes <= 0 or base_addr > Int.MAX - (WASM_ARENA_ALIGN - 1):
             self.magic = WASM_ARENA_MAGIC
             self.base_addr = 0
             self.capacity = 0
@@ -73,7 +73,8 @@ struct WasmSharedArena(Copyable, Movable):
             return
         var aligned_base = _align_up(base_addr)
         var delta = aligned_base - base_addr
-        var usable = min(0x7FFFFFFF, max(0, capacity_bytes - delta))
+        var max_headroom = Int.MAX - aligned_base
+        var usable = min(0x7FFFFFFF, min(max_headroom, max(0, capacity_bytes - delta)))
         self.magic = WASM_ARENA_MAGIC
         self.base_addr = aligned_base
         self.capacity = Int32(usable)
@@ -152,7 +153,10 @@ struct WasmSharedArena(Copyable, Movable):
         """Frees an allocated pointer and coalesces adjacent free blocks."""
         if addr < Int(self.base_addr):
             return False
-        var rel = Int32(addr - Int(self.base_addr))
+        var rel_i = addr - Int(self.base_addr)
+        if rel_i < 0 or rel_i >= Int(self.capacity):
+            return False
+        var rel = Int32(rel_i)
         var found = -1
         for i in range(Int(self.block_count)):
             if self.blocks[i].in_use != 0 and self.blocks[i].offset == rel:

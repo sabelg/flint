@@ -53,6 +53,7 @@ from flint.wasm_jit.types import (
     WASM_VT_I64,
     WasmJitModuleInput,
     jit_count_entry_bb_ops,
+    jit_is_scalar_valtype,
     jit_read_i32_leb,
     jit_read_i64_leb,
     jit_read_u32_le,
@@ -396,6 +397,10 @@ struct Arm64Emitter(Copyable, Movable):
 
     def strh_w(mut self, rt: UInt32, rn: UInt32):
         self.emit(UInt32(0x79000000) | (rn << 5) | rt)
+
+    def ldur_x(mut self, rt: UInt32, rn: UInt32, simm9: Int):
+        var imm = UInt32(simm9) & 0x1FF
+        self.emit(UInt32(0xF8400000) | (imm << 12) | (rn << 5) | rt)
 
     def str_w(mut self, rt: UInt32, rn: UInt32):
         self.emit(UInt32(0xB9000000) | (rn << 5) | rt)
@@ -766,6 +771,19 @@ def _compile_arm64_func(
     if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > 1:
         e.overflow = prev_overflow
         return False
+    # Reject reference/non-scalar params, results, or locals (prevents forged funcref(0) via zero-init)
+    for pi in range(n_params):
+        if not jit_is_scalar_valtype(ft.params[pi]):
+            e.overflow = prev_overflow
+            return False
+    for ri in range(n_results):
+        if not jit_is_scalar_valtype(ft.results[ri]):
+            e.overflow = prev_overflow
+            return False
+    for li in range(len(fb.local_types)):
+        if not jit_is_scalar_valtype(fb.local_types[li]):
+            e.overflow = prev_overflow
+            return False
 
     # 1. Function Prologue
     e.stp_pre_sp(_FP, _LR, -16)
@@ -1135,6 +1153,9 @@ def _compile_arm64_func(
         elif op == 0x1B or op == 0x1C:  # select / select t*
             if op == 0x1C:
                 var nv = Int(jit_read_u32_leb(code, pc))
+                if nv != 1 or pc >= clen or not jit_is_scalar_valtype(code[pc]):
+                    ok = False
+                    break
                 pc += nv
             _emit_pop_x(e, _R2)  # cond
             _emit_pop_x(e, _R1)  # val2
@@ -1164,12 +1185,11 @@ def _compile_arm64_func(
             if idx < 0 or idx >= n_locals:
                 ok = False
                 break
-            _emit_pop_x(e, _R0)
+            e.ldur_x(_R0, _R24, -8)
             e.str_x(_R0, _R23, idx * 8)
-            _emit_push_x(e, _R0)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0:
+            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
                 ok = False
                 break
             if idx < 4096:
@@ -1181,7 +1201,7 @@ def _compile_arm64_func(
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0:
+            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
                 ok = False
                 break
             _emit_pop_x(e, _R0)
@@ -1765,8 +1785,11 @@ def _compile_arm64_func(
     if max_depth >= JIT_VSTACK_SLOTS - 4:
         ok = False
     if ok:
-        var need_bytes = UInt32((max_depth + 4) * 8)
-        e.words[vstk_need_patch] = UInt32(0xD2800000) | ((need_bytes & 0xFFFF) << 5) | _R9
+        var need_bytes = (max_depth + 4) * 8
+        if need_bytes < 0 or need_bytes > 0xFFFF:
+            ok = False
+        else:
+            e.words[vstk_need_patch] = UInt32(0xD2800000) | ((UInt32(need_bytes) & 0xFFFF) << 5) | _R9
 
     if not ok or e.overflow or len(ctrl) != 0:
         while len(e.words) > saved_pc:

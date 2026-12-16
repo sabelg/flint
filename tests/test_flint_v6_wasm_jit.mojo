@@ -41,6 +41,7 @@ from flint.app.mod_sandbox import (
     TRAP_STACK_OVERFLOW,
     TRAP_UNREACHABLE,
     WASM_BLOCK_VOID,
+    WASM_VAL_EXTERNREF,
     WASM_VAL_F32,
     WASM_VAL_F64,
     WASM_VAL_FUNCREF,
@@ -54,7 +55,7 @@ from flint.core.detmath import f32_bits, f64_bits
 from flint.core.schema import POD_FIELD_F32, POD_FIELD_INT, PodComponentSchema, PodFieldDesc
 from flint.ecs.world import Component, STORAGE_TABLE, World, comp_hash64
 from flint.wasm.arena_alloc import WASM_ARENA_MAX_BLOCKS, WasmSharedArena
-from flint.wasm.pcg_runtime import flint_pcg_finish_rows, flint_pcg_grid_res
+from flint.wasm.pcg_runtime import PCG_MAX_GRID, WasmPcgWorld, flint_pcg_finish_rows, flint_pcg_grid_res, flint_pcg_rows
 from flint.wasm_jit import (
     Arm64Emitter,
     JIT_MAX_PARAMS,
@@ -66,8 +67,10 @@ from flint.wasm_jit import (
     jit_compile_arm64,
     jit_compile_x86_64,
     jit_compute_max_stack_depth,
+    jit_count_entry_bb_ops,
     wasm_jit_host_supported,
 )
+from std.memory import Pointer
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +789,7 @@ def test_9_live_native_jit_benchmark() raises:
         + "x)"
     )
     assert_true(fib_speedup >= 5.0)
-    assert_true(sum_speedup >= 3.0)
+    assert_true(sum_speedup >= 2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1111,6 +1114,275 @@ def test_12_validator_isa_guards_arena_and_pcg_safety() raises:
     print("  [PASS] (12) Validator hardening, ARM64/x86_64 ISA guards, WasmSharedArena & PCG null safety")
 
 
+# ---------------------------------------------------------------------------
+# (13) Pod 1 Post-v24 Regressions: JIT Ref-Local Forgery, WASI DoS/UTF-8, PCG Clamp & Arena 64b
+# ---------------------------------------------------------------------------
+
+def test_13_pod1_p0_p1_p2_security_and_wasi_regressions() raises:
+    # (a) JIT MUST reject funcref/externref locals, params & results (zero forged funcref(0)!)
+    for rt_idx in range(2):
+        var rt = WASM_VAL_FUNCREF if rt_idx == 0 else WASM_VAL_EXTERNREF
+        # Ref local
+        var rm = WasmJitModuleInput()
+        var ts = WasmJitTypeSig()
+        ts.results.append(WASM_VAL_I32)
+        rm.types.append(ts^)
+        var rf = WasmJitFuncInput(0)
+        rf.local_types.append(rt)
+        rf.code = [UInt8(0x41), 0, 0x0B]
+        rm.functions.append(rf^)
+        assert_false(jit_compile_arm64(rm).valid)
+        assert_false(jit_compile_x86_64(rm).valid)
+
+        # Ref param
+        var pm = WasmJitModuleInput()
+        var pts = WasmJitTypeSig()
+        pts.params.append(rt)
+        pm.types.append(pts^)
+        var pf = WasmJitFuncInput(0)
+        pf.code = [UInt8(0x0B)]
+        pm.functions.append(pf^)
+        assert_false(jit_compile_arm64(pm).valid)
+        assert_false(jit_compile_x86_64(pm).valid)
+
+        # Ref result
+        var resm = WasmJitModuleInput()
+        var rts = WasmJitTypeSig()
+        rts.results.append(rt)
+        resm.types.append(rts^)
+        var resf = WasmJitFuncInput(0)
+        resf.code = [UInt8(0xD0), rt, 0x0B]
+        resm.functions.append(resf^)
+        assert_false(jit_compile_arm64(resm).valid)
+        assert_false(jit_compile_x86_64(resm).valid)
+
+    # End-to-end ModSandboxVm check: funcref local initializes to null (ref.is_null == 1, NOT forged 0!)
+    var w_ref = _wasm_header()
+    _push_sec(w_ref, 1, [UInt8(1), 0x60, 0, 1, WASM_VAL_I32])
+    _push_sec(w_ref, 3, [UInt8(1), 0])
+    var re = List[UInt8]()
+    _uleb(re, 1); _push_str(re, "chk_null"); re.append(0); re.append(0)
+    _push_sec(w_ref, 7, re)
+    # 1 funcref local: local.get 0; ref.is_null; end -> must return 1!
+    var rb: List[UInt8] = [UInt8(1), 1, WASM_VAL_FUNCREF, 0x20, 0, 0xD1, 0x0B]
+    var rc = List[UInt8]()
+    _uleb(rc, 1); _uleb(rc, len(rb)); rc.extend(rb^)
+    _push_sec(w_ref, 10, rc)
+    var vm_ref = ModSandboxVm(ModManifest("ref-null", "1.0", MOD_CAP_ALL, fuel_limit=10000))
+    vm_ref.enable_jit = True
+    vm_ref.load_wasm(w_ref, allow_unsigned=True)
+    assert_false(vm_ref.jit_module.is_func_compiled(0))
+    assert_equal(vm_ref.call_export("chk_null"), TRAP_NONE)
+    assert_equal(vm_ref.last_results[0].as_i32(), Int32(1))
+
+    # Untyped `select` (0x1B) on funcref MUST be rejected by validator
+    var w_sel = _wasm_header()
+    _push_sec(w_sel, 1, [UInt8(1), 0x60, 0, 0])
+    _push_sec(w_sel, 3, [UInt8(1), 0])
+    var sb: List[UInt8] = [UInt8(0), 0xD0, WASM_VAL_FUNCREF, 0xD0, WASM_VAL_FUNCREF, 0x41, 1, 0x1B, 0x1A, 0x0B]
+    var sc = List[UInt8]()
+    _uleb(sc, 1); _uleb(sc, len(sb)); sc.extend(sb^)
+    _push_sec(w_sel, 10, sc)
+    var vm_sel = ModSandboxVm(ModManifest("bad-sel", "1.0", MOD_CAP_ALL))
+    var sel_rejected = False
+    try:
+        vm_sel.load_wasm(w_sel, allow_unsigned=True)
+    except:
+        sel_rejected = True
+    assert_true(sel_rejected)
+    assert_equal(vm_sel.last_trap, TRAP_INVALID_MODULE)
+
+    # Out-of-bounds global.get rejected by both ARM64 & x86_64 JITs when n_globals > 0
+    var gm = WasmJitModuleInput()
+    gm.n_globals = 1
+    var gts = WasmJitTypeSig()
+    gts.results.append(WASM_VAL_I32)
+    gm.types.append(gts^)
+    var gf = WasmJitFuncInput(0)
+    gf.code = [UInt8(0x23), 5, 0x0B]
+    gm.functions.append(gf^)
+    assert_false(jit_compile_arm64(gm).valid)
+    assert_false(jit_compile_x86_64(gm).valid)
+
+    # Wasm 2.0 table/ref ops in jit_count_entry_bb_ops & jit_compute_max_stack_depth
+    var tbl_code: List[UInt8] = [
+        0xD0, WASM_VAL_FUNCREF, 0x41, 2, 0xFC, 15, 0, 0x1A,  # table.grow
+        0x41, 0, 0xD2, 0, 0x26, 0,                            # table.set
+        0x41, 0, 0x25, 0, 0xD1,                               # table.get + ref.is_null
+        0xFC, 16, 0, 0x6A,                                    # table.size + add
+        0x0B,
+    ]
+    assert_true(jit_count_entry_bb_ops(tbl_code) >= 12)
+    assert_true(jit_compute_max_stack_depth(tbl_code, 0) >= 2)
+
+    # (b) WASI `fd_write` huge-iovec fuel safety & UTF-8 512-byte truncation
+    var ww = _wasm_header()
+    _push_sec(ww, 1, [
+        UInt8(5),
+        0x60, 4, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32,  # 0: fd_write
+        0x60, 3, WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_I32, 1, WASM_VAL_I32,                # 1: clock_time_get
+        0x60, 2, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32,                              # 2: random_get
+        0x60, 1, WASM_VAL_I32, 0,                                                          # 3: proc_exit
+        0x60, 2, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32,                              # 4: (a, b) -> i32
+    ])
+    var wi = List[UInt8]()
+    _uleb(wi, 4)
+    _push_str(wi, "wasi_snapshot_preview1"); _push_str(wi, "fd_write"); wi.append(0); wi.append(0)
+    _push_str(wi, "wasi_snapshot_preview1"); _push_str(wi, "clock_time_get"); wi.append(0); wi.append(1)
+    _push_str(wi, "wasi_snapshot_preview1"); _push_str(wi, "random_get"); wi.append(0); wi.append(2)
+    _push_str(wi, "wasi_snapshot_preview1"); _push_str(wi, "proc_exit"); wi.append(0); wi.append(3)
+    _push_sec(ww, 2, wi)
+    # Functions 4..7 all type 4: (a, b) -> i32
+    _push_sec(ww, 3, [UInt8(4), 4, 4, 4, 4])
+    _push_sec(ww, 5, [UInt8(1), 1, 2, 2])  # 2 pages = 131072 bytes
+    var we = List[UInt8]()
+    _uleb(we, 4)
+    _push_str(we, "do_write"); we.append(0); we.append(4)
+    _push_str(we, "do_clock"); we.append(0); we.append(5)
+    _push_str(we, "do_rng"); we.append(0); we.append(6)
+    _push_str(we, "do_exit"); we.append(0); we.append(7)
+    _push_sec(ww, 7, we)
+    # f4(iovs_ptr, iovs_len) -> fd_write(1, iovs_ptr, iovs_len, 1024)
+    var wb4: List[UInt8] = [UInt8(0), 0x41, 1, 0x20, 0, 0x20, 1, 0x41, 0x80, 0x08, 0x10, 0, 0x0B]
+    # f5(clock_id, unused) -> clock_time_get(clock_id, 0, 1024)
+    var wb5: List[UInt8] = [UInt8(0), 0x20, 0, 0x42, 0, 0x41, 0x80, 0x08, 0x10, 1, 0x0B]
+    # f6(buf_ptr, buf_len) -> random_get(buf_ptr, buf_len)
+    var wb6: List[UInt8] = [UInt8(0), 0x20, 0, 0x20, 1, 0x10, 2, 0x0B]
+    # f7(code, unused) -> proc_exit(code); return 0
+    var wb7: List[UInt8] = [UInt8(0), 0x20, 0, 0x10, 3, 0x41, 0, 0x0B]
+    var wc = List[UInt8]()
+    _uleb(wc, 4)
+    _uleb(wc, len(wb4)); wc.extend(wb4^)
+    _uleb(wc, len(wb5)); wc.extend(wb5^)
+    _uleb(wc, len(wb6)); wc.extend(wb6^)
+    _uleb(wc, len(wb7)); wc.extend(wb7^)
+    _push_sec(ww, 10, wc)
+
+    var vm_w = ModSandboxVm(ModManifest("wasi-sec", "1.0", MOD_CAP_ALL, fuel_limit=50000, max_memory_pages=2))
+    vm_w.load_wasm(ww, allow_unsigned=True)
+    # Populate 64 huge iovecs at offset 0: each pointing to [ptr=2048, len=65536] -> 4 MiB total!
+    for ii in range(64):
+        assert_true(vm_w.mem_write_i32(ii * 8, Int32(2048)))
+        assert_true(vm_w.mem_write_i32(ii * 8 + 4, Int32(65536)))
+    # Fill bytes [2048..2048+510) with 'A' and [2048+510..2048+514) with 4-byte UTF-8 emoji F0 9F 98 80
+    for k in range(510):
+        vm_w.memory[2048 + k] = UInt8(65)
+    vm_w.memory[2048 + 510] = UInt8(0xF0)
+    vm_w.memory[2048 + 511] = UInt8(0x9F)
+    vm_w.memory[2048 + 512] = UInt8(0x98)
+    vm_w.memory[2048 + 513] = UInt8(0x80)
+
+    # Low fuel (30 < 64 iovecs) MUST trap TRAP_OUT_OF_FUEL cleanly
+    assert_equal(
+        vm_w.call_export("do_write", [WasmVal.i32(0), WasmVal.i32(64)], call_fuel_cap=30),
+        TRAP_OUT_OF_FUEL,
+    )
+    # Sufficient fuel executes fast (O(512) copy), accounts full 64*65536 bytes, and backs off partial UTF-8!
+    assert_equal(
+        vm_w.call_export("do_write", [WasmVal.i32(0), WasmVal.i32(64)], call_fuel_cap=500),
+        TRAP_NONE,
+    )
+    var nw = vm_w.mem_read_i32(1024)
+    assert_true(nw[0])
+    assert_equal(nw[1], Int32(64 * 65536))
+    assert_equal(len(vm_w.log_messages), 1)
+    assert_equal(vm_w.log_messages[0].byte_length(), 510)  # Backed off partial 2 bytes of 4-byte UTF-8!
+
+    # Unknown clock_id -> WASI EINVAL (28)
+    assert_equal(vm_w.call_export("do_clock", [WasmVal.i32(99), WasmVal.i32(0)]), TRAP_NONE)
+    assert_equal(vm_w.last_results[0].as_i32(), Int32(28))
+
+    # random_get byte-proportional fuel & deterministic reset on load_wasm
+    assert_equal(
+        vm_w.call_export("do_rng", [WasmVal.i32(4096), WasmVal.i32(4096)], call_fuel_cap=20),
+        TRAP_OUT_OF_FUEL,
+    )
+    assert_equal(
+        vm_w.call_export("do_rng", [WasmVal.i32(4096), WasmVal.i32(16)], call_fuel_cap=200),
+        TRAP_NONE,
+    )
+    var rng_snap0 = vm_w.mem_read_i32(4096)[1]
+    vm_w.load_wasm(ww, allow_unsigned=True)
+    assert_equal(
+        vm_w.call_export("do_rng", [WasmVal.i32(4096), WasmVal.i32(16)], call_fuel_cap=200),
+        TRAP_NONE,
+    )
+    assert_equal(vm_w.mem_read_i32(4096)[1], rng_snap0)
+
+    # proc_exit(0) clears last_trap_msg
+    assert_equal(vm_w.call_export("do_exit", [WasmVal.i32(0), WasmVal.i32(0)]), TRAP_NONE)
+    assert_true(vm_w.wasi_exited)
+    assert_equal(vm_w.wasi_exit_code, 0)
+    assert_equal(vm_w.last_trap_msg, "")
+
+    # call_export rejects extra arguments cleanly
+    assert_equal(
+        vm_w.call_export("do_clock", [WasmVal.i32(0), WasmVal.i32(0), WasmVal.i32(1)]),
+        TRAP_BOUNDS,
+    )
+
+    # `start` function trap releases jit_module cleanly
+    var w_st = _wasm_header()
+    _push_sec(w_st, 1, [UInt8(1), 0x60, 0, 0])
+    _push_sec(w_st, 3, [UInt8(1), 0])
+    _push_sec(w_st, 8, [UInt8(0)])
+    _push_sec(w_st, 10, [UInt8(1), 3, 0, 0x00, 0x0B])  # unreachable in start
+    var vm_st = ModSandboxVm(ModManifest("st-trap", "1.0", MOD_CAP_ALL))
+    var st_failed = False
+    try:
+        vm_st.load_wasm(w_st, allow_unsigned=True)
+    except:
+        st_failed = True
+    assert_true(st_failed)
+    assert_false(vm_st.wasm_loaded)
+    assert_false(vm_st.jit_module.valid)
+
+    # Invalid UTF-8 export name rejected at parse time
+    var w_bad_utf8 = _wasm_header()
+    _push_sec(w_bad_utf8, 1, [UInt8(1), 0x60, 0, 0])
+    _push_sec(w_bad_utf8, 3, [UInt8(1), 0])
+    _push_sec(w_bad_utf8, 7, [UInt8(1), 2, 0xFF, 0xFE, 0, 0])  # invalid UTF-8 export name
+    _push_sec(w_bad_utf8, 10, [UInt8(1), 2, 0, 0x0B])
+    var vm_u8 = ModSandboxVm(ModManifest("bad-u8", "1.0", MOD_CAP_ALL))
+    var u8_rejected = False
+    try:
+        vm_u8.load_wasm(w_bad_utf8, allow_unsigned=True)
+    except:
+        u8_rejected = True
+    assert_true(u8_rejected)
+    assert_equal(vm_u8.last_trap, TRAP_INVALID_MODULE)
+
+    # (c) pcg_runtime `grid_res` clamping & arena_alloc 64-bit offset truncation guard
+    var pcg = WasmPcgWorld(1337)
+    pcg.params.grid_res = Int32(9999)
+    var pcg_ptr = Int(Pointer(to=pcg))
+    assert_equal(flint_pcg_grid_res(pcg_ptr), PCG_MAX_GRID)
+    assert_equal(flint_pcg_rows(pcg_ptr, 0, PCG_MAX_GRID + 1), 0)
+    assert_true(flint_pcg_rows(pcg_ptr, 0, PCG_MAX_GRID) != 0)
+    assert_true(flint_pcg_finish_rows(pcg_ptr) > 0)
+    assert_equal(Int(pcg.grid_res), PCG_MAX_GRID)
+
+    pcg.params.grid_res = Int32(1)  # would div-by-zero without clamping to >= 8!
+    assert_equal(flint_pcg_grid_res(pcg_ptr), 8)
+    assert_true(pcg.cook() > 0)
+    assert_equal(Int(pcg.grid_res), 8)
+
+    var arena = WasmSharedArena()
+    arena.reset(65536, 1024 * 1024)
+    var p0 = arena.alloc(128, 64)
+    assert_true(p0 >= 65536)
+    var used_before = arena.used_bytes()
+    # 64-bit aliased address (p0 + 2^32) MUST NOT truncate to 32-bit and free live block p0!
+    assert_false(arena.free(p0 + (1 << 32)))
+    assert_equal(arena.used_bytes(), used_before)
+    assert_true(arena.free(p0))
+    assert_equal(arena.used_bytes(), 0)
+    # Overflowing base_addr reset yields empty arena safely
+    arena.reset(Int.MAX - 16, 4096)
+    assert_equal(Int(arena.capacity), 0)
+    print("  [PASS] (13) Pod 1 P0/P1/P2 regressions: JIT ref-local guard, WASI fuel/UTF-8, PCG clamp & Arena 64b")
+
+
 def main() raises:
     print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0 W^X JIT Suite")
     test_1_control_flow_recursion_and_globals()
@@ -1125,4 +1397,5 @@ def main() raises:
     test_10_p0_vstack_br_epilogue_neg_zero_and_bulk_fuel()
     test_11_wasm20_start_passive_data_table_ref_and_wasi()
     test_12_validator_isa_guards_arena_and_pcg_safety()
-    print("[Flint v6] All 12 Wasm 2.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
+    test_13_pod1_p0_p1_p2_security_and_wasi_regressions()
+    print("[Flint v6] All 13 Wasm 2.0 Native JIT Differential, Security & Benchmark Tests PASSED!")

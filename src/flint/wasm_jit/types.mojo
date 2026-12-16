@@ -31,7 +31,15 @@ comptime WASM_VT_I32: UInt8 = 0x7F
 comptime WASM_VT_I64: UInt8 = 0x7E
 comptime WASM_VT_F32: UInt8 = 0x7D
 comptime WASM_VT_F64: UInt8 = 0x7C
+comptime WASM_VT_FUNCREF: UInt8 = 0x70
+comptime WASM_VT_EXTERNREF: UInt8 = 0x6F
 comptime WASM_BT_VOID: UInt8 = 0x40
+
+
+@always_inline
+def jit_is_scalar_valtype(vt: UInt8) -> Bool:
+    """Returns True iff `vt` is one of the 4 numeric scalar Wasm types supported by native JIT."""
+    return vt == WASM_VT_I32 or vt == WASM_VT_I64 or vt == WASM_VT_F32 or vt == WASM_VT_F64
 
 # Hard runtime limits matching `ModSandboxVm`
 comptime JIT_MAX_CALL_DEPTH: Int = 64
@@ -313,8 +321,12 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
         # Stop at structured control-flow boundaries (including loop/block/if/br/return/end)
         if op == 0x00 or (op >= 0x02 and op <= 0x05) or (op >= 0x0B and op <= 0x0F):
             break
-        if op == 0x10 or (op >= 0x20 and op <= 0x24):
+        if op == 0x10 or (op >= 0x20 and op <= 0x26) or op == 0xD2:
             _ = jit_read_u32_leb(code, pc)
+        elif op == 0xD0:
+            pc += 1
+        elif op == 0xD1:
+            pass
         elif op == 0x11:
             _ = jit_read_u32_leb(code, pc)
             _ = jit_read_u32_leb(code, pc)
@@ -340,6 +352,14 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
                 pc += 2
             elif sub == 11:
                 pc += 1
+            elif sub == 8:
+                _ = jit_read_u32_leb(code, pc)
+                pc += 1
+            elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
+                _ = jit_read_u32_leb(code, pc)
+            elif sub == 12 or sub == 14:
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
     return max(1, count)
 
 
@@ -407,8 +427,19 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
             _ = jit_read_u32_leb(code, pc)
             if depth > 0:
                 depth -= 1
-        elif op == 0x22:
+        elif op == 0x22 or op == 0x25:
             _ = jit_read_u32_leb(code, pc)
+        elif op == 0x26:
+            _ = jit_read_u32_leb(code, pc)
+            depth = max(0, depth - 2)
+        elif op == 0xD0:
+            pc += 1
+            depth += 1
+        elif op == 0xD1:
+            pass
+        elif op == 0xD2:
+            _ = jit_read_u32_leb(code, pc)
+            depth += 1
         elif op >= 0x28 and op <= 0x35:
             _ = jit_read_u32_leb(code, pc)
             _ = jit_read_u32_leb(code, pc)
@@ -455,8 +486,21 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
                 _ = jit_read_u32_leb(code, pc)
                 pc += 1
                 depth = max(0, depth - 3)
-            elif sub == 9:
+            elif sub == 9 or sub == 13:
                 _ = jit_read_u32_leb(code, pc)
+            elif sub == 12 or sub == 14:
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+                depth = max(0, depth - 3)
+            elif sub == 15:
+                _ = jit_read_u32_leb(code, pc)
+                depth = max(0, depth - 1)
+            elif sub == 16:
+                _ = jit_read_u32_leb(code, pc)
+                depth += 1
+            elif sub == 17:
+                _ = jit_read_u32_leb(code, pc)
+                depth = max(0, depth - 3)
         if depth > max_depth:
             max_depth = depth
     return max_depth

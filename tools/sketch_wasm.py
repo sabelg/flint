@@ -372,7 +372,10 @@ function _readWasmUtf8(ptr, len) {
   const start = ptr >>> 0;
   if (!mem || len <= 0 || start + len > mem.buffer.byteLength) return "";
   const bytes = new Uint8Array(mem.buffer, start, len);
-  if (_utf8) return _utf8.decode(bytes);
+  if (_utf8) {
+    const view = typeof SharedArrayBuffer !== "undefined" && bytes.buffer instanceof SharedArrayBuffer ? bytes.slice() : bytes;
+    return _utf8.decode(view);
+  }
   let out = "";
   for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
   return out;
@@ -491,15 +494,13 @@ async function handleMessage(msg) {
         if (rc === 0) {
           arenaPtr = aPtr;
           arenaEx = ex;
-          sharedCursor = poolBase;
+          sharedCursor = poolBase + poolCap;
           return true;
         }
         return false;
       }
       function _allocFromSharedArena(mem, sizeBytes, minBase) {
         if (arenaEx && arenaPtr) {
-          const needGrow = sharedCursor + sizeBytes + 65536;
-          _ensureWasmMemCapacity(mem, needGrow);
           const ptr = arenaEx.flint_arena_alloc(arenaPtr, sizeBytes | 0, 64) >>> 0;
           if (ptr > 0) {
             arenaAllocated = true;
@@ -681,11 +682,11 @@ async function handleMessage(msg) {
         }
       }
       if (sharedCtrl && sharedSlabs) {
+        const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
+        sharedSlabs[nextIdx].set(src);
         const seq0 = Atomics.load(sharedCtrl, 2);
         const oddSeq = (seq0 + 1) | 1;
         Atomics.store(sharedCtrl, 2, oddSeq);
-        const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
-        sharedSlabs[nextIdx].set(src);
         Atomics.store(sharedCtrl, 1, count);
         Atomics.store(sharedCtrl, 0, nextIdx);
         Atomics.store(sharedCtrl, 2, oddSeq + 1);
@@ -758,6 +759,7 @@ async function handleMessage(msg) {
     worker_body = worker_body.replace("/* FLINT_TERRAIN_WORKER */", "\n".join(
         (Path(__file__).parent / name).read_text(encoding="utf-8") for name in scripts))
     worker_body = worker_body.replace("/* FLINT_MATH_IMPORTS */", Path(__file__).with_name("sketch_wasm_math.js").read_text())
+    worker_body = f"const FLINT_WASM_MANIFEST = {manifest_json};\n" + worker_body
     worker_source_json = json.dumps(worker_body)
     return (
         "// Flint Engine v6 Dedicated WASM Worker + SharedArrayBuffer / Transferable Slab Bootstrap\n"
@@ -783,6 +785,7 @@ async function handleMessage(msg) {
         "  let sharedSlabs = null;\n"
         "  let latestSlab = new Float32Array(0);\n"
         "  let latestCount = 0;\n"
+        "  let _lastVerifiedSlab = { count: 0, tick: 0, slab: new Float32Array(0) };\n"
         "  let nextReqId = 1;\n"
         "  const pending = new Map();\n"
         "\n"
@@ -843,6 +846,7 @@ async function handleMessage(msg) {
         "    return _send({\n"
         "      type: 'init', script: blob,\n"
         "      sharedBuffer,\n"
+        "      shared: Boolean(FLINT_WASM_MANIFEST.atomics),\n"
         "      slabFloats,\n"
         "      worldBytes: initOpts.worldBytes || null,\n"
         "      pcgBytes: initOpts.pcgBytes || null,\n"
@@ -925,12 +929,11 @@ async function handleMessage(msg) {
         "        const snap = sharedSlabs[idx].slice(0, cnt * 12);\n"
         "        const seq2 = Atomics.load(sharedCtrl, 2);\n"
         "        if (seq1 === seq2) {\n"
-        "          return { count: cnt, tick: seq2 >>> 1, slab: snap };\n"
+        "          _lastVerifiedSlab = { count: cnt, tick: seq2 >>> 1, slab: snap };\n"
+        "          return _lastVerifiedSlab;\n"
         "        }\n"
         "      }\n"
-        "      const idx = Atomics.load(sharedCtrl, 0) & 1;\n"
-        "      const cnt = Math.max(0, Math.min(maxEnts, Atomics.load(sharedCtrl, 1)));\n"
-        "      return { count: cnt, tick: Atomics.load(sharedCtrl, 2) >>> 1, slab: sharedSlabs[idx].slice(0, cnt * 12) };\n"
+        "      return _lastVerifiedSlab;\n"
         "    }\n"
         "    return { count: latestCount, tick: 0, slab: latestSlab };\n"
         "  }\n"
@@ -1236,7 +1239,8 @@ def compile_callback(mojo, source, destination, *, simd128=False, atomics=False,
 
 def _compile_callback(mojo, source, destination, simd128, target, *, atomics=False):
     source = source.resolve(strict=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics, target=target)
+    # Callback exports its own linear memory (`--export-memory`); `--shared-memory` requires `--import-memory`.
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=False, target=target)
     linker_cmd = resolve_wasm_linker(mojo)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1250,7 +1254,6 @@ def _compile_callback(mojo, source, destination, simd128, target, *, atomics=Fal
             backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), state)
         allowed = SCENE_IMPORTS + MATH_IMPORTS + [name + "f" for name in MATH_IMPORTS]
         (work / "imports").write_text("\n".join(allowed) + "\n")
-        atomic_flags = ["--shared-memory", "--max-memory=268435456"] if atomics else []
         subprocess.run(
             [
                 *linker_cmd,
@@ -1262,7 +1265,6 @@ def _compile_callback(mojo, source, destination, simd128, target, *, atomics=Fal
                 "--export-if-defined=flint_sync_transform_count",
                 "--export=__heap_base",
                 "--export-memory",
-                *atomic_flags,
                 "--fatal-warnings",
                 "--strip-debug",
                 f"--allow-undefined-file={work / 'imports'}",
@@ -1285,7 +1287,8 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
     source = source.resolve(strict=True)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics)
+    # AudioWorklet exports its own linear memory (`--export-memory`); never pair with `--shared-memory`.
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=False)
     linker_cmd = resolve_wasm_linker(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-") as tmp:
         work = Path(tmp)
@@ -1293,13 +1296,11 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
-        atomic_flags = ["--shared-memory", "--max-memory=268435456"] if atomics else []
         link_args = [
             *linker_cmd,
             "--no-entry",
             "--gc-sections",
             "--export-memory",
-            *atomic_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in AUDIO_WORKLET_EXPORTS],
             *[f"--export-if-defined={sym}" for sym in AUDIO_WORKLET_OPTIONAL_EXPORTS],
@@ -1466,7 +1467,7 @@ def _link_runtime(
         if import_memory
         else ["--export-memory"]
     )
-    if atomics:
+    if atomics and import_memory:
         mem_flags.extend(["--shared-memory", "--max-memory=268435456"])
     subprocess.run([
         *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", *mem_flags, "--export=__heap_base",
@@ -1486,7 +1487,8 @@ def _standalone_runtime(mojo, source, destination, name, exports, simd128, impor
                         global_base, link_arena, arena_object, cache_dir, incremental, atomics=False):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics)
+    use_atomics = bool(atomics and import_memory)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=use_atomics)
     with tempfile.TemporaryDirectory(prefix="flint-runtime-wasm-") as tmp:
         work = Path(tmp)
         toolchain = _toolchain_key(mojo, backend) if incremental else None
@@ -1509,7 +1511,7 @@ def _standalone_runtime(mojo, source, destination, name, exports, simd128, impor
             arena_object,
             import_memory,
             global_base,
-            atomics=atomics,
+            atomics=use_atomics,
             extra_objects=extra_objects,
         )
 

@@ -52,6 +52,7 @@ from flint.wasm_jit.types import (
     WASM_VT_I64,
     WasmJitModuleInput,
     jit_count_entry_bb_ops,
+    jit_is_scalar_valtype,
     jit_read_i32_leb,
     jit_read_i64_leb,
     jit_read_u32_le,
@@ -900,6 +901,16 @@ def _compile_x64_func(
     var n_locals = n_params + len(fb.local_types)
     if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > 1:
         return False
+    # Reject reference/non-scalar params, results, or locals (prevents forged funcref(0) via zero-init)
+    for pi in range(n_params):
+        if not jit_is_scalar_valtype(ft.params[pi]):
+            return False
+    for ri in range(n_results):
+        if not jit_is_scalar_valtype(ft.results[ri]):
+            return False
+    for li in range(len(fb.local_types)):
+        if not jit_is_scalar_valtype(fb.local_types[li]):
+            return False
 
     # 1. Function Prologue (call pushed 8B ret addr; push rbp -> 16B aligned!)
     e.push(_RBP)
@@ -1260,6 +1271,9 @@ def _compile_x64_func(
         elif op == 0x1B or op == 0x1C:  # select / select t*
             if op == 0x1C:
                 var nv = Int(jit_read_u32_leb(code, pc))
+                if nv != 1 or pc >= clen or not jit_is_scalar_valtype(code[pc]):
+                    ok = False
+                    break
                 pc += nv
             _xpop(e, _RDX)  # cond
             _xpop(e, _RCX)  # val2
@@ -1293,7 +1307,7 @@ def _compile_x64_func(
             e.mov_mr64(_RBP, idx * 8, _RAX)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0:
+            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
                 ok = False
                 break
             e.mov_rm64(_RDX, _R15, JCTX_GLOBALS_PTR)
@@ -1302,7 +1316,7 @@ def _compile_x64_func(
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0:
+            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
                 ok = False
                 break
             _xpop(e, _RAX)
