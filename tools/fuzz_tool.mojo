@@ -38,11 +38,17 @@ from flint.core.detmath import is_nan, is_nan_f64
 from flint.assets.city_gis import parse_3dtiles_tileset, parse_b3dm_glb_payload
 from flint.assets.draco import decode_draco_raw
 from flint.assets.flpk_v3 import (
+    AssetUuid,
+    FLPK_DELTA_MAGIC,
+    crc64_ecma,
     decode_audio_pcm_slab,
     decode_bvh8_collider_slab,
     decode_cooked_mesh_slab,
     decode_cooked_rig_slab,
     decode_texture_tail_slab,
+    flpk_apply_delta_patch,
+    flpk_decrypt_chunk_chacha20,
+    flpk_encode_delta_patch,
     parse_flmeta_bytes,
 )
 from flint.assets.glb_native import parse_native_glb
@@ -54,6 +60,7 @@ from flint.assets.webp import decode_webp
 from flint.core.math import Vec3
 from flint.net.bitpack import BitReader
 from flint.net.channel import NetChannel
+from flint.net.crypto import AeadKey, aead_seal
 from flint.net.socket_udp import DatagramView, NetEndpoint
 from flint.platform.os import env_flag, list_directory, read_bytes
 from flint.procedural.dxf import parse_dxf
@@ -209,6 +216,91 @@ def _append_corpus_seeds(mut dst: List[List[UInt8]], prefix: String, suffix: Str
     return count
 
 
+def _push_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & UInt16(0xFF)))
+    out.append(UInt8((v >> 8) & UInt16(0xFF)))
+
+
+def _push_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> 8) & UInt32(0xFF)))
+    out.append(UInt8((v >> 16) & UInt32(0xFF)))
+    out.append(UInt8((v >> 24) & UInt32(0xFF)))
+
+
+def _push_u64_le(mut out: List[UInt8], v: UInt64):
+    for i in range(8):
+        out.append(UInt8((v >> UInt64(i * 8)) & UInt64(0xFF)))
+
+
+def _flpk_fuzz_key32() -> List[UInt8]:
+    var key = List[UInt8](capacity=32)
+    for i in range(32):
+        key.append(UInt8((0xA5 ^ (i * 13 + 7)) & 0xFF))
+    return key^
+
+
+def _flpk_fuzz_uuid() -> AssetUuid:
+    return AssetUuid(UInt64(0x0123456789ABCDEF), UInt64(0xFEDCBA9876543210))
+
+
+def _flpk_fuzz_base_bytes() -> List[UInt8]:
+    var base = List[UInt8](capacity=64)
+    for i in range(64):
+        base.append(UInt8((0x41 + (i % 26)) & 0xFF))
+    return base^
+
+
+def _flpk_make_det_chacha_chunk(
+    key32: List[UInt8],
+    uuid: AssetUuid,
+    sub_id: UInt16,
+    plaintext: List[UInt8],
+) -> List[UInt8]:
+    """Builds a deterministic valid `.flpk` v3 ChaCha20-Poly1305 chunk (`[nonce12 | ct | tag16]`)."""
+    var nonce12 = List[UInt8](capacity=12)
+    for i in range(12):
+        nonce12.append(UInt8((0x11 + i * 17) & 0xFF))
+    var salt = (
+        UInt32(nonce12[0])
+        | (UInt32(nonce12[1]) << 8)
+        | (UInt32(nonce12[2]) << 16)
+        | (UInt32(nonce12[3]) << 24)
+    )
+    var n64 = UInt64(0)
+    for i in range(8):
+        n64 |= UInt64(nonce12[4 + i]) << UInt64(i * 8)
+    var aad = List[UInt8](capacity=30)
+    _push_u64_le(aad, uuid.hi)
+    _push_u64_le(aad, uuid.lo)
+    _push_u16_le(aad, sub_id)
+    for i in range(12):
+        aad.append(nonce12[i])
+    var out = List[UInt8](capacity=12 + len(plaintext) + 16)
+    for i in range(12):
+        out.append(nonce12[i])
+    var akey = AeadKey.from_bytes(key32)
+    aead_seal(akey, n64, aad, plaintext, out, salt)
+    return out^
+
+
+def _flpk_make_hostile_delta(
+    base_crc: UInt64,
+    tgt_len: UInt32,
+    tgt_crc: UInt64,
+    ops: List[UInt8],
+) -> List[UInt8]:
+    """Constructs a `FDLT` delta patch with a valid `base_crc` and adversarial length/opcodes."""
+    var out = List[UInt8](capacity=24 + len(ops))
+    _push_u32_le(out, FLPK_DELTA_MAGIC)
+    _push_u32_le(out, tgt_len)
+    _push_u64_le(out, base_crc)
+    _push_u64_le(out, tgt_crc)
+    for i in range(len(ops)):
+        out.append(ops[i])
+    return out^
+
+
 def _flpk_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
     var corpus_n = _append_corpus_seeds(seeds, "flpk_", ".flpk")
@@ -220,6 +312,48 @@ def _flpk_seeds() -> Tuple[List[List[UInt8]], Int]:
     seeds.append(_str_to_bytes("APCM\x01\x00\x00\x00\x80\xBB\x00\x00\x02\x00\x00\x00"))
     seeds.append(_str_to_bytes("CRIG\x01\x00\x00\x00\x04\x00\x00\x00"))
     seeds.append(_str_to_bytes('{"uuid":"01234567-89ab-cdef-0123-456789abcdef","kind":"mesh","version":1}'))
+
+    # Valid deterministic ChaCha20-Poly1305 `.flpk` v3 chunk seed
+    var key32 = _flpk_fuzz_key32()
+    var uuid = _flpk_fuzz_uuid()
+    var base = _flpk_fuzz_base_bytes()
+    seeds.append(_flpk_make_det_chacha_chunk(key32, uuid, UInt16(0), base))
+
+    # Valid `.flpk` v3 FDLT binary delta patch seed
+    var target = base.copy()
+    target[8] = UInt8(ord("!"))
+    target.append(UInt8(ord("Z")))
+    seeds.append(flpk_encode_delta_patch(base, target))
+
+    # Hostile-length FDLT delta seeds with valid `base_crc` (proving zero 1 GiB OOM / zero crash)
+    var base_crc = crc64_ecma(base)
+    var ops_1g = List[UInt8]()
+    ops_1g.append(UInt8(2))  # OP_INSERT
+    _push_u32_le(ops_1g, UInt32(0x3FFFFFFF))
+    ops_1g.append(UInt8(0xAA))
+    seeds.append(_flpk_make_hostile_delta(base_crc, UInt32(0x40000000), UInt64(0), ops_1g))
+
+    var ops_ovf = List[UInt8]()
+    ops_ovf.append(UInt8(1))  # OP_COPY
+    _push_u32_le(ops_ovf, UInt32(0x7FFFFFFF))
+    _push_u32_le(ops_ovf, UInt32(0x7FFFFFFF))
+    ops_ovf.append(UInt8(0))
+    seeds.append(_flpk_make_hostile_delta(base_crc, UInt32(0xFFFFFFFF), UInt64(0), ops_ovf))
+
+    var ops_wrap = List[UInt8]()
+    ops_wrap.append(UInt8(1))  # OP_COPY with u32 offset wraparound
+    _push_u32_le(ops_wrap, UInt32(0xFFFFFFF0))
+    _push_u32_le(ops_wrap, UInt32(32))
+    ops_wrap.append(UInt8(0))
+    seeds.append(_flpk_make_hostile_delta(base_crc, UInt32(64), UInt64(0), ops_wrap))
+
+    var ops_near1g = List[UInt8]()
+    ops_near1g.append(UInt8(1))  # OP_COPY 32B then truncated huge OP_INSERT
+    _push_u32_le(ops_near1g, UInt32(0))
+    _push_u32_le(ops_near1g, UInt32(32))
+    ops_near1g.append(UInt8(2))
+    _push_u32_le(ops_near1g, UInt32(0x3FFFFF00))
+    seeds.append(_flpk_make_hostile_delta(base_crc, UInt32(0x3FFFFFFF), UInt64(0), ops_near1g))
     return (seeds^, corpus_n)
 
 
@@ -292,11 +426,16 @@ def _net_seeds() -> Tuple[List[List[UInt8]], Int]:
     return (seeds^, corpus_n)
 
 
-def fuzz_flpk(iters: Int, seed: UInt64) -> FuzzStats:
+def fuzz_flpk(iters: Int, seed: UInt64) raises -> FuzzStats:
     var loaded = _flpk_seeds()
     ref seeds = loaded[0]
     var stats = FuzzStats("flpk", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x1111))
+    var key32 = _flpk_fuzz_key32()
+    var short_key = List[UInt8](length=16, fill=UInt8(0x33))
+    var uuid = _flpk_fuzz_uuid()
+    var base = _flpk_fuzz_base_bytes()
+    var base_crc = crc64_ecma(base)
     var total_iters = max(iters, len(seeds))
     for i in range(total_iters):
         var data = _next_fuzz_input(rng, seeds, i)
@@ -306,13 +445,55 @@ def fuzz_flpk(iters: Int, seed: UInt64) -> FuzzStats:
         var r_aud = decode_audio_pcm_slab(data)
         var r_rig = decode_cooked_rig_slab(data)
         var r_meta = parse_flmeta_bytes(data)
-        var ok = r_mesh[0] or r_tex[0] or r_bvh[0] or r_aud[0] or r_rig[0] or r_meta[0]
+
+        # ChaCha20-Poly1305 AEAD decrypt fuzzing (valid key, wrong sub_id AAD, and invalid key length)
+        var r_dec = flpk_decrypt_chunk_chacha20(key32, uuid, UInt16(0), data)
+        var r_dec_bad_aad = flpk_decrypt_chunk_chacha20(key32, uuid, UInt16(1), data)
+        var r_dec_short_key = flpk_decrypt_chunk_chacha20(short_key, uuid, UInt16(0), data)
+        if r_dec_short_key[0]:
+            raise Error("flpk_decrypt_chunk_chacha20 accepted truncated 16-byte key")
+        if r_dec[0] and r_dec_bad_aad[0]:
+            raise Error("flpk_decrypt_chunk_chacha20 accepted mismatched sub_id AAD")
+
+        # FDLT delta patch fuzzing: raw mutated payload + CRC-valid hostile-length mutation
+        var r_delta = flpk_apply_delta_patch(base, data)
+        var h_mode = i % 4
+        var h_tgt: UInt32 = (
+            UInt32(0x40000000)
+            if h_mode == 0
+            else (UInt32(0x3FFFFFFF) if h_mode == 1 else (UInt32(0xFFFFFFFF) if h_mode == 2 else UInt32(64)))
+        )
+        var hostile_ops = List[UInt8](capacity=min(len(data), 64) + 1)
+        var op_n = min(len(data), 64)
+        for k in range(op_n):
+            hostile_ops.append(data[k])
+        var hostile_patch = _flpk_make_hostile_delta(base_crc, h_tgt, UInt64(i), hostile_ops)
+        var r_hostile = flpk_apply_delta_patch(base, hostile_patch)
+        if len(r_hostile[1]) > 4096:
+            raise Error("flpk_apply_delta_patch hostile-length output exceeded safe fuzz bound")
+
+        var ok = (
+            r_mesh[0]
+            or r_tex[0]
+            or r_bvh[0]
+            or r_aud[0]
+            or r_rig[0]
+            or r_meta[0]
+            or r_dec[0]
+            or r_delta[0]
+            or r_hostile[0]
+        )
         if ok:
             stats.valid_decodes += 1
         else:
             stats.rejected_decodes += 1
         stats.iterations += 1
-        stats.mix(UInt64(1 if ok else 0) ^ UInt64(len(data)))
+        stats.mix(
+            UInt64(1 if ok else 0)
+            ^ UInt64(len(data))
+            ^ (UInt64(len(r_dec[1])) << 4)
+            ^ (UInt64(len(r_delta[1])) << 12)
+        )
     return stats^
 
 
@@ -725,6 +906,217 @@ def _wasm_make_seed(
     return w^
 
 
+def _wasm_sleb32(mut out: List[UInt8], val: Int32):
+    var v = Int64(val)
+    while True:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        var done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0)
+        if not done:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+
+
+def _wasm_push_name(mut out: List[UInt8], name: String):
+    var nb = name.byte_length()
+    _wasm_uleb(out, nb)
+    var sb = name.as_bytes()
+    for i in range(nb):
+        out.append(sb[i])
+
+
+def _wasm_make_fd_write_seed(
+    iovs_len: Int32,
+    iov_base: Int32,
+    iov_len: Int32,
+    fill_iovs: Int = 1,
+) -> List[UInt8]:
+    """Builds a valid Wasm 2.0 module importing `wasi_snapshot_preview1.fd_write` and calling it
+    with attacker-controlled iovec counts, base pointers, and huge lengths."""
+    var w: List[UInt8] = [UInt8(0x00), 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+
+    # Section 1 (Type): type 0 = (i32, i32, i32, i32) -> (i32), type 1 = () -> (i32)
+    var tsec = List[UInt8]()
+    _wasm_uleb(tsec, 2)
+    tsec.append(0x60)
+    _wasm_uleb(tsec, 4)
+    tsec.append(WASM_VAL_I32)
+    tsec.append(WASM_VAL_I32)
+    tsec.append(WASM_VAL_I32)
+    tsec.append(WASM_VAL_I32)
+    _wasm_uleb(tsec, 1)
+    tsec.append(WASM_VAL_I32)
+    tsec.append(0x60)
+    _wasm_uleb(tsec, 0)
+    _wasm_uleb(tsec, 1)
+    tsec.append(WASM_VAL_I32)
+    _wasm_push_sec(w, 1, tsec)
+
+    # Section 2 (Import): wasi_snapshot_preview1.fd_write -> func type 0 (global func 0)
+    var isec = List[UInt8]()
+    _wasm_uleb(isec, 1)
+    _wasm_push_name(isec, "wasi_snapshot_preview1")
+    _wasm_push_name(isec, "fd_write")
+    isec.append(0x00)
+    _wasm_uleb(isec, 0)
+    _wasm_push_sec(w, 2, isec)
+
+    # Section 3 (Function): 1 defined func (global func 1) of type 1
+    var fsec: List[UInt8] = [UInt8(1), 1]
+    _wasm_push_sec(w, 3, fsec)
+
+    # Section 5 (Memory): min=1 page, max=2 pages
+    var msec: List[UInt8] = [UInt8(1), 1, 1, 2]
+    _wasm_push_sec(w, 5, msec)
+
+    # Section 7 (Export): "run" -> global func 1
+    var esec = List[UInt8]()
+    _wasm_uleb(esec, 1)
+    _wasm_push_name(esec, "run")
+    esec.append(0x00)
+    _wasm_uleb(esec, 1)
+    _wasm_push_sec(w, 7, esec)
+
+    # Section 10 (Code): populate `fill_iovs` iovec pairs at offset 0, then call fd_write(1, 0, iovs_len, 1024)
+    var body = List[UInt8]()
+    _wasm_uleb(body, 0)  # 0 local decls
+    var n_fill = min(max(fill_iovs, 0), 64)
+    for k in range(n_fill):
+        var off = Int32(k * 8)
+        # mem[off] = iov_base
+        body.append(0x41)
+        _wasm_sleb32(body, off)
+        body.append(0x41)
+        _wasm_sleb32(body, iov_base)
+        body.append(0x36)
+        body.append(0x02)
+        body.append(0x00)
+        # mem[off + 4] = iov_len
+        body.append(0x41)
+        _wasm_sleb32(body, off + Int32(4))
+        body.append(0x41)
+        _wasm_sleb32(body, iov_len)
+        body.append(0x36)
+        body.append(0x02)
+        body.append(0x00)
+    # call fd_write(fd=1, iovs_ptr=0, iovs_len, nwritten_ptr=1024)
+    body.append(0x41)
+    _wasm_sleb32(body, Int32(1))
+    body.append(0x41)
+    _wasm_sleb32(body, Int32(0))
+    body.append(0x41)
+    _wasm_sleb32(body, iovs_len)
+    body.append(0x41)
+    _wasm_sleb32(body, Int32(1024))
+    body.append(0x10)  # call
+    _wasm_uleb(body, 0)
+    body.append(0x0B)  # end
+
+    var csec = List[UInt8]()
+    _wasm_uleb(csec, 1)
+    _wasm_uleb(csec, len(body))
+    for i in range(len(body)):
+        csec.append(body[i])
+    _wasm_push_sec(w, 10, csec)
+    return w^
+
+
+def _wasm_make_invalid_utf8_export_seed(bad_name: List[UInt8]) -> List[UInt8]:
+    """Builds a minimal Wasm module whose export section contains raw invalid UTF-8 bytes."""
+    var w: List[UInt8] = [UInt8(0x00), 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    var tsec: List[UInt8] = [UInt8(1), 0x60, 0, 1, WASM_VAL_I32]
+    _wasm_push_sec(w, 1, tsec)
+    var fsec: List[UInt8] = [UInt8(1), 0]
+    _wasm_push_sec(w, 3, fsec)
+    var esec = List[UInt8]()
+    _wasm_uleb(esec, 1)
+    _wasm_uleb(esec, len(bad_name))
+    for i in range(len(bad_name)):
+        esec.append(bad_name[i])
+    esec.append(0x00)
+    _wasm_uleb(esec, 0)
+    _wasm_push_sec(w, 7, esec)
+    var csec: List[UInt8] = [UInt8(1), 4, 0, 0x41, 0x2A, 0x0B]
+    _wasm_push_sec(w, 10, csec)
+    return w^
+
+
+def _wasm_make_overlong_leb_seed(variant: Int) -> List[UInt8]:
+    """Builds adversarial multi-byte overlong LEB128 Wasm seeds (section lengths & bytecode immediates)."""
+    if variant == 0:
+        # 6-byte overlong ULEB128 section length (exceeds 5-byte u32 LEB128 limit)
+        var w: List[UInt8] = [
+            UInt8(0x00), 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x85, 0x80, 0x80, 0x80, 0x80, 0x00,
+            0x01, 0x60, 0x00, 0x01, WASM_VAL_I32,
+        ]
+        return w^
+    if variant == 1:
+        # 5-byte padded ULEB128 type count + 5-byte padded i32.const SLEB128
+        var w: List[UInt8] = [UInt8(0x00), 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+        var tsec: List[UInt8] = [UInt8(0x81), 0x80, 0x80, 0x80, 0x00, 0x60, 0, 1, WASM_VAL_I32]
+        _wasm_push_sec(w, 1, tsec)
+        var fsec: List[UInt8] = [UInt8(0x81), 0x80, 0x80, 0x80, 0x00, 0x80, 0x80, 0x80, 0x80, 0x00]
+        _wasm_push_sec(w, 3, fsec)
+        var esec = List[UInt8]()
+        _wasm_uleb(esec, 1)
+        _wasm_push_name(esec, "leb5")
+        esec.append(0x00)
+        esec.append(0x00)
+        _wasm_push_sec(w, 7, esec)
+        var csec: List[UInt8] = [UInt8(1), 8, 0, 0x41, 0xAA, 0x80, 0x80, 0x80, 0x00, 0x0B]
+        _wasm_push_sec(w, 10, csec)
+        return w^
+    if variant == 2:
+        # 6-byte overlong SLEB128 in i32.const inside function body
+        var ops: List[UInt8] = [UInt8(0x41), 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]
+        return _wasm_make_seed("leb6_i32", List[UInt8](), [WASM_VAL_I32], 0, ops)
+    # variant == 3: 11-byte overlong SLEB128 in i64.const inside function body
+    var ops64: List[UInt8] = [
+        UInt8(0x42), 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0xA7,
+    ]
+    return _wasm_make_seed("leb11_i64", List[UInt8](), [WASM_VAL_I32], 0, ops64)
+
+
+def _wasm_targeted_mutation(mut rng: FuzzRng, base: List[UInt8], iter_idx: Int) -> List[UInt8]:
+    """Produces targeted adversarial Wasm mutations: overlong LEB128, invalid UTF-8 exports, huge fd_write iovecs."""
+    var kind = (iter_idx // 3) % 3
+    if kind == 0:
+        # Inject multi-byte overlong LEB128 sequence into a valid Wasm buffer
+        var out = base.copy()
+        if len(out) < 12:
+            return _wasm_make_overlong_leb_seed(iter_idx % 4)
+        var pos = 8 + rng.next_int(len(out) - 8)
+        var n_cont = 5 + rng.next_int(6)
+        for _ in range(n_cont):
+            out.insert(pos, UInt8(0x80 | (rng.next_int(128))))
+        out.insert(pos + n_cont, UInt8(rng.next_int(128)))
+        return out^
+    if kind == 1:
+        # Synthesize invalid UTF-8 export name variants
+        var sub = rng.next_int(5)
+        if sub == 0:
+            return _wasm_make_invalid_utf8_export_seed([UInt8(0x80), UInt8(ord("a"))])
+        if sub == 1:
+            return _wasm_make_invalid_utf8_export_seed([UInt8(0xC0), 0x80])  # overlong NUL
+        if sub == 2:
+            return _wasm_make_invalid_utf8_export_seed([UInt8(0xED), 0xA0, 0x80])  # UTF-16 surrogate
+        if sub == 3:
+            return _wasm_make_invalid_utf8_export_seed([UInt8(0xF4), 0x90, 0x80, 0x80])  # >U+10FFFF
+        return _wasm_make_invalid_utf8_export_seed([UInt8(0xFF), 0xFE, 0xC2])
+    # kind == 2: Randomized huge fd_write iovecs
+    var fsub = rng.next_int(4)
+    if fsub == 0:
+        return _wasm_make_fd_write_seed(Int32(0x7FFFFFFF), Int32(0), Int32(16), fill_iovs=1)
+    if fsub == 1:
+        return _wasm_make_fd_write_seed(Int32(1), Int32(0), Int32(0x7FFFFFFF), fill_iovs=1)
+    if fsub == 2:
+        return _wasm_make_fd_write_seed(Int32(1), Int32(-4096), Int32(8192), fill_iovs=1)
+    return _wasm_make_fd_write_seed(Int32(64), Int32(0), Int32(65536), fill_iovs=64)
+
+
 def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
     var corpus_n = _append_corpus_seeds(seeds, "wasm_", ".wasm")
@@ -784,6 +1176,25 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
 
     # Seed 6: minimal Wasm header with truncated section (adversarial)
     seeds.append(_str_to_bytes("\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x00"))
+
+    # Seeds 7..10: multi-byte LEB128 overlong encodings (5B padded, 6B u32/i32, 11B i64)
+    seeds.append(_wasm_make_overlong_leb_seed(0))
+    seeds.append(_wasm_make_overlong_leb_seed(1))
+    seeds.append(_wasm_make_overlong_leb_seed(2))
+    seeds.append(_wasm_make_overlong_leb_seed(3))
+
+    # Seeds 11..14: invalid UTF-8 export names (continuation, overlong NUL, surrogate, >U+10FFFF)
+    seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0x80), 0x81]))
+    seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xC0), 0x80]))
+    seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xED), 0xA0, 0x80]))
+    seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xF4), 0x90, 0x80, 0x80]))
+
+    # Seeds 15..19: WASI fd_write valid + huge iovecs (count overflow, blen overflow, u32 wrap, 64x64KiB cap)
+    seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(512), Int32(8), fill_iovs=1))
+    seeds.append(_wasm_make_fd_write_seed(Int32(0x7FFFFFFF), Int32(0), Int32(16), fill_iovs=1))
+    seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(0), Int32(0x7FFFFFFF), fill_iovs=1))
+    seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(-4096), Int32(8192), fill_iovs=1))
+    seeds.append(_wasm_make_fd_write_seed(Int32(64), Int32(0), Int32(65536), fill_iovs=64))
 
     return (seeds^, corpus_n)
 
@@ -855,7 +1266,11 @@ def fuzz_wasm(iters: Int, seed: UInt64) raises -> FuzzStats:
     var rng = FuzzRng(seed ^ UInt64(0xAAAA))
     var total_iters = max(iters, len(seeds))
     for i in range(total_iters):
-        var data = _next_fuzz_input(rng, seeds, i, max_len=1024)
+        var data = (
+            _wasm_targeted_mutation(rng, seeds[i % len(seeds)], i)
+            if (i >= len(seeds) and (i % 3) == 0)
+            else _next_fuzz_input(rng, seeds, i, max_len=1024)
+        )
         var jit_arm_len = 0
         var jit_x64_len = 0
         var trap_acc: UInt64 = 0

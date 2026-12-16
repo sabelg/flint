@@ -1163,6 +1163,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "mod", "handler": "native", "category": "Project & Workflow", "usage": "mod <new|inspect|sign|verify> [args]", "summary": "Scaffold, inspect, sign & verify sandboxed Wasm 2.0 .flmod mods"},
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
     {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
+    {"name": "doc", "handler": "native", "category": "Toolchain & CI", "usage": "doc [--out docs/API_REFERENCE.md] [--json] [--check-coverage]", "summary": "Generate searchable Pure-Mojo 1.2 API reference docs & verify docstring coverage"},
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
     {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd|wasm]", "summary": "Run deterministic pure-Mojo binary decoder & Wasm JIT fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
@@ -8097,6 +8098,16 @@ def _cmd_mod(argv: Sequence[str]) -> int:
     return 0 if ok else 1
 
 
+def _cmd_doc(argv: Sequence[str]) -> int:
+    """API reference generator & docstring coverage check (`flint doc`)."""
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import gen_api_docs
+
+    return int(gen_api_docs.main(list(argv)))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -8179,6 +8190,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_relay(rest)
         if sub == "doctor":
             return _cmd_doctor(rest)
+        if sub == "doc":
+            return _cmd_doc(rest)
         if sub == "sdk-root":
             print(str(ROOT))
             return 0
