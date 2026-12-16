@@ -26,7 +26,7 @@ from flint.audio.server import AudioServer
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
+from flint.ecs.world import Entity, NULL_ENTITY, ParallelCommands, World, comp_hash64
 from flint.gameplay.combat import (
     MAX_DAMAGE_EVENTS,
     CombatStateComponent,
@@ -127,15 +127,35 @@ def dialogue_entry_node_id(resources: Resources, graph_id: String) -> Int:
 
 
 def start_dialogue_at_entry(
-    mut world: World, entity: Entity, resources: Resources, graph_id: String
+    mut world: World,
+    entity: Entity,
+    resources: Resources,
+    graph_id: String,
+    interlocutor_entity: UInt64 = 0,
 ) -> Bool:
     """Queues `entity`'s `DialogueRunnerComponent` to start `graph_id` at its preserved authored `entry_node_id` (`#095`)."""
     var dr_opt = world.get_ptr_mut[DialogueRunnerComponent](entity)
     if not dr_opt:
         return False
     var entry_id = dialogue_entry_node_id(resources, graph_id)
+    if interlocutor_entity != UInt64(0):
+        dr_opt.value()[unsafe_offset=0].interlocutor_entity = interlocutor_entity
     dr_opt.value()[unsafe_offset=0].queue_start(graph_id, entry_id)
     return True
+
+
+def _resolve_dialogue_interlocutor(
+    world: World, runner_e: Entity, interlocutor_bits: UInt64
+) -> Entity:
+    """Resolves the target entity whose `QuestLogComponent`/`InventoryComponent` a
+    `DialogueRunnerComponent` evaluates and mutates: explicit live `interlocutor_entity` first,
+    falling back to `runner_e` when `interlocutor_bits == 0` (`#095`)."""
+    if interlocutor_bits != UInt64(0):
+        var ie = Entity.from_bits(interlocutor_bits)
+        if world.is_alive(ie):
+            return ie
+        return NULL_ENTITY
+    return runner_e
 
 
 struct GameplayEventBus(Resource, Movable):
@@ -540,21 +560,29 @@ def _sys_gameplay_fixed(
     # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
 
-    # 3a. Live DialogueRunnerComponent ticking (start queued graph with quest prereq check or execute queued choice)
+    # 3a. Live DialogueRunnerComponent ticking (resolving QuestLog/Inventory on `interlocutor_entity`
+    #     when set, or falling back to the runner entity itself when `interlocutor_entity == 0`, `#095`)
     if cat_opt:
         var cat_ptr = cat_opt.value()
 
         def _tick_dialogue(
             de: Entity,
             dr_ptr: Pointer[DialogueRunnerComponent, MutAnyOrigin],
-            ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin],
         ) capturing:
             ref cat = cat_ptr[unsafe_offset=0]
             ref dr = dr_ptr[unsafe_offset=0]
-            ref ql = ql_ptr[unsafe_offset=0]
             var gidx = cat.find_dialogue(dr.graph_id)
             if gidx < 0:
                 return
+            var target_e = _resolve_dialogue_interlocutor(
+                world_ptr[unsafe_offset=0], de, dr.interlocutor_entity
+            )
+            if not world_ptr[unsafe_offset=0].is_alive(target_e):
+                return
+            var ql_opt = world_ptr[unsafe_offset=0].get_ptr_mut[QuestLogComponent](target_e)
+            if not ql_opt:
+                return
+            ref ql = ql_opt.value()[unsafe_offset=0]
             if dr.pending_start_node == DIALOGUE_START_AT_ENTRY:
                 var start_nid = cat.dialogues[gidx].resolved_entry_node_id()
                 if dr.runner.start(cat.dialogues[gidx], start_nid, ql, cat.quests):
@@ -567,7 +595,7 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_start_node = -1
             if dr.pending_choice_idx >= 0 and dr.runner.active:
-                var inv_opt = world_ptr[unsafe_offset=0].get_ptr[InventoryComponent](de)
+                var inv_opt = world_ptr[unsafe_offset=0].get_ptr[InventoryComponent](target_e)
                 if select_dialogue_choice_with_inventory(
                     dr.runner,
                     cat.dialogues[gidx],
@@ -581,7 +609,7 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_choice_idx = -1
 
-        _ = world.for_each2[DialogueRunnerComponent, QuestLogComponent, _tick_dialogue]()
+        _ = world.for_each1[DialogueRunnerComponent, _tick_dialogue]()
 
     # 3b. Advance all QuestLogComponents against registered QuestDefs via for_each1
     if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:

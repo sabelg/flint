@@ -299,8 +299,6 @@ struct CameraBrainResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.camera.CameraBrainResource")
     var brain: CameraBrain
     var optics: CameraOpticsPacket
-    var aperture_blades: Int
-    var blade_curvature: Float32
     var entity_to_vcam: Dict[UInt64, Int]
     var fallback_world: PhysicsWorld
     var was_physical_lens: Bool
@@ -310,8 +308,6 @@ struct CameraBrainResource(Resource, Movable):
     def __init__(out self):
         self.brain = CameraBrain()
         self.optics = CameraOpticsPacket()
-        self.aperture_blades = self.brain.lens.aperture_blades
-        self.blade_curvature = self.brain.lens.blade_curvature
         self.entity_to_vcam = Dict[UInt64, Int]()
         self.fallback_world = PhysicsWorld()
         self.was_physical_lens = False
@@ -323,8 +319,6 @@ struct CameraBrainResource(Resource, Movable):
         self.optics = CameraOpticsPacket.from_lens(
             self.brain.lens, self.brain.has_physical_lens, frame_dt_s
         )
-        self.aperture_blades = max(5, min(12, self.brain.lens.aperture_blades))
-        self.blade_curvature = max(Float32(0.0), min(Float32(1.0), self.brain.lens.blade_curvature))
 
     def add_trauma(mut self, amount: Float32):
         self.brain.add_trauma(amount)
@@ -497,8 +491,15 @@ def _sys_camera_brain(
     if not has_enabled_vcam:
         st.brain.active_id = -1
 
-    # Sync active blended CameraBrain pose & full CameraOpticsPacket directly into CameraBrainResource, Renderer & RenderWorld (#096)
+    # Sync active blended CameraBrain pose, sequencer optics curves & full CameraOpticsPacket directly into CameraBrainResource, Renderer & RenderWorld (#096)
     if st.brain.active_id >= 0:
+        for si in range(len(seq_ents)):
+            var sp_opt = world.get_ptr[SequencePlayerComponent](seq_ents[si])
+            if not sp_opt:
+                continue
+            ref sp = sp_opt.value()[unsafe_offset=0]
+            if len(sp.curve_channels) > 0 and len(sp.curve_values) > 0:
+                _ = st.brain.apply_sequencer_optics_curves(sp.curve_channels, sp.curve_values)
         st.sync_canonical_lens(dt)
         if st.brain.has_physical_lens:
             st.enable_bokeh_dof = st.optics.coc_scale_mm > Float32(0.0)
@@ -509,8 +510,8 @@ def _sys_camera_brain(
                 ref sr = sr_opt.value()[unsafe_offset=0]
                 if len(sr.gpu_slot) > 0:
                     sr.gpu_slot[0].camera_optics = st.optics
-                    sr.gpu_slot[0].camera_aperture_blades = st.aperture_blades
-                    sr.gpu_slot[0].camera_blade_curvature = st.blade_curvature
+                    sr.gpu_slot[0].camera_aperture_blades = st.optics.aperture_blades
+                    sr.gpu_slot[0].camera_blade_curvature = st.optics.blade_curvature
                     sr.gpu_slot[0].enable_bokeh_dof = st.enable_bokeh_dof
                     sr.gpu_slot[0].motion_blur_shutter = st.motion_blur_shutter
         else:
@@ -527,8 +528,8 @@ def _sys_camera_brain(
                     ref sr = sr_opt.value()[unsafe_offset=0]
                     if len(sr.gpu_slot) > 0:
                         sr.gpu_slot[0].camera_optics = CameraOpticsPacket()
-                        sr.gpu_slot[0].camera_aperture_blades = 6
-                        sr.gpu_slot[0].camera_blade_curvature = Float32(0.0)
+                        sr.gpu_slot[0].camera_aperture_blades = sr.gpu_slot[0].camera_optics.aperture_blades
+                        sr.gpu_slot[0].camera_blade_curvature = sr.gpu_slot[0].camera_optics.blade_curvature
                         sr.gpu_slot[0].enable_bokeh_dof = False
                         sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()
@@ -567,8 +568,6 @@ def _sys_camera_brain(
         st.brain.has_physical_lens = False
         st.brain.blend_stack.clear()
         st.optics = CameraOpticsPacket()
-        st.aperture_blades = 6
-        st.blade_curvature = Float32(0.0)
         st.enable_bokeh_dof = False
         st.motion_blur_shutter = Float32(0.0)
         if st.was_physical_lens:
@@ -578,8 +577,8 @@ def _sys_camera_brain(
                 ref sr = sr_opt.value()[unsafe_offset=0]
                 if len(sr.gpu_slot) > 0:
                     sr.gpu_slot[0].camera_optics = CameraOpticsPacket()
-                    sr.gpu_slot[0].camera_aperture_blades = 6
-                    sr.gpu_slot[0].camera_blade_curvature = Float32(0.0)
+                    sr.gpu_slot[0].camera_aperture_blades = sr.gpu_slot[0].camera_optics.aperture_blades
+                    sr.gpu_slot[0].camera_blade_curvature = sr.gpu_slot[0].camera_optics.blade_curvature
                     sr.gpu_slot[0].enable_bokeh_dof = False
                     sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()

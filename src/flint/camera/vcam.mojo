@@ -84,6 +84,8 @@ def _lerp_physical_lens(
     out.sensor_height_mm = max(Float32(1.0), a.sensor_height_mm + (b.sensor_height_mm - a.sensor_height_mm) * t)
     out.focus_distance_m = max(Float32(0.05), a.focus_distance_m + (b.focus_distance_m - a.focus_distance_m) * t)
     out.exposure_compensation_ev = a.exposure_compensation_ev + (b.exposure_compensation_ev - a.exposure_compensation_ev) * t
+    out.aperture_blades = a.aperture_blades if t < Float32(0.5) else b.aperture_blades
+    out.blade_curvature = max(Float32(0.0), min(Float32(1.0), a.blade_curvature + (b.blade_curvature - a.blade_curvature) * t))
     return out
 
 
@@ -349,6 +351,59 @@ struct CameraBrain(Copyable, Movable):
         if self.sequencer_vcam_id >= 0:
             self.set_enabled(self.sequencer_vcam_id, False)
         self.sequencer_active = False
+
+    def apply_optics_curve_channel(mut self, channel: String, value: Float32) -> Bool:
+        """Applies a single `.flseq` v3 physical-optics curve channel live onto `self.lens`
+        (and active sequencer vcam when active), returning True if the channel matched (#096)."""
+        if not isfinite(value):
+            return False
+        var matched = False
+        if channel == "focus_distance_m":
+            self.lens.focus_distance_m = max(Float32(0.05), value)
+            matched = True
+        elif channel == "focal_length_mm":
+            self.lens.focal_length_mm = max(Float32(4.0), value)
+            self.fov_deg = self.lens.fov_y_deg()
+            matched = True
+        elif channel == "fstop":
+            self.lens.fstop = max(Float32(0.7), value)
+            matched = True
+        elif channel == "shutter_s":
+            self.lens.shutter_s = max(Float32(1.0e-5), value)
+            matched = True
+        elif channel == "iso":
+            self.lens.iso = max(Float32(25.0), value)
+            matched = True
+        elif channel == "exposure_compensation" or channel == "exposure_compensation_ev":
+            self.lens.exposure_compensation_ev = max(Float32(-12.0), min(Float32(12.0), value))
+            matched = True
+        elif channel == "aperture_blades":
+            self.lens.aperture_blades = max(5, min(12, Int(value + Float32(0.5))))
+            matched = True
+        elif channel == "blade_curvature":
+            self.lens.blade_curvature = max(Float32(0.0), min(Float32(1.0), value))
+            matched = True
+        if matched:
+            self.has_physical_lens = True
+            if self.sequencer_active and self.sequencer_vcam_id >= 0:
+                var sidx = self.index_of(self.sequencer_vcam_id)
+                if sidx >= 0:
+                    self.vcams[sidx].rig.lens = self.lens
+                    self.vcams[sidx].use_physical_lens = True
+                    if channel == "focal_length_mm":
+                        self.vcams[sidx].fov_deg = self.fov_deg
+        return matched
+
+    def apply_sequencer_optics_curves(
+        mut self, channels: List[String], values: List[Float32]
+    ) -> Int:
+        """Applies evaluated `.flseq` v3 optics curve channels onto `self.lens`, returning count applied (#096)."""
+        var n = min(len(channels), len(values))
+        var applied = 0
+        for i in range(n):
+            if self.apply_optics_curve_channel(channels[i], values[i]):
+                applied += 1
+        return applied
 
     def add_vcam(mut self, var vc: VirtualCamera) -> Int:
         vc.id = self.next_id

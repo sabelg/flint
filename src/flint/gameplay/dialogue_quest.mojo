@@ -9,7 +9,7 @@ branching NPC dialogue:
     on-enter and choice effects, plus deterministic JSON round-trip.
 """
 from std.collections import List
-from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
+from flint.ecs.world import Component, Entity, STORAGE_TABLE, comp_hash64
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.scene.transform_hierarchy import SerializableComponent
 from flint.assets.json import JsonDocument, parse_json
@@ -613,29 +613,37 @@ struct DialogueRunner(Copyable, Movable):
 
 struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
     """ECS Component wrapping a live `DialogueRunner` ticked inside `GameplayPlugin`.
-    Item conditions are evaluated directly against the entity's canonical `InventoryComponent` (`#095`)."""
+    Supports cross-entity NPC dialogue via `interlocutor_entity` / `interlocutor_slot`,
+    evaluating/mutating `QuestLogComponent` and `InventoryComponent` on the interlocutor
+    (falling back to self when `interlocutor_entity == 0`, `#095`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.DialogueRunnerComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "DialogueRunner"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("DLGR")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var graph_id: String
     var runner: DialogueRunner
     var pending_start_node: Int
     var pending_choice_idx: Int
     var choices_executed: Int
+    var interlocutor_entity: UInt64
+    var interlocutor_slot: Int
 
     def __init__(
         out self,
         graph_id: String = "default",
         start_node: Int = -1,
+        interlocutor_entity: UInt64 = 0,
+        interlocutor_slot: Int = -1,
     ):
         self.graph_id = graph_id
         self.runner = DialogueRunner()
         self.pending_start_node = start_node
         self.pending_choice_idx = -1
         self.choices_executed = 0
+        self.interlocutor_entity = interlocutor_entity
+        self.interlocutor_slot = interlocutor_slot
 
     def __init__(out self, *, copy: Self):
         self.graph_id = copy.graph_id
@@ -643,6 +651,13 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
         self.pending_start_node = copy.pending_start_node
         self.pending_choice_idx = copy.pending_choice_idx
         self.choices_executed = copy.choices_executed
+        self.interlocutor_entity = copy.interlocutor_entity
+        self.interlocutor_slot = copy.interlocutor_slot
+
+    def set_interlocutor(mut self, entity: Entity):
+        """Binds this NPC dialogue runner to evaluate/mutate `entity`'s quest log & inventory."""
+        self.interlocutor_entity = entity.to_bits()
+        self.interlocutor_slot = -1
 
     def queue_start(mut self, graph_id: String, start_node_id: Int):
         self.graph_id = graph_id
@@ -662,6 +677,8 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
         out.integer(self.pending_start_node)
         out.integer(self.pending_choice_idx)
         out.integer(self.choices_executed)
+        out.u64(self.interlocutor_entity)
+        out.integer(self.interlocutor_slot)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -679,6 +696,9 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             _ = reader.integer()
             _ = reader.integer()
         c.choices_executed = reader.integer()
+        if version >= 3:
+            c.interlocutor_entity = reader.u64()
+            c.interlocutor_slot = reader.integer()
         return c^
 
     def write_json(self) -> String:
@@ -692,7 +712,9 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             s += String(self.runner.visited_nodes[i])
         s += '],"pending_start_node":' + String(self.pending_start_node)
         s += ',"pending_choice_idx":' + String(self.pending_choice_idx)
-        s += ',"choices_executed":' + String(self.choices_executed) + "}"
+        s += ',"choices_executed":' + String(self.choices_executed)
+        s += ',"interlocutor_entity":' + String(self.interlocutor_entity)
+        s += ',"interlocutor_slot":' + String(self.interlocutor_slot) + "}"
         return s
 
     @staticmethod
@@ -707,4 +729,9 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
         c.pending_start_node = doc.integer(doc.object_get(node, "pending_start_node"), -1)
         c.pending_choice_idx = doc.integer(doc.object_get(node, "pending_choice_idx"), -1)
         c.choices_executed = doc.integer(doc.object_get(node, "choices_executed"), 0)
+        var ie_node = doc.object_get(node, "interlocutor_entity")
+        if ie_node >= 0:
+            var signed_ie = doc.integer(ie_node, 0)
+            c.interlocutor_entity = UInt64(0) if signed_ie < 0 else doc.u64(ie_node, UInt64(0))
+        c.interlocutor_slot = doc.integer(doc.object_get(node, "interlocutor_slot"), -1)
         return c^

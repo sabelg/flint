@@ -16,6 +16,7 @@ from std.math import abs, isfinite, max, min
 from flint.assets.json import parse_json
 from flint.core.cvars import CVarRegistry
 from flint.input.input_map import InputMap
+from flint.platform.speech import SPEECH_PRIO_HIGH, SPEECH_PRIO_NORMAL, SpeechQueue
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
     RichLayout,
@@ -271,6 +272,7 @@ struct HudSubtitleEntry(Copyable, Movable):
     var remaining_sec: Float32
     var duration_sec: Float32
     var speaker_color_rgba: UInt32
+    var seq_id: UInt64
 
     def __init__(
         out self,
@@ -278,6 +280,7 @@ struct HudSubtitleEntry(Copyable, Movable):
         text: String = "",
         duration_sec: Float32 = 4.0,
         speaker_color_rgba: UInt32 = 0xFFF5B74F,
+        seq_id: UInt64 = 0,
     ):
         var d = max(Float32(0.25), duration_sec) if isfinite(duration_sec) else Float32(4.0)
         self.speaker = speaker
@@ -285,20 +288,24 @@ struct HudSubtitleEntry(Copyable, Movable):
         self.remaining_sec = d
         self.duration_sec = d
         self.speaker_color_rgba = speaker_color_rgba
+        self.seq_id = seq_id
 
 
 struct HudSubtitleQueue(Copyable, Movable):
     """Bounded speaker-caption queue driving `hud_subtitles` overlay."""
     var entries: List[HudSubtitleEntry]
     var max_visible: Int
+    var next_seq_id: UInt64
 
     def __init__(out self, max_visible: Int = 3):
         self.entries = List[HudSubtitleEntry]()
         self.max_visible = max(1, max_visible)
+        self.next_seq_id = UInt64(1)
 
     def __init__(out self, *, copy: Self):
         self.entries = copy.entries.copy()
         self.max_visible = copy.max_visible
+        self.next_seq_id = copy.next_seq_id
 
     def push(
         mut self,
@@ -309,7 +316,9 @@ struct HudSubtitleQueue(Copyable, Movable):
     ):
         if text.byte_length() == 0:
             return
-        self.entries.append(HudSubtitleEntry(speaker, text, duration_sec, speaker_color_rgba))
+        var sid = self.next_seq_id
+        self.next_seq_id += UInt64(1)
+        self.entries.append(HudSubtitleEntry(speaker, text, duration_sec, speaker_color_rgba, sid))
         while len(self.entries) > self.max_visible:
             _ = self.entries.pop(0)
 
@@ -1111,3 +1120,153 @@ def game_hud_from_cvars(
     if subtitles.active_count() > 0:
         prims += hud_subtitles(ctx, subtitles, a11y, vp_x, vp_y, vp_w, vp_h, locale=loc)
     return prims
+
+
+def strip_rich_text_plain(text: String, ctx: UiContext) -> String:
+    """Strips Flint rich-text markup tags (`[c=RRGGBB]`, `[d]`, `[s=150]`, `[btn=...]`) into
+    clean plain text suitable for screen-reader narration (#035, #099)."""
+    if text.byte_length() == 0:
+        return String("")
+    var spans = parse_rich(text, ctx.action_prompts, ctx.action_glyphs)
+    var out = String("")
+    for i in range(len(spans)):
+        ref sp = spans[i]
+        if sp.kind == SPAN_BUTTON:
+            if sp.text.byte_length() > 0:
+                out += sp.text
+        else:
+            out += sp.text
+    return String(out.strip())
+
+
+def strip_rich_text_plain(text: String) -> String:
+    """Strips rich-text markup tags without an active `UiContext` (#035, #099)."""
+    if text.byte_length() == 0:
+        return String("")
+    var spans = parse_rich(text)
+    var out = String("")
+    for i in range(len(spans)):
+        ref sp = spans[i]
+        if sp.kind == SPAN_BUTTON:
+            if sp.text.byte_length() > 0:
+                out += sp.text
+        else:
+            out += sp.text
+    return String(out.strip())
+
+
+struct ScreenReaderBridge(Copyable, Movable):
+    """Bridges `HudAccessibilityConfig.screen_reader` (`ui.screen_reader`) to
+    `flint.platform.speech.SpeechQueue`, emitting stripped plain-text utterances on
+    interactive `UiContext` focus transitions and new `HudSubtitleQueue` captions when
+    `screen_reader == True` (and staying silent when `False`, #035, #099)."""
+    var last_focus_id: UInt64
+    var last_focus_label: String
+    var last_subtitle_seq_id: UInt64
+    var focus_utterances_emitted: Int
+    var subtitle_utterances_emitted: Int
+
+    def __init__(out self):
+        self.last_focus_id = UInt64(0)
+        self.last_focus_label = ""
+        self.last_subtitle_seq_id = UInt64(0)
+        self.focus_utterances_emitted = 0
+        self.subtitle_utterances_emitted = 0
+
+    def __init__(out self, *, copy: Self):
+        self.last_focus_id = copy.last_focus_id
+        self.last_focus_label = copy.last_focus_label
+        self.last_subtitle_seq_id = copy.last_subtitle_seq_id
+        self.focus_utterances_emitted = copy.focus_utterances_emitted
+        self.subtitle_utterances_emitted = copy.subtitle_utterances_emitted
+
+    def reset(mut self):
+        self.last_focus_id = UInt64(0)
+        self.last_focus_label = ""
+        self.last_subtitle_seq_id = UInt64(0)
+
+    def sync_focus(
+        mut self,
+        ctx: UiContext,
+        a11y: HudAccessibilityConfig,
+        mut speech: SpeechQueue,
+        interrupt: Bool = True,
+    ) -> Int:
+        """Emits a high-priority stripped plain-text narration utterance when `ctx.focused_id`
+        or `ctx.focused_label` changes and `a11y.screen_reader == True`. Returns utterance ID or 0."""
+        if not a11y.screen_reader:
+            return 0
+        if ctx.focused_id == UInt64(0):
+            self.last_focus_id = UInt64(0)
+            self.last_focus_label = ""
+            return 0
+        var plain = strip_rich_text_plain(ctx.focused_label, ctx)
+        if plain.byte_length() == 0:
+            return 0
+        if ctx.focused_id == self.last_focus_id and plain == self.last_focus_label:
+            return 0
+        self.last_focus_id = ctx.focused_id
+        self.last_focus_label = plain
+        var uid = speech.enqueue(plain, priority=SPEECH_PRIO_HIGH, interrupt=interrupt)
+        if uid > 0:
+            self.focus_utterances_emitted += 1
+        return uid
+
+    def sync_subtitles(
+        mut self,
+        ctx: UiContext,
+        subtitles: HudSubtitleQueue,
+        a11y: HudAccessibilityConfig,
+        mut speech: SpeechQueue,
+    ) -> Int:
+        """Emits stripped plain-text narration utterances for all newly pushed `HudSubtitleQueue`
+        entries when `a11y.screen_reader == True`. Returns number of utterances enqueued."""
+        if not a11y.screen_reader:
+            return 0
+        var emitted = 0
+        for i in range(len(subtitles.entries)):
+            ref e = subtitles.entries[i]
+            if e.seq_id != UInt64(0) and e.seq_id <= self.last_subtitle_seq_id:
+                continue
+            var sp_plain = strip_rich_text_plain(e.speaker, ctx)
+            var body_plain = strip_rich_text_plain(e.text, ctx)
+            var phrase = (
+                (sp_plain + ": " + body_plain)
+                if (sp_plain.byte_length() > 0 and body_plain.byte_length() > 0)
+                else (body_plain if body_plain.byte_length() > 0 else sp_plain)
+            )
+            if e.seq_id > self.last_subtitle_seq_id:
+                self.last_subtitle_seq_id = e.seq_id
+            if phrase.byte_length() > 0:
+                var uid = speech.enqueue(phrase, priority=SPEECH_PRIO_NORMAL, interrupt=False)
+                if uid > 0:
+                    emitted += 1
+                    self.subtitle_utterances_emitted += 1
+        return emitted
+
+    def sync(
+        mut self,
+        ctx: UiContext,
+        subtitles: HudSubtitleQueue,
+        a11y: HudAccessibilityConfig,
+        mut speech: SpeechQueue,
+        interrupt_focus: Bool = True,
+    ) -> Int:
+        """Synchronizes both `UiContext` focus narration and `HudSubtitleQueue` captions into `speech`."""
+        if not a11y.screen_reader:
+            return 0
+        var f_uid = self.sync_focus(ctx, a11y, speech, interrupt=interrupt_focus)
+        var s_cnt = self.sync_subtitles(ctx, subtitles, a11y, speech)
+        return (1 if f_uid > 0 else 0) + s_cnt
+
+    def sync_from_cvars(
+        mut self,
+        ctx: UiContext,
+        subtitles: HudSubtitleQueue,
+        cvars: CVarRegistry,
+        mut speech: SpeechQueue,
+        interrupt_focus: Bool = True,
+    ) -> Int:
+        """Resolves `HudAccessibilityConfig` from `cvars` (`ui.screen_reader`) and narrates focus + subtitles."""
+        var a11y = HudAccessibilityConfig.from_cvars(cvars)
+        return self.sync(ctx, subtitles, a11y, speech, interrupt_focus=interrupt_focus)

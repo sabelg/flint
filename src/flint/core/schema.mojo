@@ -1219,6 +1219,7 @@ def encode_struct_tlv[T: AnyType, depth: Int = 0](
     comptime types = R.field_types()
     var w = SchemaTlvWriter(schema_version)
     w.write_type_tree(reflect_type_tree[T](schema_version, min_reader_version))
+    var consumed_sub_tags = List[UInt32]()
     comptime for i in range(R.field_count()):
         comptime fname = names[i]
         comptime F = types[i]
@@ -1290,7 +1291,20 @@ def encode_struct_tlv[T: AnyType, depth: Int = 0](
         elif is_tlv_subrecord_field[F]():
             comptime if depth < MAX_TLV_RECURSION_DEPTH:
                 ref sub_val = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[F]()[unsafe_offset=0]
-                var sub_bytes = encode_struct_tlv[F, depth + 1](sub_val, schema_version, min_reader_version)
+                var sub_extra = UnknownFieldBag()
+                if extra_unknown.count() > 0:
+                    for ui in range(len(extra_unknown.entries)):
+                        ref ue = extra_unknown.entries[ui]
+                        if ue.tag == tag and ue.type_id == CKPT_TYPE_SUBRECORD:
+                            try:
+                                var decoded_sub = UnknownFieldBag.decode_bytes(ue.payload)
+                                sub_extra.merge_from(decoded_sub)
+                            except:
+                                pass
+                            consumed_sub_tags.append(tag)
+                var sub_bytes = encode_struct_tlv[F, depth + 1](
+                    sub_val, schema_version, min_reader_version, sub_extra
+                )
                 w._begin_field(tag, CKPT_TYPE_SUBRECORD, len(sub_bytes))
                 for k in range(len(sub_bytes)):
                     w.body.append(sub_bytes[k])
@@ -1305,7 +1319,24 @@ def encode_struct_tlv[T: AnyType, depth: Int = 0](
                 b.append(raw_ptr[unsafe_offset=k])
             w.write_bytes(tag, b)
     if extra_unknown.count() > 0:
-        w.write_unknown_bag(extra_unknown)
+        if len(consumed_sub_tags) == 0:
+            w.write_unknown_bag(extra_unknown)
+        else:
+            var remaining = UnknownFieldBag()
+            for ui in range(len(extra_unknown.entries)):
+                ref ue = extra_unknown.entries[ui]
+                var is_consumed = False
+                if ue.type_id == CKPT_TYPE_SUBRECORD:
+                    for ci in range(len(consumed_sub_tags)):
+                        if consumed_sub_tags[ci] == ue.tag:
+                            is_consumed = True
+                            break
+                if not is_consumed:
+                    remaining.entries.append(
+                        UnknownFieldEntry(ue.tag, ue.type_id, ue.payload.copy())
+                    )
+            if remaining.count() > 0:
+                w.write_unknown_bag(remaining)
     return w.finish()
 
 
@@ -1332,6 +1363,7 @@ def decode_struct_tlv[T: AnyType, depth: Int = 0](
     var r = SchemaTlvReader(raw.copy())
     r.validate_reader_version(reader_version, String(R.name()))
     var decoded = 0
+    var nested_sub_unks = UnknownFieldBag()
     comptime for i in range(R.field_count()):
         comptime fname = names[i]
         comptime F = types[i]
@@ -1436,6 +1468,8 @@ def decode_struct_tlv[T: AnyType, depth: Int = 0](
                         sub_unk,
                         reader_version,
                     )
+                    if sub_unk.count() > 0:
+                        nested_sub_unks.add_raw(tag, CKPT_TYPE_SUBRECORD, sub_unk.encode_bytes())
                     decoded += 1
             else:
                 comptime assert (
@@ -1449,6 +1483,8 @@ def decode_struct_tlv[T: AnyType, depth: Int = 0](
                         raw_ptr[unsafe_offset=k] = b[k]
                     decoded += 1
     preserved_unknown = r.extract_unknown_fields()
+    if nested_sub_unks.count() > 0:
+        preserved_unknown.merge_from(nested_sub_unks)
     return decoded
 
 

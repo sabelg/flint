@@ -248,6 +248,8 @@ struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
     var hyperfocal_m: Float32
     var near_focus_m: Float32
     var far_focus_m: Float32
+    var aperture_blades: Int
+    var blade_curvature: Float32
 
     def __init__(out self):
         self.use_physical_lens = False
@@ -265,6 +267,8 @@ struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
         self.hyperfocal_m = 14.5
         self.near_focus_m = 3.7
         self.far_focus_m = 7.6
+        self.aperture_blades = 7
+        self.blade_curvature = Float32(0.0)
 
     @staticmethod
     def from_lens(
@@ -287,4 +291,6 @@ struct CameraOpticsPacket(Copyable, ImplicitlyCopyable, Movable):
             hyperfocal_m=lens.hyperfocal_distance_m(),
             near_focus_m=dof[0],
             far_focus_m=dof[1],
+            aperture_blades=max(5, min(12, lens.aperture_blades)),
+            blade_curvature=max(Float32(0.0), min(Float32(1.0), lens.blade_curvature)),
         )

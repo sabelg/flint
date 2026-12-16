@@ -78,7 +78,13 @@ from flint.platform.os import (
     sandboxed_save_directory,
 )
 from flint.ui.context import UiContext
-from flint.ui.hud import COLORBLIND_NONE, COLORBLIND_TRITAN, HudAccessibilityConfig
+from flint.ui.hud import (
+    COLORBLIND_NONE,
+    COLORBLIND_TRITAN,
+    HudAccessibilityConfig,
+    HudSubtitleQueue,
+    ScreenReaderBridge,
+)
 from flint.ui.theme import (
     HEADER_BAR_H,
     INSPECTOR_ROW_H,
@@ -415,16 +421,20 @@ struct HudAccessibilityResource(Resource, Copyable, Movable):
 
 struct GameUiContextResource(Resource, Movable):
     """Optional `UiContext` resource receiving live `SafeAreaInsets`, bidirectional `VirtualKeyboardConfig`,
-    `HudAccessibilityConfig`, and locale updates (#026, #032, #099)."""
+    `HudAccessibilityConfig`, `HudSubtitleQueue` / `ScreenReaderBridge`, and locale updates (#026, #032, #035, #099)."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.GameUiContextResource")
     var ui: UiContext
     var hud_accessibility: HudAccessibilityConfig
     var applied_locale: String
+    var subtitles: HudSubtitleQueue
+    var screen_reader_bridge: ScreenReaderBridge
 
     def __init__(out self, preset_hud: Bool = True):
         self.ui = UiContext(preset_hud=preset_hud)
         self.hud_accessibility = HudAccessibilityConfig()
         self.applied_locale = "en"
+        self.subtitles = HudSubtitleQueue()
+        self.screen_reader_bridge = ScreenReaderBridge()
 
 
 struct GamePresentStateResource(Resource, Movable):
@@ -441,6 +451,10 @@ struct GamePresentStateResource(Resource, Movable):
     var applied_render_scale: Float32
     # v8/v10/v12/v13 Live unified CVarRegistry synchronization, swapchain recreate, audio & UI forwarding.
     var cvars_registered_from_settings: Bool
+    var cvars_synced_once: Bool
+    var cvars_last_synced_epoch: UInt64
+    var cvar_sync_runs: Int
+    var cvar_sync_skips: Int
     var cvars_cfg_loaded_count: Int
     var cvars_cfg_path: String
     var cvars_auto_save: Bool
@@ -501,6 +515,10 @@ struct GamePresentStateResource(Resource, Movable):
         self.requested_render_scale = Float32(1.0)
         self.applied_render_scale = Float32(1.0)
         self.cvars_registered_from_settings = False
+        self.cvars_synced_once = False
+        self.cvars_last_synced_epoch = UInt64(0)
+        self.cvar_sync_runs = 0
+        self.cvar_sync_skips = 0
         self.cvars_cfg_loaded_count = 0
         self.cvars_cfg_path = "cvars.cfg"
         self.cvars_auto_save = False
@@ -1297,6 +1315,47 @@ def _run_cvar_runtime_sync(mut resources: Resources):
     ref cvars = cv_opt.value()[unsafe_offset=0]
     ref st = st_opt.value()[unsafe_offset=0]
     var set_opt = resources.get_ptr_mut[GameSettings]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    var tw_dirty = False
+    if tw_opt:
+        ref tw_chk = tw_opt.value()[unsafe_offset=0]
+        for ti in range(len(tw_chk.tweaks)):
+            if tw_chk.tweaks[ti].dirty:
+                tw_dirty = True
+                break
+    var aud_chk = resources.get_ptr[AudioServer]()
+    var need_audio_init = (
+        (not st.audio_settings_applied)
+        and Bool(aud_chk)
+        and aud_chk.value()[unsafe_offset=0].rt_core_addr != 0
+    )
+    var need_cvar_sync = (
+        not st.cvars_synced_once
+        or st.cvars_last_synced_epoch != cvars.global_epoch
+        or tw_dirty
+        or (Bool(set_opt) and not st.cvars_registered_from_settings)
+        or need_audio_init
+    )
+    if not need_cvar_sync:
+        st.cvar_sync_skips += 1
+        # Keep non-CVar per-frame UI inset, focus narration & mobile IME hooks active on idle CVar epochs (#026).
+        var ui_idle = resources.get_ptr_mut[GameUiContextResource]()
+        if ui_idle:
+            ref ui_res_idle = ui_idle.value()[unsafe_offset=0]
+            sync_ui_context_insets(st, ui_res_idle.ui, resources.get_ptr_mut[WindowStateResource]())
+            var a11y_idle = resources.get_ptr[HudAccessibilityResource]()
+            var eff_a11y_idle = a11y_idle.value()[unsafe_offset=0].config if a11y_idle else st.hud_accessibility
+            if eff_a11y_idle.screen_reader:
+                var speech_idle = resources.get_ptr_mut[SpeechQueueResource]()
+                if speech_idle:
+                    _ = narrate_ui_focus(speech_idle.value()[unsafe_offset=0], ui_res_idle.ui)
+                    _ = ui_res_idle.screen_reader_bridge.sync_subtitles(
+                        ui_res_idle.ui, ui_res_idle.subtitles, eff_a11y_idle, speech_idle.value()[unsafe_offset=0].queue
+                    )
+        var inp_idle = resources.get_ptr_mut[InputStateResource]()
+        if inp_idle:
+            _ = drain_mobile_text_commits(st, inp_idle.value()[unsafe_offset=0].input)
+        return
     var user_settings_changed = False
     if set_opt:
         ref settings = set_opt.value()[unsafe_offset=0]
@@ -1338,7 +1397,6 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             if defaults.apply_audio(aud_opt.value()[unsafe_offset=0]) > 0:
                 st.audio_settings_applied = True
     var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
-    var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if ov_opt:
         ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
         if tw_opt:
@@ -1365,6 +1423,9 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             var speech_opt = resources.get_ptr_mut[SpeechQueueResource]()
             if speech_opt:
                 _ = narrate_ui_focus(speech_opt.value()[unsafe_offset=0], ui_res.ui)
+                _ = ui_res.screen_reader_bridge.sync_subtitles(
+                    ui_res.ui, ui_res.subtitles, eff_a11y, speech_opt.value()[unsafe_offset=0].queue
+                )
     var inp_mut = resources.get_ptr_mut[InputStateResource]()
     if inp_mut:
         _ = drain_mobile_text_commits(st, inp_mut.value()[unsafe_offset=0].input)
@@ -1389,6 +1450,9 @@ def _run_cvar_runtime_sync(mut resources: Resources):
         if settings_save.save():
             st.settings_last_saved_epoch = cvars.global_epoch
             st.settings_json_saves += 1
+    st.cvars_synced_once = True
+    st.cvars_last_synced_epoch = cvars.global_epoch
+    st.cvar_sync_runs += 1
 
 
 def _sys_cvar_runtime_sync(

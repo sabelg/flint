@@ -753,8 +753,9 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
     var cam_blend_curve: UInt8
     var cam_priority: Int
     var cam_target_vcam_id: Int
-    # Evaluated scalar curve outputs (from `SEQ_TRACK_FLOAT_CURVE`)
+    # Evaluated scalar curve outputs (from `SEQ_TRACK_FLOAT_CURVE` and `.flseq` v3 `curve_tracks`)
     var curve_names: List[String]
+    var curve_channels: List[String]
     var curve_values: List[Float32]
     # Optional explicit entity bindings matching `track.target_entity_id`
     var bound_track_ids: List[Int]
@@ -782,6 +783,7 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_priority = 1000
         self.cam_target_vcam_id = -1
         self.curve_names = List[String]()
+        self.curve_channels = List[String]()
         self.curve_values = List[Float32]()
         self.bound_track_ids = List[Int]()
         self.bound_entities = List[Entity]()
@@ -802,6 +804,7 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
         self.cam_priority = copy.cam_priority
         self.cam_target_vcam_id = copy.cam_target_vcam_id
         self.curve_names = copy.curve_names.copy()
+        self.curve_channels = copy.curve_channels.copy()
         self.curve_values = copy.curve_values.copy()
         self.bound_track_ids = copy.bound_track_ids.copy()
         self.bound_entities = copy.bound_entities.copy()
@@ -817,6 +820,12 @@ struct SequencePlayerComponent(Component, Copyable, Movable):
     def get_curve(self, name: String, fallback: Float32 = 0.0) -> Float32:
         for i in range(len(self.curve_names)):
             if self.curve_names[i] == name:
+                return self.curve_values[i]
+        return fallback
+
+    def get_curve_channel(self, channel: String, fallback: Float32 = 0.0) -> Float32:
+        for i in range(len(self.curve_channels)):
+            if self.curve_channels[i] == channel:
                 return self.curve_values[i]
         return fallback
 
@@ -888,6 +897,7 @@ def _sys_sequence_player_update(
             next_t = Float32(0.0)
         sp.playhead_sec = next_t
         sp.curve_names.clear()
+        sp.curve_channels.clear()
         sp.curve_values.clear()
         sp.has_camera = False
 
@@ -961,6 +971,7 @@ def _sys_sequence_player_update(
                 else:
                     val = a.v0 + (b.v0 - a.v0) * s
                 sp.curve_names.append(tr.name)
+                sp.curve_channels.append(tr.name)
                 sp.curve_values.append(val)
 
         # Evaluate `.flseq` v3 `curve_tracks`
@@ -969,6 +980,7 @@ def _sys_sequence_player_update(
             if ct.muted or len(ct.keyframes) == 0:
                 continue
             sp.curve_names.append(ct.name)
+            sp.curve_channels.append(ct.channel)
             sp.curve_values.append(ct.evaluate_at(next_t))
 
 

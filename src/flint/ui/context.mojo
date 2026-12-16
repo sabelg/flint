@@ -543,6 +543,7 @@ struct UiContext(Movable):
     var active_id: UInt64
     var focused_id: UInt64
     var focused_label: String
+    var _focus_labels: Dict[UInt64, String]
     var last_item_id: UInt64
     var last_item_rect: RectF
     var bg_focusables: List[UInt64]
@@ -735,6 +736,7 @@ struct UiContext(Movable):
         self.active_id = 0
         self.focused_id = 0
         self.focused_label = ""
+        self._focus_labels = Dict[UInt64, String]()
         self.last_item_id = 0
         self.last_item_rect = RectF()
         self.bg_focusables = List[UInt64]()
@@ -1118,6 +1120,7 @@ struct UiContext(Movable):
         self.pad_sony = input.pad_is_sony() or (input_map.active_device == INPUT_DEV_SONY)
         self.pad_switch = input.pad_is_switch() or (input_map.active_device == INPUT_DEV_SWITCH)
         self.focused_label = ""
+        self._focus_labels.clear()
         var eff_pad_layout = self.effective_pad_layout()
         for action in input_map.actions:
             if action.name == "ui_confirm":
@@ -1197,9 +1200,11 @@ struct UiContext(Movable):
         return PAD_LAYOUT_XBOX
 
     def set_focus_label(mut self, wid: UInt64, label: String):
-        """Records the accessible label of the currently focused widget for focus narration."""
-        if wid != 0 and self.focused_id == wid and label.byte_length() > 0:
-            self.focused_label = label
+        """Records the accessible label of a focusable widget and updates `focused_label` when focused (#035/#099)."""
+        if wid != 0 and label.byte_length() > 0:
+            self._focus_labels[wid] = label
+            if self.focused_id == wid:
+                self.focused_label = label
 
     def set_safe_area(mut self, insets: SafeAreaInsets):
         """Updates display cutout / notch / home-indicator safe-area insets for root layout & HUD."""
@@ -1404,6 +1409,12 @@ struct UiContext(Movable):
         if prev_focused_text_id != 0 and resolved_text_id == 0 and self.focused_id == prev_focused_text_id:
             self.focused_id = 0
         self._focused_text_id = resolved_text_id
+        if self.focused_id == 0:
+            self.focused_label = ""
+        else:
+            var fl_opt = self._focus_labels.get(self.focused_id)
+            if fl_opt:
+                self.focused_label = fl_opt.value()
 
         if not self._popup_seen:
             self._open_popup_id = 0
@@ -1705,6 +1716,9 @@ struct UiContext(Movable):
         if self.ime_active and self.ime_widget_id != 0 and self.ime_widget_id != wid:
             self.cancel_ime()
         self.focused_id = wid
+        var fl_opt = self._focus_labels.get(wid)
+        if fl_opt:
+            self.focused_label = fl_opt.value()
 
     def _register_focusable(mut self, wid: UInt64, allow_auto_focus: Bool = True):
         if wid == self.ime_widget_id:
@@ -3001,7 +3015,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
-            self.set_focus_label(wid, label_text)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -3066,6 +3080,7 @@ struct UiContext(Movable):
         var total_w = box_sz + Float32(8.0) + self._measure_text(label_text, self.theme.font_size) + Float32(8.0)
         var r = self._alloc_item_rect(wid, total_w, self.theme.row_height)
         self._register_focusable(wid)
+        self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal()
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -3112,6 +3127,7 @@ struct UiContext(Movable):
         var safe_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(200.0)
         var r = self._alloc_item_rect(wid, safe_w, self.theme.row_height)
         self._register_focusable(wid)
+        self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal()
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -3262,6 +3278,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -3377,6 +3394,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -4296,6 +4314,7 @@ struct UiContext(Movable):
         var safe_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(220.0)
         var r = self._alloc_item_rect(wid, safe_w, self.theme.row_height + Float32(4.0))
         self._register_focusable(wid, allow_auto_focus=False)
+        self.set_focus_label(wid, id if id.byte_length() > 0 else placeholder)
         self._text_widget_ids.append(wid)
 
         var blocked = self._blocked_by_modal()
@@ -4811,6 +4830,7 @@ struct UiContext(Movable):
         var safe_h = h if (isfinite(h) and h > Float32(20.0)) else Float32(72.0)
         var r = self._alloc_item_rect(wid, safe_w, safe_h)
         self._register_focusable(wid, allow_auto_focus=False)
+        self.set_focus_label(wid, id if id.byte_length() > 0 else placeholder)
         self._text_widget_ids.append(wid)
 
         var blocked = self._blocked_by_modal()
@@ -5518,6 +5538,7 @@ struct UiContext(Movable):
         var dis = disabled or self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -5662,6 +5683,7 @@ struct UiContext(Movable):
         var bw = w if (isfinite(w) and w > Float32(0.0)) else max(bh, auto_w)
         var r = self._alloc_item_rect(wid, bw, bh)
         self._register_focusable(wid)
+        self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal()
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -5747,6 +5769,7 @@ struct UiContext(Movable):
         var cw = w if (isfinite(w) and w > Float32(0.0)) else avail_w
         var r = self._alloc_item_rect(wid, cw, CARD_HEADER_H)
         self._register_focusable(wid)
+        self.set_focus_label(wid, title if title.byte_length() > 0 else id)
 
         var st = self._get_state(wid)
         if not st.tree_initialized:
@@ -5995,6 +6018,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var readout_w = Float32(42.0)
         var track_w = max(Float32(36.0), ctrl.w - readout_w - Float32(6.0))
@@ -6119,6 +6143,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var sw_w = Float32(32.0)
         var sw_h = Float32(17.0)

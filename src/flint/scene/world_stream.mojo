@@ -34,10 +34,13 @@ from flint.ecs.world import (
     ComponentBitSet,
     Entity,
     MAX_CHUNK_QUERY_COLS,
+    MAX_COMPONENTS,
     NULL_ENTITY,
     ParallelCommands,
     QueryState,
+    STORAGE_SPARSE,
     STORAGE_TABLE,
+    SparseSet,
     World,
     comp_hash64,
 )
@@ -137,8 +140,11 @@ struct _PendingCellCommit(Movable):
     var cell_idx: Int
     var origin_x: Float64
     var origin_z: Float64
+    var applied_origin_x: Float64
+    var applied_origin_z: Float64
     var next_slot: Int
     var members: List[Entity]
+    var parent_wired: List[Bool]
     var is_hlod: Bool
     var prepared: Bool
 
@@ -154,8 +160,11 @@ struct _PendingCellCommit(Movable):
         self.cell_idx = cell_idx
         self.origin_x = origin_x
         self.origin_z = origin_z
+        self.applied_origin_x = origin_x
+        self.applied_origin_z = origin_z
         self.next_slot = 0
         self.members = List[Entity]()
+        self.parent_wired = List[Bool]()
         self.is_hlod = is_hlod
         self.prepared = False
 
@@ -224,33 +233,92 @@ struct _CellLoadJobCtx(Movable):
         self.worker_done = 0
 
 
+def _shift_entity_transform(mut world: World, e: Entity, is_root: Bool, dx: Float64, dz: Float64):
+    """Shifts a single entity's `LocalTransform` (when `is_root`) and `GlobalTransform`/`PrevGlobalTransform` by `(dx, 0, dz)`."""
+    if (dx == 0.0 and dz == 0.0) or not world.is_alive(e):
+        return
+    var shift = Vec3(Float32(dx), Float32(0.0), Float32(dz))
+    if is_root:
+        var lt = world.get_ptr_mut[LocalTransform](e)
+        if lt:
+            lt.value()[unsafe_offset=0].translation = lt.value()[unsafe_offset=0].translation + shift
+    var gt = world.get_ptr_mut[GlobalTransform](e)
+    if gt:
+        ref g = gt.value()[unsafe_offset=0]
+        g.translation = g.translation + shift
+        g.matrix.values[12] += shift.x
+        g.matrix.values[13] += shift.y
+        g.matrix.values[14] += shift.z
+    var pgt = world.get_ptr_mut[PrevGlobalTransform](e)
+    if pgt:
+        ref pg = pgt.value()[unsafe_offset=0].value
+        pg.translation = pg.translation + shift
+        pg.matrix.values[12] += shift.x
+        pg.matrix.values[13] += shift.y
+        pg.matrix.values[14] += shift.z
+
+
+def _mirror_world_components(src: World, mut dst: World):
+    """Copies component registrations and `schema_registry` from `src` into `dst` so staging
+    worlds preserve non-POD schema components across `merge_from_staged` and `insert_schema_tlv_raw`."""
+    dst.schema_registry = src.schema_registry.copy()
+    for i in range(len(src.components)):
+        var info = src.components[i]
+        if dst.find_component_by_hash(info.component_hash) >= 0:
+            continue
+        var tid = len(dst.components)
+        if tid >= MAX_COMPONENTS:
+            break
+        var cloned = info
+        cloned.type_id = tid
+        dst.components.append(cloned)
+        if cloned.storage_mode == STORAGE_SPARSE:
+            dst.sparse_comp_mask.set(tid)
+            var sidx = len(dst.sparse_sets)
+            dst.comp_to_sparse.append(sidx)
+            dst.sparse_sets.append(SparseSet(tid, cloned.byte_size))
+        else:
+            dst.comp_to_sparse.append(-1)
+            dst.table_comp_mask.set(tid)
+        dst.comp_to_archetypes.append(List[Int]())
+        dst._index_component_hash(cloned.component_hash, tid)
+
+
+def _remap_unknown_fields_subset(
+    src: World,
+    src_entities: List[Entity],
+    mut dst: World,
+    dst_entities: List[Entity],
+):
+    """Remaps `src.component_unknown_fields` from `src_entities[i]` onto `dst_entities[i]` (#022)."""
+    if src.component_unknown_fields.is_empty():
+        return
+    var n = min(len(src_entities), len(dst_entities))
+    if n == 0:
+        return
+    var src_bits_to_slot = Dict[UInt64, Int]()
+    for i in range(n):
+        var se = src_entities[i]
+        if src.is_alive(se):
+            src_bits_to_slot[se.to_bits()] = i
+    for ui in range(len(src.component_unknown_fields.entries)):
+        ref ue = src.component_unknown_fields.entries[ui]
+        var hit = src_bits_to_slot.get(ue.entity_bits)
+        if hit:
+            var de = dst_entities[hit.value()]
+            if dst.is_alive(de):
+                dst.set_component_unknown_fields(de, ue.comp_hash, ue.bag)
+
+
 def _shift_cell_transforms(mut world: World, entities: List[Entity], dx: Float64, dz: Float64):
     """Shifts root `LocalTransform` and all `GlobalTransform`/`PrevGlobalTransform` in `entities` by `(dx, 0, dz)`."""
     if dx == 0.0 and dz == 0.0:
         return
-    var shift = Vec3(Float32(dx), Float32(0.0), Float32(dz))
     for i in range(len(entities)):
         var e = entities[i]
         if not world.is_alive(e):
             continue
-        if not world.has[Parent](e):
-            var lt = world.get_ptr_mut[LocalTransform](e)
-            if lt:
-                lt.value()[unsafe_offset=0].translation = lt.value()[unsafe_offset=0].translation + shift
-        var gt = world.get_ptr_mut[GlobalTransform](e)
-        if gt:
-            ref g = gt.value()[unsafe_offset=0]
-            g.translation = g.translation + shift
-            g.matrix.values[12] += shift.x
-            g.matrix.values[13] += shift.y
-            g.matrix.values[14] += shift.z
-        var pgt = world.get_ptr_mut[PrevGlobalTransform](e)
-        if pgt:
-            ref pg = pgt.value()[unsafe_offset=0].value
-            pg.translation = pg.translation + shift
-            pg.matrix.values[12] += shift.x
-            pg.matrix.values[13] += shift.y
-            pg.matrix.values[14] += shift.z
+        _shift_entity_transform(world, e, not world.has[Parent](e), dx, dz)
 
 
 struct WorldOrigin(Resource, Copyable, ImplicitlyCopyable, Movable):
@@ -1175,19 +1243,20 @@ struct WorldCellStreamer(Movable):
         origin_z: Float64 = 0.0,
     ):
         """Fast main-thread entity snapshot into an isolated staging `World` so `save_flscnb_entities`
-        and `lz4_pack` execute completely off the main thread. Re-applies `(+origin_x, +origin_z)`
-        so persisted cells always use canonical world coordinates."""
+        and `lz4_pack` execute completely off the main thread. Remaps intra-cell `Parent` links and
+        `world.component_unknown_fields`, and re-applies `(+origin_x, +origin_z)` so persisted cells
+        always use canonical world coordinates (#022)."""
         registry.ensure_registered_in_world(staged)
-        staged.schema_registry = world.schema_registry.copy()
+        _mirror_world_components(world, staged)
         staged_ents = staged.merge_from_staged(world, entities)
-        # Remap intra-cell Parent links from live `world` handles onto `staged_ents`.
+        # Remap intra-cell Parent links and preserved `component_unknown_fields` onto `staged_ents`.
         var n_live = len(entities)
         var n_staged = len(staged_ents)
         var live_to_slot = Dict[UInt64, Int]()
         for i in range(n_live):
             var le = entities[i]
             if world.is_alive(le):
-                live_to_slot[(UInt64(le.index) << 32) | UInt64(le.generation)] = i
+                live_to_slot[le.to_bits()] = i
         for i in range(n_staged):
             if staged.has[Parent](staged_ents[i]):
                 _ = staged.remove[Parent](staged_ents[i])
@@ -1197,9 +1266,17 @@ struct WorldCellStreamer(Movable):
             var p_opt = world.get_ptr[Parent](entities[i])
             if p_opt:
                 var pe = p_opt.value()[unsafe_offset=0].entity
-                var hit = live_to_slot.get((UInt64(pe.index) << 32) | UInt64(pe.generation))
+                var hit = live_to_slot.get(pe.to_bits())
                 if hit and hit.value() < n_staged:
                     _ = set_parent(staged, staged_ents[i], staged_ents[hit.value()])
+        if not world.component_unknown_fields.is_empty():
+            for ui in range(len(world.component_unknown_fields.entries)):
+                ref ue = world.component_unknown_fields.entries[ui]
+                var hit = live_to_slot.get(ue.entity_bits)
+                if hit and hit.value() < n_staged:
+                    var se = staged_ents[hit.value()]
+                    if staged.is_alive(se):
+                        staged.set_component_unknown_fields(se, ue.comp_hash, ue.bag)
         _shift_cell_transforms(staged, staged_ents, origin_x, origin_z)
 
     def flush_async_saves(mut self, mut pool: JobPool) raises:
@@ -1214,21 +1291,25 @@ struct WorldCellStreamer(Movable):
     ) raises:
         var ctx_addr = pc.ctx_addr
         var pc_cell_idx = pc.cell_idx
-        var pc_origin_x = pc.origin_x
-        var pc_origin_z = pc.origin_z
+        var pc_applied_origin_x = pc.applied_origin_x
+        var pc_applied_origin_z = pc.applied_origin_z
         var pc_is_hlod = pc.is_hlod
         ref ctx = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
         var members = pc.members.copy()
+        var parent_wired = pc.parent_wired.copy()
         var n_members = len(members)
+        # Complete any remaining Parent wiring and clear any placeholder Parent(NULL_ENTITY) on invalid slots.
         for slot in range(n_members):
-            if world.has[Parent](members[slot]):
-                _ = world.remove[Parent](members[slot])
-            if world.has[Children](members[slot]):
-                _ = world.remove[Children](members[slot])
-        for slot in range(n_members):
+            var already_wired = slot < len(parent_wired) and parent_wired[slot]
+            if already_wired:
+                continue
             var p = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
             if p >= 0 and p < n_members:
                 _ = set_parent(world, members[slot], members[p])
+            else:
+                var p_opt = world.get_ptr[Parent](members[slot])
+                if p_opt and p_opt.value()[unsafe_offset=0].entity == NULL_ENTITY:
+                    _ = world.remove[Parent](members[slot])
         var has_slot_hooks = False
         for ci in range(len(registry.entries)):
             if registry.entries[ci].has_slot_hooks:
@@ -1237,7 +1318,6 @@ struct WorldCellStreamer(Movable):
                     if registry.has_on_entity(ci, world, members[slot]):
                         registry.resolve_entity_slots(ci, world, members[slot], members)
         if pc_is_hlod:
-            _shift_cell_transforms(world, members, -pc_origin_x, -pc_origin_z)
             if self._find_resident(pc_cell_idx) >= 0 or self._find_hlod_resident(pc_cell_idx) >= 0:
                 for j in range(len(members) - 1, -1, -1):
                     if world.is_alive(members[j]):
@@ -1250,8 +1330,15 @@ struct WorldCellStreamer(Movable):
         var baseline = ctx.baseline
         if ctx.compute_baseline and has_slot_hooks:
             var bscene = Scene(self.cells[ctx.cell_idx].id)
-            baseline = fnv64(bscene.save_flscnb_entities(world, registry, members))
-        _shift_cell_transforms(world, members, -pc_origin_x, -pc_origin_z)
+            if pc_applied_origin_x != 0.0 or pc_applied_origin_z != 0.0:
+                var staged_b = World()
+                var staged_b_ents = List[Entity]()
+                Self._snapshot_cell_to_staged(
+                    world, registry, members, staged_b, staged_b_ents, pc_applied_origin_x, pc_applied_origin_z
+                )
+                baseline = fnv64(bscene.save_flscnb_entities(staged_b, registry, staged_b_ents))
+            else:
+                baseline = fnv64(bscene.save_flscnb_entities(world, registry, members))
         var ids = List[String]()
         for mi in range(len(members)):
             var entity = members[mi]
@@ -1281,8 +1368,13 @@ struct WorldCellStreamer(Movable):
         started_ns: Int,
         budget_ns: Float64,
         drain_all: Bool,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
     ) raises -> Int:
-        """Advances `_pending_commits` per-entity within `budget_ns` (always at least 1 slice per call)."""
+        """Advances `_pending_commits` per-entity within `budget_ns` (always at least 1 slice per call).
+        Atomically shifts each newly merged slice into the live `(origin_x, origin_z)` frame using
+        `ctx.parent_slots[s] < 0`, remaps `component_unknown_fields`, and wires `Parent` links as soon
+        as parent slots are materialized so multi-frame commits never expose unshifted/orphaned transforms (#022)."""
         var steps = 0
         var slice_sz = max(1, self.commit_entity_slice)
         while len(self._pending_commits) > 0:
@@ -1303,19 +1395,57 @@ struct WorldCellStreamer(Movable):
             while pc.next_slot < total:
                 if steps > 0 and not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
                     return steps
-                var end_slot = total if drain_all else min(total, pc.next_slot + slice_sz)
-                var batch = List[Entity](capacity=end_slot - pc.next_slot)
-                for s in range(pc.next_slot, end_slot):
+                var start_slot = pc.next_slot
+                var end_slot = total if drain_all else min(total, start_slot + slice_sz)
+                var batch = List[Entity](capacity=end_slot - start_slot)
+                for s in range(start_slot, end_slot):
                     batch.append(ctx.staged_entities[s])
                 var merged = world.merge_from_staged(ctx.staged_world, batch)
-                for m in merged:
+                _remap_unknown_fields_subset(ctx.staged_world, batch, world, merged)
+                for k in range(len(merged)):
+                    var slot = start_slot + k
+                    var m = merged[k]
+                    if world.is_alive(m):
+                        if world.has[Parent](m):
+                            _ = world.remove[Parent](m)
+                        if world.has[Children](m):
+                            _ = world.remove[Children](m)
+                        var p_slot = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
+                        var is_root = p_slot < 0
+                        _shift_entity_transform(world, m, is_root, -origin_x, -origin_z)
+                        if not is_root:
+                            # Hold placeholder Parent(NULL_ENTITY) until parent slot materializes so
+                            # a mid-commit `WorldOrigin.maybe_rebase` never shifts this child's LocalTransform.
+                            _ = world.insert[Parent](m, Parent(NULL_ENTITY))
+                            pc.parent_wired.append(False)
+                        else:
+                            pc.parent_wired.append(True)
+                    else:
+                        pc.parent_wired.append(True)
                     pc.members.append(m)
+                # Wire all materialized children whose parent slot is now resident in `pc.members`.
+                var n_mat = len(pc.members)
+                for slot in range(n_mat):
+                    if pc.parent_wired[slot]:
+                        continue
+                    var p_slot = ctx.parent_slots[slot] if slot < len(ctx.parent_slots) else -1
+                    if p_slot >= 0 and p_slot < n_mat:
+                        _ = set_parent(world, pc.members[slot], pc.members[p_slot])
+                        pc.parent_wired[slot] = True
+                pc.origin_x = origin_x
+                pc.origin_z = origin_z
+                pc.applied_origin_x = origin_x
+                pc.applied_origin_z = origin_z
                 pc.next_slot = end_slot
                 self.time_sliced_commit_steps += 1
                 steps += 1
                 if not drain_all and budget_ns > 0.0 and Float64(monotonic() - started_ns) >= budget_ns:
                     break
             if pc.next_slot >= total:
+                pc.origin_x = origin_x
+                pc.origin_z = origin_z
+                pc.applied_origin_x = origin_x
+                pc.applied_origin_z = origin_z
                 var done_pc = self._pending_commits.pop(0)
                 self._finalize_pending_commit(world, registry, done_pc^)
                 if steps == 0:
@@ -1401,6 +1531,7 @@ struct WorldCellStreamer(Movable):
             registry.copy(),
             is_hlod=is_hlod,
         )
+        _mirror_world_components(world, ctx.staged_world)
         var ctx_addr = _alloc_load_ctx(ctx^)
         if ctx_addr == 0:
             raise Error("failed to allocate async world cell load context")
@@ -1490,7 +1621,7 @@ struct WorldCellStreamer(Movable):
                 _free_load_ctx(addr)
 
         # Advance time-sliced commits and evictions within `time_budget_ms`.
-        _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all)
+        _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all, origin_x, origin_z)
         _ = self._step_pending_evictions(world, started, budget_ns, drain_all)
 
         # 3. Compute target full-detail cells inside `radius` and dispatch up to `load_budget` worker jobs.
@@ -1555,9 +1686,9 @@ struct WorldCellStreamer(Movable):
                 self._pending_commits.append(
                     _PendingCellCommit(addr, ctx.cell_idx, origin_x, origin_z, is_hlod=ctx.is_hlod)
                 )
-            _ = self._step_pending_commits(world, registry, started, budget_ns, True)
+            _ = self._step_pending_commits(world, registry, started, budget_ns, True, origin_x, origin_z)
         elif len(self._pending_commits) > 0:
-            _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all)
+            _ = self._step_pending_commits(world, registry, started, budget_ns, drain_all, origin_x, origin_z)
 
         # 4. Schedule time-sliced evictions for full-detail cells outside `unload_radius`, offloading
         #    `save_flscnb_entities` + `lz4_pack` + `write_file_durable` to `JobPool`.

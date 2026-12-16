@@ -25,8 +25,12 @@ from flint.app.engine_app import (
     Resources,
     STAGE_FIXED_UPDATE,
 )
+from flint.camera.physical import CameraOpticsPacket, PhysicalCameraModel
+from flint.camera.plugin import CameraBrainResource, CameraPlugin, VirtualCameraComponent
+from flint.core.cvars import CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
 from flint.gameplay.combat import (
     CombatStateComponent,
@@ -34,12 +38,22 @@ from flint.gameplay.combat import (
     HurtboxComponent,
 )
 from flint.gameplay.dialogue_quest import (
+    DialogueChoice,
     DialogueGraph,
     DialogueNode,
     DialogueRunnerComponent,
+    GameplayCondition,
+    GameplayEffect,
+    QUEST_ACTIVE,
+    QUEST_COMPLETED,
+    QuestDef,
     QuestLogComponent,
 )
-from flint.gameplay.inventory_save import GameplayCatalogResource
+from flint.gameplay.inventory_save import (
+    GameplayCatalogResource,
+    InventoryComponent,
+    ItemDef,
+)
 from flint.gameplay.plugin import (
     DIALOGUE_START_AT_ENTRY,
     GameplayEventBus,
@@ -94,7 +108,20 @@ from flint.net.room import RoomCode, RoomDirectoryRelay
 from flint.net.socket_udp import NetEndpoint
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.net.ws_transport import WebBridgeGateway, WsTransport
+from flint.assets.json import parse_json
 from flint.platform.input import InputState, PAD_A, PAD_B, PAD_X, PAD_Y
+from flint.platform.speech import SpeechQueue
+from flint.render.render_world import RenderWorld
+from flint.scene.sequencer import (
+    SEQ_TRACK_CAMERA_CUT,
+    SequenceAsset,
+    SequenceCurveKeyframe,
+    SequenceCurveTrack,
+    SequenceKeyframe,
+    SequencePlayerComponent,
+    SequencePlugin,
+    SequenceTrack,
+)
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
 from flint.text.rich_text import SPAN_BUTTON, parse_rich_from_input_map
 from flint.ui.button_glyphs import (
@@ -103,7 +130,12 @@ from flint.ui.button_glyphs import (
     PAD_LAYOUT_XBOX,
     mouse_button_label as bg_mouse_button_label,
 )
-from flint.ui.context import UiContext
+from flint.ui.context import UI_KEY_TAB, UiContext
+from flint.ui.hud import (
+    HudAccessibilityConfig,
+    HudSubtitleQueue,
+    ScreenReaderBridge,
+)
 
 
 @fieldwise_init
@@ -698,9 +730,286 @@ def test_099_rich_text_shared_mouse_labels_and_ui_glyph_cache() raises:
     print("[PASS] test_099_rich_text_shared_mouse_labels_and_ui_glyph_cache")
 
 
+def test_v23e_095_cross_entity_npc_dialogue() raises:
+    var app = EngineApp(AppConfig(headless=True))
+    app.add_plugin(GameplayPlugin())
+
+    ref cat = app.resources.get_ptr_mut[GameplayCatalogResource]().value()[unsafe_offset=0]
+    cat.items.register(ItemDef(101, "Ancient Key", max_stack=5, weight=Float32(0.2)))
+    cat.items.register(ItemDef(202, "Guild Seal", max_stack=5, weight=Float32(0.1)))
+
+    var q = QuestDef("q_key", "Key Delivery")
+    q.add_objective("turn_in", "Deliver the Ancient Key", "keys_turned_in", 1)
+    q.add_reward_effect(GameplayEffect.set_flag("q_key_reward"))
+    cat.quests.append(q^)
+
+    var g = DialogueGraph("elder_npc", entry_node_id=10)
+    var n10 = DialogueNode(10, "Elder", "Do you bring the Ancient Key?")
+    n10.add_enter_effect(GameplayEffect.set_flag("talked_to_elder"))
+    var ch_give = DialogueChoice("Hand over Ancient Key", next_node_id=20)
+    ch_give.add_condition(GameplayCondition.has_item(101, 1))
+    ch_give.add_effect(GameplayEffect.take_item(101, 1))
+    ch_give.add_effect(GameplayEffect.give_item(202, 1))
+    ch_give.add_effect(GameplayEffect.set_flag("delivered_key"))
+    ch_give.add_effect(GameplayEffect.add_counter("keys_turned_in", 1))
+    n10.add_choice(ch_give^)
+    _ = g.add_node(n10^)
+
+    var n20 = DialogueNode(20, "Elder", "Take this Guild Seal with my gratitude.")
+    n20.add_enter_effect(GameplayEffect.set_flag("elder_blessing"))
+    _ = g.add_node(n20^)
+    cat.dialogues.append(g^)
+
+    # Separate Player entity holds QuestLogComponent + InventoryComponent (NO DialogueRunnerComponent).
+    var player_e = app.world.spawn()
+    var p_ql = QuestLogComponent()
+    p_ql.set_quest_state("q_key", QUEST_ACTIVE)
+    _ = app.world.insert[QuestLogComponent](player_e, p_ql^)
+    var p_inv = InventoryComponent(8, 6, Float32(50.0))
+    assert_true(p_inv.add_item(cat.items, 101, 1))
+    _ = app.world.insert[InventoryComponent](player_e, p_inv^)
+
+    # Separate NPC entity holds ONLY DialogueRunnerComponent targeting `player_e` via `interlocutor_entity`.
+    var npc_e = app.world.spawn()
+    var npc_dr = DialogueRunnerComponent("elder_npc", DIALOGUE_START_AT_ENTRY)
+    npc_dr.set_interlocutor(player_e)
+    assert_equal(npc_dr.interlocutor_entity, player_e.to_bits())
+    _ = app.world.insert[DialogueRunnerComponent](npc_e, npc_dr^)
+
+    # Frame 1: NPC runner starts at entry node 10 and applies on_enter_effect to Player's QuestLog!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    ref npc_dr1 = app.world.get_ptr[DialogueRunnerComponent](npc_e).value()[unsafe_offset=0]
+    assert_true(npc_dr1.runner.active)
+    assert_equal(npc_dr1.runner.current_node_id, 10)
+    ref p_ql1 = app.world.get_ptr[QuestLogComponent](player_e).value()[unsafe_offset=0]
+    assert_true(p_ql1.has_flag("talked_to_elder"), "NPC dialogue start must mutate interlocutor QuestLog")
+
+    # Frame 2: Queue choice 0 on NPC -> validates item 101 on Player's Inventory, swaps items & completes quest!
+    app.world.get_ptr_mut[DialogueRunnerComponent](npc_e).value()[unsafe_offset=0].queue_choice(0)
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    ref npc_dr2 = app.world.get_ptr[DialogueRunnerComponent](npc_e).value()[unsafe_offset=0]
+    assert_equal(npc_dr2.choices_executed, 1)
+    assert_equal(npc_dr2.runner.current_node_id, 20)
+    ref p_ql2 = app.world.get_ptr[QuestLogComponent](player_e).value()[unsafe_offset=0]
+    assert_true(p_ql2.has_flag("delivered_key"))
+    assert_true(p_ql2.has_flag("elder_blessing"))
+    assert_true(p_ql2.has_flag("q_key_reward"))
+    assert_equal(p_ql2.get_quest_state("q_key"), QUEST_COMPLETED)
+    ref p_inv2 = app.world.get_ptr[InventoryComponent](player_e).value()[unsafe_offset=0]
+    assert_equal(p_inv2.count_item(101), 0, "interlocutor Ancient Key must be consumed")
+    assert_equal(p_inv2.count_item(202), 1, "interlocutor Guild Seal reward must be granted")
+
+    # Verify DialogueRunnerComponent binary & JSON round-trip preserves interlocutor_entity & interlocutor_slot
+    var ser_dr = DialogueRunnerComponent("elder_npc", 10, interlocutor_entity=player_e.to_bits(), interlocutor_slot=3)
+    var bw = BlobWriter()
+    ser_dr.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var dec_bin = DialogueRunnerComponent.read_bin(br, DialogueRunnerComponent.SCHEMA_VERSION)
+    assert_equal(dec_bin.interlocutor_entity, player_e.to_bits())
+    assert_equal(dec_bin.interlocutor_slot, 3)
+
+    var js = ser_dr.write_json()
+    var jbytes = List[UInt8](capacity=js.byte_length())
+    for b in js.as_bytes():
+        jbytes.append(b)
+    var jdoc = parse_json(jbytes)
+    var dec_json = DialogueRunnerComponent.read_json(jdoc, jdoc.root)
+    assert_equal(dec_json.interlocutor_entity, player_e.to_bits())
+    assert_equal(dec_json.interlocutor_slot, 3)
+
+    app.shutdown()
+    print("[PASS] test_v23e_095_cross_entity_npc_dialogue")
+
+
+def test_v23e_096_sequencer_optics_curves_and_packet() raises:
+    # 1. CameraOpticsPacket carries aperture_blades & blade_curvature directly from PhysicalCameraModel
+    var test_lens = PhysicalCameraModel(
+        focal_length_mm=Float32(50.0),
+        fstop=Float32(2.0),
+        shutter_s=Float32(1.0 / 120.0),
+        iso=Float32(200.0),
+        focus_distance_m=Float32(6.0),
+        aperture_blades=9,
+    )
+    test_lens.blade_curvature = Float32(0.45)
+    var pkt = CameraOpticsPacket.from_lens(test_lens, enabled=True, frame_dt_s=Float32(1.0 / 60.0))
+    assert_true(pkt.use_physical_lens)
+    assert_equal(pkt.aperture_blades, 9)
+    assert_true(abs(pkt.blade_curvature - Float32(0.45)) < Float32(1e-4))
+
+    # 2. Live `.flseq` v3 curve_tracks drive CameraBrain / PhysicalCameraModel / CameraOpticsPacket / RenderWorld
+    var app = EngineApp(AppConfig(headless=True))
+    app.insert_resource[RenderWorld](RenderWorld())
+    app.add_plugin(SequencePlugin())
+    app.add_plugin(CameraPlugin())
+
+    var seq = SequenceAsset("optics_rack", fps=60, duration_sec=1.0)
+    var cam_tr = SequenceTrack(1, SEQ_TRACK_CAMERA_CUT, "MainCut")
+    cam_tr.add_keyframe_sorted(SequenceKeyframe(0.0, 0.0, 2.0, -6.0, 0.0, 1.0, 0.0, 50.0))
+    cam_tr.add_keyframe_sorted(SequenceKeyframe(1.0, 0.0, 2.0, -6.0, 0.0, 1.0, 0.0, 50.0))
+    seq.tracks.append(cam_tr^)
+
+    def _make_linear_curve(tid: Int, name: String, ch: String, v0: Float32, v1: Float32) -> SequenceCurveTrack:
+        var ct = SequenceCurveTrack(tid, name, ch, min(v0, v1), max(v0, v1))
+        var dv = (v1 - v0) / Float32(3.0)
+        ct.add_keyframe_sorted(SequenceCurveKeyframe(0.0, v0, -0.1, 0.0, 0.1, dv, 0))
+        ct.add_keyframe_sorted(SequenceCurveKeyframe(1.0, v1, -0.1, -dv, 0.1, 0.0, 0))
+        return ct^
+
+    seq.curve_tracks.append(_make_linear_curve(10, "RackFocus", "focus_distance_m", Float32(2.0), Float32(10.0)))
+    seq.curve_tracks.append(_make_linear_curve(11, "ZoomLens", "focal_length_mm", Float32(35.0), Float32(85.0)))
+    seq.curve_tracks.append(_make_linear_curve(12, "IrisStop", "fstop", Float32(1.4), Float32(4.0)))
+    seq.curve_tracks.append(_make_linear_curve(13, "Shutter", "shutter_s", Float32(0.004), Float32(0.020)))
+    seq.curve_tracks.append(_make_linear_curve(14, "SensorISO", "iso", Float32(100.0), Float32(800.0)))
+    seq.curve_tracks.append(_make_linear_curve(15, "ExpComp", "exposure_compensation", Float32(-1.0), Float32(1.5)))
+    seq.curve_tracks.append(_make_linear_curve(16, "Blades", "aperture_blades", Float32(9.0), Float32(9.0)))
+    seq.curve_tracks.append(_make_linear_curve(17, "Curv", "blade_curvature", Float32(0.45), Float32(0.45)))
+
+    var seq_e = app.world.spawn()
+    _ = app.world.insert[SequencePlayerComponent](seq_e, SequencePlayerComponent(seq^, playing=True, looping=False))
+
+    # Step 10 frames x 0.05s = 0.5s (midpoint of 1.0s ramp)
+    for _ in range(10):
+        app.step_one_frame(Float32(0.05))
+    ref sp_mid = app.world.get_ptr[SequencePlayerComponent](seq_e).value()[unsafe_offset=0]
+    assert_equal(len(sp_mid.curve_channels), 8)
+    assert_true(abs(sp_mid.get_curve_channel("focus_distance_m") - Float32(6.0)) < Float32(0.05))
+    assert_true(abs(sp_mid.get_curve_channel("focal_length_mm") - Float32(60.0)) < Float32(0.05))
+
+    ref br_mid = app.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(br_mid.brain.has_physical_lens)
+    assert_true(br_mid.optics.use_physical_lens)
+    assert_true(abs(br_mid.optics.focus_distance_m - Float32(6.0)) < Float32(0.05))
+    assert_true(abs(br_mid.optics.focal_length_mm - Float32(60.0)) < Float32(0.05))
+    assert_true(abs(br_mid.optics.aperture_fstop - Float32(2.7)) < Float32(0.05))
+    assert_true(abs(br_mid.optics.shutter_speed_s - Float32(0.012)) < Float32(1e-3))
+    assert_true(abs(br_mid.optics.iso - Float32(450.0)) < Float32(1.0))
+    assert_true(abs(br_mid.brain.lens.exposure_compensation_ev - Float32(0.25)) < Float32(0.05))
+    assert_equal(br_mid.optics.aperture_blades, 9)
+    assert_true(abs(br_mid.optics.blade_curvature - Float32(0.45)) < Float32(1e-3))
+
+    ref rw_mid = app.resources.get_ptr[RenderWorld]().value()[unsafe_offset=0]
+    assert_true(rw_mid.camera.optics.use_physical_lens)
+    assert_equal(rw_mid.camera.optics.aperture_blades, 9)
+    assert_true(abs(rw_mid.camera.optics.focus_distance_m - Float32(6.0)) < Float32(0.05))
+
+    # Step another 10 frames x 0.05s = 1.0s (endpoint)
+    for _ in range(10):
+        app.step_one_frame(Float32(0.05))
+    ref br_end = app.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(abs(br_end.optics.focus_distance_m - Float32(10.0)) < Float32(0.05))
+    assert_true(abs(br_end.optics.focal_length_mm - Float32(85.0)) < Float32(0.05))
+    assert_true(abs(br_end.optics.aperture_fstop - Float32(4.0)) < Float32(0.05))
+    assert_true(abs(br_end.optics.shutter_speed_s - Float32(0.020)) < Float32(1e-3))
+    assert_true(abs(br_end.optics.iso - Float32(800.0)) < Float32(1.0))
+    assert_true(abs(br_end.brain.lens.exposure_compensation_ev - Float32(1.5)) < Float32(0.05))
+
+    app.shutdown()
+    print("[PASS] test_v23e_096_sequencer_optics_curves_and_packet")
+
+
+def test_v23e_035_099_screen_reader_bridge_and_focused_labels() raises:
+    var ui = UiContext()
+    var speech = SpeechQueue(prefer_atspi2=False)
+    var bridge = ScreenReaderBridge()
+    var subs = HudSubtitleQueue(max_visible=4)
+    var cvars = CVarRegistry()
+    var h_sr = cvars.register_bool("ui.screen_reader", False, 0, "screen reader toggle")
+
+    var checked = False
+    var volume = Float32(0.5)
+    var qual_idx = 1
+    var qual_items = List[String]()
+    qual_items.append("Low")
+    qual_items.append("High")
+    var player_name = String("Ada")
+
+    var imap = InputMap()
+    _ = imap.register_action("jump")
+    var ictx = InputContext("Play", 10)
+    ictx.bind_key("jump", 32)  # Space
+    imap.add_context(ictx^)
+    imap.push_context("Play")
+
+    def _run_widget_frame(
+        mut ctx: UiContext,
+        inp: InputState,
+        map: InputMap,
+        mut chk: Bool,
+        mut vol: Float32,
+        mut qidx: Int,
+        qitems: List[String],
+        mut pname: String,
+    ):
+        ctx.begin_frame(inp, 1280.0, 720.0, Float32(1.0 / 60.0), map)
+        _ = ctx.button("btn_play", "[d]Play Mission[/d]")
+        _ = ctx.checkbox("chk_vsync", "Enable VSync", chk)
+        _ = ctx.slider_float("sld_vol", "Master Volume", vol, Float32(0.0), Float32(1.0))
+        _ = ctx.combo_box("cmb_qual", "Graphics Quality", qidx, qitems)
+        _ = ctx.text_input("Player Name", pname)
+        ctx.end_frame()
+
+    # 1. With ui.screen_reader == False, ScreenReaderBridge MUST stay completely silent!
+    var inp0 = InputState()
+    _run_widget_frame(ui, inp0, imap, checked, volume, qual_idx, qual_items, player_name)
+    assert_equal(ui.focused_label, "[d]Play Mission[/d]")
+    subs.push("Commander", "[c=FFDD55]Press[/c] [btn=jump] [s=120]now![/s]")
+    assert_equal(bridge.sync_from_cvars(ui, subs, cvars, speech), 0)
+    assert_equal(speech.pending_count(), 0)
+    assert_equal(bridge.focus_utterances_emitted, 0)
+    assert_equal(bridge.subtitle_utterances_emitted, 0)
+
+    # 2. Enable ui.screen_reader == True -> announces focused widget (markup stripped!) AND new subtitle!
+    _ = cvars.set_bool(h_sr, True)
+    var emitted1 = bridge.sync_from_cvars(ui, subs, cvars, speech)
+    assert_equal(emitted1, 2)
+    assert_equal(speech.pending_count(), 2)
+    assert_equal(speech.queue[0].text, "Play Mission")
+    assert_equal(speech.queue[1].text, "Commander: Press Space now!")
+
+    # Steady frame with unchanged focus & subtitles -> zero duplicate utterances
+    assert_equal(bridge.sync_from_cvars(ui, subs, cvars, speech), 0)
+    assert_equal(speech.pending_count(), 2)
+
+    # 3. Tab across checkbox -> slider -> combo_box (dropdown) -> text_input:
+    #    every widget populates focused_label and triggers a stripped narration utterance!
+    var expected_labels = List[String]()
+    expected_labels.append("Enable VSync")
+    expected_labels.append("Master Volume")
+    expected_labels.append("Graphics Quality")
+    expected_labels.append("Player Name")
+
+    for step in range(len(expected_labels)):
+        var inp_tab = InputState()
+        inp_tab.set_key(UI_KEY_TAB, True)
+        _run_widget_frame(ui, inp_tab, imap, checked, volume, qual_idx, qual_items, player_name)
+        assert_equal(ui.focused_label, expected_labels[step])
+        var a11y_on = HudAccessibilityConfig.from_cvars(cvars)
+        assert_true(a11y_on.screen_reader)
+        var uid = bridge.sync_focus(ui, a11y_on, speech, interrupt=False)
+        assert_true(uid > 0, "focus transition must emit speech utterance")
+        assert_equal(speech.queue[len(speech.queue) - 1].text, expected_labels[step])
+
+    # 4. Pushing a new subtitle narrates ONLY the new entry; disabling screen_reader silences further captions
+    subs.push("Oracle", "[d]Portal open.[/d]")
+    var a11y_on2 = HudAccessibilityConfig.from_cvars(cvars)
+    assert_equal(bridge.sync_subtitles(ui, subs, a11y_on2, speech), 1)
+    assert_equal(speech.queue[len(speech.queue) - 1].text, "Oracle: Portal open.")
+
+    _ = cvars.set_bool(h_sr, False)
+    subs.push("Oracle", "Silent line")
+    assert_equal(bridge.sync_from_cvars(ui, subs, cvars, speech), 0)
+
+    print("[PASS] test_v23e_035_099_screen_reader_bridge_and_focused_labels")
+
+
 def main() raises:
     test_094_default_rekey_ed25519_and_zeroize()
     test_092_prediction_combat_net_and_stall_clamp()
     test_095_ecs_guard_arc_and_first_class_entry_node_id()
     test_099_rich_text_shared_mouse_labels_and_ui_glyph_cache()
-    print("=== ALL V22-F NET / GAMEPLAY / UI TESTS PASSED ===")
+    test_v23e_095_cross_entity_npc_dialogue()
+    test_v23e_096_sequencer_optics_curves_and_packet()
+    test_v23e_035_099_screen_reader_bridge_and_focused_labels()
+    print("=== ALL V22-F + V23-E NET / GAMEPLAY / CAMERA / UI TESTS PASSED ===")

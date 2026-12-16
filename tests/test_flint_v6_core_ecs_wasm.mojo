@@ -260,6 +260,7 @@ from flint.core.schema import (
     encode_struct_tlv,
     is_tlv_serializable,
     reflect_type_tree,
+    schema_field_tag,
 )
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.assets.meshlet import AaaGeometryPool
@@ -6156,6 +6157,391 @@ def test_pillar23_v22g_core_scene_platform_haptics() raises:
     print("  [PASS] (23) v22-G: Scene TLV Save, WorldStream HLOD/Time-Slice, executable_dir, Packaged Overlays & Delta-Gated Haptics")
 
 
+struct _V23ELeafV1(Copyable, Defaultable, Movable):
+    var code: Int
+
+    def __init__(out self):
+        self.code = 0
+
+    def __init__(out self, code: Int):
+        self.code = code
+
+
+struct _V23ELeafV2(Copyable, Defaultable, Movable):
+    var code: Int
+    var leaf_secret: String
+
+    def __init__(out self):
+        self.code = 0
+        self.leaf_secret = ""
+
+    def __init__(out self, code: Int, leaf_secret: String):
+        self.code = code
+        self.leaf_secret = leaf_secret
+
+
+struct _V23EInnerV1(Copyable, Defaultable, Movable):
+    var weight: Float32
+    var leaf: _V23ELeafV1
+
+    def __init__(out self):
+        self.weight = 0.0
+        self.leaf = _V23ELeafV1()
+
+    def __init__(out self, weight: Float32, leaf: _V23ELeafV1):
+        self.weight = weight
+        self.leaf = leaf.copy()
+
+
+struct _V23EInnerV2(Copyable, Defaultable, Movable):
+    var weight: Float32
+    var inner_bonus: Int
+    var leaf: _V23ELeafV2
+
+    def __init__(out self):
+        self.weight = 0.0
+        self.inner_bonus = 0
+        self.leaf = _V23ELeafV2()
+
+    def __init__(out self, weight: Float32, inner_bonus: Int, leaf: _V23ELeafV2):
+        self.weight = weight
+        self.inner_bonus = inner_bonus
+        self.leaf = leaf.copy()
+
+
+struct _V23EOuterV1(Copyable, Defaultable, Movable):
+    var id: Int
+    var inner: _V23EInnerV1
+
+    def __init__(out self):
+        self.id = 0
+        self.inner = _V23EInnerV1()
+
+    def __init__(out self, id: Int, inner: _V23EInnerV1):
+        self.id = id
+        self.inner = inner.copy()
+
+
+struct _V23EOuterV2(Copyable, Defaultable, Movable):
+    var id: Int
+    var outer_extra: Int
+    var inner: _V23EInnerV2
+
+    def __init__(out self):
+        self.id = 0
+        self.outer_extra = 0
+        self.inner = _V23EInnerV2()
+
+    def __init__(out self, id: Int, outer_extra: Int, inner: _V23EInnerV2):
+        self.id = id
+        self.outer_extra = outer_extra
+        self.inner = inner.copy()
+
+
+def test_pillar24_v23e_scene_atomic_slice_schema_sub_unk_cvar_epoch() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#022) Multi-slice _PendingCellCommit atomic WorldOrigin shift, immediate Parent wiring,
+    #    mid-commit WorldOrigin rebase, AND component_unknown_fields remap across _snapshot_cell_to_staged + reload!
+    var sdir = "/tmp/flint_v23e_stream_" + String(pid)
+    var save_dir = sdir + "/saves"
+    assert_true(make_dirs(sdir))
+    assert_true(make_dirs(save_dir))
+    var cell_path = sdir + "/cell_10_5.flscnb"
+    var manifest_path = sdir + "/world.json"
+
+    var sc_reg = ComponentRegistry.with_builtins()
+    sc_reg.register[CellActor]()
+
+    # Author a 6-entity cell at world cell (10, 5) (world X in [1000..1100), Z in [500..600))
+    # Layout designed for commit_entity_slice=2 (3 slices):
+    #   Slice 0: slot 0 = root_0 (1010, 0, 520), slot 1 = child_0 (parent=0, local=(5,2,0))
+    #   Slice 1: slot 2 = child_late (parent=4, local=(3,1,0)), slot 3 = root_1 (1030, 0, 540)
+    #   Slice 2: slot 4 = root_2 (1050, 0, 560), slot 5 = child_1 (parent=3, local=(7,0,0))
+    var w_auth = World()
+    register_transform_components(w_auth)
+    _ = w_auth.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    var auth_ents = List[Entity]()
+    for _ in range(6):
+        auth_ents.append(w_auth.spawn_empty())
+    var names = List[String]()
+    names.append("root_0")
+    names.append("child_0")
+    names.append("child_late")
+    names.append("root_1")
+    names.append("root_2")
+    names.append("child_1")
+    var pos_list = List[Vec3]()
+    pos_list.append(Vec3(Float32(1010.0), Float32(0.0), Float32(520.0)))
+    pos_list.append(Vec3(Float32(5.0), Float32(2.0), Float32(0.0)))
+    pos_list.append(Vec3(Float32(3.0), Float32(1.0), Float32(0.0)))
+    pos_list.append(Vec3(Float32(1030.0), Float32(0.0), Float32(540.0)))
+    pos_list.append(Vec3(Float32(1050.0), Float32(0.0), Float32(560.0)))
+    pos_list.append(Vec3(Float32(7.0), Float32(0.0), Float32(0.0)))
+    for i in range(6):
+        _ = w_auth.insert[CellActor](auth_ents[i], CellActor(names[i], ""))
+        _ = w_auth.insert[LocalTransform](
+            auth_ents[i], LocalTransform(pos_list[i], Quat.identity(), Vec3(1.0, 1.0, 1.0))
+        )
+        _ = w_auth.insert[GlobalTransform](auth_ents[i], GlobalTransform())
+        _ = w_auth.insert[PrevGlobalTransform](auth_ents[i], PrevGlobalTransform())
+    assert_true(set_parent(w_auth, auth_ents[1], auth_ents[0]))
+    assert_true(set_parent(w_auth, auth_ents[2], auth_ents[4]))
+    assert_true(set_parent(w_auth, auth_ents[5], auth_ents[3]))
+    _ = w_auth.insert[_V15BQuestCompV1](
+        auth_ents[0],
+        _V15BQuestCompV1(77, Float32(0.5), "Dock", _V15BInnerV1(Float32(1.0), "iron", _V15BLeafMeta(5, "pier"))),
+    )
+    var sc_cell = Scene("cell_10_5")
+    assert_true(sc_cell.save_flscnb_file(cell_path, w_auth, sc_reg))
+
+    var m_json = String(
+        '{"format": "flint-world-grid", "version": 1, "cell_size": 100.0, "cells": ['
+        '{"id": "cell_10_5", "x": 10, "z": 5, "scene": "cell_10_5.flscnb"}'
+        ']}'
+    )
+    var m_bytes = List[UInt8](capacity=m_json.byte_length())
+    for bi in range(m_json.byte_length()):
+        m_bytes.append(UInt8(ord(m_json[byte=bi])))
+    assert_true(write_file_durable(manifest_path, m_bytes, sync=False))
+
+    var s_assets = AssetServer()
+    _ = s_assets.watch_loose_directory(sdir)
+    var streamer = WorldCellStreamer.from_manifest(s_assets, "world.json", radius=0, save_directory=save_dir)
+    streamer.commit_entity_slice = 2
+
+    var w_live = World()
+    register_transform_components(w_live)
+    _ = w_live.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    var wo = WorldOrigin(
+        origin_x=Float64(1000.0),
+        origin_y=Float64(0.0),
+        origin_z=Float64(500.0),
+        sector_size=Float64(1000.0),
+        rebase_threshold=Float64(1000.0),
+    )
+    var s_jobs = JobPool()
+    assert_true(s_jobs.start(2))
+
+    # Dispatch load at focus_local=(50,0,50) -> world=(1050,0,550) -> cell (10,5), tiny time budget so only 1 slice runs!
+    _ = streamer.update_async(
+        w_live, sc_reg, s_assets, s_jobs,
+        Vec3(Float32(50.0), Float32(0.0), Float32(50.0)),
+        time_budget_ms=0.0001, wait_for_loads=False,
+        origin_x=wo.origin_x, origin_z=wo.origin_z,
+    )
+    # Wait until worker finishes and slice 0 commits (2 entities live, commit still in progress!)
+    var spins = 0
+    while w_live.live_entities == 0 and spins < 200:
+        os_sleep_ms(1)
+        _ = streamer.update_async(
+            w_live, sc_reg, s_assets, s_jobs,
+            Vec3(Float32(50.0), Float32(0.0), Float32(50.0)),
+            time_budget_ms=0.0001, wait_for_loads=False,
+            origin_x=wo.origin_x, origin_z=wo.origin_z,
+        )
+        spins += 1
+    assert_true(w_live.live_entities >= 2)
+    assert_false(streamer.is_cell_resident("cell_10_5"), "must still be mid-commit after slice 0")
+    assert_equal(streamer.pending_commits(), 1)
+
+    # MID-COMMIT CHECK ON SLICE 0: root_0 MUST already be shifted to (10, 0, 20), and child_0 MUST already have Parent(root_0)!
+    var slice0_root = streamer._pending_commits[0].members[0]
+    var slice0_child = streamer._pending_commits[0].members[1]
+    var r0_lt_mid = w_live.get_ptr[LocalTransform](slice0_root).value()[unsafe_offset=0].translation
+    assert_true(
+        abs(r0_lt_mid.x - Float32(10.0)) < Float32(1e-3) and abs(r0_lt_mid.z - Float32(20.0)) < Float32(1e-3),
+        "slice 0 root must be atomically shifted to live WorldOrigin immediately on merge (#022)",
+    )
+    var c0_par_mid = w_live.get_ptr[Parent](slice0_child)
+    assert_true(Bool(c0_par_mid) and c0_par_mid.value()[unsafe_offset=0].entity == slice0_root)
+    var c0_lt_mid = w_live.get_ptr[LocalTransform](slice0_child).value()[unsafe_offset=0].translation
+    assert_true(abs(c0_lt_mid.x - Float32(5.0)) < Float32(1e-3) and abs(c0_lt_mid.y - Float32(2.0)) < Float32(1e-3))
+
+    # Advance slice 1 (child_late + root_1), STILL mid-commit!
+    if streamer.pending_commits() > 0 and streamer._pending_commits[0].next_slot < 4:
+        _ = streamer.update_async(
+            w_live, sc_reg, s_assets, s_jobs,
+            Vec3(Float32(50.0), Float32(0.0), Float32(50.0)),
+            time_budget_ms=0.0001, wait_for_loads=False,
+            origin_x=wo.origin_x, origin_z=wo.origin_z,
+        )
+    assert_false(streamer.is_cell_resident("cell_10_5"))
+    var slice1_child_late = streamer._pending_commits[0].members[2]
+    var slice1_root1 = streamer._pending_commits[0].members[3]
+    var r1_lt_mid = w_live.get_ptr[LocalTransform](slice1_root1).value()[unsafe_offset=0].translation
+    assert_true(abs(r1_lt_mid.x - Float32(30.0)) < Float32(1e-3) and abs(r1_lt_mid.z - Float32(40.0)) < Float32(1e-3))
+
+    # Trigger MID-COMMIT WorldOrigin rebase: origin_x shifts 1000 -> 2000 while child_late still awaits root_2 in slice 2!
+    var reb = wo.maybe_rebase(w_live, Vec3(Float32(1000.0), Float32(0.0), Float32(0.0)))
+    assert_true(reb[0])
+    assert_true(abs(wo.origin_x - Float64(2000.0)) < Float64(1e-3))
+
+    # Finish slice 2 at the new origin (2000, 500) with focus_local=(-950, 0, 50) -> world=(1050, 0, 550)
+    var fin_spins = 0
+    while not streamer.is_cell_resident("cell_10_5") and fin_spins < 20:
+        _ = streamer.update_async(
+            w_live, sc_reg, s_assets, s_jobs,
+            Vec3(Float32(-950.0), Float32(0.0), Float32(50.0)),
+            time_budget_ms=0.0001, wait_for_loads=False,
+            origin_x=wo.origin_x, origin_z=wo.origin_z,
+        )
+        fin_spins += 1
+    assert_true(streamer.is_cell_resident("cell_10_5"))
+    assert_equal(w_live.live_entities, 6)
+
+    # Verify ALL 3 roots match exact world - (2000, 500), and ALL 3 children have exact Parents + untouched LocalTransforms!
+    var e_r0 = streamer.resolve(w_live, "cell_10_5/root_0")
+    var e_c0 = streamer.resolve(w_live, "cell_10_5/child_0")
+    var e_cl = streamer.resolve(w_live, "cell_10_5/child_late")
+    var e_r1 = streamer.resolve(w_live, "cell_10_5/root_1")
+    var e_r2 = streamer.resolve(w_live, "cell_10_5/root_2")
+    var e_c1 = streamer.resolve(w_live, "cell_10_5/child_1")
+    assert_true(e_r0.valid() and e_c0.valid() and e_cl.valid() and e_r1.valid() and e_r2.valid() and e_c1.valid())
+
+    var p_r0 = w_live.get_ptr[LocalTransform](e_r0).value()[unsafe_offset=0].translation
+    var p_r1 = w_live.get_ptr[LocalTransform](e_r1).value()[unsafe_offset=0].translation
+    var p_r2 = w_live.get_ptr[LocalTransform](e_r2).value()[unsafe_offset=0].translation
+    assert_true(abs(p_r0.x - Float32(-990.0)) < Float32(1e-3) and abs(p_r0.z - Float32(20.0)) < Float32(1e-3))
+    assert_true(abs(p_r1.x - Float32(-970.0)) < Float32(1e-3) and abs(p_r1.z - Float32(40.0)) < Float32(1e-3))
+    assert_true(abs(p_r2.x - Float32(-950.0)) < Float32(1e-3) and abs(p_r2.z - Float32(60.0)) < Float32(1e-3))
+
+    assert_equal(w_live.get_ptr[Parent](e_c0).value()[unsafe_offset=0].entity.to_bits(), e_r0.to_bits())
+    assert_equal(w_live.get_ptr[Parent](e_cl).value()[unsafe_offset=0].entity.to_bits(), e_r2.to_bits())
+    assert_equal(w_live.get_ptr[Parent](e_c1).value()[unsafe_offset=0].entity.to_bits(), e_r1.to_bits())
+    var p_cl = w_live.get_ptr[LocalTransform](e_cl).value()[unsafe_offset=0].translation
+    assert_true(
+        abs(p_cl.x - Float32(3.0)) < Float32(1e-3) and abs(p_cl.y - Float32(1.0)) < Float32(1e-3),
+        "child_late LocalTransform must survive mid-commit WorldOrigin rebase uncorrupted (#022)",
+    )
+
+    # Unknown bag remap in _snapshot_cell_to_staged AND full eviction save -> reload round-trip!
+    var stream_unk = UnknownFieldBag()
+    var unk_tag = ckpt_field_tag("future.v23e.stream_unknown")
+    var unk_bytes = List[UInt8](capacity=3)
+    unk_bytes.append(UInt8(0xCA))
+    unk_bytes.append(UInt8(0xFE))
+    unk_bytes.append(UInt8(0x23))
+    stream_unk.add_raw(unk_tag, UInt8(7), unk_bytes)
+    w_live.set_component_unknown_fields(e_r0, _V15BQuestCompV1.COMPONENT_ID, stream_unk)
+
+    var snap_w = World()
+    var snap_ents = List[Entity]()
+    WorldCellStreamer._snapshot_cell_to_staged(
+        w_live, sc_reg, streamer._resident[0].entities, snap_w, snap_ents, wo.origin_x, wo.origin_z
+    )
+    assert_true(
+        snap_w.get_component_unknown_fields(snap_ents[0], _V15BQuestCompV1.COMPONENT_ID).has_tag(unk_tag),
+        "_snapshot_cell_to_staged must remap world.component_unknown_fields onto staged entities (#022)",
+    )
+
+    # Evict cell (saves to save_dir with remapped unknown bag), flush saves, then stream cell back in!
+    _ = streamer.update_async(
+        w_live, sc_reg, s_assets, s_jobs,
+        Vec3(Float32(5000.0), Float32(0.0), Float32(50.0)),
+        time_budget_ms=0.0, wait_for_loads=True,
+        origin_x=wo.origin_x, origin_z=wo.origin_z,
+    )
+    streamer.flush_async_saves(s_jobs)
+    assert_equal(streamer.resident_count(), 0)
+    assert_true(streamer.saves >= 1)
+
+    _ = streamer.update_async(
+        w_live, sc_reg, s_assets, s_jobs,
+        Vec3(Float32(-950.0), Float32(0.0), Float32(50.0)),
+        time_budget_ms=0.0, wait_for_loads=True,
+        origin_x=wo.origin_x, origin_z=wo.origin_z,
+    )
+    assert_true(streamer.is_cell_resident("cell_10_5"))
+    var e_r0_reload = streamer.resolve(w_live, "cell_10_5/root_0")
+    assert_true(e_r0_reload.valid())
+    var reloaded_unk = w_live.get_component_unknown_fields(e_r0_reload, _V15BQuestCompV1.COMPONENT_ID)
+    assert_true(
+        reloaded_unk.has_tag(unk_tag),
+        "unknown component fields must survive full stream unload -> save -> reload round-trip (#022)",
+    )
+    s_jobs.stop()
+    _ = remove_file(cell_path)
+    _ = remove_file(manifest_path)
+
+    # 2. (#023) Nested CKPT_TYPE_SUBRECORD `sub_unk` lossless preservation across 3 levels (Outer -> Inner -> Leaf)
+    var orig_v2 = _V23EOuterV2(
+        42,
+        9001,
+        _V23EInnerV2(
+            Float32(3.5),
+            777,
+            _V23ELeafV2(19, "emerald_vault"),
+        ),
+    )
+    var enc_v2 = encode_struct_tlv(orig_v2, schema_version=2, min_reader_version=1)
+
+    # Older V1 reader decodes OuterV2 -> must preserve outer_extra, inner_bonus, AND leaf_secret inside unk_v1!
+    var dec_v1 = _V23EOuterV1()
+    var unk_v1 = UnknownFieldBag()
+    _ = decode_struct_tlv(enc_v2, dec_v1, unk_v1, reader_version=1)
+    assert_equal(dec_v1.id, 42)
+    assert_true(abs(dec_v1.inner.weight - Float32(3.5)) < Float32(1e-4))
+    assert_equal(dec_v1.inner.leaf.code, 19)
+    assert_true(unk_v1.has_tag(schema_field_tag("outer_extra")))
+    assert_true(unk_v1.has_tag(schema_field_tag("inner")))
+
+    # Older V1 writer re-encodes with `extra_unknown=unk_v1` -> forwards nested sub_unk recursively!
+    var reenc_v1 = encode_struct_tlv(dec_v1, schema_version=1, min_reader_version=1, extra_unknown=unk_v1)
+
+    # Newer V2 reader decodes reenc_v1 -> 100% lossless recovery at EVERY nesting level!
+    var restored_v2 = _V23EOuterV2()
+    var unk_after = UnknownFieldBag()
+    _ = decode_struct_tlv(reenc_v1, restored_v2, unk_after, reader_version=2)
+    assert_equal(restored_v2.id, 42)
+    assert_equal(restored_v2.outer_extra, 9001)
+    assert_true(abs(restored_v2.inner.weight - Float32(3.5)) < Float32(1e-4))
+    assert_equal(restored_v2.inner.inner_bonus, 777)
+    assert_equal(restored_v2.inner.leaf.code, 19)
+    assert_equal(restored_v2.inner.leaf.leaf_secret, "emerald_vault")
+    assert_equal(unk_after.count(), 0, "all nested sub_unk fields must be re-merged with zero duplicate tags (#023)")
+
+    # 3. (#026) _run_cvar_runtime_sync global_epoch gate skips redundant STAGE_PRE_UPDATE + STAGE_LAST syncs on idle frames
+    var ep_app = EngineApp(AppConfig(title="v23e-cvar-epoch", headless=True, worker_threads=0))
+    add_game_plugins(
+        ep_app,
+        GameRuntimeConfig(
+            title="v23e-cvar-epoch",
+            width=320,
+            height=240,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        ),
+    )
+    ep_app.startup()
+    # Frame 1: STAGE_PRE_UPDATE runs initial CVar sync (runs=1), STAGE_LAST skips (skips=1)
+    ep_app.step_one_frame(Float32(1.0 / 60.0))
+    ref ep_st1 = ep_app.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0]
+    assert_equal(ep_st1.cvar_sync_runs, 1)
+    assert_equal(ep_st1.cvar_sync_skips, 1)
+
+    # Frames 2, 3, 4 (3 idle frames -> 6 _run_cvar_runtime_sync calls with unchanged global_epoch): ALL 6 skipped!
+    for _ in range(3):
+        ep_app.step_one_frame(Float32(1.0 / 60.0))
+    ref ep_st4 = ep_app.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0]
+    assert_equal(ep_st4.cvar_sync_runs, 1, "idle frames with unchanged global_epoch must skip CVar sync (#026)")
+    assert_equal(ep_st4.cvar_sync_skips, 7)
+
+    # Mutate a CVar -> bumps global_epoch -> Frame 5 syncs once in STAGE_PRE_UPDATE and skips in STAGE_LAST!
+    ref ep_cv = ep_app.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    var h_sh = ep_cv.find_handle("r.shadow_resolution")
+    assert_true(h_sh.valid())
+    _ = ep_cv.set_int(h_sh, 1024)
+    ep_app.step_one_frame(Float32(1.0 / 60.0))
+    ref ep_st5 = ep_app.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0]
+    assert_equal(ep_st5.cvar_sync_runs, 2)
+    assert_equal(ep_st5.cvar_sync_skips, 8)
+    assert_equal(ep_st5.applied_shadow_resolution, 1024)
+    ep_app.shutdown()
+
+    print("  [PASS] (24) v23-E: Atomic Per-Slice WorldOrigin/Parent + Unknown Remap (#022), Nested sub_unk (#023) & CVar Epoch Gate (#026)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -6181,4 +6567,5 @@ def main() raises:
     test_pillar21_v20b_auto_devoverlays_and_runtime_gamepad_rumble()
     test_pillar22_v21b_dev_overlays_opt_out_and_proportional_caret()
     test_pillar23_v22g_core_scene_platform_haptics()
+    test_pillar24_v23e_scene_atomic_slice_schema_sub_unk_cvar_epoch()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")
