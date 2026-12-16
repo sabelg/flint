@@ -198,7 +198,11 @@ def main() raises:
             print("[QualifyFLIP] Wrote FLIP failure heatmap:", heatmap_path)
         raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " hdr_flip=" + String(hdr_flip))
 MOJO
-    "$MOJO_BIN" build "$src_out" -I "$root/src" -O3 --fp-mode contract=off --Werror -o "$bin_out"
+    local -a pkg_inc=()
+    if [[ "${FLINT_NO_MOJOPKG:-0}" != "1" ]] && compgen -G "$root/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
+        pkg_inc=(-I "$root/build/pkgs")
+    fi
+    "$MOJO_BIN" build "$src_out" "${pkg_inc[@]}" -I "$root/src" -O3 --fp-mode contract=off --Werror -o "$bin_out"
 }
 
 verify_pair_mode=0

@@ -78,12 +78,13 @@ from flint.render.city_web_export import (
 from flint.render.plugin import MeshRendererComponent
 from flint.render.render_world import ScalableRenderer
 from flint.render.stage_material import StageMaterial, stage_material_signature
+from flint.procedural.foliage import SpeciesAssetCache
+from flint.sketch.kits.procedural import add_world_recipe as guest_add_world_recipe
 from flint.sketch.stage import (
     Stage3D,
     StageStateResource,
     _EcologyStreamEntry,
     _TileHttpCache,
-    _bake_ecology_impostor_for_species,
     _ecology_impostor_bark_atlas,
     _ecology_impostor_sprig_atlas,
     _fetch_3dtiles_http_range,
@@ -902,8 +903,8 @@ def test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge() raises:
     _ = wg.set_param(t_id, "tiles_z", Float32(2.0))
     _ = wg.set_param(t_id, "tile_core", Float32(8.0))
     var gm = StageMaterial.pbr(Vec3(0.45, 0.5, 0.4))
-    var spawned = guest.add_world_recipe(wg, gm, gm, gm, gm, gm, gm)
-    assert_true(len(spawned.paged_terrain_atlas.tiles) >= 1, "GuestStage.add_world_recipe via V6Ext bridge must spawn paged terrain")
+    var spawned = guest_add_world_recipe(guest, wg, gm, gm, gm, gm, gm, gm)
+    assert_true(len(spawned.paged_terrain_atlas.tiles) >= 1, "kits.procedural.add_world_recipe via V6Ext bridge must spawn paged terrain")
     ref hst = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
     assert_equal(len(hst.paged_terrains), 1)
     host.shutdown()
@@ -1037,12 +1038,17 @@ def test_v19f_ecology_impostor_sprig_atlas_and_stage_trust_roots() raises:
     assert_equal(bark_atlas[2], 256)
     assert_equal(len(bark_atlas[0]), 256 * 256)
 
-    var tree_mesh = box(Float32(2.0), Float32(4.0), Float32(2.0))
-    var imp = _bake_ecology_impostor_for_species(tree_mesh, oak_prof, grid_n=4, cell_res=16)
-    assert_equal(imp.grid_n, 4)
-    assert_equal(imp.cell_res, 16)
-    assert_equal(len(imp.albedo_ao), 64 * 64)
-    assert_true(imp.covered_texels > 0, "baked species impostor atlas must have non-empty covered texels")
+    var sp_cache = SpeciesAssetCache()
+    var sp_idx = sp_cache.get_or_build("temperate", 0, 1, seed=42, grid_n=4, cell_res=16)
+    ref sp_asset = sp_cache.assets[sp_idx]
+    assert_equal(sp_asset.impostor_grid_n, 4)
+    assert_equal(sp_asset.impostor_cell_res, 16)
+    assert_equal(len(sp_asset.impostor_rgba), 64 * 64)
+    var sp_nonzero = 0
+    for px_i in range(len(sp_asset.impostor_rgba)):
+        if (sp_asset.impostor_rgba[px_i] & UInt32(0xFF000000)) != UInt32(0):
+            sp_nonzero += 1
+    assert_true(sp_nonzero > 0, "baked species impostor atlas must have non-empty covered texels")
 
     # 2. #025 Stage3DSketchHost standard plugin roots trust policy (`add_standard_plugin_roots`)
     var ws_root = "/tmp/flint_v19f_trust_" + String(external_call["getpid", Int32]())
