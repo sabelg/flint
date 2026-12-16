@@ -7,12 +7,9 @@ to the pre-built `flint-sketch-host` via `SketchHostBridge`.
 from std.benchmark import keep
 from std.collections import List
 from std.ffi import external_call
-from std.math import atan2, sqrt
 from flint.sketch.stage_props import StagePropStore
 from flint.assets.model import NativeMesh
 from flint.core.math import Mat4, Quat, Vec3
-from flint.core.serial import BlobWriter
-from flint.core.transform import trs
 from flint.procedural.textures import (
     BakedPbrMaps,
     TexCanvas,
@@ -42,36 +39,6 @@ from flint.render.surface_shader import SurfaceShader
 from flint.sketch.camera import StageCamera
 from flint.camera.spline_sequencer import DroneSplinePath
 from flint.render.shader_dsl import ShaderParamBlock
-from flint.render.shader_transpile import emit_image_effect_glsl_es300, emit_image_effect_wgsl
-from flint.render.sketch_effects import (
-    ImageEffectFn,
-    ImageEffectInputs,
-    StylizedLookdevConfig,
-    compile_image_effect,
-    compile_image_effect_ir,
-)
-from flint.physics.plugin import (
-    TearableClothComponent,
-    TearableRopeComponent,
-)
-from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
-from flint.procedural.grammar_wfc import (
-    WfcGrid3D,
-    WfcSolveResult,
-    build_wfc_settlement_mesh,
-    build_wfc_settlement_mesh_on_terrain,
-)
-from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
-from flint.procedural.terrain_graph import TerrainField
-from flint.procedural.weathering import WeatheringConfig, analyze_mesh_weathering
-from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
-from flint.render.aaa_3dgs import GaussianSplat3D, pack_3dgs_splats_flat
-from flint.render.aaa_foliage_field import (
-    FoliageFieldDispatch,
-    FoliageFieldSystem,
-    FoliageInstanceGpu,
-    TrampleStamp,
-)
 from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2
 from flint.sketch._objects_bridge import StageHit
 from flint.sketch._bridge import (
@@ -97,6 +64,8 @@ from flint.sketch._scatter_sampler import ScatterPlacement, sample_surface_scatt
 comptime _GUEST_PLUGIN_API_VERSION: UInt32 = FLINT_PLUGIN_API_VERSION
 comptime _GUEST_DEFAULT_TIER: UInt32 = 2
 comptime _GUEST_SCATTER_CHUNK: Int = 4096
+comptime _V6_CMD_SCATTER_BIOME: String = "__flint_v6_cmd__:scatter_biome"
+comptime _V6_CMD_FIND_INDEXED: String = "__flint_v6_cmd__:find_indexed"
 
 comptime StageFrameFn = def(mut Stage3D, Float32) thin -> None
 
@@ -127,67 +96,20 @@ def _addr_to_fn(addr: Int) -> StageFrameFn:
     return Pointer(to=slot).unsafe_bitcast[StageFrameFn]()[unsafe_offset=0]
 
 
-def _guest_foliage_blade_mesh() -> NativeMesh:
-    """Compact unit arched grass blade mesh (`7` verts, `5` tris) for batched guest foliage instancing."""
-    var m = NativeMesh()
-    m.name = "foliage_blade"
-    m.double_sided = True
-    var ys: Array[Float32, 4] = [Float32(0.0), Float32(0.35), Float32(0.72), Float32(1.0)]
-    var ws: Array[Float32, 4] = [Float32(0.5), Float32(0.42), Float32(0.24), Float32(0.0)]
-    var zs: Array[Float32, 4] = [Float32(0.0), Float32(0.03), Float32(0.10), Float32(0.20)]
-    for ri in range(3):
-        var hw = ws[ri]
-        var y = ys[ri]
-        var z = zs[ri]
-        m.positions.append(-hw); m.positions.append(y); m.positions.append(z)
-        m.normals.append(Float32(0.0)); m.normals.append(Float32(0.25)); m.normals.append(Float32(0.968))
-        m.texcoords.append(Float32(0.0)); m.texcoords.append(y)
-        m.positions.append(hw); m.positions.append(y); m.positions.append(z)
-        m.normals.append(Float32(0.0)); m.normals.append(Float32(0.25)); m.normals.append(Float32(0.968))
-        m.texcoords.append(Float32(1.0)); m.texcoords.append(y)
-    # Pointed tip (vertex 6)
-    m.positions.append(Float32(0.0)); m.positions.append(ys[3]); m.positions.append(zs[3])
-    m.normals.append(Float32(0.0)); m.normals.append(Float32(0.35)); m.normals.append(Float32(0.936))
-    m.texcoords.append(Float32(0.5)); m.texcoords.append(Float32(1.0))
-    var tris: Array[Int, 15] = [0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]
-    for i in range(15):
-        m.indices.append(tris[i])
-    return m^
-
-
-def _guest_foliage_blade_mat4(b: FoliageInstanceGpu, stamps: List[TrampleStamp]) -> Mat4:
-    var w = max(Float32(0.01), b.width)
-    var h = max(Float32(0.05), b.height)
-    var max_push = Float32(0.0)
-    var push_x = Float32(0.0)
-    var push_z = Float32(0.0)
-    var yaw = b.yaw_rad
-    for si in range(len(stamps)):
-        var st = stamps[si]
-        var r = max(Float32(0.05), st.radius)
-        var dx = b.pos.x - st.center.x
-        var dy = b.pos.y - st.center.y
-        var dz = b.pos.z - st.center.z
-        var d2 = dx * dx + dy * dy + dz * dz
-        if d2 < r * r:
-            var dist = sqrt(max(Float32(0.0), d2))
-            var t = max(Float32(0.0), min(Float32(1.0), dist / r))
-            var falloff = Float32(1.0) - t * t * (Float32(3.0) - Float32(2.0) * t)
-            var push = falloff * max(Float32(0.0), min(Float32(1.0), st.strength))
-            if push > max_push:
-                max_push = push
-            push_x += (dx + st.velocity_xz.x * Float32(0.35)) * push
-            push_z += (dz + st.velocity_xz.y * Float32(0.35)) * push
-    var bend_rad = max_push * Float32(1.25)
-    var q = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), yaw)
-    if bend_rad > Float32(1.0e-4):
-        var plen = sqrt(push_x * push_x + push_z * push_z)
-        var bend_yaw = atan2(push_x, push_z) if plen > Float32(1.0e-5) else yaw
-        var q_bend = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), bend_yaw) * Quat.from_axis_angle(
-            Vec3(1.0, 0.0, 0.0), bend_rad
-        )
-        q = q_bend.normalized()
-    return trs(b.pos, q, Vec3(w, h, w))
+def _pack_str_words(s: String) -> List[UInt32]:
+    var b = s.as_bytes()
+    var n = len(b)
+    var n_words = (n + 3) // 4
+    var words = List[UInt32](capacity=n_words + 1)
+    words.append(UInt32(n))
+    for wi in range(n_words):
+        var base = wi * 4
+        var b0 = UInt32(b[base]) if base < n else UInt32(0)
+        var b1 = UInt32(b[base + 1]) if base + 1 < n else UInt32(0)
+        var b2 = UInt32(b[base + 2]) if base + 2 < n else UInt32(0)
+        var b3 = UInt32(b[base + 3]) if base + 3 < n else UInt32(0)
+        words.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+    return words^
 
 
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
@@ -341,7 +263,6 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     var _host_ctx: Int
     var _stage_uid: UInt64
     var _foliage_handles: List[Int]
-    var _foliage_blades: List[FoliageInstanceGpu]
 
     def __init__(
         out self,
@@ -359,7 +280,6 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         self._host_ctx = 0
         self._stage_uid = UInt64(0)
         self._foliage_handles = List[Int]()
-        self._foliage_blades = List[FoliageInstanceGpu]()
 
         var ctx_addr = _ctx_addr()
         if ctx_addr != 0:
@@ -408,7 +328,6 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         self._host_ctx = 0
         self._stage_uid = UInt64(0)
         self._foliage_handles = List[Int]()
-        self._foliage_blades = List[FoliageInstanceGpu]()
 
     @always_inline
     def _valid(self) -> Bool:
@@ -436,13 +355,31 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(name)
         return result
 
-    def find(self, name: String) -> Int:
-        if not self._valid():
+    def find(self, name: String, index: Int = 0) -> Int:
+        if not self._valid() or index < 0:
             return -1
-        var sp = _str_span(name)
-        var result = self._bridge()[].objects.find(self._host_ctx, sp[0], sp[1])
+        if index == 0:
+            var sp = _str_span(name)
+            var result = self._bridge()[].objects.find(self._host_ctx, sp[0], sp[1])
+            keep(name)
+            return result
+        var cmd = _V6_CMD_FIND_INDEXED
+        var csp = _str_span(cmd)
+        var words = _pack_str_words(name)
+        var rt = List[UInt32](capacity=1)
+        rt.append(UInt32(index))
+        var w_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(rt.unsafe_ptr()))
+        var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
+            self._host_ctx, csp[0], csp[1], -1, w_ptr, len(words), rt_ptr, len(rt)
+        )
+        keep(cmd)
+        keep(words)
+        keep(rt)
         keep(name)
-        return result
+        if ok == 0:
+            return -1
+        return Int(self.state_get_i64("__flint_v6_find_res", Int64(-1)))
 
     def parent_of(self, handle: Int) -> Int:
         if not self._valid():
@@ -968,9 +905,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             _ = self.set_name(h, name)
         return h
 
-    def add_gaussian_splats(
+    def _v6_add_gaussian_splats_flat(
         mut self,
-        splats: List[GaussianSplat3D],
+        flat: List[Float32],
+        splat_count: Int,
         max_sh_degree: Int = 3,
         pos: Vec3 = Vec3(0.0, 0.0, 0.0),
         rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
@@ -978,17 +916,16 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         parent: Int = -1,
         name: String = "gaussian_splats",
     ) -> Int:
-        """Register a `GaussianSplat3D` cloud via the host bridge and return its handle (`>= 0`)."""
-        if not self._valid() or len(splats) == 0:
+        """POD C-ABI bridge hook for `flint.sketch.kits.render.add_gaussian_splats`."""
+        if not self._valid() or splat_count <= 0 or len(flat) == 0:
             return -1
-        var flat = pack_3dgs_splats_flat(splats, cloud_id=0)
         var nb = name.as_bytes()
         var f_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(flat.unsafe_ptr()))
         var n_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
         var h = self._bridge()[unsafe_offset=0].add_gaussian_splats(
             self._host_ctx,
             f_ptr,
-            len(splats),
+            splat_count,
             GUEST_3DGS_STRIDE_FLOATS,
             max_sh_degree,
             pos,
@@ -1348,13 +1285,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return -1
         return self._bridge()[].camera_feed(self._host_ctx, slot, view.eye, view.target, view.fov_deg, view.ortho_height, w, h)
 
-    def add_image_effect(mut self, effect: ImageEffectFn, name: String = "effect") -> Bool:
+    def _v6_add_image_effect_desc(
+        mut self,
+        name: String,
+        words: List[UInt32],
+        wgsl: String,
+        glsl: String,
+        params_addr: Int,
+    ) -> Bool:
+        """POD C-ABI bridge hook for `flint.sketch.kits.render.add_image_effect`."""
         if not self._valid():
             return False
-        var words = compile_image_effect(effect)
-        var ir = compile_image_effect_ir(effect, name)
-        var wgsl = emit_image_effect_wgsl(ir)
-        var glsl = emit_image_effect_glsl_es300(ir, include_version_header=True)
         var nb = name.as_bytes()
         var wb = wgsl.as_bytes()
         var gb = glsl.as_bytes()
@@ -1367,14 +1308,13 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             len(wb),
             Int(gb.unsafe_ptr()) if len(gb) > 0 else 0,
             len(gb),
-            Int(Pointer(to=ir.params)),
+            params_addr,
         )
         var ok = self._bridge()[].image_effect_desc(
             self._host_ctx,
             Pointer(to=desc).unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin](),
         )
         keep(desc)
-        keep(ir)
         keep(words)
         keep(name)
         keep(wgsl)
@@ -2000,114 +1940,56 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def set_surface_shader_params(mut self, mat: StageMaterial, params: ShaderParamBlock) -> Bool:
         return self.set_surface_shader_params_by_id(mat.shader_id, params)
 
-    def set_foliage_field(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
-        self.clear_foliage_field()
-        var total = len(disp.lod0_instances) + len(disp.lod1_instances)
-        if total == 0:
+    def _v6_set_foliage_field_words(
+        mut self,
+        lod0_words: List[UInt32],
+        lod0_count: Int,
+        lod1_words: List[UInt32],
+        lod1_count: Int,
+        wind_words: List[UInt32],
+        trample_words: List[UInt32],
+    ) -> Int:
+        if not self._valid():
             return 0
-        var host_uploaded = 0
-        if self._valid():
-            var lod0_words = List[UInt32](capacity=len(disp.lod0_instances) * 8)
-            for i in range(len(disp.lod0_instances)):
-                var w = disp.lod0_instances[i].pack_words()
-                for k in range(len(w)):
-                    lod0_words.append(w[k])
-            var lod1_words = List[UInt32](capacity=len(disp.lod1_instances) * 8)
-            for i in range(len(disp.lod1_instances)):
-                var w = disp.lod1_instances[i].pack_words()
-                for k in range(len(w)):
-                    lod1_words.append(w[k])
-            var wind_words = sys.wind.pack_words()
-            var trample_words = sys.pack_tramples_words()
-            var p0 = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
-            )
-            var p1 = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
-            )
-            var pw = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-            )
-            var pt = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
-            )
-            host_uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
-                self._host_ctx, p0, len(disp.lod0_instances), p1, len(disp.lod1_instances), pw, pt, len(trample_words)
-            )
-            keep(lod0_words)
-            keep(lod1_words)
-            keep(wind_words)
-            keep(trample_words)
-            if host_uploaded > 0:
-                return host_uploaded
-        self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
-        for i in range(len(disp.lod0_instances)):
-            self._foliage_blades.append(disp.lod0_instances[i])
-        for i in range(len(disp.lod1_instances)):
-            self._foliage_blades.append(disp.lod1_instances[i])
-        var blade_mesh = _guest_foliage_blade_mesh()
-        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
-        var uploaded = 0
-        var offset = 0
-        while offset < len(self._foliage_blades):
-            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
-            var mats = List[Mat4](capacity=end - offset)
-            for i in range(offset, end):
-                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
-            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
-            if h >= 0:
-                self._foliage_handles.append(h)
-                uploaded += len(mats)
-            offset = end
-        # Persist guest foliage handles in host StageStateResource across `_borrowed` frame ticks & hot-reloads
-        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
-        for hi in range(len(self._foliage_handles)):
-            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
-        if host_uploaded > 0:
-            return host_uploaded
-        return uploaded if uploaded > 0 else disp.total_visible_blades
+        var p0 = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+        )
+        var p1 = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+        )
+        var pw = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+        )
+        var pt = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+        )
+        var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
+            self._host_ctx, p0, lod0_count, p1, lod1_count, pw, pt, len(trample_words)
+        )
+        keep(lod0_words)
+        keep(lod1_words)
+        keep(wind_words)
+        keep(trample_words)
+        return uploaded
 
-    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
-        # Always forward tramples across the host bridge even on `_borrowed` wrappers where `_foliage_blades` is host-owned (#104)
-        if self._valid():
-            var wind_words = sys.wind.pack_words()
-            var trample_words = sys.pack_tramples_words()
-            var pw = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-            )
-            var pt = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
-            )
-            self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
-                self._host_ctx, pw, pt, len(trample_words)
-            )
-            keep(wind_words)
-            keep(trample_words)
-        if len(self._foliage_blades) == 0:
+    def _v6_update_foliage_tramples_words(
+        mut self,
+        wind_words: List[UInt32],
+        trample_words: List[UInt32],
+    ):
+        if not self._valid():
             return
-        var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
-        for hi in range(max(0, bridged_n)):
-            var bh = Int(self.state_get_i64("__flint_guest_foliage_h_" + String(hi), Int64(-1)))
-            if bh >= 0:
-                _ = self.remove(bh)
-        for i in range(len(self._foliage_handles)):
-            _ = self.remove(self._foliage_handles[i])
-        self._foliage_handles.clear()
-        var blade_mesh = _guest_foliage_blade_mesh()
-        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
-        var offset = 0
-        while offset < len(self._foliage_blades):
-            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
-            var mats = List[Mat4](capacity=end - offset)
-            for i in range(offset, end):
-                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
-            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
-            if h >= 0:
-                self._foliage_handles.append(h)
-            offset = end
-        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
-        for hi in range(len(self._foliage_handles)):
-            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
+        var pw = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+        )
+        var pt = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+        )
+        self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
+            self._host_ctx, pw, pt, len(trample_words)
+        )
+        keep(wind_words)
+        keep(trample_words)
 
     def clear_foliage_field(mut self):
         var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
@@ -2120,64 +2002,41 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         for i in range(len(self._foliage_handles)):
             _ = self.remove(self._foliage_handles[i])
         self._foliage_handles.clear()
-        self._foliage_blades.clear()
         if self._valid():
             self._bridge()[unsafe_offset=0].v6_ext.clear_foliage_field(self._host_ctx)
 
-    def bind_foliage_to_terrain_field(
+    def _v6_scatter_biome_cmd(
         mut self,
-        tf: TerrainField,
-        mut fsys: FoliageFieldSystem,
-        cam_pos: Vec3,
-        cam_fwd: Vec3,
-        frustum_cos_limit: Float32 = -0.25,
-        min_normal_y: Float32 = 0.65,
-        exclusion_threshold: Float32 = 0.15,
-    ) -> Int:
-        var disp = fsys.generate_and_cull_on_terrain_field(
-            tf,
-            cam_pos,
-            cam_fwd,
-            frustum_cos_limit=frustum_cos_limit,
-            min_normal_y=min_normal_y,
-            exclusion_threshold=exclusion_threshold,
-        )
-        var uploaded = self.set_foliage_field(disp, fsys)
-        return uploaded if uploaded > 0 else disp.total_visible_blades
-
-    def scatter_biome(
-        mut self,
-        graph: BiomeScatterGraph,
-        surface_mesh: NativeMesh,
-        layer_meshes: List[NativeMesh],
-        layer_mats: List[StageMaterial],
+        payload_words: List[UInt32],
         parent: Int = -1,
-        cast_shadows: Bool = True,
-        biome_name: String = "temperate",
-        mesh_dist_m: Float32 = Float32(80.0),
-        dissolve_dist_m: Float32 = Float32(120.0),
-        seed: Int = 42,
-    ) -> Tuple[List[Int], BiomeScatterResult]:
-        _ = biome_name
-        _ = mesh_dist_m
-        _ = dissolve_dist_m
-        _ = seed
-        var res = graph.evaluate(surface_mesh)
+    ) -> Tuple[Bool, List[Int]]:
         var roots = List[Int]()
-        var n_layers = min(len(graph.layers), min(len(layer_meshes), len(layer_mats)))
-        for li in range(n_layers):
-            var mats_list = List[Mat4]()
-            for ii in range(len(res.instances)):
-                if res.instances[ii].layer_id == li:
-                    mats_list.append(res.instances[ii].to_mat4())
-            if len(mats_list) > 0:
-                var h = self.instances(
-                    layer_meshes[li], layer_mats[li], mats_list, parent=parent, cast_shadows=cast_shadows
-                )
-                roots.append(h)
-            else:
-                roots.append(-1)
-        return (roots^, res^)
+        if not self._valid() or len(payload_words) == 0:
+            return (False, roots^)
+        var cmd = _V6_CMD_SCATTER_BIOME
+        var csp = _str_span(cmd)
+        var rt = List[UInt32](capacity=1)
+        if parent >= 0:
+            rt.append(UInt32(parent))
+        var p_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
+        )
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
+                self._host_ctx, csp[0], csp[1], -1, p_ptr, len(payload_words), rt_ptr, len(rt)
+            )
+            != 0
+        )
+        keep(cmd)
+        keep(payload_words)
+        keep(rt)
+        if not ok:
+            return (False, roots^)
+        var count = max(0, Int(self.state_get_i64("__flint_v6_eco_root_count", Int64(0))))
+        for ri in range(count):
+            roots.append(Int(self.state_get_i64("__flint_v6_eco_root_" + String(ri), Int64(-1))))
+        return (True, roots^)
 
     def resident_tile_uris(self, tileset_handle: Int) -> List[String]:
         var out = List[String]()
@@ -2250,38 +2109,19 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(name)
         return h
 
-    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+    def _v6_set_stylized_lookdev_desc(mut self, desc: GuestStylizedLookdevDesc, lut_preset: String):
         if not self._valid():
             return
-        var desc = GuestStylizedLookdevDesc(
-            flags=cfg.flags,
-            ink_color=cfg.ink_color,
-            ink_thickness_px=cfg.ink_thickness_px,
-            ink_depth_thresh=cfg.ink_depth_thresh,
-            ink_normal_thresh=cfg.ink_normal_thresh,
-            ink_strength=cfg.ink_strength,
-            ink_use_visbuffer_id=Int32(1) if cfg.ink_use_visbuffer_id else Int32(0),
-            kuwahara_radius_px=cfg.kuwahara_radius_px,
-            kuwahara_anisotropy=cfg.kuwahara_anisotropy,
-            kuwahara_sharpness=cfg.kuwahara_sharpness,
-            kuwahara_strength=cfg.kuwahara_strength,
-            hatch_density=cfg.hatch_density,
-            hatch_strength=cfg.hatch_strength,
-            halftone_dot_scale=cfg.halftone_dot_scale,
-            halftone_strength=cfg.halftone_strength,
-            paper_tint=cfg.paper_tint,
-            lut_slot=cfg.lut_slot,
-            lut_intensity=cfg.lut_intensity,
-        )
-        var sp = _str_span(cfg.lut_preset)
+        var d_local = desc
+        var sp = _str_span(lut_preset)
         self._bridge()[unsafe_offset=0].v6_ext.set_stylized_lookdev(
             self._host_ctx,
-            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=desc))),
+            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
             sp[0],
             sp[1],
         )
-        keep(desc)
-        keep(cfg)
+        keep(d_local)
+        keep(lut_preset)
 
     def capture_turntable_gif(
         mut self,
@@ -2310,92 +2150,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(out_dir)
         return ok
 
-    def add_sdf(
+    def _v6_add_world_recipe_raw(
         mut self,
-        graph: SdfGraph,
-        cfg: SdfDcConfig,
-        mat: StageMaterial,
-        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
-        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
-        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "sdf_mesh",
-        apply_weathering: Bool = False,
-        weathering_cfg: WeatheringConfig = WeatheringConfig.default(),
-    ) -> Int:
-        var mesh = contour_sdf(graph, cfg)
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        if apply_weathering:
-            var analysis = analyze_mesh_weathering(mesh, weathering_cfg)
-            var splats = analysis.to_splat_weights_u24()
-            return self.add_splat_mesh(
-                mesh,
-                splats,
-                mat,
-                pos=pos,
-                rot_deg=rot_deg,
-                scale=scale,
-                parent=parent,
-                cast_shadows=cast_shadows,
-                name=name,
-            )
-        return self.add(
-            mesh, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name
-        )
-
-    def add_terrain_field(
-        mut self,
-        tf: TerrainField,
-        mat: StageMaterial,
-        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
-        name: String = "terrain_field",
-    ) -> Int:
-        var mesh = tf.to_native_mesh()
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        return self.add_splat_mesh(mesh, tf.splat_u24, mat, pos=pos, name=name)
-
-    def add_wfc_settlement(
-        mut self,
-        grid: WfcGrid3D,
-        res: WfcSolveResult,
-        mat: StageMaterial,
-        origin: Vec3 = Vec3(),
-        cell_size: Float32 = 6.0,
-        story_height: Float32 = 4.0,
-        name: String = "wfc_settlement",
-    ) -> Int:
-        var mesh = build_wfc_settlement_mesh(grid, res, origin, cell_size, story_height)
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
-        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
-
-    def add_wfc_settlement_on_terrain(
-        mut self,
-        grid: WfcGrid3D,
-        res: WfcSolveResult,
-        terrain: TerrainField,
-        mat: StageMaterial,
-        origin: Vec3 = Vec3(),
-        cell_size: Float32 = 6.0,
-        story_height: Float32 = 4.0,
-        max_slope: Float32 = 0.72,
-        name: String = "wfc_settlement",
-    ) -> Int:
-        var mesh = build_wfc_settlement_mesh_on_terrain(
-            grid, res, terrain, origin, cell_size, story_height, max_slope
-        )
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
-        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
-
-    def add_world_recipe(
-        mut self,
-        mut recipe: WorldRecipeGraph,
+        recipe_addr: Int,
+        out_addr: Int,
         terrain_mat: StageMaterial,
         road_mat: StageMaterial,
         river_mat: StageMaterial,
@@ -2403,107 +2161,98 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         settlement_mat: StageMaterial,
         sdf_mat: StageMaterial,
         sdf_pos: Vec3 = Vec3(),
-    ) -> WorldRecipeOutput:
-        var out = WorldRecipeOutput()
+    ) -> Bool:
         if not self._valid():
-            return out^
+            return False
         var d_ter = GuestMaterialDesc(); _fill_mat_desc(terrain_mat, d_ter)
         var d_rd = GuestMaterialDesc(); _fill_mat_desc(road_mat, d_rd)
         var d_rv = GuestMaterialDesc(); _fill_mat_desc(river_mat, d_rv)
         var d_br = GuestMaterialDesc(); _fill_mat_desc(bridge_mat, d_br)
         var d_st = GuestMaterialDesc(); _fill_mat_desc(settlement_mat, d_st)
         var d_sd = GuestMaterialDesc(); _fill_mat_desc(sdf_mat, d_sd)
-        _ = self._bridge()[unsafe_offset=0].v6_ext.add_world_recipe(
-            self._host_ctx,
-            Int(Pointer(to=recipe)),
-            Int(Pointer(to=out)),
-            Pointer(to=d_ter).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_rd).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_rv).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_br).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_st).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_sd).unsafe_origin_cast[MutAnyOrigin](),
-            sdf_pos,
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.add_world_recipe(
+                self._host_ctx,
+                recipe_addr,
+                out_addr,
+                Pointer(to=d_ter).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_rd).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_rv).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_br).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_st).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_sd).unsafe_origin_cast[MutAnyOrigin](),
+                sdf_pos,
+            )
+            != 0
         )
-        return out^
+        keep(d_ter); keep(d_rd); keep(d_rv); keep(d_br); keep(d_st); keep(d_sd)
+        return ok
 
-    def add_cloth(
+    def _v6_add_cloth_bytes(
         mut self,
-        cloth: TearableClothComponent,
+        data: List[UInt8],
         mat: StageMaterial,
         parent: Int = -1,
         cast_shadows: Bool = True,
         name: String = "tearable_cloth",
     ) -> Int:
-        if not self._valid() or len(cloth.cloth.position) < 3:
-            return -1
-        var bw = BlobWriter()
-        cloth.write_bin(bw)
-        if len(bw.data) == 0:
+        if not self._valid() or len(data) == 0:
             return -1
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
             self._host_ctx,
             bptr,
-            len(bw.data),
+            len(data),
             Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
             parent,
             Int32(1) if cast_shadows else Int32(0),
             sp[0],
             sp[1],
         )
-        keep(bw)
+        keep(data)
         keep(mdesc)
         keep(mat)
         keep(name)
         return h
 
-    def update_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
-        if not self._valid() or len(cloth.cloth.position) < 3:
+    def _v6_update_cloth_bytes(mut self, handle: Int, data: List[UInt8]) -> Bool:
+        if not self._valid() or len(data) == 0:
             return False
-        var bw = BlobWriter()
-        cloth.write_bin(bw)
-        if len(bw.data) == 0:
-            return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
                 self._host_ctx,
                 handle,
                 bptr,
-                len(bw.data),
+                len(data),
             )
             != 0
         )
-        keep(bw)
+        keep(data)
         return ok
 
-    def add_rope(
+    def _v6_add_rope_bytes(
         mut self,
-        rope: TearableRopeComponent,
+        data: List[UInt8],
         mat: StageMaterial,
         sides: Int = 6,
         parent: Int = -1,
         cast_shadows: Bool = True,
         name: String = "tearable_rope",
     ) -> Int:
-        if not self._valid() or len(rope.rope.position) < 2:
-            return -1
-        var bw = BlobWriter()
-        rope.write_bin(bw)
-        if len(bw.data) == 0:
+        if not self._valid() or len(data) == 0:
             return -1
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
             self._host_ctx,
             bptr,
-            len(bw.data),
+            len(data),
             Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
             sides,
             parent,
@@ -2511,59 +2260,28 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             sp[0],
             sp[1],
         )
-        keep(bw)
+        keep(data)
         keep(mdesc)
         keep(mat)
         keep(name)
         return h
 
-    def update_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
-        if not self._valid() or len(rope.rope.position) < 2:
+    def _v6_update_rope_bytes(mut self, handle: Int, data: List[UInt8], sides: Int = 6) -> Bool:
+        if not self._valid() or len(data) == 0:
             return False
-        var bw = BlobWriter()
-        rope.write_bin(bw)
-        if len(bw.data) == 0:
-            return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
                 self._host_ctx,
                 handle,
                 bptr,
-                len(bw.data),
+                len(data),
                 sides,
             )
             != 0
         )
-        keep(bw)
+        keep(data)
         return ok
-
-    def add_xpbd_cloth(
-        mut self,
-        cloth: TearableClothComponent,
-        mat: StageMaterial,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_cloth",
-    ) -> Int:
-        return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
-
-    def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
-        return self.update_cloth(handle, cloth)
-
-    def add_xpbd_rope(
-        mut self,
-        rope: TearableRopeComponent,
-        mat: StageMaterial,
-        sides: Int = 6,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_rope",
-    ) -> Int:
-        return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
-
-    def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
-        return self.update_rope(handle, rope, sides=sides)
 
     def submit_impostor_visbuffer(
         mut self,

@@ -18,16 +18,21 @@ from flint.render.plugin import MeshRendererComponent
 from flint.render.render_world import ScalableRenderer
 from flint.render.stage_material import StageMaterial
 from flint.sketch.browser import (
+    crossfade_clip as _browser_crossfade_clip,
     find_draw as _browser_find_draw,
     key_down as _browser_key_down,
+    orbit_controls as _browser_orbit_controls,
     pointer_down as _browser_pointer_down,
     pointer_x as _browser_pointer_x,
     pointer_y as _browser_pointer_y,
+    seek_clip as _browser_seek_clip,
+    set_clip_rate as _browser_set_clip_rate,
     set_color as _browser_set_color,
     set_emission as _browser_set_emission,
     set_position as _browser_set_position,
     set_rotation as _browser_set_rotation,
     set_scale as _browser_set_scale,
+    set_surface as _browser_set_surface,
 )
 from flint.sketch.browser_storage import CAPACITY as BROWSER_STORAGE_CAPACITY, persistent_bytes
 from flint.sketch.stage import Stage3D
@@ -263,7 +268,7 @@ struct BehaviorScene[is_browser: Bool = False](Copyable, ImplicitlyCopyable, Mov
         else:
             if self._stage_addr == 0:
                 return -1
-            return self._stage_ptr()[unsafe_offset=0].find(String(name))
+            return self._stage_ptr()[unsafe_offset=0].find(String(name), index)
 
     def set_pos(mut self, handle: Int, pos: Vec3):
         comptime if Self.is_browser:
@@ -334,6 +339,57 @@ struct BehaviorScene[is_browser: Bool = False](Copyable, ImplicitlyCopyable, Mov
                     asset.flags = asset.flags & ~MAT_FLAG_EMISSIVE_BLOOM
                 var mat = StageMaterial(asset)
                 _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
+
+    def set_surface(mut self, handle: Int, roughness: Float32, metallic: Float32):
+        var r = max(Float32(0.0), min(Float32(1.0), roughness)) if isfinite(roughness) else Float32(0.5)
+        var m = max(Float32(0.0), min(Float32(1.0), metallic)) if isfinite(metallic) else Float32(0.0)
+        comptime if Self.is_browser:
+            _browser_set_surface(handle, r, m)
+        else:
+            if self._stage_addr != 0:
+                var asset = self._existing_material_asset(handle, Vec3(1.0, 1.0, 1.0))
+                asset.roughness = r
+                asset.metallic = m
+                var mat = StageMaterial(asset)
+                _ = self._stage_ptr()[unsafe_offset=0].set_material(handle, mat)
+
+    def crossfade_clip(
+        mut self,
+        handle: Int,
+        name: StaticString,
+        seconds: Float32 = 0.25,
+        loop: Bool = True,
+    ) -> Bool:
+        comptime if Self.is_browser:
+            return _browser_crossfade_clip(handle, name, seconds, loop)
+        else:
+            if self._stage_addr == 0:
+                return False
+            return self._stage_ptr()[unsafe_offset=0].crossfade_clip(handle, String(name), seconds, loop)
+
+    def seek_clip(mut self, handle: Int, seconds: Float32) -> Bool:
+        comptime if Self.is_browser:
+            return _browser_seek_clip(handle, seconds)
+        else:
+            if self._stage_addr == 0:
+                return False
+            return self._stage_ptr()[unsafe_offset=0].seek_clip(handle, seconds)
+
+    def set_clip_rate(mut self, handle: Int, rate: Float32) -> Bool:
+        comptime if Self.is_browser:
+            return _browser_set_clip_rate(handle, rate)
+        else:
+            if self._stage_addr == 0:
+                return False
+            return self._stage_ptr()[unsafe_offset=0].set_clip_rate(handle, rate)
+
+    def orbit_controls(mut self, enabled: Bool = True):
+        comptime if Self.is_browser:
+            if enabled:
+                _browser_orbit_controls()
+        else:
+            if self._stage_addr != 0:
+                self._stage_ptr()[unsafe_offset=0].set_camera_controls(enabled)
 
     def tweak_float(
         mut self,

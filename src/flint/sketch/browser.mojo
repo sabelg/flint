@@ -42,7 +42,7 @@ def find_draw(name: StaticString, index: Int = 0) -> Int:
     return Int(external_call["flint_find_draw", Int32](bytes.unsafe_ptr(), Int32(len(bytes)), Int32(index)))
 
 
-def crossfade_clip(draw: Int, name: StaticString, seconds: Float32, loop: Bool = True) -> Bool:
+def crossfade_clip(draw: Int, name: StaticString, seconds: Float32 = 0.25, loop: Bool = True) -> Bool:
     """Start a captured skeleton clip. Any skinned draw of the model selects its instance."""
     var label = name.as_bytes()
     return external_call["flint_crossfade_clip", Int32](

@@ -25,13 +25,15 @@ GUEST_PATH = ROOT / "src" / "flint" / "sketch" / "guest.mojo"
 BRIDGE_PATH = ROOT / "src" / "flint" / "sketch" / "_bridge.mojo"
 HOST_PATH = ROOT / "src" / "flint" / "sketch" / "host.mojo"
 BEHAVIOR_PATH = ROOT / "src" / "flint" / "sketch" / "behavior.mojo"
+BROWSER_PATH = ROOT / "src" / "flint" / "sketch" / "browser.mojo"
+OBJECTS_PATH = ROOT / "src" / "flint" / "sketch" / "objects.mojo"
+KITS_DIR = ROOT / "src" / "flint" / "sketch" / "kits"
 
 BEGIN_MARKER = "# BEGIN GENERATED SKETCH BRIDGE V6 (tools/gen_sketch_bridge.py)"
 END_MARKER = "# END GENERATED SKETCH BRIDGE V6"
 
-# High-value Stage3D methods auto-generated across `_bridge.mojo`, `guest.mojo`, and `host.mojo`.
-# Every method here uses POD/String/Vec3/List[Int]/List[UInt32]/ShaderParamBlock/StageMaterial
-# types so guest `.so` sketches stay free of heavy engine/renderer/ECS imports (<2s compile).
+# Lightweight POD/String/Vec3/NativeMesh/StageMaterial Stage3D methods auto-generated on
+# `guest.Stage3D` across `_bridge.mojo`, `guest.mojo`, and `host.mojo`.
 V6_BRIDGED_METHODS: Tuple[str, ...] = (
     "set_hdri",
     "set_clouds",
@@ -54,28 +56,49 @@ V6_BRIDGED_METHODS: Tuple[str, ...] = (
     "hotswap_surface_shader_spirv",
     "set_surface_shader_params",
     "set_surface_shader_params_by_id",
-    "set_foliage_field",
-    "update_foliage_tramples",
     "clear_foliage_field",
-    "bind_foliage_to_terrain_field",
-    "scatter_biome",
     "add_splat_mesh",
-    "set_stylized_lookdev",
     "capture_turntable_gif",
-    "add_sdf",
-    "add_terrain_field",
-    "add_wfc_settlement",
-    "add_wfc_settlement_on_terrain",
-    "add_world_recipe",
-    "add_cloth",
-    "update_cloth",
-    "add_rope",
-    "update_rope",
-    "add_xpbd_cloth",
-    "update_xpbd_cloth",
-    "add_xpbd_rope",
-    "update_xpbd_rope",
     "submit_impostor_visbuffer",
+)
+
+# Heavy domain Stage3D methods extracted into opt-in `src/flint/sketch/kits/<kit>.mojo` modules
+# so `guest.mojo` stays free of physics/WFC/SDF/3DGS/foliage/shader-transpile imports (#104).
+KIT_BRIDGED_METHODS: Dict[str, str] = {
+    "add_sdf": "procedural",
+    "add_terrain_field": "procedural",
+    "add_wfc_settlement": "procedural",
+    "add_wfc_settlement_on_terrain": "procedural",
+    "add_world_recipe": "procedural",
+    "add_cloth": "physics",
+    "update_cloth": "physics",
+    "add_rope": "physics",
+    "update_rope": "physics",
+    "add_xpbd_cloth": "physics",
+    "update_xpbd_cloth": "physics",
+    "add_xpbd_rope": "physics",
+    "update_xpbd_rope": "physics",
+    "add_image_effect": "render",
+    "set_stylized_lookdev": "render",
+    "add_gaussian_splats": "render",
+    "set_foliage_field": "ecology",
+    "update_foliage_tramples": "ecology",
+    "bind_foliage_to_terrain_field": "ecology",
+    "scatter_biome": "ecology",
+}
+
+FORBIDDEN_GUEST_HEAVY_IMPORTS: Tuple[str, ...] = (
+    "flint.physics.plugin",
+    "flint.procedural.biome_scatter",
+    "flint.procedural.grammar_wfc",
+    "flint.procedural.sdf",
+    "flint.procedural.terrain_graph",
+    "flint.procedural.weathering",
+    "flint.procedural.world_recipe",
+    "flint.render.aaa_3dgs",
+    "flint.render.aaa_foliage_field",
+    "flint.render.shader_transpile",
+    "flint.render.sketch_effects",
 )
 
 # Host-only Stage3D methods that intentionally stay out of lightweight `.so` guests because they
@@ -189,41 +212,85 @@ def extract_struct_method_signatures(
     return sigs
 
 
-def check_default_arg_parity(stage_path: Path, guest_path: Path) -> Tuple[List[str], List[str]]:
-    """Checks parameter-name and default-argument parity for every shared `Stage3D` method.
+def extract_kit_function_signatures(
+    kits_dir: Path,
+) -> Dict[str, List[List[Tuple[str, Optional[str]]]]]:
+    """Extracts top-level public `def` signatures from `src/flint/sketch/kits/*.mojo` (skipping leading `stage` param)."""
+    sigs: Dict[str, List[List[Tuple[str, Optional[str]]]]] = {}
+    if not kits_dir.exists():
+        return sigs
+    for mod_path in sorted(kits_dir.glob("*.mojo")):
+        if mod_path.name == "__init__.mojo":
+            continue
+        text = mod_path.read_text(encoding="utf-8")
+        for m_def in re.finditer(r"^def[ \t]+([A-Za-z0-9_]+)[ \t]*\((.*?)\)", text, re.M | re.S):
+            name = m_def.group(1)
+            if name.startswith("_"):
+                continue
+            parsed: List[Tuple[str, Optional[str]]] = []
+            raw_params = _split_top_level_params(m_def.group(2))
+            for idx, raw_p in enumerate(raw_params):
+                p = re.sub(r"\s+", " ", raw_p).strip()
+                if p in ("/", "*"):
+                    continue
+                if "=" in p:
+                    lhs, rhs = p.split("=", 1)
+                    pname = lhs.split(":", 1)[0].strip().split()[-1]
+                    if idx == 0 and pname == "stage":
+                        continue
+                    parsed.append((pname, _normalize_default_expr(rhs)))
+                else:
+                    pname = p.split(":", 1)[0].strip().split()[-1]
+                    if idx == 0 and pname == "stage":
+                        continue
+                    parsed.append((pname, None))
+            sigs.setdefault(name, []).append(parsed)
+    return sigs
+
+
+def check_default_arg_parity(
+    stage_path: Path, guest_path: Path, kits_dir: Optional[Path] = None
+) -> Tuple[List[str], List[str]]:
+    """Checks parameter-name and default-argument parity for every shared `Stage3D` method
+    across both `guest.mojo` and `flint.sketch.kits.*`.
 
     Returns `(errors, allowlisted_notes)`.
     """
     stage_sigs = extract_struct_method_signatures(stage_path, "Stage3D")
     guest_sigs = extract_struct_method_signatures(guest_path, "Stage3D")
+    kit_sigs = extract_kit_function_signatures(kits_dir if kits_dir is not None else stage_path.parent / "kits")
+    combined_sigs: Dict[str, List[List[Tuple[str, Optional[str]]]]] = dict(guest_sigs)
+    for k, v in kit_sigs.items():
+        if k not in combined_sigs:
+            combined_sigs[k] = v
     errors: List[str] = []
     notes: List[str] = []
 
-    for name in sorted(set(stage_sigs) & set(guest_sigs)):
+    for name in sorted(set(stage_sigs) & set(combined_sigs)):
         s_overloads = stage_sigs[name]
-        g_overloads = guest_sigs[name]
+        g_overloads = combined_sigs[name]
         if len(s_overloads) != len(g_overloads):
             errors.append(
-                f"{name}: overload count mismatch (stage={len(s_overloads)}, guest={len(g_overloads)})"
+                f"{name}: overload count mismatch (stage={len(s_overloads)}, guest/kit={len(g_overloads)})"
             )
             continue
         for ov_idx, (s_params, g_params) in enumerate(zip(s_overloads, g_overloads)):
             if len(s_params) != len(g_params):
                 errors.append(
-                    f"{name}[{ov_idx}]: parameter count mismatch (stage={len(s_params)}, guest={len(g_params)})"
+                    f"{name}[{ov_idx}]: parameter count mismatch (stage={len(s_params)}, guest/kit={len(g_params)})"
                 )
                 continue
             for (sp_name, sp_def), (gp_name, gp_def) in zip(s_params, g_params):
                 if sp_name != gp_name:
-                    errors.append(f"{name}: parameter name mismatch (stage='{sp_name}', guest='{gp_name}')")
+                    errors.append(f"{name}: parameter name mismatch (stage='{sp_name}', guest/kit='{gp_name}')")
                     continue
                 if sp_def != gp_def:
                     allowed = KNOWN_DEFAULT_DRIFT_ALLOWLIST.get((name, sp_name))
                     if allowed is not None and allowed == (sp_def, gp_def):
-                        notes.append(f"{name}.{sp_name}: tracked legacy default drift (stage={sp_def}, guest={gp_def})")
+                        notes.append(f"{name}.{sp_name}: tracked legacy default drift (stage={sp_def}, guest/kit={gp_def})")
                     else:
                         errors.append(
-                            f"{name}.{sp_name}: default argument mismatch (stage={sp_def!r}, guest={gp_def!r})"
+                            f"{name}.{sp_name}: default argument mismatch (stage={sp_def!r}, guest/kit={gp_def!r})"
                         )
     return errors, notes
 
@@ -742,114 +809,56 @@ def render_guest_block() -> str:
     def set_surface_shader_params(mut self, mat: StageMaterial, params: ShaderParamBlock) -> Bool:
         return self.set_surface_shader_params_by_id(mat.shader_id, params)
 
-    def set_foliage_field(mut self, disp: FoliageFieldDispatch, sys: FoliageFieldSystem) -> Int:
-        self.clear_foliage_field()
-        var total = len(disp.lod0_instances) + len(disp.lod1_instances)
-        if total == 0:
+    def _v6_set_foliage_field_words(
+        mut self,
+        lod0_words: List[UInt32],
+        lod0_count: Int,
+        lod1_words: List[UInt32],
+        lod1_count: Int,
+        wind_words: List[UInt32],
+        trample_words: List[UInt32],
+    ) -> Int:
+        if not self._valid():
             return 0
-        var host_uploaded = 0
-        if self._valid():
-            var lod0_words = List[UInt32](capacity=len(disp.lod0_instances) * 8)
-            for i in range(len(disp.lod0_instances)):
-                var w = disp.lod0_instances[i].pack_words()
-                for k in range(len(w)):
-                    lod0_words.append(w[k])
-            var lod1_words = List[UInt32](capacity=len(disp.lod1_instances) * 8)
-            for i in range(len(disp.lod1_instances)):
-                var w = disp.lod1_instances[i].pack_words()
-                for k in range(len(w)):
-                    lod1_words.append(w[k])
-            var wind_words = sys.wind.pack_words()
-            var trample_words = sys.pack_tramples_words()
-            var p0 = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
-            )
-            var p1 = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
-            )
-            var pw = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-            )
-            var pt = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
-            )
-            host_uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
-                self._host_ctx, p0, len(disp.lod0_instances), p1, len(disp.lod1_instances), pw, pt, len(trample_words)
-            )
-            keep(lod0_words)
-            keep(lod1_words)
-            keep(wind_words)
-            keep(trample_words)
-            if host_uploaded > 0:
-                return host_uploaded
-        self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
-        for i in range(len(disp.lod0_instances)):
-            self._foliage_blades.append(disp.lod0_instances[i])
-        for i in range(len(disp.lod1_instances)):
-            self._foliage_blades.append(disp.lod1_instances[i])
-        var blade_mesh = _guest_foliage_blade_mesh()
-        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
-        var uploaded = 0
-        var offset = 0
-        while offset < len(self._foliage_blades):
-            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
-            var mats = List[Mat4](capacity=end - offset)
-            for i in range(offset, end):
-                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
-            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
-            if h >= 0:
-                self._foliage_handles.append(h)
-                uploaded += len(mats)
-            offset = end
-        # Persist guest foliage handles in host StageStateResource across `_borrowed` frame ticks & hot-reloads
-        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
-        for hi in range(len(self._foliage_handles)):
-            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
-        if host_uploaded > 0:
-            return host_uploaded
-        return uploaded if uploaded > 0 else disp.total_visible_blades
+        var p0 = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+        )
+        var p1 = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+        )
+        var pw = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+        )
+        var pt = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+        )
+        var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
+            self._host_ctx, p0, lod0_count, p1, lod1_count, pw, pt, len(trample_words)
+        )
+        keep(lod0_words)
+        keep(lod1_words)
+        keep(wind_words)
+        keep(trample_words)
+        return uploaded
 
-    def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
-        # Always forward tramples across the host bridge even on `_borrowed` wrappers where `_foliage_blades` is host-owned (#104)
-        if self._valid():
-            var wind_words = sys.wind.pack_words()
-            var trample_words = sys.pack_tramples_words()
-            var pw = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-            )
-            var pt = Pointer[UInt32, ImmutAnyOrigin](
-                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
-            )
-            self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
-                self._host_ctx, pw, pt, len(trample_words)
-            )
-            keep(wind_words)
-            keep(trample_words)
-        if len(self._foliage_blades) == 0:
+    def _v6_update_foliage_tramples_words(
+        mut self,
+        wind_words: List[UInt32],
+        trample_words: List[UInt32],
+    ):
+        if not self._valid():
             return
-        var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
-        for hi in range(max(0, bridged_n)):
-            var bh = Int(self.state_get_i64("__flint_guest_foliage_h_" + String(hi), Int64(-1)))
-            if bh >= 0:
-                _ = self.remove(bh)
-        for i in range(len(self._foliage_handles)):
-            _ = self.remove(self._foliage_handles[i])
-        self._foliage_handles.clear()
-        var blade_mesh = _guest_foliage_blade_mesh()
-        var blade_mat = StageMaterial.pbr(Vec3(0.26, 0.48, 0.18), roughness=Float32(0.72), metallic=Float32(0.0))
-        var offset = 0
-        while offset < len(self._foliage_blades):
-            var end = min(len(self._foliage_blades), offset + _GUEST_SCATTER_CHUNK)
-            var mats = List[Mat4](capacity=end - offset)
-            for i in range(offset, end):
-                mats.append(_guest_foliage_blade_mat4(self._foliage_blades[i], sys.trample_stamps))
-            var h = self.instances(blade_mesh, blade_mat, mats, cast_shadows=False)
-            if h >= 0:
-                self._foliage_handles.append(h)
-            offset = end
-        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
-        for hi in range(len(self._foliage_handles)):
-            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
+        var pw = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+        )
+        var pt = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+        )
+        self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
+            self._host_ctx, pw, pt, len(trample_words)
+        )
+        keep(wind_words)
+        keep(trample_words)
 
     def clear_foliage_field(mut self):
         var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
@@ -862,64 +871,41 @@ def render_guest_block() -> str:
         for i in range(len(self._foliage_handles)):
             _ = self.remove(self._foliage_handles[i])
         self._foliage_handles.clear()
-        self._foliage_blades.clear()
         if self._valid():
             self._bridge()[unsafe_offset=0].v6_ext.clear_foliage_field(self._host_ctx)
 
-    def bind_foliage_to_terrain_field(
+    def _v6_scatter_biome_cmd(
         mut self,
-        tf: TerrainField,
-        mut fsys: FoliageFieldSystem,
-        cam_pos: Vec3,
-        cam_fwd: Vec3,
-        frustum_cos_limit: Float32 = -0.25,
-        min_normal_y: Float32 = 0.65,
-        exclusion_threshold: Float32 = 0.15,
-    ) -> Int:
-        var disp = fsys.generate_and_cull_on_terrain_field(
-            tf,
-            cam_pos,
-            cam_fwd,
-            frustum_cos_limit=frustum_cos_limit,
-            min_normal_y=min_normal_y,
-            exclusion_threshold=exclusion_threshold,
-        )
-        var uploaded = self.set_foliage_field(disp, fsys)
-        return uploaded if uploaded > 0 else disp.total_visible_blades
-
-    def scatter_biome(
-        mut self,
-        graph: BiomeScatterGraph,
-        surface_mesh: NativeMesh,
-        layer_meshes: List[NativeMesh],
-        layer_mats: List[StageMaterial],
+        payload_words: List[UInt32],
         parent: Int = -1,
-        cast_shadows: Bool = True,
-        biome_name: String = "temperate",
-        mesh_dist_m: Float32 = Float32(80.0),
-        dissolve_dist_m: Float32 = Float32(120.0),
-        seed: Int = 42,
-    ) -> Tuple[List[Int], BiomeScatterResult]:
-        _ = biome_name
-        _ = mesh_dist_m
-        _ = dissolve_dist_m
-        _ = seed
-        var res = graph.evaluate(surface_mesh)
+    ) -> Tuple[Bool, List[Int]]:
         var roots = List[Int]()
-        var n_layers = min(len(graph.layers), min(len(layer_meshes), len(layer_mats)))
-        for li in range(n_layers):
-            var mats_list = List[Mat4]()
-            for ii in range(len(res.instances)):
-                if res.instances[ii].layer_id == li:
-                    mats_list.append(res.instances[ii].to_mat4())
-            if len(mats_list) > 0:
-                var h = self.instances(
-                    layer_meshes[li], layer_mats[li], mats_list, parent=parent, cast_shadows=cast_shadows
-                )
-                roots.append(h)
-            else:
-                roots.append(-1)
-        return (roots^, res^)
+        if not self._valid() or len(payload_words) == 0:
+            return (False, roots^)
+        var cmd = _V6_CMD_SCATTER_BIOME
+        var csp = _str_span(cmd)
+        var rt = List[UInt32](capacity=1)
+        if parent >= 0:
+            rt.append(UInt32(parent))
+        var p_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
+        )
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
+                self._host_ctx, csp[0], csp[1], -1, p_ptr, len(payload_words), rt_ptr, len(rt)
+            )
+            != 0
+        )
+        keep(cmd)
+        keep(payload_words)
+        keep(rt)
+        if not ok:
+            return (False, roots^)
+        var count = max(0, Int(self.state_get_i64("__flint_v6_eco_root_count", Int64(0))))
+        for ri in range(count):
+            roots.append(Int(self.state_get_i64("__flint_v6_eco_root_" + String(ri), Int64(-1))))
+        return (True, roots^)
 
     def resident_tile_uris(self, tileset_handle: Int) -> List[String]:
         var out = List[String]()
@@ -992,38 +978,19 @@ def render_guest_block() -> str:
         keep(name)
         return h
 
-    def set_stylized_lookdev(mut self, cfg: StylizedLookdevConfig):
+    def _v6_set_stylized_lookdev_desc(mut self, desc: GuestStylizedLookdevDesc, lut_preset: String):
         if not self._valid():
             return
-        var desc = GuestStylizedLookdevDesc(
-            flags=cfg.flags,
-            ink_color=cfg.ink_color,
-            ink_thickness_px=cfg.ink_thickness_px,
-            ink_depth_thresh=cfg.ink_depth_thresh,
-            ink_normal_thresh=cfg.ink_normal_thresh,
-            ink_strength=cfg.ink_strength,
-            ink_use_visbuffer_id=Int32(1) if cfg.ink_use_visbuffer_id else Int32(0),
-            kuwahara_radius_px=cfg.kuwahara_radius_px,
-            kuwahara_anisotropy=cfg.kuwahara_anisotropy,
-            kuwahara_sharpness=cfg.kuwahara_sharpness,
-            kuwahara_strength=cfg.kuwahara_strength,
-            hatch_density=cfg.hatch_density,
-            hatch_strength=cfg.hatch_strength,
-            halftone_dot_scale=cfg.halftone_dot_scale,
-            halftone_strength=cfg.halftone_strength,
-            paper_tint=cfg.paper_tint,
-            lut_slot=cfg.lut_slot,
-            lut_intensity=cfg.lut_intensity,
-        )
-        var sp = _str_span(cfg.lut_preset)
+        var d_local = desc
+        var sp = _str_span(lut_preset)
         self._bridge()[unsafe_offset=0].v6_ext.set_stylized_lookdev(
             self._host_ctx,
-            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=desc))),
+            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
             sp[0],
             sp[1],
         )
-        keep(desc)
-        keep(cfg)
+        keep(d_local)
+        keep(lut_preset)
 
     def capture_turntable_gif(
         mut self,
@@ -1052,92 +1019,10 @@ def render_guest_block() -> str:
         keep(out_dir)
         return ok
 
-    def add_sdf(
+    def _v6_add_world_recipe_raw(
         mut self,
-        graph: SdfGraph,
-        cfg: SdfDcConfig,
-        mat: StageMaterial,
-        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
-        rot_deg: Vec3 = Vec3(0.0, 0.0, 0.0),
-        scale: Vec3 = Vec3(1.0, 1.0, 1.0),
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "sdf_mesh",
-        apply_weathering: Bool = False,
-        weathering_cfg: WeatheringConfig = WeatheringConfig.default(),
-    ) -> Int:
-        var mesh = contour_sdf(graph, cfg)
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        if apply_weathering:
-            var analysis = analyze_mesh_weathering(mesh, weathering_cfg)
-            var splats = analysis.to_splat_weights_u24()
-            return self.add_splat_mesh(
-                mesh,
-                splats,
-                mat,
-                pos=pos,
-                rot_deg=rot_deg,
-                scale=scale,
-                parent=parent,
-                cast_shadows=cast_shadows,
-                name=name,
-            )
-        return self.add(
-            mesh, mat, pos=pos, rot_deg=rot_deg, scale=scale, parent=parent, cast_shadows=cast_shadows, name=name
-        )
-
-    def add_terrain_field(
-        mut self,
-        tf: TerrainField,
-        mat: StageMaterial,
-        pos: Vec3 = Vec3(0.0, 0.0, 0.0),
-        name: String = "terrain_field",
-    ) -> Int:
-        var mesh = tf.to_native_mesh()
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        return self.add_splat_mesh(mesh, tf.splat_u24, mat, pos=pos, name=name)
-
-    def add_wfc_settlement(
-        mut self,
-        grid: WfcGrid3D,
-        res: WfcSolveResult,
-        mat: StageMaterial,
-        origin: Vec3 = Vec3(),
-        cell_size: Float32 = 6.0,
-        story_height: Float32 = 4.0,
-        name: String = "wfc_settlement",
-    ) -> Int:
-        var mesh = build_wfc_settlement_mesh(grid, res, origin, cell_size, story_height)
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
-        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
-
-    def add_wfc_settlement_on_terrain(
-        mut self,
-        grid: WfcGrid3D,
-        res: WfcSolveResult,
-        terrain: TerrainField,
-        mat: StageMaterial,
-        origin: Vec3 = Vec3(),
-        cell_size: Float32 = 6.0,
-        story_height: Float32 = 4.0,
-        max_slope: Float32 = 0.72,
-        name: String = "wfc_settlement",
-    ) -> Int:
-        var mesh = build_wfc_settlement_mesh_on_terrain(
-            grid, res, terrain, origin, cell_size, story_height, max_slope
-        )
-        if mesh.vertex_count() < 3 or mesh.triangle_count() <= 0:
-            return -1
-        var w_an = analyze_mesh_weathering(mesh, WeatheringConfig.default(origin.y))
-        return self.add_splat_mesh(mesh, w_an.to_splat_weights_u24(), mat, name=name)
-
-    def add_world_recipe(
-        mut self,
-        mut recipe: WorldRecipeGraph,
+        recipe_addr: Int,
+        out_addr: Int,
         terrain_mat: StageMaterial,
         road_mat: StageMaterial,
         river_mat: StageMaterial,
@@ -1145,107 +1030,98 @@ def render_guest_block() -> str:
         settlement_mat: StageMaterial,
         sdf_mat: StageMaterial,
         sdf_pos: Vec3 = Vec3(),
-    ) -> WorldRecipeOutput:
-        var out = WorldRecipeOutput()
+    ) -> Bool:
         if not self._valid():
-            return out^
+            return False
         var d_ter = GuestMaterialDesc(); _fill_mat_desc(terrain_mat, d_ter)
         var d_rd = GuestMaterialDesc(); _fill_mat_desc(road_mat, d_rd)
         var d_rv = GuestMaterialDesc(); _fill_mat_desc(river_mat, d_rv)
         var d_br = GuestMaterialDesc(); _fill_mat_desc(bridge_mat, d_br)
         var d_st = GuestMaterialDesc(); _fill_mat_desc(settlement_mat, d_st)
         var d_sd = GuestMaterialDesc(); _fill_mat_desc(sdf_mat, d_sd)
-        _ = self._bridge()[unsafe_offset=0].v6_ext.add_world_recipe(
-            self._host_ctx,
-            Int(Pointer(to=recipe)),
-            Int(Pointer(to=out)),
-            Pointer(to=d_ter).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_rd).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_rv).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_br).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_st).unsafe_origin_cast[MutAnyOrigin](),
-            Pointer(to=d_sd).unsafe_origin_cast[MutAnyOrigin](),
-            sdf_pos,
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.add_world_recipe(
+                self._host_ctx,
+                recipe_addr,
+                out_addr,
+                Pointer(to=d_ter).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_rd).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_rv).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_br).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_st).unsafe_origin_cast[MutAnyOrigin](),
+                Pointer(to=d_sd).unsafe_origin_cast[MutAnyOrigin](),
+                sdf_pos,
+            )
+            != 0
         )
-        return out^
+        keep(d_ter); keep(d_rd); keep(d_rv); keep(d_br); keep(d_st); keep(d_sd)
+        return ok
 
-    def add_cloth(
+    def _v6_add_cloth_bytes(
         mut self,
-        cloth: TearableClothComponent,
+        data: List[UInt8],
         mat: StageMaterial,
         parent: Int = -1,
         cast_shadows: Bool = True,
         name: String = "tearable_cloth",
     ) -> Int:
-        if not self._valid() or len(cloth.cloth.position) < 3:
-            return -1
-        var bw = BlobWriter()
-        cloth.write_bin(bw)
-        if len(bw.data) == 0:
+        if not self._valid() or len(data) == 0:
             return -1
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
             self._host_ctx,
             bptr,
-            len(bw.data),
+            len(data),
             Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
             parent,
             Int32(1) if cast_shadows else Int32(0),
             sp[0],
             sp[1],
         )
-        keep(bw)
+        keep(data)
         keep(mdesc)
         keep(mat)
         keep(name)
         return h
 
-    def update_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
-        if not self._valid() or len(cloth.cloth.position) < 3:
+    def _v6_update_cloth_bytes(mut self, handle: Int, data: List[UInt8]) -> Bool:
+        if not self._valid() or len(data) == 0:
             return False
-        var bw = BlobWriter()
-        cloth.write_bin(bw)
-        if len(bw.data) == 0:
-            return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
                 self._host_ctx,
                 handle,
                 bptr,
-                len(bw.data),
+                len(data),
             )
             != 0
         )
-        keep(bw)
+        keep(data)
         return ok
 
-    def add_rope(
+    def _v6_add_rope_bytes(
         mut self,
-        rope: TearableRopeComponent,
+        data: List[UInt8],
         mat: StageMaterial,
         sides: Int = 6,
         parent: Int = -1,
         cast_shadows: Bool = True,
         name: String = "tearable_rope",
     ) -> Int:
-        if not self._valid() or len(rope.rope.position) < 2:
-            return -1
-        var bw = BlobWriter()
-        rope.write_bin(bw)
-        if len(bw.data) == 0:
+        if not self._valid() or len(data) == 0:
             return -1
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
             self._host_ctx,
             bptr,
-            len(bw.data),
+            len(data),
             Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
             sides,
             parent,
@@ -1253,59 +1129,28 @@ def render_guest_block() -> str:
             sp[0],
             sp[1],
         )
-        keep(bw)
+        keep(data)
         keep(mdesc)
         keep(mat)
         keep(name)
         return h
 
-    def update_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
-        if not self._valid() or len(rope.rope.position) < 2:
+    def _v6_update_rope_bytes(mut self, handle: Int, data: List[UInt8], sides: Int = 6) -> Bool:
+        if not self._valid() or len(data) == 0:
             return False
-        var bw = BlobWriter()
-        rope.write_bin(bw)
-        if len(bw.data) == 0:
-            return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
                 self._host_ctx,
                 handle,
                 bptr,
-                len(bw.data),
+                len(data),
                 sides,
             )
             != 0
         )
-        keep(bw)
+        keep(data)
         return ok
-
-    def add_xpbd_cloth(
-        mut self,
-        cloth: TearableClothComponent,
-        mat: StageMaterial,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_cloth",
-    ) -> Int:
-        return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
-
-    def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
-        return self.update_cloth(handle, cloth)
-
-    def add_xpbd_rope(
-        mut self,
-        rope: TearableRopeComponent,
-        mat: StageMaterial,
-        sides: Int = 6,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_rope",
-    ) -> Int:
-        return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
-
-    def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
-        return self.update_rope(handle, rope, sides=sides)
 
     def submit_impostor_visbuffer(
         mut self,
@@ -2008,28 +1853,112 @@ def _replace_marked_block(path: Path, new_block: str) -> bool:
     return True
 
 
-def check_behavior_parity(behavior_path: Path = BEHAVIOR_PATH) -> List[str]:
-    """Ensures native `BehaviorScene.set_color` and `set_emission` forward to `set_material` and preserve existing materials."""
+BEHAVIOR_REQUIRED_METHODS: Tuple[str, ...] = (
+    "find",
+    "set_pos",
+    "set_rot",
+    "set_scale",
+    "set_visible",
+    "set_color",
+    "set_emission",
+    "set_surface",
+    "crossfade_clip",
+    "seek_clip",
+    "set_clip_rate",
+    "orbit_controls",
+    "tweak_float",
+    "tweak_bool",
+    "tweak_choice",
+    "key_down",
+    "pointer_down",
+    "pointer_x",
+    "pointer_y",
+)
+
+
+def check_behavior_parity(
+    behavior_path: Path = BEHAVIOR_PATH,
+    browser_path: Path = BROWSER_PATH,
+    objects_path: Path = OBJECTS_PATH,
+    stage_path: Path = STAGE_PATH,
+) -> List[str]:
+    """Verifies full `BehaviorScene[is_browser]` native/browser parity across all scene, material, clip,
+    orbit-control, and indexed `find` methods (`#104`)."""
     issues: List[str] = []
     text = behavior_path.read_text(encoding="utf-8")
-    for fn_name in ("set_color", "set_emission"):
+    m_struct = re.search(
+        r"^struct BehaviorScene\b[^\n]*:\n(.*?)(?=\n(?:struct |def |comptime )|\Z)",
+        text,
+        re.M | re.S,
+    )
+    if not m_struct:
+        return [f"struct BehaviorScene not found in {behavior_path}"]
+    struct_body = m_struct.group(1)
+
+    for fn_name in BEHAVIOR_REQUIRED_METHODS:
         m = re.search(
-            rf"^[ \t]+def[ \t]+{fn_name}\(.*?\n(.*?)(?=\n[ \t]+def[ \t]+|\Z)",
-            text,
+            rf"^[ \t]+def[ \t]+{fn_name}\((.*?)\).*?\n(.*?)(?=\n[ \t]+def[ \t]+|\Z)",
+            struct_body,
             re.M | re.S,
         )
         if not m:
             issues.append(f"BehaviorScene.{fn_name} not found in {behavior_path}")
             continue
-        body = m.group(1)
-        if "_ = handle" in body and "_ = rgb" in body:
-            issues.append(f"BehaviorScene.{fn_name} is still a silent no-op on native branch")
-        if "set_material" not in body:
-            issues.append(f"BehaviorScene.{fn_name} does not forward to Stage3D.set_material on native branch")
-        if "_existing_material_asset" not in body and "ren.materials" not in body:
-            issues.append(
-                f"BehaviorScene.{fn_name} overwrites MaterialAsset instead of preserving existing material properties"
-            )
+        params = m.group(1)
+        body = m.group(2)
+        if "comptime if Self.is_browser:" not in body or "else:" not in body:
+            issues.append(f"BehaviorScene.{fn_name} must implement both `comptime if Self.is_browser:` and native `else:` branches")
+        if fn_name in ("set_color", "set_emission", "set_surface"):
+            if "_ = handle" in body:
+                issues.append(f"BehaviorScene.{fn_name} is still a silent no-op on native branch")
+            if "set_material" not in body:
+                issues.append(f"BehaviorScene.{fn_name} does not forward to Stage3D.set_material on native branch")
+            if "_existing_material_asset" not in body and "ren.materials" not in body:
+                issues.append(
+                    f"BehaviorScene.{fn_name} overwrites MaterialAsset instead of preserving existing material properties"
+                )
+        if fn_name == "find":
+            if "index" not in params:
+                issues.append("BehaviorScene.find must accept `index: Int = 0`")
+            if ".find(String(name), index)" not in body:
+                issues.append("BehaviorScene.find native branch drops `index` instead of forwarding to Stage3D.find(name, index)")
+        if fn_name in ("crossfade_clip", "seek_clip", "set_clip_rate"):
+            if f"_browser_{fn_name}" not in body:
+                issues.append(f"BehaviorScene.{fn_name} browser branch does not call _browser_{fn_name}")
+            if f".{fn_name}(" not in body:
+                issues.append(f"BehaviorScene.{fn_name} native branch does not forward to Stage3D.{fn_name}")
+        if fn_name == "orbit_controls":
+            if "_browser_orbit_controls" not in body:
+                issues.append("BehaviorScene.orbit_controls browser branch does not call _browser_orbit_controls")
+            if "set_camera_controls" not in body:
+                issues.append("BehaviorScene.orbit_controls native branch does not forward to Stage3D.set_camera_controls")
+
+    if browser_path.exists():
+        btext = browser_path.read_text(encoding="utf-8")
+        for bfn in ("set_surface", "crossfade_clip", "seek_clip", "set_clip_rate", "orbit_controls", "find_draw"):
+            if not re.search(rf"^def[ \t]+{bfn}\(", btext, re.M):
+                issues.append(f"flint.sketch.browser missing expected function `{bfn}`")
+
+    if objects_path.exists():
+        otext = objects_path.read_text(encoding="utf-8")
+        if not re.search(r"def[ \t]+find\(self,\s*world:\s*World,\s*name:\s*String,\s*index:\s*Int\s*=\s*0\)", otext):
+            issues.append("StageObjects.find must accept `index: Int = 0`")
+
+    if stage_path.exists():
+        stext = stage_path.read_text(encoding="utf-8")
+        if not re.search(r"def[ \t]+find\(self,\s*name:\s*String,\s*index:\s*Int\s*=\s*0\)", stext):
+            issues.append("Stage3D.find must accept `index: Int = 0`")
+
+    return issues
+
+
+def check_guest_heavy_imports(guest_path: Path = GUEST_PATH) -> List[str]:
+    """Ensures `guest.mojo` stays free of heavy domain kit imports extracted into `flint.sketch.kits.*`."""
+    text = guest_path.read_text(encoding="utf-8")
+    issues: List[str] = []
+    for mod in FORBIDDEN_GUEST_HEAVY_IMPORTS:
+        if re.search(rf"^\s*(?:from|import)\s+{re.escape(mod)}\b", text, re.M):
+            issues.append(f"guest.mojo still imports heavy kit module `{mod}` (must live in flint.sketch.kits.*)")
     return issues
 
 
@@ -2039,14 +1968,26 @@ def run_check(root: Path = ROOT) -> Dict[str, object]:
     bridge_p = root / "src" / "flint" / "sketch" / "_bridge.mojo"
     host_p = root / "src" / "flint" / "sketch" / "host.mojo"
     behavior_p = root / "src" / "flint" / "sketch" / "behavior.mojo"
+    browser_p = root / "src" / "flint" / "sketch" / "browser.mojo"
+    objects_p = root / "src" / "flint" / "sketch" / "objects.mojo"
+    kits_dir = root / "src" / "flint" / "sketch" / "kits"
 
     stage_methods = extract_struct_public_methods(stage_p, "Stage3D")
     guest_methods = set(extract_struct_public_methods(guest_p, "Stage3D"))
+    kit_sigs = extract_kit_function_signatures(kits_dir)
+    kit_methods = set(kit_sigs.keys())
 
     uncategorized_missing = [
-        m for m in stage_methods if m not in guest_methods and m not in HOST_ONLY_STAGE3D_METHODS
+        m
+        for m in stage_methods
+        if m not in guest_methods and m not in kit_methods and m not in HOST_ONLY_STAGE3D_METHODS
     ]
     missing_v6_bridged = [m for m in V6_BRIDGED_METHODS if m not in guest_methods]
+    missing_kit_bridged = [
+        f"{m} (expected in kits/{mod}.mojo)"
+        for m, mod in KIT_BRIDGED_METHODS.items()
+        if m not in kit_methods
+    ]
 
     drift_files: List[str] = []
     for path, expected in (
@@ -2058,27 +1999,33 @@ def run_check(root: Path = ROOT) -> Dict[str, object]:
         if actual != expected:
             drift_files.append(path.relative_to(root).as_posix())
 
-    default_arg_issues, default_arg_allowlisted = check_default_arg_parity(stage_p, guest_p)
-    behavior_issues = check_behavior_parity(behavior_p)
+    default_arg_issues, default_arg_allowlisted = check_default_arg_parity(stage_p, guest_p, kits_dir)
+    behavior_issues = check_behavior_parity(behavior_p, browser_p, objects_p, stage_p)
+    heavy_import_issues = check_guest_heavy_imports(guest_p)
     ok = (
         len(uncategorized_missing) == 0
         and len(missing_v6_bridged) == 0
+        and len(missing_kit_bridged) == 0
         and len(drift_files) == 0
         and len(default_arg_issues) == 0
         and len(behavior_issues) == 0
+        and len(heavy_import_issues) == 0
     )
     return {
         "ok": ok,
         "stage_public_methods": len(stage_methods),
         "guest_public_methods": len(guest_methods),
+        "kit_bridged_methods": len(KIT_BRIDGED_METHODS),
         "v6_bridged_methods": len(V6_BRIDGED_METHODS),
         "host_only_allowlisted": len(HOST_ONLY_STAGE3D_METHODS),
         "uncategorized_missing": uncategorized_missing,
         "missing_v6_bridged": missing_v6_bridged,
+        "missing_kit_bridged": missing_kit_bridged,
         "drift_files": drift_files,
         "default_arg_issues": default_arg_issues,
         "default_arg_allowlisted": default_arg_allowlisted,
         "behavior_issues": behavior_issues,
+        "heavy_import_issues": heavy_import_issues,
     }
 
 
@@ -2110,13 +2057,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         status = "PASS" if report["ok"] else "FAIL"
         print(
             f"[gen_sketch_bridge] {status}: Stage3D={report['stage_public_methods']} "
-            f"guest={report['guest_public_methods']} v6_bridged={report['v6_bridged_methods']} "
+            f"guest={report['guest_public_methods']} kits={report['kit_bridged_methods']} "
+            f"v6_bridged={report['v6_bridged_methods']} "
             f"host_only={report['host_only_allowlisted']} default_arg_issues={len(report['default_arg_issues'])}"
         )
         if report["uncategorized_missing"]:
             print("  Uncategorized missing Stage3D methods:", ", ".join(report["uncategorized_missing"]))
         if report["missing_v6_bridged"]:
             print("  Missing V6 bridged methods:", ", ".join(report["missing_v6_bridged"]))
+        if report["missing_kit_bridged"]:
+            print("  Missing kit bridged methods:", ", ".join(report["missing_kit_bridged"]))
         if report["drift_files"]:
             print("  Generated block drift in:", ", ".join(report["drift_files"]))
         if report["default_arg_issues"]:
@@ -2125,6 +2075,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if report["behavior_issues"]:
             for issue in report["behavior_issues"]:
                 print("  BehaviorScene parity issue:", issue)
+        if report["heavy_import_issues"]:
+            for issue in report["heavy_import_issues"]:
+                print("  Guest heavy import issue:", issue)
     return 0 if report["ok"] else 1
 
 

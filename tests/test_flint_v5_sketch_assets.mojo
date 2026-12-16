@@ -4,7 +4,7 @@ from std.math import abs, sqrt
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.jobs import JobPool
-from flint.core.math import Mat4, Vec3
+from flint.core.math import Mat4, Quat, Vec3
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
     CookedAssetBundle,
@@ -64,11 +64,15 @@ from flint.physics.plugin import (
 )
 from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.platform.os import close_fd, env_flag, make_dirs, read_bytes, remove_file, write_bytes
+from flint.procedural.biome_scatter import BiomeInstance, BiomeLayerRule, BiomeScatterGraph, BiomeScatterResult
+from flint.procedural.foliage import EcologyBatchRenderer, SpeciesAssetCache
+from flint.procedural.sdf import SdfDcConfig, SdfGraph
+from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.procedural.pbr_catalog import (
     bake_periodic_pbr_maps,
     bake_periodic_pbr_maps_parallel,
 )
-from flint.procedural.shapes import box, sphere
+from flint.procedural.shapes import box, grid, sphere
 from flint.procedural.textures import TexCanvas, mat_pbr
 from test_flint_v5_sketch_hot_reload import _compile_guest_so, _fail_source, _guest_footer_sketch_build, _resolve_mojo_and_env, _write_text
 from flint.render.aaa_foliage_field import (
@@ -80,9 +84,29 @@ from flint.render.aaa_foliage_field import (
 from flint.render.aaa_visbuffer import AAA_IMPOSTOR_MESHLET_SENTINEL
 from flint.render.plugin import MeshRendererComponent, RenderPluginStateResource
 from flint.render.render_world import ScalableRenderer
+from flint.render.stage_material import StageMaterial
 from flint.scene.transform_hierarchy import LocalTransform
+from flint.sketch.behavior import BehaviorScene
 from flint.sketch.stage import Stage3D, StageStateResource
+from flint.sketch.stage_ecology import _EcologyStreamEntry, _update_ecology_stream
 from flint.sketch.guest import Stage3D as GuestStage
+from flint.sketch.kits.ecology import (
+    scatter_biome as kit_scatter_biome,
+    set_foliage_field as kit_set_foliage_field,
+    update_foliage_tramples as kit_update_foliage_tramples,
+)
+from flint.sketch.kits.physics import (
+    add_cloth as kit_add_cloth,
+    add_rope as kit_add_rope,
+    add_xpbd_cloth as kit_add_xpbd_cloth,
+    add_xpbd_rope as kit_add_xpbd_rope,
+    update_cloth as kit_update_cloth,
+    update_rope as kit_update_rope,
+    update_xpbd_cloth as kit_update_xpbd_cloth,
+    update_xpbd_rope as kit_update_xpbd_rope,
+)
+from flint.sketch.kits.procedural import add_sdf as kit_add_sdf
+from flint.sketch.kits.render import set_stylized_lookdev as kit_set_stylized_lookdev
 from flint.sketch.host import SketchHostContext, SketchHostBridgeResource
 from flint.platform.input import InputState
 from flint.studio.creative_panel import CREATIVE_OPT_RAW, CreativePanel
@@ -295,16 +319,16 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
     _ = cloth_comp.cloth.step(Float32(0.016))
     assert_true(host.stage.update_cloth(ch, cloth_comp), "update_cloth must succeed after tear topology change")
 
-    # Guest bridge canonical TearableClothComponent round-trip
+    # Guest bridge canonical TearableClothComponent round-trip via `flint.sketch.kits.physics`
     var g_banner = TearableCloth.create_banner(Vec3(2.0, 3.0, 0.0), Float32(1.0), Float32(1.6), 4, 5)
     var g_cloth_comp = TearableClothComponent(g_banner^)
-    var gch = guest.add_cloth(g_cloth_comp, fabric_mat, name="guest_banner")
+    var gch = kit_add_cloth(guest, g_cloth_comp, fabric_mat, name="guest_banner")
     assert_true(gch >= 0)
     var gce = host.stage.entity_of(gch)
     assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](gce)))
     _ = g_cloth_comp.cloth.slice_segment(Vec3(1.8, 2.2, -0.5), Vec3(3.2, 2.2, 0.5), Float32(0.35))
     _ = g_cloth_comp.cloth.step(Float32(0.016))
-    assert_true(guest.update_cloth(gch, g_cloth_comp))
+    assert_true(kit_update_cloth(guest, gch, g_cloth_comp))
 
     # Direct Stage3D + Guest bridge canonical TearableRopeComponent round-trip + snap update
     var grapple = TearableGrappleRope.create_between(Vec3(0.0, 4.0, 0.0), Vec3(0.0, 1.0, 0.0), 8, Float32(0.05))
@@ -320,26 +344,26 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
 
     var g_rope = TearableGrappleRope.create_between(Vec3(1.0, 4.0, 0.0), Vec3(1.0, 1.0, 0.0), 6, Float32(0.05))
     var g_rope_comp = TearableRopeComponent(g_rope^)
-    var grh = guest.add_rope(g_rope_comp, rope_mat, sides=6, name="guest_rope")
+    var grh = kit_add_rope(guest, g_rope_comp, rope_mat, sides=6, name="guest_rope")
     assert_true(grh >= 0)
     _ = g_rope_comp.rope.slice_segment(Vec3(0.5, 2.5, 0.0), Vec3(1.5, 2.5, 0.0), Float32(0.35))
     _ = g_rope_comp.rope.step(Float32(0.016))
-    assert_true(guest.update_rope(grh, g_rope_comp, sides=6))
+    assert_true(kit_update_rope(guest, grh, g_rope_comp, sides=6))
 
     # Canonical add_xpbd_cloth / add_xpbd_rope forwarding (100% TearableClothComponent / TearableRopeComponent, #043)
     var x_banner = TearableCloth.create_banner(Vec3(-2.0, 3.0, 0.0), Float32(1.0), Float32(1.5), 4, 4)
     var x_cloth = TearableClothComponent(x_banner^)
-    var lch = guest.add_xpbd_cloth(x_cloth, fabric_mat, name="canonical_xpbd_cloth")
+    var lch = kit_add_xpbd_cloth(guest, x_cloth, fabric_mat, name="canonical_xpbd_cloth")
     assert_true(lch >= 0)
     assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](host.stage.entity_of(lch))))
-    assert_true(guest.update_xpbd_cloth(lch, x_cloth))
+    assert_true(kit_update_xpbd_cloth(guest, lch, x_cloth))
 
     var x_rope_raw = TearableGrappleRope.create_between(Vec3(-1.0, 3.0, 0.0), Vec3(-1.0, 1.0, 0.0), 5, Float32(0.04))
     var x_rope = TearableRopeComponent(x_rope_raw^)
-    var lrh = guest.add_xpbd_rope(x_rope, rope_mat, sides=6, name="canonical_xpbd_rope")
+    var lrh = kit_add_xpbd_rope(guest, x_rope, rope_mat, sides=6, name="canonical_xpbd_rope")
     assert_true(lrh >= 0)
     assert_true(Bool(host.stage.app.world.get_ptr[TearableRopeComponent](host.stage.entity_of(lrh))))
-    assert_true(guest.update_xpbd_rope(lrh, x_rope, sides=6))
+    assert_true(kit_update_xpbd_rope(guest, lrh, x_rope, sides=6))
 
     # 1b. #015 Impostor submission always uses AAA_IMPOSTOR_MESHLET_SENTINEL even when secondary asset_idx > 0
     var imp_xforms = List[Mat4]()
@@ -375,23 +399,23 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
     var saved_set_foliage = bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field
     bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field = _mock_v6_set_foliage_field_gpu_ok
     var gpu_mock_guest = GuestStage._borrowed(Int(bridge_mut), Float32(0.016), Float32(0.016))
-    assert_equal(gpu_mock_guest.set_foliage_field(disp, fsys), 7)
+    assert_equal(kit_set_foliage_field(gpu_mock_guest, disp, fsys), 7)
     assert_equal(
         len(gpu_mock_guest._foliage_handles),
         0,
-        "guest.set_foliage_field must skip duplicate CPU _GUEST_SCATTER_CHUNK instances when host upload succeeds (#104)",
+        "kits.ecology.set_foliage_field must skip duplicate CPU _GUEST_SCATTER_CHUNK instances when host upload succeeds (#104)",
     )
     assert_equal(Int(gpu_mock_guest.state_get_i64("__flint_guest_foliage_n", Int64(0))), 0)
     bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field = saved_set_foliage
     # Real bridge call (CPU fallback on headless Tier-0, GPU-only on Vulkan):
-    assert_true(guest.set_foliage_field(disp, fsys) >= 1)
+    assert_true(kit_set_foliage_field(guest, disp, fsys) >= 1)
     if host.stage.uses_vulkan():
         assert_equal(len(guest._foliage_handles), 0)
-    # Construct a fresh `_borrowed` guest wrapper (simulating next frame tick with empty `_foliage_blades`)
+    # Construct a fresh `_borrowed` guest wrapper (simulating next frame tick with empty local handles)
     var next_frame_guest = GuestStage._borrowed(Int(bridge), Float32(0.016), Float32(0.016))
     fsys.trample_stamps.append(TrampleStamp.make(Vec3(0.1, 0.0, 0.1), Float32(1.5), Float32(0.9)))
     var before_trample_updates = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].foliage_trample_updates
-    next_frame_guest.update_foliage_tramples(fsys)
+    kit_update_foliage_tramples(next_frame_guest, fsys)
     ref st_after_tr = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
     assert_equal(st_after_tr.foliage_trample_updates, before_trample_updates + 1)
     assert_equal(st_after_tr.foliage_trample_count, 1)
@@ -1647,6 +1671,172 @@ def test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool
     _ = remove_file(ddc_root + "/m.glb")
 
 
+def test_v23g_ecology_persistent_lod_guest_scatter_biome_and_behavior_parity() raises:
+    # 1. #079 Persistent plant-indexed `_update_ecology_stream`: zero entity despawn/respawn & cached `imp_mid`
+    var stage = Stage3D(width=96, height=64, headless=True, tier=0)
+    var sc = BiomeScatterResult()
+    # Plant 0 at z=20m (starts MESH), Plant 1 at z=60m (starts DISSOLVE), Plant 2 at z=140m (starts IMPOSTOR)
+    sc.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 20.0), Quat.identity(), Vec3(1.0, 1.0, 1.0),
+            0, 0, -1, Vec3(1.1, 0.9, 0.7), Vec3(0.0, 1.0, 0.0), Float32(50.0), Float32(2.5), Float32(1.0), 0,
+        )
+    )
+    sc.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 60.0), Quat.identity(), Vec3(1.0, 1.0, 1.0),
+            0, 0, -1, Vec3(0.8, 1.0, 0.8), Vec3(0.0, 1.0, 0.0), Float32(50.0), Float32(2.5), Float32(1.0), 0,
+        )
+    )
+    sc.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 140.0), Quat.identity(), Vec3(1.0, 1.0, 1.0),
+            0, 0, -1, Vec3(0.6, 0.8, 1.2), Vec3(0.0, 1.0, 0.0), Float32(50.0), Float32(2.5), Float32(1.0), 0,
+        )
+    )
+    var eco = _EcologyStreamEntry(701, "temperate", sc^, EcologyBatchRenderer(), Float32(40.0), Float32(80.0), 42)
+    ref ren = stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+    _update_ecology_stream(eco, Vec3(0.0, 2.0, 0.0), stage.app.world, ren)
+
+    assert_equal(len(eco.plant_entities), 3, "must track 3 persistent plant slots")
+    var ent_count_after_init = stage.app.world.entity_count()
+    var mesh_count_after_init = len(ren.cpu_meshes)
+    var mat_count_after_init = len(ren.materials)
+    assert_true(len(eco.cached_impostor_mids) >= 1 and eco.cached_impostor_mids[0] >= 0, "imp_mid must be cached per species asset")
+    var imp_mid_0 = eco.cached_impostor_mids[0]
+    var leaf_bits_0 = eco.plant_leaf_entities[0].to_bits()
+    var imp_bits_0 = eco.plant_impostor_entities[0].to_bits()
+    var leaf_bits_2 = eco.plant_leaf_entities[2].to_bits()
+    var imp_bits_2 = eco.plant_impostor_entities[2].to_bits()
+
+    # Check initial LOD states: plant 0 MESH (leaf visible, imp hidden), plant 2 IMPOSTOR (leaf hidden, imp visible)
+    assert_true(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_leaf_entities[0]).value()[].visible)
+    assert_false(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_impostor_entities[0]).value()[].visible)
+    assert_false(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_leaf_entities[2]).value()[].visible)
+    assert_true(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_impostor_entities[2]).value()[].visible)
+
+    # Move camera > 2.5m repeatedly (all the way to z=135m so plant 0 becomes IMPOSTOR and plant 2 becomes MESH)
+    var cam_zs: List[Float32] = [Float32(30.0), Float32(75.0), Float32(135.0), Float32(0.0)]
+    for ci in range(len(cam_zs)):
+        _update_ecology_stream(eco, Vec3(0.0, 2.0, cam_zs[ci]), stage.app.world, ren)
+        assert_equal(
+            stage.app.world.entity_count(),
+            ent_count_after_init,
+            "camera move must NOT despawn or respawn ecology entities (#079)",
+        )
+        assert_equal(
+            len(ren.cpu_meshes),
+            mesh_count_after_init,
+            "camera move must NOT re-register imp_mid or leaf/trunk meshes (#079)",
+        )
+        assert_equal(len(ren.materials), mat_count_after_init, "camera move must NOT register new ecology materials")
+        assert_equal(eco.cached_impostor_mids[0], imp_mid_0, "cached imp_mid must remain identical across camera moves")
+        assert_equal(eco.plant_leaf_entities[0].to_bits(), leaf_bits_0, "plant 0 leaf entity must stay persistent")
+        assert_equal(eco.plant_impostor_entities[0].to_bits(), imp_bits_0, "plant 0 impostor entity must stay persistent")
+        assert_equal(eco.plant_leaf_entities[2].to_bits(), leaf_bits_2, "plant 2 leaf entity must stay persistent")
+        assert_equal(eco.plant_impostor_entities[2].to_bits(), imp_bits_2, "plant 2 impostor entity must stay persistent")
+        if cam_zs[ci] > Float32(130.0):
+            # At z=135m: plant 0 (z=20m, dist=115m > 80m) is now IMPOSTOR; plant 2 (z=140m, dist=5m < 40m) is now MESH!
+            assert_false(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_leaf_entities[0]).value()[].visible)
+            assert_true(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_impostor_entities[0]).value()[].visible)
+            assert_true(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_leaf_entities[2]).value()[].visible)
+            assert_false(stage.app.world.get_ptr[MeshRendererComponent](eco.plant_impostor_entities[2]).value()[].visible)
+
+    # Verify canonical `SpeciesAssetCache.get_or_build` builds species impostor atlas without deleted test-only baker
+    var scache = SpeciesAssetCache()
+    var aidx = scache.get_or_build("temperate", 0, 1, 42)
+    assert_true(aidx >= 0 and scache.assets[aidx].impostor_dim > 0 and len(scache.assets[aidx].impostor_rgba) > 0)
+    stage.app.shutdown()
+
+    # 2. #104 Guest serialized `scatter_biome` feeding host `_EcologyStreamEntry` with preserved params
+    var host = SketchHostContext(width=96, height=64, headless=True, tier=0)
+    host._sync_bridge_addr()
+    var bridge = host.stage.app.resources.get_ptr[SketchHostBridgeResource]().value()
+    var guest = GuestStage._borrowed(Int(bridge), 0, 0)
+    var surf = grid(Float32(40.0), Float32(40.0), 4, 4)
+    var graph = BiomeScatterGraph(seed=91)
+    var rule = BiomeLayerRule.make("boreal_spruce", 0, target_count=6, exclusion_radius=Float32(2.0))
+    _ = graph.add_layer(rule^)
+    var lmeshes = List[NativeMesh]()
+    lmeshes.append(box(Float32(1.0), Float32(3.0), Float32(1.0)))
+    var lmats = List[StageMaterial]()
+    lmats.append(StageMaterial.pbr(Vec3(0.22, 0.42, 0.25), roughness=Float32(0.75)))
+    var sb = kit_scatter_biome(
+        guest,
+        graph,
+        surf,
+        lmeshes,
+        lmats,
+        biome_name="boreal",
+        mesh_dist_m=Float32(55.0),
+        dissolve_dist_m=Float32(95.0),
+        seed=1337,
+    )
+    assert_equal(len(sb[0]), 1, "guest scatter_biome must return 1 stream root handle")
+    assert_true(sb[0][0] >= 0, "guest scatter_biome must return valid _EcologyStreamEntry handle")
+    ref st_sb = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_equal(len(st_sb.ecology_streams), 1, "guest scatter_biome must populate host _EcologyStreamEntry")
+    assert_equal(st_sb.ecology_streams[0].biome_name, "boreal", "guest scatter_biome must preserve biome_name")
+    assert_equal(st_sb.ecology_streams[0].mesh_dist_m, Float32(55.0), "guest scatter_biome must preserve mesh_dist_m")
+    assert_equal(st_sb.ecology_streams[0].dissolve_dist_m, Float32(95.0), "guest scatter_biome must preserve dissolve_dist_m")
+    assert_equal(st_sb.ecology_streams[0].seed, 1337, "guest scatter_biome must preserve seed")
+    assert_true(len(st_sb.ecology_streams[0].plant_entities) > 0)
+
+    # 3. #104 `StageObjects.find(name, index)`, `Stage3D.find(name, index)`, `GuestStage.find(name, index)`
+    #    & full `BehaviorScene[False]` parity (`find`, `set_surface`, `crossfade_clip`, `seek_clip`, `set_clip_rate`, `orbit_controls`)
+    var bm = mat_pbr(Vec3(0.25, 0.55, 0.85), roughness=Float32(0.65), metallic=Float32(0.10))
+    var b0 = host.stage.add(box(1.0, 1.0, 1.0), bm, pos=Vec3(-2.0, 0.0, 0.0), name="beacon")
+    var b1 = host.stage.add(box(1.0, 1.0, 1.0), bm, pos=Vec3(0.0, 0.0, 0.0), name="beacon")
+    var b2 = host.stage.add(box(1.0, 1.0, 1.0), bm, pos=Vec3(2.0, 0.0, 0.0), name="beacon")
+    assert_equal(host.stage.find("beacon", 0), b0)
+    assert_equal(host.stage.find("beacon", 1), b1)
+    assert_equal(host.stage.find("beacon", 2), b2)
+    assert_equal(host.stage.find("beacon", 3), -1)
+    assert_equal(host.stage.find("beacon", -1), -1)
+    assert_equal(guest.find("beacon", 0), b0)
+    assert_equal(guest.find("beacon", 1), b1)
+    assert_equal(guest.find("beacon", 2), b2)
+    assert_equal(guest.find("beacon", 3), -1)
+
+    var scene = BehaviorScene[False].native(host.stage)
+    assert_equal(scene.find("beacon", 0), b0)
+    assert_equal(scene.find("beacon", 1), b1)
+    assert_equal(scene.find("beacon", 2), b2)
+    assert_equal(scene.find("beacon", 3), -1)
+
+    # `set_surface` updates roughness & metallic while preserving base_color
+    scene.set_surface(b1, Float32(0.22), Float32(0.88))
+    ref mr_b1 = host.stage.app.world.get_ptr[MeshRendererComponent](host.stage.entity_of(b1)).value()[unsafe_offset=0]
+    ref ren_h = host.stage.app.resources.get_ptr[ScalableRenderer]().value()[unsafe_offset=0]
+    ref mat_b1 = ren_h.materials[mr_b1.material_id]
+    assert_true(abs(mat_b1.roughness - Float32(0.22)) < Float32(1e-4), "BehaviorScene.set_surface must update roughness")
+    assert_true(abs(mat_b1.metallic - Float32(0.88)) < Float32(1e-4), "BehaviorScene.set_surface must update metallic")
+    assert_true(abs(mat_b1.base_color.z - Float32(0.85)) < Float32(1e-4), "BehaviorScene.set_surface must preserve base_color")
+
+    # `orbit_controls` forwards to `Stage3D.set_camera_controls`
+    scene.orbit_controls(False)
+    assert_false(host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].camera_controls)
+    scene.orbit_controls(True)
+    assert_true(host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].camera_controls)
+
+    # `crossfade_clip`, `seek_clip`, `set_clip_rate` drive loaded GLB clip via BehaviorScene[False]
+    var hero = host.stage.load_model("examples/test_harness_game/assets/chars/hero.glb")
+    assert_true(hero >= 0)
+    assert_true(scene.crossfade_clip(hero, "Run", Float32(0.15), True))
+    assert_true(scene.seek_clip(hero, Float32(0.25)))
+    assert_true(abs(host.stage.clip_time(hero) - Float32(0.25)) < Float32(0.02))
+    assert_true(scene.set_clip_rate(hero, Float32(1.5)))
+    assert_false(scene.crossfade_clip(hero, "nonexistent_clip", Float32(0.1)))
+    # Verify `kits.procedural` & `kits.render` smoke over guest bridge
+    var sdf_g = SdfGraph()
+    _ = sdf_g.sphere(Float32(1.0), Vec3(0.0, 0.0, 0.0))
+    var sdf_h = kit_add_sdf(guest, sdf_g, SdfDcConfig.default(Vec3(-1.5, -1.5, -1.5), Vec3(1.5, 1.5, 1.5), 6), bm, name="kit_sdf")
+    assert_true(sdf_h >= 0, "kits.procedural.add_sdf must return valid handle")
+    var lcfg = StylizedLookdevConfig()
+    kit_set_stylized_lookdev(guest, lcfg)
+    host.shutdown()
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -1685,4 +1875,5 @@ def main() raises:
     test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph()
     test_v20f_bulk_cook_cache_incremental_flpk_and_edgebreaker_default()
     test_v21f_draco_morphed_seams_8bone_edgebreaker_default_and_zero_nested_pool()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB, bulk .flcook/incremental .flpk, Edgebreaker default, Draco morphed seams/8-bone & zero nested JobPool")
+    test_v23g_ecology_persistent_lod_guest_scatter_biome_and_behavior_parity()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB, bulk .flcook/incremental .flpk, Edgebreaker default, Draco morphed seams/8-bone, zero nested JobPool, v23-G persistent ecology LOD/dissolve, serialized guest scatter_biome & BehaviorScene parity")

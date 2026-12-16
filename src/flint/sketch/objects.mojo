@@ -63,12 +63,17 @@ struct StageObjects(Movable):
             matches.insert(at, handle)
             self.handles_by_name[name] = matches^
 
-    def find(self, world: World, name: String) -> Int:
+    def find(self, world: World, name: String, index: Int = 0) -> Int:
+        if index < 0:
+            return -1
         try:
             ref matches = self.handles_by_name[name]
+            var seen = 0
             for h in matches:
                 if world.is_alive(self.entities_by_handle.get(h, NULL_ENTITY)):
-                    return h
+                    if seen == index:
+                        return h
+                    seen += 1
         except:
             return -1
         return -1
