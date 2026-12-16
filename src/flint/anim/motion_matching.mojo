@@ -18,17 +18,14 @@ from std.math import sqrt, min, max, abs, floor, isfinite
 from flint.core.detmath import det_sin, det_cos, det_atan2, PI
 from flint.core.math import Vec3, Quat
 from flint.assets.model import NativeModel
-from flint.anim.animator import Animator
-from flint.anim.inertialize import spring_damper_exact_f32, spring_damper_exact_vec3
-from flint.anim.mm_controller import MmController, MmInput
+from flint.anim.mm_controller import MmController, MmInput, MotionMatchFootLock
 from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_FPS, mm_fk_velocity
-from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw, mm_yaw_quat
+from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw
 from flint.anim.pose import Pose, SkeletonInstance, sample_pose, det_quat_to_scaled_angle
 from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
 from flint.physics.character import CharacterController
 from flint.physics.world import PhysicsWorld
 
-comptime MM_BACKEND_SIMD8_DB: Int = 0
 comptime MM_BACKEND_LMM: Int = 1
 comptime MM_BACKEND_MM_DB: Int = 2
 
@@ -858,554 +855,23 @@ struct MotionDatabase(Copyable, Movable):
 
 
 # =========================================================================
-# Live Runtime `MotionMatchingController` & ECS Component
+# Unified ECS `MotionMatchingComponent` (One-Path `MmController` / `MmDatabase`)
 # =========================================================================
-
-@fieldwise_init
-struct MotionMatchFootLock(Copyable, ImplicitlyCopyable, Movable):
-    var hip_node: Int
-    var knee_node: Int
-    var ankle_node: Int
-    var toe_node: Int
-    var locked: Bool
-    var locked_pos_model: Vec3
-    var locked_pos_world: Vec3
-    var lock_weight: Float32
-    var prev_pos_model: Vec3
-    var prev_pos_world: Vec3
-    var has_prev: Bool
-
-    @staticmethod
-    def make(hip: Int, knee: Int, ankle: Int, toe: Int = -1) -> Self:
-        return Self(
-            hip_node=hip,
-            knee_node=knee,
-            ankle_node=ankle,
-            toe_node=toe,
-            locked=False,
-            locked_pos_model=Vec3(),
-            locked_pos_world=Vec3(),
-            lock_weight=Float32(0.0),
-            prev_pos_model=Vec3(),
-            prev_pos_world=Vec3(),
-            has_prev=False,
-        )
-
-
-struct MotionMatchingController(Copyable, Movable):
-    """Live runtime Motion Matching locomotion controller:
-    - Critically-damped spring trajectory predictor synthesizing `+200/+400/+800ms`
-      local positions and facing angles from desired velocity & heading.
-    - Live `SkeletonInstance` pose-feature extractor (foot positions/velocities,
-      hip linear & angular velocity).
-    - Configurable search cadence, cost weights, direct clip-hopping with Bollo
-      quintic inertialization, and two-bone foot-contact locking."""
-    var hip_node: Int
-    var left_foot_node: Int
-    var right_foot_node: Int
-    var left_leg: MotionMatchFootLock
-    var right_leg: MotionMatchFootLock
-    var enable_foot_lock: Bool
-    var foot_lock_speed_thresh: Float32
-    var foot_lock_max_height: Float32
-    var search_interval_s: Float32
-    var search_timer: Float32
-    var continuing_bias: Float32
-    var exclude_window: Float32
-    var inertial_halflife: Float32
-    var vel_halflife: Float32
-    var rot_halflife: Float32
-    var stance_tag: Int
-    var current_vel_world: Vec3
-    var current_acc_world: Vec3
-    var current_facing_rad: Float32
-    var current_ang_vel_y: Float32
-    var current_clip: Int
-    var current_time: Float32
-    var last_matched_frame: Int
-    var last_query: MotionFeature
-    var hops_count: Int
-    var searches_count: Int
-    var stride_warp_scale: Float32
-    var _prev_hip_pos: Vec3
-    var _prev_hip_yaw: Float32
-    var _has_prev_pose: Bool
-
-    def __init__(
-        out self,
-        hip_node: Int = 0,
-        left_foot_node: Int = -1,
-        right_foot_node: Int = -1,
-    ):
-        self.hip_node = hip_node
-        self.left_foot_node = left_foot_node
-        self.right_foot_node = right_foot_node
-        self.left_leg = MotionMatchFootLock.make(-1, -1, left_foot_node)
-        self.right_leg = MotionMatchFootLock.make(-1, -1, right_foot_node)
-        self.enable_foot_lock = True
-        self.foot_lock_speed_thresh = Float32(0.35)
-        self.foot_lock_max_height = Float32(0.16)
-        self.search_interval_s = Float32(0.08)
-        self.search_timer = Float32(1.0)
-        self.continuing_bias = Float32(0.08)
-        self.exclude_window = Float32(0.12)
-        self.inertial_halflife = Float32(0.08)
-        self.vel_halflife = Float32(0.20)
-        self.rot_halflife = Float32(0.16)
-        self.stance_tag = STANCE_GROUND
-        self.current_vel_world = Vec3()
-        self.current_acc_world = Vec3()
-        self.current_facing_rad = Float32(0.0)
-        self.current_ang_vel_y = Float32(0.0)
-        self.current_clip = -1
-        self.current_time = Float32(0.0)
-        self.last_matched_frame = -1
-        self.last_query = MotionFeature()
-        self.hops_count = 0
-        self.searches_count = 0
-        self.stride_warp_scale = Float32(1.0)
-        self._prev_hip_pos = Vec3()
-        self._prev_hip_yaw = Float32(0.0)
-        self._has_prev_pose = False
-
-    def configure_legs(
-        mut self,
-        l_hip: Int,
-        l_knee: Int,
-        l_ankle: Int,
-        r_hip: Int,
-        r_knee: Int,
-        r_ankle: Int,
-    ):
-        self.left_foot_node = l_ankle
-        self.right_foot_node = r_ankle
-        self.left_leg = MotionMatchFootLock.make(l_hip, l_knee, l_ankle)
-        self.right_leg = MotionMatchFootLock.make(r_hip, r_knee, r_ankle)
-
-    def predict_trajectory(
-        self,
-        desired_vel_world: Vec3,
-        desired_facing_rad: Float32,
-        mut out_feature: MotionFeature,
-    ):
-        """Synthesizes `+200/+400/+800ms` root-local trajectory positions & facing angles
-        by integrating critically damped springs (`spring_damper_exact_*`)."""
-        var cur_yaw = self.current_facing_rad
-        var cy = det_cos(-cur_yaw)
-        var sy = det_sin(-cur_yaw)
-
-        var sim_pos = Vec3()
-        var sim_vel = self.current_vel_world
-        var sim_acc = self.current_acc_world
-        var sim_yaw = Float32(0.0)
-        var sim_ang_v = self.current_ang_vel_y
-        var target_rel_yaw = _wrap_signed_angle(desired_facing_rad - cur_yaw)
-
-        # Integrate in 50ms substeps up to 800ms (16 steps)
-        comptime SUB_DT: Float32 = 0.05
-        for step_i in range(1, 17):
-            var sv = spring_damper_exact_vec3(sim_vel, sim_acc, desired_vel_world, self.vel_halflife, SUB_DT)
-            sim_vel = sv[0]
-            sim_acc = sv[1]
-            sim_pos = sim_pos + sim_vel * SUB_DT
-
-            var sr = spring_damper_exact_f32(sim_yaw, sim_ang_v, target_rel_yaw, self.rot_halflife, SUB_DT)
-            sim_yaw = sr[0]
-            sim_ang_v = sr[1]
-
-            if step_i == 4 or step_i == 8 or step_i == 16:
-                var lp = Vec3(
-                    sim_pos.x * cy + sim_pos.z * sy,
-                    sim_pos.y,
-                    -sim_pos.x * sy + sim_pos.z * cy,
-                )
-                var ry = _wrap_signed_angle(sim_yaw)
-                if step_i == 4:
-                    out_feature.traj_pos_200 = lp
-                    out_feature.traj_facing_200 = ry
-                elif step_i == 8:
-                    out_feature.traj_pos_400 = lp
-                    out_feature.traj_facing_400 = ry
-                else:
-                    out_feature.traj_pos_800 = lp
-                    out_feature.traj_facing_800 = ry
-
-    def extract_live_feature(
-        mut self,
-        skel: SkeletonInstance,
-        dt: Float32,
-        mut out_feature: MotionFeature,
-    ):
-        """Extracts root-heading-local foot positions/velocities and hip linear/angular
-        velocity directly from the live `SkeletonInstance`."""
-        out_feature.stance_tag = self.stance_tag
-        if skel.node_count == 0:
-            return
-        var hip = self.hip_node if (self.hip_node >= 0 and self.hip_node < skel.node_count) else 0
-        var p_hip = skel.global_position(hip)
-        var q_hip = skel.global_rotation(hip)
-        var fwd = q_hip.rotate(Vec3(0.0, 0.0, 1.0))
-        var yaw = det_atan2(fwd.x, fwd.z) if (fwd.x * fwd.x + fwd.z * fwd.z > Float32(1.0e-8)) else Float32(0.0)
-        var cy = det_cos(-yaw)
-        var sy = det_sin(-yaw)
-        var inv_dt = Float32(1.0) / max(Float32(1.0e-4), dt)
-
-        if self.left_foot_node >= 0 and self.left_foot_node < skel.node_count:
-            var pl = skel.global_position(self.left_foot_node) - p_hip
-            var l_local = Vec3(pl.x * cy + pl.z * sy, pl.y, -pl.x * sy + pl.z * cy)
-            if self.left_leg.has_prev:
-                out_feature.left_foot_vel = (l_local - self.left_leg.prev_pos_model) * inv_dt
-            else:
-                out_feature.left_foot_vel = Vec3()
-            out_feature.left_foot_pos = l_local
-
-        if self.right_foot_node >= 0 and self.right_foot_node < skel.node_count:
-            var pr = skel.global_position(self.right_foot_node) - p_hip
-            var r_local = Vec3(pr.x * cy + pr.z * sy, pr.y, -pr.x * sy + pr.z * cy)
-            if self.right_leg.has_prev:
-                out_feature.right_foot_vel = (r_local - self.right_leg.prev_pos_model) * inv_dt
-            else:
-                out_feature.right_foot_vel = Vec3()
-            out_feature.right_foot_pos = r_local
-
-        var ctrl_vel_local = Vec3(
-            self.current_vel_world.x * cy + self.current_vel_world.z * sy,
-            self.current_vel_world.y,
-            -self.current_vel_world.x * sy + self.current_vel_world.z * cy,
-        )
-        if self._has_prev_pose:
-            var vh_w = (p_hip - self._prev_hip_pos) * inv_dt
-            var vh_local = Vec3(vh_w.x * cy + vh_w.z * sy, vh_w.y, -vh_w.x * sy + vh_w.z * cy)
-            # Never double-count root-motion velocity with controller velocity: use measured
-            # skeleton hip velocity when the skeleton moves horizontally, else controller velocity.
-            var has_skel_xz = vh_local.x * vh_local.x + vh_local.z * vh_local.z > Float32(1.0e-4)
-            out_feature.hip_vel = Vec3(
-                vh_local.x if has_skel_xz else ctrl_vel_local.x,
-                vh_local.y if abs(vh_local.y) > Float32(1.0e-4) else ctrl_vel_local.y,
-                vh_local.z if has_skel_xz else ctrl_vel_local.z,
-            )
-            var dyaw = _wrap_signed_angle(yaw - self._prev_hip_yaw) * inv_dt
-            var eff_ang_y = dyaw if abs(dyaw) > Float32(1.0e-4) else self.current_ang_vel_y
-            out_feature.ang_vel = Vec3(Float32(0.0), eff_ang_y, Float32(0.0))
-        else:
-            out_feature.hip_vel = ctrl_vel_local
-            out_feature.ang_vel = Vec3(Float32(0.0), self.current_ang_vel_y, Float32(0.0))
-
-        self._prev_hip_pos = p_hip
-        self._prev_hip_yaw = yaw
-        self._has_prev_pose = True
-
-    @staticmethod
-    def _apply_foot_lock(
-        mut leg: MotionMatchFootLock,
-        speed_thresh: Float32,
-        max_height: Float32,
-        mut skel: SkeletonInstance,
-        model: NativeModel,
-        dt: Float32,
-        ground_y_model: Float32,
-        root_pos_world: Vec3 = Vec3(),
-        root_rot_world: Quat = Quat.identity(),
-        contact_hint: Int = -1,
-    ):
-        """World-space contact-tagged foot lock with root-heading-aligned knee pole."""
-        if leg.ankle_node < 0 or leg.ankle_node >= skel.node_count:
-            return
-        var q_root = root_rot_world.normalized()
-        var q_root_inv = q_root.conjugate()
-        var ankle_model = skel.global_position(leg.ankle_node)
-        var ankle_world = root_pos_world + q_root.rotate(ankle_model)
-        var pin_model = ankle_model
-        if leg.toe_node >= 0 and leg.toe_node < skel.node_count:
-            var toe_model = skel.global_position(leg.toe_node)
-            if toe_model.y < ankle_model.y:
-                pin_model = Vec3(ankle_model.x, toe_model.y, ankle_model.z)
-        var speed = Float32(0.0)
-        if leg.has_prev and dt > Float32(1.0e-5):
-            speed = (ankle_world - leg.prev_pos_world).length() / dt
-        var near_ground = pin_model.y <= ground_y_model + max_height
-        var want_lock = (contact_hint == 1) if contact_hint >= 0 else (near_ground and speed <= speed_thresh)
-        if want_lock and not leg.locked:
-            leg.locked = True
-            var lock_m = Vec3(ankle_model.x, max(ground_y_model, ankle_model.y), ankle_model.z)
-            leg.locked_pos_model = lock_m
-            leg.locked_pos_world = root_pos_world + q_root.rotate(lock_m)
-        elif not want_lock:
-            leg.locked = False
-
-        var target_w = Float32(1.0) if leg.locked else Float32(0.0)
-        var step_w = min(Float32(1.0), dt / Float32(0.06))
-        if leg.lock_weight < target_w:
-            leg.lock_weight = min(target_w, leg.lock_weight + step_w)
-        else:
-            leg.lock_weight = max(target_w, leg.lock_weight - step_w)
-
-        if leg.lock_weight > Float32(0.01) and leg.hip_node >= 0 and leg.knee_node >= 0:
-            # Project world-space pinned foot back into current model frame so moving root stays planted
-            var target_model = q_root_inv.rotate(leg.locked_pos_world - root_pos_world)
-            leg.locked_pos_model = target_model
-            var hip_q = skel.global_rotation(leg.hip_node)
-            var knee_fwd = hip_q.rotate(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)))
-            if knee_fwd.length_squared() < Float32(1.0e-5):
-                knee_fwd = Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
-            else:
-                knee_fwd = knee_fwd.normalized()
-            var pole = skel.global_position(leg.knee_node) + knee_fwd * Float32(0.25)
-            skel.solve_two_bone(
-                leg.hip_node,
-                leg.knee_node,
-                leg.ankle_node,
-                target_model,
-                pole,
-                model,
-                leg.lock_weight,
-            )
-        var post_model = skel.global_position(leg.ankle_node)
-        leg.prev_pos_model = post_model
-        leg.prev_pos_world = root_pos_world + q_root.rotate(post_model)
-        leg.has_prev = True
-
-    @staticmethod
-    def _raycast_leg_ground_y(
-        leg: MotionMatchFootLock,
-        skel: SkeletonInstance,
-        root_pos_world: Vec3,
-        root_rot_world: Quat,
-        fallback_ground_y_model: Float32,
-        phys_addr: Int,
-        ignore_body_id: Int = -1,
-    ) -> Float32:
-        """Casts a world-space vertical terrain ray above the foot ankle and converts the
-        hit height back into model-space Y."""
-        if phys_addr == 0 or leg.ankle_node < 0 or leg.ankle_node >= skel.node_count:
-            return fallback_ground_y_model
-        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=phys_addr)[unsafe_offset=0]
-        var q_root = root_rot_world.normalized()
-        var ankle_m = skel.global_position(leg.ankle_node)
-        var ankle_w = root_pos_world + q_root.rotate(ankle_m)
-        var ray_orig = Vec3(ankle_w.x, ankle_w.y + Float32(0.55), ankle_w.z)
-        var hit = phys.raycast(
-            ray_orig, Vec3(Float32(0.0), Float32(-1.0), Float32(0.0)), Float32(1.8), ignore_body_id=ignore_body_id
-        )
-        if hit.hit:
-            var local_hit = q_root.conjugate().rotate(hit.point - root_pos_world)
-            return local_hit.y
-        return fallback_ground_y_model
-
-    @staticmethod
-    def _apply_spatial_stride_warp(
-        leg: MotionMatchFootLock,
-        hip_node: Int,
-        stride_scale: Float32,
-        travel_dir_model: Vec3,
-        in_contact: Bool,
-        mut skel: SkeletonInstance,
-        model: NativeModel,
-    ):
-        """Warps horizontal foot stride offset along `travel_dir_model` relative to `hip_node`
-        via analytic 2-bone IK so foot displacement physically matches KCC velocity."""
-        if (
-            in_contact
-            or abs(stride_scale - Float32(1.0)) <= Float32(0.02)
-            or leg.hip_node < 0
-            or leg.knee_node < 0
-            or leg.ankle_node < 0
-            or leg.ankle_node >= skel.node_count
-        ):
-            return
-        var dir_len2 = travel_dir_model.x * travel_dir_model.x + travel_dir_model.z * travel_dir_model.z
-        if dir_len2 < Float32(1.0e-5):
-            return
-        var inv_dl = Float32(1.0) / sqrt(dir_len2)
-        var dir_h = Vec3(travel_dir_model.x * inv_dl, Float32(0.0), travel_dir_model.z * inv_dl)
-        var pivot_idx = hip_node if (hip_node >= 0 and hip_node < skel.node_count) else leg.hip_node
-        var p_hip = skel.global_position(pivot_idx)
-        var p_ank = skel.global_position(leg.ankle_node)
-        var rel = p_ank - p_hip
-        var along = rel.x * dir_h.x + rel.z * dir_h.z
-        var delta_along = along * (stride_scale - Float32(1.0))
-        if abs(delta_along) <= Float32(1.0e-4):
-            return
-        var target = Vec3(p_ank.x + dir_h.x * delta_along, p_ank.y, p_ank.z + dir_h.z * delta_along)
-        var hip_q = skel.global_rotation(leg.hip_node)
-        var knee_fwd = hip_q.rotate(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)))
-        if knee_fwd.length_squared() < Float32(1.0e-5):
-            knee_fwd = Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
-        else:
-            knee_fwd = knee_fwd.normalized()
-        var pole = skel.global_position(leg.knee_node) + knee_fwd * Float32(0.25)
-        skel.solve_two_bone(
-            leg.hip_node,
-            leg.knee_node,
-            leg.ankle_node,
-            target,
-            pole,
-            model,
-            Float32(1.0),
-        )
-
-    def update(
-        mut self,
-        db: MotionDatabase,
-        mut animator: Animator,
-        mut skel: SkeletonInstance,
-        model: NativeModel,
-        handle: Int,
-        desired_vel_world: Vec3,
-        desired_facing_rad: Float32,
-        dt: Float32,
-        ground_y_model: Float32 = Float32(0.0),
-        force_search: Bool = False,
-        tick_animator: Bool = True,
-        root_pos_world: Vec3 = Vec3(),
-        root_rot_world: Quat = Quat.identity(),
-        left_contact_hint: Int = -1,
-        right_contact_hint: Int = -1,
-        phys_addr: Int = 0,
-        ignore_body_id: Int = -1,
-        spatial_stride_warp: Bool = False,
-        stride_vel_world: Vec3 = Vec3(),
-        use_stride_vel: Bool = False,
-    ) -> Bool:
-        """Runs one live Motion Matching tick:
-        1. Advances velocity/facing springs and search timer using `desired_vel_world` (player stick intent).
-        2. Predicts future trajectory from `desired_vel_world` + extracts live skeleton pose features.
-        3. Queries unified SIMD8 `MmDatabase.search_unified` (via `MotionDatabase.query_inertial`) and
-           triggers direct clip-hopping with Bollo quintic inertialization inside `Animator`.
-        4. Evaluates `Animator` into `skel`, computes stride-warp strictly from `stride_vel_world`
-           (KCC velocity when coupled, else `desired_vel_world`), and applies world-space foot locking.
-        Returns `True` if a clip/time hop occurred on this tick."""
-        var safe_dt = max(Float32(1.0e-5), dt)
-        var actual_stride_vel = stride_vel_world if use_stride_vel else desired_vel_world
-        var sv = spring_damper_exact_vec3(
-            self.current_vel_world, self.current_acc_world, desired_vel_world, self.vel_halflife, safe_dt
-        )
-        self.current_vel_world = sv[0]
-        self.current_acc_world = sv[1]
-
-        var rel_target = _wrap_signed_angle(desired_facing_rad - self.current_facing_rad)
-        var sr = spring_damper_exact_f32(Float32(0.0), self.current_ang_vel_y, rel_target, self.rot_halflife, safe_dt)
-        self.current_facing_rad = _wrap_signed_angle(self.current_facing_rad + sr[0])
-        self.current_ang_vel_y = sr[1]
-
-        self.search_timer += safe_dt
-        var hopped = False
-
-        if db.count() > 0 and (force_search or self.current_clip < 0 or self.search_timer >= self.search_interval_s):
-            self.search_timer = Float32(0.0)
-            var query = MotionFeature()
-            self.extract_live_feature(skel, safe_dt, query)
-            self.predict_trajectory(desired_vel_world, desired_facing_rad, query)
-            self.last_query = query
-
-            var cont_idx = db.continuation_frame(self.current_clip, self.current_time, self.exclude_window)
-            var best_idx = db.query_inertial(
-                query,
-                self.current_clip,
-                self.current_time,
-                self.continuing_bias,
-                self.exclude_window,
-            )
-            self.searches_count += 1
-            if best_idx >= 0 and best_idx < db.count():
-                ref chosen = db.frames[best_idx]
-                self.last_matched_frame = best_idx
-                # Compute stride-warp ratio strictly from actual KCC/stride speed vs matched frame speed
-                var stride_spd = sqrt(actual_stride_vel.x * actual_stride_vel.x + actual_stride_vel.z * actual_stride_vel.z)
-                var clip_spd = sqrt(
-                    chosen.feature.hip_vel.x * chosen.feature.hip_vel.x
-                    + chosen.feature.hip_vel.z * chosen.feature.hip_vel.z
-                )
-                if clip_spd > Float32(0.25) and stride_spd > Float32(0.10):
-                    self.stride_warp_scale = max(Float32(0.65), min(Float32(1.45), stride_spd / clip_spd))
-                else:
-                    self.stride_warp_scale = Float32(1.0)
-                var is_hop = (
-                    self.current_clip < 0
-                    or best_idx != cont_idx
-                    and (chosen.clip_index != self.current_clip or abs(chosen.time_seconds - self.current_time) > self.exclude_window)
-                )
-                if is_hop:
-                    self.current_clip = chosen.clip_index
-                    self.current_time = chosen.time_seconds
-                    animator.request_direct_clip_hop(
-                        chosen.clip_index, chosen.time_seconds, self.inertial_halflife
-                    )
-                    self.hops_count += 1
-                    hopped = True
-
-        if tick_animator:
-            animator.update(model, handle, safe_dt)
-        elif hopped:
-            # Animator was already ticked by `_sys_anim_update`; re-sample the hopped pose
-            # without advancing animation clocks a second time.
-            animator.evaluate_paused(model, handle)
-
-        if animator.override_active:
-            self.current_clip = animator.override_clip
-            self.current_time = animator.clip_time
-        else:
-            self.current_clip = animator.clip_of_state()
-            self.current_time = animator.clip_time
-
-        animator.apply_to_skeleton(skel, model)
-        if spatial_stride_warp and abs(self.stride_warp_scale - Float32(1.0)) > Float32(0.02):
-            var travel_m = root_rot_world.normalized().conjugate().rotate(actual_stride_vel)
-            Self._apply_spatial_stride_warp(
-                self.left_leg, self.hip_node, self.stride_warp_scale, travel_m, left_contact_hint == 1, skel, model
-            )
-            Self._apply_spatial_stride_warp(
-                self.right_leg, self.hip_node, self.stride_warp_scale, travel_m, right_contact_hint == 1, skel, model
-            )
-        if self.enable_foot_lock:
-            var l_gy = Self._raycast_leg_ground_y(
-                self.left_leg, skel, root_pos_world, root_rot_world, ground_y_model, phys_addr, ignore_body_id
-            )
-            var r_gy = Self._raycast_leg_ground_y(
-                self.right_leg, skel, root_pos_world, root_rot_world, ground_y_model, phys_addr, ignore_body_id
-            )
-            Self._apply_foot_lock(
-                self.left_leg,
-                self.foot_lock_speed_thresh,
-                self.foot_lock_max_height,
-                skel,
-                model,
-                safe_dt,
-                l_gy,
-                root_pos_world,
-                root_rot_world,
-                left_contact_hint,
-            )
-            Self._apply_foot_lock(
-                self.right_leg,
-                self.foot_lock_speed_thresh,
-                self.foot_lock_max_height,
-                skel,
-                model,
-                safe_dt,
-                r_gy,
-                root_pos_world,
-                root_rot_world,
-                right_contact_hint,
-            )
-        return hopped
 
 
 struct MotionMatchingComponent(Component, Copyable, Movable):
-    """Unified ECS Motion Matching component supporting selectable backends:
-    - `MM_BACKEND_SIMD8_DB` (default): SIMD8 SoA `MotionDatabase` (backed by unified `MmDatabase`)
-      + `MotionMatchingController` driving `Animator` with Bollo quintic inertialization.
-    - `MM_BACKEND_LMM` / `MM_BACKEND_MM_DB`: Holden SIGGRAPH 2020 `MmController` + `LmmNetworks`
-      decompressor/stepper/projector with KCC clamping, terrain-raycast foot locking, and
-      spatial foot-stride warping writing directly into `SkeletonInstance`."""
+    """Unified one-path ECS Motion Matching component (#048) driven exclusively by
+    `MmController` + `MmDatabase` (`MM_BACKEND_MM_DB` default, or `MM_BACKEND_LMM` with
+    `LmmNetworks`), featuring KCC clamping, terrain-raycast foot locking, and spatial
+    foot-stride warping directly on `MmController`."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.MotionMatchingComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
 
     var backend: Int
-    var controller: MotionMatchingController
-    var database: MotionDatabase
     var lmm_controllers: List[MmController]  # 0 or 1 active MmController (+ optional LmmNetworks)
     var lmm_bone_to_node: List[Int]          # maps MmDatabase bone index -> NativeModel node index
+    var stance_tag: Int
+    var stance_mismatch_cost: Float32
     var desired_vel_world: Vec3
     var desired_facing_rad: Float32
     var ground_y_model: Float32
@@ -1416,11 +882,11 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
     var last_leg_ground_y: Array[Float32, 2]
 
     def __init__(out self):
-        self.backend = MM_BACKEND_SIMD8_DB
-        self.controller = MotionMatchingController()
-        self.database = MotionDatabase()
+        self.backend = MM_BACKEND_MM_DB
         self.lmm_controllers = List[MmController]()
         self.lmm_bone_to_node = List[Int]()
+        self.stance_tag = STANCE_GROUND
+        self.stance_mismatch_cost = Float32(100.0)
         self.desired_vel_world = Vec3()
         self.desired_facing_rad = Float32(0.0)
         self.ground_y_model = Float32(0.0)
@@ -1432,10 +898,10 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.backend = copy.backend
-        self.controller = copy.controller.copy()
-        self.database = copy.database.copy()
         self.lmm_controllers = copy.lmm_controllers.copy()
         self.lmm_bone_to_node = copy.lmm_bone_to_node.copy()
+        self.stance_tag = copy.stance_tag
+        self.stance_mismatch_cost = copy.stance_mismatch_cost
         self.desired_vel_world = copy.desired_vel_world
         self.desired_facing_rad = copy.desired_facing_rad
         self.ground_y_model = copy.ground_y_model
@@ -1454,16 +920,15 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         """Attaches an `MmController` (with or without `LmmNetworks`) as the unified backend."""
         ctrl.lmm_enabled = use_lmm and ctrl.has_networks()
         if ctrl.query_stance < 0 and len(ctrl.db.frame_stances) == ctrl.db.nframes and ctrl.db.nframes > 0:
-            ctrl.query_stance = self.controller.stance_tag
+            ctrl.query_stance = self.stance_tag
         self.lmm_controllers.clear()
         self.lmm_controllers.append(ctrl^)
         self.lmm_bone_to_node = bone_to_node^
-        self.backend = MM_BACKEND_LMM if use_lmm else MM_BACKEND_MM_DB
+        self.backend = MM_BACKEND_LMM if (use_lmm and self.lmm_controllers[0].has_networks()) else MM_BACKEND_MM_DB
 
     def set_stance(mut self, stance: Int):
-        """Synchronizes discrete `stance_tag` / `query_stance` across both `MotionMatchingController`
-        and attached `MmController` so unified `MmDatabase` search shares identical stance filtering."""
-        self.controller.stance_tag = stance
+        """Sets discrete `stance_tag` / `query_stance` on the attached `MmController`."""
+        self.stance_tag = stance
         if len(self.lmm_controllers) > 0:
             self.lmm_controllers[0].query_stance = stance
 
@@ -1500,122 +965,22 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         phys_addr: Int,
         ignore_body_id: Int,
     ):
-        ref mc = self.lmm_controllers[0]
-        skel.ensure_topology(model)
-        var nb = mc.out.count()
-        var n_map = len(self.lmm_bone_to_node)
-        if nb > 0:
-            var root_node = self.lmm_bone_to_node[0] if n_map > 0 else 0
-            if root_node >= 0 and root_node < skel.pose.count():
-                var root_ref_rot = (
-                    root_rot_world.normalized()
-                    if self.clamp_to_kcc
-                    else mm_yaw_quat(mm_quat_yaw(mc.out.rot[0]))
-                )
-                # Preserve inertialized/smoothed root residual tilt & offset relative to world root
-                skel.pose.t[root_node] = root_rot_world.normalized().conjugate().rotate(
-                    mc.out.pos[0] - root_pos_world
-                )
-                skel.pose.r[root_node] = root_ref_rot.conjugate().multiply(mc.out.rot[0]).normalized()
-        for bi in range(1, nb):
-            var node_i = self.lmm_bone_to_node[bi] if bi < n_map else bi
-            if node_i >= 0 and node_i < skel.pose.count():
-                skel.pose.t[node_i] = mc.out.pos[bi]
-                skel.pose.r[node_i] = mc.out.rot[bi]
-        skel.update_matrices(model)
-
-        var lc = mc.curr_contacts[0] if len(mc.curr_contacts) > 0 else False
-        var rc = mc.curr_contacts[1] if len(mc.curr_contacts) > 1 else False
-        self.last_contacts[0] = lc
-        self.last_contacts[1] = rc
-
-        # Compute stride-warp ratio from actual/desired world speed vs MmController root speed
-        var des_spd = sqrt(eff_vel_world.x * eff_vel_world.x + eff_vel_world.z * eff_vel_world.z)
-        var clip_spd = sqrt(mc.out.vel[0].x * mc.out.vel[0].x + mc.out.vel[0].z * mc.out.vel[0].z)
-        if clip_spd > Float32(0.15) and des_spd > Float32(0.10):
-            self.controller.stride_warp_scale = max(Float32(0.65), min(Float32(1.45), des_spd / clip_spd))
-        else:
-            self.controller.stride_warp_scale = Float32(1.0)
-
-        # Auto-resolve leg chain indices from MmDatabase bone map if not configured yet
-        if self.controller.left_leg.ankle_node < 0 and mc.db.bone_left_foot > 0:
-            var la = (
-                self.lmm_bone_to_node[mc.db.bone_left_foot]
-                if mc.db.bone_left_foot < n_map
-                else mc.db.bone_left_foot
-            )
-            var lk = skel.parents[la] if (la >= 0 and la < len(skel.parents)) else -1
-            var lh = skel.parents[lk] if (lk >= 0 and lk < len(skel.parents)) else -1
-            if lh >= 0 and lk >= 0 and la >= 0:
-                self.controller.left_leg = MotionMatchFootLock.make(lh, lk, la)
-                self.controller.left_foot_node = la
-        if self.controller.right_leg.ankle_node < 0 and mc.db.bone_right_foot > 0:
-            var ra = (
-                self.lmm_bone_to_node[mc.db.bone_right_foot]
-                if mc.db.bone_right_foot < n_map
-                else mc.db.bone_right_foot
-            )
-            var rk = skel.parents[ra] if (ra >= 0 and ra < len(skel.parents)) else -1
-            var rh = skel.parents[rk] if (rk >= 0 and rk < len(skel.parents)) else -1
-            if rh >= 0 and rk >= 0 and ra >= 0:
-                self.controller.right_leg = MotionMatchFootLock.make(rh, rk, ra)
-                self.controller.right_foot_node = ra
-
-        if self.apply_stride_warp and abs(self.controller.stride_warp_scale - Float32(1.0)) > Float32(0.02):
-            var travel_m = root_rot_world.normalized().conjugate().rotate(eff_vel_world)
-            MotionMatchingController._apply_spatial_stride_warp(
-                self.controller.left_leg,
-                self.controller.hip_node,
-                self.controller.stride_warp_scale,
-                travel_m,
-                lc,
-                skel,
-                model,
-            )
-            MotionMatchingController._apply_spatial_stride_warp(
-                self.controller.right_leg,
-                self.controller.hip_node,
-                self.controller.stride_warp_scale,
-                travel_m,
-                rc,
-                skel,
-                model,
-            )
-
-        var safe_dt = max(Float32(1.0e-5), dt)
-        var l_gy = MotionMatchingController._raycast_leg_ground_y(
-            self.controller.left_leg, skel, root_pos_world, root_rot_world, self.ground_y_model, phys_addr, ignore_body_id
+        var res = self.lmm_controllers[0].apply_pose_and_contacts(
+            skel,
+            model,
+            self.lmm_bone_to_node,
+            dt,
+            eff_vel_world,
+            root_pos_world,
+            root_rot_world,
+            self.ground_y_model,
+            self.clamp_to_kcc,
+            self.apply_stride_warp,
+            phys_addr,
+            ignore_body_id,
         )
-        var r_gy = MotionMatchingController._raycast_leg_ground_y(
-            self.controller.right_leg, skel, root_pos_world, root_rot_world, self.ground_y_model, phys_addr, ignore_body_id
-        )
-        self.last_leg_ground_y[0] = l_gy
-        self.last_leg_ground_y[1] = r_gy
-        if self.controller.enable_foot_lock:
-            MotionMatchingController._apply_foot_lock(
-                self.controller.left_leg,
-                self.controller.foot_lock_speed_thresh,
-                self.controller.foot_lock_max_height,
-                skel,
-                model,
-                safe_dt,
-                l_gy,
-                root_pos_world,
-                root_rot_world,
-                1 if lc else 0,
-            )
-            MotionMatchingController._apply_foot_lock(
-                self.controller.right_leg,
-                self.controller.foot_lock_speed_thresh,
-                self.controller.foot_lock_max_height,
-                skel,
-                model,
-                safe_dt,
-                r_gy,
-                root_pos_world,
-                root_rot_world,
-                1 if rc else 0,
-            )
+        self.last_contacts = res[0].copy()
+        self.last_leg_ground_y = res[1].copy()
 
     def step_mm_controller(
         mut self,
@@ -1635,15 +1000,14 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         Returns `(ok, sim_position, sim_rotation)`."""
         if len(self.lmm_controllers) == 0:
             return (False, Vec3(), Quat.identity())
-        # Preserve `query_stance` across unified `MmDatabase` search when stance tags are present
         if (
             self.lmm_controllers[0].query_stance < 0
             and self.lmm_controllers[0].db.nframes > 0
             and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
         ):
-            self.lmm_controllers[0].query_stance = self.controller.stance_tag
-        if self.database.stance_mismatch_cost > Float32(0.0):
-            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.database.stance_mismatch_cost
+            self.lmm_controllers[0].query_stance = self.stance_tag
+        if self.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.stance_mismatch_cost
         # Preserve player stick intent (`desired_vel_world`) for `_build_mm_input` / trajectory prediction!
         # Reserve `kcc.velocity` strictly for stride-warp scaling and root clamping.
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
@@ -1666,9 +1030,6 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
             if self.lmm_controllers[0].out.count() > 0
             else self.lmm_controllers[0].sim_rotation
         )
-        # Under `clamp_to_kcc`, anchor model-space root against the KCC simulation transform
-        # (`sim_position`/`sim_rotation`) rather than `out_p`/`out_r` so inertialized root offsets
-        # (`mc.out.pos[0] - sim_position`, `sim_rotation^-1 * mc.out.rot[0]`) are preserved!
         var eff_root_p = (
             self.lmm_controllers[0].sim_position
             if (self.clamp_to_kcc and kcc_addr != 0)
@@ -1703,9 +1064,9 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
             and self.lmm_controllers[0].db.nframes > 0
             and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
         ):
-            self.lmm_controllers[0].query_stance = self.controller.stance_tag
-        if self.database.stance_mismatch_cost > Float32(0.0):
-            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.database.stance_mismatch_cost
+            self.lmm_controllers[0].query_stance = self.stance_tag
+        if self.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.stance_mismatch_cost
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
         self.lmm_controllers[0].update_kcc(inp, kcc, physics, dt)
         var out_p = (

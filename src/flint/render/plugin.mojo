@@ -24,6 +24,9 @@ from flint.anim.skinning import (
     SKIN_LBS,
     SKIN_DQS,
     SKIN_COR,
+    SKIN_MAX_INFLUENCES,
+    SKIN_PARALLEL_CHUNK_VERTS,
+    SKIN_PARALLEL_MIN_VERTS,
     SkinDraw,
     effective_method,
     fill_palette,
@@ -32,6 +35,7 @@ from flint.anim.skinning import (
     skin_mesh_to_buffers_exact,
     skin_mesh_vertex_exact,
 )
+from flint.core.ecs import run_parallel_ctx
 from flint.assets.meshlet import AAA_VERTEX_BYTES, AAA_VERTEX_WORDS
 from flint.assets.model import NativeMesh, NativeModel, NativeSkin
 from flint.app.engine_app import (
@@ -1241,8 +1245,9 @@ def _skin_cpu_mesh_with_palette(
     mesh_inverse: Optional[Mat4],
     method: Int,
     morph_weights: List[Float32],
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
-    """Exact 8-influence + morph-tangent CPU skinning path for Tier 0 (`#046`)."""
+    """Exact 8-influence + morph-tangent parallel CPU skinning path for Tier 0 (`#046`)."""
     var mid = skin_entry.mesh_entry.mesh_id
     if mid < 0 or mid >= len(renderer.cpu_meshes) or len(skin.joints) == 0:
         return
@@ -1254,18 +1259,33 @@ def _skin_cpu_mesh_with_palette(
     var vc = len(bind_pos) // 3
     if vc <= 0 or len(m.positions) < vc * 3:
         return
-    var out_tan = List[Float32]()
-    skin_mesh_to_buffers_exact(
-        bind_mesh,
-        skin,
-        matrices,
-        mesh_inverse,
-        method,
-        morph_weights,
-        m.positions,
-        m.normals,
-        out_tan,
-    )
+    if len(m.tangents) >= vc * 4:
+        skin_mesh_to_buffers_exact(
+            bind_mesh,
+            skin,
+            matrices,
+            mesh_inverse,
+            method,
+            morph_weights,
+            m.positions,
+            m.normals,
+            m.tangents,
+            pool_opt=pool_opt,
+        )
+    else:
+        var out_tan = List[Float32]()
+        skin_mesh_to_buffers_exact(
+            bind_mesh,
+            skin,
+            matrices,
+            mesh_inverse,
+            method,
+            morph_weights,
+            m.positions,
+            m.normals,
+            out_tan,
+            pool_opt=pool_opt,
+        )
 
 
 def _pack_mesh_extra4_words(bind_mesh: NativeMesh) -> List[UInt32]:
@@ -1421,6 +1441,106 @@ def _dispatch_gpu_lbs_skinning(
     _dispatch_gpu_skinning_mode(gpu, skin_entry, cur_bones, prev_bones, cur_morphs, prev_morphs, AAA_GPU_SKIN_MODE_LBS)
 
 
+@fieldwise_init
+struct _SkinVulkanExactChunkCtx(Copyable, Movable):
+    var bind_mesh_addr: Int
+    var cur_morphs_addr: Int
+    var prev_morphs_addr: Int
+    var vtx_words_addr: Int
+    var prev_pos_words_addr: Int
+    var cpu_pos_addr: Int
+    var cpu_nrm_addr: Int
+    var cpu_tan_addr: Int
+    var cur_draw: SkinDraw
+    var prev_draw: SkinDraw
+    var vc: Int
+    var first_v: Int
+    var chunk_size: Int
+    var has_prev: Bool
+    var use_prev_m: Bool
+    var has_extra: Bool
+    var has_centers: Bool
+    var has_cpu_mirror: Bool
+    var has_cpu_nrm: Bool
+    var has_cpu_tan: Bool
+    var has_bind_tan4: Bool
+
+
+def _skin_vulkan_exact_chunk_worker(ctx_addr: Int, chunk_idx: Int):
+    """Parallel CPU skinning chunk worker for `_skin_and_upload_vulkan_exact` (#046).
+    Deforms disjoint vertex ranges bit-identically into `vertex_words`, `prev_pos_words`, and CPU mirror."""
+    ref ctx = Pointer[_SkinVulkanExactChunkCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var v_start = chunk_idx * ctx.chunk_size
+    if v_start >= ctx.vc:
+        return
+    var v_end = min(ctx.vc, v_start + ctx.chunk_size)
+    ref bind_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=ctx.bind_mesh_addr)[unsafe_offset=0]
+    ref cur_morphs = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.cur_morphs_addr)[unsafe_offset=0]
+    ref prev_morphs_eff = Pointer[List[Float32], ImmutAnyOrigin](
+        unsafe_from_address=ctx.prev_morphs_addr if ctx.use_prev_m else ctx.cur_morphs_addr
+    )[unsafe_offset=0]
+    var vtx_words = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.vtx_words_addr)
+    var prev_pos_words = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.prev_pos_words_addr)
+    var cpu_pos = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.cpu_pos_addr)
+    var cpu_nrm = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.cpu_nrm_addr)
+    var cpu_tan = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.cpu_tan_addr)
+    var j8_tmp = List[UInt16](length=SKIN_MAX_INFLUENCES, fill=UInt16(0))
+    var w8_tmp = List[Float32](length=SKIN_MAX_INFLUENCES, fill=Float32(0.0))
+    for vi in range(v_start, v_end):
+        var cur_res = skin_mesh_vertex_exact(
+            bind_mesh, vi, ctx.vc, ctx.cur_draw, cur_morphs, ctx.has_extra, ctx.has_centers, j8_tmp, w8_tmp
+        )
+        var out_p = cur_res[0]
+        var out_n = cur_res[1]
+        var out_t = cur_res[2]
+        var out_pp = (
+            skin_mesh_position_exact(
+                bind_mesh,
+                vi,
+                ctx.vc,
+                ctx.prev_draw,
+                prev_morphs_eff,
+                ctx.has_extra,
+                ctx.has_centers,
+                j8_tmp,
+                w8_tmp,
+            )
+            if ctx.has_prev
+            else out_p
+        )
+        var dst_w = (ctx.first_v + vi) * AAA_VERTEX_WORDS
+        vtx_words[unsafe_offset=dst_w + 0] = bitcast[DType.uint32](out_p.x)
+        vtx_words[unsafe_offset=dst_w + 1] = bitcast[DType.uint32](out_p.y)
+        vtx_words[unsafe_offset=dst_w + 2] = bitcast[DType.uint32](out_p.z)
+        vtx_words[unsafe_offset=dst_w + 3] = bitcast[DType.uint32](out_n.x)
+        vtx_words[unsafe_offset=dst_w + 4] = bitcast[DType.uint32](out_n.y)
+        vtx_words[unsafe_offset=dst_w + 5] = bitcast[DType.uint32](out_n.z)
+        vtx_words[unsafe_offset=dst_w + 6] = bitcast[DType.uint32](out_t.x)
+        vtx_words[unsafe_offset=dst_w + 7] = bitcast[DType.uint32](out_t.y)
+        vtx_words[unsafe_offset=dst_w + 8] = bitcast[DType.uint32](out_t.z)
+
+        prev_pos_words[unsafe_offset=vi * 3 + 0] = bitcast[DType.uint32](out_pp.x)
+        prev_pos_words[unsafe_offset=vi * 3 + 1] = bitcast[DType.uint32](out_pp.y)
+        prev_pos_words[unsafe_offset=vi * 3 + 2] = bitcast[DType.uint32](out_pp.z)
+
+        if ctx.has_cpu_mirror:
+            cpu_pos[unsafe_offset=vi * 3 + 0] = out_p.x
+            cpu_pos[unsafe_offset=vi * 3 + 1] = out_p.y
+            cpu_pos[unsafe_offset=vi * 3 + 2] = out_p.z
+            if ctx.has_cpu_nrm:
+                cpu_nrm[unsafe_offset=vi * 3 + 0] = out_n.x
+                cpu_nrm[unsafe_offset=vi * 3 + 1] = out_n.y
+                cpu_nrm[unsafe_offset=vi * 3 + 2] = out_n.z
+            if ctx.has_cpu_tan:
+                cpu_tan[unsafe_offset=vi * 4 + 0] = out_t.x
+                cpu_tan[unsafe_offset=vi * 4 + 1] = out_t.y
+                cpu_tan[unsafe_offset=vi * 4 + 2] = out_t.z
+                cpu_tan[unsafe_offset=vi * 4 + 3] = (
+                    bind_mesh.tangents[vi * 4 + 3] if ctx.has_bind_tan4 else Float32(1.0)
+                )
+    _ = len(j8_tmp) + len(w8_tmp)
+
+
 def _skin_and_upload_vulkan_exact(
     mut renderer: ScalableRenderer,
     skin_entry: AaaSkinnedMeshEntry,
@@ -1434,9 +1554,11 @@ def _skin_and_upload_vulkan_exact(
     method: Int,
     cur_morphs: List[Float32],
     prev_morphs: List[Float32],
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
     """Evaluates exact `SKIN_COR`, non-rigid `SKIN_LBS`, or >256-joint (`UInt16`) skinning for current & previous
-    frames, uploads deformed `(pos, nrm, tan)` into `buf_vertices` and `prev_pos` into `buf_skinning`, and refits BLAS."""
+    frames (parallelized across `JobPool` when `vc >= SKIN_PARALLEL_MIN_VERTS`), uploads deformed `(pos, nrm, tan)`
+    into `buf_vertices` and `prev_pos` into `buf_skinning`, and refits BLAS (#046)."""
     ref gpu = renderer.gpu_slot[0]
     var mid = skin_entry.mesh_entry.mesh_id
     var vc = skin_entry.vertex_count
@@ -1466,61 +1588,111 @@ def _skin_and_upload_vulkan_exact(
 
     var use_prev_m = len(prev_morphs) > 0
     var has_extra = bind_mesh.has_extra_influences()
-    var j8_tmp = List[UInt16](length=8, fill=UInt16(0))
-    var w8_tmp = List[Float32](length=8, fill=Float32(0.0))
     var first_v = skin_entry.mesh_entry.first_vertex
     var prev_pos_words = List[UInt32](length=vc * 3, fill=0)
     var has_cpu_mirror = mid < len(renderer.cpu_meshes) and len(renderer.cpu_meshes[mid].positions) >= vc * 3
     var has_cpu_nrm = has_cpu_mirror and len(renderer.cpu_meshes[mid].normals) >= vc * 3
+    var has_cpu_tan = has_cpu_mirror and len(renderer.cpu_meshes[mid].tangents) >= vc * 4
+    var has_bind_tan4 = len(bind_mesh.tangents) >= vc * 4
 
-    for vi in range(vc):
-        var cur_res = skin_mesh_vertex_exact(
-            bind_mesh, vi, vc, cur_draw, cur_morphs, has_extra, has_centers, j8_tmp, w8_tmp
+    var use_parallel = False
+    if vc >= SKIN_PARALLEL_MIN_VERTS and pool_opt:
+        if pool_opt.value()[].ready():
+            use_parallel = True
+
+    if use_parallel:
+        var chunk_size = max(SKIN_PARALLEL_CHUNK_VERTS, (vc + 63) // 64)
+        var n_chunks = (vc + chunk_size - 1) // chunk_size
+        var ctx = _SkinVulkanExactChunkCtx(
+            Int(Pointer(to=bind_mesh)),
+            Int(Pointer(to=cur_morphs)),
+            Int(Pointer(to=prev_morphs)),
+            Int(gpu.geom.vertex_words.unsafe_ptr()),
+            Int(prev_pos_words.unsafe_ptr()),
+            Int(renderer.cpu_meshes[mid].positions.unsafe_ptr()) if has_cpu_mirror else 0,
+            Int(renderer.cpu_meshes[mid].normals.unsafe_ptr()) if has_cpu_nrm else 0,
+            Int(renderer.cpu_meshes[mid].tangents.unsafe_ptr()) if has_cpu_tan else 0,
+            cur_draw,
+            prev_draw,
+            vc,
+            first_v,
+            chunk_size,
+            has_prev,
+            use_prev_m,
+            has_extra,
+            has_centers,
+            has_cpu_mirror,
+            has_cpu_nrm,
+            has_cpu_tan,
+            has_bind_tan4,
         )
-        var out_p = cur_res[0]
-        var out_n = cur_res[1]
-        var out_t = cur_res[2]
-        var out_pp = (
-            skin_mesh_position_exact(
-                bind_mesh,
-                vi,
-                vc,
-                prev_draw,
-                prev_morphs if use_prev_m else cur_morphs,
-                has_extra,
-                has_centers,
-                j8_tmp,
-                w8_tmp,
+        run_parallel_ctx(pool_opt.value()[], n_chunks, ctx, _skin_vulkan_exact_chunk_worker)
+        _ = (
+            len(cur_palette)
+            + len(prev_palette)
+            + len(cur_morphs)
+            + len(prev_morphs)
+            + len(prev_pos_words)
+            + len(gpu.geom.vertex_words)
+            + bind_mesh.vertex_count()
+        )
+    else:
+        var j8_tmp = List[UInt16](length=SKIN_MAX_INFLUENCES, fill=UInt16(0))
+        var w8_tmp = List[Float32](length=SKIN_MAX_INFLUENCES, fill=Float32(0.0))
+        for vi in range(vc):
+            var cur_res = skin_mesh_vertex_exact(
+                bind_mesh, vi, vc, cur_draw, cur_morphs, has_extra, has_centers, j8_tmp, w8_tmp
             )
-            if has_prev
-            else out_p
-        )
+            var out_p = cur_res[0]
+            var out_n = cur_res[1]
+            var out_t = cur_res[2]
+            var out_pp = (
+                skin_mesh_position_exact(
+                    bind_mesh,
+                    vi,
+                    vc,
+                    prev_draw,
+                    prev_morphs if use_prev_m else cur_morphs,
+                    has_extra,
+                    has_centers,
+                    j8_tmp,
+                    w8_tmp,
+                )
+                if has_prev
+                else out_p
+            )
 
-        var dst_w = (first_v + vi) * AAA_VERTEX_WORDS
-        gpu.geom.vertex_words[dst_w + 0] = bitcast[DType.uint32](out_p.x)
-        gpu.geom.vertex_words[dst_w + 1] = bitcast[DType.uint32](out_p.y)
-        gpu.geom.vertex_words[dst_w + 2] = bitcast[DType.uint32](out_p.z)
-        gpu.geom.vertex_words[dst_w + 3] = bitcast[DType.uint32](out_n.x)
-        gpu.geom.vertex_words[dst_w + 4] = bitcast[DType.uint32](out_n.y)
-        gpu.geom.vertex_words[dst_w + 5] = bitcast[DType.uint32](out_n.z)
-        gpu.geom.vertex_words[dst_w + 6] = bitcast[DType.uint32](out_t.x)
-        gpu.geom.vertex_words[dst_w + 7] = bitcast[DType.uint32](out_t.y)
-        gpu.geom.vertex_words[dst_w + 8] = bitcast[DType.uint32](out_t.z)
+            var dst_w = (first_v + vi) * AAA_VERTEX_WORDS
+            gpu.geom.vertex_words[dst_w + 0] = bitcast[DType.uint32](out_p.x)
+            gpu.geom.vertex_words[dst_w + 1] = bitcast[DType.uint32](out_p.y)
+            gpu.geom.vertex_words[dst_w + 2] = bitcast[DType.uint32](out_p.z)
+            gpu.geom.vertex_words[dst_w + 3] = bitcast[DType.uint32](out_n.x)
+            gpu.geom.vertex_words[dst_w + 4] = bitcast[DType.uint32](out_n.y)
+            gpu.geom.vertex_words[dst_w + 5] = bitcast[DType.uint32](out_n.z)
+            gpu.geom.vertex_words[dst_w + 6] = bitcast[DType.uint32](out_t.x)
+            gpu.geom.vertex_words[dst_w + 7] = bitcast[DType.uint32](out_t.y)
+            gpu.geom.vertex_words[dst_w + 8] = bitcast[DType.uint32](out_t.z)
 
-        prev_pos_words[vi * 3 + 0] = bitcast[DType.uint32](out_pp.x)
-        prev_pos_words[vi * 3 + 1] = bitcast[DType.uint32](out_pp.y)
-        prev_pos_words[vi * 3 + 2] = bitcast[DType.uint32](out_pp.z)
+            prev_pos_words[vi * 3 + 0] = bitcast[DType.uint32](out_pp.x)
+            prev_pos_words[vi * 3 + 1] = bitcast[DType.uint32](out_pp.y)
+            prev_pos_words[vi * 3 + 2] = bitcast[DType.uint32](out_pp.z)
 
-        if has_cpu_mirror:
-            renderer.cpu_meshes[mid].positions[vi * 3 + 0] = out_p.x
-            renderer.cpu_meshes[mid].positions[vi * 3 + 1] = out_p.y
-            renderer.cpu_meshes[mid].positions[vi * 3 + 2] = out_p.z
-            if has_cpu_nrm:
-                renderer.cpu_meshes[mid].normals[vi * 3 + 0] = out_n.x
-                renderer.cpu_meshes[mid].normals[vi * 3 + 1] = out_n.y
-                renderer.cpu_meshes[mid].normals[vi * 3 + 2] = out_n.z
-
-    _ = len(cur_palette) + len(prev_palette)
+            if has_cpu_mirror:
+                renderer.cpu_meshes[mid].positions[vi * 3 + 0] = out_p.x
+                renderer.cpu_meshes[mid].positions[vi * 3 + 1] = out_p.y
+                renderer.cpu_meshes[mid].positions[vi * 3 + 2] = out_p.z
+                if has_cpu_nrm:
+                    renderer.cpu_meshes[mid].normals[vi * 3 + 0] = out_n.x
+                    renderer.cpu_meshes[mid].normals[vi * 3 + 1] = out_n.y
+                    renderer.cpu_meshes[mid].normals[vi * 3 + 2] = out_n.z
+                if has_cpu_tan:
+                    renderer.cpu_meshes[mid].tangents[vi * 4 + 0] = out_t.x
+                    renderer.cpu_meshes[mid].tangents[vi * 4 + 1] = out_t.y
+                    renderer.cpu_meshes[mid].tangents[vi * 4 + 2] = out_t.z
+                    renderer.cpu_meshes[mid].tangents[vi * 4 + 3] = (
+                        bind_mesh.tangents[vi * 4 + 3] if has_bind_tan4 else Float32(1.0)
+                    )
+        _ = len(cur_palette) + len(prev_palette) + len(j8_tmp) + len(w8_tmp)
 
     # Flint v14 (#005): Zero-stall staging_ring upload + batched frame-graph BLAS refit (zero `_wait_all_in_flight()`!)
     var vb_start = first_v * AAA_VERTEX_BYTES
@@ -1534,8 +1706,13 @@ def _skin_and_upload_vulkan_exact(
 
 
 def _sync_skin_parts(
-    parts: List[SkinnedPrimitive], model: NativeModel, skel: SkeletonInstance,
-    key: UInt64, mut state: RenderPluginStateResource, mut renderer: ScalableRenderer,
+    parts: List[SkinnedPrimitive],
+    model: NativeModel,
+    skel: SkeletonInstance,
+    key: UInt64,
+    mut state: RenderPluginStateResource,
+    mut renderer: ScalableRenderer,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
     var preview = state.preview_bone_palettes.get(key)
     var has_prev_mats = len(skel.prev_world_matrices) == len(skel.world_matrices)
@@ -1646,6 +1823,7 @@ def _sync_skin_parts(
                     exact_method,
                     cur_morphs,
                     prev_morphs,
+                    pool_opt=pool_opt,
                 )
             elif model.skin_method == SKIN_LBS:
                 _dispatch_gpu_lbs_skinning(
@@ -1670,7 +1848,15 @@ def _sync_skin_parts(
             or model.skin_method == SKIN_COR
         ):
             _skin_cpu_mesh_with_palette(
-                renderer, part.entry, bind_mesh, skin, skel.world_matrices, mesh_inv, model.skin_method, cur_morphs
+                renderer,
+                part.entry,
+                bind_mesh,
+                skin,
+                skel.world_matrices,
+                mesh_inv,
+                model.skin_method,
+                cur_morphs,
+                pool_opt=pool_opt,
             )
         else:
             if len(cur_morphs) > 0:
@@ -1717,6 +1903,7 @@ def _extract_one_skinned_mesh(
     anim_cache: AnimAssetCache,
     mut renderer: ScalableRenderer,
     mut state: RenderPluginStateResource,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
     ref sk = sk_ptr[unsafe_offset=0]
     var skey = se.to_bits()
@@ -1781,15 +1968,15 @@ def _extract_one_skinned_mesh(
         mc.value()[].mesh_id = parts[0].entry.mesh_entry.mesh_id
     var preview_skel = state.preview_skeletons.get(skey)
     if preview_skel:
-        _sync_skin_parts(parts, model, preview_skel.value(), skey, state, renderer)
+        _sync_skin_parts(parts, model, preview_skel.value(), skey, state, renderer, pool_opt=pool_opt)
     elif len(sk.skeleton.world_matrices) == 0 and sk.skeleton.node_count > 0:
         var tmp = sk.skeleton.copy()
         tmp.ensure_topology(model)
         tmp.update_matrices(model)
         tmp.snapshot_prev_matrices()
-        _sync_skin_parts(parts, model, tmp, skey, state, renderer)
+        _sync_skin_parts(parts, model, tmp, skey, state, renderer, pool_opt=pool_opt)
     else:
-        _sync_skin_parts(parts, model, sk.skeleton, skey, state, renderer)
+        _sync_skin_parts(parts, model, sk.skeleton, skey, state, renderer, pool_opt=pool_opt)
 
 
 def _extract_one_scene_mesh(
@@ -1908,6 +2095,7 @@ def extract_scene_meshes(
     mut renderer: ScalableRenderer,
     mut state: RenderPluginStateResource,
     alpha: Float32,
+    pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ):
     """Extract visible meshes and synchronize their material and skeleton state for this frame."""
     if renderer.uses_vulkan():
@@ -1960,6 +2148,7 @@ def extract_scene_meshes(
                         anim_cache_opt.value()[unsafe_offset=0],
                         renderer,
                         state,
+                        pool_opt=pool_opt,
                     )
             world.query_cache.checkin(sk_idx, sk_qs^)
 
@@ -2088,7 +2277,10 @@ def _sys_render_extract_and_draw(
 
         _ = world.for_each2[CameraComponent, GlobalTransform, _visit_cam](read_only=True)
 
-    extract_scene_meshes(world, resources, render_world, renderer, state, alpha)
+    var pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = (
+        Optional[Pointer[JobPool, MutAnyOrigin]](_pool_ptr) if Int(_pool_ptr) != 0 else None
+    )
+    extract_scene_meshes(world, resources, render_world, renderer, state, alpha, pool_opt=pool_opt)
 
     # 3. Extract VatCrowdComponents (zero-alloc `for_each2`)
     def _visit_vat(

@@ -373,10 +373,10 @@ def main() raises:
         mm.write_model_pose(anim)
         var place = mm.placement()
         if f == 300:
-            pa.hit(rua, Vec3(-22, 4, 0), place.to_world(skel.global_position(rua)))
+            pa.hit_world(world, rua, Vec3(-22, 4, 0), place.to_world(skel.global_position(rua)))
         if f == 560:
-            pa.hit(chest, Vec3(30, 0, -20), place.to_world(skel.global_position(chest)))
-        pa.update(world, skel, place, model, anim, DT)
+            pa.hit_world(world, chest, Vec3(30, 0, -20), place.to_world(skel.global_position(chest)))
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         ghost.apply_pose(anim, model)
         if f % 2 == 0:
             cv.cam = cv.cam + (place.position - cv.cam) * 0.12

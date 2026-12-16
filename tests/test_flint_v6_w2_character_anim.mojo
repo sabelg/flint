@@ -116,15 +116,15 @@ from flint.anim.mocap_types import (
     SOMA77_HIPS,
     soma77_skeleton,
 )
-from flint.anim.mm_database import MmDatabase, MmSearchScratch
-from flint.anim.mm_controller import MmController, MmInput, mm_stick_biped_skeleton
+from flint.anim.mm_database import MmDatabase, MmFeatureWeights, MmSearchScratch
+from flint.anim.mm_controller import MmController, MmControllerConfig, MmInput, mm_stick_biped_skeleton
 from flint.anim.motion_matching import (
     MM_BACKEND_MM_DB,
     MotionDatabase,
     MotionFeature,
     MotionMatchingComponent,
-    MotionMatchingController,
 )
+from flint.physics.character import CharacterController
 from flint.anim.physical_anim import PA_BLEND, PhysicalAnimator
 from flint.anim.plugin import (
     AnimAssetCache,
@@ -597,27 +597,56 @@ def test_pillar2_motion_matching_full_body_ik_and_ragdoll() raises:
     assert_equal(db.continuation_frame(1, Float32(10.0) / Float32(30.0), Float32(0.1)), 30)
 
     var model = _make_test_humanoid_model()
-    model.animations.append(_make_simple_clip("walk", 1, Float32(0.94), Float32(0.94)))
-    model.animations.append(_make_simple_clip("run", 1, Float32(0.90), Float32(0.90)))
+    var walk_anim = NativeAnimation()
+    walk_anim.name = "walk"
+    walk_anim.duration = Float32(2.0)
+    var wch = NativeChannel()
+    wch.node = 1
+    wch.path = 0
+    wch.times = [Float32(0.0), Float32(2.0)]
+    wch.values = [Float32(0.0), Float32(0.94), Float32(0.0), Float32(0.0), Float32(0.94), Float32(3.5)]
+    walk_anim.channels.append(wch^)
+    model.animations.append(walk_anim^)
+
+    var run_anim = NativeAnimation()
+    run_anim.name = "run"
+    run_anim.duration = Float32(2.0)
+    var rch = NativeChannel()
+    rch.node = 1
+    rch.path = 0
+    rch.times = [Float32(0.0), Float32(2.0)]
+    rch.values = [Float32(0.0), Float32(0.94), Float32(0.0), Float32(0.0), Float32(0.94), Float32(8.0)]
+    run_anim.channels.append(rch^)
+    model.animations.append(run_anim^)
+
     var skel = SkeletonInstance(len(model.nodes))
     skel.reset_to_rest(model)
-    var g_mm = AnimGraphDef()
-    var s0 = StateDef(); s0.name = "walk"; s0.clip = 0
-    g_mm.states.append(s0^)
-    var anim = Animator()
-    anim.configure(g_mm, _clip_infos_for(model))
-    var mm_ctrl = MotionMatchingController()
+    var mm_w = MmFeatureWeights(Float32(0.75), Float32(0.5), Float32(0.5), Float32(2.0), Float32(1.5))
+    var mm_baked = MmDatabase()
+    mm_baked.bake_clip_features(model, 0, hip_node=1, left_foot_node=17, right_foot_node=21, sample_fps=Float32(60.0), rebuild_features=False)
+    mm_baked.bake_clip_features(model, 1, hip_node=1, left_foot_node=17, right_foot_node=21, sample_fps=Float32(60.0), rebuild_features=True, weights=mm_w)
+    var mm_cfg = MmControllerConfig()
+    mm_cfg.ignore_range_end = 4
+    mm_cfg.ignore_surrounding = 4
+    mm_cfg.search_time = Float32(0.05)
+    var mm_ctrl = MmController(mm_baked.copy(), mm_cfg)
     mm_ctrl.hip_node = 1
     mm_ctrl.configure_legs(15, 16, 17, 19, 20, 21)
-    mm_ctrl.search_interval_s = Float32(0.05)
+    var b2n_baked = mm_baked.model_bone_map()
 
-    for _ in range(4):
-        _ = mm_ctrl.update(db, anim, skel, model, 1, Vec3(0.0, 0.0, 1.5), Float32(0.0), Float32(0.033))
-    assert_equal(mm_ctrl.current_clip, 0)
-    for _ in range(8):
-        _ = mm_ctrl.update(db, anim, skel, model, 1, Vec3(0.0, 0.0, 3.5), Float32(0.0), Float32(0.033))
-    assert_equal(mm_ctrl.current_clip, 1)
-    assert_true(mm_ctrl.hops_count >= 1)
+    for _ in range(12):
+        mm_ctrl.update(MmInput(Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0), True, True, Float32(0.0)), Float32(1.0 / 60.0))
+        var sp0 = mm_ctrl.sim_position
+        var sr0 = mm_ctrl.sim_rotation
+        _ = mm_ctrl.apply_pose_and_contacts(skel, model, b2n_baked, Float32(1.0 / 60.0), Vec3(0.0, 0.0, 1.75), sp0, sr0)
+    assert_equal(mm_baked.frame_clip_indices[mm_ctrl.frame_index], 0)
+    for _ in range(36):
+        mm_ctrl.update(MmInput(Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0), False, True, Float32(0.0)), Float32(1.0 / 60.0))
+        var sp1 = mm_ctrl.sim_position
+        var sr1 = mm_ctrl.sim_rotation
+        _ = mm_ctrl.apply_pose_and_contacts(skel, model, b2n_baked, Float32(1.0 / 60.0), Vec3(0.0, 0.0, 4.0), sp1, sr1)
+    assert_equal(mm_baked.frame_clip_indices[mm_ctrl.frame_index], 1)
+    assert_true(mm_ctrl.transitions >= 1)
 
     # MotionWarpTarget
     var warp_tgt = MotionWarpTarget.make(Vec3(2.5, 0.0, 1.2), Float32(30.0), Float32(0.0), Float32(1.0))
@@ -1160,7 +1189,7 @@ def test_round2_anim_runtime_closure() raises:
     rsm.enter_active_pd(rsk, rpl, rm, Float32(1.0 / 60.0))
     assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
     for _ in range(8):
-        rsm.update(empty_pw, rsk, rpl, rm, rpose, Float32(1.0 / 60.0))
+        rsm.update_world(empty_pw, rsk, rpl, rm, rpose, Float32(1.0 / 60.0))
     assert_equal(rsm.state, RAGDOLL_SM_LIMP)
 
     # 4. #47 Animator reusable Pose scratch pool & per-node clocks on state + LayerDef.blend_node
@@ -1284,11 +1313,15 @@ def test_round3_v7_character_anim_cutover() raises:
     assert_equal(anim.state, 2)
     assert_true(isfinite(anim.pose.t[1].y), "BLEND_NODE_STATE_MACHINE must evaluate valid sub-SM pose")
 
-    # 3. MotionMatchingComponent zero double-tick + stride_warp_scale
+    # 3. MotionMatchingComponent unified MmController backend + stride_warp_scale
     var mm_comp = MotionMatchingComponent()
-    mm_comp.backend = MM_BACKEND_MM_DB
-    mm_comp.controller.stride_warp_scale = Float32(1.15)
-    assert_true(abs(mm_comp.controller.stride_warp_scale - Float32(1.15)) < Float32(1.0e-5))
+    assert_equal(mm_comp.backend, MM_BACKEND_MM_DB)
+    var mm_db_s = MmDatabase()
+    mm_db_s.bake_clip_features(rm, 0, hip_node=0, rebuild_features=True)
+    var mm_c_s = MmController(mm_db_s.copy())
+    mm_c_s.stride_warp_scale = Float32(1.15)
+    mm_comp.attach_mm_controller(mm_c_s^, mm_db_s.model_bone_map(), use_lmm=False)
+    assert_true(abs(mm_comp.lmm_controllers[0].stride_warp_scale - Float32(1.15)) < Float32(1.0e-5))
 
     # 4. FullBodyIkSolver hinge JointConeLimit.make_hinge + pole hint + 6-DOF DLS
     var hlim = JointConeLimit.make_hinge(1, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(120.0))
@@ -1832,39 +1865,45 @@ def test_v11_cutover_unified_mm_flrig_skinning() raises:
 
     # Trajectory intent preservation: desired_vel_world drives predicted trajectory, NOT overwritten by slow kcc velocity
     var rm_mm = _make_test_humanoid_model()
-    rm_mm.animations.append(_make_simple_clip("walk", 1, Float32(0.95), Float32(1.05)))
-    rm_mm.animations.append(_make_simple_clip("run", 1, Float32(0.95), Float32(1.10)))
+    var run_c_mm = NativeAnimation()
+    run_c_mm.name = "run"
+    run_c_mm.duration = Float32(1.0)
+    var rch_mm = NativeChannel()
+    rch_mm.node = 1
+    rch_mm.path = 0
+    rch_mm.times = [Float32(0.0), Float32(1.0)]
+    rch_mm.values = [Float32(0.0), Float32(0.95), Float32(0.0), Float32(0.0), Float32(0.95), Float32(3.0)]
+    run_c_mm.channels.append(rch_mm^)
+    rm_mm.animations.append(run_c_mm^)
     var sk_mm = SkeletonInstance()
     sk_mm.reset_to_rest(rm_mm)
-    var g_mm = AnimGraphDef()
-    var s_walk = StateDef()
-    s_walk.name = "walk"; s_walk.clip = 0
-    var s_run = StateDef()
-    s_run.name = "run"; s_run.clip = 1
-    g_mm.states.append(s_walk^)
-    g_mm.states.append(s_run^)
-    var anim_mm = Animator()
-    anim_mm.configure(g_mm, [ClipInfo("walk", Float32(1.0), True, Float32(1.0)), ClipInfo("run", Float32(1.0), True, Float32(1.0))])
-    var mm_ctrl = MotionMatchingController()
+    var db_mm_intent = MmDatabase()
+    db_mm_intent.bake_clip_features(rm_mm, 0, hip_node=1, left_foot_node=17, right_foot_node=21, sample_fps=Float32(60.0), rebuild_features=True)
+    var cfg_intent = MmControllerConfig()
+    cfg_intent.ignore_range_end = 4
+    cfg_intent.ignore_surrounding = 4
+    var mmc_intent = MotionMatchingComponent()
+    mmc_intent.clamp_to_kcc = True
+    mmc_intent.apply_stride_warp = True
+    mmc_intent.desired_vel_world = Vec3(Float32(0.0), Float32(0.0), Float32(3.0))
+    mmc_intent.attach_mm_controller(MmController(db_mm_intent.copy(), cfg_intent), db_mm_intent.model_bone_map(), use_lmm=False)
+    var slow_kcc = CharacterController(Vec3(0.0, 0.9, 0.0))
+    slow_kcc.velocity = Vec3(Float32(0.0), Float32(0.0), Float32(0.4))
     for _ in range(15):
-        _ = mm_ctrl.update(
-            db,
-            anim_mm,
+        _ = mmc_intent.step_mm_controller(
             sk_mm,
             rm_mm,
-            0,
-            desired_vel_world=Vec3(Float32(0.0), Float32(0.0), Float32(3.0)),
-            desired_facing_rad=Float32(0.0),
-            dt=Float32(1.0 / 30.0),
-            stride_vel_world=Vec3(Float32(0.0), Float32(0.0), Float32(0.4)),
-            use_stride_vel=True,
+            Float32(1.0 / 60.0),
+            slow_kcc.foot_position(),
+            Quat.identity(),
+            kcc_addr=Int(Pointer(to=slow_kcc)),
         )
     assert_true(
-        mm_ctrl.last_query.traj_pos_800.z > Float32(1.2),
+        mmc_intent.lmm_controllers[0].traj_pos[3].z - mmc_intent.lmm_controllers[0].traj_pos[0].z > Float32(1.0),
         "Predicted trajectory must preserve desired_vel_world stick intent instead of slow KCC velocity",
     )
     assert_true(
-        mm_ctrl.stride_warp_scale < Float32(0.95),
+        mmc_intent.lmm_controllers[0].stride_warp_scale < Float32(0.95),
         "stride_warp_scale must reflect slower actual KCC velocity",
     )
 
@@ -1973,31 +2012,41 @@ def test_v11_cutover_unified_mm_flrig_skinning() raises:
 def test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap() raises:
     print("  [10/10] v12-D Cutover: MM Live Bugs/Scratch (#048), Coupled Null-Space IK (#049), FixedUpdate/SpringCone/Crossfade (#050), A2F Queue (#051), RigPipe/TwistAxis (#052) & RGBMocap (#053)...")
 
-    # 1. #048: (a) extract_live_feature zero double-counting of hip_vel & ang_vel
+    # 1. #048: (a) MmController foot lock & stride warp on NativeModel
     var model = _make_test_humanoid_model()
     var sk = SkeletonInstance(len(model.nodes))
     sk.reset_to_rest(model)
     sk.update_matrices(model)
-    var mmc = MotionMatchingController()
+    var db_fl = MmDatabase()
+    var walk_fl = NativeAnimation()
+    walk_fl.name = "walk_fl"
+    walk_fl.duration = Float32(0.5)
+    var wch_fl = NativeChannel()
+    wch_fl.node = 1
+    wch_fl.path = 0
+    wch_fl.times = [Float32(0.0), Float32(0.5)]
+    wch_fl.values = [Float32(0.0), Float32(0.95), Float32(0.0), Float32(0.0), Float32(0.95), Float32(1.0)]
+    walk_fl.channels.append(wch_fl^)
+    model.animations.append(walk_fl^)
+    db_fl.bake_clip_features(model, 0, hip_node=1, left_foot_node=17, right_foot_node=21, sample_fps=Float32(60.0))
+    var mmc = MmController(db_fl.copy())
     mmc.hip_node = 1
-    mmc.left_foot_node = 4
-    mmc.right_foot_node = 5
-    var f0 = MotionFeature()
-    mmc.extract_live_feature(sk, Float32(0.1), f0)
-    # Advance hip by +0.2 m along +Z and yaw by +0.1 rad over dt=0.1 s -> hip_vel.z ~= 2.0, ang_vel ~= 1.0
-    sk.pose.t[1] = sk.pose.t[1] + Vec3(0.0, 0.0, 0.2)
-    sk.pose.r[1] = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.1))
-    sk.update_matrices(model)
-    var f1 = MotionFeature()
-    mmc.extract_live_feature(sk, Float32(0.1), f1)
-    assert_true(
-        abs(f1.hip_vel.z - Float32(2.0)) < Float32(0.25),
-        "extract_live_feature must not double-count hip_vel",
+    mmc.configure_legs(15, 16, 17, 19, 20, 21)
+    var pre_ank = sk.global_position(17)
+    MmController._apply_foot_lock(
+        mmc.left_leg,
+        mmc.foot_lock_speed_thresh,
+        mmc.foot_lock_max_height,
+        sk,
+        model,
+        Float32(1.0 / 60.0),
+        Float32(0.0),
+        Vec3(),
+        Quat.identity(),
+        contact_hint=1,
     )
-    assert_true(
-        abs(f1.ang_vel.y - Float32(1.0)) < Float32(0.25),
-        "extract_live_feature must not double-count hip ang_vel",
-    )
+    assert_true(mmc.left_leg.locked and mmc.left_leg.lock_weight > Float32(0.0))
+    assert_true((sk.global_position(17) - pre_ank).length() < Float32(0.05))
 
     # (b) MmController._predict non-stale traj_desired_vel on tick 0 + (c) step_mm_controller root smoothing
     var mm_db = MmDatabase()

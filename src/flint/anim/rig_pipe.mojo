@@ -1075,10 +1075,19 @@ def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
     rsk.rest_world(world_p, world_r)
 
     var hmap = detect_humanoid_roles(rsk)
+    var hips_o_pre = order[hmap.joint[R_HIPS]] if hmap.joint[R_HIPS] >= 0 else -1
+    var spine_o_pre = order[hmap.joint[R_SPINE]] if hmap.joint[R_SPINE] >= 0 else -1
+    var chest_o_pre = order[hmap.joint[R_CHEST]] if hmap.joint[R_CHEST] >= 0 else -1
     var l_ul_o = order[hmap.joint[R_L_UPPER_LEG]] if hmap.joint[R_L_UPPER_LEG] >= 0 else -1
     var r_ul_o = order[hmap.joint[R_R_UPPER_LEG]] if hmap.joint[R_R_UPPER_LEG] >= 0 else -1
     var l_ll_o = order[hmap.joint[R_L_LOWER_LEG]] if hmap.joint[R_L_LOWER_LEG] >= 0 else -1
     var r_ll_o = order[hmap.joint[R_R_LOWER_LEG]] if hmap.joint[R_R_LOWER_LEG] >= 0 else -1
+
+    var child_count = List[Int](length=nj, fill=0)
+    for ji in range(nj):
+        var p = rig.joints[ji].parent_index
+        if p >= 0 and p < nj:
+            child_count[p] += 1
 
     var calibrated = 0
 
@@ -1102,18 +1111,35 @@ def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
         var v_up = world_p[rm] - world_p[rr]
         var v_lo = world_p[re] - world_p[rm]
 
-        # Simplified footless humanoid leg (`pelvis -> upper_leg -> lower_leg`): place the knee
-        # hinge on `lower_leg` (`e_idx`) instead of locking the hip ball-socket (`m_idx`).
-        if (
+        # Footless/handless 2-bone chain (`trunk/pelvis/chest -> hip/shoulder (m_idx) -> knee/elbow (e_idx)`
+        # with zero child joints on `e_idx`, including quadruped legs, footless humanoid legs, and 2-bone
+        # `reeb_limb_*` chains): place the `HJNT` hinge on `e_idx` and keep anatomical swing-twist cone
+        # limits on the proximal hip/shoulder ball-socket `m_idx` (#052).
+        var is_footless_humanoid_leg = (
             role == FRIG_IK_ROLE_LEG
             and (m_idx == l_ul_o or m_idx == r_ul_o)
             and (e_idx == l_ll_o or e_idx == r_ll_o)
-        ):
+        )
+        var r_is_trunk = (
+            rig.joints[r_idx].parent_index < 0
+            or child_count[r_idx] >= 2
+            or (
+                not _is_reeb_limb_name(rig.joints[r_idx].name)
+                and _is_reeb_limb_name(rig.joints[m_idx].name)
+            )
+        )
+        if is_footless_humanoid_leg or (child_count[e_idx] == 0 and r_is_trunk):
             hinge_j = e_idx
+            if rig.joints[m_idx].parent_index >= 0 and not rig.joints[m_idx].has_dof_limits:
+                var tw_m = _local_bone_axis_for_joint(rig, m_idx, orig_to_rsk, world_p, world_r)
+                rig.joints[m_idx].set_dof_limits(
+                    Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), tw_m
+                )
+                calibrated += 1
             v_up = world_p[re] - world_p[rm]
             var q_e_w = world_r[re].normalized()
             var tw_e = rig.joints[e_idx].twist_axis
-            if tw_e.length_squared() > Float32(1.0e-8):
+            if rig.joints[e_idx].has_dof_limits and tw_e.length_squared() > Float32(1.0e-8):
                 v_lo = q_e_w.rotate(tw_e.normalized())
             else:
                 v_lo = v_up
@@ -1171,16 +1197,11 @@ def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
         calibrated += 1
 
     # 2. Apply tighter anatomical swing-twist cones to spine, chest, and neck joints
-    var hips_o_pre = order[hmap.joint[R_HIPS]] if hmap.joint[R_HIPS] >= 0 else -1
-    var hips_branches = 0
-    if hips_o_pre >= 0:
-        for ji in range(nj):
-            if rig.joints[ji].parent_index == hips_o_pre:
-                hips_branches += 1
+    var hips_branches = child_count[hips_o_pre] if hips_o_pre >= 0 else 0
     if hmap.mapped() >= 3 or (hmap.mapped() >= 2 and hips_branches >= 2):
         var hips_o = hips_o_pre
-        var spine_o = order[hmap.joint[R_SPINE]] if hmap.joint[R_SPINE] >= 0 else -1
-        var chest_o = order[hmap.joint[R_CHEST]] if hmap.joint[R_CHEST] >= 0 else -1
+        var spine_o = spine_o_pre
+        var chest_o = chest_o_pre
         var neck_o = order[hmap.joint[R_NECK]] if hmap.joint[R_NECK] >= 0 else -1
         var head_o = order[hmap.joint[R_HEAD]] if hmap.joint[R_HEAD] >= 0 else -1
 

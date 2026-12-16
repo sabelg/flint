@@ -123,6 +123,7 @@ from flint.anim.rig_pipe import (
     auto_generate_humanoid_ik_chains,
     autorig_mesh_to_flrig,
     bind_mesh_to_flrig,
+    calibrate_anatomical_dof_limits,
     eval_rig_pipe,
     eval_rig_pipe_with_mesh,
     extract_rig_pipe_from_native_model,
@@ -136,10 +137,13 @@ from flint.anim.skinning import (
     SKIN_LBS,
     SkinDraw,
     fill_palette,
+    skin_mesh,
+    skin_mesh_n,
     skin_mesh_position_exact,
     skin_mesh_to_buffers_exact,
     skin_mesh_to_buffers_exact_parallel,
     skin_mesh_vertex_exact,
+    skin_mesh_with_tangents,
 )
 from flint.anim.soma_retarget import retarget_soma, retarget_soma_unified
 from flint.anim.spring_bones import DirectSpringChain, SpringBones
@@ -196,6 +200,13 @@ from flint.scene.transform_hierarchy import LocalTransform
 from flint.platform.input import InputState
 from flint.platform.os import file_size, read_bytes, remove_file, write_bytes
 from flint.procedural.brush_level import BrushLevel
+from flint.render.plugin import (
+    MeshRendererComponent,
+    RenderPluginStateResource,
+    extract_scene_meshes,
+    register_render_components,
+)
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RenderWorld, ScalableRenderer
 from flint.studio.mocap_panel import MocapStudioState, draw_mocap_panel
 from flint.ui.context import UI_ANIM_INSTANT, UiContext
 from flint.ui.flexbox_dock import RectF
@@ -5247,8 +5258,307 @@ def test_v22c_named_sub_sm_spring_tree_hjnt_and_spatial_grid() raises:
     pool52.stop()
 
 
+# ---------------------------------------------------------------------------
+# 26. v23-C Cutover: #048 One-Path MmController/MmDatabase, #046 Parallel Skin
+#     + Tangents + Zero Duplicate Loops, #052 Footless Quadruped/Reeb HJNT
+# ---------------------------------------------------------------------------
+
+
+def test_v23c_mm_cutover_parallel_skin_ragdoll_and_footless_hjnt() raises:
+    print("  [26/26] v23-C #048 one-path MmController + JobPool/without_mask, #046 parallel CPU skin/tangents, #052 footless HJNT...")
+
+    # 1. #052: Footless quadruped & 2-bone Reeb HJNT hinge placement on `e_idx` (NOT proximal hip/shoulder `m_idx`)
+    var q_res = eval_rig_pipe("template quadruped | build_flrig quad")
+    assert_true(q_res.has_flrig and len(q_res.flrig_bytes) > 0)
+    var q_rig = load_flrig_bytes(q_res.flrig_bytes)
+    var q_hinges = 0
+    for ji in range(len(q_rig.joints)):
+        ref jd = q_rig.joints[ji]
+        if jd.name == "fl_lower" or jd.name == "fr_lower" or jd.name == "rl_lower" or jd.name == "rr_lower":
+            assert_true(jd.is_hinge, "#052: footless quadruped lower leg `e_idx` must receive HJNT hinge")
+            q_hinges += 1
+        elif jd.name == "fl_upper" or jd.name == "fr_upper" or jd.name == "rl_upper" or jd.name == "rr_upper":
+            assert_true(not jd.is_hinge, "#052: quadruped proximal hip/shoulder `m_idx` must NOT be locked as 1-DOF hinge")
+            assert_true(jd.has_dof_limits, "#052: quadruped proximal hip/shoulder must keep swing-twist cone DOF limits")
+    assert_equal(q_hinges, 4)
+
+    # 2-bone Reeb limb chains (leg + arm) with zero child joints on `e_idx`
+    var reeb_rig = FrigRigDef("reeb_2bone")
+    reeb_rig.joints.append(FrigJointDef("reeb_root", -1, Vec3(0.0, 1.0, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_0_0", 0, Vec3(-0.2, -0.1, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_0_1", 1, Vec3(0.0, -0.45, 0.02)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_1_0", 0, Vec3(0.25, 0.25, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_1_1", 3, Vec3(0.35, 0.0, -0.02)))
+    _auto_generate_reeb_ik_chains(reeb_rig)
+    assert_true(len(reeb_rig.ik_chains) >= 2)
+    var n_cal = calibrate_anatomical_dof_limits(reeb_rig)
+    assert_true(n_cal >= 2)
+    assert_true(not reeb_rig.joints[1].is_hinge and reeb_rig.joints[1].has_dof_limits, "#052: 2-bone Reeb hip must keep swing-twist cone")
+    assert_true(reeb_rig.joints[2].is_hinge, "#052: 2-bone Reeb knee `e_idx` must receive HJNT hinge")
+    assert_true(not reeb_rig.joints[3].is_hinge and reeb_rig.joints[3].has_dof_limits, "#052: 2-bone Reeb shoulder must keep swing-twist cone")
+    assert_true(reeb_rig.joints[4].is_hinge, "#052: 2-bone Reeb elbow `e_idx` must receive HJNT hinge")
+
+    # 3-bone limb WITH hand (`template arm`: root -> upper_arm -> forearm -> hand) keeps HJNT on `forearm` (`m_idx`)
+    var arm_res = eval_rig_pipe("template arm | build_flrig arm")
+    var arm_rig = load_flrig_bytes(arm_res.flrig_bytes)
+    for ji in range(len(arm_rig.joints)):
+        if arm_rig.joints[ji].name == "forearm":
+            assert_true(arm_rig.joints[ji].is_hinge, "#052: 3-bone arm must place HJNT on forearm `m_idx`")
+        elif arm_rig.joints[ji].name == "hand":
+            assert_true(not arm_rig.joints[ji].is_hinge, "#052: 3-bone arm hand `e_idx` must not steal elbow HJNT")
+
+    # 2. #046: `skin_mesh`/`skin_mesh_n`/`skin_mesh_with_tangents` exact parity + live parallel CPU skinning with `m.tangents`
+    var sm = NativeModel()
+    sm.skin_method = SKIN_LBS
+    var nd0 = NativeNode(); nd0.name = "Root"; nd0.mesh = 0; nd0.children.append(1)
+    var nd1 = NativeNode(); nd1.name = "Arm"; nd1.translation = Vec3(0.0, 1.0, 0.0); nd1.base_translation = Vec3(0.0, 1.0, 0.0)
+    nd1.rotation = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.75))
+    sm.nodes.append(nd0^)
+    sm.nodes.append(nd1^)
+    sm.roots.append(0)
+    var sk_def = NativeSkin()
+    sk_def.joints = [0, 1]
+    var ibm0 = Mat4()
+    var ibm1 = trs(Vec3(0.0, -1.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    for k in range(16):
+        sk_def.inverse_bind.append(ibm0.values[k])
+    for k in range(16):
+        sk_def.inverse_bind.append(ibm1.values[k])
+    sm.skins.append(sk_def^)
+
+    var vc = 320  # >= SKIN_PARALLEL_MIN_VERTS (256)
+    var mesh = NativeMesh()
+    mesh.skin = 0
+    mesh.morph_count = 1
+    mesh.morph_names = ["corrective"]
+    for vi in range(vc):
+        var t = Float32(vi) / Float32(vc)
+        mesh.positions.append(Float32(0.1) + t * Float32(0.5))
+        mesh.positions.append(Float32(1.0) + t * Float32(0.4))
+        mesh.positions.append(Float32(0.0))
+        mesh.normals.append(Float32(0.0))
+        mesh.normals.append(Float32(0.0))
+        mesh.normals.append(Float32(1.0))
+        mesh.tangents.append(Float32(1.0))
+        mesh.tangents.append(Float32(0.0))
+        mesh.tangents.append(Float32(0.0))
+        mesh.tangents.append(Float32(-1.0) if (vi & 1) == 1 else Float32(1.0))
+        mesh.texcoords.append(t)
+        mesh.texcoords.append(Float32(0.5))
+        mesh.joints.append(UInt16(0)); mesh.joints.append(UInt16(1)); mesh.joints.append(UInt16(0)); mesh.joints.append(UInt16(0))
+        mesh.weights.append(Float32(0.3)); mesh.weights.append(Float32(0.5)); mesh.weights.append(Float32(0.0)); mesh.weights.append(Float32(0.0))
+        mesh.joints_extra.append(UInt16(1)); mesh.joints_extra.append(UInt16(0)); mesh.joints_extra.append(UInt16(0)); mesh.joints_extra.append(UInt16(0))
+        mesh.weights_extra.append(Float32(0.2)); mesh.weights_extra.append(Float32(0.0)); mesh.weights_extra.append(Float32(0.0)); mesh.weights_extra.append(Float32(0.0))
+        mesh.morph_positions.append(Float32(0.0)); mesh.morph_positions.append(Float32(0.05)); mesh.morph_positions.append(Float32(0.0))
+        mesh.morph_normals.append(Float32(0.0)); mesh.morph_normals.append(Float32(0.0)); mesh.morph_normals.append(Float32(0.0))
+        mesh.morph_tangents.append(Float32(0.0)); mesh.morph_tangents.append(Float32(0.3)); mesh.morph_tangents.append(Float32(0.0))
+    for ti in range(vc - 2):
+        mesh.indices.append(0)
+        mesh.indices.append(ti + 1)
+        mesh.indices.append(ti + 2)
+    sm.meshes.append(mesh^)
+    sm.morph_names = ["corrective"]
+    sm.morph_weights = [Float32(1.0)]
+
+    var j8_all = List[UInt16](length=vc * 8, fill=UInt16(0))
+    var w8_all = List[Float32](length=vc * 8, fill=Float32(0.0))
+    for v in range(vc):
+        for k in range(4):
+            j8_all[v * 8 + k] = sm.meshes[0].joints[v * 4 + k]
+            w8_all[v * 8 + k] = sm.meshes[0].weights[v * 4 + k]
+            j8_all[v * 8 + 4 + k] = sm.meshes[0].joints_extra[v * 4 + k]
+            w8_all[v * 8 + 4 + k] = sm.meshes[0].weights_extra[v * 4 + k]
+    var out_sk = skin_mesh(sm, 0, SKIN_LBS)
+    var out_skn = skin_mesh_n(sm, 0, SKIN_LBS, j8_all, w8_all, 8)
+    var out_skt = skin_mesh_with_tangents(sm, 0, SKIN_LBS)
+    assert_equal(len(out_sk), vc * 8)
+    assert_equal(len(out_skn), vc * 8)
+    assert_equal(len(out_skt), vc * 12)
+    for v in range(vc):
+        for c in range(3):
+            assert_true(out_sk[v * 8 + c] == out_skn[v * 8 + c], "#046: skin_mesh and skin_mesh_n must match bit-for-bit")
+            assert_true(out_sk[v * 8 + c] == out_skt[v * 12 + c], "#046: skin_mesh and skin_mesh_with_tangents pos parity")
+            assert_true(out_sk[v * 8 + 4 + c] == out_skt[v * 12 + 4 + c], "#046: skin_mesh and skin_mesh_with_tangents nrm parity")
+        var exp_w = Float32(-1.0) if (v & 1) == 1 else Float32(1.0)
+        assert_true(out_skt[v * 12 + 11] == exp_w, "#046: skin_mesh_with_tangents must preserve tangent handedness w")
+
+    # Exercise live RenderPlugin `extract_scene_meshes` Tier 0 CPU skinning (serial vs JobPool parallel) with `m.tangents`
+    var app_s = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app_s)
+    register_render_components(app_s.world)
+    var cache_s = app_s.resources.get_ptr_mut[AnimAssetCache]()
+    cache_s.value()[unsafe_offset=0].register_model(UInt64(777), sm.copy())
+    var e_s = app_s.world.spawn()
+    var skc_s = SkeletonComponent(UInt64(777))
+    skc_s.skeleton.reset_to_rest(sm)
+    skc_s.skeleton.pose.r[1] = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.75))
+    skc_s.skeleton.pose.morphs[0] = [Float32(1.0)]
+    skc_s.skeleton.update_matrices(sm)
+    _ = app_s.world.insert[LocalTransform](e_s, LocalTransform(Vec3()))
+    _ = app_s.world.insert[SkeletonComponent](e_s, skc_s^)
+    _ = app_s.world.insert[MeshRendererComponent](e_s, MeshRendererComponent())
+
+    var ren_ser = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var rw_ser = RenderWorld()
+    var st_ser = RenderPluginStateResource()
+    extract_scene_meshes(app_s.world, app_s.resources, rw_ser, ren_ser, st_ser, Float32(1.0), pool_opt=None)
+
+    var pool_sk = JobPool()
+    _ = pool_sk.start(2)
+    var ren_par = ScalableRenderer(RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64)
+    var rw_par = RenderWorld()
+    var st_par = RenderPluginStateResource()
+    var pool_sk_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = Pointer[JobPool, MutAnyOrigin](
+        unsafe_from_address=Int(Pointer(to=pool_sk))
+    )
+    extract_scene_meshes(app_s.world, app_s.resources, rw_par, ren_par, st_par, Float32(1.0), pool_opt=pool_sk_opt)
+    pool_sk.stop()
+
+    var sk_entry_ser = st_ser.skinned_entries.get(e_s.to_bits()).value().copy()
+    var sk_entry_par = st_par.skinned_entries.get(e_s.to_bits()).value().copy()
+    var mid_ser = sk_entry_ser.mesh_entry.mesh_id
+    var mid_par = sk_entry_par.mesh_entry.mesh_id
+    assert_true(mid_ser >= 0 and mid_par >= 0)
+    ref cm_ser = ren_ser.cpu_meshes[mid_ser]
+    ref cm_par = ren_par.cpu_meshes[mid_par]
+    assert_equal(len(cm_ser.tangents), vc * 4)
+    assert_equal(len(cm_par.tangents), vc * 4)
+    # Tangents must have been rotated + morphed away from bind (1, 0, 0)
+    assert_true(abs(cm_par.tangents[1]) > Float32(0.5), "#046: live Tier 0 CPU skinning must deform m.tangents")
+    for i in range(vc * 3):
+        assert_true(cm_ser.positions[i] == cm_par.positions[i], "#046: parallel CPU skin positions must match serial bit-for-bit")
+        assert_true(cm_ser.normals[i] == cm_par.normals[i], "#046: parallel CPU skin normals must match serial bit-for-bit")
+    for i in range(vc * 4):
+        assert_true(cm_ser.tangents[i] == cm_par.tangents[i], "#046: parallel CPU skin tangents must match serial bit-for-bit")
+    ren_ser.shutdown()
+    ren_par.shutdown()
+    app_s.shutdown()
+
+    # 3. #048: One-Path `MmDatabase.bake_clip_features`, `MmController` foot-lock/stride-warp/zero-alloc `_trns_contacts`,
+    #    `_sys_anim_update` `without_mask` skip, & parallel `_sys_anim_motion_matching` with upper-body layers
+    var b_skel = mm_stick_biped_skeleton()
+    var db_b = MmDatabaseBuilder(b_skel.copy())
+    var clip_w = RetargetClip(b_skel.copy(), Float32(60.0))
+    for f in range(40):
+        var rots = List[Quat](length=b_skel.count(), fill=Quat.identity())
+        clip_w.root.append(Vec3(0.0, 0.95, Float32(f) * Float32(0.03)))
+        clip_w.rotations.append(rots^)
+    db_b.add_clip(clip_w, mirror=False, stance=STANCE_GROUND)
+    var mm_db = db_b.finish()
+
+    # Verify NativeModel `MmDatabase.bake_clip_features` directly on a NativeModel
+    var baked_mdl = mm_stick_biped_model(mm_db)
+    var upper_bone = 4 if len(baked_mdl.nodes) > 4 else len(baked_mdl.nodes) - 1
+    var upper_rot = Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.1))
+    var base_clip = NativeAnimation()
+    base_clip.name = "walk_native"
+    base_clip.duration = Float32(0.6)
+    var ch_root = NativeChannel()
+    ch_root.node = 1
+    ch_root.path = 0
+    ch_root.times = [Float32(0.0), Float32(0.6)]
+    ch_root.values = [Float32(0.0), Float32(0.95), Float32(0.0), Float32(0.0), Float32(0.95), Float32(1.2)]
+    base_clip.channels.append(ch_root^)
+    baked_mdl.animations.append(base_clip^)
+    baked_mdl.animations.append(_make_rot_clip("upper_aim", upper_bone, upper_rot))
+
+    var mm_db_baked = MmDatabase()
+    mm_db_baked.bake_clip_features(
+        baked_mdl,
+        0,
+        hip_node=1,
+        left_foot_node=mm_db.bone_left_foot,
+        right_foot_node=mm_db.bone_right_foot,
+        sample_fps=Float32(60.0),
+        stance_tag=STANCE_GROUND,
+    )
+    assert_true(mm_db_baked.nframes >= 30 and mm_db_baked.nfeatures == 27)
+    assert_equal(len(mm_db_baked.model_bone_map()), mm_db_baked.nbones)
+
+    var cfg_mm = MmControllerConfig()
+    cfg_mm.ignore_range_end = 2
+    cfg_mm.ignore_surrounding = 2
+    var mc_check = MmController(mm_db.copy(), cfg_mm)
+    assert_equal(len(mc_check._trns_contacts), 2, "#048: MmController must own persistent _trns_contacts scratch")
+
+    # Parallel ECS test with 4 MotionMatchingComponent entities on JobPool(2):
+    # - `_sys_anim_update` skips them (`without_mask` -> base `clip_time == 0.0`)
+    # - `_sys_anim_motion_matching` runs in parallel and blends/advances upper-body layer (`advance_layers=True`)
+    var g_mm_l = AnimGraphDef()
+    var st_mm = StateDef()
+    st_mm.name = "BaseWalk"
+    st_mm.clip = 0
+    g_mm_l.states.append(st_mm^)
+    var mdef_mm = MaskDef()
+    mdef_mm.name = "upper"
+    mdef_mm.bones.append(baked_mdl.nodes[upper_bone].name)
+    mdef_mm.weights.append(Float32(1.0))
+    mdef_mm.children = False
+    g_mm_l.masks.append(mdef_mm^)
+    var lyr_mm = LayerDef()
+    lyr_mm.name = "AimLayer"
+    lyr_mm.clip = 1
+    lyr_mm.mask = 0
+    lyr_mm.fade = Float32(0.0)
+    lyr_mm.weight = Float32(1.0)
+    g_mm_l.layers.append(lyr_mm^)
+    var clips_mm: List[ClipInfo] = [
+        ClipInfo("walk_native", Float32(0.6), True, Float32(1.0)),
+        ClipInfo("upper_aim", Float32(1.0), True, Float32(1.0)),
+    ]
+
+    var app_mm = EngineApp(AppConfig(worker_threads=2))
+    AnimPlugin().build(app_mm)
+    var acache_mm = app_mm.resources.get_ptr_mut[AnimAssetCache]()
+    acache_mm.value()[unsafe_offset=0].register_model(UInt64(9801), baked_mdl.copy())
+    acache_mm.value()[unsafe_offset=0].register_graph(UInt64(9802), g_mm_l.copy(), clips_mm.copy())
+
+    var ents_mm = List[Entity]()
+    for ei in range(4):
+        var ent = app_mm.world.spawn()
+        var skc = SkeletonComponent(UInt64(9801))
+        skc.skeleton = SkeletonInstance(len(baked_mdl.nodes))
+        skc.skeleton.reset_to_rest(baked_mdl)
+        var mmc = MotionMatchingComponent()
+        mmc.clamp_to_kcc = False
+        mmc.desired_vel_world = Vec3(0.0, 0.0, Float32(1.2) + Float32(ei) * Float32(0.1))
+        var b2n = List[Int](capacity=mm_db.nbones)
+        for bi in range(mm_db.nbones):
+            b2n.append(bi)
+        mmc.attach_mm_controller(MmController(mm_db.copy(), cfg_mm), b2n^, use_lmm=False)
+        var ac = AnimatorComponent(UInt64(9802))
+        _ = app_mm.world.insert[LocalTransform](ent, LocalTransform(Vec3(Float32(ei) * Float32(2.0), 0.0, 0.0)))
+        _ = app_mm.world.insert[SkeletonComponent](ent, skc^)
+        _ = app_mm.world.insert[MotionMatchingComponent](ent, mmc^)
+        _ = app_mm.world.insert[AnimatorComponent](ent, ac^)
+        ents_mm.append(ent)
+
+    for _ in range(4):
+        app_mm.step_one_frame(Float32(1.0 / 60.0))
+
+    for ei in range(4):
+        var ac_p = app_mm.world.get_ptr[AnimatorComponent](ents_mm[ei])
+        var sk_p = app_mm.world.get_ptr[SkeletonComponent](ents_mm[ei])
+        assert_true(Bool(ac_p) and Bool(sk_p))
+        assert_true(
+            ac_p.value()[unsafe_offset=0].animator.clip_time == Float32(0.0),
+            "#048: _sys_anim_update without_mask must skip MotionMatchingComponent base graph evaluation",
+        )
+        assert_true(
+            len(ac_p.value()[unsafe_offset=0].animator.layers) == 1
+            and ac_p.value()[unsafe_offset=0].animator.layers[0].time > Float32(0.04),
+            "#048: _sys_anim_motion_matching must advance upper-body layers via advance_layers=True",
+        )
+        var q_up = sk_p.value()[unsafe_offset=0].skeleton.pose.r[upper_bone]
+        assert_true(
+            abs(q_up.dot(upper_rot)) > Float32(0.98),
+            "#048: parallel _sys_anim_motion_matching must blend upper-body layer onto all 4 entities",
+        )
+    app_mm.shutdown()
+
+
 def main() raises:
-    print("=== Flint v5 v14-D..v22-C Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D..v23-C Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -5274,4 +5584,5 @@ def main() raises:
     test_v20d_multi_skin_joint_remapping_and_mia_preservation()
     test_v21d_parallel_skinning_sub_sm_rotated_pole_and_winding_bvh()
     test_v22c_named_sub_sm_spring_tree_hjnt_and_spatial_grid()
-    print("[PASS] test_flint_v5_character_anim (all 25 v14-D..v22-C suites verified)")
+    test_v23c_mm_cutover_parallel_skin_ragdoll_and_footless_hjnt()
+    print("[PASS] test_flint_v5_character_anim (all 26 v14-D..v23-C suites verified)")

@@ -420,8 +420,8 @@ def test_physical_animator(db: MmDatabase) raises:
         mm.write_model_pose(anim)
         var place = mm.placement()
         if f == 120:
-            pa.hit(rua, Vec3(-20, 0, 0), place.to_world(skel.global_position(rua)))
-        pa.update(world, skel, place, model, anim, DT)
+            pa.hit_world(world, rua, Vec3(-20, 0, 0), place.to_world(skel.global_position(rua)))
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         if f < 120:
             assert_equal(pa.state, PA_IDLE)
             ghost.apply_pose(anim, model)

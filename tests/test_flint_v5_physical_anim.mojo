@@ -130,7 +130,7 @@ def test_idle_exact() raises:
     for f in range(120):
         var anim = _walk(model, Float32(f) * DT)
         place.position.z += SPEED * DT
-        pa.update(world, skel, place, model, anim, DT)
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         assert_equal(pa.state, PA_IDLE)
         assert_true(_pose_diff(skel.pose, anim) == 0.0, "idle output is the animation")
     print("  idle: animation passes through exactly")
@@ -149,7 +149,7 @@ def test_tracking() raises:
     for f in range(150):
         var anim = _walk(model, Float32(f) * DT)
         place.position.z += SPEED * DT
-        pa.update(world, skel, place, model, anim, DT)
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         assert_equal(pa.state, PA_BLEND)
         if f >= 20:
             for i in range(pa.limb_count()):
@@ -159,7 +159,7 @@ def test_tracking() raises:
     assert_equal(pa.falls, 0)
 
 
-def _hit_run(mut pa: PhysicalAnimator, model: NativeModel, world: PhysicsWorld, frames: Int,
+def _hit_run(mut pa: PhysicalAnimator, model: NativeModel, mut world: PhysicsWorld, frames: Int,
              mut swing: Float32, mut back_idle: Int) raises -> Pose:
     var skel = SkeletonInstance(len(model.nodes))
     skel.reset_to_rest(model)
@@ -170,9 +170,9 @@ def _hit_run(mut pa: PhysicalAnimator, model: NativeModel, world: PhysicsWorld, 
         place.position.z += SPEED * DT
         if f == 30:
             var hand = place.to_world(skel.global_position(4))
-            pa.hit(4, Vec3(-22.0, 0.0, 0.0), hand)
+            pa.hit_world(world, 4, Vec3(-22.0, 0.0, 0.0), hand)
             assert_equal(pa.state, PA_BLEND)
-        pa.update(world, skel, place, model, anim, DT)
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         if f > 30 and f < 60:
             swing = max(swing, _angle(skel.pose.r[3], anim.r[3]))
         if f == 40:
@@ -200,8 +200,9 @@ def test_hit_reaction() raises:
     # spread of a fresh hit: arm > chest > pelvis > shin
     var pb = _animator(model)
     var place = Placement()
-    pb.update(world, skel, place, model, _walk(model, 0.0), DT)
-    pb.hit(4, Vec3(-22.0, 0.0, 0.0), place.to_world(skel.global_position(4)))
+    var world_b = _world()
+    pb.update_world(world_b, skel, place, model, _walk(model, 0.0), DT, step_world=True)
+    pb.hit_world(world_b, 4, Vec3(-22.0, 0.0, 0.0), place.to_world(skel.global_position(4)))
     var w_arm = pb.physics_weight(2)
     var w_chest = pb.physics_weight(1)
     var w_pelvis = pb.physics_weight(0)
@@ -226,9 +227,9 @@ def test_knockdown() raises:
             place.position.z += SPEED * DT
         if f == 20:
             var chest = place.to_world(skel.global_position(1))
-            pa.hit(1, Vec3(0.0, 10.0, -220.0), chest)
+            pa.hit_world(world, 1, Vec3(0.0, 10.0, -220.0), chest)
             assert_equal(pa.state, PA_FALLEN)
-        pa.update(world, skel, place, model, anim, DT)
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         if pa.state == PA_FALLEN:
             saw_fallen = True
         if saw_fallen and pa.state == PA_IDLE and resumed < 0:
@@ -246,15 +247,16 @@ def test_knockdown() raises:
 
 def test_determinism() raises:
     var model = _biped()
-    var world = _world()
+    var world_a = _world()
+    var world_b = _world()
     var a = _animator(model)
     var b = _animator(model)
     var s1: Float32 = 0
     var s2: Float32 = 0
     var i1 = -1
     var i2 = -1
-    var m1 = _hit_run(a, model, world, 60, s1, i1)
-    var m2 = _hit_run(b, model, world, 60, s2, i2)
+    var m1 = _hit_run(a, model, world_a, 60, s1, i1)
+    var m2 = _hit_run(b, model, world_b, 60, s2, i2)
     assert_true(_pose_diff(m1, m2) == 0.0)
     assert_true(_pose_diff(m1, _walk(model, 40.0 * DT)) > 0.0)
     print("  determinism: identical poses")

@@ -183,17 +183,17 @@ def main() raises:
         var anim = walk(model, anim_t)
         if f == 48:
             flash_at = place.to_world(skel.global_position(4))
-            pa.hit(4, Vec3(-24.0, 0.0, 0.0), flash_at)
+            pa.hit_world(world, 4, Vec3(-24.0, 0.0, 0.0), flash_at)
             flash = 8
         if f == 150:
             flash_at = place.to_world(skel.global_position(1))
-            pa.hit(1, Vec3(0.0, 0.0, -75.0), flash_at)
+            pa.hit_world(world, 1, Vec3(0.0, 0.0, -75.0), flash_at)
             flash = 8
         if f == 252:
             flash_at = place.to_world(skel.global_position(1))
-            pa.hit(1, Vec3(0.0, 10.0, -230.0), flash_at)
+            pa.hit_world(world, 1, Vec3(0.0, 10.0, -230.0), flash_at)
             flash = 8
-        pa.update(world, skel, place, model, anim, DT)
+        pa.update_world(world, skel, place, model, anim, DT, step_world=True)
         ghost.apply_pose(anim, model)
         if f % 2 == 0:
             cv.cam_z = cv.cam_z + (place.position.z - cv.cam_z) * 0.15

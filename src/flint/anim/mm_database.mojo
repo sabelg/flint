@@ -24,11 +24,13 @@ velocities, and foot contacts from toe speed with a majority filter.
 bone names appended, so the offline trainer (`tools/learned_mm/train.py`) reads the same file;
 `save_features` writes the reference `features.bin` layout.
 """
-from std.math import sqrt, abs
+from std.math import sqrt, abs, isfinite
 from flint.core.math import Vec3
 from flint.core.transform import Quat
 from flint.core.detmath import f32_bits, f32_from_bits, det_exp
 from flint.platform.os import read_bytes, write_bytes
+from flint.assets.model import NativeModel
+from flint.anim.pose import Pose, SkeletonInstance, sample_pose
 from flint.anim.retarget import RetargetSkeleton, RetargetClip
 from flint.anim.mm_springs import (
     MmPose, mm_quat_abs, mm_quat_inv, mm_quat_mul, mm_quat_mul_inv, mm_quat_inv_mul_vec, mm_quat_mul_vec,
@@ -144,6 +146,8 @@ def mm_fk_velocity(
 ) -> Tuple[Vec3, Vec3, Quat, Vec3]:
     """Global position, velocity, rotation and angular velocity of `bone` for the frame whose
     bone 0 sits at index `base` of the flat per-bone arrays."""
+    if bone < 0 or bone >= len(parents):
+        return (Vec3(), Vec3(), Quat.identity(), Vec3())
     var chain = List[Int]()
     var b = bone
     while b >= 0:
@@ -266,12 +270,18 @@ struct MmDatabase(Copyable, Movable):
         return -1
 
     def resolve_bones(mut self):
-        """Feature / contact bones by name (stick biped or SOMA-style names)."""
-        self.bone_hips = self._first(["Hips", "Pelvis"])
-        self.bone_left_foot = self._first(["LeftFoot", "LeftAnkle", "LeftFootMod"])
-        self.bone_right_foot = self._first(["RightFoot", "RightAnkle", "RightFootMod"])
-        self.bone_left_toe = self._first(["LeftToes", "LeftToe", "LeftToeBase"])
-        self.bone_right_toe = self._first(["RightToes", "RightToe", "RightToeBase"])
+        """Feature / contact bones by name (stick biped or SOMA-style names), preserving any
+        explicitly configured indices (e.g. from `bake_clip_features`)."""
+        if self.bone_hips < 0:
+            self.bone_hips = self._first(["Hips", "Pelvis"])
+        if self.bone_left_foot < 0:
+            self.bone_left_foot = self._first(["LeftFoot", "LeftAnkle", "LeftFootMod"])
+        if self.bone_right_foot < 0:
+            self.bone_right_foot = self._first(["RightFoot", "RightAnkle", "RightFootMod"])
+        if self.bone_left_toe < 0:
+            self.bone_left_toe = self._first(["LeftToes", "LeftToe", "LeftToeBase"])
+        if self.bone_right_toe < 0:
+            self.bone_right_toe = self._first(["RightToes", "RightToe", "RightToeBase"])
         if self.bone_hips < 0:
             self.bone_hips = 1 if self.nbones > 1 else 0
 
@@ -1123,6 +1133,177 @@ struct MmDatabase(Copyable, Movable):
             db.names.append("bone_" + String(len(db.names)))
         db.resolve_bones()
         return db^
+
+    def model_bone_map(self) -> List[Int]:
+        """Returns the `bone_to_node` index map (`[-1, 0, 1, ..., nbones - 2]`) mapping a
+        `bake_clip_features`-built `MmDatabase` (bone 0 = Simulation, bone `ni+1` = `model.nodes[ni]`)
+        directly back to `NativeModel` node indices."""
+        var out = List[Int](capacity=self.nbones)
+        if self.nbones > 0:
+            out.append(-1)
+            for bi in range(1, self.nbones):
+                out.append(bi - 1)
+        return out^
+
+    def bake_clip_features(
+        mut self,
+        model: NativeModel,
+        clip_index: Int,
+        hip_node: Int = 0,
+        left_foot_node: Int = -1,
+        right_foot_node: Int = -1,
+        sample_fps: Float32 = MM_FPS,
+        stance_tag: Int = 0,
+        contact_speed: Float32 = Float32(0.15),
+        rebuild_features: Bool = True,
+        weights: MmFeatureWeights = MmFeatureWeights.default(),
+    ):
+        """Bakes a `NativeModel` animation clip directly into this unified `MmDatabase` (#048):
+        samples full-skeleton poses + ground-projected simulation bone (`bone 0`), computes
+        central-difference linear/angular velocities and foot contact tags, appends the clip range
+        with `stance_tag`, and (when `rebuild_features=True`) rebuilds normalized 27-channel
+        matching features, 16/64-frame AABB bounds, and transposed SIMD8 SoA columns."""
+        var n_nodes = len(model.nodes)
+        if clip_index < 0 or clip_index >= len(model.animations) or n_nodes == 0:
+            return
+        var dur = model.animations[clip_index].duration
+        if not isfinite(dur) or dur < Float32(0.0):
+            return
+        var fps = max(Float32(1.0), min(Float32(240.0), sample_fps)) if isfinite(sample_fps) else MM_FPS
+        var dt = Float32(1.0) / fps
+        var nf = max(1, min(60000, Int(dur * fps) + 1))
+        var hip = hip_node if (hip_node >= 0 and hip_node < n_nodes) else 0
+        var nb = n_nodes + 1
+
+        if self.nbones == 0:
+            var node_par = List[Int](length=n_nodes, fill=-1)
+            for ni in range(n_nodes):
+                for ci in range(len(model.nodes[ni].children)):
+                    var ch = model.nodes[ni].children[ci]
+                    if ch >= 0 and ch < n_nodes:
+                        node_par[ch] = ni
+            self.nbones = nb
+            self.names.clear()
+            self.parents.clear()
+            self.names.append("Simulation")
+            self.parents.append(-1)
+            for ni in range(n_nodes):
+                var nm = model.nodes[ni].name
+                self.names.append(nm if nm.byte_length() > 0 else ("node_" + String(ni)))
+                self.parents.append(node_par[ni] + 1 if node_par[ni] >= 0 else 0)
+            self.bone_hips = hip + 1
+            if left_foot_node >= 0 and left_foot_node < n_nodes:
+                self.bone_left_foot = left_foot_node + 1
+            if right_foot_node >= 0 and right_foot_node < n_nodes:
+                self.bone_right_foot = right_foot_node + 1
+            self.resolve_bones()
+        elif self.nbones != nb:
+            return
+
+        var skel = SkeletonInstance(n_nodes)
+        skel.ensure_topology(model)
+        var pose_cur = Pose(n_nodes)
+
+        var pos = List[Vec3](length=nf * nb, fill=Vec3())
+        var qr = List[Quat](length=nf * nb, fill=Quat.identity())
+        var times = List[Float32](capacity=nf)
+
+        for f in range(nf):
+            var t0 = min(dur, Float32(f) * dt)
+            times.append(t0)
+            sample_pose(model, clip_index, t0, pose_cur)
+            skel.apply_pose(pose_cur, model)
+
+            var p_hip = skel.global_position(hip)
+            var sim_p = Vec3(p_hip.x, Float32(0.0), p_hip.z)
+            var fwd = skel.global_rotation(hip).rotate(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)))
+            var fwd_h = Vec3(fwd.x, Float32(0.0), fwd.z)
+            var fl = fwd_h.length()
+            fwd_h = fwd_h * (Float32(1.0) / fl) if fl > Float32(1.0e-6) else Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
+            var sim_r = mm_quat_between(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)), fwd_h)
+            if f > 0 and sim_r.dot(qr[(f - 1) * nb]) < Float32(0.0):
+                sim_r = Quat(-sim_r.x, -sim_r.y, -sim_r.z, -sim_r.w)
+            pos[f * nb] = sim_p
+            qr[f * nb] = sim_r
+
+            var inv_sim_r = mm_quat_inv(sim_r)
+            for ni in range(n_nodes):
+                var bi = ni + 1
+                var lp: Vec3
+                var lq: Quat
+                if self.parents[bi] == 0:
+                    lp = mm_quat_inv_mul_vec(sim_r, skel.global_position(ni) - sim_p)
+                    lq = inv_sim_r.multiply(skel.global_rotation(ni)).normalized()
+                else:
+                    lp = pose_cur.t[ni]
+                    lq = pose_cur.r[ni].normalized()
+                if f > 0 and lq.dot(qr[(f - 1) * nb + bi]) < Float32(0.0):
+                    lq = Quat(-lq.x, -lq.y, -lq.z, -lq.w)
+                pos[f * nb + bi] = lp
+                qr[f * nb + bi] = lq
+
+        var vel = List[Vec3](length=nf * nb, fill=Vec3())
+        var ang = List[Vec3](length=nf * nb, fill=Vec3())
+        if nf >= 2:
+            for f in range(1, nf - 1):
+                for j in range(nb):
+                    var a = (f - 1) * nb + j
+                    var c = f * nb + j
+                    var b = (f + 1) * nb + j
+                    vel[c] = ((pos[b] - pos[c]) * fps + (pos[c] - pos[a]) * fps) * Float32(0.5)
+                    var w1 = mm_quat_to_scaled_angle_axis(mm_quat_abs(mm_quat_mul_inv(qr[b], qr[c])))
+                    var w0 = mm_quat_to_scaled_angle_axis(mm_quat_abs(mm_quat_mul_inv(qr[c], qr[a])))
+                    ang[c] = (w1 * fps + w0 * fps) * Float32(0.5)
+            for j in range(nb):
+                var v0 = (pos[nb + j] - pos[j]) * fps
+                var a0 = mm_quat_to_scaled_angle_axis(mm_quat_abs(mm_quat_mul_inv(qr[nb + j], qr[j]))) * fps
+                vel[j] = v0
+                ang[j] = a0
+                var last = (nf - 1) * nb + j
+                var prev = (nf - 2) * nb + j
+                vel[last] = (pos[last] - pos[prev]) * fps
+                ang[last] = mm_quat_to_scaled_angle_axis(mm_quat_abs(mm_quat_mul_inv(qr[last], qr[prev]))) * fps
+
+        var contact_bones = [
+            self.bone_left_toe if self.bone_left_toe >= 0 else self.bone_left_foot,
+            self.bone_right_toe if self.bone_right_toe >= 0 else self.bone_right_foot,
+        ]
+        var raw_contacts = List[Bool](length=nf * 2, fill=False)
+        for f in range(nf):
+            for c in range(2):
+                var cb = contact_bones[c]
+                if cb < 0 or cb >= nb:
+                    continue
+                var g = mm_fk_velocity(pos, vel, qr, ang, f * nb, self.parents, cb)
+                raw_contacts[f * 2 + c] = g[1].length() < contact_speed
+
+        var first = self.nframes
+        for f in range(nf):
+            for c in range(2):
+                if nf >= 6:
+                    var cnt = 0
+                    for k in range(-3, 3):
+                        var g_i = min(max(f + k, 0), nf - 1)
+                        if raw_contacts[g_i * 2 + c]:
+                            cnt += 1
+                    self.contacts.append(cnt >= 3)
+                else:
+                    self.contacts.append(raw_contacts[f * 2 + c])
+        for i in range(nf * nb):
+            self.pos.append(pos[i])
+            self.vel.append(vel[i])
+            self.rot.append(qr[i])
+            self.ang.append(ang[i])
+        for f in range(nf):
+            self.frame_clip_indices.append(clip_index)
+            self.frame_source_indices.append(f)
+            self.frame_times.append(times[f])
+            self.frame_stances.append(stance_tag)
+        self.nframes += nf
+        self.range_starts.append(first)
+        self.range_stops.append(first + nf)
+        if rebuild_features and self.nframes > 0:
+            self.build_matching_features(weights)
 
     def save_features(self, path: String) raises:
         var w = MmBytes()

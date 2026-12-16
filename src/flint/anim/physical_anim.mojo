@@ -172,6 +172,7 @@ struct PhysicalAnimator(Copyable, Movable):
         self._ensure_limbs()
         if self.state == PA_FALLEN:
             self.rsm.ragdoll.apply_impulse_at_bone(bone_node, world_impulse, world_point)
+            self.rsm._world_dirty = True
             return
         var limb = self.rsm.ragdoll.limb_for_bone(bone_node)
         if limb < 0:
@@ -218,6 +219,7 @@ struct PhysicalAnimator(Copyable, Movable):
         self.rsm.ragdoll.clear_world_targets()
         self.rsm.state = RAGDOLL_SM_LIMP
         self.rsm.limp_timer = Float32(0.0)
+        self.rsm._world_dirty = True
         for i in range(len(self.hit_level)):
             self.hit_level[i] = Float32(1.0)
         self.state = PA_FALLEN
@@ -240,101 +242,6 @@ struct PhysicalAnimator(Copyable, Movable):
             var piv = placement.to_world(self.anim_skel.global_position(node))
             self.targets_pos[i] = piv + q.rotate(self.rsm.ragdoll.limbs[i].local_com_offset * self.rsm.ragdoll.scale)
             self.targets_rot[i] = q
-
-    def update(
-        mut self,
-        world: PhysicsWorld,
-        mut skel: SkeletonInstance,
-        mut placement: Placement,
-        model: NativeModel,
-        anim_pose: Pose,
-        dt: Float32,
-    ):
-        """Advances one frame: `anim_pose` is this frame's animated pose (model space under
-        `placement`); the blended result is written to `skel`."""
-        self._ensure_limbs()
-        skel.ensure_topology(model)
-        if self.limb_count() == 0 or anim_pose.count() != len(model.nodes):
-            skel.apply_pose(anim_pose, model)
-            return
-
-        if self.state == PA_FALLEN:
-            self.rsm.update(world, skel, placement, model, anim_pose, dt, True, self.substeps)
-            if self.rsm.state == RAGDOLL_SM_ANIMATED:
-                if not self.recovering:
-                    self.recovering = True
-                    self.recover_timer = Float32(0.0)
-                self.recover_timer += max(Float32(0.0), dt)
-                if self.recover_timer >= self.recover_seconds:
-                    for i in range(len(self.hit_level)):
-                        self.hit_level[i] = Float32(0.0)
-                    self.state = PA_IDLE
-                    self.has_prev = False
-                    self.recovering = False
-            return
-
-        self.anim_skel.ensure_topology(model)
-        if self.has_prev:
-            self.anim_skel.snapshot_prev_matrices()
-        self.anim_skel.apply_pose(anim_pose, model)
-
-        if not self.has_prev or (self.state == PA_IDLE and not self._blending_needed()):
-            # mirror the animation (with its velocities) so a hit starts from it
-            if self.has_prev:
-                self.rsm.ragdoll.handoff_from_skeleton(self.anim_skel, placement, model, dt, self.prev_place)
-            else:
-                self.rsm.ragdoll.handoff_from_skeleton(self.anim_skel, placement, model, dt)
-            self._animated_targets(placement)
-            self.rsm.ragdoll.set_world_targets(self.targets_pos, self.targets_rot, dt, True)
-            self.prev_place = placement
-            self.has_prev = True
-            skel.apply_pose(anim_pose, model)
-            if self._blending_needed():
-                self.state = PA_BLEND
-                self.rsm.ragdoll.set_active_pd(1.0)
-            return
-
-        # ---- blend
-        self.rsm.sync_physics_environment(world)
-        self.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
-        self._animated_targets(placement)
-        self.rsm.ragdoll.set_world_targets(self.targets_pos, self.targets_rot, dt)
-        var n = self.rsm.ragdoll.limb_count()
-        for i in range(n):
-            var lvl = self.hit_level[i]
-            self.rsm.ragdoll.drive_strength[i] = max(Float32(0.0), Float32(1.0) - self.strength_drop * lvl)
-            self.rsm.ragdoll.limb_motor[i] = max(Float32(0.0), Float32(1.0) - self.motor_drop * lvl)
-        self.rsm.ragdoll.step(dt, self.substeps)
-        self.prev_place = placement
-        self.has_prev = True
-
-        self.last_pelvis_error = (self.rsm.ragdoll.states[0].com_pos - self.targets_pos[0]).length()
-        if self.last_pelvis_error > self.fall_distance * self.rsm.ragdoll.scale:
-            self.fall()
-            self.rsm.ragdoll.write_to_skeleton(skel, model, placement)
-            return
-
-        var phys = self.rsm.ragdoll.pose_in_frame(placement.position, placement.yaw * DEG, anim_pose)
-        self.out_pose.assign(anim_pose)
-        for i in range(n):
-            var u = self.rsm.ragdoll.limbs[i].bone_node
-            if u < 0 or u >= self.out_pose.count():
-                continue
-            var w = self.physics_weight(i)
-            if w <= Float32(0.0):
-                continue
-            self.out_pose.r[u] = anim_pose.r[u].nlerp(phys.r[u], w)
-            if self.rsm.ragdoll.limbs[i].parent_limb < 0:
-                self.out_pose.t[u] = anim_pose.t[u] + (phys.t[u] - anim_pose.t[u]) * w
-        skel.apply_pose(self.out_pose, model)
-
-        # hit levels decay; with none left the controller goes back to mirroring
-        var keep = det_exp(-_LN2 * max(Float32(0.0), dt) / max(Float32(1.0e-3), self.hit_halflife))
-        for i in range(n):
-            var v = self.hit_level[i] * keep
-            self.hit_level[i] = v if v > Float32(2.0e-3) else Float32(0.0)
-        if not self._blending_needed():
-            self.state = PA_IDLE
 
     def push_world_targets(
         mut self,
@@ -474,6 +381,8 @@ struct PhysicalAnimator(Copyable, Movable):
             return
 
         if self.state == PA_FALLEN:
+            if self.rsm.world_ragdoll_slot >= 0 and self.rsm.world_ragdoll_slot < len(world.ragdolls):
+                world.clear_ragdoll_world_targets(self.rsm.world_ragdoll_slot)
             self.rsm.update_world(
                 world,
                 skel,
@@ -577,7 +486,10 @@ struct PhysicalAnimator(Copyable, Movable):
             return
         var slot = self.push_world_targets(world, placement, model, anim_pose, dt)
         if step_world and slot >= 0:
-            world.step(dt)
+            var ns = max(1, self.substeps)
+            var sub_dt = dt / Float32(ns)
+            for _ in range(ns):
+                world.step(sub_dt)
         self.readback_and_blend(world, skel, placement, model, anim_pose, dt)
 
     # ------------------------------------------------------------------ binary rollback codec

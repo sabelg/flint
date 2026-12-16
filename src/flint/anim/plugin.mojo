@@ -53,7 +53,7 @@ from flint.anim.jacobian_ik import (
     solve_two_hand_grip_skeleton,
 )
 from flint.anim.mecha_ik import DigitigradeLegDriver, FourBarLinkageDriver
-from flint.anim.motion_matching import MM_BACKEND_SIMD8_DB, MotionMatchingComponent
+from flint.anim.motion_matching import MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.physical_anim import PA_BLEND, PA_FALLEN, PA_IDLE, PhysicalAnimator
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
@@ -2914,6 +2914,7 @@ def _sys_anim_update(
             )
         )
 
+    var mm_mask = world.bit_for[MotionMatchingComponent]()
     if fixed_pass != 0:
         def _visit_fixed(
             e: Entity,
@@ -2923,7 +2924,9 @@ def _sys_anim_update(
         ) capturing:
             _gather_anim_entity(e, sk_ptr, ac_ptr, Int(kcc_ptr))
 
-        _ = world.for_each3[SkeletonComponent, AnimatorComponent, CharacterControllerComponent, _visit_fixed]()
+        _ = world.for_each3[SkeletonComponent, AnimatorComponent, CharacterControllerComponent, _visit_fixed](
+            without_mask=mm_mask
+        )
     else:
         def _visit_var(
             e: Entity,
@@ -2933,7 +2936,7 @@ def _sys_anim_update(
             var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](e)
             _gather_anim_entity(e, sk_ptr, ac_ptr, Int(kcc_opt.value()) if kcc_opt else 0)
 
-        _ = world.for_each2[SkeletonComponent, AnimatorComponent, _visit_var]()
+        _ = world.for_each2[SkeletonComponent, AnimatorComponent, _visit_var](without_mask=mm_mask)
 
     # Phase 2 (parallel over JobPool when enough animated rigs are active, else inline serial).
     var n_work = len(work_items)
@@ -3444,6 +3447,78 @@ def _sys_anim_physical_anim(
     _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent, _visit_pa]()
 
 
+@fieldwise_init
+struct _MmWorkItem(Copyable, ImplicitlyCopyable, Movable):
+    var mm_addr: Int
+    var sk_addr: Int
+    var ac_addr: Int
+    var lt_addr: Int
+    var kcc_addr: Int
+    var m_idx: Int
+    var ignore_bid: Int
+    var dt: Float32
+    var phys_addr: Int
+    var root_pos: Vec3
+    var root_rot: Quat
+    var out_ok: Bool
+    var out_pos: Vec3
+    var out_rot: Quat
+
+
+@fieldwise_init
+struct _MmParallelShared(Copyable, ImplicitlyCopyable, Movable):
+    var items_addr: Int
+    var models_addr: Int
+    var item_count: Int
+    var items_per_job: Int
+
+
+def _eval_mm_work_item(mut item: _MmWorkItem, models: List[NativeModel]):
+    ref mm = Pointer[MotionMatchingComponent, MutAnyOrigin](unsafe_from_address=item.mm_addr)[unsafe_offset=0]
+    ref sk = Pointer[SkeletonComponent, MutAnyOrigin](unsafe_from_address=item.sk_addr)[unsafe_offset=0]
+    ref model = models[item.m_idx]
+    var lmm_res = mm.step_mm_controller(
+        sk.skeleton,
+        model,
+        item.dt,
+        item.root_pos,
+        item.root_rot,
+        item.kcc_addr,
+        item.phys_addr,
+        item.ignore_bid,
+    )
+    if item.ac_addr != 0:
+        ref ac_mm = Pointer[AnimatorComponent, MutAnyOrigin](unsafe_from_address=item.ac_addr)[unsafe_offset=0]
+        if len(ac_mm.foot_in_stance) < 2:
+            ac_mm.foot_in_stance = [mm.last_contacts[0], mm.last_contacts[1]]
+        else:
+            ac_mm.foot_in_stance[0] = mm.last_contacts[0]
+            ac_mm.foot_in_stance[1] = mm.last_contacts[1]
+        # Blend & advance upper-body / masked / additive Animator.layers cleanly on top of MmController (#047/#048)
+        if ac_mm.animator.configured() and len(ac_mm.animator.graph.layers) > 0:
+            var layer_dt = (
+                item.dt * ac_mm.speed
+                if (ac_mm.playing and isfinite(ac_mm.speed) and ac_mm.speed > Float32(0.0))
+                else Float32(0.0)
+            )
+            ac_mm.animator.apply_layers_to_skeleton(
+                sk.skeleton, model, item.m_idx, layer_dt, advance_layers=True
+            )
+    item.out_ok = lmm_res[0]
+    item.out_pos = lmm_res[1]
+    item.out_rot = lmm_res[2]
+
+
+def _run_mm_parallel_job(shared_addr: Int, job_idx: Int):
+    ref shared = Pointer[_MmParallelShared, ImmutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
+    ref items = Pointer[List[_MmWorkItem], MutAnyOrigin](unsafe_from_address=shared.items_addr)[unsafe_offset=0]
+    ref models = Pointer[List[NativeModel], ImmutAnyOrigin](unsafe_from_address=shared.models_addr)[unsafe_offset=0]
+    var first = job_idx * shared.items_per_job
+    var end = min(shared.item_count, first + shared.items_per_job)
+    for k in range(first, end):
+        _eval_mm_work_item(items[k], models)
+
+
 def _sys_anim_motion_matching(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -3451,9 +3526,9 @@ def _sys_anim_motion_matching(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Drives entities with `MotionMatchingComponent` + `SkeletonComponent` (and optional `AnimatorComponent`).
-    Supports unified SIMD8-DB (`tick_animator=False` to eliminate double-ticking with `_sys_anim_update`)
-    and Learned Motion Matching (`MmController`/`LmmNetworks`) backends with KCC clamping & stride warping."""
+    """Unified one-path `MmController`/`MmDatabase` (`MM_BACKEND_MM_DB`/`MM_BACKEND_LMM`) motion
+    matching system (#048) with parallel `JobPool` dispatch, KCC clamping, terrain-raycast foot
+    locking, spatial stride warping, and upper-body `Animator.apply_layers_to_skeleton`."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var cache_opt = resources.get_ptr[AnimAssetCache]()
@@ -3468,22 +3543,31 @@ def _sys_anim_motion_matching(
     var phys_opt = resources.get_ptr[PhysicsWorld]()
     var phys_addr = Int(phys_opt.value()) if phys_opt else 0
 
+    var work_items = List[_MmWorkItem]()
+
+    # Phase 1 (serial): gather enabled MmController entities, ensure topology, snapshot prev mats, bind upper-body layers.
     def _visit_mm(
         e: Entity,
         mm_ptr: Pointer[MotionMatchingComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
     ) capturing:
         ref mm = mm_ptr[unsafe_offset=0]
-        if not mm.enabled:
+        if not mm.enabled or not mm.has_mm_controller():
             return
         ref sk = sk_ptr[unsafe_offset=0]
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        ref model = cache.models[m_idx]
         if sk.skeleton.node_count == 0:
-            sk.skeleton.reset_to_rest(cache.models[m_idx])
-        ref w_ro = world_ptr[unsafe_offset=0]
+            sk.skeleton.reset_to_rest(model)
+            sk.dirty_topology = False
+        elif sk.dirty_topology:
+            sk.skeleton.ensure_topology(model)
+            sk.dirty_topology = False
+        sk.skeleton.snapshot_prev_matrices()
 
+        ref w_ro = world_ptr[unsafe_offset=0]
         var root_pos = Vec3()
         var root_rot = Quat.identity()
         var lt_opt = w_ro.get_ptr_mut[LocalTransform](e)
@@ -3492,83 +3576,66 @@ def _sys_anim_motion_matching(
             root_rot = lt_opt.value()[unsafe_offset=0].rotation.normalized()
 
         var ac_opt = w_ro.get_ptr_mut[AnimatorComponent](e)
-        var ignore_bid = ac_opt.value()[unsafe_offset=0].ignore_body_id if ac_opt else -1
+        var ignore_bid = -1
+        if ac_opt:
+            ref ac = ac_opt.value()[unsafe_offset=0]
+            ignore_bid = ac.ignore_body_id
+            if ac.graph_id != 0:
+                _bind_cached_graph(ac, cache, m_idx)
 
-        # Preserve player stick intent (`mm.desired_vel_world`) for trajectory prediction;
-        # reserve live `CharacterControllerComponent` velocity strictly for stride-warp & root clamping.
-        var desired_vel = mm.desired_vel_world
-        var stride_vel = desired_vel
-        var has_kcc_stride_vel = False
         var kcc_addr = 0
         if mm.clamp_to_kcc:
             var kcc_opt = w_ro.get_ptr[CharacterControllerComponent](e)
             if kcc_opt and kcc_opt.value()[unsafe_offset=0].active:
                 kcc_addr = Int(Pointer(to=kcc_opt.value()[unsafe_offset=0].controller))
-                var kcc_v = kcc_opt.value()[unsafe_offset=0].controller.velocity
-                var kcc_h = Vec3(kcc_v.x, Float32(0.0), kcc_v.z)
-                if kcc_h.length_squared() > Float32(1.0e-4):
-                    stride_vel = kcc_h
-                    has_kcc_stride_vel = True
 
-        if mm.backend != MM_BACKEND_SIMD8_DB and mm.has_mm_controller():
-            var lmm_res = mm.step_mm_controller(
-                sk.skeleton,
-                cache.models[m_idx],
+        work_items.append(
+            _MmWorkItem(
+                Int(mm_ptr),
+                Int(sk_ptr),
+                Int(ac_opt.value()) if ac_opt else 0,
+                Int(lt_opt.value()) if (lt_opt and not mm.clamp_to_kcc) else 0,
+                kcc_addr,
+                m_idx,
+                ignore_bid,
                 dt,
+                phys_addr,
                 root_pos,
                 root_rot,
-                kcc_addr,
-                phys_addr,
-                ignore_bid,
+                False,
+                Vec3(),
+                Quat.identity(),
             )
-            if ac_opt:
-                ref ac_mm = ac_opt.value()[unsafe_offset=0]
-                if len(ac_mm.foot_in_stance) < 2:
-                    ac_mm.foot_in_stance = [mm.last_contacts[0], mm.last_contacts[1]]
-                else:
-                    ac_mm.foot_in_stance[0] = mm.last_contacts[0]
-                    ac_mm.foot_in_stance[1] = mm.last_contacts[1]
-                # Blend upper-body / masked / additive Animator.layers cleanly on top of MmController locomotion (#047/#048)
-                if ac_mm.animator.configured() and len(ac_mm.animator.graph.layers) > 0:
-                    ac_mm.animator.apply_layers_to_skeleton(
-                        sk.skeleton, cache.models[m_idx], m_idx, dt, advance_layers=not ac_mm.bound
-                    )
-            if lmm_res[0] and lt_opt and not mm.clamp_to_kcc:
-                lt_opt.value()[unsafe_offset=0].translation = lmm_res[1]
-                lt_opt.value()[unsafe_offset=0].rotation = lmm_res[2].normalized()
-            return
-
-        if not ac_opt or mm.database.count() == 0:
-            return
-        ref ac = ac_opt.value()[unsafe_offset=0]
-        var l_hint = (1 if ac.foot_in_stance[0] else 0) if len(ac.foot_in_stance) > 0 else -1
-        var r_hint = (1 if ac.foot_in_stance[1] else 0) if len(ac.foot_in_stance) > 1 else -1
-        # CRITICAL: tick_animator=False because `_sys_anim_update` already ticked `ac.animator` once this frame!
-        _ = mm.controller.update(
-            mm.database,
-            ac.animator,
-            sk.skeleton,
-            cache.models[m_idx],
-            m_idx,
-            desired_vel,
-            mm.desired_facing_rad,
-            dt,
-            mm.ground_y_model,
-            tick_animator=False,
-            root_pos_world=root_pos,
-            root_rot_world=root_rot,
-            left_contact_hint=l_hint,
-            right_contact_hint=r_hint,
-            phys_addr=phys_addr,
-            ignore_body_id=ignore_bid,
-            spatial_stride_warp=mm.apply_stride_warp,
-            stride_vel_world=stride_vel,
-            use_stride_vel=has_kcc_stride_vel,
         )
-        if mm.apply_stride_warp:
-            ac.speed = mm.controller.stride_warp_scale
 
     _ = world.for_each2[MotionMatchingComponent, SkeletonComponent, _visit_mm]()
+
+    # Phase 2 (parallel over JobPool when multiple MM characters are active and pool is ready, else serial).
+    var n_work = len(work_items)
+    if n_work >= 2 and Int(_pool_ptr) != 0 and _pool_ptr[unsafe_offset=0].ready():
+        var workers = max(1, _pool_ptr[unsafe_offset=0].workers)
+        var per_job = max(1, (n_work + workers - 1) // workers)
+        var n_jobs = (n_work + per_job - 1) // per_job
+        var shared = _MmParallelShared(
+            Int(Pointer(to=work_items)),
+            Int(Pointer(to=cache.models)),
+            n_work,
+            per_job,
+        )
+        run_parallel_ctx(_pool_ptr[unsafe_offset=0], n_jobs, shared, _run_mm_parallel_job)
+        _ = shared.item_count
+    else:
+        for k in range(n_work):
+            _eval_mm_work_item(work_items[k], cache.models)
+
+    # Phase 3 (serial deterministic writeback): update non-KCC-clamped LocalTransform root motion.
+    for k in range(n_work):
+        ref item = work_items[k]
+        if item.out_ok and item.lt_addr != 0:
+            ref lt = Pointer[LocalTransform, MutAnyOrigin](unsafe_from_address=item.lt_addr)[unsafe_offset=0]
+            lt.translation = item.out_pos
+            lt.rotation = item.out_rot.normalized()
+    _ = len(work_items)
 
 
 def _sys_anim_specialized_ik(
