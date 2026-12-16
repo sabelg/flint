@@ -60,9 +60,20 @@ struct WasmSharedArena(Copyable, Movable):
 
     def reset(mut self, base_addr: Int, capacity_bytes: Int):
         """Initializes or resets the shared arena over `[base_addr, base_addr + capacity_bytes)`."""
-        var aligned_base = _align_up(max(0, base_addr))
-        var delta = aligned_base - max(0, base_addr)
-        var usable = max(0, capacity_bytes - delta)
+        if base_addr < 0 or capacity_bytes <= 0:
+            self.magic = WASM_ARENA_MAGIC
+            self.base_addr = 0
+            self.capacity = 0
+            self.bump_cursor = 0
+            self.block_count = 0
+            self.alloc_count = 0
+            self.free_count = 0
+            for i in range(WASM_ARENA_MAX_BLOCKS):
+                self.blocks[i] = WasmArenaBlock()
+            return
+        var aligned_base = _align_up(base_addr)
+        var delta = aligned_base - base_addr
+        var usable = min(0x7FFFFFFF, max(0, capacity_bytes - delta))
         self.magic = WASM_ARENA_MAGIC
         self.base_addr = aligned_base
         self.capacity = Int32(usable)
@@ -75,10 +86,17 @@ struct WasmSharedArena(Copyable, Movable):
 
     def alloc(mut self, size_bytes: Int, align: Int = WASM_ARENA_ALIGN, tag: UInt8 = 0) -> Int:
         """Allocates `size_bytes` with power-of-two `align` via best-fit free-list or bump fallback."""
-        if size_bytes <= 0 or self.capacity <= 0:
+        if size_bytes <= 0 or self.capacity <= 0 or size_bytes > Int(self.capacity):
             return 0
         var eff_align = WASM_ARENA_ALIGN if align <= 0 else align
+        # Validate power-of-two alignment and guard 32-bit overflow before aligning
+        if (eff_align & (eff_align - 1)) != 0 or eff_align > 65536:
+            return 0
+        if size_bytes > 0x7FFFFFFF - (eff_align - 1):
+            return 0
         var req = _align_up(size_bytes, eff_align)
+        if req <= 0 or req > Int(self.capacity):
+            return 0
 
         # 1. Best-fit search in freed blocks
         var best_idx = -1
@@ -106,18 +124,26 @@ struct WasmSharedArena(Copyable, Movable):
             self.alloc_count += 1
             return Int(self.base_addr) + blk_off
 
-        # 2. Bump allocation from end of cursor
-        var abs_cur = Int(self.base_addr) + Int(self.bump_cursor)
-        var aligned_abs = _align_up(abs_cur, eff_align)
-        var rel_off = aligned_abs - Int(self.base_addr)
-        if rel_off + req > Int(self.capacity):
+        # 2. Bump allocation from end of cursor (fail cleanly if block metadata table is full)
+        if Int(self.block_count) >= WASM_ARENA_MAX_BLOCKS:
             return 0
-        if Int(self.block_count) < WASM_ARENA_MAX_BLOCKS:
-            var idx = Int(self.block_count)
-            self.blocks[idx] = WasmArenaBlock(
-                Int32(rel_off), Int32(req), UInt8(1), tag, UInt8(0), UInt8(0)
-            )
-            self.block_count += 1
+        var cur = Int(self.bump_cursor)
+        if cur < 0 or cur > Int(self.capacity):
+            return 0
+        var abs_cur = Int(self.base_addr) + cur
+        var rem_align = abs_cur & (eff_align - 1)
+        var pad = 0 if rem_align == 0 else (eff_align - rem_align)
+        if cur > 0x7FFFFFFF - pad:
+            return 0
+        var rel_off = cur + pad
+        if rel_off < 0 or rel_off > Int(self.capacity) - req:
+            return 0
+        var aligned_abs = Int(self.base_addr) + rel_off
+        var idx = Int(self.block_count)
+        self.blocks[idx] = WasmArenaBlock(
+            Int32(rel_off), Int32(req), UInt8(1), tag, UInt8(0), UInt8(0)
+        )
+        self.block_count += 1
         self.bump_cursor = Int32(rel_off + req)
         self.alloc_count += 1
         return aligned_abs

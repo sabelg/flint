@@ -16,13 +16,32 @@ from flint.wasm_jit.types import WasmJitCtx
 
 comptime JitEntryFn = def(Int) thin abi("C") -> UInt32
 
-# Linux / POSIX mmap & mprotect constants
+# Linux / POSIX / Windows virtual memory constants
 comptime _PROT_READ: Int32 = 1
 comptime _PROT_WRITE: Int32 = 2
 comptime _PROT_EXEC: Int32 = 4
-comptime _MAP_PRIVATE_ANON_LINUX: Int32 = 0x22      # MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20)
-comptime _MAP_PRIVATE_ANON_MACOS: Int32 = 0x1802    # MAP_PRIVATE (0x02) | MAP_ANON (0x1000) | MAP_JIT (0x0800)
-comptime _PAGE_SIZE: Int = 4096
+comptime _MAP_PRIVATE_ANON_LINUX: Int32 = 0x22         # MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20)
+comptime _MAP_PRIVATE_ANON_MACOS_STRICT: Int32 = 0x1002  # MAP_PRIVATE (0x02) | MAP_ANON (0x1000)
+comptime _MAP_PRIVATE_ANON_MACOS_JIT: Int32 = 0x1802     # MAP_PRIVATE (0x02) | MAP_ANON (0x1000) | MAP_JIT (0x0800)
+comptime _SC_PAGESIZE_LINUX: Int32 = 30
+comptime _SC_PAGESIZE_MACOS: Int32 = 29
+comptime _WIN_MEM_COMMIT_RESERVE: UInt32 = 0x3000
+comptime _WIN_MEM_RELEASE: UInt32 = 0x8000
+comptime _WIN_PAGE_READWRITE: UInt32 = 0x04
+comptime _WIN_PAGE_EXECUTE_READ: UInt32 = 0x20
+comptime _JIT_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+
+
+def _os_page_size() -> Int:
+    """Queries the active OS virtual memory page size (`sysconf(_SC_PAGESIZE)` on POSIX, 4096 fallback)."""
+    comptime if CompilationTarget.is_linux():
+        var ps = Int(external_call["sysconf", Int64](_SC_PAGESIZE_LINUX))
+        return ps if ps >= 4096 else 4096
+    elif CompilationTarget.is_macos():
+        var ps = Int(external_call["sysconf", Int64](_SC_PAGESIZE_MACOS))
+        return ps if ps >= 4096 else 4096
+    else:
+        return 4096
 
 
 def current_jit_arch() -> String:
@@ -37,7 +56,7 @@ def current_jit_arch() -> String:
 
 def wasm_jit_host_supported() -> Bool:
     """Returns True when the current compilation target supports live native W^X JIT execution."""
-    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos() or _JIT_IS_WINDOWS:
         comptime if CompilationTarget.has_neon() or CompilationTarget.is_x86():
             return True
     return False
@@ -49,7 +68,7 @@ def _cast_jit_entry(addr: Int) -> JitEntryFn:
 
 
 struct WasmJitExecMemory(Movable):
-    """Non-Copyable RAII W^X executable code region (`mmap` RW -> copy -> `mprotect` RX -> `__clear_cache`)."""
+    """Non-Copyable RAII W^X executable code region (`mmap`/`VirtualAlloc` RW -> copy -> RX -> I-cache flush)."""
     var base_addr: Int
     var mapped_bytes: Int
     var code_bytes: Int
@@ -65,23 +84,28 @@ struct WasmJitExecMemory(Movable):
         if self.base_addr != 0 and self.mapped_bytes > 0:
             comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
                 _ = external_call["munmap", Int32](self.base_addr, Int64(self.mapped_bytes))
+            elif _JIT_IS_WINDOWS:
+                _ = external_call["VirtualFree", Int32](self.base_addr, Int64(0), _WIN_MEM_RELEASE)
 
     def release(mut self):
         if self.base_addr != 0 and self.mapped_bytes > 0:
             comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
                 _ = external_call["munmap", Int32](self.base_addr, Int64(self.mapped_bytes))
+            elif _JIT_IS_WINDOWS:
+                _ = external_call["VirtualFree", Int32](self.base_addr, Int64(0), _WIN_MEM_RELEASE)
         self.base_addr = 0
         self.mapped_bytes = 0
         self.code_bytes = 0
         self.executable = False
 
     def map_and_seal(mut self, code: List[UInt8]) -> Bool:
-        """Maps anonymous RW memory, copies `code`, seals strictly to RX (`mprotect`), and flushes I-cache."""
+        """Maps anonymous RW memory, copies `code`, seals strictly to RX (`mprotect`/`VirtualProtect`), and flushes I-cache."""
         self.release()
         var n = len(code)
         if n <= 0:
             return False
-        var map_len = ((n + _PAGE_SIZE - 1) // _PAGE_SIZE) * _PAGE_SIZE
+        var page_size = _os_page_size()
+        var map_len = ((n + page_size - 1) // page_size) * page_size
         comptime if CompilationTarget.is_linux():
             var addr = external_call["mmap", Int](
                 Int(0),
@@ -110,24 +134,78 @@ struct WasmJitExecMemory(Movable):
             self.executable = True
             return True
         elif CompilationTarget.is_macos():
-            var addr = external_call["mmap", Int](
+            comptime if CompilationTarget.has_neon():
+                # Apple Silicon hardware-enforced MAP_JIT W^X thread toggle
+                var addr = external_call["mmap", Int](
+                    Int(0),
+                    Int64(map_len),
+                    _PROT_READ | _PROT_WRITE | _PROT_EXEC,
+                    _MAP_PRIVATE_ANON_MACOS_JIT,
+                    Int32(-1),
+                    Int64(0),
+                )
+                if addr == 0 or addr == -1:
+                    return False
+                external_call["pthread_jit_write_protect_np", NoneType](Int32(0))
+                var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr)
+                for i in range(n):
+                    dst[unsafe_offset=i] = code[i]
+                external_call["pthread_jit_write_protect_np", NoneType](Int32(1))
+                external_call["sys_icache_invalidate", NoneType](addr, Int64(n))
+                self.base_addr = addr
+                self.mapped_bytes = map_len
+                self.code_bytes = n
+                self.executable = True
+                return True
+            else:
+                # macOS Intel: strict W^X (mmap RW -> copy -> mprotect RX; never permanent RWX!)
+                var addr = external_call["mmap", Int](
+                    Int(0),
+                    Int64(map_len),
+                    _PROT_READ | _PROT_WRITE,
+                    _MAP_PRIVATE_ANON_MACOS_STRICT,
+                    Int32(-1),
+                    Int64(0),
+                )
+                if addr == 0 or addr == -1:
+                    return False
+                var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr)
+                for i in range(n):
+                    dst[unsafe_offset=i] = code[i]
+                var rc = external_call["mprotect", Int32](
+                    addr, Int64(map_len), _PROT_READ | _PROT_EXEC
+                )
+                if rc != 0:
+                    _ = external_call["munmap", Int32](addr, Int64(map_len))
+                    return False
+                self.base_addr = addr
+                self.mapped_bytes = map_len
+                self.code_bytes = n
+                self.executable = True
+                return True
+        elif _JIT_IS_WINDOWS:
+            var addr = external_call["VirtualAlloc", Int](
                 Int(0),
                 Int64(map_len),
-                _PROT_READ | _PROT_WRITE | _PROT_EXEC,
-                _MAP_PRIVATE_ANON_MACOS,
-                Int32(-1),
-                Int64(0),
+                _WIN_MEM_COMMIT_RESERVE,
+                _WIN_PAGE_READWRITE,
             )
-            if addr == 0 or addr == -1:
+            if addr == 0:
                 return False
-            comptime if CompilationTarget.has_neon():
-                external_call["pthread_jit_write_protect_np", NoneType](Int32(0))
             var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr)
             for i in range(n):
                 dst[unsafe_offset=i] = code[i]
-            comptime if CompilationTarget.has_neon():
-                external_call["pthread_jit_write_protect_np", NoneType](Int32(1))
-                external_call["sys_icache_invalidate", NoneType](addr, Int64(n))
+            var old_prot: UInt32 = 0
+            var ok = external_call["VirtualProtect", Int32](
+                addr,
+                Int64(map_len),
+                _WIN_PAGE_EXECUTE_READ,
+                Int(Pointer(to=old_prot)),
+            )
+            if ok == 0:
+                _ = external_call["VirtualFree", Int32](addr, Int64(0), _WIN_MEM_RELEASE)
+                return False
+            _ = external_call["FlushInstructionCache", Int32](Int(-1), addr, Int64(n))
             self.base_addr = addr
             self.mapped_bytes = map_len
             self.code_bytes = n
@@ -194,11 +272,15 @@ struct WasmJitCompiledModule(Copyable, Movable):
         if self._exec_addr != 0 and self._exec_mapped_len > 0:
             comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
                 _ = external_call["munmap", Int32](self._exec_addr, Int64(self._exec_mapped_len))
+            elif _JIT_IS_WINDOWS:
+                _ = external_call["VirtualFree", Int32](self._exec_addr, Int64(0), _WIN_MEM_RELEASE)
 
     def release_exec(mut self):
         if self._exec_addr != 0 and self._exec_mapped_len > 0:
             comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
                 _ = external_call["munmap", Int32](self._exec_addr, Int64(self._exec_mapped_len))
+            elif _JIT_IS_WINDOWS:
+                _ = external_call["VirtualFree", Int32](self._exec_addr, Int64(0), _WIN_MEM_RELEASE)
         self._exec_addr = 0
         self._exec_mapped_len = 0
 

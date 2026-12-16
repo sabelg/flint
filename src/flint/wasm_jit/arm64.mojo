@@ -36,6 +36,7 @@ from flint.wasm_jit.types import (
     JIT_BULK_OP_FILL,
     JIT_MAX_CALL_DEPTH,
     JIT_MAX_LOCALS,
+    JIT_MAX_PARAMS,
     JIT_VSTACK_SLOTS,
     WASM_BT_VOID,
     WASM_TRAP_BOUNDS,
@@ -119,12 +120,15 @@ comptime COND_LE: UInt32 = 0xD  # signed <=
 struct Arm64Emitter(Copyable, Movable):
     """Zero-C AArch64 instruction encoder emitting 32-bit little-endian instruction words."""
     var words: List[UInt32]
+    var overflow: Bool
 
     def __init__(out self, capacity: Int = 1024):
         self.words = List[UInt32](capacity=capacity)
+        self.overflow = False
 
     def __init__(out self, *, copy: Self):
         self.words = copy.words.copy()
+        self.overflow = copy.overflow
 
     @always_inline
     def pc(self) -> Int:
@@ -196,6 +200,10 @@ struct Arm64Emitter(Copyable, Movable):
     def add_x_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
         self.emit(UInt32(0x91000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
 
+    def add_sp_reg(mut self, rm: UInt32):
+        # Extended-register ADD SP, SP, Xm, UXTX #0 (never use shifted-register add_x where reg 31 is XZR!)
+        self.emit(UInt32(0x8B2063FF) | ((rm & 31) << 16))
+
     def sub_x(mut self, rd: UInt32, rn: UInt32, rm: UInt32):
         self.emit(UInt32(0xCB000000) | (rm << 16) | (rn << 5) | rd)
 
@@ -204,6 +212,10 @@ struct Arm64Emitter(Copyable, Movable):
 
     def sub_x_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
         self.emit(UInt32(0xD1000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
+
+    def sub_sp_reg(mut self, rm: UInt32):
+        # Extended-register SUB SP, SP, Xm, UXTX #0 (never use shifted-register sub_x where reg 31 is XZR!)
+        self.emit(UInt32(0xCB2063FF) | ((rm & 31) << 16))
 
     def subs_x_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
         self.emit(UInt32(0xF1000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
@@ -351,6 +363,10 @@ struct Arm64Emitter(Copyable, Movable):
         # LDR Xt, [Xn, Xm, LSL #3]
         self.emit(UInt32(0xF8607800) | (rm << 16) | (rn << 5) | rt)
 
+    def str_x_reg(mut self, rt: UInt32, rn: UInt32, rm: UInt32):
+        # STR Xt, [Xn, Xm, LSL #3]
+        self.emit(UInt32(0xF8207800) | (rm << 16) | (rn << 5) | rt)
+
     def ldrb_w(mut self, rt: UInt32, rn: UInt32):
         self.emit(UInt32(0x39400000) | (rn << 5) | rt)
 
@@ -403,36 +419,50 @@ struct Arm64Emitter(Copyable, Movable):
     # --- Branches & Calls ---
     def b(mut self, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -33554432 or rel_words > 33554431:
+            self.overflow = True
         self.emit(UInt32(0x14000000) | (UInt32(rel_words) & 0x03FFFFFF))
         return idx
 
     def bl(mut self, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -33554432 or rel_words > 33554431:
+            self.overflow = True
         self.emit(UInt32(0x94000000) | (UInt32(rel_words) & 0x03FFFFFF))
         return idx
 
     def b_cond(mut self, cond: UInt32, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -262144 or rel_words > 262143:
+            self.overflow = True
         self.emit(UInt32(0x54000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | (cond & 0xF))
         return idx
 
     def cbz_w(mut self, rn: UInt32, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -262144 or rel_words > 262143:
+            self.overflow = True
         self.emit(UInt32(0x34000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | rn)
         return idx
 
     def cbnz_w(mut self, rn: UInt32, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -262144 or rel_words > 262143:
+            self.overflow = True
         self.emit(UInt32(0x35000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | rn)
         return idx
 
     def cbz_x(mut self, rn: UInt32, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -262144 or rel_words > 262143:
+            self.overflow = True
         self.emit(UInt32(0xB4000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | rn)
         return idx
 
     def cbnz_x(mut self, rn: UInt32, rel_words: Int = 0) -> Int:
         var idx = self.pc()
+        if rel_words < -262144 or rel_words > 262143:
+            self.overflow = True
         self.emit(UInt32(0xB5000000) | ((UInt32(rel_words) & 0x7FFFF) << 5) | rn)
         return idx
 
@@ -444,11 +474,17 @@ struct Arm64Emitter(Copyable, Movable):
 
     def patch_b_or_bl(mut self, patch_idx: Int, target_word: Int):
         var rel = target_word - patch_idx
+        if rel < -33554432 or rel > 33554431:
+            self.overflow = True
+            return
         var old = self.words[patch_idx]
         self.words[patch_idx] = (old & UInt32(0xFC000000)) | (UInt32(rel) & 0x03FFFFFF)
 
     def patch_cond_or_cbz(mut self, patch_idx: Int, target_word: Int):
         var rel = target_word - patch_idx
+        if rel < -262144 or rel > 262143:
+            self.overflow = True
+            return
         var old = self.words[patch_idx]
         self.words[patch_idx] = (old & UInt32(0xFF00001F)) | ((UInt32(rel) & 0x7FFFF) << 5)
 
@@ -634,7 +670,7 @@ def _emit_return_epilogue(
             e.add_x_imm(_SP, _SP, UInt32(frame_bytes))
         else:
             e.mov_imm32(_R13, UInt32(frame_bytes))
-            e.add_x(_SP, _SP, _R13)
+            e.add_sp_reg(_R13)
     e.ldp_post_sp(_R23, _R19, 16)
     e.ldp_post_sp(_FP, _LR, 16)
     e.ret()
@@ -717,14 +753,18 @@ def _compile_arm64_func(
     """Compiles one validated Wasm function into ARM64 native instructions.
     Returns `False` (rolling back emitted words) if the function uses an unsupported opcode or exceeds frame budget."""
     var saved_pc = e.pc()
+    var prev_overflow = e.overflow
+    e.overflow = False
     ref fb = mod.functions[local_fidx]
     if fb.type_idx < 0 or fb.type_idx >= len(mod.types):
+        e.overflow = prev_overflow
         return False
     ref ft = mod.types[fb.type_idx]
     var n_params = len(ft.params)
     var n_results = len(ft.results)
     var n_locals = n_params + len(fb.local_types)
-    if n_locals > JIT_MAX_LOCALS or n_results > 1:
+    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > 1:
+        e.overflow = prev_overflow
         return False
 
     # 1. Function Prologue
@@ -732,13 +772,16 @@ def _compile_arm64_func(
     e.mov_sp_to_x(_FP)
     e.stp_pre_sp(_R23, _R19, -16)
 
-    # Check call depth <= JIT_MAX_CALL_DEPTH and vstack headroom
+    # Check call depth <= JIT_MAX_CALL_DEPTH and vstack_sp + (max_depth + 4) * 8 <= vstack_limit
     e.add_x_imm(_R21, _R21, 1)
     e.cmp_x_imm(_R21, UInt32(JIT_MAX_CALL_DEPTH))
     var p_depth_ok = e.b_cond(COND_LS, 0)
     _emit_trap(e, WASM_TRAP_STACK_OVERFLOW, trap_exit_word)
     e.patch_cond_or_cbz(p_depth_ok, e.pc())
-    e.cmp_x(_R24, _R22)
+    var vstk_need_patch = e.pc()
+    e.movz_x(_R9, 0, 0)  # Patched after compile to (max_depth + 4) * 8
+    e.add_x(_R10, _R24, _R9)
+    e.cmp_x(_R10, _R22)
     var p_vstk_ok = e.b_cond(COND_LS, 0)
     _emit_trap(e, WASM_TRAP_STACK_OVERFLOW, trap_exit_word)
     e.patch_cond_or_cbz(p_vstk_ok, e.pc())
@@ -753,7 +796,7 @@ def _compile_arm64_func(
             e.sub_x_imm(_SP, _SP, UInt32(frame_bytes))
         else:
             e.mov_imm32(_R13, UInt32(frame_bytes))
-            e.sub_x(_SP, _SP, _R13)
+            e.sub_sp_reg(_R13)
     e.mov_sp_to_x(_R23)
 
     # Pop parameters from vstack in reverse order into locals[0..n_params-1]
@@ -768,6 +811,7 @@ def _compile_arm64_func(
     var ctrl = List[_Arm64CtrlBlock](capacity=16)
     ctrl.append(_Arm64CtrlBlock(_CTRL_FUNC, n_results, 0, saved_pc))
     var depth = 0
+    var max_depth = 0
     ref code = fb.code
     var pc = 0
     var clen = len(code)
@@ -782,8 +826,20 @@ def _compile_arm64_func(
 
         # Structured control flow must still be parsed cleanly when unreachable
         if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
-            var bt = code[pc] if pc < clen else WASM_BT_VOID
+            if pc >= clen:
+                ok = False
+                break
+            var bt = code[pc]
             pc += 1
+            if (
+                bt != WASM_BT_VOID
+                and bt != WASM_VT_I32
+                and bt != WASM_VT_I64
+                and bt != WASM_VT_F32
+                and bt != WASM_VT_F64
+            ):
+                ok = False
+                break
             var arity = 0 if bt == WASM_BT_VOID else 1
             if op == 0x04:  # if
                 if not is_dead:
@@ -792,6 +848,7 @@ def _compile_arm64_func(
                 var b_else = -1
                 if not is_dead:
                     b_else = e.cbz_w(_R0, 0)
+                    _emit_fuel_check(e, 1, trap_exit_word)
                 var blk = _Arm64CtrlBlock(_CTRL_IF, arity, depth, e.pc())
                 blk.else_patch_idx = b_else
                 blk.unreachable = is_dead
@@ -804,6 +861,8 @@ def _compile_arm64_func(
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             else:  # block
+                if not is_dead:
+                    _emit_fuel_check(e, 1, trap_exit_word)
                 var blk = _Arm64CtrlBlock(_CTRL_BLOCK, arity, depth, e.pc())
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
@@ -821,26 +880,45 @@ def _compile_arm64_func(
             depth = ctrl[top_idx].stack_depth
             var parent_dead = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
             ctrl[top_idx].unreachable = parent_dead
+            if not parent_dead:
+                _emit_fuel_check(e, 1, trap_exit_word)
             continue
 
         if op == 0x0B:  # end
             var blk = ctrl.pop()
+            if blk.kind == _CTRL_FUNC:
+                if not blk.unreachable and depth > n_results:
+                    _emit_branch_unwind(e, depth, 0, n_results)
+                var end_pc = e.pc()
+                for pi in range(len(blk.end_patches)):
+                    e.patch_b_or_bl(blk.end_patches[pi], end_pc)
+                if not blk.unreachable or len(blk.end_patches) > 0:
+                    _emit_return_epilogue(e, frame_bytes, n_results, n_results)
+                break
             if blk.else_patch_idx >= 0:
                 e.patch_cond_or_cbz(blk.else_patch_idx, e.pc())
             var end_pc = e.pc()
             for pi in range(len(blk.end_patches)):
                 e.patch_b_or_bl(blk.end_patches[pi], end_pc)
-            if blk.kind == _CTRL_FUNC:
-                if not blk.unreachable:
-                    _emit_return_epilogue(e, frame_bytes, depth, n_results)
-                break
             depth = blk.stack_depth + blk.result_arity
+            if depth > max_depth:
+                max_depth = depth
             continue
 
         # Skip unreachable dead-code immediates cleanly
         if is_dead:
-            if op == 0x0C or op == 0x0D or op == 0x10 or op == 0x20 or op == 0x21 or op == 0x22 or op == 0x23 or op == 0x24:
+            if (
+                op == 0x0C
+                or op == 0x0D
+                or op == 0x10
+                or (op >= 0x20 and op <= 0x26)
+                or op == 0xD2
+            ):
                 _ = jit_read_u32_leb(code, pc)
+            elif op == 0xD0:
+                pc += 1
+            elif op == 0xD1:
+                pass
             elif op == 0x0E:
                 var n_t = Int(jit_read_u32_leb(code, pc))
                 for _ in range(n_t + 1):
@@ -873,7 +951,10 @@ def _compile_arm64_func(
                 elif sub == 8:
                     _ = jit_read_u32_leb(code, pc)
                     pc += 1
-                elif sub == 9:
+                elif sub == 9 or (sub >= 15 and sub <= 17):
+                    _ = jit_read_u32_leb(code, pc)
+                elif sub == 14:
+                    _ = jit_read_u32_leb(code, pc)
                     _ = jit_read_u32_leb(code, pc)
             continue
 
@@ -1064,28 +1145,51 @@ def _compile_arm64_func(
             depth -= 2
         elif op == 0x20:  # local.get
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             e.ldr_x(_R0, _R23, idx * 8)
             _emit_push_x(e, _R0)
             depth += 1
         elif op == 0x21:  # local.set
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             _emit_pop_x(e, _R0)
             e.str_x(_R0, _R23, idx * 8)
             depth -= 1
         elif op == 0x22:  # local.tee
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             _emit_pop_x(e, _R0)
             e.str_x(_R0, _R23, idx * 8)
             _emit_push_x(e, _R0)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
-            e.ldr_x(_R0, _R20, idx * 8)
+            if idx < 0:
+                ok = False
+                break
+            if idx < 4096:
+                e.ldr_x(_R0, _R20, idx * 8)
+            else:
+                e.mov_imm32(_R1, UInt32(idx))
+                e.ldr_x_reg(_R0, _R20, _R1)
             _emit_push_x(e, _R0)
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0:
+                ok = False
+                break
             _emit_pop_x(e, _R0)
-            e.str_x(_R0, _R20, idx * 8)
+            if idx < 4096:
+                e.str_x(_R0, _R20, idx * 8)
+            else:
+                e.mov_imm32(_R1, UInt32(idx))
+                e.str_x_reg(_R0, _R20, _R1)
             depth -= 1
         # --- Linear Memory Loads (0x28..0x35) ---
         elif op >= 0x28 and op <= 0x35:
@@ -1637,6 +1741,7 @@ def _compile_arm64_func(
                 _emit_pop_x(e, _R3)  # src or val
                 _emit_pop_x(e, _R2)  # dst
                 depth -= 3
+                e.str_x(_R25, _R28, JCTX_FUEL)
                 e.mov_w(_R4, _R4)
                 e.mov_w(_R3, _R3)
                 e.mov_w(_R2, _R2)
@@ -1644,6 +1749,7 @@ def _compile_arm64_func(
                 e.mov_x(_R0, _R28)
                 e.ldr_x(_R16, _R28, JCTX_MEM_BULK_FN)
                 e.blr(_R16)
+                e.ldr_x(_R25, _R28, JCTX_FUEL)
                 var p_bulk_ok = e.cbz_x(_R0, 0)
                 _ = e.b(trap_exit_word - e.pc())
                 e.patch_cond_or_cbz(p_bulk_ok, e.pc())
@@ -1653,11 +1759,21 @@ def _compile_arm64_func(
         else:
             ok = False
             break
+        if depth > max_depth:
+            max_depth = depth
 
-    if not ok or len(ctrl) != 0:
+    if max_depth >= JIT_VSTACK_SLOTS - 4:
+        ok = False
+    if ok:
+        var need_bytes = UInt32((max_depth + 4) * 8)
+        e.words[vstk_need_patch] = UInt32(0xD2800000) | ((need_bytes & 0xFFFF) << 5) | _R9
+
+    if not ok or e.overflow or len(ctrl) != 0:
         while len(e.words) > saved_pc:
             _ = e.words.pop()
+        e.overflow = prev_overflow
         return False
+    e.overflow = prev_overflow
     return True
 
 
@@ -1695,7 +1811,7 @@ def jit_compile_arm64(mod: WasmJitModuleInput) -> WasmJitCompiledModule:
     e.ldr_x(_R24, _R28, JCTX_VSTACK_PTR)
     e.ldr_x(_R21, _R28, JCTX_CALL_DEPTH)
     e.ldr_x(_R22, _R28, JCTX_ARGS_PTR)
-    e.mov_imm32(_R9, UInt32((JIT_VSTACK_SLOTS - 32) * 8))
+    e.mov_imm32(_R9, UInt32(JIT_VSTACK_SLOTS * 8))
     e.add_x(_R22, _R22, _R9)
 
     # Invoke target compiled Wasm function
@@ -1750,8 +1866,8 @@ def jit_compile_arm64(mod: WasmJitModuleInput) -> WasmJitCompiledModule:
             break
         e.patch_b_or_bl(patch_word, out.func_entry_offsets[callee_local] // 4)
 
-    if not all_patches_ok:
-        # Invalidate any function that had an unresolved direct callee so ModSandboxVm cleanly falls back
+    if not all_patches_ok or e.overflow:
+        # Invalidate any function that had an unresolved direct callee or branch range overflow so ModSandboxVm cleanly falls back
         for fi in range(n_defs):
             out.func_entry_offsets[fi] = -1
         out.compiled_func_count = 0

@@ -1117,11 +1117,15 @@ def flint_pcg_rows(ptr: Int, first: Int, end: Int) abi("C") -> Int:
 
 @export("flint_pcg_grid_res")
 def flint_pcg_grid_res(ptr: Int) abi("C") -> Int:
+    if ptr == 0:
+        return 0
     ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=ptr)[unsafe_offset=0]
     return Int(w.params.grid_res)
 
 @export("flint_pcg_finish_rows")
 def flint_pcg_finish_rows(ptr: Int) abi("C") -> Int32:
+    if ptr == 0:
+        return Int32(-1)
     ref w = Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
     return w.finish_rows()
 

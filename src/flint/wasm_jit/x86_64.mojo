@@ -35,6 +35,7 @@ from flint.wasm_jit.types import (
     JIT_BULK_OP_FILL,
     JIT_MAX_CALL_DEPTH,
     JIT_MAX_LOCALS,
+    JIT_MAX_PARAMS,
     JIT_VSTACK_SLOTS,
     WASM_BT_VOID,
     WASM_TRAP_BOUNDS,
@@ -45,6 +46,10 @@ from flint.wasm_jit.types import (
     WASM_TRAP_OUT_OF_FUEL,
     WASM_TRAP_STACK_OVERFLOW,
     WASM_TRAP_UNREACHABLE,
+    WASM_VT_F32,
+    WASM_VT_F64,
+    WASM_VT_I32,
+    WASM_VT_I64,
     WasmJitModuleInput,
     jit_count_entry_bb_ops,
     jit_read_i32_leb,
@@ -497,14 +502,20 @@ struct X86_64Emitter(Copyable, Movable):
         self.b(0xBD)
         self._modrm_reg(dst, src)
 
-    def setcc(mut self, cc: UInt8, dst_al_to_dl: UInt8):
-        self._rex(False, 0, 0, dst_al_to_dl)
+    def setcc(mut self, cc: UInt8, dst: UInt8):
+        if dst >= 4:
+            self._rex_force(False, 0, 0, dst)
+        else:
+            self._rex(False, 0, 0, dst)
         self.b(0x0F)
         self.b(0x90 | (cc & 0xF))
-        self._modrm_reg(0, dst_al_to_dl)
+        self._modrm_reg(0, dst)
 
     def movzx_r32_r8(mut self, dst: UInt8, src: UInt8):
-        self._rex(False, dst, 0, src)
+        if src >= 4:
+            self._rex_force(False, dst, 0, src)
+        else:
+            self._rex(False, dst, 0, src)
         self.b(0x0F)
         self.b(0xB6)
         self._modrm_reg(dst, src)
@@ -830,6 +841,44 @@ def _xemit_fp_trunc(
         e.patch_rel32(p_done_hi, e.pc())
 
 
+def _xemit_fp_minmax(mut e: X86_64Emitter, is_f64: Bool, is_max: Bool):
+    """Exact Wasm IEEE-754 f32/f64 min/max: propagates canonical qNaN on either NaN,
+    and preserves -0.0 sign (`min(-0.0, +0.0) = -0.0`, `max(-0.0, +0.0) = +0.0`).
+    Expects operand bits in `rax` (a) and `rcx` (b), and float values in `xmm0` (a) and `xmm1` (b);
+    writes result bits into `rax`."""
+    e.ucomis(is_f64, 0, 1)
+    var p_nan = e.jcc_rel32(_CC_P)
+    var p_eq = e.jcc_rel32(_CC_E)
+    # Ordered & unequal: SSE min/max is exact
+    e.sse_bin(is_f64, UInt8(0x5F) if is_max else UInt8(0x5D), 0, 1)
+    if is_f64:
+        e.movq_r64_xmm(_RAX, 0)
+    else:
+        e.movd_r32_xmm(_RAX, 0)
+    var p_done1 = e.jmp_rel32()
+    # NaN -> canonical qNaN
+    e.patch_rel32(p_nan, e.pc())
+    if is_f64:
+        e.mov_ri64(_RAX, UInt64(0x7FF8000000000000))
+    else:
+        e.mov_ri32(_RAX, UInt32(0x7FC00000))
+    var p_done2 = e.jmp_rel32()
+    # Equal (including -0.0 and +0.0): min -> bitwise OR, max -> bitwise AND
+    e.patch_rel32(p_eq, e.pc())
+    if is_f64:
+        if is_max:
+            e.and_rr64(_RAX, _RCX)
+        else:
+            e.or_rr64(_RAX, _RCX)
+    else:
+        if is_max:
+            e.and_rr32(_RAX, _RCX)
+        else:
+            e.or_rr32(_RAX, _RCX)
+    e.patch_rel32(p_done1, e.pc())
+    e.patch_rel32(p_done2, e.pc())
+
+
 # ---------------------------------------------------------------------------
 # Whole-Module x86_64 Wasm 2.0 JIT Compiler
 # ---------------------------------------------------------------------------
@@ -849,13 +898,13 @@ def _compile_x64_func(
     var n_params = len(ft.params)
     var n_results = len(ft.results)
     var n_locals = n_params + len(fb.local_types)
-    if n_locals > JIT_MAX_LOCALS or n_results > 1:
+    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > 1:
         return False
 
     # 1. Function Prologue (call pushed 8B ret addr; push rbp -> 16B aligned!)
     e.push(_RBP)
 
-    # Check call depth <= JIT_MAX_CALL_DEPTH & vstack headroom
+    # Check call depth <= JIT_MAX_CALL_DEPTH & vstack_sp + (max_depth + 4) * 8 <= vstack_limit
     e.mov_rm64(_R10, _R15, JCTX_CALL_DEPTH)
     e.add_ri64(_R10, 1)
     e.mov_mr64(_R15, JCTX_CALL_DEPTH, _R10)
@@ -865,8 +914,11 @@ def _compile_x64_func(
     e.patch_rel32(p_depth_ok, e.pc())
 
     e.mov_rm64(_R10, _R15, JCTX_ARGS_PTR)
-    e.add_ri64(_R10, (JIT_VSTACK_SLOTS - 32) * 8)
-    e.cmp_rr64(_RBX, _R10)
+    e.add_ri64(_R10, JIT_VSTACK_SLOTS * 8)
+    e.mov_ri32(_R11, 0)  # Patched after compile to (max_depth + 4) * 8
+    var vstk_need_imm_off = e.pc() - 4
+    e.add_rr64(_R11, _RBX)
+    e.cmp_rr64(_R11, _R10)
     var p_stk_ok = e.jcc_rel32(_CC_BE)
     _xtrap(e, WASM_TRAP_STACK_OVERFLOW, trap_exit_pc)
     e.patch_rel32(p_stk_ok, e.pc())
@@ -892,6 +944,7 @@ def _compile_x64_func(
     var ctrl = List[_X64CtrlBlock](capacity=16)
     ctrl.append(_X64CtrlBlock(_XCTRL_FUNC, n_results, 0, saved_pc))
     var depth = 0
+    var max_depth = 0
     ref code = fb.code
     var pc = 0
     var clen = len(code)
@@ -905,8 +958,20 @@ def _compile_x64_func(
         var is_dead = ctrl[top_idx].unreachable
 
         if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
-            var bt = code[pc] if pc < clen else WASM_BT_VOID
+            if pc >= clen:
+                ok = False
+                break
+            var bt = code[pc]
             pc += 1
+            if (
+                bt != WASM_BT_VOID
+                and bt != WASM_VT_I32
+                and bt != WASM_VT_I64
+                and bt != WASM_VT_F32
+                and bt != WASM_VT_F64
+            ):
+                ok = False
+                break
             var arity = 0 if bt == WASM_BT_VOID else 1
             if op == 0x04:
                 var p_else = -1
@@ -915,6 +980,7 @@ def _compile_x64_func(
                     depth -= 1
                     e.test_rr32(_RAX, _RAX)
                     p_else = e.jcc_rel32(_CC_E)
+                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_IF, arity, depth, e.pc())
                 blk.else_patch = p_else
                 blk.unreachable = is_dead
@@ -922,11 +988,13 @@ def _compile_x64_func(
             elif op == 0x03:
                 var loop_start = e.pc()
                 if not is_dead:
-                    _xfuel(e, jit_count_entry_bb_ops(fb.code), trap_exit_pc)
+                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_LOOP, arity, depth, loop_start)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             else:
+                if not is_dead:
+                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_BLOCK, arity, depth, e.pc())
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
@@ -942,26 +1010,46 @@ def _compile_x64_func(
                 e.patch_rel32(ctrl[top_idx].else_patch, e.pc())
                 ctrl[top_idx].else_patch = -1
             depth = ctrl[top_idx].stack_depth
-            ctrl[top_idx].unreachable = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
+            var parent_dead = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
+            ctrl[top_idx].unreachable = parent_dead
+            if not parent_dead:
+                _xfuel(e, 1, trap_exit_pc)
             continue
 
         if op == 0x0B:  # end
             var blk = ctrl.pop()
+            if blk.kind == _XCTRL_FUNC:
+                if not blk.unreachable and depth > n_results:
+                    _xbranch_unwind(e, depth, 0, n_results)
+                var end_pc = e.pc()
+                for pi in range(len(blk.end_patches)):
+                    e.patch_rel32(blk.end_patches[pi], end_pc)
+                if not blk.unreachable or len(blk.end_patches) > 0:
+                    _xreturn_epilogue(e, frame_bytes, n_results, n_results)
+                break
             if blk.else_patch >= 0:
                 e.patch_rel32(blk.else_patch, e.pc())
             var end_pc = e.pc()
             for pi in range(len(blk.end_patches)):
                 e.patch_rel32(blk.end_patches[pi], end_pc)
-            if blk.kind == _XCTRL_FUNC:
-                if not blk.unreachable:
-                    _xreturn_epilogue(e, frame_bytes, depth, n_results)
-                break
             depth = blk.stack_depth + blk.result_arity
+            if depth > max_depth:
+                max_depth = depth
             continue
 
         if is_dead:
-            if op == 0x0C or op == 0x0D or op == 0x10 or op == 0x20 or op == 0x21 or op == 0x22 or op == 0x23 or op == 0x24:
+            if (
+                op == 0x0C
+                or op == 0x0D
+                or op == 0x10
+                or (op >= 0x20 and op <= 0x26)
+                or op == 0xD2
+            ):
                 _ = jit_read_u32_leb(code, pc)
+            elif op == 0xD0:
+                pc += 1
+            elif op == 0xD1:
+                pass
             elif op == 0x0E:
                 var n_t = Int(jit_read_u32_leb(code, pc))
                 for _ in range(n_t + 1):
@@ -994,7 +1082,10 @@ def _compile_x64_func(
                 elif sub == 8:
                     _ = jit_read_u32_leb(code, pc)
                     pc += 1
-                elif sub == 9:
+                elif sub == 9 or (sub >= 15 and sub <= 17):
+                    _ = jit_read_u32_leb(code, pc)
+                elif sub == 14:
+                    _ = jit_read_u32_leb(code, pc)
                     _ = jit_read_u32_leb(code, pc)
             continue
 
@@ -1179,26 +1270,41 @@ def _compile_x64_func(
             depth -= 2
         elif op == 0x20:  # local.get
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             e.mov_rm64(_RAX, _RBP, idx * 8)
             _xpush(e, _RAX)
             depth += 1
         elif op == 0x21:  # local.set
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             _xpop(e, _RAX)
             e.mov_mr64(_RBP, idx * 8, _RAX)
             depth -= 1
         elif op == 0x22:  # local.tee
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0 or idx >= n_locals:
+                ok = False
+                break
             e.mov_rm64(_RAX, _RBX, -8)
             e.mov_mr64(_RBP, idx * 8, _RAX)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0:
+                ok = False
+                break
             e.mov_rm64(_RDX, _R15, JCTX_GLOBALS_PTR)
             e.mov_rm64(_RAX, _RDX, idx * 8)
             _xpush(e, _RAX)
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
+            if idx < 0:
+                ok = False
+                break
             _xpop(e, _RAX)
             e.mov_rm64(_RDX, _R15, JCTX_GLOBALS_PTR)
             e.mov_mr64(_RDX, idx * 8, _RAX)
@@ -1628,19 +1734,20 @@ def _compile_x64_func(
             else:
                 e.movd_xmm_r32(0, _RAX)
                 e.movd_xmm_r32(1, _RCX)
-                if op == 0x92:
-                    e.sse_bin(False, 0x58, 0, 1)
-                elif op == 0x93:
-                    e.sse_bin(False, 0x5C, 0, 1)
-                elif op == 0x94:
-                    e.sse_bin(False, 0x59, 0, 1)
-                elif op == 0x95:
-                    e.sse_bin(False, 0x5E, 0, 1)
-                elif op == 0x96:
-                    e.sse_bin(False, 0x5D, 0, 1)
+                if op == 0x96:
+                    _xemit_fp_minmax(e, False, False)
                 elif op == 0x97:
-                    e.sse_bin(False, 0x5F, 0, 1)
-                e.movd_r32_xmm(_RAX, 0)
+                    _xemit_fp_minmax(e, False, True)
+                else:
+                    if op == 0x92:
+                        e.sse_bin(False, 0x58, 0, 1)
+                    elif op == 0x93:
+                        e.sse_bin(False, 0x5C, 0, 1)
+                    elif op == 0x94:
+                        e.sse_bin(False, 0x59, 0, 1)
+                    elif op == 0x95:
+                        e.sse_bin(False, 0x5E, 0, 1)
+                    e.movd_r32_xmm(_RAX, 0)
             _xpush(e, _RAX)
         # --- f64 Ops (0x99..0xA6) ---
         elif op >= 0x99 and op <= 0x9F:
@@ -1678,19 +1785,20 @@ def _compile_x64_func(
             else:
                 e.movq_xmm_r64(0, _RAX)
                 e.movq_xmm_r64(1, _RCX)
-                if op == 0xA0:
-                    e.sse_bin(True, 0x58, 0, 1)
-                elif op == 0xA1:
-                    e.sse_bin(True, 0x5C, 0, 1)
-                elif op == 0xA2:
-                    e.sse_bin(True, 0x59, 0, 1)
-                elif op == 0xA3:
-                    e.sse_bin(True, 0x5E, 0, 1)
-                elif op == 0xA4:
-                    e.sse_bin(True, 0x5D, 0, 1)
+                if op == 0xA4:
+                    _xemit_fp_minmax(e, True, False)
                 elif op == 0xA5:
-                    e.sse_bin(True, 0x5F, 0, 1)
-                e.movq_r64_xmm(_RAX, 0)
+                    _xemit_fp_minmax(e, True, True)
+                else:
+                    if op == 0xA0:
+                        e.sse_bin(True, 0x58, 0, 1)
+                    elif op == 0xA1:
+                        e.sse_bin(True, 0x5C, 0, 1)
+                    elif op == 0xA2:
+                        e.sse_bin(True, 0x59, 0, 1)
+                    elif op == 0xA3:
+                        e.sse_bin(True, 0x5E, 0, 1)
+                    e.movq_r64_xmm(_RAX, 0)
             _xpush(e, _RAX)
         # --- Conversions & Sign-Extension (0xA7..0xC4) ---
         elif op == 0xA7:  # i32.wrap_i64
@@ -1742,7 +1850,6 @@ def _compile_x64_func(
                 e.patch_rel32(p_neg, e.pc())
                 e.mov_rr64(_RCX, _RAX)
                 e.shift_imm(True, 5, _RAX, 1)
-                e.and_rr32(_RCX, _RCX)
                 e.mov_ri32(_RDX, 1)
                 e.and_rr64(_RCX, _RDX)
                 e.or_rr64(_RAX, _RCX)
@@ -1833,6 +1940,7 @@ def _compile_x64_func(
                 _xpop(e, _RCX)  # src or val
                 _xpop(e, _RDX)  # dst
                 depth -= 3
+                e.mov_mr64(_R15, JCTX_FUEL, _R12)
                 e.mov_rr32(_R8, _R8)
                 e.mov_rr32(_RCX, _RCX)
                 e.mov_rr32(_RDX, _RDX)
@@ -1840,6 +1948,7 @@ def _compile_x64_func(
                 e.mov_rr64(_RDI, _R15)
                 e.mov_rm64(_R11, _R15, JCTX_MEM_BULK_FN)
                 e.call_reg(_R11)
+                e.mov_rm64(_R12, _R15, JCTX_FUEL)
                 e.test_rr64(_RAX, _RAX)
                 var p_ok = e.jcc_rel32(_CC_E)
                 e.jmp_to(trap_exit_pc)
@@ -1850,6 +1959,17 @@ def _compile_x64_func(
         else:
             ok = False
             break
+        if depth > max_depth:
+            max_depth = depth
+
+    if max_depth >= JIT_VSTACK_SLOTS - 4:
+        ok = False
+    if ok:
+        var need_bytes = UInt32((max_depth + 4) * 8)
+        e.bytes[vstk_need_imm_off] = UInt8(need_bytes & 0xFF)
+        e.bytes[vstk_need_imm_off + 1] = UInt8((need_bytes >> 8) & 0xFF)
+        e.bytes[vstk_need_imm_off + 2] = UInt8((need_bytes >> 16) & 0xFF)
+        e.bytes[vstk_need_imm_off + 3] = UInt8((need_bytes >> 24) & 0xFF)
 
     if not ok or len(ctrl) != 0:
         while len(e.bytes) > saved_pc:
@@ -1901,6 +2021,8 @@ def jit_compile_x86_64(mod: WasmJitModuleInput) -> WasmJitCompiledModule:
     var trap_exit_pc = e.pc()
     e.mov_mr64(_R15, JCTX_TRAP_CODE, _RAX)
     e.mov_mr64(_R15, JCTX_FUEL, _R12)
+    e.xor_rr32(_RCX, _RCX)
+    e.mov_mr64(_R15, JCTX_CALL_DEPTH, _RCX)
     e.mov_rm64(_RSP, _R15, JCTX_ENTRY_SP)
 
     # Shared restore

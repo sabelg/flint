@@ -230,9 +230,11 @@ def jit_read_u32_leb(code: List[UInt8], mut pc: Int) -> UInt32:
     var result: UInt32 = 0
     var shift: UInt32 = 0
     var n = len(code)
-    while pc < n:
+    var steps = 0
+    while pc < n and steps < 5:
         var b = code[pc]
         pc += 1
+        steps += 1
         result |= UInt32(b & 0x7F) << shift
         if (b & 0x80) == 0:
             break
@@ -245,9 +247,11 @@ def jit_read_i32_leb(code: List[UInt8], mut pc: Int) -> Int32:
     var shift: Int = 0
     var n = len(code)
     var b: UInt8 = 0
-    while pc < n:
+    var steps = 0
+    while pc < n and steps < 5:
         b = code[pc]
         pc += 1
+        steps += 1
         result |= Int64(b & 0x7F) << Int64(shift)
         shift += 7
         if (b & 0x80) == 0:
@@ -262,9 +266,11 @@ def jit_read_i64_leb(code: List[UInt8], mut pc: Int) -> Int64:
     var shift: UInt64 = 0
     var n = len(code)
     var b: UInt8 = 0
-    while pc < n:
+    var steps = 0
+    while pc < n and steps < 10:
         b = code[pc]
         pc += 1
+        steps += 1
         result |= UInt64(b & 0x7F) << shift
         shift += 7
         if (b & 0x80) == 0:
@@ -335,3 +341,122 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
             elif sub == 11:
                 pc += 1
     return max(1, count)
+
+
+def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
+    """Computes a conservative upper bound on operand value-stack slots pushed by `code`
+    so JIT prologues can guard against vstack heap overflow in O(1)."""
+    var pc = 0
+    var n = len(code)
+    var depth = 0
+    var max_depth = max(0, n_params)
+    var block_depths = List[Int](capacity=16)
+    var block_arities = List[Int](capacity=16)
+    while pc < n:
+        var op = code[pc]
+        pc += 1
+        if op == 0x02 or op == 0x03 or op == 0x04:
+            var bt = code[pc] if pc < n else WASM_BT_VOID
+            pc += 1
+            if op == 0x04 and depth > 0:
+                depth -= 1
+            block_depths.append(depth)
+            block_arities.append(0 if bt == WASM_BT_VOID else 1)
+        elif op == 0x05:
+            if len(block_depths) > 0:
+                depth = block_depths[len(block_depths) - 1]
+        elif op == 0x0B:
+            if len(block_depths) > 0:
+                var bd = block_depths.pop()
+                var ba = block_arities.pop()
+                depth = bd + ba
+            else:
+                break
+        elif op == 0x0C:
+            _ = jit_read_u32_leb(code, pc)
+        elif op == 0x0D:
+            _ = jit_read_u32_leb(code, pc)
+            if depth > 0:
+                depth -= 1
+        elif op == 0x0E:
+            var cnt = Int(jit_read_u32_leb(code, pc))
+            for _ in range(cnt + 1):
+                _ = jit_read_u32_leb(code, pc)
+            if depth > 0:
+                depth -= 1
+        elif op == 0x10:
+            _ = jit_read_u32_leb(code, pc)
+            depth += 1  # Conservative upper bound without signature table
+        elif op == 0x11:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+            # Pops selector, may push 1 result -> net <= 0, keep conservative +1
+            depth += 1
+        elif op == 0x1A:
+            if depth > 0:
+                depth -= 1
+        elif op == 0x1B or op == 0x1C:
+            if op == 0x1C:
+                var nv = Int(jit_read_u32_leb(code, pc))
+                pc += nv
+            depth = max(1, depth - 2)
+        elif op == 0x20 or op == 0x23:
+            _ = jit_read_u32_leb(code, pc)
+            depth += 1
+        elif op == 0x21 or op == 0x24:
+            _ = jit_read_u32_leb(code, pc)
+            if depth > 0:
+                depth -= 1
+        elif op == 0x22:
+            _ = jit_read_u32_leb(code, pc)
+        elif op >= 0x28 and op <= 0x35:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+        elif op >= 0x36 and op <= 0x3E:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+            depth = max(0, depth - 2)
+        elif op == 0x3F:
+            pc += 1
+            depth += 1
+        elif op == 0x40:
+            pc += 1
+        elif op == 0x41:
+            _ = jit_read_i32_leb(code, pc)
+            depth += 1
+        elif op == 0x42:
+            _ = jit_read_i64_leb(code, pc)
+            depth += 1
+        elif op == 0x43:
+            pc += 4
+            depth += 1
+        elif op == 0x44:
+            pc += 8
+            depth += 1
+        elif (
+            (op >= 0x46 and op <= 0x4F)
+            or (op >= 0x51 and op <= 0x66)
+            or (op >= 0x6A and op <= 0x78)
+            or (op >= 0x7C and op <= 0x8A)
+            or (op >= 0x92 and op <= 0x98)
+            or (op >= 0xA0 and op <= 0xA6)
+        ):
+            if depth > 1:
+                depth -= 1
+        elif op == 0xFC:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 10:
+                pc += 2
+                depth = max(0, depth - 3)
+            elif sub == 11:
+                pc += 1
+                depth = max(0, depth - 3)
+            elif sub == 8:
+                _ = jit_read_u32_leb(code, pc)
+                pc += 1
+                depth = max(0, depth - 3)
+            elif sub == 9:
+                _ = jit_read_u32_leb(code, pc)
+        if depth > max_depth:
+            max_depth = depth
+    return max_depth

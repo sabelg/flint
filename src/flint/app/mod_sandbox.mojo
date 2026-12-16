@@ -140,16 +140,22 @@ comptime WASM_HOST_EMIT_EVENT: Int = 8
 comptime WASM_HOST_UI_DRAW_LABEL: Int = 9
 comptime WASM_HOST_LOG: Int = 10
 comptime WASM_HOST_ECS_DESPAWN: Int = 11
+comptime WASM_HOST_WASI_FD_WRITE: Int = 12
+comptime WASM_HOST_WASI_CLOCK_TIME_GET: Int = 13
+comptime WASM_HOST_WASI_RANDOM_GET: Int = 14
+comptime WASM_HOST_WASI_PROC_EXIT: Int = 15
 
-# Wasm32 value type encodings
+# Wasm32 / Wasm 2.0 value type encodings
 comptime WASM_VAL_I32: UInt8 = 0x7F
 comptime WASM_VAL_I64: UInt8 = 0x7E
 comptime WASM_VAL_F32: UInt8 = 0x7D
 comptime WASM_VAL_F64: UInt8 = 0x7C
+comptime WASM_VAL_FUNCREF: UInt8 = 0x70
+comptime WASM_VAL_EXTERNREF: UInt8 = 0x6F
 comptime WASM_BLOCK_VOID: UInt8 = 0x40
 comptime WASM_ELEM_FUNCREF: UInt8 = 0x70
 
-# Wasm32 section IDs
+# Wasm32 / Wasm 2.0 section IDs
 comptime WASM_SEC_CUSTOM: UInt8 = 0
 comptime WASM_SEC_TYPE: UInt8 = 1
 comptime WASM_SEC_IMPORT: UInt8 = 2
@@ -158,9 +164,11 @@ comptime WASM_SEC_TABLE: UInt8 = 4
 comptime WASM_SEC_MEMORY: UInt8 = 5
 comptime WASM_SEC_GLOBAL: UInt8 = 6
 comptime WASM_SEC_EXPORT: UInt8 = 7
+comptime WASM_SEC_START: UInt8 = 8
 comptime WASM_SEC_ELEMENT: UInt8 = 9
 comptime WASM_SEC_CODE: UInt8 = 10
 comptime WASM_SEC_DATA: UInt8 = 11
+comptime WASM_SEC_DATACOUNT: UInt8 = 12
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +251,17 @@ def _sha256_hex_bytes(data: List[UInt8]) -> String:
     return String(unsafe_from_utf8=out)
 
 
+def _flmod_field_safe(s: String) -> Bool:
+    """Rejects delimiter (`|`) and control characters in signed manifest string fields to prevent
+    delimiter-injection signature forgery while preserving exact backward-compatible `.flmod` format."""
+    var raw = s.as_bytes()
+    for i in range(len(raw)):
+        var b = raw[i]
+        if b == UInt8(0x7C) or b == UInt8(0x00) or b == UInt8(0x0A) or b == UInt8(0x0D):
+            return False
+    return True
+
+
 def _flmod_signing_payload(manifest: ModManifest, wasm_bytes: List[UInt8]) -> String:
     var wasm_sha256 = _sha256_hex_bytes(wasm_bytes)
     return (
@@ -273,8 +292,10 @@ def sign_flmod_manifest(
     secret_key: String,
 ) -> String:
     """Computes a FIPS 198-1 HMAC-SHA256 hex signature binding `manifest` (all quota/capability
-    fields) and SHA-256(`wasm_bytes`). Returns empty string if `secret_key` is empty."""
+    fields) and SHA-256(`wasm_bytes`). Returns empty string if `secret_key` is empty or fields contain delimiters."""
     if secret_key.byte_length() == 0:
+        return ""
+    if not _flmod_field_safe(manifest.mod_id) or not _flmod_field_safe(manifest.version):
         return ""
     var key_raw = secret_key.as_bytes()
     var key_list = List[UInt8](capacity=len(key_raw))
@@ -290,6 +311,8 @@ def verify_flmod_manifest(
 ) -> Bool:
     """Constant-time verification of a signed `.flmod` manifest against `wasm_bytes`."""
     if manifest.signature_hex.byte_length() != 64 or secret_key.byte_length() == 0:
+        return False
+    if not _flmod_field_safe(manifest.mod_id) or not _flmod_field_safe(manifest.version):
         return False
     var expected = sign_flmod_manifest(manifest, wasm_bytes, secret_key)
     if expected.byte_length() != 64:
@@ -354,6 +377,8 @@ def sign_flmod_manifest_ed25519(
     seed_hex: String,
 ) -> String:
     """Signs a `.flmod` manifest using Pure-Mojo RFC 8032 Ed25519 (`ed25519:<128-hex-sig>`)."""
+    if not _flmod_field_safe(manifest.mod_id) or not _flmod_field_safe(manifest.version):
+        return ""
     var dec = _ed_hex_to_bytes(seed_hex)
     if not dec[0] or len(dec[1]) != 32:
         return ""
@@ -374,6 +399,8 @@ def verify_flmod_manifest_ed25519(
     public_key_hex: String,
 ) -> Bool:
     """Verifies an Ed25519-signed `.flmod` manifest (`ed25519:<128-hex-sig>`) against a 32-byte public key."""
+    if not _flmod_field_safe(manifest.mod_id) or not _flmod_field_safe(manifest.version):
+        return False
     if not manifest.signature_hex.startswith("ed25519:"):
         return False
     var sig_hex = String(manifest.signature_hex[byte=8:])
@@ -542,6 +569,14 @@ struct WasmVal(Copyable, ImplicitlyCopyable, Movable):
     def f64(v: Float64) -> Self:
         return Self(WASM_VAL_F64, f64_bits(v))
 
+    @staticmethod
+    def funcref(fidx: Int) -> Self:
+        return Self(WASM_VAL_FUNCREF, UInt64(Int64(fidx)))
+
+    @staticmethod
+    def null_ref(ref_ty: UInt8 = WASM_VAL_FUNCREF) -> Self:
+        return Self(ref_ty, UInt64(0xFFFFFFFFFFFFFFFF))
+
     @always_inline
     def as_i32(self) -> Int32:
         return Int32(UInt32(self.bits & 0xFFFFFFFF))
@@ -612,14 +647,17 @@ struct WasmGlobalDef(Copyable, ImplicitlyCopyable, Movable):
 struct WasmDataSegment(Copyable, Movable):
     var offset: Int
     var bytes: List[UInt8]
+    var passive: Bool
 
-    def __init__(out self, offset: Int, var bytes: List[UInt8]):
+    def __init__(out self, offset: Int, var bytes: List[UInt8], passive: Bool = False):
         self.offset = offset
         self.bytes = bytes^
+        self.passive = passive
 
     def __init__(out self, *, copy: Self):
         self.offset = copy.offset
         self.bytes = copy.bytes.copy()
+        self.passive = copy.passive
 
 
 struct WasmElementSegment(Copyable, Movable):
@@ -687,6 +725,14 @@ def _resolve_wasm_host_import(name: String) -> Int:
         return WASM_HOST_UI_DRAW_LABEL
     if name == "flint_log":
         return WASM_HOST_LOG
+    if name == "fd_write":
+        return WASM_HOST_WASI_FD_WRITE
+    if name == "clock_time_get":
+        return WASM_HOST_WASI_CLOCK_TIME_GET
+    if name == "random_get":
+        return WASM_HOST_WASI_RANDOM_GET
+    if name == "proc_exit":
+        return WASM_HOST_WASI_PROC_EXIT
     return WASM_HOST_UNKNOWN
 
 
@@ -697,6 +743,8 @@ def _wasm_host_required_cap(host_id: Int) -> UInt32:
         or host_id == WASM_HOST_ECS_ENTITY_HANDLE
         or host_id == WASM_HOST_ECS_READ_F32
         or host_id == WASM_HOST_ECS_READ_I32
+        or host_id == WASM_HOST_WASI_CLOCK_TIME_GET
+        or host_id == WASM_HOST_WASI_RANDOM_GET
     ):
         return MOD_CAP_ECS_READ
     if (
@@ -710,8 +758,10 @@ def _wasm_host_required_cap(host_id: Int) -> UInt32:
         return MOD_CAP_EVENTS
     if host_id == WASM_HOST_UI_DRAW_LABEL:
         return MOD_CAP_UI
-    if host_id == WASM_HOST_LOG:
+    if host_id == WASM_HOST_LOG or host_id == WASM_HOST_WASI_FD_WRITE:
         return MOD_CAP_LOG
+    if host_id == WASM_HOST_WASI_PROC_EXIT:
+        return MOD_CAP_NONE
     return UInt32(0xFFFFFFFF)
 
 
@@ -823,9 +873,11 @@ struct _WasmBinReader(Copyable, Movable):
 def _read_u32_leb_code(code: List[UInt8], mut pc: Int) -> UInt32:
     var res: UInt32 = 0
     var shift: UInt32 = 0
-    while pc < len(code):
+    var steps = 0
+    while pc < len(code) and steps < 5:
         var b = code[pc]
         pc += 1
+        steps += 1
         res |= UInt32(b & 0x7F) << shift
         if (b & 0x80) == 0:
             break
@@ -837,9 +889,11 @@ def _read_u32_leb_code(code: List[UInt8], mut pc: Int) -> UInt32:
 def _read_i32_leb_code(code: List[UInt8], mut pc: Int) -> Int32:
     var res: UInt32 = 0
     var shift: UInt32 = 0
-    while pc < len(code):
+    var steps = 0
+    while pc < len(code) and steps < 5:
         var b = code[pc]
         pc += 1
+        steps += 1
         res |= UInt32(b & 0x7F) << shift
         shift += 7
         if (b & 0x80) == 0:
@@ -853,9 +907,11 @@ def _read_i32_leb_code(code: List[UInt8], mut pc: Int) -> Int32:
 def _read_i64_leb_code(code: List[UInt8], mut pc: Int) -> Int64:
     var res: UInt64 = 0
     var shift: UInt64 = 0
-    while pc < len(code):
+    var steps = 0
+    while pc < len(code) and steps < 10:
         var b = code[pc]
         pc += 1
+        steps += 1
         res |= UInt64(b & 0x7F) << shift
         shift += 7
         if (b & 0x80) == 0:
@@ -865,8 +921,71 @@ def _read_i64_leb_code(code: List[UInt8], mut pc: Int) -> Int64:
     return Int64(res)
 
 
+def _val_read_u32_leb(code: List[UInt8], mut pc: Int) raises -> UInt32:
+    var res: UInt32 = 0
+    var shift: UInt32 = 0
+    var n = len(code)
+    for _ in range(5):
+        if pc >= n:
+            raise Error("wasm validate: truncated u32 LEB128")
+        var b = code[pc]
+        pc += 1
+        res |= UInt32(b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return res
+        shift += 7
+    raise Error("wasm validate: overlong u32 LEB128 (>5 bytes)")
+
+
+def _val_read_i32_leb(code: List[UInt8], mut pc: Int) raises -> Int32:
+    var res: UInt32 = 0
+    var shift: UInt32 = 0
+    var n = len(code)
+    for _ in range(5):
+        if pc >= n:
+            raise Error("wasm validate: truncated i32 LEB128")
+        var b = code[pc]
+        pc += 1
+        res |= UInt32(b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 32 and (b & 0x40) != 0:
+                res |= (~UInt32(0)) << shift
+            return Int32(res)
+    raise Error("wasm validate: overlong i32 LEB128 (>5 bytes)")
+
+
+def _val_read_i64_leb(code: List[UInt8], mut pc: Int) raises -> Int64:
+    var res: UInt64 = 0
+    var shift: UInt64 = 0
+    var n = len(code)
+    for _ in range(10):
+        if pc >= n:
+            raise Error("wasm validate: truncated i64 LEB128")
+        var b = code[pc]
+        pc += 1
+        res |= UInt64(b & 0x7F) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 64 and (b & 0x40) != 0:
+                res |= (~UInt64(0)) << shift
+            return Int64(res)
+    raise Error("wasm validate: overlong i64 LEB128 (>10 bytes)")
+
+
 def _is_valid_wasm_valtype(vt: UInt8) -> Bool:
-    return vt == WASM_VAL_I32 or vt == WASM_VAL_I64 or vt == WASM_VAL_F32 or vt == WASM_VAL_F64
+    return (
+        vt == WASM_VAL_I32
+        or vt == WASM_VAL_I64
+        or vt == WASM_VAL_F32
+        or vt == WASM_VAL_F64
+        or vt == WASM_VAL_FUNCREF
+        or vt == WASM_VAL_EXTERNREF
+    )
+
+
+def _is_valid_wasm_reftype(rt: UInt8) -> Bool:
+    return rt == WASM_VAL_FUNCREF or rt == WASM_VAL_EXTERNREF
 
 
 def _is_valid_wasm_blocktype(bt: UInt8) -> Bool:
@@ -907,6 +1026,17 @@ def _validate_wasm_host_import_sig(host_id: Int, ft: WasmFuncType) raises:
     elif host_id == WASM_HOST_LOG:
         exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I32)
         exp_r.append(WASM_VAL_I32)
+    elif host_id == WASM_HOST_WASI_FD_WRITE:
+        exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I32)
+        exp_r.append(WASM_VAL_I32)
+    elif host_id == WASM_HOST_WASI_CLOCK_TIME_GET:
+        exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I64); exp_p.append(WASM_VAL_I32)
+        exp_r.append(WASM_VAL_I32)
+    elif host_id == WASM_HOST_WASI_RANDOM_GET:
+        exp_p.append(WASM_VAL_I32); exp_p.append(WASM_VAL_I32)
+        exp_r.append(WASM_VAL_I32)
+    elif host_id == WASM_HOST_WASI_PROC_EXIT:
+        exp_p.append(WASM_VAL_I32)
     else:
         return
     if len(ft.params) != len(exp_p) or len(ft.results) != len(exp_r):
@@ -1027,7 +1157,7 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                     raise Error("wasm validate: trailing bytes after function end")
                 break
         elif op == 0x0C:  # br
-            var depth = Int(_read_u32_leb_code(code, pc))
+            var depth = Int(_val_read_u32_leb(code, pc))
             if depth < 0 or depth >= len(ctrl):
                 raise Error("wasm validate: br depth out of bounds")
             var target = ctrl[len(ctrl) - 1 - depth]
@@ -1035,7 +1165,7 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 _ = _val_pop_expect(stack, ctrl[top], target.label_type)
             _val_mark_unreachable(stack, ctrl[top])
         elif op == 0x0D:  # br_if
-            var depth = Int(_read_u32_leb_code(code, pc))
+            var depth = Int(_val_read_u32_leb(code, pc))
             if depth < 0 or depth >= len(ctrl):
                 raise Error("wasm validate: br_if depth out of bounds")
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
@@ -1044,10 +1174,10 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 _ = _val_pop_expect(stack, ctrl[top], target.label_type)
                 stack.append(target.label_type)
         elif op == 0x0E:  # br_table
-            var cnt = Int(_read_u32_leb_code(code, pc))
+            var cnt = Int(_val_read_u32_leb(code, pc))
             var depths = List[Int](capacity=cnt + 1)
             for _ in range(cnt + 1):
-                var d = Int(_read_u32_leb_code(code, pc))
+                var d = Int(_val_read_u32_leb(code, pc))
                 if d < 0 or d >= len(ctrl):
                     raise Error("wasm validate: br_table target depth out of bounds")
                 depths.append(d)
@@ -1064,7 +1194,7 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 _ = _val_pop_expect(stack, ctrl[top], fn_res)
             _val_mark_unreachable(stack, ctrl[top])
         elif op == 0x10:  # call
-            var callee = Int(_read_u32_leb_code(code, pc))
+            var callee = Int(_val_read_u32_leb(code, pc))
             if callee < 0 or callee >= total_funcs:
                 raise Error("wasm validate: call target function out of bounds")
             var tidx = mod.imports[callee].type_idx if callee < n_imports else mod.func_type_indices[callee - n_imports]
@@ -1076,8 +1206,8 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
         elif op == 0x11:  # call_indirect
             if not mod.has_table:
                 raise Error("wasm validate: call_indirect without function table")
-            var tidx = Int(_read_u32_leb_code(code, pc))
-            var tbl_idx = Int(_read_u32_leb_code(code, pc))
+            var tidx = Int(_val_read_u32_leb(code, pc))
+            var tbl_idx = Int(_val_read_u32_leb(code, pc))
             if tbl_idx != 0:
                 raise Error("wasm validate: call_indirect only supports table 0")
             if tidx < 0 or tidx >= len(mod.types):
@@ -1098,7 +1228,7 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 raise Error("wasm validate: select operand type mismatch")
             stack.append(t2 if t1 == _WASM_VAL_UNKNOWN else t1)
         elif op == 0x1C:  # select t* (Wasm 2.0 typed select)
-            var n_types = Int(_read_u32_leb_code(code, pc))
+            var n_types = Int(_val_read_u32_leb(code, pc))
             if n_types != 1 or pc >= n:
                 raise Error("wasm validate: typed select requires exactly 1 valtype")
             var st = code[pc]
@@ -1110,38 +1240,63 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], st)
             stack.append(st)
         elif op == 0x20:  # local.get
-            var lidx = Int(_read_u32_leb_code(code, pc))
+            var lidx = Int(_val_read_u32_leb(code, pc))
             if lidx < 0 or lidx >= len(all_locals):
                 raise Error("wasm validate: local.get index out of bounds")
             stack.append(all_locals[lidx])
         elif op == 0x21:  # local.set
-            var lidx = Int(_read_u32_leb_code(code, pc))
+            var lidx = Int(_val_read_u32_leb(code, pc))
             if lidx < 0 or lidx >= len(all_locals):
                 raise Error("wasm validate: local.set index out of bounds")
             _ = _val_pop_expect(stack, ctrl[top], all_locals[lidx])
         elif op == 0x22:  # local.tee
-            var lidx = Int(_read_u32_leb_code(code, pc))
+            var lidx = Int(_val_read_u32_leb(code, pc))
             if lidx < 0 or lidx >= len(all_locals):
                 raise Error("wasm validate: local.tee index out of bounds")
             _ = _val_pop_expect(stack, ctrl[top], all_locals[lidx])
             stack.append(all_locals[lidx])
         elif op == 0x23:  # global.get
-            var gidx = Int(_read_u32_leb_code(code, pc))
+            var gidx = Int(_val_read_u32_leb(code, pc))
             if gidx < 0 or gidx >= len(mod.globals):
                 raise Error("wasm validate: global.get index out of bounds")
             stack.append(mod.globals[gidx].val_type)
         elif op == 0x24:  # global.set
-            var gidx = Int(_read_u32_leb_code(code, pc))
+            var gidx = Int(_val_read_u32_leb(code, pc))
             if gidx < 0 or gidx >= len(mod.globals):
                 raise Error("wasm validate: global.set index out of bounds")
             if not mod.globals[gidx].mutable:
                 raise Error("wasm validate: global.set on immutable global")
             _ = _val_pop_expect(stack, ctrl[top], mod.globals[gidx].val_type)
+        elif op == 0x25:  # table.get (Wasm 2.0)
+            if not mod.has_table:
+                raise Error("wasm validate: table.get without declared table")
+            var tidx = Int(_val_read_u32_leb(code, pc))
+            if tidx != 0:
+                raise Error("wasm validate: table.get only supports table 0")
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            stack.append(WASM_VAL_FUNCREF)
+        elif op == 0x26:  # table.set (Wasm 2.0)
+            if not mod.has_table:
+                raise Error("wasm validate: table.set without declared table")
+            var tidx = Int(_val_read_u32_leb(code, pc))
+            if tidx != 0:
+                raise Error("wasm validate: table.set only supports table 0")
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_FUNCREF)
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
         elif op >= 0x28 and op <= 0x35:  # memory loads
             if not mod.has_memory:
                 raise Error("wasm validate: memory load without linear memory")
-            _ = _read_u32_leb_code(code, pc)  # align
-            _ = _read_u32_leb_code(code, pc)  # offset
+            var align = _val_read_u32_leb(code, pc)
+            _ = _val_read_u32_leb(code, pc)  # offset
+            var max_align: UInt32 = 2
+            if op == 0x29 or op == 0x2B:
+                max_align = 3
+            elif op == 0x2C or op == 0x2D or op == 0x30 or op == 0x31:
+                max_align = 0
+            elif op == 0x2E or op == 0x2F or op == 0x32 or op == 0x33:
+                max_align = 1
+            if align > max_align:
+                raise Error("wasm validate: memory load alignment exceeds natural width")
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             if op == 0x28 or (op >= 0x2C and op <= 0x2F):
                 stack.append(WASM_VAL_I32)
@@ -1154,8 +1309,17 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
         elif op >= 0x36 and op <= 0x3E:  # memory stores
             if not mod.has_memory:
                 raise Error("wasm validate: memory store without linear memory")
-            _ = _read_u32_leb_code(code, pc)  # align
-            _ = _read_u32_leb_code(code, pc)  # offset
+            var align = _val_read_u32_leb(code, pc)
+            _ = _val_read_u32_leb(code, pc)  # offset
+            var max_align: UInt32 = 2
+            if op == 0x37 or op == 0x39:
+                max_align = 3
+            elif op == 0x3A or op == 0x3C:
+                max_align = 0
+            elif op == 0x3B or op == 0x3D:
+                max_align = 1
+            if align > max_align:
+                raise Error("wasm validate: memory store alignment exceeds natural width")
             var vty: UInt8
             if op == 0x36 or op == 0x3A or op == 0x3B:
                 vty = WASM_VAL_I32
@@ -1179,10 +1343,10 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             stack.append(WASM_VAL_I32)
         elif op == 0x41:  # i32.const
-            _ = _read_i32_leb_code(code, pc)
+            _ = _val_read_i32_leb(code, pc)
             stack.append(WASM_VAL_I32)
         elif op == 0x42:  # i64.const
-            _ = _read_i64_leb_code(code, pc)
+            _ = _val_read_i64_leb(code, pc)
             stack.append(WASM_VAL_I64)
         elif op == 0x43:  # f32.const
             if pc + 4 > n:
@@ -1280,8 +1444,26 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_I32)
         elif op >= 0xC2 and op <= 0xC4:  # Wasm 2.0 i64.extend{8,16,32}_s
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64); stack.append(WASM_VAL_I64)
-        elif op == 0xFC:  # Wasm 2.0 saturating trunc & bulk memory
-            var sub = Int(_read_u32_leb_code(code, pc))
+        elif op == 0xD0:  # ref.null t (Wasm 2.0)
+            if pc >= n:
+                raise Error("wasm validate: truncated ref.null type")
+            var rt = code[pc]
+            pc += 1
+            if not _is_valid_wasm_reftype(rt):
+                raise Error("wasm validate: invalid ref.null reftype")
+            stack.append(rt)
+        elif op == 0xD1:  # ref.is_null (Wasm 2.0)
+            var got = _val_pop_any(stack, ctrl[top])
+            if got != _WASM_VAL_UNKNOWN and not _is_valid_wasm_reftype(got):
+                raise Error("wasm validate: ref.is_null expects reference type")
+            stack.append(WASM_VAL_I32)
+        elif op == 0xD2:  # ref.func x (Wasm 2.0)
+            var fidx = Int(_val_read_u32_leb(code, pc))
+            if fidx < 0 or fidx >= total_funcs:
+                raise Error("wasm validate: ref.func index out of bounds")
+            stack.append(WASM_VAL_FUNCREF)
+        elif op == 0xFC:  # Wasm 2.0 saturating trunc, bulk memory & table ops
+            var sub = Int(_val_read_u32_leb(code, pc))
             if sub == 0 or sub == 1:  # i32.trunc_sat_f32_{s,u}
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_I32)
             elif sub == 2 or sub == 3:  # i32.trunc_sat_f64_{s,u}
@@ -1290,6 +1472,22 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_I64)
             elif sub == 6 or sub == 7:  # i64.trunc_sat_f64_{s,u}
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_I64)
+            elif sub == 8:  # memory.init dataidx 0x00
+                if not mod.has_memory or mod.data_count < 0:
+                    raise Error("wasm validate: memory.init requires memory and datacount section")
+                var didx = Int(_val_read_u32_leb(code, pc))
+                if didx < 0 or didx >= mod.data_count or pc >= n or code[pc] != 0:
+                    raise Error("wasm validate: invalid memory.init immediate")
+                pc += 1
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            elif sub == 9:  # data.drop dataidx
+                if mod.data_count < 0:
+                    raise Error("wasm validate: data.drop requires datacount section")
+                var didx = Int(_val_read_u32_leb(code, pc))
+                if didx < 0 or didx >= mod.data_count:
+                    raise Error("wasm validate: data.drop index out of bounds")
             elif sub == 10:  # memory.copy
                 if not mod.has_memory or pc + 2 > n or code[pc] != 0 or code[pc + 1] != 0:
                     raise Error("wasm validate: invalid memory.copy")
@@ -1303,6 +1501,41 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 pc += 1
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            elif sub == 14:  # table.copy dst_tbl src_tbl
+                if not mod.has_table:
+                    raise Error("wasm validate: table.copy without declared table")
+                var dst_t = Int(_val_read_u32_leb(code, pc))
+                var src_t = Int(_val_read_u32_leb(code, pc))
+                if dst_t != 0 or src_t != 0:
+                    raise Error("wasm validate: table.copy only supports table 0")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            elif sub == 15:  # table.grow tbl
+                if not mod.has_table:
+                    raise Error("wasm validate: table.grow without declared table")
+                var tidx = Int(_val_read_u32_leb(code, pc))
+                if tidx != 0:
+                    raise Error("wasm validate: table.grow only supports table 0")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_FUNCREF)
+                stack.append(WASM_VAL_I32)
+            elif sub == 16:  # table.size tbl
+                if not mod.has_table:
+                    raise Error("wasm validate: table.size without declared table")
+                var tidx = Int(_val_read_u32_leb(code, pc))
+                if tidx != 0:
+                    raise Error("wasm validate: table.size only supports table 0")
+                stack.append(WASM_VAL_I32)
+            elif sub == 17:  # table.fill tbl
+                if not mod.has_table:
+                    raise Error("wasm validate: table.fill without declared table")
+                var tidx = Int(_val_read_u32_leb(code, pc))
+                if tidx != 0:
+                    raise Error("wasm validate: table.fill only supports table 0")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_FUNCREF)
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             else:
                 raise Error("wasm validate: unsupported 0xFC sub-opcode " + String(sub))
@@ -1345,31 +1578,35 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
             var open_pc = stack_pc.pop()
             _ = stack_kind.pop()
             body.jump_end[open_pc] = Int32(pc)
-        elif op == 0x0C or op == 0x0D or op == 0x10 or (op >= 0x20 and op <= 0x24):
-            _ = _read_u32_leb_code(body.code, pc)
+        elif op == 0x0C or op == 0x0D or op == 0x10 or (op >= 0x20 and op <= 0x26) or op == 0xD2:
+            _ = _val_read_u32_leb(body.code, pc)
+        elif op == 0xD0:  # ref.null
+            if pc >= n:
+                raise Error("wasm: truncated ref.null immediate")
+            pc += 1
         elif op == 0x11:  # call_indirect: type_idx, table_idx
-            _ = _read_u32_leb_code(body.code, pc)
-            _ = _read_u32_leb_code(body.code, pc)
+            _ = _val_read_u32_leb(body.code, pc)
+            _ = _val_read_u32_leb(body.code, pc)
         elif op == 0x1C:  # select t*
-            var nv = Int(_read_u32_leb_code(body.code, pc))
+            var nv = Int(_val_read_u32_leb(body.code, pc))
             if pc + nv > n:
                 raise Error("wasm: truncated typed select immediate")
             pc += nv
         elif op == 0x0E:  # br_table
-            var cnt = Int(_read_u32_leb_code(body.code, pc))
+            var cnt = Int(_val_read_u32_leb(body.code, pc))
             for _ in range(cnt + 1):
-                _ = _read_u32_leb_code(body.code, pc)
+                _ = _val_read_u32_leb(body.code, pc)
         elif op >= 0x28 and op <= 0x3E:  # memarg: align, offset
-            _ = _read_u32_leb_code(body.code, pc)
-            _ = _read_u32_leb_code(body.code, pc)
+            _ = _val_read_u32_leb(body.code, pc)
+            _ = _val_read_u32_leb(body.code, pc)
         elif op == 0x3F or op == 0x40:  # memory.size / memory.grow
             if pc >= n:
                 raise Error("wasm: truncated memory op")
             pc += 1
         elif op == 0x41:  # i32.const
-            _ = _read_i32_leb_code(body.code, pc)
+            _ = _val_read_i32_leb(body.code, pc)
         elif op == 0x42:  # i64.const
-            _ = _read_i64_leb_code(body.code, pc)
+            _ = _val_read_i64_leb(body.code, pc)
         elif op == 0x43:  # f32.const
             if pc + 4 > n:
                 raise Error("wasm: truncated f32.const")
@@ -1379,8 +1616,15 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
                 raise Error("wasm: truncated f64.const")
             pc += 8
         elif op == 0xFC:  # Wasm 2.0 prefix
-            var sub = Int(_read_u32_leb_code(body.code, pc))
-            if sub == 10:
+            var sub = Int(_val_read_u32_leb(body.code, pc))
+            if sub == 8:  # memory.init dataidx 0x00
+                _ = _val_read_u32_leb(body.code, pc)
+                if pc >= n:
+                    raise Error("wasm: truncated memory.init immediate")
+                pc += 1
+            elif sub == 9 or (sub >= 15 and sub <= 17):  # data.drop / table.grow / table.size / table.fill
+                _ = _val_read_u32_leb(body.code, pc)
+            elif sub == 10:
                 if pc + 2 > n:
                     raise Error("wasm: truncated memory.copy immediate")
                 pc += 2
@@ -1388,12 +1632,15 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
                 if pc + 1 > n:
                     raise Error("wasm: truncated memory.fill immediate")
                 pc += 1
+            elif sub == 14:  # table.copy dst_tbl src_tbl
+                _ = _val_read_u32_leb(body.code, pc)
+                _ = _val_read_u32_leb(body.code, pc)
     if len(stack_pc) != 0:
         raise Error("wasm: unclosed block/loop/if in function body")
 
 
 struct WasmModule(Copyable, Movable):
-    """Parsed & validated Wasm32 MVP binary module."""
+    """Parsed & validated Wasm 2.0 binary module."""
     var valid: Bool
     var types: List[WasmFuncType]
     var imports: List[WasmImport]
@@ -1405,10 +1652,12 @@ struct WasmModule(Copyable, Movable):
     var max_mem_pages: Int
     var has_memory: Bool
     var data_segments: List[WasmDataSegment]
+    var data_count: Int
     var has_table: Bool
     var initial_table_size: Int
     var max_table_size: Int
     var element_segments: List[WasmElementSegment]
+    var start_func_idx: Int
 
     def __init__(out self):
         self.valid = False
@@ -1422,10 +1671,12 @@ struct WasmModule(Copyable, Movable):
         self.max_mem_pages = 0
         self.has_memory = False
         self.data_segments = List[WasmDataSegment]()
+        self.data_count = -1
         self.has_table = False
         self.initial_table_size = 0
         self.max_table_size = 0
         self.element_segments = List[WasmElementSegment]()
+        self.start_func_idx = -1
 
     def __init__(out self, *, copy: Self):
         self.valid = copy.valid
@@ -1439,10 +1690,12 @@ struct WasmModule(Copyable, Movable):
         self.max_mem_pages = copy.max_mem_pages
         self.has_memory = copy.has_memory
         self.data_segments = copy.data_segments.copy()
+        self.data_count = copy.data_count
         self.has_table = copy.has_table
         self.initial_table_size = copy.initial_table_size
         self.max_table_size = copy.max_table_size
         self.element_segments = copy.element_segments.copy()
+        self.start_func_idx = copy.start_func_idx
 
     @staticmethod
     def parse(wasm_bytes: List[UInt8], max_allowed_pages: Int = MOD_MAX_MEMORY_PAGES) raises -> Self:
@@ -1464,6 +1717,8 @@ struct WasmModule(Copyable, Movable):
         var r = _WasmBinReader(wasm_bytes)
         r.pos = 8
         var page_cap = min(max(1, max_allowed_pages), MOD_MAX_MEMORY_PAGES)
+        var last_sec_order = 0
+        var seen_export_names = Dict[String, Bool]()
 
         while r.remaining() > 0:
             var sec_id = r.read_u8()
@@ -1471,6 +1726,23 @@ struct WasmModule(Copyable, Movable):
             if sec_size < 0 or sec_size > r.remaining():
                 raise Error("wasm: section length exceeds module bounds")
             var sec_end = r.pos + sec_size
+
+            if sec_id != WASM_SEC_CUSTOM:
+                if sec_id > WASM_SEC_DATACOUNT:
+                    raise Error("wasm: unknown section id " + String(Int(sec_id)))
+                # Wasm 2.0 order: 1..9, 12 (DataCount), 10 (Code), 11 (Data)
+                var sec_order: Int
+                if sec_id <= 9:
+                    sec_order = Int(sec_id)
+                elif sec_id == WASM_SEC_DATACOUNT:
+                    sec_order = 10
+                elif sec_id == WASM_SEC_CODE:
+                    sec_order = 11
+                else:
+                    sec_order = 12
+                if sec_order <= last_sec_order:
+                    raise Error("wasm: out-of-order or duplicate section id " + String(Int(sec_id)))
+                last_sec_order = sec_order
 
             if sec_id == WASM_SEC_CUSTOM:
                 r.pos = sec_end
@@ -1483,10 +1755,16 @@ struct WasmModule(Copyable, Movable):
                     var ft = WasmFuncType()
                     var n_p = Int(r.read_u32_leb())
                     for _ in range(n_p):
-                        ft.params.append(r.read_u8())
+                        var pt = r.read_u8()
+                        if not _is_valid_wasm_valtype(pt):
+                            raise Error("wasm: invalid type param valtype")
+                        ft.params.append(pt)
                     var n_r = Int(r.read_u32_leb())
                     for _ in range(n_r):
-                        ft.results.append(r.read_u8())
+                        var rt = r.read_u8()
+                        if not _is_valid_wasm_valtype(rt):
+                            raise Error("wasm: invalid type result valtype")
+                        ft.results.append(rt)
                     mod.types.append(ft^)
             elif sec_id == WASM_SEC_IMPORT:
                 var cnt = Int(r.read_u32_leb())
@@ -1502,22 +1780,34 @@ struct WasmModule(Copyable, Movable):
                         _validate_wasm_host_import_sig(hid, mod.types[tidx])
                         mod.imports.append(WasmImport(mname, fname, kind, tidx, hid))
                     elif kind == 0x01:  # table import
+                        if mod.has_table:
+                            raise Error("wasm: duplicate table declaration")
                         var elem_ty = r.read_u8()
                         if elem_ty != WASM_ELEM_FUNCREF:
                             raise Error("wasm: unsupported imported table element type")
                         var flags = r.read_u8()
+                        if flags > 1:
+                            raise Error("wasm: invalid imported table limits flags")
                         var init_t = Int(r.read_u32_leb())
                         var max_t = Int(r.read_u32_leb()) if (flags & 1) != 0 else MOD_MAX_TABLE_ENTRIES
+                        if (flags & 1) != 0 and max_t < init_t:
+                            raise Error("wasm: imported table limits max < min")
                         if init_t < 0 or init_t > MOD_MAX_TABLE_ENTRIES:
                             raise Error("wasm: imported table size exceeds cap")
                         mod.has_table = True
                         mod.initial_table_size = init_t
                         mod.max_table_size = min(max(init_t, max_t), MOD_MAX_TABLE_ENTRIES)
                     elif kind == 0x02:  # memory import
+                        if mod.has_memory:
+                            raise Error("wasm: duplicate memory declaration")
                         var flags = r.read_u8()
+                        if flags > 1:
+                            raise Error("wasm: invalid imported memory limits flags")
                         var init_p = Int(r.read_u32_leb())
                         var max_p = Int(r.read_u32_leb()) if (flags & 1) != 0 else page_cap
-                        if init_p > page_cap:
+                        if (flags & 1) != 0 and max_p < init_p:
+                            raise Error("wasm: imported memory limits max < min")
+                        if init_p < 0 or init_p > page_cap:
                             raise Error("wasm: imported memory exceeds manifest page cap")
                         mod.has_memory = True
                         mod.initial_mem_pages = init_p
@@ -1533,15 +1823,19 @@ struct WasmModule(Copyable, Movable):
                     mod.func_type_indices.append(tidx)
             elif sec_id == WASM_SEC_TABLE:
                 var cnt = Int(r.read_u32_leb())
-                if cnt > 1:
-                    raise Error("wasm: MVP supports at most 1 function table")
+                if cnt > 1 or (cnt == 1 and mod.has_table):
+                    raise Error("wasm: duplicate or multiple function tables")
                 if cnt == 1:
                     var elem_ty = r.read_u8()
                     if elem_ty != WASM_ELEM_FUNCREF:
                         raise Error("wasm: unsupported table element type")
                     var flags = r.read_u8()
+                    if flags > 1:
+                        raise Error("wasm: invalid table limits flags")
                     var init_t = Int(r.read_u32_leb())
                     var max_t = Int(r.read_u32_leb()) if (flags & 1) != 0 else MOD_MAX_TABLE_ENTRIES
+                    if (flags & 1) != 0 and max_t < init_t:
+                        raise Error("wasm: table limits max < min")
                     if init_t < 0 or init_t > MOD_MAX_TABLE_ENTRIES:
                         raise Error("wasm: initial table size exceeds cap")
                     mod.has_table = True
@@ -1549,12 +1843,16 @@ struct WasmModule(Copyable, Movable):
                     mod.max_table_size = min(max(init_t, max_t), MOD_MAX_TABLE_ENTRIES)
             elif sec_id == WASM_SEC_MEMORY:
                 var cnt = Int(r.read_u32_leb())
-                if cnt > 1:
-                    raise Error("wasm: MVP supports at most 1 linear memory")
+                if cnt > 1 or (cnt == 1 and mod.has_memory):
+                    raise Error("wasm: duplicate or multiple linear memories")
                 if cnt == 1:
                     var flags = r.read_u8()
+                    if flags > 1:
+                        raise Error("wasm: invalid memory limits flags")
                     var init_p = Int(r.read_u32_leb())
                     var max_p = Int(r.read_u32_leb()) if (flags & 1) != 0 else page_cap
+                    if (flags & 1) != 0 and max_p < init_p:
+                        raise Error("wasm: memory limits max < min")
                     if init_p < 0 or init_p > page_cap:
                         raise Error("wasm: initial linear memory exceeds manifest cap")
                     mod.has_memory = True
@@ -1564,7 +1862,12 @@ struct WasmModule(Copyable, Movable):
                 var cnt = Int(r.read_u32_leb())
                 for _ in range(cnt):
                     var vt = r.read_u8()
-                    var mut_flag = r.read_u8() != 0
+                    if not _is_valid_wasm_valtype(vt):
+                        raise Error("wasm: invalid global valtype")
+                    var mut_b = r.read_u8()
+                    if mut_b != 0 and mut_b != 1:
+                        raise Error("wasm: invalid global mutability flag")
+                    var mut_flag = mut_b == 1
                     var init_op = r.read_u8()
                     var init_val: WasmVal
                     if init_op == 0x41:
@@ -1575,20 +1878,46 @@ struct WasmModule(Copyable, Movable):
                         init_val = WasmVal.f32(r.read_f32_le())
                     elif init_op == 0x44:
                         init_val = WasmVal.f64(r.read_f64_le())
+                    elif init_op == 0xD0:
+                        var rt = r.read_u8()
+                        if not _is_valid_wasm_reftype(rt):
+                            raise Error("wasm: invalid ref.null type in global init")
+                        init_val = WasmVal.null_ref(rt)
+                    elif init_op == 0xD2:
+                        var fidx = Int(r.read_u32_leb())
+                        init_val = WasmVal.funcref(fidx)
                     else:
                         raise Error("wasm: unsupported global init expr")
                     var end_op = r.read_u8()
                     if end_op != 0x0B:
                         raise Error("wasm: missing end in global init expr")
+                    if init_val.kind != vt:
+                        raise Error("wasm: global init value type mismatch")
                     mod.globals.append(WasmGlobalDef(vt, mut_flag, init_val))
             elif sec_id == WASM_SEC_EXPORT:
                 var cnt = Int(r.read_u32_leb())
                 for _ in range(cnt):
                     var ename = r.read_name()
+                    if seen_export_names.get(ename):
+                        raise Error("wasm: duplicate export name: " + ename)
+                    seen_export_names[ename] = True
                     var kind = r.read_u8()
                     var idx = Int(r.read_u32_leb())
                     if kind == 0x00:  # exported function
                         mod.exports[ename] = idx
+                    elif kind == 0x01:  # exported table
+                        if not mod.has_table or idx != 0:
+                            raise Error("wasm: exported table index out of bounds")
+                    elif kind == 0x02:  # exported memory
+                        if not mod.has_memory or idx != 0:
+                            raise Error("wasm: exported memory index out of bounds")
+                    elif kind == 0x03:  # exported global
+                        if idx < 0 or idx >= len(mod.globals):
+                            raise Error("wasm: exported global index out of bounds")
+                    else:
+                        raise Error("wasm: invalid export kind " + String(Int(kind)))
+            elif sec_id == WASM_SEC_START:
+                mod.start_func_idx = Int(r.read_u32_leb())
             elif sec_id == WASM_SEC_ELEMENT:
                 var cnt = Int(r.read_u32_leb())
                 for _ in range(cnt):
@@ -1608,6 +1937,8 @@ struct WasmModule(Copyable, Movable):
                     for _ in range(n_fn):
                         fidxs.append(Int(r.read_u32_leb()))
                     mod.element_segments.append(WasmElementSegment(tbl_idx, off, fidxs^))
+            elif sec_id == WASM_SEC_DATACOUNT:
+                mod.data_count = Int(r.read_u32_leb())
             elif sec_id == WASM_SEC_CODE:
                 var cnt = Int(r.read_u32_leb())
                 if cnt != len(mod.func_type_indices):
@@ -1633,27 +1964,55 @@ struct WasmModule(Copyable, Movable):
             elif sec_id == WASM_SEC_DATA:
                 var cnt = Int(r.read_u32_leb())
                 for _ in range(cnt):
-                    var mem_idx = Int(r.read_u32_leb())
-                    if mem_idx != 0:
-                        raise Error("wasm: only memory 0 is supported in data segments")
-                    var op = r.read_u8()
-                    if op != 0x41:
-                        raise Error("wasm: data segment offset must be i32.const")
-                    var off = Int(r.read_i32_leb())
-                    if r.read_u8() != 0x0B:
-                        raise Error("wasm: missing end in data offset expr")
-                    var dlen = Int(r.read_u32_leb())
-                    var dbytes = r.read_bytes(dlen)
-                    mod.data_segments.append(WasmDataSegment(off, dbytes^))
-            else:
-                r.pos = sec_end
+                    var dflags = Int(r.read_u32_leb())
+                    if dflags == 0 or dflags == 2:  # active data segment
+                        if dflags == 2:
+                            var mem_idx = Int(r.read_u32_leb())
+                            if mem_idx != 0:
+                                raise Error("wasm: only memory 0 is supported in data segments")
+                        if not mod.has_memory:
+                            raise Error("wasm: active data segment without declared memory")
+                        var op = r.read_u8()
+                        if op != 0x41:
+                            raise Error("wasm: data segment offset must be i32.const")
+                        var off = Int(r.read_i32_leb())
+                        if r.read_u8() != 0x0B:
+                            raise Error("wasm: missing end in data offset expr")
+                        var dlen = Int(r.read_u32_leb())
+                        var dbytes = r.read_bytes(dlen)
+                        mod.data_segments.append(WasmDataSegment(off, dbytes^, False))
+                    elif dflags == 1:  # Wasm 2.0 passive data segment
+                        var dlen = Int(r.read_u32_leb())
+                        var dbytes = r.read_bytes(dlen)
+                        mod.data_segments.append(WasmDataSegment(0, dbytes^, True))
+                    else:
+                        raise Error("wasm: unsupported data segment flags " + String(dflags))
 
+            if r.pos > sec_end:
+                raise Error("wasm: section overrun")
             if r.pos != sec_end:
                 r.pos = sec_end
 
         if len(mod.functions) != len(mod.func_type_indices):
             raise Error("wasm: missing code section for declared functions")
+        if mod.data_count >= 0 and len(mod.data_segments) != mod.data_count:
+            raise Error("wasm: data section count mismatches datacount section")
         var total_funcs = len(mod.imports) + len(mod.functions)
+        if mod.start_func_idx >= 0:
+            if mod.start_func_idx >= total_funcs:
+                raise Error("wasm: start function index out of bounds")
+            var st_tidx = (
+                mod.imports[mod.start_func_idx].type_idx
+                if mod.start_func_idx < len(mod.imports)
+                else mod.func_type_indices[mod.start_func_idx - len(mod.imports)]
+            )
+            if len(mod.types[st_tidx].params) != 0 or len(mod.types[st_tidx].results) != 0:
+                raise Error("wasm: start function must have signature () -> ()")
+        for gi in range(len(mod.globals)):
+            if mod.globals[gi].val_type == WASM_VAL_FUNCREF:
+                var rf = Int(Int64(mod.globals[gi].init_val.bits))
+                if rf != -1 and (rf < 0 or rf >= total_funcs):
+                    raise Error("wasm: global funcref init out of bounds")
         for ex_item in mod.exports.items():
             if ex_item.value < 0 or ex_item.value >= total_funcs:
                 raise Error("wasm: exported function index out of bounds: " + ex_item.key)
@@ -1792,35 +2151,75 @@ def _popcnt64(x: UInt64) -> Int64:
 
 
 def _nearest_f32(a: Float32) -> Float32:
-    """IEEE-754 round-to-nearest-ties-to-even matching ARM64 FRINTN / x86 ROUNDSS."""
-    if not isfinite(a):
+    """IEEE-754 round-to-nearest-ties-to-even preserving -0.0 sign bit (matching ARM64 FRINTN / x86 ROUNDSS)."""
+    if not isfinite(a) or a == Float32(0.0):
         return a
+    var sign_bit = f32_bits(a) & UInt32(0x80000000)
     var f = floor(a)
     var diff = a - f
+    var res: Float32
     if diff < Float32(0.5):
-        return f
-    if diff > Float32(0.5):
-        return f + Float32(1.0)
-    var half = f * Float32(0.5)
-    if floor(half) == half:
-        return f
-    return f + Float32(1.0)
+        res = f
+    elif diff > Float32(0.5):
+        res = f + Float32(1.0)
+    else:
+        var half = f * Float32(0.5)
+        res = f if floor(half) == half else f + Float32(1.0)
+    if res == Float32(0.0):
+        return f32_from_bits(sign_bit)
+    return res
 
 
 def _nearest_f64(a: Float64) -> Float64:
-    """IEEE-754 round-to-nearest-ties-to-even matching ARM64 FRINTN / x86 ROUNDSD."""
-    if not isfinite(a):
+    """IEEE-754 round-to-nearest-ties-to-even preserving -0.0 sign bit (matching ARM64 FRINTN / x86 ROUNDSD)."""
+    if not isfinite(a) or a == 0.0:
         return a
+    var sign_bit = f64_bits(a) & UInt64(0x8000000000000000)
     var f = floor(a)
     var diff = a - f
+    var res: Float64
     if diff < 0.5:
-        return f
-    if diff > 0.5:
-        return f + 1.0
-    var half = f * 0.5
-    if floor(half) == half:
-        return f
-    return f + 1.0
+        res = f
+    elif diff > 0.5:
+        res = f + 1.0
+    else:
+        var half = f * 0.5
+        res = f if floor(half) == half else f + 1.0
+    if res == 0.0:
+        return f64_from_bits(sign_bit)
+    return res
+
+
+def _wasm_f32_min(a: Float32, b: Float32) -> Float32:
+    if is_nan(a) or is_nan(b):
+        return quiet_nan()
+    if a == b:
+        return f32_from_bits(f32_bits(a) | f32_bits(b))
+    return a if a < b else b
+
+
+def _wasm_f32_max(a: Float32, b: Float32) -> Float32:
+    if is_nan(a) or is_nan(b):
+        return quiet_nan()
+    if a == b:
+        return f32_from_bits(f32_bits(a) & f32_bits(b))
+    return a if a > b else b
+
+
+def _wasm_f64_min(a: Float64, b: Float64) -> Float64:
+    if is_nan_f64(a) or is_nan_f64(b):
+        return quiet_nan_f64()
+    if a == b:
+        return f64_from_bits(f64_bits(a) | f64_bits(b))
+    return a if a < b else b
+
+
+def _wasm_f64_max(a: Float64, b: Float64) -> Float64:
+    if is_nan_f64(a) or is_nan_f64(b):
+        return quiet_nan_f64()
+    if a == b:
+        return f64_from_bits(f64_bits(a) & f64_bits(b))
+    return a if a > b else b
 
 
 comptime _ModJitHostCallFn = def(Int, Int, Int) thin abi("C") -> Int
@@ -1835,6 +2234,10 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     if import_idx < 0 or import_idx >= len(vm.module.imports):
         ctx.trap_code = UInt64(TRAP_BOUNDS)
         return vstack_sp
+    # Sync JIT shadow globals -> vm.globals before host call (supports reentrant exports / inspection)
+    var n_globs = min(len(vm.globals), len(vm._jit_globals))
+    for gi in range(n_globs):
+        vm.globals[gi].bits = vm._jit_globals[gi]
     ref imp = vm.module.imports[import_idx]
     ref ft = vm.module.types[imp.type_idx]
     var n_params = len(ft.params)
@@ -1851,6 +2254,9 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     else:
         trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int]())
 
+    # Sync vm.globals -> JIT shadow globals after host call
+    for gi in range(n_globs):
+        vm._jit_globals[gi] = vm.globals[gi].bits
     ctx.mem_base = Int(vm.memory.unsafe_ptr()) if len(vm.memory) > 0 else 0
     ctx.mem_size = UInt64(len(vm.memory))
     if trap != TRAP_NONE:
@@ -1872,8 +2278,7 @@ def _mod_jit_mem_grow_cb(ctx_addr: Int, delta_u32: UInt32) abi("C") -> Int32:
         return Int32(-1)
     var old_pages = vm.mem_pages
     var add_bytes = delta * MOD_WASM_PAGE_BYTES
-    for _ in range(add_bytes):
-        vm.memory.append(0)
+    vm.memory.resize(len(vm.memory) + add_bytes, UInt8(0))
     vm.mem_pages += delta
     ctx.mem_base = Int(vm.memory.unsafe_ptr()) if len(vm.memory) > 0 else 0
     ctx.mem_size = UInt64(len(vm.memory))
@@ -1883,7 +2288,7 @@ def _mod_jit_mem_grow_cb(ctx_addr: Int, delta_u32: UInt32) abi("C") -> Int32:
 def _mod_jit_mem_bulk_cb(
     ctx_addr: Int, op: UInt64, dst_u32: UInt32, src_or_val_u32: UInt32, n_u32: UInt32
 ) abi("C") -> UInt64:
-    """C-ABI bridge for Wasm 2.0 `memory.copy` / `memory.fill` from native JIT code."""
+    """C-ABI bridge for Wasm 2.0 `memory.copy` / `memory.fill` from native JIT code with byte-proportional fuel."""
     ref ctx = Pointer[WasmJitCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref vm = Pointer[ModSandboxVm, MutAnyOrigin](unsafe_from_address=ctx.vm_addr)[unsafe_offset=0]
     var mem_len = UInt64(len(vm.memory))
@@ -1899,6 +2304,12 @@ def _mod_jit_mem_bulk_cb(
             ctx.trap_code = WASM_TRAP_MEMORY_OOB
             vm.last_trap_msg = "wasm memory.copy source out of bounds"
             return WASM_TRAP_MEMORY_OOB
+        var fuel_cost = Int64(1) + Int64(cnt // UInt64(64))
+        ctx.fuel -= fuel_cost
+        if ctx.fuel < 0:
+            ctx.trap_code = UInt64(TRAP_OUT_OF_FUEL)
+            vm.last_trap_msg = "wasm memory.copy out of fuel"
+            return UInt64(TRAP_OUT_OF_FUEL)
         var di = Int(d)
         var si = Int(s)
         var ni = Int(cnt)
@@ -1910,6 +2321,12 @@ def _mod_jit_mem_bulk_cb(
                 vm.memory[di + k] = vm.memory[si + k]
         return WASM_TRAP_NONE
     elif op == JIT_BULK_OP_FILL:
+        var fuel_cost = Int64(1) + Int64(cnt // UInt64(64))
+        ctx.fuel -= fuel_cost
+        if ctx.fuel < 0:
+            ctx.trap_code = UInt64(TRAP_OUT_OF_FUEL)
+            vm.last_trap_msg = "wasm memory.fill out of fuel"
+            return UInt64(TRAP_OUT_OF_FUEL)
         var di = Int(d)
         var ni = Int(cnt)
         var fill_b = UInt8(src_or_val_u32 & 0xFF)
@@ -1968,6 +2385,13 @@ struct ModSandboxVm(Copyable, Movable):
     var _jit_globals: List[UInt64]
     var _jit_table: List[Int64]
     var _jit_func_addrs: List[Int64]
+    var _in_jit_call: Bool
+    # Wasm 2.0 passive data segments & WASI Preview 1 state
+    var _data_segments: List[List[UInt8]]
+    var _data_dropped: List[Bool]
+    var wasi_exit_code: Int
+    var wasi_exited: Bool
+    var _wasi_rng_state: UInt64
 
     def __init__(out self, var manifest: ModManifest = ModManifest()):
         self.manifest = manifest^
@@ -2013,6 +2437,12 @@ struct ModSandboxVm(Copyable, Movable):
         self._jit_globals = List[UInt64]()
         self._jit_table = List[Int64]()
         self._jit_func_addrs = List[Int64]()
+        self._in_jit_call = False
+        self._data_segments = List[List[UInt8]]()
+        self._data_dropped = List[Bool]()
+        self.wasi_exit_code = 0
+        self.wasi_exited = False
+        self._wasi_rng_state = UInt64(0x9E3779B97F4A7C15)
 
     def __init__(out self, *, copy: Self):
         self.manifest = copy.manifest.copy()
@@ -2059,6 +2489,14 @@ struct ModSandboxVm(Copyable, Movable):
         self._jit_globals = copy._jit_globals.copy()
         self._jit_table = copy._jit_table.copy()
         self._jit_func_addrs = copy._jit_func_addrs.copy()
+        self._in_jit_call = False
+        self._data_segments = List[List[UInt8]](capacity=len(copy._data_segments))
+        for si in range(len(copy._data_segments)):
+            self._data_segments.append(copy._data_segments[si].copy())
+        self._data_dropped = copy._data_dropped.copy()
+        self.wasi_exit_code = copy.wasi_exit_code
+        self.wasi_exited = copy.wasi_exited
+        self._wasi_rng_state = copy._wasi_rng_state
 
     def _compile_wasm_jit(mut self):
         """Compiles `self.module` into native W^X ARM64/x86_64 machine code via `flint.wasm_jit`."""
@@ -2068,6 +2506,9 @@ struct ModSandboxVm(Copyable, Movable):
         if not wasm_jit_host_supported():
             return
         var inp = WasmJitModuleInput()
+        inp.n_globals = len(self.module.globals)
+        inp.has_memory = self.module.has_memory
+        inp.has_table = self.module.has_table
         for ti in range(len(self.module.types)):
             var ts = WasmJitTypeSig()
             ts.params = self.module.types[ti].params.copy()
@@ -2080,7 +2521,14 @@ struct ModSandboxVm(Copyable, Movable):
             fn_in.local_types = self.module.functions[fi].local_types.copy()
             fn_in.code = self.module.functions[fi].code.copy()
             inp.functions.append(fn_in^)
-        self.jit_module = jit_compile_native(inp)
+        var compiled = jit_compile_native(inp)
+        if compiled.fallback_func_count > 0 and self.module.has_table:
+            # Any indirect callee could be an uncompiled fallback function (addr 0) -> disable JIT cleanly
+            compiled.valid = False
+            compiled.compiled_func_count = 0
+            for fi in range(len(compiled.func_entry_offsets)):
+                compiled.func_entry_offsets[fi] = -1
+        self.jit_module = compiled^
 
     def bind_host_world(mut self, mut world: World) -> Int:
         """Binds `world` into a bounds-checked generational host slot and returns an opaque handle (`0` if full)."""
@@ -2190,14 +2638,23 @@ struct ModSandboxVm(Copyable, Movable):
         var init_pages = parsed.initial_mem_pages if parsed.has_memory else 0
         var mem_bytes = init_pages * MOD_WASM_PAGE_BYTES
         var mem = List[UInt8](length=mem_bytes, fill=0)
+        var data_segs = List[List[UInt8]](capacity=len(parsed.data_segments))
+        var data_drop = List[Bool](capacity=len(parsed.data_segments))
         for si in range(len(parsed.data_segments)):
             ref seg = parsed.data_segments[si]
-            if seg.offset < 0 or seg.offset + len(seg.bytes) > mem_bytes:
-                self.last_trap = TRAP_MEMORY_OOB
-                self.last_trap_msg = "wasm data segment exceeds initial linear memory"
-                raise Error(self.last_trap_msg)
-            for bi in range(len(seg.bytes)):
-                mem[seg.offset + bi] = seg.bytes[bi]
+            if seg.passive:
+                data_segs.append(seg.bytes.copy())
+                data_drop.append(False)
+            else:
+                if seg.offset < 0 or seg.offset + len(seg.bytes) > mem_bytes:
+                    self.last_trap = TRAP_MEMORY_OOB
+                    self.last_trap_msg = "wasm data segment exceeds initial linear memory"
+                    raise Error(self.last_trap_msg)
+                for bi in range(len(seg.bytes)):
+                    mem[seg.offset + bi] = seg.bytes[bi]
+                # Active data segments are implicitly dropped upon instantiation per Wasm 2.0 spec
+                data_segs.append(List[UInt8]())
+                data_drop.append(True)
         var globs = List[WasmVal](capacity=len(parsed.globals))
         for gi in range(len(parsed.globals)):
             globs.append(parsed.globals[gi].init_val)
@@ -2211,13 +2668,23 @@ struct ModSandboxVm(Copyable, Movable):
                 raise Error(self.last_trap_msg)
             for k in range(len(eseg.func_indices)):
                 tbl[eseg.offset + k] = eseg.func_indices[k]
+        var start_fidx = parsed.start_func_idx
         self.module = parsed^
         self.memory = mem^
         self.mem_pages = init_pages
         self.globals = globs^
         self.table = tbl^
+        self._data_segments = data_segs^
+        self._data_dropped = data_drop^
+        self.wasi_exit_code = 0
+        self.wasi_exited = False
         self.wasm_loaded = True
         self._compile_wasm_jit()
+        if start_fidx >= 0:
+            var st_trap = self._exec_wasm_func_idx(start_fidx, List[WasmVal](), 0, List[Int]())
+            if st_trap != TRAP_NONE:
+                self.wasm_loaded = False
+                raise Error("wasm: start function trapped: " + self.last_trap_msg)
 
     def mem_size_pages(self) -> Int:
         return self.mem_pages
@@ -2517,6 +2984,111 @@ struct ModSandboxVm(Copyable, Movable):
             stack.append(WasmVal.i32(Int32(len(self.log_messages))))
             return TRAP_NONE
 
+        # ---- Capability-Gated WASI Preview 1 Host Imports ----
+        if host_id == WASM_HOST_WASI_FD_WRITE:
+            if len(stack) < 4:
+                return TRAP_BOUNDS
+            var nwritten_ptr = stack.pop().as_u32()
+            var iovs_len = stack.pop().as_u32()
+            var iovs_ptr = stack.pop().as_u32()
+            var fd = stack.pop().as_i32()
+            if fd != Int32(1) and fd != Int32(2):
+                stack.append(WasmVal.i32(8))  # WASI EBADF
+                return TRAP_NONE
+            var nw_chk = self._mem_bounds_ok(nwritten_ptr, UInt32(0), 4)
+            if not nw_chk[0]:
+                return TRAP_MEMORY_OOB
+            var iov_cnt = Int(iovs_len)
+            if iov_cnt < 0 or iov_cnt > 64:
+                return TRAP_BOUNDS
+            var iov_bytes = UInt64(iov_cnt) * UInt64(8)
+            var iov_base = UInt64(iovs_ptr)
+            if iov_base + iov_bytes < iov_base or iov_base + iov_bytes > UInt64(len(self.memory)):
+                return TRAP_MEMORY_OOB
+            var msg_bytes = List[UInt8]()
+            var total_written: UInt32 = 0
+            for ii in range(iov_cnt):
+                var off = Int(iov_base) + ii * 8
+                var bptr = (
+                    UInt32(self.memory[off])
+                    | (UInt32(self.memory[off + 1]) << 8)
+                    | (UInt32(self.memory[off + 2]) << 16)
+                    | (UInt32(self.memory[off + 3]) << 24)
+                )
+                var blen = (
+                    UInt32(self.memory[off + 4])
+                    | (UInt32(self.memory[off + 5]) << 8)
+                    | (UInt32(self.memory[off + 6]) << 16)
+                    | (UInt32(self.memory[off + 7]) << 24)
+                )
+                var bstart = UInt64(bptr)
+                var bend = bstart + UInt64(blen)
+                if bend < bstart or bend > UInt64(len(self.memory)):
+                    return TRAP_MEMORY_OOB
+                for k in range(Int(blen)):
+                    if len(msg_bytes) < 512:
+                        msg_bytes.append(self.memory[Int(bstart) + k])
+                total_written += blen
+            if len(self.log_messages) < MOD_MAX_LOG_LINES:
+                self.log_messages.append(String(unsafe_from_utf8=msg_bytes))
+            var nw_off = nw_chk[1]
+            self.memory[nw_off] = UInt8(total_written & 0xFF)
+            self.memory[nw_off + 1] = UInt8((total_written >> 8) & 0xFF)
+            self.memory[nw_off + 2] = UInt8((total_written >> 16) & 0xFF)
+            self.memory[nw_off + 3] = UInt8((total_written >> 24) & 0xFF)
+            stack.append(WasmVal.i32(0))  # WASI ESUCCESS
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_WASI_CLOCK_TIME_GET:
+            if len(stack) < 3:
+                return TRAP_BOUNDS
+            var time_ptr = stack.pop().as_u32()
+            _ = stack.pop()  # precision (i64)
+            _ = stack.pop()  # clock_id (i32)
+            var t_chk = self._mem_bounds_ok(time_ptr, UInt32(0), 8)
+            if not t_chk[0]:
+                return TRAP_MEMORY_OOB
+            var ns_f = self.host_time_sec * 1_000_000_000.0
+            var ns: UInt64 = UInt64(ns_f) if (isfinite(ns_f) and ns_f > 0.0) else UInt64(0)
+            var t_off = t_chk[1]
+            for k in range(8):
+                self.memory[t_off + k] = UInt8((ns >> UInt64(k * 8)) & 0xFF)
+            stack.append(WasmVal.i32(0))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_WASI_RANDOM_GET:
+            if len(stack) < 2:
+                return TRAP_BOUNDS
+            var buf_len = stack.pop().as_u32()
+            var buf_ptr = stack.pop().as_u32()
+            if buf_len > UInt32(65536):
+                return TRAP_BOUNDS
+            var bstart = UInt64(buf_ptr)
+            var bend = bstart + UInt64(buf_len)
+            if bend < bstart or bend > UInt64(len(self.memory)):
+                return TRAP_MEMORY_OOB
+            var st = self._wasi_rng_state
+            for k in range(Int(buf_len)):
+                # Deterministic SplitMix64 step
+                st += UInt64(0x9E3779B97F4A7C15)
+                var z = st
+                z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+                z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+                z = z ^ (z >> 31)
+                self.memory[Int(bstart) + k] = UInt8(z & 0xFF)
+            self._wasi_rng_state = st
+            stack.append(WasmVal.i32(0))
+            return TRAP_NONE
+
+        if host_id == WASM_HOST_WASI_PROC_EXIT:
+            if len(stack) < 1:
+                return TRAP_BOUNDS
+            var code = Int(stack.pop().as_i32())
+            self.wasi_exit_code = code
+            self.wasi_exited = True
+            self.last_trap_msg = "wasi proc_exit(" + String(code) + ")"
+            return TRAP_UNREACHABLE
+
         var world_addr = self._resolve_host_world_addr(host_handle)
         if world_addr == 0:
             self.last_trap_msg = "ECS host import called with invalid or unbound host slot"
@@ -2689,6 +3261,8 @@ struct ModSandboxVm(Copyable, Movable):
                 locs[n_params + j] = WasmVal.f32(Float32(0.0))
             elif lt == WASM_VAL_F64:
                 locs[n_params + j] = WasmVal.f64(0.0)
+            elif lt == WASM_VAL_FUNCREF or lt == WASM_VAL_EXTERNREF:
+                locs[n_params + j] = WasmVal.null_ref(lt)
         return (True, _WasmFrame(local_func_idx, locs^, len(stack), len(ftype.results)))
 
     def _exec_wasm_export_jit(
@@ -2701,6 +3275,8 @@ struct ModSandboxVm(Copyable, Movable):
         eff_mem_cap: Int,
     ) -> Int:
         """Executes a compiled Wasm 2.0 export natively via `self.jit_module` W^X machine code."""
+        if self._in_jit_call:
+            return -1  # Reentrant call falls back cleanly to interpreter
         if not self.jit_module.ensure_mapped():
             return -1  # Caller falls back to interpreter
         var type_idx = self.module.functions[local_fidx].type_idx
@@ -2773,7 +3349,9 @@ struct ModSandboxVm(Copyable, Movable):
         ctx.n_imports = UInt64(n_imports)
         ctx.n_total_funcs = UInt64(n_total)
 
+        self._in_jit_call = True
         var trap = Int(self.jit_module.invoke_trampoline(local_fidx, ctx))
+        self._in_jit_call = False
 
         # Sync mutated globals back to `ModSandboxVm.globals`
         for gi in range(n_globals):
@@ -2784,6 +3362,10 @@ struct ModSandboxVm(Copyable, Movable):
             rem_fuel = 0
         self.last_fuel_used = max(0, fuel - rem_fuel)
         if trap != TRAP_NONE:
+            if self.wasi_exited and self.wasi_exit_code == 0:
+                self.last_trap = TRAP_NONE
+                self.jit_calls += 1
+                return TRAP_NONE
             self.last_trap = trap
             if self.last_trap_msg.byte_length() == 0:
                 self.last_trap_msg = "wasm jit trap code " + String(trap)
@@ -2809,6 +3391,36 @@ struct ModSandboxVm(Copyable, Movable):
         self.last_trap_msg = ""
         self.last_fuel_used = 0
         self.last_results.clear()
+        self.wasi_exited = False
+        self.wasi_exit_code = 0
+        if not self.wasm_loaded or not self.module.valid:
+            self.last_trap = TRAP_INVALID_MODULE
+            self.last_trap_msg = "no Wasm32 module loaded"
+            return self.last_trap
+        var exp_hit = self.module.exports.get(export_name)
+        if not exp_hit:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "wasm export not found: " + export_name
+            return self.last_trap
+        return self._exec_wasm_func_idx(
+            exp_hit.value(), args, host_handle, exposed_tids, call_fuel_cap, call_memory_pages_cap
+        )
+
+    def _exec_wasm_func_idx(
+        mut self,
+        global_fidx: Int,
+        args: List[WasmVal],
+        host_handle: Int,
+        exposed_tids: List[Int],
+        call_fuel_cap: Int = -1,
+        call_memory_pages_cap: Int = -1,
+    ) -> Int:
+        self.last_trap = TRAP_NONE
+        self.last_trap_msg = ""
+        self.last_fuel_used = 0
+        self.last_results.clear()
+        self.wasi_exited = False
+        self.wasi_exit_code = 0
         if not self.wasm_loaded or not self.module.valid:
             self.last_trap = TRAP_INVALID_MODULE
             self.last_trap_msg = "no Wasm32 module loaded"
@@ -2829,21 +3441,35 @@ struct ModSandboxVm(Copyable, Movable):
             self.last_trap_msg = "wasm linear memory exceeds per-call page cap"
             return self.last_trap
 
-        var exp_hit = self.module.exports.get(export_name)
-        if not exp_hit:
-            self.last_trap = TRAP_BOUNDS
-            self.last_trap_msg = "wasm export not found: " + export_name
-            return self.last_trap
-        var global_fidx = exp_hit.value()
         var n_imports = len(self.module.imports)
-        if global_fidx < n_imports or global_fidx - n_imports >= len(self.module.functions):
+        if global_fidx < 0:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "invalid wasm function index"
+            return self.last_trap
+        if global_fidx < n_imports:
+            var imp_stack = List[WasmVal](capacity=len(args) + 2)
+            for i in range(len(args)):
+                imp_stack.append(args[i])
+            var htrap = self._invoke_wasm_host(
+                self.module.imports[global_fidx].host_id, imp_stack, host_handle, exposed_tids
+            )
+            if htrap != TRAP_NONE:
+                if self.wasi_exited and self.wasi_exit_code == 0:
+                    self.last_trap = TRAP_NONE
+                    return TRAP_NONE
+                self.last_trap = htrap
+                return self.last_trap
+            for i in range(len(imp_stack)):
+                self.last_results.append(imp_stack[i])
+            return TRAP_NONE
+        if global_fidx - n_imports >= len(self.module.functions):
             self.last_trap = TRAP_BOUNDS
             self.last_trap_msg = "export does not refer to a defined wasm function"
             return self.last_trap
         var entry_local_fidx = global_fidx - n_imports
 
-        # Fast native W^X ARM64 / x86_64 JIT tier (falls back cleanly to interpreter on any miss)
-        if self.enable_jit and wasm_jit_host_supported():
+        # Fast native W^X ARM64 / x86_64 JIT tier (falls back cleanly to interpreter on any miss or reentrancy)
+        if self.enable_jit and not self._in_jit_call and wasm_jit_host_supported():
             if (
                 not self.jit_module.valid
                 and self.jit_module.compiled_func_count == 0
@@ -2865,7 +3491,7 @@ struct ModSandboxVm(Copyable, Movable):
         var f_res = self._make_frame(entry_local_fidx, stack)
         if not f_res[0]:
             self.last_trap = TRAP_BOUNDS
-            self.last_trap_msg = "insufficient arguments for wasm export " + export_name
+            self.last_trap_msg = "insufficient arguments for wasm function " + String(global_fidx)
             return self.last_trap
 
         var frames = List[_WasmFrame](capacity=16)
@@ -3031,6 +3657,9 @@ struct ModSandboxVm(Copyable, Movable):
                     var hid = self.module.imports[target_fn].host_id
                     var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
                     if htrap != TRAP_NONE:
+                        if self.wasi_exited and self.wasi_exit_code == 0:
+                            self.last_trap = TRAP_NONE
+                            return TRAP_NONE
                         self.last_trap = htrap
                         return self.last_trap
                 else:
@@ -3094,6 +3723,9 @@ struct ModSandboxVm(Copyable, Movable):
                     var hid = self.module.imports[target_fn].host_id
                     var htrap = self._invoke_wasm_host(hid, stack, host_handle, exposed_tids)
                     if htrap != TRAP_NONE:
+                        if self.wasi_exited and self.wasi_exit_code == 0:
+                            self.last_trap = TRAP_NONE
+                            return TRAP_NONE
                         self.last_trap = htrap
                         return self.last_trap
                 else:
@@ -3166,6 +3798,31 @@ struct ModSandboxVm(Copyable, Movable):
                     self.last_trap = TRAP_BOUNDS
                     return self.last_trap
                 self.globals[idx] = stack.pop()
+            elif op == 0x25:  # table.get (Wasm 2.0)
+                var tidx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if tidx != 0 or len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var elem_i = Int(stack.pop().as_u32())
+                if elem_i < 0 or elem_i >= len(self.table):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm table.get out of bounds"
+                    return self.last_trap
+                stack.append(WasmVal.funcref(self.table[elem_i]))
+            elif op == 0x26:  # table.set (Wasm 2.0)
+                var tidx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if tidx != 0 or len(stack) < 2:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var rval = stack.pop()
+                var elem_i = Int(stack.pop().as_u32())
+                if elem_i < 0 or elem_i >= len(self.table):
+                    self.last_trap = TRAP_BOUNDS
+                    self.last_trap_msg = "wasm table.set out of bounds"
+                    return self.last_trap
+                self.table[elem_i] = Int(Int64(rval.bits))
 
             # ---- Bounds-checked linear memory instructions ----
             elif op >= 0x28 and op <= 0x3E:
@@ -3326,8 +3983,7 @@ struct ModSandboxVm(Copyable, Movable):
                 else:
                     var old_pages = self.mem_pages
                     var add_bytes = delta * MOD_WASM_PAGE_BYTES
-                    for _ in range(add_bytes):
-                        self.memory.append(0)
+                    self.memory.resize(len(self.memory) + add_bytes, UInt8(0))
                     self.mem_pages += delta
                     stack.append(WasmVal.i32(Int32(old_pages)))
 
@@ -3621,8 +4277,8 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x93: stack.append(WasmVal.f32(a - b))
                 elif op == 0x94: stack.append(WasmVal.f32(a * b))
                 elif op == 0x95: stack.append(WasmVal.f32(a / b))
-                elif op == 0x96: stack.append(WasmVal.f32(quiet_nan() if (is_nan(a) or is_nan(b)) else min(a, b)))
-                elif op == 0x97: stack.append(WasmVal.f32(quiet_nan() if (is_nan(a) or is_nan(b)) else max(a, b)))
+                elif op == 0x96: stack.append(WasmVal.f32(_wasm_f32_min(a, b)))
+                elif op == 0x97: stack.append(WasmVal.f32(_wasm_f32_max(a, b)))
                 elif op == 0x98:
                     var ab = f32_bits(a) & 0x7FFFFFFF
                     var sb = f32_bits(b) & 0x80000000
@@ -3653,8 +4309,8 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0xA1: stack.append(WasmVal.f64(a - b))
                 elif op == 0xA2: stack.append(WasmVal.f64(a * b))
                 elif op == 0xA3: stack.append(WasmVal.f64(a / b))
-                elif op == 0xA4: stack.append(WasmVal.f64(quiet_nan_f64() if (is_nan_f64(a) or is_nan_f64(b)) else min(a, b)))
-                elif op == 0xA5: stack.append(WasmVal.f64(quiet_nan_f64() if (is_nan_f64(a) or is_nan_f64(b)) else max(a, b)))
+                elif op == 0xA4: stack.append(WasmVal.f64(_wasm_f64_min(a, b)))
+                elif op == 0xA5: stack.append(WasmVal.f64(_wasm_f64_max(a, b)))
                 elif op == 0xA6:
                     var ab = f64_bits(a) & 0x7FFFFFFFFFFFFFFF
                     var sb = f64_bits(b) & 0x8000000000000000
@@ -3756,7 +4412,25 @@ struct ModSandboxVm(Copyable, Movable):
                     self.last_trap = TRAP_INVALID_OP
                     self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))
                     return self.last_trap
-            # ---- Wasm 2.0 0xFC Prefix: Saturating Trunc (`0..7`) & Bulk Memory (`10..11`) ----
+            # ---- Wasm 2.0 Reference Instructions (`0xD0..0xD2`) ----
+            elif op == 0xD0:  # ref.null t
+                if pc >= len(code):
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var rt = code[pc]
+                frames[top_fi].pc = pc + 1
+                stack.append(WasmVal.null_ref(rt))
+            elif op == 0xD1:  # ref.is_null
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var rv = stack.pop()
+                stack.append(WasmVal.i32(Int32(1) if rv.bits == UInt64(0xFFFFFFFFFFFFFFFF) else Int32(0)))
+            elif op == 0xD2:  # ref.func x
+                var fidx = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                stack.append(WasmVal.funcref(fidx))
+            # ---- Wasm 2.0 0xFC Prefix: Saturating Trunc, Bulk Memory & Table Ops ----
             elif op == 0xFC:
                 var sub = Int(_read_u32_leb_code(code, pc))
                 frames[top_fi].pc = pc
@@ -3797,6 +4471,42 @@ struct ModSandboxVm(Copyable, Movable):
                             stack.append(WasmVal.i64(Int64(UInt64(0xFFFFFFFFFFFFFFFF))))
                         else:
                             stack.append(WasmVal.i64(Int64(UInt64(trunc(dv)))))
+                elif sub == 8:  # memory.init dataidx 0x00
+                    var data_idx = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc + 1  # skip mem_idx byte
+                    if len(stack) < 3 or data_idx < 0 or data_idx >= len(self._data_segments):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var cnt = UInt64(stack.pop().as_u32())
+                    var src = UInt64(stack.pop().as_u32())
+                    var dst = UInt64(stack.pop().as_u32())
+                    var seg_len = UInt64(0) if self._data_dropped[data_idx] else UInt64(len(self._data_segments[data_idx]))
+                    var mlen = UInt64(len(self.memory))
+                    if dst + cnt < dst or dst + cnt > mlen or src + cnt < src or src + cnt > seg_len:
+                        self.last_trap = TRAP_MEMORY_OOB
+                        self.last_trap_msg = "wasm memory.init out of bounds"
+                        return self.last_trap
+                    var extra_fuel = Int(cnt // UInt64(64))
+                    if fuel < extra_fuel:
+                        self.last_fuel_used += fuel
+                        self.last_trap = TRAP_OUT_OF_FUEL
+                        self.last_trap_msg = "wasm memory.init out of fuel"
+                        return self.last_trap
+                    fuel -= extra_fuel
+                    self.last_fuel_used += extra_fuel
+                    var di = Int(dst)
+                    var si = Int(src)
+                    var ni = Int(cnt)
+                    for k in range(ni):
+                        self.memory[di + k] = self._data_segments[data_idx][si + k]
+                elif sub == 9:  # data.drop dataidx
+                    var data_idx = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if data_idx < 0 or data_idx >= len(self._data_dropped):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    self._data_dropped[data_idx] = True
+                    self._data_segments[data_idx].clear()
                 elif sub == 10:  # memory.copy
                     frames[top_fi].pc = pc + 2
                     if len(stack) < 3:
@@ -3810,6 +4520,14 @@ struct ModSandboxVm(Copyable, Movable):
                         self.last_trap = TRAP_MEMORY_OOB
                         self.last_trap_msg = "wasm memory.copy out of bounds"
                         return self.last_trap
+                    var extra_fuel = Int(cnt // UInt64(64))
+                    if fuel < extra_fuel:
+                        self.last_fuel_used += fuel
+                        self.last_trap = TRAP_OUT_OF_FUEL
+                        self.last_trap_msg = "wasm memory.copy out of fuel"
+                        return self.last_trap
+                    fuel -= extra_fuel
+                    self.last_fuel_used += extra_fuel
                     var di = Int(dst)
                     var si = Int(src)
                     var ni = Int(cnt)
@@ -3832,10 +4550,98 @@ struct ModSandboxVm(Copyable, Movable):
                         self.last_trap = TRAP_MEMORY_OOB
                         self.last_trap_msg = "wasm memory.fill out of bounds"
                         return self.last_trap
+                    var extra_fuel = Int(cnt // UInt64(64))
+                    if fuel < extra_fuel:
+                        self.last_fuel_used += fuel
+                        self.last_trap = TRAP_OUT_OF_FUEL
+                        self.last_trap_msg = "wasm memory.fill out of fuel"
+                        return self.last_trap
+                    fuel -= extra_fuel
+                    self.last_fuel_used += extra_fuel
                     var di = Int(dst)
                     var ni = Int(cnt)
                     for k in range(ni):
                         self.memory[di + k] = fval
+                elif sub == 14:  # table.copy dst_tbl src_tbl
+                    var dst_t = Int(_read_u32_leb_code(code, pc))
+                    var src_t = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if dst_t != 0 or src_t != 0 or len(stack) < 3:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var cnt = UInt64(stack.pop().as_u32())
+                    var src = UInt64(stack.pop().as_u32())
+                    var dst = UInt64(stack.pop().as_u32())
+                    var tlen = UInt64(len(self.table))
+                    if dst + cnt < dst or dst + cnt > tlen or src + cnt < src or src + cnt > tlen:
+                        self.last_trap = TRAP_BOUNDS
+                        self.last_trap_msg = "wasm table.copy out of bounds"
+                        return self.last_trap
+                    var extra_fuel = Int(cnt // UInt64(64))
+                    if fuel < extra_fuel:
+                        self.last_fuel_used += fuel
+                        self.last_trap = TRAP_OUT_OF_FUEL
+                        self.last_trap_msg = "wasm table.copy out of fuel"
+                        return self.last_trap
+                    fuel -= extra_fuel
+                    self.last_fuel_used += extra_fuel
+                    var di = Int(dst)
+                    var si = Int(src)
+                    var ni = Int(cnt)
+                    if di <= si:
+                        for k in range(ni):
+                            self.table[di + k] = self.table[si + k]
+                    else:
+                        for k in range(ni - 1, -1, -1):
+                            self.table[di + k] = self.table[si + k]
+                elif sub == 15:  # table.grow tbl
+                    var tidx = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if tidx != 0 or len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var delta = Int(stack.pop().as_u32())
+                    var init_ref = Int(Int64(stack.pop().bits))
+                    var old_sz = len(self.table)
+                    var cap_sz = min(self.module.max_table_size, MOD_MAX_TABLE_ENTRIES)
+                    if delta < 0 or old_sz + delta > cap_sz:
+                        stack.append(WasmVal.i32(-1))
+                    else:
+                        self.table.resize(old_sz + delta, init_ref)
+                        stack.append(WasmVal.i32(Int32(old_sz)))
+                elif sub == 16:  # table.size tbl
+                    var tidx = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if tidx != 0:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    stack.append(WasmVal.i32(Int32(len(self.table))))
+                elif sub == 17:  # table.fill tbl
+                    var tidx = Int(_read_u32_leb_code(code, pc))
+                    frames[top_fi].pc = pc
+                    if tidx != 0 or len(stack) < 3:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var cnt = UInt64(stack.pop().as_u32())
+                    var fill_ref = Int(Int64(stack.pop().bits))
+                    var dst = UInt64(stack.pop().as_u32())
+                    var tlen = UInt64(len(self.table))
+                    if dst + cnt < dst or dst + cnt > tlen:
+                        self.last_trap = TRAP_BOUNDS
+                        self.last_trap_msg = "wasm table.fill out of bounds"
+                        return self.last_trap
+                    var extra_fuel = Int(cnt // UInt64(64))
+                    if fuel < extra_fuel:
+                        self.last_fuel_used += fuel
+                        self.last_trap = TRAP_OUT_OF_FUEL
+                        self.last_trap_msg = "wasm table.fill out of fuel"
+                        return self.last_trap
+                    fuel -= extra_fuel
+                    self.last_fuel_used += extra_fuel
+                    var di = Int(dst)
+                    var ni = Int(cnt)
+                    for k in range(ni):
+                        self.table[di + k] = fill_ref
                 else:
                     self.last_trap = TRAP_INVALID_OP
                     self.last_trap_msg = "unsupported wasm 0xFC sub-opcode " + String(sub)

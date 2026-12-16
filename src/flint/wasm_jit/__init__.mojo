@@ -35,6 +35,7 @@ from flint.wasm_jit.types import (
     WasmJitFuncInput,
     WasmJitModuleInput,
     WasmJitTypeSig,
+    jit_compute_max_stack_depth,
 )
 from flint.wasm_jit.exec_mem import (
     WasmJitCompiledModule,

@@ -468,7 +468,9 @@ async function handleMessage(msg) {
       if (worldImportsMem || pcgImportsMem) {
         const initPages = Math.max(256, msg.initialPages | 0);
         const maxPages = Math.max(initPages, (msg.maxPages | 0) || 4096);
-        sharedWasmMem = new WebAssembly.Memory({ initial: initPages, maximum: maxPages });
+        const memDesc = { initial: initPages, maximum: maxPages };
+        if (FLINT_WASM_MANIFEST.atomics) memDesc.shared = true;
+        sharedWasmMem = new WebAssembly.Memory(memDesc);
         sharedMemoryBound = Boolean(worldImportsMem && (!pcgMod || pcgImportsMem));
       }
 
@@ -522,7 +524,12 @@ async function handleMessage(msg) {
       }
       const worldHb = worldEx ? Number(worldEx.__heap_base?.value ?? worldEx.__heap_base ?? 65536) : 65536;
       const pcgHb = pcgEx ? Number(pcgEx.__heap_base?.value ?? pcgEx.__heap_base ?? 65536) : 65536;
+      const pcgGlobalBase = Number(FLINT_WASM_MANIFEST.pcg_global_base || 0);
+      if (sharedMemoryBound && worldEx && pcgEx && pcgGlobalBase > 0 && worldHb > pcgGlobalBase) {
+        throw Error("Shared linear memory overlap: world __heap_base (" + worldHb + ") > pcg_global_base (" + pcgGlobalBase + ")");
+      }
       const sharedHeapBase = Math.max(worldHb, pcgHb);
+      sharedCursor = Math.max(sharedCursor, sharedHeapBase);
       if (sharedMemoryBound && (worldEx || pcgEx)) {
         _initSharedArena(worldEx || pcgEx, sharedWasmMem, sharedHeapBase);
       }
@@ -563,7 +570,16 @@ async function handleMessage(msg) {
           new WebAssembly.Instance(terrainCalls,{guest:pcgEx});
           terrainMinPages = Math.max(1,Math.ceil(pcgHb/65536));
           clusterScratch = arenaEx.flint_arena_alloc(arenaPtr, 8192, 64) >>> 0;
+          if (!clusterScratch) {
+            clusterScratch = _allocFromSharedArena(pMem, 8192, sharedHeapBase);
+          }
           terrainStandby = arenaEx.flint_arena_alloc(arenaPtr, sz + 4096, 64) >>> 0;
+          if (!terrainStandby) {
+            terrainStandby = _allocFromSharedArena(pMem, sz + 4096, sharedHeapBase);
+          }
+          if (!clusterScratch || !terrainStandby) {
+            throw Error("Failed to allocate shared arena scratch/standby buffers");
+          }
         }
         pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);
       }
@@ -665,11 +681,14 @@ async function handleMessage(msg) {
         }
       }
       if (sharedCtrl && sharedSlabs) {
+        const seq0 = Atomics.load(sharedCtrl, 2);
+        const oddSeq = (seq0 + 1) | 1;
+        Atomics.store(sharedCtrl, 2, oddSeq);
         const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
         sharedSlabs[nextIdx].set(src);
         Atomics.store(sharedCtrl, 1, count);
-        Atomics.add(sharedCtrl, 2, 1);
         Atomics.store(sharedCtrl, 0, nextIdx);
+        Atomics.store(sharedCtrl, 2, oddSeq + 1);
         Atomics.notify(sharedCtrl, 0);
         self.postMessage({ type: "stepped", id: msg.id, count, activeBuf: nextIdx, hash, broadphaseChecks, haptic, speech, shared: true });
       } else {
@@ -712,7 +731,7 @@ async function handleMessage(msg) {
       const verts = prepared?.verts ?? new Float32Array(pMem.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
       const idxs = prepared?.idxs ?? new Uint32Array(pMem.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
       let meshlets = new Float32Array(0);
-      if (clusterScratch && pcgEx.flint_meshlet_bounds && Math.ceil(iCount/192)*32 <= 8192) {
+      if (clusterScratch > 0 && pcgEx.flint_meshlet_bounds && Math.ceil(iCount/192)*32 <= 8192) {
         const n = pcgEx.flint_meshlet_bounds(pcgEx.flint_pcg_vertex_ptr(pcgPtr),12,vCount,pcgEx.flint_pcg_index_ptr(pcgPtr),iCount,clusterScratch);
         if (n > 0) meshlets = new Float32Array(pMem.buffer,clusterScratch,n*8).slice();
       }
@@ -897,9 +916,21 @@ async function handleMessage(msg) {
         "\n"
         "  function readLatestSlab() {\n"
         "    if (sharedCtrl && sharedSlabs) {\n"
+        "      const maxEnts = Math.floor(slabFloats / 12);\n"
+        "      for (let attempt = 0; attempt < 8; attempt++) {\n"
+        "        const seq1 = Atomics.load(sharedCtrl, 2);\n"
+        "        if ((seq1 & 1) !== 0) continue;\n"
+        "        const idx = Atomics.load(sharedCtrl, 0) & 1;\n"
+        "        const cnt = Math.max(0, Math.min(maxEnts, Atomics.load(sharedCtrl, 1)));\n"
+        "        const snap = sharedSlabs[idx].slice(0, cnt * 12);\n"
+        "        const seq2 = Atomics.load(sharedCtrl, 2);\n"
+        "        if (seq1 === seq2) {\n"
+        "          return { count: cnt, tick: seq2 >>> 1, slab: snap };\n"
+        "        }\n"
+        "      }\n"
         "      const idx = Atomics.load(sharedCtrl, 0) & 1;\n"
-        "      const cnt = Atomics.load(sharedCtrl, 1);\n"
-        "      return { count: cnt, tick: Atomics.load(sharedCtrl, 2), slab: sharedSlabs[idx].subarray(0, cnt * 12) };\n"
+        "      const cnt = Math.max(0, Math.min(maxEnts, Atomics.load(sharedCtrl, 1)));\n"
+        "      return { count: cnt, tick: Atomics.load(sharedCtrl, 2) >>> 1, slab: sharedSlabs[idx].slice(0, cnt * 12) };\n"
         "    }\n"
         "    return { count: latestCount, tick: 0, slab: latestSlab };\n"
         "  }\n"
@@ -1181,7 +1212,7 @@ def direct_sdk_compiler():
     return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
 
 
-def compile_callback(mojo, source, destination, *, simd128=False, target=None):
+def compile_callback(mojo, source, destination, *, simd128=False, atomics=False, target=None):
     """Prefer the installed SDK. Forced backend selections never switch compilers."""
     policy = target or os.environ.get("FLINT_MOJO_WASM_TARGET") or "auto"
     if policy not in ("auto", "pinned", "direct"):
@@ -1190,7 +1221,7 @@ def compile_callback(mojo, source, destination, *, simd128=False, target=None):
         sdk = direct_sdk_compiler()
         if sdk is not None:
             try:
-                _compile_callback(sdk, source, destination, simd128, "direct")
+                _compile_callback(sdk, source, destination, simd128, "direct", atomics=atomics)
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 print(f"[Flint Web Runtime] Direct compilation failed ({error}). Retrying with pinned Mojo.", file=sys.stderr)
             else:
@@ -1199,13 +1230,13 @@ def compile_callback(mojo, source, destination, *, simd128=False, target=None):
         else:
             print("[Flint Web Runtime] Direct SDK unavailable. Using pinned Mojo.", file=sys.stderr)
         policy = "pinned"
-    _compile_callback(mojo, source, destination, simd128, policy)
+    _compile_callback(mojo, source, destination, simd128, policy, atomics=atomics)
     print(f"[Flint Web Runtime] Callback backend: {policy}", file=sys.stderr)
 
 
-def _compile_callback(mojo, source, destination, simd128, target):
+def _compile_callback(mojo, source, destination, simd128, target, *, atomics=False):
     source = source.resolve(strict=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128, target=target)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics, target=target)
     linker_cmd = resolve_wasm_linker(mojo)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1219,6 +1250,7 @@ def _compile_callback(mojo, source, destination, simd128, target):
             backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), state)
         allowed = SCENE_IMPORTS + MATH_IMPORTS + [name + "f" for name in MATH_IMPORTS]
         (work / "imports").write_text("\n".join(allowed) + "\n")
+        atomic_flags = ["--shared-memory", "--max-memory=268435456"] if atomics else []
         subprocess.run(
             [
                 *linker_cmd,
@@ -1230,6 +1262,7 @@ def _compile_callback(mojo, source, destination, simd128, target):
                 "--export-if-defined=flint_sync_transform_count",
                 "--export=__heap_base",
                 "--export-memory",
+                *atomic_flags,
                 "--fatal-warnings",
                 "--strip-debug",
                 f"--allow-undefined-file={work / 'imports'}",
@@ -1247,12 +1280,12 @@ def _compile_callback(mojo, source, destination, simd128, target):
         os.replace(linked, destination)
 
 
-def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: bool = False):
+def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: bool = False, atomics: bool = False):
     """Compiles `src/flint/audio/wasm_worklet.mojo` into a freestanding `wasm32` AudioWorklet `.wasm`."""
     source = source.resolve(strict=True)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics)
     linker_cmd = resolve_wasm_linker(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-") as tmp:
         work = Path(tmp)
@@ -1260,11 +1293,13 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
+        atomic_flags = ["--shared-memory", "--max-memory=268435456"] if atomics else []
         link_args = [
             *linker_cmd,
             "--no-entry",
             "--gc-sections",
             "--export-memory",
+            *atomic_flags,
             "--export=__heap_base",
             *[f"--export={sym}" for sym in AUDIO_WORKLET_EXPORTS],
             *[f"--export-if-defined={sym}" for sym in AUDIO_WORKLET_OPTIONAL_EXPORTS],
@@ -1316,8 +1351,108 @@ def _arena_source():
     return ROOT / "src/flint/wasm/arena_alloc.mojo"
 
 
-def _link_runtime(mojo, work, destination, obj, exports, arena_object, import_memory, global_base):
+def _wasm_heap_base(wasm_path: Path) -> int:
+    """Reads the exported `__heap_base` global value from a linked wasm32 module (0 if absent)."""
+    data = Path(wasm_path).read_bytes()
+    r = wasm_abi.Reader(data)
+    if r.take(8) != b"\0asm\1\0\0\0":
+        return 0
+    imported_globals = 0
+    globals_i32: list[int | None] = []
+    heap_base_idx: int | None = None
+    while r.pos < len(data):
+        kind = r.byte()
+        sec = wasm_abi.Reader(r.take(r.uint()))
+        if kind == 2:  # Import
+            for _ in range(sec.uint()):
+                sec.name(); sec.name()
+                tag = sec.byte()
+                if tag == 0:
+                    sec.uint()
+                elif tag == 1:
+                    sec.byte(); wasm_abi.limits(sec)
+                elif tag == 2:
+                    wasm_abi.limits(sec)
+                elif tag == 3:
+                    sec.take(2)
+                    imported_globals += 1
+        elif kind == 6:  # Global
+            for _ in range(sec.uint()):
+                sec.take(2)  # valtype, mut
+                op = sec.byte()
+                val: int | None = None
+                if op == 0x41:  # i32.const (signed LEB128)
+                    res, shift, b = 0, 0, 0
+                    for _ in range(5):
+                        b = sec.byte()
+                        res |= (b & 0x7F) << shift
+                        shift += 7
+                        if (b & 0x80) == 0:
+                            break
+                    if shift < 32 and (b & 0x40):
+                        res |= -(1 << shift)
+                    val = res & 0xFFFFFFFF
+                elif op == 0x42:
+                    for _ in range(10):
+                        if (sec.byte() & 0x80) == 0:
+                            break
+                elif op == 0x43:
+                    sec.take(4)
+                elif op == 0x44:
+                    sec.take(8)
+                while sec.pos < len(sec.data) and sec.byte() != 0x0B:
+                    pass
+                globals_i32.append(val)
+        elif kind == 7:  # Export
+            for _ in range(sec.uint()):
+                name, tag, idx = sec.name(), sec.byte(), sec.uint()
+                if tag == 3 and name == "__heap_base":
+                    heap_base_idx = idx
+    if heap_base_idx is None:
+        return 0
+    local_idx = heap_base_idx - imported_globals
+    if 0 <= local_idx < len(globals_i32) and globals_i32[local_idx] is not None:
+        return int(globals_i32[local_idx])
+    return 0
+
+
+def _compile_direct_world_stubs(mojo, backend: DirectMojoBackend, work: Path) -> Path:
+    """Emits a freestanding `.o` with C-ABI no-op stubs for world_runtime push-hook imports under `--direct-wasm32`."""
+    stub_src = work / "_world_direct_stubs.mojo"
+    stub_src.write_text(
+        '@export("flint_speech_speak")\n'
+        'def flint_speech_speak(text_ptr: Int, text_len: Int32, interrupt: Int32, rate: Float32) abi("C") -> Int32:\n'
+        '    return Int32(0)\n\n'
+        '@export("flint_speech_cancel")\n'
+        'def flint_speech_cancel() abi("C") -> Int32:\n'
+        '    return Int32(0)\n\n'
+        '@export("flint_gamepad_rumble")\n'
+        'def flint_gamepad_rumble(pad_idx: Int32, low: Float32, high: Float32, duration_ms: Float32) abi("C") -> Int32:\n'
+        '    return Int32(0)\n\n'
+        '@export("flint_haptic_pulse")\n'
+        'def flint_haptic_pulse(duration_ms: Int32) abi("C") -> Int32:\n'
+        '    return Int32(0)\n',
+        encoding="utf-8",
+    )
+    return _runtime_object(mojo, backend, work, stub_src, "_world_direct_stubs", ())
+
+
+def _link_runtime(
+    mojo,
+    work,
+    destination,
+    obj,
+    exports,
+    arena_object,
+    import_memory,
+    global_base,
+    *,
+    atomics: bool = False,
+    extra_objects: tuple[Path, ...] = (),
+):
     objects = [str(obj)]
+    for extra in extra_objects:
+        objects.append(str(extra))
     symbols = list(exports)
     if arena_object is not None:
         objects.append(str(arena_object))
@@ -1326,8 +1461,13 @@ def _link_runtime(mojo, work, destination, obj, exports, arena_object, import_me
     allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
     imports = work / "imports"
     imports.write_text("\n".join(allowed) + "\n", encoding="utf-8")
-    mem_flags = (["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"]
-                 if import_memory else ["--export-memory"])
+    mem_flags = (
+        ["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"]
+        if import_memory
+        else ["--export-memory"]
+    )
+    if atomics:
+        mem_flags.extend(["--shared-memory", "--max-memory=268435456"])
     subprocess.run([
         *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", *mem_flags, "--export=__heap_base",
         *[f"--export={sym}" for sym in symbols], "--fatal-warnings", "--strip-debug",
@@ -1343,35 +1483,51 @@ def _link_runtime(mojo, work, destination, obj, exports, arena_object, import_me
 
 
 def _standalone_runtime(mojo, source, destination, name, exports, simd128, import_memory,
-                        global_base, link_arena, arena_object, cache_dir, incremental):
+                        global_base, link_arena, arena_object, cache_dir, incremental, atomics=False):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics)
     with tempfile.TemporaryDirectory(prefix="flint-runtime-wasm-") as tmp:
         work = Path(tmp)
         toolchain = _toolchain_key(mojo, backend) if incremental else None
         obj = _cached_runtime_object(mojo, backend, work, source, name, exports, cache_dir, toolchain)
+        extra_objects: tuple[Path, ...] = ()
+        if isinstance(backend, DirectMojoBackend) and (
+            "flint_speech_poll" in exports or "flint_world_consume_haptic_rumble" in exports
+        ):
+            extra_objects = (_compile_direct_world_stubs(mojo, backend, work),)
         if link_arena and arena_object is None:
             arena_object = _cached_runtime_object(
                 mojo, backend, work, _arena_source(), "arena_alloc", ARENA_ALLOC_EXPORTS, cache_dir, toolchain,
             )
-        _link_runtime(mojo, work, destination, obj, exports, arena_object, import_memory, global_base)
+        _link_runtime(
+            mojo,
+            work,
+            destination,
+            obj,
+            exports,
+            arena_object,
+            import_memory,
+            global_base,
+            atomics=atomics,
+            extra_objects=extra_objects,
+        )
 
 
 def compile_world_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False,
-                          import_memory: bool = False, global_base: int = 32768,
+                          atomics: bool = False, import_memory: bool = False, global_base: int = 32768,
                           link_arena: bool = False, arena_object: Path | None = None,
                           cache_dir: Path | None = None, incremental: bool = True):
     _standalone_runtime(mojo, source, destination, "world_runtime", WORLD_RUNTIME_EXPORTS,
-                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental)
+                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental, atomics=atomics)
 
 
 def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False,
-                        import_memory: bool = False, global_base: int = 65536,
+                        atomics: bool = False, import_memory: bool = False, global_base: int = 262144,
                         link_arena: bool = False, arena_object: Path | None = None,
                         cache_dir: Path | None = None, incremental: bool = True):
     _standalone_runtime(mojo, source, destination, "pcg_runtime", PCG_RUNTIME_EXPORTS,
-                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental)
+                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental, atomics=atomics)
 
 
 def _toolchain_key(mojo, backend):
@@ -1525,6 +1681,7 @@ def compile_unified_world_pcg(
     out_dir: Path,
     *,
     simd128: bool = False,
+    atomics: bool = False,
     cache_dir: Path | None = None,
     incremental: bool = True,
 ) -> dict:
@@ -1536,22 +1693,41 @@ def compile_unified_world_pcg(
     world_wasm = out_dir / "world_runtime.wasm"
     pcg_wasm = out_dir / "pcg_runtime.wasm"
     with tempfile.TemporaryDirectory(prefix=".flint-unified-", dir=out_dir) as tmp:
-        backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+        backend = create_wasm_backend(mojo=mojo, simd128=simd128, atomics=atomics)
         work = Path(tmp)
         toolchain = _toolchain_key(mojo, backend) if incremental else None
         arena_object = _cached_runtime_object(
             mojo, backend, work, _arena_source(), "arena_alloc", ARENA_ALLOC_EXPORTS, cache_dir, toolchain,
         )
-        for source, destination, exports, base in (
-            (world_source, world_wasm, WORLD_RUNTIME_EXPORTS, 32768),
-            (pcg_source, pcg_wasm, PCG_RUNTIME_EXPORTS, 65536),
-        ):
-            obj = _cached_runtime_object(mojo, backend, work, source, destination.stem, exports, cache_dir, toolchain)
-            _link_runtime(mojo, work, work / destination.name, obj, exports, arena_object, True, base)
+        world_extra: tuple[Path, ...] = ()
+        if isinstance(backend, DirectMojoBackend):
+            world_extra = (_compile_direct_world_stubs(mojo, backend, work),)
+        world_obj = _cached_runtime_object(
+            mojo, backend, work, world_source, world_wasm.stem, WORLD_RUNTIME_EXPORTS, cache_dir, toolchain
+        )
+        _link_runtime(
+            mojo, work, work / world_wasm.name, world_obj, WORLD_RUNTIME_EXPORTS,
+            arena_object, True, 32768, atomics=atomics, extra_objects=world_extra,
+        )
+        world_hb = _wasm_heap_base(work / world_wasm.name)
+        pcg_global_base = max(262144, ((world_hb + 65535) // 65536) * 65536)
+        if world_hb > pcg_global_base:
+            raise ValueError(
+                f"Unified shared linear memory overlap: world __heap_base ({world_hb}) > pcg_global_base ({pcg_global_base})"
+            )
+        pcg_obj = _cached_runtime_object(
+            mojo, backend, work, pcg_source, pcg_wasm.stem, PCG_RUNTIME_EXPORTS, cache_dir, toolchain
+        )
+        _link_runtime(
+            mojo, work, work / pcg_wasm.name, pcg_obj, PCG_RUNTIME_EXPORTS,
+            arena_object, True, pcg_global_base, atomics=atomics,
+        )
         files = {"world_runtime": world_wasm.name, "pcg_runtime": pcg_wasm.name}
         manifest = linked_worker_manifest(files, {k:work/name for k,name in files.items()})
         manifest["shared_linear_memory"] = True
         manifest["arena_allocator"] = True
+        manifest["world_heap_base"] = world_hb
+        manifest["pcg_global_base"] = pcg_global_base
         manifest_path = out_dir / "unified.manifest.json"
         worker_js_path = out_dir / "unified.worker.js"
         (work / manifest_path.name).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -1616,8 +1792,6 @@ if __name__ == "__main__":
     targets.add_argument("--pinned-wasm32", action="store_true", help="Use the pinned x32 LLVM callback exporter.")
     targets.add_argument("--direct-wasm32", action="store_true", help="Link native Mojo wasm32 objects (SDK: pixi run setup-wasm32).")
     args = parser.parse_args()
-    if args.atomics:
-        parser.error("--atomics requires a shared-memory runtime; these exports use ordinary Wasm memory")
     if args.pinned_wasm32 and (args.mode != "sketch" or args.unified_world_pcg):
         parser.error("--pinned-wasm32 selects the sketch callback backend")
     if args.direct_wasm32:
@@ -1626,17 +1800,18 @@ if __name__ == "__main__":
         if args.unified_world_pcg or args.mode == "unified-world-pcg":
             compile_unified_world_pcg(
                 args.mojo, args.source, args.pcg_source, args.destination, simd128=args.simd128,
-                cache_dir=args.cache_dir, incremental=not args.no_cache
+                atomics=args.atomics, cache_dir=args.cache_dir, incremental=not args.no_cache
             )
             sys.exit(0)
         if args.mode == "audio-worklet":
-            compile_audio_worklet(args.mojo, args.source, args.destination, simd128=args.simd128)
+            compile_audio_worklet(args.mojo, args.source, args.destination, simd128=args.simd128, atomics=args.atomics)
         elif args.mode == "world-runtime":
             compile_world_runtime(
                 args.mojo,
                 args.source,
                 args.destination,
                 simd128=args.simd128,
+                atomics=args.atomics,
                 import_memory=args.import_memory,
                 link_arena=args.import_memory,
                 cache_dir=args.cache_dir, incremental=not args.no_cache,
@@ -1647,13 +1822,14 @@ if __name__ == "__main__":
                 args.source,
                 args.destination,
                 simd128=args.simd128,
+                atomics=args.atomics,
                 import_memory=args.import_memory,
                 link_arena=args.import_memory,
                 cache_dir=args.cache_dir, incremental=not args.no_cache,
             )
         else:
             compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128,
-                             target="pinned" if args.pinned_wasm32 else None)
+                             atomics=args.atomics, target="pinned" if args.pinned_wasm32 else None)
         if args.worker:
             manifest = linked_worker_manifest({args.mode: args.destination.name}, {args.mode: args.destination})
             args.destination.with_suffix(".manifest.json").write_text(
