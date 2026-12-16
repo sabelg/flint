@@ -1174,6 +1174,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
     {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
+    {"name": "arch", "handler": "native", "category": "Creative & Procedural Tools", "usage": "arch <zoning|program|axon|bom|verify>", "summary": "Pure-Mojo Architectural Suite (3D zoning, space programming, HLR axon & CSI BOM)"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5567,6 +5568,26 @@ def _cmd_scan(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_arch(argv: Sequence[str]) -> int:
+    """Pure-Mojo Architectural Studio CLI (`zoning`, `program`, `axon`, `bom`, `verify`)."""
+    return _run_mojo_tool(
+        argv,
+        name="arch",
+        description="Pure-Mojo Architectural Suite: 3D zoning envelopes, workplace space programming, HLR axon thinline sheets, 1:1 CSI BOM & code checks.",
+        actions=("zoning", "program", "axon", "bom", "verify"),
+        tool_src_name="arch_tool.mojo",
+        bin_name="flint-arch",
+        dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "arch_studio.mojo",
+            ROOT / "src" / "flint" / "procedural" / "floorplan.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
 def _cmd_rig(argv: Sequence[str]) -> int:
     """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
     return _run_mojo_tool(
@@ -7188,6 +7209,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_cad(rest)
         if sub == "scan":
             return _cmd_scan(rest)
+        if sub == "arch":
+            return _cmd_arch(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":

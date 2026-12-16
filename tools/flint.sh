@@ -1270,6 +1270,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_w4_assets_proc_media.mojo"
             "${ROOT}/tests/test_flint_v6_w5_net_gameplay_ui.mojo"
             "${ROOT}/tests/test_flint_v24_scan_to_cad.mojo"
+            "${ROOT}/tests/test_flint_v24_arch_studio.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -1291,6 +1292,7 @@ cmd_build() {
             "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
             "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
             "${ROOT}/build/flint-v24-scan-to-cad-test"
+            "${ROOT}/build/flint-v24-arch-studio-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -1312,6 +1314,7 @@ cmd_build() {
             "tests/test_flint_v6_w4_assets_proc_media.mojo -> build/flint-v6-w4-assets-proc-media-test"
             "tests/test_flint_v6_w5_net_gameplay_ui.mojo -> build/flint-v6-w5-net-gameplay-ui-test"
             "tests/test_flint_v24_scan_to_cad.mojo -> build/flint-v24-scan-to-cad-test"
+            "tests/test_flint_v24_arch_studio.mojo -> build/flint-v24-arch-studio-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1495,6 +1498,7 @@ CORE_TEST_SUITES=(
     test_flint_v6_w4_assets_proc_media
     test_flint_v6_w5_net_gameplay_ui
     test_flint_v24_scan_to_cad
+    test_flint_v24_arch_studio
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e

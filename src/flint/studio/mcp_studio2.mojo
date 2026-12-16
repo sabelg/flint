@@ -21,6 +21,10 @@ from flint.studio.mcp_scan_cad import (
     dispatch_mcp_scan_cad_tool,
     scan_cad_tools_list_json,
 )
+from flint.studio.mcp_arch import (
+    arch_tools_list_json,
+    dispatch_mcp_arch_tool,
+)
 from flint.assets.image import (
     decode_png,
     write_png,
@@ -270,6 +274,8 @@ def dispatch_mcp_studio2_tool(
         return (True, r[0], r[1])
     if tool_name.startswith("scan."):
         return dispatch_mcp_scan_cad_tool(tool_name, doc, args_node, workspace_root, studio)
+    if tool_name.startswith("arch."):
+        return dispatch_mcp_arch_tool(tool_name, doc, args_node, workspace_root, studio)
     return (False, False, "")
 
 @no_inline
@@ -2587,6 +2593,7 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += anim_tools_list_json()
     extra += gen_tools_list_json()
     extra += scan_cad_tools_list_json()
+    extra += arch_tools_list_json()
     if structured:
         extra = extra.replace('"inputSchema":', '"outputSchema":{"type":"object"},"inputSchema":')
     if base.endswith("]}"):
