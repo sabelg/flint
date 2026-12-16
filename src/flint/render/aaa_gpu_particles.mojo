@@ -171,10 +171,10 @@ def gpu_particles_tile_bins_word_offset(max_pix: Int, num_tiles: Int) -> Int:
 comptime AAA_MAX_RIBBON_CTRL_PTS: Int = 2048
 comptime AAA_MAX_MESH_PARTICLES: Int = 256
 comptime AAA_MESH_PARTICLE_WORDS: Int = 16
-comptime AAA_VFX_RIBBON_IND_WORD: Int = 64
-comptime AAA_VFX_MESH_IND_WORD: Int = 72
-comptime AAA_VFX_SUB_RING_WORD: Int = 80
-comptime AAA_VFX_RIBBON_VERTS_WORD: Int = 512
+comptime AAA_VFX_RIBBON_IND_WORD: Int = 128
+comptime AAA_VFX_MESH_IND_WORD: Int = 136
+comptime AAA_VFX_SUB_RING_WORD: Int = 144
+comptime AAA_VFX_RIBBON_VERTS_WORDS: Int = AAA_MAX_RIBBON_CTRL_PTS * 16
 
 
 @always_inline
@@ -1508,10 +1508,11 @@ def gpu_vfx_ribbon_strip_build_shader() -> List[UInt32]:
 
 
 def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
-    """SPIR-V 1.5 compute shader on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` layout: simulates instanced
-    `VFX_CARRIER_MESH` particle transforms & emits GPU indirect draw instance count + sub-emitter ring triggers.
-    Bindings: `BIND_AAA_OIT_NODES` (mesh_particles at `push[4]`), `BIND_AAA_POST_SCRATCH` (indirect at `push[5]`, sub_ring at `push[6]`).
-    Push[0]=inst_count, Push[1]=dt_bits, Push[2]=gravity_bits, Push[3]=sub_ring_cap, Push[4]=inst_off, Push[5]=ind_off, Push[6]=ring_off.
+    """SPIR-V 1.5 compute shader on unified `BIND_AAA_*` / `AAA_PUSH_WORDS` layout: evaluates CPU-authoritative
+    instanced `VFX_CARRIER_MESH` particle records (`age < life`) without double-integrating `pos`/`vel`/`age`,
+    emits GPU indirect draw instance count, and queues sub-emitter ring triggers on the particle's death boundary.
+    Bindings: `BIND_AAA_OIT_NODES` (read-only mesh_particles at `push[4]`), `BIND_AAA_POST_SCRATCH` (indirect at `push[5]`, sub_ring at `push[6]`).
+    Push[0]=inst_count, Push[1]=dt_bits, Push[2]=gravity_bits, Push[3]=sub_ring_cap, Push[4]=inst_off, Push[5]=ind_off, Push[6]=ring_off, Push[7]=mesh_idx_cnt.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=AAA_PUSH_WORDS)
     var b_inst = s.buffer(BIND_AAA_OIT_NODES)
@@ -1520,7 +1521,7 @@ def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
     var gid = s.invocation_axis(0)
     var cnt = s.push_word(0)
     var dt = s.push_float(1)
-    var grav = s.push_float(2)
+    _ = s.push_float(2)  # gravity integrated on CPU authoritative state (`stage_mesh_particle_instances_persistent`)
     var ring_cap = s.umax(s.uint(1), s.push_word(3))
     var inst_off = s.push_word(4)
     var ind_off = s.push_word(5)
@@ -1537,36 +1538,32 @@ def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
     s.store_word(b_post, s.iadd(ind_off, s.uint(4)), s.uint(0))
     s.end_if()
 
+    # CPU `stage_mesh_particle_instances_persistent` is authoritative for kinematics & age:
+    # read `pos`, `age`, `life` directly without double-integrating or mutating `b_inst`!
     var base = s.iadd(inst_off, s.imul(gid, s.uint(UInt32(AAA_MESH_PARTICLE_WORDS))))
-    var age = s.load_float(b_inst, s.iadd(base, s.uint(3)))
-    var life = s.nmax(s.float(0.01), s.load_float(b_inst, s.iadd(base, s.uint(7))))
-    var new_age = s.fadd(age, dt)
     var px = s.load_float(b_inst, base)
     var py = s.load_float(b_inst, s.iadd(base, s.uint(1)))
     var pz = s.load_float(b_inst, s.iadd(base, s.uint(2)))
-    var vx = s.load_float(b_inst, s.iadd(base, s.uint(4)))
-    var vy = s.fadd(s.load_float(b_inst, s.iadd(base, s.uint(5))), s.fmul(grav, dt))
-    var vz = s.load_float(b_inst, s.iadd(base, s.uint(6)))
+    var age = s.load_float(b_inst, s.iadd(base, s.uint(3)))
+    var life = s.nmax(s.float(0.01), s.load_float(b_inst, s.iadd(base, s.uint(7))))
 
-    s.store_float(b_inst, base, s.fma(vx, dt, px))
-    s.store_float(b_inst, s.iadd(base, s.uint(1)), s.fma(vy, dt, py))
-    s.store_float(b_inst, s.iadd(base, s.uint(2)), s.fma(vz, dt, pz))
-    s.store_float(b_inst, s.iadd(base, s.uint(3)), new_age)
-    s.store_float(b_inst, s.iadd(base, s.uint(5)), vy)
+    var alive = s.flt(age, life)
+    s.begin_if(alive)
+    _ = s.atomic_add_word(b_post, s.iadd(ind_off, s.uint(1)), s.uint(1))
+    s.end_if()
 
-    var died = s.logical_and(s.flt(age, life), s.fge(new_age, life))
-    s.begin_if(died)
+    # Emit sub-emitter ring trigger on death boundary (final alive step `age < life <= age + dt` or expired record `age >= life`)
+    var dying_boundary = s.logical_or(
+        s.fge(age, life),
+        s.logical_and(alive, s.fge(s.fadd(age, dt), life)),
+    )
+    s.begin_if(dying_boundary)
     var ticket = s.umod(s.atomic_add_word(b_post, ring_off, s.uint(1)), ring_cap)
     var rbase = s.iadd(ring_off, s.iadd(s.uint(4), s.imul(ticket, s.uint(4))))
     s.store_float(b_post, rbase, px)
     s.store_float(b_post, s.iadd(rbase, s.uint(1)), py)
     s.store_float(b_post, s.iadd(rbase, s.uint(2)), pz)
     s.store_word(b_post, s.iadd(rbase, s.uint(3)), gid)
-    s.begin_else()
-    var alive = s.flt(new_age, life)
-    s.begin_if(alive)
-    _ = s.atomic_add_word(b_post, s.iadd(ind_off, s.uint(1)), s.uint(1))
-    s.end_if()
     s.end_if()
     return s.finish()
 
@@ -1840,10 +1837,10 @@ def vfx_ribbon_indirect_vertex_shader() -> List[UInt32]:
     """Flint v10 indirect graphics vertex shader (`vk.draw_indirect`, `TRIANGLE_LIST`) for connected VFX ribbons.
 
     Reads expanded 8-word ribbon vertices from `BIND_AAA_POST_SCRATCH[push[0]..]` (written by
-    `gpu_vfx_ribbon_strip_build_shader`), collapses strip-break segments (`word 7 != 0`) to degenerate
+    `gpu_vfx_ribbon_strip_build_shader` into the reserved `vfx_ribbon_verts` layout region), collapses strip-break segments (`word 7 != 0`) to degenerate
     zero-area triangles, and projects each quad `(v0(seg), v1(seg), v1(seg+1), v0(seg), v1(seg+1), v0(seg+1))`
     via `BIND_AAA_GLOBALS` view-projection matrix.
-    Push[0]=verts_word_off (`AAA_VFX_RIBBON_VERTS_WORD`), Push[1]=render_w, Push[2]=render_h.
+    Push[0]=verts_word_off (`layout_vfx_ribbon_verts`), Push[1]=render_w, Push[2]=render_h.
     """
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)

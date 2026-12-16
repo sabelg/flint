@@ -29,7 +29,7 @@ from flint.render.aaa_gpu_particles import (
     AAA_MESH_PARTICLE_WORDS,
     AAA_VFX_MESH_IND_WORD,
     AAA_VFX_RIBBON_IND_WORD,
-    AAA_VFX_RIBBON_VERTS_WORD,
+    AAA_VFX_RIBBON_VERTS_WORDS,
     AAA_VFX_SUB_RING_WORD,
     AaaParticleEmitter,
     GpuMeshParticleInstance,
@@ -853,6 +853,7 @@ def record_gpu_particles_pass(
     mesh_particle_index_count: Int = 24,
     ribbon_state_addr: Int = 0,
     mesh_state_addr: Int = 0,
+    ribbon_verts_base_word: Int = 0,
 ):
     """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, dedicated 8-word Multi-Carrier
     GPU Ribbon/Mesh Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
@@ -932,7 +933,7 @@ def record_gpu_particles_pass(
         else:
             n_mesh_inst = 0
 
-    # 4. Initialize indirect draw args (`[64..79]`) & stage CPU sub-emitter ring triggers (`[80..]`) in `buf_post_scratch`
+    # 4. Initialize indirect draw args (`[128..143]`) & stage CPU sub-emitter ring triggers (`[144..]`) in `buf_post_scratch`
     var has_post_scratch = buf_post_scratch.size >= (AAA_VFX_SUB_RING_WORD + 260) * 4
     if has_post_scratch:
         vk.fill_buffer(cur_slot, buf_post_scratch, AAA_VFX_RIBBON_IND_WORD * 4, 16 * 4, 0)
@@ -969,22 +970,32 @@ def record_gpu_particles_pass(
     )
 
     # Live GPU Multi-Carrier Dispatch 1 (BEFORE `pipe_sim`): `gpu_vfx_ribbon_strip_build_shader`
-    # Expands dedicated 8-word control points (`rib_pts_off`) into billboard strip vertices + indirect args `[64..67]`
-    if pipe_ribbon_build != 0 and n_rib_pts > 0 and has_post_scratch:
+    # Expands dedicated 8-word control points (`rib_pts_off`) into reserved non-overlapping `vfx_ribbon_verts`
+    # slice at `ribbon_verts_base_word` + indirect args `[AAA_VFX_RIBBON_IND_WORD..+3]`
+    var need_rib_vert_bytes = (ribbon_verts_base_word + n_rib_pts * 16) * 4
+    var max_rib_vert_bytes = (ribbon_verts_base_word + AAA_VFX_RIBBON_VERTS_WORDS) * 4
+    var has_rib_vert_room = (
+        ribbon_verts_base_word >= AAA_POST_BLOOM_BASE
+        and n_rib_pts <= AAA_MAX_RIBBON_CTRL_PTS
+        and buf_post_scratch.size >= need_rib_vert_bytes
+        and buf_post_scratch.size >= max_rib_vert_bytes
+    )
+    if pipe_ribbon_build != 0 and n_rib_pts > 0 and has_post_scratch and has_rib_vert_room:
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(n_rib_pts)
         push_scratch[1] = bitcast[DType.uint32](cam_pos.x)
         push_scratch[2] = bitcast[DType.uint32](cam_pos.y)
         push_scratch[3] = bitcast[DType.uint32](cam_pos.z)
         push_scratch[4] = UInt32(rib_pts_off)
-        push_scratch[5] = UInt32(AAA_VFX_RIBBON_VERTS_WORD)
+        push_scratch[5] = UInt32(ribbon_verts_base_word)
         push_scratch[6] = UInt32(AAA_VFX_RIBBON_IND_WORD)
         vk.dispatch_aaa(
             cur_slot, pipe_ribbon_build, pipe_layout, desc_set, push_scratch, (n_rib_pts + 63) // 64, 1
         )
 
     # Live GPU Multi-Carrier Dispatch 2 (BEFORE `pipe_sim`): `gpu_vfx_mesh_instance_sim_shader`
-    # Simulates dedicated 8-word mesh particles (`mesh_inst_off`) -> indirect args `[72..76]` + sub-emitter ring `[80..]`
+    # Evaluates CPU-authoritative 16-word mesh particles (`mesh_inst_off`, no GPU double-integration)
+    # -> indirect args `[AAA_VFX_MESH_IND_WORD..+4]` + death-boundary sub-emitter ring `[AAA_VFX_SUB_RING_WORD..]`
     if pipe_mesh_sim != 0 and n_mesh_inst > 0 and has_post_scratch:
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(n_mesh_inst)

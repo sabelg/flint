@@ -17,25 +17,39 @@ Covers all 5 R18 expert gaps closed in Stream A:
            `aaa_visbuffer_shade.mojo::emit_visbuffer_shade_lighting_and_output`.
 """
 from std.collections import Dict, List
-from std.math import abs
+from std.math import abs, isfinite
 from std.memory import bitcast
+from std.sys.info import size_of
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
 from flint.ecs.world import World
 from flint.platform.os import write_bytes
+from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import (
+    API_VERSION_1_2,
+    API_VERSION_1_3,
+    COMMAND_BUFFER_INHERITANCE_RENDERING_INFO_BYTES,
     CommandBufferInheritanceInfo,
+    CommandBufferInheritanceRenderingInfo,
     CommandRecorder,
+    TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
+    TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
+    TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR,
+    TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR,
     VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     VK_COMMAND_BUFFER_LEVEL_SECONDARY,
     VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+    VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
     VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
     VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+    VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
+    VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
     VulkanGpu,
     VulkanImage,
     moltenvk_instance_create_flags,
+    moltenvk_plan_device_extensions,
     moltenvk_should_enable_portability_subset,
 )
 from flint.procedural.botany import SPECIES_FOLIAGE_SHRUB
@@ -66,6 +80,9 @@ from flint.render.aaa_post_tsr import (
     AAA_COLORBLIND_OFF,
     AAA_COLORBLIND_PROTANOPIA,
     AAA_COLORBLIND_TRITANOPIA,
+    AAA_HDR_TONEMAP_MAX,
+    AAA_POST_ADAPTED_EXP_WORD,
+    AAA_POST_BLOOM_BASE,
     AAA_TONEMAP_ACES,
     AAA_TONEMAP_AGX,
     AAA_TONEMAP_KHRONOS_PBR_NEUTRAL,
@@ -88,6 +105,10 @@ from flint.render.aaa_post_tsr import (
 from flint.render.aaa_gpu_particles import (
     AAA_MAX_RIBBON_CTRL_PTS,
     AAA_MESH_PARTICLE_WORDS,
+    AAA_VFX_MESH_IND_WORD,
+    AAA_VFX_RIBBON_IND_WORD,
+    AAA_VFX_RIBBON_VERTS_WORDS,
+    AAA_VFX_SUB_RING_WORD,
     GpuMeshParticleInstance,
     GpuRibbonStripDesc,
     VFX_FLIPBOOK_SLOT_NONE,
@@ -97,6 +118,7 @@ from flint.render.aaa_gpu_particles import (
     reflect_particle_velocity_cpu,
     vfx_mesh_particle_indirect_fragment_shader,
     vfx_mesh_particle_indirect_vertex_shader,
+    vfx_ribbon_indirect_vertex_shader,
 )
 from flint.render.aaa_pass_effects import (
     MeshParticleState,
@@ -104,6 +126,8 @@ from flint.render.aaa_pass_effects import (
     stage_mesh_particle_instances_persistent,
     stage_ribbon_control_points_persistent,
 )
+from flint.render.aaa_pass_present import populate_display_tonemap_push
+from flint.render.aaa_visbuffer import BIND_AAA_OIT_NODES
 from flint.render.stage_material import TextureUploadTarget
 from flint.render.aaa_raster_fallbacks import (
     AAA_FALLBACK_ON,
@@ -111,6 +135,7 @@ from flint.render.aaa_raster_fallbacks import (
     AaaBlendDraw,
     AaaRasterFallbacks,
     sort_blend_draws_back_to_front,
+    ssr_trace_shader,
 )
 from flint.vfx.effect_tree import EffectTree, VfxElement
 from flint.vfx.plugin import (
@@ -1031,6 +1056,230 @@ def test_task8_v6_pod2_render_vfx_and_colorblind() raises:
         ren_live.shutdown()
 
 
+def test_task9_v25_pod2_p0_p1_hardening() raises:
+    # 1. P0: Non-overlapping ribbon vertex layout & VFX indirect/sub-ring word offsets clear of exposure_hist[0..65] and SOTA_AE[768..]
+    assert_true(AAA_VFX_RIBBON_IND_WORD >= 128, "P0: AAA_VFX_RIBBON_IND_WORD >= 128 (clear of AAA_POST_ADAPTED_EXP_WORD=64)")
+    assert_true(AAA_VFX_RIBBON_IND_WORD > AAA_POST_ADAPTED_EXP_WORD + 1, "P0: indirect draw args do not clobber adapted exposure")
+    assert_true(AAA_VFX_MESH_IND_WORD >= AAA_VFX_RIBBON_IND_WORD + 4, "P0: mesh indirect args clear of ribbon indirect args")
+    assert_true(AAA_VFX_SUB_RING_WORD >= AAA_VFX_MESH_IND_WORD + 5, "P0: sub-emitter ring clear of mesh indirect args")
+    assert_true(AAA_VFX_SUB_RING_WORD + 260 <= 768, "P0: sub-emitter ring fits strictly before SOTA_AE_HIST_WORD (768)")
+    assert_equal(AAA_VFX_RIBBON_VERTS_WORDS, AAA_MAX_RIBBON_CTRL_PTS * 16, "P0: ribbon vertex slice sized for 2048*16 words")
+
+    var ren_lay = FlintAaaVulkanRenderer()
+    var max_pix = 128 * 72
+    assert_true(ren_lay._build_buffer_layouts(max_pix, False), "P0: _build_buffer_layouts succeeds with vfx_ribbon_verts reserved")
+    assert_true(
+        ren_lay.layout_vfx_ribbon_verts >= AAA_POST_BLOOM_BASE + max_pix * 10,
+        "P0: vfx_ribbon_verts placed past hdr_ping_pong + bloom_mips (zero overlap!)",
+    )
+    assert_true(
+        ren_lay.post_scratch_layout.total_bytes() >= (ren_lay.layout_vfx_ribbon_verts + AAA_VFX_RIBBON_VERTS_WORDS) * 4,
+        "P0: post_scratch_layout covers full ribbon vertex slice bytes",
+    )
+    ren_lay.post_scratch_layout.assert_no_overlaps()
+    _assert_valid_spv(vfx_ribbon_indirect_vertex_shader(), "P0 vfx_ribbon_indirect_vertex_shader")
+
+    # 2. P0: MoltenVK Vulkan 1.2 feature & KHR extension path + iOS/Apple flag coverage
+    assert_equal(TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR, UInt32(1000163000), "P0: PortabilitySubsetFeaturesKHR sType == 1000163000")
+    assert_equal(TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR, UInt32(1000044003), "P0: DynamicRenderingFeaturesKHR sType == 1000044003")
+    assert_equal(TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR, UInt32(1000314002), "P0: Synchronization2FeaturesKHR sType == 1000314002")
+    var ext_apple = List[String]()
+    ext_apple.append("VK_KHR_surface")
+    ext_apple.append(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
+    var mv_ios = moltenvk_instance_create_flags(ext_apple, force_apple=True)
+    assert_equal(mv_ios[0], VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, "P0: Apple/iOS target sets ENUMERATE_PORTABILITY_BIT_KHR")
+    assert_true(mv_ios[1], "P0: Apple/iOS target enables VK_KHR_portability_enumeration")
+
+    var mv_dev_offered = List[String]()
+    mv_dev_offered.append("VK_KHR_swapchain")
+    mv_dev_offered.append(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
+    mv_dev_offered.append(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+    mv_dev_offered.append(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)
+    var plan_12 = moltenvk_plan_device_extensions(API_VERSION_1_2, mv_dev_offered, force_apple=True)
+    assert_true(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in plan_12, "P0: Vulkan 1.2 enables VK_KHR_portability_subset")
+    assert_true(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME in plan_12, "P0: Vulkan 1.2 enables VK_KHR_dynamic_rendering")
+    assert_true(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME in plan_12, "P0: Vulkan 1.2 enables VK_KHR_synchronization2")
+    var plan_13 = moltenvk_plan_device_extensions(API_VERSION_1_3, mv_dev_offered, force_apple=True)
+    assert_true(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in plan_13, "P0: Vulkan 1.3 still enables VK_KHR_portability_subset")
+    assert_false(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME in plan_13, "P0: Vulkan 1.3 uses core dynamicRendering (no duplicate KHR ext)")
+    assert_false(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME in plan_13, "P0: Vulkan 1.3 uses core synchronization2 (no duplicate KHR ext)")
+
+    # 3. P0: CommandBufferInheritanceRenderingInfo (56B, sType=1000044001) & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT
+    assert_equal(size_of[CommandBufferInheritanceRenderingInfo](), 56, "P0: VkCommandBufferInheritanceRenderingInfo ABI size == 56 bytes")
+    assert_equal(COMMAND_BUFFER_INHERITANCE_RENDERING_INFO_BYTES, 56, "P0: COMMAND_BUFFER_INHERITANCE_RENDERING_INFO_BYTES == 56")
+    assert_equal(TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO, UInt32(1000044001), "P0: InheritanceRenderingInfo sType == 1000044001")
+    assert_equal(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT, UInt32(0x00000001), "P0: VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT == 0x1")
+    var rend_inh = CommandBufferInheritanceRenderingInfo(
+        flags=UInt32(0),
+        view_mask=UInt32(0),
+        color_attachment_count=UInt32(1),
+        p_color_attachment_formats=0,
+        depth_attachment_format=UInt32(126),
+        stencil_attachment_format=UInt32(0),
+        rasterization_samples=UInt32(1),
+    )
+    assert_equal(rend_inh.s_type, UInt32(1000044001), "P0: CommandBufferInheritanceRenderingInfo initializes s_type = 1000044001")
+    assert_equal(rend_inh.color_attachment_count, UInt32(1), "P0: stores color_attachment_count")
+    assert_equal(rend_inh.depth_attachment_format, UInt32(126), "P0: stores depth_attachment_format")
+    assert_equal(rend_inh.rasterization_samples, UInt32(1), "P0: stores rasterization_samples")
+    var pnext_addr = Int(Pointer(to=rend_inh))
+    var inh_dr = CommandBufferInheritanceInfo(p_next=pnext_addr)
+    assert_equal(inh_dr.p_next, pnext_addr, "P0: CommandBufferInheritanceInfo wires p_next")
+    var sec_rec = CommandRecorder()
+    assert_true(sec_rec.begin_secondary(inh_dr), "P0: CommandRecorder.begin_secondary accepts dynamic-rendering p_next")
+    sec_rec.begin_rendering(
+        0, 0, 128, 72, False, 0, False, 0, 0, False, 0, False, 0.0, 0, 0,
+        flags=VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+    )
+    assert_true(sec_rec.end(), "P0: dry secondary recorder with flags ends cleanly")
+
+    # 4. P1: Single-drain RetiredBlendImage (`record_blend` must NOT decrement retirement counter!)
+    var rf_sd = AaaRasterFallbacks()
+    var dry_vk = VulkanGpu()
+    var dry_depth = VulkanImage()
+    var dry_hist = GpuBuffer()
+    var r_img = VulkanImage()
+    r_img.image = 77777
+    r_img.width = 256
+    r_img.height = 144
+    rf_sd.retire_blend_image(r_img^, delay_frames=3)
+    assert_equal(rf_sd.pending_retired_image_count(), 1, "P1: retired image queued with delay=3")
+    # Simulate 4 multi-viewport `record_blend` calls in the same frame — NONE may drain!
+    for _ in range(4):
+        rf_sd.record_blend(dry_vk, 0, 0, 0, dry_depth, dry_hist, 256 * 144, 256, 144)
+    assert_equal(rf_sd.pending_retired_image_count(), 1, "P1: record_blend does NOT prematurely drain retired blend images")
+    assert_equal(rf_sd.retired_blend_images[0].frames_remaining, 3, "P1: frames_remaining stays 3 across repeated record_blend calls")
+    assert_equal(rf_sd.drain_retired_images(dry_vk), 0, "P1: fence 1 drain -> remaining=2")
+    assert_equal(rf_sd.drain_retired_images(dry_vk), 0, "P1: fence 2 drain -> remaining=1")
+    assert_equal(rf_sd.drain_retired_images(dry_vk), 1, "P1: fence 3 drain -> destroyed once")
+    assert_equal(rf_sd.pending_retired_image_count(), 0, "P1: queue empty after 3rd fence drain")
+
+    # 5. P1: Persistent mesh particle survival after emitter stops + zero GPU double-integration
+    var mesh_sim_spv = gpu_vfx_mesh_instance_sim_shader()
+    _assert_valid_spv(mesh_sim_spv, "P1 gpu_vfx_mesh_instance_sim_shader (CPU-authoritative read-only b_inst)")
+    var mesh_sim_oit = _inspect_binding_access(mesh_sim_spv, BIND_AAA_OIT_NODES)
+    assert_equal(mesh_sim_oit[1], 0, "P1: gpu_vfx_mesh_instance_sim_shader has ZERO writes to BIND_AAA_OIT_NODES (no double-integration!)")
+    assert_true(mesh_sim_oit[0] >= 5, "P1: gpu_vfx_mesh_instance_sim_shader reads pos/age/life from BIND_AAA_OIT_NODES")
+
+    var m_surv = MeshParticleState()
+    var spawn_burst = List[GpuMeshParticleInstance]()
+    spawn_burst.append(
+        GpuMeshParticleInstance(
+            "burst_debris",
+            Vec3(0.0, 4.0, 0.0),
+            Vec3(2.0, 1.0, 0.0),
+            Float32(0.35),
+            Float32(0.05),
+            4,
+            "debris",
+            UInt32(0),
+            Vec3(1.0, 0.5, 0.2),
+            Float32(2.0),
+            Float32(0.50),
+        )
+    )
+    var s0 = stage_mesh_particle_instances_persistent(m_surv, spawn_burst, Float32(0.0))
+    assert_equal(s0[1], 4, "P1: burst frame 0 spawns 4 mesh particles")
+    # Subsequent frames pass EMPTY emitter list — existing persistent particles must survive & advance cleanly!
+    var empty_mps = List[GpuMeshParticleInstance]()
+    var s1 = stage_mesh_particle_instances_persistent(m_surv, empty_mps, Float32(0.10))
+    assert_equal(s1[1], 4, "P1: frame 1 with empty emitter keeps all 4 persistent mesh particles alive")
+    var s2 = stage_mesh_particle_instances_persistent(m_surv, empty_mps, Float32(0.10))
+    assert_equal(s2[1], 4, "P1: frame 2 with empty emitter keeps all 4 persistent mesh particles alive")
+    var age_s2 = bitcast[DType.float32](s2[0][3])
+    assert_true(abs(age_s2 - Float32(0.20)) < Float32(1e-4), "P1: persistent mesh particle integrates exact single dt (0.20s, not 0.40s)")
+    # Advance past 0.50s lifetime -> all particles expire cleanly
+    _ = stage_mesh_particle_instances_persistent(m_surv, empty_mps, Float32(0.20))
+    var s_end = stage_mesh_particle_instances_persistent(m_surv, empty_mps, Float32(0.20))
+    assert_equal(s_end[1], 0, "P1: persistent mesh particles expire cleanly after full lifetime")
+
+    # 6. P1: +Inf / NaN ACES & Khronos PBR Neutral NaN-freedom + 65504.0 SPIR-V clamp + SSR octahedral decode
+    var pos_inf = Float32(1.0) / Float32(0.0)
+    var q_nan = Float32(0.0) / Float32(0.0)
+    var inf_rgb = Vec3(pos_inf, pos_inf, pos_inf)
+    var mix_inf = Vec3(pos_inf, Float32(0.5), Float32(0.0))
+    var nan_rgb = Vec3(q_nan, Float32(1.0), Float32(0.0))
+    for sample in [inf_rgb, mix_inf, nan_rgb]:
+        var r_aces = eval_aces_tonemap_cpu(sample)
+        var r_kpn = eval_khronos_pbr_neutral_tonemap_cpu(sample)
+        var r_agx = eval_agx_tonemap_cpu(sample)
+        assert_true(
+            isfinite(r_aces.x) and isfinite(r_aces.y) and isfinite(r_aces.z),
+            "P1: ACES tonemapper is NaN/Inf-free on +Inf and NaN HDR inputs",
+        )
+        assert_true(
+            isfinite(r_kpn.x) and isfinite(r_kpn.y) and isfinite(r_kpn.z),
+            "P1: Khronos PBR Neutral tonemapper is NaN/Inf-free on +Inf and NaN HDR inputs",
+        )
+        assert_true(
+            isfinite(r_agx.x) and isfinite(r_agx.y) and isfinite(r_agx.z),
+            "P1: AgX tonemapper is NaN/Inf-free on +Inf and NaN HDR inputs",
+        )
+        assert_true(
+            r_aces.x >= Float32(0.0) and r_aces.x <= Float32(1.0)
+            and r_kpn.x >= Float32(0.0) and r_kpn.x <= Float32(1.0),
+            "P1: ACES and Khronos PBR Neutral stay bounded in [0, 1]",
+        )
+    assert_true(_has_float_constant(aaa_display_tonemap_shader(), AAA_HDR_TONEMAP_MAX), "P1: display_tonemap clamps HDR at 65504.0")
+    assert_true(_has_float_constant(aaa_display_tonemap_direct_shader(), AAA_HDR_TONEMAP_MAX), "P1: display_tonemap_direct clamps HDR at 65504.0")
+    assert_true(_has_float_constant(aaa_display_present_fragment_shader(), AAA_HDR_TONEMAP_MAX), "P1: display_present_fragment clamps HDR at 65504.0")
+    var ssr_spv = ssr_trace_shader()
+    _assert_valid_spv(ssr_spv, "P1 ssr_trace_shader (octahedral normal decode via emit_oct_decode_normal_spv)")
+
+    # 7. P1: Present pass push[13..15] preservation after Liquid Glass Kawase backdrop
+    var p_scr = List[UInt32](length=16, fill=0)
+    populate_display_tonemap_push(
+        p_scr,
+        1280,
+        720,
+        4096,
+        UInt32(0),
+        True,
+        640,
+        360,
+        8192,
+        Float32(1.1),
+        Float32(1.05),
+        False,
+        Float32(1000.0),
+        Float32(203.0),
+        AAA_TONEMAP_ACES,
+        AAA_COLORBLIND_TRITANOPIA,
+        Float32(0.75),
+    )
+    var saved_p13 = p_scr[13]
+    var saved_p14 = p_scr[14]
+    var saved_p15 = p_scr[15]
+    assert_equal(saved_p13, UInt32(AAA_TONEMAP_ACES), "P1: push[13] encodes ACES tonemap_mode")
+    assert_equal(saved_p14, UInt32(AAA_COLORBLIND_TRITANOPIA), "P1: push[14] encodes Tritanopia colorblind_mode")
+    assert_true(abs(bitcast[DType.float32](saved_p15) - Float32(0.75)) < Float32(1e-5), "P1: push[15] encodes colorblind_strength=0.75")
+    # Simulate Kawase clobbering push_scratch[0..15] and restoring via populate_display_tonemap_push
+    for pi in range(16):
+        p_scr[pi] = UInt32(0)
+    populate_display_tonemap_push(
+        p_scr,
+        1280,
+        720,
+        4096,
+        UInt32(0),
+        True,
+        640,
+        360,
+        8192,
+        Float32(1.1),
+        Float32(1.05),
+        False,
+        Float32(1000.0),
+        Float32(203.0),
+        AAA_TONEMAP_ACES,
+        AAA_COLORBLIND_TRITANOPIA,
+        Float32(0.75),
+    )
+    assert_equal(p_scr[13], saved_p13, "P1: restored push[13] preserves tonemap_mode after Liquid Glass Kawase")
+    assert_equal(p_scr[14], saved_p14, "P1: restored push[14] preserves colorblind_mode after Liquid Glass Kawase")
+    assert_equal(p_scr[15], saved_p15, "P1: restored push[15] preserves colorblind_strength after Liquid Glass Kawase")
+
+
 def main() raises:
     print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
@@ -1049,4 +1298,6 @@ def main() raises:
     print("  [PASS] (7) v23-A #007/#015/#079/#080 post-resolve RCAS, early_depth=False, non-double-weathered PBR, shrub/trunk+leaf impostors")
     test_task8_v6_pod2_render_vfx_and_colorblind()
     print("  [PASS] (8) v6 Pod2/Pod4 MoltenVK portability, secondary CBs, parallel PSO prewarm, deferred blend retirement, persistent ribbon/mesh VFX, hot-reload, ACES/Neutral & colorblind daltonization")
-    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 tests PASSED!")
+    test_task9_v25_pod2_p0_p1_hardening()
+    print("  [PASS] (9) v25 Pod2 P0/P1 hardening: non-overlapping ribbon layout, MoltenVK 1.2 KHR/PortabilitySubset, InheritanceRenderingInfo 56B, single-drain RetiredBlendImage, persistent mesh survival, +Inf NaN-free tonemappers, SSR oct decode & push[13..15] preservation")
+    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 tests PASSED!")

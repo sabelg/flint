@@ -257,6 +257,46 @@ def record_ui_glass_kawase_backdrop_pass(
     return up_off
 
 
+def populate_display_tonemap_push(
+    mut push_scratch: List[UInt32],
+    w: Int,
+    h: Int,
+    out_ldr_off: Int,
+    disp_tonemap_mode: UInt32,
+    has_saved_bloom_mip: Bool,
+    saved_bm_w: Int,
+    saved_bm_h: Int,
+    safe_bloom_mip_off: Int,
+    grade_saturation: Float32,
+    grade_contrast: Float32,
+    is_srgb_sw: Bool,
+    hdr_peak_nits: Float32,
+    hdr_paper_white_nits: Float32,
+    tonemap_mode: Int,
+    colorblind_mode: Int,
+    colorblind_strength: Float32,
+):
+    """Populates all 16 display-tonemap push-constant words (`push[0..15]`), including
+    selectable tonemapper (`[13]`) and linear-light colorblind daltonization (`[14..15]`)."""
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(w)
+    push_scratch[1] = UInt32(h)
+    push_scratch[2] = UInt32(out_ldr_off)
+    push_scratch[3] = disp_tonemap_mode
+    push_scratch[4] = UInt32(1) if has_saved_bloom_mip else UInt32(0)
+    push_scratch[5] = UInt32(saved_bm_w)
+    push_scratch[6] = UInt32(saved_bm_h)
+    push_scratch[7] = UInt32(safe_bloom_mip_off)
+    push_scratch[8] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
+    push_scratch[9] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
+    push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
+    push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
+    push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
+    push_scratch[13] = UInt32(max(0, min(3, tonemap_mode)))
+    push_scratch[14] = UInt32(max(0, min(3, colorblind_mode)))
+    push_scratch[15] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), colorblind_strength)))
+
+
 def record_display_tonemap_and_ui_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
@@ -314,23 +354,25 @@ def record_display_tonemap_and_ui_pass(
         next_q += 2
         prof_pairs.append((String("CinemaDisplayTonemap"), q_dt))
 
-    zero_push_scratch(push_scratch)
-    push_scratch[0] = UInt32(copy_w if direct_live else output_w)
-    push_scratch[1] = UInt32(copy_h if direct_live else output_h)
-    push_scratch[2] = UInt32(out_ldr_off)
-    push_scratch[3] = disp_tonemap_mode
-    push_scratch[4] = UInt32(1) if has_saved_bloom_mip else UInt32(0)
-    push_scratch[5] = UInt32(saved_bm_w)
-    push_scratch[6] = UInt32(saved_bm_h)
-    push_scratch[7] = UInt32(safe_bloom_mip_off)
-    push_scratch[8] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
-    push_scratch[9] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
-    push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
-    push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
-    push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
-    push_scratch[13] = UInt32(max(0, min(3, tonemap_mode)))
-    push_scratch[14] = UInt32(max(0, min(3, colorblind_mode)))
-    push_scratch[15] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), colorblind_strength)))
+    populate_display_tonemap_push(
+        push_scratch,
+        copy_w if direct_live else output_w,
+        copy_h if direct_live else output_h,
+        out_ldr_off,
+        disp_tonemap_mode,
+        has_saved_bloom_mip,
+        saved_bm_w,
+        saved_bm_h,
+        safe_bloom_mip_off,
+        grade_saturation,
+        grade_contrast,
+        is_srgb_sw,
+        hdr_peak_nits,
+        hdr_paper_white_nits,
+        tonemap_mode,
+        colorblind_mode,
+        colorblind_strength,
+    )
 
     var direct_used_storage = False
     var direct_used_gfx = False
@@ -378,6 +420,9 @@ def record_display_tonemap_and_ui_pass(
                     (copy_h + 7) // 8,
                 )
                 if has_ui_glass and pipe_ui_glass_kawase != 0:
+                    var saved_tm_push = push_scratch[13]
+                    var saved_cb_mode_push = push_scratch[14]
+                    var saved_cb_str_push = push_scratch[15]
                     vk.memory_barrier2(
                         cur_slot,
                         PIPELINE_COMPUTE,
@@ -397,21 +442,30 @@ def record_display_tonemap_and_ui_pass(
                         disp_tonemap_mode,
                         push_scratch,
                     )
-                    # Restore display-tonemap push constants overwritten by Kawase before `pipe_display_present_gfx`!
-                    zero_push_scratch(push_scratch)
-                    push_scratch[0] = UInt32(copy_w)
-                    push_scratch[1] = UInt32(copy_h)
-                    push_scratch[2] = UInt32(out_ldr_off)
-                    push_scratch[3] = disp_tonemap_mode
-                    push_scratch[4] = UInt32(1) if has_saved_bloom_mip else UInt32(0)
-                    push_scratch[5] = UInt32(saved_bm_w)
-                    push_scratch[6] = UInt32(saved_bm_h)
-                    push_scratch[7] = UInt32(safe_bloom_mip_off)
-                    push_scratch[8] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
-                    push_scratch[9] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
-                    push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
-                    push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
-                    push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
+                    # Restore all 16 display-tonemap push constants (`push[0..15]`) overwritten by Kawase
+                    # before `pipe_display_present_gfx`!
+                    populate_display_tonemap_push(
+                        push_scratch,
+                        copy_w,
+                        copy_h,
+                        out_ldr_off,
+                        disp_tonemap_mode,
+                        has_saved_bloom_mip,
+                        saved_bm_w,
+                        saved_bm_h,
+                        safe_bloom_mip_off,
+                        grade_saturation,
+                        grade_contrast,
+                        is_srgb_sw,
+                        hdr_peak_nits,
+                        hdr_paper_white_nits,
+                        tonemap_mode,
+                        colorblind_mode,
+                        colorblind_strength,
+                    )
+                    push_scratch[13] = saved_tm_push
+                    push_scratch[14] = saved_cb_mode_push
+                    push_scratch[15] = saved_cb_str_push
                 vk.memory_barrier2(
                     cur_slot,
                     PIPELINE_COMPUTE,

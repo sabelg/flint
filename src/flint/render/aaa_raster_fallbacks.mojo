@@ -108,6 +108,7 @@ from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 from flint.render.aaa_gi_svgf import AAA_FLAG_VSM
 from flint.render.aaa_raytracing import emit_decode_vertex_color_rgb_spv
 from flint.render.aaa_rt_shadow import rt_shadow_raw_offset, rt_shadow_total_words
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_clustered_lights import (
     AAA_LIGHT_POINT,
     AAA_LIGHT_SPOT,
@@ -576,12 +577,14 @@ def _emit_view_normal_from_hdr(
     vy: UInt32,
     vz: UInt32,
 ) -> Tuple[UInt32, UInt32, UInt32]:
-    """Shading normal from the deferred pass's `(nx, ny)` with `nz` signed like the depth normal; falls back to
-    the depth normal when the result faces away from the camera."""
-    var hnx = s.load_float(b_hdr, s.iadd(base, s.uint(6)))
-    var hny = s.load_float(b_hdr, s.iadd(base, s.uint(7)))
-    var nz_mag = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(hnx, hnx, s.fmul(hny, hny)))))
-    var hnz = s.select_f(s.flt(dn[2], s.float(0.0)), s.fneg(nz_mag), nz_mag)
+    """Decodes the deferred pass's octahedral world-space shading normal from `b_hdr[+6..+7]` via
+    `emit_oct_decode_normal_spv`; falls back to the depth normal when facing away from the camera."""
+    var oct_x = s.load_float(b_hdr, s.iadd(base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(base, s.uint(7)))
+    var dec_n = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+    var hnx = dec_n[0]
+    var hny = dec_n[1]
+    var hnz = dec_n[2]
     var faces = s.fgt(emit_vec3_dot(s, hnx, hny, hnz, vx, vy, vz), s.float(0.02))
     return (s.select_f(faces, hnx, dn[0]), s.select_f(faces, hny, dn[1]), s.select_f(faces, hnz, dn[2]))
 
@@ -1565,7 +1568,9 @@ struct AaaRasterFallbacks(Movable):
         h: Int,
     ):
         self.last_blend_draws = 0
-        _ = self.drain_retired_images(vk)
+        # NOTE: Retired blend images are drained strictly ONCE per completed frame fence in
+        # `FlintAaaVulkanRenderer._flush_slot_retirements` (never inside `record_blend`, avoiding
+        # double-drain / multi-viewport GPU UAF!).
         var n = len(self.frame_blend_draws)
         if n == 0 or depth_img.image == 0:
             return

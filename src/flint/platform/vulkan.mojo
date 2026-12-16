@@ -17,11 +17,20 @@ slot, so one family of call helpers taking Int fits all of them.
 from std.collections import Dict
 from std.ffi import external_call
 from std.memory import bitcast
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget, size_of
 from flint.core.offset_allocator import OffsetAllocator, OffsetAllocation, OA_UNUSED
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.amdgpu import GpuBuffer, ReleaseVkBufferFn, _GpuBufferControl, _buf_ctrl_ptr
-from flint.platform.os import env_flag, env_value, read_bytes, write_bytes
+from flint.platform.os import (
+    TARGET_OS_IOS,
+    TARGET_OS_MACOS,
+    current_target_os,
+    env_flag,
+    env_value,
+    read_bytes,
+    write_bytes,
+)
 from flint.platform.vk_robust import (
     DEVICE_FAULT_ADDRESS_INFO_BYTES,
     DEVICE_FAULT_COUNTS_BYTES,
@@ -128,30 +137,108 @@ comptime VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: UInt32 = 0x00000004
 comptime VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: UInt32 = 0x00000001
 comptime VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME: String = "VK_KHR_portability_enumeration"
 comptime VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME: String = "VK_KHR_portability_subset"
+comptime VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME: String = "VK_KHR_dynamic_rendering"
+comptime VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME: String = "VK_KHR_synchronization2"
+comptime TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR: UInt32 = 1000044003
+comptime TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR: UInt32 = 1000314002
+comptime TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR: UInt32 = 1000163000
+comptime PORTABILITY_SUBSET_FEATURES_BYTES: Int = 80
+comptime TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO: UInt32 = 1000044001
+comptime COMMAND_BUFFER_INHERITANCE_RENDERING_INFO_BYTES: Int = 56
+comptime VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT: UInt32 = 0x00000001
+comptime VK_RENDERING_SUSPENDING_BIT: UInt32 = 0x00000002
+comptime VK_RENDERING_RESUMING_BIT: UInt32 = 0x00000004
+comptime _IS_APPLE: Bool = (
+    CompilationTarget.is_macos()
+    or is_defined["TARGET_OS_IPHONE"]()
+    or is_defined["FLINT_TARGET_IOS"]()
+    or is_defined["__APPLE__"]()
+)
 
 
 def moltenvk_instance_create_flags(
-    offered_extensions: List[String], force_macos: Bool = False
+    offered_extensions: List[String], force_macos: Bool = False, force_apple: Bool = False
 ) -> Tuple[UInt32, Bool]:
     """Returns `(VkInstanceCreateFlags, enable_portability_enum_ext)` for MoltenVK on macOS/iOS."""
-    var is_apple = CompilationTarget.is_macos() or force_macos
+    var target_os = current_target_os()
+    var is_apple = _IS_APPLE or force_macos or force_apple or target_os == TARGET_OS_MACOS or target_os == TARGET_OS_IOS
     if is_apple and (VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME in offered_extensions):
         return (VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, True)
     return (UInt32(0), False)
 
 
 def moltenvk_should_enable_portability_subset(
-    offered_device_extensions: List[String], force_macos: Bool = False
+    offered_device_extensions: List[String], force_macos: Bool = False, force_apple: Bool = False
 ) -> Bool:
     """Returns True when `VK_KHR_portability_subset` is offered and should be enabled on the logical device."""
-    var is_apple = CompilationTarget.is_macos() or force_macos
+    var target_os = current_target_os()
+    var is_apple = _IS_APPLE or force_macos or force_apple or target_os == TARGET_OS_MACOS or target_os == TARGET_OS_IOS
     if is_apple and (VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in offered_device_extensions):
         return True
     return VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in offered_device_extensions
 
 
+def moltenvk_plan_device_extensions(
+    api_version: UInt32,
+    offered_device_extensions: List[String],
+    force_apple: Bool = False,
+) -> List[String]:
+    """Plans MoltenVK / Vulkan 1.2 device extensions (`VK_KHR_portability_subset` + KHR dynamic rendering/sync2)."""
+    var planned = List[String]()
+    if moltenvk_should_enable_portability_subset(offered_device_extensions, force_apple=force_apple):
+        planned.append(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
+    if api_version < API_VERSION_1_3:
+        if VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME in offered_device_extensions:
+            planned.append(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
+        if VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME in offered_device_extensions:
+            planned.append(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)
+    return planned^
+
+
+struct CommandBufferInheritanceRenderingInfo(Copyable, ImplicitlyCopyable, Movable):
+    """Spec-exact `VkCommandBufferInheritanceRenderingInfo` (`sType = 1000044001`, 56 bytes) for Vulkan 1.3
+    dynamic-rendering secondary command buffers chained onto `CommandBufferInheritanceInfo.p_next`."""
+    var s_type: UInt32
+    var _pad0: UInt32
+    var p_next: Int
+    var flags: UInt32
+    var view_mask: UInt32
+    var color_attachment_count: UInt32
+    var _pad1: UInt32
+    var p_color_attachment_formats: Int
+    var depth_attachment_format: UInt32
+    var stencil_attachment_format: UInt32
+    var rasterization_samples: UInt32
+    var _pad2: UInt32
+
+    def __init__(
+        out self,
+        flags: UInt32 = 0,
+        view_mask: UInt32 = 0,
+        color_attachment_count: UInt32 = 0,
+        p_color_attachment_formats: Int = 0,
+        depth_attachment_format: UInt32 = 0,
+        stencil_attachment_format: UInt32 = 0,
+        rasterization_samples: UInt32 = 1,
+        p_next: Int = 0,
+    ):
+        self.s_type = TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO
+        self._pad0 = 0
+        self.p_next = p_next
+        self.flags = flags
+        self.view_mask = view_mask
+        self.color_attachment_count = color_attachment_count
+        self._pad1 = 0
+        self.p_color_attachment_formats = p_color_attachment_formats
+        self.depth_attachment_format = depth_attachment_format
+        self.stencil_attachment_format = stencil_attachment_format
+        self.rasterization_samples = rasterization_samples
+        self._pad2 = 0
+
+
 struct CommandBufferInheritanceInfo(Copyable, ImplicitlyCopyable, Movable):
     """Typed `VkCommandBufferInheritanceInfo` payload for `VK_COMMAND_BUFFER_LEVEL_SECONDARY` recording."""
+    var p_next: Int
     var render_pass: Int
     var subpass: UInt32
     var framebuffer: Int
@@ -167,7 +254,9 @@ struct CommandBufferInheritanceInfo(Copyable, ImplicitlyCopyable, Movable):
         occlusion_query_enable: UInt32 = 0,
         query_flags: UInt32 = 0,
         pipeline_statistics: UInt32 = 0,
+        p_next: Int = 0,
     ):
+        self.p_next = p_next
         self.render_pass = render_pass
         self.subpass = subpass
         self.framebuffer = framebuffer
@@ -1539,6 +1628,7 @@ struct CommandRecorder(Movable):
         if inh == 0 or info == 0:
             return False
         put32(inh, TYPE_COMMAND_BUFFER_INHERITANCE_INFO)
+        put64(inh + 8, inheritance.p_next)
         put64(inh + 16, inheritance.render_pass)
         put32(inh + 24, inheritance.subpass)
         put64(inh + 32, inheritance.framebuffer)
@@ -1812,6 +1902,7 @@ struct CommandRecorder(Movable):
         depth_clear_val: Float32 = 0.0,
         clear_u2: UInt32 = 0,
         clear_u3: UInt32 = 0,
+        flags: UInt32 = 0,
     ):
         """Records `vkCmdBeginRendering` through this recorder's isolated scratch arena."""
         if self.batch.total_count() > 0:
@@ -1839,6 +1930,7 @@ struct CommandRecorder(Movable):
                 put_float(depth_att + 52, depth_clear_val)
             var r_info = self.scratch(72)
             put32(r_info, TYPE_RENDERING_INFO)
+            put32(r_info + 16, flags)
             put32(r_info + 20, UInt32(rx))
             put32(r_info + 24, UInt32(ry))
             put32(r_info + 28, UInt32(rw))
@@ -3308,6 +3400,7 @@ struct VulkanGpu(Movable):
         var saved = self.mark()
         var inh = self.scratch(56)
         put32(inh, TYPE_COMMAND_BUFFER_INHERITANCE_INFO)
+        put64(inh + 8, inheritance.p_next)
         put64(inh + 16, inheritance.render_pass)
         put32(inh + 24, inheritance.subpass)
         put64(inh + 32, inheritance.framebuffer)
@@ -3934,9 +4027,18 @@ struct VulkanGpu(Movable):
     def create_device(mut self) -> Bool:
         var offered = self.device_extensions()
         var extensions = List[String]()
-        if moltenvk_should_enable_portability_subset(offered):
-            extensions.append(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
-            self.has_portability_subset = True
+        var mv_exts = moltenvk_plan_device_extensions(self.api_version, offered)
+        var want_khr_dyn_render = False
+        var want_khr_sync2 = False
+        for mei in range(len(mv_exts)):
+            var ext_n = mv_exts[mei]
+            extensions.append(ext_n)
+            if ext_n == VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME:
+                self.has_portability_subset = True
+            elif ext_n == VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME:
+                want_khr_dyn_render = True
+            elif ext_n == VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME:
+                want_khr_sync2 = True
         if "VK_KHR_external_memory_fd" in offered:
             extensions.append("VK_KHR_external_memory_fd")
             self.has_external_memory_fd = True
@@ -4015,20 +4117,26 @@ struct VulkanGpu(Movable):
         var pnext_head: Int
         if self.api_version >= API_VERSION_1_3:
             self.has_vulkan_13 = True
-            # Query exact supported Vulkan 1.0 + 1.2 + 1.3 + RayQuery features first
+            # Query exact supported Vulkan 1.0 + 1.2 + 1.3 + PortabilitySubset + RayQuery features first
             var q_feat2 = self.scratch(240)
             var q_vk12 = self.scratch(208)
             var q_vk13 = self.scratch(80)
             var q_as = self.scratch(40)
             var q_rq = self.scratch(24)
+            var q_port = self.scratch(PORTABILITY_SUBSET_FEATURES_BYTES)
             put32(q_feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
             put64(q_feat2 + 8, q_vk12)
             put32(q_vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
             put64(q_vk12 + 8, q_vk13)
             put32(q_vk13, TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+            var q_tail = q_vk13
+            if self.has_portability_subset:
+                put32(q_port, TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR)
+                put64(q_tail + 8, q_port)
+                q_tail = q_port
             if want_rt:
-                put64(q_vk13 + 8, q_as)
                 put32(q_as, TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
+                put64(q_tail + 8, q_as)
                 put64(q_as + 8, q_rq)
                 put32(q_rq, TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
             var get_feat2 = self.instance_call("vkGetPhysicalDeviceFeatures2")
@@ -4085,6 +4193,14 @@ struct VulkanGpu(Movable):
             self.has_sync2 = get32(vk13 + 52) != 0
             self.has_dynamic_rendering = get32(vk13 + 64) != 0
 
+            var e_tail = vk13
+            if self.has_portability_subset:
+                var port_f = self.scratch(PORTABILITY_SUBSET_FEATURES_BYTES)
+                put32(port_f, TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR)
+                for pfi in range(15):
+                    put32(port_f + 16 + pfi * 4, get32(q_port + 16 + pfi * 4))
+                put64(e_tail + 8, port_f)
+                e_tail = port_f
             if want_rt and get32(q_as + 16) != 0 and get32(q_rq + 16) != 0 and self.has_bda:
                 var as_f = self.scratch(40)
                 var rq_f = self.scratch(24)
@@ -4093,24 +4209,147 @@ struct VulkanGpu(Movable):
                 put64(as_f + 8, rq_f)
                 put32(rq_f, TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
                 put32(rq_f + 16, 1)
-                put64(vk13 + 8, as_f)
+                put64(e_tail + 8, as_f)
+                e_tail = rq_f
                 self.has_ray_query = True
-                if want_device_fault:
-                    var df_f = self.scratch(DEVICE_FAULT_FEATURES_BYTES)
-                    put32(df_f, TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
-                    put32(df_f + 16, 1)
-                    put64(rq_f + 8, df_f)
-            elif want_device_fault:
+            if want_device_fault:
                 var df_f = self.scratch(DEVICE_FAULT_FEATURES_BYTES)
                 put32(df_f, TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
                 put32(df_f + 16, 1)
-                put64(vk13 + 8, df_f)
+                put64(e_tail + 8, df_f)
             pnext_head = feat2
         else:
-            var timeline_feature = self.scratch(24)
-            put32(timeline_feature, TYPE_TIMELINE_SEMAPHORE_FEATURES)
-            put32(timeline_feature + 16, 1)
-            pnext_head = timeline_feature
+            # Vulkan 1.2 path (e.g., MoltenVK on macOS/iOS): query & enable core 1.0 + 1.2 + KHR dynamic rendering / sync2 + portability subset!
+            var q_feat2 = self.scratch(240)
+            var q_vk12 = self.scratch(208)
+            var q_dyn_r = self.scratch(24)
+            var q_sync2 = self.scratch(24)
+            var q_port = self.scratch(PORTABILITY_SUBSET_FEATURES_BYTES)
+            var q_as = self.scratch(40)
+            var q_rq = self.scratch(24)
+            put32(q_feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
+            put64(q_feat2 + 8, q_vk12)
+            put32(q_vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+            var q_tail = q_vk12
+            if want_khr_dyn_render:
+                put32(q_dyn_r, TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
+                put64(q_tail + 8, q_dyn_r)
+                q_tail = q_dyn_r
+            if want_khr_sync2:
+                put32(q_sync2, TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR)
+                put64(q_tail + 8, q_sync2)
+                q_tail = q_sync2
+            if self.has_portability_subset:
+                put32(q_port, TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR)
+                put64(q_tail + 8, q_port)
+                q_tail = q_port
+            if want_rt:
+                put32(q_as, TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
+                put64(q_tail + 8, q_as)
+                put64(q_as + 8, q_rq)
+                put32(q_rq, TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+
+            var get_feat2 = self.instance_call("vkGetPhysicalDeviceFeatures2")
+            if get_feat2 == 0:
+                get_feat2 = self.instance_call("vkGetPhysicalDeviceFeatures2KHR")
+            var queried_ok = False
+            if get_feat2 != 0:
+                _ = call2(get_feat2, self.physical, q_feat2)
+                queried_ok = True
+
+            var feat2 = self.scratch(240)
+            var vk12 = self.scratch(208)
+            put32(feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
+            put64(feat2 + 8, vk12)
+            put32(vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
+
+            if queried_ok:
+                # Core 1.0 features (incl. fragmentStoresAndAtomics)
+                put32(feat2 + 16 + 16, get32(q_feat2 + 16 + 16))   # geometryShader
+                put32(feat2 + 16 + 36, get32(q_feat2 + 16 + 36))   # multiDrawIndirect
+                put32(feat2 + 16 + 40, get32(q_feat2 + 16 + 40))   # drawIndirectFirstInstance
+                put32(feat2 + 16 + 76, get32(q_feat2 + 16 + 76))   # samplerAnisotropy
+                put32(feat2 + 16 + 104, get32(q_feat2 + 16 + 104)) # fragmentStoresAndAtomics
+                put32(feat2 + 16 + 116, get32(q_feat2 + 16 + 116)) # shaderStorageImageExtendedFormats
+                put32(feat2 + 16 + 124, get32(q_feat2 + 16 + 124)) # shaderStorageImageReadWithoutFormat
+                put32(feat2 + 16 + 128, get32(q_feat2 + 16 + 128)) # shaderStorageImageWriteWithoutFormat
+                put32(feat2 + 16 + 148, get32(q_feat2 + 16 + 148)) # shaderClipDistance
+                self.has_draw_indirect_first_instance = get32(q_feat2 + 16 + 40) != 0
+                self.has_storage_read_without_format = get32(q_feat2 + 16 + 124) != 0
+                self.has_storage_write_without_format = get32(q_feat2 + 16 + 128) != 0
+                self.has_clip_distance = get32(q_feat2 + 16 + 148) != 0
+
+                # Vulkan 1.2 features: descriptorIndexing, scalarBlockLayout, timelineSemaphore, bufferDeviceAddress
+                put32(vk12 + 20, get32(q_vk12 + 20))   # drawIndirectCount
+                put32(vk12 + 52, get32(q_vk12 + 52))   # descriptorIndexing
+                put32(vk12 + 72, get32(q_vk12 + 72))   # shaderSampledImageArrayNonUniformIndexing
+                put32(vk12 + 100, get32(q_vk12 + 100)) # descriptorBindingSampledImageUpdateAfterBind
+                put32(vk12 + 104, get32(q_vk12 + 104)) # descriptorBindingStorageImageUpdateAfterBind
+                put32(vk12 + 108, get32(q_vk12 + 108)) # descriptorBindingStorageBufferUpdateAfterBind
+                put32(vk12 + 124, get32(q_vk12 + 124)) # descriptorBindingPartiallyBound
+                put32(vk12 + 132, get32(q_vk12 + 132)) # runtimeDescriptorArray
+                put32(vk12 + 140, get32(q_vk12 + 140)) # scalarBlockLayout
+                put32(vk12 + 164, 1)                   # timelineSemaphore
+                put32(vk12 + 168, get32(q_vk12 + 168)) # bufferDeviceAddress
+
+                self.has_draw_indirect_count = get32(vk12 + 20) != 0
+                self.has_descriptor_indexing = get32(vk12 + 52) != 0 and get32(vk12 + 72) != 0
+                self.has_storage_image_uab = get32(vk12 + 104) != 0
+                self.has_bda = get32(vk12 + 168) != 0
+            else:
+                # Defensive fallback if loader lacks vkGetPhysicalDeviceFeatures2
+                put32(feat2 + 16 + 104, 1) # fragmentStoresAndAtomics
+                put32(vk12 + 52, 1)        # descriptorIndexing
+                put32(vk12 + 72, 1)        # shaderSampledImageArrayNonUniformIndexing
+                put32(vk12 + 100, 1)       # descriptorBindingSampledImageUpdateAfterBind
+                put32(vk12 + 124, 1)       # descriptorBindingPartiallyBound
+                put32(vk12 + 132, 1)       # runtimeDescriptorArray
+                put32(vk12 + 140, 1)       # scalarBlockLayout
+                put32(vk12 + 164, 1)       # timelineSemaphore
+                put32(vk12 + 168, 1)       # bufferDeviceAddress
+                self.has_descriptor_indexing = True
+                self.has_bda = True
+
+            var e_tail = vk12
+            if want_khr_dyn_render and (not queried_ok or get32(q_dyn_r + 16) != 0):
+                var dyn_r = self.scratch(24)
+                put32(dyn_r, TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR)
+                put32(dyn_r + 16, 1)
+                put64(e_tail + 8, dyn_r)
+                e_tail = dyn_r
+                self.has_dynamic_rendering = True
+            if want_khr_sync2 and (not queried_ok or get32(q_sync2 + 16) != 0):
+                var sync2_f = self.scratch(24)
+                put32(sync2_f, TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR)
+                put32(sync2_f + 16, 1)
+                put64(e_tail + 8, sync2_f)
+                e_tail = sync2_f
+                self.has_sync2 = True
+            if self.has_portability_subset:
+                var port_f = self.scratch(PORTABILITY_SUBSET_FEATURES_BYTES)
+                put32(port_f, TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR)
+                if queried_ok:
+                    for pfi in range(15):
+                        put32(port_f + 16 + pfi * 4, get32(q_port + 16 + pfi * 4))
+                put64(e_tail + 8, port_f)
+                e_tail = port_f
+            if want_rt and queried_ok and get32(q_as + 16) != 0 and get32(q_rq + 16) != 0 and self.has_bda:
+                var as_f = self.scratch(40)
+                var rq_f = self.scratch(24)
+                put32(as_f, TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR)
+                put32(as_f + 16, 1)
+                put64(as_f + 8, rq_f)
+                put32(rq_f, TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR)
+                put32(rq_f + 16, 1)
+                put64(e_tail + 8, as_f)
+                e_tail = rq_f
+                self.has_ray_query = True
+            if want_device_fault:
+                var df_f = self.scratch(DEVICE_FAULT_FEATURES_BYTES)
+                put32(df_f, TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT)
+                put32(df_f + 16, 1)
+                put64(e_tail + 8, df_f)
+            pnext_head = feat2
 
         var info = self.scratch(72)
         put32(info, TYPE_DEVICE_CREATE_INFO)
@@ -8276,6 +8515,7 @@ struct VulkanGpu(Movable):
         depth_clear_val: Float32 = 0.0,
         clear_u2: UInt32 = 0,
         clear_u3: UInt32 = 0,
+        flags: UInt32 = 0,
     ):
         self.rewind()
         var color_att = self.scratch(72)
@@ -8301,6 +8541,7 @@ struct VulkanGpu(Movable):
 
         var r_info = self.scratch(72)
         put32(r_info, TYPE_RENDERING_INFO)
+        put32(r_info + 16, flags)
         put32(r_info + 20, UInt32(rx))
         put32(r_info + 24, UInt32(ry))
         put32(r_info + 28, UInt32(rw))
@@ -8310,11 +8551,15 @@ struct VulkanGpu(Movable):
         put64(r_info + 48, color_att if has_color else 0)
         put64(r_info + 56, depth_att if has_depth else 0)
         var fn_br = self.fn_begin_rendering if self.fn_begin_rendering != 0 else self.device_call("vkCmdBeginRendering")
+        if fn_br == 0:
+            fn_br = self.device_call("vkCmdBeginRenderingKHR")
         _ = call2(fn_br, self.command_buffers[frame], r_info)
 
     def end_rendering(mut self, frame: Int):
         self.rewind()
         var fn_er = self.fn_end_rendering if self.fn_end_rendering != 0 else self.device_call("vkCmdEndRendering")
+        if fn_er == 0:
+            fn_er = self.device_call("vkCmdEndRenderingKHR")
         _ = call1(fn_er, self.command_buffers[frame])
 
     def set_viewport_and_scissor(mut self, frame: Int, x: Int, y: Int, w: Int, h: Int, flip_y: Bool = True):

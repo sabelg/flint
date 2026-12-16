@@ -505,7 +505,7 @@ from flint.render.aaa_gpu_particles import (
     AAA_MESH_PARTICLE_WORDS,
     AAA_VFX_MESH_IND_WORD,
     AAA_VFX_RIBBON_IND_WORD,
-    AAA_VFX_RIBBON_VERTS_WORD,
+    AAA_VFX_RIBBON_VERTS_WORDS,
     gpu_particle_clear_tiles_shader,
     gpu_particle_sim_and_bin_shader,
     gpu_particle_tile_composite_shader,
@@ -2316,6 +2316,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var sota_geom: SotaGeometryGpu
     var sota_e: SotaEGpuDriven
     var layout_kbuf_oit: Int
+    var layout_vfx_ribbon_verts: Int
     var frame_translucent_tris: List[TranslucentTriangleDesc]
     var water_volume: AaaWaterVolumeDesc
     var last_device_fault_summary: String
@@ -2610,6 +2611,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var gpu_profiler_zone_ids: Dict[String, Int]
     var sdf_zero_readback_slots: List[_SdfZeroReadbackSlot]
     var deferred_destroy_buffers: List[List[GpuBuffer]]
+    var post_scratch_desc_dirty: List[Bool]
+    var tsr4_post_scratch_dirty: Bool
     # v11: PackedMeshlets (12 B/vert + 3 B/tri) & SW Micro-Tri Rasterizer (`<2 px` clusters)
     var enable_packed_meshlets: Bool
     var enable_sw_micro_tri_raster: Bool
@@ -2948,6 +2951,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.sota_geom = SotaGeometryGpu()
         self.sota_e = SotaEGpuDriven()
         self.layout_kbuf_oit = 0
+        self.layout_vfx_ribbon_verts = 0
         self.frame_translucent_tris = List[TranslucentTriangleDesc]()
         self.water_volume = AaaWaterVolumeDesc(
             Vec3(0.0, 0.0, 0.0),
@@ -3443,8 +3447,11 @@ struct FlintAaaVulkanRenderer(Movable):
         self.gpu_profiler_zone_ids = Dict[String, Int]()
         self.sdf_zero_readback_slots = List[_SdfZeroReadbackSlot]()
         self.deferred_destroy_buffers = List[List[GpuBuffer]]()
+        self.post_scratch_desc_dirty = List[Bool]()
         for _ in range(FRAMES_IN_FLIGHT):
             self.deferred_destroy_buffers.append(List[GpuBuffer]())
+            self.post_scratch_desc_dirty.append(False)
+        self.tsr4_post_scratch_dirty = False
         self.enable_packed_meshlets = True
         self.enable_sw_micro_tri_raster = True
         self.pipe_visbuffer_packed_gfx = 0
@@ -6284,15 +6291,35 @@ struct FlintAaaVulkanRenderer(Movable):
             if self.layout_kbuf_oit > 0 and self.buf_post_scratch.size < need_ps_bytes:
                 var nb_ps = self.vk.create_buffer_device_local(need_ps_bytes)
                 if nb_ps.vk_buffer != 0:
-                    self.vk.destroy_buffer(self.buf_post_scratch)
+                    var old_ps = GpuBuffer()
+                    swap(self.buf_post_scratch, old_ps)
                     self.buf_post_scratch = nb_ps^
+                    self._retire_buffer_deferred(old_ps^)
+                    # Update ONLY the current non-in-flight frame slot's descriptors now;
+                    # mark other slots dirty so `_flush_slot_retirements` rebinds them post-fence
+                    # (eliminates `VUID-vkUpdateDescriptorSets-None-03047` & GPU UAF!).
+                    var cur_s = ctx.cur_slot
                     for s_i in range(len(self.desc_sets)):
-                        self.vk.write_descriptor(self.desc_sets[s_i], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
-                    for s_i in range(len(self.desc_sets_packed)):
-                        self.vk.write_descriptor(self.desc_sets_packed[s_i], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
+                        if s_i == cur_s:
+                            self.vk.write_descriptor(self.desc_sets[s_i], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
+                            if s_i < len(self.desc_sets_packed):
+                                self.vk.write_descriptor(self.desc_sets_packed[s_i], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
+                            if s_i < len(self.post_scratch_desc_dirty):
+                                self.post_scratch_desc_dirty[s_i] = False
+                        elif s_i < len(self.post_scratch_desc_dirty):
+                            self.post_scratch_desc_dirty[s_i] = True
+                    var any_other_in_flight = False
+                    for s_i in range(len(self.frame_fences)):
+                        if s_i != cur_s and self.frame_fences[s_i] != 0:
+                            any_other_in_flight = True
+                            break
                     if len(self.tsr4_desc_sets) >= 3:
-                        for s_i in range(3):
-                            self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_POST, self.buf_post_scratch)
+                        if not any_other_in_flight:
+                            for s_i in range(3):
+                                self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_POST, self.buf_post_scratch)
+                            self.tsr4_post_scratch_dirty = False
+                        else:
+                            self.tsr4_post_scratch_dirty = True
             if self.layout_kbuf_oit > 0 and self.buf_post_scratch.size >= need_ps_bytes:
                 var max_oit_tris = max(256, min(self.oit_max_translucent_tris, self.raster_fallbacks.oit_max_triangles))
                 var max_fit_tris = max(256, self.buf_oit_nodes.size // (AAA_TRANSLUCENT_TRI_WORDS * 4))
@@ -6374,11 +6401,20 @@ struct FlintAaaVulkanRenderer(Movable):
                 mesh_particle_index_count=24,
                 ribbon_state_addr=Int(Pointer(to=self.vfx_ribbon_history)),
                 mesh_state_addr=Int(Pointer(to=self.vfx_mesh_state)),
+                ribbon_verts_base_word=self.layout_vfx_ribbon_verts,
             )
             # Flint v10: Real indirect Vulkan graphics pipelines (`vk.draw_indirect` ribbons & `vk.draw_indexed_indirect` mesh shards)
-            var has_ind_ribbons = len(self.frame_vfx_ribbon_strips) > 0 and self.pipe_vfx_ribbon_indirect_gfx != 0
+            var has_ribbon_verts_room = (
+                self.layout_vfx_ribbon_verts >= AAA_POST_BLOOM_BASE
+                and self.buf_post_scratch.size >= (self.layout_vfx_ribbon_verts + AAA_VFX_RIBBON_VERTS_WORDS) * 4
+            )
+            var has_ind_ribbons = (
+                (len(self.frame_vfx_ribbon_strips) > 0 or len(self.vfx_ribbon_history.trails) > 0)
+                and self.pipe_vfx_ribbon_indirect_gfx != 0
+                and has_ribbon_verts_room
+            )
             var has_ind_meshes = (
-                len(self.frame_vfx_mesh_particles) > 0
+                (len(self.frame_vfx_mesh_particles) > 0 or len(self.vfx_mesh_state.particles) > 0)
                 and self.pipe_vfx_mesh_indirect_gfx != 0
                 and self.buf_vfx_mesh_indices.vk_buffer != 0
             )
@@ -6405,7 +6441,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.set_viewport_and_scissor(cmd_slot, 0, 0, self.render_w, self.render_h, flip_y=True)
                 if has_ind_ribbons:
                     zero_push_scratch(self.push_scratch)
-                    self.push_scratch[0] = UInt32(AAA_VFX_RIBBON_VERTS_WORD)
+                    self.push_scratch[0] = UInt32(self.layout_vfx_ribbon_verts)
                     self.push_scratch[1] = UInt32(self.render_w)
                     self.push_scratch[2] = UInt32(self.render_h)
                     self.vk.bind_graphics_pipeline(cmd_slot, self.pipe_vfx_ribbon_indirect_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
@@ -6413,11 +6449,16 @@ struct FlintAaaVulkanRenderer(Movable):
                 if has_ind_meshes:
                     var num_t = gpu_particles_tile_count(self.render_w, self.render_h)
                     var mesh_inst_off = gpu_particles_mesh_insts_word_offset(ctx.max_pix, num_t)
+                    var default_mesh_scale = Float32(0.15)
+                    if len(self.frame_vfx_mesh_particles) > 0:
+                        default_mesh_scale = self.frame_vfx_mesh_particles[0].scale_start
+                    elif len(self.vfx_mesh_state.particles) > 0:
+                        default_mesh_scale = self.vfx_mesh_state.particles[0].scale_start
                     zero_push_scratch(self.push_scratch)
                     self.push_scratch[0] = UInt32(mesh_inst_off)
                     self.push_scratch[1] = UInt32(self.render_w)
                     self.push_scratch[2] = UInt32(self.render_h)
-                    self.push_scratch[3] = bitcast[DType.uint32](self.frame_vfx_mesh_particles[0].scale_start)
+                    self.push_scratch[3] = bitcast[DType.uint32](default_mesh_scale)
                     self.vk.bind_graphics_pipeline(cmd_slot, self.pipe_vfx_mesh_indirect_gfx, self.pipe_layout, self.desc_set, self.push_scratch)
                     self.vk.bind_index_buffer(cmd_slot, self.buf_vfx_mesh_indices, 0, INDEX_TYPE_UINT32)
                     self.vk.draw_indexed_indirect(cmd_slot, self.buf_post_scratch, AAA_VFX_MESH_IND_WORD * 4, 1, stride=20)
@@ -8731,11 +8772,14 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_aaa_texture(ds, BIND_AAA_DEPTH_TEX, 0, self.samp_linear_clamp, self.depth_img.view)
             if slot < len(self.nrc_desc_sets):
                 self._sync_nrc_desc_set(slot)
+            if slot < len(self.post_scratch_desc_dirty):
+                self.post_scratch_desc_dirty[slot] = False
         if len(self.tsr4_desc_sets) >= 3:
             for s_i in range(3):
                 self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_HDR, self.buf_hdr_out)
                 self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_POST, self.buf_post_scratch)
                 self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_OIT, self.buf_oit_nodes)
+        self.tsr4_post_scratch_dirty = False
         bind_hiz_mip_views_to_sets(self.vk, self.desc_sets, self.hiz_mip_views, self.hiz_mip_binding_base)
 
         self._wait_cmd_slot0()
@@ -9271,6 +9315,20 @@ struct FlintAaaVulkanRenderer(Movable):
                     if slot < len(self.desc_sets_alpha_packed):
                         self.vk.write_aaa_texture(self.desc_sets_alpha_packed[slot], BIND_AAA_BINDLESS_TEX, w[0], w[1], w[2])
             self.pending_bindless_desc_writes[slot].clear()
+        if slot < len(self.post_scratch_desc_dirty) and self.post_scratch_desc_dirty[slot] and self.buf_post_scratch.vk_buffer != 0:
+            if slot < len(self.desc_sets):
+                self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
+            if slot < len(self.desc_sets_packed):
+                self.vk.write_descriptor(self.desc_sets_packed[slot], BIND_AAA_POST_SCRATCH, self.buf_post_scratch)
+            self.post_scratch_desc_dirty[slot] = False
+        if self.tsr4_post_scratch_dirty and self.buf_post_scratch.vk_buffer != 0 and len(self.tsr4_desc_sets) >= 3:
+            for fi in range(len(self.frame_fences)):
+                if fi != slot and self.frame_fences[fi] != 0:
+                    _ = self.vk.wait(self.frame_fences[fi])
+                    self.frame_fences[fi] = 0
+            for s_i in range(3):
+                self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_POST, self.buf_post_scratch)
+            self.tsr4_post_scratch_dirty = False
         if slot < len(self.deferred_destroy_images):
             for di in range(len(self.deferred_destroy_images[slot])):
                 self.vk.destroy_image(self.deferred_destroy_images[slot][di])
@@ -13420,6 +13478,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 AAA_POST_UI_PRIMS_BASE_OFFSET + max_pix * 10,
                 FRAMES_IN_FLIGHT * AAA_UI_PRIM_REGION_WORDS,
             )
+            self.layout_vfx_ribbon_verts = ps.reserve("vfx_ribbon_verts", AAA_VFX_RIBBON_VERTS_WORDS)
             if len(self.frame_translucent_tris) > 0:
                 self.layout_kbuf_oit = ps.reserve("kbuf_oit", max_pix * KBUF_PIXEL_WORDS)
             else:
