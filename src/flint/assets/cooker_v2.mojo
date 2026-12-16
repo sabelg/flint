@@ -23,13 +23,23 @@ from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.assets.ktx2 import (
+    KTX2_TARGET_ASTC_4X4,
+    KTX2_TARGET_ETC2,
     KTX2_TARGET_NATIVE,
+    VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+    VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
     VK_FORMAT_BC5_UNORM,
     VK_FORMAT_BC6H_UFLOAT_BLOCK,
     VK_FORMAT_BC7_SRGB,
     VK_FORMAT_BC7_UNORM,
+    VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK,
+    VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+    VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
+    VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
     decode_ktx2_gpu,
     decode_ktx2_gpu_with_pool,
+    encode_astc_4x4_rgba,
+    encode_etc2_rgba,
     is_ktx2_magic,
     select_ktx2_gpu_target,
 )
@@ -73,10 +83,14 @@ from flint.assets.flpk_v3 import (
     SUB_ID_BVH8_COLLIDER,
     SUB_ID_PRIMARY_OR_TAIL,
     SUB_ID_RIG,
+    TEX_FMT_ASTC_4x4_SRGB,
+    TEX_FMT_ASTC_4x4_UNORM,
     TEX_FMT_BC5_UNORM,
     TEX_FMT_BC6H_UFLOAT,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
+    TEX_FMT_ETC2_RGBA8_SRGB,
+    TEX_FMT_ETC2_RGBA8_UNORM,
     AssetMeta,
     AssetUuid,
     FlpkBuildChunk,
@@ -989,6 +1003,11 @@ def _encode_bc5_parallel(norms: List[Vec3], w: Int, h: Int, pool_addr: Int) -> L
     return out^
 
 
+comptime COOK_TEX_BC: Int = 0
+comptime COOK_TEX_ASTC_4x4: Int = 1
+comptime COOK_TEX_ETC2: Int = 2
+
+
 def cook_png_texture_bundle_with_pool(
     png_bytes: List[UInt8],
     meta: AssetMeta,
@@ -996,10 +1015,11 @@ def cook_png_texture_bundle_with_pool(
     mut pool: JobPool,
     force_normal: Bool = False,
     ktx2_target: Int = KTX2_TARGET_NATIVE,
+    cook_tex_target: Int = COOK_TEX_BC,
 ) -> CookedAssetBundle:
-    """Parallel `JobPool`-backed PNG/JPEG/KTX2 -> BC7/BC5 mip-chain cooker (#066/#068)."""
+    """Parallel `JobPool`-backed PNG/JPEG/KTX2 -> BC7/BC5/ASTC 4x4/ETC2 mip-chain cooker (#066/#068)."""
     return _cook_png_texture_bundle_impl(
-        png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target
+        png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target, cook_tex_target
     )
 
 
@@ -1010,8 +1030,9 @@ def cook_png_texture_bundle(
     force_normal: Bool = False,
     allow_auto_pool: Bool = True,
     ktx2_target: Int = KTX2_TARGET_NATIVE,
+    cook_tex_target: Int = COOK_TEX_BC,
 ) -> CookedAssetBundle:
-    """Cooks a `.png` / `.jpg` / `.jpeg` / `.ktx2` into streamable `BC7` / `BC5` / `BC6H` mip
+    """Cooks a `.png` / `.jpg` / `.jpeg` / `.ktx2` into streamable `BC7` / `BC5` / `BC6H` / `ASTC 4x4` / `ETC2` mip
     sub-chunks (`sub_id = 0` tail + `1..15` high-res mips), parallelizing KTX2 GPU transcoding
     (`decode_ktx2_gpu_with_pool`) and BC7 (`encode_bc7_rgba_simd`)/BC5 block encoding over `JobPool` (#066/#068)."""
     if allow_auto_pool and (is_ktx2_magic(png_bytes) or len(png_bytes) >= 512):
@@ -1019,11 +1040,11 @@ def cook_png_texture_bundle(
         var n_w = min(8, max(2, default_worker_count()))
         if pool.allocate() and pool.start(n_w):
             var res = _cook_png_texture_bundle_impl(
-                png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target
+                png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target, cook_tex_target
             )
             pool.stop()
             return res^
-    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, 0, ktx2_target)
+    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, 0, ktx2_target, cook_tex_target)
 
 
 def _cook_png_texture_bundle_impl(
@@ -1033,6 +1054,7 @@ def _cook_png_texture_bundle_impl(
     force_normal: Bool,
     pool_addr: Int,
     ktx2_target: Int = KTX2_TARGET_NATIVE,
+    cook_tex_target: Int = COOK_TEX_BC,
 ) -> CookedAssetBundle:
     var bundle = CookedAssetBundle()
     bundle.uuid = meta.uuid
@@ -1042,11 +1064,14 @@ def _cook_png_texture_bundle_impl(
 
     # Fast zero-round-trip parallel KTX2 GPU mip-chain cook path (`decode_ktx2_gpu_with_pool`, #066).
     if is_ktx2_magic(png_bytes):
-        var eff_target = (
-            select_ktx2_gpu_target(supports_bc=True)
-            if ktx2_target == KTX2_TARGET_NATIVE
-            else ktx2_target
-        )
+        var eff_target = ktx2_target
+        if eff_target == KTX2_TARGET_NATIVE:
+            if cook_tex_target == COOK_TEX_ASTC_4x4:
+                eff_target = KTX2_TARGET_ASTC_4X4
+            elif cook_tex_target == COOK_TEX_ETC2:
+                eff_target = KTX2_TARGET_ETC2
+            else:
+                eff_target = select_ktx2_gpu_target(supports_bc=True)
         var gpu = (
             decode_ktx2_gpu_with_pool(
                 png_bytes,
@@ -1070,6 +1095,17 @@ def _cook_png_texture_bundle_impl(
                 direct_gpu = True
             elif gpu.vk_format == VK_FORMAT_BC6H_UFLOAT_BLOCK:
                 cooked_fmt = TEX_FMT_BC6H_UFLOAT
+                direct_gpu = True
+            elif gpu.vk_format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK or gpu.vk_format == VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+                cooked_fmt = TEX_FMT_ASTC_4x4_SRGB if meta.srgb else TEX_FMT_ASTC_4x4_UNORM
+                direct_gpu = True
+            elif (
+                gpu.vk_format == VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
+                or gpu.vk_format == VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
+                or gpu.vk_format == VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+                or gpu.vk_format == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
+            ):
+                cooked_fmt = TEX_FMT_ETC2_RGBA8_SRGB if meta.srgb else TEX_FMT_ETC2_RGBA8_UNORM
                 direct_gpu = True
             if direct_gpu:
                 var mips_k = List[List[UInt8]](capacity=min(15, len(gpu.mips)))
@@ -1124,6 +1160,30 @@ def _cook_png_texture_bundle_impl(
             ch = ds[2]
         var tf = min(max(0, len(mips) - 1), meta.tail_first_mip)
         var tail_slab = encode_texture_tail_slab(img.width, img.height, TEX_FMT_BC5_UNORM, tf, mips)
+        bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_PRIMARY_OR_TAIL, ASSET_KIND_TEXTURE, tail_slab^, comp_mode))
+        for m in range(tf):
+            var mcopy = mips[m].copy()
+            bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, mip_to_sub_id(m), ASSET_KIND_TEXTURE, mcopy^, comp_mode))
+    elif cook_tex_target == COOK_TEX_ASTC_4x4 or cook_tex_target == COOK_TEX_ETC2:
+        var cur_px = img.pixels.copy()
+        while len(mips) < 15:
+            if cook_tex_target == COOK_TEX_ASTC_4x4:
+                mips.append(encode_astc_4x4_rgba(cur_px, cw, ch))
+            else:
+                mips.append(encode_etc2_rgba(cur_px, cw, ch))
+            if (not meta.generate_mips) or (cw <= 4 and ch <= 4):
+                break
+            var ds = _downsample_argb_2x_srgb(cur_px, cw, ch) if meta.srgb else downsample_argb_2x(cur_px, cw, ch)
+            cur_px = ds[0].copy()
+            cw = ds[1]
+            ch = ds[2]
+        var fmt = (
+            (TEX_FMT_ASTC_4x4_SRGB if meta.srgb else TEX_FMT_ASTC_4x4_UNORM)
+            if cook_tex_target == COOK_TEX_ASTC_4x4
+            else (TEX_FMT_ETC2_RGBA8_SRGB if meta.srgb else TEX_FMT_ETC2_RGBA8_UNORM)
+        )
+        var tf = min(max(0, len(mips) - 1), meta.tail_first_mip)
+        var tail_slab = encode_texture_tail_slab(img.width, img.height, fmt, tf, mips)
         bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_PRIMARY_OR_TAIL, ASSET_KIND_TEXTURE, tail_slab^, comp_mode))
         for m in range(tf):
             var mcopy = mips[m].copy()

@@ -196,17 +196,32 @@ struct NativeMesh(Copyable, Movable):
     var emissive_strength: Float32
     var clearcoat: Float32
     var clearcoat_roughness: Float32
+    var clearcoat_texture: Int
+    var clearcoat_roughness_texture: Int
+    var clearcoat_normal_texture: Int
     var specular_factor: Float32
+    var specular_color_factor: Vec3
+    var specular_texture: Int
+    var specular_color_texture: Int
     var iridescence: Float32
     var iridescence_thickness_nm: Float32
     var iridescence_ior: Float32
+    var iridescence_texture: Int
+    var iridescence_thickness_texture: Int
     var sheen_color: Vec3
     var sheen_roughness: Float32
+    var sheen_color_texture: Int
+    var sheen_roughness_texture: Int
     var transmission_factor: Float32
+    var transmission_texture: Int
     var ior: Float32
     var volume_thickness: Float32
+    var thickness_texture: Int
     var volume_attenuation_distance: Float32
     var volume_attenuation_color: Vec3
+    var anisotropy_strength: Float32
+    var anisotropy_rotation: Float32
+    var anisotropy_texture: Int
     var unlit: Bool
     var skin: Int
     var alpha_mode: Int
@@ -258,17 +273,32 @@ struct NativeMesh(Copyable, Movable):
         self.emissive_strength = 0
         self.clearcoat = 0.0
         self.clearcoat_roughness = 0.08
+        self.clearcoat_texture = -1
+        self.clearcoat_roughness_texture = -1
+        self.clearcoat_normal_texture = -1
         self.specular_factor = 1.0
+        self.specular_color_factor = Vec3(1.0, 1.0, 1.0)
+        self.specular_texture = -1
+        self.specular_color_texture = -1
         self.iridescence = 0.0
         self.iridescence_thickness_nm = 380.0
         self.iridescence_ior = 1.65
+        self.iridescence_texture = -1
+        self.iridescence_thickness_texture = -1
         self.sheen_color = Vec3(0.0, 0.0, 0.0)
         self.sheen_roughness = 0.5
+        self.sheen_color_texture = -1
+        self.sheen_roughness_texture = -1
         self.transmission_factor = 0.0
+        self.transmission_texture = -1
         self.ior = 1.5
         self.volume_thickness = 0.0
+        self.thickness_texture = -1
         self.volume_attenuation_distance = 0.0
         self.volume_attenuation_color = Vec3(1.0, 1.0, 1.0)
+        self.anisotropy_strength = 0.0
+        self.anisotropy_rotation = 0.0
+        self.anisotropy_texture = -1
         self.unlit = False
         self.skin = -1
         self.alpha_mode = 0

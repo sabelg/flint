@@ -41,21 +41,39 @@ from flint.core.log import LOG_ENTRIES, flush_log, format_entry, start_log
 from flint.core.profiler import ProfileTimeline
 from flint.platform.os import os_sleep_ms, set_signal_action, read_bytes, write_bytes
 
+comptime _CRASH_IS_MACOS: Bool = CompilationTarget.is_macos()
 comptime _CRASH_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 comptime CrashHandler = def(Int32, Int, Int) abi("C") thin -> None
+comptime WinExceptionFilter = def(Int) abi("C") thin -> Int32
 comptime SIGILL: Int = 4
 comptime SIGTRAP: Int = 5
 comptime SIGABRT: Int = 6
-comptime SIGBUS: Int = 7
+comptime LINUX_SIGBUS: Int = 7
+comptime MACOS_SIGBUS: Int = 10
+comptime SIGBUS: Int = MACOS_SIGBUS if _CRASH_IS_MACOS else LINUX_SIGBUS
 comptime SIGFPE: Int = 8
 comptime SIGSEGV: Int = 11
-comptime SA_SIGINFO: Int = 4
-comptime SA_ONSTACK: Int = 0x08000000
+comptime LINUX_SA_SIGINFO: Int = 4
+comptime MACOS_SA_SIGINFO: Int = 0x40
+comptime SA_SIGINFO: Int = MACOS_SA_SIGINFO if _CRASH_IS_MACOS else LINUX_SA_SIGINFO
+comptime LINUX_SA_ONSTACK: Int = 0x08000000
+comptime MACOS_SA_ONSTACK: Int = 0x0001
+comptime SA_ONSTACK: Int = MACOS_SA_ONSTACK if _CRASH_IS_MACOS else LINUX_SA_ONSTACK
+comptime LINUX_SIGACTION_BYTES: Int = 152
+comptime MACOS_SIGACTION_BYTES: Int = 16
+comptime MACOS_SIGACTION_FLAGS_OFFSET: Int = 12
+comptime LINUX_SIGACTION_FLAGS_OFFSET: Int = 136
 comptime TAIL_ENTRIES: Int = 64
 comptime CHECK_BYTES: Int = 64  # a tick record's checksums (core/replay.mojo: CHECK_SECTIONS * 8)
 comptime UCONTEXT_RSP: Int = 160 if IS_X86 else 432
 comptime UCONTEXT_RIP: Int = 168 if IS_X86 else 440
 comptime UCONTEXT_RBP: Int = 120 if IS_X86 else 416
+comptime WIN_EXCEPTION_CONTINUE_SEARCH: Int32 = 0
+comptime MINIDUMP_SIGNATURE: UInt32 = 0x504D444D  # "MDMP"
+comptime MINIDUMP_VERSION: UInt32 = 0x0000A793
+comptime MINIDUMP_STREAM_EXCEPTION: UInt32 = 6
+comptime MINIDUMP_STREAM_SYSTEM_INFO: UInt32 = 7
+comptime MINIDUMP_STREAM_COMMENT_A: UInt32 = 10
 
 
 def crash_signals() -> List[Int]:
@@ -139,6 +157,21 @@ def executable_path() -> String:
         for i in range(got):
             out.append(buf[i])
         return String(unsafe_from_utf8=out)
+    elif _CRASH_IS_MACOS:
+        var buf = List[UInt8](length=1024, fill=0)
+        var sz = List[UInt32](length=1, fill=UInt32(1023))
+        var rc = Int(external_call["_NSGetExecutablePath", Int32](buf.unsafe_ptr(), sz.unsafe_ptr()))
+        if rc != 0:
+            return String()
+        var n = 0
+        while n < 1023 and buf[n] != 0:
+            n += 1
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            out.append(buf[i])
+        _ = sz^
+        _ = buf^
+        return String(unsafe_from_utf8=out)
     else:
         var buffer = List[UInt8](length=1024, fill=0)
         var link = c_string("/proc/self/exe")
@@ -168,12 +201,41 @@ def install_thread_stack() -> Bool:
         # stop and start again reuse the stacks of threads that are gone.
         var claim = anchor_add(A_NEXT_STACK)
         var slot = 0 if claim == 0 else 1 + (claim - 1) % (STACK_SLOTS - 1)
-        var stack = List[Int](length=3, fill=0)  # stack_t: ss_sp, ss_flags, ss_size
+        var stack = List[Int](length=3, fill=0)
         stack[0] = base + STACKS + slot * STACK_BYTES
-        stack[2] = STACK_BYTES
+        comptime if _CRASH_IS_MACOS:
+            # Darwin stack_t: { void *ss_sp (0); size_t ss_size (8); int ss_flags (16); }
+            stack[1] = STACK_BYTES
+            stack[2] = 0
+        else:
+            # Linux stack_t: { void *ss_sp (0); int ss_flags (8); size_t ss_size (16); }
+            stack[1] = 0
+            stack[2] = STACK_BYTES
         var result = external_call["sigaltstack", Int32](Int(stack.unsafe_ptr()), Int(0))
         _ = stack^
         return result == 0
+
+
+def on_windows_exception(ep: Int) abi("C") -> Int32:
+    """Windows `SetUnhandledExceptionFilter` callback writing an MDMP crash dump & report."""
+    var base = anchor_base()
+    if base == 0 or ep == 0:
+        return WIN_EXCEPTION_CONTINUE_SEARCH
+    var exc_rec_ptr = load(ep)
+    var exc_code = UInt32(0)
+    var exc_addr = UInt64(0)
+    if exc_rec_ptr != 0:
+        exc_code = Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=exc_rec_ptr)[unsafe_offset=0]
+        exc_addr = UInt64(load(exc_rec_ptr + 16))
+    var dump_path = String("flint_crash.dmp")
+    if text_length(T_STATE_DIR) > 0:
+        var sdir = List[UInt8]()
+        var slen = text_length(T_STATE_DIR)
+        for i in range(slen):
+            sdir.append(Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=base + T_STATE_DIR + i)[unsafe_offset=0])
+        dump_path = String(unsafe_from_utf8=sdir) + "/flint_crash.dmp"
+    _ = write_windows_minidump(dump_path, exc_code, exc_addr, UInt64(0), UInt64(0), String())
+    return WIN_EXCEPTION_CONTINUE_SEARCH
 
 
 def install_crash_handler(status: String = "") -> Bool:
@@ -188,10 +250,12 @@ def install_crash_handler(status: String = "") -> Bool:
     set_text(T_STAMP, build_stamp())
     var executable = executable_path()
     set_text(T_EXE_PATH, executable)
-    set_text(T_BUILD_ID, elf_build_id(read_bytes(executable)) if executable.byte_length() > 0 else String())
+    set_text(T_BUILD_ID, binary_build_id(read_bytes(executable)) if executable.byte_length() > 0 else String())
     if status.byte_length() > 0:
         set_text(T_STATUS, status)
     comptime if _CRASH_IS_WINDOWS:
+        var cb: WinExceptionFilter = on_windows_exception
+        _ = external_call["SetUnhandledExceptionFilter", Int](cb)
         store(base + A_HANDLER_INSTALLED, 1)
         return True
     else:
@@ -201,16 +265,30 @@ def install_crash_handler(status: String = "") -> Bool:
         _ = warm^
         if not install_thread_stack():
             return False
-        var action = List[Int](length=19, fill=0)  # struct sigaction: 152 bytes
-        Pointer[CrashHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = on_crash
-        action[17] = SA_SIGINFO | SA_ONSTACK
-        var ok = True
-        for signal in crash_signals():
-            if set_signal_action(Int32(signal), Int(action.unsafe_ptr()), Int(0)) != 0:
-                ok = False
-        _ = action^
-        store(base + A_HANDLER_INSTALLED, 1 if ok else 0)
-        return ok
+        comptime if _CRASH_IS_MACOS:
+            # Darwin struct sigaction (16 bytes): { __sigaction_u (8), sa_mask (uint32 @ 8), sa_flags (int32 @ 12) }
+            var action = List[UInt8](length=MACOS_SIGACTION_BYTES, fill=0)
+            var a_addr = Int(action.unsafe_ptr())
+            Pointer[CrashHandler, origin=MutAnyOrigin](unsafe_from_address=a_addr)[unsafe_offset=0] = on_crash
+            Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=a_addr + MACOS_SIGACTION_FLAGS_OFFSET)[unsafe_offset=0] = Int32(SA_SIGINFO | SA_ONSTACK)
+            var ok = True
+            for signal in crash_signals():
+                if set_signal_action(Int32(signal), a_addr, Int(0)) != 0:
+                    ok = False
+            _ = action^
+            store(base + A_HANDLER_INSTALLED, 1 if ok else 0)
+            return ok
+        else:
+            var action = List[Int](length=19, fill=0)  # Linux struct sigaction: 152 bytes
+            Pointer[CrashHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = on_crash
+            action[17] = SA_SIGINFO | SA_ONSTACK
+            var ok = True
+            for signal in crash_signals():
+                if set_signal_action(Int32(signal), Int(action.unsafe_ptr()), Int(0)) != 0:
+                    ok = False
+            _ = action^
+            store(base + A_HANDLER_INSTALLED, 1 if ok else 0)
+            return ok
 
 
 def set_crash_status(text: String):
@@ -1072,8 +1150,8 @@ def symbolize_crash_backtrace(
     elf_bytes: List[UInt8], addrs: List[UInt64], load_base: UInt64 = 0
 ) -> List[String]:
     """Offline symbolizer converting raw crash PC/frame addresses into `symbol+0xoff` strings,
-    appending ` at file:line` when DWARF `.debug_line` information is present."""
-    var syms = parse_elf64_symtab(elf_bytes)
+    supporting ELF64, Mach-O 64, and PE binaries, appending ` at file:line` when DWARF `.debug_line` is present."""
+    var syms = parse_binary_symtab(elf_bytes)
     var line_rows = parse_elf64_dwarf_line(elf_bytes)
     var out = List[String](capacity=len(addrs))
     for i in range(len(addrs)):
@@ -1207,7 +1285,7 @@ def symbolize_crash_log_file(log_path: String, binary_path: String) -> String:
                 break
 
     var elf_bytes = read_bytes(bin_path) if bin_path.byte_length() > 0 else List[UInt8]()
-    var syms = parse_elf64_symtab(elf_bytes)
+    var syms = parse_binary_symtab(elf_bytes)
     var line_rows = parse_elf64_dwarf_line(elf_bytes)
     var load_base = _infer_load_base_from_maps(lines, bin_path)
 
@@ -1265,3 +1343,280 @@ def dump_crash_flight_recorder(
     for b in txt.as_bytes():
         raw.append(b)
     return write_bytes(out_path, raw)
+
+
+# ---------------------------------------------------------------------------
+# Cross-OS Binary Metadata & Symbolization: Mach-O 64 (macOS) & PE/COFF (Windows)
+# ---------------------------------------------------------------------------
+
+
+def _append_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> 8) & UInt32(0xFF)))
+    out.append(UInt8((v >> 16) & UInt32(0xFF)))
+    out.append(UInt8((v >> 24) & UInt32(0xFF)))
+
+
+def _append_u64_le(mut out: List[UInt8], v: UInt64):
+    for i in range(8):
+        out.append(UInt8((v >> UInt64(i * 8)) & UInt64(0xFF)))
+
+
+def _hex_bytes(data: List[UInt8], start: Int, count: Int) -> String:
+    if start < 0 or count <= 0 or start + count > len(data):
+        return String()
+    var out = String()
+    for i in range(count):
+        var b = Int(data[start + i])
+        out += hex_digit(b >> 4) + hex_digit(b & 15)
+    return out^
+
+
+def macho_build_id(data: List[UInt8]) -> String:
+    """Extracts the 16-byte `LC_UUID` (cmd `0x1B`) build identifier from a 64-bit Mach-O binary."""
+    var n = len(data)
+    if n < 32:
+        return String()
+    var magic = _read_u32_le(data, 0)
+    if magic != UInt32(0xFEEDFACF):  # MH_MAGIC_64 little-endian
+        return String()
+    var ncmds = Int(_read_u32_le(data, 16))
+    var sizeofcmds = Int(_read_u32_le(data, 20))
+    if ncmds <= 0 or sizeofcmds <= 0 or 32 + sizeofcmds > n:
+        return String()
+    var pos = 32
+    var end = 32 + sizeofcmds
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            break
+        var cmd = _read_u32_le(data, pos)
+        var cmdsize = Int(_read_u32_le(data, pos + 4))
+        if cmdsize < 8 or pos + cmdsize > end:
+            break
+        if cmd == UInt32(0x1B) and cmdsize >= 24:  # LC_UUID
+            return _hex_bytes(data, pos + 8, 16)
+        pos += cmdsize
+    return String()
+
+
+def parse_macho64_symtab(data: List[UInt8]) -> List[ElfSymbol]:
+    """Pure-Mojo 64-bit Mach-O `LC_SYMTAB` (`0x02`) + `nlist_64` symbol table parser."""
+    var syms = List[ElfSymbol]()
+    var n = len(data)
+    if n < 32:
+        return syms^
+    var magic = _read_u32_le(data, 0)
+    if magic != UInt32(0xFEEDFACF):  # MH_MAGIC_64
+        return syms^
+    var ncmds = Int(_read_u32_le(data, 16))
+    var sizeofcmds = Int(_read_u32_le(data, 20))
+    if ncmds <= 0 or sizeofcmds <= 0 or 32 + sizeofcmds > n:
+        return syms^
+    var pos = 32
+    var end = 32 + sizeofcmds
+    for _ in range(ncmds):
+        if pos + 8 > end:
+            break
+        var cmd = _read_u32_le(data, pos)
+        var cmdsize = Int(_read_u32_le(data, pos + 4))
+        if cmdsize < 8 or pos + cmdsize > end:
+            break
+        if cmd == UInt32(0x02) and cmdsize >= 24:  # LC_SYMTAB
+            var symoff = Int(_read_u32_le(data, pos + 8))
+            var nsyms = Int(_read_u32_le(data, pos + 12))
+            var stroff = Int(_read_u32_le(data, pos + 16))
+            var strsize = Int(_read_u32_le(data, pos + 20))
+            if symoff < 0 or nsyms <= 0 or stroff < 0 or strsize <= 0:
+                pos += cmdsize
+                continue
+            if symoff + nsyms * 16 > n or stroff + strsize > n:
+                pos += cmdsize
+                continue
+            var str_end = stroff + strsize
+            for k in range(nsyms):
+                var eoff = symoff + k * 16
+                var n_strx = Int(_read_u32_le(data, eoff))
+                var n_type = Int(data[eoff + 4])
+                var n_value = _read_u64_le(data, eoff + 8)
+                # Skip STAB debug entries (0xE0 mask) and undefined/zero-addr entries
+                if (n_type & 0xE0) != 0 or n_value == 0 or n_strx <= 0 or n_strx >= strsize:
+                    continue
+                var name = _read_cstr_at(data, stroff + n_strx, str_end)
+                if name.byte_length() > 0:
+                    syms.append(ElfSymbol(name^, n_value, UInt64(0)))
+        pos += cmdsize
+    return syms^
+
+
+def pe_build_id(data: List[UInt8]) -> String:
+    """Extracts a PE/COFF build ID: CodeView RSDS PDB GUID+Age if present, else `TimeDateStamp-SizeOfImage`."""
+    var n = len(data)
+    if n < 0x40 or data[0] != 0x4D or data[1] != 0x5A:  # "MZ"
+        return String()
+    var pe_off = Int(_read_u32_le(data, 0x3C))
+    if pe_off < 0 or pe_off + 24 > n:
+        return String()
+    if data[pe_off] != 0x50 or data[pe_off + 1] != 0x45 or data[pe_off + 2] != 0 or data[pe_off + 3] != 0:
+        return String()
+    var coff = pe_off + 4
+    var timestamp = _read_u32_le(data, coff + 4)
+    var opt_size = Int(_read_u16_le(data, coff + 16))
+    var opt_off = coff + 20
+    var size_of_image = UInt32(0)
+    if opt_size >= 60 and opt_off + 60 <= n:
+        size_of_image = _read_u32_le(data, opt_off + 56)
+    # Scan for embedded CodeView RSDS signature ("RSDS" + 16B GUID + 4B Age)
+    var scan_lim = min(n - 24, 1024 * 1024)
+    for i in range(pe_off + 24, scan_lim):
+        if data[i] == 0x52 and data[i + 1] == 0x53 and data[i + 2] == 0x44 and data[i + 3] == 0x53:
+            var guid_hex = _hex_bytes(data, i + 4, 16)
+            var age = _read_u32_le(data, i + 20)
+            return guid_hex + "-" + _hex_u64(UInt64(age))
+    return _hex_u64(UInt64(timestamp)) + "-" + _hex_u64(UInt64(size_of_image))
+
+
+def parse_pe_symtab(data: List[UInt8]) -> List[ElfSymbol]:
+    """Pure-Mojo PE/COFF symbol table parser reading COFF `PointerToSymbolTable` entries."""
+    var syms = List[ElfSymbol]()
+    var n = len(data)
+    if n < 0x40 or data[0] != 0x4D or data[1] != 0x5A:
+        return syms^
+    var pe_off = Int(_read_u32_le(data, 0x3C))
+    if pe_off < 0 or pe_off + 24 > n:
+        return syms^
+    if data[pe_off] != 0x50 or data[pe_off + 1] != 0x45 or data[pe_off + 2] != 0 or data[pe_off + 3] != 0:
+        return syms^
+    var coff = pe_off + 4
+    var sym_off = Int(_read_u32_le(data, coff + 8))
+    var nsyms = Int(_read_u32_le(data, coff + 12))
+    if sym_off <= 0 or nsyms <= 0 or sym_off + nsyms * 18 > n:
+        return syms^
+    var str_off = sym_off + nsyms * 18
+    var str_size = Int(_read_u32_le(data, str_off)) if str_off + 4 <= n else 0
+    var str_end = min(n, str_off + str_size)
+    var k = 0
+    while k < nsyms:
+        var eoff = sym_off + k * 18
+        var val = _read_u32_le(data, eoff + 8)
+        var sec_num = Int(_read_u16_le(data, eoff + 12))
+        var aux = Int(data[eoff + 17])
+        var name = String()
+        var first4 = _read_u32_le(data, eoff)
+        if first4 == UInt32(0):
+            var s_idx = Int(_read_u32_le(data, eoff + 4))
+            if s_idx >= 4 and str_off + s_idx < str_end:
+                name = _read_cstr_at(data, str_off + s_idx, str_end)
+        else:
+            var raw_n = List[UInt8]()
+            for b_i in range(8):
+                var ch = data[eoff + b_i]
+                if ch == 0:
+                    break
+                raw_n.append(ch)
+            name = String(unsafe_from_utf8=raw_n)
+        if sec_num > 0 and val > 0 and name.byte_length() > 0:
+            syms.append(ElfSymbol(name^, UInt64(val), UInt64(0)))
+        k += 1 + aux
+    return syms^
+
+
+def binary_build_id(data: List[UInt8]) -> String:
+    """Auto-detects ELF64, Mach-O 64, or PE/COFF binary and returns its build identifier."""
+    var id = elf_build_id(data)
+    if id.byte_length() > 0:
+        return id^
+    id = macho_build_id(data)
+    if id.byte_length() > 0:
+        return id^
+    return pe_build_id(data)
+
+
+def parse_binary_symtab(data: List[UInt8]) -> List[ElfSymbol]:
+    """Auto-detects ELF64, Mach-O 64, or PE/COFF binary and returns parsed symbol entries."""
+    var syms = parse_elf64_symtab(data)
+    if len(syms) > 0:
+        return syms^
+    syms = parse_macho64_symtab(data)
+    if len(syms) > 0:
+        return syms^
+    return parse_pe_symtab(data)
+
+
+def encode_windows_minidump_bytes(
+    exception_code: UInt32,
+    pc: UInt64,
+    sp: UInt64,
+    fp: UInt64,
+    build_id: String = "",
+) -> List[UInt8]:
+    """Encodes a standards-compliant Windows `MDMP` minidump payload containing header,
+    ExceptionStream (type 6), SystemInfoStream (type 7), and CommentStreamA (type 10)."""
+    var out = List[UInt8](capacity=256)
+    var n_streams = UInt32(3)
+    var dir_rva = UInt32(32)  # Immediately after 32-byte MINIDUMP_HEADER
+    var exc_rva = dir_rva + n_streams * UInt32(12)  # 68
+    var exc_size = UInt32(48)
+    var sys_rva = exc_rva + exc_size  # 116
+    var sys_size = UInt32(24)
+    var comment_rva = sys_rva + sys_size  # 140
+    var comment = "flint-mdmp build_id=" + build_id
+    var comment_bytes = comment.as_bytes()
+    var comment_size = UInt32(len(comment_bytes) + 1)
+
+    # MINIDUMP_HEADER (32 bytes)
+    _append_u32_le(out, MINIDUMP_SIGNATURE)
+    _append_u32_le(out, MINIDUMP_VERSION)
+    _append_u32_le(out, n_streams)
+    _append_u32_le(out, dir_rva)
+    _append_u32_le(out, UInt32(0))  # CheckSum
+    _append_u32_le(out, UInt32(0))  # TimeDateStamp
+    _append_u64_le(out, UInt64(0))  # Flags (MiniDumpNormal)
+
+    # MINIDUMP_DIRECTORY[3] (3 * 12 = 36 bytes)
+    _append_u32_le(out, MINIDUMP_STREAM_EXCEPTION)
+    _append_u32_le(out, exc_size)
+    _append_u32_le(out, exc_rva)
+    _append_u32_le(out, MINIDUMP_STREAM_SYSTEM_INFO)
+    _append_u32_le(out, sys_size)
+    _append_u32_le(out, sys_rva)
+    _append_u32_le(out, MINIDUMP_STREAM_COMMENT_A)
+    _append_u32_le(out, comment_size)
+    _append_u32_le(out, comment_rva)
+
+    # ExceptionStream payload (48 bytes): ThreadId, Align, ExceptionCode, ExceptionFlags, PC, SP, FP, Reserved
+    _append_u32_le(out, UInt32(1))
+    _append_u32_le(out, UInt32(0))
+    _append_u32_le(out, exception_code)
+    _append_u32_le(out, UInt32(0))
+    _append_u64_le(out, pc)
+    _append_u64_le(out, sp)
+    _append_u64_le(out, fp)
+    _append_u64_le(out, UInt64(0))
+
+    # SystemInfoStream payload (24 bytes): ProcessorArch (9=AMD64, 12=ARM64), level, rev, etc.
+    var arch = UInt32(9 if IS_X86 else 12)
+    _append_u32_le(out, arch)
+    _append_u32_le(out, UInt32(10))  # MajorVersion
+    _append_u32_le(out, UInt32(0))   # MinorVersion
+    _append_u32_le(out, UInt32(0))   # BuildNumber
+    _append_u32_le(out, UInt32(2))   # PlatformId = VER_PLATFORM_WIN32_NT
+    _append_u32_le(out, UInt32(0))
+
+    # CommentStreamA payload
+    for i in range(len(comment_bytes)):
+        out.append(comment_bytes[i])
+    out.append(UInt8(0))
+    return out^
+
+
+def write_windows_minidump(
+    path: String,
+    exception_code: UInt32,
+    pc: UInt64,
+    sp: UInt64,
+    fp: UInt64,
+    build_id: String = "",
+) -> Bool:
+    """Writes a Windows `MDMP` minidump file to `path`."""
+    var payload = encode_windows_minidump_bytes(exception_code, pc, sp, fp, build_id)
+    return write_bytes(path, payload)

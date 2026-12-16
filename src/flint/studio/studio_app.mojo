@@ -255,6 +255,7 @@ from flint.scene.scene import (
     Scene,
     duplicate_entities,
     load_flprefab_file,
+    save_flprefab_file,
 )
 from flint.scene.transform_hierarchy import (
     Children,
@@ -1195,6 +1196,9 @@ struct FlintStudioState(Movable):
     var welcome_open: Bool
     var rename_focus_requested: Bool
     var last_prefab_entry: String
+    var prefab_edit_active: Bool
+    var prefab_edit_path: String
+    var prefab_edit_return_scene_blob: List[UInt8]
     var next_editor_id: UInt64
     var autosave_interval_sec: Float32
     """Seconds of dirty editing between autosaves (0 disables)."""
@@ -1669,6 +1673,9 @@ struct FlintStudioState(Movable):
         self.welcome_open = False
         self.rename_focus_requested = False
         self.last_prefab_entry = ""
+        self.prefab_edit_active = False
+        self.prefab_edit_path = String("")
+        self.prefab_edit_return_scene_blob = List[UInt8]()
         self._saved_tx_id = UInt64(0)
         self.next_editor_id = UInt64(1)
         self.autosave_interval_sec = Float32(120.0)
@@ -7065,7 +7072,7 @@ struct FlintStudioState(Movable):
         elif not self._rmb_fly_active and input.mouse_pressed(1) and not mouse_captured and not alt_down:
             self._rmb_fly_active = True  # Alt+RMB is dolly, not fly
         var rmb_fly = self._rmb_fly_active
-        if not rmb_fly and not kbd_captured and not in_play:
+        if not rmb_fly and not kbd_captured and self.gizmo_interactive_allowed():
             if self.input_map.just_pressed("gizmo_translate"):
                 self.gizmo_mode = GIZMO_MODE_TRANSLATE
             if self.input_map.just_pressed("gizmo_rotate"):
@@ -7078,7 +7085,7 @@ struct FlintStudioState(Movable):
                 self.snap_enabled = not self.snap_enabled
                 self.push_toast("Grid snap on" if self.snap_enabled else "Grid snap off", 0, 1.2)
             # Viewport Brush hotkeys: B (toggle brush), [ / ] (radius), Alt (SDF subtractive)
-            if input.key_pressed(66) and not ctrl_down and not alt_down:
+            if (not in_play) and input.key_pressed(66) and not ctrl_down and not alt_down:
                 if not self.app.resources.has[BrushToolState]():
                     self.app.insert_resource(BrushToolState())
                 var b_hot = self.app.resources.get_ptr_mut[BrushToolState]()
@@ -10711,10 +10718,14 @@ struct FlintStudioState(Movable):
 
     # ---- Viewport gizmo drag controller (host feeds mouse in physical pixels) ----
 
+    def gizmo_interactive_allowed(self) -> Bool:
+        """True when 3D viewport gizmo manipulation is permitted: edit mode, PIE paused, or PIE camera ejected."""
+        return (self.pie.mode != PIE_PLAYING) or self.pie_camera_ejected
+
     def gizmo_pick(self, mx: Float32, my: Float32) -> Int:
         """The gizmo handle under the mouse, delegated to `viewport_ctrl.gizmo`."""
         var piv = self.selection_gizmo_pivot()
-        if not piv[0] or self.pie.mode != PIE_STOPPED or self.gizmo_mode == GIZMO_MODE_SELECT:
+        if not piv[0] or (not self.gizmo_interactive_allowed()) or self.gizmo_mode == GIZMO_MODE_SELECT:
             return GIZMO_AXIS_NONE
         var cam = StudioCameraState(
             self.cam_pos,
@@ -10779,7 +10790,7 @@ struct FlintStudioState(Movable):
     def gizmo_drag_update(mut self, mx: Float32, my: Float32) -> Bool:
         if not self.viewport_ctrl.gizmo.dragging or len(self.viewport_ctrl.gizmo.snaps) == 0:
             return False
-        if self.gizmo_mode != self.viewport_ctrl.gizmo.drag_mode or self.pie.mode != PIE_STOPPED:
+        if self.gizmo_mode != self.viewport_ctrl.gizmo.drag_mode or (not self.gizmo_interactive_allowed()):
             self.gizmo_drag_cancel()
             return False
         var cam = StudioCameraState(
@@ -11802,6 +11813,344 @@ struct FlintStudioState(Movable):
             GIZMO_MODE_TRANSLATE,
             coalesce_key=coalesce_key,
         )
+
+    def bulk_rotate_selected(mut self, delta_euler_deg: Vec3, coalesce_key: UInt64 = 0) -> Bool:
+        """Applies a bulk Euler-degree rotation delta around the selection pivot with undo support."""
+        var snaps = self.capture_selected_transforms()
+        if len(snaps) == 0:
+            return False
+        var piv = self.selection_gizmo_pivot()
+        var deg2rad = PI / Float32(180.0)
+        var qx = Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), delta_euler_deg.x * deg2rad)
+        var qy = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), delta_euler_deg.y * deg2rad)
+        var qz = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), delta_euler_deg.z * deg2rad)
+        var dq = qy.multiply(qx).multiply(qz).normalized()
+        return self.apply_gizmo_drag_selected(
+            snaps,
+            piv[1],
+            Vec3(),
+            dq,
+            Vec3(1.0, 1.0, 1.0),
+            GIZMO_MODE_ROTATE,
+            coalesce_key=coalesce_key,
+        )
+
+    def bulk_scale_selected(mut self, scale_factor: Vec3, coalesce_key: UInt64 = 0) -> Bool:
+        """Applies a bulk multiplicative scale factor across selected entities with undo support."""
+        var snaps = self.capture_selected_transforms()
+        if len(snaps) == 0:
+            return False
+        var piv = self.selection_gizmo_pivot()
+        return self.apply_gizmo_drag_selected(
+            snaps,
+            piv[1],
+            Vec3(),
+            Quat(0.0, 0.0, 0.0, 1.0),
+            scale_factor,
+            GIZMO_MODE_SCALE,
+            coalesce_key=coalesce_key,
+        )
+
+    def compute_selection_mixed_flags(self) -> Tuple[Bool, Bool, Bool, Bool, Bool, Bool, Bool]:
+        """Returns `(mixed_pos, mixed_rot, mixed_scale, mixed_color, mixed_roughness, mixed_metallic, mixed_visible)`
+        across `selected_entity_ids` so the multi-entity Inspector renders `—` for differing fields."""
+        var alive_ids = List[Int]()
+        for i in range(len(self.selected_entity_ids)):
+            var eid = self.selected_entity_ids[i]
+            if self.is_alive_id(eid):
+                alive_ids.append(eid)
+        if len(alive_ids) <= 1:
+            return (False, False, False, False, False, False, False)
+        ref a = self.entities[alive_ids[0]]
+        var m_pos = False
+        var m_rot = False
+        var m_scl = False
+        var m_col = False
+        var m_rgh = False
+        var m_met = False
+        var m_vis = False
+        var eps = Float32(1.0e-3)
+        for i in range(1, len(alive_ids)):
+            ref b = self.entities[alive_ids[i]]
+            if (a.translation - b.translation).length() > eps:
+                m_pos = True
+            var qdot = abs(a.rotation.x * b.rotation.x + a.rotation.y * b.rotation.y + a.rotation.z * b.rotation.z + a.rotation.w * b.rotation.w)
+            if qdot < Float32(0.9999):
+                m_rot = True
+            if (a.scale - b.scale).length() > eps:
+                m_scl = True
+            if (a.base_color - b.base_color).length() > eps:
+                m_col = True
+            if abs(a.roughness - b.roughness) > eps:
+                m_rgh = True
+            if abs(a.metallic - b.metallic) > eps:
+                m_met = True
+            if a.visible != b.visible:
+                m_vis = True
+        return (m_pos, m_rot, m_scl, m_col, m_rgh, m_met, m_vis)
+
+    # ---- Complete Prefab Workflow (Create / Edit Stage / Apply / Revert / Unpack) ----
+
+    def _resolve_prefab_disk_path(self, ref_or_path: String) -> String:
+        if ref_or_path.byte_length() == 0:
+            return String("")
+        if ref_or_path.startswith("/"):
+            return ref_or_path
+        if self.project_root.byte_length() > 0:
+            return self.project_root + "/" + ref_or_path
+        return ref_or_path
+
+    def _prefab_rel_ref(self, path_or_rel: String, pname: String) -> AssetRef:
+        var rel = path_or_rel
+        if self.project_root.byte_length() > 0 and rel.startswith(self.project_root + "/"):
+            var stripped = String(rel[byte = self.project_root.byte_length() + 1 :])
+            rel = stripped^
+        var r = AssetRef.from_path(rel)
+        if r.rel_path.byte_length() == 0:
+            r = AssetRef.from_path("assets/prefabs/" + pname + ".flprefab")
+        return r^
+
+    def create_prefab_from_selection(
+        mut self,
+        out_path: String = "",
+        prefab_name: String = "",
+    ) -> Tuple[Bool, String]:
+        """Creates a `.flprefab` asset from the current selection hierarchy and links instances via `PrefabInstanceComponent`."""
+        self._normalize_selection_from_primary()
+        var sel = List[Int]()
+        for i in range(len(self.selected_entity_ids)):
+            var eid = self.selected_entity_ids[i]
+            if self.is_alive_id(eid):
+                sel.append(eid)
+        if len(sel) == 0:
+            return (False, String(""))
+        var root_eid = self.selected_entity_id if self.is_alive_id(self.selected_entity_id) else sel[0]
+        var pname = prefab_name if prefab_name.byte_length() > 0 else self.entities[root_eid].name
+        if pname.byte_length() == 0:
+            pname = String("Prefab")
+        var pf = Prefab(pname)
+        var eid_to_slot = Dict[Int, Int]()
+        for i in range(len(sel)):
+            var eid = sel[i]
+            var pslot = -1
+            var pid = self.parent_of(eid)
+            if pid in eid_to_slot:
+                try:
+                    pslot = eid_to_slot[pid]
+                except:
+                    pslot = -1
+            var slot = pf.add_node(self.entities[eid].name, pslot)
+            eid_to_slot[eid] = slot
+            var e = self.resolve_entity(eid)
+            if e.valid():
+                if self.app.world.has[LocalTransform](e):
+                    pf.set_component[LocalTransform](slot, self.app.world.get[LocalTransform](e))
+                if self.app.world.has[MaterialOverrideComponent](e):
+                    pf.set_component[MaterialOverrideComponent](slot, self.app.world.get[MaterialOverrideComponent](e))
+                if self.app.world.has[MeshRendererComponent](e):
+                    pf.set_component[MeshRendererComponent](slot, self.app.world.get[MeshRendererComponent](e))
+        var target_rel = out_path if out_path.byte_length() > 0 else ("assets/prefabs/" + pname + ".flprefab")
+        var disk_path = self._resolve_prefab_disk_path(target_rel)
+        if not save_flprefab_file(disk_path, pf):
+            return (False, String(""))
+        var pf_ref = self._prefab_rel_ref(target_rel, pname)
+        self.registry.ensure_registered_in_world(self.app.world)
+        for i in range(len(sel)):
+            var eid = sel[i]
+            var e = self.resolve_entity(eid)
+            if e.valid():
+                var slot: Int
+                try:
+                    slot = eid_to_slot[eid]
+                except:
+                    slot = 0
+                _ = self.app.world.insert[PrefabInstanceComponent](e, PrefabInstanceComponent(pname, pf_ref.copy(), slot))
+        self.last_prefab_entry = pf_ref.rel_path
+        self.push_toast("Created Prefab: " + pname, 0, 2.0)
+        return (True, disk_path)
+
+    def enter_prefab_edit_stage(mut self, prefab_path: String) -> Bool:
+        """Enters an isolated Prefab Edit Stage for `prefab_path`, stashing the active scene for clean exit."""
+        if prefab_path.byte_length() == 0:
+            return False
+        var disk_path = self._resolve_prefab_disk_path(prefab_path)
+        var pf: Prefab
+        try:
+            pf = load_flprefab_file(disk_path)
+        except:
+            return False
+        if len(pf.nodes) == 0:
+            return False
+        if not self.prefab_edit_active:
+            self.prefab_edit_return_scene_blob = self._capture_world_blob()
+        self.prefab_edit_active = True
+        self.prefab_edit_path = prefab_path
+        # Clear current entities and instantiate the prefab cleanly inside the isolated stage
+        var to_despawn = List[Int]()
+        for i in range(len(self.entities)):
+            if self.is_alive_id(i):
+                to_despawn.append(i)
+        for i in range(len(to_despawn)):
+            var e = self.resolve_entity(to_despawn[i])
+            if e.valid():
+                _ = self.app.world.despawn(e)
+        var pf_ref = self._prefab_rel_ref(prefab_path, pf.name)
+        var spawned: List[Entity]
+        try:
+            spawned = pf.instantiate(self.app.world, self.registry, prefab_ref=pf_ref)
+        except:
+            return False
+        self._sync_ecs_and_physics()
+        if len(spawned) > 0:
+            for i in range(len(self.entities)):
+                if self.is_alive_id(i):
+                    self.select_entity(i)
+                    break
+        self.push_toast("Editing Prefab Stage: " + pf.name, 0, 2.0)
+        return len(spawned) > 0
+
+    def exit_prefab_edit_stage(mut self, save_changes: Bool = True) -> Bool:
+        """Exits the Prefab Edit Stage, optionally saving edits back to `.flprefab` and restoring the main scene."""
+        if not self.prefab_edit_active:
+            return False
+        if save_changes and self.prefab_edit_path.byte_length() > 0:
+            var all_ids = List[Int]()
+            for i in range(len(self.entities)):
+                if self.is_alive_id(i):
+                    all_ids.append(i)
+            if len(all_ids) > 0:
+                self.selected_entity_ids = all_ids^
+                self.selected_entity_id = self.selected_entity_ids[0]
+                var save_p = self.prefab_edit_path
+                _ = self.create_prefab_from_selection(save_p)
+        if len(self.prefab_edit_return_scene_blob) > 0:
+            var blob = self.prefab_edit_return_scene_blob.copy()
+            _ = self._restore_world_blob(blob)
+            self._sync_ecs_and_physics()
+        self.prefab_edit_active = False
+        self.prefab_edit_path = String("")
+        self.prefab_edit_return_scene_blob.clear()
+        self.push_toast("Exited Prefab Edit Stage", 0, 1.8)
+        return True
+
+    def apply_prefab_overrides(mut self, entity_id: Int = -1) -> Bool:
+        """Writes live entity component overrides back to its source `.flprefab` asset and clears instance overrides."""
+        var eid = entity_id if entity_id >= 0 else self.selected_entity_id
+        if not self.is_alive_id(eid):
+            return False
+        var e = self.resolve_entity(eid)
+        if not e.valid() or not self.app.world.has[PrefabInstanceComponent](e):
+            return False
+        var pcomp = self.app.world.get[PrefabInstanceComponent](e)
+        var pf_path = self._resolve_prefab_disk_path(pcomp.prefab_ref.rel_path)
+        if pf_path.byte_length() == 0:
+            return False
+        var pf: Prefab
+        try:
+            pf = load_flprefab_file(pf_path)
+        except:
+            return False
+        var slot = pcomp.node_slot
+        if slot < 0 or slot >= len(pf.nodes):
+            slot = 0
+        if slot < len(pf.nodes):
+            if self.app.world.has[LocalTransform](e):
+                pf.set_component[LocalTransform](slot, self.app.world.get[LocalTransform](e))
+            if self.app.world.has[MaterialOverrideComponent](e):
+                pf.set_component[MaterialOverrideComponent](slot, self.app.world.get[MaterialOverrideComponent](e))
+            if self.app.world.has[MeshRendererComponent](e):
+                pf.set_component[MeshRendererComponent](slot, self.app.world.get[MeshRendererComponent](e))
+        if not save_flprefab_file(pf_path, pf):
+            return False
+        var p_mut = self.app.world.get_ptr_mut[PrefabInstanceComponent](e)
+        if p_mut:
+            p_mut.value()[unsafe_offset=0].overrides.clear()
+        self.push_toast("Applied Prefab Overrides -> " + pf.name, 0, 2.0)
+        return True
+
+    def revert_prefab_overrides(mut self, entity_id: Int = -1) -> Bool:
+        """Reverts an entity's transform/material components back to its `.flprefab` baseline and clears overrides."""
+        var eid = entity_id if entity_id >= 0 else self.selected_entity_id
+        if not self.is_alive_id(eid):
+            return False
+        var e = self.resolve_entity(eid)
+        if not e.valid() or not self.app.world.has[PrefabInstanceComponent](e):
+            return False
+        var pcomp = self.app.world.get[PrefabInstanceComponent](e)
+        var pf_path = self._resolve_prefab_disk_path(pcomp.prefab_ref.rel_path)
+        if pf_path.byte_length() == 0:
+            return False
+        var pf: Prefab
+        try:
+            pf = load_flprefab_file(pf_path)
+        except:
+            return False
+        var slot = pcomp.node_slot
+        if slot < 0 or slot >= len(pf.nodes):
+            slot = 0
+        if slot >= len(pf.nodes):
+            return False
+        ref node = pf.nodes[slot]
+        for ci in range(len(node.schema_names)):
+            var sname = node.schema_names[ci]
+            var payload = node.json_payloads[ci]
+            var pbytes = List[UInt8](capacity=payload.byte_length())
+            for pb in payload.as_bytes():
+                pbytes.append(pb)
+            var pdoc = parse_json(pbytes)
+            if not pdoc.valid or pdoc.root < 0:
+                continue
+            if sname == String(LocalTransform.SCHEMA_NAME):
+                try:
+                    var lt = LocalTransform.read_json(pdoc, pdoc.root)
+                    _ = self.app.world.insert[LocalTransform](e, lt)
+                except:
+                    pass
+            elif sname == String(MaterialOverrideComponent.SCHEMA_NAME):
+                try:
+                    var mat = MaterialOverrideComponent.read_json(pdoc, pdoc.root)
+                    _ = self.app.world.insert[MaterialOverrideComponent](e, mat^)
+                except:
+                    pass
+        var p_mut = self.app.world.get_ptr_mut[PrefabInstanceComponent](e)
+        if p_mut:
+            p_mut.value()[unsafe_offset=0].overrides.clear()
+        self._sync_ecs_and_physics()
+        self.push_toast("Reverted Prefab Instance: " + pf.name, 0, 2.0)
+        return True
+
+    def unpack_prefab(mut self, entity_id: Int = -1) -> Bool:
+        """Unpacks a prefab instance (removing `PrefabInstanceComponent` from the root & descendants)."""
+        var eid = entity_id if entity_id >= 0 else self.selected_entity_id
+        if not self.is_alive_id(eid):
+            return False
+        var e = self.resolve_entity(eid)
+        if not e.valid() or not self.app.world.has[PrefabInstanceComponent](e):
+            return False
+        var before_blob = self._capture_world_blob()
+        var prev_ids = self.selected_entity_ids.copy()
+        var prev_primary = self.selected_entity_id
+        var prev_anchor = self.selection_anchor_id
+        var aff = List[Int]()
+        var queue = List[Int]()
+        queue.append(eid)
+        while len(queue) > 0:
+            var cur = queue.pop(0)
+            var ce = self.resolve_entity(cur)
+            if ce.valid() and self.app.world.has[PrefabInstanceComponent](ce):
+                _ = self.app.world.remove[PrefabInstanceComponent](ce)
+                aff.append(cur)
+            for i in range(len(self.entities)):
+                if self.is_alive_id(i) and self.parent_of(i) == cur:
+                    queue.append(i)
+        if len(aff) == 0:
+            return False
+        self._sync_ecs_and_physics()
+        self._record_world_tx(
+            TX_BATCH_EDIT, eid, aff^, before_blob^, prev_ids, prev_primary, prev_anchor, "Unpack Prefab"
+        )
+        self.push_toast("Unpacked Prefab", 0, 1.8)
+        return True
 
     def bulk_patch_field(
         mut self,

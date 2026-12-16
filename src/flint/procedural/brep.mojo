@@ -12,7 +12,7 @@
     `l_bracket`, `polysolid_room`.
 """
 from std.collections import Dict, List
-from std.math import abs, atan2, cos, isfinite, max, min, sin, sqrt
+from std.math import abs, acos, atan2, cos, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 
 from flint.assets.model import NativeMesh
@@ -49,6 +49,28 @@ struct Vec3d(Copyable, ImplicitlyCopyable, Movable):
     @staticmethod
     def from_vec3(v: Vec3) -> Vec3d:
         return Vec3d(Float64(v.x), Float64(v.y), Float64(v.z))
+
+    def __add__(self, o: Vec3d) -> Vec3d:
+        return Vec3d(self.x + o.x, self.y + o.y, self.z + o.z)
+
+    def __sub__(self, o: Vec3d) -> Vec3d:
+        return Vec3d(self.x - o.x, self.y - o.y, self.z - o.z)
+
+    def __mul__(self, s: Float64) -> Vec3d:
+        return Vec3d(self.x * s, self.y * s, self.z * s)
+
+    def dot(self, o: Vec3d) -> Float64:
+        return self.x * o.x + self.y * o.y + self.z * o.z
+
+    def cross(self, o: Vec3d) -> Vec3d:
+        return Vec3d(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+
+    def length(self) -> Float64:
+        return sqrt(self.x * self.x + self.y * self.y + self.z * self.z)
 
 
 struct EdgeCurve(Copyable, ImplicitlyCopyable, Movable):
@@ -2382,3 +2404,528 @@ def brep_chamfer_box(
         if abs(solid.faces[fi].normal.y) < Float32(0.5) and abs(solid.faces[fi].normal.x) > Float32(0.2) and abs(solid.faces[fi].normal.z) > Float32(0.2):
             solid.faces[fi].tag = "chamfer"
     return solid^
+
+
+# ============================================================================
+# NURBS Curves & Surfaces (Cox-de Boor B-Spline Basis) + General Edge Operators
+# ============================================================================
+
+
+def _make_clamped_uniform_knots(num_ctrl: Int, degree: Int) -> List[Float64]:
+    """Generates a clamped uniform knot vector of length `num_ctrl + degree + 1` in `[0, 1]`."""
+    var m = num_ctrl + degree + 1
+    var knots = List[Float64](capacity=m)
+    var interior = num_ctrl - degree - 1
+    for i in range(m):
+        if i <= degree:
+            knots.append(0.0)
+        elif i >= num_ctrl:
+            knots.append(1.0)
+        else:
+            knots.append(Float64(i - degree) / Float64(interior + 1))
+    return knots^
+
+
+def bspline_basis_all(degree: Int, u: Float64, knots: List[Float64], num_ctrl: Int) -> List[Float64]:
+    """Evaluates all `num_ctrl` Cox-de Boor B-spline basis functions $N_{i,p}(u)$ iteratively."""
+    var n = num_ctrl
+    var N = List[Float64](length=n, fill=0.0)
+    if n <= 0 or degree < 0 or len(knots) != n + degree + 1:
+        return N^
+    var u_min = knots[degree]
+    var u_max = knots[n]
+    var uc = max(u_min, min(u_max, u))
+
+    # Degree 0 indicator functions (with closed upper boundary at u == u_max)
+    for i in range(n):
+        var k0 = knots[i]
+        var k1 = knots[i + 1]
+        if (uc >= k0 and uc < k1) or (uc == u_max and k1 == u_max and k0 < k1):
+            N[i] = 1.0
+    # Handle degenerate case where u_max == u_min
+    var sum0 = 0.0
+    for i in range(n):
+        sum0 += N[i]
+    if sum0 == 0.0:
+        N[n - 1] = 1.0
+
+    # Iterative Cox-de Boor recursion from degree 1..p
+    var prev = List[Float64](length=n, fill=0.0)
+    for p in range(1, degree + 1):
+        for i in range(n):
+            prev[i] = N[i]
+            N[i] = 0.0
+        for i in range(n):
+            var denom1 = knots[i + p] - knots[i]
+            var term1 = ((uc - knots[i]) / denom1) * prev[i] if denom1 > 1.0e-15 else 0.0
+            var term2 = 0.0
+            if i + 1 < n:
+                var denom2 = knots[i + p + 1] - knots[i + 1]
+                if denom2 > 1.0e-15:
+                    term2 = ((knots[i + p + 1] - uc) / denom2) * prev[i + 1]
+            N[i] = term1 + term2
+    return N^
+
+
+def bspline_basis(i: Int, degree: Int, u: Float64, knots: List[Float64]) -> Float64:
+    """Evaluates single Cox-de Boor B-spline basis function $N_{i,p}(u)$."""
+    var num_ctrl = len(knots) - degree - 1
+    if i < 0 or i >= num_ctrl:
+        return 0.0
+    var vals = bspline_basis_all(degree, u, knots, num_ctrl)
+    return vals[i]
+
+
+struct NurbsCurve(Copyable, Movable):
+    """Float64 rational B-spline (NURBS) 3D curve evaluated via Cox-de Boor basis."""
+    var degree: Int
+    var control_points: List[Vec3d]
+    var weights: List[Float64]
+    var knots: List[Float64]
+
+    def __init__(out self, degree: Int = 3):
+        self.degree = degree
+        self.control_points = List[Vec3d]()
+        self.weights = List[Float64]()
+        self.knots = List[Float64]()
+
+    def __init__(out self, *, copy: Self):
+        self.degree = copy.degree
+        self.control_points = copy.control_points.copy()
+        self.weights = copy.weights.copy()
+        self.knots = copy.knots.copy()
+
+    @staticmethod
+    def uniform_clamped(
+        degree: Int,
+        pts: List[Vec3d],
+        weights: List[Float64] = List[Float64](),
+    ) -> Self:
+        var c = Self(max(1, min(degree, max(1, len(pts) - 1))))
+        c.control_points = pts.copy()
+        if len(weights) == len(pts):
+            c.weights = weights.copy()
+        else:
+            c.weights = List[Float64](length=len(pts), fill=1.0)
+        c.knots = _make_clamped_uniform_knots(len(pts), c.degree)
+        return c^
+
+    def is_valid(self) -> Bool:
+        var n = len(self.control_points)
+        if n < 2 or self.degree < 1 or self.degree >= n:
+            return False
+        if len(self.weights) != n or len(self.knots) != n + self.degree + 1:
+            return False
+        for i in range(n):
+            if self.weights[i] <= 0.0:
+                return False
+        for i in range(1, len(self.knots)):
+            if self.knots[i] < self.knots[i - 1]:
+                return False
+        return True
+
+    def evaluate(self, u: Float64) -> Vec3d:
+        """Evaluates rational NURBS point $C(u)$ using Cox-de Boor basis."""
+        if not self.is_valid():
+            return Vec3d(0.0, 0.0, 0.0)
+        var n = len(self.control_points)
+        var basis = bspline_basis_all(self.degree, u, self.knots, n)
+        var num = Vec3d(0.0, 0.0, 0.0)
+        var den = 0.0
+        for i in range(n):
+            var bw = basis[i] * self.weights[i]
+            if bw != 0.0:
+                num = num + self.control_points[i] * bw
+                den += bw
+        if den <= 1.0e-15:
+            return self.control_points[0]
+        return num * (1.0 / den)
+
+    def tangent(self, u: Float64) -> Vec3d:
+        """Normalized tangent vector $C'(u) / \\|C'(u)\\|$ via central finite difference."""
+        if not self.is_valid():
+            return Vec3d(1.0, 0.0, 0.0)
+        var u0 = self.knots[self.degree]
+        var u1 = self.knots[len(self.control_points)]
+        var eps = max(1.0e-6, (u1 - u0) * 1.0e-4)
+        var a = max(u0, u - eps)
+        var b = min(u1, u + eps)
+        return _norm_f64(self.evaluate(b) - self.evaluate(a))
+
+    def sample_polyline(self, samples: Int = 32) -> List[Vec3d]:
+        var out = List[Vec3d]()
+        if not self.is_valid():
+            return out^
+        var cnt = max(2, samples)
+        var u0 = self.knots[self.degree]
+        var u1 = self.knots[len(self.control_points)]
+        for i in range(cnt):
+            var t = Float64(i) / Float64(cnt - 1)
+            out.append(self.evaluate(u0 + (u1 - u0) * t))
+        return out^
+
+
+struct NurbsSurface(Copyable, Movable):
+    """Float64 tensor-product rational B-spline (NURBS) surface."""
+    var degree_u: Int
+    var degree_v: Int
+    var num_u: Int
+    var num_v: Int
+    var control_points: List[Vec3d]  # row-major: i * num_v + j
+    var weights: List[Float64]
+    var knots_u: List[Float64]
+    var knots_v: List[Float64]
+
+    def __init__(out self, degree_u: Int = 3, degree_v: Int = 3):
+        self.degree_u = degree_u
+        self.degree_v = degree_v
+        self.num_u = 0
+        self.num_v = 0
+        self.control_points = List[Vec3d]()
+        self.weights = List[Float64]()
+        self.knots_u = List[Float64]()
+        self.knots_v = List[Float64]()
+
+    def __init__(out self, *, copy: Self):
+        self.degree_u = copy.degree_u
+        self.degree_v = copy.degree_v
+        self.num_u = copy.num_u
+        self.num_v = copy.num_v
+        self.control_points = copy.control_points.copy()
+        self.weights = copy.weights.copy()
+        self.knots_u = copy.knots_u.copy()
+        self.knots_v = copy.knots_v.copy()
+
+    @staticmethod
+    def uniform_clamped(
+        degree_u: Int,
+        degree_v: Int,
+        num_u: Int,
+        num_v: Int,
+        pts: List[Vec3d],
+        weights: List[Float64] = List[Float64](),
+    ) -> Self:
+        var s = Self(
+            max(1, min(degree_u, max(1, num_u - 1))),
+            max(1, min(degree_v, max(1, num_v - 1))),
+        )
+        s.num_u = num_u
+        s.num_v = num_v
+        s.control_points = pts.copy()
+        if len(weights) == len(pts):
+            s.weights = weights.copy()
+        else:
+            s.weights = List[Float64](length=len(pts), fill=1.0)
+        s.knots_u = _make_clamped_uniform_knots(num_u, s.degree_u)
+        s.knots_v = _make_clamped_uniform_knots(num_v, s.degree_v)
+        return s^
+
+    def is_valid(self) -> Bool:
+        if self.num_u < 2 or self.num_v < 2:
+            return False
+        if self.degree_u < 1 or self.degree_u >= self.num_u or self.degree_v < 1 or self.degree_v >= self.num_v:
+            return False
+        var total = self.num_u * self.num_v
+        if len(self.control_points) != total or len(self.weights) != total:
+            return False
+        if len(self.knots_u) != self.num_u + self.degree_u + 1 or len(self.knots_v) != self.num_v + self.degree_v + 1:
+            return False
+        return True
+
+    def evaluate(self, u: Float64, v: Float64) -> Vec3d:
+        """Evaluates tensor-product rational NURBS surface $S(u, v)$ via Cox-de Boor basis."""
+        if not self.is_valid():
+            return Vec3d(0.0, 0.0, 0.0)
+        var bu = bspline_basis_all(self.degree_u, u, self.knots_u, self.num_u)
+        var bv = bspline_basis_all(self.degree_v, v, self.knots_v, self.num_v)
+        var num = Vec3d(0.0, 0.0, 0.0)
+        var den = 0.0
+        for i in range(self.num_u):
+            var nui = bu[i]
+            if nui == 0.0:
+                continue
+            for j in range(self.num_v):
+                var nvj = bv[j]
+                if nvj == 0.0:
+                    continue
+                var idx = i * self.num_v + j
+                var bw = nui * nvj * self.weights[idx]
+                num = num + self.control_points[idx] * bw
+                den += bw
+        if den <= 1.0e-15:
+            return self.control_points[0]
+        return num * (1.0 / den)
+
+    def normal(self, u: Float64, v: Float64) -> Vec3d:
+        """Unit surface normal $\\partial S/\\partial u \\times \\partial S/\\partial v$."""
+        if not self.is_valid():
+            return Vec3d(0.0, 1.0, 0.0)
+        var u0 = self.knots_u[self.degree_u]; var u1 = self.knots_u[self.num_u]
+        var v0 = self.knots_v[self.degree_v]; var v1 = self.knots_v[self.num_v]
+        var eu = max(1.0e-6, (u1 - u0) * 1.0e-4)
+        var ev = max(1.0e-6, (v1 - v0) * 1.0e-4)
+        var du = self.evaluate(min(u1, u + eu), v) - self.evaluate(max(u0, u - eu), v)
+        var dv = self.evaluate(u, min(v1, v + ev)) - self.evaluate(u, max(v0, v - ev))
+        return _norm_f64(du.cross(dv))
+
+    def tessellate_to_mesh(self, segs_u: Int = 12, segs_v: Int = 12) -> NativeMesh:
+        """Tessellates the NURBS surface into a smooth `NativeMesh` with analytic normals and UVs."""
+        var mesh = NativeMesh()
+        if not self.is_valid():
+            return mesh^
+        var su = max(2, segs_u)
+        var sv = max(2, segs_v)
+        var u0 = self.knots_u[self.degree_u]; var u1 = self.knots_u[self.num_u]
+        var v0 = self.knots_v[self.degree_v]; var v1 = self.knots_v[self.num_v]
+        for iu in range(su + 1):
+            var tu = Float64(iu) / Float64(su)
+            var u = u0 + (u1 - u0) * tu
+            for iv in range(sv + 1):
+                var tv = Float64(iv) / Float64(sv)
+                var v = v0 + (v1 - v0) * tv
+                var p = self.evaluate(u, v)
+                var n = self.normal(u, v)
+                mesh.positions.append(Float32(p.x)); mesh.positions.append(Float32(p.y)); mesh.positions.append(Float32(p.z))
+                mesh.normals.append(Float32(n.x)); mesh.normals.append(Float32(n.y)); mesh.normals.append(Float32(n.z))
+                mesh.texcoords.append(Float32(tu)); mesh.texcoords.append(Float32(tv))
+        var stride = sv + 1
+        for iu in range(su):
+            for iv in range(sv):
+                var a = iu * stride + iv
+                var b = (iu + 1) * stride + iv
+                var c = (iu + 1) * stride + (iv + 1)
+                var d = iu * stride + (iv + 1)
+                mesh.indices.append(a); mesh.indices.append(b); mesh.indices.append(c)
+                mesh.indices.append(a); mesh.indices.append(c); mesh.indices.append(d)
+        return mesh^
+
+
+def _find_edge_adjacent_faces(solid: BRepSolid, v0: Int, v1: Int) -> Tuple[Bool, Int, Int]:
+    """Finds the two face indices in `solid` sharing topological edge `(v0, v1)`."""
+    var f_a = -1
+    var f_b = -1
+    for fi in range(len(solid.faces)):
+        ref outer = solid.faces[fi].outer
+        var m = len(outer)
+        for ei in range(m):
+            var a = outer[ei]
+            var b = outer[(ei + 1) % m]
+            if (a == v0 and b == v1) or (a == v1 and b == v0):
+                if f_a < 0:
+                    f_a = fi
+                elif f_b < 0 and fi != f_a:
+                    f_b = fi
+                    return (True, f_a, f_b)
+                break
+    return (False, -1, -1)
+
+
+def _build_oriented_prism_solid(
+    origin: Vec3d,
+    axis_e: Vec3d,
+    basis_u: Vec3d,
+    basis_v: Vec3d,
+    prof_2d: List[Tuple[Float64, Float64]],
+    e_min: Float64,
+    e_max: Float64,
+    name: String,
+) -> BRepSolid:
+    """Builds a watertight Float64 convex prism extruded along `axis_e` in `[e_min, e_max]`
+    from a 2D CCW polygon in `(basis_u, basis_v)`."""
+    var s = BRepSolid(name)
+    var m = len(prof_2d)
+    if m < 3:
+        return s^
+    # Ensure CCW orientation in (basis_u, basis_v)
+    var area2 = 0.0
+    for i in range(m):
+        var p0 = prof_2d[i]
+        var p1 = prof_2d[(i + 1) % m]
+        area2 += p0[0] * p1[1] - p1[0] * p0[1]
+    var pts = List[Tuple[Float64, Float64]](capacity=m)
+    if area2 < 0.0:
+        for i in range(m - 1, -1, -1):
+            pts.append(prof_2d[i])
+    else:
+        for i in range(m):
+            pts.append(prof_2d[i])
+
+    var bot_ids = List[Int](capacity=m)
+    var top_ids = List[Int](capacity=m)
+    for i in range(m):
+        var pb = origin + basis_u * pts[i][0] + basis_v * pts[i][1] + axis_e * e_min
+        var pt = origin + basis_u * pts[i][0] + basis_v * pts[i][1] + axis_e * e_max
+        bot_ids.append(s.add_vertex_f64(pb))
+        top_ids.append(s.add_vertex_f64(pt))
+
+    # Bottom cap (normal = -axis_e)
+    var bot_face = BRepFace(len(s.faces), Vec3(Float32(-axis_e.x), Float32(-axis_e.y), Float32(-axis_e.z)), "cap_bot")
+    for i in range(m - 1, -1, -1):
+        bot_face.outer.append(bot_ids[i])
+    s.faces.append(bot_face^)
+
+    # Top cap (normal = +axis_e)
+    var top_face = BRepFace(len(s.faces), Vec3(Float32(axis_e.x), Float32(axis_e.y), Float32(axis_e.z)), "cap_top")
+    for i in range(m):
+        top_face.outer.append(top_ids[i])
+    s.faces.append(top_face^)
+
+    # Side quads
+    for i in range(m):
+        var j = (i + 1) % m
+        var p0 = s.vertex_f64(bot_ids[i])
+        var p1 = s.vertex_f64(bot_ids[j])
+        var p2 = s.vertex_f64(top_ids[j])
+        var fn64 = _norm_f64((p1 - p0).cross(p2 - p0))
+        var sf = BRepFace(len(s.faces), Vec3(Float32(fn64.x), Float32(fn64.y), Float32(fn64.z)), "side")
+        sf.outer.append(bot_ids[i])
+        sf.outer.append(bot_ids[j])
+        sf.outer.append(top_ids[j])
+        sf.outer.append(top_ids[i])
+        s.faces.append(sf^)
+    return s^
+
+
+def brep_chamfer_edge(
+    solid: BRepSolid,
+    v0: Int,
+    v1: Int,
+    chamfer_dist: Float64,
+    name: String = "",
+) -> BRepSolid:
+    """General topological edge chamfer operator working on ANY oriented convex edge `(v0, v1)`
+    of a `BRepSolid` via exact Float64 BSP CSG bevel subtraction."""
+    if v0 < 0 or v1 < 0 or v0 >= len(solid.vertices) or v1 >= len(solid.vertices) or v0 == v1:
+        return solid.copy()
+    var adj = _find_edge_adjacent_faces(solid, v0, v1)
+    if not adj[0]:
+        return solid.copy()
+    var p0 = solid.vertex_f64(v0)
+    var p1 = solid.vertex_f64(v1)
+    var edge_vec = p1 - p0
+    var edge_len = edge_vec.length()
+    if edge_len <= 1.0e-7:
+        return solid.copy()
+    var axis_e = edge_vec * (1.0 / edge_len)
+    var na = _norm_f64(Vec3d(Float64(solid.faces[adj[1]].normal.x), Float64(solid.faces[adj[1]].normal.y), Float64(solid.faces[adj[1]].normal.z)))
+    var nb = _norm_f64(Vec3d(Float64(solid.faces[adj[2]].normal.x), Float64(solid.faces[adj[2]].normal.y), Float64(solid.faces[adj[2]].normal.z)))
+    var bisector = _norm_f64(na + nb)
+    if bisector.length() <= 1.0e-6:
+        return solid.copy()
+    # Orthogonal frame perpendicular to edge: basis_u = bisector (outward), basis_v = axis_e x bisector
+    var basis_u = _norm_f64(bisector - axis_e * bisector.dot(axis_e))
+    var basis_v = _norm_f64(axis_e.cross(basis_u))
+    # Tangent inward directions on face A and face B (perpendicular to edge)
+    var ta_in = _norm_f64(na.cross(axis_e))
+    if ta_in.dot(basis_u) > 0.0:
+        ta_in = ta_in * (-1.0)
+    var tb_in = _norm_f64(nb.cross(axis_e))
+    if tb_in.dot(basis_u) > 0.0:
+        tb_in = tb_in * (-1.0)
+
+    var d = max(1.0e-4, chamfer_dist)
+    var qa = ta_in * d
+    var qb = tb_in * d
+    var far_out = basis_u * (d * 4.0)
+    var prof = List[Tuple[Float64, Float64]](capacity=3)
+    prof.append((qa.dot(basis_u), qa.dot(basis_v)))
+    prof.append((qb.dot(basis_u), qb.dot(basis_v)))
+    prof.append((far_out.dot(basis_u), far_out.dot(basis_v)))
+
+    var pad = max(d * 2.0, edge_len * 0.25)
+    var cutter = _build_oriented_prism_solid(p0, axis_e, basis_u, basis_v, prof, -pad, edge_len + pad, "ChamferCutter")
+    var out_name = name if name.byte_length() > 0 else (solid.name + "_chamfer")
+    var res = brep_subtract(solid, cutter, out_name)
+    for fi in range(len(res.faces)):
+        var fn64 = _norm_f64(Vec3d(Float64(res.faces[fi].normal.x), Float64(res.faces[fi].normal.y), Float64(res.faces[fi].normal.z)))
+        if fn64.dot(basis_u) > 0.96:
+            res.faces[fi].tag = "chamfer"
+    return res^
+
+
+def brep_fillet_edge(
+    solid: BRepSolid,
+    v0: Int,
+    v1: Int,
+    fillet_radius: Float64,
+    arc_segs: Int = 5,
+    name: String = "",
+) -> BRepSolid:
+    """General topological edge rolling-ball fillet operator on ANY oriented convex edge `(v0, v1)`
+    of a `BRepSolid`, attaching exact `SURFACE_CYLINDER` analytic carriers to the resulting fillet strip."""
+    if v0 < 0 or v1 < 0 or v0 >= len(solid.vertices) or v1 >= len(solid.vertices) or v0 == v1:
+        return solid.copy()
+    var adj = _find_edge_adjacent_faces(solid, v0, v1)
+    if not adj[0]:
+        return solid.copy()
+    var p0 = solid.vertex_f64(v0)
+    var p1 = solid.vertex_f64(v1)
+    var edge_vec = p1 - p0
+    var edge_len = edge_vec.length()
+    if edge_len <= 1.0e-7:
+        return solid.copy()
+    var axis_e = edge_vec * (1.0 / edge_len)
+    var na = _norm_f64(Vec3d(Float64(solid.faces[adj[1]].normal.x), Float64(solid.faces[adj[1]].normal.y), Float64(solid.faces[adj[1]].normal.z)))
+    var nb = _norm_f64(Vec3d(Float64(solid.faces[adj[2]].normal.x), Float64(solid.faces[adj[2]].normal.y), Float64(solid.faces[adj[2]].normal.z)))
+    var cos_ab = max(-0.999, min(0.999, na.dot(nb)))
+    var half_angle = acos(cos_ab) * 0.5
+    if half_angle <= 1.0e-3:
+        return solid.copy()
+    var bisector = _norm_f64(na + nb)
+    var basis_u = _norm_f64(bisector - axis_e * bisector.dot(axis_e))
+    var basis_v = _norm_f64(axis_e.cross(basis_u))
+
+    var r = max(1.0e-4, fillet_radius)
+    # Distance from edge to rolling-ball cylinder center along -basis_u: r / cos(half_angle)
+    var cos_h = max(0.05, cos(half_angle))
+    var center_dist = r / cos_h
+    var cyl_origin = p0 - basis_u * center_dist
+
+    # Build arc from na direction to nb direction around cyl_origin, subtracting convex wedge outside the arc
+    var segs = max(2, arc_segs)
+    var cur = solid.copy()
+    var pad = max(r * 2.0, edge_len * 0.25)
+    var ang_a = atan2(na.dot(basis_v), na.dot(basis_u))
+    var ang_b = atan2(nb.dot(basis_v), nb.dot(basis_u))
+    # Ensure shortest angular sweep between ang_a and ang_b
+    var pi64 = 3.141592653589793
+    var delta = ang_b - ang_a
+    if delta > pi64:
+        delta -= 2.0 * pi64
+    elif delta < -pi64:
+        delta += 2.0 * pi64
+
+    # Subtract one tangent half-space slab per arc facet (convex intersection of rolling-ball envelope)
+    var far_d = r * 4.0
+    var side_w = r * 4.0
+    for si in range(segs):
+        var t = (Float64(si) + 0.5) / Float64(segs)
+        var ang = ang_a + delta * t
+        var n_dir = basis_u * cos(ang) + basis_v * sin(ang)
+        var t_dir = basis_u * (-sin(ang)) + basis_v * cos(ang)
+        # Tangent plane at cyl_origin + n_dir * r, cutting everything outside (n_dir side)
+        var pt_on = cyl_origin + n_dir * r - p0
+        var c0 = pt_on - t_dir * side_w
+        var c1 = pt_on + t_dir * side_w
+        var c2 = c1 + n_dir * far_d
+        var c3 = c0 + n_dir * far_d
+        var prof = List[Tuple[Float64, Float64]](capacity=4)
+        prof.append((c0.dot(basis_u), c0.dot(basis_v)))
+        prof.append((c1.dot(basis_u), c1.dot(basis_v)))
+        prof.append((c2.dot(basis_u), c2.dot(basis_v)))
+        prof.append((c3.dot(basis_u), c3.dot(basis_v)))
+        var cutter = _build_oriented_prism_solid(p0, axis_e, basis_u, basis_v, prof, -pad, edge_len + pad, "FilletCut")
+        cur = brep_subtract(cur, cutter, name if name.byte_length() > 0 else (solid.name + "_fillet"))
+
+    # Tag resulting fillet facets with exact rolling-ball `SURFACE_CYLINDER`
+    for fi in range(len(cur.faces)):
+        var fn64 = _norm_f64(Vec3d(Float64(cur.faces[fi].normal.x), Float64(cur.faces[fi].normal.y), Float64(cur.faces[fi].normal.z)))
+        if abs(fn64.dot(axis_e)) < 0.05 and fn64.dot(basis_u) > 0.15:
+            var fp = cur.vertex_f64(cur.faces[fi].outer[0])
+            var rel = fp - cyl_origin
+            var rad_dist = (rel - axis_e * rel.dot(axis_e)).length()
+            if abs(rad_dist - r) <= r * 0.25:
+                cur.faces[fi].surface = AnalyticSurface(SURFACE_CYLINDER, cyl_origin, axis_e, r, 0.0)
+                cur.faces[fi].tag = "fillet_cylinder"
+    cur.bind_face_edge_curves()
+    return cur^

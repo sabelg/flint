@@ -87,6 +87,20 @@ def build_lod_chain(mesh: NativeMesh, cfg: LodConfig) -> List[LodLevel]:
     return out^
 
 
+def lod_morph_targets_valid(lod: NativeMesh) -> Bool:
+    """Verifies that preserved QEM LOD morph target delta arrays match `morph_count * vertex_count() * 3`."""
+    if lod.morph_count <= 0:
+        return True
+    var expected = lod.morph_count * lod.vertex_count() * 3
+    if len(lod.morph_positions) > 0 and len(lod.morph_positions) != expected:
+        return False
+    if len(lod.morph_normals) > 0 and len(lod.morph_normals) != expected:
+        return False
+    if len(lod.morph_tangents) > 0 and len(lod.morph_tangents) != expected:
+        return False
+    return len(lod.morph_positions) == expected or len(lod.morph_normals) == expected or len(lod.morph_tangents) == expected
+
+
 # ------------------------------------------------------------------------------- meshlets
 
 @fieldwise_init

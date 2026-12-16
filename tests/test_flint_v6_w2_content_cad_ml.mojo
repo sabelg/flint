@@ -30,11 +30,15 @@ from flint.assets.bc_compress import encode_bc7_rgba
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
     AssetMeta,
+    COOK_TEX_ASTC_4x4,
+    COOK_TEX_ETC2,
     SUB_ID_EMBEDDED_TEX_BASE,
     SUB_ID_FLMAT_MATERIALS,
+    TEX_FMT_ASTC_4x4_SRGB,
     TEX_FMT_BC5_UNORM,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
+    TEX_FMT_ETC2_RGBA8_SRGB,
     canonicalize_asset_rel_path,
     compute_cook_cache_key,
     cook_native_model_bundle,
@@ -82,7 +86,7 @@ from flint.assets.glb_writer import (
     merge_native_model_meshes,
     write_binary_stl,
 )
-from flint.assets.mesh_lod import build_meshlets, build_meshlets_packed
+from flint.assets.mesh_lod import LodConfig, build_lod_chain, build_meshlets, build_meshlets_packed, lod_morph_targets_valid
 from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag, pack_virtual_mesh_dag_meshlets
 from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture
 from flint.assets.retopo_bake import (
@@ -174,7 +178,23 @@ from flint.assets.virtual_mesh_pack import (
 from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.ml.gpu import GpuMatmul, try_create_max_context
-from flint.ml.onnx import op_code
+from flint.ml.llm.npc import (
+    NPC_REQ_CANCELLED,
+    NPC_REQ_DONE,
+    NPC_REQ_PENDING,
+    NPC_REQ_STREAMING,
+    NpcBrainQueue,
+)
+from flint.ml.onnx import (
+    onnx_average_pool,
+    onnx_global_average_pool,
+    onnx_group_norm,
+    onnx_max_pool,
+    onnx_multi_head_attention,
+    onnx_rms_norm,
+    onnx_rotary_embedding,
+    op_code,
+)
 from flint.ml.pixal3d_flow import pixal_run_blocks_resident
 from flint.ml.safetensors import SafeTensorWeights, write_safetensors
 from flint.ml.tensor import (
@@ -194,18 +214,23 @@ from flint.ml.ultratex_gpu import (
 from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
 from flint.procedural.brep import (
     BRepSolid,
+    NurbsCurve,
+    NurbsSurface,
     SURFACE_CONE,
     SURFACE_CYLINDER,
     SURFACE_SPHERE,
     Vec3d,
     brep_box,
     brep_chamfer_box,
+    brep_chamfer_edge,
     brep_cone_analytic,
     brep_cylinder_analytic,
     brep_fillet_box,
+    brep_fillet_edge,
     brep_sphere_analytic,
     brep_to_mesh,
 )
+from flint.procedural.step_export import export_nurbs_step
 from flint.procedural.brep_query import brep_validate
 from flint.procedural.dxf import (
     DXF_DIMENSION,
@@ -3124,6 +3149,289 @@ def test_pillar13_v13c_geometry_kit_lightmap_uv_qa() raises:
     print("  [PASS] Pillar 13: v13-C geometry_kit.process_model('lightmap_uv') validates texcoords1 via uv_report(..., use_lightmap_uv=True) with 0 overlaps & full JSON QA metrics")
 
 
+def test_pillar14_pod5_nurbs_fillet_onnx_npc_gltf_lod_astc_usd() raises:
+    # 1. Procedural B-Rep NURBS (Cox-de Boor) + STEP AP214 export + general topological edge chamfer/fillet
+    var q_pts = List[Vec3d]()
+    q_pts.append(Vec3d(1.0, 0.0, 0.0))
+    q_pts.append(Vec3d(1.0, 1.0, 0.0))
+    q_pts.append(Vec3d(0.0, 1.0, 0.0))
+    var q_w = List[Float64]()
+    q_w.append(1.0)
+    q_w.append(0.7071067811865476)
+    q_w.append(1.0)
+    var arc_curve = NurbsCurve.uniform_clamped(2, q_pts, q_w)
+    assert_true(arc_curve.is_valid())
+    var mid_pt = arc_curve.evaluate(0.5)
+    var mid_rad = sqrt(mid_pt.x * mid_pt.x + mid_pt.y * mid_pt.y)
+    assert_true(abs(mid_rad - 1.0) < 1.0e-5)
+    assert_true(abs(mid_pt.x - 0.70710678) < 1.0e-4)
+
+    var s_pts = List[Vec3d]()
+    for iu in range(3):
+        for iv in range(3):
+            var z = 0.5 if (iu == 1 and iv == 1) else 0.0
+            s_pts.append(Vec3d(Float64(iu), Float64(iv), z))
+    var nsurf = NurbsSurface.uniform_clamped(2, 2, 3, 3, s_pts)
+    assert_true(nsurf.is_valid())
+    var sp_mid = nsurf.evaluate(0.5, 0.5)
+    assert_true(abs(sp_mid.x - 1.0) < 1.0e-5 and abs(sp_mid.y - 1.0) < 1.0e-5 and sp_mid.z > 0.1)
+    var nmesh = nsurf.tessellate_to_mesh(6, 6)
+    assert_equal(nmesh.triangle_count(), 6 * 6 * 2)
+
+    var curves_step = List[NurbsCurve]()
+    curves_step.append(arc_curve.copy())
+    var surfs_step = List[NurbsSurface]()
+    surfs_step.append(nsurf.copy())
+    var nurbs_step = export_nurbs_step(curves_step, surfs_step)
+    assert_true(nurbs_step.find("B_SPLINE_CURVE_WITH_KNOTS") >= 0)
+    assert_true(nurbs_step.find("RATIONAL_B_SPLINE_CURVE") >= 0)
+    assert_true(nurbs_step.find("B_SPLINE_SURFACE_WITH_KNOTS") >= 0)
+
+    # General topological edge chamfer & fillet on an arbitrary box edge
+    var raw_box = brep_box(Float32(2.0), Float32(2.0), Float32(2.0))
+    var e_v0 = raw_box.faces[0].outer[0]
+    var e_v1 = raw_box.faces[0].outer[1]
+    var ch_solid = brep_chamfer_edge(raw_box, e_v0, e_v1, 0.25)
+    var ch_val = brep_validate(ch_solid)
+    assert_true(ch_val.valid and ch_val.is_closed)
+    assert_true(len(ch_solid.faces) > len(raw_box.faces))
+    var has_chamfer_tag = False
+    for fi in range(len(ch_solid.faces)):
+        if ch_solid.faces[fi].tag == "chamfer":
+            has_chamfer_tag = True
+    assert_true(has_chamfer_tag)
+
+    var fl_solid = brep_fillet_edge(raw_box, e_v0, e_v1, 0.25, arc_segs=4)
+    var fl_val = brep_validate(fl_solid)
+    assert_true(fl_val.valid and fl_val.is_closed)
+    var has_fillet_cyl = False
+    for fi in range(len(fl_solid.faces)):
+        if fl_solid.faces[fi].tag == "fillet_cylinder" and fl_solid.faces[fi].surface.kind == SURFACE_CYLINDER:
+            has_fillet_cyl = True
+    assert_true(has_fillet_cyl)
+
+    # 2. ML ONNX Opset: MaxPool, AveragePool, GlobalAveragePool, GroupNormalization, RMSNormalization, MultiHeadAttention, RotaryEmbedding
+    assert_true(op_code("MaxPool") >= 0)
+    assert_true(op_code("AveragePool") >= 0)
+    assert_true(op_code("GlobalAveragePool") >= 0)
+    assert_true(op_code("GroupNormalization") >= 0)
+    assert_true(op_code("RMSNormalization") >= 0)
+    assert_true(op_code("MultiHeadAttention") >= 0)
+    assert_true(op_code("Attention") >= 0)
+    assert_true(op_code("RotaryEmbedding") >= 0)
+    assert_true(op_code("RoPE") >= 0)
+
+    var t_img = Tensor.floats(
+        [1, 1, 2, 2],
+        [Float32(1.0), Float32(3.0), Float32(2.0), Float32(6.0)],
+    )
+    var t_mp = onnx_max_pool(t_img, [2, 2], [2, 2])
+    assert_true(abs(t_mp.get(0) - 6.0) < 1e-5)
+    var t_ap = onnx_average_pool(t_img, [2, 2], [2, 2])
+    assert_true(abs(t_ap.get(0) - 3.0) < 1e-5)
+    var t_gap = onnx_global_average_pool(t_img)
+    assert_equal(len(t_gap.shape), 4)
+    assert_true(abs(t_gap.get(0) - 3.0) < 1e-5)
+
+    var t_gn_in = Tensor.floats([1, 2, 2], [Float32(1.0), Float32(3.0), Float32(5.0), Float32(7.0)])
+    var t_gn_s = Tensor.floats([2], [Float32(1.0), Float32(1.0)])
+    var t_gn_b = Tensor.floats([2], [Float32(0.0), Float32(0.0)])
+    var t_gn = onnx_group_norm(t_gn_in, t_gn_s, t_gn_b, num_groups=2, epsilon=Float32(1e-5))
+    assert_true(abs(t_gn.get(0) + 1.0) < 1e-3 and abs(t_gn.get(1) - 1.0) < 1e-3)
+
+    var t_rms_in = Tensor.floats([1, 2], [Float32(3.0), Float32(4.0)])
+    var t_rms_s = Tensor.floats([2], [Float32(1.0), Float32(1.0)])
+    var t_rms = onnx_rms_norm(t_rms_in, t_rms_s, axis=-1, epsilon=Float32(1e-6))
+    # rms = sqrt((9+16)/2) = sqrt(12.5) = 3.5355339
+    assert_true(abs(t_rms.get(0) - (3.0 / sqrt(12.5))) < 1e-3)
+    assert_true(abs(t_rms.get(1) - (4.0 / sqrt(12.5))) < 1e-3)
+
+    var qkv = Tensor.floats([1, 2, 4], [Float32(1.0), 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+    var attn_out = onnx_multi_head_attention(qkv, qkv, qkv, num_heads=2)
+    assert_equal(attn_out.numel(), 8)
+    assert_true(attn_out.get(0) > 0.5)
+
+    var rope_in = Tensor.floats([1, 1, 2, 4], [Float32(1.0), 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0])
+    var rope_out = onnx_rotary_embedding(rope_in)
+    assert_equal(rope_out.numel(), 8)
+    # Position 0 has angle 0 -> unchanged; Position 1 rotates (x0, x2) -> norm preserved!
+    assert_true(abs(rope_out.get(0) - 1.0) < 1e-5)
+    var n1_sq = rope_out.get(4) * rope_out.get(4) + rope_out.get(6) * rope_out.get(6)
+    assert_true(abs(n1_sq - 1.0) < 1e-4)
+
+    # 3. Non-blocking async NpcBrainQueue (`submit_prompt`, `poll_token`, `cancel`)
+    var npc_q = NpcBrainQueue()
+    var rid1 = npc_q.submit_prompt(42, "Guard sees goblin", max_tokens=16)
+    var rid2 = npc_q.submit_prompt(43, "Merchant greets player", max_tokens=16)
+    assert_true(rid1 > 0 and rid2 > rid1)
+    assert_equal(npc_q.request_state(rid1), NPC_REQ_PENDING)
+    assert_equal(npc_q.pending_count(), 2)
+    var p_empty = npc_q.poll_token(rid1)
+    assert_false(p_empty[0])
+    assert_false(p_empty[2])
+    assert_true(npc_q.push_generated_token(rid1, "Halt", is_final=False))
+    assert_equal(npc_q.request_state(rid1), NPC_REQ_STREAMING)
+    assert_true(npc_q.push_generated_token(rid1, "!", is_final=True))
+    assert_equal(npc_q.request_state(rid1), NPC_REQ_DONE)
+    var pt1 = npc_q.poll_token(rid1)
+    assert_true(pt1[0] and pt1[1] == "Halt" and not pt1[2])
+    var pt2 = npc_q.poll_token(rid1)
+    assert_true(pt2[0] and pt2[1] == "!" and pt2[2])
+    assert_true(npc_q.cancel(rid2))
+    assert_equal(npc_q.request_state(rid2), NPC_REQ_CANCELLED)
+    assert_equal(npc_q.pending_count(), 0)
+    assert_equal(npc_q.drain_completed(), 2)
+
+    # 4. glTF KHR_materials_* Extension Textures (all 11 textures + KHR_materials_anisotropy)
+    def _p14_u32(mut dst: List[UInt8], v: UInt32):
+        dst.append(UInt8(v & 0xFF)); dst.append(UInt8((v >> 8) & 0xFF))
+        dst.append(UInt8((v >> 16) & 0xFF)); dst.append(UInt8((v >> 24) & 0xFF))
+
+    def _p14_f32(mut dst: List[UInt8], v: Float32):
+        _p14_u32(dst, bitcast[DType.uint32](v))
+
+    var tiny_px = List[UInt32](length=4, fill=UInt32(0xFF808080))
+    var png_tiny = encode_png(tiny_px, 2, 2)
+    var bin_ext = List[UInt8]()
+    _p14_f32(bin_ext, 0.0); _p14_f32(bin_ext, 0.0); _p14_f32(bin_ext, 0.0)
+    _p14_f32(bin_ext, 1.0); _p14_f32(bin_ext, 0.0); _p14_f32(bin_ext, 0.0)
+    _p14_f32(bin_ext, 0.0); _p14_f32(bin_ext, 1.0); _p14_f32(bin_ext, 0.0)
+    var png_off = len(bin_ext)
+    for b in png_tiny:
+        bin_ext.append(b)
+    while len(bin_ext) % 4 != 0:
+        bin_ext.append(UInt8(0))
+
+    var imgs_json = String("[")
+    var texs_json = String("[")
+    for ti in range(12):
+        if ti > 0:
+            imgs_json += ","
+            texs_json += ","
+        imgs_json += '{"bufferView":1,"mimeType":"image/png"}'
+        texs_json += '{"source":' + String(ti) + "}"
+    imgs_json += "]"
+    texs_json += "]"
+
+    var gltf_ext_json = String(
+        '{"asset":{"version":"2.0"},'
+        + '"images":' + imgs_json + ','
+        + '"textures":' + texs_json + ','
+        + '"materials":[{"name":"AllExtMat","extensions":{'
+        + '"KHR_materials_clearcoat":{"clearcoatFactor":0.9,"clearcoatRoughnessFactor":0.15,"clearcoatTexture":{"index":0},"clearcoatRoughnessTexture":{"index":1},"clearcoatNormalTexture":{"index":2}},'
+        + '"KHR_materials_specular":{"specularFactor":0.8,"specularColorFactor":[0.9,0.7,0.5],"specularTexture":{"index":3},"specularColorTexture":{"index":4}},'
+        + '"KHR_materials_sheen":{"sheenColorFactor":[0.5,0.6,0.7],"sheenRoughnessFactor":0.4,"sheenColorTexture":{"index":5},"sheenRoughnessTexture":{"index":6}},'
+        + '"KHR_materials_transmission":{"transmissionFactor":0.6,"transmissionTexture":{"index":7}},'
+        + '"KHR_materials_volume":{"thicknessFactor":0.4,"thicknessTexture":{"index":8}},'
+        + '"KHR_materials_iridescence":{"iridescenceFactor":0.7,"iridescenceTexture":{"index":9},"iridescenceThicknessTexture":{"index":10}},'
+        + '"KHR_materials_anisotropy":{"anisotropyStrength":0.65,"anisotropyRotation":0.785,"anisotropyTexture":{"index":11}}'
+        + '}}],'
+        + '"buffers":[{"byteLength":' + String(len(bin_ext)) + '}],'
+        + '"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":' + String(png_off) + ',"byteLength":' + String(len(png_tiny)) + '}],'
+        + '"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],'
+        + '"meshes":[{"name":"ExtTri","primitives":[{"attributes":{"POSITION":0},"material":0}]}],'
+        + '"nodes":[{"name":"N0","mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}'
+    )
+    var j_ext_b = List[UInt8]()
+    for b in gltf_ext_json.as_bytes():
+        j_ext_b.append(b)
+    while len(j_ext_b) % 4 != 0:
+        j_ext_b.append(UInt8(32))
+    var tot_ext = 12 + 8 + len(j_ext_b) + 8 + len(bin_ext)
+    var glb_ext = List[UInt8](capacity=tot_ext)
+    _p14_u32(glb_ext, UInt32(0x46546C67)); _p14_u32(glb_ext, UInt32(2)); _p14_u32(glb_ext, UInt32(tot_ext))
+    _p14_u32(glb_ext, UInt32(len(j_ext_b))); _p14_u32(glb_ext, UInt32(0x4E4F534A))
+    for b in j_ext_b: glb_ext.append(b)
+    _p14_u32(glb_ext, UInt32(len(bin_ext))); _p14_u32(glb_ext, UInt32(0x004E4942))
+    for b in bin_ext: glb_ext.append(b)
+
+    var m_ext = parse_native_glb(glb_ext, "all_khr_ext.glb")
+    assert_equal(len(m_ext.meshes), 1)
+    ref em = m_ext.meshes[0]
+    assert_equal(em.clearcoat_texture, 0)
+    assert_equal(em.clearcoat_roughness_texture, 1)
+    assert_equal(em.clearcoat_normal_texture, 2)
+    assert_equal(em.specular_texture, 3)
+    assert_equal(em.specular_color_texture, 4)
+    assert_equal(em.sheen_color_texture, 5)
+    assert_equal(em.sheen_roughness_texture, 6)
+    assert_equal(em.transmission_texture, 7)
+    assert_equal(em.thickness_texture, 8)
+    assert_equal(em.iridescence_texture, 9)
+    assert_equal(em.iridescence_thickness_texture, 10)
+    assert_equal(em.anisotropy_texture, 11)
+    assert_true(abs(em.anisotropy_strength - Float32(0.65)) < Float32(1e-3))
+    assert_true(abs(em.anisotropy_rotation - Float32(0.785)) < Float32(1e-3))
+
+    # 5. QEM Mesh LOD Morph Target Preservation & Interpolation
+    var morph_sph = _make_uv_sphere_mesh(12, 8)
+    var mvc = morph_sph.vertex_count()
+    morph_sph.morph_count = 2
+    morph_sph.morph_names = [String("Inflate"), String("StretchY")]
+    morph_sph.morph_positions = List[Float32](capacity=2 * mvc * 3)
+    morph_sph.morph_normals = List[Float32](capacity=2 * mvc * 3)
+    for _ in range(mvc):
+        morph_sph.morph_positions.append(Float32(0.1))
+        morph_sph.morph_positions.append(Float32(0.2))
+        morph_sph.morph_positions.append(Float32(0.3))
+        morph_sph.morph_normals.append(Float32(0.0))
+        morph_sph.morph_normals.append(Float32(0.05))
+        morph_sph.morph_normals.append(Float32(0.0))
+    for _ in range(mvc):
+        morph_sph.morph_positions.append(Float32(0.0))
+        morph_sph.morph_positions.append(Float32(0.5))
+        morph_sph.morph_positions.append(Float32(0.0))
+        morph_sph.morph_normals.append(Float32(0.0))
+        morph_sph.morph_normals.append(Float32(0.1))
+        morph_sph.morph_normals.append(Float32(0.0))
+    var lcfg = LodConfig()
+    lcfg.ratios = [Float32(1.0), Float32(0.5)]
+    lcfg.measure_samples = 0
+    lcfg.min_triangles = 12
+    var chain = build_lod_chain(morph_sph, lcfg)
+    assert_true(len(chain) >= 2)
+    ref lod1 = chain[1].mesh
+    assert_true(lod1.triangle_count() < morph_sph.triangle_count())
+    assert_equal(lod1.morph_count, 2)
+    assert_true(lod_morph_targets_valid(lod1))
+    assert_true(abs(lod1.morph_positions[0] - Float32(0.1)) < Float32(1e-3))
+    assert_true(abs(lod1.morph_positions[1] - Float32(0.2)) < Float32(1e-3))
+
+    # 6. Mobile ASTC 4x4 & ETC2 Cook Targets in cooker_v2
+    var mob_px = List[UInt32](length=8 * 8, fill=UInt32(0xFF44AA88))
+    var mob_png = encode_png(mob_px, 8, 8)
+    var mob_meta = AssetMeta()
+    mob_meta.asset_kind = ASSET_KIND_TEXTURE
+    mob_meta.srgb = True
+    var b_astc = cook_png_texture_bundle(mob_png, mob_meta, "mob_astc.png", allow_auto_pool=False, cook_tex_target=COOK_TEX_ASTC_4x4)
+    assert_true(b_astc.valid and len(b_astc.chunks) >= 1)
+    var dec_astc = decode_texture_tail_slab(b_astc.chunks[0].raw_payload)
+    assert_true(dec_astc[0] and dec_astc[1].tex_format == TEX_FMT_ASTC_4x4_SRGB)
+
+    var b_etc2 = cook_png_texture_bundle(mob_png, mob_meta, "mob_etc2.png", allow_auto_pool=False, cook_tex_target=COOK_TEX_ETC2)
+    assert_true(b_etc2.valid and len(b_etc2.chunks) >= 1)
+    var dec_etc2 = decode_texture_tail_slab(b_etc2.chunks[0].raw_payload)
+    assert_true(dec_etc2[0] and dec_etc2[1].tex_format == TEX_FMT_ETC2_RGBA8_SRGB)
+
+    # 7. USD Bounds Caps (fuzz/OOM DoS protection inside import_usdc & import_usdz)
+    var bad_usdc = List[UInt8](length=128, fill=UInt8(0))
+    var usdc_magic = String("PXR-USDC").as_bytes()
+    for i in range(8):
+        bad_usdc[i] = usdc_magic[i]
+    # toc_off = 88, n_sec = 0x00FFFFFF (> USD_MAX_SECTIONS)
+    bad_usdc[16] = UInt8(88)
+    bad_usdc[88] = UInt8(0xFF); bad_usdc[89] = UInt8(0xFF); bad_usdc[90] = UInt8(0xFF)
+    assert_false(import_usdc(bad_usdc).valid)
+
+    var bad_usdz = List[UInt8](length=64, fill=UInt8(0))
+    bad_usdz[0] = 0x50; bad_usdz[1] = 0x4B; bad_usdz[2] = 0x03; bad_usdz[3] = 0x04
+    # comp_size = 0x7FFFFFFF (> USD_MAX_ZIP_ENTRY_BYTES)
+    bad_usdz[18] = 0xFF; bad_usdz[19] = 0xFF; bad_usdz[20] = 0xFF; bad_usdz[21] = 0x7F
+    assert_false(import_usdz(bad_usdz).valid)
+
+    print("  [PASS] Pillar 14: Pod 5 NURBS+STEP+general edge chamfer/fillet, 7 ONNX ops, async NpcBrainQueue, 11+1 glTF KHR_materials_* ext textures, QEM morph LODs, ASTC/ETC2 cook & USD DoS bounds caps")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -3139,4 +3447,5 @@ def main() raises:
     test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof()
     test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability()
     test_pillar13_v13c_geometry_kit_lightmap_uv_qa()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (13/13) ===")
+    test_pillar14_pod5_nurbs_fillet_onnx_npc_gltf_lod_astc_usd()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (14/14) ===")

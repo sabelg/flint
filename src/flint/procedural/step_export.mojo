@@ -13,6 +13,8 @@ from flint.procedural.brep import (
     BRepSolid,
     EDGE_ARC,
     EDGE_CIRCLE,
+    NurbsCurve,
+    NurbsSurface,
     SURFACE_CONE,
     SURFACE_CYLINDER,
     SURFACE_PLANE,
@@ -595,6 +597,211 @@ def export_brep_assembly_tree_step(
     var out = String(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Flint Engine v11 Instanced BRepAssembly STEP Export'),'2;1');\n"
         "FILE_NAME('" + aname + ".step','2026-01-01T00:00:00',('Flint'),('Flint Engine v11'),'Pure Mojo 1.2','Flint','');\n"
+        "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n"
+    )
+    for i in range(len(lines)):
+        out += lines[i] + "\n"
+    out += "ENDSEC;\nEND-ISO-10303-21;\n"
+    return out^
+
+
+# ============================================================================
+# ISO 10303-21 STEP AP214 NURBS Export (`B_SPLINE_CURVE_WITH_KNOTS` & `B_SPLINE_SURFACE_WITH_KNOTS`)
+# ============================================================================
+
+
+def _step_compress_knots(knots: List[Float64]) -> Tuple[List[Int], List[Float64]]:
+    """Compresses a raw knot vector into STEP `(knot_multiplicities, unique_knots)`."""
+    var mults = List[Int]()
+    var uniq = List[Float64]()
+    for i in range(len(knots)):
+        var kv = knots[i]
+        if len(uniq) > 0 and abs(kv - uniq[len(uniq) - 1]) <= 1.0e-12:
+            mults[len(mults) - 1] += 1
+        else:
+            uniq.append(kv)
+            mults.append(1)
+    return (mults^, uniq^)
+
+
+def _is_rational_weights(weights: List[Float64]) -> Bool:
+    if len(weights) == 0:
+        return False
+    var w0 = weights[0]
+    for i in range(1, len(weights)):
+        if abs(weights[i] - w0) > 1.0e-9:
+            return True
+    return abs(w0 - 1.0) > 1.0e-9
+
+
+def emit_step_nurbs_curve(
+    curve: NurbsCurve,
+    mut lines: List[String],
+    mut next_id: Int,
+    scale: Float64 = 1000.0,
+    z_up: Bool = False,
+    name: String = "",
+) -> Int:
+    """Emits ISO 10303-21 `B_SPLINE_CURVE_WITH_KNOTS` (plus `RATIONAL_B_SPLINE_CURVE` when rational)."""
+    if not curve.is_valid():
+        return -1
+    var n = len(curve.control_points)
+    var cp_refs = String()
+    for i in range(n):
+        var p = _convert_pt_f64(curve.control_points[i], scale, z_up)
+        var pid = next_id; next_id += 1
+        lines.append("#" + String(pid) + "=CARTESIAN_POINT('',(" + _step_f6(p[0]) + "," + _step_f6(p[1]) + "," + _step_f6(p[2]) + "));")
+        if i > 0:
+            cp_refs += ","
+        cp_refs += "#" + String(pid)
+    var km = _step_compress_knots(curve.knots)
+    var mult_s = String()
+    var knot_s = String()
+    for i in range(len(km[0])):
+        if i > 0:
+            mult_s += ","
+            knot_s += ","
+        mult_s += String(km[0][i])
+        knot_s += _step_f6(km[1][i])
+    var cid = next_id; next_id += 1
+    var esc_name = _step_escape(name)
+    if _is_rational_weights(curve.weights):
+        var w_s = String()
+        for i in range(n):
+            if i > 0:
+                w_s += ","
+            w_s += _step_f6(curve.weights[i])
+        lines.append(
+            "#" + String(cid) + "=(BOUNDED_CURVE()B_SPLINE_CURVE(" + String(curve.degree)
+            + ",(" + cp_refs + "),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(("
+            + mult_s + "),(" + knot_s + "),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()"
+            + "RATIONAL_B_SPLINE_CURVE((" + w_s + "))REPRESENTATION_ITEM('" + esc_name + "'));"
+        )
+    else:
+        lines.append(
+            "#" + String(cid) + "=B_SPLINE_CURVE_WITH_KNOTS('" + esc_name + "'," + String(curve.degree)
+            + ",(" + cp_refs + "),.UNSPECIFIED.,.F.,.F.,(" + mult_s + "),(" + knot_s + "),.UNSPECIFIED.);"
+        )
+    return cid
+
+
+def emit_step_nurbs_surface(
+    surf: NurbsSurface,
+    mut lines: List[String],
+    mut next_id: Int,
+    scale: Float64 = 1000.0,
+    z_up: Bool = False,
+    name: String = "",
+) -> Int:
+    """Emits ISO 10303-21 `B_SPLINE_SURFACE_WITH_KNOTS` (plus `RATIONAL_B_SPLINE_SURFACE` when rational)."""
+    if not surf.is_valid():
+        return -1
+    var net_refs = String()
+    for i in range(surf.num_u):
+        if i > 0:
+            net_refs += ","
+        net_refs += "("
+        for j in range(surf.num_v):
+            var p = _convert_pt_f64(surf.control_points[i * surf.num_v + j], scale, z_up)
+            var pid = next_id; next_id += 1
+            lines.append("#" + String(pid) + "=CARTESIAN_POINT('',(" + _step_f6(p[0]) + "," + _step_f6(p[1]) + "," + _step_f6(p[2]) + "));")
+            if j > 0:
+                net_refs += ","
+            net_refs += "#" + String(pid)
+        net_refs += ")"
+
+    var ku = _step_compress_knots(surf.knots_u)
+    var kv = _step_compress_knots(surf.knots_v)
+    var mu_s = String(); var ku_s = String()
+    for i in range(len(ku[0])):
+        if i > 0:
+            mu_s += ","; ku_s += ","
+        mu_s += String(ku[0][i]); ku_s += _step_f6(ku[1][i])
+    var mv_s = String(); var kv_s = String()
+    for i in range(len(kv[0])):
+        if i > 0:
+            mv_s += ","; kv_s += ","
+        mv_s += String(kv[0][i]); kv_s += _step_f6(kv[1][i])
+
+    var sid = next_id; next_id += 1
+    var esc_name = _step_escape(name)
+    if _is_rational_weights(surf.weights):
+        var w_rows = String()
+        for i in range(surf.num_u):
+            if i > 0:
+                w_rows += ","
+            w_rows += "("
+            for j in range(surf.num_v):
+                if j > 0:
+                    w_rows += ","
+                w_rows += _step_f6(surf.weights[i * surf.num_v + j])
+            w_rows += ")"
+        lines.append(
+            "#" + String(sid) + "=(BOUNDED_SURFACE()B_SPLINE_SURFACE(" + String(surf.degree_u) + "," + String(surf.degree_v)
+            + ",(" + net_refs + "),.UNSPECIFIED.,.F.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS(("
+            + mu_s + "),(" + mv_s + "),(" + ku_s + "),(" + kv_s + "),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()"
+            + "RATIONAL_B_SPLINE_SURFACE((" + w_rows + "))REPRESENTATION_ITEM('" + esc_name + "')SURFACE());"
+        )
+    else:
+        lines.append(
+            "#" + String(sid) + "=B_SPLINE_SURFACE_WITH_KNOTS('" + esc_name + "',"
+            + String(surf.degree_u) + "," + String(surf.degree_v)
+            + ",(" + net_refs + "),.UNSPECIFIED.,.F.,.F.,.F.,("
+            + mu_s + "),(" + mv_s + "),(" + ku_s + "),(" + kv_s + "),.UNSPECIFIED.);"
+        )
+    return sid
+
+
+def export_nurbs_step(
+    curves: List[NurbsCurve],
+    surfaces: List[NurbsSurface],
+    cfg: StepExportConfig = StepExportConfig(),
+) -> String:
+    """Exports a collection of `NurbsCurve` and `NurbsSurface` entities as an ISO 10303-21 STEP AP214 file."""
+    var scale = 1000.0 if cfg.units == STEP_UNIT_MM else 1.0
+    var z_up = cfg.up_axis == STEP_UP_Z
+    var pname = _step_escape(cfg.product_name if cfg.product_name.byte_length() > 0 else String("FlintNurbs"))
+    var lines = List[String]()
+    lines.append("#1=APPLICATION_CONTEXT('automotive design');")
+    lines.append("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);")
+    lines.append("#3=PRODUCT_CONTEXT('',#1,'mechanical');")
+    lines.append("#4=PRODUCT('" + pname + "','" + pname + "','',(#3));")
+    lines.append("#5=PRODUCT_DEFINITION_FORMATION('','',#4);")
+    lines.append("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');")
+    lines.append("#7=PRODUCT_DEFINITION('design','',#5,#6);")
+    lines.append("#8=PRODUCT_DEFINITION_SHAPE('','',#7);")
+    if cfg.units == STEP_UNIT_MM:
+        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));")
+    else:
+        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));")
+    lines.append("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));")
+    lines.append("#11=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));")
+    lines.append("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#9,'distance_accuracy_value','Flint NURBS');")
+    lines.append("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));")
+    lines.append("#14=CARTESIAN_POINT('',(0.0,0.0,0.0));")
+    lines.append("#15=DIRECTION('',(0.0,0.0,1.0));")
+    lines.append("#16=DIRECTION('',(1.0,0.0,0.0));")
+    lines.append("#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);")
+    var next_id = 18
+
+    var item_refs = String("#17")
+    for ci in range(len(curves)):
+        var cid = emit_step_nurbs_curve(curves[ci], lines, next_id, scale, z_up, "curve_" + String(ci))
+        if cid > 0:
+            item_refs += ",#" + String(cid)
+    for si in range(len(surfaces)):
+        var sid = emit_step_nurbs_surface(surfaces[si], lines, next_id, scale, z_up, "surface_" + String(si))
+        if sid > 0:
+            item_refs += ",#" + String(sid)
+
+    var rep_id = next_id; next_id += 1
+    lines.append("#" + String(rep_id) + "=GEOMETRICALLY_BOUNDED_SURFACE_SHAPE_REPRESENTATION('" + pname + "',(" + item_refs + "),#13);")
+    var sdr_id = next_id; next_id += 1
+    lines.append("#" + String(sdr_id) + "=SHAPE_DEFINITION_REPRESENTATION(#8,#" + String(rep_id) + ");")
+
+    var out = String(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Flint Engine v6 Clean-Room NURBS STEP Export'),'2;1');\n"
+        "FILE_NAME('" + pname + ".step','2026-01-01T00:00:00',('Flint'),('Flint Engine v6'),'Pure Mojo 1.2','Flint','');\n"
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n"
     )
     for i in range(len(lines)):

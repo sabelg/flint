@@ -79,15 +79,29 @@ def _prof_draw_text(
 
 
 struct ProfilerFrameSample(Copyable, Movable):
-    """Single frame's CPU + GPU timing sample stored in the 120-frame ring."""
+    """Single frame's CPU + GPU timing sample plus historical flamegraph spans stored in the 120-frame ring."""
     var frame_index: Int
     var cpu_ms: Float32
     var gpu_ms: Float32
+    var cpu_events: List[DisplayEvent]
+    var cpu_zone_names: List[String]
+    var gpu_passes: List[AaaGpuPassTiming]
 
     def __init__(out self, frame_index: Int = 0, cpu_ms: Float32 = 0.0, gpu_ms: Float32 = 0.0):
         self.frame_index = frame_index
         self.cpu_ms = cpu_ms
         self.gpu_ms = gpu_ms
+        self.cpu_events = List[DisplayEvent]()
+        self.cpu_zone_names = List[String]()
+        self.gpu_passes = List[AaaGpuPassTiming]()
+
+    def __init__(out self, *, copy: Self):
+        self.frame_index = copy.frame_index
+        self.cpu_ms = copy.cpu_ms
+        self.gpu_ms = copy.gpu_ms
+        self.cpu_events = copy.cpu_events.copy()
+        self.cpu_zone_names = copy.cpu_zone_names.copy()
+        self.gpu_passes = copy.gpu_passes.copy()
 
 
 struct ProfilerPanelAction(Copyable, Movable):
@@ -122,6 +136,9 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     var has_baseline: Bool
     var baseline_gpu_ms: Float32
     var baseline_cpu_ms: Float32
+    var flame_zoom: Float32
+    var flame_pan_ms: Float32
+    var hovered_span_tooltip: String
 
     def __init__(out self):
         self.frames = List[ProfilerFrameSample](capacity=PROF_HISTORY_CAP)
@@ -142,6 +159,9 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         self.has_baseline = False
         self.baseline_gpu_ms = Float32(0.0)
         self.baseline_cpu_ms = Float32(0.0)
+        self.flame_zoom = Float32(1.0)
+        self.flame_pan_ms = Float32(0.0)
+        self.hovered_span_tooltip = String("")
 
     def __init__(out self, *, copy: Self):
         self.frames = copy.frames.copy()
@@ -162,6 +182,36 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         self.has_baseline = copy.has_baseline
         self.baseline_gpu_ms = copy.baseline_gpu_ms
         self.baseline_cpu_ms = copy.baseline_cpu_ms
+        self.flame_zoom = copy.flame_zoom
+        self.flame_pan_ms = copy.flame_pan_ms
+        self.hovered_span_tooltip = copy.hovered_span_tooltip
+
+    def set_flame_window(mut self, zoom: Float32, pan_ms: Float32):
+        self.flame_zoom = max(Float32(1.0), min(Float32(64.0), zoom)) if isfinite(zoom) else Float32(1.0)
+        self.flame_pan_ms = max(Float32(0.0), pan_ms) if isfinite(pan_ms) else Float32(0.0)
+
+    def reset_flame_window(mut self):
+        self.flame_zoom = Float32(1.0)
+        self.flame_pan_ms = Float32(0.0)
+
+    def active_cpu_events(self) -> List[DisplayEvent]:
+        """Returns CPU flamegraph events for the selected historical frame (if any) or live frame."""
+        if self.selected_frame >= 0 and self.selected_frame < len(self.frames):
+            if len(self.frames[self.selected_frame].cpu_events) > 0:
+                return self.frames[self.selected_frame].cpu_events.copy()
+        return self.cpu_events.copy()
+
+    def active_cpu_zone_names(self) -> List[String]:
+        if self.selected_frame >= 0 and self.selected_frame < len(self.frames):
+            if len(self.frames[self.selected_frame].cpu_zone_names) > 0:
+                return self.frames[self.selected_frame].cpu_zone_names.copy()
+        return self.cpu_zone_names.copy()
+
+    def active_gpu_passes(self) -> List[AaaGpuPassTiming]:
+        if self.selected_frame >= 0 and self.selected_frame < len(self.frames):
+            if len(self.frames[self.selected_frame].gpu_passes) > 0:
+                return self.frames[self.selected_frame].gpu_passes.copy()
+        return self.gpu_passes.copy()
 
     def push_frame(
         mut self,
@@ -178,9 +228,15 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         var safe_gpu = max(Float32(0.0), gpu_ms) if isfinite(gpu_ms) else Float32(0.0)
         if len(self.frames) >= PROF_HISTORY_CAP:
             _ = self.frames.pop(0)
-        self.frames.append(ProfilerFrameSample(self.frame_counter, safe_cpu, safe_gpu))
+            if self.selected_frame > 0:
+                self.selected_frame -= 1
+        var sample = ProfilerFrameSample(self.frame_counter, safe_cpu, safe_gpu)
+        sample.cpu_events = self.cpu_events.copy()
+        sample.cpu_zone_names = self.cpu_zone_names.copy()
         if len(pass_timings) > 0:
             self.gpu_passes = pass_timings.copy()
+        sample.gpu_passes = self.gpu_passes.copy()
+        self.frames.append(sample^)
         if aliasing.transient_resource_count > 0 or aliasing.unaliased_bytes > 0:
             self.aliasing = aliasing
         if self.pause_on_spike_ms > Float32(0.0) and safe_gpu >= self.pause_on_spike_ms:
@@ -531,44 +587,152 @@ def draw_profiler_panel(
     ui.draw_list.add_rect_styled(body_r.x, body_r.y, body_r.w, body_r.h, theme.l1_shell, theme.border_subtle, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
 
     if state.active_tab == PROF_TAB_FLAMEGRAPH:
-        # CPU lane row + GPU VkQueryPool pass lane row
-        var lane_h = Float32(20.0)
-        var label_w = Float32(62.0)
+        # Multi-lane flamegraph: CPU Main (thread 0), Worker threads (thread > 0), GPU passes,
+        # with true depth stacking, zone names, zoom/pan window, historical frame replay, and hover tooltip.
+        var cur_cpu_events = state.active_cpu_events()
+        var cur_zone_names = state.active_cpu_zone_names()
+        var cur_gpu_passes = state.active_gpu_passes()
+        state.hovered_span_tooltip = String("")
+
+        var label_w = Float32(66.0)
         var track_x = body_r.x + label_w
         var track_w = max(Float32(40.0), body_r.w - label_w - Float32(8.0))
-        var total_gpu = max(Float64(0.5), state.total_gpu_pass_ms())
+        var row_h = Float32(13.0)
+        var total_gpu = Float64(0.0)
+        for pi in range(len(cur_gpu_passes)):
+            total_gpu += cur_gpu_passes[pi].gpu_ms
+        var total_gpu_safe = max(Float64(0.5), total_gpu)
 
-        _prof_draw_text(ui.draw_list, font_slot, ui.font, "CPU Main", body_r.x + Float32(6.0), body_r.y + Float32(8.0), Float32(10.5), theme.text_secondary)
-        var cpu_span_max = Float32(3.0)
-        for ci in range(len(state.cpu_events)):
-            if state.cpu_events[ci].end_ms > cpu_span_max:
-                cpu_span_max = state.cpu_events[ci].end_ms
-        for ci in range(len(state.cpu_events)):
-            ref ev = state.cpu_events[ci]
-            var sx = track_x + (ev.start_ms / cpu_span_max) * track_w
-            var sw = max(Float32(4.0), ((ev.end_ms - ev.start_ms) / cpu_span_max) * track_w - Float32(1.0))
-            var sy = body_r.y + Float32(6.0) + Float32(ev.depth % 2) * Float32(11.0)
-            ui.draw_list.add_rect(sx, sy, sw, Float32(10.0), _pass_color(ev.zone), Float32(2.0))
+        var cpu_span_max = Float32(total_gpu_safe)
+        var max_depth_main = 0
+        var max_worker_tid = 0
+        var max_depth_worker = 0
+        for ci in range(len(cur_cpu_events)):
+            ref ev = cur_cpu_events[ci]
+            if ev.end_ms > cpu_span_max:
+                cpu_span_max = ev.end_ms
+            if ev.lane == 0:
+                if ev.depth > max_depth_main:
+                    max_depth_main = ev.depth
+            else:
+                if ev.lane > max_worker_tid:
+                    max_worker_tid = ev.lane
+                if ev.depth > max_depth_worker:
+                    max_depth_worker = ev.depth
+        cpu_span_max = max(Float32(1.0), cpu_span_max)
 
-        var gpu_y = body_r.y + Float32(32.0)
-        _prof_draw_text(ui.draw_list, font_slot, ui.font, "GPU Pass", body_r.x + Float32(6.0), gpu_y + Float32(4.0), Float32(10.5), theme.text_secondary)
-        if len(state.gpu_passes) == 0:
+        var zoom = max(Float32(1.0), state.flame_zoom)
+        var view_dur_ms = cpu_span_max / zoom
+        var max_pan = max(Float32(0.0), cpu_span_max - view_dur_ms)
+        var view_start_ms = min(max_pan, max(Float32(0.0), state.flame_pan_ms))
+        var view_end_ms = view_start_ms + view_dur_ms
+
+        # Inline zoom/pan controls in top-right corner of flamegraph body
+        var zctrl_y = body_r.y + Float32(3.0)
+        var zctrl_h = Float32(15.0)
+        var zout_r = RectF(body_r.right() - Float32(78.0), zctrl_y, Float32(22.0), zctrl_h)
+        var zin_r = RectF(body_r.right() - Float32(53.0), zctrl_y, Float32(22.0), zctrl_h)
+        var zrst_r = RectF(body_r.right() - Float32(28.0), zctrl_y, Float32(22.0), zctrl_h)
+        ui.draw_list.add_rect(zout_r.x, zout_r.y, zout_r.w, zout_r.h, theme.l2_card, Float32(2.0))
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "-", zout_r.x + Float32(8.0), zout_r.y + Float32(2.0), Float32(10.0), theme.text_primary)
+        if pressed and zout_r.contains(mx, my):
+            state.set_flame_window(zoom * Float32(0.5), view_start_ms)
+        ui.draw_list.add_rect(zin_r.x, zin_r.y, zin_r.w, zin_r.h, theme.l2_card, Float32(2.0))
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "+", zin_r.x + Float32(7.0), zin_r.y + Float32(2.0), Float32(10.0), theme.text_primary)
+        if pressed and zin_r.contains(mx, my):
+            state.set_flame_window(zoom * Float32(2.0), view_start_ms)
+        ui.draw_list.add_rect(zrst_r.x, zrst_r.y, zrst_r.w, zrst_r.h, theme.l2_card, Float32(2.0))
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "1x", zrst_r.x + Float32(5.0), zrst_r.y + Float32(2.0), Float32(9.0), theme.text_secondary)
+        if pressed and zrst_r.contains(mx, my):
+            state.reset_flame_window()
+
+        # Lane 1: CPU Main (true depth stacking: depth 0..max_depth_main)
+        var main_y = body_r.y + Float32(20.0)
+        var main_rows = min(6, max_depth_main + 1)
+        var main_h = Float32(main_rows) * row_h + Float32(4.0)
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "CPU Main", body_r.x + Float32(6.0), main_y + Float32(2.0), Float32(10.0), theme.text_secondary)
+        for ci in range(len(cur_cpu_events)):
+            ref ev = cur_cpu_events[ci]
+            if ev.lane != 0 or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
+                continue
+            var cl_s = max(ev.start_ms, view_start_ms)
+            var cl_e = min(ev.end_ms, view_end_ms)
+            var sx = track_x + ((cl_s - view_start_ms) / view_dur_ms) * track_w
+            var sw = max(Float32(3.0), ((cl_e - cl_s) / view_dur_ms) * track_w - Float32(1.0))
+            var d_clamped = min(5, max(0, ev.depth))
+            var sy = main_y + Float32(d_clamped) * row_h
+            var zname = cur_zone_names[ev.zone] if (ev.zone >= 0 and ev.zone < len(cur_zone_names)) else ("zone#" + String(ev.zone))
+            ui.draw_list.add_rect(sx, sy, sw, row_h - Float32(1.5), _pass_color(ev.zone), Float32(2.0))
+            if sw >= Float32(34.0):
+                _prof_draw_text(ui.draw_list, font_slot, ui.font, zname, sx + Float32(3.0), sy + Float32(1.0), Float32(9.0), rgba8(15, 23, 42, 245))
+            if RectF(sx, sy, sw, row_h - Float32(1.5)).contains(mx, my):
+                state.hovered_span_tooltip = (
+                    zname + " (" + _prof_fmt_2dp(Float64(ev.end_ms - ev.start_ms)) + " ms, depth=" + String(ev.depth) + ", lane=CPU Main)"
+                )
+
+        # Lane 2: Worker Threads (thread > 0, true depth stacking)
+        var worker_y = main_y + main_h + Float32(4.0)
+        var worker_h = Float32(0.0)
+        if max_worker_tid > 0:
+            var w_rows = min(4, max_depth_worker + 1)
+            worker_h = Float32(w_rows) * row_h + Float32(4.0)
+            _prof_draw_text(ui.draw_list, font_slot, ui.font, "Workers", body_r.x + Float32(6.0), worker_y + Float32(2.0), Float32(10.0), theme.text_secondary)
+            for ci in range(len(cur_cpu_events)):
+                ref ev = cur_cpu_events[ci]
+                if ev.lane <= 0 or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
+                    continue
+                var cl_s = max(ev.start_ms, view_start_ms)
+                var cl_e = min(ev.end_ms, view_end_ms)
+                var sx = track_x + ((cl_s - view_start_ms) / view_dur_ms) * track_w
+                var sw = max(Float32(3.0), ((cl_e - cl_s) / view_dur_ms) * track_w - Float32(1.0))
+                var d_clamped = min(3, max(0, ev.depth))
+                var sy = worker_y + Float32(d_clamped) * row_h
+                var zname = cur_zone_names[ev.zone] if (ev.zone >= 0 and ev.zone < len(cur_zone_names)) else ("zone#" + String(ev.zone))
+                ui.draw_list.add_rect(sx, sy, sw, row_h - Float32(1.5), _pass_color(ev.zone + ev.lane), Float32(2.0))
+                if sw >= Float32(34.0):
+                    _prof_draw_text(ui.draw_list, font_slot, ui.font, zname, sx + Float32(3.0), sy + Float32(1.0), Float32(9.0), rgba8(15, 23, 42, 245))
+                if RectF(sx, sy, sw, row_h - Float32(1.5)).contains(mx, my):
+                    state.hovered_span_tooltip = (
+                        zname + " (" + _prof_fmt_2dp(Float64(ev.end_ms - ev.start_ms)) + " ms, depth=" + String(ev.depth) + ", lane=Worker#" + String(ev.lane) + ")"
+                    )
+
+        # Lane 3: GPU Pass lane
+        var lane_h = Float32(18.0)
+        var gpu_y = worker_y + (worker_h + Float32(4.0) if worker_h > Float32(0.0) else Float32(0.0))
+        _prof_draw_text(ui.draw_list, font_slot, ui.font, "GPU Pass", body_r.x + Float32(6.0), gpu_y + Float32(3.0), Float32(10.0), theme.text_secondary)
+        if len(cur_gpu_passes) == 0:
             _prof_draw_text(
                 ui.draw_list, font_slot, ui.font,
                 "No live VkQueryPool GPU pass timings yet (headless/software or waiting for GPU query)",
-                track_x, gpu_y + Float32(4.0), Float32(10.0), theme.text_muted,
+                track_x, gpu_y + Float32(3.0), Float32(9.5), theme.text_muted,
             )
         else:
-            var cur_x = track_x
-            for pi in range(len(state.gpu_passes)):
-                ref gp = state.gpu_passes[pi]
-                var pw = max(Float32(6.0), Float32(gp.gpu_ms / total_gpu) * track_w - Float32(1.5))
-                ui.draw_list.add_rect(cur_x, gpu_y, pw, lane_h, _pass_color(pi), Float32(3.0))
-                if pw >= Float32(46.0):
-                    _prof_draw_text(ui.draw_list, font_slot, ui.font, gp.pass_name, cur_x + Float32(3.0), gpu_y + Float32(4.0), Float32(9.5), rgba8(15, 23, 42, 245))
-                cur_x += pw + Float32(1.5)
+            var g_cursor_ms = Float32(0.0)
+            for pi in range(len(cur_gpu_passes)):
+                ref gp = cur_gpu_passes[pi]
+                var gp_s = g_cursor_ms
+                var gp_e = g_cursor_ms + Float32(gp.gpu_ms)
+                g_cursor_ms = gp_e
+                if gp_e <= view_start_ms or gp_s >= view_end_ms:
+                    continue
+                var cl_s = max(gp_s, view_start_ms)
+                var cl_e = min(gp_e, view_end_ms)
+                var gx = track_x + ((cl_s - view_start_ms) / view_dur_ms) * track_w
+                var pw = max(Float32(4.0), ((cl_e - cl_s) / view_dur_ms) * track_w - Float32(1.5))
+                ui.draw_list.add_rect(gx, gpu_y, pw, lane_h, _pass_color(pi), Float32(3.0))
+                if pw >= Float32(42.0):
+                    _prof_draw_text(ui.draw_list, font_slot, ui.font, gp.pass_name, gx + Float32(3.0), gpu_y + Float32(3.0), Float32(9.5), rgba8(15, 23, 42, 245))
+                if RectF(gx, gpu_y, pw, lane_h).contains(mx, my):
+                    state.hovered_span_tooltip = gp.pass_name + " (" + _prof_fmt_2dp(gp.gpu_ms) + " ms, lane=GPU)"
 
-        if body_r.h >= Float32(72.0):
+        if state.hovered_span_tooltip.byte_length() > 0:
+            var tip_w = min(body_r.w - Float32(16.0), Float32(state.hovered_span_tooltip.byte_length()) * Float32(6.0) + Float32(14.0))
+            var tip_x = min(body_r.right() - tip_w - Float32(4.0), max(body_r.x + Float32(4.0), mx + Float32(8.0)))
+            var tip_y = max(body_r.y + Float32(2.0), my - Float32(22.0))
+            ui.draw_list.add_rect_styled(tip_x, tip_y, tip_w, Float32(18.0), theme.l2_card, theme.accent_primary, Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER)
+            _prof_draw_text(ui.draw_list, font_slot, ui.font, state.hovered_span_tooltip, tip_x + Float32(6.0), tip_y + Float32(3.0), Float32(9.5), theme.text_primary)
+
+        if gpu_y + Float32(24.0) < body_r.bottom():
             var footer = state.identify_bottleneck()
             if state.selected_frame >= 0 and state.selected_frame < len(state.frames):
                 ref sfr = state.frames[state.selected_frame]
@@ -577,7 +741,7 @@ def draw_profiler_panel(
                 ref lfr = state.frames[len(state.frames) - 1]
                 var d_gpu = lfr.gpu_ms - state.baseline_gpu_ms
                 footer += " | vs base " + ("+" if d_gpu >= Float32(0.0) else "") + _prof_fmt_1dp(d_gpu) + "ms"
-            _prof_draw_text(ui.draw_list, font_slot, ui.font, footer, body_r.x + Float32(6.0), gpu_y + Float32(26.0), Float32(10.5), theme.text_primary)
+            _prof_draw_text(ui.draw_list, font_slot, ui.font, footer, body_r.x + Float32(6.0), gpu_y + Float32(22.0), Float32(10.0), theme.text_primary)
 
     elif state.active_tab == PROF_TAB_VRAM_ALIASING:
         # X = pass index (0..N-1), Y = aliased transient heap offset (0..aliased_peak_bytes)

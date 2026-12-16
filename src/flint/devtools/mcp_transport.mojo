@@ -49,26 +49,36 @@ comptime MCP_ERR_NOT_INITIALIZED: Int = -32002
 comptime MCP_PROTOCOL_LATEST = "2025-06-18"
 """Newest MCP revision this server speaks; `initialize` echoes a supported client version or offers this."""
 
+comptime _MCP_IS_MACOS: Bool = CompilationTarget.is_macos()
+comptime _MCP_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 comptime _AF_UNIX: Int32 = 1
 comptime _SOCK_STREAM: Int32 = 1
-comptime _SOCK_NONBLOCK: Int32 = 2048
-comptime _SOCK_CLOEXEC: Int32 = 524288
-comptime _SOL_SOCKET: Int32 = 1
+comptime _SOCK_NONBLOCK: Int32 = 0 if _MCP_IS_MACOS else 2048
+comptime _SOCK_CLOEXEC: Int32 = 0 if _MCP_IS_MACOS else 524288
+comptime _SOL_SOCKET: Int32 = 0xFFFF if _MCP_IS_MACOS else 1
+comptime _SOL_LOCAL: Int32 = 0
 comptime _SO_PEERCRED: Int32 = 17
-comptime _MSG_NOSIGNAL: Int32 = 0x4000
+comptime _LOCAL_PEERCRED: Int32 = 0x001
+comptime _LOCAL_PEERPID: Int32 = 0x002
+comptime _MSG_NOSIGNAL: Int32 = 0 if _MCP_IS_MACOS else 0x4000
 comptime _EINTR: Int32 = 4
-comptime _EAGAIN: Int32 = 11
+comptime _EAGAIN: Int32 = 35 if _MCP_IS_MACOS else 11
 comptime _POLLOUT: Int16 = 0x0004
 comptime _POLLERR_MASK: Int16 = 0x0008 | 0x0010 | 0x0020
 
-comptime _STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
-comptime _STAT_UID_OFF: Int = 28 if CompilationTarget.is_x86() else 24
+comptime _STAT_MODE_OFF: Int = 4 if _MCP_IS_MACOS else (24 if CompilationTarget.is_x86() else 16)
+comptime _STAT_UID_OFF: Int = 12 if _MCP_IS_MACOS else (28 if CompilationTarget.is_x86() else 24)
 comptime _S_IFMT: UInt32 = 0o170000
 comptime _S_IFDIR: UInt32 = 0o040000
 comptime _S_IFLNK: UInt32 = 0o120000
 comptime _S_IFSOCK: UInt32 = 0o140000
 comptime _STAT_INO_OFF: Int = 8
-"""`st_ino` offset in `struct stat` (x86_64 and aarch64 both: `st_dev` then `st_ino`)."""
+"""`st_ino` offset in `struct stat` (x86_64, aarch64, and macOS 64-bit stat: `st_ino` at +8)."""
+
+# Per-client RBAC scope presets
+comptime MCP_SCOPE_READ_ONLY: Int = 0
+comptime MCP_SCOPE_ASSETS_ONLY: Int = 1
+comptime MCP_SCOPE_FULL_EDITOR: Int = 2
 
 
 # ============================================================================
@@ -93,12 +103,16 @@ def _lstat_mode_uid(path: String) -> Tuple[Bool, UInt32, UInt32]:
     var buf = List[UInt8](length=256, fill=0)
     if external_call["lstat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
         return (False, 0, 0)
-    var mode = (
-        UInt32(buf[_STAT_MODE_OFF])
-        | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
-        | (UInt32(buf[_STAT_MODE_OFF + 2]) << 16)
-        | (UInt32(buf[_STAT_MODE_OFF + 3]) << 24)
-    )
+    var mode: UInt32
+    comptime if _MCP_IS_MACOS:
+        mode = UInt32(buf[_STAT_MODE_OFF]) | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
+    else:
+        mode = (
+            UInt32(buf[_STAT_MODE_OFF])
+            | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
+            | (UInt32(buf[_STAT_MODE_OFF + 2]) << 16)
+            | (UInt32(buf[_STAT_MODE_OFF + 3]) << 24)
+        )
     var uid = (
         UInt32(buf[_STAT_UID_OFF])
         | (UInt32(buf[_STAT_UID_OFF + 1]) << 8)
@@ -1728,15 +1742,26 @@ trait McpTransportHandler:
 # 5. Persistent Non-Blocking Unix Domain Socket Server (`FlintMcpUnixListener`)
 # ============================================================================
 
-def _build_sockaddr_un(path: String) -> List[UInt8]:
-    var addr = List[UInt8](length=110, fill=0)
-    addr[0] = UInt8(1)
-    addr[1] = UInt8(0)
+def _build_sockaddr_un_for_os(path: String, is_macos: Bool) -> List[UInt8]:
+    """Builds `sockaddr_un` with BSD/macOS `(sun_len, sun_family)` or Linux `(sun_family: u16)` layout."""
     var pb = path.as_bytes()
-    var lim = min(107, len(pb))
+    var max_path = 103 if is_macos else 107
+    var lim = min(max_path, len(pb))
+    var total_len = 106 if is_macos else 110
+    var addr = List[UInt8](length=total_len, fill=0)
+    if is_macos:
+        addr[0] = UInt8(2 + lim + 1)  # sun_len
+        addr[1] = UInt8(1)            # sun_family = AF_UNIX
+    else:
+        addr[0] = UInt8(1)            # sun_family lo = AF_UNIX
+        addr[1] = UInt8(0)            # sun_family hi
     for i in range(lim):
         addr[2 + i] = pb[i]
     return addr^
+
+
+def _build_sockaddr_un(path: String) -> List[UInt8]:
+    return _build_sockaddr_un_for_os(path, _MCP_IS_MACOS)
 
 
 @no_inline
@@ -1782,15 +1807,27 @@ def _unix_socket_is_live(path: String) -> Bool:
 
 
 def _peer_pid(cfd: Int) -> Int:
-    """`SO_PEERCRED` pid of a connected `AF_UNIX` peer, or -1."""
-    var ucred = Array[UInt32, 3](fill=0xFFFFFFFF)
-    var optlen = Array[UInt32, 1](fill=12)
-    var rc = external_call["getsockopt", Int32](
-        Int32(cfd), _SOL_SOCKET, _SO_PEERCRED, Pointer(to=ucred[0]), Pointer(to=optlen[0])
-    )
-    if rc != 0 or optlen[0] != UInt32(12):
+    """Peer PID of a connected `AF_UNIX` client (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS), or -1."""
+    comptime if _MCP_IS_MACOS:
+        var pid = Array[Int32, 1](fill=Int32(-1))
+        var optlen = Array[UInt32, 1](fill=UInt32(4))
+        var rc = external_call["getsockopt", Int32](
+            Int32(cfd), _SOL_LOCAL, _LOCAL_PEERPID, Pointer(to=pid[0]), Pointer(to=optlen[0])
+        )
+        if rc != 0:
+            return -1
+        return Int(pid[0])
+    elif _MCP_IS_WINDOWS:
         return -1
-    return Int(Int32(ucred[0]))
+    else:
+        var ucred = Array[UInt32, 3](fill=0xFFFFFFFF)
+        var optlen = Array[UInt32, 1](fill=12)
+        var rc = external_call["getsockopt", Int32](
+            Int32(cfd), _SOL_SOCKET, _SO_PEERCRED, Pointer(to=ucred[0]), Pointer(to=optlen[0])
+        )
+        if rc != 0 or optlen[0] != UInt32(12):
+            return -1
+        return Int(Int32(ucred[0]))
 
 
 def pid_is_descendant_of(pid: Int, ancestor: Int) -> Bool:
@@ -1831,21 +1868,44 @@ def pid_is_descendant_of(pid: Int, ancestor: Int) -> Bool:
 
 
 def _verify_peer_uid(cfd: Int, expected_uid_override: Int = -1) -> Bool:
-    """Verifies `SO_PEERCRED` (`SOL_SOCKET=1, SO_PEERCRED=17`, 12-byte `struct ucred { pid, uid, gid }`)
-    on accepted Linux `AF_UNIX` client `cfd`, rejecting any peer where `peer_uid != getuid()`."""
-    var ucred = Array[UInt32, 3](fill=0xFFFFFFFF)
-    var optlen = Array[UInt32, 1](fill=12)
-    var rc = external_call["getsockopt", Int32](
-        Int32(cfd),
-        _SOL_SOCKET,
-        _SO_PEERCRED,
-        Pointer(to=ucred[0]),
-        Pointer(to=optlen[0]),
-    )
-    if rc != 0 or optlen[0] != UInt32(12):
-        return False
-    var req_uid = UInt32(expected_uid_override) if expected_uid_override >= 0 else external_call["getuid", UInt32]()
-    return ucred[1] == req_uid
+    """Verifies peer UID on accepted `AF_UNIX` client (`SO_PEERCRED` on Linux, `LOCAL_PEERCRED` `struct xucred` on macOS)."""
+    comptime if _MCP_IS_WINDOWS:
+        return expected_uid_override < 0
+    elif _MCP_IS_MACOS:
+        # Darwin struct xucred: { u_int cr_version (0); uid_t cr_uid (4); short cr_ngroups (8); ... } (76 bytes)
+        var xucred = List[UInt8](length=76, fill=0)
+        var optlen = Array[UInt32, 1](fill=UInt32(76))
+        var rc = external_call["getsockopt", Int32](
+            Int32(cfd),
+            _SOL_LOCAL,
+            _LOCAL_PEERCRED,
+            xucred.unsafe_ptr(),
+            Pointer(to=optlen[0]),
+        )
+        if rc != 0 or optlen[0] < UInt32(8):
+            return False
+        var peer_uid = (
+            UInt32(xucred[4])
+            | (UInt32(xucred[5]) << 8)
+            | (UInt32(xucred[6]) << 16)
+            | (UInt32(xucred[7]) << 24)
+        )
+        var req_uid = UInt32(expected_uid_override) if expected_uid_override >= 0 else external_call["getuid", UInt32]()
+        return peer_uid == req_uid
+    else:
+        var ucred = Array[UInt32, 3](fill=0xFFFFFFFF)
+        var optlen = Array[UInt32, 1](fill=12)
+        var rc = external_call["getsockopt", Int32](
+            Int32(cfd),
+            _SOL_SOCKET,
+            _SO_PEERCRED,
+            Pointer(to=ucred[0]),
+            Pointer(to=optlen[0]),
+        )
+        if rc != 0 or optlen[0] != UInt32(12):
+            return False
+        var req_uid = UInt32(expected_uid_override) if expected_uid_override >= 0 else external_call["getuid", UInt32]()
+        return ucred[1] == req_uid
 
 
 struct FlintMcpUnixListener(Movable):
@@ -2550,3 +2610,283 @@ def run_mcp_connect_stdio(sock_path: String) -> Int:
 
     close_fd(sock_fd)
     return rc_out
+
+
+# ============================================================================
+# 6. MCP Streamable HTTP (`POST /mcp` + SSE), Pagination & Per-Client RBAC
+# ============================================================================
+
+
+def mcp_scope_name(scope: Int) -> String:
+    if scope == MCP_SCOPE_READ_ONLY:
+        return "READ_ONLY"
+    if scope == MCP_SCOPE_ASSETS_ONLY:
+        return "ASSETS_ONLY"
+    return "FULL_EDITOR"
+
+
+def mcp_scope_from_name(name: String) -> Int:
+    if name == "READ_ONLY" or name == "read_only":
+        return MCP_SCOPE_READ_ONLY
+    if name == "ASSETS_ONLY" or name == "assets_only":
+        return MCP_SCOPE_ASSETS_ONLY
+    return MCP_SCOPE_FULL_EDITOR
+
+
+def mcp_scope_allows_tool(scope: Int, tool_name: String) -> Bool:
+    """Enforces per-client RBAC scope presets (`READ_ONLY`, `ASSETS_ONLY`, `FULL_EDITOR`)."""
+    if scope == MCP_SCOPE_FULL_EDITOR:
+        return True
+    if scope == MCP_SCOPE_READ_ONLY:
+        return not mcp_tool_is_mutating(tool_name)
+    if scope == MCP_SCOPE_ASSETS_ONLY:
+        if not mcp_tool_is_mutating(tool_name):
+            return True
+        return (
+            tool_name.startswith("asset.")
+            or tool_name.startswith("assets.")
+            or tool_name.startswith("creative.")
+            or tool_name.startswith("material.")
+            or tool_name.startswith("cook.")
+        )
+    return False
+
+
+@fieldwise_init
+struct McpHttpRequest(Copyable, Movable):
+    """Parsed MCP Streamable HTTP (`POST /mcp`) request frame."""
+    var valid: Bool
+    var method: String
+    var path: String
+    var content_type: String
+    var accept: String
+    var session_id: String
+    var authorization: String
+    var body: String
+
+    def __init__(out self):
+        self.valid = False
+        self.method = String()
+        self.path = String()
+        self.content_type = String()
+        self.accept = String()
+        self.session_id = String()
+        self.authorization = String()
+        self.body = String()
+
+    def wants_sse(self) -> Bool:
+        return self.accept.find("text/event-stream") >= 0
+
+
+def _ascii_lower_str(s: String) -> String:
+    var b = s.as_bytes()
+    var out = List[UInt8](capacity=len(b))
+    for i in range(len(b)):
+        var c = b[i]
+        if c >= 65 and c <= 90:
+            out.append(c + 32)
+        else:
+            out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def parse_mcp_http_request(raw: List[UInt8]) -> McpHttpRequest:
+    """Parses an HTTP/1.1 MCP Streamable HTTP request (`POST /mcp` + JSON-RPC body)."""
+    var req = McpHttpRequest()
+    var n = len(raw)
+    if n < 16 or n > MAX_MCP_MESSAGE_BYTES + MAX_MCP_HEADER_BYTES:
+        return req^
+    # Locate "\r\n\r\n" header terminator
+    var hdr_end = -1
+    var hdr_lim = min(n - 3, MAX_MCP_HEADER_BYTES)
+    for i in range(hdr_lim):
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10:
+            hdr_end = i
+            break
+    if hdr_end <= 0:
+        return req^
+
+    var hdr_bytes = List[UInt8](capacity=hdr_end)
+    for i in range(hdr_end):
+        hdr_bytes.append(raw[i])
+    var hdr_str = String(unsafe_from_utf8=hdr_bytes)
+    var lines = hdr_str.split("\r\n")
+    if len(lines) == 0:
+        return req^
+    var req_line = String(lines[0]).split(" ")
+    if len(req_line) < 2:
+        return req^
+    req.method = String(req_line[0])
+    req.path = String(req_line[1])
+
+    var content_len = -1
+    for li in range(1, len(lines)):
+        var line = String(lines[li])
+        var colon = line.find(":")
+        if colon <= 0:
+            continue
+        var k = _ascii_lower_str(String(line[byte=0:colon].strip()))
+        var v = String(line[byte=colon + 1 :].strip())
+        if k == "content-type":
+            req.content_type = v
+        elif k == "accept":
+            req.accept = v
+        elif k == "mcp-session-id":
+            req.session_id = v
+        elif k == "authorization":
+            req.authorization = v
+        elif k == "content-length":
+            try:
+                content_len = Int(v)
+            except:
+                return req^
+
+    var body_start = hdr_end + 4
+    var avail = n - body_start
+    if content_len >= 0:
+        if content_len > avail or content_len > MAX_MCP_MESSAGE_BYTES:
+            return req^
+        avail = content_len
+    var body_bytes = List[UInt8](capacity=avail)
+    for i in range(avail):
+        body_bytes.append(raw[body_start + i])
+    req.body = String(unsafe_from_utf8=body_bytes)
+    req.valid = (req.method == "POST" or req.method == "GET" or req.method == "DELETE") and req.path.startswith("/mcp")
+    return req^
+
+
+def format_mcp_http_json_response(
+    status_code: Int,
+    body_json: String,
+    session_id: String = "",
+) -> String:
+    """Formats an HTTP/1.1 JSON-RPC response for MCP Streamable HTTP (`POST /mcp`)."""
+    var reason = "OK"
+    if status_code == 202:
+        reason = "Accepted"
+    elif status_code == 400:
+        reason = "Bad Request"
+    elif status_code == 401:
+        reason = "Unauthorized"
+    elif status_code == 403:
+        reason = "Forbidden"
+    elif status_code == 404:
+        reason = "Not Found"
+    var out = "HTTP/1.1 " + String(status_code) + " " + reason + "\r\n"
+    out += "Content-Type: application/json\r\n"
+    if session_id.byte_length() > 0:
+        out += "Mcp-Session-Id: " + session_id + "\r\n"
+    out += "Content-Length: " + String(body_json.byte_length()) + "\r\n"
+    out += "Connection: close\r\n\r\n"
+    out += body_json
+    return out^
+
+
+def format_mcp_sse_event(
+    event_type: String,
+    data_json: String,
+    event_id: String = "",
+) -> String:
+    """Formats a single Server-Sent Event (`text/event-stream`) frame for MCP Streamable HTTP."""
+    var out = String()
+    if event_id.byte_length() > 0:
+        out += "id: " + event_id + "\n"
+    if event_type.byte_length() > 0:
+        out += "event: " + event_type + "\n"
+    out += "data: " + data_json + "\n\n"
+    return out^
+
+
+def format_mcp_http_sse_response(
+    events: List[String],
+    session_id: String = "",
+) -> String:
+    """Formats an HTTP/1.1 `text/event-stream` response carrying one or more MCP SSE frames."""
+    var body = String()
+    for i in range(len(events)):
+        body += events[i]
+    var out = String("HTTP/1.1 200 OK\r\n")
+    out += "Content-Type: text/event-stream\r\n"
+    out += "Cache-Control: no-cache\r\n"
+    if session_id.byte_length() > 0:
+        out += "Mcp-Session-Id: " + session_id + "\r\n"
+    out += "Content-Length: " + String(body.byte_length()) + "\r\n"
+    out += "Connection: close\r\n\r\n"
+    out += body
+    return out^
+
+
+def mcp_paginate_tools_list_json(
+    full_tools_json: String,
+    cursor: String = "",
+    page_size: Int = 20,
+) -> String:
+    """Applies MCP cursor pagination (`cursor` / `nextCursor`) over a `{"tools":[...]}` catalog JSON."""
+    var b = full_tools_json.as_bytes()
+    var n = len(b)
+    # Locate start of the tools array '['
+    var arr_start = -1
+    var key_pos = full_tools_json.find('"tools"')
+    if key_pos >= 0:
+        var p = key_pos + 7
+        while p < n and b[p] != 91:  # '['
+            p += 1
+        if p < n:
+            arr_start = p + 1
+    if arr_start < 0:
+        return full_tools_json
+
+    # Extract each top-level tool object `{...}` inside `"tools":[...]`
+    var items = List[String]()
+    var i = arr_start
+    while i < n:
+        while i < n and (b[i] == 32 or b[i] == 9 or b[i] == 10 or b[i] == 13 or b[i] == 44):
+            i += 1
+        if i >= n or b[i] == 93:  # ']'
+            break
+        if b[i] != 123:  # '{'
+            break
+        var obj_start = i
+        var depth = 0
+        var in_str = False
+        while i < n:
+            var ch = b[i]
+            if in_str:
+                if ch == 92 and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == 34:
+                    in_str = False
+            else:
+                if ch == 34:
+                    in_str = True
+                elif ch == 123:
+                    depth += 1
+                elif ch == 125:
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+            i += 1
+        items.append(String(full_tools_json[byte=obj_start:i]))
+
+    var total = len(items)
+    var start_idx = 0
+    if cursor.byte_length() > 0:
+        try:
+            start_idx = max(0, Int(cursor))
+        except:
+            start_idx = 0
+    var psize = max(1, page_size)
+    var end_idx = min(total, start_idx + psize)
+
+    var out = String('{"tools":[')
+    for k in range(start_idx, end_idx):
+        if k > start_idx:
+            out += ","
+        out += items[k]
+    out += "]"
+    if end_idx < total:
+        out += ',"nextCursor":"' + String(end_idx) + '"'
+    out += "}"
+    return out^

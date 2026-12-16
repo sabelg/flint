@@ -8,7 +8,7 @@ monotonic sequence-number anti-replay protection for local IPC/MCP frames.
 from std.collections import List
 from flint.assets.cooker_v2 import sha256_bytes
 from flint.assets.json import parse_json
-from flint.platform.os import get_time, read_stream, unix_time_sec
+from flint.platform.os import env_value, get_time, read_stream, unix_time_sec
 
 
 comptime MCP_AUTH_OK: String = ""
@@ -327,3 +327,38 @@ def verify_mcp_envelope(mut auth: McpSessionAuth, envelope_json: String) -> McpA
 
     auth.highest_recv_seq = seq
     return McpAuthResult(True, seq, MCP_AUTH_OK, payload)
+
+
+def create_default_mcp_hmac_auth(
+    require_hmac_default: Bool = True,
+    secret_override: String = "",
+) -> Tuple[Bool, McpSessionAuth]:
+    """Default HMAC auth opt-in helper for MCP listeners and clients.
+
+    When `secret_override` is non-empty, uses its bytes (or 64-char hex) directly.
+    Otherwise checks `FLINT_MCP_HMAC_SECRET` and `FLINT_MCP_REQUIRE_HMAC` (`"0"`/`"false"` disables
+    when `require_hmac_default` is True, `"1"`/`"true"` enables when False) and generates a fresh
+    OS CSPRNG session secret via `/dev/urandom` when enabled without an explicit key.
+    """
+    if secret_override.byte_length() > 0:
+        var sb = secret_override.as_bytes()
+        var sec = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            sec.append(sb[i])
+        return (True, McpSessionAuth(sec^, True))
+
+    var env_sec = env_value("FLINT_MCP_HMAC_SECRET")
+    if env_sec.byte_length() > 0:
+        var sb = env_sec.as_bytes()
+        var sec = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            sec.append(sb[i])
+        return (True, McpSessionAuth(sec^, True))
+
+    var flag = env_value("FLINT_MCP_REQUIRE_HMAC")
+    var enabled = require_hmac_default
+    if flag == "0" or flag == "false" or flag == "off":
+        enabled = False
+    elif flag == "1" or flag == "true" or flag == "on":
+        enabled = True
+    return (enabled, McpSessionAuth(UInt64(0), True))

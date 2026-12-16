@@ -1169,6 +1169,45 @@ struct ProfileTimeline(Movable):
             out += "\n"
         return out^
 
+    def export_remote_telemetry_json(self, max_frames: Int = 30) -> String:
+        """Exports a remote JSON telemetry snapshot (frames, per-zone ms, RSS MB)
+        for TCP/WebSocket profiler streamers."""
+        var n_frames = min(max(0, max_frames), min(self.frame, HISTORY_FRAMES))
+        var zcount = self.zone_count()
+        var out = String('{"schema":"flint.profiler.telemetry.v1"')
+        out += ',"total_frames":' + String(self.frame)
+        out += ',"memory_rss_mb":' + report_ms(Float32(read_proc_statm_rss_mb()))
+        out += ',"zones":['
+        for z in range(zcount):
+            if z > 0:
+                out += ","
+            out += '"' + self.zone_label(z) + '"'
+        out += '],"frames":['
+        for k in range(n_frames):
+            if k > 0:
+                out += ","
+            var fnum = self.frame - n_frames + k
+            var slot = fnum % HISTORY_FRAMES
+            var frame_ms = (
+                self.history[ZONE_FRAME * HISTORY_FRAMES + slot]
+                if len(self.history) > ZONE_FRAME * HISTORY_FRAMES + slot
+                else Float32(0.0)
+            )
+            out += '{"frame":' + String(fnum) + ',"total_ms":' + report_ms(frame_ms) + ',"zones":{'
+            var first_z = True
+            for z in range(1, zcount):
+                var idx = z * HISTORY_FRAMES + slot
+                if idx < len(self.history):
+                    var zm = self.history[idx]
+                    if zm > Float32(0.0):
+                        if not first_z:
+                            out += ","
+                        out += '"' + self.zone_label(z) + '":' + report_ms(zm)
+                        first_z = False
+            out += "}}"
+        out += "]}"
+        return out^
+
     # ---- the file ----
 
     def open_file(mut self, path: String):
@@ -1426,3 +1465,17 @@ struct ProfileTimeline(Movable):
             offset += count
         self.file_bytes += offset
         self.buffer_used = 0
+
+
+def format_remote_telemetry_tcp_frame(json_payload: String) -> List[UInt8]:
+    """Frames a remote telemetry JSON snapshot with a 4-byte big-endian length prefix for TCP streaming."""
+    var pb = json_payload.as_bytes()
+    var n = len(pb)
+    var out = List[UInt8](capacity=4 + n)
+    out.append(UInt8((n >> 24) & 0xFF))
+    out.append(UInt8((n >> 16) & 0xFF))
+    out.append(UInt8((n >> 8) & 0xFF))
+    out.append(UInt8(n & 0xFF))
+    for i in range(n):
+        out.append(pb[i])
+    return out^

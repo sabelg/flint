@@ -1167,6 +1167,13 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     var new_v_uv = mesh.texcoords.copy()
     var new_v_uv1 = mesh.texcoords1.copy()
     var new_v_col = mesh.colors.copy()
+    var morph_cnt = mesh.morph_count if mesh.morph_count > 0 else 0
+    var has_morph_pos = morph_cnt > 0 and len(mesh.morph_positions) >= morph_cnt * v_count * 3
+    var has_morph_nrm = morph_cnt > 0 and len(mesh.morph_normals) >= morph_cnt * v_count * 3
+    var has_morph_tang = morph_cnt > 0 and len(mesh.morph_tangents) >= morph_cnt * v_count * 3
+    var new_morph_pos = mesh.morph_positions.copy() if has_morph_pos else List[Float32]()
+    var new_morph_nrm = mesh.morph_normals.copy() if has_morph_nrm else List[Float32]()
+    var new_morph_tang = mesh.morph_tangents.copy() if has_morph_tang else List[Float32]()
     var wedge_parent = List[Int](length=v_count, fill=0)
     for vi in range(v_count):
         wedge_parent[vi] = vi
@@ -1319,6 +1326,29 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
                     if has_uv1:
                         new_v_uv1[va * 2] = new_v_uv1[va * 2] * (Float32(1.0) - best_t) + new_v_uv1[vb * 2] * best_t
                         new_v_uv1[va * 2 + 1] = new_v_uv1[va * 2 + 1] * (Float32(1.0) - best_t) + new_v_uv1[vb * 2 + 1] * best_t
+                    if has_morph_pos or has_morph_nrm or has_morph_tang:
+                        var omt_m = Float32(1.0) - best_t
+                        var stride_m = v_count * 3
+                        for mt in range(morph_cnt):
+                            var base_m = mt * stride_m
+                            if has_morph_pos:
+                                for c in range(3):
+                                    new_morph_pos[base_m + va * 3 + c] = (
+                                        new_morph_pos[base_m + va * 3 + c] * omt_m
+                                        + new_morph_pos[base_m + vb * 3 + c] * best_t
+                                    )
+                            if has_morph_nrm:
+                                for c in range(3):
+                                    new_morph_nrm[base_m + va * 3 + c] = (
+                                        new_morph_nrm[base_m + va * 3 + c] * omt_m
+                                        + new_morph_nrm[base_m + vb * 3 + c] * best_t
+                                    )
+                            if has_morph_tang:
+                                for c in range(3):
+                                    new_morph_tang[base_m + va * 3 + c] = (
+                                        new_morph_tang[base_m + va * 3 + c] * omt_m
+                                        + new_morph_tang[base_m + vb * 3 + c] * best_t
+                                    )
                     wedge_parent[vb] = va
             tri_alive[ti] = False
             live_tris -= 1
@@ -1515,6 +1545,45 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
                 if old_v < len(mesh.ao):
                     out_mesh.ao.append(mesh.ao[old_v])
             out_mesh.indices.append(remap[old_v])
+
+    # Compact interpolated morph targets onto surviving vertices in exact `out_mesh` vertex order
+    if morph_cnt > 0 and (has_morph_pos or has_morph_nrm or has_morph_tang):
+        var out_vc = len(out_mesh.positions) // 3
+        var out_to_old = List[Int](length=out_vc, fill=0)
+        for old_v in range(v_count):
+            var nv = remap[old_v]
+            if nv >= 0 and nv < out_vc:
+                out_to_old[nv] = old_v
+        out_mesh.morph_count = morph_cnt
+        out_mesh.morph_names = mesh.morph_names.copy()
+        var stride_src = v_count * 3
+        if has_morph_pos:
+            out_mesh.morph_positions = List[Float32](capacity=morph_cnt * out_vc * 3)
+            for mt in range(morph_cnt):
+                var base_m = mt * stride_src
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3])
+                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3 + 1])
+                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3 + 2])
+        if has_morph_nrm:
+            out_mesh.morph_normals = List[Float32](capacity=morph_cnt * out_vc * 3)
+            for mt in range(morph_cnt):
+                var base_m = mt * stride_src
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3])
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3 + 1])
+                    out_mesh.morph_normals.append(new_morph_nrm[base_m + ov * 3 + 2])
+        if has_morph_tang:
+            out_mesh.morph_tangents = List[Float32](capacity=morph_cnt * out_vc * 3)
+            for mt in range(morph_cnt):
+                var base_m = mt * stride_src
+                for nv in range(out_vc):
+                    var ov = out_to_old[nv]
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3])
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3 + 1])
+                    out_mesh.morph_tangents.append(new_morph_tang[base_m + ov * 3 + 2])
 
     return (out_mesh^, max(Float32(0.0005), max_err))
 

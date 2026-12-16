@@ -100,6 +100,7 @@ from flint.ui.theme import StudioTheme, rgba8, rgba8_with_alpha
 comptime GRAPH_MODE_SHADER_IR: Int = 0
 comptime GRAPH_MODE_BEHAVIOR_TREE: Int = 1
 comptime GRAPH_MODE_WORLD_RECIPE: Int = 2
+comptime GRAPH_MODE_VFX_GRAPH: Int = 3
 
 comptime GRAPH_ACT_NONE: Int = 0
 comptime GRAPH_ACT_EJECT_MOJO: Int = 1
@@ -188,6 +189,14 @@ struct VisualGraphNode(Copyable, Movable):
 struct VisualGraphEdge(Copyable, ImplicitlyCopyable, Movable):
     var src_idx: Int
     var dst_idx: Int
+    var src_pin: Int
+    var dst_pin: Int
+
+    def __init__(out self, src_idx: Int, dst_idx: Int):
+        self.src_idx = src_idx
+        self.dst_idx = dst_idx
+        self.src_pin = 0
+        self.dst_pin = 0
 
 
 @fieldwise_init
@@ -886,6 +895,14 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             if wrap_root:
                 src += "    b.end_composite()\n"
             src += "    return b^\n"
+        elif self.mode == GRAPH_MODE_VFX_GRAPH:
+            path = String("build/ejected_vfx_graph.mojo")
+            src = (
+                '"""Ejected from Flint Studio Graph Inspector (.flvfx VFX Graph -> Pure Mojo 1.2)."""\n'
+                "# Graph: " + self.graph_title + "\n"
+                "def describe_ejected_vfx_graph() -> String:\n"
+                '    return "' + self.graph_title + " (" + String(len(self.nodes)) + " nodes, " + String(len(self.edges)) + ' links)"\n'
+            )
         else:
             path = String("build/ejected_world_recipe.mojo")
             src = (
@@ -945,8 +962,151 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.eject_count += 1
         return (path, src)
 
+    def _would_create_cycle(self, src_idx: Int, dst_idx: Int) -> Bool:
+        if src_idx == dst_idx:
+            return True
+        var n = len(self.nodes)
+        var visited = List[Bool](length=n, fill=False)
+        var stack = List[Int]()
+        stack.append(dst_idx)
+        while len(stack) > 0:
+            var cur = stack.pop()
+            if cur == src_idx:
+                return True
+            if cur < 0 or cur >= n or visited[cur]:
+                continue
+            visited[cur] = True
+            for ei in range(len(self.edges)):
+                if self.edges[ei].src_idx == cur:
+                    stack.append(self.edges[ei].dst_idx)
+        return False
+
+    def add_node(
+        mut self,
+        title: String,
+        subtitle: String = "",
+        badge_text: String = "NODE",
+        badge_kind: Int = NODE_BADGE_OK,
+    ) -> Int:
+        """Interactively adds a node to the active visual graph and refreshes Sugiyama layout."""
+        var next_id = 0
+        for i in range(len(self.nodes)):
+            if self.nodes[i].id >= next_id:
+                next_id = self.nodes[i].id + 1
+        var idx = len(self.nodes)
+        self.nodes.append(
+            VisualGraphNode(idx if next_id == idx else next_id, title, subtitle, badge_text, badge_kind, 0, 0, Float32(0.0), Float32(0.0))
+        )
+        compute_sugiyama_layers(self.nodes, self.edges)
+        self.params_dirty = True
+        return idx
+
+    def remove_node(mut self, node_idx: Int) -> Bool:
+        """Removes `node_idx` and all incident edges, remapping remaining edge endpoints."""
+        if node_idx < 0 or node_idx >= len(self.nodes):
+            return False
+        var removed_id = self.nodes[node_idx].id
+        _ = self.nodes.pop(node_idx)
+        var kept_edges = List[VisualGraphEdge]()
+        for ei in range(len(self.edges)):
+            var e = self.edges[ei]
+            if e.src_idx == node_idx or e.dst_idx == node_idx:
+                continue
+            var ns = e.src_idx - 1 if e.src_idx > node_idx else e.src_idx
+            var nd = e.dst_idx - 1 if e.dst_idx > node_idx else e.dst_idx
+            kept_edges.append(VisualGraphEdge(ns, nd, e.src_pin, e.dst_pin))
+        self.edges = kept_edges^
+        var kept_params = List[SafeGraphParam]()
+        for pi in range(len(self.params)):
+            if self.params[pi].owner_node_id != removed_id:
+                kept_params.append(self.params[pi].copy())
+        self.params = kept_params^
+        if self.selected_node == node_idx:
+            self.selected_node = -1
+        elif self.selected_node > node_idx:
+            self.selected_node -= 1
+        compute_sugiyama_layers(self.nodes, self.edges)
+        self.params_dirty = True
+        return True
+
+    def connect_pin(
+        mut self,
+        src_idx: Int,
+        src_pin: Int,
+        dst_idx: Int,
+        dst_pin: Int,
+    ) -> Bool:
+        """Connects `(src_idx, src_pin) -> (dst_idx, dst_pin)` rejecting cycles and duplicate wires."""
+        var n = len(self.nodes)
+        if src_idx < 0 or src_idx >= n or dst_idx < 0 or dst_idx >= n or src_pin < 0 or dst_pin < 0:
+            return False
+        if self._would_create_cycle(src_idx, dst_idx):
+            return False
+        for ei in range(len(self.edges)):
+            ref e = self.edges[ei]
+            if e.src_idx == src_idx and e.dst_idx == dst_idx and e.src_pin == src_pin and e.dst_pin == dst_pin:
+                return False
+        self.edges.append(VisualGraphEdge(src_idx, dst_idx, src_pin, dst_pin))
+        compute_sugiyama_layers(self.nodes, self.edges)
+        self.params_dirty = True
+        return True
+
+    def disconnect_pin(
+        mut self,
+        src_idx: Int,
+        dst_idx: Int,
+        src_pin: Int = -1,
+        dst_pin: Int = -1,
+    ) -> Bool:
+        """Disconnects matching pin edge(s) between `src_idx` and `dst_idx`."""
+        var removed = False
+        var kept = List[VisualGraphEdge]()
+        for ei in range(len(self.edges)):
+            var e = self.edges[ei]
+            var match_nodes = e.src_idx == src_idx and e.dst_idx == dst_idx
+            var match_sp = src_pin < 0 or e.src_pin == src_pin
+            var match_dp = dst_pin < 0 or e.dst_pin == dst_pin
+            if match_nodes and match_sp and match_dp:
+                removed = True
+                continue
+            kept.append(e)
+        if removed:
+            self.edges = kept^
+            compute_sugiyama_layers(self.nodes, self.edges)
+            self.params_dirty = True
+        return removed
+
+    def load_vfx_graph(
+        mut self,
+        title: String,
+        node_titles: List[String],
+        node_ops: List[String],
+        links: List[Tuple[Int, Int]],
+    ):
+        """Loads an executable `.flvfx` Effect Tree graph into `GRAPH_MODE_VFX_GRAPH`."""
+        self.mode = GRAPH_MODE_VFX_GRAPH
+        self.graph_title = "VFX (.flvfx): " + title
+        self.nodes.clear()
+        self.edges.clear()
+        self.params.clear()
+        for i in range(len(node_titles)):
+            var op_sub = node_ops[i] if i < len(node_ops) else String("vfx.node")
+            self.nodes.append(
+                VisualGraphNode(i, node_titles[i], op_sub, "FLVFX", NODE_BADGE_OK, 0, 0, Float32(0.0), Float32(0.0))
+            )
+        for li in range(len(links)):
+            var s = links[li][0]
+            var d = links[li][1]
+            if s >= 0 and s < len(self.nodes) and d >= 0 and d < len(self.nodes) and s != d:
+                self.edges.append(VisualGraphEdge(s, d, 0, 0))
+        compute_sugiyama_layers(self.nodes, self.edges)
+
     def to_json(self) -> String:
-        var mode_s = "shader_ir" if self.mode == GRAPH_MODE_SHADER_IR else ("behavior_tree" if self.mode == GRAPH_MODE_BEHAVIOR_TREE else "world_recipe")
+        var mode_s = (
+            "shader_ir" if self.mode == GRAPH_MODE_SHADER_IR
+            else ("behavior_tree" if self.mode == GRAPH_MODE_BEHAVIOR_TREE
+            else ("vfx_graph" if self.mode == GRAPH_MODE_VFX_GRAPH else "world_recipe"))
+        )
         var n_s = String("[")
         for i in range(len(self.nodes)):
             if i > 0:

@@ -2716,19 +2716,34 @@ def _crate_decode_tables(
     return scene^
 
 
+comptime USD_MAX_FILE_BYTES: Int = 256 * 1024 * 1024       # 256 MiB hard input cap
+comptime USD_MAX_SECTIONS: Int = 64                        # Crate TOC sections cap
+comptime USD_MAX_SECTION_BYTES: Int = 128 * 1024 * 1024    # 128 MiB per section cap
+comptime USD_MAX_ZIP_ENTRIES: Int = 1024                   # USDZ archive entries cap
+comptime USD_MAX_ZIP_ENTRY_BYTES: Int = 64 * 1024 * 1024   # 64 MiB per USDZ entry cap
+comptime USD_MAX_USDZ_TOTAL_BYTES: Int = 256 * 1024 * 1024 # 256 MiB cumulative extracted bytes cap
+
+
 def import_usdc(data: List[UInt8]) -> UsdScene:
     """Import a Pixar Crate `.usdc` binary (`PXR-USDC`) into `UsdScene`.
 
-    Decodes real 6-section binary Pixar Crate tables (`TOKENS` + LZ4, `STRINGS`, `FIELDS`,
-    `FIELDSETS`, `PATHS`, `SPECS`) and retains backward-compatible fallback for legacy ASCII-in-SPECS files.
+    Enforces strict bounded allocation caps (`USD_MAX_FILE_BYTES`, `USD_MAX_SECTIONS`,
+    `USD_MAX_SECTION_BYTES`) directly at ingress to prevent fuzz/OOM DoS.
     """
     var scene = UsdScene()
-    if len(data) < 96 or _r_str(data, 0, 8) != "PXR-USDC":
+    var n = len(data)
+    if n < 96 or n > USD_MAX_FILE_BYTES or _r_str(data, 0, 8) != "PXR-USDC":
         return scene^
-    var toc_off = Int(_r_u64(data, 16))
-    if toc_off < 88 or toc_off + 40 > len(data):
+    var toc_off_u64 = _r_u64(data, 16)
+    if toc_off_u64 < UInt64(88) or toc_off_u64 + UInt64(8) > UInt64(n):
         return scene^
-    var n_sec = Int(_r_u64(data, toc_off))
+    var toc_off = Int(toc_off_u64)
+    var n_sec_u64 = _r_u64(data, toc_off)
+    if n_sec_u64 == 0 or n_sec_u64 > UInt64(USD_MAX_SECTIONS):
+        return scene^
+    var n_sec = Int(n_sec_u64)
+    if toc_off + 8 + n_sec * 32 > n:
+        return scene^
     var cur = toc_off + 8
     var tok_s = 0; var tok_n = 0
     var fld_s = 0; var fld_n = 0
@@ -2738,15 +2753,19 @@ def import_usdc(data: List[UInt8]) -> UsdScene:
     var has_tokens = False; var has_fields = False; var has_fsets = False; var has_paths = False; var has_specs = False
 
     for _ in range(n_sec):
-        if cur + 32 > len(data):
-            break
+        if cur + 32 > n:
+            return scene^
         var name_end = 0
         while name_end < 16 and data[cur + name_end] != 0:
             name_end += 1
         var sname = _r_str(data, cur, name_end)
-        var s_start = Int(_r_u64(data, cur + 16))
-        var s_size = Int(_r_u64(data, cur + 24))
+        var s_start_u64 = _r_u64(data, cur + 16)
+        var s_size_u64 = _r_u64(data, cur + 24)
         cur += 32
+        if s_size_u64 > UInt64(USD_MAX_SECTION_BYTES) or s_start_u64 > UInt64(n) or s_size_u64 > UInt64(n) - s_start_u64:
+            return scene^
+        var s_start = Int(s_start_u64)
+        var s_size = Int(s_size_u64)
         if sname == "TOKENS":
             tok_s = s_start; tok_n = s_size; has_tokens = True
         elif sname == "FIELDS":
@@ -2898,34 +2917,48 @@ def export_usdz(
 
 
 def import_usdz(data: List[UInt8]) -> UsdScene:
-    """Read a Store-mode `.usdz` ZIP archive, decode its root `.usdc`/`.usda` layer, and extract
-    all embedded texture entries (`.png`/`.jpg`/`.jpeg`/`.ktx2`) into `UsdScene.model.textures`."""
+    """Read a Store-mode `.usdz` ZIP archive with bounded allocation caps (`USD_MAX_FILE_BYTES`,
+    `USD_MAX_ZIP_ENTRIES`, `USD_MAX_ZIP_ENTRY_BYTES`, `USD_MAX_USDZ_TOTAL_BYTES`), decode its root
+    `.usdc`/`.usda` layer, and extract embedded texture entries into `UsdScene.model.textures`."""
     var scene = UsdScene()
     var n = len(data)
-    if n < 30 or _r_u32(data, 0) != UInt32(0x04034B50):
+    if n < 30 or n > USD_MAX_FILE_BYTES or _r_u32(data, 0) != UInt32(0x04034B50):
         return scene^
 
     var root_slice = List[UInt8]()
     var has_root = False
     var tex_names = List[String]()
     var tex_payloads = List[List[UInt8]]()
+    var total_extracted_bytes = 0
 
-    # Walk all sequential Local File Headers (`PK\x03\x04`)
+    # Walk all sequential Local File Headers (`PK\x03\x04`) with hard entry & size caps
     var cur = 0
     var guard = 0
-    while cur + 30 <= n and _r_u32(data, cur) == UInt32(0x04034B50) and guard < 4096:
+    while cur + 30 <= n and _r_u32(data, cur) == UInt32(0x04034B50) and guard < USD_MAX_ZIP_ENTRIES:
         guard += 1
         var comp_method = _r_u16(data, cur + 8)
-        var comp_size = Int(_r_u32(data, cur + 18))
-        var uncomp_size = Int(_r_u32(data, cur + 22))
+        var comp_size_u = _r_u32(data, cur + 18)
+        var uncomp_size_u = _r_u32(data, cur + 22)
         var fname_len = _r_u16(data, cur + 26)
         var extra_len = _r_u16(data, cur + 28)
+        if (
+            comp_size_u > UInt32(USD_MAX_ZIP_ENTRY_BYTES)
+            or uncomp_size_u > UInt32(USD_MAX_ZIP_ENTRY_BYTES)
+            or fname_len > 4096
+            or extra_len > 65535
+        ):
+            return scene^
+        var comp_size = Int(comp_size_u)
+        var uncomp_size = Int(uncomp_size_u)
         var name_off = cur + 30
         var data_off = name_off + fname_len + extra_len
-        if comp_size < 0 or uncomp_size < 0 or data_off > n or data_off + comp_size > n:
+        if comp_size < 0 or uncomp_size < 0 or data_off > n or comp_size > n - data_off:
             break
+        if total_extracted_bytes + comp_size > USD_MAX_USDZ_TOTAL_BYTES:
+            return scene^
         var ename = _r_str(data, name_off, fname_len)
         if comp_method == 0 and comp_size > 0:
+            total_extracted_bytes += comp_size
             var slice = List[UInt8](capacity=comp_size)
             for i in range(comp_size):
                 slice.append(data[data_off + i])

@@ -33,21 +33,26 @@ from flint.platform.os import (
     write_file_durable,
 )
 
+comptime _SAFE_FS_IS_MACOS: Bool = CompilationTarget.is_macos()
+comptime _SAFE_FS_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 comptime _O_RDONLY: Int32 = 0
 comptime _O_WRONLY: Int32 = 1
-comptime _O_CREAT: Int32 = 0o100
-comptime _O_EXCL: Int32 = 0o200
-comptime _O_NONBLOCK: Int32 = 0o4000
-comptime _O_CLOEXEC: Int32 = 0o2000000
-comptime _O_PATH: Int32 = 0o10000000
-comptime _O_NOFOLLOW: Int32 = 0o400000 if CompilationTarget.is_x86() else 0o100000
-comptime _O_DIRECTORY: Int32 = 0o200000 if CompilationTarget.is_x86() else 0o40000
-comptime _AT_FDCWD: Int32 = -100
+comptime _O_CREAT: Int32 = 0x0200 if _SAFE_FS_IS_MACOS else 0o100
+comptime _O_EXCL: Int32 = 0x0800 if _SAFE_FS_IS_MACOS else 0o200
+comptime _O_NONBLOCK: Int32 = 0x0004 if _SAFE_FS_IS_MACOS else 0o4000
+comptime _O_CLOEXEC: Int32 = 0x1000000 if _SAFE_FS_IS_MACOS else 0o2000000
+comptime _O_PATH: Int32 = 0 if _SAFE_FS_IS_MACOS else 0o10000000
+comptime _O_NOFOLLOW: Int32 = Int32(0x0100) if _SAFE_FS_IS_MACOS else (Int32(0o400000) if CompilationTarget.is_x86() else Int32(0o100000))
+comptime _O_DIRECTORY: Int32 = Int32(0x100000) if _SAFE_FS_IS_MACOS else (Int32(0o200000) if CompilationTarget.is_x86() else Int32(0o40000))
+comptime LINUX_AT_FDCWD: Int32 = -100
+comptime MACOS_AT_FDCWD: Int32 = -2
+comptime _AT_FDCWD: Int32 = MACOS_AT_FDCWD if _SAFE_FS_IS_MACOS else LINUX_AT_FDCWD
 comptime _ENOENT: Int32 = 2
 comptime _EINTR: Int32 = 4
 comptime _EEXIST: Int32 = 17
-comptime _ELOOP: Int32 = 40
-comptime _STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
+comptime _ELOOP: Int32 = 62 if _SAFE_FS_IS_MACOS else 40
+comptime _STAT_MODE_OFF: Int = 4 if _SAFE_FS_IS_MACOS else (24 if CompilationTarget.is_x86() else 16)
+comptime _STAT_MODE_IS_U16: Bool = _SAFE_FS_IS_MACOS
 comptime _S_IFMT: UInt32 = 0o170000
 comptime _S_IFREG: UInt32 = 0o100000
 
@@ -124,7 +129,7 @@ def _realpath(path: String) -> String:
 
 
 def _cwd() -> String:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var buf = List[UInt8](length=4096, fill=0)
         if external_call["getcwd", Int](buf.unsafe_ptr(), Int64(4096)) == 0:
             return String("/")
@@ -224,7 +229,7 @@ def _is_safe_segment(seg: String) -> Bool:
 
 
 def _openat(dfd: Int32, name: String, flags: Int32, mode: Int32 = 0) -> Int32:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var c = _c_bytes(name)
         while True:
             var fd = external_call["openat", Int32](dfd, c.unsafe_ptr(), flags, mode)
@@ -237,7 +242,7 @@ def _openat(dfd: Int32, name: String, flags: Int32, mode: Int32 = 0) -> Int32:
 
 
 def _renameat(old_dfd: Int32, old_name: String, new_dfd: Int32, new_name: String) -> Int32:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var c_old = _c_bytes(old_name)
         var c_new = _c_bytes(new_name)
         var rc = external_call["renameat", Int32](old_dfd, c_old.unsafe_ptr(), new_dfd, c_new.unsafe_ptr())

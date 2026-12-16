@@ -17,10 +17,23 @@ alone, as in `FLINT_CVARS=debug.draw`, turns on.
 """
 from std.collections import Dict, List
 from std.math import abs, isfinite, max, min
-from flint.app.engine_app import Resource
 from flint.core.memory import MEM_TAGS, mem_tag_key, default_budget_mib
-from flint.ecs.world import comp_hash64
+from flint.ecs.world import Resource
 from flint.platform.os import env_now, read_bytes, write_file_durable
+
+
+def _cvar_hash64(name: StaticString) -> UInt64:
+    """Self-contained FNV-1a + SplitMix64 resource ID hash (decoupled from `flint.app` & `comp_hash64`)."""
+    var bytes = name.as_bytes()
+    var h = UInt64(0xCBF29CE484222325)
+    for i in range(len(bytes)):
+        h = (h ^ UInt64(bytes[i])) * UInt64(0x100000001B3)
+    h ^= h >> 30
+    h *= UInt64(0xBF58476D1CE4E5B9)
+    h ^= h >> 27
+    h *= UInt64(0x94D049BB133111EB)
+    h ^= h >> 31
+    return h if h != 0 else UInt64(1)
 
 comptime CVAR_DEBUG_DRAW: Int = 0
 comptime CVAR_DEBUG_PLAYER: Int = 1
@@ -353,7 +366,7 @@ struct CVarRegistry(Resource, Copyable, Movable):
     min/max clamping, monotonic dirty epochs, O(1) `CVarHandle` lookups, and O(1) name resolution.
     Backward-compatible with the legacy `ConsoleVars` API (which is now a direct alias).
     """
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.core.CVarRegistry")
+    comptime RESOURCE_ID: UInt64 = _cvar_hash64("flint.core.CVarRegistry")
 
     var values: List[Float32]
     var int_values: List[Int64]

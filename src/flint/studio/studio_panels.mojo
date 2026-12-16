@@ -597,6 +597,140 @@ struct AssetTileItem(Copyable, Movable):
     var swatch_rgba8: UInt32
 
 
+struct AssetThumbnailEntry(Copyable, Movable):
+    """Cached 16x16 RGBA8 thumbnail preview for an Asset Browser texture or mesh asset."""
+    var path: String
+    var kind: Int
+    var width: Int
+    var height: Int
+    var rgba_pixels: List[UInt8]
+    var avg_rgba8: UInt32
+    var last_used_seq: UInt64
+
+    def __init__(out self, path: String = "", kind: Int = 0, width: Int = 16, height: Int = 16):
+        self.path = path
+        self.kind = kind
+        self.width = width
+        self.height = height
+        self.rgba_pixels = List[UInt8](length=width * height * 4, fill=0)
+        self.avg_rgba8 = UInt32(0xFF475569)
+        self.last_used_seq = UInt64(0)
+
+    def __init__(out self, *, copy: Self):
+        self.path = copy.path
+        self.kind = copy.kind
+        self.width = copy.width
+        self.height = copy.height
+        self.rgba_pixels = copy.rgba_pixels.copy()
+        self.avg_rgba8 = copy.avg_rgba8
+        self.last_used_seq = copy.last_used_seq
+
+
+struct AssetThumbnailCache(Copyable, Movable):
+    """Bounded LRU thumbnail preview cache for Asset Browser textures & meshes."""
+    var entries: List[AssetThumbnailEntry]
+    var max_entries: Int
+    var access_seq: UInt64
+    var hits: Int
+    var misses: Int
+
+    def __init__(out self, max_entries: Int = 256):
+        self.entries = List[AssetThumbnailEntry]()
+        self.max_entries = max(8, max_entries)
+        self.access_seq = UInt64(0)
+        self.hits = 0
+        self.misses = 0
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self.max_entries = copy.max_entries
+        self.access_seq = copy.access_seq
+        self.hits = copy.hits
+        self.misses = copy.misses
+
+    def clear(mut self):
+        self.entries.clear()
+        self.hits = 0
+        self.misses = 0
+
+    def find_index(self, path: String) -> Int:
+        for i in range(len(self.entries)):
+            if self.entries[i].path == path:
+                return i
+        return -1
+
+    def get_or_generate(mut self, path: String, kind: Int, base_swatch_rgba8: UInt32 = UInt32(0xFF38BDF8)) -> Int:
+        """Returns cached thumbnail index for `path`, synthesizing a deterministic 16x16 preview on cache miss."""
+        self.access_seq += UInt64(1)
+        var idx = self.find_index(path)
+        if idx >= 0:
+            self.hits += 1
+            self.entries[idx].last_used_seq = self.access_seq
+            return idx
+        self.misses += 1
+        # Evict oldest entry when full
+        if len(self.entries) >= self.max_entries:
+            var oldest_i = 0
+            for i in range(1, len(self.entries)):
+                if self.entries[i].last_used_seq < self.entries[oldest_i].last_used_seq:
+                    oldest_i = i
+            _ = self.entries.pop(oldest_i)
+
+        var entry = AssetThumbnailEntry(path, kind, 16, 16)
+        entry.last_used_seq = self.access_seq
+        # Hash path for deterministic accent variation + texture/mesh visual pattern
+        var h = UInt64(0xCBF29CE484222325)
+        for b in path.as_bytes():
+            h = (h ^ UInt64(b)) * UInt64(0x100000001B3)
+        var r0 = Int(base_swatch_rgba8 & UInt32(0xFF))
+        var g0 = Int((base_swatch_rgba8 >> 8) & UInt32(0xFF))
+        var b0 = Int((base_swatch_rgba8 >> 16) & UInt32(0xFF))
+        var shift_r = Int(h & UInt64(31)) - 16
+        var shift_g = Int((h >> 8) & UInt64(31)) - 16
+        var shift_b = Int((h >> 16) & UInt64(31)) - 16
+        var acc_r = 0
+        var acc_g = 0
+        var acc_b = 0
+        var is_mesh = path.endswith(".glb") or path.endswith(".gltf") or path.endswith(".obj") or path.endswith(".fbx") or path.endswith(".usd") or path.endswith(".usdz") or path.endswith(".flmodel")
+        for py in range(16):
+            for px in range(16):
+                var off = (py * 16 + px) * 4
+                var shade: Float32
+                if is_mesh:
+                    # Lit sphere silhouette preview for meshes
+                    var nx = (Float32(px) - Float32(7.5)) / Float32(6.5)
+                    var ny = (Float32(py) - Float32(7.5)) / Float32(6.5)
+                    var d2 = nx * nx + ny * ny
+                    if d2 <= Float32(1.0):
+                        var nz = Float32(1.0) - d2
+                        shade = max(Float32(0.25), min(Float32(1.15), Float32(0.35) + (-nx * Float32(0.4) - ny * Float32(0.5) + nz * Float32(0.8))))
+                    else:
+                        shade = Float32(0.18)
+                else:
+                    # Checkerboard / diagonal swatch preview for textures & materials
+                    var chk = ((px // 4) + (py // 4)) & 1
+                    shade = Float32(0.95) if chk == 0 else Float32(0.72)
+                var rr = max(0, min(255, Int(Float32(r0 + shift_r) * shade)))
+                var gg = max(0, min(255, Int(Float32(g0 + shift_g) * shade)))
+                var bb = max(0, min(255, Int(Float32(b0 + shift_b) * shade)))
+                entry.rgba_pixels[off] = UInt8(rr)
+                entry.rgba_pixels[off + 1] = UInt8(gg)
+                entry.rgba_pixels[off + 2] = UInt8(bb)
+                entry.rgba_pixels[off + 3] = UInt8(255)
+                acc_r += rr
+                acc_g += gg
+                acc_b += bb
+        entry.avg_rgba8 = (
+            UInt32(acc_r // 256)
+            | (UInt32(acc_g // 256) << 8)
+            | (UInt32(acc_b // 256) << 16)
+            | (UInt32(255) << 24)
+        )
+        var out_idx = len(self.entries)
+        self.entries.append(entry^)
+        return out_idx
+
+
 struct AssetBrowserPanelState(Copyable, Movable):
     var active_filter: Int
     var active_folder: String
@@ -609,6 +743,7 @@ struct AssetBrowserPanelState(Copyable, Movable):
     var last_click_time: Float32
     var source_tab: Int
     var hero_category: String
+    var thumbnail_cache: AssetThumbnailCache
 
     def __init__(out self):
         self.active_filter = ASSET_FILTER_ALL
@@ -622,6 +757,7 @@ struct AssetBrowserPanelState(Copyable, Movable):
         self.last_click_time = Float32(-10.0)
         self.source_tab = 0
         self.hero_category = String("all")
+        self.thumbnail_cache = AssetThumbnailCache()
 
 
 struct AssetBrowserAction(Copyable, Movable):
@@ -2599,6 +2735,9 @@ def draw_asset_browser_panel_v2(
                 continue
 
             var item = tiles[filtered[idx]].copy()
+            if (item.swatch_rgba8 >> 24) == 0 and (item.filter_kind == ASSET_FILTER_MESHES or item.filter_kind == ASSET_FILTER_MATERIALS):
+                var th_idx = state.thumbnail_cache.get_or_generate(item.rel_path, item.filter_kind)
+                item.swatch_rgba8 = state.thumbnail_cache.entries[th_idx].avg_rgba8
             var tr = RectF(tx, ty, tile_w, tile_h)
             var twid = ui.widget_id("ab_tile_" + item.rel_path)
             var is_sel = state.selected_path == item.rel_path

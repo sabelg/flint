@@ -1676,14 +1676,42 @@ def _parse_native_glb_impl(
                     if cc_ext != -1:
                         mesh.clearcoat = _clamp_f32_range(document.number(document.object_get(cc_ext, "clearcoatFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
                         mesh.clearcoat_roughness = _clamp_f32_range(document.number(document.object_get(cc_ext, "clearcoatRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+                        var cc_tex = document.object_get(cc_ext, "clearcoatTexture")
+                        if cc_tex != -1:
+                            mesh.clearcoat_texture = document.integer(document.object_get(cc_tex, "index"), -1)
+                        var cc_rtex = document.object_get(cc_ext, "clearcoatRoughnessTexture")
+                        if cc_rtex != -1:
+                            mesh.clearcoat_roughness_texture = document.integer(document.object_get(cc_rtex, "index"), -1)
+                        var cc_ntex = document.object_get(cc_ext, "clearcoatNormalTexture")
+                        if cc_ntex != -1:
+                            mesh.clearcoat_normal_texture = document.integer(document.object_get(cc_ntex, "index"), -1)
                     var spec_ext = document.object_get(extensions, "KHR_materials_specular")
                     if spec_ext != -1:
                         mesh.specular_factor = _clamp_f32_range(document.number(document.object_get(spec_ext, "specularFactor"), 1.0), Float32(0.0), Float32(1.0), Float32(1.0))
+                        var spc_col = document.object_get(spec_ext, "specularColorFactor")
+                        if document.array_size(spc_col) == 3:
+                            mesh.specular_color_factor = Vec3(
+                                _clamp_f32_range(document.number(document.at(spc_col, 0), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                                _clamp_f32_range(document.number(document.at(spc_col, 1), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                                _clamp_f32_range(document.number(document.at(spc_col, 2), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                            )
+                        var sp_tex = document.object_get(spec_ext, "specularTexture")
+                        if sp_tex != -1:
+                            mesh.specular_texture = document.integer(document.object_get(sp_tex, "index"), -1)
+                        var spc_tex = document.object_get(spec_ext, "specularColorTexture")
+                        if spc_tex != -1:
+                            mesh.specular_color_texture = document.integer(document.object_get(spc_tex, "index"), -1)
                     var irid_ext = document.object_get(extensions, "KHR_materials_iridescence")
                     if irid_ext != -1:
                         mesh.iridescence = _clamp_f32_range(document.number(document.object_get(irid_ext, "iridescenceFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
                         mesh.iridescence_ior = _clamp_f32_range(document.number(document.object_get(irid_ext, "iridescenceIor"), 1.3), Float32(1.0), Float32(5.0), Float32(1.3))
                         mesh.iridescence_thickness_nm = _clamp_f32_range(document.number(document.object_get(irid_ext, "iridescenceThicknessMaximum"), 100.0), Float32(0.0), Float32(10000.0), Float32(100.0))
+                        var ir_tex = document.object_get(irid_ext, "iridescenceTexture")
+                        if ir_tex != -1:
+                            mesh.iridescence_texture = document.integer(document.object_get(ir_tex, "index"), -1)
+                        var ir_ttex = document.object_get(irid_ext, "iridescenceThicknessTexture")
+                        if ir_ttex != -1:
+                            mesh.iridescence_thickness_texture = document.integer(document.object_get(ir_ttex, "index"), -1)
                     var sheen_ext = document.object_get(extensions, "KHR_materials_sheen")
                     if sheen_ext != -1:
                         var sc = document.object_get(sheen_ext, "sheenColorFactor")
@@ -1694,6 +1722,12 @@ def _parse_native_glb_impl(
                                 _clamp_f32_range(document.number(document.at(sc, 2), 0.0), Float32(0.0), Float32(1.0), Float32(0.0)),
                             )
                         mesh.sheen_roughness = _clamp_f32_range(document.number(document.object_get(sheen_ext, "sheenRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+                        var sh_ctex = document.object_get(sheen_ext, "sheenColorTexture")
+                        if sh_ctex != -1:
+                            mesh.sheen_color_texture = document.integer(document.object_get(sh_ctex, "index"), -1)
+                        var sh_rtex = document.object_get(sheen_ext, "sheenRoughnessTexture")
+                        if sh_rtex != -1:
+                            mesh.sheen_roughness_texture = document.integer(document.object_get(sh_rtex, "index"), -1)
                     var tr_ext = document.object_get(extensions, "KHR_materials_transmission")
                     if tr_ext != -1:
                         mesh.transmission_factor = _clamp_f32_range(
@@ -1702,6 +1736,9 @@ def _parse_native_glb_impl(
                             Float32(1.0),
                             Float32(0.0),
                         )
+                        var tr_tex = document.object_get(tr_ext, "transmissionTexture")
+                        if tr_tex != -1:
+                            mesh.transmission_texture = document.integer(document.object_get(tr_tex, "index"), -1)
                         if mesh.transmission_factor > Float32(0.0) and mesh.alpha_mode == 0:
                             mesh.alpha_mode = 2
                     var ior_ext = document.object_get(extensions, "KHR_materials_ior")
@@ -1719,6 +1756,9 @@ def _parse_native_glb_impl(
                         mesh.volume_thickness = max(
                             Float32(0.0), Float32(document.number(document.object_get(vol_ext, "thicknessFactor"), 0.0))
                         )
+                        var th_tex = document.object_get(vol_ext, "thicknessTexture")
+                        if th_tex != -1:
+                            mesh.thickness_texture = document.integer(document.object_get(th_tex, "index"), -1)
                         mesh.volume_attenuation_distance = max(
                             Float32(0.0), Float32(document.number(document.object_get(vol_ext, "attenuationDistance"), 0.0))
                         )
@@ -1729,6 +1769,18 @@ def _parse_native_glb_impl(
                                 _clamp_f32_range(document.number(document.at(ac, 1), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
                                 _clamp_f32_range(document.number(document.at(ac, 2), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
                             )
+                    var aniso_ext = document.object_get(extensions, "KHR_materials_anisotropy")
+                    if aniso_ext != -1:
+                        mesh.anisotropy_strength = _clamp_f32_range(
+                            document.number(document.object_get(aniso_ext, "anisotropyStrength"), 0.0),
+                            Float32(0.0),
+                            Float32(1.0),
+                            Float32(0.0),
+                        )
+                        mesh.anisotropy_rotation = Float32(document.number(document.object_get(aniso_ext, "anisotropyRotation"), 0.0))
+                        var an_tex = document.object_get(aniso_ext, "anisotropyTexture")
+                        if an_tex != -1:
+                            mesh.anisotropy_texture = document.integer(document.object_get(an_tex, "index"), -1)
                     var unlit_ext = document.object_get(extensions, "KHR_materials_unlit")
                     if unlit_ext != -1:
                         mesh.unlit = True

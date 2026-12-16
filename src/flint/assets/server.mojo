@@ -3026,9 +3026,62 @@ struct AssetServer(Resource, Movable):
 
         return False
 
+    def demote_referenced_mips_under_pressure(mut self, target_max_bytes: Int = -1) -> Int:
+        """Under VRAM/memory pressure, demotes finest resident high-res mips (`< tail_first_mip`)
+        on still-referenced textures (`ref_count > 0`) in LRU order until `total_resident_bytes() <= budget`.
+        Returns the total number of texture mips demoted."""
+        var budget = target_max_bytes if target_max_bytes >= 0 else self.lru_max_bytes
+        var demoted = 0
+        while self.total_resident_bytes() > budget:
+            var best_slot = -1
+            var best_tick = UInt64(0xFFFFFFFFFFFFFFFF)
+            for s in range(len(self.textures.states)):
+                if self.textures.states[s] != ASSET_STATE_READY or not self.textures.payloads[s]:
+                    continue
+                ref tex = self.textures.payloads[s].value()
+                var cur_m = tex.resident_min_mip
+                var tail_lim = min(tex.tail_first_mip, len(tex.mips) - 1) if len(tex.mips) > 0 else 0
+                if cur_m < tail_lim and cur_m >= 0 and cur_m < len(tex.mips) and len(tex.mips[cur_m]) > 0:
+                    if self.textures.last_used_tick[s] < best_tick:
+                        best_tick = self.textures.last_used_tick[s]
+                        best_slot = s
+            if best_slot < 0:
+                break
+            var old_bytes = self.textures.slot_cpu_bytes[best_slot]
+            ref tex_m = self.textures.payloads[best_slot].value()
+            var m = tex_m.resident_min_mip
+            tex_m.mips[m].clear()
+            tex_m.resident_min_mip = m + 1
+            var new_bytes = tex_m.byte_footprint()
+            self.textures.slot_cpu_bytes[best_slot] = new_bytes
+            self.textures.cpu_live_bytes = max(0, self.textures.cpu_live_bytes - old_bytes + new_bytes)
+            self.textures.live_bytes = self.textures.cpu_live_bytes + self.textures.vram_live_bytes
+            if best_slot < len(self.streamer.resident_min_mip):
+                self.streamer.resident_min_mip[best_slot] = tex_m.resident_min_mip
+            demoted += 1
+        return demoted
+
+    def request_mesh_lod(
+        mut self,
+        handle: Handle[CookedMeshAsset],
+        target_lod: Int,
+        priority: Int = 1,
+    ) -> Bool:
+        """Queues a progressive `is_mesh_lod` streaming transition for `handle` to `target_lod`."""
+        if not self.meshes.is_loaded(handle):
+            return False
+        var s = Int(handle.slot())
+        if not self.meshes.payloads[s]:
+            return False
+        var safe_lod = max(0, target_lod)
+        var est_bytes = max(256, self.meshes.slot_cpu_bytes[s] // max(1, (1 << min(safe_lod, 4))))
+        self.streamer.enqueue_mip_upload(s, safe_lod, est_bytes, priority=priority, is_mesh_lod=True)
+        return True
+
     def enforce_lru_budget(mut self) -> Int:
         """Evicts globally oldest unreferenced (`ref_count == 0`) assets across ALL 6 pools
-        until `total_resident_bytes() <= lru_max_bytes`. Returns count of evicted assets."""
+        until `total_resident_bytes() <= lru_max_bytes`, then demotes referenced texture mips under pressure.
+        Returns count of evicted assets + demoted mips."""
         var evicted_count = 0
         while self.total_resident_bytes() > self.lru_max_bytes:
             var best_pool = -1
@@ -3069,6 +3122,8 @@ struct AssetServer(Resource, Movable):
             else:
                 _ = self.raws.evict_slot(best_slot)
             evicted_count += 1
+        if self.total_resident_bytes() > self.lru_max_bytes:
+            evicted_count += self.demote_referenced_mips_under_pressure(self.lru_max_bytes)
         return evicted_count
 
     def tick(mut self, now: Float64 = -1.0) -> Int:
@@ -3154,6 +3209,18 @@ struct AssetServer(Resource, Movable):
                         ):
                             self.streamer.resident_min_mip[u.target_id] = u.sub_level
                         work_done += 1
+            else:
+                # Progressive Mesh LOD streaming (`is_mesh_lod == True`)
+                var ms = u.target_id
+                if ms >= 0 and ms < len(self.meshes.states) and self.meshes.states[ms] == ASSET_STATE_READY and self.meshes.payloads[ms]:
+                    ref mesh_asset = self.meshes.payloads[ms].value()
+                    var max_lod = 0
+                    if len(mesh_asset.geom.meshes) > 0:
+                        max_lod = max(0, len(mesh_asset.geom.meshes[0].lods) - 1)
+                    var clamped_lod = max(0, min(u.sub_level, max_lod)) if max_lod > 0 else max(0, u.sub_level)
+                    mesh_asset.resident_lod = clamped_lod
+                    self.meshes.last_used_tick[ms] = self.current_tick
+                    work_done += 1
 
         # 2. Poll recursive `inotify` AssetWatcher (or throttled `0.25s` `file_stamp` snapshot diffing inside
         #    `AssetWatcher.poll_throttled`) for live hot-reload + transitive dep invalidation + deletions (#068).

@@ -158,3 +158,146 @@ struct NpcBrain(Movable):
             bt.end_composite()
         bt.end_composite()
         return bt^
+
+
+# ============================================================================
+# Non-Blocking Async NPC Dialogue Queue (`NpcBrainQueue`)
+# ============================================================================
+
+comptime NPC_REQ_PENDING: Int = 0
+comptime NPC_REQ_STREAMING: Int = 1
+comptime NPC_REQ_DONE: Int = 2
+comptime NPC_REQ_CANCELLED: Int = 3
+
+
+struct NpcPromptRequest(Copyable, Movable):
+    """Single queued async NPC prompt & streamed token ring."""
+    var request_id: Int
+    var npc_id: Int
+    var prompt: String
+    var max_tokens: Int
+    var state: Int
+    var tokens: List[String]
+    var read_cursor: Int
+    var full_text: String
+
+    def __init__(out self, request_id: Int = 0, npc_id: Int = 0, prompt: String = "", max_tokens: Int = 96):
+        self.request_id = request_id
+        self.npc_id = npc_id
+        self.prompt = prompt
+        self.max_tokens = max_tokens
+        self.state = NPC_REQ_PENDING
+        self.tokens = List[String]()
+        self.read_cursor = 0
+        self.full_text = String("")
+
+    def __init__(out self, *, copy: Self):
+        self.request_id = copy.request_id
+        self.npc_id = copy.npc_id
+        self.prompt = copy.prompt
+        self.max_tokens = copy.max_tokens
+        self.state = copy.state
+        self.tokens = copy.tokens.copy()
+        self.read_cursor = copy.read_cursor
+        self.full_text = copy.full_text
+
+
+struct NpcBrainQueue(Copyable, Movable):
+    """Non-blocking async request/response queue decoupling LLM NPC dialogue generation from the game tick."""
+    var requests: List[NpcPromptRequest]
+    var next_request_id: Int
+    var max_queue_depth: Int
+
+    def __init__(out self, max_queue_depth: Int = 64):
+        self.requests = List[NpcPromptRequest]()
+        self.next_request_id = 1
+        self.max_queue_depth = max(1, max_queue_depth)
+
+    def __init__(out self, *, copy: Self):
+        self.requests = copy.requests.copy()
+        self.next_request_id = copy.next_request_id
+        self.max_queue_depth = copy.max_queue_depth
+
+    def _find_idx(self, request_id: Int) -> Int:
+        for i in range(len(self.requests)):
+            if self.requests[i].request_id == request_id:
+                return i
+        return -1
+
+    def submit_prompt(mut self, npc_id: Int, prompt: String, max_tokens: Int = 96) -> Int:
+        """Enqueues a non-blocking NPC prompt request and returns its monotonic `request_id` (or -1 if full)."""
+        if self.pending_count() >= self.max_queue_depth:
+            return -1
+        var rid = self.next_request_id
+        self.next_request_id += 1
+        self.requests.append(NpcPromptRequest(rid, npc_id, prompt, max(1, max_tokens)))
+        return rid
+
+    def push_generated_token(mut self, request_id: Int, token_text: String, is_final: Bool = False) -> Bool:
+        """Appends a generated token from a background worker / incremental stepper into `request_id`."""
+        var idx = self._find_idx(request_id)
+        if idx < 0:
+            return False
+        ref req = self.requests[idx]
+        if req.state == NPC_REQ_CANCELLED or req.state == NPC_REQ_DONE:
+            return False
+        if token_text.byte_length() > 0:
+            req.tokens.append(token_text)
+            req.full_text += token_text
+        if is_final or len(req.tokens) >= req.max_tokens:
+            req.state = NPC_REQ_DONE
+        else:
+            req.state = NPC_REQ_STREAMING
+        return True
+
+    def poll_token(mut self, request_id: Int) -> Tuple[Bool, String, Bool]:
+        """Non-blocking poll returning `(has_token, token_text, is_done)` for `request_id`."""
+        var idx = self._find_idx(request_id)
+        if idx < 0:
+            return (False, String(""), True)
+        ref req = self.requests[idx]
+        if req.state == NPC_REQ_CANCELLED:
+            return (False, String(""), True)
+        if req.read_cursor < len(req.tokens):
+            var tok = req.tokens[req.read_cursor]
+            req.read_cursor += 1
+            var done = (req.state == NPC_REQ_DONE) and (req.read_cursor >= len(req.tokens))
+            return (True, tok^, done)
+        return (False, String(""), req.state == NPC_REQ_DONE)
+
+    def cancel(mut self, request_id: Int) -> Bool:
+        """Cancels a pending or streaming request immediately so workers stop generating tokens."""
+        var idx = self._find_idx(request_id)
+        if idx < 0:
+            return False
+        if self.requests[idx].state == NPC_REQ_DONE or self.requests[idx].state == NPC_REQ_CANCELLED:
+            return False
+        self.requests[idx].state = NPC_REQ_CANCELLED
+        return True
+
+    def request_state(self, request_id: Int) -> Int:
+        var idx = self._find_idx(request_id)
+        if idx < 0:
+            return -1
+        return self.requests[idx].state
+
+    def pending_count(self) -> Int:
+        var cnt = 0
+        for i in range(len(self.requests)):
+            if self.requests[i].state == NPC_REQ_PENDING or self.requests[i].state == NPC_REQ_STREAMING:
+                cnt += 1
+        return cnt
+
+    def drain_completed(mut self) -> Int:
+        """Removes completed and cancelled entries whose tokens have been fully polled."""
+        var removed = 0
+        var kept = List[NpcPromptRequest]()
+        for i in range(len(self.requests)):
+            ref r = self.requests[i]
+            var finished = r.state == NPC_REQ_CANCELLED or (r.state == NPC_REQ_DONE and r.read_cursor >= len(r.tokens))
+            if finished:
+                removed += 1
+            else:
+                kept.append(r.copy())
+        self.requests = kept^
+        return removed

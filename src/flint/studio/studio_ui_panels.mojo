@@ -2586,42 +2586,63 @@ def emit_studio_ui_draw_list(
             studio.ui_ctx.label(studio.ui_ctx._truncate_text_ellipsis("Primary  ·  " + pri_view.name, ms_inner_w, studio.studio_theme.font_caption), studio.studio_theme.text_secondary)
             _end_insp_card_body(studio.ui_ctx, ms_bg_idx, ms_orig_x, Float32(6.0))
 
+            var mix = studio.compute_selection_mixed_flags()
             var bulk_delta = Vec3()
+            var bulk_rot_delta = Vec3()
+            var bulk_scl_factor = Vec3(1.0, 1.0, 1.0)
             if studio.ui_ctx.collapsible_card("bulk_card_tr", "Bulk Transform & Material", ICON_MOVE, True, field_w)[0]:
                 var b_hdr = studio.ui_ctx.last_item_rect
                 var b_card = _begin_insp_card_body(studio.ui_ctx, b_hdr, studio.studio_theme)
                 var bw = b_card[2]
-                if studio.ui_ctx.drag_float3_v2("bulk_delta", "Move Delta", bulk_delta, speed=0.05, w=bw, align_property_column=True):
+                var move_lbl = "Move Delta (—)" if mix[0] else "Move Delta"
+                if studio.ui_ctx.drag_float3_v2("bulk_delta", move_lbl, bulk_delta, speed=0.05, w=bw, align_property_column=True):
                     studio.begin_edit_interaction()
                     _ = studio.bulk_translate_selected(bulk_delta, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_delta"))
 
+                var rot_lbl = "Rotate Delta (—)" if mix[1] else "Rotate Delta"
+                if studio.ui_ctx.drag_float3_v2("bulk_rot_delta", rot_lbl, bulk_rot_delta, speed=0.5, w=bw, align_property_column=True):
+                    studio.begin_edit_interaction()
+                    _ = studio.bulk_rotate_selected(bulk_rot_delta, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_rot"))
+
+                var scl_lbl = "Scale Factor (—)" if mix[2] else "Scale Factor"
+                if studio.ui_ctx.drag_float3_v2("bulk_scl_delta", scl_lbl, bulk_scl_factor, speed=0.02, w=bw, align_property_column=True):
+                    studio.begin_edit_interaction()
+                    _ = studio.bulk_scale_selected(bulk_scl_factor, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_scl"))
+
                 var b_col = pri_view.base_color
-                if studio.ui_ctx.color_edit3("bulk_col", "Albedo", b_col, min_val=0.0, max_val=1.0, w=bw, leading_label=True):
+                var col_lbl = "Albedo (—)" if mix[3] else "Albedo"
+                if studio.ui_ctx.color_edit3("bulk_col", col_lbl, b_col, min_val=0.0, max_val=1.0, w=bw, leading_label=True):
                     studio.begin_edit_interaction()
                     var f_col = InspectedField("base_color", FIELD_COLOR_RGB)
                     f_col.v3_val = b_col
                     _ = studio.bulk_patch_field("base_color", f_col, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_col"))
 
                 var b_rgh = pri_view.roughness
-                if studio.ui_ctx.slider_float_v2("bulk_rgh", "Roughness", b_rgh, Float32(0.04), Float32(1.0), w=bw):
+                var rgh_lbl = "Roughness (—)" if mix[4] else "Roughness"
+                if studio.ui_ctx.slider_float_v2("bulk_rgh", rgh_lbl, b_rgh, Float32(0.04), Float32(1.0), w=bw):
                     studio.begin_edit_interaction()
                     var f_rgh = InspectedField("roughness", FIELD_F32)
                     f_rgh.f_val = b_rgh
                     _ = studio.bulk_patch_field("roughness", f_rgh, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_rgh"))
 
                 var b_met = pri_view.metallic
-                if studio.ui_ctx.slider_float_v2("bulk_met", "Metallic", b_met, Float32(0.0), Float32(1.0), w=bw):
+                var met_lbl = "Metallic (—)" if mix[5] else "Metallic"
+                if studio.ui_ctx.slider_float_v2("bulk_met", met_lbl, b_met, Float32(0.0), Float32(1.0), w=bw):
                     studio.begin_edit_interaction()
                     var f_met = InspectedField("metallic", FIELD_F32)
                     f_met.f_val = b_met
                     _ = studio.bulk_patch_field("metallic", f_met, coalesce_key=_ui_coalesce_key(studio.ui_edit_seq, "bulk_met"))
 
                 var b_vis = pri_view.visible
-                if studio.ui_ctx.toggle_switch("bulk_vis", "Visible", b_vis, w=bw):
+                var vis_lbl = "Visible (—)" if mix[6] else "Visible"
+                if studio.ui_ctx.toggle_switch("bulk_vis", vis_lbl, b_vis, w=bw):
                     var f_vis = InspectedField("visible", FIELD_BOOL)
                     f_vis.b_val = b_vis
                     _ = studio.bulk_patch_field("visible", f_vis)
                 _end_insp_card_body(studio.ui_ctx, b_card[0], b_card[1], Float32(6.0))
+
+            if studio.ui_ctx.button_v2("bulk_create_prefab", "Create Prefab from Selection", BTN_SECONDARY, -1, field_w, 24.0):
+                _ = studio.create_prefab_from_selection()
 
             if sel_cnt == 2:
                 studio.ui_ctx.label("Primary selection is the gate hinge.", studio.studio_theme.text_secondary)
@@ -3295,10 +3316,31 @@ def emit_studio_ui_draw_list(
                         var pf_p = studio.app.world.get_ptr[PrefabInstanceComponent](sel_e)
                         if pf_p:
                             ref pf = pf_p.value()[unsafe_offset=0]
+                            var pf_path = pf.prefab_ref.rel_path
                             studio.ui_ctx.label("Prefab: " + pf.prefab_name)
-                            studio.ui_ctx.label("Ref: " + pf.prefab_ref.rel_path, studio.ui_ctx.theme.text_muted)
+                            studio.ui_ctx.label("Ref: " + pf_path, studio.ui_ctx.theme.text_muted)
                             studio.ui_ctx.label("Slot: " + String(pf.node_slot) + " | Overrides: " + String(len(pf.overrides)), studio.ui_ctx.theme.text_muted)
+                            var pbtn_w = max(Float32(58.0), (field_w - Float32(18.0)) * Float32(0.5))
+                            studio.ui_ctx.begin_box("insp_pf_row1", FlexStyle.row(gap=4.0, pad=0.0))
+                            if studio.prefab_edit_active:
+                                if studio.ui_ctx.button_v2("pf_exit_stage", "Exit Stage", BTN_PRIMARY, -1, pbtn_w, 22.0):
+                                    _ = studio.exit_prefab_edit_stage(save_changes=True)
+                            else:
+                                if studio.ui_ctx.button_v2("pf_edit_stage", "Edit Stage", BTN_SECONDARY, -1, pbtn_w, 22.0):
+                                    _ = studio.enter_prefab_edit_stage(pf_path)
+                            if studio.ui_ctx.button_v2("pf_apply_ov", "Apply", BTN_SECONDARY, -1, pbtn_w, 22.0):
+                                _ = studio.apply_prefab_overrides(eid)
+                            studio.ui_ctx.end_box()
+                            studio.ui_ctx.begin_box("insp_pf_row2", FlexStyle.row(gap=4.0, pad=0.0))
+                            if studio.ui_ctx.button_v2("pf_revert_ov", "Revert", BTN_SECONDARY, -1, pbtn_w, 22.0):
+                                _ = studio.revert_prefab_overrides(eid)
+                            if studio.ui_ctx.button_v2("pf_unpack", "Unpack", BTN_DANGER, -1, pbtn_w, 22.0):
+                                _ = studio.unpack_prefab(eid)
+                            studio.ui_ctx.end_box()
                         studio.ui_ctx.tree_pop()
+                else:
+                    if studio.ui_ctx.button_v2("insp_create_prefab", "Create Prefab Asset", BTN_SECONDARY, -1, field_w, 22.0):
+                        _ = studio.create_prefab_from_selection()
 
                 var insp_panel_info = studio.dock.find_panel("Inspector")
                 if insp_panel_info[0] >= 0:

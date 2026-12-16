@@ -22,8 +22,72 @@ from flint.assets.cooker_v2 import (
     compute_cook_cache_key,
     cook_workspace,
 )
-from flint.assets.flpk_v3 import ASSET_KIND_MESH, ASSET_KIND_RAW, AssetMeta
+from flint.assets.flpk_v3 import (
+    ASSET_KIND_MESH,
+    ASSET_KIND_RAW,
+    ASSET_KIND_TEXTURE,
+    CHUNK_COMP_CHACHA20_POLY1305,
+    CHUNK_COMP_DELTA_PATCH,
+    CHUNK_COMP_NONE,
+    AssetMeta,
+    AssetUuid,
+    FlpkBuildChunk,
+    FlpkV3MappedArchive,
+    encode_flpk_v3,
+    flpk_apply_delta_patch,
+    flpk_decrypt_chunk_chacha20,
+    flpk_encode_delta_patch,
+    flpk_encrypt_chunk_chacha20,
+    flpk_sign_archive_ed25519,
+    flpk_verify_archive_ed25519,
+    write_flpk_v3,
+)
+from flint.assets.image import encode_png
+from flint.assets.cooker_v2 import cook_png_texture_bundle
 from flint.assets.server import AssetServer
+from flint.core.crash import (
+    MACOS_SA_ONSTACK,
+    MACOS_SA_SIGINFO,
+    MACOS_SIGACTION_BYTES,
+    MACOS_SIGBUS,
+    MINIDUMP_SIGNATURE,
+    binary_build_id,
+    encode_windows_minidump_bytes,
+    macho_build_id,
+    parse_macho64_symtab,
+    parse_pe_symtab,
+    pe_build_id,
+    symbolize_crash_backtrace,
+)
+from flint.core.cvars import CVarRegistry
+from flint.core.profiler import DisplayEvent, ProfileTimeline, format_remote_telemetry_tcp_frame
+from flint.devtools.mcp_auth import create_default_mcp_hmac_auth, sign_mcp_envelope, verify_mcp_envelope
+from flint.devtools.mcp_transport import (
+    MCP_SCOPE_ASSETS_ONLY,
+    MCP_SCOPE_FULL_EDITOR,
+    MCP_SCOPE_READ_ONLY,
+    _build_sockaddr_un_for_os,
+    _mcp_tools_list_json,
+    format_mcp_http_json_response,
+    format_mcp_http_sse_response,
+    format_mcp_sse_event,
+    mcp_paginate_tools_list_json,
+    mcp_scope_allows_tool,
+    parse_mcp_http_request,
+)
+from flint.devtools.safe_fs import MACOS_AT_FDCWD
+from flint.ecs.world import comp_hash64
+from flint.net.kex import ed25519_public_key
+from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
+from flint.scene.scene import PrefabInstanceComponent
+from flint.studio.graph_inspector_panel import GRAPH_MODE_VFX_GRAPH, GraphInspectorState
+from flint.studio.profiler_panel import ProfilerPanelState, draw_profiler_panel
+from flint.studio.studio_app import FlintStudioState
+from flint.studio.studio_panels import AssetBrowserPanelState
+from flint.studio.studio_pie import PIE_PAUSED, PIE_PLAYING
+from flint.ui.context import UiContext
+from flint.ui.flexbox_dock import RectF
+from flint.ui.theme import StudioTheme
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.meshlet import simplify_mesh_qem
 from flint.assets.model import NativeMesh, NativeModel
@@ -581,4 +645,304 @@ def main() raises:
     test_v22e_depgraph_prune_usda_and_watcher_debounce()
     test_v22e_spatial_grid_fem_normals_and_cluster_dag_flvm()
     test_v23d_nav_seed_no_wipeout_usda_ddc_and_delete_invalidation()
-    print("[PASS] ALL v22-E + v23-D ASSETS / NAV / VIRTUAL-MESH DAG TESTS PASSED!")
+    test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming()
+    print("[PASS] ALL v22-E + v23-D + POD 5 TESTS PASSED!")
+
+
+def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
+    print("  [5/5] Pod 5: Cross-OS Crash, Decoupled CVars, MCP HTTP/Pagination/RBAC, Studio Prefab/Graph/Flamegraph/PIE/Thumbs, flpk v3 Crypto/Delta & AssetServer VRAM/LOD...")
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. Cross-OS Crash Handler ABI + Mach-O LC_UUID/symtab + PE build-id/symtab + Windows MDMP
+    assert_equal(MACOS_SIGBUS, 10)
+    assert_equal(MACOS_SA_SIGINFO, 0x40)
+    assert_equal(MACOS_SA_ONSTACK, 0x0001)
+    assert_equal(MACOS_SIGACTION_BYTES, 16)
+
+    # Synthetic 64-bit Mach-O with LC_UUID + LC_SYMTAB + 1 nlist_64 symbol `_flint_tick` @ 0x4000
+    var macho = List[UInt8](length=128, fill=0)
+    # mach_header_64 (32B): magic=0xFEEDFACF, ncmds=2, sizeofcmds=48 (24 + 24)
+    macho[0] = 0xCF; macho[1] = 0xFA; macho[2] = 0xED; macho[3] = 0xFE
+    macho[16] = 2; macho[20] = 48
+    # LC_UUID (cmd=0x1B, cmdsize=24) at offset 32
+    macho[32] = 0x1B; macho[36] = 24
+    for i in range(16):
+        macho[40 + i] = UInt8(0xA0 + i)
+    # LC_SYMTAB (cmd=0x02, cmdsize=24) at offset 56: symoff=80, nsyms=1, stroff=96, strsize=16
+    macho[56] = 0x02; macho[60] = 24
+    macho[64] = 80; macho[68] = 1; macho[72] = 96; macho[76] = 16
+    # nlist_64 (16B) at offset 80: n_strx=1, n_type=0x0F, n_value=0x4000
+    macho[80] = 1; macho[84] = 0x0F
+    macho[88] = 0x00; macho[89] = 0x40
+    # string table at offset 96: "\0_flint_tick\0"
+    var sym_s = String("_flint_tick").as_bytes()
+    for i in range(len(sym_s)):
+        macho[97 + i] = sym_s[i]
+    var mid = macho_build_id(macho)
+    assert_equal(mid.byte_length(), 32)
+    assert_equal(binary_build_id(macho), mid)
+    var msyms = parse_macho64_symtab(macho)
+    assert_equal(len(msyms), 1)
+    assert_equal(msyms[0].name, "_flint_tick")
+    var mbt = symbolize_crash_backtrace(macho, [UInt64(0x4010)], UInt64(0))
+    assert_equal(mbt[0], "_flint_tick+0x10")
+
+    # Synthetic PE/COFF with RSDS GUID + COFF symbol `WinMain` @ 0x2000
+    var pe = List[UInt8](length=256, fill=0)
+    pe[0] = 0x4D; pe[1] = 0x5A  # MZ
+    pe[0x3C] = 64               # pe_off = 64
+    pe[64] = 0x50; pe[65] = 0x45  # PE\0\0
+    # COFF @ 68: PointerToSymbolTable (off+8=76) = 160, NumberOfSymbols (off+12=80) = 1
+    pe[76] = 160; pe[80] = 1
+    # Embed RSDS signature at offset 120
+    pe[120] = 0x52; pe[121] = 0x53; pe[122] = 0x44; pe[123] = 0x53
+    for i in range(16):
+        pe[124 + i] = UInt8(0x10 + i)
+    pe[140] = 1  # age=1
+    # COFF symbol at 160 (18 bytes): short name "WinMain\0", value=0x2000, section=1
+    var wname = String("WinMain").as_bytes()
+    for i in range(len(wname)):
+        pe[160 + i] = wname[i]
+    pe[168] = 0x00; pe[169] = 0x20  # value=0x2000
+    pe[172] = 1                     # section=1
+    assert_true(pe_build_id(pe).find("-0x1") > 0)
+    var psyms = parse_pe_symtab(pe)
+    assert_equal(len(psyms), 1)
+    assert_equal(psyms[0].name, "WinMain")
+
+    var mdmp = encode_windows_minidump_bytes(UInt32(0xC0000005), UInt64(0x7FF600001234), UInt64(0x1000), UInt64(0x1020), "test-id")
+    assert_true(len(mdmp) >= 140)
+    var mdmp_sig = UInt32(mdmp[0]) | (UInt32(mdmp[1]) << 8) | (UInt32(mdmp[2]) << 16) | (UInt32(mdmp[3]) << 24)
+    assert_equal(mdmp_sig, MINIDUMP_SIGNATURE)
+
+    # 2. Decoupled core/cvars.mojo (zero flint.app import cycle, exact RESOURCE_ID parity)
+    assert_equal(CVarRegistry.RESOURCE_ID, comp_hash64("flint.core.CVarRegistry"))
+    var cv_app = EngineApp(AppConfig(worker_threads=0))
+    cv_app.insert_resource[CVarRegistry](CVarRegistry())
+    assert_true(cv_app.resources.has[CVarRegistry]())
+
+    # 3. MCP Cross-OS ABI, Streamable HTTP, Pagination, RBAC, HMAC opt-in & Remote Profiler
+    assert_equal(Int(MACOS_AT_FDCWD), -2)
+    var sun_mac = _build_sockaddr_un_for_os("/tmp/a.sock", True)
+    assert_equal(Int(sun_mac[0]), 2 + 11 + 1)  # sun_len
+    assert_equal(Int(sun_mac[1]), 1)           # AF_UNIX
+
+    var http_raw = _str_bytes(
+        "POST /mcp HTTP/1.1\r\n"
+        + "Host: localhost\r\n"
+        + "Content-Type: application/json\r\n"
+        + "Accept: application/json, text/event-stream\r\n"
+        + "Mcp-Session-Id: sess-42\r\n"
+        + "Content-Length: 38\r\n\r\n"
+        + '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+    )
+    var hreq = parse_mcp_http_request(http_raw)
+    assert_true(hreq.valid and hreq.wants_sse() and hreq.session_id == "sess-42")
+    var hresp = format_mcp_http_json_response(200, '{"jsonrpc":"2.0","id":1,"result":{}}', "sess-42")
+    assert_true(hresp.find("HTTP/1.1 200 OK") == 0 and hresp.find("Mcp-Session-Id: sess-42") > 0)
+    var sse_ev = format_mcp_sse_event("message", '{"ok":true}', "evt-1")
+    var sse_http = format_mcp_http_sse_response([sse_ev], "sess-42")
+    assert_true(sse_http.find("text/event-stream") > 0 and sse_http.find("event: message") > 0)
+
+    var full_tools = _mcp_tools_list_json(False)
+    var p0 = mcp_paginate_tools_list_json(full_tools, "", 10)
+    assert_true(p0.find('"nextCursor":"10"') > 0)
+    var p_end = mcp_paginate_tools_list_json(full_tools, "1000", 10)
+    assert_true(p_end.find("nextCursor") < 0)
+
+    assert_true(mcp_scope_allows_tool(MCP_SCOPE_READ_ONLY, "ecs.query_entities"))
+    assert_false(mcp_scope_allows_tool(MCP_SCOPE_READ_ONLY, "ecs.spawn_entity"))
+    assert_true(mcp_scope_allows_tool(MCP_SCOPE_ASSETS_ONLY, "asset.import"))
+    assert_false(mcp_scope_allows_tool(MCP_SCOPE_ASSETS_ONLY, "ecs.despawn_entity"))
+    assert_true(mcp_scope_allows_tool(MCP_SCOPE_FULL_EDITOR, "ecs.despawn_entity"))
+
+    var hmac_pair = create_default_mcp_hmac_auth(True, "0123456789abcdef0123456789abcdef")
+    assert_true(hmac_pair[0])
+    var signer = hmac_pair[1].copy()
+    var verifier = signer.clone_peer()
+    var env_s = sign_mcp_envelope(signer, '{"method":"ping"}')
+    assert_true(verify_mcp_envelope(verifier, env_s).ok)
+
+    var tl = ProfileTimeline()
+    tl.frame = 2
+    var telem = tl.export_remote_telemetry_json(10)
+    assert_true(telem.find('"schema":"flint.profiler.telemetry.v1"') >= 0)
+    var tframe = format_remote_telemetry_tcp_frame(telem)
+    assert_equal(len(tframe), 4 + telem.byte_length())
+
+    # 4. Studio Upgrades: Interactive Graph + .flvfx, Multi-Lane Flamegraph, AssetThumbnailCache, Prefab Workflow, PIE Eject Gizmos & Mixed-Value Bulk Edit
+    var gi = GraphInspectorState()
+    gi.load_vfx_graph("Fireball", [String("Spawn"), String("Force")], [String("vfx.spawn"), String("vfx.force")], [(0, 1)])
+    assert_equal(gi.mode, GRAPH_MODE_VFX_GRAPH)
+    var n2 = gi.add_node("Render", "vfx.ribbon")
+    assert_equal(n2, 2)
+    assert_true(gi.connect_pin(1, 0, 2, 0))
+    assert_false(gi.connect_pin(2, 0, 0, 0))  # cycle rejected
+    assert_true(gi.disconnect_pin(1, 2, 0, 0))
+    assert_true(gi.remove_node(2))
+    assert_equal(len(gi.nodes), 2)
+    assert_true(gi.to_json().find('"mode":"vfx_graph"') >= 0)
+
+    var prof_st = ProfilerPanelState()
+    var evs = List[DisplayEvent]()
+    evs.append(DisplayEvent(0, 0, 0, Float32(0.0), Float32(2.0)))
+    evs.append(DisplayEvent(1, 0, 1, Float32(0.2), Float32(1.4)))
+    evs.append(DisplayEvent(2, 0, 2, Float32(0.4), Float32(1.0)))  # depth 2 (true stacking, not depth%2!)
+    evs.append(DisplayEvent(3, 1, 0, Float32(0.3), Float32(1.5)))  # Worker thread lane
+    prof_st.set_cpu_flamegraph(evs, [String("Frame"), String("Physics"), String("Broadphase"), String("Worker.Job")])
+    var gpasses = List[AaaGpuPassTiming]()
+    gpasses.append(AaaGpuPassTiming("VisBuffer", UInt64(800_000), Float64(0.8)))
+    prof_st.push_frame(Float32(2.0), Float32(0.8), gpasses, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    prof_st.set_flame_window(Float32(2.0), Float32(0.1))
+    assert_true(abs(prof_st.flame_zoom - Float32(2.0)) < Float32(1e-4))
+    prof_st.selected_frame = 0
+    assert_equal(len(prof_st.active_cpu_events()), 4)
+    var ui_p = UiContext()
+    ui_p.mouse_x = Float32(120.0)
+    ui_p.mouse_y = Float32(105.0)
+    _ = draw_profiler_panel(ui_p, prof_st, RectF(0.0, 0.0, 500.0, 260.0), StudioTheme())
+    assert_true(len(ui_p.draw_list.prims) > 0)
+
+    var ab_st = AssetBrowserPanelState()
+    var th0 = ab_st.thumbnail_cache.get_or_generate("models/hero.glb", 2)
+    var th1 = ab_st.thumbnail_cache.get_or_generate("models/hero.glb", 2)
+    assert_equal(th0, th1)
+    assert_equal(ab_st.thumbnail_cache.misses, 1)
+    assert_equal(ab_st.thumbnail_cache.hits, 1)
+
+    var st = FlintStudioState()
+    var e1 = st.spawn_entity("CrateA", Vec3(0.0, 0.0, 0.0))
+    var e2 = st.spawn_entity("CrateB", Vec3(4.0, 0.0, 0.0))
+    st.select_entity(e1)
+    st.select_entity(e2, multi_select=True)
+    var mix = st.compute_selection_mixed_flags()
+    assert_true(mix[0])  # positions differ -> mixed_pos == True
+    assert_false(mix[2]) # scales match -> mixed_scale == False
+    assert_true(st.bulk_rotate_selected(Vec3(0.0, 45.0, 0.0)))
+    assert_true(st.bulk_scale_selected(Vec3(2.0, 2.0, 2.0)))
+    assert_true(abs(st.entities[e1].scale.x - Float32(2.0)) < Float32(1e-3))
+
+    # PIE Eject & PIE Paused gizmo manipulation allowed
+    st.pie.mode = PIE_PLAYING
+    st.pie_camera_ejected = False
+    assert_false(st.gizmo_interactive_allowed())
+    st.pie_camera_ejected = True
+    assert_true(st.gizmo_interactive_allowed())
+    st.pie_camera_ejected = False
+    st.pie.mode = PIE_PAUSED
+    assert_true(st.gizmo_interactive_allowed())
+    st.pie.mode = 0
+
+    # Prefab Workflow: Create -> Edit Stage -> Exit -> Apply -> Revert -> Unpack
+    var pf_dir = _tmp_dir("pod5_pf")
+    st.project_root = pf_dir
+    var pf_rel = "crate.flprefab"
+    var pf_path = pf_dir + "/" + pf_rel
+    st.select_entity(e1)
+    var cpf = st.create_prefab_from_selection(pf_rel, "CratePrefab")
+    assert_true(cpf[0] and cpf[1] == pf_path)
+    assert_true(st.app.world.has[PrefabInstanceComponent](st.resolve_entity(e1)))
+    assert_true(st.enter_prefab_edit_stage(pf_rel))
+    assert_true(st.prefab_edit_active)
+    assert_true(st.exit_prefab_edit_stage(save_changes=False))
+    assert_false(st.prefab_edit_active)
+    assert_true(st.apply_prefab_overrides(e1))
+    assert_true(st.revert_prefab_overrides(e1))
+    assert_true(st.unpack_prefab(e1))
+    assert_false(st.app.world.has[PrefabInstanceComponent](st.resolve_entity(e1)))
+    _ = remove_file(pf_path)
+
+    # 5. .flpk v3 Ed25519 signing/verification, ChaCha20-Poly1305 chunk AEAD & CHUNK_COMP_DELTA_PATCH
+    var seed32 = List[UInt8](capacity=32)
+    var key32 = List[UInt8](capacity=32)
+    for i in range(32):
+        seed32.append(UInt8(i + 1))
+        key32.append(UInt8(0xA0 + i))
+    var pub32 = ed25519_public_key(seed32)
+
+    var base_blob = List[UInt8](capacity=128)
+    var tgt_blob = List[UInt8](capacity=128)
+    for i in range(128):
+        base_blob.append(UInt8((i * 7 + 3) & 0xFF))
+        tgt_blob.append(UInt8(((i * 7 + 3) if (i < 48 or i >= 64) else (i ^ 0x55)) & 0xFF))
+    var delta_patch = flpk_encode_delta_patch(base_blob, tgt_blob)
+    var applied = flpk_apply_delta_patch(base_blob, delta_patch)
+    assert_true(applied[0] and len(applied[1]) == len(tgt_blob))
+    for i in range(len(tgt_blob)):
+        assert_equal(applied[1][i], tgt_blob[i])
+
+    var enc_uid = AssetUuid.from_path("sec/secret.bin")
+    var enc_ct = flpk_encrypt_chunk_chacha20(key32, enc_uid, UInt16(0), tgt_blob)
+    var dec_ok = flpk_decrypt_chunk_chacha20(key32, enc_uid, UInt16(0), enc_ct)
+    assert_true(dec_ok[0] and len(dec_ok[1]) == len(tgt_blob))
+    var bad_key = key32.copy()
+    bad_key[0] ^= UInt8(0xFF)
+    assert_false(flpk_decrypt_chunk_chacha20(bad_key, enc_uid, UInt16(0), enc_ct)[0])
+
+    var sec_chunks = List[FlpkBuildChunk]()
+    sec_chunks.append(FlpkBuildChunk(enc_uid, "sec/secret.bin", UInt16(0), ASSET_KIND_RAW, enc_ct^, CHUNK_COMP_CHACHA20_POLY1305))
+    sec_chunks.append(FlpkBuildChunk(AssetUuid.from_path("sec/delta.bin"), "sec/delta.bin", UInt16(0), ASSET_KIND_RAW, delta_patch^, CHUNK_COMP_DELTA_PATCH))
+    var raw_flpk = encode_flpk_v3(sec_chunks)
+    var signed_flpk = flpk_sign_archive_ed25519(raw_flpk, seed32)
+    assert_true(flpk_verify_archive_ed25519(signed_flpk, pub32))
+    var tampered = signed_flpk.copy()
+    tampered[20] ^= UInt8(0x01)
+    assert_false(flpk_verify_archive_ed25519(tampered, pub32))
+
+    var sec_flpk_path = "/tmp/flint_pod5_sec_" + String(pid) + ".flpk"
+    assert_true(write_bytes(sec_flpk_path, raw_flpk))
+    var mapped = FlpkV3MappedArchive.open(sec_flpk_path)
+    assert_true(mapped.valid)
+    var idx_enc = mapped.find_by_path("sec/secret.bin", UInt16(0))
+    var idx_dlt = mapped.find_by_path("sec/delta.bin", UInt16(0))
+    assert_true(idx_enc >= 0 and idx_dlt >= 0)
+    var rd_enc = mapped.read_encrypted_entry_bytes(idx_enc, key32)
+    assert_true(rd_enc[0] and len(rd_enc[1]) == len(tgt_blob))
+    var rd_dlt = mapped.read_delta_entry_bytes(idx_dlt, base_blob)
+    assert_true(rd_dlt[0] and len(rd_dlt[1]) == len(tgt_blob))
+    _ = remove_file(sec_flpk_path)
+
+    # 6. AssetServer VRAM mip demotion under pressure + is_mesh_lod streaming in tick()
+    var tex_px = List[UInt32](length=32 * 32, fill=UInt32(0xFF2288CC))
+    var tex_png = encode_png(tex_px, 32, 32)
+    var tm = AssetMeta()
+    tm.asset_kind = ASSET_KIND_TEXTURE
+    tm.generate_mips = True
+    tm.tail_first_mip = 3
+    var tbundle = cook_png_texture_bundle(tex_png, tm, "tex/vram_test.png", allow_auto_pool=False)
+    assert_true(tbundle.valid)
+    var t_flpk = "/tmp/flint_pod5_vram_" + String(pid) + ".flpk"
+    assert_true(write_flpk_v3(t_flpk, tbundle.chunks))
+
+    var srv = AssetServer(enable_watcher=False)
+    assert_true(srv.mount_flpk(t_flpk))
+    var ht = srv.load_texture("tex/vram_test.png")
+    assert_true(srv.textures.is_loaded(ht))
+    # Force all high-res mips resident while holding a strong ref (`ref_count > 0`)
+    srv.request_texture_mips(ht, 0)
+    for _ in range(8):
+        _ = srv.tick()
+    var pre_min = srv.textures.get_ptr(ht).value()[unsafe_offset=0].resident_min_mip
+    assert_equal(pre_min, 0)
+    var demoted = srv.demote_referenced_mips_under_pressure(target_max_bytes=1)
+    assert_true(demoted > 0)
+    var post_min = srv.textures.get_ptr(ht).value()[unsafe_offset=0].resident_min_mip
+    assert_true(post_min > pre_min)
+    _ = remove_file(t_flpk)
+
+    # Wire is_mesh_lod streaming in AssetServer.tick()
+    var sph_m = NativeModel()
+    sph_m.meshes.append(sphere(Float32(1.0), 12, True))
+    var glb_b = encode_native_glb(sph_m)
+    var glb_dir = _tmp_dir("pod5_lod")
+    var glb_p = glb_dir + "/ball.glb"
+    assert_true(write_bytes(glb_p, glb_b))
+    var srv2 = AssetServer(enable_watcher=False)
+    srv2.loose_root = glb_dir
+    var hm = srv2.load_mesh("ball.glb")
+    assert_true(srv2.meshes.is_loaded(hm))
+    assert_true(srv2.request_mesh_lod(hm, 2))
+    var worked = srv2.tick()
+    assert_true(worked >= 1)
+    assert_true(srv2.meshes.get_ptr(hm).value()[unsafe_offset=0].resident_lod >= 1)
+    _ = remove_file(glb_p)

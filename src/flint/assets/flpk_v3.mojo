@@ -33,6 +33,8 @@ from flint.assets.meshlet import (
     MeshLodSlice,
     MeshletCluster,
 )
+from flint.net.crypto import AeadKey, aead_open, aead_seal, constant_time_eq, sha256
+from flint.net.kex import ed25519_public_key, ed25519_sign, ed25519_verify
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
 from flint.platform.os import (
     OsFileMapping,
@@ -69,11 +71,19 @@ comptime FLPK_EMPTY_SLOT_SENTINEL: UInt32 = 0xFFFFFFFF
 comptime FLPK_FLAG_PAGE_ALIGNED: UInt32 = 1 << 0
 comptime FLPK_FLAG_WIDE_STR_POOL: UInt32 = 1 << 1
 comptime FLPK_FLAG_TOMBSTONE: UInt32 = 1 << 2
+comptime FLPK_FLAG_SIGNED_ED25519: UInt32 = 1 << 3
+comptime FLPK_FLAG_ENCRYPTED_CHUNKS: UInt32 = 1 << 4
 comptime FLPK_MAX_PATH_BYTES: Int = 65535
 
 comptime CHUNK_COMP_NONE: UInt8 = 0
 comptime CHUNK_COMP_LZ4: UInt8 = 1
+comptime CHUNK_COMP_DELTA_PATCH: UInt8 = 2
+comptime CHUNK_COMP_CHACHA20_POLY1305: UInt8 = 3
 comptime CHUNK_COMP_TOMBSTONE: UInt8 = 0xFF
+
+comptime FLPK_SIG_MAGIC: UInt32 = 0x31474953    # "SIG1"
+comptime FLPK_SIG_TRAILER_BYTES: Int = 104      # magic(4) + ver(4) + pubkey(32) + sig(64)
+comptime FLPK_DELTA_MAGIC: UInt32 = 0x544C4446  # "FDLT"
 
 comptime ASSET_KIND_RAW: UInt8 = 0
 comptime ASSET_KIND_MESH: UInt8 = 1
@@ -86,6 +96,10 @@ comptime TEX_FMT_BC7_SRGB: UInt8 = 1
 comptime TEX_FMT_BC7_UNORM: UInt8 = 2
 comptime TEX_FMT_BC5_UNORM: UInt8 = 3
 comptime TEX_FMT_BC6H_UFLOAT: UInt8 = 4
+comptime TEX_FMT_ASTC_4x4_SRGB: UInt8 = 5
+comptime TEX_FMT_ASTC_4x4_UNORM: UInt8 = 6
+comptime TEX_FMT_ETC2_RGBA8_SRGB: UInt8 = 7
+comptime TEX_FMT_ETC2_RGBA8_UNORM: UInt8 = 8
 
 comptime SUB_ID_PRIMARY_OR_TAIL: UInt16 = 0
 comptime SUB_ID_MIP_BASE: UInt16 = 1           # sub_id 1..15 -> high-res mips 0..14
@@ -769,6 +783,12 @@ def encode_flpk_v3(chunks: List[FlpkBuildChunk], page_align: Bool = True) -> Lis
         if ch.compression == CHUNK_COMP_TOMBSTONE:
             stored_slabs.append(List[UInt8]())
             comp_modes.append(CHUNK_COMP_TOMBSTONE)
+        elif ch.compression == CHUNK_COMP_DELTA_PATCH:
+            stored_slabs.append(ch.raw_payload.copy())
+            comp_modes.append(CHUNK_COMP_DELTA_PATCH)
+        elif ch.compression == CHUNK_COMP_CHACHA20_POLY1305:
+            stored_slabs.append(ch.raw_payload.copy())
+            comp_modes.append(CHUNK_COMP_CHACHA20_POLY1305)
         elif ch.compression == CHUNK_COMP_LZ4 and len(ch.raw_payload) >= 64:
             var lz = lz4_compress(ch.raw_payload)
             if len(lz) > 0 and len(lz) < len(ch.raw_payload):
@@ -1056,7 +1076,10 @@ struct FlpkStreamWriter(Movable):
             return self.add_tombstone(uuid, rel_path, sub_id, asset_kind)
         var stored: List[UInt8]
         var comp_mode = CHUNK_COMP_NONE
-        if compression == CHUNK_COMP_LZ4 and len(raw_payload) >= 64:
+        if compression == CHUNK_COMP_DELTA_PATCH or compression == CHUNK_COMP_CHACHA20_POLY1305:
+            stored = raw_payload.copy()
+            comp_mode = compression
+        elif compression == CHUNK_COMP_LZ4 and len(raw_payload) >= 64:
             var lz = lz4_compress(raw_payload)
             if len(lz) > 0 and len(lz) < len(raw_payload):
                 stored = lz^
@@ -1502,7 +1525,13 @@ struct FlpkV3MappedArchive(Movable):
             if u_bytes > FLPK_MAX_UNCOMPRESSED_BYTES:
                 self.error_note = "TOC entry uncompressed_bytes exceeds 1 GiB limit"
                 return
-            if comp != CHUNK_COMP_NONE and comp != CHUNK_COMP_LZ4 and comp != CHUNK_COMP_TOMBSTONE:
+            if (
+                comp != CHUNK_COMP_NONE
+                and comp != CHUNK_COMP_LZ4
+                and comp != CHUNK_COMP_DELTA_PATCH
+                and comp != CHUNK_COMP_CHACHA20_POLY1305
+                and comp != CHUNK_COMP_TOMBSTONE
+            ):
                 self.error_note = "TOC entry has unknown compression mode"
                 return
             if comp == CHUNK_COMP_NONE and c_bytes != u_bytes:
@@ -1794,6 +1823,54 @@ struct FlpkV3MappedArchive(Movable):
 
     def read_by_path(self, rel_path: String, sub_id: UInt16 = 0, verify_crc: Bool = True) -> Tuple[Bool, List[UInt8]]:
         return self.read_payload_by_toc(self.find_by_path(rel_path, sub_id), verify_crc)
+
+    def read_encrypted_entry_bytes(
+        self,
+        toc_idx: Int,
+        key32: List[UInt8],
+        verify_crc: Bool = True,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Reads and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` chunk via ChaCha20-Poly1305 AEAD."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return (False, List[UInt8]())
+        var e = self.toc_entry(toc_idx)
+        if e.compression != CHUNK_COMP_CHACHA20_POLY1305:
+            return self.read_payload_by_toc(toc_idx, verify_crc)
+        var off = Int(e.payload_offset)
+        var csz = Int(e.compressed_bytes)
+        if not _range_within_u64(e.payload_offset, e.compressed_bytes, UInt64(self.size)):
+            return (False, List[UInt8]())
+        if verify_crc and crc64_ecma_ptr(self.addr + off, csz, 0) != e.payload_crc64:
+            return (False, List[UInt8]())
+        var ct = List[UInt8](capacity=csz)
+        ct.resize(unsafe_uninit_length=csz)
+        if csz > 0:
+            _ = external_call["memcpy", Int](Int(ct.unsafe_ptr()), self.addr + off, Int64(csz))
+        return flpk_decrypt_chunk_chacha20(key32, e.uuid, e.sub_id, ct)
+
+    def read_delta_entry_bytes(
+        self,
+        toc_idx: Int,
+        base_bytes: List[UInt8],
+        verify_crc: Bool = True,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Reads and applies a `CHUNK_COMP_DELTA_PATCH` binary delta chunk onto `base_bytes`."""
+        if not self.valid or self.addr == 0 or toc_idx < 0 or toc_idx >= self.entry_count:
+            return (False, List[UInt8]())
+        var e = self.toc_entry(toc_idx)
+        if e.compression != CHUNK_COMP_DELTA_PATCH:
+            return self.read_payload_by_toc(toc_idx, verify_crc)
+        var off = Int(e.payload_offset)
+        var csz = Int(e.compressed_bytes)
+        if not _range_within_u64(e.payload_offset, e.compressed_bytes, UInt64(self.size)):
+            return (False, List[UInt8]())
+        if verify_crc and crc64_ecma_ptr(self.addr + off, csz, 0) != e.payload_crc64:
+            return (False, List[UInt8]())
+        var patch = List[UInt8](capacity=csz)
+        patch.resize(unsafe_uninit_length=csz)
+        if csz > 0:
+            _ = external_call["memcpy", Int](Int(patch.unsafe_ptr()), self.addr + off, Int64(csz))
+        return flpk_apply_delta_patch(base_bytes, patch)
 
 
 # ============================================================================
@@ -2441,3 +2518,242 @@ def decode_cooked_rig_slab(data: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
     ):
         return (False, List[UInt8]())
     return (True, data.copy())
+
+
+# ============================================================================
+# 9. `.flpk` v3 Security (Ed25519 Signing, ChaCha20-Poly1305 AEAD & Binary Delta)
+# ============================================================================
+
+
+def _flpk_aead_key_from_bytes(key32: List[UInt8]) -> Tuple[Bool, AeadKey]:
+    if len(key32) != 32:
+        return (False, AeadKey())
+    return (True, AeadKey.from_bytes(key32))
+
+
+def _flpk_chunk_aad(uuid: AssetUuid, sub_id: UInt16) -> List[UInt8]:
+    var aad = List[UInt8](capacity=18)
+    _put_u64_le(aad, uuid.hi)
+    _put_u64_le(aad, uuid.lo)
+    _put_u16_le(aad, sub_id)
+    return aad^
+
+
+def flpk_encrypt_chunk_chacha20(
+    key32: List[UInt8],
+    uuid: AssetUuid,
+    sub_id: UInt16,
+    plaintext: List[UInt8],
+) -> List[UInt8]:
+    """Encrypts a `.flpk` v3 chunk payload using pure-Mojo ChaCha20-Poly1305 AEAD bound to `(uuid, sub_id)`."""
+    var kr = _flpk_aead_key_from_bytes(key32)
+    if not kr[0]:
+        return List[UInt8]()
+    var nonce64 = uuid.lo ^ (UInt64(sub_id) << 48)
+    var salt = UInt32(uuid.hi & UInt64(0xFFFFFFFF))
+    var aad = _flpk_chunk_aad(uuid, sub_id)
+    var ct = List[UInt8]()
+    aead_seal(kr[1], nonce64, aad, plaintext, ct, salt)
+    return ct^
+
+
+def flpk_decrypt_chunk_chacha20(
+    key32: List[UInt8],
+    uuid: AssetUuid,
+    sub_id: UInt16,
+    ciphertext_and_tag: List[UInt8],
+) -> Tuple[Bool, List[UInt8]]:
+    """Authenticates and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` `.flpk` v3 chunk."""
+    var kr = _flpk_aead_key_from_bytes(key32)
+    if not kr[0]:
+        return (False, List[UInt8]())
+    var nonce64 = uuid.lo ^ (UInt64(sub_id) << 48)
+    var salt = UInt32(uuid.hi & UInt64(0xFFFFFFFF))
+    var aad = _flpk_chunk_aad(uuid, sub_id)
+    var pt = List[UInt8]()
+    var ok = aead_open(kr[1], nonce64, aad, ciphertext_and_tag, pt, salt)
+    if not ok:
+        return (False, List[UInt8]())
+    return (True, pt^)
+
+
+def flpk_sign_archive_ed25519(
+    archive_bytes: List[UInt8],
+    ed25519_seed32: List[UInt8],
+) -> List[UInt8]:
+    """Signs a `.flpk` v3 archive's manifest/TOC/payloads with pure-Mojo Ed25519 and appends a 104B `SIG1` trailer."""
+    if len(archive_bytes) < FLPK_HEADER_BYTES or len(ed25519_seed32) != 32:
+        return List[UInt8]()
+    var pub = ed25519_public_key(ed25519_seed32)
+    var digest = sha256(archive_bytes)
+    var sig = ed25519_sign(ed25519_seed32, digest)
+    if len(pub) != 32 or len(sig) != 64:
+        return List[UInt8]()
+    var out = List[UInt8](capacity=len(archive_bytes) + FLPK_SIG_TRAILER_BYTES)
+    for i in range(len(archive_bytes)):
+        out.append(archive_bytes[i])
+    _put_u32_le(out, FLPK_SIG_MAGIC)
+    _put_u32_le(out, UInt32(1))
+    for i in range(32):
+        out.append(pub[i])
+    for i in range(64):
+        out.append(sig[i])
+    return out^
+
+
+def flpk_verify_archive_ed25519(
+    signed_bytes: List[UInt8],
+    expected_pub32: List[UInt8] = List[UInt8](),
+) -> Bool:
+    """Verifies a signed `.flpk` v3 archive's Ed25519 `SIG1` trailer (optionally pinning `expected_pub32`)."""
+    var n = len(signed_bytes)
+    if n < FLPK_HEADER_BYTES + FLPK_SIG_TRAILER_BYTES:
+        return False
+    var tr_off = n - FLPK_SIG_TRAILER_BYTES
+    var base_addr = address_of(signed_bytes)
+    var magic = _ptr_u32(base_addr, tr_off)
+    var ver = _ptr_u32(base_addr, tr_off + 4)
+    _ = len(signed_bytes)
+    if magic != FLPK_SIG_MAGIC or ver != UInt32(1):
+        return False
+    var pub = List[UInt8](capacity=32)
+    for i in range(32):
+        pub.append(signed_bytes[tr_off + 8 + i])
+    if len(expected_pub32) > 0:
+        if len(expected_pub32) != 32 or not constant_time_eq(pub, expected_pub32):
+            return False
+    var sig = List[UInt8](capacity=64)
+    for i in range(64):
+        sig.append(signed_bytes[tr_off + 40 + i])
+    var body = List[UInt8](capacity=tr_off)
+    for i in range(tr_off):
+        body.append(signed_bytes[i])
+    var digest = sha256(body)
+    return ed25519_verify(pub, digest, sig)
+
+
+def flpk_encode_delta_patch(base_bytes: List[UInt8], target_bytes: List[UInt8]) -> List[UInt8]:
+    """Encodes a deterministic binary delta patch (`CHUNK_COMP_DELTA_PATCH`, magic `FDLT`) from `base_bytes` to `target_bytes`."""
+    var out = List[UInt8](capacity=28 + len(target_bytes) // 2 + 16)
+    var base_crc = crc64_ecma(base_bytes)
+    var tgt_crc = crc64_ecma(target_bytes)
+    _put_u32_le(out, FLPK_DELTA_MAGIC)
+    _put_u32_le(out, UInt32(len(target_bytes)))
+    _put_u64_le(out, base_crc)
+    _put_u64_le(out, tgt_crc)
+
+    # Index 4-byte fingerprints in base_bytes for fast COPY matching
+    var bn = len(base_bytes)
+    var tn = len(target_bytes)
+    var index = Dict[UInt32, Int]()
+    var bi = 0
+    while bi + 4 <= bn:
+        var k4 = (
+            UInt32(base_bytes[bi])
+            | (UInt32(base_bytes[bi + 1]) << 8)
+            | (UInt32(base_bytes[bi + 2]) << 16)
+            | (UInt32(base_bytes[bi + 3]) << 24)
+        )
+        if k4 not in index:
+            index[k4] = bi
+        bi += 1
+
+    var lit_buf = List[UInt8]()
+    var ti = 0
+    while ti < tn:
+        var best_off = -1
+        var best_len = 0
+        if ti + 4 <= tn and bn >= 4:
+            var k4 = (
+                UInt32(target_bytes[ti])
+                | (UInt32(target_bytes[ti + 1]) << 8)
+                | (UInt32(target_bytes[ti + 2]) << 16)
+                | (UInt32(target_bytes[ti + 3]) << 24)
+            )
+            if k4 in index:
+                try:
+                    var cand = index[k4]
+                    var mlen = 0
+                    while cand + mlen < bn and ti + mlen < tn and base_bytes[cand + mlen] == target_bytes[ti + mlen]:
+                        mlen += 1
+                    if mlen >= 10:  # Profitable over 9-byte COPY op header
+                        best_off = cand
+                        best_len = mlen
+                except:
+                    pass
+        if best_off >= 0:
+            if len(lit_buf) > 0:
+                out.append(UInt8(2))  # OP_INSERT
+                _put_u32_le(out, UInt32(len(lit_buf)))
+                for li in range(len(lit_buf)):
+                    out.append(lit_buf[li])
+                lit_buf.clear()
+            out.append(UInt8(1))  # OP_COPY
+            _put_u32_le(out, UInt32(best_off))
+            _put_u32_le(out, UInt32(best_len))
+            ti += best_len
+        else:
+            lit_buf.append(target_bytes[ti])
+            ti += 1
+
+    if len(lit_buf) > 0:
+        out.append(UInt8(2))  # OP_INSERT
+        _put_u32_le(out, UInt32(len(lit_buf)))
+        for li in range(len(lit_buf)):
+            out.append(lit_buf[li])
+    out.append(UInt8(0))  # OP_END
+    return out^
+
+
+def flpk_apply_delta_patch(base_bytes: List[UInt8], patch_bytes: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
+    """Applies a `CHUNK_COMP_DELTA_PATCH` (`FDLT`) delta patch to `base_bytes`, verifying base & target CRC64."""
+    var pn = len(patch_bytes)
+    if pn < 25:
+        return (False, List[UInt8]())
+    var paddr = address_of(patch_bytes)
+    var magic = _ptr_u32(paddr, 0)
+    var tgt_len = Int(_ptr_u32(paddr, 4))
+    var exp_base_crc = _ptr_u64(paddr, 8)
+    var exp_tgt_crc = _ptr_u64(paddr, 16)
+    _ = len(patch_bytes)
+    if magic != FLPK_DELTA_MAGIC or tgt_len < 0 or UInt64(tgt_len) > FLPK_MAX_UNCOMPRESSED_BYTES:
+        return (False, List[UInt8]())
+    if crc64_ecma(base_bytes) != exp_base_crc:
+        return (False, List[UInt8]())
+
+    var out = List[UInt8](capacity=tgt_len)
+    var bn = len(base_bytes)
+    var pos = 24
+    while pos < pn:
+        var op = patch_bytes[pos]
+        pos += 1
+        if op == UInt8(0):  # OP_END
+            break
+        elif op == UInt8(1):  # OP_COPY
+            if pos + 8 > pn:
+                return (False, List[UInt8]())
+            var off = Int(_ptr_u32(address_of(patch_bytes), pos))
+            var clen = Int(_ptr_u32(address_of(patch_bytes), pos + 4))
+            _ = len(patch_bytes)
+            pos += 8
+            if off < 0 or clen < 0 or off + clen > bn or len(out) + clen > tgt_len:
+                return (False, List[UInt8]())
+            for k in range(clen):
+                out.append(base_bytes[off + k])
+        elif op == UInt8(2):  # OP_INSERT
+            if pos + 4 > pn:
+                return (False, List[UInt8]())
+            var ilen = Int(_ptr_u32(address_of(patch_bytes), pos))
+            _ = len(patch_bytes)
+            pos += 4
+            if ilen < 0 or pos + ilen > pn or len(out) + ilen > tgt_len:
+                return (False, List[UInt8]())
+            for k in range(ilen):
+                out.append(patch_bytes[pos + k])
+            pos += ilen
+        else:
+            return (False, List[UInt8]())
+
+    if len(out) != tgt_len or crc64_ecma(out) != exp_tgt_crc:
+        return (False, List[UInt8]())
+    return (True, out^)

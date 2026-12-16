@@ -114,11 +114,17 @@ from flint.devtools.mcp_transport import (
     _json_raw_id,
     _jsonrpc_err,
     _jsonrpc_ok,
+    MCP_SCOPE_ASSETS_ONLY,
+    MCP_SCOPE_FULL_EDITOR,
+    MCP_SCOPE_READ_ONLY,
     _mcp_prompts_list_json,
     _mcp_resources_list_json,
     _mcp_tool_result,
     _mcp_tool_result_with_images,
     _mcp_tools_list_json,
+    mcp_paginate_tools_list_json,
+    mcp_scope_allows_tool,
+    mcp_scope_name,
     _parse_strict_json_int,
     _parse_vec3_arg,
     _realpath_existing,
@@ -332,12 +338,15 @@ struct McpServerV2(Movable, McpTransportHandler):
     var siglip_dir: String
     var anim: AnimToolState
     var gen: GenToolState
+    var client_scope: Int
+    """Per-client RBAC scope preset (`MCP_SCOPE_READ_ONLY`, `MCP_SCOPE_ASSETS_ONLY`, `MCP_SCOPE_FULL_EDITOR`)."""
 
     def __init__(out self, workspace_root: String = ".", auth_token: String = ""):
         self.initialized = False
         self.requests_handled = 0
         self.tool_calls_handled = 0
         self.client_name = String("unknown-mcp-client")
+        self.client_scope = MCP_SCOPE_FULL_EDITOR
         self.workspace_root = workspace_root if workspace_root.byte_length() > 0 else String(".")
         self.auth_token = auth_token
         self.session_authenticated = auth_token.byte_length() == 0
@@ -2263,10 +2272,16 @@ struct McpServerV2(Movable, McpTransportHandler):
             return _jsonrpc_ok(id_raw, "{}")
 
         if method == "tools/list":
-            return _jsonrpc_ok(
-                id_raw,
-                _studio2_augment_tools_list_json(_mcp_tools_list_json(self._structured()), self._structured()),
-            )
+            var full_cat = _studio2_augment_tools_list_json(_mcp_tools_list_json(self._structured()), self._structured())
+            var params_node = doc.object_get(doc.root, "params")
+            if params_node >= 0 and doc.nodes[params_node].kind == 5:
+                var cur_node = doc.object_get(params_node, "cursor")
+                var ps_node = doc.object_get(params_node, "pageSize")
+                if cur_node >= 0 or ps_node >= 0:
+                    var cursor_s = doc.text(cur_node, "") if cur_node >= 0 else String("")
+                    var page_sz = Int(doc.i64(ps_node, Int64(20))) if ps_node >= 0 else 20
+                    return _jsonrpc_ok(id_raw, mcp_paginate_tools_list_json(full_cat, cursor_s, page_sz))
+            return _jsonrpc_ok(id_raw, full_cat)
 
         if method == "resources/list":
             return _jsonrpc_ok(id_raw, _studio2_augment_resources_list_json(_mcp_resources_list_json()))
@@ -2300,6 +2315,12 @@ struct McpServerV2(Movable, McpTransportHandler):
             var tname = doc.text(doc.object_get(params_node, "name"), "")
             if tname.byte_length() == 0:
                 return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "tools/call missing tool name")
+            if not mcp_scope_allows_tool(self.client_scope, tname):
+                return _jsonrpc_err(
+                    id_raw,
+                    MCP_ERR_UNAUTHORIZED,
+                    "tool '" + tname + "' forbidden under RBAC scope " + mcp_scope_name(self.client_scope),
+                )
             var args_node = doc.object_get(params_node, "arguments")
             var args_str = json_text(doc, args_node) if args_node >= 0 else String("{}")
             # Stable identity: `editor_id` (never reused) resolves to the current slot and wins over a
