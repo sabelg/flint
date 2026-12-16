@@ -71,7 +71,7 @@ comptime AAA_LOCAL_SHADOW_TILE: Int = 256
 comptime AAA_LOCAL_SHADOW_MAX_TILES: Int = 24
 comptime AAA_LOCAL_SHADOW_TABLE_BASE: Int = AAA_CLUSTER_LIGHT_LIST_END
 comptime AAA_LOCAL_SHADOW_ATLAS_BASE: Int = AAA_LOCAL_SHADOW_TABLE_BASE + AAA_LOCAL_SHADOW_MAX_REGIONS * AAA_LOCAL_SHADOW_REGION_WORDS
-# Configurable local RT shadow light budget in `BIND_AAA_CLUSTERS[7]` (0 -> legacy Top-2, 1..8 -> up to 8 hero local lights!)
+# Configurable local RT shadow light budget in `BIND_AAA_CLUSTERS[7]` (`0` = legacy default `2`, `1` = explicit `0`, `2..9` = explicit `1..8` hero local lights)
 comptime AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD: Int = 7
 comptime AAA_MAX_LOCAL_RT_SHADOW_LIGHTS: Int = 8
 # 3D Clustered Decal Table (`DecalClusterTable`) appended after local shadow atlas in `BIND_AAA_CLUSTERS`:
@@ -1011,10 +1011,8 @@ def emit_eval_clustered_and_ltc_lights(
         t1_lum = s.fvar(s.float(0.0)); t1_r = s.fvar(s.float(0.0)); t1_g = s.fvar(s.float(0.0)); t1_b = s.fvar(s.float(0.0))
         t1_tx = s.fvar(wx); t1_ty = s.fvar(wy); t1_tz = s.fvar(wz)
         var raw_rt_b = s.load_word(b_clusters, s.uint(UInt32(AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD)))
-        rt_budget_eff = s.umin(
-            s.uint(UInt32(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS)),
-            s.select_u(s.ieq(raw_rt_b, s.uint(0)), s.uint(2), raw_rt_b),
-        )
+        var dec_rt_b = s.select_u(s.ieq(raw_rt_b, s.uint(0)), s.uint(2), s.isub(raw_rt_b, s.uint(1)))
+        rt_budget_eff = s.umin(s.uint(UInt32(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS)), dec_rt_b)
         use_multi_rt = s.logical_and(do_rt_shadows_cond, s.uge(rt_budget_eff, s.uint(3)))
         rt_traced_cnt = s.uvar(s.uint(0))
 
@@ -1275,7 +1273,7 @@ def emit_eval_clustered_and_ltc_lights(
         s.begin_if(use_multi_rt)
         var cur_rt_p = s.load_u(rt_traced_cnt)
         s.begin_if(s.logical_and(s.ult(cur_rt_p, rt_budget_eff), s.fgt(pt_lum, s.float(1e-4))))
-        var pd_lin = s.fdiv(s.float(1.0), inv_d)
+        var pd_lin = s.fsqrt(d2)
         s.begin_if(s.fgt(pd_lin, s.float(0.28)))
         var pvis = emit_rt_shadow_query(
             s, tlas_var, wx, wy, wz, nx, ny, nz,

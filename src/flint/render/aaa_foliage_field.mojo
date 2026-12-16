@@ -32,8 +32,11 @@ from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_X,
     AAA_CLUSTER_Y,
     AAA_CLUSTER_Z,
+    AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL,
+    AAA_DECAL_CLUSTER_MAX_PER_CELL,
     AAA_LIGHT_SPOT,
     AAA_MAX_LIGHTS_PER_CLUSTER,
+    AAA_TOTAL_CLUSTERS,
 )
 from flint.render.aaa_npr_cel import (
     AAA_CEL_ENTRY_WORDS,
@@ -1874,22 +1877,30 @@ struct DecalClusterTable(Copyable, Movable):
         return out^
 
     def pack_gpu_words(self, n_decals: Int, enabled: Bool) -> List[UInt32]:
-        """Packs 16-word header + `grid_x*grid_y*grid_z` counts + packed `UInt16` decal ID pairs
+        """Packs 16-word header + `AAA_TOTAL_CLUSTERS` counts + packed `UInt16` decal ID pairs
         for direct upload into `BIND_AAA_CLUSTERS` at `AAA_DECAL_CLUSTER_HEADER_BASE`."""
         var n_cells = self.grid_x * self.grid_y * self.grid_z
-        var id_words_per_cell = (self.max_per_cluster + 1) // 2
-        var total = 16 + n_cells + n_cells * id_words_per_cell
+        var max_per = min(self.max_per_cluster, AAA_DECAL_CLUSTER_MAX_PER_CELL)
+        var id_words_per_cell = AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL
+        var counts_off = 16
+        var ids_off = 16 + AAA_TOTAL_CLUSTERS
+        var total = ids_off + AAA_TOTAL_CLUSTERS * id_words_per_cell
         var out = List[UInt32](length=total, fill=UInt32(0))
         var span = self.world_max - self.world_min
         var valid_span = (
             span.x > Float32(1e-5) and span.y > Float32(1e-5) and span.z > Float32(1e-5)
         )
-        var eff_en = enabled and valid_span and n_decals > 8
+        var valid_grid = (
+            n_cells > 0
+            and n_cells <= AAA_TOTAL_CLUSTERS
+            and self.max_per_cluster <= AAA_DECAL_CLUSTER_MAX_PER_CELL
+        )
+        var eff_en = enabled and valid_span and valid_grid and n_decals > 8
         out[0] = UInt32(1) if eff_en else UInt32(0)
         out[1] = UInt32(self.grid_x)
         out[2] = UInt32(self.grid_y)
         out[3] = UInt32(self.grid_z)
-        out[4] = UInt32(self.max_per_cluster)
+        out[4] = UInt32(max_per)
         out[5] = bitcast[DType.uint32](self.world_min.x)
         out[6] = bitcast[DType.uint32](self.world_min.y)
         out[7] = bitcast[DType.uint32](self.world_min.z)
@@ -1902,16 +1913,14 @@ struct DecalClusterTable(Copyable, Movable):
         out[11] = UInt32(max(0, n_decals))
         if not eff_en:
             return out^
-        var counts_off = 16
-        var ids_off = 16 + n_cells
         for cid in range(n_cells):
-            var cnt = min(UInt32(self.max_per_cluster), self.cluster_counts[cid])
+            var cnt = min(UInt32(max_per), self.cluster_counts[cid])
             out[counts_off + cid] = cnt
             var src_base = cid * self.max_per_cluster
             var dst_base = ids_off + cid * id_words_per_cell
             for wi in range(id_words_per_cell):
-                var lo = UInt32(self.cluster_ids[src_base + wi * 2]) if (wi * 2) < self.max_per_cluster else UInt32(0xFFFF)
-                var hi = UInt32(self.cluster_ids[src_base + wi * 2 + 1]) if (wi * 2 + 1) < self.max_per_cluster else UInt32(0xFFFF)
+                var lo = UInt32(self.cluster_ids[src_base + wi * 2]) if (wi * 2) < max_per else UInt32(0xFFFF)
+                var hi = UInt32(self.cluster_ids[src_base + wi * 2 + 1]) if (wi * 2 + 1) < max_per else UInt32(0xFFFF)
                 out[dst_base + wi] = (lo & UInt32(0xFFFF)) | ((hi & UInt32(0xFFFF)) << UInt32(16))
         return out^
 

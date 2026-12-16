@@ -18,6 +18,7 @@ contact shadows; no code was used):
 `b_globals[243]` != 0 enables it (cvar `ren.sota_shadow.contact`, default off).
 """
 from flint.render.spirv import AaaSpirvModule
+from flint.render.aaa_visbuffer import AAA_ORTHO_HEIGHT_WORD
 from flint.render.aaa_vsm import SOTA_SHADOW_GLOBALS_CONTACT_WORD
 
 comptime SOTA_SHADOW_CONTACT_STEPS: Int = 12
@@ -45,8 +46,9 @@ def emit_sota_shadow_contact(
     (it only uses texel fetches)."""
     var vis = s.fvar(s.float(1.0))
     var enabled = s.ine(s.load_word(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_CONTACT_WORD + 2))), s.uint(0))
+    var not_ortho = s.fle(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
     var ndl_g = s.fma(gnx, sun_x, s.fma(gny, sun_y, s.fmul(gnz, sun_z)))
-    s.begin_if(s.logical_and(enabled, s.fgt(ndl_g, s.float(0.0))))
+    s.begin_if(s.logical_and(s.logical_and(enabled, not_ortho), s.fgt(ndl_g, s.float(0.0))))
     var len_m = s.load_float(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_CONTACT_WORD)))
     var thick = s.load_float(b_globals, s.uint(UInt32(SOTA_SHADOW_GLOBALS_CONTACT_WORD + 1)))
     var cam_x = s.load_float(b_globals, s.uint(32))
@@ -56,11 +58,11 @@ def emit_sota_shadow_contact(
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
+    var tan_x = s.nmax(s.float(1e-5), s.fabs(s.load_float(b_globals, s.uint(39))))
     var rgt_x = s.load_float(b_globals, s.uint(40))
     var rgt_y = s.load_float(b_globals, s.uint(41))
     var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
+    var tan_y = s.nmax(s.float(1e-5), s.fabs(s.load_float(b_globals, s.uint(43))))
     var up_x = s.load_float(b_globals, s.uint(44))
     var up_y = s.load_float(b_globals, s.uint(45))
     var up_z = s.load_float(b_globals, s.uint(46))

@@ -3618,9 +3618,16 @@ def eval_physical_ev100_exposure_cpu(
 ) -> Tuple[Float32, Float32, Float32]:
     """Bridges `sota_camera_exposure` physical EV100 metering & adaptation into post-processing.
     Returns `(metered_ev100, adapted_ev100, exposure_multiplier)`."""
-    var nits = max(Float32(1e-6), scene_radiance_luma) * max(Float32(1e-6), ae.nits_per_unit)
+    var safe_luma = max(Float32(1e-6), min(Float32(1e30), scene_radiance_luma)) if isfinite(scene_radiance_luma) else Float32(0.18)
+    var safe_prev = max(Float32(-40.0), min(Float32(40.0), prev_ev100)) if isfinite(prev_ev100) else Float32(10.0)
+    var safe_dt = max(Float32(0.0), dt_s) if isfinite(dt_s) else Float32(0.0)
+    var safe_comp = max(Float32(-30.0), min(Float32(30.0), user_comp_ev)) if isfinite(user_comp_ev) else Float32(0.0)
+    var safe_nits_per_unit = max(Float32(1e-6), ae.nits_per_unit) if isfinite(ae.nits_per_unit) else Float32(28444.444)
+    var nits = safe_luma * safe_nits_per_unit
+    if not isfinite(nits):
+        nits = Float32(1e12)
     var metered_ev = ev100_from_nits_cpu(nits)
-    var target_ev = sota_ae_target_ev_cpu(ae, metered_ev, user_comp_ev)
-    var adapted_ev = target_ev if snap else sota_ae_adapt_cpu(ae, prev_ev100, target_ev, dt_s)
+    var target_ev = sota_ae_target_ev_cpu(ae, metered_ev, safe_comp)
+    var adapted_ev = target_ev if snap else sota_ae_adapt_cpu(ae, safe_prev, target_ev, safe_dt)
     var mult = ae.exposure_for_ev(adapted_ev)
     return (metered_ev, adapted_ev, mult)

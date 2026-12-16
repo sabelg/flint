@@ -94,8 +94,8 @@ struct SkinningArenaLayout(Copyable, ImplicitlyCopyable, Movable):
         max_morph_slots: Int = AAA_SKIN_MAX_MORPH_SLOTS,
         max_morph_deltas: Int = AAA_SKIN_MAX_MORPH_DELTAS,
     ):
-        var mv = max(1024, max_verts)
-        var mb = max(64, max_bones)
+        var mv = max(1024, min(33_554_432, max_verts))
+        var mb = max(64, min(65536, max_bones))
         var mms = max(16, max_morph_slots)
         var mmd = max(1024, max_morph_deltas)
         self.max_verts = mv
@@ -146,8 +146,8 @@ struct FlintAaaSkinningArena(Copyable, Movable):
         max_morph_slots: Int = AAA_SKIN_MAX_MORPH_SLOTS,
         max_morph_deltas: Int = AAA_SKIN_MAX_MORPH_DELTAS,
     ):
-        self.max_verts = max(1024, max_verts)
-        self.max_bones = max(64, max_bones)
+        self.max_verts = max(1024, min(33_554_432, max_verts))
+        self.max_bones = max(64, min(65536, max_bones))
         self.max_morph_slots = max(16, max_morph_slots)
         self.max_morph_deltas = max(1024, max_morph_deltas)
         self.bone_cursor = 0
@@ -169,8 +169,8 @@ struct FlintAaaSkinningArena(Copyable, Movable):
         return Self(max_verts, max_bones, AAA_SKIN_MAX_MORPH_SLOTS, AAA_SKIN_MAX_MORPH_DELTAS)
 
     def configure_capacity(mut self, max_verts: Int, max_bones: Int):
-        self.max_verts = max(max(1024, self.vertex_cursor), max_verts)
-        self.max_bones = max(max(64, self.bone_cursor), max_bones)
+        self.max_verts = max(max(1024, self.vertex_cursor), min(33_554_432, max_verts))
+        self.max_bones = max(max(64, self.bone_cursor), min(65536, max_bones))
 
     def layout(self) -> SkinningArenaLayout:
         return SkinningArenaLayout(self.max_verts, self.max_bones, self.max_morph_slots, self.max_morph_deltas)

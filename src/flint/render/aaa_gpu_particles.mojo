@@ -2066,6 +2066,7 @@ def vfx_mesh_particle_indirect_fragment_shader() -> List[UInt32]:
     var ny = s.extract_f(nl_id, 1)
     var nz = s.extract_f(nl_id, 2)
     var fade = s.nclamp(s.extract_f(nl_id, 3), s.float(0.0), s.float(1.0))
+    s.return_if(s.fle(fade, s.float(1e-4)))
     var tint_r = s.nmax(s.float(0.0), s.extract_f(te_id, 0))
     var tint_g = s.nmax(s.float(0.0), s.extract_f(te_id, 1))
     var tint_b = s.nmax(s.float(0.0), s.extract_f(te_id, 2))

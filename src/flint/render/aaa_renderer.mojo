@@ -2926,8 +2926,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pending_vertex_copies = List[Tuple[Int, List[UInt32]]]()
         self.pending_material_copies = List[Tuple[Int, List[UInt32]]]()
         self.frame_instance_params = List[Float32]()
-        var eff_skin_verts = max(1024, skin_max_verts)
-        var eff_skin_bones = max(64, skin_max_bones)
+        var eff_skin_verts = max(1024, min(33_554_432, skin_max_verts))
+        var eff_skin_bones = max(64, min(65536, skin_max_bones))
         self.skin_bones_initialized = List[Bool](length=eff_skin_bones, fill=False)
 
         self.geom = AaaGeometryPool(packed_primary=True)
@@ -11135,8 +11135,64 @@ struct FlintAaaVulkanRenderer(Movable):
         max_bones: Int = AAA_SKIN_DEFAULT_MAX_BONES,
     ):
         """Configures dynamic skinning vertex & bone arena capacities (`skin_max_verts`, `skin_max_bones`)."""
-        var eff_v = max(1024, max_verts)
-        var eff_b = max(64, max_bones)
+        var cur_v = max(self.skin_arena.vertex_cursor, self.skin_bind_cursor)
+        var cur_b = max(self.skin_arena.bone_cursor, self.skin_bone_cursor)
+        var eff_v = max(max(1024, cur_v), min(33_554_432, max_verts))
+        var eff_b = max(max(64, cur_b), min(65536, max_bones))
+        if self.active and self.vk.device != 0:
+            if cur_v > 0 or cur_b > 0:
+                return
+            var new_layout = SkinningArenaLayout(eff_v, eff_b)
+            if (
+                eff_v == self.skin_max_verts
+                and eff_b == self.skin_max_bones
+                and self.buf_skinning.vk_buffer != 0
+                and self.buf_skinning.size >= new_layout.total_words * 4
+            ):
+                return
+            self._wait_all_in_flight()
+            var new_buf = self.vk.create_buffer_device_local(new_layout.total_words * 4)
+            if new_buf.vk_buffer == 0:
+                return
+            self._wait_cmd_slot0()
+            if not self.vk.begin_commands(0):
+                self.vk.destroy_buffer(new_buf)
+                return
+            self.vk.fill_buffer(0, new_buf, 0, new_buf.size, 0)
+            self.vk.memory_barrier2(
+                0,
+                PIPELINE_TRANSFER,
+                Int(ACCESS_TRANSFER_WRITE),
+                PIPELINE_ALL_COMMANDS,
+                Int(ACCESS_MEMORY_READ | ACCESS_SHADER_READ | ACCESS_TRANSFER_READ),
+            )
+            var f = self.vk.submit(0)
+            if f == 0 or not self.vk.wait(f):
+                self.vk.destroy_buffer(new_buf)
+                return
+            if self.buf_skinning.vk_buffer != 0:
+                self.vk.destroy_buffer(self.buf_skinning)
+            self.buf_skinning = new_buf^
+            for slot in range(len(self.desc_sets)):
+                self.vk.write_descriptor(self.desc_sets[slot], BIND_AAA_SKINNING, self.buf_skinning)
+            for slot in range(len(self.desc_sets_packed)):
+                self.vk.write_descriptor(self.desc_sets_packed[slot], BIND_AAA_SKINNING, self.buf_skinning)
+            for slot in range(len(self.desc_sets_alpha)):
+                self.vk.write_descriptor(self.desc_sets_alpha[slot], BIND_AAA_SKINNING, self.buf_skinning)
+            for slot in range(len(self.desc_sets_outline)):
+                self.vk.write_descriptor(self.desc_sets_outline[slot], BIND_AAA_SKINNING, self.buf_skinning)
+            for slot in range(len(self.desc_sets_alpha_packed)):
+                self.vk.write_descriptor(self.desc_sets_alpha_packed[slot], BIND_AAA_SKINNING, self.buf_skinning)
+            if self.pipe_dq_skinning != 0:
+                self.vk.destroy_pipeline(self.pipe_dq_skinning)
+                self.pipe_dq_skinning = 0
+            self.skin_max_verts = eff_v
+            self.skin_max_bones = eff_b
+            self.skin_layout = new_layout
+            self.skin_arena.configure_capacity(eff_v, eff_b)
+            while len(self.skin_bones_initialized) < eff_b:
+                self.skin_bones_initialized.append(False)
+            return
         self.skin_max_verts = eff_v
         self.skin_max_bones = eff_b
         self.skin_layout = SkinningArenaLayout(eff_v, eff_b)
@@ -11157,8 +11213,9 @@ struct FlintAaaVulkanRenderer(Movable):
 
     def set_local_rt_shadow_budget(mut self, max_lights: Int, enable_all: Bool = True):
         """Configures the per-pixel local RT shadow light budget (`0..8`, raising legacy Top-2 up to 8 hero lights)."""
-        self.local_rt_shadow_max_lights = max(0, min(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, max_lights))
-        self.enable_local_rt_shadows_all = enable_all
+        var clamped = max(0, min(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, max_lights))
+        self.local_rt_shadow_max_lights = clamped
+        self.enable_local_rt_shadows_all = enable_all and (clamped > 2)
 
     def effective_local_rt_shadow_budget(self) -> Int:
         """Returns the active per-pixel local RT shadow ray budget (`0..8`)."""
@@ -11785,11 +11842,11 @@ struct FlintAaaVulkanRenderer(Movable):
         var first_slot = v_alloc[0]
         var v_cnt = v_alloc[1]
         if v_cnt == 0:
-            self.skin_alloc_overflows += 1
+            self.skin_alloc_overflows = self.skin_arena.skin_alloc_overflows
             return AaaSkinnedMeshEntry()
         var pal_off = self.skin_arena.alloc_bone_palette(bone_count, bone_palette_offset)
         if pal_off < 0:
-            self.skin_alloc_overflows += 1
+            self.skin_alloc_overflows = self.skin_arena.skin_alloc_overflows
             self.skin_arena.free_vertices_range(first_slot, v_cnt)
             return AaaSkinnedMeshEntry()
         self.skin_bind_cursor = self.skin_arena.vertex_cursor
@@ -11863,6 +11920,7 @@ struct FlintAaaVulkanRenderer(Movable):
             eff_morph_cnt = m_alloc[2]
             self.skin_morph_weight_cursor = self.skin_arena.morph_weight_cursor
             self.skin_morph_delta_cursor = self.skin_arena.morph_delta_cursor
+            self.skin_alloc_overflows = self.skin_arena.skin_alloc_overflows
 
             if eff_morph_cnt > 0:
                 morph_deltas_words.resize(eff_morph_cnt * v_cnt * morph_stride, 0)
@@ -15565,7 +15623,8 @@ struct FlintAaaVulkanRenderer(Movable):
         var v_need = template_mesh.vertex_count()
         if v_need <= 0 or self.skin_bind_cursor + v_need > self.skin_max_verts:
             if v_need > 0:
-                self.skin_alloc_overflows += 1
+                self.skin_arena.skin_alloc_overflows += 1
+                self.skin_alloc_overflows = self.skin_arena.skin_alloc_overflows
             return -1
 
         var pos_slot = self.upload_rgba16f_texture(
@@ -15591,7 +15650,9 @@ struct FlintAaaVulkanRenderer(Movable):
             var v_alloc = self.skin_arena.alloc_vertices(v_need)
             var first_slot = v_alloc[0]
             if v_alloc[1] != v_need or first_slot + v_need > self.skin_max_verts:
-                self.skin_alloc_overflows += 1
+                if v_alloc[1] == v_need:
+                    self.skin_arena.skin_alloc_overflows += 1
+                self.skin_alloc_overflows = self.skin_arena.skin_alloc_overflows
                 self.skin_arena.vertex_cursor = self.skin_bind_cursor
                 break
             self.skin_bind_cursor = self.skin_arena.vertex_cursor
@@ -16758,7 +16819,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 put_float(cl_addr + 4 * 4, tan_x)
                 put_float(cl_addr + 5 * 4, tan_y)
                 put_float(cl_addr + 6 * 4, self.ortho_height)
-                put32(cl_addr + AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD * 4, UInt32(self.effective_local_rt_shadow_budget()))
+                put32(cl_addr + AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD * 4, UInt32(self.effective_local_rt_shadow_budget() + 1))
                 _ = external_call[
                     "memcpy", Int
                 ](cl_addr + AAA_CLUSTER_LIGHTS_BASE * 4, Int(cl_words.unsafe_ptr()), len(cl_words) * 4)
@@ -19463,6 +19524,18 @@ struct FlintAaaVulkanRenderer(Movable):
         self.fft_ocean_n = other.fft_ocean_n
         self.shoreline_wet_band_m = other.shoreline_wet_band_m
         self.flook_profile = other.flook_profile.copy()
+        self.use_clustered_decals = other.use_clustered_decals
+        self.local_reflection_probes = other.local_reflection_probes.copy()
+        self.enable_local_rt_shadows_all = other.enable_local_rt_shadows_all
+        self.local_rt_shadow_max_lights = other.local_rt_shadow_max_lights
+        self.sota_shadow.contact = other.sota_shadow.contact
+        self.sota_shadow.contact_length_m = other.sota_shadow.contact_length_m
+        self.sota_shadow.contact_thickness_m = other.sota_shadow.contact_thickness_m
+        self.sota_ae = other.sota_ae
+        self.sota_ae.pipe_hist = 0
+        self.sota_ae.pipe_adapt = 0
+        self.sota_ae.pipe_purkinje = 0
+        self.sota_ae.snap_next = True
 
     def recover_from_device_loss(mut self) -> Bool:
         """Tears down the lost device and every GPU resource this renderer owns, creates a new device (and
@@ -19534,7 +19607,14 @@ struct FlintAaaVulkanRenderer(Movable):
 
         # 3. A new device with the same construction parameters and settings.
         var fresh = FlintAaaVulkanRenderer(
-            self.output_w, self.output_h, self.tsr_scale, self.max_draws, self.max_instances, self.env_cube_dim
+            self.output_w,
+            self.output_h,
+            self.tsr_scale,
+            self.max_draws,
+            self.max_instances,
+            self.env_cube_dim,
+            self.skin_max_verts,
+            self.skin_max_bones,
         )
         if not fresh.active:
             swap(geom, self.geom)
@@ -19618,6 +19698,10 @@ struct FlintAaaVulkanRenderer(Movable):
         fresh.skin_bone_cursor = saved_skin_bone_cursor
         fresh.skin_morph_weight_cursor = saved_skin_morph_w_cursor
         fresh.skin_morph_delta_cursor = saved_skin_morph_d_cursor
+        fresh.skin_arena.vertex_cursor = saved_skin_bind_cursor
+        fresh.skin_arena.bone_cursor = saved_skin_bone_cursor
+        fresh.skin_arena.morph_weight_cursor = saved_skin_morph_w_cursor
+        fresh.skin_arena.morph_delta_cursor = saved_skin_morph_d_cursor
         for sr_i in range(len(saved_skinned_recs)):
             ref sr = saved_skinned_recs[sr_i]
             if len(sr.bind_verts_words) > 0:

@@ -90,6 +90,7 @@ from flint.render.aaa_clustered_lights import (
     AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL,
     AAA_DECAL_CLUSTER_MAX_PER_CELL,
     AAA_GLOBALS_RESTIR_WORD,
+    AAA_TOTAL_CLUSTERS,
     emit_eval_clustered_and_ltc_lights,
     emit_eval_single_cluster_light,
     emit_restir_candidate_selection_spv,
@@ -1233,7 +1234,10 @@ def emit_visbuffer_shade_lighting_and_output(
     var dcx = s.umin(s.isub(dgx, s.uint(1)), s.uint_from_float(dfx))
     var dcy = s.umin(s.isub(dgy, s.uint(1)), s.uint_from_float(dfy))
     var dcz = s.umin(s.isub(dgz, s.uint(1)), s.uint_from_float(dfz))
-    var d_cell = s.iadd(s.imul(s.iadd(s.imul(dcz, dgy), dcy), dgx), dcx)
+    var d_cell = s.umin(
+        s.iadd(s.imul(s.iadd(s.imul(dcz, dgy), dcy), dgx), dcx),
+        s.uint(UInt32(AAA_TOTAL_CLUSTERS - 1)),
+    )
     var d_ccnt = s.umin(
         s.load_word(b_clusters, s.iadd(s.uint(UInt32(AAA_DECAL_CLUSTER_COUNTS_BASE)), d_cell)),
         s.uint(UInt32(AAA_DECAL_CLUSTER_MAX_PER_CELL)),
@@ -1642,7 +1646,9 @@ def emit_visbuffer_shade_lighting_and_output(
         s.store(sun_vis, s.load_float(b_hist, s.iadd(s.push_word(6), pix_idx_u)))
         s.end_if()
 
-    # Screen-space close-range contact shadow refinement (`sota_shadow_contact`, zero-cost early-out = 1.0 when disabled)
+    # Screen-space close-range contact shadow refinement (`sota_shadow_contact`, raster/VSM sun path only;
+    # RT sun shadows already have exact contacts and furnace dome has no directional sun occluders)
+    s.begin_if(s.logical_and(s.logical_not(use_rt_sun), s.logical_not(is_furnace)))
     var contact_vis = emit_sota_shadow_contact(
         s,
         b_globals,
@@ -1661,7 +1667,8 @@ def emit_visbuffer_shade_lighting_and_output(
         sun_y,
         sun_z,
     )
-    s.store(sun_vis, s.select_f(is_furnace, s.load_f(sun_vis), s.nmin(s.load_f(sun_vis), contact_vis)))
+    s.store(sun_vis, s.nmin(s.load_f(sun_vis), contact_vis))
+    s.end_if()
 
     # Coupled volumetric CloudShadowMap transmittance (zero-cost early-out = 1.0 when strength <= 0.001)
     var cs_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CLOUD_SHADOW_META_WORD + 0)))

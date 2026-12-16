@@ -655,13 +655,6 @@ struct LocalReflectionProbe(Copyable, ImplicitlyCopyable, Movable):
         return out^
 
 
-@always_inline
-def _safe_rcp_signed(v: Float32) -> Float32:
-    if abs(v) >= Float32(1e-6):
-        return Float32(1.0) / v
-    return Float32(1e6) if v >= Float32(0.0) else Float32(-1e6)
-
-
 def parallax_correct_ray_box(
     world_pos: Vec3,
     refl_dir: Vec3,
@@ -672,13 +665,20 @@ def parallax_correct_ray_box(
     """Lagarde (2012) parallax box-projection: intersects `world_pos + t * refl_dir` against the
     probe AABB `[box_min, box_max]` and returns the unit lookup vector from `probe_pos` to the hit."""
     var r = refl_dir.normalized()
-    var irx = _safe_rcp_signed(r.x)
-    var iry = _safe_rcp_signed(r.y)
-    var irz = _safe_rcp_signed(r.z)
-    var tmax_x = max((box_max.x - world_pos.x) * irx, (box_min.x - world_pos.x) * irx)
-    var tmax_y = max((box_max.y - world_pos.y) * iry, (box_min.y - world_pos.y) * iry)
-    var tmax_z = max((box_max.z - world_pos.z) * irz, (box_min.z - world_pos.z) * irz)
-    var t_hit = max(Float32(0.0), min(tmax_x, min(tmax_y, tmax_z)))
+    var tf_x = Float32(1e30)
+    if abs(r.x) >= Float32(1e-6):
+        var irx = Float32(1.0) / r.x
+        tf_x = max((box_max.x - world_pos.x) * irx, (box_min.x - world_pos.x) * irx)
+    var tf_y = Float32(1e30)
+    if abs(r.y) >= Float32(1e-6):
+        var iry = Float32(1.0) / r.y
+        tf_y = max((box_max.y - world_pos.y) * iry, (box_min.y - world_pos.y) * iry)
+    var tf_z = Float32(1e30)
+    if abs(r.z) >= Float32(1e-6):
+        var irz = Float32(1.0) / r.z
+        tf_z = max((box_max.z - world_pos.z) * irz, (box_min.z - world_pos.z) * irz)
+    var t_min = min(tf_x, min(tf_y, tf_z))
+    var t_hit = max(Float32(0.0), t_min) if t_min < Float32(1e29) else Float32(0.0)
     var hit_pt = world_pos + r * t_hit
     var d = hit_pt - probe_pos
     var l2 = d.dot(d)
@@ -751,10 +751,13 @@ def emit_parallax_correct_ray_box_spv(
 ) -> Tuple[UInt32, UInt32, UInt32]:
     """GPU SPIR-V Lagarde (2012) slab parallax box-projection helper returning unit `(dx, dy, dz)`."""
     var eps = s.float(1e-6)
-    var neg_eps = s.float(-1e-6)
-    var srx = s.select_f(s.fge(s.fabs(rx), eps), rx, s.select_f(s.fge(rx, s.float(0.0)), eps, neg_eps))
-    var sry = s.select_f(s.fge(s.fabs(ry), eps), ry, s.select_f(s.fge(ry, s.float(0.0)), eps, neg_eps))
-    var srz = s.select_f(s.fge(s.fabs(rz), eps), rz, s.select_f(s.fge(rz, s.float(0.0)), eps, neg_eps))
+    var big_t = s.float(1e30)
+    var ok_x = s.fge(s.fabs(rx), eps)
+    var ok_y = s.fge(s.fabs(ry), eps)
+    var ok_z = s.fge(s.fabs(rz), eps)
+    var srx = s.select_f(ok_x, rx, s.float(1.0))
+    var sry = s.select_f(ok_y, ry, s.float(1.0))
+    var srz = s.select_f(ok_z, rz, s.float(1.0))
     var irx = s.fdiv(s.float(1.0), srx)
     var iry = s.fdiv(s.float(1.0), sry)
     var irz = s.fdiv(s.float(1.0), srz)
@@ -766,17 +769,23 @@ def emit_parallax_correct_ray_box_spv(
     var tz_hi = s.fmul(s.fsub(bmax_z, wz), irz)
     var tz_lo = s.fmul(s.fsub(bmin_z, wz), irz)
 
-    var tf_x = s.nmax(tx_hi, tx_lo)
-    var tf_y = s.nmax(ty_hi, ty_lo)
-    var tf_z = s.nmax(tz_hi, tz_lo)
-    var t_hit = s.nmax(s.float(0.0), s.nmin(tf_x, s.nmin(tf_y, tf_z)))
+    var tf_x = s.select_f(ok_x, s.nmax(tx_hi, tx_lo), big_t)
+    var tf_y = s.select_f(ok_y, s.nmax(ty_hi, ty_lo), big_t)
+    var tf_z = s.select_f(ok_z, s.nmax(tz_hi, tz_lo), big_t)
+    var t_raw = s.nmin(tf_x, s.nmin(tf_y, tf_z))
+    var t_hit = s.select_f(s.flt(t_raw, s.float(1e29)), s.nmax(s.float(0.0), t_raw), s.float(0.0))
 
     var dx = s.fsub(s.fma(rx, t_hit, wx), px)
     var dy = s.fsub(s.fma(ry, t_hit, wy), py)
     var dz = s.fsub(s.fma(rz, t_hit, wz), pz)
     var l2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
+    var valid_d = s.fgt(l2, s.float(1e-8))
     var inv_l = s.inverse_sqrt(s.nmax(s.float(1e-8), l2))
-    return (s.fmul(dx, inv_l), s.fmul(dy, inv_l), s.fmul(dz, inv_l))
+    return (
+        s.select_f(valid_d, s.fmul(dx, inv_l), rx),
+        s.select_f(valid_d, s.fmul(dy, inv_l), ry),
+        s.select_f(valid_d, s.fmul(dz, inv_l), rz),
+    )
 
 
 def emit_eval_local_reflection_probes_spv(

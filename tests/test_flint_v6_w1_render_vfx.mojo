@@ -69,11 +69,14 @@ from flint.procedural.shapes import box as make_box_mesh
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.aaa_clustered_lights import (
     AAA_DECAL_CLUSTER_HEADER_BASE,
+    AAA_DECAL_CLUSTER_TOTAL_WORDS,
     AAA_MAX_LOCAL_RT_SHADOW_LIGHTS,
+    AAA_TOTAL_CLUSTERS,
     AaaClusterLight,
 )
 from flint.render.aaa_foliage_field import (
     DECAL_BLEND_EMISSIVE,
+    DecalClusterTable,
     FoliageFieldConfig,
     FoliageFieldSystem,
     build_decal_cluster_table_from_volumes,
@@ -1488,6 +1491,185 @@ def test_task10_v28_aaa_render_vfx_deepening() raises:
         ren_gpu.shutdown()
 
 
+def test_task11_r10_v33_zero_p0_hardening() raises:
+    # 1. `set_local_rt_shadow_budget(0..8)` encoding & direct `enable_local_rt_shadows_all` compatibility
+    var ren = FlintAaaVulkanRenderer()
+    assert_equal(ren.effective_local_rt_shadow_budget(), 2, "R10: default RT local shadow budget == 2")
+    ren.enable_local_rt_shadows_all = True
+    assert_equal(ren.effective_local_rt_shadow_budget(), 8, "R10: direct enable_local_rt_shadows_all=True upgrades 2 -> 8")
+    ren.set_local_rt_shadow_budget(0, False)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 0, "R10: set_local_rt_shadow_budget(0, False) == 0")
+    ren.set_local_rt_shadow_budget(0)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 0, "R10: set_local_rt_shadow_budget(0) == 0")
+    ren.set_local_rt_shadow_budget(1)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 1, "R10: set_local_rt_shadow_budget(1) == 1")
+    ren.set_local_rt_shadow_budget(2)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 2, "R10: set_local_rt_shadow_budget(2) == 2")
+    for b in range(3, 9):
+        ren.set_local_rt_shadow_budget(b)
+        assert_equal(ren.effective_local_rt_shadow_budget(), b, "R10: set_local_rt_shadow_budget(3..8) preserves exact budget")
+    ren.set_local_rt_shadow_budget(99)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 8, "R10: set_local_rt_shadow_budget clamps upper bound to 8")
+    ren.set_local_rt_shadow_budget(-5)
+    assert_equal(ren.effective_local_rt_shadow_budget(), 0, "R10: set_local_rt_shadow_budget clamps lower bound to 0")
+
+    # 2. Parallax ray-box: axis-parallel ray on wall must NOT truncate at t=0, plus zero-length & probe-hit fallback
+    var bmin = Vec3(-5.0, -5.0, -5.0)
+    var bmax = Vec3(5.0, 5.0, 5.0)
+    var pc_wall = parallax_correct_ray_box(
+        Vec3(5.0, 0.0, 0.0),
+        Vec3(0.0, 1.0, 0.0),
+        Vec3(0.0, 0.0, 0.0),
+        bmin,
+        bmax,
+    )
+    var exp_wall = Vec3(5.0, 5.0, 0.0).normalized()
+    assert_true(
+        abs(pc_wall.x - exp_wall.x) < Float32(1e-4)
+        and abs(pc_wall.y - exp_wall.y) < Float32(1e-4)
+        and abs(pc_wall.z - exp_wall.z) < Float32(1e-4),
+        "R10: parallax_correct_ray_box does not truncate axis-parallel rays on AABB walls",
+    )
+    var pc_zero = parallax_correct_ray_box(
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(0.0, 0.0, 0.0),
+        bmin,
+        bmax,
+    )
+    assert_true(
+        isfinite(pc_zero.x) and isfinite(pc_zero.y) and isfinite(pc_zero.z),
+        "R10: parallax_correct_ray_box is finite on zero-length refl_dir",
+    )
+    var pc_probe_hit = parallax_correct_ray_box(
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(0.0, 1.0, 0.0),
+        Vec3(0.0, 5.0, 0.0),
+        bmin,
+        bmax,
+    )
+    assert_true(
+        abs(pc_probe_hit.x) < Float32(1e-4)
+        and abs(pc_probe_hit.y - Float32(1.0)) < Float32(1e-4)
+        and abs(pc_probe_hit.z) < Float32(1e-4),
+        "R10: parallax_correct_ray_box falls back to refl_dir when hit_pt == probe_pos",
+    )
+
+    # 3. `eval_physical_ev100_exposure_cpu` NaN / +Inf / -Inf safety across all 4 float inputs
+    var ae_cfg = SotaAutoExposure()
+    ae_cfg.enable = True
+    var pos_inf = Float32(1.0) / Float32(0.0)
+    var neg_inf = Float32(-1.0) / Float32(0.0)
+    var q_nan = Float32(0.0) / Float32(0.0)
+    var bad_vals = List[Float32]()
+    bad_vals.append(q_nan)
+    bad_vals.append(pos_inf)
+    bad_vals.append(neg_inf)
+    for bi in range(len(bad_vals)):
+        var bv = bad_vals[bi]
+        var r0 = eval_physical_ev100_exposure_cpu(bv, ae_cfg, Float32(10.0), Float32(1.0 / 60.0), Float32(0.0), snap=False)
+        var r1 = eval_physical_ev100_exposure_cpu(Float32(1.0), ae_cfg, bv, Float32(1.0 / 60.0), Float32(0.0), snap=False)
+        var r2 = eval_physical_ev100_exposure_cpu(Float32(1.0), ae_cfg, Float32(10.0), bv, Float32(0.0), snap=False)
+        var r3 = eval_physical_ev100_exposure_cpu(Float32(1.0), ae_cfg, Float32(10.0), Float32(1.0 / 60.0), bv, snap=False)
+        for res in [r0, r1, r2, r3]:
+            assert_true(
+                isfinite(res[0]) and isfinite(res[1]) and isfinite(res[2]) and res[2] > Float32(0.0),
+                "R10: eval_physical_ev100_exposure_cpu returns finite positive exposure on NaN/Inf inputs",
+            )
+
+    # 4. `SkinningArenaLayout` & `FlintAaaSkinningArena` 32-bit/16-bit upper caps
+    var cap_layout = SkinningArenaLayout(999_999_999, 999_999)
+    assert_equal(cap_layout.max_verts, 33_554_432, "R10: SkinningArenaLayout clamps max_verts to 33_554_432")
+    assert_equal(cap_layout.max_bones, 65536, "R10: SkinningArenaLayout clamps max_bones to 65536")
+    var cap_arena = FlintAaaSkinningArena(999_999_999, 999_999)
+    assert_equal(cap_arena.max_verts, 33_554_432, "R10: FlintAaaSkinningArena clamps max_verts to 33_554_432")
+    assert_equal(cap_arena.max_bones, 65536, "R10: FlintAaaSkinningArena clamps max_bones to 65536")
+    cap_arena.configure_capacity(500_000_000, 100_000)
+    assert_equal(cap_arena.max_verts, 33_554_432, "R10: configure_capacity clamps max_verts to 33_554_432")
+    assert_equal(cap_arena.max_bones, 65536, "R10: configure_capacity clamps max_bones to 65536")
+
+    # 5. Clustered decal table grid bounds & `AAA_DECAL_CLUSTER_IDS_BASE` alignment + shader SPIR-V checks
+    var small_tbl = DecalClusterTable(4, 4, 4, 8)
+    var small_packed = small_tbl.pack_gpu_words(12, True)
+    assert_equal(len(small_packed), AAA_DECAL_CLUSTER_TOTAL_WORDS, "R10: small DecalClusterTable packs aligned AAA_DECAL_CLUSTER_TOTAL_WORDS")
+    assert_equal(small_packed[0], UInt32(1), "R10: small DecalClusterTable within AAA_TOTAL_CLUSTERS enabled")
+    var huge_tbl = DecalClusterTable(32, 16, 16, 16)
+    var huge_packed = huge_tbl.pack_gpu_words(12, True)
+    assert_equal(huge_packed[0], UInt32(0), "R10: oversized DecalClusterTable cleanly disables clustered lookup")
+    var over_per_tbl = DecalClusterTable(4, 4, 4, 32)
+    var over_per_packed = over_per_tbl.pack_gpu_words(12, True)
+    assert_equal(over_per_packed[0], UInt32(0), "R10: DecalClusterTable with max_per_cluster > 16 cleanly disables clustered lookup")
+
+    var spv_mesh_fs = vfx_mesh_particle_indirect_fragment_shader()
+    _assert_valid_spv(spv_mesh_fs, "R10 vfx_mesh_particle_indirect_fragment_shader (zero-fade early-out)")
+    assert_true(_has_float_constant(spv_mesh_fs, Float32(1e-4)), "R10: mesh particle fragment shader emits 1e-4 fade early-out")
+
+    var spv_rt_all = aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_ALL)
+    _assert_valid_spv(spv_rt_all, "R10 aaa_deferred_shade(ALL, RT, contact gate, ortho guard, d_cell clamp, budget+1, parallax)")
+    assert_true(_has_float_constant(spv_rt_all, Float32(1e30)), "R10: parallax GPU shader emits 1e30 axis-parallel sentinel")
+
+    # 6. `_copy_settings_from` preserves v28 state & clears `sota_ae` pipeline handles + `create_pipelines` idempotency
+    ren.set_use_clustered_decals(False)
+    ren.set_contact_shadows(True, Float32(0.42), Float32(0.19))
+    ren.set_local_rt_shadow_budget(5, enable_all=True)
+    ren.set_sota_auto_exposure(True, key=Float32(0.22), night_comp_ev=Float32(-3.0), purkinje=True)
+    if ren.active and ren.vk.device != 0:
+        assert_true(ren.sota_ae.create_pipelines(ren.vk, ren.pipe_layout), "R10 live GPU: SotaAutoExposure.create_pipelines ok")
+        var h0 = ren.sota_ae.pipe_hist
+        var a0 = ren.sota_ae.pipe_adapt
+        var p0 = ren.sota_ae.pipe_purkinje
+        assert_true(h0 != 0 and a0 != 0 and p0 != 0, "R10 live GPU: SotaAutoExposure created non-zero pipelines")
+        assert_true(ren.sota_ae.create_pipelines(ren.vk, ren.pipe_layout), "R10 live GPU: second create_pipelines call ok")
+        assert_equal(ren.sota_ae.pipe_hist, h0, "R10 live GPU: create_pipelines does not leak pipe_hist")
+        assert_equal(ren.sota_ae.pipe_adapt, a0, "R10 live GPU: create_pipelines does not leak pipe_adapt")
+        assert_equal(ren.sota_ae.pipe_purkinje, p0, "R10 live GPU: create_pipelines does not leak pipe_purkinje")
+    else:
+        ren.sota_ae.pipe_hist = 111
+        ren.sota_ae.pipe_adapt = 222
+        ren.sota_ae.pipe_purkinje = 333
+    ren.sota_ae.snap_next = False
+    _ = ren.add_local_reflection_probe(Vec3(1.0, 2.0, 3.0), Vec3(-4.0, -4.0, -4.0), Vec3(4.0, 4.0, 4.0))
+    var ren_copy = FlintAaaVulkanRenderer(width=64, height=36, tsr_scale=1.0)
+    ren_copy._copy_settings_from(ren)
+    if not ren.active:
+        ren.sota_ae.pipe_hist = 0
+        ren.sota_ae.pipe_adapt = 0
+        ren.sota_ae.pipe_purkinje = 0
+    assert_false(ren_copy.use_clustered_decals, "R10: _copy_settings_from preserves use_clustered_decals")
+    assert_equal(len(ren_copy.local_reflection_probes), 1, "R10: _copy_settings_from preserves local_reflection_probes")
+    assert_equal(ren_copy.effective_local_rt_shadow_budget(), 5, "R10: _copy_settings_from preserves local RT shadow budget")
+    assert_true(ren_copy.sota_shadow.contact, "R10: _copy_settings_from preserves sota_shadow.contact")
+    assert_true(abs(ren_copy.sota_shadow.contact_length_m - Float32(0.42)) < Float32(1e-4), "R10: _copy_settings_from preserves contact_length_m")
+    assert_true(ren_copy.sota_ae.enable and ren_copy.sota_ae.purkinje and ren_copy.sota_ae.snap_next, "R10: _copy_settings_from preserves sota_ae & resets snap_next")
+    assert_equal(ren_copy.sota_ae.pipe_hist, 0, "R10: _copy_settings_from clears sota_ae.pipe_hist")
+    assert_equal(ren_copy.sota_ae.pipe_adapt, 0, "R10: _copy_settings_from clears sota_ae.pipe_adapt")
+    assert_equal(ren_copy.sota_ae.pipe_purkinje, 0, "R10: _copy_settings_from clears sota_ae.pipe_purkinje")
+    ren_copy.shutdown()
+    ren.shutdown()
+
+    # 7. Optional live GPU check: `configure_skinning_arena` resizes safely when idle & refuses when cursors > 0
+    var ren_sk = FlintAaaVulkanRenderer(width=96, height=54, tsr_scale=1.0, skin_max_verts=4096, skin_max_bones=256)
+    if ren_sk.active:
+        assert_equal(ren_sk.skin_max_verts, 4096, "R10 live GPU: custom constructor skin_max_verts honored")
+        assert_equal(ren_sk.skin_max_bones, 256, "R10 live GPU: custom constructor skin_max_bones honored")
+        var old_skin_bytes = ren_sk.buf_skinning.size
+        ren_sk.configure_skinning_arena(8192, 512)
+        assert_equal(ren_sk.skin_max_verts, 8192, "R10 live GPU: empty configure_skinning_arena resizes max_verts")
+        assert_equal(ren_sk.skin_max_bones, 512, "R10 live GPU: empty configure_skinning_arena resizes max_bones")
+        assert_true(
+            ren_sk.buf_skinning.size >= ren_sk.skin_layout.total_words * 4 and ren_sk.buf_skinning.size > old_skin_bytes,
+            "R10 live GPU: buf_skinning recreated to cover new layout size",
+        )
+        assert_equal(ren_sk.pipe_dq_skinning, 0, "R10 live GPU: pipe_dq_skinning invalidated after resize")
+        ren_sk.begin_frame(Vec3(0.0, 1.0, 3.0), Vec3(0.0, 0.0, 0.0))
+        assert_true(ren_sk.render_frame(capture_readback=True), "R10 live GPU: frame renders cleanly after configure_skinning_arena")
+        ren_sk.skin_arena.vertex_cursor = 128
+        ren_sk.configure_skinning_arena(16384, 1024)
+        assert_equal(ren_sk.skin_max_verts, 8192, "R10 live GPU: configure_skinning_arena refuses resize while vertex_cursor > 0")
+        assert_equal(ren_sk.skin_max_bones, 512, "R10 live GPU: configure_skinning_arena refuses bone resize while vertex_cursor > 0")
+        ren_sk.shutdown()
+
+
 def main() raises:
     print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
@@ -1510,4 +1692,6 @@ def main() raises:
     print("  [PASS] (9) v25 Pod2 P0/P1 hardening: non-overlapping ribbon layout, MoltenVK 1.2 KHR/PortabilitySubset, InheritanceRenderingInfo 56B, single-drain RetiredBlendImage, persistent mesh survival, +Inf NaN-free tonemappers, SSR oct decode & push[13..15] preservation")
     test_task10_v28_aaa_render_vfx_deepening()
     print("  [PASS] (10) v28 AAA Render & VFX deepening: CAS atomic float-add ribbons/mesh particles, cluster-culled decals + emissive/metallic + dynamic mip LOD, parallax box-projected local probes, 262k/4096 skinning arena + overflow telemetry, contact shadows, 8-light RT budget & SOTA EV100 exposure")
-    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 + v28 AAA Render/VFX tests PASSED!")
+    test_task11_r10_v33_zero_p0_hardening()
+    print("  [PASS] (11) R10 v33 zero-P0 hardening: configure_skinning_arena GPU sync/refusal, device-loss v28 preservation, d_cell clamp & table consistency, budget(0..8) encoding, contact RT/ortho/tan guard, parallax wall/zero fallback, EV100 NaN/Inf guard, skinning 32b/16b caps & zero-fade early-out")
+    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 + v28 AAA Render/VFX + R10 v33 tests PASSED!")

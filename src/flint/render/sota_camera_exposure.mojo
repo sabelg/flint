@@ -164,9 +164,12 @@ struct SotaAutoExposure(Copyable, ImplicitlyCopyable, Movable):
         self.pipe_purkinje = 0
 
     def create_pipelines(mut self, mut vk: VulkanGpu, pipe_layout: Int) -> Bool:
-        self.pipe_hist = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_histogram_shader())
-        self.pipe_adapt = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_adapt_shader())
-        self.pipe_purkinje = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_purkinje_shader())
+        if self.pipe_hist == 0:
+            self.pipe_hist = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_histogram_shader())
+        if self.pipe_adapt == 0:
+            self.pipe_adapt = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_adapt_shader())
+        if self.pipe_purkinje == 0:
+            self.pipe_purkinje = vk.create_aaa_compute_pipeline(pipe_layout, sota_ae_purkinje_shader())
         return self.pipelines_ready()
 
     def pipelines_ready(self) -> Bool:
@@ -299,7 +302,7 @@ def sota_ae_histogram_shader() -> List[UInt32]:
     """EV100 histogram of the HDR frame (8 words / px). 16x16 groups; invocation (x, y) meters samples
     (x, RUN y .. RUN y + RUN - 1) of the step grid; dispatch ceil(ceil(w/step)/16) x ceil(ceil(h/step)/(16 RUN)). Push: 0 w, 1 h, 2 nits_per_unit, 3 centre weight (0..1),
     4 sample step (1: every pixel, 2: one pixel per 2x2; the pass is bound by the 32-byte HDR pixel stride)."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_post = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
     var sh = dsl.shared_array_u32[SOTA_AE_BINS]()
