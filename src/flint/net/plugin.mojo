@@ -1106,7 +1106,8 @@ struct NetTransportResource(Resource, Movable):
         """Creates and attaches a browser-interop P-256 (`secp256r1` + `0xC02B` + ECDSA-SHA256)
         `WebRtcTransportSession` server to `NetPlugin`."""
         var sess = WebRtcTransportSession(is_server=True, ice_ufrag=ice_ufrag, use_p256=True)
-        _ = sess.enable_p256_ecdsa(common_name)
+        if not sess.enable_p256_ecdsa(common_name):
+            return -1
         var idx = len(self.webrtc_sessions)
         self.webrtc_sessions.append(sess^)
         return idx

@@ -273,13 +273,18 @@ from flint.net.p256 import (
 )
 from flint.net.ws_transport import (
     DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256,
+    DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
     DTLS_FRAG_COMPLETE,
     DTLS_FRAG_ERROR,
     DTLS_FRAG_INCOMPLETE,
     DTLS_HS_CLIENT_KEY_EXCHANGE,
+    DTLS_HS_HELLO_VERIFY_REQUEST,
     DTLS_HS_SERVER_KEY_EXCHANGE,
     DTLS_MAX_FRAG_MSG_BYTES,
+    DTLS_MAX_FRAG_SLOTS,
+    DTLS_MAX_MSG_SEQ,
     DTLS_RECORD_HEADER_BYTES,
+    DTLS_STATE_SERVER_FLIGHT_SENT,
     DataChannelFrame,
     DtlsReplayWindow,
     SCTP_CHUNK_DATA,
@@ -296,6 +301,7 @@ from flint.net.ws_transport import (
     TLS_HS_CERTIFICATE,
     TLS_SIG_ECDSA_SECP256R1_SHA256,
     Tls13Session,
+    WEB_BRIDGE_MAX_RTC_SESSIONS,
     WS_OP_BINARY,
     WS_OP_TEXT,
     WebBridgeGateway,
@@ -304,6 +310,7 @@ from flint.net.ws_transport import (
     _der_wrap_tlv,
     _dtls_build_handshake_msg,
     _dtls_fragment_handshake_msg,
+    _dtls_wrap_handshake_epoch0,
     _dtls_wrap_plain_record,
     dtls_unwrap_record,
     dtls_wrap_record,
@@ -5794,6 +5801,226 @@ def test_r6_v29_p256_ecdh_ecdsa_dtls_and_frag_reassembly() raises:
     print("[PASS] Round 6 v29 W3: Pure-Mojo NIST P-256 (Generator G, RFC 5903 ECDH, RFC 6979 ECDSA-SHA256, Off-Curve/Tamper Reject) + DTLS 1.2 0xC02B P-256 Handshake + Out-of-Order Fragmented Certificate Reassembly")
 
 
+def test_r10_v33_p256_ct_dtls_hardening_and_bridge_p256() raises:
+    # 1. Constant-time P-256 edge scalars (short scalars with leading zeros & n-1) + RFC 6979 invalid key reject
+    var priv_two = _v29_hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000002")
+    var priv_nm1 = _v29_hex_to_bytes("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550")
+    var pub_two = p256_public_key(priv_two)
+    var pub_nm1 = p256_public_key(priv_nm1)
+    assert_true(p256_validate_point(pub_two), "2*G must be valid under branchless CT point arithmetic")
+    assert_true(p256_validate_point(pub_nm1), "(n-1)*G must be valid under branchless CT point arithmetic")
+    # (n-1)*G == -G, so X-coordinate must match Gx exactly
+    var pub_one = p256_public_key(
+        _v29_hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000001")
+    )
+    var x_one = List[UInt8](capacity=32)
+    var x_nm1 = List[UInt8](capacity=32)
+    for i in range(32):
+        x_one.append(pub_one[1 + i])
+        x_nm1.append(pub_nm1[1 + i])
+    assert_true(constant_time_eq(x_one, x_nm1), "(n-1)*G must share X-coordinate with G")
+    var ecdh_a = p256_ecdh(priv_two, pub_nm1)
+    var ecdh_b = p256_ecdh(priv_nm1, pub_two)
+    assert_true(ecdh_a[0] and ecdh_b[0] and constant_time_eq(ecdh_a[1], ecdh_b[1]))
+    # RFC 6979 nonce must reject d == 0 and d >= n
+    var h_msg = sha256(_bytes_from_str("r10-ct-check"))
+    var zero32 = List[UInt8](length=32, fill=UInt8(0))
+    var n32 = _v29_hex_to_bytes("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551")
+    assert_equal(len(p256_rfc6979_nonce(zero32, h_msg)), 0, "p256_rfc6979_nonce must reject d == 0")
+    assert_equal(len(p256_rfc6979_nonce(n32, h_msg)), 0, "p256_rfc6979_nonce must reject d == n")
+    var rand_priv = p256_generate_private()
+    assert_equal(len(rand_priv), P256_SCALAR_BYTES)
+    assert_true(p256_validate_point(p256_public_key(rand_priv)))
+
+    # 2. Off-path spoofed pre-cookie / post-handshake ClientHello & HelloVerifyRequest hardening
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 6400)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 6401)
+    var ep_atk = NetEndpoint.ipv4(10, 0, 0, 99, 6499)
+    var srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    var cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    cli.set_expected_sdp_fingerprint(srv.cert_fingerprint_sha256())
+
+    var f1 = cli.build_dtls_client_hello()
+    var f2 = srv.handle_dtls_record(f1, ep_c)
+    assert_true(f2[0])
+    var f3 = cli.handle_dtls_record(f2[1], ep_s)
+    assert_true(f3[0])
+    var f4 = srv.handle_dtls_record(f3[1], ep_c)
+    assert_true(f4[0])
+    assert_equal(srv.dtls_state, DTLS_STATE_SERVER_FLIGHT_SENT)
+    assert_equal(srv.dtls_negotiated_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+
+    # Off-path attacker sends cookie-less ChaCha20 ClientHello while server is at SERVER_FLIGHT_SENT
+    var atk_cli = WebRtcTransportSession(is_server=False, use_p256=False)
+    atk_cli.dtls_preferred_cipher = DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
+    var spoof_ch = atk_cli.build_dtls_client_hello()
+    var hvr_stateless = srv.handle_dtls_record(spoof_ch, ep_atk)
+    assert_true(hvr_stateless[0], "Stateless HVR response allowed for invalid cookie")
+    assert_equal(
+        srv.dtls_negotiated_cipher,
+        DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256,
+        "Unauthenticated pre-cookie ClientHello MUST NOT overwrite dtls_negotiated_cipher",
+    )
+    assert_equal(
+        srv.dtls_state,
+        DTLS_STATE_SERVER_FLIGHT_SENT,
+        "Stateless HVR MUST NOT downgrade dtls_state from DTLS_STATE_SERVER_FLIGHT_SENT",
+    )
+
+    # Client receives ServerHello from Flight 4, then an attacker injects a spoofed HVR -> MUST be rejected!
+    var f4_recs = _pod3_split_dtls_records(f4[1])
+    assert_true(cli.handle_dtls_record(f4_recs[0], ep_s)[0])
+    var spoof_hvr_body = List[UInt8](capacity=7)
+    spoof_hvr_body.append(UInt8(0xFE)); spoof_hvr_body.append(UInt8(0xFD)); spoof_hvr_body.append(UInt8(4))
+    spoof_hvr_body.append(UInt8(1)); spoof_hvr_body.append(UInt8(2)); spoof_hvr_body.append(UInt8(3)); spoof_hvr_body.append(UInt8(4))
+    var spoof_hvr = _dtls_wrap_handshake_epoch0(DTLS_HS_HELLO_VERIFY_REQUEST, UInt16(9), UInt64(9), spoof_hvr_body)
+    assert_false(
+        cli.handle_dtls_record(spoof_hvr, ep_atk)[0],
+        "Client must reject spoofed HVR after ServerHello has been received",
+    )
+    # Deliver remaining Flight 4 records -> Flight 5 -> Flight 6 completes cleanly!
+    var f5 = List[UInt8]()
+    for ri in range(1, len(f4_recs)):
+        var r_step = cli.handle_dtls_record(f4_recs[ri], ep_s)
+        assert_true(r_step[0])
+        if len(r_step[1]) > 0:
+            f5 = r_step[1].copy()
+    assert_true(len(f5) > 0)
+    var f6 = srv.handle_dtls_record(f5, ep_c)
+    assert_true(f6[0] and srv.dtls.handshake_complete)
+    assert_true(cli.handle_dtls_record(f6[1], ep_s)[0] and cli.dtls.handshake_complete)
+    # Ephemeral private keys must be zeroized & cleared after key derivation
+    assert_equal(len(srv.dtls_p256_eph_priv), 0, "Server ephemeral P-256 key must be zeroized & cleared")
+    assert_equal(len(cli.dtls_p256_eph_priv), 0, "Client ephemeral P-256 key must be zeroized & cleared")
+    # Post-handshake spoofed ClientHello & HVR MUST be rejected!
+    assert_false(
+        srv.handle_dtls_record(spoof_ch, ep_atk)[0],
+        "Server must reject ClientHello after handshake_complete",
+    )
+    assert_false(
+        cli.handle_dtls_record(spoof_hvr, ep_atk)[0],
+        "Client must reject HVR after handshake_complete",
+    )
+
+    # 3. Pre-cookie fragment rejection + reassembler msg_seq window / eviction / fast-path slot cleanup + DER bounds
+    var pre_srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    var pre_body = List[UInt8](length=80, fill=UInt8(0x41))
+    var pre_frags = _dtls_fragment_handshake_msg(TLS_HS_CERTIFICATE, UInt16(0), pre_body, max_frag_len=24)
+    var pre_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(0), pre_frags[0])
+    assert_false(
+        pre_srv.handle_dtls_record(pre_rec, ep_atk)[0],
+        "Server must reject fragmented epoch-0 handshake messages before cookie verification",
+    )
+    for si in range(len(pre_srv.dtls_frag_reassembler.slots)):
+        assert_false(pre_srv.dtls_frag_reassembler.slots[si].active)
+
+    var rsm = _DtlsFragReassembler()
+    # Out-of-window msg_seq > DTLS_MAX_MSG_SEQ rejected
+    var oow_frags = _dtls_fragment_handshake_msg(TLS_HS_CERTIFICATE, DTLS_MAX_MSG_SEQ + UInt16(1), pre_body, max_frag_len=24)
+    assert_equal(rsm.feed(oow_frags[0])[0], DTLS_FRAG_ERROR, "msg_seq > DTLS_MAX_MSG_SEQ must fail")
+    # Fill all DTLS_MAX_FRAG_SLOTS slots with incomplete messages, then verify oldest slot eviction on next msg_seq
+    for seq_i in range(DTLS_MAX_FRAG_SLOTS):
+        var f_i = _dtls_fragment_handshake_msg(TLS_HS_CERTIFICATE, UInt16(seq_i + 1), pre_body, max_frag_len=24)
+        assert_equal(rsm.feed(f_i[0])[0], DTLS_FRAG_INCOMPLETE)
+    var f_extra = _dtls_fragment_handshake_msg(TLS_HS_CERTIFICATE, UInt16(DTLS_MAX_FRAG_SLOTS + 1), pre_body, max_frag_len=24)
+    assert_equal(
+        rsm.feed(f_extra[0])[0],
+        DTLS_FRAG_INCOMPLETE,
+        "Full reassembler must evict oldest stale slot rather than failing DoS permanently",
+    )
+    # Fast-path unfragmented message for an active msg_seq must clear its active slot
+    var unfrag_same = _dtls_build_handshake_msg(TLS_HS_CERTIFICATE, UInt16(DTLS_MAX_FRAG_SLOTS + 1), pre_body)
+    assert_equal(rsm.feed(unfrag_same)[0], DTLS_FRAG_COMPLETE)
+    for si in range(len(rsm.slots)):
+        if rsm.slots[si].active:
+            assert_true(rsm.slots[si].msg_seq != UInt16(DTLS_MAX_FRAG_SLOTS + 1))
+
+    # Nested DER bounds: trailing garbage byte on valid P-256 cert must be rejected
+    var bad_cert_der = srv.dtls_p256_cert_der.copy()
+    bad_cert_der.append(UInt8(0x00))
+    assert_false(extract_x509_p256_pubkey(bad_cert_der)[0], "DER cert with trailing byte must be rejected")
+
+    # 4. Canonical Flight 4 DTLS transcript ordering: SHD arrives FIRST, then SKE BEFORE Cert/SH, then SH, then reversed Cert frags!
+    var ooo_srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    var ooo_cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    ooo_srv.dtls_max_hs_frag_bytes = 48
+    ooo_cli.set_expected_sdp_fingerprint(ooo_srv.cert_fingerprint_sha256())
+
+    var of1 = ooo_cli.build_dtls_client_hello()
+    var of2 = ooo_srv.handle_dtls_record(of1, ep_c)
+    assert_true(of2[0])
+    var of3 = ooo_cli.handle_dtls_record(of2[1], ep_s)
+    assert_true(of3[0])
+    var of4 = ooo_srv.handle_dtls_record(of3[1], ep_c)
+    assert_true(of4[0])
+    var of4_recs = _pod3_split_dtls_records(of4[1])
+    var on = len(of4_recs)
+    assert_true(on >= 7)
+
+    # Deliver SHD FIRST, then SKE (before Cert & SH!), then SH, then Cert fragments in reverse!
+    var r_shd = ooo_cli.handle_dtls_record(of4_recs[on - 1], ep_s)
+    assert_true(r_shd[0] and len(r_shd[1]) == 0 and ooo_cli.dtls_saw_shd)
+    var r_ske = ooo_cli.handle_dtls_record(of4_recs[on - 2], ep_s)
+    assert_true(r_ske[0] and len(r_ske[1]) == 0 and ooo_cli.dtls_saw_ske and not ooo_cli.dtls_ske_verified)
+    var r_sh = ooo_cli.handle_dtls_record(of4_recs[0], ep_s)
+    assert_true(r_sh[0] and len(r_sh[1]) == 0 and ooo_cli.dtls_saw_sh)
+    var of5 = List[UInt8]()
+    for fi in range(on - 3, 0, -1):
+        var r_cf = ooo_cli.handle_dtls_record(of4_recs[fi], ep_s)
+        assert_true(r_cf[0], "Reversed Cert fragment must reassemble cleanly after SHD & SKE")
+        if len(r_cf[1]) > 0:
+            of5 = r_cf[1].copy()
+    assert_true(ooo_cli.dtls_ske_verified and len(of5) > 0, "Flight 5 must fire once final Cert fragment arrives with canonical transcript")
+    var of6 = ooo_srv.handle_dtls_record(of5, ep_c)
+    assert_true(of6[0] and ooo_srv.dtls.handshake_complete, "Server must accept Flight 5 with canonical [SH, Cert, SKE, SHD] transcript")
+    assert_true(ooo_cli.handle_dtls_record(of6[1], ep_s)[0] and ooo_cli.dtls.handshake_complete)
+    var ooo_msg = ooo_cli.seal_data_channel_frame(channel_id=1, payload=_bytes_from_str("ooo-flight4-ok"), ordered=True, reliable=True)
+    assert_true(ooo_msg[0])
+    var ooo_rx = ooo_srv.handle_application_record(ooo_msg[1])
+    assert_true(ooo_rx[0] and constant_time_eq(ooo_rx[1].payload, _bytes_from_str("ooo-flight4-ok")))
+
+    # 5. WebBridgeGateway P-256 session propagation + 256-session cap & eviction
+    var gw_sim = VirtualNetSim(seed=1033, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var gw_udp = gw_sim.create_ipv4_peer(0)
+    var br_cli_ep = gw_sim.create_ipv4_peer(1).local_endpoint()
+    var gw = WebBridgeGateway[VirtualEndpoint](WsTransport(), gw_udp^, NetEndpoint.ipv4(127, 0, 0, 1, 9000))
+    assert_true(gw.rtc_session.enable_p256_ecdsa("gw.flint.local"))
+    gw.rtc_session.dtls_max_hs_frag_bytes = 96
+    var gw_fp = gw.rtc_session.cert_fingerprint_sha256()
+    var gw_slot = gw._find_or_create_rtc_session(br_cli_ep)
+    assert_equal(gw_slot, 0)
+    assert_true(gw.rtc_sessions[gw_slot].dtls_use_p256_cert)
+    assert_equal(gw.rtc_sessions[gw_slot].dtls_preferred_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+    assert_equal(gw.rtc_sessions[gw_slot].dtls_preferred_group, TLS_GROUP_SECP256R1)
+    assert_equal(gw.rtc_sessions[gw_slot].dtls_negotiated_sig_alg, TLS_SIG_ECDSA_SECP256R1_SHA256)
+    assert_equal(gw.rtc_sessions[gw_slot].dtls_max_hs_frag_bytes, 96)
+    assert_equal(gw.rtc_sessions[gw_slot].cert_fingerprint_sha256(), gw_fp)
+    # Complete full P-256 handshake against the propagated gateway session!
+    var gw_cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    gw_cli.set_expected_sdp_fingerprint(gw_fp)
+    var gf1 = gw_cli.build_dtls_client_hello()
+    var gf2 = gw.rtc_sessions[gw_slot].handle_dtls_record(gf1, br_cli_ep)
+    assert_true(gf2[0])
+    var gf3 = gw_cli.handle_dtls_record(gf2[1], gw.udp.local_endpoint())
+    assert_true(gf3[0])
+    var gf4 = gw.rtc_sessions[gw_slot].handle_dtls_record(gf3[1], br_cli_ep)
+    assert_true(gf4[0])
+    var gf5 = gw_cli.handle_dtls_record(gf4[1], gw.udp.local_endpoint())
+    assert_true(gf5[0])
+    var gf6 = gw.rtc_sessions[gw_slot].handle_dtls_record(gf5[1], br_cli_ep)
+    assert_true(gf6[0] and gw.rtc_sessions[gw_slot].dtls.handshake_complete)
+    assert_true(gw_cli.handle_dtls_record(gf6[1], gw.udp.local_endpoint())[0] and gw_cli.dtls.handshake_complete)
+    # Verify WEB_BRIDGE_MAX_RTC_SESSIONS cap evicts oldest incomplete sessions without evicting established session 0
+    for ei in range(WEB_BRIDGE_MAX_RTC_SESSIONS + 8):
+        var fake_ep = NetEndpoint.ipv4(10, 1, (ei >> 8) & 0xFF, ei & 0xFF, 20000 + (ei % 40000))
+        var sl = gw._find_or_create_rtc_session(fake_ep)
+        assert_true(sl >= 0 and sl < WEB_BRIDGE_MAX_RTC_SESSIONS)
+    assert_equal(gw.rtc_session_count(), WEB_BRIDGE_MAX_RTC_SESSIONS)
+    assert_true(gw.rtc_session_complete(br_cli_ep), "Completed P-256 gateway session must never be evicted by incomplete floods")
+
+    print("[PASS] Round 10 v33 W3: Constant-Time P-256 + DTLS 1.2 Off-Path/Pre-Cookie/Frag/DER Hardening + Canonical Out-of-Order Flight 4 + WebBridgeGateway P-256 Propagation & Cap")
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -5839,4 +6066,5 @@ def main() raises:
     print("[PASS] Pod 3 Cutover: TLS 1.3 Pin/CA/SAN Fail-Closed + DTLS 1.2 Fingerprint/ServerFinished/0xC02B/Multi-Pkt/RTX + SCTP Multi-Chunk/SACK/Ordered + NetPlugin/Prediction/Rollback + LagComp OBB/Callback")
     test_pod3_v25_adversarial_regressions_w3()
     test_r6_v29_p256_ecdh_ecdsa_dtls_and_frag_reassembly()
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25/R6-V29 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_r10_v33_p256_ct_dtls_hardening_and_bridge_p256()
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25/R6-V29/R10-V33 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

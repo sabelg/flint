@@ -194,6 +194,28 @@ def _u256_to_be_bytes(v: _U256) -> List[UInt8]:
 
 
 @always_inline
+def _u32_is_nonzero(x: UInt32) -> UInt32:
+    """Branchless constant-time test: returns `1` iff `x != 0`, else `0`."""
+    return (x | (UInt32(0) - x)) >> UInt32(31)
+
+
+@always_inline
+def _u32_is_zero(x: UInt32) -> UInt32:
+    """Branchless constant-time test: returns `1` iff `x == 0`, else `0`."""
+    return UInt32(1) ^ _u32_is_nonzero(x)
+
+
+@always_inline
+def _u256_is_zero_u32(v: _U256) -> UInt32:
+    """Branchless constant-time test: returns `1` iff `v == 0`, else `0`."""
+    var acc = (
+        v.d[0] | v.d[1] | v.d[2] | v.d[3]
+        | v.d[4] | v.d[5] | v.d[6] | v.d[7]
+    )
+    return _u32_is_zero(acc)
+
+
+@always_inline
 def _u256_select(a: _U256, b: _U256, pick_b: UInt32) -> _U256:
     """Constant-time select: returns `b` if `pick_b == 1`, else `a`."""
     var mask = UInt32(0) - (pick_b & UInt32(1))
@@ -219,10 +241,9 @@ def _u256_sub_raw(a: _U256, b: _U256) -> Tuple[_U256, UInt32]:
     var out = _U256()
     var borrow = UInt64(0)
     for i in range(8):
-        var av = UInt64(a.d[i])
-        var bv = UInt64(b.d[i]) + borrow
-        out.d[i] = UInt32((av - bv) & 0xFFFFFFFF)
-        borrow = UInt64(1) if av < bv else UInt64(0)
+        var diff = UInt64(a.d[i]) - UInt64(b.d[i]) - borrow
+        out.d[i] = UInt32(diff & 0xFFFFFFFF)
+        borrow = diff >> 63
     return (out, UInt32(borrow))
 
 
@@ -279,7 +300,7 @@ def _mont_mul(a: _U256, b: _U256, m: _U256, m0_inv: UInt32) -> _U256:
     for i in range(8):
         res.d[i] = t[i]
     var diff_b = _u256_sub_raw(res, m)
-    var use_diff = ((UInt32(1) if t[8] != UInt32(0) else UInt32(0)) | (UInt32(1) - diff_b[1])) & UInt32(1)
+    var use_diff = (_u32_is_nonzero(t[8]) | (UInt32(1) - diff_b[1])) & UInt32(1)
     return _u256_select(res, diff_b[0], use_diff)
 
 
@@ -373,38 +394,37 @@ def _fn_inv(a: _U256) -> _U256:
 
 @fieldwise_init
 struct _P256Point(Copyable, ImplicitlyCopyable, Movable):
-    """Jacobian coordinates `(X, Y, Z)` in Montgomery F_p form; `inf == True` is point at infinity."""
+    """Jacobian coordinates `(X, Y, Z)` in Montgomery F_p form; `inf == 1` is point at infinity."""
     var x: _U256
     var y: _U256
     var z: _U256
-    var inf: Bool
+    var inf: UInt32
 
     @staticmethod
     @always_inline
     def infinity() -> Self:
-        return Self(_u256_zero(), _u256_zero(), _u256_zero(), True)
+        return Self(_u256_zero(), _u256_zero(), _u256_zero(), UInt32(1))
 
     @staticmethod
     @always_inline
     def from_affine_mont(x_m: _U256, y_m: _U256) -> Self:
-        return Self(x_m, y_m, _p256_r_mod_p(), False)
+        return Self(x_m, y_m, _p256_r_mod_p(), UInt32(0))
 
 
 @always_inline
 def _pt_select(a: _P256Point, b: _P256Point, pick_b: UInt32) -> _P256Point:
     var pb = pick_b & UInt32(1)
+    var mask = UInt32(0) - pb
     return _P256Point(
         _u256_select(a.x, b.x, pb),
         _u256_select(a.y, b.y, pb),
         _u256_select(a.z, b.z, pb),
-        b.inf if pb != UInt32(0) else a.inf,
+        a.inf ^ (mask & (a.inf ^ b.inf)),
     )
 
 
 def _pt_double(p: _P256Point) -> _P256Point:
-    """Jacobian point doubling (`dbl-2001-b`) for `a = -3`."""
-    if p.inf or p.y.is_zero():
-        return _P256Point.infinity()
+    """Constant-time Jacobian point doubling (`dbl-2001-b`) for `a = -3` (zero secret-dependent branches)."""
     var delta = _fp_sqr(p.z)
     var gamma = _fp_sqr(p.y)
     var beta = _fp_mul(p.x, gamma)
@@ -426,15 +446,15 @@ def _pt_double(p: _P256Point) -> _P256Point:
     var g2_4 = _fp_add(g2_2, g2_2)
     var g2_8 = _fp_add(g2_4, g2_4)
     var y3 = _fp_sub(_fp_mul(alpha, _fp_sub(beta4, x3)), g2_8)
-    return _P256Point(x3, y3, z3, False)
+
+    var dbl_pt = _P256Point(x3, y3, z3, UInt32(0))
+    var is_inf = (p.inf | _u256_is_zero_u32(p.y) | _u256_is_zero_u32(p.z)) & UInt32(1)
+    return _pt_select(dbl_pt, _P256Point.infinity(), is_inf)
 
 
 def _pt_add(p: _P256Point, q: _P256Point) -> _P256Point:
-    """Complete Jacobian point addition (`add-2007-bl`) handling infinity, `P == Q`, and `P == -Q`."""
-    if p.inf:
-        return q
-    if q.inf:
-        return p
+    """Constant-time complete Jacobian point addition (`add-2007-bl`) handling infinity,
+    `P == Q`, and `P == -Q` with zero secret-dependent branches."""
     var z1z1 = _fp_sqr(p.z)
     var z2z2 = _fp_sqr(q.z)
     var u1 = _fp_mul(p.x, z2z2)
@@ -443,10 +463,7 @@ def _pt_add(p: _P256Point, q: _P256Point) -> _P256Point:
     var s2 = _fp_mul(q.y, _fp_mul(p.z, z1z1))
     var h = _fp_sub(u2, u1)
     var ds = _fp_sub(s2, s1)
-    if h.is_zero():
-        if ds.is_zero():
-            return _pt_double(p)
-        return _P256Point.infinity()
+
     var h2 = _fp_add(h, h)
     var i_v = _fp_sqr(h2)
     var j_v = _fp_mul(h, i_v)
@@ -458,7 +475,19 @@ def _pt_add(p: _P256Point, q: _P256Point) -> _P256Point:
     var y3 = _fp_sub(_fp_mul(r, _fp_sub(v, x3)), _fp_add(s1j, s1j))
     var z_sum = _fp_add(p.z, q.z)
     var z3 = _fp_mul(_fp_sub(_fp_sub(_fp_sqr(z_sum), z1z1), z2z2), h)
-    return _P256Point(x3, y3, z3, False)
+    var add_pt = _P256Point(x3, y3, z3, UInt32(0))
+    var dbl_pt = _pt_double(p)
+
+    var h_zero = _u256_is_zero_u32(h)
+    var ds_zero = _u256_is_zero_u32(ds)
+    var is_dbl = h_zero & ds_zero
+    var is_opp = h_zero & (UInt32(1) ^ ds_zero)
+
+    var res = _pt_select(add_pt, dbl_pt, is_dbl)
+    res = _pt_select(res, _P256Point.infinity(), is_opp)
+    res = _pt_select(res, p, q.inf & UInt32(1))
+    res = _pt_select(res, q, p.inf & UInt32(1))
+    return res
 
 
 def _pt_scalar_mul(scalar: _U256, base: _P256Point) -> _P256Point:
@@ -476,7 +505,7 @@ def _pt_generator() -> _P256Point:
 
 
 def _pt_to_affine(p: _P256Point) -> Tuple[Bool, _U256, _U256]:
-    if p.inf or p.z.is_zero():
+    if p.inf != UInt32(0) or p.z.is_zero():
         return (False, _u256_zero(), _u256_zero())
     var z_inv = _fp_inv(p.z)
     var z_inv2 = _fp_sqr(z_inv)
@@ -537,18 +566,16 @@ def p256_validate_point(pub65: List[UInt8]) -> Bool:
 
 
 def p256_generate_private() -> List[UInt8]:
-    """Generates a cryptographically random P-256 private scalar `d` in `[1, n - 1]`."""
-    for _ in range(32):
+    """Generates a cryptographically random P-256 private scalar `d` in `[1, n - 1]`
+    using pure unbiased rejection sampling."""
+    for _ in range(64):
         var raw = List[UInt8]()
         if not fill_secure_random(raw, P256_SCALAR_BYTES):
             break
         var d = _u256_from_be_bytes(raw, 0)
-        if _scalar_valid(d):
-            return raw^
-        # Reduce mod (n - 1) + 1 fallback if >= n
-        var r = _fn_reduce(d)
-        if _scalar_valid(r):
-            return _u256_to_be_bytes(r)
+        if not _scalar_valid(d):
+            continue
+        return raw^
     return List[UInt8]()
 
 
@@ -673,6 +700,9 @@ def _append_all(mut dst: List[UInt8], src: List[UInt8]):
 def p256_rfc6979_nonce(priv32: List[UInt8], msg_hash32: List[UInt8]) -> List[UInt8]:
     """RFC 6979 Section 3.2 deterministic HMAC-SHA256 nonce `k` in `[1, n - 1]` for P-256."""
     if len(priv32) != 32 or len(msg_hash32) != 32:
+        return List[UInt8]()
+    var d = _u256_from_be_bytes(priv32, 0)
+    if not _scalar_valid(d):
         return List[UInt8]()
     var h1_int = _fn_reduce(_u256_from_be_bytes(msg_hash32, 0))
     var h1_octets = _u256_to_be_bytes(h1_int)

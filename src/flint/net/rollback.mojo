@@ -32,7 +32,7 @@ from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list, lz4_pack, lz4_unpack
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import Entity, EntityRecord, SPARSE_PAGE_BITS, SPARSE_PAGE_MASK, World
+from flint.ecs.world import Entity, EntityRecord, RelationEdge, SPARSE_PAGE_BITS, SPARSE_PAGE_MASK, World
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.channel import seq_gt
 from flint.net.crypto import (
@@ -3212,6 +3212,7 @@ struct _WorldSlotTopology(Copyable, Movable):
     var custom_bin_count: Int
     var sparse_sets: List[_SparseSetSnapshot]
     var sparse_set_count: Int
+    var rel_edges: List[RelationEdge]
 
     def __init__(out self):
         self.valid = False
@@ -3224,6 +3225,7 @@ struct _WorldSlotTopology(Copyable, Movable):
         self.custom_bin_count = 0
         self.sparse_sets = List[_SparseSetSnapshot]()
         self.sparse_set_count = 0
+        self.rel_edges = List[RelationEdge]()
 
     def __init__(out self, *, copy: Self):
         self.valid = copy.valid
@@ -3236,6 +3238,7 @@ struct _WorldSlotTopology(Copyable, Movable):
         self.custom_bin_count = copy.custom_bin_count
         self.sparse_sets = copy.sparse_sets.copy()
         self.sparse_set_count = copy.sparse_set_count
+        self.rel_edges = copy.rel_edges.copy()
 
 
 struct EcsRollbackArena(Movable):
@@ -3583,6 +3586,25 @@ struct EcsRollbackArena(Movable):
         topo.sparse_set_count = sparse_out
         total = max(total, raw_cursor)
 
+        # Capture ECS relation pair edges into reusable per-slot `topo.rel_edges` and fold into checksum `h`
+        if topo.rel_edges.capacity() < len(world._rel_edges):
+            allocs_this_tick += 1
+        topo.rel_edges.clear()
+        var rel_acc = UInt64(0)
+        var rel_live = UInt64(0)
+        for ri in range(len(world._rel_edges)):
+            var edge = world._rel_edges[ri]
+            topo.rel_edges.append(edge)
+            if edge.alive:
+                var eh = mix64(edge.source.to_bits() ^ UInt64(0x52454C4544474531))
+                eh = mix64(eh ^ edge.relation_id)
+                eh = mix64(eh ^ mix64(edge.target.to_bits()))
+                eh = mix64(eh ^ (UInt64(0xC45CA0E1) if edge.cascade_despawn else UInt64(0)))
+                rel_acc ^= eh
+                rel_live += 1
+        if rel_live > 0:
+            h = mix64(h ^ mix64(rel_live ^ UInt64(0x52454C434E543031)) ^ rel_acc)
+
         self.slot_raw_lengths[slot] = total
         if h == 0:
             h = 1
@@ -3829,6 +3851,37 @@ struct EcsRollbackArena(Movable):
                         var _keep_sr = self._scratch_reader.offset
                         _ = _keep_sr
                         swap(self._scratch_reader.data, ssnap.custom_bin_payload)
+
+            # 5. Restore ECS relation pair edges & rebuild both source/target adjacency Dict indexes
+            world._rel_edges.clear()
+            world._rel_by_source.clear()
+            world._rel_by_target.clear()
+            for ri in range(len(topo.rel_edges)):
+                var edge = topo.rel_edges[ri]
+                if not edge.alive:
+                    continue
+                var eidx = len(world._rel_edges)
+                world._rel_edges.append(edge)
+                var s_bits = edge.source.to_bits()
+                var t_bits = edge.target.to_bits()
+                var s_opt = world._rel_by_source.get(s_bits)
+                if s_opt:
+                    var sl = s_opt.value().copy()
+                    sl.append(eidx)
+                    world._rel_by_source[s_bits] = sl^
+                else:
+                    var sl = List[Int](capacity=4)
+                    sl.append(eidx)
+                    world._rel_by_source[s_bits] = sl^
+                var t_opt = world._rel_by_target.get(t_bits)
+                if t_opt:
+                    var tl = t_opt.value().copy()
+                    tl.append(eidx)
+                    world._rel_by_target[t_bits] = tl^
+                else:
+                    var tl = List[Int](capacity=4)
+                    tl.append(eidx)
+                    world._rel_by_target[t_bits] = tl^
 
         world.restore_epoch += UInt64(1)
         world.entity_topology_epoch += UInt64(1)

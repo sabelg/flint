@@ -104,6 +104,7 @@ from flint.ecs.world import (
     comp_hash64,
     remap_provisional_entity,
 )
+from flint.net.rollback import EcsRollbackArena
 from flint.ml.diff_physics import (
     DiffPhysParams,
     FS_SHAC_CKPT_OFF_ABA_BASE,
@@ -5996,6 +5997,68 @@ def test_r6_v29_ecs_relations_snapshot_and_replay_bisect() raises:
     print("[PASS] Round 6 v29 W2: ECS Relations snapshot_blob/restore_blob/state_checksum (v4 + v3 compat) + Deterministic Replay Bisect Verifier")
 
 
+def test_r10_v33_ecs_rollback_arena_relations() raises:
+    comptime REL_CHILD_OF = comp_hash64("flint.test.r10.ChildOf")
+    comptime REL_MOUNTED_ON = comp_hash64("flint.test.r10.MountedOn")
+
+    var w = World()
+    _ = w.register_component[_V29RelTagComp]()
+    var parent = w.spawn()
+    var child_a = w.spawn()
+    var child_b = w.spawn()
+    var mount = w.spawn()
+    _ = w.insert(parent, _V29RelTagComp(100))
+    _ = w.insert(child_a, _V29RelTagComp(200))
+    _ = w.insert(child_b, _V29RelTagComp(300))
+    _ = w.insert(mount, _V29RelTagComp(400))
+    assert_true(w.add_relation(child_a, REL_CHILD_OF, parent, cascade_despawn=True))
+    assert_true(w.add_relation(child_b, REL_CHILD_OF, parent, cascade_despawn=True))
+    assert_true(w.add_relation(mount, REL_MOUNTED_ON, parent, cascade_despawn=False))
+
+    var csum_t0 = w.state_checksum()
+    var arena = EcsRollbackArena(ring_capacity=8, max_entities=16, raw_slot_capacity=512)
+    var h0 = arena.save_flat_snapshot(0, w)
+
+    # Tick 1: mutate relations (remove child_b -> parent, add mount -> child_a) & component value
+    assert_true(w.remove_relation(child_b, REL_CHILD_OF, parent))
+    assert_true(w.add_relation(mount, REL_CHILD_OF, child_a, cascade_despawn=True))
+    w.get_ptr_mut[_V29RelTagComp](parent).value()[unsafe_offset=0].value = 999
+    var csum_t1 = w.state_checksum()
+    assert_true(csum_t1 != csum_t0)
+    var h1 = arena.save_flat_snapshot(1, w)
+    assert_true(h1 != h0, "EcsRollbackArena snapshot hash must reflect ECS relation mutations")
+
+    # Tick 2: cascade-despawn parent (destroying child_a and mount via cascade!)
+    assert_true(w.despawn(parent))
+    assert_false(w.is_alive(parent))
+    assert_false(w.is_alive(child_a))
+    assert_true(w.is_alive(child_b))
+
+    # Roll back hot-path to tick 0 -> World.state_checksum(), relations, adjacency dicts, & cascade flags must match!
+    assert_true(arena.load_flat_snapshot(0, w))
+    assert_equal(
+        w.state_checksum(),
+        csum_t0,
+        "EcsRollbackArena.load_flat_snapshot must restore exact World.state_checksum() including ECS relations",
+    )
+    assert_true(w.is_alive(parent) and w.is_alive(child_a) and w.is_alive(child_b) and w.is_alive(mount))
+    assert_equal(w.get_ptr[_V29RelTagComp](parent).value()[unsafe_offset=0].value, 100)
+    assert_true(w.has_relation(child_a, REL_CHILD_OF, parent))
+    assert_true(w.has_relation(child_b, REL_CHILD_OF, parent))
+    assert_true(w.has_relation(mount, REL_MOUNTED_ON, parent))
+    assert_false(w.has_relation(mount, REL_CHILD_OF, child_a))
+    assert_equal(len(w.sources_of(parent, REL_CHILD_OF)), 2, "Target adjacency Dict must be rebuilt cleanly")
+    assert_equal(len(w.targets_of(child_a, REL_CHILD_OF)), 1, "Source adjacency Dict must be rebuilt cleanly")
+
+    # Verify cascade_despawn flags survived hot-path rollback
+    assert_true(w.despawn(parent))
+    assert_false(w.is_alive(child_a), "Restored cascade_despawn=True must cascade-despawn child_a")
+    assert_false(w.is_alive(child_b), "Restored cascade_despawn=True must cascade-despawn child_b")
+    assert_true(w.is_alive(mount), "Restored cascade_despawn=False must keep mount alive")
+
+    print("[PASS] Round 10 v33 W2: EcsRollbackArena Hot-Path ECS Relations Save/Restore, Adjacency Dict Rebuild & World.state_checksum() Match")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -6027,4 +6090,5 @@ def main() raises:
     test_pod3_core_ecs_physics_nav_ai_anim_audio()
     test_pod3_v25_adversarial_regressions_w2()
     test_r6_v29_ecs_relations_snapshot_and_replay_bisect()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (30/30)")
+    test_r10_v33_ecs_rollback_arena_relations()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (31/31)")
