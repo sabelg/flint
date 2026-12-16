@@ -92,16 +92,6 @@ def _speech_hash64(name: StaticString) -> UInt64:
     return h if h != 0 else UInt64(1)
 
 
-trait FocusableUi:
-    """Downward focus-inspection interface implemented by `UiContext` so `flint.platform.speech`
-    never imports `flint.ui`."""
-
-    def get_focused_id(self) -> UInt64:
-        ...
-
-    def get_focused_label(self) -> String:
-        ...
-
 comptime SPEECH_OUT_RATE: Int = 48000
 comptime SPEECH_OUT_SR_F: Float32 = 48000.0
 
@@ -1000,6 +990,7 @@ comptime A11Y_ROLE_MENU_ITEM: Int = 8
 comptime A11Y_ROLE_TREE_ITEM: Int = 9
 comptime A11Y_ROLE_DIALOG: Int = 10
 comptime A11Y_ROLE_TAB: Int = 11
+comptime A11Y_ROLE_TOGGLE: Int = 12
 
 comptime ATSPI2_MAX_POLL_MS: Int32 = 5
 
@@ -1028,6 +1019,8 @@ def a11y_role_name(role: Int) -> String:
         return "dialog"
     if role == A11Y_ROLE_TAB:
         return "tab"
+    if role == A11Y_ROLE_TOGGLE:
+        return "toggle switch"
     return "widget"
 
 
@@ -1082,6 +1075,8 @@ struct A11yNode(Copyable, Movable):
             out += ", " + self.value
         if self.role == A11Y_ROLE_CHECKBOX:
             out += ", checked" if self.checked else ", unchecked"
+        elif self.role == A11Y_ROLE_TOGGLE:
+            out += ", on" if self.checked else ", off"
         if self.disabled:
             out += ", disabled"
         return out^
@@ -1209,6 +1204,26 @@ struct A11yTree(Copyable, Movable):
                 return self.nodes[i].id
             i -= 1
         return 0
+
+    def sync_from(mut self, src: A11yTree):
+        """Replaces this tree's nodes and focus state from a rebuilt UI frame `A11yTree`."""
+        self.nodes = src.nodes.copy()
+        self.focused_id = src.focused_id
+        self.version += 1
+
+
+trait FocusableUi:
+    """Downward focus & accessibility-tree inspection interface implemented by `UiContext`
+    so `flint.platform.speech` never imports `flint.ui`."""
+
+    def get_focused_id(self) -> UInt64:
+        ...
+
+    def get_focused_label(self) -> String:
+        ...
+
+    def get_a11y_tree(self) -> A11yTree:
+        ...
 
 
 def win32_uia_raise_announcement(text: String, interrupt: Bool = False) -> Bool:
@@ -2010,6 +2025,10 @@ struct SpeechQueueResource(Resource, Movable):
         var phrase = (label + ", " + role) if role.byte_length() > 0 else label
         return self.speak(phrase, priority=SPEECH_PRIO_HIGH, interrupt=interrupt)
 
+    def sync_a11y_tree(mut self, tree: A11yTree):
+        """Synchronizes this resource's persistent `A11yTree` from a rebuilt UI accessibility tree."""
+        self.a11y_tree.sync_from(tree)
+
     def narrate_ui_focus[T: FocusableUi](
         mut self,
         ctx: T,
@@ -2017,12 +2036,23 @@ struct SpeechQueueResource(Resource, Movable):
         role: String = "",
         interrupt: Bool = True,
     ) -> Int:
-        """Inspects any `FocusableUi` (`UiContext`) focus state and narrates focus changes."""
+        """Inspects any `FocusableUi` (`UiContext`) focus state and embedded `A11yTree`,
+        synchronizing `self.a11y_tree` and narrating focus transitions cleanly."""
+        self.a11y_tree.sync_from(ctx.get_a11y_tree())
         var flabel = ctx.get_focused_label()
-        var lbl = flabel if flabel.byte_length() > 0 else fallback_label
         var fid = ctx.get_focused_id()
         if fid != 0:
             _ = self.a11y_tree.set_focus(fid)
+        var fn_opt = self.a11y_tree.focused_node()
+        if fn_opt:
+            var fnode = fn_opt.value().copy()
+            if flabel.byte_length() == 0 and fnode.name.byte_length() > 0:
+                flabel = fnode.name
+            if role.byte_length() == 0:
+                var ann = fnode.announcement_text()
+                if ann.byte_length() > 0:
+                    return self.narrate_focus_change(fid, ann, role="", interrupt=interrupt)
+        var lbl = flabel if flabel.byte_length() > 0 else fallback_label
         return self.narrate_focus_change(fid, lbl, role=role, interrupt=interrupt)
 
     def poll_and_sync(mut self, is_audio_playing: Bool) -> Tuple[Bool, WavClip]:

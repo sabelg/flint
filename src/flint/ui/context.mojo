@@ -26,7 +26,15 @@ from flint.platform.input import (
     PAD_AXIS_LEFT_Y,
     POINTER_OUTSIDE,
 )
-from flint.platform.speech import FocusableUi
+from flint.platform.speech import (
+    A11Y_ROLE_BUTTON,
+    A11Y_ROLE_CHECKBOX,
+    A11Y_ROLE_SLIDER,
+    A11Y_ROLE_TEXT_INPUT,
+    A11Y_ROLE_TOGGLE,
+    A11yTree,
+    FocusableUi,
+)
 from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
@@ -893,6 +901,8 @@ struct UiContext(Movable, FocusableUi):
     var xkb_active_mods: UInt32
     var xkb_consumed_mods: UInt32
     var xkb_preserved_mods: UInt32
+    # Auto-populated per-frame accessibility tree (cleared in `begin_frame()`, emitted by widgets)
+    var a11y_tree: A11yTree
 
     def __init__(out self, preset_hud: Bool = False):
         self.draw_list = UiDrawList()
@@ -1091,6 +1101,7 @@ struct UiContext(Movable, FocusableUi):
         self.xkb_active_mods = UInt32(0)
         self.xkb_consumed_mods = UInt32(0)
         self.xkb_preserved_mods = UInt32(0)
+        self.a11y_tree = A11yTree()
 
     def set_bold_font(mut self, var face: SdfFont, slot: Int):
         """Registers an optional Bold/SemiBold MSDF/SDF face for section headers, active tabs & primary CTAs."""
@@ -1192,6 +1203,42 @@ struct UiContext(Movable, FocusableUi):
         """`FocusableUi` interface for downward `flint.platform.speech.narrate_ui_focus`."""
         return self.focused_label
 
+    def get_a11y_tree(self) -> A11yTree:
+        """`FocusableUi` interface exposing the auto-populated per-frame `A11yTree`."""
+        return self.a11y_tree.copy()
+
+    def _emit_a11y_node(
+        mut self,
+        wid: UInt64,
+        role: Int,
+        label: String,
+        r: RectF,
+        value: String = "",
+        checked: Bool = False,
+        disabled: Bool = False,
+    ):
+        """Upserts an interactive widget entry into `self.a11y_tree` with role, label, rect, value & focus."""
+        if wid == 0:
+            return
+        var parent_id = self.active_modal_id
+        if parent_id == 0 and len(self.box_stack) > 0:
+            parent_id = self.box_stack[len(self.box_stack) - 1].id_hash
+        var is_focused = (not disabled) and (not self._blocked_by_modal()) and self.focused_id == wid
+        self.a11y_tree.upsert(
+            wid,
+            role,
+            label,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            value=value,
+            parent_id=parent_id,
+            focused=is_focused,
+            checked=checked,
+            disabled=disabled,
+        )
+
     def set_content_scale(mut self, scale: Float32):
         """Sets DPI `content_scale` multiplier (clamped to `[0.5, 4.0]`) for metrics & clip rects."""
         var s = scale if isfinite(scale) else Float32(1.0)
@@ -1287,6 +1334,7 @@ struct UiContext(Movable, FocusableUi):
         self.bg_focusables.clear()
         self.modal_focusables.clear()
         self._focus_rects.clear()
+        self.a11y_tree.clear()
         self.modal_depth = 0
         self._modal_id_stack.clear()
         self._modal_start_prim_stack.clear()
@@ -1651,6 +1699,8 @@ struct UiContext(Movable, FocusableUi):
         # Sync single-context `GlassStage` idle-sleep scheduler with settled spring state
         self.glass_stage.anim_mode = self.animator.mode
         _ = self.glass_stage.sync_activity(self.glass_any_unsettled, False)
+        if self.focused_id != 0:
+            _ = self.a11y_tree.set_focus(self.focused_id)
 
         # Frame-epoch GC for unused `cached_rects`, `cached_scroll_rects`, and `state_map` entries
         var sweep_stride = max(UInt64(1), min(UInt64(30), self.gc_stale_frames))
@@ -2128,6 +2178,8 @@ struct UiContext(Movable, FocusableUi):
         var fl_opt = self._focus_labels.get(wid)
         if fl_opt:
             self.focused_label = fl_opt.value()
+        if wid != 0:
+            _ = self.a11y_tree.set_focus(wid)
 
     def _register_focusable(mut self, wid: UInt64, allow_auto_focus: Bool = True):
         if wid == self.ime_widget_id:
@@ -3496,6 +3548,7 @@ struct UiContext(Movable, FocusableUi):
                 UI_FLAG_BORDER | UI_FLAG_VERT_GRADIENT,
             )
             self.draw_text_in_rect(r, label_text, self.theme.font_size, self.theme.text_primary, UI_ALIGN_CENTER, UI_FONT_REGULAR, Float32(6.0))
+        self._emit_a11y_node(wid, A11Y_ROLE_BUTTON, label_text if label_text.byte_length() > 0 else id, r, disabled=dis)
         return clicked
 
     def checkbox(mut self, id: String, label_text: String, mut checked: Bool) -> Bool:
@@ -3536,6 +3589,7 @@ struct UiContext(Movable, FocusableUi):
             self.draw_list.add_line(bx + box_sz * Float32(0.44), by + box_sz * Float32(0.76), bx + box_sz * Float32(0.80), by + box_sz * Float32(0.24), 2.2, pack_rgba8(255, 255, 255, 255))
 
         self._draw_text(label_text, bx + box_sz + Float32(8.0), r.y + Float32(3.0), self.theme.font_size, self.theme.text_primary)
+        self._emit_a11y_node(wid, A11Y_ROLE_CHECKBOX, label_text if label_text.byte_length() > 0 else id, r, checked=checked)
         return toggled
 
     def slider_float(
@@ -3617,6 +3671,7 @@ struct UiContext(Movable, FocusableUi):
             self.draw_list.add_rect(track.x + Float32(2.0), track.y + Float32(2.0), max(Float32(2.0), (track.w - Float32(4.0)) * norm), track.h - Float32(4.0), self.theme.accent, self.theme.corner_radius - Float32(1.0))
         self.draw_list.add_circle(track.x + track.w * norm, track.center_y(), Float32(6.0), pack_rgba8(245, 248, 255, 255), 1.5, self.theme.accent)
         self._draw_text(label_text, track.right() + Float32(8.0), r.y + Float32(3.0), self.theme.font_size, self.theme.text_primary)
+        self._emit_a11y_node(wid, A11Y_ROLE_SLIDER, label_text if label_text.byte_length() > 0 else id, r, value=format_float2(value))
         return changed
 
     def drag_float3(
@@ -5255,6 +5310,7 @@ struct UiContext(Movable, FocusableUi):
                     self.draw_list.add_line(caret_x, r.y + Float32(4.0), caret_x, r.bottom() - Float32(4.0), 1.5, self.theme.focus_ring)
 
         self.draw_list.pop_clip()
+        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text)
         return edited
 
     @staticmethod
@@ -5787,6 +5843,7 @@ struct UiContext(Movable, FocusableUi):
                     self.draw_list.add_line(cx, cy0, cx, cy0 + line_h - Float32(2.0), Float32(1.6), self.theme.focus_ring)
 
         self.draw_list.pop_clip()
+        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text)
         return edited
 
     # ---- Tree Outliner (with < 0.1 ms 100k-item Offscreen Subtree Culling) ----
@@ -6408,6 +6465,7 @@ struct UiContext(Movable, FocusableUi):
             draw_studio_icon(self.draw_list, icon_id, r.center_x() - icon_sz * Float32(0.5), r.center_y() - icon_sz * Float32(0.5), icon_sz, fg_a, Float32(1.45))
         elif has_lbl:
             self.draw_text_in_rect(r, label_text, font_sz, fg_a, UI_ALIGN_CENTER, f_style, Float32(8.0), True)
+        self._emit_a11y_node(wid, A11Y_ROLE_BUTTON, label_text if label_text.byte_length() > 0 else id, r, disabled=dis)
         return clicked
 
     def glass_pill(
@@ -6801,15 +6859,16 @@ struct UiContext(Movable, FocusableUi):
         var row_pair = self.property_row_label(label_text, w, id=id)
         var ctrl = row_pair[1]
         var dis = self.is_disabled()
-        if not dis:
-            self._register_focusable(wid)
-            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
-
         var readout_w = Float32(42.0)
         var track_w = max(Float32(36.0), ctrl.w - readout_w - Float32(6.0))
         var track_h = Float32(4.5)
         var track = RectF(ctrl.x, ctrl.center_y() - track_h * Float32(0.5), track_w, track_h)
         var hit_r = RectF(ctrl.x, ctrl.y, track_w, ctrl.h)
+        self.last_item_id = wid
+        self.last_item_rect = hit_r
+        if not dis:
+            self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -6908,6 +6967,7 @@ struct UiContext(Movable, FocusableUi):
             rgba8_scale_alpha(self.studio_theme.text_primary if hot_t > Float32(0.1) else self.studio_theme.text_secondary, alpha),
             UI_ALIGN_RIGHT, UI_FONT_MONO,
         )
+        self._emit_a11y_node(wid, A11Y_ROLE_SLIDER, label_text if label_text.byte_length() > 0 else id, ctrl, value=format_float2(value), disabled=dis)
         return changed
 
     def toggle_switch(
@@ -6926,14 +6986,15 @@ struct UiContext(Movable, FocusableUi):
         var row_pair = self.property_row_label(label_text, w, ratio, id=id)
         var ctrl = row_pair[1]
         var dis = self.is_disabled()
-        if not dis:
-            self._register_focusable(wid)
-            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
-
         var sw_w = Float32(32.0)
         var sw_h = Float32(17.0)
         var sw_r = RectF(ctrl.x, ctrl.center_y() - sw_h * Float32(0.5), sw_w, sw_h)
         var hit_r = RectF(ctrl.x, ctrl.y, max(Float32(36.0), sw_w + Float32(4.0)), max(Float32(24.0), ctrl.h))
+        self.last_item_id = wid
+        self.last_item_rect = hit_r
+        if not dis:
+            self._register_focusable(wid)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -6982,6 +7043,7 @@ struct UiContext(Movable, FocusableUi):
         self.draw_list.add_circle(thumb_cx, thumb_cy + Float32(1.0), thumb_r, pack_rgba8(0, 0, 0, Int(Float32(110.0) * alpha)))
         var thumb_col = lerp_rgba8(self.studio_theme.text_secondary, pack_rgba8(255, 255, 255, 255), slide_t)
         self.draw_list.add_circle(thumb_cx, thumb_cy, thumb_r, rgba8_scale_alpha(thumb_col, alpha))
+        self._emit_a11y_node(wid, A11Y_ROLE_TOGGLE, label_text if label_text.byte_length() > 0 else id, hit_r, checked=checked, disabled=dis)
         return toggled
 
     def tab_bar_animated(

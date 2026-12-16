@@ -64,10 +64,24 @@ comptime HID_PROTO_DUALSHOCK4: Int = 2
 comptime HID_PROTO_SWITCH_PRO: Int = 3
 comptime HID_PROTO_GENERIC: Int = 4
 
-# DualSense adaptive trigger effect modes (`0x00` off, `0x01` continuous resistance, `0x02` section).
+# DualSense adaptive trigger effect firmware modes (USB 0x02 / BT 0x31).
 comptime DS_TRIG_MODE_OFF: UInt8 = 0x00
 comptime DS_TRIG_MODE_CONTINUOUS: UInt8 = 0x01
 comptime DS_TRIG_MODE_SECTION: UInt8 = 0x02
+comptime DS_TRIG_MODE_VIBRATION: UInt8 = 0x06
+comptime DS_TRIG_MODE_SLOPE_FEEDBACK: UInt8 = 0x21
+comptime DS_TRIG_MODE_BOW: UInt8 = 0x22
+comptime DS_TRIG_MODE_GALLOP: UInt8 = 0x23
+
+# DualSense `valid_flag1` LED / Lightbar control bits.
+comptime DS_FLAG1_MUTE_LED: UInt8 = 0x01
+comptime DS_FLAG1_LIGHTBAR: UInt8 = 0x04
+comptime DS_FLAG1_PLAYER_LEDS: UInt8 = 0x10
+
+# Cross-OS HID output report framing targets.
+comptime HID_TRANSPORT_LINUX_HIDRAW: Int = 0
+comptime HID_TRANSPORT_WIN32_HID: Int = 1
+comptime HID_TRANSPORT_MACOS_IOHID: Int = 2
 
 # Sensor physical scale constants.
 comptime _DUALSENSE_GYRO_RAD_PER_LSB: Float32 = 0.0010652644  # ~2000 deg/s full scale -> rad/s
@@ -519,20 +533,229 @@ def dualsense_bt_crc32(report: List[UInt8], length: Int = 74) -> UInt32:
     return crc ^ UInt32(0xFFFFFFFF)
 
 
+def verify_dualsense_bt_crc32(report: List[UInt8]) -> Bool:
+    """Verifies the IEEE 802.3 `0xA2`-seeded CRC-32 trailer on a 78-byte DualSense BT `0x31` report."""
+    if len(report) < 78 or report[0] != UInt8(0x31):
+        return False
+    var expected = dualsense_bt_crc32(report, 74)
+    var got = (
+        UInt32(report[74])
+        | (UInt32(report[75]) << UInt32(8))
+        | (UInt32(report[76]) << UInt32(16))
+        | (UInt32(report[77]) << UInt32(24))
+    )
+    return got == expected
+
+
+@fieldwise_init
+struct DualSenseTriggerEffect(Copyable, ImplicitlyCopyable, Movable):
+    """Full DualSense adaptive trigger effect descriptor (`OFF`, `CONTINUOUS`, `SECTION`,
+    `VIBRATION`, `SLOPE_FEEDBACK`, `BOW`, `GALLOP`)."""
+    var mode: UInt8
+    var start_pos: Float32
+    var end_pos: Float32
+    var force: Float32
+    var end_force: Float32
+    var frequency_hz: Float32
+    var first_foot: Float32
+    var second_foot: Float32
+
+    def __init__(out self):
+        self.mode = DS_TRIG_MODE_OFF
+        self.start_pos = 0.0
+        self.end_pos = 1.0
+        self.force = 0.0
+        self.end_force = 0.0
+        self.frequency_hz = 0.0
+        self.first_foot = 0.0
+        self.second_foot = 0.0
+
+    @staticmethod
+    def off() -> Self:
+        return Self()
+
+    @staticmethod
+    def continuous(start_pos: Float32, force: Float32) -> Self:
+        return Self(DS_TRIG_MODE_CONTINUOUS, start_pos, 1.0, force, force, 0.0, 0.0, 0.0)
+
+    @staticmethod
+    def section(start_pos: Float32, end_pos: Float32, force: Float32) -> Self:
+        return Self(DS_TRIG_MODE_SECTION, start_pos, end_pos, force, force, 0.0, 0.0, 0.0)
+
+    @staticmethod
+    def vibration(start_pos: Float32, amplitude: Float32, frequency_hz: Float32) -> Self:
+        return Self(DS_TRIG_MODE_VIBRATION, start_pos, 1.0, amplitude, amplitude, frequency_hz, 0.0, 0.0)
+
+    @staticmethod
+    def slope_feedback(
+        start_pos: Float32, end_pos: Float32, start_force: Float32, end_force: Float32
+    ) -> Self:
+        return Self(DS_TRIG_MODE_SLOPE_FEEDBACK, start_pos, end_pos, start_force, end_force, 0.0, 0.0, 0.0)
+
+    @staticmethod
+    def bow(start_pos: Float32, end_pos: Float32, force: Float32, snap_force: Float32) -> Self:
+        return Self(DS_TRIG_MODE_BOW, start_pos, end_pos, force, snap_force, 0.0, 0.0, 0.0)
+
+    @staticmethod
+    def gallop(
+        start_pos: Float32,
+        end_pos: Float32,
+        first_foot: Float32,
+        second_foot: Float32,
+        frequency_hz: Float32,
+    ) -> Self:
+        return Self(DS_TRIG_MODE_GALLOP, start_pos, end_pos, 1.0, 1.0, frequency_hz, first_foot, second_foot)
+
+
+@fieldwise_init
+struct DualSenseLedConfig(Copyable, ImplicitlyCopyable, Movable):
+    """DualSense lightbar RGB, 5-LED player indicator bitmask, brightness, and mic mute LED config."""
+    var enable_lightbar: Bool
+    var r: UInt8
+    var g: UInt8
+    var b: UInt8
+    var enable_player_leds: Bool
+    var player_led_mask: UInt8
+    var lightbar_brightness: UInt8
+    var enable_mute_led: Bool
+    var mute_led_mode: UInt8
+
+    def __init__(out self):
+        self.enable_lightbar = False
+        self.r = 0
+        self.g = 0
+        self.b = 0
+        self.enable_player_leds = False
+        self.player_led_mask = 0
+        self.lightbar_brightness = 0
+        self.enable_mute_led = False
+        self.mute_led_mode = 0
+
+    @staticmethod
+    def rgb(
+        r: UInt8,
+        g: UInt8,
+        b: UInt8,
+        player_led_mask: UInt8 = 0,
+        enable_player_leds: Bool = False,
+        brightness: UInt8 = 0,
+    ) -> Self:
+        return Self(True, r, g, b, enable_player_leds, player_led_mask & UInt8(0x1F), min(UInt8(2), brightness), False, 0)
+
+    @staticmethod
+    def player_led_pattern(player_index: Int) -> UInt8:
+        """Canonical 5-LED DualSense player slot bitmask (0->P1 center, 1->P2, 2->P3, 3->P4)."""
+        if player_index == 0:
+            return UInt8(0x04)
+        if player_index == 1:
+            return UInt8(0x0A)
+        if player_index == 2:
+            return UInt8(0x15)
+        if player_index == 3:
+            return UInt8(0x1B)
+        return UInt8(0x1F)
+
+
+@always_inline
+def _ds_clamp01(v: Float32) -> Float32:
+    return max(Float32(0.0), min(Float32(1.0), v)) if isfinite(v) else Float32(0.0)
+
+
+@always_inline
+def _ds_u8_pos(v: Float32) -> UInt8:
+    return UInt8(max(0, min(255, Int(_ds_clamp01(v) * Float32(255.0) + Float32(0.5)))))
+
+
+@always_inline
+def _ds_zone9(v: Float32) -> Int:
+    return max(0, min(9, Int(_ds_clamp01(v) * Float32(9.0) + Float32(0.5))))
+
+
+@always_inline
+def _ds_strength7(v: Float32) -> Int:
+    return max(0, min(7, Int(_ds_clamp01(v) * Float32(7.0) + Float32(0.5))))
+
+
+def _encode_dualsense_trigger_block(mut pkt: List[UInt8], off: Int, fx: DualSenseTriggerEffect):
+    """Encodes a 11-byte DualSense adaptive trigger effect payload at `pkt[off..off+10]`."""
+    for i in range(11):
+        pkt[off + i] = UInt8(0)
+    pkt[off + 0] = fx.mode
+    if fx.mode == DS_TRIG_MODE_OFF:
+        return
+    if fx.mode == DS_TRIG_MODE_CONTINUOUS:
+        var f = _ds_clamp01(fx.force)
+        if f <= Float32(0.01):
+            pkt[off + 0] = DS_TRIG_MODE_OFF
+            return
+        pkt[off + 1] = _ds_u8_pos(fx.start_pos)
+        pkt[off + 2] = UInt8(max(1, min(255, Int(f * Float32(255.0) + Float32(0.5)))))
+    elif fx.mode == DS_TRIG_MODE_SECTION:
+        var s = _ds_clamp01(fx.start_pos)
+        var e = max(s, _ds_clamp01(fx.end_pos))
+        pkt[off + 1] = _ds_u8_pos(s)
+        pkt[off + 2] = _ds_u8_pos(e)
+        pkt[off + 3] = UInt8(max(1, min(255, Int(_ds_clamp01(fx.force) * Float32(255.0) + Float32(0.5)))))
+    elif fx.mode == DS_TRIG_MODE_VIBRATION:
+        var freq = max(Float32(1.0), min(Float32(255.0), fx.frequency_hz if isfinite(fx.frequency_hz) else Float32(20.0)))
+        pkt[off + 1] = _ds_u8_pos(fx.start_pos)
+        pkt[off + 2] = UInt8(max(1, min(255, Int(_ds_clamp01(fx.force) * Float32(255.0) + Float32(0.5)))))
+        pkt[off + 3] = UInt8(Int(freq + Float32(0.5)))
+    elif fx.mode == DS_TRIG_MODE_SLOPE_FEEDBACK:
+        var z0 = _ds_zone9(fx.start_pos)
+        var z1 = max(z0, _ds_zone9(fx.end_pos))
+        var mask = UInt16(0)
+        var packed_forces = UInt32(0)
+        var span = max(1, z1 - z0)
+        var f0 = _ds_clamp01(fx.force)
+        var f1 = _ds_clamp01(fx.end_force)
+        for z in range(z0, z1 + 1):
+            mask |= UInt16(1) << UInt16(z)
+            var t = Float32(z - z0) / Float32(span) if z1 > z0 else Float32(0.0)
+            var s3 = UInt32(max(1, _ds_strength7(f0 + (f1 - f0) * t)))
+            packed_forces |= (s3 & UInt32(0x7)) << UInt32(z * 3)
+        pkt[off + 1] = UInt8(mask & UInt16(0xFF))
+        pkt[off + 2] = UInt8((mask >> UInt16(8)) & UInt16(0x03))
+        pkt[off + 3] = UInt8(packed_forces & UInt32(0xFF))
+        pkt[off + 4] = UInt8((packed_forces >> UInt32(8)) & UInt32(0xFF))
+        pkt[off + 5] = UInt8((packed_forces >> UInt32(16)) & UInt32(0xFF))
+        pkt[off + 6] = UInt8((packed_forces >> UInt32(24)) & UInt32(0xFF))
+    elif fx.mode == DS_TRIG_MODE_BOW:
+        var z0 = _ds_zone9(fx.start_pos)
+        var z1 = min(9, max(z0 + 1, _ds_zone9(fx.end_pos)))
+        var mask = (UInt16(1) << UInt16(z0)) | (UInt16(1) << UInt16(z1))
+        var f3 = max(1, _ds_strength7(fx.force))
+        var snap3 = max(1, _ds_strength7(fx.end_force))
+        pkt[off + 1] = UInt8(mask & UInt16(0xFF))
+        pkt[off + 2] = UInt8((mask >> UInt16(8)) & UInt16(0x03))
+        pkt[off + 3] = UInt8((f3 & 0x07) | ((snap3 & 0x07) << 3))
+    elif fx.mode == DS_TRIG_MODE_GALLOP:
+        var z0 = _ds_zone9(fx.start_pos)
+        var z1 = min(9, max(z0 + 1, _ds_zone9(fx.end_pos)))
+        var mask = (UInt16(1) << UInt16(z0)) | (UInt16(1) << UInt16(z1))
+        var foot1 = max(0, min(7, Int(_ds_clamp01(fx.first_foot) * Float32(7.0) + Float32(0.5))))
+        var foot2 = max(foot1, min(7, Int(_ds_clamp01(fx.second_foot) * Float32(7.0) + Float32(0.5))))
+        var freq = max(Float32(1.0), min(Float32(255.0), fx.frequency_hz if isfinite(fx.frequency_hz) else Float32(10.0)))
+        pkt[off + 1] = UInt8(mask & UInt16(0xFF))
+        pkt[off + 2] = UInt8((mask >> UInt16(8)) & UInt16(0x03))
+        pkt[off + 3] = UInt8((foot1 & 0x07) | ((foot2 & 0x07) << 3))
+        pkt[off + 4] = UInt8(Int(freq + Float32(0.5)))
+
+
 def pack_dualsense_adaptive_triggers_report(
-    left_force: Float32,
-    right_force: Float32,
+    left_trigger: DualSenseTriggerEffect,
+    right_trigger: DualSenseTriggerEffect,
     weak_rumble: Float32 = 0.0,
     strong_rumble: Float32 = 0.0,
+    leds: DualSenseLedConfig = DualSenseLedConfig(),
     bluetooth: Bool = False,
 ) -> List[UInt8]:
-    """Packs a DualSense HID output report (`0x02` USB 48B or `0x31` BT 78B with IEEE 802.3
-    `0xA2`-seeded CRC-32 trailer at bytes 74..77) configuring L2/R2 adaptive trigger resistance
-    forces and dual rumble motors."""
-    var lf = max(Float32(0.0), min(Float32(1.0), left_force)) if isfinite(left_force) else Float32(0.0)
-    var rf = max(Float32(0.0), min(Float32(1.0), right_force)) if isfinite(right_force) else Float32(0.0)
-    var wr = max(Float32(0.0), min(Float32(1.0), weak_rumble)) if isfinite(weak_rumble) else Float32(0.0)
-    var sr = max(Float32(0.0), min(Float32(1.0), strong_rumble)) if isfinite(strong_rumble) else Float32(0.0)
+    """Packs a full DualSense HID output report (`0x02` USB 48B or `0x31` BT 78B with IEEE 802.3
+    `0xA2`-seeded CRC-32 trailer) supporting all 7 adaptive trigger modes (`OFF`, `CONTINUOUS`,
+    `SECTION`, `VIBRATION`, `SLOPE_FEEDBACK`, `BOW`, `GALLOP`), dual rumble motors, lightbar RGB,
+    5-LED player indicators, and mic mute LED."""
+    var wr = _ds_clamp01(weak_rumble)
+    var sr = _ds_clamp01(strong_rumble)
 
     var total = 78 if bluetooth else 48
     var pkt = List[UInt8](length=total, fill=0)
@@ -547,25 +770,29 @@ def pack_dualsense_adaptive_triggers_report(
 
     # valid_flag0: bit0=compatible rumble, bit1=haptics, bit2=R2 trigger effect, bit3=L2 trigger effect
     pkt[base + 0] = UInt8(0x0F)
-    pkt[base + 1] = UInt8(0x00)
+    var flag1 = UInt8(0x00)
+    if leds.enable_mute_led:
+        flag1 |= DS_FLAG1_MUTE_LED
+        pkt[base + 8] = min(UInt8(2), leds.mute_led_mode)
+    if leds.enable_lightbar:
+        flag1 |= DS_FLAG1_LIGHTBAR
+        pkt[base + 38] = UInt8(0x01)
+        pkt[base + 41] = UInt8(0x02)
+        pkt[base + 42] = min(UInt8(2), leds.lightbar_brightness)
+        pkt[base + 44] = leds.r
+        pkt[base + 45] = leds.g
+        pkt[base + 46] = leds.b
+    if leds.enable_player_leds:
+        flag1 |= DS_FLAG1_PLAYER_LEDS
+        pkt[base + 43] = leds.player_led_mask & UInt8(0x3F)
+    pkt[base + 1] = flag1
+
     pkt[base + 2] = UInt8(Int(wr * Float32(255.0) + Float32(0.5)))  # right (weak/high-freq) motor
     pkt[base + 3] = UInt8(Int(sr * Float32(255.0) + Float32(0.5)))  # left (strong/low-freq) motor
 
-    # R2 adaptive trigger block at base + 10 (11 bytes: mode, start_pos, force, ...)
-    if rf > Float32(0.01):
-        pkt[base + 10] = DS_TRIG_MODE_CONTINUOUS
-        pkt[base + 11] = UInt8(0x10)  # engage early in pull
-        pkt[base + 12] = UInt8(max(1, min(255, Int(rf * Float32(255.0) + Float32(0.5)))))
-    else:
-        pkt[base + 10] = DS_TRIG_MODE_OFF
-
-    # L2 adaptive trigger block at base + 21 (11 bytes)
-    if lf > Float32(0.01):
-        pkt[base + 21] = DS_TRIG_MODE_CONTINUOUS
-        pkt[base + 22] = UInt8(0x10)
-        pkt[base + 23] = UInt8(max(1, min(255, Int(lf * Float32(255.0) + Float32(0.5)))))
-    else:
-        pkt[base + 21] = DS_TRIG_MODE_OFF
+    # R2 adaptive trigger block at base + 10 (11 bytes), L2 at base + 21 (11 bytes)
+    _encode_dualsense_trigger_block(pkt, base + 10, right_trigger)
+    _encode_dualsense_trigger_block(pkt, base + 21, left_trigger)
 
     if bluetooth:
         var crc = dualsense_bt_crc32(pkt, 74)
@@ -574,6 +801,50 @@ def pack_dualsense_adaptive_triggers_report(
         pkt[76] = UInt8((crc >> UInt32(16)) & UInt32(0xFF))
         pkt[77] = UInt8((crc >> UInt32(24)) & UInt32(0xFF))
     return pkt^
+
+
+def pack_dualsense_adaptive_triggers_report(
+    left_force: Float32,
+    right_force: Float32,
+    weak_rumble: Float32 = 0.0,
+    strong_rumble: Float32 = 0.0,
+    bluetooth: Bool = False,
+) -> List[UInt8]:
+    """Convenience continuous-resistance DualSense HID output report packer (`0x02` USB 48B or
+    `0x31` BT 78B with IEEE 802.3 `0xA2`-seeded CRC-32 trailer)."""
+    var lf = _ds_clamp01(left_force)
+    var rf = _ds_clamp01(right_force)
+    var l_fx = DualSenseTriggerEffect.continuous(Float32(16.0 / 255.0), lf) if lf > Float32(0.01) else DualSenseTriggerEffect.off()
+    var r_fx = DualSenseTriggerEffect.continuous(Float32(16.0 / 255.0), rf) if rf > Float32(0.01) else DualSenseTriggerEffect.off()
+    return pack_dualsense_adaptive_triggers_report(l_fx, r_fx, weak_rumble, strong_rumble, DualSenseLedConfig(), bluetooth)
+
+
+def frame_dualsense_hid_report(
+    report: List[UInt8],
+    transport: Int = HID_TRANSPORT_LINUX_HIDRAW,
+    bluetooth: Bool = False,
+) -> List[UInt8]:
+    """Normalizes and frames a DualSense HID output report for Linux `hidraw` (`write`),
+    Windows `hid.dll` (`WriteFile` / `HidD_SetOutputReport`), or macOS `IOHIDManager`
+    (`IOHIDDeviceSetReport`), enforcing exact 48B USB / 78B BT sizing and valid BT CRC-32."""
+    _ = transport
+    var target_len = 78 if bluetooth else 48
+    var out = List[UInt8](length=target_len, fill=0)
+    var n = min(len(report), target_len)
+    for i in range(n):
+        out[i] = report[i]
+    if bluetooth:
+        out[0] = UInt8(0x31)
+        if out[1] == UInt8(0x00):
+            out[1] = UInt8(0x02)
+        var crc = dualsense_bt_crc32(out, 74)
+        out[74] = UInt8(crc & UInt32(0xFF))
+        out[75] = UInt8((crc >> UInt32(8)) & UInt32(0xFF))
+        out[76] = UInt8((crc >> UInt32(16)) & UInt32(0xFF))
+        out[77] = UInt8((crc >> UInt32(24)) & UInt32(0xFF))
+    else:
+        out[0] = UInt8(0x02)
+    return out^
 
 
 struct HidrawDevice(Movable):

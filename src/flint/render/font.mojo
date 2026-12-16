@@ -20,11 +20,12 @@ bakes: a missing glyph is measured from the source's advance.
 This module only loads and measures; `Framebuffer` does the drawing.
 """
 from std.collections import Dict
-from std.math import isfinite
+from std.math import floor, isfinite
 from flint.platform.os import read_bytes, write_bytes
 from flint.text.utf8 import decode_utf8 as text_decode_utf8
-from flint.text.ttf import TrueTypeFont
+from flint.text.ttf import ColorGlyphLayer, TrueTypeFont
 from flint.text.sdf_bake import (
+    BakedGlyph,
     bake_glyph,
     bake_glyph_id,
     bake_font,
@@ -40,6 +41,37 @@ comptime DSF_MAGIC: Int = 0x31465344
 comptime GLYPH_TABLE: Int = 0x2700  # codepoints below this are looked up directly
 comptime FALLBACK_CODEPOINT: Int = 63  # '?'
 comptime DYNAMIC_ROWS: Int = 256       # atlas rows of the dynamic page
+comptime COLOR_ATLAS_ROWS: Int = 256   # default height of dedicated COLR/CPAL RGBA8 atlas
+
+
+struct ColorGlyphBitmap(Copyable, Movable):
+    """Premultiplied RGBA8 bitmap rasterized from OpenType `COLR` v0 + `CPAL` layers."""
+    var codepoint: Int
+    var glyph_id: Int
+    var w: Int
+    var h: Int
+    var xoff: Float32
+    var yoff: Float32
+    var advance: Float32
+    var rgba8: List[UInt8]
+
+    def __init__(out self):
+        self.codepoint = 0
+        self.glyph_id = 0
+        self.w = 0
+        self.h = 0
+        self.xoff = 0.0
+        self.yoff = 0.0
+        self.advance = 0.0
+        self.rgba8 = List[UInt8]()
+
+    def pixel_rgba(self, x: Int, y: Int) -> Tuple[UInt8, UInt8, UInt8, UInt8]:
+        if x < 0 or y < 0 or x >= self.w or y >= self.h:
+            return (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+        var base = (y * self.w + x) * 4
+        if base + 3 >= len(self.rgba8):
+            return (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+        return (self.rgba8[base], self.rgba8[base + 1], self.rgba8[base + 2], self.rgba8[base + 3])
 
 
 struct Glyph(Copyable, ImplicitlyCopyable, Movable):
@@ -124,6 +156,16 @@ struct SdfFont(Copyable, Movable):
     var _shaper: TextShaper
     var _shaper_key: UInt64
     var _shaper_epoch: UInt64
+    # OpenType COLR v0 + CPAL premultiplied RGBA8 color emoji atlas & dirty-rect tracking
+    var color_atlas_width: Int
+    var color_atlas_height: Int
+    var color_atlas_rgba8: List[UInt8]
+    var color_glyphs: List[Glyph]
+    var color_glyph_map: Dict[Int, Int]
+    var color_packer: ShelfPacker
+    var color_dirty_y0: Int
+    var color_dirty_y1: Int
+    var color_atlas_version: UInt64
 
     def __init__(out self):
         self.valid = False
@@ -167,6 +209,15 @@ struct SdfFont(Copyable, Movable):
         self._shaper = TextShaper()
         self._shaper_key = 0
         self._shaper_epoch = 0
+        self.color_atlas_width = 0
+        self.color_atlas_height = 0
+        self.color_atlas_rgba8 = List[UInt8]()
+        self.color_glyphs = List[Glyph]()
+        self.color_glyph_map = Dict[Int, Int]()
+        self.color_packer = ShelfPacker(0, 0)
+        self.color_dirty_y0 = 0
+        self.color_dirty_y1 = 0
+        self.color_atlas_version = 0
 
     def load(mut self, path: String) -> Bool:
         return self.load_bytes(read_bytes(path))
@@ -964,6 +1015,262 @@ struct SdfFont(Copyable, Movable):
         var ch = max(1, self.channels)
         var c = max(0, min(ch - 1, channel))
         return Float32(self.atlas[(y * self.atlas_width + x) * ch + c])
+
+    # ---- OpenType COLR v0 + CPAL Premultiplied RGBA8 Color Emoji Rasterizer ----
+
+    @staticmethod
+    @always_inline
+    def _color_cache_key(codepoint: Int, palette_idx: Int) -> Int:
+        var p = max(0, palette_idx)
+        return (p << 24) | (codepoint & 0xFFFFFF)
+
+    def _ensure_color_atlas(mut self):
+        if self.color_atlas_width > 0 and self.color_atlas_height > 0 and len(self.color_atlas_rgba8) > 0:
+            return
+        var cw = max(256, self.atlas_width)
+        var ch = COLOR_ATLAS_ROWS
+        self.color_atlas_width = cw
+        self.color_atlas_height = ch
+        self.color_atlas_rgba8 = List[UInt8](length=cw * ch * 4, fill=0)
+        self.color_packer = ShelfPacker(cw, ch, 0)
+        self.color_dirty_y0 = 0
+        self.color_dirty_y1 = ch
+        self.color_atlas_version += 1
+
+    def flush_color_atlas(mut self):
+        """Clears the premultiplied RGBA8 color glyph atlas and resets shelf packing."""
+        self.color_glyphs.clear()
+        self.color_glyph_map.clear()
+        for i in range(len(self.color_atlas_rgba8)):
+            self.color_atlas_rgba8[i] = 0
+        if self.color_atlas_width > 0 and self.color_atlas_height > 0:
+            self.color_packer = ShelfPacker(self.color_atlas_width, self.color_atlas_height, 0)
+            self.color_dirty_y0 = 0
+            self.color_dirty_y1 = self.color_atlas_height
+            self.color_atlas_version += 1
+
+    def has_color_glyph(self, codepoint: Int) -> Bool:
+        """Returns True if `codepoint` resolves to a font face with a `COLR` v0 color glyph."""
+        if codepoint < 0:
+            return False
+        var res = self.resolve_codepoint(codepoint)
+        var fi = res[0]
+        var gid = res[1]
+        if gid == 0:
+            return False
+        if fi == 0 and self.has_source and self.source.valid:
+            return self.source.has_color_glyph(gid)
+        if fi > 0 and fi - 1 < len(self.fallbacks) and self.fallbacks[fi - 1].valid:
+            return self.fallbacks[fi - 1].has_color_glyph(gid)
+        return False
+
+    def color_glyph_index(self, codepoint: Int, palette_idx: Int = 0) -> Int:
+        """Returns the cached index into `self.color_glyphs` for `(codepoint, palette_idx)`, or `-1`."""
+        var key = Self._color_cache_key(codepoint, palette_idx)
+        var found = self.color_glyph_map.get(key)
+        if found:
+            return found.value()
+        return -1
+
+    def _bake_colr_layers_rgba(
+        self,
+        font: TrueTypeFont,
+        base_gid: Int,
+        codepoint: Int,
+        layers: List[ColorGlyphLayer],
+        metric_scale: Float32,
+        fg_r: UInt8,
+        fg_g: UInt8,
+        fg_b: UInt8,
+        fg_a: UInt8,
+    ) -> ColorGlyphBitmap:
+        var out = ColorGlyphBitmap()
+        out.codepoint = codepoint
+        out.glyph_id = base_gid
+        if len(layers) == 0 or not font.valid:
+            return out^
+        var bpx = max(8, Int(self.bake_px)) if (isfinite(self.bake_px) and self.bake_px > Float32(0.0)) else 44
+        var scale = (Float32(bpx) / Float32(max(1, font.units_per_em))) * metric_scale
+        out.advance = font.advance(base_gid) * scale if isfinite(scale) else Float32(0.0)
+        comptime LAYER_SPREAD: Int = 2
+
+        var baked_layers = List[BakedGlyph](capacity=len(layers))
+        var has_ink = False
+        var ux0 = 1 << 28
+        var uy0 = 1 << 28
+        var ux1 = -(1 << 28)
+        var uy1 = -(1 << 28)
+        for li in range(len(layers)):
+            var bg = bake_glyph_id(font, layers[li].glyph_id, bpx, LAYER_SPREAD, 0, metric_scale, 1)
+            if bg.w > 0 and bg.h > 0:
+                var lx0 = Int(floor(bg.xoff))
+                var ly0 = Int(floor(bg.yoff))
+                var lx1 = lx0 + bg.w
+                var ly1 = ly0 + bg.h
+                if not has_ink:
+                    ux0 = lx0; uy0 = ly0; ux1 = lx1; uy1 = ly1
+                    has_ink = True
+                else:
+                    ux0 = min(ux0, lx0)
+                    uy0 = min(uy0, ly0)
+                    ux1 = max(ux1, lx1)
+                    uy1 = max(uy1, ly1)
+            baked_layers.append(bg^)
+        if not has_ink:
+            return out^
+
+        var uw = ux1 - ux0
+        var uh = uy1 - uy0
+        if uw <= 0 or uh <= 0 or uw > 512 or uh > 512:
+            return out^
+
+        var acc = List[Float32](length=uw * uh * 4, fill=Float32(0.0))
+        var spread_scale = Float32(LAYER_SPREAD) / Float32(127.0)
+        for li in range(len(layers)):
+            ref bg = baked_layers[li]
+            if bg.w <= 0 or bg.h <= 0 or len(bg.pixels) < bg.w * bg.h:
+                continue
+            var lyr = layers[li]
+            var lr = Float32(fg_r if lyr.use_foreground else lyr.r) / Float32(255.0)
+            var lg = Float32(fg_g if lyr.use_foreground else lyr.g) / Float32(255.0)
+            var lb = Float32(fg_b if lyr.use_foreground else lyr.b) / Float32(255.0)
+            var la = Float32(fg_a if lyr.use_foreground else lyr.a) / Float32(255.0)
+            if la <= Float32(0.0):
+                continue
+            var ox = Int(floor(bg.xoff)) - ux0
+            var oy = Int(floor(bg.yoff)) - uy0
+            for py in range(bg.h):
+                var dy = oy + py
+                if dy < 0 or dy >= uh:
+                    continue
+                for px in range(bg.w):
+                    var dx = ox + px
+                    if dx < 0 or dx >= uw:
+                        continue
+                    var dist_px = (Float32(bg.pixels[py * bg.w + px]) - Float32(128.0)) * spread_scale
+                    var cov = max(Float32(0.0), min(Float32(1.0), Float32(0.5) + dist_px))
+                    var sa = la * cov
+                    if sa <= Float32(0.0):
+                        continue
+                    var sr = lr * sa
+                    var sg = lg * sa
+                    var sb = lb * sa
+                    var inv_sa = Float32(1.0) - sa
+                    var dst_i = (dy * uw + dx) * 4
+                    acc[dst_i + 0] = sr + acc[dst_i + 0] * inv_sa
+                    acc[dst_i + 1] = sg + acc[dst_i + 1] * inv_sa
+                    acc[dst_i + 2] = sb + acc[dst_i + 2] * inv_sa
+                    acc[dst_i + 3] = sa + acc[dst_i + 3] * inv_sa
+
+        out.w = uw
+        out.h = uh
+        out.xoff = Float32(ux0)
+        out.yoff = Float32(uy0)
+        out.rgba8 = List[UInt8](length=uw * uh * 4, fill=0)
+        for i in range(uw * uh * 4):
+            var v = max(Float32(0.0), min(Float32(1.0), acc[i]))
+            out.rgba8[i] = UInt8(Int(v * Float32(255.0) + Float32(0.5)))
+        return out^
+
+    def bake_color_glyph_rgba(
+        self,
+        codepoint: Int,
+        palette_idx: Int = 0,
+        fg_r: UInt8 = 255,
+        fg_g: UInt8 = 255,
+        fg_b: UInt8 = 255,
+        fg_a: UInt8 = 255,
+    ) -> ColorGlyphBitmap:
+        """Composites all `COLR` v0 layers of `codepoint` tinted by `CPAL` palette `palette_idx`
+        into a premultiplied RGBA8 `ColorGlyphBitmap` (bottom-to-top Porter-Duff source-over)."""
+        if codepoint < 0:
+            return ColorGlyphBitmap()
+        var res = self.resolve_codepoint(codepoint)
+        var fi = res[0]
+        var gid = res[1]
+        if gid == 0:
+            return ColorGlyphBitmap()
+        if fi == 0 and self.has_source and self.source.valid:
+            var layers = self.source.lookup_colr_layers(gid, palette_idx)
+            return self._bake_colr_layers_rgba(self.source, gid, codepoint, layers, Float32(1.0), fg_r, fg_g, fg_b, fg_a)
+        if fi > 0 and fi - 1 < len(self.fallbacks) and self.fallbacks[fi - 1].valid:
+            var fb_idx = fi - 1
+            var layers = self.fallbacks[fb_idx].lookup_colr_layers(gid, palette_idx)
+            var mscale = self.fallback_scales[fb_idx] if fb_idx < len(self.fallback_scales) else Float32(1.0)
+            return self._bake_colr_layers_rgba(self.fallbacks[fb_idx], gid, codepoint, layers, mscale, fg_r, fg_g, fg_b, fg_a)
+        return ColorGlyphBitmap()
+
+    def ensure_color_glyph(
+        mut self,
+        codepoint: Int,
+        palette_idx: Int = 0,
+        fg_r: UInt8 = 255,
+        fg_g: UInt8 = 255,
+        fg_b: UInt8 = 255,
+        fg_a: UInt8 = 255,
+    ) -> Int:
+        """Ensures `codepoint`'s `COLR`/`CPAL` color glyph is rasterized and packed into
+        `self.color_atlas_rgba8`, updating dirty-row tracking. Returns index into `self.color_glyphs`
+        or `-1` if `codepoint` is not a color glyph."""
+        var existing = self.color_glyph_index(codepoint, palette_idx)
+        if existing >= 0:
+            if existing < len(self.color_glyphs):
+                self.color_glyphs[existing].last_used_frame = self.frame_counter
+            return existing
+        var bmp = self.bake_color_glyph_rgba(codepoint, palette_idx, fg_r, fg_g, fg_b, fg_a)
+        if bmp.w <= 0 or bmp.h <= 0 or len(bmp.rgba8) < bmp.w * bmp.h * 4:
+            return -1
+        self._ensure_color_atlas()
+        var spot = self.color_packer.place(bmp.w, bmp.h)
+        if spot[0] < 0:
+            self.flush_color_atlas()
+            spot = self.color_packer.place(bmp.w, bmp.h)
+            if spot[0] < 0:
+                return -1
+        for py in range(bmp.h):
+            for px in range(bmp.w):
+                var dst = ((spot[1] + py) * self.color_atlas_width + spot[0] + px) * 4
+                var src = (py * bmp.w + px) * 4
+                self.color_atlas_rgba8[dst + 0] = bmp.rgba8[src + 0]
+                self.color_atlas_rgba8[dst + 1] = bmp.rgba8[src + 1]
+                self.color_atlas_rgba8[dst + 2] = bmp.rgba8[src + 2]
+                self.color_atlas_rgba8[dst + 3] = bmp.rgba8[src + 3]
+        var g = Glyph()
+        g.x = spot[0]
+        g.y = spot[1]
+        g.w = bmp.w
+        g.h = bmp.h
+        g.xoff = bmp.xoff
+        g.yoff = bmp.yoff
+        g.advance = bmp.advance
+        g.last_used_frame = self.frame_counter
+        var idx = len(self.color_glyphs)
+        self.color_glyphs.append(g)
+        self.color_glyph_map[Self._color_cache_key(codepoint, palette_idx)] = idx
+        self.color_dirty_y0 = min(self.color_dirty_y0, spot[1])
+        self.color_dirty_y1 = max(self.color_dirty_y1, min(self.color_atlas_height, spot[1] + bmp.h))
+        self.color_atlas_version += 1
+        return idx
+
+    def color_atlas_is_dirty(self) -> Bool:
+        return self.color_dirty_y1 > self.color_dirty_y0 and self.color_atlas_width > 0
+
+    def mark_color_atlas_clean(mut self):
+        self.color_dirty_y0 = self.color_atlas_height
+        self.color_dirty_y1 = 0
+
+    def color_texel_rgba(self, x: Int, y: Int) -> Tuple[UInt8, UInt8, UInt8, UInt8]:
+        if x < 0 or y < 0 or x >= self.color_atlas_width or y >= self.color_atlas_height:
+            return (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+        var base = (y * self.color_atlas_width + x) * 4
+        if base + 3 >= len(self.color_atlas_rgba8):
+            return (UInt8(0), UInt8(0), UInt8(0), UInt8(0))
+        return (
+            self.color_atlas_rgba8[base + 0],
+            self.color_atlas_rgba8[base + 1],
+            self.color_atlas_rgba8[base + 2],
+            self.color_atlas_rgba8[base + 3],
+        )
 
 
 # Original 5x7 bitmap glyphs, packed in five-bit rows from top to bottom.

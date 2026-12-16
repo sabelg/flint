@@ -123,6 +123,54 @@ comptime MACOS_DELEGATE_CHANGE_BACKING: Int = 7
 # [24..31]: drag_sender_obj (UInt64, retained sender / pasteboard ref for performDragOperation:)
 comptime _MACOS_DELEGATE_STATE_BYTES: Int = 64
 comptime _OBJC_ASSOCIATION_ASSIGN: Int = 0
+comptime NS_NOT_FOUND: UInt64 = 0x7FFFFFFFFFFFFFFF
+comptime _MACOS_IME_ASSOC_KEY: Int = 0x464C494D  # "FLIM"
+comptime _MACOS_IME_STATE_BYTES: Int = 640
+comptime _IME_OFF_ACTIVE: Int = 0
+comptime _IME_OFF_HAS_MARKED: Int = 4
+comptime _IME_OFF_MARKED_LOC: Int = 8
+comptime _IME_OFF_MARKED_LEN: Int = 16
+comptime _IME_OFF_SEL_LOC: Int = 24
+comptime _IME_OFF_SEL_LEN: Int = 32
+comptime _IME_OFF_CARET_X: Int = 40
+comptime _IME_OFF_CARET_Y: Int = 48
+comptime _IME_OFF_CARET_W: Int = 56
+comptime _IME_OFF_CARET_H: Int = 64
+comptime _IME_OFF_FN_MSG_SEND: Int = 72
+comptime _IME_OFF_FN_SEL_REG: Int = 80
+comptime _IME_OFF_FN_GET_CLS: Int = 88
+comptime _IME_OFF_MARKED_DIRTY: Int = 96
+comptime _IME_OFF_INSERT_DIRTY: Int = 100
+comptime _IME_OFF_UNMARK_DIRTY: Int = 104
+comptime _IME_OFF_MARKED_UTF8_LEN: Int = 108
+comptime _IME_OFF_INSERT_UTF8_LEN: Int = 112
+comptime _IME_OFF_MARKED_BUF: Int = 128
+comptime _IME_OFF_INSERT_BUF: Int = 384
+comptime _IME_BUF_CAP: Int = 256
+
+
+@fieldwise_init
+struct CocoaRange(Copyable, ImplicitlyCopyable, Movable):
+    """16-byte ABI-compatible `NSRange` (`NSUInteger location; NSUInteger length;`)."""
+    var location: UInt64
+    var length: UInt64
+
+    def __init__(out self):
+        self.location = 0
+        self.length = 0
+
+
+def macos_ime_required_selectors() -> List[String]:
+    """Returns the 7 required `NSTextInputClient` ObjC selectors registered on `FlintNSView`."""
+    var out = List[String](capacity=7)
+    out.append("hasMarkedText")
+    out.append("markedRange")
+    out.append("selectedRange")
+    out.append("firstRectForCharacterRange:actualRange:")
+    out.append("setMarkedText:selectedRange:replacementRange:")
+    out.append("insertText:replacementRange:")
+    out.append("unmarkText")
+    return out^
 
 
 @fieldwise_init
@@ -366,6 +414,298 @@ struct CocoaPoint(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         self.x = 0.0
         self.y = 0.0
+
+
+def _cocoa_ime_state_from_self(self_obj: UInt64) -> Int:
+    """Reads the heap-pinned `NSTextInputClient` state block associated with `FlintNSView`."""
+    comptime if CompilationTarget.is_macos():
+        var fn_get = _cocoa_cache_objc_get_assoc(0)
+        if fn_get == 0:
+            return 0
+        comptime GetAssocFn = def(UInt64, Int) thin abi("C") -> Int
+        return Pointer(to=fn_get).unsafe_bitcast[GetAssocFn]()[unsafe_offset=0](
+            self_obj, _MACOS_IME_ASSOC_KEY
+        )
+    else:
+        _ = self_obj
+        return 0
+
+
+def _cocoa_ime_write_utf8_buf(st: Int, buf_off: Int, len_off: Int, utf8: String) -> Int:
+    if st == 0:
+        return 0
+    var b = utf8.as_bytes()
+    var n = min(_IME_BUF_CAP - 1, len(b))
+    var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=st + buf_off)
+    for i in range(n):
+        dst[unsafe_offset=i] = b[i]
+    dst[unsafe_offset=n] = UInt8(0)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
+    return n
+
+
+def _cocoa_ime_read_utf8_buf(st: Int, buf_off: Int, len_off: Int) -> String:
+    if st == 0:
+        return String()
+    var n = Int(Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0])
+    if n <= 0:
+        return String()
+    n = min(_IME_BUF_CAP - 1, n)
+    var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off)
+    var out = List[UInt8](capacity=n)
+    for i in range(n):
+        out.append(src[unsafe_offset=i])
+    return String(unsafe_from_utf8=out)
+
+
+def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, len_off: Int) -> Int:
+    """Extracts UTF-8 bytes from an AppKit `NSString` or `NSAttributedString` into `st + buf_off`."""
+    if st == 0 or ns_obj == 0:
+        if st != 0:
+            Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
+        return 0
+    comptime if CompilationTarget.is_macos():
+        var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
+        var fn_sel = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
+        if fn_msg == 0 or fn_sel == 0:
+            return 0
+        comptime SelFn = def(Int) thin abi("C") -> UInt64
+        comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
+        comptime Msg1Fn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+        var s_resp = String("respondsToSelector:")
+        var s_str = String("string")
+        var s_utf8 = String("UTF8String")
+        var sel_resp = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_resp.as_c_string_span().ptr()))
+        var sel_str = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_str.as_c_string_span().ptr()))
+        var sel_utf8 = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_utf8.as_c_string_span().ptr()))
+        _ = s_resp.byte_length()
+        _ = s_str.byte_length()
+        _ = s_utf8.byte_length()
+        var target_str = ns_obj
+        if sel_resp != 0 and sel_str != 0:
+            var is_attr = Pointer(to=fn_msg).unsafe_bitcast[Msg1Fn]()[unsafe_offset=0](ns_obj, sel_resp, sel_str)
+            if is_attr != 0:
+                target_str = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](ns_obj, sel_str)
+        if target_str == 0 or sel_utf8 == 0:
+            Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
+            return 0
+        var cstr_addr = Int(Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](target_str, sel_utf8))
+        if cstr_addr == 0:
+            Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
+            return 0
+        var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+        var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=st + buf_off)
+        var n = 0
+        while n < _IME_BUF_CAP - 1:
+            var b = src[unsafe_offset=n]
+            if b == UInt8(0):
+                break
+            dst[unsafe_offset=n] = b
+            n += 1
+        dst[unsafe_offset=n] = UInt8(0)
+        Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
+        return n
+    else:
+        return 0
+
+
+def macos_ime_state_has_marked(st: Int) -> Bool:
+    if st == 0:
+        return False
+    return Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] != Int32(0)
+
+
+def macos_ime_state_marked_range(st: Int) -> CocoaRange:
+    if st == 0 or not macos_ime_state_has_marked(st):
+        return CocoaRange(NS_NOT_FOUND, 0)
+    var loc = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0]
+    var ln = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0]
+    return CocoaRange(loc, ln)
+
+
+def macos_ime_state_selected_range(st: Int) -> CocoaRange:
+    if st == 0:
+        return CocoaRange(0, 0)
+    var loc = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0]
+    var ln = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0]
+    return CocoaRange(loc, ln)
+
+
+def macos_ime_state_first_rect(st: Int) -> CocoaRect:
+    if st == 0:
+        return CocoaRect()
+    var x = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_X)[unsafe_offset=0]
+    var y = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_Y)[unsafe_offset=0]
+    var w = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_W)[unsafe_offset=0]
+    var h = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_H)[unsafe_offset=0]
+    return CocoaRect(x, y, w, h)
+
+
+def macos_ime_state_write_marked(st: Int, utf8: String, cursor_cp: Int, sel_len: Int):
+    """Populates the heap-pinned `NSTextInputClient` bridge block as if `setMarkedText:selectedRange:replacementRange:` fired."""
+    if st == 0:
+        return
+    var n = _cocoa_ime_write_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN, utf8)
+    var cp_len = len(decode_utf8(utf8)) if n > 0 else 0
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if cp_len > 0 else 0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(cp_len)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = UInt64(max(0, cursor_cp))
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = UInt64(max(0, sel_len))
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int32(1))
+
+
+def macos_ime_state_write_insert(st: Int, utf8: String):
+    """Populates the heap-pinned `NSTextInputClient` bridge block as if `insertText:replacementRange:` fired."""
+    if st == 0:
+        return
+    _ = _cocoa_ime_write_utf8_buf(st, _IME_OFF_INSERT_BUF, _IME_OFF_INSERT_UTF8_LEN, utf8)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int32(1))
+
+
+def macos_ime_state_write_unmark(st: Int):
+    """Populates the heap-pinned `NSTextInputClient` bridge block as if `unmarkText` fired."""
+    if st == 0:
+        return
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_UNMARK_DIRTY)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int32(1))
+
+
+def _cocoa_ime_accepts_first_responder(self_obj: UInt64, sel: UInt64) abi("C") -> UInt8:
+    _ = self_obj
+    _ = sel
+    return UInt8(1)
+
+
+def _cocoa_ime_do_command_by_selector(self_obj: UInt64, sel: UInt64, cmd_sel: UInt64) abi("C"):
+    _ = self_obj
+    _ = sel
+    _ = cmd_sel
+
+
+def _cocoa_ime_has_marked_text(self_obj: UInt64, sel: UInt64) abi("C") -> UInt8:
+    _ = sel
+    var st = _cocoa_ime_state_from_self(self_obj)
+    return UInt8(1) if macos_ime_state_has_marked(st) else UInt8(0)
+
+
+def _cocoa_ime_marked_range(self_obj: UInt64, sel: UInt64) abi("C") -> CocoaRange:
+    _ = sel
+    return macos_ime_state_marked_range(_cocoa_ime_state_from_self(self_obj))
+
+
+def _cocoa_ime_selected_range(self_obj: UInt64, sel: UInt64) abi("C") -> CocoaRange:
+    _ = sel
+    return macos_ime_state_selected_range(_cocoa_ime_state_from_self(self_obj))
+
+
+def _cocoa_ime_first_rect_for_character_range(
+    self_obj: UInt64, sel: UInt64, char_range: CocoaRange, actual_range_ptr: Int
+) abi("C") -> CocoaRect:
+    _ = sel
+    _ = char_range
+    if actual_range_ptr != 0:
+        Pointer[CocoaRange, origin=MutAnyOrigin](unsafe_from_address=actual_range_ptr)[unsafe_offset=0] = CocoaRange(0, 0)
+    return macos_ime_state_first_rect(_cocoa_ime_state_from_self(self_obj))
+
+
+def _cocoa_ime_set_marked_text(
+    self_obj: UInt64, sel: UInt64, a_string: UInt64, sel_range: CocoaRange, repl_range: CocoaRange
+) abi("C"):
+    _ = sel
+    _ = repl_range
+    var st = _cocoa_ime_state_from_self(self_obj)
+    if st == 0:
+        return
+    var n = _cocoa_ime_extract_nsstring_to_buf(st, a_string, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN)
+    var text = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN) if n > 0 else String()
+    var cp_len = len(decode_utf8(text)) if n > 0 else 0
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if cp_len > 0 else 0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0) if cp_len > 0 else NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(cp_len)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = sel_range.location
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = sel_range.length
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int32(1))
+
+
+def _cocoa_ime_insert_text(self_obj: UInt64, sel: UInt64, a_string: UInt64, repl_range: CocoaRange) abi("C"):
+    _ = sel
+    _ = repl_range
+    var st = _cocoa_ime_state_from_self(self_obj)
+    if st == 0:
+        return
+    _ = _cocoa_ime_extract_nsstring_to_buf(st, a_string, _IME_OFF_INSERT_BUF, _IME_OFF_INSERT_UTF8_LEN)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
+    Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)[unsafe_offset=0].store[
+        ordering=Ordering.RELEASE
+    ](Int32(1))
+
+
+def _cocoa_ime_unmark_text(self_obj: UInt64, sel: UInt64) abi("C"):
+    _ = sel
+    macos_ime_state_write_unmark(_cocoa_ime_state_from_self(self_obj))
+
+
+def _cocoa_ime_valid_attributes(self_obj: UInt64, sel: UInt64) abi("C") -> UInt64:
+    _ = sel
+    comptime if CompilationTarget.is_macos():
+        var st = _cocoa_ime_state_from_self(self_obj)
+        if st == 0:
+            return 0
+        var fn_cls = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_GET_CLS)[unsafe_offset=0]
+        var fn_sel = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
+        var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
+        if fn_cls == 0 or fn_sel == 0 or fn_msg == 0:
+            return 0
+        comptime ClsFn = def(Int) thin abi("C") -> UInt64
+        comptime SelFn = def(Int) thin abi("C") -> UInt64
+        comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
+        var s_arr = String("NSArray")
+        var s_mk = String("array")
+        var cls_arr = Pointer(to=fn_cls).unsafe_bitcast[ClsFn]()[unsafe_offset=0](Int(s_arr.as_c_string_span().ptr()))
+        var sel_mk = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_mk.as_c_string_span().ptr()))
+        _ = s_arr.byte_length()
+        _ = s_mk.byte_length()
+        if cls_arr != 0 and sel_mk != 0:
+            return Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](cls_arr, sel_mk)
+    else:
+        _ = self_obj
+    return 0
+
+
+def _cocoa_ime_attributed_substring(
+    self_obj: UInt64, sel: UInt64, proposed_range: CocoaRange, actual_range_ptr: Int
+) abi("C") -> UInt64:
+    _ = self_obj
+    _ = sel
+    _ = proposed_range
+    _ = actual_range_ptr
+    return 0
+
+
+def _cocoa_ime_char_index_for_point(self_obj: UInt64, sel: UInt64, pt: CocoaPoint) abi("C") -> UInt64:
+    _ = self_obj
+    _ = sel
+    _ = pt
+    return NS_NOT_FOUND
 
 
 @always_inline
@@ -1411,6 +1751,8 @@ struct CocoaWindow(WindowBackend):
     var ime_marked_text: String
     var ime_marked_cursor: Int
     var ime_marked_sel_len: Int
+    var ime_state_ptr: Int
+    var ns_view_ime_registered: Bool
     var cursor_shape: Int
 
     def __init__(out self):
@@ -1467,6 +1809,8 @@ struct CocoaWindow(WindowBackend):
         self.ime_marked_text = ""
         self.ime_marked_cursor = 0
         self.ime_marked_sel_len = 0
+        self.ime_state_ptr = 0
+        self.ns_view_ime_registered = False
         self.cursor_shape = 1
 
     def __moveinit__(out self, deinit existing: Self):
@@ -1523,6 +1867,8 @@ struct CocoaWindow(WindowBackend):
         self.ime_marked_text = existing.ime_marked_text^
         self.ime_marked_cursor = existing.ime_marked_cursor
         self.ime_marked_sel_len = existing.ime_marked_sel_len
+        self.ime_state_ptr = existing.ime_state_ptr
+        self.ns_view_ime_registered = existing.ns_view_ime_registered
         self.cursor_shape = existing.cursor_shape
         existing.ns_app = 0
         existing.ns_window = 0
@@ -1549,6 +1895,8 @@ struct CocoaWindow(WindowBackend):
         existing.active_flag = False
         existing.ns_delegate = 0
         existing.delegate_state_ptr = 0
+        existing.ime_state_ptr = 0
+        existing.ns_view_ime_registered = False
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -1725,7 +2073,9 @@ struct CocoaWindow(WindowBackend):
                 _ = self._msg1(self.ns_window, "setTitle:", ns_title)
             _ = self._msg1(self.ns_window, "setReleasedWhenClosed:", 0)
 
-            self.ns_view = self._msg0(self.ns_window, "contentView")
+            self._install_ime_content_view()
+            if self.ns_view == 0:
+                self.ns_view = self._msg0(self.ns_window, "contentView")
             var cls_layer = self._objc_cls("CAMetalLayer")
             self.ca_metal_layer = self._msg0(cls_layer, "layer")
             if self.ns_view != 0 and self.ca_metal_layer != 0:
@@ -1880,6 +2230,169 @@ struct CocoaWindow(WindowBackend):
                         )
                     _ = self._msg1(self.ns_window, "setDelegate:", self.ns_delegate)
 
+    def ensure_ime_state_bridge(mut self) -> Int:
+        """Allocates (once) and returns the heap-pinned 640-byte `NSTextInputClient` state block."""
+        if self.ime_state_ptr == 0:
+            self.ime_state_ptr = external_call["calloc", Int](Int(1), Int(_MACOS_IME_STATE_BYTES))
+            if self.ime_state_ptr != 0:
+                Pointer[UInt64, origin=MutAnyOrigin](
+                    unsafe_from_address=self.ime_state_ptr + _IME_OFF_MARKED_LOC
+                )[unsafe_offset=0] = NS_NOT_FOUND
+        if self.ime_state_ptr != 0:
+            Pointer[Int, origin=MutAnyOrigin](
+                unsafe_from_address=self.ime_state_ptr + _IME_OFF_FN_MSG_SEND
+            )[unsafe_offset=0] = self.fn_msg_send
+            Pointer[Int, origin=MutAnyOrigin](
+                unsafe_from_address=self.ime_state_ptr + _IME_OFF_FN_SEL_REG
+            )[unsafe_offset=0] = self.fn_sel_reg
+            Pointer[Int, origin=MutAnyOrigin](
+                unsafe_from_address=self.ime_state_ptr + _IME_OFF_FN_GET_CLS
+            )[unsafe_offset=0] = self.fn_get_class
+        return self.ime_state_ptr
+
+    def _install_ime_content_view(mut self):
+        """Registers a Pure-Mojo `FlintNSView` subclass of `NSView` implementing `NSTextInputClient`
+        (`hasMarkedText`, `markedRange`, `selectedRange`, `firstRectForCharacterRange:actualRange:`,
+        `setMarkedText:selectedRange:replacementRange:`, `insertText:replacementRange:`, `unmarkText`)
+        via `class_addMethod` and installs it as the window's `contentView` & first responder."""
+        comptime if CompilationTarget.is_macos():
+            if self.objc_lib == 0 or self.ns_window == 0 or self.fn_msg_send == 0:
+                return
+            var st = self.ensure_ime_state_bridge()
+            if st == 0:
+                return
+            var cls_view = self._objc_cls("FlintNSView")
+            if cls_view == 0:
+                var fn_alloc_cls = dl_sym(self.objc_lib, "objc_allocateClassPair")
+                var fn_add_m = dl_sym(self.objc_lib, "class_addMethod")
+                var fn_reg_cls = dl_sym(self.objc_lib, "objc_registerClassPair")
+                var fn_get_proto = dl_sym(self.objc_lib, "objc_getProtocol")
+                var fn_add_proto = dl_sym(self.objc_lib, "class_addProtocol")
+                var cls_ns_view = self._objc_cls("NSView")
+                if fn_alloc_cls != 0 and fn_add_m != 0 and fn_reg_cls != 0 and cls_ns_view != 0:
+                    comptime AllocClsFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+                    comptime AddMethodFn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt8
+                    comptime RegClsFn = def(UInt64) thin abi("C") -> None
+                    var vname = String("FlintNSView")
+                    cls_view = Pointer(to=fn_alloc_cls).unsafe_bitcast[AllocClsFn]()[unsafe_offset=0](
+                        cls_ns_view, Int(vname.as_c_string_span().ptr()), 0
+                    )
+                    _ = vname.byte_length()
+                    if cls_view != 0:
+                        comptime Bool0Fn = def(UInt64, UInt64) thin abi("C") -> UInt8
+                        comptime Range0Fn = def(UInt64, UInt64) thin abi("C") -> CocoaRange
+                        comptime FirstRectFn = def(UInt64, UInt64, CocoaRange, Int) thin abi("C") -> CocoaRect
+                        comptime SetMarkedFn = def(UInt64, UInt64, UInt64, CocoaRange, CocoaRange) thin abi("C") -> None
+                        comptime InsertTxtFn = def(UInt64, UInt64, UInt64, CocoaRange) thin abi("C") -> None
+                        comptime Void0Fn = def(UInt64, UInt64) thin abi("C") -> None
+                        comptime DoCmdFn = def(UInt64, UInt64, UInt64) thin abi("C") -> None
+                        comptime ValidAttrFn = def(UInt64, UInt64) thin abi("C") -> UInt64
+                        comptime AttrSubFn = def(UInt64, UInt64, CocoaRange, Int) thin abi("C") -> UInt64
+                        comptime CharIdxFn = def(UInt64, UInt64, CocoaPoint) thin abi("C") -> UInt64
+
+                        var f_acc: Bool0Fn = _cocoa_ime_accepts_first_responder
+                        var f_has: Bool0Fn = _cocoa_ime_has_marked_text
+                        var f_mrange: Range0Fn = _cocoa_ime_marked_range
+                        var f_srange: Range0Fn = _cocoa_ime_selected_range
+                        var f_frect: FirstRectFn = _cocoa_ime_first_rect_for_character_range
+                        var f_setm: SetMarkedFn = _cocoa_ime_set_marked_text
+                        var f_ins: InsertTxtFn = _cocoa_ime_insert_text
+                        var f_unm: Void0Fn = _cocoa_ime_unmark_text
+                        var f_cmd: DoCmdFn = _cocoa_ime_do_command_by_selector
+                        var f_val: ValidAttrFn = _cocoa_ime_valid_attributes
+                        var f_asub: AttrSubFn = _cocoa_ime_attributed_substring
+                        var f_cidx: CharIdxFn = _cocoa_ime_char_index_for_point
+
+                        var sig_bool0 = String("B@:")
+                        var sig_range0 = String("{_NSRange=QQ}@:")
+                        var sig_frect = String("{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+                        var sig_setm = String("v@:@{_NSRange=QQ}{_NSRange=QQ}")
+                        var sig_ins = String("v@:@{_NSRange=QQ}")
+                        var sig_void0 = String("v@:")
+                        var sig_cmd = String("v@::")
+                        var sig_id0 = String("@@:")
+                        var sig_asub = String("@@:{_NSRange=QQ}^{_NSRange=QQ}")
+                        var sig_cidx = String("Q@:{CGPoint=dd}")
+
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("acceptsFirstResponder"), Pointer(to=f_acc).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("hasMarkedText"), Pointer(to=f_has).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("markedRange"), Pointer(to=f_mrange).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_range0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("selectedRange"), Pointer(to=f_srange).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_range0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("firstRectForCharacterRange:actualRange:"), Pointer(to=f_frect).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_frect.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("setMarkedText:selectedRange:replacementRange:"), Pointer(to=f_setm).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_setm.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("insertText:replacementRange:"), Pointer(to=f_ins).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_ins.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("unmarkText"), Pointer(to=f_unm).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("doCommandBySelector:"), Pointer(to=f_cmd).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_cmd.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("validAttributesForMarkedText"), Pointer(to=f_val).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_id0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("attributedSubstringForProposedRange:actualRange:"), Pointer(to=f_asub).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_asub.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("characterIndexForPoint:"), Pointer(to=f_cidx).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_cidx.as_c_string_span().ptr())
+                        )
+                        _ = sig_bool0.byte_length()
+                        _ = sig_range0.byte_length()
+                        _ = sig_frect.byte_length()
+                        _ = sig_setm.byte_length()
+                        _ = sig_ins.byte_length()
+                        _ = sig_void0.byte_length()
+                        _ = sig_cmd.byte_length()
+                        _ = sig_id0.byte_length()
+                        _ = sig_asub.byte_length()
+                        _ = sig_cidx.byte_length()
+                        if fn_get_proto != 0 and fn_add_proto != 0:
+                            comptime GetProtoFn = def(Int) thin abi("C") -> UInt64
+                            comptime AddProtoFn = def(UInt64, UInt64) thin abi("C") -> UInt8
+                            var pname = String("NSTextInputClient")
+                            var proto = Pointer(to=fn_get_proto).unsafe_bitcast[GetProtoFn]()[unsafe_offset=0](
+                                Int(pname.as_c_string_span().ptr())
+                            )
+                            _ = pname.byte_length()
+                            if proto != 0:
+                                _ = Pointer(to=fn_add_proto).unsafe_bitcast[AddProtoFn]()[unsafe_offset=0](cls_view, proto)
+                        Pointer(to=fn_reg_cls).unsafe_bitcast[RegClsFn]()[unsafe_offset=0](cls_view)
+            if cls_view != 0:
+                var v_alloc = self._msg0(cls_view, "alloc")
+                var rect = CocoaRect(0.0, 0.0, Float64(self.width), Float64(self.height))
+                var sel_init_f = self._objc_sel("initWithFrame:")
+                var fn_p = self.fn_msg_send
+                comptime InitViewFn = def(UInt64, UInt64, CocoaRect) thin abi("C") -> UInt64
+                var view = Pointer(to=fn_p).unsafe_bitcast[InitViewFn]()[unsafe_offset=0](
+                    v_alloc, sel_init_f, rect
+                )
+                if view != 0:
+                    _ = _cocoa_cache_objc_get_assoc(self.objc_lib)
+                    var fn_set_assoc = dl_sym(self.objc_lib, "objc_setAssociatedObject")
+                    if fn_set_assoc != 0:
+                        comptime SetAssocFn = def(UInt64, Int, Int, Int) thin abi("C") -> None
+                        Pointer(to=fn_set_assoc).unsafe_bitcast[SetAssocFn]()[unsafe_offset=0](
+                            view, _MACOS_IME_ASSOC_KEY, st, _OBJC_ASSOCIATION_ASSIGN
+                        )
+                    _ = self._msg1(self.ns_window, "setContentView:", view)
+                    _ = self._msg1(self.ns_window, "makeFirstResponder:", view)
+                    self.ns_view = view
+                    self.ns_view_ime_registered = True
+
     def handle_delegate_event(
         mut self, event_kind: Int, new_w: Int = 0, new_h: Int = 0, new_scale: Float32 = 0.0
     ):
@@ -1966,6 +2479,56 @@ struct CocoaWindow(WindowBackend):
             self.ime_marked_text = ""
             self.ime_marked_cursor = 0
             self.ime_marked_sel_len = 0
+        if self.ime_state_ptr != 0:
+            Pointer[Int32, origin=MutAnyOrigin](
+                unsafe_from_address=self.ime_state_ptr + _IME_OFF_ACTIVE
+            )[unsafe_offset=0] = Int32(1 if wanted else 0)
+            var screen_rect = self.ime_caret_rect
+            comptime if CompilationTarget.is_macos():
+                if wanted and self.ns_window != 0 and self.fn_msg_send != 0:
+                    var sel_conv = self._objc_sel("convertRectToScreen:")
+                    if sel_conv != 0:
+                        var fn_p = self.fn_msg_send
+                        comptime ConvRectFn = def(UInt64, UInt64, CocoaRect) thin abi("C") -> CocoaRect
+                        screen_rect = Pointer(to=fn_p).unsafe_bitcast[ConvRectFn]()[unsafe_offset=0](
+                            self.ns_window, sel_conv, self.ime_caret_rect
+                        )
+            Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_X)[unsafe_offset=0] = screen_rect.x
+            Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_Y)[unsafe_offset=0] = screen_rect.y
+            Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_W)[unsafe_offset=0] = screen_rect.width
+            Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_H)[unsafe_offset=0] = screen_rect.height
+            if not wanted:
+                Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(0)
+                Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = NS_NOT_FOUND
+                Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
+
+    def drain_ime_bridge(mut self, mut input: InputState) -> Bool:
+        """Drains pending `NSTextInputClient` ObjC callbacks (`setMarkedText`, `insertText`,
+        `unmarkText`) from `self.ime_state_ptr` directly into `apply_marked_text` / `apply_insert_text`
+        / `unmark_text`."""
+        var st = self.ime_state_ptr
+        if st == 0:
+            return False
+        var handled = False
+        var marked_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)
+        if marked_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
+            marked_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+            var mtxt = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN)
+            var sel_r = macos_ime_state_selected_range(st)
+            self.apply_marked_text(mtxt, Int(sel_r.location), Int(sel_r.length), input)
+            handled = True
+        var ins_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)
+        if ins_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
+            ins_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+            var itxt = _cocoa_ime_read_utf8_buf(st, _IME_OFF_INSERT_BUF, _IME_OFF_INSERT_UTF8_LEN)
+            self.apply_insert_text(itxt, input)
+            handled = True
+        var unm_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_UNMARK_DIRTY)
+        if unm_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
+            unm_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+            self.unmark_text(input)
+            handled = True
+        return handled
 
     def first_rect_for_character_range(self) -> CocoaRect:
         """`NSTextInputClient firstRectForCharacterRange:actualRange:` caret rect hook."""
@@ -2227,10 +2790,18 @@ struct CocoaWindow(WindowBackend):
                     wheel_x = self._msg0_f64(ev, "scrollingDeltaX")
                     wheel_y = self._msg0_f64(ev, "scrollingDeltaY")
                 elif ev_type == NS_EVENT_KEY_DOWN:
-                    chars = self._nsstring_to_utf8(self._msg0(ev, "characters"))
+                    if self.ime_active and self.ns_view != 0 and self.ns_view_ime_registered:
+                        var cls_arr_ev = self._objc_cls("NSArray")
+                        if cls_arr_ev != 0:
+                            var ev_arr = self._msg1(cls_arr_ev, "arrayWithObject:", ev)
+                            if ev_arr != 0:
+                                _ = self._msg1(self.ns_view, "interpretKeyEvents:", ev_arr)
+                    else:
+                        chars = self._nsstring_to_utf8(self._msg0(ev, "characters"))
                 self.process_cocoa_event(
                     ev_type, keycode, mods, pt.x, pt.y, dx, dy, wheel_y, chars, input, wheel_x
                 )
+                _ = self.drain_ime_bridge(input)
                 _ = self._msg1(self.ns_app, "sendEvent:", ev)
             _ = self._msg0(self.ns_app, "updateWindows")
             _ = self.game_controllers.poll(input)
@@ -2537,6 +3108,10 @@ struct CocoaWindow(WindowBackend):
         if self.delegate_state_ptr != 0:
             external_call["free", NoneType](self.delegate_state_ptr)
             self.delegate_state_ptr = 0
+        if self.ime_state_ptr != 0:
+            external_call["free", NoneType](self.ime_state_ptr)
+            self.ime_state_ptr = 0
+        self.ns_view_ime_registered = False
         self.ns_app = 0
         self.ns_window = 0
         self.ns_view = 0

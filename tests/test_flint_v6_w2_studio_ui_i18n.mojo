@@ -63,8 +63,16 @@ from flint.platform.macos_window import (
     NS_EVENT_SCROLL_WHEEL,
     NS_MOD_COMMAND,
     NS_MOD_SHIFT,
+    NS_NOT_FOUND,
     NX_DEVICERCMDKEYMASK,
     NX_DEVICERSHIFTKEYMASK,
+    macos_ime_required_selectors,
+    macos_ime_state_first_rect,
+    macos_ime_state_has_marked,
+    macos_ime_state_marked_range,
+    macos_ime_state_write_insert,
+    macos_ime_state_write_marked,
+    macos_ime_state_write_unmark,
 )
 from flint.platform.os import (
     file_size,
@@ -74,9 +82,31 @@ from flint.platform.os import (
     remove_file,
     run_process_stdout_to_file,
 )
+from flint.input.hidraw import (
+    DS_FLAG1_LIGHTBAR,
+    DS_FLAG1_PLAYER_LEDS,
+    DS_TRIG_MODE_BOW,
+    DS_TRIG_MODE_CONTINUOUS,
+    DS_TRIG_MODE_GALLOP,
+    DS_TRIG_MODE_OFF,
+    DS_TRIG_MODE_SECTION,
+    DS_TRIG_MODE_SLOPE_FEEDBACK,
+    DS_TRIG_MODE_VIBRATION,
+    DualSenseLedConfig,
+    DualSenseTriggerEffect,
+    HID_TRANSPORT_LINUX_HIDRAW,
+    HID_TRANSPORT_MACOS_IOHID,
+    HID_TRANSPORT_WIN32_HID,
+    frame_dualsense_hid_report,
+    pack_dualsense_adaptive_triggers_report,
+    verify_dualsense_bt_crc32,
+)
 from flint.platform.speech import (
     A11Y_ROLE_BUTTON,
     A11Y_ROLE_CHECKBOX,
+    A11Y_ROLE_SLIDER,
+    A11Y_ROLE_TEXT_INPUT,
+    A11Y_ROLE_TOGGLE,
     A11yTree,
     SPEECH_ROUTE_FORMANT,
     SpeechQueue,
@@ -1878,6 +1908,345 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     print("[PASS] Pillar 7: Pod 4 Platform/FileDialog/A11yTree/LRU-SDF/COLR-CPAL/ICU/UI-Widgets/InputMap-Combos")
 
 
+def _build_square_glyf_record(x0: Int, y0: Int, x1: Int, y1: Int) -> List[UInt8]:
+    """Builds a valid TrueType simple glyph binary for a 4-corner square contour `[x0,y0]..[x1,y1]`."""
+    var g = List[UInt8]()
+    _put_i16_be(g, 1)  # numberOfContours = 1
+    _put_i16_be(g, x0); _put_i16_be(g, y0); _put_i16_be(g, x1); _put_i16_be(g, y1)
+    _put_u16_be(g, 3)  # endPtsOfContours[0] = 3 (4 points)
+    _put_u16_be(g, 0)  # instructionLength = 0
+    # 4 on-curve flags (0x01 -> 16-bit signed dx/dy)
+    g.append(UInt8(1)); g.append(UInt8(1)); g.append(UInt8(1)); g.append(UInt8(1))
+    # Points: (x0, y0) -> (x0, y1) -> (x1, y1) -> (x1, y0)
+    var w = x1 - x0
+    var h = y1 - y0
+    _put_i16_be(g, x0); _put_i16_be(g, 0); _put_i16_be(g, w); _put_i16_be(g, 0)
+    _put_i16_be(g, y0); _put_i16_be(g, h); _put_i16_be(g, 0); _put_i16_be(g, -h)
+    while (len(g) % 4) != 0:
+        g.append(UInt8(0))
+    return g^
+
+
+def _build_synthetic_colr_emoji_ttf() -> List[UInt8]:
+    """Builds a complete valid TrueType font binary with real `glyf` square outlines plus
+    `COLR` v0 and `CPAL` v0 tables so `SdfFont` can rasterize multi-layer color glyphs end-to-end."""
+    var num_glyphs = 4  # gid 0 (.notdef), gid 1 (outer square), gid 2 (inner square), gid 3 (color emoji)
+    var names = List[String]()
+    var blobs = List[List[UInt8]]()
+
+    # head (54B): upem=1000 at +18, indexToLocFormat=0 (short) at +50
+    var head = List[UInt8](length=54, fill=0)
+    head[18] = UInt8((1000 >> 8) & 0xFF); head[19] = UInt8(1000 & 0xFF)
+    names.append("head"); blobs.append(head^)
+
+    # hhea (36B): ascender=900, descender=-100, numberOfHMetrics=4
+    var hhea = List[UInt8](length=36, fill=0)
+    hhea[4] = UInt8((900 >> 8) & 0xFF); hhea[5] = UInt8(900 & 0xFF)
+    var du = (-100) & 0xFFFF
+    hhea[6] = UInt8((du >> 8) & 0xFF); hhea[7] = UInt8(du & 0xFF)
+    hhea[34] = 0; hhea[35] = UInt8(num_glyphs)
+    names.append("hhea"); blobs.append(hhea^)
+
+    # maxp
+    var maxp = List[UInt8]()
+    _put_u32_be(maxp, 0x00010000); _put_u16_be(maxp, num_glyphs)
+    names.append("maxp"); blobs.append(maxp^)
+
+    # cmap format 4: 'A'(65)->gid 1, 'B'(66)->gid 2, 'C'(67)->gid 3
+    var cmap = List[UInt8]()
+    _put_u16_be(cmap, 0); _put_u16_be(cmap, 1)
+    _put_u16_be(cmap, 3); _put_u16_be(cmap, 1); _put_u32_be(cmap, 12)
+    _put_u16_be(cmap, 4); _put_u16_be(cmap, 32); _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 4); _put_u16_be(cmap, 4); _put_u16_be(cmap, 1); _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 67); _put_u16_be(cmap, 0xFFFF)
+    _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 65); _put_u16_be(cmap, 0xFFFF)
+    _put_i16_be(cmap, -64); _put_u16_be(cmap, 1)
+    _put_u16_be(cmap, 0); _put_u16_be(cmap, 0)
+    names.append("cmap"); blobs.append(cmap^)
+
+    # hmtx: advance=1000, lsb matches each glyph's xMin so TrueType phantom-point shift preserves alignment
+    var hmtx = List[UInt8]()
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 0)    # gid 0 (.notdef)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 100)  # gid 1 (xMin=100)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 300)  # gid 2 (xMin=300)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 0)    # gid 3 (base color glyph)
+    names.append("hmtx"); blobs.append(hmtx^)
+
+    # glyf + loca (short format: offsets divided by 2)
+    var g1 = _build_square_glyf_record(100, 100, 900, 900)
+    var g2 = _build_square_glyf_record(300, 300, 700, 700)
+    var glyf = List[UInt8]()
+    var off0 = 0
+    var off1 = 0
+    for b in g1:
+        glyf.append(b)
+    var off2 = len(glyf)
+    for b in g2:
+        glyf.append(b)
+    var off3 = len(glyf)
+    var off4 = len(glyf)
+    var loca = List[UInt8]()
+    _put_u16_be(loca, off0 // 2)
+    _put_u16_be(loca, off1 // 2)
+    _put_u16_be(loca, off2 // 2)
+    _put_u16_be(loca, off3 // 2)
+    _put_u16_be(loca, off4 // 2)
+    names.append("loca"); blobs.append(loca^)
+    names.append("glyf"); blobs.append(glyf^)
+
+    # CPAL v0: 2 palettes x 2 entries (BGRA)
+    # Palette 0: entry 0 = Red (0, 0, 255, 255), entry 1 = Yellow (0, 220, 255, 255)
+    # Palette 1: entry 0 = Blue (255, 0, 0, 255), entry 1 = Green (0, 240, 0, 255)
+    var cpal = List[UInt8]()
+    var cpal_raw: List[Int] = [
+        0, 0, 0, 2, 0, 2, 0, 4, 0, 0, 0, 16, 0, 0, 0, 2,
+        0, 0, 255, 255, 0, 220, 255, 255,
+        255, 0, 0, 255, 0, 240, 0, 255,
+    ]
+    for b in cpal_raw:
+        cpal.append(UInt8(b))
+    names.append("CPAL"); blobs.append(cpal^)
+
+    # COLR v0: gid 3 -> layer 0 = gid 1 (palette entry 0), layer 1 = gid 2 (palette entry 1)
+    var colr = List[UInt8]()
+    var colr_raw: List[Int] = [
+        0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 20, 0, 2,
+        0, 3, 0, 0, 0, 2,
+        0, 1, 0, 0,
+        0, 2, 0, 1,
+    ]
+    for b in colr_raw:
+        colr.append(UInt8(b))
+    names.append("COLR"); blobs.append(colr^)
+
+    # Assemble sfnt binary
+    var n_tables = len(names)
+    var out = List[UInt8]()
+    _put_u32_be(out, 0x00010000)
+    _put_u16_be(out, n_tables); _put_u16_be(out, 0); _put_u16_be(out, 0); _put_u16_be(out, 0)
+    var cur = 12 + n_tables * 16
+    var offs = List[Int]()
+    for i in range(n_tables):
+        offs.append(cur)
+        var padded = (len(blobs[i]) + 3) & (~3)
+        cur += padded
+    for i in range(n_tables):
+        _put_tag(out, names[i])
+        _put_u32_be(out, 0)
+        _put_u32_be(out, offs[i])
+        _put_u32_be(out, len(blobs[i]))
+    for i in range(n_tables):
+        for b in blobs[i]:
+            out.append(b)
+        while (len(out) % 4) != 0:
+            out.append(UInt8(0))
+    return out^
+
+
+def test_pillar8_round7_mobile_emoji_a11y_ime_dualsense() raises:
+    # 1. Color Emoji (COLR v0 + CPAL) Premultiplied RGBA8 Rasterizer & Atlas Packing (`render/font.mojo`)
+    var ttf_bytes = _build_synthetic_colr_emoji_ttf()
+    var ttf = TrueTypeFont()
+    assert_true(ttf.load_bytes(ttf_bytes^), "Synthetic COLR/CPAL TTF must load cleanly")
+    assert_true(ttf.has_colr_table())
+
+    var cfont = SdfFont()
+    cfont.valid = True
+    cfont.bake_px = Float32(32.0)
+    cfont.spread = Float32(4.0)
+    cfont.source = ttf^
+    cfont.has_source = True
+    assert_true(cfont.has_color_glyph(67), "'C' (gid 3) must report has_color_glyph == True")
+    assert_false(cfont.has_color_glyph(65), "'A' (gid 1) has no COLR record and must report False")
+
+    var bmp0 = cfont.bake_color_glyph_rgba(67, palette_idx=0)
+    assert_true(bmp0.w >= 20 and bmp0.h >= 20, "Color emoji bitmap must have valid dimensions")
+    assert_equal(len(bmp0.rgba8), bmp0.w * bmp0.h * 4)
+    # Center pixel sits inside both layers -> top layer (Yellow: R=255, G=220, B=0, A=255)
+    var center0 = bmp0.pixel_rgba(bmp0.w // 2, bmp0.h // 2)
+    assert_true(Int(center0[0]) >= 240 and Int(center0[1]) >= 200 and Int(center0[2]) <= 15 and Int(center0[3]) >= 240)
+    # Outer ring pixel (inside layer 0 red square, outside inner layer 1 square) -> Red (R=255, G=0, B=0, A=255)
+    var edge0 = bmp0.pixel_rgba(bmp0.w // 2, 5)
+    assert_true(Int(edge0[0]) >= 240 and Int(edge0[1]) <= 20 and Int(edge0[2]) <= 20 and Int(edge0[3]) >= 240)
+
+    # Palette 1 flips layer colors to Blue outer + Green center
+    var bmp1 = cfont.bake_color_glyph_rgba(67, palette_idx=1)
+    var center1 = bmp1.pixel_rgba(bmp1.w // 2, bmp1.h // 2)
+    var edge1 = bmp1.pixel_rgba(bmp1.w // 2, 5)
+    assert_true(Int(center1[1]) >= 220 and Int(center1[0]) <= 20)
+    assert_true(Int(edge1[2]) >= 240 and Int(edge1[0]) <= 20)
+
+    # Pack into SdfFont.color_atlas_rgba8 & verify dirty-rect tracking
+    var cg_idx = cfont.ensure_color_glyph(67, palette_idx=0)
+    assert_equal(cg_idx, 0)
+    assert_true(cfont.color_atlas_is_dirty(), "Packing a color glyph must mark color atlas dirty")
+    assert_true(cfont.color_dirty_y1 > cfont.color_dirty_y0)
+    assert_true(cfont.color_atlas_version >= UInt64(1))
+    var cg = cfont.color_glyphs[cg_idx]
+    var atlas_center = cfont.color_texel_rgba(cg.x + cg.w // 2, cg.y + cg.h // 2)
+    assert_equal(Int(atlas_center[0]), Int(center0[0]))
+    assert_equal(Int(atlas_center[1]), Int(center0[1]))
+    assert_equal(Int(atlas_center[3]), Int(center0[3]))
+    cfont.mark_color_atlas_clean()
+    assert_false(cfont.color_atlas_is_dirty())
+    assert_equal(cfont.ensure_color_glyph(67, palette_idx=0), 0, "Repeated ensure_color_glyph must hit cache")
+
+    # 2. UiContext Auto-Population of Persistent A11yTree & Focus Sync (`ui/context.mojo`, `platform/speech.mojo`)
+    var a_ui = UiContext()
+    var a_in = InputState()
+    var cb_val = True
+    var sl_val = Float32(0.75)
+    var tg_val = True
+    var ti_val = String("Alice")
+    var ta_val = String("Hello\nWorld")
+
+    a_ui.begin_frame(a_in, Float32(800.0), Float32(600.0))
+    _ = a_ui.button("play_btn", "Play", Float32(120.0), Float32(28.0))
+    var play_id = a_ui.last_item_id
+    _ = a_ui.checkbox("vsync_cb", "VSync", cb_val)
+    var vsync_id = a_ui.last_item_id
+    _ = a_ui.slider_float("vol_sl", "Volume", sl_val, Float32(0.0), Float32(1.0), Float32(200.0))
+    var vol_id = a_ui.last_item_id
+    _ = a_ui.toggle_switch("hdr_tg", "HDR", tg_val, Float32(200.0))
+    var hdr_id = a_ui.last_item_id
+    _ = a_ui.text_input("player_name", ti_val, Float32(180.0), "Name")
+    var ti_id = a_ui.last_item_id
+    _ = a_ui.text_area("bio_area", ta_val, Float32(200.0), Float32(64.0), "Bio")
+    var ta_id = a_ui.last_item_id
+    a_ui.end_frame()
+
+    assert_equal(a_ui.a11y_tree.node_count(), 6, "All 6 interactive widgets must auto-populate UiContext.a11y_tree")
+    var n_play = a_ui.a11y_tree.get_node(play_id)
+    assert_true(Bool(n_play) and n_play.value().role == A11Y_ROLE_BUTTON and n_play.value().name == "Play")
+    var n_cb = a_ui.a11y_tree.get_node(vsync_id)
+    assert_true(Bool(n_cb) and n_cb.value().role == A11Y_ROLE_CHECKBOX and n_cb.value().checked)
+    var n_sl = a_ui.a11y_tree.get_node(vol_id)
+    assert_true(Bool(n_sl) and n_sl.value().role == A11Y_ROLE_SLIDER and n_sl.value().value == "0.75")
+    var n_tg = a_ui.a11y_tree.get_node(hdr_id)
+    assert_true(Bool(n_tg) and n_tg.value().role == A11Y_ROLE_TOGGLE and n_tg.value().checked)
+    var n_ti = a_ui.a11y_tree.get_node(ti_id)
+    assert_true(Bool(n_ti) and n_ti.value().role == A11Y_ROLE_TEXT_INPUT and n_ti.value().value == "Alice")
+    var n_ta = a_ui.a11y_tree.get_node(ta_id)
+    assert_true(Bool(n_ta) and n_ta.value().role == A11Y_ROLE_TEXT_INPUT and n_ta.value().value == "Hello\nWorld")
+
+    # Focus sync & rich screen-reader narration via SpeechQueueResource
+    a_ui._set_focused(vsync_id)
+    assert_equal(a_ui.a11y_tree.focused_id, vsync_id)
+    var sq_a11y = SpeechQueueResource(prefer_atspi2=False, allow_atspi2=False)
+    assert_true(narrate_ui_focus(sq_a11y, a_ui) > 0)
+    assert_equal(sq_a11y.a11y_tree.node_count(), 6, "SpeechQueueResource must sync embedded UiContext.a11y_tree")
+    assert_true(sq_a11y.last_focus_label.find("VSync, checkbox, checked") >= 0)
+    # Next frame clears and rebuilds cleanly
+    a_ui.begin_frame(a_in, Float32(800.0), Float32(600.0))
+    _ = a_ui.button("only_btn", "Only", Float32(100.0), Float32(28.0))
+    a_ui.end_frame()
+    assert_equal(a_ui.a11y_tree.node_count(), 1, "begin_frame() must clear and rebuild a11y_tree cleanly")
+
+    # 3. macOS NSTextInputClient ObjC Method Selectors & Heap-Pinned IME Bridge (`platform/macos_window.mojo`)
+    var ime_sels = macos_ime_required_selectors()
+    assert_equal(len(ime_sels), 7)
+    assert_equal(ime_sels[0], "hasMarkedText")
+    assert_equal(ime_sels[3], "firstRectForCharacterRange:actualRange:")
+    assert_equal(ime_sels[4], "setMarkedText:selectedRange:replacementRange:")
+    assert_equal(ime_sels[5], "insertText:replacementRange:")
+    assert_equal(ime_sels[6], "unmarkText")
+
+    var cwin = CocoaWindow()
+    cwin.width = 1280
+    cwin.height = 720
+    var ime_st = cwin.ensure_ime_state_bridge()
+    assert_true(ime_st != 0)
+    cwin.set_text_input(True, Float32(140.0), Float32(220.0), Float32(2.0), Float32(18.0))
+    var frect = macos_ime_state_first_rect(ime_st)
+    assert_true(abs(frect.x - 140.0) < 0.01 and abs(frect.height - 18.0) < 0.01)
+
+    var mac_in = InputState()
+    macos_ime_state_write_marked(ime_st, "nihon", 5, 0)
+    assert_true(macos_ime_state_has_marked(ime_st))
+    assert_equal(macos_ime_state_marked_range(ime_st).length, UInt64(5))
+    assert_true(cwin.drain_ime_bridge(mac_in))
+    assert_equal(mac_in.ime_preedit, "nihon")
+
+    macos_ime_state_write_insert(ime_st, "日本")
+    assert_false(macos_ime_state_has_marked(ime_st))
+    assert_equal(macos_ime_state_marked_range(ime_st).location, NS_NOT_FOUND)
+    assert_true(cwin.drain_ime_bridge(mac_in))
+    assert_equal(mac_in.ime_commit, "日本")
+
+    macos_ime_state_write_marked(ime_st, "ka", 2, 0)
+    _ = cwin.drain_ime_bridge(mac_in)
+    macos_ime_state_write_unmark(ime_st)
+    assert_true(cwin.drain_ime_bridge(mac_in))
+    assert_equal(mac_in.ime_preedit, "")
+    cwin.shutdown()
+
+    # 4. Cross-OS DualSense Adaptive Triggers (All 7 Modes) + Lightbar/Player LEDs + BT CRC32 (`input/hidraw.mojo`)
+    var l_vib = DualSenseTriggerEffect.vibration(Float32(0.2), Float32(0.8), Float32(35.0))
+    var r_bow = DualSenseTriggerEffect.bow(Float32(0.2), Float32(0.75), Float32(0.9), Float32(0.6))
+    var leds = DualSenseLedConfig.rgb(UInt8(24), UInt8(160), UInt8(255), DualSenseLedConfig.player_led_pattern(0), True, UInt8(1))
+    var usb_pkt = pack_dualsense_adaptive_triggers_report(l_vib, r_bow, Float32(0.4), Float32(0.7), leds, bluetooth=False)
+    assert_equal(len(usb_pkt), 48)
+    assert_equal(usb_pkt[0], UInt8(0x02))
+    assert_true((usb_pkt[2] & DS_FLAG1_LIGHTBAR) != 0 and (usb_pkt[2] & DS_FLAG1_PLAYER_LEDS) != 0)
+    assert_equal(usb_pkt[1 + 10], DS_TRIG_MODE_BOW)
+    assert_equal(usb_pkt[1 + 21], DS_TRIG_MODE_VIBRATION)
+    assert_equal(usb_pkt[1 + 24], UInt8(35))
+    assert_equal(usb_pkt[1 + 43], UInt8(0x04))  # P1 center LED
+    assert_equal(usb_pkt[1 + 44], UInt8(24))
+    assert_equal(usb_pkt[1 + 45], UInt8(160))
+    assert_equal(usb_pkt[1 + 46], UInt8(255))
+
+    var l_slope = DualSenseTriggerEffect.slope_feedback(Float32(0.1), Float32(0.9), Float32(0.2), Float32(1.0))
+    var r_gallop = DualSenseTriggerEffect.gallop(Float32(0.2), Float32(0.8), Float32(0.25), Float32(0.75), Float32(18.0))
+    var bt_pkt = pack_dualsense_adaptive_triggers_report(l_slope, r_gallop, Float32(0.2), Float32(0.5), leds, bluetooth=True)
+    assert_equal(len(bt_pkt), 78)
+    assert_equal(bt_pkt[0], UInt8(0x31))
+    assert_equal(bt_pkt[2 + 10], DS_TRIG_MODE_GALLOP)
+    assert_equal(bt_pkt[2 + 14], UInt8(18))
+    assert_equal(bt_pkt[2 + 21], DS_TRIG_MODE_SLOPE_FEEDBACK)
+    assert_true(bt_pkt[2 + 22] != UInt8(0), "SLOPE_FEEDBACK must set active 10-zone bitmask")
+    assert_true(verify_dualsense_bt_crc32(bt_pkt), "Bluetooth 0x31 report must carry valid IEEE 802.3 0xA2-seeded CRC-32")
+
+    var bt_corrupt = bt_pkt.copy()
+    bt_corrupt[15] ^= UInt8(0xFF)
+    assert_false(verify_dualsense_bt_crc32(bt_corrupt), "Corrupted BT report must fail CRC-32 verification")
+
+    var sec_pkt = pack_dualsense_adaptive_triggers_report(
+        DualSenseTriggerEffect.section(Float32(0.2), Float32(0.6), Float32(0.85)),
+        DualSenseTriggerEffect.off(),
+        bluetooth=False,
+    )
+    assert_equal(sec_pkt[1 + 10], DS_TRIG_MODE_OFF)
+    assert_equal(sec_pkt[1 + 21], DS_TRIG_MODE_SECTION)
+    var win_bt = frame_dualsense_hid_report(bt_pkt, HID_TRANSPORT_WIN32_HID, bluetooth=True)
+    var mac_bt = frame_dualsense_hid_report(bt_pkt, HID_TRANSPORT_MACOS_IOHID, bluetooth=True)
+    var lin_usb = frame_dualsense_hid_report(usb_pkt, HID_TRANSPORT_LINUX_HIDRAW, bluetooth=False)
+    assert_true(len(win_bt) == 78 and verify_dualsense_bt_crc32(win_bt))
+    assert_true(len(mac_bt) == 78 and verify_dualsense_bt_crc32(mac_bt))
+    assert_true(len(lin_usb) == 48 and lin_usb[0] == UInt8(0x02))
+
+    # 5. Native Mobile Host Scaffolds (`templates/mobile/{android,ios}/*`)
+    var kt = String(unsafe_from_utf8=read_bytes("templates/mobile/android/FlintActivity.kt"))
+    assert_true(kt.find("NativeActivity") >= 0)
+    assert_true(kt.find("WindowInsetsCompat") >= 0)
+    assert_true(kt.find("flint_android_on_window_insets_ime") >= 0)
+    assert_true(kt.find("flint_android_on_audio_focus_change") >= 0)
+    assert_true(kt.find("flint_android_on_ime_text_commit") >= 0)
+    assert_true(kt.find("flint_android_on_ime_delete_backward") >= 0)
+    var manifest = String(unsafe_from_utf8=read_bytes("templates/mobile/android/AndroidManifest.xml"))
+    assert_true(manifest.find("FlintActivity") >= 0 and manifest.find("android.hardware.vulkan") >= 0)
+    var gradle = String(unsafe_from_utf8=read_bytes("templates/mobile/android/build.gradle.kts"))
+    assert_true(gradle.find("com.android.application") >= 0 and gradle.find("arm64-v8a") >= 0)
+    var swift = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/FlintViewController.swift"))
+    assert_true(swift.find("CAMetalLayer") >= 0 and swift.find("UIKeyInput") >= 0 and swift.find("UITextInput") >= 0)
+    assert_true(swift.find("AVAudioSession.interruptionNotification") >= 0 and swift.find("UIWindowScene") >= 0)
+    var plist = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/Info.plist"))
+    assert_true(plist.find("UIApplicationSceneManifest") >= 0 and plist.find("CADisableMinimumFrameDurationOnPhone") >= 0)
+
+    print("[PASS] Pillar 8: Round 7 Mobile Scaffolds, COLR/CPAL Emoji RGBA, Auto-A11yTree, macOS IME & DualSense")
+
+
 def main() raises:
     test_pillar1_offscreen_quadview_and_box_picking()
     test_pillar2_studio_shell_lsp_pty_curves_coop()
@@ -1886,4 +2255,5 @@ def main() raises:
     test_pillar5_concurrent_authenticated_agent_theatre()
     test_pillar6_wave2a_authoring_cutover()
     test_pillar7_pod4_platform_ui_text_input()
-    print("=== ALL 7 FLINT V6 W2 STUDIO/UI/I18N/AGENT/POD4 PILLARS PASSED ===")
+    test_pillar8_round7_mobile_emoji_a11y_ime_dualsense()
+    print("=== ALL 8 FLINT V6 W2 STUDIO/UI/I18N/AGENT/POD4/ROUND7 PILLARS PASSED ===")
