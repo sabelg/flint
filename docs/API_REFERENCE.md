@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 811 |
-| Documented Modules | 809 / 811 (99.8%) |
-| Public `struct` Types | 2548 |
+| Mojo Modules (`.mojo`) | 812 |
+| Documented Modules | 810 / 812 (99.8%) |
+| Public `struct` Types | 2561 |
 | Public `trait` Interfaces | 27 |
-| Public Top-Level `def` Functions | 5670 |
-| Public Struct/Trait Methods | 11698 |
-| Public `comptime` Constants | 8744 |
+| Public Top-Level `def` Functions | 5710 |
+| Public Struct/Trait Methods | 11769 |
+| Public `comptime` Constants | 8796 |
 
 ## Subpackage Index
 
@@ -21,35 +21,35 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
 | [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
-| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 1 | 43 | 152 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
-| [`flint.assets`](#package-flintassets) | 44 | 97.7% | 148 | 1 | 379 | 285 | Flint v5 Assets Package (`flint.assets`). |
+| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 1 | 43 | 155 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
+| [`flint.assets`](#package-flintassets) | 44 | 97.7% | 149 | 1 | 379 | 285 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 25 | 100.0% | 145 | 0 | 135 | 502 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
-| [`flint.core`](#package-flintcore) | 24 | 100.0% | 78 | 1 | 390 | 593 | The safety anchor: one fixed-address mapping the log, the crash handler and |
+| [`flint.core`](#package-flintcore) | 24 | 100.0% | 81 | 1 | 395 | 600 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
 | [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 47 | 1 | 111 | 219 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
 | [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 2 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
-| [`flint.input`](#package-flintinput) | 5 | 100.0% | 21 | 0 | 14 | 104 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
+| [`flint.input`](#package-flintinput) | 5 | 100.0% | 23 | 0 | 17 | 114 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 164 | 100.0% | 308 | 3 | 728 | 711 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
+| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 730 | 712 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
-| [`flint.net`](#package-flintnet) | 22 | 100.0% | 131 | 5 | 114 | 379 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
+| [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 386 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 161 | 0 | 198 | 258 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 127 | 3 | 445 | 1388 | Radeon shader assembler and compute command builder. |
+| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 128 | 3 | 453 | 1390 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 62 | 100.0% | 170 | 1 | 434 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 130 | 100.0% | 345 | 3 | 1257 | 1831 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1264 | 1849 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 42 | 1 | 155 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
-| [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 545 | 736 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
+| [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
 | [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 90 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 13 | 100.0% | 57 | 0 | 86 | 299 | Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`). |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
-| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 13 | 65 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
+| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 17 | 65 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
 
 <a id="package-flintai"></a>
 ## Package: `flint.ai`
@@ -354,7 +354,7 @@ Reduce synchronized baked keys and verify world-space error on the skinned rig.
 
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
 
-**Stats:** 8 modules (100.0% documented), 56 structs, 1 traits, 43 functions, 152 comptimes.
+**Stats:** 8 modules (100.0% documented), 56 structs, 1 traits, 43 functions, 155 comptimes.
 
 ### `flint.app` ([`src/flint/app/__init__.mojo`](../src/flint/app/__init__.mojo))
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
@@ -387,7 +387,7 @@ Flint v5 `<300 ms` Gameplay `.so` Hot-Reload Host & C-ABI Bridge (`flint.app.hot
 Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.app.mod_sandbox`).
 - **Structs (14):** `ModInstr`, `ModUiLabelCmd`, `ModEventRecord`, `ModManifest`, `ModProgram` (2m), `WasmVal` (11m), `WasmFuncType`, `WasmImport`, `WasmGlobalDef`, `WasmDataSegment`, `WasmElementSegment`, `WasmFuncBody`, `WasmModule` (1m), `ModSandboxVm` (17m)
 - **Functions (9):** `sign_flmod_manifest`, `verify_flmod_manifest`, `ed25519_public_key_from_seed`, `ed25519_sign`, `ed25519_verify`, `sign_flmod_manifest_ed25519`, `verify_flmod_manifest_ed25519`, `encode_flmod_package`, `decode_flmod_package`
-- **Comptimes (90):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
+- **Comptimes (93):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_ELEM_MODE_ACTIVE`, `WASM_ELEM_MODE_PASSIVE`, `WASM_ELEM_MODE_DECLARATIVE`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
 
 ### `flint.app.settings` ([`src/flint/app/settings.mojo`](../src/flint/app/settings.mojo))
 Player settings for Flint games (`flint.app.settings`).
@@ -405,7 +405,7 @@ Flint v5 Window Plugin (`flint.app.window_plugin`).
 
 Flint v5 Assets Package (`flint.assets`).
 
-**Stats:** 44 modules (97.7% documented), 148 structs, 1 traits, 379 functions, 285 comptimes.
+**Stats:** 44 modules (97.7% documented), 149 structs, 1 traits, 379 functions, 285 comptimes.
 
 ### `flint.assets` ([`src/flint/assets/__init__.mojo`](../src/flint/assets/__init__.mojo))
 Flint v5 Assets Package (`flint.assets`).
@@ -591,7 +591,7 @@ Skin-Aware QEM Retopology & High-to-Low-Poly Ray-Cage Texture Baking (`flint.ass
 
 ### `flint.assets.server` ([`src/flint/assets/server.mojo`](../src/flint/assets/server.mojo))
 Flint v5 Async `AssetServer`: Persistent `.flpk` v3 Mounts, Generational Arenas, Budgeted Mip Streaming & Live Hot-Reload (`server.mojo`).
-- **Structs (8):** `RawBytesAsset` (2m), `CookedMeshAsset` (2m), `CookedTextureAsset` (2m), `CookedHdrAsset` (2m), `CookedFontAsset` (2m), `CookedAudioAsset` (2m), `TypedAssetStorage` (28m), `AssetServer` (44m)
+- **Structs (9):** `PendingVramMipRelease`, `RawBytesAsset` (2m), `CookedMeshAsset` (2m), `CookedTextureAsset` (2m), `CookedHdrAsset` (2m), `CookedFontAsset` (2m), `CookedAudioAsset` (2m), `TypedAssetStorage` (28m), `AssetServer` (46m)
 - **Comptimes (5):** `ASSET_STATE_UNLOADED`, `ASSET_STATE_LOADING`, `ASSET_STATE_READY`, `ASSET_STATE_FAILED`, `AssetEvictCallback`
 
 ### `flint.assets.sfm_io` ([`src/flint/assets/sfm_io.mojo`](../src/flint/assets/sfm_io.mojo))
@@ -820,7 +820,7 @@ Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint
 
 The safety anchor: one fixed-address mapping the log, the crash handler and
 
-**Stats:** 24 modules (100.0% documented), 78 structs, 1 traits, 390 functions, 593 comptimes.
+**Stats:** 24 modules (100.0% documented), 81 structs, 1 traits, 395 functions, 600 comptimes.
 
 ### `flint.core.anchor` ([`src/flint/core/anchor.mojo`](../src/flint/core/anchor.mojo))
 The safety anchor: one fixed-address mapping the log, the crash handler and
@@ -917,9 +917,9 @@ A per-frame timeline: scoped CPU timers, GPU timestamps, a trace file.
 
 ### `flint.core.replay` ([`src/flint/core/replay.mojo`](../src/flint/core/replay.mojo))
 Input recording, headless replay and per-tick state checksums.
-- **Structs (5):** `Fnv64` (6m), `ByteReader` (6m), `ReplayBlob`, `ReplayHeader`, `DevRecord`
-- **Functions (21):** `section_name`, `float_bits`, `bits_float`, `put_u32`, `put_u64`, `put_bits`, `write_input`, `read_input`, `release_replay_pads`, `encode_header`, `encode_checks`, `decode_header`, `encode_dev_record`, `word_at`, `is_dev_record_at`, `read_dev_record`, `take_dev_records`, `skip_dev_records`, `count_ticks`, `tick_offsets`, `is_crash_tick`
-- **Comptimes (23):** `REPLAY_VERSION`, `REPLAY_OLDEST_VERSION`, `REPLAY_PAD_FD`, `KEY_COUNT`, `PAD_AXES`, `CHECK_SECTIONS`, `SECTION_PLAYER`, `SECTION_CAMERA`, `SECTION_ENEMIES`, `SECTION_BODIES`, `SECTION_TERRAIN`, `SECTION_OBJECTS`, `SECTION_PROGRESSION`, `SECTION_FLOW`, `PAD_BYTES`, `INPUT_BYTES`, `TICK_BYTES`, `DEV_MAGIC`, `DEV_PAYLOAD_BYTES`, `DEV_TUNES`, `DEV_TELEPORT`, `DEV_MARK`, `DEV_DEMO`
+- **Structs (8):** `Fnv64` (6m), `ByteReader` (6m), `ReplayBlob`, `ReplayHeader`, `DevRecord`, `ReplayTickChecksum`, `ReplayTickTrace` (2m), `ReplayDivergenceReport`
+- **Functions (26):** `section_name`, `float_bits`, `bits_float`, `put_u32`, `put_u64`, `put_bits`, `write_input`, `read_input`, `release_replay_pads`, `encode_header`, `encode_checks`, `decode_header`, `encode_dev_record`, `word_at`, `is_dev_record_at`, `read_dev_record`, `take_dev_records`, `skip_dev_records`, `count_ticks`, `tick_offsets`, `is_crash_tick`, `compute_replay_tick_combined_hash`, `bisect_replay_divergence`, `bisect_replay_divergence`, `verify_deterministic_replay_traces`, `verify_deterministic_replay_traces`
+- **Comptimes (30):** `REPLAY_VERSION`, `REPLAY_OLDEST_VERSION`, `REPLAY_PAD_FD`, `KEY_COUNT`, `PAD_AXES`, `CHECK_SECTIONS`, `SECTION_PLAYER`, `SECTION_CAMERA`, `SECTION_ENEMIES`, `SECTION_BODIES`, `SECTION_TERRAIN`, `SECTION_OBJECTS`, `SECTION_PROGRESSION`, `SECTION_FLOW`, `PAD_BYTES`, `INPUT_BYTES`, `TICK_BYTES`, `DEV_MAGIC`, `DEV_PAYLOAD_BYTES`, `DEV_TUNES`, `DEV_TELEPORT`, `DEV_MARK`, `DEV_DEMO`, `REPLAY_DELTA_NONE`, `REPLAY_DELTA_ECS`, `REPLAY_DELTA_PHYSICS`, `REPLAY_DELTA_AI`, `REPLAY_DELTA_AUDIO`, `REPLAY_DELTA_TICK_INDEX`, `REPLAY_DELTA_LENGTH`
 
 ### `flint.core.rng` ([`src/flint/core/rng.mojo`](../src/flint/core/rng.mojo))
 Deterministic seeded random numbers (`flint.core.rng`).
@@ -1133,7 +1133,7 @@ Flint v5 Action-RPG Gameplay Plugin & Destruction Render/Audio/Nav Bridge (`flin
 
 `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`.
 
-**Stats:** 5 modules (100.0% documented), 21 structs, 0 traits, 14 functions, 104 comptimes.
+**Stats:** 5 modules (100.0% documented), 23 structs, 0 traits, 17 functions, 114 comptimes.
 
 ### `flint.input` ([`src/flint/input/__init__.mojo`](../src/flint/input/__init__.mojo))
 `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`.
@@ -1146,9 +1146,9 @@ Pure-Mojo Linux `/dev/input/event*` Evdev Gamepad, `EVIOCGABS` Calibration, `ino
 
 ### `flint.input.hidraw` ([`src/flint/input/hidraw.mojo`](../src/flint/input/hidraw.mojo))
 Pure-Mojo Linux `/dev/hidraw*` HID Controller Driver & GameControllerDB Parser (`flint.input.hidraw`).
-- **Structs (5):** `GameControllerDbEntry`, `GameControllerDb` (4m), `HidrawDevice` (5m), `HidrawHub` (9m), `HidrawHubResource`
-- **Functions (9):** `format_sdl_guid`, `parse_gamecontrollerdb_line`, `classify_hid_protocol`, `parse_dualsense_input_report`, `parse_switch_pro_input_report`, `dualsense_bt_crc32`, `pack_dualsense_adaptive_triggers_report`, `pair_slot_for_device`, `evdev_device_signature`
-- **Comptimes (21):** `HIDIOCGRAWINFO`, `HIDIOCGRAWNAME_128`, `VID_SONY`, `PID_DUALSHOCK4_V1`, `PID_DUALSHOCK4_V2`, `PID_DUALSENSE`, `PID_DUALSENSE_EDGE`, `VID_NINTENDO`, `PID_SWITCH_PRO`, `VID_MICROSOFT`, `PID_XBOX_SERIES`, `VID_VALVE`, `PID_STEAM_DECK`, `HID_PROTO_UNKNOWN`, `HID_PROTO_DUALSENSE`, `HID_PROTO_DUALSHOCK4`, `HID_PROTO_SWITCH_PRO`, `HID_PROTO_GENERIC`, `DS_TRIG_MODE_OFF`, `DS_TRIG_MODE_CONTINUOUS`, `DS_TRIG_MODE_SECTION`
+- **Structs (7):** `GameControllerDbEntry`, `GameControllerDb` (4m), `DualSenseTriggerEffect` (7m), `DualSenseLedConfig` (2m), `HidrawDevice` (5m), `HidrawHub` (9m), `HidrawHubResource`
+- **Functions (12):** `format_sdl_guid`, `parse_gamecontrollerdb_line`, `classify_hid_protocol`, `parse_dualsense_input_report`, `parse_switch_pro_input_report`, `dualsense_bt_crc32`, `verify_dualsense_bt_crc32`, `pack_dualsense_adaptive_triggers_report`, `pack_dualsense_adaptive_triggers_report`, `frame_dualsense_hid_report`, `pair_slot_for_device`, `evdev_device_signature`
+- **Comptimes (31):** `HIDIOCGRAWINFO`, `HIDIOCGRAWNAME_128`, `VID_SONY`, `PID_DUALSHOCK4_V1`, `PID_DUALSHOCK4_V2`, `PID_DUALSENSE`, `PID_DUALSENSE_EDGE`, `VID_NINTENDO`, `PID_SWITCH_PRO`, `VID_MICROSOFT`, `PID_XBOX_SERIES`, `VID_VALVE`, `PID_STEAM_DECK`, `HID_PROTO_UNKNOWN`, `HID_PROTO_DUALSENSE`, `HID_PROTO_DUALSHOCK4`, `HID_PROTO_SWITCH_PRO`, `HID_PROTO_GENERIC`, `DS_TRIG_MODE_OFF`, `DS_TRIG_MODE_CONTINUOUS`, `DS_TRIG_MODE_SECTION`, `DS_TRIG_MODE_VIBRATION`, `DS_TRIG_MODE_SLOPE_FEEDBACK`, `DS_TRIG_MODE_BOW`, `DS_TRIG_MODE_GALLOP`, `DS_FLAG1_MUTE_LED`, `DS_FLAG1_LIGHTBAR`, `DS_FLAG1_PLAYER_LEDS`, `HID_TRANSPORT_LINUX_HIDRAW`, `HID_TRANSPORT_WIN32_HID`, `HID_TRANSPORT_MACOS_IOHID`
 
 ### `flint.input.input_map` ([`src/flint/input/input_map.mojo`](../src/flint/input/input_map.mojo))
 Context-Stacked Declarative `InputMap`, Deadzone Curves, Chords, Jump Buffer, Coyote Time & Lockstep Packing (`flint.input.input_map`).
@@ -1181,7 +1181,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
 
-**Stats:** 164 modules (100.0% documented), 308 structs, 3 traits, 728 functions, 711 comptimes.
+**Stats:** 164 modules (100.0% documented), 311 structs, 3 traits, 730 functions, 712 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
@@ -1519,8 +1519,9 @@ Modern decoder-only transformer with a KV cache (`flint.ml.llm.model`).
 
 ### `flint.ml.llm.npc` ([`src/flint/ml/llm/npc.mojo`](../src/flint/ml/llm/npc.mojo))
 An LLM that drives a BehaviorTree (`flint.ml.llm.npc`).
-- **Structs (5):** `NpcAction`, `NpcDecision`, `NpcBrain` (5m), `NpcPromptRequest`, `NpcBrainQueue` (7m)
-- **Comptimes (4):** `NPC_REQ_PENDING`, `NPC_REQ_STREAMING`, `NPC_REQ_DONE`, `NPC_REQ_CANCELLED`
+- **Structs (8):** `NpcAction`, `NpcDecision`, `NpcBrain` (5m), `NpcPromptRequest`, `NpcBrainQueue` (7m), `NpcDialogueComponent` (3m), `NpcDialogueQueueResource` (7m), `NpcDialogueStepStats`
+- **Functions (2):** `step_npc_dialogue_system`, `step_npc_dialogue_system`
+- **Comptimes (5):** `NPC_REQ_PENDING`, `NPC_REQ_STREAMING`, `NPC_REQ_DONE`, `NPC_REQ_CANCELLED`, `NpcBrainComponent`
 
 ### `flint.ml.llm.quant` ([`src/flint/ml/llm/quant.mojo`](../src/flint/ml/llm/quant.mojo))
 Weight-only quantised matrices and their CPU kernels (`flint.ml.llm.quant`).
@@ -2070,7 +2071,7 @@ Dynamic Streaming Destruction NavMesh Tile Cache (`flint.nav.streaming_cache`, v
 
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
 
-**Stats:** 22 modules (100.0% documented), 131 structs, 5 traits, 114 functions, 379 comptimes.
+**Stats:** 23 modules (100.0% documented), 131 structs, 5 traits, 125 functions, 386 comptimes.
 
 ### `flint.net` ([`src/flint/net/__init__.mojo`](../src/flint/net/__init__.mojo))
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
@@ -2127,10 +2128,15 @@ Party-Preserving Skill/Region Matchmaking Queue (`flint.net.matchmaking`).
 - **Functions (1):** `provision_room_from_match`
 - **Comptimes (5):** `MATCHMAKING_MAX_TEAM_SIZE`, `MATCHMAKING_MAX_QUEUE_TICKETS`, `MATCHMAKING_MAX_REGION_BYTES`, `MATCHMAKING_MAX_ABS_MMR`, `MATCHMAKING_DEFAULT_MAX_ENQUEUES_PER_SEC`
 
+### `flint.net.p256` ([`src/flint/net/p256.mojo`](../src/flint/net/p256.mojo))
+100% Pure-Mojo NIST P-256 (`secp256r1` / `prime256v1`) ECDHE & ECDSA-SHA256 (`flint.net.p256`).
+- **Functions (9):** `p256_validate_point`, `p256_generate_private`, `p256_public_key`, `p256_ecdh`, `p256_rfc6979_nonce`, `p256_ecdsa_sign_der`, `p256_ecdsa_verify_der`, `p256_ecdsa_sign_message_der`, `p256_ecdsa_verify_message_der`
+- **Comptimes (2):** `P256_SCALAR_BYTES`, `P256_PUBLIC_BYTES`
+
 ### `flint.net.plugin` ([`src/flint/net/plugin.mojo`](../src/flint/net/plugin.mojo))
 Flint v5 Networking Plugin & ECS Component Schemas (`flint.net.plugin`).
 - **Traits (1):** `NetPodComponent`
-- **Structs (18):** `NetRpcMessage`, `NetConfigResource`, `NetReplicationResource` (12m), `ShardLoadMetric` (2m), `NetTransportResource` (27m), `NetHubResource`, `RollbackSessionResource`, `RollbackStepInputBuffer` (5m), `ReplicationGraphResource` (4m), `RollbackStepEntry`, `RollbackDriverResource` (15m), `PredictionResource` (7m), `NetworkIdentityComponent` (4m), `ReplicationComponent` (4m), `RollbackInputComponent` (4m), `NetPlugin` (1m), `NetRollbackPlugin` (1m), `PredictionPlugin` (1m)
+- **Structs (18):** `NetRpcMessage`, `NetConfigResource`, `NetReplicationResource` (12m), `ShardLoadMetric` (2m), `NetTransportResource` (28m), `NetHubResource`, `RollbackSessionResource`, `RollbackStepInputBuffer` (5m), `ReplicationGraphResource` (4m), `RollbackStepEntry`, `RollbackDriverResource` (15m), `PredictionResource` (7m), `NetworkIdentityComponent` (4m), `ReplicationComponent` (4m), `RollbackInputComponent` (4m), `NetPlugin` (1m), `NetRollbackPlugin` (1m), `PredictionPlugin` (1m)
 - **Functions (6):** `default_net_spawn`, `net_peer_id_for_client`, `pop_client_input_as`, `register_net_pod_component`, `register_net_components`, `register_net_codecs`
 - **Comptimes (17):** `NET_MODE_OFFLINE`, `NET_MODE_SERVER`, `NET_MODE_CLIENT`, `NET_MODE_VIRTUAL`, `NET_AUTHORITY_SERVER`, `NET_AUTHORITY_CLIENT`, `NET_AUTHORITY_SHARED`, `NET_INPUT_RING`, `NET_SERVER_INPUT_QUEUE`, `NET_INPUT_MAX_BYTES`, `NET_RPC_TARGET_NONE`, `NET_PEER_ALL`, `NetSpawnFn`, `NetPodEncodeFn`, `NetPodDecodeFn`, `RollbackBindInputFn`, `PredictionPhysicsRestepFn`
 
@@ -2195,9 +2201,9 @@ Pure-Mojo Spatial VOIP Codec (IMA-ADPCM 4:1), VAD & Jitter Buffer (`flint.net.vo
 
 ### `flint.net.ws_transport` ([`src/flint/net/ws_transport.mojo`](../src/flint/net/ws_transport.mojo))
 Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`flint.net.ws_transport`).
-- **Structs (9):** `WsHandshakeRequest`, `WsDecodedFrame`, `WsTransport` (14m), `WebBridgeGateway` (8m), `Tls13Session` (4m), `SctpPacket` (7m), `DtlsReplayWindow` (3m), `DataChannelFrame` (2m), `WebRtcTransportSession` (18m)
-- **Functions (23):** `sha1_bytes`, `ws_base64_encode`, `ws_compute_accept_key`, `ws_parse_handshake_request`, `ws_build_handshake_response`, `ws_encode_frame`, `ws_decode_frame`, `ws_endpoint_for_conn`, `build_x509_ed25519_cert_der`, `extract_x509_ed25519_pubkey`, `extract_x509_tbs_and_signature`, `verify_x509_hostname`, `sha256_cert_fingerprint_hex`, `tls13_build_client_hello`, `tls13_build_server_hello`, `tls13_process_server_hello`, `tls13_build_client_finished`, `tls13_process_client_finished`, `tls13_wrap_record`, `tls13_unwrap_record`, `sctp_crc32c`, `dtls_wrap_record`, `dtls_unwrap_record`
-- **Comptimes (75):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
+- **Structs (9):** `WsHandshakeRequest`, `WsDecodedFrame`, `WsTransport` (14m), `WebBridgeGateway` (8m), `Tls13Session` (4m), `SctpPacket` (7m), `DtlsReplayWindow` (3m), `DataChannelFrame` (2m), `WebRtcTransportSession` (19m)
+- **Functions (25):** `sha1_bytes`, `ws_base64_encode`, `ws_compute_accept_key`, `ws_parse_handshake_request`, `ws_build_handshake_response`, `ws_encode_frame`, `ws_decode_frame`, `ws_endpoint_for_conn`, `build_x509_ed25519_cert_der`, `extract_x509_ed25519_pubkey`, `build_x509_p256_cert_der`, `extract_x509_p256_pubkey`, `extract_x509_tbs_and_signature`, `verify_x509_hostname`, `sha256_cert_fingerprint_hex`, `tls13_build_client_hello`, `tls13_build_server_hello`, `tls13_process_server_hello`, `tls13_build_client_finished`, `tls13_process_client_finished`, `tls13_wrap_record`, `tls13_unwrap_record`, `sctp_crc32c`, `dtls_wrap_record`, `dtls_unwrap_record`
+- **Comptimes (80):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `DTLS_FRAG_ERROR`, `DTLS_FRAG_INCOMPLETE`, `DTLS_FRAG_COMPLETE`, `DTLS_MAX_FRAG_SLOTS`, `DTLS_MAX_FRAG_MSG_BYTES`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
 
 <a id="package-flintphysics"></a>
 ## Package: `flint.physics`
@@ -2390,7 +2396,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 26 modules (100.0% documented), 127 structs, 3 traits, 445 functions, 1388 comptimes.
+**Stats:** 26 modules (100.0% documented), 128 structs, 3 traits, 453 functions, 1390 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2465,9 +2471,9 @@ Pure-Mojo macOS CoreAudio / AudioToolbox (`AudioUnit` HALOutput/DefaultOutput) b
 
 ### `flint.platform.macos_window` ([`src/flint/platform/macos_window.mojo`](../src/flint/platform/macos_window.mojo))
 Pure-Mojo macOS Cocoa / AppKit / CAMetalLayer window & Vulkan WSI backend (`flint.platform.macos_window`).
-- **Structs (6):** `CocoaSize`, `CocoaRect`, `CocoaPoint`, `AppleGamepadSnapshot`, `AppleGameControllerHub` (10m), `CocoaWindow` (39m)
-- **Functions (7):** `macos_cursor_shape_selector`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
-- **Comptimes (49):** `NS_EVENT_LEFT_MOUSE_DOWN`, `NS_EVENT_LEFT_MOUSE_UP`, `NS_EVENT_RIGHT_MOUSE_DOWN`, `NS_EVENT_RIGHT_MOUSE_UP`, `NS_EVENT_MOUSE_MOVED`, `NS_EVENT_LEFT_MOUSE_DRAGGED`, `NS_EVENT_RIGHT_MOUSE_DRAGGED`, `NS_EVENT_KEY_DOWN`, `NS_EVENT_KEY_UP`, `NS_EVENT_FLAGS_CHANGED`, `NS_EVENT_SCROLL_WHEEL`, `NS_EVENT_OTHER_MOUSE_DOWN`, `NS_EVENT_OTHER_MOUSE_UP`, `NS_EVENT_OTHER_MOUSE_DRAGGED`, `NS_MOD_CAPS_LOCK`, `NS_MOD_SHIFT`, `NS_MOD_CONTROL`, `NS_MOD_OPTION`, `NS_MOD_COMMAND`, `NX_DEVICELCTLKEYMASK`, `NX_DEVICELSHIFTKEYMASK`, `NX_DEVICERSHIFTKEYMASK`, `NX_DEVICELCMDKEYMASK`, `NX_DEVICERCMDKEYMASK`, `NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`, `NX_DEVICERCTLKEYMASK`, `NS_DRAG_OPERATION_COPY`, `NS_WINDOW_STYLE_TITLED`, `NS_WINDOW_STYLE_CLOSABLE`, `NS_WINDOW_STYLE_MINIATURIZABLE`, `NS_WINDOW_STYLE_RESIZABLE`, `NS_WINDOW_STYLE_DEFAULT`, `NS_BACKING_STORE_BUFFERED`, `COCOA_RECT_BYTES`, `COCOA_POINT_BYTES`, `COCOA_SIZE_BYTES`, `CG_BITMAP_ARGB32_LE`, `MACOS_DELEGATE_NONE`, `MACOS_DELEGATE_WILL_CLOSE`, `MACOS_DELEGATE_DID_RESIZE`, `MACOS_DELEGATE_DID_BECOME_KEY`, `MACOS_DELEGATE_DID_RESIGN_KEY`, `MACOS_DELEGATE_DID_MINIATURIZE`, `MACOS_DELEGATE_DID_DEMINIATURIZE`, `MACOS_DELEGATE_CHANGE_BACKING`, `VENDOR_ID_MICROSOFT`, `VENDOR_ID_APPLE`, `MacOsWindow`
+- **Structs (7):** `CocoaRange`, `CocoaSize`, `CocoaRect`, `CocoaPoint`, `AppleGamepadSnapshot`, `AppleGameControllerHub` (10m), `CocoaWindow` (41m)
+- **Functions (15):** `macos_ime_required_selectors`, `macos_cursor_shape_selector`, `macos_ime_state_has_marked`, `macos_ime_state_marked_range`, `macos_ime_state_selected_range`, `macos_ime_state_first_rect`, `macos_ime_state_write_marked`, `macos_ime_state_write_insert`, `macos_ime_state_write_unmark`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
+- **Comptimes (50):** `NS_EVENT_LEFT_MOUSE_DOWN`, `NS_EVENT_LEFT_MOUSE_UP`, `NS_EVENT_RIGHT_MOUSE_DOWN`, `NS_EVENT_RIGHT_MOUSE_UP`, `NS_EVENT_MOUSE_MOVED`, `NS_EVENT_LEFT_MOUSE_DRAGGED`, `NS_EVENT_RIGHT_MOUSE_DRAGGED`, `NS_EVENT_KEY_DOWN`, `NS_EVENT_KEY_UP`, `NS_EVENT_FLAGS_CHANGED`, `NS_EVENT_SCROLL_WHEEL`, `NS_EVENT_OTHER_MOUSE_DOWN`, `NS_EVENT_OTHER_MOUSE_UP`, `NS_EVENT_OTHER_MOUSE_DRAGGED`, `NS_MOD_CAPS_LOCK`, `NS_MOD_SHIFT`, `NS_MOD_CONTROL`, `NS_MOD_OPTION`, `NS_MOD_COMMAND`, `NX_DEVICELCTLKEYMASK`, `NX_DEVICELSHIFTKEYMASK`, `NX_DEVICERSHIFTKEYMASK`, `NX_DEVICELCMDKEYMASK`, `NX_DEVICERCMDKEYMASK`, `NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`, `NX_DEVICERCTLKEYMASK`, `NS_DRAG_OPERATION_COPY`, `NS_WINDOW_STYLE_TITLED`, `NS_WINDOW_STYLE_CLOSABLE`, `NS_WINDOW_STYLE_MINIATURIZABLE`, `NS_WINDOW_STYLE_RESIZABLE`, `NS_WINDOW_STYLE_DEFAULT`, `NS_BACKING_STORE_BUFFERED`, `COCOA_RECT_BYTES`, `COCOA_POINT_BYTES`, `COCOA_SIZE_BYTES`, `CG_BITMAP_ARGB32_LE`, `MACOS_DELEGATE_NONE`, `MACOS_DELEGATE_WILL_CLOSE`, `MACOS_DELEGATE_DID_RESIZE`, `MACOS_DELEGATE_DID_BECOME_KEY`, `MACOS_DELEGATE_DID_RESIGN_KEY`, `MACOS_DELEGATE_DID_MINIATURIZE`, `MACOS_DELEGATE_DID_DEMINIATURIZE`, `MACOS_DELEGATE_CHANGE_BACKING`, `NS_NOT_FOUND`, `VENDOR_ID_MICROSOFT`, `VENDOR_ID_APPLE`, `MacOsWindow`
 
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
 Cross-platform native operating-system services and target ABI layouts for Flint Engine.
@@ -2484,9 +2490,9 @@ Direct client for the PulseAudio native protocol, served by PipeWire and PulseAu
 ### `flint.platform.speech` ([`src/flint/platform/speech.mojo`](../src/flint/platform/speech.mojo))
 Engine-Generic Synchronous Speech & Giant-Robot AI OS DSP Synthesizer (`flint.platform.speech`).
 - **Traits (1):** `FocusableUi`
-- **Structs (6):** `KokoroVoicePreset`, `A11yNode` (2m), `A11yTree` (10m), `SpeechUtterance`, `SpeechQueue` (10m), `SpeechQueueResource` (7m)
+- **Structs (6):** `KokoroVoicePreset`, `A11yNode` (2m), `A11yTree` (11m), `SpeechUtterance`, `SpeechQueue` (10m), `SpeechQueueResource` (8m)
 - **Functions (23):** `kokoro_voice_preset`, `register_neural_tts_provider`, `clear_neural_tts_provider`, `has_neural_tts_provider`, `speech_backend_request`, `speech_backend_name`, `kokoro_weights_dir`, `active_speech_backend`, `kokoro_load_seconds`, `speech_cache_stats`, `kokoro_clips_rendered`, `speech_cache_dir`, `synth_ai_copilot_clip`, `synth_radio_comms_clip`, `pregenerate_speech_lines`, `pregenerate_copilot_lines`, `a11y_role_name`, `win32_uia_raise_announcement`, `win32_uia_notify_focus_node`, `macos_nsaccessibility_post_announcement`, `macos_nsaccessibility_notify_focus_node`, `probe_atspi2_bus_path`, `narrate_ui_focus`
-- **Comptimes (37):** `KOKORO_SAMPLE_RATE`, `KOKORO_STYLE_DIM`, `SPEECH_OUT_RATE`, `SPEECH_OUT_SR_F`, `SPEECH_BACKEND_KLATT`, `SPEECH_BACKEND_KOKORO`, `SPEECH_BACKEND_AUTO`, `SPEECH_CACHE_REVISION`, `NeuralTtsEnsureFn`, `NeuralTtsSynthFn`, `VOICE_AI_OS`, `VOICE_BRIDGE_FEMALE`, `VOICE_ACE_BARITONE`, `VOICE_ACE_TENOR`, `VOICE_ACE_CRIMSON`, `SPEECH_PRIO_LOW`, `SPEECH_PRIO_NORMAL`, `SPEECH_PRIO_HIGH`, `SPEECH_PRIO_CRITICAL`, `SPEECH_ROUTE_NONE`, `SPEECH_ROUTE_ATSPI2`, `SPEECH_ROUTE_FORMANT`, `SPEECH_ROUTE_UIA`, `SPEECH_ROUTE_NSACCESSIBILITY`, `A11Y_ROLE_UNKNOWN`, `A11Y_ROLE_WINDOW`, `A11Y_ROLE_PANEL`, `A11Y_ROLE_BUTTON`, `A11Y_ROLE_CHECKBOX`, `A11Y_ROLE_SLIDER`, `A11Y_ROLE_TEXT_INPUT`, `A11Y_ROLE_LABEL`, `A11Y_ROLE_MENU_ITEM`, `A11Y_ROLE_TREE_ITEM`, `A11Y_ROLE_DIALOG`, `A11Y_ROLE_TAB`, `ATSPI2_MAX_POLL_MS`
+- **Comptimes (38):** `KOKORO_SAMPLE_RATE`, `KOKORO_STYLE_DIM`, `SPEECH_OUT_RATE`, `SPEECH_OUT_SR_F`, `SPEECH_BACKEND_KLATT`, `SPEECH_BACKEND_KOKORO`, `SPEECH_BACKEND_AUTO`, `SPEECH_CACHE_REVISION`, `NeuralTtsEnsureFn`, `NeuralTtsSynthFn`, `VOICE_AI_OS`, `VOICE_BRIDGE_FEMALE`, `VOICE_ACE_BARITONE`, `VOICE_ACE_TENOR`, `VOICE_ACE_CRIMSON`, `SPEECH_PRIO_LOW`, `SPEECH_PRIO_NORMAL`, `SPEECH_PRIO_HIGH`, `SPEECH_PRIO_CRITICAL`, `SPEECH_ROUTE_NONE`, `SPEECH_ROUTE_ATSPI2`, `SPEECH_ROUTE_FORMANT`, `SPEECH_ROUTE_UIA`, `SPEECH_ROUTE_NSACCESSIBILITY`, `A11Y_ROLE_UNKNOWN`, `A11Y_ROLE_WINDOW`, `A11Y_ROLE_PANEL`, `A11Y_ROLE_BUTTON`, `A11Y_ROLE_CHECKBOX`, `A11Y_ROLE_SLIDER`, `A11Y_ROLE_TEXT_INPUT`, `A11Y_ROLE_LABEL`, `A11Y_ROLE_MENU_ITEM`, `A11Y_ROLE_TREE_ITEM`, `A11Y_ROLE_DIALOG`, `A11Y_ROLE_TAB`, `A11Y_ROLE_TOGGLE`, `ATSPI2_MAX_POLL_MS`
 
 ### `flint.platform.text_input_v3` ([`src/flint/platform/text_input_v3.mojo`](../src/flint/platform/text_input_v3.mojo))
 `zwp_text_input_v3` (text-input-unstable-v3) wire codec and state, for IME composition on Wayland.
@@ -2881,7 +2887,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 130 modules (100.0% documented), 345 structs, 3 traits, 1257 functions, 1831 comptimes.
+**Stats:** 130 modules (100.0% documented), 348 structs, 3 traits, 1264 functions, 1849 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -2911,12 +2917,12 @@ Optical RT Spectral Dispersion & Photon-Guided Water/Glass Caustics (`flint.rend
 Phase 3 (`V18`): Clustered `1,024+` Punctual & Heitz `LTC` Polygonal/Tube Area Lighting (`aaa_clustered_lights.mojo`).
 - **Structs (3):** `RestirReservoir` (4m), `AaaClusterLight` (5m), `RestirDiReservoir` (6m)
 - **Functions (22):** `allocate_local_light_vsm_regions`, `local_shadow_point_face_basis`, `local_shadow_spot_basis`, `local_shadow_light_score`, `select_local_shadow_lights`, `emit_local_shadow_visibility`, `bake_ltc_lut_rg16f`, `eval_ltc_polygon_cpu`, `aaa_cluster_cull_shader`, `closest_point_on_ltc_light_cpu`, `emit_eval_clustered_and_ltc_lights`, `emit_restir_candidate_selection_spv`, `emit_eval_single_cluster_light`, `restir_di_reservoir_ping_offset`, `restir_di_reservoir_pong_offset`, `restir_di_eval_target_pdf_cpu`, `restir_di_initial_ris_cpu`, `restir_di_temporal_reuse_cpu`, `restir_di_spatial_pairwise_mis_cpu`, `restir_di_initial_ris_shader`, `restir_di_temporal_reuse_shader`, `restir_di_spatial_reuse_shader`
-- **Comptimes (29):** `AAA_CLUSTER_X`, `AAA_CLUSTER_Y`, `AAA_CLUSTER_Z`, `AAA_TOTAL_CLUSTERS`, `AAA_MAX_CLUSTERED_LIGHTS`, `AAA_MAX_LIGHTS_PER_CLUSTER`, `AAA_CLUSTER_LIGHT_WORDS`, `AAA_CLUSTER_LIGHTS_BASE`, `AAA_CLUSTER_COUNTS_BASE`, `AAA_CLUSTER_INDICES_BASE`, `AAA_CLUSTER_LIGHT_LIST_END`, `AAA_LOCAL_SHADOW_MAX_REGIONS`, `AAA_LOCAL_SHADOW_REGION_WORDS`, `AAA_LOCAL_SHADOW_TILE`, `AAA_LOCAL_SHADOW_MAX_TILES`, `AAA_LOCAL_SHADOW_TABLE_BASE`, `AAA_LOCAL_SHADOW_ATLAS_BASE`, `AAA_CLUSTER_BUFFER_WORDS`, `AAA_LIGHT_POINT`, `AAA_LIGHT_SPOT`, `AAA_LIGHT_LTC_RECT`, `AAA_LIGHT_LTC_TUBE`, `RESTIR_RESERVOIR_WORDS`, `RESTIR_MAX_M_TEMPORAL`, `RESTIR_MAX_M_SPATIAL`, `RESTIR_DI_INITIAL_CANDIDATES`, `RESTIR_DI_SPATIAL_TAPS`, `RESTIR_DI_EMPTY_LIGHT`, `AAA_GLOBALS_RESTIR_WORD`
+- **Comptimes (37):** `AAA_CLUSTER_X`, `AAA_CLUSTER_Y`, `AAA_CLUSTER_Z`, `AAA_TOTAL_CLUSTERS`, `AAA_MAX_CLUSTERED_LIGHTS`, `AAA_MAX_LIGHTS_PER_CLUSTER`, `AAA_CLUSTER_LIGHT_WORDS`, `AAA_CLUSTER_LIGHTS_BASE`, `AAA_CLUSTER_COUNTS_BASE`, `AAA_CLUSTER_INDICES_BASE`, `AAA_CLUSTER_LIGHT_LIST_END`, `AAA_LOCAL_SHADOW_MAX_REGIONS`, `AAA_LOCAL_SHADOW_REGION_WORDS`, `AAA_LOCAL_SHADOW_TILE`, `AAA_LOCAL_SHADOW_MAX_TILES`, `AAA_LOCAL_SHADOW_TABLE_BASE`, `AAA_LOCAL_SHADOW_ATLAS_BASE`, `AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD`, `AAA_MAX_LOCAL_RT_SHADOW_LIGHTS`, `AAA_DECAL_CLUSTER_MAX_PER_CELL`, `AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL`, `AAA_DECAL_CLUSTER_HEADER_BASE`, `AAA_DECAL_CLUSTER_COUNTS_BASE`, `AAA_DECAL_CLUSTER_IDS_BASE`, `AAA_DECAL_CLUSTER_TOTAL_WORDS`, `AAA_CLUSTER_BUFFER_WORDS`, `AAA_LIGHT_POINT`, `AAA_LIGHT_SPOT`, `AAA_LIGHT_LTC_RECT`, `AAA_LIGHT_LTC_TUBE`, `RESTIR_RESERVOIR_WORDS`, `RESTIR_MAX_M_TEMPORAL`, `RESTIR_MAX_M_SPATIAL`, `RESTIR_DI_INITIAL_CANDIDATES`, `RESTIR_DI_SPATIAL_TAPS`, `RESTIR_DI_EMPTY_LIGHT`, `AAA_GLOBALS_RESTIR_WORD`
 
 ### `flint.render.aaa_foliage_field` ([`src/flint/render/aaa_foliage_field.mojo`](../src/flint/render/aaa_foliage_field.mojo))
 Pure-Mojo 1.2 GPU Living Landscapes: 500K Indirect Grass Field, Coherent Wind, Trampling & Normal-Blended Decals (`aaa_foliage_field.mojo`).
-- **Structs (10):** `FoliageFieldConfig` (1m), `FoliageCluster`, `FoliageInstanceGpu` (5m), `WindFieldState` (3m), `TrampleStamp` (2m), `FoliageIndirectDrawCmd` (1m), `FoliageFieldDispatch` (2m), `FoliageFieldSystem` (10m), `DecalNormalBlendDesc` (5m), `DecalClusterTable` (2m)
-- **Functions (14):** `foliage_cel_table_slot`, `build_lod0_blade_indices`, `build_lod1_blade_indices`, `eval_blade_wind_offset`, `eval_blade_motion_vector`, `emit_foliage_wind_wpo_dsl`, `emit_foliage_trample_wpo_dsl`, `emit_foliage_screen_door_dither_discard_dsl`, `foliage_stochastic_dissolve_keep`, `foliage_cull_indirect_compute_shader`, `foliage_forward_vertex_shader`, `foliage_forward_fragment_shader`, `eval_rnm_normal_blend`, `build_decal_cluster_table`
+- **Structs (10):** `FoliageFieldConfig` (1m), `FoliageCluster`, `FoliageInstanceGpu` (5m), `WindFieldState` (3m), `TrampleStamp` (2m), `FoliageIndirectDrawCmd` (1m), `FoliageFieldDispatch` (2m), `FoliageFieldSystem` (10m), `DecalNormalBlendDesc` (5m), `DecalClusterTable` (3m)
+- **Functions (15):** `foliage_cel_table_slot`, `build_lod0_blade_indices`, `build_lod1_blade_indices`, `eval_blade_wind_offset`, `eval_blade_motion_vector`, `emit_foliage_wind_wpo_dsl`, `emit_foliage_trample_wpo_dsl`, `emit_foliage_screen_door_dither_discard_dsl`, `foliage_stochastic_dissolve_keep`, `foliage_cull_indirect_compute_shader`, `foliage_forward_vertex_shader`, `foliage_forward_fragment_shader`, `eval_rnm_normal_blend`, `build_decal_cluster_table_from_volumes`, `build_decal_cluster_table`
 - **Comptimes (33):** `FOLIAGE_MAX_BLADES`, `FOLIAGE_MAX_TRAMPLE_STAMPS`, `AAA_GLOBALS_WIND_MIRROR_WORD`, `AAA_GLOBALS_WIND_MIRROR_DATA_WORD`, `AAA_WIND_MIRROR_MAX_DIM`, `FOLIAGE_INSTANCE_WORDS`, `FOLIAGE_WIND_WORDS`, `FOLIAGE_TRAMPLE_WORDS`, `FOLIAGE_INDIRECT_CMD_WORDS`, `FOLIAGE_STORAGE_COUNT`, `FOLIAGE_SAMPLER_COUNT`, `BIND_FOLIAGE_BLADES`, `BIND_FOLIAGE_INDIRECT`, `BIND_FOLIAGE_VISIBLE`, `BIND_FOLIAGE_TRAMPLES`, `BIND_FOLIAGE_GLOBALS`, `BIND_FOLIAGE_HDR_OUT`, `BIND_FOLIAGE_VSM_TABLE`, `BIND_FOLIAGE_CLUSTERS`, `BIND_FOLIAGE_VSM_ATLAS`, `FOLIAGE_CEL_SLOT_BASE`, `FOLIAGE_LOD0_VERTS`, `FOLIAGE_LOD0_INDICES`, `FOLIAGE_LOD1_VERTS`, `FOLIAGE_LOD1_INDICES`, `DECAL_BLEND_EMISSIVE`, `DECAL_NORMAL_BLEND_WORDS`, `DECAL_CLUSTER_GRID_X`, `DECAL_CLUSTER_GRID_Y`, `DECAL_CLUSTER_GRID_Z`, `DECAL_CLUSTER_MAX_PER_CELL`, `FOLIAGE_TRAMPLE_PREV_WORD_BASE`, `FOLIAGE_TRAMPLE_TOTAL_WORDS`
 
 ### `flint.render.aaa_froxel_volumetrics` ([`src/flint/render/aaa_froxel_volumetrics.mojo`](../src/flint/render/aaa_froxel_volumetrics.mojo))
@@ -2950,9 +2956,9 @@ GPU robustness helpers for `FlintAaaVulkanRenderer` (kept out of `aaa_renderer.m
 
 ### `flint.render.aaa_ibl` ([`src/flint/render/aaa_ibl.mojo`](../src/flint/render/aaa_ibl.mojo))
 Milestone 3 (`V14`): Split-Sum `RG16F` BRDF LUT, `BC6H` Prefiltered GGX Cubemap & `SH9` Irradiance.
-- **Structs (3):** `SkyDomeParams` (1m), `BakedIblEnvironment`, `PackedHdrSkydome`
-- **Functions (10):** `bake_split_sum_brdf_lut_rg16f`, `cube_face_direction`, `bake_bc6h_ibl_cubemap_and_sh9`, `rotate_dir_y_deg`, `pack_hdri_equirect_rgba16f`, `bake_hdr_image_ibl_cubemap_and_sh9`, `emit_sample_hdri_equirect_spv`, `eval_sh9_cpu`, `emit_eval_sh9_irradiance`, `sample_heitz_bounded_vndf_cpu`
-- **Comptimes (3):** `AAA_GLOBALS_HDRI_WORD`, `AAA_HDRI_FLAG_ACTIVE`, `AAA_HDRI_FLAG_SHOW_BACKGROUND`
+- **Structs (4):** `SkyDomeParams` (1m), `BakedIblEnvironment`, `PackedHdrSkydome`, `LocalReflectionProbe` (1m)
+- **Functions (15):** `bake_split_sum_brdf_lut_rg16f`, `cube_face_direction`, `bake_bc6h_ibl_cubemap_and_sh9`, `rotate_dir_y_deg`, `pack_hdri_equirect_rgba16f`, `bake_hdr_image_ibl_cubemap_and_sh9`, `emit_sample_hdri_equirect_spv`, `eval_sh9_cpu`, `emit_eval_sh9_irradiance`, `sample_heitz_bounded_vndf_cpu`, `parallax_correct_ray_box`, `eval_local_probe_blend_weight`, `blend_local_reflection_probes_cpu`, `emit_parallax_correct_ray_box_spv`, `emit_eval_local_reflection_probes_spv`
+- **Comptimes (7):** `AAA_GLOBALS_HDRI_WORD`, `AAA_HDRI_FLAG_ACTIVE`, `AAA_HDRI_FLAG_SHOW_BACKGROUND`, `AAA_MAX_LOCAL_REFLECTION_PROBES`, `AAA_LOCAL_PROBE_WORDS`, `AAA_GLOBALS_LOCAL_PROBE_COUNT_WORD`, `AAA_GLOBALS_LOCAL_PROBE_TABLE_WORD`
 
 ### `flint.render.aaa_npr_cel` ([`src/flint/render/aaa_npr_cel.mojo`](../src/flint/render/aaa_npr_cel.mojo))
 Anime / Stylized Non-Photorealistic Cel Shading & Hardware Clip-Space Outlines (`aaa_npr_cel.mojo`).
@@ -3016,7 +3022,7 @@ Milestone M3.3: Pure-Mojo Offline Multi-Bounce Monte Carlo Path Tracer (`aaa_pat
 ### `flint.render.aaa_post_tsr` ([`src/flint/render/aaa_post_tsr.mojo`](../src/flint/render/aaa_post_tsr.mojo))
 Milestone 4 (`V15`) & Phase 4 (`V19`):
 - **Structs (5):** `AaaPhysicalCamera` (3m), `VfxPostFxParams`, `Lut3DUploadDesc`, `CubeLut3D` (5m), `HdrDisplayConfig` (2m)
-- **Functions (45):** `camera_optics_coc_scale_px`, `bloom_mip_word_offset`, `dof_scratch_word_offset`, `halton_2_3_jitter_px`, `aaa_luminance_histogram_shader`, `aaa_adapt_exposure_shader`, `aaa_bloom_downsample_shader`, `aaa_bloom_upsample_shader`, `aaa_bokeh_dof_shader`, `eval_aces_tonemap_cpu`, `eval_khronos_pbr_neutral_tonemap_cpu`, `eval_colorblind_daltonize_cpu`, `eval_agx_tonemap_cpu`, `eval_display_grade_cpu`, `aaa_motion_blur_shader`, `aaa_display_tonemap_shader`, `aaa_display_tonemap_direct_shader`, `aaa_display_present_vertex_shader`, `aaa_display_present_fragment_shader`, `srgb_u8_to_linear`, `linear_rgb_to_cielab_d65`, `ciede2000_delta_e`, `macbeth_colorchecker_24_srgb`, `parse_cube_lut_3d`, `serialize_cube_lut_3d`, `make_lut3d_identity`, `make_lut3d_cinematic_teal_orange`, `make_lut3d_warm_filmic`, `make_lut3d_anime_pastel`, `make_lut3d_preset`, `emit_sample_lut3d_32_spv`, `aaa_lut3d_grade_shader`, `tsr_v4_mip_bias`, `aaa_tsr_v4_pack_inputs_shader`, `emit_tsr_dilate_velocity_3x3_spv`, `emit_tsr4_drs_uv_and_cur_3x3_spv`, `emit_tsr4_catmull_rom_hist_spv`, `emit_tsr4_normal_lock_spv`, `emit_tsr4_spatial_disocclusion_3x3_spv`, `emit_tsr4_karis_rcas_store_spv`, `aaa_tsr_v4_rcas_pass_shader`, `aaa_tsr_v4_image_resolve_shader`, `aaa_fxaa_upscale_spatial_fallback_shader`, `hdr_display_encode_cpu`, `hdr_composite_ui_paper_white_cpu`
+- **Functions (46):** `camera_optics_coc_scale_px`, `bloom_mip_word_offset`, `dof_scratch_word_offset`, `halton_2_3_jitter_px`, `aaa_luminance_histogram_shader`, `aaa_adapt_exposure_shader`, `aaa_bloom_downsample_shader`, `aaa_bloom_upsample_shader`, `aaa_bokeh_dof_shader`, `eval_aces_tonemap_cpu`, `eval_khronos_pbr_neutral_tonemap_cpu`, `eval_colorblind_daltonize_cpu`, `eval_agx_tonemap_cpu`, `eval_display_grade_cpu`, `aaa_motion_blur_shader`, `aaa_display_tonemap_shader`, `aaa_display_tonemap_direct_shader`, `aaa_display_present_vertex_shader`, `aaa_display_present_fragment_shader`, `srgb_u8_to_linear`, `linear_rgb_to_cielab_d65`, `ciede2000_delta_e`, `macbeth_colorchecker_24_srgb`, `parse_cube_lut_3d`, `serialize_cube_lut_3d`, `make_lut3d_identity`, `make_lut3d_cinematic_teal_orange`, `make_lut3d_warm_filmic`, `make_lut3d_anime_pastel`, `make_lut3d_preset`, `emit_sample_lut3d_32_spv`, `aaa_lut3d_grade_shader`, `tsr_v4_mip_bias`, `aaa_tsr_v4_pack_inputs_shader`, `emit_tsr_dilate_velocity_3x3_spv`, `emit_tsr4_drs_uv_and_cur_3x3_spv`, `emit_tsr4_catmull_rom_hist_spv`, `emit_tsr4_normal_lock_spv`, `emit_tsr4_spatial_disocclusion_3x3_spv`, `emit_tsr4_karis_rcas_store_spv`, `aaa_tsr_v4_rcas_pass_shader`, `aaa_tsr_v4_image_resolve_shader`, `aaa_fxaa_upscale_spatial_fallback_shader`, `hdr_display_encode_cpu`, `hdr_composite_ui_paper_white_cpu`, `eval_physical_ev100_exposure_cpu`
 - **Comptimes (48):** `AAA_DISPLAY_AGX_REC709`, `AAA_DISPLAY_HDR10_PQ`, `AAA_DISPLAY_LINEAR_SRGB`, `AAA_DISPLAY_EXTENDED_SCRGB_FP16`, `AAA_POST_HIST_BINS`, `AAA_POST_ADAPTED_EXP_WORD`, `AAA_POST_AVG_LUMA_WORD`, `AAA_POST_BLOOM_MIPS`, `AAA_POST_BLOOM_BASE`, `AAA_HDR_TONEMAP_MAX`, `AAA_TONEMAP_AGX`, `AAA_TONEMAP_ACES`, `AAA_TONEMAP_KHRONOS_PBR_NEUTRAL`, `AAA_TONEMAP_LINEAR`, `AAA_COLORBLIND_OFF`, `AAA_COLORBLIND_PROTANOPIA`, `AAA_COLORBLIND_DEUTERANOPIA`, `AAA_COLORBLIND_TRITANOPIA`, `AAA_GLOBALS_VFX_FLASH_WORD`, `AAA_GLOBALS_VFX_CHROMATIC_WORD`, `AAA_GLOBALS_VFX_RADIAL_BLUR_WORD`, `AAA_GLOBALS_VFX_SHOCKWAVE_WORD`, `LUT3D_DEFAULT_SIZE`, `LUT3D_ATLAS_WIDTH`, `LUT3D_ATLAS_HEIGHT`, `AAA_GLOBALS_LUT_GRADE_WORD`, `LUT3D_FLAG_ENABLE`, `LUT3D_FLAG_CDL_ENABLE`, `AAA_GLOBALS_LUT3D_FLAGS_WORD`, `AAA_GLOBALS_LUT3D_SLOT_WORD`, `AAA_GLOBALS_LUT3D_INTENSITY_WORD`, `TSR4_STORAGE_COUNT`, `TSR4_SAMPLER_COUNT`, `TSR4_STORAGE_IMG_COUNT`, `TSR4_PUSH_WORDS`, `BIND_TSR4_HDR`, `BIND_TSR4_POST`, `BIND_TSR4_OIT`, `BIND_TSR4_CUR_TEX`, `BIND_TSR4_HIST_TEX`, `BIND_TSR4_META_TEX`, `BIND_TSR4_LOCK_TEX`, `BIND_TSR4_OUT_IMG`, `BIND_TSR4_LOCK_IMG`, `TSR4_POST_NORMAL_BASE_WORD`, `TSR4_POST_NORMAL_STRIDE_WORDS`, `TSR4_POST_NORMAL_NX_OFFSET`, `TSR4_POST_NORMAL_NY_OFFSET`
 
 ### `flint.render.aaa_raster_fallbacks` ([`src/flint/render/aaa_raster_fallbacks.mojo`](../src/flint/render/aaa_raster_fallbacks.mojo))
@@ -3039,7 +3045,7 @@ Milestone 4 (`V15`): Declarative `VK_KHR_synchronization2` `AaaRenderGraph`,
 
 ### `flint.render.aaa_renderer` ([`src/flint/render/aaa_renderer.mojo`](../src/flint/render/aaa_renderer.mojo))
 Unified Vulkan 1.3/1.4 Hardware AAA Renderer (`FlintAaaVulkanRenderer`, `aaa_renderer.mojo`).
-- **Structs (1):** `FlintAaaVulkanRenderer` (159m)
+- **Structs (1):** `FlintAaaVulkanRenderer` (167m)
 - **Functions (2):** `aaa_sdf_chunk_offset_patch_shader`, `aaa_sdf_unpack_verts_to_48b_shader`
 - **Comptimes (2):** `AAA_DISPLAY_SCRGB_FP16`, `SdfZeroReadbackSlot`
 
@@ -3054,9 +3060,9 @@ Showcase-Specific SPIR-V Surface Effects (`aaa_showcase_effects.mojo`).
 
 ### `flint.render.aaa_skinning_rt` ([`src/flint/render/aaa_skinning_rt.mojo`](../src/flint/render/aaa_skinning_rt.mojo))
 Phase 3 (`V18`): GPU Compute 4-Bone Dual-Quaternion Skinning, Exact 3D Skeletal
-- **Structs (3):** `FlintAaaSkinningArena` (9m), `DualQuat` (7m), `BoneSmear` (1m)
+- **Structs (4):** `SkinningArenaLayout` (1m), `FlintAaaSkinningArena` (12m), `DualQuat` (7m), `BoneSmear` (1m)
 - **Functions (12):** `normalize_and_sort_skin_weights_4_wide`, `pack_skin_joints_u16`, `normalize_and_sort_skin_weights_4`, `blend_dual_quats_cpu`, `skin_vertex_dq_cpu`, `skin_vertex_dq_smear_cpu`, `skin_vertex_morph_dq_smear_cpu`, `skin_vertex_lbs_smear_cpu`, `skin_vertex_lbs_cpu`, `skin_vertex_morph_lbs_smear_cpu`, `skin_vertex_cor_8_cpu`, `aaa_dq_skinning_shader`
-- **Comptimes (25):** `AAA_MAX_SKIN_BONES`, `AAA_SKIN_CUR_BONES_BASE`, `AAA_SKIN_PREV_BONES_BASE`, `AAA_SKIN_BIND_VERTS_BASE`, `AAA_SKIN_BIND_STRIDE_WORDS`, `AAA_SKIN_MAX_VERTS`, `AAA_SKIN_PREV_POS_BASE`, `AAA_SKIN_CUR_SMEAR_BASE`, `AAA_SKIN_PREV_SMEAR_BASE`, `AAA_SKIN_MAX_MORPH_SLOTS`, `AAA_SKIN_MAX_MORPH_DELTAS`, `AAA_SKIN_CUR_MORPH_WEIGHTS_BASE`, `AAA_SKIN_PREV_MORPH_WEIGHTS_BASE`, `AAA_SKIN_MORPH_DELTAS_BASE`, `AAA_SKIN_COR_CENTERS_BASE`, `AAA_SKIN_EXTRA4_BASE`, `AAA_SKIN_WIDE_J03_BASE`, `AAA_SKIN_BUFFER_WORDS`, `AAA_GPU_SKIN_MODE_DQS`, `AAA_GPU_SKIN_MODE_LBS`, `AAA_GPU_SKIN_MODE_COR`, `AAA_SKIN_MAX_PACKED_U8_JOINTS`, `AAA_SKIN_MAX_INFLUENCES`, `AAA_SKIN_MORPH_DELTA_STRIDE_6`, `AAA_SKIN_MORPH_DELTA_STRIDE_9`
+- **Comptimes (28):** `AAA_MAX_SKIN_BONES`, `AAA_SKIN_CUR_BONES_BASE`, `AAA_SKIN_PREV_BONES_BASE`, `AAA_SKIN_BIND_VERTS_BASE`, `AAA_SKIN_BIND_STRIDE_WORDS`, `AAA_SKIN_MAX_VERTS`, `AAA_SKIN_PREV_POS_BASE`, `AAA_SKIN_CUR_SMEAR_BASE`, `AAA_SKIN_PREV_SMEAR_BASE`, `AAA_SKIN_MAX_MORPH_SLOTS`, `AAA_SKIN_MAX_MORPH_DELTAS`, `AAA_SKIN_CUR_MORPH_WEIGHTS_BASE`, `AAA_SKIN_PREV_MORPH_WEIGHTS_BASE`, `AAA_SKIN_MORPH_DELTAS_BASE`, `AAA_SKIN_COR_CENTERS_BASE`, `AAA_SKIN_EXTRA4_BASE`, `AAA_SKIN_WIDE_J03_BASE`, `AAA_SKIN_BUFFER_WORDS`, `AAA_SKIN_DEFAULT_MAX_VERTS`, `AAA_SKIN_DEFAULT_MAX_BONES`, `AAA_GLOBALS_SKIN_PREV_POS_BASE_WORD`, `AAA_GPU_SKIN_MODE_DQS`, `AAA_GPU_SKIN_MODE_LBS`, `AAA_GPU_SKIN_MODE_COR`, `AAA_SKIN_MAX_PACKED_U8_JOINTS`, `AAA_SKIN_MAX_INFLUENCES`, `AAA_SKIN_MORPH_DELTA_STRIDE_6`, `AAA_SKIN_MORPH_DELTA_STRIDE_9`
 
 ### `flint.render.aaa_sky_atmosphere` ([`src/flint/render/aaa_sky_atmosphere.mojo`](../src/flint/render/aaa_sky_atmosphere.mojo))
 Phase 3 (`V18`): Bruneton / Hillaire Multiple-Scattering Physical Sky & Aerial Perspective (`aaa_sky_atmosphere.mojo`).
@@ -3135,9 +3141,9 @@ FLIP: a perceptual difference between a rendered frame and its reference.
 
 ### `flint.render.font` ([`src/flint/render/font.mojo`](../src/flint/render/font.mojo))
 Signed-distance-field fonts for the HUD and menus.
-- **Structs (2):** `Glyph`, `SdfFont` (40m)
+- **Structs (3):** `ColorGlyphBitmap` (1m), `Glyph`, `SdfFont` (48m)
 - **Functions (3):** `read_i32`, `decode_utf8`, `bitmap_glyph`
-- **Comptimes (4):** `DSF_MAGIC`, `GLYPH_TABLE`, `FALLBACK_CODEPOINT`, `DYNAMIC_ROWS`
+- **Comptimes (5):** `DSF_MAGIC`, `GLYPH_TABLE`, `FALLBACK_CODEPOINT`, `DYNAMIC_ROWS`, `COLOR_ATLAS_ROWS`
 
 ### `flint.render.fx_atlas` ([`src/flint/render/fx_atlas.mojo`](../src/flint/render/fx_atlas.mojo))
 The effects library's textures (package 2.13), made here from hashed
@@ -3186,9 +3192,9 @@ Data-driven cinematic lighting with fixed local-light and event budgets.
 ### `flint.render.material_graph` ([`src/flint/render/material_graph.mojo`](../src/flint/render/material_graph.mojo))
 Flint v5 Material Graph, 128-Byte Bindless `MaterialAsset`, OBB Decals, Terrain Clipmaps & VAT Crowds (`material_graph.mojo`).
 - **Traits (1):** `SurfaceMaterialNode`
-- **Structs (10):** `MaterialAsset` (15m), `SurfaceMaterialInputs`, `SurfaceMaterialOutputs`, `StandardPbrMaterialNode` (1m), `TriplanarWeatherMaterialNode` (1m), `MaterialBakeIrHarness`, `GpuDecalVolume` (2m), `TerrainClipmapDesc` (4m), `VatCrowdClipDesc`, `BakedVatCrowdClip` (3m)
+- **Structs (10):** `MaterialAsset` (15m), `SurfaceMaterialInputs`, `SurfaceMaterialOutputs`, `StandardPbrMaterialNode` (1m), `TriplanarWeatherMaterialNode` (1m), `MaterialBakeIrHarness`, `GpuDecalVolume` (3m), `TerrainClipmapDesc` (4m), `VatCrowdClipDesc`, `BakedVatCrowdClip` (3m)
 - **Functions (15):** `f32_to_f16_bits`, `f16_bits_to_f32`, `create_material_bake_dsl`, `begin_material_bake_ir_harness`, `material_bake_texel_word_offset`, `store_material_bake_base_texel`, `finish_material_bake_ir`, `lower_validated_material_ir`, `compile_surface_material_ir`, `compile_surface_material_shader`, `surface_material_spec_constants`, `bake_vat_crowd_clip_rgba16f`, `sample_vat_vertex_cpu`, `vat_crowd_eval_shader`, `terrain_clipmap_eval_shader`
-- **Comptimes (40):** `MATERIAL_ASSET_WORDS`, `MATERIAL_ASSET_BYTES`, `MATERIAL_ARCHIVE_WORDS`, `MATERIAL_ARCHIVE_BYTES`, `BINDLESS_SLOT_NONE`, `BINDLESS_SLOT_MAX`, `MAT_DOMAIN_STANDARD_PBR`, `MAT_DOMAIN_SUBSURFACE_SKIN`, `MAT_DOMAIN_TWO_SIDED_FOLIAGE`, `MAT_DOMAIN_CLEARCOAT`, `MAT_DOMAIN_SINGLE_LAYER_WATER`, `MAT_DOMAIN_DEFERRED_DECAL`, `MAT_DOMAIN_UNLIT_UI`, `MAT_UV1_SHIFT`, `MAT_FLAG_NONE`, `MAT_FLAG_ALPHA_MASKED`, `MAT_FLAG_DOUBLE_SIDED`, `MAT_FLAG_SUBSURFACE`, `MAT_FLAG_CLEARCOAT`, `MAT_FLAG_IRIDESCENCE`, `MAT_FLAG_SHEEN`, `MAT_FLAG_INTERIOR_PARALLAX`, `MAT_FLAG_ROAD_WETNESS`, `MAT_FLAG_VAT_CROWD`, `MAT_FLAG_TERRAIN_SPLAT`, `MAT_FLAG_EMISSIVE_BLOOM`, `MAT_FLAG_RECEIVE_DECALS`, `MAT_FLAG_ALPHA_BLEND`, `GPU_DECAL_VOLUME_WORDS`, `AAA_MAX_DECALS`, `AAA_GLOBALS_DECAL_COUNT_WORD`, `AAA_GLOBALS_DECAL_TABLE_WORD`, `AAA_GLOBALS_TOTAL_WORDS`, `DECAL_BLEND_ALBEDO`, `DECAL_BLEND_NORMAL`, `DECAL_BLEND_ROUGHNESS`, `DECAL_BLEND_STAIN_MULTIPLY`, `AAA_GLOBALS_TERRAIN_CLIPMAP_WORD`, `AAA_GLOBALS_TERRAIN_META_WORD`, `AAA_GLOBALS_TERRAIN_ORIGINS_WORD`
+- **Comptimes (41):** `MATERIAL_ASSET_WORDS`, `MATERIAL_ASSET_BYTES`, `MATERIAL_ARCHIVE_WORDS`, `MATERIAL_ARCHIVE_BYTES`, `BINDLESS_SLOT_NONE`, `BINDLESS_SLOT_MAX`, `MAT_DOMAIN_STANDARD_PBR`, `MAT_DOMAIN_SUBSURFACE_SKIN`, `MAT_DOMAIN_TWO_SIDED_FOLIAGE`, `MAT_DOMAIN_CLEARCOAT`, `MAT_DOMAIN_SINGLE_LAYER_WATER`, `MAT_DOMAIN_DEFERRED_DECAL`, `MAT_DOMAIN_UNLIT_UI`, `MAT_UV1_SHIFT`, `MAT_FLAG_NONE`, `MAT_FLAG_ALPHA_MASKED`, `MAT_FLAG_DOUBLE_SIDED`, `MAT_FLAG_SUBSURFACE`, `MAT_FLAG_CLEARCOAT`, `MAT_FLAG_IRIDESCENCE`, `MAT_FLAG_SHEEN`, `MAT_FLAG_INTERIOR_PARALLAX`, `MAT_FLAG_ROAD_WETNESS`, `MAT_FLAG_VAT_CROWD`, `MAT_FLAG_TERRAIN_SPLAT`, `MAT_FLAG_EMISSIVE_BLOOM`, `MAT_FLAG_RECEIVE_DECALS`, `MAT_FLAG_ALPHA_BLEND`, `GPU_DECAL_VOLUME_WORDS`, `AAA_MAX_DECALS`, `AAA_GLOBALS_DECAL_COUNT_WORD`, `AAA_GLOBALS_DECAL_TABLE_WORD`, `AAA_GLOBALS_TOTAL_WORDS`, `DECAL_BLEND_ALBEDO`, `DECAL_BLEND_NORMAL`, `DECAL_BLEND_ROUGHNESS`, `DECAL_BLEND_STAIN_MULTIPLY`, `DECAL_BLEND_METALLIC`, `AAA_GLOBALS_TERRAIN_CLIPMAP_WORD`, `AAA_GLOBALS_TERRAIN_META_WORD`, `AAA_GLOBALS_TERRAIN_ORIGINS_WORD`
 
 ### `flint.render.model_review` ([`src/flint/render/model_review.mojo`](../src/flint/render/model_review.mojo))
 Headless orthographic model review from the transforms and materials in a GLB.
@@ -3534,9 +3540,9 @@ Area G (shadows) render SOTA, round 2: VSM correctness and caching (`sota_shadow
 
 ### `flint.render.spirv` ([`src/flint/render/spirv.mojo`](../src/flint/render/spirv.mojo))
 A SPIR-V emitter for compute shaders, in the spirit of platform/amd_isa.mojo.
-- **Structs (4):** `LoopLabels`, `IfLabels`, `SpirvModule` (87m), `AaaSpirvModule` (162m)
+- **Structs (4):** `LoopLabels`, `IfLabels`, `SpirvModule` (88m), `AaaSpirvModule` (163m)
 - **Functions (2):** `string_words`, `emit`
-- **Comptimes (193):** `SPIRV_MAGIC`, `SPIRV_VERSION_1_3`, `OP_EXT_INST_IMPORT`, `OP_EXT_INST`, `OP_MEMORY_MODEL`, `OP_ENTRY_POINT`, `OP_EXECUTION_MODE`, `OP_CAPABILITY`, `OP_TYPE_VOID`, `OP_TYPE_BOOL`, `OP_TYPE_INT`, `OP_TYPE_FLOAT`, `OP_TYPE_VECTOR`, `OP_TYPE_ARRAY`, `OP_TYPE_RUNTIME_ARRAY`, `OP_TYPE_STRUCT`, `OP_TYPE_POINTER`, `OP_TYPE_FUNCTION`, `OP_CONSTANT_TRUE`, `OP_CONSTANT_FALSE`, `OP_CONSTANT`, `OP_SPEC_CONSTANT_TRUE`, `OP_SPEC_CONSTANT_FALSE`, `OP_SPEC_CONSTANT`, `OP_FUNCTION`, `OP_FUNCTION_END`, `OP_VARIABLE`, `OP_LOAD`, `OP_STORE`, `OP_ACCESS_CHAIN`, `OP_DECORATE`, `OP_MEMBER_DECORATE`, `OP_CONVERT_F_TO_U`, `OP_CONVERT_F_TO_S`, `OP_CONVERT_S_TO_F`, `OP_CONVERT_U_TO_F`, `OP_BITCAST`, `OP_CONTROL_BARRIER`, `OP_MEMORY_BARRIER`, `OP_ATOMIC_I_ADD`, `OP_ATOMIC_U_MAX`, `OP_I_ADD`, `OP_F_ADD`, `OP_I_SUB`, `OP_F_SUB`, `OP_I_MUL`, `OP_F_MUL`, `OP_F_DIV`, `OP_LOGICAL_OR`, `OP_LOGICAL_AND`, `OP_LOGICAL_NOT`, `OP_SELECT`, `OP_I_EQUAL`, `OP_I_NOT_EQUAL`, `OP_U_GREATER_THAN_EQUAL`, `OP_U_LESS_THAN`, `OP_F_ORD_LESS_THAN`, `OP_F_ORD_GREATER_THAN`, `OP_F_ORD_GREATER_THAN_EQUAL`, `OP_SHIFT_RIGHT_LOGICAL`, `OP_SHIFT_RIGHT_ARITHMETIC`, `OP_SHIFT_LEFT_LOGICAL`, `OP_BITWISE_OR`, `OP_BITWISE_XOR`, `OP_BITWISE_AND`, `OP_LOOP_MERGE`, `OP_SELECTION_MERGE`, `OP_LABEL`, `OP_BRANCH`, `OP_BRANCH_CONDITIONAL`, `OP_KILL`, `OP_RETURN`, `GLSL_F_ABS`, `GLSL_FLOOR`, `GLSL_FRACT`, `GLSL_EXP2`, `GLSL_LOG2`, `GLSL_SQRT`, `GLSL_INVERSE_SQRT`, `GLSL_U_MIN`, `GLSL_S_MIN`, `GLSL_U_MAX`, `GLSL_S_MAX`, `GLSL_FMA`, `GLSL_FIND_I_LSB`, `GLSL_N_MIN`, `GLSL_N_MAX`, `GLSL_N_CLAMP`, `CAPABILITY_SHADER`, `ADDRESSING_LOGICAL`, `MEMORY_GLSL450`, `MODEL_GL_COMPUTE`, `MODE_LOCAL_SIZE`, `STORAGE_INPUT`, `STORAGE_FUNCTION`, `STORAGE_PUSH_CONSTANT`, `STORAGE_BUFFER`, `DEC_SPEC_ID`, `DECORATION_SPEC_ID`, `DECORATION_BLOCK`, `DECORATION_ARRAY_STRIDE`, `DECORATION_BUILT_IN`, `DECORATION_BINDING`, `DECORATION_DESCRIPTOR_SET`, `DECORATION_OFFSET`, `BUILT_IN_GLOBAL_INVOCATION_ID`, `SpirvBuilder`, `SPIRV_VERSION_1_5`, `OP_EXTENSION`, `OP_TYPE_IMAGE`, `OP_TYPE_SAMPLER`, `OP_TYPE_SAMPLED_IMAGE`, `OP_CONSTANT_COMPOSITE`, `OP_COMPOSITE_CONSTRUCT`, `OP_COMPOSITE_EXTRACT`, `OP_IMAGE_SAMPLE_IMPLICIT_LOD`, `OP_IMAGE_SAMPLE_EXPLICIT_LOD`, `OP_IMAGE_FETCH`, `OP_IMAGE_READ`, `OP_IMAGE_WRITE`, `OP_IMAGE`, `OP_F_NEGATE`, `OP_U_DIV`, `OP_U_MOD`, `OP_DPDX`, `OP_DPDY`, `OP_TYPE_ACCELERATION_STRUCTURE_KHR`, `OP_TYPE_RAY_QUERY_KHR`, `OP_RAY_QUERY_INITIALIZE_KHR`, `OP_RAY_QUERY_TERMINATE_KHR`, `OP_RAY_QUERY_PROCEED_KHR`, `OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_T_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_SBT_OFFSET_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR`, `GLSL_SIN`, `GLSL_COS`, `GLSL_ATAN2`, `GLSL_POW`, `GLSL_PACK_HALF2X16`, `GLSL_UNPACK_HALF2X16`, `IMAGE_OPERANDS_LOD`, `IMAGE_OPERANDS_GRAD`, `MODEL_VERTEX`, `MODEL_FRAGMENT`, `MODE_ORIGIN_UPPER_LEFT`, `MODE_EARLY_FRAGMENT_TESTS`, `STORAGE_UNIFORM_CONSTANT`, `STORAGE_OUTPUT`, `DECORATION_FLAT`, `DECORATION_LOCATION`, `DECORATION_NON_UNIFORM`, `BUILT_IN_POSITION`, `BUILT_IN_FRAG_COORD`, `BUILT_IN_VERTEX_INDEX`, `BUILT_IN_INSTANCE_INDEX`, `CAPABILITY_IMAGE_QUERY`, `CAPABILITY_SHADER_NON_UNIFORM`, `CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING`, `CAPABILITY_RAY_QUERY_KHR`, `CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS`, `CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT`, `CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT`, `CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC`, `CAPABILITY_GROUP_NON_UNIFORM_BALLOT`, `CAPABILITY_GEOMETRY`, `STORAGE_WORKGROUP`, `OP_GROUP_NON_UNIFORM_ELECT`, `OP_GROUP_NON_UNIFORM_BALLOT`, `OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT`, `OP_GROUP_NON_UNIFORM_I_ADD`, `OP_GROUP_NON_UNIFORM_F_ADD`, `GROUP_OP_REDUCE`, `GROUP_OP_INCLUSIVE_SCAN`, `GROUP_OP_EXCLUSIVE_SCAN`, `GROUP_OP_CLUSTERED_REDUCE`, `SCOPE_DEVICE`, `SCOPE_WORKGROUP`, `SCOPE_SUBGROUP`, `IMAGE_FORMAT_UNKNOWN`, `IMAGE_FORMAT_RGBA16F`, `IMAGE_FORMAT_R11F_G11F_B10F`, `BUILT_IN_PRIMITIVE_ID`, `BUILT_IN_WORKGROUP_ID`, `BUILT_IN_LOCAL_INVOCATION_ID`, `DIM_2D`, `DIM_CUBE`
+- **Comptimes (194):** `SPIRV_MAGIC`, `SPIRV_VERSION_1_3`, `OP_EXT_INST_IMPORT`, `OP_EXT_INST`, `OP_MEMORY_MODEL`, `OP_ENTRY_POINT`, `OP_EXECUTION_MODE`, `OP_CAPABILITY`, `OP_TYPE_VOID`, `OP_TYPE_BOOL`, `OP_TYPE_INT`, `OP_TYPE_FLOAT`, `OP_TYPE_VECTOR`, `OP_TYPE_ARRAY`, `OP_TYPE_RUNTIME_ARRAY`, `OP_TYPE_STRUCT`, `OP_TYPE_POINTER`, `OP_TYPE_FUNCTION`, `OP_CONSTANT_TRUE`, `OP_CONSTANT_FALSE`, `OP_CONSTANT`, `OP_SPEC_CONSTANT_TRUE`, `OP_SPEC_CONSTANT_FALSE`, `OP_SPEC_CONSTANT`, `OP_FUNCTION`, `OP_FUNCTION_END`, `OP_VARIABLE`, `OP_LOAD`, `OP_STORE`, `OP_ACCESS_CHAIN`, `OP_DECORATE`, `OP_MEMBER_DECORATE`, `OP_CONVERT_F_TO_U`, `OP_CONVERT_F_TO_S`, `OP_CONVERT_S_TO_F`, `OP_CONVERT_U_TO_F`, `OP_BITCAST`, `OP_CONTROL_BARRIER`, `OP_MEMORY_BARRIER`, `OP_ATOMIC_COMPARE_EXCHANGE`, `OP_ATOMIC_I_ADD`, `OP_ATOMIC_U_MAX`, `OP_I_ADD`, `OP_F_ADD`, `OP_I_SUB`, `OP_F_SUB`, `OP_I_MUL`, `OP_F_MUL`, `OP_F_DIV`, `OP_LOGICAL_OR`, `OP_LOGICAL_AND`, `OP_LOGICAL_NOT`, `OP_SELECT`, `OP_I_EQUAL`, `OP_I_NOT_EQUAL`, `OP_U_GREATER_THAN_EQUAL`, `OP_U_LESS_THAN`, `OP_F_ORD_LESS_THAN`, `OP_F_ORD_GREATER_THAN`, `OP_F_ORD_GREATER_THAN_EQUAL`, `OP_SHIFT_RIGHT_LOGICAL`, `OP_SHIFT_RIGHT_ARITHMETIC`, `OP_SHIFT_LEFT_LOGICAL`, `OP_BITWISE_OR`, `OP_BITWISE_XOR`, `OP_BITWISE_AND`, `OP_LOOP_MERGE`, `OP_SELECTION_MERGE`, `OP_LABEL`, `OP_BRANCH`, `OP_BRANCH_CONDITIONAL`, `OP_KILL`, `OP_RETURN`, `GLSL_F_ABS`, `GLSL_FLOOR`, `GLSL_FRACT`, `GLSL_EXP2`, `GLSL_LOG2`, `GLSL_SQRT`, `GLSL_INVERSE_SQRT`, `GLSL_U_MIN`, `GLSL_S_MIN`, `GLSL_U_MAX`, `GLSL_S_MAX`, `GLSL_FMA`, `GLSL_FIND_I_LSB`, `GLSL_N_MIN`, `GLSL_N_MAX`, `GLSL_N_CLAMP`, `CAPABILITY_SHADER`, `ADDRESSING_LOGICAL`, `MEMORY_GLSL450`, `MODEL_GL_COMPUTE`, `MODE_LOCAL_SIZE`, `STORAGE_INPUT`, `STORAGE_FUNCTION`, `STORAGE_PUSH_CONSTANT`, `STORAGE_BUFFER`, `DEC_SPEC_ID`, `DECORATION_SPEC_ID`, `DECORATION_BLOCK`, `DECORATION_ARRAY_STRIDE`, `DECORATION_BUILT_IN`, `DECORATION_BINDING`, `DECORATION_DESCRIPTOR_SET`, `DECORATION_OFFSET`, `BUILT_IN_GLOBAL_INVOCATION_ID`, `SpirvBuilder`, `SPIRV_VERSION_1_5`, `OP_EXTENSION`, `OP_TYPE_IMAGE`, `OP_TYPE_SAMPLER`, `OP_TYPE_SAMPLED_IMAGE`, `OP_CONSTANT_COMPOSITE`, `OP_COMPOSITE_CONSTRUCT`, `OP_COMPOSITE_EXTRACT`, `OP_IMAGE_SAMPLE_IMPLICIT_LOD`, `OP_IMAGE_SAMPLE_EXPLICIT_LOD`, `OP_IMAGE_FETCH`, `OP_IMAGE_READ`, `OP_IMAGE_WRITE`, `OP_IMAGE`, `OP_F_NEGATE`, `OP_U_DIV`, `OP_U_MOD`, `OP_DPDX`, `OP_DPDY`, `OP_TYPE_ACCELERATION_STRUCTURE_KHR`, `OP_TYPE_RAY_QUERY_KHR`, `OP_RAY_QUERY_INITIALIZE_KHR`, `OP_RAY_QUERY_TERMINATE_KHR`, `OP_RAY_QUERY_PROCEED_KHR`, `OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_T_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_ID_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_SBT_OFFSET_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_BARYCENTRICS_KHR`, `OP_RAY_QUERY_GET_INTERSECTION_FRONT_FACE_KHR`, `GLSL_SIN`, `GLSL_COS`, `GLSL_ATAN2`, `GLSL_POW`, `GLSL_PACK_HALF2X16`, `GLSL_UNPACK_HALF2X16`, `IMAGE_OPERANDS_LOD`, `IMAGE_OPERANDS_GRAD`, `MODEL_VERTEX`, `MODEL_FRAGMENT`, `MODE_ORIGIN_UPPER_LEFT`, `MODE_EARLY_FRAGMENT_TESTS`, `STORAGE_UNIFORM_CONSTANT`, `STORAGE_OUTPUT`, `DECORATION_FLAT`, `DECORATION_LOCATION`, `DECORATION_NON_UNIFORM`, `BUILT_IN_POSITION`, `BUILT_IN_FRAG_COORD`, `BUILT_IN_VERTEX_INDEX`, `BUILT_IN_INSTANCE_INDEX`, `CAPABILITY_IMAGE_QUERY`, `CAPABILITY_SHADER_NON_UNIFORM`, `CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING`, `CAPABILITY_RAY_QUERY_KHR`, `CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS`, `CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT`, `CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT`, `CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC`, `CAPABILITY_GROUP_NON_UNIFORM_BALLOT`, `CAPABILITY_GEOMETRY`, `STORAGE_WORKGROUP`, `OP_GROUP_NON_UNIFORM_ELECT`, `OP_GROUP_NON_UNIFORM_BALLOT`, `OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT`, `OP_GROUP_NON_UNIFORM_I_ADD`, `OP_GROUP_NON_UNIFORM_F_ADD`, `GROUP_OP_REDUCE`, `GROUP_OP_INCLUSIVE_SCAN`, `GROUP_OP_EXCLUSIVE_SCAN`, `GROUP_OP_CLUSTERED_REDUCE`, `SCOPE_DEVICE`, `SCOPE_WORKGROUP`, `SCOPE_SUBGROUP`, `IMAGE_FORMAT_UNKNOWN`, `IMAGE_FORMAT_RGBA16F`, `IMAGE_FORMAT_R11F_G11F_B10F`, `BUILT_IN_PRIMITIVE_ID`, `BUILT_IN_WORKGROUP_ID`, `BUILT_IN_LOCAL_INVOCATION_ID`, `DIM_2D`, `DIM_CUBE`
 
 ### `flint.render.spirv_validate` ([`src/flint/render/spirv_validate.mojo`](../src/flint/render/spirv_validate.mojo))
 Phase 1 (`V16`): Pure-Mojo SPIR-V 1.3 / 1.5 Structural, Type & SSA Dominance Validator (`spirv_validate.mojo`).
@@ -3801,7 +3807,7 @@ OGC 3D Tiles 1.1, Virtual Mesh & Paged Terrain Streaming Helpers (`flint.sketch.
 
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
 
-**Stats:** 90 modules (98.9% documented), 237 structs, 2 traits, 545 functions, 736 comptimes.
+**Stats:** 90 modules (98.9% documented), 237 structs, 2 traits, 545 functions, 740 comptimes.
 
 ### `flint.studio` ([`src/flint/studio/__init__.mojo`](../src/flint/studio/__init__.mojo))
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
@@ -3983,9 +3989,9 @@ Flint Studio Analytical 3D Viewport Gizmos & GPU `UiDrawList` Renderer (`gizmo.m
 
 ### `flint.studio.graph_inspector_panel` ([`src/flint/studio/graph_inspector_panel.mojo`](../src/flint/studio/graph_inspector_panel.mojo))
 Read/Debug-First Visual Graph Inspector with Safe Param Tweak & 1-Click Eject to Mojo
-- **Structs (5):** `VisualGraphNode`, `VisualGraphEdge`, `SafeGraphParam`, `GraphInspectorAction`, `GraphInspectorState` (12m)
+- **Structs (5):** `VisualGraphNode`, `VisualGraphEdge`, `SafeGraphParam`, `GraphInspectorAction`, `GraphInspectorState` (14m)
 - **Functions (3):** `bt_node_kind_label`, `compute_sugiyama_layers`, `draw_graph_inspector_panel`
-- **Comptimes (12):** `GRAPH_MODE_SHADER_IR`, `GRAPH_MODE_BEHAVIOR_TREE`, `GRAPH_MODE_WORLD_RECIPE`, `GRAPH_MODE_VFX_GRAPH`, `GRAPH_ACT_NONE`, `GRAPH_ACT_EJECT_MOJO`, `GRAPH_ACT_PARAM_TWEAKED`, `GRAPH_ACT_REEVAL_RECIPE`, `NODE_BADGE_IDLE`, `NODE_BADGE_OK`, `NODE_BADGE_RUNNING`, `NODE_BADGE_FAIL`
+- **Comptimes (15):** `GRAPH_MODE_SHADER_IR`, `GRAPH_MODE_BEHAVIOR_TREE`, `GRAPH_MODE_WORLD_RECIPE`, `GRAPH_MODE_VFX_GRAPH`, `GRAPH_ACT_NONE`, `GRAPH_ACT_EJECT_MOJO`, `GRAPH_ACT_PARAM_TWEAKED`, `GRAPH_ACT_REEVAL_RECIPE`, `GRAPH_ACT_COMPILE_APPLY`, `GRAPH_ACT_NODE_ADDED`, `GRAPH_ACT_NODE_DELETED`, `NODE_BADGE_IDLE`, `NODE_BADGE_OK`, `NODE_BADGE_RUNNING`, `NODE_BADGE_FAIL`
 
 ### `flint.studio.hero_library` ([`src/flint/studio/hero_library.mojo`](../src/flint/studio/hero_library.mojo))
 Flint Studio Curated CC0 Hero Prop, Foliage & Material Library (`flint.studio.hero_library`).
@@ -4113,9 +4119,9 @@ Compare complete Flint Trace Event captures, grouping repeated scopes by frame.
 
 ### `flint.studio.profiler_panel` ([`src/flint/studio/profiler_panel.mojo`](../src/flint/studio/profiler_panel.mojo))
 Docked Studio CPU/GPU Flamegraph & `AaaRenderGraph` VRAM Aliasing Inspector (`flint.studio.profiler_panel`).
-- **Structs (3):** `ProfilerFrameSample`, `ProfilerPanelAction`, `ProfilerPanelState` (13m)
+- **Structs (3):** `ProfilerFrameSample`, `ProfilerPanelAction`, `ProfilerPanelState` (20m)
 - **Functions (1):** `draw_profiler_panel`
-- **Comptimes (7):** `PROF_HISTORY_CAP`, `PROF_TAB_FLAMEGRAPH`, `PROF_TAB_VRAM_ALIASING`, `PROF_TAB_BARRIERS`, `PROF_ACT_NONE`, `PROF_ACT_SEND_TO_AGENT`, `PROF_ACT_CAPTURE_BASELINE`
+- **Comptimes (8):** `PROF_HISTORY_CAP`, `MAX_HISTORY_SPANS_PER_FRAME`, `PROF_TAB_FLAMEGRAPH`, `PROF_TAB_VRAM_ALIASING`, `PROF_TAB_BARRIERS`, `PROF_ACT_NONE`, `PROF_ACT_SEND_TO_AGENT`, `PROF_ACT_CAPTURE_BASELINE`
 
 ### `flint.studio.render_reel` ([`src/flint/studio/render_reel.mojo`](../src/flint/studio/render_reel.mojo))
 Multi-Pass 3D Product Render-Reel Engine & Reference Beat-Sheet Analyzer (`flint.studio.render_reel`).
@@ -4364,7 +4370,7 @@ Button glyphs for keyboard keycap and gamepad prompts (`flint.ui.button_glyphs`)
 
 ### `flint.ui.context` ([`src/flint/ui/context.mojo`](../src/flint/ui/context.mojo))
 Retain-Cached Immediate-Mode GPU UI Context, Themes & Studio Widgets (`flint.ui.context`).
-- **Structs (6):** `UiTheme` (2m), `RetainedWidgetState`, `DragDropPayload`, `CurveKeyframe`, `GradientStop`, `UiContext` (118m)
+- **Structs (6):** `UiTheme` (2m), `RetainedWidgetState`, `DragDropPayload`, `CurveKeyframe`, `GradientStop`, `UiContext` (119m)
 - **Functions (11):** `pack_rgba8`, `format_float2`, `utf8_drop_last_char`, `hash_ui_id`, `rgb_to_hsv`, `hsv_to_rgb`, `rgba_to_hex`, `hex_to_rgba`, `eval_curve_keyframes`, `eval_gradient_stops`, `soft_wrap_text_lines`
 - **Comptimes (51):** `UI_KEY_SPACE`, `UI_KEY_A`, `UI_KEY_C`, `UI_KEY_V`, `UI_KEY_X`, `UI_KEY_Y`, `UI_KEY_Z`, `UI_KEY_ESCAPE`, `UI_KEY_ENTER`, `UI_KEY_TAB`, `UI_KEY_BACKSPACE`, `UI_KEY_DELETE`, `UI_KEY_RIGHT`, `UI_KEY_LEFT`, `UI_KEY_DOWN`, `UI_KEY_UP`, `UI_KEY_HOME`, `UI_KEY_END`, `UI_KEY_LEFT_SHIFT`, `UI_KEY_LEFT_CTRL`, `UI_KEY_RIGHT_SHIFT`, `UI_KEY_RIGHT_CTRL`, `UI_FONT_REGULAR`, `UI_FONT_BOLD`, `UI_FONT_MONO`, `UI_ALIGN_LEFT`, `UI_ALIGN_CENTER`, `UI_ALIGN_RIGHT`, `BTN_PRIMARY`, `BTN_SECONDARY`, `BTN_GHOST`, `BTN_DANGER`, `BTN_ACCENT_OUTLINE`, `UI_CURSOR_DEFAULT`, `UI_CURSOR_POINTER`, `UI_CURSOR_CROSSHAIR`, `UI_CURSOR_TEXT`, `UI_CURSOR_MOVE`, `UI_CURSOR_NOT_ALLOWED`, `UI_CURSOR_GRAB`, `UI_CURSOR_GRABBING`, `UI_CURSOR_EW_RESIZE`, `UI_CURSOR_NS_RESIZE`, `UI_IME_CAUSE_INPUT_METHOD`, `UI_IME_CAUSE_OTHER`, `UI_IME_HINT_NONE`, `UI_IME_PURPOSE_NORMAL`, `UI_IME_PURPOSE_NUMBER`, `UI_IME_PURPOSE_PASSWORD`, `UI_IME_PURPOSE_TERMINAL`, `UI_DRAG_START_PX`
 
@@ -4503,7 +4509,7 @@ Freestanding glTF accessor decoding and indexed triangle cluster bounds.
 
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
 
-**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 13 functions, 65 comptimes.
+**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 17 functions, 65 comptimes.
 
 ### `flint.wasm_jit` ([`src/flint/wasm_jit/__init__.mojo`](../src/flint/wasm_jit/__init__.mojo))
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
@@ -4511,23 +4517,23 @@ Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flin
 
 ### `flint.wasm_jit.arm64` ([`src/flint/wasm_jit/arm64.mojo`](../src/flint/wasm_jit/arm64.mojo))
 Pure-Mojo 1.2 Native ARM64 (AArch64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.arm64`).
-- **Structs (1):** `Arm64Emitter` (105m)
+- **Structs (1):** `Arm64Emitter` (109m)
 - **Functions (1):** `jit_compile_arm64`
 - **Comptimes (14):** `COND_EQ`, `COND_NE`, `COND_CS`, `COND_CC`, `COND_MI`, `COND_PL`, `COND_VS`, `COND_VC`, `COND_HI`, `COND_LS`, `COND_GE`, `COND_LT`, `COND_GT`, `COND_LE`
 
 ### `flint.wasm_jit.exec_mem` ([`src/flint/wasm_jit/exec_mem.mojo`](../src/flint/wasm_jit/exec_mem.mojo))
 Pure-Mojo 1.2 W^X Executable Memory & Native JIT Dispatch (`flint.wasm_jit.exec_mem`).
 - **Structs (2):** `WasmJitExecMemory` (4m), `WasmJitCompiledModule` (5m)
-- **Functions (2):** `current_jit_arch`, `wasm_jit_host_supported`
+- **Functions (3):** `current_jit_arch`, `wasm_jit_host_supported`, `is_win64_jit_target`
 - **Comptimes (1):** `JitEntryFn`
 
 ### `flint.wasm_jit.types` ([`src/flint/wasm_jit/types.mojo`](../src/flint/wasm_jit/types.mojo))
 Shared ABI types, trap codes, and module input descriptors for Flint's Pure-Mojo Wasm 2.0 JIT (`flint.wasm_jit`).
 - **Structs (4):** `WasmJitCtx`, `WasmJitTypeSig` (1m), `WasmJitFuncInput`, `WasmJitModuleInput` (2m)
-- **Functions (8):** `jit_is_scalar_valtype`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
+- **Functions (10):** `jit_is_scalar_valtype`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
 - **Comptimes (50):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
 
 ### `flint.wasm_jit.x86_64` ([`src/flint/wasm_jit/x86_64.mojo`](../src/flint/wasm_jit/x86_64.mojo))
 Pure-Mojo 1.2 Native x86_64 (AMD64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.x86_64`).
-- **Structs (1):** `X86_64Emitter` (83m)
-- **Functions (1):** `jit_compile_x86_64`
+- **Structs (1):** `X86_64Emitter` (84m)
+- **Functions (2):** `jit_compile_x86_64`, `jit_compile_x86_64_win64`
