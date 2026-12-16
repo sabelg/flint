@@ -91,9 +91,25 @@ from flint.devtools.safe_fs import MACOS_AT_FDCWD
 from flint.ecs.world import comp_hash64
 from flint.net.kex import ed25519_public_key
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
+from flint.render.shader_dsl import ShaderDsl
+from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
 from flint.scene.scene import PrefabInstanceComponent
-from flint.studio.graph_inspector_panel import GRAPH_MODE_VFX_GRAPH, GraphInspectorState
-from flint.studio.profiler_panel import ProfilerPanelState, draw_profiler_panel
+from flint.studio.graph_inspector_panel import (
+    GRAPH_ACT_COMPILE_APPLY,
+    GRAPH_ACT_NODE_ADDED,
+    GRAPH_ACT_NODE_DELETED,
+    GRAPH_MODE_SHADER_IR,
+    GRAPH_MODE_VFX_GRAPH,
+    GraphInspectorState,
+    draw_graph_inspector_panel,
+)
+from flint.studio.profiler_panel import (
+    MAX_HISTORY_SPANS_PER_FRAME,
+    PROF_HISTORY_CAP,
+    ProfilerPanelState,
+    draw_profiler_panel,
+)
+from flint.vfx.effect_tree import EffectTree, validate_effect_tree
 from flint.studio.studio_app import FlintStudioState
 from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.studio_panels import AssetBrowserPanelState
@@ -659,7 +675,8 @@ def main() raises:
     test_v22e_spatial_grid_fem_normals_and_cluster_dag_flvm()
     test_v23d_nav_seed_no_wipeout_usda_ddc_and_delete_invalidation()
     test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming()
-    print("[PASS] ALL v22-E + v23-D + POD 5 TESTS PASSED!")
+    test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod()
+    print("[PASS] ALL v22-E + v23-D + POD 5 + R8 v31 TESTS PASSED!")
 
 
 def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
@@ -1119,3 +1136,196 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     _ = remove_file(g_pf[1])
     _ = remove_file(bad_pf_p)
     _ = remove_file(main_scene_p)
+
+
+def _r8_test_surface_eval(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var rgh = dsl.param_float("roughness", Float32(0.40), Float32(0.05), Float32(1.0))
+    return SurfaceShaderOutputs(base_color=inp.color, roughness=rgh)
+
+
+def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
+    print("  [6/6] R8 v31: Graph live recompile & .flvfx compile, ring-buffered zero-copy flamegraph pan/tooltip, AssetServer VRAM mip release & mesh LOD slab streaming...")
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. Node Graph live add_node/connect_pin -> apply_edits_to_shader_ir() -> eject_to_mojo() + compile_vfx_graph_to_flvfx()
+    var sh = SurfaceShader("r8_live_mat", _r8_test_surface_eval)
+    var ir0 = sh.compile_ir()
+    var gi = GraphInspectorState()
+    gi.load_shader_ir(ir0)
+    assert_equal(gi.mode, GRAPH_MODE_SHADER_IR)
+    var base_insts = gi.cached_shader_ir.inst_count()
+
+    # Add a new SSA node (`sin` labeled via add_node) and wire input -> new node -> output
+    var sin_idx = gi.add_node("sin", "f32")
+    var out_idx = -1
+    for i in range(len(gi.nodes)):
+        if gi.nodes[i].title.startswith("out."):
+            out_idx = i
+            break
+    assert_true(sin_idx > 0 and out_idx >= 0)
+    assert_true(gi.connect_pin(0, 0, sin_idx, 0))
+    assert_true(gi.connect_pin(sin_idx, 0, out_idx, 1))
+    assert_true(gi.apply_edits_to_shader_ir())
+    assert_true(gi.cached_shader_ir.inst_count() > base_insts)
+    assert_true(gi.live_compile_count >= 1)
+    assert_false(gi.params_dirty)
+    var ej = gi.eject_to_mojo()
+    assert_true(ej[1].find("dsl.sin(") >= 0, "Ejected Mojo source must reflect live added `sin` SSA node")
+
+    # Test interactive UI buttons in draw_graph_inspector_panel (VFX tab + [+ Node] + [Compile/Apply] + [Delete])
+    var ui_g = UiContext()
+    var rect_g = RectF(0.0, 0.0, 560.0, 320.0)
+    # Click VFX tab (x0=8, widths: 72+4 + 82+4 + 82+4 = 248 -> VFX tab starts at 256, y=8..30)
+    ui_g.mouse_x = Float32(270.0)
+    ui_g.mouse_y = Float32(18.0)
+    ui_g.mouse_pressed_l = True
+    ui_g.mouse_down_l = True
+    _ = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
+    assert_equal(gi.mode, GRAPH_MODE_VFX_GRAPH)
+    assert_true(len(gi.nodes) >= 3)
+
+    # Click [+ Node] button (y = 8 + 22 + 5 = 35..55, x = 8..66)
+    var n_before_add = len(gi.nodes)
+    ui_g.mouse_x = Float32(30.0)
+    ui_g.mouse_y = Float32(44.0)
+    var act_add = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
+    assert_equal(act_add.kind, GRAPH_ACT_NODE_ADDED)
+    assert_equal(len(gi.nodes), n_before_add + 1)
+
+    # Click [Compile/Apply] in VFX mode -> emits schema-valid .flvfx JSON!
+    # x = 8 + 58 + 4 + 52 + 4 = 126..216, y = 35..55
+    ui_g.mouse_x = Float32(160.0)
+    ui_g.mouse_y = Float32(44.0)
+    var act_cmp = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
+    assert_equal(act_cmp.kind, GRAPH_ACT_COMPILE_APPLY)
+    assert_true(act_cmp.ejected_source.find('"format":"flvfx"') >= 0)
+    var parsed_vfx = EffectTree.from_json(act_cmp.ejected_source)
+    var vfx_val = validate_effect_tree(parsed_vfx)
+    assert_true(vfx_val.valid, "Compiled .flvfx graph must pass validate_effect_tree")
+    assert_equal(len(parsed_vfx.elements), len(gi.nodes))
+
+    # Also test direct compile_vfx_graph_to_flvfx() and [Delete] button
+    var direct_flvfx = gi.compile_vfx_graph_to_flvfx()
+    assert_true(direct_flvfx.find('"format":"flvfx"') >= 0)
+    ui_g.mouse_x = Float32(90.0)  # Delete button x = 70..122
+    ui_g.mouse_y = Float32(44.0)
+    var act_del = draw_graph_inspector_panel(ui_g, gi, rect_g, StudioTheme())
+    assert_equal(act_del.kind, GRAPH_ACT_NODE_DELETED)
+    assert_equal(len(gi.nodes), n_before_add)
+
+    # 2. Ring-Buffered Zero-Copy ProfilerPanelState: O(1) push >120 frames, 256-span cap, drag pan & hover tooltip
+    var pstate = ProfilerPanelState()
+    var znames: List[String] = [String("MainFrame"), String("HotKernel"), String("TinyLeaf")]
+    var many_evs = List[DisplayEvent](capacity=512)
+    # 510 tiny spans (0.01ms) + 2 hot spans (4.0ms & 3.0ms) -> top-256 cap MUST retain the hot spans!
+    many_evs.append(DisplayEvent(0, 0, 0, Float32(0.0), Float32(10.0)))
+    many_evs.append(DisplayEvent(1, 0, 1, Float32(1.0), Float32(5.0)))
+    for i in range(510):
+        var t0 = Float32(i) * Float32(0.015)
+        many_evs.append(DisplayEvent(2, 0, 2, t0, t0 + Float32(0.01)))
+    pstate.set_cpu_flamegraph(many_evs, znames)
+    var g_list = List[AaaGpuPassTiming]()
+    g_list.append(AaaGpuPassTiming("DeferredLighting", UInt64(2_000_000), Float64(2.0)))
+
+    # Push 150 frames (> PROF_HISTORY_CAP=120) -> ring wraps in O(1) without pop(0)
+    for fi in range(150):
+        pstate.push_frame(Float32(10.0), Float32(2.0) + Float32(fi % 5) * Float32(0.1), g_list, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    assert_equal(pstate.frame_count(), PROF_HISTORY_CAP)
+    assert_equal(len(pstate.frames), PROF_HISTORY_CAP)
+    assert_equal(pstate.ring_head, 30)  # (150 - 120) % 120 == 30
+    assert_equal(pstate.frame_at(0).frame_index, 31)
+    assert_equal(pstate.frame_at(PROF_HISTORY_CAP - 1).frame_index, 150)
+
+    # Verify per-frame history span cap = MAX_HISTORY_SPANS_PER_FRAME (256) and top-cost spans preserved
+    pstate.selected_frame = PROF_HISTORY_CAP - 1
+    assert_equal(len(pstate.active_cpu_events_ref()), MAX_HISTORY_SPANS_PER_FRAME)
+    assert_equal(pstate.active_cpu_events_ref()[0].zone, 0)
+    assert_equal(pstate.active_cpu_events_ref()[1].zone, 1)
+
+    # Verify interactive zoom, horizontal mouse drag pan (`flame_pan_ms`), and hover tooltip with % of frame
+    pstate.set_flame_window(Float32(4.0), Float32(0.0))
+    var ui_prof = UiContext()
+    var prect = RectF(0.0, 0.0, 520.0, 260.0)
+    # Press and drag left inside flamegraph track -> advances flame_pan_ms > 0
+    ui_prof.mouse_x = Float32(220.0)
+    ui_prof.mouse_y = Float32(110.0)
+    ui_prof.mouse_pressed_l = True
+    ui_prof.mouse_down_l = True
+    ui_prof.mouse_delta_x = Float32(-60.0)
+    _ = draw_profiler_panel(ui_prof, pstate, prect, StudioTheme())
+    assert_true(pstate.is_panning_flame)
+    assert_true(pstate.flame_pan_ms > Float32(0.1), "Horizontal drag pan must update flame_pan_ms")
+
+    # Reset zoom/pan and hover over MainFrame (depth 0, y = body_r.y(76) + 20 = 96..107.5, x = track_x(72)..506)
+    pstate.reset_flame_window()
+    ui_prof.mouse_pressed_l = False
+    ui_prof.mouse_down_l = False
+    ui_prof.mouse_delta_x = Float32(0.0)
+    ui_prof.mouse_x = Float32(140.0)
+    ui_prof.mouse_y = Float32(100.0)
+    _ = draw_profiler_panel(ui_prof, pstate, prect, StudioTheme())
+    assert_true(pstate.hovered_span_tooltip.find("MainFrame") >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("lane=CPU Main") >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("depth=0") >= 0)
+    assert_true(pstate.hovered_span_tooltip.find("% of frame") >= 0)
+
+    # 3. AssetServer real VRAM mip byte release + pending_vram_mip_releases + Mesh LOD slab streaming
+    var vpx = List[UInt32](length=32 * 32, fill=UInt32(0xFF33AA77))
+    var vpng = encode_png(vpx, 32, 32)
+    var vmeta = AssetMeta()
+    vmeta.asset_kind = ASSET_KIND_TEXTURE
+    vmeta.generate_mips = True
+    vmeta.tail_first_mip = 3
+    var vbundle = cook_png_texture_bundle(vpng, vmeta, "tex/r8_vram_release.png", allow_auto_pool=False)
+    assert_true(vbundle.valid)
+    var v_flpk = "/tmp/flint_r8_v31_vram_" + String(pid) + ".flpk"
+    assert_true(write_flpk_v3(v_flpk, vbundle.chunks))
+
+    var asrv = AssetServer(enable_watcher=False)
+    assert_true(asrv.mount_flpk(v_flpk))
+    var htex = asrv.load_texture("tex/r8_vram_release.png")
+    asrv.request_texture_mips(htex, 0)
+    for _ in range(8):
+        _ = asrv.tick()
+    assert_equal(asrv.textures.get_ptr(htex).value()[unsafe_offset=0].resident_min_mip, 0)
+    # Seed GPU VRAM residency on the texture slot to verify real VRAM byte decrement & release descriptors
+    var init_vram = 65536
+    assert_true(asrv.textures.set_slot_vram_bytes(htex, init_vram))
+    assert_equal(asrv.textures.vram_live_bytes, init_vram)
+    assert_equal(asrv.total_vram_live_bytes(), init_vram)
+
+    var n_dem = asrv.demote_referenced_mips_under_pressure(target_max_bytes=1)
+    assert_true(n_dem >= 1)
+    assert_true(asrv.textures.vram_live_bytes < init_vram, "Demoting mips must decrement textures.vram_live_bytes")
+    assert_true(asrv.total_vram_live_bytes() < init_vram)
+    assert_equal(asrv.pending_vram_mip_release_count(), n_dem)
+    var releases = asrv.drain_pending_vram_mip_releases()
+    assert_equal(len(releases), n_dem)
+    assert_equal(asrv.pending_vram_mip_release_count(), 0)
+    assert_true(releases[0].released_vram_bytes > 0 and releases[0].new_min_mip > releases[0].released_mip)
+    _ = remove_file(v_flpk)
+
+    # Mesh LOD slab streaming updates resident_lod, resident_lod_slab, slot_cpu_bytes & slot_vram_bytes
+    var lod_model = NativeModel()
+    lod_model.meshes.append(sphere(Float32(1.0), 16, True))
+    var lod_glb = encode_native_glb(lod_model)
+    var lod_dir = _tmp_dir("r8_v31_lod")
+    var lod_p = lod_dir + "/orb.glb"
+    assert_true(write_bytes(lod_p, lod_glb))
+    var msrv = AssetServer(enable_watcher=False)
+    msrv.loose_root = lod_dir
+    var hmesh = msrv.load_mesh("orb.glb")
+    assert_true(msrv.meshes.is_loaded(hmesh))
+    assert_true(msrv.request_mesh_lod(hmesh, 0))
+    assert_true(msrv.tick() >= 1)
+    var vram_lod0 = msrv.meshes.vram_live_bytes
+    var slab_lod0 = len(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod_slab)
+    assert_true(vram_lod0 > 0 and slab_lod0 == vram_lod0)
+
+    assert_true(msrv.request_mesh_lod(hmesh, 2))
+    assert_true(msrv.tick() >= 1)
+    var vram_lod2 = msrv.meshes.vram_live_bytes
+    var slab_lod2 = len(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod_slab)
+    assert_true(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod >= 1)
+    assert_true(slab_lod2 > 0 and vram_lod2 == slab_lod2 and vram_lod2 < vram_lod0)
+    _ = remove_file(lod_p)

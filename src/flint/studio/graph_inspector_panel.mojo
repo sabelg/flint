@@ -86,8 +86,18 @@ from flint.render.shader_dsl import (
     IR_OP_SQRT,
     IR_OP_VEC_CROSS,
     IR_OP_VEC_DOT,
+    IR_TYPE_BOOL,
+    IR_TYPE_F32,
+    IR_TYPE_I32,
+    IR_TYPE_U32,
+    IR_TYPE_VEC2,
+    IR_TYPE_VEC3,
+    IR_TYPE_VEC4,
     SHADER_PARAM_KIND_FLOAT,
     ShaderIrGraph,
+    ShaderIrInput,
+    ShaderIrInst,
+    ShaderIrOutput,
     ShaderParamBlock,
     ir_op_name,
     ir_type_name,
@@ -96,6 +106,29 @@ from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
 from flint.ui.flexbox_dock import RectF
 from flint.ui.theme import StudioTheme, rgba8, rgba8_with_alpha
+from flint.vfx.effect_tree import (
+    EffectTree,
+    VFX_CARRIER_BILLBOARD,
+    VFX_CARRIER_LIGHT,
+    VFX_CARRIER_MESH,
+    VFX_CARRIER_SCREEN,
+    VFX_CARRIER_STRIP,
+    VFX_KIND_MESH,
+    VFX_KIND_PARTICLE,
+    VFX_KIND_PARTICLE_STRIP,
+    VFX_KIND_SCREEN,
+    VFX_KIND_SPAWN_MACHINE,
+    VFX_REL_EMITS,
+    VFX_REL_ILLUMINATES,
+    VFX_REL_TRIGGERS,
+    VFX_ROLE_EVENT_BURST,
+    VFX_ROLE_LIGHT_SOURCE,
+    VFX_ROLE_MAIN_FORM,
+    VFX_ROLE_SUPPORT_FORM,
+    VFX_ROLE_TRAIL,
+    VfxElement,
+    VfxRelation,
+)
 
 comptime GRAPH_MODE_SHADER_IR: Int = 0
 comptime GRAPH_MODE_BEHAVIOR_TREE: Int = 1
@@ -106,6 +139,9 @@ comptime GRAPH_ACT_NONE: Int = 0
 comptime GRAPH_ACT_EJECT_MOJO: Int = 1
 comptime GRAPH_ACT_PARAM_TWEAKED: Int = 2
 comptime GRAPH_ACT_REEVAL_RECIPE: Int = 3
+comptime GRAPH_ACT_COMPILE_APPLY: Int = 4
+comptime GRAPH_ACT_NODE_ADDED: Int = 5
+comptime GRAPH_ACT_NODE_DELETED: Int = 6
 
 comptime NODE_BADGE_IDLE: Int = 0
 comptime NODE_BADGE_OK: Int = 1       # BT_SUCCESS / Cache HIT / Valid SSA
@@ -150,6 +186,134 @@ def _gi_draw_text(
 
 def _gi_hit(mx: Float32, my: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Bool:
     return mx >= x and mx <= x + w and my >= y and my <= y + h
+
+
+def _gi_parse_uint_after(s: String, start_byte: Int) -> Int:
+    var b = s.as_bytes()
+    var n = len(b)
+    var i = start_byte
+    while i < n and (b[i] == UInt8(32) or b[i] == UInt8(9)):
+        i += 1
+    var found = False
+    var acc = 0
+    while i < n and b[i] >= UInt8(48) and b[i] <= UInt8(57):
+        found = True
+        acc = acc * 10 + Int(b[i] - UInt8(48))
+        i += 1
+    return acc if found else -1
+
+
+def _gi_parse_f32_opt(s: String, fallback: Float32) -> Float32:
+    var b = s.as_bytes()
+    var n = len(b)
+    var i = 0
+    while i < n and not (
+        (b[i] >= UInt8(48) and b[i] <= UInt8(57))
+        or b[i] == UInt8(45)
+        or b[i] == UInt8(46)
+    ):
+        i += 1
+    if i >= n:
+        return fallback
+    var neg = False
+    if b[i] == UInt8(45):
+        neg = True
+        i += 1
+    var found = False
+    var val = Float64(0.0)
+    while i < n and b[i] >= UInt8(48) and b[i] <= UInt8(57):
+        found = True
+        val = val * 10.0 + Float64(Int(b[i] - UInt8(48)))
+        i += 1
+    if i < n and b[i] == UInt8(46):
+        i += 1
+        var scale = 0.1
+        while i < n and b[i] >= UInt8(48) and b[i] <= UInt8(57):
+            found = True
+            val += Float64(Int(b[i] - UInt8(48))) * scale
+            scale *= 0.1
+            i += 1
+    if not found:
+        return fallback
+    return Float32(-val if neg else val)
+
+
+def _shader_type_from_label(s: String) -> Int:
+    var low = s.lower()
+    if low.find("vec4") >= 0: return IR_TYPE_VEC4
+    if low.find("vec3") >= 0: return IR_TYPE_VEC3
+    if low.find("vec2") >= 0: return IR_TYPE_VEC2
+    if low.find("bool") >= 0: return IR_TYPE_BOOL
+    if low.find("u32") >= 0: return IR_TYPE_U32
+    if low.find("i32") >= 0: return IR_TYPE_I32
+    return IR_TYPE_F32
+
+
+def _shader_op_from_label(title: String, subtitle: String, in_count: Int) -> Tuple[Int, Bool]:
+    """Maps a visual node's title/subtitle to a `ShaderIrGraph` SSA opcode."""
+    var t = title.lower()
+    var sub = subtitle.lower()
+    if t == "const_f32" or t == "const" or t == "float" or sub.find("const_f32") >= 0:
+        return (IR_OP_CONST_F32, True)
+    if t == "const_u32": return (IR_OP_CONST_U32, True)
+    if t == "const_i32": return (IR_OP_CONST_I32, True)
+    if t == "const_bool": return (IR_OP_CONST_BOOL, True)
+    if t == "param_f32" or t == "param": return (IR_OP_PARAM_F32, True)
+    if t == "input": return (IR_OP_INPUT, True)
+    if t == "fneg" or t == "neg": return (IR_OP_FNEG, True)
+    if t == "fadd" or t == "add" or sub.find("fadd") >= 0: return (IR_OP_FADD, True)
+    if t == "fsub" or t == "sub" or sub.find("fsub") >= 0: return (IR_OP_FSUB, True)
+    if t == "fmul" or t == "mul" or t == "multiply" or sub.find("fmul") >= 0: return (IR_OP_FMUL, True)
+    if t == "fdiv" or t == "div": return (IR_OP_FDIV, True)
+    if t == "fma" or t == "mad": return (IR_OP_FMA, True)
+    if t == "fabs" or t == "abs": return (IR_OP_FABS, True)
+    if t == "floor": return (IR_OP_FLOOR, True)
+    if t == "fract": return (IR_OP_FRACT, True)
+    if t == "sin": return (IR_OP_SIN, True)
+    if t == "cos": return (IR_OP_COS, True)
+    if t == "pow": return (IR_OP_POW, True)
+    if t == "exp2": return (IR_OP_EXP2, True)
+    if t == "log2": return (IR_OP_LOG2, True)
+    if t == "sqrt": return (IR_OP_SQRT, True)
+    if t == "rsqrt": return (IR_OP_RSQRT, True)
+    if t == "fmin" or t == "min": return (IR_OP_FMIN, True)
+    if t == "fmax" or t == "max": return (IR_OP_FMAX, True)
+    if t == "fclamp" or t == "clamp": return (IR_OP_FCLAMP, True)
+    if t == "select_f32" or t == "select": return (IR_OP_SELECT_F32, True)
+    if t == "vec2" or t == "construct_vec2": return (IR_OP_CONSTRUCT_VEC2, True)
+    if t == "vec3" or t == "construct_vec3": return (IR_OP_CONSTRUCT_VEC3, True)
+    if t == "vec4" or t == "construct_vec4": return (IR_OP_CONSTRUCT_VEC4, True)
+    if t == "extract": return (IR_OP_EXTRACT, True)
+    if t == "dot" or t == "vec_dot": return (IR_OP_VEC_DOT, True)
+    if t == "cross" or t == "vec_cross": return (IR_OP_VEC_CROSS, True)
+    if in_count >= 3:
+        return (IR_OP_FMA, False)
+    if in_count == 2:
+        return (IR_OP_FMUL, False)
+    if in_count == 1:
+        return (IR_OP_FABS, False)
+    return (IR_OP_CONST_F32, False)
+
+
+def _vfx_sanitize_id(title: String, idx: Int) -> String:
+    var out = String("")
+    var bs = title.as_bytes()
+    for i in range(len(bs)):
+        var c = bs[i]
+        var is_alnum = (
+            (c >= UInt8(65) and c <= UInt8(90))
+            or (c >= UInt8(97) and c <= UInt8(122))
+            or (c >= UInt8(48) and c <= UInt8(57))
+            or c == UInt8(95)
+            or c == UInt8(45)
+        )
+        if is_alnum:
+            out += chr(Int(c))
+        elif c == UInt8(32) or c == UInt8(46):
+            out += "_"
+    if out.byte_length() == 0:
+        return "elem_" + String(idx)
+    return out
 
 
 def bt_node_kind_label(kind: UInt8) -> String:
@@ -321,7 +485,9 @@ struct GraphInspectorState(Copyable, Movable, Resource):
     var recipe_cache_misses: Int
     var last_ejected_mojo: String
     var last_ejected_path: String
+    var last_compiled_flvfx: String
     var eject_count: Int
+    var live_compile_count: Int
     var bound_entity_id: Int
     var params_dirty: Bool
 
@@ -349,7 +515,9 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.recipe_cache_misses = 0
         self.last_ejected_mojo = String("")
         self.last_ejected_path = String("")
+        self.last_compiled_flvfx = String("")
         self.eject_count = 0
+        self.live_compile_count = 0
         self.bound_entity_id = -1
         self.params_dirty = False
 
@@ -802,7 +970,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 expr = "dsl.cross(" + sa + ", " + sb + ")"
             else:
                 expr = "dsl." + ir_op_name(ins.op) + "(" + sa + (", " + sb if ins.b != 0 else "") + (", " + sc if ins.c != 0 else "") + ")"
-            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + "\n"
+            var lbl_note = (" (" + ins.label + ")") if (ins.label.byte_length() > 0 and ins.label != ir_op_name(ins.op)) else String("")
+            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + lbl_note + "\n"
 
         # Bind outputs from traversed SSA IDs
         var albedo_ref = String("inp.color")
@@ -835,12 +1004,342 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         body += "    return out\n"
         return body^
 
+    def apply_edits_to_shader_ir(mut self) -> Bool:
+        """Live compiler bridge: syncs added/removed/connected visual nodes and tweaked
+        `ShaderParamBlock` parameters directly into `cached_shader_ir` in topological SSA order
+        so `eject_to_mojo()` and live shader recompile reflect the edited graph."""
+        if self.mode != GRAPH_MODE_SHADER_IR:
+            return False
+        var n = len(self.nodes)
+        if n == 0:
+            return False
+
+        var ir_name = self.cached_shader_ir.name if self.has_cached_shader_ir else self.graph_title
+        if ir_name.startswith("SurfaceShader: "):
+            var trimmed_ir = String(ir_name[byte=15:])
+            ir_name = trimmed_ir^
+        if ir_name.byte_length() == 0:
+            ir_name = String("studio_edited_shader")
+
+        var prev_ir = self.cached_shader_ir.copy()
+        var rebuilt = ShaderIrGraph(ir_name)
+        if self.has_cached_shader_ir:
+            rebuilt.uses_texture = prev_ir.uses_texture
+            rebuilt.uses_sample_grad = prev_ir.uses_sample_grad
+            rebuilt.uses_wpo = prev_ir.uses_wpo
+            rebuilt.is_portable = prev_ir.is_portable
+            rebuilt.non_portable_reason = prev_ir.non_portable_reason
+            rebuilt.stage_meta = prev_ir.stage_meta.copy()
+            rebuilt.params = self.shader_params.copy()
+        else:
+            rebuilt.params = self.shader_params.copy()
+
+        # Sync tweaked SafeGraphParam values back into rebuilt.params & self.shader_params
+        for pi in range(len(self.params)):
+            ref sp = self.params[pi]
+            if sp.owner_node_id >= 0 and sp.owner_node_id < 16:
+                rebuilt.params.values[sp.owner_node_id] = sp.value
+                self.shader_params.values[sp.owner_node_id] = sp.value
+
+        # Compute deterministic Kahn topological order over visual nodes
+        var indeg = List[Int](length=n, fill=0)
+        for ei in range(len(self.edges)):
+            var s = self.edges[ei].src_idx
+            var d = self.edges[ei].dst_idx
+            if s >= 0 and s < n and d >= 0 and d < n and s != d:
+                indeg[d] += 1
+        var topo = List[Int](capacity=n)
+        var queued = List[Bool](length=n, fill=False)
+        for _ in range(n):
+            var picked = -1
+            for i in range(n):
+                if not queued[i] and indeg[i] == 0:
+                    picked = i
+                    break
+            if picked < 0:
+                for i in range(n):
+                    if not queued[i]:
+                        picked = i
+                        break
+            if picked < 0:
+                break
+            queued[picked] = True
+            topo.append(picked)
+            for ei in range(len(self.edges)):
+                if self.edges[ei].src_idx == picked:
+                    var d = self.edges[ei].dst_idx
+                    if d >= 0 and d < n and indeg[d] > 0:
+                        indeg[d] -= 1
+
+        # Assign unique non-zero SSA IDs in topological order
+        var node_ssa = List[UInt32](length=n, fill=UInt32(0))
+        var next_ssa = UInt32(1)
+        for ti in range(len(topo)):
+            var ni = topo[ti]
+            if not self.nodes[ni].title.startswith("out."):
+                node_ssa[ni] = next_ssa
+                next_ssa += 1
+
+        var first_valid_ssa = UInt32(0)
+        for ti in range(len(topo)):
+            var ni = topo[ti]
+            ref nd = self.nodes[ni]
+            if nd.title.startswith("out."):
+                continue
+
+            # Collect incoming edges sorted by dst_pin
+            var in_srcs = List[Int]()
+            var in_pins = List[Int]()
+            for ei in range(len(self.edges)):
+                if self.edges[ei].dst_idx == ni:
+                    var s = self.edges[ei].src_idx
+                    if s >= 0 and s < n and node_ssa[s] != 0:
+                        in_srcs.append(s)
+                        in_pins.append(self.edges[ei].dst_pin)
+            for a in range(1, len(in_srcs)):
+                var ks = in_srcs[a]
+                var kp = in_pins[a]
+                var j = a - 1
+                while j >= 0 and in_pins[j] > kp:
+                    in_srcs[j + 1] = in_srcs[j]
+                    in_pins[j + 1] = in_pins[j]
+                    j -= 1
+                in_srcs[j + 1] = ks
+                in_pins[j + 1] = kp
+
+            var ssa_id = node_ssa[ni]
+            if first_valid_ssa == 0:
+                first_valid_ssa = ssa_id
+
+            var low_t = nd.title.lower()
+            var is_param_badge = nd.badge_text.startswith("p") and _gi_parse_uint_after(nd.badge_text, 1) >= 0
+            var is_std_input_name = (
+                low_t == "color"
+                or low_t == "base_color"
+                or low_t == "albedo"
+                or low_t == "world_pos"
+                or low_t == "pos"
+                or low_t == "world_normal"
+                or low_t == "normal"
+                or low_t == "uv"
+                or low_t == "time"
+            )
+            var matched_prev_input = -1
+            if self.has_cached_shader_ir and len(in_srcs) == 0:
+                for pi in range(len(prev_ir.inputs)):
+                    if prev_ir.inputs[pi].name == nd.title:
+                        matched_prev_input = pi
+                        break
+
+            if len(in_srcs) == 0 and (is_param_badge or is_std_input_name or matched_prev_input >= 0):
+                var pslot = _gi_parse_uint_after(nd.badge_text, 1) if is_param_badge else -1
+                var tkind = _shader_type_from_label(nd.badge_text)
+                if matched_prev_input >= 0:
+                    pslot = prev_ir.inputs[matched_prev_input].param_slot
+                    tkind = prev_ir.inputs[matched_prev_input].type_kind
+                elif low_t == "uv":
+                    tkind = IR_TYPE_VEC2
+                elif low_t == "color" or low_t == "base_color" or low_t == "albedo" or low_t == "world_pos" or low_t == "pos" or low_t == "world_normal" or low_t == "normal":
+                    tkind = IR_TYPE_VEC3
+                rebuilt.inputs.append(ShaderIrInput(ssa_id, nd.title, tkind, pslot))
+                continue
+
+            var op_info = _shader_op_from_label(nd.title, nd.subtitle, len(in_srcs))
+            var op_code = op_info[0]
+            var is_exact = op_info[1]
+            var rtype = _shader_type_from_label(nd.subtitle)
+            var const_u = UInt32(0)
+            var const_f = Float32(0.0)
+
+            # Recover original constant / type metadata if this node came from prev_ir `%id`
+            if self.has_cached_shader_ir and nd.subtitle.startswith("%"):
+                var orig_id = _gi_parse_uint_after(nd.subtitle, 1)
+                if orig_id > 0:
+                    for oi in range(len(prev_ir.insts)):
+                        if Int(prev_ir.insts[oi].result_id) == orig_id:
+                            rtype = prev_ir.insts[oi].result_type
+                            const_u = prev_ir.insts[oi].const_u32
+                            const_f = prev_ir.insts[oi].const_f32
+                            break
+
+            if op_code == IR_OP_CONST_F32 and const_f == Float32(0.0):
+                const_f = _gi_parse_f32_opt(nd.subtitle, Float32(1.0))
+            elif op_code == IR_OP_PARAM_F32 and const_u == UInt32(0):
+                var parsed_slot = _gi_parse_uint_after(nd.subtitle, 0)
+                if parsed_slot >= 0:
+                    const_u = UInt32(parsed_slot)
+            for pi in range(len(self.params)):
+                if self.params[pi].owner_node_id == nd.id:
+                    const_f = self.params[pi].value
+                    break
+
+            var a_id = node_ssa[in_srcs[0]] if len(in_srcs) >= 1 else first_valid_ssa
+            var b_id = node_ssa[in_srcs[1]] if len(in_srcs) >= 2 else a_id
+            var c_id = node_ssa[in_srcs[2]] if len(in_srcs) >= 3 else b_id
+            var d_id = node_ssa[in_srcs[3]] if len(in_srcs) >= 4 else c_id
+            if op_code == IR_OP_CONST_F32 or op_code == IR_OP_CONST_U32 or op_code == IR_OP_CONST_I32 or op_code == IR_OP_CONST_BOOL or op_code == IR_OP_PARAM_F32 or op_code == IR_OP_INPUT:
+                a_id = UInt32(0)
+                b_id = UInt32(0)
+                c_id = UInt32(0)
+                d_id = UInt32(0)
+
+            var inst_lbl = nd.title if (not is_exact or nd.title != ir_op_name(op_code)) else String("")
+            rebuilt.insts.append(
+                ShaderIrInst.make(
+                    op_code,
+                    result_id=ssa_id,
+                    result_type=rtype,
+                    a=a_id,
+                    b=b_id,
+                    c=c_id,
+                    d=d_id,
+                    const_u32=const_u,
+                    const_f32=const_f,
+                    label=inst_lbl,
+                )
+            )
+
+        # Emit output declarations wired from incoming edges
+        for ti in range(len(topo)):
+            var ni = topo[ti]
+            ref nd = self.nodes[ni]
+            if not nd.title.startswith("out."):
+                continue
+            var out_name = String(nd.title[byte=4:])
+            var src_ssa = first_valid_ssa
+            for ei in range(len(self.edges)):
+                if self.edges[ei].dst_idx == ni:
+                    var s = self.edges[ei].src_idx
+                    if s >= 0 and s < n and node_ssa[s] != 0:
+                        src_ssa = node_ssa[s]
+                        break
+            if src_ssa != 0:
+                rebuilt.outputs.append(ShaderIrOutput(out_name, src_ssa, _shader_type_from_label(nd.badge_text)))
+
+        # If no explicit output node was present, bind last computed SSA result to albedo
+        if len(rebuilt.outputs) == 0 and len(rebuilt.insts) > 0:
+            ref last_ins = rebuilt.insts[len(rebuilt.insts) - 1]
+            rebuilt.outputs.append(ShaderIrOutput("base_color", last_ins.result_id, last_ins.result_type))
+
+        self.shader_ir_inst_count = rebuilt.inst_count()
+        self.shader_ir_portable = rebuilt.is_portable
+        self.cached_shader_ir = rebuilt^
+        self.has_cached_shader_ir = True
+        self.params_dirty = False
+        self.live_compile_count += 1
+        return True
+
+    def compile_vfx_graph_to_flvfx(mut self) -> String:
+        """Compiles the live edited VFX visual graph into executable `.flvfx` `EffectTree` JSON IR."""
+        var title = self.graph_title
+        if title.startswith("VFX (.flvfx): "):
+            var trimmed_t = String(title[byte=14:])
+            title = trimmed_t^
+        if title.byte_length() == 0 or title == "(no graph bound)":
+            title = String("StudioVfx")
+
+        var tree = EffectTree(title, "particles", Float32(3.0), False, Float32(1.0))
+        var elem_ids = List[String](capacity=len(self.nodes))
+
+        for i in range(len(self.nodes)):
+            ref nd = self.nodes[i]
+            var base_id = _vfx_sanitize_id(nd.title, i)
+            var eid = base_id
+            var dup_n = 1
+            while tree.find_element(eid) >= 0:
+                eid = base_id + "_" + String(dup_n)
+                dup_n += 1
+            elem_ids.append(eid)
+
+            var t_low = nd.title.lower()
+            var s_low = nd.subtitle.lower()
+            var kind = VFX_KIND_PARTICLE
+            var role = VFX_ROLE_MAIN_FORM
+            var carrier = VFX_CARRIER_BILLBOARD
+            var is_force = False
+
+            if t_low.find("ribbon") >= 0 or s_low.find("ribbon") >= 0 or t_low.find("trail") >= 0 or s_low.find("strip") >= 0:
+                kind = VFX_KIND_PARTICLE_STRIP
+                role = VFX_ROLE_TRAIL
+                carrier = VFX_CARRIER_STRIP
+            elif t_low.find("mesh") >= 0 or s_low.find("mesh") >= 0 or t_low.find("debris") >= 0:
+                kind = VFX_KIND_MESH
+                role = VFX_ROLE_SUPPORT_FORM
+                carrier = VFX_CARRIER_MESH
+            elif t_low.find("spawn") >= 0 or s_low.find("spawn") >= 0 or t_low.find("emit") >= 0:
+                kind = VFX_KIND_SPAWN_MACHINE
+                role = VFX_ROLE_EVENT_BURST
+                carrier = VFX_CARRIER_BILLBOARD
+            elif t_low.find("light") >= 0 or s_low.find("light") >= 0 or t_low.find("flash") >= 0:
+                kind = VFX_KIND_PARTICLE
+                role = VFX_ROLE_LIGHT_SOURCE
+                carrier = VFX_CARRIER_LIGHT
+            elif t_low.find("screen") >= 0 or s_low.find("screen") >= 0 or t_low.find("shock") >= 0:
+                kind = VFX_KIND_SCREEN
+                role = VFX_ROLE_EVENT_BURST
+                carrier = VFX_CARRIER_SCREEN
+            elif t_low.find("force") >= 0 or s_low.find("force") >= 0 or t_low.find("wind") >= 0 or t_low.find("vortex") >= 0:
+                kind = VFX_KIND_PARTICLE
+                role = VFX_ROLE_SUPPORT_FORM
+                carrier = VFX_CARRIER_BILLBOARD
+                is_force = True
+
+            var el = VfxElement(eid, kind, role, 0)
+            el.carrier = carrier
+            if is_force:
+                el.turbulence_strength = Float32(1.5)
+                el.motion_techniques.append("turbulence")
+            if s_low.byte_length() > 0:
+                el.appearance_techniques.append(nd.subtitle)
+
+            for pi in range(len(self.params)):
+                ref p = self.params[pi]
+                if p.owner_node_id != nd.id:
+                    continue
+                var pn = p.name.lower()
+                if pn.find("count") >= 0 or pn.find("rate") >= 0:
+                    el.spawn_count = max(1, Int(p.value + Float32(0.5)))
+                elif pn.find("radius") >= 0:
+                    el.spawn_radius = max(Float32(0.01), p.value)
+                elif pn.find("life") >= 0:
+                    el.lifetime = max(Float32(0.05), p.value)
+                elif pn.find("size") >= 0 or pn.find("scale") >= 0:
+                    el.size_start = max(Float32(0.01), p.value)
+                elif pn.find("emiss") >= 0 or pn.find("glow") >= 0:
+                    el.emissive_boost = max(Float32(0.0), p.value)
+                elif pn.find("turb") >= 0 or pn.find("force") >= 0 or pn.find("speed") >= 0:
+                    el.turbulence_strength = max(Float32(0.0), p.value)
+
+            tree.elements.append(el^)
+
+        if len(tree.elements) == 0:
+            tree.elements.append(VfxElement("root_emitter", VFX_KIND_PARTICLE, VFX_ROLE_MAIN_FORM, 0))
+
+        for ei in range(len(self.edges)):
+            var s = self.edges[ei].src_idx
+            var d = self.edges[ei].dst_idx
+            if s >= 0 and s < len(elem_ids) and d >= 0 and d < len(elem_ids) and s != d:
+                var rel_t = VFX_REL_EMITS
+                if d < len(tree.elements) and tree.elements[d].role == VFX_ROLE_LIGHT_SOURCE:
+                    rel_t = VFX_REL_ILLUMINATES
+                elif s < len(tree.elements) and tree.elements[s].role == VFX_ROLE_EVENT_BURST:
+                    rel_t = VFX_REL_TRIGGERS
+                tree.relations.append(VfxRelation(elem_ids[s], elem_ids[d], rel_t))
+
+        var flvfx_json = tree.to_json()
+        self.last_compiled_flvfx = flvfx_json
+        self.params_dirty = False
+        self.live_compile_count += 1
+        return flvfx_json
+
     @no_inline
     def eject_to_mojo(mut self) -> Tuple[String, String]:
         """Generates clean, idiomatic Pure-Mojo 1.2 source code for the currently inspected graph."""
         var path: String
         var src: String
         if self.mode == GRAPH_MODE_SHADER_IR:
+            if self.params_dirty or not self.has_cached_shader_ir:
+                _ = self.apply_edits_to_shader_ir()
             path = String("build/ejected_surface_shader.mojo")
             src = (
                 '"""Ejected from Flint Studio Graph Inspector (Read/Debug-First -> Pure Mojo 1.2)."""\n'
@@ -896,12 +1395,15 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 src += "    b.end_composite()\n"
             src += "    return b^\n"
         elif self.mode == GRAPH_MODE_VFX_GRAPH:
+            var flvfx_ir = self.compile_vfx_graph_to_flvfx()
             path = String("build/ejected_vfx_graph.mojo")
             src = (
                 '"""Ejected from Flint Studio Graph Inspector (.flvfx VFX Graph -> Pure Mojo 1.2)."""\n'
+                "from flint.vfx.effect_tree import EffectTree\n\n"
                 "# Graph: " + self.graph_title + "\n"
-                "def describe_ejected_vfx_graph() -> String:\n"
-                '    return "' + self.graph_title + " (" + String(len(self.nodes)) + " nodes, " + String(len(self.edges)) + ' links)"\n'
+                "def build_ejected_vfx_tree() raises -> EffectTree:\n"
+                "    var raw_flvfx = " + json_quote(flvfx_ir) + "\n"
+                "    return EffectTree.from_json(raw_flvfx)\n"
             )
         else:
             path = String("build/ejected_world_recipe.mojo")
@@ -1181,12 +1683,12 @@ def draw_graph_inspector_panel(
     var y = rect.y + pad
     var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
 
-    # Top strip: Mode tabs + [Eject to Mojo]
-    var tabs = [String("Shader IR"), String("BehaviorTree"), String("WorldRecipe")]
+    # Top strip: Mode tabs (Shader IR / BehaviorTree / WorldRecipe / VFX) + [Eject to Mojo]
+    var tabs = [String("Shader IR"), String("BehaviorTree"), String("WorldRecipe"), String("VFX")]
     var tx = x0
     var th = Float32(22.0)
-    for ti in range(3):
-        var tw = Float32(76.0) if ti == 0 else Float32(88.0)
+    for ti in range(4):
+        var tw = Float32(72.0) if ti == 0 else (Float32(44.0) if ti == 3 else Float32(82.0))
         var sel = state.mode == ti
         var hov = _gi_hit(mx, my, tx, y, tw, th)
         dl.add_rect_styled(
@@ -1195,7 +1697,7 @@ def draw_graph_inspector_panel(
             theme.accent_primary if sel else theme.border_subtle,
             Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _gi_draw_text(dl, font_slot, ui.font, tabs[ti], tx + Float32(7.0), y + Float32(5.0), Float32(10.0), theme.accent_primary if sel else theme.text_primary)
+        _gi_draw_text(dl, font_slot, ui.font, tabs[ti], tx + Float32(6.0), y + Float32(5.0), Float32(10.0), theme.accent_primary if sel else theme.text_primary)
         if click and hov:
             if state.mode != ti:
                 state.mode = ti
@@ -1205,27 +1707,17 @@ def draw_graph_inspector_panel(
                 elif ti == GRAPH_MODE_WORLD_RECIPE and state.has_cached_world_recipe:
                     var wr_copy = state.cached_world_recipe.copy()
                     state.load_world_recipe(wr_copy)
+                elif ti == GRAPH_MODE_VFX_GRAPH and len(state.nodes) == 0:
+                    state.load_vfx_graph(
+                        "StudioVfx",
+                        [String("Spawn"), String("Force"), String("Render")],
+                        [String("vfx.spawn"), String("vfx.force"), String("vfx.ribbon")],
+                        [(0, 1), (1, 2)],
+                    )
         tx += tw + Float32(4.0)
 
-    var ej_w = Float32(96.0)
+    var ej_w = Float32(92.0)
     var ej_x = x0 + w - ej_w
-    if state.mode == GRAPH_MODE_WORLD_RECIPE and ej_x - tx >= Float32(84.0):
-        var re_w = Float32(78.0)
-        var re_x = ej_x - re_w - Float32(6.0)
-        var re_hov = _gi_hit(mx, my, re_x, y, re_w, th)
-        dl.add_rect_styled(
-            re_x, y, re_w, th,
-            theme.l3_hover if re_hov else theme.l2_card,
-            theme.accent_primary if state.params_dirty else theme.border_control,
-            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
-        )
-        _gi_draw_text(
-            dl, font_slot, ui.font, "Re-eval",
-            re_x + Float32(14.0), y + Float32(5.0), Float32(10.0),
-            theme.accent_primary if state.params_dirty else theme.text_primary,
-        )
-        if click and re_hov:
-            act.kind = GRAPH_ACT_REEVAL_RECIPE
     var ej_hov = _gi_hit(mx, my, ej_x, y, ej_w, th)
     dl.add_rect_styled(
         ej_x, y, ej_w, th,
@@ -1235,7 +1727,7 @@ def draw_graph_inspector_panel(
     )
     _gi_draw_text(
         dl, font_slot, ui.font, "Eject to Mojo",
-        ej_x + Float32(9.0), y + Float32(5.0), Float32(10.0),
+        ej_x + Float32(8.0), y + Float32(5.0), Float32(10.0),
         theme.text_on_accent if ej_hov else theme.accent_primary,
     )
     if click and ej_hov:
@@ -1243,18 +1735,100 @@ def draw_graph_inspector_panel(
         act.kind = GRAPH_ACT_EJECT_MOJO
         act.ejected_path = ejected[0]
         act.ejected_source = ejected[1]
-    y += th + Float32(6.0)
+    y += th + Float32(5.0)
 
-    # Read-only status bar
-    var info_s = state.graph_title + " · READ/DEBUG"
+    # Interactive Graph Action Strip: [+ Node] [Delete] [Compile/Apply] + Live Status
+    var ab_h = Float32(20.0)
+    var ax = x0
+    var add_w = Float32(58.0)
+    var add_hov = _gi_hit(mx, my, ax, y, add_w, ab_h)
+    dl.add_rect_styled(
+        ax, y, add_w, ab_h,
+        theme.l3_hover if add_hov else theme.l2_card,
+        theme.border_control,
+        Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    _gi_draw_text(dl, font_slot, ui.font, "+ Node", ax + Float32(8.0), y + Float32(4.0), Float32(9.5), theme.text_primary)
+    if click and add_hov:
+        var prev_sel = state.selected_node
+        var new_idx: Int
+        if state.mode == GRAPH_MODE_SHADER_IR:
+            new_idx = state.add_node("fmul", "f32", "SSA", NODE_BADGE_OK)
+        elif state.mode == GRAPH_MODE_VFX_GRAPH:
+            new_idx = state.add_node("Ribbon", "vfx.ribbon", "FLVFX", NODE_BADGE_OK)
+        elif state.mode == GRAPH_MODE_WORLD_RECIPE:
+            new_idx = state.add_node("SDF Prop", "sdf_prop", "MISS", NODE_BADGE_RUNNING)
+        else:
+            new_idx = state.add_node("Action", "act=" + String(len(state.nodes)), "IDLE", NODE_BADGE_IDLE)
+        if prev_sel >= 0 and prev_sel < new_idx:
+            _ = state.connect_pin(prev_sel, 0, new_idx, 0)
+        state.selected_node = new_idx
+        act.kind = GRAPH_ACT_NODE_ADDED
+    ax += add_w + Float32(4.0)
+
+    var del_w = Float32(52.0)
+    var can_del = state.selected_node >= 0 and state.selected_node < len(state.nodes)
+    var del_hov = can_del and _gi_hit(mx, my, ax, y, del_w, ab_h)
+    dl.add_rect_styled(
+        ax, y, del_w, ab_h,
+        theme.l3_hover if del_hov else theme.l2_card,
+        theme.status_danger if del_hov else theme.border_subtle,
+        Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    _gi_draw_text(
+        dl, font_slot, ui.font, "Delete",
+        ax + Float32(9.0), y + Float32(4.0), Float32(9.5),
+        theme.status_danger if del_hov else (theme.text_primary if can_del else theme.text_muted),
+    )
+    if click and del_hov:
+        if state.remove_node(state.selected_node):
+            act.kind = GRAPH_ACT_NODE_DELETED
+    ax += del_w + Float32(4.0)
+
+    var cmp_w = Float32(90.0)
+    var cmp_hov = _gi_hit(mx, my, ax, y, cmp_w, ab_h)
+    var cmp_lbl = String("Re-eval") if state.mode == GRAPH_MODE_WORLD_RECIPE else String("Compile/Apply")
+    dl.add_rect_styled(
+        ax, y, cmp_w, ab_h,
+        theme.accent_soft if (state.params_dirty or cmp_hov) else theme.l2_card,
+        theme.accent_primary if state.params_dirty else theme.border_control,
+        Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    _gi_draw_text(
+        dl, font_slot, ui.font, cmp_lbl,
+        ax + Float32(8.0), y + Float32(4.0), Float32(9.5),
+        theme.accent_primary if (state.params_dirty or cmp_hov) else theme.text_primary,
+    )
+    if click and cmp_hov:
+        if state.mode == GRAPH_MODE_SHADER_IR:
+            if state.apply_edits_to_shader_ir():
+                act.kind = GRAPH_ACT_COMPILE_APPLY
+        elif state.mode == GRAPH_MODE_VFX_GRAPH:
+            var flvfx_out = state.compile_vfx_graph_to_flvfx()
+            act.kind = GRAPH_ACT_COMPILE_APPLY
+            act.ejected_path = String("build/compiled_graph.flvfx")
+            act.ejected_source = flvfx_out
+        elif state.mode == GRAPH_MODE_WORLD_RECIPE:
+            act.kind = GRAPH_ACT_REEVAL_RECIPE
+        else:
+            state.params_dirty = False
+            state.live_compile_count += 1
+            act.kind = GRAPH_ACT_COMPILE_APPLY
+    ax += cmp_w + Float32(8.0)
+
+    # Live status text
+    var info_s = state.graph_title + (" · DIRTY" if state.params_dirty else " · LIVE")
     if state.mode == GRAPH_MODE_SHADER_IR:
-        info_s += " · " + String(state.shader_ir_inst_count) + " SSA insts"
+        info_s += " · " + String(state.shader_ir_inst_count) + " SSA"
+    elif state.mode == GRAPH_MODE_VFX_GRAPH:
+        info_s += " · " + String(len(state.nodes)) + " VFX nodes"
     elif state.mode == GRAPH_MODE_WORLD_RECIPE:
-        info_s += " · Cache H:" + String(state.recipe_cache_hits) + "/M:" + String(state.recipe_cache_misses)
+        info_s += " · H:" + String(state.recipe_cache_hits) + "/M:" + String(state.recipe_cache_misses)
     elif state.bt_bb_summary.byte_length() > 0:
         info_s += " · " + state.bt_bb_summary
-    _gi_draw_text(dl, font_slot, ui.font, info_s, x0, y, Float32(9.5), theme.text_secondary)
-    y += Float32(16.0)
+    if x0 + w - ax >= Float32(60.0):
+        _gi_draw_text(dl, font_slot, ui.font, info_s, ax, y + Float32(4.0), Float32(9.5), theme.text_secondary)
+    y += ab_h + Float32(6.0)
 
     # Layered DAG Canvas
     var param_area_h = Float32(min(4, len(state.params)) * 22 + 10) if len(state.params) > 0 else Float32(0.0)

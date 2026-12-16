@@ -17,9 +17,18 @@ blackboard key, and `build_choice_tree` makes the matching tree: a selector whos
 with their own guards and cooldowns; the LLM only chooses, the tree still executes.
 """
 
+from std.math import isfinite, max
 from std.time import perf_counter_ns
 from flint.ai.behavior_tree import Blackboard, BehaviorTree, BT_CMP_EQ
 from flint.assets.json import parse_json
+from flint.ecs.world import (
+    STORAGE_TABLE,
+    Component,
+    Entity,
+    Resource,
+    World,
+    comp_hash64,
+)
 from flint.ml.llm.tokenizer import BpeTokenizer
 from flint.ml.llm.model import LlmModel
 from flint.ml.llm.sample import Sampler
@@ -301,3 +310,258 @@ struct NpcBrainQueue(Copyable, Movable):
                 kept.append(r.copy())
         self.requests = kept^
         return removed
+
+
+# ============================================================================
+# Live ECS Integration (`NpcDialogueComponent`, `NpcDialogueQueueResource`, `step_npc_dialogue_system`)
+# ============================================================================
+
+
+struct NpcDialogueComponent(Component, Copyable, Movable):
+    """ECS component attaching non-blocking async `NpcBrainQueue` dialogue with streaming token
+    output, interruption/cancellation, and cooldown throttling directly to an ECS entity."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.ml.llm.NpcDialogueComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var npc_id: Int
+    var persona: String
+    var pending_prompt: String
+    var active_request_id: Int
+    var streamed_text: String
+    var last_token: String
+    var last_completed_text: String
+    var is_streaming: Bool
+    var cancel_requested: Bool
+    var max_tokens: Int
+    var max_tokens_per_tick: Int
+    var cooldown_sec: Float32
+    var cooldown_remaining: Float32
+    var utterances_completed: Int
+    var utterances_cancelled: Int
+
+    def __init__(
+        out self,
+        npc_id: Int = 0,
+        persona: String = "",
+        cooldown_sec: Float32 = Float32(1.0),
+        max_tokens: Int = 96,
+        max_tokens_per_tick: Int = 4,
+    ):
+        self.npc_id = npc_id
+        self.persona = persona
+        self.pending_prompt = String("")
+        self.active_request_id = -1
+        self.streamed_text = String("")
+        self.last_token = String("")
+        self.last_completed_text = String("")
+        self.is_streaming = False
+        self.cancel_requested = False
+        self.max_tokens = max(1, max_tokens)
+        self.max_tokens_per_tick = max(1, max_tokens_per_tick)
+        self.cooldown_sec = max(Float32(0.0), cooldown_sec) if isfinite(cooldown_sec) else Float32(0.0)
+        self.cooldown_remaining = Float32(0.0)
+        self.utterances_completed = 0
+        self.utterances_cancelled = 0
+
+    def __init__(out self, *, copy: Self):
+        self.npc_id = copy.npc_id
+        self.persona = copy.persona
+        self.pending_prompt = copy.pending_prompt
+        self.active_request_id = copy.active_request_id
+        self.streamed_text = copy.streamed_text
+        self.last_token = copy.last_token
+        self.last_completed_text = copy.last_completed_text
+        self.is_streaming = copy.is_streaming
+        self.cancel_requested = copy.cancel_requested
+        self.max_tokens = copy.max_tokens
+        self.max_tokens_per_tick = copy.max_tokens_per_tick
+        self.cooldown_sec = copy.cooldown_sec
+        self.cooldown_remaining = copy.cooldown_remaining
+        self.utterances_completed = copy.utterances_completed
+        self.utterances_cancelled = copy.utterances_cancelled
+
+    def request_dialogue(mut self, prompt: String):
+        """Queues a prompt to be submitted on the next `step_npc_dialogue_system` tick once cooldown elapses."""
+        self.pending_prompt = prompt
+
+    def request_cancel(mut self):
+        """Signals cancellation of the active streaming dialogue request on the next system tick."""
+        self.cancel_requested = True
+
+    def is_busy(self) -> Bool:
+        return self.active_request_id >= 0
+
+
+comptime NpcBrainComponent = NpcDialogueComponent
+
+
+struct NpcDialogueQueueResource(Resource, Copyable, Movable):
+    """ECS singleton resource owning the live non-blocking `NpcBrainQueue` and aggregate stats."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ml.llm.NpcDialogueQueueResource")
+
+    var queue: NpcBrainQueue
+    var total_submitted: Int
+    var total_tokens_polled: Int
+    var total_completed: Int
+    var total_cancelled: Int
+
+    def __init__(out self, max_queue_depth: Int = 64):
+        self.queue = NpcBrainQueue(max_queue_depth)
+        self.total_submitted = 0
+        self.total_tokens_polled = 0
+        self.total_completed = 0
+        self.total_cancelled = 0
+
+    def __init__(out self, *, copy: Self):
+        self.queue = copy.queue.copy()
+        self.total_submitted = copy.total_submitted
+        self.total_tokens_polled = copy.total_tokens_polled
+        self.total_completed = copy.total_completed
+        self.total_cancelled = copy.total_cancelled
+
+    def submit_prompt(mut self, npc_id: Int, prompt: String, max_tokens: Int = 96) -> Int:
+        var rid = self.queue.submit_prompt(npc_id, prompt, max_tokens)
+        if rid >= 0:
+            self.total_submitted += 1
+        return rid
+
+    def push_generated_token(mut self, request_id: Int, token_text: String, is_final: Bool = False) -> Bool:
+        return self.queue.push_generated_token(request_id, token_text, is_final)
+
+    def poll_token(mut self, request_id: Int) -> Tuple[Bool, String, Bool]:
+        return self.queue.poll_token(request_id)
+
+    def cancel(mut self, request_id: Int) -> Bool:
+        return self.queue.cancel(request_id)
+
+    def pending_count(self) -> Int:
+        return self.queue.pending_count()
+
+    def request_state(self, request_id: Int) -> Int:
+        return self.queue.request_state(request_id)
+
+    def drain_completed(mut self) -> Int:
+        return self.queue.drain_completed()
+
+
+@fieldwise_init
+struct NpcDialogueStepStats(Copyable, ImplicitlyCopyable, Movable):
+    """Per-tick telemetry returned by `step_npc_dialogue_system`."""
+    var submitted: Int
+    var tokens_polled: Int
+    var completed: Int
+    var cancelled: Int
+
+    def __init__(out self):
+        self.submitted = 0
+        self.tokens_polled = 0
+        self.completed = 0
+        self.cancelled = 0
+
+
+def _step_npc_dialogue_with_queue(
+    mut world: World,
+    mut brain_q: NpcBrainQueue,
+    dt: Float32,
+) -> NpcDialogueStepStats:
+    var safe_dt = max(Float32(0.0), dt) if isfinite(dt) else Float32(0.0)
+    var stats = NpcDialogueStepStats()
+    var q_ptr = Pointer(to=brain_q)
+    var st_ptr = Pointer(to=stats)
+
+    def _visit_npc(e: Entity, comp_ptr: Pointer[NpcDialogueComponent, MutAnyOrigin]) capturing:
+        _ = e
+        ref c = comp_ptr[unsafe_offset=0]
+        ref q = q_ptr[unsafe_offset=0]
+        ref st = st_ptr[unsafe_offset=0]
+
+        c.last_token = String("")
+        if c.cooldown_remaining > Float32(0.0):
+            c.cooldown_remaining = max(Float32(0.0), c.cooldown_remaining - safe_dt)
+
+        # 1. Handle explicit cancellation requests first (allows same-tick interruption & re-submission)
+        if c.cancel_requested:
+            c.cancel_requested = False
+            if c.active_request_id >= 0:
+                if q.cancel(c.active_request_id):
+                    c.utterances_cancelled += 1
+                    st.cancelled += 1
+                c.active_request_id = -1
+                c.is_streaming = False
+
+        # 2. Poll bounded streaming tokens for active request
+        if c.active_request_id >= 0:
+            var budget = max(1, c.max_tokens_per_tick)
+            for _ in range(budget):
+                var polled = q.poll_token(c.active_request_id)
+                if polled[0]:
+                    c.streamed_text += polled[1]
+                    c.last_token = polled[1]
+                    c.is_streaming = True
+                    st.tokens_polled += 1
+                if polled[2]:
+                    var rstate = q.request_state(c.active_request_id)
+                    if rstate == NPC_REQ_CANCELLED:
+                        c.utterances_cancelled += 1
+                        st.cancelled += 1
+                    else:
+                        c.last_completed_text = c.streamed_text
+                        c.utterances_completed += 1
+                        st.completed += 1
+                        c.cooldown_remaining = max(Float32(0.0), c.cooldown_sec)
+                    c.active_request_id = -1
+                    c.is_streaming = False
+                    break
+                if not polled[0]:
+                    break
+
+        # 3. Submit pending prompt if idle and cooldown has elapsed
+        if (
+            c.active_request_id < 0
+            and c.pending_prompt.byte_length() > 0
+            and c.cooldown_remaining <= Float32(0.0)
+        ):
+            var full_prompt = (
+                c.persona + "\n" + c.pending_prompt
+                if c.persona.byte_length() > 0
+                else c.pending_prompt
+            )
+            var rid = q.submit_prompt(c.npc_id, full_prompt, c.max_tokens)
+            if rid >= 0:
+                c.active_request_id = rid
+                c.pending_prompt = String("")
+                c.streamed_text = String("")
+                c.last_token = String("")
+                c.is_streaming = True
+                st.submitted += 1
+
+    _ = world.for_each1[NpcDialogueComponent, _visit_npc]()
+    _ = safe_dt
+    _ = q_ptr
+    _ = st_ptr
+    _ = brain_q.drain_completed()
+    return stats
+
+
+def step_npc_dialogue_system(
+    mut world: World,
+    mut queue: NpcDialogueQueueResource,
+    dt: Float32,
+) -> NpcDialogueStepStats:
+    """ECS system advancing all `NpcDialogueComponent` entities against `NpcDialogueQueueResource`
+    with bounded streaming token polling, cancellation, and cooldown throttling."""
+    var st = _step_npc_dialogue_with_queue(world, queue.queue, dt)
+    queue.total_submitted += st.submitted
+    queue.total_tokens_polled += st.tokens_polled
+    queue.total_completed += st.completed
+    queue.total_cancelled += st.cancelled
+    return st
+
+
+def step_npc_dialogue_system(
+    mut world: World,
+    mut queue: NpcBrainQueue,
+    dt: Float32,
+) -> NpcDialogueStepStats:
+    """Direct `NpcBrainQueue` overload of `step_npc_dialogue_system`."""
+    return _step_npc_dialogue_with_queue(world, queue, dt)

@@ -186,6 +186,9 @@ from flint.ml.llm.npc import (
     NPC_REQ_PENDING,
     NPC_REQ_STREAMING,
     NpcBrainQueue,
+    NpcDialogueComponent,
+    NpcDialogueQueueResource,
+    step_npc_dialogue_system,
 )
 from flint.ml.onnx import (
     onnx_average_pool,
@@ -3619,6 +3622,81 @@ def test_pillar14_pod5_nurbs_fillet_onnx_npc_gltf_lod_astc_usd() raises:
     print("  [PASS] Pillar 14: Pod 5 NURBS+STEP+general edge chamfer/fillet, 7 ONNX ops, async NpcBrainQueue, 11+1 glTF KHR_materials_* ext textures, QEM morph LODs, ASTC/ETC2 cook & USD DoS bounds caps")
 
 
+def test_pillar15_r8_v31_live_npc_ecs_dialogue_system() raises:
+    var app = EngineApp(AppConfig(worker_threads=0))
+    app.insert_resource[NpcDialogueQueueResource](NpcDialogueQueueResource(max_queue_depth=16))
+    assert_true(app.resources.has[NpcDialogueQueueResource]())
+
+    var npc_ent = app.world.spawn()
+    var comp = NpcDialogueComponent(
+        npc_id=42,
+        persona="Blacksmith",
+        cooldown_sec=Float32(1.5),
+        max_tokens=32,
+        max_tokens_per_tick=2,
+    )
+    comp.request_dialogue("Player approaches the forge.")
+    _ = app.world.insert(npc_ent, comp^)
+
+    ref qres = app.resources.get_ptr_mut[NpcDialogueQueueResource]().value()[unsafe_offset=0]
+
+    # Tick 1: submits pending prompt non-blockingly
+    var s1 = step_npc_dialogue_system(app.world, qres, Float32(0.016))
+    assert_equal(s1.submitted, 1)
+    assert_equal(qres.total_submitted, 1)
+    var rid1 = app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].active_request_id
+    assert_true(rid1 > 0)
+    assert_true(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].is_streaming)
+
+    # Background worker pushes 3 tokens (final token marks DONE)
+    assert_true(qres.push_generated_token(rid1, "Need ", False))
+    assert_true(qres.push_generated_token(rid1, "a ", False))
+    assert_true(qres.push_generated_token(rid1, "blade?", True))
+
+    # Tick 2: max_tokens_per_tick=2 -> polls first 2 tokens, still streaming
+    var s2 = step_npc_dialogue_system(app.world, qres, Float32(0.016))
+    assert_equal(s2.tokens_polled, 2)
+    assert_equal(s2.completed, 0)
+    assert_equal(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].streamed_text, "Need a ")
+    assert_equal(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].last_token, "a ")
+
+    # Tick 3: polls final token, completes utterance, arms 1.5s cooldown
+    var s3 = step_npc_dialogue_system(app.world, qres, Float32(0.016))
+    assert_equal(s3.tokens_polled, 1)
+    assert_equal(s3.completed, 1)
+    assert_equal(qres.total_completed, 1)
+    ref c3 = app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0]
+    assert_equal(c3.last_completed_text, "Need a blade?")
+    assert_equal(c3.utterances_completed, 1)
+    assert_equal(c3.active_request_id, -1)
+    assert_false(c3.is_streaming)
+    assert_true(c3.cooldown_remaining > Float32(1.4))
+
+    # Queue next prompt while cooldown is active -> must be throttled!
+    app.world.get_ptr_mut[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].request_dialogue("Player draws sword.")
+    var s4 = step_npc_dialogue_system(app.world, qres, Float32(0.5))
+    assert_equal(s4.submitted, 0)
+    assert_equal(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].active_request_id, -1)
+
+    # Advance past remaining cooldown -> prompt submits cleanly
+    var s5 = step_npc_dialogue_system(app.world, qres, Float32(1.1))
+    assert_equal(s5.submitted, 1)
+    var rid2 = app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].active_request_id
+    assert_true(rid2 > rid1)
+
+    # Cancel mid-stream -> active request transitions to CANCELLED and worker push is rejected
+    app.world.get_ptr_mut[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].request_cancel()
+    var s6 = step_npc_dialogue_system(app.world, qres, Float32(0.016))
+    assert_equal(s6.cancelled, 1)
+    assert_equal(qres.total_cancelled, 1)
+    assert_equal(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].utterances_cancelled, 1)
+    assert_equal(app.world.get_ptr[NpcDialogueComponent](npc_ent).value()[unsafe_offset=0].active_request_id, -1)
+    assert_false(qres.push_generated_token(rid2, "late", True))
+    app.shutdown()
+
+    print("  [PASS] Pillar 15: R8 v31 Live NpcDialogueComponent + NpcDialogueQueueResource + step_npc_dialogue_system ECS integration")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -3635,4 +3713,5 @@ def main() raises:
     test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability()
     test_pillar13_v13c_geometry_kit_lightmap_uv_qa()
     test_pillar14_pod5_nurbs_fillet_onnx_npc_gltf_lod_astc_usd()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (14/14) ===")
+    test_pillar15_r8_v31_live_npc_ecs_dialogue_system()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (15/15) ===")

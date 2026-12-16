@@ -292,11 +292,15 @@ from flint.render.surface_shader import (
     SurfaceShaderOutputs,
 )
 from flint.studio.graph_inspector_panel import (
+    GRAPH_ACT_COMPILE_APPLY,
     GRAPH_ACT_EJECT_MOJO,
+    GRAPH_ACT_NODE_ADDED,
+    GRAPH_ACT_NODE_DELETED,
     GRAPH_ACT_PARAM_TWEAKED,
     GRAPH_ACT_REEVAL_RECIPE,
     GRAPH_MODE_BEHAVIOR_TREE,
     GRAPH_MODE_SHADER_IR,
+    GRAPH_MODE_VFX_GRAPH,
     GRAPH_MODE_WORLD_RECIPE,
     GraphInspectorState,
     draw_graph_inspector_panel,
@@ -4530,6 +4534,13 @@ def emit_studio_ui_draw_list(
                 _ = wr_def.add_node("Settlement", RECIPE_OP_WFC_SETTLEMENT, 1339, w_in)
                 _ = wr_def.evaluate()
                 gi_state.load_world_recipe(wr_def)
+            elif gi_state.mode == GRAPH_MODE_VFX_GRAPH and len(gi_state.nodes) == 0:
+                gi_state.load_vfx_graph(
+                    "StudioVfx",
+                    [String("Spawn"), String("Force"), String("Render")],
+                    [String("vfx.spawn"), String("vfx.force"), String("vfx.ribbon")],
+                    [(0, 1), (1, 2)],
+                )
             var gi_act = draw_graph_inspector_panel(
                 studio.ui_ctx,
                 gi_state,
@@ -4539,6 +4550,28 @@ def emit_studio_ui_draw_list(
             if gi_act.kind == GRAPH_ACT_EJECT_MOJO:
                 eject_path = gi_act.ejected_path
                 eject_src = gi_act.ejected_source
+            elif gi_act.kind == GRAPH_ACT_COMPILE_APPLY:
+                if gi_state.mode == GRAPH_MODE_SHADER_IR:
+                    reeval_toast = (
+                        "Compiled Shader IR ("
+                        + String(gi_state.shader_ir_inst_count)
+                        + " SSA insts)"
+                    )
+                elif gi_state.mode == GRAPH_MODE_VFX_GRAPH:
+                    if gi_act.ejected_path.byte_length() > 0 and gi_act.ejected_source.byte_length() > 0:
+                        eject_path = gi_act.ejected_path
+                        eject_src = gi_act.ejected_source
+                    reeval_toast = (
+                        "Compiled .flvfx VFX graph ("
+                        + String(len(gi_state.nodes))
+                        + " nodes)"
+                    )
+                else:
+                    reeval_toast = "Applied live graph edits"
+            elif gi_act.kind == GRAPH_ACT_NODE_ADDED:
+                reeval_toast = "Added node to graph"
+            elif gi_act.kind == GRAPH_ACT_NODE_DELETED:
+                reeval_toast = "Deleted node from graph"
             elif gi_act.kind == GRAPH_ACT_PARAM_TWEAKED and gi_act.param_index >= 0 and gi_act.param_index < len(gi_state.params):
                 tweaked_param_raw = gi_state.params[gi_act.param_index].name
                 tweaked_param_name = "graph." + tweaked_param_raw

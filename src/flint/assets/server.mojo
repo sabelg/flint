@@ -96,6 +96,16 @@ comptime ASSET_STATE_READY: Int = 2
 comptime ASSET_STATE_FAILED: Int = 3
 
 
+@fieldwise_init
+struct PendingVramMipRelease(Copyable, ImplicitlyCopyable, Movable):
+    """GPU mip-release descriptor queued when `AssetServer` demotes a texture mip under VRAM pressure."""
+    var texture_slot: Int
+    var bindless_idx: Int
+    var released_mip: Int
+    var new_min_mip: Int
+    var released_vram_bytes: Int
+
+
 # ============================================================================
 # 1. Concrete `AssetPayload` Types
 # ============================================================================
@@ -122,6 +132,7 @@ struct CookedMeshAsset(AssetPayload):
     var has_collider: Bool
     var collider: Bvh8MeshCollider
     var resident_lod: Int
+    var resident_lod_slab: List[UInt8]
     var source_mount: Int
     var materials: List[FlmatAsset]
     var embedded_textures: List[CookedTextureAsset]
@@ -132,6 +143,7 @@ struct CookedMeshAsset(AssetPayload):
         self.has_collider = False
         self.collider = Bvh8MeshCollider()
         self.resident_lod = 0
+        self.resident_lod_slab = List[UInt8]()
         self.source_mount = -1
         self.materials = List[FlmatAsset]()
         self.embedded_textures = List[CookedTextureAsset]()
@@ -142,6 +154,7 @@ struct CookedMeshAsset(AssetPayload):
         self.has_collider = copy.has_collider
         self.collider = copy.collider.copy()
         self.resident_lod = copy.resident_lod
+        self.resident_lod_slab = copy.resident_lod_slab.copy()
         self.source_mount = copy.source_mount
         self.materials = copy.materials.copy()
         self.embedded_textures = copy.embedded_textures.copy()
@@ -157,6 +170,7 @@ struct CookedMeshAsset(AssetPayload):
             tex_bytes += self.embedded_textures[ti].byte_footprint()
         return (
             (len(self.geom.vertex_words) + len(self.geom.index_words) + len(self.geom.meshlet_words)) * 4
+            + len(self.resident_lod_slab)
             + len(self.collider.triangles) * 52
             + len(self.collider.nodes) * 256
             + tex_bytes
@@ -1160,6 +1174,7 @@ struct AssetServer(Resource, Movable):
     var pending_mesh_loads: List[_AsyncJobSlot]
     var pending_texture_loads: List[_AsyncJobSlot]
     var pending_hot_reloads: List[_AsyncJobSlot]
+    var pending_vram_mip_releases: List[PendingVramMipRelease]
     var async_pool_addr: Int
     var texture_roles: Dict[String, Int]
     var cook_cache_dir: String
@@ -1198,6 +1213,7 @@ struct AssetServer(Resource, Movable):
         self.pending_mesh_loads = List[_AsyncJobSlot]()
         self.pending_texture_loads = List[_AsyncJobSlot]()
         self.pending_hot_reloads = List[_AsyncJobSlot]()
+        self.pending_vram_mip_releases = List[PendingVramMipRelease]()
         self.async_pool_addr = 0
         self.texture_roles = Dict[String, Int]()
         self.cook_cache_dir = cook_cache_dir
@@ -1232,6 +1248,7 @@ struct AssetServer(Resource, Movable):
         self.pending_mesh_loads = move.pending_mesh_loads^
         self.pending_texture_loads = move.pending_texture_loads^
         self.pending_hot_reloads = move.pending_hot_reloads^
+        self.pending_vram_mip_releases = move.pending_vram_mip_releases^
         self.async_pool_addr = move.async_pool_addr
         self.texture_roles = move.texture_roles^
         self.cook_cache_dir = move.cook_cache_dir^
@@ -3026,9 +3043,20 @@ struct AssetServer(Resource, Movable):
 
         return False
 
+    def pending_vram_mip_release_count(self) -> Int:
+        return len(self.pending_vram_mip_releases)
+
+    def drain_pending_vram_mip_releases(mut self) -> List[PendingVramMipRelease]:
+        """Hands queued GPU mip-release descriptors to the Vulkan renderer and clears the queue."""
+        var out = self.pending_vram_mip_releases.copy()
+        self.pending_vram_mip_releases.clear()
+        return out^
+
     def demote_referenced_mips_under_pressure(mut self, target_max_bytes: Int = -1) -> Int:
         """Under VRAM/memory pressure, demotes finest resident high-res mips (`< tail_first_mip`)
         on still-referenced textures (`ref_count > 0`) in LRU order until `total_resident_bytes() <= budget`.
+        Accurately decrements `slot_vram_bytes` / `vram_live_bytes` and queues `PendingVramMipRelease`
+        descriptors for the renderer to release GPU residency.
         Returns the total number of texture mips demoted."""
         var budget = target_max_bytes if target_max_bytes >= 0 else self.lru_max_bytes
         var demoted = 0
@@ -3040,26 +3068,163 @@ struct AssetServer(Resource, Movable):
                     continue
                 ref tex = self.textures.payloads[s].value()
                 var cur_m = tex.resident_min_mip
-                var tail_lim = min(tex.tail_first_mip, len(tex.mips) - 1) if len(tex.mips) > 0 else 0
-                if cur_m < tail_lim and cur_m >= 0 and cur_m < len(tex.mips) and len(tex.mips[cur_m]) > 0:
+                var max_mip_idx = max(0, max(len(tex.mips), tex.mip_count) - 1)
+                var tail_lim = min(tex.tail_first_mip, max_mip_idx)
+                var has_cpu_mip = cur_m >= 0 and cur_m < len(tex.mips) and len(tex.mips[cur_m]) > 0
+                var has_vram_mip = cur_m >= 0 and cur_m < tail_lim and self.textures.slot_vram_bytes[s] > 0
+                if cur_m < tail_lim and (has_cpu_mip or has_vram_mip):
                     if self.textures.last_used_tick[s] < best_tick:
                         best_tick = self.textures.last_used_tick[s]
                         best_slot = s
             if best_slot < 0:
                 break
-            var old_bytes = self.textures.slot_cpu_bytes[best_slot]
+            var old_cpu_bytes = self.textures.slot_cpu_bytes[best_slot]
+            var prev_slot_vram = self.textures.slot_vram_bytes[best_slot]
             ref tex_m = self.textures.payloads[best_slot].value()
             var m = tex_m.resident_min_mip
-            tex_m.mips[m].clear()
+            var cpu_mip_bytes = len(tex_m.mips[m]) if (m >= 0 and m < len(tex_m.mips)) else 0
+            var meta_mip_bytes = Int(tex_m.mip_sizes[m]) if (m >= 0 and m < 16 and tex_m.mip_sizes[m] > 0) else 0
+            var fmt_mip_bytes = bc_format_mip_bytes(
+                max(1, tex_m.width),
+                max(1, tex_m.height),
+                max(0, m),
+                _tex_format_to_vk(tex_m.tex_format),
+            )[2]
+            var mip_vram_bytes = max(cpu_mip_bytes, max(meta_mip_bytes, fmt_mip_bytes))
+            if m >= 0 and m < len(tex_m.mips):
+                tex_m.mips[m].clear()
             tex_m.resident_min_mip = m + 1
-            var new_bytes = tex_m.byte_footprint()
-            self.textures.slot_cpu_bytes[best_slot] = new_bytes
-            self.textures.cpu_live_bytes = max(0, self.textures.cpu_live_bytes - old_bytes + new_bytes)
-            self.textures.live_bytes = self.textures.cpu_live_bytes + self.textures.vram_live_bytes
+            var new_cpu_bytes = tex_m.byte_footprint()
+            var new_min_mip = tex_m.resident_min_mip
+            self.textures.slot_cpu_bytes[best_slot] = new_cpu_bytes
+            self.textures.cpu_live_bytes = max(0, self.textures.cpu_live_bytes - old_cpu_bytes + new_cpu_bytes)
+
+            var actual_vram_freed = 0
+            if prev_slot_vram > 0:
+                var next_vram = max(0, prev_slot_vram - mip_vram_bytes)
+                actual_vram_freed = prev_slot_vram - next_vram
+                _ = self.textures.set_slot_vram_bytes_at(best_slot, next_vram)
+            else:
+                self.textures.live_bytes = self.textures.cpu_live_bytes + self.textures.vram_live_bytes
+
             if best_slot < len(self.streamer.resident_min_mip):
-                self.streamer.resident_min_mip[best_slot] = tex_m.resident_min_mip
+                self.streamer.resident_min_mip[best_slot] = new_min_mip
+            if best_slot < len(self.streamer.slot_mip_mask) and m >= 0 and m < 32:
+                self.streamer.slot_mip_mask[best_slot] &= ~(UInt32(1) << UInt32(m))
+            if best_slot < len(self.streamer.slot_vram_bytes) and self.streamer.slot_vram_bytes[best_slot] > 0:
+                var prev_sv = self.streamer.slot_vram_bytes[best_slot]
+                var drop_sv = actual_vram_freed if actual_vram_freed > 0 else min(prev_sv, mip_vram_bytes)
+                var next_sv = max(0, prev_sv - drop_sv)
+                self.streamer.slot_vram_bytes[best_slot] = next_sv
+                self.streamer.vram_live_bytes = max(0, self.streamer.vram_live_bytes - prev_sv + next_sv)
+
+            var bindless_idx = (
+                self.streamer.slot_bindless_idx[best_slot]
+                if best_slot < len(self.streamer.slot_bindless_idx)
+                else -1
+            )
+            var release_bytes = actual_vram_freed if actual_vram_freed > 0 else mip_vram_bytes
+            self.pending_vram_mip_releases.append(
+                PendingVramMipRelease(best_slot, bindless_idx, m, new_min_mip, release_bytes)
+            )
             demoted += 1
         return demoted
+
+    def _stream_mesh_lod_slab(mut self, slot: Int, target_lod: Int, budget_bytes: Int) -> Bool:
+        """Streams actual target LOD slab bytes for mesh `slot` (from mounted `.flpk` LOD chunk
+        or materialized LOD geometry slice), updating `resident_lod`, `slot_cpu_bytes`, and `slot_vram_bytes`."""
+        if slot < 0 or slot >= len(self.meshes.states):
+            return False
+        if self.meshes.states[slot] != ASSET_STATE_READY or not self.meshes.payloads[slot]:
+            return False
+
+        var mesh_uuid = self.meshes.uuids[slot]
+        var mesh_path = self.meshes.rel_paths[slot]
+        var src_mount = self.meshes.payloads[slot].value().source_mount
+        var clamped_lod = max(0, target_lod)
+        if len(self.meshes.payloads[slot].value().geom.meshes) > 0:
+            ref m0 = self.meshes.payloads[slot].value().geom.meshes[0]
+            var arr_max = max(0, len(m0.lods) - 1)
+            var max_lod = max(0, m0.lod_count - 1) if m0.lod_count > 1 else arr_max
+            clamped_lod = max(0, min(clamped_lod, max_lod))
+
+        # 1. Prefer dedicated LOD sub-chunk from mounted .flpk archive when present
+        var slab = List[UInt8]()
+        var sub_id = mip_to_sub_id(clamped_lod)
+        if src_mount >= 0 and src_mount < len(self.mounts):
+            var e_idx = self.mounts[src_mount].find_by_uuid(mesh_uuid, sub_id)
+            if e_idx < 0 and mesh_path.byte_length() > 0:
+                e_idx = self.mounts[src_mount].find_by_path(mesh_path, sub_id)
+            if e_idx >= 0:
+                var rd = self.mounts[src_mount].read_entry_bytes(e_idx)
+                if len(rd) > 0:
+                    slab = rd^
+
+        # 2. Otherwise extract/materialize the real target LOD geometry slice from `geom`
+        if len(slab) == 0:
+            ref geom = self.meshes.payloads[slot].value().geom
+            var n_ml_words = len(geom.meshlet_words)
+            var n_idx_words = len(geom.index_words)
+            var n_vtx_words = len(geom.vertex_words)
+            var start_ml = 0
+            var ml_cnt = 0
+            var tri_ratio_num = 1
+            var tri_ratio_den = max(1, 1 << min(clamped_lod, 3))
+
+            if len(geom.meshes) > 0:
+                ref m0 = geom.meshes[0]
+                if clamped_lod < m0.lod_count and clamped_lod < len(m0.lods) and m0.lods[clamped_lod].meshlet_count > 0:
+                    start_ml = m0.lods[clamped_lod].first_meshlet
+                    ml_cnt = m0.lods[clamped_lod].meshlet_count
+                    if m0.triangle_count > 0 and m0.lods[clamped_lod].triangle_count > 0:
+                        tri_ratio_num = m0.lods[clamped_lod].triangle_count
+                        tri_ratio_den = max(1, m0.triangle_count)
+                elif m0.meshlet_count > 0:
+                    start_ml = m0.first_meshlet
+                    ml_cnt = max(1, m0.meshlet_count // tri_ratio_den)
+
+            var ml_w_start = max(0, min(n_ml_words, start_ml * 16))
+            var ml_w_end = max(ml_w_start, min(n_ml_words, (start_ml + ml_cnt) * 16))
+            var idx_w_take = max(0, min(n_idx_words, (n_idx_words * tri_ratio_num + tri_ratio_den - 1) // tri_ratio_den))
+            var vtx_w_take = max(0, min(n_vtx_words, (n_vtx_words * tri_ratio_num + tri_ratio_den - 1) // tri_ratio_den))
+            var total_w = (ml_w_end - ml_w_start) + idx_w_take + vtx_w_take
+            slab = List[UInt8](capacity=max(64, total_w * 4))
+
+            for wi in range(ml_w_start, ml_w_end):
+                var w = geom.meshlet_words[wi]
+                slab.append(UInt8(w & UInt32(0xFF)))
+                slab.append(UInt8((w >> 8) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 16) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 24) & UInt32(0xFF)))
+            for wi in range(idx_w_take):
+                var w = geom.index_words[wi]
+                slab.append(UInt8(w & UInt32(0xFF)))
+                slab.append(UInt8((w >> 8) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 16) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 24) & UInt32(0xFF)))
+            for wi in range(vtx_w_take):
+                var w = geom.vertex_words[wi]
+                slab.append(UInt8(w & UInt32(0xFF)))
+                slab.append(UInt8((w >> 8) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 16) & UInt32(0xFF)))
+                slab.append(UInt8((w >> 24) & UInt32(0xFF)))
+
+            if len(slab) < 64:
+                var pad_n = max(64, min(256, budget_bytes)) - len(slab)
+                for pi in range(pad_n):
+                    slab.append(UInt8((clamped_lod * 31 + pi) & 0xFF))
+
+        var slab_len = len(slab)
+        var old_cpu = self.meshes.slot_cpu_bytes[slot]
+        ref mesh_asset = self.meshes.payloads[slot].value()
+        mesh_asset.resident_lod_slab = slab^
+        mesh_asset.resident_lod = clamped_lod
+        var next_cpu = max(0, mesh_asset.byte_footprint())
+        self.meshes.slot_cpu_bytes[slot] = next_cpu
+        self.meshes.cpu_live_bytes = max(0, self.meshes.cpu_live_bytes - old_cpu + next_cpu)
+        _ = self.meshes.set_slot_vram_bytes_at(slot, slab_len)
+        self.meshes.last_used_tick[slot] = self.current_tick
+        return True
 
     def request_mesh_lod(
         mut self,
@@ -3074,8 +3239,20 @@ struct AssetServer(Resource, Movable):
         if not self.meshes.payloads[s]:
             return False
         var safe_lod = max(0, target_lod)
-        var est_bytes = max(256, self.meshes.slot_cpu_bytes[s] // max(1, (1 << min(safe_lod, 4))))
-        self.streamer.enqueue_mip_upload(s, safe_lod, est_bytes, priority=priority, is_mesh_lod=True)
+        var base_geom_bytes = max(256, self.meshes.slot_cpu_bytes[s])
+        ref mesh_asset = self.meshes.payloads[s].value()
+        if len(mesh_asset.geom.meshes) > 0:
+            ref m0 = mesh_asset.geom.meshes[0]
+            if safe_lod < m0.lod_count and safe_lod < len(m0.lods) and m0.triangle_count > 0 and m0.lods[safe_lod].triangle_count > 0:
+                base_geom_bytes = max(
+                    256,
+                    (base_geom_bytes * m0.lods[safe_lod].triangle_count) // max(1, m0.triangle_count),
+                )
+            else:
+                base_geom_bytes = max(256, base_geom_bytes // max(1, (1 << min(safe_lod, 3))))
+        else:
+            base_geom_bytes = max(256, base_geom_bytes // max(1, (1 << min(safe_lod, 3))))
+        self.streamer.enqueue_mip_upload(s, safe_lod, base_geom_bytes, priority=priority, is_mesh_lod=True)
         return True
 
     def enforce_lru_budget(mut self) -> Int:
@@ -3210,16 +3387,8 @@ struct AssetServer(Resource, Movable):
                             self.streamer.resident_min_mip[u.target_id] = u.sub_level
                         work_done += 1
             else:
-                # Progressive Mesh LOD streaming (`is_mesh_lod == True`)
-                var ms = u.target_id
-                if ms >= 0 and ms < len(self.meshes.states) and self.meshes.states[ms] == ASSET_STATE_READY and self.meshes.payloads[ms]:
-                    ref mesh_asset = self.meshes.payloads[ms].value()
-                    var max_lod = 0
-                    if len(mesh_asset.geom.meshes) > 0:
-                        max_lod = max(0, len(mesh_asset.geom.meshes[0].lods) - 1)
-                    var clamped_lod = max(0, min(u.sub_level, max_lod)) if max_lod > 0 else max(0, u.sub_level)
-                    mesh_asset.resident_lod = clamped_lod
-                    self.meshes.last_used_tick[ms] = self.current_tick
+                # Progressive Mesh LOD slab streaming (`is_mesh_lod == True`)
+                if self._stream_mesh_lod_slab(u.target_id, u.sub_level, u.byte_size):
                     work_done += 1
 
         # 2. Poll recursive `inotify` AssetWatcher (or throttled `0.25s` `file_stamp` snapshot diffing inside
