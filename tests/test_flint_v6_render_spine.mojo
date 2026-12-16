@@ -2110,6 +2110,7 @@ def test_pillar15_v15_production_cutover() raises:
     var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.7, 0.5, 0.3), roughness=Float32(0.45), metallic=Float32(0.0)))
     var me0 = ren.add_mesh(box15, mat0, build_lods=False)
     ren.sota_ml_up.capture = True
+    ren.raster_fallbacks.local_shadow_mode = 1  # AAA_FALLBACK_ON: test raster local VSM explicitly (#006)
     ren.tsr_history_weight = Float32(0.85)
     ren.furnace_white_dome = False
     var cam_eye = Vec3(0.0, 1.2, 4.0)

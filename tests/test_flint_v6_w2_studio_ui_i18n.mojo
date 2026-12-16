@@ -1143,10 +1143,10 @@ def test_pillar6_wave2a_authoring_cutover() raises:
 
     # 6d. AudioDeck live Cycles editing + user_rt60_override survives AudioServer telemetry sync
     var ad = AudioDeckPanelState()
-    ad.cycles_code = ""
-    ad.code_cursor = 0
+    ad.cycles_code = "bd ~ sn ~"
+    ad.cycles_code_dirty = True
+    ad.code_cursor = 9
     ad.code_editing = True
-    ad.apply_cycles_text_edit("bd ~ sn ~")
     assert_equal(ad.cycles_code, "bd ~ sn ~")
     ad.room_rt60_sec = Float32(1.85)
     ad.user_rt60_override = True

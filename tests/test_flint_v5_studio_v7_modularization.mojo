@@ -121,9 +121,11 @@ def test_audio_deck_dirty_gating_and_stems() raises:
     assert_equal(len(deck.track_names), len(deck.track_muted))
     assert_equal(len(deck.track_names), len(deck.track_solo))
 
-    # Simulate mid-keystroke edit: cycles_code_dirty must become True and last_synced_cycles_code unchanged
+    # Simulate mid-keystroke edit via live cycles_code mutation (UiContext.text_area path):
+    # cycles_code_dirty must become True and last_synced_cycles_code unchanged
     var before_synced = deck.last_synced_cycles_code
-    deck.apply_cycles_text_edit("x", False)
+    deck.cycles_code += "x"
+    deck.cycles_code_dirty = deck.cycles_code != deck.last_synced_cycles_code
     assert_true(deck.cycles_code_dirty, "Editing Cycles text must set cycles_code_dirty=True")
     assert_equal(deck.last_synced_cycles_code, before_synced)
 

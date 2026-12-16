@@ -132,11 +132,11 @@ from flint.render.aaa_post_tsr import (
     aaa_display_tonemap_shader,
     aaa_motion_blur_shader,
     aaa_tsr_v4_image_resolve_shader,
+    aaa_fxaa_upscale_spatial_fallback_shader,
     eval_agx_tonemap_cpu,
     eval_display_grade_cpu,
     halton_2_3_jitter_px,
 )
-from flint.render.aaa_pass_post import aaa_fxaa_upscale_spatial_fallback_shader
 from flint.render.aaa_raytracing import build_blas_triangles_ex
 from flint.render.aaa_render_graph import (
     RG_QUEUE_GRAPHICS,

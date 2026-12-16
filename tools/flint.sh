@@ -1256,6 +1256,9 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_w3_audio_voip_synth.mojo"
             "${ROOT}/tests/test_flint_v6_w3_worlds_3dtiles.mojo"
             "${ROOT}/tests/test_flint_v6_w3_netcode_crossplay.mojo"
+            "${ROOT}/tests/test_flint_v6_w1_render_vfx.mojo"
+            "${ROOT}/tests/test_flint_v6_w4_assets_proc_media.mojo"
+            "${ROOT}/tests/test_flint_v6_w5_net_gameplay_ui.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -1273,6 +1276,9 @@ cmd_build() {
             "${ROOT}/build/flint-v6-w3-audio-voip-synth-test"
             "${ROOT}/build/flint-v6-w3-worlds-3dtiles-test"
             "${ROOT}/build/flint-v6-w3-netcode-crossplay-test"
+            "${ROOT}/build/flint-v6-w1-render-vfx-test"
+            "${ROOT}/build/flint-v6-w4-assets-proc-media-test"
+            "${ROOT}/build/flint-v6-w5-net-gameplay-ui-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -1290,6 +1296,9 @@ cmd_build() {
             "tests/test_flint_v6_w3_audio_voip_synth.mojo -> build/flint-v6-w3-audio-voip-synth-test"
             "tests/test_flint_v6_w3_worlds_3dtiles.mojo -> build/flint-v6-w3-worlds-3dtiles-test"
             "tests/test_flint_v6_w3_netcode_crossplay.mojo -> build/flint-v6-w3-netcode-crossplay-test"
+            "tests/test_flint_v6_w1_render_vfx.mojo -> build/flint-v6-w1-render-vfx-test"
+            "tests/test_flint_v6_w4_assets_proc_media.mojo -> build/flint-v6-w4-assets-proc-media-test"
+            "tests/test_flint_v6_w5_net_gameplay_ui.mojo -> build/flint-v6-w5-net-gameplay-ui-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1469,6 +1478,9 @@ CORE_TEST_SUITES=(
     test_flint_v6_w3_audio_voip_synth
     test_flint_v6_w3_worlds_3dtiles
     test_flint_v6_w3_netcode_crossplay
+    test_flint_v6_w1_render_vfx
+    test_flint_v6_w4_assets_proc_media
+    test_flint_v6_w5_net_gameplay_ui
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e

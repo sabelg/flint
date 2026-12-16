@@ -778,6 +778,8 @@ def test_v16f_draco_encode_glb_extras_and_watcher_poll() raises:
     assert_true(len(full_glb2) != len(full_glb))
     assert_true(write_bytes(prop_path, full_glb2))
 
+    _ = psrv.tick()  # enqueues debounced snapshot diff (#068)
+    psrv.watcher.last_event_at -= 1.0  # fast-forward past QUIET_SECONDS debounce window
     var reloaded_n = psrv.tick()
     assert_true(psrv.poll_fallback_scans >= 1, "AssetServer polling fallback must run when watcher.fd < 0")
     assert_true(reloaded_n >= 1 and psrv.hot_reloads_applied >= 1, "Polling fallback must hot-reload modified loose .glb")
@@ -1170,15 +1172,19 @@ def test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph() r
     assert_equal(len(p1[0]), 0)
     assert_equal(len(p1[1]), 0)
     assert_equal(w.snapshot_scans, 1, "poll_throttled must skip disk scan inside 0.25s window")
-    # Past 0.25s window -> scans and detects modified file!
-    var ev_mod = w.poll_throttled(10.30)
+    # Past 0.25s window -> scans and enqueues modified file for debounce; drains after QUIET_SECONDS (0.15s)
+    var ev_mod0 = w.poll_throttled(10.30)
     assert_equal(w.snapshot_scans, 2)
+    assert_equal(len(ev_mod0[0]), 0, "poll_throttled must debounce non-inotify edits over QUIET_SECONDS")
+    var ev_mod = w.poll_throttled(10.50)
     assert_equal(len(ev_mod[0]), 1)
     assert_equal(ev_mod[0][0], "sub/rock.glb")
-    # Delete file -> detected after next 0.25s interval!
+    # Delete file -> detected after next 0.25s interval and drained after QUIET_SECONDS!
     _ = remove_file(wpath)
-    var ev_del = w.poll_throttled(10.60)
+    var ev_del0 = w.poll_throttled(10.80)
     assert_equal(w.snapshot_scans, 3)
+    assert_equal(len(ev_del0[1]), 0, "poll_throttled must debounce non-inotify deletes over QUIET_SECONDS")
+    var ev_del = w.poll_throttled(11.00)
     assert_equal(len(ev_del[1]), 1)
     assert_equal(ev_del[1][0], "sub/rock.glb")
 
@@ -1199,6 +1205,8 @@ def test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph() r
     assert_true(srv.meshes.is_loaded(h_rock))
     srv.dep_graph.add_edge("scenes/cave.flscn", "sub/rock.glb")
     assert_true(write_bytes(wpath, glb_b))
+    _ = srv.tick()  # enqueues debounced snapshot diff
+    srv.watcher.last_event_at -= 1.0  # fast-forward past QUIET_SECONDS debounce window
     var n_rel = srv.tick()
     assert_true(n_rel >= 1, "AssetServer live reload must trigger through AssetWatcher.poll_throttled")
     assert_true(srv.dep_graph_saves >= 1, "AssetServer must auto-persist dep_graph.save_bin on live reload")
