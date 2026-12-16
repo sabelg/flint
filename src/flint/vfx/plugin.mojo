@@ -29,6 +29,7 @@ from flint.app.engine_app import (
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.platform.os import file_stamp, read_bytes
 from flint.render.aaa_clustered_lights import AaaClusterLight
 from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLE_EMITTERS,
@@ -37,6 +38,8 @@ from flint.render.aaa_gpu_particles import (
     GpuRibbonStripDesc,
     GpuSubEmitterRing,
 )
+from flint.render.aaa_post_tsr import VfxPostFxParams
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.material_graph import GpuDecalVolume
 from flint.render.plugin import RenderPluginStateResource
 from flint.render.render_world import RenderWorld
@@ -52,6 +55,7 @@ from flint.vfx.effect_tree import (
     VFX_ANCHOR_NONE,
     VFX_ANCHOR_ORBIT_BODY,
     VFX_ANCHOR_ROOT,
+    validate_effect_tree,
 )
 from flint.vfx.executor import VfxScreenFrame, execute_effect_tree
 
@@ -130,12 +134,19 @@ struct VfxPlayerComponent(Component, Copyable, Movable):
     var last_lights: Int
     var last_decals: Int
     var last_degradations: Int
+    var source_path: String
+    var source_mtime_ns: Int
+    var source_size: Int
+    var reload_count: Int
 
     def __init__(
         out self,
         var tree: EffectTree = EffectTree(),
         playing: Bool = True,
         speed: Float32 = Float32(1.0),
+        source_path: String = "",
+        source_mtime_ns: Int = 0,
+        source_size: Int = 0,
     ):
         self.tree = tree^
         self.playhead_sec = Float32(0.0)
@@ -146,6 +157,10 @@ struct VfxPlayerComponent(Component, Copyable, Movable):
         self.last_lights = 0
         self.last_decals = 0
         self.last_degradations = 0
+        self.source_path = source_path
+        self.source_mtime_ns = source_mtime_ns
+        self.source_size = source_size
+        self.reload_count = 0
 
     def __init__(out self, *, copy: Self):
         self.tree = copy.tree.copy()
@@ -157,11 +172,92 @@ struct VfxPlayerComponent(Component, Copyable, Movable):
         self.last_lights = copy.last_lights
         self.last_decals = copy.last_decals
         self.last_degradations = copy.last_degradations
+        self.source_path = copy.source_path
+        self.source_mtime_ns = copy.source_mtime_ns
+        self.source_size = copy.source_size
+        self.reload_count = copy.reload_count
+
+    @staticmethod
+    def from_file(path: String, playing: Bool = True, speed: Float32 = Float32(1.0)) raises -> Self:
+        """Loads an executable `.flvfx` `EffectTree` from disk and tracks `(size, mtime_ns)` for live hot-reload."""
+        var raw = read_bytes(path)
+        if len(raw) == 0:
+            raise Error("VfxPlayerComponent.from_file: empty or unreadable file: " + path)
+        var text = String(unsafe_from_utf8=raw)
+        var parsed = EffectTree.from_json(text)
+        var st = file_stamp(path)
+        return Self(
+            parsed^,
+            playing=playing,
+            speed=speed,
+            source_path=path,
+            source_mtime_ns=st[1],
+            source_size=st[0],
+        )
 
     def restart(mut self):
         self.playhead_sec = Float32(0.0)
         self.playing = True
         self.finished = False
+
+
+def apply_vfx_screen_fx_to_post(frame: VfxScreenFrame, mut post: VfxPostFxParams):
+    """Maps live `VfxScreenFrame` impulses (`camera_shake`, `camera_punch`, `flash`, `vignette`,
+    `chromatic`, `radial_blur`, `shockwave`) into `VfxPostFxParams` consumed by display post-processing."""
+    post.camera_shake = max(Float32(0.0), frame.camera_shake) if isfinite(frame.camera_shake) else Float32(0.0)
+    post.camera_punch = max(Float32(0.0), frame.camera_punch) if isfinite(frame.camera_punch) else Float32(0.0)
+    post.flash = max(Float32(0.0), frame.flash) if isfinite(frame.flash) else Float32(0.0)
+    post.vignette = max(Float32(0.0), min(Float32(1.0), frame.vignette)) if isfinite(frame.vignette) else Float32(0.0)
+    post.chromatic = max(Float32(0.0), min(Float32(1.0), frame.chromatic)) if isfinite(frame.chromatic) else Float32(0.0)
+    post.radial_blur = max(Float32(0.0), min(Float32(1.0), frame.radial_blur)) if isfinite(frame.radial_blur) else Float32(0.0)
+    post.shockwave = max(Float32(0.0), min(Float32(1.0), frame.shockwave)) if isfinite(frame.shockwave) else Float32(0.0)
+
+
+def apply_vfx_screen_fx_to_post(screen_state: VfxScreenStateResource, mut renderer: FlintAaaVulkanRenderer):
+    """Couples live `VfxScreenStateResource` directly into `FlintAaaVulkanRenderer`'s post-process uniforms."""
+    var post = renderer.vfx_post_fx
+    apply_vfx_screen_fx_to_post(screen_state.frame, post)
+    renderer.apply_vfx_post_fx(post)
+
+
+def reload_modified_vfx_effects(mut world: World) -> Int:
+    """Polls `file_stamp()` (`size`, `mtime_ns`) on all file-backed `VfxPlayerComponent`s and hot-reloads
+    modified `.flvfx` EffectTrees atomically when valid. Returns the count of reloaded effects."""
+    var reloaded = 0
+    var mask = world.bit_for[VfxPlayerComponent]()
+    var ents = world.query_entities(mask)
+    for i in range(len(ents)):
+        var vp_opt = world.get_ptr_mut[VfxPlayerComponent](ents[i])
+        if not vp_opt:
+            continue
+        ref vp = vp_opt.value()[unsafe_offset=0]
+        if vp.source_path.byte_length() == 0:
+            continue
+        var st = file_stamp(vp.source_path)
+        var sz = st[0]
+        var mtime_ns = st[1]
+        if sz <= 0:
+            continue
+        if mtime_ns == vp.source_mtime_ns and sz == vp.source_size:
+            continue
+        var raw = read_bytes(vp.source_path)
+        if len(raw) == 0:
+            continue
+        try:
+            var text = String(unsafe_from_utf8=raw)
+            var parsed = EffectTree.from_json(text)
+            var vr = validate_effect_tree(parsed)
+            if vr.valid:
+                vp.tree = parsed^
+                vp.source_mtime_ns = mtime_ns
+                vp.source_size = sz
+                vp.reload_count += 1
+                if vp.tree.duration_sec > Float32(0.0) and vp.playhead_sec > vp.tree.duration_sec:
+                    vp.playhead_sec = Float32(0.0)
+                reloaded += 1
+        except:
+            pass
+    return reloaded
 
 
 def _ascii_lower(s: String) -> String:
@@ -409,6 +505,7 @@ def _sys_vfx_extract(
     if not q_opt:
         return
     ref q = q_opt.value()[unsafe_offset=0]
+    var scr_opt = resources.get_ptr[VfxScreenStateResource]()
 
     var rps_opt = resources.get_ptr_mut[RenderPluginStateResource]()
     if rps_opt:
@@ -426,6 +523,8 @@ def _sys_vfx_extract(
             rps.extra_mesh_particles.append(q.mesh_instances[mi].copy())
         for si in range(len(q.sub_emitter_ring.items)):
             rps.extra_sub_emitter_ring.push(q.sub_emitter_ring.items[si])
+        if scr_opt:
+            apply_vfx_screen_fx_to_post(scr_opt.value()[unsafe_offset=0].frame, rps.extra_vfx_post_fx)
         return
 
     var rw_opt = resources.get_ptr_mut[RenderWorld]()
@@ -444,6 +543,8 @@ def _sys_vfx_extract(
             rw.mesh_particles.append(q.mesh_instances[mi].copy())
         for si in range(len(q.sub_emitter_ring.items)):
             rw.sub_emitter_ring.push(q.sub_emitter_ring.items[si])
+        if scr_opt:
+            apply_vfx_screen_fx_to_post(scr_opt.value()[unsafe_offset=0].frame, rw.vfx_post_fx)
 
 
 def _has_vfx_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
@@ -464,6 +565,11 @@ struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self):
         pass
+
+    @staticmethod
+    def reload_modified_effects(mut world: World) -> Int:
+        """Hot-reloads any file-backed `.flvfx` `VfxPlayerComponent` whose on-disk mtime/size changed."""
+        return reload_modified_vfx_effects(world)
 
     def build(self, mut app: EngineApp):
         register_vfx_components(app.world)
@@ -501,6 +607,7 @@ struct VfxPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         if not _has_vfx_system(app, STAGE_LAST, "flint.vfx.extract"):
             var ex_reads = List[UInt64]()
             ex_reads.append(VfxRenderQueueResource.RESOURCE_ID)
+            ex_reads.append(VfxScreenStateResource.RESOURCE_ID)
             var ex_writes = List[UInt64]()
             ex_writes.append(RenderPluginStateResource.RESOURCE_ID)
             ex_writes.append(RenderWorld.RESOURCE_ID)

@@ -17,11 +17,27 @@ Covers all 5 R18 expert gaps closed in Stream A:
            `aaa_visbuffer_shade.mojo::emit_visbuffer_shade_lighting_and_output`.
 """
 from std.collections import Dict, List
+from std.math import abs
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
+from flint.ecs.world import World
+from flint.platform.os import write_bytes
+from flint.platform.vulkan import (
+    CommandBufferInheritanceInfo,
+    CommandRecorder,
+    VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+    VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+    VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+    VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+    VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+    VulkanGpu,
+    VulkanImage,
+    moltenvk_instance_create_flags,
+    moltenvk_should_enable_portability_subset,
+)
 from flint.procedural.botany import SPECIES_FOLIAGE_SHRUB
 from flint.procedural.foliage import (
     ECO_AGE_BIN_MATURE,
@@ -46,15 +62,64 @@ from flint.render.aaa_foliage_field import (
 )
 from flint.render.aaa_gi_svgf import aaa_deferred_shade_class_shader
 from flint.render.aaa_post_tsr import (
+    AAA_COLORBLIND_DEUTERANOPIA,
+    AAA_COLORBLIND_OFF,
+    AAA_COLORBLIND_PROTANOPIA,
+    AAA_COLORBLIND_TRITANOPIA,
+    AAA_TONEMAP_ACES,
+    AAA_TONEMAP_AGX,
+    AAA_TONEMAP_KHRONOS_PBR_NEUTRAL,
+    AAA_TONEMAP_LINEAR,
     BIND_TSR4_HDR,
     BIND_TSR4_POST,
+    VfxPostFxParams,
+    aaa_display_present_fragment_shader,
+    aaa_display_tonemap_direct_shader,
+    aaa_display_tonemap_shader,
     aaa_fxaa_upscale_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
     aaa_tsr_v4_rcas_pass_shader,
+    eval_aces_tonemap_cpu,
+    eval_agx_tonemap_cpu,
+    eval_colorblind_daltonize_cpu,
+    eval_khronos_pbr_neutral_tonemap_cpu,
+)
+from flint.render.aaa_gpu_particles import (
+    AAA_MAX_RIBBON_CTRL_PTS,
+    AAA_MESH_PARTICLE_WORDS,
+    GpuMeshParticleInstance,
+    GpuRibbonStripDesc,
+    VFX_FLIPBOOK_SLOT_NONE,
+    gpu_particle_sim_and_bin_shader,
+    gpu_vfx_mesh_instance_sim_shader,
+    gpu_vfx_ribbon_strip_build_shader,
+    reflect_particle_velocity_cpu,
+    vfx_mesh_particle_indirect_fragment_shader,
+    vfx_mesh_particle_indirect_vertex_shader,
+)
+from flint.render.aaa_pass_effects import (
+    MeshParticleState,
+    RibbonTrailState,
+    stage_mesh_particle_instances_persistent,
+    stage_ribbon_control_points_persistent,
 )
 from flint.render.stage_material import TextureUploadTarget
-from flint.render.aaa_raster_fallbacks import AAA_FALLBACK_ON, AaaRasterFallbacks
+from flint.render.aaa_raster_fallbacks import (
+    AAA_FALLBACK_ON,
+    AAA_OIT_DEFAULT_MAX_TRIS,
+    AaaBlendDraw,
+    AaaRasterFallbacks,
+    sort_blend_draws_back_to_front,
+)
+from flint.vfx.effect_tree import EffectTree, VfxElement
+from flint.vfx.plugin import (
+    VfxPlayerComponent,
+    VfxPlugin,
+    VfxScreenStateResource,
+    apply_vfx_screen_fx_to_post,
+    register_vfx_components,
+)
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_ALL,
@@ -690,6 +755,282 @@ def test_task7_v23a_rcas_foliage_pbr_and_botany_regressions() raises:
     assert_true(shrub_cov > 100, "v23-A #079: shrub impostor baked with shrub sprig alpha cutout")
 
 
+def test_task8_v6_pod2_render_vfx_and_colorblind() raises:
+    # 1. MoltenVK portability enumeration constants & helpers
+    assert_equal(VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, UInt32(0x00000001), "MoltenVK portability flag bit")
+    assert_equal(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME, "VK_KHR_portability_enumeration", "MoltenVK enum ext name")
+    assert_equal(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, "VK_KHR_portability_subset", "MoltenVK subset ext name")
+    var ext_with = List[String]()
+    ext_with.append("VK_KHR_surface")
+    ext_with.append("VK_KHR_portability_enumeration")
+    var ext_without = List[String]()
+    ext_without.append("VK_KHR_surface")
+    var mv_on = moltenvk_instance_create_flags(ext_with, force_macos=True)
+    var mv_off = moltenvk_instance_create_flags(ext_without, force_macos=True)
+    assert_equal(mv_on[0], VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, "MoltenVK enables portability bit on macOS when offered")
+    assert_true(mv_on[1], "MoltenVK requests VK_KHR_portability_enumeration on macOS when offered")
+    assert_equal(mv_off[0], UInt32(0), "MoltenVK flags remain 0 when extension is not offered")
+    assert_false(mv_off[1], "MoltenVK does not request missing extension")
+
+    var dev_with = List[String]()
+    dev_with.append("VK_KHR_swapchain")
+    dev_with.append("VK_KHR_portability_subset")
+    var dev_without = List[String]()
+    dev_without.append("VK_KHR_swapchain")
+    assert_true(moltenvk_should_enable_portability_subset(dev_with, force_macos=True), "MoltenVK enables portability_subset when offered")
+    assert_false(moltenvk_should_enable_portability_subset(dev_without, force_macos=True), "portability_subset disabled when not offered")
+
+    # 2. Secondary command buffer constants, inheritance struct & CommandRecorder API
+    assert_equal(VK_COMMAND_BUFFER_LEVEL_PRIMARY, UInt32(0), "VK_COMMAND_BUFFER_LEVEL_PRIMARY == 0")
+    assert_equal(VK_COMMAND_BUFFER_LEVEL_SECONDARY, UInt32(1), "VK_COMMAND_BUFFER_LEVEL_SECONDARY == 1")
+    var inh = CommandBufferInheritanceInfo(render_pass=42, subpass=UInt32(1), framebuffer=99)
+    assert_equal(inh.render_pass, 42, "CommandBufferInheritanceInfo stores render_pass")
+    assert_equal(inh.subpass, UInt32(1), "CommandBufferInheritanceInfo stores subpass")
+    assert_equal(inh.framebuffer, 99, "CommandBufferInheritanceInfo stores framebuffer")
+    var dummy_rec = CommandRecorder()
+    assert_true(dummy_rec.begin_secondary(inh), "CommandRecorder.begin_secondary succeeds on dry recorder")
+    assert_true(dummy_rec.is_secondary, "CommandRecorder marks is_secondary=True")
+    assert_true(dummy_rec.end(), "CommandRecorder.end succeeds on dry secondary recorder")
+
+    # 3. Deferred blend-image retirement, O(N log N) detsort ordering & configurable 4096 OIT cap
+    var rf = AaaRasterFallbacks()
+    assert_equal(rf.oit_max_triangles, 4096, "AaaRasterFallbacks OIT triangle cap raised to 4096")
+    assert_equal(AAA_OIT_DEFAULT_MAX_TRIS, 4096, "AAA_OIT_DEFAULT_MAX_TRIS == 4096")
+    var fake_img = VulkanImage()
+    fake_img.image = 12345
+    fake_img.width = 320
+    fake_img.height = 180
+    rf.retire_blend_image(fake_img^, delay_frames=3)
+    assert_equal(rf.pending_retired_image_count(), 1, "resized blend_img queued on deferred retirement list")
+    var dry_vk = VulkanGpu()
+    assert_equal(rf.drain_retired_images(dry_vk), 0, "frame 1 drain keeps in-flight image alive")
+    assert_equal(rf.pending_retired_image_count(), 1, "still 1 retired image pending after 1 frame")
+    assert_equal(rf.drain_retired_images(dry_vk), 0, "frame 2 drain keeps in-flight image alive")
+    assert_equal(rf.drain_retired_images(dry_vk), 1, "frame 3 drain destroys image after FRAMES_IN_FLIGHT fences")
+    assert_equal(rf.pending_retired_image_count(), 0, "retirement queue empty after 3rd drain")
+
+    var draws = List[AaaBlendDraw]()
+    draws.append(AaaBlendDraw(0, 0, 12, 0, Float32(0.5), Float32(4.0)))
+    draws.append(AaaBlendDraw(1, 0, 12, 0, Float32(0.5), Float32(25.0)))
+    draws.append(AaaBlendDraw(2, 0, 12, 0, Float32(0.5), Float32(9.0)))
+    draws.append(AaaBlendDraw(3, 0, 12, 0, Float32(0.5), Float32(25.0)))
+    var ord = sort_blend_draws_back_to_front(draws)
+    assert_equal(ord[0], 1, "detsort places farthest draw first (stable tie idx 1)")
+    assert_equal(ord[1], 3, "detsort preserves submission order on distance tie (idx 3)")
+    assert_equal(ord[2], 2, "detsort places middle draw third")
+    assert_equal(ord[3], 0, "detsort places nearest draw last")
+
+    # 4. Persistent ribbon trail ring history (`AAA_MAX_RIBBON_CTRL_PTS == 2048`)
+    assert_equal(AAA_MAX_RIBBON_CTRL_PTS, 2048, "AAA_MAX_RIBBON_CTRL_PTS raised to 2048")
+    var rstate = RibbonTrailState()
+    var r_pts = [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.5, 0.0), Vec3(2.0, 2.0, 0.5), Vec3(3.0, 1.0, 1.5)]
+    var last_rib_words = List[UInt32]()
+    var last_rib_cnt = 0
+    for fi in range(len(r_pts)):
+        var strips = List[GpuRibbonStripDesc]()
+        strips.append(
+            GpuRibbonStripDesc(
+                "slash_arc",
+                r_pts[fi],
+                Vec3(10.0, 0.0, 0.0),
+                Float32(0.25),
+                Float32(0.02),
+                12,
+                Vec3(1.0, 0.6, 0.2),
+                Vec3(0.2, 0.1, 0.0),
+                Float32(0.95),
+                VFX_FLIPBOOK_SLOT_NONE,
+                UInt32(1),
+                UInt32(1),
+                True,
+            )
+        )
+        var res = stage_ribbon_control_points_persistent(rstate, strips, Float32(1.0 / 60.0))
+        last_rib_words = res[0].copy()
+        last_rib_cnt = res[1]
+    assert_true(last_rib_cnt >= 4, "persistent ribbon trail keeps >= 4 historical samples across frames")
+    # Head (sample 0) is latest position (3, 1, 1.5), next sample is previous frame's curved pos (2, 2, 0.5)
+    var p0_x = bitcast[DType.float32](last_rib_words[0])
+    var p0_y = bitcast[DType.float32](last_rib_words[1])
+    var p1_x = bitcast[DType.float32](last_rib_words[8])
+    var p1_y = bitcast[DType.float32](last_rib_words[9])
+    var p2_x = bitcast[DType.float32](last_rib_words[16])
+    var p2_y = bitcast[DType.float32](last_rib_words[17])
+    assert_true(abs(p0_x - Float32(3.0)) < Float32(1e-4) and abs(p0_y - Float32(1.0)) < Float32(1e-4), "ribbon head matches frame 3 pos")
+    assert_true(abs(p1_x - Float32(2.0)) < Float32(1e-4) and abs(p1_y - Float32(2.0)) < Float32(1e-4), "ribbon sample 1 preserves curved frame 2 pos")
+    assert_true(abs(p2_x - Float32(1.0)) < Float32(1e-4) and abs(p2_y - Float32(0.5)) < Float32(1e-4), "ribbon sample 2 preserves curved frame 1 pos")
+
+    # 5. Persistent mesh particles (age/color/emissive/mesh-class preserved) + 3D depth collision shaders
+    assert_equal(AAA_MESH_PARTICLE_WORDS, 16, "mesh particle record expanded to 16 words (tint/emissive/scale/class)")
+    var mstate = MeshParticleState()
+    var mps = List[GpuMeshParticleInstance]()
+    mps.append(
+        GpuMeshParticleInstance(
+            "ice_shards",
+            Vec3(0.0, 2.0, 0.0),
+            Vec3(1.0, 3.0, 0.0),
+            Float32(0.4),
+            Float32(0.1),
+            4,
+            "ring",
+            UInt32(0),
+            Vec3(0.2, 0.85, 1.0),
+            Float32(3.5),
+            Float32(1.5),
+        )
+    )
+    var m_f0 = stage_mesh_particle_instances_persistent(mstate, mps, Float32(0.0))
+    assert_equal(m_f0[1], 4, "frame 0 spawns 4 mesh particles")
+    var m_f1 = stage_mesh_particle_instances_persistent(mstate, mps, Float32(0.05))
+    assert_equal(m_f1[1], 4, "frame 1 preserves existing 4 mesh particles without resetting")
+    var age_f1 = bitcast[DType.float32](m_f1[0][3])
+    var tint_r = bitcast[DType.float32](m_f1[0][8])
+    var tint_g = bitcast[DType.float32](m_f1[0][9])
+    var tint_b = bitcast[DType.float32](m_f1[0][10])
+    var em_b = bitcast[DType.float32](m_f1[0][11])
+    var cls_id = m_f1[0][14]
+    assert_true(age_f1 >= Float32(0.049), "mesh particle age advances across frames (never overwritten to 0.0)")
+    assert_true(abs(tint_r - Float32(0.2)) < Float32(1e-4) and abs(tint_g - Float32(0.85)) < Float32(1e-4) and abs(tint_b - Float32(1.0)) < Float32(1e-4), "mesh particle preserves per-instance RGB tint")
+    assert_true(abs(em_b - Float32(3.5)) < Float32(1e-4), "mesh particle preserves per-instance emissive_boost")
+    assert_equal(cls_id, UInt32(2), "mesh particle encodes mesh_asset_class ('ring' -> 2)")
+
+    # Physical 3D reflection (Z normal) + SPIR-V validation of particle/mesh/ribbon shaders
+    var refl = reflect_particle_velocity_cpu(Vec3(0.0, -4.0, -2.0), Vec3(0.0, 0.0, 1.0), Float32(0.5))
+    assert_true(abs(refl.y - Float32(-2.0)) < Float32(1e-4) and abs(refl.z - Float32(1.0)) < Float32(1e-4), "3D reflection reflects Z normal cleanly without upward hack")
+    var sim_spv = gpu_particle_sim_and_bin_shader()
+    _assert_valid_spv(sim_spv, "Pod2 gpu_particle_sim_and_bin_shader (full 3D oct normal bounce)")
+    _assert_valid_spv(gpu_vfx_ribbon_strip_build_shader(), "Pod2 gpu_vfx_ribbon_strip_build_shader")
+    _assert_valid_spv(gpu_vfx_mesh_instance_sim_shader(), "Pod2 gpu_vfx_mesh_instance_sim_shader (16-word stride)")
+    _assert_valid_spv(vfx_mesh_particle_indirect_vertex_shader(), "Pod2 vfx_mesh_particle_indirect_vertex_shader")
+    _assert_valid_spv(vfx_mesh_particle_indirect_fragment_shader(), "Pod2 vfx_mesh_particle_indirect_fragment_shader")
+
+    # 6. VfxScreenStateResource -> post-process coupling & live .flvfx hot-reload
+    var scr_res = VfxScreenStateResource()
+    scr_res.frame.camera_shake = Float32(0.75)
+    scr_res.frame.flash = Float32(0.6)
+    scr_res.frame.vignette = Float32(0.45)
+    scr_res.frame.chromatic = Float32(0.35)
+    scr_res.frame.radial_blur = Float32(0.5)
+    scr_res.frame.shockwave = Float32(0.8)
+    var post_fx = VfxPostFxParams()
+    apply_vfx_screen_fx_to_post(scr_res.frame, post_fx)
+    assert_true(abs(post_fx.camera_shake - Float32(0.75)) < Float32(1e-4), "VfxScreenStateResource couples camera_shake")
+    assert_true(abs(post_fx.flash - Float32(0.6)) < Float32(1e-4), "VfxScreenStateResource couples flash")
+    assert_true(abs(post_fx.vignette - Float32(0.45)) < Float32(1e-4), "VfxScreenStateResource couples vignette")
+    assert_true(abs(post_fx.chromatic - Float32(0.35)) < Float32(1e-4), "VfxScreenStateResource couples chromatic")
+    assert_true(abs(post_fx.radial_blur - Float32(0.5)) < Float32(1e-4), "VfxScreenStateResource couples radial_blur")
+    assert_true(abs(post_fx.shockwave - Float32(0.8)) < Float32(1e-4), "VfxScreenStateResource couples shockwave")
+
+    var ren_dry = FlintAaaVulkanRenderer()
+    assert_equal(ren_dry.oit_max_translucent_tris, 4096, "FlintAaaVulkanRenderer default OIT triangle cap is 4096")
+    apply_vfx_screen_fx_to_post(scr_res, ren_dry)
+    assert_true(abs(ren_dry.vfx_post_fx.flash - Float32(0.6)) < Float32(1e-4), "apply_vfx_screen_fx_to_post updates renderer uniforms")
+    assert_true(len(ren_dry.frame_shockwaves) >= 1, "VfxScreenStateResource shockwave submits live shockwave ring")
+
+    # Live .flvfx hot-reload via VfxPlugin.reload_modified_effects
+    var hr_path = String("/tmp/s2_vfx_hotreload_test.flvfx")
+    var t1 = EffectTree("FireV1", "particles", Float32(2.0), True, Float32(1.0))
+    t1.elements.append(VfxElement("sparks"))
+    var j1 = t1.to_json()
+    var b1 = List[UInt8](capacity=j1.byte_length())
+    for bi in range(j1.byte_length()):
+        b1.append(j1.as_bytes()[bi])
+    assert_true(write_bytes(hr_path, b1), "wrote initial .flvfx test file")
+
+    var world = World()
+    register_vfx_components(world)
+    var ent = world.spawn()
+    var vp = VfxPlayerComponent.from_file(hr_path)
+    assert_true(world.insert(ent, vp^), "inserted VfxPlayerComponent into World")
+    assert_equal(VfxPlugin.reload_modified_effects(world), 0, "unmodified .flvfx triggers 0 reloads")
+
+    var t2 = EffectTree("FireV2_Reloaded", "particles", Float32(4.5), True, Float32(1.0))
+    t2.elements.append(VfxElement("sparks"))
+    t2.elements.append(VfxElement("ember_ring"))
+    var j2 = t2.to_json()
+    var b2 = List[UInt8](capacity=j2.byte_length())
+    for bi in range(j2.byte_length()):
+        b2.append(j2.as_bytes()[bi])
+    assert_true(write_bytes(hr_path, b2), "wrote updated .flvfx test file")
+    assert_equal(VfxPlugin.reload_modified_effects(world), 1, "modified .flvfx hot-reloads 1 component")
+    var vp_after = world.get_ptr[VfxPlayerComponent](ent)
+    assert_true(Bool(vp_after), "reloaded VfxPlayerComponent exists")
+    assert_equal(vp_after.value()[unsafe_offset=0].reload_count, 1, "reload_count incremented to 1")
+    assert_equal(vp_after.value()[unsafe_offset=0].tree.name, "FireV2_Reloaded", "hot-reloaded EffectTree name updated")
+    assert_true(abs(vp_after.value()[unsafe_offset=0].tree.duration_sec - Float32(4.5)) < Float32(1e-4), "hot-reloaded duration updated")
+
+    # 7. Selectable Tonemappers (AgX / ACES / Khronos PBR Neutral / Linear) & GPU Colorblind Daltonization
+    assert_equal(AAA_TONEMAP_AGX, 0, "AAA_TONEMAP_AGX == 0")
+    assert_equal(AAA_TONEMAP_ACES, 1, "AAA_TONEMAP_ACES == 1")
+    assert_equal(AAA_TONEMAP_KHRONOS_PBR_NEUTRAL, 2, "AAA_TONEMAP_KHRONOS_PBR_NEUTRAL == 2")
+    assert_equal(AAA_TONEMAP_LINEAR, 3, "AAA_TONEMAP_LINEAR == 3")
+    var disp_spv = aaa_display_tonemap_shader()
+    var disp_dir_spv = aaa_display_tonemap_direct_shader()
+    var disp_frag_spv = aaa_display_present_fragment_shader()
+    _assert_valid_spv(disp_spv, "Pod2/Pod4 aaa_display_tonemap_shader (tonemap+daltonize+vfx)")
+    _assert_valid_spv(disp_dir_spv, "Pod2/Pod4 aaa_display_tonemap_direct_shader (tonemap+daltonize+vfx)")
+    _assert_valid_spv(disp_frag_spv, "Pod2/Pod4 aaa_display_present_fragment_shader (tonemap+daltonize+vfx)")
+    assert_true(_uses_push_word_index(disp_spv, 13), "display shader reads push[13] tonemap_mode")
+    assert_true(_uses_push_word_index(disp_spv, 14), "display shader reads push[14] colorblind_mode")
+    assert_true(_uses_push_word_index(disp_spv, 15), "display shader reads push[15] colorblind_strength")
+
+    var hdr_sample = Vec3(3.0, 1.2, 0.4)
+    var c_agx = eval_agx_tonemap_cpu(hdr_sample)
+    var c_aces = eval_aces_tonemap_cpu(hdr_sample)
+    var c_kpn = eval_khronos_pbr_neutral_tonemap_cpu(hdr_sample)
+    assert_true(c_aces.x > Float32(0.5) and c_aces.x <= Float32(1.0), "ACES tonemapper produces valid bounded output")
+    assert_true(c_kpn.x > Float32(0.5) and c_kpn.x <= Float32(1.0), "Khronos PBR Neutral tonemapper produces valid bounded output")
+    assert_true(abs(c_agx.x - c_aces.x) > Float32(1e-3) or abs(c_agx.y - c_aces.y) > Float32(1e-3), "ACES differs from AgX")
+    assert_true(abs(c_kpn.y - c_aces.y) > Float32(1e-3) or abs(c_kpn.z - c_aces.z) > Float32(1e-3), "Khronos PBR Neutral differs from ACES")
+
+    var red_col = Vec3(0.95, 0.10, 0.10)
+    var cb_off = eval_colorblind_daltonize_cpu(red_col, AAA_COLORBLIND_OFF, Float32(1.0))
+    var cb_pro = eval_colorblind_daltonize_cpu(red_col, AAA_COLORBLIND_PROTANOPIA, Float32(1.0))
+    var cb_deu = eval_colorblind_daltonize_cpu(red_col, AAA_COLORBLIND_DEUTERANOPIA, Float32(1.0))
+    var cb_tri = eval_colorblind_daltonize_cpu(Vec3(0.10, 0.20, 0.95), AAA_COLORBLIND_TRITANOPIA, Float32(1.0))
+    var grey_cb = eval_colorblind_daltonize_cpu(Vec3(0.5, 0.5, 0.5), AAA_COLORBLIND_DEUTERANOPIA, Float32(1.0))
+    assert_true(abs(cb_off.x - red_col.x) < Float32(1e-6) and abs(cb_off.y - red_col.y) < Float32(1e-6), "Colorblind OFF is bit-exact identity")
+    assert_true(abs(cb_pro.y - red_col.y) > Float32(0.05) or abs(cb_pro.z - red_col.z) > Float32(0.05), "Protanopia daltonization shifts red error into visible G/B")
+    assert_true(abs(cb_deu.y - red_col.y) > Float32(0.02) or abs(cb_deu.z - red_col.z) > Float32(0.02), "Deuteranopia daltonization shifts error into visible channels")
+    assert_true(abs(cb_tri.x - Float32(0.10)) > Float32(0.02) or abs(cb_tri.y - Float32(0.20)) > Float32(0.02), "Tritanopia daltonization shifts blue error into visible R/G")
+    assert_true(abs(grey_cb.x - Float32(0.5)) < Float32(0.01) and abs(grey_cb.y - Float32(0.5)) < Float32(0.01), "LMS daltonization preserves neutral D65 grey")
+
+    ren_dry.set_tonemap_mode(AAA_TONEMAP_KHRONOS_PBR_NEUTRAL)
+    ren_dry.set_colorblind_mode(AAA_COLORBLIND_TRITANOPIA, Float32(0.85))
+    assert_equal(ren_dry.tonemap_mode, AAA_TONEMAP_KHRONOS_PBR_NEUTRAL, "renderer stores tonemap_mode")
+    assert_equal(ren_dry.colorblind_mode, AAA_COLORBLIND_TRITANOPIA, "renderer stores colorblind_mode")
+    assert_true(abs(ren_dry.colorblind_strength - Float32(0.85)) < Float32(1e-4), "renderer stores colorblind_strength")
+
+    # Live Vulkan verification for secondary CB execution, parallel PSO prewarm, ACES/Neutral/Colorblind live render
+    var ren_live = FlintAaaVulkanRenderer(width=128, height=72, tsr_scale=1.0)
+    if ren_live.active:
+        assert_true(ren_live.core_pipelines_prewarmed >= 4, "live GPU: prewarm_core_pipelines warmed core compute PSOs via sota_e_parallel_pso")
+        var sec_cb = ren_live.vk.allocate_secondary_command_buffer()
+        assert_true(sec_cb != 0, "live GPU: allocate_secondary_command_buffer returned valid handle")
+        assert_true(ren_live.vk.begin_secondary_command_buffer(sec_cb), "live GPU: begin_secondary_command_buffer ok")
+        assert_true(ren_live.vk.end_secondary_command_buffer(sec_cb), "live GPU: end_secondary_command_buffer ok")
+
+        var box = make_box_mesh(Float32(1.0), Float32(1.0), Float32(1.0))
+        var m0 = ren_live.add_material(AaaMaterial(base_color=Vec3(0.85, 0.25, 0.15), roughness=Float32(0.35)))
+        var me0 = ren_live.add_mesh(box, m0, build_lods=False)
+        ren_live.set_tonemap_mode(AAA_TONEMAP_ACES)
+        ren_live.set_colorblind_mode(AAA_COLORBLIND_DEUTERANOPIA, Float32(1.0))
+        ren_live.begin_frame(Vec3(0.0, 1.0, 3.5), Vec3(0.0, 0.0, 0.0))
+        ren_live.draw_instance(me0.mesh_id, Mat4())
+        assert_true(ren_live.render_frame(capture_readback=True), "live GPU: ACES + Deuteranopia + secondary CB frame ok")
+        assert_true(ren_live.last_secondary_cbs_executed >= 2, "live GPU: vkCmdExecuteCommands executed >= 2 parallel secondary CBs")
+
+        # Serial fast path check when parallel secondary recording is disabled
+        ren_live.enable_parallel_secondary_recording = False
+        ren_live.set_tonemap_mode(AAA_TONEMAP_KHRONOS_PBR_NEUTRAL)
+        ren_live.set_colorblind_mode(AAA_COLORBLIND_OFF, Float32(0.0))
+        ren_live.begin_frame(Vec3(0.0, 1.0, 3.5), Vec3(0.0, 0.0, 0.0))
+        ren_live.draw_instance(me0.mesh_id, Mat4())
+        assert_true(ren_live.render_frame(capture_readback=True), "live GPU: Khronos PBR Neutral + serial fast path frame ok")
+        assert_equal(ren_live.last_secondary_cbs_executed, 0, "live GPU: serial fast path executes 0 secondary CBs")
+        ren_live.shutdown()
+
+
 def main() raises:
     print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
@@ -706,4 +1047,6 @@ def main() raises:
     print("  [PASS] (6) Live Vulkan GPU end-to-end verification (#004/#006/#007/#015)")
     test_task7_v23a_rcas_foliage_pbr_and_botany_regressions()
     print("  [PASS] (7) v23-A #007/#015/#079/#080 post-resolve RCAS, early_depth=False, non-double-weathered PBR, shrub/trunk+leaf impostors")
-    print("ALL Sprint v22-A + v23-A tests PASSED!")
+    test_task8_v6_pod2_render_vfx_and_colorblind()
+    print("  [PASS] (8) v6 Pod2/Pod4 MoltenVK portability, secondary CBs, parallel PSO prewarm, deferred blend retirement, persistent ribbon/mesh VFX, hot-reload, ACES/Neutral & colorblind daltonization")
+    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 tests PASSED!")

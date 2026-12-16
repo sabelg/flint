@@ -46,6 +46,7 @@ from flint.render.aaa_visbuffer import (
 from flint.render.aaa_ibl import emit_eval_sh9_irradiance
 from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 from flint.render.aaa_froxel_volumetrics import emit_sample_froxel_prefix_lut_spv
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.gpu_tile_sort import (
     TILE_SORT_BUCKETS,
     TILE_SORT_EARLY_OUT_T,
@@ -167,12 +168,13 @@ def gpu_particles_tile_bins_word_offset(max_pix: Int, num_tiles: Int) -> Int:
     return gpu_particles_tile_counts_word_offset(max_pix) + num_tiles
 
 
-comptime AAA_MAX_RIBBON_CTRL_PTS: Int = 256
+comptime AAA_MAX_RIBBON_CTRL_PTS: Int = 2048
 comptime AAA_MAX_MESH_PARTICLES: Int = 256
+comptime AAA_MESH_PARTICLE_WORDS: Int = 16
 comptime AAA_VFX_RIBBON_IND_WORD: Int = 64
 comptime AAA_VFX_MESH_IND_WORD: Int = 72
 comptime AAA_VFX_SUB_RING_WORD: Int = 80
-comptime AAA_VFX_RIBBON_VERTS_WORD: Int = 128
+comptime AAA_VFX_RIBBON_VERTS_WORD: Int = 512
 
 
 @always_inline
@@ -183,13 +185,37 @@ def gpu_particles_ribbon_pts_word_offset(max_pix: Int, num_tiles: Int) -> Int:
 
 @always_inline
 def gpu_particles_mesh_insts_word_offset(max_pix: Int, num_tiles: Int) -> Int:
-    """Dedicated 8-word/instance mesh particle slice in `BIND_AAA_OIT_NODES`."""
+    """Dedicated 16-word/instance mesh particle slice in `BIND_AAA_OIT_NODES`."""
     return gpu_particles_ribbon_pts_word_offset(max_pix, num_tiles) + AAA_MAX_RIBBON_CTRL_PTS * 8
 
 
 @always_inline
 def gpu_particles_total_oit_words(max_pix: Int, num_tiles: Int) -> Int:
-    return gpu_particles_mesh_insts_word_offset(max_pix, num_tiles) + AAA_MAX_MESH_PARTICLES * 8
+    return gpu_particles_mesh_insts_word_offset(max_pix, num_tiles) + AAA_MAX_MESH_PARTICLES * AAA_MESH_PARTICLE_WORDS
+
+
+def reflect_particle_velocity_cpu(vel: Vec3, normal: Vec3, restitution: Float32 = Float32(0.62)) -> Vec3:
+    """Physical 3D reflection `reflect(v, n) * restitution` when approaching surface (`dot(v, n) < 0`)."""
+    var n_len = normal.length()
+    if n_len < Float32(1e-5):
+        return vel
+    var n = normal * (Float32(1.0) / n_len)
+    var v_dot_n = vel.dot(n)
+    if v_dot_n >= Float32(0.0):
+        return vel
+    var r = max(Float32(0.0), min(Float32(1.0), restitution))
+    return (vel - n * (Float32(2.0) * v_dot_n)) * r
+
+
+def mesh_asset_class_to_id(mesh_class: String) -> UInt32:
+    """Maps a semantic `mesh_asset_class` string to a GPU procedural shape class ID (0..3)."""
+    if mesh_class == "debris" or mesh_class == "cube" or mesh_class == "rock":
+        return UInt32(1)
+    if mesh_class == "ring" or mesh_class == "disc" or mesh_class == "shock_ring":
+        return UInt32(2)
+    if mesh_class == "spike" or mesh_class == "needle" or mesh_class == "icicle":
+        return UInt32(3)
+    return UInt32(0)
 
 
 struct AaaParticleEmitter(Copyable, Movable):
@@ -783,25 +809,46 @@ def gpu_particle_sim_and_bin_shader() -> List[UInt32]:
     var u_sc = s.fma(s.fdiv(vx_c, s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_x)), s.float(0.5), s.float(0.5))
     var v_sc = s.fma(s.fneg(s.fdiv(vy_c, s.fmul(emit_projection_scale(s, b_globals, vz_c), tan_y))), s.float(0.5), s.float(0.5))
 
-    # Screen-depth restitution bounce for sparks hitting walls/tracks/wet road (`arch == 0`)
+    # Screen-depth physical 3D restitution bounce for sparks, water spray, and colliding generic particles
     var in_scr = s.logical_and(
         s.logical_and(s.fgt(u_sc, s.float(0.01)), s.flt(u_sc, s.float(0.99))),
         s.logical_and(s.fgt(v_sc, s.float(0.01)), s.flt(v_sc, s.float(0.99))),
     )
-    s.begin_if(s.logical_and(s.ieq(arch, s.uint(0)), in_scr))
+    var can_depth_collide = s.logical_or(
+        s.ieq(arch, s.uint(0)),
+        s.logical_or(
+            s.ieq(arch, s.uint(1)),
+            s.logical_and(is_gen, s.fgt(bounce_y, s.float(-1e5))),
+        ),
+    )
+    s.begin_if(s.logical_and(can_depth_collide, in_scr))
     var spx_u = s.umin(s.isub(w_u, s.uint(1)), s.saturate_uint(s.fmul(u_sc, fw)))
     var spy_u = s.umin(s.isub(h_u, s.uint(1)), s.saturate_uint(s.fmul(v_sc, fh)))
     var h_b = s.imul(s.iadd(s.imul(spy_u, w_u), spx_u), s.uint(8))
     var z_s = s.load_float(b_hdr, s.iadd(h_b, s.uint(3)))
     var hit_depth = s.logical_and(s.fgt(vz_c, z_s), s.flt(vz_c, s.fadd(z_s, s.float(0.55))))
     s.begin_if(hit_depth)
-    var snx = s.load_float(b_hdr, s.iadd(h_b, s.uint(6)))
-    var sny = s.load_float(b_hdr, s.iadd(h_b, s.uint(7)))
-    var v_dot_n = s.fma(s.load_f(nvx), snx, s.fmul(s.load_f(nvy), sny))
+    # Reconstruct full 3D unit surface normal `(nx, ny, nz)` from octahedral `b_hdr[6..7]`
+    var oct_nx = s.load_float(b_hdr, s.iadd(h_b, s.uint(6)))
+    var oct_ny = s.load_float(b_hdr, s.iadd(h_b, s.uint(7)))
+    var dec_n = emit_oct_decode_normal_spv(s, oct_nx, oct_ny)
+    var snx = dec_n[0]
+    var sny = dec_n[1]
+    var snz = dec_n[2]
+    var cvx = s.load_f(nvx)
+    var cvy = s.load_f(nvy)
+    var cvz = s.load_f(nvz)
+    var v_dot_n = emit_vec3_dot(s, cvx, cvy, cvz, snx, sny, snz)
     s.begin_if(s.flt(v_dot_n, s.float(0.0)))
-    s.store(nvx, s.fmul(s.fsub(s.load_f(nvx), s.fmul(s.float(1.6), s.fmul(v_dot_n, snx))), s.float(0.75)))
-    s.store(nvy, s.fadd(s.fabs(s.fmul(s.load_f(nvy), s.float(0.52))), s.float(0.85)))
-    s.store(nvz, s.fmul(s.load_f(nvz), s.float(0.75)))
+    # Physical 3D reflection: `v' = (v - 2 * dot(v, n) * n) * restitution`
+    var rest = s.select_f(s.ieq(arch, s.uint(1)), s.float(0.38), s.float(0.62))
+    var two_vn = s.fmul(s.float(2.0), v_dot_n)
+    s.store(nvx, s.fmul(s.fsub(cvx, s.fmul(two_vn, snx)), rest))
+    s.store(nvy, s.fmul(s.fsub(cvy, s.fmul(two_vn, sny)), rest))
+    s.store(nvz, s.fmul(s.fsub(cvz, s.fmul(two_vn, snz)), rest))
+    s.store(npx, s.fma(snx, s.float(0.025), s.load_f(npx)))
+    s.store(npy, s.fma(sny, s.float(0.025), s.load_f(npy)))
+    s.store(npz, s.fma(snz, s.float(0.025), s.load_f(npz)))
     s.end_if()
     s.end_if()
     s.end_if()
@@ -1490,7 +1537,7 @@ def gpu_vfx_mesh_instance_sim_shader() -> List[UInt32]:
     s.store_word(b_post, s.iadd(ind_off, s.uint(4)), s.uint(0))
     s.end_if()
 
-    var base = s.iadd(inst_off, s.imul(gid, s.uint(8)))
+    var base = s.iadd(inst_off, s.imul(gid, s.uint(UInt32(AAA_MESH_PARTICLE_WORDS))))
     var age = s.load_float(b_inst, s.iadd(base, s.uint(3)))
     var life = s.nmax(s.float(0.01), s.load_float(b_inst, s.iadd(base, s.uint(7))))
     var new_age = s.fadd(age, dt)
@@ -1897,9 +1944,10 @@ def vfx_ribbon_indirect_fragment_shader() -> List[UInt32]:
 def vfx_mesh_particle_indirect_vertex_shader() -> List[UInt32]:
     """Flint v10 indirect instanced mesh-particle vertex shader (`vk.draw_indexed_indirect`).
 
-    Reads simulated 8-word mesh particle instances `[px, py, pz, age, vx, vy, vz, life]` from
-    `BIND_AAA_OIT_NODES[push[0] + gl_InstanceIndex * 8..]` and generates a procedural 6-vertex
-    octahedral shard indexed via `gl_VertexIndex` (`24` indices = 8 faces).
+    Reads simulated 16-word mesh particle instances
+    `[px, py, pz, age, vx, vy, vz, life, r, g, b, emissive_boost, scale_start, scale_end, mesh_class_id, flags]`
+    from `BIND_AAA_OIT_NODES[push[0] + gl_InstanceIndex * 16..]` and generates class-shaped procedural
+    6-vertex shards/debris/rings/spikes indexed via `gl_VertexIndex` (`24` indices = 8 faces).
     Push[0]=mesh_inst_off, Push[1]=render_w, Push[2]=render_h, Push[3]=scale_bits.
     """
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
@@ -1907,26 +1955,43 @@ def vfx_mesh_particle_indirect_vertex_shader() -> List[UInt32]:
     var b_inst = s.buffer(BIND_AAA_OIT_NODES)
 
     var out_nrm_life = s.add_stage_io(STORAGE_OUTPUT, s.type_vec4, location=0, flat=False)
+    var out_tint_em = s.add_stage_io(STORAGE_OUTPUT, s.type_vec4, location=1, flat=False)
 
     var vid = s.umod(s.vertex_index(), s.uint(6))
     var iid = s.instance_index()
     var inst_off = s.push_word(0)
     var base_scale = s.nmax(s.float(0.02), s.push_float(3))
 
-    var ib = s.iadd(inst_off, s.imul(iid, s.uint(8)))
+    var ib = s.iadd(inst_off, s.imul(iid, s.uint(UInt32(AAA_MESH_PARTICLE_WORDS))))
     var px = s.load_float(b_inst, ib)
     var py = s.load_float(b_inst, s.iadd(ib, s.uint(1)))
     var pz = s.load_float(b_inst, s.iadd(ib, s.uint(2)))
     var age = s.load_float(b_inst, s.iadd(ib, s.uint(3)))
     var life = s.nmax(s.float(0.01), s.load_float(b_inst, s.iadd(ib, s.uint(7))))
+    var tint_r = s.load_float(b_inst, s.iadd(ib, s.uint(8)))
+    var tint_g = s.load_float(b_inst, s.iadd(ib, s.uint(9)))
+    var tint_b = s.load_float(b_inst, s.iadd(ib, s.uint(10)))
+    var em_boost = s.nmax(s.float(0.0), s.load_float(b_inst, s.iadd(ib, s.uint(11))))
+    var inst_s0 = s.load_float(b_inst, s.iadd(ib, s.uint(12)))
+    var inst_s1 = s.load_float(b_inst, s.iadd(ib, s.uint(13)))
+    var mesh_cls = s.load_word(b_inst, s.iadd(ib, s.uint(14)))
     var alive = s.flt(age, life)
     var life_t = s.nclamp(s.fdiv(age, life), s.float(0.0), s.float(1.0))
-    var sc = s.select_f(alive, s.fmul(base_scale, s.fsub(s.float(1.0), s.fmul(life_t, s.float(0.65)))), s.float(0.0))
+    var s0_eff = s.select_f(s.fgt(inst_s0, s.float(1e-4)), inst_s0, base_scale)
+    var s1_eff = s.select_f(s.fgt(inst_s0, s.float(1e-4)), inst_s1, s.fmul(base_scale, s.float(0.35)))
+    var sc = s.select_f(alive, s.fma(s.fsub(s1_eff, s0_eff), life_t, s0_eff), s.float(0.0))
 
-    # 6 unit octahedron vertices: 0=(+1,0,0), 1=(-1,0,0), 2=(0,+1.3,0), 3=(0,-1.3,0), 4=(0,0,+1), 5=(0,0,-1)
-    var lx = s.select_f(s.ieq(vid, s.uint(0)), s.float(1.0), s.select_f(s.ieq(vid, s.uint(1)), s.float(-1.0), s.float(0.0)))
-    var ly = s.select_f(s.ieq(vid, s.uint(2)), s.float(1.3), s.select_f(s.ieq(vid, s.uint(3)), s.float(-1.3), s.float(0.0)))
-    var lz = s.select_f(s.ieq(vid, s.uint(4)), s.float(1.0), s.select_f(s.ieq(vid, s.uint(5)), s.float(-1.0), s.float(0.0)))
+    # Mesh-class aspect shaping: 0=shard (1, 1.3, 1), 1=debris (1.15, 0.85, 1.15), 2=ring/disc (1.6, 0.25, 1.6), 3=spike (0.45, 2.2, 0.45)
+    var is_c1 = s.ieq(mesh_cls, s.uint(1))
+    var is_c2 = s.ieq(mesh_cls, s.uint(2))
+    var is_c3 = s.ieq(mesh_cls, s.uint(3))
+    var ax_xz = s.select_f(is_c3, s.float(0.45), s.select_f(is_c2, s.float(1.6), s.select_f(is_c1, s.float(1.15), s.float(1.0))))
+    var ax_y = s.select_f(is_c3, s.float(2.2), s.select_f(is_c2, s.float(0.25), s.select_f(is_c1, s.float(0.85), s.float(1.3))))
+
+    # 6 unit octahedron vertices modulated by mesh_class_id aspect
+    var lx = s.fmul(s.select_f(s.ieq(vid, s.uint(0)), s.float(1.0), s.select_f(s.ieq(vid, s.uint(1)), s.float(-1.0), s.float(0.0))), ax_xz)
+    var ly = s.fmul(s.select_f(s.ieq(vid, s.uint(2)), s.float(1.0), s.select_f(s.ieq(vid, s.uint(3)), s.float(-1.0), s.float(0.0))), ax_y)
+    var lz = s.fmul(s.select_f(s.ieq(vid, s.uint(4)), s.float(1.0), s.select_f(s.ieq(vid, s.uint(5)), s.float(-1.0), s.float(0.0))), ax_xz)
 
     # Spin around Y by `age * 5.0 + iid`
     var ang = s.fma(age, s.float(5.0), s.float_from_uint(iid))
@@ -1948,12 +2013,13 @@ def vfx_mesh_particle_indirect_vertex_shader() -> List[UInt32]:
         s.select_f(alive, clip[3], s.float(0.0)),
     )
     emit(s.code, OP_STORE, out_nrm_life[1], s.vec4(rx, ly, rz, s.fsub(s.float(1.0), life_t)))
+    emit(s.code, OP_STORE, out_tint_em[1], s.vec4(tint_r, tint_g, tint_b, em_boost))
     return s.finish()
 
 
 def vfx_mesh_particle_indirect_fragment_shader() -> List[UInt32]:
     """Flint v10 indirect mesh-particle fragment shader: hardware depth-tested against `depth_img`,
-    shades octahedron debris/shards with sun lighting + emissive glow into `BIND_AAA_HDR_OUT`!
+    shades class-shaped debris/shards with sun lighting + per-instance tint & emissive boost into `BIND_AAA_HDR_OUT`!
     Push[0]=mesh_inst_off, Push[1]=render_w, Push[2]=render_h, Push[3]=scale_bits.
     """
     var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS)
@@ -1961,8 +2027,11 @@ def vfx_mesh_particle_indirect_fragment_shader() -> List[UInt32]:
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
 
     var in_nl = s.add_stage_io(STORAGE_INPUT, s.type_vec4, location=0, flat=False)
+    var in_te = s.add_stage_io(STORAGE_INPUT, s.type_vec4, location=1, flat=False)
     var nl_id = s.fresh()
     emit(s.code, OP_LOAD, s.type_vec4, nl_id, in_nl[1])
+    var te_id = s.fresh()
+    emit(s.code, OP_LOAD, s.type_vec4, te_id, in_te[1])
 
     var w_u = s.push_word(1)
     var h_u = s.push_word(2)
@@ -1975,16 +2044,21 @@ def vfx_mesh_particle_indirect_fragment_shader() -> List[UInt32]:
     var ny = s.extract_f(nl_id, 1)
     var nz = s.extract_f(nl_id, 2)
     var fade = s.nclamp(s.extract_f(nl_id, 3), s.float(0.0), s.float(1.0))
+    var tint_r = s.nmax(s.float(0.0), s.extract_f(te_id, 0))
+    var tint_g = s.nmax(s.float(0.0), s.extract_f(te_id, 1))
+    var tint_b = s.nmax(s.float(0.0), s.extract_f(te_id, 2))
+    var em_boost = s.nmax(s.float(0.0), s.extract_f(te_id, 3))
     var inv_l = s.inverse_sqrt(s.nmax(s.float(1e-6), s.fma(nx, nx, s.fma(ny, ny, s.fmul(nz, nz)))))
     var sun_x = s.load_float(b_globals, s.uint(48))
     var sun_y = s.load_float(b_globals, s.uint(49))
     var sun_z = s.load_float(b_globals, s.uint(50))
     var ndl = s.nmax(s.float(0.15), emit_vec3_dot(s, s.fmul(nx, inv_l), s.fmul(ny, inv_l), s.fmul(nz, inv_l), sun_x, sun_y, sun_z))
-    var lum = s.fmul(s.fma(ndl, s.float(1.35), s.float(0.25)), fade)
+    var lum = s.fmul(s.fadd(s.fma(ndl, s.float(1.25), s.float(0.20)), em_boost), fade)
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var hb = s.imul(pix, s.uint(8))
-    s.store_float(b_hdr, hb, s.fma(lum, s.float(1.1), s.fmul(s.load_float(b_hdr, hb), s.fsub(s.float(1.0), fade))))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(lum, s.float(0.75), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), s.fsub(s.float(1.0), fade))))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(lum, s.float(0.45), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), s.fsub(s.float(1.0), fade))))
+    var inv_fade = s.fsub(s.float(1.0), fade)
+    s.store_float(b_hdr, hb, s.fma(lum, tint_r, s.fmul(s.load_float(b_hdr, hb), inv_fade)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(lum, tint_g, s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), inv_fade)))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(lum, tint_b, s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), inv_fade)))
     return s.finish()

@@ -26,6 +26,7 @@ from flint.render.aaa_gpu_particles import (
     AAA_MAX_PARTICLES,
     AAA_MAX_PARTICLE_EMITTERS,
     AAA_MAX_RIBBON_CTRL_PTS,
+    AAA_MESH_PARTICLE_WORDS,
     AAA_VFX_MESH_IND_WORD,
     AAA_VFX_RIBBON_IND_WORD,
     AAA_VFX_RIBBON_VERTS_WORD,
@@ -50,6 +51,7 @@ from flint.render.aaa_gpu_particles import (
     gpu_particles_tile_bins_word_offset,
     gpu_particles_tile_count,
     gpu_particles_tile_counts_word_offset,
+    mesh_asset_class_to_id,
 )
 from flint.render.aaa_oit_volumetrics import AAA_MAX_OIT_PRIMS
 from flint.render.aaa_pass_staging import zero_push_scratch
@@ -528,60 +530,274 @@ def record_oit_volumetrics_pass(
     )
 
 
-def stage_ribbon_control_points_words(ribbon_strips: List[GpuRibbonStripDesc]) -> Tuple[List[UInt32], Int]:
-    """Packs `GpuRibbonStripDesc` carriers into dedicated 8-word GPU control-point records
-    `[px, py, pz, width, r, g, b, alpha]` consumed directly by `gpu_vfx_ribbon_strip_build_shader`."""
-    var out = List[UInt32](capacity=min(AAA_MAX_RIBBON_CTRL_PTS, len(ribbon_strips) * 8) * 8)
+@fieldwise_init
+struct RibbonTrailSample(Copyable, ImplicitlyCopyable, Movable):
+    """Single historical control-point sample stored in a per-ribbon ring buffer."""
+    var pos: Vec3
+    var width: Float32
+    var age: Float32
+
+
+struct RibbonTrailHistory(Copyable, Movable):
+    """Per-ribbon persistent ring buffer of historical `(pos, width, age)` samples across frames."""
+    var element_id: String
+    var capacity: Int
+    var samples: List[RibbonTrailSample]  # chronological newest-at-back (index 0 = oldest, len-1 = newest)
+    var max_lifetime: Float32
+    var last_frame_seen: Int
+
+    def __init__(out self, element_id: String = "", capacity: Int = 32, max_lifetime: Float32 = Float32(0.65)):
+        self.element_id = element_id
+        self.capacity = max(2, min(128, capacity))
+        self.samples = List[RibbonTrailSample]()
+        self.max_lifetime = max(Float32(0.05), max_lifetime)
+        self.last_frame_seen = 0
+
+    def __init__(out self, *, copy: Self):
+        self.element_id = copy.element_id
+        self.capacity = copy.capacity
+        self.samples = copy.samples.copy()
+        self.max_lifetime = copy.max_lifetime
+        self.last_frame_seen = copy.last_frame_seen
+
+    def advance_age(mut self, dt_sec: Float32):
+        var dt = max(Float32(0.0), dt_sec)
+        var kept = List[RibbonTrailSample](capacity=len(self.samples))
+        for i in range(len(self.samples)):
+            var s = self.samples[i]
+            s.age += dt
+            if s.age <= self.max_lifetime:
+                kept.append(s)
+        self.samples = kept^
+
+    def push_sample(mut self, pos: Vec3, width: Float32, age: Float32 = Float32(0.0)):
+        self.samples.append(RibbonTrailSample(pos, max(Float32(0.005), width), max(Float32(0.0), age)))
+        if len(self.samples) > self.capacity:
+            var excess = len(self.samples) - self.capacity
+            var trimmed = List[RibbonTrailSample](capacity=self.capacity)
+            for i in range(excess, len(self.samples)):
+                trimmed.append(self.samples[i])
+            self.samples = trimmed^
+
+
+struct RibbonTrailState(Copyable, Movable):
+    """Persistent multi-ribbon trail ring-buffer table owned by `FlintAaaVulkanRenderer`."""
+    var trails: List[RibbonTrailHistory]
+    var frame_counter: Int
+
+    def __init__(out self):
+        self.trails = List[RibbonTrailHistory]()
+        self.frame_counter = 0
+
+    def __init__(out self, *, copy: Self):
+        self.trails = copy.trails.copy()
+        self.frame_counter = copy.frame_counter
+
+    def clear(mut self):
+        self.trails.clear()
+        self.frame_counter = 0
+
+    def find_trail(self, element_id: String) -> Int:
+        for i in range(len(self.trails)):
+            if self.trails[i].element_id == element_id:
+                return i
+        return -1
+
+
+def stage_ribbon_control_points_persistent(
+    mut state: RibbonTrailState,
+    ribbon_strips: List[GpuRibbonStripDesc],
+    dt_sec: Float32 = Float32(1.0 / 60.0),
+) -> Tuple[List[UInt32], Int]:
+    """Maintains persistent per-ribbon `(pos, width, age)` ring history across frames and packs
+    up to `AAA_MAX_RIBBON_CTRL_PTS` (`2048`) 8-word GPU control-point records `[px, py, pz, width, r, g, b, alpha]`."""
+    state.frame_counter += 1
+    var dt = max(Float32(0.0001), min(Float32(0.25), dt_sec))
+    for ti in range(len(state.trails)):
+        state.trails[ti].advance_age(dt)
+
+    var out = List[UInt32](capacity=min(AAA_MAX_RIBBON_CTRL_PTS, max(16, len(ribbon_strips) * 16)) * 8)
     var total_pts = 0
     for ri in range(len(ribbon_strips)):
         ref st = ribbon_strips[ri]
-        var segs = max(2, min(16, st.segment_count))
-        var inv_s = Float32(1.0) / Float32(segs - 1)
-        for si in range(segs):
+        var key = st.element_id if st.element_id.byte_length() > 0 else ("ribbon_" + String(ri))
+        var cap = max(2, min(128, st.segment_count))
+        var idx = state.find_trail(key)
+        if idx < 0:
+            var hist = RibbonTrailHistory(key, cap, max(Float32(0.20), Float32(cap) * Float32(1.0 / 30.0)))
+            # Seed a minimal birth segment on frame 0 so the first frame has 2 control points;
+            # every subsequent frame appends genuine historical world positions.
+            if st.velocity.length() > Float32(1e-4):
+                hist.push_sample(st.origin - st.velocity * dt, st.width_end, dt)
+            hist.push_sample(st.origin, st.width_start, Float32(0.0))
+            hist.last_frame_seen = state.frame_counter
+            state.trails.append(hist^)
+            idx = len(state.trails) - 1
+        else:
+            state.trails[idx].capacity = cap
+            state.trails[idx].push_sample(st.origin, st.width_start, Float32(0.0))
+            state.trails[idx].last_frame_seen = state.frame_counter
+
+        ref trail = state.trails[idx]
+        var n_s = len(trail.samples)
+        if n_s < 2:
+            continue
+        var inv_denom = Float32(1.0) / Float32(n_s - 1)
+        # Emit from newest (head) -> oldest (tail) so width/color/alpha taper naturally along real path history
+        for si in range(n_s):
             if total_pts >= AAA_MAX_RIBBON_CTRL_PTS:
                 return (out^, total_pts)
-            var t = Float32(si) * inv_s
-            var pt = st.origin + st.velocity * (t * Float32(0.35))
+            ref smp = trail.samples[n_s - 1 - si]
+            var age_t = min(Float32(1.0), max(Float32(0.0), smp.age / trail.max_lifetime))
+            var idx_t = Float32(si) * inv_denom
+            var t = max(age_t, idx_t)
             var w = st.width_start + (st.width_end - st.width_start) * t
             var col = st.color_start + (st.color_end - st.color_start) * t
-            var a = st.alpha * (Float32(1.0) - t)
-            out.append(bitcast[DType.uint32](pt.x))
-            out.append(bitcast[DType.uint32](pt.y))
-            out.append(bitcast[DType.uint32](pt.z))
+            # Terminal tail point emits alpha=0.0 so `gpu_vfx_ribbon_strip_build_shader` sets break_w=1 between distinct strips
+            var a = Float32(0.0) if (si == n_s - 1) else (st.alpha * (Float32(1.0) - t))
+            out.append(bitcast[DType.uint32](smp.pos.x))
+            out.append(bitcast[DType.uint32](smp.pos.y))
+            out.append(bitcast[DType.uint32](smp.pos.z))
             out.append(bitcast[DType.uint32](max(Float32(0.005), w)))
             out.append(bitcast[DType.uint32](col.x))
             out.append(bitcast[DType.uint32](col.y))
             out.append(bitcast[DType.uint32](col.z))
             out.append(bitcast[DType.uint32](max(Float32(0.0), a)))
             total_pts += 1
+
+    # Prune inactive trails not seen for > 4 frames and empty of samples
+    var active_trails = List[RibbonTrailHistory]()
+    for ti in range(len(state.trails)):
+        if (state.frame_counter - state.trails[ti].last_frame_seen) <= 4 and len(state.trails[ti].samples) > 0:
+            active_trails.append(state.trails[ti].copy())
+    state.trails = active_trails^
     return (out^, total_pts)
 
 
-def stage_mesh_particle_instances_words(mesh_particles: List[GpuMeshParticleInstance]) -> Tuple[List[UInt32], Int]:
-    """Packs `GpuMeshParticleInstance` carriers into dedicated 8-word GPU instance records
-    `[px, py, pz, age, vx, vy, vz, life]` consumed directly by `gpu_vfx_mesh_instance_sim_shader`."""
-    var out = List[UInt32](capacity=min(AAA_MAX_MESH_PARTICLES, len(mesh_particles) * 4) * 8)
-    var total_inst = 0
+def stage_ribbon_control_points_words(ribbon_strips: List[GpuRibbonStripDesc]) -> Tuple[List[UInt32], Int]:
+    """Stateless single-frame ribbon packing helper (delegates through a fresh `RibbonTrailState` for callers without history)."""
+    var tmp = RibbonTrailState()
+    return stage_ribbon_control_points_persistent(tmp, ribbon_strips, Float32(1.0 / 60.0))
+
+
+@fieldwise_init
+struct PersistentMeshParticle(Copyable, Movable):
+    """Persistent CPU-tracked mesh particle preserving age, kinematics, color, emissive, scale, and mesh class."""
+    var element_id: String
+    var pos: Vec3
+    var vel: Vec3
+    var age: Float32
+    var life: Float32
+    var color: Vec3
+    var emissive_boost: Float32
+    var scale_start: Float32
+    var scale_end: Float32
+    var mesh_class_id: UInt32
+
+
+struct MeshParticleState(Copyable, Movable):
+    """Persistent mesh-particle pool preserving per-instance age/color/emissive/mesh-class across frames."""
+    var particles: List[PersistentMeshParticle]
+
+    def __init__(out self):
+        self.particles = List[PersistentMeshParticle]()
+
+    def __init__(out self, *, copy: Self):
+        self.particles = copy.particles.copy()
+
+    def clear(mut self):
+        self.particles.clear()
+
+    def active_count_for(self, element_id: String) -> Int:
+        var cnt = 0
+        for i in range(len(self.particles)):
+            if self.particles[i].element_id == element_id:
+                cnt += 1
+        return cnt
+
+
+def _append_mesh_particle_words(mut out: List[UInt32], p: PersistentMeshParticle):
+    """Appends 16 words (`AAA_MESH_PARTICLE_WORDS`) matching `gpu_vfx_mesh_instance_sim_shader` & indirect draw shaders."""
+    out.append(bitcast[DType.uint32](p.pos.x))
+    out.append(bitcast[DType.uint32](p.pos.y))
+    out.append(bitcast[DType.uint32](p.pos.z))
+    out.append(bitcast[DType.uint32](p.age))
+    out.append(bitcast[DType.uint32](p.vel.x))
+    out.append(bitcast[DType.uint32](p.vel.y))
+    out.append(bitcast[DType.uint32](p.vel.z))
+    out.append(bitcast[DType.uint32](max(Float32(0.05), p.life)))
+    out.append(bitcast[DType.uint32](p.color.x))
+    out.append(bitcast[DType.uint32](p.color.y))
+    out.append(bitcast[DType.uint32](p.color.z))
+    out.append(bitcast[DType.uint32](max(Float32(0.0), p.emissive_boost)))
+    out.append(bitcast[DType.uint32](max(Float32(0.01), p.scale_start)))
+    out.append(bitcast[DType.uint32](max(Float32(0.0), p.scale_end)))
+    out.append(p.mesh_class_id)
+    out.append(UInt32(0))
+
+
+def stage_mesh_particle_instances_persistent(
+    mut state: MeshParticleState,
+    mesh_particles: List[GpuMeshParticleInstance],
+    dt_sec: Float32 = Float32(1.0 / 60.0),
+    gravity_y: Float32 = Float32(-9.81),
+) -> Tuple[List[UInt32], Int]:
+    """Advances existing mesh particles without resetting `age = 0.0`, spawns new instances only for
+    untracked bursts, and packs 16-word GPU records preserving age/color/emissive/scale/mesh-class."""
+    var dt = max(Float32(0.0), min(Float32(0.25), dt_sec))
+    var survivors = List[PersistentMeshParticle](capacity=len(state.particles))
+    for i in range(len(state.particles)):
+        var p = state.particles[i].copy()
+        p.age += dt
+        if p.age < p.life:
+            p.vel.y += gravity_y * dt
+            p.pos = p.pos + p.vel * dt
+            survivors.append(p^)
+    state.particles = survivors^
+
     for mi in range(len(mesh_particles)):
         ref mp = mesh_particles[mi]
-        var cnt = max(1, min(32, mp.instance_count))
+        var key = mp.element_id if mp.element_id.byte_length() > 0 else ("mesh_p_" + String(mi))
+        var existing_n = state.active_count_for(key)
+        var target_cnt = max(1, min(32, mp.instance_count))
+        if existing_n >= target_cnt:
+            continue
+        var to_spawn = target_cnt - existing_n
         var life = max(Float32(0.05), mp.lifetime)
-        for k in range(cnt):
-            if total_inst >= AAA_MAX_MESH_PARTICLES:
-                return (out^, total_inst)
-            var frac = Float32(k) / Float32(max(1, cnt))
+        var cls_id = mesh_asset_class_to_id(mp.mesh_asset_class)
+        for k in range(to_spawn):
+            if len(state.particles) >= AAA_MAX_MESH_PARTICLES:
+                break
+            var slot_k = existing_n + k
+            var frac = Float32(slot_k) / Float32(max(1, target_cnt))
             var spread_x = (frac - Float32(0.5)) * Float32(0.25)
-            var spread_z = (((Float32(k * 7) % Float32(11.0)) / Float32(11.0)) - Float32(0.5)) * Float32(0.25)
-            out.append(bitcast[DType.uint32](mp.origin.x + spread_x))
-            out.append(bitcast[DType.uint32](mp.origin.y))
-            out.append(bitcast[DType.uint32](mp.origin.z + spread_z))
-            out.append(bitcast[DType.uint32](Float32(0.0)))
-            out.append(bitcast[DType.uint32](mp.velocity.x + spread_x * Float32(2.0)))
-            out.append(bitcast[DType.uint32](mp.velocity.y))
-            out.append(bitcast[DType.uint32](mp.velocity.z + spread_z * Float32(2.0)))
-            out.append(bitcast[DType.uint32](life))
-            total_inst += 1
+            var spread_z = (((Float32(slot_k * 7) % Float32(11.0)) / Float32(11.0)) - Float32(0.5)) * Float32(0.25)
+            state.particles.append(
+                PersistentMeshParticle(
+                    element_id=key,
+                    pos=Vec3(mp.origin.x + spread_x, mp.origin.y, mp.origin.z + spread_z),
+                    vel=Vec3(mp.velocity.x + spread_x * Float32(2.0), mp.velocity.y, mp.velocity.z + spread_z * Float32(2.0)),
+                    age=Float32(0.0),
+                    life=life,
+                    color=mp.color,
+                    emissive_boost=mp.emissive_boost,
+                    scale_start=mp.scale_start,
+                    scale_end=mp.scale_end,
+                    mesh_class_id=cls_id,
+                )
+            )
+
+    var total_inst = min(AAA_MAX_MESH_PARTICLES, len(state.particles))
+    var out = List[UInt32](capacity=total_inst * AAA_MESH_PARTICLE_WORDS)
+    for i in range(total_inst):
+        _append_mesh_particle_words(out, state.particles[i])
     return (out^, total_inst)
+
+
+def stage_mesh_particle_instances_words(mesh_particles: List[GpuMeshParticleInstance]) -> Tuple[List[UInt32], Int]:
+    """Stateless 16-word mesh-particle packing helper (for one-shot tests without persistent state)."""
+    var tmp = MeshParticleState()
+    return stage_mesh_particle_instances_persistent(tmp, mesh_particles, Float32(0.0))
 
 
 def stage_sub_emitter_ring_words(sub_emitter_ring: GpuSubEmitterRing) -> List[UInt32]:
@@ -635,6 +851,8 @@ def record_gpu_particles_pass(
     buf_post_scratch: GpuBuffer = GpuBuffer(),
     pipe_tile_depth_sort: Int = 0,
     mesh_particle_index_count: Int = 24,
+    ribbon_state_addr: Int = 0,
+    mesh_state_addr: Int = 0,
 ):
     """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, dedicated 8-word Multi-Carrier
     GPU Ribbon/Mesh Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
@@ -674,8 +892,13 @@ def record_gpu_particles_pass(
             staged_any = True
         _ = len(em_words)
 
-    # 2. Stage dedicated 8-word ribbon control-point slice into `rib_pts_off`
-    var rib_staged = stage_ribbon_control_points_words(frame_ribbon_strips)
+    # 2. Stage persistent 8-word ribbon control-point ring history into `rib_pts_off`
+    var rib_staged: Tuple[List[UInt32], Int]
+    if ribbon_state_addr != 0:
+        ref r_state = Pointer[RibbonTrailState, MutAnyOrigin](unsafe_from_address=ribbon_state_addr)[unsafe_offset=0]
+        rib_staged = stage_ribbon_control_points_persistent(r_state, frame_ribbon_strips, particle_dt_sec)
+    else:
+        rib_staged = stage_ribbon_control_points_words(frame_ribbon_strips)
     var n_rib_pts = rib_staged[1]
     if n_rib_pts > 0 and oit_staging.cpu_address != 0:
         var rib_bytes = len(rib_staged[0]) * 4
@@ -689,8 +912,13 @@ def record_gpu_particles_pass(
         else:
             n_rib_pts = 0
 
-    # 3. Stage dedicated 8-word mesh particle instances into `mesh_inst_off`
-    var mesh_staged = stage_mesh_particle_instances_words(frame_mesh_particles)
+    # 3. Stage persistent 16-word mesh particle instances into `mesh_inst_off` (preserving age/color/emissive/class!)
+    var mesh_staged: Tuple[List[UInt32], Int]
+    if mesh_state_addr != 0:
+        ref m_state = Pointer[MeshParticleState, MutAnyOrigin](unsafe_from_address=mesh_state_addr)[unsafe_offset=0]
+        mesh_staged = stage_mesh_particle_instances_persistent(m_state, frame_mesh_particles, particle_dt_sec)
+    else:
+        mesh_staged = stage_mesh_particle_instances_words(frame_mesh_particles)
     var n_mesh_inst = mesh_staged[1]
     if n_mesh_inst > 0 and oit_staging.cpu_address != 0:
         var mp_bytes = len(mesh_staged[0]) * 4

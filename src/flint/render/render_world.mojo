@@ -75,7 +75,7 @@ from flint.render.aaa_sky_atmosphere import BrunetonAtmosphereParams
 from flint.render.sota_atmo_core import RGB, SotaAtmoParams, optical_depth, ray_top_dist, rgb, rgb_exp
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
 from flint.render.cpu_particles import CpuParticles
-from flint.render.aaa_post_tsr import CubeLut3D
+from flint.render.aaa_post_tsr import CubeLut3D, VfxPostFxParams
 from flint.render.shader_dsl import ShaderParamBlock
 from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.render.aaa_renderer import (
@@ -903,6 +903,7 @@ struct RenderWorld(Resource, Copyable, Movable):
     var ribbon_strips: List[GpuRibbonStripDesc]
     var mesh_particles: List[GpuMeshParticleInstance]
     var sub_emitter_ring: GpuSubEmitterRing
+    var vfx_post_fx: VfxPostFxParams
     var debug_lines: DebugLineBatch
     var overlay_lines: DebugLineBatch
     # User-facing next-gen GPU pass toggles (Neural NRC, ReSTIR GI, FFT Ocean, Surface Displacement)
@@ -933,6 +934,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.ribbon_strips = List[GpuRibbonStripDesc]()
         self.mesh_particles = List[GpuMeshParticleInstance]()
         self.sub_emitter_ring = GpuSubEmitterRing()
+        self.vfx_post_fx = VfxPostFxParams()
         self.debug_lines = DebugLineBatch()
         self.overlay_lines = DebugLineBatch()
         self.enable_neural_nrc = False
@@ -1015,6 +1017,7 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.ribbon_strips.clear()
         self.mesh_particles.clear()
         self.sub_emitter_ring = GpuSubEmitterRing()
+        self.vfx_post_fx = VfxPostFxParams()
         self.debug_lines.clear()
         if clear_overlay:
             self.overlay_lines.clear()
@@ -4152,6 +4155,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             gpu.add_vfx_mesh_particle(world.mesh_particles[mi])
         for si in range(len(world.sub_emitter_ring.items)):
             gpu.add_vfx_sub_emitter_trigger(world.sub_emitter_ring.items[si])
+        gpu.apply_vfx_post_fx(world.vfx_post_fx)
         for l_i in range(len(world.cluster_lights)):
             gpu.add_cluster_light(world.cluster_lights[l_i])
         for d_i in range(len(world.decals)):

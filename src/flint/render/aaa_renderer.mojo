@@ -71,6 +71,7 @@ from flint.platform.vulkan import (
     BUFFER_USAGE_INDEX,
     COMPARE_GREATER_OR_EQUAL,
     COMPARE_LESS_OR_EQUAL,
+    CommandBufferInheritanceInfo,
     CommandRecorder,
     CULL_MODE_NONE,
     CULL_MODE_FRONT,
@@ -118,6 +119,7 @@ from flint.platform.vulkan import (
     PIPELINE_LATE_FRAGMENT_TESTS,
     PIPELINE_TOP,
     PIPELINE_TRANSFER,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     PIPELINE_VERTEX_SHADER,
     SwapchainHandle,
     VkMemReq,
@@ -325,6 +327,15 @@ from flint.render.sota_e_gpu_driven import (
     SOTA_E_ROUTE_MAX_DRAWS,
     SotaEGpuDriven,
 )
+from flint.render.sota_e_parallel_pso import (
+    sota_e_pso_batch_begin,
+    sota_e_pso_batch_flush,
+)
+from flint.render.sota_e_pipeline_cache import (
+    SotaEPsoCache,
+    sota_e_pso_cache_open,
+    sota_e_pso_cache_save,
+)
 from flint.render.sota_geometry_cluster_dag import (
     ClusterDag,
     cook_cluster_dag_into_pool,
@@ -491,6 +502,7 @@ from flint.render.aaa_gpu_particles import (
     GpuSubEmitterTrigger,
     AAA_MAX_MESH_PARTICLES,
     AAA_MAX_RIBBON_CTRL_PTS,
+    AAA_MESH_PARTICLE_WORDS,
     AAA_VFX_MESH_IND_WORD,
     AAA_VFX_RIBBON_IND_WORD,
     AAA_VFX_RIBBON_VERTS_WORD,
@@ -565,6 +577,7 @@ from flint.render.aaa_npr_vfx import (
     visbuffer_alphamask_vfx_fragment_shader,
 )
 from flint.render.aaa_raster_fallbacks import (
+    AAA_OIT_DEFAULT_MAX_TRIS,
     AaaRasterFallbacks,
     blend_accum_offset,
     blend_composite_shader,
@@ -578,12 +591,19 @@ from flint.render.aaa_rt_shadow import (
     rt_sun_shadow_trace_shader,
 )
 from flint.render.aaa_post_tsr import (
+    AAA_COLORBLIND_OFF,
     AAA_DISPLAY_AGX_REC709,
+    AAA_GLOBALS_VFX_CHROMATIC_WORD,
+    AAA_GLOBALS_VFX_FLASH_WORD,
+    AAA_GLOBALS_VFX_RADIAL_BLUR_WORD,
+    AAA_GLOBALS_VFX_SHOCKWAVE_WORD,
     AAA_POST_ADAPTED_EXP_WORD,
     AAA_POST_AVG_LUMA_WORD,
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
+    AAA_TONEMAP_AGX,
     AaaPhysicalCamera,
+    VfxPostFxParams,
     camera_optics_coc_scale_px,
     aaa_adapt_exposure_shader,
     aaa_bloom_downsample_shader,
@@ -858,6 +878,8 @@ from flint.render.aaa_pass_lighting import (
     record_wrc_probe_update_pass,
 )
 from flint.render.aaa_pass_effects import (
+    MeshParticleState,
+    RibbonTrailState,
     gs3d_indirect_radix_histogram_shader,
     gs3d_indirect_radix_scatter_shader,
     record_2dgs_blelloch_radix_sort,
@@ -1427,6 +1449,8 @@ struct _ParallelWorkerRecordCtx(Movable):
 
 
 def _parallel_worker_record_fn(ctx_addr: Int, task_idx: Int):
+    """Records a real `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer on a disjoint worker pool
+    without mutating `VulkanGpu.arena` and WITHOUT any stalling `PIPELINE_ALL_COMMANDS` barrier."""
     ref pctx = Pointer[_ParallelWorkerRecordCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if task_idx < 0 or task_idx >= len(pctx.rec_addrs):
         return
@@ -1434,17 +1458,11 @@ def _parallel_worker_record_fn(ctx_addr: Int, task_idx: Int):
     if r_addr == 0:
         return
     ref rec = Pointer[CommandRecorder, MutAnyOrigin](unsafe_from_address=r_addr)[unsafe_offset=0]
-    if not rec.begin():
+    if not rec.begin_secondary(CommandBufferInheritanceInfo(), VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT):
         return
     if pctx.breadcrumb_buf_addr != 0:
         ref bbuf = Pointer[GpuBuffer, MutAnyOrigin](unsafe_from_address=pctx.breadcrumb_buf_addr)[unsafe_offset=0]
         rec.write_breadcrumb(bbuf, pctx.pass_ids[task_idx], pctx.marker_values[task_idx])
-    rec.memory_barrier2(
-        PIPELINE_COMPUTE | PIPELINE_TRANSFER,
-        Int(ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE),
-        PIPELINE_ALL_COMMANDS,
-        Int(ACCESS_SHADER_READ | ACCESS_MEMORY_READ),
-    )
     if rec.end():
         pctx.ok_flags[task_idx] = UInt8(1)
         pctx.cmd_buffers_out[task_idx] = rec.cmd_buffer
@@ -1844,6 +1862,11 @@ struct FlintAaaVulkanRenderer(Movable):
     var last_multi_cb_submits: Int
     var last_worker_recorder_submits: Int
     var last_parallel_worker_recorders_used: Int
+    var enable_parallel_secondary_recording: Bool
+    var last_secondary_cbs_executed: Int
+    var sota_e_pso: SotaEPsoCache
+    var core_pipelines_prewarmed: Int
+    var oit_max_translucent_tris: Int
     var rg_job_pool: JobPool
     var rg_job_pool_started: Bool
 
@@ -2257,6 +2280,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var frame_vfx_ribbon_strips: List[GpuRibbonStripDesc]
     var frame_vfx_mesh_particles: List[GpuMeshParticleInstance]
     var frame_vfx_sub_emitter_ring: GpuSubEmitterRing
+    var vfx_ribbon_history: RibbonTrailState
+    var vfx_mesh_state: MeshParticleState
+    var vfx_post_fx: VfxPostFxParams
     var particle_ring_cursor: Int
     var particles_ever_active: Bool
     var particle_dt_sec: Float32  # GPU particle simulation step per frame (set it to the game's frame time)
@@ -2381,6 +2407,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var bloom_threshold: Float32
     var grade_saturation: Float32  # display grade after tone mapping: 1.0 = unchanged, >1 more vivid
     var grade_contrast: Float32  # 1.0 = unchanged, >1 punchier around mid-grey
+    var tonemap_mode: Int  # 0=AgX, 1=ACES, 2=KhronosPbrNeutral, 3=Linear
+    var colorblind_mode: Int  # 0=Off, 1=Protanopia, 2=Deuteranopia, 3=Tritanopia
+    var colorblind_strength: Float32  # 0.0..1.0 LMS daltonization blend strength
     var enable_bokeh_dof: Bool
     var enable_gpu_profiler: Bool
     var enable_async_vsm: Bool
@@ -2809,6 +2838,11 @@ struct FlintAaaVulkanRenderer(Movable):
         self.last_multi_cb_submits = 0
         self.last_worker_recorder_submits = 0
         self.last_parallel_worker_recorders_used = 0
+        self.enable_parallel_secondary_recording = True
+        self.last_secondary_cbs_executed = 0
+        self.sota_e_pso = SotaEPsoCache()
+        self.core_pipelines_prewarmed = 0
+        self.oit_max_translucent_tris = AAA_OIT_DEFAULT_MAX_TRIS
         self.rg_job_pool = JobPool()
         self.rg_job_pool_started = False
 
@@ -2872,6 +2906,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.frame_vfx_ribbon_strips = List[GpuRibbonStripDesc]()
         self.frame_vfx_mesh_particles = List[GpuMeshParticleInstance]()
         self.frame_vfx_sub_emitter_ring = GpuSubEmitterRing()
+        self.vfx_ribbon_history = RibbonTrailState()
+        self.vfx_mesh_state = MeshParticleState()
+        self.vfx_post_fx = VfxPostFxParams()
         self.particle_ring_cursor = 0
         self.particles_ever_active = False
         self.particle_dt_sec = Float32(1.0 / 60.0)
@@ -3231,6 +3268,9 @@ struct FlintAaaVulkanRenderer(Movable):
         self.bloom_threshold = Float32(0.0)
         self.grade_saturation = Float32(1.0)
         self.grade_contrast = Float32(1.0)
+        self.tonemap_mode = AAA_TONEMAP_AGX
+        self.colorblind_mode = AAA_COLORBLIND_OFF
+        self.colorblind_strength = Float32(1.0)
         self.enable_bokeh_dof = False
         self.enable_gpu_profiler = True
         self.enable_async_vsm = True
@@ -6254,7 +6294,9 @@ struct FlintAaaVulkanRenderer(Movable):
                         for s_i in range(3):
                             self.vk.write_descriptor(self.tsr4_desc_sets[s_i], BIND_TSR4_POST, self.buf_post_scratch)
             if self.layout_kbuf_oit > 0 and self.buf_post_scratch.size >= need_ps_bytes:
-                var n_tris = min(256, len(self.frame_translucent_tris))
+                var max_oit_tris = max(256, min(self.oit_max_translucent_tris, self.raster_fallbacks.oit_max_triangles))
+                var max_fit_tris = max(256, self.buf_oit_nodes.size // (AAA_TRANSLUCENT_TRI_WORDS * 4))
+                var n_tris = min(len(self.frame_translucent_tris), min(max_oit_tris, max_fit_tris))
                 var tri_words = List[UInt32](capacity=n_tris * AAA_TRANSLUCENT_TRI_WORDS)
                 for ti in range(n_tris):
                     self.frame_translucent_tris[ti].append_words(tri_words)
@@ -6330,6 +6372,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 buf_post_scratch=self.buf_post_scratch,
                 pipe_tile_depth_sort=self.pipe_particle_tile_depth_sort,
                 mesh_particle_index_count=24,
+                ribbon_state_addr=Int(Pointer(to=self.vfx_ribbon_history)),
+                mesh_state_addr=Int(Pointer(to=self.vfx_mesh_state)),
             )
             # Flint v10: Real indirect Vulkan graphics pipelines (`vk.draw_indirect` ribbons & `vk.draw_indexed_indirect` mesh shards)
             var has_ind_ribbons = len(self.frame_vfx_ribbon_strips) > 0 and self.pipe_vfx_ribbon_indirect_gfx != 0
@@ -6944,6 +6988,9 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_ui_glass_kawase,
             self.pipe_ui_glass_kawase_direct,
             ctx.has_ui_glass,
+            self.tonemap_mode,
+            self.colorblind_mode,
+            self.colorblind_strength,
         )
         return True
 
@@ -7106,13 +7153,18 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.tsr4_lock_b.layout = self.render_graph.get_resource_image_layout(self.rg_res_tsr4_lock_b)
         return n_emitted
 
-    def _record_parallel_worker_recorders(mut self, cur_slot: Int, n_workers: Int = 2) -> List[Int]:
-        """Dispatches `n_workers` disjoint `CommandRecorder` slices across `self.rg_job_pool` via
-        `run_parallel_ctx` without mutating `VulkanGpu`'s shared scratch `arena` (#001)."""
+    def _record_parallel_worker_recorders(
+        mut self, cur_slot: Int, n_workers: Int = 2, primary_slot: Int = -1
+    ) -> List[Int]:
+        """Records `n_workers` real `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffers in parallel across
+        `self.rg_job_pool` via `run_parallel_ctx` and executes them into `primary_slot` via `vkCmdExecuteCommands`.
+        Falls back cleanly to a zero-overhead serial fast path when disabled or single-threaded."""
         var out = List[Int]()
-        if self.vk.device == 0 or n_workers <= 0:
+        self.last_parallel_worker_recorders_used = 0
+        self.last_secondary_cbs_executed = 0
+        if self.vk.device == 0 or (not self.enable_parallel_secondary_recording) or n_workers <= 1:
             return out^
-        var nw = min(2, max(1, n_workers))
+        var nw = min(2, n_workers)
         var base_slot = max(0, cur_slot) * 4 + 2
         _ = self.vk.ensure_worker_command_pools(base_slot + nw)
         if self.vk.breadcrumb_buf.vk_buffer == 0:
@@ -7121,23 +7173,25 @@ struct FlintAaaVulkanRenderer(Movable):
                 _ = external_call["memset", Int](self.vk.breadcrumb_buf.cpu_address, Int32(0), 256)
         var pctx = _ParallelWorkerRecordCtx(nw, Int(Pointer(to=self.vk.breadcrumb_buf)))
         for i in range(nw):
-            var w_rec = self.vk.pooled_worker_recorder(base_slot + i)
+            var w_rec = self.vk.pooled_secondary_worker_recorder(base_slot + i)
             pctx.rec_addrs[i] = Int(w_rec)
             pctx.pass_ids[i] = 0xFD + i
             pctx.marker_values[i] = UInt32(((self.frame_index & 0xFFFF) << 8) | ((0xFD + i) & 0xFF))
         if not self.rg_job_pool_started:
-            self.rg_job_pool_started = self.rg_job_pool.start(2)
+            self.rg_job_pool_started = self.rg_job_pool.start(nw)
         if self.rg_job_pool_started:
             run_parallel_ctx(self.rg_job_pool, nw, pctx, _parallel_worker_record_fn)
         else:
-            for i in range(nw):
-                _parallel_worker_record_fn(Int(Pointer(to=pctx)), i)
+            # Serial fast path when OS worker threads are unavailable
+            return out^
         for i in range(nw):
             if pctx.ok_flags[i] != 0 and pctx.cmd_buffers_out[i] != 0:
                 out.append(pctx.cmd_buffers_out[i])
         self.last_parallel_worker_recorders_used = len(out)
         if len(out) > 0:
             self.vk.gpu_breadcrumbs_recorded += len(out)
+            if primary_slot >= 0 and self.vk.cmd_execute_commands(primary_slot, out):
+                self.last_secondary_cbs_executed = len(out)
         return out^
 
     def emit_ssa_pass_barriers_via_recorder(
@@ -7954,10 +8008,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.desc_set = self.desc_sets[0]
 
         self.pso_cache_path = resolve_pso_cache_path(self.pso_cache_path)
-        _ = self.vk.init_pipeline_cache(self.pso_cache_path)
+        self.sota_e_pso = sota_e_pso_cache_open(self.vk)
+        if self.vk.pipeline_cache == 0:
+            _ = self.vk.init_pipeline_cache(self.pso_cache_path)
 
         # Compile core hardware Graphics & Compute SPIR-V 1.5 Pipelines eagerly;
-        # optional feature pipelines & specialized shade classes compile lazily on first use.
+        # compute pipelines batch across `JobPool` workers via `sota_e_pso_batch_begin/flush`.
         self.pipe_visbuffer_gfx = self.vk.create_graphics_pipeline(
             self.pipe_layout,
             visbuffer_vertex_shader(),
@@ -7971,7 +8027,6 @@ struct FlintAaaVulkanRenderer(Movable):
             cull_mode=CULL_MODE_BACK,
             front_face=FRONT_FACE_CW,
         )
-        self.pipe_vsm_mark = self.vk.create_aaa_compute_pipeline(self.pipe_layout, vsm_mark_pages_shader())
         self.pipe_vsm_gfx = self.vk.create_graphics_pipeline(
             self.pipe_layout,
             vsm_page_vertex_shader(),
@@ -7985,6 +8040,8 @@ struct FlintAaaVulkanRenderer(Movable):
             cull_mode=CULL_MODE_BACK,
             front_face=FRONT_FACE_CW,
         )
+        sota_e_pso_batch_begin(self.vk)
+        self.pipe_vsm_mark = self.vk.create_aaa_compute_pipeline(self.pipe_layout, vsm_mark_pages_shader())
         self.pipe_tile_classify = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_visbuffer_tile_classify_shader())
         self.pipe_shade_sky = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_shade_sky_shader(True))
         self.pipe_shade_pbr = self.vk.create_aaa_compute_pipeline(
@@ -7992,6 +8049,13 @@ struct FlintAaaVulkanRenderer(Movable):
         )
         self.pipe_display_tonemap = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_display_tonemap_shader())
         self.pipe_ui_overlay = self.vk.create_aaa_compute_pipeline(self.pipe_layout, aaa_ui_overlay_shader())
+        _ = sota_e_pso_batch_flush(self.vk)
+        self.pipe_vsm_mark = self.vk.sota_e_resolve(self.pipe_vsm_mark)
+        self.pipe_tile_classify = self.vk.sota_e_resolve(self.pipe_tile_classify)
+        self.pipe_shade_sky = self.vk.sota_e_resolve(self.pipe_shade_sky)
+        self.pipe_shade_pbr = self.vk.sota_e_resolve(self.pipe_shade_pbr)
+        self.pipe_display_tonemap = self.vk.sota_e_resolve(self.pipe_display_tonemap)
+        self.pipe_ui_overlay = self.vk.sota_e_resolve(self.pipe_ui_overlay)
 
         if (
             self.pipe_visbuffer_gfx == 0
@@ -8112,7 +8176,7 @@ struct FlintAaaVulkanRenderer(Movable):
             AAA_MAX_OIT_PRIMS * 16
             + AAA_MAX_PARTICLE_EMITTERS * AAA_EMITTER_WORDS
             + AAA_MAX_RIBBON_CTRL_PTS * 8
-            + AAA_MAX_MESH_PARTICLES * 8
+            + AAA_MAX_MESH_PARTICLES * AAA_MESH_PARTICLE_WORDS
             + 320
         ) * 4
         var vsm_conc = self.vk.has_side_queue()
@@ -8442,7 +8506,81 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_descriptor(self.sota_e.sets_outline[f], SOTA_BIND_DRAW_PAIRS, self.ring_draw_pairs_outline[f])
 
         self._bind_render_graph_persistent_buffers(0)
+        if not env_flag("FLINT_SKIP_PREWARM"):
+            _ = self.prewarm_core_pipelines()
         return True
+
+    def prewarm_core_pipelines(mut self) -> Int:
+        """Parallel-batches core commonly-hit lazy compute PSOs (`sota_e_parallel_pso` + `sota_e_pipeline_cache`)
+        at initialization to eliminate mid-frame lazy shader compilation hitches."""
+        if self.vk.device == 0 or self.pipe_layout == 0:
+            return 0
+        sota_e_pso_batch_begin(self.vk)
+        _ = self._ensure_cluster_cull_pipeline()
+        self._ensure_bloom_pipelines()
+        self._ensure_auto_exposure_pipelines()
+        self._ensure_direct_present_compute_pipelines()
+        _ = sota_e_pso_batch_flush(self.vk)
+
+        self.pipe_cluster_cull = self.vk.sota_e_resolve(self.pipe_cluster_cull)
+        self.pipe_bloom_down = self.vk.sota_e_resolve(self.pipe_bloom_down)
+        self.pipe_bloom_up = self.vk.sota_e_resolve(self.pipe_bloom_up)
+        self.pipe_luma_hist = self.vk.sota_e_resolve(self.pipe_luma_hist)
+        self.pipe_adapt_exp = self.vk.sota_e_resolve(self.pipe_adapt_exp)
+        self.pipe_display_tonemap_direct = self.vk.sota_e_resolve(self.pipe_display_tonemap_direct)
+        self.pipe_ui_overlay_direct = self.vk.sota_e_resolve(self.pipe_ui_overlay_direct)
+
+        var warmed = 0
+        if self.pipe_cluster_cull != 0:
+            warmed += 1
+        if self.pipe_bloom_down != 0:
+            warmed += 1
+        if self.pipe_bloom_up != 0:
+            warmed += 1
+        if self.pipe_luma_hist != 0:
+            warmed += 1
+        if self.pipe_adapt_exp != 0:
+            warmed += 1
+        if self.pipe_display_tonemap_direct != 0:
+            warmed += 1
+        if self.pipe_ui_overlay_direct != 0:
+            warmed += 1
+        self.core_pipelines_prewarmed = warmed
+        return warmed
+
+    def set_tonemap_mode(mut self, mode: Int):
+        """Selects display tonemapper: `0=AgX`, `1=ACES`, `2=KhronosPbrNeutral`, `3=Linear`."""
+        self.tonemap_mode = max(0, min(3, mode))
+        self.vfx_post_fx.tonemap_mode = self.tonemap_mode
+
+    def set_colorblind_mode(mut self, mode: Int, strength: Float32 = Float32(1.0)):
+        """Configures GPU LMS Daltonization post-process: `0=Off`, `1=Protanopia`, `2=Deuteranopia`, `3=Tritanopia`."""
+        self.colorblind_mode = max(0, min(3, mode))
+        self.colorblind_strength = max(Float32(0.0), min(Float32(1.0), strength))
+        self.vfx_post_fx.colorblind_mode = self.colorblind_mode
+        self.vfx_post_fx.colorblind_strength = self.colorblind_strength
+
+    def apply_vfx_post_fx(mut self, fx: VfxPostFxParams):
+        """Applies per-frame `VfxScreenStateResource` screen impulses (`camera_shake`, `flash`, `vignette`,
+        `chromatic`, `radial_blur`, `shockwave`) into renderer post-process uniforms."""
+        self.vfx_post_fx.camera_shake = max(Float32(0.0), fx.camera_shake)
+        self.vfx_post_fx.camera_punch = max(Float32(0.0), fx.camera_punch)
+        self.vfx_post_fx.flash = max(Float32(0.0), fx.flash)
+        self.vfx_post_fx.vignette = max(Float32(0.0), min(Float32(1.0), fx.vignette))
+        self.vfx_post_fx.chromatic = max(Float32(0.0), min(Float32(1.0), fx.chromatic))
+        self.vfx_post_fx.radial_blur = max(Float32(0.0), min(Float32(1.0), fx.radial_blur))
+        self.vfx_post_fx.shockwave = max(Float32(0.0), min(Float32(1.0), fx.shockwave))
+        if self.vfx_post_fx.shockwave > Float32(0.01):
+            self.submit_shockwave(
+                AaaShockwaveRing(
+                    center_u=Float32(0.5),
+                    center_v=Float32(0.5),
+                    radius_uv=Float32(0.28),
+                    thickness_uv=Float32(0.06),
+                    refract_strength=self.vfx_post_fx.shockwave * Float32(0.045),
+                    chromatic_dispersion=max(Float32(0.15), self.vfx_post_fx.chromatic),
+                )
+            )
 
     def set_pane_viewport_extent(mut self, w: Int, h: Int):
         """Sets dynamic pane viewport-scissor override `(w, h)` (Flint v13 #100) so secondary Studio
@@ -9141,6 +9279,7 @@ struct FlintAaaVulkanRenderer(Movable):
             for bi in range(len(self.deferred_destroy_buffers[slot])):
                 self.vk.destroy_buffer(self.deferred_destroy_buffers[slot][bi])
             self.deferred_destroy_buffers[slot].clear()
+        _ = self.raster_fallbacks.drain_retired_images(self.vk)
 
     def _write_or_queue_bindless(mut self, bindless_slot: Int, sampler: Int, view: Int, cur_slot: Int = -1):
         _ = cur_slot
@@ -15169,9 +15308,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 warmed += 1
             if self._ensure_scrgb_pack_pipeline() != 0:
                 warmed += 1
-        if self.vk.pipeline_cache != 0 and self.pso_cache_path.byte_length() > 0:
-            ensure_parent_dir_for_file(self.pso_cache_path)
-            _ = self.vk.save_pipeline_cache(self.pso_cache_path)
+        if self.vk.pipeline_cache != 0:
+            _ = sota_e_pso_cache_save(self.vk, self.sota_e_pso)
+            if self.pso_cache_path.byte_length() > 0:
+                ensure_parent_dir_for_file(self.pso_cache_path)
+                _ = self.vk.save_pipeline_cache(self.pso_cache_path)
         return warmed
 
     def readback_tile_classify_counts(self) -> List[Int]:
@@ -15365,6 +15506,19 @@ struct FlintAaaVulkanRenderer(Movable):
             self.frame_tlas.handle = self.ring_tlas[cur_slot].handle
 
         self.cam_pos = cam_pos
+        if self.vfx_post_fx.camera_shake > Float32(0.0001) or self.vfx_post_fx.camera_punch > Float32(0.0001):
+            var phase = Float32(self.frame_index) * Float32(1.6180339)
+            var shake_amp = self.vfx_post_fx.camera_shake * Float32(0.08)
+            var sx_off = sin(phase * Float32(7.3)) * shake_amp
+            var sy_off = cos(phase * Float32(11.1)) * shake_amp
+            var fwd_n = (cam_target - cam_pos).normalized()
+            var basis_s = aaa_camera_basis(fwd_n)
+            self.cam_pos = (
+                cam_pos
+                + basis_s[0] * sx_off
+                + basis_s[1] * sy_off
+                - fwd_n * (self.vfx_post_fx.camera_punch * Float32(0.12))
+            )
         var fwd = (cam_target - cam_pos).normalized()
         var basis = aaa_camera_basis(fwd)
         var r0 = basis[0]
@@ -16562,7 +16716,7 @@ struct FlintAaaVulkanRenderer(Movable):
         put_float(g_addr + 112 * 4, self.aerial_m_term.x)
         put_float(g_addr + 113 * 4, self.aerial_m_term.y)
         put_float(g_addr + 114 * 4, self.aerial_m_term.z)
-        var eff_vig = (
+        var base_vig = (
             Float32(0.0)
             if self.furnace_white_dome
             else (
@@ -16570,6 +16724,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 if self.camera_optics.use_physical_lens
                 else self.camera_lens.vignette_strength
             )
+        )
+        var eff_vig = (
+            Float32(0.0)
+            if self.furnace_white_dome
+            else min(Float32(1.0), base_vig + self.vfx_post_fx.vignette)
         )
         put_float(g_addr + 115 * 4, eff_vig)
         put_float(g_addr + 116 * 4, self.bloom_intensity)
@@ -16774,6 +16933,12 @@ struct FlintAaaVulkanRenderer(Movable):
             UInt32(self.lut3d_slot) if self.lut3d_slot >= 0 else UInt32(0xFFFF),
         )
         put_float(g_addr + AAA_GLOBALS_LUT3D_INTENSITY_WORD * 4, self.lut3d_intensity)
+
+        # Live `VfxScreenStateResource` post-process uniforms (`BIND_AAA_GLOBALS[3835..3838]`, 0 by default)
+        put_float(g_addr + AAA_GLOBALS_VFX_FLASH_WORD * 4, Float32(0.0) if self.furnace_white_dome else self.vfx_post_fx.flash)
+        put_float(g_addr + AAA_GLOBALS_VFX_CHROMATIC_WORD * 4, Float32(0.0) if self.furnace_white_dome else self.vfx_post_fx.chromatic)
+        put_float(g_addr + AAA_GLOBALS_VFX_RADIAL_BLUR_WORD * 4, Float32(0.0) if self.furnace_white_dome else self.vfx_post_fx.radial_blur)
+        put_float(g_addr + AAA_GLOBALS_VFX_SHOCKWAVE_WORD * 4, Float32(0.0) if self.furnace_white_dome else self.vfx_post_fx.shockwave)
 
         # Live `ShaderParamBlock` UBOs (`BIND_AAA_GLOBALS[3839..4095]` — NEVER zeroed when active!)
         var param_mask: UInt32 = UInt32(0)
@@ -18095,12 +18260,9 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         )
         var wait_stg = PIPELINE_COMPUTE if did_max_split else PIPELINE_TOP
-        # Multi-threaded `JobPool` `CommandRecorder` worker-slice recording (#001):
-        # Record 2 disjoint worker command buffers (`cur_slot * 4 + 2`, `cur_slot * 4 + 3`) in parallel
-        # via `run_parallel_ctx` with isolated per-worker `VkCommandPool`s & arenas (zero `vk.arena` mutation!),
-        # then submit `[cmd_b] + worker_cbs` through the UNIFIED multi-CB `submit_cmd_buffers2*` path on
-        # BOTH swapchain AND headless!
-        var worker_cbs = self._record_parallel_worker_recorders(cur_slot, 2)
+        # Real parallel `VK_COMMAND_BUFFER_LEVEL_SECONDARY` recording across `self.rg_job_pool`,
+        # executed directly into primary `cmd_b` via `vkCmdExecuteCommands` (zero `PIPELINE_ALL_COMMANDS` stall!).
+        var worker_cbs = self._record_parallel_worker_recorders(cur_slot, 2, primary_slot=cmd_b)
         if self.vk.swapchain != 0:
             if img_idx != NO_IMAGE:
                 if (not direct_live) and copy_w > 0 and copy_h > 0:
@@ -18127,10 +18289,8 @@ struct FlintAaaVulkanRenderer(Movable):
                         )
                 var f: UInt64
                 if cmd_b >= 0 and cmd_b < len(self.vk.command_buffers) and self.vk.end_commands(cmd_b):
-                    var cbs = List[Int](capacity=1 + len(worker_cbs))
+                    var cbs = List[Int](capacity=1)
                     cbs.append(self.vk.command_buffers[cmd_b])
-                    for wi in range(len(worker_cbs)):
-                        cbs.append(worker_cbs[wi])
                     f = self.vk.submit_cmd_buffers2_and_present(
                         cur_slot,
                         img_idx,
@@ -18139,7 +18299,7 @@ struct FlintAaaVulkanRenderer(Movable):
                         extra_wait_val=wait_val,
                         extra_wait_stage=wait_stg,
                     )
-                    if f != 0 and len(cbs) > 1:
+                    if f != 0 and len(worker_cbs) > 0:
                         self.last_multi_cb_submits += 1
                         self.last_worker_recorder_submits += len(worker_cbs)
                 else:
@@ -18208,10 +18368,8 @@ struct FlintAaaVulkanRenderer(Movable):
         else:
             var f: UInt64
             if cmd_b >= 0 and cmd_b < len(self.vk.command_buffers) and len(worker_cbs) > 0 and self.vk.end_commands(cmd_b):
-                var cbs = List[Int](capacity=1 + len(worker_cbs))
+                var cbs = List[Int](capacity=1)
                 cbs.append(self.vk.command_buffers[cmd_b])
-                for wi in range(len(worker_cbs)):
-                    cbs.append(worker_cbs[wi])
                 var waits = List[VkSubmit2SemaphoreDesc]()
                 if wait_sem != 0 and wait_val > 0:
                     waits.append(VkSubmit2SemaphoreDesc(wait_sem, wait_val, wait_stg, UInt32(0)))
@@ -20715,9 +20873,11 @@ struct FlintAaaVulkanRenderer(Movable):
         self.readback_ready_slot = 0
         self.vk.destroy_buffer(self.buf_staging)
 
-        if self.vk.pipeline_cache != 0 and self.pso_cache_path.byte_length() > 0:
-            ensure_parent_dir_for_file(self.pso_cache_path)
-            _ = self.vk.save_pipeline_cache(self.pso_cache_path)
+        if self.vk.pipeline_cache != 0:
+            _ = sota_e_pso_cache_save(self.vk, self.sota_e_pso)
+            if self.pso_cache_path.byte_length() > 0:
+                ensure_parent_dir_for_file(self.pso_cache_path)
+                _ = self.vk.save_pipeline_cache(self.pso_cache_path)
         self.vk.close()
         self.active = False
 

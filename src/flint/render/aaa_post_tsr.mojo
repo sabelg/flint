@@ -599,6 +599,381 @@ def _emit_agx_tonemap(
     return (sr, sg, sb)
 
 
+comptime AAA_TONEMAP_AGX: Int = 0
+comptime AAA_TONEMAP_ACES: Int = 1
+comptime AAA_TONEMAP_KHRONOS_PBR_NEUTRAL: Int = 2
+comptime AAA_TONEMAP_LINEAR: Int = 3
+
+comptime AAA_COLORBLIND_OFF: Int = 0
+comptime AAA_COLORBLIND_PROTANOPIA: Int = 1
+comptime AAA_COLORBLIND_DEUTERANOPIA: Int = 2
+comptime AAA_COLORBLIND_TRITANOPIA: Int = 3
+
+comptime AAA_GLOBALS_VFX_FLASH_WORD: Int = 3835
+comptime AAA_GLOBALS_VFX_CHROMATIC_WORD: Int = 3836
+comptime AAA_GLOBALS_VFX_RADIAL_BLUR_WORD: Int = 3837
+comptime AAA_GLOBALS_VFX_SHOCKWAVE_WORD: Int = 3838
+
+
+struct VfxPostFxParams(Copyable, ImplicitlyCopyable, Movable):
+    """Per-frame post-process screen-FX & display accessibility parameters driven by VFX / settings."""
+    var camera_shake: Float32
+    var camera_punch: Float32
+    var flash: Float32
+    var vignette: Float32
+    var chromatic: Float32
+    var radial_blur: Float32
+    var shockwave: Float32
+    var tonemap_mode: Int
+    var colorblind_mode: Int
+    var colorblind_strength: Float32
+
+    def __init__(out self):
+        self.camera_shake = Float32(0.0)
+        self.camera_punch = Float32(0.0)
+        self.flash = Float32(0.0)
+        self.vignette = Float32(0.0)
+        self.chromatic = Float32(0.0)
+        self.radial_blur = Float32(0.0)
+        self.shockwave = Float32(0.0)
+        self.tonemap_mode = AAA_TONEMAP_AGX
+        self.colorblind_mode = AAA_COLORBLIND_OFF
+        self.colorblind_strength = Float32(1.0)
+
+
+def _emit_aces_tonemap(
+    mut s: AaaSpirvModule,
+    in_r: UInt32,
+    in_g: UInt32,
+    in_b: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Stephen Hill fitted ACES AP1 RRT + ODT transform (`sRGB -> AP1 -> RRT+ODT -> sRGB -> OETF`)."""
+    var r0 = s.nmax(s.float(0.0), in_r)
+    var g0 = s.nmax(s.float(0.0), in_g)
+    var b0 = s.nmax(s.float(0.0), in_b)
+    # sRGB (Rec.709) -> AP1 input matrix
+    var ar = s.fma(r0, s.float(0.59719), s.fma(g0, s.float(0.35458), s.fmul(b0, s.float(0.04823))))
+    var ag = s.fma(r0, s.float(0.07600), s.fma(g0, s.float(0.90834), s.fmul(b0, s.float(0.01566))))
+    var ab = s.fma(r0, s.float(0.02840), s.fma(g0, s.float(0.13383), s.fmul(b0, s.float(0.83777))))
+    var fit = List[UInt32]()
+    for v in [ar, ag, ab]:
+        var num = s.fsub(s.fmul(v, s.fadd(v, s.float(0.0245786))), s.float(0.000090537))
+        var den = s.fadd(s.fmul(v, s.fma(v, s.float(0.983729), s.float(0.4329510))), s.float(0.238081))
+        fit.append(s.fdiv(num, den))
+    # AP1 -> sRGB output matrix
+    var or_c = s.nclamp(
+        s.fma(fit[0], s.float(1.60475), s.fma(fit[1], s.float(-0.53108), s.fmul(fit[2], s.float(-0.07367)))),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    var og_c = s.nclamp(
+        s.fma(fit[0], s.float(-0.10208), s.fma(fit[1], s.float(1.10813), s.fmul(fit[2], s.float(-0.00605)))),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    var ob_c = s.nclamp(
+        s.fma(fit[0], s.float(-0.00327), s.fma(fit[1], s.float(-0.07276), s.fmul(fit[2], s.float(1.07602)))),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    return (_emit_srgb_oetf(s, or_c), _emit_srgb_oetf(s, og_c), _emit_srgb_oetf(s, ob_c))
+
+
+def eval_aces_tonemap_cpu(rgb: Vec3) -> Vec3:
+    """CPU reference for Stephen Hill ACES AP1 RRT+ODT tonemapper."""
+    var r0 = max(Float32(0.0), rgb.x)
+    var g0 = max(Float32(0.0), rgb.y)
+    var b0 = max(Float32(0.0), rgb.z)
+    var ar = r0 * Float32(0.59719) + g0 * Float32(0.35458) + b0 * Float32(0.04823)
+    var ag = r0 * Float32(0.07600) + g0 * Float32(0.90834) + b0 * Float32(0.01566)
+    var ab = r0 * Float32(0.02840) + g0 * Float32(0.13383) + b0 * Float32(0.83777)
+    var ap = [ar, ag, ab]
+    var fit = Array[Float32, 3](fill=0.0)
+    for k in range(3):
+        var v = ap[k]
+        fit[k] = (v * (v + Float32(0.0245786)) - Float32(0.000090537)) / (
+            v * (Float32(0.983729) * v + Float32(0.4329510)) + Float32(0.238081)
+        )
+    var outs = [
+        max(Float32(0.0), min(Float32(1.0), fit[0] * Float32(1.60475) - fit[1] * Float32(0.53108) - fit[2] * Float32(0.07367))),
+        max(Float32(0.0), min(Float32(1.0), -fit[0] * Float32(0.10208) + fit[1] * Float32(1.10813) - fit[2] * Float32(0.00605))),
+        max(Float32(0.0), min(Float32(1.0), -fit[0] * Float32(0.00327) - fit[1] * Float32(0.07276) + fit[2] * Float32(1.07602))),
+    ]
+    var out = Array[Float32, 3](fill=0.0)
+    for k in range(3):
+        var c = outs[k]
+        out[k] = c * Float32(12.92) if c < Float32(0.0031308) else (Float32(1.055) * exp(log(c) / Float32(2.4)) - Float32(0.055))
+    return Vec3(out[0], out[1], out[2])
+
+
+def _emit_khronos_pbr_neutral_tonemap(
+    mut s: AaaSpirvModule,
+    in_r: UInt32,
+    in_g: UInt32,
+    in_b: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Khronos glTF PBR Neutral hue-preserving tonemapper (`startCompression=0.76, desaturation=0.15`)."""
+    var r0 = s.nmax(s.float(0.0), in_r)
+    var g0 = s.nmax(s.float(0.0), in_g)
+    var b0 = s.nmax(s.float(0.0), in_b)
+    var x = s.nmin(r0, s.nmin(g0, b0))
+    var off_low = s.fsub(x, s.fmul(s.float(6.25), s.fmul(x, x)))
+    var offset = s.select_f(s.flt(x, s.float(0.08)), off_low, s.float(0.04))
+    var cr = s.fvar(s.nmax(s.float(0.0), s.fsub(r0, offset)))
+    var cg = s.fvar(s.nmax(s.float(0.0), s.fsub(g0, offset)))
+    var cb = s.fvar(s.nmax(s.float(0.0), s.fsub(b0, offset)))
+    var peak = s.nmax(s.load_f(cr), s.nmax(s.load_f(cg), s.load_f(cb)))
+    s.begin_if(s.fge(peak, s.float(0.76)))
+    var d_val = s.float(0.24)
+    var new_peak = s.fsub(s.float(1.0), s.fdiv(s.fmul(d_val, d_val), s.fsub(s.fadd(peak, d_val), s.float(0.76))))
+    var scale = s.fdiv(new_peak, s.nmax(s.float(1e-6), peak))
+    var sr = s.fmul(s.load_f(cr), scale)
+    var sg = s.fmul(s.load_f(cg), scale)
+    var sb = s.fmul(s.load_f(cb), scale)
+    var g_desat = s.fsub(s.float(1.0), s.fdiv(s.float(1.0), s.fma(s.float(0.15), s.fsub(peak, new_peak), s.float(1.0))))
+    s.store(cr, s.fma(s.fsub(new_peak, sr), g_desat, sr))
+    s.store(cg, s.fma(s.fsub(new_peak, sg), g_desat, sg))
+    s.store(cb, s.fma(s.fsub(new_peak, sb), g_desat, sb))
+    s.end_if()
+    return (_emit_srgb_oetf(s, s.load_f(cr)), _emit_srgb_oetf(s, s.load_f(cg)), _emit_srgb_oetf(s, s.load_f(cb)))
+
+
+def eval_khronos_pbr_neutral_tonemap_cpu(rgb: Vec3) -> Vec3:
+    """CPU reference for Khronos glTF PBR Neutral tonemapper."""
+    var r0 = max(Float32(0.0), rgb.x)
+    var g0 = max(Float32(0.0), rgb.y)
+    var b0 = max(Float32(0.0), rgb.z)
+    var x = min(r0, min(g0, b0))
+    var offset = (x - Float32(6.25) * x * x) if x < Float32(0.08) else Float32(0.04)
+    var cr = max(Float32(0.0), r0 - offset)
+    var cg = max(Float32(0.0), g0 - offset)
+    var cb = max(Float32(0.0), b0 - offset)
+    var peak = max(cr, max(cg, cb))
+    if peak >= Float32(0.76):
+        var d = Float32(0.24)
+        var new_peak = Float32(1.0) - (d * d) / (peak + d - Float32(0.76))
+        var sc = new_peak / max(Float32(1e-6), peak)
+        cr *= sc
+        cg *= sc
+        cb *= sc
+        var g = Float32(1.0) - Float32(1.0) / (Float32(0.15) * (peak - new_peak) + Float32(1.0))
+        cr = cr + (new_peak - cr) * g
+        cg = cg + (new_peak - cg) * g
+        cb = cb + (new_peak - cb) * g
+    var outs = [max(Float32(0.0), min(Float32(1.0), cr)), max(Float32(0.0), min(Float32(1.0), cg)), max(Float32(0.0), min(Float32(1.0), cb))]
+    var out = Array[Float32, 3](fill=0.0)
+    for k in range(3):
+        var c = outs[k]
+        out[k] = c * Float32(12.92) if c < Float32(0.0031308) else (Float32(1.055) * exp(log(c) / Float32(2.4)) - Float32(0.055))
+    return Vec3(out[0], out[1], out[2])
+
+
+def _emit_selected_tonemap(
+    mut s: AaaSpirvModule,
+    tm_mode: UInt32,
+    in_r: UInt32,
+    in_g: UInt32,
+    in_b: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Dispatches selectable display tonemapper: `0=AgX`, `1=ACES`, `2=KhronosPbrNeutral`, `3=Linear`."""
+    var out_r = s.fvar(s.float(0.0))
+    var out_g = s.fvar(s.float(0.0))
+    var out_b = s.fvar(s.float(0.0))
+    s.begin_if(s.ieq(tm_mode, s.uint(UInt32(AAA_TONEMAP_ACES))))
+    var ac = _emit_aces_tonemap(s, in_r, in_g, in_b)
+    s.store(out_r, ac[0]); s.store(out_g, ac[1]); s.store(out_b, ac[2])
+    s.begin_else()
+    s.begin_if(s.ieq(tm_mode, s.uint(UInt32(AAA_TONEMAP_KHRONOS_PBR_NEUTRAL))))
+    var kn = _emit_khronos_pbr_neutral_tonemap(s, in_r, in_g, in_b)
+    s.store(out_r, kn[0]); s.store(out_g, kn[1]); s.store(out_b, kn[2])
+    s.begin_else()
+    s.begin_if(s.ieq(tm_mode, s.uint(UInt32(AAA_TONEMAP_LINEAR))))
+    s.store(out_r, _emit_srgb_oetf(s, in_r))
+    s.store(out_g, _emit_srgb_oetf(s, in_g))
+    s.store(out_b, _emit_srgb_oetf(s, in_b))
+    s.begin_else()
+    var agx = _emit_agx_tonemap(s, in_r, in_g, in_b)
+    s.store(out_r, agx[0]); s.store(out_g, agx[1]); s.store(out_b, agx[2])
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+def _emit_colorblind_daltonize(
+    mut s: AaaSpirvModule,
+    cb_mode: UInt32,
+    cb_strength: UInt32,
+    in_r: UInt32,
+    in_g: UInt32,
+    in_b: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """GPU LMS Daltonization post-process (`0=Off, 1=Protanopia, 2=Deuteranopia, 3=Tritanopia`).
+    Complete no-op when `cb_mode == 0` or `cb_strength <= 0.0001`."""
+    var out_r = s.fvar(in_r)
+    var out_g = s.fvar(in_g)
+    var out_b = s.fvar(in_b)
+    var eff_str = s.nclamp(cb_strength, s.float(0.0), s.float(1.0))
+    var active_cb = s.logical_and(s.ine(cb_mode, s.uint(UInt32(AAA_COLORBLIND_OFF))), s.fgt(eff_str, s.float(0.0001)))
+    s.begin_if(active_cb)
+    # Normalized Hunt-Pointer-Estevez sRGB -> LMS
+    var l_v = s.fma(in_r, s.float(0.31399022), s.fma(in_g, s.float(0.63951294), s.fmul(in_b, s.float(0.04649755))))
+    var m_v = s.fma(in_r, s.float(0.15537241), s.fma(in_g, s.float(0.75789446), s.fmul(in_b, s.float(0.08670142))))
+    var s_v = s.fma(in_r, s.float(0.01775239), s.fma(in_g, s.float(0.10944209), s.fmul(in_b, s.float(0.87256922))))
+
+    var sim_l = s.fvar(l_v)
+    var sim_m = s.fvar(m_v)
+    var sim_s = s.fvar(s_v)
+    var is_protan = s.ieq(cb_mode, s.uint(UInt32(AAA_COLORBLIND_PROTANOPIA)))
+    var is_deutan = s.ieq(cb_mode, s.uint(UInt32(AAA_COLORBLIND_DEUTERANOPIA)))
+    s.begin_if(is_protan)
+    s.store(sim_l, s.fma(m_v, s.float(1.05118294), s.fmul(s_v, s.float(-0.05116099))))
+    s.begin_else()
+    s.begin_if(is_deutan)
+    s.store(sim_m, s.fma(l_v, s.float(0.9513092), s.fmul(s_v, s.float(0.04866992))))
+    s.begin_else()
+    # Tritanopia (`mode == 3`)
+    s.store(sim_s, s.fma(l_v, s.float(-0.86744736), s.fmul(m_v, s.float(1.86727089))))
+    s.end_if()
+    s.end_if()
+
+    var sl = s.load_f(sim_l); var sm = s.load_f(sim_m); var ss = s.load_f(sim_s)
+    # Inverse LMS -> sRGB
+    var sr = s.fma(sl, s.float(5.47221206), s.fma(sm, s.float(-4.64196010), s.fmul(ss, s.float(0.16963708))))
+    var sg = s.fma(sl, s.float(-1.12524190), s.fma(sm, s.float(2.29317094), s.fmul(ss, s.float(-0.16789520))))
+    var sb = s.fma(sl, s.float(0.02980165), s.fma(sm, s.float(-0.19318073), s.fmul(ss, s.float(1.16364789))))
+
+    var err_r = s.fsub(in_r, sr)
+    var err_g = s.fsub(in_g, sg)
+    var err_b = s.fsub(in_b, sb)
+
+    var is_tritan = s.ieq(cb_mode, s.uint(UInt32(AAA_COLORBLIND_TRITANOPIA)))
+    var corr_r = s.select_f(is_tritan, s.fma(err_b, s.float(0.7), err_r), s.float(0.0))
+    var corr_g = s.select_f(is_tritan, s.fma(err_b, s.float(0.7), err_g), s.fma(err_r, s.float(0.7), err_g))
+    var corr_b = s.select_f(is_tritan, s.float(0.0), s.fma(err_r, s.float(0.7), err_b))
+
+    s.store(out_r, s.nclamp(s.fma(corr_r, eff_str, in_r), s.float(0.0), s.float(1.0)))
+    s.store(out_g, s.nclamp(s.fma(corr_g, eff_str, in_g), s.float(0.0), s.float(1.0)))
+    s.store(out_b, s.nclamp(s.fma(corr_b, eff_str, in_b), s.float(0.0), s.float(1.0)))
+    s.end_if()
+    return (s.load_f(out_r), s.load_f(out_g), s.load_f(out_b))
+
+
+def eval_colorblind_daltonize_cpu(rgb: Vec3, mode: Int, strength: Float32 = Float32(1.0)) -> Vec3:
+    """CPU reference for LMS Daltonization (`0=Off, 1=Protanopia, 2=Deuteranopia, 3=Tritanopia`)."""
+    var eff = max(Float32(0.0), min(Float32(1.0), strength))
+    if mode == AAA_COLORBLIND_OFF or eff <= Float32(0.0001):
+        return rgb
+    var l_v = rgb.x * Float32(0.31399022) + rgb.y * Float32(0.63951294) + rgb.z * Float32(0.04649755)
+    var m_v = rgb.x * Float32(0.15537241) + rgb.y * Float32(0.75789446) + rgb.z * Float32(0.08670142)
+    var s_v = rgb.x * Float32(0.01775239) + rgb.y * Float32(0.10944209) + rgb.z * Float32(0.87256922)
+    var sl = l_v
+    var sm = m_v
+    var ss = s_v
+    if mode == AAA_COLORBLIND_PROTANOPIA:
+        sl = m_v * Float32(1.05118294) - s_v * Float32(0.05116099)
+    elif mode == AAA_COLORBLIND_DEUTERANOPIA:
+        sm = l_v * Float32(0.9513092) + s_v * Float32(0.04866992)
+    else:
+        ss = -l_v * Float32(0.86744736) + m_v * Float32(1.86727089)
+    var sr = sl * Float32(5.47221206) - sm * Float32(4.64196010) + ss * Float32(0.16963708)
+    var sg = -sl * Float32(1.12524190) + sm * Float32(2.29317094) - ss * Float32(0.16789520)
+    var sb = sl * Float32(0.02980165) - sm * Float32(0.19318073) + ss * Float32(1.16364789)
+    var er = rgb.x - sr
+    var eg = rgb.y - sg
+    var eb = rgb.z - sb
+    var cr = (er + eb * Float32(0.7)) if mode == AAA_COLORBLIND_TRITANOPIA else Float32(0.0)
+    var cg = (eg + eb * Float32(0.7)) if mode == AAA_COLORBLIND_TRITANOPIA else (eg + er * Float32(0.7))
+    var cb = Float32(0.0) if mode == AAA_COLORBLIND_TRITANOPIA else (eb + er * Float32(0.7))
+    return Vec3(
+        max(Float32(0.0), min(Float32(1.0), rgb.x + cr * eff)),
+        max(Float32(0.0), min(Float32(1.0), rgb.y + cg * eff)),
+        max(Float32(0.0), min(Float32(1.0), rgb.z + cb * eff)),
+    )
+
+
+def _emit_vfx_screen_fx(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    b_hdr: UInt32,
+    dst_w: UInt32,
+    dst_h: UInt32,
+    uv_u: UInt32,
+    uv_v: UInt32,
+    fin_r: UInt32,
+    fin_g: UInt32,
+    fin_b: UInt32,
+):
+    """Applies live `VfxScreenStateResource` impulses (`flash`, `chromatic`, `radial_blur`, `shockwave`)
+    from `b_globals[3835..3838]`. Completely skipped (zero extra memory reads) when all impulses are 0."""
+    var vfx_flash = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_VFX_FLASH_WORD)))
+    var vfx_chrom = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_VFX_CHROMATIC_WORD)))
+    var vfx_rblur = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_VFX_RADIAL_BLUR_WORD)))
+    var vfx_shock = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_VFX_SHOCKWAVE_WORD)))
+    var any_warp = s.fgt(s.nmax(vfx_chrom, s.nmax(vfx_rblur, vfx_shock)), s.float(0.0005))
+    s.begin_if(any_warp)
+    var f_dw = s.float_from_uint(dst_w)
+    var f_dh = s.float_from_uint(dst_h)
+    var dx_c = s.fsub(uv_u, s.float(0.5))
+    var dy_c = s.fsub(uv_v, s.float(0.5))
+    var dist = s.fsqrt(s.nmax(s.float(1e-6), s.fma(dx_c, dx_c, s.fmul(dy_c, dy_c))))
+    var inv_d = s.fdiv(s.float(1.0), dist)
+    var dir_x = s.fmul(dx_c, inv_d)
+    var dir_y = s.fmul(dy_c, inv_d)
+    var time_v = s.load_float(b_globals, s.uint(123))
+    var sw_amp = s.fmul(
+        s.fmul(s.fsin(s.fsub(s.fmul(dist, s.float(30.0)), s.fmul(time_v, s.float(14.0)))), vfx_shock),
+        s.fmul(s.float(0.014), s.exp2(s.fmul(dist, s.float(-4.328)))),
+    )
+    var ca_amp = s.fmul(vfx_chrom, s.fmul(dist, s.float(0.012)))
+    var rb_amp = s.fmul(vfx_rblur, s.fmul(dist, s.float(0.020)))
+
+    var ur = s.nclamp(s.fma(dir_x, s.fadd(sw_amp, ca_amp), uv_u), s.float(0.0), s.float(0.9999))
+    var vr = s.nclamp(s.fma(dir_y, s.fadd(sw_amp, ca_amp), uv_v), s.float(0.0), s.float(0.9999))
+    var ug = s.nclamp(s.fma(dir_x, sw_amp, uv_u), s.float(0.0), s.float(0.9999))
+    var vg = s.nclamp(s.fma(dir_y, sw_amp, uv_v), s.float(0.0), s.float(0.9999))
+    var ub = s.nclamp(s.fma(dir_x, s.fsub(sw_amp, ca_amp), uv_u), s.float(0.0), s.float(0.9999))
+    var vb = s.nclamp(s.fma(dir_y, s.fsub(sw_amp, ca_amp), uv_v), s.float(0.0), s.float(0.9999))
+
+    var rx_u = s.umin(s.isub(dst_w, s.uint(1)), s.saturate_uint(s.fmul(ur, f_dw)))
+    var ry_u = s.umin(s.isub(dst_h, s.uint(1)), s.saturate_uint(s.fmul(vr, f_dh)))
+    var gx_u = s.umin(s.isub(dst_w, s.uint(1)), s.saturate_uint(s.fmul(ug, f_dw)))
+    var gy_u = s.umin(s.isub(dst_h, s.uint(1)), s.saturate_uint(s.fmul(vg, f_dh)))
+    var bx_u = s.umin(s.isub(dst_w, s.uint(1)), s.saturate_uint(s.fmul(ub, f_dw)))
+    var by_u = s.umin(s.isub(dst_h, s.uint(1)), s.saturate_uint(s.fmul(vb, f_dh)))
+
+    var pr_i = s.imul(s.iadd(s.imul(ry_u, dst_w), rx_u), s.uint(8))
+    var pg_i = s.imul(s.iadd(s.imul(gy_u, dst_w), gx_u), s.uint(8))
+    var pb_i = s.imul(s.iadd(s.imul(by_u, dst_w), bx_u), s.uint(8))
+    var sr = s.load_float(b_hdr, pr_i)
+    var sg = s.load_float(b_hdr, s.iadd(pg_i, s.uint(1)))
+    var sb = s.load_float(b_hdr, s.iadd(pb_i, s.uint(2)))
+
+    s.begin_if(s.fgt(vfx_rblur, s.float(0.0005)))
+    var u_in = s.nclamp(s.fsub(uv_u, s.fmul(dir_x, rb_amp)), s.float(0.0), s.float(0.9999))
+    var v_in = s.nclamp(s.fsub(uv_v, s.fmul(dir_y, rb_amp)), s.float(0.0), s.float(0.9999))
+    var ix_u = s.umin(s.isub(dst_w, s.uint(1)), s.saturate_uint(s.fmul(u_in, f_dw)))
+    var iy_u = s.umin(s.isub(dst_h, s.uint(1)), s.saturate_uint(s.fmul(v_in, f_dh)))
+    var pi_i = s.imul(s.iadd(s.imul(iy_u, dst_w), ix_u), s.uint(8))
+    var rb_w = s.nclamp(s.fmul(vfx_rblur, s.float(0.55)), s.float(0.0), s.float(0.65))
+    s.store(fin_r, s.fma(s.fsub(s.load_float(b_hdr, pi_i), sr), rb_w, sr))
+    s.store(fin_g, s.fma(s.fsub(s.load_float(b_hdr, s.iadd(pi_i, s.uint(1))), sg), rb_w, sg))
+    s.store(fin_b, s.fma(s.fsub(s.load_float(b_hdr, s.iadd(pi_i, s.uint(2))), sb), rb_w, sb))
+    s.begin_else()
+    s.store(fin_r, sr)
+    s.store(fin_g, sg)
+    s.store(fin_b, sb)
+    s.end_if()
+    s.end_if()
+
+    s.begin_if(s.fgt(vfx_flash, s.float(0.0005)))
+    var fl_add = s.fmul(vfx_flash, s.float(1.65))
+    s.store(fin_r, s.fadd(s.load_f(fin_r), fl_add))
+    s.store(fin_g, s.fadd(s.load_f(fin_g), fl_add))
+    s.store(fin_b, s.fadd(s.load_f(fin_b), fl_add))
+    s.end_if()
+
+
 def eval_agx_tonemap_cpu(rgb: Vec3) -> Vec3:
     """CPU reference for Cinema AgX (`Purkinje Desat -> Inset -> +5.5 EV Shoulder -> t0=0.018 Toe -> Outset -> sRGB`)."""
     var rp = max(Float32(1e-6), rgb.x)
@@ -900,6 +1275,9 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     var bm_off = s.push_word(7)
     var grade_sat = s.push_float(8)
     var grade_con = s.push_float(9)
+    var tm_mode = s.push_word(13)
+    var cb_mode = s.push_word(14)
+    var cb_strength = s.push_float(15)
     s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
 
     var f_dw = s.float_from_uint(dst_w)
@@ -1021,6 +1399,8 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.end_if()
     s.end_if()
 
+    _emit_vfx_screen_fx(s, b_globals, b_hdr, dst_w, dst_h, uv_u, uv_v, fin_r, fin_g, fin_b)
+
     var base_exp = s.load_float(b_globals, s.uint(47))
     var auto_exp_on = s.ine(s.load_word(b_globals, s.uint(119)), s.uint(0))
     var adapt_exp = s.load_float(b_post, s.uint(UInt32(AAA_POST_ADAPTED_EXP_WORD)))
@@ -1050,8 +1430,9 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     # Closed-loop HDR10 PQ: display-peak-aware AgX -> display grade -> opt-in 3D LUT -> Rec.2020 -> ST.2084 PQ
     var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits, pw_nits))
     var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
-    var agx_hdr = _emit_agx_tonemap(
+    var agx_hdr = _emit_selected_tonemap(
         s,
+        tm_mode,
         s.fmul(exp_r, hdr_inv_peak),
         s.fmul(exp_g, hdr_inv_peak),
         s.fmul(exp_b, hdr_inv_peak),
@@ -1074,6 +1455,8 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.store(hg, s.nclamp(s.fma(s.fsub(hlut[1], hcg), lut_int_h, hcg), s.float(0.0), s.float(1.0)))
     s.store(hb, s.nclamp(s.fma(s.fsub(hlut[2], hcb), lut_int_h, hcb), s.float(0.0), s.float(1.0)))
     s.end_if()
+    var cb_h = _emit_colorblind_daltonize(s, cb_mode, cb_strength, s.load_f(hr), s.load_f(hg), s.load_f(hb))
+    s.store(hr, cb_h[0]); s.store(hg, cb_h[1]); s.store(hb, cb_h[2])
     var lr_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr)), s.float(2.2)), hdr_peak_scale)
     var lg_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg)), s.float(2.2)), hdr_peak_scale)
     var lb_h = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb)), s.float(2.2)), hdr_peak_scale)
@@ -1093,8 +1476,8 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.store(dg, _emit_srgb_oetf(s, exp_g))
     s.store(db, _emit_srgb_oetf(s, exp_b))
     s.begin_else()
-    var agx = _emit_agx_tonemap(s, exp_r, exp_g, exp_b)
-    s.store(dr, agx[0]); s.store(dg, agx[1]); s.store(db, agx[2])
+    var tm_c = _emit_selected_tonemap(s, tm_mode, exp_r, exp_g, exp_b)
+    s.store(dr, tm_c[0]); s.store(dg, tm_c[1]); s.store(db, tm_c[2])
     s.end_if()
     var graded = _emit_display_grade(s, s.load_f(dr), s.load_f(dg), s.load_f(db), grade_sat, grade_con)
     s.store(dr, graded[0]); s.store(dg, graded[1]); s.store(db, graded[2])
@@ -1113,6 +1496,8 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.store(dg, s.nclamp(s.fma(s.fsub(lut_c[1], cur_g), lut_int, cur_g), s.float(0.0), s.float(1.0)))
     s.store(db, s.nclamp(s.fma(s.fsub(lut_c[2], cur_b), lut_int, cur_b), s.float(0.0), s.float(1.0)))
     s.end_if()
+    var cb_s = _emit_colorblind_daltonize(s, cb_mode, cb_strength, s.load_f(dr), s.load_f(dg), s.load_f(db))
+    s.store(dr, cb_s[0]); s.store(dg, cb_s[1]); s.store(db, cb_s[2])
     var ur = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(dr), s.float(255.0), s.float(0.5))))
     var ug = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(dg), s.float(255.0), s.float(0.5))))
     var ub = s.umin(s.uint(255), s.saturate_uint(s.fma(s.load_f(db), s.float(255.0), s.float(0.5))))
@@ -1170,6 +1555,10 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     _ = bm_w
     _ = bm_h
     _ = bm_off
+    _emit_vfx_screen_fx(s, b_globals, b_hdr, dst_w, dst_h, uv_u, uv_v, fin_r, fin_g, fin_b)
+    var tm_mode_d = s.push_word(13)
+    var cb_mode_d = s.push_word(14)
+    var cb_str_d = s.push_float(15)
 
     var base_exp = s.load_float(b_globals, s.uint(47))
     var auto_exp_on = s.ine(s.load_word(b_globals, s.uint(119)), s.uint(0))
@@ -1206,8 +1595,9 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
     var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits_d, pw_nits_d))
     var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
-    var agx_d = _emit_agx_tonemap(
+    var agx_d = _emit_selected_tonemap(
         s,
+        tm_mode_d,
         s.fmul(exp_r, hdr_inv_peak),
         s.fmul(exp_g, hdr_inv_peak),
         s.fmul(exp_b, hdr_inv_peak),
@@ -1230,6 +1620,8 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     s.store(hg_d, s.nclamp(s.fma(s.fsub(dlut[1], dcg), lut_int_d, dcg), s.float(0.0), s.float(1.0)))
     s.store(hb_d, s.nclamp(s.fma(s.fsub(dlut[2], dcb), lut_int_d, dcb), s.float(0.0), s.float(1.0)))
     s.end_if()
+    var cb_dh = _emit_colorblind_daltonize(s, cb_mode_d, cb_str_d, s.load_f(hr_d), s.load_f(hg_d), s.load_f(hb_d))
+    s.store(hr_d, cb_dh[0]); s.store(hg_d, cb_dh[1]); s.store(hb_d, cb_dh[2])
     var lr_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr_d)), s.float(2.2)), hdr_peak_scale)
     var lg_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg_d)), s.float(2.2)), hdr_peak_scale)
     var lb_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb_d)), s.float(2.2)), hdr_peak_scale)
@@ -1256,8 +1648,8 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     s.store(dg, _emit_srgb_oetf(s, exp_g))
     s.store(db, _emit_srgb_oetf(s, exp_b))
     s.begin_else()
-    var agx = _emit_agx_tonemap(s, exp_r, exp_g, exp_b)
-    s.store(dr, agx[0]); s.store(dg, agx[1]); s.store(db, agx[2])
+    var tm_d = _emit_selected_tonemap(s, tm_mode_d, exp_r, exp_g, exp_b)
+    s.store(dr, tm_d[0]); s.store(dg, tm_d[1]); s.store(db, tm_d[2])
     s.end_if()
     var graded = _emit_display_grade(s, s.load_f(dr), s.load_f(dg), s.load_f(db), grade_sat, grade_con)
     s.store(dr, s.nclamp(graded[0], s.float(0.0), s.float(1.0)))
@@ -1278,9 +1670,10 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     s.store(dg, s.nclamp(s.fma(s.fsub(lut_c[1], cur_g), lut_int, cur_g), s.float(0.0), s.float(1.0)))
     s.store(db, s.nclamp(s.fma(s.fsub(lut_c[2], cur_b), lut_int, cur_b), s.float(0.0), s.float(1.0)))
     s.end_if()
-    s.store(out_r, s.load_f(dr))
-    s.store(out_g, s.load_f(dg))
-    s.store(out_b, s.load_f(db))
+    var cb_ds = _emit_colorblind_daltonize(s, cb_mode_d, cb_str_d, s.load_f(dr), s.load_f(dg), s.load_f(db))
+    s.store(out_r, cb_ds[0])
+    s.store(out_g, cb_ds[1])
+    s.store(out_b, cb_ds[2])
     s.end_if()
 
     s.image_write(swap_img, s.uvec2(dx, dy), s.vec4(s.load_f(out_r), s.load_f(out_g), s.load_f(out_b), s.float(1.0)))
@@ -1315,6 +1708,9 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var grade_sat = s.push_float(8)
     var grade_con = s.push_float(9)
     var is_srgb_rt = s.ine(s.push_word(10), s.uint(0))
+    var tm_mode_f = s.push_word(13)
+    var cb_mode_f = s.push_word(14)
+    var cb_str_f = s.push_float(15)
 
     var dx = s.umin(s.isub(dst_w, s.uint(1)), s.saturate_uint(s.ffloor(s.extract_f(fc, 0))))
     var dy = s.umin(s.isub(dst_h, s.uint(1)), s.saturate_uint(s.ffloor(s.extract_f(fc, 1))))
@@ -1326,6 +1722,10 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var base_r = s.load_float(b_hdr, h_base)
     var base_g = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
     var base_b = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
+    var fin_r_f = s.fvar(base_r)
+    var fin_g_f = s.fvar(base_g)
+    var fin_b_f = s.fvar(base_b)
+    _emit_vfx_screen_fx(s, b_globals, b_hdr, dst_w, dst_h, uv_u, uv_v, fin_r_f, fin_g_f, fin_b_f)
 
     var base_exp = s.load_float(b_globals, s.uint(47))
     var auto_exp_on = s.ine(s.load_word(b_globals, s.uint(119)), s.uint(0))
@@ -1342,9 +1742,9 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
     var exposure = s.fmul(eff_exp, vig_mul)
 
-    var exp_r = s.fmul(base_r, exposure)
-    var exp_g = s.fmul(base_g, exposure)
-    var exp_b = s.fmul(base_b, exposure)
+    var exp_r = s.fmul(s.load_f(fin_r_f), exposure)
+    var exp_g = s.fmul(s.load_f(fin_g_f), exposure)
+    var exp_b = s.fmul(s.load_f(fin_b_f), exposure)
 
     var raw_peak_nits_d = s.push_float(11)
     var raw_pw_nits_d = s.push_float(12)
@@ -1359,11 +1759,12 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
         s.ieq(disp_mode, s.uint(AAA_DISPLAY_EXTENDED_SCRGB_FP16)),
     )
     s.begin_if(is_hdr_mode)
-    # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop AgX -> Grade -> 3D LUT -> Output OETF/Scale
+    # Unified HDR10 PQ + Extended Linear scRGB FP16 closed-loop Tonemap -> Grade -> 3D LUT -> Daltonize -> Output OETF/Scale
     var hdr_peak_scale = s.nmax(s.float(1.0), s.fdiv(peak_nits_d, pw_nits_d))
     var hdr_inv_peak = s.fdiv(s.float(1.0), hdr_peak_scale)
-    var agx_d = _emit_agx_tonemap(
+    var agx_d = _emit_selected_tonemap(
         s,
+        tm_mode_f,
         s.fmul(exp_r, hdr_inv_peak),
         s.fmul(exp_g, hdr_inv_peak),
         s.fmul(exp_b, hdr_inv_peak),
@@ -1386,6 +1787,8 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     s.store(hg_d, s.nclamp(s.fma(s.fsub(dlut[1], dcg), lut_int_d, dcg), s.float(0.0), s.float(1.0)))
     s.store(hb_d, s.nclamp(s.fma(s.fsub(dlut[2], dcb), lut_int_d, dcb), s.float(0.0), s.float(1.0)))
     s.end_if()
+    var cb_fh = _emit_colorblind_daltonize(s, cb_mode_f, cb_str_f, s.load_f(hr_d), s.load_f(hg_d), s.load_f(hb_d))
+    s.store(hr_d, cb_fh[0]); s.store(hg_d, cb_fh[1]); s.store(hb_d, cb_fh[2])
     var lr_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hr_d)), s.float(2.2)), hdr_peak_scale)
     var lg_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hg_d)), s.float(2.2)), hdr_peak_scale)
     var lb_d = s.fmul(s.fpow(s.nmax(s.float(0.0), s.load_f(hb_d)), s.float(2.2)), hdr_peak_scale)
@@ -1412,13 +1815,21 @@ def aaa_display_present_fragment_shader() -> List[UInt32]:
     s.store(dg, _emit_srgb_oetf(s, exp_g))
     s.store(db, _emit_srgb_oetf(s, exp_b))
     s.begin_else()
-    var agx = _emit_agx_tonemap(s, exp_r, exp_g, exp_b)
-    s.store(dr, agx[0]); s.store(dg, agx[1]); s.store(db, agx[2])
+    var tm_f = _emit_selected_tonemap(s, tm_mode_f, exp_r, exp_g, exp_b)
+    s.store(dr, tm_f[0]); s.store(dg, tm_f[1]); s.store(db, tm_f[2])
     s.end_if()
     var graded = _emit_display_grade(s, s.load_f(dr), s.load_f(dg), s.load_f(db), grade_sat, grade_con)
-    var cr = s.nclamp(graded[0], s.float(0.0), s.float(1.0))
-    var cg = s.nclamp(graded[1], s.float(0.0), s.float(1.0))
-    var cb = s.nclamp(graded[2], s.float(0.0), s.float(1.0))
+    var cb_fs = _emit_colorblind_daltonize(
+        s,
+        cb_mode_f,
+        cb_str_f,
+        s.nclamp(graded[0], s.float(0.0), s.float(1.0)),
+        s.nclamp(graded[1], s.float(0.0), s.float(1.0)),
+        s.nclamp(graded[2], s.float(0.0), s.float(1.0)),
+    )
+    var cr = cb_fs[0]
+    var cg = cb_fs[1]
+    var cb = cb_fs[2]
     s.store(out_r, s.select_f(is_srgb_rt, s.fpow(s.nmax(cr, s.float(1e-6)), s.float(2.2)), cr))
     s.store(out_g, s.select_f(is_srgb_rt, s.fpow(s.nmax(cg, s.float(1e-6)), s.float(2.2)), cg))
     s.store(out_b, s.select_f(is_srgb_rt, s.fpow(s.nmax(cb, s.float(1e-6)), s.float(2.2)), cb))

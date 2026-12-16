@@ -33,6 +33,7 @@ without ray query), and the blended pass only touches materials flagged for blen
 from std.math import cos, max, min, sin, sqrt, tan
 from std.memory import bitcast
 from flint.core.detmath import det_acos
+from flint.core.detsort import stable_order_f32
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
 from flint.platform.amdgpu import GpuBuffer
@@ -1154,6 +1155,38 @@ struct AaaShadowCaster(Copyable, Movable):
     var triangle_count: Int
 
 
+comptime AAA_OIT_DEFAULT_MAX_TRIS: Int = 4096
+comptime AAA_BLEND_RETIRE_DELAY_FRAMES: Int = 3
+
+
+struct RetiredBlendImage(Movable):
+    """Deferred GPU retirement record preventing mid-frame use-after-free on `blend_img` resize."""
+    var image: VulkanImage
+    var frames_remaining: Int
+
+    def __init__(out self, var image: VulkanImage, frames_remaining: Int = AAA_BLEND_RETIRE_DELAY_FRAMES):
+        self.image = image^
+        self.frames_remaining = max(1, frames_remaining)
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.image = existing.image^
+        self.frames_remaining = existing.frames_remaining
+
+
+def sort_blend_draws_back_to_front(draws: List[AaaBlendDraw]) -> List[Int]:
+    """Deterministic O(N log N) stable back-to-front draw ordering by squared camera distance (`detsort`)."""
+    var n = len(draws)
+    if n <= 1:
+        var trivial = List[Int](capacity=n)
+        if n == 1:
+            trivial.append(0)
+        return trivial^
+    var neg_keys = List[Float32](capacity=n)
+    for i in range(n):
+        neg_keys.append(-draws[i].dist2)
+    return stable_order_f32(neg_keys)
+
+
 # ============================================================================
 # Pass state & recording
 # ============================================================================
@@ -1176,8 +1209,10 @@ struct AaaRasterFallbacks(Movable):
     var local_shadow_mode: Int
     var local_shadow_max_lights: Int
     var local_shadow_near_m: Float32
-    # Alpha-blended meshes
+    # Alpha-blended meshes & OIT cap
     var enable_alpha_blend: Bool
+    var oit_max_triangles: Int
+    var retire_delay_frames: Int
     var material_blend_opacity: List[Float32]  # per material id: < 0 = opaque, else the blend opacity
 
     var pipe_gtao_trace: Int
@@ -1189,6 +1224,8 @@ struct AaaRasterFallbacks(Movable):
     var pipe_blend_gfx: Int
     var pipe_blend_composite: Int
     var blend_img: VulkanImage
+    var retired_blend_images: List[RetiredBlendImage]
+    var total_retired_images_drained: Int
     var shadow_atlas_img: VulkanImage
 
     var frame_blend_draws: List[AaaBlendDraw]
@@ -1216,6 +1253,8 @@ struct AaaRasterFallbacks(Movable):
         self.local_shadow_max_lights = 4
         self.local_shadow_near_m = Float32(0.05)
         self.enable_alpha_blend = True
+        self.oit_max_triangles = AAA_OIT_DEFAULT_MAX_TRIS
+        self.retire_delay_frames = AAA_BLEND_RETIRE_DELAY_FRAMES
         self.material_blend_opacity = List[Float32]()
         self.pipe_gtao_trace = 0
         self.pipe_gtao_apply = 0
@@ -1226,6 +1265,8 @@ struct AaaRasterFallbacks(Movable):
         self.pipe_blend_gfx = 0
         self.pipe_blend_composite = 0
         self.blend_img = VulkanImage()
+        self.retired_blend_images = List[RetiredBlendImage]()
+        self.total_retired_images_drained = 0
         self.shadow_atlas_img = VulkanImage()
         self.frame_blend_draws = List[AaaBlendDraw]()
         self.frame_shadow_casters = List[AaaShadowCaster]()
@@ -1476,6 +1517,41 @@ struct AaaRasterFallbacks(Movable):
     # Alpha-blended meshes
     # ------------------------------------------------------------------
 
+    def retire_blend_image(mut self, var img: VulkanImage, delay_frames: Int = -1):
+        """Queues a resized/replaced `VulkanImage` for deferred GPU destruction after `FRAMES_IN_FLIGHT` fences."""
+        if img.image == 0 and img.view == 0 and img.memory == 0:
+            return
+        var delay = self.retire_delay_frames if delay_frames <= 0 else delay_frames
+        self.retired_blend_images.append(RetiredBlendImage(img^, delay))
+
+    def pending_retired_image_count(self) -> Int:
+        return len(self.retired_blend_images)
+
+    def drain_retired_images(mut self, mut vk: VulkanGpu, force_all: Bool = False) -> Int:
+        """Advances deferred retirement counters and destroys images whose in-flight frames have completed."""
+        var destroyed = 0
+        var keep = List[RetiredBlendImage]()
+        while len(self.retired_blend_images) > 0:
+            var entry = self.retired_blend_images.pop()
+            if force_all:
+                if entry.image.image != 0 or entry.image.view != 0 or entry.image.memory != 0:
+                    if vk.device != 0:
+                        vk.destroy_image(entry.image)
+                destroyed += 1
+            else:
+                entry.frames_remaining -= 1
+                if entry.frames_remaining <= 0:
+                    if entry.image.image != 0 or entry.image.view != 0 or entry.image.memory != 0:
+                        if vk.device != 0:
+                            vk.destroy_image(entry.image)
+                    destroyed += 1
+                else:
+                    keep.append(entry^)
+        while len(keep) > 0:
+            self.retired_blend_images.append(keep.pop())
+        self.total_retired_images_drained += destroyed
+        return destroyed
+
     def record_blend(
         mut self,
         mut vk: VulkanGpu,
@@ -1489,6 +1565,7 @@ struct AaaRasterFallbacks(Movable):
         h: Int,
     ):
         self.last_blend_draws = 0
+        _ = self.drain_retired_images(vk)
         var n = len(self.frame_blend_draws)
         if n == 0 or depth_img.image == 0:
             return
@@ -1510,23 +1587,17 @@ struct AaaRasterFallbacks(Movable):
         if self.pipe_blend_composite == 0:
             self.pipe_blend_composite = vk.create_aaa_compute_pipeline(pipe_layout, blend_composite_shader())
         if self.blend_img.image != 0 and (self.blend_img.width != w or self.blend_img.height != h):
-            vk.destroy_image(self.blend_img)
+            # Defer destruction across `FRAMES_IN_FLIGHT` fences to prevent in-flight GPU use-after-free!
+            var old_img = VulkanImage()
+            swap(self.blend_img, old_img)
+            self.retire_blend_image(old_img^)
         if self.blend_img.image == 0:
             self.blend_img = vk.create_image_2d(w, h, FORMAT_R16G16B16A16_SFLOAT, IMAGE_USAGE_COLOR_ATTACHMENT | IMAGE_USAGE_TRANSFER_SRC)
         if self.pipe_blend_gfx == 0 or self.pipe_blend_composite == 0 or self.blend_img.image == 0:
             return
 
-        # Back-to-front per object (stable insertion sort on the camera distance)
-        var order = List[Int](capacity=n)
-        for i in range(n):
-            order.append(i)
-        for i in range(1, n):
-            var cur = order[i]
-            var j = i - 1
-            while j >= 0 and self.frame_blend_draws[order[j]].dist2 < self.frame_blend_draws[cur].dist2:
-                order[j + 1] = order[j]
-                j -= 1
-            order[j + 1] = cur
+        # Back-to-front per object (deterministic O(N log N) stable merge sort via `detsort`)
+        var order = sort_blend_draws_back_to_front(self.frame_blend_draws)
 
         vk.transition_image(slot, self.blend_img, LAYOUT_COLOR_ATTACHMENT, PIPELINE_TOP, 0, PIPELINE_COLOR_ATTACHMENT_OUTPUT, ACCESS_COLOR_ATTACHMENT_WRITE)
         vk.transition_image(
@@ -1578,6 +1649,7 @@ struct AaaRasterFallbacks(Movable):
         self.pipe_shadow_gfx = 0
         self.pipe_blend_gfx = 0
         self.pipe_blend_composite = 0
+        _ = self.drain_retired_images(vk, force_all=True)
         if self.blend_img.image != 0:
             vk.destroy_image(self.blend_img)
         if self.shadow_atlas_img.image != 0:

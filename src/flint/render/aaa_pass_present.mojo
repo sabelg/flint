@@ -300,6 +300,9 @@ def record_display_tonemap_and_ui_pass(
     pipe_ui_glass_kawase: Int = 0,
     pipe_ui_glass_kawase_direct: Int = 0,
     has_ui_glass: Bool = False,
+    tonemap_mode: Int = 0,
+    colorblind_mode: Int = 0,
+    colorblind_strength: Float32 = Float32(1.0),
 ) -> Bool:
     """Records Display Tonemap (direct storage-image, direct graphics, or headless compute),
     optional 2-mip Dual-Kawase Liquid Glass backdrop blur, and the tile-binned GPU SDF UI overlay pass
@@ -325,6 +328,9 @@ def record_display_tonemap_and_ui_pass(
     push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
     push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
     push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
+    push_scratch[13] = UInt32(max(0, min(3, tonemap_mode)))
+    push_scratch[14] = UInt32(max(0, min(3, colorblind_mode)))
+    push_scratch[15] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), colorblind_strength)))
 
     var direct_used_storage = False
     var direct_used_gfx = False

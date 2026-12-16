@@ -81,6 +81,7 @@ from flint.render.aaa_gpu_particles import (
     GpuRibbonStripDesc,
     GpuSubEmitterRing,
 )
+from flint.render.aaa_post_tsr import VfxPostFxParams
 from flint.render.material_graph import GpuDecalVolume
 from flint.render.instance_batch import InstanceBatch
 from flint.render.aaa_renderer import AaaSkinnedMeshEntry, FlintAaaVulkanRenderer, zero_push_scratch
@@ -247,6 +248,7 @@ struct RenderPluginStateResource(Resource, Movable):
     var extra_ribbon_strips: List[GpuRibbonStripDesc]
     var extra_mesh_particles: List[GpuMeshParticleInstance]
     var extra_sub_emitter_ring: GpuSubEmitterRing
+    var extra_vfx_post_fx: VfxPostFxParams
     var override_slots: Dict[UInt64, _OverrideSlotCacheEntry]
     var free_override_slots: List[Int]
     var editor_camera_override: Bool
@@ -279,6 +281,7 @@ struct RenderPluginStateResource(Resource, Movable):
         self.extra_ribbon_strips = List[GpuRibbonStripDesc]()
         self.extra_mesh_particles = List[GpuMeshParticleInstance]()
         self.extra_sub_emitter_ring = GpuSubEmitterRing()
+        self.extra_vfx_post_fx = VfxPostFxParams()
         self.override_slots = Dict[UInt64, _OverrideSlotCacheEntry]()
         self.free_override_slots = List[Int]()
         self.editor_camera_override = False
@@ -2401,6 +2404,7 @@ def _sys_render_extract_and_draw(
         render_world.mesh_particles.append(state.extra_mesh_particles[mi].copy())
     for si in range(len(state.extra_sub_emitter_ring.items)):
         render_world.sub_emitter_ring.push(state.extra_sub_emitter_ring.items[si])
+    render_world.vfx_post_fx = state.extra_vfx_post_fx
 
     state.extractor.end_extraction()
     state.last_render_ok = renderer.render_world(render_world, state.ui_draw_list)
@@ -2412,6 +2416,7 @@ def _sys_render_extract_and_draw(
     state.extra_ribbon_strips.clear()
     state.extra_mesh_particles.clear()
     state.extra_sub_emitter_ring = GpuSubEmitterRing()
+    state.extra_vfx_post_fx = VfxPostFxParams()
     state.studio_override_mat_ids.clear()
     state.entity_smear_scales.clear()
     state.preview_skeletons.clear()

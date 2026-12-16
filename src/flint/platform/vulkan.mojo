@@ -118,7 +118,62 @@ comptime TYPE_DESCRIPTOR_SET_ALLOCATE_INFO: UInt32 = 34
 comptime TYPE_WRITE_DESCRIPTOR_SET: UInt32 = 35
 comptime TYPE_COMMAND_POOL_CREATE_INFO: UInt32 = 39
 comptime TYPE_COMMAND_BUFFER_ALLOCATE_INFO: UInt32 = 40
+comptime TYPE_COMMAND_BUFFER_INHERITANCE_INFO: UInt32 = 41
 comptime TYPE_COMMAND_BUFFER_BEGIN_INFO: UInt32 = 42
+comptime VK_COMMAND_BUFFER_LEVEL_PRIMARY: UInt32 = 0
+comptime VK_COMMAND_BUFFER_LEVEL_SECONDARY: UInt32 = 1
+comptime VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: UInt32 = 0x00000001
+comptime VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT: UInt32 = 0x00000002
+comptime VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: UInt32 = 0x00000004
+comptime VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: UInt32 = 0x00000001
+comptime VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME: String = "VK_KHR_portability_enumeration"
+comptime VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME: String = "VK_KHR_portability_subset"
+
+
+def moltenvk_instance_create_flags(
+    offered_extensions: List[String], force_macos: Bool = False
+) -> Tuple[UInt32, Bool]:
+    """Returns `(VkInstanceCreateFlags, enable_portability_enum_ext)` for MoltenVK on macOS/iOS."""
+    var is_apple = CompilationTarget.is_macos() or force_macos
+    if is_apple and (VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME in offered_extensions):
+        return (VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR, True)
+    return (UInt32(0), False)
+
+
+def moltenvk_should_enable_portability_subset(
+    offered_device_extensions: List[String], force_macos: Bool = False
+) -> Bool:
+    """Returns True when `VK_KHR_portability_subset` is offered and should be enabled on the logical device."""
+    var is_apple = CompilationTarget.is_macos() or force_macos
+    if is_apple and (VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in offered_device_extensions):
+        return True
+    return VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME in offered_device_extensions
+
+
+struct CommandBufferInheritanceInfo(Copyable, ImplicitlyCopyable, Movable):
+    """Typed `VkCommandBufferInheritanceInfo` payload for `VK_COMMAND_BUFFER_LEVEL_SECONDARY` recording."""
+    var render_pass: Int
+    var subpass: UInt32
+    var framebuffer: Int
+    var occlusion_query_enable: UInt32
+    var query_flags: UInt32
+    var pipeline_statistics: UInt32
+
+    def __init__(
+        out self,
+        render_pass: Int = 0,
+        subpass: UInt32 = 0,
+        framebuffer: Int = 0,
+        occlusion_query_enable: UInt32 = 0,
+        query_flags: UInt32 = 0,
+        pipeline_statistics: UInt32 = 0,
+    ):
+        self.render_pass = render_pass
+        self.subpass = subpass
+        self.framebuffer = framebuffer
+        self.occlusion_query_enable = occlusion_query_enable
+        self.query_flags = query_flags
+        self.pipeline_statistics = pipeline_statistics
 comptime TYPE_MEMORY_BARRIER: UInt32 = 46
 comptime TYPE_BUFFER_MEMORY_BARRIER: UInt32 = 44
 comptime TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO: UInt32 = 1000128004
@@ -1269,12 +1324,14 @@ struct CommandRecorder(Movable):
     var cmd_buffer: Int
     var queue_family: UInt32
     var has_sync2: Bool
+    var is_secondary: Bool
     var arena: Int
     var arena_capacity: Int
     var arena_used: Int
     var fn_begin_commands: Int
     var fn_end_commands: Int
     var fn_reset_commands: Int
+    var fn_cmd_execute_commands: Int
     var fn_bind_pipeline: Int
     var fn_bind_descriptor_sets: Int
     var fn_push_constants: Int
@@ -1317,12 +1374,14 @@ struct CommandRecorder(Movable):
         self.cmd_buffer = cmd_buffer
         self.queue_family = queue_family
         self.has_sync2 = has_sync2
+        self.is_secondary = False
         self.arena_capacity = max(4096, arena_bytes)
         self.arena = external_call["calloc", Int](Int(1), self.arena_capacity)
         self.arena_used = 0
         self.fn_begin_commands = 0
         self.fn_end_commands = 0
         self.fn_reset_commands = 0
+        self.fn_cmd_execute_commands = 0
         self.fn_bind_pipeline = 0
         self.fn_bind_descriptor_sets = 0
         self.fn_push_constants = 0
@@ -1359,12 +1418,14 @@ struct CommandRecorder(Movable):
         self.cmd_buffer = existing.cmd_buffer
         self.queue_family = existing.queue_family
         self.has_sync2 = existing.has_sync2
+        self.is_secondary = existing.is_secondary
         self.arena = existing.arena
         self.arena_capacity = existing.arena_capacity
         self.arena_used = existing.arena_used
         self.fn_begin_commands = existing.fn_begin_commands
         self.fn_end_commands = existing.fn_end_commands
         self.fn_reset_commands = existing.fn_reset_commands
+        self.fn_cmd_execute_commands = existing.fn_cmd_execute_commands
         self.fn_bind_pipeline = existing.fn_bind_pipeline
         self.fn_bind_descriptor_sets = existing.fn_bind_descriptor_sets
         self.fn_push_constants = existing.fn_push_constants
@@ -1458,6 +1519,52 @@ struct CommandRecorder(Movable):
         put32(info, TYPE_COMMAND_BUFFER_BEGIN_INFO)
         put32(info + 16, COMMAND_ONE_TIME if one_time else UInt32(0))
         return call2(self.fn_begin_commands, self.cmd_buffer, info) == SUCCESS
+
+    def begin_secondary(
+        mut self,
+        inheritance: CommandBufferInheritanceInfo = CommandBufferInheritanceInfo(),
+        flags: UInt32 = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    ) -> Bool:
+        """Begins recording a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer using this recorder's isolated arena."""
+        self.rewind()
+        self.batch.clear()
+        self.recorded_commands = 0
+        self.is_secondary = True
+        if self.cmd_buffer == 0 or self.fn_begin_commands == 0:
+            return True
+        if self.fn_reset_commands != 0:
+            _ = call2(self.fn_reset_commands, self.cmd_buffer, 0)
+        var inh = self.scratch(56)
+        var info = self.scratch(32)
+        if inh == 0 or info == 0:
+            return False
+        put32(inh, TYPE_COMMAND_BUFFER_INHERITANCE_INFO)
+        put64(inh + 16, inheritance.render_pass)
+        put32(inh + 24, inheritance.subpass)
+        put64(inh + 32, inheritance.framebuffer)
+        put32(inh + 40, inheritance.occlusion_query_enable)
+        put32(inh + 44, inheritance.query_flags)
+        put32(inh + 48, inheritance.pipeline_statistics)
+        put32(info, TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        put32(info + 16, flags)
+        put64(info + 24, inh)
+        return call2(self.fn_begin_commands, self.cmd_buffer, info) == SUCCESS
+
+    def cmd_execute_commands(mut self, secondary_cbs: List[Int]) -> Bool:
+        """Executes recorded secondary command buffers inside this primary command buffer via `vkCmdExecuteCommands`."""
+        var n = len(secondary_cbs)
+        if n <= 0:
+            return True
+        if self.cmd_buffer == 0 or self.fn_cmd_execute_commands == 0:
+            return False
+        var arr = self.scratch(n * 8)
+        if arr == 0:
+            return False
+        for i in range(n):
+            put64(arr + i * 8, secondary_cbs[i])
+        _ = call3(self.fn_cmd_execute_commands, self.cmd_buffer, n, arr)
+        self.recorded_commands += 1
+        return True
 
     def end(mut self) -> Bool:
         if self.batch.total_count() > 0:
@@ -2273,6 +2380,8 @@ struct VulkanGpu(Movable):
     var has_ray_query: Bool
     var has_hdr_metadata: Bool
     var has_device_fault: Bool
+    var has_portability_enumeration: Bool
+    var has_portability_subset: Bool
     var timeline: Int
     # The side queue, for work beside the frames (GPU meshing): a compute-only
     # family if the driver has one, else a second queue of the main family, else
@@ -2346,6 +2455,7 @@ struct VulkanGpu(Movable):
     var fn_begin_commands: Int
     var fn_end_commands: Int
     var fn_reset_commands: Int
+    var fn_cmd_execute_commands: Int
     var fn_bind_pipeline: Int
     var fn_bind_descriptor_sets: Int
     var fn_push_constants: Int
@@ -2385,7 +2495,9 @@ struct VulkanGpu(Movable):
     var barrier_batch: VkBarrierBatch
     var worker_cmd_pools: List[Int]
     var worker_cmd_buffers: List[Int]
+    var worker_secondary_cmd_buffers: List[Int]
     var recorder_pool: List[CommandRecorder]
+    var secondary_recorder_pool: List[CommandRecorder]
     # Per-device cache of `vkGetDeviceProcAddr` results (filled lazily by `device_call`; reset when the device closes).
     var device_call_cache: Dict[String, Int]
     var device_call_cache_device: Int
@@ -2455,6 +2567,8 @@ struct VulkanGpu(Movable):
         self.has_ray_query = False
         self.has_hdr_metadata = False
         self.has_device_fault = False
+        self.has_portability_enumeration = False
+        self.has_portability_subset = False
         self.timeline = 0
         self.side_family = 0
         self.side_index = -1
@@ -2523,6 +2637,7 @@ struct VulkanGpu(Movable):
         self.fn_begin_commands = 0
         self.fn_end_commands = 0
         self.fn_reset_commands = 0
+        self.fn_cmd_execute_commands = 0
         self.fn_bind_pipeline = 0
         self.fn_bind_descriptor_sets = 0
         self.fn_push_constants = 0
@@ -2562,7 +2677,9 @@ struct VulkanGpu(Movable):
         self.barrier_batch = VkBarrierBatch()
         self.worker_cmd_pools = List[Int]()
         self.worker_cmd_buffers = List[Int]()
+        self.worker_secondary_cmd_buffers = List[Int]()
         self.recorder_pool = List[CommandRecorder]()
+        self.secondary_recorder_pool = List[CommandRecorder]()
 
     def __moveinit__(out self, deinit existing: Self):
         self.library = existing.library
@@ -2612,6 +2729,8 @@ struct VulkanGpu(Movable):
         self.has_ray_query = existing.has_ray_query
         self.has_hdr_metadata = existing.has_hdr_metadata
         self.has_device_fault = existing.has_device_fault
+        self.has_portability_enumeration = existing.has_portability_enumeration
+        self.has_portability_subset = existing.has_portability_subset
         self.timeline = existing.timeline
         self.side_family = existing.side_family
         self.side_index = existing.side_index
@@ -2665,6 +2784,7 @@ struct VulkanGpu(Movable):
         self.fn_begin_commands = existing.fn_begin_commands
         self.fn_end_commands = existing.fn_end_commands
         self.fn_reset_commands = existing.fn_reset_commands
+        self.fn_cmd_execute_commands = existing.fn_cmd_execute_commands
         self.fn_bind_pipeline = existing.fn_bind_pipeline
         self.fn_bind_descriptor_sets = existing.fn_bind_descriptor_sets
         self.fn_push_constants = existing.fn_push_constants
@@ -2704,7 +2824,9 @@ struct VulkanGpu(Movable):
         self.barrier_batch = existing.barrier_batch^
         self.worker_cmd_pools = existing.worker_cmd_pools^
         self.worker_cmd_buffers = existing.worker_cmd_buffers^
+        self.worker_secondary_cmd_buffers = existing.worker_secondary_cmd_buffers^
         self.recorder_pool = existing.recorder_pool^
+        self.secondary_recorder_pool = existing.secondary_recorder_pool^
         self.device_call_cache_device = existing.device_call_cache_device
         self.ctrl_ptr = existing.ctrl_ptr
 
@@ -2907,6 +3029,7 @@ struct VulkanGpu(Movable):
         rec.fn_begin_commands = self.fn_begin_commands
         rec.fn_end_commands = self.fn_end_commands
         rec.fn_reset_commands = self.fn_reset_commands
+        rec.fn_cmd_execute_commands = self.fn_cmd_execute_commands
         rec.fn_bind_pipeline = self.fn_bind_pipeline
         rec.fn_bind_descriptor_sets = self.fn_bind_descriptor_sets
         rec.fn_push_constants = self.fn_push_constants
@@ -2945,6 +3068,7 @@ struct VulkanGpu(Movable):
         while len(self.recorder_pool) < target:
             var idx = len(self.recorder_pool)
             var cb = 0
+            var sec_cb = 0
             if self.device != 0:
                 self.rewind()
                 var pinfo = self.scratch(24)
@@ -2958,20 +3082,30 @@ struct VulkanGpu(Movable):
                     var ainfo = self.scratch(32)
                     put32(ainfo, TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
                     put64(ainfo + 16, pool)
-                    put32(ainfo + 24, 0)  # VK_COMMAND_BUFFER_LEVEL_PRIMARY
+                    put32(ainfo + 24, VK_COMMAND_BUFFER_LEVEL_PRIMARY)
                     put32(ainfo + 28, 1)
                     var cslot = self.scratch(8)
                     if call3(self.device_call("vkAllocateCommandBuffers"), self.device, ainfo, cslot) == SUCCESS:
                         cb = get64(cslot)
                     self.worker_cmd_buffers.append(cb)
+                    put32(ainfo + 24, VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+                    put64(cslot, 0)
+                    if call3(self.device_call("vkAllocateCommandBuffers"), self.device, ainfo, cslot) == SUCCESS:
+                        sec_cb = get64(cslot)
+                    self.worker_secondary_cmd_buffers.append(sec_cb)
                 else:
                     self.worker_cmd_pools.append(0)
                     self.worker_cmd_buffers.append(0)
+                    self.worker_secondary_cmd_buffers.append(0)
             else:
                 self.worker_cmd_pools.append(0)
                 self.worker_cmd_buffers.append(0)
+                self.worker_secondary_cmd_buffers.append(0)
             var rec = self.make_command_recorder_raw(cb, self.family, arena_bytes)
             self.recorder_pool.append(rec^)
+            var sec_rec = self.make_command_recorder_raw(sec_cb, self.family, arena_bytes)
+            sec_rec.is_secondary = True
+            self.secondary_recorder_pool.append(sec_rec^)
             _ = idx
         return len(self.recorder_pool) >= target
 
@@ -2988,6 +3122,9 @@ struct VulkanGpu(Movable):
         for i in range(len(self.recorder_pool)):
             self.recorder_pool[i].rewind()
             self.recorder_pool[i].batch.clear()
+        for i in range(len(self.secondary_recorder_pool)):
+            self.secondary_recorder_pool[i].rewind()
+            self.secondary_recorder_pool[i].batch.clear()
 
     def reset_worker_command_pool_slot(mut self, slot: Int):
         """Resets a single per-frame worker `VkCommandPool` slot safely without disturbing other in-flight frames."""
@@ -3002,6 +3139,9 @@ struct VulkanGpu(Movable):
         if slot < len(self.recorder_pool):
             self.recorder_pool[slot].rewind()
             self.recorder_pool[slot].batch.clear()
+        if slot < len(self.secondary_recorder_pool):
+            self.secondary_recorder_pool[slot].rewind()
+            self.secondary_recorder_pool[slot].batch.clear()
 
     def end_commands(mut self, slot: Int) -> Bool:
         """Ends recording on `command_buffers[slot]` so it can be batched into `submit_cmd_buffers2_timeline`."""
@@ -3060,6 +3200,7 @@ struct VulkanGpu(Movable):
         self.recorder_pool[slot].fn_begin_commands = self.fn_begin_commands
         self.recorder_pool[slot].fn_end_commands = self.fn_end_commands
         self.recorder_pool[slot].fn_reset_commands = self.fn_reset_commands
+        self.recorder_pool[slot].fn_cmd_execute_commands = self.fn_cmd_execute_commands
         self.recorder_pool[slot].fn_bind_pipeline = self.fn_bind_pipeline
         self.recorder_pool[slot].fn_bind_descriptor_sets = self.fn_bind_descriptor_sets
         self.recorder_pool[slot].fn_push_constants = self.fn_push_constants
@@ -3089,6 +3230,132 @@ struct VulkanGpu(Movable):
             unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(slot))
         )
 
+    def pooled_secondary_worker_recorder(mut self, worker_slot: Int) -> Pointer[CommandRecorder, MutAnyOrigin]:
+        """Returns a reusable pooled `CommandRecorder` bound to `worker_secondary_cmd_buffers[worker_slot]`
+        (`VK_COMMAND_BUFFER_LEVEL_SECONDARY`) with its own isolated scratch arena & per-worker `VkCommandPool`."""
+        var slot = max(0, worker_slot)
+        var need = slot + 1
+        if len(self.secondary_recorder_pool) < need or len(self.worker_secondary_cmd_buffers) < need:
+            _ = self.ensure_worker_command_pools(need)
+        var cb = self.worker_secondary_cmd_buffers[slot] if slot < len(self.worker_secondary_cmd_buffers) else 0
+        self.secondary_recorder_pool[slot].rebind(cb, self.family)
+        self.secondary_recorder_pool[slot].is_secondary = True
+        self.secondary_recorder_pool[slot].has_sync2 = self.has_sync2
+        self.secondary_recorder_pool[slot].fn_begin_commands = self.fn_begin_commands
+        self.secondary_recorder_pool[slot].fn_end_commands = self.fn_end_commands
+        self.secondary_recorder_pool[slot].fn_reset_commands = self.fn_reset_commands
+        self.secondary_recorder_pool[slot].fn_cmd_execute_commands = self.fn_cmd_execute_commands
+        self.secondary_recorder_pool[slot].fn_bind_pipeline = self.fn_bind_pipeline
+        self.secondary_recorder_pool[slot].fn_bind_descriptor_sets = self.fn_bind_descriptor_sets
+        self.secondary_recorder_pool[slot].fn_push_constants = self.fn_push_constants
+        self.secondary_recorder_pool[slot].fn_dispatch = self.fn_dispatch
+        self.secondary_recorder_pool[slot].fn_dispatch_indirect = self.fn_dispatch_indirect
+        self.secondary_recorder_pool[slot].fn_pipeline_barrier = self.fn_pipeline_barrier
+        self.secondary_recorder_pool[slot].fn_pipeline_barrier2 = self.fn_pipeline_barrier2
+        self.secondary_recorder_pool[slot].fn_copy_buffer = self.fn_copy_buffer
+        self.secondary_recorder_pool[slot].fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+        self.secondary_recorder_pool[slot].fn_cmd_draw = self.fn_cmd_draw
+        self.secondary_recorder_pool[slot].fn_cmd_draw_indexed = self.fn_cmd_draw_indexed
+        self.secondary_recorder_pool[slot].fn_cmd_bind_index_buffer = self.fn_cmd_bind_index_buffer
+        self.secondary_recorder_pool[slot].fn_cmd_bind_vertex_buffers = self.fn_cmd_bind_vertex_buffers
+        self.secondary_recorder_pool[slot].fn_cmd_set_viewport = self.fn_cmd_set_viewport
+        self.secondary_recorder_pool[slot].fn_cmd_set_scissor = self.fn_cmd_set_scissor
+        self.secondary_recorder_pool[slot].fn_reset_command_pool = self.fn_reset_command_pool
+        self.secondary_recorder_pool[slot].fn_begin_rendering = self.fn_begin_rendering
+        self.secondary_recorder_pool[slot].fn_end_rendering = self.fn_end_rendering
+        self.secondary_recorder_pool[slot].fn_draw_indirect = self.fn_draw_indirect
+        self.secondary_recorder_pool[slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
+        self.secondary_recorder_pool[slot].fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
+        self.secondary_recorder_pool[slot].fn_draw_indirect_count = self.fn_draw_indirect_count
+        self.secondary_recorder_pool[slot].fn_write_timestamp = self.fn_write_timestamp
+        self.secondary_recorder_pool[slot].fn_copy_buffer_to_image = self.fn_copy_buffer_to_image
+        self.secondary_recorder_pool[slot].query_pool = self.query_pool
+        return Pointer[CommandRecorder, MutAnyOrigin](
+            unsafe_from_address=Int(self.secondary_recorder_pool.unsafe_ptr().unsafe_offset(slot))
+        )
+
+    def allocate_secondary_command_buffer(mut self, pool: Int = 0) -> Int:
+        """Allocates a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer from `pool` (default `self.command_pool`)."""
+        var target_pool = pool if pool != 0 else self.command_pool
+        if self.device == 0 or target_pool == 0:
+            return 0
+        var saved = self.mark()
+        var info = self.scratch(32)
+        put32(info, TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+        put64(info + 16, target_pool)
+        put32(info + 24, VK_COMMAND_BUFFER_LEVEL_SECONDARY)
+        put32(info + 28, UInt32(1))
+        var slot = self.scratch(8)
+        var ok = self.check(
+            call3(self.device_call("vkAllocateCommandBuffers"), self.device, info, slot),
+            "vkAllocateCommandBuffers(secondary)",
+        )
+        var cb = get64(slot) if ok else 0
+        self.reset_to(saved)
+        return cb
+
+    def begin_secondary_command_buffer(
+        mut self,
+        cmd_buffer: Int,
+        inheritance: CommandBufferInheritanceInfo = CommandBufferInheritanceInfo(),
+        flags: UInt32 = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    ) -> Bool:
+        """Begins recording a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer with `VkCommandBufferInheritanceInfo`."""
+        if self.device == 0 or cmd_buffer == 0 or self.fn_begin_commands == 0:
+            return False
+        if self.fn_reset_commands != 0:
+            _ = call2(self.fn_reset_commands, cmd_buffer, 0)
+        var saved = self.mark()
+        var inh = self.scratch(56)
+        put32(inh, TYPE_COMMAND_BUFFER_INHERITANCE_INFO)
+        put64(inh + 16, inheritance.render_pass)
+        put32(inh + 24, inheritance.subpass)
+        put64(inh + 32, inheritance.framebuffer)
+        put32(inh + 40, inheritance.occlusion_query_enable)
+        put32(inh + 44, inheritance.query_flags)
+        put32(inh + 48, inheritance.pipeline_statistics)
+        var info = self.scratch(32)
+        put32(info, TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        put32(info + 16, flags)
+        put64(info + 24, inh)
+        var ok = self.check(call2(self.fn_begin_commands, cmd_buffer, info), "vkBeginCommandBuffer(secondary)")
+        self.reset_to(saved)
+        return ok
+
+    def end_secondary_command_buffer(mut self, cmd_buffer: Int) -> Bool:
+        """Ends recording a `VK_COMMAND_BUFFER_LEVEL_SECONDARY` command buffer."""
+        if self.device == 0 or cmd_buffer == 0 or self.fn_end_commands == 0:
+            return False
+        return self.check(call1(self.fn_end_commands, cmd_buffer), "vkEndCommandBuffer(secondary)")
+
+    def cmd_execute_commands_raw(mut self, primary_cb: Int, secondary_cbs: List[Int]) -> Bool:
+        """Records `vkCmdExecuteCommands` into raw `primary_cb` handle."""
+        var n = len(secondary_cbs)
+        if n <= 0:
+            return True
+        if self.device == 0 or primary_cb == 0:
+            return False
+        var fn_exec = (
+            self.fn_cmd_execute_commands
+            if self.fn_cmd_execute_commands != 0
+            else self.device_call("vkCmdExecuteCommands")
+        )
+        if fn_exec == 0:
+            return False
+        var saved = self.mark()
+        var arr = self.scratch(n * 8)
+        for i in range(n):
+            put64(arr + i * 8, secondary_cbs[i])
+        _ = call3(fn_exec, primary_cb, n, arr)
+        self.reset_to(saved)
+        return True
+
+    def cmd_execute_commands(mut self, primary_slot: Int, secondary_cbs: List[Int]) -> Bool:
+        """Records `vkCmdExecuteCommands` into `self.command_buffers[primary_slot]`."""
+        if primary_slot < 0 or primary_slot >= len(self.command_buffers):
+            return False
+        return self.cmd_execute_commands_raw(self.command_buffers[primary_slot], secondary_cbs)
+
     def pooled_recorder_for_frame(mut self, frame: Int, worker_slot: Int = 0) -> Pointer[CommandRecorder, MutAnyOrigin]:
         """Returns a reusable pooled `CommandRecorder` rebound to `self.command_buffers[frame]` (zero calloc/free!)."""
         var need = max(1, worker_slot + 1)
@@ -3100,6 +3367,7 @@ struct VulkanGpu(Movable):
         self.recorder_pool[worker_slot].fn_begin_commands = self.fn_begin_commands
         self.recorder_pool[worker_slot].fn_end_commands = self.fn_end_commands
         self.recorder_pool[worker_slot].fn_reset_commands = self.fn_reset_commands
+        self.recorder_pool[worker_slot].fn_cmd_execute_commands = self.fn_cmd_execute_commands
         self.recorder_pool[worker_slot].fn_bind_pipeline = self.fn_bind_pipeline
         self.recorder_pool[worker_slot].fn_bind_descriptor_sets = self.fn_bind_descriptor_sets
         self.recorder_pool[worker_slot].fn_push_constants = self.fn_push_constants
@@ -3517,6 +3785,12 @@ struct VulkanGpu(Movable):
             extensions.append("VK_EXT_direct_mode_display")
             extensions.append("VK_EXT_acquire_drm_display")
             self.has_display_surface = True
+        # MoltenVK / Apple portability enumeration (`VK_KHR_portability_enumeration` + `VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR`)
+        var port_res = moltenvk_instance_create_flags(offered)
+        var instance_create_flags: UInt32 = port_res[0]
+        if port_res[1]:
+            extensions.append(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
+            self.has_portability_enumeration = True
         var layers = List[String]()
         var checked = validate or env_flag("FLINT_VULKAN_VALIDATION") or env_flag("FLINT_VK_VALIDATE")
         if checked:
@@ -3532,6 +3806,7 @@ struct VulkanGpu(Movable):
         put32(application + 44, API_VERSION_1_3)
         var info = self.scratch(64)
         put32(info, TYPE_INSTANCE_CREATE_INFO)
+        put32(info + 16, instance_create_flags)
         put64(info + 24, application)
         put32(info + 32, UInt32(len(layers)))
         put64(info + 40, self.name_list(layers))
@@ -3659,6 +3934,9 @@ struct VulkanGpu(Movable):
     def create_device(mut self) -> Bool:
         var offered = self.device_extensions()
         var extensions = List[String]()
+        if moltenvk_should_enable_portability_subset(offered):
+            extensions.append(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)
+            self.has_portability_subset = True
         if "VK_KHR_external_memory_fd" in offered:
             extensions.append("VK_KHR_external_memory_fd")
             self.has_external_memory_fd = True
@@ -3879,6 +4157,7 @@ struct VulkanGpu(Movable):
         self.fn_begin_commands = self.device_call("vkBeginCommandBuffer")
         self.fn_end_commands = self.device_call("vkEndCommandBuffer")
         self.fn_reset_commands = self.device_call("vkResetCommandBuffer")
+        self.fn_cmd_execute_commands = self.device_call("vkCmdExecuteCommands")
         self.fn_bind_pipeline = self.device_call("vkCmdBindPipeline")
         self.fn_bind_descriptor_sets = self.device_call("vkCmdBindDescriptorSets")
         self.fn_push_constants = self.device_call("vkCmdPushConstants")
@@ -6660,7 +6939,9 @@ struct VulkanGpu(Movable):
                     _ = call3(fn_destroy_pool, self.device, wp, 0)
             self.worker_cmd_pools.clear()
             self.worker_cmd_buffers.clear()
+            self.worker_secondary_cmd_buffers.clear()
             self.recorder_pool.clear()
+            self.secondary_recorder_pool.clear()
             if self.timeline != 0:
                 _ = call3(self.device_call("vkDestroySemaphore"), self.device, self.timeline, 0)
             for h_idx in range(len(self.aliased_heaps)):
