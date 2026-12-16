@@ -149,7 +149,7 @@ from flint.net.coop_oplog import (
     encode_transform_payload,
     make_coop_editor_id,
 )
-from flint.net.crypto import AeadKey, ReplayWindow64, constant_time_eq, sha512, zeroize_bytes
+from flint.net.crypto import AeadKey, ReplayWindow64, constant_time_eq, sha256, sha512, zeroize_bytes
 from flint.net.hub import NetHub
 from flint.net.plugin import (
     NET_MODE_CLIENT,
@@ -260,10 +260,25 @@ from flint.net.voip import (
     VoipJitterBuffer,
     encode_voice_frame_opus,
 )
+from flint.net.p256 import (
+    P256_PUBLIC_BYTES,
+    P256_SCALAR_BYTES,
+    p256_ecdh,
+    p256_ecdsa_sign_der,
+    p256_ecdsa_verify_der,
+    p256_generate_private,
+    p256_public_key,
+    p256_rfc6979_nonce,
+    p256_validate_point,
+)
 from flint.net.ws_transport import (
     DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256,
+    DTLS_FRAG_COMPLETE,
+    DTLS_FRAG_ERROR,
+    DTLS_FRAG_INCOMPLETE,
     DTLS_HS_CLIENT_KEY_EXCHANGE,
     DTLS_HS_SERVER_KEY_EXCHANGE,
+    DTLS_MAX_FRAG_MSG_BYTES,
     DTLS_RECORD_HEADER_BYTES,
     DataChannelFrame,
     DtlsReplayWindow,
@@ -278,17 +293,22 @@ from flint.net.ws_transport import (
     TLS_CONTENT_HANDSHAKE,
     TLS_GROUP_SECP256R1,
     TLS_GROUP_X25519,
+    TLS_HS_CERTIFICATE,
     TLS_SIG_ECDSA_SECP256R1_SHA256,
     Tls13Session,
     WS_OP_BINARY,
     WS_OP_TEXT,
     WebBridgeGateway,
     WebRtcTransportSession,
+    _DtlsFragReassembler,
     _der_wrap_tlv,
     _dtls_build_handshake_msg,
+    _dtls_fragment_handshake_msg,
     _dtls_wrap_plain_record,
     dtls_unwrap_record,
     dtls_wrap_record,
+    extract_x509_p256_pubkey,
+    extract_x509_tbs_and_signature,
     verify_x509_hostname,
     WsTransport,
     extract_x509_ed25519_pubkey,
@@ -5572,6 +5592,208 @@ def test_pod3_v25_adversarial_regressions_w3() raises:
     print("[PASS] Pod 3 v25 Adversarial Regressions W3: DTLS P-256 Fail-Closed/Fingerprint/CCS/Flight4/Replay/X509-Subject + SCTP Per-Ch SSN/Gap/Wrap/Cap/VTag/Backoff/SACK + LagComp Static-Only")
 
 
+def _v29_hex_to_bytes(hex_str: String) -> List[UInt8]:
+    var sb = hex_str.as_bytes()
+    var n = len(sb) // 2
+    var out = List[UInt8](capacity=n)
+    @always_inline
+    def _nib(c: UInt8) -> UInt8:
+        if c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
+            return c - UInt8(ord("0"))
+        if c >= UInt8(ord("a")) and c <= UInt8(ord("f")):
+            return c - UInt8(ord("a")) + UInt8(10)
+        return c - UInt8(ord("A")) + UInt8(10)
+    for i in range(n):
+        out.append((_nib(sb[2 * i]) << 4) | _nib(sb[2 * i + 1]))
+    return out^
+
+
+def test_r6_v29_p256_ecdh_ecdsa_dtls_and_frag_reassembly() raises:
+    # 1. NIST P-256 Generator G: 1 * G == 0x04 || Gx || Gy
+    var priv_one = _v29_hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000001")
+    var expected_G = _v29_hex_to_bytes(
+        "04"
+        + "6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296"
+        + "4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5"
+    )
+    var pub_G = p256_public_key(priv_one)
+    assert_equal(len(pub_G), P256_PUBLIC_BYTES)
+    assert_true(constant_time_eq(pub_G, expected_G), "1 * G must equal exact NIST P-256 generator G")
+    assert_true(p256_validate_point(pub_G))
+
+    # Reject invalid scalars (0 and n)
+    var priv_zero = _v29_hex_to_bytes("0000000000000000000000000000000000000000000000000000000000000000")
+    var priv_n = _v29_hex_to_bytes("FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551")
+    assert_equal(len(p256_public_key(priv_zero)), 0, "priv == 0 must be rejected")
+    assert_equal(len(p256_public_key(priv_n)), 0, "priv == n must be rejected")
+
+    # 2. Known RFC 5903 Section 8.1 NIST P-256 ECDH test vector
+    var d_i = _v29_hex_to_bytes("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433")
+    var q_i_exp = _v29_hex_to_bytes(
+        "04"
+        + "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C3772581180"
+        + "5271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3"
+    )
+    var d_r = _v29_hex_to_bytes("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53")
+    var q_r_exp = _v29_hex_to_bytes(
+        "04"
+        + "D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF63"
+        + "56FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB"
+    )
+    var z_exp = _v29_hex_to_bytes("D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE")
+
+    var q_i = p256_public_key(d_i)
+    var q_r = p256_public_key(d_r)
+    assert_true(constant_time_eq(q_i, q_i_exp), "RFC 5903 initiator P-256 public key mismatch")
+    assert_true(constant_time_eq(q_r, q_r_exp), "RFC 5903 responder P-256 public key mismatch")
+    var ecdh_ir = p256_ecdh(d_i, q_r)
+    var ecdh_ri = p256_ecdh(d_r, q_i)
+    assert_true(ecdh_ir[0] and constant_time_eq(ecdh_ir[1], z_exp), "RFC 5903 P-256 ECDH (I->R) mismatch")
+    assert_true(ecdh_ri[0] and constant_time_eq(ecdh_ri[1], z_exp), "RFC 5903 P-256 ECDH (R->I) mismatch")
+
+    # 3. Invalid off-curve point & out-of-range coordinate rejection
+    var bad_pt = q_r.copy()
+    bad_pt[64] ^= UInt8(0x01)
+    assert_false(p256_validate_point(bad_pt), "Off-curve point must be rejected")
+    assert_false(p256_ecdh(d_i, bad_pt)[0], "p256_ecdh must reject off-curve peer public key")
+    var oob_pt = _v29_hex_to_bytes(
+        "04"
+        + "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        + "0000000000000000000000000000000000000000000000000000000000000001"
+    )
+    assert_false(p256_validate_point(oob_pt), "Coordinate >= p must be rejected")
+    var zero_pt = List[UInt8](length=65, fill=UInt8(0))
+    zero_pt[0] = UInt8(0x04)
+    assert_false(p256_validate_point(zero_pt), "Point (0, 0) is not on P-256 and must be rejected")
+
+    # 4. RFC 6979 A.2.5 P-256 ECDSA-SHA256 sign/verify + 1-bit tamper rejection
+    var d_ecdsa = _v29_hex_to_bytes("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721")
+    var u_pub_exp = _v29_hex_to_bytes(
+        "04"
+        + "60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6"
+        + "7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299"
+    )
+    var u_pub = p256_public_key(d_ecdsa)
+    assert_true(constant_time_eq(u_pub, u_pub_exp), "RFC 6979 A.2.5 public key mismatch")
+    var h_sample = sha256(_bytes_from_str("sample"))
+    var k_exp = _v29_hex_to_bytes("A6E3C57DD01ABE90086538398355DD4C3B17AA873382B0F24D6129493D8AAD60")
+    var k_rfc6979 = p256_rfc6979_nonce(d_ecdsa, h_sample)
+    assert_true(constant_time_eq(k_rfc6979, k_exp), "RFC 6979 deterministic nonce k must match Appendix A.2.5")
+
+    var sig_explicit = p256_ecdsa_sign_der(d_ecdsa, h_sample, k_exp)
+    var sig_rfc6979 = p256_ecdsa_sign_der(d_ecdsa, h_sample)
+    assert_true(len(sig_explicit) >= 68 and sig_explicit[0] == UInt8(0x30))
+    assert_true(constant_time_eq(sig_explicit, sig_rfc6979), "Explicit k and RFC 6979 DER sigs must match")
+    assert_true(p256_ecdsa_verify_der(u_pub, h_sample, sig_explicit), "Valid P-256 ECDSA DER sig must verify")
+
+    # 1-bit tamper on message digest, DER signature, trailing byte, and wrong public key
+    var h_tamper = h_sample.copy()
+    h_tamper[15] ^= UInt8(0x01)
+    assert_false(p256_ecdsa_verify_der(u_pub, h_tamper, sig_explicit), "1-bit digest tamper must fail verify")
+    var sig_tamper = sig_explicit.copy()
+    sig_tamper[len(sig_tamper) - 1] ^= UInt8(0x01)
+    assert_false(p256_ecdsa_verify_der(u_pub, h_sample, sig_tamper), "1-bit sig tamper must fail verify")
+    var sig_trailing = sig_explicit.copy()
+    sig_trailing.append(UInt8(0x00))
+    assert_false(p256_ecdsa_verify_der(u_pub, h_sample, sig_trailing), "Trailing garbage in DER sig must fail")
+    assert_false(p256_ecdsa_verify_der(q_i, h_sample, sig_explicit), "Wrong P-256 public key must fail verify")
+    assert_false(p256_ecdsa_verify_der(bad_pt, h_sample, sig_explicit), "Off-curve public key must fail verify")
+
+    # 5. End-to-end DTLS 1.2 0xC02B + P-256 ECDHE (0x0017) + ECDSA-SHA256 (0x0403) + fragmented Certificate (> MTU, out-of-order!)
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 6300)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 6301)
+    var p_srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    var p_cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    # Force certificate fragmentation into many RFC 6347 fragments (simulating browser cert > MTU)
+    p_srv.dtls_max_hs_frag_bytes = 48
+    var p256_fp = p_srv.cert_fingerprint_sha256()
+    p_cli.set_expected_sdp_fingerprint(p256_fp)
+
+    # Verify the self-signed X.509 P-256 certificate mathematically!
+    var cert_parts = extract_x509_tbs_and_signature(p_srv.dtls_p256_cert_der)
+    var cert_pk = extract_x509_p256_pubkey(p_srv.dtls_p256_cert_der)
+    assert_true(cert_parts[0] and cert_pk[0], "X.509 P-256 cert DER & SPKI extraction must succeed")
+    assert_true(
+        p256_ecdsa_verify_der(cert_pk[1], sha256(cert_parts[1]), cert_parts[2]),
+        "Self-signed X.509 P-256 certificate ECDSA-SHA256 signature must verify",
+    )
+
+    var f1 = p_cli.build_dtls_client_hello()
+    var f2 = p_srv.handle_dtls_record(f1, ep_c)
+    assert_true(f2[0] and len(f2[1]) > 0)
+    var f3 = p_cli.handle_dtls_record(f2[1], ep_s)
+    assert_true(f3[0] and len(f3[1]) > 0)
+    var f4 = p_srv.handle_dtls_record(f3[1], ep_c)
+    assert_true(f4[0] and len(f4[1]) > 0)
+    assert_equal(p_srv.dtls_negotiated_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+    assert_equal(p_srv.dtls_negotiated_group, TLS_GROUP_SECP256R1)
+    assert_equal(p_srv.dtls_negotiated_sig_alg, TLS_SIG_ECDSA_SECP256R1_SHA256)
+
+    # Split Flight 4 into individual DTLS records: [0]=SH, [1..n-3]=Cert fragments, [n-2]=SKE, [n-1]=SHD
+    var f4_recs = _pod3_split_dtls_records(f4[1])
+    var n_recs = len(f4_recs)
+    assert_true(n_recs >= 7, "Certificate > dtls_max_hs_frag_bytes must be split into multiple RFC 6347 fragments")
+    # Deliver ServerHello first
+    assert_true(p_cli.handle_dtls_record(f4_recs[0], ep_s)[0])
+    # Deliver Certificate fragments OUT OF ORDER (reverse order) + duplicate first fragment!
+    for fi in range(n_recs - 3, 0, -1):
+        var r_frag = p_cli.handle_dtls_record(f4_recs[fi], ep_s)
+        assert_true(r_frag[0], "Out-of-order DTLS certificate fragment must buffer/reassemble cleanly")
+    assert_true(p_cli.dtls_saw_cert, "Client must reassemble fragmented Certificate")
+    assert_true(p_cli.dtls_frag_reassembler.fragments_reassembled >= 1)
+    # Deliver SKE (real P-256 point + real ECDSA-SHA256 verify!) and SHD -> emits Flight 5
+    assert_true(p_cli.handle_dtls_record(f4_recs[n_recs - 2], ep_s)[0])
+    var f5 = p_cli.handle_dtls_record(f4_recs[n_recs - 1], ep_s)
+    assert_true(f5[0] and len(f5[1]) > 0)
+    assert_equal(p_cli.dtls_negotiated_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+    assert_equal(p_cli.dtls_negotiated_group, TLS_GROUP_SECP256R1)
+    assert_equal(p_cli.dtls_negotiated_sig_alg, TLS_SIG_ECDSA_SECP256R1_SHA256)
+
+    # Server processes Flight 5 (65B P-256 CKE + p256_ecdh + CCS + AES-128-GCM ClientFinished) -> Flight 6
+    var f6 = p_srv.handle_dtls_record(f5[1], ep_c)
+    assert_true(f6[0] and p_srv.dtls.handshake_complete)
+    assert_true(p_cli.handle_dtls_record(f6[1], ep_s)[0] and p_cli.dtls.handshake_complete)
+
+    # Bidirectional AES-128-GCM encrypted WebRTC SCTP DataChannel exchange over P-256 session!
+    var msg_c2s = p_cli.seal_data_channel_frame(channel_id=1, payload=_bytes_from_str("hello-p256-webrtc"), ordered=True, reliable=True)
+    assert_true(msg_c2s[0])
+    var rx_c2s = p_srv.handle_application_record(msg_c2s[1])
+    assert_true(rx_c2s[0] and constant_time_eq(rx_c2s[1].payload, _bytes_from_str("hello-p256-webrtc")))
+    var msg_s2c = p_srv.seal_data_channel_frame(channel_id=1, payload=_bytes_from_str("ack-p256-aesgcm"), ordered=True, reliable=True)
+    assert_true(msg_s2c[0])
+    var rx_s2c = p_cli.handle_application_record(msg_s2c[1])
+    assert_true(rx_s2c[0] and constant_time_eq(rx_s2c[1].payload, _bytes_from_str("ack-p256-aesgcm")))
+
+    # 6. Adversarial _DtlsFragReassembler checks (conflicting overlap & >16 KiB DoS rejection)
+    var reasm = _DtlsFragReassembler()
+    var sample_body = List[UInt8](length=120, fill=UInt8(0x5A))
+    var frags = _dtls_fragment_handshake_msg(TLS_HS_CERTIFICATE, UInt16(1), sample_body, max_frag_len=40)
+    assert_equal(len(frags), 3)
+    assert_equal(reasm.feed(frags[0])[0], DTLS_FRAG_INCOMPLETE)
+    # Tamper a byte in a duplicate of fragment 0 -> conflicting overlap must return DTLS_FRAG_ERROR!
+    var bad_overlap = frags[0].copy()
+    bad_overlap[14] ^= UInt8(0xFF)
+    assert_equal(reasm.feed(bad_overlap)[0], DTLS_FRAG_ERROR)
+    # Oversized total_len > DTLS_MAX_FRAG_MSG_BYTES must return DTLS_FRAG_ERROR!
+    var big_hdr = List[UInt8](length=16, fill=UInt8(0))
+    big_hdr[0] = TLS_HS_CERTIFICATE
+    var over_len = DTLS_MAX_FRAG_MSG_BYTES + 1
+    big_hdr[1] = UInt8((over_len >> 16) & 0xFF)
+    big_hdr[2] = UInt8((over_len >> 8) & 0xFF)
+    big_hdr[3] = UInt8(over_len & 0xFF)
+    big_hdr[11] = UInt8(4)
+    assert_equal(reasm.feed(big_hdr)[0], DTLS_FRAG_ERROR)
+
+    # NetTransportResource.attach_p256_webrtc_server helper check
+    var tr_p256 = NetTransportResource()
+    var p_idx = tr_p256.attach_p256_webrtc_server("p256-ice")
+    assert_equal(p_idx, 0)
+    assert_true(tr_p256.webrtc_sessions[0].dtls_use_p256_cert)
+    assert_equal(tr_p256.webrtc_sessions[0].dtls_preferred_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+
+    print("[PASS] Round 6 v29 W3: Pure-Mojo NIST P-256 (Generator G, RFC 5903 ECDH, RFC 6979 ECDSA-SHA256, Off-Curve/Tamper Reject) + DTLS 1.2 0xC02B P-256 Handshake + Out-of-Order Fragmented Certificate Reassembly")
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -5616,4 +5838,5 @@ def main() raises:
     test_pod3_tls13_dtls12_sctp_netplugin_lagcomp()
     print("[PASS] Pod 3 Cutover: TLS 1.3 Pin/CA/SAN Fail-Closed + DTLS 1.2 Fingerprint/ServerFinished/0xC02B/Multi-Pkt/RTX + SCTP Multi-Chunk/SACK/Ordered + NetPlugin/Prediction/Rollback + LagComp OBB/Callback")
     test_pod3_v25_adversarial_regressions_w3()
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_r6_v29_p256_ecdh_ecdsa_dtls_and_frag_reassembly()
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25/R6-V29 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

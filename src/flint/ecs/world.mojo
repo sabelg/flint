@@ -112,7 +112,7 @@ struct RelationEdge(Copyable, ImplicitlyCopyable, Movable):
     var alive: Bool
 
 comptime WORLD_BLOB_TAG: UInt32 = 0x32534345  # "ECS2"
-comptime WORLD_BLOB_VERSION: Int = 3
+comptime WORLD_BLOB_VERSION: Int = 4  # v4: persists live ECS `(source, relation_id, target)` relation edges
 
 # Dynamic process-local ECS runtime page (64x64B per-worker implicit order table)
 comptime _ECS_RT_CTRL_KEY: StaticString = "FLINT_ECS_RT_CTRL"
@@ -4676,7 +4676,21 @@ struct World(Movable):
                 else:
                     sh = mix64(sh ^ fast_hash64(sset.data_ptr, scnt * info.byte_size))
             sparse_acc ^= mix64(sh)
-        return mix64(h ^ sparse_acc)
+        var out_h = mix64(h ^ sparse_acc)
+        var rel_count = UInt64(0)
+        var rel_acc = UInt64(0)
+        for ri in range(len(self._rel_edges)):
+            ref edge = self._rel_edges[ri]
+            if edge.alive and self.is_alive(edge.source) and self.is_alive(edge.target):
+                var eh = mix64(edge.source.to_bits() ^ UInt64(0x52454C4544474531))
+                eh = mix64(eh ^ edge.relation_id)
+                eh = mix64(eh ^ mix64(edge.target.to_bits()))
+                eh = mix64(eh ^ (UInt64(0xC45CA0E1) if edge.cascade_despawn else UInt64(0)))
+                rel_acc ^= eh
+                rel_count += 1
+        if rel_count > 0:
+            out_h = mix64(out_h ^ mix64(rel_count ^ UInt64(0x52454C434E543031)) ^ rel_acc)
+        return out_h
 
     def copy_for_reload(self) raises -> Self:
         """In-process checkpoint using registered copy constructors, including non-serialized components."""
@@ -4939,6 +4953,37 @@ struct World(Movable):
                 else:
                     out.u8(WORLD_COL_MODE_RAW)
                     out.write_bytes_raw(sset.data_ptr, scnt * info.byte_size)
+
+        # v4: Deterministically serialize live ECS `(source, relation_id, target)` edges in sorted order
+        var live_rels = List[RelationEdge](capacity=len(self._rel_edges))
+        for ri in range(len(self._rel_edges)):
+            var edge = self._rel_edges[ri]
+            if edge.alive and self.is_alive(edge.source) and self.is_alive(edge.target):
+                live_rels.append(edge)
+        # Canonical ascending order by `(source.to_bits(), relation_id, target.to_bits())`
+        for i in range(1, len(live_rels)):
+            var key = live_rels[i]
+            var ks = key.source.to_bits()
+            var kr = key.relation_id
+            var kt = key.target.to_bits()
+            var j = i - 1
+            while j >= 0:
+                var cs = live_rels[j].source.to_bits()
+                var cr = live_rels[j].relation_id
+                var ct = live_rels[j].target.to_bits()
+                if cs > ks or (cs == ks and (cr > kr or (cr == kr and ct > kt))):
+                    live_rels[j + 1] = live_rels[j]
+                    j -= 1
+                else:
+                    break
+            live_rels[j + 1] = key
+        out.integer(len(live_rels))
+        for ri in range(len(live_rels)):
+            var edge = live_rels[ri]
+            out.u64(edge.source.to_bits())
+            out.u64(edge.relation_id)
+            out.u64(edge.target.to_bits())
+            out.boolean(edge.cascade_despawn)
         out.end()
 
     def _abort_partial_chunk(
@@ -5049,7 +5094,7 @@ struct World(Movable):
         """Restores `World` from a `snapshot_blob` buffer (`<0.2 ms`), remapping component IDs by
         `COMPONENT_ID` hash and staging all data before mutating `self` so any error leaves `self` untouched."""
         var blob_ver = reader.enter(WORLD_BLOB_TAG, WORLD_BLOB_VERSION)
-        if blob_ver != WORLD_BLOB_VERSION:
+        if blob_ver != 3 and blob_ver != WORLD_BLOB_VERSION:
             raise Error("World.restore_blob: unsupported ECS2 blob version " + String(blob_ver))
         var saved_tick = reader.u32()
         var saved_live = reader.integer()
@@ -5490,6 +5535,78 @@ struct World(Movable):
             staged_sparse.append(sset^)
             staged_sparse_sidx.append(sidx)
 
+        # v4: Stage live ECS relation edges (v3 blobs cleanly restore with empty relations)
+        var staged_rel_edges = List[RelationEdge]()
+        var staged_rel_by_source = Dict[UInt64, List[Int]]()
+        var staged_rel_by_target = Dict[UInt64, List[Int]]()
+        if blob_ver >= 4:
+            var num_rels = reader.integer()
+            if num_rels < 0 or reader.failed or not _blob_fits(reader, num_rels, 25):
+                self._drop_staged_state(staged_archetypes, staged_sparse)
+                raise Error("World.restore_blob: corrupted ECS2 relation edge count")
+            staged_rel_edges.reserve(num_rels)
+            for _ in range(num_rels):
+                var src_bits = reader.u64()
+                var rel_id = reader.u64()
+                var dst_bits = reader.u64()
+                var cascade = reader.boolean()
+                if reader.failed:
+                    self._drop_staged_state(staged_archetypes, staged_sparse)
+                    raise Error("World.restore_blob: truncated ECS2 relation edges")
+                var src_e = Entity.from_bits(src_bits)
+                var dst_e = Entity.from_bits(dst_bits)
+                var sidx_e = Int(src_e.index)
+                var didx_e = Int(dst_e.index)
+                if (
+                    sidx_e < 0
+                    or sidx_e >= len(staged_entities)
+                    or not staged_entities[sidx_e].alive
+                    or staged_entities[sidx_e].generation != src_e.generation
+                    or didx_e < 0
+                    or didx_e >= len(staged_entities)
+                    or not staged_entities[didx_e].alive
+                    or staged_entities[didx_e].generation != dst_e.generation
+                ):
+                    self._drop_staged_state(staged_archetypes, staged_sparse)
+                    raise Error(
+                        "World.restore_blob: relation edge names a dead, stale, or out-of-range entity"
+                    )
+                # Deduplicate identical `(source, relation_id, target)` triples cleanly
+                var dup_idx = -1
+                var s_opt = staged_rel_by_source.get(src_bits)
+                if s_opt:
+                    ref slst = s_opt.value()
+                    for k in range(len(slst)):
+                        var ei = slst[k]
+                        if (
+                            staged_rel_edges[ei].relation_id == rel_id
+                            and staged_rel_edges[ei].target == dst_e
+                        ):
+                            dup_idx = ei
+                            break
+                if dup_idx >= 0:
+                    staged_rel_edges[dup_idx].cascade_despawn = cascade
+                    continue
+                var eidx = len(staged_rel_edges)
+                staged_rel_edges.append(RelationEdge(src_e, rel_id, dst_e, cascade, True))
+                if s_opt:
+                    var nl = s_opt.value().copy()
+                    nl.append(eidx)
+                    staged_rel_by_source[src_bits] = nl^
+                else:
+                    var nl = List[Int](capacity=4)
+                    nl.append(eidx)
+                    staged_rel_by_source[src_bits] = nl^
+                var t_opt = staged_rel_by_target.get(dst_bits)
+                if t_opt:
+                    var tl = t_opt.value().copy()
+                    tl.append(eidx)
+                    staged_rel_by_target[dst_bits] = tl^
+                else:
+                    var tl = List[Int](capacity=4)
+                    tl.append(eidx)
+                    staged_rel_by_target[dst_bits] = tl^
+
         try:
             reader.leave()
         except err:
@@ -5507,6 +5624,9 @@ struct World(Movable):
         self.free_indices = staged_free^
         self.archetypes = staged_archetypes^
         self.component_unknown_fields = staged_comp_unknown^
+        self._rel_edges = staged_rel_edges^
+        self._rel_by_source = staged_rel_by_source^
+        self._rel_by_target = staged_rel_by_target^
         self._rebuild_archetype_indices()
         self.query_cache.invalidate_all()
         for i in range(len(staged_sparse)):

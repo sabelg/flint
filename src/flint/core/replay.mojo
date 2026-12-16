@@ -461,3 +461,349 @@ def is_crash_tick(checks: List[UInt64]) -> Bool:
         if value != 0:
             return False
     return len(checks) > 0
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Replay Bisect Verifier (`World.state_checksum()` + `PhysicsWorld`)
+# ---------------------------------------------------------------------------
+
+comptime REPLAY_DELTA_NONE: UInt32 = 0
+comptime REPLAY_DELTA_ECS: UInt32 = 1 << 0
+comptime REPLAY_DELTA_PHYSICS: UInt32 = 1 << 1
+comptime REPLAY_DELTA_AI: UInt32 = 1 << 2
+comptime REPLAY_DELTA_AUDIO: UInt32 = 1 << 3
+comptime REPLAY_DELTA_TICK_INDEX: UInt32 = 1 << 4
+comptime REPLAY_DELTA_LENGTH: UInt32 = 1 << 5
+
+
+@always_inline
+def _replay_mix64(x: UInt64) -> UInt64:
+    var z = x + UInt64(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+
+
+def compute_replay_tick_combined_hash(
+    tick: Int,
+    ecs_checksum: UInt64,
+    physics_checksum: UInt64,
+    ai_checksum: UInt64 = 0,
+    audio_checksum: UInt64 = 0,
+) -> UInt64:
+    """Computes a deterministic non-zero 64-bit combined fingerprint for one simulation tick."""
+    var h = _replay_mix64(UInt64(tick) ^ UInt64(0x52504C5954434B31))
+    h = _replay_mix64(h ^ _replay_mix64(ecs_checksum ^ UInt64(0xEC500001EC500001)))
+    h = _replay_mix64(h ^ _replay_mix64(physics_checksum ^ UInt64(0x5048595300000002)))
+    if ai_checksum != 0:
+        h = _replay_mix64(h ^ _replay_mix64(ai_checksum ^ UInt64(0x41495F5359530003)))
+    if audio_checksum != 0:
+        h = _replay_mix64(h ^ _replay_mix64(audio_checksum ^ UInt64(0x415544494F5F0004)))
+    return h if h != 0 else UInt64(1)
+
+
+@fieldwise_init
+struct ReplayTickChecksum(Copyable, ImplicitlyCopyable, Movable):
+    """Per-tick deterministic checksum entry capturing `World.state_checksum()` + `PhysicsWorld`
+    + optional subsystem hashes and a running prefix `cumulative_checksum` for O(log N) bisect."""
+    var tick: Int
+    var ecs_checksum: UInt64
+    var physics_checksum: UInt64
+    var ai_checksum: UInt64
+    var audio_checksum: UInt64
+    var combined_checksum: UInt64
+    var cumulative_checksum: UInt64
+
+    def __init__(
+        out self,
+        tick: Int,
+        ecs_checksum: UInt64,
+        physics_checksum: UInt64 = 0,
+        ai_checksum: UInt64 = 0,
+        audio_checksum: UInt64 = 0,
+        cumulative_checksum: UInt64 = 0,
+    ):
+        self.tick = tick
+        self.ecs_checksum = ecs_checksum
+        self.physics_checksum = physics_checksum
+        self.ai_checksum = ai_checksum
+        self.audio_checksum = audio_checksum
+        self.combined_checksum = compute_replay_tick_combined_hash(
+            tick, ecs_checksum, physics_checksum, ai_checksum, audio_checksum
+        )
+        self.cumulative_checksum = cumulative_checksum
+
+
+@always_inline
+def _replay_step_prefix(prev_prefix: UInt64, entry: ReplayTickChecksum) -> UInt64:
+    var h = _replay_mix64(prev_prefix ^ UInt64(entry.tick))
+    h = _replay_mix64(h ^ entry.combined_checksum)
+    return h if h != 0 else UInt64(1)
+
+
+struct ReplayTickTrace(Copyable, Movable):
+    """Ordered per-tick simulation checksum trace with automatic running prefix hashes
+    for O(log N) deterministic replay divergence bisection."""
+    var entries: List[ReplayTickChecksum]
+    var _prefix_hash: UInt64
+
+    def __init__(out self, capacity: Int = 64):
+        self.entries = List[ReplayTickChecksum](capacity=max(0, capacity))
+        self._prefix_hash = UInt64(0x52504C5954524143)
+
+    def __init__(out self, *, copy: Self):
+        self.entries = copy.entries.copy()
+        self._prefix_hash = copy._prefix_hash
+
+    def __len__(self) -> Int:
+        return len(self.entries)
+
+    def clear(mut self):
+        self.entries.clear()
+        self._prefix_hash = UInt64(0x52504C5954524143)
+
+    def append_tick(
+        mut self,
+        tick: Int,
+        ecs_checksum: UInt64,
+        physics_checksum: UInt64 = 0,
+        ai_checksum: UInt64 = 0,
+        audio_checksum: UInt64 = 0,
+    ):
+        var entry = ReplayTickChecksum(
+            tick, ecs_checksum, physics_checksum, ai_checksum, audio_checksum, UInt64(0)
+        )
+        self._prefix_hash = _replay_step_prefix(self._prefix_hash, entry)
+        entry.cumulative_checksum = self._prefix_hash
+        self.entries.append(entry)
+
+
+@fieldwise_init
+struct ReplayDivergenceReport(Copyable, Movable):
+    """Diagnostic result from `bisect_replay_divergence`, identifying the exact first divergent
+    tick and subsystem delta mask (`ecs`, `physics`, `ai`, `audio`, `tick_index`, `length`)."""
+    var deterministic: Bool
+    var first_divergent_index: Int
+    var first_divergent_tick: Int
+    var ticks_compared: Int
+    var bisect_steps: Int
+    var subsystem_mask: UInt32
+    var subsystem_delta: String
+    var ecs_hash_a: UInt64
+    var ecs_hash_b: UInt64
+    var physics_hash_a: UInt64
+    var physics_hash_b: UInt64
+    var combined_hash_a: UInt64
+    var combined_hash_b: UInt64
+    var summary: String
+
+    def __init__(out self):
+        self.deterministic = True
+        self.first_divergent_index = -1
+        self.first_divergent_tick = -1
+        self.ticks_compared = 0
+        self.bisect_steps = 0
+        self.subsystem_mask = REPLAY_DELTA_NONE
+        self.subsystem_delta = String("none")
+        self.ecs_hash_a = 0
+        self.ecs_hash_b = 0
+        self.physics_hash_a = 0
+        self.physics_hash_b = 0
+        self.combined_hash_a = 0
+        self.combined_hash_b = 0
+        self.summary = String("deterministic")
+
+
+def _replay_delta_name(mask: UInt32) -> String:
+    if mask == REPLAY_DELTA_NONE:
+        return String("none")
+    var out = String("")
+    if (mask & REPLAY_DELTA_ECS) != 0:
+        out += "ecs"
+    if (mask & REPLAY_DELTA_PHYSICS) != 0:
+        if out.byte_length() > 0:
+            out += "+"
+        out += "physics"
+    if (mask & REPLAY_DELTA_AI) != 0:
+        if out.byte_length() > 0:
+            out += "+"
+        out += "ai"
+    if (mask & REPLAY_DELTA_AUDIO) != 0:
+        if out.byte_length() > 0:
+            out += "+"
+        out += "audio"
+    if (mask & REPLAY_DELTA_TICK_INDEX) != 0:
+        if out.byte_length() > 0:
+            out += "+"
+        out += "tick_index"
+    if (mask & REPLAY_DELTA_LENGTH) != 0:
+        if out.byte_length() > 0:
+            out += "+"
+        out += "length"
+    return out
+
+
+@always_inline
+def _replay_entries_equal(a: ReplayTickChecksum, b: ReplayTickChecksum) -> Bool:
+    return (
+        a.tick == b.tick
+        and a.ecs_checksum == b.ecs_checksum
+        and a.physics_checksum == b.physics_checksum
+        and a.ai_checksum == b.ai_checksum
+        and a.audio_checksum == b.audio_checksum
+        and a.combined_checksum == b.combined_checksum
+    )
+
+
+def _replay_entry_delta_mask(a: ReplayTickChecksum, b: ReplayTickChecksum) -> UInt32:
+    var mask = REPLAY_DELTA_NONE
+    if a.tick != b.tick:
+        mask |= REPLAY_DELTA_TICK_INDEX
+    if a.ecs_checksum != b.ecs_checksum:
+        mask |= REPLAY_DELTA_ECS
+    if a.physics_checksum != b.physics_checksum:
+        mask |= REPLAY_DELTA_PHYSICS
+    if a.ai_checksum != b.ai_checksum:
+        mask |= REPLAY_DELTA_AI
+    if a.audio_checksum != b.audio_checksum:
+        mask |= REPLAY_DELTA_AUDIO
+    return mask
+
+
+def bisect_replay_divergence(
+    trace_a: List[ReplayTickChecksum],
+    trace_b: List[ReplayTickChecksum],
+) -> ReplayDivergenceReport:
+    """Binary-searches two per-tick `World.state_checksum()` + `PhysicsWorld` checksum traces
+    to pinpoint the exact first divergent tick and subsystem delta in O(log N) steps when
+    running `cumulative_checksum` prefixes are present (computing prefixes on demand otherwise)."""
+    var na = len(trace_a)
+    var nb = len(trace_b)
+    var n = min(na, nb)
+    var rep = ReplayDivergenceReport()
+    rep.ticks_compared = n
+
+    if n == 0:
+        if na == nb:
+            rep.summary = String("deterministic (0 ticks)")
+            return rep^
+        rep.deterministic = False
+        rep.first_divergent_index = 0
+        rep.first_divergent_tick = trace_a[0].tick if na > 0 else trace_b[0].tick
+        rep.subsystem_mask = REPLAY_DELTA_LENGTH
+        rep.subsystem_delta = _replay_delta_name(rep.subsystem_mask)
+        rep.summary = (
+            "diverged at index 0 (length mismatch: "
+            + String(na)
+            + " vs "
+            + String(nb)
+            + ")"
+        )
+        return rep^
+
+    # Use precomputed running prefix hashes when present (O(log N) zero-copy bisect);
+    # otherwise build prefix arrays once so binary search remains exact even for transient glitches.
+    var has_prefixes = (
+        trace_a[0].cumulative_checksum != 0
+        and trace_b[0].cumulative_checksum != 0
+        and trace_a[n - 1].cumulative_checksum != 0
+        and trace_b[n - 1].cumulative_checksum != 0
+    )
+    var pref_a = List[UInt64]()
+    var pref_b = List[UInt64]()
+    if not has_prefixes:
+        pref_a.reserve(n)
+        pref_b.reserve(n)
+        var pa = UInt64(0x52504C5954524143)
+        var pb = UInt64(0x52504C5954524143)
+        for i in range(n):
+            pa = _replay_step_prefix(pa, trace_a[i])
+            pb = _replay_step_prefix(pb, trace_b[i])
+            pref_a.append(pa)
+            pref_b.append(pb)
+
+    rep.bisect_steps = 1
+    var last_ha = trace_a[n - 1].cumulative_checksum if has_prefixes else pref_a[n - 1]
+    var last_hb = trace_b[n - 1].cumulative_checksum if has_prefixes else pref_b[n - 1]
+    if last_ha == last_hb and _replay_entries_equal(trace_a[n - 1], trace_b[n - 1]):
+        if na == nb:
+            rep.summary = "deterministic (" + String(n) + " ticks verified)"
+            return rep^
+        rep.deterministic = False
+        rep.first_divergent_index = n
+        rep.first_divergent_tick = trace_a[n].tick if na > n else trace_b[n].tick
+        rep.subsystem_mask = REPLAY_DELTA_LENGTH
+        rep.subsystem_delta = _replay_delta_name(rep.subsystem_mask)
+        rep.summary = (
+            "diverged at index "
+            + String(n)
+            + " (length mismatch: "
+            + String(na)
+            + " vs "
+            + String(nb)
+            + ")"
+        )
+        return rep^
+
+    var lo = 0
+    var hi = n - 1
+    while lo < hi:
+        var mid = lo + ((hi - lo) >> 1)
+        rep.bisect_steps += 1
+        var ha = trace_a[mid].cumulative_checksum if has_prefixes else pref_a[mid]
+        var hb = trace_b[mid].cumulative_checksum if has_prefixes else pref_b[mid]
+        if ha == hb and _replay_entries_equal(trace_a[mid], trace_b[mid]):
+            lo = mid + 1
+        else:
+            hi = mid
+
+    var a_ent = trace_a[lo]
+    var b_ent = trace_b[lo]
+    rep.deterministic = False
+    rep.first_divergent_index = lo
+    rep.first_divergent_tick = a_ent.tick
+    rep.subsystem_mask = _replay_entry_delta_mask(a_ent, b_ent)
+    rep.subsystem_delta = _replay_delta_name(rep.subsystem_mask)
+    rep.ecs_hash_a = a_ent.ecs_checksum
+    rep.ecs_hash_b = b_ent.ecs_checksum
+    rep.physics_hash_a = a_ent.physics_checksum
+    rep.physics_hash_b = b_ent.physics_checksum
+    rep.combined_hash_a = a_ent.combined_checksum
+    rep.combined_hash_b = b_ent.combined_checksum
+    rep.summary = (
+        "diverged at tick "
+        + String(rep.first_divergent_tick)
+        + " (index "
+        + String(lo)
+        + ", delta="
+        + rep.subsystem_delta
+        + ", bisect_steps="
+        + String(rep.bisect_steps)
+        + ")"
+    )
+    return rep^
+
+
+def bisect_replay_divergence(
+    trace_a: ReplayTickTrace,
+    trace_b: ReplayTickTrace,
+) -> ReplayDivergenceReport:
+    """Binary-searches two `ReplayTickTrace` histories in O(log N) steps to locate the exact
+    first divergent tick and subsystem delta."""
+    return bisect_replay_divergence(trace_a.entries, trace_b.entries)
+
+
+def verify_deterministic_replay_traces(
+    trace_a: List[ReplayTickChecksum],
+    trace_b: List[ReplayTickChecksum],
+) -> Bool:
+    """Returns True iff both per-tick replay traces are 100% bit-identical across every tick and subsystem."""
+    return bisect_replay_divergence(trace_a, trace_b).deterministic
+
+
+def verify_deterministic_replay_traces(
+    trace_a: ReplayTickTrace,
+    trace_b: ReplayTickTrace,
+) -> Bool:
+    """Returns True iff both `ReplayTickTrace` histories are 100% bit-identical across every tick and subsystem."""
+    return bisect_replay_divergence(trace_a.entries, trace_b.entries).deterministic

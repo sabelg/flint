@@ -39,6 +39,16 @@ from flint.net.kex import (
     x25519,
     x25519_public_key,
 )
+from flint.net.p256 import (
+    P256_PUBLIC_BYTES,
+    P256_SCALAR_BYTES,
+    p256_ecdh,
+    p256_ecdsa_sign_der,
+    p256_ecdsa_verify_der,
+    p256_generate_private,
+    p256_public_key,
+    p256_validate_point,
+)
 from flint.net.relay import (
     RELAY_FLAG_DATA,
     RELAY_FLAG_REGISTER,
@@ -2357,6 +2367,198 @@ def extract_x509_ed25519_pubkey(cert_der: List[UInt8]) -> Tuple[Bool, List[UInt8
     return (False, List[UInt8]())
 
 
+def build_x509_p256_cert_der(
+    p256_priv: List[UInt8], common_name: String = String("flint.local")
+) -> List[UInt8]:
+    """Builds a self-signed RFC 5480 / RFC 5758 X.509 v3 DER certificate with NIST P-256
+    (`prime256v1`, OID `1.2.840.10045.3.1.7`) SPKI and `ecdsa-with-SHA256` (`1.2.840.10045.4.3.2`) signature."""
+    var pub = p256_public_key(p256_priv)
+    if len(pub) != P256_PUBLIC_BYTES:
+        return List[UInt8]()
+
+    # Signature AlgorithmIdentifier: ecdsa-with-SHA256 (OID 1.2.840.10045.4.3.2 = 06 08 2A 86 48 CE 3D 04 03 02)
+    var sig_alg_body = List[UInt8](capacity=10)
+    sig_alg_body.append(UInt8(0x06)); sig_alg_body.append(UInt8(0x08))
+    sig_alg_body.append(UInt8(0x2A)); sig_alg_body.append(UInt8(0x86))
+    sig_alg_body.append(UInt8(0x48)); sig_alg_body.append(UInt8(0xCE))
+    sig_alg_body.append(UInt8(0x3D)); sig_alg_body.append(UInt8(0x04))
+    sig_alg_body.append(UInt8(0x03)); sig_alg_body.append(UInt8(0x02))
+    var sig_alg_id = _der_wrap_tlv(UInt8(0x30), sig_alg_body)
+
+    # SPKI AlgorithmIdentifier: SEQUENCE { OID id-ecPublicKey (1.2.840.10045.2.1), OID prime256v1 (1.2.840.10045.3.1.7) }
+    var ec_alg_body = List[UInt8](capacity=19)
+    ec_alg_body.append(UInt8(0x06)); ec_alg_body.append(UInt8(0x07))
+    ec_alg_body.append(UInt8(0x2A)); ec_alg_body.append(UInt8(0x86))
+    ec_alg_body.append(UInt8(0x48)); ec_alg_body.append(UInt8(0xCE))
+    ec_alg_body.append(UInt8(0x3D)); ec_alg_body.append(UInt8(0x02))
+    ec_alg_body.append(UInt8(0x01))
+    ec_alg_body.append(UInt8(0x06)); ec_alg_body.append(UInt8(0x08))
+    ec_alg_body.append(UInt8(0x2A)); ec_alg_body.append(UInt8(0x86))
+    ec_alg_body.append(UInt8(0x48)); ec_alg_body.append(UInt8(0xCE))
+    ec_alg_body.append(UInt8(0x3D)); ec_alg_body.append(UInt8(0x03))
+    ec_alg_body.append(UInt8(0x01)); ec_alg_body.append(UInt8(0x07))
+    var ec_alg_id = _der_wrap_tlv(UInt8(0x30), ec_alg_body)
+
+    # SubjectPublicKeyInfo: SEQUENCE { ec_alg_id, BIT STRING (0x00 || 65B uncompressed P-256 point) }
+    var spki_bits_body = List[UInt8](capacity=1 + P256_PUBLIC_BYTES)
+    spki_bits_body.append(UInt8(0x00))
+    for i in range(len(pub)):
+        spki_bits_body.append(pub[i])
+    var spki_bits = _der_wrap_tlv(UInt8(0x03), spki_bits_body)
+    var spki_body = List[UInt8](capacity=len(ec_alg_id) + len(spki_bits))
+    for i in range(len(ec_alg_id)):
+        spki_body.append(ec_alg_id[i])
+    for i in range(len(spki_bits)):
+        spki_body.append(spki_bits[i])
+    var spki = _der_wrap_tlv(UInt8(0x30), spki_body)
+
+    # Name: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String cn } } }
+    var cn_bytes = List[UInt8](capacity=common_name.byte_length())
+    for i in range(common_name.byte_length()):
+        cn_bytes.append(common_name.as_bytes()[i])
+    var cn_utf8 = _der_wrap_tlv(UInt8(0x0C), cn_bytes)
+    var atv_body = List[UInt8]()
+    atv_body.append(UInt8(0x06)); atv_body.append(UInt8(0x03))
+    atv_body.append(UInt8(0x55)); atv_body.append(UInt8(0x04)); atv_body.append(UInt8(0x03))
+    for i in range(len(cn_utf8)):
+        atv_body.append(cn_utf8[i])
+    var rdn = _der_wrap_tlv(UInt8(0x31), _der_wrap_tlv(UInt8(0x30), atv_body))
+    var name_der = _der_wrap_tlv(UInt8(0x30), rdn)
+
+    # Validity: UTCTime 20250101000000Z .. 20350101000000Z
+    var t0_s = String("250101000000Z")
+    var t1_s = String("350101000000Z")
+    var t0_b = List[UInt8]()
+    var t1_b = List[UInt8]()
+    for i in range(t0_s.byte_length()):
+        t0_b.append(t0_s.as_bytes()[i])
+    for i in range(t1_s.byte_length()):
+        t1_b.append(t1_s.as_bytes()[i])
+    var val_body = List[UInt8]()
+    var t0_der = _der_wrap_tlv(UInt8(0x17), t0_b)
+    var t1_der = _der_wrap_tlv(UInt8(0x17), t1_b)
+    for i in range(len(t0_der)):
+        val_body.append(t0_der[i])
+    for i in range(len(t1_der)):
+        val_body.append(t1_der[i])
+    var validity = _der_wrap_tlv(UInt8(0x30), val_body)
+
+    # TBSCertificate
+    var tbs_body = List[UInt8](capacity=220)
+    var v3_int = List[UInt8]()
+    v3_int.append(UInt8(0x02)); v3_int.append(UInt8(0x01)); v3_int.append(UInt8(0x02))
+    var ver_tag = _der_wrap_tlv(UInt8(0xA0), v3_int)
+    for i in range(len(ver_tag)):
+        tbs_body.append(ver_tag[i])
+    tbs_body.append(UInt8(0x02)); tbs_body.append(UInt8(0x01)); tbs_body.append(UInt8(0x02))
+    for i in range(len(sig_alg_id)):
+        tbs_body.append(sig_alg_id[i])
+    for i in range(len(name_der)):
+        tbs_body.append(name_der[i])
+    for i in range(len(validity)):
+        tbs_body.append(validity[i])
+    for i in range(len(name_der)):
+        tbs_body.append(name_der[i])
+    for i in range(len(spki)):
+        tbs_body.append(spki[i])
+    var tbs_der = _der_wrap_tlv(UInt8(0x30), tbs_body)
+
+    # Sign SHA-256(TBSCertificate) with P-256 ECDSA (RFC 6979 deterministic)
+    var sig = p256_ecdsa_sign_der(p256_priv, sha256(tbs_der))
+    if len(sig) == 0:
+        return List[UInt8]()
+    var sig_bits_body = List[UInt8](capacity=1 + len(sig))
+    sig_bits_body.append(UInt8(0x00))
+    for i in range(len(sig)):
+        sig_bits_body.append(sig[i])
+    var sig_bits = _der_wrap_tlv(UInt8(0x03), sig_bits_body)
+
+    var cert_body = List[UInt8](capacity=len(tbs_der) + len(sig_alg_id) + len(sig_bits))
+    for i in range(len(tbs_der)):
+        cert_body.append(tbs_der[i])
+    for i in range(len(sig_alg_id)):
+        cert_body.append(sig_alg_id[i])
+    for i in range(len(sig_bits)):
+        cert_body.append(sig_bits[i])
+    return _der_wrap_tlv(UInt8(0x30), cert_body)
+
+
+def extract_x509_p256_pubkey(cert_der: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
+    """Extracts and validates the 65-byte uncompressed NIST P-256 (`prime256v1`) public key
+    from an X.509 DER certificate's SubjectPublicKeyInfo."""
+    var outer = _der_read_tlv(cert_der, 0)
+    if not outer[0] or outer[1] != UInt8(0x30):
+        return (False, List[UInt8]())
+    var tbs = _der_read_tlv(cert_der, outer[2])
+    if not tbs[0] or tbs[1] != UInt8(0x30):
+        return (False, List[UInt8]())
+    var cur = tbs[2]
+    var tbs_end = tbs[4]
+    # Optional [0] EXPLICIT version
+    if cur < tbs_end and cert_der[cur] == UInt8(0xA0):
+        var ver_tlv = _der_read_tlv(cert_der, cur)
+        if not ver_tlv[0] or ver_tlv[4] > tbs_end:
+            return (False, List[UInt8]())
+        cur = ver_tlv[4]
+    # Skip serialNumber, signatureAlg, issuer, validity, subject (5 TLVs)
+    for _ in range(5):
+        var t = _der_read_tlv(cert_der, cur)
+        if not t[0] or t[4] > tbs_end:
+            return (False, List[UInt8]())
+        cur = t[4]
+    # subjectPublicKeyInfo SEQUENCE { AlgorithmIdentifier, BIT STRING }
+    var spki = _der_read_tlv(cert_der, cur)
+    if not spki[0] or spki[1] != UInt8(0x30) or spki[4] > tbs_end:
+        return (False, List[UInt8]())
+    var alg = _der_read_tlv(cert_der, spki[2])
+    if not alg[0] or alg[1] != UInt8(0x30) or alg[4] > spki[4]:
+        return (False, List[UInt8]())
+    var oid1 = _der_read_tlv(cert_der, alg[2])
+    var oid2 = _der_read_tlv(cert_der, oid1[4])
+    if (
+        not oid1[0]
+        or oid1[1] != UInt8(0x06)
+        or oid1[3] != 7
+        or not oid2[0]
+        or oid2[1] != UInt8(0x06)
+        or oid2[3] != 8
+    ):
+        return (False, List[UInt8]())
+    # Verify OID 1.2.840.10045.2.1 (id-ecPublicKey) & OID 1.2.840.10045.3.1.7 (prime256v1)
+    if (
+        cert_der[oid1[2]] != UInt8(0x2A)
+        or cert_der[oid1[2] + 1] != UInt8(0x86)
+        or cert_der[oid1[2] + 2] != UInt8(0x48)
+        or cert_der[oid1[2] + 3] != UInt8(0xCE)
+        or cert_der[oid1[2] + 4] != UInt8(0x3D)
+        or cert_der[oid1[2] + 5] != UInt8(0x02)
+        or cert_der[oid1[2] + 6] != UInt8(0x01)
+        or cert_der[oid2[2]] != UInt8(0x2A)
+        or cert_der[oid2[2] + 1] != UInt8(0x86)
+        or cert_der[oid2[2] + 2] != UInt8(0x48)
+        or cert_der[oid2[2] + 3] != UInt8(0xCE)
+        or cert_der[oid2[2] + 4] != UInt8(0x3D)
+        or cert_der[oid2[2] + 5] != UInt8(0x03)
+        or cert_der[oid2[2] + 6] != UInt8(0x01)
+        or cert_der[oid2[2] + 7] != UInt8(0x07)
+    ):
+        return (False, List[UInt8]())
+    var bits = _der_read_tlv(cert_der, alg[4])
+    if (
+        not bits[0]
+        or bits[1] != UInt8(0x03)
+        or bits[3] != 1 + P256_PUBLIC_BYTES
+        or cert_der[bits[2]] != UInt8(0x00)
+    ):
+        return (False, List[UInt8]())
+    var pub = List[UInt8](capacity=P256_PUBLIC_BYTES)
+    for i in range(P256_PUBLIC_BYTES):
+        pub.append(cert_der[bits[2] + 1 + i])
+    if not p256_validate_point(pub):
+        return (False, List[UInt8]())
+    return (True, pub^)
+
+
 def _der_read_tlv(data: List[UInt8], off: Int) -> Tuple[Bool, UInt8, Int, Int, Int]:
     """Reads an ASN.1 DER TLV starting at `off`, returning `(ok, tag, val_off, val_len, next_off)`."""
     if off < 0 or off + 2 > len(data):
@@ -4389,7 +4591,7 @@ def _dtls_wrap_handshake_epoch0(
 def _dtls_parse_handshake_msg(
     payload: List[UInt8],
 ) -> Tuple[Bool, UInt8, UInt16, List[UInt8]]:
-    """Parses a 12-byte RFC 6347 §4.2.2 DTLS handshake header + body."""
+    """Parses a 12-byte RFC 6347 §4.2.2 unfragmented DTLS handshake header + body."""
     if len(payload) < DTLS_HANDSHAKE_HEADER_BYTES:
         return (False, UInt8(0), UInt16(0), List[UInt8]())
     var msg_type = payload[0]
@@ -4407,6 +4609,181 @@ def _dtls_parse_handshake_msg(
     for i in range(frag_len):
         body.append(payload[DTLS_HANDSHAKE_HEADER_BYTES + i])
     return (True, msg_type, msg_seq, body^)
+
+
+comptime DTLS_FRAG_ERROR: Int = 0
+comptime DTLS_FRAG_INCOMPLETE: Int = 1
+comptime DTLS_FRAG_COMPLETE: Int = 2
+comptime DTLS_MAX_FRAG_SLOTS: Int = 8
+comptime DTLS_MAX_FRAG_MSG_BYTES: Int = 16384
+
+
+def _dtls_fragment_handshake_msg(
+    msg_type: UInt8,
+    msg_seq: UInt16,
+    body: List[UInt8],
+    max_frag_len: Int = 1152,
+) -> List[List[UInt8]]:
+    """Splits a DTLS 1.2 handshake message body into RFC 6347 §4.2.3 fragments `<= max_frag_len`."""
+    var frags = List[List[UInt8]]()
+    var total_len = len(body)
+    var chunk_cap = max(16, max_frag_len)
+    if total_len == 0 or total_len <= chunk_cap:
+        frags.append(_dtls_build_handshake_msg(msg_type, msg_seq, body))
+        return frags^
+    var off = 0
+    while off < total_len:
+        var flen = min(chunk_cap, total_len - off)
+        var out = List[UInt8](capacity=DTLS_HANDSHAKE_HEADER_BYTES + flen)
+        out.append(msg_type)
+        _tls_put_u24_be(out, total_len)
+        _tls_put_u16_be(out, msg_seq)
+        _tls_put_u24_be(out, off)
+        _tls_put_u24_be(out, flen)
+        for i in range(flen):
+            out.append(body[off + i])
+        frags.append(out^)
+        off += flen
+    return frags^
+
+
+struct _DtlsFragSlot(Copyable, Movable):
+    var active: Bool
+    var msg_type: UInt8
+    var msg_seq: UInt16
+    var total_len: Int
+    var buf: List[UInt8]
+    var received: List[Bool]
+    var received_count: Int
+
+    def __init__(out self):
+        self.active = False
+        self.msg_type = 0
+        self.msg_seq = 0
+        self.total_len = 0
+        self.buf = List[UInt8]()
+        self.received = List[Bool]()
+        self.received_count = 0
+
+    def __init__(out self, *, copy: Self):
+        self.active = copy.active
+        self.msg_type = copy.msg_type
+        self.msg_seq = copy.msg_seq
+        self.total_len = copy.total_len
+        self.buf = copy.buf.copy()
+        self.received = copy.received.copy()
+        self.received_count = copy.received_count
+
+    def reset(mut self):
+        self.active = False
+        self.msg_type = 0
+        self.msg_seq = 0
+        self.total_len = 0
+        self.buf.clear()
+        self.received.clear()
+        self.received_count = 0
+
+
+struct _DtlsFragReassembler(Copyable, Movable):
+    """RFC 6347 §4.2.3/4.2.6 DTLS handshake fragment reassembly buffer supporting out-of-order,
+    duplicate, and overlapping fragments for real browser certificates > MTU (bounded to 16 KiB)."""
+    var slots: List[_DtlsFragSlot]
+    var fragments_reassembled: Int
+
+    def __init__(out self):
+        self.slots = List[_DtlsFragSlot](capacity=DTLS_MAX_FRAG_SLOTS)
+        for _ in range(DTLS_MAX_FRAG_SLOTS):
+            self.slots.append(_DtlsFragSlot())
+        self.fragments_reassembled = 0
+
+    def __init__(out self, *, copy: Self):
+        self.slots = copy.slots.copy()
+        self.fragments_reassembled = copy.fragments_reassembled
+
+    def reset(mut self):
+        for i in range(len(self.slots)):
+            self.slots[i].reset()
+
+    def feed(
+        mut self, payload: List[UInt8]
+    ) -> Tuple[Int, UInt8, UInt16, List[UInt8], List[UInt8]]:
+        """Ingests a DTLS handshake payload (fragmented or complete).
+        Returns `(status, msg_type, msg_seq, body, canonical_unfragmented_hs_bytes)`."""
+        if len(payload) < DTLS_HANDSHAKE_HEADER_BYTES:
+            return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+        var msg_type = payload[0]
+        var total_len = _tls_get_u24_be(payload, 1)
+        var msg_seq = _tls_get_u16_be(payload, 4)
+        var frag_off = _tls_get_u24_be(payload, 6)
+        var frag_len = _tls_get_u24_be(payload, 9)
+        if (
+            total_len > DTLS_MAX_FRAG_MSG_BYTES
+            or frag_off < 0
+            or frag_len < 0
+            or frag_off + frag_len > total_len
+            or DTLS_HANDSHAKE_HEADER_BYTES + frag_len > len(payload)
+        ):
+            return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+
+        # Fast path: single unfragmented handshake message
+        if frag_off == 0 and frag_len == total_len:
+            var body = List[UInt8](capacity=frag_len)
+            for i in range(frag_len):
+                body.append(payload[DTLS_HANDSHAKE_HEADER_BYTES + i])
+            var canonical = _dtls_build_handshake_msg(msg_type, msg_seq, body)
+            return (DTLS_FRAG_COMPLETE, msg_type, msg_seq, body^, canonical^)
+
+        # Reject zero-length fragment when total_len > 0 (prevents infinite stall)
+        if frag_len == 0:
+            return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+
+        var slot_idx = -1
+        var free_idx = -1
+        for i in range(len(self.slots)):
+            if self.slots[i].active and self.slots[i].msg_seq == msg_seq:
+                slot_idx = i
+                break
+            if not self.slots[i].active and free_idx < 0:
+                free_idx = i
+
+        if slot_idx >= 0:
+            if (
+                self.slots[slot_idx].msg_type != msg_type
+                or self.slots[slot_idx].total_len != total_len
+            ):
+                return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+        else:
+            if free_idx < 0:
+                return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+            slot_idx = free_idx
+            self.slots[slot_idx].active = True
+            self.slots[slot_idx].msg_type = msg_type
+            self.slots[slot_idx].msg_seq = msg_seq
+            self.slots[slot_idx].total_len = total_len
+            self.slots[slot_idx].buf = List[UInt8](length=total_len, fill=UInt8(0))
+            self.slots[slot_idx].received = List[Bool](length=total_len, fill=False)
+            self.slots[slot_idx].received_count = 0
+
+        for i in range(frag_len):
+            var dst_i = frag_off + i
+            var b = payload[DTLS_HANDSHAKE_HEADER_BYTES + i]
+            if not self.slots[slot_idx].received[dst_i]:
+                self.slots[slot_idx].buf[dst_i] = b
+                self.slots[slot_idx].received[dst_i] = True
+                self.slots[slot_idx].received_count += 1
+            elif self.slots[slot_idx].buf[dst_i] != b:
+                # Conflicting overlapping fragment byte: fail closed!
+                self.slots[slot_idx].reset()
+                return (DTLS_FRAG_ERROR, UInt8(0), UInt16(0), List[UInt8](), List[UInt8]())
+
+        if self.slots[slot_idx].received_count == total_len:
+            var body = self.slots[slot_idx].buf.copy()
+            var canonical = _dtls_build_handshake_msg(msg_type, msg_seq, body)
+            self.slots[slot_idx].reset()
+            self.fragments_reassembled += 1
+            return (DTLS_FRAG_COMPLETE, msg_type, msg_seq, body^, canonical^)
+
+        return (DTLS_FRAG_INCOMPLETE, msg_type, msg_seq, List[UInt8](), List[UInt8]())
 
 
 def _dtls_append_bytes(mut dst: List[UInt8], src: List[UInt8]):
@@ -4512,8 +4889,9 @@ def _sctp_ssn_gt(a: UInt16, b: UInt16) -> Bool:
 
 
 struct WebRtcTransportSession(Movable):
-    """Pure-Mojo WebRTC ICE-Lite + RFC 6347 DTLS 1.2 (HVR + ECDHE X25519 + Ed25519 + 0xCCA9/0xC02B +
-    mandatory SDP SHA-256 fingerprint pin + multi-packet flights + flight retransmission timer + 64-pkt anti-replay)
+    """Pure-Mojo WebRTC ICE-Lite + RFC 6347 DTLS 1.2 (HVR + ECDHE P-256/X25519 + ECDSA-SHA256/Ed25519 +
+    0xC02B/0xCCA9 + RFC 6347 handshake fragment reassembly + mandatory SDP SHA-256 fingerprint pin +
+    multi-packet flights + flight retransmission timer + 64-pkt anti-replay)
     + RFC 4960/3758 multi-chunk bundled SCTP/DCEP with SACK retransmit queue, RFC 1982 serial arithmetic, & bounded ordered RX buffer."""
     var ice_ufrag: String
     var ice_pwd: List[UInt8]
@@ -4534,15 +4912,24 @@ struct WebRtcTransportSession(Movable):
     var dtls_server_random: List[UInt8]
     var dtls_x25519_priv: List[UInt8]
     var dtls_x25519_pub: List[UInt8]
+    var dtls_p256_cert_priv: List[UInt8]
+    var dtls_p256_cert_der: List[UInt8]
+    var dtls_p256_eph_priv: List[UInt8]
+    var dtls_p256_eph_pub: List[UInt8]
     var dtls_master_secret: List[UInt8]
     var dtls_transcript: List[UInt8]
-    # SDP SHA-256 certificate fingerprint pin & cipher/group negotiation
+    # SDP SHA-256 certificate fingerprint pin & cipher/group/signature negotiation
     var expected_sdp_fingerprint_hex: String
     var allow_unpinned_dtls: Bool
     var dtls_peer_cert_fingerprint_hex: String
+    var dtls_use_p256_cert: Bool
     var dtls_preferred_cipher: UInt16
     var dtls_negotiated_cipher: UInt16
+    var dtls_preferred_group: UInt16
     var dtls_negotiated_group: UInt16
+    var dtls_negotiated_sig_alg: UInt16
+    var dtls_max_hs_frag_bytes: Int
+    var dtls_frag_reassembler: _DtlsFragReassembler
     # Persistent multi-packet DTLS flight assembly state (survives across multiple UDP datagrams)
     var dtls_saw_cke: Bool
     var dtls_saw_ccs: Bool
@@ -4556,6 +4943,8 @@ struct WebRtcTransportSession(Movable):
     var dtls_flight5_sent: Bool
     var dtls_srv_ed_pub: List[UInt8]
     var dtls_srv_x_pub: List[UInt8]
+    var dtls_srv_p256_cert_pub: List[UInt8]
+    var dtls_srv_p256_eph_pub: List[UInt8]
     # RFC 6347 §4.2.4.1 DTLS flight retransmission timer state
     var dtls_last_flight: List[UInt8]
     var dtls_rtx_active: Bool
@@ -4606,6 +4995,7 @@ struct WebRtcTransportSession(Movable):
         ice_ufrag: String = String("flint-ice"),
         ice_pwd: List[UInt8] = List[UInt8](),
         allow_unpinned_dtls: Bool = False,
+        use_p256: Bool = False,
     ):
         self.ice_ufrag = ice_ufrag
         if len(ice_pwd) > 0:
@@ -4633,14 +5023,29 @@ struct WebRtcTransportSession(Movable):
         self.dtls_server_random = List[UInt8]()
         self.dtls_x25519_priv = List[UInt8]()
         self.dtls_x25519_pub = List[UInt8]()
+        self.dtls_p256_cert_priv = List[UInt8]()
+        self.dtls_p256_cert_der = List[UInt8]()
+        self.dtls_p256_eph_priv = List[UInt8]()
+        self.dtls_p256_eph_pub = List[UInt8]()
         self.dtls_master_secret = List[UInt8]()
         self.dtls_transcript = List[UInt8]()
         self.expected_sdp_fingerprint_hex = String()
         self.allow_unpinned_dtls = allow_unpinned_dtls
         self.dtls_peer_cert_fingerprint_hex = String()
-        self.dtls_preferred_cipher = DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
-        self.dtls_negotiated_cipher = DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
-        self.dtls_negotiated_group = TLS_GROUP_X25519
+        self.dtls_use_p256_cert = use_p256
+        self.dtls_preferred_cipher = (
+            DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
+            if use_p256
+            else DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256
+        )
+        self.dtls_negotiated_cipher = self.dtls_preferred_cipher
+        self.dtls_preferred_group = TLS_GROUP_SECP256R1 if use_p256 else TLS_GROUP_X25519
+        self.dtls_negotiated_group = self.dtls_preferred_group
+        self.dtls_negotiated_sig_alg = (
+            TLS_SIG_ECDSA_SECP256R1_SHA256 if use_p256 else TLS_SIG_ED25519
+        )
+        self.dtls_max_hs_frag_bytes = 1152
+        self.dtls_frag_reassembler = _DtlsFragReassembler()
         self.dtls_saw_cke = False
         self.dtls_saw_ccs = False
         self.dtls_saw_fin = False
@@ -4653,6 +5058,8 @@ struct WebRtcTransportSession(Movable):
         self.dtls_flight5_sent = False
         self.dtls_srv_ed_pub = List[UInt8]()
         self.dtls_srv_x_pub = List[UInt8]()
+        self.dtls_srv_p256_cert_pub = List[UInt8]()
+        self.dtls_srv_p256_eph_pub = List[UInt8]()
         self.dtls_last_flight = List[UInt8]()
         self.dtls_rtx_active = False
         self.dtls_rtx_elapsed_ms = 0.0
@@ -4741,6 +5148,32 @@ struct WebRtcTransportSession(Movable):
         self.dtls_flight5_sent = False
         self.dtls_srv_ed_pub.clear()
         self.dtls_srv_x_pub.clear()
+        self.dtls_srv_p256_cert_pub.clear()
+        self.dtls_srv_p256_eph_pub.clear()
+        self.dtls_frag_reassembler.reset()
+
+    def _ensure_p256_server_cert(mut self, common_name: String = String("flint.local")) -> Bool:
+        if len(self.dtls_p256_cert_priv) == P256_SCALAR_BYTES and len(self.dtls_p256_cert_der) > 80:
+            return True
+        if len(self.dtls_p256_cert_priv) != P256_SCALAR_BYTES:
+            self.dtls_p256_cert_priv = p256_generate_private()
+            if len(self.dtls_p256_cert_priv) != P256_SCALAR_BYTES:
+                return False
+        self.dtls_p256_cert_der = build_x509_p256_cert_der(self.dtls_p256_cert_priv, common_name)
+        return len(self.dtls_p256_cert_der) > 80
+
+    def enable_p256_ecdsa(mut self, common_name: String = String("flint.local")) -> Bool:
+        """Enables browser-interop NIST P-256 (`secp256r1` 0x0017) ECDHE + ECDSA-SHA256 (`0x0403`)
+        + `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`0xC02B`) on this WebRTC DTLS 1.2 session."""
+        self.dtls_use_p256_cert = True
+        self.dtls_preferred_cipher = DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
+        self.dtls_negotiated_cipher = DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
+        self.dtls_preferred_group = TLS_GROUP_SECP256R1
+        self.dtls_negotiated_group = TLS_GROUP_SECP256R1
+        self.dtls_negotiated_sig_alg = TLS_SIG_ECDSA_SECP256R1_SHA256
+        if self.dtls.is_server:
+            return self._ensure_p256_server_cert(common_name)
+        return True
 
     def _compute_dtls_cookie(self, sender: NetEndpoint) -> List[UInt8]:
         var msg = List[UInt8](capacity=18)
@@ -4840,8 +5273,14 @@ struct WebRtcTransportSession(Movable):
 
     def cert_fingerprint_sha256(mut self) -> String:
         """Returns the RFC 8122 SHA-256 certificate fingerprint (`XX:XX:...`) for SDP `a=fingerprint`."""
-        _ = self.dtls._ensure_server_cert()
-        var digest = sha256(self.dtls.cert_der)
+        var cert_bytes: List[UInt8]
+        if self.dtls_use_p256_cert:
+            _ = self._ensure_p256_server_cert()
+            cert_bytes = self.dtls_p256_cert_der.copy()
+        else:
+            _ = self.dtls._ensure_server_cert()
+            cert_bytes = self.dtls.cert_der.copy()
+        var digest = sha256(cert_bytes)
         var out = String("")
         for i in range(len(digest)):
             if i > 0:
@@ -4942,16 +5381,35 @@ struct WebRtcTransportSession(Movable):
         # Compression methods: null (0x00)
         body.append(UInt8(1))
         body.append(UInt8(0))
-        # Extensions: supported_groups (x25519 ONLY until full secp256r1 curve math lands) + signature_algorithms (ed25519 ONLY)
-        _tls_put_u16_be(body, UInt16(16))
+        # Extensions: supported_groups (0x000A: P-256 + X25519), ec_point_formats (0x000B: uncompressed),
+        # and signature_algorithms (0x000D: ecdsa_secp256r1_sha256 + ed25519)
+        var prefer_p256 = (
+            self.dtls_use_p256_cert or self.dtls_preferred_group == TLS_GROUP_SECP256R1
+        )
+        # Total ext bytes: 10 (supported_groups) + 6 (ec_point_formats) + 10 (signature_algorithms) = 26
+        _tls_put_u16_be(body, UInt16(26))
         _tls_put_u16_be(body, UInt16(0x000A))
+        _tls_put_u16_be(body, UInt16(6))
         _tls_put_u16_be(body, UInt16(4))
+        if prefer_p256:
+            _tls_put_u16_be(body, TLS_GROUP_SECP256R1)
+            _tls_put_u16_be(body, TLS_GROUP_X25519)
+        else:
+            _tls_put_u16_be(body, TLS_GROUP_X25519)
+            _tls_put_u16_be(body, TLS_GROUP_SECP256R1)
+        _tls_put_u16_be(body, UInt16(0x000B))
         _tls_put_u16_be(body, UInt16(2))
-        _tls_put_u16_be(body, TLS_GROUP_X25519)
+        body.append(UInt8(1))
+        body.append(UInt8(0))  # uncompressed point format
         _tls_put_u16_be(body, UInt16(0x000D))
+        _tls_put_u16_be(body, UInt16(6))
         _tls_put_u16_be(body, UInt16(4))
-        _tls_put_u16_be(body, UInt16(2))
-        _tls_put_u16_be(body, TLS_SIG_ED25519)
+        if prefer_p256:
+            _tls_put_u16_be(body, TLS_SIG_ECDSA_SECP256R1_SHA256)
+            _tls_put_u16_be(body, TLS_SIG_ED25519)
+        else:
+            _tls_put_u16_be(body, TLS_SIG_ED25519)
+            _tls_put_u16_be(body, TLS_SIG_ECDSA_SECP256R1_SHA256)
 
         var seq = self.dtls_hs_tx_seq
         var mseq = self.dtls_hs_msg_seq
@@ -5008,13 +5466,18 @@ struct WebRtcTransportSession(Movable):
                     var raw_hs = List[UInt8](capacity=rec_len)
                     for i in range(rec_len):
                         raw_hs.append(record[off + DTLS_RECORD_HEADER_BYTES + i])
-                    var parsed = _dtls_parse_handshake_msg(raw_hs)
-                    if not parsed[0]:
+                    var parsed = self.dtls_frag_reassembler.feed(raw_hs)
+                    if parsed[0] == DTLS_FRAG_ERROR:
                         return (False, List[UInt8]())
+                    if parsed[0] == DTLS_FRAG_INCOMPLETE:
+                        progressed = True
+                        off = next_off
+                        continue
                     var mtype = parsed[1]
                     ref body = parsed[3]
+                    ref canon_hs = parsed[4]
                     if mtype == TLS_HS_CLIENT_HELLO:
-                        # RFC 6347 §4.2.1: ver(2) | random(32) | sid_len(1)+sid | cookie_len(1)+cookie | suites | ...
+                        # RFC 6347 §4.2.1: ver(2) | random(32) | sid_len(1)+sid | cookie_len(1)+cookie | suites | comp | exts
                         if len(body) < 36 or _tls_get_u16_be(body, 0) != DTLS_VERSION_1_2:
                             return (False, List[UInt8]())
                         var sid_len = Int(body[34])
@@ -5029,10 +5492,12 @@ struct WebRtcTransportSession(Movable):
                         var offers_chacha = False
                         var offers_aesgcm = False
                         var first_supported = UInt16(0)
+                        var after_cs = cs_off
                         if cs_off + 2 <= len(body):
                             var cs_len = Int(_tls_get_u16_be(body, cs_off))
                             var p_cs = cs_off + 2
                             var cs_end = min(len(body), p_cs + cs_len)
+                            after_cs = cs_end
                             while p_cs + 2 <= cs_end:
                                 var suite = _tls_get_u16_be(body, p_cs)
                                 if suite == DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256:
@@ -5058,6 +5523,81 @@ struct WebRtcTransportSession(Movable):
                         else:
                             self.dtls_negotiated_cipher = DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
 
+                        # Parse compression methods & extensions (supported_groups 0x000A & signature_algorithms 0x000D)
+                        var has_grp_ext = False
+                        var offers_x25519 = False
+                        var offers_p256 = False
+                        var first_grp = UInt16(0)
+                        var has_sig_ext = False
+                        var offers_ed25519 = False
+                        var offers_ecdsa_p256 = False
+                        if after_cs + 1 <= len(body):
+                            var comp_len = Int(body[after_cs])
+                            var ext_off = after_cs + 1 + comp_len
+                            if ext_off + 2 <= len(body):
+                                var exts_len = Int(_tls_get_u16_be(body, ext_off))
+                                var pe = ext_off + 2
+                                var ext_end = min(len(body), pe + exts_len)
+                                while pe + 4 <= ext_end:
+                                    var etype = _tls_get_u16_be(body, pe)
+                                    var elen = Int(_tls_get_u16_be(body, pe + 2))
+                                    var edata = pe + 4
+                                    if edata + elen > ext_end:
+                                        break
+                                    if etype == UInt16(0x000A) and elen >= 2:
+                                        has_grp_ext = True
+                                        var glist_len = Int(_tls_get_u16_be(body, edata))
+                                        var pg = edata + 2
+                                        var gend = min(edata + elen, pg + glist_len)
+                                        while pg + 2 <= gend:
+                                            var g = _tls_get_u16_be(body, pg)
+                                            if g == TLS_GROUP_X25519:
+                                                offers_x25519 = True
+                                                if first_grp == UInt16(0):
+                                                    first_grp = g
+                                            elif g == TLS_GROUP_SECP256R1:
+                                                offers_p256 = True
+                                                if first_grp == UInt16(0):
+                                                    first_grp = g
+                                            pg += 2
+                                    elif etype == UInt16(0x000D) and elen >= 2:
+                                        has_sig_ext = True
+                                        var slist_len = Int(_tls_get_u16_be(body, edata))
+                                        var ps = edata + 2
+                                        var send = min(edata + elen, ps + slist_len)
+                                        while ps + 2 <= send:
+                                            var s = _tls_get_u16_be(body, ps)
+                                            if s == TLS_SIG_ED25519:
+                                                offers_ed25519 = True
+                                            elif s == TLS_SIG_ECDSA_SECP256R1_SHA256:
+                                                offers_ecdsa_p256 = True
+                                            ps += 2
+                                    pe = edata + elen
+
+                        # Negotiate ECDHE group (P-256 or X25519)
+                        var neg_group = self.dtls_preferred_group
+                        if has_grp_ext:
+                            if not offers_x25519 and not offers_p256:
+                                return (False, List[UInt8]())
+                            if self.dtls_preferred_group == TLS_GROUP_SECP256R1 and offers_p256:
+                                neg_group = TLS_GROUP_SECP256R1
+                            elif self.dtls_preferred_group == TLS_GROUP_X25519 and offers_x25519:
+                                neg_group = TLS_GROUP_X25519
+                            elif first_grp != UInt16(0):
+                                neg_group = first_grp
+                            elif offers_p256:
+                                neg_group = TLS_GROUP_SECP256R1
+                            else:
+                                neg_group = TLS_GROUP_X25519
+
+                        # Negotiate ServerKeyExchange signature scheme matching server's pinned certificate
+                        var neg_sig = TLS_SIG_ECDSA_SECP256R1_SHA256 if self.dtls_use_p256_cert else TLS_SIG_ED25519
+                        if has_sig_ext:
+                            if self.dtls_use_p256_cert and not offers_ecdsa_p256:
+                                return (False, List[UInt8]())
+                            if not self.dtls_use_p256_cert and not offers_ed25519:
+                                return (False, List[UInt8]())
+
                         var expected_cookie = self._compute_dtls_cookie(sender)
                         var cookie_ok = False
                         if c_len == len(expected_cookie):
@@ -5081,7 +5621,7 @@ struct WebRtcTransportSession(Movable):
                                 _dtls_wrap_handshake_epoch0(DTLS_HS_HELLO_VERIFY_REQUEST, mseq, rseq, hvr_body),
                             )
                         # Valid cookie -> if this is a retransmitted ClientHello for an already-sent Flight 4,
-                        # keep server_random, ephemeral X25519 key, transcript, and msg_seq stable by re-emitting Flight 4!
+                        # keep server_random, ephemeral key, transcript, and msg_seq stable by re-emitting Flight 4!
                         var incoming_cli_rnd = List[UInt8](capacity=32)
                         for i in range(32):
                             incoming_cli_rnd.append(body[2 + i])
@@ -5101,16 +5641,28 @@ struct WebRtcTransportSession(Movable):
                         self.dtls_client_random = incoming_cli_rnd^
                         self.dtls_server_random = List[UInt8]()
                         _ = fill_secure_random(self.dtls_server_random, 32)
-                        self.dtls_x25519_priv = List[UInt8]()
-                        _ = fill_secure_random(self.dtls_x25519_priv, 32)
-                        self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
-                        if not self.dtls._ensure_server_cert():
-                            return (False, List[UInt8]())
+                        self.dtls_negotiated_group = neg_group
+                        self.dtls_negotiated_sig_alg = neg_sig
+                        if self.dtls_negotiated_group == TLS_GROUP_SECP256R1:
+                            self.dtls_p256_eph_priv = p256_generate_private()
+                            self.dtls_p256_eph_pub = p256_public_key(self.dtls_p256_eph_priv)
+                            if len(self.dtls_p256_eph_pub) != P256_PUBLIC_BYTES:
+                                return (False, List[UInt8]())
+                        else:
+                            self.dtls_x25519_priv = List[UInt8]()
+                            _ = fill_secure_random(self.dtls_x25519_priv, 32)
+                            self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
+                        if self.dtls_use_p256_cert:
+                            if not self._ensure_p256_server_cert():
+                                return (False, List[UInt8]())
+                        else:
+                            if not self.dtls._ensure_server_cert():
+                                return (False, List[UInt8]())
 
                         self.dtls_transcript.clear()
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
 
-                        var flight4 = List[UInt8](capacity=640)
+                        var flight4 = List[UInt8](capacity=800)
                         # 1. ServerHello
                         var sh_body = List[UInt8](capacity=40)
                         _tls_put_u16_be(sh_body, DTLS_VERSION_1_2)
@@ -5126,32 +5678,55 @@ struct WebRtcTransportSession(Movable):
                         self.dtls_hs_tx_seq += 1
                         _dtls_append_bytes(flight4, sh_rec)
 
-                        # 2. Certificate (X.509 Ed25519 DER)
-                        var cert_len = len(self.dtls.cert_der)
+                        # 2. Certificate (X.509 P-256 or Ed25519 DER, auto-fragmented if > dtls_max_hs_frag_bytes)
+                        var active_cert = (
+                            self.dtls_p256_cert_der.copy()
+                            if self.dtls_use_p256_cert
+                            else self.dtls.cert_der.copy()
+                        )
+                        var cert_len = len(active_cert)
                         var cert_body = List[UInt8](capacity=6 + cert_len)
                         _tls_put_u24_be(cert_body, 3 + cert_len)
                         _tls_put_u24_be(cert_body, cert_len)
-                        _dtls_append_bytes(cert_body, self.dtls.cert_der)
-                        var cert_hs = _dtls_build_handshake_msg(TLS_HS_CERTIFICATE, self.dtls_hs_msg_seq, cert_body)
+                        _dtls_append_bytes(cert_body, active_cert)
+                        var cert_mseq = self.dtls_hs_msg_seq
                         self.dtls_hs_msg_seq += 1
-                        _dtls_append_bytes(self.dtls_transcript, cert_hs)
-                        var cert_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, cert_hs)
-                        self.dtls_hs_tx_seq += 1
-                        _dtls_append_bytes(flight4, cert_rec)
+                        # RFC 6347 §4.2.6: transcript hashes the canonical unfragmented message
+                        var cert_canon_hs = _dtls_build_handshake_msg(TLS_HS_CERTIFICATE, cert_mseq, cert_body)
+                        _dtls_append_bytes(self.dtls_transcript, cert_canon_hs)
+                        var cert_frags = _dtls_fragment_handshake_msg(
+                            TLS_HS_CERTIFICATE, cert_mseq, cert_body, self.dtls_max_hs_frag_bytes
+                        )
+                        for fi in range(len(cert_frags)):
+                            var cert_rec = _dtls_wrap_plain_record(
+                                TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, cert_frags[fi]
+                            )
+                            self.dtls_hs_tx_seq += 1
+                            _dtls_append_bytes(flight4, cert_rec)
 
-                        # 3. ServerKeyExchange (ECDHE X25519 + Ed25519 signature over client_rand||server_rand||params)
-                        var ec_params = List[UInt8](capacity=36)
+                        # 3. ServerKeyExchange (ECDHE P-256 or X25519 + ECDSA-SHA256 or Ed25519 signature)
+                        var ec_params = List[UInt8](capacity=70)
                         ec_params.append(UInt8(3))  # named_curve
-                        _tls_put_u16_be(ec_params, TLS_GROUP_X25519)
-                        ec_params.append(UInt8(len(self.dtls_x25519_pub)))
-                        _dtls_append_bytes(ec_params, self.dtls_x25519_pub)
+                        _tls_put_u16_be(ec_params, self.dtls_negotiated_group)
+                        if self.dtls_negotiated_group == TLS_GROUP_SECP256R1:
+                            ec_params.append(UInt8(len(self.dtls_p256_eph_pub)))
+                            _dtls_append_bytes(ec_params, self.dtls_p256_eph_pub)
+                        else:
+                            ec_params.append(UInt8(len(self.dtls_x25519_pub)))
+                            _dtls_append_bytes(ec_params, self.dtls_x25519_pub)
                         var sig_msg = _dtls_ske_sig_input(
                             self.dtls_client_random, self.dtls_server_random, ec_params
                         )
-                        var sig = ed25519_sign(self.dtls.ed25519_seed, sig_msg)
+                        var sig: List[UInt8]
+                        if self.dtls_negotiated_sig_alg == TLS_SIG_ECDSA_SECP256R1_SHA256:
+                            sig = p256_ecdsa_sign_der(self.dtls_p256_cert_priv, sha256(sig_msg))
+                            if len(sig) == 0:
+                                return (False, List[UInt8]())
+                        else:
+                            sig = ed25519_sign(self.dtls.ed25519_seed, sig_msg)
                         var ske_body = List[UInt8](capacity=len(ec_params) + 4 + len(sig))
                         _dtls_append_bytes(ske_body, ec_params)
-                        _tls_put_u16_be(ske_body, TLS_SIG_ED25519)
+                        _tls_put_u16_be(ske_body, self.dtls_negotiated_sig_alg)
                         _tls_put_u16_be(ske_body, UInt16(len(sig)))
                         _dtls_append_bytes(ske_body, sig)
                         var ske_hs = _dtls_build_handshake_msg(DTLS_HS_SERVER_KEY_EXCHANGE, self.dtls_hs_msg_seq, ske_body)
@@ -5183,14 +5758,25 @@ struct WebRtcTransportSession(Movable):
                         if len(body) < 33:
                             return (False, List[UInt8]())
                         var klen = Int(body[0])
-                        # Fail closed on non-X25519 CKE (including unimplemented P-256 uncompressed points)!
-                        if klen != 32 or len(body) != 33:
-                            return (False, List[UInt8]())
-                        var cli_pub = List[UInt8](capacity=32)
-                        for i in range(32):
-                            cli_pub.append(body[1 + i])
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
-                        var pms = x25519(self.dtls_x25519_priv, cli_pub)
+                        var pms: List[UInt8]
+                        if self.dtls_negotiated_group == TLS_GROUP_SECP256R1:
+                            if klen != P256_PUBLIC_BYTES or len(body) != 1 + P256_PUBLIC_BYTES:
+                                return (False, List[UInt8]())
+                            var cli_pub65 = List[UInt8](capacity=P256_PUBLIC_BYTES)
+                            for i in range(P256_PUBLIC_BYTES):
+                                cli_pub65.append(body[1 + i])
+                            var ecdh_res = p256_ecdh(self.dtls_p256_eph_priv, cli_pub65)
+                            if not ecdh_res[0]:
+                                return (False, List[UInt8]())
+                            pms = ecdh_res[1].copy()
+                        else:
+                            if klen != 32 or len(body) != 33:
+                                return (False, List[UInt8]())
+                            var cli_pub = List[UInt8](capacity=32)
+                            for i in range(32):
+                                cli_pub.append(body[1 + i])
+                            pms = x25519(self.dtls_x25519_priv, cli_pub)
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
                         if not self._derive_dtls12_keys(pms):
                             return (False, List[UInt8]())
                         self.dtls_saw_cke = True
@@ -5272,11 +5858,16 @@ struct WebRtcTransportSession(Movable):
                     var raw_hs = List[UInt8](capacity=rec_len)
                     for i in range(rec_len):
                         raw_hs.append(record[off + DTLS_RECORD_HEADER_BYTES + i])
-                    var parsed = _dtls_parse_handshake_msg(raw_hs)
-                    if not parsed[0]:
+                    var parsed = self.dtls_frag_reassembler.feed(raw_hs)
+                    if parsed[0] == DTLS_FRAG_ERROR:
                         return (False, List[UInt8]())
+                    if parsed[0] == DTLS_FRAG_INCOMPLETE:
+                        progressed = True
+                        off = next_off
+                        continue
                     var mtype = parsed[1]
                     ref body = parsed[3]
+                    ref canon_hs = parsed[4]
                     if mtype == DTLS_HS_HELLO_VERIFY_REQUEST:
                         if len(body) < 3 or _tls_get_u16_be(body, 0) != DTLS_VERSION_1_2:
                             return (False, List[UInt8]())
@@ -5310,7 +5901,7 @@ struct WebRtcTransportSession(Movable):
                             return (False, List[UInt8]())
                         self.dtls_negotiated_cipher = cipher
                         self.dtls.dtls_cipher_suite = cipher
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
                         self.dtls_saw_sh = True
                         progressed = True
                     elif mtype == TLS_HS_CERTIFICATE:
@@ -5342,12 +5933,19 @@ struct WebRtcTransportSession(Movable):
                                 exp_b.append(self.expected_sdp_fingerprint_hex.as_bytes()[bi])
                             if not constant_time_eq(got_b, exp_b):
                                 return (False, List[UInt8]())
-                        var pk = extract_x509_ed25519_pubkey(cert_der)
-                        if not pk[0]:
-                            return (False, List[UInt8]())
-                        self.dtls.peer_cert_der = cert_der^
-                        self.dtls_srv_ed_pub = pk[1].copy()
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        var pk_ed = extract_x509_ed25519_pubkey(cert_der)
+                        if pk_ed[0]:
+                            self.dtls.peer_cert_der = cert_der^
+                            self.dtls_srv_ed_pub = pk_ed[1].copy()
+                            self.dtls_srv_p256_cert_pub.clear()
+                        else:
+                            var pk_p256 = extract_x509_p256_pubkey(cert_der)
+                            if not pk_p256[0]:
+                                return (False, List[UInt8]())
+                            self.dtls.peer_cert_der = cert_der^
+                            self.dtls_srv_p256_cert_pub = pk_p256[1].copy()
+                            self.dtls_srv_ed_pub.clear()
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
                         self.dtls_saw_cert = True
                         progressed = True
                     elif mtype == DTLS_HS_SERVER_KEY_EXCHANGE:
@@ -5360,32 +5958,54 @@ struct WebRtcTransportSession(Movable):
                             return (False, List[UInt8]())
                         var grp = _tls_get_u16_be(body, 1)
                         var plen = Int(body[3])
-                        # Fail closed on non-X25519 groups (reject stubbed secp256r1 until full curve math lands)
-                        if grp != TLS_GROUP_X25519 or plen != 32 or 4 + plen + 4 > len(body):
+                        if 4 + plen + 4 > len(body):
                             return (False, List[UInt8]())
-                        self.dtls_negotiated_group = grp
                         var ec_params = List[UInt8](capacity=4 + plen)
                         for i in range(4 + plen):
                             ec_params.append(body[i])
-                        self.dtls_srv_x_pub = List[UInt8](capacity=plen)
+                        var srv_eph_pub = List[UInt8](capacity=plen)
                         for i in range(plen):
-                            self.dtls_srv_x_pub.append(body[4 + i])
+                            srv_eph_pub.append(body[4 + i])
+                        if grp == TLS_GROUP_X25519:
+                            if plen != 32:
+                                return (False, List[UInt8]())
+                        elif grp == TLS_GROUP_SECP256R1:
+                            if plen != P256_PUBLIC_BYTES or not p256_validate_point(srv_eph_pub):
+                                return (False, List[UInt8]())
+                        else:
+                            return (False, List[UInt8]())
+
                         var sig_alg = _tls_get_u16_be(body, 4 + plen)
                         var sig_len = Int(_tls_get_u16_be(body, 6 + plen))
                         if 8 + plen + sig_len > len(body):
                             return (False, List[UInt8]())
-                        # Fail closed on any signature scheme other than verified Ed25519 (reject unverified 0x0403 ECDSA!)
-                        if sig_alg != TLS_SIG_ED25519 or sig_len != 64 or len(self.dtls_srv_ed_pub) != 32:
-                            return (False, List[UInt8]())
-                        var sig = List[UInt8](capacity=64)
-                        for i in range(64):
+                        var sig = List[UInt8](capacity=sig_len)
+                        for i in range(sig_len):
                             sig.append(body[8 + plen + i])
                         var sig_msg = _dtls_ske_sig_input(
                             self.dtls_client_random, self.dtls_server_random, ec_params
                         )
-                        if not ed25519_verify(self.dtls_srv_ed_pub, sig_msg, sig):
+                        if sig_alg == TLS_SIG_ED25519:
+                            if sig_len != 64 or len(self.dtls_srv_ed_pub) != 32:
+                                return (False, List[UInt8]())
+                            if not ed25519_verify(self.dtls_srv_ed_pub, sig_msg, sig):
+                                return (False, List[UInt8]())
+                        elif sig_alg == TLS_SIG_ECDSA_SECP256R1_SHA256:
+                            if len(self.dtls_srv_p256_cert_pub) != P256_PUBLIC_BYTES:
+                                return (False, List[UInt8]())
+                            if not p256_ecdsa_verify_der(self.dtls_srv_p256_cert_pub, sha256(sig_msg), sig):
+                                return (False, List[UInt8]())
+                        else:
                             return (False, List[UInt8]())
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        self.dtls_negotiated_group = grp
+                        self.dtls_negotiated_sig_alg = sig_alg
+                        if grp == TLS_GROUP_SECP256R1:
+                            self.dtls_srv_p256_eph_pub = srv_eph_pub^
+                            self.dtls_srv_x_pub.clear()
+                        else:
+                            self.dtls_srv_x_pub = srv_eph_pub^
+                            self.dtls_srv_p256_eph_pub.clear()
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
                         self.dtls_saw_ske = True
                         progressed = True
                     elif mtype == DTLS_HS_SERVER_HELLO_DONE:
@@ -5394,7 +6014,7 @@ struct WebRtcTransportSession(Movable):
                             progressed = True
                             off = next_off
                             continue
-                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        _dtls_append_bytes(self.dtls_transcript, canon_hs)
                         self.dtls_saw_shd = True
                         progressed = True
                     else:
@@ -5432,17 +6052,32 @@ struct WebRtcTransportSession(Movable):
             ):
                 # Build RFC 6347 Flight 5: ClientKeyExchange + ChangeCipherSpec + epoch-1 AEAD Client Finished
                 # NOTE: Do NOT mark `handshake_complete = True` here; wait until Flight 6 ServerFinished is verified!
-                self.dtls_x25519_priv = List[UInt8]()
-                _ = fill_secure_random(self.dtls_x25519_priv, 32)
-                self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
-                var cke_body = List[UInt8](capacity=33)
-                cke_body.append(UInt8(32))
-                _dtls_append_bytes(cke_body, self.dtls_x25519_pub)
+                var cke_body: List[UInt8]
+                var pms: List[UInt8]
+                if self.dtls_negotiated_group == TLS_GROUP_SECP256R1:
+                    self.dtls_p256_eph_priv = p256_generate_private()
+                    self.dtls_p256_eph_pub = p256_public_key(self.dtls_p256_eph_priv)
+                    if len(self.dtls_p256_eph_pub) != P256_PUBLIC_BYTES:
+                        return (False, List[UInt8]())
+                    cke_body = List[UInt8](capacity=1 + P256_PUBLIC_BYTES)
+                    cke_body.append(UInt8(P256_PUBLIC_BYTES))
+                    _dtls_append_bytes(cke_body, self.dtls_p256_eph_pub)
+                    var ecdh_res = p256_ecdh(self.dtls_p256_eph_priv, self.dtls_srv_p256_eph_pub)
+                    if not ecdh_res[0]:
+                        return (False, List[UInt8]())
+                    pms = ecdh_res[1].copy()
+                else:
+                    self.dtls_x25519_priv = List[UInt8]()
+                    _ = fill_secure_random(self.dtls_x25519_priv, 32)
+                    self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
+                    cke_body = List[UInt8](capacity=33)
+                    cke_body.append(UInt8(32))
+                    _dtls_append_bytes(cke_body, self.dtls_x25519_pub)
+                    pms = x25519(self.dtls_x25519_priv, self.dtls_srv_x_pub)
                 var cke_hs = _dtls_build_handshake_msg(DTLS_HS_CLIENT_KEY_EXCHANGE, self.dtls_hs_msg_seq, cke_body)
                 self.dtls_hs_msg_seq += 1
                 _dtls_append_bytes(self.dtls_transcript, cke_hs)
 
-                var pms = x25519(self.dtls_x25519_priv, self.dtls_srv_x_pub)
                 if not self._derive_dtls12_keys(pms):
                     return (False, List[UInt8]())
 

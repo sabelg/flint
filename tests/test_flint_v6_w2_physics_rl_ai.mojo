@@ -81,6 +81,17 @@ from flint.assets.meshlet import AAA_VERTEX_BYTES
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
+from flint.core.replay import (
+    Fnv64,
+    REPLAY_DELTA_ECS,
+    REPLAY_DELTA_LENGTH,
+    REPLAY_DELTA_PHYSICS,
+    ReplayDivergenceReport,
+    ReplayTickChecksum,
+    ReplayTickTrace,
+    bisect_replay_divergence,
+    verify_deterministic_replay_traces,
+)
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import (
     Component,
@@ -88,6 +99,7 @@ from flint.ecs.world import (
     Entity,
     ParallelCommands,
     STORAGE_TABLE,
+    WORLD_BLOB_TAG,
     World,
     comp_hash64,
     remap_provisional_entity,
@@ -5813,6 +5825,177 @@ def test_pod3_v25_adversarial_regressions_w2() raises:
     print("[PASS] Pod 3 v25 Adversarial Regressions W2: ECS Lane/Reload/Compaction + NavMesh Swap-Pop/Epochs + Physics BP Cache/Compact SW + Anim CubicSpline/Morph/RootMotion + Audio Portal/Doorway/AtomicTopo")
 
 
+@fieldwise_init
+struct _V29RelTagComp(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.v29.RelTagComp")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var value: Int32
+
+
+def _v29_physics_checksum(pw: PhysicsWorld) -> UInt64:
+    var h = Fnv64()
+    h.add_int(len(pw.bodies))
+    for i in range(len(pw.bodies)):
+        h.add_vec3(pw.bodies[i].pos)
+        h.add_vec3(pw.bodies[i].linear_vel)
+        h.add_f32(pw.bodies[i].rot.x)
+        h.add_f32(pw.bodies[i].rot.y)
+        h.add_f32(pw.bodies[i].rot.z)
+        h.add_f32(pw.bodies[i].rot.w)
+    return h.value
+
+
+def test_r6_v29_ecs_relations_snapshot_and_replay_bisect() raises:
+    comptime REL_CHILD_OF = comp_hash64("flint.test.v29.ChildOf")
+    comptime REL_MOUNTED_ON = comp_hash64("flint.test.v29.MountedOn")
+
+    # 1. Full ECS Relations persistence in state_checksum(), snapshot_blob(), & restore_blob()
+    var w1 = World()
+    _ = w1.register_component[_V29RelTagComp]()
+    var parent = w1.spawn()
+    var child_a = w1.spawn()
+    var child_b = w1.spawn()
+    var mount = w1.spawn()
+    _ = w1.insert(parent, _V29RelTagComp(10))
+    _ = w1.insert(child_a, _V29RelTagComp(20))
+    _ = w1.insert(child_b, _V29RelTagComp(30))
+    _ = w1.insert(mount, _V29RelTagComp(40))
+    var csum_no_rels = w1.state_checksum()
+
+    assert_true(w1.add_relation(child_a, REL_CHILD_OF, parent, cascade_despawn=True))
+    assert_true(w1.add_relation(child_b, REL_CHILD_OF, parent, cascade_despawn=True))
+    assert_true(w1.add_relation(mount, REL_MOUNTED_ON, parent, cascade_despawn=False))
+    var csum_with_rels = w1.state_checksum()
+    assert_true(csum_with_rels != csum_no_rels, "Adding ECS relations MUST alter World.state_checksum()")
+
+    # Insertion-order independence of state_checksum() and canonical snapshot_blob()
+    var w_rev = World()
+    _ = w_rev.register_component[_V29RelTagComp]()
+    var rp = w_rev.spawn(); var rca = w_rev.spawn(); var rcb = w_rev.spawn(); var rm = w_rev.spawn()
+    _ = w_rev.insert(rp, _V29RelTagComp(10))
+    _ = w_rev.insert(rca, _V29RelTagComp(20))
+    _ = w_rev.insert(rcb, _V29RelTagComp(30))
+    _ = w_rev.insert(rm, _V29RelTagComp(40))
+    assert_true(w_rev.add_relation(rm, REL_MOUNTED_ON, rp, cascade_despawn=False))
+    assert_true(w_rev.add_relation(rcb, REL_CHILD_OF, rp, cascade_despawn=True))
+    assert_true(w_rev.add_relation(rca, REL_CHILD_OF, rp, cascade_despawn=True))
+    assert_equal(
+        w_rev.state_checksum(),
+        csum_with_rels,
+        "World.state_checksum() with relations must be insertion-order independent",
+    )
+
+    # Roundtrip via TLV snapshot_blob() / restore_blob()
+    var snap_bytes = w1.snapshot_blob()
+    var w2 = World()
+    _ = w2.register_component[_V29RelTagComp]()
+    w2.restore_blob(Span(snap_bytes))
+    assert_equal(w2.state_checksum(), csum_with_rels, "Restored World checksum must match snapshot checksum")
+    assert_true(w2.has_relation(child_a, REL_CHILD_OF, parent))
+    assert_true(w2.has_relation(child_b, REL_CHILD_OF, parent))
+    assert_true(w2.has_relation(mount, REL_MOUNTED_ON, parent))
+    assert_equal(len(w2.sources_of(parent, REL_CHILD_OF)), 2)
+    assert_equal(len(w2.targets_of(child_a, REL_CHILD_OF)), 1)
+
+    # Verify cascade_despawn flag survived restore_blob()
+    assert_true(w2.despawn(parent))
+    assert_false(w2.is_alive(child_a), "Restored cascade_despawn=True relation must cascade-despawn child_a")
+    assert_false(w2.is_alive(child_b), "Restored cascade_despawn=True relation must cascade-despawn child_b")
+    assert_true(w2.is_alive(mount), "Restored cascade_despawn=False relation must NOT despawn mount")
+
+    # Verify backward compatibility with legacy ECS2 v3 blobs (no relation table)
+    var bw_v3 = BlobWriter()
+    bw_v3.begin(WORLD_BLOB_TAG, 3)
+    bw_v3.u32(UInt32(7))     # saved_tick
+    bw_v3.integer(1)         # live_entities
+    bw_v3.integer(1)         # ent_len
+    bw_v3.integer(0)         # free_len
+    bw_v3.integer(0)         # saved_comp_count
+    bw_v3.u32(UInt32(1))     # entity 0 gen
+    bw_v3.boolean(True)      # entity 0 alive
+    bw_v3.integer(1)         # num_archs (empty archetype with 1 entity)
+    bw_v3.u32(UInt32(0))     # mask wc = 0
+    bw_v3.integer(1)         # num_chunks = 1
+    bw_v3.integer(1)         # chunk count = 1
+    bw_v3.u32(UInt32(0))     # Entity.index = 0
+    bw_v3.u32(UInt32(1))     # Entity.generation = 1
+    bw_v3.integer(0)         # saved_cols = 0
+    bw_v3.integer(0)         # num_sparse = 0
+    bw_v3.end()
+    var br_v3 = BlobReader(bw_v3.data.copy())
+    w1.restore_blob(br_v3)
+    assert_equal(w1.live_entities, 1)
+    assert_equal(len(w1._rel_edges), 0, "Restoring legacy v3 ECS2 blob must cleanly clear stale relations")
+
+    # 2. Deterministic Replay Bisect Verifier (`bisect_replay_divergence`, `verify_deterministic_replay_traces`)
+    def _run_sim_trace(
+        perturb_phys_tick: Int, perturb_ecs_tick: Int
+    ) -> ReplayTickTrace:
+        var sim_w = World()
+        _ = sim_w.register_component[_V29RelTagComp]()
+        var e_a = sim_w.spawn()
+        var e_b = sim_w.spawn()
+        _ = sim_w.insert(e_a, _V29RelTagComp(1))
+        _ = sim_w.insert(e_b, _V29RelTagComp(2))
+        var sim_pw = PhysicsWorld(gravity=Float32(-9.81))
+        var b0 = sim_pw.add_sphere(Vec3(0.0, 5.0, 0.0), Float32(0.5), Float32(1.0))
+        _ = sim_pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+        var trace = ReplayTickTrace(64)
+        for tick in range(64):
+            _ = sim_w.advance_tick()
+            if tick == perturb_ecs_tick:
+                _ = sim_w.add_relation(e_a, REL_CHILD_OF, e_b, cascade_despawn=False)
+            if tick == perturb_phys_tick:
+                sim_pw.bodies[b0].linear_vel.x += Float32(0.001)
+            sim_pw.step(Float32(1.0 / 60.0))
+            trace.append_tick(tick, sim_w.state_checksum(), _v29_physics_checksum(sim_pw))
+        return trace^
+
+    var trace_a = _run_sim_trace(-1, -1)
+    var trace_b = _run_sim_trace(-1, -1)
+    assert_true(verify_deterministic_replay_traces(trace_a, trace_b))
+    var rep_ok = bisect_replay_divergence(trace_a, trace_b)
+    assert_true(rep_ok.deterministic)
+    assert_equal(rep_ok.first_divergent_tick, -1)
+    assert_equal(rep_ok.bisect_steps, 1)
+
+    # Physics-only divergence at exact tick 41
+    var trace_phys = _run_sim_trace(41, -1)
+    assert_false(verify_deterministic_replay_traces(trace_a, trace_phys))
+    var rep_phys = bisect_replay_divergence(trace_a, trace_phys)
+    assert_false(rep_phys.deterministic)
+    assert_equal(rep_phys.first_divergent_index, 41)
+    assert_equal(rep_phys.first_divergent_tick, 41)
+    assert_true((rep_phys.subsystem_mask & REPLAY_DELTA_PHYSICS) != 0)
+    assert_true((rep_phys.subsystem_mask & REPLAY_DELTA_ECS) == 0)
+    assert_equal(rep_phys.subsystem_delta, "physics")
+    assert_true(rep_phys.bisect_steps <= 8, "Bisect over 64 ticks must complete in O(log N) steps")
+
+    # ECS-only divergence (relation added) at exact tick 19
+    var trace_ecs = _run_sim_trace(-1, 19)
+    var rep_ecs = bisect_replay_divergence(trace_a, trace_ecs)
+    assert_false(rep_ecs.deterministic)
+    assert_equal(rep_ecs.first_divergent_tick, 19)
+    assert_true((rep_ecs.subsystem_mask & REPLAY_DELTA_ECS) != 0)
+    assert_true((rep_ecs.subsystem_mask & REPLAY_DELTA_PHYSICS) == 0)
+    assert_equal(rep_ecs.subsystem_delta, "ecs")
+    assert_true(rep_ecs.bisect_steps <= 8)
+
+    # Raw List[ReplayTickChecksum] without precomputed cumulative_checksum + length mismatch
+    var raw_a = List[ReplayTickChecksum]()
+    var raw_b = List[ReplayTickChecksum]()
+    for t in range(16):
+        raw_a.append(ReplayTickChecksum(t, UInt64(100 + t), UInt64(200 + t)))
+        if t < 12:
+            raw_b.append(ReplayTickChecksum(t, UInt64(100 + t), UInt64(200 + t)))
+    var rep_len = bisect_replay_divergence(raw_a, raw_b)
+    assert_false(rep_len.deterministic)
+    assert_equal(rep_len.first_divergent_index, 12)
+    assert_true((rep_len.subsystem_mask & REPLAY_DELTA_LENGTH) != 0)
+
+    print("[PASS] Round 6 v29 W2: ECS Relations snapshot_blob/restore_blob/state_checksum (v4 + v3 compat) + Deterministic Replay Bisect Verifier")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -5843,4 +6026,5 @@ def main() raises:
     test_v23b_cutover()
     test_pod3_core_ecs_physics_nav_ai_anim_audio()
     test_pod3_v25_adversarial_regressions_w2()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (29/29)")
+    test_r6_v29_ecs_relations_snapshot_and_replay_bisect()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (30/30)")

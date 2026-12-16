@@ -1098,6 +1098,19 @@ struct NetTransportResource(Resource, Movable):
         self.webrtc_sessions.append(session^)
         return idx
 
+    def attach_p256_webrtc_server(
+        mut self,
+        ice_ufrag: String = String("flint-ice"),
+        common_name: String = String("flint.local"),
+    ) -> Int:
+        """Creates and attaches a browser-interop P-256 (`secp256r1` + `0xC02B` + ECDSA-SHA256)
+        `WebRtcTransportSession` server to `NetPlugin`."""
+        var sess = WebRtcTransportSession(is_server=True, ice_ufrag=ice_ufrag, use_p256=True)
+        _ = sess.enable_p256_ecdsa(common_name)
+        var idx = len(self.webrtc_sessions)
+        self.webrtc_sessions.append(sess^)
+        return idx
+
     def webrtc_session_count(self) -> Int:
         return len(self.webrtc_sessions)
 
