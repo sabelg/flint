@@ -1272,6 +1272,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v24_scan_to_cad.mojo"
             "${ROOT}/tests/test_flint_v24_arch_studio.mojo"
             "${ROOT}/tests/test_flint_v24_char_studio.mojo"
+            "${ROOT}/tests/test_flint_v24_anime_motion.mojo"
         )
         build_outs+=(
             "${ROOT}/build/flint-test"
@@ -1295,6 +1296,7 @@ cmd_build() {
             "${ROOT}/build/flint-v24-scan-to-cad-test"
             "${ROOT}/build/flint-v24-arch-studio-test"
             "${ROOT}/build/flint-v24-char-studio-test"
+            "${ROOT}/build/flint-v24-anime-motion-test"
         )
         build_labels+=(
             "tests/test_flint.mojo -> build/flint-test"
@@ -1318,6 +1320,7 @@ cmd_build() {
             "tests/test_flint_v24_scan_to_cad.mojo -> build/flint-v24-scan-to-cad-test"
             "tests/test_flint_v24_arch_studio.mojo -> build/flint-v24-arch-studio-test"
             "tests/test_flint_v24_char_studio.mojo -> build/flint-v24-char-studio-test"
+            "tests/test_flint_v24_anime_motion.mojo -> build/flint-v24-anime-motion-test"
         )
     fi
     if [[ "$target" == "all" || "$target" == "test" || "$target" == "e2e" ]]; then
@@ -1503,6 +1506,7 @@ CORE_TEST_SUITES=(
     test_flint_v24_scan_to_cad
     test_flint_v24_arch_studio
     test_flint_v24_char_studio
+    test_flint_v24_anime_motion
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e

@@ -2623,6 +2623,9 @@ struct McpServerV2(Movable, McpTransportHandler):
                 or doc.text(doc.object_get(args_node, "out_json"), "").byte_length() > 0
             ):
                 mutating = True
+        if (tname == "motion.eval_ease" or tname == "motion.path_morph") and args_node >= 0:
+            if doc.text(doc.object_get(args_node, "out_svg"), "").byte_length() > 0:
+                mutating = True
         if tname == "studio.inspect_graph" and args_node >= 0:
             if doc.text(doc.object_get(args_node, "param_name"), "").byte_length() > 0:
                 mutating = True
