@@ -374,6 +374,7 @@ struct FlexTree(Copyable, Movable):
         var max_m = List[Float32](length=n_ch, fill=0.0)
         var pref_c = List[Float32](length=n_ch, fill=0.0)
         var grow_m = List[Float32](length=n_ch, fill=0.0)
+        var shrink_m = List[Float32](length=n_ch, fill=1.0)
 
         for i in range(n_ch):
             var c = self.nodes[idx].children[i]
@@ -393,7 +394,8 @@ struct FlexTree(Copyable, Movable):
             base_m[i] = max(mn, min(mx, pref))
             min_m[i] = mn
             max_m[i] = mx
-            grow_m[i] = cst.grow
+            grow_m[i] = max(Float32(0.0), cst.grow)
+            shrink_m[i] = max(Float32(0.0), cst.shrink)
             var pc: Float32
             if is_row and cst.fixed_h > Float32(0.0):
                 pc = cst.fixed_h
@@ -462,9 +464,38 @@ struct FlexTree(Copyable, Movable):
                     if g > Float32(0.0):
                         line_sizes[k] = min(max_m[ls + k], line_sizes[k] + free_sp * (g / sum_grow))
             elif sum_base > avail_line and sum_base > Float32(1.0e-6):
-                var sc = avail_line / sum_base
+                # Shrink proportionally to `cst.shrink * base_m[i]` while clamping at `min_m[i]`.
+                var frozen = List[Bool](length=count, fill=False)
+                for _iter in range(count):
+                    var cur_sum = Float32(0.0)
+                    var sum_sw = Float32(0.0)
+                    for k in range(count):
+                        cur_sum += line_sizes[k]
+                        if not frozen[k]:
+                            var sw = shrink_m[ls + k] * max(Float32(1.0), base_m[ls + k])
+                            if sw > Float32(0.0) and line_sizes[k] > min_m[ls + k] + Float32(1.0e-5):
+                                sum_sw += sw
+                            else:
+                                frozen[k] = True
+                    var overflow = cur_sum - avail_line
+                    if overflow <= Float32(1.0e-4) or sum_sw <= Float32(1.0e-6):
+                        break
+                    var any_clamped = False
+                    for k in range(count):
+                        if frozen[k]:
+                            continue
+                        var sw = shrink_m[ls + k] * max(Float32(1.0), base_m[ls + k])
+                        var target = line_sizes[k] - overflow * (sw / sum_sw)
+                        if target <= min_m[ls + k]:
+                            line_sizes[k] = min_m[ls + k]
+                            frozen[k] = True
+                            any_clamped = True
+                        else:
+                            line_sizes[k] = target
+                    if not any_clamped:
+                        break
                 for k in range(count):
-                    line_sizes[k] = max(Float32(0.0), line_sizes[k] * sc)
+                    line_sizes[k] = max(min_m[ls + k], line_sizes[k])
 
             var used_m = Float32(0.0)
             for k in range(count):
@@ -485,7 +516,7 @@ struct FlexTree(Copyable, Movable):
                 var c = self.nodes[idx].children[ci]
                 var cst = _sanitize_flex_style(self.nodes[c].style)
                 var align = cst.align_self if cst.align_self != ALIGN_AUTO else st.align_items
-                var sm = max(Float32(0.0), line_sizes[k])
+                var sm = max(min_m[ci], line_sizes[k])
                 var sc = lc_sz if (align == ALIGN_STRETCH and ((is_row and cst.fixed_h <= Float32(0.0)) or ((not is_row) and cst.fixed_w <= Float32(0.0)))) else min(lc_sz, pref_c[ci])
                 var off_c = Float32(0.0)
                 if align == ALIGN_CENTER:

@@ -10,11 +10,17 @@ Zero C/C++ wrapper libraries:
     in headless CI (`dry_run=True` or direct builder calls).
 """
 from std.collections import List
-from std.ffi import external_call
 from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
-from flint.platform.os import env_now, file_size, read_bytes, remove_file, run_process_redirected
+from flint.platform.os import (
+    env_now,
+    file_size,
+    make_secure_temp_path,
+    read_bytes,
+    remove_file,
+    run_process_stdout_to_file,
+)
 from flint.platform.win32_window import utf8_to_utf16le, utf16le_to_utf8
 
 comptime FILE_DIALOG_OPEN: Int = 0
@@ -287,6 +293,7 @@ def build_kdialog_argv(mode: Int, req: FileDialogRequest, exe_path: String = "/u
     var start = req.default_dir if req.default_dir.byte_length() > 0 else String(".")
     if mode == FILE_DIALOG_SAVE and req.default_name.byte_length() > 0:
         start = start + ("" if start.endswith("/") else "/") + req.default_name
+    argv.append("--")
     argv.append(start)
     if mode != FILE_DIALOG_FOLDER and len(req.filters) > 0:
         var fparts = String("")
@@ -305,6 +312,27 @@ def build_kdialog_argv(mode: Int, req: FileDialogRequest, exe_path: String = "/u
         if fparts.byte_length() > 0:
             argv.append(fparts)
     return argv^
+
+
+def escape_gvariant_string(s: String) -> String:
+    """Escapes `\\`, `'`, and control characters for single-quoted GVariant text literals."""
+    var out = List[UInt8](capacity=s.byte_length() + 8)
+    for b in s.as_bytes():
+        if b == 92:  # '\\'
+            out.append(92)
+            out.append(92)
+        elif b == 39:  # '\''
+            out.append(92)
+            out.append(39)
+        elif b == 10:  # '\n'
+            out.append(92)
+            out.append(110)
+        elif b == 13:  # '\r'
+            out.append(92)
+            out.append(114)
+        elif b != 0:
+            out.append(b)
+    return String(unsafe_from_utf8=out)
 
 
 def build_xdg_portal_filechooser_argv(
@@ -339,7 +367,7 @@ def build_xdg_portal_filechooser_argv(
     if mode == FILE_DIALOG_SAVE and req.default_name.byte_length() > 0:
         if has_opt:
             opts += ", "
-        opts += "'current_name': <'" + req.default_name + "'>"
+        opts += "'current_name': <'" + escape_gvariant_string(req.default_name) + "'>"
     opts += "}"
     argv.append(opts)
     return argv^
@@ -380,9 +408,21 @@ def _dispatch_win32_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
     comptime if _FD_IS_WINDOWS:
         if mode == FILE_DIALOG_FOLDER:
             var shell32 = dl_open("shell32.dll")
+            var ole32 = dl_open("ole32.dll")
             if shell32 == 0:
+                if ole32 != 0:
+                    _ = dl_close(ole32)
                 res.error = "shell32.dll unavailable"
                 return res^
+            var fn_co_init = dl_sym(ole32, "CoInitializeEx") if ole32 != 0 else 0
+            var fn_co_uninit = dl_sym(ole32, "CoUninitialize") if ole32 != 0 else 0
+            var fn_co_free = dl_sym(ole32, "CoTaskMemFree") if ole32 != 0 else 0
+            var com_inited = False
+            if fn_co_init != 0:
+                comptime CoInitFn = def(Int, UInt32) thin abi("C") -> Int32
+                # COINIT_APARTMENTTHREADED (0x2) | COINIT_DISABLE_OLE1DDE (0x4)
+                var hr = Pointer(to=fn_co_init).unsafe_bitcast[CoInitFn]()[unsafe_offset=0](0, UInt32(0x6))
+                com_inited = hr == Int32(0) or hr == Int32(1)
             var fn_browse = dl_sym(shell32, "SHBrowseForFolderW")
             var fn_get_path = dl_sym(shell32, "SHGetPathFromIDListW")
             if fn_browse != 0 and fn_get_path != 0:
@@ -394,6 +434,7 @@ def _dispatch_win32_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
                 _fd_put32(bi, 32, BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE)
                 comptime BrowseFn = def(Int) thin abi("C") -> UInt64
                 comptime GetPathFn = def(UInt64, Int) thin abi("C") -> Int32
+                comptime CoFreeFn = def(UInt64) thin abi("C") -> None
                 var pidl = Pointer(to=fn_browse).unsafe_bitcast[BrowseFn]()[unsafe_offset=0](Int(bi.unsafe_ptr()))
                 _ = len(bi)
                 _ = len(title_w)
@@ -406,7 +447,14 @@ def _dispatch_win32_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
                         if p.byte_length() > 0:
                             res.accepted = True
                             res.paths.append(p)
+                    if fn_co_free != 0:
+                        Pointer(to=fn_co_free).unsafe_bitcast[CoFreeFn]()[unsafe_offset=0](pidl)
                 _ = len(disp_buf)
+            if com_inited and fn_co_uninit != 0:
+                comptime CoUninitFn = def() thin abi("C") -> None
+                Pointer(to=fn_co_uninit).unsafe_bitcast[CoUninitFn]()[unsafe_offset=0]()
+            if ole32 != 0:
+                _ = dl_close(ole32)
             _ = dl_close(shell32)
             return res^
 
@@ -608,15 +656,13 @@ def _dispatch_linux_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
         res.backend = "linux_headless"
         res.error = "no DISPLAY or WAYLAND_DISPLAY"
         return res^
-    var pid = Int(external_call["getpid", Int32]())
-    var tmp_out = String("/tmp/flint_fd_") + String(pid) + ".out"
-
     # 1. Try zenity (supports native XDG portal when GTK_USE_PORTAL=1)
     var zenity = _find_linux_tool("zenity")
     if zenity.byte_length() > 0:
         res.backend = "linux_zenity"
+        var tmp_out = make_secure_temp_path("flint_fd", ".out")
         var argv = build_zenity_argv(mode, req, zenity)
-        var rc = run_process_redirected(argv, "", tmp_out)
+        var rc = run_process_stdout_to_file(argv, "", tmp_out, redirect_stderr=False)
         var raw = read_bytes(tmp_out)
         _ = remove_file(tmp_out)
         if rc == 0 and len(raw) > 0:
@@ -628,8 +674,9 @@ def _dispatch_linux_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
     var kdialog = _find_linux_tool("kdialog")
     if kdialog.byte_length() > 0:
         res.backend = "linux_kdialog"
+        var tmp_out = make_secure_temp_path("flint_fd", ".out")
         var argv = build_kdialog_argv(mode, req, kdialog)
-        var rc = run_process_redirected(argv, "", tmp_out)
+        var rc = run_process_stdout_to_file(argv, "", tmp_out, redirect_stderr=False)
         var raw = read_bytes(tmp_out)
         _ = remove_file(tmp_out)
         if rc == 0 and len(raw) > 0:
@@ -641,8 +688,9 @@ def _dispatch_linux_file_dialog(mode: Int, req: FileDialogRequest) -> FileDialog
     var gdbus = _find_linux_tool("gdbus")
     if gdbus.byte_length() > 0:
         res.backend = "linux_xdg_portal"
+        var tmp_out = make_secure_temp_path("flint_fd", ".out")
         var argv = build_xdg_portal_filechooser_argv(mode, req, gdbus)
-        var rc = run_process_redirected(argv, "", tmp_out)
+        var rc = run_process_stdout_to_file(argv, "", tmp_out, redirect_stderr=False)
         _ = remove_file(tmp_out)
         if rc != 0:
             res.error = "xdg portal call failed"

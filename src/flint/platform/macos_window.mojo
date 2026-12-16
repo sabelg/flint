@@ -121,7 +121,7 @@ comptime MACOS_DELEGATE_CHANGE_BACKING: Int = 7
 # [16..19]: backing_changed (Atomic[Int32])
 # [20..23]: drag_drop_ready (Atomic[Int32])
 # [24..31]: drag_sender_obj (UInt64, retained sender / pasteboard ref for performDragOperation:)
-comptime _MACOS_DELEGATE_STATE_BYTES: Int = 40
+comptime _MACOS_DELEGATE_STATE_BYTES: Int = 64
 comptime _OBJC_ASSOCIATION_ASSIGN: Int = 0
 
 
@@ -291,13 +291,33 @@ def _cocoa_del_dragging_entered(self_obj: UInt64, sel: UInt64, sender: UInt64) a
 
 def _cocoa_del_perform_drag_operation(self_obj: UInt64, sel: UInt64, sender: UInt64) abi("C") -> UInt8:
     _ = sel
-    var st = _cocoa_delegate_state_from_self(self_obj)
-    if st != 0 and sender != 0:
-        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + 24)[unsafe_offset=0] = sender
-        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 20)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
-        ](Int32(1))
-        return UInt8(1)
+    comptime if CompilationTarget.is_macos():
+        var st = _cocoa_delegate_state_from_self(self_obj)
+        if st != 0 and sender != 0:
+            var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + 32)[unsafe_offset=0]
+            var sel_retain = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + 40)[unsafe_offset=0]
+            var sel_release = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + 48)[unsafe_offset=0]
+            if fn_msg == 0 or sel_retain == 0:
+                return UInt8(0)
+            comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
+            var sender_slot = Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + 24)
+            var prev = sender_slot[unsafe_offset=0]
+            if prev != 0 and sel_release != 0:
+                _ = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](prev, sel_release)
+                sender_slot[unsafe_offset=0] = 0
+            # Retain `sender` before returning from AppKit's callback so `poll_events()` never
+            # dereferences an autoreleased `id<NSDraggingInfo>` (prevents EXC_BAD_ACCESS UAF).
+            var retained = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](sender, sel_retain)
+            if retained == 0:
+                return UInt8(0)
+            sender_slot[unsafe_offset=0] = retained
+            Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 20)[unsafe_offset=0].store[
+                ordering=Ordering.RELEASE
+            ](Int32(1))
+            return UInt8(1)
+    else:
+        _ = self_obj
+        _ = sender
     return UInt8(0)
 
 
@@ -1781,6 +1801,10 @@ struct CocoaWindow(WindowBackend):
             Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 12)[unsafe_offset=0].store[
                 ordering=Ordering.RELEASE
             ](Int32(-1))
+            # Cache `objc_msgSend` and `retain`/`release` selectors for safe callback object retention
+            Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 32)[unsafe_offset=0] = self.fn_msg_send
+            Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 40)[unsafe_offset=0] = self._objc_sel("retain")
+            Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 48)[unsafe_offset=0] = self._objc_sel("release")
             var cls_del = self._objc_cls("FlintNSWindowDelegate")
             if cls_del == 0:
                 var fn_alloc_cls = dl_sym(self.objc_lib, "objc_allocateClassPair")
@@ -2170,6 +2194,7 @@ struct CocoaWindow(WindowBackend):
                                 var fpath = self._nsstring_to_utf8(self._msg0(ns_u, "path")) if ns_u != 0 else raw_url
                                 if fpath.byte_length() > 0:
                                     self.push_dropped_file(fpath, input)
+                        _ = self._msg0(drag_sender, "release")
             # Only treat non-visible as closed if the window is NOT miniaturized in the Dock.
             if self._msg0(self.ns_window, "isVisible") == 0 and self._msg0(self.ns_window, "isMiniaturized") == 0:
                 self.handle_delegate_event(MACOS_DELEGATE_WILL_CLOSE)
@@ -2490,6 +2515,15 @@ struct CocoaWindow(WindowBackend):
     def shutdown(mut self):
         self.game_controllers.shutdown()
         comptime if CompilationTarget.is_macos():
+            if self.delegate_state_ptr != 0 and self.fn_msg_send != 0:
+                var pending_sender = Pointer[UInt64, origin=MutAnyOrigin](
+                    unsafe_from_address=self.delegate_state_ptr + 24
+                )[unsafe_offset=0]
+                if pending_sender != 0:
+                    Pointer[UInt64, origin=MutAnyOrigin](
+                        unsafe_from_address=self.delegate_state_ptr + 24
+                    )[unsafe_offset=0] = 0
+                    _ = self._msg0(pending_sender, "release")
             if self.ns_window != 0 and self.fn_msg_send != 0:
                 if self.ns_delegate != 0:
                     _ = self._msg1(self.ns_window, "setDelegate:", 0)

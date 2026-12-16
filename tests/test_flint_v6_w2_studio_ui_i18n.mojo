@@ -17,6 +17,8 @@ from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 from std.time import monotonic
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.audio.plugin import AudioPlugin
 from flint.audio.server import AudioServer
 from flint.core.math import Quat, Vec3
 from flint.devtools.mcp_auth import sign_mcp_envelope
@@ -44,6 +46,7 @@ from flint.platform.file_dialog import (
     build_kdialog_argv,
     build_xdg_portal_filechooser_argv,
     build_zenity_argv,
+    escape_gvariant_string,
     open_file_dialog,
     parse_dialog_stdout_paths,
     pick_folder_dialog,
@@ -63,12 +66,23 @@ from flint.platform.macos_window import (
     NX_DEVICERCMDKEYMASK,
     NX_DEVICERSHIFTKEYMASK,
 )
-from flint.platform.os import file_size, make_dirs, remove_file
+from flint.platform.os import (
+    file_size,
+    make_dirs,
+    make_secure_temp_path,
+    read_bytes,
+    remove_file,
+    run_process_stdout_to_file,
+)
 from flint.platform.speech import (
     A11Y_ROLE_BUTTON,
     A11Y_ROLE_CHECKBOX,
     A11yTree,
+    SPEECH_ROUTE_FORMANT,
+    SpeechQueue,
     SpeechQueueResource,
+    clear_neural_tts_provider,
+    has_neural_tts_provider,
     macos_nsaccessibility_post_announcement,
     narrate_ui_focus,
     win32_uia_raise_announcement,
@@ -1686,6 +1700,181 @@ def test_pillar7_pod4_platform_ui_text_input() raises:
     assert_equal(imap.combo_progress("finisher"), 2)
     c_in.begin_frame(); c_in.set_key(74, False); c_in.set_key(75, True); imap.update(c_in, Float32(0.05))
     assert_true(imap.combo_triggered("finisher") and imap.just_pressed("combo_finisher"), "Sequential combo must fire on final step within gap")
+
+    # 9. Post-v24 Adversarial Regression Gates (Pod 4 P0 + P1)
+    # 9a. InputCombo next-frame no-spurious-release/tap & wrong-step reset
+    c_in.begin_frame(); c_in.set_key(75, False); imap.update(c_in, Float32(0.05))
+    assert_false(imap.just_released("combo_finisher"), "Completed InputCombo must NOT fire spurious just_released next frame")
+    assert_false(imap.just_tapped("combo_finisher"), "Completed InputCombo must NOT fire spurious just_tapped next frame")
+    # Wrong step resets combo progress back to 0: light -> heavy (wrong) -> cursor == 0
+    c_in.begin_frame(); c_in.set_key(74, True); imap.update(c_in, Float32(0.05))
+    assert_equal(imap.combo_progress("finisher"), 1)
+    c_in.begin_frame(); c_in.set_key(74, False); c_in.set_key(75, True); imap.update(c_in, Float32(0.05))
+    assert_equal(imap.combo_progress("finisher"), 0, "Wrong step must reset InputCombo cursor to 0")
+    assert_false(imap.combo_triggered("finisher"))
+    # ActionChord respects blocks_lower_all modal context priority
+    var modal_ctx = InputContext("modal_pause", priority=100, blocks_lower_all=True)
+    imap.add_context(modal_ctx^)
+    imap.push_context("modal_pause")
+    var blk_in = InputState()
+    blk_in.begin_frame()
+    blk_in.pads[0].connected = True
+    blk_in.pads[0].set_control(PAD_LB, True)
+    blk_in.pads[0].set_control(PAD_RB, True)
+    imap.update(blk_in, Float32(0.016))
+    assert_false(imap.is_down("ultimate"), "Raw physical ActionChord must respect blocks_lower_all modal context")
+    _ = imap.pop_context("modal_pause")
+
+    # 9b. AudioPlugin.build() automatically registers Kokoro neural TTS & win32_uia never swallows speech
+    clear_neural_tts_provider()
+    assert_false(has_neural_tts_provider())
+    var aud_app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    AudioPlugin(headless=True).build(aud_app)
+    assert_true(has_neural_tts_provider(), "AudioPlugin.build() must register Kokoro neural TTS provider automatically")
+    assert_false(win32_uia_raise_announcement("Critical warning", True), "win32_uia_raise_announcement must never swallow speech")
+    var sq_fb = SpeechQueue(prefer_atspi2=True)
+    _ = sq_fb.enqueue("Fallback check")
+    var poll_fb = sq_fb.poll_next(allow_atspi2=False)
+    assert_true(poll_fb[0] and poll_fb[1].valid and sq_fb.last_route() == SPEECH_ROUTE_FORMANT)
+
+    # 9c. FileDialog GVariant escaping, kdialog `--` guard, secure unpredictable temp path & stderr separation
+    assert_equal(escape_gvariant_string("a'b\\c"), "a\\'b\\\\c")
+    var evil_req = FileDialogRequest("Save", "-weird-dir", "bob's\\plan.flint", flt.copy(), False)
+    var evil_portal = build_xdg_portal_filechooser_argv(FILE_DIALOG_SAVE, evil_req)
+    var opts_str = evil_portal[len(evil_portal) - 1]
+    assert_true(opts_str.find("bob\\'s\\\\plan.flint") >= 0, "GVariant default_name must escape quotes and backslashes: " + opts_str)
+    var kd_argv = build_kdialog_argv(FILE_DIALOG_SAVE, evil_req)
+    var dashdash_idx = -1
+    for ki in range(len(kd_argv)):
+        if kd_argv[ki] == "--":
+            dashdash_idx = ki
+            break
+    assert_true(dashdash_idx >= 0 and dashdash_idx + 1 < len(kd_argv) and kd_argv[dashdash_idx + 1].startswith("-weird-dir"), "kdialog must place `--` before start path")
+    var tp1 = make_secure_temp_path("flint_fd_test", ".out")
+    var tp2 = make_secure_temp_path("flint_fd_test", ".out")
+    assert_true(tp1 != tp2 and tp1.byte_length() > 32, "make_secure_temp_path must produce unpredictable unique paths")
+    # O_EXCL must refuse pre-existing files; stderr must stay separated from stdout
+    var sh_args = List[String]()
+    sh_args.append("/bin/sh")
+    sh_args.append("-c")
+    sh_args.append("printf '/tmp/picked.png\\n'; printf 'Gtk-WARNING **: noisy\\n' >&2")
+    var rc_fd = run_process_stdout_to_file(sh_args, "", tp1, redirect_stderr=False)
+    assert_equal(rc_fd, Int32(0))
+    var cap_txt = String(unsafe_from_utf8=read_bytes(tp1))
+    var cap_paths = parse_dialog_stdout_paths(cap_txt)
+    assert_equal(len(cap_paths), 1)
+    assert_equal(cap_paths[0], "/tmp/picked.png", "Stderr warnings must never pollute dialog stdout paths")
+    # Second exclusive run on the already-existing tp1 must fail with -1 (O_EXCL)
+    assert_equal(run_process_stdout_to_file(sh_args, "", tp1, redirect_stderr=False), Int32(-1))
+    _ = remove_file(tp1)
+
+    # 9d. SdfFont LRU eviction bounds dynamic_gids/dynamic_codes, expands dirty_y1 & UiContext advances font clock
+    var lru2 = SdfFont()
+    lru2.valid = True
+    lru2.atlas_width = 64
+    lru2.atlas_height = 64
+    lru2.channels = 1
+    lru2.baked_count = 1
+    lru2.baked_height = 32
+    lru2.atlas = List[UInt8](length=64 * 64, fill=0)
+    lru2.lookup = List[Int](length=0x2700, fill=-1)
+    lru2.glyphs.append(Glyph())
+    var dg = Glyph()
+    dg.x = 0; dg.y = 32; dg.w = 12; dg.h = 12; dg.last_used_frame = 1
+    lru2.glyphs.append(dg)
+    lru2.dynamic_slot_cap_w[1] = 16
+    lru2.dynamic_slot_cap_h[1] = 20
+    lru2.dynamic_slot_gids[1] = 777
+    lru2.dynamic_slot_codes[1] = 0x5000
+    lru2.gid_extra[777] = 1
+    lru2.extra[0x5000] = 1
+    lru2.dynamic_gids.append(777)
+    lru2.dynamic_codes.append(0x5000)
+    lru2.mark_clean()
+    lru2.begin_frame()  # frame_counter becomes 2
+    var ev2 = lru2._evict_lru_slot(10, 10)
+    assert_equal(ev2[2], 1)
+    assert_equal(len(lru2.dynamic_gids), 0, "LRU eviction must remove evicted gid from dynamic_gids")
+    assert_equal(len(lru2.dynamic_codes), 0, "LRU eviction must remove evicted code from dynamic_codes")
+    assert_true(lru2.dirty_y0 <= 32 and lru2.dirty_y1 >= 52, "LRU eviction must expand dirty_y1 across full cleared slot capacity height")
+    var ui_fc = UiContext()
+    var f0 = ui_fc.font.frame_counter
+    ui_fc.begin_frame(InputState(), Float32(640.0), Float32(480.0))
+    assert_equal(ui_fc.font.frame_counter, f0 + UInt64(1), "UiContext.begin_frame must advance SdfFont LRU clock")
+    ui_fc.end_frame()
+
+    # 9e. Modal nested z-order (outer before inner!) + clip isolation + content_scale mouse + focus_move_2d ring guard
+    var m_ui = UiContext()
+    var m_in = InputState()
+    m_in.begin_frame()
+    m_in.move_mouse(Float32(300.0), Float32(200.0))
+    m_ui.begin_frame(m_in, Float32(800.0), Float32(600.0), content_scale=Float32(2.0))
+    assert_true(abs(m_ui.mouse_x - Float32(150.0)) < Float32(0.01) and abs(m_ui.mouse_y - Float32(100.0)) < Float32(0.01), "content_scale=2 must convert physical pointer to logical coords")
+    # Open nested modals while a tight parent clip is active
+    m_ui.draw_list.push_clip(10, 10, 50, 50)
+    var om_open = True
+    var im_open = True
+    assert_true(m_ui.begin_modal("outer_m", "Outer", Float32(400.0), Float32(300.0), om_open))
+    assert_true(m_ui.begin_modal("inner_m", "Inner", Float32(160.0), Float32(100.0), im_open))
+    m_ui.end_modal()
+    m_ui.end_modal()
+    # Parent clip must be restored cleanly after end_modal
+    var restored_clip = m_ui.draw_list.current_clip()
+    assert_equal(Int(restored_clip[0]), 10)
+    assert_equal(Int(restored_clip[2]), 50)
+    m_ui.draw_list.pop_clip()
+    m_ui.end_frame()
+    # Find outer (w=400) and inner (w=160) modal panel rects in flushed draw_list: outer MUST precede inner AND be unclipped!
+    var outer_prim_idx = -1
+    var inner_prim_idx = -1
+    for pi in range(len(m_ui.draw_list.prims)):
+        var pr = m_ui.draw_list.prims[pi]
+        var pw = pr.x1 - pr.x0
+        var ph = pr.y1 - pr.y0
+        if abs(pw - Float32(400.0)) < Float32(0.5) and abs(ph - Float32(300.0)) < Float32(0.5):
+            outer_prim_idx = pi
+            assert_equal(pr.clip_xy0, UInt32(0), "Modal prims must ignore parent clip rect")
+            assert_equal(pr.clip_xy1, UInt32(0xFFFFFFFF), "Modal prims must use full-viewport clip")
+        elif abs(pw - Float32(160.0)) < Float32(0.5) and abs(ph - Float32(100.0)) < Float32(0.5):
+            inner_prim_idx = pi
+            assert_equal(pr.clip_xy0, UInt32(0))
+            assert_equal(pr.clip_xy1, UInt32(0xFFFFFFFF))
+    assert_true(outer_prim_idx >= 0 and inner_prim_idx > outer_prim_idx, "Outer modal must flush BEFORE inner modal so inner renders on top")
+
+    # focus_move_2d must clamp into active ring when focused_id is not a member of ring
+    var f2d_ui = UiContext()
+    f2d_ui.begin_frame(InputState(), Float32(800.0), Float32(600.0))
+    _ = f2d_ui.button("only_btn", "Only", Float32(100.0), Float32(28.0))
+    var only_id = f2d_ui.last_item_id
+    f2d_ui.cached_rects[UInt64(999999)] = RectF(0.0, 0.0, 50.0, 20.0)
+    f2d_ui.focused_id = UInt64(999999)
+    assert_equal(f2d_ui.focus_move_2d(Float32(1.0), Float32(0.0)), only_id, "focus_move_2d must jump into active ring when focused_id is outside ring")
+    f2d_ui.end_frame()
+
+    # Wrapped flexbox respects min_w & shrink=0
+    var ft_sh = FlexTree()
+    var sh_root = ft_sh.add_node(-1, FlexStyle.row(gap=0.0, pad=0.0).with_wrap(FLEX_WRAP))
+    var st_rigid = FlexStyle()
+    st_rigid.min_w = Float32(120.0)
+    st_rigid.shrink = Float32(0.0)
+    var rigid_n = ft_sh.add_node(sh_root, st_rigid, Float32(150.0), Float32(30.0))
+    ft_sh.solve(RectF(0.0, 0.0, 80.0, 100.0), sh_root)
+    assert_true(ft_sh.nodes[rigid_n].rect.w >= Float32(149.5), "Wrapped flex item with shrink=0 must not shrink below basis")
+
+    # 9f. OpenType COLR version guard (reject version != 0) & CPAL unsigned records_rel bounds check
+    var colr_v1 = colr.copy()
+    colr_v1[1] = UInt8(1)  # version = 1
+    assert_false(colr_find_base_glyph_record(colr_v1, 0, len(colr_v1), 42)[0], "COLR v1 must be rejected by v0 parser")
+    assert_equal(len(parse_colr_cpal_layers(colr_v1, cpal, 42)), 0)
+    var bad_cpal = cpal.copy()
+    # Set colorRecordsOffset = 10 (< 12 + numPalettes*2 = 16): must fall back safely to white
+    bad_cpal[8] = 0; bad_cpal[9] = 0; bad_cpal[10] = 0; bad_cpal[11] = 10
+    var fallback_rgba = cpal_lookup_rgba(bad_cpal, 0, len(bad_cpal), 0, 0)
+    assert_equal(Int(fallback_rgba[0]), 255)
+    assert_equal(Int(fallback_rgba[1]), 255)
+    assert_equal(Int(fallback_rgba[2]), 255)
+    assert_equal(Int(fallback_rgba[3]), 255)
+
     print("[PASS] Pillar 7: Pod 4 Platform/FileDialog/A11yTree/LRU-SDF/COLR-CPAL/ICU/UI-Widgets/InputMap-Combos")
 
 

@@ -18,7 +18,9 @@ Provides:
   stops the RT thread cleanly in `STAGE_SHUTDOWN`.
 """
 from std.collections import Dict, List
+from std.ffi import external_call, _get_global
 from std.math import abs, max, exp, isfinite
+from std.sys import size_of
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -66,7 +68,10 @@ from flint.audio.server import (
     MAX_VEHICLE_AUDIO_SLOTS,
     SoundHandle,
 )
-from flint.platform.speech import SpeechQueueResource
+from flint.ml.kokoro import KokoroTTS
+from flint.ml.phonemize import G2P
+from flint.platform.os import file_size
+from flint.platform.speech import SpeechQueueResource, register_neural_tts_provider
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -88,6 +93,118 @@ from flint.physics.plugin import (
 from flint.physics.world import PhysicsWorld, SceneCastHit
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import GlobalTransform, SerializableComponent
+
+
+# ---------------------------------------------------------------------------
+# Automatic Kokoro-82M Neural TTS Registration (keeps `flint.platform.speech` free of `flint.ml`)
+# ---------------------------------------------------------------------------
+
+struct _KokoroAudioBackendSlot(Movable):
+    var tts: Optional[KokoroTTS]
+    var gb: Optional[G2P]
+    var dir: String
+
+    def __init__(out self):
+        self.tts = None
+        self.gb = None
+        self.dir = String()
+
+
+def _kokoro_backend_slot_init() -> Optional[Pointer[NoneType, MutUntrackedOrigin]]:
+    var raw = external_call["calloc", Int](Int(1), max(64, size_of[_KokoroAudioBackendSlot]()))
+    var p = Pointer[_KokoroAudioBackendSlot, MutAnyOrigin](unsafe_from_address=raw)
+    __get_address_as_uninit_lvalue(p._mlir_value) = _KokoroAudioBackendSlot()
+    return Pointer[NoneType, MutUntrackedOrigin](unsafe_from_address=raw)
+
+
+def _kokoro_backend_slot_destroy(p: Optional[Pointer[NoneType, MutUntrackedOrigin]]):
+    pass
+
+
+def _kokoro_backend_slot() -> Pointer[_KokoroAudioBackendSlot, MutAnyOrigin]:
+    var g = _get_global[
+        "FLINT_AUDIO_KOKORO_BACKEND_SLOT",
+        _kokoro_backend_slot_init,
+        _kokoro_backend_slot_destroy,
+    ]()
+    return Pointer[_KokoroAudioBackendSlot, MutAnyOrigin](unsafe_from_address=Int(g.value()))
+
+
+def _kokoro_blend_voice(mut tts: KokoroTTS, spec: String) raises:
+    """Registers a weighted style blend `\"a*0.7+b*0.3\"` under its own name in `tts.voices`."""
+    if spec in tts.voices:
+        return
+    var acc = List[Float32]()
+    var total = Float32(0.0)
+    for part in spec.split("+"):
+        var p = String(part)
+        var w = Float32(1.0)
+        var name = p
+        var star = p.find("*")
+        if star >= 0:
+            name = String(p[byte=0:star])
+            w = Float32(Float64(String(p[byte=star + 1:])))
+        var pack = tts.voice(name)
+        if len(acc) == 0:
+            acc = List[Float32](length=len(pack), fill=0.0)
+        for k in range(min(len(acc), len(pack))):
+            acc[k] += pack[k] * w
+        total += w
+    if total > Float32(0.0) and total != Float32(1.0):
+        for k in range(len(acc)):
+            acc[k] /= total
+    tts.voices[spec] = acc^
+
+
+def _kokoro_ensure_provider(dir: String, gpu: Bool) -> Bool:
+    var b = _kokoro_backend_slot()
+    if b[].tts and b[].dir == dir:
+        return True
+    b[].tts = None
+    b[].gb = None
+    b[].dir = dir
+    try:
+        var tts = KokoroTTS.load(dir, gpu)
+        b[].tts = tts^
+        if file_size(dir + "/lexicon/gb_gold.json") > 0:
+            b[].gb = G2P.load(dir + "/lexicon", True)
+        return True
+    except e:
+        print("[flint.audio] Kokoro failed to load from", dir, "(", e, "), using Klatt fallback")
+        b[].tts = None
+        return False
+
+
+def _kokoro_synth_provider(
+    text: String,
+    voice: String,
+    speed: Float64,
+    british: Bool,
+    out_ptr: Pointer[List[Float32], MutAnyOrigin],
+) -> Bool:
+    var b = _kokoro_backend_slot()
+    if not b[].tts:
+        return False
+    try:
+        ref tts = b[].tts.value()
+        if voice.find("+") >= 0:
+            _kokoro_blend_voice(tts, voice)
+        var phonemes: String
+        if british and b[].gb:
+            phonemes = b[].gb.value().phonemize(text).phonemes
+        else:
+            phonemes = tts.g2p.phonemize(text).phonemes
+        var sp = tts.speak_phonemes(phonemes, voice, speed)
+        out_ptr[unsafe_offset=0] = sp.samples.copy()
+        return len(out_ptr[unsafe_offset=0]) > 0
+    except e:
+        print("[flint.audio] Kokoro synthesis failed (", e, "), using Klatt fallback")
+        return False
+
+
+def register_kokoro_neural_tts():
+    """Registers `flint.ml.kokoro.KokoroTTS` as the active neural TTS provider for `flint.platform.speech`."""
+    register_neural_tts_provider(_kokoro_ensure_provider, _kokoro_synth_provider)
 
 
 # ---------------------------------------------------------------------------
@@ -1874,6 +1991,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         self.occlusion_every_n_frames = max(1, occlusion_every_n_frames)
 
     def build(self, mut app: EngineApp):
+        register_kokoro_neural_tts()
         register_audio_components(app.world)
         var eff_headless = self.headless or app.config.headless
         if not app.resources.has[AudioServer]():

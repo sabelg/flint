@@ -63,7 +63,12 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
   let gyroListening = false;
   let pointerX = -1,
     pointerY = -1,
-    pressed = false;
+    pressed = false,
+    pointerDeltaX = 0,
+    pointerDeltaY = 0,
+    wheelDeltaX = 0,
+    wheelDeltaY = 0;
+  const pointerButtons = new Set();
 
   function ensureGyroListener() {
     if (gyroListening || typeof window === "undefined") return;
@@ -252,8 +257,36 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     },
     flint_key_down: (code) => Number(keys.has(code)),
     flint_pointer_down: () => Number(pressed),
+    flint_pointer_button_down: (button) => Number(pointerButtons.has(button | 0)),
     flint_pointer_x: () => pointerX,
     flint_pointer_y: () => pointerY,
+    flint_pointer_delta_x: () => pointerDeltaX,
+    flint_pointer_delta_y: () => pointerDeltaY,
+    flint_wheel_x: () => wheelDeltaX,
+    flint_wheel_y: () => wheelDeltaY,
+    flint_request_pointer_lock: () => {
+      try {
+        canvas?.requestPointerLock?.();
+      } catch {}
+    },
+    flint_exit_pointer_lock: () => {
+      try {
+        if (typeof document !== "undefined") document.exitPointerLock?.();
+      } catch {}
+    },
+    flint_pointer_locked: () => Number(typeof document !== "undefined" && document.pointerLockElement === canvas),
+    flint_viewport_width: () => {
+      const w = canvas?.clientWidth || canvas?.getBoundingClientRect?.().width || (typeof window !== "undefined" ? window.innerWidth : 1) || 1;
+      return Math.max(1, Math.round(w)) | 0;
+    },
+    flint_viewport_height: () => {
+      const h = canvas?.clientHeight || canvas?.getBoundingClientRect?.().height || (typeof window !== "undefined" ? window.innerHeight : 1) || 1;
+      return Math.max(1, Math.round(h)) | 0;
+    },
+    flint_device_pixel_ratio: () => {
+      const dpr = typeof window !== "undefined" ? Number(window.devicePixelRatio) : 1;
+      return Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    },
     flint_ghost_record: (t, x, y, z, yaw) => {
       const controller = ghost || globalThis.flintGhost;
       if (
@@ -496,7 +529,10 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
   }
   function release() {
     pressed = false;
+    pointerButtons.clear();
     pointerX = pointerY = -1;
+    pointerDeltaX = pointerDeltaY = 0;
+    wheelDeltaX = wheelDeltaY = 0;
     keys.clear();
     activeTouches.clear();
   }
@@ -525,6 +561,16 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
   ]) {
     canvas.addEventListener(type, (event) => {
       locate(event);
+      if (type === "pointermove") {
+        if (Number.isFinite(event.movementX)) pointerDeltaX += event.movementX;
+        if (Number.isFinite(event.movementY)) pointerDeltaY += event.movementY;
+      }
+      if (type === "pointerdown") {
+        pointerButtons.add(event.button | 0);
+      }
+      if (type === "pointerup") {
+        pointerButtons.delete(event.button | 0);
+      }
       if (type === "pointerup" && event.pointerType === "touch") {
         activeTouches.delete(event.pointerId);
       }
@@ -534,6 +580,10 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
       }
     });
   }
+  canvas.addEventListener("wheel", (event) => {
+    if (Number.isFinite(event.deltaX)) wheelDeltaX += event.deltaX;
+    if (Number.isFinite(event.deltaY)) wheelDeltaY += event.deltaY;
+  }, { passive: true });
   canvas.addEventListener("pointerleave", (e) => {
     if (e.isPrimary) pointerX = pointerY = -1;
   });
@@ -628,6 +678,10 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
     exports: instance.exports,
     frame(dt, time) {
       instance.exports.flint_frame(dt, time);
+      pointerDeltaX = 0;
+      pointerDeltaY = 0;
+      wheelDeltaX = 0;
+      wheelDeltaY = 0;
       syncTransformSlab();
     },
     syncTransformSlab,

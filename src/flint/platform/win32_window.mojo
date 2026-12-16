@@ -91,6 +91,14 @@ comptime WM_IME_ENDCOMPOSITION: Int = 0x010E
 comptime WM_IME_COMPOSITION: Int = 0x010F
 comptime WM_INPUT: Int = 0x00FF
 comptime WM_ACTIVATEAPP: Int = 0x001C
+comptime WM_SETCURSOR: Int = 0x0020
+comptime HTCLIENT: Int = 1
+
+# Per-window WndProc state block + SPSC message ring layout
+comptime _W32_RING_CAP: Int = 64
+comptime _W32_RING_SLOT_BYTES: Int = 40
+comptime _W32_STATE_HDR_BYTES: Int = 64
+comptime _W32_STATE_TOTAL_BYTES: Int = _W32_STATE_HDR_BYTES + _W32_RING_CAP * _W32_RING_SLOT_BYTES
 comptime WM_MOUSEMOVE: Int = 0x0200
 comptime WM_LBUTTONDOWN: Int = 0x0201
 comptime WM_LBUTTONUP: Int = 0x0202
@@ -725,6 +733,7 @@ struct Win32ProcTable(Copyable, Movable):
     var fn_set_window_long_ptr: Int
     var fn_set_window_pos: Int
     var fn_get_window_rect: Int
+    var fn_get_client_rect: Int
     var fn_monitor_from_window: Int
     var fn_get_monitor_info: Int
     var fn_register_raw_input_devices: Int
@@ -759,6 +768,7 @@ struct Win32ProcTable(Copyable, Movable):
         self.fn_set_window_long_ptr = 0
         self.fn_set_window_pos = 0
         self.fn_get_window_rect = 0
+        self.fn_get_client_rect = 0
         self.fn_monitor_from_window = 0
         self.fn_get_monitor_info = 0
         self.fn_register_raw_input_devices = 0
@@ -802,6 +812,7 @@ struct Win32ProcTable(Copyable, Movable):
             self.fn_set_window_long_ptr = _win32_get_proc(user32, "SetWindowLongPtrW")
             self.fn_set_window_pos = _win32_get_proc(user32, "SetWindowPos")
             self.fn_get_window_rect = _win32_get_proc(user32, "GetWindowRect")
+            self.fn_get_client_rect = _win32_get_proc(user32, "GetClientRect")
             self.fn_monitor_from_window = _win32_get_proc(user32, "MonitorFromWindow")
             self.fn_get_monitor_info = _win32_get_proc(user32, "GetMonitorInfoW")
             self.fn_register_raw_input_devices = _win32_get_proc(user32, "RegisterRawInputDevices")
@@ -839,6 +850,7 @@ struct Win32ProcTable(Copyable, Movable):
             self.fn_set_window_long_ptr,
             self.fn_set_window_pos,
             self.fn_get_window_rect,
+            self.fn_get_client_rect,
             self.fn_monitor_from_window,
             self.fn_get_monitor_info,
             self.fn_register_raw_input_devices,
@@ -866,16 +878,70 @@ struct Win32ProcTable(Copyable, Movable):
                 self.resolved_count += 1
 
 
+@always_inline
+def _win32_is_wndproc_forwarded_msg(msg: Int) -> Bool:
+    return (
+        msg == WM_DPICHANGED
+        or msg == WM_SIZE
+        or msg == WM_SETFOCUS
+        or msg == WM_KILLFOCUS
+        or msg == WM_ACTIVATEAPP
+        or msg == WM_IME_STARTCOMPOSITION
+        or msg == WM_IME_COMPOSITION
+        or msg == WM_IME_ENDCOMPOSITION
+        or msg == WM_SETCURSOR
+    )
+
+
+def _win32_ring_push(
+    state_addr: Int,
+    msg: UInt32,
+    wparam: UInt64,
+    lparam: Int64,
+    has_rect: Bool = False,
+    r_left: Int32 = 0,
+    r_top: Int32 = 0,
+    r_right: Int32 = 0,
+    r_bottom: Int32 = 0,
+) -> Bool:
+    """Lock-free SPSC ring push for non-queued Win32 `WndProc` messages (`_W32_RING_CAP` slots)."""
+    if state_addr == 0:
+        return False
+    var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_addr + 48)
+    var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_addr + 52)
+    var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+    var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    if (w - r) >= _W32_RING_CAP:
+        return False
+    var slot_addr = state_addr + _W32_STATE_HDR_BYTES + (w % _W32_RING_CAP) * _W32_RING_SLOT_BYTES
+    Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0] = msg
+    Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 4)[unsafe_offset=0] = UInt32(1) if has_rect else UInt32(0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0] = wparam
+    Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 16)[unsafe_offset=0] = lparam
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 24)[unsafe_offset=0] = r_left
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 28)[unsafe_offset=0] = r_top
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 32)[unsafe_offset=0] = r_right
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 36)[unsafe_offset=0] = r_bottom
+    w_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(w + 1))
+    return True
+
+
 def _win32_wndproc_trampoline(
     hwnd: Int, msg: UInt32, wparam: UInt64, lparam: Int64
 ) abi("C") -> Int64:
-    """Win32 `WNDPROC` callback: uses cached proc pointers stored in `GWLP_USERDATA` state block."""
+    """Win32 `WNDPROC` callback: routes non-queued messages (`WM_DPICHANGED`, `WM_SIZE`,
+    `WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_ACTIVATEAPP`, `WM_IME_*`, `WM_SETCURSOR`) into the
+    window-associated ring buffer and applies the cached `HCURSOR` directly on `WM_SETCURSOR`."""
     comptime if IS_WINDOWS:
-        # Layout of 32-byte `wndproc_state_ptr`:
-        # [0..7]: Atomic[Int32] close_flag
-        # [8..15]: fn_def_window_proc (Int)
+        # Layout of `wndproc_state_ptr` header (`_W32_STATE_HDR_BYTES` = 64B):
+        # [0..7]:   Atomic[Int32] close_flag
+        # [8..15]:  fn_def_window_proc (Int)
         # [16..23]: fn_post_quit_message (Int)
         # [24..31]: fn_get_window_long_ptr (Int)
+        # [32..39]: fn_set_cursor (Int)
+        # [40..47]: cached_hcursor (UInt64)
+        # [48..51]: Atomic[Int32] ring_write_idx
+        # [52..55]: Atomic[Int32] ring_read_idx
         var h_user32 = _win32_get_module_handle("user32.dll")
         if h_user32 == 0:
             return 0
@@ -901,6 +967,38 @@ def _win32_wndproc_trampoline(
                         comptime PostQuitFn = def(Int32) thin abi("C") -> None
                         Pointer(to=fn_post_quit).unsafe_bitcast[PostQuitFn]()[unsafe_offset=0](0)
             return 0
+        if msg == UInt32(WM_SETCURSOR) and state_addr != 0:
+            var ht = Int(UInt64(lparam) & 0xFFFF)
+            if ht == HTCLIENT:
+                var fn_set_cur = Pointer[Int, origin=ImmutAnyOrigin](
+                    unsafe_from_address=state_addr + 32
+                )[unsafe_offset=0]
+                var hcur = Pointer[UInt64, origin=ImmutAnyOrigin](
+                    unsafe_from_address=state_addr + 40
+                )[unsafe_offset=0]
+                if fn_set_cur != 0 and hcur != 0:
+                    comptime SetCurFn = def(UInt64) thin abi("C") -> UInt64
+                    _ = Pointer(to=fn_set_cur).unsafe_bitcast[SetCurFn]()[unsafe_offset=0](hcur)
+                    _ = _win32_ring_push(state_addr, msg, wparam, lparam)
+                    return 1
+        var msg_i = Int(msg)
+        if state_addr != 0 and _win32_is_wndproc_forwarded_msg(msg_i):
+            if msg_i == WM_DPICHANGED and lparam != 0:
+                # Copy suggested RECT synchronously while Windows' stack pointer is valid.
+                var rp = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(lparam))
+                _ = _win32_ring_push(
+                    state_addr,
+                    msg,
+                    wparam,
+                    lparam,
+                    True,
+                    rp[unsafe_offset=0],
+                    rp[unsafe_offset=1],
+                    rp[unsafe_offset=2],
+                    rp[unsafe_offset=3],
+                )
+                return 0
+            _ = _win32_ring_push(state_addr, msg, wparam, lparam)
         var def_proc = (
             Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=state_addr + 8)[unsafe_offset=0]
             if state_addr != 0
@@ -955,6 +1053,7 @@ struct Win32Window(WindowBackend):
     var active_flag: Bool
     var cursor_hidden: Bool
     var cursor_shape: Int
+    var cached_hcursor: UInt64
     var ime_active: Bool
     var ime_caret_x: Int
     var ime_caret_y: Int
@@ -1001,6 +1100,7 @@ struct Win32Window(WindowBackend):
         self.active_flag = False
         self.cursor_hidden = False
         self.cursor_shape = 1
+        self.cached_hcursor = 0
         self.ime_active = False
         self.ime_caret_x = 0
         self.ime_caret_y = 0
@@ -1047,6 +1147,7 @@ struct Win32Window(WindowBackend):
         self.active_flag = existing.active_flag
         self.cursor_hidden = existing.cursor_hidden
         self.cursor_shape = existing.cursor_shape
+        self.cached_hcursor = existing.cached_hcursor
         self.ime_active = existing.ime_active
         self.ime_caret_x = existing.ime_caret_x
         self.ime_caret_y = existing.ime_caret_y
@@ -1065,6 +1166,7 @@ struct Win32Window(WindowBackend):
         existing.shell32_lib = 0
         existing.gpu_swapchain = 0
         existing.wndproc_state_ptr = 0
+        existing.cached_hcursor = 0
         existing.active_flag = False
 
     def __deinit__(deinit self):
@@ -1197,11 +1299,14 @@ struct Win32Window(WindowBackend):
                 self.shutdown()
                 return False
 
-            self.wndproc_state_ptr = external_call["calloc", Int](Int(4), Int(8))
+            self.cached_hcursor = hcursor
+            self.wndproc_state_ptr = external_call["calloc", Int](Int(1), Int(_W32_STATE_TOTAL_BYTES))
             if self.wndproc_state_ptr != 0:
                 Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 8)[unsafe_offset=0] = self.procs.fn_def_window_proc
                 Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 16)[unsafe_offset=0] = self.procs.fn_post_quit_message
                 Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 24)[unsafe_offset=0] = self.procs.fn_get_window_long_ptr
+                Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 32)[unsafe_offset=0] = self.procs.fn_set_cursor
+                Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 40)[unsafe_offset=0] = hcursor
                 if self.procs.fn_set_window_long_ptr != 0:
                     comptime SetLongPtrFn = def(UInt64, Int32, Int64) thin abi("C") -> Int64
                     _ = Pointer(to=self.procs.fn_set_window_long_ptr).unsafe_bitcast[SetLongPtrFn]()[unsafe_offset=0](
@@ -1391,14 +1496,14 @@ struct Win32Window(WindowBackend):
     def apply_dpi_changed_rect(
         mut self, new_dpi: Int, left: Int32, top: Int32, right: Int32, bottom: Int32
     ):
-        """Applies `WM_DPICHANGED` DPI & suggested window `RECT` (testable cross-platform)."""
+        """Applies `WM_DPICHANGED` DPI & suggested outer window `RECT`, then queries `GetClientRect`
+        on live Windows surfaces so `self.width`/`self.height` track client pixels (not outer frame)."""
         if new_dpi > 0:
             self.dpi = max(96, new_dpi)
         var sw = max(1, Int(right - left))
         var sh = max(1, Int(bottom - top))
-        self.width = sw
-        self.height = sh
-        self.dib_header = win32_pack_bitmapinfoheader(sw, sh)
+        var cw = sw
+        var ch = sh
         comptime if IS_WINDOWS:
             if self.active() and self.procs.fn_set_window_pos != 0:
                 comptime SetPosFn = def(UInt64, UInt64, Int32, Int32, Int32, Int32, UInt32) thin abi("C") -> Int32
@@ -1406,6 +1511,22 @@ struct Win32Window(WindowBackend):
                 _ = Pointer(to=fn_sp).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
                     self.hwnd, 0, left, top, Int32(sw), Int32(sh), SWP_NOZORDER | SWP_NOACTIVATE
                 )
+            if self.active() and self.procs.fn_get_client_rect != 0:
+                var cr = win32_pack_rect(0, 0, 0, 0)
+                comptime GetCliRectFn = def(UInt64, Int) thin abi("C") -> Int32
+                var fn_gcr = self.procs.fn_get_client_rect
+                if Pointer(to=fn_gcr).unsafe_bitcast[GetCliRectFn]()[unsafe_offset=0](
+                    self.hwnd, Int(cr.unsafe_ptr())
+                ) != 0:
+                    var rw = Int(Int32(_w32_get32(cr, 8)) - Int32(_w32_get32(cr, 0)))
+                    var rh = Int(Int32(_w32_get32(cr, 12)) - Int32(_w32_get32(cr, 4)))
+                    if rw > 0 and rh > 0:
+                        cw = rw
+                        ch = rh
+                _ = len(cr)
+        self.width = cw
+        self.height = ch
+        self.dib_header = win32_pack_bitmapinfoheader(cw, ch)
         self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, WM_DPICHANGED)
 
     def _apply_ime_windows(self):
@@ -1476,6 +1597,11 @@ struct Win32Window(WindowBackend):
                 var fn_sc = self.procs.fn_set_cursor
                 var hc = Pointer(to=fn_lc).unsafe_bitcast[LoadCurFn]()[unsafe_offset=0](0, idc)
                 if hc != 0:
+                    self.cached_hcursor = hc
+                    if self.wndproc_state_ptr != 0:
+                        Pointer[UInt64, origin=MutAnyOrigin](
+                            unsafe_from_address=self.wndproc_state_ptr + 40
+                        )[unsafe_offset=0] = hc
                     _ = Pointer(to=fn_sc).unsafe_bitcast[SetCurFn]()[unsafe_offset=0](hc)
                     return True
         return False
@@ -1582,6 +1708,15 @@ struct Win32Window(WindowBackend):
                                 )
                         self.apply_ime_composition(pre_u16, res_u16, cursor_cp, flags, input)
                         _ = Pointer(to=fn_rc).unsafe_bitcast[ImmRelCtxFn]()[unsafe_offset=0](self.hwnd, himc)
+            return
+        if msg == WM_SETCURSOR:
+            var ht = Int(UInt64(lparam) & 0xFFFF)
+            if ht == HTCLIENT:
+                comptime if IS_WINDOWS:
+                    if self.active() and self.procs.fn_set_cursor != 0 and self.cached_hcursor != 0:
+                        comptime SetCurFn = def(UInt64) thin abi("C") -> UInt64
+                        var fn_sc = self.procs.fn_set_cursor
+                        _ = Pointer(to=fn_sc).unsafe_bitcast[SetCurFn]()[unsafe_offset=0](self.cached_hcursor)
             return
         if msg == WM_INPUT:
             comptime if IS_WINDOWS:
@@ -1694,6 +1829,34 @@ struct Win32Window(WindowBackend):
             input.wheel_x += Float32(delta) / Float32(120.0)
             return
 
+    def _drain_wndproc_ring(mut self, mut input: InputState) -> Int:
+        """Drains non-queued Win32 `WndProc` messages forwarded by `_win32_wndproc_trampoline`."""
+        if self.wndproc_state_ptr == 0:
+            return 0
+        var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 48)
+        var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 52)
+        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var drained = 0
+        while r < w:
+            var slot_addr = self.wndproc_state_ptr + _W32_STATE_HDR_BYTES + (r % _W32_RING_CAP) * _W32_RING_SLOT_BYTES
+            var m_id = Int(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0])
+            var flags = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 4)[unsafe_offset=0]
+            var wp = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0]
+            var lp = Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 16)[unsafe_offset=0]
+            var rl = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 24)[unsafe_offset=0]
+            var rt = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 28)[unsafe_offset=0]
+            var rr = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 32)[unsafe_offset=0]
+            var rb = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 36)[unsafe_offset=0]
+            r += 1
+            r_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(r))
+            if m_id == WM_DPICHANGED and flags != UInt32(0):
+                self.apply_dpi_changed_rect(Int(wp & 0xFFFF), rl, rt, rr, rb)
+            else:
+                self.process_win32_message(m_id, wp, lp, input)
+            drained += 1
+        return drained
+
     def poll_events(mut self, mut input: InputState):
         comptime if IS_WINDOWS:
             if not self.active() or self.user32_lib == 0:
@@ -1704,6 +1867,7 @@ struct Win32Window(WindowBackend):
                 )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
                 if flag != 0:
                     self.close_requested = True
+            _ = self._drain_wndproc_ring(input)
             var fn_peek = self.procs.fn_peek_message
             var fn_trans = self.procs.fn_translate_message
             var fn_disp = self.procs.fn_dispatch_message
@@ -1723,12 +1887,14 @@ struct Win32Window(WindowBackend):
                 var m_id = Int(_w32_get32(msg_buf, 8))
                 var wp = _w32_get64(msg_buf, 16)
                 var lp = Int64(_w32_get64(msg_buf, 24))
-                self.process_win32_message(m_id, wp, lp, input)
+                if not _win32_is_wndproc_forwarded_msg(m_id):
+                    self.process_win32_message(m_id, wp, lp, input)
                 if fn_trans != 0:
                     _ = Pointer(to=fn_trans).unsafe_bitcast[TransFn]()[unsafe_offset=0](msg_ptr)
                 if fn_disp != 0:
                     _ = Pointer(to=fn_disp).unsafe_bitcast[DispFn]()[unsafe_offset=0](msg_ptr)
             _ = len(msg_buf)
+            _ = self._drain_wndproc_ring(input)
             self.poll_xinput_gamepads(input)
             if self.wndproc_state_ptr != 0:
                 var flag = Pointer[Atomic[Int32], origin=MutAnyOrigin](
@@ -1737,6 +1903,7 @@ struct Win32Window(WindowBackend):
                 if flag != 0:
                     self.close_requested = True
         else:
+            _ = self._drain_wndproc_ring(input)
             _ = input.uses_legacy_jsdev()
 
     def present_argb(mut self, pixels: List[UInt32], width: Int, height: Int):
@@ -2017,8 +2184,6 @@ struct Win32Window(WindowBackend):
                 if fn_dest != 0:
                     comptime DestFn = def(UInt64) thin abi("C") -> Int32
                     _ = Pointer(to=fn_dest).unsafe_bitcast[DestFn]()[unsafe_offset=0](self.hwnd)
-            if self.wndproc_state_ptr != 0:
-                external_call["free", NoneType](self.wndproc_state_ptr)
             _win32_free_dll(self.shell32_lib)
             _win32_free_dll(self.dxgi_lib)
             _win32_free_dll(self.xinput_lib)
@@ -2027,6 +2192,8 @@ struct Win32Window(WindowBackend):
             _win32_free_dll(self.gdi32_lib)
             _win32_free_dll(self.user32_lib)
             _win32_free_dll(self.kernel32_lib)
+        if self.wndproc_state_ptr != 0:
+            external_call["free", NoneType](self.wndproc_state_ptr)
         self.hwnd = 0
         self.hinstance = 0
         self.hdc = 0
@@ -2055,6 +2222,7 @@ struct Win32Window(WindowBackend):
         self.pointer_locked = False
         self.cursor_hidden = False
         self.cursor_shape = 1
+        self.cached_hcursor = 0
         self.ime_active = False
         self.ime_caret_x = 0
         self.ime_caret_y = 0

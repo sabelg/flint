@@ -279,23 +279,31 @@ def cpal_lookup_rgba(
     """Resolves a `(palette_index, entry_index)` color record from an OpenType `CPAL` table (BGRA -> RGBA)."""
     if cpal_off < 0 or cpal_len < 14 or cpal_off + cpal_len > len(cpal_data):
         return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var version = _ttf_u16_at(cpal_data, cpal_off)
+    if version != 0 and version != 1:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
     var num_entries = _ttf_u16_at(cpal_data, cpal_off + 2)
     var num_palettes = _ttf_u16_at(cpal_data, cpal_off + 4)
     var num_records = _ttf_u16_at(cpal_data, cpal_off + 6)
-    var records_rel = _ttf_u32_at(cpal_data, cpal_off + 8)
+    var records_rel_u = UInt64(_ttf_u32_at(cpal_data, cpal_off + 8)) & UInt64(0xFFFFFFFF)
+    var cpal_len_u = UInt64(cpal_len)
     if num_entries <= 0 or num_palettes <= 0 or entry_index < 0 or entry_index >= num_entries:
         return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
-    var pal = max(0, min(num_palettes - 1, palette_index))
-    var idx_off = cpal_off + 12 + pal * 2
-    if idx_off + 2 > cpal_off + cpal_len:
+    var min_records_rel = UInt64(12) + UInt64(num_palettes) * UInt64(2)
+    if records_rel_u < min_records_rel or records_rel_u > cpal_len_u:
         return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
-    var first_rec = _ttf_u16_at(cpal_data, idx_off)
+    var pal = max(0, min(num_palettes - 1, palette_index))
+    var idx_rel_u = UInt64(12) + UInt64(pal) * UInt64(2)
+    if idx_rel_u + UInt64(2) > cpal_len_u:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var first_rec = _ttf_u16_at(cpal_data, cpal_off + Int(idx_rel_u))
     var rec_idx = first_rec + entry_index
     if rec_idx < 0 or rec_idx >= num_records:
         return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
-    var rec_off = cpal_off + records_rel + rec_idx * 4
-    if rec_off < cpal_off or rec_off + 4 > cpal_off + cpal_len:
+    var rec_bytes_u = UInt64(rec_idx) * UInt64(4)
+    if rec_bytes_u + UInt64(4) > cpal_len_u - records_rel_u:
         return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var rec_off = cpal_off + Int(records_rel_u + rec_bytes_u)
     # OpenType CPAL ColorRecord byte order is BGRA
     var b = cpal_data[rec_off]
     var g = cpal_data[rec_off + 1]
@@ -310,10 +318,17 @@ def colr_find_base_glyph_record(
     """Binary-searches `COLR` v0 `BaseGlyphRecord`s for `glyph_id`. Returns `(found, first_layer, num_layers)`."""
     if glyph_id < 0 or colr_off < 0 or colr_len < 14 or colr_off + colr_len > len(data):
         return (False, 0, 0)
-    var num_base = _ttf_u16_at(data, colr_off + 2)
-    var base_rel = _ttf_u32_at(data, colr_off + 4)
-    if num_base <= 0 or base_rel < 14 or base_rel + num_base * 6 > colr_len:
+    var version = _ttf_u16_at(data, colr_off)
+    if version != 0:
         return (False, 0, 0)
+    var num_base = _ttf_u16_at(data, colr_off + 2)
+    var base_rel_u = UInt64(_ttf_u32_at(data, colr_off + 4)) & UInt64(0xFFFFFFFF)
+    var colr_len_u = UInt64(colr_len)
+    if num_base <= 0 or base_rel_u < UInt64(14) or base_rel_u > colr_len_u:
+        return (False, 0, 0)
+    if UInt64(num_base) * UInt64(6) > colr_len_u - base_rel_u:
+        return (False, 0, 0)
+    var base_rel = Int(base_rel_u)
     var lo = 0
     var hi = num_base - 1
     while lo <= hi:
@@ -346,14 +361,18 @@ def parse_colr_cpal_layers(
     var rec = colr_find_base_glyph_record(colr_data, colr_off, clen, glyph_id)
     if not rec[0] or rec[2] <= 0:
         return out^
-    var layer_rel = _ttf_u32_at(colr_data, colr_off + 8)
+    var layer_rel_u = UInt64(_ttf_u32_at(colr_data, colr_off + 8)) & UInt64(0xFFFFFFFF)
+    var clen_u = UInt64(clen)
     var num_layers_total = _ttf_u16_at(colr_data, colr_off + 12)
     var first = rec[1]
     var count = rec[2]
     if first < 0 or first + count > num_layers_total:
         return out^
-    if layer_rel < 14 or layer_rel + (first + count) * 4 > clen:
+    if layer_rel_u < UInt64(14) or layer_rel_u > clen_u:
         return out^
+    if UInt64(first + count) * UInt64(4) > clen_u - layer_rel_u:
+        return out^
+    var layer_rel = Int(layer_rel_u)
     for i in range(count):
         var l_off = colr_off + layer_rel + (first + i) * 4
         var lgid = _ttf_u16_at(colr_data, l_off)

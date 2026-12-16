@@ -41,7 +41,7 @@ from std.sys import size_of
 from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
-from flint.platform.os import env_now, file_size, read_bytes, write_bytes, make_dirs, rename_file, close_fd
+from flint.platform.os import env_now, file_size, read_bytes, write_bytes, make_dirs, rename_file, close_fd, last_errno, EINTR
 from flint.platform.audio import WavClip
 from flint.platform.dsp import (
     DSP_TAU,
@@ -242,6 +242,15 @@ def clear_neural_tts_provider():
     s[].tried = False
     s[].loaded = False
     _unlock(s)
+
+
+def has_neural_tts_provider() -> Bool:
+    """Returns True when an external neural TTS provider (e.g. Kokoro via `AudioPlugin`) is registered."""
+    var s = _slot()
+    _lock(s)
+    var ok = s[].ensure_fn_addr != 0 and s[].synth_fn_addr != 0
+    _unlock(s)
+    return ok
 
 
 def _slot_init() -> Optional[Pointer[NoneType, MutUntrackedOrigin]]:
@@ -1203,25 +1212,16 @@ struct A11yTree(Copyable, Movable):
 
 
 def win32_uia_raise_announcement(text: String, interrupt: Bool = False) -> Bool:
-    """Windows UIAutomation bridge hook (`uiautomationcore.dll` `UiaClientsAreListening`).
-    Returns `False` cleanly on non-Windows targets or when no UIA client is attached."""
-    if text.byte_length() == 0:
-        return False
-    comptime if _SPEECH_IS_WINDOWS:
-        var uia = dl_open("uiautomationcore.dll")
-        if uia == 0:
-            return False
-        var fn_listening = dl_sym(uia, "UiaClientsAreListening")
-        var active = False
-        if fn_listening != 0:
-            comptime ListenFn = def() thin abi("C") -> Int32
-            active = Pointer(to=fn_listening).unsafe_bitcast[ListenFn]()[unsafe_offset=0]() != Int32(0)
-        _ = dl_close(uia)
-        _ = interrupt
-        return active
-    else:
-        _ = interrupt
-        return False
+    """Windows UIAutomation announcement hook.
+
+    NEVER returns `True` without actually delivering the utterance to an attached
+    `IRawElementProviderSimple` + `UiaRaiseNotificationEvent` provider. Until a live UIA
+    provider is bound, always returns `False` so `FormantTTS` / SAPI fallback speaks cleanly
+    instead of silently swallowing accessibility speech.
+    """
+    _ = text
+    _ = interrupt
+    return False
 
 
 def win32_uia_notify_focus_node(node: A11yNode) -> Bool:
@@ -1532,24 +1532,59 @@ def _dbus_hex_uid(uid: Int) -> String:
     return String(unsafe_from_utf8=out)
 
 
-def _write_all_fd(fd: Int, data: List[UInt8]) -> Bool:
+def _send_all_fd(fd: Int, data: List[UInt8]) -> Int:
+    """Sends all bytes in `data` over an AF_UNIX stream socket with `MSG_NOSIGNAL` (no `SIGPIPE`).
+
+    Returns:
+      - `1`: all bytes sent cleanly
+      - `0`: transient `EAGAIN`/`EWOULDBLOCK` before any byte was written (caller keeps `fd` alive)
+      - `-1`: fatal socket error or stalled partial frame (caller should close `fd`)
+    """
     comptime if not CompilationTarget.is_linux():
-        return False
+        return -1
     else:
+        comptime _MSG_NOSIGNAL: Int32 = 0x4000
+        comptime _EAGAIN_LINUX: Int32 = 11
         var sent = 0
         var total = len(data)
+        var polled_once = False
         while sent < total:
             var n = Int(
-                external_call["write", Int64](
+                external_call["send", Int64](
                     Int32(fd),
                     data.unsafe_ptr().unsafe_offset(sent),
                     Int64(total - sent),
+                    _MSG_NOSIGNAL,
                 )
             )
-            if n <= 0:
-                return False
-            sent += n
-        return True
+            if n > 0:
+                sent += n
+                polled_once = False
+                continue
+            if n == 0:
+                return -1
+            var err = last_errno()
+            if err == EINTR:
+                continue
+            if err == _EAGAIN_LINUX:
+                if not polled_once:
+                    polled_once = True
+                    var pfd = List[UInt8](length=8, fill=0)
+                    pfd[0] = UInt8(fd & 0xFF)
+                    pfd[1] = UInt8((fd >> 8) & 0xFF)
+                    pfd[2] = UInt8((fd >> 16) & 0xFF)
+                    pfd[3] = UInt8((fd >> 24) & 0xFF)
+                    pfd[4] = UInt8(4)  # POLLOUT
+                    var prc = external_call["poll", Int32](pfd.unsafe_ptr(), UInt64(1), ATSPI2_MAX_POLL_MS)
+                    if prc > Int32(0):
+                        continue
+                return 0 if sent == 0 else -1
+            return -1
+        return 1
+
+
+def _write_all_fd(fd: Int, data: List[UInt8]) -> Bool:
+    return _send_all_fd(fd, data) == 1
 
 
 def _atspi2_connect_nonblocking(bus_path: String) -> Int:
@@ -1662,9 +1697,13 @@ def _dispatch_atspi2_cached(
             cached_bus = bus_path
         var sig_serial = serial if serial >= UInt32(2) else UInt32(2)
         var frame = _build_atspi2_announcement_frame(text, interrupt, sig_serial)
-        if _write_all_fd(cached_fd, frame):
+        var send_rc = _send_all_fd(cached_fd, frame)
+        if send_rc == 1:
             return True
-        # Connection dropped: close cleanly and fall back without blocking
+        if send_rc == 0:
+            # Transient EAGAIN before any byte was written: keep the authenticated fd alive!
+            return False
+        # Fatal socket error or broken partial write: close cleanly and fall back without blocking
         close_fd(cached_fd)
         cached_fd = -1
         cached_bus = ""
@@ -1724,6 +1763,9 @@ struct SpeechQueue(Copyable, Movable):
         self.atspi2_bus_path = ""
         self.active_audio_handle = copy.active_audio_handle
         self.audio_clips_streamed = copy.audio_clips_streamed
+
+    def __deinit__(deinit self):
+        self.close_atspi2()
 
     def close_atspi2(mut self):
         """Closes any cached non-blocking AT-SPI2 socket descriptor."""
@@ -1830,7 +1872,11 @@ struct SpeechQueue(Copyable, Movable):
 
         if allow_atspi2 and self.prefer_atspi2:
             comptime if CompilationTarget.is_linux():
-                var bus = probe_atspi2_bus_path()
+                var bus = (
+                    self.atspi2_bus_path
+                    if (self.atspi2_fd >= 0 and self.atspi2_bus_path.byte_length() > 0)
+                    else probe_atspi2_bus_path()
+                )
                 if bus.byte_length() > 0:
                     var serial = self.dbus_serial
                     self.dbus_serial += UInt32(1)

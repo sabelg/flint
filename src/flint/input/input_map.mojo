@@ -112,6 +112,8 @@ struct ActionChord(Copyable, Movable):
     var required_pad_buttons: List[Int]
     var required_modifiers: Int
     var pad_slot: Int
+    var context_name: String
+    var consume_input: Bool
 
     def __init__(
         out self,
@@ -121,6 +123,8 @@ struct ActionChord(Copyable, Movable):
         required_pad_buttons: List[Int] = List[Int](),
         required_modifiers: Int = MOD_NONE,
         pad_slot: Int = -1,
+        context_name: String = "",
+        consume_input: Bool = False,
     ):
         self.output_action = output_action
         self.required_actions = required_actions.copy()
@@ -128,6 +132,8 @@ struct ActionChord(Copyable, Movable):
         self.required_pad_buttons = required_pad_buttons.copy()
         self.required_modifiers = required_modifiers
         self.pad_slot = pad_slot
+        self.context_name = context_name
+        self.consume_input = consume_input
 
 
 struct InputCombo(Copyable, Movable):
@@ -377,6 +383,7 @@ struct ActionState(Copyable, Movable):
     var hold_fired_this_press: Bool
     var tap_triggered: Bool
     var double_tap_triggered: Bool
+    var _pulse_only: Bool
 
     def __init__(out self, name: String, kind: Int = ACTION_BOOL):
         self.name = name
@@ -397,6 +404,7 @@ struct ActionState(Copyable, Movable):
         self.hold_fired_this_press = False
         self.tap_triggered = False
         self.double_tap_triggered = False
+        self._pulse_only = False
 
 
 struct InputPromptGlyph(Copyable, ImplicitlyCopyable, Movable):
@@ -847,7 +855,8 @@ struct InputMap(Resource, Copyable, Movable):
         var mash_repressed = List[Bool](length=len(self.actions), fill=False)
         var unbounded_axis = List[Bool](length=len(self.actions), fill=False)
         for i in range(len(self.actions)):
-            prev_down[i] = self.actions[i].down
+            prev_down[i] = False if self.actions[i]._pulse_only else self.actions[i].down
+            self.actions[i]._pulse_only = False
             self.actions[i].down = False
             self.actions[i].pressed = False
             self.actions[i].released = False
@@ -889,9 +898,12 @@ struct InputMap(Resource, Copyable, Movable):
                 j -= 1
             ordered_ctx[j + 1] = key_ci
 
+        var unblocked_contexts = List[String]()
+        var any_blocks_lower = False
         for oci in range(len(ordered_ctx)):
             var ci = ordered_ctx[oci]
             ref ctx = self.contexts[ci]
+            unblocked_contexts.append(ctx.name)
 
             # Evaluate modifier chords in descending popcount specificity (4 -> 3 -> 2 -> 1 -> 0)
             # so e.g. Ctrl+Shift+Super+Z is never stolen by Ctrl+Z regardless of registration order.
@@ -1020,9 +1032,11 @@ struct InputMap(Resource, Copyable, Movable):
                                         consumed_sticks[cidx] = True
 
             if ctx.blocks_lower_all:
+                any_blocks_lower = True
                 break
 
         # Evaluate multi-key / multi-gamepad / multi-action simultaneous chords
+        # respecting active context priority, `blocks_lower_all`, and consumed physical inputs!
         for chi in range(len(self.chords)):
             ref ch = self.chords[chi]
             var out_ai = self._action_index(ch.output_action)
@@ -1035,18 +1049,33 @@ struct InputMap(Resource, Copyable, Movable):
             )
             if not has_reqs:
                 continue
+            if ch.context_name.byte_length() > 0:
+                var ctx_allowed = False
+                for uci in range(len(unblocked_contexts)):
+                    if unblocked_contexts[uci] == ch.context_name:
+                        ctx_allowed = True
+                        break
+                if not ctx_allowed:
+                    continue
+            elif any_blocks_lower and len(ch.required_actions) == 0:
+                # Global raw physical chords must not bypass a modal `blocks_lower_all` context.
+                continue
             var ok = (cur_mods & ch.required_modifiers) == ch.required_modifiers
             if ok:
                 for ki in range(len(ch.required_keys)):
                     var rk = ch.required_keys[ki]
-                    if rk < 0 or rk >= 512 or not input.key_down(rk):
+                    if rk < 0 or rk >= 512 or consumed_keys[rk] or not input.key_down(rk):
                         ok = False
                         break
             if ok:
                 var slot = ch.pad_slot if (ch.pad_slot >= 0 and ch.pad_slot < MAX_PADS) else self.pad_slot
                 for pi in range(len(ch.required_pad_buttons)):
                     var rpb = ch.required_pad_buttons[pi]
-                    if slot < 0 or slot >= MAX_PADS or not input.gamepad_down(slot, rpb):
+                    if slot < 0 or slot >= MAX_PADS or rpb < 0 or rpb >= PAD_CONTROLS:
+                        ok = False
+                        break
+                    var cidx = slot * PAD_CONTROLS + rpb
+                    if consumed_pad_btns[cidx] or not input.gamepad_down(slot, rpb):
                         ok = False
                         break
             if ok:
@@ -1057,6 +1086,17 @@ struct InputMap(Resource, Copyable, Movable):
                         break
             if ok:
                 self.actions[out_ai].down = True
+                if ch.consume_input:
+                    for ki in range(len(ch.required_keys)):
+                        var rk = ch.required_keys[ki]
+                        if rk >= 0 and rk < 512:
+                            consumed_keys[rk] = True
+                    var slot = ch.pad_slot if (ch.pad_slot >= 0 and ch.pad_slot < MAX_PADS) else self.pad_slot
+                    if slot >= 0 and slot < MAX_PADS:
+                        for pi in range(len(ch.required_pad_buttons)):
+                            var rpb = ch.required_pad_buttons[pi]
+                            if rpb >= 0 and rpb < PAD_CONTROLS:
+                                consumed_pad_btns[slot * PAD_CONTROLS + rpb] = True
 
         # Finalize edges, hold/tap/double-tap triggers, clamping, and jump-buffer timestamps
         for i in range(len(self.actions)):
@@ -1135,24 +1175,33 @@ struct InputMap(Resource, Copyable, Movable):
                     self.combos[cbi].cursor = 0
             var expected_name = self.combos[cbi].steps[self.combos[cbi].cursor]
             var expected_idx = self._action_index(expected_name)
+            var out_ai = self._action_index(self.combos[cbi].output_action)
             if expected_idx >= 0 and self.actions[expected_idx].pressed:
                 self.combos[cbi].cursor += 1
                 self.combos[cbi].last_step_time = self.elapsed_time
                 if self.combos[cbi].cursor >= n_steps:
                     self.combos[cbi].triggered = True
                     self.combos[cbi].cursor = 0
-                    var out_ai = self._action_index(self.combos[cbi].output_action)
                     if out_ai >= 0:
                         self.actions[out_ai].down = True
                         self.actions[out_ai].pressed = True
+                        self.actions[out_ai]._pulse_only = True
                         self.actions[out_ai].last_pressed_time = self.elapsed_time
                         self.actions[out_ai].has_unconsumed_press = True
                         self.actions[out_ai].value_x = Float32(1.0)
             elif self.combos[cbi].cursor > 0:
-                var first_idx = self._action_index(self.combos[cbi].steps[0])
-                if first_idx >= 0 and self.actions[first_idx].pressed:
-                    self.combos[cbi].cursor = 1
-                    self.combos[cbi].last_step_time = self.elapsed_time
+                var any_other_pressed = False
+                for ai in range(len(self.actions)):
+                    if ai != out_ai and self.actions[ai].kind == ACTION_BOOL and self.actions[ai].pressed:
+                        any_other_pressed = True
+                        break
+                if any_other_pressed:
+                    var first_idx = self._action_index(self.combos[cbi].steps[0])
+                    if first_idx >= 0 and self.actions[first_idx].pressed:
+                        self.combos[cbi].cursor = 1
+                        self.combos[cbi].last_step_time = self.elapsed_time
+                    else:
+                        self.combos[cbi].cursor = 0
 
     # ---- Queries, Jump Buffer (`120 ms`) & Coyote Time (`100 ms`) ----
 

@@ -1351,10 +1351,251 @@ def _win32_spawn_process_w(
         return (False, UInt64(0), UInt64(0), UInt32(0))
 
 
+def _os_hex_u64(v: UInt64) -> String:
+    var digits = StaticString("0123456789abcdef").as_bytes()
+    var out = List[UInt8](capacity=16)
+    for i in range(16):
+        var nib = Int((v >> UInt64(60 - 4 * i)) & UInt64(0xF))
+        out.append(digits[nib])
+    return String(unsafe_from_utf8=out)
+
+
+def _os_splitmix64(x: UInt64) -> UInt64:
+    var z = x + UInt64(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+
+
+def make_secure_temp_path(prefix: String = "flint_tmp", suffix: String = ".out") -> String:
+    """Builds an unpredictable temporary file path (128-bit CSPRNG/monotonic nonce) preferring
+    user-private `$XDG_RUNTIME_DIR`, then `$TMPDIR`, then `/tmp`."""
+    var base_dir = String("/tmp")
+    comptime if _IS_WINDOWS:
+        var td = env_now("TEMP")
+        if td.byte_length() == 0:
+            td = env_now("TMP")
+        if td.byte_length() > 0:
+            base_dir = td
+    else:
+        var xdg = env_now("XDG_RUNTIME_DIR")
+        if xdg.byte_length() > 0:
+            base_dir = xdg
+        else:
+            var td = env_now("TMPDIR")
+            if td.byte_length() > 0:
+                base_dir = td
+    var r0 = UInt64(0)
+    var r1 = UInt64(0)
+    var got_rand = False
+    comptime if CompilationTarget.is_linux():
+        var rbuf = List[UInt8](length=16, fill=0)
+        var gn = Int(external_call["getrandom", Int64](rbuf.unsafe_ptr(), Int64(16), UInt32(0)))
+        if gn == 16:
+            for i in range(8):
+                r0 |= UInt64(rbuf[i]) << UInt64(i * 8)
+                r1 |= UInt64(rbuf[8 + i]) << UInt64(i * 8)
+            got_rand = True
+    elif CompilationTarget.is_macos():
+        var rbuf = List[UInt8](length=16, fill=0)
+        external_call["arc4random_buf", NoneType](rbuf.unsafe_ptr(), Int64(16))
+        for i in range(8):
+            r0 |= UInt64(rbuf[i]) << UInt64(i * 8)
+            r1 |= UInt64(rbuf[8 + i]) << UInt64(i * 8)
+        got_rand = True
+    var pid = _current_process_id()
+    var now = UInt64(monotonic())
+    if not got_rand:
+        r0 = _os_splitmix64(now ^ (UInt64(pid) << 32))
+        r1 = _os_splitmix64(r0 ^ UInt64(0xA5A5F0F012345678))
+    else:
+        r0 ^= _os_splitmix64(now)
+    var sep = "\\" if _IS_WINDOWS else "/"
+    var clean_dir = base_dir
+    if clean_dir.endswith("/") or clean_dir.endswith("\\"):
+        sep = ""
+    return clean_dir + sep + prefix + "_" + String(pid) + "_" + _os_hex_u64(r0) + _os_hex_u64(r1) + suffix
+
+
+def _posix_open_exclusive_nofollow_mode600(path: String) -> Int32:
+    """Opens a new file strictly with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`).
+    Returns fd >= 0 on success or -1 if the path already exists, is a symlink, or cannot be created."""
+    comptime if _IS_WINDOWS:
+        _ = path
+        return Int32(-1)
+    else:
+        var pbuf = List[UInt8](capacity=path.byte_length() + 1)
+        for b in path.as_bytes():
+            pbuf.append(b)
+        pbuf.append(0)
+        comptime if CompilationTarget.is_macos():
+            # Darwin: O_WRONLY(1) | O_CREAT(0x200) | O_EXCL(0x800) | O_NOFOLLOW(0x100)
+            comptime _FLAGS_MAC: Int32 = 1 | 0x200 | 0x800 | 0x100
+            var fd = external_call["open", Int32](pbuf.unsafe_ptr(), _FLAGS_MAC, Int32(0o600))
+            _ = len(pbuf)
+            return fd
+        else:
+            # Linux: O_WRONLY(1) | O_CREAT(0x40) | O_EXCL(0x80) | O_NOFOLLOW(0x20000 on x86_64, 0x10000 on aarch64)
+            comptime _O_NOFOLLOW_LINUX: Int32 = 0x20000 if CompilationTarget.is_x86() else 0x10000
+            comptime _FLAGS_LINUX: Int32 = 1 | 64 | 128 | _O_NOFOLLOW_LINUX
+            var fd = external_call["openat", Int32](Int32(-100), pbuf.unsafe_ptr(), _FLAGS_LINUX, Int32(0o600))
+            _ = len(pbuf)
+            return fd
+
+
+def run_process_stdout_to_file(
+    args: List[String],
+    cwd: String = "",
+    out_path: String = "",
+    redirect_stderr: Bool = False,
+) -> Int32:
+    """Executes `args[0]` capturing stdout into a freshly-created `out_path` opened with
+    `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`), keeping stderr separated to `/dev/null` (`NUL`)
+    unless `redirect_stderr=True`. Returns exit code (0..255), 128+sig, or -1 on error."""
+    if len(args) == 0 or args[0].byte_length() == 0:
+        return Int32(-1)
+    comptime if _IS_WINDOWS:
+        var h_in = _win32_open_inheritable_file("NUL", write_mode=False)
+        var h_out = (
+            _win32_open_inheritable_file(out_path, write_mode=True)
+            if out_path.byte_length() > 0
+            else UInt64(0)
+        )
+        if h_out == UInt64(0):
+            h_out = _win32_open_inheritable_file("NUL", write_mode=True)
+        var h_err = h_out if redirect_stderr else _win32_open_inheritable_file("NUL", write_mode=True)
+        var sp = _win32_spawn_process_w(args, cwd, h_in, h_out, h_err)
+        _ = os_win32_close_handle(h_in)
+        if not redirect_stderr:
+            _ = os_win32_close_handle(h_err)
+        _ = os_win32_close_handle(h_out)
+        if not sp[0]:
+            return Int32(-1)
+        var h_proc = sp[1]
+        var h_thr = sp[2]
+        _ = os_win32_close_handle(h_thr)
+        var fn_wait = _win32_proc(_W32_WAIT_SINGLE)
+        var fn_exit = _win32_proc(_W32_GET_EXIT_CODE_PROCESS)
+        var rc = Int32(-1)
+        if fn_wait != 0:
+            comptime WaitSingleFn = def(UInt64, UInt32) thin abi("C") -> UInt32
+            _ = Pointer(to=fn_wait).unsafe_bitcast[WaitSingleFn]()[unsafe_offset=0](h_proc, _WIN32_INFINITE)
+        if fn_exit != 0:
+            var code = UInt32(0)
+            comptime GetExitFn = def(UInt64, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_exit).unsafe_bitcast[GetExitFn]()[unsafe_offset=0](
+                h_proc, Int(Pointer(to=code))
+            ) != Int32(0):
+                rc = Int32(code & UInt32(0xFF))
+        _ = os_win32_close_handle(h_proc)
+        return rc
+    else:
+        var out_fd = Int32(-1)
+        if out_path.byte_length() > 0:
+            out_fd = _posix_open_exclusive_nofollow_mode600(out_path)
+            if out_fd < Int32(0):
+                return Int32(-1)
+
+        var arg_buf = List[UInt8]()
+        var offsets = List[Int](capacity=len(args))
+        for i in range(len(args)):
+            offsets.append(len(arg_buf))
+            var sb = args[i].as_bytes()
+            for j in range(len(sb)):
+                arg_buf.append(sb[j])
+            arg_buf.append(0)
+
+        var base_addr = Int(arg_buf.unsafe_ptr())
+        var ptrs = List[Int](capacity=len(args) + 1)
+        for i in range(len(args)):
+            ptrs.append(base_addr + offsets[i])
+        ptrs.append(0)
+
+        var cwd_buf = List[UInt8]()
+        if cwd.byte_length() > 0:
+            var cb = cwd.as_bytes()
+            for i in range(len(cb)):
+                cwd_buf.append(cb[i])
+            cwd_buf.append(0)
+
+        var devnull_buf = List[UInt8](capacity=10)
+        var dn = String("/dev/null")
+        for b in dn.as_bytes():
+            devnull_buf.append(b)
+        devnull_buf.append(0)
+
+        var status_buf = List[Int32](length=1, fill=0)
+        var pid = external_call["fork", Int32]()
+        if pid == Int32(0):
+            if len(cwd_buf) > 0:
+                if external_call["chdir", Int32](cwd_buf.unsafe_ptr()) != Int32(0):
+                    external_call["_exit", NoneType](Int32(126))
+            var in_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(0), Int32(0))
+            if in_fd >= Int32(0):
+                _ = external_call["dup2", Int32](in_fd, Int32(0))
+                if in_fd > Int32(2):
+                    _ = external_call["close", Int32](in_fd)
+            var null_w_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(1), Int32(0))
+            var eff_out = out_fd if out_fd >= Int32(0) else null_w_fd
+            if eff_out >= Int32(0):
+                _ = external_call["dup2", Int32](eff_out, Int32(1))
+            if redirect_stderr and eff_out >= Int32(0):
+                _ = external_call["dup2", Int32](eff_out, Int32(2))
+            elif null_w_fd >= Int32(0):
+                _ = external_call["dup2", Int32](null_w_fd, Int32(2))
+            if out_fd > Int32(2):
+                _ = external_call["close", Int32](out_fd)
+            if null_w_fd > Int32(2):
+                _ = external_call["close", Int32](null_w_fd)
+            comptime if CompilationTarget.is_linux():
+                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
+            external_call["_exit", NoneType](Int32(127))
+
+        if out_fd >= Int32(0):
+            _ = external_call["close", Int32](out_fd)
+
+        if pid < Int32(0):
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = len(devnull_buf)
+            _ = len(status_buf)
+            return Int32(-1)
+
+        while True:
+            var w = external_call["waitpid", Int32](pid, status_buf.unsafe_ptr(), Int32(0))
+            if w == pid:
+                break
+            if w < Int32(0) and last_errno() == EINTR:
+                continue
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = len(devnull_buf)
+            _ = len(status_buf)
+            return Int32(-1)
+
+        var st = status_buf[0]
+        _ = len(arg_buf)
+        _ = len(offsets)
+        _ = len(ptrs)
+        _ = len(cwd_buf)
+        _ = len(devnull_buf)
+        _ = len(status_buf)
+        var sig = st & Int32(0x7F)
+        if sig == Int32(0):
+            return (st >> Int32(8)) & Int32(0xFF)
+        return Int32(128) + sig
+
+
 def run_process_redirected(
     args: List[String],
     cwd: String = "",
     log_path: String = "",
+    redirect_stderr: Bool = True,
 ) -> Int32:
     """Executes `args[0]` via Win32 `CreateProcessW` on Windows or POSIX `fork`/`execv` on Linux/macOS,
     optionally changing to `cwd`, redirecting stdin to `NUL`/`/dev/null` and stdout/stderr to `log_path`,
@@ -1370,8 +1611,11 @@ def run_process_redirected(
         )
         if h_out == UInt64(0):
             h_out = _win32_open_inheritable_file("NUL", write_mode=True)
-        var sp = _win32_spawn_process_w(args, cwd, h_in, h_out, h_out)
+        var h_err = h_out if redirect_stderr else _win32_open_inheritable_file("NUL", write_mode=True)
+        var sp = _win32_spawn_process_w(args, cwd, h_in, h_out, h_err)
         _ = os_win32_close_handle(h_in)
+        if not redirect_stderr:
+            _ = os_win32_close_handle(h_err)
         _ = os_win32_close_handle(h_out)
         if not sp[0]:
             return Int32(-1)
@@ -1450,7 +1694,14 @@ def run_process_redirected(
                 out_fd = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(1), Int32(0))
             if out_fd >= Int32(0):
                 _ = external_call["dup2", Int32](out_fd, Int32(1))
-                _ = external_call["dup2", Int32](out_fd, Int32(2))
+                if redirect_stderr:
+                    _ = external_call["dup2", Int32](out_fd, Int32(2))
+                else:
+                    var err_null = external_call["openat", Int32](Int32(-100), devnull_buf.unsafe_ptr(), Int32(1), Int32(0))
+                    if err_null >= Int32(0):
+                        _ = external_call["dup2", Int32](err_null, Int32(2))
+                        if err_null > Int32(2):
+                            _ = external_call["close", Int32](err_null)
                 if out_fd > Int32(2):
                     _ = external_call["close", Int32](out_fd)
             comptime if CompilationTarget.is_linux():

@@ -814,6 +814,9 @@ struct UiContext(Movable, FocusableUi):
     var active_modal_id: UInt64
     var _modal_id_stack: List[UInt64]
     var _modal_start_prim_stack: List[Int]
+    var _modal_slot_stack: List[Int]
+    var _modal_layer_slots: List[List[GpuUiPrim]]
+    var _modal_saved_clips: List[List[Tuple[UInt16, UInt16, UInt16, UInt16]]]
     var _modal_overlay_prims: List[GpuUiPrim]
     var _ta_undo_stacks: Dict[UInt64, List[String]]
     var _ta_redo_stacks: Dict[UInt64, List[String]]
@@ -1017,6 +1020,9 @@ struct UiContext(Movable, FocusableUi):
         self.active_modal_id = 0
         self._modal_id_stack = List[UInt64]()
         self._modal_start_prim_stack = List[Int]()
+        self._modal_slot_stack = List[Int]()
+        self._modal_layer_slots = List[List[GpuUiPrim]]()
+        self._modal_saved_clips = List[List[Tuple[UInt16, UInt16, UInt16, UInt16]]]()
         self._modal_overlay_prims = List[GpuUiPrim]()
         self._ta_undo_stacks = Dict[UInt64, List[String]]()
         self._ta_redo_stacks = Dict[UInt64, List[String]]()
@@ -1204,9 +1210,8 @@ struct UiContext(Movable, FocusableUi):
         return RectF(r.x * s, r.y * s, r.w * s, r.h * s)
 
     def push_clip_scaled(mut self, r: RectF):
-        """Pushes a DPI-scaled clip rectangle onto `self.draw_list`."""
-        var sr = self.scaled_rect(r)
-        self.draw_list.push_clip_f(sr.x, sr.y, sr.right(), sr.bottom())
+        """Pushes a clip rectangle in uniform logical UI coordinates matching layout & hit-testing."""
+        self.draw_list.push_clip_f(r.x, r.y, r.right(), r.bottom())
 
     # ---- Frame Lifecycle ----
 
@@ -1264,6 +1269,9 @@ struct UiContext(Movable, FocusableUi):
         self._cursor_shape_explicit = False
         self.ime_surrounding_updated = False
         self.frame_epoch += 1
+        self.font.begin_frame()
+        self.font_bold.begin_frame()
+        self.font_mono.begin_frame()
         self.draw_list.clear()
         self.flex.clear()
         self.next_frame_ids.clear()
@@ -1282,6 +1290,9 @@ struct UiContext(Movable, FocusableUi):
         self.modal_depth = 0
         self._modal_id_stack.clear()
         self._modal_start_prim_stack.clear()
+        self._modal_slot_stack.clear()
+        self._modal_layer_slots.clear()
+        self._modal_saved_clips.clear()
         self._modal_overlay_prims.clear()
         self.glass_any_unsettled = False
         self.hovered_id = 0
@@ -1317,11 +1328,16 @@ struct UiContext(Movable, FocusableUi):
         self.clipboard_out_dirty = False
         self.clipboard_out = ""
 
+        var inv_scale = (
+            Float32(1.0) / self.content_scale
+            if (isfinite(self.content_scale) and self.content_scale > Float32(0.0))
+            else Float32(1.0)
+        )
         if input.has_mouse_position:
             if isfinite(input.last_mouse_x):
-                self.mouse_x = input.last_mouse_x
+                self.mouse_x = input.last_mouse_x * inv_scale
             if isfinite(input.last_mouse_y):
-                self.mouse_y = input.last_mouse_y
+                self.mouse_y = input.last_mouse_y * inv_scale
         elif input.last_mouse_x <= POINTER_OUTSIDE:
             # The pointer left the window (`InputState.pointer_left`): nothing stays hovered.
             self.mouse_x = POINTER_OUTSIDE
@@ -1675,6 +1691,33 @@ struct UiContext(Movable, FocusableUi):
                     _ = self.state_epochs.pop(k)
                 except:
                     pass
+                try:
+                    _ = self._ta_undo_stacks.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self._ta_redo_stacks.pop(k)
+                except:
+                    pass
+
+            var stale_ta = List[UInt64]()
+            for item in self._ta_undo_stacks.items():
+                var ep = self.state_epochs.get(item.key)
+                if (not ep) or ep.value() < cutoff:
+                    stale_ta.append(item.key)
+            for item in self._ta_redo_stacks.items():
+                var ep = self.state_epochs.get(item.key)
+                if (not ep) or ep.value() < cutoff:
+                    stale_ta.append(item.key)
+            for k in stale_ta:
+                try:
+                    _ = self._ta_undo_stacks.pop(k)
+                except:
+                    pass
+                try:
+                    _ = self._ta_redo_stacks.pop(k)
+                except:
+                    pass
 
             var stale_rows = List[Int]()
             for item in self.open_tree_row_epochs.items():
@@ -1770,7 +1813,13 @@ struct UiContext(Movable, FocusableUi):
             if fl_opt:
                 self.focused_label = fl_opt.value()
 
-        # Flush deferred modal overlay command list on top of all background widgets
+        # Flush deferred modal overlay command list on top of all background widgets (outer before inner!)
+        if len(self._modal_layer_slots) > 0:
+            for si in range(len(self._modal_layer_slots)):
+                for pi in range(len(self._modal_layer_slots[si])):
+                    self._modal_overlay_prims.append(self._modal_layer_slots[si][pi])
+            self._modal_layer_slots.clear()
+            self._modal_slot_stack.clear()
         if len(self._modal_overlay_prims) > 0:
             for mi in range(len(self._modal_overlay_prims)):
                 self.draw_list.prims.append(self._modal_overlay_prims[mi])
@@ -2126,9 +2175,14 @@ struct UiContext(Movable, FocusableUi):
         if n == 0:
             return UInt64(0)
 
-        var cur_opt = self.focus_rect_of(self.focused_id)
-        if not cur_opt:
-            self.focused_id = ring[0]
+        var in_ring = False
+        for i in range(n):
+            if ring[i] == self.focused_id:
+                in_ring = True
+                break
+        var cur_opt = self.focus_rect_of(self.focused_id) if in_ring else Optional[RectF](None)
+        if not in_ring or not cur_opt:
+            self._set_focused(ring[0])
             self.focus_visible = True
             return self.focused_id
         var cur_r = cur_opt.value()
@@ -5408,6 +5462,8 @@ struct UiContext(Movable, FocusableUi):
                     self._ta_undo_stacks[wid] = u_stack^
                     var r_opt = self._ta_redo_stacks.get(wid)
                     var r_stack = r_opt.value().copy() if r_opt else List[String]()
+                    if len(r_stack) >= 64:
+                        _ = r_stack.pop(0)
                     r_stack.append(text)
                     self._ta_redo_stacks[wid] = r_stack^
                     codes = decode_utf8(prev_txt)
@@ -5423,6 +5479,8 @@ struct UiContext(Movable, FocusableUi):
                     self._ta_redo_stacks[wid] = r_stack^
                     var u_opt = self._ta_undo_stacks.get(wid)
                     var u_stack = u_opt.value().copy() if u_opt else List[String]()
+                    if len(u_stack) >= 64:
+                        _ = u_stack.pop(0)
                     u_stack.append(text)
                     self._ta_undo_stacks[wid] = u_stack^
                     codes = decode_utf8(next_txt)
@@ -6131,7 +6189,13 @@ struct UiContext(Movable, FocusableUi):
                 self.had_modal_prev_frame = False
             return False
 
-        # Defer modal primitives into top overlay command list (flushed in `end_frame`)
+        # Isolate modal overlay from any enclosing panel/scroll clip rect, and allocate an
+        # ordered overlay slot so nested modals always flush outer-before-inner!
+        self._modal_saved_clips.append(self.draw_list.clip_stack.copy())
+        self.draw_list.clip_stack.clear()
+        var slot_idx = len(self._modal_layer_slots)
+        self._modal_slot_stack.append(slot_idx)
+        self._modal_layer_slots.append(List[GpuUiPrim]())
         self._modal_start_prim_stack.append(len(self.draw_list.prims))
 
         # Full-screen dim backdrop
@@ -6181,11 +6245,23 @@ struct UiContext(Movable, FocusableUi):
                     self.active_modal_id = restored
             if len(self._modal_start_prim_stack) > 0:
                 var start_idx = self._modal_start_prim_stack.pop()
+                var slot_idx = self._modal_slot_stack.pop() if len(self._modal_slot_stack) > 0 else -1
                 var total_prims = len(self.draw_list.prims)
                 if start_idx >= 0 and start_idx < total_prims:
-                    for pi in range(start_idx, total_prims):
-                        self._modal_overlay_prims.append(self.draw_list.prims[pi])
+                    if slot_idx >= 0 and slot_idx < len(self._modal_layer_slots):
+                        for pi in range(start_idx, total_prims):
+                            self._modal_layer_slots[slot_idx].append(self.draw_list.prims[pi])
+                    else:
+                        for pi in range(start_idx, total_prims):
+                            self._modal_overlay_prims.append(self.draw_list.prims[pi])
                     self.draw_list.prims.resize(start_idx, GpuUiPrim())
+            if len(self._modal_saved_clips) > 0:
+                self.draw_list.clip_stack = self._modal_saved_clips.pop()
+            if self.modal_depth == 0 and len(self._modal_layer_slots) > 0:
+                for si in range(len(self._modal_layer_slots)):
+                    for pi in range(len(self._modal_layer_slots[si])):
+                        self._modal_overlay_prims.append(self._modal_layer_slots[si][pi])
+                self._modal_layer_slots.clear()
 
     # =========================================================================
     # Studio v2 Tactile Widgets (`StudioTheme` + `UiAnimator` + `:focus-visible`)

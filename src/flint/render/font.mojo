@@ -601,6 +601,11 @@ struct SdfFont(Copyable, Movable):
         """Advances the LRU frame clock so glyphs touched in previous frames become eligible for eviction."""
         self.frame_counter += 1
 
+    def set_frame(mut self, frame_idx: UInt64):
+        """Synchronizes the LRU frame clock monotonically to `frame_idx`."""
+        if frame_idx > self.frame_counter:
+            self.frame_counter = frame_idx
+
     @always_inline
     def touch_glyph(mut self, glyph_idx: Int):
         """Marks `glyph_idx` as actively used in the current frame (protects from mid-frame LRU eviction)."""
@@ -632,13 +637,22 @@ struct SdfFont(Copyable, Movable):
         if best_idx < 0:
             return (-1, -1, -1)
 
-        # Unbind evicted slot from codepoint & gid lookup tables
+        # Unbind evicted slot from codepoint & gid lookup tables AND dynamic tracking lists
         var old_gid = self.dynamic_slot_gids.get(best_idx)
         if old_gid:
-            var cur_mapped = self.gid_extra.get(old_gid.value())
+            var og = old_gid.value()
+            var cur_mapped = self.gid_extra.get(og)
             if cur_mapped and cur_mapped.value() == best_idx:
-                _ = self.gid_extra.pop(old_gid.value(), -1)
+                _ = self.gid_extra.pop(og, -1)
             _ = self.dynamic_slot_gids.pop(best_idx, -1)
+            var gi = len(self.dynamic_gids) - 1
+            while gi >= 0:
+                if self.dynamic_gids[gi] == og:
+                    var last = len(self.dynamic_gids) - 1
+                    self.dynamic_gids[gi] = self.dynamic_gids[last]
+                    _ = self.dynamic_gids.pop()
+                    break
+                gi -= 1
         var old_code = self.dynamic_slot_codes.get(best_idx)
         if old_code:
             var oc = old_code.value()
@@ -650,8 +664,16 @@ struct SdfFont(Copyable, Movable):
                 if ex_mapped and ex_mapped.value() == best_idx:
                     _ = self.extra.pop(oc, -1)
             _ = self.dynamic_slot_codes.pop(best_idx, -1)
+            var ci = len(self.dynamic_codes) - 1
+            while ci >= 0:
+                if self.dynamic_codes[ci] == oc:
+                    var last = len(self.dynamic_codes) - 1
+                    self.dynamic_codes[ci] = self.dynamic_codes[last]
+                    _ = self.dynamic_codes.pop()
+                    break
+                ci -= 1
 
-        # Clear old texels in the reclaimed slot
+        # Clear old texels in the reclaimed slot and mark full cleared capacity height dirty
         var gx = self.glyphs[best_idx].x
         var gy = self.glyphs[best_idx].y
         var cw_opt = self.dynamic_slot_cap_w.get(best_idx)
@@ -670,6 +692,9 @@ struct SdfFont(Copyable, Movable):
                 var base = (ay * self.atlas_width + ax) * ch_cnt
                 for c in range(ch_cnt):
                     self.atlas[base + c] = 0
+        if ch > 0 and gy >= 0:
+            self.dirty_y0 = min(self.dirty_y0, gy)
+            self.dirty_y1 = max(self.dirty_y1, min(self.atlas_height, gy + ch))
         self.lru_evictions += 1
         return (gx, gy, best_idx)
 
@@ -769,8 +794,13 @@ struct SdfFont(Copyable, Movable):
                 self.dynamic_codes.append(code)
         self.dynamic_baked += 1
         if spot[0] >= 0 and baked.w > 0:
+            var dirty_h = baked.h
+            if reuse_idx >= 0:
+                var cap_h_opt = self.dynamic_slot_cap_h.get(reuse_idx)
+                if cap_h_opt:
+                    dirty_h = max(dirty_h, cap_h_opt.value())
             self.dirty_y0 = min(self.dirty_y0, spot[1])
-            self.dirty_y1 = max(self.dirty_y1, spot[1] + baked.h)
+            self.dirty_y1 = max(self.dirty_y1, min(self.atlas_height, spot[1] + dirty_h))
             self.atlas_version += 1
         return g_idx
 
