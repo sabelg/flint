@@ -29,10 +29,13 @@ from flint.assets.flpk_v3 import (
     CHUNK_COMP_CHACHA20_POLY1305,
     CHUNK_COMP_DELTA_PATCH,
     CHUNK_COMP_NONE,
+    FLPK_DELTA_MAGIC,
+    FLPK_FLAG_SIGNED_ED25519,
     AssetMeta,
     AssetUuid,
     FlpkBuildChunk,
     FlpkV3MappedArchive,
+    crc64_ecma,
     encode_flpk_v3,
     flpk_apply_delta_patch,
     flpk_decrypt_chunk_chacha20,
@@ -43,6 +46,7 @@ from flint.assets.flpk_v3 import (
     write_flpk_v3,
 )
 from flint.assets.image import encode_png
+from flint.assets.json import parse_json
 from flint.assets.cooker_v2 import cook_png_texture_bundle
 from flint.assets.server import AssetServer
 from flint.core.crash import (
@@ -50,10 +54,16 @@ from flint.core.crash import (
     MACOS_SA_SIGINFO,
     MACOS_SIGACTION_BYTES,
     MACOS_SIGBUS,
+    MACOS_SIGINFO_ADDR_OFFSET,
+    MACOS_UCONTEXT_MCONTEXT_OFFSET,
+    MINIDUMP_EXCEPTION_STREAM_BYTES,
     MINIDUMP_SIGNATURE,
+    MINIDUMP_SYSTEM_INFO_BYTES,
     binary_build_id,
     encode_windows_minidump_bytes,
     macho_build_id,
+    parse_elf64_dwarf_line,
+    parse_elf64_symtab,
     parse_macho64_symtab,
     parse_pe_symtab,
     pe_build_id,
@@ -73,6 +83,8 @@ from flint.devtools.mcp_transport import (
     format_mcp_sse_event,
     mcp_paginate_tools_list_json,
     mcp_scope_allows_tool,
+    mcp_scope_allows_tool_call,
+    mcp_scope_from_name,
     parse_mcp_http_request,
 )
 from flint.devtools.safe_fs import MACOS_AT_FDCWD
@@ -83,6 +95,7 @@ from flint.scene.scene import PrefabInstanceComponent
 from flint.studio.graph_inspector_panel import GRAPH_MODE_VFX_GRAPH, GraphInspectorState
 from flint.studio.profiler_panel import ProfilerPanelState, draw_profiler_panel
 from flint.studio.studio_app import FlintStudioState
+from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.studio_panels import AssetBrowserPanelState
 from flint.studio.studio_pie import PIE_PAUSED, PIE_PLAYING
 from flint.ui.context import UiContext
@@ -946,3 +959,163 @@ def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
     assert_true(worked >= 1)
     assert_true(srv2.meshes.get_ptr(hm).value()[unsafe_offset=0].resident_lod >= 1)
     _ = remove_file(glb_p)
+
+    # 7. v25 Pod 5 P0 Adversarial Security & Data-Integrity Regressions
+    # 7a. .flpk v3 random 12B nonces, AAD nonce binding, <28B rejection, mandatory pinned Ed25519 + flag, delta zip-bomb cap
+    var enc_ct1 = flpk_encrypt_chunk_chacha20(key32, enc_uid, UInt16(0), tgt_blob)
+    var enc_ct2 = flpk_encrypt_chunk_chacha20(key32, enc_uid, UInt16(0), tgt_blob)
+    assert_equal(len(enc_ct1), 12 + len(tgt_blob) + 16)
+    var nonce_diff = False
+    for ni in range(12):
+        if enc_ct1[ni] != enc_ct2[ni]:
+            nonce_diff = True
+            break
+    assert_true(nonce_diff, "ChaCha20 chunk encryption must generate a fresh CSPRNG 12B nonce every call")
+    var bad_nonce_ct = enc_ct1.copy()
+    bad_nonce_ct[0] ^= UInt8(0x80)
+    assert_false(flpk_decrypt_chunk_chacha20(key32, enc_uid, UInt16(0), bad_nonce_ct)[0], "Tampered nonce must fail AAD auth")
+    var short_slab = List[UInt8](length=27, fill=UInt8(0))
+    assert_false(flpk_decrypt_chunk_chacha20(key32, enc_uid, UInt16(0), short_slab)[0], "Slabs < 28 bytes must be rejected")
+
+    # Mandatory pinned expected_pub32 & FLPK_FLAG_SIGNED_ED25519 set + valid mapped header CRC64
+    var hdr_flags = (
+        UInt32(signed_flpk[8])
+        | (UInt32(signed_flpk[9]) << 8)
+        | (UInt32(signed_flpk[10]) << 16)
+        | (UInt32(signed_flpk[11]) << 24)
+    )
+    assert_true((hdr_flags & FLPK_FLAG_SIGNED_ED25519) != 0, "flpk_sign_archive_ed25519 must set FLPK_FLAG_SIGNED_ED25519")
+    assert_false(flpk_verify_archive_ed25519(signed_flpk, List[UInt8]()), "Empty expected_pub32 must fail closed")
+    var attacker_seed = List[UInt8](length=32, fill=UInt8(0x77))
+    var attacker_signed = flpk_sign_archive_ed25519(raw_flpk, attacker_seed)
+    assert_false(flpk_verify_archive_ed25519(attacker_signed, pub32), "Attacker self-signed archive must fail pinned verification")
+    var signed_flpk_path = "/tmp/flint_pod5_signed_" + String(pid) + ".flpk"
+    assert_true(write_bytes(signed_flpk_path, signed_flpk))
+    var mapped_signed = FlpkV3MappedArchive.open(signed_flpk_path)
+    assert_true(mapped_signed.valid, "Signed .flpk with updated FLPK_FLAG_SIGNED_ED25519 must keep valid header CRC64")
+    _ = remove_file(signed_flpk_path)
+
+    # Hostile 25-byte FDLT zip-bomb claiming 1 GiB target must fail fast without allocating 1 GiB
+    var bomb = List[UInt8](length=25, fill=UInt8(0))
+    bomb[0] = UInt8(FLPK_DELTA_MAGIC & 0xFF)
+    bomb[1] = UInt8((FLPK_DELTA_MAGIC >> 8) & 0xFF)
+    bomb[2] = UInt8((FLPK_DELTA_MAGIC >> 16) & 0xFF)
+    bomb[3] = UInt8((FLPK_DELTA_MAGIC >> 24) & 0xFF)
+    # tgt_len = 1_000_000_000 (0x3B9ACA00)
+    bomb[4] = 0x00; bomb[5] = 0xCA; bomb[6] = 0x9A; bomb[7] = 0x3B
+    var bcrc = crc64_ecma(base_blob)
+    for bi in range(8):
+        bomb[8 + bi] = UInt8((bcrc >> UInt64(bi * 8)) & UInt64(0xFF))
+    bomb[24] = UInt8(0)  # OP_END
+    assert_false(flpk_apply_delta_patch(base_blob, bomb)[0], "Hostile 1 GiB FDLT zip-bomb must be rejected safely")
+
+    # 7b. Crash ABI offsets, standard 168B/56B MDMP streams, ELF64 overflow safety & Profiler JSON escaping
+    assert_equal(MACOS_SIGINFO_ADDR_OFFSET, 24)
+    assert_equal(MACOS_UCONTEXT_MCONTEXT_OFFSET, 48)
+    assert_equal(Int(MINIDUMP_EXCEPTION_STREAM_BYTES), 168)
+    assert_equal(Int(MINIDUMP_SYSTEM_INFO_BYTES), 56)
+    var mdmp_exc_sz = UInt32(mdmp[36]) | (UInt32(mdmp[37]) << 8) | (UInt32(mdmp[38]) << 16) | (UInt32(mdmp[39]) << 24)
+    var mdmp_sys_sz = UInt32(mdmp[48]) | (UInt32(mdmp[49]) << 8) | (UInt32(mdmp[50]) << 16) | (UInt32(mdmp[51]) << 24)
+    assert_equal(Int(mdmp_exc_sz), 168)
+    assert_equal(Int(mdmp_sys_sz), 56)
+    assert_equal(len(mdmp), 32 + 36 + 168 + 56 + String("flint-mdmp build_id=test-id").byte_length() + 1)
+
+    # Hostile ELF64 with 0xFFFFFFFFFFFFFFFF sh_size / sh_offset overflow must not crash or OOB
+    var bad_elf = List[UInt8](length=128, fill=UInt8(0))
+    bad_elf[0] = 0x7F; bad_elf[1] = 0x45; bad_elf[2] = 0x4C; bad_elf[3] = 0x46
+    bad_elf[4] = 2; bad_elf[5] = 1
+    bad_elf[40] = 64  # shoff = 64
+    bad_elf[58] = 64  # shentsize = 64
+    bad_elf[60] = 1   # shnum = 1
+    bad_elf[64 + 4] = 2  # SHT_SYMTAB
+    for k in range(8):
+        bad_elf[64 + 24 + k] = UInt8(0xFF)  # sh_offset = UINT64_MAX
+        bad_elf[64 + 32 + k] = UInt8(0xFF)  # sh_size = UINT64_MAX
+    assert_equal(len(parse_elf64_symtab(bad_elf)), 0)
+    assert_equal(len(parse_elf64_dwarf_line(bad_elf)), 0)
+
+    # Profiler remote telemetry JSON escaping for hostile zone names
+    var tl_esc = ProfileTimeline()
+    _ = tl_esc.register_zone('bad"zone\\line\nbreak')
+    tl_esc.frame = 1
+    var telem_esc = tl_esc.export_remote_telemetry_json(5)
+    var telem_doc = parse_json(_str_bytes(telem_esc))
+    assert_true(telem_doc.valid, "export_remote_telemetry_json must produce valid escaped JSON for special zone names")
+
+    # 7c. MCP HTTP smuggling, CRLF/SSE injection, fail-closed RBAC, per-client scope & 64-char hex HMAC
+    assert_false(parse_mcp_http_request(_str_bytes("POST /mcp HTTP/1.1\r\nContent-Length: -5\r\n\r\n{}")).valid)
+    assert_false(parse_mcp_http_request(_str_bytes("POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}")).valid)
+    assert_false(parse_mcp_http_request(_str_bytes("POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")).valid)
+    assert_false(parse_mcp_http_request(_str_bytes("POST /mcp_evil HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")).valid)
+    assert_false(parse_mcp_http_request(_str_bytes("POST /mcp HTTP/9.9\r\nContent-Length: 2\r\n\r\n{}")).valid)
+    assert_true(parse_mcp_http_request(_str_bytes("POST /mcp?s=1 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")).valid)
+
+    var crlf_json_resp = format_mcp_http_json_response(200, "{}", "good\r\nX-Injected: evil")
+    assert_true(crlf_json_resp.find("X-Injected") < 0, "CRLF-injected session_id must be rejected in HTTP JSON response")
+    var crlf_sse_resp = format_mcp_http_sse_response([String("data: {}\n\n")], "good\r\nX-Injected: evil")
+    assert_true(crlf_sse_resp.find("X-Injected") < 0, "CRLF-injected session_id must be rejected in HTTP SSE response")
+    var safe_sse = format_mcp_sse_event("bad\nevent:evil", "line1\nevent: forged\r\nline2", "id\nbad")
+    assert_true(safe_sse.find("event:evil") < 0 and safe_sse.find("id: id") < 0)
+    assert_true(safe_sse.find("data: line1\ndata: event: forged\ndata: line2\n\n") >= 0)
+
+    # Fail-closed RBAC + capture disk-write block + per-client scope isolation
+    assert_equal(mcp_scope_from_name("UNKNOWN_TYPO"), MCP_SCOPE_READ_ONLY)
+    assert_equal(mcp_scope_from_name("FULL_EDITOR"), MCP_SCOPE_FULL_EDITOR)
+    assert_false(mcp_scope_allows_tool_call(MCP_SCOPE_READ_ONLY, "render.capture_viewport", True))
+    assert_false(mcp_scope_allows_tool_call(MCP_SCOPE_READ_ONLY, "render.capture_multiview", True))
+    assert_false(mcp_scope_allows_tool_call(MCP_SCOPE_READ_ONLY, "render.capture_turntable_gif", True))
+    assert_true(mcp_scope_allows_tool_call(MCP_SCOPE_READ_ONLY, "render.capture_multiview", False))
+    var mcp_srv = McpServerV2()
+    mcp_srv.select_client(1)
+    mcp_srv.client_scope = MCP_SCOPE_READ_ONLY
+    mcp_srv.select_client(2)
+    assert_equal(mcp_srv.client_scope, MCP_SCOPE_FULL_EDITOR, "Client 2 must not inherit Client 1's READ_ONLY scope")
+    mcp_srv.select_client(1)
+    assert_equal(mcp_srv.client_scope, MCP_SCOPE_READ_ONLY, "Client 1 must retain its READ_ONLY scope across switches")
+
+    # 64-char hex HMAC secret decoded into 32 raw bytes matching run_mcp_connect_stdio
+    var hex64 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    var hmac_hex = create_default_mcp_hmac_auth(True, hex64)
+    assert_true(hmac_hex[0])
+    assert_equal(len(hmac_hex[1].secret), 32, "64-char hex secret must decode to 32 raw key bytes")
+    assert_equal(Int(hmac_hex[1].secret[0]), 0x00)
+    assert_equal(Int(hmac_hex[1].secret[1]), 0x01)
+    assert_equal(Int(hmac_hex[1].secret[31]), 0x1F)
+
+    # 7d. Prefab Edit Stage data-loss guards: block Ctrl+S & autosave, confine path, isolate undo, rollback on bad prefab
+    var pf_guard_dir = _tmp_dir("pod5_pf_guard")
+    var st_pf = FlintStudioState()
+    st_pf.project_root = pf_guard_dir
+    var main_scene_p = pf_guard_dir + "/main.flscn"
+    st_pf.scene_file_path = main_scene_p
+    var pe_main = st_pf.spawn_entity("HeroMain", Vec3(1.0, 2.0, 3.0))
+    var pe_other = st_pf.spawn_entity("FloorMain", Vec3(0.0, -1.0, 0.0))
+    assert_true(st_pf.save_scene_file(main_scene_p))
+    assert_equal(st_pf._resolve_prefab_disk_path("../../escape.flprefab"), "")
+    assert_equal(st_pf._resolve_prefab_disk_path("/etc/passwd"), "")
+    st_pf.select_entity(pe_main)
+    var g_pf = st_pf.create_prefab_from_selection("hero.flprefab", "HeroPrefab")
+    assert_true(g_pf[0])
+    var undo_before = len(st_pf.undo_stack)
+    assert_true(st_pf.enter_prefab_edit_stage("hero.flprefab"))
+    assert_true(st_pf.prefab_edit_active)
+    assert_equal(len(st_pf.undo_stack), 0, "Prefab Edit Stage must isolate undo stack from main scene")
+    assert_false(st_pf.save_scene_file(main_scene_p), "save_scene_file must be blocked while Prefab Edit Stage is active")
+    assert_false(st_pf.write_autosave(), "write_autosave must be blocked while Prefab Edit Stage is active")
+    assert_true(st_pf.exit_prefab_edit_stage(save_changes=True))
+    assert_false(st_pf.prefab_edit_active)
+    assert_equal(len(st_pf.undo_stack), undo_before, "Main scene undo stack must be restored on Prefab Edit Stage exit")
+    assert_equal(st_pf.live_entity_count(), 2, "Both main scene entities must survive Prefab Edit Stage roundtrip")
+    # Corrupted prefab instantiation rollback: write a cyclic/invalid prefab JSON that causes instantiate() to raise
+    var bad_pf_p = pf_guard_dir + "/broken.flprefab"
+    var bad_pf_bytes = _str_bytes(
+        '{"name":"Broken","nodes":[{"name":"N0","parent_slot":-1,"components":{"UnknownBogusComponent":{}}}],"nested_refs":[]}'
+    )
+    assert_true(write_bytes(bad_pf_p, bad_pf_bytes))
+    assert_false(st_pf.enter_prefab_edit_stage("broken.flprefab"))
+    assert_false(st_pf.prefab_edit_active, "Failed enter_prefab_edit_stage must reset prefab_edit_active=False")
+    assert_equal(st_pf.live_entity_count(), 2, "Failed enter_prefab_edit_stage must restore all main scene entities")
+    _ = pe_other
+    _ = remove_file(g_pf[1])
+    _ = remove_file(bad_pf_p)
+    _ = remove_file(main_scene_p)

@@ -4232,6 +4232,7 @@ struct OnnxModel(Movable):
                     node.attr_ints("pads"),
                     node.attr_ints("dilations"),
                     node.attr_i("ceil_mode", 0) != 0,
+                    node.attr_s("auto_pad"),
                 )
             )
         elif op == OP_AVERAGE_POOL:
@@ -4243,6 +4244,7 @@ struct OnnxModel(Movable):
                     node.attr_ints("pads"),
                     node.attr_i("count_include_pad", 0) != 0,
                     node.attr_i("ceil_mode", 0) != 0,
+                    node.attr_s("auto_pad"),
                 )
             )
         elif op == OP_GLOBAL_AVERAGE_POOL:
@@ -4293,6 +4295,9 @@ struct OnnxModel(Movable):
             var ci = self._in(k, 2)
             var si = self._in(k, 3)
             var has_cache = ci >= 0 and si >= 0
+            var rdim = node.attr_i("rotary_embedding_dim", 0)
+            if rdim <= 0:
+                rdim = Int(node.attr_f("rotary_embedding_dim", 0.0))
             out.append(
                 onnx_rotary_embedding(
                     x,
@@ -4301,8 +4306,9 @@ struct OnnxModel(Movable):
                     self.values[si].copy() if si >= 0 else Tensor(),
                     has_cache,
                     node.attr_i("interleaved", 0) != 0,
-                    node.attr_f("rotary_embedding_dim", 0.0),
+                    rdim,
                     node.attr_f("theta", 10000.0),
+                    node.attr_i("num_heads", 0),
                 )
             )
         elif op == OP_BINARY + B_POW:
@@ -4526,13 +4532,39 @@ def _trace_line(name: String, t: Tensor) -> String:
 
 
 def _pool_out_dim(in_d: Int, k: Int, stride: Int, pad_b: Int, pad_e: Int, dil: Int, ceil_mode: Bool) -> Int:
-    var eff_k = (k - 1) * dil + 1
+    var safe_s = max(1, stride)
+    var eff_k = (max(1, k) - 1) * max(1, dil) + 1
     var num = in_d + pad_b + pad_e - eff_k
     if num < 0:
         return 0
     if ceil_mode:
-        return (num + stride - 1) // stride + 1
-    return num // stride + 1
+        return (num + safe_s - 1) // safe_s + 1
+    return num // safe_s + 1
+
+
+def _pool_resolve_pad_and_out(
+    in_d: Int,
+    k: Int,
+    stride: Int,
+    dil: Int,
+    pad_b: Int,
+    pad_e: Int,
+    ceil_mode: Bool,
+    auto_pad: String,
+) -> Tuple[Int, Int, Int]:
+    var safe_s = max(1, stride)
+    var eff_k = (max(1, k) - 1) * max(1, dil) + 1
+    if auto_pad == "SAME_UPPER" or auto_pad == "SAME_LOWER":
+        var out_d = max(1, (in_d + safe_s - 1) // safe_s)
+        var pad_tot = max(0, (out_d - 1) * safe_s + eff_k - in_d)
+        var pb = pad_tot // 2 if auto_pad == "SAME_UPPER" else (pad_tot - pad_tot // 2)
+        var pe = pad_tot - pb
+        return (out_d, pb, pe)
+    if auto_pad == "VALID":
+        var out_d = max(1, _pool_out_dim(in_d, k, safe_s, 0, 0, dil, ceil_mode))
+        return (out_d, 0, 0)
+    var out_d = max(1, _pool_out_dim(in_d, k, safe_s, pad_b, pad_e, dil, ceil_mode))
+    return (out_d, pad_b, pad_e)
 
 
 def onnx_max_pool(
@@ -4542,8 +4574,10 @@ def onnx_max_pool(
     pads: List[Int] = List[Int](),
     dilations: List[Int] = List[Int](),
     ceil_mode: Bool = False,
+    auto_pad: String = "NOTSET",
 ) -> Tensor:
-    """ONNX `MaxPool` supporting 1D `(N, C, L)` and 2D `(N, C, H, W)` float tensors."""
+    """ONNX `MaxPool` supporting 1D `(N, C, L)` and 2D `(N, C, H, W)` float tensors,
+    `auto_pad` (`SAME_UPPER`, `SAME_LOWER`, `VALID`, `NOTSET`), and `stride > 0` guards."""
     var r = x.rank()
     if r != 3 and r != 4:
         return x.copy()
@@ -4551,12 +4585,14 @@ def onnx_max_pool(
     var C = x.shape[1]
     if r == 3:
         var L = x.shape[2]
-        var k = kernel_shape[0] if len(kernel_shape) > 0 else 2
-        var st = strides[0] if len(strides) > 0 else 1
-        var p0 = pads[0] if len(pads) > 0 else 0
-        var p1 = pads[1] if len(pads) > 1 else p0
-        var dil = dilations[0] if len(dilations) > 0 else 1
-        var out_l = max(1, _pool_out_dim(L, k, st, p0, p1, dil, ceil_mode))
+        var k = max(1, kernel_shape[0] if len(kernel_shape) > 0 else 2)
+        var st = max(1, strides[0] if len(strides) > 0 else 1)
+        var p0_in = pads[0] if len(pads) > 0 else 0
+        var p1_in = pads[1] if len(pads) > 1 else p0_in
+        var dil = max(1, dilations[0] if len(dilations) > 0 else 1)
+        var rp = _pool_resolve_pad_and_out(L, k, st, dil, p0_in, p1_in, ceil_mode, auto_pad)
+        var out_l = rp[0]
+        var p0 = rp[1]
         var out = List[Float32](length=N * C * out_l, fill=Float32(0.0))
         for n in range(N):
             for c in range(C):
@@ -4576,18 +4612,20 @@ def onnx_max_pool(
         return Tensor.floats([N, C, out_l], out^)
 
     var H = x.shape[2]; var W = x.shape[3]
-    var kh = kernel_shape[0] if len(kernel_shape) > 0 else 2
-    var kw = kernel_shape[1] if len(kernel_shape) > 1 else kh
-    var sh = strides[0] if len(strides) > 0 else 1
-    var sw = strides[1] if len(strides) > 1 else sh
-    var ph0 = pads[0] if len(pads) > 0 else 0
-    var pw0 = pads[1] if len(pads) > 1 else ph0
-    var ph1 = pads[2] if len(pads) > 2 else ph0
-    var pw1 = pads[3] if len(pads) > 3 else pw0
-    var dh = dilations[0] if len(dilations) > 0 else 1
-    var dw = dilations[1] if len(dilations) > 1 else dh
-    var out_h = max(1, _pool_out_dim(H, kh, sh, ph0, ph1, dh, ceil_mode))
-    var out_w = max(1, _pool_out_dim(W, kw, sw, pw0, pw1, dw, ceil_mode))
+    var kh = max(1, kernel_shape[0] if len(kernel_shape) > 0 else 2)
+    var kw = max(1, kernel_shape[1] if len(kernel_shape) > 1 else kh)
+    var sh = max(1, strides[0] if len(strides) > 0 else 1)
+    var sw = max(1, strides[1] if len(strides) > 1 else sh)
+    var ph0_in = pads[0] if len(pads) > 0 else 0
+    var pw0_in = pads[1] if len(pads) > 1 else ph0_in
+    var ph1_in = pads[2] if len(pads) > 2 else ph0_in
+    var pw1_in = pads[3] if len(pads) > 3 else pw0_in
+    var dh = max(1, dilations[0] if len(dilations) > 0 else 1)
+    var dw = max(1, dilations[1] if len(dilations) > 1 else dh)
+    var rph = _pool_resolve_pad_and_out(H, kh, sh, dh, ph0_in, ph1_in, ceil_mode, auto_pad)
+    var rpw = _pool_resolve_pad_and_out(W, kw, sw, dw, pw0_in, pw1_in, ceil_mode, auto_pad)
+    var out_h = rph[0]; var ph0 = rph[1]
+    var out_w = rpw[0]; var pw0 = rpw[1]
     var out = List[Float32](length=N * C * out_h * out_w, fill=Float32(0.0))
     for n in range(N):
         for c in range(C):
@@ -4619,8 +4657,10 @@ def onnx_average_pool(
     pads: List[Int] = List[Int](),
     count_include_pad: Bool = False,
     ceil_mode: Bool = False,
+    auto_pad: String = "NOTSET",
 ) -> Tensor:
-    """ONNX `AveragePool` supporting 1D `(N, C, L)` and 2D `(N, C, H, W)` float tensors."""
+    """ONNX `AveragePool` supporting 1D `(N, C, L)` and 2D `(N, C, H, W)` float tensors,
+    `auto_pad` (`SAME_UPPER`, `SAME_LOWER`, `VALID`, `NOTSET`), and `stride > 0` guards."""
     var r = x.rank()
     if r != 3 and r != 4:
         return x.copy()
@@ -4628,11 +4668,12 @@ def onnx_average_pool(
     var C = x.shape[1]
     if r == 3:
         var L = x.shape[2]
-        var k = kernel_shape[0] if len(kernel_shape) > 0 else 2
-        var st = strides[0] if len(strides) > 0 else 1
-        var p0 = pads[0] if len(pads) > 0 else 0
-        var p1 = pads[1] if len(pads) > 1 else p0
-        var out_l = max(1, _pool_out_dim(L, k, st, p0, p1, 1, ceil_mode))
+        var k = max(1, kernel_shape[0] if len(kernel_shape) > 0 else 2)
+        var st = max(1, strides[0] if len(strides) > 0 else 1)
+        var p0_in = pads[0] if len(pads) > 0 else 0
+        var p1_in = pads[1] if len(pads) > 1 else p0_in
+        var rp = _pool_resolve_pad_and_out(L, k, st, 1, p0_in, p1_in, ceil_mode, auto_pad)
+        var out_l = rp[0]; var p0 = rp[1]
         var out = List[Float32](length=N * C * out_l, fill=Float32(0.0))
         for n in range(N):
             for c in range(C):
@@ -4652,16 +4693,18 @@ def onnx_average_pool(
         return Tensor.floats([N, C, out_l], out^)
 
     var H = x.shape[2]; var W = x.shape[3]
-    var kh = kernel_shape[0] if len(kernel_shape) > 0 else 2
-    var kw = kernel_shape[1] if len(kernel_shape) > 1 else kh
-    var sh = strides[0] if len(strides) > 0 else 1
-    var sw = strides[1] if len(strides) > 1 else sh
-    var ph0 = pads[0] if len(pads) > 0 else 0
-    var pw0 = pads[1] if len(pads) > 1 else ph0
-    var ph1 = pads[2] if len(pads) > 2 else ph0
-    var pw1 = pads[3] if len(pads) > 3 else pw0
-    var out_h = max(1, _pool_out_dim(H, kh, sh, ph0, ph1, 1, ceil_mode))
-    var out_w = max(1, _pool_out_dim(W, kw, sw, pw0, pw1, 1, ceil_mode))
+    var kh = max(1, kernel_shape[0] if len(kernel_shape) > 0 else 2)
+    var kw = max(1, kernel_shape[1] if len(kernel_shape) > 1 else kh)
+    var sh = max(1, strides[0] if len(strides) > 0 else 1)
+    var sw = max(1, strides[1] if len(strides) > 1 else sh)
+    var ph0_in = pads[0] if len(pads) > 0 else 0
+    var pw0_in = pads[1] if len(pads) > 1 else ph0_in
+    var ph1_in = pads[2] if len(pads) > 2 else ph0_in
+    var pw1_in = pads[3] if len(pads) > 3 else pw0_in
+    var rph = _pool_resolve_pad_and_out(H, kh, sh, 1, ph0_in, ph1_in, ceil_mode, auto_pad)
+    var rpw = _pool_resolve_pad_and_out(W, kw, sw, 1, pw0_in, pw1_in, ceil_mode, auto_pad)
+    var out_h = rph[0]; var ph0 = rph[1]
+    var out_w = rpw[0]; var pw0 = rpw[1]
     var out = List[Float32](length=N * C * out_h * out_w, fill=Float32(0.0))
     for n in range(N):
         for c in range(C):
@@ -4724,19 +4767,17 @@ def onnx_group_norm(
     var N = x.shape[0]
     var C = x.shape[1]
     var G = max(1, min(num_groups, C))
-    var c_per_g = max(1, C // G)
     var spatial = 1
     for d in range(2, r):
         spatial *= x.shape[d]
-    var group_elems = c_per_g * spatial
     var out = List[Float32](length=x.numel(), fill=Float32(0.0))
     var s_len = scale.numel()
     var b_len = bias.numel()
 
     for n in range(N):
         for g in range(G):
-            var c0 = g * c_per_g
-            var c1 = min(C, c0 + c_per_g)
+            var c0 = (g * C) // G
+            var c1 = ((g + 1) * C) // G
             var cnt = (c1 - c0) * spatial
             if cnt <= 0:
                 continue
@@ -4760,7 +4801,6 @@ def onnx_group_norm(
                 for s in range(spatial):
                     var norm_v = (x.get(base + s) - mean) * inv_std
                     out[base + s] = Float32(norm_v * sc + bi)
-    _ = group_elems
     return Tensor.floats(x.shape.copy(), out^)
 
 
@@ -4796,6 +4836,47 @@ def onnx_rms_norm(
     return Tensor.floats(x.shape.copy(), out^)
 
 
+def _mha_mask_at(
+    mask: Tensor,
+    b: Int,
+    h: Int,
+    sq: Int,
+    sk: Int,
+    B: Int,
+    S_q: Int,
+    S_k: Int,
+) -> Float64:
+    var mr = mask.rank()
+    if mr == 4:
+        var d0 = mask.shape[0]; var d1 = mask.shape[1]; var d2 = mask.shape[2]; var d3 = mask.shape[3]
+        var i0 = 0 if d0 == 1 else min(d0 - 1, b)
+        var i1 = 0 if d1 == 1 else min(d1 - 1, h)
+        var i2 = 0 if d2 == 1 else min(d2 - 1, sq)
+        var i3 = 0 if d3 == 1 else min(d3 - 1, sk)
+        return mask.get(((i0 * d1 + i1) * d2 + i2) * d3 + i3)
+    if mr == 3:
+        var d0 = mask.shape[0]; var d1 = mask.shape[1]; var d2 = mask.shape[2]
+        var i0 = 0 if d0 == 1 else min(d0 - 1, b)
+        var i1 = 0 if d1 == 1 else min(d1 - 1, sq)
+        var i2 = 0 if d2 == 1 else min(d2 - 1, sk)
+        return mask.get((i0 * d1 + i1) * d2 + i2)
+    if mr == 2:
+        var d0 = mask.shape[0]; var d1 = mask.shape[1]
+        var i1 = 0 if d1 == 1 else min(d1 - 1, sk)
+        var i0: Int
+        if d0 == 1:
+            i0 = 0
+        elif d0 == B and d0 != S_q:
+            i0 = min(d0 - 1, b)
+        else:
+            i0 = min(d0 - 1, sq)
+        return mask.get(i0 * d1 + i1)
+    if mr == 1:
+        var d0 = mask.shape[0]
+        return mask.get(0 if d0 == 1 else min(d0 - 1, sk))
+    return mask.get(0)
+
+
 def onnx_multi_head_attention(
     q: Tensor,
     k: Tensor,
@@ -4805,46 +4886,55 @@ def onnx_multi_head_attention(
     has_mask: Bool = False,
     mask: Tensor = Tensor(),
 ) -> Tensor:
-    """ONNX `MultiHeadAttention` / `Attention` supporting 3D `(B, S, H*D)` and 4D `(B, H, S, D)` Q/K/V."""
+    """ONNX `MultiHeadAttention` / `Attention` supporting 3D `(B, S, H*D)` and 4D `(B, H, S, D)` Q/K/V,
+    GQA/MQA (`H_kv <= H_q`, `k_head = h // (H_q // H_kv)`), proper mask broadcasting, and dynamic `max_s`."""
     var qr = q.rank()
     if qr != 3 and qr != 4:
         return q.copy()
     var is_4d = qr == 4
     var B = q.shape[0]
-    var H = q.shape[1] if is_4d else max(1, num_heads)
+    var H_q = q.shape[1] if is_4d else max(1, num_heads)
     var S_q = q.shape[2] if is_4d else q.shape[1]
     var S_k = k.shape[2] if is_4d else k.shape[1]
-    var D = q.shape[3] if is_4d else (q.shape[2] // H)
-    var D_v = v.shape[3] if is_4d else (v.shape[2] // H)
-    if D <= 0 or D_v <= 0 or S_q <= 0 or S_k <= 0:
+    var D = q.shape[3] if is_4d else (q.shape[2] // H_q)
+    if D <= 0 or S_q <= 0 or S_k <= 0:
         return q.copy()
+    var H_k = k.shape[1] if is_4d else max(1, k.shape[2] // D)
+    var H_v = v.shape[1] if is_4d else H_k
+    var D_v = v.shape[3] if is_4d else (v.shape[2] // max(1, H_v))
+    if D_v <= 0 or H_k <= 0 or H_v <= 0:
+        return q.copy()
+    var kv_group_k = max(1, H_q // H_k)
+    var kv_group_v = max(1, H_q // H_v)
     var sc = Float64(scale_override) if scale_override > Float32(0.0) else (1.0 / sqrt(Float64(D)))
     var out_shape = List[Int]()
     if is_4d:
-        out_shape.append(B); out_shape.append(H); out_shape.append(S_q); out_shape.append(D_v)
+        out_shape.append(B); out_shape.append(H_q); out_shape.append(S_q); out_shape.append(D_v)
     else:
-        out_shape.append(B); out_shape.append(S_q); out_shape.append(H * D_v)
-    var out = List[Float32](length=B * H * S_q * D_v, fill=Float32(0.0))
+        out_shape.append(B); out_shape.append(S_q); out_shape.append(H_q * D_v)
+    var out = List[Float32](length=B * H_q * S_q * D_v, fill=Float32(0.0))
     var scores = List[Float64](length=S_k, fill=0.0)
     var mask_n = mask.numel() if has_mask else 0
 
     for b in range(B):
-        for h in range(H):
+        for h in range(H_q):
+            var k_head = min(H_k - 1, h // kv_group_k)
+            var v_head = min(H_v - 1, h // kv_group_v)
             for sq in range(S_q):
-                var max_s = Float64(-1.0e30)
                 for sk in range(S_k):
                     var dot = Float64(0.0)
                     for d in range(D):
-                        var qi = (((b * H + h) * S_q + sq) * D + d) if is_4d else ((b * S_q + sq) * (H * D) + h * D + d)
-                        var ki = (((b * H + h) * S_k + sk) * D + d) if is_4d else ((b * S_k + sk) * (H * D) + h * D + d)
+                        var qi = (((b * H_q + h) * S_q + sq) * D + d) if is_4d else ((b * S_q + sq) * (H_q * D) + h * D + d)
+                        var ki = (((b * H_k + k_head) * S_k + sk) * D + d) if is_4d else ((b * S_k + sk) * (H_k * D) + k_head * D + d)
                         dot += q.get(qi) * k.get(ki)
                     var val = dot * sc
                     if mask_n > 0:
-                        var mi = (sq * S_k + sk) % mask_n
-                        val += mask.get(mi)
+                        val += _mha_mask_at(mask, b, h, sq, sk, B, S_q, S_k)
                     scores[sk] = val
-                    if val > max_s:
-                        max_s = val
+                var max_s = scores[0]
+                for sk in range(1, S_k):
+                    if scores[sk] > max_s:
+                        max_s = scores[sk]
                 var sum_e = Float64(0.0)
                 for sk in range(S_k):
                     var e = exp(scores[sk] - max_s)
@@ -4854,9 +4944,9 @@ def onnx_multi_head_attention(
                 for dv in range(D_v):
                     var acc = Float64(0.0)
                     for sk in range(S_k):
-                        var vi = (((b * H + h) * S_k + sk) * D_v + dv) if is_4d else ((b * S_k + sk) * (H * D_v) + h * D_v + dv)
+                        var vi = (((b * H_v + v_head) * S_k + sk) * D_v + dv) if is_4d else ((b * S_k + sk) * (H_v * D_v) + v_head * D_v + dv)
                         acc += (scores[sk] * inv_e) * v.get(vi)
-                    var oi = (((b * H + h) * S_q + sq) * D_v + dv) if is_4d else ((b * S_q + sq) * (H * D_v) + h * D_v + dv)
+                    var oi = (((b * H_q + h) * S_q + sq) * D_v + dv) if is_4d else ((b * S_q + sq) * (H_q * D_v) + h * D_v + dv)
                     out[oi] = Float32(acc)
     return Tensor.floats(out_shape^, out^)
 
@@ -4868,20 +4958,34 @@ def onnx_rotary_embedding(
     sin_cache: Tensor = Tensor(),
     has_cache: Bool = False,
     interleaved: Bool = False,
-    rotary_embedding_dim: Float32 = Float32(0.0),
+    rotary_embedding_dim: Int = 0,
     theta: Float32 = Float32(10000.0),
+    num_heads: Int = 0,
 ) -> Tensor:
-    """ONNX `RotaryEmbedding` (`RoPE`) supporting `(B, H, S, D)` and `(B, S, D)` tensors with
-    explicit `(cos_cache, sin_cache)` or analytic `theta` frequencies (split-half or interleaved)."""
+    """ONNX `RotaryEmbedding` (`RoPE`) supporting `(B, H, S, D)` and 3D `(B, S, H*D)` tensors with
+    explicit `(cos_cache, sin_cache)` or analytic `theta` frequencies, `INT` `rotary_embedding_dim`,
+    3D `num_heads` reshaping, and non-negative `pos` clamping."""
     var r = x.rank()
     if r != 3 and r != 4:
         return x.copy()
     var is_4d = r == 4
     var B = x.shape[0]
-    var H = x.shape[1] if is_4d else 1
-    var S = x.shape[2] if is_4d else x.shape[1]
-    var D = x.shape[3] if is_4d else x.shape[2]
-    var rot_dim = Int(rotary_embedding_dim) if rotary_embedding_dim > Float32(0.0) else D
+    var H: Int
+    var S: Int
+    var D: Int
+    if is_4d:
+        H = x.shape[1]
+        S = x.shape[2]
+        D = x.shape[3]
+    else:
+        S = x.shape[1]
+        if num_heads > 0 and x.shape[2] % num_heads == 0:
+            H = num_heads
+            D = x.shape[2] // num_heads
+        else:
+            H = 1
+            D = x.shape[2]
+    var rot_dim = rotary_embedding_dim if rotary_embedding_dim > 0 else D
     rot_dim = min(D, (rot_dim // 2) * 2)
     var half = rot_dim // 2
     var out = List[Float32](length=x.numel(), fill=Float32(0.0))
@@ -4897,9 +5001,9 @@ def onnx_rotary_embedding(
             var pos = s
             if has_pos:
                 var pidx = (b * S + s) % position_ids.numel()
-                pos = position_ids.int_at(pidx)
+                pos = max(0, position_ids.int_at(pidx))
             for h in range(H):
-                var base = (((b * H + h) * S + s) * D) if is_4d else ((b * S + s) * D)
+                var base = (((b * H + h) * S + s) * D) if is_4d else ((b * S + s) * (H * D) + h * D)
                 for k in range(half):
                     var c_val: Float64
                     var s_val: Float64

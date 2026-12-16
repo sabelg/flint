@@ -35,10 +35,12 @@ from flint.assets.cooker_v2 import (
     SUB_ID_EMBEDDED_TEX_BASE,
     SUB_ID_FLMAT_MATERIALS,
     TEX_FMT_ASTC_4x4_SRGB,
+    TEX_FMT_ASTC_4x4_UNORM,
     TEX_FMT_BC5_UNORM,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
     TEX_FMT_ETC2_RGBA8_SRGB,
+    TEX_FMT_ETC2_RGBA8_UNORM,
     canonicalize_asset_rel_path,
     compute_cook_cache_key,
     cook_native_model_bundle,
@@ -3428,6 +3430,191 @@ def test_pillar14_pod5_nurbs_fillet_onnx_npc_gltf_lod_astc_usd() raises:
     # comp_size = 0x7FFFFFFF (> USD_MAX_ZIP_ENTRY_BYTES)
     bad_usdz[18] = 0xFF; bad_usdz[19] = 0xFF; bad_usdz[20] = 0xFF; bad_usdz[21] = 0x7F
     assert_false(import_usdz(bad_usdz).valid)
+
+    from flint.assets.meshlet import simplify_mesh_qem as _qem_simp_w2
+    from flint.procedural.brep import SURFACE_PLANE as _SURF_PLANE_W2
+
+    # 8. v25 Pod 5 P1 Regressions: brep_fillet_edge planar wall preservation, NurbsSurface.is_valid(),
+    #    ONNX GQA/mask/dynamic-max_s/RoPE-INT-3D/auto_pad/GroupNorm-rem, QEM KHR PBR + seam morphs, ASTC/ETC2 normal maps
+    var fbox = brep_box(2.0, 2.0, 2.0, Vec3(0.0, 0.0, 0.0), "FilletBox")
+    # Find a vertical convex edge on the box
+    var fe0 = -1
+    var fe1 = -1
+    for fi in range(len(fbox.faces)):
+        var out_l = fbox.faces[fi].outer.copy()
+        for ei in range(len(out_l)):
+            var a = out_l[ei]
+            var b = out_l[(ei + 1) % len(out_l)]
+            var pa = fbox.vertex_f64(a)
+            var pb = fbox.vertex_f64(b)
+            if abs(pa.x - pb.x) < 1e-4 and abs(pa.z - pb.z) < 1e-4 and abs(pa.y - pb.y) > 0.5:
+                fe0 = a
+                fe1 = b
+                break
+        if fe0 >= 0:
+            break
+    assert_true(fe0 >= 0 and fe1 >= 0)
+    var filleted = brep_fillet_edge(fbox, fe0, fe1, 0.25, 4, "FilletCheck")
+    var cyl_faces = 0
+    var planar_walls = 0
+    for fi in range(len(filleted.faces)):
+        if filleted.faces[fi].surface.kind == SURFACE_CYLINDER:
+            cyl_faces += 1
+            # Surviving planar box walls (normals strictly aligned with +/-X or +/-Z) must NEVER be tagged SURFACE_CYLINDER!
+            var fnv = filleted.faces[fi].normal
+            assert_true(abs(fnv.x) < Float32(0.999) and abs(fnv.z) < Float32(0.999), "Planar side wall wrongly tagged SURFACE_CYLINDER")
+        elif filleted.faces[fi].surface.kind == _SURF_PLANE_W2:
+            planar_walls += 1
+    assert_true(cyl_faces >= 2, "brep_fillet_edge must tag newly created fillet cylinder facets")
+    assert_true(planar_walls >= 6, "brep_fillet_edge must keep all 6 surviving planar box walls as SURFACE_PLANE")
+
+    # NurbsSurface.is_valid() rejects non-positive weights & non-monotonic knots
+    var npts: List[Vec3d] = [
+        Vec3d(0.0, 0.0, 0.0), Vec3d(1.0, 0.0, 0.0),
+        Vec3d(0.0, 1.0, 0.0), Vec3d(1.0, 1.0, 0.0),
+    ]
+    var bad_w_surf = NurbsSurface.uniform_clamped(1, 1, 2, 2, npts, [1.0, 0.0, 1.0, 1.0])
+    assert_false(bad_w_surf.is_valid(), "NurbsSurface.is_valid() must reject zero/negative weights")
+    var bad_k_surf = NurbsSurface.uniform_clamped(1, 1, 2, 2, npts)
+    bad_k_surf.knots_u[2] = -0.5  # non-monotonic
+    assert_false(bad_k_surf.is_valid(), "NurbsSurface.is_valid() must reject non-monotonic knots")
+    var good_surf = NurbsSurface.uniform_clamped(1, 1, 2, 2, npts)
+    assert_true(good_surf.is_valid())
+
+    # ONNX GQA (H_q=4, H_kv=2), 2D (B, S_k) mask broadcasting, and extreme negative scores (dynamic max_s)
+    var q_gqa = Tensor.floats([1, 4, 1, 2], [
+        Float32(1.0), Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0), Float32(1.0),
+    ])
+    var k_gqa = Tensor.floats([1, 2, 2, 2], [
+        Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(1.0), Float32(1.0), Float32(0.0),
+    ])
+    var v_gqa = Tensor.floats([1, 2, 2, 2], [
+        Float32(10.0), Float32(0.0), Float32(0.0), Float32(20.0),
+        Float32(30.0), Float32(0.0), Float32(0.0), Float32(40.0),
+    ])
+    var out_gqa = onnx_multi_head_attention(q_gqa, k_gqa, v_gqa)
+    assert_equal(out_gqa.shape[1], 4)
+    # Heads 0 & 1 share KV head 0; heads 2 & 3 share KV head 1
+    assert_true(abs(out_gqa.fget(0) - out_gqa.fget(2)) < Float32(1e-4))
+    assert_true(abs(out_gqa.fget(4) - out_gqa.fget(6)) < Float32(1e-4))
+    assert_true(out_gqa.fget(4) > Float32(15.0))
+    # 2D (B=2, S_k=2) batch-distinct mask + extreme negative score stability
+    var q_b2 = Tensor.floats([2, 1, 1, 1], [Float32(1.0), Float32(1.0)])
+    var k_b2 = Tensor.floats([2, 1, 2, 1], [Float32(1.0), Float32(1.0), Float32(1.0), Float32(1.0)])
+    var v_b2 = Tensor.floats([2, 1, 2, 1], [Float32(5.0), Float32(9.0), Float32(5.0), Float32(9.0)])
+    var m_b2 = Tensor.floats([2, 2], [Float32(0.0), Float32(-1.0e9), Float32(-1.0e9), Float32(0.0)])
+    var out_b2 = onnx_multi_head_attention(q_b2, k_b2, v_b2, has_mask=True, mask=m_b2)
+    assert_true(abs(out_b2.fget(0) - Float32(5.0)) < Float32(1e-3))
+    assert_true(abs(out_b2.fget(1) - Float32(9.0)) < Float32(1e-3))
+
+    # ONNX RoPE: INT rotary_embedding_dim partial rotation, 3D num_heads reshape & negative pos clamp
+    var rope4 = Tensor.floats([1, 2, 1, 4], [
+        Float32(1.0), Float32(0.0), Float32(3.0), Float32(4.0),
+        Float32(0.0), Float32(1.0), Float32(5.0), Float32(6.0),
+    ])
+    var rope3 = Tensor.floats([1, 1, 8], [
+        Float32(1.0), Float32(0.0), Float32(3.0), Float32(4.0),
+        Float32(0.0), Float32(1.0), Float32(5.0), Float32(6.0),
+    ])
+    var pos_neg = Tensor.floats([1], [Float32(-5.0)])
+    var pos_1 = Tensor.floats([1], [Float32(1.0)])
+    var r4_part = onnx_rotary_embedding(rope4, pos_1, rotary_embedding_dim=2)
+    var r3_part = onnx_rotary_embedding(rope3, pos_1, rotary_embedding_dim=2, num_heads=2)
+    # Unrotated tail dims (indices 2,3 and 6,7) must stay untouched
+    assert_true(abs(r4_part.fget(2) - Float32(3.0)) < Float32(1e-5))
+    assert_true(abs(r4_part.fget(3) - Float32(4.0)) < Float32(1e-5))
+    for k in range(8):
+        assert_true(abs(r4_part.fget(k) - r3_part.fget(k)) < Float32(1e-5))
+    # Negative position_id clamped to 0 -> identity rotation
+    var r4_neg = onnx_rotary_embedding(rope4, pos_neg, rotary_embedding_dim=4)
+    assert_true(abs(r4_neg.fget(0) - Float32(1.0)) < Float32(1e-5))
+
+    # ONNX MaxPool & AveragePool auto_pad="SAME_UPPER" / "SAME_LOWER" + stride=0 guard
+    var mp_in = Tensor.floats([1, 1, 5, 5], List[Float32](length=25, fill=Float32(2.0)))
+    var mp_same = onnx_max_pool(mp_in, [3, 3], [2, 2], auto_pad="SAME_UPPER")
+    assert_equal(mp_same.shape[2], 3)
+    assert_equal(mp_same.shape[3], 3)
+    var mp_s0 = onnx_max_pool(mp_in, [2, 2], [0, 0])
+    assert_true(mp_s0.shape[2] >= 1 and mp_s0.shape[3] >= 1)
+    var ap_same = onnx_average_pool(mp_in, [3, 3], [2, 2], auto_pad="SAME_LOWER")
+    assert_equal(ap_same.shape[2], 3)
+    assert_equal(ap_same.shape[3], 3)
+
+    # ONNX GroupNorm trailing C % G channel handling (C=5, G=2)
+    var gn_in = Tensor.floats([1, 5, 2], [
+        Float32(1.0), Float32(3.0), Float32(2.0), Float32(4.0),
+        Float32(10.0), Float32(20.0), Float32(12.0), Float32(22.0), Float32(14.0), Float32(24.0),
+    ])
+    var gn_s = Tensor.floats([5], List[Float32](length=5, fill=Float32(1.0)))
+    var gn_b = Tensor.floats([5], List[Float32](length=5, fill=Float32(0.0)))
+    var gn_out = onnx_group_norm(gn_in, gn_s, gn_b, 2)
+    # Channel 4 (indices 8, 9) must be normalized (non-zero!), never dropped!
+    assert_true(abs(gn_out.fget(8)) > Float32(0.1) and abs(gn_out.fget(9)) > Float32(0.1))
+
+    # QEM simplify_mesh_qem preserves all 20+ KHR PBR material fields & blends morph deltas across UV seams
+    var pbr_sph = _make_uv_sphere_mesh(12, 8)
+    pbr_sph.name = "HeroCrystal"
+    pbr_sph.material_name = "CrystalKHR"
+    pbr_sph.clearcoat_texture = 1
+    pbr_sph.clearcoat_roughness_texture = 2
+    pbr_sph.clearcoat_normal_texture = 3
+    pbr_sph.specular_color_factor = Vec3(0.9, 0.8, 0.7)
+    pbr_sph.specular_texture = 4
+    pbr_sph.specular_color_texture = 5
+    pbr_sph.iridescence_texture = 6
+    pbr_sph.iridescence_thickness_texture = 7
+    pbr_sph.sheen_color_texture = 8
+    pbr_sph.sheen_roughness_texture = 9
+    pbr_sph.transmission_factor = Float32(0.75)
+    pbr_sph.transmission_texture = 10
+    pbr_sph.ior = Float32(1.52)
+    pbr_sph.volume_thickness = Float32(0.35)
+    pbr_sph.thickness_texture = 11
+    pbr_sph.volume_attenuation_distance = Float32(2.5)
+    pbr_sph.volume_attenuation_color = Vec3(0.2, 0.8, 0.9)
+    pbr_sph.anisotropy_strength = Float32(0.6)
+    pbr_sph.anisotropy_rotation = Float32(0.4)
+    pbr_sph.anisotropy_texture = 12
+    pbr_sph.unlit = True
+    var pbr_lod = _qem_simp_w2(pbr_sph, 60)[0].copy()
+    assert_equal(pbr_lod.name, "HeroCrystal")
+    assert_equal(pbr_lod.material_name, "CrystalKHR")
+    assert_equal(pbr_lod.clearcoat_texture, 1)
+    assert_equal(pbr_lod.clearcoat_roughness_texture, 2)
+    assert_equal(pbr_lod.clearcoat_normal_texture, 3)
+    assert_equal(pbr_lod.specular_texture, 4)
+    assert_equal(pbr_lod.specular_color_texture, 5)
+    assert_equal(pbr_lod.iridescence_texture, 6)
+    assert_equal(pbr_lod.iridescence_thickness_texture, 7)
+    assert_equal(pbr_lod.sheen_color_texture, 8)
+    assert_equal(pbr_lod.sheen_roughness_texture, 9)
+    assert_true(abs(pbr_lod.transmission_factor - Float32(0.75)) < Float32(1e-4))
+    assert_equal(pbr_lod.transmission_texture, 10)
+    assert_true(abs(pbr_lod.ior - Float32(1.52)) < Float32(1e-4))
+    assert_true(abs(pbr_lod.volume_thickness - Float32(0.35)) < Float32(1e-4))
+    assert_equal(pbr_lod.thickness_texture, 11)
+    assert_true(abs(pbr_lod.volume_attenuation_distance - Float32(2.5)) < Float32(1e-4))
+    assert_true(abs(pbr_lod.anisotropy_strength - Float32(0.6)) < Float32(1e-4))
+    assert_equal(pbr_lod.anisotropy_texture, 12)
+    assert_true(pbr_lod.unlit)
+
+    # Mobile normal map cooking: ASTC 4x4 / ETC2 targets must NEVER emit desktop BC5!
+    var nrm_px = List[UInt32](length=8 * 8, fill=UInt32(0xFF8080FF))
+    var nrm_png = encode_png(nrm_px, 8, 8)
+    var nrm_meta = AssetMeta()
+    nrm_meta.asset_kind = ASSET_KIND_TEXTURE
+    nrm_meta.srgb = False
+    var b_nrm_astc = cook_png_texture_bundle(nrm_png, nrm_meta, "wall_normal.png", allow_auto_pool=False, cook_tex_target=COOK_TEX_ASTC_4x4)
+    assert_true(b_nrm_astc.valid and len(b_nrm_astc.chunks) >= 1)
+    var dec_na = decode_texture_tail_slab(b_nrm_astc.chunks[0].raw_payload)
+    assert_true(dec_na[0] and dec_na[1].tex_format == TEX_FMT_ASTC_4x4_UNORM, "ASTC normal map must encode as TEX_FMT_ASTC_4x4_UNORM, never BC5")
+
+    var b_nrm_etc2 = cook_png_texture_bundle(nrm_png, nrm_meta, "wall_normal.png", allow_auto_pool=False, cook_tex_target=COOK_TEX_ETC2)
+    assert_true(b_nrm_etc2.valid and len(b_nrm_etc2.chunks) >= 1)
+    var dec_ne = decode_texture_tail_slab(b_nrm_etc2.chunks[0].raw_payload)
+    assert_true(dec_ne[0] and dec_ne[1].tex_format == TEX_FMT_ETC2_RGBA8_UNORM, "ETC2 normal map must encode as TEX_FMT_ETC2_RGBA8_UNORM, never BC5")
 
     print("  [PASS] Pillar 14: Pod 5 NURBS+STEP+general edge chamfer/fillet, 7 ONNX ops, async NpcBrainQueue, 11+1 glTF KHR_materials_* ext textures, QEM morph LODs, ASTC/ETC2 cook & USD DoS bounds caps")
 

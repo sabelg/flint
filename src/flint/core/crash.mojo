@@ -39,7 +39,7 @@ from flint.core.anchor import (
 from flint.core.build_info import build_stamp
 from flint.core.log import LOG_ENTRIES, flush_log, format_entry, start_log
 from flint.core.profiler import ProfileTimeline
-from flint.platform.os import os_sleep_ms, set_signal_action, read_bytes, write_bytes
+from flint.platform.os import last_errno, os_sleep_ms, set_signal_action, read_bytes, write_bytes
 
 comptime _CRASH_IS_MACOS: Bool = CompilationTarget.is_macos()
 comptime _CRASH_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
@@ -68,12 +68,22 @@ comptime CHECK_BYTES: Int = 64  # a tick record's checksums (core/replay.mojo: C
 comptime UCONTEXT_RSP: Int = 160 if IS_X86 else 432
 comptime UCONTEXT_RIP: Int = 168 if IS_X86 else 440
 comptime UCONTEXT_RBP: Int = 120 if IS_X86 else 416
+comptime SIGINFO_CODE_OFFSET: Int = 8
+comptime LINUX_SIGINFO_ADDR_OFFSET: Int = 16
+comptime MACOS_SIGINFO_ADDR_OFFSET: Int = 24
+comptime SIGINFO_ADDR_OFFSET: Int = MACOS_SIGINFO_ADDR_OFFSET if _CRASH_IS_MACOS else LINUX_SIGINFO_ADDR_OFFSET
+comptime MACOS_UCONTEXT_MCONTEXT_OFFSET: Int = 48
+comptime MACOS_MCONTEXT_FP_OFFSET: Int = 64 if IS_X86 else 248
+comptime MACOS_MCONTEXT_SP_OFFSET: Int = 72 if IS_X86 else 264
+comptime MACOS_MCONTEXT_PC_OFFSET: Int = 144 if IS_X86 else 272
 comptime WIN_EXCEPTION_CONTINUE_SEARCH: Int32 = 0
 comptime MINIDUMP_SIGNATURE: UInt32 = 0x504D444D  # "MDMP"
 comptime MINIDUMP_VERSION: UInt32 = 0x0000A793
 comptime MINIDUMP_STREAM_EXCEPTION: UInt32 = 6
 comptime MINIDUMP_STREAM_SYSTEM_INFO: UInt32 = 7
 comptime MINIDUMP_STREAM_COMMENT_A: UInt32 = 10
+comptime MINIDUMP_EXCEPTION_STREAM_BYTES: UInt32 = 168
+comptime MINIDUMP_SYSTEM_INFO_BYTES: UInt32 = 56
 
 
 def crash_signals() -> List[Int]:
@@ -304,12 +314,105 @@ def set_crash_cvars(text: String):
 
 
 # ---------------------------------------------------------------------------
-# The handler
+# The handler (signal-safe OS syscall / POSIX libc wrappers)
 # ---------------------------------------------------------------------------
 
+
+def _crash_open_rdonly(path_ptr: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["open", Int32](path_ptr, Int32(0), Int32(0)))
+    else:
+        return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_READ)
+
+
+def _crash_open_wronly_trunc(path_ptr: Int, mode: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_TRUNC (0x0400) = 0x0601
+        return Int(external_call["open", Int32](path_ptr, Int32(0x0601), Int32(mode)))
+    else:
+        return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_TRUNC, mode)
+
+
+def _crash_open_wronly_append(path_ptr: Int, mode: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_APPEND (0x0008) = 0x0209
+        return Int(external_call["open", Int32](path_ptr, Int32(0x0209), Int32(mode)))
+    else:
+        return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_APPEND, mode)
+
+
+def _crash_read(fd: Int, buf: Int, count: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["read", Int64](Int32(fd), buf, Int64(count)))
+    else:
+        return sys(SYS_READ, fd, buf, count)
+
+
+def _crash_write(fd: Int, buf: Int, count: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["write", Int64](Int32(fd), buf, Int64(count)))
+    else:
+        return sys(SYS_WRITE, fd, buf, count)
+
+
+def _crash_close(fd: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["close", Int32](Int32(fd)))
+    else:
+        return sys(SYS_CLOSE, fd)
+
+
+def _crash_mkdir(path_ptr: Int, mode: Int) -> Bool:
+    comptime if _CRASH_IS_MACOS:
+        var rc = Int(external_call["mkdir", Int32](path_ptr, UInt16(mode)))
+        return rc == 0 or last_errno() == Int32(17)  # EEXIST
+    else:
+        var result = sys(SYS_MKDIRAT, AT_FDCWD, path_ptr, mode)
+        return result == 0 or result == -17  # EEXIST
+
+
+def _crash_link(src_ptr: Int, dst_ptr: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["link", Int32](src_ptr, dst_ptr))
+    else:
+        return sys(SYS_LINKAT, AT_FDCWD, src_ptr, AT_FDCWD, dst_ptr, 0)
+
+
+def _crash_getpid() -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["getpid", Int32]())
+    else:
+        return sys(SYS_GETPID)
+
+
+def _crash_gettid() -> Int:
+    comptime if _CRASH_IS_MACOS:
+        var t = external_call["pthread_self", Int]()
+        return t if t != 0 else Int(external_call["getpid", Int32]())
+    else:
+        return sys(SYS_GETTID)
+
+
+def _crash_nanosleep(ts_ptr: Int) -> Int:
+    comptime if _CRASH_IS_MACOS:
+        return Int(external_call["nanosleep", Int32](ts_ptr, Int(0)))
+    else:
+        return sys(SYS_NANOSLEEP, ts_ptr, 0)
+
+
+def _crash_reraise(signal: Int):
+    comptime if _CRASH_IS_MACOS:
+        _ = external_call["raise", Int32](Int32(signal))
+    else:
+        _ = sys(SYS_TGKILL, sys(SYS_GETPID), sys(SYS_GETTID), signal)
+
+
+def _crash_write_raw_text(fd: Int, buf: RawText) -> Bool:
+    return write_all_raw(fd, buf.base, buf.length)
+
+
 def make_folder(path: RawText) -> Bool:
-    var result = sys(SYS_MKDIRAT, AT_FDCWD, path.base, 0o755)
-    return result == 0 or result == -17  # EEXIST
+    return _crash_mkdir(path.base, 0o755)
 
 
 def path_join(mut out: RawText, area: Int, tail: StaticString) -> Int:
@@ -321,13 +424,16 @@ def path_join(mut out: RawText, area: Int, tail: StaticString) -> Int:
 
 def write_maps(fd: Int, mut out: RawText):
     """Copy the executable lines of /proc/self/maps: what symbolize needs."""
+    comptime if _CRASH_IS_MACOS or _CRASH_IS_WINDOWS:
+        out.text("(maps unavailable on non-Linux)\n")
+        return
     var base = anchor_base()
     if base == 0:
         out.text("(maps unavailable)\n")
         return
     var path = RawText(base + SCRATCH_PATH2, 1024)
     path.text("/proc/self/maps")
-    var maps = sys(SYS_OPENAT, AT_FDCWD, path.terminate(), O_READ)
+    var maps = _crash_open_rdonly(path.terminate())
     if maps < 0:
         out.text("(maps unreadable)\n")
         return
@@ -335,7 +441,7 @@ def write_maps(fd: Int, mut out: RawText):
     var keep = False
     var field = 0
     while True:
-        var count = sys(SYS_READ, maps, base + SCRATCH_READ, 4096)
+        var count = _crash_read(maps, base + SCRATCH_READ, 4096)
         if count <= 0:
             break
         for index in range(count):
@@ -349,28 +455,28 @@ def write_maps(fd: Int, mut out: RawText):
                 if not keep:
                     out.length = line_start
                 elif out.length > FORMAT_BYTES - 2048:
-                    _ = out.write_to(fd)
+                    _ = _crash_write_raw_text(fd, out)
                     out.length = 0
                 line_start = out.length
                 keep = False
                 field = 0
-    _ = sys(SYS_CLOSE, maps)
+    _ = _crash_close(maps)
 
 
 def copy_file(source: Int, destination: Int) -> Bool:
     var base = anchor_base()
     if base == 0:
         return False
-    var input = sys(SYS_OPENAT, AT_FDCWD, source, O_READ)
+    var input = _crash_open_rdonly(source)
     if input < 0:
         return False
-    var output = sys(SYS_OPENAT, AT_FDCWD, destination, O_WRONLY_CREATE_TRUNC, 0o644)
+    var output = _crash_open_wronly_trunc(destination, 0o644)
     if output < 0:
-        _ = sys(SYS_CLOSE, input)
+        _ = _crash_close(input)
         return False
     var ok = True
     while True:
-        var count = sys(SYS_READ, input, base + SCRATCH_READ, 4096)
+        var count = _crash_read(input, base + SCRATCH_READ, 4096)
         if count == 0:
             break
         if count < 0:
@@ -378,15 +484,15 @@ def copy_file(source: Int, destination: Int) -> Bool:
             break
         var written = 0
         while written < count:
-            var step = sys(SYS_WRITE, output, base + SCRATCH_READ + written, count - written)
+            var step = _crash_write(output, base + SCRATCH_READ + written, count - written)
             if step <= 0:
                 ok = False
                 break
             written += step
         if not ok:
             break
-    _ = sys(SYS_CLOSE, input)
-    _ = sys(SYS_CLOSE, output)
+    _ = _crash_close(input)
+    _ = _crash_close(output)
     return ok
 
 
@@ -401,7 +507,7 @@ def save_replay(mut out: RawText, mut path: RawText, folder_length: Int) -> Int:
     var source = RawText(base + SCRATCH_PATH2, 1024)
     source.area(T_REPLAY_PATH)
     _ = source.terminate()
-    var fd = sys(SYS_OPENAT, AT_FDCWD, source.base, O_WRONLY_CREATE_APPEND, 0o644)
+    var fd = _crash_open_wronly_append(source.base, 0o644)
     if fd < 0:
         return -1
     var buffer = load(base + A_REPLAY_BUFFER)
@@ -415,11 +521,11 @@ def save_replay(mut out: RawText, mut path: RawText, folder_length: Int) -> Int:
         for index in range(CHECK_BYTES):
             Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=base + SCRATCH_READ + index)[unsafe_offset=0] = 0
         _ = write_all_raw(fd, base + SCRATCH_READ, CHECK_BYTES)
-    _ = sys(SYS_CLOSE, fd)
+    _ = _crash_close(fd)
     path.length = folder_length
     path.text("/replay.sdrp")
     _ = path.terminate()
-    if sys(SYS_LINKAT, AT_FDCWD, source.base, AT_FDCWD, path.base, 0) != 0:
+    if _crash_link(source.base, path.base) != 0:
         _ = copy_file(source.base, path.base)
     return load(base + A_REPLAY_TICKS)
 
@@ -427,7 +533,7 @@ def save_replay(mut out: RawText, mut path: RawText, folder_length: Int) -> Int:
 def write_all_raw(fd: Int, address: Int, count: Int) -> Bool:
     var offset = 0
     while offset < count:
-        var written = sys(SYS_WRITE, fd, address + offset, count - offset)
+        var written = _crash_write(fd, address + offset, count - offset)
         if written <= 0:
             return False
         offset += written
@@ -440,7 +546,7 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     if base == 0:
         restore_and_reraise(number, info)
         return
-    var tid = sys(SYS_GETTID)
+    var tid = _crash_gettid()
     var expected = Int64(0)
     var first = 0
     if not atomic_word(A_CRASHED)[unsafe_offset=0].compare_exchange(expected, Int64(tid)):
@@ -451,14 +557,25 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
         if first != tid:
             store(base + SCRATCH_SIGNAL + 256, 10)  # a timespec: ten seconds
             store(base + SCRATCH_SIGNAL + 264, 0)
-            _ = sys(SYS_NANOSLEEP, base + SCRATCH_SIGNAL + 256, 0)
+            _ = _crash_nanosleep(base + SCRATCH_SIGNAL + 256)
         restore_and_reraise(number, info)
         return
-    var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + 8)[unsafe_offset=0])
-    var address = load(info + 16)
-    var pc = load(context + UCONTEXT_RIP) if context != 0 else 0
-    var sp = load(context + UCONTEXT_RSP) if context != 0 else 0
-    var fp = load(context + UCONTEXT_RBP) if context != 0 else 0
+    var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + SIGINFO_CODE_OFFSET)[unsafe_offset=0]) if info != 0 else 0
+    var address = load(info + SIGINFO_ADDR_OFFSET) if info != 0 else 0
+    var pc = 0
+    var sp = 0
+    var fp = 0
+    if context != 0:
+        comptime if _CRASH_IS_MACOS:
+            var mctx = load(context + MACOS_UCONTEXT_MCONTEXT_OFFSET)
+            if mctx != 0:
+                pc = load(mctx + MACOS_MCONTEXT_PC_OFFSET)
+                sp = load(mctx + MACOS_MCONTEXT_SP_OFFSET)
+                fp = load(mctx + MACOS_MCONTEXT_FP_OFFSET)
+        else:
+            pc = load(context + UCONTEXT_RIP)
+            sp = load(context + UCONTEXT_RSP)
+            fp = load(context + UCONTEXT_RBP)
     var frames = 0
     comptime if not _CRASH_IS_WINDOWS:
         frames = Int(external_call["backtrace", Int32](base + SCRATCH_FRAMES, Int32(64)))
@@ -475,14 +592,14 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     var seconds = wall_seconds(base + SCRATCH_SIGNAL + 320)
     write_utc(path, seconds, True)
     path.byte(45)
-    path.decimal(sys(SYS_GETPID))
+    path.decimal(_crash_getpid())
     _ = path.terminate()
     _ = make_folder(path)
     var folder_length = path.length
 
     var out = RawText(base + FORMAT_BUFFER, FORMAT_BYTES)
     path.text("/crash.txt")
-    var fd = sys(SYS_OPENAT, AT_FDCWD, path.terminate(), O_WRONLY_CREATE_TRUNC, 0o644)
+    var fd = _crash_open_wronly_trunc(path.terminate(), 0o644)
     var replay_ticks = save_replay(out, path, folder_length)
 
     out.text("Flint crash report\nsignal: ")
@@ -510,7 +627,7 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     out.text("\nexecutable: ")
     out.area(T_EXE_PATH)
     out.text("\npid: ")
-    out.decimal(sys(SYS_GETPID))
+    out.decimal(_crash_getpid())
     out.text(" tid: ")
     out.decimal(tid)
     out.text("\ntick: ")
@@ -560,7 +677,7 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     out.area(T_FLIGHT_RECORDER)
     out.text("\nlog:\n")
     if fd >= 0:
-        _ = out.write_to(fd)
+        _ = _crash_write_raw_text(fd, out)
     out.length = 0
     var head = load(base + A_LOG_HEAD)
     var first_entry = head - TAIL_ENTRIES if head > TAIL_ENTRIES else 0
@@ -570,17 +687,17 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
             out.length -= 2
         if out.length > FORMAT_BYTES - 1024:
             if fd >= 0:
-                _ = out.write_to(fd)
+                _ = _crash_write_raw_text(fd, out)
             out.length = 0
     out.text("maps:\n")
     if fd >= 0:
-        _ = out.write_to(fd)
+        _ = _crash_write_raw_text(fd, out)
     out.length = 0
     write_maps(fd, out)
     out.text("end\n")
     if fd >= 0:
-        _ = out.write_to(fd)
-        _ = sys(SYS_CLOSE, fd)
+        _ = _crash_write_raw_text(fd, out)
+        _ = _crash_close(fd)
     _ = flush_log()
 
     out.length = 0
@@ -589,7 +706,7 @@ def on_crash(signal: Int32, info: Int, context: Int) abi("C"):
     out.text(" report=")
     out.bytes_at(path.base, folder_length)
     out.text("/crash.txt\n")
-    _ = out.write_to(2)
+    _ = _crash_write_raw_text(2, out)
     restore_and_reraise(number, info)
 
 
@@ -605,9 +722,9 @@ def restore_and_reraise(signal: Int, info: Int):
             for index in range(19):  # a zeroed struct sigaction: SIG_DFL
                 store(base + SCRATCH_SIGNAL + index * 8, 0)
             _ = set_signal_action(Int32(signal), base + SCRATCH_SIGNAL, Int(0))
-        var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + 8)[unsafe_offset=0])
+        var code = Int(Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=info + SIGINFO_CODE_OFFSET)[unsafe_offset=0]) if info != 0 else 0
         if code <= 0 or signal == SIGABRT:
-            _ = sys(SYS_TGKILL, sys(SYS_GETPID), sys(SYS_GETTID), signal)
+            _crash_reraise(signal)
 
 
 # ---------------------------------------------------------------------------
@@ -678,11 +795,13 @@ def parse_elf64_symtab(data: List[UInt8]) -> List[ElfSymbol]:
         return syms^
     if data[4] != 2 or data[5] != 1:  # ELF64 little-endian
         return syms^
-    var shoff = Int(_read_u64_le(data, 40))
+    var n_u = UInt64(n)
+    var shoff_u = _read_u64_le(data, 40)
     var shentsize = Int(_read_u16_le(data, 58))
     var shnum = Int(_read_u16_le(data, 60))
-    if shoff <= 0 or shentsize < 64 or shnum <= 0 or shoff >= n:
+    if shoff_u == 0 or shoff_u >= n_u or shentsize < 64 or shnum <= 0:
         return syms^
+    var shoff = Int(shoff_u)
     if shnum > (n - shoff) // shentsize:
         return syms^
 
@@ -691,31 +810,39 @@ def parse_elf64_symtab(data: List[UInt8]) -> List[ElfSymbol]:
         var sh_type = Int(_read_u32_le(data, sh + 4))
         if sh_type != 2 and sh_type != 11:  # SHT_SYMTAB (2) or SHT_DYNSYM (11)
             continue
-        var sym_off = Int(_read_u64_le(data, sh + 24))
-        var sym_size = Int(_read_u64_le(data, sh + 32))
-        var sh_link = Int(_read_u32_le(data, sh + 40))
-        var entsize = Int(_read_u64_le(data, sh + 56))
-        if entsize < 24:
-            entsize = 24
-        if sym_off < 0 or sym_size <= 0 or sym_off + sym_size > n:
+        var sym_off_u = _read_u64_le(data, sh + 24)
+        var sym_size_u = _read_u64_le(data, sh + 32)
+        var sh_link_u = _read_u32_le(data, sh + 40)
+        var entsize_u = _read_u64_le(data, sh + 56)
+        if sym_off_u > n_u or sym_size_u == 0 or sym_size_u > n_u - sym_off_u:
             continue
-        if sh_link < 0 or sh_link >= shnum:
+        if entsize_u < UInt64(24):
+            entsize_u = UInt64(24)
+        if entsize_u > sym_size_u:
             continue
+        if UInt64(sh_link_u) >= UInt64(shnum):
+            continue
+        var sh_link = Int(sh_link_u)
         var str_sh = shoff + sh_link * shentsize
-        var str_off = Int(_read_u64_le(data, str_sh + 24))
-        var str_size = Int(_read_u64_le(data, str_sh + 32))
-        if str_off < 0 or str_size <= 0 or str_off + str_size > n:
+        var str_off_u = _read_u64_le(data, str_sh + 24)
+        var str_size_u = _read_u64_le(data, str_sh + 32)
+        if str_off_u > n_u or str_size_u == 0 or str_size_u > n_u - str_off_u:
             continue
+        var sym_off = Int(sym_off_u)
+        var sym_size = Int(sym_size_u)
+        var entsize = Int(entsize_u)
+        var str_off = Int(str_off_u)
+        var str_size = Int(str_size_u)
         var str_end = str_off + str_size
         var count = sym_size // entsize
         for k in range(count):
             var eoff = sym_off + k * entsize
-            var st_name = Int(_read_u32_le(data, eoff))
+            var st_name_u = _read_u32_le(data, eoff)
             var st_value = _read_u64_le(data, eoff + 8)
             var st_size = _read_u64_le(data, eoff + 16)
-            if st_value == 0 or st_name <= 0 or st_name >= str_size:
+            if st_value == 0 or st_name_u == 0 or UInt64(st_name_u) >= str_size_u:
                 continue
-            var name = _read_cstr_at(data, str_off + st_name, str_end)
+            var name = _read_cstr_at(data, str_off + Int(st_name_u), str_end)
             if name.byte_length() > 0:
                 syms.append(ElfSymbol(name^, st_value, st_size))
     return syms^
@@ -787,31 +914,35 @@ def _elf64_find_section(data: List[UInt8], target_name: String) -> Tuple[Bool, I
         return (False, 0, 0)
     if data[4] != 2 or data[5] != 1:
         return (False, 0, 0)
-    var shoff = Int(_read_u64_le(data, 40))
+    var n_u = UInt64(n)
+    var shoff_u = _read_u64_le(data, 40)
     var shentsize = Int(_read_u16_le(data, 58))
     var shnum = Int(_read_u16_le(data, 60))
     var shstrndx = Int(_read_u16_le(data, 62))
-    if shoff <= 0 or shentsize < 64 or shnum <= 0 or shoff >= n:
+    if shoff_u == 0 or shoff_u >= n_u or shentsize < 64 or shnum <= 0:
         return (False, 0, 0)
+    var shoff = Int(shoff_u)
     if shnum > (n - shoff) // shentsize or shstrndx < 0 or shstrndx >= shnum:
         return (False, 0, 0)
     var str_sh = shoff + shstrndx * shentsize
-    var shstr_off = Int(_read_u64_le(data, str_sh + 24))
-    var shstr_size = Int(_read_u64_le(data, str_sh + 32))
-    if shstr_off < 0 or shstr_size <= 0 or shstr_off + shstr_size > n:
+    var shstr_off_u = _read_u64_le(data, str_sh + 24)
+    var shstr_size_u = _read_u64_le(data, str_sh + 32)
+    if shstr_off_u > n_u or shstr_size_u == 0 or shstr_size_u > n_u - shstr_off_u:
         return (False, 0, 0)
+    var shstr_off = Int(shstr_off_u)
+    var shstr_size = Int(shstr_size_u)
     var shstr_end = shstr_off + shstr_size
     for si in range(shnum):
         var sh = shoff + si * shentsize
-        var sh_name = Int(_read_u32_le(data, sh))
-        if sh_name >= shstr_size:
+        var sh_name_u = _read_u32_le(data, sh)
+        if UInt64(sh_name_u) >= shstr_size_u:
             continue
-        var name = _read_cstr_at(data, shstr_off + sh_name, shstr_end)
+        var name = _read_cstr_at(data, shstr_off + Int(sh_name_u), shstr_end)
         if name == target_name:
-            var sec_off = Int(_read_u64_le(data, sh + 24))
-            var sec_size = Int(_read_u64_le(data, sh + 32))
-            if sec_off >= 0 and sec_size > 0 and sec_off + sec_size <= n:
-                return (True, sec_off, sec_size)
+            var sec_off_u = _read_u64_le(data, sh + 24)
+            var sec_size_u = _read_u64_le(data, sh + 32)
+            if sec_off_u <= n_u and sec_size_u > 0 and sec_size_u <= n_u - sec_off_u:
+                return (True, Int(sec_off_u), Int(sec_size_u))
     return (False, 0, 0)
 
 
@@ -902,15 +1033,16 @@ def parse_elf64_dwarf_line(data: List[UInt8]) -> List[DwarfLineRow]:
         var unit_len32 = _read_u32_le(data, cur)
         cur += 4
         var is_64 = False
-        var unit_len = Int(unit_len32)
+        var unit_len_u = UInt64(unit_len32)
         if unit_len32 == UInt32(0xFFFFFFFF):
             if cur + 8 > sec_end:
                 break
             is_64 = True
-            unit_len = Int(_read_u64_le(data, cur))
+            unit_len_u = _read_u64_le(data, cur)
             cur += 8
-        if unit_len <= 0 or cur + unit_len > sec_end:
+        if unit_len_u == 0 or unit_len_u > UInt64(sec_end - cur):
             break
+        var unit_len = Int(unit_len_u)
         var unit_end = cur + unit_len
         if cur + 6 > unit_end:
             cur = unit_end
@@ -931,12 +1063,12 @@ def parse_elf64_dwarf_line(data: List[UInt8]) -> List[DwarfLineRow]:
         if cur + hdr_len_sz > unit_end:
             cur = unit_end
             continue
-        var hdr_len = Int(_read_u64_le(data, cur)) if is_64 else Int(_read_u32_le(data, cur))
+        var hdr_len_u = _read_u64_le(data, cur) if is_64 else UInt64(_read_u32_le(data, cur))
         cur += hdr_len_sz
-        var prog_start = cur + hdr_len
-        if hdr_len < 0 or prog_start > unit_end:
+        if hdr_len_u > UInt64(unit_end - cur):
             cur = unit_end
             continue
+        var prog_start = cur + Int(hdr_len_u)
         if cur + 5 > prog_start:
             cur = unit_end
             continue
@@ -1051,11 +1183,11 @@ def parse_elf64_dwarf_line(data: List[UInt8]) -> List[DwarfLineRow]:
             pc += 1
             if op == 0:
                 # Extended opcode
-                var ext_len = Int(_dwarf_read_uleb128(data, pc, unit_end))
-                var ext_end = min(unit_end, pc + max(0, ext_len))
-                if ext_len <= 0 or pc >= ext_end:
-                    pc = ext_end
+                var ext_len_u = _dwarf_read_uleb128(data, pc, unit_end)
+                if ext_len_u == 0 or ext_len_u > UInt64(unit_end - pc):
+                    pc = unit_end
                     continue
+                var ext_end = pc + Int(ext_len_u)
                 var ext_op = Int(data[pc])
                 pc += 1
                 if ext_op == 1:  # DW_LNE_end_sequence
@@ -1549,19 +1681,20 @@ def encode_windows_minidump_bytes(
     fp: UInt64,
     build_id: String = "",
 ) -> List[UInt8]:
-    """Encodes a standards-compliant Windows `MDMP` minidump payload containing header,
-    ExceptionStream (type 6), SystemInfoStream (type 7), and CommentStreamA (type 10)."""
-    var out = List[UInt8](capacity=256)
+    """Encodes a standards-compliant Windows `MDMP` minidump payload containing 32B header,
+    168-byte `MINIDUMP_EXCEPTION_STREAM` (type 6), 56-byte `MINIDUMP_SYSTEM_INFO` (type 7),
+    and `CommentStreamA` (type 10)."""
     var n_streams = UInt32(3)
     var dir_rva = UInt32(32)  # Immediately after 32-byte MINIDUMP_HEADER
     var exc_rva = dir_rva + n_streams * UInt32(12)  # 68
-    var exc_size = UInt32(48)
-    var sys_rva = exc_rva + exc_size  # 116
-    var sys_size = UInt32(24)
-    var comment_rva = sys_rva + sys_size  # 140
+    var exc_size = MINIDUMP_EXCEPTION_STREAM_BYTES  # 168
+    var sys_rva = exc_rva + exc_size                # 236
+    var sys_size = MINIDUMP_SYSTEM_INFO_BYTES       # 56
+    var comment_rva = sys_rva + sys_size            # 292
     var comment = "flint-mdmp build_id=" + build_id
     var comment_bytes = comment.as_bytes()
     var comment_size = UInt32(len(comment_bytes) + 1)
+    var out = List[UInt8](capacity=Int(comment_rva + comment_size))
 
     # MINIDUMP_HEADER (32 bytes)
     _append_u32_le(out, MINIDUMP_SIGNATURE)
@@ -1583,24 +1716,44 @@ def encode_windows_minidump_bytes(
     _append_u32_le(out, comment_size)
     _append_u32_le(out, comment_rva)
 
-    # ExceptionStream payload (48 bytes): ThreadId, Align, ExceptionCode, ExceptionFlags, PC, SP, FP, Reserved
-    _append_u32_le(out, UInt32(1))
-    _append_u32_le(out, UInt32(0))
-    _append_u32_le(out, exception_code)
-    _append_u32_le(out, UInt32(0))
-    _append_u64_le(out, pc)
-    _append_u64_le(out, sp)
-    _append_u64_le(out, fp)
-    _append_u64_le(out, UInt64(0))
+    # Standard MINIDUMP_EXCEPTION_STREAM (168 bytes):
+    #   ThreadId (4) + __alignment (4) + MINIDUMP_EXCEPTION (152) + ThreadContext (8)
+    _append_u32_le(out, UInt32(1))        # ThreadId
+    _append_u32_le(out, UInt32(0))        # __alignment
+    _append_u32_le(out, exception_code)   # ExceptionCode
+    _append_u32_le(out, UInt32(0))        # ExceptionFlags
+    _append_u64_le(out, UInt64(0))        # ExceptionRecord
+    _append_u64_le(out, pc)               # ExceptionAddress
+    _append_u32_le(out, UInt32(2))        # NumberParameters (SP, FP)
+    _append_u32_le(out, UInt32(0))        # __unusedAlignment
+    _append_u64_le(out, sp)               # ExceptionInformation[0]
+    _append_u64_le(out, fp)               # ExceptionInformation[1]
+    for _ in range(13):
+        _append_u64_le(out, UInt64(0))    # ExceptionInformation[2..14]
+    _append_u32_le(out, UInt32(0))        # ThreadContext.DataSize
+    _append_u32_le(out, UInt32(0))        # ThreadContext.Rva
 
-    # SystemInfoStream payload (24 bytes): ProcessorArch (9=AMD64, 12=ARM64), level, rev, etc.
-    var arch = UInt32(9 if IS_X86 else 12)
-    _append_u32_le(out, arch)
-    _append_u32_le(out, UInt32(10))  # MajorVersion
-    _append_u32_le(out, UInt32(0))   # MinorVersion
-    _append_u32_le(out, UInt32(0))   # BuildNumber
-    _append_u32_le(out, UInt32(2))   # PlatformId = VER_PLATFORM_WIN32_NT
-    _append_u32_le(out, UInt32(0))
+    # Standard MINIDUMP_SYSTEM_INFO (56 bytes):
+    #   ProcessorArchitecture(u16), Level(u16), Revision(u16), NumberOfProcessors(u8), ProductType(u8) = 8B
+    #   Major(u32), Minor(u32), Build(u32), PlatformId(u32), CSDVersionRva(u32) = 20B
+    #   SuiteMask(u16), Reserved2(u16) = 4B
+    #   CPU_INFORMATION union (24B) -> total 56B
+    var arch16 = UInt16(9 if IS_X86 else 12)  # 9=AMD64, 12=ARM64
+    out.append(UInt8(arch16 & UInt16(0xFF)))
+    out.append(UInt8((arch16 >> 8) & UInt16(0xFF)))
+    out.append(UInt8(0)); out.append(UInt8(0))  # ProcessorLevel
+    out.append(UInt8(0)); out.append(UInt8(0))  # ProcessorRevision
+    out.append(UInt8(1))                        # NumberOfProcessors
+    out.append(UInt8(1))                        # ProductType = VER_NT_WORKSTATION
+    _append_u32_le(out, UInt32(10))             # MajorVersion
+    _append_u32_le(out, UInt32(0))              # MinorVersion
+    _append_u32_le(out, UInt32(0))              # BuildNumber
+    _append_u32_le(out, UInt32(2))              # PlatformId = VER_PLATFORM_WIN32_NT
+    _append_u32_le(out, UInt32(0))              # CSDVersionRva
+    out.append(UInt8(0)); out.append(UInt8(0))  # SuiteMask
+    out.append(UInt8(0)); out.append(UInt8(0))  # Reserved2
+    for _ in range(6):
+        _append_u32_le(out, UInt32(0))          # CPU_INFORMATION (24 bytes)
 
     # CommentStreamA payload
     for i in range(len(comment_bytes)):

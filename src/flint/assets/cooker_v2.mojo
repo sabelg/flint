@@ -1150,8 +1150,26 @@ def _cook_png_texture_bundle_impl(
             var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
             var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
             cur_n.append(Vec3(nx, ny, max(Float32(0.01), nz)).normalized())
+        var nrm_fmt = TEX_FMT_BC5_UNORM
+        if cook_tex_target == COOK_TEX_ASTC_4x4:
+            nrm_fmt = TEX_FMT_ASTC_4x4_UNORM
+        elif cook_tex_target == COOK_TEX_ETC2:
+            nrm_fmt = TEX_FMT_ETC2_RGBA8_UNORM
         while len(mips) < 15:
-            mips.append(_encode_bc5_parallel(cur_n, cw, ch, pool_addr))
+            if cook_tex_target == COOK_TEX_ASTC_4x4 or cook_tex_target == COOK_TEX_ETC2:
+                var nrm_px = List[UInt32](capacity=cw * ch)
+                for ni in range(len(cur_n)):
+                    ref nv = cur_n[ni]
+                    var rb = UInt32(max(0, min(255, Int((nv.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)))))
+                    var gb = UInt32(max(0, min(255, Int((nv.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)))))
+                    var bb = UInt32(max(0, min(255, Int((nv.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)))))
+                    nrm_px.append(UInt32(0xFF000000) | (rb << 16) | (gb << 8) | bb)
+                if cook_tex_target == COOK_TEX_ASTC_4x4:
+                    mips.append(encode_astc_4x4_rgba(nrm_px, cw, ch))
+                else:
+                    mips.append(encode_etc2_rgba(nrm_px, cw, ch))
+            else:
+                mips.append(_encode_bc5_parallel(cur_n, cw, ch, pool_addr))
             if (not meta.generate_mips) or (cw <= 4 and ch <= 4):
                 break
             var ds = downsample_normals_2x(cur_n, cw, ch)
@@ -1159,7 +1177,7 @@ def _cook_png_texture_bundle_impl(
             cw = ds[1]
             ch = ds[2]
         var tf = min(max(0, len(mips) - 1), meta.tail_first_mip)
-        var tail_slab = encode_texture_tail_slab(img.width, img.height, TEX_FMT_BC5_UNORM, tf, mips)
+        var tail_slab = encode_texture_tail_slab(img.width, img.height, nrm_fmt, tf, mips)
         bundle.chunks.append(FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_PRIMARY_OR_TAIL, ASSET_KIND_TEXTURE, tail_slab^, comp_mode))
         for m in range(tf):
             var mcopy = mips[m].copy()

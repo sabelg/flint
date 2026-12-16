@@ -2630,6 +2630,24 @@ struct NurbsSurface(Copyable, Movable):
             return False
         if len(self.knots_u) != self.num_u + self.degree_u + 1 or len(self.knots_v) != self.num_v + self.degree_v + 1:
             return False
+        for i in range(total):
+            var w = self.weights[i]
+            if not isfinite(w) or w <= 0.0:
+                return False
+        for i in range(len(self.knots_u)):
+            if not isfinite(self.knots_u[i]):
+                return False
+            if i > 0 and self.knots_u[i] < self.knots_u[i - 1]:
+                return False
+        if self.knots_u[self.num_u] <= self.knots_u[self.degree_u]:
+            return False
+        for i in range(len(self.knots_v)):
+            if not isfinite(self.knots_v[i]):
+                return False
+            if i > 0 and self.knots_v[i] < self.knots_v[i - 1]:
+                return False
+        if self.knots_v[self.num_v] <= self.knots_v[self.degree_v]:
+            return False
         return True
 
     def evaluate(self, u: Float64, v: Float64) -> Vec3d:
@@ -2898,11 +2916,13 @@ def brep_fillet_edge(
     # Subtract one tangent half-space slab per arc facet (convex intersection of rolling-ball envelope)
     var far_d = r * 4.0
     var side_w = r * 4.0
+    var cutter_normals = List[Vec3d](capacity=segs)
     for si in range(segs):
         var t = (Float64(si) + 0.5) / Float64(segs)
         var ang = ang_a + delta * t
-        var n_dir = basis_u * cos(ang) + basis_v * sin(ang)
+        var n_dir = _norm_f64(basis_u * cos(ang) + basis_v * sin(ang))
         var t_dir = basis_u * (-sin(ang)) + basis_v * cos(ang)
+        cutter_normals.append(n_dir)
         # Tangent plane at cyl_origin + n_dir * r, cutting everything outside (n_dir side)
         var pt_on = cyl_origin + n_dir * r - p0
         var c0 = pt_on - t_dir * side_w
@@ -2917,15 +2937,36 @@ def brep_fillet_edge(
         var cutter = _build_oriented_prism_solid(p0, axis_e, basis_u, basis_v, prof, -pad, edge_len + pad, "FilletCut")
         cur = brep_subtract(cur, cutter, name if name.byte_length() > 0 else (solid.name + "_fillet"))
 
-    # Tag resulting fillet facets with exact rolling-ball `SURFACE_CYLINDER`
+    # Tag ONLY newly cutter-created fillet facets with exact rolling-ball `SURFACE_CYLINDER`:
+    #   1) face normal is orthogonal to `axis_e`
+    #   2) face normal matches one of the cutter tangent normals (never surviving planar side walls `na`/`nb`!)
+    #   3) ALL outer vertices lie within cylinder radius tolerance around `cyl_origin + t * axis_e`
     for fi in range(len(cur.faces)):
+        var n_outer = len(cur.faces[fi].outer)
+        if n_outer < 3:
+            continue
         var fn64 = _norm_f64(Vec3d(Float64(cur.faces[fi].normal.x), Float64(cur.faces[fi].normal.y), Float64(cur.faces[fi].normal.z)))
-        if abs(fn64.dot(axis_e)) < 0.05 and fn64.dot(basis_u) > 0.15:
-            var fp = cur.vertex_f64(cur.faces[fi].outer[0])
+        if abs(fn64.dot(axis_e)) >= 0.05 or fn64.dot(basis_u) <= 0.05:
+            continue
+        if fn64.dot(na) >= 0.999 or fn64.dot(nb) >= 0.999:
+            continue
+        var matches_cutter = False
+        for ci in range(len(cutter_normals)):
+            if fn64.dot(cutter_normals[ci]) >= 0.995:
+                matches_cutter = True
+                break
+        if not matches_cutter:
+            continue
+        var all_on_cyl = True
+        for oi in range(n_outer):
+            var fp = cur.vertex_f64(cur.faces[fi].outer[oi])
             var rel = fp - cyl_origin
             var rad_dist = (rel - axis_e * rel.dot(axis_e)).length()
-            if abs(rad_dist - r) <= r * 0.25:
-                cur.faces[fi].surface = AnalyticSurface(SURFACE_CYLINDER, cyl_origin, axis_e, r, 0.0)
-                cur.faces[fi].tag = "fillet_cylinder"
+            if abs(rad_dist - r) > r * 0.25:
+                all_on_cyl = False
+                break
+        if all_on_cyl:
+            cur.faces[fi].surface = AnalyticSurface(SURFACE_CYLINDER, cyl_origin, axis_e, r, 0.0)
+            cur.faces[fi].tag = "fillet_cylinder"
     cur.bind_face_edge_curves()
     return cur^

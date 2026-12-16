@@ -63,6 +63,11 @@ comptime _LOCAL_PEERPID: Int32 = 0x002
 comptime _MSG_NOSIGNAL: Int32 = 0 if _MCP_IS_MACOS else 0x4000
 comptime _EINTR: Int32 = 4
 comptime _EAGAIN: Int32 = 35 if _MCP_IS_MACOS else 11
+comptime _EINPROGRESS: Int32 = 36 if _MCP_IS_MACOS else 115
+comptime _O_NONBLOCK: Int32 = 0x0004 if _MCP_IS_MACOS else 0o4000
+comptime _AT_FDCWD: Int32 = -2 if _MCP_IS_MACOS else -100
+comptime _SOCKADDR_UN_LEN: UInt32 = 106 if _MCP_IS_MACOS else 110
+comptime _SOCKADDR_UN_MAX_PATH: Int = 103 if _MCP_IS_MACOS else 107
 comptime _POLLOUT: Int16 = 0x0004
 comptime _POLLERR_MASK: Int16 = 0x0008 | 0x0010 | 0x0020
 
@@ -414,7 +419,7 @@ def _ensure_private_dir_0700(dir_path: String, expected_uid: UInt32) -> Bool:
             return False
     var owned = dir_path
     var old_umask = external_call["umask", UInt32](UInt32(0o077))
-    var mrc = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), UInt32(0o700))
+    var mrc = external_call["mkdirat", Int32](_AT_FDCWD, owned.as_c_string_span(), UInt32(0o700))
     _ = external_call["umask", UInt32](old_umask)
     if mrc != 0 and last_errno() != Int32(17):  # EEXIST = 17
         return False
@@ -438,7 +443,7 @@ def default_mcp_socket_path() -> String:
     if xdg.byte_length() > 0:
         var clean_xdg = _strip_trailing_slashes(xdg)
         var xdg_dir = clean_xdg + "/flint-" + uid_str
-        if xdg_dir.byte_length() + 9 < 107 and _ensure_private_dir_0700(xdg_dir, uid):
+        if xdg_dir.byte_length() + 9 <= _SOCKADDR_UN_MAX_PATH and _ensure_private_dir_0700(xdg_dir, uid):
             return xdg_dir + "/mcp.sock"
 
     var fallback_dir = "/tmp/flint-mcp-" + uid_str
@@ -475,7 +480,7 @@ def _read_pollfd_revents(pfd: List[UInt8]) -> Int16:
     return Int16(ur)
 
 
-comptime _MSG_DONTWAIT: Int32 = 0x40
+comptime _MSG_DONTWAIT: Int32 = 0x80 if _MCP_IS_MACOS else 0x40
 comptime MCP_CLIENT_TX_SOFT_CAP: Int = 4 * 1024 * 1024
 """A socket client with more unsent reply bytes than this is not read or dispatched until it drains."""
 comptime MCP_CLIENT_TX_HARD_CAP: Int = 64 * 1024 * 1024
@@ -1631,6 +1636,8 @@ struct McpClientSession(Copyable, Movable):
     """Optional `DirectorGraph` session identity bound to this MCP connection."""
     var director_stage_id: Int
     var director_role: UInt8
+    var client_scope: Int
+    """Per-client RBAC scope preset (`MCP_SCOPE_READ_ONLY`, `MCP_SCOPE_ASSETS_ONLY`, `MCP_SCOPE_FULL_EDITOR`)."""
 
     def __init__(out self, client_key: Int, gate_mode: Int):
         self.client_key = client_key
@@ -1648,6 +1655,7 @@ struct McpClientSession(Copyable, Movable):
         self.director_session_id = String("")
         self.director_stage_id = -1
         self.director_role = 0
+        self.client_scope = MCP_SCOPE_FULL_EDITOR
 
 
 
@@ -1766,12 +1774,24 @@ def _build_sockaddr_un(path: String) -> List[UInt8]:
 
 @no_inline
 def _bind_unix(fd: Int32, addr: List[UInt8]) -> Int32:
-    return external_call["bind", Int32](fd, addr.unsafe_ptr(), UInt32(110))
+    return external_call["bind", Int32](fd, addr.unsafe_ptr(), UInt32(len(addr)))
 
 
 @no_inline
 def _connect_unix(fd: Int32, addr: List[UInt8]) -> Int32:
-    return external_call["connect", Int32](fd, addr.unsafe_ptr(), UInt32(110))
+    return external_call["connect", Int32](fd, addr.unsafe_ptr(), UInt32(len(addr)))
+
+
+def _set_fd_nonblock_cloexec(fd: Int, set_nonblock: Bool = True):
+    """Sets `FD_CLOEXEC` and optionally `O_NONBLOCK` via `fcntl` (required on macOS where
+    `SOCK_NONBLOCK`/`SOCK_CLOEXEC`/`accept4` do not exist)."""
+    var fd_fl = external_call["fcntl", Int32](Int32(fd), Int32(1), Int32(0))  # F_GETFD
+    if fd_fl >= 0:
+        _ = external_call["fcntl", Int32](Int32(fd), Int32(2), fd_fl | Int32(1))  # F_SETFD, FD_CLOEXEC
+    if set_nonblock:
+        var fl = external_call["fcntl", Int32](Int32(fd), Int32(3), Int32(0))  # F_GETFL
+        if fl >= 0:
+            _ = external_call["fcntl", Int32](Int32(fd), Int32(4), fl | _O_NONBLOCK)  # F_SETFL
 
 
 def _unlink_socket(path: String):
@@ -1799,11 +1819,13 @@ def _unix_socket_is_live(path: String) -> Bool:
     var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM | _SOCK_NONBLOCK | _SOCK_CLOEXEC, Int32(0)))
     if fd < 0:
         return False
+    comptime if _MCP_IS_MACOS:
+        _set_fd_nonblock_cloexec(fd, True)
     var addr = _build_sockaddr_un(path)
     var rc = _connect_unix(Int32(fd), addr)
     var err = last_errno()
     close_fd(fd)
-    return rc == 0 or err == Int32(11) or err == Int32(115)  # EAGAIN (backlog full), EINPROGRESS
+    return rc == 0 or err == _EAGAIN or err == _EINPROGRESS
 
 
 def _peer_pid(cfd: Int) -> Int:
@@ -1970,7 +1992,7 @@ struct FlintMcpUnixListener(Movable):
     def start(mut self, socket_path: String = "") -> Bool:
         self.close()
         var target_sock = socket_path if socket_path.byte_length() > 0 else default_mcp_socket_path()
-        if target_sock.byte_length() == 0 or target_sock.byte_length() > 107 or _has_forbidden_path_bytes(target_sock):
+        if target_sock.byte_length() == 0 or target_sock.byte_length() > _SOCKADDR_UN_MAX_PATH or _has_forbidden_path_bytes(target_sock):
             return False
 
         var pdir = parent_directory(target_sock)
@@ -1990,7 +2012,7 @@ struct FlintMcpUnixListener(Movable):
         # per-pid path beside it instead. Only a socket nobody answers on is stale and gets unlinked.
         if existing[0] and _unix_socket_is_live(target_sock):
             var pid_sock = (pdir + "/" if pdir.byte_length() > 0 else String("")) + "mcp-" + String(Int(external_call["getpid", Int32]())) + ".sock"
-            if pid_sock.byte_length() > 107:
+            if pid_sock.byte_length() > _SOCKADDR_UN_MAX_PATH:
                 return False
             var existing_pid = _lstat_mode_uid(pid_sock)
             if existing_pid[0] and ((existing_pid[1] & _S_IFMT) != _S_IFSOCK or _unix_socket_is_live(pid_sock)):
@@ -2004,6 +2026,8 @@ struct FlintMcpUnixListener(Movable):
         var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM | _SOCK_NONBLOCK | _SOCK_CLOEXEC, Int32(0)))
         if fd < 0:
             return False
+        comptime if _MCP_IS_MACOS:
+            _set_fd_nonblock_cloexec(fd, True)
 
         var addr = _build_sockaddr_un(target_sock)
         var old_umask = external_call["umask", UInt32](UInt32(0o077))
@@ -2108,11 +2132,17 @@ struct FlintMcpUnixListener(Movable):
         for _ in range(8):
             if len(self.client_fds) >= 32:
                 break
-            var cfd = Int(
-                external_call["accept4", Int32](
-                    Int32(self.listen_fd), Int(0), Int(0), _SOCK_CLOEXEC | _SOCK_NONBLOCK
+            var cfd: Int
+            comptime if _MCP_IS_MACOS:
+                cfd = Int(external_call["accept", Int32](Int32(self.listen_fd), Int(0), Int(0)))
+                if cfd >= 0:
+                    _set_fd_nonblock_cloexec(cfd, True)
+            else:
+                cfd = Int(
+                    external_call["accept4", Int32](
+                        Int32(self.listen_fd), Int(0), Int(0), _SOCK_CLOEXEC | _SOCK_NONBLOCK
+                    )
                 )
-            )
             if cfd < 0:
                 break
             if not _verify_peer_uid(cfd, self.expected_peer_uid):
@@ -2309,6 +2339,8 @@ struct McpUnixSessionClient(Movable):
         var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC, Int32(0)))
         if fd < 0:
             return False
+        comptime if _MCP_IS_MACOS:
+            _set_fd_nonblock_cloexec(fd, False)
         var addr = _build_sockaddr_un(socket_path)
         var rc = _connect_unix(Int32(fd), addr)
         if rc != 0:
@@ -2334,7 +2366,7 @@ struct McpUnixSessionClient(Movable):
         var scratch = List[UInt8](length=16384, fill=0)
         while len(self.rx_buf) <= MAX_MCP_MESSAGE_BYTES:
             var n = Int(
-                external_call["recv", Int64](Int32(self.fd), scratch.unsafe_ptr(), Int64(16384), Int32(0x40))
+                external_call["recv", Int64](Int32(self.fd), scratch.unsafe_ptr(), Int64(16384), _MSG_DONTWAIT)
             )
             if n < 0:
                 if last_errno() == _EINTR:
@@ -2457,7 +2489,7 @@ def run_mcp_connect_stdio(sock_path: String) -> Int:
     via `FLINT_MCP_HMAC_SECRET_FD` / `FLINT_MCP_HMAC_SECRET`.
     """
     var target = sock_path if sock_path.byte_length() > 0 else default_mcp_socket_path()
-    if target.byte_length() == 0 or target.byte_length() > 107 or _has_forbidden_path_bytes(target):
+    if target.byte_length() == 0 or target.byte_length() > _SOCKADDR_UN_MAX_PATH or _has_forbidden_path_bytes(target):
         return 1
 
     var hmac_secret = _read_mcp_connect_hmac_secret()
@@ -2488,14 +2520,16 @@ def run_mcp_connect_stdio(sock_path: String) -> Int:
     var sock_fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM | _SOCK_CLOEXEC, Int32(0)))
     if sock_fd < 0:
         return 1
+    comptime if _MCP_IS_MACOS:
+        _set_fd_nonblock_cloexec(sock_fd, False)
     var addr = _build_sockaddr_un(target)
     if _connect_unix(Int32(sock_fd), addr) != 0:
         close_fd(sock_fd)
         return 1
-    # F_GETFL = 3, F_SETFL = 4, O_NONBLOCK = 0o4000 (same value on x86-64 and aarch64).
+    # F_GETFL = 3, F_SETFL = 4, OS-correct _O_NONBLOCK (0x0004 macOS, 0o4000 Linux).
     var fl = external_call["fcntl", Int32](Int32(sock_fd), Int32(3), Int32(0))
     if fl >= 0:
-        _ = external_call["fcntl", Int32](Int32(sock_fd), Int32(4), fl | Int32(0o4000))
+        _ = external_call["fcntl", Int32](Int32(sock_fd), Int32(4), fl | _O_NONBLOCK)
 
     comptime _POLLIN: Int16 = 0x0001
     comptime _PIPE_BUF: Int = 4096
@@ -2626,11 +2660,12 @@ def mcp_scope_name(scope: Int) -> String:
 
 
 def mcp_scope_from_name(name: String) -> Int:
-    if name == "READ_ONLY" or name == "read_only":
-        return MCP_SCOPE_READ_ONLY
+    """Parses an RBAC scope name, failing closed to `MCP_SCOPE_READ_ONLY` on unknown/typo strings."""
+    if name == "FULL_EDITOR" or name == "full_editor":
+        return MCP_SCOPE_FULL_EDITOR
     if name == "ASSETS_ONLY" or name == "assets_only":
         return MCP_SCOPE_ASSETS_ONLY
-    return MCP_SCOPE_FULL_EDITOR
+    return MCP_SCOPE_READ_ONLY
 
 
 def mcp_scope_allows_tool(scope: Int, tool_name: String) -> Bool:
@@ -2650,6 +2685,20 @@ def mcp_scope_allows_tool(scope: Int, tool_name: String) -> Bool:
             or tool_name.startswith("cook.")
         )
     return False
+
+
+def mcp_scope_allows_tool_call(scope: Int, tool_name: String, has_output_path: Bool = False) -> Bool:
+    """Enforces per-client RBAC scope presets including blocking disk writes under `MCP_SCOPE_READ_ONLY`
+    for capture tools (`render.capture_viewport`, `render.capture_multiview`, `render.capture_turntable_gif`,
+    `director.scrub_and_capture`) when `output_path` is set."""
+    if scope == MCP_SCOPE_READ_ONLY and has_output_path and (
+        tool_name == "render.capture_viewport"
+        or tool_name == "render.capture_multiview"
+        or tool_name == "render.capture_turntable_gif"
+        or tool_name == "director.scrub_and_capture"
+    ):
+        return False
+    return mcp_scope_allows_tool(scope, tool_name)
 
 
 @fieldwise_init
@@ -2690,8 +2739,33 @@ def _ascii_lower_str(s: String) -> String:
     return String(unsafe_from_utf8=out)
 
 
+def _has_crlf_or_nul(s: String) -> Bool:
+    for b in s.as_bytes():
+        if b == 13 or b == 10 or b == 0:
+            return True
+    return False
+
+
+def _parse_strict_nonneg_decimal(s: String, max_val: Int) -> Tuple[Bool, Int]:
+    var b = s.as_bytes()
+    if len(b) == 0:
+        return (False, -1)
+    var val = 0
+    for i in range(len(b)):
+        var ch = b[i]
+        if ch < 48 or ch > 57:
+            return (False, -1)
+        var d = Int(ch - 48)
+        if val > (max_val - d) // 10:
+            return (False, -1)
+        val = val * 10 + d
+    return (True, val)
+
+
 def parse_mcp_http_request(raw: List[UInt8]) -> McpHttpRequest:
-    """Parses an HTTP/1.1 MCP Streamable HTTP request (`POST /mcp` + JSON-RPC body)."""
+    """Parses an HTTP/1.1 MCP Streamable HTTP request (`POST /mcp` + JSON-RPC body),
+    strictly rejecting HTTP smuggling (negative/duplicate `Content-Length`, any `Transfer-Encoding`),
+    non-`/mcp` paths, invalid HTTP versions, and CRLF injection in headers/session IDs."""
     var req = McpHttpRequest()
     var n = len(raw)
     if n < 16 or n > MAX_MCP_MESSAGE_BYTES + MAX_MCP_HEADER_BYTES:
@@ -2708,50 +2782,77 @@ def parse_mcp_http_request(raw: List[UInt8]) -> McpHttpRequest:
 
     var hdr_bytes = List[UInt8](capacity=hdr_end)
     for i in range(hdr_end):
+        if raw[i] == 0:
+            return req^
         hdr_bytes.append(raw[i])
     var hdr_str = String(unsafe_from_utf8=hdr_bytes)
     var lines = hdr_str.split("\r\n")
     if len(lines) == 0:
         return req^
-    var req_line = String(lines[0]).split(" ")
-    if len(req_line) < 2:
+    var first_line = String(lines[0])
+    if _has_crlf_or_nul(first_line):
+        return req^
+    var req_line = first_line.split(" ")
+    if len(req_line) != 3:
         return req^
     req.method = String(req_line[0])
     req.path = String(req_line[1])
+    var http_ver = String(req_line[2])
+    if http_ver != "HTTP/1.1" and http_ver != "HTTP/1.0":
+        return req^
+    if req.method != "POST" and req.method != "GET" and req.method != "DELETE":
+        return req^
+    if req.path != "/mcp" and not req.path.startswith("/mcp?"):
+        return req^
 
+    var saw_content_len = False
     var content_len = -1
     for li in range(1, len(lines)):
         var line = String(lines[li])
+        if _has_crlf_or_nul(line):
+            return req^
         var colon = line.find(":")
         if colon <= 0:
-            continue
-        var k = _ascii_lower_str(String(line[byte=0:colon].strip()))
+            return req^
+        var k_raw = String(line[byte=0:colon])
+        if k_raw != String(k_raw.strip()):
+            return req^  # RFC 7230 §3.2.4: no whitespace allowed between header field-name and ':'
+        var k = _ascii_lower_str(k_raw)
         var v = String(line[byte=colon + 1 :].strip())
-        if k == "content-type":
+        if k == "transfer-encoding":
+            return req^  # Reject all Transfer-Encoding headers to prevent TE/CL smuggling
+        elif k == "content-length":
+            if saw_content_len:
+                return req^  # Reject duplicate Content-Length smuggling
+            saw_content_len = True
+            var parsed_cl = _parse_strict_nonneg_decimal(v, MAX_MCP_MESSAGE_BYTES)
+            if not parsed_cl[0]:
+                return req^
+            content_len = parsed_cl[1]
+        elif k == "content-type":
             req.content_type = v
         elif k == "accept":
             req.accept = v
         elif k == "mcp-session-id":
+            if _has_crlf_or_nul(v):
+                return req^
             req.session_id = v
         elif k == "authorization":
             req.authorization = v
-        elif k == "content-length":
-            try:
-                content_len = Int(v)
-            except:
-                return req^
 
     var body_start = hdr_end + 4
     var avail = n - body_start
-    if content_len >= 0:
-        if content_len > avail or content_len > MAX_MCP_MESSAGE_BYTES:
+    if saw_content_len:
+        if content_len < 0 or content_len > avail or content_len > MAX_MCP_MESSAGE_BYTES:
             return req^
         avail = content_len
+    elif avail > MAX_MCP_MESSAGE_BYTES:
+        return req^
     var body_bytes = List[UInt8](capacity=avail)
     for i in range(avail):
         body_bytes.append(raw[body_start + i])
     req.body = String(unsafe_from_utf8=body_bytes)
-    req.valid = (req.method == "POST" or req.method == "GET" or req.method == "DELETE") and req.path.startswith("/mcp")
+    req.valid = True
     return req^
 
 
@@ -2760,7 +2861,8 @@ def format_mcp_http_json_response(
     body_json: String,
     session_id: String = "",
 ) -> String:
-    """Formats an HTTP/1.1 JSON-RPC response for MCP Streamable HTTP (`POST /mcp`)."""
+    """Formats an HTTP/1.1 JSON-RPC response for MCP Streamable HTTP (`POST /mcp`),
+    rejecting CRLF injection in `session_id`."""
     var reason = "OK"
     if status_code == 202:
         reason = "Accepted"
@@ -2774,7 +2876,7 @@ def format_mcp_http_json_response(
         reason = "Not Found"
     var out = "HTTP/1.1 " + String(status_code) + " " + reason + "\r\n"
     out += "Content-Type: application/json\r\n"
-    if session_id.byte_length() > 0:
+    if session_id.byte_length() > 0 and not _has_crlf_or_nul(session_id):
         out += "Mcp-Session-Id: " + session_id + "\r\n"
     out += "Content-Length: " + String(body_json.byte_length()) + "\r\n"
     out += "Connection: close\r\n\r\n"
@@ -2787,13 +2889,28 @@ def format_mcp_sse_event(
     data_json: String,
     event_id: String = "",
 ) -> String:
-    """Formats a single Server-Sent Event (`text/event-stream`) frame for MCP Streamable HTTP."""
+    """Formats a single Server-Sent Event (`text/event-stream`) frame for MCP Streamable HTTP,
+    rejecting CRLF in `event_id`/`event_type` and splitting multi-line `data_json` safely."""
     var out = String()
-    if event_id.byte_length() > 0:
+    if event_id.byte_length() > 0 and not _has_crlf_or_nul(event_id):
         out += "id: " + event_id + "\n"
-    if event_type.byte_length() > 0:
+    if event_type.byte_length() > 0 and not _has_crlf_or_nul(event_type):
         out += "event: " + event_type + "\n"
-    out += "data: " + data_json + "\n\n"
+    var db = data_json.as_bytes()
+    var n = len(db)
+    var line_start = 0
+    var i = 0
+    while i < n:
+        if db[i] == 13 or db[i] == 10:
+            out += "data: " + String(data_json[byte=line_start:i]) + "\n"
+            if db[i] == 13 and i + 1 < n and db[i + 1] == 10:
+                i += 2
+            else:
+                i += 1
+            line_start = i
+        else:
+            i += 1
+    out += "data: " + String(data_json[byte=line_start:n]) + "\n\n"
     return out^
 
 
@@ -2801,14 +2918,15 @@ def format_mcp_http_sse_response(
     events: List[String],
     session_id: String = "",
 ) -> String:
-    """Formats an HTTP/1.1 `text/event-stream` response carrying one or more MCP SSE frames."""
+    """Formats an HTTP/1.1 `text/event-stream` response carrying one or more MCP SSE frames,
+    rejecting CRLF injection in `session_id`."""
     var body = String()
     for i in range(len(events)):
         body += events[i]
     var out = String("HTTP/1.1 200 OK\r\n")
     out += "Content-Type: text/event-stream\r\n"
     out += "Cache-Control: no-cache\r\n"
-    if session_id.byte_length() > 0:
+    if session_id.byte_length() > 0 and not _has_crlf_or_nul(session_id):
         out += "Mcp-Session-Id: " + session_id + "\r\n"
     out += "Content-Length: " + String(body.byte_length()) + "\r\n"
     out += "Connection: close\r\n\r\n"

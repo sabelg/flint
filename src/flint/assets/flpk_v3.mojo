@@ -34,7 +34,7 @@ from flint.assets.meshlet import (
     MeshletCluster,
 )
 from flint.net.crypto import AeadKey, aead_open, aead_seal, constant_time_eq, sha256
-from flint.net.kex import ed25519_public_key, ed25519_sign, ed25519_verify
+from flint.net.kex import ed25519_public_key, ed25519_sign, ed25519_verify, fill_secure_random
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
 from flint.platform.os import (
     OsFileMapping,
@@ -2531,12 +2531,27 @@ def _flpk_aead_key_from_bytes(key32: List[UInt8]) -> Tuple[Bool, AeadKey]:
     return (True, AeadKey.from_bytes(key32))
 
 
-def _flpk_chunk_aad(uuid: AssetUuid, sub_id: UInt16) -> List[UInt8]:
-    var aad = List[UInt8](capacity=18)
+def _flpk_chunk_aad(uuid: AssetUuid, sub_id: UInt16, nonce12: List[UInt8]) -> List[UInt8]:
+    var aad = List[UInt8](capacity=30)
     _put_u64_le(aad, uuid.hi)
     _put_u64_le(aad, uuid.lo)
     _put_u16_le(aad, sub_id)
+    for i in range(min(12, len(nonce12))):
+        aad.append(nonce12[i])
     return aad^
+
+
+def _flpk_unpack_nonce12(nonce12: List[UInt8]) -> Tuple[UInt32, UInt64]:
+    var salt = (
+        UInt32(nonce12[0])
+        | (UInt32(nonce12[1]) << 8)
+        | (UInt32(nonce12[2]) << 16)
+        | (UInt32(nonce12[3]) << 24)
+    )
+    var n64 = UInt64(0)
+    for i in range(8):
+        n64 |= UInt64(nonce12[4 + i]) << UInt64(i * 8)
+    return (salt, n64)
 
 
 def flpk_encrypt_chunk_chacha20(
@@ -2545,16 +2560,21 @@ def flpk_encrypt_chunk_chacha20(
     sub_id: UInt16,
     plaintext: List[UInt8],
 ) -> List[UInt8]:
-    """Encrypts a `.flpk` v3 chunk payload using pure-Mojo ChaCha20-Poly1305 AEAD bound to `(uuid, sub_id)`."""
+    """Encrypts a `.flpk` v3 chunk payload using pure-Mojo ChaCha20-Poly1305 AEAD with a fresh
+    12-byte OS CSPRNG nonce prepended (`[nonce12 | ciphertext | tag16]`) and `(uuid, sub_id, nonce12)` AAD."""
     var kr = _flpk_aead_key_from_bytes(key32)
     if not kr[0]:
         return List[UInt8]()
-    var nonce64 = uuid.lo ^ (UInt64(sub_id) << 48)
-    var salt = UInt32(uuid.hi & UInt64(0xFFFFFFFF))
-    var aad = _flpk_chunk_aad(uuid, sub_id)
-    var ct = List[UInt8]()
-    aead_seal(kr[1], nonce64, aad, plaintext, ct, salt)
-    return ct^
+    var nonce12 = List[UInt8]()
+    if not fill_secure_random(nonce12, 12) or len(nonce12) != 12:
+        return List[UInt8]()
+    var nparts = _flpk_unpack_nonce12(nonce12)
+    var aad = _flpk_chunk_aad(uuid, sub_id, nonce12)
+    var out = List[UInt8](capacity=12 + len(plaintext) + 16)
+    for i in range(12):
+        out.append(nonce12[i])
+    aead_seal(kr[1], nparts[1], aad, plaintext, out, nparts[0])
+    return out^
 
 
 def flpk_decrypt_chunk_chacha20(
@@ -2563,35 +2583,95 @@ def flpk_decrypt_chunk_chacha20(
     sub_id: UInt16,
     ciphertext_and_tag: List[UInt8],
 ) -> Tuple[Bool, List[UInt8]]:
-    """Authenticates and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` `.flpk` v3 chunk."""
+    """Authenticates and decrypts a `CHUNK_COMP_CHACHA20_POLY1305` `.flpk` v3 chunk (`[nonce12 | ct | tag16]`)."""
     var kr = _flpk_aead_key_from_bytes(key32)
-    if not kr[0]:
+    if not kr[0] or len(ciphertext_and_tag) < 28:
         return (False, List[UInt8]())
-    var nonce64 = uuid.lo ^ (UInt64(sub_id) << 48)
-    var salt = UInt32(uuid.hi & UInt64(0xFFFFFFFF))
-    var aad = _flpk_chunk_aad(uuid, sub_id)
+    var nonce12 = List[UInt8](capacity=12)
+    for i in range(12):
+        nonce12.append(ciphertext_and_tag[i])
+    var ct_tag = List[UInt8](capacity=len(ciphertext_and_tag) - 12)
+    for i in range(12, len(ciphertext_and_tag)):
+        ct_tag.append(ciphertext_and_tag[i])
+    var nparts = _flpk_unpack_nonce12(nonce12)
+    var aad = _flpk_chunk_aad(uuid, sub_id, nonce12)
     var pt = List[UInt8]()
-    var ok = aead_open(kr[1], nonce64, aad, ciphertext_and_tag, pt, salt)
+    var ok = aead_open(kr[1], nparts[1], aad, ct_tag, pt, nparts[0])
     if not ok:
         return (False, List[UInt8]())
     return (True, pt^)
+
+
+def _patch_u32_le(mut buf: List[UInt8], off: Int, v: UInt32):
+    buf[off + 0] = UInt8(v & UInt32(0xFF))
+    buf[off + 1] = UInt8((v >> 8) & UInt32(0xFF))
+    buf[off + 2] = UInt8((v >> 16) & UInt32(0xFF))
+    buf[off + 3] = UInt8((v >> 24) & UInt32(0xFF))
+
+
+def _patch_u64_le(mut buf: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((v >> UInt64(i * 8)) & UInt64(0xFF))
 
 
 def flpk_sign_archive_ed25519(
     archive_bytes: List[UInt8],
     ed25519_seed32: List[UInt8],
 ) -> List[UInt8]:
-    """Signs a `.flpk` v3 archive's manifest/TOC/payloads with pure-Mojo Ed25519 and appends a 104B `SIG1` trailer."""
+    """Signs a `.flpk` v3 archive's manifest/TOC/payloads with pure-Mojo Ed25519, sets
+    `FLPK_FLAG_SIGNED_ED25519` (updating header `toc_crc64`), and appends a 104B `SIG1` trailer."""
     if len(archive_bytes) < FLPK_HEADER_BYTES or len(ed25519_seed32) != 32:
         return List[UInt8]()
     var pub = ed25519_public_key(ed25519_seed32)
-    var digest = sha256(archive_bytes)
-    var sig = ed25519_sign(ed25519_seed32, digest)
-    if len(pub) != 32 or len(sig) != 64:
+    if len(pub) != 32:
         return List[UInt8]()
-    var out = List[UInt8](capacity=len(archive_bytes) + FLPK_SIG_TRAILER_BYTES)
+
+    var body = List[UInt8](capacity=len(archive_bytes))
     for i in range(len(archive_bytes)):
-        out.append(archive_bytes[i])
+        body.append(archive_bytes[i])
+
+    # Set FLPK_FLAG_SIGNED_ED25519 in the 64-byte FLPK v3 header and refresh toc_crc64.
+    var baddr = address_of(body)
+    var h_magic = _ptr_u32(baddr, 0)
+    var h_ver = _ptr_u32(baddr, 4)
+    if h_magic == FLPK_V3_MAGIC and h_ver == FLPK_V3_VERSION:
+        var h_flags = _ptr_u32(baddr, 8) | FLPK_FLAG_SIGNED_ED25519
+        var h_toc_off = _ptr_u64(baddr, 16)
+        var h_path_off = _ptr_u64(baddr, 32)
+        var h_hcap = UInt64(_ptr_u32(baddr, 40))
+        var h_str_bytes = UInt64(_ptr_u32(baddr, 44))
+        _ = len(body)
+        _patch_u32_le(body, 8, h_flags)
+        var body_len_u = UInt64(len(body))
+        if h_hcap <= FLPK_MAX_HASH_CAP and h_toc_off >= UInt64(FLPK_HEADER_BYTES):
+            var path_bytes = h_hcap * UInt64(FLPK_PATH_SLOT_BYTES)
+            if _range_within_u64(h_path_off, path_bytes, body_len_u):
+                var str_off = h_path_off + path_bytes
+                if _range_within_u64(str_off, h_str_bytes, body_len_u):
+                    var str_end = str_off + h_str_bytes
+                    var pad64 = (UInt64(64) - (str_end & UInt64(63))) & UInt64(63)
+                    if _range_within_u64(str_end, pad64, body_len_u):
+                        var meta_end = str_end + pad64
+                        if meta_end >= h_toc_off and meta_end <= body_len_u:
+                            var baddr2 = address_of(body)
+                            var c0 = crc64_ecma_ptr(baddr2, 56, 0)
+                            var new_crc = (
+                                crc64_ecma_ptr(baddr2 + Int(h_toc_off), Int(meta_end - h_toc_off), c0)
+                                if meta_end > h_toc_off
+                                else c0
+                            )
+                            _ = len(body)
+                            _patch_u64_le(body, 56, new_crc)
+    else:
+        _ = len(body)
+
+    var digest = sha256(body)
+    var sig = ed25519_sign(ed25519_seed32, digest)
+    if len(sig) != 64:
+        return List[UInt8]()
+    var out = List[UInt8](capacity=len(body) + FLPK_SIG_TRAILER_BYTES)
+    for i in range(len(body)):
+        out.append(body[i])
     _put_u32_le(out, FLPK_SIG_MAGIC)
     _put_u32_le(out, UInt32(1))
     for i in range(32):
@@ -2603,9 +2683,12 @@ def flpk_sign_archive_ed25519(
 
 def flpk_verify_archive_ed25519(
     signed_bytes: List[UInt8],
-    expected_pub32: List[UInt8] = List[UInt8](),
+    expected_pub32: List[UInt8],
 ) -> Bool:
-    """Verifies a signed `.flpk` v3 archive's Ed25519 `SIG1` trailer (optionally pinning `expected_pub32`)."""
+    """Verifies a signed `.flpk` v3 archive's Ed25519 `SIG1` trailer against mandatory pinned `expected_pub32`.
+    Fails closed whenever `len(expected_pub32) != 32` — never trusts an attacker-embedded trailer pubkey."""
+    if len(expected_pub32) != 32:
+        return False
     var n = len(signed_bytes)
     if n < FLPK_HEADER_BYTES + FLPK_SIG_TRAILER_BYTES:
         return False
@@ -2619,9 +2702,8 @@ def flpk_verify_archive_ed25519(
     var pub = List[UInt8](capacity=32)
     for i in range(32):
         pub.append(signed_bytes[tr_off + 8 + i])
-    if len(expected_pub32) > 0:
-        if len(expected_pub32) != 32 or not constant_time_eq(pub, expected_pub32):
-            return False
+    if not constant_time_eq(pub, expected_pub32):
+        return False
     var sig = List[UInt8](capacity=64)
     for i in range(64):
         sig.append(signed_bytes[tr_off + 40 + i])
@@ -2629,7 +2711,7 @@ def flpk_verify_archive_ed25519(
     for i in range(tr_off):
         body.append(signed_bytes[i])
     var digest = sha256(body)
-    return ed25519_verify(pub, digest, sig)
+    return ed25519_verify(expected_pub32, digest, sig)
 
 
 def flpk_encode_delta_patch(base_bytes: List[UInt8], target_bytes: List[UInt8]) -> List[UInt8]:
@@ -2721,7 +2803,8 @@ def flpk_apply_delta_patch(base_bytes: List[UInt8], patch_bytes: List[UInt8]) ->
     if crc64_ecma(base_bytes) != exp_base_crc:
         return (False, List[UInt8]())
 
-    var out = List[UInt8](capacity=tgt_len)
+    var init_cap = min(tgt_len, max(max(len(base_bytes) * 2, len(patch_bytes) * 16), 65536))
+    var out = List[UInt8](capacity=init_cap)
     var bn = len(base_bytes)
     var pos = 24
     while pos < pn:
@@ -2736,7 +2819,7 @@ def flpk_apply_delta_patch(base_bytes: List[UInt8], patch_bytes: List[UInt8]) ->
             var clen = Int(_ptr_u32(address_of(patch_bytes), pos + 4))
             _ = len(patch_bytes)
             pos += 8
-            if off < 0 or clen < 0 or off + clen > bn or len(out) + clen > tgt_len:
+            if off < 0 or clen < 0 or off > bn or clen > bn - off or clen > tgt_len - len(out):
                 return (False, List[UInt8]())
             for k in range(clen):
                 out.append(base_bytes[off + k])
@@ -2746,7 +2829,7 @@ def flpk_apply_delta_patch(base_bytes: List[UInt8], patch_bytes: List[UInt8]) ->
             var ilen = Int(_ptr_u32(address_of(patch_bytes), pos))
             _ = len(patch_bytes)
             pos += 4
-            if ilen < 0 or pos + ilen > pn or len(out) + ilen > tgt_len:
+            if ilen < 0 or ilen > pn - pos or ilen > tgt_len - len(out):
                 return (False, List[UInt8]())
             for k in range(ilen):
                 out.append(patch_bytes[pos + k])

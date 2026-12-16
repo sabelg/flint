@@ -254,7 +254,7 @@ def _renameat(old_dfd: Int32, old_name: String, new_dfd: Int32, new_name: String
 
 
 def _unlinkat(dfd: Int32, name: String, flags: Int32 = 0) -> Int32:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var c = _c_bytes(name)
         var rc = external_call["unlinkat", Int32](dfd, c.unsafe_ptr(), flags)
         _ = c[0]
@@ -264,7 +264,7 @@ def _unlinkat(dfd: Int32, name: String, flags: Int32 = 0) -> Int32:
 
 
 def _fsync_fd(fd: Int) -> Bool:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         while True:
             var rc = external_call["fsync", Int32](Int32(fd))
             if rc == 0:
@@ -277,7 +277,7 @@ def _fsync_fd(fd: Int) -> Bool:
 
 
 def _write_all_fd(fd: Int, mut data: List[UInt8]) -> Bool:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var total = len(data)
         var off = 0
         while off < total:
@@ -325,7 +325,7 @@ def _open_parent_beneath(
         )
         var nfd = _openat(dfd, cp.segments[i], step_flags)
         if nfd < 0 and create_dirs and last_errno() == _ENOENT:
-            comptime if CompilationTarget.is_linux():
+            comptime if not _SAFE_FS_IS_WINDOWS:
                 var c = _c_bytes(cp.segments[i])
                 _ = external_call["mkdirat", Int32](dfd, c.unsafe_ptr(), UInt32(0o755))
                 _ = c[0]
@@ -356,24 +356,26 @@ def open_beneath(cp: ConfinedPath, final_flags: Int32, create_dirs: Bool = False
 
 
 def _fd_mode(fd: Int) -> UInt32:
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var buf = List[UInt8](length=256, fill=0)
         if external_call["fstat", Int32](Int32(fd), buf.unsafe_ptr()) != 0:
             return 0
-        var mode = (
-            UInt32(buf[_STAT_MODE_OFF])
-            | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
-            | (UInt32(buf[_STAT_MODE_OFF + 2]) << 16)
-            | (UInt32(buf[_STAT_MODE_OFF + 3]) << 24)
-        )
-        return mode
+        comptime if _STAT_MODE_IS_U16:
+            return UInt32(buf[_STAT_MODE_OFF]) | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
+        else:
+            return (
+                UInt32(buf[_STAT_MODE_OFF])
+                | (UInt32(buf[_STAT_MODE_OFF + 1]) << 8)
+                | (UInt32(buf[_STAT_MODE_OFF + 2]) << 16)
+                | (UInt32(buf[_STAT_MODE_OFF + 3]) << 24)
+            )
     else:
         return _S_IFREG
 
 
 def read_fd_regular(fd: Int, max_bytes: Int) -> Tuple[Int, List[UInt8]]:
     """Reads a whole regular file from `fd` (closed by the caller)."""
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var size = _fstat_regular_size(fd)
         if size < 0:
             return (SAFE_FS_NOT_REGULAR, List[UInt8]())
@@ -398,7 +400,7 @@ def read_fd_regular(fd: Int, max_bytes: Int) -> Tuple[Int, List[UInt8]]:
 def read_confined_regular(cp: ConfinedPath, max_bytes: Int = MAX_AGENT_TEXT_FILE_BYTES) -> Tuple[Int, List[UInt8]]:
     """Reads a regular file below the root: per-component `O_NOFOLLOW`, `O_NONBLOCK` (a FIFO or
     device cannot block the caller) and an `fstat` regular-file check on the opened fd."""
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var o = open_beneath(cp, _O_RDONLY | _O_NONBLOCK)
         if o[1] != SAFE_FS_OK:
             return (o[1], List[UInt8]())
@@ -442,9 +444,9 @@ def read_agent_file(root: String, user_path: String, max_bytes: Int = MAX_AGENT_
 
 
 def _check_target_regular_or_missing(dfd: Int32, leaf: String) -> Tuple[Int, Bool, Int, String]:
-    """Inspects `leaf` inside open parent dirfd `dfd` with `O_PATH | O_NOFOLLOW`.
+    """Inspects `leaf` inside open parent dirfd `dfd` with `O_PATH | O_NOFOLLOW | O_NONBLOCK`.
     Returns `(status, exists, existing_mode, error_text)`."""
-    var tfd = _openat(dfd, leaf, _O_PATH | _O_NOFOLLOW | _O_CLOEXEC)
+    var tfd = _openat(dfd, leaf, _O_PATH | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK)
     if tfd >= 0:
         var raw_mode = _fd_mode(Int(tfd))
         close_fd(Int(tfd))
@@ -466,7 +468,7 @@ def prepare_confined_write(cp: ConfinedPath) -> Tuple[Int, String]:
     """Checks that `cp` can be replaced in place: parents are real directories below the root
     (missing ones are created), and neither the target nor its `.tmp` sibling is a symlink or
     a non-regular file. Returns `(status, error_text)`."""
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var parent = _open_parent_beneath(cp, create_dirs=True, readable=False)
         if parent[1] != SAFE_FS_OK:
             return (parent[1], "symlink or non-directory component rejected")
@@ -507,7 +509,7 @@ def write_confined_durable_bytes(cp: ConfinedPath, mut data: List[UInt8]) -> Tup
     `O_DIRECTORY | O_NOFOLLOW`, verifies the target via `fstat` on an `O_NOFOLLOW` fd, writes a
     private `O_CREAT | O_EXCL | O_NOFOLLOW` staging file via `openat`, `fstat`-checks it, `fsync`s
     it, atomically replaces the target via `renameat`, and `fsync`s the parent dirfd."""
-    comptime if CompilationTarget.is_linux():
+    comptime if not _SAFE_FS_IS_WINDOWS:
         var parent = _open_parent_beneath(cp, create_dirs=True, readable=True)
         if parent[1] != SAFE_FS_OK:
             return (False, "symlink or non-directory component rejected")

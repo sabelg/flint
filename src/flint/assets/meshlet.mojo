@@ -1174,6 +1174,29 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     var new_morph_pos = mesh.morph_positions.copy() if has_morph_pos else List[Float32]()
     var new_morph_nrm = mesh.morph_normals.copy() if has_morph_nrm else List[Float32]()
     var new_morph_tang = mesh.morph_tangents.copy() if has_morph_tang else List[Float32]()
+    # Spatial-representative morph position deltas prevent UV-seam cracking across collapsed seam wedges!
+    var rep_morph_pos = List[Float32]()
+    if has_morph_pos:
+        rep_morph_pos = List[Float32](length=morph_cnt * unique_p * 3, fill=Float32(0.0))
+        var rep_morph_cnt = List[Int](length=unique_p, fill=0)
+        for vi in range(v_count):
+            var r = pos_rep[vi]
+            rep_morph_cnt[r] += 1
+            for mt in range(morph_cnt):
+                var src_b = mt * v_count * 3 + vi * 3
+                var dst_b = mt * unique_p * 3 + r * 3
+                rep_morph_pos[dst_b + 0] += mesh.morph_positions[src_b + 0]
+                rep_morph_pos[dst_b + 1] += mesh.morph_positions[src_b + 1]
+                rep_morph_pos[dst_b + 2] += mesh.morph_positions[src_b + 2]
+        for r in range(unique_p):
+            var cnt_r = rep_morph_cnt[r]
+            if cnt_r > 1:
+                var inv_c = Float32(1.0) / Float32(cnt_r)
+                for mt in range(morph_cnt):
+                    var dst_b = mt * unique_p * 3 + r * 3
+                    rep_morph_pos[dst_b + 0] *= inv_c
+                    rep_morph_pos[dst_b + 1] *= inv_c
+                    rep_morph_pos[dst_b + 2] *= inv_c
     var wedge_parent = List[Int](length=v_count, fill=0)
     for vi in range(v_count):
         wedge_parent[vi] = vi
@@ -1350,12 +1373,53 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
                                         + new_morph_tang[base_m + vb * 3 + c] * best_t
                                     )
                     wedge_parent[vb] = va
+                elif has_morph_pos or has_morph_nrm or has_morph_tang:
+                    # Seam vertices stay split for UVs/colors, but blend morph deltas on BOTH sides
+                    # so collapsed seam wedges never drift apart when morph weights are active.
+                    var omt_s = Float32(1.0) - best_t
+                    var stride_s = v_count * 3
+                    for mt in range(morph_cnt):
+                        var base_m = mt * stride_s
+                        if has_morph_pos:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_pos[base_m + va * 3 + c] * omt_s
+                                    + new_morph_pos[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_pos[base_m + va * 3 + c] = mv
+                                new_morph_pos[base_m + vb * 3 + c] = mv
+                        if has_morph_nrm:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_nrm[base_m + va * 3 + c] * omt_s
+                                    + new_morph_nrm[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_nrm[base_m + va * 3 + c] = mv
+                                new_morph_nrm[base_m + vb * 3 + c] = mv
+                        if has_morph_tang:
+                            for c in range(3):
+                                var mv = (
+                                    new_morph_tang[base_m + va * 3 + c] * omt_s
+                                    + new_morph_tang[base_m + vb * 3 + c] * best_t
+                                )
+                                new_morph_tang[base_m + va * 3 + c] = mv
+                                new_morph_tang[base_m + vb * 3 + c] = mv
             tri_alive[ti] = False
             live_tris -= 1
 
-        # Merge `rb -> ra` (including top-4 merged & renormalized skin influences across spatial seam wedges)
+        # Merge `rb -> ra` (including top-4 skin influences and spatial-rep morph position deltas across seams)
         if has_skin_pair:
             _blend_skin_reps_top4_in_place(rep_joints, rep_weights, ra, rb, best_t)
+        if has_morph_pos:
+            var omt_rp = Float32(1.0) - best_t
+            var stride_rp = unique_p * 3
+            for mt in range(morph_cnt):
+                var base_rp = mt * stride_rp
+                for c in range(3):
+                    rep_morph_pos[base_rp + ra * 3 + c] = (
+                        rep_morph_pos[base_rp + ra * 3 + c] * omt_rp
+                        + rep_morph_pos[base_rp + rb * 3 + c] * best_t
+                    )
         rep_parent[rb] = ra
         rep_pos[ra] = best_pt
         quadrics[ra] = quadrics[ra] + quadrics[rb]
@@ -1453,6 +1517,8 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     # Compact surviving triangles & used vertices into a clean NativeMesh
     var remap = List[Int](length=v_count, fill=-1)
     var out_mesh = NativeMesh()
+    out_mesh.name = mesh.name
+    out_mesh.material_name = mesh.material_name
     out_mesh.base_color = mesh.base_color
     out_mesh.roughness = mesh.roughness
     out_mesh.metallic = mesh.metallic
@@ -1471,12 +1537,33 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
     out_mesh.emissive_strength = mesh.emissive_strength
     out_mesh.clearcoat = mesh.clearcoat
     out_mesh.clearcoat_roughness = mesh.clearcoat_roughness
+    out_mesh.clearcoat_texture = mesh.clearcoat_texture
+    out_mesh.clearcoat_roughness_texture = mesh.clearcoat_roughness_texture
+    out_mesh.clearcoat_normal_texture = mesh.clearcoat_normal_texture
     out_mesh.specular_factor = mesh.specular_factor
+    out_mesh.specular_color_factor = mesh.specular_color_factor
+    out_mesh.specular_texture = mesh.specular_texture
+    out_mesh.specular_color_texture = mesh.specular_color_texture
     out_mesh.iridescence = mesh.iridescence
     out_mesh.iridescence_thickness_nm = mesh.iridescence_thickness_nm
     out_mesh.iridescence_ior = mesh.iridescence_ior
+    out_mesh.iridescence_texture = mesh.iridescence_texture
+    out_mesh.iridescence_thickness_texture = mesh.iridescence_thickness_texture
     out_mesh.sheen_color = mesh.sheen_color
     out_mesh.sheen_roughness = mesh.sheen_roughness
+    out_mesh.sheen_color_texture = mesh.sheen_color_texture
+    out_mesh.sheen_roughness_texture = mesh.sheen_roughness_texture
+    out_mesh.transmission_factor = mesh.transmission_factor
+    out_mesh.transmission_texture = mesh.transmission_texture
+    out_mesh.ior = mesh.ior
+    out_mesh.volume_thickness = mesh.volume_thickness
+    out_mesh.thickness_texture = mesh.thickness_texture
+    out_mesh.volume_attenuation_distance = mesh.volume_attenuation_distance
+    out_mesh.volume_attenuation_color = mesh.volume_attenuation_color
+    out_mesh.anisotropy_strength = mesh.anisotropy_strength
+    out_mesh.anisotropy_rotation = mesh.anisotropy_rotation
+    out_mesh.anisotropy_texture = mesh.anisotropy_texture
+    out_mesh.unlit = mesh.unlit
     out_mesh.skin = mesh.skin
     out_mesh.alpha_cutoff = mesh.alpha_cutoff
     out_mesh.alpha_mode = mesh.alpha_mode
@@ -1559,13 +1646,17 @@ def simplify_mesh_qem(mesh: NativeMesh, target_tris: Int, lock_boundaries: Bool 
         var stride_src = v_count * 3
         if has_morph_pos:
             out_mesh.morph_positions = List[Float32](capacity=morph_cnt * out_vc * 3)
+            var stride_rp = unique_p * 3
             for mt in range(morph_cnt):
-                var base_m = mt * stride_src
+                var base_rp = mt * stride_rp
                 for nv in range(out_vc):
                     var ov = out_to_old[nv]
-                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3])
-                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3 + 1])
-                    out_mesh.morph_positions.append(new_morph_pos[base_m + ov * 3 + 2])
+                    var r_m = pos_rep[ov]
+                    while rep_parent[r_m] != r_m:
+                        r_m = rep_parent[r_m]
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3])
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3 + 1])
+                    out_mesh.morph_positions.append(rep_morph_pos[base_rp + r_m * 3 + 2])
         if has_morph_nrm:
             out_mesh.morph_normals = List[Float32](capacity=morph_cnt * out_vc * 3)
             for mt in range(morph_cnt):

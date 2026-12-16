@@ -124,6 +124,7 @@ from flint.devtools.mcp_transport import (
     _mcp_tools_list_json,
     mcp_paginate_tools_list_json,
     mcp_scope_allows_tool,
+    mcp_scope_allows_tool_call,
     mcp_scope_name,
     _parse_strict_json_int,
     _parse_vec3_arg,
@@ -499,6 +500,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         cur.director_session_id = self.director_session_id
         cur.director_stage_id = self.director_stage_id
         cur.director_role = self.director_role
+        cur.client_scope = self.client_scope
         swap(cur.once_allow_tools, self.once_allow_tools)
         swap(cur.session_allow_tools, self.session_allow_tools)
         var si = self._find_stored(key)
@@ -519,6 +521,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         self.director_session_id = nxt.director_session_id
         self.director_stage_id = nxt.director_stage_id
         self.director_role = nxt.director_role
+        self.client_scope = nxt.client_scope
         self._active_signed_envelope = String("")
         swap(self.once_allow_tools, nxt.once_allow_tools)
         swap(self.session_allow_tools, nxt.session_allow_tools)
@@ -2315,13 +2318,25 @@ struct McpServerV2(Movable, McpTransportHandler):
             var tname = doc.text(doc.object_get(params_node, "name"), "")
             if tname.byte_length() == 0:
                 return _jsonrpc_err(id_raw, JSONRPC_INVALID_PARAMS, "tools/call missing tool name")
-            if not mcp_scope_allows_tool(self.client_scope, tname):
+            var args_node = doc.object_get(params_node, "arguments")
+            var has_capture_output_path = False
+            if (
+                tname == "render.capture_viewport"
+                or tname == "render.capture_multiview"
+                or tname == "render.capture_turntable_gif"
+                or tname == "director.scrub_and_capture"
+            ):
+                var op_node = doc.object_get(args_node, "output_path") if args_node >= 0 else -1
+                if op_node >= 0:
+                    has_capture_output_path = doc.text(op_node, "").byte_length() > 0
+                elif tname == "render.capture_viewport":
+                    has_capture_output_path = True  # capture_viewport writes default PNG when output_path omitted
+            if not mcp_scope_allows_tool_call(self.client_scope, tname, has_capture_output_path):
                 return _jsonrpc_err(
                     id_raw,
                     MCP_ERR_UNAUTHORIZED,
                     "tool '" + tname + "' forbidden under RBAC scope " + mcp_scope_name(self.client_scope),
                 )
-            var args_node = doc.object_get(params_node, "arguments")
             var args_str = json_text(doc, args_node) if args_node >= 0 else String("{}")
             # Stable identity: `editor_id` (never reused) resolves to the current slot and wins over a
             # legacy integer `entity_id`, which may point at a different entity after a slot is reused.

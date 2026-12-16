@@ -1199,6 +1199,10 @@ struct FlintStudioState(Movable):
     var prefab_edit_active: Bool
     var prefab_edit_path: String
     var prefab_edit_return_scene_blob: List[UInt8]
+    var prefab_edit_saved_undo: List[EditorTransaction]
+    var prefab_edit_saved_redo: List[EditorTransaction]
+    var prefab_edit_saved_dirty: Bool
+    var prefab_edit_saved_tx_id: UInt64
     var next_editor_id: UInt64
     var autosave_interval_sec: Float32
     """Seconds of dirty editing between autosaves (0 disables)."""
@@ -1676,6 +1680,10 @@ struct FlintStudioState(Movable):
         self.prefab_edit_active = False
         self.prefab_edit_path = String("")
         self.prefab_edit_return_scene_blob = List[UInt8]()
+        self.prefab_edit_saved_undo = List[EditorTransaction]()
+        self.prefab_edit_saved_redo = List[EditorTransaction]()
+        self.prefab_edit_saved_dirty = False
+        self.prefab_edit_saved_tx_id = UInt64(0)
         self._saved_tx_id = UInt64(0)
         self.next_editor_id = UInt64(1)
         self.autosave_interval_sec = Float32(120.0)
@@ -7562,6 +7570,8 @@ struct FlintStudioState(Movable):
         """Writes an incremental `FLAD` v1 delta journal when a base autosave snapshot already exists
         and pending `EDLT` v2 ops are available (compacting back to a full `.flscnb` snapshot every
         32 delta frames or on first autosave)."""
+        if self.prefab_edit_active:
+            return False  # Never overwrite main scene autosave with the isolated Prefab Edit Stage world
         var target = self.autosave_path()
         var parent = parent_directory(target)
         if parent.byte_length() > 0 and parent != ".":
@@ -7612,8 +7622,8 @@ struct FlintStudioState(Movable):
         if self.autosave_interval_sec <= Float32(0.0) or not self.dirty:
             self._autosave_accum_sec = Float32(0.0)
             return False
-        if self.pie.mode != PIE_STOPPED or self.agent_bus.time_travel_active:
-            return False  # Play / time travel show a world that is not the user's scene
+        if self.pie.mode != PIE_STOPPED or self.agent_bus.time_travel_active or self.prefab_edit_active:
+            return False  # Play / time travel / Prefab Edit Stage show a world that is not the user's scene
         if not self._autosave_pending:
             return False  # nothing changed since the last autosave: it is still current
         if isfinite(dt) and dt > Float32(0.0):
@@ -7693,6 +7703,10 @@ struct FlintStudioState(Movable):
         if self.agent_bus.time_travel_active:
             # The world on screen is an agent checkpoint being scrubbed, not the user's scene.
             self.push_toast("Exit time travel before saving", 1, 3.0)
+            return False
+        if self.prefab_edit_active:
+            # The world on screen is the isolated Prefab Edit Stage, not the main .flscene!
+            self.push_toast("Exit Prefab Edit Stage before saving scene (cannot overwrite .flscene from Prefab Stage)", 1, 3.5)
             return False
         if path.byte_length() == 0 and self.scene_file_path.byte_length() == 0:
             # Untitled (File > New): the first save asks where, never overwriting another level.
@@ -11892,13 +11906,43 @@ struct FlintStudioState(Movable):
     # ---- Complete Prefab Workflow (Create / Edit Stage / Apply / Revert / Unpack) ----
 
     def _resolve_prefab_disk_path(self, ref_or_path: String) -> String:
+        """Confines a prefab path strictly inside `self.project_root` (rejecting `..`, symlinks/hidden
+        config segments, and absolute paths outside the workspace root)."""
         if ref_or_path.byte_length() == 0:
             return String("")
-        if ref_or_path.startswith("/"):
-            return ref_or_path
-        if self.project_root.byte_length() > 0:
-            return self.project_root + "/" + ref_or_path
-        return ref_or_path
+        var root = self.project_root if self.project_root.byte_length() > 0 else String(".")
+        try:
+            var cp = resolve_confined_path(root, ref_or_path)
+            return cp.abs()
+        except:
+            return String("")
+
+    def _populate_prefab_node_all_components(self, mut pf: Prefab, slot: Int, e: Entity):
+        """Serializes ALL registered components on `e` (built-in and custom POD schemas) into
+        `pf.nodes[slot]`, excluding derived transforms and `PrefabInstanceComponent`."""
+        if not e.valid() or slot < 0 or slot >= len(pf.nodes):
+            return
+        var sorted_idx = self.registry.sorted_entry_indices()
+        for si in range(len(sorted_idx)):
+            var ci = sorted_idx[si]
+            var sname = self.registry.entries[ci].schema_name
+            if (
+                sname == String(PrefabInstanceComponent.SCHEMA_NAME)
+                or sname == String(GlobalTransform.SCHEMA_NAME)
+                or sname == String(PrevGlobalTransform.SCHEMA_NAME)
+            ):
+                continue
+            if self.registry.has_on_entity(ci, self.app.world, e):
+                var comp_json = String("")
+                if self.registry.write_entity_json(ci, self.app.world, e, comp_json) and comp_json.byte_length() > 0:
+                    pf.nodes[slot].set_raw_component(sname, comp_json)
+        # Ensure core transform/material/mesh components are always captured even if unregistered
+        if self.app.world.has[LocalTransform](e):
+            pf.set_component[LocalTransform](slot, self.app.world.get[LocalTransform](e))
+        if self.app.world.has[MaterialOverrideComponent](e):
+            pf.set_component[MaterialOverrideComponent](slot, self.app.world.get[MaterialOverrideComponent](e))
+        if self.app.world.has[MeshRendererComponent](e):
+            pf.set_component[MeshRendererComponent](slot, self.app.world.get[MeshRendererComponent](e))
 
     def _prefab_rel_ref(self, path_or_rel: String, pname: String) -> AssetRef:
         var rel = path_or_rel
@@ -11915,7 +11959,8 @@ struct FlintStudioState(Movable):
         out_path: String = "",
         prefab_name: String = "",
     ) -> Tuple[Bool, String]:
-        """Creates a `.flprefab` asset from the current selection hierarchy and links instances via `PrefabInstanceComponent`."""
+        """Creates a `.flprefab` asset from the current selection hierarchy (preserving ALL serialized
+        components) and links instances via `PrefabInstanceComponent`."""
         self._normalize_selection_from_primary()
         var sel = List[Int]()
         for i in range(len(self.selected_entity_ids)):
@@ -11943,14 +11988,15 @@ struct FlintStudioState(Movable):
             eid_to_slot[eid] = slot
             var e = self.resolve_entity(eid)
             if e.valid():
-                if self.app.world.has[LocalTransform](e):
-                    pf.set_component[LocalTransform](slot, self.app.world.get[LocalTransform](e))
-                if self.app.world.has[MaterialOverrideComponent](e):
-                    pf.set_component[MaterialOverrideComponent](slot, self.app.world.get[MaterialOverrideComponent](e))
-                if self.app.world.has[MeshRendererComponent](e):
-                    pf.set_component[MeshRendererComponent](slot, self.app.world.get[MeshRendererComponent](e))
+                self._populate_prefab_node_all_components(pf, slot, e)
         var target_rel = out_path if out_path.byte_length() > 0 else ("assets/prefabs/" + pname + ".flprefab")
         var disk_path = self._resolve_prefab_disk_path(target_rel)
+        if disk_path.byte_length() == 0:
+            self.push_toast("Prefab path rejected (outside workspace root)", 2, 3.0)
+            return (False, String(""))
+        var pdir = parent_directory(disk_path)
+        if pdir.byte_length() > 0 and pdir != ".":
+            _ = make_dirs(pdir)
         if not save_flprefab_file(disk_path, pf):
             return (False, String(""))
         var pf_ref = self._prefab_rel_ref(target_rel, pname)
@@ -11970,10 +12016,14 @@ struct FlintStudioState(Movable):
         return (True, disk_path)
 
     def enter_prefab_edit_stage(mut self, prefab_path: String) -> Bool:
-        """Enters an isolated Prefab Edit Stage for `prefab_path`, stashing the active scene for clean exit."""
+        """Enters an isolated Prefab Edit Stage for `prefab_path`, stashing the active scene and
+        undo/redo stack BEFORE clearing, and restoring automatically if instantiation fails."""
         if prefab_path.byte_length() == 0:
             return False
         var disk_path = self._resolve_prefab_disk_path(prefab_path)
+        if disk_path.byte_length() == 0:
+            self.push_toast("Prefab path rejected (outside workspace root)", 2, 3.0)
+            return False
         var pf: Prefab
         try:
             pf = load_flprefab_file(disk_path)
@@ -11981,10 +12031,22 @@ struct FlintStudioState(Movable):
             return False
         if len(pf.nodes) == 0:
             return False
-        if not self.prefab_edit_active:
-            self.prefab_edit_return_scene_blob = self._capture_world_blob()
-        self.prefab_edit_active = True
-        self.prefab_edit_path = prefab_path
+
+        # Snapshot the live world BEFORE clearing anything so failure can never lose scene data.
+        var snapshot_blob = self._capture_world_blob()
+        if len(snapshot_blob) == 0:
+            return False
+        var prev_active = self.prefab_edit_active
+        var prev_path = self.prefab_edit_path
+        if not prev_active:
+            self.prefab_edit_return_scene_blob = snapshot_blob.copy()
+            self.prefab_edit_saved_undo = self.undo_stack.copy()
+            self.prefab_edit_saved_redo = self.redo_stack.copy()
+            self.prefab_edit_saved_dirty = self.dirty
+            self.prefab_edit_saved_tx_id = self._saved_tx_id
+            self.undo_stack.clear()
+            self.redo_stack.clear()
+
         # Clear current entities and instantiate the prefab cleanly inside the isolated stage
         var to_despawn = List[Int]()
         for i in range(len(self.entities)):
@@ -11995,22 +12057,46 @@ struct FlintStudioState(Movable):
             if e.valid():
                 _ = self.app.world.despawn(e)
         var pf_ref = self._prefab_rel_ref(prefab_path, pf.name)
-        var spawned: List[Entity]
+        var spawned = List[Entity]()
+        var inst_ok = True
         try:
             spawned = pf.instantiate(self.app.world, self.registry, prefab_ref=pf_ref)
         except:
+            inst_ok = False
+
+        if not inst_ok or len(spawned) == 0:
+            # Automatic atomic rollback of the main scene & undo stack on instantiation failure!
+            _ = self._restore_world_blob(snapshot_blob)
+            if not prev_active:
+                self.undo_stack = self.prefab_edit_saved_undo.copy()
+                self.redo_stack = self.prefab_edit_saved_redo.copy()
+                self.dirty = self.prefab_edit_saved_dirty
+                self._saved_tx_id = self.prefab_edit_saved_tx_id
+                self.prefab_edit_saved_undo.clear()
+                self.prefab_edit_saved_redo.clear()
+                self.prefab_edit_return_scene_blob.clear()
+                self.prefab_edit_active = False
+                self.prefab_edit_path = String("")
+            else:
+                self.prefab_edit_active = prev_active
+                self.prefab_edit_path = prev_path
+            self._sync_ecs_and_physics()
+            self.push_toast("Prefab Edit Stage failed; restored main scene", 2, 3.0)
             return False
+
+        self.prefab_edit_active = True
+        self.prefab_edit_path = prefab_path
         self._sync_ecs_and_physics()
-        if len(spawned) > 0:
-            for i in range(len(self.entities)):
-                if self.is_alive_id(i):
-                    self.select_entity(i)
-                    break
+        for i in range(len(self.entities)):
+            if self.is_alive_id(i):
+                self.select_entity(i)
+                break
         self.push_toast("Editing Prefab Stage: " + pf.name, 0, 2.0)
-        return len(spawned) > 0
+        return True
 
     def exit_prefab_edit_stage(mut self, save_changes: Bool = True) -> Bool:
-        """Exits the Prefab Edit Stage, optionally saving edits back to `.flprefab` and restoring the main scene."""
+        """Exits the Prefab Edit Stage, optionally saving all components back to `.flprefab` and
+        restoring the main scene and isolated undo/redo stacks."""
         if not self.prefab_edit_active:
             return False
         if save_changes and self.prefab_edit_path.byte_length() > 0:
@@ -12027,6 +12113,12 @@ struct FlintStudioState(Movable):
             var blob = self.prefab_edit_return_scene_blob.copy()
             _ = self._restore_world_blob(blob)
             self._sync_ecs_and_physics()
+        self.undo_stack = self.prefab_edit_saved_undo.copy()
+        self.redo_stack = self.prefab_edit_saved_redo.copy()
+        self.dirty = self.prefab_edit_saved_dirty
+        self._saved_tx_id = self.prefab_edit_saved_tx_id
+        self.prefab_edit_saved_undo.clear()
+        self.prefab_edit_saved_redo.clear()
         self.prefab_edit_active = False
         self.prefab_edit_path = String("")
         self.prefab_edit_return_scene_blob.clear()
@@ -12034,7 +12126,7 @@ struct FlintStudioState(Movable):
         return True
 
     def apply_prefab_overrides(mut self, entity_id: Int = -1) -> Bool:
-        """Writes live entity component overrides back to its source `.flprefab` asset and clears instance overrides."""
+        """Writes live entity component overrides (all registered components) back to its source `.flprefab` asset and clears instance overrides."""
         var eid = entity_id if entity_id >= 0 else self.selected_entity_id
         if not self.is_alive_id(eid):
             return False
@@ -12054,12 +12146,7 @@ struct FlintStudioState(Movable):
         if slot < 0 or slot >= len(pf.nodes):
             slot = 0
         if slot < len(pf.nodes):
-            if self.app.world.has[LocalTransform](e):
-                pf.set_component[LocalTransform](slot, self.app.world.get[LocalTransform](e))
-            if self.app.world.has[MaterialOverrideComponent](e):
-                pf.set_component[MaterialOverrideComponent](slot, self.app.world.get[MaterialOverrideComponent](e))
-            if self.app.world.has[MeshRendererComponent](e):
-                pf.set_component[MeshRendererComponent](slot, self.app.world.get[MeshRendererComponent](e))
+            self._populate_prefab_node_all_components(pf, slot, e)
         if not save_flprefab_file(pf_path, pf):
             return False
         var p_mut = self.app.world.get_ptr_mut[PrefabInstanceComponent](e)

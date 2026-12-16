@@ -329,30 +329,50 @@ def verify_mcp_envelope(mut auth: McpSessionAuth, envelope_json: String) -> McpA
     return McpAuthResult(True, seq, MCP_AUTH_OK, payload)
 
 
+def _decode_secret_str(secret_str: String) -> List[UInt8]:
+    """Decodes a 64-character ASCII hex secret into 32 raw key bytes (matching `run_mcp_connect_stdio`),
+    or returns the raw UTF-8 bytes for non-hex passphrases."""
+    var sb = secret_str.as_bytes()
+    var all_hex = len(sb) == 64
+    if all_hex:
+        for i in range(64):
+            if not _is_hex_char(sb[i]):
+                all_hex = False
+                break
+    if all_hex:
+        var out = List[UInt8](capacity=32)
+        for i in range(0, 64, 2):
+            var c0 = sb[i]
+            var c1 = sb[i + 1]
+            var n0 = Int(c0 - 48) if (c0 >= 48 and c0 <= 57) else (Int(c0 - 87) if c0 >= 97 else Int(c0 - 55))
+            var n1 = Int(c1 - 48) if (c1 >= 48 and c1 <= 57) else (Int(c1 - 87) if c1 >= 97 else Int(c1 - 55))
+            out.append(UInt8((n0 << 4) | n1))
+        return out^
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return out^
+
+
 def create_default_mcp_hmac_auth(
     require_hmac_default: Bool = True,
     secret_override: String = "",
 ) -> Tuple[Bool, McpSessionAuth]:
     """Default HMAC auth opt-in helper for MCP listeners and clients.
 
-    When `secret_override` is non-empty, uses its bytes (or 64-char hex) directly.
-    Otherwise checks `FLINT_MCP_HMAC_SECRET` and `FLINT_MCP_REQUIRE_HMAC` (`"0"`/`"false"` disables
-    when `require_hmac_default` is True, `"1"`/`"true"` enables when False) and generates a fresh
-    OS CSPRNG session secret via `/dev/urandom` when enabled without an explicit key.
+    When `secret_override` is non-empty, decodes 64-char hex into 32 key bytes (matching
+    `run_mcp_connect_stdio`) or uses raw bytes directly. Otherwise checks `FLINT_MCP_HMAC_SECRET`
+    and `FLINT_MCP_REQUIRE_HMAC` (`"0"`/`"false"` disables when `require_hmac_default` is True,
+    `"1"`/`"true"` enables when False) and generates a fresh OS CSPRNG session secret via
+    `/dev/urandom` when enabled without an explicit key.
     """
     if secret_override.byte_length() > 0:
-        var sb = secret_override.as_bytes()
-        var sec = List[UInt8](capacity=len(sb))
-        for i in range(len(sb)):
-            sec.append(sb[i])
+        var sec = _decode_secret_str(secret_override)
         return (True, McpSessionAuth(sec^, True))
 
     var env_sec = env_value("FLINT_MCP_HMAC_SECRET")
     if env_sec.byte_length() > 0:
-        var sb = env_sec.as_bytes()
-        var sec = List[UInt8](capacity=len(sb))
-        for i in range(len(sb)):
-            sec.append(sb[i])
+        var sec = _decode_secret_str(env_sec)
         return (True, McpSessionAuth(sec^, True))
 
     var flag = env_value("FLINT_MCP_REQUIRE_HMAC")

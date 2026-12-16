@@ -1181,7 +1181,7 @@ struct ProfileTimeline(Movable):
         for z in range(zcount):
             if z > 0:
                 out += ","
-            out += '"' + self.zone_label(z) + '"'
+            out += '"' + _json_escape_bounded(self.zone_label(z), MAX_ZONE_NAME_BYTES) + '"'
         out += '],"frames":['
         for k in range(n_frames):
             if k > 0:
@@ -1202,7 +1202,7 @@ struct ProfileTimeline(Movable):
                     if zm > Float32(0.0):
                         if not first_z:
                             out += ","
-                        out += '"' + self.zone_label(z) + '":' + report_ms(zm)
+                        out += '"' + _json_escape_bounded(self.zone_label(z), MAX_ZONE_NAME_BYTES) + '":' + report_ms(zm)
                         first_z = False
             out += "}}"
         out += "]}"
