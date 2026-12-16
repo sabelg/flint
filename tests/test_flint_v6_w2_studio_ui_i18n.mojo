@@ -55,6 +55,34 @@ from flint.platform.file_dialog import (
     win32_pack_openfilenamew,
     win32_parse_ofn_paths,
 )
+from flint.platform.android_window import (
+    AndroidWindow,
+    JNI_ENV_GET_ARRAY_LENGTH,
+    JNI_ENV_GET_BYTE_ARRAY_REGION,
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1audio_1focus_1change,
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backward,
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1text_1commit,
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime,
+    android_bridge_reset,
+)
+from flint.platform.ios_window import (
+    IosWindow,
+    flint_ios_main,
+    flint_ios_on_audio_interruption,
+    flint_ios_on_drawable_resize,
+    flint_ios_on_ime_delete_backward,
+    flint_ios_on_ime_text_commit,
+    flint_ios_on_keyboard_height,
+    flint_ios_tick,
+    ios_bridge_reset,
+    ios_display_link_ticks,
+    ios_metal_layer_ptr,
+)
+from flint.platform.traits import (
+    AUDIO_INTERRUPTION_BEGAN,
+    AUDIO_INTERRUPTION_ENDED_NO_RESUME,
+    LIFECYCLE_AUDIO_INTERRUPTION,
+)
 from flint.platform.kms import KmsWindow
 from flint.platform.macos_window import (
     CocoaWindow,
@@ -73,6 +101,10 @@ from flint.platform.macos_window import (
     macos_ime_state_write_insert,
     macos_ime_state_write_marked,
     macos_ime_state_write_unmark,
+    macos_utf16_offset_to_scalar,
+    macos_utf16_range_to_scalar,
+    macos_utf8_to_utf16_len,
+    macos_utf8_truncate_len,
 )
 from flint.platform.os import (
     file_size,
@@ -229,6 +261,7 @@ from flint.text.catalog import (
 from flint.text.rich_text import resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters, script_of
 from flint.text.ttf import (
+    MAX_COLR_LAYERS,
     TrueTypeFont,
     colr_find_base_glyph_record,
     cpal_lookup_rgba,
@@ -2191,7 +2224,9 @@ def test_pillar8_round7_mobile_emoji_a11y_ime_dualsense() raises:
     assert_true((usb_pkt[2] & DS_FLAG1_LIGHTBAR) != 0 and (usb_pkt[2] & DS_FLAG1_PLAYER_LEDS) != 0)
     assert_equal(usb_pkt[1 + 10], DS_TRIG_MODE_BOW)
     assert_equal(usb_pkt[1 + 21], DS_TRIG_MODE_VIBRATION)
-    assert_equal(usb_pkt[1 + 24], UInt8(35))
+    assert_equal(usb_pkt[1 + 22], UInt8(35))    # VIBRATION freq at off + 1
+    assert_equal(usb_pkt[1 + 24], UInt8(51))    # VIBRATION start_pos (0.2 -> 51) at off + 3
+    assert_equal(usb_pkt[1 + 38], UInt8(0x03))  # valid_flag2 = 0x01 | 0x02
     assert_equal(usb_pkt[1 + 43], UInt8(0x04))  # P1 center LED
     assert_equal(usb_pkt[1 + 44], UInt8(24))
     assert_equal(usb_pkt[1 + 45], UInt8(160))
@@ -2247,6 +2282,358 @@ def test_pillar8_round7_mobile_emoji_a11y_ime_dualsense() raises:
     print("[PASS] Pillar 8: Round 7 Mobile Scaffolds, COLR/CPAL Emoji RGBA, Auto-A11yTree, macOS IME & DualSense")
 
 
+def _mock_jni_get_array_length(env: UInt64, arr: UInt64) abi("C") -> Int32:
+    _ = env
+    if arr == 0:
+        return Int32(0)
+    return Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(arr))[unsafe_offset=0]
+
+
+def _mock_jni_get_byte_array_region(
+    env: UInt64, arr: UInt64, start: Int32, length: Int32, dst_addr: Int
+) abi("C"):
+    _ = env
+    if arr == 0 or dst_addr == 0 or length <= Int32(0):
+        return
+    var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(arr) + 4 + Int(start))
+    var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=dst_addr)
+    for i in range(Int(length)):
+        dst[unsafe_offset=i] = src[unsafe_offset=i]
+
+
+def _build_synthetic_colr_fg_emoji_ttf() -> List[UInt8]:
+    """Builds a valid TrueType font binary with a COLR v0 glyph whose layer uses paletteEntry=0xFFFF (foreground)."""
+    var num_glyphs = 4
+    var names = List[String]()
+    var blobs = List[List[UInt8]]()
+    var head = List[UInt8](length=54, fill=0)
+    head[18] = UInt8((1000 >> 8) & 0xFF); head[19] = UInt8(1000 & 0xFF)
+    names.append("head"); blobs.append(head^)
+    var hhea = List[UInt8](length=36, fill=0)
+    hhea[4] = UInt8((900 >> 8) & 0xFF); hhea[5] = UInt8(900 & 0xFF)
+    var du = (-100) & 0xFFFF
+    hhea[6] = UInt8((du >> 8) & 0xFF); hhea[7] = UInt8(du & 0xFF)
+    hhea[34] = 0; hhea[35] = UInt8(num_glyphs)
+    names.append("hhea"); blobs.append(hhea^)
+    var maxp = List[UInt8]()
+    _put_u32_be(maxp, 0x00010000); _put_u16_be(maxp, num_glyphs)
+    names.append("maxp"); blobs.append(maxp^)
+    var cmap = List[UInt8]()
+    _put_u16_be(cmap, 0); _put_u16_be(cmap, 1)
+    _put_u16_be(cmap, 3); _put_u16_be(cmap, 1); _put_u32_be(cmap, 12)
+    _put_u16_be(cmap, 4); _put_u16_be(cmap, 32); _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 4); _put_u16_be(cmap, 4); _put_u16_be(cmap, 1); _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 67); _put_u16_be(cmap, 0xFFFF)
+    _put_u16_be(cmap, 0)
+    _put_u16_be(cmap, 65); _put_u16_be(cmap, 0xFFFF)
+    _put_i16_be(cmap, -64); _put_u16_be(cmap, 1)
+    _put_u16_be(cmap, 0); _put_u16_be(cmap, 0)
+    names.append("cmap"); blobs.append(cmap^)
+    var hmtx = List[UInt8]()
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 0)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 100)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 300)
+    _put_u16_be(hmtx, 1000); _put_i16_be(hmtx, 0)
+    names.append("hmtx"); blobs.append(hmtx^)
+    var g1 = _build_square_glyf_record(100, 100, 900, 900)
+    var glyf = List[UInt8]()
+    for b in g1:
+        glyf.append(b)
+    var off_end = len(glyf)
+    var loca = List[UInt8]()
+    _put_u16_be(loca, 0); _put_u16_be(loca, 0); _put_u16_be(loca, off_end // 2); _put_u16_be(loca, off_end // 2); _put_u16_be(loca, off_end // 2)
+    names.append("loca"); blobs.append(loca^)
+    names.append("glyf"); blobs.append(glyf^)
+    var cpal = List[UInt8]()
+    var cpal_raw: List[Int] = [0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 14, 0, 0, 0, 0, 255, 255]
+    for b in cpal_raw:
+        cpal.append(UInt8(b))
+    names.append("CPAL"); blobs.append(cpal^)
+    # COLR v0: gid 3 -> 1 layer: gid 1 with paletteEntry=0xFFFF (foreground tint!)
+    var colr = List[UInt8]()
+    var colr_raw: List[Int] = [0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 20, 0, 1, 0, 3, 0, 0, 0, 1, 0, 1, 255, 255]
+    for b in colr_raw:
+        colr.append(UInt8(b))
+    names.append("COLR"); blobs.append(colr^)
+    var n_tables = len(names)
+    var out = List[UInt8]()
+    _put_u32_be(out, 0x00010000)
+    _put_u16_be(out, n_tables); _put_u16_be(out, 0); _put_u16_be(out, 0); _put_u16_be(out, 0)
+    var cur = 12 + n_tables * 16
+    var offs = List[Int]()
+    for i in range(n_tables):
+        offs.append(cur)
+        cur += (len(blobs[i]) + 3) & (~3)
+    for i in range(n_tables):
+        _put_tag(out, names[i]); _put_u32_be(out, 0); _put_u32_be(out, offs[i]); _put_u32_be(out, len(blobs[i]))
+    for i in range(n_tables):
+        for b in blobs[i]:
+            out.append(b)
+        while (len(out) % 4) != 0:
+            out.append(UInt8(0))
+    return out^
+
+
+def test_pillar9_round10_stream4_hardening() raises:
+    # 1. Android AGP 8.7 Manifest + Audio Focus + Real JNI ABI wrappers
+    var manifest = String(unsafe_from_utf8=read_bytes("templates/mobile/android/AndroidManifest.xml"))
+    assert_true(manifest.find("package=") < 0, "AGP 8.7+ AndroidManifest.xml must not declare package=")
+    var kt = String(unsafe_from_utf8=read_bytes("templates/mobile/android/FlintActivity.kt"))
+    assert_true(kt.find("AUDIOFOCUS_LOSS") >= 0 and kt.find("hasAudioFocus = false") >= 0)
+    assert_true(kt.find("audioFocusRequest == null && !hasAudioFocus") >= 0)
+
+    android_bridge_reset()
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime(UInt64(0), UInt64(0), Int32(320), Int32(1))
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1audio_1focus_1change(UInt64(0), UInt64(0), Int32(-1))
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backward(UInt64(0), UInt64(0), Int32(2))
+    # Mock JNIEnv vtable + jbyteArray ([Int32 len=3]["Hi!"]) with oversized byte_len=999 clamped safely
+    var vtbl = List[UInt64](length=230, fill=UInt64(0))
+    comptime GetArrLenFn = def(UInt64, UInt64) thin abi("C") -> Int32
+    comptime GetByteRegFn = def(UInt64, UInt64, Int32, Int32, Int) thin abi("C") -> None
+    var f_len: GetArrLenFn = _mock_jni_get_array_length
+    var f_reg: GetByteRegFn = _mock_jni_get_byte_array_region
+    vtbl[JNI_ENV_GET_ARRAY_LENGTH] = Pointer(to=f_len).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+    vtbl[JNI_ENV_GET_BYTE_ARRAY_REGION] = Pointer(to=f_reg).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+    var env_slot = List[UInt64](length=1, fill=UInt64(Int(vtbl.unsafe_ptr())))
+    var mock_arr = List[UInt8](length=8, fill=UInt8(0))
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=Int(mock_arr.unsafe_ptr()))[unsafe_offset=0] = Int32(3)
+    mock_arr[4] = UInt8(72)  # 'H'
+    mock_arr[5] = UInt8(105) # 'i'
+    mock_arr[6] = UInt8(33)  # '!'
+    Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1text_1commit(
+        UInt64(Int(env_slot.unsafe_ptr())), UInt64(0), UInt64(Int(mock_arr.unsafe_ptr())), Int32(999)
+    )
+    _ = len(vtbl); _ = len(env_slot); _ = len(mock_arr)
+    var awin = AndroidWindow()
+    var ain = InputState()
+    awin.poll_events(ain)
+    assert_equal(ain.ime_commit, "Hi!", "JNI GetByteArrayRegion wrapper must clamp & deliver exact UTF-8 commit")
+    assert_equal(ain.ime_delete_before, 2, "JNI delete_backward wrapper must deliver exact count")
+    assert_true(abs(awin.vkb.inset_height_px - Float32(320.0)) < Float32(0.5))
+    var aev = awin.poll_lifecycle_event()
+    assert_equal(aev.kind, LIFECYCLE_AUDIO_INTERRUPTION)
+    assert_equal(aev.reason_code, AUDIO_INTERRUPTION_BEGAN)
+    android_bridge_reset()
+
+    # 2. iOS flint_ios_main / flint_ios_tick / C-ABI hooks + WeakDisplayLinkProxy + UILaunchScreen
+    var plist = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/Info.plist"))
+    assert_true(plist.find("<key>UILaunchScreen</key>") >= 0, "iOS Info.plist must include UILaunchScreen")
+    var swift = String(unsafe_from_utf8=read_bytes("templates/mobile/ios/FlintViewController.swift"))
+    assert_true(swift.find("WeakDisplayLinkProxy") >= 0, "CADisplayLink must use WeakDisplayLinkProxy to avoid retain cycle")
+    assert_true(swift.find("flint_ios_tick") >= 0 and swift.find("flint_ios_on_drawable_resize") >= 0)
+    assert_true(swift.find("flint_ios_on_ime_text_commit") >= 0 and swift.find("flint_ios_on_ime_delete_backward") >= 0)
+    assert_true(swift.find("flint_ios_on_keyboard_height") >= 0 and swift.find("flint_ios_on_audio_interruption") >= 0)
+    assert_true(swift.find(".shouldResume") >= 0 and swift.find("viewDidDisappear") >= 0)
+    assert_true(swift.find("inputDelegate?.textWillChange") >= 0 and swift.find("inputDelegate?.selectionDidChange") >= 0)
+
+    ios_bridge_reset()
+    flint_ios_main(UInt64(0x12345678))
+    assert_equal(ios_metal_layer_ptr(), UInt64(0x12345678))
+    flint_ios_tick(Float64(1.0))
+    flint_ios_tick(Float64(1.016))
+    assert_equal(ios_display_link_ticks(), 2)
+    flint_ios_on_drawable_resize(Int32(1170), Int32(2532), Float32(3.0))
+    var ios_txt = String("ok")
+    flint_ios_on_ime_text_commit(UInt64(Int(ios_txt.as_c_string_span().ptr())), Int32(2))
+    _ = ios_txt.byte_length()
+    flint_ios_on_ime_delete_backward(Int32(1))
+    flint_ios_on_keyboard_height(Float32(420.0), Int32(1))
+    flint_ios_on_audio_interruption(Int32(0), Int32(0))  # ended with shouldResume=false
+    var iwin = IosWindow()
+    var iin = InputState()
+    iwin.poll_events(iin)
+    assert_equal(iwin.contract.ca_metal_layer_ptr, UInt64(0x12345678))
+    assert_equal(iwin.width, 1170)
+    assert_equal(iwin.height, 2532)
+    assert_true(abs(iwin.backing_scale - Float32(3.0)) < Float32(0.01))
+    assert_equal(iin.ime_commit, "ok")
+    assert_equal(iin.ime_delete_before, 1)
+    assert_true(abs(iwin.vkb.inset_height_px - Float32(420.0)) < Float32(0.5))
+    var saw_no_resume = False
+    for _ in range(8):
+        var iev = iwin.poll_lifecycle_event()
+        if iev.kind == LIFECYCLE_AUDIO_INTERRUPTION and iev.reason_code == AUDIO_INTERRUPTION_ENDED_NO_RESUME:
+            saw_no_resume = True
+    assert_true(saw_no_resume, "flint_ios_on_audio_interruption(0, 0) must emit AUDIO_INTERRUPTION_ENDED_NO_RESUME")
+    ios_bridge_reset()
+
+    # 3. COLR >256 layer cap, bake_px clamp, oversized dim guard, negative codepoint & foreground RGBA cache key
+    var big_colr = List[UInt8]()
+    var n_big = 300
+    _put_u16_be(big_colr, 0); _put_u16_be(big_colr, 1)
+    _put_u32_be(big_colr, 14); _put_u32_be(big_colr, 20); _put_u16_be(big_colr, n_big)
+    _put_u16_be(big_colr, 7); _put_u16_be(big_colr, 0); _put_u16_be(big_colr, n_big)
+    for li in range(n_big):
+        _put_u16_be(big_colr, 1 + (li % 4)); _put_u16_be(big_colr, 0xFFFF)
+    var tiny_cpal = List[UInt8]()
+    var cpal_min: List[Int] = [0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 14, 0, 0, 0, 0, 255, 255]
+    for b in cpal_min:
+        tiny_cpal.append(UInt8(b))
+    var capped_layers = parse_colr_cpal_layers(big_colr, tiny_cpal, 7)
+    assert_equal(len(capped_layers), MAX_COLR_LAYERS, "COLR parser must cap layer count at MAX_COLR_LAYERS (256)")
+
+    var fg_ttf = TrueTypeFont()
+    assert_true(fg_ttf.load_bytes(_build_synthetic_colr_fg_emoji_ttf()))
+    var fg_font = SdfFont()
+    fg_font.valid = True
+    fg_font.bake_px = Float32(32.0)
+    fg_font.source = fg_ttf^
+    fg_font.has_source = True
+    assert_equal(fg_font.ensure_color_glyph(-1), -1, "Negative codepoint must be rejected")
+    assert_equal(fg_font.color_glyph_index(-1), -1)
+    var idx_red = fg_font.ensure_color_glyph(67, palette_idx=-3, fg_r=UInt8(255), fg_g=UInt8(0), fg_b=UInt8(0), fg_a=UInt8(255))
+    var idx_blu = fg_font.ensure_color_glyph(67, palette_idx=0, fg_r=UInt8(0), fg_g=UInt8(0), fg_b=UInt8(255), fg_a=UInt8(255))
+    assert_true(idx_red >= 0 and idx_blu >= 0 and idx_red != idx_blu, "Distinct foreground RGBA tints must use distinct color cache entries")
+    var r_px = fg_font.color_texel_rgba(fg_font.color_glyphs[idx_red].x + fg_font.color_glyphs[idx_red].w // 2, fg_font.color_glyphs[idx_red].y + fg_font.color_glyphs[idx_red].h // 2)
+    var b_px = fg_font.color_texel_rgba(fg_font.color_glyphs[idx_blu].x + fg_font.color_glyphs[idx_blu].w // 2, fg_font.color_glyphs[idx_blu].y + fg_font.color_glyphs[idx_blu].h // 2)
+    assert_true(Int(r_px[0]) >= 240 and Int(r_px[2]) <= 15)
+    assert_true(Int(b_px[2]) >= 240 and Int(b_px[0]) <= 15)
+    # Huge bake_px must clamp safely and never thrash flush_color_atlas()
+    var ver_before = fg_font.color_atlas_version
+    fg_font.bake_px = Float32(1.0e20)
+    assert_equal(fg_font.ensure_color_glyph(67, palette_idx=0, fg_r=UInt8(0), fg_g=UInt8(255), fg_b=UInt8(0), fg_a=UInt8(255)), -1)
+    assert_equal(fg_font.color_atlas_version, ver_before, "Oversized emoji glyph must not thrash flush_color_atlas()")
+    fg_font.clear_fallbacks()
+    assert_equal(len(fg_font.color_glyphs), 0, "clear_fallbacks() must flush color atlas")
+
+    # 4. UiContext A11yTree post-nav focus sync, clear-focus (0), disabled state & O(1) A11yTree index
+    var nav_ui = UiContext()
+    var nav_in0 = InputState()
+    nav_ui.begin_frame(nav_in0, Float32(800.0), Float32(600.0))
+    _ = nav_ui.button("nav_a", "First", Float32(100.0), Float32(28.0))
+    var nav_a_id = nav_ui.last_item_id
+    _ = nav_ui.button("nav_b", "Second", Float32(100.0), Float32(28.0))
+    var nav_b_id = nav_ui.last_item_id
+    nav_ui.end_frame()
+    assert_equal(nav_ui.focused_id, nav_a_id)
+    assert_equal(nav_ui.a11y_tree.focused_id, nav_a_id)
+
+    # Tab inside end_frame moves focus from First -> Second AND syncs a11y_tree AFTER nav!
+    var nav_in1 = InputState()
+    nav_in1.begin_frame()
+    nav_in1.set_key(258, True)  # KEY_TAB
+    nav_ui.begin_frame(nav_in1, Float32(800.0), Float32(600.0))
+    _ = nav_ui.button("nav_a", "First", Float32(100.0), Float32(28.0))
+    _ = nav_ui.button("nav_b", "Second", Float32(100.0), Float32(28.0))
+    nav_ui.end_frame()
+    assert_equal(nav_ui.focused_id, nav_b_id, "Tab must advance focused_id to Second")
+    assert_equal(nav_ui.a11y_tree.focused_id, nav_b_id, "end_frame must sync a11y_tree focus AFTER Tab navigation")
+    assert_true(nav_ui.a11y_tree.get_node(nav_b_id).value().focused)
+    assert_false(nav_ui.a11y_tree.get_node(nav_a_id).value().focused)
+
+    # _set_focused(0) & narrate_ui_focus with focused_id==0 must clear focus cleanly
+    var sq_clr = SpeechQueueResource(prefer_atspi2=False, allow_atspi2=False)
+    _ = narrate_ui_focus(sq_clr, nav_ui)
+    assert_equal(sq_clr.a11y_tree.focused_id, nav_b_id)
+    nav_ui._set_focused(UInt64(0))
+    assert_equal(nav_ui.a11y_tree.focused_id, UInt64(0))
+    assert_false(nav_ui.a11y_tree.get_node(nav_b_id).value().focused)
+    _ = narrate_ui_focus(sq_clr, nav_ui)
+    assert_equal(sq_clr.a11y_tree.focused_id, UInt64(0), "narrate_ui_focus must clear focus when ctx focused_id == 0")
+
+    # Stale focused widget disappears next frame -> end_frame clears focused_id and a11y_tree.focused_id
+    nav_ui._set_focused(nav_b_id)
+    nav_ui.begin_frame(InputState(), Float32(800.0), Float32(600.0))
+    _ = nav_ui.button("nav_a", "First", Float32(100.0), Float32(28.0))
+    nav_ui.end_frame()
+    assert_equal(nav_ui.focused_id, UInt64(0), "Removed focused widget must clear focused_id in end_frame")
+    assert_equal(nav_ui.a11y_tree.focused_id, UInt64(0))
+
+    # Disabled propagation for checkbox, slider_float, text_input, text_area
+    var dis_ui = UiContext()
+    var d_cb = False; var d_sl = Float32(0.5); var d_ti = String("a"); var d_ta = String("b")
+    dis_ui.begin_frame(InputState(), Float32(800.0), Float32(600.0))
+    dis_ui.push_disabled(True)
+    _ = dis_ui.checkbox("dis_cb", "DisCB", d_cb); var id_dcb = dis_ui.last_item_id
+    _ = dis_ui.slider_float("dis_sl", "DisSL", d_sl, Float32(0.0), Float32(1.0)); var id_dsl = dis_ui.last_item_id
+    _ = dis_ui.text_input("dis_ti", d_ti, Float32(120.0), "Hint"); var id_dti = dis_ui.last_item_id
+    _ = dis_ui.text_area("dis_ta", d_ta, Float32(120.0), Float32(60.0), "Area"); var id_dta = dis_ui.last_item_id
+    dis_ui.pop_disabled()
+    dis_ui.end_frame()
+    assert_true(dis_ui.a11y_tree.get_node(id_dcb).value().disabled)
+    assert_true(dis_ui.a11y_tree.get_node(id_dsl).value().disabled)
+    assert_true(dis_ui.a11y_tree.get_node(id_dti).value().disabled)
+    assert_true(dis_ui.a11y_tree.get_node(id_dta).value().disabled)
+
+    # O(1) A11yTree indexed upsert/lookup/remove
+    var big_tree = A11yTree()
+    for i in range(1, 501):
+        big_tree.upsert(UInt64(i), A11Y_ROLE_BUTTON, "Item " + String(i))
+    assert_equal(big_tree.node_count(), 500)
+    assert_true(big_tree.set_focus(UInt64(250)))
+    assert_equal(big_tree.focused_id, UInt64(250))
+    assert_true(big_tree.remove_node(UInt64(100)))
+    assert_equal(big_tree.node_count(), 499)
+    assert_equal(big_tree.get_node(UInt64(500)).value().name, "Item 500")
+    assert_false(big_tree.set_focus(UInt64(0)))
+    assert_equal(big_tree.focused_id, UInt64(0))
+    assert_false(big_tree.get_node(UInt64(250)).value().focused)
+
+    # 5. macOS UTF-16 NSRange conversion & UTF-8 codepoint-boundary truncation
+    var astral = String("😀a")  # U+1F600 (4 UTF-8 bytes, 2 UTF-16 units) + 'a' (1 byte, 1 UTF-16 unit)
+    assert_equal(macos_utf8_to_utf16_len(astral), 3)
+    assert_equal(macos_utf16_offset_to_scalar(astral, 2), 1)
+    var sc_r = macos_utf16_range_to_scalar(astral, UInt64(2), UInt64(1))
+    assert_equal(sc_r[0], 1)
+    assert_equal(sc_r[1], 1)
+    assert_equal(macos_utf8_truncate_len("a😀b", 3), 1, "Must back up past incomplete 4-byte emoji")
+    assert_equal(macos_utf8_truncate_len("a😀b", 5), 5, "Must retain complete 4-byte emoji")
+
+    var cwin_u16 = CocoaWindow()
+    var ime_st2 = cwin_u16.ensure_ime_state_bridge()
+    var mac_in2 = InputState()
+    macos_ime_state_write_marked(ime_st2, astral, 2, 1)
+    assert_equal(macos_ime_state_marked_range(ime_st2).length, UInt64(3), "markedRange.length must be UTF-16 units (3)")
+    assert_true(cwin_u16.drain_ime_bridge(mac_in2))
+    assert_equal(mac_in2.ime_cursor_cp, 1, "drain_ime_bridge must convert UTF-16 selection offset to scalar offset")
+    assert_equal(mac_in2.ime_sel_len, 1)
+    # Overlong multi-byte string (>255 bytes) must never split a 3-byte UTF-8 CJK codepoint
+    var long_cjk = String()
+    for _ in range(90):
+        long_cjk += "日"  # 270 bytes (3 bytes each)
+    macos_ime_state_write_marked(ime_st2, long_cjk, 0, 0)
+    assert_true(cwin_u16.drain_ime_bridge(mac_in2))
+    assert_true(mac_in2.ime_preedit.byte_length() <= 255)
+    assert_equal(mac_in2.ime_preedit.byte_length() % 3, 0, "Truncated IME preedit must end on a complete UTF-8 boundary")
+    cwin_u16.shutdown()
+
+    # 6. DualSense USB <-> BT framing shift & BOW/GALLOP z0 clamp
+    var leds_ds = DualSenseLedConfig.rgb(UInt8(10), UInt8(200), UInt8(90), DualSenseLedConfig.player_led_pattern(2), True, UInt8(2))
+    var usb_orig = pack_dualsense_adaptive_triggers_report(
+        DualSenseTriggerEffect.vibration(Float32(0.4), Float32(0.9), Float32(42.0)),
+        DualSenseTriggerEffect.bow(Float32(1.0), Float32(1.0), Float32(0.8), Float32(0.5)),
+        Float32(0.3),
+        Float32(0.6),
+        leds_ds,
+        bluetooth=False,
+    )
+    # BOW with start_pos=1.0, end_pos=1.0 clamps z0=8, z1=9 -> mask = (1<<8)|(1<<9) = 0x0300
+    assert_equal(usb_orig[1 + 11], UInt8(0x00))
+    assert_equal(usb_orig[1 + 12], UInt8(0x03))
+    # GALLOP with start_pos=1.0, end_pos=1.0 clamps z0=8, z1=9 -> mask = 0x0300
+    var gal_edge = pack_dualsense_adaptive_triggers_report(
+        DualSenseTriggerEffect.off(),
+        DualSenseTriggerEffect.gallop(Float32(1.0), Float32(1.0), Float32(0.2), Float32(0.8), Float32(15.0)),
+        bluetooth=False,
+    )
+    assert_equal(gal_edge[1 + 11], UInt8(0x00))
+    assert_equal(gal_edge[1 + 12], UInt8(0x03))
+    # USB -> BT -> USB round-trip preserves all 47 common payload bytes identically!
+    var bt_framed = frame_dualsense_hid_report(usb_orig, HID_TRANSPORT_LINUX_HIDRAW, bluetooth=True)
+    assert_equal(len(bt_framed), 78)
+    assert_equal(bt_framed[0], UInt8(0x31))
+    assert_true(verify_dualsense_bt_crc32(bt_framed))
+    for k in range(47):
+        assert_equal(bt_framed[2 + k], usb_orig[1 + k], "USB->BT framing must shift all 47 payload bytes by +1")
+    var usb_roundtrip = frame_dualsense_hid_report(bt_framed, HID_TRANSPORT_LINUX_HIDRAW, bluetooth=False)
+    assert_equal(len(usb_roundtrip), 48)
+    assert_equal(usb_roundtrip[0], UInt8(0x02))
+    for k in range(47):
+        assert_equal(usb_roundtrip[1 + k], usb_orig[1 + k], "BT->USB framing must restore all 47 payload bytes")
+
+    print("[PASS] Pillar 9: Round 10 Stream 4 Zero-P0 Hardening (Android JNI, iOS, COLR, A11y, macOS IME, DualSense)")
+
+
 def main() raises:
     test_pillar1_offscreen_quadview_and_box_picking()
     test_pillar2_studio_shell_lsp_pty_curves_coop()
@@ -2256,4 +2643,5 @@ def main() raises:
     test_pillar6_wave2a_authoring_cutover()
     test_pillar7_pod4_platform_ui_text_input()
     test_pillar8_round7_mobile_emoji_a11y_ime_dualsense()
-    print("=== ALL 8 FLINT V6 W2 STUDIO/UI/I18N/AGENT/POD4/ROUND7 PILLARS PASSED ===")
+    test_pillar9_round10_stream4_hardening()
+    print("=== ALL 9 FLINT V6 W2 STUDIO/UI/I18N/AGENT/POD4/ROUND7/ROUND10 PILLARS PASSED ===")

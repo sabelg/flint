@@ -44,6 +44,11 @@ open class FlintActivity : NativeActivity() {
     private lateinit var imeInputView: FlintImeInputView
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+            hasAudioFocus = false
+        } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+            hasAudioFocus = true
+        }
         // Matches `ANDROID_AUDIOFOCUS_GAIN` (+1), `LOSS` (-1), `LOSS_TRANSIENT` (-2),
         // and `LOSS_TRANSIENT_CAN_DUCK` (-3) in `src/flint/platform/android_window.mojo`.
         flint_android_on_audio_focus_change(focusChange)
@@ -155,7 +160,7 @@ open class FlintActivity : NativeActivity() {
 
     private fun abandonEngineAudioFocus() {
         val am = audioManager ?: return
-        if (!hasAudioFocus) return
+        if (audioFocusRequest == null && !hasAudioFocus) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
             audioFocusRequest = null
@@ -219,8 +224,8 @@ open class FlintActivity : NativeActivity() {
             System.loadLibrary("flint_app")
         }
 
-        // Exact `@export` native symbols in `src/flint/platform/android_window.mojo`
-        // (bound via JNI_OnLoad / RegisterNatives in the packaged `libflint_app.so`).
+        // Bound directly to the `@export("Java_com_flint_engine_FlintActivity_...")` JNI
+        // wrappers in `src/flint/platform/android_window.mojo` (standard JNI symbol resolution).
         @JvmStatic
         external fun flint_android_on_window_insets_ime(imeHeightPx: Int, imeVisible: Int)
 

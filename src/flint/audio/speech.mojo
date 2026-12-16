@@ -34,6 +34,7 @@ file per hash(backend, voice preset, text, profile / chain parameters, model). T
 in the file and checked on load. Entries are only ever added, never deleted.
 `FLINT_SPEECH_CACHE_DIR=off` disables the cache.
 """
+from std.collections import Dict
 from std.math import sin, cos, exp, floor, abs, sqrt
 from std.ffi import external_call, _get_global
 from std.time import perf_counter_ns
@@ -1083,19 +1084,22 @@ struct A11yNode(Copyable, Movable):
 
 
 struct A11yTree(Copyable, Movable):
-    """Persistent accessible widget node table supporting incremental upsert, focus tracking,
-    hierarchy queries, hit-testing, and OS bridge notifications."""
+    """Persistent accessible widget node table supporting O(1) incremental upsert/lookup,
+    focus tracking, hierarchy queries, hit-testing, and OS bridge notifications."""
     var nodes: List[A11yNode]
+    var _id_index: Dict[UInt64, Int]
     var focused_id: UInt64
     var version: UInt64
 
     def __init__(out self):
         self.nodes = List[A11yNode]()
+        self._id_index = Dict[UInt64, Int]()
         self.focused_id = 0
         self.version = 0
 
     def clear(mut self):
         self.nodes.clear()
+        self._id_index.clear()
         self.focused_id = 0
         self.version += 1
 
@@ -1103,13 +1107,15 @@ struct A11yTree(Copyable, Movable):
         return len(self.nodes)
 
     def _find_index(self, id: UInt64) -> Int:
-        for i in range(len(self.nodes)):
-            if self.nodes[i].id == id:
-                return i
+        var hit = self._id_index.get(id)
+        if hit:
+            var idx = hit.value()
+            if idx >= 0 and idx < len(self.nodes) and self.nodes[idx].id == id:
+                return idx
         return -1
 
     def upsert_node(mut self, node: A11yNode):
-        """Inserts or updates an accessible widget node by `node.id`."""
+        """Inserts or updates an accessible widget node by `node.id` in O(1) average time."""
         var idx = self._find_index(node.id)
         if idx >= 0:
             var prev_focus = self.nodes[idx].focused
@@ -1119,7 +1125,9 @@ struct A11yTree(Copyable, Movable):
             elif prev_focus and self.focused_id == node.id:
                 self.nodes[idx].focused = True
         else:
+            var new_idx = len(self.nodes)
             self.nodes.append(node.copy())
+            self._id_index[node.id] = new_idx
             if node.focused:
                 _ = self.set_focus(node.id)
         self.version += 1
@@ -1162,21 +1170,28 @@ struct A11yTree(Copyable, Movable):
         if idx < 0:
             return False
         _ = self.nodes.pop(idx)
+        _ = self._id_index.pop(id, -1)
+        for i in range(idx, len(self.nodes)):
+            self._id_index[self.nodes[i].id] = i
         if self.focused_id == id:
             self.focused_id = 0
         self.version += 1
         return True
 
     def set_focus(mut self, id: UInt64) -> Bool:
-        var found = False
-        for i in range(len(self.nodes)):
-            var is_target = self.nodes[i].id == id and id != 0
-            self.nodes[i].focused = is_target
-            if is_target:
-                found = True
-        self.focused_id = id if found else UInt64(0)
+        if self.focused_id != 0 and self.focused_id != id:
+            var prev_idx = self._find_index(self.focused_id)
+            if prev_idx >= 0:
+                self.nodes[prev_idx].focused = False
+        var target_idx = self._find_index(id) if id != 0 else -1
+        if target_idx >= 0:
+            self.nodes[target_idx].focused = True
+            self.focused_id = id
+            self.version += 1
+            return True
+        self.focused_id = UInt64(0)
         self.version += 1
-        return found
+        return False
 
     def get_node(self, id: UInt64) -> Optional[A11yNode]:
         var idx = self._find_index(id)
@@ -1208,6 +1223,11 @@ struct A11yTree(Copyable, Movable):
     def sync_from(mut self, src: A11yTree):
         """Replaces this tree's nodes and focus state from a rebuilt UI frame `A11yTree`."""
         self.nodes = src.nodes.copy()
+        self._id_index = src._id_index.copy()
+        if len(self._id_index) != len(self.nodes):
+            self._id_index.clear()
+            for i in range(len(self.nodes)):
+                self._id_index[self.nodes[i].id] = i
         self.focused_id = src.focused_id
         self.version += 1
 
@@ -2041,8 +2061,7 @@ struct SpeechQueueResource(Resource, Movable):
         self.a11y_tree.sync_from(ctx.get_a11y_tree())
         var flabel = ctx.get_focused_label()
         var fid = ctx.get_focused_id()
-        if fid != 0:
-            _ = self.a11y_tree.set_focus(fid)
+        _ = self.a11y_tree.set_focus(fid)
         var fn_opt = self.a11y_tree.focused_node()
         if fn_opt:
             var fnode = fn_opt.value().copy()

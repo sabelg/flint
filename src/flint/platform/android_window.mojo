@@ -188,6 +188,8 @@ comptime JNI_ENV_CALL_STATIC_OBJECT_METHOD_A: Int = 115
 comptime JNI_ENV_NEW_STRING_UTF: Int = 167
 comptime JNI_ENV_GET_STRING_UTF_CHARS: Int = 169
 comptime JNI_ENV_RELEASE_STRING_UTF_CHARS: Int = 170
+comptime JNI_ENV_GET_ARRAY_LENGTH: Int = 171
+comptime JNI_ENV_GET_BYTE_ARRAY_REGION: Int = 200
 comptime JNI_ENV_EXCEPTION_CHECK: Int = 228
 comptime ANDROID_WINDOW_INSETS_TYPE_IME: Int32 = 8  # `WindowInsets.Type.ime()` (API 30+)
 comptime ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT: Int32 = 1
@@ -611,6 +613,72 @@ def flint_android_on_ime_delete_backward(count: Int32) abi("C"):
     if n <= 0:
         return
     _ab_store(_AB_IME_DELETE_COUNT, _ab_load(_AB_IME_DELETE_COUNT) + Int64(n))
+
+
+@export("Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime")
+def Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime(
+    env: UInt64, clazz: UInt64, ime_height_px: Int32, ime_visible: Int32
+) abi("C"):
+    """JNI wrapper for `FlintActivity.flint_android_on_window_insets_ime(Int, Int)`."""
+    _ = env
+    _ = clazz
+    flint_android_on_window_insets_ime(ime_height_px, ime_visible)
+
+
+@export("Java_com_flint_engine_FlintActivity_flint_1android_1on_1audio_1focus_1change")
+def Java_com_flint_engine_FlintActivity_flint_1android_1on_1audio_1focus_1change(
+    env: UInt64, clazz: UInt64, focus_change: Int32
+) abi("C"):
+    """JNI wrapper for `FlintActivity.flint_android_on_audio_focus_change(Int)`."""
+    _ = env
+    _ = clazz
+    flint_android_on_audio_focus_change(focus_change)
+
+
+@export("Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1text_1commit")
+def Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1text_1commit(
+    env: UInt64, clazz: UInt64, utf8_arr: UInt64, byte_len: Int32
+) abi("C"):
+    """JNI wrapper for `FlintActivity.flint_android_on_ime_text_commit(ByteArray, Int)`.
+    Copies UTF-8 bytes out of the JVM `jbyteArray` via `JNIEnv->GetArrayLength` +
+    `JNIEnv->GetByteArrayRegion` with strict bounds clamping before forwarding to C-ABI."""
+    _ = clazz
+    if env == 0 or utf8_arr == 0:
+        return
+    var env_vtbl = _jni_vtbl_ptr(env)
+    if env_vtbl == 0:
+        return
+    var fn_len = _jni_fn_at(env_vtbl, JNI_ENV_GET_ARRAY_LENGTH)
+    var fn_reg = _jni_fn_at(env_vtbl, JNI_ENV_GET_BYTE_ARRAY_REGION)
+    if fn_len == 0 or fn_reg == 0:
+        return
+    comptime GetArrLenFn = def(UInt64, UInt64) thin abi("C") -> Int32
+    var arr_len = Int(Pointer(to=fn_len).unsafe_bitcast[GetArrLenFn]()[unsafe_offset=0](env, utf8_arr))
+    _jni_clear_exception(env, env_vtbl)
+    if arr_len <= 0:
+        return
+    var req = Int(byte_len) if byte_len >= Int32(0) else arr_len
+    var n = min(256, min(arr_len, req))
+    if n <= 0:
+        return
+    var buf = List[UInt8](length=n, fill=0)
+    comptime GetByteRegFn = def(UInt64, UInt64, Int32, Int32, Int) thin abi("C") -> None
+    Pointer(to=fn_reg).unsafe_bitcast[GetByteRegFn]()[unsafe_offset=0](
+        env, utf8_arr, Int32(0), Int32(n), Int(buf.unsafe_ptr())
+    )
+    _jni_clear_exception(env, env_vtbl)
+    flint_android_on_ime_text_commit(UInt64(Int(buf.unsafe_ptr())), Int32(n))
+    _ = len(buf)
+
+
+@export("Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backward")
+def Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backward(
+    env: UInt64, clazz: UInt64, count: Int32
+) abi("C"):
+    """JNI wrapper for `FlintActivity.flint_android_on_ime_delete_backward(Int)`."""
+    _ = env
+    _ = clazz
+    flint_android_on_ime_delete_backward(count)
 
 
 def _jni_vtbl_ptr(handle: UInt64) -> UInt64:

@@ -431,6 +431,77 @@ def _cocoa_ime_state_from_self(self_obj: UInt64) -> Int:
         return 0
 
 
+def macos_utf8_to_utf16_len(utf8: String) -> Int:
+    """Computes the exact Cocoa `NSString.length` (UTF-16 code-unit count) of a UTF-8 string."""
+    var cps = decode_utf8(utf8)
+    var total = 0
+    for i in range(len(cps)):
+        total += 2 if cps[i] > 0xFFFF else 1
+    return total
+
+
+def macos_utf16_offset_to_scalar(utf8: String, utf16_offset: Int) -> Int:
+    """Converts a Cocoa `NSRange` UTF-16 code-unit offset to a Unicode scalar (codepoint) index."""
+    if utf16_offset <= 0:
+        return 0
+    var cps = decode_utf8(utf8)
+    var u16 = 0
+    for i in range(len(cps)):
+        if u16 >= utf16_offset:
+            return i
+        u16 += 2 if cps[i] > 0xFFFF else 1
+    return len(cps)
+
+
+def macos_utf16_range_to_scalar(utf8: String, loc_u16: UInt64, len_u16: UInt64) -> Tuple[Int, Int]:
+    """Converts a Cocoa `NSRange` `(location, length)` in UTF-16 code units to scalar `(cursor_cp, sel_len_cp)`."""
+    if loc_u16 == NS_NOT_FOUND:
+        return (0, 0)
+    var loc_i = Int(min(loc_u16, UInt64(1 << 28)))
+    var len_i = Int(min(len_u16, UInt64(1 << 28)))
+    var start_cp = macos_utf16_offset_to_scalar(utf8, loc_i)
+    var end_cp = macos_utf16_offset_to_scalar(utf8, loc_i + len_i)
+    return (start_cp, max(0, end_cp - start_cp))
+
+
+def _utf8_safe_trunc_len_ptr(buf: Pointer[UInt8, origin=ImmutAnyOrigin], n: Int) -> Int:
+    """Backs up `n` past any incomplete trailing UTF-8 multibyte sequence so truncation never splits a codepoint."""
+    if n <= 0:
+        return 0
+    var lead_idx = n - 1
+    var stepped = 0
+    while lead_idx > 0 and stepped < 3 and (buf[unsafe_offset=lead_idx] & UInt8(0xC0)) == UInt8(0x80):
+        lead_idx -= 1
+        stepped += 1
+    var lead = buf[unsafe_offset=lead_idx]
+    var seq_len: Int
+    if (lead & UInt8(0x80)) == UInt8(0):
+        seq_len = 1
+    elif (lead & UInt8(0xE0)) == UInt8(0xC0):
+        seq_len = 2
+    elif (lead & UInt8(0xF0)) == UInt8(0xE0):
+        seq_len = 3
+    elif (lead & UInt8(0xF8)) == UInt8(0xF0):
+        seq_len = 4
+    else:
+        return lead_idx
+    if n - lead_idx < seq_len:
+        return lead_idx
+    return n
+
+
+def macos_utf8_truncate_len(utf8: String, max_bytes: Int) -> Int:
+    """Returns the largest byte prefix length `<= max_bytes` of `utf8` that ends on a complete UTF-8 codepoint."""
+    var b = utf8.as_bytes()
+    var n = min(max(0, max_bytes), len(b))
+    if n <= 0:
+        return 0
+    var raw = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(b.unsafe_ptr()))
+    var safe_n = _utf8_safe_trunc_len_ptr(raw, n)
+    _ = len(b)
+    return safe_n
+
+
 def _cocoa_ime_write_utf8_buf(st: Int, buf_off: Int, len_off: Int, utf8: String) -> Int:
     if st == 0:
         return 0
@@ -439,6 +510,7 @@ def _cocoa_ime_write_utf8_buf(st: Int, buf_off: Int, len_off: Int, utf8: String)
     var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=st + buf_off)
     for i in range(n):
         dst[unsafe_offset=i] = b[i]
+    n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off), n)
     dst[unsafe_offset=n] = UInt8(0)
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
     return n
@@ -471,7 +543,7 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
             return 0
         comptime SelFn = def(Int) thin abi("C") -> UInt64
         comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
-        comptime Msg1Fn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+        comptime Msg1BoolFn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt8
         var s_resp = String("respondsToSelector:")
         var s_str = String("string")
         var s_utf8 = String("UTF8String")
@@ -483,8 +555,8 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
         _ = s_utf8.byte_length()
         var target_str = ns_obj
         if sel_resp != 0 and sel_str != 0:
-            var is_attr = Pointer(to=fn_msg).unsafe_bitcast[Msg1Fn]()[unsafe_offset=0](ns_obj, sel_resp, sel_str)
-            if is_attr != 0:
+            var is_attr = Pointer(to=fn_msg).unsafe_bitcast[Msg1BoolFn]()[unsafe_offset=0](ns_obj, sel_resp, sel_str)
+            if is_attr != UInt8(0):
                 target_str = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](ns_obj, sel_str)
         if target_str == 0 or sel_utf8 == 0:
             Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
@@ -502,6 +574,7 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
                 break
             dst[unsafe_offset=n] = b
             n += 1
+        n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off), n)
         dst[unsafe_offset=n] = UInt8(0)
         Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
         return n
@@ -541,17 +614,18 @@ def macos_ime_state_first_rect(st: Int) -> CocoaRect:
     return CocoaRect(x, y, w, h)
 
 
-def macos_ime_state_write_marked(st: Int, utf8: String, cursor_cp: Int, sel_len: Int):
+def macos_ime_state_write_marked(st: Int, utf8: String, cursor_u16: Int, sel_len_u16: Int):
     """Populates the heap-pinned `NSTextInputClient` bridge block as if `setMarkedText:selectedRange:replacementRange:` fired."""
     if st == 0:
         return
     var n = _cocoa_ime_write_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN, utf8)
-    var cp_len = len(decode_utf8(utf8)) if n > 0 else 0
-    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if cp_len > 0 else 0)
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0)
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(cp_len)
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = UInt64(max(0, cursor_cp))
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = UInt64(max(0, sel_len))
+    var stored = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN) if n > 0 else String()
+    var u16_len = macos_utf8_to_utf16_len(stored) if n > 0 else 0
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if u16_len > 0 else 0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0) if u16_len > 0 else NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(u16_len)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = UInt64(max(0, cursor_u16))
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = UInt64(max(0, sel_len_u16))
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
         ordering=Ordering.RELEASE
     ](Int32(1))
@@ -588,6 +662,13 @@ def _cocoa_ime_accepts_first_responder(self_obj: UInt64, sel: UInt64) abi("C") -
     _ = self_obj
     _ = sel
     return UInt8(1)
+
+
+def _cocoa_ime_key_down(self_obj: UInt64, sel: UInt64, ev: UInt64) abi("C"):
+    """Absorbs `-[FlintNSView keyDown:]` so AppKit's default `NSResponder` never triggers `NSBeep()`."""
+    _ = self_obj
+    _ = sel
+    _ = ev
 
 
 def _cocoa_ime_do_command_by_selector(self_obj: UInt64, sel: UInt64, cmd_sel: UInt64) abi("C"):
@@ -632,10 +713,10 @@ def _cocoa_ime_set_marked_text(
         return
     var n = _cocoa_ime_extract_nsstring_to_buf(st, a_string, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN)
     var text = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN) if n > 0 else String()
-    var cp_len = len(decode_utf8(text)) if n > 0 else 0
-    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if cp_len > 0 else 0)
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0) if cp_len > 0 else NS_NOT_FOUND
-    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(cp_len)
+    var u16_len = macos_utf8_to_utf16_len(text) if n > 0 else 0
+    Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] = Int32(1 if u16_len > 0 else 0)
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0] = UInt64(0) if u16_len > 0 else NS_NOT_FOUND
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(u16_len)
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = sel_range.location
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = sel_range.length
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
@@ -2299,6 +2380,7 @@ struct CocoaWindow(WindowBackend):
                         var f_ins: InsertTxtFn = _cocoa_ime_insert_text
                         var f_unm: Void0Fn = _cocoa_ime_unmark_text
                         var f_cmd: DoCmdFn = _cocoa_ime_do_command_by_selector
+                        var f_kdn: DoCmdFn = _cocoa_ime_key_down
                         var f_val: ValidAttrFn = _cocoa_ime_valid_attributes
                         var f_asub: AttrSubFn = _cocoa_ime_attributed_substring
                         var f_cidx: CharIdxFn = _cocoa_ime_char_index_for_point
@@ -2310,12 +2392,16 @@ struct CocoaWindow(WindowBackend):
                         var sig_ins = String("v@:@{_NSRange=QQ}")
                         var sig_void0 = String("v@:")
                         var sig_cmd = String("v@::")
+                        var sig_kdn = String("v@:@")
                         var sig_id0 = String("@@:")
                         var sig_asub = String("@@:{_NSRange=QQ}^{_NSRange=QQ}")
                         var sig_cidx = String("Q@:{CGPoint=dd}")
 
                         _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
                             cls_view, self._objc_sel("acceptsFirstResponder"), Pointer(to=f_acc).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool0.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_view, self._objc_sel("keyDown:"), Pointer(to=f_kdn).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_kdn.as_c_string_span().ptr())
                         )
                         _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
                             cls_view, self._objc_sel("hasMarkedText"), Pointer(to=f_has).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool0.as_c_string_span().ptr())
@@ -2357,6 +2443,7 @@ struct CocoaWindow(WindowBackend):
                         _ = sig_ins.byte_length()
                         _ = sig_void0.byte_length()
                         _ = sig_cmd.byte_length()
+                        _ = sig_kdn.byte_length()
                         _ = sig_id0.byte_length()
                         _ = sig_asub.byte_length()
                         _ = sig_cidx.byte_length()
@@ -2488,11 +2575,21 @@ struct CocoaWindow(WindowBackend):
                 if wanted and self.ns_window != 0 and self.fn_msg_send != 0:
                     var sel_conv = self._objc_sel("convertRectToScreen:")
                     if sel_conv != 0:
-                        var fn_p = self.fn_msg_send
-                        comptime ConvRectFn = def(UInt64, UInt64, CocoaRect) thin abi("C") -> CocoaRect
-                        screen_rect = Pointer(to=fn_p).unsafe_bitcast[ConvRectFn]()[unsafe_offset=0](
-                            self.ns_window, sel_conv, self.ime_caret_rect
-                        )
+                        comptime if CompilationTarget.is_x86():
+                            if self.fn_msg_send_stret != 0:
+                                var fn_s = self.fn_msg_send_stret
+                                var out_rect = CocoaRect()
+                                comptime ConvRectStretFn = def(Int, UInt64, UInt64, CocoaRect) thin abi("C") -> None
+                                Pointer(to=fn_s).unsafe_bitcast[ConvRectStretFn]()[unsafe_offset=0](
+                                    Int(Pointer(to=out_rect)), self.ns_window, sel_conv, self.ime_caret_rect
+                                )
+                                screen_rect = out_rect
+                        else:
+                            var fn_p = self.fn_msg_send
+                            comptime ConvRectFn = def(UInt64, UInt64, CocoaRect) thin abi("C") -> CocoaRect
+                            screen_rect = Pointer(to=fn_p).unsafe_bitcast[ConvRectFn]()[unsafe_offset=0](
+                                self.ns_window, sel_conv, self.ime_caret_rect
+                            )
             Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_X)[unsafe_offset=0] = screen_rect.x
             Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_Y)[unsafe_offset=0] = screen_rect.y
             Pointer[Float64, origin=MutAnyOrigin](unsafe_from_address=self.ime_state_ptr + _IME_OFF_CARET_W)[unsafe_offset=0] = screen_rect.width
@@ -2515,7 +2612,8 @@ struct CocoaWindow(WindowBackend):
             marked_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
             var mtxt = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN)
             var sel_r = macos_ime_state_selected_range(st)
-            self.apply_marked_text(mtxt, Int(sel_r.location), Int(sel_r.length), input)
+            var scalar_sel = macos_utf16_range_to_scalar(mtxt, sel_r.location, sel_r.length)
+            self.apply_marked_text(mtxt, scalar_sel[0], scalar_sel[1], input)
             handled = True
         var ins_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)
         if ins_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
@@ -2778,6 +2876,7 @@ struct CocoaWindow(WindowBackend):
                 var wheel_x = Float64(0.0)
                 var wheel_y = Float64(0.0)
                 var chars = String()
+                var ime_consumed = False
                 if (
                     ev_type == NS_EVENT_MOUSE_MOVED
                     or ev_type == NS_EVENT_LEFT_MOUSE_DRAGGED
@@ -2790,19 +2889,22 @@ struct CocoaWindow(WindowBackend):
                     wheel_x = self._msg0_f64(ev, "scrollingDeltaX")
                     wheel_y = self._msg0_f64(ev, "scrollingDeltaY")
                 elif ev_type == NS_EVENT_KEY_DOWN:
-                    if self.ime_active and self.ns_view != 0 and self.ns_view_ime_registered:
+                    if self.ime_active and self.ns_view != 0 and self.ns_view_ime_registered and (mods & NS_MOD_COMMAND) == 0:
                         var cls_arr_ev = self._objc_cls("NSArray")
                         if cls_arr_ev != 0:
                             var ev_arr = self._msg1(cls_arr_ev, "arrayWithObject:", ev)
                             if ev_arr != 0:
                                 _ = self._msg1(self.ns_view, "interpretKeyEvents:", ev_arr)
+                        ime_consumed = self.drain_ime_bridge(input)
                     else:
                         chars = self._nsstring_to_utf8(self._msg0(ev, "characters"))
-                self.process_cocoa_event(
-                    ev_type, keycode, mods, pt.x, pt.y, dx, dy, wheel_y, chars, input, wheel_x
-                )
-                _ = self.drain_ime_bridge(input)
-                _ = self._msg1(self.ns_app, "sendEvent:", ev)
+                if not ime_consumed:
+                    self.process_cocoa_event(
+                        ev_type, keycode, mods, pt.x, pt.y, dx, dy, wheel_y, chars, input, wheel_x
+                    )
+                    _ = self.drain_ime_bridge(input)
+                if not ime_consumed or (mods & NS_MOD_COMMAND) != 0:
+                    _ = self._msg1(self.ns_app, "sendEvent:", ev)
             _ = self._msg0(self.ns_app, "updateWindows")
             _ = self.game_controllers.poll(input)
             if pool != 0:
@@ -3095,11 +3197,32 @@ struct CocoaWindow(WindowBackend):
                         unsafe_from_address=self.delegate_state_ptr + 24
                     )[unsafe_offset=0] = 0
                     _ = self._msg0(pending_sender, "release")
+            var fn_set_assoc = dl_sym(self.objc_lib, "objc_setAssociatedObject") if self.objc_lib != 0 else 0
+            if fn_set_assoc != 0:
+                comptime SetAssocFn = def(UInt64, Int, Int, Int) thin abi("C") -> None
+                if self.ns_view != 0:
+                    Pointer(to=fn_set_assoc).unsafe_bitcast[SetAssocFn]()[unsafe_offset=0](
+                        self.ns_view, _MACOS_IME_ASSOC_KEY, 0, _OBJC_ASSOCIATION_ASSIGN
+                    )
+                if self.ns_delegate != 0:
+                    Pointer(to=fn_set_assoc).unsafe_bitcast[SetAssocFn]()[unsafe_offset=0](
+                        self.ns_delegate, 0x464C4E54, 0, _OBJC_ASSOCIATION_ASSIGN
+                    )
             if self.ns_window != 0 and self.fn_msg_send != 0:
+                _ = self._msg1(self.ns_window, "makeFirstResponder:", 0)
+                _ = self._msg1(self.ns_window, "setContentView:", 0)
                 if self.ns_delegate != 0:
                     _ = self._msg1(self.ns_window, "setDelegate:", 0)
                     _ = self._msg0(self.ns_delegate, "release")
+                if self.ns_view != 0 and self.ns_view_ime_registered:
+                    _ = self._msg0(self.ns_view, "release")
                 _ = self._msg0(self.ns_window, "close")
+                _ = self._msg0(self.ns_window, "release")
+            elif self.fn_msg_send != 0:
+                if self.ns_delegate != 0:
+                    _ = self._msg0(self.ns_delegate, "release")
+                if self.ns_view != 0 and self.ns_view_ime_registered:
+                    _ = self._msg0(self.ns_view, "release")
             _ = dl_close(self.corefoundation_lib)
             _ = dl_close(self.coregraphics_lib)
             _ = dl_close(self.quartz_lib)

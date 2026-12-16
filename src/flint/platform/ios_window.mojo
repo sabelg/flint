@@ -113,6 +113,13 @@ comptime _IB_MAIN_ENTRY_CTX: Int = 441
 comptime _IB_DID_FINISH_LAUNCHING: Int = 442
 comptime _IB_MAIN_ENTRY_INVOKED: Int = 443
 comptime _IB_APP_MAIN_CALLED: Int = 444
+comptime _IB_METAL_LAYER_PTR: Int = 445
+comptime _IB_DRAWABLE_W: Int = 446
+comptime _IB_DRAWABLE_H: Int = 447
+comptime _IB_DRAWABLE_DIRTY: Int = 448
+comptime _IB_LAST_TICK_NS: Int = 449
+comptime _IB_TICK_FN: Int = 450
+comptime _IB_TICK_CTX: Int = 451
 
 # AVAudioSessionInterruptionType constants (`AVFAudio/AVAudioSessionTypes.h`).
 comptime AV_AUDIO_INTERRUPTION_ENDED: Int = 0
@@ -286,6 +293,114 @@ def ios_main_entry_invoked_count() -> Int:
 def ios_application_main_call_count() -> Int:
     """Returns the number of times `run_ios_application_main` was entered."""
     return Int(_ib_load(_IB_APP_MAIN_CALLED))
+
+
+def register_ios_tick_entry(fn_ptr: Int, user_ctx: Int = 0):
+    """Registers the non-blocking per-vsync tick callback (`def(Float64, Int) thin abi("C") -> None`)
+    invoked by `@export("flint_ios_tick")` from `FlintViewController`'s `CADisplayLink`."""
+    _ib_store(_IB_TICK_FN, Int64(fn_ptr))
+    _ib_store(_IB_TICK_CTX, Int64(user_ctx))
+
+
+def ios_metal_layer_ptr() -> UInt64:
+    """Returns the host `CAMetalLayer*` published by `flint_ios_main` (or 0)."""
+    return UInt64(_ib_load(_IB_METAL_LAYER_PTR))
+
+
+def ios_display_link_ticks() -> Int:
+    """Returns the monotonic `CADisplayLink` tick count recorded in the iOS bridge."""
+    return Int(_ib_load(_IB_DISPLAY_LINK_TICKS))
+
+
+@export("flint_ios_main")
+def flint_ios_main(metal_layer_ptr: UInt64) abi("C"):
+    """Non-blocking C-ABI host entry invoked by `FlintViewController.viewDidAppear` with the
+    backing `CAMetalLayer*`. Publishes the Metal layer into the lock-free bridge and runs any
+    registered `register_ios_main_entry` setup callback without blocking UIKit's main thread."""
+    if metal_layer_ptr != 0:
+        _ib_store(_IB_METAL_LAYER_PTR, Int64(metal_layer_ptr))
+    _ib_store(_IB_DID_FINISH_LAUNCHING, Int64(1))
+    _ib_push_lifecycle(LIFECYCLE_SURFACE_RESTORED)
+    var entry_fn = Int(_ib_load(_IB_MAIN_ENTRY_FN))
+    if entry_fn != 0:
+        _ib_store(_IB_MAIN_ENTRY_INVOKED, _ib_load(_IB_MAIN_ENTRY_INVOKED) + Int64(1))
+        var ctx = Int(_ib_load(_IB_MAIN_ENTRY_CTX))
+        if ctx == 0:
+            ctx = Int(metal_layer_ptr)
+        comptime IosMainFn = def(Int) thin abi("C") -> None
+        Pointer(to=entry_fn).unsafe_bitcast[IosMainFn]()[unsafe_offset=0](ctx)
+
+
+@export("flint_ios_tick")
+def flint_ios_tick(timestamp_sec: Float64) abi("C"):
+    """Non-blocking per-vsync C-ABI callback invoked from `CADisplayLink` via `WeakDisplayLinkProxy`."""
+    _ib_store(_IB_DISPLAY_LINK_TICKS, _ib_load(_IB_DISPLAY_LINK_TICKS) + Int64(1))
+    var ts_ns = Int64(timestamp_sec * 1_000_000_000.0) if timestamp_sec > Float64(0.0) else Int64(0)
+    _ib_store(_IB_LAST_TICK_NS, ts_ns)
+    var tick_fn = Int(_ib_load(_IB_TICK_FN))
+    if tick_fn != 0:
+        var ctx = Int(_ib_load(_IB_TICK_CTX))
+        comptime IosTickFn = def(Float64, Int) thin abi("C") -> None
+        Pointer(to=tick_fn).unsafe_bitcast[IosTickFn]()[unsafe_offset=0](timestamp_sec, ctx)
+
+
+@export("flint_ios_on_drawable_resize")
+def flint_ios_on_drawable_resize(width_px: Int32, height_px: Int32, scale: Float32) abi("C"):
+    """C-ABI hook for `FlintMetalHostView.onDrawableResize` (`CAMetalLayer.drawableSize` & scale)."""
+    var w = max(1, Int(width_px))
+    var h = max(1, Int(height_px))
+    var sc = max(Float32(1.0), min(Float32(4.0), scale))
+    _ib_store(_IB_DRAWABLE_W, Int64(w))
+    _ib_store(_IB_DRAWABLE_H, Int64(h))
+    _ib_store(_IB_BACKING_SCALE_X1000, Int64(Int(sc * Float32(1000.0) + Float32(0.5))))
+    _ib_store(_IB_DRAWABLE_DIRTY, Int64(1))
+    _ib_push_lifecycle(LIFECYCLE_SURFACE_RESTORED, 1)
+
+
+@export("flint_ios_on_ime_text_commit")
+def flint_ios_on_ime_text_commit(utf8_ptr: UInt64, byte_len: Int32) abi("C"):
+    """C-ABI hook for `FlintMetalHostView.onTextCommit` UTF-8 text delivery."""
+    if utf8_ptr == 0:
+        return
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(utf8_ptr))
+    if byte_len >= Int32(0):
+        var n = min(_IB_KEY_RING_CAP, Int(byte_len))
+        for i in range(n):
+            _ib_push_key_byte(p[unsafe_offset=i])
+    else:
+        for i in range(_IB_KEY_RING_CAP):
+            var b = p[unsafe_offset=i]
+            if b == UInt8(0):
+                break
+            _ib_push_key_byte(b)
+
+
+@export("flint_ios_on_ime_delete_backward")
+def flint_ios_on_ime_delete_backward(count: Int32) abi("C"):
+    """C-ABI hook for `FlintMetalHostView.onDeleteBackward` backspace events."""
+    var n = Int(count)
+    if n <= 0:
+        return
+    _ib_store(_IB_KEY_DELETE_COUNT, _ib_load(_IB_KEY_DELETE_COUNT) + Int64(n))
+
+
+@export("flint_ios_on_keyboard_height")
+def flint_ios_on_keyboard_height(height_px: Float32, visible: Int32) abi("C"):
+    """C-ABI hook for `FlintViewController.handleKeyboardFrameChange` soft-keyboard height (px)."""
+    ios_record_keyboard_frame_px(height_px, visible != Int32(0))
+
+
+@export("flint_ios_on_audio_interruption")
+def flint_ios_on_audio_interruption(began: Int32, should_resume: Int32) abi("C"):
+    """C-ABI hook for `FlintViewController.handleAudioSessionInterruption` (`began` + `.shouldResume`)."""
+    _ib_store(_IB_AUDIO_INTERRUPT_COUNT, _ib_load(_IB_AUDIO_INTERRUPT_COUNT) + Int64(1))
+    if began != Int32(0):
+        _ib_store(_IB_AUDIO_INTERRUPTED, Int64(1))
+        _ib_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, AUDIO_INTERRUPTION_BEGAN)
+    else:
+        _ib_store(_IB_AUDIO_INTERRUPTED, Int64(0))
+        var flag = AUDIO_INTERRUPTION_ENDED if should_resume != Int32(0) else AUDIO_INTERRUPTION_ENDED_NO_RESUME
+        _ib_push_lifecycle(LIFECYCLE_AUDIO_INTERRUPTION, flag)
 
 
 def _ib_push_key_byte(b: UInt8):
@@ -1298,6 +1413,24 @@ struct IosWindow(WindowBackend):
             self.pending_delete_backwards += dels
             _ib_store(_IB_KEY_DELETE_COUNT, Int64(0))
         self.display_link_ticks = Int(_ib_load(_IB_DISPLAY_LINK_TICKS))
+        var host_layer = UInt64(_ib_load(_IB_METAL_LAYER_PTR))
+        if host_layer != 0 and self.contract.ca_metal_layer_ptr == 0:
+            self.contract.ca_metal_layer_ptr = host_layer
+        if _ib_load(_IB_DRAWABLE_DIRTY) != Int64(0):
+            _ib_store(_IB_DRAWABLE_DIRTY, Int64(0))
+            var dw = Int(_ib_load(_IB_DRAWABLE_W))
+            var dh = Int(_ib_load(_IB_DRAWABLE_H))
+            var sc_milli = Int(_ib_load(_IB_BACKING_SCALE_X1000))
+            var sc = max(Float32(1.0), min(Float32(4.0), Float32(sc_milli) / Float32(1000.0))) if sc_milli >= 1000 else self.backing_scale
+            if dw > 0 and dh > 0:
+                if dw != self.width or dh != self.height or abs(sc - self.backing_scale) > Float32(1.0e-3):
+                    self.width = dw
+                    self.height = dh
+                    self.backing_scale = sc
+                    self.scale_factor = sc
+                    self.contract.backing_scale = sc
+                    self.swapchain_recreate_needed = True
+                    self.resize_event_count += 1
         if _ib_load(_IB_KB_FRAME_NOTIFIED) != Int64(0):
             var kb_h_px = Float32(_ib_load(_IB_KB_HEIGHT_PX_X1000)) / Float32(1000.0)
             var kb_vis = _ib_load(_IB_VKB_VISIBLE) != Int64(0) and kb_h_px > Float32(0.0)

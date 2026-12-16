@@ -229,6 +229,9 @@ struct VariationAxis(Copyable, ImplicitlyCopyable, Movable):
         self.maximum = maximum
 
 
+comptime MAX_COLR_LAYERS: Int = 256
+
+
 @fieldwise_init
 struct ColorGlyphLayer(Copyable, ImplicitlyCopyable, Movable):
     """One paint layer decoded from OpenType `COLR` v0 + `CPAL` color emoji tables."""
@@ -372,8 +375,9 @@ def parse_colr_cpal_layers(
         return out^
     if UInt64(first + count) * UInt64(4) > clen_u - layer_rel_u:
         return out^
+    var emit_count = min(count, MAX_COLR_LAYERS)
     var layer_rel = Int(layer_rel_u)
-    for i in range(count):
+    for i in range(emit_count):
         var l_off = colr_off + layer_rel + (first + i) * 4
         var lgid = _ttf_u16_at(colr_data, l_off)
         var p_entry = _ttf_u16_at(colr_data, l_off + 2)

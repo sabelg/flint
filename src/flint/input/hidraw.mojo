@@ -698,9 +698,9 @@ def _encode_dualsense_trigger_block(mut pkt: List[UInt8], off: Int, fx: DualSens
         pkt[off + 3] = UInt8(max(1, min(255, Int(_ds_clamp01(fx.force) * Float32(255.0) + Float32(0.5)))))
     elif fx.mode == DS_TRIG_MODE_VIBRATION:
         var freq = max(Float32(1.0), min(Float32(255.0), fx.frequency_hz if isfinite(fx.frequency_hz) else Float32(20.0)))
-        pkt[off + 1] = _ds_u8_pos(fx.start_pos)
+        pkt[off + 1] = UInt8(Int(freq + Float32(0.5)))
         pkt[off + 2] = UInt8(max(1, min(255, Int(_ds_clamp01(fx.force) * Float32(255.0) + Float32(0.5)))))
-        pkt[off + 3] = UInt8(Int(freq + Float32(0.5)))
+        pkt[off + 3] = _ds_u8_pos(fx.start_pos)
     elif fx.mode == DS_TRIG_MODE_SLOPE_FEEDBACK:
         var z0 = _ds_zone9(fx.start_pos)
         var z1 = max(z0, _ds_zone9(fx.end_pos))
@@ -721,7 +721,7 @@ def _encode_dualsense_trigger_block(mut pkt: List[UInt8], off: Int, fx: DualSens
         pkt[off + 5] = UInt8((packed_forces >> UInt32(16)) & UInt32(0xFF))
         pkt[off + 6] = UInt8((packed_forces >> UInt32(24)) & UInt32(0xFF))
     elif fx.mode == DS_TRIG_MODE_BOW:
-        var z0 = _ds_zone9(fx.start_pos)
+        var z0 = min(8, _ds_zone9(fx.start_pos))
         var z1 = min(9, max(z0 + 1, _ds_zone9(fx.end_pos)))
         var mask = (UInt16(1) << UInt16(z0)) | (UInt16(1) << UInt16(z1))
         var f3 = max(1, _ds_strength7(fx.force))
@@ -730,7 +730,7 @@ def _encode_dualsense_trigger_block(mut pkt: List[UInt8], off: Int, fx: DualSens
         pkt[off + 2] = UInt8((mask >> UInt16(8)) & UInt16(0x03))
         pkt[off + 3] = UInt8((f3 & 0x07) | ((snap3 & 0x07) << 3))
     elif fx.mode == DS_TRIG_MODE_GALLOP:
-        var z0 = _ds_zone9(fx.start_pos)
+        var z0 = min(8, _ds_zone9(fx.start_pos))
         var z1 = min(9, max(z0 + 1, _ds_zone9(fx.end_pos)))
         var mask = (UInt16(1) << UInt16(z0)) | (UInt16(1) << UInt16(z1))
         var foot1 = max(0, min(7, Int(_ds_clamp01(fx.first_foot) * Float32(7.0) + Float32(0.5))))
@@ -776,7 +776,7 @@ def pack_dualsense_adaptive_triggers_report(
         pkt[base + 8] = min(UInt8(2), leds.mute_led_mode)
     if leds.enable_lightbar:
         flag1 |= DS_FLAG1_LIGHTBAR
-        pkt[base + 38] = UInt8(0x01)
+        pkt[base + 38] = UInt8(0x03)
         pkt[base + 41] = UInt8(0x02)
         pkt[base + 42] = min(UInt8(2), leds.lightbar_brightness)
         pkt[base + 44] = leds.r
@@ -826,24 +826,30 @@ def frame_dualsense_hid_report(
 ) -> List[UInt8]:
     """Normalizes and frames a DualSense HID output report for Linux `hidraw` (`write`),
     Windows `hid.dll` (`WriteFile` / `HidD_SetOutputReport`), or macOS `IOHIDManager`
-    (`IOHIDDeviceSetReport`), enforcing exact 48B USB / 78B BT sizing and valid BT CRC-32."""
+    (`IOHIDDeviceSetReport`), shifting the 47-byte common payload cleanly between USB (`0x02`,
+    offset 1) and Bluetooth (`0x31`, offset 2) framing and recomputing BT CRC-32."""
     _ = transport
     var target_len = 78 if bluetooth else 48
     var out = List[UInt8](length=target_len, fill=0)
-    var n = min(len(report), target_len)
-    for i in range(n):
-        out[i] = report[i]
+    var is_src_bt = len(report) > 0 and report[0] == UInt8(0x31)
+    var src_base = 2 if is_src_bt else 1
+    var dst_base = 2 if bluetooth else 1
     if bluetooth:
         out[0] = UInt8(0x31)
-        if out[1] == UInt8(0x00):
-            out[1] = UInt8(0x02)
+        out[1] = report[1] if (is_src_bt and len(report) > 1 and report[1] != UInt8(0x00)) else UInt8(0x02)
+    else:
+        out[0] = UInt8(0x02)
+    var max_src = max(0, len(report) - src_base)
+    var max_dst = (74 if bluetooth else 48) - dst_base
+    var copy_len = min(47, min(max_src, max_dst))
+    for i in range(copy_len):
+        out[dst_base + i] = report[src_base + i]
+    if bluetooth:
         var crc = dualsense_bt_crc32(out, 74)
         out[74] = UInt8(crc & UInt32(0xFF))
         out[75] = UInt8((crc >> UInt32(8)) & UInt32(0xFF))
         out[76] = UInt8((crc >> UInt32(16)) & UInt32(0xFF))
         out[77] = UInt8((crc >> UInt32(24)) & UInt32(0xFF))
-    else:
-        out[0] = UInt8(0x02)
     return out^
 
 

@@ -7,9 +7,28 @@ import UIKit
 /// `FlintIosMetalView` responders and MoltenVK `VK_EXT_metal_surface`).
 ///
 /// The compiled Pure-Mojo static/dynamic engine library exposes the ObjC runtime bridge
-/// (`FlintIosAppDelegate`, `FlintIosMetalView`) and C entry symbol `flint_ios_main`.
+/// (`FlintIosAppDelegate`, `FlintIosMetalView`) and non-blocking C-ABI hooks (`flint_ios_main`,
+/// `flint_ios_tick`, drawable resize, IME, keyboard height, and audio interruption).
 @_silgen_name("flint_ios_main")
 private func flint_ios_main(_ metalLayerPtr: UnsafeMutableRawPointer?)
+
+@_silgen_name("flint_ios_tick")
+private func flint_ios_tick(_ timestampSec: Double)
+
+@_silgen_name("flint_ios_on_drawable_resize")
+private func flint_ios_on_drawable_resize(_ widthPx: Int32, _ heightPx: Int32, _ scale: Float)
+
+@_silgen_name("flint_ios_on_ime_text_commit")
+private func flint_ios_on_ime_text_commit(_ utf8Ptr: UnsafePointer<UInt8>?, _ byteLen: Int32)
+
+@_silgen_name("flint_ios_on_ime_delete_backward")
+private func flint_ios_on_ime_delete_backward(_ count: Int32)
+
+@_silgen_name("flint_ios_on_keyboard_height")
+private func flint_ios_on_keyboard_height(_ heightPx: Float, _ visible: Int32)
+
+@_silgen_name("flint_ios_on_audio_interruption")
+private func flint_ios_on_audio_interruption(_ began: Int32, _ shouldResume: Int32)
 
 // MARK: - FlintMetalHostView (`CAMetalLayer` + `UIKeyInput` + `UITextInput`)
 
@@ -93,16 +112,56 @@ final class FlintMetalHostView: UIView, UIKeyInput, UITextInput {
         return true
     }
 
+    private func replaceUtf16Range(_ lo: Int, _ hi: Int, with replacement: String) -> Int {
+        let utf16 = backingText.utf16
+        let count = utf16.count
+        let clampedLo = max(0, min(count, lo))
+        let clampedHi = max(clampedLo, min(count, hi))
+        let startIdx = utf16.index(utf16.startIndex, offsetBy: clampedLo)
+        let endIdx = utf16.index(utf16.startIndex, offsetBy: clampedHi)
+        let prefix = String(utf16[utf16.startIndex..<startIdx]) ?? ""
+        let suffix = String(utf16[endIdx..<utf16.endIndex]) ?? ""
+        backingText = prefix + replacement + suffix
+        return clampedLo + replacement.utf16.count
+    }
+
     func insertText(_ text: String) {
-        backingText.append(text)
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
+        let target = markedTextRangeStorage ?? selectedTextRangeStorage
+        let newCaret = replaceUtf16Range(target.startOffset, target.endOffset, with: text)
         markedTextRangeStorage = nil
+        selectedTextRangeStorage = FlintTextRange(startOffset: newCaret, endOffset: newCaret)
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
         onTextCommit?(text)
     }
 
     func deleteBackward() {
-        if !backingText.isEmpty {
-            backingText.removeLast()
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
+        let count = backingText.utf16.count
+        let lo = max(0, min(count, selectedTextRangeStorage.startOffset))
+        let hi = max(lo, min(count, selectedTextRangeStorage.endOffset))
+        if hi > lo {
+            let newCaret = replaceUtf16Range(lo, hi, with: "")
+            selectedTextRangeStorage = FlintTextRange(startOffset: newCaret, endOffset: newCaret)
+        } else if lo > 0 {
+            let utf16 = backingText.utf16
+            let endIdx = utf16.index(utf16.startIndex, offsetBy: lo)
+            let prefix = String(utf16[utf16.startIndex..<endIdx]) ?? ""
+            let suffix = String(utf16[endIdx..<utf16.endIndex]) ?? ""
+            var trimmed = prefix
+            if !trimmed.isEmpty {
+                trimmed.removeLast()
+            }
+            backingText = trimmed + suffix
+            let newCaret = trimmed.utf16.count
+            selectedTextRangeStorage = FlintTextRange(startOffset: newCaret, endOffset: newCaret)
         }
+        markedTextRangeStorage = nil
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
         onDeleteBackward?()
     }
 
@@ -115,7 +174,12 @@ final class FlintMetalHostView: UIView, UIKeyInput, UITextInput {
         get { selectedTextRangeStorage }
         set {
             if let r = newValue as? FlintTextRange {
-                selectedTextRangeStorage = r
+                let count = backingText.utf16.count
+                let lo = max(0, min(count, r.startOffset))
+                let hi = max(lo, min(count, r.endOffset))
+                inputDelegate?.selectionWillChange(self)
+                selectedTextRangeStorage = FlintTextRange(startOffset: lo, endOffset: hi)
+                inputDelegate?.selectionDidChange(self)
             }
         }
     }
@@ -134,22 +198,49 @@ final class FlintMetalHostView: UIView, UIKeyInput, UITextInput {
     }
 
     func replace(_ range: UITextRange, withText text: String) {
-        backingText = text
+        guard let r = range as? FlintTextRange else { return }
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
+        let newCaret = replaceUtf16Range(r.startOffset, r.endOffset, with: text)
+        markedTextRangeStorage = nil
+        selectedTextRangeStorage = FlintTextRange(startOffset: newCaret, endOffset: newCaret)
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
         onTextCommit?(text)
     }
 
     func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
         let text = markedText ?? ""
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
+        let target = markedTextRangeStorage ?? selectedTextRangeStorage
+        let startOffset = max(0, min(backingText.utf16.count, target.startOffset))
+        let endOffset = replaceUtf16Range(target.startOffset, target.endOffset, with: text)
         if text.isEmpty {
             markedTextRangeStorage = nil
+            selectedTextRangeStorage = FlintTextRange(startOffset: startOffset, endOffset: startOffset)
         } else {
-            markedTextRangeStorage = FlintTextRange(startOffset: 0, endOffset: text.utf16.count)
+            markedTextRangeStorage = FlintTextRange(startOffset: startOffset, endOffset: endOffset)
+            let textLen = text.utf16.count
+            let selLoc = selectedRange.location == NSNotFound ? textLen : max(0, min(textLen, selectedRange.location))
+            let selEnd = max(selLoc, min(textLen, selLoc + selectedRange.length))
+            selectedTextRangeStorage = FlintTextRange(startOffset: startOffset + selLoc, endOffset: startOffset + selEnd)
         }
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
         onMarkedTextChanged?(text, selectedRange)
     }
 
     func unmarkText() {
+        inputDelegate?.selectionWillChange(self)
+        inputDelegate?.textWillChange(self)
         markedTextRangeStorage = nil
+        let count = backingText.utf16.count
+        let lo = max(0, min(count, selectedTextRangeStorage.startOffset))
+        let hi = max(lo, min(count, selectedTextRangeStorage.endOffset))
+        selectedTextRangeStorage = FlintTextRange(startOffset: lo, endOffset: hi)
+        inputDelegate?.textDidChange(self)
+        inputDelegate?.selectionDidChange(self)
         onMarkedTextChanged?("", NSRange(location: 0, length: 0))
     }
 
@@ -251,6 +342,21 @@ private final class FlintTextRange: UITextRange {
     override var isEmpty: Bool { startOffset == endOffset }
 }
 
+// MARK: - Weak DisplayLink Proxy (breaks CADisplayLink -> target strong retain cycle)
+
+private final class WeakDisplayLinkProxy: NSObject {
+    weak var target: FlintViewController?
+
+    init(target: FlintViewController) {
+        self.target = target
+        super.init()
+    }
+
+    @objc func onTick(_ link: CADisplayLink) {
+        target?.onDisplayLinkTick(link)
+    }
+}
+
 // MARK: - FlintViewController (`CADisplayLink` ProMotion + Keyboard + `AVAudioSession` Interruption)
 
 final class FlintViewController: UIViewController {
@@ -275,8 +381,14 @@ final class FlintViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        wireMetalViewCallbacks()
         configureAudioSession()
         registerNotifications()
+        startDisplayLink()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
         startDisplayLink()
     }
 
@@ -290,14 +402,37 @@ final class FlintViewController: UIViewController {
         }
     }
 
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        stopDisplayLink()
+    }
+
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         metalView.syncDrawableSize()
     }
 
     deinit {
-        displayLink?.invalidate()
+        stopDisplayLink()
         NotificationCenter.default.removeObserver(self)
+    }
+
+    private func wireMetalViewCallbacks() {
+        metalView.onDrawableResize = { drawableSize, scale in
+            let w = Int32(max(1.0, drawableSize.width.rounded()))
+            let h = Int32(max(1.0, drawableSize.height.rounded()))
+            flint_ios_on_drawable_resize(w, h, Float(scale))
+        }
+        metalView.onTextCommit = { text in
+            let utf8 = Array(text.utf8)
+            guard !utf8.isEmpty else { return }
+            utf8.withUnsafeBufferPointer { buf in
+                flint_ios_on_ime_text_commit(buf.baseAddress, Int32(buf.count))
+            }
+        }
+        metalView.onDeleteBackward = {
+            flint_ios_on_ime_delete_backward(1)
+        }
     }
 
     private func configureAudioSession() {
@@ -327,7 +462,9 @@ final class FlintViewController: UIViewController {
     }
 
     private func startDisplayLink() {
-        let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick(_:)))
+        guard displayLink == nil else { return }
+        let proxy = WeakDisplayLinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.onTick(_:)))
         if #available(iOS 15.0, *) {
             let maxFps = Float(UIScreen.main.maximumFramesPerSecond)
             link.preferredFrameRateRange = CAFrameRateRange(
@@ -342,8 +479,14 @@ final class FlintViewController: UIViewController {
         displayLink = link
     }
 
-    @objc private func onDisplayLinkTick(_ link: CADisplayLink) {
-        _ = link.timestamp
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    fileprivate func onDisplayLinkTick(_ link: CADisplayLink) {
+        guard engineBooted else { return }
+        flint_ios_tick(link.timestamp)
     }
 
     @objc private func handleAudioSessionInterruption(_ notification: Notification) {
@@ -357,8 +500,15 @@ final class FlintViewController: UIViewController {
         switch type {
         case .began:
             try? session.setActive(false)
+            flint_ios_on_audio_interruption(1, 0)
         case .ended:
-            try? session.setActive(true)
+            let rawOpts = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: rawOpts)
+            let shouldResume = options.contains(.shouldResume)
+            if shouldResume {
+                try? session.setActive(true)
+            }
+            flint_ios_on_audio_interruption(0, shouldResume ? 1 : 0)
         @unknown default:
             break
         }
@@ -371,7 +521,8 @@ final class FlintViewController: UIViewController {
         else { return }
         let kbFrame = frameValue.cgRectValue
         let intersection = view.bounds.intersection(view.convert(kbFrame, from: nil))
-        _ = intersection.height * metalView.contentScaleFactor
+        let heightPx = Float(max(0.0, intersection.height * metalView.contentScaleFactor))
+        flint_ios_on_keyboard_height(heightPx, heightPx > 0.5 ? 1 : 0)
     }
 }
 

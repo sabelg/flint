@@ -1699,8 +1699,6 @@ struct UiContext(Movable, FocusableUi):
         # Sync single-context `GlassStage` idle-sleep scheduler with settled spring state
         self.glass_stage.anim_mode = self.animator.mode
         _ = self.glass_stage.sync_activity(self.glass_any_unsettled, False)
-        if self.focused_id != 0:
-            _ = self.a11y_tree.set_focus(self.focused_id)
 
         # Frame-epoch GC for unused `cached_rects`, `cached_scroll_rects`, and `state_map` entries
         var sweep_stride = max(UInt64(1), min(UInt64(30), self.gc_stale_frames))
@@ -1855,13 +1853,23 @@ struct UiContext(Movable, FocusableUi):
                     break
         if prev_focused_text_id != 0 and resolved_text_id == 0 and self.focused_id == prev_focused_text_id:
             self.focused_id = 0
-        self._focused_text_id = resolved_text_id
+        if self.focused_id != 0:
+            ref active_ring = self.modal_focusables if modal_was_open else self.bg_focusables
+            var in_active = False
+            for ai in range(len(active_ring)):
+                if active_ring[ai] == self.focused_id:
+                    in_active = True
+                    break
+            if not in_active:
+                self.focused_id = 0
+        self._focused_text_id = resolved_text_id if self.focused_id != 0 else UInt64(0)
         if self.focused_id == 0:
             self.focused_label = ""
         else:
             var fl_opt = self._focus_labels.get(self.focused_id)
             if fl_opt:
                 self.focused_label = fl_opt.value()
+        _ = self.a11y_tree.set_focus(self.focused_id)
 
         # Flush deferred modal overlay command list on top of all background widgets (outer before inner!)
         if len(self._modal_layer_slots) > 0:
@@ -2175,11 +2183,13 @@ struct UiContext(Movable, FocusableUi):
         if self.ime_active and self.ime_widget_id != 0 and self.ime_widget_id != wid:
             self.cancel_ime()
         self.focused_id = wid
-        var fl_opt = self._focus_labels.get(wid)
-        if fl_opt:
-            self.focused_label = fl_opt.value()
-        if wid != 0:
-            _ = self.a11y_tree.set_focus(wid)
+        if wid == 0:
+            self.focused_label = ""
+        else:
+            var fl_opt = self._focus_labels.get(wid)
+            if fl_opt:
+                self.focused_label = fl_opt.value()
+        _ = self.a11y_tree.set_focus(wid)
 
     def _register_focusable(mut self, wid: UInt64, allow_auto_focus: Bool = True):
         if wid == self.ime_widget_id:
@@ -3589,7 +3599,7 @@ struct UiContext(Movable, FocusableUi):
             self.draw_list.add_line(bx + box_sz * Float32(0.44), by + box_sz * Float32(0.76), bx + box_sz * Float32(0.80), by + box_sz * Float32(0.24), 2.2, pack_rgba8(255, 255, 255, 255))
 
         self._draw_text(label_text, bx + box_sz + Float32(8.0), r.y + Float32(3.0), self.theme.font_size, self.theme.text_primary)
-        self._emit_a11y_node(wid, A11Y_ROLE_CHECKBOX, label_text if label_text.byte_length() > 0 else id, r, checked=checked)
+        self._emit_a11y_node(wid, A11Y_ROLE_CHECKBOX, label_text if label_text.byte_length() > 0 else id, r, checked=checked, disabled=self.is_disabled())
         return toggled
 
     def slider_float(
@@ -3671,7 +3681,7 @@ struct UiContext(Movable, FocusableUi):
             self.draw_list.add_rect(track.x + Float32(2.0), track.y + Float32(2.0), max(Float32(2.0), (track.w - Float32(4.0)) * norm), track.h - Float32(4.0), self.theme.accent, self.theme.corner_radius - Float32(1.0))
         self.draw_list.add_circle(track.x + track.w * norm, track.center_y(), Float32(6.0), pack_rgba8(245, 248, 255, 255), 1.5, self.theme.accent)
         self._draw_text(label_text, track.right() + Float32(8.0), r.y + Float32(3.0), self.theme.font_size, self.theme.text_primary)
-        self._emit_a11y_node(wid, A11Y_ROLE_SLIDER, label_text if label_text.byte_length() > 0 else id, r, value=format_float2(value))
+        self._emit_a11y_node(wid, A11Y_ROLE_SLIDER, label_text if label_text.byte_length() > 0 else id, r, value=format_float2(value), disabled=self.is_disabled())
         return changed
 
     def drag_float3(
@@ -5310,7 +5320,7 @@ struct UiContext(Movable, FocusableUi):
                     self.draw_list.add_line(caret_x, r.y + Float32(4.0), caret_x, r.bottom() - Float32(4.0), 1.5, self.theme.focus_ring)
 
         self.draw_list.pop_clip()
-        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text)
+        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text, disabled=self.is_disabled())
         return edited
 
     @staticmethod
@@ -5843,7 +5853,7 @@ struct UiContext(Movable, FocusableUi):
                     self.draw_list.add_line(cx, cy0, cx, cy0 + line_h - Float32(2.0), Float32(1.6), self.theme.focus_ring)
 
         self.draw_list.pop_clip()
-        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text)
+        self._emit_a11y_node(wid, A11Y_ROLE_TEXT_INPUT, id if id.byte_length() > 0 else placeholder, r, value=text, disabled=self.is_disabled())
         return edited
 
     # ---- Tree Outliner (with < 0.1 ms 100k-item Offscreen Subtree Culling) ----

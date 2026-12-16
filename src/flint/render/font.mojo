@@ -42,6 +42,7 @@ comptime GLYPH_TABLE: Int = 0x2700  # codepoints below this are looked up direct
 comptime FALLBACK_CODEPOINT: Int = 63  # '?'
 comptime DYNAMIC_ROWS: Int = 256       # atlas rows of the dynamic page
 comptime COLOR_ATLAS_ROWS: Int = 256   # default height of dedicated COLR/CPAL RGBA8 atlas
+comptime MAX_COLR_LAYERS: Int = 256    # upper bound on composited COLR v0 layers per glyph
 
 
 struct ColorGlyphBitmap(Copyable, Movable):
@@ -341,6 +342,7 @@ struct SdfFont(Copyable, Movable):
         self.dirty_y1 = self.atlas_height
         self.atlas_version = 1
         self.valid = True
+        self.flush_color_atlas()
         self._shaper_epoch += 1
         self.sync_shaper()
         return True
@@ -380,6 +382,7 @@ struct SdfFont(Copyable, Movable):
         self.source = font^
         self.has_source = True
         self._ensure_dynamic_page()
+        self.flush_color_atlas()
         self._shaper_epoch += 1
         self.sync_shaper()
         return True
@@ -498,6 +501,7 @@ struct SdfFont(Copyable, Movable):
         self.fallback_scales.clear()
         if self.valid and self.baked_height > 0:
             self.flush()
+        self.flush_color_atlas()
         self._shaper_epoch += 1
         self.sync_shaper()
 
@@ -644,6 +648,7 @@ struct SdfFont(Copyable, Movable):
         self.source = font^
         self.has_source = True
         self._ensure_dynamic_page()
+        self.flush_color_atlas()
         self._shaper_epoch += 1
         self.sync_shaper()
         return True
@@ -1020,9 +1025,31 @@ struct SdfFont(Copyable, Movable):
 
     @staticmethod
     @always_inline
-    def _color_cache_key(codepoint: Int, palette_idx: Int) -> Int:
-        var p = max(0, palette_idx)
-        return (p << 24) | (codepoint & 0xFFFFFF)
+    def _color_cache_key(
+        codepoint: Int,
+        palette_idx: Int,
+        fg_r: UInt8 = 255,
+        fg_g: UInt8 = 255,
+        fg_b: UInt8 = 255,
+        fg_a: UInt8 = 255,
+    ) -> Int:
+        var p = max(0, min(0xFFFF, palette_idx))
+        var fg = (
+            UInt64(fg_r)
+            | (UInt64(fg_g) << UInt64(8))
+            | (UInt64(fg_b) << UInt64(16))
+            | (UInt64(fg_a) << UInt64(24))
+        )
+        var h = UInt64(0xCBF29CE484222325)
+        h = Self._mix_key(h, UInt64(codepoint & 0xFFFFFF))
+        h = Self._mix_key(h, UInt64(p))
+        h = Self._mix_key(h, fg)
+        h ^= h >> UInt64(30)
+        h *= UInt64(0xBF58476D1CE4E5B9)
+        h ^= h >> UInt64(27)
+        h *= UInt64(0x94D049BB133111EB)
+        h ^= h >> UInt64(31)
+        return Int(h)
 
     def _ensure_color_atlas(mut self):
         if self.color_atlas_width > 0 and self.color_atlas_height > 0 and len(self.color_atlas_rgba8) > 0:
@@ -1064,9 +1091,20 @@ struct SdfFont(Copyable, Movable):
             return self.fallbacks[fi - 1].has_color_glyph(gid)
         return False
 
-    def color_glyph_index(self, codepoint: Int, palette_idx: Int = 0) -> Int:
-        """Returns the cached index into `self.color_glyphs` for `(codepoint, palette_idx)`, or `-1`."""
-        var key = Self._color_cache_key(codepoint, palette_idx)
+    def color_glyph_index(
+        self,
+        codepoint: Int,
+        palette_idx: Int = 0,
+        fg_r: UInt8 = 255,
+        fg_g: UInt8 = 255,
+        fg_b: UInt8 = 255,
+        fg_a: UInt8 = 255,
+    ) -> Int:
+        """Returns the cached index into `self.color_glyphs` for `(codepoint, palette_idx, fg_rgba)`, or `-1`."""
+        if codepoint < 0:
+            return -1
+        var pal = max(0, min(0xFFFF, palette_idx))
+        var key = Self._color_cache_key(codepoint, pal, fg_r, fg_g, fg_b, fg_a)
         var found = self.color_glyph_map.get(key)
         if found:
             return found.value()
@@ -1089,18 +1127,24 @@ struct SdfFont(Copyable, Movable):
         out.glyph_id = base_gid
         if len(layers) == 0 or not font.valid:
             return out^
-        var bpx = max(8, Int(self.bake_px)) if (isfinite(self.bake_px) and self.bake_px > Float32(0.0)) else 44
+        var n_layers = min(len(layers), MAX_COLR_LAYERS)
+        var bpx_f = (
+            max(Float32(8.0), min(Float32(512.0), self.bake_px))
+            if (isfinite(self.bake_px) and self.bake_px > Float32(0.0))
+            else Float32(44.0)
+        )
+        var bpx = Int(bpx_f)
         var scale = (Float32(bpx) / Float32(max(1, font.units_per_em))) * metric_scale
         out.advance = font.advance(base_gid) * scale if isfinite(scale) else Float32(0.0)
         comptime LAYER_SPREAD: Int = 2
 
-        var baked_layers = List[BakedGlyph](capacity=len(layers))
+        var baked_layers = List[BakedGlyph](capacity=n_layers)
         var has_ink = False
         var ux0 = 1 << 28
         var uy0 = 1 << 28
         var ux1 = -(1 << 28)
         var uy1 = -(1 << 28)
-        for li in range(len(layers)):
+        for li in range(n_layers):
             var bg = bake_glyph_id(font, layers[li].glyph_id, bpx, LAYER_SPREAD, 0, metric_scale, 1)
             if bg.w > 0 and bg.h > 0:
                 var lx0 = Int(floor(bg.xoff))
@@ -1121,12 +1165,15 @@ struct SdfFont(Copyable, Movable):
 
         var uw = ux1 - ux0
         var uh = uy1 - uy0
-        if uw <= 0 or uh <= 0 or uw > 512 or uh > 512:
+        var eff_cw = self.color_atlas_width if self.color_atlas_width > 0 else max(256, self.atlas_width)
+        var eff_ch = self.color_atlas_height if self.color_atlas_height > 0 else COLOR_ATLAS_ROWS
+        var max_dim = min(512, min(eff_cw, eff_ch))
+        if uw <= 0 or uh <= 0 or uw > max_dim or uh > max_dim:
             return out^
 
         var acc = List[Float32](length=uw * uh * 4, fill=Float32(0.0))
         var spread_scale = Float32(LAYER_SPREAD) / Float32(127.0)
-        for li in range(len(layers)):
+        for li in range(n_layers):
             ref bg = baked_layers[li]
             if bg.w <= 0 or bg.h <= 0 or len(bg.pixels) < bg.w * bg.h:
                 continue
@@ -1212,15 +1259,20 @@ struct SdfFont(Copyable, Movable):
         """Ensures `codepoint`'s `COLR`/`CPAL` color glyph is rasterized and packed into
         `self.color_atlas_rgba8`, updating dirty-row tracking. Returns index into `self.color_glyphs`
         or `-1` if `codepoint` is not a color glyph."""
-        var existing = self.color_glyph_index(codepoint, palette_idx)
+        if codepoint < 0:
+            return -1
+        var pal = max(0, min(0xFFFF, palette_idx))
+        var existing = self.color_glyph_index(codepoint, pal, fg_r, fg_g, fg_b, fg_a)
         if existing >= 0:
             if existing < len(self.color_glyphs):
                 self.color_glyphs[existing].last_used_frame = self.frame_counter
             return existing
-        var bmp = self.bake_color_glyph_rgba(codepoint, palette_idx, fg_r, fg_g, fg_b, fg_a)
+        var bmp = self.bake_color_glyph_rgba(codepoint, pal, fg_r, fg_g, fg_b, fg_a)
         if bmp.w <= 0 or bmp.h <= 0 or len(bmp.rgba8) < bmp.w * bmp.h * 4:
             return -1
         self._ensure_color_atlas()
+        if bmp.w > self.color_atlas_width or bmp.h > self.color_atlas_height:
+            return -1
         var spot = self.color_packer.place(bmp.w, bmp.h)
         if spot[0] < 0:
             self.flush_color_atlas()
@@ -1246,7 +1298,7 @@ struct SdfFont(Copyable, Movable):
         g.last_used_frame = self.frame_counter
         var idx = len(self.color_glyphs)
         self.color_glyphs.append(g)
-        self.color_glyph_map[Self._color_cache_key(codepoint, palette_idx)] = idx
+        self.color_glyph_map[Self._color_cache_key(codepoint, pal, fg_r, fg_g, fg_b, fg_a)] = idx
         self.color_dirty_y0 = min(self.color_dirty_y0, spot[1])
         self.color_dirty_y1 = max(self.color_dirty_y1, min(self.color_atlas_height, spot[1] + bmp.h))
         self.color_atlas_version += 1
