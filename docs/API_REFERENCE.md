@@ -11,9 +11,9 @@
 | Documented Modules | 819 / 821 (99.8%) |
 | Public `struct` Types | 2561 |
 | Public `trait` Interfaces | 27 |
-| Public Top-Level `def` Functions | 5710 |
-| Public Struct/Trait Methods | 11769 |
-| Public `comptime` Constants | 8796 |
+| Public Top-Level `def` Functions | 5730 |
+| Public Struct/Trait Methods | 11771 |
+| Public `comptime` Constants | 8805 |
 
 ## Subpackage Index
 
@@ -32,24 +32,24 @@
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 730 | 712 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
+| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 731 | 715 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
-| [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 386 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
+| [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 388 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 161 | 0 | 198 | 258 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 433 | 1410 | Radeon shader assembler and compute command builder. |
+| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 451 | 1412 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1264 | 1849 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1264 | 1850 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 544 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
-| [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 144 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
+| [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
 | [`flint.ui`](#package-flintui) | 15 | 100.0% | 61 | 0 | 92 | 326 | Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`). |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
-| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 17 | 65 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
+| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 18 | 65 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
 
 <a id="package-flintai"></a>
 ## Package: `flint.ai`
@@ -1198,7 +1198,7 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 
 Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
 
-**Stats:** 164 modules (100.0% documented), 311 structs, 3 traits, 730 functions, 712 comptimes.
+**Stats:** 164 modules (100.0% documented), 311 structs, 3 traits, 731 functions, 715 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
 Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
@@ -1536,9 +1536,9 @@ Modern decoder-only transformer with a KV cache (`flint.ml.llm.model`).
 
 ### `flint.ml.llm.npc` ([`src/flint/ml/llm/npc.mojo`](../src/flint/ml/llm/npc.mojo))
 An LLM that drives a BehaviorTree (`flint.ml.llm.npc`).
-- **Structs (8):** `NpcAction`, `NpcDecision`, `NpcBrain` (5m), `NpcPromptRequest`, `NpcBrainQueue` (7m), `NpcDialogueComponent` (3m), `NpcDialogueQueueResource` (7m), `NpcDialogueStepStats`
-- **Functions (2):** `step_npc_dialogue_system`, `step_npc_dialogue_system`
-- **Comptimes (5):** `NPC_REQ_PENDING`, `NPC_REQ_STREAMING`, `NPC_REQ_DONE`, `NPC_REQ_CANCELLED`, `NpcBrainComponent`
+- **Structs (8):** `NpcAction`, `NpcDecision`, `NpcBrain` (5m), `NpcPromptRequest`, `NpcBrainQueue` (8m), `NpcDialogueComponent` (3m), `NpcDialogueQueueResource` (8m), `NpcDialogueStepStats`
+- **Functions (3):** `sanitize_npc_prompt`, `step_npc_dialogue_system`, `step_npc_dialogue_system`
+- **Comptimes (8):** `NPC_REQ_PENDING`, `NPC_REQ_STREAMING`, `NPC_REQ_DONE`, `NPC_REQ_CANCELLED`, `NPC_MAX_PROMPT_BYTES`, `NPC_MAX_TOKENS_CAP`, `NPC_MAX_ACCUM_TEXT_BYTES`, `NpcBrainComponent`
 
 ### `flint.ml.llm.quant` ([`src/flint/ml/llm/quant.mojo`](../src/flint/ml/llm/quant.mojo))
 Weight-only quantised matrices and their CPU kernels (`flint.ml.llm.quant`).
@@ -2088,7 +2088,7 @@ Dynamic Streaming Destruction NavMesh Tile Cache (`flint.nav.streaming_cache`, v
 
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
 
-**Stats:** 23 modules (100.0% documented), 131 structs, 5 traits, 125 functions, 386 comptimes.
+**Stats:** 23 modules (100.0% documented), 131 structs, 5 traits, 125 functions, 388 comptimes.
 
 ### `flint.net` ([`src/flint/net/__init__.mojo`](../src/flint/net/__init__.mojo))
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
@@ -2220,7 +2220,7 @@ Pure-Mojo Spatial VOIP Codec (IMA-ADPCM 4:1), VAD & Jitter Buffer (`flint.net.vo
 Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`flint.net.ws_transport`).
 - **Structs (9):** `WsHandshakeRequest`, `WsDecodedFrame`, `WsTransport` (14m), `WebBridgeGateway` (8m), `Tls13Session` (4m), `SctpPacket` (7m), `DtlsReplayWindow` (3m), `DataChannelFrame` (2m), `WebRtcTransportSession` (19m)
 - **Functions (25):** `sha1_bytes`, `ws_base64_encode`, `ws_compute_accept_key`, `ws_parse_handshake_request`, `ws_build_handshake_response`, `ws_encode_frame`, `ws_decode_frame`, `ws_endpoint_for_conn`, `build_x509_ed25519_cert_der`, `extract_x509_ed25519_pubkey`, `build_x509_p256_cert_der`, `extract_x509_p256_pubkey`, `extract_x509_tbs_and_signature`, `verify_x509_hostname`, `sha256_cert_fingerprint_hex`, `tls13_build_client_hello`, `tls13_build_server_hello`, `tls13_process_server_hello`, `tls13_build_client_finished`, `tls13_process_client_finished`, `tls13_wrap_record`, `tls13_unwrap_record`, `sctp_crc32c`, `dtls_wrap_record`, `dtls_unwrap_record`
-- **Comptimes (80):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `DTLS_FRAG_ERROR`, `DTLS_FRAG_INCOMPLETE`, `DTLS_FRAG_COMPLETE`, `DTLS_MAX_FRAG_SLOTS`, `DTLS_MAX_FRAG_MSG_BYTES`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
+- **Comptimes (82):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `WEB_BRIDGE_MAX_RTC_SESSIONS`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `DTLS_FRAG_ERROR`, `DTLS_FRAG_INCOMPLETE`, `DTLS_FRAG_COMPLETE`, `DTLS_MAX_FRAG_SLOTS`, `DTLS_MAX_FRAG_MSG_BYTES`, `DTLS_MAX_MSG_SEQ`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
 
 <a id="package-flintphysics"></a>
 ## Package: `flint.physics`
@@ -2413,7 +2413,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 433 functions, 1410 comptimes.
+**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 451 functions, 1412 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2430,8 +2430,8 @@ Direct amdgpu kernel interface for Radeon GFX12 and GFX10.3 GPUs.
 ### `flint.platform.android_window` ([`src/flint/platform/android_window.mojo`](../src/flint/platform/android_window.mojo))
 Pure-Mojo Android NDK window, input, asset, sensor, and Vulkan WSI backend (`android_window.mojo`).
 - **Structs (3):** `PendingTouchEvent`, `AndroidGamepadEvent`, `AndroidWindow` (57m)
-- **Functions (19):** `android_bridge_reset`, `register_android_main_entry`, `android_main_entry_ptr`, `android_worker_cancel_requested`, `android_worker_is_running`, `android_worker_stats`, `android_join_worker_thread`, `ANativeActivity_onCreate`, `flint_android_on_window_insets_ime`, `flint_android_on_audio_focus_change`, `flint_android_on_ime_text_commit`, `flint_android_on_ime_delete_backward`, `encode_unicode_codepoint_utf8`, `android_keycode_to_unicode_fallback`, `android_keycode_to_flint_key`, `android_keycode_to_pad_control`, `android_motion_axis_to_pad_axis`, `apply_android_gamepad_axis`, `apply_android_gamepad_button`
-- **Comptimes (109):** `AINPUT_EVENT_TYPE_KEY`, `AINPUT_EVENT_TYPE_MOTION`, `AMOTION_EVENT_ACTION_MASK`, `AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT`, `AMOTION_EVENT_ACTION_DOWN`, `AMOTION_EVENT_ACTION_UP`, `AMOTION_EVENT_ACTION_MOVE`, `AMOTION_EVENT_ACTION_CANCEL`, `AMOTION_EVENT_ACTION_POINTER_DOWN`, `AMOTION_EVENT_ACTION_POINTER_UP`, `AKEY_EVENT_ACTION_DOWN`, `AKEY_EVENT_ACTION_UP`, `AINPUT_SOURCE_DPAD`, `AINPUT_SOURCE_GAMEPAD`, `AINPUT_SOURCE_JOYSTICK`, `AMOTION_EVENT_AXIS_X`, `AMOTION_EVENT_AXIS_Y`, `AMOTION_EVENT_AXIS_Z`, `AMOTION_EVENT_AXIS_RZ`, `AMOTION_EVENT_AXIS_HAT_X`, `AMOTION_EVENT_AXIS_HAT_Y`, `AMOTION_EVENT_AXIS_LTRIGGER`, `AMOTION_EVENT_AXIS_RTRIGGER`, `AMOTION_EVENT_AXIS_GAS`, `AMOTION_EVENT_AXIS_BRAKE`, `AKEYCODE_DPAD_UP`, `AKEYCODE_DPAD_DOWN`, `AKEYCODE_DPAD_LEFT`, `AKEYCODE_DPAD_RIGHT`, `AKEYCODE_BUTTON_A`, `AKEYCODE_BUTTON_B`, `AKEYCODE_BUTTON_X`, `AKEYCODE_BUTTON_Y`, `AKEYCODE_BUTTON_L1`, `AKEYCODE_BUTTON_R1`, `AKEYCODE_BUTTON_L2`, `AKEYCODE_BUTTON_R2`, `AKEYCODE_BUTTON_THUMBL`, `AKEYCODE_BUTTON_THUMBR`, `AKEYCODE_BUTTON_START`, `AKEYCODE_BUTTON_SELECT`, `AKEYCODE_BUTTON_MODE`, `ALOOPER_PREPARE_ALLOW_NON_CALLBACKS`, `ALOOPER_IDENT_INPUT`, `ALOOPER_IDENT_SENSOR`, `AASSET_MODE_BUFFER`, `ASENSOR_TYPE_ACCELEROMETER`, `ASENSOR_TYPE_GYROSCOPE`, `ASENSOR_EVENT_BYTES`, `WINDOW_FORMAT_RGBA_8888`, `ANATIVE_WINDOW_BUFFER_BYTES`, `ANATIVE_ACTIVITY_OFF_CALLBACKS`, `ANATIVE_ACTIVITY_OFF_VM`, `ANATIVE_ACTIVITY_OFF_ENV`, `ANATIVE_ACTIVITY_OFF_CLAZZ`, `ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH`, `ANATIVE_ACTIVITY_OFF_SDK_VERSION`, `ANATIVE_ACTIVITY_OFF_INSTANCE`, `ANATIVE_ACTIVITY_OFF_ASSET_MANAGER`, `JNI_OK`, `JNI_VERSION_1_6`, `JNI_VM_ATTACH_CURRENT_THREAD`, `JNI_VM_DETACH_CURRENT_THREAD`, `JNI_VM_GET_ENV`, `JNI_ENV_FIND_CLASS`, `JNI_ENV_EXCEPTION_CLEAR`, `JNI_ENV_DELETE_LOCAL_REF`, `JNI_ENV_GET_OBJECT_CLASS`, `JNI_ENV_GET_METHOD_ID`, `JNI_ENV_CALL_OBJECT_METHOD_A`, `JNI_ENV_CALL_BOOLEAN_METHOD_A`, `JNI_ENV_CALL_INT_METHOD_A`, `JNI_ENV_CALL_VOID_METHOD_A`, `JNI_ENV_GET_FIELD_ID`, `JNI_ENV_GET_INT_FIELD`, `JNI_ENV_GET_STATIC_METHOD_ID`, `JNI_ENV_CALL_STATIC_OBJECT_METHOD_A`, `JNI_ENV_NEW_STRING_UTF`, `JNI_ENV_GET_STRING_UTF_CHARS`, `JNI_ENV_RELEASE_STRING_UTF_CHARS`, `JNI_ENV_EXCEPTION_CHECK`, `ANDROID_WINDOW_INSETS_TYPE_IME`, `ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT`, `ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY`, `ANDROID_AUDIOFOCUS_GAIN`, `ANDROID_AUDIOFOCUS_LOSS`, `ANDROID_AUDIOFOCUS_LOSS_TRANSIENT`, `ANDROID_AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AMETA_SHIFT_ON`, `AMETA_CAPS_LOCK_ON`, `ANATIVE_CB_OFF_START`, `ANATIVE_CB_OFF_RESUME`, `ANATIVE_CB_OFF_SAVE_STATE`, `ANATIVE_CB_OFF_PAUSE`, `ANATIVE_CB_OFF_STOP`, `ANATIVE_CB_OFF_DESTROY`, `ANATIVE_CB_OFF_FOCUS_CHANGED`, `ANATIVE_CB_OFF_WINDOW_CREATED`, `ANATIVE_CB_OFF_WINDOW_RESIZED`, `ANATIVE_CB_OFF_WINDOW_REDRAW`, `ANATIVE_CB_OFF_WINDOW_DESTROYED`, `ANATIVE_CB_OFF_INPUT_CREATED`, `ANATIVE_CB_OFF_INPUT_DESTROYED`, `ANATIVE_CB_OFF_CONTENT_RECT`, `ANATIVE_CB_OFF_CONFIG_CHANGED`, `ANATIVE_CB_OFF_LOW_MEMORY`, `ANDROID_RUMBLE_TARGET_NONE`, `ANDROID_RUMBLE_TARGET_CONTROLLER`, `ANDROID_RUMBLE_TARGET_PHONE_FALLBACK`
+- **Functions (23):** `android_bridge_reset`, `register_android_main_entry`, `android_main_entry_ptr`, `android_worker_cancel_requested`, `android_worker_is_running`, `android_worker_stats`, `android_join_worker_thread`, `ANativeActivity_onCreate`, `flint_android_on_window_insets_ime`, `flint_android_on_audio_focus_change`, `flint_android_on_ime_text_commit`, `flint_android_on_ime_delete_backward`, `Java_com_flint_engine_FlintActivity_flint_1android_1on_1window_1insets_1ime`, `Java_com_flint_engine_FlintActivity_flint_1android_1on_1audio_1focus_1change`, `Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1text_1commit`, `Java_com_flint_engine_FlintActivity_flint_1android_1on_1ime_1delete_1backward`, `encode_unicode_codepoint_utf8`, `android_keycode_to_unicode_fallback`, `android_keycode_to_flint_key`, `android_keycode_to_pad_control`, `android_motion_axis_to_pad_axis`, `apply_android_gamepad_axis`, `apply_android_gamepad_button`
+- **Comptimes (111):** `AINPUT_EVENT_TYPE_KEY`, `AINPUT_EVENT_TYPE_MOTION`, `AMOTION_EVENT_ACTION_MASK`, `AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT`, `AMOTION_EVENT_ACTION_DOWN`, `AMOTION_EVENT_ACTION_UP`, `AMOTION_EVENT_ACTION_MOVE`, `AMOTION_EVENT_ACTION_CANCEL`, `AMOTION_EVENT_ACTION_POINTER_DOWN`, `AMOTION_EVENT_ACTION_POINTER_UP`, `AKEY_EVENT_ACTION_DOWN`, `AKEY_EVENT_ACTION_UP`, `AINPUT_SOURCE_DPAD`, `AINPUT_SOURCE_GAMEPAD`, `AINPUT_SOURCE_JOYSTICK`, `AMOTION_EVENT_AXIS_X`, `AMOTION_EVENT_AXIS_Y`, `AMOTION_EVENT_AXIS_Z`, `AMOTION_EVENT_AXIS_RZ`, `AMOTION_EVENT_AXIS_HAT_X`, `AMOTION_EVENT_AXIS_HAT_Y`, `AMOTION_EVENT_AXIS_LTRIGGER`, `AMOTION_EVENT_AXIS_RTRIGGER`, `AMOTION_EVENT_AXIS_GAS`, `AMOTION_EVENT_AXIS_BRAKE`, `AKEYCODE_DPAD_UP`, `AKEYCODE_DPAD_DOWN`, `AKEYCODE_DPAD_LEFT`, `AKEYCODE_DPAD_RIGHT`, `AKEYCODE_BUTTON_A`, `AKEYCODE_BUTTON_B`, `AKEYCODE_BUTTON_X`, `AKEYCODE_BUTTON_Y`, `AKEYCODE_BUTTON_L1`, `AKEYCODE_BUTTON_R1`, `AKEYCODE_BUTTON_L2`, `AKEYCODE_BUTTON_R2`, `AKEYCODE_BUTTON_THUMBL`, `AKEYCODE_BUTTON_THUMBR`, `AKEYCODE_BUTTON_START`, `AKEYCODE_BUTTON_SELECT`, `AKEYCODE_BUTTON_MODE`, `ALOOPER_PREPARE_ALLOW_NON_CALLBACKS`, `ALOOPER_IDENT_INPUT`, `ALOOPER_IDENT_SENSOR`, `AASSET_MODE_BUFFER`, `ASENSOR_TYPE_ACCELEROMETER`, `ASENSOR_TYPE_GYROSCOPE`, `ASENSOR_EVENT_BYTES`, `WINDOW_FORMAT_RGBA_8888`, `ANATIVE_WINDOW_BUFFER_BYTES`, `ANATIVE_ACTIVITY_OFF_CALLBACKS`, `ANATIVE_ACTIVITY_OFF_VM`, `ANATIVE_ACTIVITY_OFF_ENV`, `ANATIVE_ACTIVITY_OFF_CLAZZ`, `ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH`, `ANATIVE_ACTIVITY_OFF_SDK_VERSION`, `ANATIVE_ACTIVITY_OFF_INSTANCE`, `ANATIVE_ACTIVITY_OFF_ASSET_MANAGER`, `JNI_OK`, `JNI_VERSION_1_6`, `JNI_VM_ATTACH_CURRENT_THREAD`, `JNI_VM_DETACH_CURRENT_THREAD`, `JNI_VM_GET_ENV`, `JNI_ENV_FIND_CLASS`, `JNI_ENV_EXCEPTION_CLEAR`, `JNI_ENV_DELETE_LOCAL_REF`, `JNI_ENV_GET_OBJECT_CLASS`, `JNI_ENV_GET_METHOD_ID`, `JNI_ENV_CALL_OBJECT_METHOD_A`, `JNI_ENV_CALL_BOOLEAN_METHOD_A`, `JNI_ENV_CALL_INT_METHOD_A`, `JNI_ENV_CALL_VOID_METHOD_A`, `JNI_ENV_GET_FIELD_ID`, `JNI_ENV_GET_INT_FIELD`, `JNI_ENV_GET_STATIC_METHOD_ID`, `JNI_ENV_CALL_STATIC_OBJECT_METHOD_A`, `JNI_ENV_NEW_STRING_UTF`, `JNI_ENV_GET_STRING_UTF_CHARS`, `JNI_ENV_RELEASE_STRING_UTF_CHARS`, `JNI_ENV_GET_ARRAY_LENGTH`, `JNI_ENV_GET_BYTE_ARRAY_REGION`, `JNI_ENV_EXCEPTION_CHECK`, `ANDROID_WINDOW_INSETS_TYPE_IME`, `ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT`, `ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY`, `ANDROID_AUDIOFOCUS_GAIN`, `ANDROID_AUDIOFOCUS_LOSS`, `ANDROID_AUDIOFOCUS_LOSS_TRANSIENT`, `ANDROID_AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`, `AMETA_SHIFT_ON`, `AMETA_CAPS_LOCK_ON`, `ANATIVE_CB_OFF_START`, `ANATIVE_CB_OFF_RESUME`, `ANATIVE_CB_OFF_SAVE_STATE`, `ANATIVE_CB_OFF_PAUSE`, `ANATIVE_CB_OFF_STOP`, `ANATIVE_CB_OFF_DESTROY`, `ANATIVE_CB_OFF_FOCUS_CHANGED`, `ANATIVE_CB_OFF_WINDOW_CREATED`, `ANATIVE_CB_OFF_WINDOW_RESIZED`, `ANATIVE_CB_OFF_WINDOW_REDRAW`, `ANATIVE_CB_OFF_WINDOW_DESTROYED`, `ANATIVE_CB_OFF_INPUT_CREATED`, `ANATIVE_CB_OFF_INPUT_DESTROYED`, `ANATIVE_CB_OFF_CONTENT_RECT`, `ANATIVE_CB_OFF_CONFIG_CHANGED`, `ANATIVE_CB_OFF_LOW_MEMORY`, `ANDROID_RUMBLE_TARGET_NONE`, `ANDROID_RUMBLE_TARGET_CONTROLLER`, `ANDROID_RUMBLE_TARGET_PHONE_FALLBACK`
 
 ### `flint.platform.audio` ([`src/flint/platform/audio.mojo`](../src/flint/platform/audio.mojo))
 Original WAV playback, CPU mixing, and direct Linux PCM output.
@@ -2471,7 +2471,7 @@ Explicit keyboard, mouse, and Evdev gamepad state.
 ### `flint.platform.ios_window` ([`src/flint/platform/ios_window.mojo`](../src/flint/platform/ios_window.mojo))
 Pure-Mojo iOS UIKit / CoreAnimation / CoreMotion / MoltenVK window backend (`ios_window.mojo`).
 - **Structs (7):** `CAFrameRateRange` (4m), `CGPoint`, `CGRect`, `UIEdgeInsets`, `CMVec3`, `IosPendingTouch`, `IosWindow` (57m)
-- **Functions (11):** `ios_bridge_reset`, `register_ios_main_entry`, `ios_main_entry_ptr`, `ios_did_finish_launching`, `ios_main_entry_invoked_count`, `ios_application_main_call_count`, `ios_vkb_input_type_to_ui_keyboard_type`, `ios_bridge_bind_objc_runtime`, `ios_record_keyboard_frame_px`, `ui_touch_phase_to_flint`, `run_ios_application_main`
+- **Functions (21):** `ios_bridge_reset`, `register_ios_main_entry`, `ios_main_entry_ptr`, `ios_did_finish_launching`, `ios_main_entry_invoked_count`, `ios_application_main_call_count`, `register_ios_tick_entry`, `ios_metal_layer_ptr`, `ios_display_link_ticks`, `flint_ios_main`, `flint_ios_tick`, `flint_ios_on_drawable_resize`, `flint_ios_on_ime_text_commit`, `flint_ios_on_ime_delete_backward`, `flint_ios_on_keyboard_height`, `flint_ios_on_audio_interruption`, `ios_vkb_input_type_to_ui_keyboard_type`, `ios_bridge_bind_objc_runtime`, `ios_record_keyboard_frame_px`, `ui_touch_phase_to_flint`, `run_ios_application_main`
 - **Comptimes (15):** `UI_TOUCH_PHASE_BEGAN`, `UI_TOUCH_PHASE_MOVED`, `UI_TOUCH_PHASE_STATIONARY`, `UI_TOUCH_PHASE_ENDED`, `UI_TOUCH_PHASE_CANCELLED`, `UI_BATTERY_STATE_UNKNOWN`, `UI_BATTERY_STATE_UNPLUGGED`, `UI_BATTERY_STATE_CHARGING`, `UI_BATTERY_STATE_FULL`, `AV_AUDIO_INTERRUPTION_ENDED`, `AV_AUDIO_INTERRUPTION_BEGAN`, `UI_KEYBOARD_TYPE_DEFAULT`, `UI_KEYBOARD_TYPE_URL`, `UI_KEYBOARD_TYPE_NUMBER_PAD`, `UI_KEYBOARD_TYPE_EMAIL`
 
 ### `flint.platform.kms` ([`src/flint/platform/kms.mojo`](../src/flint/platform/kms.mojo))
@@ -2495,7 +2495,7 @@ Pure-Mojo macOS CoreAudio / AudioToolbox (`AudioUnit` HALOutput/DefaultOutput) b
 ### `flint.platform.macos_window` ([`src/flint/platform/macos_window.mojo`](../src/flint/platform/macos_window.mojo))
 Pure-Mojo macOS Cocoa / AppKit / CAMetalLayer window & Vulkan WSI backend (`flint.platform.macos_window`).
 - **Structs (7):** `CocoaRange`, `CocoaSize`, `CocoaRect`, `CocoaPoint`, `AppleGamepadSnapshot`, `AppleGameControllerHub` (10m), `CocoaWindow` (41m)
-- **Functions (15):** `macos_ime_required_selectors`, `macos_cursor_shape_selector`, `macos_ime_state_has_marked`, `macos_ime_state_marked_range`, `macos_ime_state_selected_range`, `macos_ime_state_first_rect`, `macos_ime_state_write_marked`, `macos_ime_state_write_insert`, `macos_ime_state_write_unmark`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
+- **Functions (19):** `macos_ime_required_selectors`, `macos_cursor_shape_selector`, `macos_utf8_to_utf16_len`, `macos_utf16_offset_to_scalar`, `macos_utf16_range_to_scalar`, `macos_utf8_truncate_len`, `macos_ime_state_has_marked`, `macos_ime_state_marked_range`, `macos_ime_state_selected_range`, `macos_ime_state_first_rect`, `macos_ime_state_write_marked`, `macos_ime_state_write_insert`, `macos_ime_state_write_unmark`, `cocoa_pack_rect`, `cocoa_unpack_rect`, `cocoa_flip_y`, `cocoa_keycode_to_flint_key`, `infer_gamepad_vendor_id`, `apply_apple_gamepad_snapshot`
 - **Comptimes (50):** `NS_EVENT_LEFT_MOUSE_DOWN`, `NS_EVENT_LEFT_MOUSE_UP`, `NS_EVENT_RIGHT_MOUSE_DOWN`, `NS_EVENT_RIGHT_MOUSE_UP`, `NS_EVENT_MOUSE_MOVED`, `NS_EVENT_LEFT_MOUSE_DRAGGED`, `NS_EVENT_RIGHT_MOUSE_DRAGGED`, `NS_EVENT_KEY_DOWN`, `NS_EVENT_KEY_UP`, `NS_EVENT_FLAGS_CHANGED`, `NS_EVENT_SCROLL_WHEEL`, `NS_EVENT_OTHER_MOUSE_DOWN`, `NS_EVENT_OTHER_MOUSE_UP`, `NS_EVENT_OTHER_MOUSE_DRAGGED`, `NS_MOD_CAPS_LOCK`, `NS_MOD_SHIFT`, `NS_MOD_CONTROL`, `NS_MOD_OPTION`, `NS_MOD_COMMAND`, `NX_DEVICELCTLKEYMASK`, `NX_DEVICELSHIFTKEYMASK`, `NX_DEVICERSHIFTKEYMASK`, `NX_DEVICELCMDKEYMASK`, `NX_DEVICERCMDKEYMASK`, `NX_DEVICELALTKEYMASK`, `NX_DEVICERALTKEYMASK`, `NX_DEVICERCTLKEYMASK`, `NS_DRAG_OPERATION_COPY`, `NS_WINDOW_STYLE_TITLED`, `NS_WINDOW_STYLE_CLOSABLE`, `NS_WINDOW_STYLE_MINIATURIZABLE`, `NS_WINDOW_STYLE_RESIZABLE`, `NS_WINDOW_STYLE_DEFAULT`, `NS_BACKING_STORE_BUFFERED`, `COCOA_RECT_BYTES`, `COCOA_POINT_BYTES`, `COCOA_SIZE_BYTES`, `CG_BITMAP_ARGB32_LE`, `MACOS_DELEGATE_NONE`, `MACOS_DELEGATE_WILL_CLOSE`, `MACOS_DELEGATE_DID_RESIZE`, `MACOS_DELEGATE_DID_BECOME_KEY`, `MACOS_DELEGATE_DID_RESIGN_KEY`, `MACOS_DELEGATE_DID_MINIATURIZE`, `MACOS_DELEGATE_DID_DEMINIATURIZE`, `MACOS_DELEGATE_CHANGE_BACKING`, `NS_NOT_FOUND`, `VENDOR_ID_MICROSOFT`, `VENDOR_ID_APPLE`, `MacOsWindow`
 
 ### `flint.platform.os` ([`src/flint/platform/os.mojo`](../src/flint/platform/os.mojo))
@@ -2908,7 +2908,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 130 modules (100.0% documented), 348 structs, 3 traits, 1264 functions, 1849 comptimes.
+**Stats:** 130 modules (100.0% documented), 348 structs, 3 traits, 1264 functions, 1850 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -3164,7 +3164,7 @@ FLIP: a perceptual difference between a rendered frame and its reference.
 Signed-distance-field fonts for the HUD and menus.
 - **Structs (3):** `ColorGlyphBitmap` (1m), `Glyph`, `SdfFont` (48m)
 - **Functions (3):** `read_i32`, `decode_utf8`, `bitmap_glyph`
-- **Comptimes (5):** `DSF_MAGIC`, `GLYPH_TABLE`, `FALLBACK_CODEPOINT`, `DYNAMIC_ROWS`, `COLOR_ATLAS_ROWS`
+- **Comptimes (6):** `DSF_MAGIC`, `GLYPH_TABLE`, `FALLBACK_CODEPOINT`, `DYNAMIC_ROWS`, `COLOR_ATLAS_ROWS`, `MAX_COLR_LAYERS`
 
 ### `flint.render.fx_atlas` ([`src/flint/render/fx_atlas.mojo`](../src/flint/render/fx_atlas.mojo))
 The effects library's textures (package 2.13), made here from hashed
@@ -4299,7 +4299,7 @@ Generated by tools/gen_wcwidth.py from Python unicodedata (Unicode 16.0.0); do n
 
 Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`).
 
-**Stats:** 8 modules (100.0% documented), 30 structs, 0 traits, 87 functions, 144 comptimes.
+**Stats:** 8 modules (100.0% documented), 30 structs, 0 traits, 87 functions, 145 comptimes.
 
 ### `flint.text.bidi` ([`src/flint/text/bidi.mojo`](../src/flint/text/bidi.mojo))
 Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`).
@@ -4338,7 +4338,7 @@ OpenType Text Shaper & Multi-Font Fallback Chain (`flint.text.shaper`).
 Our own TrueType / OpenType font reader (package 3.12).
 - **Structs (8):** `GsubSequenceLookup`, `GsubGlyph`, `CffSlice`, `CffPrivateDict`, `GlyphOutline` (2m), `VariationAxis`, `ColorGlyphLayer`, `TrueTypeFont` (61m)
 - **Functions (10):** `ttc_face_count`, `tag_value`, `cpal_lookup_rgba`, `colr_find_base_glyph_record`, `parse_colr_cpal_layers`, `bit_count`, `round_half_up`, `sort_ints`, `interpolate_untouched`, `infer_delta`
-- **Comptimes (43):** `TAG_OTTO`, `TAG_TTCF`, `MAX_COMPONENT_DEPTH`, `MAX_OUTLINE_CALLS`, `MAX_OUTLINE_POINTS`, `FEAT_LOCL`, `FEAT_CCMP`, `FEAT_ISOL`, `FEAT_INIT`, `FEAT_MEDI`, `FEAT_FINA`, `FEAT_RLIG`, `FEAT_LIGA`, `FEAT_CLIG`, `FEAT_CALT`, `FEAT_NUKT`, `FEAT_AKHN`, `FEAT_RPHF`, `FEAT_RKRF`, `FEAT_PREF`, `FEAT_BLWF`, `FEAT_ABVF`, `FEAT_HALF`, `FEAT_PSTF`, `FEAT_VATU`, `FEAT_CJCT`, `FEAT_PRES`, `FEAT_ABVS`, `FEAT_BLWS`, `FEAT_PSTS`, `FEAT_HALN`, `FEAT_DEFAULT`, `FEAT_INDIC_PRESENTATION`, `GDEF_CLASS_BASE`, `GDEF_CLASS_LIGATURE`, `GDEF_CLASS_MARK`, `GDEF_CLASS_COMPONENT`, `LOOKUP_FLAG_RIGHT_TO_LEFT`, `LOOKUP_FLAG_IGNORE_BASE`, `LOOKUP_FLAG_IGNORE_LIGATURES`, `LOOKUP_FLAG_IGNORE_MARKS`, `LOOKUP_FLAG_USE_MARK_FILTERING_SET`, `LOOKUP_FLAG_MARK_ATTACHMENT_MASK`
+- **Comptimes (44):** `TAG_OTTO`, `TAG_TTCF`, `MAX_COMPONENT_DEPTH`, `MAX_OUTLINE_CALLS`, `MAX_OUTLINE_POINTS`, `FEAT_LOCL`, `FEAT_CCMP`, `FEAT_ISOL`, `FEAT_INIT`, `FEAT_MEDI`, `FEAT_FINA`, `FEAT_RLIG`, `FEAT_LIGA`, `FEAT_CLIG`, `FEAT_CALT`, `FEAT_NUKT`, `FEAT_AKHN`, `FEAT_RPHF`, `FEAT_RKRF`, `FEAT_PREF`, `FEAT_BLWF`, `FEAT_ABVF`, `FEAT_HALF`, `FEAT_PSTF`, `FEAT_VATU`, `FEAT_CJCT`, `FEAT_PRES`, `FEAT_ABVS`, `FEAT_BLWS`, `FEAT_PSTS`, `FEAT_HALN`, `FEAT_DEFAULT`, `FEAT_INDIC_PRESENTATION`, `GDEF_CLASS_BASE`, `GDEF_CLASS_LIGATURE`, `GDEF_CLASS_MARK`, `GDEF_CLASS_COMPONENT`, `LOOKUP_FLAG_RIGHT_TO_LEFT`, `LOOKUP_FLAG_IGNORE_BASE`, `LOOKUP_FLAG_IGNORE_LIGATURES`, `LOOKUP_FLAG_IGNORE_MARKS`, `LOOKUP_FLAG_USE_MARK_FILTERING_SET`, `LOOKUP_FLAG_MARK_ATTACHMENT_MASK`, `MAX_COLR_LAYERS`
 
 ### `flint.text.utf8` ([`src/flint/text/utf8.mojo`](../src/flint/text/utf8.mojo))
 Backward-compatible re-export shim for `flint.core.utf8` (UTF-8 codec helpers).
@@ -4538,7 +4538,7 @@ Freestanding glTF accessor decoding and indexed triangle cluster bounds.
 
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
 
-**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 17 functions, 65 comptimes.
+**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 18 functions, 65 comptimes.
 
 ### `flint.wasm_jit` ([`src/flint/wasm_jit/__init__.mojo`](../src/flint/wasm_jit/__init__.mojo))
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
@@ -4559,7 +4559,7 @@ Pure-Mojo 1.2 W^X Executable Memory & Native JIT Dispatch (`flint.wasm_jit.exec_
 ### `flint.wasm_jit.types` ([`src/flint/wasm_jit/types.mojo`](../src/flint/wasm_jit/types.mojo))
 Shared ABI types, trap codes, and module input descriptors for Flint's Pure-Mojo Wasm 2.0 JIT (`flint.wasm_jit`).
 - **Structs (4):** `WasmJitCtx`, `WasmJitTypeSig` (1m), `WasmJitFuncInput`, `WasmJitModuleInput` (2m)
-- **Functions (10):** `jit_is_scalar_valtype`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
+- **Functions (11):** `jit_is_scalar_valtype`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_type_sig_supported`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
 - **Comptimes (50):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
 
 ### `flint.wasm_jit.x86_64` ([`src/flint/wasm_jit/x86_64.mojo`](../src/flint/wasm_jit/x86_64.mojo))
