@@ -22,8 +22,11 @@ from flint.platform.input import (
     PAD_DOWN,
     PAD_LEFT,
     PAD_RIGHT,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
     POINTER_OUTSIDE,
 )
+from flint.platform.speech import FocusableUi
 from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
 from flint.render.font import SdfFont
 from flint.text.utf8 import decode_utf8, encode_utf8
@@ -115,6 +118,8 @@ comptime UI_KEY_A: Int = 65
 comptime UI_KEY_C: Int = 67
 comptime UI_KEY_V: Int = 86
 comptime UI_KEY_X: Int = 88
+comptime UI_KEY_Y: Int = 89
+comptime UI_KEY_Z: Int = 90
 comptime UI_KEY_ESCAPE: Int = 256
 comptime UI_KEY_ENTER: Int = 257
 comptime UI_KEY_TAB: Int = 258
@@ -429,7 +434,253 @@ struct _ScrollScope(Copyable, ImplicitlyCopyable, Movable):
         self.root_w = root_w
 
 
-struct UiContext(Movable):
+def rgb_to_hsv(r: Float32, g: Float32, b: Float32) -> Tuple[Float32, Float32, Float32]:
+    """Converts normalized sRGB `(r, g, b)` in `[0, 1]` to HSV `(h_deg in [0, 360), s, v)`."""
+    var cr = max(Float32(0.0), min(Float32(1.0), r)) if isfinite(r) else Float32(0.0)
+    var cg = max(Float32(0.0), min(Float32(1.0), g)) if isfinite(g) else Float32(0.0)
+    var cb = max(Float32(0.0), min(Float32(1.0), b)) if isfinite(b) else Float32(0.0)
+    var mx = max(cr, max(cg, cb))
+    var mn = min(cr, min(cg, cb))
+    var d = mx - mn
+    var h = Float32(0.0)
+    if d > Float32(1.0e-6):
+        if mx == cr:
+            h = Float32(60.0) * (((cg - cb) / d) % Float32(6.0))
+        elif mx == cg:
+            h = Float32(60.0) * (((cb - cr) / d) + Float32(2.0))
+        else:
+            h = Float32(60.0) * (((cr - cg) / d) + Float32(4.0))
+    if h < Float32(0.0):
+        h += Float32(360.0)
+    var s = (d / mx) if mx > Float32(1.0e-6) else Float32(0.0)
+    return (h, s, mx)
+
+
+def hsv_to_rgb(h_deg: Float32, s: Float32, v: Float32) -> Tuple[Float32, Float32, Float32]:
+    """Converts HSV `(h_deg, s, v)` to normalized sRGB `(r, g, b)` in `[0, 1]`."""
+    var cs = max(Float32(0.0), min(Float32(1.0), s)) if isfinite(s) else Float32(0.0)
+    var cv = max(Float32(0.0), min(Float32(1.0), v)) if isfinite(v) else Float32(0.0)
+    var h = h_deg if isfinite(h_deg) else Float32(0.0)
+    while h < Float32(0.0):
+        h += Float32(360.0)
+    while h >= Float32(360.0):
+        h -= Float32(360.0)
+    var c = cv * cs
+    var sector = h / Float32(60.0)
+    var x = c * (Float32(1.0) - abs((sector % Float32(2.0)) - Float32(1.0)))
+    var m = cv - c
+    var r1: Float32
+    var g1: Float32
+    var b1: Float32
+    if sector < Float32(1.0):
+        r1 = c; g1 = x; b1 = 0.0
+    elif sector < Float32(2.0):
+        r1 = x; g1 = c; b1 = 0.0
+    elif sector < Float32(3.0):
+        r1 = 0.0; g1 = c; b1 = x
+    elif sector < Float32(4.0):
+        r1 = 0.0; g1 = x; b1 = c
+    elif sector < Float32(5.0):
+        r1 = x; g1 = 0.0; b1 = c
+    else:
+        r1 = c; g1 = 0.0; b1 = x
+    return (r1 + m, g1 + m, b1 + m)
+
+
+def _hex_byte(v: Float32) -> String:
+    var iv = max(0, min(255, Int((v if isfinite(v) else Float32(0.0)) * Float32(255.0) + Float32(0.5))))
+    var digits = StaticString("0123456789ABCDEF").as_bytes()
+    var out = List[UInt8](capacity=2)
+    out.append(digits[(iv >> 4) & 0xF])
+    out.append(digits[iv & 0xF])
+    return String(unsafe_from_utf8=out)
+
+
+def rgba_to_hex(r: Float32, g: Float32, b: Float32, a: Float32 = 1.0) -> String:
+    """Formats normalized RGBA floats into `#RRGGBBAA` uppercase hex string."""
+    return "#" + _hex_byte(r) + _hex_byte(g) + _hex_byte(b) + _hex_byte(a)
+
+
+def _hex_nibble(c: UInt8) -> Int:
+    if c >= 48 and c <= 57:
+        return Int(c - 48)
+    if c >= 65 and c <= 70:
+        return Int(c - 55)
+    if c >= 97 and c <= 102:
+        return Int(c - 87)
+    return -1
+
+
+def hex_to_rgba(hex_str: String) -> Tuple[Bool, Float32, Float32, Float32, Float32]:
+    """Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` into `(ok, r, g, b, a)` in `[0, 1]`."""
+    var b = hex_str.as_bytes()
+    var start = 1 if (len(b) > 0 and b[0] == 35) else 0
+    var n = len(b) - start
+    if n == 3 or n == 4:
+        var rn = _hex_nibble(b[start])
+        var gn = _hex_nibble(b[start + 1])
+        var bn = _hex_nibble(b[start + 2])
+        var an = _hex_nibble(b[start + 3]) if n == 4 else 15
+        if rn < 0 or gn < 0 or bn < 0 or an < 0:
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+        return (
+            True,
+            Float32(rn * 17) / Float32(255.0),
+            Float32(gn * 17) / Float32(255.0),
+            Float32(bn * 17) / Float32(255.0),
+            Float32(an * 17) / Float32(255.0),
+        )
+    if n == 6 or n == 8:
+        var r0 = _hex_nibble(b[start])
+        var r1 = _hex_nibble(b[start + 1])
+        var g0 = _hex_nibble(b[start + 2])
+        var g1 = _hex_nibble(b[start + 3])
+        var b0 = _hex_nibble(b[start + 4])
+        var b1 = _hex_nibble(b[start + 5])
+        var a0 = _hex_nibble(b[start + 6]) if n == 8 else 15
+        var a1 = _hex_nibble(b[start + 7]) if n == 8 else 15
+        if r0 < 0 or r1 < 0 or g0 < 0 or g1 < 0 or b0 < 0 or b1 < 0 or a0 < 0 or a1 < 0:
+            return (False, Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+        return (
+            True,
+            Float32((r0 << 4) | r1) / Float32(255.0),
+            Float32((g0 << 4) | g1) / Float32(255.0),
+            Float32((b0 << 4) | b1) / Float32(255.0),
+            Float32((a0 << 4) | a1) / Float32(255.0),
+        )
+    return (False, Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+
+
+@fieldwise_init
+struct CurveKeyframe(Copyable, ImplicitlyCopyable, Movable):
+    """Multi-keyframe curve control point with normalized `(t, value)` and Hermite tangents."""
+    var t: Float32
+    var value: Float32
+    var in_tangent: Float32
+    var out_tangent: Float32
+
+    def __init__(out self, t: Float32 = 0.0, value: Float32 = 0.0, tangent: Float32 = 0.0):
+        self.t = max(Float32(0.0), min(Float32(1.0), t)) if isfinite(t) else Float32(0.0)
+        self.value = max(Float32(0.0), min(Float32(1.0), value)) if isfinite(value) else Float32(0.0)
+        var tg = tangent if isfinite(tangent) else Float32(0.0)
+        self.in_tangent = tg
+        self.out_tangent = tg
+
+
+def eval_curve_keyframes(keys: List[CurveKeyframe], t: Float32) -> Float32:
+    """Evaluates a piecewise cubic Hermite curve across sorted `CurveKeyframe`s."""
+    var n = len(keys)
+    if n == 0:
+        return Float32(0.0)
+    if n == 1:
+        return keys[0].value
+    var ct = max(Float32(0.0), min(Float32(1.0), t)) if isfinite(t) else Float32(0.0)
+    if ct <= keys[0].t:
+        return keys[0].value
+    if ct >= keys[n - 1].t:
+        return keys[n - 1].value
+    for i in range(n - 1):
+        var k0 = keys[i]
+        var k1 = keys[i + 1]
+        if ct <= k1.t:
+            var dt = max(Float32(1.0e-5), k1.t - k0.t)
+            var u = max(Float32(0.0), min(Float32(1.0), (ct - k0.t) / dt))
+            var u2 = u * u
+            var u3 = u2 * u
+            var h00 = Float32(2.0) * u3 - Float32(3.0) * u2 + Float32(1.0)
+            var h10 = u3 - Float32(2.0) * u2 + u
+            var h01 = Float32(-2.0) * u3 + Float32(3.0) * u2
+            var h11 = u3 - u2
+            var y = h00 * k0.value + h10 * dt * k0.out_tangent + h01 * k1.value + h11 * dt * k1.in_tangent
+            return max(Float32(0.0), min(Float32(1.0), y))
+    return keys[n - 1].value
+
+
+struct GradientStop(Copyable, ImplicitlyCopyable, Movable):
+    """RGBA color stop on a `[0, 1]` gradient ramp."""
+    var t: Float32
+    var r: Float32
+    var g: Float32
+    var b: Float32
+    var a: Float32
+
+    def __init__(out self, t: Float32 = 0.0, r: Float32 = 1.0, g: Float32 = 1.0, b: Float32 = 1.0, a: Float32 = 1.0):
+        self.t = max(Float32(0.0), min(Float32(1.0), t)) if isfinite(t) else Float32(0.0)
+        self.r = max(Float32(0.0), min(Float32(1.0), r)) if isfinite(r) else Float32(0.0)
+        self.g = max(Float32(0.0), min(Float32(1.0), g)) if isfinite(g) else Float32(0.0)
+        self.b = max(Float32(0.0), min(Float32(1.0), b)) if isfinite(b) else Float32(0.0)
+        self.a = max(Float32(0.0), min(Float32(1.0), a)) if isfinite(a) else Float32(1.0)
+
+
+def eval_gradient_stops(stops: List[GradientStop], t: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Linearly interpolates RGBA across sorted `GradientStop` entries at normalized `t`."""
+    var n = len(stops)
+    if n == 0:
+        return (Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0))
+    if n == 1:
+        return (stops[0].r, stops[0].g, stops[0].b, stops[0].a)
+    var ct = max(Float32(0.0), min(Float32(1.0), t)) if isfinite(t) else Float32(0.0)
+    if ct <= stops[0].t:
+        return (stops[0].r, stops[0].g, stops[0].b, stops[0].a)
+    if ct >= stops[n - 1].t:
+        return (stops[n - 1].r, stops[n - 1].g, stops[n - 1].b, stops[n - 1].a)
+    for i in range(n - 1):
+        var s0 = stops[i]
+        var s1 = stops[i + 1]
+        if ct <= s1.t:
+            var span = max(Float32(1.0e-5), s1.t - s0.t)
+            var u = max(Float32(0.0), min(Float32(1.0), (ct - s0.t) / span))
+            return (
+                s0.r + (s1.r - s0.r) * u,
+                s0.g + (s1.g - s0.g) * u,
+                s0.b + (s1.b - s0.b) * u,
+                s0.a + (s1.a - s0.a) * u,
+            )
+    return (stops[n - 1].r, stops[n - 1].g, stops[n - 1].b, stops[n - 1].a)
+
+
+def soft_wrap_text_lines(text: String, max_chars_per_line: Int) -> List[String]:
+    """Soft word-wraps `text` into visual lines of at most `max_chars_per_line` codepoints."""
+    var limit = max(1, max_chars_per_line)
+    var codes = decode_utf8(text)
+    var out = List[String]()
+    var line_start = 0
+    var n = len(codes)
+    while line_start <= n:
+        var hard_end = line_start
+        while hard_end < n and codes[hard_end] != 10:
+            hard_end += 1
+        if hard_end == line_start:
+            out.append(String(""))
+        else:
+            var pos = line_start
+            while pos < hard_end:
+                var rem = hard_end - pos
+                if rem <= limit:
+                    out.append(encode_utf8(codes, pos, hard_end))
+                    pos = hard_end
+                else:
+                    var cut = pos + limit
+                    var space_pos = -1
+                    var k = cut
+                    while k > pos:
+                        if codes[k] == 32 or codes[k] == 9:
+                            space_pos = k
+                            break
+                        k -= 1
+                    if space_pos > pos:
+                        out.append(encode_utf8(codes, pos, space_pos))
+                        pos = space_pos + 1
+                    else:
+                        out.append(encode_utf8(codes, pos, cut))
+                        pos = cut
+        if hard_end >= n:
+            break
+        line_start = hard_end + 1
+    return out^
+
+
+struct UiContext(Movable, FocusableUi):
     """Retain-cached immediate-mode GPU UI & Studio Docking Context."""
     var draw_list: UiDrawList
     var font: SdfFont
@@ -466,6 +717,7 @@ struct UiContext(Movable):
     # Pointer, keyboard & gamepad frame snapshot
     var screen_w: Float32
     var screen_h: Float32
+    var content_scale: Float32
     var safe_area: SafeAreaInsets
     var safe_area_insets: SafeAreaInsets
     var virtual_keyboard: VirtualKeyboardConfig
@@ -499,10 +751,15 @@ struct UiContext(Movable):
     var key_c_pressed: Bool
     var key_v_pressed: Bool
     var key_x_pressed: Bool
+    var key_y_pressed: Bool
+    var key_z_pressed: Bool
     var pad_nav_next: Bool
     var pad_nav_prev: Bool
     var pad_nav_dx: Float32
     var pad_nav_dy: Float32
+    var _pad_nav_hold_x: Int
+    var _pad_nav_hold_y: Int
+    var _pad_nav_repeat_timer: Float32
     var pad_confirm: Bool
     var pad_cancel: Bool
     var pad_sony: Bool
@@ -548,12 +805,18 @@ struct UiContext(Movable):
     var last_item_rect: RectF
     var bg_focusables: List[UInt64]
     var modal_focusables: List[UInt64]
+    var _focus_rects: Dict[UInt64, RectF]
     var modal_depth: Int
     var had_modal_prev_frame: Bool
     # Set by the host while an overlay drawn later in the frame (e.g. a command palette) owns the
     # pointer: widgets outside a modal then ignore hover and clicks, exactly as under a modal scrim.
     var pointer_blocked: Bool
     var active_modal_id: UInt64
+    var _modal_id_stack: List[UInt64]
+    var _modal_start_prim_stack: List[Int]
+    var _modal_overlay_prims: List[GpuUiPrim]
+    var _ta_undo_stacks: Dict[UInt64, List[String]]
+    var _ta_redo_stacks: Dict[UInt64, List[String]]
     var drag_drop: DragDropPayload
     var culled_items_this_frame: Int
     # Input capture & deferred popups (M0 F09)
@@ -661,6 +924,7 @@ struct UiContext(Movable):
         self.gc_stale_frames = 120
         self.screen_w = 1280.0
         self.screen_h = 720.0
+        self.content_scale = Float32(1.0)
         self.safe_area = SafeAreaInsets()
         self.safe_area_insets = SafeAreaInsets()
         self.virtual_keyboard = VirtualKeyboardConfig()
@@ -694,10 +958,15 @@ struct UiContext(Movable):
         self.key_c_pressed = False
         self.key_v_pressed = False
         self.key_x_pressed = False
+        self.key_y_pressed = False
+        self.key_z_pressed = False
         self.pad_nav_next = False
         self.pad_nav_prev = False
         self.pad_nav_dx = Float32(0.0)
         self.pad_nav_dy = Float32(0.0)
+        self._pad_nav_hold_x = 0
+        self._pad_nav_hold_y = 0
+        self._pad_nav_repeat_timer = Float32(0.0)
         self.pad_confirm = False
         self.pad_cancel = False
         self.pad_sony = False
@@ -741,10 +1010,16 @@ struct UiContext(Movable):
         self.last_item_rect = RectF()
         self.bg_focusables = List[UInt64]()
         self.modal_focusables = List[UInt64]()
+        self._focus_rects = Dict[UInt64, RectF]()
         self.modal_depth = 0
         self.had_modal_prev_frame = False
         self.pointer_blocked = False
         self.active_modal_id = 0
+        self._modal_id_stack = List[UInt64]()
+        self._modal_start_prim_stack = List[Int]()
+        self._modal_overlay_prims = List[GpuUiPrim]()
+        self._ta_undo_stacks = Dict[UInt64, List[String]]()
+        self._ta_redo_stacks = Dict[UInt64, List[String]]()
         self.drag_drop = DragDropPayload()
         self.culled_items_this_frame = 0
         self._focused_text_id = 0
@@ -901,6 +1176,38 @@ struct UiContext(Movable):
         """CSS `:focus-visible` query: `True` only when `wid` is focused via keyboard/gamepad navigation."""
         return (not self._blocked_by_modal()) and self.focused_id == wid and self.focus_visible
 
+    @always_inline
+    def get_focused_id(self) -> UInt64:
+        """`FocusableUi` interface for downward `flint.platform.speech.narrate_ui_focus`."""
+        return self.focused_id
+
+    @always_inline
+    def get_focused_label(self) -> String:
+        """`FocusableUi` interface for downward `flint.platform.speech.narrate_ui_focus`."""
+        return self.focused_label
+
+    def set_content_scale(mut self, scale: Float32):
+        """Sets DPI `content_scale` multiplier (clamped to `[0.5, 4.0]`) for metrics & clip rects."""
+        var s = scale if isfinite(scale) else Float32(1.0)
+        self.content_scale = max(Float32(0.5), min(Float32(4.0), s))
+
+    @always_inline
+    def dp(self, logical_px: Float32) -> Float32:
+        """Scales a logical metric in density-independent pixels by `self.content_scale`."""
+        var v = logical_px if isfinite(logical_px) else Float32(0.0)
+        return v * self.content_scale
+
+    @always_inline
+    def scaled_rect(self, r: RectF) -> RectF:
+        """Scales a logical `RectF` by `self.content_scale`."""
+        var s = self.content_scale
+        return RectF(r.x * s, r.y * s, r.w * s, r.h * s)
+
+    def push_clip_scaled(mut self, r: RectF):
+        """Pushes a DPI-scaled clip rectangle onto `self.draw_list`."""
+        var sr = self.scaled_rect(r)
+        self.draw_list.push_clip_f(sr.x, sr.y, sr.right(), sr.bottom())
+
     # ---- Frame Lifecycle ----
 
     def begin_frame(
@@ -910,7 +1217,10 @@ struct UiContext(Movable):
         screen_h: Float32 = 720.0,
         dt: Float32 = 1.0 / 60.0,
         input_map: InputMap = InputMap(),
+        content_scale: Float32 = 0.0,
     ):
+        if isfinite(content_scale) and content_scale > Float32(0.0):
+            self.set_content_scale(content_scale)
         var next_sw = max(Float32(1.0), screen_w if isfinite(screen_w) else Float32(1280.0))
         var next_sh = max(Float32(1.0), screen_h if isfinite(screen_h) else Float32(720.0))
         if next_sw != self.screen_w or next_sh != self.screen_h:
@@ -968,7 +1278,11 @@ struct UiContext(Movable):
         self.scroll_stack.clear()
         self.bg_focusables.clear()
         self.modal_focusables.clear()
+        self._focus_rects.clear()
         self.modal_depth = 0
+        self._modal_id_stack.clear()
+        self._modal_start_prim_stack.clear()
+        self._modal_overlay_prims.clear()
         self.glass_any_unsettled = False
         self.hovered_id = 0
         self.last_item_id = 0
@@ -1071,6 +1385,8 @@ struct UiContext(Movable):
         self.key_c_pressed = input.key_pressed(UI_KEY_C)
         self.key_v_pressed = input.key_pressed(UI_KEY_V)
         self.key_x_pressed = input.key_pressed(UI_KEY_X)
+        self.key_y_pressed = input.key_pressed(UI_KEY_Y)
+        self.key_z_pressed = input.key_pressed(UI_KEY_Z)
 
         self.ime_delete_before = input.ime_delete_before
         self.ime_delete_after = input.ime_delete_after
@@ -1109,6 +1425,44 @@ struct UiContext(Movable):
         var p_down = input.gamepad_pressed(0, PAD_DOWN)
         var p_left = input.gamepad_pressed(0, PAD_LEFT)
         var p_right = input.gamepad_pressed(0, PAD_RIGHT)
+        # Left analog stick UI navigation & directional hold-repeat
+        var lx = input.gamepad_axis(0, PAD_AXIS_LEFT_X)
+        var ly = input.gamepad_axis(0, PAD_AXIS_LEFT_Y)
+        var stick_thresh = Float32(0.55)
+        var hold_x = 0
+        if input.gamepad_down(0, PAD_RIGHT) or (isfinite(lx) and lx >= stick_thresh):
+            hold_x = 1
+        elif input.gamepad_down(0, PAD_LEFT) or (isfinite(lx) and lx <= -stick_thresh):
+            hold_x = -1
+        var hold_y = 0
+        if input.gamepad_down(0, PAD_DOWN) or (isfinite(ly) and ly >= stick_thresh):
+            hold_y = 1
+        elif input.gamepad_down(0, PAD_UP) or (isfinite(ly) and ly <= -stick_thresh):
+            hold_y = -1
+        var rep_fire = False
+        if hold_x == 0 and hold_y == 0:
+            self._pad_nav_hold_x = 0
+            self._pad_nav_hold_y = 0
+            self._pad_nav_repeat_timer = Float32(0.0)
+        elif hold_x != self._pad_nav_hold_x or hold_y != self._pad_nav_hold_y:
+            self._pad_nav_hold_x = hold_x
+            self._pad_nav_hold_y = hold_y
+            self._pad_nav_repeat_timer = Float32(0.38)
+            rep_fire = True
+        else:
+            self._pad_nav_repeat_timer -= self.dt
+            if self._pad_nav_repeat_timer <= Float32(0.0):
+                self._pad_nav_repeat_timer = Float32(0.11)
+                rep_fire = True
+        if rep_fire:
+            if hold_x > 0:
+                p_right = True
+            elif hold_x < 0:
+                p_left = True
+            if hold_y > 0:
+                p_down = True
+            elif hold_y < 0:
+                p_up = True
         var pd_down = p_down or p_right
         var pd_up = p_up or p_left
         self.pad_nav_dx = (Float32(1.0) if p_right else Float32(0.0)) - (Float32(1.0) if p_left else Float32(0.0))
@@ -1415,6 +1769,12 @@ struct UiContext(Movable):
             var fl_opt = self._focus_labels.get(self.focused_id)
             if fl_opt:
                 self.focused_label = fl_opt.value()
+
+        # Flush deferred modal overlay command list on top of all background widgets
+        if len(self._modal_overlay_prims) > 0:
+            for mi in range(len(self._modal_overlay_prims)):
+                self.draw_list.prims.append(self._modal_overlay_prims[mi])
+            self._modal_overlay_prims.clear()
 
         if not self._popup_seen:
             self._open_popup_id = 0
@@ -1727,14 +2087,24 @@ struct UiContext(Movable):
             self.modal_focusables.append(wid)
         else:
             self.bg_focusables.append(wid)
+        if wid != 0 and self.last_item_id == wid and (self.last_item_rect.w > Float32(0.0) or self.last_item_rect.h > Float32(0.0)):
+            self._focus_rects[wid] = self.last_item_rect
         if allow_auto_focus and self.focused_id == 0 and not self._blocked_by_modal():
             self.focused_id = wid
 
     def register_focusable_rect(mut self, wid: UInt64, rect: RectF, allow_auto_focus: Bool = True):
         """Registers a focusable widget ID together with its screen-space rect for 2D gamepad navigation."""
         self._register_focusable(wid, allow_auto_focus=allow_auto_focus)
+        self._focus_rects[wid] = rect
         self.cached_rects[wid] = rect
         self.cached_rect_epochs[wid] = self.frame_epoch
+
+    def focus_rect_of(self, wid: UInt64) -> Optional[RectF]:
+        """Returns the registered focusable screen-space rect for `wid`, falling back to `cached_rects`."""
+        var fr = self._focus_rects.get(wid)
+        if fr:
+            return fr.value()
+        return self.cached_rects.get(wid)
 
     def focus_move_2d(mut self, dx: Float32, dy: Float32) -> UInt64:
         """Moves keyboard/gamepad focus to the best 2D spatial neighbor along `(dx, dy)`.
@@ -1756,7 +2126,7 @@ struct UiContext(Movable):
         if n == 0:
             return UInt64(0)
 
-        var cur_opt = self.cached_rects.get(self.focused_id)
+        var cur_opt = self.focus_rect_of(self.focused_id)
         if not cur_opt:
             self.focused_id = ring[0]
             self.focus_visible = True
@@ -1771,7 +2141,7 @@ struct UiContext(Movable):
             var cand_id = ring[i]
             if cand_id == self.focused_id:
                 continue
-            var r_opt = self.cached_rects.get(cand_id)
+            var r_opt = self.focus_rect_of(cand_id)
             if not r_opt:
                 continue
             var cr = r_opt.value()
@@ -3729,6 +4099,115 @@ struct UiContext(Movable):
             self.draw_text_in_rect(lbl_r, label_text, self.studio_theme.font_body if self.dock_style_v2 else self.theme.font_size, self.theme.text_primary)
         return changed
 
+    def color_edit4(
+        mut self,
+        id: String,
+        label_text: String,
+        mut r_ch: Float32,
+        mut g_ch: Float32,
+        mut b_ch: Float32,
+        mut a_ch: Float32,
+        w: Float32 = 300.0,
+        show_hex: Bool = True,
+    ) -> Bool:
+        """RGBA color editor with checkerboard alpha swatch, 4 drag channels, HSV sync & `#RRGGBBAA` badge."""
+        var wid = self.widget_id(id)
+        var safe_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(300.0)
+        var row_h = self.theme.row_height
+        var r = self._alloc_item_rect(wid, safe_w, row_h)
+        var dis = self.is_disabled()
+        if not dis:
+            self.register_focusable_rect(wid, r)
+            self.set_focus_label(wid, label_text if label_text.byte_length() > 0 else id)
+
+        var blocked = self._blocked_by_modal() or dis
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var vals = List[Float32](length=4, fill=0.0)
+        vals[0] = max(Float32(0.0), min(Float32(1.0), r_ch)) if isfinite(r_ch) else Float32(0.0)
+        vals[1] = max(Float32(0.0), min(Float32(1.0), g_ch)) if isfinite(g_ch) else Float32(0.0)
+        vals[2] = max(Float32(0.0), min(Float32(1.0), b_ch)) if isfinite(b_ch) else Float32(0.0)
+        vals[3] = max(Float32(0.0), min(Float32(1.0), a_ch)) if isfinite(a_ch) else Float32(1.0)
+
+        var sw_sz = max(Float32(12.0), row_h - Float32(4.0))
+        var sw_r = RectF(r.x, r.y + Float32(2.0), sw_sz, sw_sz)
+        var hex_w = Float32(68.0) if show_hex else Float32(0.0)
+        var field_start = sw_r.right() + Float32(4.0)
+        var field_end = max(field_start + Float32(64.0), r.right() - hex_w - (Float32(4.0) if show_hex else Float32(0.0)))
+        var comp_w = max(Float32(14.0), (field_end - field_start - Float32(12.0)) * Float32(0.25))
+        var numeric_font = self.studio_theme.font_mono if self.dock_style_v2 else (self.theme.font_size * Float32(0.82))
+        var axis_cols = List[UInt32](length=4, fill=0)
+        axis_cols[0] = pack_rgba8(224, 82, 82, 255)
+        axis_cols[1] = pack_rgba8(92, 198, 108, 255)
+        axis_cols[2] = pack_rgba8(78, 148, 240, 255)
+        axis_cols[3] = pack_rgba8(190, 196, 210, 255)
+
+        var changed = False
+        for c in range(4):
+            var cid = self.widget_id(id + "#rgba" + String(c))
+            var cr = RectF(field_start + Float32(c) * (comp_w + Float32(4.0)), r.y + Float32(2.0), comp_w, row_h - Float32(4.0))
+            if not dis:
+                self.register_focusable_rect(cid, cr, allow_auto_focus=False)
+            var c_hov = (not ptr_blocked) and cr.contains(self.mouse_x, self.mouse_y)
+            if c_hov:
+                self.hovered_id = cid
+                self.hovered_rect = self._clip_hovered_rect(cr)
+                if self.mouse_pressed_l:
+                    self.active_id = cid
+                    self._set_focused(cid)
+            var c_drag = (not blocked) and self.active_id == cid and self.mouse_down_l
+            if c_drag and (not self.mouse_pressed_l) and isfinite(self.mouse_delta_x) and self.mouse_delta_x != Float32(0.0):
+                var fine = Float32(0.0015) if self.key_shift else Float32(0.005)
+                var nv = max(Float32(0.0), min(Float32(1.0), vals[c] + self.mouse_delta_x * fine))
+                if nv != vals[c]:
+                    vals[c] = nv
+                    changed = True
+            elif (not blocked) and self.focused_id == cid and (self.key_left_pressed or self.key_right_pressed):
+                var step = Float32(0.02) if self.key_right_pressed else Float32(-0.02)
+                var nv = max(Float32(0.0), min(Float32(1.0), vals[c] + step))
+                if nv != vals[c]:
+                    vals[c] = nv
+                    changed = True
+            var comp_focus = self.show_focus_ring(cid)
+            self.draw_list.add_rect(
+                cr.x, cr.y, cr.w, cr.h,
+                self.theme.bg_widget,
+                3.0,
+                Float32(2.0) if comp_focus else Float32(1.0),
+                self.theme.focus_ring if comp_focus else self.theme.border,
+            )
+            self.draw_list.add_rect(cr.x, cr.y, Float32(2.5), cr.h, axis_cols[c], Float32(1.0))
+            self.draw_text_in_rect(
+                RectF(cr.x + Float32(4.0), cr.y, max(Float32(8.0), cr.w - Float32(6.0)), cr.h),
+                format_float2(vals[c]),
+                numeric_font,
+                self.theme.text_primary,
+                UI_ALIGN_RIGHT,
+                UI_FONT_MONO,
+            )
+
+        if changed or r_ch != vals[0] or g_ch != vals[1] or b_ch != vals[2] or a_ch != vals[3]:
+            r_ch = vals[0]
+            g_ch = vals[1]
+            b_ch = vals[2]
+            a_ch = vals[3]
+
+        # Checkerboard + RGBA color swatch
+        var half = sw_sz * Float32(0.5)
+        self.draw_list.add_rect(sw_r.x, sw_r.y, half, half, pack_rgba8(180, 180, 180, 255))
+        self.draw_list.add_rect(sw_r.x + half, sw_r.y, half, half, pack_rgba8(110, 110, 110, 255))
+        self.draw_list.add_rect(sw_r.x, sw_r.y + half, half, half, pack_rgba8(110, 110, 110, 255))
+        self.draw_list.add_rect(sw_r.x + half, sw_r.y + half, half, half, pack_rgba8(180, 180, 180, 255))
+        var r8 = Int(vals[0] * Float32(255.0) + Float32(0.5))
+        var g8 = Int(vals[1] * Float32(255.0) + Float32(0.5))
+        var b8 = Int(vals[2] * Float32(255.0) + Float32(0.5))
+        var a8 = Int(vals[3] * Float32(255.0) + Float32(0.5))
+        self.draw_list.add_rect(sw_r.x, sw_r.y, sw_r.w, sw_r.h, pack_rgba8(r8, g8, b8, a8), Float32(3.0), Float32(1.0), self.theme.border)
+        if show_hex:
+            var hex_r = RectF(field_end + Float32(4.0), r.y + Float32(2.0), hex_w, row_h - Float32(4.0))
+            self.draw_list.add_rect(hex_r.x, hex_r.y, hex_r.w, hex_r.h, self.theme.bg_window, Float32(3.0), Float32(1.0), self.theme.border)
+            self.draw_text_in_rect(hex_r, rgba_to_hex(vals[0], vals[1], vals[2], vals[3]), numeric_font, self.theme.text_muted, UI_ALIGN_CENTER, UI_FONT_MONO)
+        return changed
+
     # ---- Clipboard & IME API ----
 
     def set_clipboard(mut self, text: String):
@@ -4820,16 +5299,18 @@ struct UiContext(Movable):
         w: Float32 = 260.0,
         h: Float32 = 72.0,
         placeholder: String = "",
+        word_wrap: Bool = False,
     ) -> Bool:
         """UTF-8 multi-line text editor widget (`#063`): supports `\\n` newlines, multi-line
-        rendering, `Enter` newline insertion (`Ctrl+Enter` leaves submit to caller), `Up`/`Down`
+        rendering, soft word-wrap (`word_wrap=True`), `Ctrl+Z`/`Ctrl+Y` undo/redo, IME preedit
+        & commit, `Enter` newline insertion (`Ctrl+Enter` leaves submit to caller), `Up`/`Down`
         line navigation, `Home`/`End` per-line jumps, clipboard `Ctrl+C/V/X/A`, mouse click
         positioning, vertical/horizontal scroll, and blinking cursor rendering."""
         var wid = self.widget_id(id)
         var safe_w = w if (isfinite(w) and w > Float32(0.0)) else Float32(260.0)
         var safe_h = h if (isfinite(h) and h > Float32(20.0)) else Float32(72.0)
         var r = self._alloc_item_rect(wid, safe_w, safe_h)
-        self._register_focusable(wid, allow_auto_focus=False)
+        self.register_focusable_rect(wid, r, allow_auto_focus=False)
         self.set_focus_label(wid, id if id.byte_length() > 0 else placeholder)
         self._text_widget_ids.append(wid)
 
@@ -4859,6 +5340,8 @@ struct UiContext(Movable):
         var line_h = max(Float32(14.0), font_size * Float32(1.35))
 
         var edited = False
+        var did_undo_or_redo = False
+        var pre_edit_text = text
         var focused = (not blocked) and self.focused_id == wid
         if focused:
             self._focused_text_id = wid
@@ -4866,6 +5349,10 @@ struct UiContext(Movable):
             self.virtual_keyboard.visible = True
             self.virtual_keyboard_visible = True
             self.set_focus_label(wid, id)
+            if self.ime_active:
+                self.ime_widget_id = wid
+                self.ime_widget_name = id
+                self._ime_widget_seen = True
 
         # Mouse wheel vertical scroll when hovered
         if hovered and abs(self.mouse_wheel) > Float32(0.001) and not self._wheel_consumed:
@@ -4911,6 +5398,53 @@ struct UiContext(Movable):
             if self.key_ctrl and self.key_a_pressed:
                 st.select_anchor_cp = 0
                 st.cursor_cp = len(codes)
+
+            # Ctrl+Z undo / Ctrl+Y or Ctrl+Shift+Z redo
+            if self.key_ctrl and self.key_z_pressed and not self.key_shift:
+                var u_opt = self._ta_undo_stacks.get(wid)
+                if u_opt and len(u_opt.value()) > 0:
+                    var u_stack = u_opt.value().copy()
+                    var prev_txt = u_stack.pop()
+                    self._ta_undo_stacks[wid] = u_stack^
+                    var r_opt = self._ta_redo_stacks.get(wid)
+                    var r_stack = r_opt.value().copy() if r_opt else List[String]()
+                    r_stack.append(text)
+                    self._ta_redo_stacks[wid] = r_stack^
+                    codes = decode_utf8(prev_txt)
+                    st.cursor_cp = len(codes)
+                    st.select_anchor_cp = -1
+                    edited = True
+                    did_undo_or_redo = True
+            elif self.key_ctrl and (self.key_y_pressed or (self.key_z_pressed and self.key_shift)):
+                var r_opt = self._ta_redo_stacks.get(wid)
+                if r_opt and len(r_opt.value()) > 0:
+                    var r_stack = r_opt.value().copy()
+                    var next_txt = r_stack.pop()
+                    self._ta_redo_stacks[wid] = r_stack^
+                    var u_opt = self._ta_undo_stacks.get(wid)
+                    var u_stack = u_opt.value().copy() if u_opt else List[String]()
+                    u_stack.append(text)
+                    self._ta_undo_stacks[wid] = u_stack^
+                    codes = decode_utf8(next_txt)
+                    st.cursor_cp = len(codes)
+                    st.select_anchor_cp = -1
+                    edited = True
+                    did_undo_or_redo = True
+
+            # IME commit string insertion
+            if self.ime_commit.byte_length() > 0:
+                var ime_codes = Self._filter_multi_line_codes(self.ime_commit)
+                self.ime_commit = ""
+                if len(ime_codes) > 0:
+                    var lo = st.cursor_cp
+                    var hi = st.cursor_cp
+                    if st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp:
+                        lo = min(st.cursor_cp, st.select_anchor_cp)
+                        hi = max(st.cursor_cp, st.select_anchor_cp)
+                    codes = Self._insert_codepoints_replacing(codes, lo, hi, ime_codes)
+                    st.cursor_cp = lo + len(ime_codes)
+                    st.select_anchor_cp = -1
+                    edited = True
 
             if self.key_ctrl and self.key_c_pressed and has_sel:
                 var slice = encode_utf8(codes, sel_lo, sel_hi)
@@ -5068,6 +5602,14 @@ struct UiContext(Movable):
 
         if edited:
             text = encode_utf8(codes)
+            if not did_undo_or_redo and text != pre_edit_text:
+                var u_opt = self._ta_undo_stacks.get(wid)
+                var u_stack = u_opt.value().copy() if u_opt else List[String]()
+                if len(u_stack) >= 64:
+                    _ = u_stack.pop(0)
+                u_stack.append(pre_edit_text)
+                self._ta_undo_stacks[wid] = u_stack^
+                self._ta_redo_stacks[wid] = List[String]()
 
         # Compute line layout, caret coordinates & scroll bounds
         var line_starts = Self._line_starts_of(codes)
@@ -5141,23 +5683,44 @@ struct UiContext(Movable):
             var has_sel = focused and st.select_anchor_cp >= 0 and st.select_anchor_cp != st.cursor_cp
             var sel_lo = min(st.cursor_cp, st.select_anchor_cp) if has_sel else 0
             var sel_hi = max(st.cursor_cp, st.select_anchor_cp) if has_sel else 0
-            for li in range(n_lines):
-                var ly = pad_y + Float32(li) * line_h - st.scroll_y
-                if ly + line_h < r.y or ly > r.bottom():
-                    continue
-                var ls = line_starts[li]
-                var le = Self._line_end_of(codes, line_starts, li)
-                if has_sel and sel_hi > ls and sel_lo <= le:
-                    var ov_lo = max(ls, sel_lo)
-                    var ov_hi = min(le, sel_hi)
-                    var sx0 = self._measure_text(encode_utf8(codes, ls, ov_lo), font_size)
-                    var sx1 = self._measure_text(encode_utf8(codes, ls, ov_hi), font_size)
-                    var sw = max(Float32(4.0), sx1 - sx0)
-                    self.draw_list.add_rect(draw_x + sx0, ly + Float32(1.0), sw, line_h - Float32(2.0), self.theme.accent_dim, Float32(2.0))
-                if le > ls:
-                    var line_str = encode_utf8(codes, ls, le)
-                    var bl = self._optical_baseline(ly + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
-                    self._draw_text_at_baseline(line_str, draw_x, bl, font_size, self.theme.text_primary, UI_FONT_REGULAR)
+            if word_wrap:
+                var avg_ch = max(Float32(6.0), font_size * Float32(0.55))
+                var max_cols = max(4, Int(inner_w / avg_ch))
+                var wrapped = soft_wrap_text_lines(text, max_cols)
+                for wli in range(len(wrapped)):
+                    var ly = pad_y + Float32(wli) * line_h - st.scroll_y
+                    if ly + line_h < r.y or ly > r.bottom():
+                        continue
+                    if wrapped[wli].byte_length() > 0:
+                        var bl = self._optical_baseline(ly + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
+                        self._draw_text_at_baseline(wrapped[wli], pad_x, bl, font_size, self.theme.text_primary, UI_FONT_REGULAR)
+            else:
+                for li in range(n_lines):
+                    var ly = pad_y + Float32(li) * line_h - st.scroll_y
+                    if ly + line_h < r.y or ly > r.bottom():
+                        continue
+                    var ls = line_starts[li]
+                    var le = Self._line_end_of(codes, line_starts, li)
+                    if has_sel and sel_hi > ls and sel_lo <= le:
+                        var ov_lo = max(ls, sel_lo)
+                        var ov_hi = min(le, sel_hi)
+                        var sx0 = self._measure_text(encode_utf8(codes, ls, ov_lo), font_size)
+                        var sx1 = self._measure_text(encode_utf8(codes, ls, ov_hi), font_size)
+                        var sw = max(Float32(4.0), sx1 - sx0)
+                        self.draw_list.add_rect(draw_x + sx0, ly + Float32(1.0), sw, line_h - Float32(2.0), self.theme.accent_dim, Float32(2.0))
+                    if le > ls:
+                        var line_str = encode_utf8(codes, ls, le)
+                        var bl = self._optical_baseline(ly + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
+                        self._draw_text_at_baseline(line_str, draw_x, bl, font_size, self.theme.text_primary, UI_FONT_REGULAR)
+            if focused and self.ime_active and self.ime_preedit.byte_length() > 0:
+                var pre_txt = self.ime_preedit
+                var pre_w = max(Float32(8.0), self._measure_text(pre_txt, font_size))
+                var px_ime = draw_x + caret_px
+                var py_ime = pad_y + caret_y_rel - st.scroll_y
+                var bl_ime = self._optical_baseline(py_ime + line_h * Float32(0.5), font_size, UI_FONT_REGULAR)
+                self.draw_list.add_rect(px_ime, py_ime, pre_w, line_h, self.theme.bg_widget, Float32(2.0))
+                self._draw_text_at_baseline(pre_txt, px_ime, bl_ime, font_size, self.theme.accent, UI_FONT_REGULAR)
+                self.draw_list.add_line(px_ime, py_ime + line_h - Float32(1.5), px_ime + pre_w, py_ime + line_h - Float32(1.5), Float32(1.5), self.theme.accent)
             if focused:
                 var show_caret = (self.animator.mode == UI_ANIM_INSTANT) or (Int(self.ui_time_sec * Float32(2.0)) % 2 == 0)
                 if show_caret:
@@ -5373,6 +5936,135 @@ struct UiContext(Movable):
         self.draw_list.add_circle(cx, cy, 5.0, self.theme.focus_ring, 1.5, pack_rgba8(255, 255, 255, 255))
         return changed
 
+    def curve_editor_multi(
+        mut self,
+        id: String,
+        mut keys: List[CurveKeyframe],
+        w: Float32 = 220.0,
+        h: Float32 = 120.0,
+    ) -> Bool:
+        """Multi-keyframe piecewise cubic Hermite curve editor with draggable keyframes."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, w, h)
+        self.register_focusable_rect(wid, r, allow_auto_focus=False)
+        var pad = Float32(8.0)
+        var plot = r.inset(pad, pad, pad, pad)
+        var cfoc = self.show_focus_ring(wid)
+        self.draw_list.add_rect(r.x, r.y, r.w, r.h, self.theme.bg_window, self.theme.corner_radius, Float32(1.5) if cfoc else Float32(1.0), self.studio_theme.focus_ring if cfoc else self.theme.border)
+        for g in range(1, 4):
+            var tg = Float32(g) * Float32(0.25)
+            self.draw_list.add_line(plot.x + plot.w * tg, plot.y, plot.x + plot.w * tg, plot.bottom(), 1.0, pack_rgba8(45, 50, 62, 180))
+            self.draw_list.add_line(plot.x, plot.y + plot.h * tg, plot.right(), plot.y + plot.h * tg, 1.0, pack_rgba8(45, 50, 62, 180))
+
+        var changed = False
+        var blocked = self._blocked_by_modal()
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        for ki in range(len(keys)):
+            var kid = self.widget_id(id + "#k" + String(ki))
+            var kx = plot.x + keys[ki].t * plot.w
+            var ky = plot.bottom() - keys[ki].value * plot.h
+            if not ptr_blocked and self.mouse_pressed_l:
+                var dx = self.mouse_x - kx
+                var dy = self.mouse_y - ky
+                if dx * dx + dy * dy <= Float32(64.0):
+                    self.active_id = kid
+                    self._set_focused(wid)
+            if (not blocked) and self.active_id == kid and self.mouse_down_l and plot.w > Float32(1.0) and plot.h > Float32(1.0):
+                var lo_t = keys[ki - 1].t + Float32(0.01) if ki > 0 else Float32(0.0)
+                var hi_t = keys[ki + 1].t - Float32(0.01) if ki + 1 < len(keys) else Float32(1.0)
+                var nt = max(lo_t, min(hi_t, (self.mouse_x - plot.x) / plot.w))
+                var nv = max(Float32(0.0), min(Float32(1.0), (plot.bottom() - self.mouse_y) / plot.h))
+                if nt != keys[ki].t or nv != keys[ki].value:
+                    keys[ki].t = nt
+                    keys[ki].value = nv
+                    changed = True
+
+        # Sample smooth curve segments
+        var steps = 32
+        var prev_x = plot.x
+        var prev_y = plot.bottom() - eval_curve_keyframes(keys, Float32(0.0)) * plot.h
+        for s in range(1, steps + 1):
+            var ts = Float32(s) / Float32(steps)
+            var sx = plot.x + ts * plot.w
+            var sy = plot.bottom() - eval_curve_keyframes(keys, ts) * plot.h
+            self.draw_list.add_line(prev_x, prev_y, sx, sy, Float32(2.2), self.theme.accent)
+            prev_x = sx
+            prev_y = sy
+
+        for ki in range(len(keys)):
+            var kx = plot.x + keys[ki].t * plot.w
+            var ky = plot.bottom() - keys[ki].value * plot.h
+            self.draw_list.add_circle(kx, ky, Float32(4.5), self.theme.focus_ring, Float32(1.5), pack_rgba8(255, 255, 255, 255))
+        return changed
+
+    def gradient_editor(
+        mut self,
+        id: String,
+        mut stops: List[GradientStop],
+        mut selected_stop: Int,
+        w: Float32 = 240.0,
+        h: Float32 = 34.0,
+    ) -> Bool:
+        """Interactive multi-stop RGBA gradient ramp editor with selectable & draggable stops."""
+        var wid = self.widget_id(id)
+        var safe_w = w if (isfinite(w) and w > Float32(20.0)) else Float32(240.0)
+        var safe_h = h if (isfinite(h) and h > Float32(20.0)) else Float32(34.0)
+        var r = self._alloc_item_rect(wid, safe_w, safe_h)
+        self.register_focusable_rect(wid, r, allow_auto_focus=False)
+        var bar_h = max(Float32(12.0), r.h - Float32(12.0))
+        var bar = RectF(r.x + Float32(4.0), r.y + Float32(2.0), max(Float32(12.0), r.w - Float32(8.0)), bar_h)
+
+        # Render gradient slices across the bar
+        var slices = 24
+        var slice_w = bar.w / Float32(slices)
+        for i in range(slices):
+            var tm = (Float32(i) + Float32(0.5)) / Float32(slices)
+            var rgba = eval_gradient_stops(stops, tm)
+            var col = pack_rgba8(
+                Int(rgba[0] * Float32(255.0) + Float32(0.5)),
+                Int(rgba[1] * Float32(255.0) + Float32(0.5)),
+                Int(rgba[2] * Float32(255.0) + Float32(0.5)),
+                Int(rgba[3] * Float32(255.0) + Float32(0.5)),
+            )
+            self.draw_list.add_rect(bar.x + Float32(i) * slice_w, bar.y, slice_w + Float32(0.5), bar.h, col)
+        self.draw_list.add_rect(bar.x, bar.y, bar.w, bar.h, 0, Float32(2.0), Float32(1.0), self.theme.border)
+
+        var changed = False
+        var blocked = self._blocked_by_modal()
+        var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
+        var marker_y = bar.bottom() + Float32(5.0)
+        for si in range(len(stops)):
+            var sid = self.widget_id(id + "#stop" + String(si))
+            var mx = bar.x + stops[si].t * bar.w
+            var hit_r = RectF(mx - Float32(6.0), bar.bottom() - Float32(2.0), Float32(12.0), Float32(14.0))
+            if not ptr_blocked and hit_r.contains(self.mouse_x, self.mouse_y) and self.mouse_pressed_l:
+                selected_stop = si
+                self.active_id = sid
+                self._set_focused(wid)
+            if (not blocked) and self.active_id == sid and self.mouse_down_l and bar.w > Float32(1.0):
+                var lo_t = stops[si - 1].t if si > 0 else Float32(0.0)
+                var hi_t = stops[si + 1].t if si + 1 < len(stops) else Float32(1.0)
+                var nt = max(lo_t, min(hi_t, (self.mouse_x - bar.x) / bar.w))
+                if nt != stops[si].t:
+                    stops[si].t = nt
+                    changed = True
+            var scol = pack_rgba8(
+                Int(stops[si].r * Float32(255.0) + Float32(0.5)),
+                Int(stops[si].g * Float32(255.0) + Float32(0.5)),
+                Int(stops[si].b * Float32(255.0) + Float32(0.5)),
+                255,
+            )
+            var is_sel = si == selected_stop
+            self.draw_list.add_circle(
+                bar.x + stops[si].t * bar.w,
+                marker_y,
+                Float32(4.5) if is_sel else Float32(3.5),
+                scol,
+                Float32(1.8) if is_sel else Float32(1.0),
+                self.theme.focus_ring if is_sel else pack_rgba8(220, 224, 232, 255),
+            )
+        return changed
+
     # ---- Drag & Drop ----
 
     def begin_drag_source(mut self, payload_kind: String, int_val: Int = 0, str_val: String = "") -> Bool:
@@ -5424,17 +6116,23 @@ struct UiContext(Movable):
         if not is_open:
             return False
         var wid = self.widget_id("modal:" + id)
+        var prev_modal = self.active_modal_id
         self.modal_depth += 1
+        self._modal_id_stack.append(prev_modal)
         self.active_modal_id = wid
         self.had_modal_prev_frame = True  # Immediately trap background focus & input
 
         if (self.key_esc_pressed and not self.ime_active) or self.pad_cancel:
             is_open = False
             self.modal_depth -= 1
+            var restored = self._modal_id_stack.pop() if len(self._modal_id_stack) > 0 else UInt64(0)
+            self.active_modal_id = restored
             if self.modal_depth == 0:
-                self.active_modal_id = 0
                 self.had_modal_prev_frame = False
             return False
+
+        # Defer modal primitives into top overlay command list (flushed in `end_frame`)
+        self._modal_start_prim_stack.append(len(self.draw_list.prims))
 
         # Full-screen dim backdrop
         var safe_sw = max(Float32(0.0), self.screen_w) if isfinite(self.screen_w) else Float32(1280.0)
@@ -5477,6 +6175,17 @@ struct UiContext(Movable):
             if len(self.box_stack) > 1:
                 _ = self.box_stack.pop()
                 _ = self.id_stack.pop()
+            if len(self._modal_id_stack) > 0:
+                var restored = self._modal_id_stack.pop()
+                if self.modal_depth > 0:
+                    self.active_modal_id = restored
+            if len(self._modal_start_prim_stack) > 0:
+                var start_idx = self._modal_start_prim_stack.pop()
+                var total_prims = len(self.draw_list.prims)
+                if start_idx >= 0 and start_idx < total_prims:
+                    for pi in range(start_idx, total_prims):
+                        self._modal_overlay_prims.append(self.draw_list.prims[pi])
+                    self.draw_list.prims.resize(start_idx, GpuUiPrim())
 
     # =========================================================================
     # Studio v2 Tactile Widgets (`StudioTheme` + `UiAnimator` + `:focus-visible`)

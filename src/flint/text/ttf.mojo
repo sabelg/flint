@@ -229,6 +229,143 @@ struct VariationAxis(Copyable, ImplicitlyCopyable, Movable):
         self.maximum = maximum
 
 
+@fieldwise_init
+struct ColorGlyphLayer(Copyable, ImplicitlyCopyable, Movable):
+    """One paint layer decoded from OpenType `COLR` v0 + `CPAL` color emoji tables."""
+    var glyph_id: Int
+    var palette_index: Int
+    var r: UInt8
+    var g: UInt8
+    var b: UInt8
+    var a: UInt8
+    var use_foreground: Bool
+
+    def __init__(out self):
+        self.glyph_id = 0
+        self.palette_index = 0xFFFF
+        self.r = 255
+        self.g = 255
+        self.b = 255
+        self.a = 255
+        self.use_foreground = True
+
+
+@always_inline
+def _ttf_u16_at(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 2 > len(data):
+        return 0
+    return (Int(data[off]) << 8) | Int(data[off + 1])
+
+
+@always_inline
+def _ttf_u32_at(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 4 > len(data):
+        return 0
+    return (
+        (Int(data[off]) << 24)
+        | (Int(data[off + 1]) << 16)
+        | (Int(data[off + 2]) << 8)
+        | Int(data[off + 3])
+    )
+
+
+def cpal_lookup_rgba(
+    cpal_data: List[UInt8],
+    cpal_off: Int,
+    cpal_len: Int,
+    entry_index: Int,
+    palette_index: Int = 0,
+) -> Tuple[UInt8, UInt8, UInt8, UInt8]:
+    """Resolves a `(palette_index, entry_index)` color record from an OpenType `CPAL` table (BGRA -> RGBA)."""
+    if cpal_off < 0 or cpal_len < 14 or cpal_off + cpal_len > len(cpal_data):
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var num_entries = _ttf_u16_at(cpal_data, cpal_off + 2)
+    var num_palettes = _ttf_u16_at(cpal_data, cpal_off + 4)
+    var num_records = _ttf_u16_at(cpal_data, cpal_off + 6)
+    var records_rel = _ttf_u32_at(cpal_data, cpal_off + 8)
+    if num_entries <= 0 or num_palettes <= 0 or entry_index < 0 or entry_index >= num_entries:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var pal = max(0, min(num_palettes - 1, palette_index))
+    var idx_off = cpal_off + 12 + pal * 2
+    if idx_off + 2 > cpal_off + cpal_len:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var first_rec = _ttf_u16_at(cpal_data, idx_off)
+    var rec_idx = first_rec + entry_index
+    if rec_idx < 0 or rec_idx >= num_records:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    var rec_off = cpal_off + records_rel + rec_idx * 4
+    if rec_off < cpal_off or rec_off + 4 > cpal_off + cpal_len:
+        return (UInt8(255), UInt8(255), UInt8(255), UInt8(255))
+    # OpenType CPAL ColorRecord byte order is BGRA
+    var b = cpal_data[rec_off]
+    var g = cpal_data[rec_off + 1]
+    var r = cpal_data[rec_off + 2]
+    var a = cpal_data[rec_off + 3]
+    return (r, g, b, a)
+
+
+def colr_find_base_glyph_record(
+    data: List[UInt8], colr_off: Int, colr_len: Int, glyph_id: Int
+) -> Tuple[Bool, Int, Int]:
+    """Binary-searches `COLR` v0 `BaseGlyphRecord`s for `glyph_id`. Returns `(found, first_layer, num_layers)`."""
+    if glyph_id < 0 or colr_off < 0 or colr_len < 14 or colr_off + colr_len > len(data):
+        return (False, 0, 0)
+    var num_base = _ttf_u16_at(data, colr_off + 2)
+    var base_rel = _ttf_u32_at(data, colr_off + 4)
+    if num_base <= 0 or base_rel < 14 or base_rel + num_base * 6 > colr_len:
+        return (False, 0, 0)
+    var lo = 0
+    var hi = num_base - 1
+    while lo <= hi:
+        var mid = (lo + hi) >> 1
+        var rec = colr_off + base_rel + mid * 6
+        var gid = _ttf_u16_at(data, rec)
+        if gid == glyph_id:
+            return (True, _ttf_u16_at(data, rec + 2), _ttf_u16_at(data, rec + 4))
+        elif gid < glyph_id:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return (False, 0, 0)
+
+
+def parse_colr_cpal_layers(
+    colr_data: List[UInt8],
+    cpal_data: List[UInt8],
+    glyph_id: Int,
+    palette_index: Int = 0,
+    colr_off: Int = 0,
+    colr_len: Int = -1,
+    cpal_off: Int = 0,
+    cpal_len: Int = -1,
+) -> List[ColorGlyphLayer]:
+    """Decodes `COLR` v0 layers for `glyph_id` and resolves their RGBA colors via `CPAL`."""
+    var out = List[ColorGlyphLayer]()
+    var clen = len(colr_data) - colr_off if colr_len < 0 else colr_len
+    var plen = len(cpal_data) - cpal_off if cpal_len < 0 else cpal_len
+    var rec = colr_find_base_glyph_record(colr_data, colr_off, clen, glyph_id)
+    if not rec[0] or rec[2] <= 0:
+        return out^
+    var layer_rel = _ttf_u32_at(colr_data, colr_off + 8)
+    var num_layers_total = _ttf_u16_at(colr_data, colr_off + 12)
+    var first = rec[1]
+    var count = rec[2]
+    if first < 0 or first + count > num_layers_total:
+        return out^
+    if layer_rel < 14 or layer_rel + (first + count) * 4 > clen:
+        return out^
+    for i in range(count):
+        var l_off = colr_off + layer_rel + (first + i) * 4
+        var lgid = _ttf_u16_at(colr_data, l_off)
+        var p_entry = _ttf_u16_at(colr_data, l_off + 2)
+        if p_entry == 0xFFFF:
+            out.append(ColorGlyphLayer(lgid, p_entry, 255, 255, 255, 255, True))
+        else:
+            var rgba = cpal_lookup_rgba(cpal_data, cpal_off, plen, p_entry, palette_index)
+            out.append(ColorGlyphLayer(lgid, p_entry, rgba[0], rgba[1], rgba[2], rgba[3], False))
+    return out^
+
+
 struct TrueTypeFont(Copyable, Movable):
     var data: List[UInt8]
     var valid: Bool
@@ -268,9 +405,13 @@ struct TrueTypeFont(Copyable, Movable):
     var cff_charset_off: Int
     var cff_units_per_em: Int
     var has_hmtx: Bool
-    # GDEF / GSUB cached table offsets
+    # GDEF / GSUB / COLR / CPAL cached table offsets
     var gdef_offset: Int
     var gsub_offset: Int
+    var colr_offset: Int
+    var colr_length: Int
+    var cpal_offset: Int
+    var cpal_length: Int
 
     def __init__(out self):
         self.data = List[UInt8]()
@@ -312,6 +453,10 @@ struct TrueTypeFont(Copyable, Movable):
         self.has_hmtx = False
         self.gdef_offset = -1
         self.gsub_offset = -1
+        self.colr_offset = -1
+        self.colr_length = 0
+        self.cpal_offset = -1
+        self.cpal_length = 0
 
     # ---- bytes ----
 
@@ -389,6 +534,10 @@ struct TrueTypeFont(Copyable, Movable):
         self.has_hmtx = False
         self.gdef_offset = -1
         self.gsub_offset = -1
+        self.colr_offset = -1
+        self.colr_length = 0
+        self.cpal_offset = -1
+        self.cpal_length = 0
         if len(self.data) < 12:
             self.error = "not a font file (too short)"
             return False
@@ -504,10 +653,45 @@ struct TrueTypeFont(Copyable, Movable):
                 return False
         self.gdef_offset = self.table("GDEF")
         self.gsub_offset = self.table("GSUB")
+        self.colr_offset = self.table("COLR")
+        self.colr_length = self.table_length("COLR")
+        self.cpal_offset = self.table("CPAL")
+        self.cpal_length = self.table_length("CPAL")
         self.read_axes()
         self._populate_default_gpos_caches()
         self.valid = True
         return True
+
+    def has_colr_table(self) -> Bool:
+        """True when both `COLR` and `CPAL` color emoji tables are present in this font."""
+        return self.colr_offset >= 0 and self.colr_length >= 14 and self.cpal_offset >= 0 and self.cpal_length >= 14
+
+    def cpal_palette_count(self) -> Int:
+        """Returns the number of color palettes declared in the `CPAL` table."""
+        if self.cpal_offset < 0 or self.cpal_length < 14:
+            return 0
+        return self.u16(self.cpal_offset + 4)
+
+    def has_color_glyph(self, glyph_id: Int) -> Bool:
+        """Returns True if `glyph_id` has a `COLR` v0 multi-layer color glyph definition."""
+        if not self.has_colr_table():
+            return False
+        return colr_find_base_glyph_record(self.data, self.colr_offset, self.colr_length, glyph_id)[0]
+
+    def lookup_colr_layers(self, glyph_id: Int, palette_index: Int = 0) -> List[ColorGlyphLayer]:
+        """Returns ordered `COLR` v0 + `CPAL` color layers for `glyph_id` (bottom-to-top paint order)."""
+        if not self.has_colr_table():
+            return List[ColorGlyphLayer]()
+        return parse_colr_cpal_layers(
+            self.data,
+            self.data,
+            glyph_id,
+            palette_index,
+            self.colr_offset,
+            self.colr_length,
+            self.cpal_offset,
+            self.cpal_length,
+        )
 
     def pick_cmap(mut self) -> Bool:
         var cmap = self.table("cmap")

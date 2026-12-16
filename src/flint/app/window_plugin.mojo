@@ -8,6 +8,7 @@ Provides:
   polling window events into `InputStateResource` in `STAGE_FIRST` (before
   `InputPlugin` consumes `InputState`), and tearing down cleanly in `STAGE_SHUTDOWN`.
 """
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.app.engine_app import (
     EngineApp,
@@ -21,6 +22,8 @@ from flint.app.engine_app import (
 from flint.core.jobs import JobPool
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.input.plugin import InputStateResource, ensure_headless_input_swap_hook
+from flint.platform.android_window import AndroidWindow
+from flint.platform.ios_window import IosWindow
 from flint.platform.macos_window import CocoaWindow
 from flint.platform.os import os_sleep_ms
 from flint.platform.text_input_v3 import TI3_CHANGE_CAUSE_OTHER
@@ -28,10 +31,17 @@ from flint.platform.vulkan import VulkanGpu
 from flint.platform.wayland import CURSOR_SHAPE_DEFAULT, WaylandWindow
 from flint.platform.win32_window import Win32Window
 
+comptime _TARGET_IS_ANDROID: Bool = is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]()
+comptime _TARGET_IS_IOS: Bool = is_defined["TARGET_OS_IPHONE"]() or is_defined["FLINT_TARGET_IOS"]()
+
 
 def active_window_backend_name() -> String:
     """Returns the native windowing backend selected for the active `CompilationTarget`."""
-    comptime if CompilationTarget.is_macos():
+    comptime if _TARGET_IS_IOS:
+        return "ios_uikit"
+    elif _TARGET_IS_ANDROID:
+        return "android_native"
+    elif CompilationTarget.is_macos():
         return "macos_cocoa"
     elif CompilationTarget.is_linux():
         return "linux_wayland_x11_kms"
@@ -55,6 +65,8 @@ struct WindowStateResource(Resource, Movable):
     var windows: List[WaylandWindow]
     var macos_windows: List[CocoaWindow]
     var win32_windows: List[Win32Window]
+    var android_windows: List[AndroidWindow]
+    var ios_windows: List[IosWindow]
     # IME request from the app's UI: a text field has keyboard focus, with its caret rectangle in
     # framebuffer pixels. Sent to the backend (`WaylandWindow.set_text_input`) on every poll.
     var text_input_wanted: Bool
@@ -92,6 +104,8 @@ struct WindowStateResource(Resource, Movable):
         self.windows = List[WaylandWindow]()
         self.macos_windows = List[CocoaWindow]()
         self.win32_windows = List[Win32Window]()
+        self.android_windows = List[AndroidWindow]()
+        self.ios_windows = List[IosWindow]()
         self.text_input_wanted = False
         self.text_input_rect = (Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0))
         self.cursor_shape = CURSOR_SHAPE_DEFAULT
@@ -147,7 +161,11 @@ struct WindowStateResource(Resource, Movable):
 
     def has_native_window(self) -> Bool:
         """True when an OS window handle is active on the current target platform."""
-        comptime if CompilationTarget.is_macos():
+        comptime if _TARGET_IS_IOS:
+            return len(self.ios_windows) > 0
+        elif _TARGET_IS_ANDROID:
+            return len(self.android_windows) > 0
+        elif CompilationTarget.is_macos():
             return len(self.macos_windows) > 0
         elif CompilationTarget.is_linux():
             return len(self.windows) > 0
@@ -155,8 +173,14 @@ struct WindowStateResource(Resource, Movable):
             return len(self.win32_windows) > 0
 
     def framebuffer_size(self) -> Tuple[Int, Int]:
-        """Returns the current physical framebuffer `(width, height)` across Linux/macOS/Windows."""
-        comptime if CompilationTarget.is_macos():
+        """Returns the current physical framebuffer `(width, height)` across all targets."""
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                return self.ios_windows[0].framebuffer_size()
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                return self.android_windows[0].framebuffer_size()
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 return self.macos_windows[0].framebuffer_size()
         elif CompilationTarget.is_linux():
@@ -168,8 +192,14 @@ struct WindowStateResource(Resource, Movable):
         return (max(1, self.width), max(1, self.height))
 
     def present_pixels(mut self, mut pixels: List[UInt32], width: Int, height: Int):
-        """Cross-OS software/readback presentation across Wayland/X11/KMS, Cocoa, and Win32."""
-        comptime if CompilationTarget.is_macos():
+        """Cross-OS software/readback presentation across Desktop & Mobile targets."""
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                self.ios_windows[0].present_argb(pixels, width, height)
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                self.android_windows[0].present_argb(pixels, width, height)
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 self.macos_windows[0].present_argb(pixels, width, height)
         elif CompilationTarget.is_linux():
@@ -180,8 +210,14 @@ struct WindowStateResource(Resource, Movable):
                 self.win32_windows[0].present_argb(pixels, width, height)
 
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
-        """Detaches any active Vulkan swapchain from the platform window across Linux/macOS/Windows."""
-        comptime if CompilationTarget.is_macos():
+        """Detaches any active Vulkan swapchain from the platform window across Desktop & Mobile."""
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                return self.ios_windows[0].detach_vulkan(vk)
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                return self.android_windows[0].detach_vulkan(vk)
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 return self.macos_windows[0].detach_vulkan(vk)
         elif CompilationTarget.is_linux():
@@ -193,8 +229,14 @@ struct WindowStateResource(Resource, Movable):
         return False
 
     def clipboard_get(mut self) -> String:
-        """Reads UTF-8 text from the native OS clipboard across Linux/macOS/Windows."""
-        comptime if CompilationTarget.is_macos():
+        """Reads UTF-8 text from the native OS clipboard across Desktop & Mobile."""
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                return self.ios_windows[0].clipboard_get()
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                return self.android_windows[0].clipboard_get()
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 return self.macos_windows[0].clipboard_get()
         elif CompilationTarget.is_linux():
@@ -206,8 +248,14 @@ struct WindowStateResource(Resource, Movable):
         return String()
 
     def clipboard_set(mut self, text: String):
-        """Writes UTF-8 text to the native OS clipboard across Linux/macOS/Windows."""
-        comptime if CompilationTarget.is_macos():
+        """Writes UTF-8 text to the native OS clipboard across Desktop & Mobile."""
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                self.ios_windows[0].clipboard_set(text)
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                self.android_windows[0].clipboard_set(text)
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 self.macos_windows[0].clipboard_set(text)
         elif CompilationTarget.is_linux():
@@ -220,7 +268,13 @@ struct WindowStateResource(Resource, Movable):
     def clear_close_request(mut self):
         """Cancels a pending close request on both the resource and the underlying native OS window."""
         self.close_requested = False
-        comptime if CompilationTarget.is_macos():
+        comptime if _TARGET_IS_IOS:
+            if len(self.ios_windows) > 0:
+                self.ios_windows[0].close_requested = False
+        elif _TARGET_IS_ANDROID:
+            if len(self.android_windows) > 0:
+                self.android_windows[0].close_requested = False
+        elif CompilationTarget.is_macos():
             if len(self.macos_windows) > 0:
                 self.macos_windows[0].close_requested = False
         elif CompilationTarget.is_linux():
@@ -279,6 +333,12 @@ struct WindowStateResource(Resource, Movable):
         for i in range(len(self.win32_windows)):
             self.win32_windows[i].shutdown()
         self.win32_windows.clear()
+        for i in range(len(self.android_windows)):
+            self.android_windows[i].shutdown()
+        self.android_windows.clear()
+        for i in range(len(self.ios_windows)):
+            self.ios_windows[i].shutdown()
+        self.ios_windows.clear()
         self.initialized = False
 
     def __deinit__(deinit self):
@@ -299,7 +359,35 @@ def _sys_window_startup(
     ref win_res = win_opt.value()[unsafe_offset=0]
     if win_res.headless or win_res.initialized:
         return
-    comptime if CompilationTarget.is_macos():
+    comptime if _TARGET_IS_IOS:
+        var win = IosWindow()
+        if win.initialize(win_res.width, win_res.height):
+            var fb = win.framebuffer_size()
+            if fb[0] > 0 and fb[1] > 0:
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+            win_res.content_scale = win.content_scale()
+            win_res.focused = win.focused
+            win_res.ios_windows.append(win^)
+            win_res.initialized = True
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = True
+    elif _TARGET_IS_ANDROID:
+        var win = AndroidWindow()
+        if win.initialize(win_res.width, win_res.height):
+            var fb = win.framebuffer_size()
+            if fb[0] > 0 and fb[1] > 0:
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+            win_res.content_scale = win.content_scale()
+            win_res.focused = win.focused
+            win_res.android_windows.append(win^)
+            win_res.initialized = True
+            var in_opt = resources.get_ptr_mut[InputStateResource]()
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = True
+    elif CompilationTarget.is_macos():
         var win = CocoaWindow()
         win.window_title = win_res.title
         if win.initialize(win_res.width, win_res.height, win_res.title):
@@ -362,7 +450,49 @@ def _sys_window_poll(
         return
     ref win_res = win_opt.value()[unsafe_offset=0]
     win_res.resized = False
-    comptime if CompilationTarget.is_macos():
+    comptime if _TARGET_IS_IOS:
+        if len(win_res.ios_windows) == 0:
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = False
+            return
+        ref win = win_res.ios_windows[0]
+        if in_opt:
+            in_opt.value()[unsafe_offset=0].has_os_window = True
+            ref input_state = in_opt.value()[unsafe_offset=0].input
+            input_state.begin_frame()
+            win.set_virtual_keyboard(win_res.text_input_wanted)
+            win.poll_events(input_state)
+        var fb = win.framebuffer_size()
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
+            win_res.width = fb[0]
+            win_res.height = fb[1]
+            win_res.resized = True
+        win_res.content_scale = win.content_scale()
+        win_res.focused = win.focused
+        if win.should_close():
+            win_res.close_requested = True
+    elif _TARGET_IS_ANDROID:
+        if len(win_res.android_windows) == 0:
+            if in_opt:
+                in_opt.value()[unsafe_offset=0].has_os_window = False
+            return
+        ref win = win_res.android_windows[0]
+        if in_opt:
+            in_opt.value()[unsafe_offset=0].has_os_window = True
+            ref input_state = in_opt.value()[unsafe_offset=0].input
+            input_state.begin_frame()
+            win.set_virtual_keyboard(win_res.text_input_wanted)
+            win.poll_events(input_state)
+        var fb = win.framebuffer_size()
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
+            win_res.width = fb[0]
+            win_res.height = fb[1]
+            win_res.resized = True
+        win_res.content_scale = win.content_scale()
+        win_res.focused = win.focused
+        if win.should_close():
+            win_res.close_requested = True
+    elif CompilationTarget.is_macos():
         if len(win_res.macos_windows) == 0:
             if in_opt:
                 in_opt.value()[unsafe_offset=0].has_os_window = False
@@ -372,6 +502,16 @@ def _sys_window_poll(
             in_opt.value()[unsafe_offset=0].has_os_window = True
             ref input_state = in_opt.value()[unsafe_offset=0].input
             input_state.begin_frame()
+            win.set_text_input(
+                win_res.text_input_wanted,
+                win_res.text_input_rect[0],
+                win_res.text_input_rect[1],
+                win_res.text_input_rect[2],
+                win_res.text_input_rect[3],
+            )
+            if win_res.cursor_shape_dirty:
+                _ = win.set_cursor_shape(win_res.cursor_shape)
+                win_res.cursor_shape_dirty = False
             win.poll_events(input_state)
         var fb = win.framebuffer_size()
         if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):
@@ -436,6 +576,16 @@ def _sys_window_poll(
             in_opt.value()[unsafe_offset=0].has_os_window = True
             ref input_state = in_opt.value()[unsafe_offset=0].input
             input_state.begin_frame()
+            win.set_text_input(
+                win_res.text_input_wanted,
+                win_res.text_input_rect[0],
+                win_res.text_input_rect[1],
+                win_res.text_input_rect[2],
+                win_res.text_input_rect[3],
+            )
+            if win_res.cursor_shape_dirty:
+                _ = win.set_cursor_shape(win_res.cursor_shape)
+                win_res.cursor_shape_dirty = False
             win.poll_events(input_state)
         var fb = win.framebuffer_size()
         if fb[0] > 0 and fb[1] > 0 and (fb[0] != win_res.width or fb[1] != win_res.height):

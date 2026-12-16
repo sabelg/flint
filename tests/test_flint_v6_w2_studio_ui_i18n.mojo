@@ -22,8 +22,65 @@ from flint.core.math import Quat, Vec3
 from flint.devtools.mcp_auth import sign_mcp_envelope
 from flint.devtools.problems import DIAG_ERROR, DIAG_SRC_LSP, DIAG_WARNING
 from flint.ecs.world import Entity, World
-from flint.input.input_map import InputMap
+from flint.input.input_map import (
+    ACTION_AXIS1D,
+    ACTION_AXIS2D,
+    ACTION_BOOL,
+    ActionChord,
+    AxisCurve,
+    InputContext,
+    InputMap,
+    MOD_NONE,
+    MOD_SHIFT,
+    MOD_SUPER,
+)
+from flint.app.window_plugin import WindowStateResource, active_window_backend_name
+from flint.platform.file_dialog import (
+    FILE_DIALOG_FOLDER,
+    FILE_DIALOG_OPEN,
+    FILE_DIALOG_SAVE,
+    FileDialogRequest,
+    FileFilter,
+    build_kdialog_argv,
+    build_xdg_portal_filechooser_argv,
+    build_zenity_argv,
+    open_file_dialog,
+    parse_dialog_stdout_paths,
+    pick_folder_dialog,
+    save_file_dialog,
+    win32_build_ofn_filter_utf16,
+    win32_pack_openfilenamew,
+    win32_parse_ofn_paths,
+)
+from flint.platform.kms import KmsWindow
+from flint.platform.macos_window import (
+    CocoaWindow,
+    MACOS_DELEGATE_DID_RESIGN_KEY,
+    NS_EVENT_FLAGS_CHANGED,
+    NS_EVENT_SCROLL_WHEEL,
+    NS_MOD_COMMAND,
+    NS_MOD_SHIFT,
+    NX_DEVICERCMDKEYMASK,
+    NX_DEVICERSHIFTKEYMASK,
+)
 from flint.platform.os import file_size, make_dirs, remove_file
+from flint.platform.speech import (
+    A11Y_ROLE_BUTTON,
+    A11Y_ROLE_CHECKBOX,
+    A11yTree,
+    SpeechQueueResource,
+    macos_nsaccessibility_post_announcement,
+    narrate_ui_focus,
+    win32_uia_raise_announcement,
+)
+from flint.platform.win32_window import (
+    IS_WINDOWS,
+    WM_KILLFOCUS,
+    Win32Window,
+    utf8_to_utf16le,
+    win32_pack_candidateform,
+    win32_pack_compositionform,
+)
 from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, RenderCameraPacket
 from flint.net.coop_oplog import (
     ACTOR_HUMAN,
@@ -37,7 +94,7 @@ from flint.net.coop_oplog import (
     EDLT_OP_SPAWN,
     EDLT_OP_TWEAK_SET,
 )
-from flint.render.font import SdfFont
+from flint.render.font import Glyph, SdfFont
 from flint.render.plugin import MaterialOverrideComponent
 from flint.scene.transform_hierarchy import LocalTransform, Parent
 from flint.studio.agent_bus import (
@@ -116,13 +173,24 @@ from flint.studio.viewport_transform import (
 )
 from flint.text.catalog import (
     MessageCatalog,
+    cldr_ordinal_category,
     cldr_plural_category,
+    format_icu_pattern,
+    format_locale_currency,
+    format_locale_date,
     format_locale_float,
     format_locale_int,
+    format_locale_time,
 )
 from flint.text.rich_text import resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters, script_of
-from flint.text.ttf import TrueTypeFont, ttc_face_count
+from flint.text.ttf import (
+    TrueTypeFont,
+    colr_find_base_glyph_record,
+    cpal_lookup_rgba,
+    parse_colr_cpal_layers,
+    ttc_face_count,
+)
 from flint.ui.button_glyphs import (
     ACTION_CAMERA_RESET,
     ACTION_LOOK,
@@ -144,15 +212,42 @@ from flint.ui.button_glyphs import (
     button_from_pad_code,
     pad_label_for_layout,
 )
-from flint.platform.input import InputState, PAD_RIGHT_STICK
-from flint.ui.context import UiContext
+from flint.platform.input import (
+    InputState,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_RT,
+    PAD_LB,
+    PAD_RB,
+    PAD_RIGHT_STICK,
+)
+from flint.ui.context import (
+    CurveKeyframe,
+    GradientStop,
+    UiContext,
+    eval_curve_keyframes,
+    eval_gradient_stops,
+    hex_to_rgba,
+    hsv_to_rgb,
+    rgb_to_hsv,
+    rgba_to_hex,
+    soft_wrap_text_lines,
+)
 from flint.ui.draw_list import (
     PRIM_GLASS_LENS,
     UI_FLAG_GLASS_DISPERSION,
     UI_FLAG_GLASS_SMIN,
     UiDrawList,
 )
-from flint.ui.flexbox_dock import FLEX_COL, FlexStyle, FlexTree, RectF
+from flint.ui.flexbox_dock import (
+    FLEX_COL,
+    FLEX_ROW,
+    FLEX_WRAP,
+    FLEX_WRAP_REVERSE,
+    FlexStyle,
+    FlexTree,
+    RectF,
+)
 from flint.ui.hud import (
     COLORBLIND_DEUTAN,
     COLORBLIND_NONE,
@@ -1220,6 +1315,380 @@ def test_pillar6_wave2a_authoring_cutover() raises:
     print("[PASS] Pillar 6: Wave 2A Timeline/Graph/CodeDrawer/AudioDeck/OrthoGizmo & Incremental FLAD Autosave")
 
 
+def test_pillar7_pod4_platform_ui_text_input() raises:
+    # 1. Desktop platform guards, DPI, IME, pointer lock, multi-monitor KMS & window_plugin
+    assert_false(IS_WINDOWS, "IS_WINDOWS must be False on Linux host")
+    assert_true(active_window_backend_name().byte_length() > 0)
+    var w32 = Win32Window()
+    w32.apply_dpi_changed_rect(144, Int32(10), Int32(20), Int32(1930), Int32(1100))
+    assert_equal(w32.dpi, 144)
+    assert_equal(w32.width, 1920)
+    assert_equal(w32.height, 1080)
+    assert_true(abs(w32.content_scale() - Float32(1.5)) < Float32(0.01))
+    w32.set_text_input(True, Float32(120.0), Float32(240.0), Float32(2.0), Float32(18.0))
+    assert_true(w32.ime_active and w32.ime_caret_x == 120 and w32.ime_caret_y == 240)
+    assert_equal(len(win32_pack_compositionform(10, 20)), 28)
+    assert_equal(len(win32_pack_candidateform(10, 20)), 32)
+    w32.set_pointer_lock(True)
+    var w32_in = InputState()
+    w32.process_win32_message(WM_KILLFOCUS, UInt64(0), Int64(0), w32_in)
+    assert_false(w32.pointer_locked, "WM_KILLFOCUS must release Win32 pointer lock")
+
+    var mac = CocoaWindow()
+    mac.width = 1280
+    mac.height = 720
+    mac.set_text_input(True, Float32(100.0), Float32(50.0), Float32(2.0), Float32(20.0))
+    var caret_r = mac.first_rect_for_character_range()
+    assert_true(abs(caret_r.x - 100.0) < 0.01 and abs(caret_r.y - 650.0) < 0.01)
+    var mac_in = InputState()
+    mac.apply_marked_text("にほ", 2, 0, mac_in)
+    assert_true(mac_in.ime_active and mac_in.ime_preedit == "にほ")
+    mac.apply_insert_text("日本", mac_in)
+    assert_equal(mac_in.ime_commit, "日本")
+    mac.process_cocoa_event(NS_EVENT_SCROLL_WHEEL, 0, UInt64(0), 0.0, 0.0, 0.0, 0.0, 2.5, "", mac_in, -1.25)
+    assert_true(abs(mac_in.wheel - Float32(2.5)) < Float32(0.01))
+    assert_true(abs(mac_in.wheel_x - Float32(-1.25)) < Float32(0.01))
+    mac.process_cocoa_event(
+        NS_EVENT_FLAGS_CHANGED, 60, NS_MOD_SHIFT | NX_DEVICERSHIFTKEYMASK | NS_MOD_COMMAND | NX_DEVICERCMDKEYMASK,
+        0.0, 0.0, 0.0, 0.0, 0.0, "", mac_in,
+    )
+    assert_true(mac_in.key_down(344) and not mac_in.key_down(340), "RShift must map to 344 distinct from LShift 340")
+    assert_true(mac_in.key_down(347) and not mac_in.key_down(343), "RCmd must map to 347 distinct from LCmd 343")
+    mac.set_pointer_lock(True)
+    mac.handle_delegate_event(MACOS_DELEGATE_DID_RESIGN_KEY)
+    assert_false(mac.pointer_locked, "MACOS_DELEGATE_DID_RESIGN_KEY must release pointer lock")
+    mac.push_dropped_file("/tmp/scene.flint", mac_in)
+    assert_equal(len(mac.pending_dropped_files), 1)
+    var kms = KmsWindow()
+    assert_equal(len(kms.list_connected_outputs(-1)), 0)
+    assert_false(kms.choose_output(-1, 1))
+    var wres = WindowStateResource(headless=True)
+    wres.set_text_input(True, Float32(10.0), Float32(20.0), Float32(2.0), Float32(14.0))
+    assert_true(wres.text_input_wanted)
+
+    # 2. Pure-Mojo Native File Dialogs (`file_dialog.mojo`)
+    var flt = List[FileFilter]()
+    flt.append(FileFilter("Images", "*.png;*.jpg"))
+    var req = FileDialogRequest("Open Texture", "/tmp", "hero.png", flt.copy(), True)
+    var w_filt = win32_build_ofn_filter_utf16(flt)
+    assert_true(len(w_filt) > 4 and w_filt[len(w_filt) - 1] == 0 and w_filt[len(w_filt) - 2] == 0)
+    var ofn = win32_pack_openfilenamew(0, 0x1000, 0x2000, 260, 0, 0, 0x80000)
+    assert_equal(len(ofn), 152)
+    var multi_u16 = utf8_to_utf16le("C:\\assets", True)
+    for u in utf8_to_utf16le("a.png", True):
+        multi_u16.append(u)
+    for u in utf8_to_utf16le("b.png", True):
+        multi_u16.append(u)
+    multi_u16.append(UInt16(0))
+    var parsed_w = win32_parse_ofn_paths(multi_u16, True)
+    assert_equal(len(parsed_w), 2)
+    assert_equal(parsed_w[0], "C:\\assets\\a.png")
+    assert_equal(parsed_w[1], "C:\\assets\\b.png")
+    var z_argv = build_zenity_argv(FILE_DIALOG_OPEN, req)
+    assert_true(len(z_argv) >= 4 and z_argv[1] == "--file-selection")
+    var k_argv = build_kdialog_argv(FILE_DIALOG_SAVE, req)
+    assert_true(len(k_argv) >= 4)
+    var p_argv = build_xdg_portal_filechooser_argv(FILE_DIALOG_FOLDER, req)
+    assert_true(len(p_argv) >= 10)
+    var std_paths = parse_dialog_stdout_paths("/tmp/one.png\n/tmp/two.png\r\n")
+    assert_equal(len(std_paths), 2)
+    assert_equal(std_paths[1], "/tmp/two.png")
+    var dr_open = open_file_dialog("Open", "/tmp", flt, True, dry_run=True)
+    var dr_save = save_file_dialog("Save", "/tmp", "out.png", flt, dry_run=True)
+    var dr_dir = pick_folder_dialog("Folder", "/tmp", dry_run=True)
+    assert_true(dr_open.backend.byte_length() > 0 and dr_save.backend.byte_length() > 0 and dr_dir.backend.byte_length() > 0)
+
+    # 3. Persistent A11yTree + Upward-Cycle-Free SpeechQueueResource & FocusableUi
+    var a11y = A11yTree()
+    a11y.upsert(10, A11Y_ROLE_BUTTON, "Play", Float32(10.0), Float32(20.0), Float32(120.0), Float32(36.0))
+    a11y.upsert(11, A11Y_ROLE_CHECKBOX, "VSync", Float32(10.0), Float32(70.0), Float32(120.0), Float32(24.0), parent_id=10, checked=True)
+    assert_equal(a11y.node_count(), 2)
+    assert_true(a11y.set_focus(11))
+    var fn_opt = a11y.focused_node()
+    assert_true(Bool(fn_opt))
+    assert_true(fn_opt.value().announcement_text().find("VSync, checkbox, checked") >= 0)
+    assert_equal(a11y.hit_test(Float32(25.0), Float32(80.0)), UInt64(11))
+    assert_equal(len(a11y.children_of(10)), 1)
+    assert_true(a11y.remove_node(11))
+    assert_equal(a11y.node_count(), 1)
+    assert_false(win32_uia_raise_announcement("Hello"))
+    assert_false(macos_nsaccessibility_post_announcement("Hello"))
+
+    # 4. LRU SDF Atlas Eviction (`render/font.mojo`)
+    var lru_font = SdfFont()
+    lru_font.valid = True
+    lru_font.atlas_width = 64
+    lru_font.atlas_height = 64
+    lru_font.channels = 1
+    lru_font.baked_count = 1
+    lru_font.baked_height = 32
+    lru_font.atlas = List[UInt8](length=64 * 64, fill=0)
+    lru_font.lookup = List[Int](length=0x2700, fill=-1)
+    lru_font.glyphs.append(Glyph())  # baked slot 0
+    # Dynamic slot 1 (stale, frame 1) & dynamic slot 2 (active, frame 2)
+    var g1 = Glyph()
+    g1.x = 0; g1.y = 32; g1.w = 16; g1.h = 16; g1.last_used_frame = 1
+    lru_font.glyphs.append(g1)
+    lru_font.dynamic_slot_cap_w[1] = 16
+    lru_font.dynamic_slot_cap_h[1] = 16
+    lru_font.dynamic_slot_codes[1] = 0x4E00
+    lru_font.extra[0x4E00] = 1
+    var g2 = Glyph()
+    g2.x = 16; g2.y = 32; g2.w = 16; g2.h = 16; g2.last_used_frame = 2
+    lru_font.glyphs.append(g2)
+    lru_font.dynamic_slot_cap_w[2] = 16
+    lru_font.dynamic_slot_cap_h[2] = 16
+    lru_font.dynamic_slot_codes[2] = 0x4E01
+    lru_font.extra[0x4E01] = 2
+    lru_font.frame_counter = 2
+    var evicted = lru_font._evict_lru_slot(12, 12)
+    assert_equal(evicted[2], 1, "LRU must evict oldest frame-1 slot 1 and preserve active frame-2 slot 2")
+    assert_equal(lru_font.lru_evictions, 1)
+    assert_equal(lru_font.flushes, 0)
+    assert_equal(lru_font.glyph_index(0x4E00), -1)
+    assert_equal(lru_font.glyph_index(0x4E01), 2, "Active mid-frame glyph must stay intact")
+
+    # 5. OpenType COLR v0 + CPAL Color Emoji Parser (`text/ttf.mojo`)
+    # Build a synthetic CPAL v0 table with 2 palettes x 2 entries (4 BGRA ColorRecords)
+    var cpal = List[UInt8]()
+    # Header: version=0, numPaletteEntries=2, numPalettes=2, numColorRecords=4, colorRecordsOffset=16
+    var cpal_hdr: List[Int] = [0, 0, 0, 2, 0, 2, 0, 4, 0, 0, 0, 16, 0, 0, 0, 2]
+    for b in cpal_hdr:
+        cpal.append(UInt8(b))
+    # Palette 0: entry 0 = Red (B=0,G=0,R=255,A=255), entry 1 = Yellow (B=0,G=220,R=255,A=255)
+    # Palette 1: entry 0 = Blue (B=255,G=0,R=0,A=255), entry 1 = Green (B=0,G=200,R=0,A=255)
+    var cpal_cols: List[Int] = [0, 0, 255, 255, 0, 220, 255, 255, 255, 0, 0, 255, 0, 200, 0, 255]
+    for b in cpal_cols:
+        cpal.append(UInt8(b))
+    # Build synthetic COLR v0 table: 1 BaseGlyphRecord (gid=42, firstLayer=0, numLayers=3) at off=14, LayerRecords at off=20
+    var colr = List[UInt8]()
+    var colr_bytes: List[Int] = [
+        0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 20, 0, 3,  # header (14 bytes)
+        0, 42, 0, 0, 0, 3,                           # BaseGlyphRecord: gid=42, first=0, count=3
+        0, 100, 0, 0,                                # Layer 0: gid=100, paletteEntry=0
+        0, 101, 0, 1,                                # Layer 1: gid=101, paletteEntry=1
+        0, 102, 255, 255,                            # Layer 2: gid=102, paletteEntry=0xFFFF (foreground)
+    ]
+    for b in colr_bytes:
+        colr.append(UInt8(b))
+    assert_true(colr_find_base_glyph_record(colr, 0, len(colr), 42)[0])
+    assert_false(colr_find_base_glyph_record(colr, 0, len(colr), 99)[0])
+    var p0 = cpal_lookup_rgba(cpal, 0, len(cpal), 0, 0)
+    assert_equal(Int(p0[0]), 255)
+    assert_equal(Int(p0[2]), 0)
+    var layers0 = parse_colr_cpal_layers(colr, cpal, 42, palette_index=0)
+    assert_equal(len(layers0), 3)
+    assert_equal(layers0[0].glyph_id, 100)
+    assert_equal(Int(layers0[0].r), 255)
+    assert_equal(Int(layers0[1].g), 220)
+    assert_true(layers0[2].use_foreground)
+    var layers1 = parse_colr_cpal_layers(colr, cpal, 42, palette_index=1)
+    assert_equal(Int(layers1[0].b), 255)
+    assert_equal(Int(layers1[1].g), 200)
+
+    # 6. ICU select / selectordinal / currency / date / time / Indian 2-2-3 grouping (`text/catalog.mojo`)
+    assert_equal(format_locale_int("en-IN", 1234567), "12,34,567")
+    assert_equal(format_locale_int("en-US", 1234567), "1,234,567")
+    assert_equal(cldr_ordinal_category("en-US", 1), "one")
+    assert_equal(cldr_ordinal_category("en-US", 2), "two")
+    assert_equal(cldr_ordinal_category("en-US", 3), "few")
+    assert_equal(cldr_ordinal_category("en-US", 11), "other")
+    assert_equal(cldr_ordinal_category("en-US", 22), "two")
+    var icu_args = Dict[String, String]()
+    icu_args["gender"] = "female"
+    icu_args["rank"] = "3"
+    assert_equal(
+        format_icu_pattern("{gender, select, male {He} female {She} other {They}} finished {rank, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}!", "en-US", icu_args),
+        "She finished 3rd!",
+    )
+    assert_equal(format_locale_currency("en-US", Float32(1250.5), "USD"), "$1,250.50")
+    assert_equal(format_locale_currency("de-DE", Float32(1250.5), "EUR"), "1.250,50 €")
+    assert_equal(format_locale_currency("ja-JP", Float32(1250.0), "JPY"), "¥1,250")
+    assert_equal(format_locale_date("en-US", 2026, 4, 9), "04/09/2026")
+    assert_equal(format_locale_date("de-DE", 2026, 4, 9), "09.04.2026")
+    assert_equal(format_locale_date("ja-JP", 2026, 4, 9), "2026/04/09")
+    assert_equal(format_locale_time("en-US", 15, 7), "3:07 PM")
+    assert_equal(format_locale_time("de-DE", 15, 7, 5), "15:07:05")
+
+    # 7. UiContext DPI + 2D focus rects + left-stick nav + color_edit4 + curve_editor_multi + gradient_editor + text_area + deferred modal + flex-wrap
+    var ui = UiContext()
+    ui.set_content_scale(Float32(2.0))
+    assert_true(abs(ui.dp(Float32(16.0)) - Float32(32.0)) < Float32(0.01))
+    var hsv = rgb_to_hsv(Float32(1.0), Float32(0.5), Float32(0.0))
+    var rgb_back = hsv_to_rgb(hsv[0], hsv[1], hsv[2])
+    assert_true(abs(rgb_back[0] - Float32(1.0)) < Float32(0.02) and abs(rgb_back[1] - Float32(0.5)) < Float32(0.02))
+    var hex_s = rgba_to_hex(Float32(1.0), Float32(0.0), Float32(0.5), Float32(0.5))
+    assert_equal(hex_s, "#FF008080")
+    var parsed_hex = hex_to_rgba("#FF008080")
+    assert_true(parsed_hex[0] and abs(parsed_hex[1] - Float32(1.0)) < Float32(0.01) and abs(parsed_hex[4] - Float32(128.0 / 255.0)) < Float32(0.01))
+
+    var wrapped = soft_wrap_text_lines("hello world from flint engine", 11)
+    assert_true(len(wrapped) >= 3)
+
+    # text_area Ctrl+Z / Ctrl+Y undo/redo + IME commit + soft word_wrap
+    var ta_ui = UiContext()
+    var ta_text = String("base")
+    var ta_in0 = InputState()
+    ta_ui.begin_frame(ta_in0, Float32(600.0), Float32(400.0))
+    _ = ta_ui.text_area("notes", ta_text, Float32(160.0), Float32(80.0), "Notes", word_wrap=True)
+    var ta_wid = ta_ui.last_item_id
+    ta_ui.focused_id = ta_wid
+    ta_ui.end_frame()
+
+    var ta_in1 = InputState()
+    ta_in1.begin_frame()
+    ta_in1.commit_ime_preedit("!")
+    ta_ui.begin_frame(ta_in1, Float32(600.0), Float32(400.0))
+    assert_true(ta_ui.text_area("notes", ta_text, Float32(160.0), Float32(80.0), "Notes", word_wrap=True))
+    assert_equal(ta_text, "!base")
+    ta_ui.end_frame()
+
+    var ta_in2 = InputState()
+    ta_in2.begin_frame()
+    ta_in2.set_key(341, True)  # LCtrl
+    ta_in2.set_key(90, True)   # Z
+    ta_ui.begin_frame(ta_in2, Float32(600.0), Float32(400.0))
+    assert_true(ta_ui.text_area("notes", ta_text, Float32(160.0), Float32(80.0), "Notes", word_wrap=True))
+    assert_equal(ta_text, "base", "Ctrl+Z in text_area must undo previous edit")
+    ta_ui.end_frame()
+
+    var ta_in3 = InputState()
+    ta_in3.begin_frame()
+    ta_in3.set_key(341, True)  # LCtrl
+    ta_in3.set_key(89, True)   # Y
+    ta_ui.begin_frame(ta_in3, Float32(600.0), Float32(400.0))
+    assert_true(ta_ui.text_area("notes", ta_text, Float32(160.0), Float32(80.0), "Notes", word_wrap=True))
+    assert_equal(ta_text, "!base", "Ctrl+Y in text_area must redo undone edit")
+    ta_ui.end_frame()
+
+    var ui_in = InputState()
+    ui.begin_frame(ui_in, Float32(800.0), Float32(600.0), Float32(1.0 / 60.0), content_scale=Float32(1.5))
+    assert_true(abs(ui.content_scale - Float32(1.5)) < Float32(0.01))
+    ui.begin_box("grid", FlexStyle.row(gap=8.0))
+    _ = ui.button("btn_a", "Alpha", Float32(90.0), Float32(28.0))
+    var id_a = ui.last_item_id
+    _ = ui.button("btn_b", "Beta", Float32(90.0), Float32(28.0))
+    var id_b = ui.last_item_id
+    ui.end_box()
+    assert_true(Bool(ui.focus_rect_of(id_a)) and Bool(ui.focus_rect_of(id_b)), "Interactive buttons must register 2D focus rects")
+    ui.focused_id = id_a
+    var moved = ui.focus_move_2d(Float32(1.0), Float32(0.0))
+    assert_equal(moved, id_b, "focus_move_2d(+1, 0) must move from Alpha to Beta")
+    var sq = SpeechQueueResource(prefer_atspi2=False, allow_atspi2=False)
+    assert_true(narrate_ui_focus(sq, ui, role="button") > 0, "FocusableUi downward narration must enqueue focused label")
+
+    var cr = Float32(0.2); var cg = Float32(0.4); var cb = Float32(0.8); var ca = Float32(0.9)
+    _ = ui.color_edit4("tint4", "Tint", cr, cg, cb, ca)
+    var ckeys = List[CurveKeyframe]()
+    ckeys.append(CurveKeyframe(Float32(0.0), Float32(0.0), Float32(1.0)))
+    ckeys.append(CurveKeyframe(Float32(0.5), Float32(0.75), Float32(0.5)))
+    ckeys.append(CurveKeyframe(Float32(1.0), Float32(1.0), Float32(0.0)))
+    _ = ui.curve_editor_multi("curve_m", ckeys)
+    assert_true(eval_curve_keyframes(ckeys, Float32(0.5)) > Float32(0.7))
+    var gstops = List[GradientStop]()
+    gstops.append(GradientStop(Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.0)))
+    gstops.append(GradientStop(Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0)))
+    var sel_stop = 0
+    _ = ui.gradient_editor("grad_ed", gstops, sel_stop)
+    var mid_rgba = eval_gradient_stops(gstops, Float32(0.5))
+    assert_true(abs(mid_rgba[0] - Float32(0.5)) < Float32(0.02) and abs(mid_rgba[2] - Float32(0.5)) < Float32(0.02))
+
+    # Deferred modal overlay draws on top of subsequent background widgets & restores nested modal stack
+    var m1_open = True
+    var m2_open = True
+    var bg_prims_before_modal = len(ui.draw_list.prims)
+    assert_true(ui.begin_modal("m1", "Outer Modal", Float32(300.0), Float32(200.0), m1_open))
+    var m1_id = ui.active_modal_id
+    assert_true(ui.begin_modal("m2", "Inner Modal", Float32(200.0), Float32(120.0), m2_open))
+    assert_true(ui.active_modal_id != m1_id)
+    ui.end_modal()
+    assert_equal(ui.active_modal_id, m1_id, "Closing nested modal must restore outer modal ID")
+    ui.end_modal()
+    assert_equal(len(ui.draw_list.prims), bg_prims_before_modal, "Modal prims must be deferred out of main draw_list until end_frame")
+    assert_true(len(ui._modal_overlay_prims) > 0)
+    ui.end_frame()
+    assert_true(len(ui.draw_list.prims) > bg_prims_before_modal, "end_frame must flush deferred modal overlay on top")
+
+    # Left analog stick UI navigation + hold-repeat
+    var stick_in = InputState()
+    stick_in.pads[0].connected = True
+    stick_in.pads[0].axes[PAD_AXIS_LEFT_X] = Float32(0.9)
+    ui.begin_frame(stick_in, Float32(800.0), Float32(600.0), Float32(0.016))
+    assert_true(ui.pad_nav_dx > Float32(0.5), "Left analog stick initial deflection must trigger UI nav")
+    ui.begin_frame(stick_in, Float32(800.0), Float32(600.0), Float32(0.40))
+    assert_true(ui.pad_nav_dx > Float32(0.5), "Held left analog stick must fire repeat pulse after hold delay")
+
+    # Flex-wrap multi-line layout (`flexbox_dock.mojo`)
+    var ft = FlexTree()
+    var wrap_root = ft.add_node(-1, FlexStyle.row(gap=10.0, pad=0.0).with_wrap(FLEX_WRAP, cross_gap=8.0))
+    var c0 = ft.add_node(wrap_root, FlexStyle(), Float32(100.0), Float32(30.0))
+    var c1 = ft.add_node(wrap_root, FlexStyle(), Float32(100.0), Float32(30.0))
+    var c2 = ft.add_node(wrap_root, FlexStyle(), Float32(100.0), Float32(30.0))
+    ft.solve(RectF(0.0, 0.0, 220.0, 200.0), wrap_root)
+    assert_true(abs(ft.nodes[c0].rect.y - Float32(0.0)) < Float32(0.5))
+    assert_true(abs(ft.nodes[c1].rect.y - Float32(0.0)) < Float32(0.5))
+    assert_true(ft.nodes[c2].rect.y >= Float32(37.5), "3rd item must wrap onto second row in 220px container")
+
+    var ft_rev = FlexTree()
+    var rroot = ft_rev.add_node(-1, FlexStyle.row(gap=10.0, pad=0.0).with_wrap(FLEX_WRAP_REVERSE, cross_gap=8.0))
+    var rc0 = ft_rev.add_node(rroot, FlexStyle(), Float32(100.0), Float32(30.0))
+    var rc1 = ft_rev.add_node(rroot, FlexStyle(), Float32(100.0), Float32(30.0))
+    var rc2 = ft_rev.add_node(rroot, FlexStyle(), Float32(100.0), Float32(30.0))
+    ft_rev.solve(RectF(0.0, 0.0, 220.0, 200.0), rroot)
+    assert_true(abs(ft_rev.nodes[rc0].rect.y - ft_rev.nodes[rc1].rect.y) < Float32(0.5))
+    assert_true(ft_rev.nodes[rc0].rect.y > ft_rev.nodes[rc2].rect.y, "FLEX_WRAP_REVERSE must stack wrapped lines bottom-to-top")
+
+    # 8. InputMap: MOD_SUPER, ActionChord, InputCombo, and Mouse/Axis rebinding
+    var imap = InputMap()
+    _ = imap.register_action("save_super", ACTION_BOOL)
+    _ = imap.register_action("light", ACTION_BOOL)
+    _ = imap.register_action("heavy", ACTION_BOOL)
+    _ = imap.register_action("throttle", ACTION_AXIS1D)
+    _ = imap.register_action("aim", ACTION_AXIS2D)
+    var ictx = InputContext("game", priority=10, strict_modifiers=True)
+    ictx.bind_key("save_super", 83, MOD_SUPER)  # Super+S
+    ictx.bind_key("light", 74, MOD_NONE)        # J
+    ictx.bind_key("heavy", 75, MOD_NONE)        # K
+    imap.add_context(ictx^)
+    imap.push_context("game")
+    assert_true(imap.rebind_mouse_button("game", "light", 2))
+    assert_true(imap.rebind_pad_axis("game", "throttle", PAD_AXIS_RT, Float32(1.0), AxisCurve()))
+    assert_true(imap.rebind_pad_stick("game", "aim", 1, AxisCurve()))
+    assert_true(imap.prompt_glyph_for("save_super").label.find("Super+") >= 0)
+
+    var chord_btns = List[Int]()
+    chord_btns.append(PAD_LB)
+    chord_btns.append(PAD_RB)
+    imap.register_chord(ActionChord("ultimate", required_pad_buttons=chord_btns))
+    var combo_steps = List[String]()
+    combo_steps.append("light")
+    combo_steps.append("light")
+    combo_steps.append("heavy")
+    imap.register_combo("finisher", "combo_finisher", combo_steps, Float32(0.5))
+
+    var im_in = InputState()
+    im_in.begin_frame()
+    im_in.set_key(343, True)  # LSuper
+    im_in.set_key(83, True)   # S
+    im_in.pads[0].connected = True
+    im_in.pads[0].set_control(PAD_LB, True)
+    im_in.pads[0].set_control(PAD_RB, True)
+    imap.update(im_in, Float32(0.016))
+    assert_true(imap.just_pressed("save_super"), "MOD_SUPER+S must fire save_super")
+    assert_true(imap.just_pressed("ultimate"), "Simultaneous LB+RB ActionChord must fire ultimate")
+
+    # Sequential timed InputCombo: light -> light -> heavy
+    var c_in = InputState()
+    c_in.begin_frame(); c_in.set_key(74, True); imap.update(c_in, Float32(0.05))
+    assert_equal(imap.combo_progress("finisher"), 1)
+    c_in.begin_frame(); c_in.set_key(74, False); imap.update(c_in, Float32(0.05))
+    c_in.begin_frame(); c_in.set_key(74, True); imap.update(c_in, Float32(0.05))
+    assert_equal(imap.combo_progress("finisher"), 2)
+    c_in.begin_frame(); c_in.set_key(74, False); c_in.set_key(75, True); imap.update(c_in, Float32(0.05))
+    assert_true(imap.combo_triggered("finisher") and imap.just_pressed("combo_finisher"), "Sequential combo must fire on final step within gap")
+    print("[PASS] Pillar 7: Pod 4 Platform/FileDialog/A11yTree/LRU-SDF/COLR-CPAL/ICU/UI-Widgets/InputMap-Combos")
+
+
 def main() raises:
     test_pillar1_offscreen_quadview_and_box_picking()
     test_pillar2_studio_shell_lsp_pty_curves_coop()
@@ -1227,4 +1696,5 @@ def main() raises:
     test_pillar4_ttc_indic_sea_gpos_and_fluent_icu()
     test_pillar5_concurrent_authenticated_agent_theatre()
     test_pillar6_wave2a_authoring_cutover()
-    print("=== ALL 6 FLINT V6 W2 STUDIO/UI/I18N/AGENT/WAVE2A PILLARS PASSED ===")
+    test_pillar7_pod4_platform_ui_text_input()
+    print("=== ALL 7 FLINT V6 W2 STUDIO/UI/I18N/AGENT/POD4 PILLARS PASSED ===")

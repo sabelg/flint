@@ -38,7 +38,9 @@ from std.math import sin, cos, exp, floor, abs, sqrt
 from std.ffi import external_call, _get_global
 from std.time import perf_counter_ns
 from std.sys import size_of
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
+from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.os import env_now, file_size, read_bytes, write_bytes, make_dirs, rename_file, close_fd
 from flint.platform.audio import WavClip
 from flint.platform.dsp import (
@@ -51,15 +53,54 @@ from flint.platform.dsp import (
     tube_saturate,
     wrap_phase01,
 )
-from flint.app.engine_app import Resource
 from flint.audio.formant_tts.api import FormantTTS, FORMANT_TTS_SAMPLE_RATE
 from flint.audio.formant_tts.voices import formant_voice, FV_DEFAULT
 from flint.audio.server import AudioServer, SoundHandle, BUS_VOICE
 from flint.core.serial import fnv64
-from flint.ecs.world import comp_hash64
-from flint.ml.kokoro import KokoroTTS, KOKORO_SAMPLE_RATE, KOKORO_STYLE_DIM
-from flint.ml.phonemize import G2P
-from flint.ui.context import UiContext
+from flint.ecs.world import Resource
+
+comptime KOKORO_SAMPLE_RATE: Int = 24000
+comptime KOKORO_STYLE_DIM: Int = 256
+
+comptime _SPEECH_IS_WINDOWS: Bool = (
+    is_defined["_WIN32"]()
+    or is_defined["FLINT_TARGET_WINDOWS"]()
+    or (
+        (not CompilationTarget.is_linux())
+        and (not CompilationTarget.is_macos())
+        and (not is_defined["TARGET_OS_IPHONE"]())
+        and (not is_defined["FLINT_TARGET_IOS"]())
+        and (not is_defined["__ANDROID__"]())
+        and (not is_defined["FLINT_TARGET_ANDROID"]())
+        and (not is_defined["__wasm__"]())
+        and (not is_defined["FLINT_TARGET_WASM"]())
+    )
+)
+
+
+def _speech_hash64(name: StaticString) -> UInt64:
+    """Local FNV-1a + SplitMix64 resource ID hash (matches `comp_hash64` without upward `ecs` helper calls)."""
+    var bytes = name.as_bytes()
+    var h = UInt64(0xCBF29CE484222325)
+    for i in range(len(bytes)):
+        h = (h ^ UInt64(bytes[i])) * UInt64(0x100000001B3)
+    h ^= h >> 30
+    h *= UInt64(0xBF58476D1CE4E5B9)
+    h ^= h >> 27
+    h *= UInt64(0x94D049BB133111EB)
+    h ^= h >> 31
+    return h if h != 0 else UInt64(1)
+
+
+trait FocusableUi:
+    """Downward focus-inspection interface implemented by `UiContext` so `flint.platform.speech`
+    never imports `flint.ui`."""
+
+    def get_focused_id(self) -> UInt64:
+        ...
+
+    def get_focused_label(self) -> String:
+        ...
 
 comptime SPEECH_OUT_RATE: Int = 48000
 comptime SPEECH_OUT_SR_F: Float32 = 48000.0
@@ -148,11 +189,16 @@ def kokoro_voice_preset(profile_id: Int) -> KokoroVoicePreset:
 # Backend selection & the process-wide Kokoro model
 # ==============================================================================
 
+comptime NeuralTtsEnsureFn = def(String, Bool) thin -> Bool
+comptime NeuralTtsSynthFn = def(String, String, Float64, Bool, Pointer[List[Float32], MutAnyOrigin]) thin -> Bool
+
+
 struct _KokoroSlot(Movable):
-    """Process-wide Kokoro state, behind `mutex` (a calloc'd, zero-initialised pthread mutex)."""
-    var tts: Optional[KokoroTTS]
-    var gb: Optional[G2P]
-    var dir: String          # the directory `tts` was loaded from (or last failed to load)
+    """Process-wide neural TTS hook & cache telemetry slot (zero upward `flint.ml` dependency)."""
+    var ensure_fn_addr: Int
+    var synth_fn_addr: Int
+    var loaded: Bool
+    var dir: String          # the directory neural weights were loaded from (or last failed to load)
     var tried: Bool
     var load_seconds: Float64
     var cache_hits: Int
@@ -161,8 +207,9 @@ struct _KokoroSlot(Movable):
     var mutex: Int
 
     def __init__(out self):
-        self.tts = None
-        self.gb = None
+        self.ensure_fn_addr = 0
+        self.synth_fn_addr = 0
+        self.loaded = False
         self.dir = String()
         self.tried = False
         self.load_seconds = 0.0
@@ -170,6 +217,31 @@ struct _KokoroSlot(Movable):
         self.cache_misses = 0
         self.kokoro_clips = 0
         self.mutex = external_call["calloc", Int](Int(1), Int(128))
+
+
+def register_neural_tts_provider(ensure_fn: NeuralTtsEnsureFn, synth_fn: NeuralTtsSynthFn):
+    """Registers an external neural TTS backend (e.g. `flint.ml.kokoro`) without introducing
+    an upward import from `flint.platform.speech` into `flint.ml`."""
+    var s = _slot()
+    _lock(s)
+    var ef = ensure_fn
+    var sf = synth_fn
+    s[].ensure_fn_addr = Pointer(to=ef).unsafe_bitcast[Int]()[unsafe_offset=0]
+    s[].synth_fn_addr = Pointer(to=sf).unsafe_bitcast[Int]()[unsafe_offset=0]
+    s[].tried = False
+    s[].loaded = False
+    _unlock(s)
+
+
+def clear_neural_tts_provider():
+    """Clears any registered neural TTS backend hook, reverting to Pure-Mojo Klatt formant TTS."""
+    var s = _slot()
+    _lock(s)
+    s[].ensure_fn_addr = 0
+    s[].synth_fn_addr = 0
+    s[].tried = False
+    s[].loaded = False
+    _unlock(s)
 
 
 def _slot_init() -> Optional[Pointer[NoneType, MutUntrackedOrigin]]:
@@ -240,25 +312,20 @@ def kokoro_weights_dir() -> String:
 
 
 def _ensure_kokoro_locked(s: Pointer[_KokoroSlot, MutAnyOrigin], dir: String) -> Bool:
-    """Load (once per weights directory) the model into the slot. Caller holds the lock."""
+    """Loads neural TTS weights through the registered provider hook. Caller holds the lock."""
+    if s[].ensure_fn_addr == 0 or s[].synth_fn_addr == 0:
+        return False
     if s[].tried and s[].dir == dir:
-        return True if s[].tts else False
+        return s[].loaded
     s[].tried = True
     s[].dir = dir
-    s[].tts = None
-    s[].gb = None
+    s[].loaded = False
     var t0 = perf_counter_ns()
-    try:
-        var gpu = env_now("FLINT_KOKORO_GPU") == "1"
-        var tts = KokoroTTS.load(dir, gpu)
-        s[].tts = tts^
-        if file_size(dir + "/lexicon/gb_gold.json") > 0:
-            s[].gb = G2P.load(dir + "/lexicon", True)
-    except e:
-        print("[flint.speech] Kokoro failed to load from", dir, "(", e, "), using the Klatt voice")
-        s[].tts = None
+    var gpu = env_now("FLINT_KOKORO_GPU") == "1"
+    var fn_addr = s[].ensure_fn_addr
+    s[].loaded = Pointer(to=fn_addr).unsafe_bitcast[NeuralTtsEnsureFn]()[unsafe_offset=0](dir, gpu)
     s[].load_seconds = Float64(perf_counter_ns() - t0) / 1e9
-    return True if s[].tts else False
+    return s[].loaded
 
 
 def active_speech_backend() -> Int:
@@ -293,56 +360,24 @@ def kokoro_clips_rendered() -> Int:
     return s[].kokoro_clips
 
 
-def _blend_voice(mut tts: KokoroTTS, spec: String) raises:
-    """Register the style blend `"a*0.7+b*0.3"` under its own name in `tts.voices`."""
-    if spec in tts.voices:
-        return
-    var acc = List[Float32]()
-    var total = Float32(0.0)
-    for part in spec.split("+"):
-        var p = String(part)
-        var w = Float32(1.0)
-        var name = p
-        var star = p.find("*")
-        if star >= 0:
-            name = String(p[byte=0:star])
-            w = Float32(Float64(String(p[byte=star + 1:])))
-        var pack = tts.voice(name)
-        if len(acc) == 0:
-            acc = List[Float32](length=len(pack), fill=0.0)
-        for k in range(min(len(acc), len(pack))):
-            acc[k] += pack[k] * w
-        total += w
-    if total > Float32(0.0) and total != Float32(1.0):
-        for k in range(len(acc)):
-            acc[k] /= total
-    tts.voices[spec] = acc^
-
-
 def _kokoro_dry_mono(text: String, preset: KokoroVoicePreset, speed: Float64) -> List[Float32]:
-    """Dry 24 kHz Kokoro speech; empty when the model is unavailable or synthesis fails."""
+    """Dry 24 kHz neural speech via registered provider hook; empty when unavailable."""
     var dir = kokoro_weights_dir()
     if dir.byte_length() == 0:
         return List[Float32]()
     var s = _slot()
     _lock(s)
     var out = List[Float32]()
-    if _ensure_kokoro_locked(s, dir):
-        try:
-            ref tts = s[].tts.value()
-            if preset.voice.find("+") >= 0:
-                _blend_voice(tts, preset.voice)
-            var phonemes: String
-            if preset.british and s[].gb:
-                phonemes = s[].gb.value().phonemize(text).phonemes
-            else:
-                phonemes = tts.g2p.phonemize(text).phonemes
-            var sp = tts.speak_phonemes(phonemes, preset.voice, speed)
-            out = sp.samples.copy()
+    if _ensure_kokoro_locked(s, dir) and s[].synth_fn_addr != 0:
+        var fn_addr = s[].synth_fn_addr
+        var out_ptr = Pointer[List[Float32], MutAnyOrigin](unsafe_from_address=Int(Pointer(to=out)))
+        var ok = Pointer(to=fn_addr).unsafe_bitcast[NeuralTtsSynthFn]()[unsafe_offset=0](
+            text, preset.voice, speed, preset.british, out_ptr
+        )
+        if ok and len(out) > 0:
             s[].kokoro_clips += 1
-        except e:
-            print("[flint.speech] Kokoro synthesis failed (", e, "), using the Klatt voice")
-            out = List[Float32]()
+        else:
+            out.clear()
     _unlock(s)
     return out^
 
@@ -940,6 +975,339 @@ comptime SPEECH_PRIO_CRITICAL: Int = 3
 comptime SPEECH_ROUTE_NONE: Int = 0
 comptime SPEECH_ROUTE_ATSPI2: Int = 1
 comptime SPEECH_ROUTE_FORMANT: Int = 2
+comptime SPEECH_ROUTE_UIA: Int = 3
+comptime SPEECH_ROUTE_NSACCESSIBILITY: Int = 4
+
+# Accessible Widget Roles (A11yTree / AT-SPI2 / UIA / NSAccessibility)
+comptime A11Y_ROLE_UNKNOWN: Int = 0
+comptime A11Y_ROLE_WINDOW: Int = 1
+comptime A11Y_ROLE_PANEL: Int = 2
+comptime A11Y_ROLE_BUTTON: Int = 3
+comptime A11Y_ROLE_CHECKBOX: Int = 4
+comptime A11Y_ROLE_SLIDER: Int = 5
+comptime A11Y_ROLE_TEXT_INPUT: Int = 6
+comptime A11Y_ROLE_LABEL: Int = 7
+comptime A11Y_ROLE_MENU_ITEM: Int = 8
+comptime A11Y_ROLE_TREE_ITEM: Int = 9
+comptime A11Y_ROLE_DIALOG: Int = 10
+comptime A11Y_ROLE_TAB: Int = 11
+
+comptime ATSPI2_MAX_POLL_MS: Int32 = 5
+
+
+def a11y_role_name(role: Int) -> String:
+    """Returns canonical accessible role name for screen readers."""
+    if role == A11Y_ROLE_WINDOW:
+        return "window"
+    if role == A11Y_ROLE_PANEL:
+        return "panel"
+    if role == A11Y_ROLE_BUTTON:
+        return "button"
+    if role == A11Y_ROLE_CHECKBOX:
+        return "checkbox"
+    if role == A11Y_ROLE_SLIDER:
+        return "slider"
+    if role == A11Y_ROLE_TEXT_INPUT:
+        return "text field"
+    if role == A11Y_ROLE_LABEL:
+        return "label"
+    if role == A11Y_ROLE_MENU_ITEM:
+        return "menu item"
+    if role == A11Y_ROLE_TREE_ITEM:
+        return "tree item"
+    if role == A11Y_ROLE_DIALOG:
+        return "dialog"
+    if role == A11Y_ROLE_TAB:
+        return "tab"
+    return "widget"
+
+
+@fieldwise_init
+struct A11yNode(Copyable, Movable):
+    """Persistent accessible UI widget node exposed to OS screen readers & automation trees."""
+    var id: UInt64
+    var parent_id: UInt64
+    var role: Int
+    var name: String
+    var value: String
+    var x: Float32
+    var y: Float32
+    var w: Float32
+    var h: Float32
+    var focused: Bool
+    var checked: Bool
+    var disabled: Bool
+    var expanded: Bool
+
+    def __init__(
+        out self,
+        id: UInt64 = 0,
+        role: Int = A11Y_ROLE_UNKNOWN,
+        name: String = "",
+        parent_id: UInt64 = 0,
+    ):
+        self.id = id
+        self.parent_id = parent_id
+        self.role = role
+        self.name = name
+        self.value = ""
+        self.x = 0.0
+        self.y = 0.0
+        self.w = 0.0
+        self.h = 0.0
+        self.focused = False
+        self.checked = False
+        self.disabled = False
+        self.expanded = False
+
+    def contains(self, px: Float32, py: Float32) -> Bool:
+        return px >= self.x and py >= self.y and px <= self.x + self.w and py <= self.y + self.h
+
+    def announcement_text(self) -> String:
+        """Builds a screen-reader-friendly description combining name, role, value, and state."""
+        var out = self.name if self.name.byte_length() > 0 else String("Unnamed")
+        var r = a11y_role_name(self.role)
+        if r.byte_length() > 0:
+            out += ", " + r
+        if self.value.byte_length() > 0:
+            out += ", " + self.value
+        if self.role == A11Y_ROLE_CHECKBOX:
+            out += ", checked" if self.checked else ", unchecked"
+        if self.disabled:
+            out += ", disabled"
+        return out^
+
+
+struct A11yTree(Copyable, Movable):
+    """Persistent accessible widget node table supporting incremental upsert, focus tracking,
+    hierarchy queries, hit-testing, and OS bridge notifications."""
+    var nodes: List[A11yNode]
+    var focused_id: UInt64
+    var version: UInt64
+
+    def __init__(out self):
+        self.nodes = List[A11yNode]()
+        self.focused_id = 0
+        self.version = 0
+
+    def clear(mut self):
+        self.nodes.clear()
+        self.focused_id = 0
+        self.version += 1
+
+    def node_count(self) -> Int:
+        return len(self.nodes)
+
+    def _find_index(self, id: UInt64) -> Int:
+        for i in range(len(self.nodes)):
+            if self.nodes[i].id == id:
+                return i
+        return -1
+
+    def upsert_node(mut self, node: A11yNode):
+        """Inserts or updates an accessible widget node by `node.id`."""
+        var idx = self._find_index(node.id)
+        if idx >= 0:
+            var prev_focus = self.nodes[idx].focused
+            self.nodes[idx] = node.copy()
+            if node.focused:
+                _ = self.set_focus(node.id)
+            elif prev_focus and self.focused_id == node.id:
+                self.nodes[idx].focused = True
+        else:
+            self.nodes.append(node.copy())
+            if node.focused:
+                _ = self.set_focus(node.id)
+        self.version += 1
+
+    def upsert(
+        mut self,
+        id: UInt64,
+        role: Int,
+        name: String,
+        x: Float32 = 0.0,
+        y: Float32 = 0.0,
+        w: Float32 = 0.0,
+        h: Float32 = 0.0,
+        value: String = "",
+        parent_id: UInt64 = 0,
+        focused: Bool = False,
+        checked: Bool = False,
+        disabled: Bool = False,
+    ):
+        self.upsert_node(
+            A11yNode(
+                id,
+                parent_id,
+                role,
+                name,
+                value,
+                x,
+                y,
+                w,
+                h,
+                focused,
+                checked,
+                disabled,
+                False,
+            )
+        )
+
+    def remove_node(mut self, id: UInt64) -> Bool:
+        var idx = self._find_index(id)
+        if idx < 0:
+            return False
+        _ = self.nodes.pop(idx)
+        if self.focused_id == id:
+            self.focused_id = 0
+        self.version += 1
+        return True
+
+    def set_focus(mut self, id: UInt64) -> Bool:
+        var found = False
+        for i in range(len(self.nodes)):
+            var is_target = self.nodes[i].id == id and id != 0
+            self.nodes[i].focused = is_target
+            if is_target:
+                found = True
+        self.focused_id = id if found else UInt64(0)
+        self.version += 1
+        return found
+
+    def get_node(self, id: UInt64) -> Optional[A11yNode]:
+        var idx = self._find_index(id)
+        if idx >= 0:
+            return self.nodes[idx].copy()
+        return None
+
+    def focused_node(self) -> Optional[A11yNode]:
+        if self.focused_id == 0:
+            return None
+        return self.get_node(self.focused_id)
+
+    def children_of(self, parent_id: UInt64) -> List[A11yNode]:
+        var out = List[A11yNode]()
+        for i in range(len(self.nodes)):
+            if self.nodes[i].parent_id == parent_id:
+                out.append(self.nodes[i].copy())
+        return out^
+
+    def hit_test(self, px: Float32, py: Float32) -> UInt64:
+        """Returns the deepest (last-registered) accessible node containing `(px, py)`."""
+        var i = len(self.nodes) - 1
+        while i >= 0:
+            if self.nodes[i].contains(px, py) and self.nodes[i].w > Float32(0.0) and self.nodes[i].h > Float32(0.0):
+                return self.nodes[i].id
+            i -= 1
+        return 0
+
+
+def win32_uia_raise_announcement(text: String, interrupt: Bool = False) -> Bool:
+    """Windows UIAutomation bridge hook (`uiautomationcore.dll` `UiaClientsAreListening`).
+    Returns `False` cleanly on non-Windows targets or when no UIA client is attached."""
+    if text.byte_length() == 0:
+        return False
+    comptime if _SPEECH_IS_WINDOWS:
+        var uia = dl_open("uiautomationcore.dll")
+        if uia == 0:
+            return False
+        var fn_listening = dl_sym(uia, "UiaClientsAreListening")
+        var active = False
+        if fn_listening != 0:
+            comptime ListenFn = def() thin abi("C") -> Int32
+            active = Pointer(to=fn_listening).unsafe_bitcast[ListenFn]()[unsafe_offset=0]() != Int32(0)
+        _ = dl_close(uia)
+        _ = interrupt
+        return active
+    else:
+        _ = interrupt
+        return False
+
+
+def win32_uia_notify_focus_node(node: A11yNode) -> Bool:
+    """Notifies Windows UIAutomation of focus moving to `node`."""
+    return win32_uia_raise_announcement(node.announcement_text(), True)
+
+
+def macos_nsaccessibility_post_announcement(text: String, interrupt: Bool = False) -> Bool:
+    """macOS NSAccessibility bridge hook posting `NSAccessibilityAnnouncementRequestedNotification`
+    to `NSApplication.sharedApplication` via `AppKit.framework`."""
+    if text.byte_length() == 0:
+        return False
+    comptime if CompilationTarget.is_macos():
+        var objc = dl_open("/usr/lib/libobjc.A.dylib")
+        var appkit = dl_open("/System/Library/Frameworks/AppKit.framework/AppKit")
+        if objc == 0 or appkit == 0:
+            if appkit != 0:
+                _ = dl_close(appkit)
+            if objc != 0:
+                _ = dl_close(objc)
+            return False
+        var fn_cls = dl_sym(objc, "objc_getClass")
+        var fn_sel = dl_sym(objc, "sel_registerName")
+        var fn_msg = dl_sym(objc, "objc_msgSend")
+        var fn_post = dl_sym(appkit, "NSAccessibilityPostNotificationWithUserInfo")
+        var ok = False
+        if fn_cls != 0 and fn_sel != 0 and fn_msg != 0 and fn_post != 0:
+            comptime GetClsFn = def(Int) thin abi("C") -> UInt64
+            comptime SelFn = def(Int) thin abi("C") -> UInt64
+            comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
+            comptime Msg1Fn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+            comptime Msg2Fn = def(UInt64, UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+            comptime PostFn = def(UInt64, UInt64, UInt64) thin abi("C") -> None
+
+            var s_app = String("NSApplication")
+            var s_str = String("NSString")
+            var s_dict = String("NSDictionary")
+            var s_shared = String("sharedApplication")
+            var s_utf8 = String("stringWithUTF8String:")
+            var s_dict_m = String("dictionaryWithObject:forKey:")
+            var cls_app = Pointer(to=fn_cls).unsafe_bitcast[GetClsFn]()[unsafe_offset=0](Int(s_app.as_c_string_span().ptr()))
+            var cls_str = Pointer(to=fn_cls).unsafe_bitcast[GetClsFn]()[unsafe_offset=0](Int(s_str.as_c_string_span().ptr()))
+            var cls_dict = Pointer(to=fn_cls).unsafe_bitcast[GetClsFn]()[unsafe_offset=0](Int(s_dict.as_c_string_span().ptr()))
+            var sel_shared = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_shared.as_c_string_span().ptr()))
+            var sel_utf8 = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_utf8.as_c_string_span().ptr()))
+            var sel_dict = Pointer(to=fn_sel).unsafe_bitcast[SelFn]()[unsafe_offset=0](Int(s_dict_m.as_c_string_span().ptr()))
+            _ = s_shared.byte_length()
+            _ = s_utf8.byte_length()
+            _ = s_dict_m.byte_length()
+            var app = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](cls_app, sel_shared)
+            if app != 0 and cls_str != 0 and cls_dict != 0:
+                var owned_txt = text
+                var key_ann = String("AXAnnouncementKey")
+                var notif_name = String("AXAnnouncementRequested")
+                var ns_txt = Pointer(to=fn_msg).unsafe_bitcast[Msg1Fn]()[unsafe_offset=0](
+                    cls_str, sel_utf8, UInt64(Int(owned_txt.as_c_string_span().ptr()))
+                )
+                var ns_key = Pointer(to=fn_msg).unsafe_bitcast[Msg1Fn]()[unsafe_offset=0](
+                    cls_str, sel_utf8, UInt64(Int(key_ann.as_c_string_span().ptr()))
+                )
+                var ns_notif = Pointer(to=fn_msg).unsafe_bitcast[Msg1Fn]()[unsafe_offset=0](
+                    cls_str, sel_utf8, UInt64(Int(notif_name.as_c_string_span().ptr()))
+                )
+                var uinfo = Pointer(to=fn_msg).unsafe_bitcast[Msg2Fn]()[unsafe_offset=0](
+                    cls_dict, sel_dict, ns_txt, ns_key
+                )
+                Pointer(to=fn_post).unsafe_bitcast[PostFn]()[unsafe_offset=0](app, ns_notif, uinfo)
+                _ = owned_txt.byte_length()
+                _ = key_ann.byte_length()
+                _ = notif_name.byte_length()
+                ok = True
+            _ = s_app.byte_length()
+            _ = s_str.byte_length()
+            _ = s_dict.byte_length()
+        _ = dl_close(appkit)
+        _ = dl_close(objc)
+        _ = interrupt
+        return ok
+    else:
+        _ = interrupt
+        return False
+
+
+def macos_nsaccessibility_notify_focus_node(node: A11yNode) -> Bool:
+    """Notifies macOS NSAccessibility of focus moving to `node`."""
+    return macos_nsaccessibility_post_announcement(node.announcement_text(), True)
 
 
 @fieldwise_init
@@ -1184,21 +1552,19 @@ def _write_all_fd(fd: Int, data: List[UInt8]) -> Bool:
         return True
 
 
-def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, serial: UInt32 = 1) -> Bool:
-    """Connects to an AT-SPI2 / D-Bus AF_UNIX socket, performs D-Bus SASL `EXTERNAL` auth
-    (`\\0AUTH EXTERNAL <hex_uid>\\r\\n` -> `OK ` -> `BEGIN\\r\\n`), and writes the marshaled
-    `Announcement` signal frame. Returns `False` cleanly if unavailable so callers fall back
-    to `FormantTTS`."""
+def _atspi2_connect_nonblocking(bus_path: String) -> Int:
+    """Opens a non-blocking reusable AT-SPI2 / D-Bus AF_UNIX socket and performs SASL EXTERNAL
+    + `Hello` handshake with a bounded `ATSPI2_MAX_POLL_MS` (5 ms) cap so the main loop never stalls."""
     if bus_path.byte_length() == 0 or bus_path.byte_length() >= 107:
-        return False
+        return -1
     comptime if not CompilationTarget.is_linux():
-        return False
+        return -1
     else:
         comptime _AF_UNIX: Int32 = 1
-        comptime _SOCK_STREAM_CLOEXEC: Int32 = 1 | 524288
-        var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM_CLOEXEC, Int32(0)))
+        comptime _SOCK_STREAM_NONBLOCK_CLOEXEC: Int32 = 1 | 2048 | 524288
+        var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM_NONBLOCK_CLOEXEC, Int32(0)))
         if fd < 0:
-            return False
+            return -1
         var sun = List[UInt8](length=110, fill=0)
         sun[0] = UInt8(1)  # AF_UNIX
         sun[1] = UInt8(0)
@@ -1207,10 +1573,17 @@ def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, seria
             sun[2 + i] = pb[i]
         var rc = external_call["connect", Int32](Int32(fd), sun.unsafe_ptr(), UInt32(2 + len(pb) + 1))
         if rc != Int32(0):
-            close_fd(fd)
-            return False
+            # Poll briefly for non-blocking connect completion (POLLOUT = 4)
+            var pfd_c = List[UInt8](length=8, fill=0)
+            pfd_c[0] = UInt8(fd & 0xFF)
+            pfd_c[1] = UInt8((fd >> 8) & 0xFF)
+            pfd_c[2] = UInt8((fd >> 16) & 0xFF)
+            pfd_c[3] = UInt8((fd >> 24) & 0xFF)
+            pfd_c[4] = UInt8(4)  # POLLOUT
+            if external_call["poll", Int32](pfd_c.unsafe_ptr(), UInt64(1), ATSPI2_MAX_POLL_MS) <= Int32(0):
+                close_fd(fd)
+                return -1
 
-        # Send leading NUL byte + SASL EXTERNAL auth with hex-encoded ASCII UID
         var uid = Int(external_call["geteuid", UInt32]())
         var auth_str = String("AUTH EXTERNAL ") + _dbus_hex_uid(uid) + "\r\n"
         var auth_bytes = List[UInt8](capacity=1 + auth_str.byte_length())
@@ -1219,44 +1592,83 @@ def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, seria
             auth_bytes.append(c)
         if not _write_all_fd(fd, auth_bytes):
             close_fd(fd)
-            return False
+            return -1
 
-        # Poll briefly (up to 40 ms) for `OK <guid>\r\n` so we never stall the frame loop
         var pfd = List[UInt8](length=8, fill=0)
         pfd[0] = UInt8(fd & 0xFF)
         pfd[1] = UInt8((fd >> 8) & 0xFF)
         pfd[2] = UInt8((fd >> 16) & 0xFF)
         pfd[3] = UInt8((fd >> 24) & 0xFF)
         pfd[4] = UInt8(1)  # POLLIN
-        var prc = external_call["poll", Int32](pfd.unsafe_ptr(), UInt64(1), Int32(40))
+        var prc = external_call["poll", Int32](pfd.unsafe_ptr(), UInt64(1), ATSPI2_MAX_POLL_MS)
         if prc <= Int32(0):
             close_fd(fd)
-            return False
+            return -1
 
         var resp = List[UInt8](length=128, fill=0)
         var nr = Int(external_call["read", Int64](Int32(fd), resp.unsafe_ptr(), Int64(128)))
         if nr < 3 or resp[0] != UInt8(79) or resp[1] != UInt8(75) or resp[2] != UInt8(32):  # "OK "
             close_fd(fd)
-            return False
+            return -1
 
         var begin_bytes = List[UInt8]()
         for c in String("BEGIN\r\n").as_bytes():
             begin_bytes.append(c)
         if not _write_all_fd(fd, begin_bytes):
             close_fd(fd)
-            return False
+            return -1
 
-        # D-Bus spec: first message on a message bus connection must be org.freedesktop.DBus.Hello()
         var hello_frame = _build_dbus_hello_frame(UInt32(1))
-        if not _write_all_fd(fd, hello_frame) or not _consume_dbus_hello_reply(fd, Int32(40)):
+        if not _write_all_fd(fd, hello_frame) or not _consume_dbus_hello_reply(fd, ATSPI2_MAX_POLL_MS):
             close_fd(fd)
-            return False
+            return -1
+        return fd
 
+
+def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, serial: UInt32 = 1) -> Bool:
+    """Connects non-blockingly to AT-SPI2 / D-Bus and writes a marshaled `Announcement` frame."""
+    var fd = _atspi2_connect_nonblocking(bus_path)
+    if fd < 0:
+        return False
+    var sig_serial = serial if serial >= UInt32(2) else UInt32(2)
+    var frame = _build_atspi2_announcement_frame(text, interrupt, sig_serial)
+    var ok = _write_all_fd(fd, frame)
+    close_fd(fd)
+    return ok
+
+
+def _dispatch_atspi2_cached(
+    mut cached_fd: Int,
+    mut cached_bus: String,
+    bus_path: String,
+    text: String,
+    interrupt: Bool,
+    serial: UInt32,
+) -> Bool:
+    """Non-blocking AT-SPI2 dispatch reusing a persistent authenticated D-Bus socket fd."""
+    if bus_path.byte_length() == 0:
+        return False
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        if cached_fd >= 0 and cached_bus != bus_path:
+            close_fd(cached_fd)
+            cached_fd = -1
+            cached_bus = ""
+        if cached_fd < 0:
+            cached_fd = _atspi2_connect_nonblocking(bus_path)
+            if cached_fd < 0:
+                return False
+            cached_bus = bus_path
         var sig_serial = serial if serial >= UInt32(2) else UInt32(2)
         var frame = _build_atspi2_announcement_frame(text, interrupt, sig_serial)
-        var ok = _write_all_fd(fd, frame)
-        close_fd(fd)
-        return ok
+        if _write_all_fd(cached_fd, frame):
+            return True
+        # Connection dropped: close cleanly and fall back without blocking
+        close_fd(cached_fd)
+        cached_fd = -1
+        cached_bus = ""
+        return False
 
 
 struct SpeechQueue(Copyable, Movable):
@@ -1274,6 +1686,8 @@ struct SpeechQueue(Copyable, Movable):
     var last_route_used: Int
     var prefer_atspi2: Bool
     var dbus_serial: UInt32
+    var atspi2_fd: Int
+    var atspi2_bus_path: String
     var active_audio_handle: SoundHandle
     var audio_clips_streamed: Int
 
@@ -1289,8 +1703,34 @@ struct SpeechQueue(Copyable, Movable):
         self.last_route_used = SPEECH_ROUTE_NONE
         self.prefer_atspi2 = prefer_atspi2
         self.dbus_serial = UInt32(1)
+        self.atspi2_fd = -1
+        self.atspi2_bus_path = ""
         self.active_audio_handle = SoundHandle()
         self.audio_clips_streamed = 0
+
+    def __init__(out self, *, copy: Self):
+        self.queue = copy.queue.copy()
+        self.next_id = copy.next_id
+        self.speaking = copy.speaking
+        self.active_id = copy.active_id
+        self.active_text = copy.active_text
+        self.active_priority = copy.active_priority
+        self.interrupted_count = copy.interrupted_count
+        self.dispatched_count = copy.dispatched_count
+        self.last_route_used = copy.last_route_used
+        self.prefer_atspi2 = copy.prefer_atspi2
+        self.dbus_serial = copy.dbus_serial
+        self.atspi2_fd = -1
+        self.atspi2_bus_path = ""
+        self.active_audio_handle = copy.active_audio_handle
+        self.audio_clips_streamed = copy.audio_clips_streamed
+
+    def close_atspi2(mut self):
+        """Closes any cached non-blocking AT-SPI2 socket descriptor."""
+        if self.atspi2_fd >= 0:
+            close_fd(self.atspi2_fd)
+            self.atspi2_fd = -1
+            self.atspi2_bus_path = ""
 
     def enqueue(
         mut self,
@@ -1389,12 +1829,23 @@ struct SpeechQueue(Copyable, Movable):
         self.dispatched_count += 1
 
         if allow_atspi2 and self.prefer_atspi2:
-            var bus = probe_atspi2_bus_path()
-            if bus.byte_length() > 0:
-                var serial = self.dbus_serial
-                self.dbus_serial += UInt32(1)
-                if _dispatch_atspi2_dbus(bus, utt.text, utt.interrupt, serial):
-                    self.last_route_used = SPEECH_ROUTE_ATSPI2
+            comptime if CompilationTarget.is_linux():
+                var bus = probe_atspi2_bus_path()
+                if bus.byte_length() > 0:
+                    var serial = self.dbus_serial
+                    self.dbus_serial += UInt32(1)
+                    if _dispatch_atspi2_cached(
+                        self.atspi2_fd, self.atspi2_bus_path, bus, utt.text, utt.interrupt, serial
+                    ):
+                        self.last_route_used = SPEECH_ROUTE_ATSPI2
+                        return (True, WavClip())
+            elif CompilationTarget.is_macos():
+                if macos_nsaccessibility_post_announcement(utt.text, utt.interrupt):
+                    self.last_route_used = SPEECH_ROUTE_NSACCESSIBILITY
+                    return (True, WavClip())
+            elif _SPEECH_IS_WINDOWS:
+                if win32_uia_raise_announcement(utt.text, utt.interrupt):
+                    self.last_route_used = SPEECH_ROUTE_UIA
                     return (True, WavClip())
 
         # Offline Pure-Mojo FormantTTS fallback -> 24 kHz mono WavClip.
@@ -1453,19 +1904,25 @@ struct SpeechQueue(Copyable, Movable):
 
 
 struct SpeechQueueResource(Resource, Movable):
-    """Canonical ECS `Resource` wrapping `SpeechQueue` so `AudioPlugin` / UI systems can enqueue,
-    cancel, narrate UI focus transitions, and synchronize accessibility speech with live audio playback."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.platform.SpeechQueueResource")
+    """Canonical ECS `Resource` wrapping `SpeechQueue` and persistent `A11yTree` so `AudioPlugin`
+    / UI systems can enqueue, cancel, narrate UI focus transitions, and synchronize accessibility
+    speech with live audio playback."""
+    comptime RESOURCE_ID: UInt64 = _speech_hash64("flint.platform.SpeechQueueResource")
     var queue: SpeechQueue
+    var a11y_tree: A11yTree
     var allow_atspi2: Bool
     var last_focus_id: UInt64
     var last_focus_label: String
 
     def __init__(out self, prefer_atspi2: Bool = True, allow_atspi2: Bool = True):
         self.queue = SpeechQueue(prefer_atspi2=prefer_atspi2)
+        self.a11y_tree = A11yTree()
         self.allow_atspi2 = allow_atspi2
         self.last_focus_id = 0
         self.last_focus_label = ""
+
+    def __deinit__(deinit self):
+        self.queue.close_atspi2()
 
     def speak(
         mut self,
@@ -1507,16 +1964,20 @@ struct SpeechQueueResource(Resource, Movable):
         var phrase = (label + ", " + role) if role.byte_length() > 0 else label
         return self.speak(phrase, priority=SPEECH_PRIO_HIGH, interrupt=interrupt)
 
-    def narrate_ui_focus(
+    def narrate_ui_focus[T: FocusableUi](
         mut self,
-        ctx: UiContext,
+        ctx: T,
         fallback_label: String = "",
         role: String = "",
         interrupt: Bool = True,
     ) -> Int:
-        """Inspects `UiContext.focused_id` / `UiContext.focused_label` and narrates focus changes."""
-        var lbl = ctx.focused_label if ctx.focused_label.byte_length() > 0 else fallback_label
-        return self.narrate_focus_change(ctx.focused_id, lbl, role=role, interrupt=interrupt)
+        """Inspects any `FocusableUi` (`UiContext`) focus state and narrates focus changes."""
+        var flabel = ctx.get_focused_label()
+        var lbl = flabel if flabel.byte_length() > 0 else fallback_label
+        var fid = ctx.get_focused_id()
+        if fid != 0:
+            _ = self.a11y_tree.set_focus(fid)
+        return self.narrate_focus_change(fid, lbl, role=role, interrupt=interrupt)
 
     def poll_and_sync(mut self, is_audio_playing: Bool) -> Tuple[Bool, WavClip]:
         """Synchronizes completion state and polls using `self.allow_atspi2` (default `True`)."""
@@ -1528,17 +1989,19 @@ struct SpeechQueueResource(Resource, Movable):
             self.queue.is_speaking()
             and not is_audio_playing
             and self.queue.last_route() != SPEECH_ROUTE_ATSPI2
+            and self.queue.last_route() != SPEECH_ROUTE_UIA
+            and self.queue.last_route() != SPEECH_ROUTE_NSACCESSIBILITY
         ):
             self.queue.mark_finished()
         return self.queue.poll_next(allow_atspi2=allow_atspi2)
 
 
-def narrate_ui_focus(
+def narrate_ui_focus[T: FocusableUi](
     mut speech: SpeechQueueResource,
-    ctx: UiContext,
+    ctx: T,
     fallback_label: String = "",
     role: String = "",
     interrupt: Bool = True,
 ) -> Int:
-    """Convenience helper wiring `UiContext` keyboard/gamepad focus transitions to `SpeechQueueResource`."""
+    """Convenience helper wiring `FocusableUi` (`UiContext`) focus transitions to `SpeechQueueResource`."""
     return speech.narrate_ui_focus(ctx, fallback_label=fallback_label, role=role, interrupt=interrupt)

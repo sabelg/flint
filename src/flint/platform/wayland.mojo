@@ -2391,14 +2391,16 @@ struct WaylandWindow(WindowBackend):
         var tgt_h = source_height
         if self.viewporter == 0:
             var fb = self.framebuffer_size()
-            tgt_w = fb[0]
-            tgt_h = fb[1]
             var target_bscale = max(1, self.preferred_buffer_scale)
+            tgt_w = max(target_bscale, ((fb[0] + target_bscale - 1) // target_bscale) * target_bscale)
+            tgt_h = max(target_bscale, ((fb[1] + target_bscale - 1) // target_bscale) * target_bscale)
             if self.applied_buffer_scale != target_bscale:
                 var bs_body = List[UInt8]()
                 wl_append32(bs_body, target_bscale)
                 _ = self.request(self.surface, 8, bs_body)  # wl_surface.set_buffer_scale
                 self.applied_buffer_scale = target_bscale
+        else:
+            self.set_viewport_destination(self.width, self.height)
         if self.shared_fd < 0 or self.buffer_width != tgt_w or self.buffer_height != tgt_h:
             if not self.create_shared(tgt_w, tgt_h):
                 self.protocol_errors += 1

@@ -10,6 +10,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import isfinite, sin
 from std.memory import bitcast
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.platform.audio import configure_coreaudio_buffer_frame_size
 from flint.platform.dsp import soft_clip_tanh
@@ -38,9 +39,17 @@ comptime MACOS_AU_RENDER_CALLBACK_STRUCT_BYTES: Int = 16
 comptime MACOS_AU_RING_FRAMES: Int = 4096
 comptime MACOS_AU_RING_MASK: Int = MACOS_AU_RING_FRAMES - 1
 
+comptime _IS_APPLE_AUDIO: Bool = (
+    CompilationTarget.is_macos()
+    or is_defined["TARGET_OS_IPHONE"]()
+    or is_defined["FLINT_TARGET_IOS"]()
+    or is_defined["__APPLE__"]()
+)
+
 comptime K_AUDIO_UNIT_TYPE_OUTPUT: UInt32 = 0x61756F75          # 'auou'
 comptime K_AUDIO_UNIT_SUBTYPE_DEFAULT_OUTPUT: UInt32 = 0x64656620  # 'def '
 comptime K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT: UInt32 = 0x6168616C      # 'ahal'
+comptime K_AUDIO_UNIT_SUBTYPE_REMOTE_IO: UInt32 = 0x72696F63       # 'rioc' (iOS)
 comptime K_AUDIO_UNIT_MANUFACTURER_APPLE: UInt32 = 0x6170706C   # 'appl'
 comptime K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: UInt32 = 8
 comptime K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: UInt32 = 23
@@ -705,7 +714,7 @@ struct MacOsAudioUnitSink(AudioBackend):
         self.selected_hal_device_id = macos_parse_coreaudio_device_id(self.device_id)
         self.uses_hal_output = False
         self.buffer_frame_size_configured = False
-        comptime if CompilationTarget.is_macos():
+        comptime if _IS_APPLE_AUDIO:
             self.toolbox_lib = dl_open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
             self.coreaudio_lib = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
             if self.toolbox_lib == 0:
@@ -724,8 +733,7 @@ struct MacOsAudioUnitSink(AudioBackend):
                 return False
 
             comptime FindFn = def(Int, Int) thin abi("C") -> Int
-            # Prefer `kAudioUnitSubType_HALOutput` so explicit device routing via
-            # `kAudioOutputUnitProperty_CurrentDevice` works seamlessly; fall back to `DefaultOutput`.
+            # Prefer `kAudioUnitSubType_HALOutput` on macOS, else `DefaultOutput`, else iOS `RemoteIO`.
             var hal_desc = macos_pack_audio_component_desc(
                 K_AUDIO_UNIT_TYPE_OUTPUT,
                 K_AUDIO_UNIT_SUBTYPE_HAL_OUTPUT,
@@ -742,6 +750,14 @@ struct MacOsAudioUnitSink(AudioBackend):
                 )
                 comp = Pointer(to=fn_find).unsafe_bitcast[FindFn]()[unsafe_offset=0](0, Int(def_desc.unsafe_ptr()))
                 _ = len(def_desc)
+            if comp == 0:
+                var rio_desc = macos_pack_audio_component_desc(
+                    K_AUDIO_UNIT_TYPE_OUTPUT,
+                    K_AUDIO_UNIT_SUBTYPE_REMOTE_IO,
+                    K_AUDIO_UNIT_MANUFACTURER_APPLE,
+                )
+                comp = Pointer(to=fn_find).unsafe_bitcast[FindFn]()[unsafe_offset=0](0, Int(rio_desc.unsafe_ptr()))
+                _ = len(rio_desc)
             if comp == 0:
                 self.close()
                 return False
@@ -887,7 +903,7 @@ struct MacOsAudioUnitSink(AudioBackend):
         return self.push_ring_frames(samples_lr, frames)
 
     def close(mut self):
-        comptime if CompilationTarget.is_macos():
+        comptime if _IS_APPLE_AUDIO:
             if self.hotplug_listener_registered and self.coreaudio_lib != 0 and self.ring_state_ptr != 0:
                 var fn_rem_l = dl_sym(self.coreaudio_lib, "AudioObjectRemovePropertyListener")
                 if fn_rem_l != 0:

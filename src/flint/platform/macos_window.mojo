@@ -78,6 +78,18 @@ comptime NS_MOD_CONTROL: UInt64 = 1 << 18
 comptime NS_MOD_OPTION: UInt64 = 1 << 19
 comptime NS_MOD_COMMAND: UInt64 = 1 << 20
 
+# AppKit / IOKit device-dependent Left/Right modifier bitmasks
+comptime NX_DEVICELCTLKEYMASK: UInt64 = 0x00000001
+comptime NX_DEVICELSHIFTKEYMASK: UInt64 = 0x00000002
+comptime NX_DEVICERSHIFTKEYMASK: UInt64 = 0x00000004
+comptime NX_DEVICELCMDKEYMASK: UInt64 = 0x00000008
+comptime NX_DEVICERCMDKEYMASK: UInt64 = 0x00000010
+comptime NX_DEVICELALTKEYMASK: UInt64 = 0x00000020
+comptime NX_DEVICERALTKEYMASK: UInt64 = 0x00000040
+comptime NX_DEVICERCTLKEYMASK: UInt64 = 0x00002000
+
+comptime NS_DRAG_OPERATION_COPY: UInt64 = 1
+
 # NSWindowStyleMask & backing
 comptime NS_WINDOW_STYLE_TITLED: UInt64 = 1
 comptime NS_WINDOW_STYLE_CLOSABLE: UInt64 = 2
@@ -101,13 +113,15 @@ comptime MACOS_DELEGATE_DID_MINIATURIZE: Int = 5
 comptime MACOS_DELEGATE_DID_DEMINIATURIZE: Int = 6
 comptime MACOS_DELEGATE_CHANGE_BACKING: Int = 7
 
-# 32-byte atomic delegate state block:
+# 40-byte atomic delegate state block:
 # [0..3]:   close_requested (Atomic[Int32])
 # [4..7]:   focused         (Atomic[Int32], 1=focused, 0=unfocused, -1=unchanged)
 # [8..11]:  resized         (Atomic[Int32])
 # [12..15]: miniaturized    (Atomic[Int32], 1=min, 0=restored, -1=unchanged)
 # [16..19]: backing_changed (Atomic[Int32])
-comptime _MACOS_DELEGATE_STATE_BYTES: Int = 32
+# [20..23]: drag_drop_ready (Atomic[Int32])
+# [24..31]: drag_sender_obj (UInt64, retained sender / pasteboard ref for performDragOperation:)
+comptime _MACOS_DELEGATE_STATE_BYTES: Int = 40
 comptime _OBJC_ASSOCIATION_ASSIGN: Int = 0
 
 
@@ -266,6 +280,46 @@ def _cocoa_del_change_backing(self_obj: UInt64, sel: UInt64, note: UInt64) abi("
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 16)[unsafe_offset=0].store[
             ordering=Ordering.RELEASE
         ](Int32(1))
+
+
+def _cocoa_del_dragging_entered(self_obj: UInt64, sel: UInt64, sender: UInt64) abi("C") -> UInt64:
+    _ = self_obj
+    _ = sel
+    _ = sender
+    return NS_DRAG_OPERATION_COPY
+
+
+def _cocoa_del_perform_drag_operation(self_obj: UInt64, sel: UInt64, sender: UInt64) abi("C") -> UInt8:
+    _ = sel
+    var st = _cocoa_delegate_state_from_self(self_obj)
+    if st != 0 and sender != 0:
+        Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + 24)[unsafe_offset=0] = sender
+        Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 20)[unsafe_offset=0].store[
+            ordering=Ordering.RELEASE
+        ](Int32(1))
+        return UInt8(1)
+    return UInt8(0)
+
+
+def macos_cursor_shape_selector(shape: Int) -> String:
+    """Maps Wayland `wp_cursor_shape_device_v1` shape IDs to AppKit `NSCursor` class selectors."""
+    if shape == 9:
+        return "pointingHandCursor"
+    if shape == 11:
+        return "IBeamCursor"
+    if shape == 7:
+        return "crosshairCursor"
+    if shape == 17 or shape == 18 or shape == 27:
+        return "resizeLeftRightCursor"
+    if shape == 19 or shape == 20 or shape == 26:
+        return "resizeUpDownCursor"
+    if shape == 12:
+        return "operationNotAllowedCursor"
+    if shape == 15:
+        return "openHandCursor"
+    if shape == 16:
+        return "closedHandCursor"
+    return "arrowCursor"
 
 
 @fieldwise_init
@@ -1331,6 +1385,13 @@ struct CocoaWindow(WindowBackend):
     var thermal_state: ThermalPowerState
     var last_frame_time_s: Float64
     var game_controllers: AppleGameControllerHub
+    # NSTextInputClient IME state & NSCursor shape
+    var ime_active: Bool
+    var ime_caret_rect: CocoaRect
+    var ime_marked_text: String
+    var ime_marked_cursor: Int
+    var ime_marked_sel_len: Int
+    var cursor_shape: Int
 
     def __init__(out self):
         self.ns_app = 0
@@ -1381,6 +1442,12 @@ struct CocoaWindow(WindowBackend):
         self.thermal_state = ThermalPowerState()
         self.last_frame_time_s = 0.0
         self.game_controllers = AppleGameControllerHub()
+        self.ime_active = False
+        self.ime_caret_rect = CocoaRect(0.0, 0.0, 1.0, 16.0)
+        self.ime_marked_text = ""
+        self.ime_marked_cursor = 0
+        self.ime_marked_sel_len = 0
+        self.cursor_shape = 1
 
     def __moveinit__(out self, deinit existing: Self):
         self.ns_app = existing.ns_app
@@ -1431,6 +1498,12 @@ struct CocoaWindow(WindowBackend):
         self.thermal_state = existing.thermal_state
         self.last_frame_time_s = existing.last_frame_time_s
         self.game_controllers = existing.game_controllers^
+        self.ime_active = existing.ime_active
+        self.ime_caret_rect = existing.ime_caret_rect
+        self.ime_marked_text = existing.ime_marked_text^
+        self.ime_marked_cursor = existing.ime_marked_cursor
+        self.ime_marked_sel_len = existing.ime_marked_sel_len
+        self.cursor_shape = existing.cursor_shape
         existing.ns_app = 0
         existing.ns_window = 0
         existing.ns_view = 0
@@ -1644,6 +1717,13 @@ struct CocoaWindow(WindowBackend):
                 self.backing_scale = Float32(scale)
             _ = self.sync_metal_layer_retina()
             self._install_window_delegate()
+            # Register NSDraggingDestination file-URL drops on NSWindow
+            var cls_arr = self._objc_cls("NSArray")
+            var uti_file = self._nsstring("public.file-url")
+            if cls_arr != 0 and uti_file != 0:
+                var types_arr = self._msg1(cls_arr, "arrayWithObject:", uti_file)
+                if types_arr != 0:
+                    _ = self._msg1(self.ns_window, "registerForDraggedTypes:", types_arr)
             _ = self.game_controllers.initialize()
             _ = self._msg1(self.ns_window, "makeKeyAndOrderFront:", 0)
             _ = self._msg1(self.ns_app, "activateIgnoringOtherApps:", 1)
@@ -1726,8 +1806,13 @@ struct CocoaWindow(WindowBackend):
                         var f_mini: NotifyFn = _cocoa_del_did_miniaturize
                         var f_demini: NotifyFn = _cocoa_del_did_deminiaturize
                         var f_backing: NotifyFn = _cocoa_del_change_backing
+                        comptime DragEnterFn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+                        comptime DragPerformFn = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt8
+                        var f_drag_enter: DragEnterFn = _cocoa_del_dragging_entered
+                        var f_drag_perform: DragPerformFn = _cocoa_del_perform_drag_operation
                         var sig_bool = String("B@:@")
                         var sig_void = String("v@:@")
+                        var sig_u64 = String("Q@:@")
                         _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
                             cls_del, self._objc_sel("windowShouldClose:"), Pointer(to=f_close).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool.as_c_string_span().ptr())
                         )
@@ -1749,8 +1834,15 @@ struct CocoaWindow(WindowBackend):
                         _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
                             cls_del, self._objc_sel("windowDidChangeBackingProperties:"), Pointer(to=f_backing).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_void.as_c_string_span().ptr())
                         )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("draggingEntered:"), Pointer(to=f_drag_enter).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_u64.as_c_string_span().ptr())
+                        )
+                        _ = Pointer(to=fn_add_m).unsafe_bitcast[AddMethodFn]()[unsafe_offset=0](
+                            cls_del, self._objc_sel("performDragOperation:"), Pointer(to=f_drag_perform).unsafe_bitcast[Int]()[unsafe_offset=0], Int(sig_bool.as_c_string_span().ptr())
+                        )
                         _ = sig_bool.byte_length()
                         _ = sig_void.byte_length()
+                        _ = sig_u64.byte_length()
                         Pointer(to=fn_reg_cls).unsafe_bitcast[RegClsFn]()[unsafe_offset=0](cls_del)
             if cls_del != 0:
                 self.ns_delegate = self._msg0(self._msg0(cls_del, "alloc"), "init")
@@ -1797,10 +1889,14 @@ struct CocoaWindow(WindowBackend):
             self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, MACOS_DELEGATE_DID_BECOME_KEY)
         elif event_kind == MACOS_DELEGATE_DID_RESIGN_KEY:
             self.focused = False
+            if self.pointer_locked:
+                self.set_pointer_lock(False)
             self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, MACOS_DELEGATE_DID_RESIGN_KEY)
         elif event_kind == MACOS_DELEGATE_DID_MINIATURIZE:
             self.miniaturized = True
             self.focused = False
+            if self.pointer_locked:
+                self.set_pointer_lock(False)
             self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, MACOS_DELEGATE_DID_MINIATURIZE)
             self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, MACOS_DELEGATE_DID_MINIATURIZE)
         elif event_kind == MACOS_DELEGATE_DID_DEMINIATURIZE:
@@ -1827,6 +1923,80 @@ struct CocoaWindow(WindowBackend):
                     comptime CurVisFn = def(UInt32) thin abi("C") -> Int32
                     _ = Pointer(to=fn_vis).unsafe_bitcast[CurVisFn]()[unsafe_offset=0](0)
 
+    def set_text_input(
+        mut self,
+        wanted: Bool,
+        x: Float32 = 0.0,
+        y: Float32 = 0.0,
+        w: Float32 = 1.0,
+        h: Float32 = 16.0,
+    ):
+        """Updates `NSTextInputClient` active focus & caret rect (AppKit bottom-left origin)."""
+        self.ime_active = wanted
+        if wanted:
+            var cw = max(Float64(1.0), Float64(w))
+            var ch = max(Float64(1.0), Float64(h))
+            var appkit_y = Float64(cocoa_flip_y(Float64(y) + ch, self.height))
+            self.ime_caret_rect = CocoaRect(Float64(x), appkit_y, cw, ch)
+        else:
+            self.ime_marked_text = ""
+            self.ime_marked_cursor = 0
+            self.ime_marked_sel_len = 0
+
+    def first_rect_for_character_range(self) -> CocoaRect:
+        """`NSTextInputClient firstRectForCharacterRange:actualRange:` caret rect hook."""
+        return self.ime_caret_rect
+
+    def apply_marked_text(
+        mut self, text: String, cursor_cp: Int, sel_len: Int, mut input: InputState
+    ):
+        """`NSTextInputClient setMarkedText:selectedRange:replacementRange:` preedit hook."""
+        self.ime_marked_text = text
+        self.ime_marked_cursor = cursor_cp
+        self.ime_marked_sel_len = sel_len
+        if text.byte_length() > 0:
+            input.set_ime_preedit(text, cursor_cp, sel_len)
+        else:
+            input.clear_ime_preedit()
+
+    def apply_insert_text(mut self, text: String, mut input: InputState):
+        """`NSTextInputClient insertText:replacementRange:` commit hook."""
+        self.ime_marked_text = ""
+        self.ime_marked_cursor = 0
+        self.ime_marked_sel_len = 0
+        if text.byte_length() > 0:
+            input.commit_ime_preedit(text)
+        else:
+            input.clear_ime_preedit()
+
+    def unmark_text(mut self, mut input: InputState):
+        """`NSTextInputClient unmarkText` hook."""
+        self.ime_marked_text = ""
+        self.ime_marked_cursor = 0
+        self.ime_marked_sel_len = 0
+        input.clear_ime_preedit()
+
+    def push_dropped_file(mut self, path: String, mut input: InputState):
+        """Queues a file dropped via `NSDraggingDestination` into both window & `InputState`."""
+        if path.byte_length() > 0:
+            self.pending_dropped_files.append(path)
+            input.push_dropped_file(path)
+
+    def set_cursor_shape(mut self, shape: Int) -> Bool:
+        """Applies a platform cursor shape via AppKit `NSCursor`."""
+        var eff = shape if shape > 0 else 1
+        self.cursor_shape = eff
+        comptime if CompilationTarget.is_macos():
+            if self.active() and self.fn_msg_send != 0:
+                var cls_cur = self._objc_cls("NSCursor")
+                if cls_cur != 0:
+                    var sel_name = macos_cursor_shape_selector(eff)
+                    var cur = self._msg0(cls_cur, sel_name)
+                    if cur != 0:
+                        _ = self._msg0(cur, "set")
+                        return True
+        return False
+
     def process_cocoa_event(
         mut self,
         event_type: Int,
@@ -1839,6 +2009,7 @@ struct CocoaWindow(WindowBackend):
         wheel_y: Float64,
         chars_utf8: String,
         mut input: InputState,
+        wheel_x: Float64 = 0.0,
     ):
         """Translates an AppKit `NSEvent` into `CocoaWindow` and `InputState` updates."""
         if event_type == NS_EVENT_LEFT_MOUSE_DOWN:
@@ -1865,6 +2036,7 @@ struct CocoaWindow(WindowBackend):
                 input.move_mouse(Float32(x), cocoa_flip_y(y, self.height))
         elif event_type == NS_EVENT_SCROLL_WHEEL:
             input.wheel += Float32(wheel_y)
+            input.wheel_x += Float32(wheel_x)
         elif event_type == NS_EVENT_KEY_DOWN:
             var fk = cocoa_keycode_to_flint_key(keycode)
             if fk >= 0:
@@ -1877,10 +2049,50 @@ struct CocoaWindow(WindowBackend):
             if fk >= 0:
                 input.set_key(fk, False)
         elif event_type == NS_EVENT_FLAGS_CHANGED:
-            input.set_key(340, (modifiers & NS_MOD_SHIFT) != 0)
-            input.set_key(341, (modifiers & NS_MOD_CONTROL) != 0)
-            input.set_key(342, (modifiers & NS_MOD_OPTION) != 0)
-            input.set_key(343, (modifiers & NS_MOD_COMMAND) != 0)
+            var has_shift = (modifiers & NS_MOD_SHIFT) != 0
+            var lshift = (modifiers & NX_DEVICELSHIFTKEYMASK) != 0
+            var rshift = (modifiers & NX_DEVICERSHIFTKEYMASK) != 0
+            if has_shift and not lshift and not rshift:
+                if keycode == 60:
+                    rshift = True
+                else:
+                    lshift = True
+            input.set_key(340, lshift)
+            input.set_key(344, rshift)
+
+            var has_ctrl = (modifiers & NS_MOD_CONTROL) != 0
+            var lctrl = (modifiers & NX_DEVICELCTLKEYMASK) != 0
+            var rctrl = (modifiers & NX_DEVICERCTLKEYMASK) != 0
+            if has_ctrl and not lctrl and not rctrl:
+                if keycode == 62:
+                    rctrl = True
+                else:
+                    lctrl = True
+            input.set_key(341, lctrl)
+            input.set_key(345, rctrl)
+
+            var has_opt = (modifiers & NS_MOD_OPTION) != 0
+            var lopt = (modifiers & NX_DEVICELALTKEYMASK) != 0
+            var ropt = (modifiers & NX_DEVICERALTKEYMASK) != 0
+            if has_opt and not lopt and not ropt:
+                if keycode == 61:
+                    ropt = True
+                else:
+                    lopt = True
+            input.set_key(342, lopt)
+            input.set_key(346, ropt)
+
+            var has_cmd = (modifiers & NS_MOD_COMMAND) != 0
+            var lcmd = (modifiers & NX_DEVICELCMDKEYMASK) != 0
+            var rcmd = (modifiers & NX_DEVICERCMDKEYMASK) != 0
+            if has_cmd and not lcmd and not rcmd:
+                if keycode == 54:
+                    rcmd = True
+                else:
+                    lcmd = True
+            input.set_key(343, lcmd)
+            input.set_key(347, rcmd)
+
             input.set_key(280, (modifiers & NS_MOD_CAPS_LOCK) != 0)
 
     def poll_events(mut self, mut input: InputState):
@@ -1941,6 +2153,23 @@ struct CocoaWindow(WindowBackend):
                 if backing_v != 0:
                     backing_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
                     self.handle_delegate_event(MACOS_DELEGATE_CHANGE_BACKING, self.width, self.height, self.backing_scale)
+                var drop_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 20)
+                if drop_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != 0:
+                    drop_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    var drag_sender = Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 24)[unsafe_offset=0]
+                    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 24)[unsafe_offset=0] = 0
+                    if drag_sender != 0:
+                        var pb = self._msg0(drag_sender, "draggingPasteboard")
+                        var uti_file = self._nsstring("public.file-url")
+                        if pb != 0 and uti_file != 0:
+                            var url_str = self._msg1(pb, "stringForType:", uti_file)
+                            var raw_url = self._nsstring_to_utf8(url_str)
+                            if raw_url.byte_length() > 0:
+                                var cls_url = self._objc_cls("NSURL")
+                                var ns_u = self._msg1(cls_url, "URLWithString:", url_str) if cls_url != 0 else 0
+                                var fpath = self._nsstring_to_utf8(self._msg0(ns_u, "path")) if ns_u != 0 else raw_url
+                                if fpath.byte_length() > 0:
+                                    self.push_dropped_file(fpath, input)
             # Only treat non-visible as closed if the window is NOT miniaturized in the Dock.
             if self._msg0(self.ns_window, "isVisible") == 0 and self._msg0(self.ns_window, "isMiniaturized") == 0:
                 self.handle_delegate_event(MACOS_DELEGATE_WILL_CLOSE)
@@ -1958,6 +2187,7 @@ struct CocoaWindow(WindowBackend):
                 var pt = Pointer(to=fn_p).unsafe_bitcast[LocFn]()[unsafe_offset=0](ev, sel_loc)
                 var dx = Float64(0.0)
                 var dy = Float64(0.0)
+                var wheel_x = Float64(0.0)
                 var wheel_y = Float64(0.0)
                 var chars = String()
                 if (
@@ -1969,11 +2199,12 @@ struct CocoaWindow(WindowBackend):
                     dx = self._msg0_f64(ev, "deltaX")
                     dy = self._msg0_f64(ev, "deltaY")
                 elif ev_type == NS_EVENT_SCROLL_WHEEL:
+                    wheel_x = self._msg0_f64(ev, "scrollingDeltaX")
                     wheel_y = self._msg0_f64(ev, "scrollingDeltaY")
                 elif ev_type == NS_EVENT_KEY_DOWN:
                     chars = self._nsstring_to_utf8(self._msg0(ev, "characters"))
                 self.process_cocoa_event(
-                    ev_type, keycode, mods, pt.x, pt.y, dx, dy, wheel_y, chars, input
+                    ev_type, keycode, mods, pt.x, pt.y, dx, dy, wheel_y, chars, input, wheel_x
                 )
                 _ = self._msg1(self.ns_app, "sendEvent:", ev)
             _ = self._msg0(self.ns_app, "updateWindows")

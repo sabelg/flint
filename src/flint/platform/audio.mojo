@@ -7,6 +7,7 @@ loaded or linked. Failure to open or configure a device leaves the game silent.
 from std.atomic import Atomic, Ordering
 from std.ffi import external_call, _Global
 from std.math import floor, cos, sin, abs, isfinite, sqrt
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
@@ -2302,6 +2303,14 @@ def _darwin_objc_cls(fn_get_cls: Int, name: String) -> UInt64:
     return c
 
 
+comptime _IS_APPLE_AUDIO_TARGET: Bool = (
+    CompilationTarget.is_macos()
+    or is_defined["TARGET_OS_IPHONE"]()
+    or is_defined["FLINT_TARGET_IOS"]()
+    or is_defined["__APPLE__"]()
+)
+
+
 def configure_ios_audio_session(
     category: String = AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
     options: Int = AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
@@ -2310,7 +2319,7 @@ def configure_ios_audio_session(
 ) -> Bool:
     """Configures Darwin iOS `AVAudioSession.sharedInstance` category, options, sample rate & I/O buffer duration.
     Returns `False` gracefully on non-iOS hosts where `AVAudioSession` is absent."""
-    comptime if CompilationTarget.is_macos():
+    comptime if _IS_APPLE_AUDIO_TARGET:
         var objc = dl_open("/usr/lib/libobjc.A.dylib")
         if objc == 0:
             return False
@@ -2377,7 +2386,7 @@ def configure_ios_audio_session(
 
 def set_audio_session_active(active: Bool, notify_others_on_deactivation: Bool = True) -> Bool:
     """Activates or deactivates Darwin iOS `AVAudioSession.sharedInstance` on lifecycle pause/resume."""
-    comptime if CompilationTarget.is_macos():
+    comptime if _IS_APPLE_AUDIO_TARGET:
         var objc = dl_open("/usr/lib/libobjc.A.dylib")
         if objc == 0:
             return False

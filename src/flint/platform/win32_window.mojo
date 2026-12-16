@@ -8,6 +8,7 @@ translators, and Win32 message dispatchers testable across all host platforms.
 from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.platform.input import (
     InputState,
@@ -49,7 +50,20 @@ from flint.platform.traits import (
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.text.utf8 import REPLACEMENT, decode_utf8, encode_codepoint
 
-comptime IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
+comptime IS_WINDOWS: Bool = (
+    is_defined["_WIN32"]()
+    or is_defined["FLINT_TARGET_WINDOWS"]()
+    or (
+        (not CompilationTarget.is_linux())
+        and (not CompilationTarget.is_macos())
+        and (not is_defined["TARGET_OS_IPHONE"]())
+        and (not is_defined["FLINT_TARGET_IOS"]())
+        and (not is_defined["__ANDROID__"]())
+        and (not is_defined["FLINT_TARGET_ANDROID"]())
+        and (not is_defined["__wasm__"]())
+        and (not is_defined["FLINT_TARGET_WASM"]())
+    )
+)
 
 # Win32 ABI struct sizes (64-bit Windows)
 comptime WIN32_WNDCLASSEXW_BYTES: Int = 80
@@ -109,6 +123,11 @@ comptime MOUSE_MOVE_ABSOLUTE: UInt16 = 0x0001
 comptime GCS_COMPSTR: UInt32 = 0x0008
 comptime GCS_CURSORPOS: UInt32 = 0x0080
 comptime GCS_RESULTSTR: UInt32 = 0x0800
+comptime CFS_POINT: UInt32 = 0x0002
+comptime CFS_CANDIDATEPOS: UInt32 = 0x0040
+comptime CFS_EXCLUDE: UInt32 = 0x0080
+comptime WIN32_COMPOSITIONFORM_BYTES: Int = 28
+comptime WIN32_CANDIDATEFORM_BYTES: Int = 32
 
 comptime MONITOR_DEFAULTTONEAREST: UInt32 = 2
 comptime SIZE_MINIMIZED: UInt64 = 1
@@ -150,6 +169,7 @@ comptime GWL_STYLE: Int32 = -16
 comptime GWLP_USERDATA: Int32 = -21
 comptime SWP_NOMOVE: UInt32 = 0x0002
 comptime SWP_NOZORDER: UInt32 = 0x0004
+comptime SWP_NOACTIVATE: UInt32 = 0x0010
 comptime SWP_NOOWNERZORDER: UInt32 = 0x0200
 comptime SWP_FRAMECHANGED: UInt32 = 0x0020
 comptime CF_UNICODETEXT: UInt32 = 13
@@ -160,6 +180,16 @@ comptime SRCCOPY: UInt32 = 0x00CC0020
 comptime DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: Int = -4
 comptime UNICODE_NOCHAR: UInt64 = 0xFFFF
 comptime IDC_ARROW: Int = 32512
+comptime IDC_IBEAM: Int = 32513
+comptime IDC_WAIT: Int = 32514
+comptime IDC_CROSS: Int = 32515
+comptime IDC_SIZENWSE: Int = 32642
+comptime IDC_SIZENESW: Int = 32643
+comptime IDC_SIZEWE: Int = 32644
+comptime IDC_SIZENS: Int = 32645
+comptime IDC_SIZEALL: Int = 32646
+comptime IDC_NO: Int = 32648
+comptime IDC_HAND: Int = 32649
 
 
 @always_inline
@@ -254,6 +284,72 @@ def win32_pack_rect(left: Int32, top: Int32, right: Int32, bottom: Int32) -> Lis
     _w32_put32(buf, 8, UInt32(right))
     _w32_put32(buf, 12, UInt32(bottom))
     return buf^
+
+
+def win32_parse_rect(buf: List[UInt8]) -> Tuple[Int32, Int32, Int32, Int32]:
+    """Unpacks a 16-byte Win32 `RECT` into `(left, top, right, bottom)`."""
+    if len(buf) < WIN32_RECT_BYTES:
+        return (Int32(0), Int32(0), Int32(0), Int32(0))
+    return (
+        Int32(_w32_get32(buf, 0)),
+        Int32(_w32_get32(buf, 4)),
+        Int32(_w32_get32(buf, 8)),
+        Int32(_w32_get32(buf, 12)),
+    )
+
+
+def win32_pack_compositionform(x: Int32, y: Int32, w: Int32 = 1, h: Int32 = 16) -> List[UInt8]:
+    """Packs a 28-byte Win32 `COMPOSITIONFORM` structure (`CFS_POINT`)."""
+    var buf = List[UInt8](length=WIN32_COMPOSITIONFORM_BYTES, fill=0)
+    _w32_put32(buf, 0, CFS_POINT)
+    _w32_put32(buf, 4, UInt32(x))
+    _w32_put32(buf, 8, UInt32(y))
+    _w32_put32(buf, 12, UInt32(x))
+    _w32_put32(buf, 16, UInt32(y))
+    _w32_put32(buf, 20, UInt32(x + max(Int32(1), w)))
+    _w32_put32(buf, 24, UInt32(y + max(Int32(1), h)))
+    return buf^
+
+
+def win32_pack_candidateform(
+    x: Int32, y: Int32, w: Int32 = 1, h: Int32 = 16, index: UInt32 = 0
+) -> List[UInt8]:
+    """Packs a 32-byte Win32 `CANDIDATEFORM` structure (`CFS_EXCLUDE` with caret exclusion rect)."""
+    var buf = List[UInt8](length=WIN32_CANDIDATEFORM_BYTES, fill=0)
+    _w32_put32(buf, 0, index)
+    _w32_put32(buf, 4, CFS_EXCLUDE)
+    _w32_put32(buf, 8, UInt32(x))
+    _w32_put32(buf, 12, UInt32(y + max(Int32(1), h)))
+    _w32_put32(buf, 16, UInt32(x))
+    _w32_put32(buf, 20, UInt32(y))
+    _w32_put32(buf, 24, UInt32(x + max(Int32(1), w)))
+    _w32_put32(buf, 28, UInt32(y + max(Int32(1), h)))
+    return buf^
+
+
+def win32_cursor_shape_to_idc(shape: Int) -> Int:
+    """Maps Wayland `wp_cursor_shape_device_v1` shape IDs to Win32 `IDC_*` system cursor IDs."""
+    if shape == 9:    # pointer / hand
+        return IDC_HAND
+    if shape == 11:   # text / ibeam
+        return IDC_IBEAM
+    if shape == 7:    # crosshair
+        return IDC_CROSS
+    if shape == 5:    # wait
+        return IDC_WAIT
+    if shape == 13 or shape == 14:  # move / all-scroll
+        return IDC_SIZEALL
+    if shape == 17 or shape == 18 or shape == 27:  # ew-resize
+        return IDC_SIZEWE
+    if shape == 19 or shape == 20 or shape == 26:  # ns-resize
+        return IDC_SIZENS
+    if shape == 21 or shape == 22 or shape == 28:  # nesw-resize
+        return IDC_SIZENESW
+    if shape == 23 or shape == 24 or shape == 29:  # nwse-resize
+        return IDC_SIZENWSE
+    if shape == 12:   # not-allowed
+        return IDC_NO
+    return IDC_ARROW
 
 
 def win32_pack_msg(hwnd: UInt64, message: UInt32, wparam: UInt64, lparam: Int64) -> List[UInt8]:
@@ -635,13 +731,20 @@ struct Win32ProcTable(Copyable, Movable):
     var fn_get_raw_input_data: Int
     var fn_show_cursor: Int
     var fn_clip_cursor: Int
+    var fn_load_cursor: Int
+    var fn_set_cursor: Int
+    var fn_adjust_window_rect_ex_for_dpi: Int
+    var fn_get_dpi_for_system: Int
     var fn_stretch_dibits: Int
     var fn_imm_get_context: Int
     var fn_imm_release_context: Int
     var fn_imm_get_composition_string: Int
+    var fn_imm_set_composition_window: Int
+    var fn_imm_set_candidate_window: Int
     var fn_xinput_get_state: Int
     var fn_xinput_set_state: Int
     var fn_create_dxgi_factory1: Int
+    var fn_drag_accept_files: Int
     var fn_drag_query_file: Int
     var fn_drag_finish: Int
 
@@ -662,13 +765,20 @@ struct Win32ProcTable(Copyable, Movable):
         self.fn_get_raw_input_data = 0
         self.fn_show_cursor = 0
         self.fn_clip_cursor = 0
+        self.fn_load_cursor = 0
+        self.fn_set_cursor = 0
+        self.fn_adjust_window_rect_ex_for_dpi = 0
+        self.fn_get_dpi_for_system = 0
         self.fn_stretch_dibits = 0
         self.fn_imm_get_context = 0
         self.fn_imm_release_context = 0
         self.fn_imm_get_composition_string = 0
+        self.fn_imm_set_composition_window = 0
+        self.fn_imm_set_candidate_window = 0
         self.fn_xinput_get_state = 0
         self.fn_xinput_set_state = 0
         self.fn_create_dxgi_factory1 = 0
+        self.fn_drag_accept_files = 0
         self.fn_drag_query_file = 0
         self.fn_drag_finish = 0
 
@@ -698,18 +808,25 @@ struct Win32ProcTable(Copyable, Movable):
             self.fn_get_raw_input_data = _win32_get_proc(user32, "GetRawInputData")
             self.fn_show_cursor = _win32_get_proc(user32, "ShowCursor")
             self.fn_clip_cursor = _win32_get_proc(user32, "ClipCursor")
+            self.fn_load_cursor = _win32_get_proc(user32, "LoadCursorW")
+            self.fn_set_cursor = _win32_get_proc(user32, "SetCursor")
+            self.fn_adjust_window_rect_ex_for_dpi = _win32_get_proc(user32, "AdjustWindowRectExForDpi")
+            self.fn_get_dpi_for_system = _win32_get_proc(user32, "GetDpiForSystem")
         if gdi32 != 0:
             self.fn_stretch_dibits = _win32_get_proc(gdi32, "StretchDIBits")
         if imm32 != 0:
             self.fn_imm_get_context = _win32_get_proc(imm32, "ImmGetContext")
             self.fn_imm_release_context = _win32_get_proc(imm32, "ImmReleaseContext")
             self.fn_imm_get_composition_string = _win32_get_proc(imm32, "ImmGetCompositionStringW")
+            self.fn_imm_set_composition_window = _win32_get_proc(imm32, "ImmSetCompositionWindow")
+            self.fn_imm_set_candidate_window = _win32_get_proc(imm32, "ImmSetCandidateWindow")
         if xinput != 0:
             self.fn_xinput_get_state = _win32_get_proc(xinput, "XInputGetState")
             self.fn_xinput_set_state = _win32_get_proc(xinput, "XInputSetState")
         if dxgi != 0:
             self.fn_create_dxgi_factory1 = _win32_get_proc(dxgi, "CreateDXGIFactory1")
         if shell32 != 0:
+            self.fn_drag_accept_files = _win32_get_proc(shell32, "DragAcceptFiles")
             self.fn_drag_query_file = _win32_get_proc(shell32, "DragQueryFileW")
             self.fn_drag_finish = _win32_get_proc(shell32, "DragFinish")
         for p in [
@@ -728,13 +845,20 @@ struct Win32ProcTable(Copyable, Movable):
             self.fn_get_raw_input_data,
             self.fn_show_cursor,
             self.fn_clip_cursor,
+            self.fn_load_cursor,
+            self.fn_set_cursor,
+            self.fn_adjust_window_rect_ex_for_dpi,
+            self.fn_get_dpi_for_system,
             self.fn_stretch_dibits,
             self.fn_imm_get_context,
             self.fn_imm_release_context,
             self.fn_imm_get_composition_string,
+            self.fn_imm_set_composition_window,
+            self.fn_imm_set_candidate_window,
             self.fn_xinput_get_state,
             self.fn_xinput_set_state,
             self.fn_create_dxgi_factory1,
+            self.fn_drag_accept_files,
             self.fn_drag_query_file,
             self.fn_drag_finish,
         ]:
@@ -829,6 +953,13 @@ struct Win32Window(WindowBackend):
     var dib_header: List[UInt8]
     var wndproc_state_ptr: Int
     var active_flag: Bool
+    var cursor_hidden: Bool
+    var cursor_shape: Int
+    var ime_active: Bool
+    var ime_caret_x: Int
+    var ime_caret_y: Int
+    var ime_caret_w: Int
+    var ime_caret_h: Int
 
     def __init__(out self):
         self.hwnd = 0
@@ -868,6 +999,13 @@ struct Win32Window(WindowBackend):
         self.dib_header = win32_pack_bitmapinfoheader(1280, 720)
         self.wndproc_state_ptr = 0
         self.active_flag = False
+        self.cursor_hidden = False
+        self.cursor_shape = 1
+        self.ime_active = False
+        self.ime_caret_x = 0
+        self.ime_caret_y = 0
+        self.ime_caret_w = 1
+        self.ime_caret_h = 16
 
     def __moveinit__(out self, deinit existing: Self):
         self.hwnd = existing.hwnd
@@ -907,6 +1045,13 @@ struct Win32Window(WindowBackend):
         self.dib_header = existing.dib_header^
         self.wndproc_state_ptr = existing.wndproc_state_ptr
         self.active_flag = existing.active_flag
+        self.cursor_hidden = existing.cursor_hidden
+        self.cursor_shape = existing.cursor_shape
+        self.ime_active = existing.ime_active
+        self.ime_caret_x = existing.ime_caret_x
+        self.ime_caret_y = existing.ime_caret_y
+        self.ime_caret_w = existing.ime_caret_w
+        self.ime_caret_h = existing.ime_caret_h
         existing.hwnd = 0
         existing.hinstance = 0
         existing.hdc = 0
@@ -1000,14 +1145,28 @@ struct Win32Window(WindowBackend):
                 _ = Pointer(to=fn_reg).unsafe_bitcast[RegFn]()[unsafe_offset=0](Int(wc.unsafe_ptr()))
             _ = len(wc)
 
+            if self.procs.fn_get_dpi_for_system != 0:
+                comptime GetSysDpiFn = def() thin abi("C") -> UInt32
+                var fn_sys_dpi = self.procs.fn_get_dpi_for_system
+                var sd = Int(Pointer(to=fn_sys_dpi).unsafe_bitcast[GetSysDpiFn]()[unsafe_offset=0]())
+                if sd >= 96:
+                    self.dpi = sd
+
             var rect = win32_pack_rect(0, 0, Int32(self.width), Int32(self.height))
-            var fn_adj = _win32_get_proc(self.user32_lib, "AdjustWindowRectEx")
             var style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
-            if fn_adj != 0:
-                comptime AdjFn = def(Int, UInt32, Int32, UInt32) thin abi("C") -> Int32
-                _ = Pointer(to=fn_adj).unsafe_bitcast[AdjFn]()[unsafe_offset=0](
-                    Int(rect.unsafe_ptr()), style, 0, 0
+            if self.procs.fn_adjust_window_rect_ex_for_dpi != 0:
+                comptime AdjDpiFn = def(Int, UInt32, Int32, UInt32, UInt32) thin abi("C") -> Int32
+                var fn_adj_dpi = self.procs.fn_adjust_window_rect_ex_for_dpi
+                _ = Pointer(to=fn_adj_dpi).unsafe_bitcast[AdjDpiFn]()[unsafe_offset=0](
+                    Int(rect.unsafe_ptr()), style, 0, 0, UInt32(max(96, self.dpi))
                 )
+            else:
+                var fn_adj = _win32_get_proc(self.user32_lib, "AdjustWindowRectEx")
+                if fn_adj != 0:
+                    comptime AdjFn = def(Int, UInt32, Int32, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_adj).unsafe_bitcast[AdjFn]()[unsafe_offset=0](
+                        Int(rect.unsafe_ptr()), style, 0, 0
+                    )
             var win_w = Int32(_w32_get32(rect, 8) - _w32_get32(rect, 0))
             var win_h = Int32(_w32_get32(rect, 12) - _w32_get32(rect, 4))
 
@@ -1066,6 +1225,11 @@ struct Win32Window(WindowBackend):
                 comptime ShowFn = def(UInt64, Int32) thin abi("C") -> Int32
                 _ = Pointer(to=fn_show).unsafe_bitcast[ShowFn]()[unsafe_offset=0](self.hwnd, SW_SHOW)
 
+            if self.procs.fn_drag_accept_files != 0:
+                comptime DragAcceptFn = def(UInt64, Int32) thin abi("C") -> None
+                var fn_da = self.procs.fn_drag_accept_files
+                Pointer(to=fn_da).unsafe_bitcast[DragAcceptFn]()[unsafe_offset=0](self.hwnd, Int32(1))
+
             self.active_flag = True
             return True
         else:
@@ -1093,7 +1257,16 @@ struct Win32Window(WindowBackend):
             if self.procs.fn_show_cursor != 0:
                 comptime ShowCurFn = def(Int32) thin abi("C") -> Int32
                 var fn_sc = self.procs.fn_show_cursor
-                _ = Pointer(to=fn_sc).unsafe_bitcast[ShowCurFn]()[unsafe_offset=0](Int32(0) if locked else Int32(1))
+                if locked:
+                    for _ in range(16):
+                        if Pointer(to=fn_sc).unsafe_bitcast[ShowCurFn]()[unsafe_offset=0](Int32(0)) < Int32(0):
+                            break
+                    self.cursor_hidden = True
+                else:
+                    for _ in range(16):
+                        if Pointer(to=fn_sc).unsafe_bitcast[ShowCurFn]()[unsafe_offset=0](Int32(1)) >= Int32(0):
+                            break
+                    self.cursor_hidden = False
             if self.procs.fn_clip_cursor != 0:
                 comptime ClipFn = def(Int) thin abi("C") -> Int32
                 var fn_cc = self.procs.fn_clip_cursor
@@ -1215,6 +1388,98 @@ struct Win32Window(WindowBackend):
                         _ = Pointer(to=fn_rel).unsafe_bitcast[RelFn]()[unsafe_offset=0](factory)
         return self.dxgi_adapter.copy()
 
+    def apply_dpi_changed_rect(
+        mut self, new_dpi: Int, left: Int32, top: Int32, right: Int32, bottom: Int32
+    ):
+        """Applies `WM_DPICHANGED` DPI & suggested window `RECT` (testable cross-platform)."""
+        if new_dpi > 0:
+            self.dpi = max(96, new_dpi)
+        var sw = max(1, Int(right - left))
+        var sh = max(1, Int(bottom - top))
+        self.width = sw
+        self.height = sh
+        self.dib_header = win32_pack_bitmapinfoheader(sw, sh)
+        comptime if IS_WINDOWS:
+            if self.active() and self.procs.fn_set_window_pos != 0:
+                comptime SetPosFn = def(UInt64, UInt64, Int32, Int32, Int32, Int32, UInt32) thin abi("C") -> Int32
+                var fn_sp = self.procs.fn_set_window_pos
+                _ = Pointer(to=fn_sp).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
+                    self.hwnd, 0, left, top, Int32(sw), Int32(sh), SWP_NOZORDER | SWP_NOACTIVATE
+                )
+        self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, WM_DPICHANGED)
+
+    def _apply_ime_windows(self):
+        """Positions Win32 IME composition & candidate windows at the active caret rect."""
+        comptime if IS_WINDOWS:
+            if not self.active() or self.procs.fn_imm_get_context == 0 or self.procs.fn_imm_release_context == 0:
+                return
+            comptime ImmGetCtxFn = def(UInt64) thin abi("C") -> UInt64
+            comptime ImmRelCtxFn = def(UInt64, UInt64) thin abi("C") -> Int32
+            comptime ImmSetFormFn = def(UInt64, Int) thin abi("C") -> Int32
+            var fn_gc = self.procs.fn_imm_get_context
+            var fn_rc = self.procs.fn_imm_release_context
+            var himc = Pointer(to=fn_gc).unsafe_bitcast[ImmGetCtxFn]()[unsafe_offset=0](self.hwnd)
+            if himc != 0:
+                if self.procs.fn_imm_set_composition_window != 0:
+                    var cf = win32_pack_compositionform(
+                        Int32(self.ime_caret_x),
+                        Int32(self.ime_caret_y),
+                        Int32(self.ime_caret_w),
+                        Int32(self.ime_caret_h),
+                    )
+                    var fn_scw = self.procs.fn_imm_set_composition_window
+                    _ = Pointer(to=fn_scw).unsafe_bitcast[ImmSetFormFn]()[unsafe_offset=0](
+                        himc, Int(cf.unsafe_ptr())
+                    )
+                    _ = len(cf)
+                if self.procs.fn_imm_set_candidate_window != 0:
+                    var cand = win32_pack_candidateform(
+                        Int32(self.ime_caret_x),
+                        Int32(self.ime_caret_y),
+                        Int32(self.ime_caret_w),
+                        Int32(self.ime_caret_h),
+                    )
+                    var fn_scand = self.procs.fn_imm_set_candidate_window
+                    _ = Pointer(to=fn_scand).unsafe_bitcast[ImmSetFormFn]()[unsafe_offset=0](
+                        himc, Int(cand.unsafe_ptr())
+                    )
+                    _ = len(cand)
+                _ = Pointer(to=fn_rc).unsafe_bitcast[ImmRelCtxFn]()[unsafe_offset=0](self.hwnd, himc)
+
+    def set_text_input(
+        mut self,
+        wanted: Bool,
+        x: Float32 = 0.0,
+        y: Float32 = 0.0,
+        w: Float32 = 1.0,
+        h: Float32 = 16.0,
+    ):
+        """Updates Win32 IME focus state and caret rect, flushing `ImmSetCompositionWindow`/`ImmSetCandidateWindow`."""
+        self.ime_active = wanted
+        if wanted:
+            self.ime_caret_x = max(0, Int(x))
+            self.ime_caret_y = max(0, Int(y))
+            self.ime_caret_w = max(1, Int(w))
+            self.ime_caret_h = max(1, Int(h))
+            self._apply_ime_windows()
+
+    def set_cursor_shape(mut self, shape: Int) -> Bool:
+        """Applies a platform cursor shape via Win32 `LoadCursorW` + `SetCursor`."""
+        var eff = shape if shape > 0 else 1
+        self.cursor_shape = eff
+        comptime if IS_WINDOWS:
+            if self.active() and self.procs.fn_load_cursor != 0 and self.procs.fn_set_cursor != 0:
+                var idc = win32_cursor_shape_to_idc(eff)
+                comptime LoadCurFn = def(UInt64, Int) thin abi("C") -> UInt64
+                comptime SetCurFn = def(UInt64) thin abi("C") -> UInt64
+                var fn_lc = self.procs.fn_load_cursor
+                var fn_sc = self.procs.fn_set_cursor
+                var hc = Pointer(to=fn_lc).unsafe_bitcast[LoadCurFn]()[unsafe_offset=0](0, idc)
+                if hc != 0:
+                    _ = Pointer(to=fn_sc).unsafe_bitcast[SetCurFn]()[unsafe_offset=0](hc)
+                    return True
+        return False
+
     def process_win32_message(
         mut self, msg: Int, wparam: UInt64, lparam: Int64, mut input: InputState
     ):
@@ -1247,6 +1512,17 @@ struct Win32Window(WindowBackend):
             var new_dpi = Int(wparam & 0xFFFF)
             if new_dpi > 0:
                 self.dpi = max(96, new_dpi)
+            comptime if IS_WINDOWS:
+                if lparam != 0:
+                    var rp = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(lparam))
+                    self.apply_dpi_changed_rect(
+                        self.dpi,
+                        rp[unsafe_offset=0],
+                        rp[unsafe_offset=1],
+                        rp[unsafe_offset=2],
+                        rp[unsafe_offset=3],
+                    )
+                    return
             return
         if msg == WM_SETFOCUS:
             self.focused = True
@@ -1255,15 +1531,19 @@ struct Win32Window(WindowBackend):
         if msg == WM_KILLFOCUS:
             self.focused = False
             self.high_surrogate = 0
+            if self.pointer_locked:
+                self.set_pointer_lock(False)
             self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, WM_KILLFOCUS)
             return
         if msg == WM_IME_STARTCOMPOSITION:
+            self._apply_ime_windows()
             input.set_ime_preedit(String(""), 0, 0)
             return
         if msg == WM_IME_ENDCOMPOSITION:
             input.clear_ime_preedit()
             return
         if msg == WM_IME_COMPOSITION:
+            self._apply_ime_windows()
             comptime if IS_WINDOWS:
                 if (
                     self.procs.fn_imm_get_context != 0
@@ -1773,3 +2053,10 @@ struct Win32Window(WindowBackend):
         self.fullscreen = False
         self.focused = True
         self.pointer_locked = False
+        self.cursor_hidden = False
+        self.cursor_shape = 1
+        self.ime_active = False
+        self.ime_caret_x = 0
+        self.ime_caret_y = 0
+        self.ime_caret_w = 1
+        self.ime_caret_h = 16

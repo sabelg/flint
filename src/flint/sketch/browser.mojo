@@ -99,12 +99,112 @@ def pointer_down() -> Bool:
     return external_call["flint_pointer_down", Int32]() != 0
 
 
+def pointer_button_down(button: Int) -> Bool:
+    """True while pointer button `button` (`0=left, 1=middle, 2=right`) is held."""
+    return external_call["flint_pointer_button_down", Int32](Int32(button)) != 0
+
+
+def pointer_right_down() -> Bool:
+    """True while the secondary (right) mouse button is held."""
+    return pointer_button_down(2)
+
+
+def pointer_middle_down() -> Bool:
+    """True while the auxiliary (middle) mouse button is held."""
+    return pointer_button_down(1)
+
+
 def pointer_x() -> Float32:
     return external_call["flint_pointer_x", Float32]()
 
 
 def pointer_y() -> Float32:
     return external_call["flint_pointer_y", Float32]()
+
+
+def pointer_delta_x() -> Float32:
+    """Relative horizontal pointer motion since the previous frame (pointer-lock friendly)."""
+    return external_call["flint_pointer_delta_x", Float32]()
+
+
+def pointer_delta_y() -> Float32:
+    """Relative vertical pointer motion since the previous frame (pointer-lock friendly)."""
+    return external_call["flint_pointer_delta_y", Float32]()
+
+
+def wheel_x() -> Float32:
+    """Horizontal scroll wheel delta accumulated this frame."""
+    return external_call["flint_wheel_x", Float32]()
+
+
+def wheel_y() -> Float32:
+    """Vertical scroll wheel delta accumulated this frame."""
+    return external_call["flint_wheel_y", Float32]()
+
+
+def request_pointer_lock():
+    """Requests browser Pointer Lock (`canvas.requestPointerLock()`) for FPS/orbit mouse capture."""
+    external_call["flint_request_pointer_lock", NoneType]()
+
+
+def exit_pointer_lock():
+    """Releases browser Pointer Lock (`document.exitPointerLock()`)."""
+    external_call["flint_exit_pointer_lock", NoneType]()
+
+
+def pointer_locked() -> Bool:
+    """True while the browser canvas currently holds Pointer Lock."""
+    return external_call["flint_pointer_locked", Int32]() != 0
+
+
+def touch_count() -> Int:
+    """Number of active multi-touch contact points on the canvas."""
+    return Int(external_call["flint_touch_count", Int32]())
+
+
+def touch_id(index: Int) -> Int:
+    """Browser `Touch.identifier` for active touch `index` (`0 .. touch_count()-1`)."""
+    return Int(external_call["flint_touch_id", Int32](Int32(index)))
+
+
+def touch_x(index: Int) -> Float32:
+    """Canvas X coordinate of active touch `index`."""
+    return external_call["flint_touch_x", Float32](Int32(index))
+
+
+def touch_y(index: Int) -> Float32:
+    """Canvas Y coordinate of active touch `index`."""
+    return external_call["flint_touch_y", Float32](Int32(index))
+
+
+def gamepad_connected(slot: Int = 0) -> Bool:
+    """True when a Web Gamepad API controller is connected in `slot` (`0..3`)."""
+    return external_call["flint_gamepad_connected", Int32](Int32(slot)) != 0
+
+
+def gamepad_button(slot: Int, button: Int) -> Bool:
+    """True while standard Web Gamepad button `button` is pressed on controller `slot`."""
+    return external_call["flint_gamepad_button", Int32](Int32(slot), Int32(button)) != 0
+
+
+def gamepad_axis(slot: Int, axis: Int) -> Float32:
+    """Normalized `[-1, 1]` value of Web Gamepad axis `axis` on controller `slot`."""
+    return external_call["flint_gamepad_axis", Float32](Int32(slot), Int32(axis))
+
+
+def viewport_width() -> Int:
+    """Current CSS/logical viewport width in pixels."""
+    return Int(external_call["flint_viewport_width", Int32]())
+
+
+def viewport_height() -> Int:
+    """Current CSS/logical viewport height in pixels."""
+    return Int(external_call["flint_viewport_height", Int32]())
+
+
+def device_pixel_ratio() -> Float32:
+    """Current `window.devicePixelRatio` HiDPI scale factor."""
+    return external_call["flint_device_pixel_ratio", Float32]()
 
 
 def _state_slots() -> Pointer[Float32, MutAnyOrigin]:

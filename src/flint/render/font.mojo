@@ -50,6 +50,7 @@ struct Glyph(Copyable, ImplicitlyCopyable, Movable):
     var xoff: Float32   # cell top-left relative to the pen on the baseline, bake px
     var yoff: Float32
     var advance: Float32
+    var last_used_frame: UInt64
 
     def __init__(out self):
         self.x = 0
@@ -59,6 +60,7 @@ struct Glyph(Copyable, ImplicitlyCopyable, Movable):
         self.xoff = 0
         self.yoff = 0
         self.advance = 0
+        self.last_used_frame = 0
 
 
 def read_i32(data: List[UInt8], offset: Int) -> Int:
@@ -99,6 +101,12 @@ struct SdfFont(Copyable, Movable):
     var dynamic_codes: List[Int]
     var packer: ShelfPacker
     var flushes: Int
+    var lru_evictions: Int
+    var frame_counter: UInt64
+    var dynamic_slot_gids: Dict[Int, Int]
+    var dynamic_slot_codes: Dict[Int, Int]
+    var dynamic_slot_cap_w: Dict[Int, Int]
+    var dynamic_slot_cap_h: Dict[Int, Int]
     var dynamic_baked: Int
     var dirty_y0: Int
     var dirty_y1: Int
@@ -141,6 +149,12 @@ struct SdfFont(Copyable, Movable):
         self.dynamic_codes = List[Int]()
         self.packer = ShelfPacker(0, 0)
         self.flushes = 0
+        self.lru_evictions = 0
+        self.frame_counter = 1
+        self.dynamic_slot_gids = Dict[Int, Int]()
+        self.dynamic_slot_codes = Dict[Int, Int]()
+        self.dynamic_slot_cap_w = Dict[Int, Int]()
+        self.dynamic_slot_cap_h = Dict[Int, Int]()
         self.dynamic_baked = 0
         self.dirty_y0 = 0
         self.dirty_y1 = 0
@@ -221,6 +235,10 @@ struct SdfFont(Copyable, Movable):
         self.dynamic_codes = List[Int]()
         self.gid_extra = Dict[Int, Int]()
         self.dynamic_gids = List[Int]()
+        self.dynamic_slot_gids = Dict[Int, Int]()
+        self.dynamic_slot_codes = Dict[Int, Int]()
+        self.dynamic_slot_cap_w = Dict[Int, Int]()
+        self.dynamic_slot_cap_h = Dict[Int, Int]()
         self.baked_cp_map = Dict[Int, Int]()
         var offset = hdr_bytes
         for _ in range(glyph_count):
@@ -579,6 +597,82 @@ struct SdfFont(Copyable, Movable):
         self.sync_shaper()
         return True
 
+    def begin_frame(mut self):
+        """Advances the LRU frame clock so glyphs touched in previous frames become eligible for eviction."""
+        self.frame_counter += 1
+
+    @always_inline
+    def touch_glyph(mut self, glyph_idx: Int):
+        """Marks `glyph_idx` as actively used in the current frame (protects from mid-frame LRU eviction)."""
+        if glyph_idx >= 0 and glyph_idx < len(self.glyphs):
+            self.glyphs[glyph_idx].last_used_frame = self.frame_counter
+
+    def _evict_lru_slot(mut self, need_w: Int, need_h: Int) -> Tuple[Int, Int, Int]:
+        """Reclaims the least-recently-used dynamic atlas slot large enough for `(need_w, need_h)`
+        that was NOT used in the current frame. Returns `(x, y, glyph_idx)` or `(-1, -1, -1)`."""
+        var best_idx = -1
+        var best_frame = UInt64(0xFFFFFFFFFFFFFFFF)
+        var best_area = 1 << 30
+        var n_glyphs = len(self.glyphs)
+        for idx in range(self.baked_count, n_glyphs):
+            var g = self.glyphs[idx]
+            if g.last_used_frame >= self.frame_counter:
+                continue
+            var cw_opt = self.dynamic_slot_cap_w.get(idx)
+            var ch_opt = self.dynamic_slot_cap_h.get(idx)
+            var cw = cw_opt.value() if cw_opt else g.w
+            var ch = ch_opt.value() if ch_opt else g.h
+            if cw < need_w or ch < need_h or cw <= 0 or ch <= 0:
+                continue
+            var area = cw * ch
+            if g.last_used_frame < best_frame or (g.last_used_frame == best_frame and area < best_area):
+                best_frame = g.last_used_frame
+                best_area = area
+                best_idx = idx
+        if best_idx < 0:
+            return (-1, -1, -1)
+
+        # Unbind evicted slot from codepoint & gid lookup tables
+        var old_gid = self.dynamic_slot_gids.get(best_idx)
+        if old_gid:
+            var cur_mapped = self.gid_extra.get(old_gid.value())
+            if cur_mapped and cur_mapped.value() == best_idx:
+                _ = self.gid_extra.pop(old_gid.value(), -1)
+            _ = self.dynamic_slot_gids.pop(best_idx, -1)
+        var old_code = self.dynamic_slot_codes.get(best_idx)
+        if old_code:
+            var oc = old_code.value()
+            if oc >= 0 and oc < GLYPH_TABLE:
+                if self.lookup[oc] == best_idx:
+                    self.lookup[oc] = -1
+            else:
+                var ex_mapped = self.extra.get(oc)
+                if ex_mapped and ex_mapped.value() == best_idx:
+                    _ = self.extra.pop(oc, -1)
+            _ = self.dynamic_slot_codes.pop(best_idx, -1)
+
+        # Clear old texels in the reclaimed slot
+        var gx = self.glyphs[best_idx].x
+        var gy = self.glyphs[best_idx].y
+        var cw_opt = self.dynamic_slot_cap_w.get(best_idx)
+        var ch_opt = self.dynamic_slot_cap_h.get(best_idx)
+        var cw = cw_opt.value() if cw_opt else self.glyphs[best_idx].w
+        var ch = ch_opt.value() if ch_opt else self.glyphs[best_idx].h
+        var ch_cnt = max(1, self.channels)
+        for ry in range(ch):
+            var ay = gy + ry
+            if ay < 0 or ay >= self.atlas_height:
+                continue
+            for rx in range(cw):
+                var ax = gx + rx
+                if ax < 0 or ax >= self.atlas_width:
+                    continue
+                var base = (ay * self.atlas_width + ax) * ch_cnt
+                for c in range(ch_cnt):
+                    self.atlas[base + c] = 0
+        self.lru_evictions += 1
+        return (gx, gy, best_idx)
+
     def ensure_glyph_id(mut self, glyph_id: Int, font_index: Int = 0, code: Int = 0) -> Int:
         """Bake and cache a specific `(font_index, glyph_id)` (including GSUB
         ligatures/contextual forms and fallback font glyphs) into the dynamic page."""
@@ -587,20 +681,25 @@ struct SdfFont(Copyable, Movable):
         var gid_key = (font_index << 20) | (glyph_id & 0xFFFFF)
         var cached = self.gid_extra.get(gid_key)
         if cached:
-            return cached.value()
+            var c_idx = cached.value()
+            self.touch_glyph(c_idx)
+            return c_idx
         if code > 0:
             var existing_cp = self.glyph_index(code)
             if existing_cp >= 0:
                 var rc = self.resolve_codepoint(code)
                 if rc[0] == font_index and rc[1] == glyph_id:
                     self.gid_extra[gid_key] = existing_cp
+                    self.touch_glyph(existing_cp)
                     return existing_cp
         if font_index == 0 and not self.has_source:
             if code > 0:
                 var existing = self.glyph_index(code)
                 if existing >= 0 and existing < self.baked_count:
+                    self.touch_glyph(existing)
                     return existing
             if glyph_id > 0 and glyph_id - 1 < self.baked_count:
+                self.touch_glyph(glyph_id - 1)
                 return glyph_id - 1
             return self.glyph_for(code) if code > 0 else -1
         var mscale: Float32 = 1.0
@@ -617,13 +716,19 @@ struct SdfFont(Copyable, Movable):
         var ch = max(1, self.channels)
         var baked = bake_glyph_id(self.source, glyph_id, Int(self.bake_px), Int(self.spread), code, mscale, ch) if font_index == 0 else bake_glyph_id(self.fallbacks[font_index - 1], glyph_id, Int(self.bake_px), Int(self.spread), code, mscale, ch)
         var spot = (0, 0)
+        var reuse_idx = -1
         if baked.w > 0:
             spot = self.packer.place(baked.w, baked.h)
             if spot[0] < 0:
-                self.flush()
-                spot = self.packer.place(baked.w, baked.h)
-                if spot[0] < 0:
-                    return -1
+                var lru = self._evict_lru_slot(baked.w, baked.h)
+                if lru[2] >= 0:
+                    spot = (lru[0], lru[1])
+                    reuse_idx = lru[2]
+                else:
+                    self.flush()
+                    spot = self.packer.place(baked.w, baked.h)
+                    if spot[0] < 0:
+                        return -1
             var g_ch = max(1, baked.channels)
             for j in range(baked.h):
                 for i in range(baked.w):
@@ -639,9 +744,19 @@ struct SdfFont(Copyable, Movable):
         glyph.xoff = baked.xoff
         glyph.yoff = baked.yoff
         glyph.advance = baked.advance
-        self.glyphs.append(glyph)
-        var g_idx = len(self.glyphs) - 1
+        glyph.last_used_frame = self.frame_counter
+        var g_idx: Int
+        if reuse_idx >= 0:
+            self.glyphs[reuse_idx] = glyph
+            g_idx = reuse_idx
+        else:
+            self.glyphs.append(glyph)
+            g_idx = len(self.glyphs) - 1
+            if baked.w > 0:
+                self.dynamic_slot_cap_w[g_idx] = baked.w
+                self.dynamic_slot_cap_h[g_idx] = baked.h
         self.gid_extra[gid_key] = g_idx
+        self.dynamic_slot_gids[g_idx] = gid_key
         self.dynamic_gids.append(gid_key)
         if code > 0 and self.glyph_index(code) < 0:
             var rc = self.resolve_codepoint(code)
@@ -650,6 +765,7 @@ struct SdfFont(Copyable, Movable):
                     self.lookup[code] = g_idx
                 else:
                     self.extra[code] = g_idx
+                self.dynamic_slot_codes[g_idx] = code
                 self.dynamic_codes.append(code)
         self.dynamic_baked += 1
         if spot[0] >= 0 and baked.w > 0:
@@ -660,7 +776,9 @@ struct SdfFont(Copyable, Movable):
 
     def ensure(mut self, code: Int) -> Bool:
         """Make `code` drawable: True if it is (or is now) in the atlas."""
-        if self.glyph_index(code) >= 0:
+        var existing = self.glyph_index(code)
+        if existing >= 0:
+            self.touch_glyph(existing)
             return True
         if code < 0 or not self.valid:
             return False
@@ -679,6 +797,7 @@ struct SdfFont(Copyable, Movable):
             return
         for code in decode_utf8(text):
             if code >= 0 and code < GLYPH_TABLE and self.lookup[code] >= 0:
+                self.touch_glyph(self.lookup[code])
                 continue
             _ = self.ensure(code)
 
@@ -740,6 +859,10 @@ struct SdfFont(Copyable, Movable):
         for gid_key in self.dynamic_gids:
             _ = self.gid_extra.pop(gid_key, -1)
         self.dynamic_gids.clear()
+        self.dynamic_slot_gids.clear()
+        self.dynamic_slot_codes.clear()
+        self.dynamic_slot_cap_w.clear()
+        self.dynamic_slot_cap_h.clear()
         self.glyphs.resize(self.baked_count, Glyph())
         var ch = max(1, self.channels)
         for index in range(self.baked_height * self.atlas_width * ch, len(self.atlas)):

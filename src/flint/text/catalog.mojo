@@ -84,6 +84,64 @@ def cldr_plural_category(locale: String, count: Int) -> String:
     return "other"
 
 
+def _locale_region(locale: String) -> String:
+    var b = locale.as_bytes()
+    var dash = -1
+    for i in range(len(b)):
+        if b[i] == 45 or b[i] == 95:  # '-' or '_'
+            dash = i
+            break
+    if dash < 0 or dash + 1 >= len(b):
+        return String()
+    var end = len(b)
+    for i in range(dash + 1, len(b)):
+        if b[i] == 45 or b[i] == 95:
+            end = i
+            break
+    var out = List[UInt8](capacity=end - dash - 1)
+    for i in range(dash + 1, end):
+        var c = b[i]
+        if c >= 97 and c <= 122:
+            c -= 32
+        out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def cldr_ordinal_category(locale: String, count: Int) -> String:
+    """Returns the CLDR ordinal plural category (`zero`/`one`/`two`/`few`/`many`/`other`) for `locale`."""
+    var lang = _base_lang(locale)
+    var n = -count if count < 0 else count
+    var mod10 = n % 10
+    var mod100 = n % 100
+    if lang == "en":
+        if mod10 == 1 and mod100 != 11:
+            return "one"
+        if mod10 == 2 and mod100 != 12:
+            return "two"
+        if mod10 == 3 and mod100 != 13:
+            return "few"
+        return "other"
+    if lang == "fr" or lang == "hi":
+        return "one" if n == 1 else "other"
+    if lang == "it":
+        if n == 11 or n == 8 or n == 80 or n == 800:
+            return "many"
+        return "other"
+    if lang == "cy":
+        if n == 0 or n == 7 or n == 8 or n == 9:
+            return "zero"
+        if n == 1:
+            return "one"
+        if n == 2:
+            return "two"
+        if n == 3 or n == 4:
+            return "few"
+        if n == 5 or n == 6:
+            return "many"
+        return "other"
+    return "other"
+
+
 def _locale_number_separators(locale: String) -> Tuple[UInt8, UInt8]:
     """Returns `(thousands_sep_ascii, decimal_sep_ascii)` for `locale`."""
     var lang = _base_lang(locale)
@@ -95,7 +153,8 @@ def _locale_number_separators(locale: String) -> Tuple[UInt8, UInt8]:
 
 
 def format_locale_int(locale: String, val: Int) -> String:
-    """Formats an integer with locale-appropriate thousands grouping (`1,250`, `1.250`, `1 250`)."""
+    """Formats an integer with locale-appropriate digit grouping (`1,250`, `1.250`, `1 250`,
+    and Indian 2-2-3 grouping `12,34,567` for `en-IN` / `hi-IN`)."""
     var neg = val < 0
     var mag = -val if neg else val
     var raw = String(mag)
@@ -105,13 +164,25 @@ def format_locale_int(locale: String, val: Int) -> String:
     var seps = _locale_number_separators(locale)
     var grp = seps[0]
     var bytes = raw.as_bytes()
-    var out = List[UInt8](capacity=n + (n - 1) // 3 + (1 if neg else 0))
+    var indian = _locale_region(locale) == "IN" or _base_lang(locale) == "hi"
+    var out = List[UInt8](capacity=n + n // 2 + (1 if neg else 0))
     if neg:
         out.append(UInt8(45))  # '-'
-    for i in range(n):
-        if i > 0 and ((n - i) % 3) == 0:
-            out.append(grp)
-        out.append(bytes[i])
+    if indian:
+        # Indian numbering system: rightmost group of 3, then groups of 2 (e.g. 12,34,567)
+        var head_len = n - 3
+        for i in range(head_len):
+            if i > 0 and ((head_len - i) % 2) == 0:
+                out.append(grp)
+            out.append(bytes[i])
+        out.append(grp)
+        for i in range(head_len, n):
+            out.append(bytes[i])
+    else:
+        for i in range(n):
+            if i > 0 and ((n - i) % 3) == 0:
+                out.append(grp)
+            out.append(bytes[i])
     return String(unsafe_from_utf8=out)
 
 
@@ -140,6 +211,94 @@ def format_locale_float(locale: String, val: Float32, decimals: Int = 1) -> Stri
     while frac_raw.byte_length() < d:
         frac_raw = "0" + frac_raw
     return prefix + int_str + dec_s + frac_raw
+
+
+def _pad2(v: Int) -> String:
+    var c = max(0, v)
+    return ("0" + String(c)) if c < 10 else String(c)
+
+
+def _pad4(v: Int) -> String:
+    var s = String(max(0, v))
+    while s.byte_length() < 4:
+        s = "0" + s
+    return s^
+
+
+def _currency_symbol(code: String) -> String:
+    if code == "USD":
+        return "$"
+    if code == "EUR":
+        return "€"
+    if code == "GBP":
+        return "£"
+    if code == "JPY":
+        return "¥"
+    if code == "INR":
+        return "₹"
+    if code == "KRW":
+        return "₩"
+    if code == "CAD":
+        return "CA$"
+    if code == "AUD":
+        return "A$"
+    return code
+
+
+def format_locale_currency(locale: String, amount: Float32, currency_code: String = "USD") -> String:
+    """Formats a currency amount using locale grouping, decimals, and symbol placement."""
+    var neg = isfinite(amount) and amount < Float32(0.0)
+    var mag = -amount if neg else (amount if isfinite(amount) else Float32(0.0))
+    var decimals = 0 if (currency_code == "JPY" or currency_code == "KRW") else 2
+    var num = format_locale_float(locale, mag, decimals)
+    var sym = _currency_symbol(currency_code)
+    var lang = _base_lang(locale)
+    var suffix_style = (
+        lang == "de" or lang == "fr" or lang == "es" or lang == "it" or lang == "pt" or lang == "ru" or lang == "pl" or lang == "fi" or lang == "sv"
+    )
+    var sign = "-" if neg else ""
+    if suffix_style:
+        return sign + num + " " + sym
+    if sym == currency_code:
+        return sign + sym + " " + num
+    return sign + sym + num
+
+
+def format_locale_date(locale: String, year: Int, month: Int, day: Int) -> String:
+    """Formats a calendar date according to `locale` conventions (`MM/DD/YYYY`, `DD.MM.YYYY`, `DD/MM/YYYY`, `YYYY-MM-DD`)."""
+    var y = _pad4(year)
+    var m = _pad2(max(1, min(12, month)))
+    var d = _pad2(max(1, min(31, day)))
+    var lang = _base_lang(locale)
+    var reg = _locale_region(locale)
+    if lang == "en" and (reg == "US" or reg.byte_length() == 0):
+        return m + "/" + d + "/" + y
+    if lang == "de" or lang == "ru" or lang == "pl" or lang == "fi" or lang == "uk":
+        return d + "." + m + "." + y
+    if lang == "ja" or lang == "zh" or lang == "ko":
+        return y + "/" + m + "/" + d
+    if lang == "sv":
+        return y + "-" + m + "-" + d
+    if lang == "fr" or lang == "es" or lang == "it" or lang == "pt" or lang == "nl" or lang == "hi" or reg == "GB" or reg == "IN" or reg == "AU":
+        return d + "/" + m + "/" + y
+    return y + "-" + m + "-" + d
+
+
+def format_locale_time(locale: String, hour: Int, minute: Int, second: Int = -1) -> String:
+    """Formats wall-clock time using 12-hour AM/PM (`en-US`/`en-IN`/`en-AU`/`en-CA`) or 24-hour notation."""
+    var h = max(0, min(23, hour))
+    var m = max(0, min(59, minute))
+    var lang = _base_lang(locale)
+    var reg = _locale_region(locale)
+    var use_12h = lang == "en" and (reg == "" or reg == "US" or reg == "IN" or reg == "AU" or reg == "CA")
+    var sec_part = (":" + _pad2(max(0, min(59, second)))) if second >= 0 else String("")
+    if use_12h:
+        var suffix = " AM" if h < 12 else " PM"
+        var h12 = h % 12
+        if h12 == 0:
+            h12 = 12
+        return String(h12) + ":" + _pad2(m) + sec_part + suffix
+    return _pad2(h) + ":" + _pad2(m) + sec_part
 
 
 def _parse_int_str(s: String) -> Tuple[Bool, Int]:
@@ -175,10 +334,8 @@ def _trim_ascii(s: String) -> String:
     return String(s[byte=lo:hi])
 
 
-def _select_icu_plural_branch(body: String, locale: String, count: Int) -> String:
-    """Parses ICU plural branches `zero {...} one {...} =0 {...} other {...}` and replaces `#`."""
-    var cat = cldr_plural_category(locale, count)
-    var exact_tag = "=" + String(count)
+def _parse_icu_branches(body: String) -> Dict[String, String]:
+    """Parses ICU branch map `key {val} other {val}` supporting nested `{...}`."""
     var branches = Dict[String, String]()
     var b = body.as_bytes()
     var n = len(b)
@@ -212,6 +369,26 @@ def _select_icu_plural_branch(body: String, locale: String, count: Int) -> Strin
             i += 1
         if key.byte_length() > 0:
             branches[key] = val
+    return branches^
+
+
+def _select_icu_select_branch(body: String, value: String) -> String:
+    """Evaluates ICU `{var, select, case1 {...} other {...}}` branches."""
+    var branches = _parse_icu_branches(body)
+    var exact = branches.get(value)
+    if exact:
+        return exact.value()
+    var oth = branches.get("other")
+    if oth:
+        return oth.value()
+    return String("")
+
+
+def _select_icu_plural_branch(body: String, locale: String, count: Int, ordinal: Bool = False) -> String:
+    """Parses ICU plural/selectordinal branches `zero {...} one {...} =0 {...} other {...}` and replaces `#`."""
+    var cat = cldr_ordinal_category(locale, count) if ordinal else cldr_plural_category(locale, count)
+    var exact_tag = "=" + String(count)
+    var branches = _parse_icu_branches(body)
 
     var chosen = String("")
     var ex = branches.get(exact_tag)
@@ -283,7 +460,16 @@ def format_icu_pattern(pattern: String, locale: String, args: Dict[String, Strin
                 if fmt_kind == "plural" and comma2 >= 0:
                     var body = String(rest[byte=comma2 + 1 : rest.byte_length()])
                     var parsed = _parse_int_str(raw_val)
-                    var branch = _select_icu_plural_branch(body, locale, parsed[1] if parsed[0] else 0)
+                    var branch = _select_icu_plural_branch(body, locale, parsed[1] if parsed[0] else 0, ordinal=False)
+                    out += format_icu_pattern(branch, locale, args)
+                elif fmt_kind == "selectordinal" and comma2 >= 0:
+                    var body = String(rest[byte=comma2 + 1 : rest.byte_length()])
+                    var parsed = _parse_int_str(raw_val)
+                    var branch = _select_icu_plural_branch(body, locale, parsed[1] if parsed[0] else 0, ordinal=True)
+                    out += format_icu_pattern(branch, locale, args)
+                elif fmt_kind == "select" and comma2 >= 0:
+                    var body = String(rest[byte=comma2 + 1 : rest.byte_length()])
+                    var branch = _select_icu_select_branch(body, raw_val)
                     out += format_icu_pattern(branch, locale, args)
                 elif fmt_kind == "number":
                     var parsed = _parse_int_str(raw_val)
@@ -491,3 +677,12 @@ struct MessageCatalog(Copyable, Movable):
 
     def format_float(self, val: Float32, decimals: Int = 1) -> String:
         return format_locale_float(self.locale, val, decimals)
+
+    def format_currency(self, amount: Float32, currency_code: String = "USD") -> String:
+        return format_locale_currency(self.locale, amount, currency_code)
+
+    def format_date(self, year: Int, month: Int, day: Int) -> String:
+        return format_locale_date(self.locale, year, month, day)
+
+    def format_time(self, hour: Int, minute: Int, second: Int = -1) -> String:
+        return format_locale_time(self.locale, hour, minute, second)

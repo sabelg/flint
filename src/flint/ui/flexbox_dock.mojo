@@ -16,9 +16,13 @@ from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.ui.draw_list import UiDrawList
 
-# Flexbox Axes & Alignment
+# Flexbox Axes, Wrap & Alignment
 comptime FLEX_ROW: Int = 0
 comptime FLEX_COL: Int = 1
+
+comptime FLEX_NOWRAP: Int = 0
+comptime FLEX_WRAP: Int = 1
+comptime FLEX_WRAP_REVERSE: Int = 2
 
 comptime ALIGN_AUTO: Int = -1
 comptime ALIGN_START: Int = 0
@@ -129,6 +133,7 @@ def _dock_json_int(doc: JsonDocument, node: Int) -> Tuple[Bool, Int]:
 struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
     """Declarative Flexbox container & item style."""
     var direction: Int
+    var wrap: Int
     var align_items: Int
     var align_self: Int
     var justify_content: Int
@@ -144,6 +149,7 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
     var pad_r: Float32
     var pad_b: Float32
     var gap: Float32
+    var cross_gap: Float32  # < 0 inherits `gap` when `wrap != FLEX_NOWRAP`
     var fixed_w: Float32   # <= 0 means auto
     var fixed_h: Float32   # <= 0 means auto
     var glass_lens: Bool
@@ -156,6 +162,7 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
 
     def __init__(out self, direction: Int = FLEX_COL):
         self.direction = direction
+        self.wrap = FLEX_NOWRAP
         self.align_items = ALIGN_STRETCH
         self.align_self = ALIGN_AUTO
         self.justify_content = JUSTIFY_START
@@ -171,6 +178,7 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
         self.pad_r = 0.0
         self.pad_b = 0.0
         self.gap = 0.0
+        self.cross_gap = -1.0
         self.fixed_w = 0.0
         self.fixed_h = 0.0
         self.glass_lens = False
@@ -180,6 +188,13 @@ struct FlexStyle(Copyable, ImplicitlyCopyable, Movable):
         self.glass_smin_k = Float32(0.0)
         self.glass_tint_rgba = UInt32(0x4C161C26)
         self.glass_radius_px = Float32(12.0)
+
+    def with_wrap(self, wrap: Int = FLEX_WRAP, cross_gap: Float32 = -1.0) -> Self:
+        """Enables CSS `flex-wrap` (`FLEX_WRAP` / `FLEX_WRAP_REVERSE`) with optional cross-axis line gap."""
+        var out = self
+        out.wrap = wrap
+        out.cross_gap = cross_gap if isfinite(cross_gap) else Float32(-1.0)
+        return out
 
     def with_glass(
         self,
@@ -234,6 +249,7 @@ def _sanitize_flex_style(st: FlexStyle) -> FlexStyle:
     out.pad_r = max(Float32(0.0), st.pad_r) if isfinite(st.pad_r) else Float32(0.0)
     out.pad_b = max(Float32(0.0), st.pad_b) if isfinite(st.pad_b) else Float32(0.0)
     out.gap = max(Float32(0.0), st.gap) if isfinite(st.gap) else Float32(0.0)
+    out.cross_gap = st.cross_gap if isfinite(st.cross_gap) else Float32(-1.0)
     out.fixed_w = st.fixed_w if isfinite(st.fixed_w) else Float32(0.0)
     out.fixed_h = st.fixed_h if isfinite(st.fixed_h) else Float32(0.0)
     return out
@@ -344,6 +360,145 @@ struct FlexTree(Copyable, Movable):
         self.nodes[idx].measured_w = max(min_w, min(max_w, w))
         self.nodes[idx].measured_h = max(min_h, min(max_h, h))
 
+    def _solve_wrapped_node(mut self, idx: Int, st: FlexStyle, inner: RectF):
+        """Multi-line CSS `flex-wrap` (`FLEX_WRAP` / `FLEX_WRAP_REVERSE`) line breaker & solver."""
+        var n_ch = len(self.nodes[idx].children)
+        var is_row = st.direction == FLEX_ROW
+        var main_avail = inner.w if is_row else inner.h
+        var cross_avail = inner.h if is_row else inner.w
+        var main_gap = max(Float32(0.0), st.gap)
+        var line_gap = st.cross_gap if st.cross_gap >= Float32(0.0) else main_gap
+
+        var base_m = List[Float32](length=n_ch, fill=0.0)
+        var min_m = List[Float32](length=n_ch, fill=0.0)
+        var max_m = List[Float32](length=n_ch, fill=0.0)
+        var pref_c = List[Float32](length=n_ch, fill=0.0)
+        var grow_m = List[Float32](length=n_ch, fill=0.0)
+
+        for i in range(n_ch):
+            var c = self.nodes[idx].children[i]
+            var cst = _sanitize_flex_style(self.nodes[c].style)
+            var mn = max(Float32(0.0), cst.min_w if is_row else cst.min_h)
+            var mx = max(mn, cst.max_w if is_row else cst.max_h)
+            var pref: Float32
+            if cst.basis >= Float32(0.0):
+                pref = cst.basis
+            elif is_row and cst.fixed_w > Float32(0.0):
+                pref = cst.fixed_w
+            elif (not is_row) and cst.fixed_h > Float32(0.0):
+                pref = cst.fixed_h
+            else:
+                var mm = self.nodes[c].measured_w if is_row else self.nodes[c].measured_h
+                pref = mm if isfinite(mm) else Float32(0.0)
+            base_m[i] = max(mn, min(mx, pref))
+            min_m[i] = mn
+            max_m[i] = mx
+            grow_m[i] = cst.grow
+            var pc: Float32
+            if is_row and cst.fixed_h > Float32(0.0):
+                pc = cst.fixed_h
+            elif (not is_row) and cst.fixed_w > Float32(0.0):
+                pc = cst.fixed_w
+            else:
+                pc = self.nodes[c].measured_h if is_row else self.nodes[c].measured_w
+            var mnc = max(Float32(0.0), cst.min_h if is_row else cst.min_w)
+            var mxc = max(mnc, cst.max_h if is_row else cst.max_w)
+            pref_c[i] = max(mnc, min(mxc, pc if isfinite(pc) else Float32(0.0)))
+
+        # Break children greedily into wrapped flex lines
+        var line_starts = List[Int]()
+        var line_ends = List[Int]()
+        var line_cross = List[Float32]()
+        var i = 0
+        while i < n_ch:
+            var ls = i
+            var used = base_m[i]
+            var max_c = pref_c[i]
+            i += 1
+            while i < n_ch:
+                var add_w = main_gap + base_m[i]
+                if used + add_w > main_avail + Float32(1.0e-3):
+                    break
+                used += add_w
+                if pref_c[i] > max_c:
+                    max_c = pref_c[i]
+                i += 1
+            line_starts.append(ls)
+            line_ends.append(i)
+            line_cross.append(max_c)
+
+        var n_lines = len(line_starts)
+        var total_cross = Float32(0.0)
+        for li in range(n_lines):
+            total_cross += line_cross[li]
+        if n_lines > 1:
+            total_cross += Float32(n_lines - 1) * line_gap
+
+        var cross_cursor = (inner.y if is_row else inner.x)
+        if st.wrap == FLEX_WRAP_REVERSE:
+            cross_cursor = (inner.y + max(Float32(0.0), cross_avail - total_cross)) if is_row else (inner.x + max(Float32(0.0), cross_avail - total_cross))
+
+        for line_ord in range(n_lines):
+            var li = (n_lines - 1 - line_ord) if st.wrap == FLEX_WRAP_REVERSE else line_ord
+            var ls = line_starts[li]
+            var le = line_ends[li]
+            var count = le - ls
+            var lc_sz = line_cross[li]
+            var gaps_w = Float32(max(0, count - 1)) * main_gap
+            var avail_line = max(Float32(0.0), main_avail - gaps_w)
+
+            var line_sizes = List[Float32](length=count, fill=0.0)
+            var sum_base = Float32(0.0)
+            var sum_grow = Float32(0.0)
+            for k in range(count):
+                line_sizes[k] = base_m[ls + k]
+                sum_base += base_m[ls + k]
+                sum_grow += max(Float32(0.0), grow_m[ls + k])
+
+            if avail_line > sum_base and sum_grow > Float32(1.0e-6):
+                var free_sp = avail_line - sum_base
+                for k in range(count):
+                    var g = max(Float32(0.0), grow_m[ls + k])
+                    if g > Float32(0.0):
+                        line_sizes[k] = min(max_m[ls + k], line_sizes[k] + free_sp * (g / sum_grow))
+            elif sum_base > avail_line and sum_base > Float32(1.0e-6):
+                var sc = avail_line / sum_base
+                for k in range(count):
+                    line_sizes[k] = max(Float32(0.0), line_sizes[k] * sc)
+
+            var used_m = Float32(0.0)
+            for k in range(count):
+                used_m += line_sizes[k]
+            var leftover = max(Float32(0.0), avail_line - used_m)
+            var start_off = Float32(0.0)
+            var extra_gap = Float32(0.0)
+            if st.justify_content == JUSTIFY_CENTER:
+                start_off = leftover * Float32(0.5)
+            elif st.justify_content == JUSTIFY_END:
+                start_off = leftover
+            elif st.justify_content == JUSTIFY_SPACE_BETWEEN and count > 1:
+                extra_gap = leftover / Float32(count - 1)
+
+            var cursor_m = (inner.x if is_row else inner.y) + start_off
+            for k in range(count):
+                var ci = ls + k
+                var c = self.nodes[idx].children[ci]
+                var cst = _sanitize_flex_style(self.nodes[c].style)
+                var align = cst.align_self if cst.align_self != ALIGN_AUTO else st.align_items
+                var sm = max(Float32(0.0), line_sizes[k])
+                var sc = lc_sz if (align == ALIGN_STRETCH and ((is_row and cst.fixed_h <= Float32(0.0)) or ((not is_row) and cst.fixed_w <= Float32(0.0)))) else min(lc_sz, pref_c[ci])
+                var off_c = Float32(0.0)
+                if align == ALIGN_CENTER:
+                    off_c = max(Float32(0.0), (lc_sz - sc) * Float32(0.5))
+                elif align == ALIGN_END:
+                    off_c = max(Float32(0.0), lc_sz - sc)
+                if is_row:
+                    self.nodes[c].rect = RectF(cursor_m, cross_cursor + off_c, sm, sc)
+                else:
+                    self.nodes[c].rect = RectF(cross_cursor + off_c, cursor_m, sc, sm)
+                cursor_m += sm + main_gap + extra_gap
+            cross_cursor += lc_sz + line_gap
+
     def _solve_single_node(mut self, idx: Int):
         var n_ch = len(self.nodes[idx].children)
         if n_ch == 0:
@@ -352,6 +507,9 @@ struct FlexTree(Copyable, Movable):
         var st = _sanitize_flex_style(self.nodes[idx].style)
         var outer = self.nodes[idx].rect
         var inner = outer.inset(st.pad_l, st.pad_t, st.pad_r, st.pad_b)
+        if st.wrap == FLEX_WRAP or st.wrap == FLEX_WRAP_REVERSE:
+            self._solve_wrapped_node(idx, st, inner)
+            return
         var is_row = st.direction == FLEX_ROW
 
         var main_avail = inner.w if is_row else inner.h

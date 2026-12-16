@@ -211,6 +211,29 @@ def drm_ioctl_get_plane() -> Int:
     return drm_iowr(0xB6, DRM_PLANE_BYTES)
 
 
+@fieldwise_init
+struct KmsOutputInfo(Copyable, Movable):
+    """Enumerated connected DRM/KMS monitor output (connector + encoder + CRTC + preferred mode)."""
+    var connector_id: Int
+    var encoder_id: Int
+    var crtc_id: Int
+    var crtc_index: Int
+    var width: Int
+    var height: Int
+    var refresh_hz: Float32
+    var mode: KmsMode
+
+    def __init__(out self):
+        self.connector_id = 0
+        self.encoder_id = 0
+        self.crtc_id = 0
+        self.crtc_index = -1
+        self.width = 0
+        self.height = 0
+        self.refresh_hz = Float32(60.0)
+        self.mode = KmsMode()
+
+
 def pack_drm_get_plane_res(plane_id_ptr: Int, count_planes: Int) -> List[UInt8]:
     """Packs 16-byte Linux uapi `struct drm_mode_get_plane_res`."""
     var buf = List[UInt8](length=DRM_PLANE_RES_BYTES, fill=0)
@@ -2182,13 +2205,16 @@ struct KmsWindow(WindowBackend):
         self.hw_cursor_last_x = -1
         self.hw_cursor_last_y = -1
 
-    def choose_output(mut self, fd: Int) -> Bool:
-        """The first connected connector with a mode, an encoder and a CRTC."""
+    def list_connected_outputs(self, fd: Int) -> List[KmsOutputInfo]:
+        """Enumerates all connected DRM/KMS connectors that have a valid mode and usable CRTC."""
+        var results = List[KmsOutputInfo]()
+        if fd < 0:
+            return results^
         var crtcs = List[Int]()
         var connectors = List[Int]()
         if not self.get_resources(fd, crtcs, connectors):
-            self.last_error = "no KMS resources (is modesetting enabled for this driver?)"
-            return False
+            return results^
+        var override = env_value("FLINT_KMS_MODE")  # e.g. 1280x720
         for connector in connectors:
             var modes = List[KmsMode]()
             var encoders = List[Int]()
@@ -2196,16 +2222,14 @@ struct KmsWindow(WindowBackend):
             if state[0] != DRM_MODE_CONNECTED or len(modes) == 0:
                 continue
             var chosen = pick_mode(modes)
-            var override = env_value("FLINT_KMS_MODE")  # e.g. 1280x720
             if override.byte_length() > 0:
                 var matched = -1
                 for index in range(len(modes)):
                     if String(modes[index].hdisplay) + "x" + String(modes[index].vdisplay) == override:
                         if matched < 0 or modes[index].refresh_hz() > modes[matched].refresh_hz() + 0.5:
-                            matched = index  # the fastest refresh at that size, not the first listed
+                            matched = index
                 if matched >= 0:
                     chosen = matched
-            # The encoder and CRTC already lit, then any free pairing.
             var crtc = 0
             var encoder = 0
             if state[1] != 0:
@@ -2225,21 +2249,63 @@ struct KmsWindow(WindowBackend):
                         break
             if crtc == 0:
                 continue
-            self.connector_id = connector
-            self.encoder_id = encoder
-            self.crtc_id = crtc
-            self.crtc_index = -1
+            var cidx = -1
             for ci in range(len(crtcs)):
                 if crtcs[ci] == crtc:
-                    self.crtc_index = ci
+                    cidx = ci
                     break
-            self.mode = modes[chosen].copy()
-            self.width = self.mode.hdisplay
-            self.height = self.mode.vdisplay
-            _ = self.read_connector_edid_and_hdr_props(fd, connector)
-            return True
-        self.last_error = "no connected display with a usable CRTC"
-        return False
+            var m = modes[chosen].copy()
+            results.append(
+                KmsOutputInfo(
+                    connector,
+                    encoder,
+                    crtc,
+                    cidx,
+                    m.hdisplay,
+                    m.vdisplay,
+                    Float32(m.refresh_hz()),
+                    m^,
+                )
+            )
+        return results^
+
+    def list_connected_outputs(self) -> List[KmsOutputInfo]:
+        """Enumerates all connected outputs on the currently opened `drm_fd`."""
+        return self.list_connected_outputs(self.drm_fd)
+
+    def choose_output(mut self, fd: Int, preferred_index: Int = 0) -> Bool:
+        """Selects the `preferred_index`-th connected connector (or `FLINT_KMS_OUTPUT` env override),
+        falling back to the first connected display with a usable CRTC."""
+        var outputs = self.list_connected_outputs(fd)
+        if len(outputs) == 0:
+            self.last_error = "no connected display with a usable CRTC"
+            return False
+        var idx = preferred_index
+        if idx == 0:
+            var env_idx = env_value("FLINT_KMS_OUTPUT")
+            if env_idx.byte_length() > 0:
+                var parsed = 0
+                var ok = True
+                var eb = env_idx.as_bytes()
+                for i in range(len(eb)):
+                    if eb[i] >= 48 and eb[i] <= 57:
+                        parsed = parsed * 10 + Int(eb[i] - 48)
+                    else:
+                        ok = False
+                        break
+                if ok:
+                    idx = parsed
+        if idx < 0 or idx >= len(outputs):
+            idx = 0
+        self.connector_id = outputs[idx].connector_id
+        self.encoder_id = outputs[idx].encoder_id
+        self.crtc_id = outputs[idx].crtc_id
+        self.crtc_index = outputs[idx].crtc_index
+        self.mode = outputs[idx].mode.copy()
+        self.width = self.mode.hdisplay
+        self.height = self.mode.vdisplay
+        _ = self.read_connector_edid_and_hdr_props(fd, self.connector_id)
+        return True
 
     # -- buffers --------------------------------------------------------------
 
