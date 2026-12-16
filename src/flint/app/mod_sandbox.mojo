@@ -18,6 +18,7 @@ Provides production-hardened user-generated content (UGC) mod isolation in 100% 
 from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import abs, ceil, floor, isfinite, max, min, sqrt, trunc
+from std.memory import Pointer
 from flint.core.detmath import (
     f32_bits,
     f32_from_bits,
@@ -36,6 +37,20 @@ from flint.net.kex import (
     ed25519_public_key as _kex_ed25519_public_key,
     ed25519_sign as _kex_ed25519_sign,
     ed25519_verify as _kex_ed25519_verify,
+)
+from flint.wasm_jit import (
+    JIT_BULK_OP_COPY,
+    JIT_BULK_OP_FILL,
+    JIT_VSTACK_SLOTS,
+    WASM_TRAP_MEMORY_OOB,
+    WASM_TRAP_NONE,
+    WasmJitCompiledModule,
+    WasmJitCtx,
+    WasmJitFuncInput,
+    WasmJitModuleInput,
+    WasmJitTypeSig,
+    jit_compile_native,
+    wasm_jit_host_supported,
 )
 
 # ---------------------------------------------------------------------------
@@ -1082,6 +1097,18 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             if t1 != _WASM_VAL_UNKNOWN and t2 != _WASM_VAL_UNKNOWN and t1 != t2:
                 raise Error("wasm validate: select operand type mismatch")
             stack.append(t2 if t1 == _WASM_VAL_UNKNOWN else t1)
+        elif op == 0x1C:  # select t* (Wasm 2.0 typed select)
+            var n_types = Int(_read_u32_leb_code(code, pc))
+            if n_types != 1 or pc >= n:
+                raise Error("wasm validate: typed select requires exactly 1 valtype")
+            var st = code[pc]
+            pc += 1
+            if not _is_valid_wasm_valtype(st):
+                raise Error("wasm validate: invalid typed select valtype")
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            _ = _val_pop_expect(stack, ctrl[top], st)
+            _ = _val_pop_expect(stack, ctrl[top], st)
+            stack.append(st)
         elif op == 0x20:  # local.get
             var lidx = Int(_read_u32_leb_code(code, pc))
             if lidx < 0 or lidx >= len(all_locals):
@@ -1189,11 +1216,17 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64)
             stack.append(WASM_VAL_I32)
+        elif op >= 0x67 and op <= 0x69:  # i32 clz/ctz/popcnt
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            stack.append(WASM_VAL_I32)
         elif op >= 0x6A and op <= 0x78:  # i32 binops
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             stack.append(WASM_VAL_I32)
-        elif op >= 0x7C and op <= 0x88:  # i64 binops
+        elif op >= 0x79 and op <= 0x7B:  # i64 clz/ctz/popcnt
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64)
+            stack.append(WASM_VAL_I64)
+        elif op >= 0x7C and op <= 0x8A:  # i64 binops (including rotl/rotr)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64)
             stack.append(WASM_VAL_I64)
@@ -1219,12 +1252,20 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_I32)
         elif op == 0xAC or op == 0xAD:  # i64.extend_i32_{s,u}
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_I64)
+        elif op == 0xAE or op == 0xAF:  # i64.trunc_f32_{s,u}
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_I64)
+        elif op == 0xB0 or op == 0xB1:  # i64.trunc_f64_{s,u}
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_I64)
         elif op == 0xB2 or op == 0xB3:  # f32.convert_i32_{s,u}
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_F32)
+        elif op == 0xB4 or op == 0xB5:  # f32.convert_i64_{s,u}
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64); stack.append(WASM_VAL_F32)
         elif op == 0xB6:  # f32.demote_f64
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_F32)
         elif op == 0xB7 or op == 0xB8:  # f64.convert_i32_{s,u}
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_F64)
+        elif op == 0xB9 or op == 0xBA:  # f64.convert_i64_{s,u}
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64); stack.append(WASM_VAL_F64)
         elif op == 0xBB:  # f64.promote_f32
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_F64)
         elif op == 0xBC:  # i32.reinterpret_f32
@@ -1235,6 +1276,36 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_F32)
         elif op == 0xBF:  # f64.reinterpret_i64
             _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64); stack.append(WASM_VAL_F64)
+        elif op == 0xC0 or op == 0xC1:  # Wasm 2.0 i32.extend{8,16}_s
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32); stack.append(WASM_VAL_I32)
+        elif op >= 0xC2 and op <= 0xC4:  # Wasm 2.0 i64.extend{8,16,32}_s
+            _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I64); stack.append(WASM_VAL_I64)
+        elif op == 0xFC:  # Wasm 2.0 saturating trunc & bulk memory
+            var sub = Int(_read_u32_leb_code(code, pc))
+            if sub == 0 or sub == 1:  # i32.trunc_sat_f32_{s,u}
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_I32)
+            elif sub == 2 or sub == 3:  # i32.trunc_sat_f64_{s,u}
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_I32)
+            elif sub == 4 or sub == 5:  # i64.trunc_sat_f32_{s,u}
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32); stack.append(WASM_VAL_I64)
+            elif sub == 6 or sub == 7:  # i64.trunc_sat_f64_{s,u}
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F64); stack.append(WASM_VAL_I64)
+            elif sub == 10:  # memory.copy
+                if not mod.has_memory or pc + 2 > n or code[pc] != 0 or code[pc + 1] != 0:
+                    raise Error("wasm validate: invalid memory.copy")
+                pc += 2
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            elif sub == 11:  # memory.fill
+                if not mod.has_memory or pc + 1 > n or code[pc] != 0:
+                    raise Error("wasm validate: invalid memory.fill")
+                pc += 1
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            else:
+                raise Error("wasm validate: unsupported 0xFC sub-opcode " + String(sub))
         else:
             raise Error("wasm validate: unsupported or unknown opcode 0x" + String(Int(op)))
 
@@ -1279,6 +1350,11 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
         elif op == 0x11:  # call_indirect: type_idx, table_idx
             _ = _read_u32_leb_code(body.code, pc)
             _ = _read_u32_leb_code(body.code, pc)
+        elif op == 0x1C:  # select t*
+            var nv = Int(_read_u32_leb_code(body.code, pc))
+            if pc + nv > n:
+                raise Error("wasm: truncated typed select immediate")
+            pc += nv
         elif op == 0x0E:  # br_table
             var cnt = Int(_read_u32_leb_code(body.code, pc))
             for _ in range(cnt + 1):
@@ -1302,6 +1378,16 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
             if pc + 8 > n:
                 raise Error("wasm: truncated f64.const")
             pc += 8
+        elif op == 0xFC:  # Wasm 2.0 prefix
+            var sub = Int(_read_u32_leb_code(body.code, pc))
+            if sub == 10:
+                if pc + 2 > n:
+                    raise Error("wasm: truncated memory.copy immediate")
+                pc += 2
+            elif sub == 11:
+                if pc + 1 > n:
+                    raise Error("wasm: truncated memory.fill immediate")
+                pc += 1
     if len(stack_pc) != 0:
         raise Error("wasm: unclosed block/loop/if in function body")
 
@@ -1639,6 +1725,201 @@ struct _ModHostWorldSlot(Copyable, ImplicitlyCopyable, Movable):
     var active: Bool
 
 
+# ---------------------------------------------------------------------------
+# Wasm 2.0 Bit-Count, IEEE-754 Nearest-Even & Native JIT C-ABI Callbacks
+# ---------------------------------------------------------------------------
+
+def _clz32(x: UInt32) -> Int32:
+    if x == 0:
+        return 32
+    var n: Int32 = 0
+    var v = x
+    while (v & UInt32(0x80000000)) == 0:
+        n += 1
+        v <<= 1
+    return n
+
+
+def _ctz32(x: UInt32) -> Int32:
+    if x == 0:
+        return 32
+    var n: Int32 = 0
+    var v = x
+    while (v & 1) == 0:
+        n += 1
+        v >>= 1
+    return n
+
+
+def _popcnt32(x: UInt32) -> Int32:
+    var n: Int32 = 0
+    var v = x
+    while v != 0:
+        v &= v - 1
+        n += 1
+    return n
+
+
+def _clz64(x: UInt64) -> Int64:
+    if x == 0:
+        return 64
+    var n: Int64 = 0
+    var v = x
+    while (v & UInt64(0x8000000000000000)) == 0:
+        n += 1
+        v <<= 1
+    return n
+
+
+def _ctz64(x: UInt64) -> Int64:
+    if x == 0:
+        return 64
+    var n: Int64 = 0
+    var v = x
+    while (v & 1) == 0:
+        n += 1
+        v >>= 1
+    return n
+
+
+def _popcnt64(x: UInt64) -> Int64:
+    var n: Int64 = 0
+    var v = x
+    while v != 0:
+        v &= v - 1
+        n += 1
+    return n
+
+
+def _nearest_f32(a: Float32) -> Float32:
+    """IEEE-754 round-to-nearest-ties-to-even matching ARM64 FRINTN / x86 ROUNDSS."""
+    if not isfinite(a):
+        return a
+    var f = floor(a)
+    var diff = a - f
+    if diff < Float32(0.5):
+        return f
+    if diff > Float32(0.5):
+        return f + Float32(1.0)
+    var half = f * Float32(0.5)
+    if floor(half) == half:
+        return f
+    return f + Float32(1.0)
+
+
+def _nearest_f64(a: Float64) -> Float64:
+    """IEEE-754 round-to-nearest-ties-to-even matching ARM64 FRINTN / x86 ROUNDSD."""
+    if not isfinite(a):
+        return a
+    var f = floor(a)
+    var diff = a - f
+    if diff < 0.5:
+        return f
+    if diff > 0.5:
+        return f + 1.0
+    var half = f * 0.5
+    if floor(half) == half:
+        return f
+    return f + 1.0
+
+
+comptime _ModJitHostCallFn = def(Int, Int, Int) thin abi("C") -> Int
+comptime _ModJitMemGrowFn = def(Int, UInt32) thin abi("C") -> Int32
+comptime _ModJitMemBulkFn = def(Int, UInt64, UInt32, UInt32, UInt32) thin abi("C") -> UInt64
+
+
+def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C") -> Int:
+    """C-ABI bridge invoked directly from native ARM64/x86_64 JIT code on host imports."""
+    ref ctx = Pointer[WasmJitCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref vm = Pointer[ModSandboxVm, MutAnyOrigin](unsafe_from_address=ctx.vm_addr)[unsafe_offset=0]
+    if import_idx < 0 or import_idx >= len(vm.module.imports):
+        ctx.trap_code = UInt64(TRAP_BOUNDS)
+        return vstack_sp
+    ref imp = vm.module.imports[import_idx]
+    ref ft = vm.module.types[imp.type_idx]
+    var n_params = len(ft.params)
+    var out_sp = vstack_sp - n_params * 8
+    var tmp_stack = List[WasmVal](capacity=max(4, n_params + len(ft.results)))
+    var sp_ptr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=out_sp)
+    for i in range(n_params):
+        tmp_stack.append(WasmVal(ft.params[i], sp_ptr[unsafe_offset=i]))
+
+    var trap: Int
+    if ctx.exposed_tids_addr != 0:
+        ref tids = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ctx.exposed_tids_addr)[unsafe_offset=0]
+        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), tids)
+    else:
+        trap = vm._invoke_wasm_host(imp.host_id, tmp_stack, Int(ctx.host_handle), List[Int]())
+
+    ctx.mem_base = Int(vm.memory.unsafe_ptr()) if len(vm.memory) > 0 else 0
+    ctx.mem_size = UInt64(len(vm.memory))
+    if trap != TRAP_NONE:
+        ctx.trap_code = UInt64(trap)
+        return out_sp
+    var out_ptr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=out_sp)
+    for r in range(len(tmp_stack)):
+        out_ptr[unsafe_offset=r] = tmp_stack[r].bits
+    return out_sp + len(tmp_stack) * 8
+
+
+def _mod_jit_mem_grow_cb(ctx_addr: Int, delta_u32: UInt32) abi("C") -> Int32:
+    """C-ABI bridge for Wasm `memory.grow` from native ARM64/x86_64 JIT code."""
+    ref ctx = Pointer[WasmJitCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref vm = Pointer[ModSandboxVm, MutAnyOrigin](unsafe_from_address=ctx.vm_addr)[unsafe_offset=0]
+    var delta = Int(delta_u32)
+    var cap_pages = Int(ctx.mem_cap_pages)
+    if delta < 0 or vm.mem_pages + delta > cap_pages:
+        return Int32(-1)
+    var old_pages = vm.mem_pages
+    var add_bytes = delta * MOD_WASM_PAGE_BYTES
+    for _ in range(add_bytes):
+        vm.memory.append(0)
+    vm.mem_pages += delta
+    ctx.mem_base = Int(vm.memory.unsafe_ptr()) if len(vm.memory) > 0 else 0
+    ctx.mem_size = UInt64(len(vm.memory))
+    return Int32(old_pages)
+
+
+def _mod_jit_mem_bulk_cb(
+    ctx_addr: Int, op: UInt64, dst_u32: UInt32, src_or_val_u32: UInt32, n_u32: UInt32
+) abi("C") -> UInt64:
+    """C-ABI bridge for Wasm 2.0 `memory.copy` / `memory.fill` from native JIT code."""
+    ref ctx = Pointer[WasmJitCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref vm = Pointer[ModSandboxVm, MutAnyOrigin](unsafe_from_address=ctx.vm_addr)[unsafe_offset=0]
+    var mem_len = UInt64(len(vm.memory))
+    var d = UInt64(dst_u32)
+    var cnt = UInt64(n_u32)
+    if d + cnt < d or d + cnt > mem_len:
+        ctx.trap_code = WASM_TRAP_MEMORY_OOB
+        vm.last_trap_msg = "wasm bulk memory op out of bounds"
+        return WASM_TRAP_MEMORY_OOB
+    if op == JIT_BULK_OP_COPY:
+        var s = UInt64(src_or_val_u32)
+        if s + cnt < s or s + cnt > mem_len:
+            ctx.trap_code = WASM_TRAP_MEMORY_OOB
+            vm.last_trap_msg = "wasm memory.copy source out of bounds"
+            return WASM_TRAP_MEMORY_OOB
+        var di = Int(d)
+        var si = Int(s)
+        var ni = Int(cnt)
+        if di <= si:
+            for k in range(ni):
+                vm.memory[di + k] = vm.memory[si + k]
+        else:
+            for k in range(ni - 1, -1, -1):
+                vm.memory[di + k] = vm.memory[si + k]
+        return WASM_TRAP_NONE
+    elif op == JIT_BULK_OP_FILL:
+        var di = Int(d)
+        var ni = Int(cnt)
+        var fill_b = UInt8(src_or_val_u32 & 0xFF)
+        for k in range(ni):
+            vm.memory[di + k] = fill_b
+        return WASM_TRAP_NONE
+    ctx.trap_code = UInt64(TRAP_INVALID_OP)
+    return UInt64(TRAP_INVALID_OP)
+
+
 struct ModSandboxVm(Copyable, Movable):
     """Sandboxed Pure-Mojo Wasm32 / linear-memory mod runtime with signed `.flmod` verification,
     capability bitmasks, per-call fuel & memory caps, and bounds-checked generational host handle slots."""
@@ -1678,6 +1959,15 @@ struct ModSandboxVm(Copyable, Movable):
     var _next_host_gen: UInt32
     var pod_schemas: List[PodComponentSchema]
     var require_pod_schema: Bool
+    # Pure-Mojo Native ARM64 / x86_64 W^X JIT Tier (`flint.wasm_jit`, inspired by clever-wasm)
+    var enable_jit: Bool
+    var jit_module: WasmJitCompiledModule
+    var jit_calls: Int
+    var jit_fallback_calls: Int
+    var _jit_vstack: List[UInt64]
+    var _jit_globals: List[UInt64]
+    var _jit_table: List[Int64]
+    var _jit_func_addrs: List[Int64]
 
     def __init__(out self, var manifest: ModManifest = ModManifest()):
         self.manifest = manifest^
@@ -1715,6 +2005,14 @@ struct ModSandboxVm(Copyable, Movable):
         self._next_host_gen = UInt32(1)
         self.pod_schemas = List[PodComponentSchema]()
         self.require_pod_schema = True
+        self.enable_jit = True
+        self.jit_module = WasmJitCompiledModule()
+        self.jit_calls = 0
+        self.jit_fallback_calls = 0
+        self._jit_vstack = List[UInt64]()
+        self._jit_globals = List[UInt64]()
+        self._jit_table = List[Int64]()
+        self._jit_func_addrs = List[Int64]()
 
     def __init__(out self, *, copy: Self):
         self.manifest = copy.manifest.copy()
@@ -1753,6 +2051,36 @@ struct ModSandboxVm(Copyable, Movable):
         self._next_host_gen = copy._next_host_gen
         self.pod_schemas = copy.pod_schemas.copy()
         self.require_pod_schema = copy.require_pod_schema
+        self.enable_jit = copy.enable_jit
+        self.jit_module = copy.jit_module.copy()
+        self.jit_calls = copy.jit_calls
+        self.jit_fallback_calls = copy.jit_fallback_calls
+        self._jit_vstack = copy._jit_vstack.copy()
+        self._jit_globals = copy._jit_globals.copy()
+        self._jit_table = copy._jit_table.copy()
+        self._jit_func_addrs = copy._jit_func_addrs.copy()
+
+    def _compile_wasm_jit(mut self):
+        """Compiles `self.module` into native W^X ARM64/x86_64 machine code via `flint.wasm_jit`."""
+        self.jit_module = WasmJitCompiledModule()
+        if not self.enable_jit or not self.wasm_loaded or not self.module.valid:
+            return
+        if not wasm_jit_host_supported():
+            return
+        var inp = WasmJitModuleInput()
+        for ti in range(len(self.module.types)):
+            var ts = WasmJitTypeSig()
+            ts.params = self.module.types[ti].params.copy()
+            ts.results = self.module.types[ti].results.copy()
+            inp.types.append(ts^)
+        for ii in range(len(self.module.imports)):
+            inp.import_type_indices.append(self.module.imports[ii].type_idx)
+        for fi in range(len(self.module.functions)):
+            var fn_in = WasmJitFuncInput(self.module.functions[fi].type_idx)
+            fn_in.local_types = self.module.functions[fi].local_types.copy()
+            fn_in.code = self.module.functions[fi].code.copy()
+            inp.functions.append(fn_in^)
+        self.jit_module = jit_compile_native(inp)
 
     def bind_host_world(mut self, mut world: World) -> Int:
         """Binds `world` into a bounds-checked generational host slot and returns an opaque handle (`0` if full)."""
@@ -1889,6 +2217,7 @@ struct ModSandboxVm(Copyable, Movable):
         self.globals = globs^
         self.table = tbl^
         self.wasm_loaded = True
+        self._compile_wasm_jit()
 
     def mem_size_pages(self) -> Int:
         return self.mem_pages
@@ -2362,6 +2691,111 @@ struct ModSandboxVm(Copyable, Movable):
                 locs[n_params + j] = WasmVal.f64(0.0)
         return (True, _WasmFrame(local_func_idx, locs^, len(stack), len(ftype.results)))
 
+    def _exec_wasm_export_jit(
+        mut self,
+        local_fidx: Int,
+        args: List[WasmVal],
+        host_handle: Int,
+        exposed_tids: List[Int],
+        fuel: Int,
+        eff_mem_cap: Int,
+    ) -> Int:
+        """Executes a compiled Wasm 2.0 export natively via `self.jit_module` W^X machine code."""
+        if not self.jit_module.ensure_mapped():
+            return -1  # Caller falls back to interpreter
+        var type_idx = self.module.functions[local_fidx].type_idx
+        var n_params = len(self.module.types[type_idx].params)
+        var n_results = len(self.module.types[type_idx].results)
+        if len(args) < n_params:
+            self.last_trap = TRAP_BOUNDS
+            self.last_trap_msg = "insufficient arguments for wasm export"
+            return self.last_trap
+
+        # Ensure scratch value stack & shadow arrays are sized
+        if len(self._jit_vstack) < JIT_VSTACK_SLOTS:
+            self._jit_vstack = List[UInt64](length=JIT_VSTACK_SLOTS, fill=0)
+        for i in range(n_params):
+            self._jit_vstack[i] = args[i].bits
+
+        var n_globals = len(self.globals)
+        self._jit_globals.clear()
+        for gi in range(n_globals):
+            self._jit_globals.append(self.globals[gi].bits)
+
+        var n_table = len(self.table)
+        self._jit_table.clear()
+        for ti in range(n_table):
+            self._jit_table.append(Int64(self.table[ti]))
+
+        var n_imports = len(self.module.imports)
+        var n_defs = len(self.module.functions)
+        var n_total = n_imports + n_defs
+        self._jit_func_addrs.clear()
+        for _ in range(n_imports):
+            self._jit_func_addrs.append(0)
+        for fi in range(n_defs):
+            self._jit_func_addrs.append(Int64(self.jit_module.func_runtime_addr(fi)))
+
+        var host_cb: _ModJitHostCallFn = _mod_jit_host_call_cb
+        var grow_cb: _ModJitMemGrowFn = _mod_jit_mem_grow_cb
+        var bulk_cb: _ModJitMemBulkFn = _mod_jit_mem_bulk_cb
+        var host_cb_addr = Pointer(to=host_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+        var grow_cb_addr = Pointer(to=grow_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+        var bulk_cb_addr = Pointer(to=bulk_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+
+        var ctx = WasmJitCtx()
+        ctx.mem_base = Int(self.memory.unsafe_ptr()) if len(self.memory) > 0 else 0
+        ctx.mem_size = UInt64(len(self.memory))
+        ctx.globals_ptr = Int(self._jit_globals.unsafe_ptr()) if n_globals > 0 else 0
+        ctx.fuel = Int64(fuel)
+        var vbase = Int(self._jit_vstack.unsafe_ptr())
+        ctx.args_ptr = vbase
+        ctx.results_ptr = vbase
+        ctx.vstack_ptr = vbase + n_params * 8
+        ctx.table_ptr = Int(self._jit_table.unsafe_ptr()) if n_table > 0 else 0
+        ctx.table_len = UInt64(n_table)
+        ctx.func_types_ptr = (
+            Int(self.jit_module.canonical_func_types.unsafe_ptr())
+            if len(self.jit_module.canonical_func_types) > 0
+            else 0
+        )
+        ctx.call_depth = 0
+        ctx.trap_code = 0
+        ctx.entry_sp = 0
+        ctx.host_call_fn = host_cb_addr
+        ctx.mem_grow_fn = grow_cb_addr
+        ctx.mem_bulk_fn = bulk_cb_addr
+        ctx.vm_addr = Int(Pointer(to=self))
+        ctx.host_handle = Int64(host_handle)
+        ctx.exposed_tids_addr = Int(Pointer(to=exposed_tids))
+        ctx.mem_cap_pages = UInt64(eff_mem_cap)
+        ctx.func_addrs_ptr = Int(self._jit_func_addrs.unsafe_ptr()) if n_total > 0 else 0
+        ctx.n_imports = UInt64(n_imports)
+        ctx.n_total_funcs = UInt64(n_total)
+
+        var trap = Int(self.jit_module.invoke_trampoline(local_fidx, ctx))
+
+        # Sync mutated globals back to `ModSandboxVm.globals`
+        for gi in range(n_globals):
+            self.globals[gi].bits = self._jit_globals[gi]
+
+        var rem_fuel = Int(ctx.fuel)
+        if rem_fuel < 0:
+            rem_fuel = 0
+        self.last_fuel_used = max(0, fuel - rem_fuel)
+        if trap != TRAP_NONE:
+            self.last_trap = trap
+            if self.last_trap_msg.byte_length() == 0:
+                self.last_trap_msg = "wasm jit trap code " + String(trap)
+            return self.last_trap
+
+        for ri in range(n_results):
+            self.last_results.append(
+                WasmVal(self.module.types[type_idx].results[ri], self._jit_vstack[ri])
+            )
+        self.jit_calls += 1
+        return TRAP_NONE
+
     def _exec_wasm_export(
         mut self,
         export_name: String,
@@ -2406,12 +2840,29 @@ struct ModSandboxVm(Copyable, Movable):
             self.last_trap = TRAP_BOUNDS
             self.last_trap_msg = "export does not refer to a defined wasm function"
             return self.last_trap
+        var entry_local_fidx = global_fidx - n_imports
+
+        # Fast native W^X ARM64 / x86_64 JIT tier (falls back cleanly to interpreter on any miss)
+        if self.enable_jit and wasm_jit_host_supported():
+            if (
+                not self.jit_module.valid
+                and self.jit_module.compiled_func_count == 0
+                and self.jit_module.fallback_func_count == 0
+            ):
+                self._compile_wasm_jit()
+            if self.jit_module.is_func_compiled(entry_local_fidx):
+                var jit_rc = self._exec_wasm_export_jit(
+                    entry_local_fidx, args, host_handle, exposed_tids, fuel, eff_mem_cap
+                )
+                if jit_rc >= 0:
+                    return jit_rc
+            self.jit_fallback_calls += 1
 
         var stack = List[WasmVal](capacity=256)
         for i in range(len(args)):
             stack.append(args[i])
 
-        var f_res = self._make_frame(global_fidx - n_imports, stack)
+        var f_res = self._make_frame(entry_local_fidx, stack)
         if not f_res[0]:
             self.last_trap = TRAP_BOUNDS
             self.last_trap_msg = "insufficient arguments for wasm export " + export_name
@@ -2666,7 +3117,11 @@ struct ModSandboxVm(Copyable, Movable):
                     self.last_trap = TRAP_BOUNDS
                     return self.last_trap
                 _ = stack.pop()
-            elif op == 0x1B:  # select
+            elif op == 0x1B or op == 0x1C:  # select / select t* (Wasm 2.0)
+                if op == 0x1C:
+                    var nv = Int(_read_u32_leb_code(code, pc))
+                    pc += nv
+                    frames[top_fi].pc = pc
                 if len(stack) < 3:
                     self.last_trap = TRAP_BOUNDS
                     return self.last_trap
@@ -2781,6 +3236,35 @@ struct ModSandboxVm(Copyable, Movable):
                         var u16 = UInt16(self.memory[b[1]]) | (UInt16(self.memory[b[1] + 1]) << 8)
                         var iv = Int32(Int16(u16)) if op == 0x2E else Int32(UInt32(u16))
                         stack.append(WasmVal.i32(iv))
+                    elif op == 0x30 or op == 0x31:  # i64.load8_s / u
+                        var b = self._mem_bounds_ok(base, mem_off, 1)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var bv = self.memory[b[1]]
+                        var iv = Int64(Int8(bv)) if op == 0x30 else Int64(UInt64(bv))
+                        stack.append(WasmVal.i64(iv))
+                    elif op == 0x32 or op == 0x33:  # i64.load16_s / u
+                        var b = self._mem_bounds_ok(base, mem_off, 2)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var u16 = UInt16(self.memory[b[1]]) | (UInt16(self.memory[b[1] + 1]) << 8)
+                        var iv = Int64(Int16(u16)) if op == 0x32 else Int64(UInt64(u16))
+                        stack.append(WasmVal.i64(iv))
+                    elif op == 0x34 or op == 0x35:  # i64.load32_s / u
+                        var b = self._mem_bounds_ok(base, mem_off, 4)
+                        if not b[0]:
+                            self.last_trap = TRAP_MEMORY_OOB
+                            return self.last_trap
+                        var u32 = (
+                            UInt32(self.memory[b[1]])
+                            | (UInt32(self.memory[b[1] + 1]) << 8)
+                            | (UInt32(self.memory[b[1] + 2]) << 16)
+                            | (UInt32(self.memory[b[1] + 3]) << 24)
+                        )
+                        var iv = Int64(Int32(u32)) if op == 0x34 else Int64(UInt64(u32))
+                        stack.append(WasmVal.i64(iv))
                     else:
                         self.last_trap = TRAP_INVALID_OP
                         return self.last_trap
@@ -2790,7 +3274,7 @@ struct ModSandboxVm(Copyable, Movable):
                         return self.last_trap
                     var val = stack.pop()
                     var base = stack.pop().as_u32()
-                    if op == 0x36 or op == 0x38:  # i32.store / f32.store
+                    if op == 0x36 or op == 0x38 or op == 0x3E:  # i32.store / f32.store / i64.store32
                         var b = self._mem_bounds_ok(base, mem_off, 4)
                         if not b[0]:
                             self.last_trap = TRAP_MEMORY_OOB
@@ -2808,13 +3292,13 @@ struct ModSandboxVm(Copyable, Movable):
                             return self.last_trap
                         for k in range(8):
                             self.memory[b[1] + k] = UInt8((val.bits >> UInt64(k * 8)) & 0xFF)
-                    elif op == 0x3A:  # i32.store8
+                    elif op == 0x3A or op == 0x3C:  # i32.store8 / i64.store8
                         var b = self._mem_bounds_ok(base, mem_off, 1)
                         if not b[0]:
                             self.last_trap = TRAP_MEMORY_OOB
                             return self.last_trap
                         self.memory[b[1]] = UInt8(val.bits & 0xFF)
-                    elif op == 0x3B:  # i32.store16
+                    elif op == 0x3B or op == 0x3D:  # i32.store16 / i64.store16
                         var b = self._mem_bounds_ok(base, mem_off, 2)
                         if not b[0]:
                             self.last_trap = TRAP_MEMORY_OOB
@@ -2964,7 +3448,15 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x66: res = a >= b
                 stack.append(WasmVal.i32(Int32(1) if res else Int32(0)))
 
-            # ---- i32 numeric ops (bounds-checked + truncating div_s/rem_s + INT32_MIN/-1 trap) ----
+            # ---- i32 unary & binary numeric ops ----
+            elif op >= 0x67 and op <= 0x69:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var au = stack.pop().as_u32()
+                if op == 0x67: stack.append(WasmVal.i32(_clz32(au)))
+                elif op == 0x68: stack.append(WasmVal.i32(_ctz32(au)))
+                else: stack.append(WasmVal.i32(_popcnt32(au)))
             elif op >= 0x6A and op <= 0x78:
                 if len(stack) < 2:
                     self.last_trap = TRAP_BOUNDS
@@ -3030,8 +3522,16 @@ struct ModSandboxVm(Copyable, Movable):
                     var s = bu & 31
                     stack.append(WasmVal.i32(Int32((au >> s) | (au << ((32 - s) & 31)))))
 
-            # ---- i64 numeric ops (bounds-checked + truncating div_s/rem_s + INT64_MIN/-1 trap) ----
-            elif op >= 0x7C and op <= 0x88:
+            # ---- i64 unary & binary numeric ops ----
+            elif op >= 0x79 and op <= 0x7B:
+                if len(stack) < 1:
+                    self.last_trap = TRAP_BOUNDS
+                    return self.last_trap
+                var au = stack.pop().bits
+                if op == 0x79: stack.append(WasmVal.i64(_clz64(au)))
+                elif op == 0x7A: stack.append(WasmVal.i64(_ctz64(au)))
+                else: stack.append(WasmVal.i64(_popcnt64(au)))
+            elif op >= 0x7C and op <= 0x8A:
                 if len(stack) < 2:
                     self.last_trap = TRAP_BOUNDS
                     self.last_trap_msg = "wasm operand stack underflow"
@@ -3089,6 +3589,12 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x86: stack.append(WasmVal.i64(Int64(au << (bu & 63))))
                 elif op == 0x87: stack.append(WasmVal.i64(ai >> Int64(bu & 63)))
                 elif op == 0x88: stack.append(WasmVal.i64(Int64(au >> (bu & 63))))
+                elif op == 0x89:
+                    var s = bu & 63
+                    stack.append(WasmVal.i64(Int64((au << s) | (au >> ((64 - s) & 63)))))
+                elif op == 0x8A:
+                    var s = bu & 63
+                    stack.append(WasmVal.i64(Int64((au >> s) | (au << ((64 - s) & 63)))))
 
             # ---- f32 numeric ops ----
             elif op >= 0x8B and op <= 0x91:
@@ -3102,7 +3608,7 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x8D: stack.append(WasmVal.f32(ceil(a)))
                 elif op == 0x8E: stack.append(WasmVal.f32(floor(a)))
                 elif op == 0x8F: stack.append(WasmVal.f32(trunc(a)))
-                elif op == 0x90: stack.append(WasmVal.f32(floor(a + Float32(0.5))))
+                elif op == 0x90: stack.append(WasmVal.f32(_nearest_f32(a)))
                 elif op == 0x91: stack.append(WasmVal.f32(quiet_nan() if a < Float32(0.0) else sqrt(a)))
             elif op >= 0x92 and op <= 0x98:
                 if len(stack) < 2:
@@ -3134,7 +3640,7 @@ struct ModSandboxVm(Copyable, Movable):
                 elif op == 0x9B: stack.append(WasmVal.f64(ceil(a)))
                 elif op == 0x9C: stack.append(WasmVal.f64(floor(a)))
                 elif op == 0x9D: stack.append(WasmVal.f64(trunc(a)))
-                elif op == 0x9E: stack.append(WasmVal.f64(floor(a + 0.5)))
+                elif op == 0x9E: stack.append(WasmVal.f64(_nearest_f64(a)))
                 elif op == 0x9F: stack.append(WasmVal.f64(quiet_nan_f64() if a < 0.0 else sqrt(a)))
             elif op >= 0xA0 and op <= 0xA6:
                 if len(stack) < 2:
@@ -3154,8 +3660,8 @@ struct ModSandboxVm(Copyable, Movable):
                     var sb = f64_bits(b) & 0x8000000000000000
                     stack.append(WasmVal.f64(f64_from_bits(ab | sb)))
 
-            # ---- Conversions (bounds-checked operand pop) ----
-            elif op >= 0xA7 and op <= 0xBF:
+            # ---- Conversions & Wasm 2.0 Sign-Extension (0xA7..0xC4) ----
+            elif op >= 0xA7 and op <= 0xC4:
                 if len(stack) < 1:
                     self.last_trap = TRAP_BOUNDS
                     self.last_trap_msg = "wasm operand stack underflow"
@@ -3164,14 +3670,14 @@ struct ModSandboxVm(Copyable, Movable):
                     stack.append(WasmVal.i32(Int32(UInt32(stack.pop().bits & 0xFFFFFFFF))))
                 elif op == 0xA8:  # i32.trunc_f32_s
                     var fv = stack.pop().as_f32()
-                    if not isfinite(fv) or fv < Float32(-2147483648.0) or fv >= Float32(2147483648.0):
+                    if not isfinite(fv) or Float64(fv) <= -2147483649.0 or Float64(fv) >= 2147483648.0:
                         self.last_trap = TRAP_INT_OVERFLOW
                         self.last_trap_msg = "wasm i32.trunc_f32_s NaN or overflow"
                         return self.last_trap
                     stack.append(WasmVal.i32(Int32(trunc(fv))))
                 elif op == 0xA9:  # i32.trunc_f32_u
                     var fv = stack.pop().as_f32()
-                    if not isfinite(fv) or fv <= Float32(-1.0) or fv >= Float32(4294967296.0):
+                    if not isfinite(fv) or Float64(fv) <= -1.0 or Float64(fv) >= 4294967296.0:
                         self.last_trap = TRAP_INT_OVERFLOW
                         self.last_trap_msg = "wasm i32.trunc_f32_u NaN or overflow"
                         return self.last_trap
@@ -3194,16 +3700,38 @@ struct ModSandboxVm(Copyable, Movable):
                     stack.append(WasmVal.i64(Int64(stack.pop().as_i32())))
                 elif op == 0xAD:  # i64.extend_i32_u
                     stack.append(WasmVal.i64(Int64(UInt64(stack.pop().as_u32()))))
+                elif op == 0xAE or op == 0xB0:  # i64.trunc_f{32,64}_s
+                    var dv = Float64(stack.pop().as_f32()) if op == 0xAE else stack.pop().as_f64()
+                    if not isfinite(dv) or dv < -9223372036854775808.0 or dv >= 9223372036854775808.0:
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i64.trunc_s NaN or overflow"
+                        return self.last_trap
+                    stack.append(WasmVal.i64(Int64(trunc(dv))))
+                elif op == 0xAF or op == 0xB1:  # i64.trunc_f{32,64}_u
+                    var dv = Float64(stack.pop().as_f32()) if op == 0xAF else stack.pop().as_f64()
+                    if not isfinite(dv) or dv <= -1.0 or dv >= 18446744073709551616.0:
+                        self.last_trap = TRAP_INT_OVERFLOW
+                        self.last_trap_msg = "wasm i64.trunc_u NaN or overflow"
+                        return self.last_trap
+                    stack.append(WasmVal.i64(Int64(UInt64(trunc(dv)))))
                 elif op == 0xB2:  # f32.convert_i32_s
                     stack.append(WasmVal.f32(Float32(stack.pop().as_i32())))
                 elif op == 0xB3:  # f32.convert_i32_u
                     stack.append(WasmVal.f32(Float32(stack.pop().as_u32())))
+                elif op == 0xB4:  # f32.convert_i64_s
+                    stack.append(WasmVal.f32(Float32(stack.pop().as_i64())))
+                elif op == 0xB5:  # f32.convert_i64_u
+                    stack.append(WasmVal.f32(Float32(stack.pop().bits)))
                 elif op == 0xB6:  # f32.demote_f64
                     stack.append(WasmVal.f32(Float32(stack.pop().as_f64())))
                 elif op == 0xB7:  # f64.convert_i32_s
                     stack.append(WasmVal.f64(Float64(stack.pop().as_i32())))
                 elif op == 0xB8:  # f64.convert_i32_u
                     stack.append(WasmVal.f64(Float64(stack.pop().as_u32())))
+                elif op == 0xB9:  # f64.convert_i64_s
+                    stack.append(WasmVal.f64(Float64(stack.pop().as_i64())))
+                elif op == 0xBA:  # f64.convert_i64_u
+                    stack.append(WasmVal.f64(Float64(stack.pop().bits)))
                 elif op == 0xBB:  # f64.promote_f32
                     stack.append(WasmVal.f64(Float64(stack.pop().as_f32())))
                 elif op == 0xBC:  # i32.reinterpret_f32
@@ -3214,9 +3742,103 @@ struct ModSandboxVm(Copyable, Movable):
                     stack.append(WasmVal.i64(stack.pop().as_i64()))
                 elif op == 0xBF:  # f64.reinterpret_i64
                     stack.append(WasmVal.f64(stack.pop().as_f64()))
+                elif op == 0xC0:  # i32.extend8_s
+                    stack.append(WasmVal.i32(Int32(Int8(UInt8(stack.pop().bits & 0xFF)))))
+                elif op == 0xC1:  # i32.extend16_s
+                    stack.append(WasmVal.i32(Int32(Int16(UInt16(stack.pop().bits & 0xFFFF)))))
+                elif op == 0xC2:  # i64.extend8_s
+                    stack.append(WasmVal.i64(Int64(Int8(UInt8(stack.pop().bits & 0xFF)))))
+                elif op == 0xC3:  # i64.extend16_s
+                    stack.append(WasmVal.i64(Int64(Int16(UInt16(stack.pop().bits & 0xFFFF)))))
+                elif op == 0xC4:  # i64.extend32_s
+                    stack.append(WasmVal.i64(Int64(Int32(UInt32(stack.pop().bits & 0xFFFFFFFF)))))
                 else:
                     self.last_trap = TRAP_INVALID_OP
                     self.last_trap_msg = "unsupported wasm opcode 0x" + String(Int(op))
+                    return self.last_trap
+            # ---- Wasm 2.0 0xFC Prefix: Saturating Trunc (`0..7`) & Bulk Memory (`10..11`) ----
+            elif op == 0xFC:
+                var sub = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if sub >= 0 and sub <= 7:
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var dv = Float64(stack.pop().as_f32()) if ((sub & 2) == 0) else stack.pop().as_f64()
+                    if sub == 0 or sub == 2:  # i32.trunc_sat_s
+                        if is_nan_f64(dv):
+                            stack.append(WasmVal.i32(0))
+                        elif dv <= -2147483648.0:
+                            stack.append(WasmVal.i32(Int32(-2147483648)))
+                        elif dv >= 2147483647.0:
+                            stack.append(WasmVal.i32(Int32(2147483647)))
+                        else:
+                            stack.append(WasmVal.i32(Int32(trunc(dv))))
+                    elif sub == 1 or sub == 3:  # i32.trunc_sat_u
+                        if is_nan_f64(dv) or dv <= 0.0:
+                            stack.append(WasmVal.i32(0))
+                        elif dv >= 4294967295.0:
+                            stack.append(WasmVal.i32(Int32(UInt32(0xFFFFFFFF))))
+                        else:
+                            stack.append(WasmVal.i32(Int32(UInt32(trunc(dv)))))
+                    elif sub == 4 or sub == 6:  # i64.trunc_sat_s
+                        if is_nan_f64(dv):
+                            stack.append(WasmVal.i64(0))
+                        elif dv <= -9223372036854775808.0:
+                            stack.append(WasmVal.i64(Int64(UInt64(0x8000000000000000))))
+                        elif dv >= 9223372036854775808.0:
+                            stack.append(WasmVal.i64(Int64(UInt64(0x7FFFFFFFFFFFFFFF))))
+                        else:
+                            stack.append(WasmVal.i64(Int64(trunc(dv))))
+                    else:  # i64.trunc_sat_u (5 or 7)
+                        if is_nan_f64(dv) or dv <= 0.0:
+                            stack.append(WasmVal.i64(0))
+                        elif dv >= 18446744073709551616.0:
+                            stack.append(WasmVal.i64(Int64(UInt64(0xFFFFFFFFFFFFFFFF))))
+                        else:
+                            stack.append(WasmVal.i64(Int64(UInt64(trunc(dv)))))
+                elif sub == 10:  # memory.copy
+                    frames[top_fi].pc = pc + 2
+                    if len(stack) < 3:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var cnt = UInt64(stack.pop().as_u32())
+                    var src = UInt64(stack.pop().as_u32())
+                    var dst = UInt64(stack.pop().as_u32())
+                    var mlen = UInt64(len(self.memory))
+                    if dst + cnt < dst or dst + cnt > mlen or src + cnt < src or src + cnt > mlen:
+                        self.last_trap = TRAP_MEMORY_OOB
+                        self.last_trap_msg = "wasm memory.copy out of bounds"
+                        return self.last_trap
+                    var di = Int(dst)
+                    var si = Int(src)
+                    var ni = Int(cnt)
+                    if di <= si:
+                        for k in range(ni):
+                            self.memory[di + k] = self.memory[si + k]
+                    else:
+                        for k in range(ni - 1, -1, -1):
+                            self.memory[di + k] = self.memory[si + k]
+                elif sub == 11:  # memory.fill
+                    frames[top_fi].pc = pc + 1
+                    if len(stack) < 3:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var cnt = UInt64(stack.pop().as_u32())
+                    var fval = UInt8(stack.pop().as_u32() & 0xFF)
+                    var dst = UInt64(stack.pop().as_u32())
+                    var mlen = UInt64(len(self.memory))
+                    if dst + cnt < dst or dst + cnt > mlen:
+                        self.last_trap = TRAP_MEMORY_OOB
+                        self.last_trap_msg = "wasm memory.fill out of bounds"
+                        return self.last_trap
+                    var di = Int(dst)
+                    var ni = Int(cnt)
+                    for k in range(ni):
+                        self.memory[di + k] = fval
+                else:
+                    self.last_trap = TRAP_INVALID_OP
+                    self.last_trap_msg = "unsupported wasm 0xFC sub-opcode " + String(sub)
                     return self.last_trap
             else:
                 self.last_trap = TRAP_INVALID_OP

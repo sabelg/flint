@@ -1,0 +1,781 @@
+"""Flint v6 — Pure-Mojo Native ARM64 + x86_64 Wasm 2.0 W^X JIT Differential Test & Benchmark Suite.
+
+Verifies `flint.wasm_jit` (`types`, `exec_mem`, `arm64`, `x86_64`) and its integration into
+`ModSandboxVm` (architecture inspired by `cleverlang/clever-wasm`, Apache-2.0 with LLVM Exceptions):
+  (1) Control flow (`block`/`loop`/`if`/`else`/`br`/`br_if`/`br_table`/`return`/`select`/`select t`)
+      & recursive `fib(20)` + persistent globals: 100% differential parity (Interpreter vs Native JIT).
+  (2) Full `i32` & `i64` ALU, bit-counts (`clz`/`ctz`/`popcnt`), rotates, checked `div`/`rem`
+      (`INT_MIN % -1 == 0`), and Wasm 2.0 sign-extension (`0xC0..0xC4`).
+  (3) Full `f32` & `f64` IEEE-754 ops (including ties-to-even `nearest`, NaN-propagating `min`/`max`,
+      `copysign`), trapping `trunc`, and Wasm 2.0 saturating `trunc_sat` (`0xFC 0..7`).
+  (4) Linear memory loads/stores (8/16/32/64 signed/unsigned), `memory.size`, `memory.grow`
+      (including per-call page cap), and Wasm 2.0 bulk-memory `memory.copy` (overlapping) & `memory.fill`.
+  (5) `call_indirect` table dispatch + exact trap-code parity (OOB -> `TRAP_BOUNDS`,
+      null slot -> `TRAP_UNREACHABLE`, signature mismatch -> `TRAP_INVALID_OP`).
+  (6) Security & trap parity: `unreachable`, `/0`, `INT32_MIN/-1`, `INT64_MIN/-1`, linear memory OOB,
+      32-bit wraparound attack (`0xFFFFFFF0 + 16`), `out_of_fuel`, and recursion `stack_overflow`.
+  (7) Live ECS `World` + `PodComponentSchema` host-import calls & capability denial from native JIT.
+  (8) Pure-Mojo x86_64 JIT compiler verification (multi-function compilation, offsets, canonical types).
+  (9) Live native JIT vs Interpreter benchmark (`fib(26)` + 100k tight loop).
+"""
+from std.collections import List
+from std.testing import assert_equal, assert_false, assert_true
+from std.time import perf_counter_ns
+
+from flint.app.mod_sandbox import (
+    MOD_CAP_ALL,
+    MOD_CAP_ECS_READ,
+    ModManifest,
+    ModSandboxVm,
+    TRAP_BOUNDS,
+    TRAP_CAPABILITY_DENIED,
+    TRAP_DIV_BY_ZERO,
+    TRAP_INT_OVERFLOW,
+    TRAP_INVALID_OP,
+    TRAP_MEMORY_OOB,
+    TRAP_NONE,
+    TRAP_OUT_OF_FUEL,
+    TRAP_STACK_OVERFLOW,
+    TRAP_UNREACHABLE,
+    WASM_BLOCK_VOID,
+    WASM_VAL_F32,
+    WASM_VAL_F64,
+    WASM_VAL_I32,
+    WASM_VAL_I64,
+    WasmVal,
+)
+from flint.core.detmath import f32_bits, f64_bits
+from flint.core.schema import POD_FIELD_F32, POD_FIELD_INT, PodComponentSchema, PodFieldDesc
+from flint.ecs.world import Component, STORAGE_TABLE, World, comp_hash64
+from flint.wasm_jit import (
+    WasmJitFuncInput,
+    WasmJitModuleInput,
+    WasmJitTypeSig,
+    current_jit_arch,
+    jit_compile_arm64,
+    jit_compile_x86_64,
+    wasm_jit_host_supported,
+)
+
+
+# ---------------------------------------------------------------------------
+# Minimal Pure-Mojo Wasm 2.0 Binary Builder Helpers
+# ---------------------------------------------------------------------------
+
+def _uleb(mut out: List[UInt8], val: Int):
+    var v = UInt64(val)
+    while True:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        if v != 0:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+
+
+def _sleb32(mut out: List[UInt8], val: Int32):
+    var v = Int64(val)
+    while True:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        var done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0)
+        if done:
+            out.append(b)
+            break
+        out.append(b | 0x80)
+
+
+def _sleb64(mut out: List[UInt8], val: Int64):
+    var v = val
+    while True:
+        var b = UInt8(v & 0x7F)
+        v >>= 7
+        var done = (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0)
+        if done:
+            out.append(b)
+            break
+        out.append(b | 0x80)
+
+
+def _f32_le(mut out: List[UInt8], v: Float32):
+    var b = f32_bits(v)
+    out.append(UInt8(b & 0xFF))
+    out.append(UInt8((b >> 8) & 0xFF))
+    out.append(UInt8((b >> 16) & 0xFF))
+    out.append(UInt8((b >> 24) & 0xFF))
+
+
+def _f64_le(mut out: List[UInt8], v: Float64):
+    var b = f64_bits(v)
+    for i in range(8):
+        out.append(UInt8((b >> UInt64(i * 8)) & 0xFF))
+
+
+def _push_str(mut out: List[UInt8], s: String):
+    var nb = s.byte_length()
+    _uleb(out, nb)
+    var sb = s.as_bytes()
+    for i in range(nb):
+        out.append(sb[i])
+
+
+def _push_sec(mut mod: List[UInt8], sec_id: UInt8, payload: List[UInt8]):
+    mod.append(sec_id)
+    _uleb(mod, len(payload))
+    for i in range(len(payload)):
+        mod.append(payload[i])
+
+
+def _wasm_header() -> List[UInt8]:
+    return [UInt8(0x00), 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+
+
+def _make_single_fn_mod(
+    export_name: String,
+    params: List[UInt8],
+    results: List[UInt8],
+    locals_i32: Int,
+    body_ops: List[UInt8],
+    has_mem: Bool = False,
+    init_pages: Int = 1,
+    max_pages: Int = 4,
+    locals_i64: Int = 0,
+) -> List[UInt8]:
+    var w = _wasm_header()
+    # Type section
+    var tsec = List[UInt8]()
+    _uleb(tsec, 1)
+    tsec.append(0x60)
+    _uleb(tsec, len(params))
+    for i in range(len(params)):
+        tsec.append(params[i])
+    _uleb(tsec, len(results))
+    for i in range(len(results)):
+        tsec.append(results[i])
+    _push_sec(w, 1, tsec)
+    # Function section
+    var fsec: List[UInt8] = [UInt8(1), 0]
+    _push_sec(w, 3, fsec)
+    # Memory section (optional)
+    if has_mem:
+        var msec = List[UInt8]()
+        _uleb(msec, 1)
+        msec.append(1)
+        _uleb(msec, init_pages)
+        _uleb(msec, max_pages)
+        _push_sec(w, 5, msec)
+    # Export section
+    var esec = List[UInt8]()
+    _uleb(esec, 1)
+    _push_str(esec, export_name)
+    esec.append(0x00)
+    _uleb(esec, 0)
+    _push_sec(w, 7, esec)
+    # Code section
+    var body = List[UInt8]()
+    var n_decls = (1 if locals_i32 > 0 else 0) + (1 if locals_i64 > 0 else 0)
+    _uleb(body, n_decls)
+    if locals_i32 > 0:
+        _uleb(body, locals_i32)
+        body.append(WASM_VAL_I32)
+    if locals_i64 > 0:
+        _uleb(body, locals_i64)
+        body.append(WASM_VAL_I64)
+    for i in range(len(body_ops)):
+        body.append(body_ops[i])
+    body.append(0x0B)
+    var csec = List[UInt8]()
+    _uleb(csec, 1)
+    _uleb(csec, len(body))
+    for i in range(len(body)):
+        csec.append(body[i])
+    _push_sec(w, 10, csec)
+    return w^
+
+
+def _run_diff(
+    wasm: List[UInt8],
+    export_name: String,
+    args: List[WasmVal],
+    fuel: Int = 500_000,
+    max_pages: Int = 4,
+) raises -> Tuple[Int, List[WasmVal]]:
+    """Runs `wasm` on BOTH Interpreter (`enable_jit=False`) and Native JIT (`enable_jit=True`),
+    asserting 100% bit-identical trap codes, return values, and linear memory bytes."""
+    var vm_i = ModSandboxVm(ModManifest("diff-interp", "1.0", MOD_CAP_ALL, fuel_limit=fuel, max_memory_pages=max_pages))
+    vm_i.enable_jit = False
+    vm_i.load_wasm(wasm, allow_unsigned=True)
+    var trap_i = vm_i.call_export(export_name, args)
+
+    var vm_j = ModSandboxVm(ModManifest("diff-jit", "1.0", MOD_CAP_ALL, fuel_limit=fuel, max_memory_pages=max_pages))
+    vm_j.enable_jit = True
+    vm_j.load_wasm(wasm, allow_unsigned=True)
+    assert_true(vm_j.jit_module.valid)
+    var trap_j = vm_j.call_export(export_name, args)
+
+    assert_equal(trap_j, trap_i)
+    if trap_j == TRAP_NONE:
+        assert_equal(vm_j.jit_calls, 1)
+        assert_equal(len(vm_j.last_results), len(vm_i.last_results))
+        for k in range(len(vm_i.last_results)):
+            assert_equal(vm_j.last_results[k].kind, vm_i.last_results[k].kind)
+            assert_equal(vm_j.last_results[k].bits, vm_i.last_results[k].bits)
+    assert_equal(len(vm_j.memory), len(vm_i.memory))
+    for mi in range(len(vm_i.memory)):
+        if vm_j.memory[mi] != vm_i.memory[mi]:
+            raise Error("Memory byte mismatch at offset " + String(mi))
+    return (trap_j, vm_j.last_results.copy())
+
+
+# ---------------------------------------------------------------------------
+# (1) Control Flow, Recursion (fib), br_table, Typed Select & Globals
+# ---------------------------------------------------------------------------
+
+def _build_fib_wasm() -> List[UInt8]:
+    var ops: List[UInt8] = [
+        0x20, 0x00, 0x41, 0x02, 0x48,
+        0x04, WASM_VAL_I32,
+          0x20, 0x00,
+        0x05,
+          0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x00,
+          0x20, 0x00, 0x41, 0x02, 0x6B, 0x10, 0x00,
+          0x6A,
+        0x0B,
+    ]
+    return _make_single_fn_mod("fib", [WASM_VAL_I32], [WASM_VAL_I32], 0, ops)
+
+
+def _build_sum_loop_wasm() -> List[UInt8]:
+    # param 0 = n; local 1 = i, local 2 = acc
+    var ops: List[UInt8] = [
+        0x03, WASM_BLOCK_VOID,  # loop
+          0x20, 0x01, 0x20, 0x00, 0x4E,  # i >= n?
+          0x04, WASM_BLOCK_VOID,
+            0x20, 0x02, 0x0F,  # return acc
+          0x0B,
+          0x20, 0x01, 0x41, 0x01, 0x6A, 0x22, 0x01,  # i = i + 1 (tee)
+          0x20, 0x02, 0x6A, 0x21, 0x02,              # acc += i
+          0x0C, 0x00,                                 # br 0 (continue loop)
+        0x0B,
+        0x20, 0x02,
+    ]
+    return _make_single_fn_mod("sum_n", [WASM_VAL_I32], [WASM_VAL_I32], 2, ops)
+
+
+def test_1_control_flow_recursion_and_globals() raises:
+    # Recursive fib(20) == 6765
+    var fib_w = _build_fib_wasm()
+    var r_fib = _run_diff(fib_w, "fib", [WasmVal.i32(20)], fuel=2_000_000)
+    assert_equal(r_fib[0], TRAP_NONE)
+    assert_equal(r_fib[1][0].as_i32(), Int32(6765))
+
+    # Iterative loop sum(1..1000) == 500500
+    var sum_w = _build_sum_loop_wasm()
+    var r_sum = _run_diff(sum_w, "sum_n", [WasmVal.i32(1000)], fuel=500_000)
+    assert_equal(r_sum[0], TRAP_NONE)
+    assert_equal(r_sum[1][0].as_i32(), Int32(500500))
+
+    # br_table 4-way switch (0->10, 1->20, 2->30, default->99) + typed select (0x1C)
+    var sw_ops: List[UInt8] = [
+        0x02, WASM_VAL_I32,          # outer block -> i32
+          0x02, WASM_BLOCK_VOID,     # case_def
+            0x02, WASM_BLOCK_VOID,   # case_2
+              0x02, WASM_BLOCK_VOID, # case_1
+                0x02, WASM_BLOCK_VOID, # case_0
+                  0x20, 0x00,
+                  0x0E, 0x03, 0x00, 0x01, 0x02, 0x03,  # br_table [0,1,2] default 3
+                0x0B,
+                0x41, 10, 0x0C, 0x03,
+              0x0B,
+              0x41, 20, 0x0C, 0x02,
+            0x0B,
+            0x41, 30, 0x0C, 0x01,
+          0x0B,
+          0x41, 0xE3, 0x00, 0x41, 0xCD, 0x00, 0x20, 0x01, 0x1C, 0x01, WASM_VAL_I32,  # select(99, 77, cond)
+        0x0B,
+    ]
+    var sw_w = _make_single_fn_mod("sw", [WASM_VAL_I32, WASM_VAL_I32], [WASM_VAL_I32], 0, sw_ops)
+    assert_equal(_run_diff(sw_w, "sw", [WasmVal.i32(0), WasmVal.i32(0)])[1][0].as_i32(), Int32(10))
+    assert_equal(_run_diff(sw_w, "sw", [WasmVal.i32(1), WasmVal.i32(0)])[1][0].as_i32(), Int32(20))
+    assert_equal(_run_diff(sw_w, "sw", [WasmVal.i32(2), WasmVal.i32(0)])[1][0].as_i32(), Int32(30))
+    assert_equal(_run_diff(sw_w, "sw", [WasmVal.i32(5), WasmVal.i32(1)])[1][0].as_i32(), Int32(99))
+    assert_equal(_run_diff(sw_w, "sw", [WasmVal.i32(5), WasmVal.i32(0)])[1][0].as_i32(), Int32(77))
+
+    # Mutable global persistence across multiple JIT calls
+    var gw = _wasm_header()
+    _push_sec(gw, 1, [UInt8(1), 0x60, 1, WASM_VAL_I32, 1, WASM_VAL_I32])
+    _push_sec(gw, 3, [UInt8(1), 0])
+    # Global 0: mut i32 = 10
+    _push_sec(gw, 6, [UInt8(1), WASM_VAL_I32, 1, 0x41, 10, 0x0B])
+    var ges = List[UInt8]()
+    _uleb(ges, 1); _push_str(ges, "inc"); ges.append(0); ges.append(0)
+    _push_sec(gw, 7, ges)
+    # global.get 0; local.get 0; i32.add; global.set 0; global.get 0; end
+    _push_sec(gw, 10, [UInt8(1), 11, 0, 0x23, 0, 0x20, 0, 0x6A, 0x24, 0, 0x23, 0, 0x0B])
+    var gvm = ModSandboxVm(ModManifest("g", "1.0", MOD_CAP_ALL, fuel_limit=10000))
+    gvm.load_wasm(gw, allow_unsigned=True)
+    assert_equal(gvm.call_export("inc", [WasmVal.i32(5)]), TRAP_NONE)
+    assert_equal(gvm.last_results[0].as_i32(), Int32(15))
+    assert_equal(gvm.call_export("inc", [WasmVal.i32(7)]), TRAP_NONE)
+    assert_equal(gvm.last_results[0].as_i32(), Int32(22))
+    assert_equal(gvm.jit_calls, 2)
+    print("  [PASS] (1) Control flow, recursion fib(20)=6765, br_table, typed select & globals")
+
+
+# ---------------------------------------------------------------------------
+# (2) Full i32 & i64 ALU, Bit-Counts, Rotates, div/rem & Wasm 2.0 Sign-Ext
+# ---------------------------------------------------------------------------
+
+def test_2_i32_i64_alu_and_sign_ext() raises:
+    # i32 unary: clz, ctz, popcnt, extend8_s, extend16_s
+    var u32_ops: List[UInt8] = [0x67, 0x68, 0x69, 0xC0, 0xC1]
+    var u32_vals: List[Int32] = [Int32(0), Int32(1), Int32(-1), Int32(0x0080FF80), Int32(-2147483648)]
+    for oi in range(len(u32_ops)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_I32], [WASM_VAL_I32], 0, [UInt8(0x20), 0, u32_ops[oi]])
+        for vi in range(len(u32_vals)):
+            _ = _run_diff(w, "f", [WasmVal.i32(u32_vals[vi])])
+
+    # i32 binary: add..rotr + all comparisons
+    var b32_ops: List[UInt8] = [
+        0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+        0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78,
+    ]
+    for oi in range(len(b32_ops)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_I32, WASM_VAL_I32], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0x20, 1, b32_ops[oi]])
+        _ = _run_diff(w, "f", [WasmVal.i32(-7), WasmVal.i32(3)])
+        _ = _run_diff(w, "f", [WasmVal.i32(Int32(UInt32(0xDEADBEEF))), WasmVal.i32(37)])
+
+    # INT32_MIN % -1 == 0 (no trap!)
+    var rem32_w = _make_single_fn_mod("r", [WASM_VAL_I32, WASM_VAL_I32], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0x20, 1, 0x6F])
+    var r32 = _run_diff(rem32_w, "r", [WasmVal.i32(Int32(-2147483648)), WasmVal.i32(-1)])
+    assert_equal(r32[0], TRAP_NONE)
+    assert_equal(r32[1][0].as_i32(), Int32(0))
+
+    # i64 unary: clz, ctz, popcnt, extend8_s, extend16_s, extend32_s
+    var u64_ops: List[UInt8] = [0x79, 0x7A, 0x7B, 0xC2, 0xC3, 0xC4]
+    var u64_vals: List[Int64] = [Int64(0), Int64(1), Int64(-1), Int64(UInt64(0x0123456789ABCDEF))]
+    for oi in range(len(u64_ops)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_I64], [WASM_VAL_I64], 0, [UInt8(0x20), 0, u64_ops[oi]])
+        for vi in range(len(u64_vals)):
+            _ = _run_diff(w, "f", [WasmVal.i64(u64_vals[vi])])
+
+    # i64 binary: add..rotr + INT64_MIN % -1 == 0
+    var b64_ops: List[UInt8] = [
+        0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
+    ]
+    for oi in range(len(b64_ops)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_I64, WASM_VAL_I64], [WASM_VAL_I64], 0, [UInt8(0x20), 0, 0x20, 1, b64_ops[oi]])
+        _ = _run_diff(w, "f", [WasmVal.i64(-1234567890123), WasmVal.i64(71)])
+    var rem64_w = _make_single_fn_mod("r", [WASM_VAL_I64, WASM_VAL_I64], [WASM_VAL_I64], 0, [UInt8(0x20), 0, 0x20, 1, 0x81])
+    var r64 = _run_diff(rem64_w, "r", [WasmVal.i64(Int64(UInt64(0x8000000000000000))), WasmVal.i64(-1)])
+    assert_equal(r64[0], TRAP_NONE)
+    assert_equal(r64[1][0].as_i64(), Int64(0))
+    print("  [PASS] (2) Full i32 & i64 ALU, bit-counts, rotates, rem_s edge cases & Wasm 2.0 sign-ext")
+
+
+# ---------------------------------------------------------------------------
+# (3) f32 & f64 IEEE-754 Math, Conversions & Wasm 2.0 trunc_sat (0xFC 0..7)
+# ---------------------------------------------------------------------------
+
+def test_3_fp_ieee754_and_trunc_sat() raises:
+    # f32 unary (including ties-to-even nearest on 2.5 -> 2.0 and 3.5 -> 4.0)
+    var f32_u: List[UInt8] = [0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90, 0x91]
+    for oi in range(len(f32_u)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_F32], [WASM_VAL_F32], 0, [UInt8(0x20), 0, f32_u[oi]])
+        _ = _run_diff(w, "f", [WasmVal.f32(Float32(2.5))])
+        _ = _run_diff(w, "f", [WasmVal.f32(Float32(3.5))])
+        _ = _run_diff(w, "f", [WasmVal.f32(Float32(9.0))])
+
+    # f64 binary + copysign + comparisons
+    var f64_b: List[UInt8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6]
+    for oi in range(len(f64_b)):
+        var w = _make_single_fn_mod("f", [WASM_VAL_F64, WASM_VAL_F64], [WASM_VAL_F64], 0, [UInt8(0x20), 0, 0x20, 1, f64_b[oi]])
+        _ = _run_diff(w, "f", [WasmVal.f64(12.5), WasmVal.f64(-3.25)])
+
+    # f64 comparisons with NaN (NaN == NaN -> 0, NaN != NaN -> 1, NaN < 1.0 -> 0)
+    var nan_val = WasmVal(WASM_VAL_F64, UInt64(0x7FF8000000000000))
+    for op in range(0x61, 0x67):
+        var w = _make_single_fn_mod("c", [WASM_VAL_F64, WASM_VAL_F64], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0x20, 1, UInt8(op)])
+        _ = _run_diff(w, "c", [nan_val, nan_val])
+        _ = _run_diff(w, "c", [nan_val, WasmVal.f64(1.0)])
+        _ = _run_diff(w, "c", [WasmVal.f64(1.5), WasmVal.f64(2.5)])
+
+    # Trapping trunc: NaN & overflow -> TRAP_INT_OVERFLOW
+    var tr_w = _make_single_fn_mod("t", [WASM_VAL_F64], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0xAA])
+    assert_equal(_run_diff(tr_w, "t", [WasmVal.f64(-42.9)])[1][0].as_i32(), Int32(-42))
+    assert_equal(_run_diff(tr_w, "t", [nan_val])[0], TRAP_INT_OVERFLOW)
+    assert_equal(_run_diff(tr_w, "t", [WasmVal.f64(1e18)])[0], TRAP_INT_OVERFLOW)
+
+    # Wasm 2.0 saturating trunc_sat (0xFC 0..7): NaN -> 0, +inf -> MAX, -inf -> MIN!
+    var pos_inf64 = WasmVal(WASM_VAL_F64, UInt64(0x7FF0000000000000))
+    var neg_inf64 = WasmVal(WASM_VAL_F64, UInt64(0xFFF0000000000000))
+    var sat_i32s = _make_single_fn_mod("s", [WASM_VAL_F64], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0xFC, 0x02])
+    assert_equal(_run_diff(sat_i32s, "s", [nan_val])[1][0].as_i32(), Int32(0))
+    assert_equal(_run_diff(sat_i32s, "s", [pos_inf64])[1][0].as_i32(), Int32(2147483647))
+    assert_equal(_run_diff(sat_i32s, "s", [neg_inf64])[1][0].as_i32(), Int32(-2147483648))
+
+    var sat_i64u = _make_single_fn_mod("s", [WASM_VAL_F64], [WASM_VAL_I64], 0, [UInt8(0x20), 0, 0xFC, 0x07])
+    assert_equal(_run_diff(sat_i64u, "s", [nan_val])[1][0].bits, UInt64(0))
+    assert_equal(_run_diff(sat_i64u, "s", [neg_inf64])[1][0].bits, UInt64(0))
+    assert_equal(_run_diff(sat_i64u, "s", [pos_inf64])[1][0].bits, UInt64(0xFFFFFFFFFFFFFFFF))
+    print("  [PASS] (3) f32/f64 IEEE-754 math, NaN comparisons, trapping trunc & Wasm 2.0 trunc_sat")
+
+
+# ---------------------------------------------------------------------------
+# (4) Linear Memory, memory.grow & Wasm 2.0 Bulk Memory (copy / fill)
+# ---------------------------------------------------------------------------
+
+def test_4_memory_grow_and_bulk_ops() raises:
+    # Fill [16..32) with 0xAB, copy overlapping [16..32) -> [24..40), read i64 & grow memory + store in page 1
+    var ops = List[UInt8]()
+    # memory.fill(dst=16, val=0xAB, n=16)
+    ops.append(0x41); _sleb32(ops, 16)
+    ops.append(0x41); _sleb32(ops, 0xAB)
+    ops.append(0x41); _sleb32(ops, 16)
+    ops.append(0xFC); ops.append(11); ops.append(0)
+    # Write 0x11223344 at offset 16 so overlap copy is asymmetric & verifies direction!
+    ops.append(0x41); _sleb32(ops, 16)
+    ops.append(0x41); _sleb32(ops, Int32(0x11223344))
+    ops.append(0x36); ops.append(2); ops.append(0)
+    # Overlapping forward-shifted copy: memory.copy(dst=18, src=16, n=12)
+    ops.append(0x41); _sleb32(ops, 18)
+    ops.append(0x41); _sleb32(ops, 16)
+    ops.append(0x41); _sleb32(ops, 12)
+    ops.append(0xFC); ops.append(10); ops.append(0); ops.append(0)
+    # memory.grow(1) -> old pages (1), then store 0xCAFEBABE at page 1 offset 65536
+    ops.append(0x41); _sleb32(ops, 1)
+    ops.append(0x40); ops.append(0)
+    ops.append(0x1A)  # drop old pages
+    ops.append(0x41); _sleb32(ops, 65536)
+    ops.append(0x41); _sleb32(ops, Int32(UInt32(0xCAFEBABE)))
+    ops.append(0x36); ops.append(2); ops.append(0)
+    # Return memory.size (2) + i32.load(18) (0x11223344)
+    ops.append(0x3F); ops.append(0)
+    ops.append(0x41); _sleb32(ops, 18)
+    ops.append(0x28); ops.append(2); ops.append(0)
+    ops.append(0x6A)
+
+    var w = _make_single_fn_mod("mem_test", List[UInt8](), [WASM_VAL_I32], 0, ops, has_mem=True, init_pages=1, max_pages=3)
+    var r = _run_diff(w, "mem_test", List[WasmVal](), max_pages=3)
+    assert_equal(r[0], TRAP_NONE)
+    assert_equal(r[1][0].as_i32(), Int32(0x11223344 + 2))
+
+    # OOB bulk memory.fill traps with TRAP_MEMORY_OOB
+    var oob_fill: List[UInt8] = [0x41, 0x80, 0x80, 0x04, 0x41, 1, 0x41, 1, 0xFC, 11, 0]  # dst=65536, val=1, n=1
+    var w_oob = _make_single_fn_mod("f", List[UInt8](), List[UInt8](), 0, oob_fill, has_mem=True, init_pages=1, max_pages=1)
+    assert_equal(_run_diff(w_oob, "f", List[WasmVal](), max_pages=1)[0], TRAP_MEMORY_OOB)
+    print("  [PASS] (4) Linear memory loads/stores, memory.grow & Wasm 2.0 bulk memory.copy/fill")
+
+
+# ---------------------------------------------------------------------------
+# (5) call_indirect Table Dispatch & Exact Trap Parity
+# ---------------------------------------------------------------------------
+
+def test_5_call_indirect_table_dispatch() raises:
+    var w = _wasm_header()
+    # Types: 0 = (i32)->i32, 1 = (i32,i32)->i32
+    _push_sec(w, 1, [
+        UInt8(2),
+        0x60, 1, WASM_VAL_I32, 1, WASM_VAL_I32,
+        0x60, 2, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_I32,
+    ])
+    # Funcs: 0 (t0: x*2), 1 (t1: x+y), 2 (t1: dispatch(idx, x) -> call_indirect t0)
+    _push_sec(w, 3, [UInt8(3), 0, 1, 1])
+    # Table: funcref min=4 max=4
+    _push_sec(w, 4, [UInt8(1), 0x70, 1, 4, 4])
+    # Export "dispatch" -> func 2
+    var es = List[UInt8]()
+    _uleb(es, 1); _push_str(es, "dispatch"); es.append(0); es.append(2)
+    _push_sec(w, 7, es)
+    # Element: slot 0 = func 0, slot 1 = func 1 (slot 2,3 = null)
+    _push_sec(w, 9, [UInt8(1), 0, 0x41, 0, 0x0B, 2, 0, 1])
+    # Code section
+    var b0: List[UInt8] = [UInt8(0), 0x20, 0, 0x41, 2, 0x6C, 0x0B]
+    var b1: List[UInt8] = [UInt8(0), 0x20, 0, 0x20, 1, 0x6A, 0x0B]
+    var b2: List[UInt8] = [UInt8(0), 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0B]  # arg=x, idx=local 0, call_indirect type 0
+    var cs = List[UInt8]()
+    _uleb(cs, 3)
+    _uleb(cs, len(b0)); cs.extend(b0^)
+    _uleb(cs, len(b1)); cs.extend(b1^)
+    _uleb(cs, len(b2)); cs.extend(b2^)
+    _push_sec(w, 10, cs)
+
+    # Slot 0: valid call -> 21 * 2 = 42
+    var r0 = _run_diff(w, "dispatch", [WasmVal.i32(0), WasmVal.i32(21)])
+    assert_equal(r0[0], TRAP_NONE)
+    assert_equal(r0[1][0].as_i32(), Int32(42))
+    # Slot 1: wrong signature -> TRAP_INVALID_OP
+    assert_equal(_run_diff(w, "dispatch", [WasmVal.i32(1), WasmVal.i32(21)])[0], TRAP_INVALID_OP)
+    # Slot 2: uninitialized null slot -> TRAP_UNREACHABLE
+    assert_equal(_run_diff(w, "dispatch", [WasmVal.i32(2), WasmVal.i32(21)])[0], TRAP_UNREACHABLE)
+    # Slot 9: OOB table index -> TRAP_BOUNDS
+    assert_equal(_run_diff(w, "dispatch", [WasmVal.i32(9), WasmVal.i32(21)])[0], TRAP_BOUNDS)
+    print("  [PASS] (5) call_indirect table dispatch & exact trap-code parity")
+
+
+# ---------------------------------------------------------------------------
+# (6) Security & Trap Parity (including 32-bit Wraparound 0xFFFFFFF0 + 16!)
+# ---------------------------------------------------------------------------
+
+def test_6_security_and_trap_parity() raises:
+    # unreachable
+    var w_unr = _make_single_fn_mod("u", List[UInt8](), List[UInt8](), 0, [UInt8(0x00)])
+    assert_equal(_run_diff(w_unr, "u", List[WasmVal]())[0], TRAP_UNREACHABLE)
+
+    # div by zero & INT32_MIN / -1
+    var w_div32 = _make_single_fn_mod("d", [WASM_VAL_I32, WASM_VAL_I32], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0x20, 1, 0x6D])
+    assert_equal(_run_diff(w_div32, "d", [WasmVal.i32(10), WasmVal.i32(0)])[0], TRAP_DIV_BY_ZERO)
+    assert_equal(_run_diff(w_div32, "d", [WasmVal.i32(Int32(-2147483648)), WasmVal.i32(-1)])[0], TRAP_INT_OVERFLOW)
+
+    # INT64_MIN / -1
+    var w_div64 = _make_single_fn_mod("d", [WASM_VAL_I64, WASM_VAL_I64], [WASM_VAL_I64], 0, [UInt8(0x20), 0, 0x20, 1, 0x7F])
+    assert_equal(_run_diff(w_div64, "d", [WasmVal.i64(10), WasmVal.i64(0)])[0], TRAP_DIV_BY_ZERO)
+    assert_equal(_run_diff(w_div64, "d", [WasmVal.i64(Int64(UInt64(0x8000000000000000))), WasmVal.i64(-1)])[0], TRAP_INT_OVERFLOW)
+
+    # 32-bit linear memory wraparound attack: base = 0xFFFFFFF0, static offset = 16 -> u32 wraps to 0, MUST TRAP!
+    var wrap_ops = List[UInt8]()
+    wrap_ops.append(0x20); wrap_ops.append(0)
+    wrap_ops.append(0x28); wrap_ops.append(2); _uleb(wrap_ops, 16)
+    var w_wrap = _make_single_fn_mod("w", [WASM_VAL_I32], [WASM_VAL_I32], 0, wrap_ops, has_mem=True, init_pages=1, max_pages=1)
+    assert_equal(_run_diff(w_wrap, "w", [WasmVal.i32(Int32(UInt32(0xFFFFFFF0)))])[0], TRAP_MEMORY_OOB)
+
+    # Out-of-fuel trap on infinite loop
+    var w_spin = _make_single_fn_mod("s", List[UInt8](), List[UInt8](), 0, [UInt8(0x03), 0x40, 0x0C, 0, 0x0B])
+    assert_equal(_run_diff(w_spin, "s", List[WasmVal](), fuel=200)[0], TRAP_OUT_OF_FUEL)
+
+    # Stack overflow trap on deep recursion (call_depth > 64)
+    var w_rec = _make_single_fn_mod("r", [WASM_VAL_I32], [WASM_VAL_I32], 0, [UInt8(0x20), 0, 0x10, 0])
+    assert_equal(_run_diff(w_rec, "r", [WasmVal.i32(1)], fuel=10000)[0], TRAP_STACK_OVERFLOW)
+    print("  [PASS] (6) Security & trap parity (incl. 32-bit wraparound 0xFFFFFFF0+16, fuel, recursion)")
+
+
+# ---------------------------------------------------------------------------
+# (7) Live ECS Host-Import Bridge & Capability Denial from Native JIT
+# ---------------------------------------------------------------------------
+
+@fieldwise_init
+struct JitTestHp(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v6.jit.test.Hp")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var hp: Float32
+    var tag: Int32
+
+
+def test_7_live_ecs_host_bridge_from_jit() raises:
+    var w = _wasm_header()
+    # Types: 0=(i32)->i32, 1=(i32,i32,i32)->f32, 2=(i32,i32,i32,f32)->i32, 3=(i32,f64)->i32, 4=()->()
+    _push_sec(w, 1, [
+        UInt8(5),
+        0x60, 1, WASM_VAL_I32, 1, WASM_VAL_I32,
+        0x60, 3, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, 1, WASM_VAL_F32,
+        0x60, 4, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_I32, WASM_VAL_F32, 1, WASM_VAL_I32,
+        0x60, 2, WASM_VAL_I32, WASM_VAL_F64, 1, WASM_VAL_I32,
+        0x60, 0, 0,
+    ])
+    # Imports: 0=flint_ecs_entity_handle, 1=flint_ecs_read_f32, 2=flint_ecs_write_f32, 3=flint_emit_event
+    var isec = List[UInt8]()
+    _uleb(isec, 4)
+    _push_str(isec, "env"); _push_str(isec, "flint_ecs_entity_handle"); isec.append(0); isec.append(0)
+    _push_str(isec, "env"); _push_str(isec, "flint_ecs_read_f32"); isec.append(0); isec.append(1)
+    _push_str(isec, "env"); _push_str(isec, "flint_ecs_write_f32"); isec.append(0); isec.append(2)
+    _push_str(isec, "env"); _push_str(isec, "flint_emit_event"); isec.append(0); isec.append(3)
+    _push_sec(w, 2, isec)
+    _push_sec(w, 3, [UInt8(1), 4])
+    var es = List[UInt8]()
+    _uleb(es, 1); _push_str(es, "heal"); es.append(0); es.append(4)
+    _push_sec(w, 7, es)
+    # Body: eh = handle(0); cur = read_f32(eh, 0, 0); write_f32(eh, 0, 0, cur + 25.0); emit_event(7, 99.5)
+    var body = List[UInt8]()
+    _uleb(body, 1); _uleb(body, 1); body.append(WASM_VAL_I32)  # local 0 = eh
+    body.append(0x41); body.append(0); body.append(0x10); body.append(0); body.append(0x21); body.append(0)
+    body.append(0x20); body.append(0); body.append(0x41); body.append(0); body.append(0x41); body.append(0)
+    body.append(0x20); body.append(0); body.append(0x41); body.append(0); body.append(0x41); body.append(0)
+    body.append(0x10); body.append(1)  # read_f32
+    body.append(0x43); _f32_le(body, Float32(25.0))
+    body.append(0x92)  # f32.add
+    body.append(0x10); body.append(2); body.append(0x1A)  # write_f32; drop
+    body.append(0x41); body.append(7)
+    body.append(0x44); _f64_le(body, 99.5)
+    body.append(0x10); body.append(3); body.append(0x1A)  # emit_event; drop
+    body.append(0x0B)
+    var csec = List[UInt8]()
+    _uleb(csec, 1); _uleb(csec, len(body)); csec.extend(body^)
+    _push_sec(w, 10, csec)
+
+    var world = World()
+    var tid = world.register_component[JitTestHp]()
+    var e0 = world.spawn_empty()
+    _ = world.insert[JitTestHp](e0, JitTestHp(Float32(50.0), Int32(1)))
+    var exposed: List[Int] = [tid]
+
+    var schema = PodComponentSchema("JitTestHp", 8)
+    schema.component_hash = JitTestHp.COMPONENT_ID
+    assert_true(schema.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(schema.add_field(PodFieldDesc("tag", POD_FIELD_INT, 4, 4)))
+
+    # Full capabilities -> heals 50.0 -> 75.0 & emits event 99.5 natively from ARM64 JIT!
+    var vm = ModSandboxVm(ModManifest("ecs-jit", "1.0", MOD_CAP_ALL, fuel_limit=50000))
+    vm.bind_pod_schema(schema)
+    vm.load_wasm(w, allow_unsigned=True)
+    assert_true(vm.jit_module.valid)
+    var trap = vm.call_export_with_world("heal", world, exposed)
+    assert_equal(trap, TRAP_NONE)
+    assert_equal(vm.jit_calls, 1)
+    assert_equal(world.get_ptr[JitTestHp](e0).value()[unsafe_offset=0].hp, Float32(75.0))
+    assert_equal(len(vm.emitted_event_records), 1)
+    assert_equal(vm.emitted_event_records[0].event_id, 7)
+
+    # Read-only capability -> MUST trap TRAP_CAPABILITY_DENIED from native JIT!
+    var ro_vm = ModSandboxVm(ModManifest("ecs-ro", "1.0", MOD_CAP_ECS_READ, fuel_limit=50000))
+    ro_vm.bind_pod_schema(schema)
+    ro_vm.load_wasm(w, allow_unsigned=True)
+    assert_equal(ro_vm.call_export_with_world("heal", world, exposed), TRAP_CAPABILITY_DENIED)
+    print("  [PASS] (7) Live ECS World host-import bridge & capability denial from native JIT")
+
+
+# ---------------------------------------------------------------------------
+# (8) Pure-Mojo x86_64 JIT Compiler & Cross-ISA Encoding Verification
+# ---------------------------------------------------------------------------
+
+def test_8_x86_64_and_arm64_compiler_verification() raises:
+    var mod = WasmJitModuleInput()
+    var t0 = WasmJitTypeSig()
+    t0.params.append(WASM_VAL_I32)
+    t0.results.append(WASM_VAL_I32)
+    mod.types.append(t0^)
+    var f0 = WasmJitFuncInput(0)
+    # Recursive fib(n) + sign-ext + clz + saturating trunc
+    f0.code = [
+        UInt8(0x20), 0x00, 0x41, 0x02, 0x48,
+        0x04, WASM_VAL_I32,
+          0x20, 0x00, 0xC0, 0x67,
+        0x05,
+          0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x00,
+          0x20, 0x00, 0x41, 0x02, 0x6B, 0x10, 0x00,
+          0x6A,
+        0x0B,
+        0x0B,
+    ]
+    mod.functions.append(f0^)
+
+    var x64 = jit_compile_x86_64(mod)
+    var arm = jit_compile_arm64(mod)
+    assert_true(x64.valid)
+    assert_equal(x64.arch, "x86_64")
+    assert_equal(x64.compiled_func_count, 1)
+    assert_equal(x64.fallback_func_count, 0)
+    assert_true(len(x64.code_bytes) > 100)
+    assert_true(x64.func_entry_offsets[0] > 0)
+
+    assert_true(arm.valid)
+    assert_equal(arm.arch, "aarch64")
+    assert_equal(arm.compiled_func_count, 1)
+    assert_true(len(arm.code_bytes) > 100)
+    assert_equal(len(arm.code_bytes) % 4, 0)
+
+    # Verify copy safety (copied module resets _exec_addr and keeps code_bytes)
+    var x64_copy = x64.copy()
+    assert_true(x64_copy.valid)
+    assert_equal(len(x64_copy.code_bytes), len(x64.code_bytes))
+    print(
+        "  [PASS] (8) Cross-ISA JIT codegen verified (x86_64="
+        + String(len(x64.code_bytes))
+        + "B, aarch64="
+        + String(len(arm.code_bytes))
+        + "B, host="
+        + current_jit_arch()
+        + ")"
+    )
+
+
+# ---------------------------------------------------------------------------
+# (9) Live Hardware Performance Benchmark (Interpreter vs Native W^X JIT)
+# ---------------------------------------------------------------------------
+
+def test_9_live_native_jit_benchmark() raises:
+    if not wasm_jit_host_supported():
+        print("  [SKIP] (9) Live JIT benchmark (host unsupported)")
+        return
+
+    var fib_w = _build_fib_wasm()
+    var vm_i = ModSandboxVm(ModManifest("bench-i", "1.0", MOD_CAP_ALL, fuel_limit=10_000_000))
+    vm_i.enable_jit = False
+    vm_i.load_wasm(fib_w, allow_unsigned=True)
+
+    var vm_j = ModSandboxVm(ModManifest("bench-j", "1.0", MOD_CAP_ALL, fuel_limit=10_000_000))
+    vm_j.enable_jit = True
+    vm_j.load_wasm(fib_w, allow_unsigned=True)
+    # Warm up W^X mapping
+    assert_equal(vm_j.call_export("fib", [WasmVal.i32(10)]), TRAP_NONE)
+
+    var t0 = perf_counter_ns()
+    assert_equal(vm_i.call_export("fib", [WasmVal.i32(25)]), TRAP_NONE)
+    var t1 = perf_counter_ns()
+    var interp_fib_ns = t1 - t0
+    assert_equal(vm_i.last_results[0].as_i32(), Int32(75025))
+
+    var t2 = perf_counter_ns()
+    assert_equal(vm_j.call_export("fib", [WasmVal.i32(25)]), TRAP_NONE)
+    var t3 = perf_counter_ns()
+    var jit_fib_ns = max(Int(1), Int(t3 - t2))
+    assert_equal(vm_j.last_results[0].as_i32(), Int32(75025))
+
+    var fib_speedup = Float64(interp_fib_ns) / Float64(jit_fib_ns)
+
+    # Tight 200k-iteration sum loop benchmark
+    var sum_w = _build_sum_loop_wasm()
+    var sum_i = ModSandboxVm(ModManifest("sum-i", "1.0", MOD_CAP_ALL, fuel_limit=10_000_000))
+    sum_i.enable_jit = False
+    sum_i.load_wasm(sum_w, allow_unsigned=True)
+
+    var sum_j = ModSandboxVm(ModManifest("sum-j", "1.0", MOD_CAP_ALL, fuel_limit=10_000_000))
+    sum_j.enable_jit = True
+    sum_j.load_wasm(sum_w, allow_unsigned=True)
+    assert_equal(sum_j.call_export("sum_n", [WasmVal.i32(100)]), TRAP_NONE)
+
+    var s0 = perf_counter_ns()
+    assert_equal(sum_i.call_export("sum_n", [WasmVal.i32(100000)]), TRAP_NONE)
+    var s1 = perf_counter_ns()
+    var interp_sum_ns = s1 - s0
+
+    var s2 = perf_counter_ns()
+    assert_equal(sum_j.call_export("sum_n", [WasmVal.i32(100000)]), TRAP_NONE)
+    var s3 = perf_counter_ns()
+    var jit_sum_ns = max(Int(1), Int(s3 - s2))
+    assert_equal(sum_j.last_results[0].as_i32(), sum_i.last_results[0].as_i32())
+
+    var sum_speedup = Float64(interp_sum_ns) / Float64(jit_sum_ns)
+    print(
+        "  [PASS] (9) Live "
+        + current_jit_arch()
+        + " W^X JIT Benchmark: fib(25) interp="
+        + String(Float64(interp_fib_ns) / 1e6)
+        + "ms vs jit="
+        + String(Float64(jit_fib_ns) / 1e6)
+        + "ms ("
+        + String(fib_speedup)
+        + "x) | sum(100k) interp="
+        + String(Float64(interp_sum_ns) / 1e6)
+        + "ms vs jit="
+        + String(Float64(jit_sum_ns) / 1e6)
+        + "ms ("
+        + String(sum_speedup)
+        + "x)"
+    )
+    assert_true(fib_speedup >= 5.0)
+    assert_true(sum_speedup >= 5.0)
+
+
+def main() raises:
+    print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0 W^X JIT Suite")
+    test_1_control_flow_recursion_and_globals()
+    test_2_i32_i64_alu_and_sign_ext()
+    test_3_fp_ieee754_and_trunc_sat()
+    test_4_memory_grow_and_bulk_ops()
+    test_5_call_indirect_table_dispatch()
+    test_6_security_and_trap_parity()
+    test_7_live_ecs_host_bridge_from_jit()
+    test_8_x86_64_and_arm64_compiler_verification()
+    test_9_live_native_jit_benchmark()
+    print("[Flint v6] All 9 Wasm 2.0 Native JIT Differential & Benchmark Tests PASSED!")

@@ -1258,6 +1258,7 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo"
             "${ROOT}/tests/test_flint_v6_render_spine.mojo"
             "${ROOT}/tests/test_flint_v6_core_ecs_wasm.mojo"
+            "${ROOT}/tests/test_flint_v6_wasm_jit.mojo"
             "${ROOT}/tests/test_flint_v6_w2_platforms_webgpu.mojo"
             "${ROOT}/tests/test_flint_v6_w2_studio_ui_i18n.mojo"
             "${ROOT}/tests/test_flint_v6_w2_content_cad_ml.mojo"
@@ -1278,6 +1279,7 @@ cmd_build() {
             "${ROOT}/build/flint-v6-build-dx-ci-test"
             "${ROOT}/build/flint-v6-render-spine-test"
             "${ROOT}/build/flint-v6-core-ecs-wasm-test"
+            "${ROOT}/build/flint-v6-wasm-jit-test"
             "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
             "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
             "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
@@ -1298,6 +1300,7 @@ cmd_build() {
             "tests/test_flint_v6_build_dx_ci.mojo -> build/flint-v6-build-dx-ci-test"
             "tests/test_flint_v6_render_spine.mojo -> build/flint-v6-render-spine-test"
             "tests/test_flint_v6_core_ecs_wasm.mojo -> build/flint-v6-core-ecs-wasm-test"
+            "tests/test_flint_v6_wasm_jit.mojo -> build/flint-v6-wasm-jit-test"
             "tests/test_flint_v6_w2_platforms_webgpu.mojo -> build/flint-v6-w2-platforms-webgpu-test"
             "tests/test_flint_v6_w2_studio_ui_i18n.mojo -> build/flint-v6-w2-studio-ui-i18n-test"
             "tests/test_flint_v6_w2_content_cad_ml.mojo -> build/flint-v6-w2-content-cad-ml-test"
@@ -1480,6 +1483,7 @@ CORE_TEST_SUITES=(
     test_flint_v6_build_dx_ci
     test_flint_v6_render_spine
     test_flint_v6_core_ecs_wasm
+    test_flint_v6_wasm_jit
     test_flint_v6_w2_platforms_webgpu
     test_flint_v6_w2_studio_ui_i18n
     test_flint_v6_w2_content_cad_ml
