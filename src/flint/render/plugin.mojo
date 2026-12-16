@@ -1357,9 +1357,9 @@ def _dispatch_gpu_skinning_mode(
     gpu._remove_pending_skin_update(skin_entry)
 
     var pal_off = max(0, skin_entry.bone_palette_offset)
-    var max_avail = min(skin_entry.bone_count, max(0, AAA_MAX_SKIN_BONES - (pal_off // 8)))
-    var cur_base = AAA_SKIN_CUR_BONES_BASE + pal_off
-    var prev_base = AAA_SKIN_PREV_BONES_BASE + pal_off
+    var max_avail = min(skin_entry.bone_count, max(0, gpu.skin_max_bones - (pal_off // 8)))
+    var cur_base = gpu.skin_layout.cur_bones_base + pal_off
+    var prev_base = gpu.skin_layout.prev_bones_base + pal_off
     var n_cur = min(max_avail, len(cur_bones))
     var cur_w = List[UInt32](length=n_cur * 8, fill=0)
     for b in range(n_cur):
@@ -1394,9 +1394,9 @@ def _dispatch_gpu_skinning_mode(
     var has_extra4 = len(extra4_words) >= skin_entry.vertex_count * 6
 
     var n_clr = max(n_cur, n_prev)
-    var cor_dst_words = AAA_SKIN_COR_CENTERS_BASE + skin_entry.skin_bind_first_slot * 3
-    var wj_dst_words = AAA_SKIN_WIDE_J03_BASE + skin_entry.skin_bind_first_slot * 2
-    var ex_dst_words = AAA_SKIN_EXTRA4_BASE + skin_entry.skin_bind_first_slot * 6
+    var cor_dst_words = gpu.skin_layout.cor_centers_base + skin_entry.skin_bind_first_slot * 3
+    var wj_dst_words = gpu.skin_layout.wide_j03_base + skin_entry.skin_bind_first_slot * 2
+    var ex_dst_words = gpu.skin_layout.extra4_base + skin_entry.skin_bind_first_slot * 6
 
     # Flint v14 (#005): Zero-stall staging_ring + pending_skin_updates path (no `_wait_all_in_flight()` / `submit(0)` / `wait`!)
     if len(cur_w) > 0:
@@ -1404,8 +1404,8 @@ def _dispatch_gpu_skinning_mode(
     if len(prev_w) > 0:
         gpu.pending_skin_copies.append((prev_base, prev_w^))
     if max_m > 0:
-        gpu.pending_skin_copies.append((AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + m_first, cw_words^))
-        gpu.pending_skin_copies.append((AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first, pw_words^))
+        gpu.pending_skin_copies.append((gpu.skin_layout.cur_morph_weights_base + m_first, cw_words^))
+        gpu.pending_skin_copies.append((gpu.skin_layout.prev_morph_weights_base + m_first, pw_words^))
     if has_cor and len(cor_words) > 0:
         gpu.pending_skin_copies.append((cor_dst_words, cor_words^))
     if has_wide_j:
@@ -1419,8 +1419,8 @@ def _dispatch_gpu_skinning_mode(
             ex_copy.append(extra4_words[ei])
         gpu.pending_skin_copies.append((ex_dst_words, ex_copy^))
     if n_clr > 0:
-        gpu.pending_skin_copies.append((AAA_SKIN_CUR_SMEAR_BASE + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
-        gpu.pending_skin_copies.append((AAA_SKIN_PREV_SMEAR_BASE + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
+        gpu.pending_skin_copies.append((gpu.skin_layout.cur_smear_base + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
+        gpu.pending_skin_copies.append((gpu.skin_layout.prev_smear_base + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
 
     gpu._enqueue_pending_skin_update_ex(
         skin_entry,
@@ -1704,7 +1704,7 @@ def _skin_and_upload_vulkan_exact(
     for wi in range(vc * AAA_VERTEX_WORDS):
         vtx_words.append(gpu.geom.vertex_words[v_base_w + wi])
     gpu.pending_vertex_copies.append((vb_start, vtx_words^))
-    gpu.pending_skin_copies.append((AAA_SKIN_PREV_POS_BASE + skin_entry.skin_bind_first_slot * 3, prev_pos_words^))
+    gpu.pending_skin_copies.append((gpu.skin_layout.prev_pos_base + skin_entry.skin_bind_first_slot * 3, prev_pos_words^))
     gpu._enqueue_pending_skin_update_ex(skin_entry, cpu_upload_only=True)
 
 

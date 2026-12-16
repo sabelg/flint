@@ -67,13 +67,36 @@ from flint.procedural.pbr_atlas import (
 from flint.procedural.pbr_weather import PbrWeatherParams, apply_pbr_weathering
 from flint.procedural.shapes import box as make_box_mesh
 from flint.render.aaa_bsdf import AaaMaterial
-from flint.render.aaa_clustered_lights import AaaClusterLight
+from flint.render.aaa_clustered_lights import (
+    AAA_DECAL_CLUSTER_HEADER_BASE,
+    AAA_MAX_LOCAL_RT_SHADOW_LIGHTS,
+    AaaClusterLight,
+)
 from flint.render.aaa_foliage_field import (
+    DECAL_BLEND_EMISSIVE,
     FoliageFieldConfig,
     FoliageFieldSystem,
+    build_decal_cluster_table_from_volumes,
     foliage_forward_fragment_shader,
     foliage_forward_vertex_shader,
 )
+from flint.render.aaa_ibl import (
+    AAA_LOCAL_PROBE_WORDS,
+    AAA_MAX_LOCAL_REFLECTION_PROBES,
+    LocalReflectionProbe,
+    blend_local_reflection_probes_cpu,
+    eval_local_probe_blend_weight,
+    parallax_correct_ray_box,
+)
+from flint.render.aaa_skinning_rt import (
+    AAA_SKIN_BUFFER_WORDS,
+    AAA_SKIN_DEFAULT_MAX_BONES,
+    AAA_SKIN_DEFAULT_MAX_VERTS,
+    FlintAaaSkinningArena,
+    SkinningArenaLayout,
+    aaa_dq_skinning_shader,
+)
+from flint.render.sota_camera_exposure import SotaAutoExposure
 from flint.render.aaa_gi_svgf import aaa_deferred_shade_class_shader
 from flint.render.aaa_post_tsr import (
     AAA_COLORBLIND_DEUTERANOPIA,
@@ -101,6 +124,7 @@ from flint.render.aaa_post_tsr import (
     eval_agx_tonemap_cpu,
     eval_colorblind_daltonize_cpu,
     eval_khronos_pbr_neutral_tonemap_cpu,
+    eval_physical_ev100_exposure_cpu,
 )
 from flint.render.aaa_gpu_particles import (
     AAA_MAX_RIBBON_CTRL_PTS,
@@ -118,6 +142,7 @@ from flint.render.aaa_gpu_particles import (
     reflect_particle_velocity_cpu,
     vfx_mesh_particle_indirect_fragment_shader,
     vfx_mesh_particle_indirect_vertex_shader,
+    vfx_ribbon_indirect_fragment_shader,
     vfx_ribbon_indirect_vertex_shader,
 )
 from flint.render.aaa_pass_effects import (
@@ -127,7 +152,7 @@ from flint.render.aaa_pass_effects import (
     stage_ribbon_control_points_persistent,
 )
 from flint.render.aaa_pass_present import populate_display_tonemap_push
-from flint.render.aaa_visbuffer import BIND_AAA_OIT_NODES
+from flint.render.aaa_visbuffer import BIND_AAA_HDR_OUT, BIND_AAA_OIT_NODES
 from flint.render.stage_material import TextureUploadTarget
 from flint.render.aaa_raster_fallbacks import (
     AAA_FALLBACK_ON,
@@ -152,6 +177,10 @@ from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_STANDARD_PBR,
 )
 from flint.render.material_graph import (
+    DECAL_BLEND_ALBEDO,
+    DECAL_BLEND_METALLIC,
+    DECAL_BLEND_ROUGHNESS,
+    GpuDecalVolume,
     StandardPbrMaterialNode,
     TriplanarWeatherMaterialNode,
     compile_surface_material_ir,
@@ -183,11 +212,13 @@ from flint.render.spirv import (
     IMAGE_OPERANDS_LOD,
     MODE_EARLY_FRAGMENT_TESTS,
     OP_ACCESS_CHAIN,
+    OP_ATOMIC_COMPARE_EXCHANGE,
     OP_CONSTANT,
     OP_DECORATE,
     OP_DPDX,
     OP_DPDY,
     OP_EXECUTION_MODE,
+    OP_IMAGE_FETCH,
     OP_IMAGE_READ,
     OP_IMAGE_SAMPLE_EXPLICIT_LOD,
     OP_IMAGE_WRITE,
@@ -1280,6 +1311,183 @@ def test_task9_v25_pod2_p0_p1_hardening() raises:
     assert_equal(p_scr[15], saved_p15, "P1: restored push[15] preserves colorblind_strength after Liquid Glass Kawase")
 
 
+def test_task10_v28_aaa_render_vfx_deepening() raises:
+    # 1. Lock-free IEEE-754 float atomic add (`OpAtomicCompareExchange`) in ribbon & mesh particle fragment shaders
+    var rib_fs = vfx_ribbon_indirect_fragment_shader()
+    var mesh_fs = vfx_mesh_particle_indirect_fragment_shader()
+    _assert_valid_spv(rib_fs, "v28 vfx_ribbon_indirect_fragment_shader (CAS atomic float add)")
+    _assert_valid_spv(mesh_fs, "v28 vfx_mesh_particle_indirect_fragment_shader (CAS atomic float add)")
+    assert_true(
+        _count_opcode(rib_fs, OP_ATOMIC_COMPARE_EXCHANGE) >= 3,
+        "v28: ribbon fragment shader emits >= 3 OpAtomicCompareExchange CAS loops (R,G,B)",
+    )
+    assert_true(
+        _count_opcode(mesh_fs, OP_ATOMIC_COMPARE_EXCHANGE) >= 3,
+        "v28: mesh particle fragment shader emits >= 3 OpAtomicCompareExchange CAS loops (R,G,B)",
+    )
+    assert_true(_count_opcode(rib_fs, OP_LOOP_MERGE) >= 3, "v28: ribbon fragment shader has >= 3 CAS loops")
+    assert_true(_count_opcode(mesh_fs, OP_LOOP_MERGE) >= 3, "v28: mesh particle fragment shader has >= 3 CAS loops")
+    var rib_hdr_acc = _inspect_binding_access(rib_fs, BIND_AAA_HDR_OUT)
+    var mesh_hdr_acc = _inspect_binding_access(mesh_fs, BIND_AAA_HDR_OUT)
+    assert_equal(rib_hdr_acc[1], 0, "v28: ribbon fragment shader has ZERO non-atomic OpStore writes to b_hdr")
+    assert_equal(mesh_hdr_acc[1], 0, "v28: mesh particle fragment shader has ZERO non-atomic OpStore writes to b_hdr")
+
+    # 2. Cluster-culled decals + emissive/metallic channels + dynamic `log2(max_deriv)` mip LOD in VisBuffer shading
+    var dec_list = List[GpuDecalVolume]()
+    for di in range(12):
+        var cx = Float32(di) * Float32(6.0) - Float32(30.0)
+        var d = GpuDecalVolume(center=Vec3(cx, Float32(0.0), Float32(0.0)), half_extents=Vec3(1.5, 0.5, 1.5))
+        d.blend_flags = DECAL_BLEND_ALBEDO | DECAL_BLEND_ROUGHNESS | DECAL_BLEND_EMISSIVE | DECAL_BLEND_METALLIC
+        dec_list.append(d^)
+    var ab0 = dec_list[0].world_aabb()
+    assert_true(abs(ab0[0].x - Float32(-31.5)) < Float32(1e-3) and abs(ab0[1].x - Float32(-28.5)) < Float32(1e-3), "v28: GpuDecalVolume.world_aabb recovers exact OBB bounds")
+    var dec_tbl = build_decal_cluster_table_from_volumes(dec_list)
+    var q_near0 = dec_tbl.query_point_decals(Vec3(-30.0, 0.0, 0.0))
+    var q_near11 = dec_tbl.query_point_decals(Vec3(36.0, 0.0, 0.0))
+    assert_true(0 in q_near0 and not (11 in q_near0), "v28: DecalClusterTable isolates decal 0 from distant decal 11")
+    assert_true(11 in q_near11 and not (0 in q_near11), "v28: DecalClusterTable isolates decal 11 from distant decal 0")
+    var gpu_cl_on = dec_tbl.pack_gpu_words(12, True)
+    var gpu_cl_fallback = dec_tbl.pack_gpu_words(6, True)
+    assert_equal(gpu_cl_on[0], UInt32(1), "v28: pack_gpu_words enables clustered lookup for n_decals > 8")
+    assert_equal(gpu_cl_fallback[0], UInt32(0), "v28: pack_gpu_words cleanly falls back to linear for n_decals <= 8")
+
+    var spv_shade_std = aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_STANDARD_PBR)
+    var spv_shade_rt_all = aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_ALL)
+    _assert_valid_spv(spv_shade_std, "v28 aaa_deferred_shade(STANDARD_PBR, clustered decals + contact + probes)")
+    _assert_valid_spv(spv_shade_rt_all, "v28 aaa_deferred_shade(ALL, RT + 8-light budget + clustered decals + probes)")
+    assert_true(_has_float_constant(spv_shade_std, Float32(512.0)), "v28: VisBuffer decal mip LOD emits 512.0 texel footprint scale")
+    assert_true(_has_float_constant(spv_shade_std, Float32(9.0)), "v28: VisBuffer decal mip LOD clamps to max mip 9.0")
+    assert_true(_count_opcode(spv_shade_std, OP_IMAGE_FETCH) >= 1, "v28: VisBuffer shade wires sota_shadow_contact depth texel fetches")
+
+    # 3. Parallax box-projected local reflection probes (`LocalReflectionProbe`, `parallax_correct_ray_box`)
+    var pc_dir = parallax_correct_ray_box(
+        Vec3(3.0, 0.0, 0.0),
+        Vec3(0.0, 1.0, 0.0),
+        Vec3(0.0, 0.0, 0.0),
+        Vec3(-5.0, -5.0, -5.0),
+        Vec3(5.0, 5.0, 5.0),
+    )
+    var exp_dir = Vec3(3.0, 5.0, 0.0).normalized()
+    assert_true(
+        abs(pc_dir.x - exp_dir.x) < Float32(1e-4)
+        and abs(pc_dir.y - exp_dir.y) < Float32(1e-4)
+        and abs(pc_dir.z - exp_dir.z) < Float32(1e-4),
+        "v28: parallax_correct_ray_box projects ceiling hit (3,5,0) accurately from probe center",
+    )
+    var w_out = eval_local_probe_blend_weight(Vec3(6.0, 0.0, 0.0), Vec3(-5.0, -5.0, -5.0), Vec3(5.0, 5.0, 5.0), Float32(1.0))
+    var w_edge = eval_local_probe_blend_weight(Vec3(4.5, 0.0, 0.0), Vec3(-5.0, -5.0, -5.0), Vec3(5.0, 5.0, 5.0), Float32(1.0))
+    var w_in = eval_local_probe_blend_weight(Vec3(0.0, 0.0, 0.0), Vec3(-5.0, -5.0, -5.0), Vec3(5.0, 5.0, 5.0), Float32(1.0))
+    assert_true(abs(w_out) < Float32(1e-6), "v28: local probe blend weight == 0.0 outside box")
+    assert_true(abs(w_edge - Float32(0.5)) < Float32(1e-4), "v28: local probe smoothstep blend weight == 0.5 at mid-fade")
+    assert_true(abs(w_in - Float32(1.0)) < Float32(1e-6), "v28: local probe blend weight == 1.0 inside interior")
+
+    var p_list = List[LocalReflectionProbe]()
+    p_list.append(LocalReflectionProbe(Vec3(0.0, 0.0, 0.0), Vec3(-5.0, -5.0, -5.0), Vec3(5.0, 5.0, 5.0), Float32(1.0), UInt16(3), Float32(1.0), True))
+    var p_cols = List[Vec3]()
+    p_cols.append(Vec3(1.0, 0.2, 0.1))
+    var sky_rgb = Vec3(0.1, 0.4, 0.9)
+    var b_out = blend_local_reflection_probes_cpu(Vec3(8.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), sky_rgb, p_list, p_cols)
+    var b_edge = blend_local_reflection_probes_cpu(Vec3(4.5, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), sky_rgb, p_list, p_cols)
+    var b_in = blend_local_reflection_probes_cpu(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), sky_rgb, p_list, p_cols)
+    assert_true(abs(b_out[1]) < Float32(1e-5) and abs(b_out[0].z - Float32(0.9)) < Float32(1e-4), "v28: outside probe falls back cleanly to global sky IBL")
+    assert_true(abs(b_edge[1] - Float32(0.5)) < Float32(1e-4) and abs(b_edge[0].x - Float32(0.55)) < Float32(1e-4), "v28: edge blends 50/50 between global sky IBL and local probe")
+    assert_true(abs(b_in[1] - Float32(1.0)) < Float32(1e-4) and abs(b_in[0].x - Float32(1.0)) < Float32(1e-4), "v28: interior uses local probe radiance")
+    var packed_p = p_list[0].pack_words()
+    assert_equal(len(packed_p), AAA_LOCAL_PROBE_WORDS, "v28: LocalReflectionProbe packs exact 12 words")
+    assert_equal(packed_p[11] & UInt32(0xFFFF), UInt32(3), "v28: LocalReflectionProbe encodes env_slot")
+    assert_equal(packed_p[11] >> UInt32(16), UInt32(1), "v28: LocalReflectionProbe encodes parallax_correct=True")
+
+    # 4. Dynamic/Configurable Skinning Arena Scaling (262,144 verts / 4,096 bones + overflow telemetry)
+    assert_equal(AAA_SKIN_DEFAULT_MAX_VERTS, 262144, "v28: AAA_SKIN_DEFAULT_MAX_VERTS == 262144")
+    assert_equal(AAA_SKIN_DEFAULT_MAX_BONES, 4096, "v28: AAA_SKIN_DEFAULT_MAX_BONES == 4096")
+    var scaled_layout = SkinningArenaLayout()
+    assert_equal(scaled_layout.max_verts, 262144, "v28: SkinningArenaLayout default max_verts == 262144")
+    assert_equal(scaled_layout.max_bones, 4096, "v28: SkinningArenaLayout default max_bones == 4096")
+    assert_true(scaled_layout.total_words > AAA_SKIN_BUFFER_WORDS, "v28: scaled skinning buffer layout exceeds legacy 98k layout")
+    _assert_valid_spv(aaa_dq_skinning_shader(0, 1, scaled_layout), "v28 aaa_dq_skinning_shader (262k/4096 layout)")
+
+    var sk_arena = FlintAaaSkinningArena.scaled()
+    assert_equal(sk_arena.max_verts, 262144, "v28: scaled skinning arena holds 262,144 verts")
+    assert_equal(sk_arena.max_bones, 4096, "v28: scaled skinning arena holds 4,096 bones")
+    var v_big = sk_arena.alloc_vertices(200000)
+    var b_big = sk_arena.alloc_bone_palette(3000)
+    assert_equal(v_big[1], 200000, "v28: scaled arena allocates 200,000 verts (> old 98,304 cap)")
+    assert_equal(b_big, 0, "v28: scaled arena allocates 3,000 bones (> old 2,048 cap)")
+    assert_equal(sk_arena.skin_alloc_overflows, 0, "v28: zero overflows while within 262k / 4096 budget")
+    var v_over = sk_arena.alloc_vertices(100000)
+    var b_over = sk_arena.alloc_bone_palette(2000)
+    assert_equal(v_over[1], 0, "v28: vertex overflow refuses allocation cleanly without corruption")
+    assert_equal(b_over, -1, "v28: bone overflow refuses allocation cleanly without corruption")
+    assert_equal(sk_arena.skin_alloc_overflows, 2, "v28: skin_alloc_overflows telemetry records both overflows")
+
+    # 5. Renderer controls: clustered decals, 16 local probes, 262k skinning, contact shadows, 8-light RT shadow budget & SOTA EV100 exposure
+    var ren_v28 = FlintAaaVulkanRenderer()
+    assert_true(ren_v28.use_clustered_decals, "v28: use_clustered_decals defaults True")
+    ren_v28.set_use_clustered_decals(False)
+    assert_false(ren_v28.use_clustered_decals, "v28: set_use_clustered_decals(False) toggles off")
+    ren_v28.set_use_clustered_decals(True)
+    assert_equal(ren_v28.skin_max_verts, 262144, "v28: renderer defaults skin_max_verts == 262144")
+    assert_equal(ren_v28.skin_max_bones, 4096, "v28: renderer defaults skin_max_bones == 4096")
+    assert_equal(ren_v28.skin_alloc_overflows, 0, "v28: renderer starts with 0 skin_alloc_overflows")
+
+    for pi in range(AAA_MAX_LOCAL_REFLECTION_PROBES):
+        var p_idx = ren_v28.add_local_reflection_probe(
+            Vec3(Float32(pi) * Float32(4.0), 1.0, 0.0),
+            Vec3(Float32(pi) * Float32(4.0) - 2.0, -1.0, -2.0),
+            Vec3(Float32(pi) * Float32(4.0) + 2.0, 3.0, 2.0),
+        )
+        assert_equal(p_idx, pi, "v28: add_local_reflection_probe accepts up to 16 probes")
+    assert_equal(
+        ren_v28.add_local_reflection_probe(Vec3(99.0, 0.0, 0.0), Vec3(98.0, -1.0, -1.0), Vec3(100.0, 1.0, 1.0)),
+        -1,
+        "v28: 17th local reflection probe cleanly rejected at 16-probe cap",
+    )
+    ren_v28.clear_local_reflection_probes()
+    assert_equal(len(ren_v28.local_reflection_probes), 0, "v28: clear_local_reflection_probes clears table")
+
+    ren_v28.set_contact_shadows(True, Float32(0.45), Float32(0.18))
+    assert_true(ren_v28.sota_shadow.contact, "v28: set_contact_shadows enables sota_shadow.contact")
+    assert_true(abs(ren_v28.sota_shadow.contact_length_m - Float32(0.45)) < Float32(1e-4), "v28: contact_length_m wired")
+    assert_true(abs(ren_v28.sota_shadow.contact_thickness_m - Float32(0.18)) < Float32(1e-4), "v28: contact_thickness_m wired")
+
+    assert_equal(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, 8, "v28: AAA_MAX_LOCAL_RT_SHADOW_LIGHTS == 8")
+    assert_equal(ren_v28.effective_local_rt_shadow_budget(), 2, "v28: default local RT shadow budget == 2")
+    ren_v28.enable_local_rt_shadows_all = True
+    assert_equal(ren_v28.effective_local_rt_shadow_budget(), 8, "v28: enable_local_rt_shadows_all raises budget to 8")
+    ren_v28.set_local_rt_shadow_budget(6, enable_all=True)
+    assert_equal(ren_v28.effective_local_rt_shadow_budget(), 6, "v28: set_local_rt_shadow_budget configures 6 lights")
+
+    ren_v28.set_sota_auto_exposure(True, key=Float32(0.18), night_comp_ev=Float32(-2.5), purkinje=True)
+    assert_true(ren_v28.sota_ae.enable and ren_v28.enable_auto_exposure and ren_v28.sota_ae.purkinje, "v28: set_sota_auto_exposure configures SotaAutoExposure")
+    var ae_day = eval_physical_ev100_exposure_cpu(Float32(1.0), ren_v28.sota_ae, snap=True)
+    var ae_night = eval_physical_ev100_exposure_cpu(Float32(1e-4), ren_v28.sota_ae, snap=True)
+    assert_true(ae_day[0] > ae_night[0], "v28: physical EV100 metered day > night")
+    assert_true(ae_night[2] > ae_day[2] and isfinite(ae_night[2]), "v28: physical EV100 exposure multiplier brightens night cleanly without NaN")
+
+    # Optional live Vulkan GPU end-to-end check for v28 clustered decals, local probes, contact shadows & SOTA AE
+    var ren_gpu = FlintAaaVulkanRenderer(width=128, height=72, tsr_scale=1.0)
+    if ren_gpu.active:
+        var box = make_box_mesh(Float32(1.0), Float32(1.0), Float32(1.0))
+        var m0 = ren_gpu.add_material(AaaMaterial(base_color=Vec3(0.7, 0.65, 0.6), roughness=Float32(0.25), metallic=Float32(0.2)))
+        var me0 = ren_gpu.add_mesh(box, m0, build_lods=False)
+        ren_gpu.set_use_clustered_decals(True)
+        ren_gpu.set_contact_shadows(True, Float32(0.35), Float32(0.15))
+        ren_gpu.enable_local_rt_shadows_all = True
+        ren_gpu.set_sota_auto_exposure(True, key=Float32(0.18), night_comp_ev=Float32(-2.5), purkinje=False)
+        _ = ren_gpu.add_local_reflection_probe(Vec3(0.0, 0.5, 0.0), Vec3(-4.0, -2.0, -4.0), Vec3(4.0, 4.0, 4.0), Float32(1.0))
+        ren_gpu.begin_frame(Vec3(0.0, 1.0, 3.5), Vec3(0.0, 0.0, 0.0))
+        ren_gpu.draw_instance(me0.mesh_id, Mat4())
+        for di in range(10):
+            var dv = GpuDecalVolume(center=Vec3(Float32(di) * Float32(0.4) - Float32(1.8), 0.5, 0.0), half_extents=Vec3(0.4, 0.4, 0.4))
+            dv.blend_flags = DECAL_BLEND_ALBEDO | DECAL_BLEND_EMISSIVE | DECAL_BLEND_METALLIC
+            ren_gpu.frame_decals.append(dv^)
+        for li in range(4):
+            ren_gpu.add_cluster_light(AaaClusterLight.point(Vec3(Float32(li) - Float32(1.5), 2.0, 1.5), Vec3(3.0, 2.5, 2.0), Float32(8.0)))
+        assert_true(ren_gpu.render_frame(capture_readback=True), "v28 live GPU: clustered decals + local probe + contact shadows + 8-light RT + SOTA AE frame ok")
+        assert_equal(ren_gpu.decal_cluster_uploaded_count, 10, "v28 live GPU: uploaded 10-decal cluster table")
+        ren_gpu.shutdown()
+
+
 def main() raises:
     print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
@@ -1300,4 +1508,6 @@ def main() raises:
     print("  [PASS] (8) v6 Pod2/Pod4 MoltenVK portability, secondary CBs, parallel PSO prewarm, deferred blend retirement, persistent ribbon/mesh VFX, hot-reload, ACES/Neutral & colorblind daltonization")
     test_task9_v25_pod2_p0_p1_hardening()
     print("  [PASS] (9) v25 Pod2 P0/P1 hardening: non-overlapping ribbon layout, MoltenVK 1.2 KHR/PortabilitySubset, InheritanceRenderingInfo 56B, single-drain RetiredBlendImage, persistent mesh survival, +Inf NaN-free tonemappers, SSR oct decode & push[13..15] preservation")
-    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 tests PASSED!")
+    test_task10_v28_aaa_render_vfx_deepening()
+    print("  [PASS] (10) v28 AAA Render & VFX deepening: CAS atomic float-add ribbons/mesh particles, cluster-culled decals + emissive/metallic + dynamic mip LOD, parallax box-projected local probes, 262k/4096 skinning arena + overflow telemetry, contact shadows, 8-light RT budget & SOTA EV100 exposure")
+    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 + v28 AAA Render/VFX tests PASSED!")

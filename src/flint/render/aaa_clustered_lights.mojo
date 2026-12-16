@@ -71,7 +71,18 @@ comptime AAA_LOCAL_SHADOW_TILE: Int = 256
 comptime AAA_LOCAL_SHADOW_MAX_TILES: Int = 24
 comptime AAA_LOCAL_SHADOW_TABLE_BASE: Int = AAA_CLUSTER_LIGHT_LIST_END
 comptime AAA_LOCAL_SHADOW_ATLAS_BASE: Int = AAA_LOCAL_SHADOW_TABLE_BASE + AAA_LOCAL_SHADOW_MAX_REGIONS * AAA_LOCAL_SHADOW_REGION_WORDS
-comptime AAA_CLUSTER_BUFFER_WORDS: Int = AAA_LOCAL_SHADOW_ATLAS_BASE + AAA_LOCAL_SHADOW_MAX_TILES * AAA_LOCAL_SHADOW_TILE * AAA_LOCAL_SHADOW_TILE
+# Configurable local RT shadow light budget in `BIND_AAA_CLUSTERS[7]` (0 -> legacy Top-2, 1..8 -> up to 8 hero local lights!)
+comptime AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD: Int = 7
+comptime AAA_MAX_LOCAL_RT_SHADOW_LIGHTS: Int = 8
+# 3D Clustered Decal Table (`DecalClusterTable`) appended after local shadow atlas in `BIND_AAA_CLUSTERS`:
+# [header: 16 words] + [counts: 3456 words] + [packed UInt16 decal IDs: 3456 * 8 = 27648 words] (~124 KiB)
+comptime AAA_DECAL_CLUSTER_MAX_PER_CELL: Int = 16
+comptime AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL: Int = AAA_DECAL_CLUSTER_MAX_PER_CELL // 2
+comptime AAA_DECAL_CLUSTER_HEADER_BASE: Int = AAA_LOCAL_SHADOW_ATLAS_BASE + AAA_LOCAL_SHADOW_MAX_TILES * AAA_LOCAL_SHADOW_TILE * AAA_LOCAL_SHADOW_TILE
+comptime AAA_DECAL_CLUSTER_COUNTS_BASE: Int = AAA_DECAL_CLUSTER_HEADER_BASE + 16
+comptime AAA_DECAL_CLUSTER_IDS_BASE: Int = AAA_DECAL_CLUSTER_COUNTS_BASE + AAA_TOTAL_CLUSTERS
+comptime AAA_DECAL_CLUSTER_TOTAL_WORDS: Int = 16 + AAA_TOTAL_CLUSTERS + AAA_TOTAL_CLUSTERS * AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL
+comptime AAA_CLUSTER_BUFFER_WORDS: Int = AAA_DECAL_CLUSTER_HEADER_BASE + AAA_DECAL_CLUSTER_TOTAL_WORDS
 
 comptime AAA_LIGHT_POINT: UInt32 = 0
 comptime AAA_LIGHT_SPOT: UInt32 = 1
@@ -991,11 +1002,21 @@ def emit_eval_clustered_and_ltc_lights(
     var t0_tx: UInt32 = 0; var t0_ty: UInt32 = 0; var t0_tz: UInt32 = 0
     var t1_lum: UInt32 = 0; var t1_r: UInt32 = 0; var t1_g: UInt32 = 0; var t1_b: UInt32 = 0
     var t1_tx: UInt32 = 0; var t1_ty: UInt32 = 0; var t1_tz: UInt32 = 0
+    var rt_budget_eff: UInt32 = 0
+    var use_multi_rt: UInt32 = 0
+    var rt_traced_cnt: UInt32 = 0
     if enable_top2_rt_shadows:
         t0_lum = s.fvar(s.float(0.0)); t0_r = s.fvar(s.float(0.0)); t0_g = s.fvar(s.float(0.0)); t0_b = s.fvar(s.float(0.0))
         t0_tx = s.fvar(wx); t0_ty = s.fvar(wy); t0_tz = s.fvar(wz)
         t1_lum = s.fvar(s.float(0.0)); t1_r = s.fvar(s.float(0.0)); t1_g = s.fvar(s.float(0.0)); t1_b = s.fvar(s.float(0.0))
         t1_tx = s.fvar(wx); t1_ty = s.fvar(wy); t1_tz = s.fvar(wz)
+        var raw_rt_b = s.load_word(b_clusters, s.uint(UInt32(AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD)))
+        rt_budget_eff = s.umin(
+            s.uint(UInt32(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS)),
+            s.select_u(s.ieq(raw_rt_b, s.uint(0)), s.uint(2), raw_rt_b),
+        )
+        use_multi_rt = s.logical_and(do_rt_shadows_cond, s.uge(rt_budget_eff, s.uint(3)))
+        rt_traced_cnt = s.uvar(s.uint(0))
 
     var total_lights = s.load_word(b_clusters, s.uint(0))
     s.begin_if(s.ine(total_lights, s.uint(0)))
@@ -1138,9 +1159,6 @@ def emit_eval_clustered_and_ltc_lights(
     var c_ltc_r = s.fmul(lr_w, s.fma(kd_r, ff_diff, s.fmul(spec_w_r, ff_spec)))
     var c_ltc_g = s.fmul(lg_w, s.fma(kd_g, ff_diff, s.fmul(spec_w_g, ff_spec)))
     var c_ltc_b = s.fmul(lb_w, s.fma(kd_b, ff_diff, s.fmul(spec_w_b, ff_spec)))
-    s.store(out_r, s.fadd(c_ltc_r, s.load_f(out_r)))
-    s.store(out_g, s.fadd(c_ltc_g, s.load_f(out_g)))
-    s.store(out_b, s.fadd(c_ltc_b, s.load_f(out_b)))
 
     if enable_top2_rt_shadows:
         var ltc_lum = s.fma(c_ltc_r, s.float(0.2126), s.fma(c_ltc_g, s.float(0.7152), s.fmul(c_ltc_b, s.float(0.0722))))
@@ -1159,11 +1177,45 @@ def emit_eval_clustered_and_ltc_lights(
         var sh_tx = s.fma(aux_x, tu_c, s.fma(avx_x, f_tvc, lpx))
         var sh_ty = s.fma(aux_y, tu_c, s.fma(avx_y, f_tvc, lpy))
         var sh_tz = s.fma(aux_z, tu_c, s.fma(avx_z, f_tvc, lpz))
+        var ltc_vis = s.fvar(s.float(1.0))
+        s.begin_if(use_multi_rt)
+        var cur_rt_n = s.load_u(rt_traced_cnt)
+        s.begin_if(s.logical_and(s.ult(cur_rt_n, rt_budget_eff), s.fgt(ltc_lum, s.float(1e-4))))
+        var mdx = s.fsub(sh_tx, wx)
+        var mdy = s.fsub(sh_ty, wy)
+        var mdz = s.fsub(sh_tz, wz)
+        var mdist = s.fsqrt(s.nmax(s.float(1e-6), s.fma(mdx, mdx, s.fma(mdy, mdy, s.fmul(mdz, mdz)))))
+        s.begin_if(s.fgt(mdist, s.float(0.28)))
+        var minv = s.fdiv(s.float(1.0), mdist)
+        var mvis = emit_rt_shadow_query(
+            s, tlas_var, wx, wy, wz, nx, ny, nz,
+            s.fmul(mdx, minv), s.fmul(mdy, minv), s.fmul(mdz, minv),
+            s.nmax(s.float(0.05), s.fsub(mdist, s.float(0.22))),
+            b_verts=b_verts,
+            b_indices=b_indices,
+            b_instances=b_instances,
+            b_materials=b_materials,
+            bindless_arr=bindless_arr,
+        )
+        s.store(ltc_vis, mvis)
+        s.store(rt_traced_cnt, s.iadd(cur_rt_n, s.uint(1)))
+        s.end_if()
+        s.end_if()
+        s.begin_else()
         _emit_push_top2_hero_light(
             s, ltc_lum, c_ltc_r, c_ltc_g, c_ltc_b, sh_tx, sh_ty, sh_tz,
             t0_lum, t0_r, t0_g, t0_b, t0_tx, t0_ty, t0_tz,
             t1_lum, t1_r, t1_g, t1_b, t1_tx, t1_ty, t1_tz,
         )
+        s.end_if()
+        var lv_f = s.load_f(ltc_vis)
+        s.store(out_r, s.fma(c_ltc_r, lv_f, s.load_f(out_r)))
+        s.store(out_g, s.fma(c_ltc_g, lv_f, s.load_f(out_g)))
+        s.store(out_b, s.fma(c_ltc_b, lv_f, s.load_f(out_b)))
+    else:
+        s.store(out_r, s.fadd(c_ltc_r, s.load_f(out_r)))
+        s.store(out_g, s.fadd(c_ltc_g, s.load_f(out_g)))
+        s.store(out_b, s.fadd(c_ltc_b, s.load_f(out_b)))
     s.end_if()
 
     s.begin_else()
@@ -1216,27 +1268,54 @@ def emit_eval_clustered_and_ltc_lights(
     var c_pt_r = s.fmul(s.fmul(lrr, e_in), s.fma(kd_r, inv_pi, s.fmul(fr_r, dv_s)))
     var c_pt_g = s.fmul(s.fmul(lrg, e_in), s.fma(kd_g, inv_pi, s.fmul(fr_g, dv_s)))
     var c_pt_b = s.fmul(s.fmul(lrb, e_in), s.fma(kd_b, inv_pi, s.fmul(fr_b, dv_s)))
-    s.store(out_r, s.fadd(c_pt_r, s.load_f(out_r)))
-    s.store(out_g, s.fadd(c_pt_g, s.load_f(out_g)))
-    s.store(out_b, s.fadd(c_pt_b, s.load_f(out_b)))
 
     if enable_top2_rt_shadows:
         var pt_lum = s.fma(c_pt_r, s.float(0.2126), s.fma(c_pt_g, s.float(0.7152), s.fmul(c_pt_b, s.float(0.0722))))
+        var pt_vis = s.fvar(s.float(1.0))
+        s.begin_if(use_multi_rt)
+        var cur_rt_p = s.load_u(rt_traced_cnt)
+        s.begin_if(s.logical_and(s.ult(cur_rt_p, rt_budget_eff), s.fgt(pt_lum, s.float(1e-4))))
+        var pd_lin = s.fdiv(s.float(1.0), inv_d)
+        s.begin_if(s.fgt(pd_lin, s.float(0.28)))
+        var pvis = emit_rt_shadow_query(
+            s, tlas_var, wx, wy, wz, nx, ny, nz,
+            lx, ly, lz,
+            s.nmax(s.float(0.05), s.fsub(pd_lin, s.float(0.22))),
+            b_verts=b_verts,
+            b_indices=b_indices,
+            b_instances=b_instances,
+            b_materials=b_materials,
+            bindless_arr=bindless_arr,
+        )
+        s.store(pt_vis, pvis)
+        s.store(rt_traced_cnt, s.iadd(cur_rt_p, s.uint(1)))
+        s.end_if()
+        s.end_if()
+        s.begin_else()
         _emit_push_top2_hero_light(
             s, pt_lum, c_pt_r, c_pt_g, c_pt_b, lpx, lpy, lpz,
             t0_lum, t0_r, t0_g, t0_b, t0_tx, t0_ty, t0_tz,
             t1_lum, t1_r, t1_g, t1_b, t1_tx, t1_ty, t1_tz,
         )
+        s.end_if()
+        var pv_f = s.load_f(pt_vis)
+        s.store(out_r, s.fma(c_pt_r, pv_f, s.load_f(out_r)))
+        s.store(out_g, s.fma(c_pt_g, pv_f, s.load_f(out_g)))
+        s.store(out_b, s.fma(c_pt_b, pv_f, s.load_f(out_b)))
+    else:
+        s.store(out_r, s.fadd(c_pt_r, s.load_f(out_r)))
+        s.store(out_g, s.fadd(c_pt_g, s.load_f(out_g)))
+        s.store(out_b, s.fadd(c_pt_b, s.load_f(out_b)))
     s.end_if()
     s.end_if()
 
     s.store(k_iter, s.iadd(ki, s.uint(1)))
     s.end_loop()
 
-    # Trace `<= 2` deterministic `RAY_FLAG_SHADOW_OCCLUSION` rays to Top-2 hero local/LTC emitters!
+    # Trace `<= 2` deterministic `RAY_FLAG_SHADOW_OCCLUSION` rays to Top-2 hero local/LTC emitters when budget <= 2!
     if enable_top2_rt_shadows:
-        s.begin_if(do_rt_shadows_cond)
-        s.begin_if(s.fgt(s.load_f(t0_lum), s.float(1e-4)))
+        s.begin_if(s.logical_and(do_rt_shadows_cond, s.logical_not(use_multi_rt)))
+        s.begin_if(s.logical_and(s.uge(rt_budget_eff, s.uint(1)), s.fgt(s.load_f(t0_lum), s.float(1e-4))))
         var dx0 = s.fsub(s.load_f(t0_tx), wx)
         var dy0 = s.fsub(s.load_f(t0_ty), wy)
         var dz0 = s.fsub(s.load_f(t0_tz), wz)
@@ -1260,7 +1339,7 @@ def emit_eval_clustered_and_ltc_lights(
         s.end_if()
         s.end_if()
 
-        s.begin_if(s.fgt(s.load_f(t1_lum), s.float(1e-4)))
+        s.begin_if(s.logical_and(s.uge(rt_budget_eff, s.uint(2)), s.fgt(s.load_f(t1_lum), s.float(1e-4))))
         var dx1 = s.fsub(s.load_f(t1_tx), wx)
         var dy1 = s.fsub(s.load_f(t1_ty), wy)
         var dz1 = s.fsub(s.load_f(t1_tz), wz)

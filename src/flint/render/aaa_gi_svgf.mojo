@@ -81,7 +81,10 @@ from flint.render.sota_gi_restir import (
     emit_sota_gi_jacobian,
     emit_sota_gi_phat,
 )
-from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
+from flint.render.aaa_skinning_rt import (
+    AAA_GLOBALS_SKIN_PREV_POS_BASE_WORD,
+    AAA_SKIN_PREV_POS_BASE,
+)
 from flint.render.aaa_sky_atmosphere import (
     emit_eval_hdri_or_env_sky_spv,
     emit_oct_decode_normal_spv,
@@ -762,9 +765,11 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var lvi0 = s.iadd(skin_first_slot, s.isub(vi0, mesh_first_vtx))
     var lvi1 = s.iadd(skin_first_slot, s.isub(vi1, mesh_first_vtx))
     var lvi2 = s.iadd(skin_first_slot, s.isub(vi2, mesh_first_vtx))
-    var sp0 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi0, s.uint(3)))
-    var sp1 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi1, s.uint(3)))
-    var sp2 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi2, s.uint(3)))
+    var raw_spb = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_SKIN_PREV_POS_BASE_WORD)))
+    var eff_spb = s.select_u(s.ieq(raw_spb, s.uint(0)), s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), raw_spb)
+    var sp0 = s.iadd(eff_spb, s.imul(lvi0, s.uint(3)))
+    var sp1 = s.iadd(eff_spb, s.imul(lvi1, s.uint(3)))
+    var sp2 = s.iadd(eff_spb, s.imul(lvi2, s.uint(3)))
     s.store(loc_x, s.fma(s.load_float(b_skinning, sp0), b0, s.fma(s.load_float(b_skinning, sp1), b1, s.fmul(s.load_float(b_skinning, sp2), b2))))
     s.store(loc_y, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(1))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(1))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(1))), b2))))
     s.store(loc_z, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(2))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(2))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(2))), b2))))

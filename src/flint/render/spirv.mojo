@@ -63,6 +63,7 @@ comptime OP_CONVERT_U_TO_F: UInt32 = 112
 comptime OP_BITCAST: UInt32 = 124
 comptime OP_CONTROL_BARRIER: UInt32 = 224
 comptime OP_MEMORY_BARRIER: UInt32 = 225
+comptime OP_ATOMIC_COMPARE_EXCHANGE: UInt32 = 230
 comptime OP_ATOMIC_I_ADD: UInt32 = 234
 comptime OP_ATOMIC_U_MAX: UInt32 = 239
 comptime OP_I_ADD: UInt32 = 128
@@ -392,6 +393,30 @@ struct SpirvModule(Movable):
         var relaxed = self.uint(0)
         var id = self.fresh()
         emit(self.code, OP_ATOMIC_U_MAX, self.type_uint, id, pointer, device_scope, relaxed, value)
+        return id
+
+    def atomic_compare_exchange_word(
+        mut self, buffer: UInt32, index: UInt32, value: UInt32, comparator: UInt32
+    ) -> UInt32:
+        """Atomic compare-and-exchange on a UInt32 word at device scope with relaxed semantics; returns previous value."""
+        var pointer = self.fresh()
+        var zero = self.uint(0)
+        emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
+        var device_scope = self.uint(1)
+        var relaxed = self.uint(0)
+        var id = self.fresh()
+        emit(
+            self.code,
+            OP_ATOMIC_COMPARE_EXCHANGE,
+            self.type_uint,
+            id,
+            pointer,
+            device_scope,
+            relaxed,
+            relaxed,
+            value,
+            comparator,
+        )
         return id
 
     def push_word(mut self, index: Int) -> UInt32:
@@ -1511,6 +1536,30 @@ struct AaaSpirvModule(Movable):
         emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
         var id = self.fresh()
         emit(self.code, OP_ATOMIC_U_MAX, self.type_uint, id, pointer, self.uint(1), self.uint(0), value)
+        return id
+
+    def atomic_compare_exchange_word(
+        mut self, buffer: UInt32, index: UInt32, value: UInt32, comparator: UInt32
+    ) -> UInt32:
+        """Core Vulkan 1.3 SPIR-V `OpAtomicCompareExchange` on SSBO `UInt32` word (Device scope, Relaxed)."""
+        var pointer = self.fresh()
+        var zero = self.uint(0)
+        emit(self.code, OP_ACCESS_CHAIN, self.pointer_buffer_uint, pointer, buffer, zero, index)
+        var id = self.fresh()
+        var dev_scope = self.uint(1)
+        var relaxed = self.uint(0)
+        emit(
+            self.code,
+            OP_ATOMIC_COMPARE_EXCHANGE,
+            self.type_uint,
+            id,
+            pointer,
+            dev_scope,
+            relaxed,
+            relaxed,
+            value,
+            comparator,
+        )
         return id
 
     def push_word(mut self, index: Int) -> UInt32:

@@ -1873,6 +1873,106 @@ struct DecalClusterTable(Copyable, Movable):
             out.append(Int(self.cluster_ids[base + i]))
         return out^
 
+    def pack_gpu_words(self, n_decals: Int, enabled: Bool) -> List[UInt32]:
+        """Packs 16-word header + `grid_x*grid_y*grid_z` counts + packed `UInt16` decal ID pairs
+        for direct upload into `BIND_AAA_CLUSTERS` at `AAA_DECAL_CLUSTER_HEADER_BASE`."""
+        var n_cells = self.grid_x * self.grid_y * self.grid_z
+        var id_words_per_cell = (self.max_per_cluster + 1) // 2
+        var total = 16 + n_cells + n_cells * id_words_per_cell
+        var out = List[UInt32](length=total, fill=UInt32(0))
+        var span = self.world_max - self.world_min
+        var valid_span = (
+            span.x > Float32(1e-5) and span.y > Float32(1e-5) and span.z > Float32(1e-5)
+        )
+        var eff_en = enabled and valid_span and n_decals > 8
+        out[0] = UInt32(1) if eff_en else UInt32(0)
+        out[1] = UInt32(self.grid_x)
+        out[2] = UInt32(self.grid_y)
+        out[3] = UInt32(self.grid_z)
+        out[4] = UInt32(self.max_per_cluster)
+        out[5] = bitcast[DType.uint32](self.world_min.x)
+        out[6] = bitcast[DType.uint32](self.world_min.y)
+        out[7] = bitcast[DType.uint32](self.world_min.z)
+        var inv_x = (Float32(self.grid_x) / span.x) if valid_span else Float32(0.0)
+        var inv_y = (Float32(self.grid_y) / span.y) if valid_span else Float32(0.0)
+        var inv_z = (Float32(self.grid_z) / span.z) if valid_span else Float32(0.0)
+        out[8] = bitcast[DType.uint32](inv_x)
+        out[9] = bitcast[DType.uint32](inv_y)
+        out[10] = bitcast[DType.uint32](inv_z)
+        out[11] = UInt32(max(0, n_decals))
+        if not eff_en:
+            return out^
+        var counts_off = 16
+        var ids_off = 16 + n_cells
+        for cid in range(n_cells):
+            var cnt = min(UInt32(self.max_per_cluster), self.cluster_counts[cid])
+            out[counts_off + cid] = cnt
+            var src_base = cid * self.max_per_cluster
+            var dst_base = ids_off + cid * id_words_per_cell
+            for wi in range(id_words_per_cell):
+                var lo = UInt32(self.cluster_ids[src_base + wi * 2]) if (wi * 2) < self.max_per_cluster else UInt32(0xFFFF)
+                var hi = UInt32(self.cluster_ids[src_base + wi * 2 + 1]) if (wi * 2 + 1) < self.max_per_cluster else UInt32(0xFFFF)
+                out[dst_base + wi] = (lo & UInt32(0xFFFF)) | ((hi & UInt32(0xFFFF)) << UInt32(16))
+        return out^
+
+
+def build_decal_cluster_table_from_volumes(
+    decals: List[GpuDecalVolume],
+    world_min: Vec3 = Vec3(-64.0, -16.0, -64.0),
+    world_max: Vec3 = Vec3(64.0, 48.0, 64.0),
+    grid_x: Int = DECAL_CLUSTER_GRID_X,
+    grid_y: Int = DECAL_CLUSTER_GRID_Y,
+    grid_z: Int = DECAL_CLUSTER_GRID_Z,
+    max_per_cluster: Int = DECAL_CLUSTER_MAX_PER_CELL,
+) -> DecalClusterTable:
+    """Deterministically bins up to `AAA_MAX_DECALS` `GpuDecalVolume` OBBs into a 3D cluster table."""
+    var n_decals = min(len(decals), AAA_MAX_DECALS)
+    var eff_min = world_min
+    var eff_max = world_max
+    if n_decals > 0:
+        # Auto-expand bounds if any decal lies outside default bounds so no decals are clipped
+        var lo_all = decals[0].world_aabb()[0]
+        var hi_all = decals[0].world_aabb()[1]
+        for di in range(1, n_decals):
+            var ab = decals[di].world_aabb()
+            lo_all = Vec3(min(lo_all.x, ab[0].x), min(lo_all.y, ab[0].y), min(lo_all.z, ab[0].z))
+            hi_all = Vec3(max(hi_all.x, ab[1].x), max(hi_all.y, ab[1].y), max(hi_all.z, ab[1].z))
+        eff_min = Vec3(min(eff_min.x, lo_all.x - Float32(1.0)), min(eff_min.y, lo_all.y - Float32(1.0)), min(eff_min.z, lo_all.z - Float32(1.0)))
+        eff_max = Vec3(max(eff_max.x, hi_all.x + Float32(1.0)), max(eff_max.y, hi_all.y + Float32(1.0)), max(eff_max.z, hi_all.z + Float32(1.0)))
+
+    var table = DecalClusterTable(grid_x, grid_y, grid_z, max_per_cluster, eff_min, eff_max)
+    var span = eff_max - eff_min
+    if span.x <= Float32(1e-5) or span.y <= Float32(1e-5) or span.z <= Float32(1e-5):
+        return table^
+
+    var inv_x = Float32(table.grid_x) / span.x
+    var inv_y = Float32(table.grid_y) / span.y
+    var inv_z = Float32(table.grid_z) / span.z
+
+    for di in range(n_decals):
+        var aabb = decals[di].world_aabb()
+        var lo = aabb[0]
+        var hi = aabb[1]
+        if hi.x < eff_min.x or lo.x > eff_max.x or hi.y < eff_min.y or lo.y > eff_max.y or hi.z < eff_min.z or lo.z > eff_max.z:
+            continue
+        var x0 = max(0, min(table.grid_x - 1, Int(floor(Float64((lo.x - eff_min.x) * inv_x)))))
+        var x1 = max(0, min(table.grid_x - 1, Int(floor(Float64((hi.x - eff_min.x) * inv_x)))))
+        var y0 = max(0, min(table.grid_y - 1, Int(floor(Float64((lo.y - eff_min.y) * inv_y)))))
+        var y1 = max(0, min(table.grid_y - 1, Int(floor(Float64((hi.y - eff_min.y) * inv_y)))))
+        var z0 = max(0, min(table.grid_z - 1, Int(floor(Float64((lo.z - eff_min.z) * inv_z)))))
+        var z1 = max(0, min(table.grid_z - 1, Int(floor(Float64((hi.z - eff_min.z) * inv_z)))))
+
+        for cz in range(z0, z1 + 1):
+            for cy in range(y0, y1 + 1):
+                for cx in range(x0, x1 + 1):
+                    var cid = table.cell_index(cx, cy, cz)
+                    var cur = Int(table.cluster_counts[cid])
+                    if cur < table.max_per_cluster:
+                        table.cluster_ids[cid * table.max_per_cluster + cur] = UInt16(di)
+                        table.cluster_counts[cid] = UInt32(cur + 1)
+
+    return table^
+
 
 def build_decal_cluster_table(
     decals: List[DecalNormalBlendDesc],

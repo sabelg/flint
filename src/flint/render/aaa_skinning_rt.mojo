@@ -50,6 +50,12 @@ comptime AAA_SKIN_EXTRA4_BASE: Int = AAA_SKIN_COR_CENTERS_BASE + AAA_SKIN_MAX_VE
 comptime AAA_SKIN_WIDE_J03_BASE: Int = AAA_SKIN_EXTRA4_BASE + AAA_SKIN_MAX_VERTS * 6                               # 4,391,424 (2 words/vtx: j01_u16, j23_u16)
 comptime AAA_SKIN_BUFFER_WORDS: Int = AAA_SKIN_WIDE_J03_BASE + AAA_SKIN_MAX_VERTS * 2                              # 4,588,032 (~17.50 MiB)
 
+# v28 Scalable Skinning Arena defaults (`FlintAaaVulkanRenderer` configurable capacity)
+comptime AAA_SKIN_DEFAULT_MAX_VERTS: Int = 262144
+comptime AAA_SKIN_DEFAULT_MAX_BONES: Int = 4096
+# `BIND_AAA_GLOBALS[3558]` carries the active dynamic `skin_layout.prev_pos_base` word offset (0 -> legacy `AAA_SKIN_PREV_POS_BASE`)
+comptime AAA_GLOBALS_SKIN_PREV_POS_BASE_WORD: Int = 3558
+
 # GPU compute skinning mode in Push[10] (0 = DQS default so zero-initialized push constants preserve existing DQS dispatches)
 comptime AAA_GPU_SKIN_MODE_DQS: UInt32 = 0
 comptime AAA_GPU_SKIN_MODE_LBS: UInt32 = 1
@@ -61,12 +67,67 @@ comptime AAA_SKIN_MORPH_DELTA_STRIDE_6: Int = 6
 comptime AAA_SKIN_MORPH_DELTA_STRIDE_9: Int = 9
 
 
-struct FlintAaaSkinningArena(Copyable, Movable):
-    """Tracks disjoint GPU bone-palette (`2,048` bones), bind-vertex (`98,304` verts) & morph-target sub-allocations.
+struct SkinningArenaLayout(Copyable, ImplicitlyCopyable, Movable):
+    """Parameterized `BIND_AAA_SKINNING` word layout supporting configurable vertex & bone capacities."""
+    var max_verts: Int
+    var max_bones: Int
+    var max_morph_slots: Int
+    var max_morph_deltas: Int
+    var cur_bones_base: Int
+    var prev_bones_base: Int
+    var bind_verts_base: Int
+    var prev_pos_base: Int
+    var cur_smear_base: Int
+    var prev_smear_base: Int
+    var cur_morph_weights_base: Int
+    var prev_morph_weights_base: Int
+    var morph_deltas_base: Int
+    var cor_centers_base: Int
+    var extra4_base: Int
+    var wide_j03_base: Int
+    var total_words: Int
 
-    Cursors bump; `free_*` returns ranges to free lists that later allocations reuse first (first fit),
-    and runs that end at a cursor pull the cursor back. The capacities themselves are fixed by the
-    `BIND_AAA_SKINNING` layout constants, which the skinning and SVGF shaders bake in."""
+    def __init__(
+        out self,
+        max_verts: Int = AAA_SKIN_DEFAULT_MAX_VERTS,
+        max_bones: Int = AAA_SKIN_DEFAULT_MAX_BONES,
+        max_morph_slots: Int = AAA_SKIN_MAX_MORPH_SLOTS,
+        max_morph_deltas: Int = AAA_SKIN_MAX_MORPH_DELTAS,
+    ):
+        var mv = max(1024, max_verts)
+        var mb = max(64, max_bones)
+        var mms = max(16, max_morph_slots)
+        var mmd = max(1024, max_morph_deltas)
+        self.max_verts = mv
+        self.max_bones = mb
+        self.max_morph_slots = mms
+        self.max_morph_deltas = mmd
+        self.cur_bones_base = 0
+        self.prev_bones_base = mb * 8
+        self.bind_verts_base = mb * 16
+        self.prev_pos_base = self.bind_verts_base + mv * AAA_SKIN_BIND_STRIDE_WORDS
+        self.cur_smear_base = self.prev_pos_base + mv * 3
+        self.prev_smear_base = self.cur_smear_base + mb * 8
+        self.cur_morph_weights_base = self.prev_smear_base + mb * 8
+        self.prev_morph_weights_base = self.cur_morph_weights_base + mms
+        self.morph_deltas_base = self.prev_morph_weights_base + mms
+        self.cor_centers_base = self.morph_deltas_base + mmd * 6
+        self.extra4_base = self.cor_centers_base + mv * 3
+        self.wide_j03_base = self.extra4_base + mv * 6
+        self.total_words = self.wide_j03_base + mv * 2
+
+    @staticmethod
+    def legacy() -> Self:
+        return Self(AAA_SKIN_MAX_VERTS, AAA_MAX_SKIN_BONES, AAA_SKIN_MAX_MORPH_SLOTS, AAA_SKIN_MAX_MORPH_DELTAS)
+
+
+struct FlintAaaSkinningArena(Copyable, Movable):
+    """Tracks disjoint GPU bone-palette, bind-vertex & morph-target sub-allocations with configurable
+    capacity (e.g. `262,144` verts / `4,096` bones via `.scaled()`) and explicit `skin_alloc_overflows` telemetry."""
+    var max_verts: Int
+    var max_bones: Int
+    var max_morph_slots: Int
+    var max_morph_deltas: Int
     var bone_cursor: Int
     var vertex_cursor: Int
     var morph_weight_cursor: Int
@@ -76,8 +137,19 @@ struct FlintAaaSkinningArena(Copyable, Movable):
     var free_morph_weights: GeomFreeList  # in morph slots
     var free_morph_deltas: GeomFreeList  # in (morph, vertex) delta slots
     var failed_allocations: Int  # requests that did not fit (clamped or refused)
+    var skin_alloc_overflows: Int  # telemetry counter incremented on every vertex/bone/morph overflow
 
-    def __init__(out self):
+    def __init__(
+        out self,
+        max_verts: Int = AAA_SKIN_MAX_VERTS,
+        max_bones: Int = AAA_MAX_SKIN_BONES,
+        max_morph_slots: Int = AAA_SKIN_MAX_MORPH_SLOTS,
+        max_morph_deltas: Int = AAA_SKIN_MAX_MORPH_DELTAS,
+    ):
+        self.max_verts = max(1024, max_verts)
+        self.max_bones = max(64, max_bones)
+        self.max_morph_slots = max(16, max_morph_slots)
+        self.max_morph_deltas = max(1024, max_morph_deltas)
         self.bone_cursor = 0
         self.vertex_cursor = 0
         self.morph_weight_cursor = 0
@@ -87,6 +159,21 @@ struct FlintAaaSkinningArena(Copyable, Movable):
         self.free_morph_weights = GeomFreeList()
         self.free_morph_deltas = GeomFreeList()
         self.failed_allocations = 0
+        self.skin_alloc_overflows = 0
+
+    @staticmethod
+    def scaled(
+        max_verts: Int = AAA_SKIN_DEFAULT_MAX_VERTS,
+        max_bones: Int = AAA_SKIN_DEFAULT_MAX_BONES,
+    ) -> Self:
+        return Self(max_verts, max_bones, AAA_SKIN_MAX_MORPH_SLOTS, AAA_SKIN_MAX_MORPH_DELTAS)
+
+    def configure_capacity(mut self, max_verts: Int, max_bones: Int):
+        self.max_verts = max(max(1024, self.vertex_cursor), max_verts)
+        self.max_bones = max(max(64, self.bone_cursor), max_bones)
+
+    def layout(self) -> SkinningArenaLayout:
+        return SkinningArenaLayout(self.max_verts, self.max_bones, self.max_morph_slots, self.max_morph_deltas)
 
     def reset(mut self):
         self.bone_cursor = 0
@@ -112,11 +199,11 @@ struct FlintAaaSkinningArena(Copyable, Movable):
 
     def free_bone_palette(mut self, bone_palette_offset: Int, bone_count: Int):
         """Frees the bone slots a palette (word offset `slot * 8`) used."""
-        var eff = max(1, min(AAA_MAX_SKIN_BONES, bone_count))
+        var eff = max(1, min(self.max_bones, bone_count))
         var slot = bone_palette_offset // 8
         if slot < 0:
             return
-        eff = min(eff, max(0, AAA_MAX_SKIN_BONES - slot))
+        eff = min(eff, max(0, self.max_bones - slot))
         self.free_bones.free(slot, eff)
         self.bone_cursor = self.free_bones.trim_tail(self.bone_cursor)
 
@@ -137,34 +224,37 @@ struct FlintAaaSkinningArena(Copyable, Movable):
             slot = explicit_word_offset // 8
             if explicit_word_offset % 8 != 0 or slot < self.bone_cursor:
                 self.failed_allocations += 1
+                self.skin_alloc_overflows += 1
                 return -1
         else:
             var reused = self.free_bones.alloc(count)
             if reused >= 0:
                 return reused * 8
-        if count > AAA_MAX_SKIN_BONES - slot:
+        if count > self.max_bones - slot:
             self.failed_allocations += 1
+            self.skin_alloc_overflows += 1
             return -1
         self.bone_cursor = slot + count
         return slot * 8
 
     def alloc_vertices(mut self, vertex_count: Int) -> Tuple[Int, Int]:
-        """Reuse or reserve a complete mesh. Zero vertices signals failure."""
+        """Reuse or reserve a complete mesh. Zero vertices signals failure and increments `skin_alloc_overflows`."""
         if vertex_count <= 0:
             return (self.vertex_cursor, 0)
         var reused = self.free_vertices.alloc(vertex_count)
         if reused >= 0:
             return (reused, vertex_count)
         var slot = self.vertex_cursor
-        if vertex_count > AAA_SKIN_MAX_VERTS - slot:
+        if vertex_count > self.max_verts - slot:
             self.failed_allocations += 1
+            self.skin_alloc_overflows += 1
             return (slot, 0)
         self.vertex_cursor += vertex_count
         return (slot, vertex_count)
 
     def alloc_morph_targets(mut self, morph_count: Int, vertex_count: Int) -> Tuple[Int, Int, Int]:
         """Allocates `(first_weight_slot, first_delta_slot, effective_morph_count)` clamped within
-        `AAA_SKIN_MAX_MORPH_SLOTS` and `AAA_SKIN_MAX_MORPH_DELTAS`."""
+        `max_morph_slots` and `max_morph_deltas`, recording overflow telemetry if clamped."""
         var first_w = self.morph_weight_cursor
         var first_d = self.morph_delta_cursor
         if morph_count <= 0 or vertex_count <= 0:
@@ -175,9 +265,12 @@ struct FlintAaaSkinningArena(Copyable, Movable):
             if rd >= 0:
                 return (rw, rd, morph_count)
             self.free_morph_weights.free(rw, morph_count)
-        var avail_w = max(0, AAA_SKIN_MAX_MORPH_SLOTS - first_w)
-        var avail_d_morphs = max(0, (AAA_SKIN_MAX_MORPH_DELTAS - first_d) // vertex_count)
+        var avail_w = max(0, self.max_morph_slots - first_w)
+        var avail_d_morphs = max(0, (self.max_morph_deltas - first_d) // vertex_count)
         var eff_m = max(0, min(morph_count, min(avail_w, avail_d_morphs)))
+        if eff_m < morph_count:
+            self.failed_allocations += 1
+            self.skin_alloc_overflows += 1
         self.morph_weight_cursor += eff_m
         self.morph_delta_cursor += eff_m * vertex_count
         return (first_w, first_d, eff_m)
@@ -1141,7 +1234,11 @@ def _emit_lbs_blend_and_transform_dsl(
     return (acc_pos, out_nrm, _gram_schmidt_tangent_dsl(out_nrm, acc_tan))
 
 
-def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt32]:
+def aaa_dq_skinning_shader(
+    bind_vertices: Int,
+    bind_skinning: Int,
+    layout: SkinningArenaLayout = SkinningArenaLayout.legacy(),
+) -> List[UInt32]:
     """GPU Compute 4-Bone Dual-Quaternion / Linear-Blend + Morph-Target (`BlendShape`) + Smear-Frame Skinning Shader (`group = 64 x 1`):
     Push[0] = skinned_vertex_count, Push[1] = skin_bind_first_slot, Push[2] = dst_first_vertex_in_buf_vertices,
     Push[3] = cur_bones_base, Push[4] = prev_bones_base, Push[5] = cur_smear_base (0 -> default),
@@ -1173,11 +1270,11 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var morph_stride_in = dsl.push_u32(14)
     dsl.return_if(local_v.ge(v_cnt))
 
-    var eff_prev_bones = select_u(prev_bones_base.eq(dsl.u32(0)), dsl.u32(UInt32(AAA_SKIN_PREV_BONES_BASE)), prev_bones_base)
-    var eff_cur_smear = select_u(cur_smear_in.eq(dsl.u32(0)), dsl.u32(UInt32(AAA_SKIN_CUR_SMEAR_BASE)), cur_smear_in)
-    var eff_prev_smear = select_u(prev_smear_in.eq(dsl.u32(0)), dsl.u32(UInt32(AAA_SKIN_PREV_SMEAR_BASE)), prev_smear_in)
+    var eff_prev_bones = select_u(prev_bones_base.eq(dsl.u32(0)), dsl.u32(UInt32(layout.prev_bones_base)), prev_bones_base)
+    var eff_cur_smear = select_u(cur_smear_in.eq(dsl.u32(0)), dsl.u32(UInt32(layout.cur_smear_base)), cur_smear_in)
+    var eff_prev_smear = select_u(prev_smear_in.eq(dsl.u32(0)), dsl.u32(UInt32(layout.prev_smear_base)), prev_smear_in)
 
-    var src_base = dsl.u32(UInt32(AAA_SKIN_BIND_VERTS_BASE)) + (bind_first + local_v) * UInt32(AAA_SKIN_BIND_STRIDE_WORDS)
+    var src_base = dsl.u32(UInt32(layout.bind_verts_base)) + (bind_first + local_v) * UInt32(AAA_SKIN_BIND_STRIDE_WORDS)
     var bind_pos = b_skin.load_vec3(src_base)
     var bind_nrm = b_skin.load_vec3(src_base + UInt32(3))
     var bind_tan = b_skin.load_vec3(src_base + UInt32(6))
@@ -1261,9 +1358,9 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     var m_idx = m_var.get()
     dsl.break_if(m_idx.ge(morph_cnt))
     var w_off = morph_w_slot + m_idx
-    var cw = b_skin.load_f32(dsl.u32(UInt32(AAA_SKIN_CUR_MORPH_WEIGHTS_BASE)) + w_off)
-    var pw = b_skin.load_f32(dsl.u32(UInt32(AAA_SKIN_PREV_MORPH_WEIGHTS_BASE)) + w_off)
-    var d_off = dsl.u32(UInt32(AAA_SKIN_MORPH_DELTAS_BASE)) + morph_d_slot * UInt32(6) + (m_idx * v_cnt + local_v) * morph_stride
+    var cw = b_skin.load_f32(dsl.u32(UInt32(layout.cur_morph_weights_base)) + w_off)
+    var pw = b_skin.load_f32(dsl.u32(UInt32(layout.prev_morph_weights_base)) + w_off)
+    var d_off = dsl.u32(UInt32(layout.morph_deltas_base)) + morph_d_slot * UInt32(6) + (m_idx * v_cnt + local_v) * morph_stride
     var dp = b_skin.load_vec3(d_off)
     var dn = b_skin.load_vec3(d_off + UInt32(3))
     cur_bp.set(cur_bp.get() + dp * cw)
@@ -1293,7 +1390,7 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     dsl.if_then(skin_mode.eq(dsl.u32(AAA_GPU_SKIN_MODE_COR)))
     var eff_cor_base = select_u(
         cor_centers_base.eq(dsl.u32(0)),
-        dsl.u32(UInt32(AAA_SKIN_COR_CENTERS_BASE)) + bind_first * UInt32(3),
+        dsl.u32(UInt32(layout.cor_centers_base)) + bind_first * UInt32(3),
         cor_centers_base,
     )
     var cor_piv = b_skin.load_vec3(eff_cor_base + local_v * UInt32(3))
@@ -1361,7 +1458,7 @@ def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt3
     b_verts.store_u32(dst_base + UInt32(11), meta)
 
     # Index by per-mesh vertex offset (bind_first + local_v), not global scene vertex dst_v
-    var prev_pos_off = dsl.u32(UInt32(AAA_SKIN_PREV_POS_BASE)) + (bind_first + local_v) * UInt32(3)
+    var prev_pos_off = dsl.u32(UInt32(layout.prev_pos_base)) + (bind_first + local_v) * UInt32(3)
     b_skin.store_vec3(prev_pos_off, prev_pos_v.get())
 
     return dsl.finish()

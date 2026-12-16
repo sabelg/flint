@@ -9,7 +9,8 @@ Implements:
   3. Ramamoorthi-Hanrahan Order-2 `9`-Coefficient Spherical Harmonics (`SH9`) diffuse irradiance
      projector & SPIR-V evaluator (normalized so uniform `1.0` sky yields exact `1.0000` irradiance).
 """
-from std.math import cos, isfinite, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
+from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.assets.bc_compress import encode_bc6h_hdr, f32_to_uf16_bits
 from flint.assets.hdr_image import HdrImage
@@ -19,6 +20,12 @@ from flint.render.spirv import AaaSpirvModule
 comptime AAA_GLOBALS_HDRI_WORD: Int = 216
 comptime AAA_HDRI_FLAG_ACTIVE: UInt32 = 1
 comptime AAA_HDRI_FLAG_SHOW_BACKGROUND: UInt32 = 2
+
+# Parallax Box-Projected Local Reflection Probes (`buf_globals[3560..3755]`)
+comptime AAA_MAX_LOCAL_REFLECTION_PROBES: Int = 16
+comptime AAA_LOCAL_PROBE_WORDS: Int = 12
+comptime AAA_GLOBALS_LOCAL_PROBE_COUNT_WORD: Int = 3560
+comptime AAA_GLOBALS_LOCAL_PROBE_TABLE_WORD: Int = 3564  # 16 * 12 = 192 words: [3564..3755]
 
 
 @always_inline
@@ -595,4 +602,302 @@ def sample_heitz_bounded_vndf_cpu(
     )
     var weight = g2 / max(Float32(1e-4), g1_v)
     return (h, weight)
+
+
+# ============================================================================
+# Parallax Box-Projected Local Reflection Probes (`LocalReflectionProbe`)
+# ============================================================================
+
+struct LocalReflectionProbe(Copyable, ImplicitlyCopyable, Movable):
+    """Box-bounded local reflection probe with Lagarde (2012) parallax correction & smooth edge fade."""
+    var pos: Vec3
+    var box_min: Vec3
+    var box_max: Vec3
+    var blend_distance: Float32
+    var env_slot: UInt16
+    var intensity: Float32
+    var parallax_correct: Bool
+
+    def __init__(
+        out self,
+        pos: Vec3 = Vec3(),
+        box_min: Vec3 = Vec3(-5.0, -2.0, -5.0),
+        box_max: Vec3 = Vec3(5.0, 4.0, 5.0),
+        blend_distance: Float32 = Float32(1.0),
+        env_slot: UInt16 = UInt16(0xFFFF),
+        intensity: Float32 = Float32(1.0),
+        parallax_correct: Bool = True,
+    ):
+        self.pos = pos
+        self.box_min = Vec3(min(box_min.x, box_max.x), min(box_min.y, box_max.y), min(box_min.z, box_max.z))
+        self.box_max = Vec3(max(box_min.x, box_max.x), max(box_min.y, box_max.y), max(box_min.z, box_max.z))
+        self.blend_distance = max(Float32(1e-4), blend_distance)
+        self.env_slot = env_slot
+        self.intensity = max(Float32(0.0), intensity)
+        self.parallax_correct = parallax_correct
+
+    def pack_words(self) -> List[UInt32]:
+        """Packs into `AAA_LOCAL_PROBE_WORDS` (12) UInt32 words for `BIND_AAA_GLOBALS`."""
+        var out = List[UInt32](capacity=AAA_LOCAL_PROBE_WORDS)
+        out.append(bitcast[DType.uint32](self.pos.x))
+        out.append(bitcast[DType.uint32](self.pos.y))
+        out.append(bitcast[DType.uint32](self.pos.z))
+        out.append(bitcast[DType.uint32](max(Float32(1e-4), self.blend_distance)))
+        out.append(bitcast[DType.uint32](self.box_min.x))
+        out.append(bitcast[DType.uint32](self.box_min.y))
+        out.append(bitcast[DType.uint32](self.box_min.z))
+        out.append(bitcast[DType.uint32](max(Float32(0.0), self.intensity)))
+        out.append(bitcast[DType.uint32](self.box_max.x))
+        out.append(bitcast[DType.uint32](self.box_max.y))
+        out.append(bitcast[DType.uint32](self.box_max.z))
+        var packed = UInt32(self.env_slot) | ((UInt32(1) if self.parallax_correct else UInt32(0)) << UInt32(16))
+        out.append(packed)
+        return out^
+
+
+@always_inline
+def _safe_rcp_signed(v: Float32) -> Float32:
+    if abs(v) >= Float32(1e-6):
+        return Float32(1.0) / v
+    return Float32(1e6) if v >= Float32(0.0) else Float32(-1e6)
+
+
+def parallax_correct_ray_box(
+    world_pos: Vec3,
+    refl_dir: Vec3,
+    probe_pos: Vec3,
+    box_min: Vec3,
+    box_max: Vec3,
+) -> Vec3:
+    """Lagarde (2012) parallax box-projection: intersects `world_pos + t * refl_dir` against the
+    probe AABB `[box_min, box_max]` and returns the unit lookup vector from `probe_pos` to the hit."""
+    var r = refl_dir.normalized()
+    var irx = _safe_rcp_signed(r.x)
+    var iry = _safe_rcp_signed(r.y)
+    var irz = _safe_rcp_signed(r.z)
+    var tmax_x = max((box_max.x - world_pos.x) * irx, (box_min.x - world_pos.x) * irx)
+    var tmax_y = max((box_max.y - world_pos.y) * iry, (box_min.y - world_pos.y) * iry)
+    var tmax_z = max((box_max.z - world_pos.z) * irz, (box_min.z - world_pos.z) * irz)
+    var t_hit = max(Float32(0.0), min(tmax_x, min(tmax_y, tmax_z)))
+    var hit_pt = world_pos + r * t_hit
+    var d = hit_pt - probe_pos
+    var l2 = d.dot(d)
+    if l2 <= Float32(1e-10):
+        return r
+    return d * (Float32(1.0) / sqrt(l2))
+
+
+def eval_local_probe_blend_weight(
+    world_pos: Vec3,
+    box_min: Vec3,
+    box_max: Vec3,
+    blend_distance: Float32,
+) -> Float32:
+    """Smooth C1 box-interior blend weight in `[0, 1]` (`0` outside box, `1` >= `blend_distance` inside)."""
+    var dx = min(world_pos.x - box_min.x, box_max.x - world_pos.x)
+    var dy = min(world_pos.y - box_min.y, box_max.y - world_pos.y)
+    var dz = min(world_pos.z - box_min.z, box_max.z - world_pos.z)
+    var d_min = min(dx, min(dy, dz))
+    if d_min <= Float32(0.0):
+        return Float32(0.0)
+    var t = max(Float32(0.0), min(Float32(1.0), d_min / max(Float32(1e-4), blend_distance)))
+    return t * t * (Float32(3.0) - Float32(2.0) * t)
+
+
+def blend_local_reflection_probes_cpu(
+    world_pos: Vec3,
+    refl_dir: Vec3,
+    global_sky_rgb: Vec3,
+    probes: List[LocalReflectionProbe],
+    probe_colors: List[Vec3],
+) -> Tuple[Vec3, Float32]:
+    """Blends up to `AAA_MAX_LOCAL_REFLECTION_PROBES` local probes smoothly over `global_sky_rgb`.
+    Returns `(blended_rgb, total_clamped_weight)`."""
+    var n = min(AAA_MAX_LOCAL_REFLECTION_PROBES, min(len(probes), len(probe_colors)))
+    var acc_rgb = Vec3(0.0, 0.0, 0.0)
+    var acc_w = Float32(0.0)
+    for i in range(n):
+        var p = probes[i]
+        var w = eval_local_probe_blend_weight(world_pos, p.box_min, p.box_max, p.blend_distance)
+        if w > Float32(0.0):
+            _ = parallax_correct_ray_box(world_pos, refl_dir, p.pos, p.box_min, p.box_max) if p.parallax_correct else refl_dir
+            acc_rgb = acc_rgb + probe_colors[i] * (p.intensity * w)
+            acc_w += w
+    if acc_w <= Float32(1e-5):
+        return (global_sky_rgb, Float32(0.0))
+    var blend_w = min(Float32(1.0), acc_w)
+    var local_avg = acc_rgb * (Float32(1.0) / acc_w)
+    var out = global_sky_rgb * (Float32(1.0) - blend_w) + local_avg * blend_w
+    return (out, blend_w)
+
+
+def emit_parallax_correct_ray_box_spv(
+    mut s: AaaSpirvModule,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+    rx: UInt32,
+    ry: UInt32,
+    rz: UInt32,
+    px: UInt32,
+    py: UInt32,
+    pz: UInt32,
+    bmin_x: UInt32,
+    bmin_y: UInt32,
+    bmin_z: UInt32,
+    bmax_x: UInt32,
+    bmax_y: UInt32,
+    bmax_z: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """GPU SPIR-V Lagarde (2012) slab parallax box-projection helper returning unit `(dx, dy, dz)`."""
+    var eps = s.float(1e-6)
+    var neg_eps = s.float(-1e-6)
+    var srx = s.select_f(s.fge(s.fabs(rx), eps), rx, s.select_f(s.fge(rx, s.float(0.0)), eps, neg_eps))
+    var sry = s.select_f(s.fge(s.fabs(ry), eps), ry, s.select_f(s.fge(ry, s.float(0.0)), eps, neg_eps))
+    var srz = s.select_f(s.fge(s.fabs(rz), eps), rz, s.select_f(s.fge(rz, s.float(0.0)), eps, neg_eps))
+    var irx = s.fdiv(s.float(1.0), srx)
+    var iry = s.fdiv(s.float(1.0), sry)
+    var irz = s.fdiv(s.float(1.0), srz)
+
+    var tx_hi = s.fmul(s.fsub(bmax_x, wx), irx)
+    var tx_lo = s.fmul(s.fsub(bmin_x, wx), irx)
+    var ty_hi = s.fmul(s.fsub(bmax_y, wy), iry)
+    var ty_lo = s.fmul(s.fsub(bmin_y, wy), iry)
+    var tz_hi = s.fmul(s.fsub(bmax_z, wz), irz)
+    var tz_lo = s.fmul(s.fsub(bmin_z, wz), irz)
+
+    var tf_x = s.nmax(tx_hi, tx_lo)
+    var tf_y = s.nmax(ty_hi, ty_lo)
+    var tf_z = s.nmax(tz_hi, tz_lo)
+    var t_hit = s.nmax(s.float(0.0), s.nmin(tf_x, s.nmin(tf_y, tf_z)))
+
+    var dx = s.fsub(s.fma(rx, t_hit, wx), px)
+    var dy = s.fsub(s.fma(ry, t_hit, wy), py)
+    var dz = s.fsub(s.fma(rz, t_hit, wz), pz)
+    var l2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
+    var inv_l = s.inverse_sqrt(s.nmax(s.float(1e-8), l2))
+    return (s.fmul(dx, inv_l), s.fmul(dy, inv_l), s.fmul(dz, inv_l))
+
+
+def emit_eval_local_reflection_probes_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    env_cube: Tuple[UInt32, UInt32],
+    bindless_arr: Tuple[UInt32, UInt32],
+    max_bindless: Int,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+    rx: UInt32,
+    ry: UInt32,
+    rz: UInt32,
+    spec_mip: UInt32,
+    ibl_int: UInt32,
+    env_occ: UInt32,
+    is_furnace: UInt32,
+    refl_r: UInt32,
+    refl_g: UInt32,
+    refl_b: UInt32,
+):
+    """Iterates up to `AAA_MAX_LOCAL_REFLECTION_PROBES` local box-projected probes from `b_globals`
+    and smoothly blends parallax-corrected local reflections over global sky IBL `(refl_r, refl_g, refl_b)`."""
+    var n_probes = s.umin(
+        s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_LOCAL_PROBE_COUNT_WORD))),
+        s.uint(UInt32(AAA_MAX_LOCAL_REFLECTION_PROBES)),
+    )
+    s.begin_if(s.logical_and(s.ine(n_probes, s.uint(0)), s.logical_not(is_furnace)))
+    var acc_r = s.fvar(s.float(0.0))
+    var acc_g = s.fvar(s.float(0.0))
+    var acc_b = s.fvar(s.float(0.0))
+    var acc_w = s.fvar(s.float(0.0))
+    var pi_v = s.uvar(s.uint(0))
+
+    s.begin_loop()
+    var pi = s.load_u(pi_v)
+    s.break_if(s.uge(pi, n_probes))
+    var p_off = s.iadd(
+        s.uint(UInt32(AAA_GLOBALS_LOCAL_PROBE_TABLE_WORD)),
+        s.imul(pi, s.uint(UInt32(AAA_LOCAL_PROBE_WORDS))),
+    )
+    var bmin_x = s.load_float(b_globals, s.iadd(p_off, s.uint(4)))
+    var bmin_y = s.load_float(b_globals, s.iadd(p_off, s.uint(5)))
+    var bmin_z = s.load_float(b_globals, s.iadd(p_off, s.uint(6)))
+    var bmax_x = s.load_float(b_globals, s.iadd(p_off, s.uint(8)))
+    var bmax_y = s.load_float(b_globals, s.iadd(p_off, s.uint(9)))
+    var bmax_z = s.load_float(b_globals, s.iadd(p_off, s.uint(10)))
+
+    var dx_box = s.nmin(s.fsub(wx, bmin_x), s.fsub(bmax_x, wx))
+    var dy_box = s.nmin(s.fsub(wy, bmin_y), s.fsub(bmax_y, wy))
+    var dz_box = s.nmin(s.fsub(wz, bmin_z), s.fsub(bmax_z, wz))
+    var d_min = s.nmin(dx_box, s.nmin(dy_box, dz_box))
+
+    s.begin_if(s.fgt(d_min, s.float(0.0)))
+    var p_pos_x = s.load_float(b_globals, p_off)
+    var p_pos_y = s.load_float(b_globals, s.iadd(p_off, s.uint(1)))
+    var p_pos_z = s.load_float(b_globals, s.iadd(p_off, s.uint(2)))
+    var blend_d = s.nmax(s.float(1e-4), s.load_float(b_globals, s.iadd(p_off, s.uint(3))))
+    var p_int = s.load_float(b_globals, s.iadd(p_off, s.uint(7)))
+    var p_pack = s.load_word(b_globals, s.iadd(p_off, s.uint(11)))
+    var env_slot = s.bit_and(p_pack, s.uint(0xFFFF))
+    var do_parallax = s.ine(s.shr(p_pack, s.uint(16)), s.uint(0))
+
+    var t_bw = s.nclamp(s.fdiv(d_min, blend_d), s.float(0.0), s.float(1.0))
+    var w_box = s.fmul(s.fmul(t_bw, t_bw), s.fma(t_bw, s.float(-2.0), s.float(3.0)))
+
+    var pc_dir = emit_parallax_correct_ray_box_spv(
+        s, wx, wy, wz, rx, ry, rz,
+        p_pos_x, p_pos_y, p_pos_z,
+        bmin_x, bmin_y, bmin_z,
+        bmax_x, bmax_y, bmax_z,
+    )
+    var dir_x = s.select_f(do_parallax, pc_dir[0], rx)
+    var dir_y = s.select_f(do_parallax, pc_dir[1], ry)
+    var dir_z = s.select_f(do_parallax, pc_dir[2], rz)
+
+    var pr = s.fvar(s.float(0.0))
+    var pg = s.fvar(s.float(0.0))
+    var pb = s.fvar(s.float(0.0))
+    s.begin_if(s.ult(env_slot, s.uint(UInt32(max_bindless))))
+    # Octahedral 2D UV map for bindless local HDR probe texture
+    var l1 = s.nmax(s.float(1e-6), s.fadd(s.fabs(dir_x), s.fadd(s.fabs(dir_y), s.fabs(dir_z))))
+    var ox = s.fdiv(dir_x, l1)
+    var oy = s.fdiv(dir_y, l1)
+    var oz = s.fdiv(dir_z, l1)
+    var neg_z = s.flt(oz, s.float(0.0))
+    var sx_o = s.select_f(s.fge(ox, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var sy_o = s.select_f(s.fge(oy, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var fx_o = s.select_f(neg_z, s.fmul(s.fsub(s.float(1.0), s.fabs(oy)), sx_o), ox)
+    var fy_o = s.select_f(neg_z, s.fmul(s.fsub(s.float(1.0), s.fabs(ox)), sy_o), oy)
+    var oct_uv = s.vec2(s.fma(fx_o, s.float(0.5), s.float(0.5)), s.fma(fy_o, s.float(0.5), s.float(0.5)))
+    var p_tex = s.sample_bindless_lod(bindless_arr, env_slot, oct_uv, spec_mip)
+    s.store(pr, s.extract_f(p_tex, 0))
+    s.store(pg, s.extract_f(p_tex, 1))
+    s.store(pb, s.extract_f(p_tex, 2))
+    s.begin_else()
+    var p_cube = s.sample_cube_lod(env_cube, s.vec3(dir_x, dir_y, dir_z), spec_mip)
+    s.store(pr, s.extract_f(p_cube, 0))
+    s.store(pg, s.extract_f(p_cube, 1))
+    s.store(pb, s.extract_f(p_cube, 2))
+    s.end_if()
+
+    var w_scale = s.fmul(w_box, s.fmul(p_int, s.fmul(ibl_int, env_occ)))
+    s.store(acc_r, s.fma(s.load_f(pr), w_scale, s.load_f(acc_r)))
+    s.store(acc_g, s.fma(s.load_f(pg), w_scale, s.load_f(acc_g)))
+    s.store(acc_b, s.fma(s.load_f(pb), w_scale, s.load_f(acc_b)))
+    s.store(acc_w, s.fadd(s.load_f(acc_w), w_box))
+    s.end_if()
+
+    s.store(pi_v, s.iadd(pi, s.uint(1)))
+    s.end_loop()
+
+    var tot_w = s.load_f(acc_w)
+    s.begin_if(s.fgt(tot_w, s.float(1e-5)))
+    var inv_tw = s.fdiv(s.float(1.0), tot_w)
+    var blend_w = s.nclamp(tot_w, s.float(0.0), s.float(1.0))
+    var om_bw = s.fsub(s.float(1.0), blend_w)
+    s.store(refl_r, s.fma(s.fmul(s.load_f(acc_r), inv_tw), blend_w, s.fmul(s.load_f(refl_r), om_bw)))
+    s.store(refl_g, s.fma(s.fmul(s.load_f(acc_g), inv_tw), blend_w, s.fmul(s.load_f(refl_g), om_bw)))
+    s.store(refl_b, s.fma(s.fmul(s.load_f(acc_b), inv_tw), blend_w, s.fmul(s.load_f(refl_b), om_bw)))
+    s.end_if()
+    s.end_if()
 

@@ -1899,9 +1899,34 @@ def vfx_ribbon_indirect_vertex_shader() -> List[UInt32]:
     return s.finish()
 
 
+def _emit_ssbo_atomic_fadd_cas(
+    mut s: AaaSpirvModule,
+    b_hdr: UInt32,
+    word_idx: UInt32,
+    delta_f: UInt32,
+):
+    """Lock-free IEEE-754 float atomic add into an SSBO `UInt32` slot via core Vulkan 1.3 SPIR-V
+    `OpAtomicCompareExchange` CAS loop (zero `VK_EXT_shader_atomic_float` dependency, 64-iteration TDR guard)."""
+    var v_expected = s.uvar(s.load_word(b_hdr, word_idx))
+    var v_iters = s.uvar(s.uint(0))
+    s.begin_loop()
+    var exp_u = s.load_u(v_expected)
+    var cur_f = s.bitcast_float(exp_u)
+    var next_f = s.fadd(cur_f, delta_f)
+    var next_u = s.bitcast_uint(next_f)
+    var prev_u = s.atomic_compare_exchange_word(b_hdr, word_idx, next_u, exp_u)
+    var done = s.ieq(prev_u, exp_u)
+    s.store(v_expected, prev_u)
+    var next_it = s.iadd(s.load_u(v_iters), s.uint(1))
+    s.store(v_iters, next_it)
+    s.break_if(s.logical_or(done, s.uge(next_it, s.uint(64))))
+    s.end_loop()
+
+
 def vfx_ribbon_indirect_fragment_shader() -> List[UInt32]:
-    """Flint v10 indirect ribbon fragment shader: hardware depth-tested against `depth_img`,
-    blends soft-edged HDR ribbon radiance directly into `BIND_AAA_HDR_OUT`!
+    """Flint v10/v28 indirect ribbon fragment shader: hardware depth-tested against `depth_img`,
+    atomically accumulates soft-edged HDR ribbon radiance into `BIND_AAA_HDR_OUT` via lock-free
+    `OpAtomicCompareExchange` CAS float add (eliminating wavefront SSBO RMW data races).
     Push[0]=verts_word_off, Push[1]=render_w, Push[2]=render_h.
     """
     var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS)
@@ -1932,9 +1957,9 @@ def vfx_ribbon_indirect_fragment_shader() -> List[UInt32]:
     var r = s.fmul(s.extract_f(rgba_id, 0), soft_a)
     var g = s.fmul(s.extract_f(rgba_id, 1), soft_a)
     var b = s.fmul(s.extract_f(rgba_id, 2), soft_a)
-    s.store_float(b_hdr, hb, s.fadd(s.load_float(b_hdr, hb), r))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fadd(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), g))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fadd(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), b))
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, hb, r)
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, s.iadd(hb, s.uint(1)), g)
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, s.iadd(hb, s.uint(2)), b)
     return s.finish()
 
 
@@ -2054,8 +2079,10 @@ def vfx_mesh_particle_indirect_fragment_shader() -> List[UInt32]:
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var hb = s.imul(pix, s.uint(8))
-    var inv_fade = s.fsub(s.float(1.0), fade)
-    s.store_float(b_hdr, hb, s.fma(lum, tint_r, s.fmul(s.load_float(b_hdr, hb), inv_fade)))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fma(lum, tint_g, s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), inv_fade)))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fma(lum, tint_b, s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), inv_fade)))
+    var add_r = s.fmul(lum, tint_r)
+    var add_g = s.fmul(lum, tint_g)
+    var add_b = s.fmul(lum, tint_b)
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, hb, add_r)
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, s.iadd(hb, s.uint(1)), add_g)
+    _emit_ssbo_atomic_fadd_cas(s, b_hdr, s.iadd(hb, s.uint(2)), add_b)
     return s.finish()

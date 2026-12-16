@@ -54,6 +54,13 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_SWAPCHAIN_IMG,
 )
 from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
+from flint.render.sota_camera_exposure import (
+    SotaAutoExposure,
+    ev100_from_nits_cpu,
+    photopic_weight_cpu,
+    sota_ae_adapt_cpu,
+    sota_ae_target_ev_cpu,
+)
 
 comptime AAA_DISPLAY_AGX_REC709: UInt32 = 0
 comptime AAA_DISPLAY_HDR10_PQ: UInt32 = 1
@@ -3599,3 +3606,21 @@ def hdr_composite_ui_paper_white_cpu(
         var b2020 = (ul_r * Float32(0.016391) + ul_g * Float32(0.088013) + ul_b * Float32(0.895595)) * ns
         ui_disp = Vec3(_pq_oetf_cpu(r2020), _pq_oetf_cpu(g2020), _pq_oetf_cpu(b2020))
     return scene_encoded * (Float32(1.0) - a) + ui_disp * a
+
+
+def eval_physical_ev100_exposure_cpu(
+    scene_radiance_luma: Float32,
+    ae: SotaAutoExposure,
+    prev_ev100: Float32 = Float32(10.0),
+    dt_s: Float32 = Float32(1.0 / 60.0),
+    user_comp_ev: Float32 = Float32(0.0),
+    snap: Bool = False,
+) -> Tuple[Float32, Float32, Float32]:
+    """Bridges `sota_camera_exposure` physical EV100 metering & adaptation into post-processing.
+    Returns `(metered_ev100, adapted_ev100, exposure_multiplier)`."""
+    var nits = max(Float32(1e-6), scene_radiance_luma) * max(Float32(1e-6), ae.nits_per_unit)
+    var metered_ev = ev100_from_nits_cpu(nits)
+    var target_ev = sota_ae_target_ev_cpu(ae, metered_ev, user_comp_ev)
+    var adapted_ev = target_ev if snap else sota_ae_adapt_cpu(ae, prev_ev100, target_ev, dt_s)
+    var mult = ae.exposure_for_ev(adapted_ev)
+    return (metered_ev, adapted_ev, mult)

@@ -1060,6 +1060,7 @@ comptime DECAL_BLEND_ALBEDO: UInt16 = 1 << 0
 comptime DECAL_BLEND_NORMAL: UInt16 = 1 << 1
 comptime DECAL_BLEND_ROUGHNESS: UInt16 = 1 << 2
 comptime DECAL_BLEND_STAIN_MULTIPLY: UInt16 = 1 << 3
+comptime DECAL_BLEND_METALLIC: UInt16 = 1 << 5
 
 
 struct GpuDecalVolume(Copyable, Movable):
@@ -1119,6 +1120,30 @@ struct GpuDecalVolume(Copyable, Movable):
         var ang_fade = min(Float32(1.0), (cos_ang - self.normal_fade_cos) / max(Float32(0.05), Float32(1.0) - self.normal_fade_cos))
         var box_fade = min(Float32(1.0), (Float32(0.5) - abs(loc.y)) * Float32(6.0))
         return (True, loc.x + Float32(0.5), loc.z + Float32(0.5), self.opacity * ang_fade * box_fade)
+
+    def world_aabb(self) -> Tuple[Vec3, Vec3]:
+        """Recovers exact world-space AABB `(min_pt, max_pt)` from the `world_to_obb` affine projection matrix."""
+        var r0 = Vec3(self.world_to_obb.values[0], self.world_to_obb.values[4], self.world_to_obb.values[8])
+        var r1 = Vec3(self.world_to_obb.values[1], self.world_to_obb.values[5], self.world_to_obb.values[9])
+        var r2 = Vec3(self.world_to_obb.values[2], self.world_to_obb.values[6], self.world_to_obb.values[10])
+        var inv_sx = max(Float32(1e-5), r0.length())
+        var inv_sy = max(Float32(1e-5), r1.length())
+        var inv_sz = max(Float32(1e-5), r2.length())
+        var ax = r0 * (Float32(1.0) / inv_sx)
+        var ay = r1 * (Float32(1.0) / inv_sy)
+        var az = r2 * (Float32(1.0) / inv_sz)
+        var hx = Float32(0.5) / inv_sx
+        var hy = Float32(0.5) / inv_sy
+        var hz = Float32(0.5) / inv_sz
+        var tx = self.world_to_obb.values[12] / inv_sx
+        var ty = self.world_to_obb.values[13] / inv_sy
+        var tz = self.world_to_obb.values[14] / inv_sz
+        var center = (ax * (-tx)) + (ay * (-ty)) + (az * (-tz))
+        var ext_x = abs(ax.x) * hx + abs(ay.x) * hy + abs(az.x) * hz
+        var ext_y = abs(ax.y) * hx + abs(ay.y) * hy + abs(az.y) * hz
+        var ext_z = abs(ax.z) * hx + abs(ay.z) * hy + abs(az.z) * hz
+        var ext = Vec3(ext_x, ext_y, ext_z)
+        return (center - ext, center + ext)
 
     def pack_words(self) -> List[UInt32]:
         var out = List[UInt32](capacity=GPU_DECAL_VOLUME_WORDS)
