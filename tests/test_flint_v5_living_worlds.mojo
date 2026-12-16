@@ -66,7 +66,8 @@ from flint.render.aaa_foliage_field import (
     eval_blade_motion_vector,
     eval_blade_wind_offset,
     foliage_cull_indirect_compute_shader,
-    foliage_visbuffer_vertex_shader,
+    foliage_forward_fragment_shader,
+    foliage_forward_vertex_shader,
     eval_rnm_normal_blend,
 )
 from flint.render.material_graph import DECAL_BLEND_NORMAL
@@ -699,12 +700,14 @@ def test_foliage_field_indirect_wind_trample_and_decals() raises:
     var far_un = eval_blade_wind_offset(far_pos, Float32(1.0), Float32(1.0), field.wind, field.wind.time_s, empty_stamps)
     assert_true((far_tr - far_un).length() < Float32(1e-6))
 
-    # Pure-Mojo `ShaderDsl` SPIR-V compute & VisBuffer vertex shaders
+    # Pure-Mojo `ShaderDsl` SPIR-V compute & forward grass vertex/fragment shaders
     var spv_cull = foliage_cull_indirect_compute_shader()
-    var spv_vert = foliage_visbuffer_vertex_shader()
+    var spv_vert = foliage_forward_vertex_shader()
+    var spv_frag = foliage_forward_fragment_shader()
     _assert_valid_spirv(spv_cull)
     _assert_valid_spirv(spv_vert)
-    var spv_vert_2 = foliage_visbuffer_vertex_shader()
+    _assert_valid_spirv(spv_frag)
+    var spv_vert_2 = foliage_forward_vertex_shader()
     assert_equal(len(spv_vert), len(spv_vert_2))
     for i in range(len(spv_vert)):
         assert_equal(spv_vert[i], spv_vert_2[i])

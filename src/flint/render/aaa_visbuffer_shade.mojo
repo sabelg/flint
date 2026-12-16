@@ -898,15 +898,20 @@ def emit_visbuffer_shade_preamble(
     var ddy_u = s.fmul(s.fsub(s.fma(u0, b0_dy, s.fma(u1, bary[4], s.fmul(u2, bary[5]))), uv_u), grad_bias_scale)
     var ddy_v = s.fmul(s.fsub(s.fma(v0_t, b0_dy, s.fma(v1_t, bary[4], s.fmul(v2_t, bary[5]))), uv_v), grad_bias_scale)
 
-    # Flint v12 (#080): Decode `MaterialAsset` SSBO `words[26..27]` (`height_slot`, `bent_normal_slot`, `aux_slot`, `weather_mask_slot`)
-    # and run 6-step Steep Parallax Occlusion Mapping (POM) UV displacement when `height_slot` is bound!
+    # Flint v12/v23 (#080): Decode `MaterialAsset` SSBO `words[26..27]` (`height_slot`, `bent_normal_slot`, `aux_slot`, `weather_mask_slot`)
+    # and run 6-step Steep Parallax Occlusion Mapping (POM) UV displacement when `height_slot` is bound,
+    # skipping POM whenever thin-film iridescence (`irid_w > 0.001`) repurposes `height_slot` as nm thickness!
     var m_base_ex = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
     var mat_w26 = s.load_word(b_materials, s.iadd(m_base_ex, s.uint(26)))
     var mat_w27 = s.load_word(b_materials, s.iadd(m_base_ex, s.uint(27)))
     var height_slot = s.bit_and(mat_w26, s.uint(0xFFFF))
+    var irid_w_pom = s.load_float(b_materials, s.iadd(m_base_ex, s.uint(13)))
     var pom_u_v = s.fvar(uv_u)
     var pom_v_v = s.fvar(uv_v)
-    var has_pom = s.logical_and(s.logical_not(is_furnace), s.ult(height_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var has_pom = s.logical_and(
+        s.logical_and(s.logical_not(is_furnace), s.fle(irid_w_pom, s.float(0.001))),
+        s.ult(height_slot, s.uint(UInt32(AAA_MAX_BINDLESS))),
+    )
     s.begin_if(has_pom)
     var vx_p = s.fneg(ray_c[0]); var vy_p = s.fneg(ray_c[1]); var vz_p = s.fneg(ray_c[2])
     var vt_x = emit_vec3_dot(s, vx_p, vy_p, vz_p, wt_u[0], wt_u[1], wt_u[2])
@@ -1394,6 +1399,8 @@ def emit_visbuffer_shade_lighting_and_output(
     var wm_dirt = s.nclamp(s.extract_f(wm_s, 1), s.float(0.0), s.float(1.0))  # G = dirt / rust
     var wm_wet = s.nclamp(s.extract_f(wm_s, 2), s.float(0.0), s.float(1.0))   # B = wet
     var wm_moss = s.nclamp(s.extract_f(wm_s, 3), s.float(0.0), s.float(1.0))  # A = moss
+    var wm_any = s.fgt(s.nmax(s.nmax(wm_wear, wm_dirt), s.nmax(wm_wet, wm_moss)), s.float(0.001))
+    s.begin_if(wm_any)
     # R (wear): slight edge polish/desaturation toward exposed substrate `(0.58, 0.56, 0.54)`
     var wear_w = s.fmul(wm_wear, s.float(0.32))
     var om_wear = s.fsub(s.float(1.0), wear_w)
@@ -1423,7 +1430,11 @@ def emit_visbuffer_shade_lighting_and_output(
     var r_wm3 = s.fma(s.fsub(s.float(0.92), r_wm2), s.fmul(wm_moss, s.float(0.75)), r_wm2)
     var r_wm4 = s.nclamp(s.fma(s.fsub(s.float(0.08), r_wm3), s.fmul(wm_wet, s.float(0.85)), r_wm3), s.float(0.04), s.float(1.0))
     s.store(rough, r_wm4)
+    # Attenuate metallic under dielectric dirt/rust (`G`) and moss (`A`) coverage (#080)
+    var diel_cov = s.nclamp(s.nmax(s.fmul(wm_dirt, s.float(0.85)), wm_moss), s.float(0.0), s.float(1.0))
+    s.store(metal, s.fmul(s.load_f(metal), s.fsub(s.float(1.0), diel_cov)))
     s.store(mat_ao, s.fmul(s.load_f(mat_ao), s.fma(s.nmax(wm_dirt, wm_moss), s.float(-0.35), s.float(1.0))))
+    s.end_if()
     s.end_if()
     s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(aux_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
     var aux_s = s.sample_bindless_grad(bindless_arr, aux_slot_ex, ex_uv, ex_ddx, ex_ddy)

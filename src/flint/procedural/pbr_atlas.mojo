@@ -25,7 +25,7 @@ from flint.procedural.pbr_catalog import (
     periodic_worley2d,
     synthesize_catalog_material,
 )
-from flint.procedural.pbr_weather import WeatheredPbrResult
+from flint.procedural.pbr_weather import WeatheredPbrResult, is_cpu_weathered_material_id
 from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
 from flint.render.stage_material import StageMaterial, TextureUploadTarget
 
@@ -1109,6 +1109,8 @@ def make_stage_material_from_pbr(
     sheen: Float32 = 0.0,
     subsurface: Float32 = 0.0,
     iridescence: Float32 = 0.0,
+    pre_weathered: Bool = False,
+    apply_gpu_weather_mask: Bool = False,
 ) -> StageMaterial:
     """Adapts a synthesized/weathered/blended `PeriodicPbrSet` into a `StageMaterial`, forwarding
     albedo, normal, ORM, `bent_normal`, `aux` (height/curvature/cavity), `heights`, optional
@@ -1155,11 +1157,19 @@ def make_stage_material_from_pbr(
         mat.pending_heights_w = pbr.albedo.width
         mat.pending_heights_h = pbr.albedo.height
     var eff_wet = wetness
+    var already_weathered = pre_weathered or is_cpu_weathered_material_id(pbr.material_id)
     if weather_mask_w > 0 and weather_mask_h > 0 and len(weather_mask_px) >= weather_mask_w * weather_mask_h:
-        mat.pending_weather_mask_px = weather_mask_px.copy()
-        mat.pending_weather_mask_w = weather_mask_w
-        mat.pending_weather_mask_h = weather_mask_h
         eff_wet = max(eff_wet, _weather_mask_mean_wet(weather_mask_px))
+        if already_weathered and not apply_gpu_weather_mask:
+            # CPU `apply_pbr_weathering` already baked albedo/roughness/metallic/AO/normals into `pbr`:
+            # stage an all-zero neutral mask and leave `weather_mask_slot` unbound so GPU never double-weathers (#080)!
+            mat.pending_weather_mask_px = List[UInt32](length=weather_mask_w * weather_mask_h, fill=UInt32(0))
+            mat.pending_weather_mask_w = weather_mask_w
+            mat.pending_weather_mask_h = weather_mask_h
+        else:
+            mat.pending_weather_mask_px = weather_mask_px.copy()
+            mat.pending_weather_mask_w = weather_mask_w
+            mat.pending_weather_mask_h = weather_mask_h
     var opt = _infer_pbr_optical_defaults(pbr.material_id, ior, projection, sheen, subsurface, iridescence)
     mat.apply_pbr_physical_metadata(
         ior=opt[0],
@@ -1181,8 +1191,10 @@ def make_stage_material_from_weathered_pbr(
     opacity: Float32 = 1.0,
     ior: Float32 = 0.0,
     projection: String = "",
+    apply_gpu_weather_mask: Bool = False,
 ) -> StageMaterial:
-    """Adapts a `WeatheredPbrResult` into a `StageMaterial`, preserving `weather_mask`, `bent_normal`, `aux`, `heights`, and wetness flags."""
+    """Adapts a `WeatheredPbrResult` into a `StageMaterial`, preserving `bent_normal`, `aux`, `heights`,
+    and wetness flags without double-applying GPU weathering when CPU `apply_pbr_weathering` already ran (#080)."""
     return make_stage_material_from_pbr(
         weathered.pbr,
         tint=tint,
@@ -1196,6 +1208,43 @@ def make_stage_material_from_weathered_pbr(
         weather_mask_w=weathered.weather_mask.width,
         weather_mask_h=weathered.weather_mask.height,
         wetness=weathered.mean_wet,
+        pre_weathered=weathered.cpu_weathered,
+        apply_gpu_weather_mask=apply_gpu_weather_mask,
+    )
+
+
+def make_stage_material_from_weathered_pbr[T: TextureUploadTarget](
+    weathered: WeatheredPbrResult,
+    mut target: T,
+    tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+    roughness_scale: Float32 = 1.0,
+    metallic_scale: Float32 = 1.0,
+    clearcoat: Float32 = 0.0,
+    opacity: Float32 = 1.0,
+    generate_mips: Bool = True,
+    ior: Float32 = 0.0,
+    projection: String = "",
+    apply_gpu_weather_mask: Bool = False,
+) -> StageMaterial:
+    """Uploads a CPU-weathered `WeatheredPbrResult` into `target`, keeping `weather_mask_slot` unbound
+    (`0xFFFF`) unless `apply_gpu_weather_mask=True` so GPU VisBuffer shading never double-weathers (#080)."""
+    return make_stage_material_from_pbr(
+        weathered.pbr,
+        target,
+        tint=tint,
+        roughness_scale=roughness_scale,
+        metallic_scale=metallic_scale,
+        clearcoat=clearcoat,
+        opacity=opacity,
+        generate_mips=generate_mips,
+        ior=ior,
+        projection=projection,
+        weather_mask_px=weathered.weather_mask.pixels,
+        weather_mask_w=weathered.weather_mask.width,
+        weather_mask_h=weathered.weather_mask.height,
+        wetness=weathered.mean_wet,
+        pre_weathered=weathered.cpu_weathered,
+        apply_gpu_weather_mask=apply_gpu_weather_mask,
     )
 
 
@@ -1217,6 +1266,8 @@ def make_stage_material_from_pbr[T: TextureUploadTarget](
     sheen: Float32 = 0.0,
     subsurface: Float32 = 0.0,
     iridescence: Float32 = 0.0,
+    pre_weathered: Bool = False,
+    apply_gpu_weather_mask: Bool = False,
 ) -> StageMaterial:
     """Uploads `PeriodicPbrSet` albedo, normal, ORM, and bent-normal maps into `target` and returns a GPU-bound `StageMaterial`."""
     var safe_tint = Vec3(
@@ -1295,21 +1346,23 @@ def make_stage_material_from_pbr[T: TextureUploadTarget](
             if h_slot >= 0:
                 mat.asset.set_height_slot(h_slot)
     var eff_wet = wetness
+    var already_weathered = pre_weathered or is_cpu_weathered_material_id(pbr.material_id)
     if weather_mask_w > 0 and weather_mask_h > 0 and len(weather_mask_px) >= weather_mask_w * weather_mask_h:
-        mat.pending_weather_mask_px = weather_mask_px.copy()
-        mat.pending_weather_mask_w = weather_mask_w
-        mat.pending_weather_mask_h = weather_mask_h
         eff_wet = max(eff_wet, _weather_mask_mean_wet(weather_mask_px))
-        var wm_slot = target.upload_procedural_texture(
-            weather_mask_px,
-            weather_mask_w,
-            weather_mask_h,
-            6,
-            srgb=False,
-            generate_mips=generate_mips,
-        )
-        if wm_slot >= 0:
-            mat.asset.set_weather_mask_slot(wm_slot)
+        if not already_weathered or apply_gpu_weather_mask:
+            mat.pending_weather_mask_px = weather_mask_px.copy()
+            mat.pending_weather_mask_w = weather_mask_w
+            mat.pending_weather_mask_h = weather_mask_h
+            var wm_slot = target.upload_procedural_texture(
+                weather_mask_px,
+                weather_mask_w,
+                weather_mask_h,
+                6,
+                srgb=False,
+                generate_mips=generate_mips,
+            )
+            if wm_slot >= 0:
+                mat.asset.set_weather_mask_slot(wm_slot)
     var opt = _infer_pbr_optical_defaults(pbr.material_id, ior, projection, sheen, subsurface, iridescence)
     mat.apply_pbr_physical_metadata(
         ior=opt[0],

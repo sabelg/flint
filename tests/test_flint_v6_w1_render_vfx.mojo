@@ -22,6 +22,19 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Vec3
 from flint.core.transform import Mat4
+from flint.procedural.botany import SPECIES_FOLIAGE_SHRUB
+from flint.procedural.foliage import (
+    ECO_AGE_BIN_MATURE,
+    SpeciesAssetCache,
+    bake_oak_leaf_sprig_512,
+    bake_shrub_sprig_512,
+)
+from flint.procedural.pbr_atlas import (
+    make_stage_material_from_pbr,
+    make_stage_material_from_weathered_pbr,
+    synthesize_atlas_material,
+)
+from flint.procedural.pbr_weather import PbrWeatherParams, apply_pbr_weathering
 from flint.procedural.shapes import box as make_box_mesh
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.aaa_clustered_lights import AaaClusterLight
@@ -38,7 +51,9 @@ from flint.render.aaa_post_tsr import (
     aaa_fxaa_upscale_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
+    aaa_tsr_v4_rcas_pass_shader,
 )
+from flint.render.stage_material import TextureUploadTarget
 from flint.render.aaa_raster_fallbacks import AAA_FALLBACK_ON, AaaRasterFallbacks
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.aaa_visbuffer_shade import (
@@ -76,12 +91,17 @@ from flint.render.spirv import (
     DECORATION_BINDING,
     IMAGE_OPERANDS_GRAD,
     IMAGE_OPERANDS_LOD,
+    MODE_EARLY_FRAGMENT_TESTS,
     OP_ACCESS_CHAIN,
     OP_CONSTANT,
     OP_DECORATE,
     OP_DPDX,
     OP_DPDY,
+    OP_EXECUTION_MODE,
+    OP_IMAGE_READ,
     OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+    OP_IMAGE_WRITE,
+    OP_KILL,
     OP_LOAD,
     OP_LOOP_MERGE,
     OP_SPEC_CONSTANT,
@@ -519,11 +539,159 @@ def test_task6_live_vulkan_gpu_end_to_end() raises:
     ren.begin_frame(cam_eye, cam_tgt)
     ren.draw_instance(me0.mesh_id, Mat4())
     assert_true(ren.render_frame(capture_readback=True), "#015 live GPU: foliage push[12] render ok")
+
+    # v23-A #007: Live Vulkan TSR4 + dedicated output-res post-resolve RCAS pass
+    ren.enable_ml_upscale = False
+    ren.tsr_history_weight = Float32(0.85)
+    ren.tsr_sharpness = Float32(0.75)
+    var rcas_before = ren.tsr4_rcas_frames_executed
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v23-A #007 live GPU: TSR4 + post-resolve RCAS frame ok")
+    assert_true(ren.pipe_tsr4_rcas != 0, "v23-A #007 live GPU: pipe_tsr4_rcas pipeline created")
+    assert_equal(
+        ren.tsr4_rcas_frames_executed,
+        rcas_before + 1,
+        "v23-A #007 live GPU: dedicated post-resolve RCAS pass executed when rcas_val > 0.001",
+    )
     ren.shutdown()
 
 
+struct _MockUploadTargetV23(TextureUploadTarget):
+    var next_slot: Int
+
+    def __init__(out self):
+        self.next_slot = 10
+
+    def upload_procedural_texture(
+        mut self,
+        pixels: List[UInt32],
+        width: Int,
+        height: Int,
+        kind: Int,
+        srgb: Bool = True,
+        generate_mips: Bool = True,
+    ) -> Int:
+        var s = self.next_slot
+        self.next_slot += 1
+        return s
+
+
+def _has_execution_mode(spv: List[UInt32], mode: UInt32) -> Bool:
+    var pc = 5
+    var n = len(spv)
+    while pc < n:
+        var w0 = spv[pc]
+        var wc = Int(w0 >> UInt32(16))
+        var op = w0 & UInt32(0xFFFF)
+        if wc <= 0 or pc + wc > n:
+            break
+        if op == OP_EXECUTION_MODE and wc >= 3 and spv[pc + 2] == mode:
+            return True
+        pc += wc
+    return False
+
+
+def test_task7_v23a_rcas_foliage_pbr_and_botany_regressions() raises:
+    # 1. #007: Dedicated output-res post-resolve RCAS pass + split out of TSR4 resolve
+    var rcas_spv = aaa_tsr_v4_rcas_pass_shader()
+    _assert_valid_spv(rcas_spv, "v23-A #007 aaa_tsr_v4_rcas_pass_shader")
+    assert_equal(_count_opcode(rcas_spv, OP_IMAGE_READ), 5, "v23-A #007: RCAS reads 5 converged neighbors from tsr4_hist")
+    assert_equal(_count_opcode(rcas_spv, OP_IMAGE_WRITE), 0, "v23-A #007: RCAS leaves tsr4_hist unsharpened (0 writes)")
+    var rcas_hdr = _inspect_binding_access(rcas_spv, BIND_TSR4_HDR)
+    assert_equal(rcas_hdr[0], 0, "v23-A #007: RCAS has zero b_hdr reads")
+    assert_equal(rcas_hdr[1], 3, "v23-A #007: RCAS writes sharpened RGB to b_hdr[0..2]")
+    var tsr4_spv = aaa_tsr_v4_image_resolve_shader()
+    assert_false(_uses_push_word_index(tsr4_spv, 10), "v23-A #007: TSR4 resolve no longer runs inline push[10] RCAS")
+
+    # 2. #015: Foliage forward fragment shader has `early_depth=False` (no EarlyFragmentTests before OpKill!)
+    var fol_fs = foliage_forward_fragment_shader()
+    _assert_valid_spv(fol_fs, "v23-A #015 foliage_forward_fragment_shader(early_depth=False)")
+    assert_false(
+        _has_execution_mode(fol_fs, MODE_EARLY_FRAGMENT_TESTS),
+        "v23-A #015: foliage_forward_fragment_shader must NOT emit EarlyFragmentTests before dither OpKill",
+    )
+    assert_true(_count_opcode(fol_fs, OP_KILL) >= 1, "v23-A #015: foliage_forward_fragment_shader keeps dither OpKill")
+
+    # 3. #080: No double-applied GPU weathering on CPU-weathered PBR + VisBuffer POM skip when irid_w > 0.001
+    var base_pbr = synthesize_atlas_material("concrete_poured_raw", 16, UInt32(77))
+    var wp = PbrWeatherParams.clean()
+    wp.dirt = Float32(0.75)
+    wp.moss = Float32(0.60)
+    wp.wet = Float32(0.55)
+    var weathered = apply_pbr_weathering(base_pbr, wp)
+    assert_true(weathered.cpu_weathered, "v23-A #080: WeatheredPbrResult marks cpu_weathered=True")
+
+    # Non-uploading staged material keeps weather_mask_slot unbound & neutral zero pending mask
+    var mat_w_cpu = make_stage_material_from_weathered_pbr(weathered)
+    assert_equal(mat_w_cpu.asset.weather_mask_slot, UInt16(0xFFFF), "v23-A #080: staged weathered material leaves weather_mask_slot unbound")
+    var nonzero_wm = 0
+    for i in range(len(mat_w_cpu.pending_weather_mask_px)):
+        if mat_w_cpu.pending_weather_mask_px[i] != UInt32(0):
+            nonzero_wm += 1
+    assert_equal(nonzero_wm, 0, "v23-A #080: staged weathered material stages neutral zero mask (no GPU double-weathering)")
+
+    # Uploading weathered material leaves `weather_mask_slot` unbound (`0xFFFF`) unless `apply_gpu_weather_mask=True`
+    var mock_t = _MockUploadTargetV23()
+    var mat_w_gpu = make_stage_material_from_weathered_pbr(weathered, mock_t)
+    assert_equal(mat_w_gpu.asset.weather_mask_slot, UInt16(0xFFFF), "v23-A #080: uploaded weathered material skips weather_mask_slot binding")
+    var mat_w_optin = make_stage_material_from_weathered_pbr(weathered, mock_t, apply_gpu_weather_mask=True)
+    assert_true(mat_w_optin.asset.weather_mask_slot != UInt16(0xFFFF), "v23-A #080: apply_gpu_weather_mask=True explicitly binds weather_mask_slot")
+    var live_mask = List[UInt32](length=16 * 16, fill=UInt32(0xFF4080C0))
+    var mat_unw_gpu = make_stage_material_from_pbr(base_pbr, mock_t, weather_mask_px=live_mask, weather_mask_w=16, weather_mask_h=16)
+    assert_true(mat_unw_gpu.asset.weather_mask_slot != UInt16(0xFFFF), "v23-A #080: un-weathered PBR still binds live GPU weather_mask_slot")
+
+    # VisBuffer shade shader validates with POM iridescence guard + dielectric metallic attenuation (`0.85`)
+    var spv_vb_all = aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_ALL)
+    _assert_valid_spv(spv_vb_all, "v23-A #080 aaa_deferred_shade(ALL, POM irid skip + metallic atten)")
+    assert_true(_has_float_constant(spv_vb_all, Float32(0.001)), "v23-A #080: POM irid_w <= 0.001 threshold present")
+    assert_true(_has_float_constant(spv_vb_all, Float32(0.85)), "v23-A #080: dielectric dirt metallic attenuation constant present")
+
+    # 4. #079: `bake_shrub_sprig_512()` + `SpeciesAssetCache.get_or_build` separate trunk/leaf alpha-cutout impostor bake
+    var shrub = bake_shrub_sprig_512()
+    var oak = bake_oak_leaf_sprig_512()
+    assert_equal(len(shrub[0]), 512 * 512, "v23-A #079: bake_shrub_sprig_512 albedo 512x512")
+    assert_equal(len(shrub[1]), 512 * 512, "v23-A #079: bake_shrub_sprig_512 normals 512x512")
+    var sh_opaque = 0
+    var sh_transp = 0
+    var sh_diff_oak = 0
+    for i in range(512 * 512):
+        var a = (shrub[0][i] >> UInt32(24)) & UInt32(0xFF)
+        if a >= UInt32(200):
+            sh_opaque += 1
+        elif a == UInt32(0):
+            sh_transp += 1
+        if shrub[0][i] != oak[0][i]:
+            sh_diff_oak += 1
+    assert_true(sh_opaque > 30000 and sh_transp > 30000, "v23-A #079: shrub sprig has real alpha cutout coverage & sky gaps")
+    assert_true(sh_diff_oak > 50000, "v23-A #079: shrub sprig is visually distinct from oak sprig")
+
+    var scache = SpeciesAssetCache()
+    var idx_tree = scache.get_or_build("temperate", 0, ECO_AGE_BIN_MATURE, seed=42, grid_n=4, cell_res=32)
+    var idx_shrub = scache.get_or_build("temperate", 3, ECO_AGE_BIN_MATURE, seed=42, grid_n=4, cell_res=32)
+    assert_true(scache.atlases_baked, "v23-A #079: get_or_build lazily bakes species sprig & bark atlases")
+    assert_equal(len(scache.shrub_sprig_rgba_512), 512 * 512, "v23-A #079: SpeciesAssetCache caches shrub_sprig_rgba_512")
+    assert_equal(scache.assets[idx_shrub].foliage_style, SPECIES_FOLIAGE_SHRUB, "v23-A #079: temperate role 3 is SPECIES_FOLIAGE_SHRUB")
+
+    # Verify composited impostor has real silhouette alpha cutout (both covered & uncovered texels)
+    var tree_cov = 0
+    var tree_uncov = 0
+    var tree_n = len(scache.assets[idx_tree].impostor_depth_rgba)
+    for i in range(tree_n):
+        if ((scache.assets[idx_tree].impostor_depth_rgba[i] >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128):
+            tree_cov += 1
+        else:
+            tree_uncov += 1
+    assert_true(tree_cov > 200 and tree_uncov > 200, "v23-A #079: separate trunk/leaf impostor has real cutout silhouette")
+    var shrub_cov = 0
+    for i in range(len(scache.assets[idx_shrub].impostor_depth_rgba)):
+        if ((scache.assets[idx_shrub].impostor_depth_rgba[i] >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128):
+            shrub_cov += 1
+    assert_true(shrub_cov > 100, "v23-A #079: shrub impostor baked with shrub sprig alpha cutout")
+
+
 def main() raises:
-    print("Running Sprint v22 Stream A (`v22-A`) Regression Suite...")
+    print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
     print("  [PASS] (1) #004 Shared ir_only=True material-bake harness & 4x SurfaceShader.compile_spirv* SPIR-V gates")
     test_task2_007_tsr4_fxaa_ml_non_racing_b_post_and_ml_vel()
@@ -536,4 +704,6 @@ def main() raises:
     print("  [PASS] (5) #080 VisBuffer spatially varying thin-film iridescence height_slot sampling")
     test_task6_live_vulkan_gpu_end_to_end()
     print("  [PASS] (6) Live Vulkan GPU end-to-end verification (#004/#006/#007/#015)")
-    print("ALL Sprint v22-A tests PASSED!")
+    test_task7_v23a_rcas_foliage_pbr_and_botany_regressions()
+    print("  [PASS] (7) v23-A #007/#015/#079/#080 post-resolve RCAS, early_depth=False, non-double-weathered PBR, shrub/trunk+leaf impostors")
+    print("ALL Sprint v22-A + v23-A tests PASSED!")

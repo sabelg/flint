@@ -190,7 +190,7 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var jit_x_px = s.push_float(7)
     var jit_y_px = s.push_float(8)
     _ = s.push_float(9)
-    var rcas_sharp = s.nclamp(s.push_float(10), s.float(0.0), s.float(1.0))
+    _ = s.push_float(10)
     s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
 
     var fow = s.float_from_uint(out_w)
@@ -343,8 +343,8 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
 
     emit_tsr4_karis_rcas_store_spv(
         s, b_hdr, img_out, img_lock, dx, dy, out_w,
-        cur_r, cur_g, cur_b, chr, chg, chb, blend_a, rcas_sharp,
-        taps[1], taps[2], taps[3], taps[4], eff_conf, cur_nx, cur_ny, cur_z,
+        cur_r, cur_g, cur_b, chr, chg, chb, blend_a,
+        eff_conf, cur_nx, cur_ny, cur_z,
         vel_u, vel_v,
     )
     return s.finish()
@@ -738,24 +738,8 @@ def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy
     var fin_r = tr_k * inv_k
     var fin_g = tg_k * inv_k
     var fin_b = tb_k * inv_k
-
-    # RCAS sharpening clamped to 5-tap neighborhood
-    var rcas_sharp = max(Float32(0.0), min(Float32(1.0), fr.sharp))
-    if rcas_sharp > Float32(0.001):
-        var r_mn = min(fin_r, min(min(c_l[0], c_r[0]), min(c_t[0], c_b[0])))
-        var r_mx = max(fin_r, max(max(c_l[0], c_r[0]), max(c_t[0], c_b[0])))
-        var g_mn = min(fin_g, min(min(c_l[1], c_r[1]), min(c_t[1], c_b[1])))
-        var g_mx = max(fin_g, max(max(c_l[1], c_r[1]), max(c_t[1], c_b[1])))
-        var b_mn = min(fin_b, min(min(c_l[2], c_r[2]), min(c_t[2], c_b[2])))
-        var b_mx = max(fin_b, max(max(c_l[2], c_r[2]), max(c_t[2], c_b[2])))
-        var l_mn = r_mn * Float32(0.25) + g_mn * Float32(0.5) + b_mn * Float32(0.25)
-        var l_mx = r_mx * Float32(0.25) + g_mx * Float32(0.5) + b_mx * Float32(0.25)
-        var peak_w = max(Float32(0.0), min(Float32(0.25), l_mn / max(Float32(1e-4), l_mx * Float32(4.0)))) * rcas_sharp
-        var w_neg = -peak_w
-        var inv_w_rcas = Float32(1.0) / max(Float32(0.1), w_neg * Float32(4.0) + Float32(1.0))
-        fin_r = max(r_mn, min(r_mx, ((c_l[0] + c_r[0] + c_t[0] + c_b[0]) * w_neg + fin_r) * inv_w_rcas))
-        fin_g = max(g_mn, min(g_mx, ((c_l[1] + c_r[1] + c_t[1] + c_b[1]) * w_neg + fin_g) * inv_w_rcas))
-        fin_b = max(b_mn, min(b_mx, ((c_l[2] + c_r[2] + c_t[2] + c_b[2]) * w_neg + fin_b) * inv_w_rcas))
+    # Output-res RCAS runs in dedicated post-resolve `aaa_tsr_v4_rcas_pass_shader` (#007),
+    # so the resolve output in `tsr4_hist` + `b_hdr` before RCAS is unsharpened converged RGB.
     return (fin_r, fin_g, fin_b)
 
 

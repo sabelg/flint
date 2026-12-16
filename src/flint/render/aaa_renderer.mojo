@@ -617,6 +617,7 @@ from flint.render.aaa_post_tsr import (
     aaa_fxaa_upscale_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
+    aaa_tsr_v4_rcas_pass_shader,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
     halton_2_3_jitter_px,
@@ -879,6 +880,7 @@ from flint.render.aaa_pass_post import (
     record_stylized_lookdev_passes,
     record_stylized_pre_tsr_passes,
     record_tsr_v4_pack_inputs_pass,
+    record_tsr_v4_rcas_pass,
 )
 from flint.render.sketch_effects import (
     FlookLookdevProfile,
@@ -1952,10 +1954,12 @@ struct FlintAaaVulkanRenderer(Movable):
     var tsr4_lock_b: VulkanImage
     var pipe_tsr4_pack: Int
     var pipe_tsr4_resolve: Int
+    var pipe_tsr4_rcas: Int
     var pipe_fxaa_fallback: Int
     var tsr4_parity: Int
     var tsr4_history_valid: Bool
     var tsr4_frames_executed: Int
+    var tsr4_rcas_frames_executed: Int
     var pipe_motion_blur: Int
     var pipe_display_tonemap: Int
     var pipe_display_tonemap_direct: Int
@@ -2691,10 +2695,12 @@ struct FlintAaaVulkanRenderer(Movable):
         self.tsr4_lock_b = VulkanImage()
         self.pipe_tsr4_pack = 0
         self.pipe_tsr4_resolve = 0
+        self.pipe_tsr4_rcas = 0
         self.pipe_fxaa_fallback = 0
         self.tsr4_parity = 0
         self.tsr4_history_valid = False
         self.tsr4_frames_executed = 0
+        self.tsr4_rcas_frames_executed = 0
         self.pipe_motion_blur = 0
         self.pipe_display_tonemap = 0
         self.pipe_display_tonemap_direct = 0
@@ -6549,6 +6555,23 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.sota_ml_up.record_post_capture(
                         self.vk, cmd_slot, self.buf_hdr_out, ctx.max_pix, tsr_ow, tsr_oh
                     )
+                if rcas_val > Float32(0.001) and self.pipe_tsr4_rcas != 0:
+                    record_tsr_v4_rcas_pass(
+                        self.vk,
+                        cmd_slot,
+                        self.pipe_tsr4_rcas,
+                        self.tsr4_pipe_layout,
+                        self.tsr4_desc_sets[1 + par],
+                        tsr_ow,
+                        tsr_oh,
+                        rcas_val,
+                        self.push_scratch,
+                        ctx.use_prof,
+                        ctx.next_q,
+                        ctx.q_limit,
+                        prof_pairs,
+                    )
+                    self.tsr4_rcas_frames_executed += 1
                 self.tsr4_parity = 1 - par
                 self.tsr4_history_valid = self.tsr_history_weight > Float32(0.01) and not self.furnace_white_dome
             self.tsr4_frames_executed += 1
@@ -12987,11 +13010,20 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_tsr4_resolve = self.vk.create_aaa_compute_pipeline(
                 self.tsr4_pipe_layout, aaa_tsr_v4_image_resolve_shader()
             )
+        if self.pipe_tsr4_rcas == 0:
+            self.pipe_tsr4_rcas = self.vk.create_aaa_compute_pipeline(
+                self.tsr4_pipe_layout, aaa_tsr_v4_rcas_pass_shader()
+            )
         if self.pipe_fxaa_fallback == 0:
             self.pipe_fxaa_fallback = self.vk.create_aaa_compute_pipeline(
                 self.tsr4_pipe_layout, aaa_fxaa_upscale_spatial_fallback_shader()
             )
-        if self.pipe_tsr4_pack == 0 or self.pipe_tsr4_resolve == 0 or self.pipe_fxaa_fallback == 0:
+        if (
+            self.pipe_tsr4_pack == 0
+            or self.pipe_tsr4_resolve == 0
+            or self.pipe_tsr4_rcas == 0
+            or self.pipe_fxaa_fallback == 0
+        ):
             return False
 
         var cap_w = max(self.output_w, self.render_w)
@@ -20047,6 +20079,9 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_tsr4_resolve != 0:
             self.vk.destroy_pipeline(self.pipe_tsr4_resolve)
             self.pipe_tsr4_resolve = 0
+        if self.pipe_tsr4_rcas != 0:
+            self.vk.destroy_pipeline(self.pipe_tsr4_rcas)
+            self.pipe_tsr4_rcas = 0
         if self.pipe_fxaa_fallback != 0:
             self.vk.destroy_pipeline(self.pipe_fxaa_fallback)
             self.pipe_fxaa_fallback = 0

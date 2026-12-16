@@ -6,8 +6,9 @@ Implements:
      indirect grass blades (`LOD 0`: 7-vert arched blade; `LOD 1`: 3-vert triangle blade).
   2. Coherent traveling-gust `WindFieldState` + up to `16` dynamic world-space `TrampleStamp`s
      with exact analytic current-vs-previous-frame 3D motion vectors for zero-ghosting FlintTSR v3.
-  3. Pure-Mojo SPIR-V compute culler (`foliage_cull_indirect_compute_shader`) and VisBuffer
-     procedural blade vertex shader (`foliage_visbuffer_vertex_shader`) authored with `ShaderDsl`.
+  3. Pure-Mojo SPIR-V compute culler (`foliage_cull_indirect_compute_shader`) and forward-deferred
+     procedural blade vertex/fragment shaders (`foliage_forward_vertex_shader`, `foliage_forward_fragment_shader`)
+     authored with `ShaderDsl`.
   4. Clustered normal-blended & emissive deferred decal descriptors (`DecalNormalBlendDesc`,
      `DecalClusterTable`, `eval_rnm_normal_blend`, `build_decal_cluster_table`) extending
      `GpuDecalVolume` (`material_graph.mojo`).
@@ -1175,122 +1176,6 @@ def foliage_cull_indirect_compute_shader() -> List[UInt32]:
     return dsl.finish()
 
 
-def foliage_visbuffer_vertex_shader() -> List[UInt32]:
-    """Pure-Mojo `ShaderDsl` grass blade vertex shader with non-colliding foliage bindings,
-    full 32-bit `blade_id` (no 18-bit wrap below 500K!), GPU `TrampleStamp` WPO, and coherent wind."""
-    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS, ir_only=False)
-    var b_blades = dsl.buffer[FOLIAGE_INSTANCE_WORDS](BIND_FOLIAGE_BLADES)
-    var b_visible = dsl.buffer[1](BIND_FOLIAGE_VISIBLE)
-    var b_tramples = dsl.buffer[1](BIND_FOLIAGE_TRAMPLES)
-    var b_globals = dsl.buffer[1](BIND_FOLIAGE_GLOBALS)
-
-    var raw = dsl.raw_module()
-    var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=0, flat=True)
-    var out_uv = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=1, flat=False)
-    var out_mvec = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec3, location=2, flat=False)
-
-    var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
-    var draw_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
-    var blade_id = b_visible.load_u32(draw_slot)
-    var base_w = b_blades.base_word(blade_id)
-
-    var base_pos = b_blades.load_vec3(base_w)
-    var yaw = b_blades.load_f32(base_w + UInt32(3))
-    var blade_h = b_blades.load_f32(base_w + UInt32(4))
-    var blade_w = b_blades.load_f32(base_w + UInt32(5))
-    var stiffness = b_blades.load_f32(base_w + UInt32(6))
-
-    var row_u = vtx_id >> UInt32(1)
-    var side_u = vtx_id & UInt32(1)
-    var h_frac = clamp_f(row_u.to_f32() * dsl.f32(Float32(1.0 / 3.0)), Float32(0.0), Float32(1.0))
-    var taper = dsl.f32(1.0) - h_frac * dsl.f32(0.85)
-    var is_tip = vtx_id.ge(UInt32(6))
-    var half_w = select_f(is_tip, dsl.f32(0.0), blade_w * dsl.f32(0.5) * taper)
-    var side_sign = select_f(side_u.eq(UInt32(0)), dsl.f32(-1.0), dsl.f32(1.0))
-    var local_x = side_sign * half_w
-    var local_y = blade_h * h_frac
-    var local_z = blade_h * dsl.f32(0.18) * h_frac * h_frac
-
-    var cy = cos_f(yaw)
-    var sy = sin_f(yaw)
-    var rot_x = local_x * cy - local_z * sy
-    var rot_z = local_x * sy + local_z * cy
-
-    var time_s = b_globals.load_f32(dsl.u32(123))
-    var wind_x_v = dsl.var_f32(b_globals.load_f32(dsl.u32(128)))
-    var wind_z_v = dsl.var_f32(b_globals.load_f32(dsl.u32(130)))
-    # Sample live uploaded Wind-Mirror SSBO (`ring_globals[AAA_GLOBALS_WIND_MIRROR_WORD..]`) when active!
-    var wm_en = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD)))
-    dsl.if_then(wm_en.ne(UInt32(0)))
-    var wm_ox = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 1)))
-    var wm_oz = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 2)))
-    var wm_inv = b_globals.load_f32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 3)))
-    var wm_dim_u = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 4)))
-    var wm_base = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_WIND_MIRROR_WORD + 5)))
-    var wm_dim_f = max_f(wm_dim_u.to_f32(), Float32(1.0))
-    var wm_u = clamp_f((base_pos.x() - wm_ox) * wm_inv, Float32(0.0), Float32(0.9999))
-    var wm_v = clamp_f((base_pos.z() - wm_oz) * wm_inv, Float32(0.0), Float32(0.9999))
-    var wm_gx = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_u * wm_dim_f).id))
-    var wm_gz = GpuU32(dsl.mod_addr, raw[].saturate_uint((wm_v * wm_dim_f).id))
-    var wm_pk = b_globals.load_u32(wm_base + wm_gz * wm_dim_u + wm_gx)
-    var wm_xy = raw[].unpack_f16x2(wm_pk.id)
-    wind_x_v.set(wind_x_v.get() + GpuF32(dsl.mod_addr, wm_xy[0]))
-    wind_z_v.set(wind_z_v.get() + GpuF32(dsl.mod_addr, wm_xy[1]))
-    dsl.end_if()
-    var wind_x = wind_x_v.get()
-    var wind_z = wind_z_v.get()
-    var wind_speed = sqrt_f(max_f(wind_x * wind_x + wind_z * wind_z, Float32(1e-8)))
-    var inv_ws = Float32(1.0) / wind_speed
-    var wdir_x = wind_x * inv_ws
-    var wdir_z = wind_z * inv_ws
-
-    var prev_time_s = dsl.push_f32(4)
-    var gust_strength = dsl.push_f32(5)
-    var gust_freq = dsl.push_f32(6)
-    var gust_wl = dsl.push_f32(7)
-    var turb = dsl.f32(0.28)
-
-    var trample_wpo_cur = emit_foliage_trample_wpo_dsl(dsl, b_tramples, base_pos, h_frac, table_base_word=0)
-    var trample_wpo_prev = emit_foliage_trample_wpo_dsl(
-        dsl, b_tramples, base_pos, h_frac, table_base_word=FOLIAGE_TRAMPLE_PREV_WORD_BASE
-    )
-    var wpo_cur = emit_foliage_wind_wpo_dsl(
-        dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, time_s
-    ) + trample_wpo_cur
-    var wpo_prev = emit_foliage_wind_wpo_dsl(
-        dsl, base_pos, h_frac, stiffness, wdir_x, wdir_z, wind_speed, gust_strength, gust_freq, gust_wl, turb, prev_time_s
-    ) + trample_wpo_prev
-    var mvec = wpo_cur - wpo_prev
-
-    var world_p = GpuVec3(
-        base_pos.x() + rot_x + wpo_cur.x(),
-        base_pos.y() + local_y + wpo_cur.y(),
-        base_pos.z() + rot_z + wpo_cur.z(),
-    )
-
-    var vp_off = dsl.push_u32(0)
-    var vp = b_globals.load_mat4(vp_off)
-    var clip = vp.mul_point(world_p)
-
-    var jx = dsl.push_f32(1)
-    var jy = dsl.push_f32(2)
-    var cx_jit = clip.x() + jx * clip.w()
-    var cy_jit = clip.y() + jy * clip.w()
-    raw[].write_clip_position(cx_jit.id, cy_jit.id, clip.z().id, clip.w().id)
-
-    # Full 32-bit `blade_id` in `pay0` (zero 18-bit wrap below 500K!)
-    var mat_id = dsl.push_u32(3)
-    var pay0 = blade_id
-    var pay1_base = (mat_id << UInt32(16)) | UInt32(1)
-    var u_coord = select_f(is_tip, dsl.f32(0.5), select_f(side_u.eq(UInt32(0)), dsl.f32(0.0), dsl.f32(1.0)))
-
-    emit(raw[].code, OP_STORE, out_vis[1], raw[].uvec2(pay0.id, pay1_base.id))
-    emit(raw[].code, OP_STORE, out_uv[1], raw[].vec2(u_coord.id, h_frac.id))
-    emit(raw[].code, OP_STORE, out_mvec[1], raw[].vec3(mvec.x().id, mvec.y().id, mvec.z().id))
-
-    return dsl.finish()
-
-
 def foliage_forward_vertex_shader() -> List[UInt32]:
     """Forward-deferred HDR+Depth+Velocity grass vertex shader running on `self.foliage_pipe_layout`.
     Push constants:
@@ -1455,8 +1340,9 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
 def foliage_forward_fragment_shader() -> List[UInt32]:
     """Forward-deferred grass fragment shader writing VSM-shadowed, clustered-light-shaded, species-branched
     two-sided SSS RGB, linear Z, analytic wind+trample velocity, and normal XY directly into `buf_hdr_out`
-    (`BIND_FOLIAGE_HDR_OUT`). Runs with hardware Reverse-Z early-depth against opaque VisBuffer depth (#015)."""
-    var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, ir_only=False)
+    (`BIND_FOLIAGE_HDR_OUT`). Runs with `early_depth=False` so `depth_write=True` never commits depth
+    before screen-door dither `OpKill` discard (`#015`)."""
+    var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, early_depth=False, ir_only=False)
     var b_globals = dsl.buffer[1](BIND_FOLIAGE_GLOBALS)
     var b_hdr = dsl.buffer[8](BIND_FOLIAGE_HDR_OUT)
     var b_vsm = dsl.buffer[1](BIND_FOLIAGE_VSM_TABLE)

@@ -7,6 +7,7 @@ Implements Flint Engine v3 botanical assets in 100% pure Mojo:
      - `bake_conifer_needle_sprig_512()`: resinous brown shoot + 6 sub-twigs packed with ~220 individual
        fine pine/spruce needles (`alpha = 255` on needles, `alpha = 0` between needles) + cylindrical normals.
      - `bake_palm_frond_512()`: arched golden-green rachis with 48 individual serrated V-folded leaflets.
+     - `bake_shrub_sprig_512()`: multi-stemmed shrub twig cluster bearing 56 serrated ovate shrub leaves.
      - `bake_fissured_bark_256()`: deeply furrowed longitudinal oak/pine bark ridges + mossy root crevices.
   2. Multi-seed 3D botanical trees (`build_botanical_oak`, `build_botanical_pine`, `build_botanical_palm`,
      `build_urban_ginkgo_tree`) arranging 60–84 curved 3D cross-foil sprig cards (`alpha_mode = 1`,
@@ -37,8 +38,7 @@ from flint.procedural.forest_succession import (
     PLANT_LOD_MESH,
     classify_forest_lods,
 )
-from flint.procedural.shapes import merge
-from flint.render.octa_impostor import bake_octa_impostor_atlas
+from flint.render.octa_impostor import OctaImpostorAtlas, bake_octa_impostor_atlas
 
 comptime _PI_FOL: Float32 = 3.14159265
 comptime _TAU_FOL: Float32 = 6.28318530
@@ -507,6 +507,142 @@ def bake_palm_frond_512() -> Tuple[List[UInt32], List[Vec3]]:
     # Central golden-green palm rachis spine drawn cleanly down the center
     _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 2.0, 260.0, 250.0, 6.2, 3.8, 118, 128, 54)
     _splat_woody_twig_segment(albedo, normals, DIM, 260.0, 250.0, 256.0, 496.0, 3.8, 1.4, 112, 132, 52)
+    return (albedo^, normals^)
+
+
+def _splat_shrub_leaf(
+    mut albedo: List[UInt32],
+    mut normals: List[Vec3],
+    dim: Int,
+    ax: Float32,
+    ay: Float32,
+    dir_x: Float32,
+    dir_y: Float32,
+    leaf_len: Float32,
+    leaf_wid: Float32,
+    hue_var: Float32,
+    sun_var: Float32,
+):
+    """Rasterizes a small serrated ovate shrub leaf (`alpha = 255`) with midrib, veins, and cupped normals."""
+    var side_x = -dir_y
+    var side_y = dir_x
+    var max_r = max(leaf_len, leaf_wid * Float32(0.75)) + Float32(3.0)
+    var cx = ax + dir_x * (leaf_len * Float32(0.5))
+    var cy = ay + dir_y * (leaf_len * Float32(0.5))
+    var x0 = max(2, Int(cx - max_r))
+    var x1 = min(dim - 3, Int(cx + max_r) + 1)
+    var y0 = max(2, Int(cy - max_r))
+    var y1 = min(dim - 3, Int(cy + max_r) + 1)
+    var inv_l = Float32(1.0) / max(Float32(6.0), leaf_len)
+    var half_w_base = leaf_wid * Float32(0.5)
+
+    for py in range(y0, y1 + 1):
+        var fy = Float32(py) + Float32(0.5) - ay
+        for px in range(x0, x1 + 1):
+            var fx = Float32(px) + Float32(0.5) - ax
+            var lv = (fx * dir_x + fy * dir_y) * inv_l
+            if lv < Float32(0.0) or lv > Float32(1.0):
+                continue
+            var lu = fx * side_x + fy * side_y
+            # Ovate envelope (widest at lv ~ 0.38, tapered tip) with fine botanical margin serration
+            var env = sin(sqrt(lv) * _PI_FOL) * (Float32(1.08) - Float32(0.22) * lv)
+            var serrate = Float32(1.0) + Float32(0.09) * sin(lv * Float32(28.0))
+            var hw = half_w_base * env * serrate
+            if abs(lu) <= hw and hw > Float32(0.35):
+                var across = lu / hw
+                var abs_a = abs(across)
+                var midrib = max(Float32(0.0), Float32(1.0) - abs_a * Float32(5.2))
+                var vein_p = sin((lv * Float32(6.5) - abs_a * Float32(2.2)) * _PI_FOL)
+                var vein = max(Float32(0.0), vein_p - Float32(0.70)) * Float32(2.4)
+                var dome = max(Float32(0.0), Float32(1.0) - abs_a * abs_a)
+                var shade = Float32(0.70) + sun_var * Float32(0.38) + dome * Float32(0.14) + lv * Float32(0.12)
+                var cr = Int((Float32(46.0) + hue_var * Float32(24.0) + midrib * Float32(34.0) + vein * Float32(16.0)) * shade)
+                var cg = Int((Float32(124.0) + hue_var * Float32(20.0) + midrib * Float32(28.0) + vein * Float32(14.0)) * shade)
+                var cb = Int((Float32(42.0) + hue_var * Float32(10.0) + midrib * Float32(12.0)) * shade)
+                var curl = across * Float32(0.46)
+                var rib_bump = (Float32(0.18) if across >= Float32(0.0) else Float32(-0.18)) * midrib
+                var tnx = side_x * (curl + rib_bump) + dir_x * ((lv - Float32(0.45)) * Float32(0.24))
+                var tny = -side_y * (curl + rib_bump) - dir_y * ((lv - Float32(0.45)) * Float32(0.24))
+                var tnz = sqrt(max(Float32(0.22), Float32(1.0) - tnx * tnx - tny * tny))
+                var idx = py * dim + px
+                albedo[idx] = _pack_argb_fol(255, cr, cg, cb)
+                normals[idx] = Vec3(tnx, tny, tnz).normalized()
+
+
+def bake_shrub_sprig_512() -> Tuple[List[UInt32], List[Vec3]]:
+    """Bakes a `512x512` alpha-masked multi-stemmed leafy shrub sprig (`SPECIES_FOLIAGE_SHRUB`):
+    forked woody stems bearing 56 serrated ovate shrub leaves (`alpha = 255` on twigs/leaves,
+    `alpha = 0` with solid olive edge-bleed in sky gaps) + coupled `BC5` normals (`#079`)."""
+    comptime DIM: Int = 512
+    var albedo = List[UInt32](length=DIM * DIM, fill=UInt32(0x00305E26))
+    var normals = List[Vec3](length=DIM * DIM, fill=Vec3(0.0, 0.0, 1.0))
+
+    # Multi-stemmed woody shrub cluster (central fork + 6 radiating lateral shoots)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 6.0, 256.0, 140.0, 5.2, 3.4, 96, 72, 48)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 140.0, 210.0, 385.0, 3.2, 1.4, 92, 70, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 140.0, 306.0, 392.0, 3.2, 1.4, 92, 70, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 82.0, 108.0, 252.0, 3.0, 1.3, 90, 68, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 256.0, 88.0, 404.0, 258.0, 3.0, 1.3, 90, 68, 46)
+    _splat_woody_twig_segment(albedo, normals, DIM, 224.0, 240.0, 122.0, 368.0, 2.4, 1.2, 94, 72, 48)
+    _splat_woody_twig_segment(albedo, normals, DIM, 288.0, 246.0, 390.0, 374.0, 2.4, 1.2, 94, 72, 48)
+
+    # 56 dense small serrated shrub leaves (0..27 shaded understory layer, 28..55 sunlit outer rosettes)
+    for li in range(56):
+        var upper = li >= 28
+        var branch_id = li % 7
+        var t_b = _rand01_fol(613, li * 3 + 1) * Float32(0.84) + Float32(0.12)
+        var ax: Float32
+        var ay: Float32
+        var base_ang: Float32
+
+        if branch_id == 0:
+            ax = Float32(256.0)
+            ay = Float32(36.0) + t_b * Float32(110.0)
+            base_ang = Float32(1.5707963) + (Float32(-1.05) if ((li & 1) == 0) else Float32(1.05))
+        elif branch_id == 1:
+            ax = Float32(256.0) - t_b * Float32(46.0)
+            ay = Float32(140.0) + t_b * Float32(245.0)
+            base_ang = Float32(1.76) + (_rand01_fol(613, li * 5) - Float32(0.5)) * Float32(1.45)
+        elif branch_id == 2:
+            ax = Float32(256.0) + t_b * Float32(50.0)
+            ay = Float32(140.0) + t_b * Float32(252.0)
+            base_ang = Float32(1.38) + (_rand01_fol(613, li * 7) - Float32(0.5)) * Float32(1.45)
+        elif branch_id == 3:
+            ax = Float32(256.0) - t_b * Float32(148.0)
+            ay = Float32(82.0) + t_b * Float32(170.0)
+            base_ang = Float32(2.30) + (_rand01_fol(613, li * 11) - Float32(0.5)) * Float32(1.15)
+        elif branch_id == 4:
+            ax = Float32(256.0) + t_b * Float32(148.0)
+            ay = Float32(88.0) + t_b * Float32(170.0)
+            base_ang = Float32(0.84) + (_rand01_fol(613, li * 13) - Float32(0.5)) * Float32(1.15)
+        elif branch_id == 5:
+            ax = Float32(224.0) - t_b * Float32(102.0)
+            ay = Float32(240.0) + t_b * Float32(128.0)
+            base_ang = Float32(2.15) + (_rand01_fol(613, li * 17) - Float32(0.5)) * Float32(1.10)
+        else:
+            ax = Float32(288.0) + t_b * Float32(102.0)
+            ay = Float32(246.0) + t_b * Float32(128.0)
+            base_ang = Float32(0.99) + (_rand01_fol(613, li * 19) - Float32(0.5)) * Float32(1.10)
+
+        var l_len = Float32(42.0) + _rand01_fol(613, li * 23) * Float32(26.0)
+        var l_wid = l_len * (Float32(0.54) + _rand01_fol(613, li * 29) * Float32(0.14))
+        var hue_v = _rand01_fol(613, li * 31)
+        var sun_v = (Float32(0.52) + _rand01_fol(613, li * 37) * Float32(0.48)) if upper else (_rand01_fol(613, li * 37) * Float32(0.36))
+
+        _splat_shrub_leaf(
+            albedo,
+            normals,
+            DIM,
+            ax,
+            ay,
+            cos(base_ang),
+            sin(base_ang),
+            l_len,
+            l_wid,
+            hue_v,
+            sun_v,
+        )
+
     return (albedo^, normals^)
 
 
@@ -1436,9 +1572,149 @@ def _pack_normals_to_argb(normals: List[Vec3]) -> List[UInt32]:
     return out^
 
 
+def _argb_u32_to_rgba8_bytes(argb: List[UInt32]) -> List[UInt8]:
+    """Converts packed `0xAARRGGBB` texels into `[R, G, B, A]` `UInt8` bytes for `bake_octa_impostor_atlas`."""
+    var n = len(argb)
+    var out = List[UInt8](capacity=n * 4)
+    for i in range(n):
+        var px = argb[i]
+        out.append(UInt8((px >> UInt32(16)) & UInt32(0xFF)))
+        out.append(UInt8((px >> UInt32(8)) & UInt32(0xFF)))
+        out.append(UInt8(px & UInt32(0xFF)))
+        out.append(UInt8((px >> UInt32(24)) & UInt32(0xFF)))
+    return out^
+
+
+def _compute_combined_tree_bounds(a: NativeMesh, b: NativeMesh) -> Tuple[Vec3, Vec3, Vec3]:
+    """Computes shared `(min_pt, max_pt, furthest_pt_from_center)` across trunk + leaf submeshes so
+    separate submesh `bake_octa_impostor_atlas` passes share an exact bounding sphere & projection."""
+    var has_any = False
+    var mn = Vec3()
+    var mx = Vec3()
+    var na = len(a.positions) // 3
+    for i in range(na):
+        var p = Vec3(a.positions[i * 3], a.positions[i * 3 + 1], a.positions[i * 3 + 2])
+        if not has_any:
+            mn = p; mx = p; has_any = True
+        else:
+            mn = Vec3(min(mn.x, p.x), min(mn.y, p.y), min(mn.z, p.z))
+            mx = Vec3(max(mx.x, p.x), max(mx.y, p.y), max(mx.z, p.z))
+    var nb = len(b.positions) // 3
+    for i in range(nb):
+        var p = Vec3(b.positions[i * 3], b.positions[i * 3 + 1], b.positions[i * 3 + 2])
+        if not has_any:
+            mn = p; mx = p; has_any = True
+        else:
+            mn = Vec3(min(mn.x, p.x), min(mn.y, p.y), min(mn.z, p.z))
+            mx = Vec3(max(mx.x, p.x), max(mx.y, p.y), max(mx.z, p.z))
+    if not has_any:
+        return (Vec3(), Vec3(), Vec3())
+    var center = (mn + mx) * Float32(0.5)
+    var best_d2 = Float32(-1.0)
+    var far_pt = center
+    for i in range(na):
+        var p = Vec3(a.positions[i * 3], a.positions[i * 3 + 1], a.positions[i * 3 + 2])
+        var d = p - center
+        var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+        if d2 > best_d2:
+            best_d2 = d2; far_pt = p
+    for i in range(nb):
+        var p = Vec3(b.positions[i * 3], b.positions[i * 3 + 1], b.positions[i * 3 + 2])
+        var d = p - center
+        var d2 = d.x * d.x + d.y * d.y + d.z * d.z
+        if d2 > best_d2:
+            best_d2 = d2; far_pt = p
+    return (mn, mx, far_pt)
+
+
+def _append_anchor_bounds_verts(mut mesh: NativeMesh, mn: Vec3, mx: Vec3, far_pt: Vec3):
+    """Appends 3 unindexed anchor vertices (`mn`, `mx`, `far_pt`) so `bake_octa_impostor_atlas` computes
+    the exact shared combined `(center, radius)` without altering any rasterized triangle."""
+    var nv = len(mesh.positions) // 3
+    if nv == 0:
+        return
+    var has_nrm = len(mesh.normals) >= nv * 3
+    var has_uv = len(mesh.texcoords) >= nv * 2
+    var has_col = len(mesh.colors) >= nv * 4
+    var has_tan = len(mesh.tangents) >= nv * 4
+    var pts = [mn, mx, far_pt]
+    for k in range(3):
+        mesh.positions.append(pts[k].x)
+        mesh.positions.append(pts[k].y)
+        mesh.positions.append(pts[k].z)
+        if has_nrm:
+            mesh.normals.append(Float32(0.0))
+            mesh.normals.append(Float32(1.0))
+            mesh.normals.append(Float32(0.0))
+        if has_uv:
+            mesh.texcoords.append(Float32(0.0))
+            mesh.texcoords.append(Float32(0.0))
+        if has_col:
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+            mesh.colors.append(UInt8(255))
+        if has_tan:
+            mesh.tangents.append(Float32(1.0))
+            mesh.tangents.append(Float32(0.0))
+            mesh.tangents.append(Float32(0.0))
+            mesh.tangents.append(Float32(1.0))
+
+
+def _composite_octa_impostor_atlases(
+    trunk_octa: OctaImpostorAtlas, leaf_octa: OctaImpostorAtlas
+) -> OctaImpostorAtlas:
+    """Depth-composites separately baked bark `trunk_octa` and alpha-cutout sprig `leaf_octa` sharing
+    the same `(grid_n, cell_res, center, radius)` into one unified `OctaImpostorAtlas` (`#079`)."""
+    var out = OctaImpostorAtlas(leaf_octa.name, leaf_octa.grid_n, leaf_octa.cell_res)
+    out.radius = leaf_octa.radius
+    out.center = leaf_octa.center
+    var n_px = out.atlas_dim * out.atlas_dim
+    var cov_count = 0
+    for i in range(n_px):
+        var dc_t = trunk_octa.depth_cov[i]
+        var dc_l = leaf_octa.depth_cov[i]
+        var cov_t = ((dc_t >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128)
+        var cov_l = ((dc_l >> UInt32(24)) & UInt32(0xFF)) >= UInt32(128)
+        if cov_t and cov_l:
+            cov_count += 1
+            var d_t = (dc_t >> UInt32(16)) & UInt32(0xFF)
+            var d_l = (dc_l >> UInt32(16)) & UInt32(0xFF)
+            if d_t <= d_l:
+                out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+                out.normal_spread[i] = trunk_octa.normal_spread[i]
+                out.depth_cov[i] = dc_t
+            else:
+                out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+                out.normal_spread[i] = leaf_octa.normal_spread[i]
+                out.depth_cov[i] = dc_l
+        elif cov_t:
+            cov_count += 1
+            out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+            out.normal_spread[i] = trunk_octa.normal_spread[i]
+            out.depth_cov[i] = dc_t
+        elif cov_l:
+            cov_count += 1
+            out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+            out.normal_spread[i] = leaf_octa.normal_spread[i]
+            out.depth_cov[i] = dc_l
+        else:
+            # Dilated border texel: preserve valid edge-bleed color & normal with zero coverage alpha
+            if leaf_octa.albedo_ao[i] != UInt32(0) or leaf_octa.normal_spread[i] != UInt32(0):
+                out.albedo_ao[i] = leaf_octa.albedo_ao[i]
+                out.normal_spread[i] = leaf_octa.normal_spread[i]
+                out.depth_cov[i] = dc_l
+            elif trunk_octa.albedo_ao[i] != UInt32(0) or trunk_octa.normal_spread[i] != UInt32(0):
+                out.albedo_ao[i] = trunk_octa.albedo_ao[i]
+                out.normal_spread[i] = trunk_octa.normal_spread[i]
+                out.depth_cov[i] = dc_t
+    out.covered_texels = cov_count
+    return out^
+
+
 struct SpeciesAssetCache(Copyable, Movable):
     """Deduplicated cache of age-binned botanical species meshes, species-matched 512x512 sprig /
-    256x256 bark albedo + tangent-normal atlases, and octahedral impostor sheets."""
+    256x256 bark albedo + tangent-normal atlases, and separate-submesh octahedral impostor sheets."""
     var assets: List[SpeciesAgeAsset]
     var bark_rgba_256: List[UInt32]
     var bark_normals_256: List[Vec3]
@@ -1452,6 +1728,19 @@ struct SpeciesAssetCache(Copyable, Movable):
     var palm_sprig_rgba_512: List[UInt32]
     var palm_sprig_normals_512: List[Vec3]
     var palm_sprig_normal_rgba_512: List[UInt32]
+    var shrub_sprig_rgba_512: List[UInt32]
+    var shrub_sprig_normals_512: List[Vec3]
+    var shrub_sprig_normal_rgba_512: List[UInt32]
+    var bark_albedo_u8_256: List[UInt8]
+    var bark_normal_u8_256: List[UInt8]
+    var oak_albedo_u8_512: List[UInt8]
+    var oak_normal_u8_512: List[UInt8]
+    var conifer_albedo_u8_512: List[UInt8]
+    var conifer_normal_u8_512: List[UInt8]
+    var palm_albedo_u8_512: List[UInt8]
+    var palm_normal_u8_512: List[UInt8]
+    var shrub_albedo_u8_512: List[UInt8]
+    var shrub_normal_u8_512: List[UInt8]
     var atlases_baked: Bool
 
     def __init__(out self):
@@ -1468,6 +1757,19 @@ struct SpeciesAssetCache(Copyable, Movable):
         self.palm_sprig_rgba_512 = List[UInt32]()
         self.palm_sprig_normals_512 = List[Vec3]()
         self.palm_sprig_normal_rgba_512 = List[UInt32]()
+        self.shrub_sprig_rgba_512 = List[UInt32]()
+        self.shrub_sprig_normals_512 = List[Vec3]()
+        self.shrub_sprig_normal_rgba_512 = List[UInt32]()
+        self.bark_albedo_u8_256 = List[UInt8]()
+        self.bark_normal_u8_256 = List[UInt8]()
+        self.oak_albedo_u8_512 = List[UInt8]()
+        self.oak_normal_u8_512 = List[UInt8]()
+        self.conifer_albedo_u8_512 = List[UInt8]()
+        self.conifer_normal_u8_512 = List[UInt8]()
+        self.palm_albedo_u8_512 = List[UInt8]()
+        self.palm_normal_u8_512 = List[UInt8]()
+        self.shrub_albedo_u8_512 = List[UInt8]()
+        self.shrub_normal_u8_512 = List[UInt8]()
         self.atlases_baked = False
 
     def __init__(out self, *, copy: Self):
@@ -1484,28 +1786,60 @@ struct SpeciesAssetCache(Copyable, Movable):
         self.palm_sprig_rgba_512 = copy.palm_sprig_rgba_512.copy()
         self.palm_sprig_normals_512 = copy.palm_sprig_normals_512.copy()
         self.palm_sprig_normal_rgba_512 = copy.palm_sprig_normal_rgba_512.copy()
+        self.shrub_sprig_rgba_512 = copy.shrub_sprig_rgba_512.copy()
+        self.shrub_sprig_normals_512 = copy.shrub_sprig_normals_512.copy()
+        self.shrub_sprig_normal_rgba_512 = copy.shrub_sprig_normal_rgba_512.copy()
+        self.bark_albedo_u8_256 = copy.bark_albedo_u8_256.copy()
+        self.bark_normal_u8_256 = copy.bark_normal_u8_256.copy()
+        self.oak_albedo_u8_512 = copy.oak_albedo_u8_512.copy()
+        self.oak_normal_u8_512 = copy.oak_normal_u8_512.copy()
+        self.conifer_albedo_u8_512 = copy.conifer_albedo_u8_512.copy()
+        self.conifer_normal_u8_512 = copy.conifer_normal_u8_512.copy()
+        self.palm_albedo_u8_512 = copy.palm_albedo_u8_512.copy()
+        self.palm_normal_u8_512 = copy.palm_normal_u8_512.copy()
+        self.shrub_albedo_u8_512 = copy.shrub_albedo_u8_512.copy()
+        self.shrub_normal_u8_512 = copy.shrub_normal_u8_512.copy()
         self.atlases_baked = copy.atlases_baked
 
     def ensure_species_atlases(mut self):
-        """Lazily bakes species-matched 512x512 sprig & 256x256 bark albedo + normal atlases once for GPU upload."""
+        """Lazily bakes species-matched 512x512 sprig (oak, conifer, palm, shrub) & 256x256 bark
+        albedo + normal atlases once for GPU upload and alpha-cutout octahedral impostor baking."""
         if self.atlases_baked:
             return
         var b = bake_fissured_bark_256()
         self.bark_rgba_256 = b[0].copy()
         self.bark_normals_256 = b[1].copy()
         self.bark_normal_rgba_256 = _pack_normals_to_argb(self.bark_normals_256)
+        self.bark_albedo_u8_256 = _argb_u32_to_rgba8_bytes(self.bark_rgba_256)
+        self.bark_normal_u8_256 = _argb_u32_to_rgba8_bytes(self.bark_normal_rgba_256)
+
         var o = bake_oak_leaf_sprig_512()
         self.oak_sprig_rgba_512 = o[0].copy()
         self.oak_sprig_normals_512 = o[1].copy()
         self.oak_sprig_normal_rgba_512 = _pack_normals_to_argb(self.oak_sprig_normals_512)
+        self.oak_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.oak_sprig_rgba_512)
+        self.oak_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.oak_sprig_normal_rgba_512)
+
         var c = bake_conifer_needle_sprig_512()
         self.conifer_sprig_rgba_512 = c[0].copy()
         self.conifer_sprig_normals_512 = c[1].copy()
         self.conifer_sprig_normal_rgba_512 = _pack_normals_to_argb(self.conifer_sprig_normals_512)
+        self.conifer_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.conifer_sprig_rgba_512)
+        self.conifer_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.conifer_sprig_normal_rgba_512)
+
         var p = bake_palm_frond_512()
         self.palm_sprig_rgba_512 = p[0].copy()
         self.palm_sprig_normals_512 = p[1].copy()
         self.palm_sprig_normal_rgba_512 = _pack_normals_to_argb(self.palm_sprig_normals_512)
+        self.palm_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.palm_sprig_rgba_512)
+        self.palm_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.palm_sprig_normal_rgba_512)
+
+        var sh = bake_shrub_sprig_512()
+        self.shrub_sprig_rgba_512 = sh[0].copy()
+        self.shrub_sprig_normals_512 = sh[1].copy()
+        self.shrub_sprig_normal_rgba_512 = _pack_normals_to_argb(self.shrub_sprig_normals_512)
+        self.shrub_albedo_u8_512 = _argb_u32_to_rgba8_bytes(self.shrub_sprig_rgba_512)
+        self.shrub_normal_u8_512 = _argb_u32_to_rgba8_bytes(self.shrub_sprig_normal_rgba_512)
         self.atlases_baked = True
 
     def get_or_build(
@@ -1529,6 +1863,7 @@ struct SpeciesAssetCache(Copyable, Movable):
                 and self.assets[i].impostor_cell_res == eff_cell_res
             ):
                 return i
+        self.ensure_species_atlases()
         var prof = species_profile_for_biome_role(biome_name, species_role)
         var pair = build_species_foliage_tree(
             prof,
@@ -1543,19 +1878,154 @@ struct SpeciesAssetCache(Copyable, Movable):
         asset.foliage_style = prof.foliage_style
         asset.trunk_mesh = pair[0].copy()
         asset.leaf_mesh = pair[1].copy()
-        var imp_parts = List[NativeMesh](capacity=2)
-        if asset.trunk_mesh.triangle_count() > 0:
-            imp_parts.append(asset.trunk_mesh.copy())
-        if asset.leaf_mesh.triangle_count() > 0:
-            imp_parts.append(asset.leaf_mesh.copy())
-        var combined_tree = merge(imp_parts) if len(imp_parts) > 0 else NativeMesh()
-        var octa = bake_octa_impostor_atlas(
-            combined_tree,
-            grid_n=eff_grid_n,
-            cell_res=eff_cell_res,
-            name=biome_name + "_r" + String(species_role) + "_a" + String(ab),
-            base_color=prof.leaf_outer_color,
-        )
+
+        var imp_name = biome_name + "_r" + String(species_role) + "_a" + String(ab)
+        var has_trunk = asset.trunk_mesh.triangle_count() > 0
+        var has_leaf = asset.leaf_mesh.triangle_count() > 0
+        var bounds = _compute_combined_tree_bounds(asset.trunk_mesh, asset.leaf_mesh)
+        var neutral_col = Vec3(1.0, 1.0, 1.0)
+
+        var octa: OctaImpostorAtlas
+        if has_trunk and has_leaf:
+            var trunk_bake = asset.trunk_mesh.copy()
+            _append_anchor_bounds_verts(trunk_bake, bounds[0], bounds[1], bounds[2])
+            var trunk_octa = bake_octa_impostor_atlas(
+                trunk_bake,
+                grid_n=eff_grid_n,
+                cell_res=eff_cell_res,
+                name=imp_name + "_trunk",
+                base_color=neutral_col,
+                albedo_atlas_rgba=self.bark_albedo_u8_256,
+                atlas_w=256,
+                atlas_h=256,
+                alpha_cutoff=Float32(0.0),
+                normal_atlas_rgba=self.bark_normal_u8_256,
+            )
+            var leaf_bake = asset.leaf_mesh.copy()
+            _append_anchor_bounds_verts(leaf_bake, bounds[0], bounds[1], bounds[2])
+            var leaf_octa: OctaImpostorAtlas
+            if prof.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.conifer_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.conifer_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_PALM:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.palm_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.palm_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_SHRUB:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.shrub_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.shrub_normal_u8_512,
+                )
+            else:
+                leaf_octa = bake_octa_impostor_atlas(
+                    leaf_bake,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.oak_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.oak_normal_u8_512,
+                )
+            octa = _composite_octa_impostor_atlases(trunk_octa, leaf_octa)
+        elif has_trunk:
+            octa = bake_octa_impostor_atlas(
+                asset.trunk_mesh,
+                grid_n=eff_grid_n,
+                cell_res=eff_cell_res,
+                name=imp_name,
+                base_color=neutral_col,
+                albedo_atlas_rgba=self.bark_albedo_u8_256,
+                atlas_w=256,
+                atlas_h=256,
+                alpha_cutoff=Float32(0.0),
+                normal_atlas_rgba=self.bark_normal_u8_256,
+            )
+        elif has_leaf:
+            if prof.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.conifer_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.conifer_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_PALM:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.palm_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.palm_normal_u8_512,
+                )
+            elif prof.foliage_style == SPECIES_FOLIAGE_SHRUB:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.shrub_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.shrub_normal_u8_512,
+                )
+            else:
+                octa = bake_octa_impostor_atlas(
+                    asset.leaf_mesh,
+                    grid_n=eff_grid_n,
+                    cell_res=eff_cell_res,
+                    name=imp_name,
+                    base_color=neutral_col,
+                    albedo_atlas_rgba=self.oak_albedo_u8_512,
+                    atlas_w=512,
+                    atlas_h=512,
+                    alpha_cutoff=Float32(0.35),
+                    normal_atlas_rgba=self.oak_normal_u8_512,
+                )
+        else:
+            octa = OctaImpostorAtlas(imp_name, eff_grid_n, eff_cell_res)
+
         asset.impostor_dim = octa.atlas_dim
         asset.impostor_grid_n = octa.grid_n
         asset.impostor_cell_res = octa.cell_res

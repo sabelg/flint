@@ -2503,11 +2503,6 @@ def emit_tsr4_karis_rcas_store_spv(
     chg: UInt32,
     chb: UInt32,
     blend_a: UInt32,
-    rcas_sharp: UInt32,
-    c_l: UInt32,
-    c_r: UInt32,
-    c_t: UInt32,
-    c_b: UInt32,
     eff_conf: UInt32,
     cur_nx: UInt32,
     cur_ny: UInt32,
@@ -2515,8 +2510,10 @@ def emit_tsr4_karis_rcas_store_spv(
     cur_vx: UInt32 = 0,
     cur_vy: UInt32 = 0,
 ):
-    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend, 5-tap RCAS sharpening, and full 8-word
-    `img_out`/`img_lock`/`b_hdr[0..7]` (RGB, linear depth, velocity, oct normal) writeback (#007)."""
+    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend and full 8-word unsharpened
+    `img_out`/`img_lock`/`b_hdr[0..7]` (RGB, linear depth, velocity, oct normal) writeback (#007).
+    RCAS sharpening is split into the dedicated output-res `aaa_tsr_v4_rcas_pass_shader` pass so
+    `img_out` (`tsr4_hist`) always holds unsharpened converged temporal RGB with zero feedback ringing."""
     var cur_l = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
     var hist_l = s.fma(chr, s.float(0.2126), s.fma(chg, s.float(0.7152), s.fmul(chb, s.float(0.0722))))
     var kc = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), cur_l)))
@@ -2528,17 +2525,82 @@ def emit_tsr4_karis_rcas_store_spv(
     var out_lk = s.fma(tr_k, s.float(0.2126), s.fma(tg_k, s.float(0.7152), s.fmul(tb_k, s.float(0.0722))))
     var inv_k = s.fdiv(s.float(1.0), s.nmax(s.float(0.01), s.fsub(s.float(1.0), out_lk)))
 
-    var fin_r_v = s.fvar(s.fmul(tr_k, inv_k))
-    var fin_g_v = s.fvar(s.fmul(tg_k, inv_k))
-    var fin_b_v = s.fvar(s.fmul(tb_k, inv_k))
+    var fin_r = s.fmul(tr_k, inv_k)
+    var fin_g = s.fmul(tg_k, inv_k)
+    var fin_b = s.fmul(tb_k, inv_k)
+    var coord = s.uvec2(dx, dy)
+    s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
+    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
+    var out_vx = cur_vx if cur_vx != 0 else s.float(0.0)
+    var out_vy = cur_vy if cur_vy != 0 else s.float(0.0)
+    var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, fin_r)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), out_vx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), out_vy)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
 
-    var lr = s.extract_f(c_l, 0); var lg = s.extract_f(c_l, 1); var lb = s.extract_f(c_l, 2)
-    var rr = s.extract_f(c_r, 0); var rg = s.extract_f(c_r, 1); var rb = s.extract_f(c_r, 2)
-    var tr = s.extract_f(c_t, 0); var tg = s.extract_f(c_t, 1); var tb = s.extract_f(c_t, 2)
-    var br = s.extract_f(c_b, 0); var bg = s.extract_f(c_b, 1); var bb = s.extract_f(c_b, 2)
+
+def aaa_tsr_v4_rcas_pass_shader() -> List[UInt32]:
+    """Dedicated Output-Res Post-Resolve RCAS Sharpening Compute Shader (`group = 8 x 8`, #007).
+
+    Runs immediately after `aaa_tsr_v4_image_resolve_shader` or `sota_ml_upscale_shader`
+    when `rcas_sharp > 0.001`. Reads the 5 converged output-res neighbors `(C, L, R, T, B)`
+    from `BIND_TSR4_OUT_IMG` (`tsr4_hist` in `LAYOUT_GENERAL`, leaving temporal history
+    unsharpened with zero frame-over-frame feedback ringing) and writes contrast-adaptive
+    sharpened RGB to `b_hdr[0..2]` (`BIND_TSR4_HDR`), preserving `b_hdr[3..7]` (depth,
+    velocity, octahedral normal) untouched.
+
+    Push[0]=out_w, Push[1]=out_h, Push[2]=rcas_sharp_bits.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var img_hist = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var out_w = s.push_word(0)
+    var out_h = s.push_word(1)
+    var rcas_sharp = s.nclamp(s.push_float(2), s.float(0.0), s.float(1.0))
+    s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
+
+    var max_x = s.isub(s.umax(s.uint(1), out_w), s.uint(1))
+    var max_y = s.isub(s.umax(s.uint(1), out_h), s.uint(1))
+    var xm = s.select_u(s.ine(dx, s.uint(0)), s.isub(dx, s.uint(1)), s.uint(0))
+    var xp = s.umin(s.iadd(dx, s.uint(1)), max_x)
+    var ym = s.select_u(s.ine(dy, s.uint(0)), s.isub(dy, s.uint(1)), s.uint(0))
+    var yp = s.umin(s.iadd(dy, s.uint(1)), max_y)
+
+    var c_c = s.image_read(img_hist, s.uvec2(dx, dy))
+    var c_l = s.image_read(img_hist, s.uvec2(xm, dy))
+    var c_r = s.image_read(img_hist, s.uvec2(xp, dy))
+    var c_t = s.image_read(img_hist, s.uvec2(dx, ym))
+    var c_b = s.image_read(img_hist, s.uvec2(dx, yp))
+
+    var r_c = s.nmax(s.float(0.0), s.extract_f(c_c, 0))
+    var g_c = s.nmax(s.float(0.0), s.extract_f(c_c, 1))
+    var b_c = s.nmax(s.float(0.0), s.extract_f(c_c, 2))
+    var lr = s.nmax(s.float(0.0), s.extract_f(c_l, 0))
+    var lg = s.nmax(s.float(0.0), s.extract_f(c_l, 1))
+    var lb = s.nmax(s.float(0.0), s.extract_f(c_l, 2))
+    var rr = s.nmax(s.float(0.0), s.extract_f(c_r, 0))
+    var rg = s.nmax(s.float(0.0), s.extract_f(c_r, 1))
+    var rb = s.nmax(s.float(0.0), s.extract_f(c_r, 2))
+    var tr = s.nmax(s.float(0.0), s.extract_f(c_t, 0))
+    var tg = s.nmax(s.float(0.0), s.extract_f(c_t, 1))
+    var tb = s.nmax(s.float(0.0), s.extract_f(c_t, 2))
+    var br = s.nmax(s.float(0.0), s.extract_f(c_b, 0))
+    var bg = s.nmax(s.float(0.0), s.extract_f(c_b, 1))
+    var bb = s.nmax(s.float(0.0), s.extract_f(c_b, 2))
+
+    var fin_r_v = s.fvar(r_c)
+    var fin_g_v = s.fvar(g_c)
+    var fin_b_v = s.fvar(b_c)
 
     s.begin_if(s.fgt(rcas_sharp, s.float(0.001)))
-    var r_c = s.load_f(fin_r_v); var g_c = s.load_f(fin_g_v); var b_c = s.load_f(fin_b_v)
     var r_mn = s.nmin(r_c, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
     var r_mx = s.nmax(r_c, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
     var g_mn = s.nmin(g_c, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
@@ -2559,23 +2621,11 @@ def emit_tsr4_karis_rcas_store_spv(
     s.store(fin_b_v, s.nclamp(s.fmul(s.fma(sum_nb, w_neg, b_c), inv_w_rcas), b_mn, b_mx))
     s.end_if()
 
-    var fin_r = s.load_f(fin_r_v)
-    var fin_g = s.load_f(fin_g_v)
-    var fin_b = s.load_f(fin_b_v)
-    var coord = s.uvec2(dx, dy)
-    s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
-    s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
-    var out_vx = cur_vx if cur_vx != 0 else s.float(0.0)
-    var out_vy = cur_vy if cur_vy != 0 else s.float(0.0)
     var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
-    s.store_float(b_hdr, out_hb, fin_r)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), out_vx)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), out_vy)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
+    s.store_float(b_hdr, out_hb, s.load_f(fin_r_v))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), s.load_f(fin_g_v))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), s.load_f(fin_b_v))
+    return s.finish()
 
 
 def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
@@ -2624,7 +2674,6 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var jit_x_px = s.push_float(7)
     var jit_y_px = s.push_float(8)
     var raw_gamma = s.push_float(9)
-    var rcas_sharp = s.nclamp(s.push_float(10), s.float(0.0), s.float(1.0))
     var var_gamma = s.select_f(s.fgt(raw_gamma, s.float(0.01)), s.nclamp(raw_gamma, s.float(0.5), s.float(2.5)), s.float(1.0))
     s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
 
@@ -2707,13 +2756,24 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
         s.fdiv(var_gamma, s.fma(s.nmin(vel_px, s.float(8.0)), s.float(0.18), s.float(1.0))),
     )
 
-    # 3x3 YCoCg variance AABB clipping (`[mu - eff_gamma*sigma, mu + eff_gamma*sigma]`)
+    # 3x3 Ray-to-AABB YCoCg variance clipping from neighborhood mean `mu` toward history `h` (#007)
     var hy_c = s.fma(hr, s.float(0.25), s.fma(hg, s.float(0.5), s.fmul(hb, s.float(0.25))))
     var hco_c = s.fsub(s.fmul(hr, s.float(0.5)), s.fmul(hb, s.float(0.5)))
     var hcg_c = s.fsub(s.fmul(hg, s.float(0.5)), s.fma(hr, s.float(0.25), s.fmul(hb, s.float(0.25))))
-    var cy_c = s.nclamp(hy_c, s.fsub(mu_y, s.fmul(eff_gamma, sig_y)), s.fma(eff_gamma, sig_y, mu_y))
-    var cco_c = s.nclamp(hco_c, s.fsub(mu_co, s.fmul(eff_gamma, sig_co)), s.fma(eff_gamma, sig_co, mu_co))
-    var ccg_c = s.nclamp(hcg_c, s.fsub(mu_cg, s.fmul(eff_gamma, sig_cg)), s.fma(eff_gamma, sig_cg, mu_cg))
+    var ext_y = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_y))
+    var ext_co = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_co))
+    var ext_cg = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_cg))
+    var dy_h = s.fsub(hy_c, mu_y)
+    var dco_h = s.fsub(hco_c, mu_co)
+    var dcg_h = s.fsub(hcg_c, mu_cg)
+    var r_box = s.nmax(
+        s.fdiv(s.fabs(dy_h), ext_y),
+        s.nmax(s.fdiv(s.fabs(dco_h), ext_co), s.fdiv(s.fabs(dcg_h), ext_cg)),
+    )
+    var clip_t = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), r_box))
+    var cy_c = s.fma(dy_h, clip_t, mu_y)
+    var cco_c = s.fma(dco_h, clip_t, mu_co)
+    var ccg_c = s.fma(dcg_h, clip_t, mu_cg)
     var chr_raw = s.nmax(s.float(0.0), s.fsub(s.fadd(cy_c, cco_c), ccg_c))
     var chg_raw = s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c))
     var chb_raw = s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c))
@@ -2754,8 +2814,8 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
 
     emit_tsr4_karis_rcas_store_spv(
         s, b_hdr, img_out, img_lock, dx, dy, out_w,
-        cur_r, cur_g, cur_b, chr, chg, chb, blend_a, rcas_sharp,
-        taps[1], taps[2], taps[3], taps[4], eff_conf, cur_nx, cur_ny, cur_z,
+        cur_r, cur_g, cur_b, chr, chg, chb, blend_a,
+        eff_conf, cur_nx, cur_ny, cur_z,
         vx, vy,
     )
     return s.finish()

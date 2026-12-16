@@ -60,13 +60,16 @@ struct PbrWeatherParams(Copyable, Movable):
 
 
 struct WeatheredPbrResult(Copyable, Movable):
-    """Weathered seamless PBR set plus packed RGBA8 `weather_mask` (`R=wear,G=dirt/rust,B=wet,A=moss`)."""
+    """Weathered seamless PBR set plus packed RGBA8 `weather_mask` (`R=wear,G=dirt/rust,B=wet,A=moss`).
+    `cpu_weathered = True` marks that CPU `apply_pbr_weathering` already baked weathering into `pbr`,
+    preventing double-applied GPU weathering in `make_stage_material_from_weathered_pbr` (#080)."""
     var pbr: PeriodicPbrSet
     var weather_mask: TexCanvas
     var mean_wear: Float32
     var mean_dirt_rust: Float32
     var mean_wet: Float32
     var mean_moss: Float32
+    var cpu_weathered: Bool
 
     def __init__(out self, w: Int, h: Int, material_id: String, size_m: Float32):
         self.pbr = PeriodicPbrSet(w, h, material_id, size_m)
@@ -75,6 +78,20 @@ struct WeatheredPbrResult(Copyable, Movable):
         self.mean_dirt_rust = Float32(0.0)
         self.mean_wet = Float32(0.0)
         self.mean_moss = Float32(0.0)
+        self.cpu_weathered = True
+
+
+def is_cpu_weathered_material_id(material_id: String) -> Bool:
+    """Returns `True` when `material_id` carries the `_weathered` suffix produced by CPU `apply_pbr_weathering`."""
+    comptime SUFFIX: String = "_weathered"
+    var n = material_id.byte_length()
+    var m = SUFFIX.byte_length()
+    if n < m:
+        return False
+    for i in range(m):
+        if material_id[byte=n - m + i] != SUFFIX[byte=i]:
+            return False
+    return True
 
 
 def list_weather_presets() -> List[String]:

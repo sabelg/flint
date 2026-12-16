@@ -79,6 +79,49 @@ def record_tsr_v4_pack_inputs_pass(
     )
 
 
+def record_tsr_v4_rcas_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_rcas: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    rcas_sharpness: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Records dedicated output-res post-resolve RCAS pass (`aaa_tsr_v4_rcas_pass_shader`, #007).
+    Reads converged unsharpened output-res neighbors from `BIND_TSR4_OUT_IMG` (`tsr4_hist` in
+    `LAYOUT_GENERAL`) and writes sharpened RGB into `b_hdr[0..2]` without modifying `tsr4_hist`."""
+    if pipe_rcas == 0 or rcas_sharpness <= Float32(0.001):
+        return
+    var q_rc = next_q
+    if use_prof and q_rc + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_rc, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("FlintTsrV4RcasPass"), q_rc))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), rcas_sharpness)))
+    vk.dispatch_aaa(
+        cur_slot, pipe_rcas, pipe_layout, desc_set, push_scratch, (output_w + 7) // 8, (output_h + 7) // 8
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    if use_prof and q_rc + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_rc + 1, PIPELINE_BOTTOM)
+
+
 def record_fxaa_spatial_fallback_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
