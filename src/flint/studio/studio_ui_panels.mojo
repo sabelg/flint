@@ -1753,8 +1753,9 @@ def sync_studio_profiler_timeline(
     var cpu_ms_live = studio.last_frame_cpu_ms if studio.last_frame_cpu_ms > Float32(0.0) else Float32(dt * Float32(1000.0))
     var gpu_sum = Float32(0.0)
     for pi in range(len(live_passes)):
-        gpu_sum += Float32(live_passes[pi].gpu_ms)
-    var gpu_ms_live = gpu_sum if gpu_sum > Float32(0.0) else Float32(gpu_ms)
+        if isfinite(live_passes[pi].gpu_ms) and live_passes[pi].gpu_ms > Float64(0.0):
+            gpu_sum += Float32(live_passes[pi].gpu_ms)
+    var gpu_ms_live = gpu_sum if gpu_sum > Float32(0.0) else (Float32(gpu_ms) if isfinite(gpu_ms) else Float32(0.0))
     prof.push_frame(cpu_ms_live, gpu_ms_live, live_passes, live_alias)
     if has_live_rg and ren_prof_opt:
         ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph

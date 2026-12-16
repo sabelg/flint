@@ -17,7 +17,7 @@ blackboard key, and `build_choice_tree` makes the matching tree: a selector whos
 with their own guards and cooldowns; the LLM only chooses, the tree still executes.
 """
 
-from std.math import isfinite, max
+from std.math import isfinite, max, min
 from std.time import perf_counter_ns
 from flint.ai.behavior_tree import Blackboard, BehaviorTree, BT_CMP_EQ
 from flint.assets.json import parse_json
@@ -123,14 +123,15 @@ struct NpcBrain(Movable):
         msgs.append(ChatMessage("system", self.system_prompt()))
         for m in self.history:
             msgs.append(m.copy())
-        msgs.append(ChatMessage("user", observation))
+        msgs.append(ChatMessage("user", sanitize_npc_prompt(observation, NPC_MAX_PROMPT_BYTES)))
         return msgs^
 
     def decide(mut self, mut model: LlmModel, mut tok: BpeTokenizer, tmpl: ChatTemplate, observation: String) raises -> NpcDecision:
         var t0 = perf_counter_ns()
-        var ids = tmpl.render(tok, self.prompt_messages(observation), True)
+        var safe_obs = sanitize_npc_prompt(observation, NPC_MAX_PROMPT_BYTES)
+        var ids = tmpl.render(tok, self.prompt_messages(safe_obs), True)
         var matcher = GrammarMatcher(self.grammar.copy())
-        var g = generate_constrained(model, tok, ids, self.sampler, self.max_tokens, tmpl.stops, matcher)
+        var g = generate_constrained(model, tok, ids, self.sampler, max(1, min(NPC_MAX_TOKENS_CAP, self.max_tokens)), tmpl.stops, matcher)
         var d = NpcDecision()
         d.json = g.text
         d.tokens = len(g.tokens)
@@ -146,7 +147,7 @@ struct NpcBrain(Movable):
                     d.index = i
                     d.action_id = self.actions[i].id
         if self.memory_turns > 0:
-            self.history.append(ChatMessage("user", observation))
+            self.history.append(ChatMessage("user", safe_obs))
             self.history.append(ChatMessage("assistant", g.text))
             while len(self.history) > 2 * self.memory_turns:
                 _ = self.history.pop(0)
@@ -178,6 +179,57 @@ comptime NPC_REQ_STREAMING: Int = 1
 comptime NPC_REQ_DONE: Int = 2
 comptime NPC_REQ_CANCELLED: Int = 3
 
+comptime NPC_MAX_PROMPT_BYTES: Int = 4096
+comptime NPC_MAX_TOKENS_CAP: Int = 2048
+comptime NPC_MAX_ACCUM_TEXT_BYTES: Int = 16384
+
+
+def _npc_strip_substring(s: String, needle: String) -> String:
+    var nlen = needle.byte_length()
+    var slen = s.byte_length()
+    if nlen == 0 or slen < nlen:
+        return s
+    var out = String("")
+    var i = 0
+    while i < slen:
+        var pos = s.find(needle, i)
+        if pos < 0:
+            out += String(s[byte=i:slen])
+            break
+        if pos > i:
+            out += String(s[byte=i:pos])
+        i = pos + nlen
+    return out^
+
+
+def _npc_truncate_utf8(s: String, max_bytes: Int) -> String:
+    var cap = max(0, max_bytes)
+    var slen = s.byte_length()
+    if slen <= cap:
+        return s
+    var bs = s.as_bytes()
+    var cut = cap
+    while cut > 0 and (bs[cut] & UInt8(0xC0)) == UInt8(0x80):
+        cut -= 1
+    return String(s[byte=0:cut])
+
+
+def sanitize_npc_prompt(text: String, max_bytes: Int = NPC_MAX_PROMPT_BYTES) -> String:
+    """Strips chat-template control tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `</s>`)
+    iteratively (preventing nested bypasses) and caps UTF-8 byte length safely."""
+    var cur = text
+    var changed = True
+    while changed:
+        changed = False
+        var next = _npc_strip_substring(cur, "<|im_start|>")
+        next = _npc_strip_substring(next, "<|im_end|>")
+        next = _npc_strip_substring(next, "<|eot_id|>")
+        next = _npc_strip_substring(next, "</s>")
+        if next.byte_length() != cur.byte_length():
+            changed = True
+        cur = next^
+    return _npc_truncate_utf8(cur, max_bytes)
+
 
 struct NpcPromptRequest(Copyable, Movable):
     """Single queued async NPC prompt & streamed token ring."""
@@ -189,16 +241,28 @@ struct NpcPromptRequest(Copyable, Movable):
     var tokens: List[String]
     var read_cursor: Int
     var full_text: String
+    var owner_entity_bits: UInt64
+    var ecs_owned: Bool
 
-    def __init__(out self, request_id: Int = 0, npc_id: Int = 0, prompt: String = "", max_tokens: Int = 96):
+    def __init__(
+        out self,
+        request_id: Int = 0,
+        npc_id: Int = 0,
+        prompt: String = "",
+        max_tokens: Int = 96,
+        owner_entity_bits: UInt64 = UInt64(0),
+        ecs_owned: Bool = False,
+    ):
         self.request_id = request_id
         self.npc_id = npc_id
         self.prompt = prompt
-        self.max_tokens = max_tokens
+        self.max_tokens = max(1, min(NPC_MAX_TOKENS_CAP, max_tokens))
         self.state = NPC_REQ_PENDING
         self.tokens = List[String]()
         self.read_cursor = 0
         self.full_text = String("")
+        self.owner_entity_bits = owner_entity_bits
+        self.ecs_owned = ecs_owned
 
     def __init__(out self, *, copy: Self):
         self.request_id = copy.request_id
@@ -209,6 +273,8 @@ struct NpcPromptRequest(Copyable, Movable):
         self.tokens = copy.tokens.copy()
         self.read_cursor = copy.read_cursor
         self.full_text = copy.full_text
+        self.owner_entity_bits = copy.owner_entity_bits
+        self.ecs_owned = copy.ecs_owned
 
 
 struct NpcBrainQueue(Copyable, Movable):
@@ -233,13 +299,31 @@ struct NpcBrainQueue(Copyable, Movable):
                 return i
         return -1
 
-    def submit_prompt(mut self, npc_id: Int, prompt: String, max_tokens: Int = 96) -> Int:
-        """Enqueues a non-blocking NPC prompt request and returns its monotonic `request_id` (or -1 if full)."""
+    def submit_prompt(
+        mut self,
+        npc_id: Int,
+        prompt: String,
+        max_tokens: Int = 96,
+        owner_entity_bits: UInt64 = UInt64(0),
+        ecs_owned: Bool = False,
+    ) -> Int:
+        """Enqueues a non-blocking sanitized NPC prompt request and returns its monotonic `request_id` (or -1 if full)."""
         if self.pending_count() >= self.max_queue_depth:
             return -1
         var rid = self.next_request_id
         self.next_request_id += 1
-        self.requests.append(NpcPromptRequest(rid, npc_id, prompt, max(1, max_tokens)))
+        var safe_prompt = sanitize_npc_prompt(prompt, NPC_MAX_PROMPT_BYTES)
+        var safe_max_tokens = max(1, min(NPC_MAX_TOKENS_CAP, max_tokens))
+        self.requests.append(
+            NpcPromptRequest(
+                rid,
+                npc_id,
+                safe_prompt,
+                safe_max_tokens,
+                owner_entity_bits,
+                ecs_owned,
+            )
+        )
         return rid
 
     def push_generated_token(mut self, request_id: Int, token_text: String, is_final: Bool = False) -> Bool:
@@ -251,9 +335,17 @@ struct NpcBrainQueue(Copyable, Movable):
         if req.state == NPC_REQ_CANCELLED or req.state == NPC_REQ_DONE:
             return False
         if token_text.byte_length() > 0:
-            req.tokens.append(token_text)
-            req.full_text += token_text
-        if is_final or len(req.tokens) >= req.max_tokens:
+            var remaining = NPC_MAX_ACCUM_TEXT_BYTES - req.full_text.byte_length()
+            if remaining > 0:
+                var safe_tok = _npc_truncate_utf8(token_text, remaining)
+                if safe_tok.byte_length() > 0:
+                    req.tokens.append(safe_tok)
+                    req.full_text += safe_tok
+        if (
+            is_final
+            or len(req.tokens) >= req.max_tokens
+            or req.full_text.byte_length() >= NPC_MAX_ACCUM_TEXT_BYTES
+        ):
             req.state = NPC_REQ_DONE
         else:
             req.state = NPC_REQ_STREAMING
@@ -275,11 +367,23 @@ struct NpcBrainQueue(Copyable, Movable):
         return (False, String(""), req.state == NPC_REQ_DONE)
 
     def cancel(mut self, request_id: Int) -> Bool:
-        """Cancels a pending or streaming request immediately so workers stop generating tokens."""
+        """Cancels a pending, streaming, or done-with-unpolled-tokens request immediately so workers stop
+        generating tokens and `drain_completed()` reaps it without leaking unpolled buffers."""
         var idx = self._find_idx(request_id)
         if idx < 0:
             return False
-        if self.requests[idx].state == NPC_REQ_DONE or self.requests[idx].state == NPC_REQ_CANCELLED:
+        var st = self.requests[idx].state
+        if st == NPC_REQ_CANCELLED:
+            return False
+        if st == NPC_REQ_DONE and self.requests[idx].read_cursor >= len(self.requests[idx].tokens):
+            return False
+        self.requests[idx].state = NPC_REQ_CANCELLED
+        return True
+
+    def force_cancel(mut self, request_id: Int) -> Bool:
+        """Unconditionally marks any non-cancelled request as `NPC_REQ_CANCELLED` so `drain_completed()` reaps it."""
+        var idx = self._find_idx(request_id)
+        if idx < 0 or self.requests[idx].state == NPC_REQ_CANCELLED:
             return False
         self.requests[idx].state = NPC_REQ_CANCELLED
         return True
@@ -356,8 +460,8 @@ struct NpcDialogueComponent(Component, Copyable, Movable):
         self.last_completed_text = String("")
         self.is_streaming = False
         self.cancel_requested = False
-        self.max_tokens = max(1, max_tokens)
-        self.max_tokens_per_tick = max(1, max_tokens_per_tick)
+        self.max_tokens = max(1, min(NPC_MAX_TOKENS_CAP, max_tokens))
+        self.max_tokens_per_tick = max(1, min(NPC_MAX_TOKENS_CAP, max_tokens_per_tick))
         self.cooldown_sec = max(Float32(0.0), cooldown_sec) if isfinite(cooldown_sec) else Float32(0.0)
         self.cooldown_remaining = Float32(0.0)
         self.utterances_completed = 0
@@ -381,8 +485,8 @@ struct NpcDialogueComponent(Component, Copyable, Movable):
         self.utterances_cancelled = copy.utterances_cancelled
 
     def request_dialogue(mut self, prompt: String):
-        """Queues a prompt to be submitted on the next `step_npc_dialogue_system` tick once cooldown elapses."""
-        self.pending_prompt = prompt
+        """Queues a sanitized prompt to be submitted on the next `step_npc_dialogue_system` tick once cooldown elapses."""
+        self.pending_prompt = sanitize_npc_prompt(prompt, NPC_MAX_PROMPT_BYTES)
 
     def request_cancel(mut self):
         """Signals cancellation of the active streaming dialogue request on the next system tick."""
@@ -434,6 +538,9 @@ struct NpcDialogueQueueResource(Resource, Copyable, Movable):
     def cancel(mut self, request_id: Int) -> Bool:
         return self.queue.cancel(request_id)
 
+    def force_cancel(mut self, request_id: Int) -> Bool:
+        return self.queue.force_cancel(request_id)
+
     def pending_count(self) -> Int:
         return self.queue.pending_count()
 
@@ -466,14 +573,16 @@ def _step_npc_dialogue_with_queue(
 ) -> NpcDialogueStepStats:
     var safe_dt = max(Float32(0.0), dt) if isfinite(dt) else Float32(0.0)
     var stats = NpcDialogueStepStats()
+    var visited_rids = List[Int]()
     var q_ptr = Pointer(to=brain_q)
     var st_ptr = Pointer(to=stats)
+    var vis_ptr = Pointer(to=visited_rids)
 
     def _visit_npc(e: Entity, comp_ptr: Pointer[NpcDialogueComponent, MutAnyOrigin]) capturing:
-        _ = e
         ref c = comp_ptr[unsafe_offset=0]
         ref q = q_ptr[unsafe_offset=0]
         ref st = st_ptr[unsafe_offset=0]
+        ref vis = vis_ptr[unsafe_offset=0]
 
         c.last_token = String("")
         if c.cooldown_remaining > Float32(0.0):
@@ -491,17 +600,22 @@ def _step_npc_dialogue_with_queue(
 
         # 2. Poll bounded streaming tokens for active request
         if c.active_request_id >= 0:
-            var budget = max(1, c.max_tokens_per_tick)
+            var budget = max(1, min(NPC_MAX_TOKENS_CAP, c.max_tokens_per_tick))
             for _ in range(budget):
                 var polled = q.poll_token(c.active_request_id)
                 if polled[0]:
-                    c.streamed_text += polled[1]
-                    c.last_token = polled[1]
+                    var rem_bytes = NPC_MAX_ACCUM_TEXT_BYTES - c.streamed_text.byte_length()
+                    if rem_bytes > 0:
+                        var safe_tok = _npc_truncate_utf8(polled[1], rem_bytes)
+                        c.streamed_text += safe_tok
+                        c.last_token = safe_tok
+                    else:
+                        c.last_token = String("")
                     c.is_streaming = True
                     st.tokens_polled += 1
                 if polled[2]:
                     var rstate = q.request_state(c.active_request_id)
-                    if rstate == NPC_REQ_CANCELLED:
+                    if rstate == NPC_REQ_CANCELLED or rstate < 0:
                         c.utterances_cancelled += 1
                         st.cancelled += 1
                     else:
@@ -521,12 +635,22 @@ def _step_npc_dialogue_with_queue(
             and c.pending_prompt.byte_length() > 0
             and c.cooldown_remaining <= Float32(0.0)
         ):
+            var safe_persona = sanitize_npc_prompt(c.persona, NPC_MAX_PROMPT_BYTES)
+            var safe_pending = sanitize_npc_prompt(c.pending_prompt, NPC_MAX_PROMPT_BYTES)
             var full_prompt = (
-                c.persona + "\n" + c.pending_prompt
-                if c.persona.byte_length() > 0
-                else c.pending_prompt
+                safe_persona + "\n" + safe_pending
+                if safe_persona.byte_length() > 0
+                else safe_pending
             )
-            var rid = q.submit_prompt(c.npc_id, full_prompt, c.max_tokens)
+            var ent_bits = (UInt64(e.generation) << UInt64(32)) | UInt64(e.index)
+            var safe_max_tok = max(1, min(NPC_MAX_TOKENS_CAP, c.max_tokens))
+            var rid = q.submit_prompt(
+                c.npc_id,
+                full_prompt,
+                safe_max_tok,
+                owner_entity_bits=ent_bits,
+                ecs_owned=True,
+            )
             if rid >= 0:
                 c.active_request_id = rid
                 c.pending_prompt = String("")
@@ -535,10 +659,31 @@ def _step_npc_dialogue_with_queue(
                 c.is_streaming = True
                 st.submitted += 1
 
+        if c.active_request_id >= 0:
+            vis.append(c.active_request_id)
+
     _ = world.for_each1[NpcDialogueComponent, _visit_npc]()
     _ = safe_dt
     _ = q_ptr
     _ = st_ptr
+    _ = vis_ptr
+
+    # Reap any ECS-owned requests whose owning entity was despawned or had its component detached
+    for ri in range(len(brain_q.requests)):
+        ref req = brain_q.requests[ri]
+        if not req.ecs_owned or req.state == NPC_REQ_CANCELLED:
+            continue
+        if req.state == NPC_REQ_DONE and req.read_cursor >= len(req.tokens):
+            continue
+        var alive_owner = False
+        for vi in range(len(visited_rids)):
+            if visited_rids[vi] == req.request_id:
+                alive_owner = True
+                break
+        if not alive_owner:
+            req.state = NPC_REQ_CANCELLED
+            stats.cancelled += 1
+
     _ = brain_q.drain_completed()
     return stats
 

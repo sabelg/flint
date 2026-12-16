@@ -12,7 +12,8 @@ Verifies Sprint v22-E regressions:
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import abs, sqrt
+from std.math import abs, isfinite, sqrt
+from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime
@@ -90,17 +91,20 @@ from flint.devtools.mcp_transport import (
 from flint.devtools.safe_fs import MACOS_AT_FDCWD
 from flint.ecs.world import comp_hash64
 from flint.net.kex import ed25519_public_key
+from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
-from flint.render.shader_dsl import ShaderDsl
+from flint.render.shader_dsl import ShaderDsl, validate_ir
 from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
 from flint.scene.scene import PrefabInstanceComponent
 from flint.studio.graph_inspector_panel import (
     GRAPH_ACT_COMPILE_APPLY,
     GRAPH_ACT_NODE_ADDED,
     GRAPH_ACT_NODE_DELETED,
+    GRAPH_MODE_BEHAVIOR_TREE,
     GRAPH_MODE_SHADER_IR,
     GRAPH_MODE_VFX_GRAPH,
     GraphInspectorState,
+    SafeGraphParam,
     draw_graph_inspector_panel,
 )
 from flint.studio.profiler_panel import (
@@ -676,7 +680,8 @@ def main() raises:
     test_v23d_nav_seed_no_wipeout_usda_ddc_and_delete_invalidation()
     test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming()
     test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod()
-    print("[PASS] ALL v22-E + v23-D + POD 5 + R8 v31 TESTS PASSED!")
+    test_r10_v33_zero_p0_graph_profiler_assets()
+    print("[PASS] ALL v22-E + v23-D + POD 5 + R8 v31 + R10 v33 TESTS PASSED!")
 
 
 def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
@@ -1170,7 +1175,9 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     assert_true(gi.live_compile_count >= 1)
     assert_false(gi.params_dirty)
     var ej = gi.eject_to_mojo()
-    assert_true(ej[1].find("dsl.sin(") >= 0, "Ejected Mojo source must reflect live added `sin` SSA node")
+    assert_true(ej[1].find("sin_f(") >= 0, "Ejected Mojo source must reflect live added `sin` SSA node using real `sin_f(` API")
+    assert_true(ej[1].find("dsl.sin(") < 0, "Ejected Mojo source must not emit nonexistent `dsl.sin(`")
+    assert_true(validate_ir(gi.cached_shader_ir).valid, "Rebuilt Shader IR must pass validate_ir()")
 
     # Test interactive UI buttons in draw_graph_inspector_panel (VFX tab + [+ Node] + [Compile/Apply] + [Delete])
     var ui_g = UiContext()
@@ -1305,7 +1312,7 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     assert_true(releases[0].released_vram_bytes > 0 and releases[0].new_min_mip > releases[0].released_mip)
     _ = remove_file(v_flpk)
 
-    # Mesh LOD slab streaming updates resident_lod, resident_lod_slab, slot_cpu_bytes & slot_vram_bytes
+    # Mesh LOD slab streaming updates resident_lod, resident_lod_slab & slot_cpu_bytes (no 2x CPU+VRAM double-counting when headless)
     var lod_model = NativeModel()
     lod_model.meshes.append(sphere(Float32(1.0), 16, True))
     var lod_glb = encode_native_glb(lod_model)
@@ -1318,14 +1325,186 @@ def test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod() raises:
     assert_true(msrv.meshes.is_loaded(hmesh))
     assert_true(msrv.request_mesh_lod(hmesh, 0))
     assert_true(msrv.tick() >= 1)
-    var vram_lod0 = msrv.meshes.vram_live_bytes
+    var cpu_lod0 = msrv.meshes.cpu_live_bytes
     var slab_lod0 = len(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod_slab)
-    assert_true(vram_lod0 > 0 and slab_lod0 == vram_lod0)
+    assert_equal(msrv.meshes.vram_live_bytes, 0)
+    assert_equal(msrv.meshes.live_bytes, cpu_lod0)
+    assert_true(slab_lod0 > 0)
 
     assert_true(msrv.request_mesh_lod(hmesh, 2))
     assert_true(msrv.tick() >= 1)
-    var vram_lod2 = msrv.meshes.vram_live_bytes
+    var cpu_lod2 = msrv.meshes.cpu_live_bytes
     var slab_lod2 = len(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod_slab)
     assert_true(msrv.meshes.get_ptr(hmesh).value()[unsafe_offset=0].resident_lod >= 1)
-    assert_true(slab_lod2 > 0 and vram_lod2 == slab_lod2 and vram_lod2 < vram_lod0)
+    assert_equal(msrv.meshes.vram_live_bytes, 0)
+    assert_equal(msrv.meshes.live_bytes, cpu_lod2)
+    assert_true(slab_lod2 > 0 and slab_lod2 < slab_lod0 and cpu_lod2 < cpu_lod0)
     _ = remove_file(lod_p)
+    _ = lod_dir
+
+
+def test_r10_v33_zero_p0_graph_profiler_assets() raises:
+    print("  [7/7] R10 v33: Zero-P0 Graph IR validation/VFX tab/params, Profiler empty-ring/NaN/Inf hardening & AssetServer gen-guard/no-2x-LOD...")
+    var pid = Int(external_call["getpid", Int32]())
+    var f32_nan = bitcast[DType.float32](UInt32(0x7FC00000))
+    var f32_inf = bitcast[DType.float32](UInt32(0x7F800000))
+    var f64_nan = Float64(f32_nan)
+
+    # 1. GraphInspectorState: valid SSA IR with defining input/param insts, no duplicate header nodes, no self-use,
+    #    VFX tab clear, owner_node_id preservation/shifting, NaN param guard, cycle check in load_vfx_graph
+    var sh = SurfaceShader("r10_valid_mat", _r8_test_surface_eval)
+    var ir0 = sh.compile_ir()
+    assert_true(validate_ir(ir0).valid)
+    var gi = GraphInspectorState()
+    gi.load_shader_ir(ir0)
+    # No duplicate header IR_OP_INPUT / IR_OP_PARAM_F32 visual nodes
+    var input_vis_count = 0
+    for i in range(len(gi.nodes)):
+        if gi.nodes[i].title == "input" or gi.nodes[i].title == "param_f32":
+            input_vis_count += 1
+    assert_equal(input_vis_count, 0, "load_shader_ir must not duplicate header input/param insts as extra visual nodes")
+
+    # Add an orphan op node (would have caused self-use before R10) and rebuild -> must still pass validate_ir()!
+    var orphan_gi = GraphInspectorState()
+    orphan_gi.mode = GRAPH_MODE_SHADER_IR
+    _ = orphan_gi.add_node("sin", "f32")
+    assert_true(orphan_gi.apply_edits_to_shader_ir())
+    assert_true(validate_ir(orphan_gi.cached_shader_ir).valid, "Orphan first op node must never emit self-use SSA")
+
+    # Removing visual node 0 in Shader IR mode must NOT delete ShaderParamBlock slot-0 param!
+    var params_before_del = len(gi.params)
+    assert_true(params_before_del >= 1)
+    assert_true(gi.remove_node(0))
+    assert_equal(len(gi.params), params_before_del, "remove_node in GRAPH_MODE_SHADER_IR must not match param slot against nd.id")
+
+    # Re-load Shader IR, switch to VFX tab via UI click -> must clear stale Shader IR nodes and load real 3-node VFX graph!
+    gi.load_shader_ir(ir0)
+    assert_true(len(gi.nodes) > 3)
+    var ui_tab = UiContext()
+    ui_tab.mouse_x = Float32(270.0)
+    ui_tab.mouse_y = Float32(18.0)
+    ui_tab.mouse_pressed_l = True
+    ui_tab.mouse_down_l = True
+    _ = draw_graph_inspector_panel(ui_tab, gi, RectF(0.0, 0.0, 560.0, 320.0), StudioTheme())
+    assert_equal(gi.mode, GRAPH_MODE_VFX_GRAPH)
+    assert_equal(len(gi.nodes), 3, "Switching into VFX tab from populated Shader IR must load clean 3-node VFX graph")
+    assert_equal(gi.nodes[0].title, "Spawn")
+    assert_equal(gi.nodes[1].title, "Force")
+    assert_equal(gi.nodes[2].title, "Render")
+
+    # VFX NaN/Inf param guard + cycle check in load_vfx_graph
+    gi.load_vfx_graph("CycleTest", [String("Spawn"), String("Render")], [String("vfx.spawn"), String("vfx.ribbon")], [(0, 1), (1, 0)])
+    assert_equal(len(gi.edges), 1, "load_vfx_graph must reject cyclic back-edges")
+    gi.params.append(SafeGraphParam(0, "spawn_count", f32_nan, Float32(1.0), Float32(100.0)))
+    gi.params.append(SafeGraphParam(0, "radius", f32_inf, Float32(0.1), Float32(10.0)))
+    var flvfx_safe = gi.compile_vfx_graph_to_flvfx()
+    var vfx_doc = EffectTree.from_json(flvfx_safe)
+    assert_true(validate_effect_tree(vfx_doc).valid, "compile_vfx_graph_to_flvfx must sanitize NaN/Inf params")
+
+    # BehaviorTree remove_node shifts owner_node_id > node_idx
+    var bt = BehaviorTree()
+    _ = bt.begin_sequence()
+    _ = bt.add_action(1)
+    _ = bt.add_wait(Float32(1.5))
+    bt.end_composite()
+    var bt_gi = GraphInspectorState()
+    bt_gi.load_behavior_tree(bt, BtExecutionState(), Blackboard(), "Guard")
+    assert_equal(len(bt_gi.params), 1)
+    assert_equal(bt_gi.params[0].owner_node_id, 2)  # Sequence=0, Action=1, Wait=2
+    assert_true(bt_gi.remove_node(1))
+    assert_equal(len(bt_gi.params), 1)
+    assert_equal(bt_gi.params[0].owner_node_id, 1, "remove_node in BT mode must decrement owner_node_id > node_idx")
+
+    # 2. ProfilerPanelState: empty-ring frame_at(0) safe, NaN/Inf zoom/pan/events safe, wraparound selected_frame reset,
+    #    empty historical frame respected, identify_bottleneck scans active_gpu_passes_ref()
+    var empty_prof = ProfilerPanelState()
+    assert_equal(empty_prof.frame_at(0).frame_index, 0, "Empty-ring frame_at(0) must safely return sentinel sample")
+    assert_equal(empty_prof.frame_at(-5).frame_index, 0)
+
+    var nan_prof = ProfilerPanelState()
+    nan_prof.flame_zoom = f32_nan
+    nan_prof.flame_pan_ms = f32_inf
+    var bad_evs = List[DisplayEvent]()
+    bad_evs.append(DisplayEvent(0, 0, 0, Float32(0.0), f32_nan))
+    bad_evs.append(DisplayEvent(1, 0, 0, Float32(0.1), Float32(1.2)))
+    nan_prof.set_cpu_flamegraph(bad_evs, [String("BadSpan"), String("GoodSpan")])
+    var bad_gpu = List[AaaGpuPassTiming]()
+    bad_gpu.append(AaaGpuPassTiming("BadPass", UInt64(0), f64_nan))
+    bad_gpu.append(AaaGpuPassTiming("RealPass", UInt64(1_500_000), Float64(1.5)))
+    nan_prof.push_frame(Float32(2.0), Float32(1.5), bad_gpu, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    var ui_nan = UiContext()
+    _ = draw_profiler_panel(ui_nan, nan_prof, RectF(0.0, 0.0, 500.0, 260.0), StudioTheme())
+    assert_true(isfinite(nan_prof.flame_zoom) and nan_prof.flame_zoom >= Float32(1.0) and nan_prof.flame_zoom <= Float32(64.0))
+    assert_true(isfinite(nan_prof.flame_pan_ms) and nan_prof.flame_pan_ms >= Float32(0.0))
+    assert_true(nan_prof.identify_bottleneck().find("RealPass") >= 0)
+
+    # Ring wraparound resets selected_frame == 0 to -1, and active_gpu_passes_ref / identify_bottleneck track selected frame
+    var wrap_prof = ProfilerPanelState()
+    var p_early = List[AaaGpuPassTiming]()
+    p_early.append(AaaGpuPassTiming("EarlyPass", UInt64(3_000_000), Float64(3.0)))
+    var p_late = List[AaaGpuPassTiming]()
+    p_late.append(AaaGpuPassTiming("LatePass", UInt64(1_000_000), Float64(1.0)))
+    wrap_prof.push_frame(Float32(1.0), Float32(3.0), p_early, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    for _ in range(PROF_HISTORY_CAP - 1):
+        wrap_prof.push_frame(Float32(1.0), Float32(1.0), p_late, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    wrap_prof.selected_frame = 0
+    assert_true(wrap_prof.identify_bottleneck().find("EarlyPass") >= 0, "identify_bottleneck must scan selected frame's active_gpu_passes_ref")
+    # One more push evicts logical frame 0 -> selected_frame MUST reset to -1!
+    wrap_prof.push_frame(Float32(1.0), Float32(1.0), p_late, RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0))
+    assert_equal(wrap_prof.selected_frame, -1, "Ring wraparound must reset selected_frame==0 to -1")
+
+    # 3. AssetServer: generation-mismatch upload rejected, eviction purges queued uploads & releases,
+    #    headless demotion emits zero spurious VRAM releases & drops finer queued mips, no 2x LOD double-counting
+    var tpx = List[UInt32](length=32 * 32, fill=UInt32(0xFF4499EE))
+    var tpng = encode_png(tpx, 32, 32)
+    var tm_a = AssetMeta()
+    tm_a.asset_kind = ASSET_KIND_TEXTURE
+    tm_a.generate_mips = True
+    tm_a.tail_first_mip = 3
+    var tb_a = cook_png_texture_bundle(tpng, tm_a, "tex/r10_a.png", allow_auto_pool=False)
+    var tb_b = cook_png_texture_bundle(tpng, tm_a, "tex/r10_b.png", allow_auto_pool=False)
+    assert_true(tb_a.valid and tb_b.valid)
+    var flpk_a = "/tmp/flint_r10_a_" + String(pid) + ".flpk"
+    var flpk_b = "/tmp/flint_r10_b_" + String(pid) + ".flpk"
+    assert_true(write_flpk_v3(flpk_a, tb_a.chunks))
+    assert_true(write_flpk_v3(flpk_b, tb_b.chunks))
+
+    var gsrv = AssetServer(enable_watcher=False)
+    assert_true(gsrv.mount_flpk(flpk_a))
+    assert_true(gsrv.mount_flpk(flpk_b))
+    var ha = gsrv.load_texture("tex/r10_a.png", progressive=True)
+    assert_true(gsrv.textures.is_loaded(ha))
+    var slot_a = Int(ha.slot())
+    var gen_a = ha.generation()
+    assert_true(len(gsrv.streamer.upload_queue) > 0)
+
+    # Unload ha -> eviction hook must purge queued uploads for slot_a immediately!
+    assert_true(gsrv.textures.unload(ha))
+    assert_equal(len(gsrv.streamer.upload_queue), 0, "Evicting texture slot must purge queued uploads for that slot")
+
+    # Load hb into recycled slot_a (bumped generation!), manually inject stale gen_a upload -> tick() MUST reject it!
+    var hb = gsrv.load_texture("tex/r10_b.png", progressive=True)
+    assert_equal(Int(hb.slot()), slot_a)
+    assert_true(hb.generation() != gen_a)
+    gsrv.streamer.upload_queue.clear()
+    gsrv.queued_upload_gens.clear()
+    gsrv.streamer.enqueue_mip_upload(slot_a, 0, 1024, priority=5, is_mesh_lod=False)
+    gsrv._record_upload_gen(slot_a, 0, False, gen_a)  # stale generation!
+    var stale_work = gsrv.tick()
+    assert_equal(stale_work, 0, "tick() must reject mip upload whose generation mismatches current slot generation")
+    assert_equal(gsrv.textures.get_ptr(hb).value()[unsafe_offset=0].resident_min_mip, 3)
+
+    # Headless demotion (slot_vram_bytes == 0 and bindless_idx == -1) must NOT leak PendingVramMipRelease
+    # and must raise requested_min_mip + drop finer queued uploads
+    gsrv.request_texture_mips(hb, 0)
+    for _ in range(8):
+        _ = gsrv.tick()
+    assert_equal(gsrv.textures.get_ptr(hb).value()[unsafe_offset=0].resident_min_mip, 0)
+    gsrv.streamer.enqueue_mip_upload(slot_a, 0, 1024, priority=1, is_mesh_lod=False)
+    var n_hdem = gsrv.demote_referenced_mips_under_pressure(target_max_bytes=1)
+    assert_true(n_hdem >= 1)
+    assert_equal(gsrv.pending_vram_mip_release_count(), 0, "Headless CPU-only demotion must not enqueue spurious VRAM releases")
+    assert_true(gsrv.streamer.requested_min_mip[slot_a] >= gsrv.textures.get_ptr(hb).value()[unsafe_offset=0].resident_min_mip)
+    assert_equal(len(gsrv.streamer.upload_queue), 0, "Demotion must drop finer queued mip uploads < new_min_mip")
+    _ = remove_file(flpk_a)
+    _ = remove_file(flpk_b)

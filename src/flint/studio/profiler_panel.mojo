@@ -46,8 +46,9 @@ def _prof_fmt_1dp(v: Float32) -> String:
 
 
 def _prof_fmt_2dp(v: Float64) -> String:
-    var neg = v < 0.0
-    var av = -v if neg else v
+    var clamped = v if isfinite(v) else Float64(0.0)
+    var neg = clamped < 0.0
+    var av = -clamped if neg else clamped
     var scaled = Int(av * 100.0 + 0.5)
     var frac = scaled % 100
     var fs = ("0" + String(frac)) if frac < 10 else String(frac)
@@ -143,6 +144,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     var flame_pan_ms: Float32
     var is_panning_flame: Bool
     var hovered_span_tooltip: String
+    var _empty_sample: ProfilerFrameSample
 
     def __init__(out self):
         self.frames = List[ProfilerFrameSample](capacity=PROF_HISTORY_CAP)
@@ -169,6 +171,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         self.flame_pan_ms = Float32(0.0)
         self.is_panning_flame = False
         self.hovered_span_tooltip = String("")
+        self._empty_sample = ProfilerFrameSample()
 
     def __init__(out self, *, copy: Self):
         self.frames = copy.frames.copy()
@@ -195,6 +198,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         self.flame_pan_ms = copy.flame_pan_ms
         self.is_panning_flame = copy.is_panning_flame
         self.hovered_span_tooltip = copy.hovered_span_tooltip
+        self._empty_sample = copy._empty_sample.copy()
 
     def frame_count(self) -> Int:
         return self.ring_count
@@ -210,8 +214,12 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
 
     def frame_at(self, logical_idx: Int) -> ref [ImmutAnyOrigin] ProfilerFrameSample:
         var s = self.ring_slot(logical_idx)
+        if s < 0 or s >= len(self.frames):
+            return Pointer[ProfilerFrameSample, ImmutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=self._empty_sample))
+            )[unsafe_offset=0]
         return Pointer[ProfilerFrameSample, ImmutAnyOrigin](
-            unsafe_from_address=Int(Pointer(to=self.frames[s if s >= 0 else 0]))
+            unsafe_from_address=Int(Pointer(to=self.frames[s]))
         )[unsafe_offset=0]
 
     @staticmethod
@@ -224,7 +232,8 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         var heap_dur = List[Float32](capacity=k)
         var heap_idx = List[Int](capacity=k)
         for i in range(k):
-            var d = events[i].end_ms - events[i].start_ms
+            var raw_d = events[i].end_ms - events[i].start_ms
+            var d = raw_d if isfinite(raw_d) else Float32(0.0)
             heap_dur.append(d)
             heap_idx.append(i)
             var c = i
@@ -240,7 +249,8 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
                 heap_idx[c] = ti
                 c = p
         for i in range(k, n):
-            var d = events[i].end_ms - events[i].start_ms
+            var raw_d = events[i].end_ms - events[i].start_ms
+            var d = raw_d if isfinite(raw_d) else Float32(0.0)
             if d <= heap_dur[0]:
                 continue
             heap_dur[0] = d
@@ -282,7 +292,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     def active_cpu_events_ref(self) -> ref [ImmutAnyOrigin] List[DisplayEvent]:
         """Zero-copy borrow of CPU flamegraph events for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
-        if slot >= 0 and len(self.frames[slot].cpu_events) > 0:
+        if slot >= 0:
             return Pointer[List[DisplayEvent], ImmutAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].cpu_events))
             )[unsafe_offset=0]
@@ -293,7 +303,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     def active_cpu_zone_names_ref(self) -> ref [ImmutAnyOrigin] List[String]:
         """Zero-copy borrow of CPU zone names for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
-        if slot >= 0 and len(self.frames[slot].cpu_zone_names) > 0:
+        if slot >= 0:
             return Pointer[List[String], ImmutAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].cpu_zone_names))
             )[unsafe_offset=0]
@@ -304,7 +314,7 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     def active_gpu_passes_ref(self) -> ref [ImmutAnyOrigin] List[AaaGpuPassTiming]:
         """Zero-copy borrow of GPU pass timings for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
-        if slot >= 0 and len(self.frames[slot].gpu_passes) > 0:
+        if slot >= 0:
             return Pointer[List[AaaGpuPassTiming], ImmutAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].gpu_passes))
             )[unsafe_offset=0]
@@ -353,7 +363,9 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
             # O(1) ring overwrite — zero list shifting!
             self.frames[self.ring_head] = sample^
             self.ring_head = (self.ring_head + 1) % PROF_HISTORY_CAP
-            if self.selected_frame > 0:
+            if self.selected_frame == 0:
+                self.selected_frame = -1
+            elif self.selected_frame > 0:
                 self.selected_frame -= 1
 
         if aliasing.transient_resource_count > 0 or aliasing.unaliased_bytes > 0:
@@ -464,13 +476,17 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
 
     def identify_bottleneck(self) -> String:
         """Returns a concise summary of the heaviest GPU pass for agent handoff."""
-        if len(self.gpu_passes) == 0:
+        ref passes = self.active_gpu_passes_ref()
+        if len(passes) == 0:
             return "No GPU pass timings captured yet"
         var best_i = 0
-        for i in range(1, len(self.gpu_passes)):
-            if self.gpu_passes[i].gpu_ms > self.gpu_passes[best_i].gpu_ms:
+        var best_ms = passes[0].gpu_ms if isfinite(passes[0].gpu_ms) else Float64(0.0)
+        for i in range(1, len(passes)):
+            var gm = passes[i].gpu_ms if isfinite(passes[i].gpu_ms) else Float64(0.0)
+            if gm > best_ms:
+                best_ms = gm
                 best_i = i
-        ref p = self.gpu_passes[best_i]
+        ref p = passes[best_i]
         return (
             "Top GPU pass bottleneck: "
             + p.pass_name
@@ -718,7 +734,7 @@ def draw_profiler_panel(
         var track_w = max(Float32(40.0), body_r.w - label_w - Float32(8.0))
         var row_h = Float32(13.0)
 
-        # Pass 1: Zero-copy scan of time bounds and max stack depths
+        # Pass 1: Zero-copy scan of time bounds and max stack depths (NaN/Inf-hardened)
         var total_gpu = Float64(0.0)
         var cpu_span_max = Float32(0.5)
         var max_depth_main = 0
@@ -726,12 +742,14 @@ def draw_profiler_panel(
         var max_depth_worker = 0
         ref scan_gpu = state.active_gpu_passes_ref()
         for pi in range(len(scan_gpu)):
-            total_gpu += scan_gpu[pi].gpu_ms
-        cpu_span_max = Float32(max(Float64(0.5), total_gpu))
+            var gm = scan_gpu[pi].gpu_ms
+            if isfinite(gm) and gm > Float64(0.0):
+                total_gpu += gm
+        cpu_span_max = Float32(max(Float64(0.5), total_gpu)) if isfinite(total_gpu) else Float32(0.5)
         ref scan_cpu = state.active_cpu_events_ref()
         for ci in range(len(scan_cpu)):
             ref ev = scan_cpu[ci]
-            if ev.end_ms > cpu_span_max:
+            if isfinite(ev.end_ms) and ev.end_ms > cpu_span_max:
                 cpu_span_max = ev.end_ms
             if ev.lane == 0:
                 if ev.depth > max_depth_main:
@@ -741,7 +759,7 @@ def draw_profiler_panel(
                     max_worker_tid = ev.lane
                 if ev.depth > max_depth_worker:
                     max_depth_worker = ev.depth
-        cpu_span_max = max(Float32(1.0), cpu_span_max)
+        cpu_span_max = max(Float32(1.0), cpu_span_max) if isfinite(cpu_span_max) else Float32(1.0)
 
         # Pass 2: Interactive zoom buttons, wheel zoom, and horizontal mouse drag pan (`flame_pan_ms`)
         var zctrl_y = body_r.y + Float32(3.0)
@@ -751,10 +769,13 @@ def draw_profiler_panel(
         var zrst_r = RectF(body_r.right() - Float32(28.0), zctrl_y, Float32(22.0), zctrl_h)
         var hit_zctrl = zout_r.contains(mx, my) or zin_r.contains(mx, my) or zrst_r.contains(mx, my)
 
-        var cur_zoom = max(Float32(1.0), state.flame_zoom)
-        var cur_dur = cpu_span_max / cur_zoom
+        var cur_zoom = max(Float32(1.0), min(Float32(64.0), state.flame_zoom)) if isfinite(state.flame_zoom) else Float32(1.0)
+        var safe_pan = max(Float32(0.0), state.flame_pan_ms) if isfinite(state.flame_pan_ms) else Float32(0.0)
+        state.flame_zoom = cur_zoom
+        state.flame_pan_ms = safe_pan
+        var cur_dur = max(Float32(1.0e-5), cpu_span_max / cur_zoom)
         var cur_max_pan = max(Float32(0.0), cpu_span_max - cur_dur)
-        var cur_start = min(cur_max_pan, max(Float32(0.0), state.flame_pan_ms))
+        var cur_start = min(cur_max_pan, safe_pan)
 
         ui.draw_list.add_rect(zout_r.x, zout_r.y, zout_r.w, zout_r.h, theme.l2_card, Float32(2.0))
         _prof_draw_text(ui.draw_list, font_slot, ui.font, "-", zout_r.x + Float32(8.0), zout_r.y + Float32(2.0), Float32(10.0), theme.text_primary)
@@ -770,13 +791,13 @@ def draw_profiler_panel(
             state.reset_flame_window()
 
         var track_r = RectF(track_x, body_r.y + Float32(18.0), track_w, max(Float32(20.0), body_r.h - Float32(22.0)))
-        if track_r.contains(mx, my) and not hit_zctrl and ui.mouse_wheel != Float32(0.0):
-            var old_z = max(Float32(1.0), state.flame_zoom)
+        if track_r.contains(mx, my) and not hit_zctrl and isfinite(ui.mouse_wheel) and ui.mouse_wheel != Float32(0.0):
+            var old_z = max(Float32(1.0), min(Float32(64.0), state.flame_zoom)) if isfinite(state.flame_zoom) else Float32(1.0)
             var z_fac = Float32(1.25) if ui.mouse_wheel > Float32(0.0) else Float32(0.8)
             var new_z = max(Float32(1.0), min(Float32(64.0), old_z * z_fac))
             var rel_u = max(Float32(0.0), min(Float32(1.0), (mx - track_x) / track_w))
             var t_anchor = cur_start + rel_u * cur_dur
-            var new_dur = cpu_span_max / new_z
+            var new_dur = max(Float32(1.0e-5), cpu_span_max / new_z)
             var new_pan = min(max(Float32(0.0), cpu_span_max - new_dur), max(Float32(0.0), t_anchor - rel_u * new_dur))
             state.set_flame_window(new_z, new_pan)
 
@@ -784,18 +805,20 @@ def draw_profiler_panel(
             state.is_panning_flame = False
         if pressed and track_r.contains(mx, my) and not hit_zctrl:
             state.is_panning_flame = True
-        if state.is_panning_flame and ui.mouse_down_l and ui.mouse_delta_x != Float32(0.0):
-            var z_now = max(Float32(1.0), state.flame_zoom)
-            var dur_now = cpu_span_max / z_now
+        if state.is_panning_flame and ui.mouse_down_l and isfinite(ui.mouse_delta_x) and ui.mouse_delta_x != Float32(0.0):
+            var z_now = max(Float32(1.0), min(Float32(64.0), state.flame_zoom)) if isfinite(state.flame_zoom) else Float32(1.0)
+            var dur_now = max(Float32(1.0e-5), cpu_span_max / z_now)
             var mp_now = max(Float32(0.0), cpu_span_max - dur_now)
             var d_ms = -(ui.mouse_delta_x / track_w) * dur_now
-            var next_pan = min(mp_now, max(Float32(0.0), state.flame_pan_ms + d_ms))
+            var base_pan = max(Float32(0.0), state.flame_pan_ms) if isfinite(state.flame_pan_ms) else Float32(0.0)
+            var next_pan = min(mp_now, max(Float32(0.0), base_pan + d_ms))
             state.set_flame_window(z_now, next_pan)
 
-        var zoom = max(Float32(1.0), state.flame_zoom)
-        var view_dur_ms = cpu_span_max / zoom
+        var zoom = max(Float32(1.0), min(Float32(64.0), state.flame_zoom)) if isfinite(state.flame_zoom) else Float32(1.0)
+        var view_dur_ms = max(Float32(1.0e-5), cpu_span_max / zoom)
         var max_pan = max(Float32(0.0), cpu_span_max - view_dur_ms)
-        var view_start_ms = min(max_pan, max(Float32(0.0), state.flame_pan_ms))
+        var raw_pan = max(Float32(0.0), state.flame_pan_ms) if isfinite(state.flame_pan_ms) else Float32(0.0)
+        var view_start_ms = min(max_pan, raw_pan)
         var view_end_ms = view_start_ms + view_dur_ms
         var frame_ref_ms = max(Float32(0.001), cpu_span_max)
 
@@ -817,7 +840,7 @@ def draw_profiler_panel(
         _prof_draw_text(ui.draw_list, font_slot, ui.font, "CPU Main", body_r.x + Float32(6.0), main_y + Float32(2.0), Float32(10.0), theme.text_secondary)
         for ci in range(len(cur_cpu_events)):
             ref ev = cur_cpu_events[ci]
-            if ev.lane != 0 or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
+            if ev.lane != 0 or not isfinite(ev.start_ms) or not isfinite(ev.end_ms) or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
                 continue
             var cl_s = max(ev.start_ms, view_start_ms)
             var cl_e = min(ev.end_ms, view_end_ms)
@@ -848,7 +871,7 @@ def draw_profiler_panel(
             _prof_draw_text(ui.draw_list, font_slot, ui.font, "Workers", body_r.x + Float32(6.0), worker_y + Float32(2.0), Float32(10.0), theme.text_secondary)
             for ci in range(len(cur_cpu_events)):
                 ref ev = cur_cpu_events[ci]
-                if ev.lane <= 0 or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
+                if ev.lane <= 0 or not isfinite(ev.start_ms) or not isfinite(ev.end_ms) or ev.end_ms <= view_start_ms or ev.start_ms >= view_end_ms:
                     continue
                 var cl_s = max(ev.start_ms, view_start_ms)
                 var cl_e = min(ev.end_ms, view_end_ms)
@@ -888,8 +911,9 @@ def draw_profiler_panel(
             var g_cursor_ms = Float32(0.0)
             for pi in range(len(cur_gpu_passes)):
                 ref gp = cur_gpu_passes[pi]
+                var safe_gms = Float32(gp.gpu_ms) if (isfinite(gp.gpu_ms) and gp.gpu_ms > Float64(0.0)) else Float32(0.0)
                 var gp_s = g_cursor_ms
-                var gp_e = g_cursor_ms + Float32(gp.gpu_ms)
+                var gp_e = g_cursor_ms + safe_gms
                 g_cursor_ms = gp_e
                 if gp_e <= view_start_ms or gp_s >= view_end_ms:
                     continue

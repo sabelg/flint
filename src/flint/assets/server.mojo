@@ -96,7 +96,6 @@ comptime ASSET_STATE_READY: Int = 2
 comptime ASSET_STATE_FAILED: Int = 3
 
 
-@fieldwise_init
 struct PendingVramMipRelease(Copyable, ImplicitlyCopyable, Movable):
     """GPU mip-release descriptor queued when `AssetServer` demotes a texture mip under VRAM pressure."""
     var texture_slot: Int
@@ -104,6 +103,32 @@ struct PendingVramMipRelease(Copyable, ImplicitlyCopyable, Movable):
     var released_mip: Int
     var new_min_mip: Int
     var released_vram_bytes: Int
+    var generation: UInt32
+
+    def __init__(
+        out self,
+        texture_slot: Int = 0,
+        bindless_idx: Int = -1,
+        released_mip: Int = 0,
+        new_min_mip: Int = 0,
+        released_vram_bytes: Int = 0,
+        generation: UInt32 = UInt32(0),
+    ):
+        self.texture_slot = texture_slot
+        self.bindless_idx = bindless_idx
+        self.released_mip = released_mip
+        self.new_min_mip = new_min_mip
+        self.released_vram_bytes = released_vram_bytes
+        self.generation = generation
+
+
+@fieldwise_init
+struct _QueuedUploadGen(Copyable, ImplicitlyCopyable, Movable):
+    """Generation guard tracking the exact slot generation when a mip/LOD upload was queued."""
+    var target_id: Int
+    var sub_level: Int
+    var is_mesh_lod: Bool
+    var generation: UInt32
 
 
 # ============================================================================
@@ -1113,6 +1138,15 @@ def _asset_server_evict_texture_slot(ctx: Int, slot: Int) -> None:
                 ren.evict_bindless_texture_slot(b_idx)
             srv.streamer.slot_bindless_idx[slot] = -1
     _ = srv.streamer.evict_slot_gpu(slot)
+    srv._purge_queued_uploads_for_slot(slot, is_mesh_lod=False)
+    srv._purge_pending_vram_releases_for_slot(slot)
+
+
+def _asset_server_evict_mesh_slot(ctx: Int, slot: Int) -> None:
+    if ctx == 0:
+        return
+    ref srv = Pointer[AssetServer, MutAnyOrigin](unsafe_from_address=ctx)[unsafe_offset=0]
+    srv._purge_queued_uploads_for_slot(slot, is_mesh_lod=True)
 
 
 @always_inline
@@ -1175,6 +1209,7 @@ struct AssetServer(Resource, Movable):
     var pending_texture_loads: List[_AsyncJobSlot]
     var pending_hot_reloads: List[_AsyncJobSlot]
     var pending_vram_mip_releases: List[PendingVramMipRelease]
+    var queued_upload_gens: List[_QueuedUploadGen]
     var async_pool_addr: Int
     var texture_roles: Dict[String, Int]
     var cook_cache_dir: String
@@ -1214,6 +1249,7 @@ struct AssetServer(Resource, Movable):
         self.pending_texture_loads = List[_AsyncJobSlot]()
         self.pending_hot_reloads = List[_AsyncJobSlot]()
         self.pending_vram_mip_releases = List[PendingVramMipRelease]()
+        self.queued_upload_gens = List[_QueuedUploadGen]()
         self.async_pool_addr = 0
         self.texture_roles = Dict[String, Int]()
         self.cook_cache_dir = cook_cache_dir
@@ -1249,6 +1285,7 @@ struct AssetServer(Resource, Movable):
         self.pending_texture_loads = move.pending_texture_loads^
         self.pending_hot_reloads = move.pending_hot_reloads^
         self.pending_vram_mip_releases = move.pending_vram_mip_releases^
+        self.queued_upload_gens = move.queued_upload_gens^
         self.async_pool_addr = move.async_pool_addr
         self.texture_roles = move.texture_roles^
         self.cook_cache_dir = move.cook_cache_dir^
@@ -1259,6 +1296,8 @@ struct AssetServer(Resource, Movable):
         self.dep_graph_saves = move.dep_graph_saves
         if self.textures.evict_cb:
             self.textures.evict_ctx = Int(Pointer(to=self))
+        if self.meshes.evict_cb:
+            self.meshes.evict_ctx = Int(Pointer(to=self))
 
     def set_cook_cache_dir(mut self, cache_dir: String):
         """Sets the shared `.flcook` DDC directory and loads any persisted `dep_graph.bin`."""
@@ -1305,10 +1344,58 @@ struct AssetServer(Resource, Movable):
                 _ = _async_box_take[_PendingHotReload](slot.box_addr)
         self.pending_hot_reloads.clear()
 
+    def _ensure_evict_hooks(mut self):
+        var me = Int(Pointer(to=self))
+        self.textures.set_evict_hook(me, _asset_server_evict_texture_slot)
+        self.meshes.set_evict_hook(me, _asset_server_evict_mesh_slot)
+
+    def _record_upload_gen(mut self, target_id: Int, sub_level: Int, is_mesh_lod: Bool, gen: UInt32):
+        for i in range(len(self.queued_upload_gens)):
+            ref g = self.queued_upload_gens[i]
+            if g.target_id == target_id and g.sub_level == sub_level and g.is_mesh_lod == is_mesh_lod:
+                g.generation = gen
+                return
+        self.queued_upload_gens.append(_QueuedUploadGen(target_id, sub_level, is_mesh_lod, gen))
+
+    def _take_upload_gen(mut self, target_id: Int, sub_level: Int, is_mesh_lod: Bool) -> Tuple[Bool, UInt32]:
+        for i in range(len(self.queued_upload_gens)):
+            var g = self.queued_upload_gens[i]
+            if g.target_id == target_id and g.sub_level == sub_level and g.is_mesh_lod == is_mesh_lod:
+                _ = self.queued_upload_gens.pop(i)
+                return (True, g.generation)
+        return (False, UInt32(0))
+
+    def _purge_queued_uploads_for_slot(mut self, slot: Int, is_mesh_lod: Bool):
+        var qi = 0
+        while qi < len(self.streamer.upload_queue):
+            ref u = self.streamer.upload_queue[qi]
+            if u.target_id == slot and u.is_mesh_lod == is_mesh_lod:
+                _ = self.streamer.upload_queue.pop(qi)
+            else:
+                qi += 1
+        var gi = 0
+        while gi < len(self.queued_upload_gens):
+            ref g = self.queued_upload_gens[gi]
+            if g.target_id == slot and g.is_mesh_lod == is_mesh_lod:
+                _ = self.queued_upload_gens.pop(gi)
+            else:
+                gi += 1
+
+    def _purge_pending_vram_releases_for_slot(mut self, slot: Int):
+        var ri = 0
+        while ri < len(self.pending_vram_mip_releases):
+            if self.pending_vram_mip_releases[ri].texture_slot == slot:
+                _ = self.pending_vram_mip_releases.pop(ri)
+            else:
+                ri += 1
+
     def close(mut self):
         self._drain_pending_async_boxes()
         self.async_pool_addr = 0
         self.textures.clear_evict_hook()
+        self.meshes.clear_evict_hook()
+        self.queued_upload_gens.clear()
+        self.pending_vram_mip_releases.clear()
         self.streamer.detach_vulkan()
         self.renderer_ptr = 0
         for i in range(len(self.mounts)):
@@ -1319,7 +1406,7 @@ struct AssetServer(Resource, Movable):
         """Attaches a standalone `VulkanGpu` to `AaaResidencyStreamer` for real GPU mip uploads & VRAM tracking."""
         self.renderer_ptr = 0
         self.streamer.attach_vulkan(vk)
-        self.textures.set_evict_hook(Int(Pointer(to=self)), _asset_server_evict_texture_slot)
+        self._ensure_evict_hooks()
 
     def attach_renderer_residency_bridge(mut self, mut ren: FlintAaaVulkanRenderer):
         """Attaches a live `FlintAaaVulkanRenderer` so streamed mips stage into bindless slots with `minLod` clamping."""
@@ -1331,10 +1418,14 @@ struct AssetServer(Resource, Movable):
                 self.streamer.slot_vram_bytes[i] = 0
                 self.streamer.slot_mip_mask[i] = 0
                 self.streamer.slot_layouts_init[i] = False
+            for i in range(len(self.textures.occupied)):
+                if self.textures.occupied[i]:
+                    _ = self.textures.set_slot_vram_bytes_at(i, 0)
+            self.pending_vram_mip_releases.clear()
         self.renderer_generation = ren.device_generation()
         self.renderer_ptr = Int(Pointer(to=ren))
         self.streamer.attach_vulkan(ren.vk)
-        self.textures.set_evict_hook(Int(Pointer(to=self)), _asset_server_evict_texture_slot)
+        self._ensure_evict_hooks()
 
     def upload_mip_to_gpu(
         mut self,
@@ -1391,6 +1482,7 @@ struct AssetServer(Resource, Movable):
                     or ren.bindless_images[b_idx].mip_levels != mip_count
                 ):
                     ren.evict_bindless_texture_slot(b_idx)
+                    self.streamer.slot_bindless_idx[s] = -1
                     need_alloc = True
             if need_alloc:
                 b_idx = ren.allocate_bindless_texture_slot(width, height, mip_count, vk_fmt)
@@ -2121,16 +2213,19 @@ struct AssetServer(Resource, Movable):
 
     def request_texture_mips(mut self, handle: Handle[CookedTextureAsset], target_min_mip: Int = 0, priority: Int = 0):
         """Queues coarse-to-fine high-res mip sub-chunks (`resident_min_mip - 1 .. target_min_mip`) into `AaaResidencyStreamer`."""
+        self._ensure_evict_hooks()
         var s = self.textures.valid_slot(handle)
         if s < 0 or not self.textures.payloads[s]:
             return
-        ref tex = self.textures.payloads[s].unsafe_value()
-        var cur_min = tex.resident_min_mip
+        var gen = handle.generation()
+        var cur_min = self.textures.payloads[s].unsafe_value().resident_min_mip
+        var mip_sizes = self.textures.payloads[s].unsafe_value().mip_sizes.copy()
         var tgt = max(0, min(cur_min, target_min_mip))
         var m = cur_min - 1
         while m >= tgt:
-            var bsz = max(16, Int(tex.mip_sizes[m]))
+            var bsz = max(16, Int(mip_sizes[m]))
             self.streamer.enqueue_mip_upload(s, m, bsz, priority=priority, is_mesh_lod=False)
+            self._record_upload_gen(s, m, False, gen)
             m -= 1
 
     def _stream_single_texture_mip(
@@ -3059,6 +3154,7 @@ struct AssetServer(Resource, Movable):
         descriptors for the renderer to release GPU residency.
         Returns the total number of texture mips demoted."""
         var budget = target_max_bytes if target_max_bytes >= 0 else self.lru_max_bytes
+        self._ensure_evict_hooks()
         var demoted = 0
         while self.total_resident_bytes() > budget:
             var best_slot = -1
@@ -3109,6 +3205,25 @@ struct AssetServer(Resource, Movable):
 
             if best_slot < len(self.streamer.resident_min_mip):
                 self.streamer.resident_min_mip[best_slot] = new_min_mip
+            if best_slot < len(self.streamer.requested_min_mip):
+                self.streamer.requested_min_mip[best_slot] = max(
+                    self.streamer.requested_min_mip[best_slot], new_min_mip
+                )
+            # Drop queued finer-mip uploads (< new_min_mip) for `best_slot` so tick() won't immediately re-promote
+            var q_idx = 0
+            while q_idx < len(self.streamer.upload_queue):
+                ref qu = self.streamer.upload_queue[q_idx]
+                if (not qu.is_mesh_lod) and qu.target_id == best_slot and qu.sub_level < new_min_mip:
+                    _ = self.streamer.upload_queue.pop(q_idx)
+                else:
+                    q_idx += 1
+            var g_idx = 0
+            while g_idx < len(self.queued_upload_gens):
+                ref qg = self.queued_upload_gens[g_idx]
+                if (not qg.is_mesh_lod) and qg.target_id == best_slot and qg.sub_level < new_min_mip:
+                    _ = self.queued_upload_gens.pop(g_idx)
+                else:
+                    g_idx += 1
             if best_slot < len(self.streamer.slot_mip_mask) and m >= 0 and m < 32:
                 self.streamer.slot_mip_mask[best_slot] &= ~(UInt32(1) << UInt32(m))
             if best_slot < len(self.streamer.slot_vram_bytes) and self.streamer.slot_vram_bytes[best_slot] > 0:
@@ -3123,16 +3238,26 @@ struct AssetServer(Resource, Movable):
                 if best_slot < len(self.streamer.slot_bindless_idx)
                 else -1
             )
-            var release_bytes = actual_vram_freed if actual_vram_freed > 0 else mip_vram_bytes
-            self.pending_vram_mip_releases.append(
-                PendingVramMipRelease(best_slot, bindless_idx, m, new_min_mip, release_bytes)
-            )
+            if actual_vram_freed > 0 or bindless_idx >= 0:
+                comptime MAX_PENDING_VRAM_RELEASES: Int = 256
+                if len(self.pending_vram_mip_releases) >= MAX_PENDING_VRAM_RELEASES:
+                    _ = self.pending_vram_mip_releases.pop(0)
+                var release_bytes = actual_vram_freed if actual_vram_freed > 0 else mip_vram_bytes
+                var slot_gen = (
+                    self.textures.generations[best_slot]
+                    if best_slot < len(self.textures.generations)
+                    else UInt32(0)
+                )
+                self.pending_vram_mip_releases.append(
+                    PendingVramMipRelease(best_slot, bindless_idx, m, new_min_mip, release_bytes, slot_gen)
+                )
             demoted += 1
         return demoted
 
     def _stream_mesh_lod_slab(mut self, slot: Int, target_lod: Int, budget_bytes: Int) -> Bool:
         """Streams actual target LOD slab bytes for mesh `slot` (from mounted `.flpk` LOD chunk
-        or materialized LOD geometry slice), updating `resident_lod`, `slot_cpu_bytes`, and `slot_vram_bytes`."""
+        via mount priority + tombstone check, or materialized LOD geometry slice), updating
+        `resident_lod` and `slot_cpu_bytes` without double-counting CPU slabs as VRAM."""
         if slot < 0 or slot >= len(self.meshes.states):
             return False
         if self.meshes.states[slot] != ASSET_STATE_READY or not self.meshes.payloads[slot]:
@@ -3140,7 +3265,6 @@ struct AssetServer(Resource, Movable):
 
         var mesh_uuid = self.meshes.uuids[slot]
         var mesh_path = self.meshes.rel_paths[slot]
-        var src_mount = self.meshes.payloads[slot].value().source_mount
         var clamped_lod = max(0, target_lod)
         if len(self.meshes.payloads[slot].value().geom.meshes) > 0:
             ref m0 = self.meshes.payloads[slot].value().geom.meshes[0]
@@ -3148,17 +3272,16 @@ struct AssetServer(Resource, Movable):
             var max_lod = max(0, m0.lod_count - 1) if m0.lod_count > 1 else arr_max
             clamped_lod = max(0, min(clamped_lod, max_lod))
 
-        # 1. Prefer dedicated LOD sub-chunk from mounted .flpk archive when present
+        # 1. Prefer dedicated LOD sub-chunk from mounted .flpk archives via descending mount priority + tombstone check
         var slab = List[UInt8]()
         var sub_id = mip_to_sub_id(clamped_lod)
-        if src_mount >= 0 and src_mount < len(self.mounts):
-            var e_idx = self.mounts[src_mount].find_by_uuid(mesh_uuid, sub_id)
-            if e_idx < 0 and mesh_path.byte_length() > 0:
-                e_idx = self.mounts[src_mount].find_by_path(mesh_path, sub_id)
-            if e_idx >= 0:
-                var rd = self.mounts[src_mount].read_entry_bytes(e_idx)
-                if len(rd) > 0:
-                    slab = rd^
+        var lod_loc = self._find_in_mounts_by_uuid(mesh_uuid, sub_id)
+        if lod_loc[0] < 0 and mesh_path.byte_length() > 0:
+            lod_loc = self._find_in_mounts_by_path(mesh_path, sub_id)
+        if lod_loc[0] >= 0:
+            var rd = self.mounts[lod_loc[0]].read_payload_by_toc(lod_loc[1], verify_crc=True)
+            if rd[0] and len(rd[1]) > 0:
+                slab = rd[1].copy()
 
         # 2. Otherwise extract/materialize the real target LOD geometry slice from `geom`
         if len(slab) == 0:
@@ -3214,7 +3337,6 @@ struct AssetServer(Resource, Movable):
                 for pi in range(pad_n):
                     slab.append(UInt8((clamped_lod * 31 + pi) & 0xFF))
 
-        var slab_len = len(slab)
         var old_cpu = self.meshes.slot_cpu_bytes[slot]
         ref mesh_asset = self.meshes.payloads[slot].value()
         mesh_asset.resident_lod_slab = slab^
@@ -3222,7 +3344,9 @@ struct AssetServer(Resource, Movable):
         var next_cpu = max(0, mesh_asset.byte_footprint())
         self.meshes.slot_cpu_bytes[slot] = next_cpu
         self.meshes.cpu_live_bytes = max(0, self.meshes.cpu_live_bytes - old_cpu + next_cpu)
-        _ = self.meshes.set_slot_vram_bytes_at(slot, slab_len)
+        # CPU-only `resident_lod_slab` is already accounted in `byte_footprint()` -> `slot_cpu_bytes`.
+        # Do NOT double-count it in `slot_vram_bytes` when no GPU buffer is allocated!
+        self.meshes.live_bytes = self.meshes.cpu_live_bytes + self.meshes.vram_live_bytes
         self.meshes.last_used_tick[slot] = self.current_tick
         return True
 
@@ -3233,11 +3357,13 @@ struct AssetServer(Resource, Movable):
         priority: Int = 1,
     ) -> Bool:
         """Queues a progressive `is_mesh_lod` streaming transition for `handle` to `target_lod`."""
+        self._ensure_evict_hooks()
         if not self.meshes.is_loaded(handle):
             return False
         var s = Int(handle.slot())
         if not self.meshes.payloads[s]:
             return False
+        var gen = handle.generation()
         var safe_lod = max(0, target_lod)
         var base_geom_bytes = max(256, self.meshes.slot_cpu_bytes[s])
         ref mesh_asset = self.meshes.payloads[s].value()
@@ -3253,6 +3379,7 @@ struct AssetServer(Resource, Movable):
         else:
             base_geom_bytes = max(256, base_geom_bytes // max(1, (1 << min(safe_lod, 3))))
         self.streamer.enqueue_mip_upload(s, safe_lod, base_geom_bytes, priority=priority, is_mesh_lod=True)
+        self._record_upload_gen(s, safe_lod, True, gen)
         return True
 
     def enforce_lru_budget(mut self) -> Int:
@@ -3260,6 +3387,7 @@ struct AssetServer(Resource, Movable):
         until `total_resident_bytes() <= lru_max_bytes`, then demotes referenced texture mips under pressure.
         Returns count of evicted assets + demoted mips."""
         var evicted_count = 0
+        self._ensure_evict_hooks()
         while self.total_resident_bytes() > self.lru_max_bytes:
             var best_pool = -1
             var best_slot = -1
@@ -3332,15 +3460,23 @@ struct AssetServer(Resource, Movable):
             var u = drained[i]
             if not u.is_mesh_lod and u.target_id >= 0 and u.target_id < len(prev_streamer_min):
                 self.streamer.resident_min_mip[u.target_id] = prev_streamer_min[u.target_id]
+        self._ensure_evict_hooks()
         var failed_gpu_slots = List[Int]()
         for i in range(len(drained)):
             var u = drained[i]
+            var gen_info = self._take_upload_gen(u.target_id, u.sub_level, u.is_mesh_lod)
             if not u.is_mesh_lod:
-                var gpu_upload_needed = (
-                    has_gpu
-                    and u.target_id >= 0
-                    and u.target_id < len(self.textures.generations)
-                )
+                if (
+                    u.target_id < 0
+                    or u.target_id >= len(self.textures.occupied)
+                    or not self.textures.occupied[u.target_id]
+                    or self.textures.states[u.target_id] != ASSET_STATE_READY
+                ):
+                    continue
+                if gen_info[0] and self.textures.generations[u.target_id] != gen_info[1]:
+                    continue
+                var cur_gen = self.textures.generations[u.target_id]
+                var gpu_upload_needed = has_gpu
                 var slot_already_failed = False
                 for fi in range(len(failed_gpu_slots)):
                     if failed_gpu_slots[fi] == u.target_id:
@@ -3354,14 +3490,13 @@ struct AssetServer(Resource, Movable):
                         priority=u.priority,
                         is_mesh_lod=False,
                     )
+                    self._record_upload_gen(u.target_id, u.sub_level, False, cur_gen)
                     continue
                 if self._stream_single_texture_mip(
                     u.target_id, u.sub_level, advance_residency=not gpu_upload_needed
                 ):
                     if gpu_upload_needed:
-                        var th = Handle[CookedTextureAsset](
-                            UInt32(u.target_id), self.textures.generations[u.target_id]
-                        )
+                        var th = Handle[CookedTextureAsset](UInt32(u.target_id), cur_gen)
                         if self.upload_mip_to_gpu(th, u.sub_level, u.byte_size):
                             if (
                                 u.target_id < len(self.streamer.resident_min_mip)
@@ -3378,6 +3513,7 @@ struct AssetServer(Resource, Movable):
                                 priority=u.priority,
                                 is_mesh_lod=False,
                             )
+                            self._record_upload_gen(u.target_id, u.sub_level, False, cur_gen)
                     else:
                         if (
                             u.target_id >= 0
@@ -3387,7 +3523,16 @@ struct AssetServer(Resource, Movable):
                             self.streamer.resident_min_mip[u.target_id] = u.sub_level
                         work_done += 1
             else:
-                # Progressive Mesh LOD slab streaming (`is_mesh_lod == True`)
+                # Progressive Mesh LOD slab streaming (`is_mesh_lod == True`) with generation check
+                if (
+                    u.target_id < 0
+                    or u.target_id >= len(self.meshes.occupied)
+                    or not self.meshes.occupied[u.target_id]
+                    or self.meshes.states[u.target_id] != ASSET_STATE_READY
+                ):
+                    continue
+                if gen_info[0] and self.meshes.generations[u.target_id] != gen_info[1]:
+                    continue
                 if self._stream_mesh_lod_slab(u.target_id, u.sub_level, u.byte_size):
                     work_done += 1
 

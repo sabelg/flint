@@ -17,6 +17,7 @@ Inspects 3 live pure-Mojo engine graph IRs inside `PANEL_GRAPH_INSPECTOR`:
 """
 from std.collections import List
 from std.math import isfinite, max, min
+from std.memory import bitcast
 from flint.ai.behavior_tree import (
     BT_FAILURE,
     BT_NODE_ACTION,
@@ -81,7 +82,11 @@ from flint.render.shader_dsl import (
     IR_OP_PARAM_F32,
     IR_OP_POW,
     IR_OP_RSQRT,
+    IR_OP_SAMPLE_2D,
+    IR_OP_SAMPLE_GRAD,
+    IR_OP_SAMPLE_LOD,
     IR_OP_SELECT_F32,
+    IR_OP_SELECT_U32,
     IR_OP_SIN,
     IR_OP_SQRT,
     IR_OP_VEC_CROSS,
@@ -90,6 +95,7 @@ from flint.render.shader_dsl import (
     IR_TYPE_F32,
     IR_TYPE_I32,
     IR_TYPE_U32,
+    IR_TYPE_UVEC2,
     IR_TYPE_VEC2,
     IR_TYPE_VEC3,
     IR_TYPE_VEC4,
@@ -101,6 +107,7 @@ from flint.render.shader_dsl import (
     ShaderParamBlock,
     ir_op_name,
     ir_type_name,
+    validate_ir,
 )
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
@@ -475,6 +482,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
     var is_panning: Bool
     var shader_ir_inst_count: Int
     var shader_ir_portable: Bool
+    var shader_ir_truncated: Bool
     var shader_params: ShaderParamBlock
     var cached_shader_ir: ShaderIrGraph
     var has_cached_shader_ir: Bool
@@ -505,6 +513,7 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.is_panning = False
         self.shader_ir_inst_count = 0
         self.shader_ir_portable = True
+        self.shader_ir_truncated = False
         self.shader_params = ShaderParamBlock()
         self.cached_shader_ir = ShaderIrGraph()
         self.has_cached_shader_ir = False
@@ -528,6 +537,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.nodes.clear()
         self.edges.clear()
         self.params.clear()
+        self.selected_node = -1
+        self.params_dirty = False
         self.shader_ir_inst_count = ir.inst_count()
         self.shader_ir_portable = ir.is_portable
         self.shader_params = ir.params.copy()
@@ -535,20 +546,37 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.has_cached_shader_ir = True
 
         var id_to_node = List[Tuple[UInt32, Int]]()
-        var max_vis_insts = min(24, len(ir.insts))
+        var header_input_ids = List[UInt32]()
+        comptime MAX_VIS_INPUTS: Int = 128
+        comptime MAX_VIS_INSTS: Int = 256
+        var max_in = min(MAX_VIS_INPUTS, len(ir.inputs))
+        self.shader_ir_truncated = len(ir.inputs) > MAX_VIS_INPUTS
 
-        # Inputs (capped to keep canvas legible)
-        var max_in = min(8, len(ir.inputs))
+        # Inputs (no duplication with header `IR_OP_INPUT` / `IR_OP_PARAM_F32` insts below)
         for i in range(max_in):
             ref inp = ir.inputs[i]
             var idx = len(self.nodes)
             var b_txt = ("p" + String(inp.param_slot)) if inp.param_slot >= 0 else ir_type_name(inp.type_kind)
             self.nodes.append(VisualGraphNode(idx, inp.name, "%" + String(inp.id), b_txt, NODE_BADGE_OK, 0, 0, Float32(0.0), Float32(0.0)))
             id_to_node.append((inp.id, idx))
+            header_input_ids.append(inp.id)
 
-        # SSA Instructions
-        for i in range(max_vis_insts):
+        # SSA Instructions (skip header `IR_OP_INPUT`/`IR_OP_PARAM_F32` already projected from `ir.inputs`)
+        var vis_insts_emitted = 0
+        for i in range(len(ir.insts)):
             ref ins = ir.insts[i]
+            if (ins.op == IR_OP_INPUT or ins.op == IR_OP_PARAM_F32) and ins.result_id != 0:
+                var already_header = False
+                for hi in range(len(header_input_ids)):
+                    if header_input_ids[hi] == ins.result_id:
+                        already_header = True
+                        break
+                if already_header:
+                    continue
+            if vis_insts_emitted >= MAX_VIS_INSTS:
+                self.shader_ir_truncated = True
+                break
+            vis_insts_emitted += 1
             var idx = len(self.nodes)
             var op_s = ir_op_name(ins.op)
             var sub = ("%" + String(ins.result_id) + " : " + ir_type_name(ins.result_type)) if ins.result_id != 0 else ins.label
@@ -564,15 +592,15 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             )
             if ins.result_id != 0:
                 id_to_node.append((ins.result_id, idx))
-            # Connect def-use edges from inputs / prior SSA results
-            var ops = [ins.a, ins.b, ins.c]
-            for oi in range(3):
+            # Connect def-use edges from inputs / prior SSA results preserving pin order
+            var ops = [ins.a, ins.b, ins.c, ins.d]
+            for oi in range(4):
                 var ref_id = ops[oi]
                 if ref_id == 0:
                     continue
                 for m in range(len(id_to_node)):
                     if id_to_node[m][0] == ref_id and id_to_node[m][1] != idx:
-                        self.edges.append(VisualGraphEdge(id_to_node[m][1], idx))
+                        self.edges.append(VisualGraphEdge(id_to_node[m][1], idx, 0, oi))
                         break
 
         # Outputs
@@ -847,45 +875,299 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 var nm = ir.inputs[i].name
                 if nm == "color" or nm == "base_color" or nm == "albedo":
                     return "inp.color"
-                if nm == "world_pos" or nm == "pos":
-                    return "inp.world_pos"
-                if nm == "world_normal" or nm == "normal":
-                    return "inp.world_normal"
-                if nm == "uv":
-                    return "inp.uv"
-                if nm == "time":
-                    return "inp.time"
+                if nm == "color.x": return "inp.color.x()"
+                if nm == "color.y": return "inp.color.y()"
+                if nm == "color.z": return "inp.color.z()"
+                if nm == "world_pos" or nm == "pos": return "inp.world_pos"
+                if nm == "world_pos.x": return "inp.world_pos.x()"
+                if nm == "world_pos.y": return "inp.world_pos.y()"
+                if nm == "world_pos.z": return "inp.world_pos.z()"
+                if nm == "local_pos": return "inp.local_pos"
+                if nm == "local_pos.x": return "inp.local_pos.x()"
+                if nm == "local_pos.y": return "inp.local_pos.y()"
+                if nm == "local_pos.z": return "inp.local_pos.z()"
+                if nm == "world_normal" or nm == "normal": return "inp.normal"
+                if nm == "normal.x": return "inp.normal.x()"
+                if nm == "normal.y": return "inp.normal.y()"
+                if nm == "normal.z": return "inp.normal.z()"
+                if nm == "uv": return "inp.uv"
+                if nm == "uv.x": return "inp.uv.x()"
+                if nm == "uv.y": return "inp.uv.y()"
+                if nm == "ddx_uv.x": return "inp.ddx_uv.x()"
+                if nm == "ddx_uv.y": return "inp.ddx_uv.y()"
+                if nm == "ddy_uv.x": return "inp.ddy_uv.x()"
+                if nm == "ddy_uv.y": return "inp.ddy_uv.y()"
+                if nm == "view_dir.x": return "inp.view_dir.x()"
+                if nm == "view_dir.y": return "inp.view_dir.y()"
+                if nm == "view_dir.z": return "inp.view_dir.z()"
+                if nm == "values.x": return "inp.values.x()"
+                if nm == "values.y": return "inp.values.y()"
+                if nm == "values.z": return "inp.values.z()"
+                if nm == "camera_pos.x": return "inp.camera_pos.x()"
+                if nm == "camera_pos.y": return "inp.camera_pos.y()"
+                if nm == "camera_pos.z": return "inp.camera_pos.z()"
+                if nm == "time": return "inp.time"
+                if nm == "vertex_ao": return "inp.vertex_ao"
+                if nm == "has_texture": return "inp.has_texture"
+                if nm == "has_normal_tex": return "inp.has_normal_tex"
+                if nm == "has_orm_tex": return "inp.has_orm_tex"
+                if nm == "has_detail_tex": return "inp.has_detail_tex"
+                if nm == "albedo_tex": return "inp.albedo_tex"
+                if nm == "normal_tex": return "inp.normal_tex"
+                if nm == "orm_tex": return "inp.orm_tex"
+                if nm == "detail_tex": return "inp.detail_tex"
+                if nm == "instance_id": return "inp.instance_id"
+                if nm == "material_id": return "inp.material_id"
+                if nm == "instance_param": return "inp.instance_param_f32()"
                 return "s_" + String(id_u)
         return "s_" + String(id_u)
 
     def _eject_shader_ir_body(self) -> String:
-        """Traverses `cached_shader_ir` SSA instructions and emits real `ShaderDsl` expressions."""
+        """Traverses `cached_shader_ir` SSA instructions and emits real `ShaderDsl` / `GpuF32` /
+        `SurfaceShaderInputs` / `SurfaceShaderOutputs` Mojo code."""
         ref ir = self.cached_shader_ir
         if not self.has_cached_shader_ir or (len(ir.insts) == 0 and len(ir.outputs) == 0):
             return (
-                "    var out = SurfaceShaderOutputs.pbr(dsl, inp.color, roughness=Float32(0.45), metallic=Float32(0.0))\n"
+                "    var out = SurfaceShaderOutputs(\n"
+                "        base_color=inp.color,\n"
+                "        roughness=dsl.f32(Float32(0.45)),\n"
+                "        metallic=dsl.f32(Float32(0.0)),\n"
+                "    )\n"
                 "    return out\n"
             )
         var body = String("")
         var emitted_ids = List[Int]()
-        # Bind named SSA inputs & exposed params
+        var emitted_types = List[Int]()
+        # Bind named SSA inputs & exposed params using real `SurfaceShaderInputs` methods
         for i in range(len(ir.inputs)):
             ref inp_node = ir.inputs[i]
             emitted_ids.append(Int(inp_node.id))
+            emitted_types.append(inp_node.type_kind)
             if inp_node.param_slot >= 0:
                 body += (
                     "    var s_" + String(inp_node.id)
-                    + " = dsl.param_f32(" + String(inp_node.param_slot)
+                    + " = inp.param_f32(" + String(inp_node.param_slot)
                     + ")  # " + inp_node.name + "\n"
                 )
             else:
                 var ref_expr = Self._shader_ssa_ref(inp_node.id, ir)
                 if ref_expr != "s_" + String(inp_node.id):
                     body += "    var s_" + String(inp_node.id) + " = " + ref_expr + "  # " + inp_node.name + "\n"
-                else:
+                elif inp_node.type_kind == IR_TYPE_VEC3:
                     body += "    var s_" + String(inp_node.id) + " = inp.color  # input " + inp_node.name + "\n"
+                elif inp_node.type_kind == IR_TYPE_VEC2:
+                    body += "    var s_" + String(inp_node.id) + " = inp.uv  # input " + inp_node.name + "\n"
+                elif inp_node.type_kind == IR_TYPE_U32:
+                    body += "    var s_" + String(inp_node.id) + " = dsl.u32(UInt32(0))  # input " + inp_node.name + "\n"
+                elif inp_node.type_kind == IR_TYPE_BOOL:
+                    body += "    var s_" + String(inp_node.id) + " = inp.has_texture  # input " + inp_node.name + "\n"
+                else:
+                    body += "    var s_" + String(inp_node.id) + " = inp.color.x()  # input " + inp_node.name + "\n"
 
         # Traverse every SSA instruction in topological IR order
+        for i in range(len(ir.insts)):
+            ref ins = ir.insts[i]
+            if ins.result_id == 0:
+                continue
+            var already = False
+            for ei in range(len(emitted_ids)):
+                if emitted_ids[ei] == Int(ins.result_id):
+                    already = True
+                    break
+            if already:
+                continue
+            emitted_ids.append(Int(ins.result_id))
+            emitted_types.append(ins.result_type)
+            var dst = "s_" + String(ins.result_id)
+            var sa = "s_" + String(ins.a)
+            var sb = "s_" + String(ins.b)
+            var sc = "s_" + String(ins.c)
+            var sd = "s_" + String(ins.d)
+            var expr: String
+            if ins.op == IR_OP_CONST_F32:
+                expr = "dsl.f32(Float32(" + _gi_fmt_2dp(ins.const_f32) + "))"
+            elif ins.op == IR_OP_CONST_U32 or ins.op == IR_OP_CONST_I32:
+                expr = "dsl.u32(UInt32(" + String(ins.const_u32) + "))"
+            elif ins.op == IR_OP_CONST_BOOL:
+                expr = "dsl.spec_constant_bool(0, " + ("True" if ins.const_u32 != 0 else "False") + ")"
+            elif ins.op == IR_OP_PARAM_F32:
+                expr = "inp.param_f32(" + String(Int(ins.const_u32)) + ")"
+            elif ins.op == IR_OP_INPUT:
+                expr = "inp.color" if ins.result_type == IR_TYPE_VEC3 else "inp.color.x()"
+            elif ins.op == IR_OP_FNEG:
+                expr = "-" + sa
+            elif ins.op == IR_OP_FADD:
+                expr = sa + " + " + sb
+            elif ins.op == IR_OP_FSUB:
+                expr = sa + " - " + sb
+            elif ins.op == IR_OP_FMUL:
+                expr = sa + " * " + sb
+            elif ins.op == IR_OP_FDIV:
+                expr = sa + " / " + sb
+            elif ins.op == IR_OP_FMA:
+                expr = "fma_f(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_FABS:
+                expr = "abs_f(" + sa + ")"
+            elif ins.op == IR_OP_FLOOR:
+                expr = "floor_f(" + sa + ")"
+            elif ins.op == IR_OP_FRACT:
+                expr = "fract_f(" + sa + ")"
+            elif ins.op == IR_OP_SIN:
+                expr = "sin_f(" + sa + ")"
+            elif ins.op == IR_OP_COS:
+                expr = "cos_f(" + sa + ")"
+            elif ins.op == IR_OP_POW:
+                expr = "pow_f(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_EXP2:
+                expr = "exp2_f(" + sa + ")"
+            elif ins.op == IR_OP_LOG2:
+                expr = "log2_f(" + sa + ")"
+            elif ins.op == IR_OP_SQRT:
+                expr = "sqrt_f(" + sa + ")"
+            elif ins.op == IR_OP_RSQRT:
+                expr = "rsqrt_f(" + sa + ")"
+            elif ins.op == IR_OP_FMIN:
+                expr = "min_f(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FMAX:
+                expr = "max_f(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_FCLAMP:
+                expr = "clamp_f(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_SELECT_F32:
+                expr = "select_f(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_SELECT_U32:
+                expr = "select_u(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC2:
+                expr = "dsl.vec2(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC3:
+                expr = "dsl.vec3(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_CONSTRUCT_VEC4:
+                expr = "dsl.vec4(" + sa + ", " + sb + ", " + sc + ", " + sd + ")"
+            elif ins.op == IR_OP_EXTRACT:
+                var lane = Int(ins.const_u32)
+                var comp_fn = ".x()" if lane == 0 else (".y()" if lane == 1 else (".z()" if lane == 2 else ".w()"))
+                expr = sa + comp_fn
+            elif ins.op == IR_OP_VEC_DOT:
+                expr = sa + ".dot(" + sb + ")"
+            elif ins.op == IR_OP_VEC_CROSS:
+                expr = "cross(" + sa + ", " + sb + ")"
+            elif ins.op == IR_OP_SAMPLE_GRAD:
+                expr = "inp.sample_slot_grad(" + sa + ", " + sb + ", " + sc + ", " + sd + ")"
+            elif ins.op == IR_OP_SAMPLE_LOD:
+                expr = "inp.sample_slot_lod(" + sa + ", " + sb + ", " + sc + ")"
+            elif ins.op == IR_OP_SAMPLE_2D:
+                expr = "inp.sample_grad(" + sa + ")"
+            else:
+                expr = "dsl.f32(Float32(0.0))"
+            var lbl_note = (" (" + ins.label + ")") if (ins.label.byte_length() > 0 and ins.label != ir_op_name(ins.op)) else String("")
+            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + lbl_note + "\n"
+
+        # Bind outputs from traversed SSA IDs matching `SurfaceShaderOutputs` types (`GpuVec3` / `GpuF32`)
+        var albedo_vec_ref = String("")
+        var bc_x = String("")
+        var bc_y = String("")
+        var bc_z = String("")
+        var rough_ref = String("dsl.f32(Float32(0.45))")
+        var metal_ref = String("dsl.f32(Float32(0.0))")
+        var emiss_vec_ref = String("")
+        var em_x = String("")
+        var em_y = String("")
+        var em_z = String("")
+        var opac_ref = String("")
+        for oi in range(len(ir.outputs)):
+            ref outp = ir.outputs[oi]
+            var onm = outp.name.lower()
+            var oref = "s_" + String(outp.id)
+            if onm == "base_color.x" or onm == "albedo.x" or onm == "color.x":
+                bc_x = oref
+            elif onm == "base_color.y" or onm == "albedo.y" or onm == "color.y":
+                bc_y = oref
+            elif onm == "base_color.z" or onm == "albedo.z" or onm == "color.z":
+                bc_z = oref
+            elif onm.find("albedo") >= 0 or onm.find("color") >= 0:
+                if outp.type_kind == IR_TYPE_VEC3:
+                    albedo_vec_ref = oref
+                else:
+                    bc_x = oref
+                    bc_y = oref
+                    bc_z = oref
+            elif onm.find("rough") >= 0:
+                rough_ref = oref
+            elif onm.find("metal") >= 0:
+                metal_ref = oref
+            elif onm == "emissive.x":
+                em_x = oref
+            elif onm == "emissive.y":
+                em_y = oref
+            elif onm == "emissive.z":
+                em_z = oref
+            elif onm.find("emiss") >= 0:
+                if outp.type_kind == IR_TYPE_VEC3:
+                    emiss_vec_ref = oref
+                else:
+                    em_x = oref
+                    em_y = oref
+                    em_z = oref
+            elif onm.find("opac") >= 0 or onm.find("alpha") >= 0:
+                opac_ref = oref
+        var albedo_expr = (
+            albedo_vec_ref
+            if albedo_vec_ref.byte_length() > 0
+            else (
+                "dsl.vec3("
+                + (bc_x if bc_x.byte_length() > 0 else "inp.color.x()")
+                + ", "
+                + (bc_y if bc_y.byte_length() > 0 else "inp.color.y()")
+                + ", "
+                + (bc_z if bc_z.byte_length() > 0 else "inp.color.z()")
+                + ")"
+                if (bc_x.byte_length() > 0 or bc_y.byte_length() > 0 or bc_z.byte_length() > 0)
+                else String("inp.color")
+            )
+        )
+        body += "    var out = SurfaceShaderOutputs()\n"
+        body += "    out.base_color = " + albedo_expr + "\n"
+        body += "    out.roughness = " + rough_ref + "\n"
+        body += "    out.metallic = " + metal_ref + "\n"
+        if emiss_vec_ref.byte_length() > 0:
+            body += "    out.emissive = " + emiss_vec_ref + "\n"
+        elif em_x.byte_length() > 0 or em_y.byte_length() > 0 or em_z.byte_length() > 0:
+            body += (
+                "    out.emissive = dsl.vec3("
+                + (em_x if em_x.byte_length() > 0 else "dsl.f32(Float32(0.0))")
+                + ", "
+                + (em_y if em_y.byte_length() > 0 else "dsl.f32(Float32(0.0))")
+                + ", "
+                + (em_z if em_z.byte_length() > 0 else "dsl.f32(Float32(0.0))")
+                + ")\n"
+            )
+        if opac_ref.byte_length() > 0:
+            body += "    out.opacity = " + opac_ref + "\n"
+        body += "    return out\n"
+        return body^
+
+    def _eject_shader_ir_builder_body(self) -> String:
+        """Emits a real `ShaderIrBuilder` function reproducing the traversed `ShaderIrGraph`."""
+        ref ir = self.cached_shader_ir
+        if not self.has_cached_shader_ir or (len(ir.insts) == 0 and len(ir.outputs) == 0):
+            return "    var c0 = dsl.const_f32(Float32(0.45))\n    dsl.surface_output(\"roughness\", c0)\n"
+        var body = String("")
+        var emitted_ids = List[Int]()
+        for i in range(len(ir.inputs)):
+            ref inp_node = ir.inputs[i]
+            emitted_ids.append(Int(inp_node.id))
+            if inp_node.param_slot >= 0:
+                var pv = ir.params.values[inp_node.param_slot] if inp_node.param_slot < 16 else Float32(0.0)
+                body += (
+                    "    var s_" + String(inp_node.id)
+                    + " = dsl.surface_param(" + String(inp_node.param_slot)
+                    + ", Float32(" + _gi_fmt_2dp(pv) + '), "' + inp_node.name + '")\n'
+                )
+            else:
+                body += (
+                    "    var s_" + String(inp_node.id)
+                    + ' = dsl.surface_input("' + inp_node.name + '", '
+                    + String(inp_node.type_kind) + ")\n"
+                )
         for i in range(len(ir.insts)):
             ref ins = ir.insts[i]
             if ins.result_id == 0:
@@ -912,12 +1194,6 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 expr = "dsl.const_i32(Int32(" + String(Int(ins.const_u32)) + "))"
             elif ins.op == IR_OP_CONST_BOOL:
                 expr = "dsl.const_bool(" + ("True" if ins.const_u32 != 0 else "False") + ")"
-            elif ins.op == IR_OP_PARAM_F32:
-                expr = "dsl.param_f32(" + String(Int(ins.const_u32)) + ")"
-            elif ins.op == IR_OP_INPUT:
-                expr = "inp.color"
-            elif ins.op == IR_OP_FNEG:
-                expr = "dsl.fneg(" + sa + ")"
             elif ins.op == IR_OP_FADD:
                 expr = "dsl.fadd(" + sa + ", " + sb + ")"
             elif ins.op == IR_OP_FSUB:
@@ -928,34 +1204,12 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 expr = "dsl.fdiv(" + sa + ", " + sb + ")"
             elif ins.op == IR_OP_FMA:
                 expr = "dsl.fma(" + sa + ", " + sb + ", " + sc + ")"
-            elif ins.op == IR_OP_FABS:
-                expr = "dsl.fabs(" + sa + ")"
-            elif ins.op == IR_OP_FLOOR:
-                expr = "dsl.floor(" + sa + ")"
-            elif ins.op == IR_OP_FRACT:
-                expr = "dsl.fract(" + sa + ")"
-            elif ins.op == IR_OP_SIN:
-                expr = "dsl.sin(" + sa + ")"
-            elif ins.op == IR_OP_COS:
-                expr = "dsl.cos(" + sa + ")"
             elif ins.op == IR_OP_POW:
                 expr = "dsl.pow(" + sa + ", " + sb + ")"
             elif ins.op == IR_OP_EXP2:
                 expr = "dsl.exp2(" + sa + ")"
             elif ins.op == IR_OP_LOG2:
                 expr = "dsl.log2(" + sa + ")"
-            elif ins.op == IR_OP_SQRT:
-                expr = "dsl.sqrt(" + sa + ")"
-            elif ins.op == IR_OP_RSQRT:
-                expr = "dsl.rsqrt(" + sa + ")"
-            elif ins.op == IR_OP_FMIN:
-                expr = "dsl.fmin(" + sa + ", " + sb + ")"
-            elif ins.op == IR_OP_FMAX:
-                expr = "dsl.fmax(" + sa + ", " + sb + ")"
-            elif ins.op == IR_OP_FCLAMP:
-                expr = "dsl.fclamp(" + sa + ", " + sb + ", " + sc + ")"
-            elif ins.op == IR_OP_SELECT_F32:
-                expr = "dsl.select_f32(" + sa + ", " + sb + ", " + sc + ")"
             elif ins.op == IR_OP_CONSTRUCT_VEC2:
                 expr = "dsl.vec2(" + sa + ", " + sb + ")"
             elif ins.op == IR_OP_CONSTRUCT_VEC3:
@@ -963,45 +1217,17 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             elif ins.op == IR_OP_CONSTRUCT_VEC4:
                 expr = "dsl.vec4(" + sa + ", " + sb + ", " + sc + ", " + sd + ")"
             elif ins.op == IR_OP_EXTRACT:
-                expr = "dsl.extract(" + sa + ", " + String(Int(ins.const_u32)) + ")"
+                expr = "dsl.extract(" + sa + ", UInt32(" + String(Int(ins.const_u32)) + "), " + String(ins.result_type) + ")"
             elif ins.op == IR_OP_VEC_DOT:
-                expr = "dsl.dot(" + sa + ", " + sb + ")"
+                expr = "dsl.vec_dot(" + sa + ", " + sb + ")"
             elif ins.op == IR_OP_VEC_CROSS:
-                expr = "dsl.cross(" + sa + ", " + sb + ")"
+                expr = "dsl.vec_cross(" + sa + ", " + sb + ")"
             else:
-                expr = "dsl." + ir_op_name(ins.op) + "(" + sa + (", " + sb if ins.b != 0 else "") + (", " + sc if ins.c != 0 else "") + ")"
-            var lbl_note = (" (" + ins.label + ")") if (ins.label.byte_length() > 0 and ins.label != ir_op_name(ins.op)) else String("")
-            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + lbl_note + "\n"
-
-        # Bind outputs from traversed SSA IDs
-        var albedo_ref = String("inp.color")
-        var rough_ref = String("dsl.const_f32(Float32(0.45))")
-        var metal_ref = String("dsl.const_f32(Float32(0.0))")
-        var emiss_ref = String("")
-        var opac_ref = String("")
+                expr = "dsl.const_f32(Float32(0.0))"
+            body += "    var " + dst + " = " + expr + "  # " + ir_op_name(ins.op) + "\n"
         for oi in range(len(ir.outputs)):
             ref outp = ir.outputs[oi]
-            var onm = outp.name.lower()
-            var oref = "s_" + String(outp.id)
-            if onm.find("albedo") >= 0 or onm.find("color") >= 0:
-                albedo_ref = oref
-            elif onm.find("rough") >= 0:
-                rough_ref = oref
-            elif onm.find("metal") >= 0:
-                metal_ref = oref
-            elif onm.find("emiss") >= 0:
-                emiss_ref = oref
-            elif onm.find("opac") >= 0 or onm.find("alpha") >= 0:
-                opac_ref = oref
-        body += "    var out = SurfaceShaderOutputs()\n"
-        body += "    out.base_color = " + albedo_ref + "\n"
-        body += "    out.roughness = " + rough_ref + "\n"
-        body += "    out.metallic = " + metal_ref + "\n"
-        if emiss_ref.byte_length() > 0:
-            body += "    out.emissive = " + emiss_ref + "\n"
-        if opac_ref.byte_length() > 0:
-            body += "    out.opacity = " + opac_ref + "\n"
-        body += "    return out\n"
+            body += '    dsl.surface_output("' + outp.name + '", s_' + String(outp.id) + ", " + String(outp.type_kind) + ")\n"
         return body^
 
     def apply_edits_to_shader_ir(mut self) -> Bool:
@@ -1013,6 +1239,19 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         var n = len(self.nodes)
         if n == 0:
             return False
+
+        # Never silently truncate a cached Shader IR whose visual projection was truncated on load:
+        # sync tweaked parameters in-place while preserving all original SSA instructions.
+        if self.shader_ir_truncated and self.has_cached_shader_ir:
+            for pi in range(len(self.params)):
+                ref sp = self.params[pi]
+                if sp.owner_node_id >= 0 and sp.owner_node_id < 16:
+                    self.cached_shader_ir.params.values[sp.owner_node_id] = sp.value
+                    self.shader_params.values[sp.owner_node_id] = sp.value
+            self.cached_shader_ir.rebuild_blocks()
+            self.params_dirty = False
+            self.live_compile_count += 1
+            return validate_ir(self.cached_shader_ir).valid
 
         var ir_name = self.cached_shader_ir.name if self.has_cached_shader_ir else self.graph_title
         if ir_name.startswith("SurfaceShader: "):
@@ -1030,6 +1269,9 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             rebuilt.is_portable = prev_ir.is_portable
             rebuilt.non_portable_reason = prev_ir.non_portable_reason
             rebuilt.stage_meta = prev_ir.stage_meta.copy()
+            rebuilt.buffers = prev_ir.buffers.copy()
+            rebuilt.lds_arrays = prev_ir.lds_arrays.copy()
+            rebuilt.images = prev_ir.images.copy()
             rebuilt.params = self.shader_params.copy()
         else:
             rebuilt.params = self.shader_params.copy()
@@ -1080,20 +1322,26 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 node_ssa[ni] = next_ssa
                 next_ssa += 1
 
+        var emitted_flag = List[Bool](length=n, fill=False)
+        var ssa_types = List[Int](length=Int(next_ssa) + 1, fill=0)
         var first_valid_ssa = UInt32(0)
+        var first_f32_ssa = UInt32(0)
+        var first_u32_ssa = UInt32(0)
+        var first_bool_ssa = UInt32(0)
+
         for ti in range(len(topo)):
             var ni = topo[ti]
             ref nd = self.nodes[ni]
             if nd.title.startswith("out."):
                 continue
 
-            # Collect incoming edges sorted by dst_pin
+            # Collect incoming edges from ALREADY-EMITTED predecessors, sorted by dst_pin
             var in_srcs = List[Int]()
             var in_pins = List[Int]()
             for ei in range(len(self.edges)):
                 if self.edges[ei].dst_idx == ni:
                     var s = self.edges[ei].src_idx
-                    if s >= 0 and s < n and node_ssa[s] != 0:
+                    if s >= 0 and s < n and s != ni and emitted_flag[s] and node_ssa[s] != 0:
                         in_srcs.append(s)
                         in_pins.append(self.edges[ei].dst_pin)
             for a in range(1, len(in_srcs)):
@@ -1108,8 +1356,6 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 in_pins[j + 1] = kp
 
             var ssa_id = node_ssa[ni]
-            if first_valid_ssa == 0:
-                first_valid_ssa = ssa_id
 
             var low_t = nd.title.lower()
             var is_param_badge = nd.badge_text.startswith("p") and _gi_parse_uint_after(nd.badge_text, 1) >= 0
@@ -1141,7 +1387,40 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                     tkind = IR_TYPE_VEC2
                 elif low_t == "color" or low_t == "base_color" or low_t == "albedo" or low_t == "world_pos" or low_t == "pos" or low_t == "world_normal" or low_t == "normal":
                     tkind = IR_TYPE_VEC3
-                rebuilt.inputs.append(ShaderIrInput(ssa_id, nd.title, tkind, pslot))
+                if pslot >= 0:
+                    tkind = IR_TYPE_F32
+                    var clamped_slot = max(0, min(15, pslot))
+                    rebuilt.inputs.append(ShaderIrInput(ssa_id, nd.title, IR_TYPE_F32, clamped_slot))
+                    rebuilt.insts.append(
+                        ShaderIrInst.make(
+                            IR_OP_PARAM_F32,
+                            result_id=ssa_id,
+                            result_type=IR_TYPE_F32,
+                            const_u32=UInt32(clamped_slot),
+                            const_f32=rebuilt.params.values[clamped_slot],
+                            label=nd.title,
+                        )
+                    )
+                else:
+                    rebuilt.inputs.append(ShaderIrInput(ssa_id, nd.title, tkind, -1))
+                    rebuilt.insts.append(
+                        ShaderIrInst.make(
+                            IR_OP_INPUT,
+                            result_id=ssa_id,
+                            result_type=tkind,
+                            label=nd.title,
+                        )
+                    )
+                emitted_flag[ni] = True
+                ssa_types[Int(ssa_id)] = tkind
+                if first_valid_ssa == 0:
+                    first_valid_ssa = ssa_id
+                if tkind == IR_TYPE_F32 and first_f32_ssa == 0:
+                    first_f32_ssa = ssa_id
+                elif tkind == IR_TYPE_U32 and first_u32_ssa == 0:
+                    first_u32_ssa = ssa_id
+                elif tkind == IR_TYPE_BOOL and first_bool_ssa == 0:
+                    first_bool_ssa = ssa_id
                 continue
 
             var op_info = _shader_op_from_label(nd.title, nd.subtitle, len(in_srcs))
@@ -1151,12 +1430,15 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             var const_u = UInt32(0)
             var const_f = Float32(0.0)
 
-            # Recover original constant / type metadata if this node came from prev_ir `%id`
+            # Recover original opcode / constant / type metadata if this node came from prev_ir `%id`
             if self.has_cached_shader_ir and nd.subtitle.startswith("%"):
                 var orig_id = _gi_parse_uint_after(nd.subtitle, 1)
                 if orig_id > 0:
                     for oi in range(len(prev_ir.insts)):
                         if Int(prev_ir.insts[oi].result_id) == orig_id:
+                            if ir_op_name(prev_ir.insts[oi].op) == nd.title:
+                                op_code = prev_ir.insts[oi].op
+                                is_exact = True
                             rtype = prev_ir.insts[oi].result_type
                             const_u = prev_ir.insts[oi].const_u32
                             const_f = prev_ir.insts[oi].const_f32
@@ -1164,24 +1446,159 @@ struct GraphInspectorState(Copyable, Movable, Resource):
 
             if op_code == IR_OP_CONST_F32 and const_f == Float32(0.0):
                 const_f = _gi_parse_f32_opt(nd.subtitle, Float32(1.0))
-            elif op_code == IR_OP_PARAM_F32 and const_u == UInt32(0):
-                var parsed_slot = _gi_parse_uint_after(nd.subtitle, 0)
-                if parsed_slot >= 0:
-                    const_u = UInt32(parsed_slot)
-            for pi in range(len(self.params)):
-                if self.params[pi].owner_node_id == nd.id:
-                    const_f = self.params[pi].value
-                    break
+            elif op_code == IR_OP_PARAM_F32:
+                if const_u == UInt32(0):
+                    var parsed_slot = _gi_parse_uint_after(nd.subtitle, 0)
+                    if parsed_slot >= 0 and parsed_slot < 16:
+                        const_u = UInt32(parsed_slot)
+                var p_slot_i = max(0, min(15, Int(const_u)))
+                const_u = UInt32(p_slot_i)
+                const_f = rebuilt.params.values[p_slot_i]
+                rtype = IR_TYPE_F32
 
-            var a_id = node_ssa[in_srcs[0]] if len(in_srcs) >= 1 else first_valid_ssa
-            var b_id = node_ssa[in_srcs[1]] if len(in_srcs) >= 2 else a_id
-            var c_id = node_ssa[in_srcs[2]] if len(in_srcs) >= 3 else b_id
-            var d_id = node_ssa[in_srcs[3]] if len(in_srcs) >= 4 else c_id
-            if op_code == IR_OP_CONST_F32 or op_code == IR_OP_CONST_U32 or op_code == IR_OP_CONST_I32 or op_code == IR_OP_CONST_BOOL or op_code == IR_OP_PARAM_F32 or op_code == IR_OP_INPUT:
-                a_id = UInt32(0)
-                b_id = UInt32(0)
-                c_id = UInt32(0)
-                d_id = UInt32(0)
+            var is_nullary = (
+                op_code == IR_OP_CONST_F32
+                or op_code == IR_OP_CONST_U32
+                or op_code == IR_OP_CONST_I32
+                or op_code == IR_OP_CONST_BOOL
+                or op_code == IR_OP_PARAM_F32
+                or op_code == IR_OP_INPUT
+            )
+
+            var a_id = UInt32(0)
+            var b_id = UInt32(0)
+            var c_id = UInt32(0)
+            var d_id = UInt32(0)
+            if not is_nullary:
+                var fallback_f32 = first_f32_ssa
+                if len(in_srcs) >= 1:
+                    a_id = node_ssa[in_srcs[0]]
+                elif fallback_f32 != 0:
+                    a_id = fallback_f32
+                elif first_valid_ssa != 0:
+                    a_id = first_valid_ssa
+                if len(in_srcs) >= 2:
+                    b_id = node_ssa[in_srcs[1]]
+                else:
+                    b_id = a_id
+                if len(in_srcs) >= 3:
+                    c_id = node_ssa[in_srcs[2]]
+                else:
+                    c_id = b_id
+                if len(in_srcs) >= 4:
+                    d_id = node_ssa[in_srcs[3]]
+                else:
+                    d_id = c_id
+
+                # Never allow self-use (`a_id == ssa_id` etc.) or undefined operand (`0`)
+                var invalid_operands = (a_id == 0 or a_id == ssa_id or b_id == ssa_id or c_id == ssa_id or d_id == ssa_id)
+                if not invalid_operands:
+                    var ta = ssa_types[Int(a_id)]
+                    var tb = ssa_types[Int(b_id)] if b_id != 0 else 0
+                    var tc = ssa_types[Int(c_id)] if c_id != 0 else 0
+                    var td = ssa_types[Int(d_id)] if d_id != 0 else 0
+                    if (
+                        op_code == IR_OP_FNEG or op_code == IR_OP_FABS or op_code == IR_OP_FLOOR or op_code == IR_OP_FRACT
+                        or op_code == IR_OP_SIN or op_code == IR_OP_COS or op_code == IR_OP_EXP2 or op_code == IR_OP_LOG2
+                        or op_code == IR_OP_SQRT or op_code == IR_OP_RSQRT
+                    ):
+                        if ta != IR_TYPE_F32:
+                            if fallback_f32 != 0:
+                                a_id = fallback_f32
+                            else:
+                                invalid_operands = True
+                        b_id = UInt32(0); c_id = UInt32(0); d_id = UInt32(0)
+                        rtype = IR_TYPE_F32
+                    elif (
+                        op_code == IR_OP_FADD or op_code == IR_OP_FSUB or op_code == IR_OP_FMUL or op_code == IR_OP_FDIV
+                        or op_code == IR_OP_FMIN or op_code == IR_OP_FMAX or op_code == IR_OP_POW
+                    ):
+                        if ta != IR_TYPE_F32:
+                            if fallback_f32 != 0: a_id = fallback_f32
+                            else: invalid_operands = True
+                        if tb != IR_TYPE_F32:
+                            if fallback_f32 != 0: b_id = fallback_f32
+                            elif a_id != 0 and ssa_types[Int(a_id)] == IR_TYPE_F32: b_id = a_id
+                            else: invalid_operands = True
+                        c_id = UInt32(0); d_id = UInt32(0)
+                        rtype = IR_TYPE_F32
+                    elif op_code == IR_OP_FMA or op_code == IR_OP_FCLAMP:
+                        if ta != IR_TYPE_F32:
+                            if fallback_f32 != 0: a_id = fallback_f32
+                            else: invalid_operands = True
+                        if tb != IR_TYPE_F32:
+                            if fallback_f32 != 0: b_id = fallback_f32
+                            elif a_id != 0 and ssa_types[Int(a_id)] == IR_TYPE_F32: b_id = a_id
+                            else: invalid_operands = True
+                        if tc != IR_TYPE_F32:
+                            if fallback_f32 != 0: c_id = fallback_f32
+                            elif a_id != 0 and ssa_types[Int(a_id)] == IR_TYPE_F32: c_id = a_id
+                            else: invalid_operands = True
+                        d_id = UInt32(0)
+                        rtype = IR_TYPE_F32
+                    elif op_code == IR_OP_CONSTRUCT_VEC2:
+                        if ta != IR_TYPE_F32 or tb != IR_TYPE_F32:
+                            invalid_operands = True
+                        c_id = UInt32(0); d_id = UInt32(0)
+                        rtype = IR_TYPE_VEC2
+                    elif op_code == IR_OP_CONSTRUCT_VEC3:
+                        if ta != IR_TYPE_F32 or tb != IR_TYPE_F32 or tc != IR_TYPE_F32:
+                            invalid_operands = True
+                        d_id = UInt32(0)
+                        rtype = IR_TYPE_VEC3
+                    elif op_code == IR_OP_CONSTRUCT_VEC4:
+                        if ta != IR_TYPE_F32 or tb != IR_TYPE_F32 or tc != IR_TYPE_F32 or td != IR_TYPE_F32:
+                            invalid_operands = True
+                        rtype = IR_TYPE_VEC4
+                    elif op_code == IR_OP_SELECT_F32:
+                        if ta != IR_TYPE_BOOL or tb != IR_TYPE_F32 or tc != IR_TYPE_F32:
+                            invalid_operands = True
+                        d_id = UInt32(0)
+                        rtype = IR_TYPE_F32
+                    elif op_code == IR_OP_SELECT_U32:
+                        if ta != IR_TYPE_BOOL or b_id == 0 or c_id == 0:
+                            invalid_operands = True
+                        d_id = UInt32(0)
+                    elif op_code == IR_OP_EXTRACT:
+                        var max_lane = (
+                            2 if (ta == IR_TYPE_VEC2 or ta == IR_TYPE_UVEC2)
+                            else (3 if ta == IR_TYPE_VEC3 else (4 if ta == IR_TYPE_VEC4 else 0))
+                        )
+                        if max_lane == 0 or Int(const_u) >= max_lane:
+                            invalid_operands = True
+                        b_id = UInt32(0); c_id = UInt32(0); d_id = UInt32(0)
+                    elif op_code == IR_OP_VEC_DOT:
+                        if ta < IR_TYPE_VEC2 or ta > IR_TYPE_VEC4 or ta != tb:
+                            invalid_operands = True
+                        c_id = UInt32(0); d_id = UInt32(0)
+                        rtype = IR_TYPE_F32
+                    elif op_code == IR_OP_VEC_CROSS:
+                        if ta != IR_TYPE_VEC3 or tb != IR_TYPE_VEC3:
+                            invalid_operands = True
+                        c_id = UInt32(0); d_id = UInt32(0)
+                        rtype = IR_TYPE_VEC3
+                    elif op_code == IR_OP_SAMPLE_GRAD:
+                        if ta != IR_TYPE_U32 or tb != IR_TYPE_VEC2 or tc != IR_TYPE_VEC2 or td != IR_TYPE_VEC2:
+                            invalid_operands = True
+                    elif op_code == IR_OP_SAMPLE_LOD:
+                        if ta != IR_TYPE_U32 or tb != IR_TYPE_VEC2 or tc != IR_TYPE_F32:
+                            invalid_operands = True
+                        d_id = UInt32(0)
+                    elif op_code == IR_OP_SAMPLE_2D:
+                        if ta != IR_TYPE_VEC2:
+                            invalid_operands = True
+                        b_id = UInt32(0); c_id = UInt32(0); d_id = UInt32(0)
+
+                if invalid_operands:
+                    op_code = IR_OP_CONST_F32
+                    rtype = IR_TYPE_F32
+                    a_id = UInt32(0); b_id = UInt32(0); c_id = UInt32(0); d_id = UInt32(0)
+                    const_f = Float32(0.0)
+                    const_u = bitcast[DType.uint32](const_f)
+
+            if op_code == IR_OP_CONST_F32:
+                rtype = IR_TYPE_F32
+                const_u = bitcast[DType.uint32](const_f)
 
             var inst_lbl = nd.title if (not is_exact or nd.title != ir_op_name(op_code)) else String("")
             rebuilt.insts.append(
@@ -1198,8 +1615,18 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                     label=inst_lbl,
                 )
             )
+            emitted_flag[ni] = True
+            ssa_types[Int(ssa_id)] = rtype
+            if first_valid_ssa == 0:
+                first_valid_ssa = ssa_id
+            if rtype == IR_TYPE_F32 and first_f32_ssa == 0:
+                first_f32_ssa = ssa_id
+            elif rtype == IR_TYPE_U32 and first_u32_ssa == 0:
+                first_u32_ssa = ssa_id
+            elif rtype == IR_TYPE_BOOL and first_bool_ssa == 0:
+                first_bool_ssa = ssa_id
 
-        # Emit output declarations wired from incoming edges
+        # Emit output declarations wired from the LAST incoming edge so user re-wires override old wires
         for ti in range(len(topo)):
             var ni = topo[ti]
             ref nd = self.nodes[ni]
@@ -1210,16 +1637,21 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             for ei in range(len(self.edges)):
                 if self.edges[ei].dst_idx == ni:
                     var s = self.edges[ei].src_idx
-                    if s >= 0 and s < n and node_ssa[s] != 0:
+                    if s >= 0 and s < n and emitted_flag[s] and node_ssa[s] != 0:
                         src_ssa = node_ssa[s]
-                        break
             if src_ssa != 0:
-                rebuilt.outputs.append(ShaderIrOutput(out_name, src_ssa, _shader_type_from_label(nd.badge_text)))
+                var out_t = ssa_types[Int(src_ssa)] if ssa_types[Int(src_ssa)] != 0 else _shader_type_from_label(nd.badge_text)
+                rebuilt.outputs.append(ShaderIrOutput(out_name, src_ssa, out_t))
 
-        # If no explicit output node was present, bind last computed SSA result to albedo
+        # If no explicit output node was present, bind last computed SSA result to base_color
         if len(rebuilt.outputs) == 0 and len(rebuilt.insts) > 0:
             ref last_ins = rebuilt.insts[len(rebuilt.insts) - 1]
             rebuilt.outputs.append(ShaderIrOutput("base_color", last_ins.result_id, last_ins.result_type))
+
+        rebuilt.rebuild_blocks()
+        var vres = validate_ir(rebuilt)
+        if not vres.valid:
+            return False
 
         self.shader_ir_inst_count = rebuilt.inst_count()
         self.shader_ir_portable = rebuilt.is_portable
@@ -1294,21 +1726,22 @@ struct GraphInspectorState(Copyable, Movable, Resource):
 
             for pi in range(len(self.params)):
                 ref p = self.params[pi]
-                if p.owner_node_id != nd.id:
+                if p.owner_node_id != nd.id or not isfinite(p.value):
                     continue
+                var pv = p.value
                 var pn = p.name.lower()
                 if pn.find("count") >= 0 or pn.find("rate") >= 0:
-                    el.spawn_count = max(1, Int(p.value + Float32(0.5)))
+                    el.spawn_count = max(1, min(100000, Int(pv + Float32(0.5))))
                 elif pn.find("radius") >= 0:
-                    el.spawn_radius = max(Float32(0.01), p.value)
+                    el.spawn_radius = max(Float32(0.01), min(Float32(1000.0), pv))
                 elif pn.find("life") >= 0:
-                    el.lifetime = max(Float32(0.05), p.value)
+                    el.lifetime = max(Float32(0.05), min(Float32(600.0), pv))
                 elif pn.find("size") >= 0 or pn.find("scale") >= 0:
-                    el.size_start = max(Float32(0.01), p.value)
+                    el.size_start = max(Float32(0.01), min(Float32(1000.0), pv))
                 elif pn.find("emiss") >= 0 or pn.find("glow") >= 0:
-                    el.emissive_boost = max(Float32(0.0), p.value)
+                    el.emissive_boost = max(Float32(0.0), min(Float32(1000.0), pv))
                 elif pn.find("turb") >= 0 or pn.find("force") >= 0 or pn.find("speed") >= 0:
-                    el.turbulence_strength = max(Float32(0.0), p.value)
+                    el.turbulence_strength = max(Float32(0.0), min(Float32(1000.0), pv))
 
             tree.elements.append(el^)
 
@@ -1343,7 +1776,28 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             path = String("build/ejected_surface_shader.mojo")
             src = (
                 '"""Ejected from Flint Studio Graph Inspector (Read/Debug-First -> Pure Mojo 1.2)."""\n'
-                "from flint.render.shader_dsl import ShaderDsl, ShaderParamBlock\n"
+                "from flint.render.shader_dsl import (\n"
+                "    ShaderDsl,\n"
+                "    ShaderIrBuilder,\n"
+                "    ShaderParamBlock,\n"
+                "    abs_f,\n"
+                "    clamp_f,\n"
+                "    cos_f,\n"
+                "    cross,\n"
+                "    exp2_f,\n"
+                "    floor_f,\n"
+                "    fma_f,\n"
+                "    fract_f,\n"
+                "    log2_f,\n"
+                "    max_f,\n"
+                "    min_f,\n"
+                "    pow_f,\n"
+                "    rsqrt_f,\n"
+                "    select_f,\n"
+                "    select_u,\n"
+                "    sin_f,\n"
+                "    sqrt_f,\n"
+                ")\n"
                 "from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs\n\n"
                 "def build_ejected_params() -> ShaderParamBlock:\n"
                 "    var p = ShaderParamBlock()\n"
@@ -1358,6 +1812,9 @@ struct GraphInspectorState(Copyable, Movable, Resource):
                 "    return p^\n\n"
                 "def eval_ejected_surface(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:\n"
                 + self._eject_shader_ir_body()
+                + "\n"
+                "def build_ejected_shader_ir(mut dsl: ShaderIrBuilder):\n"
+                + self._eject_shader_ir_builder_body()
                 + "\n"
                 "def make_ejected_shader() -> SurfaceShader:\n"
                 '    return SurfaceShader("' + self.graph_title + '", eval_ejected_surface).with_params(build_ejected_params())\n'
@@ -1519,9 +1976,23 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             kept_edges.append(VisualGraphEdge(ns, nd, e.src_pin, e.dst_pin))
         self.edges = kept_edges^
         var kept_params = List[SafeGraphParam]()
-        for pi in range(len(self.params)):
-            if self.params[pi].owner_node_id != removed_id:
+        if self.mode == GRAPH_MODE_SHADER_IR:
+            # In Shader IR mode, `owner_node_id` is the `ShaderParamBlock` slot (0..15), NOT `nd.id`.
+            for pi in range(len(self.params)):
                 kept_params.append(self.params[pi].copy())
+        elif self.mode == GRAPH_MODE_BEHAVIOR_TREE:
+            # In BehaviorTree mode, `owner_node_id` is the visual node index; drop removed & shift > node_idx.
+            for pi in range(len(self.params)):
+                var p = self.params[pi].copy()
+                if p.owner_node_id == node_idx:
+                    continue
+                if p.owner_node_id > node_idx:
+                    p.owner_node_id -= 1
+                kept_params.append(p^)
+        else:
+            for pi in range(len(self.params)):
+                if self.params[pi].owner_node_id != removed_id:
+                    kept_params.append(self.params[pi].copy())
         self.params = kept_params^
         if self.selected_node == node_idx:
             self.selected_node = -1
@@ -1591,6 +2062,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
         self.nodes.clear()
         self.edges.clear()
         self.params.clear()
+        self.selected_node = -1
+        self.params_dirty = False
         for i in range(len(node_titles)):
             var op_sub = node_ops[i] if i < len(node_ops) else String("vfx.node")
             self.nodes.append(
@@ -1600,7 +2073,8 @@ struct GraphInspectorState(Copyable, Movable, Resource):
             var s = links[li][0]
             var d = links[li][1]
             if s >= 0 and s < len(self.nodes) and d >= 0 and d < len(self.nodes) and s != d:
-                self.edges.append(VisualGraphEdge(s, d, 0, 0))
+                if not self._would_create_cycle(s, d):
+                    self.edges.append(VisualGraphEdge(s, d, 0, 0))
         compute_sugiyama_layers(self.nodes, self.edges)
 
     def to_json(self) -> String:
@@ -1701,19 +2175,26 @@ def draw_graph_inspector_panel(
         if click and hov:
             if state.mode != ti:
                 state.mode = ti
+                state.nodes.clear()
+                state.edges.clear()
+                state.params.clear()
+                state.selected_node = -1
+                state.params_dirty = False
                 if ti == GRAPH_MODE_SHADER_IR and state.has_cached_shader_ir:
                     var ir_copy = state.cached_shader_ir.copy()
                     state.load_shader_ir(ir_copy)
                 elif ti == GRAPH_MODE_WORLD_RECIPE and state.has_cached_world_recipe:
                     var wr_copy = state.cached_world_recipe.copy()
                     state.load_world_recipe(wr_copy)
-                elif ti == GRAPH_MODE_VFX_GRAPH and len(state.nodes) == 0:
+                elif ti == GRAPH_MODE_VFX_GRAPH:
                     state.load_vfx_graph(
                         "StudioVfx",
                         [String("Spawn"), String("Force"), String("Render")],
                         [String("vfx.spawn"), String("vfx.force"), String("vfx.ribbon")],
                         [(0, 1), (1, 2)],
                     )
+                else:
+                    state.graph_title = String("(no graph bound)")
         tx += tw + Float32(4.0)
 
     var ej_w = Float32(92.0)
