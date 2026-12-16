@@ -1175,6 +1175,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
     {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
     {"name": "arch", "handler": "native", "category": "Creative & Procedural Tools", "usage": "arch <zoning|program|axon|bom|verify>", "summary": "Pure-Mojo Architectural Suite (3D zoning, space programming, HLR axon & CSI BOM)"},
+    {"name": "char", "handler": "native", "category": "Creative & Procedural Tools", "usage": "char <groom-presets|groom-bind|wardrobe-demo|fit-capsules|audit-glb>", "summary": "Pure-Mojo Character Groom (.cbhair/.cbbind), Wardrobe Conforming & GLB Conformance Guard"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5588,6 +5589,24 @@ def _cmd_arch(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_char(argv: Sequence[str]) -> int:
+    """Pure-Mojo Character Groom, Wardrobe & GLB Conformance CLI."""
+    return _run_mojo_tool(
+        argv,
+        name="char",
+        description="Pure-Mojo Character Studio: .cbhair/.cbbind canonical grooms, Cosserat hair physics, wardrobe conforming, body culling, bone capsules & GLB conformance guard.",
+        actions=("groom-presets", "groom-bind", "wardrobe-demo", "fit-capsules", "audit-glb"),
+        tool_src_name="char_tool.mojo",
+        bin_name="flint-char",
+        dep_sources=(
+            ROOT / "src" / "flint" / "anim" / "groom_v5.mojo",
+            ROOT / "src" / "flint" / "anim" / "wardrobe_fit.mojo",
+            ROOT / "src" / "flint" / "physics" / "bvh.mojo",
+            ROOT / "src" / "flint" / "assets" / "glb_writer.mojo",
+        ),
+    )
+
+
 def _cmd_rig(argv: Sequence[str]) -> int:
     """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
     return _run_mojo_tool(
@@ -7211,6 +7230,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_scan(rest)
         if sub == "arch":
             return _cmd_arch(rest)
+        if sub == "char":
+            return _cmd_char(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":

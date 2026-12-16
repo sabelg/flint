@@ -295,6 +295,8 @@ def studio2_tool_specs() -> List[McpToolSpec]:
     specs.append(McpToolSpec("arch.verify_requirements", False, True))
     specs.append(McpToolSpec("arch.bom_takeoff", False, True))
     specs.append(McpToolSpec("arch.axon_sheet", False, True))
+    specs.append(McpToolSpec("char.audit_glb", False, True))
+    specs.append(McpToolSpec("char.fit_capsules", False, True))
     # Mutating Studio 2 tools (`mutating=True`)
     specs.append(McpToolSpec("memory.write", True, False))
     specs.append(McpToolSpec("director.plan", True, False))
@@ -330,6 +332,9 @@ def studio2_tool_specs() -> List[McpToolSpec]:
     specs.append(McpToolSpec("arch.zoning_envelope", True, False))
     specs.append(McpToolSpec("arch.space_program", True, False))
     specs.append(McpToolSpec("arch.sync_to_scene", True, False))
+    specs.append(McpToolSpec("char.groom_bind", True, False))
+    specs.append(McpToolSpec("char.groom_sim", True, False))
+    specs.append(McpToolSpec("char.wardrobe_conform", True, False))
     return specs^
 
 
@@ -450,6 +455,7 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String, mode: String = "", kind
             or tool_name == "studio.gate_define"
             or tool_name.startswith("scan.")
             or tool_name.startswith("arch.")
+            or tool_name.startswith("char.")
         )
 
     if role == ROLE_LOOKDEV_ARTIST:
@@ -480,6 +486,7 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String, mode: String = "", kind
             or tool_name == "studio.gate_define"
             or tool_name.startswith("scan.")
             or tool_name.startswith("arch.")
+            or tool_name.startswith("char.")
         )
 
     if role == ROLE_GAMEPLAY_CODER:
@@ -506,6 +513,7 @@ def role_allows_mcp_tool(role: UInt8, tool_name: String, mode: String = "", kind
             or tool_name == "studio.gate_define"
             or tool_name.startswith("scan.")
             or tool_name.startswith("arch.")
+            or tool_name.startswith("char.")
         )
 
     if role == ROLE_QA_PLAYTESTER:
