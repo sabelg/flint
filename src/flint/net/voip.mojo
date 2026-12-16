@@ -530,7 +530,8 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.has_seq_anchor = False
         self.last_good_pcm = List[Int16]()
         self.plc_streak = 0
-        self.plc_pitch_period = 80
+        var init_sr = sample_rate if sample_rate > 0 else VOIP_SAMPLE_RATE
+        self.plc_pitch_period = max(16, (80 * init_sr + 8000) // 16000)
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
         self.opus_decoder = OpusDecoder(sample_rate, 1)
@@ -581,7 +582,8 @@ struct VoipJitterBuffer(Copyable, Movable):
         self.has_seq_anchor = False
         self.last_good_pcm.clear()
         self.plc_streak = 0
-        self.plc_pitch_period = 80
+        var rst_sr = self.opus_decoder.sample_rate if self.opus_decoder.sample_rate > 0 else VOIP_SAMPLE_RATE
+        self.plc_pitch_period = max(16, (80 * rst_sr + 8000) // 16000)
         self.plc_phase = 0
         self.lpc_a = Array[Float32, 4](fill=Float32(0.0))
         self.opus_decoder.reset()
@@ -598,22 +600,27 @@ struct VoipJitterBuffer(Copyable, Movable):
         return c
 
     def _analyze_plc_model(mut self, pcm: List[Int16]):
-        """Extracts pitch period (normalized autocorrelation) + 4th-order Levinson-Durbin LPC."""
+        """Extracts pitch period (normalized autocorrelation, sample-rate scaled `#062`) + 4th-order Levinson-Durbin LPC."""
         var n = len(pcm)
         if n < 32:
             return
-        # 1. Pitch period lag search in [20..120] (~133 Hz to 800 Hz at 16 kHz)
-        var max_lag = min(120, n // 2)
-        var min_lag = min(20, max_lag)
-        var best_lag = min(max(20, self.plc_pitch_period), max_lag)
+        # 1. Pitch period lag search scaled proportionally to sample_rate (~133 Hz to 800 Hz):
+        #    16 kHz -> [20..120], 24 kHz -> [30..180], 48 kHz -> [60..360].
+        var sr = self.opus_decoder.sample_rate if self.opus_decoder.sample_rate > 0 else VOIP_SAMPLE_RATE
+        var sr_min_lag = max(16, (20 * sr + 8000) // 16000)
+        var sr_max_lag = max(sr_min_lag + 8, (120 * sr + 8000) // 16000)
+        var max_lag = min(sr_max_lag, n // 2)
+        var min_lag = min(sr_min_lag, max_lag)
+        var best_lag = min(max(min_lag, self.plc_pitch_period), max_lag)
         var best_corr = Float32(-1.0)
         var step_lag = 1
         var lag = min_lag
+        var win_cap = max(160, (160 * sr + 8000) // 16000)
         while lag <= max_lag:
             var num = Float32(0.0)
             var den_a = Float32(1.0e-6)
             var den_b = Float32(1.0e-6)
-            var wlen = min(n - lag, 160)
+            var wlen = min(n - lag, win_cap)
             var base = n - wlen
             for i in range(wlen):
                 var a = Float32(Int(pcm[base + i])) / Float32(32768.0)
@@ -630,7 +637,7 @@ struct VoipJitterBuffer(Copyable, Movable):
 
         # 2. 4th-order autocorrelation r[0..4] + Levinson-Durbin recursion for LPC prediction
         var r = Array[Float32, 5](fill=Float32(0.0))
-        var start_i = max(0, n - 160)
+        var start_i = max(0, n - win_cap)
         for k in range(5):
             var acc = Float32(0.0)
             for i in range(start_i + k, n):

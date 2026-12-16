@@ -290,9 +290,12 @@ from flint.platform.os import (
     remove_file,
     write_bytes,
 )
+from flint.ecs.world import World
+from flint.platform.macos_audio import MacOsAudioUnitSink, _macos_au_hotplug_callback
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
 from flint.studio.audio_deck_panel import (
     AUDIO_ACT_LOAD_FLMIX,
+    AUDIO_TAB_CYCLES,
     AUDIO_TAB_MIXER,
     AudioDeckPanelState,
     draw_audio_deck_panel,
@@ -3750,8 +3753,157 @@ def test_v22_d_cycles_ugens_aec_antialiased_plc_mix_preset() raises:
     print("  [PASS] v22-D: Cycles env_adsr/fm_ugen_mod/svf_*_mod, Anti-Aliased Variable-Rate AEC/PLC & Standalone apply_mix_preset (#061/#062/#063)")
 
 
+def test_v23_d_coreaudio_hotplug_voip_aec_ring_plc_and_audio_deck_scroll() raises:
+    """#031/#062/#063: Verifies CoreAudio hotplug `-1` return inside `push_quantum_gated`,
+    VOIP AEC FIFO gate + remote talker ring cleanup on sample-rate change + 48 kHz PLC pitch lag
+    scaling, and Audio Deck >4-track `track_scroll_offset`, step sound badges & non-destructive step-add/mute."""
+    # 1. #031: Live CoreAudio hotplug detection inside MacOsAudioUnitSink.push_quantum_gated
+    var sink = MacOsAudioUnitSink()
+    assert_true(sink.ensure_ring_allocated())
+    var pcm_q = List[Float32](length=256 * 2, fill=Float32(0.25))
+    assert_equal(sink.push_quantum_gated(pcm_q, 256), 256)
+    assert_false(sink.hotplug_changed())
+    # Simulate CoreAudio HAL default-device hotplug listener bump (e.g., AirPods / USB DAC)
+    _ = _macos_au_hotplug_callback(UInt32(1), UInt32(1), 0, sink.ring_state_ptr)
+    assert_true(sink.hotplug_changed())
+    assert_equal(
+        sink.push_quantum_gated(pcm_q, 256),
+        -1,
+        "#031: push_quantum_gated must return -1 on hotplug so AudioRtEngine drops & re-opens backend",
+    )
+    assert_false(sink.hotplug_changed(), "#031: push_quantum_gated must acknowledge hotplug_gen")
+    assert_equal(sink.push_quantum_gated(pcm_q, 256), 256, "#031: subsequent push after ack must succeed")
+    sink.close()
+
+    # 2a. #062: VOIP AEC FIFO gate (must require full frame_samples before popping far-end ref)
+    var rt_aec = VoipRuntimeResource(local_talker_id=7, sample_rate=24000, frame_samples=480)
+    rt_aec.open_loopback_mic()
+    rt_aec.vad_enabled = False
+    var mic_frame = _make_sine_pcm16(Float32(300.0), 480, 24000, Float32(0.5))
+    var partial_ref = _make_sine_pcm16(Float32(300.0), 200, 24000, Float32(0.4))
+    rt_aec.capture.push_loopback_pcm(mic_frame)
+    rt_aec.set_far_end_reference(partial_ref)
+    assert_equal(rt_aec.far_end_reference_buffered(), 200)
+    assert_equal(rt_aec.capture_and_encode(Vec3(), Float32(35.0), 1), 1)
+    assert_equal(
+        rt_aec.far_end_reference_buffered(),
+        200,
+        "#062: partial far-end ref (< frame_samples) must NOT be drained/zero-padded into AEC",
+    )
+    assert_equal(rt_aec.aec.blocks_processed, 0, "#062: AEC must skip partial far-end reference")
+    # Push remaining 280 samples (total 480 == frame_samples) -> AEC must drain 1 full frame cleanly
+    var rest_ref = _make_sine_pcm16(Float32(300.0), 280, 24000, Float32(0.4))
+    rt_aec.set_far_end_reference(rest_ref)
+    rt_aec.capture.push_loopback_pcm(mic_frame)
+    assert_equal(rt_aec.capture_and_encode(Vec3(), Float32(35.0), 1), 1)
+    assert_equal(rt_aec.far_end_reference_buffered(), 0, "#062: full frame_samples far-end ref must be popped 1:1")
+    assert_true(rt_aec.aec.blocks_processed > 0, "#062: AEC must process once >= frame_samples are buffered")
+
+    # 2b. #062: Old live_ring_addr freed cleanly on remote talker sample-rate change (no leak, no double-free)
+    var w = World()
+    _ = w.register_component[VoipTalkerComponent]()
+    _ = w.register_component[LocalTransform]()
+    _ = w.register_component[GlobalTransform]()
+    var srv_v = AudioServer(48000)
+    var rt_v = VoipRuntimeResource(local_talker_id=1, sample_rate=24000, frame_samples=480)
+    var pcm24 = _make_sine_pcm16(Float32(250.0), 480, 24000, Float32(0.45))
+    var op24 = encode_voice_frame_opus(pcm24, UInt16(1), 24000)
+    var pkt24 = VoipChannelPacket(UInt32(42), VOIP_CH_PROXIMITY, UInt16(0), UInt16(1), Vec3(1.0, 0.0, 0.0), Float32(35.0), op24^)
+    rt_v.receive_packet(pkt24.encode())
+    _ = rt_v.sync_talkers(w, srv_v, Float32(0.016))
+    var t_ents = w.query_entities(w.bit_for[VoipTalkerComponent]())
+    assert_equal(len(t_ents), 1)
+    var ring_24 = w.get_ptr[VoipTalkerComponent](t_ents[0]).value()[].live_ring_addr
+    assert_true(ring_24 != 0)
+    assert_equal(len(srv_v.live_pcm_rings), 1)
+    assert_equal(rt_v.rings_freed, 0)
+
+    # Switch remote talker 42 to 48 kHz -> old ring must be unregistered from server & freed cleanly
+    var pcm48 = _make_sine_pcm16(Float32(250.0), 960, 48000, Float32(0.45))
+    var op48 = encode_voice_frame_opus(pcm48, UInt16(2), 48000)
+    var pkt48 = VoipChannelPacket(UInt32(42), VOIP_CH_PROXIMITY, UInt16(0), UInt16(2), Vec3(1.0, 0.0, 0.0), Float32(35.0), op48^)
+    rt_v.receive_packet(pkt48.encode())
+    _ = rt_v.sync_talkers(w, srv_v, Float32(0.016))
+    var ring_48 = w.get_ptr[VoipTalkerComponent](t_ents[0]).value()[].live_ring_addr
+    assert_true(ring_48 != 0 and ring_48 != ring_24)
+    assert_equal(rt_v.ring_reregistrations, 1)
+    assert_equal(rt_v.rings_freed, 1, "#062: old live_ring_addr must be freed on talker sample-rate change")
+    assert_equal(len(srv_v.live_pcm_rings), 1, "#062: server.live_pcm_rings must not leak old ring handles")
+    assert_equal(srv_v.live_pcm_rings[0], ring_48)
+
+    # 2c. #062: Sample-rate scaled VoipJitterBuffer._analyze_plc_model pitch lag bounds at 48 kHz
+    var jb48 = VoipJitterBuffer(16, 2, 48000)
+    # 200 Hz sine at 48 kHz -> exact pitch period = 48000 / 200 = 240 samples (> old 16 kHz cap of 120!)
+    var tone_200hz_48k = _make_sine_pcm16(Float32(200.0), 960, 48000, Float32(0.6))
+    jb48._analyze_plc_model(tone_200hz_48k)
+    assert_true(
+        abs(jb48.plc_pitch_period - 240) <= 2,
+        "#062: 48 kHz PLC pitch analysis must scale lag bounds beyond 120 (got "
+        + String(jb48.plc_pitch_period)
+        + ", expected ~240)",
+    )
+
+    # 3. #063: Audio Deck >4-track track_scroll_offset, step sound badges & non-destructive step-add/mute
+    var deck6 = AudioDeckPanelState()
+    deck6.active_tab = AUDIO_TAB_CYCLES
+    var script6 = (
+        'd1 $ s "bd ~ bd ~"\n'
+        + 'd2 $ s "~ sn ~ sn"\n'
+        + 'd3 $ s "hh*4"\n'
+        + 'd4 $ s "bd ~ sn ~"\n'
+        + 'd5 $ s "cp ~ ~ ~"\n'
+        + 'd6 $ s "~ ~ rim ~"'
+    )
+    var ev6 = deck6.eval_and_analyze_cycles(script6, bpm=Float32(120.0), duration_sec=Float32(0.1))
+    assert_true(ev6[0], "#063: 6-track Cycles script must parse cleanly")
+    assert_equal(len(deck6.step_grid.track_names), 6)
+    assert_equal(deck6.track_scroll_offset, 0)
+    var rng0 = deck6.visible_track_range()
+    assert_equal(rng0[0], 0)
+    assert_equal(rng0[1], 4)
+
+    # Scroll down to expose d5 (idx 4) & d6 (idx 5)
+    deck6.scroll_tracks(2)
+    assert_equal(deck6.track_scroll_offset, 2)
+    var rng2 = deck6.visible_track_range()
+    assert_equal(rng2[0], 2)
+    assert_equal(rng2[1], 6)
+    # Clamps cleanly at max_scroll (6 - 4 = 2)
+    deck6.scroll_tracks(99)
+    assert_equal(deck6.track_scroll_offset, 2)
+
+    # Verify step sound badges on d5 (index 4) and d6 (index 5)
+    assert_equal(deck6.step_grid.step_sound_badge(4, 0), "cp")
+    assert_equal(deck6.step_grid.step_sound_badge(4, 2), "")
+    # Non-destructive step-mute on compiled onset (d5 step 0) preserves cycles_code verbatim
+    assert_true(deck6.toggle_step(4, 0))
+    assert_true(deck6.step_grid.is_step_muted(4, 0))
+    assert_false(deck6.step_grid.is_step_active(4, 0))
+    assert_equal(deck6.cycles_code, script6, "#063: step mute must not rewrite cycles_code")
+    # Non-destructive step-add on empty rest slot (d5 step 2) adds default sound & badge without rewriting cycles_code
+    assert_true(deck6.toggle_step(4, 2))
+    assert_true(deck6.step_grid.has_step_added(4, 2))
+    assert_true(deck6.step_grid.is_step_active(4, 2))
+    assert_equal(deck6.step_grid.step_sound_badge(4, 2), "cp")
+    assert_equal(deck6.cycles_code, script6, "#063: step add must not rewrite cycles_code")
+    var ov_prog = deck6.compile_masked_program(deck6.cycles_code)
+    assert_equal(len(ov_prog.errors), 0)
+    assert_true(len(ov_prog.tracks) == 7, "#063: non-destructive added-step overlay track must compile cleanly")
+
+    # Render Tab 0 with 6 tracks scrolled to offset 2 cleanly
+    var ui6 = UiContext()
+    var inp6 = InputState()
+    var theme6 = StudioTheme()
+    inp6.begin_frame()
+    ui6.begin_frame(inp6, 800.0, 600.0, 0.016)
+    _ = draw_audio_deck_panel(ui6, deck6, RectF(0.0, 0.0, 420.0, 320.0), theme6)
+    ui6.end_frame()
+    assert_equal(deck6.track_scroll_offset, 2)
+    print("  [PASS] v23-D: CoreAudio Hotplug -1, VOIP AEC FIFO Gate/Ring Free/48kHz PLC Pitch & AudioDeck >4-Track Scroll/Badges (#031/#062/#063)")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7..v22-D Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7..v23-D Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -3771,4 +3923,5 @@ def main() raises:
     test_v20_g_flmix_preset_and_non_destructive_step_mute()
     test_v21_e_zero_alloc_cycles_rt_bank_swap_retirement()
     test_v22_d_cycles_ugens_aec_antialiased_plc_mix_preset()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-16 v7..v22-D CUTOVERS PASSED!")
+    test_v23_d_coreaudio_hotplug_voip_aec_ring_plc_and_audio_deck_scroll()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-17 v7..v23-D CUTOVERS PASSED!")

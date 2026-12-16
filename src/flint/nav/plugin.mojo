@@ -137,6 +137,7 @@ struct NavPluginStateResource(Resource, Movable):
         mut self,
         pw: PhysicsWorld,
         cfg: NavMeshConfig = NavMeshConfig(),
+        cache_opt: Optional[Pointer[StreamingNavTileCache, MutAnyOrigin]] = None,
     ) -> Int:
         self.navmesh = NavMesh.build_from_physics(pw, cfg)
         self.crowd = CrowdSimulator()
@@ -148,6 +149,8 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_offmesh_id.clear()
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
+        if cache_opt and self.baked:
+            _ = cache_opt.value()[unsafe_offset=0].seed_from_navmesh(self.navmesh)
         return self.last_poly_count
 
     def bake_set_from_physics(
@@ -155,6 +158,7 @@ struct NavPluginStateResource(Resource, Movable):
         pw: PhysicsWorld,
         cfg: NavMeshConfig,
         radii: List[Float32],
+        cache_set_opt: Optional[Pointer[StreamingNavTileCacheSet, MutAnyOrigin]] = None,
     ) -> Int:
         """Bakes a multi-radius `NavMeshSet` without duplicating `meshes[0]` into `self.navmesh` (`#087`)."""
         self.nav_set = NavMeshSet.build_from_physics(pw, cfg, radii)
@@ -168,6 +172,8 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_offmesh_id.clear()
         self.last_poly_count = self.total_poly_count()
         self.baked = self.last_poly_count > 0
+        if cache_set_opt and self.baked:
+            _ = cache_set_opt.value()[unsafe_offset=0].seed_from_nav_set(self.nav_set)
         return self.nav_set.count()
 
     def primary_navmesh_ptr(self) -> Pointer[NavMesh, ImmutAnyOrigin]:
@@ -746,6 +752,9 @@ def _sys_nav_crowd_step(
         return
     ref state = st_opt.value()[unsafe_offset=0]
 
+    var cache_set_opt = resources.get_ptr_mut[StreamingNavTileCacheSet]()
+    var cache_opt = resources.get_ptr_mut[StreamingNavTileCache]()
+
     if not state.baked:
         var found_bake = False
         var bake_cfg = NavMeshConfig()
@@ -762,17 +771,33 @@ def _sys_nav_crowd_step(
         if found_bake:
             var pw_opt = resources.get_ptr[PhysicsWorld]()
             if pw_opt:
-                _ = state.bake_from_physics(pw_opt.value()[unsafe_offset=0], bake_cfg)
+                _ = state.bake_from_physics(pw_opt.value()[unsafe_offset=0], bake_cfg, cache_opt)
             else:
                 var ecs_pw = _build_physics_world_from_ecs(world)
-                _ = state.bake_from_physics(ecs_pw, bake_cfg)
+                _ = state.bake_from_physics(ecs_pw, bake_cfg, cache_opt)
 
-    # 1. Drain destruction nav-dirty bounds into per-radius StreamingNavTileCacheSet,
-    #    single StreamingNavTileCache, or active NavMeshSet / NavMesh.
-    var cache_set_opt = resources.get_ptr_mut[StreamingNavTileCacheSet]()
-    var cache_opt = resources.get_ptr_mut[StreamingNavTileCache]()
+    # 1. Seed/hydrate streaming tile cache from any pre-baked NavMesh / NavMeshSet so the first
+    #    DestructionQueueResource event never wipes out baked polygons (`#087`), then drain dirty bounds.
     var dq_opt = resources.get_ptr_mut[DestructionQueueResource]()
     var use_set = state.nav_set.count() > 0
+    if cache_set_opt and use_set:
+        ref cset = cache_set_opt.value()[unsafe_offset=0]
+        if cset.count() != state.nav_set.count():
+            _ = cset.seed_from_nav_set(state.nav_set)
+        else:
+            for ci in range(cset.count()):
+                if len(cset.caches[ci].tile_poly_ids) == 0 and state.nav_set.meshes[ci].poly_count() > 0:
+                    if cset.caches[ci].tile_count() == 0:
+                        _ = cset.caches[ci].seed_from_navmesh(state.nav_set.meshes[ci])
+                    else:
+                        _ = cset.caches[ci].hydrate_untracked_from_navmesh(state.nav_set.meshes[ci])
+    elif cache_opt and (not use_set) and state.navmesh.poly_count() > 0:
+        ref sc = cache_opt.value()[unsafe_offset=0]
+        if len(sc.tile_poly_ids) == 0:
+            if sc.tile_count() == 0:
+                _ = sc.seed_from_navmesh(state.navmesh)
+            else:
+                _ = sc.hydrate_untracked_from_navmesh(state.navmesh)
 
     if cache_set_opt and use_set and cache_set_opt.value()[unsafe_offset=0].count() > 0:
         ref cache_set = cache_set_opt.value()[unsafe_offset=0]

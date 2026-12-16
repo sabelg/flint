@@ -627,7 +627,12 @@ struct MacOsAudioUnitSink(AudioBackend):
         return max(0, MACOS_AU_RING_FRAMES - (w - r))
 
     def push_quantum_gated(mut self, samples_lr: List[Float32], frames: Int) -> Int:
-        """Atomically pushes a full quantum only when `writable_frames() >= frames` (zero partial drop)."""
+        """Atomically pushes a full quantum only when `writable_frames() >= frames` (zero partial drop).
+        Detects CoreAudio default-output hotplug (`hotplug_changed()`), acknowledges `hotplug_gen`,
+        and returns `-1` so `AudioRtEngine` drops and re-opens the new default CoreAudio device (`#031`)."""
+        if self.hotplug_changed():
+            self.acknowledge_hotplug()
+            return -1
         var req = min(max(0, frames), len(samples_lr) // 2)
         if req <= 0 or self.writable_frames() < req:
             return 0
@@ -920,6 +925,7 @@ struct MacOsAudioUnitSink(AudioBackend):
             self.ring_state_ptr = 0
         self.active_flag = False
         self.hotplug_listener_registered = False
+        self.last_hotplug_gen = 0
         self.toolbox_lib = 0
         self.coreaudio_lib = 0
         self.audio_unit = 0

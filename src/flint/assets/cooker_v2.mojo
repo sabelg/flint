@@ -249,35 +249,96 @@ def canonicalize_asset_rel_path(path: String) -> String:
     return out^
 
 
-def _append_gltf_external_deps_to_hash(
+def _has_external_dep_source(full_path: String) -> Bool:
+    if full_path.byte_length() == 0:
+        return False
+    return (
+        full_path.endswith(".gltf")
+        or full_path.endswith(".usda")
+        or full_path.endswith(".flmat")
+        or full_path.endswith(".flprefab")
+        or full_path.endswith(".flscn")
+        or full_path.endswith(".flanim")
+        or full_path.endswith(".flmodel")
+        or full_path.endswith(".json")
+    )
+
+
+def _resolve_external_dep_disk_path(base_dir: String, raw_ref: String) -> String:
+    """Resolves a relative/absolute asset reference against `base_dir` (collapsing `./` and `..`
+    while preserving leading `/` for absolute paths, and probing up to 4 parent directories for
+    workspace-relative JSON asset paths)."""
+    if raw_ref.byte_length() == 0 or raw_ref.startswith("data:") or raw_ref.startswith("http"):
+        return String()
+    if raw_ref.startswith("/"):
+        var abs_clean = canonicalize_asset_rel_path(raw_ref)
+        return ("/" + abs_clean) if abs_clean.byte_length() > 0 else String()
+    var cand: String
+    if base_dir.byte_length() > 0 and base_dir != ".":
+        var joined = base_dir + "/" + raw_ref
+        var norm_j = canonicalize_asset_rel_path(joined)
+        cand = ("/" + norm_j) if base_dir.startswith("/") else norm_j
+    else:
+        cand = canonicalize_asset_rel_path(raw_ref)
+    if cand.byte_length() > 0 and file_stamp(cand)[0] >= 0:
+        return cand^
+    if not raw_ref.startswith(".") and base_dir.byte_length() > 0 and base_dir != ".":
+        var c_uri = canonicalize_asset_rel_path(raw_ref)
+        var cur = base_dir
+        for _ in range(4):
+            var pdir = parent_directory(cur)
+            if pdir.byte_length() == 0 or pdir == cur:
+                break
+            cur = pdir
+            var alt = (cur + "/" + c_uri) if cur != "." else c_uri
+            if file_stamp(alt)[0] >= 0:
+                return alt^
+    return cand^
+
+
+def _append_external_deps_to_hash(
     source_bytes: List[UInt8],
     full_path: String,
     mut pre: List[UInt8],
 ):
-    """Folds external `.bin` and image URI payloads referenced by a loose `.gltf` into the DDC hash preimage."""
-    if full_path.byte_length() == 0 or not full_path.endswith(".gltf"):
+    """Folds external asset dependency payloads referenced by loose `.gltf` (`.bin`/images),
+    `.usda` (`@...@` / `@@@...@@@` SdfAssetPath), or JSON assets (`.flmat`/`.flprefab`/`.flscn`/
+    `.flanim`/`.flmodel`/`.json`) into the DDC hash preimage (`#068`)."""
+    if not _has_external_dep_source(full_path):
         return
-    var doc = parse_json(source_bytes)
-    if not doc.valid or doc.root < 0:
-        return
-    var base_dir = parent_directory(full_path)
     var uris = List[String]()
-    var buffers = doc.object_get(doc.root, "buffers")
-    for i in range(doc.array_size(buffers)):
-        var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
-        if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
-            uris.append(uri^)
-    var images = doc.object_get(doc.root, "images")
-    for i in range(doc.array_size(images)):
-        var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
-        if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
-            uris.append(uri^)
+    if full_path.endswith(".gltf"):
+        var doc = parse_json(source_bytes)
+        if not doc.valid or doc.root < 0:
+            return
+        var buffers = doc.object_get(doc.root, "buffers")
+        for i in range(doc.array_size(buffers)):
+            var uri = doc.text(doc.object_get(doc.at(buffers, i), "uri"))
+            if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
+                uris.append(uri^)
+        var images = doc.object_get(doc.root, "images")
+        for i in range(doc.array_size(images)):
+            var uri = doc.text(doc.object_get(doc.at(images, i), "uri"))
+            if uri.byte_length() > 0 and not uri.startswith("data:") and not uri.startswith("http"):
+                uris.append(uri^)
+    elif full_path.endswith(".usda"):
+        uris = _collect_usda_asset_refs(source_bytes)
+    else:
+        var doc = parse_json(source_bytes)
+        if not doc.valid or doc.root < 0:
+            return
+        _collect_json_asset_refs(doc, doc.root, uris)
+
+    var base_dir = parent_directory(full_path)
+    var seen = Dict[String, Bool]()
     for ui in range(len(uris)):
-        var c_uri = canonicalize_asset_rel_path(uris[ui])
-        if c_uri.byte_length() == 0:
+        var raw_ref = uris[ui]
+        var c_uri = canonicalize_asset_rel_path(raw_ref)
+        if c_uri.byte_length() == 0 or seen.get(c_uri, False):
             continue
-        var dep_path = (base_dir + "/" + c_uri) if (base_dir.byte_length() > 0 and base_dir != ".") else c_uri
-        var dep_bytes = read_bytes(dep_path)
+        seen[c_uri] = True
+        var dep_path = _resolve_external_dep_disk_path(base_dir, raw_ref)
+        var dep_bytes = read_bytes(dep_path) if dep_path.byte_length() > 0 else List[UInt8]()
         for b in c_uri.as_bytes():
             pre.append(b)
         pre.append(UInt8(0))
@@ -294,7 +355,7 @@ def compute_cook_cache_key(
     full_path: String = "",
 ) -> String:
     """Computes content-addressed `SHA-256` + `CRC64` cache key over `(COOKER_V2_VERSION, meta, source_bytes)`
-    plus any external `.bin`/image URIs referenced by loose `.gltf` files (#068)."""
+    plus any external `.gltf`/`.usda`/JSON asset references folded into the preimage (#068)."""
     var pre = List[UInt8](capacity=32 + len(source_bytes))
     var v = COOKER_V2_VERSION
     for s in range(4):
@@ -304,7 +365,7 @@ def compute_cook_cache_key(
         pre.append(UInt8((sh >> UInt64(s * 8)) & 0xFF))
     for b in source_bytes:
         pre.append(b)
-    _append_gltf_external_deps_to_hash(source_bytes, full_path, pre)
+    _append_external_deps_to_hash(source_bytes, full_path, pre)
     var crc = crc64_ecma(pre)
     var digest = sha256_bytes(pre)
     var hex = "0123456789abcdef".as_bytes()
@@ -1212,7 +1273,7 @@ def cook_single_source_bytes(
             var slab_path = String("")
             if model_cache_dir:
                 var recipe = String(from_utf8=source_bytes.copy())
-                var key = compute_cook_cache_key(model_mesh_inputs(recipe), meta)
+                var key = compute_cook_cache_key(model_mesh_inputs(recipe), meta, source_path)
                 slab_path = model_cache_dir + "/" + key + ".flmodel-slabs"
                 bundle = _load_bundle_from_cache(slab_path, rel_path)
             if not bundle.valid:
@@ -1599,11 +1660,11 @@ def _read_raw_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> B
 
 
 def _cook_source_preimage_hash(raw_bytes: List[UInt8], full_path: String) -> UInt64:
-    """Hashes raw source bytes plus any external `.gltf` URI payloads identically to DDC key preimage."""
-    if not full_path.endswith(".gltf"):
+    """Hashes raw source bytes plus any external `.gltf`/`.usda`/JSON dependency payloads identically to DDC key preimage."""
+    if not _has_external_dep_source(full_path):
         return hash_list(raw_bytes)
     var pre = raw_bytes.copy()
-    _append_gltf_external_deps_to_hash(raw_bytes, full_path, pre)
+    _append_external_deps_to_hash(raw_bytes, full_path, pre)
     return hash_list(pre)
 
 

@@ -349,6 +349,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     var track_default_sounds: List[String]
     var track_suffixes: List[String]
     var track_step_mute_mask: List[UInt64]  # bit s == 1 means step s is muted non-destructively
+    var track_step_add_mask: List[UInt64]   # bit s == 1 means empty step s has a non-destructive added onset
 
     def __init__(out self):
         self.cached_code = String("")
@@ -361,6 +362,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         self.track_default_sounds = List[String]()
         self.track_suffixes = List[String]()
         self.track_step_mute_mask = List[UInt64]()
+        self.track_step_add_mask = List[UInt64]()
 
     def __init__(out self, *, copy: Self):
         self.cached_code = copy.cached_code
@@ -379,6 +381,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         self.track_default_sounds = copy.track_default_sounds.copy()
         self.track_suffixes = copy.track_suffixes.copy()
         self.track_step_mute_mask = copy.track_step_mute_mask.copy()
+        self.track_step_add_mask = copy.track_step_add_mask.copy()
 
     def set_num_steps(mut self, steps: Int):
         """Pins step resolution (clamped to `[4, 32]`) and invalidates cached quantization."""
@@ -450,12 +453,14 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         self.cached_code = code
         var prev_names = self.track_names.copy()
         var prev_masks = self.track_step_mute_mask.copy()
+        var prev_adds = self.track_step_add_mask.copy()
         self.track_names.clear()
         self.track_triggers.clear()
         self.track_step_active.clear()
         self.track_step_sounds.clear()
         self.track_default_sounds.clear()
         self.track_step_mute_mask.clear()
+        self.track_step_add_mask.clear()
         var n_tr = len(prog.tracks)
         self.track_suffixes = Self._extract_track_suffixes(code, n_tr)
         var raw_trigs = List[List[CyclesEventTrigger]](capacity=n_tr)
@@ -483,16 +488,25 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
                     def_snd = snd
                     got_def = True
             var preserved_mask = UInt64(0)
+            var preserved_add = UInt64(0)
             for pi in range(len(prev_names)):
-                if prev_names[pi] == tname and pi < len(prev_masks):
-                    preserved_mask = prev_masks[pi]
+                if prev_names[pi] == tname:
+                    if pi < len(prev_masks):
+                        preserved_mask = prev_masks[pi]
+                    if pi < len(prev_adds):
+                        preserved_add = prev_adds[pi]
                     break
+            for si in range(n_steps):
+                if si < 64 and not active_row[si]:
+                    if ((preserved_add >> UInt64(si)) & UInt64(1)) != UInt64(0):
+                        sound_row[si] = def_snd
             self.track_names.append(tname)
             self.track_triggers.append(trigs.copy())
             self.track_step_active.append(active_row^)
             self.track_step_sounds.append(sound_row^)
             self.track_default_sounds.append(def_snd)
             self.track_step_mute_mask.append(preserved_mask)
+            self.track_step_add_mask.append(preserved_add)
         return True
 
     def has_step_onset(self, lane_idx: Int, step_idx: Int) -> Bool:
@@ -511,9 +525,33 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
             return False
         return ((self.track_step_mute_mask[lane_idx] >> UInt64(step_idx)) & UInt64(1)) != UInt64(0)
 
+    def has_step_added(self, lane_idx: Int, step_idx: Int) -> Bool:
+        """True if empty step `(lane_idx, step_idx)` has a non-destructively added hit (`#063`)."""
+        if lane_idx < 0 or lane_idx >= len(self.track_step_add_mask):
+            return False
+        if step_idx < 0 or step_idx >= 64:
+            return False
+        return ((self.track_step_add_mask[lane_idx] >> UInt64(step_idx)) & UInt64(1)) != UInt64(0)
+
     def is_step_active(self, lane_idx: Int, step_idx: Int) -> Bool:
-        """True if step `(lane_idx, step_idx)` has an active unmuted onset."""
-        return self.has_step_onset(lane_idx, step_idx) and (not self.is_step_muted(lane_idx, step_idx))
+        """True if step `(lane_idx, step_idx)` has an active unmuted onset or non-destructively added hit."""
+        return (self.has_step_onset(lane_idx, step_idx) and (not self.is_step_muted(lane_idx, step_idx))) or self.has_step_added(lane_idx, step_idx)
+
+    def step_sound_badge(self, lane_idx: Int, step_idx: Int, max_chars: Int = 3) -> String:
+        """Returns compact sound badge text from `track_step_sounds` for `(lane_idx, step_idx)` (`#063`)."""
+        if lane_idx < 0 or lane_idx >= len(self.track_step_sounds):
+            return String("")
+        if step_idx < 0 or step_idx >= len(self.track_step_sounds[lane_idx]):
+            return String("")
+        var raw = self.track_step_sounds[lane_idx][step_idx]
+        if (raw.byte_length() == 0 or raw == "~") and self.has_step_added(lane_idx, step_idx):
+            raw = self.track_default_sounds[lane_idx] if lane_idx < len(self.track_default_sounds) else String("bd")
+        if raw.byte_length() == 0 or raw == "~":
+            return String("")
+        var lim = max(1, max_chars)
+        if raw.byte_length() <= lim:
+            return raw
+        return String(raw[byte=0:lim])
 
     def toggle_step_mute(mut self, lane_idx: Int, step_idx: Int) -> Bool:
         """Non-destructively toggles step-mute bit `step_idx` on `track_step_mute_mask[lane_idx]`
@@ -526,6 +564,90 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
             self.track_step_mute_mask.append(UInt64(0))
         self.track_step_mute_mask[lane_idx] ^= UInt64(1) << UInt64(step_idx)
         return True
+
+    def toggle_step_add(mut self, lane_idx: Int, step_idx: Int) -> Bool:
+        """Non-destructively toggles an added hit on empty rest step `(lane_idx, step_idx)` via
+        `track_step_add_mask` and updates `track_step_sounds` without mutating `cycles_code` (`#063`)."""
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]) or step_idx >= 64:
+            return False
+        while len(self.track_step_add_mask) <= lane_idx:
+            self.track_step_add_mask.append(UInt64(0))
+        var bit = UInt64(1) << UInt64(step_idx)
+        self.track_step_add_mask[lane_idx] ^= bit
+        var added = (self.track_step_add_mask[lane_idx] & bit) != UInt64(0)
+        if lane_idx < len(self.track_step_sounds) and step_idx < len(self.track_step_sounds[lane_idx]):
+            var def_snd = self.track_default_sounds[lane_idx] if lane_idx < len(self.track_default_sounds) else String("bd")
+            self.track_step_sounds[lane_idx][step_idx] = def_snd if added else String("~")
+        return True
+
+    def toggle_step_edit(mut self, lane_idx: Int, step_idx: Int) -> Bool:
+        """Non-destructive grid edit: mutes/unmutes compiled onsets or adds/removes hits on empty steps (`#063`)."""
+        if self.has_step_onset(lane_idx, step_idx):
+            return self.toggle_step_mute(lane_idx, step_idx)
+        return self.toggle_step_add(lane_idx, step_idx)
+
+    def has_any_added_steps(self) -> Bool:
+        for i in range(len(self.track_step_add_mask)):
+            if self.track_step_add_mask[i] != UInt64(0):
+                return True
+        return False
+
+    def build_playback_code_with_added_steps(self, base_code: String, track_mask: UInt64 = ~UInt64(0)) -> String:
+        """Builds an ephemeral Cycles playback script overlaying any non-destructively added steps
+        onto unused `d16..d1` lanes without modifying the user's `cycles_code` source (`#063`)."""
+        if not self.has_any_added_steps():
+            return base_code
+        var n_steps = max(4, min(32, self.num_steps))
+        var out = base_code
+        var next_d = 16
+        for ti in range(len(self.track_step_add_mask)):
+            var add_m = self.track_step_add_mask[ti]
+            if add_m == UInt64(0):
+                continue
+            if ti < 64 and (((track_mask >> UInt64(ti)) & UInt64(1)) == UInt64(0)):
+                continue
+            # Find an unused `dK` track name (`d16` down to `d1`)
+            var ov_name = String("")
+            while next_d >= 1:
+                var cand = "d" + String(next_d)
+                next_d -= 1
+                var used = False
+                for ni in range(len(self.track_names)):
+                    if self.track_names[ni] == cand:
+                        used = True
+                        break
+                if not used:
+                    ov_name = cand
+                    break
+            if ov_name.byte_length() == 0:
+                break
+            var toks = String("")
+            var any_tok = False
+            var def_snd = self.track_default_sounds[ti] if ti < len(self.track_default_sounds) else String("bd")
+            for si in range(n_steps):
+                if si > 0:
+                    toks += " "
+                if si < 64 and (((add_m >> UInt64(si)) & UInt64(1)) != UInt64(0)) and not self.has_step_onset(ti, si):
+                    var snd = (
+                        self.track_step_sounds[ti][si]
+                        if (ti < len(self.track_step_sounds) and si < len(self.track_step_sounds[ti]))
+                        else def_snd
+                    )
+                    if snd.byte_length() == 0 or snd == "~":
+                        snd = def_snd
+                    toks += snd
+                    any_tok = True
+                else:
+                    toks += "~"
+            if any_tok:
+                var sfx = self.track_suffixes[ti] if ti < len(self.track_suffixes) else String("")
+                if sfx.byte_length() > 0:
+                    out += "\n" + ov_name + ' $ s "' + toks + '" ' + sfx
+                else:
+                    out += "\n" + ov_name + ' $ s "' + toks + '"'
+        return out^
 
     def toggle_step_and_rewrite_code(
         mut self,
@@ -685,6 +807,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var track_names: List[String]
     var track_muted: List[Bool]
     var track_solo: List[Bool]
+    var track_scroll_offset: Int
+    var track_visible_count: Int
     var last_synced_track_mask: UInt64
     var code_editing: Bool
     var code_cursor: Int
@@ -744,6 +868,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.track_names = [String("d1")]
         self.track_muted = [False]
         self.track_solo = [False]
+        self.track_scroll_offset = 0
+        self.track_visible_count = 4
         self.last_synced_track_mask = UInt64(1)
         self.code_editing = False
         self.code_cursor = self.cycles_code.byte_length()
@@ -835,11 +961,25 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         _ = eng.load_program(prog^)
         return True
 
+    def scroll_tracks(mut self, delta: Int):
+        """Scrolls the Tab 0 Cycles track grid by `delta` tracks so >4 tracks (`d5+`) are inspectable & editable (`#063`)."""
+        var total = max(1, max(len(self.track_names), len(self.step_grid.track_names)))
+        var vis = max(1, min(4, self.track_visible_count))
+        var max_off = max(0, total - vis)
+        self.track_scroll_offset = max(0, min(max_off, self.track_scroll_offset + delta))
+
+    def visible_track_range(self) -> Tuple[Int, Int]:
+        """Returns `(start_idx, end_idx_exclusive)` of currently visible Tab 0 tracks."""
+        var total = max(1, max(len(self.track_names), len(self.step_grid.track_names)))
+        var vis = max(1, min(4, self.track_visible_count))
+        var start = max(0, min(max(0, total - vis), self.track_scroll_offset))
+        return (start, min(total, start + vis))
+
     def toggle_step(mut self, lane_idx: Int, step_idx: Int) -> Bool:
-        """Non-destructively click-toggles step `(lane_idx, step_idx)` on `step_grid.track_step_mute_mask`
-        without rewriting `cycles_code` Tidal combinator syntax (`#063`)."""
+        """Non-destructively toggles step `(lane_idx, step_idx)` — muting/unmuting compiled onsets or
+        adding/removing hits on empty steps without rewriting `cycles_code` Tidal combinator syntax (`#063`)."""
         _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
-        if not self.step_grid.toggle_step_mute(lane_idx, step_idx):
+        if not self.step_grid.toggle_step_edit(lane_idx, step_idx):
             return False
         self.dirty_audio_sync = True
         return True
@@ -920,6 +1060,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.step_grid.track_step_mute_mask = List[UInt64](length=n_masks, fill=UInt64(0))
         for ti in range(len(preset.track_step_mute_mask)):
             self.step_grid.track_step_mute_mask[ti] = preset.track_step_mute_mask[ti]
+        self.scroll_tracks(0)
         self.dirty_audio_sync = True
 
     def capture_snapshot_a(mut self):
@@ -1055,6 +1196,9 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             self.track_names.append(nm)
             self.track_muted.append(m)
             self.track_solo.append(s)
+        var max_off = max(0, len(self.track_names) - max(1, min(4, self.track_visible_count)))
+        if self.track_scroll_offset > max_off:
+            self.track_scroll_offset = max_off
 
     def eval_and_analyze_cycles(
         mut self,
@@ -1137,12 +1281,19 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             return 0
         var kept = List[Int](capacity=len(prog.tracks))
         for ti in range(len(prog.tracks)):
-            var lane_i = ti
+            var matched_lane = -1
             for ni in range(len(self.track_names)):
                 if self.track_names[ni] == prog.tracks[ti].name:
-                    lane_i = ni
+                    matched_lane = ni
                     break
-            if self.is_track_audible(lane_i, mask):
+            if matched_lane >= 0:
+                if self.is_track_audible(matched_lane, mask):
+                    kept.append(ti)
+            elif ti < len(self.track_names):
+                if self.is_track_audible(ti, mask):
+                    kept.append(ti)
+            else:
+                # Non-destructive step-add overlay tracks are pre-filtered by `active_track_mask()`.
                 kept.append(ti)
         if len(kept) == len(prog.tracks):
             return len(prog.tracks)
@@ -1153,8 +1304,10 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         return len(prog.tracks)
 
     def compile_masked_program(self, code: String) -> Program:
-        """Evaluates `code` into a `Program` and applies AST/track-level `active_track_mask()` muting."""
-        var prog = run_program(code)
+        """Evaluates `code` (including any non-destructive grid step-add overlays) into a `Program`
+        and applies AST/track-level `active_track_mask()` muting."""
+        var eff_code = self.step_grid.build_playback_code_with_added_steps(code, self.active_track_mask())
+        var prog = run_program(eff_code)
         if len(prog.errors) == 0:
             _ = self.apply_track_mask_to_program(prog)
         return prog^
@@ -1264,14 +1417,17 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         var mask_changed = cur_mask != self.last_synced_track_mask
         if self.dirty_audio_sync or mask_changed:
             if self.last_synced_cycles_code.byte_length() > 0 and self.last_parse_ok and (not self.cycles_code_dirty):
-                var code_changed = self.last_synced_cycles_code != self.last_server_cycles_code
+                var eff_server_code = self.step_grid.build_playback_code_with_added_steps(
+                    self.last_synced_cycles_code, cur_mask
+                )
+                var code_changed = eff_server_code != self.last_server_cycles_code
                 if self.active_stem_id < 0:
-                    self.active_stem_id = srv.add_cycles_stem(self.last_synced_cycles_code, BUS_MUSIC)
-                    self.last_server_cycles_code = self.last_synced_cycles_code
+                    self.active_stem_id = srv.add_cycles_stem(eff_server_code, BUS_MUSIC)
+                    self.last_server_cycles_code = eff_server_code
                 elif code_changed:
-                    # Only crossfade/re-parse when the actual Cycles pattern script changed (`#063`)
-                    srv.transition_cycles_stem(self.active_stem_id, self.last_synced_cycles_code, Float32(0.25))
-                    self.last_server_cycles_code = self.last_synced_cycles_code
+                    # Only crossfade/re-parse when the actual Cycles pattern script or added-step overlay changed (`#063`)
+                    srv.transition_cycles_stem(self.active_stem_id, eff_server_code, Float32(0.25))
+                    self.last_server_cycles_code = eff_server_code
                     self.stem_transition_count += 1
                 # Lock-free instantaneous per-track & per-step mute/solo bitmasks (zero re-parse, zero crossfade `#063`)
                 _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
@@ -1534,13 +1690,56 @@ def draw_audio_deck_panel(
         )
         y += Float32(15.0)
 
-        # Live Per-Stem `CycleProgram.tracks` Onset Grid (backed by `state.step_grid`, zero synthetic checkerboard)
-        var n_lanes = max(1, min(4, max(len(state.track_names), len(state.step_grid.track_names))))
+        # Live Scrollable Per-Stem `CycleProgram.tracks` Onset Grid with step sound badges (`#063`)
+        var total_lanes = max(1, max(len(state.track_names), len(state.step_grid.track_names)))
+        var max_vis_lanes = max(1, min(4, state.track_visible_count))
+        var max_track_scroll = max(0, total_lanes - max_vis_lanes)
+        state.track_scroll_offset = max(0, min(max_track_scroll, state.track_scroll_offset))
+        var vis_lanes = min(max_vis_lanes, total_lanes - state.track_scroll_offset)
         var any_track_solo = False
         for li in range(min(len(state.track_names), len(state.track_solo))):
             if state.track_solo[li]:
                 any_track_solo = True
                 break
+        if total_lanes > max_vis_lanes:
+            var sc_h = Float32(15.0)
+            var nav_bw = Float32(18.0)
+            var can_up = state.track_scroll_offset > 0
+            var can_dn = state.track_scroll_offset + vis_lanes < total_lanes
+            var rng_txt = (
+                "Tracks "
+                + String(state.track_scroll_offset + 1)
+                + "-"
+                + String(state.track_scroll_offset + vis_lanes)
+                + "/"
+                + String(total_lanes)
+            )
+            _ad_draw_text(ui.draw_list, font_slot, ui.font, rng_txt, x0 + Float32(2.0), y + Float32(2.0), Float32(8.5), theme.text_secondary)
+            var dn_x = x0 + w - nav_bw
+            var up_x = dn_x - nav_bw - Float32(3.0)
+            var up_hov = _ad_hit(mx, my, up_x, y, nav_bw, sc_h)
+            var dn_hov = _ad_hit(mx, my, dn_x, y, nav_bw, sc_h)
+            ui.draw_list.add_rect_styled(
+                up_x, y, nav_bw, sc_h,
+                theme.l3_hover if (can_up and up_hov) else theme.l2_card,
+                theme.accent_primary if (can_up and up_hov) else theme.border_subtle,
+                Float32(2.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(ui.draw_list, font_slot, ui.font, "^", up_x + Float32(5.0), y + Float32(2.0), Float32(8.5), theme.text_primary if can_up else theme.text_muted)
+            ui.draw_list.add_rect_styled(
+                dn_x, y, nav_bw, sc_h,
+                theme.l3_hover if (can_dn and dn_hov) else theme.l2_card,
+                theme.accent_primary if (can_dn and dn_hov) else theme.border_subtle,
+                Float32(2.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(ui.draw_list, font_slot, ui.font, "v", dn_x + Float32(5.0), y + Float32(2.0), Float32(8.5), theme.text_primary if can_dn else theme.text_muted)
+            if click and can_up and up_hov:
+                state.scroll_tracks(-1)
+            if click and can_dn and dn_hov:
+                state.scroll_tracks(1)
+            y += sc_h + Float32(2.0)
+
+        var grid_y0 = y
         var lane_h = Float32(16.0)
         var n_steps = max(4, state.step_grid.num_steps)
         var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
@@ -1550,7 +1749,8 @@ def draw_audio_deck_panel(
         var grid_w = max(Float32(48.0), w - (grid_x - x0))
         var step_gap = Float32(3.0)
         var step_w = max(Float32(4.0), (grid_w - Float32(6.0) - step_gap * Float32(n_steps - 1)) / Float32(n_steps))
-        for li in range(n_lanes):
+        for vi in range(vis_lanes):
+            var li = state.track_scroll_offset + vi
             var tname = (
                 state.step_grid.track_names[li]
                 if li < len(state.step_grid.track_names)
@@ -1589,17 +1789,23 @@ def draw_audio_deck_panel(
                 var sx = grid_x + Float32(3.0) + Float32(si) * (step_w + step_gap)
                 var raw_onset = state.step_grid.has_step_onset(li, si)
                 var step_muted = state.step_grid.is_step_muted(li, si)
-                var has_onset = raw_onset and (not step_muted)
+                var step_added = state.step_grid.has_step_added(li, si)
+                var has_onset = (raw_onset and (not step_muted)) or step_added
                 var is_playhead = si == cur_step
                 var hov = _ad_hit(mx, my, sx, y, step_w, lane_h)
                 if click and hov:
                     if state.toggle_step(li, si):
                         step_muted = state.step_grid.is_step_muted(li, si)
-                        has_onset = raw_onset and (not step_muted)
+                        step_added = state.step_grid.has_step_added(li, si)
+                        has_onset = (raw_onset and (not step_muted)) or step_added
                         act.kind = AUDIO_ACT_MIXER_CHANGED
                 var scol: UInt32
                 if raw_onset and step_muted:
                     scol = rgba8_with_alpha(theme.status_danger, 120)
+                elif step_added and is_playhead:
+                    scol = theme.status_ok if lane_audible else theme.text_muted
+                elif step_added:
+                    scol = rgba8_with_alpha(theme.status_ok, 185) if lane_audible else theme.l3_raised
                 elif is_playhead and has_onset:
                     scol = theme.accent_primary if lane_audible else theme.text_muted
                 elif has_onset:
@@ -1611,7 +1817,22 @@ def draw_audio_deck_panel(
                 else:
                     scol = theme.l2_card
                 ui.draw_list.add_rect(sx, y + Float32(3.0), step_w, lane_h - Float32(6.0), scol, Float32(2.0))
+                if step_w >= Float32(14.0) and (raw_onset or step_added):
+                    var badge_chars = 3 if step_w >= Float32(24.0) else 2
+                    var badge = state.step_grid.step_sound_badge(li, si, badge_chars)
+                    if badge.byte_length() > 0:
+                        var bcol = (
+                            theme.text_muted
+                            if (raw_onset and step_muted)
+                            else (theme.text_on_accent if (is_playhead or step_added) else theme.text_primary)
+                        )
+                        _ad_draw_text(
+                            ui.draw_list, font_slot, ui.font, badge,
+                            sx + Float32(2.0), y + Float32(3.0), Float32(7.5), bcol,
+                        )
             y += lane_h + Float32(3.0)
+        if total_lanes > max_vis_lanes and abs(ui.mouse_wheel) > Float32(0.01) and _ad_hit(mx, my, x0, grid_y0, w, max(lane_h, y - grid_y0)):
+            state.scroll_tracks(-1 if ui.mouse_wheel > Float32(0.0) else 1)
         y += Float32(3.0)
 
     if state.active_tab == AUDIO_TAB_CYCLES:

@@ -16,7 +16,14 @@ from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime
-from flint.assets.cooker_v2 import AssetDepGraph, DEFAULT_DEP_GRAPH_FILE, cook_workspace
+from flint.assets.cooker_v2 import (
+    AssetDepGraph,
+    DEFAULT_DEP_GRAPH_FILE,
+    compute_cook_cache_key,
+    cook_workspace,
+)
+from flint.assets.flpk_v3 import ASSET_KIND_MESH, ASSET_KIND_RAW, AssetMeta
+from flint.assets.server import AssetServer
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.meshlet import simplify_mesh_qem
 from flint.assets.model import NativeMesh, NativeModel
@@ -438,9 +445,140 @@ def test_v22e_spatial_grid_fem_normals_and_cluster_dag_flvm() raises:
     assert_equal(SOTA_PREP_DAG, 3)
 
 
+def test_v23d_nav_seed_no_wipeout_usda_ddc_and_delete_invalidation() raises:
+    print("  [4/4] v23-D (#087/#068): Pre-seeded StreamingNavTileCache surviving destruction splice, .usda/JSON DDC external-dep hash & AssetServer deletion dependent invalidation...")
+    # 1. #087: Pre-seeded StreamingNavTileCache surviving first DestructionQueueResource splice without nav.polys wipeout
+    var app = EngineApp(AppConfig(worker_threads=0))
+    app.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    app.insert_resource[DestructionQueueResource](DestructionQueueResource())
+    var pw = PhysicsWorld(gravity=Float32(0.0))
+    # Wide 32m x 32m floor spanning multiple 8m tiles
+    _ = pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(16.0, 0.5, 16.0), Float32(0.0))
+    app.insert_resource[PhysicsWorld](pw^)
+    NavPlugin(draw_debug=False).build(app)
+
+    var cfg = NavMeshConfig()
+    cfg.cell_size = Float32(0.5)
+    var cache_ptr = app.resources.get_ptr_mut[StreamingNavTileCache]()
+    ref st = app.resources.get_ptr_mut[NavPluginStateResource]().value()[unsafe_offset=0]
+    var baked_polys = st.bake_from_physics(
+        app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0], cfg, cache_ptr
+    )
+    assert_true(baked_polys >= 8, "#087: wide floor must bake >= 8 polygons")
+    ref sc = app.resources.get_ptr_mut[StreamingNavTileCache]().value()[unsafe_offset=0]
+    assert_true(sc.tile_count() >= 4, "#087: bake_from_physics must pre-seed StreamingNavTileCache tiles")
+    assert_equal(len(sc.tile_poly_ids), sc.tile_count())
+    var far_pt = Vec3(12.0, 0.0, 12.0)
+    var far_before = st.navmesh.find_nearest_poly(far_pt, Float32(4.0))
+    assert_true(far_before[0] >= 0, "#087: distant floor polygon must exist before destruction")
+
+    # Enqueue a single localized destruction breach near (-12, 0, -12) and step 1 frame
+    app.startup()
+    ref dq = app.resources.get_ptr_mut[DestructionQueueResource]().value()[unsafe_offset=0]
+    dq.nav_dirty_bounds.append(
+        NavDirtyBoundsEvent(Vec3(-12.5, 0.0, -12.5), Vec3(-11.5, 2.0, -11.5), UInt64(99), 4)
+    )
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(
+        st.navmesh.poly_count() >= baked_polys // 2,
+        "#087: first destruction splice must NOT wipe out pre-baked nav.polys (before="
+        + String(baked_polys)
+        + ", after="
+        + String(st.navmesh.poly_count())
+        + ")",
+    )
+    var far_after = st.navmesh.find_nearest_poly(far_pt, Float32(4.0))
+    assert_true(far_after[0] >= 0, "#087: distant unbreached polygon at (12,0,12) must survive first destruction splice")
+    assert_true(sc.incremental_patch_count >= 1, "#087: pre-seeded cache must take incremental O(dirty_tiles) splice path")
+
+    # Also verify unseeded cache auto-hydrates pre-existing baked nav.polys on first destruction splice
+    var nav_u = NavMesh.build_from_physics(app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0], cfg)
+    var pre_u_polys = nav_u.poly_count()
+    var cache_u = StreamingNavTileCache()
+    _ = cache_u.notify_breach_bounds(Vec3(-12.5, 0.0, -12.5), Vec3(-11.5, 2.0, -11.5))
+    var reb_u = cache_u.step_rebuild_sync(app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0], nav_u)
+    assert_true(reb_u >= 1)
+    assert_true(nav_u.poly_count() >= pre_u_polys // 2, "#087: unseeded cache must hydrate baked nav.polys without wipeout")
+    assert_true(nav_u.find_nearest_poly(far_pt, Float32(4.0))[0] >= 0)
+
+    # 2. #068: .usda @...@ and JSON external-dep content folding in compute_cook_cache_key
+    var ddc_dir = _tmp_dir("v23d_ddc")
+    var tex_p = ddc_dir + "/albedo.png"
+    var usda_p = ddc_dir + "/prop.usda"
+    var mat_p = ddc_dir + "/prop.flmat"
+    var usda_src = (
+        "#usda 1.0\n"
+        + 'def Material "M" {\n'
+        + '    asset inputs:file = @./albedo.png@\n'
+        + "}\n"
+    )
+    var mat_src = '{"name":"prop","albedo_tex":"albedo.png"}'
+    var usda_bytes = _str_bytes(usda_src)
+    var mat_bytes = _str_bytes(mat_src)
+    var tex_v1 = _str_bytes("TEX_PAYLOAD_V1")
+    assert_true(write_bytes(tex_p, tex_v1))
+    assert_true(write_bytes(usda_p, usda_bytes))
+    assert_true(write_bytes(mat_p, mat_bytes))
+
+    var meta_u = AssetMeta()
+    meta_u.asset_kind = ASSET_KIND_MESH
+    var meta_m = AssetMeta()
+    meta_m.asset_kind = ASSET_KIND_RAW
+    var k1_u = compute_cook_cache_key(usda_bytes, meta_u, usda_p)
+    var k1_m = compute_cook_cache_key(mat_bytes, meta_m, mat_p)
+
+    # Mutate referenced external albedo.png without touching prop.usda or prop.flmat
+    var tex_v2 = _str_bytes("TEX_PAYLOAD_V2_MODIFIED")
+    assert_true(write_bytes(tex_p, tex_v2))
+    var k2_u = compute_cook_cache_key(usda_bytes, meta_u, usda_p)
+    var k2_m = compute_cook_cache_key(mat_bytes, meta_m, mat_p)
+    assert_true(k1_u != k2_u, "#068: mutating .usda @...@ external dep must change compute_cook_cache_key")
+    assert_true(k1_m != k2_m, "#068: mutating JSON external dep must change compute_cook_cache_key")
+    _ = remove_file(tex_p)
+    _ = remove_file(usda_p)
+    _ = remove_file(mat_p)
+
+    # 3. #068: AssetServer.tick deletion invalidates all dep_graph.dependents_of(del_p)
+    var srv_dir = _tmp_dir("v23d_srv_del")
+    var dep_tex = srv_dir + "/albedo.png"
+    var dep_mat = srv_dir + "/hero.flmat"
+    var dt_b = _str_bytes("PNG_DATA_V1")
+    var dm_b = _str_bytes('{"name":"hero","albedo_tex":"albedo.png"}')
+    assert_true(write_bytes(dep_tex, dt_b))
+    assert_true(write_bytes(dep_mat, dm_b))
+    var srv = AssetServer()
+    _ = srv.watch_loose_directory(srv_dir)
+    if srv.watcher.fd >= 0:
+        close_fd(Int(srv.watcher.fd))
+        srv.watcher.fd = -1
+    srv.watcher.enabled = True
+    var h_mat = srv.load_raw("hero.flmat")
+    assert_true(h_mat.is_valid())
+    srv.dep_graph.scan_asset_dependencies(dep_mat, "hero.flmat")
+    var deps_chk = srv.dep_graph.dependents_of("albedo.png")
+    assert_equal(len(deps_chk), 1)
+    assert_equal(deps_chk[0], "hero.flmat")
+    _ = srv.tick(Float64(1.0))
+    var reloads_before = srv.hot_reloads_applied
+    assert_true(remove_file(dep_tex))
+    # First poll detects deletion and arms debounce; second poll past QUIET_SECONDS flushes deletion
+    _ = srv.tick(Float64(1.5))
+    var work_del = srv.tick(Float64(1.5) + QUIET_SECONDS + Float64(0.2))
+    assert_true(
+        srv.hot_reloads_applied > reloads_before and work_del >= 1,
+        "#068: AssetServer.tick deletion of albedo.png must invalidate & reload dependent hero.flmat (before="
+        + String(reloads_before)
+        + ", after="
+        + String(srv.hot_reloads_applied)
+        + ")",
+    )
+    _ = remove_file(dep_mat)
+
+
 def main() raises:
-    print("=== Flint v6 Wave 4 Assets / Nav / Virtual-Mesh DAG Suite (v22-E) ===")
+    print("=== Flint v6 Wave 4 Assets / Nav / Virtual-Mesh DAG Suite (v22-E + v23-D) ===")
     test_v22e_nav_stable_link_id_and_o1_streaming_cache()
     test_v22e_depgraph_prune_usda_and_watcher_debounce()
     test_v22e_spatial_grid_fem_normals_and_cluster_dag_flvm()
-    print("[PASS] ALL v22-E ASSETS / NAV / VIRTUAL-MESH DAG TESTS PASSED!")
+    test_v23d_nav_seed_no_wipeout_usda_ddc_and_delete_invalidation()
+    print("[PASS] ALL v22-E + v23-D ASSETS / NAV / VIRTUAL-MESH DAG TESTS PASSED!")

@@ -5126,6 +5126,85 @@ def test_v22e_bt_subtree_abort_utility_select_and_json_subtrees() raises:
     print("  v22-E #086: Multi-Guard Subtree Abort, Zero-Alloc UtilitySelect Sibling Abort & JSON subtree_names: ok")
 
 
+def test_v23d_bt_tactical_unconditional_done_reset() raises:
+    """#086: Verifies consolidated `BtTaskLibrary._tick_tasks` unconditionally resets `_TASK_DONE`
+    to `_TASK_IDLE` + `BT_RUNNING` in `tick_with_tactical` even when a higher-priority branch
+    preempts the finished task on the next tick (`after == prev_counts`)."""
+    from flint.ai.behavior_tree import (
+        BT_CMP_IS_TRUE,
+        BT_RUNNING,
+        BT_SUCCESS,
+        BehaviorTree,
+        Blackboard,
+        BtAgentContext,
+        BtExecutionState,
+        BtTaskLibrary,
+        CoverMap,
+        EnvQueryManager,
+    )
+    from flint.nav.navmesh import NavMesh
+    from flint.physics.world import PhysicsWorld
+
+    var bb = Blackboard()
+    var k_hi = bb.def_bool_key("hi_prio", False)
+    var k_flag = bb.def_key("done_flag", Float32(0.0))
+
+    # Selector:
+    #   Branch 0: if hi_prio == True -> action 1 (Wait 1.0s)
+    #   Branch 1: action 2 (SetFloat k_flag = 1.0 -> completes immediately to _TASK_DONE)
+    var bt = BehaviorTree()
+    _ = bt.begin_selector()
+    _ = bt.begin_sequence()
+    _ = bt.add_blackboard_cmp(k_hi, BT_CMP_IS_TRUE, Float32(0.0))
+    _ = bt.add_action(1)
+    bt.end_composite()
+    _ = bt.add_action(2)
+    bt.end_composite()
+
+    var tasks = BtTaskLibrary()
+    var idx_wait = tasks.add_wait(1, Float32(1.0))
+    var idx_set = tasks.add_set_float(2, k_flag, Float32(1.0))
+    _ = idx_wait
+
+    var st = BtExecutionState()
+    var ctx = BtAgentContext(Vec3(0.0, 0.0, 0.0))
+    var nav = NavMesh()
+    var phys = PhysicsWorld()
+    var cover = CoverMap()
+    var eqs = EnvQueryManager()
+
+    # Tick 1: hi_prio=False -> action 2 executes, writes k_flag=1.0, transitions to _TASK_DONE & BT_SUCCESS
+    _ = tasks.tick_with_tactical(bt, bb, st, ctx, nav, phys, cover, eqs, Float32(0.016))
+    assert_true(abs(bb.get_float(k_flag) - Float32(1.0)) < Float32(1.0e-5))
+    assert_equal(st.action_statuses[2], BT_SUCCESS)
+    assert_equal(tasks.phase[idx_set], 2)  # _TASK_DONE
+
+    # Tick 2: preempt with hi_prio=True so action 2 is NOT evaluated (`after == prev_counts`)
+    bb.set_bool(k_hi, True)
+    bb.set_float(k_flag, Float32(0.0))
+    _ = tasks.tick_with_tactical(bt, bb, st, ctx, nav, phys, cover, eqs, Float32(0.016))
+    assert_equal(
+        tasks.phase[idx_set],
+        0,  # _TASK_IDLE
+        "#086: tick_with_tactical must unconditionally reset _TASK_DONE -> _TASK_IDLE even when skipped",
+    )
+    assert_equal(
+        st.action_statuses[2],
+        BT_RUNNING,
+        "#086: tick_with_tactical must reset action_status to BT_RUNNING so re-entry re-executes cleanly",
+    )
+
+    # Tick 3: release preemption -> action 2 re-enters fresh and sets k_flag=1.0 again!
+    bb.set_bool(k_hi, False)
+    var r3 = tasks.tick_with_tactical(bt, bb, st, ctx, nav, phys, cover, eqs, Float32(0.016))
+    assert_equal(r3, BT_RUNNING, "#086: re-entering reset task must return BT_RUNNING on first frame, not stale BT_SUCCESS")
+    assert_true(
+        abs(bb.get_float(k_flag) - Float32(1.0)) < Float32(1.0e-5),
+        "#086: re-entered task must execute again after unconditional _TASK_DONE reset",
+    )
+    print("  v23-D #086: BtTaskLibrary Consolidated _tick_tasks & Unconditional _TASK_DONE Reset: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -5154,4 +5233,5 @@ def main() raises:
     test_v20_e_conv1d_im2col_hi3d_typed_vk_staging_srgb()
     test_v21_e_gpu_conv2d_bt_v5_zero_copy_nav()
     test_v22e_bt_subtree_abort_utility_select_and_json_subtrees()
+    test_v23d_bt_tactical_unconditional_done_reset()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

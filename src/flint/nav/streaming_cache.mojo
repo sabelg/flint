@@ -749,7 +749,92 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         var new_idx = len(self.tiles)
         self.tiles.append(tile^)
         self.tile_index[_tile_key(tx, tz)] = new_idx
+        if len(self.tile_poly_ids) > 0 and len(self.tile_poly_ids) == new_idx:
+            self.tile_poly_ids.append(List[Int]())
         return new_idx
+
+    def seed_from_navmesh(mut self, nav: NavMesh) -> Int:
+        """Seeds `tiles`, `tile_index`, and `tile_poly_ids` directly from a baked `NavMesh`
+        so the first `DestructionQueueResource` event splices incrementally without ever wiping out
+        unmodified baked `nav.polys` (`#087`). Returns seeded tile count."""
+        self.tiles.clear()
+        self.tile_index.clear()
+        self.tile_poly_ids.clear()
+        self._evicted_poly_ids.clear()
+        self.cfg.nav_cfg = nav.cfg
+        var n_polys = len(nav.polys)
+        if n_polys == 0:
+            return 0
+        var ts = max(Float32(1.0), self.cfg.tile_world_size)
+        var seed_epoch = max(1, nav.epoch)
+        for pi in range(n_polys):
+            ref p = nav.polys[pi]
+            if len(p.verts) < 3:
+                continue
+            var tx = _tile_coord(p.center.x, ts)
+            var tz = _tile_coord(p.center.z, ts)
+            var slot = self.find_tile(tx, tz)
+            if slot < 0:
+                var tile = StreamingNavTile(tx, tz, ts)
+                tile.dirty = False
+                tile.priority = TILE_PRIO_NORMAL
+                tile.last_used_frame = self.frame_index
+                tile.build_epoch = seed_epoch
+                slot = len(self.tiles)
+                self.tiles.append(tile^)
+                self.tile_index[_tile_key(tx, tz)] = slot
+                self.tile_poly_ids.append(List[Int]())
+            self.tiles[slot].polys.append(p.copy())
+            self.tile_poly_ids[slot].append(pi)
+        if len(self.tiles) + 16 > self.cfg.max_cached_tiles:
+            self.cfg.max_cached_tiles = len(self.tiles) + 16
+        self.epoch = max(self.epoch, seed_epoch)
+        return len(self.tiles)
+
+    def hydrate_untracked_from_navmesh(
+        mut self,
+        nav: NavMesh,
+        skip_slots: List[Int] = List[Int](),
+    ) -> Int:
+        """Hydrates pre-existing baked `nav.polys` into `tiles`/`tile_index`/`tile_poly_ids` if
+        `DestructionQueueResource` or `step_rebuild` ran before `seed_from_navmesh` (`#087`)."""
+        if len(self.tile_poly_ids) > 0 or len(nav.polys) == 0:
+            return 0
+        if len(self.tiles) == 0:
+            return self.seed_from_navmesh(nav)
+        var ts = max(Float32(1.0), self.cfg.tile_world_size)
+        var seed_epoch = max(1, nav.epoch)
+        for _ in range(len(self.tiles)):
+            self.tile_poly_ids.append(List[Int]())
+        for pi in range(len(nav.polys)):
+            ref p = nav.polys[pi]
+            if len(p.verts) < 3:
+                continue
+            var tx = _tile_coord(p.center.x, ts)
+            var tz = _tile_coord(p.center.z, ts)
+            var slot = self.find_tile(tx, tz)
+            if slot < 0:
+                var tile = StreamingNavTile(tx, tz, ts)
+                tile.dirty = False
+                tile.priority = TILE_PRIO_NORMAL
+                tile.last_used_frame = self.frame_index
+                tile.build_epoch = seed_epoch
+                slot = len(self.tiles)
+                self.tiles.append(tile^)
+                self.tile_index[_tile_key(tx, tz)] = slot
+                self.tile_poly_ids.append(List[Int]())
+            self.tile_poly_ids[slot].append(pi)
+            var is_skipped = self.tiles[slot].dirty
+            if not is_skipped:
+                for si in range(len(skip_slots)):
+                    if skip_slots[si] == slot:
+                        is_skipped = True
+                        break
+            if not is_skipped:
+                self.tiles[slot].polys.append(p.copy())
+        if len(self.tiles) + 16 > self.cfg.max_cached_tiles:
+            self.cfg.max_cached_tiles = len(self.tiles) + 16
+        return len(self.tiles)
 
     def update_anchors(mut self, anchors: List[Vec3]) -> Int:
         """Streams in tiles within `cfg.stream_radius_m` around `anchors` and marks them LRU-fresh."""
@@ -1127,7 +1212,11 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         """Incremental O(dirty_tiles) portal splicing: updates ONLY `dirty_slots` polygons
         and re-stitches portals solely between each dirty tile and its <= 4 cardinal neighbors,
         preserving intact tiles and `NavMesh.tiles` spatial indexing."""
+        if len(self.tile_poly_ids) == 0 and len(nav.polys) > 0:
+            _ = self.hydrate_untracked_from_navmesh(nav, dirty_slots)
         var n_tiles = len(self.tiles)
+        while len(nav.poly_owner_tile) < len(nav.polys):
+            nav.poly_owner_tile.append(-1)
         var max_dy = nav.cfg.walkable_climb + Float32(0.55)
         var edge_tol = max(Float32(0.35), nav.cfg.cell_size * Float32(1.75))
 
@@ -1675,6 +1764,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
         generates voxel-carved polygons, breach polygons & `ParkourSolver` `OffMeshLink`s,
         and stitches rebuilt tiles into `nav`."""
         self.frame_index += 1
+        if len(self.tile_poly_ids) == 0 and len(nav.polys) > 0:
+            _ = self.hydrate_untracked_from_navmesh(nav)
         _ = self.sync_obstacles_from_nav(nav)
         var budget = max_tiles_override if max_tiles_override > 0 else self.cfg.max_tiles_per_frame
         var picked = self._select_dirty_tiles(budget)
@@ -1712,6 +1803,8 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
     ) -> Int:
         """Deterministic single-threaded rebuild step (useful for tests or headless frames without a `JobPool`)."""
         self.frame_index += 1
+        if len(self.tile_poly_ids) == 0 and len(nav.polys) > 0:
+            _ = self.hydrate_untracked_from_navmesh(nav)
         _ = self.sync_obstacles_from_nav(nav)
         var budget = max_tiles_override if max_tiles_override > 0 else self.cfg.max_tiles_per_frame
         var picked = self._select_dirty_tiles(budget)
@@ -1794,6 +1887,19 @@ struct StreamingNavTileCacheSet(Resource, Copyable, Movable):
             cfg.nav_cfg.walkable_radius = nav_set.radii[i]
             self.radii.append(nav_set.radii[i])
             self.caches.append(StreamingNavTileCache(cfg))
+
+    def seed_from_nav_set(
+        mut self,
+        nav_set: NavMeshSet,
+        base_cfg: StreamingNavConfig = StreamingNavConfig(),
+    ) -> Int:
+        """Configures and seeds every per-radius `StreamingNavTileCache` directly from `nav_set`
+        so destruction splices never wipe out baked multi-radius polygons (`#087`)."""
+        self.configure_for_nav_set(nav_set, base_cfg)
+        var total = 0
+        for i in range(min(len(self.caches), nav_set.count())):
+            total += self.caches[i].seed_from_navmesh(nav_set.meshes[i])
+        return total
 
     def ensure_synced(mut self, nav_set: NavMeshSet, base_cfg: StreamingNavConfig = StreamingNavConfig()):
         if len(self.caches) != nav_set.count():

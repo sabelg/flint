@@ -7,7 +7,7 @@ Extracted from `studio_app.mojo`:
   - Re-exported by `flint.studio.studio_app` for seamless backwards compatibility.
 """
 from std.collections import Dict
-from std.math import abs, ceil, isfinite, max, min
+from std.math import abs, ceil, isfinite, max, min, sqrt
 from flint.ai import BehaviorTreeComponent
 from flint.ai.behavior_tree import BtExecutionState
 from flint.anim.choreography import MotionSequence, cue_kind
@@ -241,7 +241,9 @@ from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.render_world import ScalableRenderer
 from flint.studio.model_inspector import THUMB_H, THUMB_W
-from flint.ml.motionbricks import MbVec3
+from flint.anim.neural_motion import NeuralInbetweenComponent, NeuralMotionClip
+from flint.ml.kimodo import KIMODO_FEATURES, KIMODO_MAX_CHAINED_FRAMES
+from flint.ml.motionbricks import MbQuat, MbVec3
 from flint.studio.agent_critic import AgentCritic
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
@@ -1461,14 +1463,123 @@ def _emit_studio_modals(mut studio: FlintStudioState):
             studio.welcome_open = False
 
 
+def extract_kimodo_prefix_from_clip(
+    clip: NeuralMotionClip,
+    max_prefix_frames: Int = 8,
+) -> List[List[Float32]]:
+    """Extracts trailing 369-dim SOMA-30 feature frames from an active `NeuralMotionClip`
+    for `KimodoConditioner.set_prefix_features` seamless continuation (`#054`)."""
+    var out = List[List[Float32]]()
+    var total_f = clip.num_frames()
+    if total_f <= 0 or max_prefix_frames <= 0:
+        return out^
+    var parents: List[Int] = [
+        -1, 0, 1, 2, 3, 4, 5, 6, 6, 6,
+        3, 10, 11, 12, 13, 13, 3, 16, 17, 18,
+        19, 19, 0, 22, 23, 24, 0, 26, 27, 28,
+    ]
+    var count = min(total_f, max(1, min(32, max_prefix_frames)))
+    var start_f = total_f - count
+    var prev_gpos = List[MbVec3](length=30, fill=MbVec3(Float32(0.0), Float32(0.0), Float32(0.0)))
+    var has_prev = False
+    for fi in range(start_f, total_f):
+        ref pose = clip.poses[fi]
+        var gpos = List[MbVec3](length=30, fill=MbVec3(Float32(0.0), Float32(0.0), Float32(0.0)))
+        var grot = List[MbQuat](length=30, fill=MbQuat.identity())
+        for j in range(30):
+            var lp = pose[j].p if j < len(pose) else MbVec3(Float32(0.0), Float32(0.0), Float32(0.0))
+            var lq = pose[j].q.normalized() if j < len(pose) else MbQuat.identity()
+            var par = parents[j]
+            if par < 0:
+                gpos[j] = lp
+                grot[j] = lq
+            else:
+                gpos[j] = gpos[par] + grot[par].rotate(lp)
+                grot[j] = (grot[par] * lq).normalized()
+        var feat = List[Float32](length=KIMODO_FEATURES, fill=Float32(0.0))
+        # Channels 0..2: root XZ trajectory, 3..4: heading (cos, sin)
+        feat[0] = gpos[0].x
+        feat[1] = Float32(0.0)
+        feat[2] = gpos[0].z
+        var fwd = grot[0].rotate(MbVec3(Float32(0.0), Float32(0.0), Float32(1.0)))
+        var flen = sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+        if flen > Float32(1.0e-5):
+            feat[3] = fwd.z / flen
+            feat[4] = fwd.x / flen
+        else:
+            feat[3] = Float32(1.0)
+            feat[4] = Float32(0.0)
+        # Channels 5..94: 30 joint root-relative XZ + global Y positions
+        for j in range(30):
+            var off = 5 + j * 3
+            feat[off] = gpos[j].x - gpos[0].x
+            feat[off + 1] = gpos[j].y
+            feat[off + 2] = gpos[j].z - gpos[0].z
+        # Channels 95..274: 30 joint 6D global rotations (first two basis columns)
+        for j in range(30):
+            var roff = 95 + j * 6
+            var xa = grot[j].rotate(MbVec3(Float32(1.0), Float32(0.0), Float32(0.0)))
+            var ya = grot[j].rotate(MbVec3(Float32(0.0), Float32(1.0), Float32(0.0)))
+            feat[roff] = xa.x
+            feat[roff + 1] = xa.y
+            feat[roff + 2] = xa.z
+            feat[roff + 3] = ya.x
+            feat[roff + 4] = ya.y
+            feat[roff + 5] = ya.z
+        # Channels 275..364: 30 joint velocities
+        if has_prev:
+            for j in range(30):
+                var voff = 275 + j * 3
+                feat[voff] = gpos[j].x - prev_gpos[j].x
+                feat[voff + 1] = gpos[j].y - prev_gpos[j].y
+                feat[voff + 2] = gpos[j].z - prev_gpos[j].z
+        # Channels 365..368: 4-channel foot contacts
+        if fi < len(clip.contacts):
+            var c = clip.contacts[fi]
+            feat[365] = c[0]
+            feat[366] = c[1]
+            feat[367] = c[2]
+            feat[368] = c[3]
+        prev_gpos = gpos^
+        has_prev = True
+        out.append(feat^)
+    return out^
+
+
+def _find_active_kimodo_clip(studio: FlintStudioState, target_eid: Int) -> Optional[NeuralMotionClip]:
+    """Resolves the active `NeuralMotionClip` on `target_eid` (`NeuralInbetweenComponent`) or `TimelinePanelState`."""
+    if target_eid >= 0 and studio.is_alive_id(target_eid):
+        var e = studio.resolve_entity(target_eid)
+        if e.valid():
+            var nic_opt = studio.app.world.get_ptr[NeuralInbetweenComponent](e)
+            if nic_opt and nic_opt.value()[unsafe_offset=0].front_clip.num_frames() > 0:
+                return nic_opt.value()[unsafe_offset=0].front_clip.copy()
+    var tl_opt = studio.app.resources.get_ptr[TimelinePanelState]()
+    if tl_opt:
+        ref tl = tl_opt.value()[unsafe_offset=0]
+        # Prefer latest clip targeting `target_eid`, then any synthesized clip on Timeline.
+        for ti in range(len(tl.tracks) - 1, -1, -1):
+            ref tr = tl.tracks[ti]
+            for ci in range(len(tr.clips) - 1, -1, -1):
+                if (target_eid < 0 or tr.clips[ci].entity_id == target_eid) and tr.clips[ci].neural_clip.num_frames() > 0:
+                    return tr.clips[ci].neural_clip.copy()
+        for ti in range(len(tl.tracks) - 1, -1, -1):
+            ref tr = tl.tracks[ti]
+            for ci in range(len(tr.clips) - 1, -1, -1):
+                if tr.clips[ci].neural_clip.num_frames() > 0:
+                    return tr.clips[ci].neural_clip.copy()
+    return None
+
+
 def draw_kimodo_conditioner_section(
     mut studio: FlintStudioState,
     insp_w: Float32,
     target_eid: Int = -1,
 ) -> Bool:
     """Renders docked Kimodo Motion Gen & `KimodoConditioner` controls (`steps`, `guidance`,
-    `spatial_guidance`, `max_frames`, heading & root waypoint constraints) in Inspector (`#054`).
-    Returns True if generation was triggered."""
+    `spatial_guidance`, `max_frames` up to `KIMODO_MAX_CHAINED_FRAMES` (600), heading,
+    root waypoints, `add_joint_keyframe`, and active-clip prefix continuation via `set_prefix_features`)
+    in Inspector (`#054`). Returns True if generation was triggered."""
     var triggered = False
     if studio.ui_ctx.tree_node("insp_kimodo_cond", "Kimodo Motion Gen", default_open=False):
         var prompt_buf = studio.menu.kimodo_prompt
@@ -1491,16 +1602,40 @@ def draw_kimodo_conditioner_section(
             studio.kimodo_conditioner.spatial_guidance = studio.kimodo_spatial_guidance
 
         var maxf_f = Float32(studio.kimodo_max_frames)
-        if studio.ui_ctx.slider_float("insp_kimodo_maxf", "Max Frames", maxf_f, Float32(15.0), Float32(300.0), w=insp_w):
-            studio.kimodo_max_frames = max(15, min(300, Int(maxf_f + Float32(0.5))))
+        if studio.ui_ctx.slider_float(
+            "insp_kimodo_maxf",
+            "Max Frames",
+            maxf_f,
+            Float32(15.0),
+            Float32(KIMODO_MAX_CHAINED_FRAMES),
+            w=insp_w,
+        ):
+            studio.kimodo_max_frames = max(
+                15, min(KIMODO_MAX_CHAINED_FRAMES, Int(maxf_f + Float32(0.5)))
+            )
+
+        var reqf_f = Float32(max(15, min(KIMODO_MAX_CHAINED_FRAMES, studio.menu.kimodo_frames)))
+        if studio.ui_ctx.slider_float(
+            "insp_kimodo_frames",
+            "Clip Frames",
+            reqf_f,
+            Float32(15.0),
+            Float32(KIMODO_MAX_CHAINED_FRAMES),
+            w=insp_w,
+        ):
+            var nf = max(15, min(KIMODO_MAX_CHAINED_FRAMES, Int(reqf_f + Float32(0.5))))
+            studio.menu.kimodo_frames = nf
+            if nf > studio.kimodo_max_frames:
+                studio.kimodo_max_frames = nf
 
         var head_f = studio.kimodo_conditioner.first_heading_angle
         if studio.ui_ctx.slider_float("insp_kimodo_head", "Heading (rad)", head_f, Float32(-3.14159), Float32(3.14159), w=insp_w):
             studio.kimodo_conditioner.set_heading(head_f)
 
         var n_wp = len(studio.kimodo_conditioner.spatial_constraints)
+        var n_pref = len(studio.kimodo_conditioner.prefix_frames)
         studio.ui_ctx.label(
-            "Waypoints/Constraints: " + String(n_wp) + " | Steps: " + String(studio.kimodo_steps),
+            "Constraints: " + String(n_wp) + " | Prefix: " + String(n_pref) + "f | Steps: " + String(studio.kimodo_steps),
             studio.ui_ctx.theme.text_muted,
         )
         var half_w = max(Float32(60.0), (insp_w - Float32(6.0)) * Float32(0.5))
@@ -1513,11 +1648,39 @@ def draw_kimodo_conditioner_section(
             studio.kimodo_conditioner.add_root_waypoint(
                 wp_frame, wp_pos, studio.kimodo_conditioner.first_heading_angle, True
             )
-        if n_wp > 0 and studio.ui_ctx.button("insp_kimodo_clr_wp", "Clear Constraints", half_w, 20.0):
+        if studio.ui_ctx.button("insp_kimodo_add_jk", "+ Joint Keyframe", half_w, 20.0):
+            var soma_ee: List[Int] = [13, 19, 7, 24, 28]  # LeftHand, RightHand, Head, LeftFoot, RightFoot
+            var j_idx = soma_ee[n_wp % len(soma_ee)]
+            var jk_frame = min(max(0, studio.menu.kimodo_frames - 1), max(0, (n_wp + 1) * 15))
+            var jk_pos = MbVec3(Float32(0.25), Float32(1.25), Float32(0.35))
+            if target_eid >= 0 and studio.is_alive_id(target_eid):
+                var t = studio.entities[target_eid].translation
+                jk_pos = MbVec3(t.x + Float32(0.25), t.y + Float32(1.25), t.z + Float32(0.35))
+            studio.kimodo_conditioner.add_joint_keyframe(
+                jk_frame, j_idx, jk_pos, MbQuat.identity(), False
+            )
+        if studio.ui_ctx.button("insp_kimodo_prefix", "Continue Active Clip", half_w, 20.0):
+            var active_clip_opt = _find_active_kimodo_clip(studio, target_eid)
+            if active_clip_opt:
+                var pref = extract_kimodo_prefix_from_clip(active_clip_opt.value(), 8)
+                if len(pref) > 0:
+                    try:
+                        studio.kimodo_conditioner.set_prefix_features(pref)
+                        studio.push_toast(
+                            "Kimodo prefix armed (" + String(len(pref)) + "f from active clip)",
+                            0,
+                            2.0,
+                        )
+                    except:
+                        studio.push_toast("Kimodo prefix failed to encode clip", 2, 2.0)
+            else:
+                studio.push_toast("No active motion clip to continue", 1, 2.0)
+        if (n_wp > 0 or n_pref > 0) and studio.ui_ctx.button("insp_kimodo_clr_wp", "Clear Constraints", half_w, 20.0):
             studio.kimodo_conditioner.spatial_constraints.clear()
+            studio.kimodo_conditioner.prefix_frames.clear()
 
         if studio.ui_ctx.button("insp_kimodo_run", "Generate Kimodo Motion", insp_w, 22.0):
-            var eff_frames = max(8, min(studio.kimodo_max_frames, studio.menu.kimodo_frames))
+            var eff_frames = max(8, min(KIMODO_MAX_CHAINED_FRAMES, min(studio.kimodo_max_frames, studio.menu.kimodo_frames)))
             var km_prompt = studio.menu.kimodo_prompt
             var km_dir = studio.menu.kimodo_model_dir
             var km_seed = studio.menu.kimodo_seed

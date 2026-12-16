@@ -3205,6 +3205,21 @@ struct AssetServer(Resource, Movable):
             var norm_d = normalize_asset_rel_path(del_p_raw)
             var del_p = norm_d[1] if (norm_d[0] and norm_d[1].byte_length() > 0) else del_p_raw
             var del_alt = Self._assets_prefix_alt(del_p)
+            # Invalidate all transitive dependents of the deleted asset before clearing its edges (#068).
+            var del_dependents = self.dep_graph.dependents_of(del_p)
+            for di in range(len(del_dependents)):
+                var dep_rel = del_dependents[di]
+                var dep_alt = Self._assets_prefix_alt(dep_rel)
+                if not reloaded_set.get(dep_rel, False):
+                    reloaded_set[dep_rel] = True
+                    if dep_alt.byte_length() > 0:
+                        reloaded_set[dep_alt] = True
+                    if self.async_pool_addr != 0:
+                        _ = self._enqueue_hot_reload_async(dep_rel, self.async_pool_addr)
+                    elif self._hot_reload_path(dep_rel) or (
+                        dep_alt.byte_length() > 0 and self._hot_reload_path(dep_alt)
+                    ):
+                        work_done += 1
             self.dep_graph.clear_asset(del_p)
             if del_alt.byte_length() > 0:
                 self.dep_graph.clear_asset(del_alt)
@@ -3215,6 +3230,11 @@ struct AssetServer(Resource, Movable):
                     del_keys.append(item.key)
             for dk in del_keys:
                 _ = self.loose_uuid_to_rel.pop(dk, String())
+        if self.async_pool_addr != 0 and len(self.pending_hot_reloads) > 0:
+            ref attached_pool3 = Pointer[JobPool, MutAnyOrigin](
+                unsafe_from_address=self.async_pool_addr
+            )[unsafe_offset=0]
+            work_done += self.poll_async_loads(attached_pool3)
         if dep_graph_dirty:
             _ = self.persist_dep_graph()
         _ = self.watcher.consume_overflow_resync()

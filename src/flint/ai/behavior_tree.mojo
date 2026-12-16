@@ -1915,7 +1915,7 @@ struct BtTaskLibrary(Copyable, Movable):
         var empty_phys = PhysicsWorld()
         return self.tick_with_physics(tree, bb, state, ctx, nav, empty_phys, dt)
 
-    def tick_with_physics(
+    def _tick_tasks(
         mut self,
         tree: BehaviorTree,
         mut bb: Blackboard,
@@ -1924,11 +1924,20 @@ struct BtTaskLibrary(Copyable, Movable):
         nav: NavMesh,
         physics: PhysicsWorld,
         dt: Float32,
+        tactical: Bool = False,
+        cover_addr: Int = 0,
+        eqs_addr: Int = 0,
+        entity: Entity = Entity.from_bits(0),
     ) -> UInt8:
+        """Zero-alloc unified BT task-library tick for physics-only and full tactical (`CoverMap`/`EQS`) modes.
+        Tracks per-task evaluation via `self.last_exec` (zero `prev_counts` list allocation) and
+        unconditionally resets `_TASK_DONE` -> `_TASK_IDLE` + `BT_RUNNING` on re-entry (`#086`)."""
         var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
         var st = tree.tick(bb, state, safe_dt)
-        _ = self.services.dispatch_state(state, bb, safe_dt)
+        if len(self.services.bindings) > 0:
+            _ = self.services.dispatch_state(state, bb, safe_dt)
         ctx.velocity = Vec3()
+        var use_tactical = tactical and cover_addr != 0 and eqs_addr != 0
         for i in range(len(self.specs)):
             var aid = self.specs[i].action_id
             var cnt = self._exec_count(state, aid)
@@ -1940,15 +1949,39 @@ struct BtTaskLibrary(Copyable, Movable):
                 continue
             if evaluated:
                 if self.phase[i] == _TASK_IDLE:
+                    if use_tactical and self.eqs_handle[i] >= 0:
+                        ref eqs_mgr = Pointer[EnvQueryManager, MutAnyOrigin](
+                            unsafe_from_address=eqs_addr
+                        )[unsafe_offset=0]
+                        _ = eqs_mgr.cancel(self.eqs_handle[i])
+                        self.eqs_handle[i] = -1
                     self._start(i, bb, ctx, nav)
                     self.phase[i] = _TASK_ACTIVE
-                var r = self._step_with_physics(i, bb, ctx, nav, physics, safe_dt)
+                var r: UInt8
+                if use_tactical:
+                    ref cover_map = Pointer[CoverMap, MutAnyOrigin](
+                        unsafe_from_address=cover_addr
+                    )[unsafe_offset=0]
+                    ref eqs_mgr = Pointer[EnvQueryManager, MutAnyOrigin](
+                        unsafe_from_address=eqs_addr
+                    )[unsafe_offset=0]
+                    r = self._step_with_tactical(
+                        i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt, entity
+                    )
+                else:
+                    r = self._step_with_physics(i, bb, ctx, nav, physics, safe_dt)
                 if r != BT_RUNNING:
                     self.phase[i] = _TASK_DONE
                     state.set_action_status(aid, r)
             elif self.phase[i] == _TASK_ACTIVE:
                 self.phase[i] = _TASK_IDLE
-                self._abort(i, ctx)
+                if use_tactical:
+                    ref eqs_mgr = Pointer[EnvQueryManager, MutAnyOrigin](
+                        unsafe_from_address=eqs_addr
+                    )[unsafe_offset=0]
+                    self._abort(i, ctx, eqs_mgr)
+                else:
+                    self._abort(i, ctx)
         if ctx.auto_integrate:
             if ctx.follower.offmesh_landed:
                 ctx.follower.offmesh_landed = False
@@ -1962,6 +1995,18 @@ struct BtTaskLibrary(Copyable, Movable):
                     np.y = near[1].y
                 ctx.position = np
         return st
+
+    def tick_with_physics(
+        mut self,
+        tree: BehaviorTree,
+        mut bb: Blackboard,
+        mut state: BtExecutionState,
+        mut ctx: BtAgentContext,
+        nav: NavMesh,
+        physics: PhysicsWorld,
+        dt: Float32,
+    ) -> UInt8:
+        return self._tick_tasks(tree, bb, state, ctx, nav, physics, dt)
 
     def _step_with_tactical(
         mut self,
@@ -2032,49 +2077,19 @@ struct BtTaskLibrary(Copyable, Movable):
         entity: Entity = Entity.from_bits(0),
     ) -> UInt8:
         """Full tactical BT tick routing cover & EQS tasks through shared `CoverMap` & `EnvQueryManager`."""
-        var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
-        var n = len(self.specs)
-        var prev_counts = List[Int](capacity=n)
-        for i in range(n):
-            var aid = self.specs[i].action_id
-            prev_counts.append(state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0)
-        var st = tree.tick(bb, state, safe_dt)
-        if len(self.services.bindings) > 0:
-            _ = self.services.dispatch_state(state, bb, safe_dt)
-        for i in range(n):
-            var aid = self.specs[i].action_id
-            var after = state.action_exec_counts[aid] if aid < len(state.action_exec_counts) else 0
-            if after > prev_counts[i]:
-                if self.phase[i] == _TASK_DONE:
-                    self.phase[i] = _TASK_IDLE
-                    state.set_action_status(aid, BT_RUNNING)
-                    continue
-                if self.phase[i] == _TASK_IDLE:
-                    if self.eqs_handle[i] >= 0:
-                        _ = eqs_mgr.cancel(self.eqs_handle[i])
-                        self.eqs_handle[i] = -1
-                    self._start(i, bb, ctx, nav)
-                    self.phase[i] = _TASK_ACTIVE
-                var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt, entity)
-                if r != BT_RUNNING:
-                    self.phase[i] = _TASK_DONE
-                    state.set_action_status(aid, r)
-            elif self.phase[i] == _TASK_ACTIVE:
-                self.phase[i] = _TASK_IDLE
-                self._abort(i, ctx, eqs_mgr)
-        if ctx.auto_integrate:
-            if ctx.follower.offmesh_landed:
-                ctx.follower.offmesh_landed = False
-                ctx.position = ctx.follower.offmesh_to
-            if ctx.follower.state == NAV_FOLLOW_OFFMESH_TRAVERSE:
-                ctx.position = ctx.follower.offmesh_position()
-            elif ctx.velocity.length_squared() > Float32(0.0):
-                var np = ctx.position + ctx.velocity * safe_dt
-                var near = nav.find_nearest_poly(np, Float32(2.0))
-                if near[0] >= 0:
-                    np.y = near[1].y
-                ctx.position = np
-        return st
+        return self._tick_tasks(
+            tree,
+            bb,
+            state,
+            ctx,
+            nav,
+            physics,
+            dt,
+            tactical=True,
+            cover_addr=Int(Pointer(to=cover_map)),
+            eqs_addr=Int(Pointer(to=eqs_mgr)),
+            entity=entity,
+        )
 
 
 def _noop_perception_sync(_res_addr: Int, _entity_bits: UInt64, _bb_addr: Int) -> Bool:

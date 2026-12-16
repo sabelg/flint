@@ -40,6 +40,7 @@ from flint.audio.server import (
     SoundHandle,
     live_pcm_available,
     live_pcm_push,
+    live_pcm_ring_free,
 )
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -215,6 +216,8 @@ struct VoipRuntimeResource(Resource, Movable):
     var auto_spawn_talkers: Bool
     var auto_spawned_talkers: Int
     var ring_reregistrations: Int
+    var rings_freed: Int
+    var retired_live_rings: List[Tuple[Int, Int]]
     var wsola_compress_total: Int
     var wsola_expand_total: Int
 
@@ -262,8 +265,54 @@ struct VoipRuntimeResource(Resource, Movable):
         self.auto_spawn_talkers = True
         self.auto_spawned_talkers = 0
         self.ring_reregistrations = 0
+        self.rings_freed = 0
+        self.retired_live_rings = List[Tuple[Int, Int]]()
         self.wsola_compress_total = 0
         self.wsola_expand_total = 0
+
+    def __deinit__(deinit self):
+        for i in range(len(self.retired_live_rings)):
+            var addr = self.retired_live_rings[i][0]
+            if addr != 0:
+                live_pcm_ring_free(addr)
+
+    def _drain_retired_rings(mut self, force: Bool = False):
+        """Frees retired native live-PCM rings once safe (immediately offline or after RT ticks)."""
+        if len(self.retired_live_rings) == 0:
+            return
+        var keep = List[Tuple[Int, Int]]()
+        for i in range(len(self.retired_live_rings)):
+            var addr = self.retired_live_rings[i][0]
+            var rem = self.retired_live_rings[i][1] - 1
+            if addr == 0:
+                continue
+            if force or rem <= 0:
+                live_pcm_ring_free(addr)
+                self.rings_freed += 1
+            else:
+                keep.append((addr, rem))
+        self.retired_live_rings = keep^
+
+    def _retire_live_ring(mut self, mut server: AudioServer, old_ring_addr: Int):
+        """Unregisters `old_ring_addr` from `server.live_pcm_rings` and frees it cleanly without leaking or double-freeing (`#062`)."""
+        if old_ring_addr == 0:
+            return
+        var idx = -1
+        for i in range(len(server.live_pcm_rings)):
+            if server.live_pcm_rings[i] == old_ring_addr:
+                idx = i
+                break
+        if idx >= 0:
+            var last = len(server.live_pcm_rings) - 1
+            if idx != last:
+                server.live_pcm_rings[idx] = server.live_pcm_rings[last]
+            _ = server.live_pcm_rings.pop()
+        if not server.rt_running:
+            live_pcm_ring_free(old_ring_addr)
+            self.rings_freed += 1
+        else:
+            # Defer native free by 2 ticks while RT audio thread drains ACMD_STOP.
+            self.retired_live_rings.append((old_ring_addr, 2))
 
     def set_voice_aead_key(
         mut self,
@@ -343,7 +392,7 @@ struct VoipRuntimeResource(Resource, Movable):
             if got < self.frame_samples:
                 break
             var use_aec_out = False
-            if self.aec_enabled and self.far_ref_fifo.available() > 0:
+            if self.aec_enabled and self.far_ref_fifo.available() >= self.frame_samples:
                 _ = self.far_ref_fifo.pop_into(self.far_ref_scratch, self.frame_samples)
                 self.aec.process_frame_into(
                     self.capture_scratch, self.far_ref_scratch, self.aec_out_scratch
@@ -441,6 +490,7 @@ struct VoipRuntimeResource(Resource, Movable):
         updates 3D spatial/occlusion/portal state, and ducks `BUS_MUSIC` while talkers speak."""
         var step_dt = max(Float32(0.001), min(Float32(0.25), dt)) if isfinite(dt) else Float32(0.016)
         var inv_dt = Float32(1.0) / step_dt
+        self._drain_retired_rings(force=not server.rt_running)
 
         # Gather listener position & portals if AudioSyncStateResource is available
         var has_listener = False
@@ -539,6 +589,7 @@ struct VoipRuntimeResource(Resource, Movable):
             # Lazy-register or dynamically re-register lock-free SPSC live-PCM asset when sample_rate changes
             var sr_clamped = max(8000, min(48000, tc.sample_rate))
             if tc.asset_id < 0 or tc.live_ring_addr == 0 or tc.registered_sample_rate != sr_clamped:
+                var old_ring_addr = tc.live_ring_addr
                 if tc.handle.is_valid():
                     _ = server.stop_sound(tc.handle)
                     tc.handle = SoundHandle()
@@ -549,6 +600,8 @@ struct VoipRuntimeResource(Resource, Movable):
                 tc.registered_sample_rate = sr_clamped
                 tc.sample_rate = sr_clamped
                 tc.radio_bp.set_params(Float32(1450.0), Float32(1.35), Float32(sr_clamped))
+                if old_ring_addr != 0 and old_ring_addr != tc.live_ring_addr:
+                    self._retire_live_ring(server, old_ring_addr)
                 if had_prev:
                     self.ring_reregistrations += 1
             if tc.asset_id < 0 or tc.live_ring_addr == 0:
@@ -754,6 +807,7 @@ def voip_shutdown_system(
     var rt_opt = resources.get_ptr_mut[VoipRuntimeResource]()
     if rt_opt:
         rt_opt.value()[unsafe_offset=0].capture.close()
+        rt_opt.value()[unsafe_offset=0]._drain_retired_rings(force=True)
 
 
 struct VoipPlugin(EnginePlugin, Copyable, Movable):
