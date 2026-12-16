@@ -216,6 +216,20 @@ def _quat_rotate_v8(qx: F8, qy: F8, qz: F8, qw: F8, v: V8) -> V8:
     return v + t.scale(qw) + u.cross(t)
 
 
+@always_inline
+def _reset_col_f32(mut col: List[Float32], length: Int, fill: Float32):
+    """Clears and resizes `col` in-place without freeing/reallocating heap capacity (#037)."""
+    col.clear()
+    col.resize(length, fill)
+
+
+@always_inline
+def _reset_col_int(mut col: List[Int], length: Int, fill: Int):
+    """Clears and resizes `col` in-place without freeing/reallocating heap capacity (#037)."""
+    col.clear()
+    col.resize(length, fill)
+
+
 struct SolverBodies(Movable):
     var count: Int         # moving bodies
     var padded: Int        # count rounded up to LANES
@@ -322,57 +336,58 @@ struct SolverBodies(Movable):
 
     def reset(mut self, count: Int):
         """Room for `count` bodies, every column zero (padding and the zero
-        body included; orientation and delta-quaternion columns hold identity)."""
+        body included; orientation and delta-quaternion columns hold identity).
+        Reuses existing column heap allocations in-place across ticks (#037)."""
         self.count = count
         self.padded = ((count + LANES - 1) // LANES) * LANES
         self.static_index = self.padded
         var length = self.padded + LANES
-        self.row = List[Int](length=count, fill=-1)
-        self.vx = List[Float32](length=length, fill=0)
-        self.vy = List[Float32](length=length, fill=0)
-        self.vz = List[Float32](length=length, fill=0)
-        self.wx = List[Float32](length=length, fill=0)
-        self.wy = List[Float32](length=length, fill=0)
-        self.wz = List[Float32](length=length, fill=0)
-        self.dpx = List[Float32](length=length, fill=0)
-        self.dpy = List[Float32](length=length, fill=0)
-        self.dpz = List[Float32](length=length, fill=0)
-        self.dqx = List[Float32](length=length, fill=0)
-        self.dqy = List[Float32](length=length, fill=0)
-        self.dqz = List[Float32](length=length, fill=0)
-        self.dqw = List[Float32](length=length, fill=1)
-        self.px = List[Float32](length=length, fill=0)
-        self.py = List[Float32](length=length, fill=0)
-        self.pz = List[Float32](length=length, fill=0)
-        self.qx = List[Float32](length=length, fill=0)
-        self.qy = List[Float32](length=length, fill=0)
-        self.qz = List[Float32](length=length, fill=0)
-        self.qw = List[Float32](length=length, fill=1)
-        self.inv_mass = List[Float32](length=length, fill=0)
-        self.ixx = List[Float32](length=length, fill=0)
-        self.iyy = List[Float32](length=length, fill=0)
-        self.izz = List[Float32](length=length, fill=0)
-        self.ixy = List[Float32](length=length, fill=0)
-        self.ixz = List[Float32](length=length, fill=0)
-        self.iyz = List[Float32](length=length, fill=0)
-        self.ib_x = List[Float32](length=length, fill=0)
-        self.ib_y = List[Float32](length=length, fill=0)
-        self.ib_z = List[Float32](length=length, fill=0)
-        self.lin_damp = List[Float32](length=length, fill=0)
-        self.ang_damp = List[Float32](length=length, fill=0)
-        self.gravity = List[Float32](length=length, fill=0)
-        self.ax = List[Float32](length=length, fill=0)
-        self.ay = List[Float32](length=length, fill=0)
-        self.az = List[Float32](length=length, fill=0)
-        self.aax = List[Float32](length=length, fill=0)
-        self.aay = List[Float32](length=length, fill=0)
-        self.aaz = List[Float32](length=length, fill=0)
-        self.tvx = List[Float32](length=length, fill=0)
-        self.tvy = List[Float32](length=length, fill=0)
-        self.tvz = List[Float32](length=length, fill=0)
-        self.rate = List[Float32](length=length, fill=0)
-        self.arate = List[Float32](length=length, fill=0)
-        self.field = List[Float32](length=length, fill=0)
+        _reset_col_int(self.row, count, -1)
+        _reset_col_f32(self.vx, length, 0)
+        _reset_col_f32(self.vy, length, 0)
+        _reset_col_f32(self.vz, length, 0)
+        _reset_col_f32(self.wx, length, 0)
+        _reset_col_f32(self.wy, length, 0)
+        _reset_col_f32(self.wz, length, 0)
+        _reset_col_f32(self.dpx, length, 0)
+        _reset_col_f32(self.dpy, length, 0)
+        _reset_col_f32(self.dpz, length, 0)
+        _reset_col_f32(self.dqx, length, 0)
+        _reset_col_f32(self.dqy, length, 0)
+        _reset_col_f32(self.dqz, length, 0)
+        _reset_col_f32(self.dqw, length, 1)
+        _reset_col_f32(self.px, length, 0)
+        _reset_col_f32(self.py, length, 0)
+        _reset_col_f32(self.pz, length, 0)
+        _reset_col_f32(self.qx, length, 0)
+        _reset_col_f32(self.qy, length, 0)
+        _reset_col_f32(self.qz, length, 0)
+        _reset_col_f32(self.qw, length, 1)
+        _reset_col_f32(self.inv_mass, length, 0)
+        _reset_col_f32(self.ixx, length, 0)
+        _reset_col_f32(self.iyy, length, 0)
+        _reset_col_f32(self.izz, length, 0)
+        _reset_col_f32(self.ixy, length, 0)
+        _reset_col_f32(self.ixz, length, 0)
+        _reset_col_f32(self.iyz, length, 0)
+        _reset_col_f32(self.ib_x, length, 0)
+        _reset_col_f32(self.ib_y, length, 0)
+        _reset_col_f32(self.ib_z, length, 0)
+        _reset_col_f32(self.lin_damp, length, 0)
+        _reset_col_f32(self.ang_damp, length, 0)
+        _reset_col_f32(self.gravity, length, 0)
+        _reset_col_f32(self.ax, length, 0)
+        _reset_col_f32(self.ay, length, 0)
+        _reset_col_f32(self.az, length, 0)
+        _reset_col_f32(self.aax, length, 0)
+        _reset_col_f32(self.aay, length, 0)
+        _reset_col_f32(self.aaz, length, 0)
+        _reset_col_f32(self.tvx, length, 0)
+        _reset_col_f32(self.tvy, length, 0)
+        _reset_col_f32(self.tvz, length, 0)
+        _reset_col_f32(self.rate, length, 0)
+        _reset_col_f32(self.arate, length, 0)
+        _reset_col_f32(self.field, length, 0)
 
     def set_body_inertia(mut self, i: Int, moments: Vec3):
         """Sets principal body-frame inertia moments `(Ix, Iy, Iz)` and updates world inverse inertia."""

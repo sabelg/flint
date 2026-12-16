@@ -16,7 +16,7 @@ from std.collections import Dict, List
 from std.utils import StaticTuple
 from std.math import abs, floor, isfinite, max, min, sqrt
 from flint.assets.model import NativeMesh
-from flint.core.detmath import PI, det_acos, det_cos, det_sin
+from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.math import Quat, Vec2, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.physics.solver_bodies import SolverBodies
@@ -30,7 +30,7 @@ from flint.physics.xpbd import (
 comptime XPBD_TEAR_CLOTH_TAG: UInt32 = fourcc("XTCL")
 comptime XPBD_TEAR_ROPE_TAG: UInt32 = fourcc("XTRP")
 comptime XPBD_TEAR_TET_TAG: UInt32 = fourcc("XTET")
-comptime XPBD_TEAR_BLOB_VERSION: Int = 2
+comptime XPBD_TEAR_BLOB_VERSION: Int = 3
 
 comptime _MAX_PARTICLE_SPEED: Float32 = 85.0
 comptime _MIN_DENOM: Float32 = 1.0e-7
@@ -95,6 +95,55 @@ def _seg_seg_dist_sq(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> Float32:
     var pc = p0 + u * sc
     var qc = q0 + v * tc
     return (pc - qc).length_squared()
+
+
+@always_inline
+def _closest_point_on_triangle(
+    p: Vec3, a: Vec3, b: Vec3, c: Vec3
+) -> Tuple[Vec3, Float32, Float32, Float32]:
+    """Exact Voronoi-region closest point on triangle `(a, b, c)` to `p`, returning
+    `(closest_pt, u, v, w)` with `closest_pt = u*a + v*b + w*c` and `u+v+w = 1`."""
+    var ab = b - a
+    var ac = c - a
+    var ap = p - a
+    var d1 = ab.dot(ap)
+    var d2 = ac.dot(ap)
+    if d1 <= Float32(0.0) and d2 <= Float32(0.0):
+        return (a, Float32(1.0), Float32(0.0), Float32(0.0))
+
+    var bp = p - b
+    var d3 = ab.dot(bp)
+    var d4 = ac.dot(bp)
+    if d3 >= Float32(0.0) and d4 <= d3:
+        return (b, Float32(0.0), Float32(1.0), Float32(0.0))
+
+    var vc = d1 * d4 - d3 * d2
+    if vc <= Float32(0.0) and d1 >= Float32(0.0) and d3 <= Float32(0.0):
+        var v = d1 / max(Float32(1.0e-12), d1 - d3)
+        return (a + ab * v, Float32(1.0) - v, v, Float32(0.0))
+
+    var cp = p - c
+    var d5 = ab.dot(cp)
+    var d6 = ac.dot(cp)
+    if d6 >= Float32(0.0) and d5 <= d6:
+        return (c, Float32(0.0), Float32(0.0), Float32(1.0))
+
+    var vb = d5 * d2 - d1 * d6
+    if vb <= Float32(0.0) and d2 >= Float32(0.0) and d6 <= Float32(0.0):
+        var w = d2 / max(Float32(1.0e-12), d2 - d6)
+        return (a + ac * w, Float32(1.0) - w, Float32(0.0), w)
+
+    var va = d3 * d6 - d5 * d4
+    if va <= Float32(0.0) and (d4 - d3) >= Float32(0.0) and (d5 - d6) >= Float32(0.0):
+        var denom_bc = max(Float32(1.0e-12), (d4 - d3) + (d5 - d6))
+        var w = (d4 - d3) / denom_bc
+        return (b + (c - b) * w, Float32(0.0), Float32(1.0) - w, w)
+
+    var denom = Float32(1.0) / max(Float32(1.0e-12), va + vb + vc)
+    var v = vb * denom
+    var w = vc * denom
+    var u = max(Float32(0.0), Float32(1.0) - v - w)
+    return (a * u + b * v + c * w, u, v, w)
 
 
 def _finalize_tear_mesh_bounds(mut nm: NativeMesh):
@@ -272,6 +321,7 @@ struct TearableCloth(Copyable, Movable):
                     cloth.triangles.append(ClothTriangle(i00, i01, i10, True))
                     cloth.triangles.append(ClothTriangle(i10, i01, i11, True))
 
+        cloth.build_bending_constraints()
         return cloth^
 
     def vertex_count(self) -> Int:
@@ -401,20 +451,24 @@ struct TearableCloth(Copyable, Movable):
             return -1
 
         # Duplicate vertex with half mass on each side (2x inv_mass clamped safely)
+        # Preserve exact `(position - previous)` momentum across the split on BOTH halves (#043)
         var orig_pos = self.position[v_idx]
+        var orig_prev = self.previous[v_idx]
         var orig_im = self.inv_mass[v_idx]
         var half_im = min(Float32(100.0), orig_im * Float32(2.0))
         self.inv_mass[v_idx] = half_im
         var eps_sep = n * Float32(0.004)
         var dup_pos = _safe_vec3(orig_pos + eps_sep)
+        var dup_prev = _safe_vec3(orig_prev + eps_sep, dup_pos)
         var dup_vel = _clamp_vel(self.velocity[v_idx])
         var dup_idx = len(self.position)
         self.position.append(dup_pos)
-        self.previous.append(dup_pos)
+        self.previous.append(dup_prev)
         self.velocity.append(dup_vel)
         self.inv_mass.append(half_im)
         self.uv.append(self.uv[v_idx])
         self.position[v_idx] = _safe_vec3(orig_pos - eps_sep)
+        self.previous[v_idx] = _safe_vec3(orig_prev - eps_sep, self.position[v_idx])
 
         # Re-index triangles on the +side to the duplicated vertex
         for pi in range(len(pos_tris)):
@@ -649,6 +703,9 @@ struct TearableCloth(Copyable, Movable):
                 if self.tear_edge(overstrained[oi]):
                     torn_now += 1
 
+            if self.enable_self_collision:
+                _ = self._resolve_self_collision()
+
             # Collider & floor push-out + velocity update
             var inv_h = Float32(1.0) / max(_MIN_DENOM, h)
             for i in range(len(self.position)):
@@ -877,95 +934,161 @@ struct TearableCloth(Copyable, Movable):
             )
 
     def build_bending_constraints(mut self, compliance: Float32 = -1.0):
-        """Builds dihedral bending constraints across every pair of active triangles sharing an edge."""
+        """Builds dihedral bending constraints across every pair of active triangles sharing an edge
+        in `O(T)` time via an edge-keyed `Dict[Int64, Int]` (#043)."""
         self.bends.clear()
         var comp = compliance if compliance >= Float32(0.0) else self.bend_compliance
         var nt = len(self.triangles)
-        for i in range(nt):
-            if not self.triangles[i].active:
+        var edge_opp = Dict[Int64, Int]()
+        for ti in range(nt):
+            ref tr = self.triangles[ti]
+            if not tr.active:
                 continue
-            var ta = StaticTuple[Int, 3](self.triangles[i].v0, self.triangles[i].v1, self.triangles[i].v2)
-            for j in range(i + 1, nt):
-                if not self.triangles[j].active:
-                    continue
-                var tb = StaticTuple[Int, 3](self.triangles[j].v0, self.triangles[j].v1, self.triangles[j].v2)
-                var shared_a = -1
-                var shared_b = -1
-                var opp_a = -1
-                var opp_b = -1
-                for a_k in range(3):
-                    var va = ta[a_k]
-                    var in_b = (va == tb[0] or va == tb[1] or va == tb[2])
-                    if in_b:
-                        if shared_a < 0:
-                            shared_a = va
-                        elif shared_b < 0:
-                            shared_b = va
-                    else:
-                        opp_a = va
-                if shared_a >= 0 and shared_b >= 0 and opp_a >= 0:
-                    for b_k in range(3):
-                        var vb = tb[b_k]
-                        if vb != shared_a and vb != shared_b:
-                            opp_b = vb
-                            break
-                    if opp_b >= 0:
-                        var p0 = self.position[shared_a]
-                        var p1 = self.position[shared_b]
-                        var p2 = self.position[opp_a]
-                        var p3 = self.position[opp_b]
-                        var n1 = (p1 - p0).cross(p2 - p0)
-                        var n2 = (p0 - p1).cross(p3 - p1)
-                        var l1 = n1.length()
-                        var l2 = n2.length()
-                        var rest_ang = Float32(0.0)
-                        if l1 > Float32(1.0e-6) and l2 > Float32(1.0e-6):
-                            var d_cos = max(Float32(-1.0), min(Float32(1.0), (n1 * (Float32(1.0) / l1)).dot(n2 * (Float32(1.0) / l2))))
-                            rest_ang = det_acos(d_cos)
-                        var rdist = (p3 - p2).length()
-                        self.bends.append(
-                            ClothBendConstraint(shared_a, shared_b, opp_a, opp_b, rdist, rest_ang, comp, Float32(0.0), True)
-                        )
+            var vs = StaticTuple[Int, 3](tr.v0, tr.v1, tr.v2)
+            comptime for ek in range(3):
+                var ea = vs[ek]
+                var eb = vs[(ek + 1) % 3]
+                var opp = vs[(ek + 2) % 3]
+                var lo = ea if ea < eb else eb
+                var hi = eb if ea < eb else ea
+                var key = (Int64(lo) << 32) | (Int64(hi) & Int64(0xFFFFFFFF))
+                var prev_opp = edge_opp.get(key, -1)
+                if prev_opp == -1:
+                    edge_opp[key] = opp
+                elif prev_opp >= 0 and prev_opp != opp:
+                    edge_opp[key] = -2  # paired manifold hinge; ignore non-manifold >2 tri edges
+                    var opp_a = prev_opp
+                    var opp_b = opp
+                    var p0 = self.position[lo]
+                    var p1 = self.position[hi]
+                    var p2 = self.position[opp_a]
+                    var p3 = self.position[opp_b]
+                    var e = p1 - p0
+                    var e_len = e.length()
+                    var n1_raw = e.cross(p2 - p0)
+                    var n2_raw = (p3 - p0).cross(e)
+                    var l1 = n1_raw.length()
+                    var l2 = n2_raw.length()
+                    var rest_ang = Float32(0.0)
+                    if e_len > Float32(1.0e-6) and l1 > Float32(1.0e-6) and l2 > Float32(1.0e-6):
+                        var e_hat = e * (Float32(1.0) / e_len)
+                        var n1 = n1_raw * (Float32(1.0) / l1)
+                        var n2 = n2_raw * (Float32(1.0) / l2)
+                        rest_ang = det_atan2(-(n1.cross(n2)).dot(e_hat), n1.dot(n2))
+                    var rdist = (p3 - p2).length()
+                    self.bends.append(
+                        ClothBendConstraint(lo, hi, opp_a, opp_b, rdist, rest_ang, comp, Float32(0.0), True)
+                    )
 
     def _project_bending(mut self, inv_h2: Float32):
-        """Projects XPBD dihedral/isometric bending constraints between adjacent cloth triangles."""
+        """Projects true XPBD signed-dihedral `rest_angle` bending constraints across all 4 hinge
+        vertices `(i0, i1, opp_a, opp_b)` without singularity at flat sheets (#043)."""
+        var nv = len(self.position)
         for bi in range(len(self.bends)):
             if not self.bends[bi].active:
                 continue
+            var i0 = self.bends[bi].i0
+            var i1 = self.bends[bi].i1
             var oa = self.bends[bi].opp_a
             var ob = self.bends[bi].opp_b
-            if oa < 0 or oa >= len(self.position) or ob < 0 or ob >= len(self.position):
+            if i0 < 0 or i0 >= nv or i1 < 0 or i1 >= nv or oa < 0 or oa >= nv or ob < 0 or ob >= nv:
                 continue
-            var wa = self.inv_mass[oa]
-            var wb = self.inv_mass[ob]
-            var w_sum = wa + wb
-            if w_sum <= Float32(0.0):
+            var w0 = self.inv_mass[i0]
+            var w1 = self.inv_mass[i1]
+            var w2 = self.inv_mass[oa]
+            var w3 = self.inv_mass[ob]
+            if (w0 + w1 + w2 + w3) <= Float32(0.0):
                 continue
-            var d = self.position[ob] - self.position[oa]
-            var dist = d.length()
-            if dist <= Float32(1.0e-6):
+            var p0 = self.position[i0]
+            var p1 = self.position[i1]
+            var p2 = self.position[oa]
+            var p3 = self.position[ob]
+            var e = p1 - p0
+            var e_len = e.length()
+            if not isfinite(e_len) or e_len <= Float32(1.0e-6):
                 continue
-            var err = dist - self.bends[bi].rest_dist
+            var n1_raw = e.cross(p2 - p0)
+            var n2_raw = (p3 - p0).cross(e)
+            var l1 = n1_raw.length()
+            var l2 = n2_raw.length()
+            if not isfinite(l1) or not isfinite(l2) or l1 <= Float32(1.0e-6) or l2 <= Float32(1.0e-6):
+                continue
+            var inv_el = Float32(1.0) / e_len
+            var inv_l1 = Float32(1.0) / l1
+            var inv_l2 = Float32(1.0) / l2
+            var e_hat = e * inv_el
+            var n1 = n1_raw * inv_l1
+            var n2 = n2_raw * inv_l2
+            var phi = det_atan2(-(n1.cross(n2)).dot(e_hat), n1.dot(n2))
+            var c_val = phi - self.bends[bi].rest_angle
+            if not isfinite(c_val):
+                continue
+            # Exact Bridson/XPBD dihedral angle gradients (g0 + g1 + g2 + g3 == 0, net torque == 0)
+            var g2 = n1 * (e_len * inv_l1)
+            var g3 = n2 * (e_len * inv_l2)
+            var g0 = n1 * (((p2 - p1).dot(e)) * inv_el * inv_l1) + n2 * (((p3 - p1).dot(e)) * inv_el * inv_l2)
+            var g1 = n1 * (-((p2 - p0).dot(e)) * inv_el * inv_l1) + n2 * (-((p3 - p0).dot(e)) * inv_el * inv_l2)
+            var denom_w = (
+                w0 * g0.length_squared()
+                + w1 * g1.length_squared()
+                + w2 * g2.length_squared()
+                + w3 * g3.length_squared()
+            )
             var alpha = self.bends[bi].compliance * inv_h2
-            var dl = (-err - alpha * self.bends[bi].lam) / max(_MIN_DENOM, w_sum + alpha)
+            var denom = denom_w + alpha
+            if not isfinite(denom) or denom <= _MIN_DENOM:
+                continue
+            var dl = (-c_val - alpha * self.bends[bi].lam) / denom
+            if not isfinite(dl):
+                continue
             self.bends[bi].lam += dl
-            var n = d * (Float32(1.0) / dist)
-            if wa > Float32(0.0):
-                self.position[oa] = self.position[oa] - n * (wa * dl)
-            if wb > Float32(0.0):
-                self.position[ob] = self.position[ob] + n * (wb * dl)
+            if w0 > Float32(0.0):
+                self.position[i0] = _safe_vec3(p0 + g0 * (w0 * dl), p0)
+            if w1 > Float32(0.0):
+                self.position[i1] = _safe_vec3(p1 + g1 * (w1 * dl), p1)
+            if w2 > Float32(0.0):
+                self.position[oa] = _safe_vec3(p2 + g2 * (w2 * dl), p2)
+            if w3 > Float32(0.0):
+                self.position[ob] = _safe_vec3(p3 + g3 * (w3 * dl), p3)
 
     def _resolve_self_collision(mut self) -> Int:
-        """Spatial-hash particle-particle self-collision separation for non-adjacent cloth vertices."""
+        """27-cell spatial-hash particle-particle self-collision separation with exact cell-coordinate
+        filtering and 1-ring topological edge-neighbor exclusion (#043)."""
         var n = len(self.position)
         var r = max(Float32(1.0e-3), self.self_collision_radius)
         var min_d = Float32(2.0) * r
         var min_d2 = min_d * min_d
         if n < 2:
             return 0
-        var cell_size = max(Float32(0.02), min_d * Float32(1.5))
+        # Build compact 1-ring topological edge-neighbor CSR from active (unbroken) edges
+        var deg = List[Int](length=n, fill=0)
+        for ei in range(len(self.edges)):
+            if self.edges[ei].broken:
+                continue
+            var ea = self.edges[ei].a
+            var eb = self.edges[ei].b
+            if ea >= 0 and ea < n and eb >= 0 and eb < n:
+                deg[ea] += 1
+                deg[eb] += 1
+        var adj_off = List[Int](length=n + 1, fill=0)
+        for i in range(n):
+            adj_off[i + 1] = adj_off[i] + deg[i]
+        var adj_nbr = List[Int](length=max(1, adj_off[n]), fill=-1)
+        var adj_cur = adj_off.copy()
+        for ei in range(len(self.edges)):
+            if self.edges[ei].broken:
+                continue
+            var ea = self.edges[ei].a
+            var eb = self.edges[ei].b
+            if ea >= 0 and ea < n and eb >= 0 and eb < n:
+                adj_nbr[adj_cur[ea]] = eb
+                adj_cur[ea] += 1
+                adj_nbr[adj_cur[eb]] = ea
+                adj_cur[eb] += 1
+
+        var cell_size = max(Float32(0.02), min_d)
         var inv_cs = Float32(1.0) / cell_size
-        comptime _HASH_BUCKETS: Int = 256
+        comptime _HASH_BUCKETS: Int = 1024
         var heads = List[Int](length=_HASH_BUCKETS, fill=-1)
         var next_v = List[Int](length=n, fill=-1)
         var cxs = List[Int](capacity=n)
@@ -984,26 +1107,41 @@ struct TearableCloth(Copyable, Movable):
         for i in range(n):
             var wi = self.inv_mass[i]
             var pi = self.position[i]
-            var h = ((cxs[i] * 73856093) ^ (cys[i] * 19349663) ^ (czs[i] * 83492791)) & (_HASH_BUCKETS - 1)
-            var j = heads[h]
-            while j >= 0:
-                if j > i:
-                    var wj = self.inv_mass[j]
-                    var wsum = wi + wj
-                    if wsum > Float32(0.0):
-                        var d = self.position[j] - pi
-                        var d2 = d.length_squared()
-                        if d2 > Float32(1.0e-10) and d2 < min_d2:
-                            var dist = sqrt(d2)
-                            var corr = (min_d - dist) / wsum
-                            var nrm = d * (Float32(1.0) / dist)
-                            if wi > Float32(0.0):
-                                pi = pi - nrm * (wi * corr)
-                                self.position[i] = pi
-                            if wj > Float32(0.0):
-                                self.position[j] = self.position[j] + nrm * (wj * corr)
-                            resolved += 1
-                j = next_v[j]
+            var cxi = cxs[i]; var cyi = cys[i]; var czi = czs[i]
+            var nb_start = adj_off[i]
+            var nb_end = adj_off[i + 1]
+            for dx in range(-1, 2):
+                var nx = cxi + dx
+                for dy in range(-1, 2):
+                    var ny = cyi + dy
+                    for dz in range(-1, 2):
+                        var nz = czi + dz
+                        var h = ((nx * 73856093) ^ (ny * 19349663) ^ (nz * 83492791)) & (_HASH_BUCKETS - 1)
+                        var j = heads[h]
+                        while j >= 0:
+                            if j > i and cxs[j] == nx and cys[j] == ny and czs[j] == nz:
+                                var wj = self.inv_mass[j]
+                                var wsum = wi + wj
+                                if wsum > Float32(0.0):
+                                    var is_nbr = False
+                                    for nk in range(nb_start, nb_end):
+                                        if adj_nbr[nk] == j:
+                                            is_nbr = True
+                                            break
+                                    if not is_nbr:
+                                        var d = self.position[j] - pi
+                                        var d2 = d.length_squared()
+                                        if d2 > Float32(1.0e-10) and d2 < min_d2:
+                                            var dist = sqrt(d2)
+                                            var corr = (min_d - dist) / wsum
+                                            var nrm = d * (Float32(1.0) / dist)
+                                            if wi > Float32(0.0):
+                                                pi = pi - nrm * (wi * corr)
+                                                self.position[i] = pi
+                                            if wj > Float32(0.0):
+                                                self.position[j] = self.position[j] + nrm * (wj * corr)
+                                            resolved += 1
+                            j = next_v[j]
         return resolved
 
     def step_coupled_substep(
@@ -1078,13 +1216,11 @@ struct TearableCloth(Copyable, Movable):
                 if not isfinite(dist) or dist <= Float32(1.0e-6):
                     continue
                 var rest = self.edges[ei].rest
-                if self.edges[ei].max_stretch_ratio > Float32(1.0) and dist > rest * self.edges[ei].max_stretch_ratio:
-                    if self.tear_edge(ei):
-                        torn_now += 1
-                    continue
                 var c_val = dist - rest
                 var alpha = self.edges[ei].compliance * inv_h2
                 var dl = (-c_val - alpha * self.edges[ei].lam) / max(_MIN_DENOM, w_sum + alpha)
+                if not isfinite(dl):
+                    continue
                 self.edges[ei].lam += dl
                 var n = d * (Float32(1.0) / dist)
                 if wa > Float32(0.0):
@@ -1098,9 +1234,26 @@ struct TearableCloth(Copyable, Movable):
                     self.position, self.inv_mass, self.rigid_attachments[ri], bodies, safe_h, extrap_t
                 )
 
+        # Defer over-strain tearing until AFTER Gauss-Seidel constraint iterations converge (#043)
+        var overstrained = List[Int]()
+        for ei in range(len(self.edges)):
+            if self.edges[ei].broken:
+                continue
+            var msr = self.edges[ei].max_stretch_ratio
+            if msr <= Float32(1.0):
+                continue
+            var rest = max(Float32(1.0e-4), self.edges[ei].rest)
+            var dist = (self.position[self.edges[ei].b] - self.position[self.edges[ei].a]).length()
+            if not isfinite(dist) or dist > rest * msr:
+                overstrained.append(ei)
+        for oi in range(len(overstrained)):
+            if self.tear_edge(overstrained[oi]):
+                torn_now += 1
+
         if self.enable_self_collision:
             _ = self._resolve_self_collision()
 
+        var inv_h = Float32(1.0) / max(_MIN_DENOM, safe_h)
         for i in range(len(self.position)):
             if self.inv_mass[i] <= Float32(0.0):
                 continue
@@ -1108,9 +1261,15 @@ struct TearableCloth(Copyable, Movable):
                 var p_i = self.position[i]
                 if _collide_particle_with_collider(p_i, Float32(0.01), self.inv_mass[i], colliders[ci], bodies, safe_h, extrap_t):
                     self.position[i] = p_i
+            var on_floor = False
             if self.position[i].y < self.floor_y:
                 self.position[i].y = self.floor_y
-            self.velocity[i] = _clamp_vel((self.position[i] - self.previous[i]) * (Float32(1.0) / safe_h))
+                on_floor = True
+            var v = _clamp_vel((self.position[i] - self.previous[i]) * inv_h)
+            if on_floor:
+                var keep = max(Float32(0.0), Float32(1.0) - self.friction)
+                v = Vec3(v.x * keep, max(Float32(0.0), v.y), v.z * keep)
+            self.velocity[i] = v
 
         self.steps_run += 1
         return torn_now
@@ -1131,6 +1290,7 @@ struct TearableGrappleRope(Copyable, Movable):
     var wind_drag: Float32
     var gravity: Float32
     var floor_y: Float32
+    var friction: Float32
     var torn_segment_count: Int
     var split_vertex_count: Int
     var steps_run: Int
@@ -1149,6 +1309,7 @@ struct TearableGrappleRope(Copyable, Movable):
         self.wind_drag = Float32(1.4)
         self.gravity = Float32(9.81)
         self.floor_y = Float32(-1.0e6)
+        self.friction = Float32(0.35)
         self.torn_segment_count = 0
         self.split_vertex_count = 0
         self.steps_run = 0
@@ -1257,9 +1418,12 @@ struct TearableGrappleRope(Copyable, Movable):
             if dir.length_squared() < Float32(0.25):
                 dir = Vec3(Float32(0.0), Float32(-1.0), Float32(0.0))
             var dup_idx = len(self.position)
-            var dup_pos = _safe_vec3(self.position[split_target] + dir * Float32(0.01))
+            var sep = dir * Float32(0.01)
+            var dup_pos = _safe_vec3(self.position[split_target] + sep)
+            # Preserve exact `(position - previous)` momentum across rope sever (#043)
+            var dup_prev = _safe_vec3(self.previous[split_target] + sep, dup_pos)
             self.position.append(dup_pos)
-            self.previous.append(dup_pos)
+            self.previous.append(dup_prev)
             self.velocity.append(_clamp_vel(self.velocity[split_target]))
             self.inv_mass.append(self.inv_mass[split_target])
             # Rebind downstream edges after `edge_idx` from `split_target` to `dup_idx`
@@ -1376,9 +1540,15 @@ struct TearableGrappleRope(Copyable, Movable):
             for i in range(len(self.position)):
                 if self.inv_mass[i] <= Float32(0.0):
                     continue
+                var on_floor = False
                 if self.position[i].y < self.floor_y:
                     self.position[i].y = self.floor_y
-                self.velocity[i] = _clamp_vel((self.position[i] - self.previous[i]) * inv_h)
+                    on_floor = True
+                var v = _clamp_vel((self.position[i] - self.previous[i]) * inv_h)
+                if on_floor:
+                    var keep = max(Float32(0.0), Float32(1.0) - self.friction)
+                    v = Vec3(v.x * keep, max(Float32(0.0), v.y), v.z * keep)
+                self.velocity[i] = v
 
         self.steps_run += 1
         return snapped_now
@@ -1500,25 +1670,41 @@ struct TearableGrappleRope(Copyable, Movable):
                     continue
                 var d = self.position[b] - self.position[a]
                 var dist = d.length()
-                if dist <= Float32(1.0e-6):
-                    continue
-                if self.edges[ei].max_stretch_ratio > Float32(1.0) and dist > self.edges[ei].rest * self.edges[ei].max_stretch_ratio:
-                    if self.sever_segment(ei):
-                        snapped += 1
+                if not isfinite(dist) or dist <= Float32(1.0e-6):
                     continue
                 var err = dist - self.edges[ei].rest
                 var alpha = self.edges[ei].compliance * inv_h2
                 var dl = (-err - alpha * self.edges[ei].lam) / max(_MIN_DENOM, wsum + alpha)
+                if not isfinite(dl):
+                    continue
                 self.edges[ei].lam += dl
                 var n = d * (Float32(1.0) / dist)
                 if wa > Float32(0.0):
-                    self.position[a] = self.position[a] - n * (wa * dl)
+                    self.position[a] = _safe_vec3(self.position[a] - n * (wa * dl), self.position[a])
                 if wb > Float32(0.0):
-                    self.position[b] = self.position[b] + n * (wb * dl)
+                    self.position[b] = _safe_vec3(self.position[b] + n * (wb * dl), self.position[b])
             for ri in range(len(attachments)):
                 _project_rigid_attachment(
                     self.position, self.inv_mass, attachments[ri], bodies, safe_h, extrap_t
                 )
+
+        # Defer over-strain segment severing until AFTER Gauss-Seidel constraint iterations converge (#043)
+        var over = List[Int]()
+        for ei in range(len(self.edges)):
+            if self.edges[ei].broken:
+                continue
+            var msr = self.edges[ei].max_stretch_ratio
+            if msr <= Float32(1.0):
+                continue
+            var rest = max(Float32(1.0e-4), self.edges[ei].rest)
+            var dist = (self.position[self.edges[ei].b] - self.position[self.edges[ei].a]).length()
+            if not isfinite(dist) or dist > rest * msr:
+                over.append(ei)
+        for oi in range(len(over)):
+            if self.sever_segment(over[oi]):
+                snapped += 1
+
+        var inv_h = Float32(1.0) / max(_MIN_DENOM, safe_h)
         for i in range(len(self.position)):
             if self.inv_mass[i] <= Float32(0.0):
                 continue
@@ -1526,9 +1712,15 @@ struct TearableGrappleRope(Copyable, Movable):
                 var p_i = self.position[i]
                 if _collide_particle_with_collider(p_i, self.radius, self.inv_mass[i], colliders[ci], bodies, safe_h, extrap_t):
                     self.position[i] = p_i
+            var on_floor = False
             if self.position[i].y < self.floor_y:
                 self.position[i].y = self.floor_y
-            self.velocity[i] = _clamp_vel((self.position[i] - self.previous[i]) * (Float32(1.0) / safe_h))
+                on_floor = True
+            var v = _clamp_vel((self.position[i] - self.previous[i]) * inv_h)
+            if on_floor:
+                var keep = max(Float32(0.0), Float32(1.0) - self.friction)
+                v = Vec3(v.x * keep, max(Float32(0.0), v.y), v.z * keep)
+            self.velocity[i] = v
         self.steps_run += 1
         return snapped
 
@@ -1560,11 +1752,14 @@ struct TearableGrappleRope(Copyable, Movable):
         w.integer(len(self.rigid_attachments))
         for ri in range(len(self.rigid_attachments)):
             self.rigid_attachments[ri].serialize(w)
+        # v3: persist floor friction & split vertex counter
+        w.f32(self.friction)
+        w.integer(self.split_vertex_count)
         w.end()
 
     @staticmethod
     def deserialize(mut r: BlobReader) raises -> TearableGrappleRope:
-        _ = r.enter(XPBD_TEAR_ROPE_TAG, XPBD_TEAR_BLOB_VERSION)
+        var ver = r.enter(XPBD_TEAR_ROPE_TAG, XPBD_TEAR_BLOB_VERSION)
         var rope = TearableGrappleRope(r.f32())
         rope.damping = r.f32()
         rope.wind_drag = r.f32()
@@ -1600,6 +1795,9 @@ struct TearableGrappleRope(Copyable, Movable):
             var ra = RigidAttachment(0, -1, Vec3())
             ra.deserialize(r)
             rope.rigid_attachments.append(ra)
+        if ver >= 3:
+            rope.friction = r.f32()
+            rope.split_vertex_count = r.integer()
         r.leave()
         return rope^
 
@@ -1795,6 +1993,218 @@ struct TetMesh(Copyable, Movable):
                         _ = mesh.add_tet(v100, v001, v101, v111, youngs_modulus, poisson_ratio, tear_strain)
                         _ = mesh.add_tet(v011, v010, v001, v111, youngs_modulus, poisson_ratio, tear_strain)
                         _ = mesh.add_tet(v100, v010, v001, v111, youngs_modulus, poisson_ratio, tear_strain)
+        mesh.ensure_boundary_cache()
+        return mesh^
+
+    @staticmethod
+    def _point_inside_tris(
+        pt: Vec3,
+        verts: List[Vec3],
+        tris: List[Int],
+    ) -> Bool:
+        """Odd-even ray-cast parity test along a slightly tilted +X ray to avoid grazing edges."""
+        var dir = Vec3(Float32(1.0), Float32(0.000137), Float32(0.000293)).normalized()
+        var hits = 0
+        var nt = len(tris) // 3
+        for ti in range(nt):
+            var p0 = verts[tris[ti * 3 + 0]]
+            var p1 = verts[tris[ti * 3 + 1]]
+            var p2 = verts[tris[ti * 3 + 2]]
+            var e1 = p1 - p0
+            var e2 = p2 - p0
+            var h = dir.cross(e2)
+            var a = e1.dot(h)
+            if abs(a) < Float32(1.0e-8):
+                continue
+            var f = Float32(1.0) / a
+            var s = pt - p0
+            var u = f * s.dot(h)
+            if u < Float32(0.0) or u > Float32(1.0):
+                continue
+            var q = s.cross(e1)
+            var v = f * dir.dot(q)
+            if v < Float32(0.0) or u + v > Float32(1.0):
+                continue
+            var t = f * e2.dot(q)
+            if t > Float32(1.0e-6):
+                hits += 1
+        return (hits & 1) == 1
+
+    @staticmethod
+    def create_from_native_mesh(
+        src: NativeMesh,
+        total_mass: Float32 = 4.0,
+        youngs_modulus: Float32 = 2.5e4,
+        poisson_ratio: Float32 = 0.38,
+        tear_strain: Float32 = 0.0,
+        grid_res: Int = 3,
+    ) -> TetMesh:
+        """Builds a valid volumetric `TetMesh` from an arbitrary `NativeMesh` (#043).
+        Welds split-normal surface vertices and uses exact surface-conforming star
+        tetrahedralization around the centroid for closed star-shaped/convex meshes,
+        falling back to an interior-filtered conformal 5-tet voxel grid for concave meshes."""
+        var mesh = TetMesh()
+        var raw_vc = src.vertex_count()
+        var raw_nt = len(src.indices) // 3
+        if raw_vc < 4 or raw_nt < 4:
+            return mesh^
+
+        # Compute AABB across source vertices
+        var bmin = Vec3(src.positions[0], src.positions[1], src.positions[2])
+        var bmax = bmin
+        for i in range(1, raw_vc):
+            var p = Vec3(src.positions[i * 3 + 0], src.positions[i * 3 + 1], src.positions[i * 3 + 2])
+            bmin = Vec3(min(bmin.x, p.x), min(bmin.y, p.y), min(bmin.z, p.z))
+            bmax = Vec3(max(bmax.x, p.x), max(bmax.y, p.y), max(bmax.z, p.z))
+        var ext = bmax - bmin
+        var max_ext = max(Float32(1.0e-4), max(ext.x, max(ext.y, ext.z)))
+        var q_scale = Float32(100000.0) / max_ext
+
+        # Weld coincident vertices (e.g. box meshes with 24 split-normal verts -> 8 corners)
+        var weld_map = Dict[Int64, Int]()
+        var remap = List[Int](length=raw_vc, fill=-1)
+        var w_verts = List[Vec3]()
+        for i in range(raw_vc):
+            var p = _safe_vec3(Vec3(src.positions[i * 3 + 0], src.positions[i * 3 + 1], src.positions[i * 3 + 2]))
+            var qx = Int64(max(0, min(1048575, Int(floor((p.x - bmin.x) * q_scale + Float32(0.5))))))
+            var qy = Int64(max(0, min(1048575, Int(floor((p.y - bmin.y) * q_scale + Float32(0.5))))))
+            var qz = Int64(max(0, min(1048575, Int(floor((p.z - bmin.z) * q_scale + Float32(0.5))))))
+            var key = (qx << 40) | (qy << 20) | qz
+            var existing = weld_map.get(key, -1)
+            if existing >= 0:
+                remap[i] = existing
+            else:
+                var ni = len(w_verts)
+                w_verts.append(p)
+                weld_map[key] = ni
+                remap[i] = ni
+
+        var w_tris = List[Int](capacity=raw_nt * 3)
+        var signed_vol = Float32(0.0)
+        for ti in range(raw_nt):
+            var a = src.indices[ti * 3 + 0]
+            var b = src.indices[ti * 3 + 1]
+            var c = src.indices[ti * 3 + 2]
+            if a < 0 or a >= raw_vc or b < 0 or b >= raw_vc or c < 0 or c >= raw_vc:
+                continue
+            var wa = remap[a]; var wb = remap[b]; var wc = remap[c]
+            if wa == wb or wb == wc or wc == wa:
+                continue
+            var p0 = w_verts[wa]; var p1 = w_verts[wb]; var p2 = w_verts[wc]
+            if (p1 - p0).cross(p2 - p0).length_squared() <= Float32(1.0e-12):
+                continue
+            w_tris.append(wa); w_tris.append(wb); w_tris.append(wc)
+            signed_vol += p0.dot(p1.cross(p2)) * Float32(1.0 / 6.0)
+
+        var clean_nt = len(w_tris) // 3
+        if len(w_verts) < 4 or clean_nt < 4:
+            return mesh^
+
+        # Normalize triangle winding outward if source mesh had inverted winding
+        var flip_winding = signed_vol < Float32(0.0)
+        if flip_winding:
+            signed_vol = -signed_vol
+            for ti in range(clean_nt):
+                var tmp = w_tris[ti * 3 + 1]
+                w_tris[ti * 3 + 1] = w_tris[ti * 3 + 2]
+                w_tris[ti * 3 + 2] = tmp
+
+        # Check if mesh is closed & star-shaped around its vertex centroid
+        var cen = Vec3()
+        for i in range(len(w_verts)):
+            cen = cen + w_verts[i]
+        cen = cen * (Float32(1.0) / Float32(len(w_verts)))
+
+        var all_star_pos = signed_vol > Float32(1.0e-7)
+        var star_vol_acc = Float32(0.0)
+        if all_star_pos:
+            for ti in range(clean_nt):
+                var p0 = w_verts[w_tris[ti * 3 + 0]]
+                var p1 = w_verts[w_tris[ti * 3 + 1]]
+                var p2 = w_verts[w_tris[ti * 3 + 2]]
+                var tri_v = (p1 - p0).cross(p2 - p0).dot(p0 - cen) * Float32(1.0 / 6.0)
+                if tri_v <= Float32(1.0e-9):
+                    all_star_pos = False
+                    break
+                star_vol_acc += tri_v
+            if all_star_pos and abs(star_vol_acc - signed_vol) > max(Float32(1.0e-4), signed_vol * Float32(0.15)):
+                all_star_pos = False
+
+        if all_star_pos:
+            for i in range(len(w_verts)):
+                _ = mesh.add_vertex(w_verts[i], Float32(1.0))
+            var c_idx = mesh.add_vertex(cen, Float32(1.0))
+            for ti in range(clean_nt):
+                _ = mesh.add_tet(
+                    w_tris[ti * 3 + 0],
+                    w_tris[ti * 3 + 1],
+                    w_tris[ti * 3 + 2],
+                    c_idx,
+                    youngs_modulus,
+                    poisson_ratio,
+                    tear_strain,
+                )
+        else:
+            # Concave / open mesh fallback: conformal 5-tet grid filtered by interior ray-cast
+            var res = max(1, min(10, grid_res))
+            var safe_size = Vec3(
+                max(Float32(0.05), ext.x),
+                max(Float32(0.05), ext.y),
+                max(Float32(0.05), ext.z),
+            )
+            var full_grid = TetMesh.create_box_grid(
+                bmin, safe_size, res, res, res, total_mass, youngs_modulus, poisson_ratio, tear_strain
+            )
+            var keep_tet = List[Bool](length=len(full_grid.tets), fill=False)
+            var kept_cnt = 0
+            for ti in range(len(full_grid.tets)):
+                ref t = full_grid.tets[ti]
+                var tc = (
+                    full_grid.position[t.i0]
+                    + full_grid.position[t.i1]
+                    + full_grid.position[t.i2]
+                    + full_grid.position[t.i3]
+                ) * Float32(0.25)
+                if Self._point_inside_tris(tc, w_verts, w_tris):
+                    keep_tet[ti] = True
+                    kept_cnt += 1
+            if kept_cnt == 0:
+                return full_grid^
+            var used_v = List[Int](length=len(full_grid.position), fill=-1)
+            for ti in range(len(full_grid.tets)):
+                if not keep_tet[ti]:
+                    continue
+                ref t = full_grid.tets[ti]
+                var vs = StaticTuple[Int, 4](t.i0, t.i1, t.i2, t.i3)
+                var mapped = StaticTuple[Int, 4](0, 0, 0, 0)
+                comptime for k in range(4):
+                    var orig = vs[k]
+                    if used_v[orig] < 0:
+                        used_v[orig] = mesh.add_vertex(full_grid.position[orig], Float32(1.0))
+                    mapped[k] = used_v[orig]
+                _ = mesh.add_tet(
+                    mapped[0], mapped[1], mapped[2], mapped[3],
+                    youngs_modulus, poisson_ratio, tear_strain,
+                )
+
+        # Assign volume-weighted vertex inverse masses summing to `total_mass`
+        var nv = len(mesh.position)
+        var v_vol = List[Float32](length=nv, fill=Float32(0.0))
+        var tot_vol = Float32(0.0)
+        for ti in range(len(mesh.tets)):
+            ref t = mesh.tets[ti]
+            var qv = t.rest_volume * Float32(0.25)
+            v_vol[t.i0] += qv
+            v_vol[t.i1] += qv
+            v_vol[t.i2] += qv
+            v_vol[t.i3] += qv
+            tot_vol += t.rest_volume
+        var safe_mass = max(Float32(1.0e-3), total_mass)
+        if tot_vol > Float32(1.0e-9):
+            var density = safe_mass / tot_vol
+            for i in range(nv):
+                var vm = v_vol[i] * density
+                mesh.inv_mass[i] = (Float32(1.0) / vm) if vm > Float32(1.0e-6) else Float32(0.0)
         mesh.ensure_boundary_cache()
         return mesh^
 
@@ -2024,6 +2434,68 @@ struct TetMesh(Copyable, Movable):
                 _project_rigid_attachment(
                     self.position, self.inv_mass, self.attachments[ri], bodies, safe_h, extrap_t
                 )
+        if self._cached_torn_tets != self.torn_tets or self._cached_tet_count != len(self.tets):
+            self.ensure_boundary_cache()
+
+        # Project cached outward boundary triangles against `colliders` so mid-face hits
+        # cannot poke between vertices, with exact barycentric XPBD two-way impulse exchange (#043)
+        if len(colliders) > 0 and len(self._cached_boundary_tris) >= 3:
+            var n_btri = len(self._cached_boundary_tris) // 3
+            var nv_cur = len(self.position)
+            for ti in range(n_btri):
+                var a = self._cached_boundary_tris[ti * 3 + 0]
+                var b = self._cached_boundary_tris[ti * 3 + 1]
+                var c = self._cached_boundary_tris[ti * 3 + 2]
+                if a < 0 or a >= nv_cur or b < 0 or b >= nv_cur or c < 0 or c >= nv_cur:
+                    continue
+                var wa = self.inv_mass[a]
+                var wb = self.inv_mass[b]
+                var wc = self.inv_mass[c]
+                if (wa + wb + wc) <= Float32(0.0):
+                    continue
+                for ci in range(len(colliders)):
+                    ref col = colliders[ci]
+                    var sb_c = col.solver_body
+                    var shift_c = bodies.velocity(sb_c) * extrap_t if (sb_c >= 0 and sb_c < bodies.count) else Vec3()
+                    var c_start = col.center + shift_c
+                    var c_end = col.end + shift_c
+                    var pa = self.position[a]
+                    var pb = self.position[b]
+                    var pc = self.position[c]
+                    var q_col = c_start
+                    if col.is_capsule:
+                        var tri_cent = (pa + pb + pc) * Float32(0.33333334)
+                        var ab_c = c_end - c_start
+                        var ab_c2 = ab_c.length_squared()
+                        if ab_c2 > Float32(1.0e-10):
+                            var tc = max(Float32(0.0), min(Float32(1.0), (tri_cent - c_start).dot(ab_c) / ab_c2))
+                            q_col = c_start + ab_c * tc
+                    var cp_res = _closest_point_on_triangle(q_col, pa, pb, pc)
+                    var q_tri = cp_res[0]
+                    var bu = cp_res[1]; var bv = cp_res[2]; var bw = cp_res[3]
+                    if col.is_capsule:
+                        var ab_c = c_end - c_start
+                        var ab_c2 = ab_c.length_squared()
+                        if ab_c2 > Float32(1.0e-10):
+                            var tc2 = max(Float32(0.0), min(Float32(1.0), (q_tri - c_start).dot(ab_c) / ab_c2))
+                            q_col = c_start + ab_c * tc2
+                            cp_res = _closest_point_on_triangle(q_col, pa, pb, pc)
+                            q_tri = cp_res[0]
+                            bu = cp_res[1]; bv = cp_res[2]; bw = cp_res[3]
+                    var w_eff = bu * bu * wa + bv * bv * wb + bw * bw * wc
+                    if w_eff <= Float32(1.0e-10):
+                        continue
+                    var q_new = q_tri
+                    if _collide_particle_with_collider(q_new, Float32(0.01), w_eff, col, bodies, safe_h, extrap_t):
+                        var dp = q_new - q_tri
+                        var inv_w = Float32(1.0) / w_eff
+                        if wa > Float32(0.0):
+                            self.position[a] = _safe_vec3(pa + dp * (bu * wa * inv_w), pa)
+                        if wb > Float32(0.0):
+                            self.position[b] = _safe_vec3(pb + dp * (bv * wb * inv_w), pb)
+                        if wc > Float32(0.0):
+                            self.position[c] = _safe_vec3(pc + dp * (bw * wc * inv_w), pc)
+
         for i in range(len(self.position)):
             if self.inv_mass[i] <= Float32(0.0):
                 continue

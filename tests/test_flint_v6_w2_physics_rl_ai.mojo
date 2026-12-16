@@ -8,6 +8,7 @@ from std.collections import List
 from std.math import abs, isfinite
 from std.memory import bitcast
 from std.testing import assert_equal, assert_true
+from std.utils import StaticTuple
 
 from flint.ai.agent_env import (
     ActionSpec,
@@ -61,17 +62,17 @@ from flint.ml.diff_physics import (
     FS_SHAC_MAX_DOFS,
     FS_SHAC_OBS_DIM,
     GpuShacTrainer,
+    _fs_extract_obs_108,
     fit_physics_from_trajectory_featherstone,
     fit_physics_from_trajectory_gpu,
     fs_shac_policy_param_count,
     verify_fs_aba6_adjoint_fd,
     verify_fs_aba6_param_adjoint_fd,
+    verify_fs_obs_108_vjp_fd,
     verify_fs_shac_gpu_adjoint_fd,
 )
 from flint.ml.flintgym import (
-    BatchedArticulatedWorld,
     BatchedColliderSpec,
-    BatchedRigidWorld,
     GYM_V2_3DOF_OBS_DIM,
     GpuBatchedPhysicsWorld,
     GpuFeatherstoneBatchedWorld,
@@ -81,6 +82,7 @@ from flint.ml.flintgym import (
     NeuralPolicyComponent,
     VecMultiAgentEnv,
     VecPolicyTrainer,
+    gym_fs_aba_scratch_stride,
     register_neural_policy_component,
     update_neural_policies,
 )
@@ -142,7 +144,13 @@ from flint.physics.character import (
 )
 from flint.physics.destruction import BlastImpulseRequest, DestructibleComponent
 from flint.physics.forces import FieldVolume, SHAPE_BOX
-from flint.physics.islands import CcdToiEvent, SolverIslandSlice
+from flint.physics.islands import (
+    CcdToiEvent,
+    ConstraintGraph,
+    SolverIslandPartition,
+    SolverIslandSlice,
+    partition_solver_islands_into,
+)
 from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef
 from flint.physics.narrowphase import (
     ConvexHull,
@@ -198,7 +206,7 @@ from flint.physics.world import (
     TARGET_WATER,
 )
 from flint.physics.xpbd import ChainCollider, RigidAttachment
-from flint.physics.xpbd_tear import ClothAnchor, TearableCloth, TearableGrappleRope, TetMesh
+from flint.physics.xpbd_tear import ClothAnchor, ClothTriangle, TearableCloth, TearableGrappleRope, TetMesh
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.traversal.parkour import PARKOUR_NONE, PARKOUR_VAULT, PARKOUR_WALL_RUN_LEFT, ParkourProbeResult, ParkourSolver
 from flint.traversal.plugin import TraversalPlugin
@@ -1442,9 +1450,11 @@ def test_round3_v7_physics_nav_ai_rl_cutover() raises:
     )
     assert_true(isfinite(aec_met.policy_loss) and len(lb_aec.policies) == 4)
 
-    # 9. 108-dim 3-DOF observation extraction on BatchedArticulatedWorld
-    var baw = BatchedArticulatedWorld(num_envs=4)
-    var obs108 = baw.extract_obs_3dof(0)
+    # 9. 108-dim 3-DOF observation extraction on canonical GpuFeatherstoneBatchedWorld
+    var fs_cols_9 = List[BatchedColliderSpec]()
+    fs_cols_9.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var fs_w9 = GpuFeatherstoneBatchedWorld(num_envs=4, num_dofs=14, colliders=fs_cols_9, use_free_base=True, ball_joints=True)
+    var obs108 = fs_w9.extract_obs_3dof(0)
     assert_equal(len(obs108), GYM_V2_3DOF_OBS_DIM)
     assert_equal(GYM_V2_3DOF_OBS_DIM, 108)
 
@@ -1629,12 +1639,16 @@ def test_v10_cutover_featherstone_gpu_shac_cloth_ai() raises:
     var vy_after = fs_drop.root_vel[1]
     assert_true(abs(vy_after - Float32(-9.81 * 0.05)) < Float32(0.02), "Exact 6x6 ABA free-base gravity must equal -9.81 m/s^2")
 
-    # Verify consolidated BatchedRigidWorld delegates cleanly through GpuFeatherstoneBatchedWorld
-    var brw = BatchedRigidWorld(num_envs=4, dt=Float32(1.0 / 60.0), substeps=2)
-    var brw_acts = List[Float32](length=4 * 4, fill=Float32(0.25))
-    brw.step_cpu(brw_acts)
-    assert_equal(brw.total_env_steps, 4)
-    assert_true(isfinite(brw.py[0]) and isfinite(brw.rewards[0]))
+    # Verify canonical GpuFeatherstoneBatchedWorld free-base 4-DOF step & reward
+    var fs_cols_r = List[BatchedColliderSpec]()
+    fs_cols_r.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var fs_rw = GpuFeatherstoneBatchedWorld(
+        num_envs=4, num_dofs=4, colliders=fs_cols_r, dt=Float32(1.0 / 60.0), substeps=2, use_free_base=True
+    )
+    var fs_rw_acts = List[Float32](length=4 * 4, fill=Float32(0.25))
+    fs_rw.step_cpu(fs_rw_acts)
+    assert_equal(fs_rw.total_env_steps, 4)
+    assert_true(isfinite(fs_rw.root_pos[1]) and isfinite(fs_rw.rew[0]))
 
     # 2. Checkpointed MAX GPU Reverse-Mode Adjoint Kernel (`_featherstone_shac_rollout_adjoint_gpu_kernel`)
     #    consumed directly by `GpuShacTrainer.train_featherstone_gpu` with `d_critic` & 3D SDF contacts!
@@ -2307,24 +2321,22 @@ def test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo() raises:
 
 
 def test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach() raises:
-    # 1. #054: BatchedArticulatedWorld.extract_obs_3dof delegates directly to self._fs.extract_obs_3dof(env)
-    var baw = BatchedArticulatedWorld(num_envs=4)
-    # Write a distinctive 3-DOF observation signature (including non-X Y/Z ball-joint angles at slots 13..107)
-    # into `baw._fs.obs` and verify `baw.extract_obs_3dof(1)` returns the exact 3-DOF Featherstone observation!
+    # 1. #054/#045: GpuFeatherstoneBatchedWorld.extract_obs_3dof exposes real 108-D 3-DOF ball-joint observations
+    var cols_13 = List[BatchedColliderSpec]()
+    cols_13.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var fs13 = GpuFeatherstoneBatchedWorld(num_envs=4, num_dofs=14, colliders=cols_13, use_free_base=True, ball_joints=True)
     var base1 = 1 * GYM_V2_3DOF_OBS_DIM
-    assert_true(len(baw._fs.obs) >= base1 + GYM_V2_3DOF_OBS_DIM)
-    baw._fs.obs[base1 + 13] = Float32(0.11)  # joint 0 X
-    baw._fs.obs[base1 + 14] = Float32(-0.42) # joint 0 Y (previously always 0 in 1-DOF X-only stub!)
-    baw._fs.obs[base1 + 15] = Float32(0.73)  # joint 0 Z (previously always 0 in 1-DOF X-only stub!)
-    baw._fs.obs[base1 + 60] = Float32(-0.55) # angular vel Y
-    baw._fs.obs[base1 + 107] = Float32(0.88)
-    var obs_baw = baw.extract_obs_3dof(1)
-    var obs_fs = baw._fs.extract_obs_3dof(1)
-    assert_equal(len(obs_baw), GYM_V2_3DOF_OBS_DIM)
-    assert_true(abs(obs_baw[14] - Float32(-0.42)) < Float32(1.0e-6), "BatchedArticulatedWorld.extract_obs_3dof must expose real 3-DOF Y angle")
-    assert_true(abs(obs_baw[15] - Float32(0.73)) < Float32(1.0e-6), "BatchedArticulatedWorld.extract_obs_3dof must expose real 3-DOF Z angle")
-    for i in range(GYM_V2_3DOF_OBS_DIM):
-        assert_true(abs(obs_baw[i] - obs_fs[i]) < Float32(1.0e-6))
+    assert_true(len(fs13.obs) >= base1 + GYM_V2_3DOF_OBS_DIM)
+    fs13.obs[base1 + 14] = Float32(-0.42) # limb 1 X
+    fs13.obs[base1 + 15] = Float32(0.73)  # limb 1 Y
+    fs13.obs[base1 + 16] = Float32(0.21)  # limb 1 Z
+    fs13.obs[base1 + 60] = Float32(-0.55) # angular vel Y
+    fs13.obs[base1 + 107] = Float32(1.0)
+    var obs_fs = fs13.extract_obs_3dof(1)
+    assert_equal(len(obs_fs), GYM_V2_3DOF_OBS_DIM)
+    assert_true(abs(obs_fs[14] - Float32(-0.42)) < Float32(1.0e-6), "GpuFeatherstoneBatchedWorld.extract_obs_3dof must expose real 3-DOF X angle")
+    assert_true(abs(obs_fs[15] - Float32(0.73)) < Float32(1.0e-6), "GpuFeatherstoneBatchedWorld.extract_obs_3dof must expose real 3-DOF Y angle")
+    assert_true(abs(obs_fs[16] - Float32(0.21)) < Float32(1.0e-6), "GpuFeatherstoneBatchedWorld.extract_obs_3dof must expose real 3-DOF Z angle")
 
     # 2. #088: VecPolicyTrainer._compute_gae bootstraps V(s_T) on horizon/time-limit truncation vs true terminal absorption
     var tr = VecPolicyTrainer(obs_dim=4, act_dim=2, hid_dim=8, seed=UInt32(13))
@@ -4689,6 +4701,412 @@ def test_v22b_cutover() raises:
     print("[PASS] v22-B Cutover: Rotating MeshBvh8/Heightfield Exact Rotational-Arc RCA CCD (#039) & Parkour/Mass-Weighted Wall-Clamped KCC Pairwise Separation (#041)")
 
 
+def test_v23b_cutover() raises:
+    # =========================================================================
+    # 1. #043: xpbd_tear Live Parity (Deferred Tear, Floor Friction, Momentum,
+    #    27-Cell + 1-Ring Self-Collision, O(T) Dihedral Bending, TetMesh NativeMesh+Boundary Contact)
+    # =========================================================================
+    # 1a. create_banner auto-builds O(T) dihedral bending constraints & true rest_angle folding
+    var banner = TearableCloth.create_banner(Vec3(0.0, 3.0, 0.0), Float32(1.2), Float32(2.0), cols=5, rows=6)
+    assert_true(len(banner.bends) > 0, "#043: create_banner must auto-call O(T) build_bending_constraints")
+    # Build a 2-triangle hinge and crease rest_angle = +0.6 rad; true dihedral projection must fold it!
+    var hinge = TearableCloth()
+    var hv0 = hinge.add_particle(Vec3(0.0, 0.0, 0.0), Float32(0.0))  # pinned hinge edge
+    var hv1 = hinge.add_particle(Vec3(0.0, 1.0, 0.0), Float32(0.0))  # pinned hinge edge
+    var hv2 = hinge.add_particle(Vec3(-1.0, 0.5, 0.0), Float32(1.0))
+    var hv3 = hinge.add_particle(Vec3(1.0, 0.5, 0.0), Float32(1.0))
+    hinge.add_edge(hv0, hv1, Float32(0.0), Float32(2.0), True)
+    hinge.add_edge(hv0, hv2, Float32(0.0), Float32(2.0), True)
+    hinge.add_edge(hv1, hv2, Float32(0.0), Float32(2.0), True)
+    hinge.add_edge(hv0, hv3, Float32(0.0), Float32(2.0), True)
+    hinge.add_edge(hv1, hv3, Float32(0.0), Float32(2.0), True)
+    hinge.triangles.append(ClothTriangle(hv0, hv1, hv2, True))
+    hinge.triangles.append(ClothTriangle(hv1, hv0, hv3, True))
+    hinge.gravity = Float32(0.0)
+    hinge.build_bending_constraints(Float32(0.0001))
+    assert_equal(len(hinge.bends), 1, "#043: O(T) Dict build_bending_constraints must find exact 1 shared hinge")
+    assert_true(abs(hinge.bends[0].rest_angle) < Float32(1.0e-4), "#043: flat hinge rest_angle must be ~0 rad")
+    hinge.bends[0].rest_angle = Float32(0.6)
+    for _ in range(12):
+        _ = hinge.step(Float32(1.0 / 60.0), substeps=2, iterations=4)
+    assert_true(
+        hinge.position[hv2].z > Float32(0.10) and hinge.position[hv3].z > Float32(0.10),
+        "#043: true dihedral _project_bending must fold opposite vertices toward positive rest_angle",
+    )
+
+    # 1b. Deferred tearing + floor_y friction in TearableCloth.step_coupled_substep
+    var empty_cols = List[ChainCollider]()
+    var empty_sb = SolverBodies()
+    var c_def = TearableCloth()
+    c_def.gravity = Float32(0.0)
+    c_def.damping = Float32(0.0)
+    c_def.wind_drag = Float32(0.0)
+    c_def.floor_y = Float32(0.0)
+    c_def.friction = Float32(0.5)
+    var ca = c_def.add_particle(Vec3(0.0, 1.0, 0.0), Float32(0.0))  # pinned
+    var cb = c_def.add_particle(Vec3(0.5, 1.0, 0.0), Float32(1.0))
+    c_def.add_edge(ca, cb, Float32(0.0), Float32(1.30), True)  # rest=0.5, tear threshold=0.65
+    # Give cb a velocity that transiently overshoots to x=0.70 (1.4x rest) in Euler prediction,
+    # but zero-compliance Gauss-Seidel projection pulls it right back to rest=0.50 -> must NOT tear!
+    c_def.velocity[cb] = Vec3(Float32(12.0), Float32(0.0), Float32(0.0))
+    var torn_transient = c_def.step_coupled_substep(
+        Float32(1.0 / 60.0), Float32(0.0), Vec3(), empty_cols, empty_sb, iterations=4
+    )
+    assert_equal(torn_transient, 0, "#043: deferred tearing in Cloth.step_coupled_substep must not rip on transient Euler overshoot")
+    # Now pin BOTH endpoints at 2.0x rest so Gauss-Seidel cannot resolve overstrain -> MUST tear after iterations!
+    c_def.inv_mass[cb] = Float32(0.0)
+    c_def.position[cb] = Vec3(1.0, 1.0, 0.0)
+    var torn_real = c_def.step_coupled_substep(
+        Float32(1.0 / 60.0), Float32(0.0), Vec3(), empty_cols, empty_sb, iterations=4
+    )
+    assert_equal(torn_real, 1, "#043: Cloth.step_coupled_substep must tear genuinely overstrained edge after GS iterations")
+
+    # Floor friction in Cloth.step_coupled_substep
+    var c_fric = TearableCloth()
+    c_fric.gravity = Float32(9.81)
+    c_fric.damping = Float32(0.0)
+    c_fric.wind_drag = Float32(0.0)
+    c_fric.floor_y = Float32(0.0)
+    c_fric.friction = Float32(0.5)
+    var cf0 = c_fric.add_particle(Vec3(0.0, 0.0, 0.0), Float32(1.0))
+    c_fric.velocity[cf0] = Vec3(Float32(4.0), Float32(-1.0), Float32(0.0))
+    _ = c_fric.step_coupled_substep(Float32(1.0 / 60.0), Float32(0.0), Vec3(), empty_cols, empty_sb, iterations=2)
+    assert_true(
+        abs(c_fric.velocity[cf0].x - Float32(2.0)) < Float32(0.05) and c_fric.position[cf0].y >= Float32(-1.0e-5),
+        "#043: Cloth.step_coupled_substep must apply floor_y tangential friction (keep=1-friction)",
+    )
+
+    # 1c. Deferred sever + floor_y friction in TearableGrappleRope.step_coupled_substep
+    var rope_def = TearableGrappleRope.create_between(
+        Vec3(0.0, 1.0, 0.0), Vec3(1.0, 1.0, 0.0), segments=2, compliance=Float32(0.0),
+        max_stretch_ratio=Float32(1.30), pin_start=True, pin_end=False,
+    )
+    rope_def.gravity = Float32(0.0)
+    rope_def.damping = Float32(0.0)
+    rope_def.wind_drag = Float32(0.0)
+    rope_def.floor_y = Float32(0.0)
+    rope_def.friction = Float32(0.5)
+    var empty_att = List[RigidAttachment]()
+    rope_def.velocity[1] = Vec3(Float32(15.0), Float32(0.0), Float32(0.0))
+    var snap_transient = rope_def.step_coupled_substep(
+        Float32(1.0 / 60.0), Float32(0.0), Vec3(), empty_cols, empty_att, empty_sb, iterations=4
+    )
+    assert_equal(snap_transient, 0, "#043: deferred sever in Rope.step_coupled_substep must not snap transient overshoot")
+    # Floor friction on free rope vertex
+    var rope_fr = TearableGrappleRope.create_between(
+        Vec3(0.0, 0.0, 0.0), Vec3(0.5, 0.0, 0.0), segments=2, pin_start=False, pin_end=False
+    )
+    rope_fr.gravity = Float32(9.81)
+    rope_fr.damping = Float32(0.0)
+    rope_fr.wind_drag = Float32(0.0)
+    rope_fr.floor_y = Float32(0.0)
+    rope_fr.friction = Float32(0.5)
+    for ri in range(len(rope_fr.velocity)):
+        rope_fr.velocity[ri] = Vec3(Float32(4.0), Float32(-1.0), Float32(0.0))
+    _ = rope_fr.step_coupled_substep(
+        Float32(1.0 / 60.0), Float32(0.0), Vec3(), empty_cols, empty_att, empty_sb, iterations=2
+    )
+    assert_true(
+        abs(rope_fr.velocity[1].x - Float32(2.0)) < Float32(0.1),
+        "#043: Rope.step_coupled_substep must apply floor_y tangential friction",
+    )
+
+    # 1d. Momentum preservation across _split_vertex_across_plane & sever_segment
+    var c_mom = TearableCloth.create_banner(Vec3(0.0, 2.0, 0.0), Float32(1.0), Float32(1.0), cols=3, rows=3)
+    var mid_v = 4  # center vertex surrounded by triangles on all sides
+    var mom_dx = Vec3(Float32(0.08), Float32(-0.04), Float32(0.03))
+    c_mom.previous[mid_v] = c_mom.position[mid_v] - mom_dx
+    c_mom.velocity[mid_v] = mom_dx * Float32(60.0)
+    var split_pt = c_mom.position[mid_v]
+    var dup_v = c_mom._split_vertex_across_plane(mid_v, split_pt, Vec3(1.0, 0.0, 0.0))
+    assert_true(dup_v >= 0, "#043: center cloth vertex must split cleanly across vertical plane")
+    assert_true(
+        ((c_mom.position[dup_v] - c_mom.previous[dup_v]) - mom_dx).length() < Float32(1.0e-5),
+        "#043: _split_vertex_across_plane must preserve exact (position - previous) momentum on duplicated vertex",
+    )
+    assert_true(
+        ((c_mom.position[mid_v] - c_mom.previous[mid_v]) - mom_dx).length() < Float32(1.0e-5),
+        "#043: _split_vertex_across_plane must preserve exact (position - previous) momentum on original vertex",
+    )
+    var r_mom = TearableGrappleRope.create_between(Vec3(0.0, 2.0, 0.0), Vec3(0.0, 0.0, 0.0), segments=4)
+    r_mom.previous[2] = r_mom.position[2] - mom_dx
+    r_mom.velocity[2] = mom_dx * Float32(60.0)
+    var pre_n = len(r_mom.position)
+    assert_true(r_mom.sever_segment(1))
+    assert_equal(len(r_mom.position), pre_n + 1)
+    assert_true(
+        ((r_mom.position[pre_n] - r_mom.previous[pre_n]) - mom_dx).length() < Float32(1.0e-5),
+        "#043: sever_segment must preserve exact (position - previous) momentum on newly duplicated strand vertex",
+    )
+
+    # 1e. 27-cell self-collision across cell boundaries + 1-ring edge-neighbor exclusion
+    var c_sc = TearableCloth()
+    c_sc.self_collision_radius = Float32(0.05)  # min_d = 0.10, cell_size = 0.10
+    var s0 = c_sc.add_particle(Vec3(0.095, 0.0, 0.0), Float32(1.0))  # cell x = 0
+    var s1 = c_sc.add_particle(Vec3(0.105, 0.0, 0.0), Float32(1.0))  # cell x = 1 (adjacent cell, dist=0.01 < 0.10!)
+    var res_cross_cell = c_sc._resolve_self_collision()
+    assert_equal(res_cross_cell, 1, "#043: 27-cell probing must detect and separate particles across adjacent cell boundary")
+    assert_true(
+        (c_sc.position[s1] - c_sc.position[s0]).length() >= Float32(0.099),
+        "#043: cross-cell colliding cloth particles must separate to >= 2*radius",
+    )
+    # Now connect two close particles with an unbroken 1-ring edge -> must be excluded from self-collision!
+    var c_ring = TearableCloth()
+    c_ring.self_collision_radius = Float32(0.05)
+    var r0 = c_ring.add_particle(Vec3(0.0, 0.0, 0.0), Float32(1.0))
+    var r1 = c_ring.add_particle(Vec3(0.02, 0.0, 0.0), Float32(1.0))
+    c_ring.add_edge(r0, r1, Float32(0.0), Float32(1.5), True)
+    var res_1ring = c_ring._resolve_self_collision()
+    assert_equal(res_1ring, 0, "#043: 1-ring topological edge neighbors must be excluded from self-collision")
+
+    # 1f. TetMesh.create_from_native_mesh & _cached_boundary_tris mid-face collider projection
+    var box_nm = NativeMesh()
+    var b_vi = _make_box_verts_indices(Float32(0.5), Float32(0.5), Float32(0.5))
+    for i in range(len(b_vi[0])):
+        box_nm.positions.append(b_vi[0][i].x)
+        box_nm.positions.append(b_vi[0][i].y)
+        box_nm.positions.append(b_vi[0][i].z)
+    for i in range(len(b_vi[1])):
+        box_nm.indices.append(Int(b_vi[1][i]))
+    var tet_nm = TetMesh.create_from_native_mesh(box_nm, total_mass=Float32(2.0))
+    assert_true(len(tet_nm.tets) >= 12, "#043: TetMesh.create_from_native_mesh must tetrahedralize box NativeMesh")
+    assert_true(abs(tet_nm.total_rest_volume() - Float32(1.0)) < Float32(0.05), "#043: unit box TetMesh rest volume must equal 1.0 m^3")
+    assert_true(len(tet_nm._cached_boundary_tris) >= 36, "#043: TetMesh.create_from_native_mesh must populate _cached_boundary_tris")
+    # Poke the center of the top face (y = +0.5, vertices at (±0.5, +0.5, ±0.5) are 0.707m from center!)
+    # with a small sphere of radius 0.15 at (0, 0.60, 0) -> misses all vertices, ONLY boundary triangle contact catches it!
+    tet_nm.gravity = Float32(0.0)
+    tet_nm.floor_y = Float32(-100.0)
+    var poke_cols = List[ChainCollider]()
+    poke_cols.append(ChainCollider.sphere(Vec3(0.0, 0.60, 0.0), Float32(0.15)))
+    var avg_top_y_before = Float32(0.0)
+    var top_cnt = 0
+    for vi in range(len(tet_nm.position)):
+        if tet_nm.position[vi].y > Float32(0.45):
+            avg_top_y_before += tet_nm.position[vi].y
+            top_cnt += 1
+    avg_top_y_before /= Float32(max(1, top_cnt))
+    tet_nm.step_substep(Float32(1.0 / 60.0), Float32(0.0), poke_cols, empty_sb, iterations=2)
+    var avg_top_y_after = Float32(0.0)
+    for vi in range(len(tet_nm.position)):
+        if tet_nm.previous[vi].y > Float32(0.45):
+            avg_top_y_after += tet_nm.position[vi].y
+    avg_top_y_after /= Float32(max(1, top_cnt))
+    assert_true(
+        avg_top_y_after < avg_top_y_before - Float32(0.01),
+        "#043: TetMesh.step_substep must project _cached_boundary_tris against mid-face colliders",
+    )
+
+    # =========================================================================
+    # 2. #045: Persistent GPU ABA Scratch + Heading-Local 108-D Obs Alignment & VJP FD Parity
+    # =========================================================================
+    var cols_45 = List[BatchedColliderSpec]()
+    cols_45.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var fs_45 = GpuFeatherstoneBatchedWorld(
+        num_envs=8, num_dofs=4, colliders=cols_45, dt=Float32(1.0 / 60.0), substeps=2, use_free_base=True, ball_joints=True
+    )
+    assert_equal(
+        len(fs_45.aba_scratch),
+        8 * gym_fs_aba_scratch_stride(fs_45.num_links, fs_45.num_dofs),
+        "#045: GpuFeatherstoneBatchedWorld must allocate persistent per-env aba_scratch",
+    )
+    # Seed non-trivial pitched/rolled/yawed root orientation + velocities + 3-DOF joint angles
+    var q_rot45 = Quat.from_axis_angle(Vec3(0.3, 0.8, -0.5).normalized(), Float32(0.95))
+    fs_45.root_pos[0] = Float32(1.2); fs_45.root_pos[1] = Float32(1.15); fs_45.root_pos[2] = Float32(-0.7)
+    fs_45.root_quat[0] = q_rot45.x; fs_45.root_quat[1] = q_rot45.y
+    fs_45.root_quat[2] = q_rot45.z; fs_45.root_quat[3] = q_rot45.w
+    fs_45.root_vel[0] = Float32(1.4); fs_45.root_vel[1] = Float32(-0.3); fs_45.root_vel[2] = Float32(0.8)
+    fs_45.root_angvel[0] = Float32(0.4); fs_45.root_angvel[1] = Float32(-0.6); fs_45.root_angvel[2] = Float32(0.25)
+    for d in range(fs_45.num_dofs):
+        fs_45.q[d] = Float32(0.15) * Float32((d % 5) - 2)
+        fs_45.qd[d] = Float32(-0.25) * Float32((d % 4) - 1)
+
+    # Verify exact FD parity of heading-local 108-D `_fs_obs_108_vjp` (cos_sim > 0.999)
+    var vjp_fd = verify_fs_obs_108_vjp_fd(fs_45, env=0)
+    assert_true(
+        vjp_fd[0] > Float32(0.999) and vjp_fd[2],
+        "#045: heading-local 108-D _fs_obs_108_vjp must match central finite differences (cos_sim > 0.999)",
+    )
+
+    # Verify 1:1 channel parity between `flintgym.mojo` (`step_cpu`) and `diff_physics.mojo` (`_fs_extract_obs_108`)
+    var act_45 = List[Float32](length=8 * fs_45.num_dofs, fill=Float32(0.12))
+    fs_45.step_cpu(act_45)
+    var gym_obs = fs_45.extract_obs_3dof(0)
+    var q_st = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var qd_st = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for d in range(fs_45.num_dofs):
+        q_st[d] = fs_45.q[d]
+        qd_st[d] = fs_45.qd[d]
+    var diff_obs = _fs_extract_obs_108(
+        fs_45.root_pos[0], fs_45.root_pos[1], fs_45.root_pos[2],
+        fs_45.root_quat[0], fs_45.root_quat[1], fs_45.root_quat[2], fs_45.root_quat[3],
+        fs_45.root_vel[0], fs_45.root_vel[1], fs_45.root_vel[2],
+        fs_45.root_angvel[0], fs_45.root_angvel[1], fs_45.root_angvel[2],
+        q_st, qd_st, fs_45.num_links, fs_45.num_dofs,
+        FP(unsafe_from_address=Int(fs_45.joint_type.unsafe_ptr())),
+        FP(unsafe_from_address=Int(fs_45.joint_q_off.unsafe_ptr())),
+        FP(unsafe_from_address=Int(fs_45.joint_axis.unsafe_ptr())),
+        gym_obs[101], gym_obs[102], gym_obs[103], gym_obs[104],
+    )
+    var max_obs_diff = Float32(0.0)
+    for oi in range(GYM_V2_3DOF_OBS_DIM):
+        var d_o = abs(gym_obs[oi] - diff_obs[oi])
+        if d_o > max_obs_diff:
+            max_obs_diff = d_o
+    assert_true(
+        max_obs_diff < Float32(1.0e-5),
+        "#045: _fs_extract_obs_108 must match flintgym.mojo 11+45+45+7 heading-local 108-D obs 1:1",
+    )
+
+    # GPU persistent `d_aba_scratch` step parity vs CPU when MAX GPU is present
+    var g_ctx45 = try_create_max_context()
+    if g_ctx45:
+        var fs_gpu = GpuFeatherstoneBatchedWorld(
+            num_envs=8, num_dofs=4, colliders=cols_45, dt=Float32(1.0 / 60.0), substeps=2, use_free_base=True, ball_joints=True
+        )
+        var fs_cpu = GpuFeatherstoneBatchedWorld(
+            num_envs=8, num_dofs=4, colliders=cols_45, dt=Float32(1.0 / 60.0), substeps=2, use_free_base=True, ball_joints=True
+        )
+        fs_gpu.attach_gpu_context(g_ctx45.value())
+        fs_gpu.ensure_gpu_resident()
+        assert_true(Bool(fs_gpu.d_aba_scratch), "#045: GpuFeatherstoneBatchedWorld must allocate persistent d_aba_scratch DeviceBuffer")
+        var d_act45 = g_ctx45.value().enqueue_create_buffer[DType.float32](len(act_45))
+        with d_act45.map_to_host() as h_a:
+            for k in range(len(act_45)):
+                h_a[k] = act_45[k]
+        fs_gpu.step_gpu_resident(FP(unsafe_from_address=Int(d_act45.unsafe_ptr())), sync=True)
+        fs_gpu.sync_host_from_gpu()
+        fs_cpu.step_cpu(act_45)
+        for oi in range(GYM_V2_3DOF_OBS_DIM):
+            assert_true(
+                abs(fs_gpu.obs[oi] - fs_cpu.obs[oi]) < Float32(1.0e-4),
+                "#045: persistent d_aba_scratch GPU step must match CPU step obs 1:1",
+            )
+
+    # =========================================================================
+    # 3. #037: Persistent SolverBodies / SolverIslandPartition / ConstraintGraph / SolverWorkspace Reuse
+    # =========================================================================
+    var sb_reuse = SolverBodies()
+    sb_reuse.reset(16)
+    var sb_vx_ptr = Int(sb_reuse.vx.unsafe_ptr())
+    var sb_row_ptr = Int(sb_reuse.row.unsafe_ptr())
+    for _ in range(5):
+        sb_reuse.reset(16)
+        assert_equal(Int(sb_reuse.vx.unsafe_ptr()), sb_vx_ptr, "#037: SolverBodies.reset must reuse vx buffer without heap realloc")
+        assert_equal(Int(sb_reuse.row.unsafe_ptr()), sb_row_ptr, "#037: SolverBodies.reset must reuse row buffer without heap realloc")
+
+    var part_reuse = SolverIslandPartition()
+    var bm_r = List[Bool](length=8, fill=True)
+    var ca_r: List[Int] = [0, 2, 4]
+    var cb_r: List[Int] = [1, 3, 5]
+    var empty_r = List[Int]()
+    partition_solver_islands_into(part_reuse, 8, bm_r, ca_r, cb_r, empty_r, empty_r, empty_r, empty_r)
+    var uf_ptr = Int(part_reuse._uf_parent.unsafe_ptr())
+    var b2i_ptr = Int(part_reuse.body_to_island.unsafe_ptr())
+    for _ in range(5):
+        partition_solver_islands_into(part_reuse, 8, bm_r, ca_r, cb_r, empty_r, empty_r, empty_r, empty_r)
+        assert_equal(Int(part_reuse._uf_parent.unsafe_ptr()), uf_ptr, "#037: partition_solver_islands_into must reuse _uf_parent")
+        assert_equal(Int(part_reuse.body_to_island.unsafe_ptr()), b2i_ptr, "#037: partition_solver_islands_into must reuse body_to_island")
+        assert_equal(len(part_reuse.islands), 5)
+
+    var cg_reuse = ConstraintGraph()
+    var jc_out = List[Int]()
+    _ = cg_reuse.assign_joint_colors_into(ca_r, cb_r, 8, jc_out)
+    var cg_bits_ptr = Int(cg_reuse._body_bits.unsafe_ptr())
+    var jc_ptr = Int(jc_out.unsafe_ptr())
+    for _ in range(5):
+        var used_c = cg_reuse.assign_joint_colors_into(ca_r, cb_r, 8, jc_out)
+        assert_equal(used_c, 1)
+        assert_equal(Int(cg_reuse._body_bits.unsafe_ptr()), cg_bits_ptr, "#037: assign_joint_colors_into must reuse _body_bits")
+        assert_equal(Int(jc_out.unsafe_ptr()), jc_ptr, "#037: assign_joint_colors_into must reuse colors_out")
+
+    # Multi-tick PhysicsWorld persistent SolverWorkspace scratch pointer stability
+    var pw_37 = PhysicsWorld()
+    _ = pw_37.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+    for bi in range(4):
+        _ = pw_37.add_box(Vec3(Float32(bi) * Float32(0.0), Float32(0.5 + Float32(bi) * 1.02), Float32(0.0)), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    pw_37.rebuild_broadphase()
+    pw_37.step(Float32(1.0 / 60.0))
+    var ws_bm_ptr = Int(pw_37.solver_workspace.body_moves.unsafe_ptr())
+    var ws_om_ptr = Int(pw_37.solver_workspace.cond_orig_mass.unsafe_ptr())
+    for _ in range(6):
+        pw_37.step(Float32(1.0 / 60.0))
+    assert_equal(Int(pw_37.solver_workspace.body_moves.unsafe_ptr()), ws_bm_ptr, "#037: SolverWorkspace.body_moves must persist across ticks")
+    assert_equal(Int(pw_37.solver_workspace.cond_orig_mass.unsafe_ptr()), ws_om_ptr, "#037: SolverWorkspace.cond_orig_mass must persist across ticks")
+
+    # =========================================================================
+    # 4. #040: Collider-Less 3-DOF Spherical & Limited-Tendon Articulation Fast Path
+    # =========================================================================
+    # 4a. Collider-less 3-DOF spherical link with cone limit (`len(art.colliders) == 0`)
+    var pw_40s = PhysicsWorld(gravity=Float32(0.0))
+    var art_sph = FeatherstoneArticulation("colliderless_ball")
+    var l_sph = ArticulationLink("ball", -1, ARTIC_JOINT_SPHERICAL)
+    l_sph.inertia = SpatialInertia(1.0, Vec3d(0.0, -0.3, 0.0), Mat3d.diag(0.1, 0.1, 0.1))
+    l_sph.has_limits = True
+    l_sph.q_min = -0.35
+    l_sph.q_max = 0.35
+    _ = art_sph.add_link(l_sph^)
+    # Start near cone boundary (0.34 rad swing about X) moving further outward (+4.0 rad/s)
+    art_sph.q[0] = 0.34
+    art_sph.qd[0] = 4.0
+    var ws_sph = FeatherstoneWorkspace()
+    ws_sph.set_spherical_limit(0, swing_limit_rad=0.35, twist_min_rad=-0.5, twist_max_rad=0.5, twist_axis=Vec3d(0.0, 1.0, 0.0))
+    var sph_idx = pw_40s.add_articulation_with_workspace(art_sph^, ws_sph^)
+    assert_equal(len(pw_40s.articulations[sph_idx].colliders), 0)
+    for _ in range(5):
+        pw_40s.step(Float32(1.0 / 60.0))
+    assert_true(
+        pw_40s._artic_workspaces[sph_idx].limit_rows_solved > 0,
+        "#040: collider-less 3-DOF spherical articulation fast path must invoke Delassus cone/twist limit solver",
+    )
+    var q_sph_final = _rotvec_to_quat_d(Vec3d(pw_40s.articulations[sph_idx].q[0], pw_40s.articulations[sph_idx].q[1], pw_40s.articulations[sph_idx].q[2]))
+    var sw_final = _swing_twist_decompose_d(q_sph_final, Vec3d(0.0, 1.0, 0.0))[0]
+    assert_true(
+        sw_final <= 0.36,
+        "#040: collider-less 3-DOF spherical articulation must enforce swing cone limit (<= 0.35 rad)",
+    )
+
+    # 4b. Collider-less articulation with a limited ArticTendon (`len(art.colliders) == 0`, no per-link joint limits)
+    var pw_40t = PhysicsWorld(gravity=Float32(0.0))
+    var art_td = FeatherstoneArticulation("colliderless_tendon")
+    var lt0 = ArticulationLink("j0", -1, ARTIC_JOINT_REVOLUTE)
+    lt0.axis = Vec3d(0.0, 0.0, 1.0)
+    lt0.inertia = SpatialInertia(1.0, Vec3d(0.2, 0.0, 0.0), Mat3d.diag(0.1, 0.1, 0.1))
+    lt0.has_limits = False
+    var lt1 = ArticulationLink("j1", 0, ARTIC_JOINT_REVOLUTE)
+    lt1.axis = Vec3d(0.0, 0.0, 1.0)
+    lt1.parent_to_joint = SpatialTransform(Mat3d.identity(), Vec3d(0.4, 0.0, 0.0))
+    lt1.inertia = SpatialInertia(1.0, Vec3d(0.2, 0.0, 0.0), Mat3d.diag(0.1, 0.1, 0.1))
+    lt1.has_limits = False
+    _ = art_td.add_link(lt0^)
+    _ = art_td.add_link(lt1^)
+    # Tendon L = q0 + q1 <= 0.50; start at q0=0.24, q1=0.24 (L=0.48) moving rapidly past upper limit
+    art_td.q[0] = 0.24; art_td.q[1] = 0.24
+    art_td.qd[0] = 5.0; art_td.qd[1] = 5.0
+    var ws_td = FeatherstoneWorkspace()
+    var td_spec = ArticTendon("coupled_range")
+    td_spec.add_term(0, 0, 1.0)
+    td_spec.add_term(1, 1, 1.0)
+    td_spec.limited = True
+    td_spec.lower = -0.50
+    td_spec.upper = 0.50
+    ws_td.add_tendon(td_spec^)
+    var td_idx = pw_40t.add_articulation_with_workspace(art_td^, ws_td^)
+    assert_equal(len(pw_40t.articulations[td_idx].colliders), 0)
+    for _ in range(5):
+        pw_40t.step(Float32(1.0 / 60.0))
+    assert_true(
+        pw_40t._artic_workspaces[td_idx].limit_rows_solved > 0,
+        "#040: collider-less articulation with limited ArticTendon must invoke Delassus tendon limit solver",
+    )
+    var td_len_after = pw_40t.articulations[td_idx].q[0] + pw_40t.articulations[td_idx].q[1]
+    assert_true(
+        td_len_after < 0.55,
+        "#040: collider-less articulation limited tendon must arrest extension near upper range 0.50",
+    )
+
+    print("[PASS] v23-B Cutover: xpbd_tear Live Parity (#043), Persistent GPU ABA Scratch + 108-D Heading-Local Obs/VJP (#045), Zero-Alloc Solver/Islands/Bodies (#037) & Collider-Less 3-DOF/Tendon Fast-Path (#040)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -4716,4 +5134,5 @@ def main() raises:
     test_v20c_cutover()
     test_v21c_cutover()
     test_v22b_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (26/26)")
+    test_v23b_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (27/27)")

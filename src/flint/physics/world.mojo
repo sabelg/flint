@@ -3552,11 +3552,18 @@ struct PhysicsWorld(Resource, Movable):
             var ai = artic_indices[idx_a]
             var n_links = len(self.articulations[ai].links)
             if len(self.articulations[ai].colliders) == 0:
-                var has_any_limit = False
-                for li_lim in range(n_links):
-                    if self.articulations[ai].links[li_lim].has_limits and self.articulations[ai].links[li_lim].dof == 1:
-                        has_any_limit = True
-                        break
+                var has_any_limit = len(self._artic_workspaces[ai].spherical_limits) > 0
+                if not has_any_limit:
+                    for li_lim in range(n_links):
+                        ref lk_lim = self.articulations[ai].links[li_lim]
+                        if lk_lim.has_limits and (lk_lim.dof == 1 or lk_lim.dof == 3):
+                            has_any_limit = True
+                            break
+                if not has_any_limit:
+                    for ti_lim in range(len(self._artic_workspaces[ai].tendons)):
+                        if self._artic_workspaces[ai].tendons[ti_lim].limited:
+                            has_any_limit = True
+                            break
                 if has_any_limit and self.articulations[ai].total_dof > 0:
                     self._artic_workspaces[ai].ensure_links_and_dofs(n_links, self.articulations[ai].total_dof)
                     self._artic_workspaces[ai].contacts.clear()
@@ -10065,7 +10072,7 @@ struct PhysicsWorld(Resource, Movable):
         if n_joints < 0 or n_joints > (1 << 20) or n_joints > max(0, r.limit() - r.offset) // 12:
             raise Error("physics world blob: invalid joint count")
         self.joints.clear()
-        var j_ver = 3 if ver >= 6 else 2
+        var j_ver = 4 if ver >= 9 else (3 if ver >= 6 else 2)
         for _ in range(n_joints):
             self.joints.append(Joint.deserialize(r, j_ver))
 

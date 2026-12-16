@@ -16,7 +16,7 @@ and active-PD articulated joint motors — with ZERO C/C++ FFI and ZERO `1x1` se
 """
 
 from std.collections import List
-from std.math import abs, cos, exp, isfinite, log, max, min, sin, sqrt, tanh
+from std.math import abs, atan2, cos, exp, isfinite, log, max, min, sin, sqrt, tanh
 from std.memory import stack_allocation
 from std.sys import is_nvidia_gpu
 from std.utils import StaticTuple
@@ -34,11 +34,13 @@ from flint.ml.flintgym import (
     GYM_FS_JOINT_BALL_3DOF,
     GYM_FS_JOINT_REVOLUTE,
     GYM_V2_3DOF_OBS_DIM,
+    GYM_V2_NUM_LIMBS,
     GpuFeatherstoneBatchedWorld,
     _inv_spd3,
     _qmul_f32,
     _qrot_f32,
     _quat_exp_vec_f32,
+    _quat_log_vec_f32,
     _rigid_spatial_inertia_sym6,
     _shift_force_6,
     _shift_inertia_sym6,
@@ -2638,7 +2640,79 @@ def _fs_batched_col_sdf_smooth_fwd(
         return ((py - h_val) * inv_gn, -hx_ * inv_gn, inv_gn, -hz_ * inv_gn, fric)
 
 
-@always_inline
+def _qrot_vjp(
+    qx: Float32, qy: Float32, qz: Float32, qw: Float32,
+    vx: Float32, vy: Float32, vz: Float32,
+    gox: Float32, goy: Float32, goz: Float32,
+) -> StaticTuple[Float32, 7]:
+    """Exact VJP of `_qrot_f32(q, v)`, returning `(gqx, gqy, gqz, gqw, gvx, gvy, gvz)`."""
+    var tx = Float32(2.0) * (qy * vz - qz * vy)
+    var ty = Float32(2.0) * (qz * vx - qx * vz)
+    var tz = Float32(2.0) * (qx * vy - qy * vx)
+    var gqw = gox * tx + goy * ty + goz * tz
+    var gtx = gox * qw + (goy * qz - goz * qy)
+    var gty = goy * qw + (goz * qx - gox * qz)
+    var gtz = goz * qw + (gox * qy - goy * qx)
+    var gqx = (ty * goz - tz * goy) + Float32(2.0) * (vy * gtz - vz * gty)
+    var gqy = (tz * gox - tx * goz) + Float32(2.0) * (vz * gtx - vx * gtz)
+    var gqz = (tx * goy - ty * gox) + Float32(2.0) * (vx * gty - vy * gtx)
+    var gvx = gox + Float32(2.0) * (gty * qz - gtz * qy)
+    var gvy = goy + Float32(2.0) * (gtz * qx - gtx * qz)
+    var gvz = goz + Float32(2.0) * (gtx * qy - gty * qx)
+    return StaticTuple[Float32, 7](gqx, gqy, gqz, gqw, gvx, gvy, gvz)
+
+
+def _quat_log_vjp(
+    qx_in: Float32, qy_in: Float32, qz_in: Float32, qw_in: Float32,
+    glx: Float32, gly: Float32, glz: Float32,
+) -> StaticTuple[Float32, 4]:
+    """Exact reverse-mode VJP of `_quat_log_vec_f32(q)` returning `(gqx_in, gqy_in, gqz_in, gqw_in)`."""
+    var n = sqrt(qx_in * qx_in + qy_in * qy_in + qz_in * qz_in + qw_in * qw_in + Float32(1.0e-12))
+    var inv_n = Float32(1.0) / n
+    var ux = qx_in * inv_n
+    var uy = qy_in * inv_n
+    var uz = qz_in * inv_n
+    var uw = qw_in * inv_n
+    var sgn = Float32(-1.0) if uw < Float32(0.0) else Float32(1.0)
+    var qx = sgn * ux
+    var qy = sgn * uy
+    var qz = sgn * uz
+    var qw = sgn * uw
+    var vmag = sqrt(qx * qx + qy * qy + qz * qz)
+    var gqx: Float32; var gqy: Float32; var gqz: Float32; var gqw = Float32(0.0)
+    if vmag < Float32(1.0e-6):
+        gqx = Float32(2.0) * glx
+        gqy = Float32(2.0) * gly
+        gqz = Float32(2.0) * glz
+    else:
+        var qw_pos = max(Float32(0.0), qw)
+        var ang = Float32(2.0) * atan2(vmag, qw_pos)
+        var s = ang / vmag
+        var g_s = glx * qx + gly * qy + glz * qz
+        var g_ang = g_s / vmag
+        var g_vmag = -g_s * ang / (vmag * vmag)
+        var den = vmag * vmag + qw_pos * qw_pos
+        if den > Float32(1.0e-12):
+            g_vmag += Float32(2.0) * g_ang * qw_pos / den
+            if qw > Float32(0.0):
+                gqw = Float32(-2.0) * g_ang * vmag / den
+        var rad = g_vmag / vmag
+        gqx = s * glx + rad * qx
+        gqy = s * gly + rad * qy
+        gqz = s * glz + rad * qz
+    var gux = sgn * gqx
+    var guy = sgn * gqy
+    var guz = sgn * gqz
+    var guw = sgn * gqw
+    var g_dot_u = gux * ux + guy * uy + guz * uz + guw * uw
+    return StaticTuple[Float32, 4](
+        inv_n * (gux - g_dot_u * ux),
+        inv_n * (guy - g_dot_u * uy),
+        inv_n * (guz - g_dot_u * uz),
+        inv_n * (guw - g_dot_u * uw),
+    )
+
+
 def _fs_extract_obs_108(
     rx: Float32, ry: Float32, rz: Float32,
     rqx: Float32, rqy: Float32, rqz: Float32, rqw: Float32,
@@ -2646,36 +2720,111 @@ def _fs_extract_obs_108(
     rwx: Float32, rwy: Float32, rwz: Float32,
     q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    nl: Int,
     nd: Int,
-    target_vx: Float32,
+    joint_type: FP,
+    joint_q_off: FP,
+    joint_axis: FP,
+    cf0: Float32 = Float32(0.0),
+    cf1: Float32 = Float32(0.0),
+    cf2: Float32 = Float32(0.0),
+    cf3: Float32 = Float32(0.0),
 ) -> StaticTuple[Float32, FS_SHAC_OBS_DIM]:
-    """Full-chain 108-D (`GYM_V2_3DOF_OBS_DIM`) differentiable observation covering root position,
-    orientation (`root_quat`), linear/angular velocity (`root_vel`, `root_angvel`), and ALL active
-    `q`/`qd` DOFs up to `FS_SHAC_MAX_DOFS = 48` (#045)."""
+    """Exact 108-D (`11 + 45 + 45 + 7`) heading-local observation matching `flintgym.mojo`
+    (`_step_gpu_featherstone_3dof_env`) and `AmpSomaBridge` 1:1 (#045)."""
+    _ = rx; _ = rz
     var o = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
-    o[0] = (ry - Float32(0.95)) * Float32(2.0)
-    o[1] = (rvx - target_vx) * Float32(0.5)
-    o[2] = rvy * Float32(0.5)
-    o[3] = rvz * Float32(0.5)
-    o[4] = rqx
-    o[5] = rqy
-    o[6] = rqz
-    o[7] = rqw
-    o[8] = rwx * Float32(0.2)
-    o[9] = rwy * Float32(0.2)
-    o[10] = rwz * Float32(0.2)
-    o[11] = (rx + Float32(0.5) * rz) * Float32(0.1)
-    for j in range(FS_SHAC_MAX_DOFS):
-        if j < nd:
-            o[12 + j] = q[j]
-            o[60 + j] = qd[j] * Float32(0.2)
+    var fwd = _qrot_f32(rqx, rqy, rqz, rqw, Float32(0.0), Float32(0.0), Float32(1.0))
+    var fx_h = fwd[0]; var fz_h = fwd[2]
+    if fx_h * fx_h + fz_h * fz_h < Float32(1.0e-6):
+        var right = _qrot_f32(rqx, rqy, rqz, rqw, Float32(1.0), Float32(0.0), Float32(0.0))
+        fx_h = -right[2]; fz_h = right[0]
+    var yaw = atan2(fx_h, fz_h)
+    var cy = cos(-yaw * Float32(0.5)); var sy = sin(-yaw * Float32(0.5))
+    var v_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rvx, rvy, rvz)
+    var w_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rwx, rwy, rwz)
+    var q_loc_r = _qmul_f32(Float32(0.0), sy, Float32(0.0), cy, rqx, rqy, rqz, rqw)
+    var ql_x = q_loc_r[0]; var ql_y = q_loc_r[1]; var ql_z = q_loc_r[2]; var ql_w = q_loc_r[3]
+    if ql_w < Float32(0.0):
+        ql_x = -ql_x; ql_y = -ql_y; ql_z = -ql_z; ql_w = -ql_w
+    var root_log = _quat_log_vec_f32(ql_x, ql_y, ql_z, ql_w)
+
+    # [0..10]: 11-D heading-local root features
+    o[0] = _clamp(ry, Float32(-2.0), Float32(4.0))
+    o[1] = _clamp(v_loc[0] * Float32(0.25), Float32(-4.0), Float32(4.0))
+    o[2] = _clamp(v_loc[1] * Float32(0.25), Float32(-4.0), Float32(4.0))
+    o[3] = _clamp(v_loc[2] * Float32(0.25), Float32(-4.0), Float32(4.0))
+    o[4] = ql_x
+    o[5] = ql_y
+    o[6] = ql_z
+    o[7] = ql_w
+    o[8] = _clamp(w_loc[0] * Float32(0.2), Float32(-4.0), Float32(4.0))
+    o[9] = _clamp(w_loc[1] * Float32(0.2), Float32(-4.0), Float32(4.0))
+    o[10] = _clamp(w_loc[2] * Float32(0.2), Float32(-4.0), Float32(4.0))
+
+    # [11..55] (45-D joint angles) & [56..100] (45-D joint angular velocities)
+    var base_q = 11
+    var base_w = 11 + GYM_V2_NUM_LIMBS * 3
+    for j in range(GYM_V2_NUM_LIMBS):
+        if j == 0:
+            o[base_q + 0] = _clamp(root_log[0], Float32(-3.15), Float32(3.15))
+            o[base_q + 1] = _clamp(root_log[1], Float32(-3.15), Float32(3.15))
+            o[base_q + 2] = _clamp(root_log[2], Float32(-3.15), Float32(3.15))
+            o[base_w + 0] = _clamp(w_loc[0] * Float32(0.1), Float32(-4.0), Float32(4.0))
+            o[base_w + 1] = _clamp(w_loc[1] * Float32(0.1), Float32(-4.0), Float32(4.0))
+            o[base_w + 2] = _clamp(w_loc[2] * Float32(0.1), Float32(-4.0), Float32(4.0))
+        else:
+            var src = j - 1
+            if src < nl:
+                var jt = Int(joint_type.unsafe_offset(src).unsafe_load())
+                var qoff = Int(joint_q_off.unsafe_offset(src).unsafe_load())
+                if jt == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                    o[base_q + j * 3 + 0] = _clamp(q[qoff + 0], Float32(-3.15), Float32(3.15))
+                    o[base_q + j * 3 + 1] = _clamp(q[qoff + 1], Float32(-3.15), Float32(3.15))
+                    o[base_q + j * 3 + 2] = _clamp(q[qoff + 2], Float32(-3.15), Float32(3.15))
+                    o[base_w + j * 3 + 0] = _clamp(qd[qoff + 0] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                    o[base_w + j * 3 + 1] = _clamp(qd[qoff + 1] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                    o[base_w + j * 3 + 2] = _clamp(qd[qoff + 2] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                elif qoff < nd:
+                    var ax = joint_axis.unsafe_offset(src * 3 + 0).unsafe_load()
+                    var ay = joint_axis.unsafe_offset(src * 3 + 1).unsafe_load()
+                    var az = joint_axis.unsafe_offset(src * 3 + 2).unsafe_load()
+                    var qv = _clamp(q[qoff], Float32(-3.15), Float32(3.15))
+                    var wv = _clamp(qd[qoff] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                    o[base_q + j * 3 + 0] = ax * qv
+                    o[base_q + j * 3 + 1] = ay * qv
+                    o[base_q + j * 3 + 2] = az * qv
+                    o[base_w + j * 3 + 0] = ax * wv
+                    o[base_w + j * 3 + 1] = ay * wv
+                    o[base_w + j * 3 + 2] = az * wv
+
+    # [101..107]: 7-D tail (4 contact flags + horizontal speed + uprightness + bias 1.0)
+    var tail = 11 + GYM_V2_NUM_LIMBS * 6
+    o[tail + 0] = cf0
+    o[tail + 1] = cf1
+    o[tail + 2] = cf2
+    o[tail + 3] = cf3
+    var fwd_spd = sqrt(rvx * rvx + rvz * rvz)
+    var upright = _clamp(Float32(1.0) - Float32(2.0) * (rqx * rqx + rqz * rqz), Float32(0.0), Float32(1.0))
+    o[tail + 4] = _clamp(fwd_spd * Float32(0.25), Float32(0.0), Float32(4.0))
+    o[tail + 5] = upright
+    o[tail + 6] = Float32(1.0)
     return o
 
 
-@always_inline
 def _fs_obs_108_vjp(
     g_obs: StaticTuple[Float32, FS_SHAC_OBS_DIM],
+    rx: Float32, ry: Float32, rz: Float32,
+    rqx: Float32, rqy: Float32, rqz: Float32, rqw: Float32,
+    rvx: Float32, rvy: Float32, rvz: Float32,
+    rwx: Float32, rwy: Float32, rwz: Float32,
+    q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    nl: Int,
     nd: Int,
+    joint_type: FP,
+    joint_q_off: FP,
+    joint_axis: FP,
     mut g_rx: Float32, mut g_ry: Float32, mut g_rz: Float32,
     mut g_rqx: Float32, mut g_rqy: Float32, mut g_rqz: Float32, mut g_rqw: Float32,
     mut g_rvx: Float32, mut g_rvy: Float32, mut g_rvz: Float32,
@@ -2683,23 +2832,246 @@ def _fs_obs_108_vjp(
     mut g_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut g_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
 ):
-    """Exact linear VJP of `_fs_extract_obs_108` backpropagating through all 108 channels (#045)."""
-    g_ry += g_obs[0] * Float32(2.0)
-    g_rvx += g_obs[1] * Float32(0.5)
-    g_rvy += g_obs[2] * Float32(0.5)
-    g_rvz += g_obs[3] * Float32(0.5)
-    g_rqx += g_obs[4]
-    g_rqy += g_obs[5]
-    g_rqz += g_obs[6]
-    g_rqw += g_obs[7]
-    g_rwx += g_obs[8] * Float32(0.2)
-    g_rwy += g_obs[9] * Float32(0.2)
-    g_rwz += g_obs[10] * Float32(0.2)
-    g_rx += g_obs[11] * Float32(0.1)
-    g_rz += g_obs[11] * Float32(0.05)
-    for j in range(nd):
-        g_q[j] += g_obs[12 + j]
-        g_qd[j] += g_obs[60 + j] * Float32(0.2)
+    """Exact reverse-mode VJP of heading-local 108-D `_fs_extract_obs_108` through yaw
+    canonicalization, quaternion log-map, heading-local velocities, limb joints, speed & uprightness (#045)."""
+    _ = rx; _ = rz; _ = g_rx; _ = g_rz
+    # Recompute forward heading-local intermediates
+    var fwd = _qrot_f32(rqx, rqy, rqz, rqw, Float32(0.0), Float32(0.0), Float32(1.0))
+    var fx_h = fwd[0]; var fz_h = fwd[2]
+    var use_right = (fx_h * fx_h + fz_h * fz_h) < Float32(1.0e-6)
+    if use_right:
+        var right = _qrot_f32(rqx, rqy, rqz, rqw, Float32(1.0), Float32(0.0), Float32(0.0))
+        fx_h = -right[2]; fz_h = right[0]
+    var yaw = atan2(fx_h, fz_h)
+    var cy = cos(-yaw * Float32(0.5)); var sy = sin(-yaw * Float32(0.5))
+    var v_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rvx, rvy, rvz)
+    var w_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rwx, rwy, rwz)
+    var q_loc_r = _qmul_f32(Float32(0.0), sy, Float32(0.0), cy, rqx, rqy, rqz, rqw)
+    var sgn_ql = Float32(-1.0) if q_loc_r[3] < Float32(0.0) else Float32(1.0)
+    var ql_x = sgn_ql * q_loc_r[0]
+    var ql_y = sgn_ql * q_loc_r[1]
+    var ql_z = sgn_ql * q_loc_r[2]
+    var ql_w = sgn_ql * q_loc_r[3]
+    var root_log = _quat_log_vec_f32(ql_x, ql_y, ql_z, ql_w)
+
+    # [0]: ry
+    if ry > Float32(-2.0) and ry < Float32(4.0):
+        g_ry += g_obs[0]
+
+    # [1..3]: v_loc * 0.25
+    var gv0 = g_obs[1] * Float32(0.25) if (v_loc[0] * Float32(0.25) > Float32(-4.0) and v_loc[0] * Float32(0.25) < Float32(4.0)) else Float32(0.0)
+    var gv1 = g_obs[2] * Float32(0.25) if (v_loc[1] * Float32(0.25) > Float32(-4.0) and v_loc[1] * Float32(0.25) < Float32(4.0)) else Float32(0.0)
+    var gv2 = g_obs[3] * Float32(0.25) if (v_loc[2] * Float32(0.25) > Float32(-4.0) and v_loc[2] * Float32(0.25) < Float32(4.0)) else Float32(0.0)
+
+    # [4..7]: ql
+    var gql_x = g_obs[4]
+    var gql_y = g_obs[5]
+    var gql_z = g_obs[6]
+    var gql_w = g_obs[7]
+
+    # [8..10]: w_loc * 0.2
+    var gw0 = g_obs[8] * Float32(0.2) if (w_loc[0] * Float32(0.2) > Float32(-4.0) and w_loc[0] * Float32(0.2) < Float32(4.0)) else Float32(0.0)
+    var gw1 = g_obs[9] * Float32(0.2) if (w_loc[1] * Float32(0.2) > Float32(-4.0) and w_loc[1] * Float32(0.2) < Float32(4.0)) else Float32(0.0)
+    var gw2 = g_obs[10] * Float32(0.2) if (w_loc[2] * Float32(0.2) > Float32(-4.0) and w_loc[2] * Float32(0.2) < Float32(4.0)) else Float32(0.0)
+
+    # [11..55] & [56..100]: limb 0 (root_log & w_loc*0.1) + limbs 1..14
+    var base_q = 11
+    var base_w = 11 + GYM_V2_NUM_LIMBS * 3
+    var grl0 = g_obs[base_q + 0] if (root_log[0] > Float32(-3.15) and root_log[0] < Float32(3.15)) else Float32(0.0)
+    var grl1 = g_obs[base_q + 1] if (root_log[1] > Float32(-3.15) and root_log[1] < Float32(3.15)) else Float32(0.0)
+    var grl2 = g_obs[base_q + 2] if (root_log[2] > Float32(-3.15) and root_log[2] < Float32(3.15)) else Float32(0.0)
+    var g_ql_from_log = _quat_log_vjp(ql_x, ql_y, ql_z, ql_w, grl0, grl1, grl2)
+    gql_x += g_ql_from_log[0]
+    gql_y += g_ql_from_log[1]
+    gql_z += g_ql_from_log[2]
+    gql_w += g_ql_from_log[3]
+
+    if w_loc[0] * Float32(0.1) > Float32(-4.0) and w_loc[0] * Float32(0.1) < Float32(4.0):
+        gw0 += g_obs[base_w + 0] * Float32(0.1)
+    if w_loc[1] * Float32(0.1) > Float32(-4.0) and w_loc[1] * Float32(0.1) < Float32(4.0):
+        gw1 += g_obs[base_w + 1] * Float32(0.1)
+    if w_loc[2] * Float32(0.1) > Float32(-4.0) and w_loc[2] * Float32(0.1) < Float32(4.0):
+        gw2 += g_obs[base_w + 2] * Float32(0.1)
+
+    for j in range(1, GYM_V2_NUM_LIMBS):
+        var src = j - 1
+        if src < nl:
+            var jt = Int(joint_type.unsafe_offset(src).unsafe_load())
+            var qoff = Int(joint_q_off.unsafe_offset(src).unsafe_load())
+            if jt == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                for k in range(3):
+                    var qk = q[qoff + k]
+                    if qk > Float32(-3.15) and qk < Float32(3.15):
+                        g_q[qoff + k] += g_obs[base_q + j * 3 + k]
+                    var qdk_s = qd[qoff + k] * Float32(0.1)
+                    if qdk_s > Float32(-4.0) and qdk_s < Float32(4.0):
+                        g_qd[qoff + k] += g_obs[base_w + j * 3 + k] * Float32(0.1)
+            elif qoff < nd:
+                var ax = joint_axis.unsafe_offset(src * 3 + 0).unsafe_load()
+                var ay = joint_axis.unsafe_offset(src * 3 + 1).unsafe_load()
+                var az = joint_axis.unsafe_offset(src * 3 + 2).unsafe_load()
+                var qk = q[qoff]
+                if qk > Float32(-3.15) and qk < Float32(3.15):
+                    g_q[qoff] += (
+                        ax * g_obs[base_q + j * 3 + 0]
+                        + ay * g_obs[base_q + j * 3 + 1]
+                        + az * g_obs[base_q + j * 3 + 2]
+                    )
+                var qdk_s = qd[qoff] * Float32(0.1)
+                if qdk_s > Float32(-4.0) and qdk_s < Float32(4.0):
+                    g_qd[qoff] += Float32(0.1) * (
+                        ax * g_obs[base_w + j * 3 + 0]
+                        + ay * g_obs[base_w + j * 3 + 1]
+                        + az * g_obs[base_w + j * 3 + 2]
+                    )
+
+    # [105..106]: fwd_spd & upright
+    var tail = 11 + GYM_V2_NUM_LIMBS * 6
+    var fwd_spd = sqrt(rvx * rvx + rvz * rvz)
+    var fwd_s = fwd_spd * Float32(0.25)
+    if fwd_spd > Float32(1.0e-6) and fwd_s > Float32(0.0) and fwd_s < Float32(4.0):
+        var g_spd = g_obs[tail + 4] * Float32(0.25) / fwd_spd
+        g_rvx += g_spd * rvx
+        g_rvz += g_spd * rvz
+    var up_raw = Float32(1.0) - Float32(2.0) * (rqx * rqx + rqz * rqz)
+    if up_raw > Float32(0.0) and up_raw < Float32(1.0):
+        g_rqx += g_obs[tail + 5] * Float32(-4.0) * rqx
+        g_rqz += g_obs[tail + 5] * Float32(-4.0) * rqz
+
+    # Backprop `v_loc`, `w_loc`, and `q_loc_r` to `(sy, cy)` and world `(rv, rw, rq)`
+    var g_sy = Float32(0.0)
+    var g_cy = Float32(0.0)
+
+    var vr = _qrot_vjp(Float32(0.0), sy, Float32(0.0), cy, rvx, rvy, rvz, gv0, gv1, gv2)
+    g_sy += vr[1]; g_cy += vr[3]
+    g_rvx += vr[4]; g_rvy += vr[5]; g_rvz += vr[6]
+
+    var wr = _qrot_vjp(Float32(0.0), sy, Float32(0.0), cy, rwx, rwy, rwz, gw0, gw1, gw2)
+    g_sy += wr[1]; g_cy += wr[3]
+    g_rwx += wr[4]; g_rwy += wr[5]; g_rwz += wr[6]
+
+    var qr = _qmul_vjp(
+        Float32(0.0), sy, Float32(0.0), cy,
+        rqx, rqy, rqz, rqw,
+        sgn_ql * gql_x, sgn_ql * gql_y, sgn_ql * gql_z, sgn_ql * gql_w,
+    )
+    g_sy += qr[1]; g_cy += qr[3]
+    g_rqx += qr[4]; g_rqy += qr[5]; g_rqz += qr[6]; g_rqw += qr[7]
+
+    # Backprop `(sy, cy) = (sin(-0.5*yaw), cos(-0.5*yaw))` -> `yaw = atan2(fx_h, fz_h)` -> `rq`
+    var g_yaw = Float32(0.5) * (sy * g_cy - cy * g_sy)
+    var h_den = fx_h * fx_h + fz_h * fz_h
+    if h_den > Float32(1.0e-12):
+        var g_fx_h = g_yaw * (fz_h / h_den)
+        var g_fz_h = g_yaw * (-fx_h / h_den)
+        var fr = (
+            _qrot_vjp(rqx, rqy, rqz, rqw, Float32(1.0), Float32(0.0), Float32(0.0), g_fz_h, Float32(0.0), -g_fx_h)
+            if use_right
+            else _qrot_vjp(rqx, rqy, rqz, rqw, Float32(0.0), Float32(0.0), Float32(1.0), g_fx_h, Float32(0.0), g_fz_h)
+        )
+        g_rqx += fr[0]; g_rqy += fr[1]; g_rqz += fr[2]; g_rqw += fr[3]
+
+
+def verify_fs_obs_108_vjp_fd(
+    world: GpuFeatherstoneBatchedWorld,
+    env: Int = 0,
+    eps: Float32 = Float32(1.0e-3),
+) -> Tuple[Float32, Float32, Bool]:
+    """Central finite-difference verification of heading-local 108-D `_fs_extract_obs_108` &
+    `_fs_obs_108_vjp`, returning `(cos_sim, max_abs_err, passed)` (#045)."""
+    var nl = world.num_links
+    var nd = world.num_dofs
+    var r3 = env * 3
+    var r4 = env * 4
+    var base = env * nd
+    var rx = world.root_pos[r3 + 0]; var ry = world.root_pos[r3 + 1]; var rz = world.root_pos[r3 + 2]
+    var rqx = world.root_quat[r4 + 0]; var rqy = world.root_quat[r4 + 1]
+    var rqz = world.root_quat[r4 + 2]; var rqw = world.root_quat[r4 + 3]
+    var rvx = world.root_vel[r3 + 0]; var rvy = world.root_vel[r3 + 1]; var rvz = world.root_vel[r3 + 2]
+    var rwx = world.root_angvel[r3 + 0]; var rwy = world.root_angvel[r3 + 1]; var rwz = world.root_angvel[r3 + 2]
+    var q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for d in range(min(nd, FS_SHAC_MAX_DOFS)):
+        q[d] = world.q[base + d]
+        qd[d] = world.qd[base + d]
+    var p_jtype = FP(unsafe_from_address=Int(world.joint_type.unsafe_ptr()))
+    var p_jqoff = FP(unsafe_from_address=Int(world.joint_q_off.unsafe_ptr()))
+    var p_jaxis = FP(unsafe_from_address=Int(world.joint_axis.unsafe_ptr()))
+
+    var w_obs = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
+    for i in range(FS_SHAC_OBS_DIM):
+        w_obs[i] = sin(Float32(i + 1) * Float32(0.37))
+
+    def _loss_of(
+        x_rx: Float32, x_ry: Float32, x_rz: Float32,
+        x_rqx: Float32, x_rqy: Float32, x_rqz: Float32, x_rqw: Float32,
+        x_rvx: Float32, x_rvy: Float32, x_rvz: Float32,
+        x_rwx: Float32, x_rwy: Float32, x_rwz: Float32,
+        x_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+        x_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+        c_nl: Int, c_nd: Int, c_jt: FP, c_jq: FP, c_ja: FP,
+        c_w: StaticTuple[Float32, FS_SHAC_OBS_DIM],
+    ) -> Float32:
+        var o = _fs_extract_obs_108(
+            x_rx, x_ry, x_rz, x_rqx, x_rqy, x_rqz, x_rqw,
+            x_rvx, x_rvy, x_rvz, x_rwx, x_rwy, x_rwz,
+            x_q, x_qd, c_nl, c_nd, c_jt, c_jq, c_ja,
+        )
+        var s = Float32(0.0)
+        for i in range(FS_SHAC_OBS_DIM):
+            s += c_w[i] * o[i]
+        return s
+
+    var g_rx = Float32(0.0); var g_ry = Float32(0.0); var g_rz = Float32(0.0)
+    var g_rqx = Float32(0.0); var g_rqy = Float32(0.0); var g_rqz = Float32(0.0); var g_rqw = Float32(0.0)
+    var g_rvx = Float32(0.0); var g_rvy = Float32(0.0); var g_rvz = Float32(0.0)
+    var g_rwx = Float32(0.0); var g_rwy = Float32(0.0); var g_rwz = Float32(0.0)
+    var g_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    _fs_obs_108_vjp(
+        w_obs, rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz,
+        q, qd, nl, nd, p_jtype, p_jqoff, p_jaxis,
+        g_rx, g_ry, g_rz, g_rqx, g_rqy, g_rqz, g_rqw,
+        g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
+    )
+
+    var ana = List[Float32]()
+    var num = List[Float32]()
+    var inv2e = Float32(0.5) / eps
+    var r11 = StaticTuple[Float32, 11](ry, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz)
+    ana.extend([g_ry, g_rqx, g_rqy, g_rqz, g_rqw, g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz])
+    for k in range(11):
+        var rp = r11; rp[k] += eps
+        var rm = r11; rm[k] -= eps
+        var lp = _loss_of(
+            rx, rp[0], rz, rp[1], rp[2], rp[3], rp[4], rp[5], rp[6], rp[7], rp[8], rp[9], rp[10],
+            q, qd, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs,
+        )
+        var lm = _loss_of(
+            rx, rm[0], rz, rm[1], rm[2], rm[3], rm[4], rm[5], rm[6], rm[7], rm[8], rm[9], rm[10],
+            q, qd, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs,
+        )
+        num.append((lp - lm) * inv2e)
+    for d in range(min(nd, FS_SHAC_MAX_DOFS)):
+        var qp = q; qp[d] += eps
+        var qm = q; qm[d] -= eps
+        ana.append(g_q[d])
+        num.append((_loss_of(rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, qp, qd, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs) - _loss_of(rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, qm, qd, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs)) * inv2e)
+        var qdp = qd; qdp[d] += eps
+        var qdm = qd; qdm[d] -= eps
+        ana.append(g_qd[d])
+        num.append((_loss_of(rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q, qdp, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs) - _loss_of(rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q, qdm, nl, nd, p_jtype, p_jqoff, p_jaxis, w_obs)) * inv2e)
+
+    var dot = Float32(0.0); var na2 = Float32(0.0); var nn2 = Float32(0.0); var max_err = Float32(0.0)
+    for i in range(len(ana)):
+        dot += ana[i] * num[i]
+        na2 += ana[i] * ana[i]
+        nn2 += num[i] * num[i]
+        max_err = max(max_err, abs(ana[i] - num[i]))
+    var cos_sim = dot / max(Float32(1.0e-12), sqrt(na2 * nn2))
+    var _ka = len(world.joint_type) + len(world.joint_q_off) + len(world.joint_axis)
+    _ = _ka
+    return (cos_sim, max_err, cos_sim > Float32(0.999) and max_err < Float32(5.0e-3))
 
 
 @always_inline
@@ -4805,7 +5177,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             num_segs += 1
 
         var obs = _fs_extract_obs_108(
-            rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, nd, target_vx
+            rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz,
+            q_cur, qd_cur, nl, nd, joint_type, joint_q_off, joint_axis,
         )
         var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
         for j in range(FS_SHAC_HID_DIM):
@@ -4856,7 +5229,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
 
     # Terminal value bootstrap via learned GPU `d_critic` V_phi(term_obs)
     var term_obs = _fs_extract_obs_108(
-        rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, nd, target_vx
+        rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz,
+        q_cur, qd_cur, nl, nd, joint_type, joint_q_off, joint_axis,
     )
     var tob = env * FS_SHAC_OBS_DIM
     for i in range(FS_SHAC_OBS_DIM):
@@ -4907,7 +5281,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             for i in range(FS_SHAC_OBS_DIM):
                 g_cobs[i] += g_pre * d_critic.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
         _fs_obs_108_vjp(
-            g_cobs, nd,
+            g_cobs, rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz,
+            q_cur, qd_cur, nl, nd, joint_type, joint_q_off, joint_axis,
             g_rx, g_ry, g_rz, g_rqx, g_rqy, g_rqz, g_rqw,
             g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
         )
@@ -4941,7 +5316,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 qdk[j] = seg_qd.unsafe_offset(k * FS_SHAC_MAX_DOFS + j).unsafe_load()
             _fs_load_root13(seg_root, k, srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz)
             var obs = _fs_extract_obs_108(
-                srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz, qk, qdk, nd, target_vx
+                srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz,
+                qk, qdk, nl, nd, joint_type, joint_q_off, joint_axis,
             )
             var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
             for j in range(FS_SHAC_HID_DIM):
@@ -5029,7 +5405,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             # Backprop through policy MLP `act = 1.8 * tanh(W2 * hid + b2)` over full 108-D obs
             var obs = _fs_extract_obs_108(
                 st_rx, st_ry, st_rz, st_rqx, st_rqy, st_rqz, st_rqw,
-                st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz, st_q, st_qd, nd, target_vx
+                st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz,
+                st_q, st_qd, nl, nd, joint_type, joint_q_off, joint_axis,
             )
             var g_obs = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
             var g_hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
@@ -5054,7 +5431,9 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                     g_obs[i] += g_pre * theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
 
             _fs_obs_108_vjp(
-                g_obs, nd,
+                g_obs, st_rx, st_ry, st_rz, st_rqx, st_rqy, st_rqz, st_rqw,
+                st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz,
+                st_q, st_qd, nl, nd, joint_type, joint_q_off, joint_axis,
                 next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
                 next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz, next_gq, next_gqd,
             )

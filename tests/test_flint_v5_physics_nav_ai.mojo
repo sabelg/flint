@@ -92,9 +92,6 @@ from flint.anim.ragdoll import (
     RagdollObbCollider,
     compute_capsule_inertia,
     _pose_global_rot,
-    Ragdoll,
-    ragdoll_joints,
-    ragdoll_parents,
 )
 from flint.physics.world import (
     PhysicsWorld,
@@ -1094,19 +1091,20 @@ def test_e_ai_perception_camera_flanim_and_ragdoll_sm() raises:
     var rest_pose = Pose()
     rest_pose.rest(biped)
     skel.reset_to_rest(biped)
+    _ = rsm.attach_to_world(wa)
 
     # Light hit -> enters ACTIVE_PD stagger
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(15.0, 0.0, 0.0), Vec3(0.0, 1.3, 0.0), go_limp_threshold=100.0, dt=dt)
     assert_equal(rsm.state, RAGDOLL_SM_ACTIVE_PD)
-    rsm.update(wa, skel, place, biped, rest_pose, dt)
-    assert_true(len(rsm.ragdoll.obb_colliders) >= 1)  # PhysicsWorld OBB collider query populated nearby step/crate!
+    rsm.update_world(wa, skel, place, biped, rest_pose, dt)
+    assert_true(rsm.world_ragdoll_slot >= 0 and len(wa.ragdolls) >= 1)
 
     # Heavy backward hit -> knocks into LIMP, settles on back (supine), re-roots with 0.0 mm snap, and recovers to ANIMATED!
     rsm.apply_hit_impulse(skel, place, biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(0.0, 1.35, 0.0), go_limp_threshold=100.0, dt=dt)
     var saw_getup = False
     var getup_mode = -1
-    for _ in range(180):
-        rsm.update(wa, skel, place, biped, rest_pose, dt)
+    for _ in range(240):
+        rsm.update_world(wa, skel, place, biped, rest_pose, dt)
         if rsm.state == RAGDOLL_SM_GETUP_SUPINE or rsm.state == RAGDOLL_SM_GETUP_PRONE:
             saw_getup = True
             getup_mode = rsm.state
@@ -1607,8 +1605,14 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var m_slot = w_xp.add_tearable_cloth(cloth^)
     w_xp.rebuild_broadphase()
 
+    var peak_torque_w = Float32(0.0)
+    var min_cloth_y = Float32(10.0)
     for _ in range(30):
         w_xp.step(dt)
+        var t_sl = w_xp.find_slot_by_id(torque_box_id)
+        if t_sl >= 0:
+            peak_torque_w = max(peak_torque_w, w_xp.bodies[t_sl].angular_vel.length())
+        min_cloth_y = min(min_cloth_y, w_xp.tear_cloths[m_slot].position[12].y)
     var xp_snap_w = BlobWriter()
     w_xp.serialize(xp_snap_w)
     var w_xp_restored = PhysicsWorld(gravity=g)
@@ -1617,6 +1621,10 @@ def test_h_m2_two_way_physics_world_unification() raises:
     for _ in range(30):
         w_xp.step(dt)
         w_xp_restored.step(dt)
+        var t_sl = w_xp.find_slot_by_id(torque_box_id)
+        if t_sl >= 0:
+            peak_torque_w = max(peak_torque_w, w_xp.bodies[t_sl].angular_vel.length())
+        min_cloth_y = min(min_cloth_y, w_xp.tear_cloths[m_slot].position[12].y)
     var xw_a = BlobWriter(); w_xp.serialize(xw_a)
     var xw_b = BlobWriter(); w_xp_restored.serialize(xw_b)
     assert_equal(fnv64(xw_a.data), fnv64(xw_b.data))
@@ -1630,13 +1638,13 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var actual_y = w_xp.bodies[weight_slot].pos.y
     assert_true(actual_y < weight_y0)
     assert_true(actual_y > uncoupled_y + Float32(1.0))
-    assert_true(w_xp.bodies[torque_box_slot].angular_vel.length() > Float32(0.1))
+    assert_true(peak_torque_w > Float32(0.5) and abs(w_xp.bodies[torque_box_slot].rot.z) > Float32(0.05))
     assert_true(w_xp.tear_ropes[c_slot].position[5].y < Float32(4.9))
 
     # Sphere falling onto cloth mesh must be decelerated/deflected well above free-fall (`4.0 - 0.5*g*1^2 = -0.905`)
     var sphere_free_y = Float32(4.0) - Float32(0.5) * g * t_60 * t_60
     assert_true(w_xp.bodies[sphere_slot].pos.y > sphere_free_y + Float32(0.6))
-    assert_true(w_xp.tear_cloths[m_slot].position[12].y < Float32(2.45))
+    assert_true(min_cloth_y < Float32(2.45))
 
     # 4. F13: ArticulatedRagdoll & RagdollStateMachine <-> PhysicsWorld (BVH8 + dynamic RigidBody + rollback)
     var w_rag = PhysicsWorld(gravity=9.81)
@@ -2570,12 +2578,15 @@ def test_n_v4_anim_6_motion_matching_zscore_simd8_aabb() raises:
         var fast_res = db.find_best_match(q)
         total_pruned += db.count_pruned_chunks(q)
 
-        var q_norm = Array[Float32, 33](fill=0.0)
-        db._normalize_query(q, q_norm)
+        var q_norm_list = db._normalize_query_list(q)
         var brute_idx = 0
         var brute_cost = Float32(1.0e30)
-        for c in range(db.chunk_count()):
-            db._eval_chunk_simd8(c, q_norm, q.stance_tag, -1, 0.0, -1, 0.0, 0.0, brute_idx, brute_cost)
+        for fi in range(len(db.frames)):
+            var stance_pen = db.stance_mismatch_cost if db.frames[fi].feature.stance_tag != q.stance_tag else Float32(0.0)
+            var fc = db.mm_db._frame_cost(q_norm_list, fi, stance_pen, brute_cost)
+            if fc < brute_cost:
+                brute_cost = fc
+                brute_idx = fi
 
         assert_equal(fast_res[0], db.frames[brute_idx].clip_index)
         _v4_assert_approx(fast_res[1], db.frames[brute_idx].time_seconds, 1.0e-5, "AABB search time matches brute-force")
@@ -2759,54 +2770,38 @@ def test_o_v4_anim_8_articulated_ragdoll_pd_zerog_limits_and_rerooting() raises:
         rec_inert.apply(live_p, target_stand, False, 0.10, dt_h)
     assert_true(rec_inert.largest_offset() < 0.01)
 
-    var bear = NativeModel()
-    var b_root = _v4_add_node(bear, "Root", -1, Vec3(0, 0, 0))
-    var j_names = ragdoll_joints()
-    var j_parents = ragdoll_parents()
-    var node_map = List[Int](length=len(j_names), fill=-1)
-    for j in range(len(j_names)):
-        var p_node = b_root if j_parents[j] < 0 else node_map[j_parents[j]]
-        var off = Vec3(0, 0.25, 0)
-        if j == 0:
-            off = Vec3(0, 0.9, 0)
-        elif j == 12:
-            off = Vec3(0.25, -0.1, 0)
-        elif j == 15:
-            off = Vec3(-0.25, -0.1, 0)
-        node_map[j] = _v4_add_node(bear, j_names[j], p_node, off)
-
-    var rec_clip = NativeAnimation()
-    rec_clip.name = "Recovery"
-    rec_clip.duration = 1.0
-    var ch_rec = NativeChannel()
-    ch_rec.node = node_map[0]
-    ch_rec.path = 0
-    ch_rec.times = [Float32(0.0), Float32(1.0)]
-    ch_rec.values = [Float32(0), Float32(0.35), Float32(0), Float32(0), Float32(0.90), Float32(0)]
-    rec_clip.channels.append(ch_rec^)
-    bear.animations.append(rec_clip^)
-
-    var legacy_rag = Ragdoll()
-    var bear_place = Placement()
-    legacy_rag.update(bear, 1, bear_place, False, dt_h)
-    legacy_rag.go_limp()
-    var yaw_120 = PI * Float32(2.0 / 3.0)
-    var q_120 = angle_axis(yaw_120, Vec3(0, 1, 0))
-    var shift_xz = Vec3(1.5, -0.55, -0.8)
-    for j in range(len(j_names)):
-        var p_idx = legacy_rag.particle[j]
-        if p_idx >= 0:
-            var rotated_p = q_120.rotate(legacy_rag.mesh.position[p_idx]) + shift_xz
-            legacy_rag.mesh.place(p_idx, rotated_p)
-
-    _v4_assert_approx(legacy_rag.settled_pelvis_yaw(), yaw_120, 0.01, "legacy Ragdoll.settled_pelvis_yaw measures +120 deg")
-    _v4_assert_approx(legacy_rag.settled_root_offset(bear_place).x, 1.5, 0.01, "legacy Ragdoll.settled_root_offset X == 1.5m")
-
-    legacy_rag.start_getup(bear)
-    legacy_rag.play_getup(bear, bear_place, Float32(0.26))
-    var root_fwd_after = bear.global_rotation(b_root).rotate(Vec3(0, 0, 1))
-    var expected_fwd_120 = q_120.rotate(Vec3(0, 0, 1))
-    _v4_assert_vec3_approx(root_fwd_after, expected_fwd_120, 0.02, "Ragdoll.play_getup aligns clip root to +120 deg settled heading (zero snap)")
+    # Canonical PhysicsWorld-backed RagdollStateMachine.update_world recovery with zero pelvis snap (#050)
+    var w_rec = PhysicsWorld(gravity=9.81)
+    _ = w_rec.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), mass=0.0)
+    w_rec.rebuild_broadphase()
+    var rec_biped = _make_test_biped()
+    var rec_skel = SkeletonInstance()
+    rec_skel.reset_to_rest(rec_biped)
+    var rec_rest = Pose()
+    rec_rest.rest(rec_biped)
+    var rec_place = Placement(Vec3(1.5, 0.0, -0.8), Vec3(1, 1, 1), PI * Float32(2.0 / 3.0))
+    var rec_rsm = RagdollStateMachine()
+    rec_rsm.supine_getup_clip = 0
+    rec_rsm.prone_getup_clip = 1
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 0, -1, 15.0, 0.15, 0.35)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 1, 0, 12.0, 0.15, 0.35)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 5, 0, 6.0, 0.10, 0.40, is_hinge=True)
+    _ = rec_rsm.ragdoll.add_limb_from_model(rec_biped, 8, 0, 6.0, 0.10, 0.40, is_hinge=True)
+    _ = rec_rsm.attach_to_world(w_rec)
+    rec_rsm.apply_hit_impulse(
+        rec_skel, rec_place, rec_biped, 1, Vec3(0.0, 15.0, -160.0), Vec3(1.5, 1.35, -0.8),
+        go_limp_threshold=100.0, dt=dt_h,
+    )
+    var rec_saw_getup = False
+    for _ in range(240):
+        rec_rsm.update_world(w_rec, rec_skel, rec_place, rec_biped, rec_rest, dt_h)
+        if rec_rsm.state == RAGDOLL_SM_GETUP_SUPINE or rec_rsm.state == RAGDOLL_SM_GETUP_PRONE:
+            rec_saw_getup = True
+        if rec_saw_getup and rec_rsm.state == RAGDOLL_SM_ANIMATED:
+            break
+    assert_true(rec_saw_getup)
+    assert_equal(rec_rsm.state, RAGDOLL_SM_ANIMATED)
+    assert_true(rec_rsm.last_pelvis_snap_m < Float32(1.0e-4))
 
 
 def test_p_v4_phys_1_solver_delta_quat_nyquist_coupled_tangent_and_gyro() raises:

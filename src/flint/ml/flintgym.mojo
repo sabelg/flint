@@ -17,7 +17,7 @@ Pure-Mojo 1.2 Physical-AI training and deployment core:
 from std.collections import List
 from std.ffi import external_call
 from std.math import abs, atan2, cos, exp, isfinite, log, max, min, sin, sqrt, tanh
-from std.memory import bitcast, stack_allocation
+from std.memory import bitcast
 from std.utils import StaticTuple
 from max.gpu import block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
@@ -147,6 +147,15 @@ comptime BATCH_MB_LIMBS: Int = 4    # L_Upper, L_Lower, R_Upper, R_Lower
 comptime BATCH_MB_OBS_DIM: Int = 24
 comptime GYM_FS_MAX_LINKS: Int = 32
 comptime GYM_FS_MAX_DOFS: Int = 48
+comptime GYM_FS_ABA_SCRATCH_PER_LINK: Int = 92  # wq(4)+par_q(4)+jp(3)+r_par(3)+ep(3)+ax_w(3)+v(6)+c(6)+IA(21)+pA(6)+U(18)+D_inv(6)+u(3)+a(6)
+
+
+@always_inline
+def gym_fs_aba_scratch_stride(num_links: Int, num_dofs: Int) -> Int:
+    """Per-environment Float32 stride in persistent `d_aba_scratch` / `aba_scratch` (#045)."""
+    var nl = min(GYM_FS_MAX_LINKS, max(1, num_links))
+    var nd = min(GYM_FS_MAX_DOFS, max(1, num_dofs))
+    return nd * 3 + nl * GYM_FS_ABA_SCRATCH_PER_LINK
 comptime GYM_FS_JOINT_REVOLUTE: Int = 0
 comptime GYM_FS_JOINT_BALL_3DOF: Int = 1
 
@@ -589,14 +598,16 @@ def _step_gpu_featherstone_3dof_env(
     rew_out: FP,        # [N_ENVS]
     done_out: FP,       # [N_ENVS]
     step_cnt: FP,       # [N_ENVS]
+    aba_scratch: FP,    # [N_ENVS * gym_fs_aba_scratch_stride(num_links, num_dofs)] persistent scratch (#045)
 ):
     """Exact 3D Spatial 6x6 Featherstone Articulated-Body Algorithm (ABA) supporting both
     1-DOF revolute and 3-DOF quaternion/angvel spherical ball joints + `BatchedColliderSpec` SDF solver.
 
-    Computes exact 6x6 spatial articulated inertia `I_A`, bias wrench `p_A`, rank-1 (1-DOF) or
-    rank-3 (3-DOF ball joint) Schur complement `I_a = I_A - U D^{-1} U^T`, exact `X^T I_a X` subtree
-    transfer, exact 6x6 Cholesky floating-base solve, exact `_quat_log_vec_f32` + `rq.rotate(Vec3(0,0,1))`
-    yaw canonicalization, and real `contact_slot` body contact flags (1:1 `AmpSomaBridge` 108-dim parity).
+    Uses persistent per-env global `aba_scratch` buffer (zero `stack_allocation` / large `StaticTuple`
+    local-memory spills, #045), computing exact 6x6 spatial articulated inertia `I_A`, bias wrench `p_A`,
+    rank-1 (1-DOF) or rank-3 (3-DOF ball joint) Schur complement `I_a = I_A - U D^{-1} U^T`, exact
+    `X^T I_a X` subtree transfer, exact 6x6 Cholesky floating-base solve, exact `_quat_log_vec_f32` +
+    `rq.rotate(Vec3(0,0,1))` yaw canonicalization, and real `contact_slot` body contact flags.
     """
     var nl = min(GYM_FS_MAX_LINKS, max(1, num_links))
     var nd = min(GYM_FS_MAX_DOFS, max(1, num_dofs))
@@ -622,46 +633,36 @@ def _step_gpu_featherstone_3dof_env(
     var rwy = root_angvel.unsafe_offset(r3 + 1).unsafe_load()
     var rwz = root_angvel.unsafe_offset(r3 + 2).unsafe_load()
 
-    var q_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var qd_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var act_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
+    # Slice persistent global ABA scratch for this env (zero per-thread stack spills, #045)
+    var s_stride = nd * 3 + nl * GYM_FS_ABA_SCRATCH_PER_LINK
+    var s_env = aba_scratch.unsafe_offset(env * s_stride)
+    var q_loc = s_env
+    var qd_loc = q_loc.unsafe_offset(nd)
+    var act_loc = qd_loc.unsafe_offset(nd)
+    var wq = act_loc.unsafe_offset(nd)
+    var par_q = wq.unsafe_offset(nl * 4)
+    var jp = par_q.unsafe_offset(nl * 4)
+    var r_par = jp.unsafe_offset(nl * 3)
+    var ep = r_par.unsafe_offset(nl * 3)
+    var ax_w = ep.unsafe_offset(nl * 3)
+    var v_sp = ax_w.unsafe_offset(nl * 3)
+    var c_sp = v_sp.unsafe_offset(nl * 6)
+    var IA = c_sp.unsafe_offset(nl * 6)
+    var pA = IA.unsafe_offset(nl * 21)
+    var U_sp = pA.unsafe_offset(nl * 6)
+    var D_inv = U_sp.unsafe_offset(nl * 18)
+    var u_vec = D_inv.unsafe_offset(nl * 6)
+    var a_sp = u_vec.unsafe_offset(nl * 3)
+
     for d in range(nd):
-        q_loc[d] = q.unsafe_offset(base + d).unsafe_load()
-        qd_loc[d] = qd.unsafe_offset(base + d).unsafe_load()
-        act_loc[d] = _clamp(actions.unsafe_offset(base + d).unsafe_load(), Float32(-2.0), Float32(2.0))
+        q_loc.unsafe_offset(d).unsafe_store(q.unsafe_offset(base + d).unsafe_load())
+        qd_loc.unsafe_offset(d).unsafe_store(qd.unsafe_offset(base + d).unsafe_load())
+        act_loc.unsafe_offset(d).unsafe_store(
+            _clamp(actions.unsafe_offset(base + d).unsafe_load(), Float32(-2.0), Float32(2.0))
+        )
 
     var contacts = Float32(0.0)
     var contact_flags = StaticTuple[Float32, 4](fill=Float32(0.0))
-    var wqx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var wqy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var wqz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var wqw = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
-    var par_qx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var par_qy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var par_qz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var par_qw = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
-    var jpx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var jpy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var jpz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var r_par_x = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var r_par_y = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var r_par_z = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var epx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var epy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var epz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var ax_wx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var ax_wy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
-    var ax_wz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
-    # Exact 6D spatial velocities, Coriolis terms, articulated inertias (sym 6x6 = 21), bias wrenches,
-    # 1-DOF U/D/u and 3-DOF ball-joint U3 (6x3=18), D3_inv (sym 3x3=6), u3 (3)
-    var v_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
-    var c_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
-    var IA = stack_allocation[GYM_FS_MAX_LINKS * 21, Float32]()
-    var pA = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
-    var U_sp = stack_allocation[GYM_FS_MAX_LINKS * 18, Float32]()
-    var D_inv = stack_allocation[GYM_FS_MAX_LINKS * 6, Float32]()
-    var u_vec = StaticTuple[Float32, GYM_FS_MAX_LINKS * 3](fill=Float32(0.0))
-    var a_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
 
     for _ in range(max(1, substeps)):
         var v_root = StaticTuple[Float32, 6](rwx, rwy, rwz, rvx, rvy, rvz)
@@ -723,51 +724,91 @@ def _step_gpu_featherstone_3dof_env(
             var par_ox = rx; var par_oy = ry; var par_oz = rz
             var v_par = v_root
             if par >= 0 and par < j:
-                pqx = wqx[par]; pqy = wqy[par]; pqz = wqz[par]; pqw = wqw[par]
-                ppx = epx[par]; ppy = epy[par]; ppz = epz[par]
-                par_ox = jpx[par]; par_oy = jpy[par]; par_oz = jpz[par]
+                var par4 = par * 4
+                var par3 = par * 3
+                pqx = wq.unsafe_offset(par4 + 0).unsafe_load()
+                pqy = wq.unsafe_offset(par4 + 1).unsafe_load()
+                pqz = wq.unsafe_offset(par4 + 2).unsafe_load()
+                pqw = wq.unsafe_offset(par4 + 3).unsafe_load()
+                ppx = ep.unsafe_offset(par3 + 0).unsafe_load()
+                ppy = ep.unsafe_offset(par3 + 1).unsafe_load()
+                ppz = ep.unsafe_offset(par3 + 2).unsafe_load()
+                par_ox = jp.unsafe_offset(par3 + 0).unsafe_load()
+                par_oy = jp.unsafe_offset(par3 + 1).unsafe_load()
+                par_oz = jp.unsafe_offset(par3 + 2).unsafe_load()
                 var pb6 = par * 6
                 v_par = StaticTuple[Float32, 6](
-                    v_sp[pb6 + 0], v_sp[pb6 + 1], v_sp[pb6 + 2],
-                    v_sp[pb6 + 3], v_sp[pb6 + 4], v_sp[pb6 + 5],
+                    v_sp.unsafe_offset(pb6 + 0).unsafe_load(),
+                    v_sp.unsafe_offset(pb6 + 1).unsafe_load(),
+                    v_sp.unsafe_offset(pb6 + 2).unsafe_load(),
+                    v_sp.unsafe_offset(pb6 + 3).unsafe_load(),
+                    v_sp.unsafe_offset(pb6 + 4).unsafe_load(),
+                    v_sp.unsafe_offset(pb6 + 5).unsafe_load(),
                 )
-            par_qx[j] = pqx; par_qy[j] = pqy; par_qz[j] = pqz; par_qw[j] = pqw
+            var j4 = j * 4
+            var j3 = j * 3
+            par_q.unsafe_offset(j4 + 0).unsafe_store(pqx)
+            par_q.unsafe_offset(j4 + 1).unsafe_store(pqy)
+            par_q.unsafe_offset(j4 + 2).unsafe_store(pqz)
+            par_q.unsafe_offset(j4 + 3).unsafe_store(pqw)
 
             var off_w = _qrot_f32(pqx, pqy, pqz, pqw, offx, offy, offz)
             var ox = ppx + off_w[0]
             var oy = ppy + off_w[1]
             var oz = ppz + off_w[2]
-            jpx[j] = ox; jpy[j] = oy; jpz[j] = oz
+            jp.unsafe_offset(j3 + 0).unsafe_store(ox)
+            jp.unsafe_offset(j3 + 1).unsafe_store(oy)
+            jp.unsafe_offset(j3 + 2).unsafe_store(oz)
             var rjx = ox - par_ox; var rjy = oy - par_oy; var rjz = oz - par_oz
-            r_par_x[j] = rjx; r_par_y[j] = rjy; r_par_z[j] = rjz
+            r_par.unsafe_offset(j3 + 0).unsafe_store(rjx)
+            r_par.unsafe_offset(j3 + 1).unsafe_store(rjy)
+            r_par.unsafe_offset(j3 + 2).unsafe_store(rjz)
 
+            var wqx_j: Float32; var wqy_j: Float32; var wqz_j: Float32; var wqw_j: Float32
             var v_J: StaticTuple[Float32, 6]
             if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
-                var q_exp = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var q_exp = _quat_exp_vec_f32(
+                    q_loc.unsafe_offset(qoff + 0).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 1).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 2).unsafe_load(),
+                )
                 var qj = _qmul_f32(pqx, pqy, pqz, pqw, q_exp[0], q_exp[1], q_exp[2], q_exp[3])
                 var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
-                wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
-                var wj_w = _qrot_f32(pqx, pqy, pqz, pqw, qd_loc[qoff + 0], qd_loc[qoff + 1], qd_loc[qoff + 2])
+                wqx_j = qj[0] * qn; wqy_j = qj[1] * qn; wqz_j = qj[2] * qn; wqw_j = qj[3] * qn
+                var wj_w = _qrot_f32(
+                    pqx, pqy, pqz, pqw,
+                    qd_loc.unsafe_offset(qoff + 0).unsafe_load(),
+                    qd_loc.unsafe_offset(qoff + 1).unsafe_load(),
+                    qd_loc.unsafe_offset(qoff + 2).unsafe_load(),
+                )
                 v_J = StaticTuple[Float32, 6](wj_w[0], wj_w[1], wj_w[2], Float32(0.0), Float32(0.0), Float32(0.0))
             else:
-                var q_val = q_loc[qoff] if qoff < nd else Float32(0.0)
-                var qd_val = qd_loc[qoff] if qoff < nd else Float32(0.0)
+                var q_val = q_loc.unsafe_offset(qoff).unsafe_load() if qoff < nd else Float32(0.0)
+                var qd_val = qd_loc.unsafe_offset(qoff).unsafe_load() if qoff < nd else Float32(0.0)
                 var half_q = q_val * Float32(0.5)
                 var sq = sin(half_q); var cq = cos(half_q)
                 var qj = _qmul_f32(pqx, pqy, pqz, pqw, ax * sq, ay * sq, az * sq, cq)
                 var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
-                wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
+                wqx_j = qj[0] * qn; wqy_j = qj[1] * qn; wqz_j = qj[2] * qn; wqw_j = qj[3] * qn
                 var aw = _qrot_f32(pqx, pqy, pqz, pqw, ax, ay, az)
-                ax_wx[j] = aw[0]; ax_wy[j] = aw[1]; ax_wz[j] = aw[2]
+                ax_w.unsafe_offset(j3 + 0).unsafe_store(aw[0])
+                ax_w.unsafe_offset(j3 + 1).unsafe_store(aw[1])
+                ax_w.unsafe_offset(j3 + 2).unsafe_store(aw[2])
                 v_J = StaticTuple[Float32, 6](
                     aw[0] * qd_val, aw[1] * qd_val, aw[2] * qd_val,
                     Float32(0.0), Float32(0.0), Float32(0.0),
                 )
+            wq.unsafe_offset(j4 + 0).unsafe_store(wqx_j)
+            wq.unsafe_offset(j4 + 1).unsafe_store(wqy_j)
+            wq.unsafe_offset(j4 + 2).unsafe_store(wqz_j)
+            wq.unsafe_offset(j4 + 3).unsafe_store(wqw_j)
 
-            var bone_w = _qrot_f32(wqx[j], wqy[j], wqz[j], wqw[j], Float32(0.0), -ll, Float32(0.0))
+            var bone_w = _qrot_f32(wqx_j, wqy_j, wqz_j, wqw_j, Float32(0.0), -ll, Float32(0.0))
             var arm_x = bone_w[0]; var arm_y = bone_w[1]; var arm_z = bone_w[2]
             var ex = ox + arm_x; var ey = oy + arm_y; var ez = oz + arm_z
-            epx[j] = ex; epy[j] = ey; epz[j] = ez
+            ep.unsafe_offset(j3 + 0).unsafe_store(ex)
+            ep.unsafe_offset(j3 + 1).unsafe_store(ey)
+            ep.unsafe_offset(j3 + 2).unsafe_store(ez)
 
             var v_sh = _shift_motion_6(v_par, rjx, rjy, rjz)
             var vj = StaticTuple[Float32, 6](
@@ -777,8 +818,8 @@ def _step_gpu_featherstone_3dof_env(
             var cj = _spatial_cross_motion_6(vj, v_J)
             var b6 = j * 6
             for k in range(6):
-                v_sp[b6 + k] = vj[k]
-                c_sp[b6 + k] = cj[k]
+                v_sp.unsafe_offset(b6 + k).unsafe_store(vj[k])
+                c_sp.unsafe_offset(b6 + k).unsafe_store(cj[k])
 
             var vx_ep = vj[3] + (vj[1] * arm_z - vj[2] * arm_y)
             var vy_ep = vj[4] + (vj[2] * arm_x - vj[0] * arm_z)
@@ -823,19 +864,19 @@ def _step_gpu_featherstone_3dof_env(
             var i_ax = max(Float32(1.0e-3) * lm * ll * ll, lm * Float32(0.5) * r_rod * r_rod)
             var Ij = _rigid_spatial_inertia_sym6(
                 lm, hx, hy, hz, i_perp, i_ax, i_perp,
-                wqx[j], wqy[j], wqz[j], wqw[j],
+                wqx_j, wqy_j, wqz_j, wqw_j,
             )
             var b21 = j * 21
             for k in range(21):
                 IA.unsafe_offset(b21 + k).unsafe_store(Ij[k])
             var mom_j = _sym6_mul_vec6(Ij, vj)
             var bias_j = _spatial_cross_force_6(vj, mom_j)
-            pA[b6 + 0] = bias_j[0] - tx
-            pA[b6 + 1] = bias_j[1] - ty
-            pA[b6 + 2] = bias_j[2] - tz
-            pA[b6 + 3] = bias_j[3] - fx
-            pA[b6 + 4] = bias_j[4] - fy
-            pA[b6 + 5] = bias_j[5] - fz
+            pA.unsafe_offset(b6 + 0).unsafe_store(bias_j[0] - tx)
+            pA.unsafe_offset(b6 + 1).unsafe_store(bias_j[1] - ty)
+            pA.unsafe_offset(b6 + 2).unsafe_store(bias_j[2] - tz)
+            pA.unsafe_offset(b6 + 3).unsafe_store(bias_j[3] - fx)
+            pA.unsafe_offset(b6 + 4).unsafe_store(bias_j[4] - fy)
+            pA.unsafe_offset(b6 + 5).unsafe_store(bias_j[5] - fz)
 
         # Pass 2: Exact Backward ABA (rank-1 1-DOF revolute & rank-3 3-DOF spherical ball joints)
         for rev in range(nl):
@@ -844,6 +885,7 @@ def _step_gpu_featherstone_3dof_env(
             var b21 = j * 21
             var b18 = j * 18
             var b3 = j * 3
+            var j4 = j * 4
             var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
             var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
             var kp = joint_kp.unsafe_offset(j).unsafe_load()
@@ -856,12 +898,20 @@ def _step_gpu_featherstone_3dof_env(
             for k in range(21):
                 IAj[k] = IA.unsafe_offset(b21 + k).unsafe_load()
             var pAj = StaticTuple[Float32, 6](
-                pA[b6 + 0], pA[b6 + 1], pA[b6 + 2],
-                pA[b6 + 3], pA[b6 + 4], pA[b6 + 5],
+                pA.unsafe_offset(b6 + 0).unsafe_load(),
+                pA.unsafe_offset(b6 + 1).unsafe_load(),
+                pA.unsafe_offset(b6 + 2).unsafe_load(),
+                pA.unsafe_offset(b6 + 3).unsafe_load(),
+                pA.unsafe_offset(b6 + 4).unsafe_load(),
+                pA.unsafe_offset(b6 + 5).unsafe_load(),
             )
             var cj = StaticTuple[Float32, 6](
-                c_sp[b6 + 0], c_sp[b6 + 1], c_sp[b6 + 2],
-                c_sp[b6 + 3], c_sp[b6 + 4], c_sp[b6 + 5],
+                c_sp.unsafe_offset(b6 + 0).unsafe_load(),
+                c_sp.unsafe_offset(b6 + 1).unsafe_load(),
+                c_sp.unsafe_offset(b6 + 2).unsafe_load(),
+                c_sp.unsafe_offset(b6 + 3).unsafe_load(),
+                c_sp.unsafe_offset(b6 + 4).unsafe_load(),
+                c_sp.unsafe_offset(b6 + 5).unsafe_load(),
             )
 
             var Ia = IAj
@@ -879,18 +929,34 @@ def _step_gpu_featherstone_3dof_env(
                 for k in range(6):
                     D_inv.unsafe_offset(b6 + k).unsafe_store(di3[k])
                 # Exact quaternion PD error: log(q_target * q_cur^-1)
-                var qt = _quat_exp_vec_f32(act_loc[qoff + 0], act_loc[qoff + 1], act_loc[qoff + 2])
-                var qc = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var qt = _quat_exp_vec_f32(
+                    act_loc.unsafe_offset(qoff + 0).unsafe_load(),
+                    act_loc.unsafe_offset(qoff + 1).unsafe_load(),
+                    act_loc.unsafe_offset(qoff + 2).unsafe_load(),
+                )
+                var qc = _quat_exp_vec_f32(
+                    q_loc.unsafe_offset(qoff + 0).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 1).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 2).unsafe_load(),
+                )
                 var qerr = _qmul_f32(qt[0], qt[1], qt[2], qt[3], -qc[0], -qc[1], -qc[2], qc[3])
                 var err_v = _quat_log_vec_f32(qerr[0], qerr[1], qerr[2], qerr[3])
-                var tau_lx = kp * err_v[0] - kd * qd_loc[qoff + 0]
-                var tau_ly = kp * err_v[1] - kd * qd_loc[qoff + 1]
-                var tau_lz = kp * err_v[2] - kd * qd_loc[qoff + 2]
-                var tau_w = _qrot_f32(par_qx[j], par_qy[j], par_qz[j], par_qw[j], tau_lx, tau_ly, tau_lz)
+                var tau_lx = kp * err_v[0] - kd * qd_loc.unsafe_offset(qoff + 0).unsafe_load()
+                var tau_ly = kp * err_v[1] - kd * qd_loc.unsafe_offset(qoff + 1).unsafe_load()
+                var tau_lz = kp * err_v[2] - kd * qd_loc.unsafe_offset(qoff + 2).unsafe_load()
+                var tau_w = _qrot_f32(
+                    par_q.unsafe_offset(j4 + 0).unsafe_load(),
+                    par_q.unsafe_offset(j4 + 1).unsafe_load(),
+                    par_q.unsafe_offset(j4 + 2).unsafe_load(),
+                    par_q.unsafe_offset(j4 + 3).unsafe_load(),
+                    tau_lx, tau_ly, tau_lz,
+                )
                 var u0 = tau_w[0] - pAj[0]
                 var u1 = tau_w[1] - pAj[1]
                 var u2 = tau_w[2] - pAj[2]
-                u_vec[b3 + 0] = u0; u_vec[b3 + 1] = u1; u_vec[b3 + 2] = u2
+                u_vec.unsafe_offset(b3 + 0).unsafe_store(u0)
+                u_vec.unsafe_offset(b3 + 1).unsafe_store(u1)
+                u_vec.unsafe_offset(b3 + 2).unsafe_store(u2)
                 # Rank-3 Schur complement: Ia = IAj - U * D^{-1} * U^T
                 for r in range(6):
                     var ur0 = U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_load()
@@ -914,20 +980,22 @@ def _step_gpu_featherstone_3dof_env(
                     var ur2 = U_sp.unsafe_offset(b18 + r * 3 + 2).unsafe_load()
                     pa[r] = pAj[r] + Iac[r] + ur0 * du0 + ur1 * du1 + ur2 * du2
             else:
-                var sx = ax_wx[j]; var sy = ax_wy[j]; var sz = ax_wz[j]
+                var sx = ax_w.unsafe_offset(b3 + 0).unsafe_load()
+                var sy = ax_w.unsafe_offset(b3 + 1).unsafe_load()
+                var sz = ax_w.unsafe_offset(b3 + 2).unsafe_load()
                 var Uj = StaticTuple[Float32, 6](fill=Float32(0.0))
                 for r in range(6):
                     Uj[r] = IAj[_sym6_idx(r, 0)] * sx + IAj[_sym6_idx(r, 1)] * sy + IAj[_sym6_idx(r, 2)] * sz
                     U_sp.unsafe_offset(b18 + r).unsafe_store(Uj[r])
                 var Dj = max(Float32(1.0e-4), sx * Uj[0] + sy * Uj[1] + sz * Uj[2] + armature)
                 var inv_D = Float32(1.0) / Dj
-                var q_val = q_loc[qoff] if qoff < nd else Float32(0.0)
-                var qd_val = qd_loc[qoff] if qoff < nd else Float32(0.0)
-                var act_val = act_loc[qoff] if qoff < nd else Float32(0.0)
+                var q_val = q_loc.unsafe_offset(qoff).unsafe_load() if qoff < nd else Float32(0.0)
+                var qd_val = qd_loc.unsafe_offset(qoff).unsafe_load() if qoff < nd else Float32(0.0)
+                var act_val = act_loc.unsafe_offset(qoff).unsafe_load() if qoff < nd else Float32(0.0)
                 var tau_pd = kp * (act_val - q_val) - kd * qd_val
                 var uj = tau_pd - (sx * pAj[0] + sy * pAj[1] + sz * pAj[2])
                 D_inv.unsafe_offset(b6).unsafe_store(inv_D)
-                u_vec[b3] = uj
+                u_vec.unsafe_offset(b3).unsafe_store(uj)
                 for r in range(6):
                     var ur_inv_d = Uj[r] * inv_D
                     for c in range(r, 6):
@@ -937,8 +1005,11 @@ def _step_gpu_featherstone_3dof_env(
                 for r in range(6):
                     pa[r] = pAj[r] + Iac[r] + Uj[r] * u_div_d
 
-            var I_sh = _shift_inertia_sym6(Ia, r_par_x[j], r_par_y[j], r_par_z[j])
-            var p_sh = _shift_force_6(pa, r_par_x[j], r_par_y[j], r_par_z[j])
+            var rpx = r_par.unsafe_offset(b3 + 0).unsafe_load()
+            var rpy = r_par.unsafe_offset(b3 + 1).unsafe_load()
+            var rpz = r_par.unsafe_offset(b3 + 2).unsafe_load()
+            var I_sh = _shift_inertia_sym6(Ia, rpx, rpy, rpz)
+            var p_sh = _shift_force_6(pa, rpx, rpy, rpz)
             var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
             if par >= 0 and par < j:
                 var pb21 = par * 21
@@ -947,7 +1018,8 @@ def _step_gpu_featherstone_3dof_env(
                     var p_ia = IA.unsafe_offset(pb21 + k)
                     p_ia.unsafe_store(p_ia.unsafe_load() + I_sh[k])
                 for k in range(6):
-                    pA[pb6 + k] += p_sh[k]
+                    var p_pa = pA.unsafe_offset(pb6 + k)
+                    p_pa.unsafe_store(p_pa.unsafe_load() + p_sh[k])
             else:
                 for k in range(21):
                     IA_root[k] += I_sh[k]
@@ -971,19 +1043,33 @@ def _step_gpu_featherstone_3dof_env(
             if par >= 0 and par < j:
                 var pb6 = par * 6
                 a_par = StaticTuple[Float32, 6](
-                    a_sp[pb6 + 0], a_sp[pb6 + 1], a_sp[pb6 + 2],
-                    a_sp[pb6 + 3], a_sp[pb6 + 4], a_sp[pb6 + 5],
+                    a_sp.unsafe_offset(pb6 + 0).unsafe_load(),
+                    a_sp.unsafe_offset(pb6 + 1).unsafe_load(),
+                    a_sp.unsafe_offset(pb6 + 2).unsafe_load(),
+                    a_sp.unsafe_offset(pb6 + 3).unsafe_load(),
+                    a_sp.unsafe_offset(pb6 + 4).unsafe_load(),
+                    a_sp.unsafe_offset(pb6 + 5).unsafe_load(),
                 )
-            var a_p = _shift_motion_6(a_par, r_par_x[j], r_par_y[j], r_par_z[j])
             var b6 = j * 6
             var b18 = j * 18
             var b3 = j * 3
-            var ap0 = a_p[0] + c_sp[b6 + 0]; var ap1 = a_p[1] + c_sp[b6 + 1]; var ap2 = a_p[2] + c_sp[b6 + 2]
-            var ap3 = a_p[3] + c_sp[b6 + 3]; var ap4 = a_p[4] + c_sp[b6 + 4]; var ap5 = a_p[5] + c_sp[b6 + 5]
+            var j4 = j * 4
+            var a_p = _shift_motion_6(
+                a_par,
+                r_par.unsafe_offset(b3 + 0).unsafe_load(),
+                r_par.unsafe_offset(b3 + 1).unsafe_load(),
+                r_par.unsafe_offset(b3 + 2).unsafe_load(),
+            )
+            var ap0 = a_p[0] + c_sp.unsafe_offset(b6 + 0).unsafe_load()
+            var ap1 = a_p[1] + c_sp.unsafe_offset(b6 + 1).unsafe_load()
+            var ap2 = a_p[2] + c_sp.unsafe_offset(b6 + 2).unsafe_load()
+            var ap3 = a_p[3] + c_sp.unsafe_offset(b6 + 3).unsafe_load()
+            var ap4 = a_p[4] + c_sp.unsafe_offset(b6 + 4).unsafe_load()
+            var ap5 = a_p[5] + c_sp.unsafe_offset(b6 + 5).unsafe_load()
             if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
-                var rhs0 = u_vec[b3 + 0]
-                var rhs1 = u_vec[b3 + 1]
-                var rhs2 = u_vec[b3 + 2]
+                var rhs0 = u_vec.unsafe_offset(b3 + 0).unsafe_load()
+                var rhs1 = u_vec.unsafe_offset(b3 + 1).unsafe_load()
+                var rhs2 = u_vec.unsafe_offset(b3 + 2).unsafe_load()
                 var apv = StaticTuple[Float32, 6](ap0, ap1, ap2, ap3, ap4, ap5)
                 for r in range(6):
                     rhs0 -= U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_load() * apv[r]
@@ -998,21 +1084,37 @@ def _step_gpu_featherstone_3dof_env(
                 var aw0 = _clamp(d00 * rhs0 + d01 * rhs1 + d02 * rhs2, Float32(-150.0), Float32(150.0))
                 var aw1 = _clamp(d01 * rhs0 + d11 * rhs1 + d12 * rhs2, Float32(-150.0), Float32(150.0))
                 var aw2 = _clamp(d02 * rhs0 + d12 * rhs1 + d22 * rhs2, Float32(-150.0), Float32(150.0))
-                a_sp[b6 + 0] = ap0 + aw0; a_sp[b6 + 1] = ap1 + aw1; a_sp[b6 + 2] = ap2 + aw2
-                a_sp[b6 + 3] = ap3; a_sp[b6 + 4] = ap4; a_sp[b6 + 5] = ap5
+                a_sp.unsafe_offset(b6 + 0).unsafe_store(ap0 + aw0)
+                a_sp.unsafe_offset(b6 + 1).unsafe_store(ap1 + aw1)
+                a_sp.unsafe_offset(b6 + 2).unsafe_store(ap2 + aw2)
+                a_sp.unsafe_offset(b6 + 3).unsafe_store(ap3)
+                a_sp.unsafe_offset(b6 + 4).unsafe_store(ap4)
+                a_sp.unsafe_offset(b6 + 5).unsafe_store(ap5)
                 # Rotate world angular accel into parent frame and integrate quaternion via exponential map
-                var al = _qrot_f32(-par_qx[j], -par_qy[j], -par_qz[j], par_qw[j], aw0, aw1, aw2)
-                var w0 = _clamp(qd_loc[qoff + 0] + al[0] * sub_dt, Float32(-25.0), Float32(25.0))
-                var w1 = _clamp(qd_loc[qoff + 1] + al[1] * sub_dt, Float32(-25.0), Float32(25.0))
-                var w2 = _clamp(qd_loc[qoff + 2] + al[2] * sub_dt, Float32(-25.0), Float32(25.0))
-                qd_loc[qoff + 0] = w0; qd_loc[qoff + 1] = w1; qd_loc[qoff + 2] = w2
-                var q_cur = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var al = _qrot_f32(
+                    -par_q.unsafe_offset(j4 + 0).unsafe_load(),
+                    -par_q.unsafe_offset(j4 + 1).unsafe_load(),
+                    -par_q.unsafe_offset(j4 + 2).unsafe_load(),
+                    par_q.unsafe_offset(j4 + 3).unsafe_load(),
+                    aw0, aw1, aw2,
+                )
+                var w0 = _clamp(qd_loc.unsafe_offset(qoff + 0).unsafe_load() + al[0] * sub_dt, Float32(-25.0), Float32(25.0))
+                var w1 = _clamp(qd_loc.unsafe_offset(qoff + 1).unsafe_load() + al[1] * sub_dt, Float32(-25.0), Float32(25.0))
+                var w2 = _clamp(qd_loc.unsafe_offset(qoff + 2).unsafe_load() + al[2] * sub_dt, Float32(-25.0), Float32(25.0))
+                qd_loc.unsafe_offset(qoff + 0).unsafe_store(w0)
+                qd_loc.unsafe_offset(qoff + 1).unsafe_store(w1)
+                qd_loc.unsafe_offset(qoff + 2).unsafe_store(w2)
+                var q_cur = _quat_exp_vec_f32(
+                    q_loc.unsafe_offset(qoff + 0).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 1).unsafe_load(),
+                    q_loc.unsafe_offset(qoff + 2).unsafe_load(),
+                )
                 var dq = _quat_exp_vec_f32(w0 * sub_dt, w1 * sub_dt, w2 * sub_dt)
                 var q_nxt = _qmul_f32(dq[0], dq[1], dq[2], dq[3], q_cur[0], q_cur[1], q_cur[2], q_cur[3])
                 var log_nxt = _quat_log_vec_f32(q_nxt[0], q_nxt[1], q_nxt[2], q_nxt[3])
-                q_loc[qoff + 0] = _clamp(log_nxt[0], Float32(-3.14), Float32(3.14))
-                q_loc[qoff + 1] = _clamp(log_nxt[1], Float32(-3.14), Float32(3.14))
-                q_loc[qoff + 2] = _clamp(log_nxt[2], Float32(-3.14), Float32(3.14))
+                q_loc.unsafe_offset(qoff + 0).unsafe_store(_clamp(log_nxt[0], Float32(-3.14), Float32(3.14)))
+                q_loc.unsafe_offset(qoff + 1).unsafe_store(_clamp(log_nxt[1], Float32(-3.14), Float32(3.14)))
+                q_loc.unsafe_offset(qoff + 2).unsafe_store(_clamp(log_nxt[2], Float32(-3.14), Float32(3.14)))
             else:
                 var U_dot_ap = (
                     U_sp.unsafe_offset(b18 + 0).unsafe_load() * ap0
@@ -1023,16 +1125,19 @@ def _step_gpu_featherstone_3dof_env(
                     + U_sp.unsafe_offset(b18 + 5).unsafe_load() * ap5
                 )
                 var inv_D = D_inv.unsafe_offset(b6).unsafe_load()
-                var qdd = _clamp((u_vec[b3] - U_dot_ap) * inv_D, Float32(-150.0), Float32(150.0))
-                a_sp[b6 + 0] = ap0 + ax_wx[j] * qdd
-                a_sp[b6 + 1] = ap1 + ax_wy[j] * qdd
-                a_sp[b6 + 2] = ap2 + ax_wz[j] * qdd
-                a_sp[b6 + 3] = ap3
-                a_sp[b6 + 4] = ap4
-                a_sp[b6 + 5] = ap5
+                var qdd = _clamp((u_vec.unsafe_offset(b3).unsafe_load() - U_dot_ap) * inv_D, Float32(-150.0), Float32(150.0))
+                a_sp.unsafe_offset(b6 + 0).unsafe_store(ap0 + ax_w.unsafe_offset(b3 + 0).unsafe_load() * qdd)
+                a_sp.unsafe_offset(b6 + 1).unsafe_store(ap1 + ax_w.unsafe_offset(b3 + 1).unsafe_load() * qdd)
+                a_sp.unsafe_offset(b6 + 2).unsafe_store(ap2 + ax_w.unsafe_offset(b3 + 2).unsafe_load() * qdd)
+                a_sp.unsafe_offset(b6 + 3).unsafe_store(ap3)
+                a_sp.unsafe_offset(b6 + 4).unsafe_store(ap4)
+                a_sp.unsafe_offset(b6 + 5).unsafe_store(ap5)
                 if qoff < nd:
-                    qd_loc[qoff] = _clamp(qd_loc[qoff] + qdd * sub_dt, Float32(-25.0), Float32(25.0))
-                    q_loc[qoff] = _clamp(q_loc[qoff] + qd_loc[qoff] * sub_dt, Float32(-3.14), Float32(3.14))
+                    var qd_next = _clamp(qd_loc.unsafe_offset(qoff).unsafe_load() + qdd * sub_dt, Float32(-25.0), Float32(25.0))
+                    qd_loc.unsafe_offset(qoff).unsafe_store(qd_next)
+                    q_loc.unsafe_offset(qoff).unsafe_store(
+                        _clamp(q_loc.unsafe_offset(qoff).unsafe_load() + qd_next * sub_dt, Float32(-3.14), Float32(3.14))
+                    )
 
         if use_free_base:
             var a_lin_x = a_root[3] + (rwy * rvz - rwz * rvy)
@@ -1055,12 +1160,13 @@ def _step_gpu_featherstone_3dof_env(
 
     # Write back state & world link positions
     for d in range(nd):
-        q.unsafe_offset(base + d).unsafe_store(q_loc[d])
-        qd.unsafe_offset(base + d).unsafe_store(qd_loc[d])
+        q.unsafe_offset(base + d).unsafe_store(q_loc.unsafe_offset(d).unsafe_load())
+        qd.unsafe_offset(base + d).unsafe_store(qd_loc.unsafe_offset(d).unsafe_load())
     for j in range(nl):
-        link_pos.unsafe_offset(pbase + j * 3 + 0).unsafe_store(epx[j])
-        link_pos.unsafe_offset(pbase + j * 3 + 1).unsafe_store(epy[j])
-        link_pos.unsafe_offset(pbase + j * 3 + 2).unsafe_store(epz[j])
+        var j3 = j * 3
+        link_pos.unsafe_offset(pbase + j3 + 0).unsafe_store(ep.unsafe_offset(j3 + 0).unsafe_load())
+        link_pos.unsafe_offset(pbase + j3 + 1).unsafe_store(ep.unsafe_offset(j3 + 1).unsafe_load())
+        link_pos.unsafe_offset(pbase + j3 + 2).unsafe_store(ep.unsafe_offset(j3 + 2).unsafe_load())
     root_pos.unsafe_offset(r3 + 0).unsafe_store(rx)
     root_pos.unsafe_offset(r3 + 1).unsafe_store(ry)
     root_pos.unsafe_offset(r3 + 2).unsafe_store(rz)
@@ -1134,18 +1240,18 @@ def _step_gpu_featherstone_3dof_env(
                 var jt = Int(joint_type.unsafe_offset(src).unsafe_load())
                 var qoff = Int(joint_q_off.unsafe_offset(src).unsafe_load())
                 if jt == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
-                    obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(_clamp(q_loc[qoff + 0], Float32(-3.15), Float32(3.15)))
-                    obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(_clamp(q_loc[qoff + 1], Float32(-3.15), Float32(3.15)))
-                    obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(_clamp(q_loc[qoff + 2], Float32(-3.15), Float32(3.15)))
-                    obs_out.unsafe_offset(ob + base_w + j * 3 + 0).unsafe_store(_clamp(qd_loc[qoff + 0] * Float32(0.1), Float32(-4.0), Float32(4.0)))
-                    obs_out.unsafe_offset(ob + base_w + j * 3 + 1).unsafe_store(_clamp(qd_loc[qoff + 1] * Float32(0.1), Float32(-4.0), Float32(4.0)))
-                    obs_out.unsafe_offset(ob + base_w + j * 3 + 2).unsafe_store(_clamp(qd_loc[qoff + 2] * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(_clamp(q_loc.unsafe_offset(qoff + 0).unsafe_load(), Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(_clamp(q_loc.unsafe_offset(qoff + 1).unsafe_load(), Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(_clamp(q_loc.unsafe_offset(qoff + 2).unsafe_load(), Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 0).unsafe_store(_clamp(qd_loc.unsafe_offset(qoff + 0).unsafe_load() * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 1).unsafe_store(_clamp(qd_loc.unsafe_offset(qoff + 1).unsafe_load() * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 2).unsafe_store(_clamp(qd_loc.unsafe_offset(qoff + 2).unsafe_load() * Float32(0.1), Float32(-4.0), Float32(4.0)))
                 elif qoff < nd:
                     var ax = joint_axis.unsafe_offset(src * 3 + 0).unsafe_load()
                     var ay = joint_axis.unsafe_offset(src * 3 + 1).unsafe_load()
                     var az = joint_axis.unsafe_offset(src * 3 + 2).unsafe_load()
-                    var qv = _clamp(q_loc[qoff], Float32(-3.15), Float32(3.15))
-                    var wv = _clamp(qd_loc[qoff] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                    var qv = _clamp(q_loc.unsafe_offset(qoff).unsafe_load(), Float32(-3.15), Float32(3.15))
+                    var wv = _clamp(qd_loc.unsafe_offset(qoff).unsafe_load() * Float32(0.1), Float32(-4.0), Float32(4.0))
                     obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(ax * qv)
                     obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(ay * qv)
                     obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(az * qv)
@@ -1205,6 +1311,7 @@ def _flintgym_v2_3dof_step_gpu_kernel(
     rew_out: FP,
     done_out: FP,
     step_cnt: FP,
+    aba_scratch: FP,
 ):
     """Single canonical 3D Spatial 6x6 Featherstone ABA (1-DOF revolute + 3-DOF ball joints) GPU RL kernel."""
     var env = Int(global_idx.x)
@@ -1216,7 +1323,7 @@ def _flintgym_v2_3dof_step_gpu_kernel(
         colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
         joint_type, joint_q_off, contact_slot,
         root_pos, root_quat, root_vel, root_angvel, q, qd, actions, link_pos, contact_cnt,
-        obs_out, rew_out, done_out, step_cnt,
+        obs_out, rew_out, done_out, step_cnt, aba_scratch,
     )
 
 
@@ -1256,6 +1363,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     var rew: List[Float32]
     var done: List[Float32]
     var step_cnt: List[Float32]
+    var aba_scratch: List[Float32]
     var gpu_ctx: Optional[DeviceContext]
     var gpu_stream: Int
     var gpu_ctx_creations: Int
@@ -1283,6 +1391,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     var d_rew: Optional[DeviceBuffer[DType.float32]]
     var d_done: Optional[DeviceBuffer[DType.float32]]
     var d_sc: Optional[DeviceBuffer[DType.float32]]
+    var d_aba_scratch: Optional[DeviceBuffer[DType.float32]]
     var total_env_steps: Int
     var gpu_step_dispatches: Int
 
@@ -1356,6 +1465,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.rew = List[Float32](length=ne, fill=Float32(0.0))
         self.done = List[Float32](length=ne, fill=Float32(0.0))
         self.step_cnt = List[Float32](length=ne, fill=Float32(0.0))
+        self.aba_scratch = List[Float32](length=ne * gym_fs_aba_scratch_stride(nl, nd), fill=Float32(0.0))
         self.gpu_ctx = None
         self.gpu_stream = 0
         self.gpu_ctx_creations = 0
@@ -1366,8 +1476,12 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.d_rpos = None; self.d_rquat = None; self.d_rvel = None; self.d_rangvel = None
         self.d_q = None; self.d_qd = None; self.d_lpos = None; self.d_cc = None
         self.d_obs = None; self.d_rew = None; self.d_done = None; self.d_sc = None
+        self.d_aba_scratch = None
         self.total_env_steps = 0
         self.gpu_step_dispatches = 0
+
+    def aba_scratch_stride(self) -> Int:
+        return gym_fs_aba_scratch_stride(self.num_links, self.num_dofs)
 
     def set_contact_slot(mut self, link_idx: Int, slot: Int):
         """Maps a physical link index to one of the 4 AMP contact flags (`0..3`, or `-1` to disable)."""
@@ -1427,6 +1541,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         if len(w.q) != w.num_envs * w.num_dofs:
             w.q = List[Float32](length=w.num_envs * w.num_dofs, fill=Float32(0.0))
             w.qd = List[Float32](length=w.num_envs * w.num_dofs, fill=Float32(0.0))
+        var req_scratch = w.num_envs * w.aba_scratch_stride()
+        if len(w.aba_scratch) < req_scratch:
+            w.aba_scratch.resize(req_scratch, Float32(0.0))
         w.auto_assign_leaf_contact_slots()
         return w^
 
@@ -1509,6 +1626,10 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         var p_act = FP(unsafe_from_address=Int(actions.unsafe_ptr()))
         var p_lp = FP(unsafe_from_address=Int(self.link_pos.unsafe_ptr()))
         var p_cc = FP(unsafe_from_address=Int(self.contact_cnt.unsafe_ptr()))
+        var req_scratch = self.num_envs * self.aba_scratch_stride()
+        if len(self.aba_scratch) < req_scratch:
+            self.aba_scratch.resize(req_scratch, Float32(0.0))
+        var p_scratch = FP(unsafe_from_address=Int(self.aba_scratch.unsafe_ptr()))
         var p_obs = FP(unsafe_from_address=Int(self.obs.unsafe_ptr()))
         var p_rew = FP(unsafe_from_address=Int(self.rew.unsafe_ptr()))
         var p_done = FP(unsafe_from_address=Int(self.done.unsafe_ptr()))
@@ -1520,7 +1641,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
                 p_cols, p_par, p_len, p_mass, p_axis, p_off, p_kp, p_kd,
                 p_jtype, p_jqoff, p_cslot,
                 p_rp, p_rq, p_rv, p_rw, p_q, p_qd, p_act, p_lp, p_cc,
-                p_obs, p_rew, p_done, p_sc,
+                p_obs, p_rew, p_done, p_sc, p_scratch,
             )
         var _ka = Int(Pointer(to=actions))
         _ = _ka
@@ -1564,6 +1685,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.d_rew = _up(ctx, self.rew)
         self.d_done = _up(ctx, self.done)
         self.d_sc = _up(ctx, self.step_cnt)
+        self.d_aba_scratch = ctx.enqueue_create_buffer[DType.float32](
+            max(1, self.num_envs * self.aba_scratch_stride())
+        )
         ctx.synchronize()
         self.gpu_ready = True
 
@@ -1605,6 +1729,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
             _dptr(self.d_lpos.value()), _dptr(self.d_cc.value()),
             _dptr(self.d_obs.value()), _dptr(self.d_rew.value()),
             _dptr(self.d_done.value()), _dptr(self.d_sc.value()),
+            _dptr(self.d_aba_scratch.value()),
             grid_dim=(self.num_envs + blk - 1) // blk,
             block_dim=blk,
         )
