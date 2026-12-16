@@ -2608,6 +2608,9 @@ struct McpServerV2(Movable, McpTransportHandler):
                 or doc.text(doc.object_get(args_node, "map_out_path"), "").byte_length() > 0
             ):
                 mutating = True
+        if tname == "scan.capture_view" and args_node >= 0:
+            if doc.text(doc.object_get(args_node, "out_png"), "").byte_length() > 0:
+                mutating = True
         if tname == "studio.inspect_graph" and args_node >= 0:
             if doc.text(doc.object_get(args_node, "param_name"), "").byte_length() > 0:
                 mutating = True

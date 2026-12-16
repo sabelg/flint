@@ -1173,6 +1173,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
+    {"name": "scan", "handler": "native", "category": "Creative & Procedural Tools", "usage": "scan <demos|inspect|reconstruct>", "summary": "Pure-Mojo Scan-to-CAD Drone Harness (PLY/PCD/GLB -> B-Rep/STEP/DXF)"},
     {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
     {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|residuals|walk-clearance|fit|certify> [options]", "summary": "Inverse-rendering camera VP solver, residuals, walk-clearance, PBR fit & asset certification"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
@@ -5546,6 +5547,26 @@ def _cmd_cad(argv: Sequence[str]) -> int:
     )
 
 
+def _cmd_scan(argv: Sequence[str]) -> int:
+    """Pure-Mojo Scan-to-CAD Drone Harness CLI (`demos`, `inspect`, `reconstruct`)."""
+    return _run_mojo_tool(
+        argv,
+        name="scan",
+        description="Pure-Mojo Scan-to-CAD Drone Harness: PLY/PCD/GLB point-cloud inspection, fitting & STEP/GLB/DXF export.",
+        actions=("demos", "inspect", "reconstruct"),
+        tool_src_name="scan_tool.mojo",
+        bin_name="flint-scan",
+        dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "point_cloud.mojo",
+            ROOT / "src" / "flint" / "procedural" / "scan_cad.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep.mojo",
+            ROOT / "src" / "flint" / "procedural" / "brep_assembly.mojo",
+            ROOT / "src" / "flint" / "procedural" / "step_export.mojo",
+            ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
+        ),
+    )
+
+
 def _cmd_rig(argv: Sequence[str]) -> int:
     """Pure-Mojo headless rigging, kinematics, exact inertia & 8-frame contact-sheet CLI."""
     return _run_mojo_tool(
@@ -7165,6 +7186,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_visualize(rest)
         if sub == "cad":
             return _cmd_cad(rest)
+        if sub == "scan":
+            return _cmd_scan(rest)
         if sub == "rig":
             return _cmd_rig(rest)
         if sub == "game":
