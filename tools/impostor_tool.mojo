@@ -34,7 +34,6 @@ from flint.procedural.shapes import cone, icosahedron, merge, sphere, torus
 from flint.render.octa_impostor import (
     bake_octa_impostor_atlas,
     export_impostor_atlas_pngs,
-    export_impostor_rint_glsl,
     raymarch_octa_impostor,
 )
 
@@ -224,9 +223,34 @@ def _cmd_grow_forest(args: List[String]):
     )
 
 
+def _export_impostor_rint_glsl() -> String:
+    """Exports a Vulkan `VK_KHR_ray_tracing_pipeline` parallax hemi-octahedral intersection shader."""
+    return (
+        "#version 460\n"
+        "#extension GL_EXT_ray_tracing : require\n"
+        "// Flint Engine v5 Hemi-Octahedral Parallax Impostor Intersection Shader (MIT)\n"
+        "vec2 dirToHemiOct(vec3 d) {\n"
+        "    d = normalize(vec3(d.x, max(0.0, d.y), d.z));\n"
+        "    vec2 o = d.xz / max(1e-6, abs(d.x) + d.y + abs(d.z));\n"
+        "    return clamp(vec2(0.5 * (o.x + o.y) + 0.5, 0.5 * (o.x - o.y) + 0.5), 0.0, 1.0);\n"
+        "}\n"
+        "vec3 hemiOctToDir(vec2 uv) {\n"
+        "    float ox = (uv.x + uv.y) - 1.0;\n"
+        "    float oz = uv.x - uv.y;\n"
+        "    float oy = max(0.0, 1.0 - abs(ox) - abs(oz));\n"
+        "    return normalize(vec3(ox, oy, oz));\n"
+        "}\n"
+        "// Coherent stochastic LOD dissolve (shared per-ray random u01 with mesh any-hit):\n"
+        "bool acceptImpostorLod(float dist, float lodStart, float lodEnd, float u01) {\n"
+        "    float t = clamp((dist - lodStart) / max(1e-4, lodEnd - lodStart), 0.0, 1.0);\n"
+        "    return u01 < t;\n"
+        "}\n"
+    )
+
+
 def _cmd_export_glsl(args: List[String]):
     var out_path = _parse_str_opt(args, "--out", "")
-    var glsl = export_impostor_rint_glsl()
+    var glsl = _export_impostor_rint_glsl()
     if out_path.byte_length() > 0:
         var b = glsl.as_bytes()
         var buf = List[UInt8](capacity=len(b))

@@ -415,6 +415,7 @@ def _dxf_seeds() -> Tuple[List[List[UInt8]], Int]:
 def _net_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
     var corpus_n = _append_corpus_seeds(seeds, "net_", ".pkt")
+    corpus_n += _append_corpus_seeds(seeds, "", ".net")
     var pkt = List[UInt8](length=32, fill=UInt8(0))
     pkt[0] = UInt8(0x46)  # 'F'
     pkt[1] = UInt8(0x4C)  # 'L'
@@ -763,7 +764,7 @@ def _usdc_counts_bounded(data: List[UInt8]) -> Bool:
     ):
         return True
     var toc_u = _u64_le(data, 16)
-    if toc_u < UInt64(88) or toc_u + UInt64(40) > UInt64(len(data)):
+    if toc_u < UInt64(88) or toc_u > UInt64(len(data)) - UInt64(40):
         return True
     var toc_off = Int(toc_u)
     var n_sec_u = _u64_le(data, toc_off)
@@ -776,7 +777,12 @@ def _usdc_counts_bounded(data: List[UInt8]) -> Bool:
         var s_start_u = _u64_le(data, cur + 16)
         var s_size_u = _u64_le(data, cur + 24)
         cur += 32
-        if s_start_u >= UInt64(88) and s_size_u >= UInt64(8) and s_start_u + s_size_u <= UInt64(len(data)):
+        if (
+            s_start_u >= UInt64(88)
+            and s_size_u >= UInt64(8)
+            and s_start_u <= UInt64(len(data))
+            and s_size_u <= UInt64(len(data)) - s_start_u
+        ):
             var count_u = _u64_le(data, Int(s_start_u))
             if count_u > UInt64(65536):
                 return False
@@ -1117,15 +1123,19 @@ def _wasm_targeted_mutation(mut rng: FuzzRng, base: List[UInt8], iter_idx: Int) 
     return _wasm_make_fd_write_seed(Int32(64), Int32(0), Int32(65536), fill_iovs=64)
 
 
-def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
+def _wasm_seeds() -> Tuple[List[List[UInt8]], Int, List[Bool]]:
     var seeds = List[List[UInt8]]()
+    var expect_invalid = List[Bool]()
     var corpus_n = _append_corpus_seeds(seeds, "wasm_", ".wasm")
+    for _ in range(corpus_n):
+        expect_invalid.append(False)
 
     # Seed 1: valid add(i32, i32) -> i32
     var p_add: List[UInt8] = [WASM_VAL_I32, WASM_VAL_I32]
     var r_i32: List[UInt8] = [WASM_VAL_I32]
     var op_add: List[UInt8] = [0x20, 0x00, 0x20, 0x01, 0x6A]  # local.get 0; local.get 1; i32.add
     seeds.append(_wasm_make_seed("add", p_add, r_i32, 0, op_add))
+    expect_invalid.append(False)
 
     # Seed 2: valid bounded loop sum(i32) -> i32
     var p_one: List[UInt8] = [WASM_VAL_I32]
@@ -1142,6 +1152,7 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
         0x20, 0x01,              # local.get 1
     ]
     seeds.append(_wasm_make_seed("loop_sum", p_one, r_i32, 1, op_loop))
+    expect_invalid.append(False)
 
     # Seed 3: valid linear memory store + load + memory.size
     var op_mem: List[UInt8] = [
@@ -1154,6 +1165,7 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
         0x6A,                    # i32.add
     ]
     seeds.append(_wasm_make_seed("mem_rw", p_one, r_i32, 0, op_mem, has_mem=True))
+    expect_invalid.append(False)
 
     # Seed 4: valid f64 + Wasm 2.0 trunc_sat_f64_s (0xFC 0x02)
     var p_f64: List[UInt8] = [WASM_VAL_F64]
@@ -1164,6 +1176,7 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
         0xFC, 0x02,              # i32.trunc_sat_f64_s
     ]
     seeds.append(_wasm_make_seed("f64_sat", p_f64, r_i32, 0, op_f64))
+    expect_invalid.append(False)
 
     # Seed 5: valid select + i32 bitops (clz/ctz/popcnt/rotl)
     var op_bits: List[UInt8] = [
@@ -1173,30 +1186,45 @@ def _wasm_seeds() -> Tuple[List[List[UInt8]], Int]:
         0x1B,                    # select
     ]
     seeds.append(_wasm_make_seed("bits", p_one, r_i32, 0, op_bits))
+    expect_invalid.append(False)
 
     # Seed 6: minimal Wasm header with truncated section (adversarial)
     seeds.append(_str_to_bytes("\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x00"))
+    expect_invalid.append(True)
 
-    # Seeds 7..10: multi-byte LEB128 overlong encodings (5B padded, 6B u32/i32, 11B i64)
+    # Seeds 7..10: multi-byte LEB128 overlong encodings (6B u32, 5B padded valid, 6B i32, 11B i64)
     seeds.append(_wasm_make_overlong_leb_seed(0))
+    expect_invalid.append(True)
     seeds.append(_wasm_make_overlong_leb_seed(1))
+    expect_invalid.append(False)
     seeds.append(_wasm_make_overlong_leb_seed(2))
+    expect_invalid.append(True)
     seeds.append(_wasm_make_overlong_leb_seed(3))
+    expect_invalid.append(True)
 
     # Seeds 11..14: invalid UTF-8 export names (continuation, overlong NUL, surrogate, >U+10FFFF)
     seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0x80), 0x81]))
+    expect_invalid.append(True)
     seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xC0), 0x80]))
+    expect_invalid.append(True)
     seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xED), 0xA0, 0x80]))
+    expect_invalid.append(True)
     seeds.append(_wasm_make_invalid_utf8_export_seed([UInt8(0xF4), 0x90, 0x80, 0x80]))
+    expect_invalid.append(True)
 
     # Seeds 15..19: WASI fd_write valid + huge iovecs (count overflow, blen overflow, u32 wrap, 64x64KiB cap)
     seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(512), Int32(8), fill_iovs=1))
+    expect_invalid.append(False)
     seeds.append(_wasm_make_fd_write_seed(Int32(0x7FFFFFFF), Int32(0), Int32(16), fill_iovs=1))
+    expect_invalid.append(False)
     seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(0), Int32(0x7FFFFFFF), fill_iovs=1))
+    expect_invalid.append(False)
     seeds.append(_wasm_make_fd_write_seed(Int32(1), Int32(-4096), Int32(8192), fill_iovs=1))
+    expect_invalid.append(False)
     seeds.append(_wasm_make_fd_write_seed(Int32(64), Int32(0), Int32(65536), fill_iovs=64))
+    expect_invalid.append(False)
 
-    return (seeds^, corpus_n)
+    return (seeds^, corpus_n, expect_invalid^)
 
 
 def _wasm_module_to_jit_input(mod: WasmModule) -> WasmJitModuleInput:
@@ -1262,6 +1290,7 @@ def fuzz_wasm(iters: Int, seed: UInt64) raises -> FuzzStats:
     `jit_compile_arm64` / `jit_compile_x86_64` on mutated Wasm binaries."""
     var loaded = _wasm_seeds()
     ref seeds = loaded[0]
+    ref expect_invalid = loaded[2]
     var stats = FuzzStats("wasm", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0xAAAA))
     var total_iters = max(iters, len(seeds))
@@ -1283,6 +1312,12 @@ def fuzz_wasm(iters: Int, seed: UInt64) raises -> FuzzStats:
             parsed_ok = mod.valid
         except:
             trap_acc ^= UInt64(0x2468)
+
+        if i < len(expect_invalid) and expect_invalid[i] and parsed_ok:
+            raise Error(
+                "Wasm fuzz known-invalid regression seed unexpectedly parsed as valid at seed_idx="
+                + String(i)
+            )
 
         if parsed_ok:
             var jit_in = _wasm_module_to_jit_input(mod)

@@ -551,7 +551,10 @@ def compute_ci_plan(
         or c.startswith("src/flint/net/")
         or c.startswith("src/flint/procedural/dxf")
         or c.startswith("src/flint/studio/mp4")
+        or c.startswith("src/flint/wasm_jit/")
+        or c == "src/flint/app/mod_sandbox.mojo"
         or c.startswith("tests/fuzz_corpus/")
+        or c.startswith("tests/fuzz_seeds/")
         or c == "tools/fuzz_tool.mojo"
         for c in norm_changed
     )
@@ -563,7 +566,10 @@ def compute_ci_plan(
         for c in norm_changed
     )
     run_live_mcp = full_rebuild or any(
-        c.startswith("src/flint/studio/") or c.startswith("src/flint/devtools/") or c == "tools/flint_bench.py"
+        c.startswith("src/flint/studio/")
+        or c.startswith("src/flint/devtools/")
+        or c == "src/flint/assets/mcp_auth.mojo"
+        or c == "tools/flint_bench.py"
         for c in norm_changed
     )
 

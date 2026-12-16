@@ -5944,6 +5944,7 @@ def _cmd_video(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "studio" / "mp4_muxer.mojo",
             ROOT / "src" / "flint" / "sketch" / "stage_capture.mojo",
             ROOT / "src" / "flint" / "assets" / "json_write.mojo",
+            ROOT / "src" / "flint" / "assets" / "media_enc.mojo",
             ROOT / "src" / "flint" / "platform" / "os.mojo",
         ),
     )

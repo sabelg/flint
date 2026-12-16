@@ -156,11 +156,11 @@ from flint.studio.frecency import FrecencyStore, fuzzy_score
 from flint.studio.palette import (
     KeyChordEntry,
     KeyChordHud,
-    PALETTE_AGENTS,
     PALETTE_ALL,
     PALETTE_ASSETS,
     PALETTE_COMMANDS,
     PALETTE_ENTITIES,
+    PALETTE_ITEM_AGENT,
     PALETTE_SPAWN,
     PaletteActionResult,
     PaletteItem,

@@ -353,7 +353,7 @@ jobs:
       - name: Run WebGPU, Publish, Bridge Parity, API Docs & CLI Python suites
         run: |
           python3 tools/gen_sketch_bridge.py --check
-          python3 tools/gen_api_docs.py --check-coverage
+          python3 tools/gen_api_docs.py --check-coverage --check-fresh
           python3 tools/test_flint_v6_cli_ci.py
           python3 tools/test_bet_g_webgpu.py
           python3 tools/test_web_dx_publish.py
@@ -958,7 +958,9 @@ jobs:
         run: pixi install
 
       - name: Run 2,000-iteration Pure-Mojo Fuzz Soak across all 10 targets (including wasm)
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p build/ci-logs
           FLINT_FUZZ_REQUIRE_CORPUS=1 python3 tools/flint_cli.py fuzz --iters 2000 --target all --opt -O3 | tee build/ci-logs/nightly_fuzz_2000.log
 

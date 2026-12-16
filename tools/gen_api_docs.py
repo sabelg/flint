@@ -380,7 +380,10 @@ def scan_flint_packages(
 
     for pkg_dir in pkg_dirs:
         pkg_name = pkg_dir.name
-        mojo_files = sorted(pkg_dir.rglob("*.mojo"), key=lambda p: p.relative_to(pkg_dir).as_posix())
+        mojo_files = sorted(
+            (p for p in pkg_dir.rglob("*.mojo") if p.name != "build_stamp.mojo"),
+            key=lambda p: p.relative_to(pkg_dir).as_posix(),
+        )
         modules: List[Dict[str, Any]] = []
         p_mod_docs = 0
         p_structs = 0
@@ -450,7 +453,7 @@ def scan_flint_packages(
         tot_methods += p_methods
 
     # Also capture any top-level src/flint/*.mojo files (e.g. __init__.mojo)
-    top_files = sorted(flint_dir.glob("*.mojo"))
+    top_files = sorted(p for p in flint_dir.glob("*.mojo") if p.name != "build_stamp.mojo")
     top_modules = [parse_mojo_module(mf, root=root) for mf in top_files] if allowed is None else []
 
     mod_doc_pct = round(100.0 * tot_mod_docs / tot_modules, 2) if tot_modules else 0.0
@@ -536,6 +539,7 @@ def run_mojo_doc_diagnostics(
     resolved = _resolve_mojo_bin(root)
     if resolved is None:
         return {
+            "ok": True,
             "available": False,
             "mojo_bin": "",
             "packages_checked": [],
@@ -543,15 +547,30 @@ def run_mojo_doc_diagnostics(
             "missing_doc_warnings": 0,
             "arg_doc_warnings": 0,
             "samples": [],
+            "errors": [],
             "note": "Mojo 1.2 binary not found; skipped compiler docstring diagnostics.",
         }
 
     mojo_bin, env = resolved
-    flint_dir = root / "src" / "flint"
+    resolved_root = root.resolve()
+    flint_root = (resolved_root / "src" / "flint").resolve()
+    errors: List[str] = []
     if packages:
-        targets = [flint_dir / p for p in packages if (flint_dir / p).is_dir()]
+        targets: List[Path] = []
+        seen_targets: set[Path] = set()
+        for raw_p in packages:
+            p = raw_p.strip()
+            if not p:
+                continue
+            cand = (flint_root / p).resolve()
+            if cand.parent == flint_root and cand.is_dir():
+                if cand not in seen_targets:
+                    seen_targets.add(cand)
+                    targets.append(cand)
+            else:
+                errors.append(f"invalid or out-of-bounds package target: {p}")
     else:
-        targets = [flint_dir]
+        targets = [flint_root]
 
     warnings_total = 0
     missing_doc = 0
@@ -561,14 +580,14 @@ def run_mojo_doc_diagnostics(
 
     with tempfile.TemporaryDirectory(prefix="flint-mojo-doc-") as tmp:
         for idx_t, target in enumerate(targets):
-            checked.append(target.relative_to(root).as_posix())
+            checked.append(target.relative_to(resolved_root).as_posix())
             out_json = Path(tmp) / f"doc_{idx_t}.json"
             cmd = [
                 mojo_bin,
                 "doc",
                 "--diagnose-missing-doc-strings",
                 "-I",
-                str(root / "src"),
+                str(resolved_root / "src"),
                 str(target),
                 "-o",
                 str(out_json),
@@ -576,7 +595,7 @@ def run_mojo_doc_diagnostics(
             try:
                 proc = subprocess.run(
                     cmd,
-                    cwd=str(root),
+                    cwd=str(resolved_root),
                     env=env,
                     capture_output=True,
                     text=True,
@@ -584,8 +603,17 @@ def run_mojo_doc_diagnostics(
                     check=False,
                 )
             except subprocess.TimeoutExpired:
-                samples.append(f"timeout running mojo doc on {target.name}")
+                msg = f"timeout running mojo doc on {target.name}"
+                errors.append(msg)
+                samples.append(msg)
                 continue
+            if proc.returncode != 0:
+                err_lines = [ln.strip() for ln in ((proc.stderr or "") + "\n" + (proc.stdout or "")).splitlines() if ln.strip()]
+                detail = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
+                msg = f"mojo doc failed on {target.name} (rc={proc.returncode}): {detail}"
+                errors.append(msg)
+                if len(samples) < 25:
+                    samples.append(msg)
             combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
             for line in combined.splitlines():
                 m = _RE_MOJO_WARN.match(line.strip())
@@ -600,12 +628,13 @@ def run_mojo_doc_diagnostics(
                 if len(samples) < 25:
                     fpath = m.group(1)
                     try:
-                        fpath = Path(fpath).resolve().relative_to(root.resolve()).as_posix()
+                        fpath = Path(fpath).resolve().relative_to(resolved_root).as_posix()
                     except Exception:
                         pass
                     samples.append(f"{fpath}:{m.group(2)}: {msg}")
 
     return {
+        "ok": len(errors) == 0,
         "available": True,
         "mojo_bin": mojo_bin,
         "packages_checked": checked,
@@ -613,6 +642,7 @@ def run_mojo_doc_diagnostics(
         "missing_doc_warnings": missing_doc,
         "arg_doc_warnings": arg_doc,
         "samples": samples,
+        "errors": errors,
     }
 
 
@@ -938,7 +968,7 @@ def _build_summary_json(
     mojo_diag: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
-        "ok": True,
+        "ok": mojo_diag.get("ok", True) if mojo_diag is not None else True,
         "package_count": index["package_count"],
         "module_count": index["module_count"],
         "documented_modules": index["documented_modules"],
@@ -1046,10 +1076,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     repo_root = args.root.resolve()
 
     pkg_filter: List[str] = []
+    seen_pkgs: set[str] = set()
     for item in args.package:
         for tok in item.split(","):
             tok = tok.strip()
-            if tok:
+            if tok and tok not in seen_pkgs:
+                seen_pkgs.add(tok)
                 pkg_filter.append(tok)
 
     index = scan_flint_packages(root=repo_root, package_filter=pkg_filter or None)
@@ -1070,7 +1102,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         resolved_out = (repo_root / resolved_out).resolve()
 
     if args.check_coverage:
-        min_pkgs = len(pkg_filter) if pkg_filter else MIN_EXPECTED_SUBPACKAGES
+        min_pkgs = len(set(pkg_filter)) if pkg_filter else MIN_EXPECTED_SUBPACKAGES
         report = check_coverage(
             index,
             out_md=resolved_out,
@@ -1080,6 +1112,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if mojo_diag is not None:
             report["mojo_doc"] = mojo_diag
+            if not mojo_diag.get("ok", True):
+                report["ok"] = False
+                report["errors"].extend(mojo_diag.get("errors", ["mojo doc diagnostics failed"]))
         if args.json:
             print(json.dumps(report, indent=2))
         elif report["ok"]:
@@ -1144,6 +1179,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"[flint doc] Wrote {len(html_files)} HTML files into {args.html_dir}")
         if json_files:
             print(f"[flint doc] Wrote {len(json_files)} JSON files into {args.json_dir}")
+    if mojo_diag is not None and not mojo_diag.get("ok", True):
+        if not args.json:
+            for err in mojo_diag.get("errors", []):
+                sys.stderr.write(f"[flint doc] ERROR: {err}\n")
+        return 1
     return 0
 
 
