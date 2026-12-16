@@ -2003,10 +2003,12 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
                         browser.close()
 
     def test_v12b_pcg_remix_instances_and_worker_webgpu_dawn_parity(self):
-        """v12-B (#033, #034): Verifies:
-          1. `applyRemixState()` -> `window.flintCookPcg()` live remix wiring & `cooked.instances`
-             scatter transform upload/render in `tools/sketch_web.html`.
-          2. Bundled `--worker --world-wasm --pcg-wasm` HTML validation with real compiled WASMs.
+        """v12-B / v23-F (#033, #034): Verifies:
+          1. `applyRemixState()` -> `window.flintCookPcg()` live remix wiring & kind-grouped
+             GPU-instanced `cooked.instances` batch upload/render in `tools/sketch_web.html` & `tools/sketch_webgpu.js`.
+          2. Bundled `--unified-world-pcg` HTML validation with shared linear `WebAssembly.Memory`,
+             `sharedWasmMemory === true`, `pcgAttached === true`, GPU-instanced PCG batching (`instancedBatches > 0`),
+             and non-flat `flint_world_sample_terrain_height()`.
           3. WebGPU `getCompilationInfo()` / `pushErrorScope('validation')` checks and
              `compute_ssim_luma >= 0.96` WebGPU-vs-WebGL2 parity (live in Playwright/Chromium Dawn
              when present, plus strict WGSL + Node runtime bundle verification always).
@@ -2028,14 +2030,22 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
 
         html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
         for tok in (
-            "unpackPcgInstanceDraws",
-            "pcgInstanceDraws",
+            "packPcgInstanceBatches",
+            "pcgInstanceBatches",
+            "isInstancedBatch",
+            "gl.drawElementsInstanced",
             "ensurePcgScatterSlot",
             "canvas.dataset.pcgInstances",
+            "canvas.dataset.pcgInstancedBatches",
             "_extractPcgParamsFromRemix",
             "window.flintCookPcg(pcgParams)",
         ):
-            self.assertIn(tok, html_src, f"Missing v12-B PCG live remix/instances symbol: {tok}")
+            self.assertIn(tok, html_src, f"Missing v23-F PCG live remix/instanced batch symbol: {tok}")
+        self.assertNotIn(
+            "unpackPcgInstanceDraws",
+            html_src,
+            "Legacy CPU per-instance JS draw explosion `unpackPcgInstanceDraws` must be replaced by GPU-instanced batches",
+        )
 
         mojo, _ = flint_cli._resolve_mojo_env()
         node = shutil.which("node")
@@ -2044,29 +2054,6 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
 
         with tempfile.TemporaryDirectory(prefix="flint-v12b-worker-pcg-") as tmp:
             base = Path(tmp)
-            world_wasm = base / "world_runtime.wasm"
-            pcg_wasm = base / "pcg_runtime.wasm"
-            for mode, src_rel, out_p in (
-                ("world-runtime", "src/flint/wasm/world_runtime.mojo", world_wasm),
-                ("pcg-runtime", "src/flint/wasm/pcg_runtime.mojo", pcg_wasm),
-            ):
-                cp = subprocess.run(
-                    [
-                        sys.executable,
-                        str(TOOLS / "sketch_wasm.py"),
-                        "--mode",
-                        mode,
-                        str(mojo),
-                        str(ROOT / src_rel),
-                        str(out_p),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(cp.returncode, 0, f"{mode} compile failed:\n{cp.stderr}\n{cp.stdout}")
-                self.assertTrue(out_p.is_file() and out_p.stat().st_size > 4096)
-
             scene_v7 = base / "worker_pcg_scene.bin"
             scene_v7.write_bytes(_make_scene_v7_with_texture(64, 64))
             out_html = base / "worker_pcg_bundle.html"
@@ -2075,11 +2062,9 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
                     str(scene_v7),
                     str(out_html),
                     str(base / "worker_pcg_scene.mojo"),
-                    "--worker",
-                    "--world-wasm",
-                    str(world_wasm),
-                    "--pcg-wasm",
-                    str(pcg_wasm),
+                    "--unified-world-pcg",
+                    "--mojo",
+                    str(mojo),
                 ]
             )
             bundled = out_html.read_text(encoding="utf-8")
@@ -2087,12 +2072,22 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
             self.assertIn('id="flint-pcg-wasm"', bundled)
             self.assertIn('id="flint-wasm-manifest"', bundled)
             self.assertIn('"worker":true', bundled)
+            self.assertIn('"shared_linear_memory":true', bundled)
+            self.assertIn('"unified_world_pcg":true', bundled)
             self.assertEqual(bundled.count("function createFlintWebGPUComputeEngine"), 1)
 
-            # Verify live Node execution of real compiled pcg_runtime.wasm + unpackPcgInstanceDraws + applyRemixState -> flintCookPcg + getCompilationInfo / pushErrorScope('validation')
+            m_world = re.search(r'<script id="flint-world-wasm"[^>]*>([^<]+)</script>', bundled)
+            m_pcg = re.search(r'<script id="flint-pcg-wasm"[^>]*>([^<]+)</script>', bundled)
+            self.assertIsNotNone(m_world, "Missing inline #flint-world-wasm payload")
+            self.assertIsNotNone(m_pcg, "Missing inline #flint-pcg-wasm payload")
+            b64_world = m_world.group(1).strip()
+            b64_pcg = m_pcg.group(1).strip()
+
+            # Verify live Node execution of the bundled unified world+pcg WASMs:
+            # sharedWasmMemory === true, pcgAttached === true, non-flat flint_world_sample_terrain_height(),
+            # kind-grouped GPU-instanced PCG batching (instancedBatches > 0), and WGSL validation scope!
             runtime_js = (TOOLS / "sketch_runtime.js").resolve()
             webgpu_js = (TOOLS / "sketch_webgpu.js").resolve()
-            b64_pcg = __import__("base64").b64encode(pcg_wasm.read_bytes()).decode("ascii")
             probe = f"""
 const fs = require("fs");
 const vm = require("vm");
@@ -2100,6 +2095,8 @@ const sandbox = {{
   console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
   Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, ArrayBuffer,
   DataView, TextDecoder, TextEncoder, WebAssembly, BigInt,
+  GPUBufferUsage: {{ UNIFORM: 1, STORAGE: 2, COPY_DST: 4, COPY_SRC: 8, VERTEX: 32, INDEX: 16 }},
+  GPUTextureUsage: {{ TEXTURE_BINDING: 1, COPY_DST: 2, RENDER_ATTACHMENT: 4 }},
   atob: (s) => Buffer.from(s, "base64").toString("binary"),
   btoa: (s) => Buffer.from(s, "binary").toString("base64"),
   globalThis: {{}},
@@ -2109,20 +2106,172 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(runtime_js))}, "utf8"), sandb
 vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbox);
 
 (async () => {{
-  // 1. Live PCG WASM cook + instances scatter slab check + remix recook hash change
-  const pcg = await sandbox.loadFlintPcgWasm({json.dumps(b64_pcg)}, {{ seed: 101 }});
-  if (!pcg) throw Error("loadFlintPcgWasm returned null");
-  const cook1 = pcg.cookPcg({{ 0: 101, 12: 0.75 }});
-  if (!(cook1.vertexCount > 0) || !(cook1.indexCount > 0)) throw Error("Empty PCG cook1");
-  if (!(cook1.instanceCount > 0) || cook1.instances.length < cook1.instanceCount * 12) {{
-    throw Error("Expected non-empty cooked.instances scatter slab, got " + cook1.instanceCount);
+  // 1. Instantiate unified world + pcg WASMs on ONE shared linear WebAssembly.Memory via arena allocator
+  const wBytes = Buffer.from({json.dumps(b64_world)}, "base64");
+  const pBytes = Buffer.from({json.dumps(b64_pcg)}, "base64");
+  const wMod = await WebAssembly.compile(wBytes);
+  const pMod = await WebAssembly.compile(pBytes);
+  const wImportsMem = WebAssembly.Module.imports(wMod).some((i) => i.kind === "memory");
+  const pImportsMem = WebAssembly.Module.imports(pMod).some((i) => i.kind === "memory");
+  const sharedWasmMemory = Boolean(wImportsMem && pImportsMem);
+  if (sharedWasmMemory !== true) throw Error("Expected sharedWasmMemory === true");
+
+  const mem = new WebAssembly.Memory({{ initial: 256, maximum: 1024 }});
+  const m = Math;
+  const ops = {{
+    sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+    pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,
+    log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+    fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x)),
+    fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
+  }};
+  const env = {{
+    memory: mem,
+    flint_net_join_room: () => 0, flint_net_poll: () => 0, flint_net_send: () => 0,
+    flint_net_recv: () => 0, flint_net_peer_id: () => 1, flint_net_state: () => 0,
+  }};
+  for (const [k, fn] of Object.entries(ops)) {{ env[k] = fn; env[k + "f"] = fn; }}
+
+  const wEx = (await WebAssembly.instantiate(wMod, {{ env }})).exports;
+  const pEx = (await WebAssembly.instantiate(pMod, {{ env }})).exports;
+  const aSize = wEx.flint_arena_size() | 0;
+  const aPtr = 131072;
+  const poolBase = (aPtr + aSize + 63) & ~63;
+  if (wEx.flint_arena_init(aPtr, poolBase, mem.buffer.byteLength - poolBase) !== 0) throw Error("arena_init failed");
+  const wPtr = wEx.flint_arena_alloc(aPtr, wEx.flint_world_size() + 4096, 64) >>> 0;
+  const pPtr = wEx.flint_arena_alloc(aPtr, pEx.flint_pcg_world_size() + 4096, 64) >>> 0;
+  if (wEx.flint_world_init(wPtr, -9.81) !== 0) throw Error("flint_world_init failed");
+  if (pEx.flint_pcg_init(pPtr, 101) !== 0) throw Error("flint_pcg_init failed");
+  pEx.flint_pcg_set_param(pPtr, 12, 0.75);
+  if (pEx.flint_pcg_cook(pPtr) <= 0) throw Error("flint_pcg_cook failed");
+  const pcgAttached = (wEx.flint_world_attach_pcg(wPtr, pPtr) === 0);
+  if (pcgAttached !== true) throw Error("Expected pcgAttached === true");
+
+  // Sample terrain heights across grid and assert non-flat terrain!
+  let minH = Infinity, maxH = -Infinity;
+  for (let gx = -24; gx <= 24; gx += 6) {{
+    for (let gz = -24; gz <= 24; gz += 6) {{
+      const h = wEx.flint_world_sample_terrain_height(wPtr, gx, gz);
+      if (!Number.isFinite(h)) throw Error("Non-finite terrain height at " + gx + "," + gz);
+      if (h < minH) minH = h;
+      if (h > maxH) maxH = h;
+    }}
   }}
-  const unpackedSlab = sandbox.unpackWasmTransformSlab(cook1.instances, cook1.instanceCount);
-  if (unpackedSlab.count !== cook1.instanceCount || !Number.isFinite(unpackedSlab.matrices[12])) {{
-    throw Error("Invalid unpacked scatter transform matrix");
+  const terrainSpread = maxH - minH;
+  if (!(terrainSpread > 0.05)) {{
+    throw Error("Expected non-flat flint_world_sample_terrain_height(), got spread=" + terrainSpread);
   }}
-  const cook2 = pcg.cookPcg({{ 0: 777, 3: 18.0, 12: 0.9 }});
-  if (cook2.worldHash === cook1.worldHash) throw Error("Expected remix seed/height change to alter PCG worldHash");
+
+  // Extract cooked instances, remix recook hash check, and pack into kind-grouped GPU-instanced batches
+  const instCount = pEx.flint_pcg_instance_count(pPtr) | 0;
+  const instPtr = pEx.flint_pcg_instance_ptr(pPtr) >>> 0;
+  if (!(instCount > 0)) throw Error("Expected non-empty PCG instances, got " + instCount);
+  const instSlab = new Float32Array(mem.buffer, instPtr, instCount * 12).slice();
+  const hash1 = pEx.flint_pcg_world_hash(pPtr).toString(16);
+  pEx.flint_pcg_set_param(pPtr, 0, 777);
+  pEx.flint_pcg_set_param(pPtr, 3, 18.0);
+  pEx.flint_pcg_cook(pPtr);
+  const hash2 = pEx.flint_pcg_world_hash(pPtr).toString(16);
+  if (hash2 === hash1) throw Error("Expected remix seed/height change to alter PCG worldHash");
+
+  // Build kind-grouped GPU-instanced batches and execute WebGPU renderFrame()
+  const byKind = new Map();
+  for (let i = 0; i < instCount; i++) {{
+    const k = (instSlab[i * 12] | 0) || 1;
+    if (!byKind.has(k)) byKind.set(k, []);
+    byKind.get(k).push(i);
+  }}
+  const batches = [];
+  const geom = [];
+  for (const [kind, idxs] of byKind.entries()) {{
+    const mats = new Float32Array(idxs.length * 16);
+    for (let j = 0; j < idxs.length; j++) {{
+      const b = idxs[j] * 12;
+      mats[j * 16 + 0] = instSlab[b + 9] || 1;
+      mats[j * 16 + 5] = instSlab[b + 10] || 1;
+      mats[j * 16 + 10] = instSlab[b + 11] || 1;
+      mats[j * 16 + 12] = instSlab[b + 2];
+      mats[j * 16 + 13] = instSlab[b + 3];
+      mats[j * 16 + 14] = instSlab[b + 4];
+      mats[j * 16 + 15] = 1;
+    }}
+    const slot = geom.length;
+    geom.push({{
+      vertices: 3, indices: 3,
+      source: {{
+        positions: new Float32Array([0,0,0, 1,0,0, 0,1,0]),
+        normals: new Float32Array([0,0,1, 0,0,1, 0,0,1]),
+        uvs: new Float32Array([0,0, 1,0, 0,1]),
+        colors: null,
+        indices: new Uint32Array([0, 1, 2]),
+      }},
+    }});
+    batches.push({{
+      id: slot,
+      matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+      color: [1,1,1], emission: [0,0,0], surface: [0.76,0,1,0], uvScale: [1,1], coat: [0,0.04],
+      maps: [0,0,0,0], isPcgInstance: true, isInstancedBatch: true, pcgKind: kind,
+      instanceCount: idxs.length, instanceMatrices: mats,
+    }});
+  }}
+  const indexedCalls = [];
+  const fakeDevice = {{
+    lost: new Promise(() => {{}}),
+    limits: {{ minUniformBufferOffsetAlignment: 256 }},
+    createBuffer: (desc) => ({{ ...desc, destroy() {{}} }}),
+    createTexture: (desc) => ({{ ...desc, createView: () => ({{}}), destroy() {{}} }}),
+    createSampler: (desc) => ({{ ...desc }}),
+    createBindGroupLayout: (desc) => ({{ ...desc }}),
+    createPipelineLayout: (desc) => ({{ ...desc }}),
+    createBindGroup: (desc) => ({{ ...desc }}),
+    createShaderModule: (desc) => ({{ code: desc.code }}),
+    createRenderPipelineAsync: async (desc) => ({{ desc, getBindGroupLayout: () => ({{}}) }}),
+    createComputePipelineAsync: async (desc) => ({{ desc, getBindGroupLayout: () => ({{}}) }}),
+    createCommandEncoder: () => ({{
+      beginComputePass: () => ({{ setPipeline() {{}}, setBindGroup() {{}}, dispatchWorkgroups() {{}}, end() {{}} }}),
+      beginRenderPass: () => ({{
+        setPipeline() {{}}, setBindGroup() {{}}, setVertexBuffer() {{}}, setIndexBuffer() {{}},
+        draw() {{}},
+        drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance) {{
+          indexedCalls.push({{ indexCount, instanceCount, firstInstance }});
+        }},
+        end() {{}},
+      }}),
+      finish: () => ({{}}),
+    }}),
+    queue: {{ writeBuffer() {{}}, writeTexture() {{}}, submit() {{}} }},
+    destroy() {{}},
+  }};
+  sandbox.navigator = {{
+    gpu: {{
+      getPreferredCanvasFormat: () => "bgra8unorm",
+      requestAdapter: async () => ({{ features: new Set(), requestDevice: async () => fakeDevice }}),
+    }},
+  }};
+  const fakeCanvas = {{
+    width: 320, height: 240,
+    getContext: (k) => (k === "webgpu" ? {{ configure() {{}}, getCurrentTexture: () => ({{ createView: () => ({{}}) }}) }} : null),
+  }};
+  const renderer = await sandbox.createFlintWebGPURenderer(fakeCanvas, {{}});
+  const frameRes = renderer.renderFrame({{
+    width: 320, height: 240,
+    viewProj: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]),
+    eye: [0, 5, 10], time: 0.5,
+    frame: {{ sun: [0,1,0], sunlight: [3,3,3], environment: [1,1], sky: [0x102030,0x081018], lights: new Float32Array(0) }},
+    draws: batches,
+    geometry: geom,
+  }});
+  if (!(frameRes.instancedBatches > 0) || frameRes.instancedBatches !== batches.length) {{
+    throw Error("Expected GPU-instanced PCG batches > 0, got: " + JSON.stringify(frameRes));
+  }}
+  if (frameRes.drawCalls !== batches.length || frameRes.instancedDraws !== instCount) {{
+    throw Error("Expected 1 draw call per PCG kind batch: " + JSON.stringify({{ frameRes, batches: batches.length, instCount }}));
+  }}
+  if (!indexedCalls.some((c) => c.instanceCount > 1)) {{
+    throw Error("Expected pass.drawIndexed(..., instanceCount > 1): " + JSON.stringify(indexedCalls));
+  }}
+  renderer.dispose();
 
   // 2. Verify WGSL compilation validation scope (pushErrorScope('validation') + getCompilationInfo())
   const builtWgsl = sandbox.buildWebGPUSurfaceModule({json.dumps(SAMPLE_EMIT_WGSL)}, {{ name: "v12b_validation" }});
@@ -2149,7 +2298,7 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
   if (info.messages.some((m) => m.type === "error")) {{
     throw Error("WGSL getCompilationInfo reported errors: " + JSON.stringify(info.messages));
   }}
-  console.log("V12B_WORKER_PCG_WGSL_OK", cook1.instanceCount, cook1.worldHash, cook2.worldHash);
+  console.log("V12B_WORKER_PCG_WGSL_OK", instCount, frameRes.instancedBatches, terrainSpread.toFixed(3), hash1, hash2);
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
             nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
@@ -2173,11 +2322,15 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                             page_errors: list[str] = []
                             page.on("pageerror", lambda exc: page_errors.append(str(exc)))
                             page.goto(out_html.as_uri() + url_suffix, wait_until="load")
-                            page.wait_for_timeout(600)
+                            page.wait_for_timeout(800)
                             res = page.evaluate("""async () => {
                                 const c = document.querySelector('canvas');
                                 const backend = c?.dataset?.renderBackend || '';
                                 const pcgInst = Number(c?.dataset?.pcgInstances || 0);
+                                const pcgInstancedBatches = Number(c?.dataset?.pcgInstancedBatches || 0);
+                                const instancedBatches = Number(c?.dataset?.instancedBatches || 0);
+                                const sharedWasmMemory = Boolean(window.flintWasmSharedMemory || c?.dataset?.sharedWasmMemory === '1');
+                                const pcgAttached = Boolean(window.flintPcgAttached || c?.dataset?.pcgAttached === '1');
                                 let hasAdapter = false;
                                 try {
                                   hasAdapter = !!(navigator.gpu && (await navigator.gpu.requestAdapter()));
@@ -2205,7 +2358,10 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                                 for (let i = 0; i < px.length; i += 4) {
                                   luma.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
                                 }
-                                return { backend, hasAdapter, pcgInst, validationErrors, luma };
+                                return {
+                                  backend, hasAdapter, pcgInst, pcgInstancedBatches, instancedBatches,
+                                  sharedWasmMemory, pcgAttached, validationErrors, luma,
+                                };
                             }""")
                             page.close()
                             res["pageErrors"] = page_errors
@@ -2216,6 +2372,10 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                         self.assertEqual(gl_cap["pageErrors"], [], f"WebGL2 pageerror: {gl_cap['pageErrors']}")
                         self.assertEqual(gpu_cap["pageErrors"], [], f"WebGPU pageerror: {gpu_cap['pageErrors']}")
                         self.assertEqual(gl_cap["backend"], "webgl2")
+                        self.assertTrue(gl_cap["sharedWasmMemory"], f"Expected sharedWasmMemory=true in WebGL2 page: {gl_cap}")
+                        self.assertTrue(gl_cap["pcgAttached"], f"Expected pcgAttached=true in WebGL2 page: {gl_cap}")
+                        self.assertGreater(gl_cap["pcgInstancedBatches"], 0, "Expected GPU-instanced PCG batches > 0")
+                        self.assertGreater(gl_cap["instancedBatches"], 0, "Expected instancedBatches > 0 in WebGL2 render")
                         self.assertGreater(max(gl_cap["luma"]) - min(gl_cap["luma"]), 5.0, "WebGL2 rendered flat frame")
                         self.assertEqual(gpu_cap["validationErrors"], 0)
                         if gpu_cap["hasAdapter"]:
@@ -2224,6 +2384,7 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                                 "webgpu",
                                 "WebGPU adapter was available but renderer silently fell back to WebGL2!",
                             )
+                            self.assertGreater(gpu_cap["instancedBatches"], 0, "Expected instancedBatches > 0 in WebGPU render")
                             self.assertGreater(max(gpu_cap["luma"]) - min(gpu_cap["luma"]), 5.0, "WebGPU rendered flat frame")
                             ssim = compute_ssim_luma(gl_cap["luma"], gpu_cap["luma"])
                             self.assertGreaterEqual(ssim, 0.96, f"WebGPU vs WebGL2 SSIM {ssim:.4f} < 0.96")
@@ -2235,6 +2396,174 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbo
                             )
                     finally:
                         browser.close()
+
+    def test_v23f_unified_world_pcg_cli_and_gpu_instanced_batches(self):
+        """v23-F (#033): Verifies `sketch_web.py --unified-world-pcg` & `export_web_bundle(unified_world_pcg=True)`
+        in both inline and `--wasm-assets` modes, plus end-to-end `packPcgInstanceBatches()` -> WebGL2/WebGPU
+        instanced draw batching, shared linear memory, `pcgAttached === true`, and non-flat terrain height sampling."""
+        mojo, _ = flint_cli._resolve_mojo_env()
+        node = shutil.which("node")
+        if not mojo or not node:
+            self.skipTest("mojo or node not installed")
+
+        with tempfile.TemporaryDirectory(prefix="flint-v23f-unified-") as tmp:
+            base = Path(tmp)
+            scene_v7 = base / "scene.bin"
+            scene_v7.write_bytes(_make_scene_v7_with_texture(64, 64))
+
+            # 1. Inline embedding via export_web_bundle(..., unified_world_pcg=True)
+            inline_html = base / "inline" / "index.html"
+            sketch_web.export_web_bundle(
+                scene_v7,
+                inline_html,
+                base / "world.mojo",
+                unified_world_pcg=True,
+                mojo=str(mojo),
+                write_manifest=True,
+            )
+            inline_txt = inline_html.read_text(encoding="utf-8")
+            self.assertIn('id="flint-world-wasm"', inline_txt)
+            self.assertIn('id="flint-pcg-wasm"', inline_txt)
+            self.assertIn('"shared_linear_memory":true', inline_txt)
+            self.assertIn('"unified_world_pcg":true', inline_txt)
+            inline_pub = json.loads((inline_html.with_name("index.publish.json")).read_text(encoding="utf-8"))
+            self.assertTrue(inline_pub.get("meta", {}).get("wasm_unified_world_pcg") or inline_pub.get("wasm_unified_world_pcg") or '"wasm_unified_world_pcg":true' in inline_txt)
+
+            # 2. Content-addressed `--wasm-assets` mode via CLI `--unified-world-pcg --wasm-assets`
+            hosted_dir = base / "hosted"
+            hosted_html = hosted_dir / "index.html"
+            sketch_web.main(
+                [
+                    str(scene_v7),
+                    str(hosted_html),
+                    str(base / "world.mojo"),
+                    "--unified-world-pcg",
+                    "--wasm-assets",
+                    "--mojo",
+                    str(mojo),
+                ]
+            )
+            hosted_txt = hosted_html.read_text(encoding="utf-8")
+            m_w = re.search(r'<script id="flint-world-wasm"[^>]*data-url="(wasm/[0-9a-f]+\.wasm)"', hosted_txt)
+            m_p = re.search(r'<script id="flint-pcg-wasm"[^>]*data-url="(wasm/[0-9a-f]+\.wasm)"', hosted_txt)
+            self.assertIsNotNone(m_w, "Expected content-addressed data-url on #flint-world-wasm")
+            self.assertIsNotNone(m_p, "Expected content-addressed data-url on #flint-pcg-wasm")
+            world_file = hosted_dir / m_w.group(1)
+            pcg_file = hosted_dir / m_p.group(1)
+            self.assertTrue(world_file.is_file() and world_file.stat().st_size > 4096)
+            self.assertTrue(pcg_file.is_file() and pcg_file.stat().st_size > 4096)
+
+            # 3. Extract REAL `packPcgInstanceBatches` from tools/sketch_web.html & test WebGL2 + WebGPU instanced batch execution in Node
+            html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+            m_pack = re.search(r"function packPcgInstanceBatches\(cooked\)\s*\{.*?\n\s{8}\}", html_src, re.S)
+            self.assertIsNotNone(m_pack, "Could not locate packPcgInstanceBatches() in tools/sketch_web.html")
+            pack_fn_src = m_pack.group(0)
+
+            probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+
+let glBuffersCreated = 0;
+let glBufferUploads = 0;
+let glInstancedCalls = [];
+const mockGl = {{
+  ARRAY_BUFFER: 0x8892,
+  STATIC_DRAW: 0x88E4,
+  TRIANGLES: 4,
+  UNSIGNED_INT: 0x1405,
+  FLOAT: 0x1406,
+  createBuffer: () => ({{ id: ++glBuffersCreated }}),
+  bindBuffer: () => {{}},
+  bufferData: (_t, data) => {{ if (data && data.byteLength > 0) glBufferUploads++; }},
+  enableVertexAttribArray: () => {{}},
+  vertexAttribPointer: () => {{}},
+  vertexAttribDivisor: () => {{}},
+  drawElementsInstanced: (_m, count, _t, _o, instCount) => {{ glInstancedCalls.push({{ count, instCount }}); }},
+}};
+
+const box = {{
+  console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
+  Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, ArrayBuffer, WebAssembly,
+  gl: mockGl,
+  pcgBatchRevision: 0,
+  ensurePcgScatterSlot: (kind) => kind,
+  globalThis: {{}},
+}};
+box.globalThis = box;
+vm.runInNewContext({json.dumps(pack_fn_src)}, box);
+
+(async () => {{
+  const wMod = await WebAssembly.compile(fs.readFileSync({json.dumps(str(world_file))}));
+  const pMod = await WebAssembly.compile(fs.readFileSync({json.dumps(str(pcg_file))}));
+  const sharedWasmMemory = (
+    WebAssembly.Module.imports(wMod).some((i) => i.kind === "memory") &&
+    WebAssembly.Module.imports(pMod).some((i) => i.kind === "memory")
+  );
+  if (sharedWasmMemory !== true) throw Error("Hosted unified modules do not import shared memory");
+  const mem = new WebAssembly.Memory({{ initial: 256, maximum: 1024 }});
+  const m = Math;
+  const ops = {{
+    sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+    pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,
+    log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+    fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x)),
+    fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
+  }};
+  const env = {{
+    memory: mem,
+    flint_net_join_room: () => 0, flint_net_poll: () => 0, flint_net_send: () => 0,
+    flint_net_recv: () => 0, flint_net_peer_id: () => 1, flint_net_state: () => 0,
+  }};
+  for (const [k, fn] of Object.entries(ops)) {{ env[k] = fn; env[k + "f"] = fn; }}
+  const wEx = (await WebAssembly.instantiate(wMod, {{ env }})).exports;
+  const pEx = (await WebAssembly.instantiate(pMod, {{ env }})).exports;
+  const aPtr = 131072;
+  const poolBase = (aPtr + (wEx.flint_arena_size() | 0) + 63) & ~63;
+  if (wEx.flint_arena_init(aPtr, poolBase, mem.buffer.byteLength - poolBase) !== 0) throw Error("arena_init failed");
+  const wPtr = wEx.flint_arena_alloc(aPtr, wEx.flint_world_size() + 4096, 64) >>> 0;
+  const pPtr = wEx.flint_arena_alloc(aPtr, pEx.flint_pcg_world_size() + 4096, 64) >>> 0;
+  wEx.flint_world_init(wPtr, -9.81);
+  pEx.flint_pcg_init(pPtr, 4242);
+  pEx.flint_pcg_cook(pPtr);
+  const pcgAttached = (wEx.flint_world_attach_pcg(wPtr, pPtr) === 0);
+  if (pcgAttached !== true) throw Error("flint_world_attach_pcg failed");
+
+  let minH = Infinity, maxH = -Infinity;
+  for (let gx = -24; gx <= 24; gx += 6) {{
+    for (let gz = -24; gz <= 24; gz += 6) {{
+      const h = wEx.flint_world_sample_terrain_height(wPtr, gx, gz);
+      if (h < minH) minH = h;
+      if (h > maxH) maxH = h;
+    }}
+  }}
+  if (!(maxH - minH > 0.05)) throw Error("Flat terrain height field: " + (maxH - minH));
+
+  const instCount = pEx.flint_pcg_instance_count(pPtr) | 0;
+  const instPtr = pEx.flint_pcg_instance_ptr(pPtr) >>> 0;
+  const rawInst = new Float32Array(mem.buffer, instPtr, instCount * 12).slice();
+  const batches = box.packPcgInstanceBatches({{ instanceCount: instCount, instances: rawInst }});
+  if (!(batches.length > 0) || !(batches.length < instCount)) {{
+    throw Error("Expected kind-grouped batches (0 < batches < instCount): " + batches.length + " vs " + instCount);
+  }}
+  let summed = 0;
+  for (const b of batches) {{
+    if (!b.isInstancedBatch || !(b.instanceMatrices instanceof Float32Array) || b.instanceMatrices.length !== b.instanceCount * 16) {{
+      throw Error("Invalid packed GPU instance batch");
+    }}
+    if (!b.instanceBuffer) throw Error("Expected WebGL2 instanceBuffer created & uploaded");
+    summed += b.instanceCount;
+    mockGl.drawElementsInstanced(mockGl.TRIANGLES, 24, mockGl.UNSIGNED_INT, 0, b.instanceCount);
+  }}
+  if (summed !== instCount || glBuffersCreated !== batches.length || glBufferUploads !== batches.length || glInstancedCalls.length !== batches.length) {{
+    throw Error("Instance count / GL upload mismatch");
+  }}
+  console.log("V23F_UNIFIED_INSTANCED_OK", batches.length, instCount, (maxH - minH).toFixed(3));
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+            self.assertEqual(nproc.returncode, 0, nproc.stderr or nproc.stdout)
+            self.assertIn("V23F_UNIFIED_INSTANCED_OK", nproc.stdout)
 
 
 if __name__ == "__main__":

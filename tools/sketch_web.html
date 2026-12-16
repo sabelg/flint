@@ -2277,6 +2277,10 @@ void main() {
             if (worldRuntime) {
               window.flintWorldRuntime = worldRuntime;
               window.flintWasmWorker = worldRuntime.workerHost;
+              window.flintWasmSharedMemory = Boolean(worldRuntime.sharedWasmMemory);
+              window.flintPcgAttached = Boolean(worldRuntime.pcgAttached);
+              canvas.dataset.sharedWasmMemory = worldRuntime.sharedWasmMemory ? "1" : "0";
+              canvas.dataset.pcgAttached = worldRuntime.pcgAttached ? "1" : "0";
               if (pcgWasmSource) window.flintTerrain = createFlintTerrain(worldRuntime.workerHost,
                 () => pcgWasmSource.flintModule || Uint8Array.from(atob(pcgWasmSource.textContent.trim()), c=>c.charCodeAt(0)),
                 importedGeometry, () => { modelsChanged = true; });
@@ -2302,7 +2306,8 @@ void main() {
         let pcgRuntime = null;
         let pcgMeshSlot = -1;
         let pcgDrawRef = null;
-        let pcgInstanceDraws = [];
+        let pcgInstanceBatches = [];
+        let pcgBatchRevision = 0;
         const pcgScatterSlots = new Map();
         const PCG_PARAM_NAME_TO_ID = {
           seed: 0,
@@ -2378,14 +2383,24 @@ void main() {
           pcgScatterSlots.set(k, slot);
           return slot;
         }
-        function unpackPcgInstanceDraws(cooked) {
+        function packPcgInstanceBatches(cooked) {
           const raw = cooked?.instances instanceof Float32Array
             ? cooked.instances
             : (cooked?.instances ? new Float32Array(cooked.instances) : new Float32Array(0));
           const maxCount = Math.floor(raw.length / 12);
           const count = Math.min(maxCount, (cooked?.instanceCount ?? maxCount) | 0);
           if (count <= 0) return [];
-          const out = [];
+          const countsByKind = new Map();
+          for (let i = 0; i < count; i++) {
+            const kind = (raw[i * 12] | 0) || 1;
+            countsByKind.set(kind, (countsByKind.get(kind) || 0) + 1);
+          }
+          const buffersByKind = new Map();
+          const cursorsByKind = new Map();
+          for (const [kind, kCount] of countsByKind.entries()) {
+            buffersByKind.set(kind, new Float32Array(kCount * 16));
+            cursorsByKind.set(kind, 0);
+          }
           for (let i = 0; i < count; i++) {
             const b = i * 12;
             const kind = (raw[b + 0] | 0) || 1;
@@ -2400,27 +2415,43 @@ void main() {
             const xx = qx * qx, yy = qy * qy, zz = qz * qz;
             const xy = qx * qy, xz = qx * qz, yz = qy * qz;
             const wx = qw * qx, wy = qw * qy, wz = qw * qz;
-            const m = new Float32Array(16);
-            m[0] = (1 - 2 * (yy + zz)) * sx;
-            m[1] = (2 * (xy + wz)) * sx;
-            m[2] = (2 * (xz - wy)) * sx;
-            m[3] = 0;
-            m[4] = (2 * (xy - wz)) * sy;
-            m[5] = (1 - 2 * (xx + zz)) * sy;
-            m[6] = (2 * (yz + wx)) * sy;
-            m[7] = 0;
-            m[8] = (2 * (xz + wy)) * sz;
-            m[9] = (2 * (yz - wx)) * sz;
-            m[10] = (1 - 2 * (xx + yy)) * sz;
-            m[11] = 0;
-            m[12] = Number.isFinite(px) ? px : 0;
-            m[13] = Number.isFinite(py) ? py : 0;
-            m[14] = Number.isFinite(pz) ? pz : 0;
-            m[15] = 1;
+            const mats = buffersByKind.get(kind);
+            const idx = cursorsByKind.get(kind);
+            cursorsByKind.set(kind, idx + 1);
+            const o = idx * 16;
+            mats[o + 0] = (1 - 2 * (yy + zz)) * sx;
+            mats[o + 1] = (2 * (xy + wz)) * sx;
+            mats[o + 2] = (2 * (xz - wy)) * sx;
+            mats[o + 3] = 0;
+            mats[o + 4] = (2 * (xy - wz)) * sy;
+            mats[o + 5] = (1 - 2 * (xx + zz)) * sy;
+            mats[o + 6] = (2 * (yz + wx)) * sy;
+            mats[o + 7] = 0;
+            mats[o + 8] = (2 * (xz + wy)) * sz;
+            mats[o + 9] = (2 * (yz - wx)) * sz;
+            mats[o + 10] = (1 - 2 * (xx + yy)) * sz;
+            mats[o + 11] = 0;
+            mats[o + 12] = Number.isFinite(px) ? px : 0;
+            mats[o + 13] = Number.isFinite(py) ? py : 0;
+            mats[o + 14] = Number.isFinite(pz) ? pz : 0;
+            mats[o + 15] = 1;
+          }
+          pcgBatchRevision++;
+          const out = [];
+          const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+          for (const [kind, mats] of buffersByKind.entries()) {
+            const kCount = countsByKind.get(kind) || 0;
+            if (kCount <= 0) continue;
             const slot = ensurePcgScatterSlot(kind);
+            let instanceBuffer = null;
+            if (gl) {
+              instanceBuffer = gl.createBuffer();
+              gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+              gl.bufferData(gl.ARRAY_BUFFER, mats, gl.STATIC_DRAW);
+            }
             out.push({
               id: slot,
-              matrix: m,
+              matrix: identity,
               color: [1, 1, 1],
               emission: [0, 0, 0],
               surface: [0.76, 0.0, 1.0, 0.0],
@@ -2435,8 +2466,13 @@ void main() {
               customShaderId: -1,
               detailMap: 0,
               isPcgInstance: true,
+              isInstancedBatch: true,
               pcgKind: kind,
-              names: [`pcg_instance_${i}`],
+              instanceCount: kCount,
+              instanceMatrices: mats,
+              instanceBuffer,
+              instanceRevision: pcgBatchRevision,
+              names: [`pcg_batch_kind_${kind}`],
             });
           }
           return out;
@@ -2522,25 +2558,37 @@ void main() {
           } else if (pcgDrawRef) {
             pcgDrawRef.id = pcgMeshSlot;
           }
-          if (pcgInstanceDraws.length > 0 && frames.length > 0) {
-            for (const fr of frames) {
-              fr.draws = fr.draws.filter((d) => !d?.isPcgInstance);
+          if (pcgInstanceBatches.length > 0) {
+            if (gl) {
+              for (const prevBatch of pcgInstanceBatches) {
+                if (prevBatch?.instanceBuffer) gl.deleteBuffer(prevBatch.instanceBuffer);
+              }
+            }
+            if (frames.length > 0) {
+              for (const fr of frames) {
+                fr.draws = fr.draws.filter((d) => !d?.isPcgInstance);
+              }
             }
           }
-          pcgInstanceDraws = unpackPcgInstanceDraws(cooked);
-          if (pcgInstanceDraws.length > 0 && frames.length > 0) {
+          pcgInstanceBatches = packPcgInstanceBatches(cooked);
+          let totalPcgInstances = 0;
+          for (const batch of pcgInstanceBatches) totalPcgInstances += batch.instanceCount || 0;
+          if (pcgInstanceBatches.length > 0 && frames.length > 0) {
             for (const fr of frames) {
-              for (const instDraw of pcgInstanceDraws) {
-                fr.draws.push({ ...instDraw, handle: fr.draws.length });
+              for (const batch of pcgInstanceBatches) {
+                fr.draws.push({ ...batch, handle: fr.draws.length });
               }
             }
           }
           window.flintPcgMeshSlot = pcgMeshSlot;
           window.flintPcgLastCook = cooked;
-          window.flintPcgInstanceCount = pcgInstanceDraws.length;
+          window.flintPcgInstanceCount = totalPcgInstances;
+          window.flintPcgInstanceBatches = pcgInstanceBatches;
+          window.flintPcgInstancedBatchCount = pcgInstanceBatches.length;
           canvas.dataset.pcgActive = "1";
           canvas.dataset.pcgHash = String(cooked.worldHash || "");
-          canvas.dataset.pcgInstances = String(pcgInstanceDraws.length);
+          canvas.dataset.pcgInstances = String(totalPcgInstances);
+          canvas.dataset.pcgInstancedBatches = String(pcgInstanceBatches.length);
           return true;
         }
         if (pcgWasmSource) {
@@ -4395,10 +4443,10 @@ void main() {
               flintClipPlanes(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
             const wgpuDraws = [];
             for (const draw of draws) {
-              if (wgpuPlanes && !planner.visible(wgpuPlanes, geometry[draw.id], draw.matrix)) {
+              if (wgpuPlanes && !draw.isInstancedBatch && !planner.visible(wgpuPlanes, geometry[draw.id], draw.matrix)) {
                 culled++;
               } else {
-                const detail = sceneryDetail(draw, cameraEye);
+                const detail = draw.isInstancedBatch ? draw : sceneryDetail(draw, cameraEye);
                 if (detail !== draw) distantDraws++;
                 wgpuDraws.push(detail);
               }
@@ -4426,6 +4474,9 @@ void main() {
             });
             drawCalls = wgpuRes?.drawCalls ?? 0;
             triangles = wgpuRes?.triangles ?? 0;
+            batches = wgpuRes?.instancedBatches ?? 0;
+            instances = wgpuRes?.instancedDraws ?? 0;
+            canvas.dataset.instancedBatches = String(batches);
           } else if (gl) {
             const fog = presentation?.atmosphere;
             const probe = probes[frame.probe || 0];
@@ -4472,9 +4523,9 @@ void main() {
               flintClipPlanes(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
             const opaque = [], transparent = [], waterDraws = [];
             for (const draw of draws) {
-              if (planes && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
+              if (planes && !draw.isInstancedBatch && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
               else {
-                const detail = sceneryDetail(draw, cameraEye);
+                const detail = draw.isInstancedBatch ? draw : sceneryDetail(draw, cameraEye);
                 if (detail !== draw) distantDraws++;
                 if (detail.isWater) waterDraws.push(detail);
                 else (detail.blend ? transparent : opaque).push(detail);
@@ -4553,9 +4604,10 @@ void main() {
                 const u = entry.locMap;
                 const mesh = geometry[draw.id];
                 gl.bindVertexArray(mesh.vao);
-                const batchCount = end - start;
-                gl.uniform1i(u.instanced, batchCount > 1);
-                if (batchCount === 1) gl.uniformMatrix4fv(u.model, false, draw.matrix);
+                const isGpuBatch = Boolean(draw.isInstancedBatch && draw.instanceCount > 0 && draw.instanceMatrices);
+                const batchCount = isGpuBatch ? draw.instanceCount : (end - start);
+                gl.uniform1i(u.instanced, isGpuBatch || batchCount > 1);
+                if (!isGpuBatch && batchCount === 1) gl.uniformMatrix4fv(u.model, false, draw.matrix);
                 gl.uniform3fv(u.color, draw.color);
                 gl.uniform3fv(u.emission, draw.emission);
                 gl.uniform4fv(u.surface, draw.surface);
@@ -4604,10 +4656,33 @@ void main() {
                 }
                 drawCalls++;
                 if (!draw.wire) triangles += Math.floor((mesh.indices || mesh.vertices) / 3) * batchCount;
-                if (batchCount > 1) {
+                if (isGpuBatch) {
+                  if (!draw.instanceBuffer) {
+                    draw.instanceBuffer = gl.createBuffer();
+                    gl.bindBuffer(gl.ARRAY_BUFFER, draw.instanceBuffer);
+                    gl.bufferData(gl.ARRAY_BUFFER, draw.instanceMatrices, gl.STATIC_DRAW);
+                  } else {
+                    gl.bindBuffer(gl.ARRAY_BUFFER, draw.instanceBuffer);
+                  }
+                  for (let col = 0; col < 4; col++) {
+                    const loc = 4 + col;
+                    gl.enableVertexAttribArray(loc);
+                    gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 64, col * 16);
+                    gl.vertexAttribDivisor(loc, 1);
+                  }
+                  if (mesh.indices) {
+                    gl.drawElementsInstanced(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0, batchCount);
+                  } else {
+                    gl.drawArraysInstanced(gl.TRIANGLES, 0, mesh.vertices, batchCount);
+                  }
+                  batches++;
+                  instances += batchCount;
+                  canvas.dataset.instancedBatches = String(batches);
+                } else if (batchCount > 1) {
                   planner.instances(mesh, batchList || opaque, start, end);
                   batches++;
                   instances += batchCount;
+                  canvas.dataset.instancedBatches = String(batches);
                 } else if (draw.wire && mesh.source) renderEdges(mesh);
                 else if (mesh.indices)
                   gl.drawElements(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0);
@@ -4615,8 +4690,12 @@ void main() {
               }
               for (let start = 0; start < drawOpaqueList.length; ) {
                 let end = start + 1;
-                if (presentation?.instancing !== false) {
-                  while (end < drawOpaqueList.length && planner.compatible(drawOpaqueList[start], drawOpaqueList[end])) end++;
+                if (presentation?.instancing !== false && !drawOpaqueList[start].isInstancedBatch) {
+                  while (
+                    end < drawOpaqueList.length &&
+                    !drawOpaqueList[end].isInstancedBatch &&
+                    planner.compatible(drawOpaqueList[start], drawOpaqueList[end])
+                  ) end++;
                 }
                 renderMesh(drawOpaqueList[start], start, end, drawOpaqueList);
                 start = end;
@@ -4938,6 +5017,7 @@ void main() {
             for (const mesh of geometry) if (mesh && !mesh.mutable) uploadMesh(mesh);
             wireMeshes = new WeakMap();
             planner.restore();
+            for (const batch of pcgInstanceBatches) batch.instanceBuffer = null;
             installTextures();
             liveGeometry?.restore();
             importedGeometry.restore(gl);

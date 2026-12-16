@@ -2330,6 +2330,116 @@ def _stage_project_assets_and_packages(
     return (staged_assets, staged_packages)
 
 
+_ANDROID_EXPORT_RE = re.compile(r"""@export\s*\(\s*["']flint_android_main["']\s*\)""")
+_IOS_APP_MAIN_RE = re.compile(r"\brun_ios_application_main\b")
+_MAIN_RAISES_RE = re.compile(r"^\s*def\s+main\s*\([^)]*\)\s*raises\b", re.MULTILINE)
+
+
+def _resolve_mobile_entry_import(proj: Path, entry_path: Path) -> Tuple[Optional[Path], str]:
+    """Resolves `(extra_include_dir, dotted_module_name)` to import `main` from `entry_path` (#032)."""
+    ep = entry_path.resolve()
+    src_dir = (proj / "src").resolve()
+    try:
+        rel = ep.relative_to(src_dir)
+        parts = list(rel.parent.parts) if rel.name == "__init__.mojo" else list(rel.with_suffix("").parts)
+        if parts and all(_VALID_MOJO_IDENT_RE.match(seg) for seg in parts):
+            return (None, ".".join(parts))
+    except ValueError:
+        pass
+    stem = ep.stem
+    if _VALID_MOJO_IDENT_RE.match(stem):
+        return (ep.parent, stem)
+    return (ep.parent, _sanitize_mojo_ident(stem))
+
+
+def _generate_android_entry_shim(
+    entry_path: Path,
+    staging_dir: Path,
+    project_dir: Path,
+) -> Tuple[Path, bool, Optional[Path]]:
+    """Generates a Pure-Mojo Android NDK bootstrap shim (`@export("flint_android_main")` +
+    `ANativeActivity_onCreate` bridge via `flint.platform.android_window`) wrapping standard
+    `def main():` user projects, skipping only if the user source already defines
+    `@export("flint_android_main")` (#032)."""
+    if not entry_path.is_file():
+        return (entry_path, False, None)
+    src_text = entry_path.read_text(encoding="utf-8", errors="ignore")
+    if _ANDROID_EXPORT_RE.search(src_text):
+        return (entry_path, False, None)
+    extra_inc, user_mod = _resolve_mobile_entry_import(project_dir, entry_path)
+    main_raises = bool(_MAIN_RAISES_RE.search(src_text))
+    call_block = (
+        "    try:\n        _flint_user_main()\n    except:\n        pass"
+        if main_raises
+        else "    _flint_user_main()"
+    )
+    shim_source = (
+        '"""Auto-generated Pure-Mojo Android NDK bootstrap shim (`flint_android_entry_shim.mojo`, #032)."""\n'
+        "from flint.platform.android_window import ANativeActivity_onCreate, register_android_main_entry\n"
+        f"from {user_mod} import main as _flint_user_main\n"
+        "\n\n"
+        "def _flint_android_fn_addr[F: AnyType](f: F) -> Int:\n"
+        "    return Int(Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0])\n"
+        "\n\n"
+        '@export("flint_android_main")\n'
+        'def flint_android_main(activity_ptr: Int) abi("C"):\n'
+        "    _ = activity_ptr\n"
+        "    var _keep_on_create = _flint_android_fn_addr(ANativeActivity_onCreate)\n"
+        "    _ = _keep_on_create\n"
+        f"{call_block}\n"
+        "\n\n"
+        "def flint_android_register_bootstrap():\n"
+        "    register_android_main_entry(_flint_android_fn_addr(flint_android_main))\n"
+    )
+    shim_path = staging_dir / "flint_android_entry_shim.mojo"
+    shim_path.parent.mkdir(parents=True, exist_ok=True)
+    shim_path.write_text(shim_source, encoding="utf-8")
+    return (shim_path, True, extra_inc)
+
+
+def _generate_ios_entry_shim(
+    entry_path: Path,
+    staging_dir: Path,
+    project_dir: Path,
+) -> Tuple[Path, bool, Optional[Path]]:
+    """Generates a Pure-Mojo iOS UIKit bootstrap shim wrapping standard `def main():` inside
+    `run_ios_application_main` via `flint.platform.ios_window`, skipping only if the user source
+    already invokes `run_ios_application_main` (#032)."""
+    if not entry_path.is_file():
+        return (entry_path, False, None)
+    src_text = entry_path.read_text(encoding="utf-8", errors="ignore")
+    if _IOS_APP_MAIN_RE.search(src_text):
+        return (entry_path, False, None)
+    extra_inc, user_mod = _resolve_mobile_entry_import(project_dir, entry_path)
+    main_raises = bool(_MAIN_RAISES_RE.search(src_text))
+    call_block = (
+        "    try:\n        _flint_user_main()\n    except:\n        pass"
+        if main_raises
+        else "    _flint_user_main()"
+    )
+    shim_source = (
+        '"""Auto-generated Pure-Mojo iOS UIKit bootstrap shim (`flint_ios_entry_shim.mojo`, #032)."""\n'
+        "from flint.platform.ios_window import run_ios_application_main\n"
+        f"from {user_mod} import main as _flint_user_main\n"
+        "\n\n"
+        "def _flint_ios_fn_addr[F: AnyType](f: F) -> Int:\n"
+        "    return Int(Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0])\n"
+        "\n\n"
+        'def _flint_ios_entry_callback(app_ctx: Int) abi("C"):\n'
+        "    _ = app_ctx\n"
+        f"{call_block}\n"
+        "\n\n"
+        "def main():\n"
+        "    _ = run_ios_application_main(\n"
+        "        main_entry_fn=_flint_ios_fn_addr(_flint_ios_entry_callback),\n"
+        "    )\n"
+    )
+    shim_path = staging_dir / "flint_ios_entry_shim.mojo"
+    shim_path.parent.mkdir(parents=True, exist_ok=True)
+    shim_path.write_text(shim_source, encoding="utf-8")
+    return (shim_path, True, extra_inc)
+
+
 def package_android_apk(
     project_dir: Path,
     out_dir: Path,
@@ -2408,11 +2518,13 @@ def package_android_apk(
     triple = "aarch64-unknown-linux-android" if abi == "arm64-v8a" else "x86_64-unknown-linux-android"
     so_path = staging_dir / "lib" / abi / f"lib{lib_name}.so"
     entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    compile_entry, shim_generated, shim_extra_inc = _generate_android_entry_shim(entry_path, staging_dir, proj)
+    shim_path_str = str(compile_entry) if shim_generated else ""
     kit_incs = collect_kit_include_paths(proj)
     cross_cmd = [
         "mojo",
         "build",
-        str(entry_path),
+        str(compile_entry),
         "--emit",
         "shared-lib",
         "--target",
@@ -2422,6 +2534,8 @@ def package_android_apk(
         "-I",
         str(proj / "src"),
     ]
+    if shim_extra_inc is not None and shim_extra_inc.resolve() != (proj / "src").resolve():
+        cross_cmd.extend(["-I", str(shim_extra_inc)])
     for kit_inc in kit_incs:
         cross_cmd.extend(["-I", str(kit_inc)])
     cross_cmd.extend([
@@ -2537,6 +2651,9 @@ def package_android_apk(
         "abi": abi,
         "triple": triple,
         "entry": str(entry_path),
+        "compile_entry": str(compile_entry),
+        "shim_generated": shim_generated,
+        "shim_path": shim_path_str,
         "cross_compile_cmd": cross_cmd,
         "compiled_native": compiled_native,
         "binary_axml": binary_axml,
@@ -2702,6 +2819,8 @@ def package_android_apk(
         "dry_run": dry_run,
         "require_signed": require_signed,
         "compiled_native": compiled_native,
+        "shim_generated": shim_generated,
+        "shim_path": shim_path_str,
         "sdk_available": sdk_info["ready"],
         "binary_axml": binary_axml,
         "axml_encoder": axml_encoder,
@@ -2792,11 +2911,13 @@ def package_ios_ipa(
     triple = "arm64-apple-ios"
     bin_path = app_bundle_dir / exec_name
     entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    compile_entry, shim_generated, shim_extra_inc = _generate_ios_entry_shim(entry_path, staging_dir, proj)
+    shim_path_str = str(compile_entry) if shim_generated else ""
     kit_incs = collect_kit_include_paths(proj)
     cross_cmd = [
         "mojo",
         "build",
-        str(entry_path),
+        str(compile_entry),
         "--target",
         triple,
         "-I",
@@ -2804,6 +2925,8 @@ def package_ios_ipa(
         "-I",
         str(proj / "src"),
     ]
+    if shim_extra_inc is not None and shim_extra_inc.resolve() != (proj / "src").resolve():
+        cross_cmd.extend(["-I", str(shim_extra_inc)])
     for kit_inc in kit_incs:
         cross_cmd.extend(["-I", str(kit_inc)])
     cross_cmd.extend([
@@ -2906,6 +3029,9 @@ def package_ios_ipa(
         "triple": triple,
         "frameworks": ["UIKit", "QuartzCore", "Metal", "CoreMotion", "AVFAudio", "GameController", "CoreHaptics", "MoltenVK"],
         "entry": str(entry_path),
+        "compile_entry": str(compile_entry),
+        "shim_generated": shim_generated,
+        "shim_path": shim_path_str,
         "cross_compile_cmd": cross_cmd,
         "compiled_native": compiled_native,
         "moltenvk_bundled": moltenvk_bundled,
@@ -2980,6 +3106,8 @@ def package_ios_ipa(
         "dry_run": dry_run,
         "require_signed": require_signed,
         "compiled_native": compiled_native,
+        "shim_generated": shim_generated,
+        "shim_path": shim_path_str,
         "sdk_available": sdk_info["ready"],
         "moltenvk_bundled": moltenvk_bundled,
         "moltenvk_source": mvk_src_str,

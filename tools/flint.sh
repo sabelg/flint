@@ -15,12 +15,20 @@ resolve_mojo() {
         MOJO_BIN="${MOJO}"
         return
     fi
+    local common_prefix=""
+    local _git_common
+    _git_common="$(git -C "${ROOT}" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$_git_common" ]]; then
+        [[ "$_git_common" == /* ]] || _git_common="${ROOT}/${_git_common}"
+        common_prefix="$(cd "$(dirname "$_git_common")" 2>/dev/null && pwd)/.pixi/envs/default"
+    fi
     local candidate_prefix
     for candidate_prefix in \
         "${ROOT}/.pixi/envs/default" \
+        "${common_prefix}" \
         "${ROOT}/../.pixi/envs/default" \
         "${HOME}/.pixi/envs/turbomojo"; do
-        if [[ -x "${candidate_prefix}/bin/mojo" ]]; then
+        if [[ -n "${candidate_prefix}" && -x "${candidate_prefix}/bin/mojo" ]]; then
             export MOJO_PREFIX="${candidate_prefix}"
             export MODULAR_HOME="${candidate_prefix}/share/max"
             export LD_LIBRARY_PATH="${candidate_prefix}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -442,8 +450,10 @@ compile_mojo() {
     for p_inc in "${pre_incs[@]}"; do
         [[ -n "$p_inc" ]] && inc_args+=("-I" "$p_inc")
     done
-    if [[ "$(_flint_effective_use_mojopkg)" == "1" ]]; then
-        inc_args+=("-I" "build/pkgs")
+    local use_mojopkg
+    use_mojopkg="$(_flint_effective_use_mojopkg)"
+    if [[ "$use_mojopkg" == "1" ]]; then
+        inc_args+=("-I" "${ROOT}/build/pkgs")
     fi
     inc_args+=("-I" "src")
     if [[ "$extra_inc" == "__DEFAULT_TESTS__" ]]; then
@@ -555,7 +565,7 @@ compile_mojo() {
     fi
     local opt_tmp="${stage_dir}/$(basename "$out").opt"
     local opt_tag
-    opt_tag="$(compute_opt_tag "$opt" "$emit_shared")"
+    opt_tag="$(FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag "$opt" "$emit_shared")"
     printf '%s\n' "$opt_tag" > "$opt_tmp"
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"

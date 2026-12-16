@@ -65,7 +65,7 @@ jobs:
             build/*.opt
             build/graphics-qualification/flint-flip-check
             build/graphics-qualification/flint-flip-check.sha256
-          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/core/perf_history.mojo', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
+          key: flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.lock', 'src/flint/**/*.mojo', 'tools/qualify_graphics.sh', 'tools/fuzz_tool.mojo', 'tools/gate_verify.mojo') }}
           restore-keys: |
             flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-
 
@@ -350,18 +350,57 @@ jobs:
           done
 
   android-apk-verify:
-    name: Android APK Binary AXML, Zipalign & Signature Verify
+    name: Android APK NDK, Entry Shim, Binary AXML, Zipalign & Signature Verify
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup Android SDK build-tools (aapt2, zipalign, apksigner) & NDK probe
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Setup Android SDK build-tools (aapt2, zipalign, apksigner) & Android NDK
         uses: android-actions/setup-android@v3
         with:
           packages: "build-tools;34.0.0 platforms;android-34"
 
-      - name: Build & verify signed Android APK (binary AXML + zipalign -p 4 + apksigner verify + NDK readiness)
+      - name: Configure Android NDK ($ANDROID_NDK_ROOT / sdkmanager)
+        run: |
+          set -euo pipefail
+          NDK_DIR=""
+          for cand in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" "${ANDROID_NDK_LATEST_HOME:-}"; do
+            if [ -n "$cand" ] && [ -d "$cand" ]; then
+              NDK_DIR="$cand"
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_DIR="$(find "${ANDROID_HOME}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -r | head -n 1 || true)"
+          fi
+          if [ -z "$NDK_DIR" ]; then
+            yes | sdkmanager "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+          test -d "$NDK_DIR"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "[android-apk-verify] Configured Android NDK: ${NDK_DIR}"
+
+      - name: Build & verify signed Android APK (non-dry-run NDK + auto entry shim + binary AXML + zipalign -p 4 + apksigner verify)
         run: |
           set -euo pipefail
           BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/34.0.0"
@@ -388,23 +427,70 @@ jobs:
           printf 'tone-data' > "$PROJ_DIR/assets/audio/ping.qoa"
           printf 'comptime DEMO: Int = 1\n' > "$PROJ_DIR/.flint/packages/demo_kit/src/demo.mojo"
 
+          # Non-dry-run packaging: exercises real NDK detection, Pure-Mojo bootstrap shim generation,
+          # cross-target Mojo build attempt, aapt2 binary AXML, zipalign -p 4, and apksigner signing.
+          APK_RC=0
           python3 tools/flint_pkg.py android-apk \
             --project "$PROJ_DIR" \
             --out "$OUT_DIR" \
             --package-id com.flint.civerify \
-            --dry-run \
             --require-signed \
-            --json > "$OUT_DIR.report.json"
+            --json > "$OUT_DIR.report.json" || APK_RC=$?
 
-          python3 - "$OUT_DIR.report.json" << 'PY'
-          import json, sys, zipfile
-          rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
-          assert rep["ok"] is True, f"APK packaging failed: {rep}"
+          python3 - "$OUT_DIR.report.json" "$APK_RC" "$PROJ_DIR" << 'PY'
+          import json, subprocess, sys, zipfile
+          from pathlib import Path
+
+          rep = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          apk_rc = int(sys.argv[2])
+          proj_dir = Path(sys.argv[3])
+
+          # Fail closed on SDK/NDK, shim generation, binary AXML, zipalign, or signing errors
+          assert rep["dry_run"] is False, f"Expected non-dry-run execution: {rep}"
+          assert rep["sdk_available"] is True, f"Android NDK not detected as ready: {rep}"
+          assert rep["shim_generated"] is True, f"Expected auto-generated Android entry shim: {rep}"
+          shim_path = Path(rep["shim_path"])
+          assert shim_path.is_file(), f"Missing generated Android shim: {shim_path}"
+          shim_src = shim_path.read_text(encoding="utf-8")
+          assert '@export("flint_android_main")' in shim_src, "Shim missing @export(\"flint_android_main\")"
+          assert "ANativeActivity_onCreate" in shim_src, "Shim missing ANativeActivity_onCreate bridge"
           assert rep["binary_axml"] is True, f"Expected binary AXML: {rep}"
           assert rep["axml_encoder"] == "aapt2", f"Expected real aapt2 encoder: {rep}"
           assert rep["zipaligned"] is True, f"Expected zipalign -p 4: {rep}"
           assert rep["signed"] is True, f"Expected apksigner sign: {rep}"
           assert rep["packaging_mode"] == "debug_signed", f"Unexpected mode: {rep}"
+
+          # Probe whether installed Mojo toolchain supports cross-targeting aarch64-unknown-linux-android
+          sys.path.insert(0, "tools")
+          import flint_pkg
+          mojo_bin, mojo_env = flint_pkg._resolve_mojo_for_pkg(Path(".").resolve())
+          probe_src = Path("/tmp/flint-android-target-probe.mojo")
+          probe_out = Path("/tmp/flint-android-target-probe.so")
+          probe_src.write_text('@export("flint_probe")\ndef flint_probe() abi("C"):\n    pass\n', encoding="utf-8")
+          probe = subprocess.run(
+              [mojo_bin, "build", str(probe_src), "--emit", "shared-lib", "--target", "aarch64-unknown-linux-android", "-o", str(probe_out)],
+              env=mojo_env, capture_output=True, text=True, check=False,
+          )
+          has_android_mojo_target = (probe.returncode == 0 and probe_out.is_file())
+          if has_android_mojo_target:
+              assert rep["compiled_native"] is True, f"Android NDK + Mojo target present but compiled_native=False: {rep}"
+              assert rep["ok"] is True and apk_rc == 0, f"APK packaging failed with native target ready: {rep}"
+          else:
+              err_msg = str(rep.get("error", ""))
+              assert any(tok in err_msg.lower() for tok in ("target", "triple", "compatible", "android")), (
+                  f"Unexpected non-target packaging/compile failure: {rep}"
+              )
+              # Still compile the generated Pure-Mojo Android shim on host under --Werror and check exported C-ABI symbols
+              host_so = Path("/tmp/flint-android-shim-host.so")
+              hproc = subprocess.run(
+                  [mojo_bin, "build", str(shim_path), "--emit", "shared-lib", "-I", "src", "-I", str(proj_dir / "src"),
+                   "-O1", "--fp-mode", "contract=off", "--Werror", "-o", str(host_so)],
+                  env=mojo_env, capture_output=True, text=True, check=False,
+              )
+              assert hproc.returncode == 0, f"Generated Android shim failed host --Werror build:\n{hproc.stdout}\n{hproc.stderr}"
+              nm_out = subprocess.check_output(["nm", "-D", str(host_so)], text=True)
+              assert "flint_android_main" in nm_out and "ANativeActivity_onCreate" in nm_out, nm_out
+
           with zipfile.ZipFile(rep["apk_path"], "r") as zf:
               axml = zf.read("AndroidManifest.xml")
               assert axml[:4] == b"\x03\x00\x08\x00", f"Invalid binary AXML header: {axml[:8]!r}"
@@ -413,7 +499,13 @@ jobs:
               assert "assets/level.txt" in names
               assert "assets/audio/ping.qoa" in names
               assert "assets/flint_packages/demo_kit/src/demo.mojo" in names
-          print("[android-apk-verify] Verified binary AXML, assets, and packages:", rep["apk_path"])
+              if rep["compiled_native"]:
+                  assert f"lib/{rep['abi']}/libflintcimobile.so" in names
+          print(
+              "[android-apk-verify] Verified non-dry-run NDK, auto shim, binary AXML, assets, and signing:",
+              rep["apk_path"],
+              f"(compiled_native={rep['compiled_native']}, android_mojo_target={has_android_mojo_target})",
+          )
           PY
 
           APK_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apk_path"])' "$OUT_DIR.report.json")"

@@ -2511,6 +2511,272 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
             self.assertIn("compile_mojo --shared", fn_body)
             self.assertNotIn("compile_mojo --shared --no-fresh", fn_body)
 
+    def test_v23f_mobile_entry_shims_outer_dmg_itch_arch_appimage_and_ci_cache(self) -> None:
+        """v23-F (#032, #036, #107): Verifies:
+          1. (#032) Pure-Mojo Android/iOS auto-generated bootstrap shims (`@export("flint_android_main")`,
+             `run_ios_application_main`), skip when user source already defines them, `--Werror` compile check,
+             and non-dry-run NDK `android-apk-verify` CI workflow checks.
+          2. (#036) Mocked `darwin` outer-`.dmg` `hdiutil` + `codesign`/`notarytool`/`stapler`,
+             non-recursive `publish_project("itch")` zipping (no nested `*-win64.zip`), and host-arch AppImage naming.
+          3. (#107) `pr-fast-gate` cache key includes `src/flint/**/*.mojo` + `tools/qualify_graphics.sh`,
+             and `tools/flint.sh` + `flint_cli._compile_mojo_incremental` pass `-I build/pkgs` whenever `mojopkg=1`.
+        """
+        import zipfile
+        from unittest import mock
+
+        import flint_pkg
+
+        with tempfile.TemporaryDirectory(prefix="flint_v23f_") as td:
+            base = Path(td)
+
+            # 1. (#032) Auto-generated Android & iOS entry shims + skip when user already defines entry
+            std_proj = base / "std_mobile_game"
+            (std_proj / "src").mkdir(parents=True)
+            (std_proj / "src" / "main.mojo").write_text("def main():\n    pass\n", encoding="utf-8")
+            (std_proj / "flint.toml").write_text(
+                '[project]\nname = "StdMobile"\nversion = "1.0.0"\nentry = "src/main.mojo"\n',
+                encoding="utf-8",
+            )
+            apk_rep = flint_pkg.package_android_apk(std_proj, base / "out_apk_std", dry_run=True, root=ROOT)
+            ipa_rep = flint_pkg.package_ios_ipa(std_proj, base / "out_ipa_std", dry_run=True, root=ROOT)
+            self.assertTrue(apk_rep["ok"])
+            self.assertTrue(apk_rep["shim_generated"])
+            apk_shim = Path(apk_rep["shim_path"])
+            self.assertTrue(apk_shim.is_file())
+            apk_shim_txt = apk_shim.read_text(encoding="utf-8")
+            self.assertIn('@export("flint_android_main")', apk_shim_txt)
+            self.assertIn("ANativeActivity_onCreate", apk_shim_txt)
+            self.assertIn("register_android_main_entry", apk_shim_txt)
+            self.assertIn("from main import main as _flint_user_main", apk_shim_txt)
+
+            self.assertTrue(ipa_rep["ok"])
+            self.assertTrue(ipa_rep["shim_generated"])
+            ipa_shim = Path(ipa_rep["shim_path"])
+            self.assertTrue(ipa_shim.is_file())
+            ipa_shim_txt = ipa_shim.read_text(encoding="utf-8")
+            self.assertIn("run_ios_application_main", ipa_shim_txt)
+            self.assertIn("from flint.platform.ios_window import run_ios_application_main", ipa_shim_txt)
+            self.assertIn("from main import main as _flint_user_main", ipa_shim_txt)
+
+            # Compile both auto-generated shims with real Mojo 1.2 --Werror
+            mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+            if mojo_bin:
+                host_so = base / "libstd_android.so"
+                p_and = subprocess.run(
+                    [
+                        mojo_bin, "build", str(apk_shim), "--emit", "shared-lib",
+                        "-I", str(ROOT / "src"), "-I", str(std_proj / "src"),
+                        "-O1", "--fp-mode", "contract=off", "--Werror", "-o", str(host_so),
+                    ],
+                    env=mojo_env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_and.returncode, 0, f"Android shim --Werror build failed:\n{p_and.stdout}\n{p_and.stderr}")
+                host_ios = base / "std_ios_bin"
+                p_ios = subprocess.run(
+                    [
+                        mojo_bin, "build", str(ipa_shim),
+                        "-I", str(ROOT / "src"), "-I", str(std_proj / "src"),
+                        "-O1", "--fp-mode", "contract=off", "--Werror", "-o", str(host_ios),
+                    ],
+                    env=mojo_env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p_ios.returncode, 0, f"iOS shim --Werror build failed:\n{p_ios.stdout}\n{p_ios.stderr}")
+
+            # Skip shim injection when user already defines @export("flint_android_main") or run_ios_application_main
+            custom_proj = base / "custom_mobile_game"
+            (custom_proj / "src").mkdir(parents=True)
+            (custom_proj / "src" / "main.mojo").write_text(
+                '@export("flint_android_main")\n'
+                'def flint_android_main(p: Int) abi("C"):\n    _ = p\n'
+                'def main():\n    _ = run_ios_application_main()\n',
+                encoding="utf-8",
+            )
+            apk_skip = flint_pkg.package_android_apk(custom_proj, base / "out_apk_skip", dry_run=True, root=ROOT)
+            ipa_skip = flint_pkg.package_ios_ipa(custom_proj, base / "out_ipa_skip", dry_run=True, root=ROOT)
+            self.assertFalse(apk_skip["shim_generated"])
+            self.assertEqual(apk_skip["shim_path"], "")
+            self.assertFalse(ipa_skip["shim_generated"])
+            self.assertEqual(ipa_skip["shim_path"], "")
+
+            # 2. (#036) Mocked darwin outer-.dmg hdiutil + codesign + notarytool + stapler
+            pub_proj = base / "pub_game"
+            (pub_proj / "build").mkdir(parents=True)
+            (pub_proj / "assets").mkdir(parents=True)
+            (pub_proj / "assets" / "hello.txt").write_text("hi\n", encoding="utf-8")
+            mac_bin = pub_proj / "build" / "pub_game"
+            mac_bin.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+            os.chmod(mac_bin, 0o755)
+            exe_bin = pub_proj / "build" / "pub_game.exe"
+            exe_bin.write_bytes(b"MZ" + b"\x00" * 64)
+
+            recorded_cmds: List[List[str]] = []
+            orig_run = flint_cli.subprocess.run
+            orig_which = flint_cli.shutil.which
+
+            def _mock_darwin_run(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and cmd:
+                    head = Path(str(cmd[0])).name
+                    if head in ("codesign", "ditto", "xcrun", "hdiutil"):
+                        recorded_cmds.append([str(c) for c in cmd])
+                        if head == "hdiutil" and len(cmd) >= 2:
+                            dmg_target = Path(str(cmd[-1]))
+                            dmg_target.parent.mkdir(parents=True, exist_ok=True)
+                            dmg_target.write_bytes(b"UDZO_FAKE_DMG_BYTES")
+                        elif head == "ditto" and len(cmd) >= 2:
+                            Path(str(cmd[-1])).write_bytes(b"PK\x03\x04FAKE")
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return orig_run(cmd, *args, **kwargs)
+
+            def _mock_darwin_which(cmd: str) -> Optional[str]:
+                if cmd in ("codesign", "xcrun", "hdiutil", "ditto"):
+                    return f"/usr/bin/{cmd}"
+                return orig_which(cmd)
+
+            with (
+                mock.patch.object(flint_cli.sys, "platform", "darwin"),
+                mock.patch.object(flint_cli.shutil, "which", side_effect=_mock_darwin_which),
+                mock.patch.object(flint_cli.subprocess, "run", side_effect=_mock_darwin_run),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "FLINT_SIGN_RELEASE": "1",
+                        "APPLE_SIGNING_IDENTITY": "Developer ID Application: Flint (TEAM99)",
+                        "APPLE_NOTARY_PROFILE": "flint-ci-notary",
+                    },
+                    clear=False,
+                ),
+            ):
+                mac_rep = flint_cli.publish_project(
+                    "macos",
+                    project_dir=pub_proj,
+                    out_dir=base / "out_macos_signed",
+                    dry_run=False,
+                    root=ROOT,
+                )
+            self.assertTrue(mac_rep["ok"], mac_rep)
+            self.assertTrue(mac_rep["bundle_built"])
+            self.assertTrue(mac_rep["dmg_signed"])
+            self.assertTrue(mac_rep["dmg_notarized"])
+            self.assertTrue(mac_rep["manifest"]["dmg_signed"])
+            self.assertTrue(mac_rep["manifest"]["dmg_notarized"])
+            dmg_path = Path(mac_rep["manifest"]["output_dmg"])
+            self.assertTrue(dmg_path.is_file())
+            # Verify hdiutil -> codesign(dmg) -> notarytool(dmg) -> stapler(dmg) execution order
+            idx_hdiutil = next(i for i, c in enumerate(recorded_cmds) if c[0] == "hdiutil")
+            idx_dmg_sign = next(i for i, c in enumerate(recorded_cmds) if c[0] == "codesign" and str(dmg_path) in c)
+            idx_dmg_notary = next(
+                i for i, c in enumerate(recorded_cmds) if c[:3] == ["xcrun", "notarytool", "submit"] and str(dmg_path) in c
+            )
+            idx_dmg_staple = next(
+                i for i, c in enumerate(recorded_cmds) if c[:3] == ["xcrun", "stapler", "staple"] and str(dmg_path) in c
+            )
+            self.assertLess(idx_hdiutil, idx_dmg_sign)
+            self.assertLess(idx_dmg_sign, idx_dmg_notary)
+            self.assertLess(idx_dmg_notary, idx_dmg_staple)
+
+            # 3. (#036) publish_project("itch", itch_channel="windows") MUST NOT recursively embed *-win64.zip
+            itch_out = base / "out_itch_win"
+            itch_rep = flint_cli.publish_project(
+                "itch",
+                project_dir=pub_proj,
+                out_dir=itch_out,
+                itch_channel="windows",
+                dry_run=False,
+                root=ROOT,
+            )
+            self.assertTrue(itch_rep["ok"])
+            itch_win_zip = itch_out / itch_rep["manifest"]["windows_zip"]
+            self.assertTrue(itch_win_zip.is_file())
+            with zipfile.ZipFile(itch_win_zip, "r") as zf:
+                znames = zf.namelist()
+                self.assertIn(".itch.toml", znames)
+                self.assertIn("run.bat", znames)
+                self.assertTrue(any(n.endswith("bin/pub_game.exe") for n in znames), znames)
+                nested_zips = [n for n in znames if n.lower().endswith(".zip")]
+                self.assertEqual(nested_zips, [], f"itch windows zip must not recursively embed archives: {nested_zips}")
+
+            # 4. (#036) Host-arch AppImage naming via platform.machine()
+            for mach, expected_arch in (("aarch64", "aarch64"), ("x86_64", "x86_64")):
+                with mock.patch.object(flint_cli.platform, "machine", return_value=mach):
+                    ai_rep = flint_cli.publish_project(
+                        "appimage",
+                        project_dir=pub_proj,
+                        out_dir=base / f"out_ai_{expected_arch}",
+                        dry_run=True,
+                        root=ROOT,
+                    )
+                self.assertTrue(ai_rep["ok"])
+                self.assertEqual(ai_rep["manifest"]["arch"], expected_arch)
+                self.assertTrue(
+                    ai_rep["manifest"]["output_appimage"].endswith(f"-{expected_arch}.AppImage"),
+                    ai_rep["manifest"]["output_appimage"],
+                )
+
+            # 5. (#107) `_compile_mojo_incremental` passes `-I .../build/pkgs` whenever `_compute_opt_tag` stamps `mojopkg=1`
+            fake_root = base / "fake_root"
+            (fake_root / "src" / "flint").mkdir(parents=True)
+            (fake_root / "tests").mkdir(parents=True)
+            (fake_root / "build" / "pkgs" / "flint").mkdir(parents=True)
+            (fake_root / "build" / "pkgs" / "flint" / "core.mojoc").write_bytes(b"MOJOC")
+            sample_src = fake_root / "tests" / "sample.mojo"
+            sample_src.write_text("def main():\n    pass\n", encoding="utf-8")
+            arg_log = fake_root / "mojo_args.txt"
+            fake_mojo = fake_root / "fake_mojo.sh"
+            fake_mojo.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$@" > "{arg_log}"\n'
+                'out=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
+                'done\n'
+                'printf "#!/bin/sh\\nexit 0\\n" > "$out"\n'
+                'chmod +x "$out"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_mojo, 0o755)
+            out_bin = fake_root / "build" / "sample_bin"
+            inc_env = dict(os.environ, FLINT_USE_MOJOPKG="1", FLINT_NAIVE_FRESHNESS="1")
+            ok_b, cached_b, err_b, _ = flint_cli._compile_mojo_incremental(
+                str(fake_mojo), sample_src, out_bin, "-O1", inc_env, 0.0, 0.0, force_build=True, root=fake_root
+            )
+            self.assertTrue(ok_b, err_b)
+            self.assertFalse(cached_b)
+            logged_args = arg_log.read_text(encoding="utf-8").splitlines()
+            opt_txt = Path(f"{out_bin}.opt").read_text(encoding="utf-8").strip()
+            self.assertIn("mojopkg=1", opt_txt)
+            self.assertIn("-I", logged_args)
+            inc_vals = [logged_args[i + 1] for i in range(len(logged_args) - 1) if logged_args[i] == "-I"]
+            self.assertTrue(
+                any(v == "build/pkgs" or v.endswith("/build/pkgs") for v in inc_vals),
+                f"Expected -I build/pkgs when mojopkg=1, got {inc_vals}",
+            )
+
+        # 6. (#032 & #107) CI workflow & flint.sh assertions
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        pr_fast_idx = ci_yml.find("pr-fast-gate:")
+        cpu_idx = ci_yml.find("\n  cpu:\n")
+        self.assertNotEqual(pr_fast_idx, -1)
+        self.assertNotEqual(cpu_idx, -1)
+        pr_fast_block = ci_yml[pr_fast_idx:cpu_idx]
+        self.assertIn("'src/flint/**/*.mojo'", pr_fast_block)
+        self.assertIn("'tools/qualify_graphics.sh'", pr_fast_block)
+        self.assertIn("flint-v7-cache-${{ runner.os }}-${{ runner.arch }}-", pr_fast_block)
+
+        apk_idx = ci_yml.find("android-apk-verify:")
+        mac_idx = ci_yml.find("\n  macos-smoke:\n")
+        self.assertNotEqual(apk_idx, -1)
+        self.assertNotEqual(mac_idx, -1)
+        apk_block = ci_yml[apk_idx:mac_idx]
+        self.assertNotIn("--dry-run", apk_block, "android-apk-verify must run without --dry-run")
+        self.assertIn("ANDROID_NDK_ROOT", apk_block)
+        self.assertIn("sdkmanager", apk_block)
+        self.assertIn("shim_generated", apk_block)
+        self.assertIn("compiled_native", apk_block)
+
+        flint_sh = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn('inc_args+=("-I" "${ROOT}/build/pkgs")', flint_sh)
+        self.assertIn('FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag', flint_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

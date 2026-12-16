@@ -1607,6 +1607,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     lutSize: 16,
     slabTransformsSynced: 0,
     drawCalls: 0,
+    instancedBatches: 0,
+    instancedDraws: 0,
     transparentDraws: 0,
     computeDispatches: 0,
     computeDraws: 0,
@@ -1643,8 +1645,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   });
   const transformStride = 112; // mat4(64) + 3*vec4(48)
   const maxDraws = 1024;
+  const maxTransforms = 8192;
   const transformBuffer = device.createBuffer({
-    size: maxDraws * transformStride,
+    size: maxTransforms * transformStride,
     usage: BUF_STORAGE | BUF_COPY_DST,
   });
   const meshletPass = typeof createFlintMeshletPass === "function" ? createFlintMeshletPass(device,frameBuffer,transformBuffer) : null;
@@ -1731,7 +1734,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const clusterScratch = new Uint32Array(24);
   const clusterFloatView = new Float32Array(clusterScratch.buffer);
   const slabCpuScratch = new Float32Array(maxDraws * 16);
-  const slabGpuScratch = new Float32Array((maxDraws * transformStride) / 4);
+  const slabGpuScratch = new Float32Array((maxTransforms * transformStride) / 4);
 
   const linearSampler = typeof device.createSampler === "function"
     ? device.createSampler({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" })
@@ -2974,16 +2977,19 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     frameScratch[107] = 0.0;
     device.queue.writeBuffer(frameBuffer, 0, frameScratch, 0, 108);
 
-    // 3. Pack draw transforms + material uniforms (256-byte aligned per draw)
+    // 3. Pack draw transforms + material uniforms (256-byte aligned per draw; supports kind-grouped GPU-instanced batches)
     const drawList = Array.isArray(draws) ? draws : [];
     const drawCount = Math.min(drawList.length, maxDraws);
     const floatsPerTransform = transformStride / 4;
     const floatsPerMat = matAlign / 4;
     const drawItems = [];
+    let nextTransformSlot = 0;
+    let nextMatSlot = 0;
     let allMatchedWasmInOrder = wasmTransformsDirty && drawCount > 0;
     for (let i = 0; i < drawCount; i++) {
       const draw = drawList[i];
       if (!draw) continue;
+      if (nextMatSlot >= maxDraws || nextTransformSlot >= maxTransforms) break;
       const meshSrc = geometry[draw.id];
       if (!meshSrc) continue;
       let gpuMesh = gpuMeshes.get(draw.id);
@@ -2992,23 +2998,6 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }
       if (!gpuMesh) continue;
 
-      const slot = drawItems.length;
-      const tOff = slot * floatsPerTransform;
-      const drawKey = draw.handle !== undefined ? draw.handle : draw.id;
-      const wasmMatOff = wasmTransformsDirty ? wasmSyncedMap.get(drawKey) : undefined;
-      if (wasmMatOff !== undefined) {
-        for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = slabCpuScratch[wasmMatOff + k];
-        if (wasmMatOff !== slot * 16) allMatchedWasmInOrder = false;
-      } else {
-        allMatchedWasmInOrder = false;
-        const m = draw.matrix;
-        if (m && m.length >= 16) {
-          for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = m[k];
-        } else {
-          slabGpuScratch.fill(0, tOff, tOff + 16);
-          slabGpuScratch[tOff + 0] = 1; slabGpuScratch[tOff + 5] = 1; slabGpuScratch[tOff + 10] = 1; slabGpuScratch[tOff + 15] = 1;
-        }
-      }
       const surf = draw.surface || [0.5, 0.0, 1.0, 0.0];
       const col = draw.color || [1, 1, 1];
       const em = draw.emission || [0, 0, 0];
@@ -3018,15 +3007,67 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const detailMap = Number.isFinite(Number(draw.detailMap))
         ? Math.max(0, Math.trunc(Number(draw.detailMap)))
         : 0;
-      if (allMatchedWasmInOrder && ((surf[1] ?? 0) !== 0 || (surf[0] ?? 0.5) !== 0.5 || (coat[0] ?? 0) !== 0 || (surf[2] ?? 1) !== 1)) {
-        allMatchedWasmInOrder = false;
-      }
-      // Transform color_metallic, emission_roughness, pbr_extra
-      slabGpuScratch[tOff + 16] = 1; slabGpuScratch[tOff + 17] = 1; slabGpuScratch[tOff + 18] = 1; slabGpuScratch[tOff + 19] = surf[1] ?? 0;
-      slabGpuScratch[tOff + 20] = 0; slabGpuScratch[tOff + 21] = 0; slabGpuScratch[tOff + 22] = 0; slabGpuScratch[tOff + 23] = surf[0] ?? 0.5;
-      slabGpuScratch[tOff + 24] = coat[0] ?? 0; slabGpuScratch[tOff + 25] = 0; slabGpuScratch[tOff + 26] = 0; slabGpuScratch[tOff + 27] = surf[2] ?? 1;
 
-      const mOff = slot * floatsPerMat;
+      const isGpuBatch = Boolean(
+        draw.isInstancedBatch &&
+        draw.instanceCount > 0 &&
+        draw.instanceMatrices &&
+        draw.instanceMatrices.length >= 16
+      );
+      const transformStart = nextTransformSlot;
+      let batchInstCount = 1;
+      if (isGpuBatch) {
+        allMatchedWasmInOrder = false;
+        const maxAvail = Math.min(
+          draw.instanceCount | 0,
+          Math.floor(draw.instanceMatrices.length / 16),
+          maxTransforms - nextTransformSlot,
+        );
+        if (maxAvail <= 0) continue;
+        batchInstCount = maxAvail;
+        const mats = draw.instanceMatrices;
+        const sMetal = surf[1] ?? 0;
+        const sRough = surf[0] ?? 0.5;
+        const sCoat = coat[0] ?? 0;
+        const sOp = surf[2] ?? 1;
+        for (let b = 0; b < batchInstCount; b++) {
+          const tOff = (transformStart + b) * floatsPerTransform;
+          const mBase = b * 16;
+          for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = mats[mBase + k];
+          slabGpuScratch[tOff + 16] = 1; slabGpuScratch[tOff + 17] = 1; slabGpuScratch[tOff + 18] = 1; slabGpuScratch[tOff + 19] = sMetal;
+          slabGpuScratch[tOff + 20] = 0; slabGpuScratch[tOff + 21] = 0; slabGpuScratch[tOff + 22] = 0; slabGpuScratch[tOff + 23] = sRough;
+          slabGpuScratch[tOff + 24] = sCoat; slabGpuScratch[tOff + 25] = 0; slabGpuScratch[tOff + 26] = 0; slabGpuScratch[tOff + 27] = sOp;
+        }
+        nextTransformSlot += batchInstCount;
+      } else {
+        const tOff = transformStart * floatsPerTransform;
+        const drawKey = draw.handle !== undefined ? draw.handle : draw.id;
+        const wasmMatOff = wasmTransformsDirty ? wasmSyncedMap.get(drawKey) : undefined;
+        if (wasmMatOff !== undefined) {
+          for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = slabCpuScratch[wasmMatOff + k];
+          if (wasmMatOff !== transformStart * 16) allMatchedWasmInOrder = false;
+        } else {
+          allMatchedWasmInOrder = false;
+          const m = draw.matrix;
+          if (m && m.length >= 16) {
+            for (let k = 0; k < 16; k++) slabGpuScratch[tOff + k] = m[k];
+          } else {
+            slabGpuScratch.fill(0, tOff, tOff + 16);
+            slabGpuScratch[tOff + 0] = 1; slabGpuScratch[tOff + 5] = 1; slabGpuScratch[tOff + 10] = 1; slabGpuScratch[tOff + 15] = 1;
+          }
+        }
+        if (allMatchedWasmInOrder && ((surf[1] ?? 0) !== 0 || (surf[0] ?? 0.5) !== 0.5 || (coat[0] ?? 0) !== 0 || (surf[2] ?? 1) !== 1)) {
+          allMatchedWasmInOrder = false;
+        }
+        // Transform color_metallic, emission_roughness, pbr_extra
+        slabGpuScratch[tOff + 16] = 1; slabGpuScratch[tOff + 17] = 1; slabGpuScratch[tOff + 18] = 1; slabGpuScratch[tOff + 19] = surf[1] ?? 0;
+        slabGpuScratch[tOff + 20] = 0; slabGpuScratch[tOff + 21] = 0; slabGpuScratch[tOff + 22] = 0; slabGpuScratch[tOff + 23] = surf[0] ?? 0.5;
+        slabGpuScratch[tOff + 24] = coat[0] ?? 0; slabGpuScratch[tOff + 25] = 0; slabGpuScratch[tOff + 26] = 0; slabGpuScratch[tOff + 27] = surf[2] ?? 1;
+        nextTransformSlot += 1;
+      }
+
+      const matSlot = nextMatSlot++;
+      const mOff = matSlot * floatsPerMat;
       // base_color_opacity
       matScratch[mOff + 0] = col[0]; matScratch[mOff + 1] = col[1]; matScratch[mOff + 2] = col[2]; matScratch[mOff + 3] = surf[2] ?? 1.0;
       // emissive_roughness
@@ -3056,13 +3097,22 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       matScratch[mOff + 27] = 0.0;
 
       const resolvedDetailMap = detailMap > 0 ? detailMap : (maps[3] || 0);
-      drawItems.push({ slot, draw, gpuMesh, maps, detailMap: resolvedDetailMap });
+      drawItems.push({
+        slot: transformStart,
+        matSlot,
+        instanceCount: batchInstCount,
+        isInstancedBatch: isGpuBatch,
+        draw,
+        gpuMesh,
+        maps,
+        detailMap: resolvedDetailMap,
+      });
     }
     if (drawItems.length > 0) {
-      if (!(allMatchedWasmInOrder && drawItems.length === wasmSyncedCount)) {
-        device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, drawItems.length * floatsPerTransform);
+      if (!(allMatchedWasmInOrder && nextTransformSlot === wasmSyncedCount)) {
+        device.queue.writeBuffer(transformBuffer, 0, slabGpuScratch, 0, nextTransformSlot * floatsPerTransform);
       }
-      device.queue.writeBuffer(materialBuffer, 0, matScratch, 0, drawItems.length * floatsPerMat);
+      device.queue.writeBuffer(materialBuffer, 0, matScratch, 0, nextMatSlot * floatsPerMat);
     }
     wasmTransformsDirty = false;
 
@@ -3072,7 +3122,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const rawTransparentDraws = [];
     for (let i = 0; i < sceneDraws.length; i++) {
       const it = sceneDraws[i];
-      const op = Number.isFinite(it.draw.opacity) ? it.draw.opacity : (matScratch[it.slot * floatsPerMat + 3] ?? 1.0);
+      const op = Number.isFinite(it.draw.opacity) ? it.draw.opacity : (matScratch[it.matSlot * floatsPerMat + 3] ?? 1.0);
       if (Boolean(it.draw.blend) || Boolean(it.draw.transparent) || op < 0.995) {
         rawTransparentDraws.push(it);
       } else {
@@ -3107,7 +3157,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const profileFrame = profileQueries && !profilePending;
     if (profileFrame) encoder.beginComputePass({timestampWrites:{
       querySet:profileQueries,beginningOfPassWriteIndex:0}}).end();
-    const clusters = meshletsEnabled && meshletPass?.prepare(encoder,opaqueDraws);
+    const clusters = meshletsEnabled && meshletPass?.prepare(encoder, opaqueDraws.filter((it) => !it.isInstancedBatch));
     stats.indirectMeshlets = clusters?.count || 0;
 
     // Pass -1: Wired WebGPU Compute Engine workloads (`sketch_webgpu_compute.js`: foliage / 64K particles / skinning)
@@ -3172,6 +3222,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       let activePipe = null;
       let calls = 0;
       let tris = 0;
+      let instBatches = 0;
+      let instDraws = 0;
       for (let i = 0; i < list.length; ) {
         const item = list[i];
         const customId = item.draw.customShaderId ?? -1;
@@ -3180,9 +3232,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           : ((customId >= 0 && pipelines.has(customId)) ? pipelines.get(customId) : defaultPipe);
         if (!pipe) { i++; continue; }
         let batchCount = 1;
-        const mOffA = item.slot * floatsPerMat;
-        while (!useTransparent && i + batchCount < list.length) {
+        let drawInstances = item.isInstancedBatch ? (item.instanceCount || 1) : 1;
+        const mOffA = item.matSlot * floatsPerMat;
+        while (!useTransparent && !item.isInstancedBatch && i + batchCount < list.length) {
           const nxt = list[i + batchCount];
+          if (nxt.isInstancedBatch || nxt.slot !== item.slot + batchCount) break;
           if (indirect && (item.clusterStart !== undefined || nxt.clusterStart !== undefined)) break;
           const nCustom = nxt.draw.customShaderId ?? -1;
           const nPipe = (nCustom >= 0 && pipeTable.has(nCustom))
@@ -3199,13 +3253,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           ) {
             break;
           }
-          const mOffB = nxt.slot * floatsPerMat;
+          const mOffB = nxt.matSlot * floatsPerMat;
           let sameMat = true;
           for (let k = 0; k < 28; k++) {
             if (matScratch[mOffA + k] !== matScratch[mOffB + k]) { sameMat = false; break; }
           }
           if (!sameMat) break;
           batchCount++;
+          drawInstances = batchCount;
         }
         if (pipe !== activePipe) {
           pass.setPipeline(pipe);
@@ -3221,7 +3276,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         );
         if (matBg) {
           if (hasDynamicMaterialOffset) {
-            pass.setBindGroup(1, matBg, [item.slot * matAlign]);
+            pass.setBindGroup(1, matBg, [item.matSlot * matAlign]);
           } else {
             pass.setBindGroup(1, matBg);
           }
@@ -3233,16 +3288,20 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
             const n = item.gpuMesh.meshlets.length / 8;
             for (let k=0;k<n;k++) pass.drawIndexedIndirect(clusters.commands,(item.clusterStart+k)*20);
             calls += n-1;
-          } else pass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
-          tris += Math.floor(item.gpuMesh.indexCount / 3) * batchCount;
+          } else pass.drawIndexed(item.gpuMesh.indexCount, drawInstances, 0, 0, item.slot);
+          tris += Math.floor(item.gpuMesh.indexCount / 3) * drawInstances;
         } else {
-          pass.draw(item.gpuMesh.vertexCount, batchCount, 0, item.slot);
-          tris += Math.floor(item.gpuMesh.vertexCount / 3) * batchCount;
+          pass.draw(item.gpuMesh.vertexCount, drawInstances, 0, item.slot);
+          tris += Math.floor(item.gpuMesh.vertexCount / 3) * drawInstances;
+        }
+        if (item.isInstancedBatch || drawInstances > 1) {
+          instBatches++;
+          instDraws += drawInstances;
         }
         calls++;
         i += batchCount;
       }
-      return { calls, tris };
+      return { calls, tris, instBatches, instDraws };
     }
 
     // Pass 0: Forward+ Light Clustering compute pass
@@ -3313,15 +3372,24 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       for (let i = 0; i < opaqueDraws.length; ) {
         const first = opaqueDraws[i];
         let count = 1;
-        while (i + count < opaqueDraws.length && opaqueDraws[i + count].gpuMesh === first.gpuMesh) {
-          count++;
+        let instCount = first.isInstancedBatch ? (first.instanceCount || 1) : 1;
+        if (!first.isInstancedBatch) {
+          while (
+            i + count < opaqueDraws.length &&
+            !opaqueDraws[i + count].isInstancedBatch &&
+            opaqueDraws[i + count].gpuMesh === first.gpuMesh &&
+            opaqueDraws[i + count].slot === first.slot + count
+          ) {
+            count++;
+          }
+          instCount = count;
         }
         sPass.setVertexBuffer(0, first.gpuMesh.vertexBuffer);
         if (first.gpuMesh.indexBuffer && first.gpuMesh.indexCount > 0) {
           sPass.setIndexBuffer(first.gpuMesh.indexBuffer, "uint32");
-          sPass.drawIndexed(first.gpuMesh.indexCount, count, 0, 0, first.slot);
+          sPass.drawIndexed(first.gpuMesh.indexCount, instCount, 0, 0, first.slot);
         } else {
-          sPass.draw(first.gpuMesh.vertexCount, count, 0, first.slot);
+          sPass.draw(first.gpuMesh.vertexCount, instCount, 0, first.slot);
         }
         i += count;
       }
@@ -3376,6 +3444,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     // Pass 1: HDR Sky + Main PBR / Custom `emit_wgsl()` Render Pass (opaque first, then back-to-front transparent)
     let drawCalls = 0;
     let triangles = 0;
+    let instancedBatches = 0;
+    let instancedDraws = 0;
     if (hdrView && depthView) {
       const mainPass = encoder.beginRenderPass({
         colorAttachments: [
@@ -3401,15 +3471,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const mainRes = encodeSurfaceDrawList(mainPass, opaqueDraws, frameBindGroup, false, Boolean(clusters));
       drawCalls += mainRes.calls;
       triangles += mainRes.tris;
+      instancedBatches += mainRes.instBatches;
+      instancedDraws += mainRes.instDraws;
       if (transparentDraws.length > 0) {
         const transRes = encodeSurfaceDrawList(mainPass, transparentDraws, frameBindGroup, true);
         drawCalls += transRes.calls;
         triangles += transRes.tris;
+        instancedBatches += transRes.instBatches;
+        instancedDraws += transRes.instDraws;
       }
       if (waterEnabled && !waterPipeline) {
         const wFallbackRes = encodeSurfaceDrawList(mainPass, waterDraws, frameBindGroup, true);
         drawCalls += wFallbackRes.calls;
         triangles += wFallbackRes.tris;
+        instancedBatches += wFallbackRes.instBatches;
+        instancedDraws += wFallbackRes.instDraws;
       }
       // Live Compute-Output Draws inside HDR main pass (`foliageIndirectBuf`, `skinOutBuf`, `particleBuf`)
       if (computeEngine && typeof computeEngine.getGpuBuffers === "function") {
@@ -3729,8 +3805,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     }
     stats.drawCalls = drawCalls;
     stats.triangles = triangles;
+    stats.instancedBatches = instancedBatches;
+    stats.instancedDraws = instancedDraws;
     stats.framesRendered += 1;
-    return { drawCalls, triangles, framesRendered: stats.framesRendered };
+    return { drawCalls, triangles, instancedBatches, instancedDraws, framesRendered: stats.framesRendered };
   }
 
   // Only bind the WebGPU swapchain context once ALL pipelines have compiled cleanly,

@@ -328,6 +328,99 @@ def _print_downgrade_manifest(meta: dict) -> None:
             print(f"  - {feat} ({tier}): {reason}")
 
 
+def _resolve_unified_mojo(explicit_mojo: str | None = None) -> str:
+    if explicit_mojo:
+        return str(explicit_mojo)
+    import flint_cli
+
+    mojo_bin, _env = flint_cli._resolve_mojo_env()
+    return str(mojo_bin)
+
+
+def export_web_bundle(
+    source: Path,
+    destination: Path,
+    entry: Path,
+    runtime: Path | None = None,
+    *,
+    ui: Path | None = None,
+    hosted: bool = False,
+    wasm_assets: bool = False,
+    simd_world_wasm: Path | None = None,
+    simd_pcg_wasm: Path | None = None,
+    og_image: str = "",
+    og_description: str = "",
+    og_url: str = "",
+    embed_origins: str = "*",
+    custom_shader: Path | None = None,
+    custom_wgsl: Path | None = None,
+    audio_wasm: Path | None = None,
+    world_wasm: Path | None = None,
+    pcg_wasm: Path | None = None,
+    unified_world_pcg: bool = False,
+    world_source: Path | None = None,
+    pcg_source: Path | None = None,
+    mojo: str | None = None,
+    worker: bool = False,
+    simd128: bool = False,
+    room: str = "",
+    relay: str = "",
+    write_manifest: bool = False,
+) -> Path:
+    """Export helper wrapping `sketch_web.main()` with `unified_world_pcg: bool = False` (#033)."""
+    argv: list[str] = [str(source), str(destination), str(entry)]
+    if runtime is not None:
+        argv.append(str(runtime))
+    if ui is not None:
+        argv.extend(["--ui", str(ui)])
+    if hosted:
+        argv.append("--hosted")
+    if wasm_assets:
+        argv.append("--wasm-assets")
+    if simd_world_wasm is not None:
+        argv.extend(["--simd-world-wasm", str(simd_world_wasm)])
+    if simd_pcg_wasm is not None:
+        argv.extend(["--simd-pcg-wasm", str(simd_pcg_wasm)])
+    if og_image:
+        argv.extend(["--og-image", og_image])
+    if og_description:
+        argv.extend(["--og-description", og_description])
+    if og_url:
+        argv.extend(["--og-url", og_url])
+    if embed_origins and embed_origins != "*":
+        argv.extend(["--embed-origins", embed_origins])
+    if custom_shader is not None:
+        argv.extend(["--custom-shader", str(custom_shader)])
+    if custom_wgsl is not None:
+        argv.extend(["--custom-wgsl", str(custom_wgsl)])
+    if audio_wasm is not None:
+        argv.extend(["--audio-wasm", str(audio_wasm)])
+    if world_wasm is not None:
+        argv.extend(["--world-wasm", str(world_wasm)])
+    if pcg_wasm is not None:
+        argv.extend(["--pcg-wasm", str(pcg_wasm)])
+    if unified_world_pcg:
+        argv.append("--unified-world-pcg")
+    if world_source is not None:
+        argv.extend(["--world-source", str(world_source)])
+    if pcg_source is not None:
+        argv.extend(["--pcg-source", str(pcg_source)])
+    if mojo:
+        argv.extend(["--mojo", str(mojo)])
+    if worker:
+        argv.append("--worker")
+    if simd128:
+        argv.append("--simd128")
+    if room:
+        argv.extend(["--room", room])
+    if relay:
+        argv.extend(["--relay", relay])
+    if write_manifest:
+        argv.append("--write-manifest")
+    main(argv)
+    return Path(destination)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("source", "destination", "entry"):
@@ -347,6 +440,14 @@ def main(argv=None):
     parser.add_argument("--audio-wasm", type=Path, default=None, help="Optional compiled wasm32 AudioWorklet .wasm module to embed.")
     parser.add_argument("--world-wasm", type=Path, default=None, help="Optional compiled wasm32 6-DOF WorldRuntime .wasm module to embed.")
     parser.add_argument("--pcg-wasm", type=Path, default=None, help="Optional compiled wasm32 Procedural World PCG .wasm module to embed.")
+    parser.add_argument(
+        "--unified-world-pcg",
+        action="store_true",
+        help="Compile and bundle unified shared-memory world_runtime.wasm + pcg_runtime.wasm via sketch_wasm.compile_unified_world_pcg().",
+    )
+    parser.add_argument("--world-source", type=Path, default=None, help="Optional world_runtime.mojo override for --unified-world-pcg.")
+    parser.add_argument("--pcg-source", type=Path, default=None, help="Optional pcg_runtime.mojo override for --unified-world-pcg.")
+    parser.add_argument("--mojo", default=None, help="Optional Mojo compiler path for --unified-world-pcg.")
     parser.add_argument("--worker", action="store_true", help="Enable unified Web Worker bootstrap manifest for embedded WASM modules.")
     parser.add_argument("--simd128", action="store_true", help="Record +simd128 feature capability in the embedded WASM manifest.")
     parser.add_argument("--room", default="", help="Optional 6-char multiplayer room code for <flint-stage room=...>.")
@@ -386,7 +487,6 @@ def main(argv=None):
 
     page = template.replace("@FLINT_SCENE@", base64.b64encode(zlib.compress(take)).decode("ascii"))
     page = page.replace("@FLINT_STREAMED_ASSETS@", json.dumps(assets, separators=(",", ":")))
-    page = page.replace("@FLINT_META@", _safe_script_json(meta))
     page = page.replace("@FLINT_TWEAKS@", _safe_script_json(meta.get("tweaks") or {"version": 1, "controls": []}))
     page = page.replace("@FLINT_TITLE@", title)
     page = page.replace("@FLINT_OG_META@", og_tags)
@@ -411,113 +511,158 @@ def main(argv=None):
         parser.error("SIMD alternatives require --wasm-assets")
     simd_features = {}
     alternatives = {"world": args.simd_world_wasm, "pcg": args.simd_pcg_wasm}
-    if args.wasm_assets:
-        loader = Path(__file__).with_name("sketch_wasm_loader.js").read_text()
-        page = page.replace("<!-- FLINT_WASM_RUNTIME -->", f"<script>{loader}</script>\n<!-- FLINT_WASM_RUNTIME -->")
-    def wasm_tag(name, path):
-        tag = "flint-wasm" if name == "sketch" else f"flint-{name}-wasm"
-        data = path.read_bytes()
-        if not args.wasm_assets:
-            payload = base64.b64encode(data).decode("ascii")
-            return f'<script id="{tag}" type="application/octet-stream">{payload}</script>'
-        from sketch_wasm_abi import inspect
-        attributes = f'data-url="{_wasm_asset(data, destination)}"'
-        alternative = alternatives.get(name)
-        if alternative:
-            accelerated = alternative.read_bytes()
-            a, b = inspect(data)[0], inspect(accelerated)[0]
-            if ("+simd128" in a["features"] or "+simd128" not in b["features"] or
-                any(a.get(k) != b.get(k) for k in ("exports", "memories", "layout"))):
-                parser.error(f"Incompatible scalar and SIMD {name} modules")
-            simd_features[name] = b["features"]
-            attributes += f' data-simd="{_wasm_asset(accelerated, destination)}"'
-        return f'<script id="{tag}" type="application/octet-stream" {attributes}></script>'
+    unified_tmp = None
+    try:
+        world_wasm_path = args.world_wasm
+        pcg_wasm_path = args.pcg_wasm
+        use_worker = bool(args.worker)
+        if args.unified_world_pcg:
+            from sketch_wasm import compile_unified_world_pcg
 
-    audio_wasm_path = args.audio_wasm
-    if audio_wasm_path is None:
-        env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()
-        if env_audio:
-            audio_wasm_path = Path(env_audio)
-    if audio_wasm_path and audio_wasm_path.is_file():
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f'{wasm_tag("audio", audio_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
-        )
-    world_wasm_path = args.world_wasm
-    if world_wasm_path is None:
-        env_world = os.environ.get("FLINT_WORLD_WASM", "").strip()
-        if env_world:
-            world_wasm_path = Path(env_world)
-    has_world_wasm = bool(world_wasm_path and world_wasm_path.is_file())
-    if has_world_wasm:
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f'{wasm_tag("world", world_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
-        )
-    pcg_wasm_path = args.pcg_wasm
-    if pcg_wasm_path is None:
-        env_pcg = os.environ.get("FLINT_PCG_WASM", "").strip()
-        if env_pcg:
-            pcg_wasm_path = Path(env_pcg)
-    has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
-    if has_pcg_wasm:
-        # `sketch_webgpu_compute.js` is already bundled once in CORE_RUNTIME_FILES;
-        # do not inject a duplicate <script> tag here.
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f'{wasm_tag("pcg", pcg_wasm_path)}\n'
-            f"<!-- FLINT_WASM_RUNTIME -->",
-        )
-    if (args.simd_world_wasm and not has_world_wasm) or (args.simd_pcg_wasm and not has_pcg_wasm):
-        parser.error("Each SIMD alternative requires its scalar module")
-    if args.worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
-        from sketch_wasm import linked_worker_manifest, generate_worker_bootstrap_js
+            root_dir = Path(__file__).resolve().parent.parent
+            w_src = args.world_source or (root_dir / "src" / "flint" / "wasm" / "world_runtime.mojo")
+            p_src = args.pcg_source or (root_dir / "src" / "flint" / "wasm" / "pcg_runtime.mojo")
+            mojo_bin = _resolve_unified_mojo(args.mojo)
+            unified_tmp = tempfile.TemporaryDirectory(prefix="flint-sketch-web-unified-")
+            uni_root = Path(unified_tmp.name)
+            # With --wasm-assets, build scalar baseline (plus optional SIMD128 alternative if --simd128).
+            # With inline embedding, honor --simd128 directly on the single embedded unified pair.
+            primary = compile_unified_world_pcg(
+                mojo_bin,
+                w_src,
+                p_src,
+                uni_root / "primary",
+                simd128=bool(args.simd128 and not args.wasm_assets),
+            )
+            world_wasm_path = primary["world_wasm"]
+            pcg_wasm_path = primary["pcg_wasm"]
+            use_worker = True
+            if args.wasm_assets and args.simd128 and not alternatives["world"] and not alternatives["pcg"]:
+                simd_pair = compile_unified_world_pcg(
+                    mojo_bin,
+                    w_src,
+                    p_src,
+                    uni_root / "simd",
+                    simd128=True,
+                )
+                alternatives["world"] = simd_pair["world_wasm"]
+                alternatives["pcg"] = simd_pair["pcg_wasm"]
 
-        wasm_modules = {}
-        if args.runtime:
-            wasm_modules["sketch"] = "flint-wasm"
-        if has_world_wasm:
-            wasm_modules["world"] = "flint-world-wasm"
-        if has_pcg_wasm:
-            wasm_modules["pcg"] = "flint-pcg-wasm"
+        if args.wasm_assets:
+            loader = Path(__file__).with_name("sketch_wasm_loader.js").read_text()
+            page = page.replace("<!-- FLINT_WASM_RUNTIME -->", f"<script>{loader}</script>\n<!-- FLINT_WASM_RUNTIME -->")
+
+        def wasm_tag(name, path):
+            tag = "flint-wasm" if name == "sketch" else f"flint-{name}-wasm"
+            data = path.read_bytes()
+            if not args.wasm_assets:
+                payload = base64.b64encode(data).decode("ascii")
+                return f'<script id="{tag}" type="application/octet-stream">{payload}</script>'
+            from sketch_wasm_abi import inspect
+            attributes = f'data-url="{_wasm_asset(data, destination)}"'
+            alternative = alternatives.get(name)
+            if alternative:
+                accelerated = alternative.read_bytes()
+                a, b = inspect(data)[0], inspect(accelerated)[0]
+                if ("+simd128" in a["features"] or "+simd128" not in b["features"] or
+                    any(a.get(k) != b.get(k) for k in ("exports", "memories", "layout"))):
+                    parser.error(f"Incompatible scalar and SIMD {name} modules")
+                simd_features[name] = b["features"]
+                attributes += f' data-simd="{_wasm_asset(accelerated, destination)}"'
+            return f'<script id="{tag}" type="application/octet-stream" {attributes}></script>'
+
+        audio_wasm_path = args.audio_wasm
+        if audio_wasm_path is None:
+            env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()
+            if env_audio:
+                audio_wasm_path = Path(env_audio)
         if audio_wasm_path and audio_wasm_path.is_file():
-            wasm_modules["audio"] = "flint-audio-wasm"
-        paths = {"sketch": args.runtime, "world": world_wasm_path, "pcg": pcg_wasm_path, "audio": audio_wasm_path}
-        manifest = linked_worker_manifest(wasm_modules, {k: paths[k] for k in wasm_modules}, worker=bool(args.worker))
-        if simd_features:
-            manifest["simdFeatures"] = simd_features
-        meta["wasm_worker"] = bool(args.worker)
-        meta["wasm_world"] = bool(has_world_wasm)
-        meta["wasm_pcg"] = bool(has_pcg_wasm)
-        meta["pcg_live_instances"] = bool(has_pcg_wasm)
-        meta["pcg_live_remix"] = bool(has_pcg_wasm)
-        manifest_script = (
-            f'<script id="flint-wasm-manifest" type="application/json">{_safe_script_json(manifest)}</script>\n'
-            f"<script>{generate_worker_bootstrap_js(manifest)}</script>\n"
-        )
-        page = page.replace(
-            "<!-- FLINT_WASM_RUNTIME -->",
-            f"{manifest_script}<!-- FLINT_WASM_RUNTIME -->",
-        )
-    if args.runtime or has_world_wasm or has_pcg_wasm:
-        adapter = wrap_scoped_runtime(
-            "\n".join(
-                Path(__file__).with_name(script_name).read_text()
-                for script_name in ("sketch_runtime.js",)
-            ),
-            include_compat=False,
-        )
-        if args.runtime:
             page = page.replace(
                 "<!-- FLINT_WASM_RUNTIME -->",
-                f'{wasm_tag("sketch", args.runtime)}\n'
-                f"<script>{adapter}</script>",
+                f'{wasm_tag("audio", audio_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
             )
-        else:
+        if world_wasm_path is None:
+            env_world = os.environ.get("FLINT_WORLD_WASM", "").strip()
+            if env_world:
+                world_wasm_path = Path(env_world)
+        has_world_wasm = bool(world_wasm_path and world_wasm_path.is_file())
+        if has_world_wasm:
             page = page.replace(
                 "<!-- FLINT_WASM_RUNTIME -->",
-                f"<script>{adapter}</script>",
+                f'{wasm_tag("world", world_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
             )
+        if pcg_wasm_path is None:
+            env_pcg = os.environ.get("FLINT_PCG_WASM", "").strip()
+            if env_pcg:
+                pcg_wasm_path = Path(env_pcg)
+        has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
+        if has_pcg_wasm:
+            # `sketch_webgpu_compute.js` is already bundled once in CORE_RUNTIME_FILES;
+            # do not inject a duplicate <script> tag here.
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f'{wasm_tag("pcg", pcg_wasm_path)}\n'
+                f"<!-- FLINT_WASM_RUNTIME -->",
+            )
+        if (alternatives.get("world") and not has_world_wasm) or (alternatives.get("pcg") and not has_pcg_wasm):
+            parser.error("Each SIMD alternative requires its scalar module")
+        if use_worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
+            from sketch_wasm import linked_worker_manifest, generate_worker_bootstrap_js
+
+            wasm_modules = {}
+            if args.runtime:
+                wasm_modules["sketch"] = "flint-wasm"
+            if has_world_wasm:
+                wasm_modules["world"] = "flint-world-wasm"
+            if has_pcg_wasm:
+                wasm_modules["pcg"] = "flint-pcg-wasm"
+            if audio_wasm_path and audio_wasm_path.is_file():
+                wasm_modules["audio"] = "flint-audio-wasm"
+            paths = {"sketch": args.runtime, "world": world_wasm_path, "pcg": pcg_wasm_path, "audio": audio_wasm_path}
+            manifest = linked_worker_manifest(wasm_modules, {k: paths[k] for k in wasm_modules}, worker=use_worker)
+            if args.unified_world_pcg:
+                manifest["shared_linear_memory"] = True
+                manifest["arena_allocator"] = True
+                manifest["unified_world_pcg"] = True
+            if simd_features:
+                manifest["simdFeatures"] = simd_features
+            meta["wasm_worker"] = use_worker
+            meta["wasm_world"] = bool(has_world_wasm)
+            meta["wasm_pcg"] = bool(has_pcg_wasm)
+            meta["wasm_unified_world_pcg"] = bool(args.unified_world_pcg)
+            meta["pcg_live_instances"] = bool(has_pcg_wasm)
+            meta["pcg_live_remix"] = bool(has_pcg_wasm)
+            manifest_script = (
+                f'<script id="flint-wasm-manifest" type="application/json">{_safe_script_json(manifest)}</script>\n'
+                f"<script>{generate_worker_bootstrap_js(manifest)}</script>\n"
+            )
+            page = page.replace(
+                "<!-- FLINT_WASM_RUNTIME -->",
+                f"{manifest_script}<!-- FLINT_WASM_RUNTIME -->",
+            )
+        if args.runtime or has_world_wasm or has_pcg_wasm:
+            adapter = wrap_scoped_runtime(
+                "\n".join(
+                    Path(__file__).with_name(script_name).read_text()
+                    for script_name in ("sketch_runtime.js",)
+                ),
+                include_compat=False,
+            )
+            if args.runtime:
+                page = page.replace(
+                    "<!-- FLINT_WASM_RUNTIME -->",
+                    f'{wasm_tag("sketch", args.runtime)}\n'
+                    f"<script>{adapter}</script>",
+                )
+            else:
+                page = page.replace(
+                    "<!-- FLINT_WASM_RUNTIME -->",
+                    f"<script>{adapter}</script>",
+                )
+    finally:
+        if unified_tmp is not None:
+            unified_tmp.cleanup()
+    page = page.replace("@FLINT_META@", _safe_script_json(meta))
     ui = args.ui or entry.with_suffix(".web.html")
     fragment = ui.read_text() if args.ui or ui.is_file() else ""
     ui_root = ui.parent.resolve()

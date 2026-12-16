@@ -23,6 +23,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -419,7 +420,16 @@ def _compile_mojo_incremental(
             rel_src = str(src.relative_to(run_cwd))
         except ValueError:
             rel_src = str(src)
+        use_mojopkg = eff_env.get("FLINT_USE_MOJOPKG", "1") == "1" and _has_mojopkg_cache(root)
+        eff_env["FLINT_USE_MOJOPKG"] = "1" if use_mojopkg else "0"
         cmd = [mojo_bin, "build", rel_src, "-o", str(tmp_bin)]
+        if use_mojopkg:
+            pkgs_dir = (root / "build" / "pkgs").resolve()
+            try:
+                pkgs_arg = str(pkgs_dir.relative_to(run_cwd))
+            except ValueError:
+                pkgs_arg = str(pkgs_dir)
+            cmd.extend(["-I", pkgs_arg])
         for inc_d in inc_dirs:
             try:
                 inc_arg = str(inc_d.relative_to(run_cwd))
@@ -3940,6 +3950,35 @@ def _write_sha256sums(dest: Path, paths: Sequence[Path]) -> Path:
     return sha_path
 
 
+def _host_appimage_arch() -> str:
+    """Maps host `platform.machine()` to canonical AppImage architecture naming (`x86_64` / `aarch64`, #036)."""
+    mach = platform.machine().strip().lower()
+    if mach in ("aarch64", "arm64"):
+        return "aarch64"
+    if mach in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    return mach or "x86_64"
+
+
+def _is_excluded_itch_archive(file_path: Path, channel_dir: Path) -> bool:
+    """Excludes pre-existing distributor archives (`*-win64.zip`, `*-notary.zip`, `*.dmg`, etc.)
+    when zipping itch.io channel bundles so archives never recursively embed another `.zip` (#036)."""
+    name_l = file_path.name.lower()
+    if name_l.endswith(("-win64.zip", "-notary.zip", "-macos.dmg")):
+        return True
+    try:
+        if file_path.parent.resolve() == channel_dir.resolve() and file_path.suffix.lower() in (
+            ".zip",
+            ".dmg",
+            ".appimage",
+            ".flatpak",
+        ):
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def publish_project(
     target: str,
     *,
@@ -3961,6 +4000,7 @@ def publish_project(
     audio_wasm: Optional[Path] = None,
     world_wasm: Optional[Path] = None,
     pcg_wasm: Optional[Path] = None,
+    unified_world_pcg: bool = False,
     simd_world_wasm: Optional[Path] = None,
     simd_pcg_wasm: Optional[Path] = None,
     wasm_assets: bool = False,
@@ -4145,7 +4185,9 @@ def publish_project(
                 if og_url:
                     web_cmd.extend(["--og-url", og_url])
                 web_cmd.extend(module_args)
-                if pcg_wasm:
+                if unified_world_pcg:
+                    web_cmd.append("--unified-world-pcg")
+                if pcg_wasm or unified_world_pcg:
                     web_cmd.append("--worker")
                 if custom_wgsl is not None and custom_wgsl.is_file():
                     web_cmd.extend(["--custom-wgsl", str(custom_wgsl)])
@@ -4316,7 +4358,8 @@ def publish_project(
         _generate_card_png(icon_path, 256, 256)
         artifacts.append(str(icon_path))
 
-        out_appimage = dest / f"{kebab}-{app_ver}-x86_64.AppImage"
+        appimage_arch = _host_appimage_arch()
+        out_appimage = dest / f"{kebab}-{app_ver}-{appimage_arch}.AppImage"
         appimage_cmd = ["appimagetool", str(appdir), str(out_appimage)]
         commands.append(appimage_cmd)
         bundle_built = False
@@ -4350,6 +4393,7 @@ def publish_project(
             "name": kebab,
             "title": title,
             "version": app_ver,
+            "arch": appimage_arch,
             "appdir": str(appdir),
             "output_appimage": str(out_appimage),
             "bundle_built": bundle_built,
@@ -4752,7 +4796,21 @@ def publish_project(
         out_dmg = dest / f"{kebab}-{app_ver}-macos.dmg"
         dmg_cmd = ["hdiutil", "create", "-volname", title, "-srcfolder", str(app_bundle), "-ov", "-format", "UDZO", str(out_dmg)]
         commands.append(dmg_cmd)
+        if apple_identity:
+            dmg_sign_cmd = ["codesign", "--force", "--timestamp", "--sign", sign_identity_arg, str(out_dmg)]
+        elif allow_adhoc:
+            dmg_sign_cmd = ["codesign", "--force", "--sign", "-", str(out_dmg)]
+        else:
+            dmg_sign_cmd = ["codesign", "--force", "--timestamp", "--sign", "<APPLE_SIGNING_IDENTITY>", str(out_dmg)]
+        commands.append(dmg_sign_cmd)
+        dmg_submit_cmd = ["xcrun", "notarytool", "submit", str(out_dmg), "--keychain-profile", notary_profile, "--wait"] if notary_profile else []
+        dmg_staple_cmd = ["xcrun", "stapler", "staple", str(out_dmg)] if notary_profile else []
+        if notary_profile:
+            commands.append(dmg_submit_cmd)
+            commands.append(dmg_staple_cmd)
         bundle_built = False
+        dmg_signed = False
+        dmg_notarized = False
         dmg_error = ""
         dmg_note = ""
         if not dry_run and not dir_only:
@@ -4771,6 +4829,19 @@ def publish_project(
                         )
                     else:
                         bundle_built = True
+                        if os.environ.get("FLINT_SIGN_RELEASE") == "1" and sign_identity_arg:
+                            if not shutil.which("codesign"):
+                                raise RuntimeError("FLINT_SIGN_RELEASE=1 requires `codesign` on PATH for outer .dmg signing.")
+                            subprocess.run(dmg_sign_cmd, check=True)
+                            executed.append({"cmd": dmg_sign_cmd, "returncode": 0, "stderr": ""})
+                            dmg_signed = True
+                            if notary_profile:
+                                if not shutil.which("xcrun"):
+                                    raise RuntimeError("APPLE_NOTARY_PROFILE requires `xcrun` on PATH for outer .dmg notarization.")
+                                for ncmd in (dmg_submit_cmd, dmg_staple_cmd):
+                                    subprocess.run(ncmd, check=True)
+                                    executed.append({"cmd": ncmd, "returncode": 0, "stderr": ""})
+                                dmg_notarized = True
                         artifacts.append(str(out_dmg))
             else:
                 dmg_note = "hdiutil requires macOS host; .app bundle staged (run on macOS to emit .dmg)"
@@ -4802,6 +4873,8 @@ def publish_project(
             "notarization_configured": bool(notary_profile),
             "signed": mac_signed,
             "notarized": mac_notarized,
+            "dmg_signed": dmg_signed,
+            "dmg_notarized": dmg_notarized,
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -4818,6 +4891,8 @@ def publish_project(
             "target": target,
             "out_dir": str(dest),
             "bundle_built": bundle_built,
+            "dmg_signed": dmg_signed,
+            "dmg_notarized": dmg_notarized,
             "artifacts": artifacts,
             "commands": commands,
             "executed": executed,
@@ -4939,7 +5014,7 @@ def publish_project(
             ghost=ghost,
             audio_wasm=audio_wasm,
             world_wasm=world_wasm,
-            pcg_wasm=pcg_wasm, wasm_assets=wasm_assets,
+            pcg_wasm=pcg_wasm, unified_world_pcg=unified_world_pcg, wasm_assets=wasm_assets,
             simd_world_wasm=simd_world_wasm, simd_pcg_wasm=simd_pcg_wasm,
             custom_wgsl=custom_wgsl,
             room=room,
@@ -4951,7 +5026,7 @@ def publish_project(
         if not dry_run and (html5_dir / "index.html").is_file():
             with zipfile.ZipFile(html5_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for file_path in sorted(html5_dir.rglob("*")):
-                    if file_path.is_file():
+                    if file_path.is_file() and not _is_excluded_itch_archive(file_path, html5_dir):
                         zf.write(file_path, arcname=file_path.relative_to(html5_dir).as_posix())
             html5_zip_built = True
             artifacts.append(str(html5_zip))
@@ -5000,7 +5075,7 @@ def publish_project(
         if not dry_run:
             with zipfile.ZipFile(linux_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for file_path in sorted(linux_dir.rglob("*")):
-                    if file_path.is_file():
+                    if file_path.is_file() and not _is_excluded_itch_archive(file_path, linux_dir):
                         zf.write(file_path, arcname=file_path.relative_to(linux_dir).as_posix())
             linux_zip_built = True
             artifacts.append(str(linux_zip))
@@ -5034,7 +5109,7 @@ def publish_project(
         if not dry_run:
             with zipfile.ZipFile(windows_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for file_path in sorted(windows_dir.rglob("*")):
-                    if file_path.is_file():
+                    if file_path.is_file() and not _is_excluded_itch_archive(file_path, windows_dir):
                         zf.write(file_path, arcname=file_path.relative_to(windows_dir).as_posix())
             windows_zip_built = True
             artifacts.append(str(windows_zip))
@@ -5068,7 +5143,7 @@ def publish_project(
         if not dry_run:
             with zipfile.ZipFile(macos_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for file_path in sorted(macos_dir.rglob("*")):
-                    if file_path.is_file():
+                    if file_path.is_file() and not _is_excluded_itch_archive(file_path, macos_dir):
                         zf.write(file_path, arcname=file_path.relative_to(macos_dir).as_posix())
             macos_zip_built = True
             artifacts.append(str(macos_zip))
@@ -5890,6 +5965,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     backend.add_argument("--direct-wasm32", action="store_true", help="Compile the sketch callback with the direct wasm32 SDK.")
     p.add_argument("--wasm-assets", action="store_true", help="For hosted web exports: serve immutable Wasm files.")
     p.add_argument("--pcg-wasm", type=Path, help="For web: terrain worker module.")
+    p.add_argument("--unified-world-pcg", action="store_true", help="For web: compile & bundle unified shared-memory world_runtime.wasm + pcg_runtime.wasm.")
     p.add_argument("--simd-world-wasm", type=Path, help="For hosted Wasm: alternative SIMD world module.")
     p.add_argument("--simd-pcg-wasm", type=Path, help="For hosted Wasm: alternative SIMD terrain module.")
     p.add_argument("--world-wasm", type=Path, default=None, help="For web: optional compiled wasm32 6-DOF WorldRuntime .wasm module.")
@@ -5931,7 +6007,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             ghost=args.ghost,
             audio_wasm=args.audio_wasm,
             world_wasm=args.world_wasm,
-            pcg_wasm=args.pcg_wasm, wasm_assets=args.wasm_assets, direct_wasm32=args.direct_wasm32, pinned_wasm32=args.pinned_wasm32,
+            pcg_wasm=args.pcg_wasm, unified_world_pcg=args.unified_world_pcg, wasm_assets=args.wasm_assets, direct_wasm32=args.direct_wasm32, pinned_wasm32=args.pinned_wasm32,
             simd_world_wasm=args.simd_world_wasm, simd_pcg_wasm=args.simd_pcg_wasm,
             custom_wgsl=args.custom_wgsl,
             room=args.room,
