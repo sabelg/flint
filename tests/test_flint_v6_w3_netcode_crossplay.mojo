@@ -152,6 +152,7 @@ from flint.net.coop_oplog import (
 from flint.net.crypto import AeadKey, ReplayWindow64, constant_time_eq, sha512, zeroize_bytes
 from flint.net.hub import NetHub
 from flint.net.plugin import (
+    NET_MODE_CLIENT,
     NET_MODE_SERVER,
     NET_MODE_VIRTUAL,
     NetConfigResource,
@@ -161,6 +162,7 @@ from flint.net.plugin import (
     NetRollbackPlugin,
     NetTransportResource,
     NetworkIdentityComponent,
+    PredictionPlugin,
     PredictionResource,
     ReplicationComponent,
     ReplicationGraphResource,
@@ -170,7 +172,7 @@ from flint.net.plugin import (
     _DriverBridgeRollbackWorld,
     register_net_pod_component,
 )
-from flint.net.lag_comp import StaticOcclusionWorld
+from flint.net.lag_comp import StaticOcclusionWorld, physics_world_static_raycast_cb
 from flint.net.prediction import PredictedState, PredictionCollisionWorld
 from flint.net.kex import (
     ENCRYPTED_CONNECT_TOKEN_BYTES,
@@ -259,7 +261,11 @@ from flint.net.voip import (
     encode_voice_frame_opus,
 )
 from flint.net.ws_transport import (
+    DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256,
+    DTLS_RECORD_HEADER_BYTES,
     DataChannelFrame,
+    SCTP_CHUNK_DATA,
+    SCTP_CHUNK_SACK,
     SCTP_PPID_WEBRTC_BINARY,
     SctpPacket,
     TLS_CONTENT_APPLICATION_DATA,
@@ -268,6 +274,8 @@ from flint.net.ws_transport import (
     WS_OP_TEXT,
     WebBridgeGateway,
     WebRtcTransportSession,
+    dtls_wrap_record,
+    verify_x509_hostname,
     WsTransport,
     extract_x509_ed25519_pubkey,
     tls13_build_client_finished,
@@ -648,8 +656,8 @@ def test_pillar2_rep_graph_chunking_rooms_and_spectator() raises:
 
 
 def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
-    # 1. Pure-Mojo TLS 1.3 (`wss://`) handshake + AEAD record wrap/unwrap
-    var tls_c = Tls13Session(is_server=False)
+    # 1. Pure-Mojo TLS 1.3 (`wss://`) handshake + AEAD record wrap/unwrap (explicit local self-signed opt-in)
+    var tls_c = Tls13Session(is_server=False, allow_self_signed=True)
     var tls_s = Tls13Session(is_server=True)
     var ch = tls13_build_client_hello(tls_c, "play.flint.dev")
     var sh = tls13_build_server_hello(tls_s, ch)
@@ -706,6 +714,7 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     assert_true(nat_sym.is_symmetric_nat())
 
     # Complete DTLS/TLS 1.3 handshake inside WebRtcTransportSession & send SCTP DataChannelFrame
+    rtc_cli.dtls.allow_self_signed = True
     var d_ch = tls13_build_client_hello(rtc_cli.dtls, "rtc.flint.dev")
     var d_sh = tls13_build_server_hello(rtc_srv.dtls, d_ch)
     assert_true(d_sh[0])
@@ -1685,6 +1694,8 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     var tls_c = Tls13Session(is_server=False)
     var tls_s = Tls13Session(is_server=True)
     assert_true(tls_s.set_server_identity(ed_seed, "game.flint.local"))
+    assert_true(tls_c.set_expected_peer_pubkey(ed_pub))
+    tls_c.set_expected_hostname("game.flint.local")
     var ch = tls13_build_client_hello(tls_c, "game.flint.local")
     var sh = tls13_build_server_hello(tls_s, ch)
     assert_true(sh[0])
@@ -1699,6 +1710,7 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
 
     var rtc_s = WebRtcTransportSession(is_server=True)
     var rtc_c = WebRtcTransportSession(is_server=False)
+    rtc_c.dtls.allow_self_signed = True
     var rch = tls13_build_client_hello(rtc_c.dtls, "rtc.flint.local")
     var rsh = tls13_build_server_hello(rtc_s.dtls, rch)
     assert_true(rsh[0] and tls13_process_server_hello(rtc_c.dtls, rsh[1]))
@@ -1908,7 +1920,7 @@ def test_round4_v8_netcode_security_ui_cutover() raises:
     assert_false(fc_log.apply_op(unauth_op, physical_ms=UInt64(1000)))
 
     # TLS 1.3 server rejects app data before client Finished and rejects tampered client Finished MAC
-    var tc = Tls13Session(is_server=False)
+    var tc = Tls13Session(is_server=False, allow_self_signed=True)
     var ts = Tls13Session(is_server=True)
     var ch = tls13_build_client_hello(tc, "v8.flint.local")
     var sh = tls13_build_server_hello(ts, ch)
@@ -4932,6 +4944,283 @@ def test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect() raises:
     _ = wsim.now_ms()
 
 
+def _pod3_pred_restep_hook(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    _net_id: Int,
+    _state: PredictedState,
+    _dt: Float32,
+):
+    pass
+
+
+def _pod3_split_dtls_records(flight: List[UInt8]) -> List[List[UInt8]]:
+    var out = List[List[UInt8]]()
+    var off = 0
+    while off + DTLS_RECORD_HEADER_BYTES <= len(flight):
+        var rlen = (Int(flight[off + 11]) << 8) | Int(flight[off + 12])
+        var total = DTLS_RECORD_HEADER_BYTES + rlen
+        if off + total > len(flight):
+            break
+        var rec = List[UInt8](capacity=total)
+        for i in range(total):
+            rec.append(flight[off + i])
+        out.append(rec^)
+        off += total
+    return out^
+
+
+def test_pod3_tls13_dtls12_sctp_netplugin_lagcomp() raises:
+    # 1. TLS 1.3 fail-closed cert verification: default rejects unknown cert; pin/CA/hostname verified
+    var seed = List[UInt8](length=32, fill=UInt8(0x3A))
+    var pub = ed25519_public_key(seed)
+    var wrong_pub = pub.copy()
+    wrong_pub[0] ^= UInt8(0x55)
+
+    var s_unk = Tls13Session(is_server=True)
+    assert_true(s_unk.set_server_identity(seed, "api.flint.dev"))
+    var c_default = Tls13Session(is_server=False)  # allow_self_signed=False by default!
+    var sh_unk = tls13_build_server_hello(s_unk, tls13_build_client_hello(c_default, "api.flint.dev"))
+    assert_true(sh_unk[0])
+    assert_false(tls13_process_server_hello(c_default, sh_unk[1]), "TLS 1.3 must fail-closed on unpinned unknown cert")
+    assert_false(c_default.cert_verified)
+
+    # Wrong pubkey pin fails
+    var s_pin_bad = Tls13Session(is_server=True)
+    assert_true(s_pin_bad.set_server_identity(seed, "api.flint.dev"))
+    var c_pin_bad = Tls13Session(is_server=False)
+    assert_true(c_pin_bad.set_expected_peer_pubkey(wrong_pub))
+    var sh_pb = tls13_build_server_hello(s_pin_bad, tls13_build_client_hello(c_pin_bad, "api.flint.dev"))
+    assert_false(tls13_process_server_hello(c_pin_bad, sh_pb[1]), "TLS 1.3 must reject mismatched pubkey pin")
+
+    # Wrong hostname fails even with matching pin
+    var s_host_bad = Tls13Session(is_server=True)
+    assert_true(s_host_bad.set_server_identity(seed, "api.flint.dev"))
+    var c_host_bad = Tls13Session(is_server=False)
+    assert_true(c_host_bad.set_expected_peer_pubkey(pub))
+    c_host_bad.set_expected_hostname("evil.example.com")
+    var sh_hb = tls13_build_server_hello(s_host_bad, tls13_build_client_hello(c_host_bad, "api.flint.dev"))
+    assert_false(tls13_process_server_hello(c_host_bad, sh_hb[1]), "TLS 1.3 must reject hostname mismatch")
+    assert_true(verify_x509_hostname(s_host_bad.cert_der, "api.flint.dev"))
+    assert_false(verify_x509_hostname(s_host_bad.cert_der, "other.flint.dev"))
+
+    # Trusted CA verification succeeds
+    var s_ca = Tls13Session(is_server=True)
+    assert_true(s_ca.set_server_identity(seed, "ca.flint.dev"))
+    var c_ca = Tls13Session(is_server=False)
+    assert_true(c_ca.add_trusted_ca_pubkey(pub))
+    c_ca.set_expected_hostname("ca.flint.dev")
+    var sh_ca = tls13_build_server_hello(s_ca, tls13_build_client_hello(c_ca, "ca.flint.dev"))
+    assert_true(tls13_process_server_hello(c_ca, sh_ca[1]), "TLS 1.3 trusted CA + hostname must pass")
+    assert_true(c_ca.cert_verified)
+
+    # 2. DTLS 1.2: SDP fingerprint mismatch fails, handshake_complete gated on ServerFinished,
+    #    0xC02B AES-128-GCM negotiation, multi-packet UDP flights, and DTLS flight retransmission timer!
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 6100)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 6101)
+
+    # 2a. SDP fingerprint mismatch fails handshake
+    var d_srv_fp = WebRtcTransportSession(is_server=True)
+    var d_cli_badfp = WebRtcTransportSession(is_server=False)
+    d_cli_badfp.set_expected_sdp_fingerprint("sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF")
+    var fp_ch1 = d_cli_badfp.build_dtls_client_hello()
+    var fp_hvr = d_srv_fp.handle_dtls_record(fp_ch1, ep_c)
+    var fp_ch2 = d_cli_badfp.handle_dtls_record(fp_hvr[1], ep_s)
+    var fp_f4 = d_srv_fp.handle_dtls_record(fp_ch2[1], ep_c)
+    assert_false(d_cli_badfp.handle_dtls_record(fp_f4[1], ep_s)[0], "DTLS 1.2 must fail on SDP SHA-256 fingerprint mismatch")
+
+    # 2b. AES-128-GCM (0xC02B) + valid SDP fingerprint + multi-packet fragmented Flight 4 & Flight 5 + ServerFinished gate + RTX timer
+    var d_srv = WebRtcTransportSession(is_server=True)
+    var d_cli = WebRtcTransportSession(is_server=False)
+    d_cli.dtls_preferred_cipher = DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
+    d_srv.dtls_preferred_cipher = DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256
+    var srv_fp = d_srv.cert_fingerprint_sha256()
+    d_cli.set_expected_sdp_fingerprint("sha-256 " + srv_fp)
+
+    var ch1 = d_cli.build_dtls_client_hello()
+    # Retransmission timer triggers after 1000ms and doubles backoff to 2000ms
+    var rtx_early = d_cli.poll_dtls_retransmit(500.0)
+    assert_false(rtx_early[0])
+    var rtx_hit = d_cli.poll_dtls_retransmit(600.0)
+    assert_true(rtx_hit[0] and len(rtx_hit[1]) == len(ch1))
+    assert_equal(d_cli.dtls_rtx_count, 1)
+    assert_true(d_cli.dtls_rtx_timeout_ms >= 1999.0)
+
+    var r_hvr = d_srv.handle_dtls_record(ch1, ep_c)
+    var r_ch2 = d_cli.handle_dtls_record(r_hvr[1], ep_s)
+    var r_f4 = d_srv.handle_dtls_record(r_ch2[1], ep_c)
+    assert_true(r_f4[0])
+    assert_equal(d_srv.dtls_negotiated_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+
+    # Split Flight 4 into 4 separate UDP datagrams (ServerHello, Certificate, SKE, ServerHelloDone)
+    var f4_pkts = _pod3_split_dtls_records(r_f4[1])
+    assert_equal(len(f4_pkts), 4)
+    assert_true(d_cli.handle_dtls_record(f4_pkts[0], ep_s)[0] and len(d_cli.handle_dtls_record(f4_pkts[1], ep_s)[1]) == 0)
+    var f4_ske_res = d_cli.handle_dtls_record(f4_pkts[2], ep_s)
+    assert_true(f4_ske_res[0] and len(f4_ske_res[1]) == 0)
+    var r_f5 = d_cli.handle_dtls_record(f4_pkts[3], ep_s)
+    assert_true(r_f5[0] and len(r_f5[1]) >= 25)
+    # CRITICAL P0: client MUST NOT be handshake_complete before ServerFinished is verified!
+    assert_false(d_cli.dtls.handshake_complete, "DTLS client must not mark handshake_complete before ServerFinished")
+
+    # Split Flight 5 into 3 separate UDP datagrams (CKE, CCS, ClientFinished)
+    var f5_pkts = _pod3_split_dtls_records(r_f5[1])
+    assert_equal(len(f5_pkts), 3)
+    var s_cke = d_srv.handle_dtls_record(f5_pkts[0], ep_c)
+    assert_true(s_cke[0] and len(s_cke[1]) == 0)
+    var s_ccs = d_srv.handle_dtls_record(f5_pkts[1], ep_c)
+    assert_true(s_ccs[0] and len(s_ccs[1]) == 0)
+    var r_f6 = d_srv.handle_dtls_record(f5_pkts[2], ep_c)
+    assert_true(r_f6[0] and d_srv.dtls.handshake_complete and len(r_f6[1]) >= 25)
+
+    # Deliver Flight 6 (CCS + ServerFinished) -> NOW client handshake_complete becomes True!
+    var r_done = d_cli.handle_dtls_record(r_f6[1], ep_s)
+    assert_true(r_done[0] and d_cli.dtls.handshake_complete and d_cli.dtls_server_finished_verified)
+    assert_equal(d_cli.dtls_negotiated_cipher, DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+
+    # 3. SCTP: multi-chunk bundled decoding, SACK cumulative-TSN ack + unacked reliable retransmit queue, & ordered RX buffer
+    var p0 = _bytes_from_str("ordered-pkt-0")
+    var p1 = _bytes_from_str("ordered-pkt-1")
+    var p2 = _bytes_from_str("ordered-pkt-2")
+    var s0 = d_cli.seal_data_channel_frame(channel_id=3, payload=p0, ordered=True, reliable=True, now_ms=100.0)
+    var s1 = d_cli.seal_data_channel_frame(channel_id=3, payload=p1, ordered=True, reliable=True, now_ms=100.0)
+    var s2 = d_cli.seal_data_channel_frame(channel_id=3, payload=p2, ordered=True, reliable=True, now_ms=100.0)
+    assert_true(s0[0] and s1[0] and s2[0])
+    assert_equal(len(d_cli.sctp_unacked_queue), 3)
+
+    # Before SACK, poll_sctp_retransmit at t=400ms re-emits all 3 reliable frames
+    var rtx_pkts = d_cli.poll_sctp_retransmit(400.0)
+    assert_equal(len(rtx_pkts), 3)
+    assert_equal(d_cli.sctp_retransmissions, 3)
+
+    # Deliver s2 and s1 out-of-order to server -> buffered, 0 delivered yet!
+    var rx_o2 = d_srv.handle_application_record(s2[1])
+    var rx_o1 = d_srv.handle_application_record(s1[1])
+    assert_true(rx_o2[0] and len(rx_o2[1].payload) == 0)
+    assert_true(rx_o1[0] and len(rx_o1[1].payload) == 0)
+    assert_equal(len(d_srv.sctp_ordered_rx_buf), 2)
+
+    # Deliver s0 -> releases s0 immediately and drains s1, s2 in exact order into pop_ready_frames()!
+    var rx_o0 = d_srv.handle_application_record(s0[1])
+    assert_true(rx_o0[0] and constant_time_eq(rx_o0[1].payload, p0))
+    var drained = d_srv.pop_ready_frames()
+    assert_equal(len(drained), 2)
+    assert_true(constant_time_eq(drained[0].payload, p1))
+    assert_true(constant_time_eq(drained[1].payload, p2))
+    assert_equal(len(d_srv.sctp_ordered_rx_buf), 0)
+
+    # Bundled SCTP packet with SACK(cum_tsn=2) + 2 unordered DATA chunks in a single DTLS record!
+    var bundle_chunks = List[List[UInt8]]()
+    bundle_chunks.append(SctpPacket.build_sack_chunk(UInt32(2)))
+    var df_a = DataChannelFrame(channel_id=4, ppid=SCTP_PPID_WEBRTC_BINARY, ordered=False, reliable=False, tsn=UInt32(10), ssn=UInt16(0), payload=_bytes_from_str("bundle-A"))
+    var df_b = DataChannelFrame(channel_id=4, ppid=SCTP_PPID_WEBRTC_BINARY, ordered=False, reliable=False, tsn=UInt32(11), ssn=UInt16(1), payload=_bytes_from_str("bundle-B"))
+    bundle_chunks.append(df_a.encode_sctp_chunk())
+    bundle_chunks.append(df_b.encode_sctp_chunk())
+    var bundled_raw = SctpPacket.encode_bundled(5000, 5000, d_cli.sctp_local_vtag, bundle_chunks)
+    var dec_all = SctpPacket.decode_all_chunks(bundled_raw)
+    assert_true(dec_all[0] and len(dec_all[4]) == 3)
+    var bundled_dtls = dtls_wrap_record(d_srv.dtls, TLS_CONTENT_APPLICATION_DATA, bundled_raw)
+    var b_res = d_cli.handle_application_record(bundled_dtls)
+    assert_true(b_res[0])
+    assert_equal(d_cli.sctp_peer_cum_tsn_ack, UInt32(2))
+    assert_equal(len(d_cli.sctp_unacked_queue), 1)  # TSNs 1 & 2 pruned, only TSN 3 remains!
+    assert_true(constant_time_eq(b_res[1].payload, _bytes_from_str("bundle-A")))
+    var b_extra = d_cli.pop_ready_frames()
+    assert_equal(len(b_extra), 1)
+    assert_true(constant_time_eq(b_extra[0].payload, _bytes_from_str("bundle-B")))
+
+    # 4. NetPlugin WebRtcTransportSession wiring + RollbackDriver preserves shared ParallelCommands + PredictionPlugin RTT & physics hook
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    app.add_plugin(NetPlugin())
+    app.add_plugin(PredictionPlugin[PhysicsRollbackInput](tracked_net_id=10))
+    var tr_ptr = app.resources.get_ptr_mut[NetTransportResource]().value()
+    var s_idx = tr_ptr[unsafe_offset=0].attach_webrtc_session(d_srv^)
+    assert_equal(tr_ptr[unsafe_offset=0].webrtc_session_count(), 1)
+    assert_true(tr_ptr[unsafe_offset=0].send_webrtc_frame(s_idx, UInt16(9), _bytes_from_str("via-netplugin"), ordered=False, reliable=False))
+    var outbox = tr_ptr[unsafe_offset=0].drain_webrtc_outbox()
+    assert_equal(len(outbox), 1)
+    var cli_got = d_cli.open_data_channel_frame(outbox[0][1])
+    assert_true(cli_got[0] and constant_time_eq(cli_got[1].payload, _bytes_from_str("via-netplugin")))
+
+    # Verify PredictionResource physics_restep_fn hook + real RTT pass-through
+    var pred_ptr = app.resources.get_ptr_mut[PredictionResource[PhysicsRollbackInput]]().value()
+    pred_ptr[unsafe_offset=0].set_physics_restep_hook(_pod3_pred_restep_hook)
+    var rep_ptr = app.resources.get_ptr_mut[NetReplicationResource]().value()
+    var cfg_ptr = app.resources.get_ptr_mut[NetConfigResource]().value()
+    cfg_ptr[unsafe_offset=0].mode = NET_MODE_CLIENT
+    var p_ent = app.world.spawn_empty()
+    _ = app.world.insert(p_ent, NetworkIdentityComponent(net_id=10, owner_peer_id=1, authority=0, is_local=True))
+    _ = pred_ptr[unsafe_offset=0].predict_local(rep_ptr[unsafe_offset=0], 1, PhysicsRollbackInput(), PredictedState(Vec3(0.0, 0.0, 0.0)))
+    rep_ptr[unsafe_offset=0].receiver.has_acked_input_seq = True
+    rep_ptr[unsafe_offset=0].receiver.last_acked_input_seq = 1
+    var auth_ent = ReplicatedEntity(10)
+    auth_ent.pos = Vec3(1.5, 0.0, 0.0)
+    auth_ent.vel = Vec3(0.0, 0.0, 0.0)
+    auth_ent.rot = Quat.identity()
+    auth_ent.active = True
+    rep_ptr[unsafe_offset=0].receiver.entities[10] = auth_ent
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(tr_ptr[unsafe_offset=0].webrtc_polls >= 1)
+    assert_true(pred_ptr[unsafe_offset=0].reconciliations >= 1)
+    assert_true(pred_ptr[unsafe_offset=0].physics_resteps >= 1)
+
+    # Verify RollbackDriver does NOT wipe unrelated pending commands in shared ParallelCommands!
+    var rb_ptr = app.resources.get_ptr_mut[RollbackDriverResource]().value()
+    rb_ptr[unsafe_offset=0].enabled = True
+    _ = rb_ptr[unsafe_offset=0].capture_tick(0, app.world, None)
+    var shared_cmds = ParallelCommands()
+    _ = shared_cmds.spawn_empty(0)
+    assert_equal(shared_cmds.pending_count(), 1)
+    rb_ptr[unsafe_offset=0].request_restore(0, 0)
+    var fix_ptr = app.resources.get_ptr_mut[FixedTime]().value()
+    fix_ptr[unsafe_offset=0].tick_count = 1
+    var w_addr = Int(Pointer(to=app.world))
+    var r_addr = Int(Pointer(to=app.resources))
+    var p_addr = Int(Pointer(to=app.pool))
+    var c_addr = Int(Pointer(to=shared_cmds))
+    var rb_sys_idx = app.schedule.find_system_id(STAGE_FIXED_UPDATE, "flint.net.rollback_driver")
+    assert_true(rb_sys_idx >= 0)
+    for si in range(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems)):
+        if app.schedule.stages[STAGE_FIXED_UPDATE].systems[si].id == rb_sys_idx:
+            var sfn = app.schedule.stages[STAGE_FIXED_UPDATE].systems[si].fn_ptr
+            sfn(
+                Pointer[World, MutAnyOrigin](unsafe_from_address=w_addr),
+                Pointer[Resources, MutAnyOrigin](unsafe_from_address=r_addr),
+                Pointer[JobPool, MutAnyOrigin](unsafe_from_address=p_addr),
+                Pointer[ParallelCommands, MutAnyOrigin](unsafe_from_address=c_addr),
+                0,
+            )
+            break
+    assert_equal(shared_cmds.pending_count(), 1, "RollbackDriver must NEVER clear unrelated shared ParallelCommands")
+    app.shutdown()
+
+    # 5. Lag-Comp: rotated static OBB cover does NOT false-occlude grazing shot + exact raycast callback
+    var walls = StaticOcclusionWorld()
+    # Thin wall rotated 45 deg around Y at (5, 0, 0): half_extents (2.0, 2.0, 0.1)
+    var q45 = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.78539816))
+    walls.add_wall_obb(Vec3(5.0, 0.0, 0.0), q45, Vec3(2.0, 2.0, 0.1))
+    # Ray passing through corner of the inflated world AABB (x=4.0, z=-1.0 -> x=6.0, z=-1.0?):
+    # At y=0, rotated box local X is along (0.707, 0, -0.707), local Z is along (0.707, 0, 0.707).
+    # Point (4.0, 0, -1.0) relative to (5, 0, 0) is (-1, 0, -1), whose local Z = -1.414 (far outside 0.1!),
+    # yet an inflated world AABB has half_x ~ 1.48, half_z ~ 1.48 which WOULD false-occlude (4.0, 0, -1.0)!
+    assert_false(
+        walls.is_segment_occluded(Vec3(0.0, 0.0, -1.0), Vec3(4.0, 0.0, -1.0)),
+        "Rotated OBB cover must not false-occlude ray passing outside rotated slab",
+    )
+    assert_true(
+        walls.is_segment_occluded(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0)),
+        "Rotated OBB cover must still occlude ray hitting center",
+    )
+    # Exact PhysicsWorld static raycast callback integration
+    var pw_occ = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_occ.add_box(Vec3(6.0, 0.0, 0.0), Vec3(0.5, 2.0, 2.0), Float32(0.0))
+    var walls_cb = StaticOcclusionWorld()
+    walls_cb.set_exact_raycast_callback(physics_world_static_raycast_cb, Int(Pointer(to=pw_occ)))
+    assert_true(walls_cb.is_segment_occluded(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0)))
+    assert_false(walls_cb.is_segment_occluded(Vec3(0.0, 5.0, 0.0), Vec3(10.0, 5.0, 0.0)))
+    _ = len(pw_occ.bodies)
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -4973,4 +5262,6 @@ def main() raises:
     print("[PASS] Round 15 v20-F Cutover: Real Rollback Combined ECS+Physics Checksums & Bridge Snapshots + Fail-Closed Relay Register & Short Control-Frame Guard")
     test_v21_f_ggpo_stall_resim_sync_noise_msg1_and_host_elect()
     print("[PASS] Round 16 v21-F Cutover: GGPO should_stall_frame + Post-Build resim_steps Sync + Noise Msg1 Empty Payload + Host-Elect Timeout/AEAD Gate + WebBridge Zero-Epoch JOIN")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_pod3_tls13_dtls12_sctp_netplugin_lagcomp()
+    print("[PASS] Pod 3 Cutover: TLS 1.3 Pin/CA/SAN Fail-Closed + DTLS 1.2 Fingerprint/ServerFinished/0xC02B/Multi-Pkt/RTX + SCTP Multi-Chunk/SACK/Ordered + NetPlugin/Prediction/Rollback + LagComp OBB/Callback")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

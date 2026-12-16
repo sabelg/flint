@@ -7,7 +7,7 @@ Budgeted Tactical AI (`tests/test_flint_v6_w2_physics_rl_ai.mojo`).
 from std.collections import List
 from std.math import abs, isfinite
 from std.memory import bitcast
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 from std.utils import StaticTuple
 
 from flint.ai.agent_env import (
@@ -20,6 +20,7 @@ from flint.ai.arena import (
 )
 from flint.ai.behavior_tree import (
     AiPlugin,
+    BT_NODE_ACTION,
     BT_NODE_SEQUENCE,
     BT_NODE_SERVICE,
     BT_NODE_WAIT,
@@ -29,7 +30,31 @@ from flint.ai.behavior_tree import (
     Blackboard,
     BtExecutionState,
     BtNode,
+    CURVE_LINEAR,
+    UtilityAiScorer,
+    UtilityConsideration,
+    UtilityOption,
 )
+from flint.anim.animator import Animator
+from flint.anim.graph import AnimGraphDef, StateDef
+from flint.anim.sync import ClipInfo
+from flint.assets.model import NativeAnimation, NativeChannel, NativeModel, NativeNode
+from flint.audio.acoustics import (
+    AcousticMaterialTable,
+    AcousticPortal,
+    AcousticPortalGraph,
+    evaluate_portal_diffraction,
+)
+from flint.audio.server import (
+    AudioAssetSlot,
+    AudioRtEngine,
+    BUS_SFX,
+    BUS_MUSIC,
+    MAX_PHYSICAL_VOICES,
+    MixSend,
+)
+from flint.audio.stream import _dup_fd_cloexec
+from flint.core.detmath import read_mxcsr, set_sim_float_mode, sim_float_mode_ok
 from flint.ai.game_verify import verify_multi_agent_env
 from flint.ai.perception_plugin import PerceiverComponent, PerceptionPlugin, PerceptionResource, StimulusComponent
 from flint.ai.tasks import BtAgentContext, BtTaskLibrary
@@ -48,13 +73,22 @@ from flint.ai.perception import (
     Perceiver,
     PerceptionSystem,
 )
-from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources, STAGE_FIXED_UPDATE
+from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources, STAGE_FIXED_UPDATE, STAGE_UPDATE
 from flint.assets.meshlet import AAA_VERTEX_BYTES
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import World
+from flint.ecs.world import (
+    Component,
+    ComponentBitSet,
+    Entity,
+    ParallelCommands,
+    STORAGE_TABLE,
+    World,
+    comp_hash64,
+    remap_provisional_entity,
+)
 from flint.ml.diff_physics import (
     DiffPhysParams,
     FS_SHAC_CKPT_OFF_ABA_BASE,
@@ -91,10 +125,14 @@ from flint.ml.vk_interop import SharedGpuBuffer
 from flint.ml.metatron import G1Sim
 from flint.nav.navmesh import (
     NAV_AREA_NULL,
+    NAV_QUERY_FAILED,
+    NAV_QUERY_SUCCESS,
     NavConvexVolume,
     NavMesh,
+    NavMeshConfig,
     NavObstacle,
     NavPoly,
+    NavQueryFilter,
     OffMeshLink,
 )
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
@@ -199,11 +237,15 @@ from flint.physics.wind import (
 )
 from flint.physics.wind_mirror import WIND_MIRROR_BYTES, WindMirrorBuffer
 from flint.physics.world import (
+    BODY_MOTION_DYNAMIC,
     BODY_MOTION_KINEMATIC,
+    BODY_MOTION_STATIC,
     PhysicsWorld,
     TARGET_CURRENT,
     TARGET_WAKE,
     TARGET_WATER,
+    TRIGGER_ENTER,
+    TriggerVolume,
 )
 from flint.physics.xpbd import ChainCollider, RigidAttachment
 from flint.physics.xpbd_tear import ClothAnchor, ClothTriangle, TearableCloth, TearableGrappleRope, TetMesh
@@ -5107,6 +5149,396 @@ def test_v23b_cutover() raises:
     print("[PASS] v23-B Cutover: xpbd_tear Live Parity (#043), Persistent GPU ABA Scratch + 108-D Heading-Local Obs/VJP (#045), Zero-Alloc Solver/Islands/Bodies (#037) & Collider-Less 3-DOF/Tendon Fast-Path (#040)")
 
 
+@fieldwise_init
+struct _Pod3LinkComp(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.Pod3LinkComp")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var target: Entity
+    var value: Int32
+
+
+def _pod3_remap_link_comp(payload_addr: Int, resolver_ctx_addr: Int):
+    var p = Pointer[_Pod3LinkComp, MutAnyOrigin](unsafe_from_address=payload_addr)
+    p[unsafe_offset=0].target = remap_provisional_entity(
+        resolver_ctx_addr, p[unsafe_offset=0].target
+    )
+
+
+@fieldwise_init
+struct _Pod3HookCounterComp(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.Pod3HookCounterComp")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var replace_count: Int32
+
+
+def _pod3_on_replace_hook(world_addr: Int, entity: Entity, _tid: Int):
+    ref w = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    var c_opt = w.get_ptr_mut[_Pod3HookCounterComp](entity)
+    if c_opt:
+        c_opt.value()[unsafe_offset=0].replace_count += 1
+
+
+def _pod3_par_cmd_sys_a(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    var lane = world_ptr[unsafe_offset=0].active_cmd_lane()
+    for i in range(4):
+        var pe = cmds_ptr[unsafe_offset=0].spawn_empty(lane)
+        cmds_ptr[unsafe_offset=0].insert(lane, pe, _Pod3HookCounterComp(Int32(i)))
+
+
+def _pod3_par_cmd_sys_b(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    # Intentionally write to lane 0 concurrently to verify per-lane synchronization never drops commands
+    _ = world_ptr[unsafe_offset=0].active_cmd_lane()
+    for i in range(4):
+        var pe = cmds_ptr[unsafe_offset=0].spawn_empty(0)
+        cmds_ptr[unsafe_offset=0].insert(0, pe, _Pod3HookCounterComp(Int32(100 + i)))
+
+
+def test_pod3_core_ecs_physics_nav_ai_anim_audio() raises:
+    # 1. Core detmath FP mode guard
+    set_sim_float_mode()
+    assert_true(sim_float_mode_ok())
+    _ = read_mxcsr()
+
+    # 2. Core/ECS: ParallelCommands lane safety + Schedule cmd_lane assignment + Entity payload remapper + on_replace + Relations
+    var app = EngineApp(AppConfig(headless=True, worker_threads=2))
+    var s_a = app.schedule.add_system(
+        STAGE_UPDATE, "pod3.cmd_a", _pod3_par_cmd_sys_a, parallel=True, uses_commands=True
+    )
+    var s_b = app.schedule.add_system(
+        STAGE_UPDATE, "pod3.cmd_b", _pod3_par_cmd_sys_b, parallel=True, uses_commands=True
+    )
+    assert_true(app.schedule.system_cmd_lane(STAGE_UPDATE, s_a) != app.schedule.system_cmd_lane(STAGE_UPDATE, s_b))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(app.world.entity_count(), 8, "ParallelCommands must not drop any commands across concurrent systems")
+    app.shutdown()
+
+    # Provisional Entity payload remapper + on_replace hook + ECS (Relation, Target) pair index with cascade-despawn
+    var w = World()
+    w.register_entity_ref_remapper[_Pod3LinkComp](_pod3_remap_link_comp)
+    w.register_on_replace_hook[_Pod3LinkComp](comp_hash64("pod3.replace_hook"), _pod3_on_replace_hook)
+
+    var pcmds = ParallelCommands()
+    var prov_parent = pcmds.spawn_empty(0, order_key=1)
+    var prov_child = pcmds.spawn_empty(1, order_key=2)
+    pcmds.insert(1, prov_child, _Pod3LinkComp(prov_parent, Int32(42)), order_key=3)
+    # Cross-lane forward reference: lane 0 inserts reference to prov_future spawned later at order_key=5!
+    var prov_future = pcmds.spawn_empty(2, order_key=5)
+    pcmds.insert(0, prov_parent, _Pod3LinkComp(prov_future, Int32(7)), order_key=4)
+    w.flush_commands(pcmds)
+    assert_equal(w.entity_count(), 3)
+
+    # Check both provisional references were remapped to real live non-provisional entities!
+    var b_link = w.bit_for[_Pod3LinkComp]()
+    var link_ents = w.query_entities(b_link)
+    assert_equal(len(link_ents), 2)
+    for i in range(len(link_ents)):
+        var lp = w.get_ptr[_Pod3LinkComp](link_ents[i]).value()[unsafe_offset=0]
+        assert_false(lp.target.is_provisional(), "Provisional Entity payload field must be remapped on flush")
+        assert_true(w.is_alive(lp.target), "Remapped target Entity must be alive")
+
+    # Verify on_replace fires when overwriting an existing component (and NOT on initial add)
+    var e_rep = w.spawn_empty()
+    _ = w.insert(e_rep, _Pod3HookCounterComp(Int32(0)))
+    _ = w.insert(e_rep, _Pod3LinkComp(e_rep, Int32(1)))
+    assert_equal(w.get_ptr[_Pod3HookCounterComp](e_rep).value()[unsafe_offset=0].replace_count, Int32(0))
+    _ = w.insert(e_rep, _Pod3LinkComp(e_rep, Int32(2)))
+    assert_equal(w.get_ptr[_Pod3HookCounterComp](e_rep).value()[unsafe_offset=0].replace_count, Int32(1))
+
+    # Verify ECS (Relation, Target) pair index + cascade-despawn
+    var rel_child_of = comp_hash64("pod3.ChildOf")
+    var e_root = w.spawn_empty()
+    var e_c1 = w.spawn_empty()
+    var e_c2 = w.spawn_empty()
+    var e_gc = w.spawn_empty()
+    assert_true(w.add_relation(e_c1, rel_child_of, e_root, cascade_despawn=True))
+    assert_true(w.add_relation(e_c2, rel_child_of, e_root, cascade_despawn=False))
+    assert_true(w.add_relation(e_gc, rel_child_of, e_c1, cascade_despawn=True))
+    assert_equal(len(w.targets_of(e_c1, rel_child_of)), 1)
+    assert_equal(len(w.sources_of(e_root, rel_child_of)), 2)
+    assert_true(w.despawn(e_root))
+    assert_false(w.is_alive(e_c1), "cascade_despawn=True child must be despawned")
+    assert_false(w.is_alive(e_gc), "transitive cascade_despawn=True grandchild must be despawned")
+    assert_true(w.is_alive(e_c2), "cascade_despawn=False child must survive parent despawn")
+
+    # 3. Physics: ShallowWaterGrid serialize/deserialize, dynamic trigger vs static mesh/heightfield,
+    #    fixed-point joint wake propagation in 1 tick, and broadphase AABB cache skipping unchanged bodies
+    var pw_sw = PhysicsWorld(gravity=Float32(9.81))
+    var sw = ShallowWaterGrid(8, 8, Float32(1.0), Float32(-4.0), Float32(-4.0), Float32(0.0), Float32(2.5))
+    sw.depth[10] = Float32(3.75)
+    sw.vel_x[10] = Float32(1.25)
+    sw.vel_z[10] = Float32(-0.5)
+    sw.steps_run = 7
+    pw_sw.enable_shallow_water(sw^)
+    var bw = BlobWriter()
+    pw_sw.serialize(bw)
+    var pw_sw2 = PhysicsWorld(gravity=Float32(9.81))
+    var br = BlobReader(bw.data.copy())
+    pw_sw2.deserialize(br)
+    assert_true(pw_sw2.shallow_water_enabled)
+    assert_equal(pw_sw2.shallow_water.nx, 8)
+    assert_equal(pw_sw2.shallow_water.nz, 8)
+    assert_equal(pw_sw2.shallow_water.steps_run, 7)
+    assert_true(abs(pw_sw2.shallow_water.depth[10] - Float32(3.75)) < Float32(1.0e-5))
+    assert_true(abs(pw_sw2.shallow_water.vel_x[10] - Float32(1.25)) < Float32(1.0e-5))
+
+    # Dynamic/kinematic TriggerVolume detects static MESH_BVH8 body accurately
+    var pw_tr = PhysicsWorld(gravity=Float32(0.0))
+    var mesh_vi = _make_box_verts_indices(Float32(2.0), Float32(0.5), Float32(2.0))
+    var bvh_mesh = Bvh8MeshCollider.build(mesh_vi[0], mesh_vi[1])
+    var static_mesh_slot = pw_tr.add_static_mesh(bvh_mesh, Vec3(0.0, 0.0, 0.0), Quat.identity())
+    var static_mesh_id = pw_tr.bodies[static_mesh_slot].id
+    # Dynamic OBB trigger overlapping the static mesh slab
+    _ = pw_tr.add_trigger(
+        TriggerVolume.obb(
+            701,
+            Vec3(0.0, 0.25, 0.0),
+            Vec3(0.5, 0.5, 0.5),
+            motion_mode=BODY_MOTION_KINEMATIC,
+        )
+    )
+    pw_tr.step(Float32(1.0 / 60.0))
+    var saw_static_mesh_trigger = False
+    for ti in range(len(pw_tr.trigger_events)):
+        if (
+            pw_tr.trigger_events[ti].trigger_id == 701
+            and pw_tr.trigger_events[ti].body_id == static_mesh_id
+            and pw_tr.trigger_events[ti].kind == TRIGGER_ENTER
+        ):
+            saw_static_mesh_trigger = True
+    assert_true(saw_static_mesh_trigger, "Kinematic TriggerVolume must detect static MESH_BVH8 body")
+
+    # Fixed-point joint wake propagation: 5-body chain in reverse joint registration order wakes ALL in 1 tick!
+    var pw_wk = PhysicsWorld(gravity=Float32(0.0))
+    var chain_slots = List[Int]()
+    for i in range(5):
+        var sl = pw_wk.add_box(Vec3(Float32(i) * Float32(2.0), 0.0, 0.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+        chain_slots.append(sl)
+    # Register joints in reverse order (3-4, 2-3, 1-2, 0-1) so a single linear pass would fail to wake body 4!
+    for j in range(3, -1, -1):
+        var jd = JointDef(
+            JOINT_REVOLUTE,
+            chain_slots[j],
+            chain_slots[j + 1],
+            Vec3(Float32(j) * Float32(2.0) + Float32(1.0), 0.0, 0.0),
+        )
+        _ = pw_wk.add_joint(jd)
+    # Put all 5 bodies to sleep, then wake ONLY body 0 directly so step()'s fixed-point loop wakes 1..4 in 1 tick
+    for i in range(5):
+        pw_wk.bodies[chain_slots[i]].awake = False
+        pw_wk.bodies[chain_slots[i]].linear_vel = Vec3()
+    pw_wk.bodies[chain_slots[0]].awake = True
+    pw_wk.bodies[chain_slots[0]].linear_vel = Vec3(0.5, 0.0, 0.0)
+    pw_wk.step(Float32(1.0 / 60.0))
+    for i in range(5):
+        assert_true(
+            pw_wk.bodies[chain_slots[i]].awake,
+            "Fixed-point joint wake must propagate across entire 5-body chain in 1 tick",
+        )
+
+    # Broadphase AABB cache skips unchanged static/sleeping bodies
+    var pw_bp = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_bp.add_box(Vec3(0.0, -5.0, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+    var slp_slot = pw_bp.add_sphere(Vec3(0.0, 2.0, 0.0), Float32(0.5), Float32(1.0))
+    pw_bp.bodies[slp_slot].awake = False
+    pw_bp.step(Float32(1.0 / 60.0))
+    var hits_before = pw_bp._bp_cache_hits
+    pw_bp.step(Float32(1.0 / 60.0))
+    assert_true(pw_bp._bp_cache_hits >= hits_before + 2, "Broadphase must reuse cached AABBs for unchanged static/sleeping bodies")
+
+    # 4. NavMesh: sparse O(visited) query storage, O(1) off_mesh_by_poly index, and tile-overlap carve check!
+    var nav_cfg = NavMeshConfig()
+    nav_cfg.cell_size = Float32(0.5)
+    nav_cfg.tile_size = 8  # 4m tiles -> multi-tile grid over 20m floor
+    var pw_nav = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_nav.add_box(Vec3(0.0, -0.5, 0.0), Vec3(12.0, 0.5, 12.0), Float32(0.0))
+    var nm = NavMesh.build_from_physics(pw_nav, nav_cfg)
+    assert_true(len(nm.polys) >= 4)
+    # Start sliced query in negative quadrant (-8, 0, -8) -> (-5, 0, -5), carve unrelated obstacle in (+8, 0, +8)!
+    var q_unaffected = nm.begin_path_query(Vec3(-8.0, 0.1, -8.0), Vec3(-4.0, 0.1, -4.0), NavQueryFilter())
+    if q_unaffected.in_progress():
+        _ = nm.update_path_query(q_unaffected, 1)
+    # Carve obstacle far away in (+8, 0, +8) -> different tile!
+    var obs_far = NavObstacle.cylinder(99, Vec3(8.0, 0.0, 8.0), Float32(1.0), Float32(2.0))
+    _ = nm.add_obstacle(obs_far)
+    while q_unaffected.in_progress():
+        _ = nm.update_path_query(q_unaffected, 8)
+    assert_equal(q_unaffected.status, NAV_QUERY_SUCCESS, "Carving unrelated tile must NOT abort unaffected in-flight query")
+    var path_ok = nm.finish_path_query(q_unaffected)
+    assert_true(path_ok.found)
+    assert_true(q_unaffected.visited_node_count() <= len(nm.polys))
+
+    # Off-mesh link O(1) poly index check
+    var oml = OffMeshLink(501, Vec3(-8.0, 0.1, -8.0), Vec3(6.0, 0.1, 6.0), Float32(0.6), bidirectional=True, cost_scale=Float32(0.05))
+    _ = nm.add_off_mesh_link(oml^)
+    assert_true(len(nm.off_mesh_by_poly) > 0, "off_mesh_by_poly must index added off-mesh links")
+    var p_lnk = nm.find_path(Vec3(-8.0, 0.1, -8.0), Vec3(6.0, 0.1, 6.0))
+    assert_true(p_lnk.found and len(p_lnk.used_off_mesh_links) >= 1)
+
+    # 5. AI BehaviorTree: bounded per-node trace ring buffer & UtilityAiScorer per-consideration breakdown
+    var bt = BehaviorTree()
+    _ = bt.begin_sequence()
+    _ = bt.add_action(0)
+    _ = bt.add_action(1)
+    bt.end_composite()
+    var bb = Blackboard()
+    var bt_st = BtExecutionState(max_actions=8, trace_capacity=4)
+    _ = bt.tick(bb, bt_st, Float32(0.016))
+    _ = bt.tick(bb, bt_st, Float32(0.016))
+    var trace = bt_st.get_trace()
+    assert_equal(len(trace), 4, "Trace ring buffer must retain bounded newest capacity entries")
+    assert_true(bt_st.trace_total_written >= 6)
+    assert_true(trace[0].tick <= trace[3].tick)
+
+    var us = UtilityAiScorer(use_geometric_mean=True)
+    var k_hp = bb.def_key("hp", Float32(50.0))
+    var k_ammo = bb.def_key("ammo", Float32(8.0))
+    var opt = UtilityOption(option_id=42, weight=Float32(1.5))
+    opt.add_consideration(UtilityConsideration(k_hp, Float32(0.0), Float32(100.0), CURVE_LINEAR))
+    opt.add_consideration(UtilityConsideration(k_ammo, Float32(0.0), Float32(10.0), CURVE_LINEAR))
+    _ = us.add_option(opt^)
+    var bd = us.score_option_breakdown(0, bb)
+    assert_equal(bd.option_id, 42)
+    assert_equal(len(bd.considerations), 2)
+    assert_true(abs(bd.considerations[0].normalized_input - Float32(0.5)) < Float32(1.0e-4))
+    assert_true(abs(bd.considerations[1].normalized_input - Float32(0.8)) < Float32(1.0e-4))
+    assert_true(abs(bd.final_score - us.score_option(0, bb)) < Float32(1.0e-4))
+    assert_equal(len(us.explain_all(bb)), 1)
+
+    # 6. Anim: CompressedAnimClip wired directly into Animator
+    var model = NativeModel()
+    var n0 = NativeNode()
+    n0.name = "Pelvis"
+    model.nodes.append(n0^)
+    var anim = NativeAnimation()
+    anim.name = "walk"
+    anim.duration = Float32(1.0)
+    anim.loop = True
+    var ch_t = NativeChannel()
+    ch_t.node = 0
+    ch_t.path = 0  # translation
+    ch_t.times.append(Float32(0.0)); ch_t.times.append(Float32(1.0))
+    ch_t.values.append(Float32(0.0)); ch_t.values.append(Float32(0.0)); ch_t.values.append(Float32(0.0))
+    ch_t.values.append(Float32(0.0)); ch_t.values.append(Float32(0.0)); ch_t.values.append(Float32(4.0))
+    anim.channels.append(ch_t^)
+    model.animations.append(anim^)
+
+    var g = AnimGraphDef()
+    var sd_walk = StateDef()
+    sd_walk.name = "walk"
+    sd_walk.clip = 0
+    g.states.append(sd_walk^)
+    var cinfos = List[ClipInfo]()
+    cinfos.append(ClipInfo("walk", Float32(1.0), True, Float32(1.0)))
+    var animator = Animator()
+    animator.configure(g, cinfos)
+    animator.bind(model, 1)
+    assert_equal(animator.compress_bound_clips(model), 1)
+    assert_true(animator.has_compressed_clip(0))
+    # First update enters state 0 at t=0.0 (restarted); second update advances clip_time to 0.5s
+    animator.update(model, 1, Float32(0.016))
+    animator.update(model, 1, Float32(0.5))
+    assert_true(animator.compressed_samples_count > 0, "Animator must sample bound CompressedAnimClip at runtime")
+    assert_true(abs(animator.pose.t[0].z - Float32(2.0)) < Float32(0.05))
+
+    # 7. Audio: >2-hop multi-room portal diffraction (3-hop Dijkstra!), mix-graph cycle detection,
+    #    slot-order-independent active-voice hysteresis, and _dup_fd_cloexec
+    assert_equal(_dup_fd_cloexec(-1), -1)
+
+    # 3-hop corridor blocked by walls between rooms: listener (-2, 1, -3) -> P0 -> P1 -> P2 -> emitter (6, 1, 0)
+    var ac_verts = List[Vec3]()
+    var ac_idx = List[Int32]()
+    # Wall A at x=0 (z in [-3.5, +3.0]) blocks direct & 2-hop paths from listener (-2, 1, -3) to P1/P2/emitter
+    var w1 = _make_box_verts_indices(Float32(0.1), Float32(3.0), Float32(3.25))
+    for k in range(len(w1[0])):
+        ac_verts.append(w1[0][k] + Vec3(0.0, 1.0, -0.25))
+    for k in range(len(w1[1])):
+        ac_idx.append(w1[1][k])
+    # Wall B at x=4 (z in [-3.0, +7.0]) blocks P0/P1 -> emitter, forcing 3-hop chain P0 -> P1 -> P2 -> emitter
+    var base2 = Int32(len(ac_verts))
+    var w2 = _make_box_verts_indices(Float32(0.1), Float32(3.0), Float32(5.0))
+    for k in range(len(w2[0])):
+        ac_verts.append(w2[0][k] + Vec3(4.0, 1.0, 2.0))
+    for k in range(len(w2[1])):
+        ac_idx.append(base2 + w2[1][k])
+    var ac_bvh = Bvh8MeshCollider.build(ac_verts, ac_idx)
+    var ac_mats = AcousticMaterialTable()
+    var portals = List[AcousticPortal]()
+    portals.append(AcousticPortal(Vec3(0.0, 1.0, 4.5), Vec3(1.0, 0.0, 0.0), Float32(0.5), Float32(1.0), Float32(1.0), room_a=0, room_b=1))
+    portals.append(AcousticPortal(Vec3(2.0, 1.0, 8.0), Vec3(0.0, 0.0, 1.0), Float32(0.5), Float32(1.0), Float32(1.0), room_a=1, room_b=2))
+    portals.append(AcousticPortal(Vec3(4.0, 1.0, 8.5), Vec3(1.0, 0.0, 0.0), Float32(0.5), Float32(1.0), Float32(1.0), room_a=2, room_b=3))
+    var pgraph = AcousticPortalGraph()
+    pgraph.build(ac_bvh, portals)
+    var pd3 = pgraph.evaluate(ac_bvh, ac_mats, Vec3(-2.0, 1.0, -3.0), Vec3(6.0, 1.0, 0.0), max_hops=8)
+    assert_true(pd3.direct_blocked)
+    assert_true(pd3.portal_index == 0 and pd3.hop_count == 3, "Dijkstra portal graph must find 3-hop (>2 hop) multi-room path")
+
+    # AudioRtEngine mix-graph cycle detection
+    var rt_eng = AudioRtEngine(48000, 128)
+    rt_eng.rebuild_topology()
+    assert_false(rt_eng.topo_has_cycle)
+    var s_sm = MixSend()
+    s_sm.target_bus = BUS_MUSIC
+    s_sm.gain = Float32(0.5)
+    var s_ms = MixSend()
+    s_ms.target_bus = BUS_SFX
+    s_ms.gain = Float32(0.5)
+    rt_eng.buses[BUS_SFX].sends.append(s_sm)
+    rt_eng.buses[BUS_MUSIC].sends.append(s_ms)
+    rt_eng.rebuild_topology()
+    assert_true(rt_eng.topo_has_cycle and rt_eng.topo_cycle_count >= 1, "rebuild_topology must detect and report bus send cycles")
+
+    # AudioRtEngine _virtualize_voices hysteresis: active physical voice in HIGH slot (100) beats slightly higher
+    # non-playing newcomer in LOW slot (0) (score 1.0 * 1.05 = 1.05 > 1.02)
+    var rt_v = AudioRtEngine(48000, 128)
+    var clip0 = AudioAssetSlot()
+    clip0.valid = True
+    clip0.channels = 1
+    clip0.total_frames = 256
+    clip0.pcm = List[Int16](length=256, fill=Int16(1000))
+    rt_v.rt_clips.append(clip0^)
+    # Populate 64 active physical voices in slots 64..127 (all with score = 1.0)
+    for k in range(MAX_PHYSICAL_VOICES):
+        var s = 64 + k
+        rt_v.emitters[s].active = True
+        rt_v.emitters[s].asset_id = 0
+        rt_v.emitters[s].looping = True
+        rt_v.emitters[s].spatial = False
+        rt_v.emitters[s].volume = Float32(1.0)
+        rt_v.emitters[s].rtpc_gain = Float32(1.0)
+        rt_v.emitters[s].priority = 1
+    rt_v._virtualize_voices(128)
+    assert_equal(rt_v.active_physical_local, MAX_PHYSICAL_VOICES)
+    assert_true(rt_v.emitters[100].assigned_voice >= 0)
+    # Now add newcomer in slot 0 with score 1.02 (< 1.05 hysteresis threshold): must NOT steal from slots 64..127!
+    rt_v.emitters[0].active = True
+    rt_v.emitters[0].asset_id = 0
+    rt_v.emitters[0].looping = True
+    rt_v.emitters[0].spatial = False
+    rt_v.emitters[0].volume = Float32(1.02)
+    rt_v.emitters[0].rtpc_gain = Float32(1.0)
+    rt_v.emitters[0].priority = 1
+    rt_v._virtualize_voices(128)
+    assert_equal(rt_v.emitters[0].assigned_voice, -1, "Newcomer below 1.05x hysteresis must not steal active high-slot voice")
+    # Raising newcomer above 1.05x (1.10) SHOULD steal a voice cleanly
+    rt_v.emitters[0].volume = Float32(1.10)
+    rt_v._virtualize_voices(128)
+    assert_true(rt_v.emitters[0].assigned_voice >= 0, "Newcomer above 1.05x hysteresis must acquire a physical voice")
+
+    print("[PASS] Pod 3 Cutover: detmath Guard + ECS ParallelCommands/Remap/on_replace/Relations + Physics SW/Triggers/Wake/BP + Nav Sparse/OML/TileCarve + BT Trace/Utility + Anim Compressed + Audio 3-Hop/Cycle/Hysteresis/Dup")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -5135,4 +5567,5 @@ def main() raises:
     test_v21c_cutover()
     test_v22b_cutover()
     test_v23b_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (27/27)")
+    test_pod3_core_ecs_physics_nav_ai_anim_audio()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (28/28)")

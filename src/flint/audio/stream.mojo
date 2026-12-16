@@ -259,13 +259,36 @@ struct StreamSourceInfo(Copyable, Movable):
 
 
 def _dup_fd_cloexec(src_fd: Int) -> Int:
+    if src_fd < 0:
+        return -1
     comptime if CompilationTarget.is_linux():
         return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(1030), Int32(0)))
     elif CompilationTarget.is_macos():
         return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(67), Int32(0)))
     else:
-        _ = src_fd
-        return -1
+        # Windows: prefer Win32 DuplicateHandle(..., bInheritHandle=0, DUPLICATE_SAME_ACCESS=2) +
+        # _open_osfhandle(..., _O_RDONLY | _O_BINARY | _O_NOINHERIT) for true CLOEXEC semantics,
+        # falling back to CRT _dup() if the handle duplication path is unavailable.
+        var src_h = external_call["_get_osfhandle", Int](Int32(src_fd))
+        if src_h != -1 and src_h != 0:
+            var proc = external_call["GetCurrentProcess", UInt64]()
+            var dup_h: UInt64 = 0
+            var ok = external_call["DuplicateHandle", Int32](
+                proc,
+                UInt64(src_h),
+                proc,
+                Pointer(to=dup_h),
+                UInt32(0),
+                Int32(0),  # bInheritHandle = FALSE (CLOEXEC)
+                UInt32(2),  # DUPLICATE_SAME_ACCESS
+            )
+            if ok != 0 and dup_h != 0:
+                # _O_RDONLY (0x0000) | _O_BINARY (0x8000) | _O_NOINHERIT (0x0080)
+                var new_fd = Int(external_call["_open_osfhandle", Int32](Int(dup_h), Int32(0x8080)))
+                if new_fd >= 0:
+                    return new_fd
+                _ = external_call["CloseHandle", Int32](dup_h)
+        return Int(external_call["_dup", Int32](Int32(src_fd)))
 
 
 def _pread_fd(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:

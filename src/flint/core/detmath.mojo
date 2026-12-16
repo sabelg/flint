@@ -1329,7 +1329,7 @@ def read_mxcsr() -> UInt32:
         var value = UInt32(0)
         llvm_intrinsic["llvm.x86.sse.stmxcsr", NoneType](Pointer(to=value))
         return value
-    else:
+    elif CompilationTarget.has_neon():
         var fpcr = inlined_assembly["mrs $0, fpcr", UInt64, constraints="=r"]()
         var mxcsr = MXCSR_SIM
         if (fpcr & (UInt64(1) << 24)) != 0:
@@ -1339,13 +1339,16 @@ def read_mxcsr() -> UInt32:
         var rmode = UInt32((fpcr >> 22) & 3)
         mxcsr |= rmode << 13
         return mxcsr
+    else:
+        # Clean scalar fallback for WASM / RISC-V targets without x86 MXCSR or ARM64 FPCR.
+        return MXCSR_SIM
 
 
 def write_mxcsr(value: UInt32):
     comptime if CompilationTarget.is_x86():
         var copy = value
         llvm_intrinsic["llvm.x86.sse.ldmxcsr", NoneType](Pointer(to=copy))
-    else:
+    elif CompilationTarget.has_neon():
         var fpcr = inlined_assembly["mrs $0, fpcr", UInt64, constraints="=r"]()
         fpcr = (fpcr & ~FPCR_CONTROL_MASK) | FPCR_DN_BIT
         if (value & UInt32(1 << 15)) != 0:
@@ -1355,20 +1358,26 @@ def write_mxcsr(value: UInt32):
         var rmode = UInt64((value >> 13) & 3)
         fpcr |= rmode << 22
         inlined_assembly["msr fpcr, $0", NoneType, constraints="r"](fpcr)
+    else:
+        _ = value
 
 
 def set_sim_float_mode():
     """Round to nearest, FTZ and DAZ off, canonical Quiet-NaN on ARM64, exceptions masked."""
     comptime if CompilationTarget.is_x86():
         write_mxcsr(MXCSR_SIM)
-    else:
+    elif CompilationTarget.has_neon():
         var fpcr = inlined_assembly["mrs $0, fpcr", UInt64, constraints="=r"]()
         inlined_assembly["msr fpcr, $0", NoneType, constraints="r"]((fpcr & ~FPCR_CONTROL_MASK) | FPCR_DN_BIT)
+    else:
+        pass
 
 
 def sim_float_mode_ok() -> Bool:
     comptime if CompilationTarget.is_x86():
         return (read_mxcsr() & MXCSR_CONTROL_MASK) == MXCSR_SIM
-    else:
+    elif CompilationTarget.has_neon():
         var fpcr = inlined_assembly["mrs $0, fpcr", UInt64, constraints="=r"]()
         return (fpcr & FPCR_CONTROL_MASK) == FPCR_DN_BIT
+    else:
+        return True

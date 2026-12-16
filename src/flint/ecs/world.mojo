@@ -78,7 +78,38 @@ comptime DespawnHookFn = def(Int, Entity) thin -> None
 """Called as `hook(world_addr, entity)` at the start of `World.despawn`, while `entity` is still alive."""
 
 comptime ComponentHookFn = def(Int, Entity, Int) thin -> None
-"""Called as `hook(world_addr, entity, comp_type_id)` on component addition (`on_add`) or removal (`on_remove`)."""
+"""Called as `hook(world_addr, entity, comp_type_id)` on component addition (`on_add`), replacement (`on_replace`), or removal (`on_remove`)."""
+
+comptime EntityRefRemapFn = def(Int, Int) thin -> None
+"""Called as `remap_fn(payload_addr, resolver_ctx_addr)` during `World.flush_commands` so component payloads holding provisional `Entity` handles can remap them via `remap_provisional_entity`."""
+
+
+@always_inline
+def remap_provisional_entity(resolver_ctx_addr: Int, ent: Entity) -> Entity:
+    """Resolves a provisional `Entity` handle inside an `EntityRefRemapFn` callback during `World.flush_commands`.
+    Non-provisional entities are returned unchanged."""
+    if not ent.is_provisional() or resolver_ctx_addr == 0:
+        return ent
+    ref prov_remap = Pointer[List[List[Entity]], ImmutAnyOrigin](
+        unsafe_from_address=resolver_ctx_addr
+    )[unsafe_offset=0]
+    var l = ent.provisional_lane()
+    var idx = Int(ent.index)
+    if l >= 0 and l < len(prov_remap) and idx >= 0 and idx < len(prov_remap[l]):
+        var resolved = prov_remap[l][idx]
+        if resolved.valid():
+            return resolved
+    return ent
+
+
+@fieldwise_init
+struct RelationEdge(Copyable, ImplicitlyCopyable, Movable):
+    """Lightweight ECS `(source, relation_id, target)` pair edge with optional cascade-despawn."""
+    var source: Entity
+    var relation_id: UInt64
+    var target: Entity
+    var cascade_despawn: Bool
+    var alive: Bool
 
 comptime WORLD_BLOB_TAG: UInt32 = 0x32534345  # "ECS2"
 comptime WORLD_BLOB_VERSION: Int = 3
@@ -1387,25 +1418,82 @@ def _apply_cmd_insert_typed[C: Component](world_addr: Int, entity: Entity, paylo
 
 
 struct ParallelCommands(Movable):
-    """Lock-free per-worker (`MAX_WORKERS + 1` lanes) deferred ECS command buffers."""
+    """Lock-free per-worker (and dynamically growable per-system) deferred ECS command buffers
+    with per-lane cache-line-isolated spinlocks preventing races when systems share a lane."""
     var lanes: List[CommandLane]
+    var _lock_buf: Int
+    var _lock_cap: Int
 
-    def __init__(out self):
-        self.lanes = List[CommandLane](capacity=MAX_COMMAND_LANES)
-        for lane in range(MAX_COMMAND_LANES):
+    def __init__(out self, initial_lanes: Int = MAX_COMMAND_LANES):
+        var n = max(MAX_COMMAND_LANES, initial_lanes)
+        self.lanes = List[CommandLane](capacity=n)
+        for lane in range(n):
             self.lanes.append(CommandLane(lane))
+        self._lock_cap = n
+        self._lock_buf = external_call["aligned_alloc", Int](64, n * 64)
+        if self._lock_buf != 0:
+            _ = external_call["memset", Int](self._lock_buf, Int32(0), n * 64)
+
+    def __deinit__(deinit self):
+        if self._lock_buf != 0:
+            external_call["free", NoneType](self._lock_buf)
+
+    @always_inline
+    def lane_count(self) -> Int:
+        return len(self.lanes)
+
+    def ensure_lanes(mut self, min_lanes: Int):
+        """Grows command lanes to at least `min_lanes` before a parallel wave (never drops pending commands)."""
+        var target = max(MAX_COMMAND_LANES, min_lanes)
+        if target <= len(self.lanes):
+            return
+        for lane in range(len(self.lanes), target):
+            self.lanes.append(CommandLane(lane))
+        if target > self._lock_cap:
+            var new_buf = external_call["aligned_alloc", Int](64, target * 64)
+            if new_buf != 0:
+                _ = external_call["memset", Int](new_buf, Int32(0), target * 64)
+                if self._lock_buf != 0:
+                    external_call["free", NoneType](self._lock_buf)
+                self._lock_buf = new_buf
+                self._lock_cap = target
+
+    @always_inline
+    def _lock_lane(self, lane: Int):
+        if self._lock_buf == 0 or lane < 0 or lane >= self._lock_cap:
+            return
+        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=self._lock_buf + lane * 64
+        )
+        while True:
+            var expected = Int64(0)
+            if lp[unsafe_offset=0].compare_exchange[
+                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+            ](expected, Int64(1)):
+                break
+
+    @always_inline
+    def _unlock_lane(self, lane: Int):
+        if self._lock_buf == 0 or lane < 0 or lane >= self._lock_cap:
+            return
+        var lp = Pointer[Atomic[Int64], origin=MutAnyOrigin](
+            unsafe_from_address=self._lock_buf + lane * 64
+        )
+        lp[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
 
     @always_inline
     def _clamp_lane(self, lane: Int) -> Int:
-        if lane < 0:
+        var n = len(self.lanes)
+        if n <= 0 or lane < 0:
             return 0
-        if lane >= MAX_COMMAND_LANES:
-            return lane % MAX_COMMAND_LANES
+        if lane >= n:
+            return lane % n
         return lane
 
     def spawn_empty(mut self, lane: Int, order_key: Int = -1) -> Entity:
-        """Allocates a thread-local provisional `Entity` without atomic contention."""
+        """Allocates a thread-local provisional `Entity` safely synchronized per lane."""
         var l = self._clamp_lane(lane)
+        self._lock_lane(l)
         ref cl = self.lanes[l]
         var pidx = cl.next_prov_index
         cl.next_prov_index += 1
@@ -1418,10 +1506,12 @@ struct ParallelCommands(Movable):
                 CMD_SPAWN, l, seq, skey, prov, 0, 0, 0, True, _noop_cmd_apply, _noop_move_init, _noop_drop
             )
         )
+        self._unlock_lane(l)
         return prov
 
     def despawn(mut self, lane: Int, entity: Entity, order_key: Int = -1):
         var l = self._clamp_lane(lane)
+        self._lock_lane(l)
         ref cl = self.lanes[l]
         var seq = cl.next_seq
         cl.next_seq += 1
@@ -1431,14 +1521,17 @@ struct ParallelCommands(Movable):
                 CMD_DESPAWN, l, seq, skey, entity, 0, 0, 0, True, _noop_cmd_apply, _noop_move_init, _noop_drop
             )
         )
+        self._unlock_lane(l)
 
     def insert[C: Component](mut self, lane: Int, entity: Entity, var component: C, order_key: Int = -1):
         comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
         var l = self._clamp_lane(lane)
+        self._lock_lane(l)
         ref cl = self.lanes[l]
         var bsz = size_of[C]()
         var off = cl._alloc_payload(bsz, align_of[C]())
         if bsz > 0 and (off < 0 or cl.payload_ptr == 0):
+            self._unlock_lane(l)
             _ = component^
             return
         var seq = cl.next_seq
@@ -1469,9 +1562,11 @@ struct ParallelCommands(Movable):
                 dfn,
             )
         )
+        self._unlock_lane(l)
 
     def remove[C: Component](mut self, lane: Int, entity: Entity, order_key: Int = -1):
         var l = self._clamp_lane(lane)
+        self._lock_lane(l)
         ref cl = self.lanes[l]
         var seq = cl.next_seq
         cl.next_seq += 1
@@ -1492,15 +1587,16 @@ struct ParallelCommands(Movable):
                 _noop_drop,
             )
         )
+        self._unlock_lane(l)
 
     def pending_count(self) -> Int:
         var total = 0
-        for l in range(MAX_COMMAND_LANES):
+        for l in range(len(self.lanes)):
             total += len(self.lanes[l].cmds)
         return total
 
     def clear(mut self):
-        for l in range(MAX_COMMAND_LANES):
+        for l in range(len(self.lanes)):
             self.lanes[l]._drop_unconsumed_payloads()
 
 
@@ -2351,13 +2447,23 @@ struct World(Movable):
     # Pre-despawn hooks (e.g. transform hierarchy link repair), deduplicated by key.
     var _despawn_hooks: List[DespawnHookFn]
     var _despawn_hook_keys: List[UInt64]
-    # Per-component lifecycle hooks (`on_add` / `on_remove`), deduplicated by `(tid, key)`.
+    # Per-component lifecycle hooks (`on_add` / `on_replace` / `on_remove`), deduplicated by `(tid, key)`.
     var _on_add_hooks: List[ComponentHookFn]
     var _on_add_tids: List[Int]
     var _on_add_keys: List[UInt64]
+    var _on_replace_hooks: List[ComponentHookFn]
+    var _on_replace_tids: List[Int]
+    var _on_replace_keys: List[UInt64]
     var _on_remove_hooks: List[ComponentHookFn]
     var _on_remove_tids: List[Int]
     var _on_remove_keys: List[UInt64]
+    # Provisional Entity payload remappers keyed by component hash (`C.COMPONENT_ID`)
+    var _entity_remappers: Dict[UInt64, EntityRefRemapFn]
+    # Lightweight ECS (Relation, Target) pair index with optional cascade-despawn
+    var _rel_edges: List[RelationEdge]
+    var _rel_by_source: Dict[UInt64, List[Int]]
+    var _rel_by_target: Dict[UInt64, List[Int]]
+    var _active_cmd_lane: Int
     var query_cache: QueryCache
     var preserved_unknown_fields: UnknownFieldBag
     var component_unknown_fields: EntityComponentUnknownMap
@@ -2398,9 +2504,17 @@ struct World(Movable):
         self._on_add_hooks = List[ComponentHookFn]()
         self._on_add_tids = List[Int]()
         self._on_add_keys = List[UInt64]()
+        self._on_replace_hooks = List[ComponentHookFn]()
+        self._on_replace_tids = List[Int]()
+        self._on_replace_keys = List[UInt64]()
         self._on_remove_hooks = List[ComponentHookFn]()
         self._on_remove_tids = List[Int]()
         self._on_remove_keys = List[UInt64]()
+        self._entity_remappers = Dict[UInt64, EntityRefRemapFn]()
+        self._rel_edges = List[RelationEdge]()
+        self._rel_by_source = Dict[UInt64, List[Int]]()
+        self._rel_by_target = Dict[UInt64, List[Int]]()
+        self._active_cmd_lane = 0
         self.query_cache = QueryCache()
         self.preserved_unknown_fields = UnknownFieldBag()
         self.component_unknown_fields = EntityComponentUnknownMap()
@@ -2442,6 +2556,9 @@ struct World(Movable):
         self.entities.clear()
         self.free_indices.clear()
         self.live_entities = 0
+        self._rel_edges.clear()
+        self._rel_by_source.clear()
+        self._rel_by_target.clear()
         self.current_tick += 1
         self.entity_topology_epoch += 1
 
@@ -3099,6 +3216,18 @@ struct World(Movable):
         self._on_add_tids.append(tid)
         self._on_add_keys.append(key)
 
+    def register_on_replace_hook[C: Component](mut self, key: UInt64, hook: ComponentHookFn):
+        """Registers an `on_replace` lifecycle callback fired when `insert[C]` overwrites an existing component."""
+        var tid = self.register_component[C]()
+        if tid < 0:
+            return
+        for i in range(len(self._on_replace_keys)):
+            if self._on_replace_tids[i] == tid and self._on_replace_keys[i] == key:
+                return
+        self._on_replace_hooks.append(hook)
+        self._on_replace_tids.append(tid)
+        self._on_replace_keys.append(key)
+
     def register_on_remove_hook[C: Component](mut self, key: UInt64, hook: ComponentHookFn):
         """Registers an `on_remove` lifecycle callback for component `C`, deduplicated by `(C, key)`."""
         var tid = self.register_component[C]()
@@ -3111,6 +3240,160 @@ struct World(Movable):
         self._on_remove_tids.append(tid)
         self._on_remove_keys.append(key)
 
+    def register_entity_ref_remapper[C: Component](mut self, remap_fn: EntityRefRemapFn):
+        """Registers a payload remapper for component `C` so provisional `Entity` handles inside `C`
+        are remapped automatically during `World.flush_commands`."""
+        _ = self.register_component[C]()
+        self._entity_remappers[C.COMPONENT_ID] = remap_fn
+
+    def register_entity_ref_remapper_by_hash(mut self, component_hash: UInt64, remap_fn: EntityRefRemapFn):
+        self._entity_remappers[component_hash] = remap_fn
+
+    @always_inline
+    def active_cmd_lane(self) -> Int:
+        return self._active_cmd_lane
+
+    @always_inline
+    def set_active_cmd_lane(mut self, lane: Int):
+        self._active_cmd_lane = max(0, lane)
+
+    # ---- Lightweight ECS (Relation, Target) Pair Index ----
+
+    def add_relation(
+        mut self,
+        source: Entity,
+        relation_id: UInt64,
+        target: Entity,
+        cascade_despawn: Bool = False,
+    ) -> Bool:
+        """Links `source -(relation_id)-> target` in the ECS relation pair index.
+        When `cascade_despawn=True`, despawning `target` automatically despawns `source`."""
+        if not self.is_alive(source) or not self.is_alive(target):
+            return False
+        var s_bits = source.to_bits()
+        var t_bits = target.to_bits()
+        var s_opt = self._rel_by_source.get(s_bits)
+        if s_opt:
+            ref lst = s_opt.value()
+            for i in range(len(lst)):
+                var ei = lst[i]
+                if ei >= 0 and ei < len(self._rel_edges):
+                    ref edge = self._rel_edges[ei]
+                    if edge.alive and edge.relation_id == relation_id and edge.target == target:
+                        edge.cascade_despawn = cascade_despawn
+                        return True
+        var eidx = len(self._rel_edges)
+        self._rel_edges.append(RelationEdge(source, relation_id, target, cascade_despawn, True))
+        if s_opt:
+            var nl = s_opt.value().copy()
+            nl.append(eidx)
+            self._rel_by_source[s_bits] = nl^
+        else:
+            var nl = List[Int](capacity=4)
+            nl.append(eidx)
+            self._rel_by_source[s_bits] = nl^
+        var t_opt = self._rel_by_target.get(t_bits)
+        if t_opt:
+            var tl = t_opt.value().copy()
+            tl.append(eidx)
+            self._rel_by_target[t_bits] = tl^
+        else:
+            var tl = List[Int](capacity=4)
+            tl.append(eidx)
+            self._rel_by_target[t_bits] = tl^
+        return True
+
+    def remove_relation(mut self, source: Entity, relation_id: UInt64, target: Entity) -> Bool:
+        """Removes the `(source, relation_id, target)` relation edge if present."""
+        var s_bits = source.to_bits()
+        var s_opt = self._rel_by_source.get(s_bits)
+        if not s_opt:
+            return False
+        var removed = False
+        ref lst = s_opt.value()
+        for i in range(len(lst)):
+            var ei = lst[i]
+            if ei >= 0 and ei < len(self._rel_edges):
+                ref edge = self._rel_edges[ei]
+                if edge.alive and edge.relation_id == relation_id and edge.target == target:
+                    edge.alive = False
+                    removed = True
+        return removed
+
+    def has_relation(self, source: Entity, relation_id: UInt64, target: Entity) -> Bool:
+        if not self.is_alive(source) or not self.is_alive(target):
+            return False
+        var s_opt = self._rel_by_source.get(source.to_bits())
+        if not s_opt:
+            return False
+        ref lst = s_opt.value()
+        for i in range(len(lst)):
+            var ei = lst[i]
+            if ei >= 0 and ei < len(self._rel_edges):
+                ref edge = self._rel_edges[ei]
+                if edge.alive and edge.relation_id == relation_id and edge.target == target:
+                    return True
+        return False
+
+    def targets_of(self, source: Entity, relation_id: UInt64) -> List[Entity]:
+        """Returns all live `target` entities linked from `source` via `relation_id`."""
+        var out = List[Entity]()
+        if not self.is_alive(source):
+            return out^
+        var s_opt = self._rel_by_source.get(source.to_bits())
+        if not s_opt:
+            return out^
+        ref lst = s_opt.value()
+        for i in range(len(lst)):
+            var ei = lst[i]
+            if ei >= 0 and ei < len(self._rel_edges):
+                ref edge = self._rel_edges[ei]
+                if edge.alive and edge.relation_id == relation_id and self.is_alive(edge.target):
+                    out.append(edge.target)
+        return out^
+
+    def sources_of(self, target: Entity, relation_id: UInt64) -> List[Entity]:
+        """Returns all live `source` entities linked to `target` via `relation_id`."""
+        var out = List[Entity]()
+        if not self.is_alive(target):
+            return out^
+        var t_opt = self._rel_by_target.get(target.to_bits())
+        if not t_opt:
+            return out^
+        ref lst = t_opt.value()
+        for i in range(len(lst)):
+            var ei = lst[i]
+            if ei >= 0 and ei < len(self._rel_edges):
+                ref edge = self._rel_edges[ei]
+                if edge.alive and edge.relation_id == relation_id and self.is_alive(edge.source):
+                    out.append(edge.source)
+        return out^
+
+    def _collect_and_detach_relations_on_despawn(mut self, entity: Entity) -> List[Entity]:
+        var cascade = List[Entity]()
+        var e_bits = entity.to_bits()
+        var t_opt = self._rel_by_target.get(e_bits)
+        if t_opt:
+            var t_list = t_opt.value().copy()
+            for i in range(len(t_list)):
+                var ei = t_list[i]
+                if ei >= 0 and ei < len(self._rel_edges):
+                    ref edge = self._rel_edges[ei]
+                    if edge.alive:
+                        if edge.cascade_despawn and edge.source != entity:
+                            cascade.append(edge.source)
+                        edge.alive = False
+            _ = self._rel_by_target.pop(e_bits, List[Int]())
+        var s_opt = self._rel_by_source.get(e_bits)
+        if s_opt:
+            var s_list = s_opt.value().copy()
+            for i in range(len(s_list)):
+                var ei = s_list[i]
+                if ei >= 0 and ei < len(self._rel_edges):
+                    self._rel_edges[ei].alive = False
+            _ = self._rel_by_source.pop(e_bits, List[Int]())
+        return cascade^
+
     @always_inline
     def _fire_on_add(mut self, entity: Entity, tid: Int):
         if len(self._on_add_hooks) == 0:
@@ -3119,6 +3402,16 @@ struct World(Movable):
         for i in range(len(self._on_add_hooks)):
             if self._on_add_tids[i] == tid:
                 var hook = self._on_add_hooks[i]
+                hook(self_addr, entity, tid)
+
+    @always_inline
+    def _fire_on_replace(mut self, entity: Entity, tid: Int):
+        if len(self._on_replace_hooks) == 0:
+            return
+        var self_addr = Int(Pointer(to=self))
+        for i in range(len(self._on_replace_hooks)):
+            if self._on_replace_tids[i] == tid:
+                var hook = self._on_replace_hooks[i]
                 hook(self_addr, entity, tid)
 
     @always_inline
@@ -3194,12 +3487,16 @@ struct World(Movable):
                     _ = self.sparse_sets[sidx].remove(entity.index, self.components[stid])
                     self._record_removed(entity, stid)
 
+        var cascade_sources = self._collect_and_detach_relations_on_despawn(entity)
         self._record_despawned(entity)
         var next_gen = _next_entity_gen(rec_gen)
         self.entities[idx] = EntityRecord(next_gen, False, -1, -1, -1, ComponentBitSet())
         self.free_indices.append(entity.index)
         self.live_entities -= 1
         self.entity_topology_epoch += 1
+        for ci in range(len(cascade_sources)):
+            if self.is_alive(cascade_sources[ci]):
+                _ = self.despawn(cascade_sources[ci])
         return True
 
     # ---- ArchetypeGraph O(1) Hashed Lookup, Inverted Index & Transitions ----
@@ -3385,7 +3682,9 @@ struct World(Movable):
             else:
                 _ = value^
             self.entities[idx].sparse_mask.set(tid)
-            if not was_present:
+            if was_present:
+                self._fire_on_replace(entity, tid)
+            else:
                 self._fire_on_add(entity, tid)
             return True
 
@@ -3404,6 +3703,7 @@ struct World(Movable):
             else:
                 _ = value^
             self.archetypes[src_arch].chunks[src_ch].mark_changed(existing_col, src_row, self.current_tick)
+            self._fire_on_replace(entity, tid)
             return True
 
         var dst_arch = self._next_archetype_add(src_arch, tid)
@@ -4153,14 +4453,16 @@ struct World(Movable):
     def flush_commands(mut self, mut cmds: ParallelCommands):
         """Replays all per-worker commands in deterministic `detsort` order (`order_key`, active
         `par_for_each` implicit entity order, or `(lane_id, seq)`), remapping provisional `Entity`
-        handles cleanly regardless of OS worker thread scheduling."""
+        handles (both command targets and component payloads via registered `EntityRefRemapFn`s)
+        cleanly regardless of OS worker thread scheduling."""
         var total = cmds.pending_count()
         if total == 0:
             return
 
+        var n_lanes = len(cmds.lanes)
         var flat = List[_RecordedCmd](capacity=total)
         var keys = List[Int](capacity=total)
-        for l in range(MAX_COMMAND_LANES):
+        for l in range(n_lanes):
             ref cl = cmds.lanes[l]
             for i in range(len(cl.cmds)):
                 var cmd = cl.cmds[i]
@@ -4169,10 +4471,16 @@ struct World(Movable):
 
         var order = stable_order(keys)
 
-        var prov_remap = List[List[Entity]](capacity=MAX_COMMAND_LANES)
-        for l in range(MAX_COMMAND_LANES):
+        var prov_remap = List[List[Entity]](capacity=n_lanes)
+        for l in range(n_lanes):
             var n_prov = Int(cmds.lanes[l].next_prov_index)
             prov_remap.append(List[Entity](length=n_prov, fill=NULL_ENTITY))
+
+        var prov_remap_addr = Int(Pointer(to=prov_remap))
+        var has_remappers = len(self._entity_remappers) > 0
+        var post_remap_ent = List[Entity]()
+        var post_remap_hash = List[UInt64]()
+        var post_remap_fn = List[EntityRefRemapFn]()
 
         var self_addr = Int(Pointer(to=self))
         for k in range(len(order)):
@@ -4188,6 +4496,14 @@ struct World(Movable):
                 var target = self._resolve_provisional(cmd.entity, prov_remap)
                 var payload_addr = cmds.lanes[cmd.lane_id].payload_ptr + cmd.payload_offset
                 if target.valid() and self.is_alive(target):
+                    if has_remappers and cmd.payload_size > 0:
+                        var rm_opt = self._entity_remappers.get(cmd.component_hash)
+                        if rm_opt:
+                            var rfn = rm_opt.value()
+                            rfn(payload_addr, prov_remap_addr)
+                            post_remap_ent.append(target)
+                            post_remap_hash.append(cmd.component_hash)
+                            post_remap_fn.append(rfn)
                     var afn = cmd.apply_fn
                     afn(self_addr, target, payload_addr)
                 elif cmd.payload_size > 0 and not cmd.is_trivial_pod:
@@ -4200,8 +4516,24 @@ struct World(Movable):
                     if tid >= 0:
                         _ = self.remove_by_type_id(target, tid)
 
+        # Post-spawn remap pass resolves cross-lane references to provisional entities spawned later in this batch
+        for pi in range(len(post_remap_ent)):
+            var ent = post_remap_ent[pi]
+            if not self.is_alive(ent):
+                continue
+            var tid = self.find_component_by_hash(post_remap_hash[pi])
+            if tid < 0:
+                continue
+            var raw_ptr = self.get_raw_ptr_mut(ent, tid)
+            if raw_ptr != 0:
+                var rfn = post_remap_fn[pi]
+                rfn(raw_ptr, prov_remap_addr)
+
+        # Anchor `prov_remap` past the post-spawn remap pass
+        _ = len(prov_remap)
+
         # All payloads have been moved into World or dropped above; reset lanes without double-dropping
-        for l in range(MAX_COMMAND_LANES):
+        for l in range(n_lanes):
             cmds.lanes[l]._reset_counters()
 
     # ---- Fast Checksum & <0.2 ms Binary World Snapshot / Restore ----

@@ -142,7 +142,16 @@ from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.spectator_fanout import CameraPathKnot, SpectatorFanoutChannel
 from flint.net.virtual_sim import VirtualEndpoint
 from flint.net.voip import VoipChannelPacket, VoipPeerAoi, filter_voip_aoi_recipients
-from flint.net.ws_transport import WebBridgeGateway, WsTransport
+from flint.net.ws_transport import (
+    DataChannelFrame,
+    SCTP_PPID_WEBRTC_BINARY,
+    UDP_DEMUX_DTLS,
+    UDP_DEMUX_STUN,
+    WebBridgeGateway,
+    WebRtcTransportSession,
+    WsTransport,
+    classify_udp_datagram,
+)
 from flint.audio.voip_plugin import VoipRuntimeResource
 from flint.physics.events import CachedContact
 from flint.physics.plugin import RigidBodyComponent
@@ -717,6 +726,11 @@ struct NetTransportResource(Resource, Movable):
     var room_sessions: List[RoomSession[UdpSocket]]
     var ws_bridges: List[WebBridgeGateway[UdpSocket]]
     var ws_virtual_bridges: List[WebBridgeGateway[VirtualEndpoint]]
+    var webrtc_sessions: List[WebRtcTransportSession]
+    var webrtc_inbox: List[Tuple[Int, DataChannelFrame]]
+    var webrtc_outbox: List[Tuple[Int, List[UInt8]]]
+    var webrtc_polls: Int
+    var _webrtc_last_poll_ms: Float64
     var directory_relays: List[RoomDirectoryRelay[UdpSocket]]
     var virtual_relays: List[RoomDirectoryRelay[VirtualEndpoint]]
     var rollback_udp: List[UdpSocket]
@@ -742,6 +756,11 @@ struct NetTransportResource(Resource, Movable):
         self.room_sessions = List[RoomSession[UdpSocket]]()
         self.ws_bridges = List[WebBridgeGateway[UdpSocket]]()
         self.ws_virtual_bridges = List[WebBridgeGateway[VirtualEndpoint]]()
+        self.webrtc_sessions = List[WebRtcTransportSession]()
+        self.webrtc_inbox = List[Tuple[Int, DataChannelFrame]]()
+        self.webrtc_outbox = List[Tuple[Int, List[UInt8]]]()
+        self.webrtc_polls = 0
+        self._webrtc_last_poll_ms = -1.0
         self.directory_relays = List[RoomDirectoryRelay[UdpSocket]]()
         self.virtual_relays = List[RoomDirectoryRelay[VirtualEndpoint]]()
         self.rollback_udp = List[UdpSocket]()
@@ -1073,6 +1092,119 @@ struct NetTransportResource(Resource, Movable):
         self.ws_bridges.append(WebBridgeGateway[UdpSocket](ws^, udp^, native_relay_ep, auto_register_relay=True))
         return True
 
+    def attach_webrtc_session(mut self, var session: WebRtcTransportSession) -> Int:
+        """Attaches a `WebRtcTransportSession` to `NetPlugin` for live STUN/DTLS/SCTP polling."""
+        var idx = len(self.webrtc_sessions)
+        self.webrtc_sessions.append(session^)
+        return idx
+
+    def webrtc_session_count(self) -> Int:
+        return len(self.webrtc_sessions)
+
+    def ingest_webrtc_datagram(
+        mut self, session_idx: Int, datagram: List[UInt8], sender: NetEndpoint
+    ) -> Bool:
+        """Feeds an incoming RFC 7983 UDP datagram (STUN, DTLS handshake, or DTLS+SCTP data)
+        into `webrtc_sessions[session_idx]`, queuing any replies in `webrtc_outbox` and decoded
+        frames in `webrtc_inbox`."""
+        if session_idx < 0 or session_idx >= len(self.webrtc_sessions) or len(datagram) == 0:
+            return False
+        ref sess = self.webrtc_sessions[session_idx]
+        var kind = classify_udp_datagram(datagram[0])
+        if kind == UDP_DEMUX_STUN:
+            var sr = sess.handle_stun_binding(datagram, sender)
+            if sr[0] and len(sr[1]) > 0:
+                self.webrtc_outbox.append((session_idx, sr[1].copy()))
+            return sr[0]
+        if kind == UDP_DEMUX_DTLS:
+            if not sess.dtls.handshake_complete:
+                var hr = sess.handle_dtls_record(datagram, sender)
+                if hr[0] and len(hr[1]) > 0:
+                    self.webrtc_outbox.append((session_idx, hr[1].copy()))
+                return hr[0]
+            var ar = sess.handle_application_record(datagram)
+            if not ar[0]:
+                return False
+            if len(ar[2]) > 0:
+                self.webrtc_outbox.append((session_idx, ar[2].copy()))
+            if len(ar[1].payload) > 0:
+                self.webrtc_inbox.append((session_idx, ar[1].copy()))
+            var extra = sess.pop_ready_frames()
+            for fi in range(len(extra)):
+                self.webrtc_inbox.append((session_idx, extra[fi].copy()))
+            return True
+        return False
+
+    def send_webrtc_frame(
+        mut self,
+        session_idx: Int,
+        channel_id: UInt16,
+        payload: List[UInt8],
+        ordered: Bool = False,
+        reliable: Bool = False,
+        now_ms: Float64 = 0.0,
+    ) -> Bool:
+        """Seals a `DataChannelFrame` over `webrtc_sessions[session_idx]` and queues the DTLS record."""
+        if session_idx < 0 or session_idx >= len(self.webrtc_sessions):
+            return False
+        var res = self.webrtc_sessions[session_idx].seal_data_channel_frame(
+            channel_id=channel_id,
+            payload=payload,
+            ordered=ordered,
+            reliable=reliable,
+            ppid=SCTP_PPID_WEBRTC_BINARY,
+            now_ms=now_ms,
+        )
+        if not res[0]:
+            return False
+        self.webrtc_outbox.append((session_idx, res[1].copy()))
+        return True
+
+    def poll_webrtc_sessions(mut self, now_ms: Float64, dt_ms: Float64 = 16.666) -> Int:
+        """Polls DTLS flight retransmission timers and SCTP reliable retransmit queues on all
+        attached `WebRtcTransportSession`s, returning total datagrams emitted into `webrtc_outbox`."""
+        var emitted = 0
+        self.webrtc_polls += 1
+        var eff_dt = dt_ms
+        if self._webrtc_last_poll_ms >= 0.0 and now_ms > self._webrtc_last_poll_ms:
+            eff_dt = now_ms - self._webrtc_last_poll_ms
+        self._webrtc_last_poll_ms = now_ms
+        for i in range(len(self.webrtc_sessions)):
+            ref sess = self.webrtc_sessions[i]
+            if not sess.dtls.handshake_complete:
+                var drtx = sess.poll_dtls_retransmit(eff_dt)
+                if drtx[0] and len(drtx[1]) > 0:
+                    self.webrtc_outbox.append((i, drtx[1].copy()))
+                    emitted += 1
+            else:
+                var srtx = sess.poll_sctp_retransmit(now_ms)
+                for k in range(len(srtx)):
+                    self.webrtc_outbox.append((i, srtx[k].copy()))
+                    emitted += 1
+        return emitted
+
+    def drain_webrtc_outbox(mut self) -> List[Tuple[Int, List[UInt8]]]:
+        var out = self.webrtc_outbox^
+        self.webrtc_outbox = List[Tuple[Int, List[UInt8]]]()
+        return out^
+
+    def drain_webrtc_inbox(mut self) -> List[Tuple[Int, DataChannelFrame]]:
+        var out = self.webrtc_inbox^
+        self.webrtc_inbox = List[Tuple[Int, DataChannelFrame]]()
+        return out^
+
+    def measured_rtt_ms(self) -> Float64:
+        """Returns the real measured smoothed RTT (`srtt_ms`) from the active transport channel, or `0.0`."""
+        if len(self.udp_hubs) > 0 and self.udp_hubs[0].count > 0 and self.udp_hubs[0].is_open(0):
+            return self.udp_hubs[0].chans[0].srtt_ms
+        if len(self.virtual_hubs) > 0 and self.virtual_hubs[0].count > 0 and self.virtual_hubs[0].is_open(0):
+            return self.virtual_hubs[0].chans[0].srtt_ms
+        if len(self.relayed_hubs) > 0 and self.relayed_hubs[0].count > 0 and self.relayed_hubs[0].is_open(0):
+            return self.relayed_hubs[0].chans[0].srtt_ms
+        if len(self.ws_hubs) > 0 and self.ws_hubs[0].count > 0 and self.ws_hubs[0].is_open(0):
+            return self.ws_hubs[0].chans[0].srtt_ms
+        return Float64(0.0)
+
     def active_room_code(self) -> String:
         if len(self.room_sessions) == 0:
             return String()
@@ -1086,6 +1218,9 @@ struct NetTransportResource(Resource, Movable):
         self.room_sessions.clear()
         self.ws_bridges.clear()
         self.ws_virtual_bridges.clear()
+        self.webrtc_sessions.clear()
+        self.webrtc_inbox.clear()
+        self.webrtc_outbox.clear()
         self.directory_relays.clear()
         self.virtual_relays.clear()
         self.rollback_udp.clear()
@@ -2020,6 +2155,16 @@ struct RollbackDriverResource(Resource, Movable):
         return (True, snap_tick)
 
 
+comptime PredictionPhysicsRestepFn = def(
+    Pointer[World, MutAnyOrigin],
+    Pointer[Resources, MutAnyOrigin],
+    Int,
+    PredictedState,
+    Float32,
+) thin -> None
+"""Optional post-reconciliation physics re-step hook `(world_ptr, res_ptr, net_id, reconciled_state, dt)`."""
+
+
 struct PredictionResource[InputT: RollbackInput](Resource, Movable):
     """Generic `Resource` wrapper for `ClientPredictionBuffer[InputT]`, `VisualSmoother`, and `ClockPacer`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64(reflect[Self].name())
@@ -2032,6 +2177,9 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
     var smoother_steps: Int
     var last_reconciled_state: PredictedState
     var last_reconciled_net_id: Int
+    var last_rtt_ms: Float64
+    var physics_restep_fn: Optional[PredictionPhysicsRestepFn]
+    var physics_resteps: Int
 
     def __init__(
         out self,
@@ -2048,6 +2196,16 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
         self.smoother_steps = 0
         self.last_reconciled_state = PredictedState()
         self.last_reconciled_net_id = -1
+        self.last_rtt_ms = 0.0
+        self.physics_restep_fn = None
+        self.physics_resteps = 0
+
+    def set_physics_restep_hook(mut self, fn_ptr: PredictionPhysicsRestepFn):
+        """Registers an optional physics re-step callback invoked after server reconciliation."""
+        self.physics_restep_fn = Optional[PredictionPhysicsRestepFn](fn_ptr)
+
+    def clear_physics_restep_hook(mut self):
+        self.physics_restep_fn = None
 
     def predict_local(
         mut self,
@@ -3370,6 +3528,8 @@ def _sys_net_poll(
         if rg_opt:
             _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_virtual_bridges[bi])
         _ = tr.ws_virtual_bridges[bi].poll()
+    if len(tr.webrtc_sessions) > 0:
+        _ = tr.poll_webrtc_sessions(cfg.now_ms)
     # Drain queued spectator 'Fork Here' snapshots into attached RoomDirectoryRelays (`#093`)
     if (
         rg_opt
@@ -3935,8 +4095,8 @@ def _sys_net_rollback_driver(
         )
         rb.pending_restore_tick = -1
         rb.pending_resim_end_tick = -1
-        # Discard any uncommitted deferred commands from the mispredicted tick before restoring
-        _cmds_ptr[unsafe_offset=0].clear()
+        # NOTE: Never clear the shared `_cmds_ptr` here (other systems in the stage own pending
+        # commands in `_cmds_ptr`). Resimulation ticks execute with an isolated local command buffer.
         if rb.restore_now(target, world, pw_opt):
             rb.last_resim_start_tick = target
             rb.last_resim_end_tick = replay_end
@@ -3959,6 +4119,10 @@ def _sys_net_rollback_driver(
                         j -= 1
                     steps[j + 1] = key^
                 rb.is_resimulating = True
+                var resim_cmds = ParallelCommands()
+                var resim_cmds_ptr = Pointer[ParallelCommands, MutAnyOrigin](
+                    unsafe_from_address=Int(Pointer(to=resim_cmds))
+                )
                 for sim_t in range(target, replay_end):
                     rb.active_resim_tick = sim_t
                     rb.current_tick = sim_t
@@ -3969,10 +4133,10 @@ def _sys_net_rollback_driver(
                     var ran_phys = False
                     for si in range(len(steps)):
                         var sfn = steps[si].fn_ptr
-                        sfn(world_ptr, res_ptr, _pool_ptr, _cmds_ptr, steps[si].user_ctx)
+                        sfn(world_ptr, res_ptr, _pool_ptr, resim_cmds_ptr, steps[si].user_ctx)
                         if steps[si].name == "flint.physics.fixed_step":
                             ran_phys = True
-                    world.flush_commands(_cmds_ptr[unsafe_offset=0])
+                    world.flush_commands(resim_cmds)
                     if pw_opt and rb.step_physics_on_resim and not ran_phys:
                         pw_opt.value()[unsafe_offset=0].step(step_dt)
                     rb.resim_ticks_executed += 1
@@ -4593,12 +4757,26 @@ def _sys_net_prediction_reconcile[InputT: RollbackInput](
         var cs_opt = world.get_ptr[CombatStateComponent](target_e)
         if cs_opt:
             auth_combat = Optional[CombatStateComponent](cs_opt.value()[unsafe_offset=0].copy())
-    var res = pred.reconcile_from_server(rep, target_nid, rtt_ms=0.0, auth_combat=auth_combat)
-    if res[0] and pred.auto_apply_transform and not target_e.is_null() and world.is_alive(target_e):
-        var lt_opt = world.get_ptr_mut[LocalTransform](target_e)
-        if lt_opt:
-            lt_opt.value()[unsafe_offset=0].translation = pred.smoother.smooth_pos(res[1].pos)
-            lt_opt.value()[unsafe_offset=0].rotation = pred.smoother.smooth_rot(res[1].rot)
+    var measured_rtt = Float64(0.0)
+    var tr_opt = resources.get_ptr[NetTransportResource]()
+    if tr_opt:
+        measured_rtt = tr_opt.value()[unsafe_offset=0].measured_rtt_ms()
+    pred.last_rtt_ms = measured_rtt
+    var res = pred.reconcile_from_server(rep, target_nid, rtt_ms=measured_rtt, auth_combat=auth_combat)
+    if res[0]:
+        if pred.auto_apply_transform and not target_e.is_null() and world.is_alive(target_e):
+            var lt_opt = world.get_ptr_mut[LocalTransform](target_e)
+            if lt_opt:
+                lt_opt.value()[unsafe_offset=0].translation = pred.smoother.smooth_pos(res[1].pos)
+                lt_opt.value()[unsafe_offset=0].rotation = pred.smoother.smooth_rot(res[1].rot)
+        if pred.physics_restep_fn:
+            var step_dt = Float32(1.0 / 60.0)
+            var fix_opt = resources.get_ptr[FixedTime]()
+            if fix_opt and fix_opt.value()[unsafe_offset=0].dt > Float32(0.0):
+                step_dt = fix_opt.value()[unsafe_offset=0].dt
+            var pfn = pred.physics_restep_fn.value()
+            pfn(world_ptr, res_ptr, target_nid, res[1], step_dt)
+            pred.physics_resteps += 1
 
 
 def _sys_net_prediction_smooth[InputT: RollbackInput](
@@ -4685,6 +4863,8 @@ struct PredictionPlugin[InputT: RollbackInput](EnginePlugin, Copyable, Implicitl
         if not _has_net_system(app, STAGE_PRE_UPDATE, "flint.net.prediction_reconcile"):
             var r_reads = List[UInt64]()
             r_reads.append(NetReplicationResource.RESOURCE_ID)
+            r_reads.append(NetTransportResource.RESOURCE_ID)
+            r_reads.append(FixedTime.RESOURCE_ID)
             var r_writes = List[UInt64]()
             r_writes.append(PredictionResource[Self.InputT].RESOURCE_ID)
             _ = app.add_system(

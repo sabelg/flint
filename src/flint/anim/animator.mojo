@@ -20,6 +20,13 @@ from flint.anim.pose import (
     Pose, SkeletonInstance, Inertializer, sample_pose, blend_into, blend_masked,
     add_additive, full_mask, bone_mask, write_pose,
 )
+from flint.anim.clip_compress import (
+    CompressedAnimClip,
+    TRACK_KIND_TRANSLATION,
+    TRACK_KIND_ROTATION,
+    TRACK_KIND_SCALE,
+    compress_native_animation,
+)
 from flint.anim.sync import ClipInfo, SyncTrack, FiredEvent, passed_events, wrap_time
 from flint.anim.graph import (
     AnimGraphDef,
@@ -363,6 +370,45 @@ def extract_root_motion(
     return extract_root_motion(model, clip, prev_time, cur_time, looped, root_node, sa, sb)
 
 
+def sample_compressed_pose(
+    model: NativeModel, clip: CompressedAnimClip, time_seconds: Float32, mut pose: Pose
+):
+    """Samples a quantized `CompressedAnimClip` directly into `pose` over `model`'s rest pose."""
+    pose.rest(model)
+    var dur = clip.duration if (isfinite(clip.duration) and clip.duration >= Float32(0.0)) else Float32(0.0)
+    var safe_t = time_seconds if isfinite(time_seconds) else Float32(0.0)
+    var t = max(Float32(0.0), min(dur, safe_t))
+    var n_nodes = pose.count()
+    for ti in range(len(clip.tracks)):
+        ref tr = clip.tracks[ti]
+        if tr.node < 0 or tr.node >= n_nodes:
+            continue
+        if tr.kind == TRACK_KIND_TRANSLATION:
+            pose.t[tr.node] = tr.sample_vec3(t, dur)
+        elif tr.kind == TRACK_KIND_ROTATION:
+            pose.r[tr.node] = tr.sample_quat(t, dur)
+        elif tr.kind == TRACK_KIND_SCALE:
+            pose.s[tr.node] = tr.sample_vec3(t, dur)
+
+
+def _sample_clip_or_compressed(
+    compressed_clips: List[CompressedAnimClip],
+    compressed_clip_map: List[Int],
+    model: NativeModel,
+    clip_idx: Int,
+    time_seconds: Float32,
+    mut out: Pose,
+) -> Bool:
+    """Samples `clip_idx` from `compressed_clips` if bound (returning True), else falls back to `sample_pose`."""
+    if clip_idx >= 0 and clip_idx < len(compressed_clip_map):
+        var slot = compressed_clip_map[clip_idx]
+        if slot >= 0 and slot < len(compressed_clips):
+            sample_compressed_pose(model, compressed_clips[slot], time_seconds, out)
+            return True
+    sample_pose(model, clip_idx, time_seconds, out)
+    return False
+
+
 struct LayerState(Copyable, ImplicitlyCopyable, Movable):
     var weight: Float32
     var time: Float32
@@ -377,6 +423,9 @@ struct LayerState(Copyable, ImplicitlyCopyable, Movable):
 struct Animator(Copyable, Movable):
     var graph: AnimGraphDef
     var clips: List[ClipInfo]
+    var compressed_clips: List[CompressedAnimClip]
+    var compressed_clip_map: List[Int]
+    var compressed_samples_count: Int
     var tracks: List[SyncTrack]
     var params: List[Float32]
     # Bound to one model (one level of detail of a rig).
@@ -459,6 +508,9 @@ struct Animator(Copyable, Movable):
     def __init__(out self):
         self.graph = AnimGraphDef()
         self.clips = List[ClipInfo]()
+        self.compressed_clips = List[CompressedAnimClip]()
+        self.compressed_clip_map = List[Int]()
+        self.compressed_samples_count = 0
         self.tracks = List[SyncTrack]()
         self.params = List[Float32]()
         self.handle = -1
@@ -551,6 +603,47 @@ struct Animator(Copyable, Movable):
             or self.graph.has_directed_transitions()
             or len(self.graph.blend_nodes) > 0
         )
+
+    def bind_compressed_clip(mut self, clip_index: Int, var clip: CompressedAnimClip):
+        """Binds a quantized `CompressedAnimClip` for `clip_index` so `Animator` samples it directly at runtime."""
+        if clip_index < 0:
+            return
+        if clip_index >= len(self.compressed_clip_map):
+            self.compressed_clip_map.resize(clip_index + 1, -1)
+        var existing = self.compressed_clip_map[clip_index]
+        var dur = clip.duration
+        if existing >= 0 and existing < len(self.compressed_clips):
+            self.compressed_clips[existing] = clip^
+        else:
+            var slot = len(self.compressed_clips)
+            self.compressed_clips.append(clip^)
+            self.compressed_clip_map[clip_index] = slot
+        if clip_index < len(self.clips) and dur > Float32(0.0) and self.clips[clip_index].duration <= Float32(0.0):
+            self.clips[clip_index].duration = dur
+
+    def compress_bound_clips(
+        mut self,
+        model: NativeModel,
+        pos_tol: Float32 = 1.0e-3,
+        rot_tol_deg: Float32 = 0.25,
+    ) -> Int:
+        """Compresses all `model.animations` into live `CompressedAnimClip` slots on this `Animator`."""
+        var count = 0
+        for i in range(len(model.animations)):
+            var cc = compress_native_animation(model.animations[i], pos_tol, rot_tol_deg)
+            self.bind_compressed_clip(i, cc^)
+            count += 1
+        return count
+
+    def has_compressed_clip(self, clip_index: Int) -> Bool:
+        if clip_index < 0 or clip_index >= len(self.compressed_clip_map):
+            return False
+        var slot = self.compressed_clip_map[clip_index]
+        return slot >= 0 and slot < len(self.compressed_clips)
+
+    def clear_compressed_clips(mut self):
+        self.compressed_clips.clear()
+        self.compressed_clip_map.clear()
 
     def configured(self) -> Bool:
         return self.graph.valid() and len(self.clips) > 0
@@ -896,8 +989,9 @@ struct Animator(Copyable, Movable):
         for index in range(len(self.graph.layers)):
             var ref_pose = Pose()
             ref layer = self.graph.layers[index]
-            if layer.additive and layer.clip >= 0 and layer.clip < len(model.animations):
-                sample_pose(model, layer.clip, layer.reference_time, ref_pose)
+            if layer.additive and layer.clip >= 0 and (layer.clip < len(model.animations) or self.has_compressed_clip(layer.clip)):
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, layer.reference_time, ref_pose):
+                    self.compressed_samples_count += 1
             self.layer_refs.append(ref_pose^)
 
     def hold_time(self, state: Int) -> Float32:
@@ -1540,7 +1634,8 @@ struct Animator(Copyable, Movable):
                     t = wrap_time(t, info.duration)
                 else:
                     t = max(Float32(0.0), min(t, info.duration))
-            sample_pose(model, bn_clip, t, out)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, bn_clip, t, out):
+                self.compressed_samples_count += 1
             return
 
         if bn_kind == BLEND_NODE_1D:
@@ -1581,14 +1676,17 @@ struct Animator(Copyable, Movable):
                 var c = self.graph.blend_spaces[bn_b1d].samples[i].clip
                 var t = self.sample_time(c, lead_clip, ph, sp_sync)
                 if total <= Float32(0.0):
-                    sample_pose(model, c, t, out)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, out):
+                        self.compressed_samples_count += 1
                 else:
-                    sample_pose(model, c, t, tmp)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, tmp):
+                        self.compressed_samples_count += 1
                     blend_into(out, tmp, w / (total + w))
                 total += w
             swap(tmp, self._blend_scratch[s_idx])
             if total <= Float32(0.0):
-                sample_pose(model, lead_clip, Float32(0.0), out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead_clip, Float32(0.0), out):
+                    self.compressed_samples_count += 1
             return
 
         if bn_kind == BLEND_NODE_2D:
@@ -1631,14 +1729,17 @@ struct Animator(Copyable, Movable):
                 var c = self.graph.blend_spaces_2d[bn_b2d].samples[i].clip
                 var t = self.sample_time(c, lead_clip2, ph2, sp_sync2)
                 if total2 <= Float32(0.0):
-                    sample_pose(model, c, t, out)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, out):
+                        self.compressed_samples_count += 1
                 else:
-                    sample_pose(model, c, t, tmp2)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, tmp2):
+                        self.compressed_samples_count += 1
                     blend_into(out, tmp2, w / (total2 + w))
                 total2 += w
             swap(tmp2, self._blend_scratch[s_idx2])
             if total2 <= Float32(0.0):
-                sample_pose(model, lead_clip2, Float32(0.0), out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead_clip2, Float32(0.0), out):
+                    self.compressed_samples_count += 1
             return
 
         if bn_kind == BLEND_NODE_ADDITIVE:
@@ -1657,8 +1758,9 @@ struct Animator(Copyable, Movable):
             var ref_clip = -1
             if bn_cb >= 0 and bn_cb < len(self.graph.blend_nodes):
                 ref_clip = self.graph.blend_nodes[bn_cb].clip
-            if ref_clip >= 0 and ref_clip < len(model.animations):
-                sample_pose(model, ref_clip, bn_ref_t, ref_pose)
+            if ref_clip >= 0 and (ref_clip < len(model.animations) or self.has_compressed_clip(ref_clip)):
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, ref_clip, bn_ref_t, ref_pose):
+                    self.compressed_samples_count += 1
             else:
                 ref_pose.rest(model)
             if bn_mask >= 0 and bn_mask < len(self.masks):
@@ -1782,7 +1884,8 @@ struct Animator(Copyable, Movable):
                     t = wrap_time(t, info.duration)
                 else:
                     t = max(Float32(0.0), min(t, info.duration))
-            sample_pose(model, st_clip, t, out)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, st_clip, t, out):
+                self.compressed_samples_count += 1
             return
         if st_b2d >= 0 and st_b2d < len(self.graph.blend_spaces_2d):
             var n_s2 = len(self.graph.blend_spaces_2d[st_b2d].samples)
@@ -1825,14 +1928,17 @@ struct Animator(Copyable, Movable):
                 var c = self.graph.blend_spaces_2d[st_b2d].samples[i].clip
                 var t = self.sample_time(c, lead_clip2, max(Float32(0.0), ph2), sp_sync2)
                 if total2 <= Float32(0.0):
-                    sample_pose(model, c, t, out)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, out):
+                        self.compressed_samples_count += 1
                 else:
-                    sample_pose(model, c, t, tmp2)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, tmp2):
+                        self.compressed_samples_count += 1
                     blend_into(out, tmp2, w / (total2 + w))
                 total2 += w
             swap(tmp2, self._blend_scratch[s_idx2])
             if total2 <= Float32(0.0):
-                sample_pose(model, lead_clip2, Float32(0.0), out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead_clip2, Float32(0.0), out):
+                    self.compressed_samples_count += 1
             return
         if st_b1d >= 0 and st_b1d < len(self.graph.blend_spaces):
             var n_s = len(self.graph.blend_spaces[st_b1d].samples)
@@ -1873,14 +1979,17 @@ struct Animator(Copyable, Movable):
                 var c = self.graph.blend_spaces[st_b1d].samples[i].clip
                 var t = self.sample_time(c, lead_clip, max(Float32(0.0), ph), sp_sync)
                 if total <= Float32(0.0):
-                    sample_pose(model, c, t, out)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, out):
+                        self.compressed_samples_count += 1
                 else:
-                    sample_pose(model, c, t, tmp)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, c, t, tmp):
+                        self.compressed_samples_count += 1
                     blend_into(out, tmp, w / (total + w))
                 total += w
             swap(tmp, self._blend_scratch[s_idx])
             if total <= Float32(0.0):
-                sample_pose(model, lead_clip, Float32(0.0), out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead_clip, Float32(0.0), out):
+                    self.compressed_samples_count += 1
             return
         out.rest(model)
 
@@ -2718,7 +2827,8 @@ struct Animator(Copyable, Movable):
             ref info_ov = self.clips[self.override_clip]
             var t_ov = self.clip_time + extra * self.rate
             t_ov = wrap_time(t_ov, info_ov.duration) if info_ov.loop else max(Float32(0), min(t_ov, info_ov.duration))
-            sample_pose(model, self.override_clip, t_ov, out)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, self.override_clip, t_ov, out):
+                self.compressed_samples_count += 1
             return
         ref st = self.graph.states[self.state]
         if st.blend_node >= 0 and st.blend_node < len(self.graph.blend_nodes):
@@ -2730,7 +2840,8 @@ struct Animator(Copyable, Movable):
             if extra > 0 and st.time_param < 0:
                 t += extra * self.rate
                 t = wrap_time(t, info.duration) if info.loop else max(Float32(0), min(t, info.duration))
-            sample_pose(model, st.clip, t, out)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, st.clip, t, out):
+                self.compressed_samples_count += 1
             return
 
         if st.blend_2d >= 0:
@@ -2749,13 +2860,16 @@ struct Animator(Copyable, Movable):
                 var clip = space2d.samples[index].clip
                 var t = self.sample_time(clip, lead2d, phase2d, space2d.sync)
                 if total2d <= 0:
-                    sample_pose(model, clip, t, out)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, t, out):
+                        self.compressed_samples_count += 1
                 else:
-                    sample_pose(model, clip, t, self.scratch)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, t, self.scratch):
+                        self.compressed_samples_count += 1
                     blend_into(out, self.scratch, w / (total2d + w))
                 total2d += w
             if total2d <= 0:
-                sample_pose(model, lead2d, 0, out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead2d, 0, out):
+                    self.compressed_samples_count += 1
             return
 
         ref space = self.graph.blend_spaces[st.blend]
@@ -2773,13 +2887,16 @@ struct Animator(Copyable, Movable):
             var clip = space.samples[index].clip
             var t = self.sample_time(clip, lead, phase, space.sync)
             if total <= 0:
-                sample_pose(model, clip, t, out)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, t, out):
+                    self.compressed_samples_count += 1
             else:
-                sample_pose(model, clip, t, self.scratch)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, clip, t, self.scratch):
+                    self.compressed_samples_count += 1
                 blend_into(out, self.scratch, w / (total + w))
             total += w
         if total <= 0:
-            sample_pose(model, lead, 0, out)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, lead, 0, out):
+                self.compressed_samples_count += 1
 
     def root_motion(mut self, model: NativeModel, restarted: Bool):
         if self.root_node < 0 or self.root_node >= self.pose.count():
@@ -3067,7 +3184,8 @@ struct Animator(Copyable, Movable):
                     sample_t = wrap_time(sample_t, dur)
                 else:
                     sample_t = max(Float32(0.0), min(sample_t, dur))
-            sample_pose(model, layer.clip, sample_t, self.scratch)
+            if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, sample_t, self.scratch):
+                self.compressed_samples_count += 1
             if layer.additive:
                 if index < len(self.layer_refs) and self.layer_refs[index].count() == len(model.nodes):
                     if layer.mask >= 0:
@@ -3075,7 +3193,8 @@ struct Animator(Copyable, Movable):
                     else:
                         add_additive(out, self.scratch, self.layer_refs[index], self.all_nodes, w)
                 else:
-                    sample_pose(model, layer.clip, layer.reference_time, self.reference)
+                    if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, layer.reference_time, self.reference):
+                        self.compressed_samples_count += 1
                     if layer.mask >= 0:
                         add_additive(out, self.scratch, self.reference, self.masks[layer.mask], w)
                     else:
@@ -3122,14 +3241,16 @@ struct Animator(Copyable, Movable):
                 self._evaluate_blend_node(model, layer.blend_node, Float32(0.0), sc, 0, self.layers[index].time)
                 swap(sc, self.scratch)
             else:
-                sample_pose(model, layer.clip, self.layers[index].time, self.scratch)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, self.layers[index].time, self.scratch):
+                    self.compressed_samples_count += 1
             if index < len(self.layer_refs) and self.layer_refs[index].count() == len(model.nodes):
                 if layer.mask >= 0:
                     add_additive(self.pose, self.scratch, self.layer_refs[index], self.masks[layer.mask], w)
                 else:
                     add_additive(self.pose, self.scratch, self.layer_refs[index], self.all_nodes, w)
             else:
-                sample_pose(model, layer.clip, layer.reference_time, self.reference)
+                if _sample_clip_or_compressed(self.compressed_clips, self.compressed_clip_map, model, layer.clip, layer.reference_time, self.reference):
+                    self.compressed_samples_count += 1
                 if layer.mask >= 0:
                     add_additive(self.pose, self.scratch, self.reference, self.masks[layer.mask], w)
                 else:

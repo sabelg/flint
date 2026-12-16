@@ -3001,6 +3001,10 @@ struct AudioRtEngine(Movable):
     var topo_state: List[Int]
     var topo_stack_bus: List[Int]
     var topo_stack_phase: List[Int]
+    var topo_has_cycle: Bool
+    var topo_cycle_count: Int
+    var topo_cycle_bus_a: Int
+    var topo_cycle_bus_b: Int
     var far_ref_ring_addr: Int
     var far_ref_phase: Float64
     var far_ref_scratch: List[Float32]
@@ -3228,6 +3232,10 @@ struct AudioRtEngine(Movable):
         self.topo_state = List[Int](length=MAX_AUDIO_BUSES, fill=0)
         self.topo_stack_bus = List[Int](capacity=MAX_AUDIO_BUSES * 2)
         self.topo_stack_phase = List[Int](capacity=MAX_AUDIO_BUSES * 2)
+        self.topo_has_cycle = False
+        self.topo_cycle_count = 0
+        self.topo_cycle_bus_a = -1
+        self.topo_cycle_bus_b = -1
         self.bus_order_pos = List[Int](length=MAX_AUDIO_BUSES, fill=0)
         self.far_ref_ring_addr = live_pcm_ring_alloc(AUDIO_FAR_REF_SAMPLE_RATE)
         self.far_ref_phase = 0.0
@@ -3584,8 +3592,13 @@ struct AudioRtEngine(Movable):
             self._liveness_ptr(s)[unsafe_offset=0].store(packed)
 
     def rebuild_topology(mut self):
-        """Computes topological post-order of `AudioBus` DAG using pre-allocated scratch (zero RT allocs)."""
+        """Computes topological post-order of `AudioBus` DAG using pre-allocated scratch (zero RT allocs)
+        and detects/reports any mix-graph cycles cleanly without deadlocking or corrupting `post_order`."""
         self.post_order.clear()
+        self.topo_has_cycle = False
+        self.topo_cycle_count = 0
+        self.topo_cycle_bus_a = -1
+        self.topo_cycle_bus_b = -1
         var n = min(len(self.buses), len(self.topo_state))
         for i in range(n):
             self.topo_state[i] = 0
@@ -3610,29 +3623,46 @@ struct AudioRtEngine(Movable):
                     self.topo_state[b] = 1
                     self.topo_stack_phase[top_i] = 1
                     var sc = self.buses[b].sidechain_bus
-                    if sc >= 0 and sc < n and self.topo_state[sc] == 0:
-                        if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
-                            self.topo_stack_bus.append(sc)
-                            self.topo_stack_phase.append(0)
-                    for child in range(n - 1, -1, -1):
-                        if (
-                            self.buses[child].parent_bus == b
-                            and self.topo_state[child] == 0
-                        ):
+                    if sc >= 0 and sc < n:
+                        if sc == b or self.topo_state[sc] == 1:
+                            self.topo_has_cycle = True
+                            self.topo_cycle_count += 1
+                            if self.topo_cycle_bus_a < 0:
+                                self.topo_cycle_bus_a = b
+                                self.topo_cycle_bus_b = sc
+                        elif self.topo_state[sc] == 0:
                             if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
-                                self.topo_stack_bus.append(child)
+                                self.topo_stack_bus.append(sc)
                                 self.topo_stack_phase.append(0)
+                    for child in range(n - 1, -1, -1):
+                        if self.buses[child].parent_bus == b:
+                            if child == b or self.topo_state[child] == 1:
+                                self.topo_has_cycle = True
+                                self.topo_cycle_count += 1
+                                if self.topo_cycle_bus_a < 0:
+                                    self.topo_cycle_bus_a = b
+                                    self.topo_cycle_bus_b = child
+                            elif self.topo_state[child] == 0:
+                                if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+                                    self.topo_stack_bus.append(child)
+                                    self.topo_stack_phase.append(0)
                     # Include MixSend edges: any bus `src` sending into `b` must run before `b`
                     for src in range(n - 1, -1, -1):
-                        if src == b or self.topo_state[src] != 0:
-                            continue
                         var sends_to_b = False
                         for si in range(len(self.buses[src].sends)):
                             var snd = self.buses[src].sends[si]
                             if snd.target_bus == b and snd.gain > Float32(1.0e-5):
                                 sends_to_b = True
                                 break
-                        if sends_to_b and len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+                        if not sends_to_b:
+                            continue
+                        if src == b or self.topo_state[src] == 1:
+                            self.topo_has_cycle = True
+                            self.topo_cycle_count += 1
+                            if self.topo_cycle_bus_a < 0:
+                                self.topo_cycle_bus_a = b
+                                self.topo_cycle_bus_b = src
+                        elif self.topo_state[src] == 0 and len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
                             self.topo_stack_bus.append(src)
                             self.topo_stack_phase.append(0)
                 else:
@@ -5067,7 +5097,8 @@ struct AudioRtEngine(Movable):
 
     def _virtualize_voices(mut self, frames: Int):
         """Scores up to 512 logical emitters, maps top 64 audible emitters to physical voices
-        (with 128-sample click-free steal crossfade), and advances virtualized clocks."""
+        (with 128-sample click-free steal crossfade and true active-voice hysteresis), and advances virtualized clocks."""
+        var currently_phys = Array[Bool, MAX_LOGICAL_EMITTERS](fill=False)
         for v in range(MAX_PHYSICAL_VOICES):
             if not self.voices[v].active:
                 continue
@@ -5080,6 +5111,8 @@ struct AudioRtEngine(Movable):
             ):
                 self.voices[v].active = False
                 self.voices[v].emitter_slot = -1
+            else:
+                currently_phys[es] = True
 
         self._compute_bus_pause()
         var top_slots = Array[Int, MAX_PHYSICAL_VOICES](fill=-1)
@@ -5134,9 +5167,13 @@ struct AudioRtEngine(Movable):
             if score <= Float32(1.0e-5):
                 continue
 
+            # Apply 5% hysteresis strictly to emitters currently occupying an active physical voice
+            # so voice retention is independent of logical slot order.
+            var eff_score = score * Float32(1.05) if currently_phys[s] else score
+
             if top_count < MAX_PHYSICAL_VOICES:
                 top_slots[top_count] = s
-                top_scores[top_count] = score
+                top_scores[top_count] = eff_score
                 top_count += 1
             else:
                 var min_i = 0
@@ -5145,9 +5182,9 @@ struct AudioRtEngine(Movable):
                     if top_scores[k] < min_sc:
                         min_sc = top_scores[k]
                         min_i = k
-                if score > min_sc * Float32(1.05):
+                if eff_score > min_sc:
                     top_slots[min_i] = s
-                    top_scores[min_i] = score
+                    top_scores[min_i] = eff_score
 
         self.active_logical_local = active_log
 
@@ -7355,6 +7392,18 @@ struct AudioServer(Resource, Movable):
                 unsafe_offset=0
             ].load()
         )
+
+    @always_inline
+    def has_topology_cycle(self) -> Bool:
+        if self.rt_core_addr == 0:
+            return False
+        return self._rt_core()[].topo_has_cycle
+
+    @always_inline
+    def topology_cycle_count(self) -> Int:
+        if self.rt_core_addr == 0:
+            return 0
+        return self._rt_core()[].topo_cycle_count
 
     @always_inline
     def momentary_lufs(self) -> Float32:

@@ -14,6 +14,7 @@ from std.math import abs, max, min, sqrt
 from flint.core.math import Quat, Vec3
 from flint.physics.world import (
     BODY_MOTION_STATIC,
+    BODY_SHAPE_BOX,
     BODY_SHAPE_CAPSULE,
     BODY_SHAPE_SPHERE,
     PhysicsWorld,
@@ -212,15 +213,66 @@ struct StaticOcclusionBox(Copyable, ImplicitlyCopyable, Movable):
         self.half_extents = Vec3(0.5, 0.5, 0.5)
 
 
+@fieldwise_init
+struct StaticOcclusionObb(Copyable, ImplicitlyCopyable, Movable):
+    """Exact rotated static cover OBB used so angled cover never false-occludes via an inflated AABB."""
+    var center: Vec3
+    var rot: Quat
+    var half_extents: Vec3
+
+    def __init__(out self):
+        self.center = Vec3()
+        self.rot = Quat.identity()
+        self.half_extents = Vec3(0.5, 0.5, 0.5)
+
+
+comptime StaticMeshRaycastFn = def(Int, Vec3, Vec3, Float32) thin -> Tuple[Bool, Float32, Vec3]
+"""Exact static OBB/mesh occlusion raycast callback `(user_ctx, origin, unit_dir, max_dist) -> (hit, dist, point)`."""
+
+
+def physics_world_static_raycast_cb(
+    pw_addr: Int, origin: Vec3, ndir: Vec3, max_dist: Float32
+) -> Tuple[Bool, Float32, Vec3]:
+    """Built-in exact static collider/mesh raycast callback backed by `PhysicsWorld.raycast`."""
+    if pw_addr == 0 or max_dist <= Float32(0.0):
+        return (False, max_dist, Vec3())
+    ref pw = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=pw_addr)[unsafe_offset=0]
+    var hit = pw.raycast(origin, ndir, max_dist)
+    if hit.hit and hit.body_slot >= 0 and hit.body_slot < len(pw.bodies):
+        ref b = pw.bodies[hit.body_slot]
+        if b.is_static or b.motion_mode == BODY_MOTION_STATIC:
+            return (True, hit.distance, hit.point)
+    return (False, max_dist, Vec3())
+
+
 struct StaticOcclusionWorld(Copyable, Movable):
-    """Collection of static level walls/pillars checked during historical lag-comp rewind."""
+    """Collection of static level walls/pillars (AABBs, exact rotated OBBs, and optional exact
+    OBB/mesh raycast callback) checked during historical lag-comp rewind."""
     var walls: List[StaticOcclusionBox]
+    var obbs: List[StaticOcclusionObb]
+    var exact_raycast_fn: Optional[StaticMeshRaycastFn]
+    var exact_raycast_ctx: Int
 
     def __init__(out self):
         self.walls = List[StaticOcclusionBox]()
+        self.obbs = List[StaticOcclusionObb]()
+        self.exact_raycast_fn = None
+        self.exact_raycast_ctx = 0
 
     def clear(mut self):
         self.walls.clear()
+        self.obbs.clear()
+
+    def set_exact_raycast_callback(
+        mut self, fn_ptr: StaticMeshRaycastFn, user_ctx: Int = 0
+    ):
+        """Installs an optional exact OBB/mesh occlusion raycast callback alongside static AABBs/OBBs."""
+        self.exact_raycast_fn = Optional[StaticMeshRaycastFn](fn_ptr)
+        self.exact_raycast_ctx = user_ctx
+
+    def clear_exact_raycast_callback(mut self):
+        self.exact_raycast_fn = None
+        self.exact_raycast_ctx = 0
 
     def add_wall_aabb(mut self, min_p: Vec3, max_p: Vec3):
         var lo = Vec3(
@@ -241,8 +293,19 @@ struct StaticOcclusionWorld(Copyable, Movable):
         )
         self.walls.append(StaticOcclusionBox(c, h))
 
+    def add_wall_obb(mut self, center: Vec3, rot: Quat, half_extents: Vec3):
+        """Adds an exact oriented bounding box occluder (no loose world-AABB false occlusion)."""
+        var q = rot.normalized()
+        var h = Vec3(
+            max(Float32(1.0e-4), abs(half_extents.x)),
+            max(Float32(1.0e-4), abs(half_extents.y)),
+            max(Float32(1.0e-4), abs(half_extents.z)),
+        )
+        self.obbs.append(StaticOcclusionObb(center, q, h))
+
     def sync_static_colliders_from_physics(mut self, pw: PhysicsWorld) -> Int:
-        """Synchronizes static world occluder AABBs directly from `PhysicsWorld` static bodies."""
+        """Synchronizes static world occluders directly from `PhysicsWorld` static bodies
+        (preserving exact OBB orientation on rotated static boxes to prevent false occlusion)."""
         self.clear()
         var synced = 0
         for i in range(len(pw.bodies)):
@@ -264,6 +327,18 @@ struct StaticOcclusionWorld(Copyable, Movable):
                 var rv = Vec3(r, r, r)
                 self.add_wall_aabb(b.pos - rv, b.pos + rv)
                 synced += 1
+            elif b.shape == BODY_SHAPE_BOX:
+                var q = b.rot.normalized()
+                var is_rot = (
+                    abs(q.x) > Float32(1.0e-4)
+                    or abs(q.y) > Float32(1.0e-4)
+                    or abs(q.z) > Float32(1.0e-4)
+                )
+                if is_rot:
+                    self.add_wall_obb(b.pos, q, b.half_extents)
+                else:
+                    self.add_wall_aabb(b.pos - b.half_extents, b.pos + b.half_extents)
+                synced += 1
             else:
                 var q = b.rot.normalized()
                 var ux = q.rotate(Vec3(1.0, 0.0, 0.0))
@@ -281,8 +356,9 @@ struct StaticOcclusionWorld(Copyable, Movable):
     def raycast_wall(
         self, origin: Vec3, dir: Vec3, max_dist: Float32
     ) -> Tuple[Bool, Float32, Vec3]:
-        """Returns `(hit_wall, distance, hit_point)` against all static walls."""
-        if len(self.walls) == 0:
+        """Returns `(hit_wall, distance, hit_point)` against static AABBs, exact rotated OBBs,
+        and any registered exact OBB/mesh raycast callback."""
+        if len(self.walls) == 0 and len(self.obbs) == 0 and not self.exact_raycast_fn:
             return (False, max_dist, Vec3())
         var d2 = dir.length_squared()
         if d2 <= Float32(1.0e-12) or max_dist <= Float32(0.0):
@@ -300,13 +376,32 @@ struct StaticOcclusionWorld(Copyable, Movable):
                 hit = True
                 best_d = res[1]
                 best_pt = res[2] + w.center
+        for i in range(len(self.obbs)):
+            ref obb = self.obbs[i]
+            var inv_r = obb.rot.conjugate()
+            var l_orig = inv_r.rotate(origin - obb.center)
+            var l_dir = inv_r.rotate(ndir)
+            var res = _raycast_local_aabb(l_orig, l_dir, obb.half_extents, best_d)
+            if res[0] and res[1] < best_d:
+                hit = True
+                best_d = res[1]
+                best_pt = origin + ndir * res[1]
+        if self.exact_raycast_fn:
+            var cb = self.exact_raycast_fn.value()
+            var cres = cb(self.exact_raycast_ctx, origin, ndir, best_d)
+            if cres[0] and _is_finite32(cres[1]) and cres[1] >= Float32(0.0) and cres[1] < best_d:
+                hit = True
+                best_d = cres[1]
+                best_pt = cres[2]
         return (hit, best_d, best_pt)
 
     def is_segment_occluded(self, a: Vec3, b: Vec3) -> Bool:
-        """Returns `True` if any static wall intersects the segment `a -> b`."""
+        """Returns `True` if any static wall, OBB, or exact callback intersects segment `a -> b`."""
         var d = b - a
         var dist = sqrt(d.length_squared())
-        if dist <= Float32(1.0e-5) or len(self.walls) == 0:
+        if dist <= Float32(1.0e-5):
+            return False
+        if len(self.walls) == 0 and len(self.obbs) == 0 and not self.exact_raycast_fn:
             return False
         var rw = self.raycast_wall(a, d, dist - Float32(1.0e-4))
         return rw[0]

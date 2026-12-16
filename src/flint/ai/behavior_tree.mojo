@@ -279,6 +279,36 @@ struct UtilityOption(Copyable, Movable):
         self.considerations.append(c)
 
 
+@fieldwise_init
+struct UtilityConsiderationBreakdown(Copyable, ImplicitlyCopyable, Movable):
+    """Per-consideration evaluation breakdown for Utility AI debugging & inspector telemetry."""
+    var bb_key: Int
+    var raw_input: Float32
+    var normalized_input: Float32
+    var curve_score: Float32
+    var curve_kind: UInt8
+
+
+struct UtilityOptionBreakdown(Copyable, Movable):
+    """Per-option Utility AI score breakdown with individual consideration scores."""
+    var option_index: Int
+    var option_id: Int
+    var weight: Float32
+    var raw_product: Float32
+    var compensated_score: Float32
+    var final_score: Float32
+    var considerations: List[UtilityConsiderationBreakdown]
+
+    def __init__(out self, option_index: Int = -1, option_id: Int = -1, weight: Float32 = 1.0):
+        self.option_index = option_index
+        self.option_id = option_id
+        self.weight = weight
+        self.raw_product = 0.0
+        self.compensated_score = 0.0
+        self.final_score = 0.0
+        self.considerations = List[UtilityConsiderationBreakdown]()
+
+
 struct UtilityAiScorer(Copyable, Movable):
     """Dave Mark Utility AI scorer supporting both exact geometric-mean compensation
     `(prod s_i)^(1/k)` and GDC `(1 - 1/k)` modification-factor compensation."""
@@ -333,6 +363,57 @@ struct UtilityAiScorer(Copyable, Movable):
         var total = comp * opt.weight
         return total if isfinite(total) else Float32(0.0)
 
+    def score_option_breakdown(self, opt_index: Int, bb: Blackboard) -> UtilityOptionBreakdown:
+        """Evaluates `opt_index` without short-circuiting and returns every consideration's raw, normalized, and curve score."""
+        if opt_index < 0 or opt_index >= len(self.options):
+            return UtilityOptionBreakdown()
+        ref opt = self.options[opt_index]
+        var bd = UtilityOptionBreakdown(opt_index, opt.option_id, opt.weight)
+        var k = len(opt.considerations)
+        bd.considerations = List[UtilityConsiderationBreakdown](capacity=k)
+        if not isfinite(opt.weight) or opt.weight <= Float32(0.0):
+            return bd^
+        if k == 0:
+            bd.raw_product = Float32(1.0)
+            bd.compensated_score = Float32(1.0)
+            bd.final_score = opt.weight
+            return bd^
+        var prod = Float32(1.0)
+        var zeroed = False
+        for i in range(k):
+            ref c = opt.considerations[i]
+            var raw = bb.get_float(c.bb_key)
+            var denom = c.input_max - c.input_min
+            var norm = Float32(0.0)
+            if isfinite(raw) and isfinite(denom) and abs(denom) > Float32(1.0e-7):
+                var t = (raw - c.input_min) / denom
+                if isfinite(t):
+                    norm = max(Float32(0.0), min(Float32(1.0), t))
+            var s = c.evaluate(bb)
+            bd.considerations.append(UtilityConsiderationBreakdown(c.bb_key, raw, norm, s, c.curve_kind))
+            if not isfinite(s) or s <= Float32(1.0e-7):
+                zeroed = True
+            else:
+                prod *= s
+        if zeroed:
+            bd.raw_product = Float32(0.0)
+            bd.compensated_score = Float32(0.0)
+            bd.final_score = Float32(0.0)
+            return bd^
+        bd.raw_product = prod
+        var comp = Self.compensate_geometric_mean(prod, k) if self.use_geometric_mean else Self.compensate_dave_mark(prod, k)
+        bd.compensated_score = comp
+        var total = comp * opt.weight
+        bd.final_score = total if isfinite(total) else Float32(0.0)
+        return bd^
+
+    def explain_all(self, bb: Blackboard) -> List[UtilityOptionBreakdown]:
+        """Returns the full per-consideration score breakdown for every option."""
+        var out = List[UtilityOptionBreakdown](capacity=len(self.options))
+        for i in range(len(self.options)):
+            out.append(self.score_option_breakdown(i, bb))
+        return out^
+
     def select_best(self, bb: Blackboard) -> Tuple[Int, Float32]:
         """Returns `(best_option_id, best_score)`."""
         var best_id = -1
@@ -386,6 +467,17 @@ struct BtNode(Copyable, ImplicitlyCopyable, Movable):
         return abs(v - t) > Float32(1.0e-4)
 
 
+@fieldwise_init
+struct BtTraceEntry(Copyable, ImplicitlyCopyable, Movable):
+    """Single node-evaluation trace record stored in `BtExecutionState`'s bounded ring buffer."""
+    var tick: UInt32
+    var time_s: Float32
+    var node_idx: Int32
+    var node_kind: UInt8
+    var status: UInt8
+    var action_id: Int32
+
+
 struct BtExecutionState(Copyable, Movable):
     var time_s: Float32
     var running_node: Int
@@ -401,8 +493,16 @@ struct BtExecutionState(Copyable, Movable):
     var node_counter: List[Int]  # per-node iteration counter (Repeat)
     var service_next: List[Float32]  # per-node next service time
     var pending_services: List[Int]  # service ids due this tick (drained by game / task library)
+    # Bounded per-node execution trace ring buffer
+    var tick_counter: UInt32
+    var trace_enabled: Bool
+    var trace_capacity: Int
+    var trace_ring: List[BtTraceEntry]
+    var trace_head: Int
+    var trace_count: Int
+    var trace_total_written: Int
 
-    def __init__(out self, max_actions: Int = 32):
+    def __init__(out self, max_actions: Int = 32, trace_capacity: Int = 128):
         self.time_s = 0.0
         self.running_node = -1
         self.node_running = List[Bool]()
@@ -417,6 +517,46 @@ struct BtExecutionState(Copyable, Movable):
         self.node_counter = List[Int]()
         self.service_next = List[Float32]()
         self.pending_services = List[Int]()
+        self.tick_counter = 0
+        self.trace_enabled = True
+        self.trace_capacity = max(0, trace_capacity)
+        self.trace_ring = List[BtTraceEntry](capacity=self.trace_capacity)
+        self.trace_head = 0
+        self.trace_count = 0
+        self.trace_total_written = 0
+
+    def record_trace(mut self, node_idx: Int, node_kind: UInt8, status: UInt8, action_id: Int = -1):
+        """Appends a node evaluation event to the bounded trace ring buffer (O(1), overwrites oldest)."""
+        if not self.trace_enabled or self.trace_capacity <= 0:
+            return
+        var entry = BtTraceEntry(
+            self.tick_counter, self.time_s, Int32(node_idx), node_kind, status, Int32(action_id)
+        )
+        if len(self.trace_ring) < self.trace_capacity:
+            self.trace_ring.append(entry)
+            self.trace_head = len(self.trace_ring) % self.trace_capacity
+            self.trace_count = len(self.trace_ring)
+        else:
+            self.trace_ring[self.trace_head] = entry
+            self.trace_head = (self.trace_head + 1) % self.trace_capacity
+            self.trace_count = self.trace_capacity
+        self.trace_total_written += 1
+
+    def clear_trace(mut self):
+        self.trace_ring.clear()
+        self.trace_head = 0
+        self.trace_count = 0
+
+    def get_trace(self) -> List[BtTraceEntry]:
+        """Returns retained execution trace entries in chronological (oldest -> newest) order."""
+        var out = List[BtTraceEntry](capacity=self.trace_count)
+        if self.trace_count == 0 or len(self.trace_ring) == 0:
+            return out^
+        var n = len(self.trace_ring)
+        var start = self.trace_head if self.trace_count == n else 0
+        for i in range(self.trace_count):
+            out.append(self.trace_ring[(start + i) % n])
+        return out^
 
     def _ensure_nodes(mut self, n: Int):
         if len(self.node_timer) < n:
@@ -850,6 +990,13 @@ struct BehaviorTree(Copyable, Movable):
                             state.active_action_id = -1
 
     def _eval_node(self, idx: Int, bb: Blackboard, mut state: BtExecutionState) -> UInt8:
+        var st = self._eval_node_impl(idx, bb, state)
+        if state.trace_enabled and idx >= 0 and idx < len(self.nodes):
+            ref nd = self.nodes[idx]
+            state.record_trace(idx, nd.kind, st, Int(nd.action_id))
+        return st
+
+    def _eval_node_impl(self, idx: Int, bb: Blackboard, mut state: BtExecutionState) -> UInt8:
         ref nd = self.nodes[idx]
         var end_sub = Int(nd.subtree_skip)
 
@@ -1130,6 +1277,7 @@ struct BehaviorTree(Copyable, Movable):
         if not isfinite(state.time_s):
             state.time_s = Float32(0.0)
         state.time_s += safe_dt
+        state.tick_counter += 1
         if len(state.cooldown_ready_at) < len(self.nodes):
             state.cooldown_ready_at.resize(len(self.nodes), Float32(0.0))
         if len(state.node_running) < len(self.nodes):

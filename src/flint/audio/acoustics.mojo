@@ -475,6 +475,8 @@ struct AcousticPortal(Copyable, ImplicitlyCopyable, Movable):
     var half_width: Float32
     var half_height: Float32
     var openness: Float32  # 0.0 = closed, 1.0 = fully open
+    var room_a: Int  # Optional room ID on +normal side (-1 = unassigned / geometric LOS)
+    var room_b: Int  # Optional room ID on -normal side (-1 = unassigned / geometric LOS)
 
     def __init__(
         out self,
@@ -483,12 +485,27 @@ struct AcousticPortal(Copyable, ImplicitlyCopyable, Movable):
         half_width: Float32 = 0.85,
         half_height: Float32 = 1.15,
         openness: Float32 = 1.0,
+        room_a: Int = -1,
+        room_b: Int = -1,
     ):
         self.center = center
         self.normal = normal.normalized() if normal.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, 1.0)
         self.half_width = max(Float32(0.05), half_width)
         self.half_height = max(Float32(0.05), half_height)
         self.openness = max(Float32(0.0), min(Float32(1.0), openness if isfinite(openness) else Float32(1.0)))
+        self.room_a = room_a
+        self.room_b = room_b
+
+    @always_inline
+    def shares_room(self, other: AcousticPortal) -> Bool:
+        """True if room IDs are unassigned or both portals share at least one room."""
+        if (self.room_a < 0 and self.room_b < 0) or (other.room_a < 0 and other.room_b < 0):
+            return True
+        if self.room_a >= 0 and (self.room_a == other.room_a or self.room_a == other.room_b):
+            return True
+        if self.room_b >= 0 and (self.room_b == other.room_a or self.room_b == other.room_b):
+            return True
+        return False
 
     def closest_point_in_opening(self, target: Vec3) -> Vec3:
         var basis = _orthonormal_basis(self.normal)
@@ -551,6 +568,7 @@ struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
     var gain_low: Float32
     var gain_mid: Float32
     var gain_high: Float32
+    var hop_count: Int
 
     def __init__(out self):
         self.direct_blocked = False
@@ -565,6 +583,7 @@ struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
         self.gain_low = 1.0
         self.gain_mid = 1.0
         self.gain_high = 1.0
+        self.hop_count = 0
 
 
 def _bvh_segment_clear(bvh: Bvh8MeshCollider, has_bvh: Bool, a: Vec3, b: Vec3, eps: Float32) -> Bool:
@@ -578,16 +597,154 @@ def _bvh_segment_clear(bvh: Bvh8MeshCollider, has_bvh: Bool, a: Vec3, b: Vec3, e
     return not bvh.raycast(a + u * eps, u, max(Float32(0.01), d - Float32(2.0) * eps)).hit
 
 
-def evaluate_portal_diffraction(
+struct AcousticPortalGraph(Copyable, Movable):
+    """Precomputed room-portal connectivity graph for multi-room (>2 hop) Dijkstra diffraction."""
+    var portals: List[AcousticPortal]
+    var adj: List[List[Int]]
+    var edge_dist: List[List[Float32]]
+
+    def __init__(out self):
+        self.portals = List[AcousticPortal]()
+        self.adj = List[List[Int]]()
+        self.edge_dist = List[List[Float32]]()
+
+    def build(mut self, bvh: Bvh8MeshCollider, portals: List[AcousticPortal]):
+        """Builds the room-portal visibility adjacency graph for an arbitrary number of portals."""
+        self.portals = portals.copy()
+        self.adj.clear()
+        self.edge_dist.clear()
+        var n = len(self.portals)
+        for _ in range(n):
+            self.adj.append(List[Int]())
+            self.edge_dist.append(List[Float32]())
+        var has_bvh = len(bvh.nodes) > 0 and bvh.root_node >= 0
+        var eps = Float32(0.025)
+        for i in range(n):
+            var pi = self.portals[i]
+            if pi.openness <= Float32(0.01):
+                continue
+            for j in range(i + 1, n):
+                var pj = self.portals[j]
+                if pj.openness <= Float32(0.01):
+                    continue
+                if not pi.shares_room(pj):
+                    continue
+                var wi = pi.closest_point_in_opening(pj.center)
+                var wj = pj.closest_point_in_opening(wi)
+                wi = pi.closest_point_in_opening(wj)
+                var d = (wj - wi).length()
+                if d <= eps * Float32(2.0):
+                    continue
+                if not _bvh_segment_clear(bvh, has_bvh, wi, wj, eps):
+                    continue
+                self.adj[i].append(j)
+                self.edge_dist[i].append(d)
+                self.adj[j].append(i)
+                self.edge_dist[j].append(d)
+
+    def evaluate(
+        self,
+        bvh: Bvh8MeshCollider,
+        materials: AcousticMaterialTable,
+        listener_pos: Vec3,
+        emitter_pos: Vec3,
+        max_hops: Int = 8,
+    ) -> PortalDiffractionResult:
+        """Runs Dijkstra over the prebuilt room-portal connectivity graph supporting arbitrary >2-hop chains."""
+        return _evaluate_portal_diffraction_graph(
+            bvh, materials, self.portals, self.adj, True, listener_pos, emitter_pos, max_hops
+        )
+
+
+def _score_portal_chain(
+    bvh: Bvh8MeshCollider,
+    has_bvh: Bool,
+    portals: List[AcousticPortal],
+    chain: List[Int],
+    listener_pos: Vec3,
+    emitter_pos: Vec3,
+    direct_d: Float32,
+    eps: Float32,
+    mut best_db: Float32,
+    mut res: PortalDiffractionResult,
+):
+    """Refines Fermat waypoints along a multi-hop portal chain, verifies BVH clearance, and updates `res`."""
+    var m = len(chain)
+    if m == 0:
+        return
+    var wps = List[Vec3](capacity=m)
+    for k in range(m):
+        wps.append(portals[chain[k]].center)
+    # 2-pass Gauss-Seidel Fermat shortest-path refinement along the chain
+    for _ in range(2):
+        for k in range(m):
+            var prev_pt = listener_pos if k == 0 else wps[k - 1]
+            var next_pt = emitter_pos if k == m - 1 else wps[k + 1]
+            wps[k] = portals[chain[k]].shortest_path_point(prev_pt, next_pt)
+
+    # Verify clearance & accumulate exact length, UTD bend angles, and closure loss
+    var path_d = Float32(0.0)
+    var total_bend = Float32(0.0)
+    var closure_db = Float32(0.0)
+    var min_open = Float32(1.0)
+    var prev_pt = listener_pos
+    var prev_dir = Vec3()
+    var has_prev_dir = False
+
+    for k in range(m + 1):
+        var cur_pt = wps[k] if k < m else emitter_pos
+        var seg = cur_pt - prev_pt
+        var seg_d = seg.length()
+        if seg_d <= eps * Float32(2.0):
+            return
+        if not _bvh_segment_clear(bvh, has_bvh, prev_pt, cur_pt, eps):
+            return
+        var u = seg * (Float32(1.0) / seg_d)
+        if has_prev_dir:
+            var cos_b = max(Float32(-1.0), min(Float32(1.0), prev_dir.dot(u)))
+            total_bend += acos(cos_b)
+        prev_dir = u
+        has_prev_dir = True
+        path_d += seg_d
+        prev_pt = cur_pt
+        if k < m:
+            var op = portals[chain[k]].openness
+            min_open = min(min_open, op)
+            var weight = Float32(18.0) if m == 1 else Float32(16.0)
+            closure_db += (Float32(1.0) - op) * weight
+
+    var excess_ratio = max(Float32(0.0), (path_d - direct_d) / max(Float32(0.25), direct_d))
+    var path_cap = Float32(14.0) if m == 1 else Float32(18.0) + Float32(max(0, m - 2)) * Float32(3.0)
+    var total_db = total_bend * Float32(3.8) + min(path_cap, excess_ratio * Float32(8.0)) + closure_db
+    if total_db < best_db:
+        best_db = total_db
+        res.portal_index = chain[0]
+        res.virtual_source_pos = wps[0]
+        res.diffracted_path_dist = path_d
+        res.bend_angle_rad = total_bend
+        res.attenuation_db = total_db
+        res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
+        res.gain_low = max(Float32(0.01), _db_to_linear(-total_db * Float32(0.55)))
+        res.gain_mid = res.diffraction_gain
+        res.gain_high = max(Float32(0.005), _db_to_linear(-total_db * Float32(1.45)))
+        var min_cut = Float32(380.0) if m == 1 else Float32(320.0)
+        res.diffraction_cutoff_hz = max(
+            min_cut,
+            CLEAR_CUTOFF_HZ * exp(-total_bend * Float32(0.85) - (Float32(1.0) - min_open) * Float32(1.8)),
+        )
+        res.hop_count = m
+
+
+def _evaluate_portal_diffraction_graph(
     bvh: Bvh8MeshCollider,
     materials: AcousticMaterialTable,
     portals: List[AcousticPortal],
+    precomputed_adj: List[List[Int]],
+    use_precomputed_adj: Bool,
     listener_pos: Vec3,
     emitter_pos: Vec3,
+    max_hops: Int = 8,
 ) -> PortalDiffractionResult:
-    """Computes lowest-loss diffracted acoustic path (1-hop and 2-hop chaining) through dynamic
-    `AcousticPortal`s when direct line-of-sight is blocked, shifting `virtual_source_pos` to the
-    first open portal along the shortest path and computing UTD bend-angle + excess-path loss."""
     var res = PortalDiffractionResult()
     res.virtual_source_pos = emitter_pos
     var delta = emitter_pos - listener_pos
@@ -617,109 +774,142 @@ def evaluate_portal_diffraction(
     res.virtual_source_pos = occ.virtual_source_pos
     res.bend_angle_rad = occ.bend_angle_rad
 
-    # 1. Single-hop shortest-path portal diffraction
     var n_portals = len(portals)
+    if n_portals == 0:
+        return res
+
+    # 1. Exact single-hop shortest-path portal diffraction across all open portals
+    var single_chain = List[Int](capacity=1)
+    single_chain.append(0)
     for i in range(n_portals):
-        var p = portals[i]
+        if portals[i].openness <= Float32(0.01):
+            continue
+        single_chain[0] = i
+        _score_portal_chain(
+            bvh, has_bvh, portals, single_chain, listener_pos, emitter_pos, direct_d, eps, best_db, res
+        )
+
+    # 2. Multi-room (>2 hop) Dijkstra connectivity graph propagation (no 16-portal cap)
+    var hop_limit = max(1, max_hops)
+    if n_portals < 2 or hop_limit < 2:
+        return res
+
+    var inf_cost = Float32(1.0e30)
+    var dist_cost = List[Float32](length=n_portals, fill=inf_cost)
+    var parent = List[Int](length=n_portals, fill=-1)
+    var hops = List[Int](length=n_portals, fill=0)
+    var visited = List[Bool](length=n_portals, fill=False)
+    var anchor_pt = List[Vec3](capacity=n_portals)
+    var goal_clear = List[Bool](length=n_portals, fill=False)
+
+    for i in range(n_portals):
+        ref p = portals[i]
+        anchor_pt.append(p.center)
         if p.openness <= Float32(0.01):
             continue
-        var wp = p.shortest_path_point(listener_pos, emitter_pos)
-        var s1 = wp - listener_pos
-        var d1 = s1.length()
-        var s2 = emitter_pos - wp
-        var d2 = s2.length()
-        if d1 <= eps * Float32(2.0) or d2 <= eps * Float32(2.0):
-            continue
-        if not _bvh_segment_clear(bvh, has_bvh, listener_pos, wp, eps):
-            continue
-        if not _bvh_segment_clear(bvh, has_bvh, wp, emitter_pos, eps):
-            continue
-        var u1 = s1 * (Float32(1.0) / d1)
-        var u2 = s2 * (Float32(1.0) / d2)
+        # Seed portals directly visible from listener_pos
+        var wl = p.closest_point_in_opening(listener_pos)
+        var dl = (wl - listener_pos).length()
+        if dl > eps * Float32(2.0) and _bvh_segment_clear(bvh, has_bvh, listener_pos, wl, eps):
+            var closure_pen = (Float32(1.0) - p.openness) * Float32(6.0)
+            dist_cost[i] = dl + closure_pen
+            hops[i] = 1
+            anchor_pt[i] = wl
+        # Pre-check direct visibility from portal to emitter_pos
+        var we = p.closest_point_in_opening(emitter_pos)
+        var de = (emitter_pos - we).length()
+        if de > eps * Float32(2.0) and _bvh_segment_clear(bvh, has_bvh, we, emitter_pos, eps):
+            goal_clear[i] = True
 
-        # UTD-inspired diffraction loss: bend angle + excess path length + partial door openness
-        var cos_b = max(Float32(-1.0), min(Float32(1.0), u1.dot(u2)))
-        var bend = acos(cos_b)
-        var path_d = d1 + d2
-        var excess_ratio = max(Float32(0.0), (path_d - direct_d) / max(Float32(0.25), direct_d))
-        var bend_db = bend * Float32(3.8)
-        var path_db = min(Float32(14.0), excess_ratio * Float32(8.0))
-        var closure_db = (Float32(1.0) - p.openness) * Float32(18.0)
-        var total_db = bend_db + path_db + closure_db
+    for _ in range(n_portals):
+        var u = -1
+        var best_u = inf_cost
+        for i in range(n_portals):
+            if not visited[i] and dist_cost[i] < best_u:
+                best_u = dist_cost[i]
+                u = i
+        if u < 0:
+            break
+        visited[u] = True
 
-        if total_db < best_db:
-            best_db = total_db
-            res.portal_index = i
-            res.virtual_source_pos = wp
-            res.diffracted_path_dist = path_d
-            res.bend_angle_rad = bend
-            res.attenuation_db = total_db
-            res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
-            res.gain_low = max(Float32(0.01), _db_to_linear(-total_db * Float32(0.55)))
-            res.gain_mid = res.diffraction_gain
-            res.gain_high = max(Float32(0.005), _db_to_linear(-total_db * Float32(1.45)))
-            res.diffraction_cutoff_hz = max(
-                Float32(380.0),
-                CLEAR_CUTOFF_HZ * exp(-bend * Float32(0.85) - (Float32(1.0) - p.openness) * Float32(1.8)),
+        # If this portal reaches the emitter in >= 2 hops, reconstruct & score the exact refined chain
+        if goal_clear[u] and hops[u] >= 2:
+            var rev = List[Int](capacity=hops[u])
+            var cur = u
+            var guard = 0
+            while cur >= 0 and guard <= hop_limit:
+                rev.append(cur)
+                cur = parent[cur]
+                guard += 1
+            var chain = List[Int](capacity=len(rev))
+            for k in range(len(rev) - 1, -1, -1):
+                chain.append(rev[k])
+            _score_portal_chain(
+                bvh, has_bvh, portals, chain, listener_pos, emitter_pos, direct_d, eps, best_db, res
             )
 
-    # 2. 2-hop portal chaining (listener -> portal_i -> portal_j -> emitter) for L-corridors / adjacent rooms
-    var max_chain = min(n_portals, 16)
-    for i in range(max_chain):
-        var p1 = portals[i]
-        if p1.openness <= Float32(0.01):
+        if hops[u] >= hop_limit:
             continue
-        for j in range(max_chain):
-            if i == j:
-                continue
-            var p2 = portals[j]
-            if p2.openness <= Float32(0.01):
-                continue
-            var wp1 = p1.shortest_path_point(listener_pos, p2.center)
-            var wp2 = p2.shortest_path_point(wp1, emitter_pos)
-            wp1 = p1.shortest_path_point(listener_pos, wp2)
-            var s1 = wp1 - listener_pos
-            var s2 = wp2 - wp1
-            var s3 = emitter_pos - wp2
-            var d1 = s1.length()
-            var d2 = s2.length()
-            var d3 = s3.length()
-            if d1 <= eps * Float32(2.0) or d2 <= eps * Float32(2.0) or d3 <= eps * Float32(2.0):
-                continue
-            if not _bvh_segment_clear(bvh, has_bvh, listener_pos, wp1, eps):
-                continue
-            if not _bvh_segment_clear(bvh, has_bvh, wp1, wp2, eps):
-                continue
-            if not _bvh_segment_clear(bvh, has_bvh, wp2, emitter_pos, eps):
-                continue
-            var u1 = s1 * (Float32(1.0) / d1)
-            var u2 = s2 * (Float32(1.0) / d2)
-            var u3 = s3 * (Float32(1.0) / d3)
-            var bend1 = acos(max(Float32(-1.0), min(Float32(1.0), u1.dot(u2))))
-            var bend2 = acos(max(Float32(-1.0), min(Float32(1.0), u2.dot(u3))))
-            var bend = bend1 + bend2
-            var path_d = d1 + d2 + d3
-            var excess_ratio = max(Float32(0.0), (path_d - direct_d) / max(Float32(0.25), direct_d))
-            var min_open = min(p1.openness, p2.openness)
-            var closure_db = ((Float32(1.0) - p1.openness) + (Float32(1.0) - p2.openness)) * Float32(16.0)
-            var total_db = bend * Float32(3.8) + min(Float32(18.0), excess_ratio * Float32(8.0)) + closure_db
-            if total_db < best_db:
-                best_db = total_db
-                res.portal_index = i
-                res.virtual_source_pos = wp1
-                res.diffracted_path_dist = path_d
-                res.bend_angle_rad = bend
-                res.attenuation_db = total_db
-                res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
-                res.gain_low = max(Float32(0.01), _db_to_linear(-total_db * Float32(0.55)))
-                res.gain_mid = res.diffraction_gain
-                res.gain_high = max(Float32(0.005), _db_to_linear(-total_db * Float32(1.45)))
-                res.diffraction_cutoff_hz = max(
-                    Float32(320.0),
-                    CLEAR_CUTOFF_HZ * exp(-bend * Float32(0.85) - (Float32(1.0) - min_open) * Float32(1.8)),
-                )
+
+        ref pu = portals[u]
+        if use_precomputed_adj and u < len(precomputed_adj):
+            ref nbrs = precomputed_adj[u]
+            for ni in range(len(nbrs)):
+                var v = nbrs[ni]
+                if v < 0 or v >= n_portals or visited[v] or portals[v].openness <= Float32(0.01):
+                    continue
+                ref pv = portals[v]
+                var wv = pv.closest_point_in_opening(anchor_pt[u])
+                var seg_d = (wv - anchor_pt[u]).length()
+                if seg_d <= eps * Float32(2.0):
+                    continue
+                var cand = dist_cost[u] + seg_d + (Float32(1.0) - pv.openness) * Float32(6.0)
+                if cand < dist_cost[v]:
+                    dist_cost[v] = cand
+                    parent[v] = u
+                    hops[v] = hops[u] + 1
+                    anchor_pt[v] = wv
+        else:
+            for v in range(n_portals):
+                if v == u or visited[v] or portals[v].openness <= Float32(0.01):
+                    continue
+                ref pv = portals[v]
+                if not pu.shares_room(pv):
+                    continue
+                var wu = pu.closest_point_in_opening(pv.center)
+                var wv = pv.closest_point_in_opening(wu)
+                wu = pu.closest_point_in_opening(wv)
+                var seg_d = (wv - wu).length()
+                if seg_d <= eps * Float32(2.0):
+                    continue
+                var cand = dist_cost[u] + seg_d + (Float32(1.0) - pv.openness) * Float32(6.0)
+                if cand >= dist_cost[v]:
+                    continue
+                if not _bvh_segment_clear(bvh, has_bvh, wu, wv, eps):
+                    continue
+                dist_cost[v] = cand
+                parent[v] = u
+                hops[v] = hops[u] + 1
+                anchor_pt[v] = wv
 
     return res
+
+
+def evaluate_portal_diffraction(
+    bvh: Bvh8MeshCollider,
+    materials: AcousticMaterialTable,
+    portals: List[AcousticPortal],
+    listener_pos: Vec3,
+    emitter_pos: Vec3,
+    max_hops: Int = 8,
+) -> PortalDiffractionResult:
+    """Computes lowest-loss diffracted acoustic path (1-hop and multi-room >2-hop Dijkstra chaining)
+    through dynamic `AcousticPortal`s when direct line-of-sight is blocked, shifting `virtual_source_pos`
+    to the first open portal along the shortest path and computing UTD bend-angle + excess-path loss."""
+    var empty_adj = List[List[Int]]()
+    return _evaluate_portal_diffraction_graph(
+        bvh, materials, portals, empty_adj, False, listener_pos, emitter_pos, max_hops
+    )
 
 
 # ---------------------------------------------------------------------------

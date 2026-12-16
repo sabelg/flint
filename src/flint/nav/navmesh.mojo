@@ -850,24 +850,34 @@ struct NavQueryFilter(Copyable, ImplicitlyCopyable, Movable):
         return True
 
 
+@fieldwise_init
+struct _NavAStarNode(Copyable, ImplicitlyCopyable, Movable):
+    """Sparse per-visited-polygon A* scratch entry (O(visited) memory instead of O(N_polys))."""
+    var poly_id: Int
+    var g_score: Float32
+    var f_score: Float32
+    var entry_pt: Vec3
+    var came_from: Int
+    var came_link: Int
+    var closed: Bool
+
+
 struct NavPathQuery(Copyable, Movable):
     """Time-sliced A* query state (`NavMesh.begin_path_query` / `update_path_query` / `finish_path_query`).
-    Each `update_path_query(q, max_iters)` expands at most `max_iters` polygons so a game can bound
-    per-frame pathfinding cost; a navmesh rebuild between slices (`NavMesh.epoch`) fails the query."""
+    Uses sparse O(visited) scratch storage and per-tile carved-epoch checks so carving unrelated
+    tiles never aborts in-flight queries."""
     var status: Int
     var filter: NavQueryFilter
     var start_poly: Int
     var goal_poly: Int
     var start_snapped: Vec3
     var goal_snapped: Vec3
-    var g_score: List[Float32]
-    var f_score: List[Float32]
-    var entry_pt: List[Vec3]
-    var came_from: List[Int]
-    var came_link: List[Int]
-    var closed: List[Bool]
+    var nodes: List[_NavAStarNode]
+    var poly_to_node: Dict[Int, Int]
+    var touched_tiles: Dict[Int, Bool]
     var heap: MinHeap[Int, Int]
     var epoch: Int
+    var topology_epoch: Int
     var iterations: Int
     var slices: Int
 
@@ -878,16 +888,31 @@ struct NavPathQuery(Copyable, Movable):
         self.goal_poly = -1
         self.start_snapped = Vec3()
         self.goal_snapped = Vec3()
-        self.g_score = List[Float32]()
-        self.f_score = List[Float32]()
-        self.entry_pt = List[Vec3]()
-        self.came_from = List[Int]()
-        self.came_link = List[Int]()
-        self.closed = List[Bool]()
+        self.nodes = List[_NavAStarNode]()
+        self.poly_to_node = Dict[Int, Int]()
+        self.touched_tiles = Dict[Int, Bool]()
         self.heap = MinHeap[Int, Int]()
         self.epoch = -1
+        self.topology_epoch = -1
         self.iterations = 0
         self.slices = 0
+
+    @always_inline
+    def _get_or_add_node(mut self, poly_id: Int) -> Int:
+        var hit = self.poly_to_node.get(poly_id)
+        if hit:
+            return hit.value()
+        var idx = len(self.nodes)
+        self.nodes.append(
+            _NavAStarNode(poly_id, Float32(1.0e30), Float32(1.0e30), Vec3(), -1, -1, False)
+        )
+        self.poly_to_node[poly_id] = idx
+        return idx
+
+    @always_inline
+    def visited_node_count(self) -> Int:
+        """Number of sparse A* nodes allocated (O(visited) instead of O(N_polys))."""
+        return len(self.nodes)
 
     @always_inline
     def in_progress(self) -> Bool:
@@ -1187,6 +1212,7 @@ struct NavMesh(Copyable, Movable):
     var tiles_z: Int
     var tile_size: Int
     var tiles: List[NavTile]
+    var tile_epochs: List[Int]
     var sparse_tile_mode: Bool
     var sparse_tile_world_size: Float32
     var sparse_tile_map: Dict[Int64, Int]
@@ -1196,9 +1222,11 @@ struct NavMesh(Copyable, Movable):
     var obstacles: List[NavObstacle]
     var off_mesh_links: List[OffMeshLink]
     var off_mesh_id_to_slot: Dict[Int, Int]
+    var off_mesh_by_poly: Dict[Int, List[Int]]
     var area_flags: SIMD[DType.uint16, 64]
     var area_volumes: List[NavConvexVolume]
-    var epoch: Int  # bumped on every (re)build / carve / area mark; invalidates sliced queries & corridors
+    var epoch: Int  # bumped on every (re)build / carve / area mark
+    var topology_epoch: Int  # bumped only on full rebuilds / link-table structural mutations
 
     def __init__(out self, cfg: NavMeshConfig = NavMeshConfig()):
         self.cfg = cfg
@@ -1207,6 +1235,7 @@ struct NavMesh(Copyable, Movable):
         self.tiles_z = 0
         self.tile_size = max(8, cfg.tile_size)
         self.tiles = List[NavTile]()
+        self.tile_epochs = List[Int]()
         self.sparse_tile_mode = False
         self.sparse_tile_world_size = Float32(0.0)
         self.sparse_tile_map = Dict[Int64, Int]()
@@ -1216,14 +1245,17 @@ struct NavMesh(Copyable, Movable):
         self.obstacles = List[NavObstacle]()
         self.off_mesh_links = List[OffMeshLink]()
         self.off_mesh_id_to_slot = Dict[Int, Int]()
+        self.off_mesh_by_poly = Dict[Int, List[Int]]()
         self.area_flags = SIMD[DType.uint16, 64](NAV_FLAG_WALK)
         self.area_flags[0] = 0
         self.area_volumes = List[NavConvexVolume]()
         self.epoch = 0
+        self.topology_epoch = 0
 
     def clear_sparse_tiles(mut self, tile_world_size: Float32 = Float32(0.0)):
         """Resets sparse `(tx, tz)` spatial hash indexing for streamed open-world tiles."""
         self.tiles.clear()
+        self.tile_epochs.clear()
         self.sparse_tile_map.clear()
         self.tiles_x = 0
         self.tiles_z = 0
@@ -1240,18 +1272,27 @@ struct NavMesh(Copyable, Movable):
                     self.polys[pid].base_area = self.polys[pid].area
         var key = _pack_sparse_tile_key(tx, tz)
         var existing = self.sparse_tile_map.get(key)
-        if existing:
-            var slot = existing.value()
-            if slot >= 0 and slot < len(self.tiles):
-                self.tiles[slot].tx = tx
-                self.tiles[slot].tz = tz
-                self.tiles[slot].poly_ids = poly_ids.copy()
-                return
-        var t = NavTile(tx, tz, 0, 0, 0, 0)
-        t.poly_ids = poly_ids.copy()
-        var slot = len(self.tiles)
-        self.tiles.append(t^)
-        self.sparse_tile_map[key] = slot
+        var slot: Int
+        if existing and existing.value() >= 0 and existing.value() < len(self.tiles):
+            slot = existing.value()
+            self.tiles[slot].tx = tx
+            self.tiles[slot].tz = tz
+            self.tiles[slot].poly_ids = poly_ids.copy()
+        else:
+            var t = NavTile(tx, tz, 0, 0, 0, 0)
+            t.poly_ids = poly_ids.copy()
+            slot = len(self.tiles)
+            self.tiles.append(t^)
+            self.sparse_tile_map[key] = slot
+        if len(self.tile_epochs) < len(self.tiles):
+            self.tile_epochs.resize(len(self.tiles), self.epoch)
+        self.tile_epochs[slot] = self.epoch
+        if len(self.poly_owner_tile) < len(self.polys):
+            self.poly_owner_tile.resize(len(self.polys), -1)
+        for k in range(len(poly_ids)):
+            var pid = poly_ids[k]
+            if pid >= 0 and pid < len(self.poly_owner_tile):
+                self.poly_owner_tile[pid] = slot
 
     def find_sparse_tile(self, tx: Int, tz: Int) -> Int:
         var opt = self.sparse_tile_map.get(_pack_sparse_tile_key(tx, tz))
@@ -1728,13 +1769,16 @@ struct NavMesh(Copyable, Movable):
         self.tiles_x = (self.chf.width + self.tile_size - 1) // self.tile_size
         self.tiles_z = (self.chf.depth + self.tile_size - 1) // self.tile_size
         self.epoch += 1
+        self.topology_epoch += 1
         self.tiles.clear()
+        self.tile_epochs.clear()
         self.polys.clear()
         self.poly_owner_tile.clear()
         self.next_region_id = 1
 
         var total_tiles = self.tiles_x * self.tiles_z
         self.tiles.reserve(total_tiles)
+        self.tile_epochs = List[Int](length=total_tiles, fill=self.epoch)
         for tz in range(self.tiles_z):
             var z0 = tz * self.tile_size
             var z1 = min(self.chf.depth, z0 + self.tile_size)
@@ -2447,6 +2491,12 @@ struct NavMesh(Copyable, Movable):
                     touched += 1
         if len(slots) > 0:
             self.epoch += 1
+            if len(self.tile_epochs) < len(self.tiles):
+                self.tile_epochs.resize(len(self.tiles), 0)
+            for si in range(len(slots)):
+                var slot = slots[si]
+                if slot >= 0 and slot < len(self.tile_epochs):
+                    self.tile_epochs[slot] = self.epoch
         return touched
 
     def carve_sparse_all(mut self) -> Int:
@@ -2610,6 +2660,12 @@ struct NavMesh(Copyable, Movable):
         if len(dirty_tids) == 0:
             return
         self.epoch += 1
+        if len(self.tile_epochs) < len(self.tiles):
+            self.tile_epochs.resize(len(self.tiles), 0)
+        for di in range(len(dirty_tids)):
+            var tid = dirty_tids[di]
+            if tid >= 0 and tid < len(self.tile_epochs):
+                self.tile_epochs[tid] = self.epoch
 
         # 1. Sever all outgoing/incoming neighbor portal links on dirty tiles' existing polygons
         for di in range(len(dirty_tids)):
@@ -3016,9 +3072,32 @@ struct NavMesh(Copyable, Movable):
         return (best_idx, best_pt)
 
     def _rebuild_off_mesh_id_index(mut self):
+        """Rebuilds both `off_mesh_id_to_slot` and `off_mesh_by_poly` O(1) source-polygon adjacency."""
         self.off_mesh_id_to_slot.clear()
+        self.off_mesh_by_poly.clear()
         for i in range(len(self.off_mesh_links)):
-            self.off_mesh_id_to_slot[self.off_mesh_links[i].id] = i
+            ref lnk = self.off_mesh_links[i]
+            self.off_mesh_id_to_slot[lnk.id] = i
+            if lnk.start_poly >= 0:
+                var cur = self.off_mesh_by_poly.get(lnk.start_poly)
+                if cur:
+                    var lst = cur.value().copy()
+                    lst.append(i)
+                    self.off_mesh_by_poly[lnk.start_poly] = lst^
+                else:
+                    var lst = List[Int](capacity=2)
+                    lst.append(i)
+                    self.off_mesh_by_poly[lnk.start_poly] = lst^
+            if lnk.bidirectional and lnk.end_poly >= 0 and lnk.end_poly != lnk.start_poly:
+                var cur_e = self.off_mesh_by_poly.get(lnk.end_poly)
+                if cur_e:
+                    var lst_e = cur_e.value().copy()
+                    lst_e.append(i)
+                    self.off_mesh_by_poly[lnk.end_poly] = lst_e^
+                else:
+                    var lst_e = List[Int](capacity=2)
+                    lst_e.append(i)
+                    self.off_mesh_by_poly[lnk.end_poly] = lst_e^
 
     def _rebind_off_mesh_links(mut self):
         for i in range(len(self.off_mesh_links)):
@@ -3048,14 +3127,15 @@ struct NavMesh(Copyable, Movable):
         link.end_poly = self.find_nearest_poly(link.end_pos, rad_search)[0]
         if existing >= 0:
             self.off_mesh_links[existing] = link^
-            self.off_mesh_id_to_slot[self.off_mesh_links[existing].id] = existing
+            self._rebuild_off_mesh_id_index()
             self.epoch += 1
+            self.topology_epoch += 1
             return existing
         var idx = len(self.off_mesh_links)
-        var lid = link.id
         self.off_mesh_links.append(link^)
-        self.off_mesh_id_to_slot[lid] = idx
+        self._rebuild_off_mesh_id_index()
         self.epoch += 1
+        self.topology_epoch += 1
         return idx
 
     def remove_off_mesh_link_by_id(mut self, link_id: Int) -> Bool:
@@ -3067,10 +3147,10 @@ struct NavMesh(Copyable, Movable):
         if slot != last:
             var moved = self.off_mesh_links[last]
             self.off_mesh_links[slot] = moved
-            self.off_mesh_id_to_slot[moved.id] = slot
         _ = self.off_mesh_links.pop()
-        _ = self.off_mesh_id_to_slot.pop(link_id, -1)
+        self._rebuild_off_mesh_id_index()
         self.epoch += 1
+        self.topology_epoch += 1
         return True
 
     def update_off_mesh_link_by_id(mut self, link: OffMeshLink) -> Bool:
@@ -3095,14 +3175,15 @@ struct NavMesh(Copyable, Movable):
         var existing = self.find_off_mesh_link_by_id(link.id) if link.id != 0 else -1
         if existing >= 0:
             self.off_mesh_links[existing] = link^
-            self.off_mesh_id_to_slot[self.off_mesh_links[existing].id] = existing
+            self._rebuild_off_mesh_id_index()
             self.epoch += 1
+            self.topology_epoch += 1
             return existing
         var idx = len(self.off_mesh_links)
-        var lid = link.id
         self.off_mesh_links.append(link^)
-        self.off_mesh_id_to_slot[lid] = idx
+        self._rebuild_off_mesh_id_index()
         self.epoch += 1
+        self.topology_epoch += 1
         return idx
 
     def update_off_mesh_link(mut self, slot: Int, link: OffMeshLink) -> Bool:
@@ -3138,8 +3219,9 @@ struct NavMesh(Copyable, Movable):
             updated.start_poly = cur.start_poly
             updated.end_poly = cur.end_poly
         self.off_mesh_links[target_slot] = updated
-        self.off_mesh_id_to_slot[updated.id] = target_slot
+        self._rebuild_off_mesh_id_index()
         self.epoch += 1
+        self.topology_epoch += 1
         return True
 
     def set_off_mesh_link_enabled(mut self, slot: Int, enabled: Bool) -> Bool:
@@ -3149,6 +3231,7 @@ struct NavMesh(Copyable, Movable):
             return False
         self.off_mesh_links[slot].enabled = enabled
         self.epoch += 1
+        self.topology_epoch += 1
         return True
 
     def _find_poly_containing_probe(self, p: Vec3, ref_y: Float32, max_dy: Float32) -> Int:
@@ -3410,13 +3493,37 @@ struct NavMesh(Copyable, Movable):
         _ = self.update_path_query(q, Int(1) << 40)
         return self.finish_path_query(q)
 
+    def _record_query_tile(self, mut q: NavPathQuery, poly_id: Int):
+        if poly_id >= 0 and poly_id < len(self.poly_owner_tile):
+            var tid = self.poly_owner_tile[poly_id]
+            if tid >= 0:
+                q.touched_tiles[tid] = True
+
+    def _query_invalidated(self, q: NavPathQuery) -> Bool:
+        """Checks whether a full topology rebuild or a carve overlapping `q.touched_tiles` invalidated `q`.
+        Unaffected queries whose touched tiles were NOT carved continue without aborting."""
+        if q.topology_epoch != self.topology_epoch:
+            return True
+        if q.start_poly < 0 or q.start_poly >= len(self.polys) or q.goal_poly < 0 or q.goal_poly >= len(self.polys):
+            return True
+        if q.epoch == self.epoch:
+            return False
+        if len(self.tile_epochs) == 0 or len(q.touched_tiles) == 0:
+            return True
+        for kv in q.touched_tiles.items():
+            var tid = kv.key
+            if tid < 0 or tid >= len(self.tile_epochs) or self.tile_epochs[tid] > q.epoch:
+                return True
+        return False
+
     def begin_path_query(
         self, start: Vec3, goal: Vec3, filter: NavQueryFilter, max_search_dist: Float32 = 10.0
     ) -> NavPathQuery:
-        """Starts a time-sliced A* query; advance with `update_path_query`, then `finish_path_query`."""
+        """Starts a sparse O(visited) time-sliced A* query; advance with `update_path_query`, then `finish_path_query`."""
         var q = NavPathQuery()
         q.filter = filter
         q.epoch = self.epoch
+        q.topology_epoch = self.topology_epoch
         var n_polys = len(self.polys)
         if n_polys == 0:
             q.status = NAV_QUERY_FAILED
@@ -3430,52 +3537,58 @@ struct NavMesh(Copyable, Movable):
         if q.start_poly < 0 or q.goal_poly < 0:
             q.status = NAV_QUERY_FAILED
             return q^
+        self._record_query_tile(q, q.start_poly)
+        self._record_query_tile(q, q.goal_poly)
         if q.start_poly == q.goal_poly:
             q.status = NAV_QUERY_SUCCESS
             return q^
-        q.g_score = List[Float32](length=n_polys, fill=Float32(1.0e30))
-        q.f_score = List[Float32](length=n_polys, fill=Float32(1.0e30))
-        q.entry_pt = List[Vec3](length=n_polys, fill=Vec3())
-        q.came_from = List[Int](length=n_polys, fill=-1)
-        q.came_link = List[Int](length=n_polys, fill=-1)
-        q.closed = List[Bool](length=n_polys, fill=False)
-        q.g_score[q.start_poly] = Float32(0.0)
-        q.entry_pt[q.start_poly] = q.start_snapped
-        q.f_score[q.start_poly] = (q.goal_snapped - q.start_snapped).length()
-        q.heap.push(Self._heap_key_f32_node(q.f_score[q.start_poly], q.start_poly), q.start_poly)
+        var s_ni = q._get_or_add_node(q.start_poly)
+        q.nodes[s_ni].g_score = Float32(0.0)
+        q.nodes[s_ni].entry_pt = q.start_snapped
+        q.nodes[s_ni].f_score = (q.goal_snapped - q.start_snapped).length()
+        q.heap.push(Self._heap_key_f32_node(q.nodes[s_ni].f_score, q.start_poly), q.start_poly)
         q.status = NAV_QUERY_IN_PROGRESS
         return q^
 
     def update_path_query(self, mut q: NavPathQuery, max_iters: Int) -> Int:
-        """Expands at most `max_iters` polygons; returns the query status."""
+        """Expands at most `max_iters` polygons using sparse O(visited) scratch & O(1) off-mesh link index."""
         if q.status != NAV_QUERY_IN_PROGRESS:
             return q.status
-        if q.epoch != self.epoch or len(q.g_score) != len(self.polys):
+        if self._query_invalidated(q):
             q.status = NAV_QUERY_FAILED
             return q.status
+        var n_polys = len(self.polys)
         q.slices += 1
         var goal_poly = q.goal_poly
         var goal_snapped = q.goal_snapped
         var it = 0
         while len(q.heap) > 0 and it < max(1, max_iters):
             var best_u = q.heap.pop().value
-            if q.closed[best_u]:
+            var u_opt = q.poly_to_node.get(best_u)
+            if not u_opt or best_u < 0 or best_u >= n_polys:
+                continue
+            var u_ni = u_opt.value()
+            if q.nodes[u_ni].closed:
                 continue
             it += 1
             q.iterations += 1
-            q.closed[best_u] = True
+            q.nodes[u_ni].closed = True
+            self._record_query_tile(q, best_u)
             if best_u == goal_poly:
                 q.status = NAV_QUERY_SUCCESS
                 return q.status
 
-            var u_anchor = q.entry_pt[best_u]
-            var g_u = q.g_score[best_u]
+            var u_anchor = q.nodes[u_ni].entry_pt
+            var g_u = q.nodes[u_ni].g_score
 
             # 1. Standard portal neighbors with portal-projected Euclidean entry point
             ref u_poly = self.polys[best_u]
             for ni in range(len(u_poly.neighbors)):
                 var v = u_poly.neighbors[ni]
-                if v < 0 or v >= len(self.polys) or q.closed[v]:
+                if v < 0 or v >= n_polys:
+                    continue
+                var v_existing = q.poly_to_node.get(v)
+                if v_existing and q.nodes[v_existing.value()].closed:
                     continue
                 var v_area = self.polys[v].area
                 if not q.filter.passes(v_area, self.area_flags[Int(v_area) & 63]):
@@ -3488,32 +3601,44 @@ struct NavMesh(Copyable, Movable):
                 if v == goal_poly:
                     step_cost += (goal_snapped - p_cross).length() * cost_mul
                 var cand_g = g_u + step_cost
-                if cand_g < q.g_score[v]:
-                    q.g_score[v] = cand_g
-                    q.entry_pt[v] = p_cross
+                var v_ni = v_existing.value() if v_existing else q._get_or_add_node(v)
+                if cand_g < q.nodes[v_ni].g_score:
+                    self._record_query_tile(q, v)
+                    q.nodes[v_ni].g_score = cand_g
+                    q.nodes[v_ni].entry_pt = p_cross
                     var h_v = Float32(0.0) if v == goal_poly else (goal_snapped - p_cross).length()
-                    q.f_score[v] = cand_g + h_v
-                    q.came_from[v] = best_u
-                    q.came_link[v] = -1
-                    q.heap.push(Self._heap_key_f32_node(q.f_score[v], v), v)
+                    q.nodes[v_ni].f_score = cand_g + h_v
+                    q.nodes[v_ni].came_from = best_u
+                    q.nodes[v_ni].came_link = -1
+                    q.heap.push(Self._heap_key_f32_node(q.nodes[v_ni].f_score, v), v)
 
-            # 2. Off-Mesh Links
-            for li in range(len(self.off_mesh_links)):
-                ref lnk = self.off_mesh_links[li]
-                if not lnk.enabled or lnk.start_poly < 0 or lnk.end_poly < 0:
-                    continue
-                var v_lnk = -1
-                var p_enter = Vec3()
-                var p_exit = Vec3()
-                if lnk.start_poly == best_u:
-                    v_lnk = lnk.end_poly
-                    p_enter = lnk.start_pos
-                    p_exit = lnk.end_pos
-                elif lnk.bidirectional and lnk.end_poly == best_u:
-                    v_lnk = lnk.start_poly
-                    p_enter = lnk.end_pos
-                    p_exit = lnk.start_pos
-                if v_lnk >= 0 and not q.closed[v_lnk]:
+            # 2. Off-Mesh Links via O(1) source-polygon index (no O(L) linear scan!)
+            var link_list_opt = self.off_mesh_by_poly.get(best_u)
+            if link_list_opt:
+                ref poly_links = link_list_opt.value()
+                for k_li in range(len(poly_links)):
+                    var li = poly_links[k_li]
+                    if li < 0 or li >= len(self.off_mesh_links):
+                        continue
+                    ref lnk = self.off_mesh_links[li]
+                    if not lnk.enabled or lnk.start_poly < 0 or lnk.end_poly < 0:
+                        continue
+                    var v_lnk = -1
+                    var p_enter = Vec3()
+                    var p_exit = Vec3()
+                    if lnk.start_poly == best_u:
+                        v_lnk = lnk.end_poly
+                        p_enter = lnk.start_pos
+                        p_exit = lnk.end_pos
+                    elif lnk.bidirectional and lnk.end_poly == best_u:
+                        v_lnk = lnk.start_poly
+                        p_enter = lnk.end_pos
+                        p_exit = lnk.start_pos
+                    if v_lnk < 0 or v_lnk >= n_polys:
+                        continue
+                    var vl_existing = q.poly_to_node.get(v_lnk)
+                    if vl_existing and q.nodes[vl_existing.value()].closed:
+                        continue
                     var l_area = self.polys[v_lnk].area
                     if not q.filter.passes(l_area, self.area_flags[Int(l_area) & 63]):
                         continue
@@ -3522,14 +3647,16 @@ struct NavMesh(Copyable, Movable):
                     if v_lnk == goal_poly:
                         lnk_cost += (goal_snapped - p_exit).length() * l_mul
                     var cand_g = g_u + lnk_cost
-                    if cand_g < q.g_score[v_lnk]:
-                        q.g_score[v_lnk] = cand_g
-                        q.entry_pt[v_lnk] = p_exit
+                    var vl_ni = vl_existing.value() if vl_existing else q._get_or_add_node(v_lnk)
+                    if cand_g < q.nodes[vl_ni].g_score:
+                        self._record_query_tile(q, v_lnk)
+                        q.nodes[vl_ni].g_score = cand_g
+                        q.nodes[vl_ni].entry_pt = p_exit
                         var h_lnk = Float32(0.0) if v_lnk == goal_poly else (goal_snapped - p_exit).length()
-                        q.f_score[v_lnk] = cand_g + h_lnk
-                        q.came_from[v_lnk] = best_u
-                        q.came_link[v_lnk] = li
-                        q.heap.push(Self._heap_key_f32_node(q.f_score[v_lnk], v_lnk), v_lnk)
+                        q.nodes[vl_ni].f_score = cand_g + h_lnk
+                        q.nodes[vl_ni].came_from = best_u
+                        q.nodes[vl_ni].came_link = li
+                        q.heap.push(Self._heap_key_f32_node(q.nodes[vl_ni].f_score, v_lnk), v_lnk)
 
         if len(q.heap) == 0:
             q.status = NAV_QUERY_FAILED
@@ -3541,7 +3668,7 @@ struct NavMesh(Copyable, Movable):
         var res = NavPath()
         if q.status != NAV_QUERY_SUCCESS or q.start_poly < 0 or q.goal_poly < 0:
             return res^
-        if q.epoch != self.epoch:
+        if self._query_invalidated(q):
             return res^
         var start_poly = q.start_poly
         var goal_poly = q.goal_poly
@@ -3563,11 +3690,15 @@ struct NavMesh(Copyable, Movable):
         var guard = 0
         while cur >= 0 and guard <= len(self.polys):
             guard += 1
+            var c_opt = q.poly_to_node.get(cur)
+            if not c_opt:
+                break
+            ref cn = q.nodes[c_opt.value()]
             rev_corridor.append(cur)
-            rev_links.append(q.came_link[cur])
+            rev_links.append(cn.came_link)
             if cur == start_poly:
                 break
-            cur = q.came_from[cur]
+            cur = cn.came_from
 
         var clen = len(rev_corridor)
         var step_links = List[Int](capacity=clen)
@@ -3993,6 +4124,9 @@ struct NavMesh(Copyable, Movable):
         else:
             self.cfg.poly_mode = NAV_POLY_RECT
         self.epoch += 1
+        self.topology_epoch += 1
+        self.tile_epochs = List[Int](length=len(self.tiles), fill=self.epoch)
+        self._rebuild_off_mesh_id_index()
 
         r.leave()
 

@@ -19,6 +19,7 @@ Scheduler safety rules:
   participates in the conflict check exactly like component bits.
 - Every system runs inside its own profiler zone (named after the system) when the app profiler is on.
 """
+from std.atomic import Atomic, Ordering
 from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import isfinite, min, max
@@ -522,6 +523,8 @@ struct SystemDescriptor(Copyable, Movable):
     var run_when_paused: Bool
     var profile_zone: Int
     var plugin_tag: String
+    var uses_commands: Bool
+    var cmd_lane: Int
 
 
 struct _CompiledNode(Copyable, Movable):
@@ -605,6 +608,8 @@ struct _StageGraph(Movable):
         if _res_ids_intersect(a.res_writes, b.res_reads):
             return True
         if _res_ids_intersect(a.res_reads, b.res_writes):
+            return True
+        if a.uses_commands and b.uses_commands and a.cmd_lane >= 0 and a.cmd_lane == b.cmd_lane:
             return True
         return False
 
@@ -781,6 +786,14 @@ struct _StageGraph(Movable):
                     _bm_or_row(reach, oj, oi, words)
                 oi -= 1
 
+        # Assign deterministic per-system command lanes for any unpinned system so
+        # concurrent wave workers never collide on the same ParallelCommands lane.
+        var next_auto_lane = 0
+        for i in range(n):
+            if self.systems[i].cmd_lane < 0:
+                self.systems[i].cmd_lane = next_auto_lane
+                next_auto_lane += 1
+
         self.dirty = False
 
 
@@ -795,17 +808,23 @@ struct _SysJobCtx(Copyable, ImplicitlyCopyable, Movable):
     var skip: Bool
     var profiler_addr: Int
     var profile_zone: Int
+    var cmd_lane: Int
 
 
 def _exec_system_job(ctx_addr: Int, _chunk: Int):
     var ctx = Pointer[_SysJobCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if ctx.skip:
         return
+    var wptr = Pointer[World, MutAnyOrigin](unsafe_from_address=ctx.world_addr)
+    var lane_slot = Pointer[Atomic[Int64], MutAnyOrigin](
+        unsafe_from_address=Int(Pointer(to=wptr[unsafe_offset=0]._active_cmd_lane))
+    )
+    lane_slot[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(ctx.cmd_lane))
     var sfn = ctx.fn_ptr
     var timed = ctx.profiler_addr != 0 and ctx.profile_zone >= 0
     var started = profile_ticks() if timed else UInt64(0)
     sfn(
-        Pointer[World, MutAnyOrigin](unsafe_from_address=ctx.world_addr),
+        wptr,
         Pointer[Resources, MutAnyOrigin](unsafe_from_address=ctx.res_addr),
         Pointer[JobPool, MutAnyOrigin](unsafe_from_address=ctx.pool_addr),
         Pointer[ParallelCommands, MutAnyOrigin](unsafe_from_address=ctx.cmds_addr),
@@ -858,6 +877,8 @@ struct Schedule(Movable):
         run_when_paused: Bool = False,
         profile_zone: Int = ZONE_NONE,
         plugin_tag: String = "",
+        uses_commands: Bool = False,
+        cmd_lane: Int = -1,
     ) -> Int:
         """Adds a system. A system declaring no component and no resource access is exclusive
         unless `parallel=True` explicitly opts it into concurrent execution."""
@@ -889,6 +910,8 @@ struct Schedule(Movable):
                 run_when_paused,
                 profile_zone,
                 plugin_tag,
+                uses_commands,
+                cmd_lane,
             )
         )
         self.stages[stage].dirty = True
@@ -1126,6 +1149,17 @@ struct Schedule(Movable):
         self.stages[stage].compile()
         return self.stages[stage].relay_count
 
+    def system_cmd_lane(mut self, stage: Int, system_id: Int) -> Int:
+        """Returns the compiled command lane assigned to `system_id` in `stage` (or `-1`)."""
+        if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
+            return -1
+        self.stages[stage].compile()
+        ref sys = self.stages[stage].systems
+        for i in range(len(sys)):
+            if sys[i].id == system_id:
+                return sys[i].cmd_lane
+        return -1
+
     def compiled_node_count(mut self, stage: Int) -> Int:
         if stage < 0 or stage >= NUM_SCHEDULE_STAGES:
             return 0
@@ -1153,15 +1187,23 @@ struct Schedule(Movable):
         _ = pool.allocate()
         pool.rouse()
 
+        var num_sys = len(self.stages[stage].systems)
+        var max_needed_lane = num_sys
+        for i in range(num_sys):
+            var l = self.stages[stage].systems[i].cmd_lane
+            if l + 1 > max_needed_lane:
+                max_needed_lane = l + 1
+        # Pre-grow ParallelCommands lanes before parallel dispatch so workers never resize concurrently.
+        commands.ensure_lanes(max_needed_lane)
         var world_addr = Int(Pointer(to=world))
         var res_addr = Int(Pointer(to=resources))
         var pool_addr = Int(Pointer(to=pool))
         var cmds_addr = Int(Pointer(to=commands))
 
-        var num_sys = len(self.stages[stage].systems)
         var sys_ctxs = List[_SysJobCtx](capacity=max(1, num_sys))
         for i in range(num_sys):
             ref sd = self.stages[stage].systems[i]
+            var lane_i = sd.cmd_lane if sd.cmd_lane >= 0 else i
             sys_ctxs.append(
                 _SysJobCtx(
                     world_addr,
@@ -1173,6 +1215,7 @@ struct Schedule(Movable):
                     paused and not sd.run_when_paused,
                     profiler_addr,
                     sd.profile_zone,
+                    lane_i,
                 )
             )
         var ctx_base = Int(sys_ctxs.unsafe_ptr())

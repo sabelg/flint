@@ -216,7 +216,7 @@ comptime SLEEP_LIN_SPEED: Float32 = 0.05
 comptime SLEEP_ANG_SPEED: Float32 = 0.08
 
 comptime WORLD_BLOB_TAG: UInt32 = fourcc("PHYW")
-comptime WORLD_BLOB_VERSION: Int = 9
+comptime WORLD_BLOB_VERSION: Int = 10
 
 
 @always_inline
@@ -566,6 +566,7 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
     var half_height: Float32
     var filter: CollisionFilter
     var active: Bool
+    var motion_mode: UInt8
 
     def __init__(
         out self,
@@ -578,6 +579,7 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
         half_height: Float32 = 0.5,
         filter: CollisionFilter = CollisionFilter(CAT_SENSOR, CAT_ALL, 0),
         active: Bool = True,
+        motion_mode: UInt8 = BODY_MOTION_STATIC,
     ):
         self.id = id
         self.shape = shape
@@ -588,6 +590,7 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
         self.half_height = half_height
         self.filter = filter
         self.active = active
+        self.motion_mode = motion_mode
 
     @staticmethod
     def obb(
@@ -596,8 +599,9 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
         half_extents: Vec3,
         rot: Quat = Quat(),
         filter: CollisionFilter = CollisionFilter(CAT_SENSOR, CAT_ALL, 0),
+        motion_mode: UInt8 = BODY_MOTION_STATIC,
     ) -> Self:
-        return Self(id, TRIGGER_SHAPE_BOX, pos, rot, half_extents, half_extents.length(), 0.0, filter, True)
+        return Self(id, TRIGGER_SHAPE_BOX, pos, rot, half_extents, half_extents.length(), 0.0, filter, True, motion_mode)
 
     @staticmethod
     def sphere(
@@ -605,8 +609,9 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
         pos: Vec3,
         radius: Float32,
         filter: CollisionFilter = CollisionFilter(CAT_SENSOR, CAT_ALL, 0),
+        motion_mode: UInt8 = BODY_MOTION_STATIC,
     ) -> Self:
-        return Self(id, TRIGGER_SHAPE_SPHERE, pos, Quat(), Vec3(radius, radius, radius), radius, 0.0, filter, True)
+        return Self(id, TRIGGER_SHAPE_SPHERE, pos, Quat(), Vec3(radius, radius, radius), radius, 0.0, filter, True, motion_mode)
 
     @staticmethod
     def capsule(
@@ -616,10 +621,11 @@ struct TriggerVolume(Copyable, ImplicitlyCopyable, Movable):
         half_height: Float32,
         rot: Quat = Quat(),
         filter: CollisionFilter = CollisionFilter(CAT_SENSOR, CAT_ALL, 0),
+        motion_mode: UInt8 = BODY_MOTION_STATIC,
     ) -> Self:
         return Self(
             id, TRIGGER_SHAPE_CAPSULE, pos, rot,
-            Vec3(radius, half_height + radius, radius), radius, half_height, filter, True,
+            Vec3(radius, half_height + radius, radius), radius, half_height, filter, True, motion_mode,
         )
 
     def tight_aabb(self) -> Tuple[Vec3, Vec3]:
@@ -1916,6 +1922,13 @@ struct PhysicsWorld(Resource, Movable):
     var _substep_hook_parallel_dispatches: Int
     var _substep_hook_max_workers: Int
     var last_xpbd_attach_count: Int
+    # Cached tight+speculative AABBs for unchanged static/sleeping bodies
+    var _bp_cache_lo: List[Vec3]
+    var _bp_cache_hi: List[Vec3]
+    var _bp_cache_pos: List[Vec3]
+    var _bp_cache_rot: List[Quat]
+    var _bp_cache_valid: List[Bool]
+    var _bp_cache_hits: Int
 
     def __init__(out self, gravity: Float32 = 9.81):
         self.bodies = List[RigidBody]()
@@ -2012,6 +2025,12 @@ struct PhysicsWorld(Resource, Movable):
         self._substep_hook_parallel_dispatches = 0
         self._substep_hook_max_workers = 0
         self.last_xpbd_attach_count = 0
+        self._bp_cache_lo = List[Vec3]()
+        self._bp_cache_hi = List[Vec3]()
+        self._bp_cache_pos = List[Vec3]()
+        self._bp_cache_rot = List[Quat]()
+        self._bp_cache_valid = List[Bool]()
+        self._bp_cache_hits = 0
 
     @always_inline
     def _set_id_slot(mut self, id: Int, slot: Int):
@@ -2052,6 +2071,7 @@ struct PhysicsWorld(Resource, Movable):
             return
         self._bp_topology_dirty = False
         self._bp_refit_ticks = 0
+        self._bp_cache_valid.clear()
         var n_rows = len(self.bodies)
         for r in range(n_rows):
             ref b = self.bodies[r]
@@ -7937,7 +7957,39 @@ struct PhysicsWorld(Resource, Movable):
             if b.shape == BODY_SHAPE_BOX:
                 var m = collide_capsule_box(ta, tb, tv.radius, b.pos, b.rot, b.half_extents)
                 return (m.has_collision, m.p0.point if m.has_collision else b.pos)
+            if b.shape == BODY_SHAPE_MESH_BVH8 and b.shape_index >= 0 and b.shape_index < len(self.meshes):
+                var inv_q = b.rot.conjugate()
+                var lm = self.meshes[b.shape_index].collide_capsule(
+                    inv_q.rotate(ta - b.pos), inv_q.rotate(tb - b.pos), tv.radius
+                )
+                if lm.has_collision:
+                    return (True, b.pos + b.rot.rotate(lm.p0.point))
+                return (False, b.pos)
+            if b.shape == BODY_SHAPE_HEIGHTFIELD and b.shape_index >= 0 and b.shape_index < len(self.heightfields):
+                var inv_q = b.rot.conjugate()
+                var sc = _WorldNarrowphaseScratch()
+                var lm = Self._collide_hf_capsule_scratch(
+                    self.heightfields[b.shape_index],
+                    inv_q.rotate(ta - b.pos),
+                    inv_q.rotate(tb - b.pos),
+                    tv.radius,
+                    sc,
+                )
+                if lm.has_collision:
+                    return (True, b.pos + b.rot.rotate(lm.p0.point))
+                return (False, b.pos)
             var th = SupportShape.capsule(tv.half_height, tv.radius)
+            if b.shape == BODY_SHAPE_COMPOUND and b.shape_index >= 0 and b.shape_index < len(self.compounds):
+                ref cmp = self.compounds[b.shape_index]
+                for ci in range(len(cmp.children)):
+                    var wp_wr = cmp.children[ci].world_pose(b.pos, b.rot)
+                    var ch_s = self._child_as_support(cmp.children[ci])
+                    var ha = 0
+                    var hb = 0
+                    var cm = collide_support_support(th, tv.pos, tv.rot, ch_s, wp_wr[0], wp_wr[1], ha, hb)
+                    if cm.has_collision:
+                        return (True, cm.p0.point)
+                return (False, b.pos)
             var bh = self._body_as_support(slot)
             var ha = 0
             var hb = 0
@@ -7955,6 +8007,27 @@ struct PhysicsWorld(Resource, Movable):
         if b.shape == BODY_SHAPE_BOX:
             var m = collide_box_box(tv.pos, tv.rot, tv.half_extents, b.pos, b.rot, b.half_extents)
             return (m.has_collision, m.p0.point if m.has_collision else b.pos)
+        if b.shape == BODY_SHAPE_MESH_BVH8 and b.shape_index >= 0 and b.shape_index < len(self.meshes):
+            var inv_q = b.rot.conjugate()
+            var lm = self.meshes[b.shape_index].collide_box(
+                inv_q.rotate(tv.pos - b.pos), (inv_q * tv.rot).normalized(), tv.half_extents
+            )
+            if lm.has_collision:
+                return (True, b.pos + b.rot.rotate(lm.p0.point))
+            return (False, b.pos)
+        if b.shape == BODY_SHAPE_HEIGHTFIELD and b.shape_index >= 0 and b.shape_index < len(self.heightfields):
+            var inv_q = b.rot.conjugate()
+            var sc = _WorldNarrowphaseScratch()
+            var lm = Self._collide_hf_box_scratch(
+                self.heightfields[b.shape_index],
+                inv_q.rotate(tv.pos - b.pos),
+                (inv_q * tv.rot).normalized(),
+                tv.half_extents,
+                sc,
+            )
+            if lm.has_collision:
+                return (True, b.pos + b.rot.rotate(lm.p0.point))
+            return (False, b.pos)
         var box_s = SupportShape.box(tv.half_extents)
         if b.shape == BODY_SHAPE_COMPOUND and b.shape_index >= 0 and b.shape_index < len(self.compounds):
             ref cmp = self.compounds[b.shape_index]
@@ -8008,7 +8081,10 @@ struct PhysicsWorld(Resource, Movable):
             for ci in range(len(cands)):
                 var slot = cands[ci]
                 ref b = self.bodies[slot]
-                if not b.active or b.motion_mode == BODY_MOTION_STATIC:
+                if not b.active or (
+                    b.motion_mode == BODY_MOTION_STATIC
+                    and tv.motion_mode == BODY_MOTION_STATIC
+                ):
                     continue
                 var ov = self._trigger_overlaps_body(tv, slot)
                 if ov[0]:
@@ -8126,7 +8202,14 @@ struct PhysicsWorld(Resource, Movable):
         if len(self.tear_cloths) > 0 or len(self.tear_ropes) > 0 or len(self.tet_meshes) > 0 or len(self.ragdolls) > 0:
             self._prepare_xpbd_and_ragdolls_pre_solve()
 
-        # 2. Broadphase over all active bodies (with swept post-force CCD bounds so CCD shares bp_res.pairs)
+        # 2. Broadphase over all active bodies (with swept post-force CCD bounds so CCD shares bp_res.pairs;
+        #    unchanged static/sleeping bodies reuse cached tight+speculative AABBs without rebuilding)
+        if len(self._bp_cache_valid) < n_rows:
+            self._bp_cache_lo.resize(n_rows, Vec3())
+            self._bp_cache_hi.resize(n_rows, Vec3())
+            self._bp_cache_pos.resize(n_rows, Vec3())
+            self._bp_cache_rot.resize(n_rows, Quat())
+            self._bp_cache_valid.resize(n_rows, False)
         var bp_in = BroadphaseInput()
         swap(bp_in, self._bp_in)
         bp_in.clear()
@@ -8135,16 +8218,40 @@ struct PhysicsWorld(Resource, Movable):
         for i in range(n_rows):
             ref b = self.bodies[i]
             if not b.active:
+                self._bp_cache_valid[i] = False
                 bp_in.add(Vec3(), Vec3(), False, False, b.filter)
                 static_flags.append(True)
                 continue
-            var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
-            var lo = tb[0] - spec
-            var hi = tb[1] + spec
             var kin_moving = b.motion_mode == BODY_MOTION_KINEMATIC and (
                 b.linear_vel.length_squared() > Float32(0.0) or b.angular_vel.length_squared() > Float32(0.0)
             )
             var is_moving = ((not b.is_static) and b.awake) or kin_moving
+            var lo: Vec3
+            var hi: Vec3
+            var cached_same = (
+                (not is_moving)
+                and self._bp_cache_valid[i]
+                and self._bp_cache_pos[i].x == b.pos.x
+                and self._bp_cache_pos[i].y == b.pos.y
+                and self._bp_cache_pos[i].z == b.pos.z
+                and self._bp_cache_rot[i].x == b.rot.x
+                and self._bp_cache_rot[i].y == b.rot.y
+                and self._bp_cache_rot[i].z == b.rot.z
+                and self._bp_cache_rot[i].w == b.rot.w
+            )
+            if cached_same:
+                lo = self._bp_cache_lo[i]
+                hi = self._bp_cache_hi[i]
+                self._bp_cache_hits += 1
+            else:
+                var tb = b.tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
+                lo = tb[0] - spec
+                hi = tb[1] + spec
+                self._bp_cache_lo[i] = lo
+                self._bp_cache_hi[i] = hi
+                self._bp_cache_pos[i] = b.pos
+                self._bp_cache_rot[i] = b.rot
+                self._bp_cache_valid[i] = True
             if is_moving:
                 var v_pred = b.linear_vel
                 var w_pred = b.angular_vel
@@ -8299,38 +8406,51 @@ struct PhysicsWorld(Resource, Movable):
         self._step_bp_result = bp_res^
 
         # Wake bodies linked to awake/moving bodies via unbroken joints & SixDofMotorJoints
-        for ji in range(len(self.joints)):
-            if self.joints[ji].broken:
-                continue
-            var sa = self.find_slot_by_id(self.joints[ji].body_a) if self.joints[ji].body_a != JOINT_WORLD else -1
-            if self.joints[ji].body_a != JOINT_WORLD and sa < 0:
-                continue
-            var sb = self.find_slot_by_id(self.joints[ji].body_b)
-            if sb < 0:
-                continue
-            if sa >= 0 and self.bodies[sa].awake and not self.bodies[sb].awake:
-                self.wake(sb)
-            elif sa >= 0 and self.bodies[sb].awake and not self.bodies[sa].awake:
-                self.wake(sa)
+        # Iterate to fixed-point so an entire joint chain wakes in a single tick regardless of joint order.
+        var max_wake_passes = len(self.joints) + len(self.six_dof_joints) + 1
+        var wake_pass = 0
+        var woke_any = True
+        while woke_any and wake_pass < max_wake_passes:
+            woke_any = False
+            wake_pass += 1
+            for ji in range(len(self.joints)):
+                if self.joints[ji].broken:
+                    continue
+                var sa = self.find_slot_by_id(self.joints[ji].body_a) if self.joints[ji].body_a != JOINT_WORLD else -1
+                if self.joints[ji].body_a != JOINT_WORLD and sa < 0:
+                    continue
+                var sb = self.find_slot_by_id(self.joints[ji].body_b)
+                if sb < 0:
+                    continue
+                if sa >= 0 and self.bodies[sa].awake and not self.bodies[sb].is_static and not self.bodies[sb].awake:
+                    self.wake(sb)
+                    woke_any = True
+                elif sa >= 0 and self.bodies[sb].awake and not self.bodies[sa].is_static and not self.bodies[sa].awake:
+                    self.wake(sa)
+                    woke_any = True
 
-        for s6i in range(len(self.six_dof_joints)):
-            if self.six_dof_joints[s6i].broken:
-                continue
-            var sa = self.find_slot_by_id(self.six_dof_joints[s6i].body_a) if self.six_dof_joints[s6i].body_a != JOINT_WORLD else -1
-            if self.six_dof_joints[s6i].body_a != JOINT_WORLD and sa < 0:
-                continue
-            var sb = self.find_slot_by_id(self.six_dof_joints[s6i].body_b)
-            if sb < 0:
-                continue
-            var driven = self.six_dof_joints[s6i].enable_linear_drive or self.six_dof_joints[s6i].enable_angular_drive
-            if driven and not self.bodies[sb].is_static and not self.bodies[sb].awake:
-                self.wake(sb)
-            if driven and sa >= 0 and not self.bodies[sa].is_static and not self.bodies[sa].awake:
-                self.wake(sa)
-            if sa >= 0 and self.bodies[sa].awake and not self.bodies[sb].awake:
-                self.wake(sb)
-            elif sa >= 0 and self.bodies[sb].awake and not self.bodies[sa].awake:
-                self.wake(sa)
+            for s6i in range(len(self.six_dof_joints)):
+                if self.six_dof_joints[s6i].broken:
+                    continue
+                var sa = self.find_slot_by_id(self.six_dof_joints[s6i].body_a) if self.six_dof_joints[s6i].body_a != JOINT_WORLD else -1
+                if self.six_dof_joints[s6i].body_a != JOINT_WORLD and sa < 0:
+                    continue
+                var sb = self.find_slot_by_id(self.six_dof_joints[s6i].body_b)
+                if sb < 0:
+                    continue
+                var driven = self.six_dof_joints[s6i].enable_linear_drive or self.six_dof_joints[s6i].enable_angular_drive
+                if driven and not self.bodies[sb].is_static and not self.bodies[sb].awake:
+                    self.wake(sb)
+                    woke_any = True
+                if driven and sa >= 0 and not self.bodies[sa].is_static and not self.bodies[sa].awake:
+                    self.wake(sa)
+                    woke_any = True
+                if sa >= 0 and self.bodies[sa].awake and not self.bodies[sb].is_static and not self.bodies[sb].awake:
+                    self.wake(sb)
+                    woke_any = True
+                elif sa >= 0 and self.bodies[sb].awake and not self.bodies[sa].is_static and not self.bodies[sa].awake:
+                    self.wake(sa)
+                    woke_any = True
 
         # 5. Build SolverBodies for all active, awake dynamic bodies, moving kinematic bodies,
         #    and active static/stationary-kinematic bodies serving as joint anchors
@@ -9939,6 +10059,27 @@ struct PhysicsWorld(Resource, Movable):
             w.u64(bitcast[DType.uint64](self._artic_pair_ws.warm_prev_imp[k].y))
             w.u64(bitcast[DType.uint64](self._artic_pair_ws.warm_prev_imp[k].z))
 
+        # 13. ShallowWaterGrid + TriggerVolume motion_mode (WORLD_BLOB_VERSION >= 10)
+        w.boolean(self.shallow_water_enabled)
+        w.integer(self.shallow_water.nx)
+        w.integer(self.shallow_water.nz)
+        w.f32(self.shallow_water.cell_size)
+        w.f32(self.shallow_water.origin_x)
+        w.f32(self.shallow_water.origin_z)
+        w.f32(self.shallow_water.base_level)
+        w.f32(self.shallow_water.gravity)
+        w.f32(self.shallow_water.damping)
+        w.integer(self.shallow_water.steps_run)
+        var sw_cells = self.shallow_water.nx * self.shallow_water.nz
+        for ci in range(sw_cells):
+            w.f32(self.shallow_water.bed[ci] if ci < len(self.shallow_water.bed) else Float32(0.0))
+            w.f32(self.shallow_water.depth[ci] if ci < len(self.shallow_water.depth) else Float32(0.0))
+            w.f32(self.shallow_water.vel_x[ci] if ci < len(self.shallow_water.vel_x) else Float32(0.0))
+            w.f32(self.shallow_water.vel_z[ci] if ci < len(self.shallow_water.vel_z) else Float32(0.0))
+        w.integer(len(self.triggers))
+        for ti in range(len(self.triggers)):
+            w.u8(self.triggers[ti].motion_mode)
+
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
@@ -10317,6 +10458,41 @@ struct PhysicsWorld(Resource, Movable):
                 var wz = bitcast[DType.float64](r.u64())
                 self._artic_pair_ws.warm_prev_keys.append(wk)
                 self._artic_pair_ws.warm_prev_imp.append(Vec3d(wx, wy, wz))
+
+        if ver >= 10:
+            self.shallow_water_enabled = r.boolean()
+            var sw_nx = r.integer()
+            var sw_nz = r.integer()
+            var sw_cs = r.f32()
+            var sw_ox = r.f32()
+            var sw_oz = r.f32()
+            var sw_bl = r.f32()
+            var sw_grav = r.f32()
+            var sw_damp = r.f32()
+            var sw_steps = r.integer()
+            if r.failed or sw_nx < 4 or sw_nz < 4 or sw_nx * sw_nz > (1 << 20):
+                raise Error("physics world blob: invalid shallow_water grid dimensions")
+            var sw_grid = ShallowWaterGrid(sw_nx, sw_nz, sw_cs, sw_ox, sw_oz, sw_bl)
+            sw_grid.gravity = sw_grav
+            sw_grid.damping = sw_damp
+            sw_grid.steps_run = sw_steps
+            var sw_cells = sw_nx * sw_nz
+            if sw_cells > max(0, r.limit() - r.offset) // 16:
+                raise Error("physics world blob: truncated shallow_water cells")
+            for ci in range(sw_cells):
+                sw_grid.bed[ci] = r.f32()
+                sw_grid.depth[ci] = r.f32()
+                sw_grid.vel_x[ci] = r.f32()
+                sw_grid.vel_z[ci] = r.f32()
+            sw_grid.gpu_dirty = True
+            self.shallow_water = sw_grid^
+            var n_tm_modes = r.integer()
+            if r.failed or n_tm_modes < 0 or n_tm_modes != len(self.triggers):
+                raise Error("physics world blob: invalid trigger motion_mode count")
+            for ti in range(n_tm_modes):
+                self.triggers[ti].motion_mode = r.u8()
+        else:
+            self.shallow_water_enabled = False
 
         r.leave()
 
