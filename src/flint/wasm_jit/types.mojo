@@ -308,6 +308,21 @@ def jit_read_s33_leb(code: List[UInt8], mut pc: Int) -> Int64:
     return Int64(result)
 
 
+def jit_type_sig_supported(sig: WasmJitTypeSig) -> Bool:
+    """Returns True iff `sig` fits within JIT param/result bounds and uses only numeric scalar valtypes."""
+    var np = len(sig.params)
+    var nr = len(sig.results)
+    if np > JIT_MAX_PARAMS or nr > JIT_MAX_RESULTS:
+        return False
+    for pi in range(np):
+        if not jit_is_scalar_valtype(sig.params[pi]):
+            return False
+    for ri in range(nr):
+        if not jit_is_scalar_valtype(sig.results[ri]):
+            return False
+    return True
+
+
 def jit_decode_blocktype(
     mod: WasmJitModuleInput, code: List[UInt8], mut pc: Int
 ) -> Tuple[Bool, Int, Int]:
@@ -329,17 +344,9 @@ def jit_decode_blocktype(
     if tidx < 0 or tidx >= len(mod.types):
         return (False, 0, 0)
     ref bt_sig = mod.types[tidx]
-    var np = len(bt_sig.params)
-    var nr = len(bt_sig.results)
-    if np > JIT_MAX_PARAMS or nr > JIT_MAX_RESULTS:
+    if not jit_type_sig_supported(bt_sig):
         return (False, 0, 0)
-    for pi in range(np):
-        if not jit_is_scalar_valtype(bt_sig.params[pi]):
-            return (False, 0, 0)
-    for ri in range(nr):
-        if not jit_is_scalar_valtype(bt_sig.results[ri]):
-            return (False, 0, 0)
-    return (True, np, nr)
+    return (True, len(bt_sig.params), len(bt_sig.results))
 
 
 def jit_read_u32_le(code: List[UInt8], mut pc: Int) -> UInt32:
@@ -473,6 +480,8 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
                 depth -= 1
         elif op == 0x0E:
             var cnt = Int(jit_read_u32_leb(code, pc))
+            if cnt < 0 or cnt >= n - pc or cnt > 16384:
+                break
             for _ in range(cnt + 1):
                 _ = jit_read_u32_leb(code, pc)
             if depth > 0:

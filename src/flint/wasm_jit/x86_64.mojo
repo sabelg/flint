@@ -55,6 +55,7 @@ from flint.wasm_jit.types import (
     jit_read_u32_le,
     jit_read_u32_leb,
     jit_read_u64_le,
+    jit_type_sig_supported,
 )
 from flint.wasm_jit.exec_mem import WasmJitCompiledModule
 
@@ -1170,6 +1171,9 @@ def _compile_x64_func(
                 pass
             elif op == 0x0E:
                 var n_t = Int(jit_read_u32_leb(code, pc))
+                if n_t < 0 or n_t >= clen - pc or n_t > 16384:
+                    ok = False
+                    break
                 for _ in range(n_t + 1):
                     _ = jit_read_u32_leb(code, pc)
             elif op == 0x11 or op == 0x13:
@@ -1246,6 +1250,9 @@ def _compile_x64_func(
             e.patch_rel32(p_skip, e.pc())
         elif op == 0x0E:  # br_table
             var n_t = Int(jit_read_u32_leb(code, pc))
+            if n_t < 0 or n_t >= clen - pc or n_t > 16384:
+                ok = False
+                break
             var labels = List[Int](capacity=n_t + 1)
             for _ in range(n_t + 1):
                 labels.append(Int(jit_read_u32_leb(code, pc)))
@@ -1289,8 +1296,15 @@ def _compile_x64_func(
             if c_tidx < 0 or c_tidx >= len(mod.types):
                 ok = False
                 break
-            var c_np = len(mod.types[c_tidx].params)
-            var c_nr = len(mod.types[c_tidx].results)
+            ref c_sig = mod.types[c_tidx]
+            if not jit_type_sig_supported(c_sig):
+                ok = False
+                break
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if depth < c_np:
+                ok = False
+                break
             if callee_global < n_imports:
                 _xemit_host_call_import_imm(e, callee_global, win64_abi, trap_exit_pc)
             else:
@@ -1302,9 +1316,16 @@ def _compile_x64_func(
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
                 ok = False
                 break
+            ref c_sig = mod.types[exp_tidx]
+            if not jit_type_sig_supported(c_sig):
+                ok = False
+                break
             var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(mod.types[exp_tidx].params)
-            var c_nr = len(mod.types[exp_tidx].results)
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if depth < c_np + 1:
+                ok = False
+                break
             _xpop(e, _RAX)
             depth -= 1
             e.mov_rr32(_RAX, _RAX)
@@ -1350,11 +1371,25 @@ def _compile_x64_func(
             if c_tidx < 0 or c_tidx >= len(mod.types):
                 ok = False
                 break
-            var c_np = len(mod.types[c_tidx].params)
-            var c_nr = len(mod.types[c_tidx].results)
-            if c_nr != n_results:
+            ref c_sig = mod.types[c_tidx]
+            if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if c_nr != n_results or depth < c_np:
+                ok = False
+                break
+            var res_match = True
+            for ri in range(c_nr):
+                if c_sig.results[ri] != ft.results[ri]:
+                    res_match = False
+                    break
+            if not res_match:
+                ok = False
+                break
+            if c_nr > max_depth:
+                max_depth = c_nr
             if depth > c_np:
                 _xbranch_unwind(e, depth, 0, c_np)
             if callee_global < n_imports:
@@ -1370,12 +1405,26 @@ def _compile_x64_func(
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
                 ok = False
                 break
-            var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(mod.types[exp_tidx].params)
-            var c_nr = len(mod.types[exp_tidx].results)
-            if c_nr != n_results:
+            ref c_sig = mod.types[exp_tidx]
+            if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
+            var exp_canon = mod.canonical_type_id(exp_tidx)
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if c_nr != n_results or depth < c_np + 1:
+                ok = False
+                break
+            var res_match = True
+            for ri in range(c_nr):
+                if c_sig.results[ri] != ft.results[ri]:
+                    res_match = False
+                    break
+            if not res_match:
+                ok = False
+                break
+            if c_nr > max_depth:
+                max_depth = c_nr
             _xpop(e, _RAX)
             depth -= 1
             e.mov_rr32(_RAX, _RAX)
@@ -1460,7 +1509,7 @@ def _compile_x64_func(
             e.mov_mr64(_RBP, idx * 8, _RAX)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
+            if idx < 0 or idx >= mod.n_globals:
                 ok = False
                 break
             e.mov_rm64(_RDX, _R15, JCTX_GLOBALS_PTR)
@@ -1469,7 +1518,7 @@ def _compile_x64_func(
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
+            if idx < 0 or idx >= mod.n_globals:
                 ok = False
                 break
             _xpop(e, _RAX)
@@ -2175,7 +2224,7 @@ def _compile_x64_func(
 def jit_compile_x86_64(mod: WasmJitModuleInput, win64_abi: Bool = False) -> WasmJitCompiledModule:
     """Compiles a validated `WasmJitModuleInput` into a native System V AMD64 (or Microsoft x64 when
     `win64_abi=True`) `WasmJitCompiledModule`."""
-    var out = WasmJitCompiledModule("x86_64")
+    var out = WasmJitCompiledModule("x86_64", win64_abi=win64_abi)
     var n_imports = len(mod.import_type_indices)
     var n_defs = len(mod.functions)
     var n_total = n_imports + n_defs

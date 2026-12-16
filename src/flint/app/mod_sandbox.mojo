@@ -1554,6 +1554,8 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
             _val_push_types(stack, ltypes)
         elif op == 0x0E:  # br_table
             var cnt = Int(_val_read_u32_leb(code, pc))
+            if cnt < 0 or cnt >= len(code) - pc or cnt > 16384:
+                raise Error("wasm validate: br_table count out of bounds")
             var depths = List[Int](capacity=cnt + 1)
             for _ in range(cnt + 1):
                 var d = Int(_val_read_u32_leb(code, pc))
@@ -2027,6 +2029,8 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
             pc += nv
         elif op == 0x0E:  # br_table
             var cnt = Int(_val_read_u32_leb(body.code, pc))
+            if cnt < 0 or cnt >= n - pc or cnt > 16384:
+                raise Error("wasm validate: br_table count out of bounds")
             for _ in range(cnt + 1):
                 _ = _val_read_u32_leb(body.code, pc)
         elif op >= 0x28 and op <= 0x3E:  # memarg: align, offset
@@ -2686,10 +2690,24 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     for gi in range(n_globs):
         vm.globals[gi].bits = vm._jit_globals[gi]
     ref imp = vm.module.imports[import_idx]
+    if imp.type_idx < 0 or imp.type_idx >= len(vm.module.types):
+        ctx.trap_code = UInt64(TRAP_BOUNDS)
+        return vstack_sp
     ref ft = vm.module.types[imp.type_idx]
     var n_params = len(ft.params)
+    var n_results = len(ft.results)
     var out_sp = vstack_sp - n_params * 8
-    var tmp_stack = List[WasmVal](capacity=max(4, n_params + len(ft.results)))
+    var vstack_base = ctx.args_ptr
+    var vstack_limit = vstack_base + JIT_VSTACK_SLOTS * 8
+    if (
+        vstack_sp < vstack_base
+        or vstack_sp > vstack_limit
+        or out_sp < vstack_base
+        or out_sp + n_results * 8 > vstack_limit
+    ):
+        ctx.trap_code = UInt64(TRAP_STACK_OVERFLOW)
+        return vstack_sp
+    var tmp_stack = List[WasmVal](capacity=max(4, n_params + n_results))
     var sp_ptr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=out_sp)
     for i in range(n_params):
         tmp_stack.append(WasmVal(ft.params[i], sp_ptr[unsafe_offset=i]))
@@ -2711,6 +2729,9 @@ def _mod_jit_host_call_cb(ctx_addr: Int, import_idx: Int, vstack_sp: Int) abi("C
     if trap != TRAP_NONE:
         ctx.trap_code = UInt64(trap)
         return out_sp
+    if out_sp + len(tmp_stack) * 8 > vstack_limit:
+        ctx.trap_code = UInt64(TRAP_STACK_OVERFLOW)
+        return vstack_sp
     var out_ptr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=out_sp)
     for r in range(len(tmp_stack)):
         out_ptr[unsafe_offset=r] = tmp_stack[r].bits

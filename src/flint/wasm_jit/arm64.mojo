@@ -56,6 +56,7 @@ from flint.wasm_jit.types import (
     jit_read_u32_le,
     jit_read_u32_leb,
     jit_read_u64_le,
+    jit_type_sig_supported,
 )
 from flint.wasm_jit.exec_mem import WasmJitCompiledModule
 
@@ -676,6 +677,9 @@ def _emit_branch_unwind(
     """Unwinds operand stack (`x24`) on branch from `cur_depth` to `target_depth + arity`,
     preserving the top `arity` values (0..`JIT_MAX_PARAMS`/`JIT_MAX_RESULTS`) overlap-safely.
     Uses only scratch regs `x12..x15` so caller values in `x0..x11` remain intact."""
+    if arity > JIT_MAX_PARAMS:
+        e.overflow = True
+        return
     var drop_slots = cur_depth - (target_depth + arity)
     if drop_slots <= 0:
         return
@@ -697,13 +701,21 @@ def _emit_branch_unwind(
     else:
         # Ascending copy (low -> high) when shifting downward by drop_bytes > 0 is 100% overlap-safe!
         var arity_bytes = arity * 8
-        e.sub_x_imm(_R13, _R24, UInt32(arity_bytes))  # x13 = src_base
+        if arity_bytes < 4096:
+            e.sub_x_imm(_R13, _R24, UInt32(arity_bytes))  # x13 = src_base
+        else:
+            e.mov_imm32(_R15, UInt32(arity_bytes))
+            e.sub_x(_R13, _R24, _R15)
         if drop_bytes < 4096:
             e.sub_x_imm(_R24, _R24, UInt32(drop_bytes))
         else:
             e.mov_imm32(_R15, UInt32(drop_bytes))
             e.sub_x(_R24, _R24, _R15)
-        e.sub_x_imm(_R14, _R24, UInt32(arity_bytes))  # x14 = dst_base
+        if arity_bytes < 4096:
+            e.sub_x_imm(_R14, _R24, UInt32(arity_bytes))  # x14 = dst_base
+        else:
+            e.mov_imm32(_R15, UInt32(arity_bytes))
+            e.sub_x(_R14, _R24, _R15)
         for i in range(arity):
             e.ldr_x(_R12, _R13, i * 8)
             e.str_x(_R12, _R14, i * 8)
@@ -996,6 +1008,9 @@ def _compile_arm64_func(
                 pass
             elif op == 0x0E:
                 var n_t = Int(jit_read_u32_leb(code, pc))
+                if n_t < 0 or n_t >= clen - pc or n_t > 16384:
+                    ok = False
+                    break
                 for _ in range(n_t + 1):
                     _ = jit_read_u32_leb(code, pc)
             elif op == 0x11 or op == 0x13:
@@ -1072,6 +1087,9 @@ def _compile_arm64_func(
             e.patch_cond_or_cbz(p_skip, e.pc())
         elif op == 0x0E:  # br_table (O(1) PC-relative jump table for >= 4 cases!)
             var n_t = Int(jit_read_u32_leb(code, pc))
+            if n_t < 0 or n_t >= clen - pc or n_t > 16384:
+                ok = False
+                break
             var labels = List[Int](capacity=n_t + 1)
             for _ in range(n_t + 1):
                 labels.append(Int(jit_read_u32_leb(code, pc)))
@@ -1161,8 +1179,15 @@ def _compile_arm64_func(
             if c_tidx < 0 or c_tidx >= len(mod.types):
                 ok = False
                 break
-            var c_np = len(mod.types[c_tidx].params)
-            var c_nr = len(mod.types[c_tidx].results)
+            ref c_sig = mod.types[c_tidx]
+            if not jit_type_sig_supported(c_sig):
+                ok = False
+                break
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if depth < c_np:
+                ok = False
+                break
             if callee_global < n_imports:
                 # Live host-import C-ABI call: new_vsp = host_call_fn(ctx_addr, import_idx, vstack_sp)
                 e.str_x(_R25, _R28, JCTX_FUEL)
@@ -1190,9 +1215,16 @@ def _compile_arm64_func(
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
                 ok = False
                 break
+            ref c_sig = mod.types[exp_tidx]
+            if not jit_type_sig_supported(c_sig):
+                ok = False
+                break
             var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(mod.types[exp_tidx].params)
-            var c_nr = len(mod.types[exp_tidx].results)
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if depth < c_np + 1:
+                ok = False
+                break
             _emit_pop_x(e, _R0)  # table index in w0
             depth -= 1
             e.mov_w(_R0, _R0)
@@ -1255,11 +1287,25 @@ def _compile_arm64_func(
             if c_tidx < 0 or c_tidx >= len(mod.types):
                 ok = False
                 break
-            var c_np = len(mod.types[c_tidx].params)
-            var c_nr = len(mod.types[c_tidx].results)
-            if c_nr != n_results:
+            ref c_sig = mod.types[c_tidx]
+            if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if c_nr != n_results or depth < c_np:
+                ok = False
+                break
+            var res_match = True
+            for ri in range(c_nr):
+                if c_sig.results[ri] != ft.results[ri]:
+                    res_match = False
+                    break
+            if not res_match:
+                ok = False
+                break
+            if c_nr > max_depth:
+                max_depth = c_nr
             if depth > c_np:
                 _emit_branch_unwind(e, depth, 0, c_np)
             if callee_global < n_imports:
@@ -1288,12 +1334,26 @@ def _compile_arm64_func(
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
                 ok = False
                 break
-            var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(mod.types[exp_tidx].params)
-            var c_nr = len(mod.types[exp_tidx].results)
-            if c_nr != n_results:
+            ref c_sig = mod.types[exp_tidx]
+            if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
+            var exp_canon = mod.canonical_type_id(exp_tidx)
+            var c_np = len(c_sig.params)
+            var c_nr = len(c_sig.results)
+            if c_nr != n_results or depth < c_np + 1:
+                ok = False
+                break
+            var res_match = True
+            for ri in range(c_nr):
+                if c_sig.results[ri] != ft.results[ri]:
+                    res_match = False
+                    break
+            if not res_match:
+                ok = False
+                break
+            if c_nr > max_depth:
+                max_depth = c_nr
             _emit_pop_x(e, _R0)  # table index in w0
             depth -= 1
             e.mov_w(_R0, _R0)
@@ -1390,7 +1450,7 @@ def _compile_arm64_func(
             e.str_x(_R0, _R23, idx * 8)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
+            if idx < 0 or idx >= mod.n_globals:
                 ok = False
                 break
             if idx < 4096:
@@ -1402,7 +1462,7 @@ def _compile_arm64_func(
             depth += 1
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
-            if idx < 0 or (mod.n_globals > 0 and idx >= mod.n_globals):
+            if idx < 0 or idx >= mod.n_globals:
                 ok = False
                 break
             _emit_pop_x(e, _R0)

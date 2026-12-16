@@ -248,6 +248,7 @@ struct WasmJitCompiledModule(Copyable, Movable):
     """Compiled native Wasm module artifact holding emitted machine bytes, per-function entry offsets,
     and a copy-safe lazy W^X executable mapping (copies re-seal cleanly without ever double-unmapping)."""
     var arch: String
+    var win64_abi: Bool
     var valid: Bool
     var code_bytes: List[UInt8]
     var trampoline_offset: Int          # Byte offset of `jit_invoke_export(ctx)` dispatcher
@@ -258,8 +259,9 @@ struct WasmJitCompiledModule(Copyable, Movable):
     var _exec_addr: Int
     var _exec_mapped_len: Int
 
-    def __init__(out self, arch: String = "none"):
+    def __init__(out self, arch: String = "none", win64_abi: Bool = False):
         self.arch = arch
+        self.win64_abi = win64_abi
         self.valid = False
         self.code_bytes = List[UInt8]()
         self.trampoline_offset = -1
@@ -274,6 +276,7 @@ struct WasmJitCompiledModule(Copyable, Movable):
         # Never alias raw mmap addresses across copies (prevents double-munmap!).
         # Copies lazily re-map executable memory on first `ensure_mapped()`.
         self.arch = copy.arch
+        self.win64_abi = copy.win64_abi
         self.valid = copy.valid
         self.code_bytes = copy.code_bytes.copy()
         self.trampoline_offset = copy.trampoline_offset
@@ -303,7 +306,12 @@ struct WasmJitCompiledModule(Copyable, Movable):
     def ensure_mapped(mut self) -> Bool:
         if self._exec_addr != 0:
             return True
-        if not self.valid or len(self.code_bytes) == 0 or self.arch != current_jit_arch():
+        if (
+            not self.valid
+            or len(self.code_bytes) == 0
+            or self.arch != current_jit_arch()
+            or self.win64_abi != is_win64_jit_target()
+        ):
             return False
         var em = WasmJitExecMemory()
         if not em.map_and_seal(self.code_bytes):

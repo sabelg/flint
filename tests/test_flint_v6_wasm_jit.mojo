@@ -59,11 +59,13 @@ from flint.wasm.pcg_runtime import PCG_MAX_GRID, WasmPcgWorld, flint_pcg_finish_
 from flint.wasm_jit import (
     Arm64Emitter,
     JIT_MAX_PARAMS,
+    JIT_MAX_RESULTS,
     WasmJitFuncInput,
     WasmJitModuleInput,
     WasmJitTypeSig,
     X86_64Emitter,
     current_jit_arch,
+    is_win64_jit_target,
     jit_compile_arm64,
     jit_compile_x86_64,
     jit_compile_x86_64_win64,
@@ -1533,20 +1535,29 @@ def test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64() raises:
     assert_equal(_run_diff(sw12_w, "sw12", [WasmVal.i32(999)])[1][0].as_i32(), Int32(-1))
     assert_equal(_run_diff(sw12_w, "sw12", [WasmVal.i32(-1)])[1][0].as_i32(), Int32(-1))
 
-    # Verify ARM64 emitted O(1) ADR + LDRSW + BR jump table instructions
-    var vm_sw12 = ModSandboxVm(ModManifest("sw12-chk", "1.0", MOD_CAP_ALL, fuel_limit=10000))
-    vm_sw12.load_wasm(sw12_w, allow_unsigned=True)
-    assert_true(vm_sw12.jit_module.valid)
+    # Verify ARM64 emitted O(1) ADR + LDRSW + BR jump table instructions (explicitly cross-compiled so x86_64 hosts never OOB!)
+    var sw12_mod = WasmJitModuleInput()
+    var sw12_ts = WasmJitTypeSig()
+    sw12_ts.params.append(WASM_VAL_I32)
+    sw12_ts.results.append(WASM_VAL_I32)
+    sw12_mod.types.append(sw12_ts^)
+    var sw12_fn = WasmJitFuncInput(0)
+    sw12_fn.code = sw12_ops.copy()
+    sw12_fn.code.append(0x0B)
+    sw12_mod.functions.append(sw12_fn^)
+    var sw12_arm64 = jit_compile_arm64(sw12_mod)
+    assert_true(sw12_arm64.valid)
+    assert_equal(len(sw12_arm64.code_bytes) % 4, 0)
     var saw_adr = False
     var saw_ldrsw_reg = False
     var saw_br = False
-    ref cb12 = vm_sw12.jit_module.code_bytes
-    for wi in range(0, len(cb12), 4):
+    ref cb12_arm = sw12_arm64.code_bytes
+    for wi in range(0, len(cb12_arm), 4):
         var word = (
-            UInt32(cb12[wi])
-            | (UInt32(cb12[wi + 1]) << 8)
-            | (UInt32(cb12[wi + 2]) << 16)
-            | (UInt32(cb12[wi + 3]) << 24)
+            UInt32(cb12_arm[wi])
+            | (UInt32(cb12_arm[wi + 1]) << 8)
+            | (UInt32(cb12_arm[wi + 2]) << 16)
+            | (UInt32(cb12_arm[wi + 3]) << 24)
         )
         if (word & UInt32(0x9F000000)) == UInt32(0x10000000):
             saw_adr = True
@@ -1555,6 +1566,30 @@ def test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64() raises:
         if (word & UInt32(0xFFFFFC1F)) == UInt32(0xD61F0000):
             saw_br = True
     assert_true(saw_adr and saw_ldrsw_reg and saw_br)
+
+    var vm_sw12 = ModSandboxVm(ModManifest("sw12-chk", "1.0", MOD_CAP_ALL, fuel_limit=10000))
+    vm_sw12.load_wasm(sw12_w, allow_unsigned=True)
+    assert_true(vm_sw12.jit_module.valid)
+    if current_jit_arch() == "aarch64":
+        var host_adr = False
+        var host_ldrsw = False
+        var host_br = False
+        ref cb12 = vm_sw12.jit_module.code_bytes
+        assert_equal(len(cb12) % 4, 0)
+        for wi in range(0, len(cb12), 4):
+            var word = (
+                UInt32(cb12[wi])
+                | (UInt32(cb12[wi + 1]) << 8)
+                | (UInt32(cb12[wi + 2]) << 16)
+                | (UInt32(cb12[wi + 3]) << 24)
+            )
+            if (word & UInt32(0x9F000000)) == UInt32(0x10000000):
+                host_adr = True
+            if (word & UInt32(0xFFE0FC00)) == UInt32(0xB8A07800):
+                host_ldrsw = True
+            if (word & UInt32(0xFFFFFC1F)) == UInt32(0xD61F0000):
+                host_br = True
+        assert_true(host_adr and host_ldrsw and host_br)
 
     # (c) Wasm 3.0 Tail Calls: 500-deep & 10,000-deep `return_call` + `return_call_indirect` ping-pong
     var tc_ops: List[UInt8] = [
@@ -1836,6 +1871,222 @@ def test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64() raises:
     )
 
 
+# ---------------------------------------------------------------------------
+# (15) Round 10 (v33) Zero-P0 Wasm JIT & Sandbox Hardening Regressions
+# ---------------------------------------------------------------------------
+
+def test_15_r10_v33_zero_p0_hardening_regressions() raises:
+    # (a) Raw `br_table` with n_t = 0xFFFFFFFF (live + dead + stack-depth helper) cleanly rejected without OOM/hang
+    var bt_live_code: List[UInt8] = [
+        0x41, 0,                              # selector i32.const 0
+        0x0E, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,   # br_table n_t = 0xFFFFFFFF
+        0x00,                                 # single trailing byte
+        0x0B,
+    ]
+    var bt_dead_code: List[UInt8] = [
+        0x00,                                 # unreachable -> enters is_dead skip path
+        0x0E, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,   # br_table n_t = 0xFFFFFFFF in dead code
+        0x00,
+        0x0B,
+    ]
+    assert_true(jit_compute_max_stack_depth(bt_live_code, 0) >= 0)
+    assert_true(jit_compute_max_stack_depth(bt_dead_code, 0) >= 0)
+
+    var bt_mod = WasmJitModuleInput()
+    bt_mod.types.append(WasmJitTypeSig())
+    var bt_f_live = WasmJitFuncInput(0)
+    bt_f_live.code = bt_live_code.copy()
+    bt_mod.functions.append(bt_f_live^)
+    assert_false(jit_compile_arm64(bt_mod).valid)
+    assert_false(jit_compile_x86_64(bt_mod).valid)
+
+    var bt_dead_mod = WasmJitModuleInput()
+    bt_dead_mod.types.append(WasmJitTypeSig())
+    var bt_f_dead = WasmJitFuncInput(0)
+    bt_f_dead.code = bt_dead_code.copy()
+    bt_dead_mod.functions.append(bt_f_dead^)
+    assert_false(jit_compile_arm64(bt_dead_mod).valid)
+    assert_false(jit_compile_x86_64(bt_dead_mod).valid)
+
+    # Also verify ModSandboxVm validator cleanly rejects raw Wasm binary with br_table n_t = 0xFFFFFFFF without OOM!
+    var raw_bt_ops: List[UInt8] = [0x41, 0, 0x0E, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x00]
+    var raw_bt_wasm = _make_single_fn_mod("bad_bt", List[UInt8](), List[UInt8](), 0, raw_bt_ops)
+    var vm_bt = ModSandboxVm(ModManifest("bad-bt", "1.0", MOD_CAP_ALL))
+    var bt_rejected = False
+    try:
+        vm_bt.load_wasm(raw_bt_wasm, allow_unsigned=True)
+    except:
+        bt_rejected = True
+    assert_true(bt_rejected)
+    assert_equal(vm_bt.last_trap, TRAP_INVALID_MODULE)
+
+    # (b) `return_call` / `return_call_indirect` / `call` / `call_indirect` with c_np > JIT_MAX_PARAMS,
+    #     c_nr > JIT_MAX_RESULTS, non-scalar ref types, result type mismatch, or stack underflow cleanly rejected
+    var rc_mod = WasmJitModuleInput()
+    # type 0: () -> i32 (caller)
+    var t_caller = WasmJitTypeSig()
+    t_caller.results.append(WASM_VAL_I32)
+    # type 1: (i32 * (JIT_MAX_PARAMS + 1)) -> i32 (oversized callee params!)
+    var t_big_p = WasmJitTypeSig()
+    for _ in range(JIT_MAX_PARAMS + 1):
+        t_big_p.params.append(WASM_VAL_I32)
+    t_big_p.results.append(WASM_VAL_I32)
+    rc_mod.types.append(t_caller^)
+    rc_mod.types.append(t_big_p^)
+    rc_mod.import_type_indices.append(1)  # import 0 has JIT_MAX_PARAMS + 1 params
+    var rc_fn = WasmJitFuncInput(0)
+    # Push JIT_MAX_PARAMS + 2 constants (extra junk to also exercise _emit_branch_unwind if not rejected!)
+    for _ in range(JIT_MAX_PARAMS + 2):
+        rc_fn.code.append(0x41); rc_fn.code.append(1)
+    rc_fn.code.append(0x12); rc_fn.code.append(0)  # return_call import 0
+    rc_fn.code.append(0x0B)
+    rc_mod.functions.append(rc_fn^)
+    assert_false(jit_compile_arm64(rc_mod).valid)
+    assert_false(jit_compile_x86_64(rc_mod).valid)
+
+    # return_call_indirect with c_np > JIT_MAX_PARAMS also rejected
+    var rci_mod = WasmJitModuleInput()
+    var t_c2 = WasmJitTypeSig()
+    t_c2.results.append(WASM_VAL_I32)
+    var t_big_p2 = WasmJitTypeSig()
+    for _ in range(JIT_MAX_PARAMS + 1):
+        t_big_p2.params.append(WASM_VAL_I32)
+    t_big_p2.results.append(WASM_VAL_I32)
+    rci_mod.types.append(t_c2^)
+    rci_mod.types.append(t_big_p2^)
+    var rci_fn = WasmJitFuncInput(0)
+    for _ in range(JIT_MAX_PARAMS + 2):
+        rci_fn.code.append(0x41); rci_fn.code.append(0)
+    rci_fn.code.append(0x13); rci_fn.code.append(1); rci_fn.code.append(0)  # return_call_indirect type=1
+    rci_fn.code.append(0x0B)
+    rci_mod.functions.append(rci_fn^)
+    assert_false(jit_compile_arm64(rci_mod).valid)
+    assert_false(jit_compile_x86_64(rci_mod).valid)
+
+    # return_call with same result count (1) but mismatched element type (caller -> i32, callee -> i64) rejected!
+    var mm_mod = WasmJitModuleInput()
+    var t_i32 = WasmJitTypeSig()
+    t_i32.results.append(WASM_VAL_I32)
+    var t_i64 = WasmJitTypeSig()
+    t_i64.results.append(WASM_VAL_I64)
+    mm_mod.types.append(t_i32^)
+    mm_mod.types.append(t_i64^)
+    mm_mod.import_type_indices.append(1)  # import 0 returns i64
+    var mm_fn = WasmJitFuncInput(0)
+    mm_fn.code = [UInt8(0x12), 0, 0x0B]
+    mm_mod.functions.append(mm_fn^)
+    assert_false(jit_compile_arm64(mm_mod).valid)
+    assert_false(jit_compile_x86_64(mm_mod).valid)
+
+    # call with c_nr > JIT_MAX_RESULTS rejected on both backends
+    var nr_mod = WasmJitModuleInput()
+    nr_mod.types.append(WasmJitTypeSig())
+    var t_big_r = WasmJitTypeSig()
+    for _ in range(JIT_MAX_RESULTS + 1):
+        t_big_r.results.append(WASM_VAL_I32)
+    nr_mod.types.append(t_big_r^)
+    nr_mod.import_type_indices.append(1)
+    var nr_fn = WasmJitFuncInput(0)
+    nr_fn.code = [UInt8(0x10), 0, 0x0B]
+    nr_mod.functions.append(nr_fn^)
+    assert_false(jit_compile_arm64(nr_mod).valid)
+    assert_false(jit_compile_x86_64(nr_mod).valid)
+
+    # call with non-scalar funcref param rejected on both backends
+    var ref_call_mod = WasmJitModuleInput()
+    ref_call_mod.types.append(WasmJitTypeSig())
+    var t_ref_p = WasmJitTypeSig()
+    t_ref_p.params.append(WASM_VAL_FUNCREF)
+    ref_call_mod.types.append(t_ref_p^)
+    ref_call_mod.import_type_indices.append(1)
+    var ref_call_fn = WasmJitFuncInput(0)
+    ref_call_fn.code = [UInt8(0x41), 0, 0x10, 0, 0x0B]
+    ref_call_mod.functions.append(ref_call_fn^)
+    assert_false(jit_compile_arm64(ref_call_mod).valid)
+    assert_false(jit_compile_x86_64(ref_call_mod).valid)
+
+    # return_call with depth < c_np (vstack underflow) rejected on both backends
+    var uf_mod = WasmJitModuleInput()
+    var t_uf0 = WasmJitTypeSig()
+    t_uf0.results.append(WASM_VAL_I32)
+    var t_uf1 = WasmJitTypeSig()
+    t_uf1.params.append(WASM_VAL_I32); t_uf1.params.append(WASM_VAL_I32)
+    t_uf1.results.append(WASM_VAL_I32)
+    uf_mod.types.append(t_uf0^)
+    uf_mod.types.append(t_uf1^)
+    uf_mod.import_type_indices.append(1)
+    var uf_fn = WasmJitFuncInput(0)
+    uf_fn.code = [UInt8(0x41), 1, 0x12, 0, 0x0B]  # only 1 arg pushed, callee expects 2!
+    uf_mod.functions.append(uf_fn^)
+    assert_false(jit_compile_arm64(uf_mod).valid)
+    assert_false(jit_compile_x86_64(uf_mod).valid)
+
+    # return_call to multi-result import (0 params -> 4 results) compiles cleanly & updates max_depth
+    var imp_tc_mod = WasmJitModuleInput()
+    var t_mr4 = WasmJitTypeSig()
+    for _ in range(4):
+        t_mr4.results.append(WASM_VAL_I32)
+    imp_tc_mod.types.append(t_mr4^)
+    imp_tc_mod.import_type_indices.append(0)
+    var imp_tc_fn = WasmJitFuncInput(0)
+    imp_tc_fn.code = [UInt8(0x12), 0, 0x0B]
+    imp_tc_mod.functions.append(imp_tc_fn^)
+    assert_true(jit_compile_arm64(imp_tc_mod).valid)
+    assert_true(jit_compile_x86_64(imp_tc_mod).valid)
+
+    # (c) `win64_abi` discriminator in `WasmJitCompiledModule` (field, copy preservation, and `ensure_mapped` guard)
+    var abi_mod = WasmJitModuleInput()
+    var abi_t = WasmJitTypeSig()
+    abi_t.results.append(WASM_VAL_I32)
+    abi_mod.types.append(abi_t^)
+    var abi_f = WasmJitFuncInput(0)
+    abi_f.code = [UInt8(0x41), 7, 0x0B]
+    abi_mod.functions.append(abi_f^)
+
+    var m_arm = jit_compile_arm64(abi_mod)
+    var m_sysv = jit_compile_x86_64(abi_mod, win64_abi=False)
+    var m_win64 = jit_compile_x86_64_win64(abi_mod)
+    assert_false(m_arm.win64_abi)
+    assert_false(m_sysv.win64_abi)
+    assert_true(m_win64.win64_abi)
+
+    var m_win64_copy = m_win64.copy()
+    var m_sysv_copy = m_sysv.copy()
+    assert_true(m_win64_copy.win64_abi)
+    assert_false(m_sysv_copy.win64_abi)
+    if not is_win64_jit_target():
+        assert_false(m_win64_copy.ensure_mapped())
+        if current_jit_arch() == "x86_64":
+            assert_true(m_sysv_copy.ensure_mapped())
+    else:
+        assert_false(m_sysv_copy.ensure_mapped())
+        if current_jit_arch() == "x86_64":
+            assert_true(m_win64_copy.ensure_mapped())
+
+    # (d) `global.get` and `global.set` with `n_globals == 0` cleanly rejected on both ARM64 & x86_64
+    var g0_get_mod = WasmJitModuleInput()
+    g0_get_mod.n_globals = 0
+    var g0_t = WasmJitTypeSig()
+    g0_t.results.append(WASM_VAL_I32)
+    g0_get_mod.types.append(g0_t^)
+    var g0_f = WasmJitFuncInput(0)
+    g0_f.code = [UInt8(0x23), 0, 0x0B]  # global.get 0 when n_globals == 0
+    g0_get_mod.functions.append(g0_f^)
+    assert_false(jit_compile_arm64(g0_get_mod).valid)
+    assert_false(jit_compile_x86_64(g0_get_mod).valid)
+
+    var g0_set_mod = WasmJitModuleInput()
+    g0_set_mod.n_globals = 0
+    g0_set_mod.types.append(WasmJitTypeSig())
+    var g0_sf = WasmJitFuncInput(0)
+    g0_sf.code = [UInt8(0x41), 1, 0x24, 0, 0x0B]  # global.set 0 when n_globals == 0
+    g0_set_mod.functions.append(g0_sf^)
+    assert_false(jit_compile_arm64(g0_set_mod).valid)
+    assert_false(jit_compile_x86_64(g0_set_mod).valid)
+
+    print("  [PASS] (15) Round 10 (v33) Zero-P0 Wasm JIT & Sandbox Hardening Regressions")
+
+
 def main() raises:
     print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0/3.0 W^X JIT Suite")
     test_1_control_flow_recursion_and_globals()
@@ -1852,4 +2103,5 @@ def main() raises:
     test_12_validator_isa_guards_arena_and_pcg_safety()
     test_13_pod1_p0_p1_p2_security_and_wasi_regressions()
     test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64()
-    print("[Flint v6] All 14 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
+    test_15_r10_v33_zero_p0_hardening_regressions()
+    print("[Flint v6] All 15 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
