@@ -101,7 +101,7 @@ from flint.input.hidraw import (
     pack_dualsense_adaptive_triggers_report,
     verify_dualsense_bt_crc32,
 )
-from flint.platform.speech import (
+from flint.audio.speech import (
     A11Y_ROLE_BUTTON,
     A11Y_ROLE_CHECKBOX,
     A11Y_ROLE_SLIDER,

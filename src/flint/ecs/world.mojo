@@ -38,9 +38,7 @@ from flint.core.schema import (
 from flint.core.serial import BlobWriter, BlobReader, fourcc, fast_hash64
 
 
-trait Resource(Movable, Deinitable):
-    """Trait implemented by engine and gameplay singleton resources."""
-    comptime RESOURCE_ID: UInt64
+from flint.core.resource import Resource
 
 comptime MAX_COMPONENTS: Int = 65536  # Soft legacy export; World imposes no fixed component limit
 comptime _INITIAL_COMP_HASH_CAP: Int = 512

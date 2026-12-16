@@ -18,7 +18,7 @@ alone, as in `FLINT_CVARS=debug.draw`, turns on.
 from std.collections import Dict, List
 from std.math import abs, isfinite, max, min
 from flint.core.memory import MEM_TAGS, mem_tag_key, default_budget_mib
-from flint.ecs.world import Resource
+from flint.core.resource import Resource
 from flint.platform.os import env_now, read_bytes, write_file_durable
 
 

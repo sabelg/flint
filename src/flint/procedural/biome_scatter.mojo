@@ -26,7 +26,7 @@ from flint.procedural.forest_succession import (
 )
 from flint.procedural.noise import fbm2d
 from flint.procedural.weathering import compute_vertex_mean_curvature
-from flint.sketch._scatter_sampler import ScatterPlacement
+from flint.procedural._scatter_sampler import ScatterPlacement
 
 comptime _DEG_TO_RAD: Float32 = Float32(0.017453292519943295)
 comptime _RAD_TO_DEG: Float32 = Float32(57.29577951308232)

@@ -7,8 +7,8 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 812 |
-| Documented Modules | 810 / 812 (99.8%) |
+| Mojo Modules (`.mojo`) | 821 |
+| Documented Modules | 819 / 821 (99.8%) |
 | Public `struct` Types | 2561 |
 | Public `trait` Interfaces | 27 |
 | Public Top-Level `def` Functions | 5710 |
@@ -22,30 +22,30 @@
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
 | [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
 | [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 1 | 43 | 155 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
-| [`flint.assets`](#package-flintassets) | 44 | 97.7% | 149 | 1 | 379 | 285 | Flint v5 Assets Package (`flint.assets`). |
-| [`flint.audio`](#package-flintaudio) | 25 | 100.0% | 145 | 0 | 135 | 502 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
+| [`flint.assets`](#package-flintassets) | 46 | 97.8% | 151 | 1 | 389 | 289 | Flint v5 Assets Package (`flint.assets`). |
+| [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
-| [`flint.core`](#package-flintcore) | 24 | 100.0% | 81 | 1 | 395 | 600 | The safety anchor: one fixed-address mapping the log, the crash handler and |
+| [`flint.core`](#package-flintcore) | 27 | 100.0% | 82 | 2 | 409 | 610 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
-| [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 47 | 1 | 111 | 219 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
-| [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 2 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
+| [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 40 | 1 | 87 | 179 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
+| [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 1 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
-| [`flint.input`](#package-flintinput) | 5 | 100.0% | 23 | 0 | 17 | 114 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
+| [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
 | [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 730 | 712 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
 | [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 386 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 161 | 0 | 198 | 258 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
-| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 128 | 3 | 453 | 1390 | Radeon shader assembler and compute command builder. |
-| [`flint.procedural`](#package-flintprocedural) | 62 | 100.0% | 170 | 1 | 434 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
+| [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 433 | 1410 | Radeon shader assembler and compute command builder. |
+| [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
 | [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1264 | 1849 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
-| [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 42 | 1 | 155 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
-| [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 545 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
-| [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 90 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
+| [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
+| [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 544 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
+| [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 144 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
-| [`flint.ui`](#package-flintui) | 13 | 100.0% | 57 | 0 | 86 | 299 | Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`). |
+| [`flint.ui`](#package-flintui) | 15 | 100.0% | 61 | 0 | 92 | 326 | Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`). |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
@@ -405,7 +405,7 @@ Flint v5 Window Plugin (`flint.app.window_plugin`).
 
 Flint v5 Assets Package (`flint.assets`).
 
-**Stats:** 44 modules (97.7% documented), 149 structs, 1 traits, 379 functions, 285 comptimes.
+**Stats:** 46 modules (97.8% documented), 151 structs, 1 traits, 389 functions, 289 comptimes.
 
 ### `flint.assets` ([`src/flint/assets/__init__.mojo`](../src/flint/assets/__init__.mojo))
 Flint v5 Assets Package (`flint.assets`).
@@ -540,6 +540,16 @@ The JSON file the pipeline writes next to every export.
 - **Functions (5):** `read_json_vec3`, `read_matrix`, `read_clip`, `parse_manifest`, `load_manifest`
 - **Comptimes (3):** `ENGINE_FORMAT`, `HELPER_HALF`, `HELPER_TWIST`
 
+### `flint.assets.mcp_auth` ([`src/flint/assets/mcp_auth.mojo`](../src/flint/assets/mcp_auth.mojo))
+Pure-Mojo HMAC-SHA256 Signed Local MCP Envelope & Anti-Replay Guard.
+- **Structs (2):** `McpSessionAuth` (1m), `McpAuthResult`
+- **Functions (7):** `hmac_sha256`, `hmac_sha256_hex`, `ct_equal_hex`, `generate_session_token`, `sign_mcp_envelope`, `verify_mcp_envelope`, `create_default_mcp_hmac_auth`
+- **Comptimes (4):** `MCP_AUTH_OK`, `MCP_AUTH_ERR_BAD_FORMAT`, `MCP_AUTH_ERR_BAD_SIGNATURE`, `MCP_AUTH_ERR_REPLAY_SEQ`
+
+### `flint.assets.media_enc` ([`src/flint/assets/media_enc.mojo`](../src/flint/assets/media_enc.mojo))
+Zero-Dependency Pure-Mojo Media Encoders: Animated GIF89a & YUV4MPEG2 (`.y4m`) (`flint.assets.media_enc`).
+- **Functions (3):** `encode_animated_gif`, `write_animated_gif`, `write_y4m_video`
+
 ### `flint.assets.mesh_builder` ([`src/flint/assets/mesh_builder.mojo`](../src/flint/assets/mesh_builder.mojo))
 Parametric curved 3D mesh builders for NativeMesh (lathes, lofts, airfoils, ellipsoids, capsules, beveled hulls).
 - **Structs (1):** `MeshBuilder` (12m)
@@ -642,7 +652,7 @@ Pure-Mojo WebP decoder (`VP8 ` lossy RFC 6386, `VP8L` lossless RFC 9649, and `VP
 
 `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design
 
-**Stats:** 25 modules (100.0% documented), 145 structs, 0 traits, 135 functions, 502 comptimes.
+**Stats:** 26 modules (100.0% documented), 151 structs, 1 traits, 158 functions, 540 comptimes.
 
 ### `flint.audio` ([`src/flint/audio/__init__.mojo`](../src/flint/audio/__init__.mojo))
 `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design
@@ -756,6 +766,13 @@ Multithreaded Real-Time AudioServer, Lock-Free MPSC Ring, HRTF Virtualizer & Mas
 - **Functions (11):** `default_platform_audio_backend`, `resolve_platform_audio_backend_id`, `next_reconnect_backoff_ms`, `live_pcm_ring_alloc`, `live_pcm_ring_free`, `live_pcm_available`, `live_pcm_push`, `live_pcm_push_sample`, `live_pcm_pop_sample`, `compute_woodworth_hrtf`, `enumerate_output_devices`
 - **Comptimes (112):** `BUS_MASTER`, `BUS_SFX`, `BUS_MUSIC`, `BUS_VOICE`, `BUS_AMBIENCE`, `BUS_UI`, `DEFAULT_BUS_COUNT`, `AUX_REVERB_ZONES`, `MAX_LOGICAL_EMITTERS`, `MAX_PHYSICAL_VOICES`, `STEAL_XFADE_SAMPLES`, `MAX_QUANTUM_FRAMES`, `MAX_RT_CLIPS`, `MAX_RT_QOA`, `MAX_AUDIO_BUSES`, `MAX_CYCLES_STEMS`, `MAX_RT_ATTEN`, `CYCLES_PREBAKE_CYCLES`, `CYCLES_PREBAKE_MAX_EVENTS`, `LIMITER_LOOKAHEAD`, `WOODWORTH_HEAD_RADIUS_M`, `ACMD_NONE`, `ACMD_PLAY`, `ACMD_STOP`, `ACMD_UPDATE_EMITTER`, `ACMD_SET_OCCLUSION`, `ACMD_SET_LISTENER_POS_VEL`, `ACMD_SET_LISTENER_BASIS_FWD_RIGHT`, `ACMD_SET_LISTENER_UP`, `ACMD_SET_BUS_GAIN`, `ACMD_SET_ROOM_PROBE`, `ACMD_STOP_ALL`, `CMD_INSTALL_CLIP`, `ACMD_INSTALL_CLIP`, `CMD_CONFIG_BUS`, `ACMD_CONFIG_BUS`, `CMD_ADD_BUS`, `CMD_ADD_STEM`, `CMD_TRANSITION_STEM`, `CMD_CONFIG_MASTER`, `ACMD_PAUSE`, `ACMD_GLOBAL_PAUSE`, `ACMD_SET_VOICE_PARAMS`, `CMD_INSTALL_ATTEN`, `ACMD_SET_EMITTER_ATTEN`, `ACMD_SEEK_STREAM`, `ACMD_SET_CYCLES_CTRL`, `ACMD_SET_CYCLES_STEM_PARAMS`, `ACMD_FOLEY_IMPACT`, `ACMD_FOLEY_CONTINUOUS`, `ACMD_FOLEY_SPLASH`, `ACMD_SET_BIOME_WEATHER`, `ACMD_UPDATE_VEHICLE_AUDIO`, `ACMD_SET_FOA_DECODE_MODE`, `ACMD_INSTALL_CONVOLVER_IR`, `ACMD_SET_CONVOLVER_PARAMS`, `ACMD_INSTALL_NUPOLA_IR`, `ACMD_SWAP_MIX_GRAPH`, `ACMD_APPLY_MIX_SNAPSHOT`, `ACMD_CONFIG_BUS_FX`, `ACMD_SET_BUS_SEND`, `ACMD_SET_PORTAL_OPENNESS`, `ACMD_SET_CYCLES_SWING`, `ACMD_REGISTER_FOLEY_ASSET`, `ACMD_INSTALL_FOA_NUPOLA_IR`, `ACMD_SET_HRIR_BINAURAL_MODE`, `CMD_ADD_PCM_STREAM`, `ACMD_SET_VOICE_TAP`, `ACMD_SYNC_CYCLES_PHASE`, `ACMD_SET_CYCLES_TRACK_MASK`, `ACMD_SET_CYCLES_STEP_MUTE`, `CMD_SWAP_STEM_BANK`, `MAX_SNAP_FX_TARGETS`, `MAX_VEHICLE_AUDIO_SLOTS`, `MAX_BUS_FX_SLOTS`, `MAX_BUS_SENDS`, `MAX_VOICE_TAP_SLOTS`, `AUDIO_FAR_REF_SAMPLE_RATE`, `LIVE_PCM_RING_FRAMES`, `LIVE_PCM_RING_MASK`, `DSP_FX_NONE`, `DSP_FX_EQ`, `DSP_FX_COMPRESSOR`, `DSP_FX_DELAY`, `DSP_FX_REVERB`, `DSP_FX_SATURATOR`, `DSP_FX_CHORUS`, `AUDIO_BACKEND_NONE`, `AUDIO_BACKEND_PULSE`, `AUDIO_BACKEND_ALSA`, `AUDIO_BACKEND_HEADLESS`, `AUDIO_BACKEND_COREAUDIO`, `AUDIO_BACKEND_WASAPI`, `AUDIO_BACKEND_AAUDIO`, `RECONNECT_BACKOFF_MIN_MS`, `RECONNECT_BACKOFF_MAX_MS`, `PAUSE_FADE_FRAMES`, `AFLAG_LOOPING`, `AFLAG_SPATIAL`, `AFLAG_DIRECT_STEREO`, `AFLAG_STREAM`, `AFLAG_PRIORITY_SHIFT`, `AFLAG_PRIORITY_MASK`, `AFLAG_HAS_PRIORITY`, `AFLAG_SCHEDULED`, `ASSET_KIND_STREAM`, `ASSET_KIND_LIVE_PCM`, `ASSET_KIND_PCM16`, `ASSET_KIND_QOA`, `VOICE_ER_MAX_TAPS`, `VOICE_ER_RING_LEN`, `VOICE_ER_RING_MASK`
 
+### `flint.audio.speech` ([`src/flint/audio/speech.mojo`](../src/flint/audio/speech.mojo))
+Engine-Generic Synchronous Speech & Giant-Robot AI OS DSP Synthesizer (`flint.audio.speech`).
+- **Traits (1):** `FocusableUi`
+- **Structs (6):** `KokoroVoicePreset`, `A11yNode` (2m), `A11yTree` (11m), `SpeechUtterance`, `SpeechQueue` (10m), `SpeechQueueResource` (8m)
+- **Functions (23):** `kokoro_voice_preset`, `register_neural_tts_provider`, `clear_neural_tts_provider`, `has_neural_tts_provider`, `speech_backend_request`, `speech_backend_name`, `kokoro_weights_dir`, `active_speech_backend`, `kokoro_load_seconds`, `speech_cache_stats`, `kokoro_clips_rendered`, `speech_cache_dir`, `synth_ai_copilot_clip`, `synth_radio_comms_clip`, `pregenerate_speech_lines`, `pregenerate_copilot_lines`, `a11y_role_name`, `win32_uia_raise_announcement`, `win32_uia_notify_focus_node`, `macos_nsaccessibility_post_announcement`, `macos_nsaccessibility_notify_focus_node`, `probe_atspi2_bus_path`, `narrate_ui_focus`
+- **Comptimes (38):** `KOKORO_SAMPLE_RATE`, `KOKORO_STYLE_DIM`, `SPEECH_OUT_RATE`, `SPEECH_OUT_SR_F`, `SPEECH_BACKEND_KLATT`, `SPEECH_BACKEND_KOKORO`, `SPEECH_BACKEND_AUTO`, `SPEECH_CACHE_REVISION`, `NeuralTtsEnsureFn`, `NeuralTtsSynthFn`, `VOICE_AI_OS`, `VOICE_BRIDGE_FEMALE`, `VOICE_ACE_BARITONE`, `VOICE_ACE_TENOR`, `VOICE_ACE_CRIMSON`, `SPEECH_PRIO_LOW`, `SPEECH_PRIO_NORMAL`, `SPEECH_PRIO_HIGH`, `SPEECH_PRIO_CRITICAL`, `SPEECH_ROUTE_NONE`, `SPEECH_ROUTE_ATSPI2`, `SPEECH_ROUTE_FORMANT`, `SPEECH_ROUTE_UIA`, `SPEECH_ROUTE_NSACCESSIBILITY`, `A11Y_ROLE_UNKNOWN`, `A11Y_ROLE_WINDOW`, `A11Y_ROLE_PANEL`, `A11Y_ROLE_BUTTON`, `A11Y_ROLE_CHECKBOX`, `A11Y_ROLE_SLIDER`, `A11Y_ROLE_TEXT_INPUT`, `A11Y_ROLE_LABEL`, `A11Y_ROLE_MENU_ITEM`, `A11Y_ROLE_TREE_ITEM`, `A11Y_ROLE_DIALOG`, `A11Y_ROLE_TAB`, `A11Y_ROLE_TOGGLE`, `ATSPI2_MAX_POLL_MS`
+
 ### `flint.audio.stream` ([`src/flint/audio/stream.mojo`](../src/flint/audio/stream.mojo))
 Bounded-Memory Disk Streaming for Long WAV & QOA Sounds (`flint.audio.stream`).
 - **Structs (2):** `StreamSourceInfo`, `AudioStreamPool` (6m)
@@ -820,7 +837,7 @@ Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint
 
 The safety anchor: one fixed-address mapping the log, the crash handler and
 
-**Stats:** 24 modules (100.0% documented), 81 structs, 1 traits, 395 functions, 600 comptimes.
+**Stats:** 27 modules (100.0% documented), 82 structs, 2 traits, 409 functions, 610 comptimes.
 
 ### `flint.core.anchor` ([`src/flint/core/anchor.mojo`](../src/flint/core/anchor.mojo))
 The safety anchor: one fixed-address mapping the log, the crash handler and
@@ -921,10 +938,20 @@ Input recording, headless replay and per-tick state checksums.
 - **Functions (26):** `section_name`, `float_bits`, `bits_float`, `put_u32`, `put_u64`, `put_bits`, `write_input`, `read_input`, `release_replay_pads`, `encode_header`, `encode_checks`, `decode_header`, `encode_dev_record`, `word_at`, `is_dev_record_at`, `read_dev_record`, `take_dev_records`, `skip_dev_records`, `count_ticks`, `tick_offsets`, `is_crash_tick`, `compute_replay_tick_combined_hash`, `bisect_replay_divergence`, `bisect_replay_divergence`, `verify_deterministic_replay_traces`, `verify_deterministic_replay_traces`
 - **Comptimes (30):** `REPLAY_VERSION`, `REPLAY_OLDEST_VERSION`, `REPLAY_PAD_FD`, `KEY_COUNT`, `PAD_AXES`, `CHECK_SECTIONS`, `SECTION_PLAYER`, `SECTION_CAMERA`, `SECTION_ENEMIES`, `SECTION_BODIES`, `SECTION_TERRAIN`, `SECTION_OBJECTS`, `SECTION_PROGRESSION`, `SECTION_FLOW`, `PAD_BYTES`, `INPUT_BYTES`, `TICK_BYTES`, `DEV_MAGIC`, `DEV_PAYLOAD_BYTES`, `DEV_TUNES`, `DEV_TELEPORT`, `DEV_MARK`, `DEV_DEMO`, `REPLAY_DELTA_NONE`, `REPLAY_DELTA_ECS`, `REPLAY_DELTA_PHYSICS`, `REPLAY_DELTA_AI`, `REPLAY_DELTA_AUDIO`, `REPLAY_DELTA_TICK_INDEX`, `REPLAY_DELTA_LENGTH`
 
+### `flint.core.resource` ([`src/flint/core/resource.mojo`](../src/flint/core/resource.mojo))
+Engine & Gameplay Singleton Resource Trait (`flint.core.resource`).
+- **Traits (1):** `Resource`
+
 ### `flint.core.rng` ([`src/flint/core/rng.mojo`](../src/flint/core/rng.mojo))
 Deterministic seeded random numbers (`flint.core.rng`).
 - **Structs (1):** `DetRng` (15m)
 - **Comptimes (2):** `DET_RNG_BLOB_TAG`, `DET_RNG_BLOB_VERSION`
+
+### `flint.core.safe_fs` ([`src/flint/core/safe_fs.mojo`](../src/flint/core/safe_fs.mojo))
+Workspace-confined file access for agent-supplied paths (`flint.core.safe_fs`).
+- **Structs (1):** `ConfinedPath` (2m)
+- **Functions (11):** `fnv1a64`, `text_hash64`, `canonical_root`, `resolve_confined_path`, `open_beneath`, `read_fd_regular`, `read_confined_regular`, `read_agent_file`, `prepare_confined_write`, `write_confined_durable`, `write_confined_durable_bytes`
+- **Comptimes (9):** `LINUX_AT_FDCWD`, `MACOS_AT_FDCWD`, `SAFE_FS_OK`, `SAFE_FS_MISSING`, `SAFE_FS_NOT_REGULAR`, `SAFE_FS_TOO_LARGE`, `SAFE_FS_IO_ERROR`, `SAFE_FS_REJECTED`, `MAX_AGENT_TEXT_FILE_BYTES`
 
 ### `flint.core.schema` ([`src/flint/core/schema.mojo`](../src/flint/core/schema.mojo))
 Unified Core Schema, Self-Describing TypeTree & TLV Serialization Engine (`flint.core.schema`).
@@ -954,6 +981,11 @@ Critically damped springs for smoothing values over time.
 Native quaternion and 4x4 transform math for glTF, physics, and rasterization.
 - **Functions (10):** `dtrs`, `trs`, `rotation_yaw`, `linear_determinant`, `inverse_transpose_vector`, `transform_normal`, `affine_inverse`, `dlinear_determinant`, `dtransform_normal`, `daffine_inverse`
 - **Comptimes (5):** `Quat`, `Mat4`, `DVec3`, `DQuat`, `DMat4`
+
+### `flint.core.utf8` ([`src/flint/core/utf8.mojo`](../src/flint/core/utf8.mojo))
+UTF-8 decoding and encoding (package 3.12).
+- **Functions (3):** `decode_utf8`, `encode_codepoint`, `encode_utf8`
+- **Comptimes (1):** `REPLACEMENT`
 
 <a id="package-flintcycles"></a>
 ## Package: `flint.cycles`
@@ -988,7 +1020,7 @@ Sound engine for `flint.cycles`: turns pattern events into audio.
 
 Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_client`).
 
-**Stats:** 15 modules (100.0% documented), 47 structs, 1 traits, 111 functions, 219 comptimes.
+**Stats:** 15 modules (100.0% documented), 40 structs, 1 traits, 87 functions, 179 comptimes.
 
 ### `flint.devtools.acp_client` ([`src/flint/devtools/acp_client.mojo`](../src/flint/devtools/acp_client.mojo))
 Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_client`).
@@ -1020,10 +1052,7 @@ MCP v2 animation / rigging tools (`flint.devtools.mcp_anim`), dispatched from `M
 - **Comptimes (4):** `ANIM_JOB_RUNNING`, `ANIM_JOB_DONE`, `ANIM_JOB_COLLECTED`, `ANIM_MAX_JOBS`
 
 ### `flint.devtools.mcp_auth` ([`src/flint/devtools/mcp_auth.mojo`](../src/flint/devtools/mcp_auth.mojo))
-Pure-Mojo HMAC-SHA256 Signed Local MCP Envelope & Anti-Replay Guard.
-- **Structs (2):** `McpSessionAuth` (1m), `McpAuthResult`
-- **Functions (7):** `hmac_sha256`, `hmac_sha256_hex`, `ct_equal_hex`, `generate_session_token`, `sign_mcp_envelope`, `verify_mcp_envelope`, `create_default_mcp_hmac_auth`
-- **Comptimes (4):** `MCP_AUTH_OK`, `MCP_AUTH_ERR_BAD_FORMAT`, `MCP_AUTH_ERR_BAD_SIGNATURE`, `MCP_AUTH_ERR_REPLAY_SEQ`
+Backward-compatible re-export shim for `flint.assets.mcp_auth` (HMAC-SHA256 signed envelope & anti-replay auth).
 
 ### `flint.devtools.mcp_gen` ([`src/flint/devtools/mcp_gen.mojo`](../src/flint/devtools/mcp_gen.mojo))
 MCP v2 text-to-character tools (`flint.devtools.mcp_gen`), dispatched from `McpServerV2`.
@@ -1054,10 +1083,7 @@ Pure-Mojo 1.2 polyglot syntax highlighter (`flint.devtools.mojo_highlight`).
 - **Comptimes (30):** `TOK_TEXT`, `TOK_KEYWORD`, `TOK_TYPE`, `TOK_COMMENT`, `TOK_STRING`, `TOK_NUMBER`, `TOK_DECORATOR`, `TOK_SYMBOL`, `TOK_BUILTIN`, `TOK_SELF`, `TOK_DEF`, `TOK_PARAM`, `TOK_PROP`, `TOK_NAMESPACE`, `TOK_COUNT`, `LANG_MOJO`, `LANG_PYTHON`, `LANG_C_CUDA`, `LANG_TOML`, `LANG_JSON`, `LANG_SHELL_YAML`, `LANG_MARKDOWN`, `LANG_RUST`, `LANG_JS`, `STATE_NORMAL`, `STATE_TRIPLE_DOUBLE`, `STATE_TRIPLE_SINGLE`, `STATE_BLOCK_COMMENT`, `STATE_MD_FENCE`, `STATE_JS_TEMPLATE`
 
 ### `flint.devtools.overlays` ([`src/flint/devtools/overlays.mojo`](../src/flint/devtools/overlays.mojo))
-Game-agnostic Flint DevTools overlays for telemetry, memory, GPU inspector, and CVars.
-- **Structs (2):** `GpuInspectorStats`, `FlintDevOverlays` (15m)
-- **Functions (4):** `console_caret_x`, `console_caret_x`, `console_caret_x_font`, `map_console_key_with_shift`
-- **Comptimes (20):** `KEY_GRAVE`, `KEY_MINUS`, `KEY_EQUAL`, `KEY_C`, `KEY_V`, `KEY_ENTER`, `KEY_RIGHT`, `KEY_LEFT`, `KEY_DOWN`, `KEY_UP`, `KEY_F2`, `KEY_F3`, `KEY_F4`, `KEY_F5`, `KEY_LEFT_SHIFT`, `KEY_LEFT_CTRL`, `KEY_LEFT_SUPER`, `KEY_RIGHT_SHIFT`, `KEY_RIGHT_CTRL`, `KEY_RIGHT_SUPER`
+Backward-compatible re-export shim for `flint.ui.overlays` (In-game debug & profiler overlays).
 
 ### `flint.devtools.problems` ([`src/flint/devtools/problems.mojo`](../src/flint/devtools/problems.mojo))
 Pure-Mojo 1.2 compiler error parser, unified diagnostic store & Mojo symbol outline/index (`flint.devtools.problems`).
@@ -1066,30 +1092,24 @@ Pure-Mojo 1.2 compiler error parser, unified diagnostic store & Mojo symbol outl
 - **Comptimes (18):** `DIAG_SRC_LSP`, `DIAG_SRC_BUILD`, `DIAG_SRC_TEST`, `DIAG_SRC_AGENT`, `DIAG_ERROR`, `DIAG_WARNING`, `DIAG_INFO`, `DIAG_HINT`, `SYM_MODULE`, `SYM_CLASS`, `SYM_METHOD`, `SYM_PROPERTY`, `SYM_FIELD`, `SYM_TRAIT`, `SYM_FUNCTION`, `SYM_VARIABLE`, `SYM_CONSTANT`, `SYM_STRUCT`
 
 ### `flint.devtools.safe_fs` ([`src/flint/devtools/safe_fs.mojo`](../src/flint/devtools/safe_fs.mojo))
-Workspace-confined file access for agent-supplied paths (`flint.devtools.safe_fs`).
-- **Structs (1):** `ConfinedPath` (2m)
-- **Functions (11):** `fnv1a64`, `text_hash64`, `canonical_root`, `resolve_confined_path`, `open_beneath`, `read_fd_regular`, `read_confined_regular`, `read_agent_file`, `prepare_confined_write`, `write_confined_durable`, `write_confined_durable_bytes`
-- **Comptimes (9):** `LINUX_AT_FDCWD`, `MACOS_AT_FDCWD`, `SAFE_FS_OK`, `SAFE_FS_MISSING`, `SAFE_FS_NOT_REGULAR`, `SAFE_FS_TOO_LARGE`, `SAFE_FS_IO_ERROR`, `SAFE_FS_REJECTED`, `MAX_AGENT_TEXT_FILE_BYTES`
+Backward-compatible re-export shim for `flint.core.safe_fs` (Safe atomic/TOCTOU-resistant filesystem primitives).
 
 ### `flint.devtools.tweaks` ([`src/flint/devtools/tweaks.mojo`](../src/flint/devtools/tweaks.mojo))
-The tweak panel: a game's own sliders, toggles, choices and buttons, live while it runs.
-- **Structs (2):** `Tweak` (3m), `TweakPanel` (47m)
-- **Functions (2):** `show_number`, `fill_round_rect`
-- **Comptimes (7):** `TWEAK_NUMBER`, `TWEAK_INTEGER`, `TWEAK_TOGGLE`, `TWEAK_CHOICE`, `TWEAK_ACTION`, `TWEAK_KEY_TOGGLE`, `TWEAK_DEFAULT_PATH`
+Backward-compatible re-export shim for `flint.ui.tweaks` (Live in-game TweakPanel).
 
 <a id="package-flintecs"></a>
 ## Package: `flint.ecs`
 
 `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2.
 
-**Stats:** 2 modules (100.0% documented), 16 structs, 2 traits, 11 functions, 29 comptimes.
+**Stats:** 2 modules (100.0% documented), 16 structs, 1 traits, 11 functions, 29 comptimes.
 
 ### `flint.ecs` ([`src/flint/ecs/__init__.mojo`](../src/flint/ecs/__init__.mojo))
 `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2.
 
 ### `flint.ecs.world` ([`src/flint/ecs/world.mojo`](../src/flint/ecs/world.mojo))
 Flint v5 Hybrid ECS v2 (`flint.ecs.world`).
-- **Traits (2):** `Resource`, `Component`
+- **Traits (1):** `Component`
 - **Structs (16):** `RelationEdge`, `Entity` (8m), `ComponentBitSet` (18m), `ComponentInfo` (5m), `ArchetypeChunk` (11m), `Archetype` (4m), `SparseSet` (7m), `CommandLane`, `ParallelCommands` (8m), `Events` (5m), `EntityRecord`, `Changed`, `ChunkView` (7m), `QueryState` (3m), `QueryCache` (8m), `World` (80m)
 - **Functions (11):** `remap_provisional_entity`, `comp_hash64`, `comp_hash64_str`, `ecs_runtime_shutdown`, `for_each_chunk`, `par_for_each_chunk`, `for_each_cached_chunk`, `par_for_each_cached_chunk`, `for_each1`, `for_each2`, `for_each3`
 - **Comptimes (29):** `MAX_COMPONENTS`, `WORLD_COL_MODE_RAW`, `WORLD_COL_MODE_CUSTOM`, `WORLD_COL_MODE_TLV`, `STORAGE_TABLE`, `STORAGE_SPARSE`, `CHUNK_ALIGN`, `SIMD_LANES`, `DEFAULT_CHUNK_ROWS`, `SPARSE_PAGE_BITS`, `SPARSE_PAGE_SIZE`, `SPARSE_PAGE_MASK`, `INVALID_ENTITY_INDEX`, `PROVISIONAL_GEN_BIT`, `MAX_LIVE_GENERATION`, `MAX_COMMAND_LANES`, `CMD_SPAWN`, `CMD_DESPAWN`, `CMD_INSERT`, `CMD_REMOVE`, `REMOVAL_EVENT_SOFT_CAP`, `DespawnHookFn`, `ComponentHookFn`, `EntityRefRemapFn`, `WORLD_BLOB_TAG`, `WORLD_BLOB_VERSION`, `NULL_ENTITY`, `BitSet256`, `MAX_CHUNK_QUERY_COLS`
@@ -1133,16 +1153,13 @@ Flint v5 Action-RPG Gameplay Plugin & Destruction Render/Audio/Nav Bridge (`flin
 
 `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`.
 
-**Stats:** 5 modules (100.0% documented), 23 structs, 0 traits, 17 functions, 114 comptimes.
+**Stats:** 5 modules (100.0% documented), 19 structs, 0 traits, 14 functions, 56 comptimes.
 
 ### `flint.input` ([`src/flint/input/__init__.mojo`](../src/flint/input/__init__.mojo))
 `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`.
 
 ### `flint.input.evdev` ([`src/flint/input/evdev.mojo`](../src/flint/input/evdev.mojo))
-Pure-Mojo Linux `/dev/input/event*` Evdev Gamepad, `EVIOCGABS` Calibration, `inotify` Hotplug & Dual-Motor `EV_FF` Rumble (`flint.input.evdev`).
-- **Structs (4):** `EvdevCompanionNode`, `AbsAxisInfo`, `EvdevGamepad` (12m), `EvdevHub` (15m)
-- **Functions (3):** `pack_ff_rumble_effect`, `pack_ff_play_event`, `classify_evdev_companion_name`
-- **Comptimes (58):** `O_RDONLY_NONBLOCK_CLOEXEC`, `O_RDWR_NONBLOCK_CLOEXEC`, `IN_CREATE`, `IN_DELETE`, `IN_ATTRIB`, `IN_NONBLOCK_CLOEXEC`, `EAGAIN_ERR`, `ENODEV_ERR`, `EV_SYN`, `EV_KEY`, `EV_ABS`, `EV_FF`, `SYN_REPORT`, `ABS_X`, `ABS_Y`, `ABS_Z`, `ABS_RX`, `ABS_RY`, `ABS_RZ`, `ABS_GAS`, `ABS_BRAKE`, `ABS_HAT0X`, `ABS_HAT0Y`, `EVDEV_ABS_SLOTS`, `BTN_SOUTH`, `BTN_EAST`, `BTN_NORTH`, `BTN_WEST`, `BTN_TL`, `BTN_TR`, `BTN_TL2`, `BTN_TR2`, `BTN_SELECT`, `BTN_START`, `BTN_MODE`, `BTN_THUMBL`, `BTN_THUMBR`, `BTN_DPAD_UP`, `BTN_DPAD_DOWN`, `BTN_DPAD_LEFT`, `BTN_DPAD_RIGHT`, `EVIOCGID`, `EVIOCGNAME_128`, `EVIOCGBIT_EV_8`, `EVIOCGBIT_KEY_96`, `EVIOCGBIT_ABS_8`, `EVIOCGABS_BASE`, `EVIOCSFF_IOCTL`, `EVIOCRMFF_IOCTL`, `FF_RUMBLE_TYPE`, `VENDOR_MICROSOFT`, `VENDOR_SONY`, `VENDOR_NINTENDO`, `VENDOR_VALVE`, `MAX_EVDEV_PADS`, `EVDEV_COMPANION_NONE`, `EVDEV_COMPANION_MOTION`, `EVDEV_COMPANION_TOUCHPAD`
+Backward-compatible re-export shim for `flint.platform.evdev` (Linux evdev ioctl layer).
 
 ### `flint.input.hidraw` ([`src/flint/input/hidraw.mojo`](../src/flint/input/hidraw.mojo))
 Pure-Mojo Linux `/dev/hidraw*` HID Controller Driver & GameControllerDB Parser (`flint.input.hidraw`).
@@ -2396,7 +2413,7 @@ Tearable XPBD Cloth & Grapple Ropes (`flint.physics.xpbd_tear`, v5).
 
 Radeon shader assembler and compute command builder.
 
-**Stats:** 26 modules (100.0% documented), 128 structs, 3 traits, 453 functions, 1390 comptimes.
+**Stats:** 26 modules (100.0% documented), 126 structs, 2 traits, 433 functions, 1410 comptimes.
 
 ### `flint.platform.amd_isa` ([`src/flint/platform/amd_isa.mojo`](../src/flint/platform/amd_isa.mojo))
 Radeon shader assembler and compute command builder.
@@ -2432,6 +2449,12 @@ Pure-Mojo Studio Audio Synthesis, Physical Modeling, FDN Reverb & 3D Doppler DSP
 dlopen/dlsym with the stdlib's own declarations.
 - **Functions (4):** `dl_open`, `dl_sym`, `dl_close`, `dl_error`
 - **Comptimes (4):** `RTLD_LAZY`, `RTLD_NOW`, `RTLD_LOCAL`, `RTLD_GLOBAL`
+
+### `flint.platform.evdev` ([`src/flint/platform/evdev.mojo`](../src/flint/platform/evdev.mojo))
+Pure-Mojo Linux `/dev/input/event*` Evdev Gamepad, `EVIOCGABS` Calibration, `inotify` Hotplug & Dual-Motor `EV_FF` Rumble (`flint.platform.evdev`).
+- **Structs (4):** `EvdevCompanionNode`, `AbsAxisInfo`, `EvdevGamepad` (12m), `EvdevHub` (15m)
+- **Functions (3):** `pack_ff_rumble_effect`, `pack_ff_play_event`, `classify_evdev_companion_name`
+- **Comptimes (58):** `O_RDONLY_NONBLOCK_CLOEXEC`, `O_RDWR_NONBLOCK_CLOEXEC`, `IN_CREATE`, `IN_DELETE`, `IN_ATTRIB`, `IN_NONBLOCK_CLOEXEC`, `EAGAIN_ERR`, `ENODEV_ERR`, `EV_SYN`, `EV_KEY`, `EV_ABS`, `EV_FF`, `SYN_REPORT`, `ABS_X`, `ABS_Y`, `ABS_Z`, `ABS_RX`, `ABS_RY`, `ABS_RZ`, `ABS_GAS`, `ABS_BRAKE`, `ABS_HAT0X`, `ABS_HAT0Y`, `EVDEV_ABS_SLOTS`, `BTN_SOUTH`, `BTN_EAST`, `BTN_NORTH`, `BTN_WEST`, `BTN_TL`, `BTN_TR`, `BTN_TL2`, `BTN_TR2`, `BTN_SELECT`, `BTN_START`, `BTN_MODE`, `BTN_THUMBL`, `BTN_THUMBR`, `BTN_DPAD_UP`, `BTN_DPAD_DOWN`, `BTN_DPAD_LEFT`, `BTN_DPAD_RIGHT`, `EVIOCGID`, `EVIOCGNAME_128`, `EVIOCGBIT_EV_8`, `EVIOCGBIT_KEY_96`, `EVIOCGBIT_ABS_8`, `EVIOCGABS_BASE`, `EVIOCSFF_IOCTL`, `EVIOCRMFF_IOCTL`, `FF_RUMBLE_TYPE`, `VENDOR_MICROSOFT`, `VENDOR_SONY`, `VENDOR_NINTENDO`, `VENDOR_VALVE`, `MAX_EVDEV_PADS`, `EVDEV_COMPANION_NONE`, `EVDEV_COMPANION_MOTION`, `EVDEV_COMPANION_TOUCHPAD`
 
 ### `flint.platform.file_dialog` ([`src/flint/platform/file_dialog.mojo`](../src/flint/platform/file_dialog.mojo))
 Pure-Mojo cross-platform native OS file & folder dialogs (`flint.platform.file_dialog`).
@@ -2486,13 +2509,6 @@ Direct client for the PulseAudio native protocol, served by PipeWire and PulseAu
 - **Structs (4):** `SinkInfo`, `TagReader` (5m), `PulseClient` (22m), `PulseCaptureClient` (6m)
 - **Functions (17):** `put_be32`, `get_be32`, `tag_u32`, `tag_bool`, `tag_string`, `tag_null_string`, `tag_arbitrary`, `tag_proplist`, `tag_sample_spec`, `tag_stereo_map`, `tag_stereo_volume`, `frame_descriptor`, `create_stream_body`, `parse_sink_list`, `tag_sample_spec_ch`, `tag_channel_map_ch`, `create_record_stream_body`
 - **Comptimes (42):** `PROTOCOL_VERSION`, `COMMAND_CHANNEL`, `DESCRIPTOR_BYTES`, `COOKIE_BYTES`, `COMMAND_ERROR`, `COMMAND_REPLY`, `COMMAND_CREATE_PLAYBACK_STREAM`, `COMMAND_DELETE_PLAYBACK_STREAM`, `COMMAND_CREATE_RECORD_STREAM`, `COMMAND_DELETE_RECORD_STREAM`, `COMMAND_AUTH`, `COMMAND_SET_CLIENT_NAME`, `COMMAND_GET_SINK_INFO_LIST`, `COMMAND_REQUEST`, `COMMAND_UNDERFLOW`, `COMMAND_STREAM_KILLED`, `SAMPLE_S16LE`, `CHANNEL_MONO`, `CHANNEL_LEFT`, `CHANNEL_RIGHT`, `VOLUME_NORMAL`, `NO_INDEX`, `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `EAGAIN`, `POLLIN_MASK`, `POLLOUT_MASK`, `POLLERR_MASK`, `POLLHUP_MASK`, `POLLNVAL_MASK`, `SEND_ALL_MAX_EAGAIN_RETRIES`, `SEND_ALL_POLL_TIMEOUT_MS`, `SEND_ALL_BACKOFF_NS`, `SINK_FIELDS_AFTER_DESCRIPTION`, `PULSE_INCOMING_CAP`, `PULSE_FRAME_PAYLOAD_CAP`, `PULSE_PENDING_OUT_CAP`, `PULSE_ERR_NONE`, `PULSE_ERR_DISCONNECTED`, `PULSE_ERR_WRITE_FAILED`, `PULSE_ERR_STREAM_KILLED`, `PULSE_CAPTURE_RING_SAMPLES`
-
-### `flint.platform.speech` ([`src/flint/platform/speech.mojo`](../src/flint/platform/speech.mojo))
-Engine-Generic Synchronous Speech & Giant-Robot AI OS DSP Synthesizer (`flint.platform.speech`).
-- **Traits (1):** `FocusableUi`
-- **Structs (6):** `KokoroVoicePreset`, `A11yNode` (2m), `A11yTree` (11m), `SpeechUtterance`, `SpeechQueue` (10m), `SpeechQueueResource` (8m)
-- **Functions (23):** `kokoro_voice_preset`, `register_neural_tts_provider`, `clear_neural_tts_provider`, `has_neural_tts_provider`, `speech_backend_request`, `speech_backend_name`, `kokoro_weights_dir`, `active_speech_backend`, `kokoro_load_seconds`, `speech_cache_stats`, `kokoro_clips_rendered`, `speech_cache_dir`, `synth_ai_copilot_clip`, `synth_radio_comms_clip`, `pregenerate_speech_lines`, `pregenerate_copilot_lines`, `a11y_role_name`, `win32_uia_raise_announcement`, `win32_uia_notify_focus_node`, `macos_nsaccessibility_post_announcement`, `macos_nsaccessibility_notify_focus_node`, `probe_atspi2_bus_path`, `narrate_ui_focus`
-- **Comptimes (38):** `KOKORO_SAMPLE_RATE`, `KOKORO_STYLE_DIM`, `SPEECH_OUT_RATE`, `SPEECH_OUT_SR_F`, `SPEECH_BACKEND_KLATT`, `SPEECH_BACKEND_KOKORO`, `SPEECH_BACKEND_AUTO`, `SPEECH_CACHE_REVISION`, `NeuralTtsEnsureFn`, `NeuralTtsSynthFn`, `VOICE_AI_OS`, `VOICE_BRIDGE_FEMALE`, `VOICE_ACE_BARITONE`, `VOICE_ACE_TENOR`, `VOICE_ACE_CRIMSON`, `SPEECH_PRIO_LOW`, `SPEECH_PRIO_NORMAL`, `SPEECH_PRIO_HIGH`, `SPEECH_PRIO_CRITICAL`, `SPEECH_ROUTE_NONE`, `SPEECH_ROUTE_ATSPI2`, `SPEECH_ROUTE_FORMANT`, `SPEECH_ROUTE_UIA`, `SPEECH_ROUTE_NSACCESSIBILITY`, `A11Y_ROLE_UNKNOWN`, `A11Y_ROLE_WINDOW`, `A11Y_ROLE_PANEL`, `A11Y_ROLE_BUTTON`, `A11Y_ROLE_CHECKBOX`, `A11Y_ROLE_SLIDER`, `A11Y_ROLE_TEXT_INPUT`, `A11Y_ROLE_LABEL`, `A11Y_ROLE_MENU_ITEM`, `A11Y_ROLE_TREE_ITEM`, `A11Y_ROLE_DIALOG`, `A11Y_ROLE_TAB`, `A11Y_ROLE_TOGGLE`, `ATSPI2_MAX_POLL_MS`
 
 ### `flint.platform.text_input_v3` ([`src/flint/platform/text_input_v3.mojo`](../src/flint/platform/text_input_v3.mojo))
 `zwp_text_input_v3` (text-input-unstable-v3) wire codec and state, for IME composition on Wayland.
@@ -2559,10 +2575,15 @@ Pure-Mojo XKB (`xkb_keymap` text v1) & X11 keysym-to-UTF-8 translator (`flint.pl
 
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
 
-**Stats:** 62 modules (100.0% documented), 170 structs, 1 traits, 434 functions, 201 comptimes.
+**Stats:** 63 modules (100.0% documented), 171 structs, 1 traits, 435 functions, 201 comptimes.
 
 ### `flint.procedural` ([`src/flint/procedural/__init__.mojo`](../src/flint/procedural/__init__.mojo))
 Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.procedural`).
+
+### `flint.procedural._scatter_sampler` ([`src/flint/procedural/_scatter_sampler.mojo`](../src/flint/procedural/_scatter_sampler.mojo))
+Pure deterministic surface scatter sampling kernel (`flint.procedural._scatter_sampler`).
+- **Structs (1):** `ScatterPlacement`
+- **Functions (1):** `sample_surface_scatter`
 
 ### `flint.procedural.arch_kit` ([`src/flint/procedural/arch_kit.mojo`](../src/flint/procedural/arch_kit.mojo))
 Modular 3-Zone Architectural Kits, Clean Back-Wall `4x4` Interior Atlas & `512x512` Cyber-Billboards (`arch_kit.mojo`).
@@ -3632,7 +3653,7 @@ Stream authored .flscn/.flscnb cells from an AssetServer into a live ECS world.
 
 `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`).
 
-**Stats:** 37 modules (100.0% documented), 42 structs, 1 traits, 155 functions, 62 comptimes.
+**Stats:** 37 modules (100.0% documented), 41 structs, 1 traits, 152 functions, 62 comptimes.
 
 ### `flint.sketch` ([`src/flint/sketch/__init__.mojo`](../src/flint/sketch/__init__.mojo))
 `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`).
@@ -3658,9 +3679,7 @@ Lightweight public hit result and C-ABI scene object operations for live sketche
 - **Structs (2):** `StageHit` (1m), `SketchObjectsBridge`
 
 ### `flint.sketch._scatter_sampler` ([`src/flint/sketch/_scatter_sampler.mojo`](../src/flint/sketch/_scatter_sampler.mojo))
-Pure deterministic surface scatter sampling kernel (`flint.sketch._scatter_sampler`).
-- **Structs (1):** `ScatterPlacement`
-- **Functions (1):** `sample_surface_scatter`
+Backward-compatible re-export shim for `flint.procedural._scatter_sampler` (Surface scatter sampler).
 
 ### `flint.sketch._strokes` ([`src/flint/sketch/_strokes.mojo`](../src/flint/sketch/_strokes.mojo))
 Camera-facing ribbons with widths measured at the output framebuffer.
@@ -3778,7 +3797,7 @@ Stage3D Camera Sync, Orbit/WASD Navigation & World-Bounds Framing (`flint.sketch
 ### `flint.sketch.stage_capture` ([`src/flint/sketch/stage_capture.mojo`](../src/flint/sketch/stage_capture.mojo))
 Headless Shots, TSR Turntable Capture, Pure-Mojo Animated GIF89a & A/B Comparison (`flint.sketch.stage_capture`).
 - **Structs (2):** `TurntableConfig` (1m), `StageCaptureContextResource`
-- **Functions (11):** `detect_cli_and_headless`, `sync_stage_time_to_renderer`, `resolve_capture_step_time`, `execute_capture_subframes_pixels`, `execute_capture_subframes`, `compute_turntable_eye`, `capture_turntable_frames`, `encode_animated_gif`, `write_animated_gif`, `compose_ab_split_pixels`, `write_ab_comparison_png`
+- **Functions (9):** `detect_cli_and_headless`, `sync_stage_time_to_renderer`, `resolve_capture_step_time`, `execute_capture_subframes_pixels`, `execute_capture_subframes`, `compute_turntable_eye`, `capture_turntable_frames`, `compose_ab_split_pixels`, `write_ab_comparison_png`
 
 ### `flint.sketch.stage_ecology` ([`src/flint/sketch/stage_ecology.mojo`](../src/flint/sketch/stage_ecology.mojo))
 Ecology Streaming, Persistent Plant-Indexed LOD/Dissolve & Impostor Batches (`flint.sketch.stage_ecology`).
@@ -3807,7 +3826,7 @@ OGC 3D Tiles 1.1, Virtual Mesh & Paged Terrain Streaming Helpers (`flint.sketch.
 
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
 
-**Stats:** 90 modules (98.9% documented), 237 structs, 2 traits, 545 functions, 740 comptimes.
+**Stats:** 90 modules (98.9% documented), 237 structs, 2 traits, 544 functions, 740 comptimes.
 
 ### `flint.studio` ([`src/flint/studio/__init__.mojo`](../src/flint/studio/__init__.mojo))
 Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos,
@@ -4246,7 +4265,7 @@ Vector Motion-Graphics Frame Graph: Direct AA Rasterizer + SVG 1.1 Exporter (`fl
 ### `flint.studio.video_render` ([`src/flint/studio/video_render.mojo`](../src/flint/studio/video_render.mojo))
 Zero-Dependency Programmatic Video Renderer: `.mp4`, `.y4m`, `.gif`, `.wav` & Studio Preview HTML (`flint.studio.video_render`).
 - **Structs (2):** `VideoRenderConfig`, `VideoRenderResult`
-- **Functions (12):** `list_video_presets`, `is_valid_video_preset`, `build_video_frame`, `write_y4m_video`, `write_mp4_video`, `write_mp4_video`, `write_beat_wav`, `export_video_preview_html`, `render_programmatic_video`, `synthesize_beat_pcm_slice_i16`, `synthesize_beat_pcm_i16`, `write_mp4_avc1_av_video`
+- **Functions (11):** `list_video_presets`, `is_valid_video_preset`, `build_video_frame`, `write_mp4_video`, `write_mp4_video`, `write_beat_wav`, `export_video_preview_html`, `render_programmatic_video`, `synthesize_beat_pcm_slice_i16`, `synthesize_beat_pcm_i16`, `write_mp4_avc1_av_video`
 
 ### `flint.studio.video_timeline` ([`src/flint/studio/video_timeline.mojo`](../src/flint/studio/video_timeline.mojo))
 Declarative Keyframe Timeline, Easing Curves & Beat-Grid Sequencer (`flint.studio.video_timeline`).
@@ -4280,7 +4299,7 @@ Generated by tools/gen_wcwidth.py from Python unicodedata (Unicode 16.0.0); do n
 
 Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`).
 
-**Stats:** 8 modules (100.0% documented), 30 structs, 0 traits, 90 functions, 145 comptimes.
+**Stats:** 8 modules (100.0% documented), 30 structs, 0 traits, 87 functions, 144 comptimes.
 
 ### `flint.text.bidi` ([`src/flint/text/bidi.mojo`](../src/flint/text/bidi.mojo))
 Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`).
@@ -4322,9 +4341,7 @@ Our own TrueType / OpenType font reader (package 3.12).
 - **Comptimes (43):** `TAG_OTTO`, `TAG_TTCF`, `MAX_COMPONENT_DEPTH`, `MAX_OUTLINE_CALLS`, `MAX_OUTLINE_POINTS`, `FEAT_LOCL`, `FEAT_CCMP`, `FEAT_ISOL`, `FEAT_INIT`, `FEAT_MEDI`, `FEAT_FINA`, `FEAT_RLIG`, `FEAT_LIGA`, `FEAT_CLIG`, `FEAT_CALT`, `FEAT_NUKT`, `FEAT_AKHN`, `FEAT_RPHF`, `FEAT_RKRF`, `FEAT_PREF`, `FEAT_BLWF`, `FEAT_ABVF`, `FEAT_HALF`, `FEAT_PSTF`, `FEAT_VATU`, `FEAT_CJCT`, `FEAT_PRES`, `FEAT_ABVS`, `FEAT_BLWS`, `FEAT_PSTS`, `FEAT_HALN`, `FEAT_DEFAULT`, `FEAT_INDIC_PRESENTATION`, `GDEF_CLASS_BASE`, `GDEF_CLASS_LIGATURE`, `GDEF_CLASS_MARK`, `GDEF_CLASS_COMPONENT`, `LOOKUP_FLAG_RIGHT_TO_LEFT`, `LOOKUP_FLAG_IGNORE_BASE`, `LOOKUP_FLAG_IGNORE_LIGATURES`, `LOOKUP_FLAG_IGNORE_MARKS`, `LOOKUP_FLAG_USE_MARK_FILTERING_SET`, `LOOKUP_FLAG_MARK_ATTACHMENT_MASK`
 
 ### `flint.text.utf8` ([`src/flint/text/utf8.mojo`](../src/flint/text/utf8.mojo))
-UTF-8 decoding and encoding (package 3.12).
-- **Functions (3):** `decode_utf8`, `encode_codepoint`, `encode_utf8`
-- **Comptimes (1):** `REPLACEMENT`
+Backward-compatible re-export shim for `flint.core.utf8` (UTF-8 codec helpers).
 
 <a id="package-flinttraversal"></a>
 ## Package: `flint.traversal`
@@ -4351,7 +4368,7 @@ Flint v5 Parkour Traversal Plugin & ECS Registration (`flint.traversal.plugin`).
 
 Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`).
 
-**Stats:** 13 modules (100.0% documented), 57 structs, 0 traits, 86 functions, 299 comptimes.
+**Stats:** 15 modules (100.0% documented), 61 structs, 0 traits, 92 functions, 326 comptimes.
 
 ### `flint.ui` ([`src/flint/ui/__init__.mojo`](../src/flint/ui/__init__.mojo))
 Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`).
@@ -4419,11 +4436,23 @@ Nine-slice images for panels and focus frames (package 3.12).
 - **Functions (7):** `argb`, `rounded_depth`, `rounded_coverage`, `mix`, `slate_panel`, `focus_frame`, `slice_map`
 - **Comptimes (2):** `SLICE_SLATE`, `SLICE_FOCUS`
 
+### `flint.ui.overlays` ([`src/flint/ui/overlays.mojo`](../src/flint/ui/overlays.mojo))
+Game-agnostic Flint DevTools overlays for telemetry, memory, GPU inspector, and CVars.
+- **Structs (2):** `GpuInspectorStats`, `FlintDevOverlays` (15m)
+- **Functions (4):** `console_caret_x`, `console_caret_x`, `console_caret_x_font`, `map_console_key_with_shift`
+- **Comptimes (20):** `KEY_GRAVE`, `KEY_MINUS`, `KEY_EQUAL`, `KEY_C`, `KEY_V`, `KEY_ENTER`, `KEY_RIGHT`, `KEY_LEFT`, `KEY_DOWN`, `KEY_UP`, `KEY_F2`, `KEY_F3`, `KEY_F4`, `KEY_F5`, `KEY_LEFT_SHIFT`, `KEY_LEFT_CTRL`, `KEY_LEFT_SUPER`, `KEY_RIGHT_SHIFT`, `KEY_RIGHT_CTRL`, `KEY_RIGHT_SUPER`
+
 ### `flint.ui.theme` ([`src/flint/ui/theme.mojo`](../src/flint/ui/theme.mojo))
 Flint Studio Design System Tokens, Themes, Icon IDs & TOML Theme Loader (`flint.ui.theme`).
 - **Structs (2):** `UiIconId` (1m), `StudioTheme` (14m)
 - **Functions (17):** `rgba8`, `rgb_hex`, `rgba8_r`, `rgba8_g`, `rgba8_b`, `rgba8_a`, `rgba8_with_alpha`, `rgba8_scale_alpha`, `lerp_rgba8`, `mix_rgba8`, `parse_hex_rgba8`, `relative_luminance_rgba8`, `contrast_ratio_rgba8`, `icon_for_path`, `glass_tint`, `theme_by_name`, `builtin_theme_names`
 - **Comptimes (105):** `SPACE_XS`, `SPACE_SM`, `SPACE_MD`, `SPACE_LG`, `SPACE_XL`, `RADIUS_XS`, `RADIUS_SM`, `RADIUS_MD`, `RADIUS_LG`, `RADIUS_PILL`, `TYPE_TITLE_PX`, `TYPE_BODY_PX`, `TYPE_SECTION_PX`, `TYPE_MONO_PX`, `TYPE_CAPTION_PX`, `LINE_TITLE_PX`, `LINE_BODY_PX`, `LINE_SECTION_PX`, `LINE_CAPTION_PX`, `HEADER_BAR_H`, `OUTLINER_ROW_H`, `CARD_HEADER_H`, `INSPECTOR_ROW_H`, `INSPECTOR_LABEL_RATIO`, `ASSET_CARD_W`, `ASSET_CARD_H`, `SIDEBAR_RAIL_W`, `SYN_TEXT`, `SYN_KEYWORD`, `SYN_TYPE`, `SYN_COMMENT`, `SYN_STRING`, `SYN_NUMBER`, `SYN_DECORATOR`, `SYN_SYMBOL`, `SYN_BUILTIN`, `SYN_SELF`, `SYN_DEF`, `SYN_PARAM`, `SYN_PROPERTY`, `SYN_NAMESPACE`, `SYN_COUNT`, `THEME_FLINT_OBSIDIAN`, `THEME_MIDNIGHT_STUDIO`, `THEME_OKABE_ITO`, `THEME_PAPER_LIGHT`, `STUDIO_THEME_COUNT`, `AGENT_STATE_IDLE`, `AGENT_STATE_THINKING`, `AGENT_STATE_PLANNING`, `AGENT_STATE_EDITING_SCENE`, `AGENT_STATE_WRITING_CODE`, `AGENT_STATE_BUILDING`, `AGENT_STATE_TESTING_PIE`, `AGENT_STATE_WAITING_APPROVAL`, `AGENT_STATE_ERROR`, `ICON_PLAY`, `ICON_PAUSE`, `ICON_STEP`, `ICON_STOP`, `ICON_MOVE`, `ICON_ROTATE`, `ICON_SCALE`, `ICON_WORLD`, `ICON_LOCAL`, `ICON_SNAP`, `ICON_CAMERA`, `ICON_GRID`, `ICON_CUBE`, `ICON_LIGHT_POINT`, `ICON_LIGHT_SPOT`, `ICON_AUDIO`, `ICON_FOLIAGE`, `ICON_EMPTY`, `ICON_PREFAB`, `ICON_COLLIDER`, `ICON_EYE`, `ICON_EYE_OFF`, `ICON_LOCK`, `ICON_SEARCH`, `ICON_PLUS`, `ICON_CHEVRON`, `ICON_MORE_V`, `ICON_CLOSE`, `ICON_SPARK`, `ICON_CHECK`, `ICON_WARN`, `ICON_REVERT`, `ICON_DIFF`, `ICON_FOCUS_CAM`, `ICON_FOLDER`, `ICON_CODE`, `ICON_MATERIAL`, `ICON_SCENE`, `ICON_FILE`, `ICON_REFRESH`, `ICON_CLOCK`, `ICON_BELL`, `ICON_SUN`, `ICON_MOON`, `ICON_ERROR_CIRCLE`, `ICON_AGENT_SPARK`, `ICON_GLOBE`, `ICON_COUNT`, `UiThemeV2`
+
+### `flint.ui.tweaks` ([`src/flint/ui/tweaks.mojo`](../src/flint/ui/tweaks.mojo))
+The tweak panel: a game's own sliders, toggles, choices and buttons, live while it runs.
+- **Structs (2):** `Tweak` (3m), `TweakPanel` (47m)
+- **Functions (2):** `show_number`, `fill_round_rect`
+- **Comptimes (7):** `TWEAK_NUMBER`, `TWEAK_INTEGER`, `TWEAK_TOGGLE`, `TWEAK_CHOICE`, `TWEAK_ACTION`, `TWEAK_KEY_TOGGLE`, `TWEAK_DEFAULT_PATH`
 
 <a id="package-flintvfx"></a>
 ## Package: `flint.vfx`

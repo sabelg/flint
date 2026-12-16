@@ -12,7 +12,7 @@ same behavior logic compiles cleanly to freestanding WebAssembly (`tools/sketch_
 from std.math import isfinite, max, min
 from std.sys import align_of, size_of
 from flint.core.math import Vec3
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.render.material_graph import MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
 from flint.render.plugin import MeshRendererComponent
 from flint.render.render_world import ScalableRenderer

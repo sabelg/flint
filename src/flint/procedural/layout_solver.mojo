@@ -21,7 +21,7 @@ from flint.core.rng import DetRng
 from flint.core.serial import BlobReader, BlobWriter
 from flint.nav.navmesh import NavMesh
 from flint.physics.world import BODY_MOTION_DYNAMIC, BODY_MOTION_STATIC, PhysicsWorld
-from flint.sketch._scatter_sampler import sample_surface_scatter
+from flint.procedural._scatter_sampler import sample_surface_scatter
 
 # Constraint Kinds
 comptime CONSTRAINT_ON_TOP_OF: Int = 1

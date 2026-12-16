@@ -5749,6 +5749,7 @@ def _cmd_meshqa(argv: Sequence[str]) -> int:
         tool_src_name="meshqa_tool.mojo",
         bin_name="flint-meshqa",
         dep_sources=(
+            ROOT / "src" / "flint" / "assets" / "mcp_auth.mojo",
             ROOT / "src" / "flint" / "devtools" / "mcp_auth.mojo",
             ROOT / "src" / "flint" / "procedural" / "mesh_quality.mojo",
             ROOT / "src" / "flint" / "studio" / "expert_prompts.mojo",
@@ -6059,6 +6060,8 @@ def _cmd_city(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "assets" / "mesh_builder.mojo",
             ROOT / "src" / "flint" / "assets" / "model.mojo",
             ROOT / "src" / "flint" / "assets" / "manifest.mojo",
+            ROOT / "src" / "flint" / "assets" / "media_enc.mojo",
+            ROOT / "src" / "flint" / "core" / "safe_fs.mojo",
             ROOT / "src" / "flint" / "devtools" / "safe_fs.mojo",
             ROOT / "src" / "flint" / "platform" / "os.mojo",
             ROOT / "src" / "flint" / "procedural" / "urban_twilight.mojo",

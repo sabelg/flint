@@ -16,7 +16,7 @@ from std.math import abs, isfinite, max, min
 from flint.assets.json import parse_json
 from flint.core.cvars import CVarRegistry
 from flint.input.input_map import InputMap
-from flint.platform.speech import SPEECH_PRIO_HIGH, SPEECH_PRIO_NORMAL, SpeechQueue
+from flint.audio.speech import SPEECH_PRIO_HIGH, SPEECH_PRIO_NORMAL, SpeechQueue
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
     RichLayout,

@@ -12,7 +12,7 @@ from std.math import floor, isfinite, max, min
 from std.memory import bitcast
 from std.utils import StaticTuple
 from flint.core.math import Vec3
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.render.spirv import (
     AaaSpirvModule,
     IMAGE_FORMAT_RGBA16F,

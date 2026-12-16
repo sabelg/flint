@@ -28,7 +28,7 @@ from flint.render.aaa_foliage_field import (
     TrampleStamp,
     WindFieldState,
 )
-from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
+from flint.ui.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
 from flint.platform.os import close_fd, env_value, get_time, last_errno, read_bytes
 from flint.render.aaa_ibl import BakedIblEnvironment

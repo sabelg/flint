@@ -2,7 +2,7 @@
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import JSON_OBJECT, json_quote, json_text
 from flint.assets.webp import is_webp_magic
-from flint.devtools.safe_fs import SAFE_FS_OK, read_confined_regular, resolve_confined_path
+from flint.core.safe_fs import SAFE_FS_OK, read_confined_regular, resolve_confined_path
 from flint.platform.os import parent_directory
 
 

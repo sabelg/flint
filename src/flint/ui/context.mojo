@@ -26,7 +26,7 @@ from flint.platform.input import (
     PAD_AXIS_LEFT_Y,
     POINTER_OUTSIDE,
 )
-from flint.platform.speech import (
+from flint.audio.speech import (
     A11Y_ROLE_BUTTON,
     A11Y_ROLE_CHECKBOX,
     A11Y_ROLE_SLIDER,

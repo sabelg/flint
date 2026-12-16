@@ -110,7 +110,7 @@ from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.net.ws_transport import WebBridgeGateway, WsTransport
 from flint.assets.json import parse_json
 from flint.platform.input import InputState, PAD_A, PAD_B, PAD_X, PAD_Y
-from flint.platform.speech import SpeechQueue
+from flint.audio.speech import SpeechQueue
 from flint.render.render_world import RenderWorld
 from flint.scene.sequencer import (
     SEQ_TRACK_CAMERA_CUT,

@@ -8,7 +8,7 @@ from std.math import isfinite
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.core.math import Vec3
-from flint.devtools.tweaks import (
+from flint.ui.tweaks import (
     TWEAK_ACTION,
     TWEAK_CHOICE,
     TWEAK_INTEGER,

@@ -235,7 +235,7 @@ from flint.input.evdev import (
     EVDEV_COMPANION_MOTION,
     EVDEV_COMPANION_TOUCHPAD,
 )
-from flint.platform.speech import (
+from flint.audio.speech import (
     SpeechQueue,
     SpeechQueueResource,
     narrate_ui_focus,

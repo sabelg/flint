@@ -137,7 +137,7 @@ from flint.audio.plugin import (
     evaluate_physics_occlusion,
     resample_voice_pcm,
 )
-from flint.platform.speech import SpeechQueueResource
+from flint.audio.speech import SpeechQueueResource
 from flint.audio.server import (
     ACMD_REGISTER_FOLEY_ASSET,
     AUDIO_BACKEND_AAUDIO,

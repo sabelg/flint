@@ -174,7 +174,7 @@ from flint.platform.ios_window import (
 )
 from flint.platform.macos_window import AppleGameControllerHub, CocoaWindow
 from flint.input.evdev import EvdevGamepad, EvdevHub
-from flint.platform.speech import SpeechQueueResource
+from flint.audio.speech import SpeechQueueResource
 from flint.platform.traits import (
     AUDIO_INTERRUPTION_BEGAN,
     AUDIO_INTERRUPTION_ENDED,

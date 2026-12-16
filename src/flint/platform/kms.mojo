@@ -53,7 +53,7 @@ from flint.platform.traits import (
     LIFECYCLE_SURFACE_LOST,
     LIFECYCLE_SURFACE_RESTORED,
 )
-from flint.input.evdev import EvdevHub
+from flint.platform.evdev import EvdevHub
 from flint.platform.os import set_signal_action, open_path_fd, env_value, env_flag, close_fd, get_time, list_directory, last_errno
 from flint.platform.wayland import evdev_key
 from flint.platform.logind import (

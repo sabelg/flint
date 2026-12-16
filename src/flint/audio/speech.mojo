@@ -1,4 +1,4 @@
-"""Engine-Generic Synchronous Speech & Giant-Robot AI OS DSP Synthesizer (`flint.platform.speech`).
+"""Engine-Generic Synchronous Speech & Giant-Robot AI OS DSP Synthesizer (`flint.audio.speech`).
 
 Synthesizes intelligible spoken tactical guidance into 48 kHz Stereo `WavClip`s:
   1. Renders dry 24 kHz speech with one of two backends:
@@ -57,7 +57,7 @@ from flint.audio.formant_tts.api import FormantTTS, FORMANT_TTS_SAMPLE_RATE
 from flint.audio.formant_tts.voices import formant_voice, FV_DEFAULT
 from flint.audio.server import AudioServer, SoundHandle, BUS_VOICE
 from flint.core.serial import fnv64
-from flint.ecs.world import Resource
+from flint.core.resource import Resource
 
 comptime KOKORO_SAMPLE_RATE: Int = 24000
 comptime KOKORO_STYLE_DIM: Int = 256

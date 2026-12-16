@@ -2,7 +2,7 @@
 from std.math import abs, isfinite, max, min, sin
 from flint.assets.json import JsonDocument, parse_json
 from flint.core.math import Vec3
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.platform.os import read_bytes, write_bytes
 from flint.render.aaa_visbuffer import (
     AAA_BACKGROUND_WORD, AAA_INSTANCE_WORDS, AAA_MAX_BINDLESS, AAA_PUSH_WORDS, BIND_AAA_BINDLESS_TEX, BIND_AAA_CLUSTERS,

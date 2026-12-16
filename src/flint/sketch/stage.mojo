@@ -120,7 +120,7 @@ from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.core.serial import BlobWriter, fnv64
-from flint.devtools.tweaks import (
+from flint.ui.tweaks import (
     TWEAK_ACTION,
     TWEAK_CHOICE,
     TWEAK_INTEGER,

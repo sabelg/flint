@@ -19,7 +19,7 @@ from flint.core.lz4 import hash_list
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.model import NativeMesh
 from flint.assets.json import JsonDocument, parse_json
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.nav.navmesh import NavMesh, NavMeshConfig
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.shapes_v5 import CompoundShape, HeightfieldCollider

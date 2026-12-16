@@ -71,7 +71,7 @@ from flint.audio.server import (
 from flint.ml.kokoro import KokoroTTS
 from flint.ml.phonemize import G2P
 from flint.platform.os import file_size
-from flint.platform.speech import SpeechQueueResource, register_neural_tts_provider
+from flint.audio.speech import SpeechQueueResource, register_neural_tts_provider
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc

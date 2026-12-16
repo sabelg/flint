@@ -19,7 +19,7 @@ from flint.audio.formant_tts.voices import (
     voice_eq,
 )
 from flint.audio.formant_tts.synth import KlattTrack, P_F0, P_AV
-from flint.platform.speech import (
+from flint.audio.speech import (
     synth_ai_copilot_clip,
     synth_radio_comms_clip,
     VOICE_AI_OS,

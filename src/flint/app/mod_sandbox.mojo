@@ -31,7 +31,7 @@ from flint.core.detmath import (
 )
 from flint.assets.cooker_v2 import sha256_bytes
 from flint.core.schema import POD_FIELD_F32, POD_FIELD_INT, PodComponentSchema
-from flint.devtools.mcp_auth import ct_equal_hex, hmac_sha256_hex
+from flint.assets.mcp_auth import ct_equal_hex, hmac_sha256_hex
 from flint.ecs.world import Entity, NULL_ENTITY, STORAGE_SPARSE, World
 from flint.net.kex import (
     ed25519_public_key as _kex_ed25519_public_key,

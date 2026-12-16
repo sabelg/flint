@@ -18,7 +18,7 @@ from flint.platform.traits import (
     ThermalPowerState,
     VKB_TYPE_TEXT,
 )
-from flint.input.evdev import EvdevHub
+from flint.platform.evdev import EvdevHub
 from flint.platform.wayland_bridge import WaylandBridge
 from flint.platform.x11 import X11Window
 from flint.platform.xkb import XkbKeymap

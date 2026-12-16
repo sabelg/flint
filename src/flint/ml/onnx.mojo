@@ -17,7 +17,7 @@ from max.gpu import block_idx, global_idx, thread_idx, barrier
 from max.gpu.host import DeviceContext
 from max.gpu.memory import AddressSpace
 from flint.core.jobs import JobPool, default_worker_count, run_parallel_ctx
-from flint.devtools.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_confined_path
+from flint.core.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_confined_path
 from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_bytes
 from flint.platform.vulkan import VulkanGpu
 from std.collections import Optional

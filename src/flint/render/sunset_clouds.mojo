@@ -28,8 +28,7 @@ from flint.procedural.urban_twilight import (
     build_ferris_wheel_mesh,
     extrude_city_buildings_mesh,
 )
-from flint.sketch.stage_capture import write_animated_gif
-from flint.studio.video_render import write_y4m_video
+from flint.assets.media_enc import write_animated_gif, write_y4m_video
 
 
 @fieldwise_init

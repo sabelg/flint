@@ -6,7 +6,7 @@ with zero `libxkbcommon` C dependency, maintains modifier/group state from
 codepoint resolution for `X11Window`.
 """
 from std.collections import Dict, List
-from flint.text.utf8 import encode_codepoint
+from flint.core.utf8 import encode_codepoint
 
 comptime MAX_EVDEV_KEYS: Int = 256
 comptime MAX_XKB_GROUPS: Int = 4

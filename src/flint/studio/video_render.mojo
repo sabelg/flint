@@ -13,6 +13,7 @@ from std.collections import List
 from std.math import exp, floor, isfinite, max, min, sin
 
 from flint.assets.json_write import json_quote
+from flint.assets.media_enc import write_y4m_video
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
 from flint.studio.html_escape import html_escape, script_safe_json
@@ -202,85 +203,6 @@ def _append_str(mut out: List[UInt8], s: String):
     var b = s.as_bytes()
     for i in range(len(b)):
         out.append(b[i])
-
-
-def write_y4m_video(
-    path: String,
-    frames: List[List[UInt32]],
-    width: Int,
-    height: Int,
-    fps: Int = 30,
-) -> Bool:
-    """Writes a standard lossless-container `YUV4MPEG2` (`.y4m` C420jpeg) video stream."""
-    if len(frames) == 0 or width < 2 or height < 2 or fps <= 0:
-        return False
-    # Ensure even dimensions for 4:2:0 chroma subsampling
-    var w = width & (~1)
-    var h = height & (~1)
-    if w <= 0 or h <= 0:
-        return False
-    var min_px = (h - 1) * width + w
-    for fi in range(len(frames)):
-        if len(frames[fi]) < min_px:
-            return False
-    var cw = w // 2
-    var ch = h // 2
-    var frame_bytes = w * h + 2 * cw * ch
-
-    var out = List[UInt8](capacity=64 + len(frames) * (frame_bytes + 8))
-    _append_str(
-        out,
-        "YUV4MPEG2 W" + String(w) + " H" + String(h) + " F" + String(max(1, fps)) + ":1 Ip A1:1 C420jpeg\n",
-    )
-
-    for fi in range(len(frames)):
-        ref px = frames[fi]
-        _append_str(out, "FRAME\n")
-        # Luma Y plane (BT.709 full-range C420jpeg)
-        for y in range(h):
-            var row = y * width
-            for x in range(w):
-                var c = px[row + x]
-                var r = Float32((c >> UInt32(16)) & UInt32(0xFF))
-                var g = Float32((c >> UInt32(8)) & UInt32(0xFF))
-                var b = Float32(c & UInt32(0xFF))
-                var yv = Int(Float32(0.2126) * r + Float32(0.7152) * g + Float32(0.0722) * b + Float32(0.5))
-                out.append(UInt8(max(0, min(255, yv))))
-        # Chroma Cb plane (2x2 box average)
-        for cy in range(ch):
-            var y0 = cy * 2
-            for cx in range(cw):
-                var x0 = cx * 2
-                var sr = Float32(0.0); var sg = Float32(0.0); var sb = Float32(0.0)
-                for dy in range(2):
-                    for dx in range(2):
-                        var c = px[(y0 + dy) * width + (x0 + dx)]
-                        sr += Float32((c >> UInt32(16)) & UInt32(0xFF))
-                        sg += Float32((c >> UInt32(8)) & UInt32(0xFF))
-                        sb += Float32(c & UInt32(0xFF))
-                sr *= Float32(0.25); sg *= Float32(0.25); sb *= Float32(0.25)
-                var cb = Int(Float32(128.0) - Float32(0.1146) * sr - Float32(0.3854) * sg + Float32(0.5000) * sb + Float32(0.5))
-                out.append(UInt8(max(0, min(255, cb))))
-        # Chroma Cr plane (2x2 box average)
-        for cy in range(ch):
-            var y0 = cy * 2
-            for cx in range(cw):
-                var x0 = cx * 2
-                var sr = Float32(0.0); var sg = Float32(0.0); var sb = Float32(0.0)
-                for dy in range(2):
-                    for dx in range(2):
-                        var c = px[(y0 + dy) * width + (x0 + dx)]
-                        sr += Float32((c >> UInt32(16)) & UInt32(0xFF))
-                        sg += Float32((c >> UInt32(8)) & UInt32(0xFF))
-                        sb += Float32(c & UInt32(0xFF))
-                sr *= Float32(0.25); sg *= Float32(0.25); sb *= Float32(0.25)
-                var cr = Int(Float32(128.0) + Float32(0.5000) * sr - Float32(0.4542) * sg - Float32(0.0458) * sb + Float32(0.5))
-                out.append(UInt8(max(0, min(255, cr))))
-
-    var par = parent_directory(path)
-    if par.byte_length() > 0 and par != ".":
-        _ = make_dirs(par)
-    return write_file_durable(path, out)
 
 
 # ---------------------------------------------------------------------------

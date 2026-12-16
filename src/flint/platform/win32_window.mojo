@@ -48,7 +48,7 @@ from flint.platform.traits import (
     VKB_TYPE_TEXT,
 )
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.text.utf8 import REPLACEMENT, decode_utf8, encode_codepoint
+from flint.core.utf8 import REPLACEMENT, decode_utf8, encode_codepoint
 
 comptime IS_WINDOWS: Bool = (
     is_defined["_WIN32"]()

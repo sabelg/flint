@@ -15,7 +15,7 @@ from std.time import perf_counter_ns
 from std.testing import assert_true, assert_equal
 from flint.platform.os import env_now, file_size, make_dirs
 from flint.platform.audio import WavClip
-from flint.platform.speech import (
+from flint.audio.speech import (
     synth_ai_copilot_clip,
     synth_radio_comms_clip,
     active_speech_backend,

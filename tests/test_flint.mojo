@@ -66,7 +66,7 @@ from flint.platform.os import (
     JS_EVENT_BUTTON,
     JS_EVENT_AXIS,
 )
-from flint.platform.speech import (
+from flint.audio.speech import (
     synth_radio_comms_clip,
     VOICE_BRIDGE_FEMALE,
     VOICE_ACE_BARITONE,

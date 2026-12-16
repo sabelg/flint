@@ -7,11 +7,11 @@ GLX, or C/C++ wrapper libraries are linked.
 from std.ffi import external_call
 from flint.platform.input import InputState, layout_shortcut_code
 from flint.platform.traits import WindowBackend
-from flint.input.evdev import EvdevHub
+from flint.platform.evdev import EvdevHub
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.platform.xkb import x11_keysym_to_codepoint
-from flint.text.utf8 import encode_codepoint
+from flint.core.utf8 import encode_codepoint
 from flint.platform.os import env_value, env_now, env_flag, read_bytes, close_fd, get_time
 
 comptime X11_RELEASE_HELD: Int = -1

@@ -53,7 +53,7 @@ from flint.platform.traits import (
     VKB_TYPE_TEXT,
 )
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
-from flint.text.utf8 import decode_utf8, encode_codepoint
+from flint.core.utf8 import decode_utf8, encode_codepoint
 
 # NSEventType constants (AppKit NSEvent.h)
 comptime NS_EVENT_LEFT_MOUSE_DOWN: Int = 1

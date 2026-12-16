@@ -28,7 +28,7 @@ from flint.assets.jpeg import decode_jpeg
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.ml.gpu import FP, _dptr, max_stream_handle
 from flint.platform.os import read_bytes
 from flint.procedural.textures import (

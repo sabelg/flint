@@ -49,7 +49,7 @@ from flint.core.console import register_builtin_console_commands
 from flint.core.cvars import CVAR_FLAG_USER_SETTING, CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
-from flint.devtools.overlays import (
+from flint.ui.overlays import (
     FlintDevOverlays,
     KEY_LEFT_CTRL,
     KEY_LEFT_SUPER,
@@ -57,7 +57,7 @@ from flint.devtools.overlays import (
     KEY_RIGHT_SUPER,
     KEY_V,
 )
-from flint.devtools.tweaks import TweakPanel
+from flint.ui.tweaks import TweakPanel
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.gameplay.inventory_save import register_gameplay_codecs
 from flint.gameplay.plugin import GameplayPlugin
@@ -95,7 +95,7 @@ from flint.ui.theme import (
     TYPE_SECTION_PX,
     TYPE_TITLE_PX,
 )
-from flint.platform.speech import SpeechQueueResource, narrate_ui_focus
+from flint.audio.speech import SpeechQueueResource, narrate_ui_focus
 from flint.platform.traits import (
     AUDIO_INTERRUPTION_BEGAN,
     AUDIO_INTERRUPTION_ENDED,
