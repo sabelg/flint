@@ -1429,10 +1429,12 @@ struct ParallelCommands(Movable):
         self.lanes = List[CommandLane](capacity=n)
         for lane in range(n):
             self.lanes.append(CommandLane(lane))
-        self._lock_cap = n
         self._lock_buf = external_call["aligned_alloc", Int](64, n * 64)
         if self._lock_buf != 0:
             _ = external_call["memset", Int](self._lock_buf, Int32(0), n * 64)
+            self._lock_cap = n
+        else:
+            self._lock_cap = 0
 
     def __deinit__(deinit self):
         if self._lock_buf != 0:
@@ -1443,20 +1445,22 @@ struct ParallelCommands(Movable):
         return len(self.lanes)
 
     def ensure_lanes(mut self, min_lanes: Int):
-        """Grows command lanes to at least `min_lanes` before a parallel wave (never drops pending commands)."""
+        """Grows command lanes to at least `min_lanes` before a parallel wave (never drops pending commands
+        and never lets `len(self.lanes)` exceed `self._lock_cap` on allocation failure)."""
         var target = max(MAX_COMMAND_LANES, min_lanes)
         if target <= len(self.lanes):
             return
-        for lane in range(len(self.lanes), target):
-            self.lanes.append(CommandLane(lane))
         if target > self._lock_cap:
             var new_buf = external_call["aligned_alloc", Int](64, target * 64)
-            if new_buf != 0:
-                _ = external_call["memset", Int](new_buf, Int32(0), target * 64)
-                if self._lock_buf != 0:
-                    external_call["free", NoneType](self._lock_buf)
-                self._lock_buf = new_buf
-                self._lock_cap = target
+            if new_buf == 0:
+                return
+            _ = external_call["memset", Int](new_buf, Int32(0), target * 64)
+            if self._lock_buf != 0:
+                external_call["free", NoneType](self._lock_buf)
+            self._lock_buf = new_buf
+            self._lock_cap = target
+        for lane in range(len(self.lanes), target):
+            self.lanes.append(CommandLane(lane))
 
     @always_inline
     def _lock_lane(self, lane: Int):
@@ -3303,21 +3307,74 @@ struct World(Movable):
             self._rel_by_target[t_bits] = tl^
         return True
 
-    def remove_relation(mut self, source: Entity, relation_id: UInt64, target: Entity) -> Bool:
-        """Removes the `(source, relation_id, target)` relation edge if present."""
-        var s_bits = source.to_bits()
-        var s_opt = self._rel_by_source.get(s_bits)
-        if not s_opt:
-            return False
-        var removed = False
-        ref lst = s_opt.value()
+    @staticmethod
+    def _rel_idx_remove(mut map: Dict[UInt64, List[Int]], key: UInt64, edge_idx: Int):
+        var opt = map.get(key)
+        if not opt:
+            return
+        var lst = opt.value().copy()
+        var kept = List[Int](capacity=len(lst))
         for i in range(len(lst)):
-            var ei = lst[i]
-            if ei >= 0 and ei < len(self._rel_edges):
-                ref edge = self._rel_edges[ei]
-                if edge.alive and edge.relation_id == relation_id and edge.target == target:
-                    edge.alive = False
-                    removed = True
+            if lst[i] != edge_idx:
+                kept.append(lst[i])
+        if len(kept) == 0:
+            _ = map.pop(key, List[Int]())
+        else:
+            map[key] = kept^
+
+    @staticmethod
+    def _rel_idx_replace(mut map: Dict[UInt64, List[Int]], key: UInt64, old_idx: Int, new_idx: Int):
+        var opt = map.get(key)
+        if not opt:
+            return
+        var lst = opt.value().copy()
+        var changed = False
+        for i in range(len(lst)):
+            if lst[i] == old_idx:
+                lst[i] = new_idx
+                changed = True
+        if changed:
+            map[key] = lst^
+
+    def _remove_rel_edge_at(mut self, ei: Int):
+        """Swap-pops relation edge `ei` out of `_rel_edges` and updates both adjacency indexes
+        so zero dead tombstones accumulate in `_rel_edges`, `_rel_by_source`, or `_rel_by_target`."""
+        var n = len(self._rel_edges)
+        if ei < 0 or ei >= n:
+            return
+        var dead = self._rel_edges[ei]
+        Self._rel_idx_remove(self._rel_by_source, dead.source.to_bits(), ei)
+        Self._rel_idx_remove(self._rel_by_target, dead.target.to_bits(), ei)
+        var last = n - 1
+        if ei < last:
+            var moved = self._rel_edges.pop()
+            self._rel_edges[ei] = moved
+            Self._rel_idx_replace(self._rel_by_source, moved.source.to_bits(), last, ei)
+            Self._rel_idx_replace(self._rel_by_target, moved.target.to_bits(), last, ei)
+        else:
+            _ = self._rel_edges.pop()
+
+    def remove_relation(mut self, source: Entity, relation_id: UInt64, target: Entity) -> Bool:
+        """Removes the `(source, relation_id, target)` relation edge if present and compacts storage."""
+        var s_bits = source.to_bits()
+        var removed = False
+        while True:
+            var s_opt = self._rel_by_source.get(s_bits)
+            if not s_opt:
+                break
+            var match_ei = -1
+            ref lst = s_opt.value()
+            for i in range(len(lst)):
+                var ei = lst[i]
+                if ei >= 0 and ei < len(self._rel_edges):
+                    ref edge = self._rel_edges[ei]
+                    if edge.alive and edge.relation_id == relation_id and edge.target == target:
+                        match_ei = ei
+                        break
+            if match_ei < 0:
+                break
+            self._remove_rel_edge_at(match_ei)
+            removed = True
         return removed
 
     def has_relation(self, source: Entity, relation_id: UInt64, target: Entity) -> Bool:
@@ -3372,26 +3429,27 @@ struct World(Movable):
     def _collect_and_detach_relations_on_despawn(mut self, entity: Entity) -> List[Entity]:
         var cascade = List[Entity]()
         var e_bits = entity.to_bits()
-        var t_opt = self._rel_by_target.get(e_bits)
-        if t_opt:
-            var t_list = t_opt.value().copy()
-            for i in range(len(t_list)):
-                var ei = t_list[i]
-                if ei >= 0 and ei < len(self._rel_edges):
-                    ref edge = self._rel_edges[ei]
-                    if edge.alive:
-                        if edge.cascade_despawn and edge.source != entity:
-                            cascade.append(edge.source)
-                        edge.alive = False
-            _ = self._rel_by_target.pop(e_bits, List[Int]())
-        var s_opt = self._rel_by_source.get(e_bits)
-        if s_opt:
-            var s_list = s_opt.value().copy()
-            for i in range(len(s_list)):
-                var ei = s_list[i]
-                if ei >= 0 and ei < len(self._rel_edges):
-                    self._rel_edges[ei].alive = False
-            _ = self._rel_by_source.pop(e_bits, List[Int]())
+        while True:
+            var t_opt = self._rel_by_target.get(e_bits)
+            if not t_opt or len(t_opt.value()) == 0:
+                break
+            var ei = t_opt.value()[len(t_opt.value()) - 1]
+            if ei >= 0 and ei < len(self._rel_edges):
+                var edge = self._rel_edges[ei]
+                if edge.alive and edge.cascade_despawn and edge.source != entity:
+                    cascade.append(edge.source)
+                self._remove_rel_edge_at(ei)
+            else:
+                Self._rel_idx_remove(self._rel_by_target, e_bits, ei)
+        while True:
+            var s_opt = self._rel_by_source.get(e_bits)
+            if not s_opt or len(s_opt.value()) == 0:
+                break
+            var ei = s_opt.value()[len(s_opt.value()) - 1]
+            if ei >= 0 and ei < len(self._rel_edges):
+                self._remove_rel_edge_at(ei)
+            else:
+                Self._rel_idx_remove(self._rel_by_source, e_bits, ei)
         return cascade^
 
     @always_inline
@@ -4647,9 +4705,17 @@ struct World(Movable):
         out._on_add_hooks = self._on_add_hooks.copy()
         out._on_add_tids = self._on_add_tids.copy()
         out._on_add_keys = self._on_add_keys.copy()
+        out._on_replace_hooks = self._on_replace_hooks.copy()
+        out._on_replace_tids = self._on_replace_tids.copy()
+        out._on_replace_keys = self._on_replace_keys.copy()
         out._on_remove_hooks = self._on_remove_hooks.copy()
         out._on_remove_tids = self._on_remove_tids.copy()
         out._on_remove_keys = self._on_remove_keys.copy()
+        out._entity_remappers = self._entity_remappers.copy()
+        out._rel_edges = self._rel_edges.copy()
+        out._rel_by_source = self._rel_by_source.copy()
+        out._rel_by_target = self._rel_by_target.copy()
+        out._active_cmd_lane = self._active_cmd_lane
         out.archetypes.clear()
         for a in range(len(self.archetypes)):
             ref src = self.archetypes[a]

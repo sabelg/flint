@@ -1927,6 +1927,11 @@ struct PhysicsWorld(Resource, Movable):
     var _bp_cache_hi: List[Vec3]
     var _bp_cache_pos: List[Vec3]
     var _bp_cache_rot: List[Quat]
+    var _bp_cache_shape: List[Int]
+    var _bp_cache_shape_idx: List[Int]
+    var _bp_cache_half_extents: List[Vec3]
+    var _bp_cache_radius: List[Float32]
+    var _bp_cache_half_height: List[Float32]
     var _bp_cache_valid: List[Bool]
     var _bp_cache_hits: Int
 
@@ -2029,6 +2034,11 @@ struct PhysicsWorld(Resource, Movable):
         self._bp_cache_hi = List[Vec3]()
         self._bp_cache_pos = List[Vec3]()
         self._bp_cache_rot = List[Quat]()
+        self._bp_cache_shape = List[Int]()
+        self._bp_cache_shape_idx = List[Int]()
+        self._bp_cache_half_extents = List[Vec3]()
+        self._bp_cache_radius = List[Float32]()
+        self._bp_cache_half_height = List[Float32]()
         self._bp_cache_valid = List[Bool]()
         self._bp_cache_hits = 0
 
@@ -2064,14 +2074,21 @@ struct PhysicsWorld(Resource, Movable):
             self._body_batch_dirty = False
             self.rebuild_broadphase()
 
+    def invalidate_bp_cache(mut self, slot: Int = -1):
+        """Invalidates cached broadphase AABBs for one body slot or all bodies (`slot < 0`)."""
+        if slot < 0:
+            self._bp_cache_valid.clear()
+        elif slot < len(self._bp_cache_valid):
+            self._bp_cache_valid[slot] = False
+
     def rebuild_broadphase(mut self):
         """Rebuilds sole unified `split_broadphase` static/dynamic 8-wide SAH BVH over all active bodies."""
+        self._bp_cache_valid.clear()
         if self._body_batch_depth > 0:
             self._body_batch_dirty = True
             return
         self._bp_topology_dirty = False
         self._bp_refit_ticks = 0
-        self._bp_cache_valid.clear()
         var n_rows = len(self.bodies)
         for r in range(n_rows):
             ref b = self.bodies[r]
@@ -2178,6 +2195,7 @@ struct PhysicsWorld(Resource, Movable):
             _ = self.bodies.pop()
             if last < len(self.islands.label):
                 _ = self.islands.label.pop()
+        self.invalidate_bp_cache()
         self._island_index_dirty = True
         self._bp_topology_dirty = True
         self.rebuild_broadphase()
@@ -2190,7 +2208,51 @@ struct PhysicsWorld(Resource, Movable):
             self.islands.set_single(slot, self.bodies[slot].id)
         else:
             self.islands.drop(slot)
+        self.invalidate_bp_cache(slot)
         self._island_index_dirty = True
+        self._bp_topology_dirty = True
+        self.rebuild_broadphase()
+
+    def set_body_half_extents(mut self, slot: Int, half_extents: Vec3):
+        """Resizes a box body's half-extents and invalidates its cached broadphase AABB."""
+        if slot < 0 or slot >= len(self.bodies):
+            return
+        var he = Vec3(
+            max(Float32(0.01), half_extents.x) if isfinite(half_extents.x) else Float32(0.5),
+            max(Float32(0.01), half_extents.y) if isfinite(half_extents.y) else Float32(0.5),
+            max(Float32(0.01), half_extents.z) if isfinite(half_extents.z) else Float32(0.5),
+        )
+        self.bodies[slot].half_extents = he
+        var raw_rad = he.length()
+        self.bodies[slot].radius = raw_rad if isfinite(raw_rad) else Float32(1.0)
+        self.invalidate_bp_cache(slot)
+        self._bp_topology_dirty = True
+        self.rebuild_broadphase()
+
+    def set_body_radius(mut self, slot: Int, radius: Float32):
+        """Resizes a sphere/capsule body's radius and invalidates its cached broadphase AABB."""
+        if slot < 0 or slot >= len(self.bodies):
+            return
+        var safe_r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+        self.bodies[slot].radius = safe_r
+        if self.bodies[slot].shape == BODY_SHAPE_SPHERE:
+            self.bodies[slot].half_extents = Vec3(safe_r, safe_r, safe_r)
+        elif self.bodies[slot].shape == BODY_SHAPE_CAPSULE:
+            self.bodies[slot].half_extents = Vec3(safe_r, self.bodies[slot].half_height + safe_r, safe_r)
+        self.invalidate_bp_cache(slot)
+        self._bp_topology_dirty = True
+        self.rebuild_broadphase()
+
+    def set_body_capsule_size(mut self, slot: Int, radius: Float32, half_height: Float32):
+        """Resizes a capsule body's `(radius, half_height)` and invalidates its cached broadphase AABB."""
+        if slot < 0 or slot >= len(self.bodies):
+            return
+        var safe_r = max(Float32(0.01), radius) if isfinite(radius) else Float32(0.5)
+        var safe_hh = max(Float32(0.0), half_height) if isfinite(half_height) else Float32(0.5)
+        self.bodies[slot].radius = safe_r
+        self.bodies[slot].half_height = safe_hh
+        self.bodies[slot].half_extents = Vec3(safe_r, safe_hh + safe_r, safe_r)
+        self.invalidate_bp_cache(slot)
         self._bp_topology_dirty = True
         self.rebuild_broadphase()
 
@@ -5327,8 +5389,9 @@ struct PhysicsWorld(Resource, Movable):
         max_dist: Float32 = 1.0e6,
         filter: CollisionFilter = CollisionFilter(CAT_ALL, CAT_ALL, 0),
         ignore_body_id: Int = -1,
+        static_only: Bool = False,
     ) -> SceneCastHit:
-        """O(log N) SIMD8 near-t ordered raycast across all active world colliders."""
+        """O(log N) SIMD8 near-t ordered raycast across active world colliders (or static-only when `static_only=True`)."""
         var best = SceneCastHit()
         if (
             not isfinite(max_dist)
@@ -5350,6 +5413,8 @@ struct PhysicsWorld(Resource, Movable):
                 ref b = self.bodies[r]
                 if not b.active or b.id == ignore_body_id or not filter.touches(b.filter):
                     continue
+                if static_only and not (b.is_static and b.motion_mode == BODY_MOTION_STATIC):
+                    continue
                 var h = self._raycast_single_body(r, origin, ndir, best.distance)
                 if h.hit and (h.distance < best.distance or (h.distance == best.distance and h.body_id < best.body_id)):
                     best = h
@@ -5368,7 +5433,8 @@ struct PhysicsWorld(Resource, Movable):
         var child_idx = Array[Int32, LANES](fill=0)
         var child_t = Array[Float32, LANES](fill=0.0)
 
-        for layer in range(2):
+        var max_layers = 1 if static_only else 2
+        for layer in range(max_layers):
             ref layer_nodes = self.split_broadphase.static_nodes8 if layer == 0 else self.split_broadphase.dynamic_nodes8
             if len(layer_nodes) == 0:
                 continue
@@ -5412,7 +5478,12 @@ struct PhysicsWorld(Resource, Movable):
                             var slot = -ch - 1
                             if slot >= 0 and slot < len(self.bodies):
                                 ref b = self.bodies[slot]
-                                if b.active and b.id != ignore_body_id and filter.touches(b.filter):
+                                if (
+                                    b.active
+                                    and b.id != ignore_body_id
+                                    and filter.touches(b.filter)
+                                    and (not static_only or (b.is_static and b.motion_mode == BODY_MOTION_STATIC))
+                                ):
                                     var h = self._raycast_single_body(slot, origin, ndir, best.distance)
                                     if h.hit and (
                                         h.distance < best.distance
@@ -8209,6 +8280,11 @@ struct PhysicsWorld(Resource, Movable):
             self._bp_cache_hi.resize(n_rows, Vec3())
             self._bp_cache_pos.resize(n_rows, Vec3())
             self._bp_cache_rot.resize(n_rows, Quat())
+            self._bp_cache_shape.resize(n_rows, -1)
+            self._bp_cache_shape_idx.resize(n_rows, -1)
+            self._bp_cache_half_extents.resize(n_rows, Vec3())
+            self._bp_cache_radius.resize(n_rows, Float32(0.0))
+            self._bp_cache_half_height.resize(n_rows, Float32(0.0))
             self._bp_cache_valid.resize(n_rows, False)
         var bp_in = BroadphaseInput()
         swap(bp_in, self._bp_in)
@@ -8238,6 +8314,13 @@ struct PhysicsWorld(Resource, Movable):
                 and self._bp_cache_rot[i].y == b.rot.y
                 and self._bp_cache_rot[i].z == b.rot.z
                 and self._bp_cache_rot[i].w == b.rot.w
+                and self._bp_cache_shape[i] == b.shape
+                and self._bp_cache_shape_idx[i] == b.shape_index
+                and self._bp_cache_half_extents[i].x == b.half_extents.x
+                and self._bp_cache_half_extents[i].y == b.half_extents.y
+                and self._bp_cache_half_extents[i].z == b.half_extents.z
+                and self._bp_cache_radius[i] == b.radius
+                and self._bp_cache_half_height[i] == b.half_height
             )
             if cached_same:
                 lo = self._bp_cache_lo[i]
@@ -8251,6 +8334,11 @@ struct PhysicsWorld(Resource, Movable):
                 self._bp_cache_hi[i] = hi
                 self._bp_cache_pos[i] = b.pos
                 self._bp_cache_rot[i] = b.rot
+                self._bp_cache_shape[i] = b.shape
+                self._bp_cache_shape_idx[i] = b.shape_index
+                self._bp_cache_half_extents[i] = b.half_extents
+                self._bp_cache_radius[i] = b.radius
+                self._bp_cache_half_height[i] = b.half_height
                 self._bp_cache_valid[i] = True
             if is_moving:
                 var v_pred = b.linear_vel
@@ -10061,21 +10149,22 @@ struct PhysicsWorld(Resource, Movable):
 
         # 13. ShallowWaterGrid + TriggerVolume motion_mode (WORLD_BLOB_VERSION >= 10)
         w.boolean(self.shallow_water_enabled)
-        w.integer(self.shallow_water.nx)
-        w.integer(self.shallow_water.nz)
-        w.f32(self.shallow_water.cell_size)
-        w.f32(self.shallow_water.origin_x)
-        w.f32(self.shallow_water.origin_z)
-        w.f32(self.shallow_water.base_level)
-        w.f32(self.shallow_water.gravity)
-        w.f32(self.shallow_water.damping)
-        w.integer(self.shallow_water.steps_run)
-        var sw_cells = self.shallow_water.nx * self.shallow_water.nz
-        for ci in range(sw_cells):
-            w.f32(self.shallow_water.bed[ci] if ci < len(self.shallow_water.bed) else Float32(0.0))
-            w.f32(self.shallow_water.depth[ci] if ci < len(self.shallow_water.depth) else Float32(0.0))
-            w.f32(self.shallow_water.vel_x[ci] if ci < len(self.shallow_water.vel_x) else Float32(0.0))
-            w.f32(self.shallow_water.vel_z[ci] if ci < len(self.shallow_water.vel_z) else Float32(0.0))
+        if self.shallow_water_enabled:
+            w.integer(self.shallow_water.nx)
+            w.integer(self.shallow_water.nz)
+            w.f32(self.shallow_water.cell_size)
+            w.f32(self.shallow_water.origin_x)
+            w.f32(self.shallow_water.origin_z)
+            w.f32(self.shallow_water.base_level)
+            w.f32(self.shallow_water.gravity)
+            w.f32(self.shallow_water.damping)
+            w.integer(self.shallow_water.steps_run)
+            var sw_cells = self.shallow_water.nx * self.shallow_water.nz
+            for ci in range(sw_cells):
+                w.f32(self.shallow_water.bed[ci] if ci < len(self.shallow_water.bed) else Float32(0.0))
+                w.f32(self.shallow_water.depth[ci] if ci < len(self.shallow_water.depth) else Float32(0.0))
+                w.f32(self.shallow_water.vel_x[ci] if ci < len(self.shallow_water.vel_x) else Float32(0.0))
+                w.f32(self.shallow_water.vel_z[ci] if ci < len(self.shallow_water.vel_z) else Float32(0.0))
         w.integer(len(self.triggers))
         for ti in range(len(self.triggers)):
             w.u8(self.triggers[ti].motion_mode)
@@ -10461,31 +10550,34 @@ struct PhysicsWorld(Resource, Movable):
 
         if ver >= 10:
             self.shallow_water_enabled = r.boolean()
-            var sw_nx = r.integer()
-            var sw_nz = r.integer()
-            var sw_cs = r.f32()
-            var sw_ox = r.f32()
-            var sw_oz = r.f32()
-            var sw_bl = r.f32()
-            var sw_grav = r.f32()
-            var sw_damp = r.f32()
-            var sw_steps = r.integer()
-            if r.failed or sw_nx < 4 or sw_nz < 4 or sw_nx * sw_nz > (1 << 20):
-                raise Error("physics world blob: invalid shallow_water grid dimensions")
-            var sw_grid = ShallowWaterGrid(sw_nx, sw_nz, sw_cs, sw_ox, sw_oz, sw_bl)
-            sw_grid.gravity = sw_grav
-            sw_grid.damping = sw_damp
-            sw_grid.steps_run = sw_steps
-            var sw_cells = sw_nx * sw_nz
-            if sw_cells > max(0, r.limit() - r.offset) // 16:
-                raise Error("physics world blob: truncated shallow_water cells")
-            for ci in range(sw_cells):
-                sw_grid.bed[ci] = r.f32()
-                sw_grid.depth[ci] = r.f32()
-                sw_grid.vel_x[ci] = r.f32()
-                sw_grid.vel_z[ci] = r.f32()
-            sw_grid.gpu_dirty = True
-            self.shallow_water = sw_grid^
+            if self.shallow_water_enabled:
+                var sw_nx = r.integer()
+                var sw_nz = r.integer()
+                var sw_cs = r.f32()
+                var sw_ox = r.f32()
+                var sw_oz = r.f32()
+                var sw_bl = r.f32()
+                var sw_grav = r.f32()
+                var sw_damp = r.f32()
+                var sw_steps = r.integer()
+                if r.failed or sw_nx < 4 or sw_nz < 4 or sw_nx * sw_nz > (1 << 20):
+                    raise Error("physics world blob: invalid shallow_water grid dimensions")
+                var sw_grid = ShallowWaterGrid(sw_nx, sw_nz, sw_cs, sw_ox, sw_oz, sw_bl)
+                sw_grid.gravity = sw_grav
+                sw_grid.damping = sw_damp
+                sw_grid.steps_run = sw_steps
+                var sw_cells = sw_nx * sw_nz
+                if sw_cells > max(0, r.limit() - r.offset) // 16:
+                    raise Error("physics world blob: truncated shallow_water cells")
+                for ci in range(sw_cells):
+                    sw_grid.bed[ci] = r.f32()
+                    sw_grid.depth[ci] = r.f32()
+                    sw_grid.vel_x[ci] = r.f32()
+                    sw_grid.vel_z[ci] = r.f32()
+                sw_grid.gpu_dirty = True
+                self.shallow_water = sw_grid^
+            else:
+                self.shallow_water = ShallowWaterGrid(16, 16, 1.0, -8.0, -8.0, 0.0, 3.0)
             var n_tm_modes = r.integer()
             if r.failed or n_tm_modes < 0 or n_tm_modes != len(self.triggers):
                 raise Error("physics world blob: invalid trigger motion_mode count")
@@ -10496,6 +10588,7 @@ struct PhysicsWorld(Resource, Movable):
 
         r.leave()
 
+        self.invalidate_bp_cache()
         self._rebuild_id_to_slot()
         self.rebuild_broadphase()
 

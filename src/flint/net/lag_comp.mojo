@@ -233,14 +233,15 @@ comptime StaticMeshRaycastFn = def(Int, Vec3, Vec3, Float32) thin -> Tuple[Bool,
 def physics_world_static_raycast_cb(
     pw_addr: Int, origin: Vec3, ndir: Vec3, max_dist: Float32
 ) -> Tuple[Bool, Float32, Vec3]:
-    """Built-in exact static collider/mesh raycast callback backed by `PhysicsWorld.raycast`."""
+    """Built-in exact static-only collider/mesh raycast callback backed by `PhysicsWorld.raycast(static_only=True)`
+    so dynamic/kinematic teammates standing in front of static cover never mask static wall occlusion."""
     if pw_addr == 0 or max_dist <= Float32(0.0):
         return (False, max_dist, Vec3())
     ref pw = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=pw_addr)[unsafe_offset=0]
-    var hit = pw.raycast(origin, ndir, max_dist)
+    var hit = pw.raycast(origin, ndir, max_dist, static_only=True)
     if hit.hit and hit.body_slot >= 0 and hit.body_slot < len(pw.bodies):
         ref b = pw.bodies[hit.body_slot]
-        if b.is_static or b.motion_mode == BODY_MOTION_STATIC:
+        if b.is_static and b.motion_mode == BODY_MOTION_STATIC:
             return (True, hit.distance, hit.point)
     return (False, max_dist, Vec3())
 

@@ -10,6 +10,7 @@ Compresses raw Float32 `NativeAnimation` tracks into compact `.flclip` (`FLCL`) 
 from std.collections import List
 from std.math import abs, acos, isfinite, max, min, sqrt
 from flint.assets.model import (
+    INTERP_CUBICSPLINE,
     INTERP_LINEAR,
     INTERP_STEP,
     NativeAnimation,
@@ -116,16 +117,20 @@ def quat_angular_error_deg(a: Quat, b: Quat) -> Float32:
 
 
 struct CompressedTrack(Copyable, Movable):
-    """Single compressed animation channel (`Vec3` range-u16 or `Quat` 48-bit smallest-three)."""
+    """Single compressed animation channel (`Vec3` range-u16, `Quat` 48-bit smallest-three, or morph weights u16)."""
     var node: Int
     var kind: UInt8
     var is_constant: Bool
     var step_interp: Bool
     var min_v: Vec3
     var ext_v: Vec3
+    var morph_count: Int
+    var weight_min: Float32
+    var weight_ext: Float32
     var times_u16: List[UInt16]
     var vec3_u16: List[UInt16]   # 3 * key_count for translation/scale
     var quat_u48: List[UInt64]   # 1 * key_count (lower 48 bits packed) for rotation
+    var weights_u16: List[UInt16]  # morph_count * key_count for morph target weights
 
     def __init__(out self, node: Int = -1, kind: UInt8 = TRACK_KIND_TRANSLATION):
         self.node = node
@@ -134,18 +139,28 @@ struct CompressedTrack(Copyable, Movable):
         self.step_interp = False
         self.min_v = Vec3()
         self.ext_v = Vec3()
+        self.morph_count = 0
+        self.weight_min = Float32(0.0)
+        self.weight_ext = Float32(0.0)
         self.times_u16 = List[UInt16]()
         self.vec3_u16 = List[UInt16]()
         self.quat_u48 = List[UInt64]()
+        self.weights_u16 = List[UInt16]()
 
     def key_count(self) -> Int:
         if self.kind == TRACK_KIND_ROTATION:
             return len(self.quat_u48)
+        if self.kind == TRACK_KIND_WEIGHTS:
+            return len(self.weights_u16) // self.morph_count if self.morph_count > 0 else 0
         return len(self.vec3_u16) // 3
 
     def compressed_byte_size(self) -> Int:
         var hdr = 32
         var keys = self.key_count()
+        if self.kind == TRACK_KIND_WEIGHTS:
+            if self.is_constant:
+                return hdr + self.morph_count * 2
+            return hdr + keys * (2 + self.morph_count * 2)
         if self.is_constant:
             return hdr + 6
         return hdr + keys * 8  # 2B time + 6B payload per key
@@ -168,6 +183,23 @@ struct CompressedTrack(Copyable, Movable):
             return Quat.identity()
         var k = max(0, min(n - 1, key_idx))
         return unpack_quat48(self.quat_u48[k])
+
+    def decode_weights(self, key_idx: Int) -> List[Float32]:
+        var mc = self.morph_count
+        var out = List[Float32](capacity=max(0, mc))
+        if mc <= 0:
+            return out^
+        var n = len(self.weights_u16) // mc
+        if n == 0:
+            for _ in range(mc):
+                out.append(self.weight_min)
+            return out^
+        var k = max(0, min(n - 1, key_idx))
+        var inv = Float32(1.0 / 65535.0)
+        var base = k * mc
+        for j in range(mc):
+            out.append(self.weight_min + Float32(self.weights_u16[base + j]) * inv * self.weight_ext)
+        return out^
 
     def _find_bracket(self, t_norm: Float32) -> Tuple[Int, Int, Float32]:
         var n = len(self.times_u16)
@@ -213,6 +245,21 @@ struct CompressedTrack(Copyable, Movable):
             return a
         var b = self.decode_quat(br[1])
         return a.slerp(b, br[2])
+
+    def sample_weights(self, time_sec: Float32, duration: Float32) -> List[Float32]:
+        if self.is_constant or len(self.times_u16) <= 1:
+            return self.decode_weights(0)
+        var inv_d = Float32(1.0) / max(Float32(1.0e-5), duration)
+        var br = self._find_bracket(time_sec * inv_d)
+        var a = self.decode_weights(br[0])
+        if br[0] == br[1] or br[2] <= Float32(0.0):
+            return a^
+        var b = self.decode_weights(br[1])
+        var alpha = br[2]
+        var n = min(len(a), len(b))
+        for j in range(n):
+            a[j] = a[j] + (b[j] - a[j]) * alpha
+        return a^
 
 
 struct CompressedAnimClip(Copyable, Movable):
@@ -271,6 +318,12 @@ struct CompressedAnimClip(Copyable, Movable):
                     _bw_u16(bw, UInt16(bits & UInt64(0xFFFF)))
                     _bw_u16(bw, UInt16((bits >> UInt64(16)) & UInt64(0xFFFF)))
                     _bw_u16(bw, UInt16((bits >> UInt64(32)) & UInt64(0xFFFF)))
+            elif tr.kind == TRACK_KIND_WEIGHTS:
+                bw.integer(tr.morph_count)
+                bw.f32(tr.weight_min)
+                bw.f32(tr.weight_ext)
+                for k in range(len(tr.weights_u16)):
+                    _bw_u16(bw, tr.weights_u16[k])
             else:
                 for k in range(len(tr.vec3_u16)):
                     _bw_u16(bw, tr.vec3_u16[k])
@@ -320,6 +373,18 @@ struct CompressedAnimClip(Copyable, Movable):
                     var w1 = UInt64(_br_u16(br))
                     var w2 = UInt64(_br_u16(br))
                     tr.quat_u48.append(w0 | (w1 << UInt64(16)) | (w2 << UInt64(32)))
+            elif kind == TRACK_KIND_WEIGHTS:
+                var mc = br.integer()
+                var wmin = br.f32()
+                var wext = br.f32()
+                if br.failed or mc < 0 or mc > 4096 or nk * mc > 4000000:
+                    raise Error("CompressedAnimClip: invalid morph weight track")
+                tr.morph_count = mc
+                tr.weight_min = wmin
+                tr.weight_ext = wext
+                tr.weights_u16 = List[UInt16](capacity=nk * mc)
+                for _ in range(nk * mc):
+                    tr.weights_u16.append(_br_u16(br))
             else:
                 tr.vec3_u16 = List[UInt16](capacity=nk * 3)
                 for _ in range(nk * 3):
@@ -354,6 +419,10 @@ struct CompressedAnimClip(Copyable, Movable):
                     ch.values.append(q.y)
                     ch.values.append(q.z)
                     ch.values.append(q.w)
+                elif tr.kind == TRACK_KIND_WEIGHTS:
+                    var ws = tr.decode_weights(k)
+                    for j in range(len(ws)):
+                        ch.values.append(ws[j])
                 else:
                     var v = tr.decode_vec3(k)
                     ch.values.append(v.x)
@@ -385,23 +454,27 @@ def compress_native_animation(
         ref ch = anim.channels[ci]
         var nk = len(ch.times)
         raw_bytes += nk * 4 + len(ch.values) * 4
-        if nk == 0 or (ch.path != 0 and ch.path != 1 and ch.path != 2):
+        if nk == 0 or (ch.path != 0 and ch.path != 1 and ch.path != 2 and ch.path != 3):
             continue
 
         var tr = CompressedTrack(ch.node, UInt8(ch.path))
         tr.step_interp = ch.step or ch.interp_mode == INTERP_STEP
+        var is_cubic = (not tr.step_interp) and ch.interp_mode == INTERP_CUBICSPLINE
 
         if ch.path == 1:
-            if len(ch.values) < nk * 4:
+            var stride = 12 if is_cubic else 4
+            var val_off = 4 if is_cubic else 0
+            if len(ch.values) < nk * stride:
                 continue
             var qs = List[Quat](capacity=nk)
             for k in range(nk):
+                var b = k * stride + val_off
                 qs.append(
                     Quat(
-                        ch.values[k * 4 + 0],
-                        ch.values[k * 4 + 1],
-                        ch.values[k * 4 + 2],
-                        ch.values[k * 4 + 3],
+                        ch.values[b + 0],
+                        ch.values[b + 1],
+                        ch.values[b + 2],
+                        ch.values[b + 3],
                     ).normalized()
                 )
             # Check constant track
@@ -443,14 +516,87 @@ def compress_native_animation(
                     tr.times_u16.append(_quant_time_u16(ch.times[k], anim.duration))
                     tr.quat_u48.append(pack_quat48(qs[k]))
             clip.tracks.append(tr^)
+        elif ch.path == 3:
+            var mc = ch.components()
+            if mc <= 0:
+                var div = nk * 3 if is_cubic else nk
+                mc = len(ch.values) // max(1, div)
+            if mc <= 0:
+                continue
+            var stride = mc * 3 if is_cubic else mc
+            var val_off = mc if is_cubic else 0
+            if len(ch.values) < nk * stride:
+                continue
+            tr.morph_count = mc
+            var ws = List[Float32](capacity=nk * mc)
+            var w_lo = ch.values[val_off]
+            var w_hi = w_lo
+            for k in range(nk):
+                var b = k * stride + val_off
+                for j in range(mc):
+                    var v = ch.values[b + j]
+                    if not isfinite(v):
+                        v = Float32(0.0)
+                    ws.append(v)
+                    if v < w_lo:
+                        w_lo = v
+                    if v > w_hi:
+                        w_hi = v
+            tr.weight_min = w_lo
+            tr.weight_ext = w_hi - w_lo
+            var all_const = (tr.weight_ext <= pos_tol)
+            if all_const or nk == 1:
+                tr.is_constant = True
+                var inv_w = Float32(65535.0) / tr.weight_ext if tr.weight_ext > Float32(1.0e-8) else Float32(0.0)
+                for j in range(mc):
+                    var q = max(0, min(65535, Int((ws[j] - w_lo) * inv_w + Float32(0.5))))
+                    tr.weights_u16.append(UInt16(q))
+            else:
+                var kept = List[Int](capacity=nk)
+                kept.append(0)
+                var anchor = 0
+                while anchor < nk - 1:
+                    var best_next = anchor + 1
+                    if not tr.step_interp:
+                        var try_hi = anchor + 2
+                        while try_hi < nk:
+                            var ok = True
+                            var dt = max(Float32(1.0e-6), ch.times[try_hi] - ch.times[anchor])
+                            for m in range(anchor + 1, try_hi):
+                                var a = (ch.times[m] - ch.times[anchor]) / dt
+                                for j in range(mc):
+                                    var pred = ws[anchor * mc + j] + (ws[try_hi * mc + j] - ws[anchor * mc + j]) * a
+                                    if abs(pred - ws[m * mc + j]) > pos_tol:
+                                        ok = False
+                                        break
+                                if not ok:
+                                    break
+                            if ok:
+                                best_next = try_hi
+                                try_hi += 1
+                            else:
+                                break
+                    kept.append(best_next)
+                    anchor = best_next
+                var inv_w = Float32(65535.0) / tr.weight_ext if tr.weight_ext > Float32(1.0e-8) else Float32(0.0)
+                for ki in range(len(kept)):
+                    var k = kept[ki]
+                    tr.times_u16.append(_quant_time_u16(ch.times[k], anim.duration))
+                    for j in range(mc):
+                        var q = max(0, min(65535, Int((ws[k * mc + j] - w_lo) * inv_w + Float32(0.5))))
+                        tr.weights_u16.append(UInt16(q))
+            clip.tracks.append(tr^)
         else:
-            if len(ch.values) < nk * 3:
+            var stride = 9 if is_cubic else 3
+            var val_off = 3 if is_cubic else 0
+            if len(ch.values) < nk * stride:
                 continue
             var vs = List[Vec3](capacity=nk)
-            var lo = Vec3(ch.values[0], ch.values[1], ch.values[2])
+            var lo = Vec3(ch.values[val_off + 0], ch.values[val_off + 1], ch.values[val_off + 2])
             var hi = lo
             for k in range(nk):
-                var v = Vec3(ch.values[k * 3 + 0], ch.values[k * 3 + 1], ch.values[k * 3 + 2])
+                var b = k * stride + val_off
+                var v = Vec3(ch.values[b + 0], ch.values[b + 1], ch.values[b + 2])
                 vs.append(v)
                 if v.x < lo.x: lo.x = v.x
                 if v.y < lo.y: lo.y = v.y

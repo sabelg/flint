@@ -22,6 +22,7 @@ Threading contract (lock-free, single producer / single consumer per channel):
 from std.atomic import Atomic
 from std.collections import List
 from std.ffi import external_call
+from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
 from flint.core.memory import MEM_AUDIO, global_flint_heap
 from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
@@ -116,6 +117,7 @@ def audio_heap_live_bytes() -> Int:
 
 @always_inline
 def stream_ctrl_atomic(ctrl_base: Int, ch: Int, off: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+    # Control block is 128B per channel (`STREAM_CTRL_STRIDE`) with 8B-aligned Int64 atomic slots.
     return Pointer[Atomic[Int64], MutAnyOrigin](
         unsafe_from_address=ctrl_base + ch * STREAM_CTRL_STRIDE + off
     )
@@ -123,11 +125,17 @@ def stream_ctrl_atomic(ctrl_base: Int, ch: Int, off: Int) -> Pointer[Atomic[Int6
 
 @always_inline
 def stream_load(ctrl_base: Int, ch: Int, off: Int) -> Int64:
+    """Guarded atomic load of an 8-byte-aligned control-block slot."""
+    if ctrl_base == 0 or ch < 0 or ch >= STREAM_MAX_CHANNELS or off < 0 or off + 8 > STREAM_CTRL_STRIDE or (off & 7) != 0:
+        return Int64(0)
     return stream_ctrl_atomic(ctrl_base, ch, off)[unsafe_offset=0].load()
 
 
 @always_inline
 def stream_store(ctrl_base: Int, ch: Int, off: Int, v: Int64):
+    """Guarded atomic store of an 8-byte-aligned control-block slot."""
+    if ctrl_base == 0 or ch < 0 or ch >= STREAM_MAX_CHANNELS or off < 0 or off + 8 > STREAM_CTRL_STRIDE or (off & 7) != 0:
+        return
     stream_ctrl_atomic(ctrl_base, ch, off)[unsafe_offset=0].store(v)
 
 
@@ -263,10 +271,10 @@ def _dup_fd_cloexec(src_fd: Int) -> Int:
         return -1
     comptime if CompilationTarget.is_linux():
         return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(1030), Int32(0)))
-    elif CompilationTarget.is_macos():
+    elif CompilationTarget.is_macos() or is_defined["TARGET_OS_IPHONE"]() or is_defined["FLINT_TARGET_IOS"]():
         return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(67), Int32(0)))
-    else:
-        # Windows: prefer Win32 DuplicateHandle(..., bInheritHandle=0, DUPLICATE_SAME_ACCESS=2) +
+    elif is_defined["_WIN32"]() or is_defined["WIN32"]() or is_defined["FLINT_TARGET_WINDOWS"]():
+        # Windows ONLY: Win32 DuplicateHandle(..., bInheritHandle=0, DUPLICATE_SAME_ACCESS=2) +
         # _open_osfhandle(..., _O_RDONLY | _O_BINARY | _O_NOINHERIT) for true CLOEXEC semantics,
         # falling back to CRT _dup() if the handle duplication path is unavailable.
         var src_h = external_call["_get_osfhandle", Int](Int32(src_fd))
@@ -289,6 +297,15 @@ def _dup_fd_cloexec(src_fd: Int) -> Int:
                     return new_fd
                 _ = external_call["CloseHandle", Int32](dup_h)
         return Int(external_call["_dup", Int32](Int32(src_fd)))
+    elif is_defined["__wasm__"]() or is_defined["__wasm32__"]() or is_defined["__wasm64__"]():
+        # WASM has no OS fd duplication syscall
+        return -1
+    else:
+        # Generic POSIX / BSD fallback: dup + F_SETFD(FD_CLOEXEC)
+        var new_fd = Int(external_call["dup", Int32](Int32(src_fd)))
+        if new_fd >= 0:
+            _ = external_call["fcntl", Int32](Int32(new_fd), Int32(2), Int32(1))
+        return new_fd
 
 
 def _pread_fd(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:

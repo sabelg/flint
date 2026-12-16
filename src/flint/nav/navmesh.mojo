@@ -1284,8 +1284,9 @@ struct NavMesh(Copyable, Movable):
             slot = len(self.tiles)
             self.tiles.append(t^)
             self.sparse_tile_map[key] = slot
+        self.epoch += 1
         if len(self.tile_epochs) < len(self.tiles):
-            self.tile_epochs.resize(len(self.tiles), self.epoch)
+            self.tile_epochs.resize(len(self.tiles), 0)
         self.tile_epochs[slot] = self.epoch
         if len(self.poly_owner_tile) < len(self.polys):
             self.poly_owner_tile.resize(len(self.polys), -1)
@@ -2340,6 +2341,11 @@ struct NavMesh(Copyable, Movable):
     def set_area_flags(mut self, area: Int, flags: UInt16):
         if area >= 0 and area < NAV_MAX_AREAS:
             self.area_flags[area] = flags
+            self.epoch += 1
+            if len(self.tile_epochs) < len(self.tiles):
+                self.tile_epochs.resize(len(self.tiles), 0)
+            for slot in range(len(self.tile_epochs)):
+                self.tile_epochs[slot] = self.epoch
 
     def poly_flags(self, pid: Int) -> UInt16:
         if pid < 0 or pid >= len(self.polys):
@@ -2733,6 +2739,9 @@ struct NavMesh(Copyable, Movable):
                             break
                     self.polys[hole] = moved_poly^
                     self.poly_owner_tile[hole] = moved_owner
+                    if moved_owner >= 0 and moved_owner < len(self.tile_epochs):
+                        self.tile_epochs[moved_owner] = self.epoch
+                    self.topology_epoch += 1
 
         # 3. Re-link portals inside dirty tiles and across their 4 tile borders
         for di in range(len(dirty_tids)):

@@ -19,7 +19,6 @@ Scheduler safety rules:
   participates in the conflict check exactly like component bits.
 - Every system runs inside its own profiler zone (named after the system) when the app profiler is on.
 """
-from std.atomic import Atomic, Ordering
 from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import isfinite, min, max
@@ -786,11 +785,21 @@ struct _StageGraph(Movable):
                     _bm_or_row(reach, oj, oi, words)
                 oi -= 1
 
-        # Assign deterministic per-system command lanes for any unpinned system so
-        # concurrent wave workers never collide on the same ParallelCommands lane.
+        # Assign deterministic per-system command lanes for any unpinned system strictly
+        # AFTER skipping every pinned/occupied lane ID used in this stage so concurrent wave
+        # workers never collide with a pinned lane.
         var next_auto_lane = 0
         for i in range(n):
             if self.systems[i].cmd_lane < 0:
+                while True:
+                    var used = False
+                    for k in range(n):
+                        if self.systems[k].cmd_lane == next_auto_lane:
+                            used = True
+                            break
+                    if not used:
+                        break
+                    next_auto_lane += 1
                 self.systems[i].cmd_lane = next_auto_lane
                 next_auto_lane += 1
 
@@ -816,10 +825,6 @@ def _exec_system_job(ctx_addr: Int, _chunk: Int):
     if ctx.skip:
         return
     var wptr = Pointer[World, MutAnyOrigin](unsafe_from_address=ctx.world_addr)
-    var lane_slot = Pointer[Atomic[Int64], MutAnyOrigin](
-        unsafe_from_address=Int(Pointer(to=wptr[unsafe_offset=0]._active_cmd_lane))
-    )
-    lane_slot[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(ctx.cmd_lane))
     var sfn = ctx.fn_ptr
     var timed = ctx.profiler_addr != 0 and ctx.profile_zone >= 0
     var started = profile_ticks() if timed else UInt64(0)

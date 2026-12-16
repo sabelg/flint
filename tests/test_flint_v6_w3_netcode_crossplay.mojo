@@ -262,18 +262,32 @@ from flint.net.voip import (
 )
 from flint.net.ws_transport import (
     DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256,
+    DTLS_HS_CLIENT_KEY_EXCHANGE,
+    DTLS_HS_SERVER_KEY_EXCHANGE,
     DTLS_RECORD_HEADER_BYTES,
     DataChannelFrame,
+    DtlsReplayWindow,
     SCTP_CHUNK_DATA,
     SCTP_CHUNK_SACK,
+    SCTP_MAX_ORDERED_RX_BUF,
+    SCTP_MAX_RTX_COUNT,
     SCTP_PPID_WEBRTC_BINARY,
     SctpPacket,
     TLS_CONTENT_APPLICATION_DATA,
+    TLS_CONTENT_CHANGE_CIPHER,
+    TLS_CONTENT_HANDSHAKE,
+    TLS_GROUP_SECP256R1,
+    TLS_GROUP_X25519,
+    TLS_SIG_ECDSA_SECP256R1_SHA256,
     Tls13Session,
     WS_OP_BINARY,
     WS_OP_TEXT,
     WebBridgeGateway,
     WebRtcTransportSession,
+    _der_wrap_tlv,
+    _dtls_build_handshake_msg,
+    _dtls_wrap_plain_record,
+    dtls_unwrap_record,
     dtls_wrap_record,
     verify_x509_hostname,
     WsTransport,
@@ -659,7 +673,7 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
     # 1. Pure-Mojo TLS 1.3 (`wss://`) handshake + AEAD record wrap/unwrap (explicit local self-signed opt-in)
     var tls_c = Tls13Session(is_server=False, allow_self_signed=True)
     var tls_s = Tls13Session(is_server=True)
-    var ch = tls13_build_client_hello(tls_c, "play.flint.dev")
+    var ch = tls13_build_client_hello(tls_c, "flint.local")
     var sh = tls13_build_server_hello(tls_s, ch)
     assert_true(sh[0])
     assert_false(tls_s.handshake_complete)  # Fail-closed until client Finished MAC verified!
@@ -715,7 +729,7 @@ def test_pillar3_tls13_webrtc_pfs_rekey_and_anticheat() raises:
 
     # Complete DTLS/TLS 1.3 handshake inside WebRtcTransportSession & send SCTP DataChannelFrame
     rtc_cli.dtls.allow_self_signed = True
-    var d_ch = tls13_build_client_hello(rtc_cli.dtls, "rtc.flint.dev")
+    var d_ch = tls13_build_client_hello(rtc_cli.dtls, "flint.local")
     var d_sh = tls13_build_server_hello(rtc_srv.dtls, d_ch)
     assert_true(d_sh[0])
     assert_true(tls13_process_server_hello(rtc_cli.dtls, d_sh[1]))
@@ -1711,7 +1725,7 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     var rtc_s = WebRtcTransportSession(is_server=True)
     var rtc_c = WebRtcTransportSession(is_server=False)
     rtc_c.dtls.allow_self_signed = True
-    var rch = tls13_build_client_hello(rtc_c.dtls, "rtc.flint.local")
+    var rch = tls13_build_client_hello(rtc_c.dtls, "flint.local")
     var rsh = tls13_build_server_hello(rtc_s.dtls, rch)
     assert_true(rsh[0] and tls13_process_server_hello(rtc_c.dtls, rsh[1]))
     var rcfin = tls13_build_client_finished(rtc_c.dtls)
@@ -1922,7 +1936,7 @@ def test_round4_v8_netcode_security_ui_cutover() raises:
     # TLS 1.3 server rejects app data before client Finished and rejects tampered client Finished MAC
     var tc = Tls13Session(is_server=False, allow_self_signed=True)
     var ts = Tls13Session(is_server=True)
-    var ch = tls13_build_client_hello(tc, "v8.flint.local")
+    var ch = tls13_build_client_hello(tc, "flint.local")
     var sh = tls13_build_server_hello(ts, ch)
     assert_true(sh[0] and tls13_process_server_hello(tc, sh[1]))
     assert_false(ts.handshake_complete)
@@ -2220,6 +2234,7 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     # 5. Live WebRTC epoch-0 DTLS 1.2 handshake (HelloVerifyRequest + 12B headers) + SDP answer + RelayServer.pop_dtls_datagram
     var dtls_cli = WebRtcTransportSession(is_server=False)
     var dtls_srv = WebRtcTransportSession(is_server=True)
+    dtls_cli.set_expected_sdp_fingerprint(dtls_srv.cert_fingerprint_sha256())
     var ch1 = dtls_cli.build_dtls_client_hello(List[UInt8]())
     var r1 = dtls_srv.handle_dtls_record(ch1, NetEndpoint.ipv4(127, 0, 0, 1, 5000))
     assert_true(r1[0] and len(r1[1]) >= 25)  # HelloVerifyRequest with cookie
@@ -3078,6 +3093,9 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
     )
     var cli_a = WebRtcTransportSession(is_server=False)
     var cli_b = WebRtcTransportSession(is_server=False)
+    var gw_rtc_fp = gw_rtc.rtc_session.cert_fingerprint_sha256()
+    cli_a.set_expected_sdp_fingerprint(gw_rtc_fp)
+    cli_b.set_expected_sdp_fingerprint(gw_rtc_fp)
     var ep_a = peer_a.local_endpoint()
     var ep_b = peer_b.local_endpoint()
     # Enqueue ClientHello from BOTH endpoints onto RelayServer simultaneously -> O(1) drain!
@@ -3542,6 +3560,7 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
     # 1. #091 RFC 6347 DTLS 1.2 6-flight handshake + tampered ServerKeyExchange fail-closed + anti-replay window
     var cli = WebRtcTransportSession(is_server=False)
     var srv = WebRtcTransportSession(is_server=True)
+    cli.set_expected_sdp_fingerprint(srv.cert_fingerprint_sha256())
     var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 51500)
     var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 51501)
     var fl1 = cli.build_dtls_client_hello(List[UInt8]())
@@ -3555,6 +3574,7 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
     # Tampered Flight 4 (flip byte inside ServerKeyExchange 64B Ed25519 signature, before 25B ServerHelloDone) MUST fail closed!
     var cli_tamper = WebRtcTransportSession(is_server=False)
     var srv_tamper = WebRtcTransportSession(is_server=True)
+    cli_tamper.set_expected_sdp_fingerprint(srv_tamper.cert_fingerprint_sha256())
     var fl1_t = cli_tamper.build_dtls_client_hello(List[UInt8]())
     var fl2_t = srv_tamper.handle_dtls_record(fl1_t, ep_c)
     var fl3_t = cli_tamper.handle_dtls_record(fl2_t[1], ep_s)
@@ -3603,6 +3623,7 @@ def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
         auto_register_relay=False,
     )
     var br_cli = WebRtcTransportSession(is_server=False)
+    br_cli.set_expected_sdp_fingerprint(gw.rtc_session.cert_fingerprint_sha256())
     var br_ep = browser_udp.local_endpoint()
     var room_code = RoomCode.from_seed(9951).to_string()
     assert_true(gw.bind_rtc_peer(br_ep, room_code, peer_id=7, default_dst_peer=0))
@@ -5221,6 +5242,336 @@ def test_pod3_tls13_dtls12_sctp_netplugin_lagcomp() raises:
     _ = len(pw_occ.bodies)
 
 
+def _v25_make_issuer_vs_subject_cert(issuer_cn: String, subject_cn: String) -> List[UInt8]:
+    """Builds a minimal valid DER X.509 certificate with distinct Issuer CN and Subject CN."""
+    def _make_name(cn: String) -> List[UInt8]:
+        var cnb = List[UInt8](capacity=cn.byte_length())
+        for i in range(cn.byte_length()):
+            cnb.append(cn.as_bytes()[i])
+        var utf8 = _der_wrap_tlv(UInt8(0x0C), cnb)
+        var atv = List[UInt8]()
+        atv.append(UInt8(0x06)); atv.append(UInt8(0x03))
+        atv.append(UInt8(0x55)); atv.append(UInt8(0x04)); atv.append(UInt8(0x03))
+        for i in range(len(utf8)):
+            atv.append(utf8[i])
+        return _der_wrap_tlv(UInt8(0x30), _der_wrap_tlv(UInt8(0x31), _der_wrap_tlv(UInt8(0x30), atv)))
+
+    var alg_body = List[UInt8]()
+    alg_body.append(UInt8(0x06)); alg_body.append(UInt8(0x03))
+    alg_body.append(UInt8(0x2B)); alg_body.append(UInt8(0x65)); alg_body.append(UInt8(0x70))
+    var alg_id = _der_wrap_tlv(UInt8(0x30), alg_body)
+    var val_body = List[UInt8]()
+    var t0 = _der_wrap_tlv(UInt8(0x17), _bytes_from_str("250101000000Z"))
+    var t1 = _der_wrap_tlv(UInt8(0x17), _bytes_from_str("350101000000Z"))
+    for i in range(len(t0)): val_body.append(t0[i])
+    for i in range(len(t1)): val_body.append(t1[i])
+    var validity = _der_wrap_tlv(UInt8(0x30), val_body)
+    var spki = _der_wrap_tlv(UInt8(0x30), alg_id)
+
+    var tbs_body = List[UInt8]()
+    var v3 = List[UInt8](); v3.append(UInt8(0x02)); v3.append(UInt8(0x01)); v3.append(UInt8(0x02))
+    var vtag = _der_wrap_tlv(UInt8(0xA0), v3)
+    for i in range(len(vtag)): tbs_body.append(vtag[i])
+    tbs_body.append(UInt8(0x02)); tbs_body.append(UInt8(0x01)); tbs_body.append(UInt8(0x01))
+    for i in range(len(alg_id)): tbs_body.append(alg_id[i])
+    var iss = _make_name(issuer_cn)
+    for i in range(len(iss)): tbs_body.append(iss[i])
+    for i in range(len(validity)): tbs_body.append(validity[i])
+    var subj = _make_name(subject_cn)
+    for i in range(len(subj)): tbs_body.append(subj[i])
+    for i in range(len(spki)): tbs_body.append(spki[i])
+    var tbs_der = _der_wrap_tlv(UInt8(0x30), tbs_body)
+    var cert_body = List[UInt8]()
+    for i in range(len(tbs_der)): cert_body.append(tbs_der[i])
+    for i in range(len(alg_id)): cert_body.append(alg_id[i])
+    var sig_bits = _der_wrap_tlv(UInt8(0x03), List[UInt8](length=65, fill=UInt8(0)))
+    for i in range(len(sig_bits)): cert_body.append(sig_bits[i])
+    return _der_wrap_tlv(UInt8(0x30), cert_body)
+
+
+def test_pod3_v25_adversarial_regressions_w3() raises:
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 6200)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 6201)
+
+    # 1a. Mandatory SDP fingerprint enforcement by default (fail-closed when empty unless allow_unpinned_dtls=True)
+    var srv_pin = WebRtcTransportSession(is_server=True)
+    var cli_unpinned = WebRtcTransportSession(is_server=False)  # allow_unpinned_dtls=False default!
+    var u_ch1 = cli_unpinned.build_dtls_client_hello()
+    var u_hvr = srv_pin.handle_dtls_record(u_ch1, ep_c)
+    var u_ch2 = cli_unpinned.handle_dtls_record(u_hvr[1], ep_s)
+    var u_f4 = srv_pin.handle_dtls_record(u_ch2[1], ep_c)
+    assert_true(u_f4[0])
+    assert_false(
+        cli_unpinned.handle_dtls_record(u_f4[1], ep_s)[0],
+        "DTLS 1.2 client MUST fail closed when expected_sdp_fingerprint_hex is empty and allow_unpinned_dtls=False",
+    )
+
+    # 1b. Retransmitted ClientHello keeps server_random, X25519 key, & msg_seq stable!
+    var srv_rnd_before = srv_pin.dtls_server_random.copy()
+    var srv_pub_before = srv_pin.dtls_x25519_pub.copy()
+    var srv_mseq_before = srv_pin.dtls_hs_msg_seq
+    var u_f4_rtx = srv_pin.handle_dtls_record(u_ch2[1], ep_c)
+    assert_true(u_f4_rtx[0])
+    assert_true(constant_time_eq(srv_pin.dtls_server_random, srv_rnd_before), "Retransmitted ClientHello must keep server_random stable")
+    assert_true(constant_time_eq(srv_pin.dtls_x25519_pub, srv_pub_before), "Retransmitted ClientHello must keep server X25519 pubkey stable")
+    assert_equal(srv_pin.dtls_hs_msg_seq, srv_mseq_before, "Retransmitted ClientHello must keep server msg_seq stable")
+
+    # 1c. Reject unauthenticated epoch-0 CCS before ClientKeyExchange!
+    var ccs_only = List[UInt8](capacity=1)
+    ccs_only.append(UInt8(1))
+    var premature_ccs = _dtls_wrap_plain_record(TLS_CONTENT_CHANGE_CIPHER, UInt16(0), UInt64(9), ccs_only)
+    assert_false(
+        srv_pin.handle_dtls_record(premature_ccs, ep_c)[0],
+        "Server MUST reject unauthenticated epoch-0 ChangeCipherSpec before ClientKeyExchange",
+    )
+
+    # 1d. Reject stubbed P-256 65-byte uncompressed point CKE (NEVER hash public wire bytes as PMS!)
+    var p256_cke_body = List[UInt8](capacity=66)
+    p256_cke_body.append(UInt8(65))
+    p256_cke_body.append(UInt8(0x04))
+    for i in range(64):
+        p256_cke_body.append(UInt8((i + 1) & 0xFF))
+    var p256_cke_hs = _dtls_build_handshake_msg(DTLS_HS_CLIENT_KEY_EXCHANGE, UInt16(2), p256_cke_body)
+    var p256_cke_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(10), p256_cke_hs)
+    assert_false(
+        srv_pin.handle_dtls_record(p256_cke_rec, ep_c)[0],
+        "Server MUST fail closed on unimplemented 65-byte P-256 CKE instead of hashing public wire bytes",
+    )
+
+    # 1e. Reject forged 0x0403 ECDSA SKE signature (`sig[0] == 0x30`) & secp256r1 group on client!
+    var cli_p256 = WebRtcTransportSession(is_server=False)
+    cli_p256.set_expected_sdp_fingerprint(srv_pin.cert_fingerprint_sha256())
+    var p_ch1 = cli_p256.build_dtls_client_hello()
+    var p_hvr = srv_pin.handle_dtls_record(p_ch1, ep_c)
+    var p_ch2 = cli_p256.handle_dtls_record(p_hvr[1], ep_s)
+    var srv_p256 = WebRtcTransportSession(is_server=True)
+    cli_p256.set_expected_sdp_fingerprint(srv_p256.cert_fingerprint_sha256())
+    var p_hvr2 = srv_p256.handle_dtls_record(p_ch1, ep_c)
+    var p_ch2b = cli_p256.handle_dtls_record(p_hvr2[1], ep_s)
+    var p_f4 = srv_p256.handle_dtls_record(p_ch2b[1], ep_c)
+    var p_f4_recs = _pod3_split_dtls_records(p_f4[1])
+    assert_true(cli_p256.handle_dtls_record(p_f4_recs[0], ep_s)[0])
+    assert_true(cli_p256.handle_dtls_record(p_f4_recs[1], ep_s)[0])
+    # Craft forged SKE with X25519 pubkey + 0x0403 ECDSA_SECP256R1_SHA256 + fake 0x30 DER bytes
+    var forged_ske = List[UInt8]()
+    forged_ske.append(UInt8(3))  # named_curve
+    forged_ske.append(UInt8((TLS_GROUP_X25519 >> 8) & 0xFF))
+    forged_ske.append(UInt8(TLS_GROUP_X25519 & 0xFF))
+    forged_ske.append(UInt8(32))
+    for _ in range(32): forged_ske.append(UInt8(0x22))
+    forged_ske.append(UInt8((TLS_SIG_ECDSA_SECP256R1_SHA256 >> 8) & 0xFF))
+    forged_ske.append(UInt8(TLS_SIG_ECDSA_SECP256R1_SHA256 & 0xFF))
+    forged_ske.append(UInt8(0)); forged_ske.append(UInt8(10))
+    forged_ske.append(UInt8(0x30)); forged_ske.append(UInt8(8))
+    for _ in range(8): forged_ske.append(UInt8(0x02))
+    var forged_ske_hs = _dtls_build_handshake_msg(DTLS_HS_SERVER_KEY_EXCHANGE, UInt16(3), forged_ske)
+    var forged_ske_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(5), forged_ske_hs)
+    assert_false(
+        cli_p256.handle_dtls_record(forged_ske_rec, ep_s)[0],
+        "Client MUST fail closed on unverified 0x0403 ECDSA_SECP256R1_SHA256 signature",
+    )
+    # Also reject TLS_GROUP_SECP256R1 SKE
+    var p256_grp_ske = List[UInt8]()
+    p256_grp_ske.append(UInt8(3))
+    p256_grp_ske.append(UInt8((TLS_GROUP_SECP256R1 >> 8) & 0xFF))
+    p256_grp_ske.append(UInt8(TLS_GROUP_SECP256R1 & 0xFF))
+    p256_grp_ske.append(UInt8(65))
+    p256_grp_ske.append(UInt8(0x04))
+    for _ in range(64): p256_grp_ske.append(UInt8(0x33))
+    p256_grp_ske.append(UInt8(0x08)); p256_grp_ske.append(UInt8(0x07))
+    p256_grp_ske.append(UInt8(0)); p256_grp_ske.append(UInt8(64))
+    for _ in range(64): p256_grp_ske.append(UInt8(0x44))
+    var p256_grp_rec = _dtls_wrap_plain_record(
+        TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(6),
+        _dtls_build_handshake_msg(DTLS_HS_SERVER_KEY_EXCHANGE, UInt16(3), p256_grp_ske),
+    )
+    assert_false(
+        cli_p256.handle_dtls_record(p256_grp_rec, ep_s)[0],
+        "Client MUST fail closed on unimplemented TLS_GROUP_SECP256R1 SKE",
+    )
+
+    # 1f. Deduplicate retransmitted Flight 4 records on client (transcript must not corrupt) +
+    #     dtls_unwrap_record persistent replay window & expected_epoch enforcement!
+    var d_srv = WebRtcTransportSession(is_server=True)
+    var d_cli = WebRtcTransportSession(is_server=False)
+    d_cli.set_expected_sdp_fingerprint(d_srv.cert_fingerprint_sha256())
+    var f1 = d_cli.build_dtls_client_hello()
+    var f2 = d_srv.handle_dtls_record(f1, ep_c)
+    var f3 = d_cli.handle_dtls_record(f2[1], ep_s)
+    var f4 = d_srv.handle_dtls_record(f3[1], ep_c)
+    var f4_parts = _pod3_split_dtls_records(f4[1])
+    assert_true(d_cli.handle_dtls_record(f4_parts[0], ep_s)[0])
+    # Retransmit ServerHello + Certificate duplicates before SKE + SHD!
+    assert_true(d_cli.handle_dtls_record(f4_parts[0], ep_s)[0])
+    assert_true(d_cli.handle_dtls_record(f4_parts[1], ep_s)[0])
+    assert_true(d_cli.handle_dtls_record(f4_parts[1], ep_s)[0])
+    assert_true(d_cli.handle_dtls_record(f4_parts[2], ep_s)[0])
+    var f5 = d_cli.handle_dtls_record(f4_parts[3], ep_s)
+    assert_true(f5[0] and len(f5[1]) >= 25)
+    var f6 = d_srv.handle_dtls_record(f5[1], ep_c)
+    assert_true(f6[0] and d_srv.dtls.handshake_complete)
+    assert_true(d_cli.handle_dtls_record(f6[1], ep_s)[0] and d_cli.dtls.handshake_complete)
+
+    # Verify dtls_unwrap_record with persistent replay window & expected_epoch
+    var raw_rec = dtls_wrap_record(d_cli.dtls, TLS_CONTENT_APPLICATION_DATA, _bytes_from_str("replay-test"), epoch=UInt16(1))
+    var persist_win = DtlsReplayWindow()
+    var wrong_ep = dtls_unwrap_record(d_srv.dtls, persist_win, raw_rec, expected_epoch=UInt16(2))
+    assert_false(wrong_ep[0], "dtls_unwrap_record must reject mismatched expected_epoch")
+    var ok1 = dtls_unwrap_record(d_srv.dtls, persist_win, raw_rec, expected_epoch=UInt16(1))
+    assert_true(ok1[0] and constant_time_eq(ok1[4], _bytes_from_str("replay-test")))
+    var replay2 = dtls_unwrap_record(d_srv.dtls, persist_win, raw_rec, expected_epoch=UInt16(1))
+    assert_false(replay2[0], "dtls_unwrap_record must reject replayed record via persistent DtlsReplayWindow")
+    assert_true(persist_win.replays_rejected >= 1)
+
+    # 1g. verify_x509_hostname MUST skip Issuer RDN (only match Subject RDN!) & tls13_build_client_hello populates expected_hostname
+    var spoof_cert = _v25_make_issuer_vs_subject_cert("victim.flint.dev", "attacker.example.net")
+    assert_false(
+        verify_x509_hostname(spoof_cert, "victim.flint.dev"),
+        "verify_x509_hostname MUST NOT match Issuer CN!",
+    )
+    assert_true(
+        verify_x509_hostname(spoof_cert, "attacker.example.net"),
+        "verify_x509_hostname must still match Subject CN",
+    )
+    var t_auto = Tls13Session(is_server=False)
+    _ = tls13_build_client_hello(t_auto, "auto-sni.flint.dev")
+    assert_equal(t_auto.expected_hostname, "auto-sni.flint.dev", "tls13_build_client_hello must populate expected_hostname from sni_host")
+
+    # 2a. SCTP: Per-channel SSN isolation + mixed unordered/ordered mode NEVER deadlocks!
+    var u0 = d_cli.seal_data_channel_frame(channel_id=3, payload=_bytes_from_str("unord-3"), ordered=False, reliable=False)
+    var c3_0 = d_cli.seal_data_channel_frame(channel_id=3, payload=_bytes_from_str("ord-3-0"), ordered=True, reliable=True, now_ms=10.0)
+    var c7_0 = d_cli.seal_data_channel_frame(channel_id=7, payload=_bytes_from_str("ord-7-0"), ordered=True, reliable=True, now_ms=10.0)
+    var c3_1 = d_cli.seal_data_channel_frame(channel_id=3, payload=_bytes_from_str("ord-3-1"), ordered=True, reliable=True, now_ms=10.0)
+    assert_true(u0[0] and c3_0[0] and c7_0[0] and c3_1[0])
+    # Unordered u0 must NOT advance ch3 SSN; ch7 must start at SSN 0 independently of ch3!
+    var rx_u0 = d_srv.handle_application_record(u0[1])
+    assert_true(rx_u0[0] and rx_u0[1].ssn == UInt16(0) and constant_time_eq(rx_u0[1].payload, _bytes_from_str("unord-3")))
+    var rx_c3_0 = d_srv.handle_application_record(c3_0[1])
+    assert_true(rx_c3_0[0] and rx_c3_0[1].ssn == UInt16(0) and constant_time_eq(rx_c3_0[1].payload, _bytes_from_str("ord-3-0")))
+    var rx_c7_0 = d_srv.handle_application_record(c7_0[1])
+    assert_true(rx_c7_0[0] and rx_c7_0[1].ssn == UInt16(0) and constant_time_eq(rx_c7_0[1].payload, _bytes_from_str("ord-7-0")))
+    var rx_c3_1 = d_srv.handle_application_record(c3_1[1])
+    assert_true(rx_c3_1[0] and rx_c3_1[1].ssn == UInt16(1) and constant_time_eq(rx_c3_1[1].payload, _bytes_from_str("ord-3-1")))
+
+    # 2b. Gap-preserving cumulative_tsn_ack (NEVER skips over lost TSN!)
+    var base_tsn = d_srv.cumulative_tsn_ack
+    var gap_a = d_cli.seal_data_channel_frame(channel_id=8, payload=_bytes_from_str("g1"), ordered=False, reliable=True, now_ms=20.0)
+    var gap_b = d_cli.seal_data_channel_frame(channel_id=8, payload=_bytes_from_str("g2-lost"), ordered=False, reliable=True, now_ms=20.0)
+    var gap_c = d_cli.seal_data_channel_frame(channel_id=8, payload=_bytes_from_str("g3"), ordered=False, reliable=True, now_ms=20.0)
+    assert_true(d_srv.handle_application_record(gap_a[1])[0])
+    assert_equal(d_srv.cumulative_tsn_ack, base_tsn + UInt32(1))
+    # Skip gap_b, deliver gap_c -> cumulative_tsn_ack MUST stay at base_tsn + 1!
+    assert_true(d_srv.handle_application_record(gap_c[1])[0])
+    assert_equal(d_srv.cumulative_tsn_ack, base_tsn + UInt32(1), "cumulative_tsn_ack must NOT skip over lost gap TSN")
+    # Now deliver gap_b -> cumulative_tsn_ack advances contiguously across BOTH to base_tsn + 3!
+    assert_true(d_srv.handle_application_record(gap_b[1])[0])
+    assert_equal(d_srv.cumulative_tsn_ack, base_tsn + UInt32(3), "filling TSN gap must advance cumulative_tsn_ack contiguously")
+
+    # 2c. RFC 1982 wraparound (UInt16 SSN 65535 -> 0 and UInt32 TSN 0xFFFFFFFF -> 0)!
+    d_cli.sctp_next_ssn_by_channel[UInt16(9)] = UInt16(65535)
+    d_srv.sctp_expected_ordered_ssn[9] = UInt16(65535)
+    d_cli.next_tsn = UInt32(0xFFFFFFFF)
+    d_srv.cumulative_tsn_ack = UInt32(0xFFFFFFFE)
+    d_srv.sctp_rx_tsn_ooo.clear()
+    var w_hi = d_cli.seal_data_channel_frame(channel_id=9, payload=_bytes_from_str("wrap-65535"), ordered=True, reliable=True, now_ms=30.0)
+    var w_lo = d_cli.seal_data_channel_frame(channel_id=9, payload=_bytes_from_str("wrap-0"), ordered=True, reliable=True, now_ms=30.0)
+    # Deliver w_lo (ssn=0, tsn=0) FIRST -> buffered out-of-order across wraparound!
+    var rx_wlo = d_srv.handle_application_record(w_lo[1])
+    assert_true(rx_wlo[0] and len(rx_wlo[1].payload) == 0)
+    assert_equal(d_srv.cumulative_tsn_ack, UInt32(0xFFFFFFFE))
+    # Deliver w_hi (ssn=65535, tsn=0xFFFFFFFF) -> releases 65535 AND drains wrapped 0 in order, wrapping cum_tsn_ack to 0!
+    var rx_whi = d_srv.handle_application_record(w_hi[1])
+    assert_true(rx_whi[0] and constant_time_eq(rx_whi[1].payload, _bytes_from_str("wrap-65535")))
+    var wrap_extra = d_srv.pop_ready_frames()
+    assert_equal(len(wrap_extra), 1)
+    assert_true(constant_time_eq(wrap_extra[0].payload, _bytes_from_str("wrap-0")))
+    assert_equal(d_srv.cumulative_tsn_ack, UInt32(0), "RFC 1982 TSN wraparound 0xFFFFFFFF -> 0 must succeed")
+
+    # 2d. Bounded sctp_ordered_rx_buf OOM DoS cap (<= 256)
+    d_srv.sctp_ordered_rx_buf.clear()
+    d_srv.sctp_expected_ordered_ssn[11] = UInt16(0)
+    for k in range(300):
+        var ooo_f = DataChannelFrame(
+            channel_id=UInt16(11),
+            ppid=SCTP_PPID_WEBRTC_BINARY,
+            ordered=True,
+            reliable=True,
+            tsn=UInt32(1000 + k),
+            ssn=UInt16(1 + k),
+            payload=_bytes_from_str("x"),
+        )
+        _ = d_srv._enqueue_ordered_frame(ooo_f^)
+    assert_true(
+        len(d_srv.sctp_ordered_rx_buf) <= SCTP_MAX_ORDERED_RX_BUF,
+        "sctp_ordered_rx_buf must be capped to prevent OOM DoS",
+    )
+
+    # 2e. Verification tag check rejects spoofed vtag SCTP packets!
+    var bad_vtag_df = DataChannelFrame(
+        channel_id=UInt16(12), ppid=SCTP_PPID_WEBRTC_BINARY, ordered=False, reliable=False,
+        tsn=UInt32(5), ssn=UInt16(0), payload=_bytes_from_str("spoof"),
+    )
+    var bad_vtag_pkt = SctpPacket(5000, 5000, d_srv.sctp_local_vtag ^ UInt32(0xDEADBEEF), SCTP_CHUNK_DATA, bad_vtag_df.encode_sctp_chunk())
+    var bad_vtag_dtls = dtls_wrap_record(d_cli.dtls, TLS_CONTENT_APPLICATION_DATA, bad_vtag_pkt.encode())
+    assert_false(
+        d_srv.handle_application_record(bad_vtag_dtls)[0],
+        "SCTP handle_application_record must reject mismatched verification_tag",
+    )
+
+    # 2f. Exponential RTO backoff + SCTP_MAX_RTX_COUNT drop cap in poll_sctp_retransmit
+    d_cli.sctp_unacked_queue.clear()
+    d_cli.sctp_rtx_drops = 0
+    _ = d_cli.seal_data_channel_frame(channel_id=14, payload=_bytes_from_str("rtx-test"), ordered=False, reliable=True, now_ms=1000.0)
+    assert_equal(len(d_cli.sctp_unacked_queue), 1)
+    # 1st retransmit at +250ms (1x RTO) succeeds
+    assert_equal(len(d_cli.poll_sctp_retransmit(1250.0)), 1)
+    # 2nd retransmit at +250ms (1500ms) MUST NOT fire yet because exponential backoff doubled RTO to 500ms!
+    assert_equal(len(d_cli.poll_sctp_retransmit(1500.0)), 0, "Exponential RTO backoff must require 2x RTO on 2nd retransmit")
+    assert_equal(len(d_cli.poll_sctp_retransmit(1750.0)), 1)
+    # Exhaust remaining retries up to SCTP_MAX_RTX_COUNT -> entry pruned!
+    var t_rtx = 1750.0
+    for _ in range(SCTP_MAX_RTX_COUNT + 2):
+        t_rtx += 70000.0
+        _ = d_cli.poll_sctp_retransmit(t_rtx)
+    assert_equal(len(d_cli.sctp_unacked_queue), 0, "SCTP unacked entry must be dropped after SCTP_MAX_RTX_COUNT")
+    assert_true(d_cli.sctp_rtx_drops >= 1)
+
+    # 2g. NetPlugin.poll_webrtc_sessions emits pending SACK replies cleanly!
+    var np_app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    np_app.add_plugin(NetPlugin())
+    var np_tr = np_app.resources.get_ptr_mut[NetTransportResource]().value()
+    assert_true(d_srv.sctp_sack_pending)
+    _ = np_tr[unsafe_offset=0].attach_webrtc_session(d_srv^)
+    var emitted = np_tr[unsafe_offset=0].poll_webrtc_sessions(2000.0)
+    assert_true(emitted >= 1, "NetPlugin.poll_webrtc_sessions must emit pending SACK")
+    var ob = np_tr[unsafe_offset=0].drain_webrtc_outbox()
+    assert_true(len(ob) >= 1)
+    var sacks_before = d_cli.sctp_sacks_received
+    assert_true(d_cli.handle_application_record(ob[0][1])[0])
+    assert_true(d_cli.sctp_sacks_received > sacks_before, "Client must receive SACK emitted by poll_webrtc_sessions")
+    np_app.shutdown()
+
+    # 3. Lag-Comp P1: dynamic teammate standing IN FRONT of static wall MUST NOT bypass static cover occlusion!
+    var pw_lc = PhysicsWorld(gravity=Float32(0.0))
+    # Dynamic teammate at x=3.0 (mass=70.0) IN FRONT of static wall at x=6.0 (mass=0.0)
+    _ = pw_lc.add_box(Vec3(3.0, 0.0, 0.0), Vec3(0.5, 1.0, 0.5), Float32(70.0))
+    _ = pw_lc.add_box(Vec3(6.0, 0.0, 0.0), Vec3(0.5, 2.0, 2.0), Float32(0.0))
+    var lc_walls = StaticOcclusionWorld()
+    lc_walls.set_exact_raycast_callback(physics_world_static_raycast_cb, Int(Pointer(to=pw_lc)))
+    assert_true(
+        lc_walls.is_segment_occluded(Vec3(0.0, 0.0, 0.0), Vec3(10.0, 0.0, 0.0)),
+        "Dynamic teammate in front of static wall must NEVER let bullets pass through static cover",
+    )
+    # Without the static wall behind (ray stopping at x=5.0), dynamic teammate alone must NOT count as static wall occlusion!
+    assert_false(
+        lc_walls.is_segment_occluded(Vec3(0.0, 0.0, 0.0), Vec3(5.0, 0.0, 0.0)),
+        "Dynamic body alone must not be treated as static wall occlusion",
+    )
+    _ = len(pw_lc.bodies)
+
+    print("[PASS] Pod 3 v25 Adversarial Regressions W3: DTLS P-256 Fail-Closed/Fingerprint/CCS/Flight4/Replay/X509-Subject + SCTP Per-Ch SSN/Gap/Wrap/Cap/VTag/Backoff/SACK + LagComp Static-Only")
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -5264,4 +5615,5 @@ def main() raises:
     print("[PASS] Round 16 v21-F Cutover: GGPO should_stall_frame + Post-Build resim_steps Sync + Noise Msg1 Empty Payload + Host-Elect Timeout/AEAD Gate + WebBridge Zero-Epoch JOIN")
     test_pod3_tls13_dtls12_sctp_netplugin_lagcomp()
     print("[PASS] Pod 3 Cutover: TLS 1.3 Pin/CA/SAN Fail-Closed + DTLS 1.2 Fingerprint/ServerFinished/0xC02B/Multi-Pkt/RTX + SCTP Multi-Chunk/SACK/Ordered + NetPlugin/Prediction/Rollback + LagComp OBB/Callback")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_pod3_v25_adversarial_regressions_w3()
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

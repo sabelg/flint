@@ -2640,6 +2640,8 @@ comptime _TELEM_SWING: Int = 496
 comptime _TELEM_PORTAL_OPENNESS: Int = 504
 comptime _TELEM_CONVOLVER_WET: Int = 512
 comptime _TELEM_MIX_GRAPH_VERSION: Int = 520
+comptime _TELEM_TOPO_HAS_CYCLE: Int = 528
+comptime _TELEM_TOPO_CYCLE_COUNT: Int = 536
 comptime _TELEM_SLAB_BYTES: Int = 1024
 
 # Atomic VoiceLivenessMask slab: 512 slots * 8B = 4096 bytes.
@@ -3574,6 +3576,12 @@ struct AudioRtEngine(Movable):
         self._telem_ptr(_TELEM_MIX_GRAPH_VERSION)[unsafe_offset=0].store(
             Int64(self.mix_graph_version)
         )
+        self._telem_ptr(_TELEM_TOPO_HAS_CYCLE)[unsafe_offset=0].store(
+            Int64(1) if self.topo_has_cycle else Int64(0)
+        )
+        self._telem_ptr(_TELEM_TOPO_CYCLE_COUNT)[unsafe_offset=0].store(
+            Int64(self.topo_cycle_count)
+        )
 
     @always_inline
     def _liveness_ptr(self, slot: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
@@ -3590,6 +3598,20 @@ struct AudioRtEngine(Movable):
             var act = Int64(1) if self.emitters[s].active else Int64(0)
             var packed = (act << Int64(32)) | Int64(self.emitters[s].generation)
             self._liveness_ptr(s)[unsafe_offset=0].store(packed)
+
+    def _push_topo_node_dedup(mut self, node: Int):
+        """Pushes `node` (phase 0) onto the DFS stack while eliminating any prior pending duplicate
+        so stack depth stays bounded by `MAX_AUDIO_BUSES` and exact post-order is preserved."""
+        var k = len(self.topo_stack_bus) - 1
+        while k >= 0:
+            if self.topo_stack_bus[k] == node and self.topo_stack_phase[k] == 0:
+                _ = self.topo_stack_bus.pop(k)
+                _ = self.topo_stack_phase.pop(k)
+                break
+            k -= 1
+        if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
+            self.topo_stack_bus.append(node)
+            self.topo_stack_phase.append(0)
 
     def rebuild_topology(mut self):
         """Computes topological post-order of `AudioBus` DAG using pre-allocated scratch (zero RT allocs)
@@ -3631,9 +3653,7 @@ struct AudioRtEngine(Movable):
                                 self.topo_cycle_bus_a = b
                                 self.topo_cycle_bus_b = sc
                         elif self.topo_state[sc] == 0:
-                            if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
-                                self.topo_stack_bus.append(sc)
-                                self.topo_stack_phase.append(0)
+                            self._push_topo_node_dedup(sc)
                     for child in range(n - 1, -1, -1):
                         if self.buses[child].parent_bus == b:
                             if child == b or self.topo_state[child] == 1:
@@ -3643,9 +3663,7 @@ struct AudioRtEngine(Movable):
                                     self.topo_cycle_bus_a = b
                                     self.topo_cycle_bus_b = child
                             elif self.topo_state[child] == 0:
-                                if len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
-                                    self.topo_stack_bus.append(child)
-                                    self.topo_stack_phase.append(0)
+                                self._push_topo_node_dedup(child)
                     # Include MixSend edges: any bus `src` sending into `b` must run before `b`
                     for src in range(n - 1, -1, -1):
                         var sends_to_b = False
@@ -3662,9 +3680,8 @@ struct AudioRtEngine(Movable):
                             if self.topo_cycle_bus_a < 0:
                                 self.topo_cycle_bus_a = b
                                 self.topo_cycle_bus_b = src
-                        elif self.topo_state[src] == 0 and len(self.topo_stack_bus) < MAX_AUDIO_BUSES * 2:
-                            self.topo_stack_bus.append(src)
-                            self.topo_stack_phase.append(0)
+                        elif self.topo_state[src] == 0:
+                            self._push_topo_node_dedup(src)
                 else:
                     _ = self.topo_stack_bus.pop()
                     _ = self.topo_stack_phase.pop()
@@ -3672,6 +3689,13 @@ struct AudioRtEngine(Movable):
                         self.topo_state[b] = 2
                         if len(self.post_order) < MAX_AUDIO_BUSES:
                             self.post_order.append(b)
+        if self.telemetry_atomic != 0:
+            self._telem_ptr(_TELEM_TOPO_HAS_CYCLE)[unsafe_offset=0].store(
+                Int64(1) if self.topo_has_cycle else Int64(0)
+            )
+            self._telem_ptr(_TELEM_TOPO_CYCLE_COUNT)[unsafe_offset=0].store(
+                Int64(self.topo_cycle_count)
+            )
         for i in range(len(self.bus_order_pos)):
             self.bus_order_pos[i] = -1
         for i in range(len(self.post_order)):
@@ -7397,13 +7421,19 @@ struct AudioServer(Resource, Movable):
     def has_topology_cycle(self) -> Bool:
         if self.rt_core_addr == 0:
             return False
-        return self._rt_core()[].topo_has_cycle
+        ref core = self._rt_core()[]
+        if core.telemetry_atomic == 0:
+            return False
+        return core._telem_ptr(_TELEM_TOPO_HAS_CYCLE)[unsafe_offset=0].load() != 0
 
     @always_inline
     def topology_cycle_count(self) -> Int:
         if self.rt_core_addr == 0:
             return 0
-        return self._rt_core()[].topo_cycle_count
+        ref core = self._rt_core()[]
+        if core.telemetry_atomic == 0:
+            return 0
+        return Int(core._telem_ptr(_TELEM_TOPO_CYCLE_COUNT)[unsafe_offset=0].load())
 
     @always_inline
     def momentary_lufs(self) -> Float32:

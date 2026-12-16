@@ -35,10 +35,12 @@ from flint.ai.behavior_tree import (
     UtilityConsideration,
     UtilityOption,
 )
-from flint.anim.animator import Animator
-from flint.anim.graph import AnimGraphDef, StateDef
+from flint.anim.animator import Animator, sample_compressed_pose
+from flint.anim.clip_compress import CompressedAnimClip, compress_native_animation
+from flint.anim.graph import AnimGraphDef, ROOT_EXTRACT, StateDef
+from flint.anim.pose import Pose
 from flint.anim.sync import ClipInfo
-from flint.assets.model import NativeAnimation, NativeChannel, NativeModel, NativeNode
+from flint.assets.model import INTERP_CUBICSPLINE, NativeAnimation, NativeChannel, NativeModel, NativeNode
 from flint.audio.acoustics import (
     AcousticMaterialTable,
     AcousticPortal,
@@ -48,12 +50,13 @@ from flint.audio.acoustics import (
 from flint.audio.server import (
     AudioAssetSlot,
     AudioRtEngine,
+    AudioServer,
     BUS_SFX,
     BUS_MUSIC,
     MAX_PHYSICAL_VOICES,
     MixSend,
 )
-from flint.audio.stream import _dup_fd_cloexec
+from flint.audio.stream import _dup_fd_cloexec, stream_load
 from flint.core.detmath import read_mxcsr, set_sim_float_mode, sim_float_mode_ok
 from flint.ai.game_verify import verify_multi_agent_env
 from flint.ai.perception_plugin import PerceiverComponent, PerceptionPlugin, PerceptionResource, StimulusComponent
@@ -5539,6 +5542,277 @@ def test_pod3_core_ecs_physics_nav_ai_anim_audio() raises:
     print("[PASS] Pod 3 Cutover: detmath Guard + ECS ParallelCommands/Remap/on_replace/Relations + Physics SW/Triggers/Wake/BP + Nav Sparse/OML/TileCarve + BT Trace/Utility + Anim Compressed + Audio 3-Hop/Cycle/Hysteresis/Dup")
 
 
+def test_pod3_v25_adversarial_regressions_w2() raises:
+    # 1. ECS: Auto-lane skips pinned lane IDs, parallel wave NEVER clobbers World._active_cmd_lane,
+    #    copy_for_reload preserves _on_replace_hooks/_entity_remappers/_rel_edges, and relation tombstones compact!
+    var app = EngineApp(AppConfig(headless=True, worker_threads=2))
+    var s_unpinned = app.schedule.add_system(
+        STAGE_UPDATE, "v25.unpinned", _pod3_par_cmd_sys_a, parallel=True, uses_commands=True, cmd_lane=-1
+    )
+    var s_pinned0 = app.schedule.add_system(
+        STAGE_UPDATE, "v25.pinned0", _pod3_par_cmd_sys_b, parallel=True, uses_commands=True, cmd_lane=0
+    )
+    var lane_unpinned = app.schedule.system_cmd_lane(STAGE_UPDATE, s_unpinned)
+    var lane_pinned0 = app.schedule.system_cmd_lane(STAGE_UPDATE, s_pinned0)
+    assert_equal(lane_pinned0, 0)
+    assert_true(lane_unpinned != 0, "Unpinned auto-lane must skip pinned lane 0 in same wave")
+    app.world.set_active_cmd_lane(7)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(app.world.active_cmd_lane(), 7, "Parallel wave must NEVER race/clobber World._active_cmd_lane")
+    app.shutdown()
+
+    # copy_for_reload preserves _on_replace_hooks, _entity_remappers, and _rel_edges + relation tombstone compaction
+    var w = World()
+    w.register_entity_ref_remapper[_Pod3LinkComp](_pod3_remap_link_comp)
+    w.register_on_replace_hook[_Pod3LinkComp](comp_hash64("v25.replace_hook"), _pod3_on_replace_hook)
+    var rel_id = comp_hash64("v25.owns")
+    var e_parent = w.spawn()
+    var e_child = w.spawn()
+    assert_true(w.insert(e_child, _Pod3HookCounterComp(Int32(0))))
+    assert_true(w.insert(e_child, _Pod3LinkComp(e_parent, Int32(1))))
+    assert_true(w.add_relation(e_child, rel_id, e_parent, cascade_despawn=True))
+    assert_equal(len(w._rel_edges), 1)
+
+    var w_reloaded = w.copy_for_reload()
+    assert_true(w_reloaded.has_relation(e_child, rel_id, e_parent), "copy_for_reload must preserve _rel_edges")
+    # Trigger on_replace hook on reloaded world
+    assert_true(w_reloaded.insert(e_child, _Pod3LinkComp(e_parent, Int32(99))))
+    var cnt_opt = w_reloaded.get_ptr[_Pod3HookCounterComp](e_child)
+    assert_true(Bool(cnt_opt) and cnt_opt.value()[unsafe_offset=0].replace_count == 1, "copy_for_reload must preserve _on_replace_hooks")
+    # Trigger provisional entity remapper on reloaded world
+    var pcmds = ParallelCommands()
+    var prov_a = pcmds.spawn_empty(0, order_key=1)
+    var prov_b = pcmds.spawn_empty(1, order_key=2)
+    pcmds.insert(1, prov_b, _Pod3LinkComp(prov_a, Int32(5)), order_key=3)
+    w_reloaded.flush_commands(pcmds)
+    var b_link = w_reloaded.bit_for[_Pod3LinkComp]()
+    var link_ents = w_reloaded.query_entities(b_link)
+    var found_remapped = False
+    for li in range(len(link_ents)):
+        var lp = w_reloaded.get_ptr[_Pod3LinkComp](link_ents[li])
+        if lp and lp.value()[unsafe_offset=0].value == Int32(5):
+            assert_true(w_reloaded.is_alive(lp.value()[unsafe_offset=0].target), "copy_for_reload must preserve _entity_remappers")
+            found_remapped = True
+    assert_true(found_remapped)
+    # Remove relation & despawn compact dead tombstones cleanly
+    assert_true(w_reloaded.remove_relation(e_child, rel_id, e_parent))
+    assert_equal(len(w_reloaded._rel_edges), 0, "remove_relation must compact dead tombstones")
+    assert_true(w_reloaded.add_relation(e_child, rel_id, e_parent, cascade_despawn=True))
+    assert_equal(len(w_reloaded._rel_edges), 1)
+    assert_true(w_reloaded.despawn(e_parent))
+    assert_equal(len(w_reloaded._rel_edges), 0, "despawn must compact dead relation tombstones")
+
+    # 2. NavMesh: _rebuild_dirty_tiles swap-pop invalidates moved_owner tile_epoch & topology_epoch,
+    #    and set_sparse_tile / set_area_flags increment epoch!
+    var nv_cfg = NavMeshConfig()
+    nv_cfg.cell_size = Float32(0.5)
+    nv_cfg.cell_height = Float32(0.25)
+    nv_cfg.tile_size = 8
+    var nv_pw = PhysicsWorld(gravity=Float32(0.0))
+    # Two disconnected static floor islands separated by a wide gap:
+    # Island A in tile 0 (x in [0.5, 3.5]), Island B in far tail tile (x in [8.5, 11.5])
+    _ = nv_pw.add_box(Vec3(2.0, -0.5, 2.0), Vec3(1.5, 0.5, 1.5), Float32(0.0))
+    _ = nv_pw.add_box(Vec3(10.0, -0.5, 2.0), Vec3(1.5, 0.5, 1.5), Float32(0.0))
+    var nv = NavMesh.build_from_physics(nv_pw, nv_cfg)
+    assert_true(len(nv.tiles) >= 3 and len(nv.polys) >= 2)
+    var last_pid = len(nv.polys) - 1
+    var tail_owner = nv.poly_owner_tile[last_pid]
+    var dirty_tid = nv.poly_owner_tile[0]
+    assert_true(tail_owner != dirty_tid and len(nv.tiles[dirty_tid].poly_ids) > 0)
+    var topo_before = nv.topology_epoch
+    var tail_ep_before = nv.tile_epochs[tail_owner]
+    var sq = nv.begin_path_query(nv.polys[last_pid].center, nv.polys[last_pid].center, NavQueryFilter())
+    _ = nv.update_path_query(sq, 1)
+    # Wipe out Island A completely without touching Island B -> forces exact swap-pop from tail_owner!
+    _ = nv.add_obstacle(NavObstacle.box(1, Vec3(2.0, 0.0, 2.0), Vec3(1.7, 2.0, 1.7)))
+    assert_equal(len(nv.tiles[dirty_tid].poly_ids), 0, "Obstacle must wipe out Island A polys to trigger swap-pop")
+    assert_true(
+        nv.topology_epoch > topo_before and nv.tile_epochs[tail_owner] > tail_ep_before,
+        "_rebuild_dirty_tiles swap-pop must bump moved_owner tile_epoch and topology_epoch",
+    )
+    assert_true(nv._query_invalidated(sq), "In-flight sliced query on swap-popped tile must be invalidated")
+
+    var ep_before_sparse = nv.epoch
+    nv.set_sparse_tile(99, 99, List[Int]())
+    assert_true(nv.epoch > ep_before_sparse, "set_sparse_tile must bump nav.epoch")
+    var ep_before_flags = nv.epoch
+    nv.set_area_flags(1, UInt16(0x0001))
+    assert_true(nv.epoch > ep_before_flags, "set_area_flags must bump nav.epoch")
+
+    # 3. Physics: _bp_cache invalidation on deserialize, swap_remove_body & shape resize + skip shallow_water when disabled
+    var pw_a = PhysicsWorld(gravity=Float32(0.0))
+    var s_box = pw_a.add_box(Vec3(0.0, 0.0, 0.0), Vec3(0.5, 0.5, 0.5), Float32(0.0))
+    pw_a.step(Float32(1.0 / 60.0))
+    assert_true(len(pw_a._bp_cache_valid) >= 1 and pw_a._bp_cache_valid[s_box])
+    # Serialize with shallow_water_enabled == False -> compact blob (no 4096B cell dump!)
+    var bw_compact = BlobWriter()
+    pw_a.serialize(bw_compact)
+    assert_true(len(bw_compact.data) < 2048, "Disabled shallow_water must skip serializing cell arrays")
+    # Build pw_b with a LARGER box at exact same pos/rot, populate its cache, then deserialize pw_a into pw_b
+    var pw_b = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_b.add_box(Vec3(0.0, 0.0, 0.0), Vec3(5.0, 5.0, 5.0), Float32(0.0))
+    pw_b.step(Float32(1.0 / 60.0))
+    assert_true(pw_b._bp_cache_valid[0])
+    var br_compact = BlobReader(bw_compact.data.copy())
+    pw_b.deserialize(br_compact)
+    assert_equal(len(pw_b._bp_cache_valid), 0, "deserialize must invalidate _bp_cache_valid")
+    pw_b.step(Float32(1.0 / 60.0))
+    assert_true(abs(pw_b._bp_cache_hi[0].x - (Float32(0.5) + Float32(0.04))) < Float32(0.1))
+    # Resize static box via setter -> invalidates _bp_cache_valid and updates cached AABB
+    pw_b.set_body_half_extents(0, Vec3(3.0, 3.0, 3.0))
+    assert_equal(len(pw_b._bp_cache_valid), 0, "shape-resize setter must invalidate _bp_cache_valid")
+    pw_b.step(Float32(1.0 / 60.0))
+    assert_true(pw_b._bp_cache_hi[0].x > Float32(2.9))
+    # swap_remove_body invalidates _bp_cache_valid even inside batch
+    _ = pw_b.add_box(Vec3(10.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), Float32(0.0))
+    pw_b.step(Float32(1.0 / 60.0))
+    pw_b.begin_body_batch()
+    pw_b.swap_remove_body(0)
+    assert_equal(len(pw_b._bp_cache_valid), 0, "swap_remove_body must invalidate _bp_cache_valid")
+    pw_b.end_body_batch()
+
+    # 4. Anim: CompressedAnimClip INTERP_CUBICSPLINE (3x stride) + TRACK_KIND_WEIGHTS + root motion via compressed clip
+    var cmodel = NativeModel()
+    var cn0 = NativeNode()
+    cn0.name = "Root"
+    cn0.base_morph_weights.append(Float32(0.0))
+    cn0.base_morph_weights.append(Float32(0.0))
+    cmodel.nodes.append(cn0^)
+    var canim = NativeAnimation()
+    canim.name = "cubic_morph"
+    canim.duration = Float32(1.0)
+    canim.loop = True
+    # CubicSpline translation channel: [in_tan(99,99,99), val(0,0,0), out_tan(-99,-99,-99)] at t=0,
+    #                                  [in_tan(88,88,88), val(0,0,6), out_tan(-88,-88,-88)] at t=1
+    var ch_ct = NativeChannel()
+    ch_ct.node = 0
+    ch_ct.path = 0
+    ch_ct.interp_mode = INTERP_CUBICSPLINE
+    ch_ct.times.append(Float32(0.0)); ch_ct.times.append(Float32(1.0))
+    ch_ct.values.append(Float32(99.0)); ch_ct.values.append(Float32(99.0)); ch_ct.values.append(Float32(99.0))
+    ch_ct.values.append(Float32(0.0)); ch_ct.values.append(Float32(0.0)); ch_ct.values.append(Float32(0.0))
+    ch_ct.values.append(Float32(-99.0)); ch_ct.values.append(Float32(-99.0)); ch_ct.values.append(Float32(-99.0))
+    ch_ct.values.append(Float32(88.0)); ch_ct.values.append(Float32(88.0)); ch_ct.values.append(Float32(88.0))
+    ch_ct.values.append(Float32(0.0)); ch_ct.values.append(Float32(0.0)); ch_ct.values.append(Float32(6.0))
+    ch_ct.values.append(Float32(-88.0)); ch_ct.values.append(Float32(-88.0)); ch_ct.values.append(Float32(-88.0))
+    canim.channels.append(ch_ct^)
+    # Morph weights channel (path=3, 2 weights per keyframe): (0.0, 0.2) -> (0.8, 1.0)
+    var ch_mw = NativeChannel()
+    ch_mw.node = 0
+    ch_mw.path = 3
+    ch_mw.times.append(Float32(0.0)); ch_mw.times.append(Float32(1.0))
+    ch_mw.values.append(Float32(0.0)); ch_mw.values.append(Float32(0.2))
+    ch_mw.values.append(Float32(0.8)); ch_mw.values.append(Float32(1.0))
+    canim.channels.append(ch_mw^)
+    cmodel.animations.append(canim^)
+
+    var comp_clip = compress_native_animation(cmodel.animations[0])
+    var comp_bytes = comp_clip.encode_bytes()
+    var comp_rt = CompressedAnimClip.decode_bytes(comp_bytes^)
+    var cpose = Pose()
+    sample_compressed_pose(cmodel, comp_rt, Float32(0.5), cpose)
+    assert_true(abs(cpose.t[0].z - Float32(3.0)) < Float32(0.05), "INTERP_CUBICSPLINE must extract 3x-stride value, not tangents")
+    assert_true(abs(cpose.t[0].x) < Float32(0.05), "INTERP_CUBICSPLINE must not read 99.0 in-tangent as X")
+    var mw_opt = cpose.morphs.get(0)
+    assert_true(Bool(mw_opt) and len(mw_opt.value()) == 2, "TRACK_KIND_WEIGHTS must be preserved in CompressedAnimClip")
+    assert_true(abs(mw_opt.value()[0] - Float32(0.4)) < Float32(0.02))
+    assert_true(abs(mw_opt.value()[1] - Float32(0.6)) < Float32(0.02))
+
+    # Route extract_root_motion through _sample_clip_or_compressed even when raw channels are cleared!
+    var rg = AnimGraphDef()
+    var rs0 = StateDef()
+    rs0.name = "cubic_morph"
+    rs0.clip = 0
+    rs0.root_motion = ROOT_EXTRACT
+    rg.states.append(rs0^)
+    var rcinfos = List[ClipInfo]()
+    rcinfos.append(ClipInfo("cubic_morph", Float32(1.0), True, Float32(6.0)))
+    var ranim = Animator()
+    ranim.configure(rg, rcinfos)
+    ranim.bind(cmodel, 2)
+    ranim.root_node = 0
+    assert_equal(ranim.compress_bound_clips(cmodel), 1)
+    # Strip raw animation channels so ONLY the bound CompressedAnimClip has the root translation!
+    cmodel.animations[0].channels.clear()
+    ranim.update(cmodel, 2, Float32(0.016))
+    ranim.update(cmodel, 2, Float32(0.5))
+    assert_true(ranim.root_delta.z > Float32(2.5), "extract_root_motion must route through _sample_clip_or_compressed")
+
+    # 5. Audio: stream_load guard, closed portals in AcousticPortalGraph.build(), doorway standing (d <= 2*eps),
+    #    and Atomic[Int64] topo_has_cycle / topo_cycle_count + DFS dedup
+    assert_equal(stream_load(0, 0, 0), Int64(0))
+    # 5a. Two-wall room graph with Portal 0 initially CLOSED (openness=0.0): build() MUST include it so opening dynamically works!
+    var d_verts = List[Vec3]()
+    var d_idx = List[Int32]()
+    # Wall A: x in [-0.1, 0.1], z in [-4.0, 2.0]
+    var dwa = _make_box_verts_indices(Float32(0.1), Float32(3.0), Float32(3.0))
+    for k in range(len(dwa[0])):
+        d_verts.append(dwa[0][k] + Vec3(0.0, 1.0, -1.0))
+    for k in range(len(dwa[1])):
+        d_idx.append(dwa[1][k])
+    # Wall B: x in [3.9, 4.1], z in [-1.0, 5.0]
+    var b_base = Int32(len(d_verts))
+    var dwb = _make_box_verts_indices(Float32(0.1), Float32(3.0), Float32(3.0))
+    for k in range(len(dwb[0])):
+        d_verts.append(dwb[0][k] + Vec3(4.0, 1.0, 2.0))
+    for k in range(len(dwb[1])):
+        d_idx.append(b_base + dwb[1][k])
+    var d_bvh = Bvh8MeshCollider.build(d_verts, d_idx)
+    var d_mats = AcousticMaterialTable()
+    var d_portals = List[AcousticPortal]()
+    d_portals.append(AcousticPortal(Vec3(0.0, 1.0, 3.0), Vec3(1.0, 0.0, 0.0), Float32(0.4), Float32(1.0), Float32(0.0), room_a=0, room_b=1))
+    d_portals.append(AcousticPortal(Vec3(4.0, 1.0, -2.0), Vec3(1.0, 0.0, 0.0), Float32(0.4), Float32(1.0), Float32(1.0), room_a=1, room_b=2))
+    var dyn_pg = AcousticPortalGraph()
+    dyn_pg.build(d_bvh, d_portals)
+    assert_true(len(dyn_pg.adj[0]) >= 1, "AcousticPortalGraph.build() must include initially-closed portals")
+    var closed_eval = dyn_pg.evaluate(d_bvh, d_mats, Vec3(-2.0, 1.0, 0.0), Vec3(6.0, 1.0, 2.0), max_hops=4)
+    assert_equal(closed_eval.portal_index, -1, "Closed portal must remain filtered at query time")
+    dyn_pg.portals[0].openness = Float32(1.0)
+    var opened_eval = dyn_pg.evaluate(d_bvh, d_mats, Vec3(-2.0, 1.0, 0.0), Vec3(6.0, 1.0, 2.0), max_hops=4)
+    assert_true(
+        opened_eval.direct_blocked and opened_eval.portal_index == 0 and opened_eval.hop_count == 2,
+        "Dynamically opened portal built while closed must enable 2-hop graph diffraction",
+    )
+
+    # 5b. Standing inside doorway (seg_d = 0.035 <= 2*eps = 0.05) must NOT abort to full wall occlusion!
+    var j_verts = List[Vec3]()
+    var j_idx = List[Int32]()
+    # Wall jamb spanning x in [-0.1, +0.1], z in [-3.0, 0.0]
+    var jw = _make_box_verts_indices(Float32(0.1), Float32(3.0), Float32(1.5))
+    for k in range(len(jw[0])):
+        j_verts.append(jw[0][k] + Vec3(0.0, 1.0, -1.5))
+    for k in range(len(jw[1])):
+        j_idx.append(jw[1][k])
+    var j_bvh = Bvh8MeshCollider.build(j_verts, j_idx)
+    var j_portals = List[AcousticPortal]()
+    # Doorway opening spans z in [0.03, 0.13] at x=-0.14; listener at (-0.14, 1.0, -0.005) has seg_d = 0.035 <= 2*eps!
+    j_portals.append(AcousticPortal(Vec3(-0.14, 1.0, 0.08), Vec3(1.0, 0.0, 0.0), Float32(0.05), Float32(1.0), Float32(1.0)))
+    var in_door = evaluate_portal_diffraction(j_bvh, d_mats, j_portals, Vec3(-0.14, 1.0, -0.005), Vec3(3.0, 1.0, 0.0))
+    assert_true(in_door.direct_blocked, "Direct ray grazing jamb must be blocked")
+    assert_true(
+        in_door.portal_index == 0 and in_door.attenuation_db < Float32(12.0),
+        "Standing inside doorway (d <= 2*eps) must diffract cleanly instead of aborting to full wall occlusion",
+    )
+
+    # AudioServer Atomic[Int64] topo_has_cycle / topo_cycle_count & diamond DAG dedup
+    var asrv = AudioServer(48000, 128)
+    assert_false(asrv.has_topology_cycle())
+    assert_equal(asrv.topology_cycle_count(), 0)
+    var cyc_a = MixSend()
+    cyc_a.target_bus = BUS_MUSIC
+    cyc_a.gain = Float32(0.5)
+    var cyc_b = MixSend()
+    cyc_b.target_bus = BUS_SFX
+    cyc_b.gain = Float32(0.5)
+    asrv._rt_core()[].buses[BUS_SFX].sends.append(cyc_a)
+    asrv._rt_core()[].buses[BUS_MUSIC].sends.append(cyc_b)
+    asrv._rt_core()[].rebuild_topology()
+    assert_true(asrv.has_topology_cycle() and asrv.topology_cycle_count() >= 1, "AudioServer must read topo cycle flags via Atomic[Int64]")
+    asrv.stop()
+
+    print("[PASS] Pod 3 v25 Adversarial Regressions W2: ECS Lane/Reload/Compaction + NavMesh Swap-Pop/Epochs + Physics BP Cache/Compact SW + Anim CubicSpline/Morph/RootMotion + Audio Portal/Doorway/AtomicTopo")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -5568,4 +5842,5 @@ def main() raises:
     test_v22b_cutover()
     test_v23b_cutover()
     test_pod3_core_ecs_physics_nav_ai_anim_audio()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (28/28)")
+    test_pod3_v25_adversarial_regressions_w2()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (29/29)")

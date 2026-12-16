@@ -25,6 +25,7 @@ from flint.anim.clip_compress import (
     TRACK_KIND_TRANSLATION,
     TRACK_KIND_ROTATION,
     TRACK_KIND_SCALE,
+    TRACK_KIND_WEIGHTS,
     compress_native_animation,
 )
 from flint.anim.sync import ClipInfo, SyncTrack, FiredEvent, passed_events, wrap_time
@@ -306,6 +307,64 @@ def _quat_yaw(q: Quat) -> Float32:
     return det_atan2(fwd.x, fwd.z)
 
 
+def _extract_root_motion_or_compressed(
+    compressed_clips: List[CompressedAnimClip],
+    compressed_clip_map: List[Int],
+    model: NativeModel,
+    clip: Int,
+    prev_time: Float32,
+    cur_time: Float32,
+    looped: Int,
+    root_node: Int,
+    mut scratch_a: Pose,
+    mut scratch_b: Pose,
+) -> Tuple[Vec3, Float32]:
+    """Exact clip root motion `(delta_pos_xyz, delta_yaw_rad)` routed through `_sample_clip_or_compressed`."""
+    if root_node < 0 or root_node >= len(model.nodes) or clip < 0:
+        return (Vec3(), Float32(0.0))
+    var dur = Float32(0.0)
+    var has_comp = False
+    if clip < len(compressed_clip_map):
+        var slot = compressed_clip_map[clip]
+        if slot >= 0 and slot < len(compressed_clips):
+            dur = compressed_clips[slot].duration
+            has_comp = True
+    if not has_comp:
+        if clip >= len(model.animations):
+            return (Vec3(), Float32(0.0))
+        dur = model.animations[clip].duration
+    if dur <= Float32(0.0):
+        return (Vec3(), Float32(0.0))
+
+    _ = _sample_clip_or_compressed(compressed_clips, compressed_clip_map, model, clip, prev_time, scratch_a)
+    _ = _sample_clip_or_compressed(compressed_clips, compressed_clip_map, model, clip, cur_time, scratch_b)
+    var p_prev = scratch_a.t[root_node]
+    var p_cur = scratch_b.t[root_node]
+    var y_prev = _quat_yaw(scratch_a.r[root_node])
+    var y_cur = _quat_yaw(scratch_b.r[root_node])
+
+    var wrapped_loops = looped
+    if wrapped_loops == 0 and cur_time < prev_time - Float32(1.0e-5):
+        wrapped_loops = 1
+
+    if wrapped_loops <= 0:
+        return (p_cur - p_prev, _wrap_rad(y_cur - y_prev))
+
+    _ = _sample_clip_or_compressed(compressed_clips, compressed_clip_map, model, clip, Float32(0.0), scratch_a)
+    _ = _sample_clip_or_compressed(compressed_clips, compressed_clip_map, model, clip, dur, scratch_b)
+    var p_start = scratch_a.t[root_node]
+    var p_end = scratch_b.t[root_node]
+    var y_start = _quat_yaw(scratch_a.r[root_node])
+    var y_end = _quat_yaw(scratch_b.r[root_node])
+
+    var cycle_dp = p_end - p_start
+    var cycle_dy = _wrap_rad(y_end - y_start)
+    var extra_cycles = Float32(max(0, wrapped_loops - 1))
+    var dp = (p_end - p_prev) + cycle_dp * extra_cycles + (p_cur - p_start)
+    var dy = _wrap_rad(y_end - y_prev) + cycle_dy * extra_cycles + _wrap_rad(y_cur - y_start)
+    return (dp, dy)
+
+
 def extract_root_motion(
     model: NativeModel,
     clip: Int,
@@ -321,39 +380,11 @@ def extract_root_motion(
     Handles forward and backward loop wraps cleanly via `(end - prev) + (cur - start)`
     without dropping wrap frames or clamping large displacements at `0.5m`.
     """
-    if clip < 0 or clip >= len(model.animations) or root_node < 0 or root_node >= len(model.nodes):
-        return (Vec3(), Float32(0.0))
-    var dur = model.animations[clip].duration
-    if dur <= Float32(0.0):
-        return (Vec3(), Float32(0.0))
-
-    sample_pose(model, clip, prev_time, scratch_a)
-    sample_pose(model, clip, cur_time, scratch_b)
-    var p_prev = scratch_a.t[root_node]
-    var p_cur = scratch_b.t[root_node]
-    var y_prev = _quat_yaw(scratch_a.r[root_node])
-    var y_cur = _quat_yaw(scratch_b.r[root_node])
-
-    var wrapped_loops = looped
-    if wrapped_loops == 0 and cur_time < prev_time - Float32(1.0e-5):
-        wrapped_loops = 1
-
-    if wrapped_loops <= 0:
-        return (p_cur - p_prev, _wrap_rad(y_cur - y_prev))
-
-    sample_pose(model, clip, Float32(0.0), scratch_a)
-    sample_pose(model, clip, dur, scratch_b)
-    var p_start = scratch_a.t[root_node]
-    var p_end = scratch_b.t[root_node]
-    var y_start = _quat_yaw(scratch_a.r[root_node])
-    var y_end = _quat_yaw(scratch_b.r[root_node])
-
-    var cycle_dp = p_end - p_start
-    var cycle_dy = _wrap_rad(y_end - y_start)
-    var extra_cycles = Float32(max(0, wrapped_loops - 1))
-    var dp = (p_end - p_prev) + cycle_dp * extra_cycles + (p_cur - p_start)
-    var dy = _wrap_rad(y_end - y_prev) + cycle_dy * extra_cycles + _wrap_rad(y_cur - y_start)
-    return (dp, dy)
+    var empty_clips = List[CompressedAnimClip]()
+    var empty_map = List[Int]()
+    return _extract_root_motion_or_compressed(
+        empty_clips, empty_map, model, clip, prev_time, cur_time, looped, root_node, scratch_a, scratch_b
+    )
 
 
 def extract_root_motion(
@@ -389,6 +420,8 @@ def sample_compressed_pose(
             pose.r[tr.node] = tr.sample_quat(t, dur)
         elif tr.kind == TRACK_KIND_SCALE:
             pose.s[tr.node] = tr.sample_vec3(t, dur)
+        elif tr.kind == TRACK_KIND_WEIGHTS:
+            pose.morphs[tr.node] = tr.sample_weights(t, dur)
 
 
 def _sample_clip_or_compressed(
@@ -2127,8 +2160,9 @@ struct Animator(Copyable, Movable):
                 self._swap_slot_node_clocks(slot_idx)
                 return res
             return self._extract_blend_node_root_motion(model, st_bn, 0)
-        if st_clip >= 0 and st_clip < len(model.animations):
-            var ext = extract_root_motion(
+        if st_clip >= 0 and (st_clip < len(model.animations) or st_clip < len(self.compressed_clip_map)):
+            var ext = _extract_root_motion_or_compressed(
+                self.compressed_clips, self.compressed_clip_map,
                 model, st_clip, sl_prev_t, sl_cur_t, sl_looped,
                 self.root_node, self.root_scratch_a, self.root_scratch_b,
             )
@@ -2153,7 +2187,10 @@ struct Animator(Copyable, Movable):
                     continue
                 var t0 = self.sample_time(c, lead2, sl_prev_ph, sp_sync2)
                 var t1 = self.sample_time(c, lead2, sl_ph, sp_sync2)
-                var ext = extract_root_motion(model, c, t0, t1, sl_looped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, sl_looped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                 sum_d = sum_d + ext[0] * ws2[idx]
                 sum_y += ext[1] * ws2[idx]
                 sum_w += ws2[idx]
@@ -2178,7 +2215,10 @@ struct Animator(Copyable, Movable):
                     continue
                 var t0 = self.sample_time(c, lead1, sl_prev_ph, sp_sync1)
                 var t1 = self.sample_time(c, lead1, sl_ph, sp_sync1)
-                var ext = extract_root_motion(model, c, t0, t1, sl_looped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, sl_looped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                 sum_d = sum_d + ext[0] * ws1[idx]
                 sum_y += ext[1] * ws1[idx]
                 sum_w += ws1[idx]
@@ -2204,8 +2244,9 @@ struct Animator(Copyable, Movable):
         var bn_wp = self.graph.blend_nodes[node_idx].weight_param
 
         if bn_kind == BLEND_NODE_CLIP:
-            if bn_clip >= 0 and bn_clip < len(model.animations):
-                var ext = extract_root_motion(
+            if bn_clip >= 0 and (bn_clip < len(model.animations) or bn_clip < len(self.compressed_clip_map)):
+                var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
                     model, bn_clip, self.node_prev_times[node_idx], self.node_times[node_idx],
                     self.node_looped[node_idx], self.root_node, self.root_scratch_a, self.root_scratch_b,
                 )
@@ -2234,7 +2275,10 @@ struct Animator(Copyable, Movable):
                 var t0 = self.sample_time(c, lead_clip, self.node_prev_phases[node_idx], sp_sync)
                 var t1 = self.sample_time(c, lead_clip, self.node_phases[node_idx], sp_sync)
                 var wrapped = 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0
-                var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                 sum_d = sum_d + ext[0] * ws[i]
                 sum_yaw += ext[1] * ws[i]
                 sum_w += ws[i]
@@ -2266,7 +2310,10 @@ struct Animator(Copyable, Movable):
                 var t0 = self.sample_time(c, lead_clip2, self.node_prev_phases[node_idx], sp_sync2)
                 var t1 = self.sample_time(c, lead_clip2, self.node_phases[node_idx], sp_sync2)
                 var wrapped = 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0
-                var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                 sum_d = sum_d + ext[0] * ws2[i]
                 sum_yaw += ext[1] * ws2[i]
                 sum_w += ws2[i]
@@ -2291,8 +2338,9 @@ struct Animator(Copyable, Movable):
                 var s_b1d = self.graph.states[cur_s].blend
                 if s_bn >= 0:
                     return self._extract_blend_node_root_motion(model, s_bn, depth + 1)
-                if s_clip >= 0 and s_clip < len(model.animations):
-                    var ext = extract_root_motion(
+                if s_clip >= 0 and (s_clip < len(model.animations) or s_clip < len(self.compressed_clip_map)):
+                    var ext = _extract_root_motion_or_compressed(
+                        self.compressed_clips, self.compressed_clip_map,
                         model, s_clip, self.sub_sm_prev_times[node_idx], self.sub_sm_times[node_idx],
                         self.node_looped[node_idx], self.root_node, self.root_scratch_a, self.root_scratch_b,
                     )
@@ -2321,7 +2369,10 @@ struct Animator(Copyable, Movable):
                             var t0 = self.sample_time(c, lead_clip2, self.node_prev_phases[node_idx], sp_sync2)
                             var t1 = self.sample_time(c, lead_clip2, self.node_phases[node_idx], sp_sync2)
                             var wrapped = max(self.node_looped[node_idx], 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0)
-                            var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                            var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                             sum_d = sum_d + ext[0] * ws2[i]
                             sum_yaw += ext[1] * ws2[i]
                             sum_w += ws2[i]
@@ -2349,7 +2400,10 @@ struct Animator(Copyable, Movable):
                             var t0 = self.sample_time(c, lead_clip1, self.node_prev_phases[node_idx], sp_sync1)
                             var t1 = self.sample_time(c, lead_clip1, self.node_phases[node_idx], sp_sync1)
                             var wrapped = max(self.node_looped[node_idx], 1 if self.node_phases[node_idx] < self.node_prev_phases[node_idx] else 0)
-                            var ext = extract_root_motion(model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b)
+                            var ext = _extract_root_motion_or_compressed(
+                    self.compressed_clips, self.compressed_clip_map,
+                    model, c, t0, t1, wrapped, self.root_node, self.root_scratch_a, self.root_scratch_b,
+                )
                             sum_d = sum_d + ext[0] * ws1[i]
                             sum_yaw += ext[1] * ws1[i]
                             sum_w += ws1[i]
@@ -2917,8 +2971,10 @@ struct Animator(Copyable, Movable):
                     raw_delta = bn_rm[0]
                     raw_yaw = bn_rm[1]
                     handled = True
-            elif active_clip >= 0 and active_clip < len(model.animations) and st.clip >= 0:
-                var extracted = extract_root_motion(
+            elif active_clip >= 0 and (active_clip < len(model.animations) or active_clip < len(self.compressed_clip_map)) and st.clip >= 0:
+                var extracted = _extract_root_motion_or_compressed(
+                    self.compressed_clips,
+                    self.compressed_clip_map,
                     model,
                     active_clip,
                     self.prev_clip_time,
@@ -2947,7 +3003,8 @@ struct Animator(Copyable, Movable):
                             continue
                         var t0 = self.sample_time(clip, lead2d, self.prev_phase, space2d.sync)
                         var t1 = self.sample_time(clip, lead2d, self.phase, space2d.sync)
-                        var ext = extract_root_motion(
+                        var ext = _extract_root_motion_or_compressed(
+                            self.compressed_clips, self.compressed_clip_map,
                             model, clip, t0, t1, self.last_looped, self.root_node,
                             self.root_scratch_a, self.root_scratch_b,
                         )
@@ -2975,7 +3032,8 @@ struct Animator(Copyable, Movable):
                             continue
                         var t0 = self.sample_time(clip, lead1d, self.prev_phase, space1d.sync)
                         var t1 = self.sample_time(clip, lead1d, self.phase, space1d.sync)
-                        var ext = extract_root_motion(
+                        var ext = _extract_root_motion_or_compressed(
+                            self.compressed_clips, self.compressed_clip_map,
                             model, clip, t0, t1, self.last_looped, self.root_node,
                             self.root_scratch_a, self.root_scratch_b,
                         )

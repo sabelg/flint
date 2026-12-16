@@ -1177,6 +1177,11 @@ struct NetTransportResource(Resource, Movable):
                     self.webrtc_outbox.append((i, drtx[1].copy()))
                     emitted += 1
             else:
+                if sess.sctp_sack_pending:
+                    var sack = sess.seal_sctp_sack()
+                    if sack[0] and len(sack[1]) > 0:
+                        self.webrtc_outbox.append((i, sack[1].copy()))
+                        emitted += 1
                 var srtx = sess.poll_sctp_retransmit(now_ms)
                 for k in range(len(srtx)):
                     self.webrtc_outbox.append((i, srtx[k].copy()))

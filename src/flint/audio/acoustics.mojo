@@ -621,20 +621,19 @@ struct AcousticPortalGraph(Copyable, Movable):
         var eps = Float32(0.025)
         for i in range(n):
             var pi = self.portals[i]
-            if pi.openness <= Float32(0.01):
-                continue
+            # Include closed portals in the connectivity graph; dynamic `openness` is filtered at query time!
+            var pi_full = pi
+            pi_full.openness = Float32(1.0)
             for j in range(i + 1, n):
                 var pj = self.portals[j]
-                if pj.openness <= Float32(0.01):
-                    continue
                 if not pi.shares_room(pj):
                     continue
-                var wi = pi.closest_point_in_opening(pj.center)
-                var wj = pj.closest_point_in_opening(wi)
-                wi = pi.closest_point_in_opening(wj)
+                var pj_full = pj
+                pj_full.openness = Float32(1.0)
+                var wi = pi_full.closest_point_in_opening(pj_full.center)
+                var wj = pj_full.closest_point_in_opening(wi)
+                wi = pi_full.closest_point_in_opening(wj)
                 var d = (wj - wi).length()
-                if d <= eps * Float32(2.0):
-                    continue
                 if not _bvh_segment_clear(bvh, has_bvh, wi, wj, eps):
                     continue
                 self.adj[i].append(j)
@@ -695,16 +694,16 @@ def _score_portal_chain(
         var cur_pt = wps[k] if k < m else emitter_pos
         var seg = cur_pt - prev_pt
         var seg_d = seg.length()
-        if seg_d <= eps * Float32(2.0):
-            return
-        if not _bvh_segment_clear(bvh, has_bvh, prev_pt, cur_pt, eps):
-            return
-        var u = seg * (Float32(1.0) / seg_d)
-        if has_prev_dir:
-            var cos_b = max(Float32(-1.0), min(Float32(1.0), prev_dir.dot(u)))
-            total_bend += acos(cos_b)
-        prev_dir = u
-        has_prev_dir = True
+        if seg_d > eps * Float32(2.0):
+            if not _bvh_segment_clear(bvh, has_bvh, prev_pt, cur_pt, eps):
+                return
+        if seg_d > Float32(1.0e-5):
+            var u = seg * (Float32(1.0) / seg_d)
+            if has_prev_dir:
+                var cos_b = max(Float32(-1.0), min(Float32(1.0), prev_dir.dot(u)))
+                total_bend += acos(cos_b)
+            prev_dir = u
+            has_prev_dir = True
         path_d += seg_d
         prev_pt = cur_pt
         if k < m:
@@ -807,18 +806,17 @@ def _evaluate_portal_diffraction_graph(
         anchor_pt.append(p.center)
         if p.openness <= Float32(0.01):
             continue
-        # Seed portals directly visible from listener_pos
+        # Seed portals directly visible from listener_pos (including when listener stands inside the doorway!)
         var wl = p.closest_point_in_opening(listener_pos)
         var dl = (wl - listener_pos).length()
-        if dl > eps * Float32(2.0) and _bvh_segment_clear(bvh, has_bvh, listener_pos, wl, eps):
+        if _bvh_segment_clear(bvh, has_bvh, listener_pos, wl, eps):
             var closure_pen = (Float32(1.0) - p.openness) * Float32(6.0)
             dist_cost[i] = dl + closure_pen
             hops[i] = 1
             anchor_pt[i] = wl
-        # Pre-check direct visibility from portal to emitter_pos
+        # Pre-check direct visibility from portal to emitter_pos (including when emitter stands inside the doorway!)
         var we = p.closest_point_in_opening(emitter_pos)
-        var de = (emitter_pos - we).length()
-        if de > eps * Float32(2.0) and _bvh_segment_clear(bvh, has_bvh, we, emitter_pos, eps):
+        if _bvh_segment_clear(bvh, has_bvh, we, emitter_pos, eps):
             goal_clear[i] = True
 
     for _ in range(n_portals):
@@ -861,8 +859,6 @@ def _evaluate_portal_diffraction_graph(
                 ref pv = portals[v]
                 var wv = pv.closest_point_in_opening(anchor_pt[u])
                 var seg_d = (wv - anchor_pt[u]).length()
-                if seg_d <= eps * Float32(2.0):
-                    continue
                 var cand = dist_cost[u] + seg_d + (Float32(1.0) - pv.openness) * Float32(6.0)
                 if cand < dist_cost[v]:
                     dist_cost[v] = cand
@@ -880,8 +876,6 @@ def _evaluate_portal_diffraction_graph(
                 var wv = pv.closest_point_in_opening(wu)
                 wu = pu.closest_point_in_opening(wv)
                 var seg_d = (wv - wu).length()
-                if seg_d <= eps * Float32(2.0):
-                    continue
                 var cand = dist_cost[u] + seg_d + (Float32(1.0) - pv.openness) * Float32(6.0)
                 if cand >= dist_cost[v]:
                     continue
