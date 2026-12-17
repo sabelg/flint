@@ -33,12 +33,18 @@ from flint.wasm_jit.types import (
     WASM_VT_FUNCREF,
     WASM_VT_I32,
     WASM_VT_I64,
+    WASM_VT_V128,
     WasmJitCtx,
     WasmJitFuncInput,
     WasmJitModuleInput,
     WasmJitTypeSig,
     jit_compute_max_stack_depth,
     jit_count_entry_bb_ops,
+    jit_is_scalar_valtype,
+    jit_is_supported_valtype,
+    jit_sig_param_slots,
+    jit_sig_result_slots,
+    jit_valtype_slots,
 )
 from flint.wasm_jit.exec_mem import (
     WasmJitCompiledModule,

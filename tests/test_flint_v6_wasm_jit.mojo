@@ -47,6 +47,7 @@ from flint.app.mod_sandbox import (
     WASM_VAL_FUNCREF,
     WASM_VAL_I32,
     WASM_VAL_I64,
+    WASM_VAL_V128,
     WasmVal,
     sign_flmod_manifest,
     verify_flmod_manifest,
@@ -239,6 +240,7 @@ def _run_diff(
         for k in range(len(vm_i.last_results)):
             assert_equal(vm_j.last_results[k].kind, vm_i.last_results[k].kind)
             assert_equal(vm_j.last_results[k].bits, vm_i.last_results[k].bits)
+            assert_equal(vm_j.last_results[k].hi_bits, vm_i.last_results[k].hi_bits)
     assert_equal(len(vm_j.memory), len(vm_i.memory))
     for mi in range(len(vm_i.memory)):
         if vm_j.memory[mi] != vm_i.memory[mi]:
@@ -2087,6 +2089,357 @@ def test_15_r10_v33_zero_p0_hardening_regressions() raises:
     print("  [PASS] (15) Round 10 (v33) Zero-P0 Wasm JIT & Sandbox Hardening Regressions")
 
 
+# ---------------------------------------------------------------------------
+# (16) v34 Tier-2 Wasm JIT: x86_64 O(1) br_table, RegCache/Peepholes & SIMD v128
+# ---------------------------------------------------------------------------
+
+def _emit_fd(mut ops: List[UInt8], sub: Int):
+    ops.append(0xFD)
+    _uleb(ops, sub)
+
+
+def _make_simd_fn_mod(
+    export_name: String,
+    params: List[UInt8],
+    results: List[UInt8],
+    local_v128s: Int,
+    body_ops: List[UInt8],
+    has_mem: Bool = False,
+) -> List[UInt8]:
+    var w = _wasm_header()
+    var tsec = List[UInt8]()
+    _uleb(tsec, 1)
+    tsec.append(0x60)
+    _uleb(tsec, len(params))
+    for i in range(len(params)):
+        tsec.append(params[i])
+    _uleb(tsec, len(results))
+    for i in range(len(results)):
+        tsec.append(results[i])
+    _push_sec(w, 1, tsec)
+    _push_sec(w, 3, [UInt8(1), 0])
+    if has_mem:
+        var msec = List[UInt8]()
+        _uleb(msec, 1); msec.append(1); _uleb(msec, 1); _uleb(msec, 4)
+        _push_sec(w, 5, msec)
+    var esec = List[UInt8]()
+    _uleb(esec, 1); _push_str(esec, export_name); esec.append(0x00); _uleb(esec, 0)
+    _push_sec(w, 7, esec)
+    var body = List[UInt8]()
+    if local_v128s > 0:
+        _uleb(body, 1)
+        _uleb(body, local_v128s)
+        body.append(WASM_VAL_V128)
+    else:
+        _uleb(body, 0)
+    for i in range(len(body_ops)):
+        body.append(body_ops[i])
+    body.append(0x0B)
+    var csec = List[UInt8]()
+    _uleb(csec, 1); _uleb(csec, len(body))
+    for i in range(len(body)):
+        csec.append(body[i])
+    _push_sec(w, 10, csec)
+    return w^
+
+
+def test_16_v34_tier2_jit_x86_br_table_regcache_and_simd_v128() raises:
+    # (a) x86_64 O(1) RIP-Relative Jump Table for `br_table` (0x0E) + ARM64 differential parity
+    var jt_ops: List[UInt8] = [
+        0x02, WASM_VAL_I32,            # outer -> i32
+          0x02, WASM_BLOCK_VOID,       # def
+            0x02, WASM_BLOCK_VOID,     # c4
+              0x02, WASM_BLOCK_VOID,   # c3
+                0x02, WASM_BLOCK_VOID, # c2
+                  0x02, WASM_BLOCK_VOID, # c1
+                    0x02, WASM_BLOCK_VOID, # c0
+                      0x20, 0x00,
+                      0x0E, 0x05, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,  # br_table [0..4] def=5
+                    0x0B,
+                    0x41, 11, 0x0C, 0x05,
+                  0x0B,
+                  0x41, 22, 0x0C, 0x04,
+                0x0B,
+                0x41, 33, 0x0C, 0x03,
+              0x0B,
+              0x41, 44, 0x0C, 0x02,
+            0x0B,
+            0x41, 55, 0x0C, 0x01,
+          0x0B,
+          0x41, 0xE3, 0x00,  # 99
+        0x0B,
+    ]
+    var jt_w = _make_single_fn_mod("sw6", [WASM_VAL_I32], [WASM_VAL_I32], 0, jt_ops)
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(0)])[1][0].as_i32(), Int32(11))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(1)])[1][0].as_i32(), Int32(22))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(2)])[1][0].as_i32(), Int32(33))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(3)])[1][0].as_i32(), Int32(44))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(4)])[1][0].as_i32(), Int32(55))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(5)])[1][0].as_i32(), Int32(99))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(999)])[1][0].as_i32(), Int32(99))
+    assert_equal(_run_diff(jt_w, "sw6", [WasmVal.i32(-1)])[1][0].as_i32(), Int32(99))
+
+    # Inspect exact x86_64 O(1) RIP-relative jump-table machine code!
+    var jt_mod = WasmJitModuleInput()
+    var jt_sig = WasmJitTypeSig()
+    jt_sig.params.append(WASM_VAL_I32); jt_sig.results.append(WASM_VAL_I32)
+    jt_mod.types.append(jt_sig^)
+    var jt_fn = WasmJitFuncInput(0)
+    jt_fn.code = jt_ops.copy()
+    jt_fn.code.append(0x0B)
+    jt_mod.functions.append(jt_fn^)
+    var jt_x64 = jit_compile_x86_64(jt_mod)
+    assert_true(jt_x64.valid)
+    assert_equal(jt_x64.compiled_func_count, 1)
+    # lea r10, [rip + disp32] (4C 8D 15), movsxd r11, [r10 + rax*4] (4D 63 1C 82),
+    # add r10, r11 (4D 01 DA), jmp r10 (41 FF E2)
+    assert_true(_bytes_contains(jt_x64.code_bytes, [UInt8(0x4C), 0x8D, 0x15]))
+    assert_true(_bytes_contains(jt_x64.code_bytes, [UInt8(0x4D), 0x63, 0x1C, 0x82]))
+    assert_true(_bytes_contains(jt_x64.code_bytes, [UInt8(0x4D), 0x01, 0xDA]))
+    assert_true(_bytes_contains(jt_x64.code_bytes, [UInt8(0x41), 0xFF, 0xE2]))
+
+    # (b) Tier-2 Hot-Local Register Caching & Peephole Fusion Differential Stress:
+    #     fused br_if loops, nested branches, early return, local.tee chaining, >4 locals, and recursion!
+    var loop_ops = List[UInt8]()
+    # params: 0=n, 1=step; locals: 2=i, 3=acc, 4=extra1, 5=extra2 (tests both pinned 0..3 & stack 4..5!)
+    # extra1 = 3; extra2 = step;
+    loop_ops.append(0x41); _sleb32(loop_ops, 3); loop_ops.append(0x21); loop_ops.append(4)
+    loop_ops.append(0x20); loop_ops.append(1); loop_ops.append(0x21); loop_ops.append(5)
+    # loop:
+    loop_ops.append(0x03); loop_ops.append(WASM_BLOCK_VOID)
+    #   i = i + step (tee 2); acc = acc + i (set 3) -> exercises Pattern 2b!
+    loop_ops.append(0x20); loop_ops.append(2)
+    loop_ops.append(0x20); loop_ops.append(5)
+    loop_ops.append(0x6A)
+    loop_ops.append(0x22); loop_ops.append(2)
+    loop_ops.append(0x20); loop_ops.append(3)
+    loop_ops.append(0x6A)
+    loop_ops.append(0x21); loop_ops.append(3)
+    #   extra1 = extra1 + 2 (unpinned local Pattern 2!)
+    loop_ops.append(0x20); loop_ops.append(4)
+    loop_ops.append(0x41); _sleb32(loop_ops, 2)
+    loop_ops.append(0x6A)
+    loop_ops.append(0x21); loop_ops.append(4)
+    #   if i == 17: return acc + extra1 (early exit inside nested if!)
+    loop_ops.append(0x20); loop_ops.append(2)
+    loop_ops.append(0x41); _sleb32(loop_ops, 17)
+    loop_ops.append(0x46)  # i32.eq
+    loop_ops.append(0x04); loop_ops.append(WASM_BLOCK_VOID)
+    loop_ops.append(0x20); loop_ops.append(3)
+    loop_ops.append(0x20); loop_ops.append(4)
+    loop_ops.append(0x6A)
+    loop_ops.append(0x0F)  # return
+    loop_ops.append(0x0B)
+    #   br_if 0 if i < n (fused cmp + br_if!)
+    loop_ops.append(0x20); loop_ops.append(2)
+    loop_ops.append(0x20); loop_ops.append(0)
+    loop_ops.append(0x48)  # i32.lt_s
+    loop_ops.append(0x0D); loop_ops.append(0)
+    loop_ops.append(0x0B)
+    # return acc * extra1 - extra2
+    loop_ops.append(0x20); loop_ops.append(3)
+    loop_ops.append(0x20); loop_ops.append(4)
+    loop_ops.append(0x6C)  # mul
+    loop_ops.append(0x20); loop_ops.append(5)
+    loop_ops.append(0x6B)  # sub
+    var loop_w = _make_single_fn_mod("t2loop", [WASM_VAL_I32, WASM_VAL_I32], [WASM_VAL_I32], 4, loop_ops)
+    assert_equal(_run_diff(loop_w, "t2loop", [WasmVal.i32(10), WasmVal.i32(1)])[0], TRAP_NONE)
+    assert_equal(_run_diff(loop_w, "t2loop", [WasmVal.i32(25), WasmVal.i32(1)])[0], TRAP_NONE)  # hits early exit i==17!
+    assert_equal(_run_diff(loop_w, "t2loop", [WasmVal.i32(100), WasmVal.i32(3)])[0], TRAP_NONE)
+
+    # Non-leaf recursive function with 6 locals (verifies BB cache invalidation across calls!)
+    var rec_ops = List[UInt8]()
+    # param 0=n, local 1=a, local 2=b, local 3=c
+    rec_ops.append(0x20); rec_ops.append(0); rec_ops.append(0x41); _sleb32(rec_ops, 1); rec_ops.append(0x4C)  # n <= 1
+    rec_ops.append(0x04); rec_ops.append(WASM_VAL_I32)
+    rec_ops.append(0x41); _sleb32(rec_ops, 1)
+    rec_ops.append(0x05)
+    rec_ops.append(0x20); rec_ops.append(0); rec_ops.append(0x41); _sleb32(rec_ops, 1); rec_ops.append(0x6B)
+    rec_ops.append(0x22); rec_ops.append(1)  # a = n - 1
+    rec_ops.append(0x10); rec_ops.append(0)  # call self(a) -> must invalidate BB cache for a!
+    rec_ops.append(0x21); rec_ops.append(2)  # b = self(n-1)
+    rec_ops.append(0x20); rec_ops.append(1); rec_ops.append(0x20); rec_ops.append(2); rec_ops.append(0x6A)  # a + b
+    rec_ops.append(0x21); rec_ops.append(3)  # c = a + b
+    rec_ops.append(0x20); rec_ops.append(3); rec_ops.append(0x20); rec_ops.append(0); rec_ops.append(0x6A)  # c + n
+    rec_ops.append(0x0B)
+    var rec_w = _make_single_fn_mod("t2rec", [WASM_VAL_I32], [WASM_VAL_I32], 3, rec_ops)
+    var r_rec = _run_diff(rec_w, "t2rec", [WasmVal.i32(12)])
+    assert_equal(r_rec[0], TRAP_NONE)
+
+    # (c) Wasm 2.0 `0xFD` SIMD `v128`: Validator + Interpreter + Native ARM64 NEON + x86_64 SSE2/4.1!
+    # 1. i32x4 pipeline: v128.const, i32x4.splat, replace_lane, add, sub, mul, extract_lane, v128.load/store, drop, select
+    var i4_ops = List[UInt8]()
+    # Store v128.const [10, -20, 30, 0x12345678] at mem[4] (unaligned!) and load it back!
+    i4_ops.append(0x41); _sleb32(i4_ops, 4)
+    _emit_fd(i4_ops, 12)  # v128.const
+    var c_vals: List[UInt32] = [UInt32(10), UInt32(Int32(-20)), UInt32(30), UInt32(0x12345678)]
+    for vi in range(4):
+        var u = c_vals[vi]
+        i4_ops.append(UInt8(u & 0xFF)); i4_ops.append(UInt8((u >> 8) & 0xFF))
+        i4_ops.append(UInt8((u >> 16) & 0xFF)); i4_ops.append(UInt8((u >> 24) & 0xFF))
+    _emit_fd(i4_ops, 11); i4_ops.append(2); i4_ops.append(0)  # v128.store align=2 off=0
+    i4_ops.append(0x41); _sleb32(i4_ops, 0)
+    _emit_fd(i4_ops, 0); i4_ops.append(2); i4_ops.append(4)   # v128.load align=2 off=4 -> local 1
+    i4_ops.append(0x22); i4_ops.append(1)  # local.tee 1
+    i4_ops.append(0x1A)  # drop v128!
+    # Build v = i32x4.splat(param 0), replace_lane 2 with 7, then ((v + local 1) * v) - local 1
+    i4_ops.append(0x20); i4_ops.append(0)
+    _emit_fd(i4_ops, 17)  # i32x4.splat
+    i4_ops.append(0x41); _sleb32(i4_ops, 7)
+    _emit_fd(i4_ops, 28); i4_ops.append(2)  # i32x4.replace_lane 2
+    i4_ops.append(0x21); i4_ops.append(2)   # local.set 2
+    i4_ops.append(0x20); i4_ops.append(2)
+    i4_ops.append(0x20); i4_ops.append(1)
+    _emit_fd(i4_ops, 174)  # i32x4.add
+    i4_ops.append(0x20); i4_ops.append(2)
+    _emit_fd(i4_ops, 181)  # i32x4.mul
+    i4_ops.append(0x20); i4_ops.append(1)
+    _emit_fd(i4_ops, 177)  # i32x4.sub
+    # Also test v128 select (pick result when param 0 != 0 else local 1)
+    i4_ops.append(0x20); i4_ops.append(1)
+    i4_ops.append(0x20); i4_ops.append(0)
+    i4_ops.append(0x1C); i4_ops.append(1); i4_ops.append(WASM_VAL_V128)  # select v128
+    i4_ops.append(0x22); i4_ops.append(1)
+    # Extract all 4 lanes and combine: lane0 ^ (lane1 + lane2 + lane3)
+    _emit_fd(i4_ops, 27); i4_ops.append(0)
+    i4_ops.append(0x20); i4_ops.append(1); _emit_fd(i4_ops, 27); i4_ops.append(1)
+    i4_ops.append(0x20); i4_ops.append(1); _emit_fd(i4_ops, 27); i4_ops.append(2)
+    i4_ops.append(0x6A)
+    i4_ops.append(0x20); i4_ops.append(1); _emit_fd(i4_ops, 27); i4_ops.append(3)
+    i4_ops.append(0x6A)
+    i4_ops.append(0x73)  # i32.xor
+    var i4_w = _make_simd_fn_mod("simd_i32x4", [WASM_VAL_I32], [WASM_VAL_I32], 2, i4_ops, has_mem=True)
+    var r_i4 = _run_diff(i4_w, "simd_i32x4", [WasmVal.i32(5)])
+    assert_equal(r_i4[0], TRAP_NONE)
+    var r_i4_0 = _run_diff(i4_w, "simd_i32x4", [WasmVal.i32(0)])
+    assert_equal(r_i4_0[0], TRAP_NONE)
+
+    # 2. f32x4 pipeline: splat, replace_lane, add, sub, mul, div, min, max, abs, neg, sqrt, extract_lane + v128 return!
+    var f4_ops = List[UInt8]()
+    # param 0: v128 (a), param 1: v128 (b) -> returns v128
+    # Compute: max(min(abs(neg(a)) + b, a * b - f32x4.splat(1.5)), sqrt(abs(a)) / f32x4.replace_lane(splat(2.0), 3, 4.0))
+    f4_ops.append(0x20); f4_ops.append(0)
+    _emit_fd(f4_ops, 225)  # f32x4.neg
+    _emit_fd(f4_ops, 224)  # f32x4.abs
+    f4_ops.append(0x20); f4_ops.append(1)
+    _emit_fd(f4_ops, 228)  # f32x4.add
+    f4_ops.append(0x20); f4_ops.append(0)
+    f4_ops.append(0x20); f4_ops.append(1)
+    _emit_fd(f4_ops, 230)  # f32x4.mul
+    f4_ops.append(0x43); _f32_le(f4_ops, Float32(1.5))
+    _emit_fd(f4_ops, 19)   # f32x4.splat
+    _emit_fd(f4_ops, 229)  # f32x4.sub
+    _emit_fd(f4_ops, 232)  # f32x4.min
+    f4_ops.append(0x20); f4_ops.append(0)
+    _emit_fd(f4_ops, 224)  # f32x4.abs
+    _emit_fd(f4_ops, 227)  # f32x4.sqrt
+    f4_ops.append(0x43); _f32_le(f4_ops, Float32(2.0))
+    _emit_fd(f4_ops, 19)   # f32x4.splat
+    f4_ops.append(0x43); _f32_le(f4_ops, Float32(4.0))
+    _emit_fd(f4_ops, 32); f4_ops.append(3)  # f32x4.replace_lane 3
+    _emit_fd(f4_ops, 231)  # f32x4.div
+    _emit_fd(f4_ops, 233)  # f32x4.max
+    # Also exercise f32x4.extract_lane 1 -> replace_lane 0 (round-trip)
+    f4_ops.append(0x22); f4_ops.append(2)   # local.tee 2
+    f4_ops.append(0x20); f4_ops.append(2)
+    _emit_fd(f4_ops, 31); f4_ops.append(1)  # f32x4.extract_lane 1
+    _emit_fd(f4_ops, 32); f4_ops.append(0)  # f32x4.replace_lane 0
+    var f4_w = _make_simd_fn_mod("simd_f32x4", [WASM_VAL_V128, WASM_VAL_V128], [WASM_VAL_V128], 1, f4_ops)
+    var va = WasmVal.v128_f32x4(Float32(-4.0), Float32(9.0), Float32(-0.0), Float32(16.0))
+    var vb = WasmVal.v128_f32x4(Float32(2.0), Float32(-3.0), Float32(0.0), Float32(0.5))
+    var r_f4 = _run_diff(f4_w, "simd_f32x4", [va, vb])
+    assert_equal(r_f4[0], TRAP_NONE)
+    assert_equal(r_f4[1][0].kind, WASM_VAL_V128)
+    # Verify lane 3 value: abs(-16)=16; min(16+0.5=16.5, 16*0.5-1.5=6.5)=6.5; sqrt(16)/4=1.0; max(6.5, 1.0)=6.5!
+    assert_equal(r_f4[1][0].lane_f32(3), Float32(6.5))
+
+    # 3. Bitwise v128: and, or, xor, not, bitselect
+    var bw_ops = List[UInt8]()
+    # (a & b) ^ (~(a | b)) then bitselect(prev, a, b)
+    bw_ops.append(0x20); bw_ops.append(0)
+    bw_ops.append(0x20); bw_ops.append(1)
+    _emit_fd(bw_ops, 78)  # v128.and
+    bw_ops.append(0x20); bw_ops.append(0)
+    bw_ops.append(0x20); bw_ops.append(1)
+    _emit_fd(bw_ops, 80)  # v128.or
+    _emit_fd(bw_ops, 77)  # v128.not
+    _emit_fd(bw_ops, 81)  # v128.xor
+    bw_ops.append(0x20); bw_ops.append(0)
+    bw_ops.append(0x20); bw_ops.append(1)
+    _emit_fd(bw_ops, 82)  # v128.bitselect
+    var bw_w = _make_simd_fn_mod("simd_bw", [WASM_VAL_V128, WASM_VAL_V128], [WASM_VAL_V128], 0, bw_ops)
+    var bva = WasmVal.v128(UInt64(0x0123456789ABCDEF), UInt64(0xFEDCBA9876543210))
+    var bvb = WasmVal.v128(UInt64(0x0F0F0F0F55555555), UInt64(0xAAAAAAAAF0F0F0F0))
+    var r_bw = _run_diff(bw_w, "simd_bw", [bva, bvb])
+    assert_equal(r_bw[0], TRAP_NONE)
+    assert_equal(r_bw[1][0].kind, WASM_VAL_V128)
+
+    # 4. v128.load OOB bounds check trap parity (65536 - 12 + 16 > 65536 -> TRAP_MEMORY_OOB!)
+    var oob_ops = List[UInt8]()
+    oob_ops.append(0x20); oob_ops.append(0)
+    _emit_fd(oob_ops, 0); oob_ops.append(0); oob_ops.append(0)
+    var oob_w = _make_simd_fn_mod("simd_oob", [WASM_VAL_I32], [WASM_VAL_V128], 0, oob_ops, has_mem=True)
+    assert_equal(_run_diff(oob_w, "simd_oob", [WasmVal.i32(65524)])[0], TRAP_MEMORY_OOB)
+
+    # 5. Validator rejects out-of-range SIMD lane index (lane=4)
+    var bad_lane_ops = List[UInt8]()
+    bad_lane_ops.append(0x20); bad_lane_ops.append(0)
+    _emit_fd(bad_lane_ops, 27); bad_lane_ops.append(4)  # invalid lane 4!
+    var bad_lane_w = _make_simd_fn_mod("bad_lane", [WASM_VAL_V128], [WASM_VAL_I32], 0, bad_lane_ops)
+    var vm_bad_simd = ModSandboxVm(ModManifest("bad-simd", "1.0", MOD_CAP_ALL))
+    var bad_simd_rej = False
+    try:
+        vm_bad_simd.load_wasm(bad_lane_w, allow_unsigned=True)
+    except:
+        bad_simd_rej = True
+    assert_true(bad_simd_rej)
+    assert_equal(vm_bad_simd.last_trap, TRAP_INVALID_MODULE)
+
+    # 6. Cross-ISA x86_64 SSE2/SSE4.1 SIMD JIT machine code verification
+    var xmod = WasmJitModuleInput()
+    xmod.has_memory = True
+    var xs0 = WasmJitTypeSig()
+    xs0.params.append(WASM_VAL_I32); xs0.results.append(WASM_VAL_I32)
+    var xs1 = WasmJitTypeSig()
+    xs1.params.append(WASM_VAL_V128); xs1.params.append(WASM_VAL_V128); xs1.results.append(WASM_VAL_V128)
+    xmod.types.append(xs0^)
+    xmod.types.append(xs1^)
+    var xf0 = WasmJitFuncInput(0)
+    xf0.local_types.append(WASM_VAL_V128); xf0.local_types.append(WASM_VAL_V128)
+    xf0.code = i4_ops.copy(); xf0.code.append(0x0B)
+    var xf1 = WasmJitFuncInput(1)
+    xf1.local_types.append(WASM_VAL_V128)
+    xf1.code = f4_ops.copy(); xf1.code.append(0x0B)
+    var xf2 = WasmJitFuncInput(1)
+    xf2.code = bw_ops.copy(); xf2.code.append(0x0B)
+    xmod.functions.append(xf0^)
+    xmod.functions.append(xf1^)
+    xmod.functions.append(xf2^)
+
+    var x64_simd = jit_compile_x86_64(xmod)
+    assert_true(x64_simd.valid)
+    assert_equal(x64_simd.compiled_func_count, 3)
+    assert_equal(x64_simd.fallback_func_count, 0)
+    assert_true(len(x64_simd.code_bytes) > 256)
+    # Verify real x86_64 SSE2/4.1 SIMD encodings are emitted!
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0xF3), 0x0F, 0x6F]))        # movdqu load
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x66), 0x0F, 0x70]))        # pshufd
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x66), 0x0F, 0x3A, 0x22]))  # pinsrd
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x66), 0x0F, 0xFE]))        # paddd
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x66), 0x0F, 0x38, 0x40]))  # pmulld
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x0F), 0x58]))              # addps
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x0F), 0x51]))              # sqrtps
+    assert_true(_bytes_contains(x64_simd.code_bytes, [UInt8(0x66), 0x0F, 0xDF]))        # pandn (bitselect)
+
+    print(
+        "  [PASS] (16) v34 Tier-2 JIT: x86_64 O(1) br_table, regcache/peepholes & Wasm 2.0 0xFD SIMD v128 (x86_64_simd="
+        + String(len(x64_simd.code_bytes))
+        + "B, jt_x64="
+        + String(len(jt_x64.code_bytes))
+        + "B)"
+    )
+
+
 def main() raises:
     print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0/3.0 W^X JIT Suite")
     test_1_control_flow_recursion_and_globals()
@@ -2104,4 +2457,5 @@ def main() raises:
     test_13_pod1_p0_p1_p2_security_and_wasi_regressions()
     test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64()
     test_15_r10_v33_zero_p0_hardening_regressions()
-    print("[Flint v6] All 15 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
+    test_16_v34_tier2_jit_x86_br_table_regcache_and_simd_v128()
+    print("[Flint v6] All 16 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")

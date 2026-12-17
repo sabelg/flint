@@ -47,16 +47,22 @@ from flint.wasm_jit.types import (
     WASM_TRAP_OUT_OF_FUEL,
     WASM_TRAP_STACK_OVERFLOW,
     WASM_TRAP_UNREACHABLE,
+    WASM_VT_I32,
+    WASM_VT_V128,
     WasmJitModuleInput,
     jit_count_entry_bb_ops,
     jit_decode_blocktype,
     jit_is_scalar_valtype,
+    jit_is_supported_valtype,
     jit_read_i32_leb,
     jit_read_i64_leb,
     jit_read_u32_le,
     jit_read_u32_leb,
     jit_read_u64_le,
+    jit_sig_param_slots,
+    jit_sig_result_slots,
     jit_type_sig_supported,
+    jit_valtype_slots,
 )
 from flint.wasm_jit.exec_mem import WasmJitCompiledModule
 
@@ -70,6 +76,10 @@ comptime _R1: UInt32 = 1
 comptime _R2: UInt32 = 2
 comptime _R3: UInt32 = 3
 comptime _R4: UInt32 = 4
+comptime _R5: UInt32 = 5   # Tier-2 local pin / basic-block cache reg 0
+comptime _R6: UInt32 = 6   # Tier-2 local pin / basic-block cache reg 1
+comptime _R7: UInt32 = 7   # Tier-2 local pin / basic-block cache reg 2
+comptime _R8: UInt32 = 8   # Tier-2 basic-block cache reg 3
 comptime _R9: UInt32 = 9
 comptime _R10: UInt32 = 10
 comptime _R11: UInt32 = 11
@@ -199,6 +209,9 @@ struct Arm64Emitter(Copyable, Movable):
     def add_x_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
         self.emit(UInt32(0x91000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
 
+    def add_w_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
+        self.emit(UInt32(0x11000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
+
     def add_sp_reg(mut self, rm: UInt32):
         # Extended-register ADD SP, SP, Xm, UXTX #0 (never use shifted-register add_x where reg 31 is XZR!)
         self.emit(UInt32(0x8B2063FF) | ((rm & 31) << 16))
@@ -211,6 +224,9 @@ struct Arm64Emitter(Copyable, Movable):
 
     def sub_x_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
         self.emit(UInt32(0xD1000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
+
+    def sub_w_imm(mut self, rd: UInt32, rn: UInt32, imm12: UInt32):
+        self.emit(UInt32(0x51000000) | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd)
 
     def sub_sp_reg(mut self, rm: UInt32):
         # Extended-register SUB SP, SP, Xm, UXTX #0 (never use shifted-register sub_x where reg 31 is XZR!)
@@ -570,6 +586,95 @@ struct Arm64Emitter(Copyable, Movable):
         var ft = UInt32(0x00400000) if src_f64 else UInt32(0)
         self.emit(UInt32(0x1E390000) | sf | ft | (fn_ << 5) | rd)
 
+    # --- ARM64 Advanced SIMD / NEON (128-bit Q / V.4S / V.16B) ---
+    def ldr_q_uoff(mut self, qt: UInt32, rn: UInt32, imm12_16b: UInt32 = 0):
+        self.emit(UInt32(0x3DC00000) | ((imm12_16b & 0xFFF) << 10) | (rn << 5) | qt)
+
+    def str_q_uoff(mut self, qt: UInt32, rn: UInt32, imm12_16b: UInt32 = 0):
+        self.emit(UInt32(0x3D800000) | ((imm12_16b & 0xFFF) << 10) | (rn << 5) | qt)
+
+    def ldur_q(mut self, qt: UInt32, rn: UInt32, simm9: Int):
+        self.emit(UInt32(0x3CC00000) | ((UInt32(simm9) & 0x1FF) << 12) | (rn << 5) | qt)
+
+    def stur_q(mut self, qt: UInt32, rn: UInt32, simm9: Int):
+        self.emit(UInt32(0x3C800000) | ((UInt32(simm9) & 0x1FF) << 12) | (rn << 5) | qt)
+
+    def ldr_q_pre(mut self, qt: UInt32, rn: UInt32, simm9: Int):
+        self.emit(UInt32(0x3CC00C00) | ((UInt32(simm9) & 0x1FF) << 12) | (rn << 5) | qt)
+
+    def str_q_post(mut self, qt: UInt32, rn: UInt32, simm9: Int):
+        self.emit(UInt32(0x3C800400) | ((UInt32(simm9) & 0x1FF) << 12) | (rn << 5) | qt)
+
+    def ins_v_d(mut self, vd: UInt32, lane: UInt32, rn: UInt32):
+        # INS Vd.D[lane], Xn
+        self.emit(UInt32(0x4E081C00) | ((lane & 1) << 20) | (rn << 5) | vd)
+
+    def dup_v4s(mut self, vd: UInt32, rn: UInt32):
+        # DUP Vd.4S, Wn
+        self.emit(UInt32(0x4E040C00) | (rn << 5) | vd)
+
+    def umov_w_vs(mut self, rd: UInt32, vn: UInt32, lane: UInt32):
+        # UMOV Wd, Vn.S[lane] (zero-extends Wd -> Xd)
+        var imm5 = ((lane & 3) << 3) | UInt32(4)
+        self.emit(UInt32(0x0E003C00) | (imm5 << 16) | (vn << 5) | rd)
+
+    def ins_v_s(mut self, vd: UInt32, lane: UInt32, rn: UInt32):
+        # INS Vd.S[lane], Wn
+        var imm5 = ((lane & 3) << 3) | UInt32(4)
+        self.emit(UInt32(0x4E001C00) | (imm5 << 16) | (rn << 5) | vd)
+
+    def not_v16b(mut self, vd: UInt32, vn: UInt32):
+        self.emit(UInt32(0x6E205800) | (vn << 5) | vd)
+
+    def and_v16b(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4E201C00) | (vm << 16) | (vn << 5) | vd)
+
+    def orr_v16b(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4EA01C00) | (vm << 16) | (vn << 5) | vd)
+
+    def eor_v16b(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x6E201C00) | (vm << 16) | (vn << 5) | vd)
+
+    def bsl_v16b(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        # Vd = (Vn & Vd) | (Vm & ~Vd)
+        self.emit(UInt32(0x6E601C00) | (vm << 16) | (vn << 5) | vd)
+
+    def add_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4EA08400) | (vm << 16) | (vn << 5) | vd)
+
+    def sub_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x6EA08400) | (vm << 16) | (vn << 5) | vd)
+
+    def mul_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4EA09C00) | (vm << 16) | (vn << 5) | vd)
+
+    def fabs_v4s(mut self, vd: UInt32, vn: UInt32):
+        self.emit(UInt32(0x4EA0F800) | (vn << 5) | vd)
+
+    def fneg_v4s(mut self, vd: UInt32, vn: UInt32):
+        self.emit(UInt32(0x6EA0F800) | (vn << 5) | vd)
+
+    def fsqrt_v4s(mut self, vd: UInt32, vn: UInt32):
+        self.emit(UInt32(0x6EA1F800) | (vn << 5) | vd)
+
+    def fadd_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4E20D400) | (vm << 16) | (vn << 5) | vd)
+
+    def fsub_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4EA0D400) | (vm << 16) | (vn << 5) | vd)
+
+    def fmul_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x6E20DC00) | (vm << 16) | (vn << 5) | vd)
+
+    def fdiv_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x6E20FC00) | (vm << 16) | (vn << 5) | vd)
+
+    def fmin_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4EA0F400) | (vm << 16) | (vn << 5) | vd)
+
+    def fmax_v4s(mut self, vd: UInt32, vn: UInt32, vm: UInt32):
+        self.emit(UInt32(0x4E20F400) | (vm << 16) | (vn << 5) | vd)
+
 
 # ---------------------------------------------------------------------------
 # Control-Flow Label Bookkeeping
@@ -590,6 +695,7 @@ struct _Arm64CtrlBlock(Copyable, Movable):
     var else_patch_idx: Int       # For IF false-branch -> else/end
     var end_patches: List[Int]    # All forward `b` patches targeting `end`
     var unreachable: Bool
+    var bt_pc: Int                # Byte offset of blocktype immediate (for v128 result tracking)
 
     def __init__(
         out self,
@@ -598,6 +704,7 @@ struct _Arm64CtrlBlock(Copyable, Movable):
         result_arity: Int,
         stack_depth: Int,
         start_word: Int,
+        bt_pc: Int = -1,
     ):
         self.kind = kind
         self.param_arity = param_arity
@@ -607,6 +714,7 @@ struct _Arm64CtrlBlock(Copyable, Movable):
         self.else_patch_idx = -1
         self.end_patches = List[Int]()
         self.unreachable = False
+        self.bt_pc = bt_pc
 
     def __init__(out self, *, copy: Self):
         self.kind = copy.kind
@@ -617,6 +725,7 @@ struct _Arm64CtrlBlock(Copyable, Movable):
         self.else_patch_idx = copy.else_patch_idx
         self.end_patches = copy.end_patches.copy()
         self.unreachable = copy.unreachable
+        self.bt_pc = copy.bt_pc
 
 
 # ---------------------------------------------------------------------------
@@ -631,6 +740,257 @@ def _emit_push_x(mut e: Arm64Emitter, reg: UInt32):
 def _emit_pop_x(mut e: Arm64Emitter, reg: UInt32):
     # reg = *--x24
     e.ldr_x_pre(reg, _R24, -8)
+
+
+def _emit_push_q(mut e: Arm64Emitter, qreg: UInt32):
+    # *q(x24)++ = qreg (16 bytes contiguous little-endian)
+    e.str_q_post(qreg, _R24, 16)
+
+
+def _emit_pop_q(mut e: Arm64Emitter, qreg: UInt32):
+    # qreg = *--q(x24)
+    e.ldr_q_pre(qreg, _R24, -16)
+
+
+def _emit_load_local_q(mut e: Arm64Emitter, qreg: UInt32, byte_off: Int):
+    if byte_off <= 240:
+        e.ldur_q(qreg, _R23, byte_off)
+    else:
+        e.add_x_imm(_R9, _R23, UInt32(byte_off))
+        e.ldr_q_uoff(qreg, _R9, 0)
+
+
+def _emit_store_local_q(mut e: Arm64Emitter, qreg: UInt32, byte_off: Int):
+    if byte_off <= 240:
+        e.stur_q(qreg, _R23, byte_off)
+    else:
+        e.add_x_imm(_R9, _R23, UInt32(byte_off))
+        e.str_q_uoff(qreg, _R9, 0)
+
+
+def _arm64_func_has_calls(code: List[UInt8]) -> Bool:
+    """Scans Wasm bytecode once to detect any call or host-helper invocation (`0x10..0x13`, `0x40`, `0xFC 10/11`)."""
+    var pc = 0
+    var n = len(code)
+    while pc < n:
+        var op = code[pc]
+        pc += 1
+        if op == 0x10 or op == 0x11 or op == 0x12 or op == 0x13 or op == 0x40:
+            return True
+        if op == 0x02 or op == 0x03 or op == 0x04:
+            if pc < n:
+                var bt = code[pc]
+                if bt == 0x40 or jit_is_supported_valtype(bt) or bt == 0x70 or bt == 0x6F:
+                    pc += 1
+                else:
+                    _ = jit_read_i32_leb(code, pc)
+        elif op == 0x0C or op == 0x0D or (op >= 0x20 and op <= 0x26) or op == 0xD2:
+            _ = jit_read_u32_leb(code, pc)
+        elif op == 0xD0 or op == 0x3F:
+            pc += 1
+        elif op == 0x0E:
+            var cnt = Int(jit_read_u32_leb(code, pc))
+            if cnt < 0 or cnt >= n - pc or cnt > 16384:
+                return True
+            for _ in range(cnt + 1):
+                _ = jit_read_u32_leb(code, pc)
+        elif op == 0x1C:
+            var nv = Int(jit_read_u32_leb(code, pc))
+            pc += nv
+        elif op >= 0x28 and op <= 0x3E:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+        elif op == 0x41:
+            _ = jit_read_i32_leb(code, pc)
+        elif op == 0x42:
+            _ = jit_read_i64_leb(code, pc)
+        elif op == 0x43:
+            pc += 4
+        elif op == 0x44:
+            pc += 8
+        elif op == 0xFC:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 10 or sub == 11:
+                return True
+            if sub == 8:
+                _ = jit_read_u32_leb(code, pc)
+                pc += 1
+            elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
+                _ = jit_read_u32_leb(code, pc)
+            elif sub == 12 or sub == 14:
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+        elif op == 0xFD:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 0 or sub == 11:
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+            elif sub == 12 or sub == 13:
+                pc += 16
+            elif sub >= 21 and sub <= 34:
+                pc += 1
+    return False
+
+
+struct _Arm64LocalCache(Copyable, Movable):
+    """Tier-2 basic-block write-through scalar local register cache (`x5..x8`) for non-leaf functions.
+    Strictly invalidated at every control-flow merge, branch, or call boundary."""
+    var enabled: Bool
+    var loc0: Int
+    var loc1: Int
+    var loc2: Int
+    var loc3: Int
+    var next_slot: Int
+
+    def __init__(out self, enabled: Bool):
+        self.enabled = enabled
+        self.loc0 = -1
+        self.loc1 = -1
+        self.loc2 = -1
+        self.loc3 = -1
+        self.next_slot = 0
+
+    def __init__(out self, *, copy: Self):
+        self.enabled = copy.enabled
+        self.loc0 = copy.loc0
+        self.loc1 = copy.loc1
+        self.loc2 = copy.loc2
+        self.loc3 = copy.loc3
+        self.next_slot = copy.next_slot
+
+    @always_inline
+    def invalidate(mut self):
+        self.loc0 = -1
+        self.loc1 = -1
+        self.loc2 = -1
+        self.loc3 = -1
+        self.next_slot = 0
+
+    @always_inline
+    def _slot_reg(self, slot: Int) -> UInt32:
+        if slot == 0: return _R5
+        if slot == 1: return _R6
+        if slot == 2: return _R7
+        return _R8
+
+    def _find_slot(self, idx: Int) -> Int:
+        if not self.enabled:
+            return -1
+        if self.loc0 == idx: return 0
+        if self.loc1 == idx: return 1
+        if self.loc2 == idx: return 2
+        if self.loc3 == idx: return 3
+        return -1
+
+    def _set_slot(mut self, slot: Int, idx: Int):
+        if slot == 0: self.loc0 = idx
+        elif slot == 1: self.loc1 = idx
+        elif slot == 2: self.loc2 = idx
+        else: self.loc3 = idx
+
+    def read_scalar_reg(
+        mut self,
+        mut e: Arm64Emitter,
+        idx: Int,
+        pin_regs: List[Int],
+        local_offsets: List[Int],
+        fallback_reg: UInt32,
+        avoid_reg: UInt32 = _XZR,
+    ) -> UInt32:
+        var preg = pin_regs[idx]
+        if preg >= 0:
+            return UInt32(preg)
+        var s = self._find_slot(idx)
+        if s >= 0:
+            return self._slot_reg(s)
+        if self.enabled:
+            var slot = self.next_slot & 3
+            if self._slot_reg(slot) == avoid_reg:
+                slot = (slot + 1) & 3
+            self.next_slot = (slot + 1) & 3
+            var reg = self._slot_reg(slot)
+            e.ldr_x(reg, _R23, local_offsets[idx])
+            self._set_slot(slot, idx)
+            return reg
+        e.ldr_x(fallback_reg, _R23, local_offsets[idx])
+        return fallback_reg
+
+    def write_scalar(
+        mut self,
+        mut e: Arm64Emitter,
+        idx: Int,
+        src_reg: UInt32,
+        pin_regs: List[Int],
+        local_offsets: List[Int],
+    ):
+        var preg = pin_regs[idx]
+        if preg >= 0:
+            if UInt32(preg) != src_reg:
+                e.mov_x(UInt32(preg), src_reg)
+            return
+        e.str_x(src_reg, _R23, local_offsets[idx])
+        if self.enabled:
+            var s = self._find_slot(idx)
+            if s < 0:
+                s = self.next_slot & 3
+                self.next_slot = (s + 1) & 3
+                self._set_slot(s, idx)
+            var creg = self._slot_reg(s)
+            if creg != src_reg:
+                e.mov_x(creg, src_reg)
+
+
+def _arm64_i32_cmp_cond(op: UInt8) -> UInt32:
+    if op == 0x46: return COND_EQ
+    if op == 0x47: return COND_NE
+    if op == 0x48: return COND_LT
+    if op == 0x49: return COND_CC
+    if op == 0x4A: return COND_GT
+    if op == 0x4B: return COND_HI
+    if op == 0x4C: return COND_LE
+    if op == 0x4D: return COND_LS
+    if op == 0x4E: return COND_GE
+    return COND_CS
+
+
+def _arm64_trim_v128_depths(mut v128_depths: List[Int], max_d: Int):
+    while len(v128_depths) > 0 and v128_depths[len(v128_depths) - 1] > max_d:
+        _ = v128_depths.pop()
+
+
+def _arm64_top_is_v128(v128_depths: List[Int], depth: Int) -> Bool:
+    return len(v128_depths) > 0 and v128_depths[len(v128_depths) - 1] == depth
+
+
+def _arm64_record_block_results(
+    mut v128_depths: List[Int],
+    mod: WasmJitModuleInput,
+    code: List[UInt8],
+    bt_pc: Int,
+    base_depth: Int,
+):
+    """Records any `v128` result slot positions for a block/if/loop ending at `base_depth`."""
+    _arm64_trim_v128_depths(v128_depths, base_depth)
+    if bt_pc < 0 or bt_pc >= len(code):
+        return
+    var b0 = code[bt_pc]
+    if b0 == 0x40:
+        return
+    if b0 == WASM_VT_V128:
+        v128_depths.append(base_depth + 2)
+        return
+    if jit_is_scalar_valtype(b0):
+        return
+    var tpc = bt_pc
+    var tidx = Int(jit_read_i32_leb(code, tpc))
+    if tidx >= 0 and tidx < len(mod.types):
+        ref sig = mod.types[tidx]
+        var cur = base_depth
+        for ri in range(len(sig.results)):
+            var rty = sig.results[ri]
+            cur += jit_valtype_slots(rty)
+            if rty == WASM_VT_V128:
+                v128_depths.append(cur)
 
 
 def _emit_trap(mut e: Arm64Emitter, trap_code: UInt64, trap_exit_word: Int):
@@ -831,24 +1191,68 @@ def _compile_arm64_func(
         return False
     ref ft = mod.types[fb.type_idx]
     var n_params = len(ft.params)
-    var n_results = len(ft.results)
+    var n_results_vals = len(ft.results)
     var n_locals = n_params + len(fb.local_types)
-    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results > JIT_MAX_RESULTS:
+    if n_params > JIT_MAX_PARAMS or n_locals > JIT_MAX_LOCALS or n_results_vals > JIT_MAX_RESULTS:
         e.overflow = prev_overflow
         return False
-    # Reject reference/non-scalar params, results, or locals (prevents forged funcref(0) via zero-init)
+    # Reject reference/unsupported params, results, or locals (prevents forged funcref(0) via zero-init)
+    var param_slots = 0
     for pi in range(n_params):
-        if not jit_is_scalar_valtype(ft.params[pi]):
+        if not jit_is_supported_valtype(ft.params[pi]):
             e.overflow = prev_overflow
             return False
-    for ri in range(n_results):
-        if not jit_is_scalar_valtype(ft.results[ri]):
+        param_slots += jit_valtype_slots(ft.params[pi])
+    var n_results = 0
+    for ri in range(n_results_vals):
+        if not jit_is_supported_valtype(ft.results[ri]):
             e.overflow = prev_overflow
             return False
+        n_results += jit_valtype_slots(ft.results[ri])
+    if param_slots > JIT_MAX_PARAMS or n_results > JIT_MAX_RESULTS:
+        e.overflow = prev_overflow
+        return False
+
+    var all_local_types = List[UInt8](capacity=n_locals)
+    for pi in range(n_params):
+        all_local_types.append(ft.params[pi])
     for li in range(len(fb.local_types)):
-        if not jit_is_scalar_valtype(fb.local_types[li]):
+        if not jit_is_supported_valtype(fb.local_types[li]):
             e.overflow = prev_overflow
             return False
+        all_local_types.append(fb.local_types[li])
+
+    # Tier-2 Hot-Local Register Allocation:
+    # - `x19` is already saved/restored in every function prologue/epilogue -> pin scalar local 0 at ZERO cost!
+    # - In leaf functions (`!has_calls`, `n_locals <= 32`), pin up to 4 hot scalar locals (`x19, x5, x6, x7`)!
+    # - In non-leaf functions, use `x5..x8` as a basic-block write-through cache (invalidated at merge/call points).
+    var has_calls = _arm64_func_has_calls(fb.code)
+    var pin_regs = List[Int](length=n_locals, fill=-1)
+    if n_locals <= 32:
+        if n_locals >= 1 and all_local_types[0] != WASM_VT_V128:
+            pin_regs[0] = Int(_R19)
+        if not has_calls:
+            var leaf_regs = List[Int]()
+            leaf_regs.append(Int(_R5))
+            leaf_regs.append(Int(_R6))
+            leaf_regs.append(Int(_R7))
+            var next_leaf = 0
+            var scan_lim = min(n_locals, 4)
+            for li in range(1, scan_lim):
+                if all_local_types[li] != WASM_VT_V128 and next_leaf < len(leaf_regs):
+                    pin_regs[li] = leaf_regs[next_leaf]
+                    next_leaf += 1
+
+    # Compute stack frame offsets for unpinned locals (1 slot = 8B for scalars, 2 slots = 16B for v128)
+    var local_offsets = List[Int](length=n_locals, fill=0)
+    var unpinned_slots = 0
+    for li in range(n_locals):
+        if pin_regs[li] < 0:
+            local_offsets[li] = unpinned_slots * 8
+            unpinned_slots += jit_valtype_slots(all_local_types[li])
+    if unpinned_slots > JIT_MAX_LOCALS:
+        e.overflow = prev_overflow
+        return False
 
     # 1. Function Prologue
     e.stp_pre_sp(_FP, _LR, -16)
@@ -873,26 +1277,40 @@ def _compile_arm64_func(
     _emit_fuel_check(e, jit_count_entry_bb_ops(fb.code), trap_exit_word)
 
     # Allocate 16-byte aligned local frame on hardware SP; pin base in x23
-    var frame_bytes = ((n_locals * 8 + 15) // 16) * 16
+    var frame_bytes = ((unpinned_slots * 8 + 15) // 16) * 16
     if frame_bytes > 0:
         if frame_bytes < 4096:
             e.sub_x_imm(_SP, _SP, UInt32(frame_bytes))
         else:
             e.mov_imm32(_R13, UInt32(frame_bytes))
             e.sub_sp_reg(_R13)
-    e.mov_sp_to_x(_R23)
+        e.mov_sp_to_x(_R23)
 
-    # Pop parameters from vstack in reverse order into locals[0..n_params-1]
+    # Pop parameters from vstack in reverse order into pinned regs or local frame
     for pi in range(n_params - 1, -1, -1):
-        _emit_pop_x(e, _R9)
-        e.str_x(_R9, _R23, pi * 8)
+        if all_local_types[pi] == WASM_VT_V128:
+            _emit_pop_q(e, 0)
+            _emit_store_local_q(e, 0, local_offsets[pi])
+        elif pin_regs[pi] >= 0:
+            _emit_pop_x(e, UInt32(pin_regs[pi]))
+        else:
+            _emit_pop_x(e, _R9)
+            e.str_x(_R9, _R23, local_offsets[pi])
     # Zero-initialize non-param locals
     for li in range(n_params, n_locals):
-        e.str_x(_XZR, _R23, li * 8)
+        if all_local_types[li] == WASM_VT_V128:
+            e.str_x(_XZR, _R23, local_offsets[li])
+            e.str_x(_XZR, _R23, local_offsets[li] + 8)
+        elif pin_regs[li] >= 0:
+            e.movz_x(UInt32(pin_regs[li]), 0, 0)
+        else:
+            e.str_x(_XZR, _R23, local_offsets[li])
 
     # 2. Single-pass structured Wasm bytecode -> ARM64 codegen
     var ctrl = List[_Arm64CtrlBlock](capacity=16)
     ctrl.append(_Arm64CtrlBlock(_CTRL_FUNC, 0, n_results, 0, saved_pc))
+    var lcache = _Arm64LocalCache(enabled=has_calls)
+    var v128_depths = List[Int]()
     var depth = 0
     var max_depth = 0
     ref code = fb.code
@@ -909,16 +1327,19 @@ def _compile_arm64_func(
 
         # Structured control flow must still be parsed cleanly when unreachable
         if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
+            var bt_pc = pc
             var bt_res = jit_decode_blocktype(mod, code, pc)
             if not bt_res[0]:
                 ok = False
                 break
             var param_arity = bt_res[1]
             var result_arity = bt_res[2]
+            lcache.invalidate()
             if op == 0x04:  # if
                 if not is_dead:
                     _emit_pop_x(e, _R0)
                     depth -= 1
+                    _arm64_trim_v128_depths(v128_depths, depth)
                 var base_depth = depth - param_arity if not is_dead else depth
                 if not is_dead and base_depth < 0:
                     ok = False
@@ -927,7 +1348,7 @@ def _compile_arm64_func(
                 if not is_dead:
                     b_else = e.cbz_w(_R0, 0)
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_IF, param_arity, result_arity, base_depth, e.pc())
+                var blk = _Arm64CtrlBlock(_CTRL_IF, param_arity, result_arity, base_depth, e.pc(), bt_pc)
                 blk.else_patch_idx = b_else
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
@@ -939,7 +1360,7 @@ def _compile_arm64_func(
                 var loop_start = e.pc()
                 if not is_dead:
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_LOOP, param_arity, result_arity, base_depth, loop_start)
+                var blk = _Arm64CtrlBlock(_CTRL_LOOP, param_arity, result_arity, base_depth, loop_start, bt_pc)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             else:  # block
@@ -949,7 +1370,7 @@ def _compile_arm64_func(
                     break
                 if not is_dead:
                     _emit_fuel_check(e, 1, trap_exit_word)
-                var blk = _Arm64CtrlBlock(_CTRL_BLOCK, param_arity, result_arity, base_depth, e.pc())
+                var blk = _Arm64CtrlBlock(_CTRL_BLOCK, param_arity, result_arity, base_depth, e.pc(), bt_pc)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
             continue
@@ -958,12 +1379,14 @@ def _compile_arm64_func(
             if top_idx < 0 or ctrl[top_idx].kind != _CTRL_IF:
                 ok = False
                 break
+            lcache.invalidate()
             if not is_dead:
                 ctrl[top_idx].end_patches.append(e.b(0))
             if ctrl[top_idx].else_patch_idx >= 0:
                 e.patch_cond_or_cbz(ctrl[top_idx].else_patch_idx, e.pc())
                 ctrl[top_idx].else_patch_idx = -1
             depth = ctrl[top_idx].stack_depth + ctrl[top_idx].param_arity
+            _arm64_trim_v128_depths(v128_depths, depth)
             var parent_dead = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
             ctrl[top_idx].unreachable = parent_dead
             if not parent_dead:
@@ -972,6 +1395,7 @@ def _compile_arm64_func(
 
         if op == 0x0B:  # end
             var blk = ctrl.pop()
+            lcache.invalidate()
             if blk.kind == _CTRL_FUNC:
                 if not blk.unreachable and depth > n_results:
                     _emit_branch_unwind(e, depth, 0, n_results)
@@ -987,6 +1411,7 @@ def _compile_arm64_func(
             for pi in range(len(blk.end_patches)):
                 e.patch_b_or_bl(blk.end_patches[pi], end_pc)
             depth = blk.stack_depth + blk.result_arity
+            _arm64_record_block_results(v128_depths, mod, code, blk.bt_pc, blk.stack_depth)
             if depth > max_depth:
                 max_depth = depth
             continue
@@ -1046,15 +1471,26 @@ def _compile_arm64_func(
                 elif sub == 12 or sub == 14:
                     _ = jit_read_u32_leb(code, pc)
                     _ = jit_read_u32_leb(code, pc)
+            elif op == 0xFD:
+                var sub = Int(jit_read_u32_leb(code, pc))
+                if sub == 0 or sub == 11:
+                    _ = jit_read_u32_leb(code, pc)
+                    _ = jit_read_u32_leb(code, pc)
+                elif sub == 12 or sub == 13:
+                    pc += 16
+                elif sub >= 21 and sub <= 34:
+                    pc += 1
             continue
 
         # Live opcodes
         if op == 0x00:  # unreachable
+            lcache.invalidate()
             _emit_trap(e, WASM_TRAP_UNREACHABLE, trap_exit_word)
             ctrl[top_idx].unreachable = True
         elif op == 0x01:  # nop
             pass
         elif op == 0x0C:  # br
+            lcache.invalidate()
             var lidx = Int(jit_read_u32_leb(code, pc))
             var ti = top_idx - lidx
             if ti < 0:
@@ -1069,6 +1505,7 @@ def _compile_arm64_func(
                 ctrl[ti].end_patches.append(e.b(0))
             ctrl[top_idx].unreachable = True
         elif op == 0x0D:  # br_if
+            lcache.invalidate()
             var lidx = Int(jit_read_u32_leb(code, pc))
             var ti = top_idx - lidx
             if ti < 0:
@@ -1076,6 +1513,7 @@ def _compile_arm64_func(
                 break
             _emit_pop_x(e, _R0)
             depth -= 1
+            _arm64_trim_v128_depths(v128_depths, depth)
             var p_skip = e.cbz_w(_R0, 0)
             var t_kind = ctrl[ti].kind
             var t_arity = ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
@@ -1086,6 +1524,7 @@ def _compile_arm64_func(
                 ctrl[ti].end_patches.append(e.b(0))
             e.patch_cond_or_cbz(p_skip, e.pc())
         elif op == 0x0E:  # br_table (O(1) PC-relative jump table for >= 4 cases!)
+            lcache.invalidate()
             var n_t = Int(jit_read_u32_leb(code, pc))
             if n_t < 0 or n_t >= clen - pc or n_t > 16384:
                 ok = False
@@ -1171,9 +1610,11 @@ def _compile_arm64_func(
                     ctrl[def_ti].end_patches.append(e.b(0))
             ctrl[top_idx].unreachable = True
         elif op == 0x0F:  # return
+            lcache.invalidate()
             _emit_return_epilogue(e, frame_bytes, depth, n_results)
             ctrl[top_idx].unreachable = True
         elif op == 0x10:  # call
+            lcache.invalidate()
             var callee_global = Int(jit_read_u32_leb(code, pc))
             var c_tidx = mod.func_type_idx(callee_global)
             if c_tidx < 0 or c_tidx >= len(mod.types):
@@ -1183,12 +1624,21 @@ def _compile_arm64_func(
             if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
-            var c_np = len(c_sig.params)
-            var c_nr = len(c_sig.results)
+            var c_np = jit_sig_param_slots(c_sig)
+            var c_nr = jit_sig_result_slots(c_sig)
             if depth < c_np:
                 ok = False
                 break
             if callee_global < n_imports:
+                # Host imports only accept scalar params/results
+                for pi in range(len(c_sig.params)):
+                    if not jit_is_scalar_valtype(c_sig.params[pi]):
+                        ok = False
+                for ri in range(len(c_sig.results)):
+                    if not jit_is_scalar_valtype(c_sig.results[ri]):
+                        ok = False
+                if not ok:
+                    break
                 # Live host-import C-ABI call: new_vsp = host_call_fn(ctx_addr, import_idx, vstack_sp)
                 e.str_x(_R25, _R28, JCTX_FUEL)
                 e.mov_x(_R0, _R28)
@@ -1208,8 +1658,17 @@ def _compile_arm64_func(
             else:
                 var callee_local = callee_global - n_imports
                 call_patches.append((e.bl(0), callee_local))
-            depth = depth - c_np + c_nr
+            var call_base = depth - c_np
+            _arm64_trim_v128_depths(v128_depths, call_base)
+            var cur_d = call_base
+            for ri in range(len(c_sig.results)):
+                var rty = c_sig.results[ri]
+                cur_d += jit_valtype_slots(rty)
+                if rty == WASM_VT_V128:
+                    v128_depths.append(cur_d)
+            depth = call_base + c_nr
         elif op == 0x11:  # call_indirect
+            lcache.invalidate()
             var exp_tidx = Int(jit_read_u32_leb(code, pc))
             _ = jit_read_u32_leb(code, pc)  # table idx (0)
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
@@ -1220,8 +1679,8 @@ def _compile_arm64_func(
                 ok = False
                 break
             var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(c_sig.params)
-            var c_nr = len(c_sig.results)
+            var c_np = jit_sig_param_slots(c_sig)
+            var c_nr = jit_sig_result_slots(c_sig)
             if depth < c_np + 1:
                 ok = False
                 break
@@ -1280,8 +1739,17 @@ def _compile_arm64_func(
             e.patch_cond_or_cbz(p_addr_ok, e.pc())
             e.blr(_R16)
             e.patch_b_or_bl(p_done_ind, e.pc())
-            depth = depth - c_np + c_nr
+            var call_base = depth - c_np
+            _arm64_trim_v128_depths(v128_depths, call_base)
+            var cur_d = call_base
+            for ri in range(len(c_sig.results)):
+                var rty = c_sig.results[ri]
+                cur_d += jit_valtype_slots(rty)
+                if rty == WASM_VT_V128:
+                    v128_depths.append(cur_d)
+            depth = call_base + c_nr
         elif op == 0x12:  # return_call (Wasm 3.0 true tail call!)
+            lcache.invalidate()
             var callee_global = Int(jit_read_u32_leb(code, pc))
             var c_tidx = mod.func_type_idx(callee_global)
             if c_tidx < 0 or c_tidx >= len(mod.types):
@@ -1291,13 +1759,13 @@ def _compile_arm64_func(
             if not jit_type_sig_supported(c_sig):
                 ok = False
                 break
-            var c_np = len(c_sig.params)
-            var c_nr = len(c_sig.results)
-            if c_nr != n_results or depth < c_np:
+            var c_np = jit_sig_param_slots(c_sig)
+            var c_nr = jit_sig_result_slots(c_sig)
+            if c_nr != n_results or len(c_sig.results) != n_results_vals or depth < c_np:
                 ok = False
                 break
             var res_match = True
-            for ri in range(c_nr):
+            for ri in range(len(c_sig.results)):
                 if c_sig.results[ri] != ft.results[ri]:
                     res_match = False
                     break
@@ -1309,6 +1777,14 @@ def _compile_arm64_func(
             if depth > c_np:
                 _emit_branch_unwind(e, depth, 0, c_np)
             if callee_global < n_imports:
+                for pi in range(len(c_sig.params)):
+                    if not jit_is_scalar_valtype(c_sig.params[pi]):
+                        ok = False
+                for ri in range(len(c_sig.results)):
+                    if not jit_is_scalar_valtype(c_sig.results[ri]):
+                        ok = False
+                if not ok:
+                    break
                 e.str_x(_R25, _R28, JCTX_FUEL)
                 e.mov_x(_R0, _R28)
                 e.mov_imm32(_R1, UInt32(callee_global))
@@ -1329,6 +1805,7 @@ def _compile_arm64_func(
                 call_patches.append((e.b(0), callee_global - n_imports))
             ctrl[top_idx].unreachable = True
         elif op == 0x13:  # return_call_indirect (Wasm 3.0 true indirect tail call!)
+            lcache.invalidate()
             var exp_tidx = Int(jit_read_u32_leb(code, pc))
             _ = jit_read_u32_leb(code, pc)  # table idx (0)
             if exp_tidx < 0 or exp_tidx >= len(mod.types):
@@ -1339,13 +1816,13 @@ def _compile_arm64_func(
                 ok = False
                 break
             var exp_canon = mod.canonical_type_id(exp_tidx)
-            var c_np = len(c_sig.params)
-            var c_nr = len(c_sig.results)
-            if c_nr != n_results or depth < c_np + 1:
+            var c_np = jit_sig_param_slots(c_sig)
+            var c_nr = jit_sig_result_slots(c_sig)
+            if c_nr != n_results or len(c_sig.results) != n_results_vals or depth < c_np + 1:
                 ok = False
                 break
             var res_match = True
-            for ri in range(c_nr):
+            for ri in range(len(c_sig.results)):
                 if c_sig.results[ri] != ft.results[ri]:
                     res_match = False
                     break
@@ -1409,48 +1886,290 @@ def _compile_arm64_func(
             e.br(_R16)
             ctrl[top_idx].unreachable = True
         elif op == 0x1A:  # drop
-            e.sub_x_imm(_R24, _R24, 8)
-            depth -= 1
+            if _arm64_top_is_v128(v128_depths, depth):
+                _ = v128_depths.pop()
+                e.sub_x_imm(_R24, _R24, 16)
+                depth -= 2
+            else:
+                e.sub_x_imm(_R24, _R24, 8)
+                depth -= 1
         elif op == 0x1B or op == 0x1C:  # select / select t*
+            var sel_is_v128 = False
             if op == 0x1C:
                 var nv = Int(jit_read_u32_leb(code, pc))
-                if nv != 1 or pc >= clen or not jit_is_scalar_valtype(code[pc]):
+                if nv != 1 or pc >= clen or not jit_is_supported_valtype(code[pc]):
                     ok = False
                     break
+                sel_is_v128 = code[pc] == WASM_VT_V128
                 pc += nv
             _emit_pop_x(e, _R2)  # cond
-            _emit_pop_x(e, _R1)  # val2
-            _emit_pop_x(e, _R0)  # val1
-            e.cmp_w_imm(_R2, 0)
-            e.csel_x(_R0, _R0, _R1, COND_NE)
-            _emit_push_x(e, _R0)
-            depth -= 2
-        elif op == 0x20:  # local.get
+            depth -= 1
+            if op == 0x1B:
+                sel_is_v128 = _arm64_top_is_v128(v128_depths, depth)
+            if sel_is_v128:
+                _emit_pop_q(e, 1)  # val2
+                _emit_pop_q(e, 0)  # val1
+                depth -= 4
+                _arm64_trim_v128_depths(v128_depths, depth)
+                var p_keep = e.cbnz_w(_R2, 0)
+                e.orr_v16b(0, 1, 1)  # v0 = v1
+                e.patch_cond_or_cbz(p_keep, e.pc())
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            else:
+                _emit_pop_x(e, _R1)  # val2
+                _emit_pop_x(e, _R0)  # val1
+                e.cmp_w_imm(_R2, 0)
+                e.csel_x(_R0, _R0, _R1, COND_NE)
+                _emit_push_x(e, _R0)
+                depth -= 1
+        elif op == 0x20:  # local.get (+ Tier-2 Peephole Fusion!)
             var idx = Int(jit_read_u32_leb(code, pc))
             if idx < 0 or idx >= n_locals:
                 ok = False
                 break
-            e.ldr_x(_R0, _R23, idx * 8)
-            _emit_push_x(e, _R0)
-            depth += 1
+            if all_local_types[idx] == WASM_VT_V128:
+                _emit_load_local_q(e, 0, local_offsets[idx])
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            else:
+                var fused = False
+                # Pattern 3a: local.get a; local.set dst (direct reg/local copy, zero vstack traffic)
+                if pc < clen and code[pc] == 0x21:
+                    var p2 = pc + 1
+                    var dst = Int(jit_read_u32_leb(code, p2))
+                    if dst >= 0 and dst < n_locals and all_local_types[dst] != WASM_VT_V128:
+                        var ra = lcache.read_scalar_reg(e, idx, pin_regs, local_offsets, _R0)
+                        lcache.write_scalar(e, dst, ra, pin_regs, local_offsets)
+                        pc = p2
+                        fused = True
+                # Patterns 1 & 2 (i32 hot-loop peepholes):
+                #   local.get a; (local.get b | i32.const k); (i32.cmp + if/br_if | i32.add/sub/mul [+ set/tee])
+                if not fused and all_local_types[idx] == WASM_VT_I32 and pc < clen:
+                    var op2 = code[pc]
+                    if op2 == 0x20 or op2 == 0x41:
+                        var p2 = pc + 1
+                        var rhs_is_const = op2 == 0x41
+                        var rhs_idx = -1
+                        var rhs_imm: Int32 = 0
+                        var rhs_ok: Bool
+                        if rhs_is_const:
+                            rhs_imm = jit_read_i32_leb(code, p2)
+                            rhs_ok = True
+                        else:
+                            rhs_idx = Int(jit_read_u32_leb(code, p2))
+                            rhs_ok = (
+                                rhs_idx >= 0
+                                and rhs_idx < n_locals
+                                and all_local_types[rhs_idx] == WASM_VT_I32
+                            )
+                        if rhs_ok and p2 < clen:
+                            var op3 = code[p2]
+                            var p3 = p2 + 1
+                            # Pattern 1: local.get a + (local.get b | i32.const k) + i32.<cmp> + (if | br_if)
+                            if op3 >= 0x46 and op3 <= 0x4F and p3 < clen:
+                                var op4 = code[p3]
+                                if op4 == 0x04:  # fused cmp + if
+                                    var bt_pc_f = p3 + 1
+                                    var p4 = bt_pc_f
+                                    var bt_res = jit_decode_blocktype(mod, code, p4)
+                                    if bt_res[0] and depth - bt_res[1] >= 0:
+                                        var ra = lcache.read_scalar_reg(e, idx, pin_regs, local_offsets, _R0)
+                                        if rhs_is_const:
+                                            var iv = Int(rhs_imm)
+                                            if iv >= 0 and iv <= 4095:
+                                                e.cmp_w_imm(ra, UInt32(iv))
+                                            else:
+                                                e.mov_imm32(_R1, UInt32(rhs_imm))
+                                                e.cmp_w(ra, _R1)
+                                        else:
+                                            var rb = lcache.read_scalar_reg(
+                                                e, rhs_idx, pin_regs, local_offsets, _R1, avoid_reg=ra
+                                            )
+                                            e.cmp_w(ra, rb)
+                                        lcache.invalidate()
+                                        var inv_cond = _arm64_i32_cmp_cond(op3) ^ 1
+                                        var b_else = e.b_cond(inv_cond, 0)
+                                        _emit_fuel_check(e, 1, trap_exit_word)
+                                        var base_depth = depth - bt_res[1]
+                                        var blk = _Arm64CtrlBlock(
+                                            _CTRL_IF, bt_res[1], bt_res[2], base_depth, e.pc(), bt_pc_f
+                                        )
+                                        blk.else_patch_idx = b_else
+                                        blk.unreachable = False
+                                        ctrl.append(blk^)
+                                        pc = p4
+                                        fused = True
+                                elif op4 == 0x0D:  # fused cmp + br_if
+                                    var p4 = p3 + 1
+                                    var lidx = Int(jit_read_u32_leb(code, p4))
+                                    var ti = top_idx - lidx
+                                    if ti >= 0:
+                                        var ra = lcache.read_scalar_reg(e, idx, pin_regs, local_offsets, _R0)
+                                        if rhs_is_const:
+                                            var iv = Int(rhs_imm)
+                                            if iv >= 0 and iv <= 4095:
+                                                e.cmp_w_imm(ra, UInt32(iv))
+                                            else:
+                                                e.mov_imm32(_R1, UInt32(rhs_imm))
+                                                e.cmp_w(ra, _R1)
+                                        else:
+                                            var rb = lcache.read_scalar_reg(
+                                                e, rhs_idx, pin_regs, local_offsets, _R1, avoid_reg=ra
+                                            )
+                                            e.cmp_w(ra, rb)
+                                        lcache.invalidate()
+                                        var inv_cond = _arm64_i32_cmp_cond(op3) ^ 1
+                                        var p_skip = e.b_cond(inv_cond, 0)
+                                        var t_kind = ctrl[ti].kind
+                                        var t_arity = (
+                                            ctrl[ti].param_arity if t_kind == _CTRL_LOOP else ctrl[ti].result_arity
+                                        )
+                                        _emit_branch_unwind(e, depth, ctrl[ti].stack_depth, t_arity)
+                                        if t_kind == _CTRL_LOOP:
+                                            _ = e.b(ctrl[ti].start_word - e.pc())
+                                        else:
+                                            ctrl[ti].end_patches.append(e.b(0))
+                                        e.patch_cond_or_cbz(p_skip, e.pc())
+                                        pc = p4
+                                        fused = True
+                            # Pattern 2: local.get a + (local.get b | i32.const k) + i32.{add,sub,mul} [+ set/tee]
+                            elif op3 == 0x6A or op3 == 0x6B or op3 == 0x6C:
+                                var ra = lcache.read_scalar_reg(e, idx, pin_regs, local_offsets, _R0)
+                                var dst_set = -1
+                                var dst_tee = -1
+                                var p_after = p3
+                                if p3 < clen and (code[p3] == 0x21 or code[p3] == 0x22):
+                                    var p4 = p3 + 1
+                                    var d = Int(jit_read_u32_leb(code, p4))
+                                    if d >= 0 and d < n_locals and all_local_types[d] == WASM_VT_I32:
+                                        if code[p3] == 0x21:
+                                            dst_set = d
+                                        else:
+                                            dst_tee = d
+                                        p_after = p4
+                                # Choose result register directly into pinned dst when possible!
+                                var out_reg = _R0
+                                if dst_set >= 0 and pin_regs[dst_set] >= 0:
+                                    out_reg = UInt32(pin_regs[dst_set])
+                                elif dst_tee >= 0 and pin_regs[dst_tee] >= 0:
+                                    out_reg = UInt32(pin_regs[dst_tee])
+                                if rhs_is_const:
+                                    var iv = Int(rhs_imm)
+                                    if op3 == 0x6A and iv >= 0 and iv <= 4095:
+                                        e.add_w_imm(out_reg, ra, UInt32(iv))
+                                    elif op3 == 0x6B and iv >= 0 and iv <= 4095:
+                                        e.sub_w_imm(out_reg, ra, UInt32(iv))
+                                    else:
+                                        e.mov_imm32(_R1, UInt32(rhs_imm))
+                                        if op3 == 0x6A:
+                                            e.add_w(out_reg, ra, _R1)
+                                        elif op3 == 0x6B:
+                                            e.sub_w(out_reg, ra, _R1)
+                                        else:
+                                            e.mul_w(out_reg, ra, _R1)
+                                else:
+                                    var rb = lcache.read_scalar_reg(
+                                        e, rhs_idx, pin_regs, local_offsets, _R1, avoid_reg=ra
+                                    )
+                                    if op3 == 0x6A:
+                                        e.add_w(out_reg, ra, rb)
+                                    elif op3 == 0x6B:
+                                        e.sub_w(out_reg, ra, rb)
+                                    else:
+                                        e.mul_w(out_reg, ra, rb)
+                                if dst_set >= 0:
+                                    lcache.write_scalar(e, dst_set, out_reg, pin_regs, local_offsets)
+                                    pc = p_after
+                                    fused = True
+                                elif dst_tee >= 0:
+                                    lcache.write_scalar(e, dst_tee, out_reg, pin_regs, local_offsets)
+                                    # Pattern 2b: ... local.tee d; local.get c; i32.{add,sub,mul}; local.set dst2!
+                                    var chained = False
+                                    if p_after < clen and code[p_after] == 0x20:
+                                        var p5 = p_after + 1
+                                        var idx_c = Int(jit_read_u32_leb(code, p5))
+                                        if (
+                                            idx_c >= 0
+                                            and idx_c < n_locals
+                                            and all_local_types[idx_c] == WASM_VT_I32
+                                            and p5 < clen
+                                            and (code[p5] == 0x6A or code[p5] == 0x6B or code[p5] == 0x6C)
+                                        ):
+                                            var op_ch = code[p5]
+                                            var p6 = p5 + 1
+                                            if p6 < clen and code[p6] == 0x21:
+                                                var p7 = p6 + 1
+                                                var dst2 = Int(jit_read_u32_leb(code, p7))
+                                                if dst2 >= 0 and dst2 < n_locals and all_local_types[dst2] == WASM_VT_I32:
+                                                    var rc = lcache.read_scalar_reg(
+                                                        e, idx_c, pin_regs, local_offsets, _R1, avoid_reg=out_reg
+                                                    )
+                                                    var out2 = (
+                                                        UInt32(pin_regs[dst2]) if pin_regs[dst2] >= 0 else _R0
+                                                    )
+                                                    if op_ch == 0x6A:
+                                                        e.add_w(out2, out_reg, rc)
+                                                    elif op_ch == 0x6B:
+                                                        e.sub_w(out2, out_reg, rc)
+                                                    else:
+                                                        e.mul_w(out2, out_reg, rc)
+                                                    lcache.write_scalar(e, dst2, out2, pin_regs, local_offsets)
+                                                    pc = p7
+                                                    chained = True
+                                    if not chained:
+                                        _emit_push_x(e, out_reg)
+                                        depth += 1
+                                        pc = p_after
+                                    fused = True
+                                else:
+                                    _emit_push_x(e, out_reg)
+                                    depth += 1
+                                    pc = p_after
+                                    fused = True
+                if not fused:
+                    var r = lcache.read_scalar_reg(e, idx, pin_regs, local_offsets, _R0)
+                    _emit_push_x(e, r)
+                    depth += 1
         elif op == 0x21:  # local.set
             var idx = Int(jit_read_u32_leb(code, pc))
             if idx < 0 or idx >= n_locals:
                 ok = False
                 break
-            _emit_pop_x(e, _R0)
-            e.str_x(_R0, _R23, idx * 8)
-            depth -= 1
+            if all_local_types[idx] == WASM_VT_V128:
+                _emit_pop_q(e, 0)
+                _emit_store_local_q(e, 0, local_offsets[idx])
+                depth -= 2
+                _arm64_trim_v128_depths(v128_depths, depth)
+            else:
+                if pin_regs[idx] >= 0:
+                    _emit_pop_x(e, UInt32(pin_regs[idx]))
+                else:
+                    _emit_pop_x(e, _R0)
+                    lcache.write_scalar(e, idx, _R0, pin_regs, local_offsets)
+                depth -= 1
         elif op == 0x22:  # local.tee
             var idx = Int(jit_read_u32_leb(code, pc))
             if idx < 0 or idx >= n_locals:
                 ok = False
                 break
-            e.ldur_x(_R0, _R24, -8)
-            e.str_x(_R0, _R23, idx * 8)
+            if all_local_types[idx] == WASM_VT_V128:
+                e.ldur_q(0, _R24, -16)
+                _emit_store_local_q(e, 0, local_offsets[idx])
+            else:
+                if pin_regs[idx] >= 0:
+                    e.ldur_x(UInt32(pin_regs[idx]), _R24, -8)
+                else:
+                    e.ldur_x(_R0, _R24, -8)
+                    lcache.write_scalar(e, idx, _R0, pin_regs, local_offsets)
         elif op == 0x23:  # global.get
             var idx = Int(jit_read_u32_leb(code, pc))
             if idx < 0 or idx >= mod.n_globals:
+                ok = False
+                break
+            if idx < len(mod.global_types) and mod.global_types[idx] == WASM_VT_V128:
                 ok = False
                 break
             if idx < 4096:
@@ -1463,6 +2182,9 @@ def _compile_arm64_func(
         elif op == 0x24:  # global.set
             var idx = Int(jit_read_u32_leb(code, pc))
             if idx < 0 or idx >= mod.n_globals:
+                ok = False
+                break
+            if idx < len(mod.global_types) and mod.global_types[idx] == WASM_VT_V128:
                 ok = False
                 break
             _emit_pop_x(e, _R0)
@@ -1541,6 +2263,7 @@ def _compile_arm64_func(
             _emit_push_x(e, _R0)
             depth += 1
         elif op == 0x40:  # memory.grow
+            lcache.invalidate()
             pc += 1  # mem idx 0
             _emit_pop_x(e, _R1)  # delta pages
             e.mov_w(_R1, _R1)
@@ -1553,8 +2276,19 @@ def _compile_arm64_func(
             e.mov_w(_R0, _R0)
             _emit_push_x(e, _R0)
         # --- Constants (0x41..0x44) ---
-        elif op == 0x41:  # i32.const
+        elif op == 0x41:  # i32.const (+ fused i32.const; local.set!)
             var v = UInt32(jit_read_i32_leb(code, pc))
+            if pc < clen and code[pc] == 0x21:
+                var p2 = pc + 1
+                var dst = Int(jit_read_u32_leb(code, p2))
+                if dst >= 0 and dst < n_locals and all_local_types[dst] == WASM_VT_I32:
+                    if pin_regs[dst] >= 0:
+                        e.mov_imm32(UInt32(pin_regs[dst]), v)
+                    else:
+                        e.mov_imm32(_R0, v)
+                        lcache.write_scalar(e, dst, _R0, pin_regs, local_offsets)
+                    pc = p2
+                    continue
             e.mov_imm32(_R0, v)
             _emit_push_x(e, _R0)
             depth += 1
@@ -2014,6 +2748,7 @@ def _compile_arm64_func(
                     e.mov_w(_R0, _R0)
                 _emit_push_x(e, _R0)
             elif sub == 10 or sub == 11:  # memory.copy / memory.fill
+                lcache.invalidate()
                 if sub == 10:
                     pc += 2  # dst_mem=0, src_mem=0
                 else:
@@ -2034,6 +2769,146 @@ def _compile_arm64_func(
                 var p_bulk_ok = e.cbz_x(_R0, 0)
                 _ = e.b(trap_exit_word - e.pc())
                 e.patch_cond_or_cbz(p_bulk_ok, e.pc())
+            else:
+                ok = False
+                break
+        # --- Wasm 2.0 0xFD Prefix: Native ARM64 NEON SIMD `v128` Core Subset ---
+        elif op == 0xFD:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 0:  # v128.load
+                _ = jit_read_u32_leb(code, pc)  # align
+                var off = jit_read_u32_leb(code, pc)
+                _emit_pop_x(e, _R0)  # base
+                depth -= 1
+                _emit_mem_addr_checked(e, off, 16, trap_exit_word)
+                e.ldr_q_uoff(0, _R0, 0)
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            elif sub == 11:  # v128.store
+                _ = jit_read_u32_leb(code, pc)  # align
+                var off = jit_read_u32_leb(code, pc)
+                _emit_pop_q(e, 0)    # value
+                _emit_pop_x(e, _R0)  # base
+                depth -= 3
+                _arm64_trim_v128_depths(v128_depths, depth)
+                _emit_mem_addr_checked(e, off, 16, trap_exit_word)
+                e.str_q_uoff(0, _R0, 0)
+            elif sub == 12:  # v128.const
+                if pc + 16 > clen:
+                    ok = False
+                    break
+                var lo = jit_read_u64_le(code, pc)
+                var hi = jit_read_u64_le(code, pc)
+                e.mov_imm64(_R0, lo)
+                e.mov_imm64(_R1, hi)
+                e.ins_v_d(0, 0, _R0)
+                e.ins_v_d(0, 1, _R1)
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            elif sub == 17 or sub == 19:  # i32x4.splat / f32x4.splat
+                _emit_pop_x(e, _R0)
+                depth -= 1
+                e.dup_v4s(0, _R0)
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            elif sub == 27 or sub == 31:  # i32x4.extract_lane / f32x4.extract_lane
+                if pc >= clen:
+                    ok = False
+                    break
+                var lane = UInt32(code[pc])
+                pc += 1
+                if lane >= 4:
+                    ok = False
+                    break
+                _emit_pop_q(e, 0)
+                depth -= 2
+                _arm64_trim_v128_depths(v128_depths, depth)
+                e.umov_w_vs(_R0, 0, lane)
+                _emit_push_x(e, _R0)
+                depth += 1
+            elif sub == 28 or sub == 32:  # i32x4.replace_lane / f32x4.replace_lane
+                if pc >= clen:
+                    ok = False
+                    break
+                var lane = UInt32(code[pc])
+                pc += 1
+                if lane >= 4:
+                    ok = False
+                    break
+                _emit_pop_x(e, _R0)  # scalar lane value
+                _emit_pop_q(e, 0)    # v128
+                depth -= 3
+                _arm64_trim_v128_depths(v128_depths, depth)
+                e.ins_v_s(0, lane, _R0)
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            elif sub == 77 or sub == 224 or sub == 225 or sub == 227:
+                # Unary v128: v128.not / f32x4.abs / f32x4.neg / f32x4.sqrt
+                _emit_pop_q(e, 0)
+                if sub == 77:
+                    e.not_v16b(0, 0)
+                elif sub == 224:
+                    e.fabs_v4s(0, 0)
+                elif sub == 225:
+                    e.fneg_v4s(0, 0)
+                else:
+                    e.fsqrt_v4s(0, 0)
+                _emit_push_q(e, 0)
+            elif (
+                sub == 78
+                or sub == 80
+                or sub == 81
+                or sub == 174
+                or sub == 177
+                or sub == 181
+                or (sub >= 228 and sub <= 233)
+            ):
+                # Binary v128 ops
+                _emit_pop_q(e, 1)  # b
+                _emit_pop_q(e, 0)  # a
+                depth -= 4
+                _arm64_trim_v128_depths(v128_depths, depth)
+                if sub == 78:
+                    e.and_v16b(0, 0, 1)
+                elif sub == 80:
+                    e.orr_v16b(0, 0, 1)
+                elif sub == 81:
+                    e.eor_v16b(0, 0, 1)
+                elif sub == 174:
+                    e.add_v4s(0, 0, 1)
+                elif sub == 177:
+                    e.sub_v4s(0, 0, 1)
+                elif sub == 181:
+                    e.mul_v4s(0, 0, 1)
+                elif sub == 228:
+                    e.fadd_v4s(0, 0, 1)
+                elif sub == 229:
+                    e.fsub_v4s(0, 0, 1)
+                elif sub == 230:
+                    e.fmul_v4s(0, 0, 1)
+                elif sub == 231:
+                    e.fdiv_v4s(0, 0, 1)
+                elif sub == 232:
+                    e.fmin_v4s(0, 0, 1)
+                else:
+                    e.fmax_v4s(0, 0, 1)
+                _emit_push_q(e, 0)
+                depth += 2
+                v128_depths.append(depth)
+            elif sub == 82:  # v128.bitselect(v1, v2, c)
+                _emit_pop_q(e, 2)  # c (mask)
+                _emit_pop_q(e, 1)  # v2
+                _emit_pop_q(e, 0)  # v1
+                depth -= 6
+                _arm64_trim_v128_depths(v128_depths, depth)
+                e.bsl_v16b(2, 0, 1)  # v2 = (v0 & v2) | (v1 & ~v2)
+                _emit_push_q(e, 2)
+                depth += 2
+                v128_depths.append(depth)
             else:
                 ok = False
                 break

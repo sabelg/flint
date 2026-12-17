@@ -31,6 +31,7 @@ comptime WASM_VT_I32: UInt8 = 0x7F
 comptime WASM_VT_I64: UInt8 = 0x7E
 comptime WASM_VT_F32: UInt8 = 0x7D
 comptime WASM_VT_F64: UInt8 = 0x7C
+comptime WASM_VT_V128: UInt8 = 0x7B
 comptime WASM_VT_FUNCREF: UInt8 = 0x70
 comptime WASM_VT_EXTERNREF: UInt8 = 0x6F
 comptime WASM_BT_VOID: UInt8 = 0x40
@@ -40,6 +41,18 @@ comptime WASM_BT_VOID: UInt8 = 0x40
 def jit_is_scalar_valtype(vt: UInt8) -> Bool:
     """Returns True iff `vt` is one of the 4 numeric scalar Wasm types supported by native JIT."""
     return vt == WASM_VT_I32 or vt == WASM_VT_I64 or vt == WASM_VT_F32 or vt == WASM_VT_F64
+
+
+@always_inline
+def jit_is_supported_valtype(vt: UInt8) -> Bool:
+    """Returns True iff `vt` is supported by native JIT (4 numeric scalars + Wasm 2.0 `v128` SIMD)."""
+    return jit_is_scalar_valtype(vt) or vt == WASM_VT_V128
+
+
+@always_inline
+def jit_valtype_slots(vt: UInt8) -> Int:
+    """Returns the number of 8-byte vstack/local slots occupied by `vt` (2 for `v128`, 1 for scalars)."""
+    return 2 if vt == WASM_VT_V128 else 1
 
 # Hard runtime limits matching `ModSandboxVm`
 comptime JIT_MAX_CALL_DEPTH: Int = 64
@@ -190,6 +203,7 @@ struct WasmJitModuleInput(Copyable, Movable):
     var import_type_indices: List[Int]
     var functions: List[WasmJitFuncInput]
     var n_globals: Int
+    var global_types: List[UInt8]
     var has_memory: Bool
     var has_table: Bool
 
@@ -198,6 +212,7 @@ struct WasmJitModuleInput(Copyable, Movable):
         self.import_type_indices = List[Int]()
         self.functions = List[WasmJitFuncInput]()
         self.n_globals = 0
+        self.global_types = List[UInt8]()
         self.has_memory = False
         self.has_table = False
 
@@ -206,6 +221,7 @@ struct WasmJitModuleInput(Copyable, Movable):
         self.import_type_indices = copy.import_type_indices.copy()
         self.functions = copy.functions.copy()
         self.n_globals = copy.n_globals
+        self.global_types = copy.global_types.copy()
         self.has_memory = copy.has_memory
         self.has_table = copy.has_table
 
@@ -308,35 +324,55 @@ def jit_read_s33_leb(code: List[UInt8], mut pc: Int) -> Int64:
     return Int64(result)
 
 
+def jit_sig_param_slots(sig: WasmJitTypeSig) -> Int:
+    var total = 0
+    for pi in range(len(sig.params)):
+        total += jit_valtype_slots(sig.params[pi])
+    return total
+
+
+def jit_sig_result_slots(sig: WasmJitTypeSig) -> Int:
+    var total = 0
+    for ri in range(len(sig.results)):
+        total += jit_valtype_slots(sig.results[ri])
+    return total
+
+
 def jit_type_sig_supported(sig: WasmJitTypeSig) -> Bool:
-    """Returns True iff `sig` fits within JIT param/result bounds and uses only numeric scalar valtypes."""
+    """Returns True iff `sig` fits within JIT param/result slot bounds and uses only numeric/v128 valtypes."""
     var np = len(sig.params)
     var nr = len(sig.results)
     if np > JIT_MAX_PARAMS or nr > JIT_MAX_RESULTS:
         return False
+    var p_slots = 0
     for pi in range(np):
-        if not jit_is_scalar_valtype(sig.params[pi]):
+        if not jit_is_supported_valtype(sig.params[pi]):
             return False
+        p_slots += jit_valtype_slots(sig.params[pi])
+    var r_slots = 0
     for ri in range(nr):
-        if not jit_is_scalar_valtype(sig.results[ri]):
+        if not jit_is_supported_valtype(sig.results[ri]):
             return False
+        r_slots += jit_valtype_slots(sig.results[ri])
+    if p_slots > JIT_MAX_PARAMS or r_slots > JIT_MAX_RESULTS:
+        return False
     return True
 
 
 def jit_decode_blocktype(
     mod: WasmJitModuleInput, code: List[UInt8], mut pc: Int
 ) -> Tuple[Bool, Int, Int]:
-    """Decodes a Wasm 2.0 blocktype (`0x40`, scalar valtype, or `s33 >= 0` type index).
-    Returns `(ok, param_arity, result_arity)`, rejecting non-scalar ref types and arity overflows."""
+    """Decodes a Wasm 2.0 blocktype (`0x40`, numeric/`v128` valtype, or `s33 >= 0` type index).
+    Returns `(ok, param_slots, result_slots)`, rejecting non-scalar ref types and arity overflows."""
     if pc >= len(code):
         return (False, 0, 0)
     var b0 = code[pc]
     if b0 == WASM_BT_VOID:
         pc += 1
         return (True, 0, 0)
-    if jit_is_scalar_valtype(b0):
+    if jit_is_supported_valtype(b0):
         pc += 1
-        return (True, 0, 1)
+        return (True, 0, jit_valtype_slots(b0))
     if b0 == WASM_VT_FUNCREF or b0 == WASM_VT_EXTERNREF:
         pc += 1
         return (False, 0, 0)
@@ -346,7 +382,7 @@ def jit_decode_blocktype(
     ref bt_sig = mod.types[tidx]
     if not jit_type_sig_supported(bt_sig):
         return (False, 0, 0)
-    return (True, len(bt_sig.params), len(bt_sig.results))
+    return (True, jit_sig_param_slots(bt_sig), jit_sig_result_slots(bt_sig))
 
 
 def jit_read_u32_le(code: List[UInt8], mut pc: Int) -> UInt32:
@@ -427,6 +463,15 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
             elif sub == 12 or sub == 14:
                 _ = jit_read_u32_leb(code, pc)
                 _ = jit_read_u32_leb(code, pc)
+        elif op == 0xFD:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 0 or sub == 11:
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+            elif sub == 12 or sub == 13:
+                pc += 16
+            elif sub >= 21 and sub <= 34:
+                pc += 1
     return max(1, count)
 
 
@@ -449,12 +494,12 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
                 pc += 1
                 b_arity = 0
             elif (
-                jit_is_scalar_valtype(bt)
+                jit_is_supported_valtype(bt)
                 or bt == WASM_VT_FUNCREF
                 or bt == WASM_VT_EXTERNREF
             ):
                 pc += 1
-                b_arity = 1
+                b_arity = jit_valtype_slots(bt)
             else:
                 _ = jit_read_s33_leb(code, pc)
                 b_arity = JIT_MAX_RESULTS  # Conservative upper bound without signature table
@@ -582,6 +627,44 @@ def jit_compute_max_stack_depth(code: List[UInt8], n_params: Int) -> Int:
             elif sub == 17:
                 _ = jit_read_u32_leb(code, pc)
                 depth = max(0, depth - 3)
+        elif op == 0xFD:
+            var sub = Int(jit_read_u32_leb(code, pc))
+            if sub == 0:  # v128.load: pop i32(1), push v128(2) -> +1
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+                depth += 1
+            elif sub == 11:  # v128.store: pop v128(2) + i32(1) -> -3
+                _ = jit_read_u32_leb(code, pc)
+                _ = jit_read_u32_leb(code, pc)
+                depth = max(0, depth - 3)
+            elif sub == 12:  # v128.const: push v128(2) -> +2
+                pc += 16
+                depth += 2
+            elif sub == 13:  # i8x16.shuffle
+                pc += 16
+                depth = max(0, depth - 2)
+            elif sub == 17 or sub == 19:  # splat: pop scalar(1), push v128(2) -> +1
+                depth += 1
+            elif sub == 27 or sub == 31:  # extract_lane: pop v128(2), push scalar(1) -> -1
+                pc += 1
+                depth = max(0, depth - 1)
+            elif sub == 28 or sub == 32:  # replace_lane: pop scalar(1)+v128(2), push v128(2) -> -1
+                pc += 1
+                depth = max(0, depth - 1)
+            elif sub >= 21 and sub <= 34:
+                pc += 1
+            elif sub == 82:  # bitselect: pop 3*v128(6), push v128(2) -> -4
+                depth = max(0, depth - 4)
+            elif (
+                sub == 78
+                or sub == 80
+                or sub == 81
+                or sub == 174
+                or sub == 177
+                or sub == 181
+                or (sub >= 228 and sub <= 233)
+            ):
+                depth = max(0, depth - 2)
         if depth > max_depth:
             max_depth = depth
     return max_depth

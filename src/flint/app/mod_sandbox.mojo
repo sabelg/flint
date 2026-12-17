@@ -151,6 +151,8 @@ comptime WASM_VAL_I32: UInt8 = 0x7F
 comptime WASM_VAL_I64: UInt8 = 0x7E
 comptime WASM_VAL_F32: UInt8 = 0x7D
 comptime WASM_VAL_F64: UInt8 = 0x7C
+comptime WASM_VAL_V128: UInt8 = 0x7B
+comptime WASM_TYPE_V128: UInt8 = 0x7B
 comptime WASM_VAL_FUNCREF: UInt8 = 0x70
 comptime WASM_VAL_EXTERNREF: UInt8 = 0x6F
 comptime WASM_BLOCK_VOID: UInt8 = 0x40
@@ -702,10 +704,15 @@ struct ModProgram(Copyable, Movable):
 # Pure-Mojo Wasm32 MVP Value, Module AST & Binary Parser
 # ---------------------------------------------------------------------------
 
-@fieldwise_init
 struct WasmVal(Copyable, ImplicitlyCopyable, Movable):
     var kind: UInt8
     var bits: UInt64
+    var hi_bits: UInt64
+
+    def __init__(out self, kind: UInt8, bits: UInt64, hi_bits: UInt64 = 0):
+        self.kind = kind
+        self.bits = bits
+        self.hi_bits = hi_bits
 
     @staticmethod
     def i32(v: Int32) -> Self:
@@ -722,6 +729,22 @@ struct WasmVal(Copyable, ImplicitlyCopyable, Movable):
     @staticmethod
     def f64(v: Float64) -> Self:
         return Self(WASM_VAL_F64, f64_bits(v))
+
+    @staticmethod
+    def v128(lo: UInt64, hi: UInt64) -> Self:
+        return Self(WASM_VAL_V128, lo, hi)
+
+    @staticmethod
+    def v128_i32x4(a: Int32, b: Int32, c: Int32, d: Int32) -> Self:
+        var lo = UInt64(UInt32(a)) | (UInt64(UInt32(b)) << 32)
+        var hi = UInt64(UInt32(c)) | (UInt64(UInt32(d)) << 32)
+        return Self(WASM_VAL_V128, lo, hi)
+
+    @staticmethod
+    def v128_f32x4(a: Float32, b: Float32, c: Float32, d: Float32) -> Self:
+        var lo = UInt64(f32_bits(a)) | (UInt64(f32_bits(b)) << 32)
+        var hi = UInt64(f32_bits(c)) | (UInt64(f32_bits(d)) << 32)
+        return Self(WASM_VAL_V128, lo, hi)
 
     @staticmethod
     def funcref(fidx: Int) -> Self:
@@ -750,6 +773,38 @@ struct WasmVal(Copyable, ImplicitlyCopyable, Movable):
     @always_inline
     def as_f64(self) -> Float64:
         return f64_from_bits(self.bits)
+
+    @always_inline
+    def lane_u32(self, lane: Int) -> UInt32:
+        if lane == 0:
+            return UInt32(self.bits & 0xFFFFFFFF)
+        if lane == 1:
+            return UInt32((self.bits >> 32) & 0xFFFFFFFF)
+        if lane == 2:
+            return UInt32(self.hi_bits & 0xFFFFFFFF)
+        return UInt32((self.hi_bits >> 32) & 0xFFFFFFFF)
+
+    @always_inline
+    def lane_i32(self, lane: Int) -> Int32:
+        return Int32(self.lane_u32(lane))
+
+    @always_inline
+    def lane_f32(self, lane: Int) -> Float32:
+        return f32_from_bits(self.lane_u32(lane))
+
+    @always_inline
+    def with_lane_u32(self, lane: Int, val: UInt32) -> Self:
+        var lo = self.bits
+        var hi = self.hi_bits
+        if lane == 0:
+            lo = (lo & UInt64(0xFFFFFFFF00000000)) | UInt64(val)
+        elif lane == 1:
+            lo = (lo & UInt64(0x00000000FFFFFFFF)) | (UInt64(val) << 32)
+        elif lane == 2:
+            hi = (hi & UInt64(0xFFFFFFFF00000000)) | UInt64(val)
+        else:
+            hi = (hi & UInt64(0x00000000FFFFFFFF)) | (UInt64(val) << 32)
+        return Self(WASM_VAL_V128, lo, hi)
 
 
 struct WasmFuncType(Copyable, Movable):
@@ -1189,6 +1244,8 @@ def _wasm_default_val(vt: UInt8) -> WasmVal:
         return WasmVal.f32(Float32(0.0))
     if vt == WASM_VAL_F64:
         return WasmVal.f64(0.0)
+    if vt == WASM_VAL_V128:
+        return WasmVal.v128(0, 0)
     if vt == WASM_VAL_FUNCREF or vt == WASM_VAL_EXTERNREF:
         return WasmVal.null_ref(vt)
     return WasmVal.i32(0)
@@ -1259,6 +1316,17 @@ def _eval_wasm_const_expr(
                 stack.append(WasmVal.i64(Int64(au - bu)))
             else:
                 stack.append(WasmVal.i64(Int64(au * bu)))
+        elif op == 0xFD:  # Wasm 2.0 v128.const in const expr
+            var sub = Int(r.read_u32_leb())
+            if sub != 12:
+                raise Error("wasm: unsupported 0xFD sub-opcode in const expr")
+            var raw16 = r.read_bytes(16)
+            var lo: UInt64 = 0
+            var hi: UInt64 = 0
+            for k in range(8):
+                lo |= UInt64(raw16[k]) << UInt64(k * 8)
+                hi |= UInt64(raw16[k + 8]) << UInt64(k * 8)
+            stack.append(WasmVal.v128(lo, hi))
         else:
             raise Error("wasm: unsupported opcode 0x" + String(Int(op)) + " in const expr")
     if len(stack) != 1:
@@ -1274,6 +1342,7 @@ def _is_valid_wasm_valtype(vt: UInt8) -> Bool:
         or vt == WASM_VAL_I64
         or vt == WASM_VAL_F32
         or vt == WASM_VAL_F64
+        or vt == WASM_VAL_V128
         or vt == WASM_VAL_FUNCREF
         or vt == WASM_VAL_EXTERNREF
     )
@@ -1963,6 +2032,80 @@ def _validate_wasm_func_body(mod: WasmModule, func_idx: Int, body: WasmFuncBody)
                 _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
             else:
                 raise Error("wasm validate: unsupported 0xFC sub-opcode " + String(sub))
+        elif op == 0xFD:  # Wasm 2.0 SIMD `v128` core subset
+            var sub = Int(_val_read_u32_leb(code, pc))
+            if sub == 0:  # v128.load
+                if not mod.has_memory:
+                    raise Error("wasm validate: v128.load without declared memory")
+                var align = Int(_val_read_u32_leb(code, pc))
+                _ = _val_read_u32_leb(code, pc)
+                if align > 4:
+                    raise Error("wasm validate: v128.load alignment > 4")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                stack.append(WASM_VAL_V128)
+            elif sub == 11:  # v128.store
+                if not mod.has_memory:
+                    raise Error("wasm validate: v128.store without declared memory")
+                var align = Int(_val_read_u32_leb(code, pc))
+                _ = _val_read_u32_leb(code, pc)
+                if align > 4:
+                    raise Error("wasm validate: v128.store alignment > 4")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+            elif sub == 12:  # v128.const
+                if pc + 16 > n:
+                    raise Error("wasm validate: truncated v128.const")
+                pc += 16
+                stack.append(WASM_VAL_V128)
+            elif sub == 17:  # i32x4.splat
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32)
+                stack.append(WASM_VAL_V128)
+            elif sub == 19:  # f32x4.splat
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_F32)
+                stack.append(WASM_VAL_V128)
+            elif sub == 27 or sub == 31:  # i32x4.extract_lane / f32x4.extract_lane
+                if pc >= n:
+                    raise Error("wasm validate: truncated SIMD extract_lane immediate")
+                var lane = Int(code[pc])
+                pc += 1
+                if lane >= 4:
+                    raise Error("wasm validate: SIMD lane index >= 4")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                stack.append(WASM_VAL_I32 if sub == 27 else WASM_VAL_F32)
+            elif sub == 28 or sub == 32:  # i32x4.replace_lane / f32x4.replace_lane
+                if pc >= n:
+                    raise Error("wasm validate: truncated SIMD replace_lane immediate")
+                var lane = Int(code[pc])
+                pc += 1
+                if lane >= 4:
+                    raise Error("wasm validate: SIMD lane index >= 4")
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_I32 if sub == 28 else WASM_VAL_F32)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                stack.append(WASM_VAL_V128)
+            elif sub == 77 or sub == 224 or sub == 225 or sub == 227:
+                # v128.not / f32x4.abs / f32x4.neg / f32x4.sqrt
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                stack.append(WASM_VAL_V128)
+            elif (
+                sub == 78
+                or sub == 80
+                or sub == 81
+                or sub == 174
+                or sub == 177
+                or sub == 181
+                or (sub >= 228 and sub <= 233)
+            ):
+                # v128.{and,or,xor}, i32x4.{add,sub,mul}, f32x4.{add,sub,mul,div,min,max}
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                stack.append(WASM_VAL_V128)
+            elif sub == 82:  # v128.bitselect
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                _ = _val_pop_expect(stack, ctrl[top], WASM_VAL_V128)
+                stack.append(WASM_VAL_V128)
+            else:
+                raise Error("wasm validate: unsupported 0xFD SIMD sub-opcode " + String(sub))
         else:
             raise Error("wasm validate: unsupported or unknown opcode 0x" + String(Int(op)))
 
@@ -2072,6 +2215,19 @@ def _index_wasm_control_flow(mut body: WasmFuncBody) raises:
             elif sub == 12 or sub == 14:  # table.init / table.copy
                 _ = _val_read_u32_leb(body.code, pc)
                 _ = _val_read_u32_leb(body.code, pc)
+        elif op == 0xFD:  # Wasm 2.0 SIMD prefix
+            var sub = Int(_val_read_u32_leb(body.code, pc))
+            if sub == 0 or sub == 11:
+                _ = _val_read_u32_leb(body.code, pc)
+                _ = _val_read_u32_leb(body.code, pc)
+            elif sub == 12 or sub == 13:
+                if pc + 16 > n:
+                    raise Error("wasm: truncated v128.const/shuffle immediate")
+                pc += 16
+            elif sub >= 21 and sub <= 34:
+                if pc >= n:
+                    raise Error("wasm: truncated SIMD lane immediate")
+                pc += 1
     if len(stack_pc) != 0:
         raise Error("wasm: unclosed block/loop/if in function body")
 
@@ -2985,6 +3141,8 @@ struct ModSandboxVm(Copyable, Movable):
             return
         var inp = WasmJitModuleInput()
         inp.n_globals = len(self.module.globals)
+        for gi in range(len(self.module.globals)):
+            inp.global_types.append(self.module.globals[gi].val_type)
         inp.has_memory = self.module.has_memory
         inp.has_table = self.module.has_table
         for ti in range(len(self.module.types)):
@@ -3782,6 +3940,8 @@ struct ModSandboxVm(Copyable, Movable):
                 locs[n_params + j] = WasmVal.f32(Float32(0.0))
             elif lt == WASM_VAL_F64:
                 locs[n_params + j] = WasmVal.f64(0.0)
+            elif lt == WASM_VAL_V128:
+                locs[n_params + j] = WasmVal.v128(0, 0)
             elif lt == WASM_VAL_FUNCREF or lt == WASM_VAL_EXTERNREF:
                 locs[n_params + j] = WasmVal.null_ref(lt)
         return (True, _WasmFrame(local_func_idx, locs^, len(stack), len(ftype.results)))
@@ -3811,8 +3971,22 @@ struct ModSandboxVm(Copyable, Movable):
         # Ensure scratch value stack & shadow arrays are sized
         if len(self._jit_vstack) < JIT_VSTACK_SLOTS:
             self._jit_vstack = List[UInt64](length=JIT_VSTACK_SLOTS, fill=0)
+        var param_slots = 0
         for i in range(n_params):
-            self._jit_vstack[i] = args[i].bits
+            var pty = self.module.types[type_idx].params[i]
+            if pty == WASM_VAL_V128:
+                if param_slots + 2 > JIT_VSTACK_SLOTS:
+                    self.last_trap = TRAP_STACK_OVERFLOW
+                    return self.last_trap
+                self._jit_vstack[param_slots] = args[i].bits
+                self._jit_vstack[param_slots + 1] = args[i].hi_bits
+                param_slots += 2
+            else:
+                if param_slots + 1 > JIT_VSTACK_SLOTS:
+                    self.last_trap = TRAP_STACK_OVERFLOW
+                    return self.last_trap
+                self._jit_vstack[param_slots] = args[i].bits
+                param_slots += 1
 
         var n_globals = len(self.globals)
         self._jit_globals.clear()
@@ -3848,7 +4022,7 @@ struct ModSandboxVm(Copyable, Movable):
         var vbase = Int(self._jit_vstack.unsafe_ptr())
         ctx.args_ptr = vbase
         ctx.results_ptr = vbase
-        ctx.vstack_ptr = vbase + n_params * 8
+        ctx.vstack_ptr = vbase + param_slots * 8
         ctx.table_ptr = Int(self._jit_table.unsafe_ptr()) if n_table > 0 else 0
         ctx.table_len = UInt64(n_table)
         ctx.func_types_ptr = (
@@ -3893,10 +4067,17 @@ struct ModSandboxVm(Copyable, Movable):
                 self.last_trap_msg = "wasm jit trap code " + String(trap)
             return self.last_trap
 
+        var res_slot = 0
         for ri in range(n_results):
-            self.last_results.append(
-                WasmVal(self.module.types[type_idx].results[ri], self._jit_vstack[ri])
-            )
+            var rty = self.module.types[type_idx].results[ri]
+            if rty == WASM_VAL_V128:
+                self.last_results.append(
+                    WasmVal.v128(self._jit_vstack[res_slot], self._jit_vstack[res_slot + 1])
+                )
+                res_slot += 2
+            else:
+                self.last_results.append(WasmVal(rty, self._jit_vstack[res_slot]))
+                res_slot += 1
         self.jit_calls += 1
         return TRAP_NONE
 
@@ -5309,6 +5490,173 @@ struct ModSandboxVm(Copyable, Movable):
                 else:
                     self.last_trap = TRAP_INVALID_OP
                     self.last_trap_msg = "unsupported wasm 0xFC sub-opcode " + String(sub)
+                    return self.last_trap
+            # ---- Wasm 2.0 0xFD Prefix: SIMD `v128` Core Subset ----
+            elif op == 0xFD:
+                var sub = Int(_read_u32_leb_code(code, pc))
+                frames[top_fi].pc = pc
+                if sub == 0:  # v128.load
+                    _ = _read_u32_leb_code(code, pc)  # align
+                    var off = _read_u32_leb_code(code, pc)
+                    frames[top_fi].pc = pc
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var base = stack.pop().as_u32()
+                    var bchk = self._mem_bounds_ok(base, off, 16)
+                    if not bchk[0]:
+                        self.last_trap = TRAP_MEMORY_OOB
+                        self.last_trap_msg = "wasm v128.load out of bounds"
+                        return self.last_trap
+                    var addr = bchk[1]
+                    var lo: UInt64 = 0
+                    var hi: UInt64 = 0
+                    for k in range(8):
+                        lo |= UInt64(self.memory[addr + k]) << UInt64(k * 8)
+                        hi |= UInt64(self.memory[addr + 8 + k]) << UInt64(k * 8)
+                    stack.append(WasmVal.v128(lo, hi))
+                elif sub == 11:  # v128.store
+                    _ = _read_u32_leb_code(code, pc)  # align
+                    var off = _read_u32_leb_code(code, pc)
+                    frames[top_fi].pc = pc
+                    if len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var v = stack.pop()
+                    var base = stack.pop().as_u32()
+                    var bchk = self._mem_bounds_ok(base, off, 16)
+                    if not bchk[0]:
+                        self.last_trap = TRAP_MEMORY_OOB
+                        self.last_trap_msg = "wasm v128.store out of bounds"
+                        return self.last_trap
+                    var addr = bchk[1]
+                    for k in range(8):
+                        self.memory[addr + k] = UInt8((v.bits >> UInt64(k * 8)) & 0xFF)
+                        self.memory[addr + 8 + k] = UInt8((v.hi_bits >> UInt64(k * 8)) & 0xFF)
+                elif sub == 12:  # v128.const
+                    if pc + 16 > len(code):
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var lo: UInt64 = 0
+                    var hi: UInt64 = 0
+                    for k in range(8):
+                        lo |= UInt64(code[pc + k]) << UInt64(k * 8)
+                        hi |= UInt64(code[pc + 8 + k]) << UInt64(k * 8)
+                    frames[top_fi].pc = pc + 16
+                    stack.append(WasmVal.v128(lo, hi))
+                elif sub == 17 or sub == 19:  # i32x4.splat / f32x4.splat
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var u = stack.pop().as_u32()
+                    var pair = UInt64(u) | (UInt64(u) << 32)
+                    stack.append(WasmVal.v128(pair, pair))
+                elif sub == 27 or sub == 31:  # i32x4.extract_lane / f32x4.extract_lane
+                    if pc >= len(code) or len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var lane = Int(code[pc])
+                    frames[top_fi].pc = pc + 1
+                    var v = stack.pop()
+                    if sub == 27:
+                        stack.append(WasmVal.i32(v.lane_i32(lane)))
+                    else:
+                        stack.append(WasmVal.f32(v.lane_f32(lane)))
+                elif sub == 28 or sub == 32:  # i32x4.replace_lane / f32x4.replace_lane
+                    if pc >= len(code) or len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var lane = Int(code[pc])
+                    frames[top_fi].pc = pc + 1
+                    var s = stack.pop().as_u32()
+                    var v = stack.pop()
+                    stack.append(v.with_lane_u32(lane, s))
+                elif sub == 77:  # v128.not
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var a = stack.pop()
+                    stack.append(WasmVal.v128(~a.bits, ~a.hi_bits))
+                elif sub == 78 or sub == 80 or sub == 81:  # v128.and / or / xor
+                    if len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var b = stack.pop()
+                    var a = stack.pop()
+                    if sub == 78:
+                        stack.append(WasmVal.v128(a.bits & b.bits, a.hi_bits & b.hi_bits))
+                    elif sub == 80:
+                        stack.append(WasmVal.v128(a.bits | b.bits, a.hi_bits | b.hi_bits))
+                    else:
+                        stack.append(WasmVal.v128(a.bits ^ b.bits, a.hi_bits ^ b.hi_bits))
+                elif sub == 82:  # v128.bitselect(v1, v2, c)
+                    if len(stack) < 3:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var c = stack.pop()
+                    var v2 = stack.pop()
+                    var v1 = stack.pop()
+                    var rlo = (v1.bits & c.bits) | (v2.bits & (~c.bits))
+                    var rhi = (v1.hi_bits & c.hi_bits) | (v2.hi_bits & (~c.hi_bits))
+                    stack.append(WasmVal.v128(rlo, rhi))
+                elif sub == 174 or sub == 177 or sub == 181:  # i32x4.add / sub / mul
+                    if len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var b = stack.pop()
+                    var a = stack.pop()
+                    var res = WasmVal.v128(0, 0)
+                    for ln in range(4):
+                        var au = a.lane_u32(ln)
+                        var bu = b.lane_u32(ln)
+                        var ru = (au + bu) if sub == 174 else ((au - bu) if sub == 177 else (au * bu))
+                        res = res.with_lane_u32(ln, ru)
+                    stack.append(res)
+                elif sub == 224 or sub == 225 or sub == 227:  # f32x4.abs / neg / sqrt
+                    if len(stack) < 1:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var a = stack.pop()
+                    var res = WasmVal.v128(0, 0)
+                    for ln in range(4):
+                        var af = a.lane_f32(ln)
+                        var rf: Float32
+                        if sub == 224:
+                            rf = f32_from_bits(f32_bits(af) & UInt32(0x7FFFFFFF))
+                        elif sub == 225:
+                            rf = f32_from_bits(f32_bits(af) ^ UInt32(0x80000000))
+                        else:
+                            rf = quiet_nan() if af < Float32(0.0) else sqrt(af)
+                        res = res.with_lane_u32(ln, f32_bits(rf))
+                    stack.append(res)
+                elif sub >= 228 and sub <= 233:  # f32x4.add / sub / mul / div / min / max
+                    if len(stack) < 2:
+                        self.last_trap = TRAP_BOUNDS
+                        return self.last_trap
+                    var b = stack.pop()
+                    var a = stack.pop()
+                    var res = WasmVal.v128(0, 0)
+                    for ln in range(4):
+                        var af = a.lane_f32(ln)
+                        var bf = b.lane_f32(ln)
+                        var rf: Float32
+                        if sub == 228:
+                            rf = af + bf
+                        elif sub == 229:
+                            rf = af - bf
+                        elif sub == 230:
+                            rf = af * bf
+                        elif sub == 231:
+                            rf = af / bf
+                        elif sub == 232:
+                            rf = _wasm_f32_min(af, bf)
+                        else:
+                            rf = _wasm_f32_max(af, bf)
+                        res = res.with_lane_u32(ln, f32_bits(rf))
+                    stack.append(res)
+                else:
+                    self.last_trap = TRAP_INVALID_OP
+                    self.last_trap_msg = "unsupported wasm 0xFD sub-opcode " + String(sub)
                     return self.last_trap
             else:
                 self.last_trap = TRAP_INVALID_OP
