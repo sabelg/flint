@@ -2786,5 +2786,133 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
         self.assertIn('FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag', flint_sh)
 
 
+class TestFlintV34CrossOsCiAndMobileScaffolds(unittest.TestCase):
+    def test_v34_mobile_scaffolds_wasm_static_and_cross_os_ci(self) -> None:
+        """v34 Stream 4: Verifies `verify_mobile_scaffolds.py`, `test_wasm_browser_features.py --static-only`,
+        and `.github/workflows/ci.yml` cross-OS CI matrix (`wasm-browser-e2e`, `macos-cross-verify`,
+        `windows-x64-verify`) with pinned 40-char SHA actions."""
+        import re
+        import shutil
+
+        import verify_mobile_scaffolds
+
+        # 1. `tools/verify_mobile_scaffolds.py --json` passes cleanly with exit 0
+        vproc = subprocess.run(
+            [sys.executable, str(TOOLS / "verify_mobile_scaffolds.py"), "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(vproc.returncode, 0, f"verify_mobile_scaffolds.py failed:\n{vproc.stdout}\n{vproc.stderr}")
+        vrep = json.loads(vproc.stdout)
+        self.assertTrue(vrep["ok"], vrep)
+        self.assertTrue(vrep["android"]["checks"]["jni_1to1_match"])
+        self.assertTrue(vrep["android"]["checks"]["manifest_no_deprecated_package"])
+        self.assertTrue(vrep["android"]["checks"]["audiofocus_loss_clears_has_audio_focus"])
+        self.assertTrue(vrep["android"]["checks"]["abandon_audio_focus_guarded"])
+        self.assertGreaterEqual(len(vrep["android"]["checks"]["expected_jni_symbols"]), 4)
+        self.assertTrue(vrep["ios"]["checks"]["silgen_1to1_match"])
+        self.assertTrue(vrep["ios"]["checks"]["plist_launch_screen"])
+        self.assertTrue(vrep["ios"]["checks"]["weak_display_link_proxy"])
+        self.assertTrue(vrep["ios"]["checks"]["view_did_disappear_invalidates_display_link"])
+        self.assertTrue(vrep["ios"]["checks"]["deinit_invalidates_display_link"])
+        self.assertGreaterEqual(len(vrep["ios"]["checks"]["swift_silgen_symbols"]), 7)
+
+        # Negative test: breaking deprecated manifest package= or iOS @export parity MUST fail closed
+        with tempfile.TemporaryDirectory(prefix="flint-v34-mobile-neg-") as td:
+            fake_root = Path(td)
+            shutil.copytree(ROOT / "templates" / "mobile", fake_root / "templates" / "mobile")
+            (fake_root / "src" / "flint" / "platform").mkdir(parents=True)
+            shutil.copy2(
+                ROOT / "src" / "flint" / "platform" / "android_window.mojo",
+                fake_root / "src" / "flint" / "platform" / "android_window.mojo",
+            )
+            shutil.copy2(
+                ROOT / "src" / "flint" / "platform" / "ios_window.mojo",
+                fake_root / "src" / "flint" / "platform" / "ios_window.mojo",
+            )
+            self.assertTrue(verify_mobile_scaffolds.verify_all(fake_root)["ok"])
+
+            man_p = fake_root / "templates" / "mobile" / "android" / "AndroidManifest.xml"
+            man_p.write_text(
+                man_p.read_text(encoding="utf-8").replace(
+                    "<manifest ", '<manifest package="com.flint.engine" ', 1
+                ),
+                encoding="utf-8",
+            )
+            ios_m = fake_root / "src" / "flint" / "platform" / "ios_window.mojo"
+            ios_m.write_text(
+                ios_m.read_text(encoding="utf-8").replace('\n@export("flint_ios_tick")', '\n# removed', 1),
+                encoding="utf-8",
+            )
+            bad_rep = verify_mobile_scaffolds.verify_all(fake_root)
+            self.assertFalse(bad_rep["ok"])
+            self.assertFalse(bad_rep["android"]["ok"])
+            self.assertFalse(bad_rep["ios"]["ok"])
+
+        # 2. `tools/test_wasm_browser_features.py --static-only` passes without Mojo
+        wproc = subprocess.run(
+            [sys.executable, str(TOOLS / "test_wasm_browser_features.py"), "--static-only"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(wproc.returncode, 0, f"test_wasm_browser_features.py --static-only failed:\n{wproc.stdout}\n{wproc.stderr}")
+
+        # 3. `.github/workflows/ci.yml` cross-OS jobs, tools-web-cli wiring, and 40-char pinned action SHAs
+        ci_yml_path = ROOT / ".github" / "workflows" / "ci.yml"
+        ci_yml = ci_yml_path.read_text(encoding="utf-8")
+
+        # Every `uses:` line in ci.yml MUST pin a full 40-char hex SHA
+        uses_refs = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", ci_yml, flags=re.MULTILINE)
+        self.assertGreaterEqual(len(uses_refs), 10)
+        for ref in uses_refs:
+            self.assertRegex(
+                ref,
+                r"^[^@]+@[0-9a-f]{40}$",
+                f"CI action reference must be pinned to a 40-char commit SHA: {ref}",
+            )
+
+        # Slice tools-web-cli job and verify dead `if command -v mojo` is gone
+        twc_start = ci_yml.index("\n  tools-web-cli:\n")
+        apk_start = ci_yml.index("\n  android-apk-verify:\n")
+        twc_block = ci_yml[twc_start:apk_start]
+        self.assertIn("python3 tools/verify_mobile_scaffolds.py", twc_block)
+        self.assertIn("python3 tools/test_wasm_browser_features.py --static-only", twc_block)
+        self.assertNotIn("if command -v mojo", twc_block)
+
+        # Verify new cross-OS jobs exist with expected runners & verification commands
+        try:
+            import yaml  # type: ignore
+
+            doc = yaml.safe_load(ci_yml)
+            jobs = doc["jobs"]
+            self.assertIn("wasm-browser-e2e", jobs)
+            self.assertEqual(jobs["wasm-browser-e2e"]["runs-on"], "ubuntu-24.04")
+            self.assertEqual(jobs["wasm-browser-e2e"]["permissions"], {"contents": "read"})
+            self.assertIn("macos-cross-verify", jobs)
+            self.assertEqual(jobs["macos-cross-verify"]["runs-on"], "macos-14")
+            self.assertEqual(jobs["macos-cross-verify"]["permissions"], {"contents": "read"})
+            self.assertIn("windows-x64-verify", jobs)
+            self.assertEqual(jobs["windows-x64-verify"]["runs-on"], "windows-latest")
+            self.assertEqual(jobs["windows-x64-verify"]["permissions"], {"contents": "read"})
+        except ImportError:
+            pass
+
+        for required_tok in (
+            "wasm-browser-e2e:",
+            "python3 tools/test_wasm_browser_features.py --live",
+            "macos-cross-verify:",
+            "swiftc -parse templates/mobile/ios/FlintViewController.swift",
+            "tests/test_flint_v6_w2_studio_ui_i18n.mojo",
+            "windows-x64-verify:",
+            "jit_compile_x86_64_win64",
+            "tests/test_flint_v6_wasm_jit.mojo",
+        ):
+            self.assertIn(required_tok, ci_yml, f"Missing expected CI token in ci.yml: {required_tok}")
+
+
 if __name__ == "__main__":
     unittest.main()

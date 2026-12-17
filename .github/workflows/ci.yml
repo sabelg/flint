@@ -359,12 +359,9 @@ jobs:
           python3 tools/test_web_dx_publish.py
           python3 tools/test_flint_pkg.py
           python3 tools/test_flint_bench.py
+          python3 tools/verify_mobile_scaffolds.py
           python3 -m py_compile tools/test_wasm_browser_features.py
-          if command -v mojo >/dev/null 2>&1 && (command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1); then
-            python3 tools/test_wasm_browser_features.py
-          else
-            python3 -c "import sys; sys.path.insert(0, 'tools'); import test_wasm_browser_features; print('[tools-web-cli] test_wasm_browser_features import & syntax OK (live browser run requires mojo + chromium)')"
-          fi
+          python3 tools/test_wasm_browser_features.py --static-only
 
       - name: Validate WebGPU & AudioWorklet JavaScript syntax
         run: |
@@ -931,6 +928,176 @@ jobs:
         run: |
           pixi run mojo build tools/fuzz_tool.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/fuzz_tool_arm64
           ./build/fuzz_tool_arm64 --target wasm --iters 64
+
+  wasm-browser-e2e:
+    name: Live Wasm32 + WebGPU Browser E2E (Chromium/Playwright)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          pixi install
+
+      - name: Install Chromium/Playwright, Pillow & Mesa Lavapipe (software Vulkan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 python3-pil python3-pip
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            python3 -m pip install --break-system-packages playwright
+            python3 -m playwright install --with-deps chromium
+            PW_CHROME="$(find "${HOME}/.cache/ms-playwright" -name chrome -type f 2>/dev/null | head -n 1 || true)"
+            if [ -n "$PW_CHROME" ]; then
+              sudo ln -sf "$PW_CHROME" /usr/local/bin/chromium
+            fi
+          fi
+          command -v google-chrome || command -v chromium
+
+      - name: Run live Wasm32 + WebGPU browser E2E suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          for c in /usr/share/vulkan/icd.d/lvp_icd.json /usr/share/vulkan/icd.d/lvp_icd.x86_64.json /etc/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "$c" ]; then
+              export VK_ICD_FILENAMES="$c" VK_DRIVER_FILES="$c"
+              break
+            fi
+          done
+          python3 tools/test_wasm_browser_features.py --live
+
+  macos-cross-verify:
+    name: macOS 14 (arm64) Cross-Verify (Wasm JIT, Studio i18n, Swift & Mobile Scaffolds)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+    runs-on: macos-14
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (macOS arm64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain via Pixi (macOS arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pixi install
+
+      - name: Verify Android & iOS mobile scaffolds and parse iOS Swift host with swiftc
+        shell: bash
+        run: |
+          set -euo pipefail
+          swiftc -parse templates/mobile/ios/FlintViewController.swift
+          python3 tools/verify_mobile_scaffolds.py
+
+      - name: Compile & run ARM64 Wasm JIT and Studio UI/i18n suites (--Werror)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          export FLINT_NO_BUILD_STAMP_MOJO=1
+          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos-xverify
+          ./build/flint-v6-wasm-jit-macos-xverify
+          pixi run mojo build tests/test_flint_v6_w2_studio_ui_i18n.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-v6-studio-ui-i18n-macos
+          ./build/flint-v6-studio-ui-i18n-macos
+
+  windows-x64-verify:
+    name: Windows (x64) Cross-Verify (Mobile Scaffolds & Win64 Wasm JIT ABI)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (Windows x64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/AppData/Local/rattler/cache
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Verify Android & iOS mobile scaffolds and Win64 Wasm JIT coverage on Windows
+        shell: pwsh
+        run: |
+          python tools/verify_mobile_scaffolds.py
+          python -c "from pathlib import Path; s = Path('tests/test_flint_v6_wasm_jit.mojo').read_text(encoding='utf-8'); assert 'jit_compile_x86_64_win64' in s, 'Missing jit_compile_x86_64_win64 test coverage'; print('[windows-x64-verify] jit_compile_x86_64_win64 coverage confirmed')"
+
+      - name: Resolve Mojo 1.2 toolchain via native Windows SDK or Pixi win-64
+        id: mojo
+        shell: pwsh
+        run: |
+          $mojoBin = $env:FLINT_MOJO_BIN
+          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
+            $mojoBin = (Get-Command mojo).Source
+          }
+          $pixiHasWin64 = Select-String -Path pixi.toml -Pattern '^\s*platforms\s*=.*win-64' -Quiet
+          if (-not $mojoBin -and $pixiHasWin64) {
+            pixi install
+            $mojoBin = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+          }
+          if ($mojoBin) {
+            Write-Host "[windows-x64-verify] Using native Mojo SDK: $mojoBin"
+            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "[windows-x64-verify] Native win-64 Mojo toolchain not present; mobile scaffold & Win64 ABI static checks completed."
+            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Compile & run Win64 Wasm JIT suite (`jit_compile_x86_64_win64`) under --Werror
+        if: steps.mojo.outputs.has_native_mojo == 'true'
+        shell: pwsh
+        run: |
+          $mojoCmd = $env:FLINT_MOJO_BIN
+          if (-not $mojoCmd) { $mojoCmd = "${{ steps.mojo.outputs.mojo_bin }}" }
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          $env:FLINT_NO_BUILD_STAMP_MOJO = "1"
+          & $mojoCmd build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-win64.exe
+          & ./build/flint-v6-wasm-jit-win64.exe
 
   nightly-soak-fuzz:
     name: Nightly Soak & 10-Target Fuzz (--iters 2000, incl. wasm)

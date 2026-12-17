@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -342,11 +344,219 @@ def exercise(directory, browser, direct_available):
         os.chdir(cwd)
 
 
+_REQUIRE_LIVE = os.environ.get("FLINT_WASM_BROWSER_REQUIRE_LIVE", "") == "1"
+
+
+def _minimal_wasm_module(export_name: str = "flint_frame", *, simd128: bool = False) -> bytes:
+    """Build a valid minimal wasm32 binary with 1 exported noop function and optional +simd128 feature."""
+    # Type section: 1 func type () -> ()
+    type_sec = abi.section(1, abi.leb(1) + b"\x60\x00\x00")
+    # Function section: 1 function of type 0
+    func_sec = abi.section(3, abi.leb(1) + abi.leb(0))
+    # Memory section: 1 memory min=1 page
+    mem_sec = abi.section(5, abi.leb(1) + b"\x00" + abi.leb(1))
+    # Export section: export `export_name` (func 0) + `memory` (mem 0)
+    export_payload = (
+        abi.leb(2)
+        + abi.sized(export_name.encode("utf-8")) + b"\x00" + abi.leb(0)
+        + abi.sized(b"memory") + b"\x02" + abi.leb(0)
+    )
+    export_sec = abi.section(7, export_payload)
+    # Code section: 1 body: 0 locals, end (0x0b)
+    body = abi.sized(b"\x00\x0b")
+    code_sec = abi.section(10, abi.leb(1) + body)
+    features = [b"+\x07simd128"] if simd128 else []
+    feat_sec = (
+        abi.custom("target_features", abi.leb(len(features)) + b"".join(features))
+        if features
+        else b""
+    )
+    return b"\0asm\1\0\0\0" + type_sec + func_sec + mem_sec + export_sec + code_sec + feat_sec
+
+
+class WasmBrowserStaticContract(unittest.TestCase):
+    """Pure-Python static contract tests for generated JS/HTML WebGPU + Wasm32 bridge (no Mojo/Chromium required)."""
+
+    def test_generated_html_webgpu_worker_audio_and_input_bridge_contract(self):
+        with tempfile.TemporaryDirectory(prefix="flint-wasm-static-") as tmp:
+            site = Path(tmp)
+            scene_bin = site / "scene.bin"
+            scene_bin.write_bytes(_make_scene_v7_with_texture(16, 16))
+            world_scalar = site / "world_scalar.wasm"
+            world_simd = site / "world_simd.wasm"
+            pcg_scalar = site / "pcg_scalar.wasm"
+            pcg_simd = site / "pcg_simd.wasm"
+            audio_wasm = site / "audio.wasm"
+
+            world_scalar.write_bytes(_minimal_wasm_module("flint_world_step", simd128=False))
+            world_simd.write_bytes(_minimal_wasm_module("flint_world_step", simd128=True))
+            pcg_scalar.write_bytes(_minimal_wasm_module("flint_pcg_world_size", simd128=False))
+            pcg_simd.write_bytes(_minimal_wasm_module("flint_pcg_world_size", simd128=True))
+            audio_wasm.write_bytes(_minimal_wasm_module("flint_audio_render", simd128=False))
+
+            # 1. Single-file offline HTML export (--worker + world + pcg + audio)
+            index_html = site / "index.html"
+            sketch_web.main([
+                str(scene_bin),
+                str(index_html),
+                "demo.mojo",
+                "--worker",
+                "--world-wasm", str(world_scalar),
+                "--pcg-wasm", str(pcg_scalar),
+                "--audio-wasm", str(audio_wasm),
+            ])
+            html_text = index_html.read_text(encoding="utf-8")
+
+            # Template placeholders fully expanded
+            for placeholder in (
+                "@FLINT_SCENE@",
+                "@FLINT_STREAMED_ASSETS@",
+                "@FLINT_TWEAKS@",
+                "@FLINT_TITLE@",
+                "@FLINT_OG_META@",
+                "@FLINT_EMBED_ORIGINS@",
+                "@FLINT_META@",
+            ):
+                self.assertNotIn(placeholder, html_text, f"Unexpanded template placeholder {placeholder}")
+
+            # Embedded scene decompresses cleanly
+            take_match = re.search(
+                r'<script\b[^>]*\bid=["\']take["\'][^>]*>(.*?)</script>', html_text, re.S
+            )
+            self.assertIsNotNone(take_match, "Missing embedded #take scene payload")
+            scene_raw = zlib.decompress(base64.b64decode("".join(take_match.group(1).split())))
+            self.assertGreaterEqual(len(scene_raw), 16)
+
+            # Embedded Wasm modules decode to valid wasm32 magic headers
+            for tag_id in ("flint-world-wasm", "flint-pcg-wasm", "flint-audio-wasm"):
+                m = re.search(
+                    r'<script\b[^>]*\bid=["\']' + tag_id + r'["\'][^>]*>(.*?)</script>',
+                    html_text,
+                    re.S,
+                )
+                self.assertIsNotNone(m, f"Missing embedded #{tag_id} script tag")
+                wasm_bytes = base64.b64decode("".join(m.group(1).split()))
+                self.assertEqual(wasm_bytes[:8], b"\0asm\1\0\0\0", f"Invalid wasm magic in #{tag_id}")
+
+            # Embedded JSON manifest declares worker=true + world/pcg/audio modules
+            man_match = re.search(
+                r'<script\b[^>]*\bid=["\']flint-wasm-manifest["\'][^>]*>(.*?)</script>',
+                html_text,
+                re.S,
+            )
+            self.assertIsNotNone(man_match, "Missing #flint-wasm-manifest JSON tag")
+            manifest = json.loads(man_match.group(1))
+            self.assertTrue(manifest["worker"])
+            self.assertEqual(set(manifest["modules"].keys()), {"world", "pcg", "audio"})
+
+            # WebGPU, AudioWorklet, Dedicated Worker + SharedArrayBuffer/COOP-COEP guard, Gamepad & Speech/Input hooks
+            for required_symbol in (
+                "FlintWebRuntime",
+                "createFlintWebGPURenderer",
+                "probeWebGPUBackend",
+                "buildWebGPUSurfaceModule",
+                "createFlintAudioWorklet",
+                "FlintWasmAudioProcessor",
+                "AudioWorkletProcessor",
+                "AudioWorkletNode",
+                "createFlintUnifiedWasmWorker",
+                "flintDetectWasmSimd128",
+                "SharedArrayBuffer",
+                "crossOriginIsolated",
+                "Atomics.load",
+                "new Worker(",
+                "loadFlintWorldWorkerRuntime",
+                "syncTransformsFromSlab",
+                "navigator.getGamepads",
+                "flint_gamepad_connected",
+                "flint_gamepad_axis",
+                "flint_gamepad_button",
+                "flint_gamepad_rumble",
+                "flint_speech_speak",
+                "flint_speech_cancel",
+                "keydown",
+            ):
+                self.assertIn(required_symbol, html_text, f"Missing required browser bridge hook: {required_symbol}")
+
+            # All PUBLIC_RUNTIME_SYMBOLS exported on window.FlintWebRuntime
+            for sym in sketch_web.PUBLIC_RUNTIME_SYMBOLS:
+                self.assertIn(f"exported.{sym} = {sym};", html_text)
+
+            # 2. Content-addressed hosted asset export (--wasm-assets + SIMD128 alternatives)
+            hosted_html = site / "hosted.html"
+            sketch_web.main([
+                str(scene_bin),
+                str(hosted_html),
+                "demo.mojo",
+                "--worker",
+                "--wasm-assets",
+                "--world-wasm", str(world_scalar),
+                "--pcg-wasm", str(pcg_scalar),
+                "--audio-wasm", str(audio_wasm),
+                "--simd-world-wasm", str(world_simd),
+                "--simd-pcg-wasm", str(pcg_simd),
+            ])
+            hosted_text = hosted_html.read_text(encoding="utf-8")
+            self.assertIn('data-url="wasm/', hosted_text)
+            self.assertIn('data-simd="wasm/', hosted_text)
+            self.assertIn("loadFlintWasmAssets", hosted_text)
+            wasm_dir = site / "wasm"
+            self.assertTrue(wasm_dir.is_dir())
+            self.assertGreaterEqual(len(list(wasm_dir.glob("*.wasm"))), 5)
+
+    def test_b3dm_and_wasm_abi_static_helpers(self):
+        b = building(1.5, "tower-a")
+        self.assertEqual(b[:4], b"b3dm")
+        self.assertIn(b"glTF", b)
+
+        d = district()
+        self.assertEqual(d[:4], b"b3dm")
+        self.assertIn(b"building-0-0", d)
+        self.assertIn(b"building-31-31", d)
+
+        mod = _minimal_wasm_module("flint_pcg_world_size", simd128=True)
+        meta, layout, shim = abi.inspect(mod)
+        self.assertIn("+simd128", meta["features"])
+        self.assertIn("flint_pcg_world_size", meta["exports"])
+        self.assertEqual(layout, b"")
+        self.assertTrue(shim.startswith(b"\0asm\1\0\0\0"))
+
+    def test_js_runtime_and_worker_bootstrap_syntax(self):
+        # Verify worker scripts exist and declare WebAssembly.Memory
+        for worker_file in ("tools/sketch_terrain_worker.js", "tools/sketch_tile_worker.js"):
+            src = (ROOT / worker_file).read_text(encoding="utf-8")
+            self.assertIn("WebAssembly.Memory", src)
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        with tempfile.TemporaryDirectory(prefix="flint-js-check-") as tmp:
+            boot_js = Path(tmp) / "worker_bootstrap.js"
+            manifest = sketch_wasm.build_worker_manifest({"world": "flint-world-wasm"}, worker=True)
+            boot_js.write_text(sketch_wasm.generate_worker_bootstrap_js(manifest), encoding="utf-8")
+
+            js_files = [
+                boot_js,
+                ROOT / "tools/sketch_webgpu.js",
+                ROOT / "tools/sketch_webgpu_compute.js",
+                ROOT / "tools/sketch_audio_worklet.js",
+                ROOT / "tools/sketch_runtime.js",
+                ROOT / "tools/sketch_terrain_worker.js",
+                ROOT / "tools/sketch_tile_worker.js",
+            ]
+            for js_path in js_files:
+                proc = subprocess.run([node_bin, "--check", str(js_path)], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, f"node --check failed for {js_path}:\n{proc.stderr}")
+
+
 class WasmBrowserFeatures(unittest.TestCase):
     def test_real_browser(self):
         mojo,_=flint_cli._resolve_mojo_env()
         browser=shutil.which("google-chrome") or shutil.which("chromium")
         if not mojo or not browser:
+            if _REQUIRE_LIVE:
+                self.fail(f"Live Wasm browser E2E requested (--live) but missing mojo={mojo!r} or browser={browser!r}")
             self.skipTest("Mojo and Chromium required")
         with tempfile.TemporaryDirectory(prefix="flint-wasm-browser-") as tmp:
             site=Path(tmp)
@@ -418,10 +628,27 @@ def export_benchmark(directory):
 
 
 if __name__ == "__main__":
-    parser=argparse.ArgumentParser(add_help=False)
+    parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--export-benchmark", type=Path, metavar="DIRECTORY")
-    args, rest=parser.parse_known_args()
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="Run pure-Python JS/HTML WebGPU + Wasm32 bridge contract tests without Mojo or Chromium.",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Require live Mojo + Chromium browser E2E execution (fail instead of skipping if absent).",
+    )
+    args, rest = parser.parse_known_args()
     if args.export_benchmark:
         export_benchmark(args.export_benchmark)
+    elif args.static_only:
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(WasmBrowserStaticContract)
+        runner = unittest.TextTestRunner(verbosity=2)
+        res = runner.run(suite)
+        raise SystemExit(0 if res.wasSuccessful() else 1)
     else:
-        unittest.main(argv=[sys.argv[0],*rest])
+        if args.live:
+            _REQUIRE_LIVE = True
+        unittest.main(argv=[sys.argv[0], *rest])
