@@ -93,6 +93,9 @@ from flint.ecs.world import comp_hash64
 from flint.net.kex import ed25519_public_key
 from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtExecutionState
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.render.plugin import flush_asset_vram_mip_releases_for_renderer
+from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, ScalableRenderer
 from flint.render.shader_dsl import ShaderDsl, validate_ir
 from flint.render.surface_shader import SurfaceShader, SurfaceShaderInputs, SurfaceShaderOutputs
 from flint.scene.scene import PrefabInstanceComponent
@@ -681,7 +684,8 @@ def main() raises:
     test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming()
     test_r8_v31_graph_live_recompile_ring_flamegraph_vram_lod()
     test_r10_v33_zero_p0_graph_profiler_assets()
-    print("[PASS] ALL v22-E + v23-D + POD 5 + R8 v31 + R10 v33 TESTS PASSED!")
+    test_v34_s2_asset_server_vram_mip_release_consumer()
+    print("[PASS] ALL v22-E + v23-D + POD 5 + R8 v31 + R10 v33 + v34-s2 TESTS PASSED!")
 
 
 def test_pod5_crash_cvars_mcp_profiler_studio_flpk_streaming() raises:
@@ -1508,3 +1512,90 @@ def test_r10_v33_zero_p0_graph_profiler_assets() raises:
     assert_equal(len(gsrv.streamer.upload_queue), 0, "Demotion must drop finer queued mip uploads < new_min_mip")
     _ = remove_file(flpk_a)
     _ = remove_file(flpk_b)
+
+
+def test_v34_s2_asset_server_vram_mip_release_consumer() raises:
+    print("  [8/8] v34-s2: Live Vulkan GPU AssetServer VRAM mip release consumer (manual flush, tick auto-drain & RenderPlugin hook)...")
+    var pid = Int(external_call["getpid", Int32]())
+
+    var px = List[UInt32](length=32 * 32, fill=UInt32(0xFF55BBEE))
+    var png = encode_png(px, 32, 32)
+    var meta = AssetMeta()
+    meta.asset_kind = ASSET_KIND_TEXTURE
+    meta.generate_mips = True
+    meta.tail_first_mip = 3
+    var bundle = cook_png_texture_bundle(png, meta, "tex/v34_s2_gpu_demote.png", allow_auto_pool=False)
+    assert_true(bundle.valid)
+    var flpk_p = "/tmp/flint_v34_s2_demote_" + String(pid) + ".flpk"
+    assert_true(write_flpk_v3(flpk_p, bundle.chunks))
+
+    # Detached server safely returns 0 on flush_pending_vram_mip_releases_to_renderer()
+    var srv_det = AssetServer(enable_watcher=False)
+    assert_equal(srv_det.flush_pending_vram_mip_releases_to_renderer(), 0)
+    srv_det.close()
+
+    var ren = FlintAaaVulkanRenderer(width=96, height=54, tsr_scale=1.0)
+    if ren.active:
+        var srv = AssetServer(enable_watcher=False)
+        assert_true(srv.mount_flpk(flpk_p))
+        srv.attach_renderer_residency_bridge(ren)
+        var htex = srv.load_texture("tex/v34_s2_gpu_demote.png", progressive=True)
+        assert_true(srv.textures.is_loaded(htex))
+        srv.request_texture_mips(htex, 0)
+        for _ in range(12):
+            _ = srv.tick()
+        var slot = Int(htex.slot())
+        var b_idx = srv.streamer.slot_bindless_idx[slot]
+        assert_true(b_idx >= 0, "v34-s2 live GPU: texture uploaded to valid bindless slot")
+        assert_equal(srv.textures.get_ptr(htex).value()[unsafe_offset=0].resident_min_mip, 0)
+        var orig_view = ren.bindless_images[b_idx].view
+        assert_true(orig_view != 0)
+
+        # 1. Explicit flush_pending_vram_mip_releases_to_renderer() consumes queued releases cleanly
+        var n_dem = srv.demote_referenced_mips_under_pressure(target_max_bytes=1)
+        assert_true(n_dem >= 1, "v34-s2: demote_referenced_mips_under_pressure demoted >= 1 mip")
+        assert_equal(srv.pending_vram_mip_release_count(), n_dem)
+        var n_flushed = srv.flush_pending_vram_mip_releases_to_renderer()
+        assert_equal(n_flushed, n_dem, "v34-s2: flush_pending_vram_mip_releases_to_renderer applied all queued demotions")
+        assert_equal(srv.pending_vram_mip_release_count(), 0, "v34-s2: pending_vram_mip_releases drained to 0")
+        assert_equal(ren.vram_mip_demotions_applied, n_dem)
+        assert_true(ren.vram_mip_bytes_reclaimed > 0)
+        assert_true(ren.bindless_min_lod_overrides[b_idx] > 0)
+        assert_true(ren.bindless_images[b_idx].view != 0 and ren.bindless_images[b_idx].view != orig_view)
+
+        # 2. Automatic consumption at end of AssetServer.tick() when LRU budget triggers demotion
+        srv.request_texture_mips(htex, 0)
+        for _ in range(12):
+            _ = srv.tick()
+        assert_equal(srv.textures.get_ptr(htex).value()[unsafe_offset=0].resident_min_mip, 0)
+        assert_equal(ren.bindless_min_lod_overrides[b_idx], 0, "v34-s2: re-promoting mip 0 clears renderer min_lod override")
+        var prev_applied = ren.vram_mip_demotions_applied
+        srv.lru_max_bytes = 1
+        _ = srv.tick()
+        assert_equal(srv.pending_vram_mip_release_count(), 0, "v34-s2: tick() automatically drains pending_vram_mip_releases into attached renderer")
+        assert_true(ren.vram_mip_demotions_applied > prev_applied, "v34-s2: tick() auto-flush incremented renderer vram_mip_demotions_applied")
+        assert_true(ren.bindless_min_lod_overrides[b_idx] > 0, "v34-s2: tick() auto-flush enforced GPU minLod clamp")
+
+        # 3. RenderPlugin helper flushes AssetServer releases into ScalableRenderer
+        var sc_ren = ScalableRenderer(tier=RENDER_TIER_2_AAA_VISBUFFER_RT, width=64, height=36, tsr_scale=1.0)
+        var srv_rp = AssetServer(enable_watcher=False)
+        assert_true(srv_rp.mount_flpk(flpk_p))
+        if len(sc_ren.gpu_slot) > 0 and sc_ren.gpu_slot[0].active:
+            srv_rp.attach_renderer_residency_bridge(sc_ren.gpu_slot[0])
+            var h_rp = srv_rp.load_texture("tex/v34_s2_gpu_demote.png", progressive=True)
+            srv_rp.request_texture_mips(h_rp, 0)
+            for _ in range(12):
+                _ = srv_rp.tick()
+            var n_rp_dem = srv_rp.demote_referenced_mips_under_pressure(target_max_bytes=1)
+            assert_true(n_rp_dem >= 1 and srv_rp.pending_vram_mip_release_count() == n_rp_dem)
+            var n_rp_flushed = flush_asset_vram_mip_releases_for_renderer(srv_rp, sc_ren)
+            assert_equal(n_rp_flushed, n_rp_dem, "v34-s2: RenderPlugin flush_asset_vram_mip_releases_for_renderer drains all queued releases")
+            assert_equal(srv_rp.pending_vram_mip_release_count(), 0)
+            assert_equal(sc_ren.gpu_slot[0].vram_mip_demotions_applied, n_rp_dem)
+        srv_rp.close()
+        sc_ren.shutdown()
+
+        srv.close()
+        ren.shutdown()
+
+    _ = remove_file(flpk_p)

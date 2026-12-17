@@ -65,6 +65,7 @@ from flint.platform.vulkan import (
     ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER_READ,
     ACCESS_TRANSFER_WRITE,
+    ASPECT_COLOR,
     BUFFER_USAGE,
     BUFFER_USAGE_AS_BUILD_INPUT_KHR,
     BUFFER_USAGE_DEVICE_ADDRESS,
@@ -99,6 +100,7 @@ from flint.platform.vulkan import (
     IMAGE_USAGE_STORAGE,
     IMAGE_USAGE_TRANSFER_SRC,
     IMAGE_USAGE_TRANSFER_TARGET,
+    IMAGE_VIEW_TYPE_2D,
     LAYOUT_COLOR_ATTACHMENT,
     LAYOUT_DEPTH_ATTACHMENT,
     LAYOUT_GENERAL,
@@ -122,14 +124,17 @@ from flint.platform.vulkan import (
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     PIPELINE_VERTEX_SHADER,
     SwapchainHandle,
+    TYPE_IMAGE_VIEW_CREATE_INFO,
     VkMemReq,
     VkSubmit2SemaphoreDesc,
     VulkanAccelStruct,
     VulkanGpu,
     VulkanImage,
+    call4,
     get32,
     get64,
     put32,
+    put64,
     put_float,
 )
 from flint.render.font import SdfFont
@@ -2020,12 +2025,16 @@ struct FlintAaaVulkanRenderer(Movable):
     var samp_nearest: Int
     var pending_bindless_desc_writes: List[List[Tuple[Int, Int, Int]]]
     var deferred_destroy_images: List[List[VulkanImage]]
+    var deferred_destroy_image_views: List[List[Int]]
     var bindless_free_slots: List[Int]
     var bindless_resident_min_mip: List[Int]
+    var bindless_min_lod_overrides: List[Int]
     var bindless_vram_bytes: List[Int]
     var bindless_layouts_init: List[Bool]
     var bindless_slot_generations: List[UInt64]
     var _next_bindless_gen: UInt64
+    var vram_mip_demotions_applied: Int
+    var vram_mip_bytes_reclaimed: Int
     var fallback_white_slot: Int
     var vis_img: VulkanImage
     var depth_img: VulkanImage
@@ -2781,15 +2790,20 @@ struct FlintAaaVulkanRenderer(Movable):
         self.samp_nearest = 0
         self.pending_bindless_desc_writes = List[List[Tuple[Int, Int, Int]]]()
         self.deferred_destroy_images = List[List[VulkanImage]]()
+        self.deferred_destroy_image_views = List[List[Int]]()
         for _ in range(FRAMES_IN_FLIGHT):
             self.pending_bindless_desc_writes.append(List[Tuple[Int, Int, Int]]())
             self.deferred_destroy_images.append(List[VulkanImage]())
+            self.deferred_destroy_image_views.append(List[Int]())
         self.bindless_free_slots = List[Int]()
         self.bindless_resident_min_mip = List[Int]()
+        self.bindless_min_lod_overrides = List[Int]()
         self.bindless_vram_bytes = List[Int]()
         self.bindless_layouts_init = List[Bool]()
         self.bindless_slot_generations = List[UInt64]()
         self._next_bindless_gen = UInt64(1)
+        self.vram_mip_demotions_applied = 0
+        self.vram_mip_bytes_reclaimed = 0
         self.fallback_white_slot = -1
         self.vis_img = VulkanImage()
         self.depth_img = VulkanImage()
@@ -7927,7 +7941,10 @@ struct FlintAaaVulkanRenderer(Movable):
             self.frame_fences[i] = 0
         for i in range(len(self.staging_ring.slot_buffers)):
             self.staging_ring.reset_slot(self.vk, i)
-        var max_retire = max(len(self.pending_bindless_desc_writes), len(self.deferred_destroy_images))
+        var max_retire = max(
+            len(self.pending_bindless_desc_writes),
+            max(len(self.deferred_destroy_images), len(self.deferred_destroy_image_views)),
+        )
         for i in range(max_retire):
             self._flush_slot_retirements(i)
 
@@ -9012,6 +9029,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.bindless_resident_min_mip.append(16)
             self.bindless_vram_bytes.append(0)
             self.bindless_layouts_init.append(False)
+        while len(self.bindless_min_lod_overrides) <= slot:
+            self.bindless_min_lod_overrides.append(0)
         while len(self.bindless_slot_generations) <= slot:
             self.bindless_slot_generations.append(UInt64(0))
 
@@ -9418,6 +9437,10 @@ struct FlintAaaVulkanRenderer(Movable):
             for di in range(len(self.deferred_destroy_images[slot])):
                 self.vk.destroy_image(self.deferred_destroy_images[slot][di])
             self.deferred_destroy_images[slot].clear()
+        if slot < len(self.deferred_destroy_image_views):
+            for vi in range(len(self.deferred_destroy_image_views[slot])):
+                self.vk.destroy_image_view(self.deferred_destroy_image_views[slot][vi])
+            self.deferred_destroy_image_views[slot].clear()
         if slot < len(self.deferred_destroy_buffers):
             for bi in range(len(self.deferred_destroy_buffers[slot])):
                 self.vk.destroy_buffer(self.deferred_destroy_buffers[slot][bi])
@@ -9495,6 +9518,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.bindless_images.append(img^)
         self._ensure_bindless_meta(slot)
         self.bindless_resident_min_mip[slot] = eff_mips
+        self.bindless_min_lod_overrides[slot] = 0
         self.bindless_vram_bytes[slot] = vram_sz
         self.bindless_layouts_init[slot] = False
         self.bindless_slot_generations[slot] = self._alloc_next_bindless_gen()
@@ -9614,9 +9638,28 @@ struct FlintAaaVulkanRenderer(Movable):
 
         if eff_mip < self.bindless_resident_min_mip[bindless_slot]:
             self.bindless_resident_min_mip[bindless_slot] = eff_mip
+        # If this slot had an active mip-clamped VkImageView override and a finer mip was re-promoted,
+        # restore a full-range VkImageView (`baseMipLevel = 0`) and defer-retire the old clamped view.
+        if (
+            self.bindless_min_lod_overrides[bindless_slot] > 0
+            and eff_mip < self.bindless_min_lod_overrides[bindless_slot]
+        ):
+            var r_img = self.bindless_images[bindless_slot].image
+            var r_fmt = self.bindless_images[bindless_slot].format
+            var r_mips = self.bindless_images[bindless_slot].mip_levels
+            var restored_view = self._create_clamped_image_view(r_img, r_fmt, r_mips, 0)
+            if restored_view != 0:
+                var old_clamped = self.bindless_images[bindless_slot].view
+                self.bindless_images[bindless_slot].view = restored_view
+                self._retire_image_view_deferred(old_clamped)
+            self.bindless_min_lod_overrides[bindless_slot] = 0
         var min_mip = max(0, min(15, self.bindless_resident_min_mip[bindless_slot]))
         var samp = self.samp_aniso16
-        if min_mip < len(self.samp_aniso16_min_lod) and self.samp_aniso16_min_lod[min_mip] != 0:
+        if (
+            self.bindless_min_lod_overrides[bindless_slot] == 0
+            and min_mip < len(self.samp_aniso16_min_lod)
+            and self.samp_aniso16_min_lod[min_mip] != 0
+        ):
             samp = self.samp_aniso16_min_lod[min_mip]
         var view = self.bindless_images[bindless_slot].view
         self._write_or_queue_bindless(bindless_slot, samp, view, eff_slot)
@@ -9624,6 +9667,117 @@ struct FlintAaaVulkanRenderer(Movable):
         var vram_sz = max(stage_bytes, self.bindless_images[bindless_slot].memory_bytes)
         self.bindless_vram_bytes[bindless_slot] = vram_sz
         return vram_sz
+
+    def _create_clamped_image_view(
+        mut self,
+        img_handle: Int,
+        img_format: UInt32,
+        img_mip_levels: Int,
+        base_mip: Int,
+    ) -> Int:
+        """Creates a 2D `VkImageView` clamping sampled mip levels to `base_mip .. img_mip_levels - 1`."""
+        if self.vk.device == 0 or img_handle == 0:
+            return 0
+        var eff_mips = max(1, img_mip_levels)
+        var eff_base = max(0, min(eff_mips - 1, base_mip))
+        var eff_cnt = max(1, eff_mips - eff_base)
+        var saved = self.vk.mark()
+        var view_info = self.vk.scratch(80)
+        put32(view_info, TYPE_IMAGE_VIEW_CREATE_INFO)
+        put64(view_info + 24, img_handle)
+        put32(view_info + 32, IMAGE_VIEW_TYPE_2D)
+        put32(view_info + 36, img_format)
+        put32(view_info + 56, ASPECT_COLOR)
+        put32(view_info + 60, UInt32(eff_base))
+        put32(view_info + 64, UInt32(eff_cnt))
+        put32(view_info + 68, UInt32(0))
+        put32(view_info + 72, UInt32(1))
+        var slot = self.vk.scratch(8)
+        var res = call4(self.vk.device_call("vkCreateImageView"), self.vk.device, view_info, 0, slot)
+        var view = get64(slot)
+        self.vk.reset_to(saved)
+        if not self.vk.check(res, "vkCreateImageView(mip_clamp)"):
+            return 0
+        return view
+
+    def _retire_image_view_deferred(mut self, view: Int):
+        """Retires a superseded `VkImageView` safely across frames in flight (or destroys immediately when idle)."""
+        if view == 0 or self.vk.device == 0:
+            return
+        var retire_slot = -1
+        var max_f: UInt64 = 0
+        for i in range(len(self.frame_fences)):
+            if self.frame_fences[i] != 0 and self.frame_fences[i] >= max_f:
+                max_f = self.frame_fences[i]
+                retire_slot = i
+        if retire_slot >= 0 and retire_slot < len(self.deferred_destroy_image_views):
+            self.deferred_destroy_image_views[retire_slot].append(view)
+        else:
+            self.vk.destroy_image_view(view)
+
+    def apply_vram_mip_demotion(
+        mut self,
+        bindless_idx: Int,
+        new_min_mip: Int,
+        released_bytes: Int,
+    ) -> Bool:
+        """Applies a live GPU mip demotion on `bindless_idx` by recreating a mip-clamped `VkImageView`
+        (`baseMipLevel = min(new_min_mip, mip_levels - 1)`), updating bindless descriptors across all
+        frame sets, and defer-retiring the previous `VkImageView` safely across frames in flight."""
+        if not self.active or self.vk.device == 0:
+            return False
+        if bindless_idx < 0 or bindless_idx >= len(self.bindless_images):
+            return False
+        if bindless_idx == self.fallback_white_slot or bindless_idx == self.ui_font_atlas_slot:
+            return False
+        if self.bindless_images[bindless_idx].image == 0:
+            return False
+        self._ensure_bindless_meta(bindless_idx)
+
+        var eff_mips = max(1, self.bindless_images[bindless_idx].mip_levels)
+        var clamped_min_mip = max(0, min(eff_mips - 1, new_min_mip))
+        var cur_slot = self.frame_index % FRAMES_IN_FLIGHT
+
+        # Recreate a mip-clamped VkImageView so the GPU physically stops sampling evicted fine mips;
+        # fall back to a minLod-clamped sampler if view creation is unavailable.
+        var c_img = self.bindless_images[bindless_idx].image
+        var c_fmt = self.bindless_images[bindless_idx].format
+        var clamped_view = self._create_clamped_image_view(c_img, c_fmt, eff_mips, clamped_min_mip)
+        var active_view = self.bindless_images[bindless_idx].view
+        var samp = self.samp_aniso16
+        if clamped_view != 0:
+            var old_view = self.bindless_images[bindless_idx].view
+            self.bindless_images[bindless_idx].view = clamped_view
+            active_view = clamped_view
+            if old_view != 0 and old_view != clamped_view:
+                self._retire_image_view_deferred(old_view)
+        else:
+            var lod_idx = max(0, min(15, clamped_min_mip))
+            if lod_idx < len(self.samp_aniso16_min_lod) and self.samp_aniso16_min_lod[lod_idx] != 0:
+                samp = self.samp_aniso16_min_lod[lod_idx]
+
+        if active_view != 0 and samp != 0:
+            self._write_or_queue_bindless(bindless_idx, samp, active_view, cur_slot)
+
+        self.bindless_min_lod_overrides[bindless_idx] = clamped_min_mip
+        if clamped_min_mip > self.bindless_resident_min_mip[bindless_idx] or self.bindless_resident_min_mip[bindless_idx] >= 16:
+            self.bindless_resident_min_mip[bindless_idx] = clamped_min_mip
+        var reclaimed = max(0, released_bytes)
+        if reclaimed > 0 and self.bindless_vram_bytes[bindless_idx] > 0:
+            self.bindless_vram_bytes[bindless_idx] = max(0, self.bindless_vram_bytes[bindless_idx] - reclaimed)
+        self.vram_mip_demotions_applied += 1
+        self.vram_mip_bytes_reclaimed += reclaimed
+        return True
+
+    def drain_asset_vram_mip_releases(mut self, mut releases: List[Tuple[Int, Int, Int]]) -> Int:
+        """Consumes `(bindless_idx, new_min_mip, released_bytes)` demotion requests into live GPU descriptors."""
+        var applied = 0
+        for i in range(len(releases)):
+            var rel = releases[i]
+            if self.apply_vram_mip_demotion(rel[0], rel[1], rel[2]):
+                applied += 1
+        releases.clear()
+        return applied
 
     def evict_bindless_texture_slot(mut self, bindless_slot: Int):
         """Rebinds `bindless_slot` to fallback white and destroys/retires the `VulkanImage` safely across frames in flight."""
@@ -9663,6 +9817,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.bindless_images[bindless_slot] = VulkanImage()
 
         self.bindless_resident_min_mip[bindless_slot] = 16
+        self.bindless_min_lod_overrides[bindless_slot] = 0
         self.bindless_vram_bytes[bindless_slot] = 0
         self.bindless_layouts_init[bindless_slot] = False
         self.bindless_slot_generations[bindless_slot] = UInt64(0)
@@ -20129,7 +20284,10 @@ struct FlintAaaVulkanRenderer(Movable):
                 continue
             if self.bindless_images[slot].image != 0:
                 self.evict_bindless_texture_slot(slot)
-        var max_ret = max(len(self.pending_bindless_desc_writes), len(self.deferred_destroy_images))
+        var max_ret = max(
+            len(self.pending_bindless_desc_writes),
+            max(len(self.deferred_destroy_images), len(self.deferred_destroy_image_views)),
+        )
         for s_i in range(max_ret):
             self._flush_slot_retirements(s_i)
 
@@ -20666,10 +20824,15 @@ struct FlintAaaVulkanRenderer(Movable):
             for d_i in range(len(self.deferred_destroy_images[s_i])):
                 self.vk.destroy_image(self.deferred_destroy_images[s_i][d_i])
             self.deferred_destroy_images[s_i].clear()
+        for s_i in range(len(self.deferred_destroy_image_views)):
+            for v_i in range(len(self.deferred_destroy_image_views[s_i])):
+                self.vk.destroy_image_view(self.deferred_destroy_image_views[s_i][v_i])
+            self.deferred_destroy_image_views[s_i].clear()
         for s_i in range(len(self.pending_bindless_desc_writes)):
             self.pending_bindless_desc_writes[s_i].clear()
         self.bindless_free_slots.clear()
         self.bindless_resident_min_mip.clear()
+        self.bindless_min_lod_overrides.clear()
         self.bindless_vram_bytes.clear()
         self.bindless_layouts_init.clear()
         self.bindless_slot_generations.clear()

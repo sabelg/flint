@@ -17,6 +17,7 @@ from flint.render.spirv import (
     CAPABILITY_RAY_QUERY_KHR,
     CAPABILITY_SHADER,
     OP_ACCESS_CHAIN,
+    OP_ATOMIC_COMPARE_EXCHANGE,
     OP_ATOMIC_I_ADD,
     OP_ATOMIC_U_MAX,
     OP_BITCAST,
@@ -124,7 +125,9 @@ from flint.render.spirv import (
     OP_U_MOD,
     OP_VARIABLE,
     SPIRV_MAGIC,
+    STORAGE_BUFFER,
     STORAGE_FUNCTION,
+    STORAGE_WORKGROUP,
     CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS,
     CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC,
     CAPABILITY_GROUP_NON_UNIFORM_BALLOT,
@@ -244,6 +247,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
     var id_defined = List[Bool](length=bound, fill=False)
     var id_is_global = List[Bool](length=bound, fill=False)
     var type_kind = List[Int](length=bound, fill=_KIND_NONE)
+    var ptr_storage = List[UInt32](length=bound, fill=0)
     var ptr_pointee = List[Int](length=bound, fill=0)
     var val_type = List[Int](length=bound, fill=0)
     var const_u32_valid = List[Bool](length=bound, fill=False)
@@ -438,6 +442,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                                 type_kind[tid] = _KIND_VECTOR
                             elif op == OP_TYPE_POINTER and wc >= 4:
                                 type_kind[tid] = _KIND_PTR
+                                ptr_storage[tid] = words[pos + 2]
                                 ptr_pointee[tid] = Int(words[pos + 3])
                             else:
                                 type_kind[tid] = _KIND_OTHER_TYPE
@@ -1060,6 +1065,81 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                                 rep.fail("OpGroupNonUniformElect used without GroupNonUniform capability")
                             if wc >= 4:
                                 fn_uses.append(_UseCheck(Int(words[pos + 3]), cur_block, cur_inst_ord))
+                        elif op == OP_ATOMIC_COMPARE_EXCHANGE:
+                            # OpAtomicCompareExchange: ResultType(1), ResultId(2), Pointer(3), MemoryScope(4), Equal(5), Unequal(6), Value(7), Comparator(8)
+                            if wc != 9:
+                                rep.fail("OpAtomicCompareExchange expects 9 words, got " + String(wc))
+                            for arg_i in range(3, wc):
+                                fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))
+                            if rtype_ok and type_kind[rtype] != _KIND_INT:
+                                rep.fail("OpAtomicCompareExchange Result Type must be OpTypeInt")
+                            if wc == 9:
+                                var pid = Int(words[pos + 3])
+                                if pid > 0 and pid < bound and id_defined[pid]:
+                                    var pt = val_type[pid]
+                                    if pt <= 0 or pt >= bound or type_kind[pt] != _KIND_PTR:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Pointer <id> "
+                                            + String(pid)
+                                            + " is not an OpTypePointer"
+                                        )
+                                    else:
+                                        if ptr_storage[pt] != STORAGE_BUFFER and ptr_storage[pt] != STORAGE_WORKGROUP:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Pointer storage class must be StorageBuffer or Workgroup"
+                                            )
+                                        if ptr_pointee[pt] != rtype:
+                                            rep.fail("OpAtomicCompareExchange pointer pointee type != Result Type")
+                                var eq_sem_id = Int(words[pos + 5])
+                                var neq_sem_id = Int(words[pos + 6])
+                                var val_id = Int(words[pos + 7])
+                                var cmp_id = Int(words[pos + 8])
+                                if val_id > 0 and val_id < bound and id_defined[val_id] and val_type[val_id] != rtype:
+                                    rep.fail("OpAtomicCompareExchange Value type != Result Type")
+                                if cmp_id > 0 and cmp_id < bound and id_defined[cmp_id] and val_type[cmp_id] != rtype:
+                                    rep.fail("OpAtomicCompareExchange Comparator type != Result Type")
+                                var has_eq = eq_sem_id > 0 and eq_sem_id < bound and const_u32_valid[eq_sem_id]
+                                var has_neq = neq_sem_id > 0 and neq_sem_id < bound and const_u32_valid[neq_sem_id]
+                                if has_eq:
+                                    var eq_sem = const_u32_val[eq_sem_id]
+                                    var eq_ord = eq_sem & UInt32(0x1E)
+                                    if eq_ord != 0 and (eq_ord & (eq_ord - 1)) != 0:
+                                        rep.fail("OpAtomicCompareExchange Equal MemorySemantics has multiple ordering bits")
+                                    if has_cap_shader and (eq_sem & UInt32(0x200)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Equal MemorySemantics cannot set CrossWorkgroupMemory (0x200)"
+                                        )
+                                    if has_cap_shader and (eq_sem & UInt32(0x10)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Equal MemorySemantics cannot set SequentiallyConsistent (0x10) in Shader"
+                                        )
+                                if has_neq:
+                                    var neq_sem = const_u32_val[neq_sem_id]
+                                    var neq_ord = neq_sem & UInt32(0x1E)
+                                    if neq_ord != 0 and (neq_ord & (neq_ord - 1)) != 0:
+                                        rep.fail("OpAtomicCompareExchange Unequal MemorySemantics has multiple ordering bits")
+                                    if (neq_sem & UInt32(0x4)) != 0 or (neq_sem & UInt32(0x8)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot contain Release (0x4) or AcquireRelease (0x8)"
+                                        )
+                                    if has_cap_shader and (neq_sem & UInt32(0x10)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot contain SequentiallyConsistent (0x10)"
+                                        )
+                                    if has_cap_shader and (neq_sem & UInt32(0x200)) != 0:
+                                        rep.fail(
+                                            "OpAtomicCompareExchange Unequal MemorySemantics cannot set CrossWorkgroupMemory (0x200)"
+                                        )
+                                    if has_eq:
+                                        var eq_sem = const_u32_val[eq_sem_id]
+                                        if (neq_sem & UInt32(0x2)) != 0 and (eq_sem & UInt32(0x1A)) == 0:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Unequal Acquire semantics cannot exceed Equal semantics"
+                                            )
+                                        if (neq_sem & UInt32(0x10)) != 0 and (eq_sem & UInt32(0x10)) == 0:
+                                            rep.fail(
+                                                "OpAtomicCompareExchange Unequal SequentiallyConsistent cannot exceed Equal semantics"
+                                            )
                         else:
                             for arg_i in range(3, wc):
                                 fn_uses.append(_UseCheck(Int(words[pos + arg_i]), cur_block, cur_inst_ord))

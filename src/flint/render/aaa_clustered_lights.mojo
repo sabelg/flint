@@ -952,6 +952,139 @@ def _emit_push_top2_hero_light(
     s.end_if()
 
 
+def select_topk_hero_light_indices(weights: List[Float32], budget: Int) -> List[Int]:
+    """CPU reference matching the SPIR-V Top-K (`K <= 8`) hero-light pre-scan algorithm."""
+    var k = max(0, min(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, budget))
+    var tk_idx = List[Int](length=AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, fill=-1)
+    var tk_w = List[Float32](length=AAA_MAX_LOCAL_RT_SHADOW_LIGHTS, fill=Float32(0.0))
+    if k == 0:
+        return List[Int]()
+    for i in range(len(weights)):
+        var w = weights[i]
+        var min_w = tk_w[0]
+        var min_j = 0
+        for j in range(1, AAA_MAX_LOCAL_RT_SHADOW_LIGHTS):
+            if j < k and tk_w[j] < min_w:
+                min_w = tk_w[j]
+                min_j = j
+        if w > min_w and w > Float32(1e-4):
+            tk_w[min_j] = w
+            tk_idx[min_j] = i
+    var out = List[Int]()
+    for j in range(k):
+        if tk_idx[j] >= 0:
+            out.append(tk_idx[j])
+    return out^
+
+
+def _emit_topk_hero_prescan(
+    mut s: AaaSpirvModule,
+    b_clusters: UInt32,
+    list_base: UInt32,
+    c_cnt: UInt32,
+    wx: UInt32,
+    wy: UInt32,
+    wz: UInt32,
+    nx: UInt32,
+    ny: UInt32,
+    nz: UInt32,
+    rt_budget_eff: UInt32,
+    tk_idx: List[UInt32],
+    tk_w: List[UInt32],
+):
+    """Pre-scans cluster lights and populates `tk_idx[0..rt_budget_eff-1]` with the exact
+    Top-K (`K <= 8`) highest luminance*attenuation hero light indices."""
+    var pk_iter = s.uvar(s.uint(0))
+    s.begin_loop()
+    var pki = s.load_u(pk_iter)
+    s.break_if(s.uge(pki, c_cnt))
+
+    var pli = s.load_word(b_clusters, s.iadd(list_base, pki))
+    var pl_off = s.iadd(
+        s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)),
+        s.imul(pli, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))),
+    )
+    var plpx = s.load_float(b_clusters, pl_off)
+    var plpy = s.load_float(b_clusters, s.iadd(pl_off, s.uint(1)))
+    var plpz = s.load_float(b_clusters, s.iadd(pl_off, s.uint(2)))
+    var plrad = s.load_float(b_clusters, s.iadd(pl_off, s.uint(3)))
+    var plrr = s.load_float(b_clusters, s.iadd(pl_off, s.uint(4)))
+    var plrg = s.load_float(b_clusters, s.iadd(pl_off, s.uint(5)))
+    var plrb = s.load_float(b_clusters, s.iadd(pl_off, s.uint(6)))
+    var pkind = s.bit_and(s.load_word(b_clusters, s.iadd(pl_off, s.uint(7))), s.uint(0xFF))
+    var paux_x = s.load_float(b_clusters, s.iadd(pl_off, s.uint(8)))
+    var paux_y = s.load_float(b_clusters, s.iadd(pl_off, s.uint(9)))
+    var paux_z = s.load_float(b_clusters, s.iadd(pl_off, s.uint(10)))
+    var pp0_f = s.load_float(b_clusters, s.iadd(pl_off, s.uint(11)))
+    var pavx_x = s.load_float(b_clusters, s.iadd(pl_off, s.uint(12)))
+    var pavx_y = s.load_float(b_clusters, s.iadd(pl_off, s.uint(13)))
+    var pavx_z = s.load_float(b_clusters, s.iadd(pl_off, s.uint(14)))
+    var pp1_f = s.load_float(b_clusters, s.iadd(pl_off, s.uint(15)))
+
+    var prx = s.fsub(plpx, wx)
+    var pry = s.fsub(plpy, wy)
+    var prz = s.fsub(plpz, wz)
+    var p_d2 = s.nmax(s.float(0.01), s.fma(prx, prx, s.fma(pry, pry, s.fmul(prz, prz))))
+    var p_r2 = s.nmax(s.float(0.01), s.fmul(plrad, plrad))
+    var p_q = s.fdiv(p_d2, p_r2)
+    var p_q2 = s.nclamp(s.fsub(s.float(1.0), s.fmul(p_q, p_q)), s.float(0.0), s.float(1.0))
+    var p_win = s.fmul(p_q2, p_q2)
+    var p_base_lum = s.fma(plrr, s.float(0.2126), s.fma(plrg, s.float(0.7152), s.fmul(plrb, s.float(0.0722))))
+    var p_atten = s.fdiv(p_win, s.fadd(p_d2, s.float(0.25)))
+
+    # LTC area light weight (facing-checked for one-sided rect emitters)
+    var plnx = s.fsub(s.fmul(paux_y, pavx_z), s.fmul(paux_z, pavx_y))
+    var plny = s.fsub(s.fmul(paux_z, pavx_x), s.fmul(paux_x, pavx_z))
+    var plnz = s.fsub(s.fmul(paux_x, pavx_y), s.fmul(paux_y, pavx_x))
+    var p_fdot = s.fneg(s.fma(prx, plnx, s.fma(pry, plny, s.fmul(prz, plnz))))
+    var p_ltc_ok = s.logical_or(
+        s.ieq(pkind, s.uint(AAA_LIGHT_LTC_TUBE)),
+        s.logical_or(s.fgt(pp0_f, s.float(0.5)), s.fgt(p_fdot, s.float(0.0))),
+    )
+    var p_ltc_w = s.select_f(p_ltc_ok, s.fmul(p_base_lum, p_atten), s.float(0.0))
+
+    # Punctual Point/Spot light weight (lum * atten * ndotl * spot_cone)
+    var p_inv_d = s.inverse_sqrt(p_d2)
+    var p_lx = s.fmul(prx, p_inv_d)
+    var p_ly = s.fmul(pry, p_inv_d)
+    var p_lz = s.fmul(prz, p_inv_d)
+    var p_ndotl = s.nmax(s.float(0.0), s.fma(nx, p_lx, s.fma(ny, p_ly, s.fmul(nz, p_lz))))
+    var p_cos = s.fneg(s.fma(p_lx, paux_x, s.fma(p_ly, paux_y, s.fmul(p_lz, paux_z))))
+    var p_sw = s.nclamp(s.fmul(s.fsub(p_cos, pp0_f), pp1_f), s.float(0.0), s.float(1.0))
+    var p_cone = s.select_f(s.ieq(pkind, s.uint(AAA_LIGHT_SPOT)), s.fmul(p_sw, p_sw), s.float(1.0))
+    var p_pt_w = s.fmul(s.fmul(p_base_lum, p_atten), s.fmul(p_ndotl, p_cone))
+
+    var cand_w = s.select_f(s.uge(pkind, s.uint(AAA_LIGHT_LTC_RECT)), p_ltc_w, p_pt_w)
+
+    # Branchless min-slot lookup over active `0 .. rt_budget_eff - 1` slots
+    var min_w = s.load_f(tk_w[0])
+    var min_j = s.uint(0)
+    for j in range(1, AAA_MAX_LOCAL_RT_SHADOW_LIGHTS):
+        var wj = s.load_f(tk_w[j])
+        var take_j = s.logical_and(s.ult(s.uint(UInt32(j)), rt_budget_eff), s.flt(wj, min_w))
+        min_w = s.select_f(take_j, wj, min_w)
+        min_j = s.select_u(take_j, s.uint(UInt32(j)), min_j)
+
+    s.begin_if(s.logical_and(s.fgt(cand_w, min_w), s.fgt(cand_w, s.float(1e-4))))
+    for j in range(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS):
+        var eq_j = s.ieq(min_j, s.uint(UInt32(j)))
+        s.store(tk_w[j], s.select_f(eq_j, cand_w, s.load_f(tk_w[j])))
+        s.store(tk_idx[j], s.select_u(eq_j, pli, s.load_u(tk_idx[j])))
+    s.end_if()
+
+    s.store(pk_iter, s.iadd(pki, s.uint(1)))
+    s.end_loop()
+
+
+@always_inline
+def _emit_is_in_topk(mut s: AaaSpirvModule, li: UInt32, tk_idx: List[UInt32]) -> UInt32:
+    """Returns SPIR-V Bool indicating whether light index `li` was selected in `tk_idx[0..7]`."""
+    var hit = s.ieq(li, s.load_u(tk_idx[0]))
+    for j in range(1, AAA_MAX_LOCAL_RT_SHADOW_LIGHTS):
+        hit = s.logical_or(hit, s.ieq(li, s.load_u(tk_idx[j])))
+    return hit
+
+
 def emit_eval_clustered_and_ltc_lights(
     mut s: AaaSpirvModule,
     b_clusters: UInt32,
@@ -1005,6 +1138,8 @@ def emit_eval_clustered_and_ltc_lights(
     var rt_budget_eff: UInt32 = 0
     var use_multi_rt: UInt32 = 0
     var rt_traced_cnt: UInt32 = 0
+    var tk_idx = List[UInt32]()
+    var tk_w = List[UInt32]()
     if enable_top2_rt_shadows:
         t0_lum = s.fvar(s.float(0.0)); t0_r = s.fvar(s.float(0.0)); t0_g = s.fvar(s.float(0.0)); t0_b = s.fvar(s.float(0.0))
         t0_tx = s.fvar(wx); t0_ty = s.fvar(wy); t0_tz = s.fvar(wz)
@@ -1015,6 +1150,9 @@ def emit_eval_clustered_and_ltc_lights(
         rt_budget_eff = s.umin(s.uint(UInt32(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS)), dec_rt_b)
         use_multi_rt = s.logical_and(do_rt_shadows_cond, s.uge(rt_budget_eff, s.uint(3)))
         rt_traced_cnt = s.uvar(s.uint(0))
+        for _ in range(AAA_MAX_LOCAL_RT_SHADOW_LIGHTS):
+            tk_idx.append(s.uvar(s.uint(0xFFFFFFFF)))
+            tk_w.append(s.fvar(s.float(0.0)))
 
     var total_lights = s.load_word(b_clusters, s.uint(0))
     s.begin_if(s.ine(total_lights, s.uint(0)))
@@ -1071,6 +1209,15 @@ def emit_eval_clustered_and_ltc_lights(
     var alpha = s.nmax(s.float(0.002), s.fmul(rough, rough))
     var a2 = s.fmul(alpha, alpha)
     var inv_pi = s.float(0.318309886)
+
+    # Top-K (`K = rt_budget_eff in 3..8`) luminance*attenuation hero-light pre-scan so RT rays
+    # always trace the K brightest emitters in the cluster rather than arbitrary cluster order!
+    if enable_top2_rt_shadows:
+        s.begin_if(use_multi_rt)
+        _emit_topk_hero_prescan(
+            s, b_clusters, list_base, c_cnt, wx, wy, wz, nx, ny, nz, rt_budget_eff, tk_idx, tk_w
+        )
+        s.end_if()
 
     var k_iter = s.uvar(s.uint(0))
     s.begin_loop()
@@ -1178,7 +1325,8 @@ def emit_eval_clustered_and_ltc_lights(
         var ltc_vis = s.fvar(s.float(1.0))
         s.begin_if(use_multi_rt)
         var cur_rt_n = s.load_u(rt_traced_cnt)
-        s.begin_if(s.logical_and(s.ult(cur_rt_n, rt_budget_eff), s.fgt(ltc_lum, s.float(1e-4))))
+        var is_topk_l = _emit_is_in_topk(s, li, tk_idx)
+        s.begin_if(s.logical_and(is_topk_l, s.logical_and(s.ult(cur_rt_n, rt_budget_eff), s.fgt(ltc_lum, s.float(1e-4)))))
         var mdx = s.fsub(sh_tx, wx)
         var mdy = s.fsub(sh_ty, wy)
         var mdz = s.fsub(sh_tz, wz)
@@ -1272,7 +1420,8 @@ def emit_eval_clustered_and_ltc_lights(
         var pt_vis = s.fvar(s.float(1.0))
         s.begin_if(use_multi_rt)
         var cur_rt_p = s.load_u(rt_traced_cnt)
-        s.begin_if(s.logical_and(s.ult(cur_rt_p, rt_budget_eff), s.fgt(pt_lum, s.float(1e-4))))
+        var is_topk_p = _emit_is_in_topk(s, li, tk_idx)
+        s.begin_if(s.logical_and(is_topk_p, s.logical_and(s.ult(cur_rt_p, rt_budget_eff), s.fgt(pt_lum, s.float(1e-4)))))
         var pd_lin = s.fsqrt(d2)
         s.begin_if(s.fgt(pd_lin, s.float(0.28)))
         var pvis = emit_rt_shadow_query(

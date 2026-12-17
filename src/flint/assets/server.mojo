@@ -3147,6 +3147,40 @@ struct AssetServer(Resource, Movable):
         self.pending_vram_mip_releases.clear()
         return out^
 
+    def flush_pending_vram_mip_releases_to_renderer(mut self) -> Int:
+        """Consumes queued `pending_vram_mip_releases` into the attached live `FlintAaaVulkanRenderer`,
+        recreating mip-clamped bindless `VkImageView`s / `minLod` clamps and clearing the queue.
+        Returns the number of demotions applied to live GPU bindless texture slots."""
+        if self.renderer_ptr == 0 or len(self.pending_vram_mip_releases) == 0:
+            return 0
+        ref ren = Pointer[FlintAaaVulkanRenderer, MutAnyOrigin](
+            unsafe_from_address=self.renderer_ptr
+        )[unsafe_offset=0]
+        if self.renderer_generation != ren.device_generation():
+            self.pending_vram_mip_releases.clear()
+            return 0
+        if not ren.active or ren.vk.device == 0:
+            return 0
+        var batch = List[Tuple[Int, Int, Int]](capacity=len(self.pending_vram_mip_releases))
+        for i in range(len(self.pending_vram_mip_releases)):
+            var rel = self.pending_vram_mip_releases[i]
+            if (
+                rel.texture_slot < 0
+                or rel.texture_slot >= len(self.textures.occupied)
+                or not self.textures.occupied[rel.texture_slot]
+                or self.textures.generations[rel.texture_slot] != rel.generation
+            ):
+                continue
+            var b_idx = rel.bindless_idx
+            if b_idx < 0 and rel.texture_slot < len(self.streamer.slot_bindless_idx):
+                b_idx = self.streamer.slot_bindless_idx[rel.texture_slot]
+            if b_idx >= 0:
+                batch.append((b_idx, rel.new_min_mip, rel.released_vram_bytes))
+        self.pending_vram_mip_releases.clear()
+        if len(batch) == 0:
+            return 0
+        return ren.drain_asset_vram_mip_releases(batch)
+
     def demote_referenced_mips_under_pressure(mut self, target_max_bytes: Int = -1) -> Int:
         """Under VRAM/memory pressure, demotes finest resident high-res mips (`< tail_first_mip`)
         on still-referenced textures (`ref_count > 0`) in LRU order until `total_resident_bytes() <= budget`.
@@ -3622,6 +3656,10 @@ struct AssetServer(Resource, Movable):
 
         # 3. Enforce global cross-pool LRU memory ceiling across all 6 pools
         _ = self.enforce_lru_budget()
+
+        # 4. Flush any queued GPU VRAM mip demotions directly into the attached live Vulkan renderer
+        if self.renderer_ptr != 0 and len(self.pending_vram_mip_releases) > 0:
+            work_done += self.flush_pending_vram_mip_releases_to_renderer()
 
         return work_done
 

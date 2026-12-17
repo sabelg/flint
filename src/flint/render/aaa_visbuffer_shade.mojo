@@ -11,6 +11,7 @@ from flint.render.aaa_visbuffer import (
     AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
+    AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
     BIND_AAA_BRDF_LUT,
@@ -1256,11 +1257,13 @@ def emit_visbuffer_shade_lighting_and_output(
     s.end_if()
 
     # Analytical pixel world-space footprint for dynamic decal mip-level calculation (`log2(max_deriv)`)
-    var dec_tan_x = s.fabs(s.load_float(b_globals, s.uint(39)))
-    var dec_tan_y = s.fabs(s.load_float(b_globals, s.uint(43)))
+    var dec_is_ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var dec_z_scale = s.select_f(dec_is_ortho, s.float(1.0), z_lin)
+    var dec_tan_x = s.fmul(dec_z_scale, s.fabs(s.load_float(b_globals, s.uint(39))))
+    var dec_tan_y = s.fmul(dec_z_scale, s.fabs(s.load_float(b_globals, s.uint(43))))
     var dec_px_w = s.nmax(
-        s.fdiv(s.fmul(s.float(2.0), s.fmul(z_lin, dec_tan_x)), s.nmax(s.float(1.0), s.float_from_uint(w_u))),
-        s.fdiv(s.fmul(s.float(2.0), s.fmul(z_lin, dec_tan_y)), s.nmax(s.float(1.0), s.float_from_uint(h_u))),
+        s.fdiv(s.fmul(s.float(2.0), dec_tan_x), s.nmax(s.float(1.0), s.float_from_uint(w_u))),
+        s.fdiv(s.fmul(s.float(2.0), dec_tan_y), s.nmax(s.float(1.0), s.float_from_uint(h_u))),
     )
 
     var dec_i = s.uvar(s.uint(0))
@@ -1311,9 +1314,13 @@ def emit_visbuffer_shade_lighting_and_output(
     # Dynamic analytical mip LOD: `log2(max_deriv)` across OBB UV tangent/bitangent scales (zero hardcoded LOD 0.0)
     var d_du_m = s.fsqrt(s.nmax(s.float(1e-8), s.fma(d_r0x, d_r0x, s.fma(d_r0y, d_r0y, s.fmul(d_r0z, d_r0z)))))
     var d_dv_m = s.fsqrt(s.nmax(s.float(1e-8), s.fma(d_r2x, d_r2x, s.fma(d_r2y, d_r2y, s.fmul(d_r2z, d_r2z)))))
+    var d_ndotv = s.nmax(
+        s.float(0.25),
+        s.fabs(emit_vec3_dot(s, s.load_f(nx_v), s.load_f(ny_v), s.load_f(nz_v), vx, vy, vz)),
+    )
     var max_deriv = s.fdiv(
         s.fmul(s.fmul(dec_px_w, s.nmax(d_du_m, d_dv_m)), s.float(512.0)),
-        s.nmax(s.float(0.25), s.fabs(d_cos)),
+        s.fmul(s.nmax(s.float(0.25), s.fabs(d_cos)), d_ndotv),
     )
     var d_lod = s.nclamp(s.log2(s.nmax(s.float(1.0), max_deriv)), s.float(0.0), s.float(9.0))
 

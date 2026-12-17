@@ -34,6 +34,7 @@ from flint.platform.vulkan import (
     CommandBufferInheritanceInfo,
     CommandBufferInheritanceRenderingInfo,
     CommandRecorder,
+    FORMAT_BC7_SRGB,
     TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO,
     TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
     TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR,
@@ -73,6 +74,7 @@ from flint.render.aaa_clustered_lights import (
     AAA_MAX_LOCAL_RT_SHADOW_LIGHTS,
     AAA_TOTAL_CLUSTERS,
     AaaClusterLight,
+    select_topk_hero_light_indices,
 )
 from flint.render.aaa_foliage_field import (
     DECAL_BLEND_EMISSIVE,
@@ -234,6 +236,7 @@ from flint.render.spirv import (
     OP_STORE,
     OP_VARIABLE,
     STORAGE_PUSH_CONSTANT,
+    SpirvModule,
 )
 from flint.render.spirv_validate import validate_spirv_module
 from flint.render.surface_shader import (
@@ -1670,6 +1673,169 @@ def test_task11_r10_v33_zero_p0_hardening() raises:
         ren_sk.shutdown()
 
 
+def _make_cas_test_spv(equal_sem: UInt32, unequal_sem: UInt32, use_function_ptr: Bool = False, truncate_wc: Bool = False) -> List[UInt32]:
+    """Builds a minimal compute SPIR-V module exercising `OpAtomicCompareExchange` for validator tests."""
+    var m = SpirvModule(1, 1, 0)
+    var buf = m.buffer(0)
+    var zero = m.uint(0)
+    var val = m.uint(42)
+    var cmp = m.uint(7)
+    var scope = m.uint(1)
+    var eq_c = m.uint(equal_sem)
+    var neq_c = m.uint(unequal_sem)
+    var ptr: UInt32
+    if use_function_ptr:
+        ptr = m.uvar(zero)
+    else:
+        ptr = m.fresh()
+        m.code.append((UInt32(6) << 16) | OP_ACCESS_CHAIN)
+        m.code.append(m.pointer_buffer_uint)
+        m.code.append(ptr)
+        m.code.append(buf)
+        m.code.append(zero)
+        m.code.append(zero)
+    var cas_res = m.fresh()
+    if truncate_wc:
+        m.code.append((UInt32(8) << 16) | OP_ATOMIC_COMPARE_EXCHANGE)
+        m.code.append(m.type_uint)
+        m.code.append(cas_res)
+        m.code.append(ptr)
+        m.code.append(scope)
+        m.code.append(eq_c)
+        m.code.append(neq_c)
+        m.code.append(val)
+    else:
+        m.code.append((UInt32(9) << 16) | OP_ATOMIC_COMPARE_EXCHANGE)
+        m.code.append(m.type_uint)
+        m.code.append(cas_res)
+        m.code.append(ptr)
+        m.code.append(scope)
+        m.code.append(eq_c)
+        m.code.append(neq_c)
+        m.code.append(val)
+        m.code.append(cmp)
+    m.store_word(buf, zero, cas_res)
+    return m.finish()
+
+
+def test_task12_v34_s2_topk_rt_decal_lod_cas_and_gpu_mip_demotion() raises:
+    # 1. Top-K (`K = 3..8`) brightest hero-light selection CPU parity & SPIR-V validation
+    var weights = List[Float32]()
+    weights.append(Float32(0.05))
+    weights.append(Float32(0.10))
+    weights.append(Float32(0.08))
+    weights.append(Float32(0.02))
+    weights.append(Float32(4.50))  # idx 4 (bright hero)
+    weights.append(Float32(0.12))
+    weights.append(Float32(9.20))  # idx 6 (brightest hero)
+    weights.append(Float32(3.10))  # idx 7 (bright hero)
+    weights.append(Float32(6.00))  # idx 8 (2nd brightest hero)
+    var top3 = select_topk_hero_light_indices(weights, 3)
+    assert_equal(len(top3), 3, "v34-s2: Top-3 selection returns exactly 3 hero light indices")
+    var has4 = False
+    var has6 = False
+    var has8 = False
+    for i in range(len(top3)):
+        if top3[i] == 4:
+            has4 = True
+        elif top3[i] == 6:
+            has6 = True
+        elif top3[i] == 8:
+            has8 = True
+    assert_true(has4 and has6 and has8, "v34-s2: Top-3 selects brightest hero lights (4, 6, 8) instead of first 3")
+
+    # 2. Top-K RT shadow + Decal ortho/grazing mip LOD SPIR-V validation
+    var spv_rt_all = aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_ALL)
+    _assert_valid_spv(spv_rt_all, "v34-s2 aaa_deferred_shade(ALL, RT Top-K + ortho/grazing decal LOD)")
+    var spv_rt_std = aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_STANDARD_PBR)
+    _assert_valid_spv(spv_rt_std, "v34-s2 aaa_deferred_shade(STANDARD_PBR, RT Top-K + ortho/grazing decal LOD)")
+    var spv_no_rt = aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_ALL)
+    _assert_valid_spv(spv_no_rt, "v34-s2 aaa_deferred_shade(ALL, non-RT + ortho/grazing decal LOD)")
+
+    # 3. Explicit `OP_ATOMIC_COMPARE_EXCHANGE` validator checks
+    var spv_cas_ok = _make_cas_test_spv(UInt32(0x0), UInt32(0x0))
+    _assert_valid_spv(spv_cas_ok, "v34-s2 OpAtomicCompareExchange valid Relaxed/Relaxed")
+    var spv_cas_ok2 = _make_cas_test_spv(UInt32(0x8), UInt32(0x2))
+    _assert_valid_spv(spv_cas_ok2, "v34-s2 OpAtomicCompareExchange valid AcquireRelease/Acquire")
+
+    var rep_rel = validate_spirv_module(_make_cas_test_spv(UInt32(0x4), UInt32(0x4)))
+    assert_false(rep_rel.valid, "v34-s2: OpAtomicCompareExchange must reject Unequal=Release (0x4)")
+    var rep_acqrel = validate_spirv_module(_make_cas_test_spv(UInt32(0x8), UInt32(0x8)))
+    assert_false(rep_acqrel.valid, "v34-s2: OpAtomicCompareExchange must reject Unequal=AcquireRelease (0x8)")
+    var rep_seq = validate_spirv_module(_make_cas_test_spv(UInt32(0x0), UInt32(0x10)))
+    assert_false(rep_seq.valid, "v34-s2: OpAtomicCompareExchange must reject Unequal=0x10")
+    var rep_fnptr = validate_spirv_module(_make_cas_test_spv(UInt32(0x0), UInt32(0x0), use_function_ptr=True))
+    assert_false(rep_fnptr.valid, "v34-s2: OpAtomicCompareExchange must reject Function storage-class pointer")
+    var rep_wc = validate_spirv_module(_make_cas_test_spv(UInt32(0x0), UInt32(0x0), truncate_wc=True))
+    assert_false(rep_wc.valid, "v34-s2: OpAtomicCompareExchange must reject word count != 9")
+
+    # 4. Live Vulkan GPU: `apply_vram_mip_demotion`, `drain_asset_vram_mip_releases`, Top-K RT & ortho decal frame
+    var ren_dry = FlintAaaVulkanRenderer()
+    assert_false(ren_dry.apply_vram_mip_demotion(0, 2, 4096), "v34-s2: inactive renderer safely refuses apply_vram_mip_demotion")
+
+    var ren_gpu = FlintAaaVulkanRenderer(width=96, height=54, tsr_scale=1.0)
+    if ren_gpu.active:
+        var b_slot = ren_gpu.allocate_bindless_texture_slot(64, 64, 6, FORMAT_BC7_SRGB)
+        assert_true(b_slot >= 0, "v34-s2 live GPU: allocate_bindless_texture_slot succeeded")
+        var mip0_bytes = List[UInt8](length=4096, fill=UInt8(0xAA))
+        var up_sz = ren_gpu.upload_bindless_mip_staged(b_slot, 0, 64, 64, Int(mip0_bytes.unsafe_ptr()), len(mip0_bytes))
+        assert_true(up_sz > 0, "v34-s2 live GPU: upload_bindless_mip_staged mip 0 ok")
+        var orig_view = ren_gpu.bindless_images[b_slot].view
+        assert_true(orig_view != 0, "v34-s2 live GPU: initial VkImageView non-zero")
+
+        assert_true(ren_gpu.apply_vram_mip_demotion(b_slot, 2, 8192), "v34-s2 live GPU: apply_vram_mip_demotion ok")
+        assert_equal(ren_gpu.bindless_min_lod_overrides[b_slot], 2, "v34-s2 live GPU: bindless_min_lod_overrides recorded == 2")
+        assert_equal(ren_gpu.bindless_resident_min_mip[b_slot], 2, "v34-s2 live GPU: bindless_resident_min_mip updated == 2")
+        assert_equal(ren_gpu.vram_mip_demotions_applied, 1, "v34-s2 live GPU: vram_mip_demotions_applied == 1")
+        assert_equal(ren_gpu.vram_mip_bytes_reclaimed, 8192, "v34-s2 live GPU: vram_mip_bytes_reclaimed == 8192")
+        var demoted_view = ren_gpu.bindless_images[b_slot].view
+        assert_true(
+            demoted_view != 0 and demoted_view != orig_view,
+            "v34-s2 live GPU: apply_vram_mip_demotion created a fresh mip-clamped VkImageView",
+        )
+
+        # Render live frame with Top-K (budget=4 over 8 lights) + orthographic decal + demoted bindless texture
+        var box = make_box_mesh(Float32(1.0), Float32(1.0), Float32(1.0))
+        var mat = AaaMaterial(base_color=Vec3(0.8, 0.8, 0.8), roughness=Float32(0.35), metallic=Float32(0.1))
+        mat.albedo_tex = b_slot
+        var m0 = ren_gpu.add_material(mat)
+        var me0 = ren_gpu.add_mesh(box, m0, build_lods=False)
+        ren_gpu.set_local_rt_shadow_budget(4, enable_all=True)
+        ren_gpu.ortho_height = Float32(5.0)
+        ren_gpu.begin_frame(Vec3(0.0, 1.0, 4.0), Vec3(0.0, 0.0, 0.0))
+        ren_gpu.draw_instance(me0.mesh_id, Mat4())
+        var dv = GpuDecalVolume(center=Vec3(0.0, 0.5, 0.0), half_extents=Vec3(0.5, 0.5, 0.5))
+        dv.blend_flags = DECAL_BLEND_ALBEDO
+        ren_gpu.frame_decals.append(dv^)
+        for li in range(8):
+            var rad_scale = Float32(0.2) if li < 4 else Float32(6.0)
+            ren_gpu.add_cluster_light(
+                AaaClusterLight.point(
+                    Vec3(Float32(li - 4) * Float32(0.5), 2.0, 1.5),
+                    Vec3(rad_scale, rad_scale, rad_scale),
+                    Float32(10.0),
+                )
+            )
+        assert_true(ren_gpu.render_frame(capture_readback=True), "v34-s2 live GPU: Top-K RT + ortho decal + demoted bindless frame ok")
+
+        # Drain batch + re-promote mip 0 restores full-range view
+        var batch = List[Tuple[Int, Int, Int]]()
+        batch.append((b_slot, 3, 2048))
+        var n_drained = ren_gpu.drain_asset_vram_mip_releases(batch)
+        assert_equal(n_drained, 1, "v34-s2 live GPU: drain_asset_vram_mip_releases applied 1")
+        assert_equal(len(batch), 0, "v34-s2 live GPU: drain_asset_vram_mip_releases emptied input list")
+        assert_equal(ren_gpu.bindless_min_lod_overrides[b_slot], 3)
+        assert_equal(ren_gpu.vram_mip_demotions_applied, 2)
+        assert_equal(ren_gpu.vram_mip_bytes_reclaimed, 10240)
+
+        assert_true(
+            ren_gpu.upload_bindless_mip_staged(b_slot, 0, 64, 64, Int(mip0_bytes.unsafe_ptr()), len(mip0_bytes)) > 0,
+            "v34-s2 live GPU: re-promoting mip 0 after demotion ok",
+        )
+        assert_equal(ren_gpu.bindless_min_lod_overrides[b_slot], 0, "v34-s2 live GPU: re-promoting mip 0 clears min_lod override")
+        ren_gpu.shutdown()
+
+
 def main() raises:
     print("Running Sprint v22/v23 Stream A (`v22-A` + `v23-A`) Regression Suite...")
     test_task1_004_ir_consolidation_and_surface_shader_gates()
@@ -1694,4 +1860,6 @@ def main() raises:
     print("  [PASS] (10) v28 AAA Render & VFX deepening: CAS atomic float-add ribbons/mesh particles, cluster-culled decals + emissive/metallic + dynamic mip LOD, parallax box-projected local probes, 262k/4096 skinning arena + overflow telemetry, contact shadows, 8-light RT budget & SOTA EV100 exposure")
     test_task11_r10_v33_zero_p0_hardening()
     print("  [PASS] (11) R10 v33 zero-P0 hardening: configure_skinning_arena GPU sync/refusal, device-loss v28 preservation, d_cell clamp & table consistency, budget(0..8) encoding, contact RT/ortho/tan guard, parallax wall/zero fallback, EV100 NaN/Inf guard, skinning 32b/16b caps & zero-fade early-out")
-    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 + v28 AAA Render/VFX + R10 v33 tests PASSED!")
+    test_task12_v34_s2_topk_rt_decal_lod_cas_and_gpu_mip_demotion()
+    print("  [PASS] (12) v34-s2: Top-K brightest hero-light RT shadow selection (3..8), decal ortho/grazing mip LOD, explicit OpAtomicCompareExchange SPIR-V validation & live GPU apply_vram_mip_demotion")
+    print("ALL Sprint v22-A + v23-A + v6 Pod2/Pod4 + v25 Pod2 P0/P1 + v28 AAA Render/VFX + R10 v33 + v34-s2 tests PASSED!")

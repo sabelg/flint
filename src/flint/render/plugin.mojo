@@ -50,6 +50,7 @@ from flint.app.engine_app import (
 )
 from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument
+from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
@@ -2407,6 +2408,9 @@ def _sys_render_extract_and_draw(
     render_world.vfx_post_fx = state.extra_vfx_post_fx
 
     state.extractor.end_extraction()
+    var srv_opt = resources.get_ptr_mut[AssetServer]()
+    if srv_opt:
+        _ = flush_asset_vram_mip_releases_for_renderer(srv_opt.value()[unsafe_offset=0], renderer)
     state.last_render_ok = renderer.render_world(render_world, state.ui_draw_list)
     state.rendered_frames += 1
     state.ui_draw_list.clear()
@@ -2424,6 +2428,31 @@ def _sys_render_extract_and_draw(
     state.preview_prev_bone_palettes.clear()
     state.preview_world_transforms.clear()
     render_world.overlay_lines.clear()
+
+
+def flush_asset_vram_mip_releases_for_renderer(
+    mut srv: AssetServer,
+    mut renderer: ScalableRenderer,
+) -> Int:
+    """Flushes any queued `AssetServer` VRAM mip releases into `renderer`'s active GPU slot."""
+    if len(renderer.gpu_slot) > 0 and renderer.gpu_slot[0].active:
+        if srv.renderer_ptr == 0 or srv.renderer_generation != renderer.gpu_slot[0].device_generation():
+            srv.attach_renderer_residency_bridge(renderer.gpu_slot[0])
+    if srv.pending_vram_mip_release_count() > 0:
+        return srv.flush_pending_vram_mip_releases_to_renderer()
+    return 0
+
+
+def flush_asset_vram_mip_releases(mut resources: Resources) -> Int:
+    """RenderPlugin entrypoint flushing `AssetServer.pending_vram_mip_releases` into `ScalableRenderer`."""
+    var srv_opt = resources.get_ptr_mut[AssetServer]()
+    var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
+    if not srv_opt or not rend_opt:
+        return 0
+    return flush_asset_vram_mip_releases_for_renderer(
+        srv_opt.value()[unsafe_offset=0],
+        rend_opt.value()[unsafe_offset=0],
+    )
 
 
 def _sys_render_shutdown(
