@@ -645,7 +645,9 @@ if len(exp_art) != 64 or len(exp_src) != 64:
 if sha256_file(art_path) != exp_art:
     sys.exit(1)
 batch = flint_import_graph.compute_layer_closures_batch(root, [layer], exclude_build_stamp=True)
-if str((batch.get(layer) or {}).get("source_sha256", "")) != exp_src:
+rec = batch.get(layer) or {}
+actual_src = str(rec.get("exact_source_sha256") or rec.get("source_sha256") or "")
+if actual_src != exp_src:
     sys.exit(1)
 sys.exit(0)
 PY
@@ -820,7 +822,8 @@ for layer in layers:
         sys.exit(1)
     expected_src_sha = str(rec.get("source_sha256", "")).strip().lower()
     if expected_src_sha:
-        actual_src_sha = str((batch_layers.get(layer) or {}).get("source_sha256", ""))
+        bl = batch_layers.get(layer) or {}
+        actual_src_sha = str(bl.get("exact_source_sha256") or bl.get("source_sha256") or "")
         if actual_src_sha != expected_src_sha:
             sys.stderr.write(
                 f"[Flint PkgCache] ERROR: source tree SHA-256 mismatch for {key} ({actual_src_sha[:12]} != {expected_src_sha[:12]}).\n"
@@ -1009,8 +1012,10 @@ for layer in layers:
                 "file": f"flint/{p.name}",
                 "bytes": p.stat().st_size,
                 "sha256": sha256_file(p),
-                "source_sha256": str(rec.get("source_sha256", "")),
-                "closure_subpackages": list(rec.get("subpackages", [])),
+                "source_sha256": str(rec.get("exact_source_sha256") or rec.get("source_sha256") or ""),
+                "subpkg_source_sha256": str(rec.get("source_sha256", "")),
+                "exact_file_count": int(rec.get("exact_file_count", 0)),
+                "closure_subpackages": list(rec.get("exact_subpackages") or rec.get("subpackages") or []),
             }
             break
 manifest_path.write_text(

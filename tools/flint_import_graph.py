@@ -709,6 +709,22 @@ def compute_layer_closures_batch(
         subpkg_files_cache[sp] = recs
         return recs
 
+    exact_file_bytes_cache: Dict[Path, Tuple[str, bytes]] = {}
+
+    def _file_record(p: Path) -> Optional[Tuple[str, bytes]]:
+        rp = p.resolve()
+        cached = exact_file_bytes_cache.get(rp)
+        if cached is not None:
+            return cached
+        try:
+            rel = rp.relative_to(flint_root).as_posix()
+            data = rp.read_bytes()
+        except (ValueError, OSError):
+            return None
+        rec = (rel, data)
+        exact_file_bytes_cache[rp] = rec
+        return rec
+
     out: Dict[str, Dict[str, object]] = {}
     for layer in layers:
         subpkgs = compute_layer_closure(
@@ -726,11 +742,47 @@ def compute_layer_closures_batch(
                 h.update(data)
                 h.update(b"\x00")
                 file_count += 1
+
+        # Exact file-level transitive closure across all .mojo entrypoints in src/flint/<layer>.
+        # Distinct from subpackage-level closure so unrelated files in sibling subpackages never
+        # cause false cache invalidations across layers (e.g., physics vs audio vs assets vs render).
+        exact_files: Set[Path] = set()
+        layer_dir = flint_root / layer
+        if layer_dir.is_dir():
+            for mojo_f in sorted(layer_dir.rglob("*.mojo")):
+                if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+                    continue
+                for dep in shared_resolver.transitive_deps(mojo_f):
+                    try:
+                        dep.resolve().relative_to(flint_root)
+                    except ValueError:
+                        continue
+                    exact_files.add(dep.resolve())
+        eh = hashlib.sha256()
+        exact_subpkgs: Set[str] = set()
+        exact_count = 0
+        for p in sorted(exact_files):
+            rec = _file_record(p)
+            if rec is None:
+                continue
+            rel, data = rec
+            parts = rel.split("/")
+            if len(parts) >= 2:
+                exact_subpkgs.add(parts[0])
+            eh.update(rel.encode("utf-8"))
+            eh.update(b"\x00")
+            eh.update(data)
+            eh.update(b"\x00")
+            exact_count += 1
+
         out[layer] = {
             "layer": layer,
             "subpackages": subpkgs,
             "source_sha256": h.hexdigest(),
             "file_count": file_count,
+            "exact_subpackages": sorted(exact_subpkgs),
+            "exact_source_sha256": eh.hexdigest(),
+            "exact_file_count": exact_count,
         }
     return out
 

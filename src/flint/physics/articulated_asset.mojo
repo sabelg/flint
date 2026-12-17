@@ -16,7 +16,7 @@
 """
 from std.collections import List
 from std.math import abs, max, min, sqrt
-from flint.assets.json_write import json_quote
+from flint.core.json_write import json_quote
 from flint.assets.model import NativeMesh
 from flint.assets.retopo_bake import inspect_mesh_topology
 from flint.core.detmath import PI as _DET_PI

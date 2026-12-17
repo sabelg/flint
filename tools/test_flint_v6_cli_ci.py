@@ -1575,14 +1575,26 @@ class TestFlintV17BMobilePkgOsMainSharedGraphAndGate(unittest.TestCase):
             rec = batch[layer]
             self.assertEqual(len(str(rec["source_sha256"])), 64)
             self.assertEqual(rec["subpackages"], flint_import_graph.compute_layer_closure(ROOT, layer))
-        # v26 import-graph SCC separation invariants:
-        # `core` stays strictly foundational (`['core', 'platform']`) and runtime layers never pull studio/devtools/sketch.
+        # v26 + v34-s6 import-graph SCC separation invariants:
+        # `core` stays strictly foundational (`['core', 'platform']`), runtime layers never pull studio/devtools/sketch,
+        # and exact file-level closures yield 6 distinct `exact_source_sha256` cache keys across all 6 pkg-cache layers!
         self.assertEqual(batch["core"]["subpackages"], ["core", "platform"])
+        self.assertEqual(batch["core"]["exact_subpackages"], ["core", "platform"])
+        self.assertLessEqual(int(batch["core"]["exact_file_count"]), 45)
         self.assertNotEqual(batch["core"]["source_sha256"], batch["studio"]["source_sha256"])
+        exact_shas = set()
+        for layer in all_layers:
+            es = str(batch[layer]["exact_source_sha256"])
+            self.assertEqual(len(es), 64)
+            exact_shas.add(es)
+        self.assertEqual(len(exact_shas), len(all_layers), "All 6 pkg-cache layers must have distinct exact SHA-256 keys")
         for rt_layer in ("assets", "physics", "audio", "render"):
             for forbidden in ("studio", "devtools", "sketch"):
                 self.assertNotIn(forbidden, batch[rt_layer]["subpackages"])
+                self.assertNotIn(forbidden, batch[rt_layer]["exact_subpackages"])
             self.assertNotEqual(batch[rt_layer]["source_sha256"], batch["studio"]["source_sha256"])
+        self.assertLess(int(batch["physics"]["exact_file_count"]), int(batch["render"]["exact_file_count"]))
+        self.assertLess(int(batch["render"]["exact_file_count"]), int(batch["studio"]["exact_file_count"]))
 
         # 4. verify_physics_detmath_trig passes on clean detmath dir and rejects std.math trig imports
         with tempfile.TemporaryDirectory(prefix="flint-v17b-trig-") as td:

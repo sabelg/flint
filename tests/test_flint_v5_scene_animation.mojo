@@ -8,7 +8,9 @@ from flint.anim.flanim_ecs import save_flanim_bytes
 from flint.anim.graph import AnimGraphDef, Condition, OP_GT, ROOT_EXTRACT, StateDef
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, AnimPlugin, SkeletonComponent
 from flint.app import AppConfig, EngineApp
-from flint.assets import ASSET_KIND_MESH, ASSET_KIND_RAW, AssetPlugin, AssetRef, AssetServer
+from flint.assets import ASSET_KIND_MESH, ASSET_KIND_RAW, AssetRef
+from flint.assets.asset_plugin import AssetPlugin
+from flint.assets.server import AssetServer
 from flint.assets.cooker_v2 import cook_single_source_bytes
 from flint.assets.glb_native import parse_native_glb
 from flint.anim.pose import Pose, sample_pose

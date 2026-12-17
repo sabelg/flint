@@ -15,8 +15,8 @@ rebinding and volume survive a restart.
 from std.math import isfinite, max, min
 from flint.app.engine_app import Resource
 from flint.app.window_plugin import WindowStateResource
-from flint.assets.json import parse_json
-from flint.assets.json_write import json_quote
+from flint.core.json import parse_json
+from flint.core.json_write import json_quote
 from flint.audio.server import AudioServer, BUS_AMBIENCE, BUS_MASTER, BUS_MUSIC, BUS_SFX, BUS_UI, BUS_VOICE
 from flint.core.cvars import (
     CVAR_FLAG_RENDERER,

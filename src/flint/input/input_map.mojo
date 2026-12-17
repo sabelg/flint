@@ -14,8 +14,8 @@ Features:
 """
 from std.collections import List
 from std.math import sqrt, abs, isfinite
-from flint.assets.json import parse_json
-from flint.assets.json_write import json_quote
+from flint.core.json import parse_json
+from flint.core.json_write import json_quote
 from flint.app.engine_app import Resource
 from flint.ecs.world import comp_hash64
 from flint.platform.input import (

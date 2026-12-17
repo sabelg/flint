@@ -21,15 +21,17 @@ from flint.app.engine_app import AppConfig, EngineApp
 from flint.app.game_runtime import GameRuntimeConfig, add_game_plugins, register_game_codecs
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
-from flint.audio import (
-    AcousticPortal,
+from flint.audio.plugin import (
     AcousticPortalComponent,
     AudioEmitterComponent,
     AudioListenerComponent,
     AudioPlugin,
-    AudioServer,
     AudioSyncStateResource,
     BiomeAudioComponent,
+)
+from flint.audio import (
+    AcousticPortal,
+    AudioServer,
     BiomeSoundscapeGenerator,
     BiomeWeatherState,
     CrossfadingConvolver,
@@ -77,23 +79,29 @@ from flint.physics.plugin import (
 )
 from flint.physics.vehicle import VehicleChassis
 from flint.physics.world import PhysicsWorld
-from flint.procedural import (
-    BiomeLayerRule,
-    HydraulicErosionConfig,
+from flint.procedural.world_recipe import (
     RECIPE_OP_BIOME_SCATTER,
     RECIPE_OP_SDF_PROP,
     RECIPE_OP_SPLINE_CARVE,
     RECIPE_OP_TERRAIN,
     RECIPE_OP_WEATHERING,
     RECIPE_OP_WFC_SETTLEMENT,
-    SdfGraph,
+    WorldRecipeGraph,
+)
+from flint.procedural.grammar_wfc import (
+    WfcGrid3D,
+    WfcTileSet,
+    build_wfc_settlement_mesh_on_terrain,
+)
+from flint.procedural.terrain_graph import (
+    HydraulicErosionConfig,
     SplineNetworkGraph,
     TerrainField,
     TerrainSpline,
-    WfcGrid3D,
-    WfcTileSet,
-    WorldRecipeGraph,
-    build_wfc_settlement_mesh_on_terrain,
+)
+from flint.procedural import (
+    BiomeLayerRule,
+    SdfGraph,
     icosahedron,
     mat_clay,
     mat_pbr,

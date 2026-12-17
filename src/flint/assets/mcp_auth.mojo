@@ -7,7 +7,7 @@ monotonic sequence-number anti-replay protection for local IPC/MCP frames.
 """
 from std.collections import List
 from flint.assets.cooker_v2 import sha256_bytes
-from flint.assets.json import parse_json
+from flint.core.json import parse_json
 from flint.platform.os import env_value, get_time, read_stream, unix_time_sec
 
 

@@ -12,7 +12,7 @@ Provides deterministic, watertight 3D Voronoi convex fracture and structural col
 from std.collections import List
 from std.math import abs, isfinite, max, min, sqrt
 from flint.app.engine_app import Resource
-from flint.assets.json import JsonDocument
+from flint.core.json import JsonDocument
 from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_atan2
 from flint.core.rng import DetRng

@@ -15,8 +15,8 @@ the mounted `.flpk` packs first (where `flint.sh package` puts scenes), then loo
 from std.collections import List
 from std.math import floor, isfinite, max, min
 from flint.app.engine_app import Resource
-from flint.assets.json import parse_json
-from flint.assets.json_write import json_quote, json_text
+from flint.core.json import parse_json
+from flint.core.json_write import json_quote, json_text
 from flint.assets.server import AssetServer
 from flint.core.lz4 import hash_list, lz4_pack, lz4_unpack
 from flint.core.serial import BlobReader, BlobWriter, fourcc

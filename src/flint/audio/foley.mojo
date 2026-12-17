@@ -18,7 +18,7 @@ and water splashes directly into deterministic, zero-WAV procedural audio frames
 from std.collections import List
 from std.math import abs, cos, exp, floor, isfinite, log, max, min, sin, sqrt
 from std.memory import bitcast
-from flint.assets.json import parse_json
+from flint.core.json import parse_json
 from flint.audio.wasm_worklet import DDSP_NOISE_BAND_CENTERS_HZ
 from flint.core.math import Vec3
 from flint.platform.os import read_bytes, write_bytes

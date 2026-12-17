@@ -35,8 +35,8 @@ from flint.app.engine_app import (
 from flint.anim.facial import VoiceMorphStream
 from flint.assets.asset_ref import AssetRef
 from flint.assets.flpk_v3 import ASSET_KIND_AUDIO
-from flint.assets.json import JsonDocument
-from flint.assets.json_write import json_quote
+from flint.core.json import JsonDocument
+from flint.core.json_write import json_quote
 from flint.assets.server import AssetServer
 from flint.audio.acoustics import (
     AcousticMaterialTable,

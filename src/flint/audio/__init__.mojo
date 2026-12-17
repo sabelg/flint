@@ -182,18 +182,6 @@ from flint.audio.foley import (
     FoleySynthesizer,
     modal_material_preset,
 )
-from flint.audio.plugin import (
-    AudioListenerComponent,
-    AudioEmitterComponent,
-    FoleyMaterialComponent,
-    AcousticPortalComponent,
-    BiomeAudioComponent,
-    AudioSyncStateResource,
-    AudioPlugin,
-    register_audio_components,
-    register_audio_codecs,
-    probe_physics_room_sabine_rt60,
-)
 from flint.audio.beat_sync import (
     BeatDetectConfig,
     BeatMarker,

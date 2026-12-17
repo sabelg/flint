@@ -12,7 +12,7 @@ Supports:
 """
 from std.collections import Dict, List
 from std.math import isfinite, max
-from flint.assets.json import JsonDocument, parse_json
+from flint.core.json import JsonDocument, parse_json
 
 
 def _base_lang(locale: String) -> String:

@@ -18,7 +18,7 @@ Pipeline:
    (tau 30 ms), microprosody (Lehiste & Peterson 1961; Hombert 1978; Whalen & Levitt 1995).
 """
 from std.math import sqrt
-from flint.text.utf8 import decode_utf8
+from flint.core.utf8 import decode_utf8
 from flint.audio.formant_tts.phonemes import *
 from flint.audio.formant_tts.synth import *
 from flint.audio.formant_tts.voices import FormantVoice

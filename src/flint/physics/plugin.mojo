@@ -30,7 +30,7 @@ from flint.app.engine_app import (
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
 )
-from flint.assets.json import JsonDocument
+from flint.core.json import JsonDocument
 from flint.assets.model import NativeMesh
 from flint.core.ik import angle_axis
 from flint.core.detmath import det_atan2

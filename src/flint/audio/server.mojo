@@ -27,8 +27,8 @@ from std.sys.info import CompilationTarget
 from flint.core.math import Vec3
 from flint.core.memory import MEM_AUDIO, MemCharge
 from flint.app.engine_app import Resource
-from flint.assets.json import parse_json
-from flint.assets.json_write import json_quote
+from flint.core.json import parse_json
+from flint.core.json_write import json_quote
 from flint.ecs.world import comp_hash64
 from flint.platform.os import (
     close_fd,

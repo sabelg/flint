@@ -7,13 +7,13 @@
 | Metric | Count |
 | --- | ---: |
 | Subpackages (`src/flint/*`) | 31 |
-| Mojo Modules (`.mojo`) | 821 |
-| Documented Modules | 819 / 821 (99.8%) |
+| Mojo Modules (`.mojo`) | 823 |
+| Documented Modules | 821 / 823 (99.8%) |
 | Public `struct` Types | 2561 |
 | Public `trait` Interfaces | 27 |
-| Public Top-Level `def` Functions | 5730 |
-| Public Struct/Trait Methods | 11771 |
-| Public `comptime` Constants | 8805 |
+| Public Top-Level `def` Functions | 5737 |
+| Public Struct/Trait Methods | 11825 |
+| Public `comptime` Constants | 8809 |
 
 ## Subpackage Index
 
@@ -21,35 +21,35 @@
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | [`flint.ai`](#package-flintai) | 11 | 100.0% | 56 | 2 | 19 | 80 | Flint v5 Gameplay AI Package (`flint.ai`). |
 | [`flint.anim`](#package-flintanim) | 43 | 100.0% | 189 | 0 | 302 | 268 | The animation runtime (package 3.3 / v4): runs an `AnimGraphDef` on a model. |
-| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 1 | 43 | 155 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
-| [`flint.assets`](#package-flintassets) | 46 | 97.8% | 151 | 1 | 389 | 289 | Flint v5 Assets Package (`flint.assets`). |
+| [`flint.app`](#package-flintapp) | 8 | 100.0% | 56 | 1 | 43 | 157 | `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host. |
+| [`flint.assets`](#package-flintassets) | 46 | 97.8% | 149 | 1 | 384 | 282 | Flint v5 Assets Package (`flint.assets`). |
 | [`flint.audio`](#package-flintaudio) | 26 | 100.0% | 151 | 1 | 158 | 540 | `flint.audio` — Flint v5 Real-Time AudioServer, QOA Codec, Disk Streaming, Sound-Design |
 | [`flint.camera`](#package-flintcamera) | 6 | 100.0% | 14 | 0 | 7 | 22 | Flint v5 Camera Rig Package (`flint.camera`). |
-| [`flint.core`](#package-flintcore) | 27 | 100.0% | 82 | 2 | 409 | 610 | The safety anchor: one fixed-address mapping the log, the crash handler and |
+| [`flint.core`](#package-flintcore) | 29 | 100.0% | 84 | 2 | 414 | 617 | The safety anchor: one fixed-address mapping the log, the crash handler and |
 | [`flint.cycles`](#package-flintcycles) | 4 | 100.0% | 24 | 0 | 33 | 177 | `flint.cycles` — a pure-Mojo live-coding pattern engine in the TidalCycles style. |
 | [`flint.devtools`](#package-flintdevtools) | 15 | 100.0% | 40 | 1 | 87 | 179 | Pure-Mojo 1.2 Agent Client Protocol (ACP v1) client & JSON-RPC 2.0 session runner (`flint.devtools.acp_clie... |
 | [`flint.ecs`](#package-flintecs) | 2 | 100.0% | 16 | 1 | 11 | 29 | `flint.ecs` — Flint v5 Hybrid Archetype + SparseSet ECS v2. |
 | [`flint.gameplay`](#package-flintgameplay) | 5 | 100.0% | 25 | 0 | 14 | 31 | Commercial Action-RPG Gameplay Kit (`flint.gameplay`). |
 | [`flint.input`](#package-flintinput) | 5 | 100.0% | 19 | 0 | 14 | 56 | `flint.input` — Pure-Mojo Linux Evdev Gamepad Hub & Context-Stacked Declarative `InputMap`. |
 | [`flint.lab`](#package-flintlab) | 2 | 100.0% | 2 | 0 | 4 | 0 | Flint Engine Subsystem Lab & Microbenchmark Harness (`flint.lab`). |
-| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 731 | 715 | Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter. |
+| [`flint.ml`](#package-flintml) | 164 | 100.0% | 311 | 3 | 731 | 715 | Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.... |
 | [`flint.narrative`](#package-flintnarrative) | 2 | 100.0% | 9 | 0 | 8 | 4 | Flint v5 Data-Driven Narrative, Quest & Inventory Kit (`flint.narrative`). |
 | [`flint.nav`](#package-flintnav) | 6 | 100.0% | 34 | 0 | 5 | 50 | Flint v5 Navigation & Crowd Steering Package (`flint.nav`). |
-| [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 388 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
+| [`flint.net`](#package-flintnet) | 23 | 100.0% | 131 | 5 | 125 | 389 | Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`). |
 | [`flint.physics`](#package-flintphysics) | 32 | 100.0% | 161 | 0 | 198 | 258 | 6-DOF Aerospace, Variable-Geometry Mecha Flight & SIMD8 ZEM-APN Missile Swarm (`aero6dof.mojo`, v4). |
 | [`flint.platform`](#package-flintplatform) | 26 | 100.0% | 126 | 2 | 451 | 1412 | Radeon shader assembler and compute command builder. |
 | [`flint.procedural`](#package-flintprocedural) | 63 | 100.0% | 171 | 1 | 435 | 201 | Flint Engine-Level Pure-Mojo Procedural Surface Modeling, Botanical SSS & Rigged Crowd Forge (`flint.proced... |
-| [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1264 | 1850 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
+| [`flint.render`](#package-flintrender) | 130 | 100.0% | 348 | 3 | 1267 | 1850 | Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`). |
 | [`flint.scene`](#package-flintscene) | 5 | 100.0% | 35 | 1 | 18 | 21 | `flint.scene` — Flint v5 Transform Hierarchy, Nested Prefabs & `.flscn`/`.flscnb` Scene Graph. |
 | [`flint.sketch`](#package-flintsketch) | 37 | 100.0% | 41 | 1 | 152 | 62 | `flint.sketch` — High-Level Creative 3D Scene & Sketch API (`Stage3D`, `StageMaterial`, `scatter`, `mat_*`). |
 | [`flint.studio`](#package-flintstudio) | 90 | 98.9% | 237 | 2 | 544 | 740 | Flint v5 Visual Editor (`Flint Studio`): $O(1)$ Async 40-Bit VisBuffer Picking, Analytical 3D Gizmos, |
 | [`flint.text`](#package-flinttext) | 8 | 100.0% | 30 | 0 | 87 | 145 | Unicode Bidirectional Algorithm (UAX #9) & Arabic Contextual Joining (`flint.text.bidi`). |
 | [`flint.traversal`](#package-flinttraversal) | 3 | 100.0% | 7 | 0 | 2 | 5 | Parkour Traversal Subsystem (`flint.traversal`). |
-| [`flint.ui`](#package-flintui) | 15 | 100.0% | 61 | 0 | 92 | 326 | Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`). |
+| [`flint.ui`](#package-flintui) | 15 | 100.0% | 61 | 0 | 92 | 326 | Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `fli... |
 | [`flint.vfx`](#package-flintvfx) | 6 | 100.0% | 17 | 0 | 28 | 64 | Flint Engine v5 Executable VFX Effect-Tree Subsystem (`flint.vfx`). |
 | [`flint.wasm`](#package-flintwasm) | 4 | 100.0% | 7 | 0 | 79 | 49 | Freestanding Zero-Allocation Pure-Mojo WASM World Runtime (`flint.wasm`). |
 | [`flint.wasm_abi`](#package-flintwasmabi) | 2 | 100.0% | 2 | 0 | 3 | 14 | Linear-memory layout and collision queries shared by physics and terrain generation. |
-| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 18 | 65 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
+| [`flint.wasm_jit`](#package-flintwasmjit) | 5 | 100.0% | 8 | 0 | 22 | 66 | Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`). |
 
 <a id="package-flintai"></a>
 ## Package: `flint.ai`
@@ -354,7 +354,7 @@ Reduce synchronized baked keys and verify world-space error on the skinned rig.
 
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
 
-**Stats:** 8 modules (100.0% documented), 56 structs, 1 traits, 43 functions, 155 comptimes.
+**Stats:** 8 modules (100.0% documented), 56 structs, 1 traits, 43 functions, 157 comptimes.
 
 ### `flint.app` ([`src/flint/app/__init__.mojo`](../src/flint/app/__init__.mojo))
 `flint.app` — Flint v5 EngineApp, Conflict-DAG Schedule, Resources & `<300 ms` Hot-Reload Host.
@@ -385,9 +385,9 @@ Flint v5 `<300 ms` Gameplay `.so` Hot-Reload Host & C-ABI Bridge (`flint.app.hot
 
 ### `flint.app.mod_sandbox` ([`src/flint/app/mod_sandbox.mojo`](../src/flint/app/mod_sandbox.mojo))
 Capability-Gated, Fuel-Metered Sandboxed Pure-Mojo Wasm32 Mod Runtime (`flint.app.mod_sandbox`).
-- **Structs (14):** `ModInstr`, `ModUiLabelCmd`, `ModEventRecord`, `ModManifest`, `ModProgram` (2m), `WasmVal` (11m), `WasmFuncType`, `WasmImport`, `WasmGlobalDef`, `WasmDataSegment`, `WasmElementSegment`, `WasmFuncBody`, `WasmModule` (1m), `ModSandboxVm` (17m)
+- **Structs (14):** `ModInstr`, `ModUiLabelCmd`, `ModEventRecord`, `ModManifest`, `ModProgram` (2m), `WasmVal` (18m), `WasmFuncType`, `WasmImport`, `WasmGlobalDef`, `WasmDataSegment`, `WasmElementSegment`, `WasmFuncBody`, `WasmModule` (1m), `ModSandboxVm` (17m)
 - **Functions (9):** `sign_flmod_manifest`, `verify_flmod_manifest`, `ed25519_public_key_from_seed`, `ed25519_sign`, `ed25519_verify`, `sign_flmod_manifest_ed25519`, `verify_flmod_manifest_ed25519`, `encode_flmod_package`, `decode_flmod_package`
-- **Comptimes (93):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_ELEM_MODE_ACTIVE`, `WASM_ELEM_MODE_PASSIVE`, `WASM_ELEM_MODE_DECLARATIVE`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
+- **Comptimes (95):** `MOD_CAP_NONE`, `MOD_CAP_ECS_READ`, `MOD_CAP_EVENTS`, `MOD_CAP_ECS_WRITE`, `MOD_CAP_UI`, `MOD_CAP_LOG`, `MOD_CAP_READ_STATE`, `MOD_CAP_EMIT_EVENT`, `MOD_CAP_SPAWN_ENTITY`, `MOD_CAP_UI_OVERLAY`, `MOD_CAP_ALL`, `MOD_NUM_REGS`, `MOD_MAX_FUEL_LIMIT`, `MOD_MAX_CODE_LEN`, `MOD_MAX_CONSTS`, `MOD_MAX_EVENTS`, `MOD_MAX_SPAWNS`, `MOD_MAX_UI_COMMANDS`, `MOD_MAX_LOG_LINES`, `MOD_WASM_PAGE_BYTES`, `MOD_MAX_MEMORY_PAGES`, `MOD_MAX_TABLE_ENTRIES`, `MOD_MAX_CALL_DEPTH`, `MOD_MAX_VALUE_STACK`, `FLMOD_MAGIC`, `FLMOD_VERSION`, `OP_HALT`, `OP_LOAD_K`, `OP_ADD`, `OP_SUB`, `OP_MUL`, `OP_DIV`, `OP_LT`, `OP_JMP`, `OP_JMP_IF`, `OP_HOST_CALL`, `TRAP_NONE`, `TRAP_OUT_OF_FUEL`, `TRAP_CAPABILITY_DENIED`, `TRAP_DIV_BY_ZERO`, `TRAP_INVALID_OP`, `TRAP_BOUNDS`, `TRAP_MEMORY_OOB`, `TRAP_STACK_OVERFLOW`, `TRAP_UNREACHABLE`, `TRAP_INVALID_MODULE`, `TRAP_SIGNATURE_INVALID`, `TRAP_INT_OVERFLOW`, `HOST_FN_GET_TIME`, `HOST_FN_EMIT_EVENT`, `HOST_FN_SPAWN_PREFAB`, `WASM_HOST_UNKNOWN`, `WASM_HOST_GET_TIME`, `WASM_HOST_ECS_ENTITY_COUNT`, `WASM_HOST_ECS_ENTITY_HANDLE`, `WASM_HOST_ECS_READ_F32`, `WASM_HOST_ECS_WRITE_F32`, `WASM_HOST_ECS_READ_I32`, `WASM_HOST_ECS_WRITE_I32`, `WASM_HOST_ECS_SPAWN`, `WASM_HOST_EMIT_EVENT`, `WASM_HOST_UI_DRAW_LABEL`, `WASM_HOST_LOG`, `WASM_HOST_ECS_DESPAWN`, `WASM_HOST_WASI_FD_WRITE`, `WASM_HOST_WASI_CLOCK_TIME_GET`, `WASM_HOST_WASI_RANDOM_GET`, `WASM_HOST_WASI_PROC_EXIT`, `WASM_VAL_I32`, `WASM_VAL_I64`, `WASM_VAL_F32`, `WASM_VAL_F64`, `WASM_VAL_V128`, `WASM_TYPE_V128`, `WASM_VAL_FUNCREF`, `WASM_VAL_EXTERNREF`, `WASM_BLOCK_VOID`, `WASM_ELEM_FUNCREF`, `WASM_ELEM_MODE_ACTIVE`, `WASM_ELEM_MODE_PASSIVE`, `WASM_ELEM_MODE_DECLARATIVE`, `WASM_SEC_CUSTOM`, `WASM_SEC_TYPE`, `WASM_SEC_IMPORT`, `WASM_SEC_FUNCTION`, `WASM_SEC_TABLE`, `WASM_SEC_MEMORY`, `WASM_SEC_GLOBAL`, `WASM_SEC_EXPORT`, `WASM_SEC_START`, `WASM_SEC_ELEMENT`, `WASM_SEC_CODE`, `WASM_SEC_DATA`, `WASM_SEC_DATACOUNT`, `MOD_MAX_HOST_SLOTS`
 
 ### `flint.app.settings` ([`src/flint/app/settings.mojo`](../src/flint/app/settings.mojo))
 Player settings for Flint games (`flint.app.settings`).
@@ -405,7 +405,7 @@ Flint v5 Window Plugin (`flint.app.window_plugin`).
 
 Flint v5 Assets Package (`flint.assets`).
 
-**Stats:** 46 modules (97.8% documented), 151 structs, 1 traits, 389 functions, 289 comptimes.
+**Stats:** 46 modules (97.8% documented), 149 structs, 1 traits, 384 functions, 282 comptimes.
 
 ### `flint.assets` ([`src/flint/assets/__init__.mojo`](../src/flint/assets/__init__.mojo))
 Flint v5 Assets Package (`flint.assets`).
@@ -518,15 +518,10 @@ Native sequential (`SOF0`/`SOF1`) & progressive (`SOF2`) JPEG decoder/encoder & 
 - **Functions (11):** `jpeg_be16`, `jpeg_zigzag`, `jpeg_extend`, `jpeg_level`, `jpeg_cosine_factor`, `jpeg_idct_store`, `jpeg_decode_block`, `jpeg_channel`, `decode_jpeg`, `decode_image_auto`, `encode_jpeg_baseline`
 
 ### `flint.assets.json` ([`src/flint/assets/json.mojo`](../src/flint/assets/json.mojo))
-Small strict JSON DOM used by the native glTF runtime.
-- **Structs (2):** `JsonNode`, `JsonDocument` (14m)
-- **Functions (3):** `parse_json`, `json_u64`, `json_i64`
-- **Comptimes (1):** `MAX_EXPONENT`
+Backward-compatible re-export shim for `flint.core.json` (Zero-dependency Pure-Mojo JSON parser).
 
 ### `flint.assets.json_write` ([`src/flint/assets/json_write.mojo`](../src/flint/assets/json_write.mojo))
-Writes a parsed JSON node back as text, keeping what the source said.
-- **Functions (2):** `json_quote`, `json_text`
-- **Comptimes (6):** `JSON_NULL`, `JSON_BOOL`, `JSON_NUMBER`, `JSON_STRING`, `JSON_ARRAY`, `JSON_OBJECT`
+Backward-compatible re-export shim for `flint.core.json_write` (Zero-dependency Pure-Mojo JSON writer).
 
 ### `flint.assets.ktx2` ([`src/flint/assets/ktx2.mojo`](../src/flint/assets/ktx2.mojo))
 Pure-Mojo KTX2 container parser, RFC 8878 Zstandard, BasisLZ/ETC1S, UASTC & BCn texture decoder (`ktx2.mojo`).
@@ -601,7 +596,7 @@ Skin-Aware QEM Retopology & High-to-Low-Poly Ray-Cage Texture Baking (`flint.ass
 
 ### `flint.assets.server` ([`src/flint/assets/server.mojo`](../src/flint/assets/server.mojo))
 Flint v5 Async `AssetServer`: Persistent `.flpk` v3 Mounts, Generational Arenas, Budgeted Mip Streaming & Live Hot-Reload (`server.mojo`).
-- **Structs (9):** `PendingVramMipRelease`, `RawBytesAsset` (2m), `CookedMeshAsset` (2m), `CookedTextureAsset` (2m), `CookedHdrAsset` (2m), `CookedFontAsset` (2m), `CookedAudioAsset` (2m), `TypedAssetStorage` (28m), `AssetServer` (46m)
+- **Structs (9):** `PendingVramMipRelease`, `RawBytesAsset` (2m), `CookedMeshAsset` (2m), `CookedTextureAsset` (2m), `CookedHdrAsset` (2m), `CookedFontAsset` (2m), `CookedAudioAsset` (2m), `TypedAssetStorage` (28m), `AssetServer` (47m)
 - **Comptimes (5):** `ASSET_STATE_UNLOADED`, `ASSET_STATE_LOADING`, `ASSET_STATE_READY`, `ASSET_STATE_FAILED`, `AssetEvictCallback`
 
 ### `flint.assets.sfm_io` ([`src/flint/assets/sfm_io.mojo`](../src/flint/assets/sfm_io.mojo))
@@ -837,7 +832,7 @@ Virtual Cameras, Priority Blending, Lock-On Framing & Event-Driven Shake (`flint
 
 The safety anchor: one fixed-address mapping the log, the crash handler and
 
-**Stats:** 27 modules (100.0% documented), 82 structs, 2 traits, 409 functions, 610 comptimes.
+**Stats:** 29 modules (100.0% documented), 84 structs, 2 traits, 414 functions, 617 comptimes.
 
 ### `flint.core.anchor` ([`src/flint/core/anchor.mojo`](../src/flint/core/anchor.mojo))
 The safety anchor: one fixed-address mapping the log, the crash handler and
@@ -893,6 +888,17 @@ A pool of worker threads running a graph of jobs.
 - **Structs (1):** `JobPool` (34m)
 - **Functions (7):** `job_slot`, `job_generation`, `job_worker`, `default_worker_count`, `run_jobs`, `run_jobs_affine`, `run_parallel_ctx`
 - **Comptimes (75):** `JobBody`, `NO_JOB`, `JOB_PRIO_HIGH`, `JOB_PRIO_NORMAL`, `JOB_PRIO_LOW`, `JOB_PRIO_COUNT`, `CACHE_LINE_WORDS`, `EPOCH_WORD`, `SLEEPERS_WORD`, `NEXT_SLOT_WORD`, `STOP_WORD`, `PROFILER_WORD`, `WORKERS_WORD`, `START_GATE_WORD`, `MAIN_TID_WORD`, `SLOT_EXHAUSTIONS_WORD`, `DEP_SLAB_CTRL_WORD`, `WAIT_PARKS_WORD`, `COMPLETED_WORD`, `HELPED_WORD`, `SCRATCH_EPOCH_WORD`, `THREADS_WORD`, `MAX_WORKERS`, `WORKER_BOOT_WORDS`, `WORKER_BOOT_WORD`, `GLOBAL_RING_CELLS`, `GLOBAL_RING_MASK`, `GLOBAL_RING_CELL_WORDS`, `GLOBAL_META_STRIDE`, `GLOBAL_META_WORD`, `GLOBAL_RINGS_WORD`, `DEQUE_SLOTS`, `DEQUE_CAP`, `DEQUE_MASK`, `DEQUE_BOTTOM_OFF`, `DEQUE_TOP_OFF`, `DEQUE_BUF_OFF`, `DEQUE_STRIDE_WORDS`, `DEQUES_WORD`, `SLOTS_WORD`, `SLOT_BITS`, `JOB_SLOTS`, `SLOT_WORDS`, `POOL_WORDS`, `SLOT_BODY`, `SLOT_CONTEXT`, `SLOT_CHUNKS`, `SLOT_GENERATION`, `SLOT_STATE`, `SLOT_ZONE`, `SLOT_PRIORITY`, `SLOT_WAITERS`, `SLOT_TICKET`, `SLOT_FINISHED`, `SLOT_PENDING`, `SLOT_LOCK`, `SLOT_DONE`, `SLOT_DEPENDENT_COUNT`, `SLOT_DEP_OVERFLOW_HEAD`, `SLOT_DEP_OVERFLOW_TAIL`, `SLOT_DEPENDENTS`, `MAX_DEPENDENTS`, `STATE_FREE`, `STATE_BUILDING`, `STATE_LIVE`, `STATE_COMPLETING`, `MAX_CHUNKS`, `TICKET_GENERATIONS`, `SPINS_BEFORE_SLEEP`, `WAIT_SPINS_BEFORE_PARK`, `WORKER_STACK_BYTES`, `SYS_FUTEX`, `FUTEX_WAIT_PRIVATE`, `FUTEX_WAKE_PRIVATE`, `FUTEX_WAKE_EVERYONE`
+
+### `flint.core.json` ([`src/flint/core/json.mojo`](../src/flint/core/json.mojo))
+Small strict JSON DOM used by the native glTF runtime.
+- **Structs (2):** `JsonNode`, `JsonDocument` (14m)
+- **Functions (3):** `parse_json`, `json_u64`, `json_i64`
+- **Comptimes (1):** `MAX_EXPONENT`
+
+### `flint.core.json_write` ([`src/flint/core/json_write.mojo`](../src/flint/core/json_write.mojo))
+Writes a parsed JSON node back as text, keeping what the source said.
+- **Functions (2):** `json_quote`, `json_text`
+- **Comptimes (6):** `JSON_NULL`, `JSON_BOOL`, `JSON_NUMBER`, `JSON_STRING`, `JSON_ARRAY`, `JSON_OBJECT`
 
 ### `flint.core.log` ([`src/flint/core/log.mojo`](../src/flint/core/log.mojo))
 Log levels and categories, in a lock-free ring flushed to a file.
@@ -1196,12 +1202,12 @@ Engine Lab Benchmark & Determinism Verification Suite (`flint.lab.bench_suite`).
 <a id="package-flintml"></a>
 ## Package: `flint.ml`
 
-Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
+Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
 **Stats:** 164 modules (100.0% documented), 311 structs, 3 traits, 731 functions, 715 comptimes.
 
 ### `flint.ml` ([`src/flint/ml/__init__.mojo`](../src/flint/ml/__init__.mojo))
-Flint machine-learning runtime (`flint.ml`): a pure-Mojo ONNX loader and CPU/GPU interpreter.
+Flint Engine ML Subpackage (`flint.ml`). Import concrete submodules directly (e.g. `flint.ml.onnx`, `flint.ml.rgbmocap`, `flint.ml.llm.npc`).
 
 ### `flint.ml.adaptive_fill` ([`src/flint/ml/adaptive_fill.mojo`](../src/flint/ml/adaptive_fill.mojo))
 Select spatial detail and material color limits on withheld observed patches.
@@ -2088,7 +2094,7 @@ Dynamic Streaming Destruction NavMesh Tile Cache (`flint.nav.streaming_cache`, v
 
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
 
-**Stats:** 23 modules (100.0% documented), 131 structs, 5 traits, 125 functions, 388 comptimes.
+**Stats:** 23 modules (100.0% documented), 131 structs, 5 traits, 125 functions, 389 comptimes.
 
 ### `flint.net` ([`src/flint/net/__init__.mojo`](../src/flint/net/__init__.mojo))
 Flint v5 Networking, Deterministic GGPO Rollback & Snapshot Replication (`flint.net`).
@@ -2218,9 +2224,9 @@ Pure-Mojo Spatial VOIP Codec (IMA-ADPCM 4:1), VAD & Jitter Buffer (`flint.net.vo
 
 ### `flint.net.ws_transport` ([`src/flint/net/ws_transport.mojo`](../src/flint/net/ws_transport.mojo))
 Pure-Mojo RFC 6455 WebSocket Transport & Browser-to-Native Crossplay Gateway (`flint.net.ws_transport`).
-- **Structs (9):** `WsHandshakeRequest`, `WsDecodedFrame`, `WsTransport` (14m), `WebBridgeGateway` (8m), `Tls13Session` (4m), `SctpPacket` (7m), `DtlsReplayWindow` (3m), `DataChannelFrame` (2m), `WebRtcTransportSession` (19m)
+- **Structs (9):** `WsHandshakeRequest`, `WsDecodedFrame`, `WsTransport` (14m), `WebBridgeGateway` (8m), `Tls13Session` (5m), `SctpPacket` (7m), `DtlsReplayWindow` (3m), `DataChannelFrame` (2m), `WebRtcTransportSession` (20m)
 - **Functions (25):** `sha1_bytes`, `ws_base64_encode`, `ws_compute_accept_key`, `ws_parse_handshake_request`, `ws_build_handshake_response`, `ws_encode_frame`, `ws_decode_frame`, `ws_endpoint_for_conn`, `build_x509_ed25519_cert_der`, `extract_x509_ed25519_pubkey`, `build_x509_p256_cert_der`, `extract_x509_p256_pubkey`, `extract_x509_tbs_and_signature`, `verify_x509_hostname`, `sha256_cert_fingerprint_hex`, `tls13_build_client_hello`, `tls13_build_server_hello`, `tls13_process_server_hello`, `tls13_build_client_finished`, `tls13_process_client_finished`, `tls13_wrap_record`, `tls13_unwrap_record`, `sctp_crc32c`, `dtls_wrap_record`, `dtls_unwrap_record`
-- **Comptimes (82):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `WEB_BRIDGE_MAX_RTC_SESSIONS`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `DTLS_FRAG_ERROR`, `DTLS_FRAG_INCOMPLETE`, `DTLS_FRAG_COMPLETE`, `DTLS_MAX_FRAG_SLOTS`, `DTLS_MAX_FRAG_MSG_BYTES`, `DTLS_MAX_MSG_SEQ`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
+- **Comptimes (83):** `WS_GUID`, `WS_OP_CONT`, `WS_OP_TEXT`, `WS_OP_BINARY`, `WS_OP_CLOSE`, `WS_OP_PING`, `WS_OP_PONG`, `WS_DECODE_OK`, `WS_DECODE_INCOMPLETE`, `WS_DECODE_ERROR`, `WS_MAX_CONNS`, `WS_MAX_FRAME_PAYLOAD`, `WS_MAX_CONTROL_PAYLOAD`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_RX_BUF_BYTES`, `WS_MAX_TX_BUF_BYTES`, `WS_MAX_FRAG_BYTES`, `WS_MAX_TEXT_INBOX`, `WS_SYNTH_ADDR_HI`, `WEB_BRIDGE_MAX_RTC_SESSIONS`, `TLS_CONTENT_CHANGE_CIPHER`, `TLS_CONTENT_ALERT`, `TLS_CONTENT_HANDSHAKE`, `TLS_CONTENT_APPLICATION_DATA`, `TLS_HS_CLIENT_HELLO`, `TLS_HS_SERVER_HELLO`, `TLS_HS_ENCRYPTED_EXTENSIONS`, `TLS_HS_CERTIFICATE`, `TLS_HS_CERTIFICATE_VERIFY`, `TLS_HS_FINISHED`, `TLS_CIPHER_CHACHA20_POLY1305_SHA256`, `TLS_GROUP_X25519`, `TLS_SIG_ED25519`, `TLS_VERSION_1_2`, `TLS_VERSION_1_3`, `DTLS_VERSION_1_2`, `DTLS_RECORD_HEADER_BYTES`, `TLS_STATE_INIT`, `TLS_STATE_CLIENT_HELLO_SENT`, `TLS_STATE_ESTABLISHED`, `TLS_STATE_SERVER_HELLO_SENT`, `SCTP_PPID_WEBRTC_DCEP`, `SCTP_PPID_WEBRTC_STRING`, `SCTP_PPID_WEBRTC_BINARY`, `DCEP_MSG_DATA_CHANNEL_ACK`, `DCEP_MSG_DATA_CHANNEL_OPEN`, `SCTP_CHUNK_DATA`, `SCTP_CHUNK_INIT`, `SCTP_CHUNK_INIT_ACK`, `SCTP_CHUNK_SACK`, `SCTP_CHUNK_COOKIE_ECHO`, `SCTP_CHUNK_COOKIE_ACK`, `SCTP_CHUNK_FORWARD_TSN`, `SCTP_FLAG_UNORDERED`, `SCTP_FLAG_BEGIN`, `SCTP_FLAG_END`, `SCTP_COMMON_HEADER_BYTES`, `DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256`, `DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256`, `TLS_GROUP_SECP256R1`, `TLS_SIG_ECDSA_SECP256R1_SHA256`, `DTLS_HS_HELLO_VERIFY_REQUEST`, `DTLS_HS_SERVER_KEY_EXCHANGE`, `DTLS_HS_SERVER_HELLO_DONE`, `DTLS_HS_CLIENT_KEY_EXCHANGE`, `DTLS_HANDSHAKE_HEADER_BYTES`, `DTLS_STATE_INIT`, `DTLS_STATE_HELLO_VERIFY_SENT`, `DTLS_STATE_CLIENT_HELLO_SENT`, `DTLS_STATE_SERVER_FLIGHT_SENT`, `DTLS_STATE_CLIENT_FINISHED_SENT`, `DTLS_STATE_ESTABLISHED`, `DTLS_FRAG_ERROR`, `DTLS_FRAG_INCOMPLETE`, `DTLS_FRAG_COMPLETE`, `DTLS_MAX_FRAG_SLOTS`, `DTLS_MAX_FRAG_MSG_BYTES`, `DTLS_MAX_MSG_SEQ`, `DTLS_MAX_COALESCED_HS_PER_RECORD`, `SCTP_MAX_ORDERED_RX_BUF`, `SCTP_MAX_RX_TSN_WINDOW`, `SCTP_MAX_RTX_COUNT`, `SCTP_MAX_RTO_MS`
 
 <a id="package-flintphysics"></a>
 ## Package: `flint.physics`
@@ -2908,7 +2914,7 @@ Cached Deterministic Non-Destructive World-Recipe PCG DAG (`flint.procedural.wor
 
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
 
-**Stats:** 130 modules (100.0% documented), 348 structs, 3 traits, 1264 functions, 1850 comptimes.
+**Stats:** 130 modules (100.0% documented), 348 structs, 3 traits, 1267 functions, 1850 comptimes.
 
 ### `flint.render.aaa_2dgs` ([`src/flint/render/aaa_2dgs.mojo`](../src/flint/render/aaa_2dgs.mojo))
 Native Relightable 2D Gaussian Surfel Splatting (`flint.render.aaa_2dgs`).
@@ -2937,7 +2943,7 @@ Optical RT Spectral Dispersion & Photon-Guided Water/Glass Caustics (`flint.rend
 ### `flint.render.aaa_clustered_lights` ([`src/flint/render/aaa_clustered_lights.mojo`](../src/flint/render/aaa_clustered_lights.mojo))
 Phase 3 (`V18`): Clustered `1,024+` Punctual & Heitz `LTC` Polygonal/Tube Area Lighting (`aaa_clustered_lights.mojo`).
 - **Structs (3):** `RestirReservoir` (4m), `AaaClusterLight` (5m), `RestirDiReservoir` (6m)
-- **Functions (22):** `allocate_local_light_vsm_regions`, `local_shadow_point_face_basis`, `local_shadow_spot_basis`, `local_shadow_light_score`, `select_local_shadow_lights`, `emit_local_shadow_visibility`, `bake_ltc_lut_rg16f`, `eval_ltc_polygon_cpu`, `aaa_cluster_cull_shader`, `closest_point_on_ltc_light_cpu`, `emit_eval_clustered_and_ltc_lights`, `emit_restir_candidate_selection_spv`, `emit_eval_single_cluster_light`, `restir_di_reservoir_ping_offset`, `restir_di_reservoir_pong_offset`, `restir_di_eval_target_pdf_cpu`, `restir_di_initial_ris_cpu`, `restir_di_temporal_reuse_cpu`, `restir_di_spatial_pairwise_mis_cpu`, `restir_di_initial_ris_shader`, `restir_di_temporal_reuse_shader`, `restir_di_spatial_reuse_shader`
+- **Functions (23):** `allocate_local_light_vsm_regions`, `local_shadow_point_face_basis`, `local_shadow_spot_basis`, `local_shadow_light_score`, `select_local_shadow_lights`, `emit_local_shadow_visibility`, `bake_ltc_lut_rg16f`, `eval_ltc_polygon_cpu`, `aaa_cluster_cull_shader`, `closest_point_on_ltc_light_cpu`, `select_topk_hero_light_indices`, `emit_eval_clustered_and_ltc_lights`, `emit_restir_candidate_selection_spv`, `emit_eval_single_cluster_light`, `restir_di_reservoir_ping_offset`, `restir_di_reservoir_pong_offset`, `restir_di_eval_target_pdf_cpu`, `restir_di_initial_ris_cpu`, `restir_di_temporal_reuse_cpu`, `restir_di_spatial_pairwise_mis_cpu`, `restir_di_initial_ris_shader`, `restir_di_temporal_reuse_shader`, `restir_di_spatial_reuse_shader`
 - **Comptimes (37):** `AAA_CLUSTER_X`, `AAA_CLUSTER_Y`, `AAA_CLUSTER_Z`, `AAA_TOTAL_CLUSTERS`, `AAA_MAX_CLUSTERED_LIGHTS`, `AAA_MAX_LIGHTS_PER_CLUSTER`, `AAA_CLUSTER_LIGHT_WORDS`, `AAA_CLUSTER_LIGHTS_BASE`, `AAA_CLUSTER_COUNTS_BASE`, `AAA_CLUSTER_INDICES_BASE`, `AAA_CLUSTER_LIGHT_LIST_END`, `AAA_LOCAL_SHADOW_MAX_REGIONS`, `AAA_LOCAL_SHADOW_REGION_WORDS`, `AAA_LOCAL_SHADOW_TILE`, `AAA_LOCAL_SHADOW_MAX_TILES`, `AAA_LOCAL_SHADOW_TABLE_BASE`, `AAA_LOCAL_SHADOW_ATLAS_BASE`, `AAA_CLUSTER_HDR_RT_SHADOW_BUDGET_WORD`, `AAA_MAX_LOCAL_RT_SHADOW_LIGHTS`, `AAA_DECAL_CLUSTER_MAX_PER_CELL`, `AAA_DECAL_CLUSTER_ID_WORDS_PER_CELL`, `AAA_DECAL_CLUSTER_HEADER_BASE`, `AAA_DECAL_CLUSTER_COUNTS_BASE`, `AAA_DECAL_CLUSTER_IDS_BASE`, `AAA_DECAL_CLUSTER_TOTAL_WORDS`, `AAA_CLUSTER_BUFFER_WORDS`, `AAA_LIGHT_POINT`, `AAA_LIGHT_SPOT`, `AAA_LIGHT_LTC_RECT`, `AAA_LIGHT_LTC_TUBE`, `RESTIR_RESERVOIR_WORDS`, `RESTIR_MAX_M_TEMPORAL`, `RESTIR_MAX_M_SPATIAL`, `RESTIR_DI_INITIAL_CANDIDATES`, `RESTIR_DI_SPATIAL_TAPS`, `RESTIR_DI_EMPTY_LIGHT`, `AAA_GLOBALS_RESTIR_WORD`
 
 ### `flint.render.aaa_foliage_field` ([`src/flint/render/aaa_foliage_field.mojo`](../src/flint/render/aaa_foliage_field.mojo))
@@ -3066,7 +3072,7 @@ Milestone 4 (`V15`): Declarative `VK_KHR_synchronization2` `AaaRenderGraph`,
 
 ### `flint.render.aaa_renderer` ([`src/flint/render/aaa_renderer.mojo`](../src/flint/render/aaa_renderer.mojo))
 Unified Vulkan 1.3/1.4 Hardware AAA Renderer (`FlintAaaVulkanRenderer`, `aaa_renderer.mojo`).
-- **Structs (1):** `FlintAaaVulkanRenderer` (167m)
+- **Structs (1):** `FlintAaaVulkanRenderer` (169m)
 - **Functions (2):** `aaa_sdf_chunk_offset_patch_shader`, `aaa_sdf_unpack_verts_to_48b_shader`
 - **Comptimes (2):** `AAA_DISPLAY_SCRGB_FP16`, `SdfZeroReadbackSlot`
 
@@ -3270,7 +3276,7 @@ Vulkan compute path for the pixel-art magnifiers (`flint.render.pixel_scale_vk`)
 ### `flint.render.plugin` ([`src/flint/render/plugin.mojo`](../src/flint/render/plugin.mojo))
 Flint v5 Render Plugin & ECS Component Schemas (`flint.render.plugin`).
 - **Structs (11):** `SkinnedPrimitive`, `RenderPluginStateResource`, `MeshRendererComponent` (4m), `CameraComponent` (4m), `PointLightComponent` (4m), `MaterialOverrideComponent` (4m), `VatCrowdComponent` (4m), `EnvironmentComponent` (4m), `SpotLightComponent` (4m), `GaussianSplatComponent` (4m), `RenderPlugin` (1m)
-- **Functions (5):** `register_render_components`, `register_render_codecs`, `build_overridden_material`, `release_scene_skin`, `extract_scene_meshes`
+- **Functions (7):** `register_render_components`, `register_render_codecs`, `build_overridden_material`, `release_scene_skin`, `extract_scene_meshes`, `flush_asset_vram_mip_releases_for_renderer`, `flush_asset_vram_mip_releases`
 
 ### `flint.render.qa_score` ([`src/flint/render/qa_score.mojo`](../src/flint/render/qa_score.mojo))
 JSON-First Quantitative Visual & Motion QA with `suggested_patches` (`flint.render.qa_score`).
@@ -4366,12 +4372,12 @@ Flint v5 Parkour Traversal Plugin & ECS Registration (`flint.traversal.plugin`).
 <a id="package-flintui"></a>
 ## Package: `flint.ui`
 
-Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`).
+Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `flint.ui.draw_list`, `flint.ui.theme`).
 
 **Stats:** 15 modules (100.0% documented), 61 structs, 0 traits, 92 functions, 326 comptimes.
 
 ### `flint.ui` ([`src/flint/ui/__init__.mojo`](../src/flint/ui/__init__.mojo))
-Flint GPU SDF UI Design System, Vector Icons & Micro-Animation Exports (`flint.ui`).
+Flint Engine UI Subpackage (`flint.ui`). Import concrete submodules directly (e.g. `flint.ui.context`, `flint.ui.draw_list`, `flint.ui.theme`).
 
 ### `flint.ui.animator` ([`src/flint/ui/animator.mojo`](../src/flint/ui/animator.mojo))
 Retained Micro-Animation & Analytical Spring-Damper Engine (`flint.ui.animator`).
@@ -4538,7 +4544,7 @@ Freestanding glTF accessor decoding and indexed triangle cluster bounds.
 
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
 
-**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 18 functions, 65 comptimes.
+**Stats:** 5 modules (100.0% documented), 8 structs, 0 traits, 22 functions, 66 comptimes.
 
 ### `flint.wasm_jit` ([`src/flint/wasm_jit/__init__.mojo`](../src/flint/wasm_jit/__init__.mojo))
 Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flint.wasm_jit`).
@@ -4546,7 +4552,7 @@ Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flin
 
 ### `flint.wasm_jit.arm64` ([`src/flint/wasm_jit/arm64.mojo`](../src/flint/wasm_jit/arm64.mojo))
 Pure-Mojo 1.2 Native ARM64 (AArch64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.arm64`).
-- **Structs (1):** `Arm64Emitter` (109m)
+- **Structs (1):** `Arm64Emitter` (138m)
 - **Functions (1):** `jit_compile_arm64`
 - **Comptimes (14):** `COND_EQ`, `COND_NE`, `COND_CS`, `COND_CC`, `COND_MI`, `COND_PL`, `COND_VS`, `COND_VC`, `COND_HI`, `COND_LS`, `COND_GE`, `COND_LT`, `COND_GT`, `COND_LE`
 
@@ -4559,10 +4565,10 @@ Pure-Mojo 1.2 W^X Executable Memory & Native JIT Dispatch (`flint.wasm_jit.exec_
 ### `flint.wasm_jit.types` ([`src/flint/wasm_jit/types.mojo`](../src/flint/wasm_jit/types.mojo))
 Shared ABI types, trap codes, and module input descriptors for Flint's Pure-Mojo Wasm 2.0 JIT (`flint.wasm_jit`).
 - **Structs (4):** `WasmJitCtx`, `WasmJitTypeSig` (1m), `WasmJitFuncInput`, `WasmJitModuleInput` (2m)
-- **Functions (11):** `jit_is_scalar_valtype`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_type_sig_supported`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
-- **Comptimes (50):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
+- **Functions (15):** `jit_is_scalar_valtype`, `jit_is_supported_valtype`, `jit_valtype_slots`, `jit_read_u32_leb`, `jit_read_i32_leb`, `jit_read_i64_leb`, `jit_read_s33_leb`, `jit_sig_param_slots`, `jit_sig_result_slots`, `jit_type_sig_supported`, `jit_decode_blocktype`, `jit_read_u32_le`, `jit_read_u64_le`, `jit_count_entry_bb_ops`, `jit_compute_max_stack_depth`
+- **Comptimes (51):** `WASM_TRAP_NONE`, `WASM_TRAP_OUT_OF_FUEL`, `WASM_TRAP_CAPABILITY_DENIED`, `WASM_TRAP_DIV_BY_ZERO`, `WASM_TRAP_INVALID_OP`, `WASM_TRAP_BOUNDS`, `WASM_TRAP_MEMORY_OOB`, `WASM_TRAP_STACK_OVERFLOW`, `WASM_TRAP_UNREACHABLE`, `WASM_TRAP_INVALID_MODULE`, `WASM_TRAP_SIGNATURE_INVALID`, `WASM_TRAP_INT_OVERFLOW`, `WASM_VT_I32`, `WASM_VT_I64`, `WASM_VT_F32`, `WASM_VT_F64`, `WASM_VT_V128`, `WASM_VT_FUNCREF`, `WASM_VT_EXTERNREF`, `WASM_BT_VOID`, `JIT_MAX_CALL_DEPTH`, `JIT_VSTACK_SLOTS`, `JIT_MAX_LOCALS`, `JIT_MAX_PARAMS`, `JIT_MAX_RESULTS`, `JIT_BULK_OP_COPY`, `JIT_BULK_OP_FILL`, `JCTX_MEM_BASE`, `JCTX_MEM_SIZE`, `JCTX_GLOBALS_PTR`, `JCTX_FUEL`, `JCTX_ARGS_PTR`, `JCTX_RESULTS_PTR`, `JCTX_VSTACK_PTR`, `JCTX_TABLE_PTR`, `JCTX_TABLE_LEN`, `JCTX_FUNC_TYPES_PTR`, `JCTX_CALL_DEPTH`, `JCTX_TRAP_CODE`, `JCTX_ENTRY_SP`, `JCTX_HOST_CALL_FN`, `JCTX_MEM_GROW_FN`, `JCTX_MEM_BULK_FN`, `JCTX_VM_ADDR`, `JCTX_HOST_HANDLE`, `JCTX_EXPOSED_TIDS_ADDR`, `JCTX_MEM_CAP_PAGES`, `JCTX_FUNC_ADDRS_PTR`, `JCTX_N_IMPORTS`, `JCTX_N_TOTAL_FUNCS`, `JCTX_BYTES`
 
 ### `flint.wasm_jit.x86_64` ([`src/flint/wasm_jit/x86_64.mojo`](../src/flint/wasm_jit/x86_64.mojo))
 Pure-Mojo 1.2 Native x86_64 (AMD64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.x86_64`).
-- **Structs (1):** `X86_64Emitter` (84m)
+- **Structs (1):** `X86_64Emitter` (97m)
 - **Functions (2):** `jit_compile_x86_64`, `jit_compile_x86_64_win64`

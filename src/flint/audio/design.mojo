@@ -17,7 +17,7 @@ Runs entirely on the game/main thread on top of `AudioServer`:
 from std.collections import Dict, List
 from std.math import exp, abs, isfinite
 from flint.core.math import Vec3
-from flint.assets.json import JsonDocument, parse_json
+from flint.core.json import JsonDocument, parse_json
 from flint.audio.attenuation import AttenuationPreset, attenuation_curve_from_name
 from flint.audio.foley import (
     FoleyMaterialAsset,
