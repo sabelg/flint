@@ -1501,6 +1501,7 @@ CORE_TEST_SUITES=(
     test_flint_v6_w1_render_vfx
     test_flint_v6_w4_assets_proc_media
     test_flint_v6_w5_net_gameplay_ui
+    test_flint_v6_v34_vertical_slice
     test_flint_v11g_studio_hardening
     test_flint_v11g_media_and_ui
     test_e2e
