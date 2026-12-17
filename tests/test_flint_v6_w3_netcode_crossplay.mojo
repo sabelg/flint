@@ -279,7 +279,9 @@ from flint.net.ws_transport import (
     DTLS_FRAG_INCOMPLETE,
     DTLS_HS_CLIENT_KEY_EXCHANGE,
     DTLS_HS_HELLO_VERIFY_REQUEST,
+    DTLS_HS_SERVER_HELLO_DONE,
     DTLS_HS_SERVER_KEY_EXCHANGE,
+    DTLS_MAX_COALESCED_HS_PER_RECORD,
     DTLS_MAX_FRAG_MSG_BYTES,
     DTLS_MAX_FRAG_SLOTS,
     DTLS_MAX_MSG_SEQ,
@@ -6021,6 +6023,164 @@ def test_r10_v33_p256_ct_dtls_hardening_and_bridge_p256() raises:
     print("[PASS] Round 10 v33 W3: Constant-Time P-256 + DTLS 1.2 Off-Path/Pre-Cookie/Frag/DER Hardening + Canonical Out-of-Order Flight 4 + WebBridgeGateway P-256 Propagation & Cap")
 
 
+def test_v34_coalesced_dtls_records_and_deinit_zeroize() raises:
+    # 1. Full P-256 DTLS 1.2 handshake with Server Flight 4 (SH + Cert + SKE + SHD) packed into a SINGLE
+    #    coalesced RFC 6347 §4.1.1 DTLS handshake record!
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 6500)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 6501)
+    var srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    var cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    cli.set_expected_sdp_fingerprint(srv.cert_fingerprint_sha256())
+
+    var f1 = cli.build_dtls_client_hello()
+    var f2 = srv.handle_dtls_record(f1, ep_c)
+    assert_true(f2[0] and len(f2[1]) > 0)
+    var f3 = cli.handle_dtls_record(f2[1], ep_s)
+    assert_true(f3[0] and len(f3[1]) > 0)
+    var f4 = srv.handle_dtls_record(f3[1], ep_c)
+    assert_true(f4[0] and len(f4[1]) > 0)
+
+    var f4_recs = _pod3_split_dtls_records(f4[1])
+    assert_equal(len(f4_recs), 4, "Standard unfragmented P-256 Flight 4 has 4 records (SH, Cert, SKE, SHD)")
+    var coalesced_hs = List[UInt8]()
+    for ri in range(len(f4_recs)):
+        assert_equal(f4_recs[ri][0], TLS_CONTENT_HANDSHAKE)
+        for bi in range(DTLS_RECORD_HEADER_BYTES, len(f4_recs[ri])):
+            coalesced_hs.append(f4_recs[ri][bi])
+    var single_rec_f4 = _dtls_wrap_plain_record(
+        TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(1), coalesced_hs
+    )
+    assert_equal(
+        len(_pod3_split_dtls_records(single_rec_f4)),
+        1,
+        "Coalesced Flight 4 must be packed into exactly one DTLS handshake record",
+    )
+
+    var f5 = cli.handle_dtls_record(single_rec_f4, ep_s)
+    assert_true(f5[0] and len(f5[1]) > 0, "Client must process single-record coalesced Flight 4 and emit Flight 5")
+    assert_true(cli.dtls_saw_sh and cli.dtls_saw_cert and cli.dtls_saw_ske and cli.dtls_ske_verified and cli.dtls_saw_shd)
+    var f6 = srv.handle_dtls_record(f5[1], ep_c)
+    assert_true(f6[0] and srv.dtls.handshake_complete, "Server must complete handshake after coalesced Flight 4 -> Flight 5")
+    var cli_fin = cli.handle_dtls_record(f6[1], ep_s)
+    assert_true(cli_fin[0] and cli.dtls.handshake_complete, "Client must complete handshake after Flight 6")
+
+    # Bidirectional encrypted SCTP DataChannel round-trip over the coalesced P-256 DTLS 1.2 session
+    var c2s_pt = _bytes_from_str("v34-coalesced-flight4-c2s")
+    var c2s_enc = cli.seal_data_channel_frame(channel_id=3, payload=c2s_pt, ordered=True, reliable=True)
+    assert_true(c2s_enc[0])
+    var c2s_rx = srv.handle_application_record(c2s_enc[1])
+    assert_true(c2s_rx[0] and constant_time_eq(c2s_rx[1].payload, c2s_pt))
+    var s2c_pt = _bytes_from_str("v34-coalesced-flight4-s2c")
+    var s2c_enc = srv.seal_data_channel_frame(channel_id=3, payload=s2c_pt, ordered=True, reliable=True)
+    assert_true(s2c_enc[0])
+    var s2c_rx = cli.handle_application_record(s2c_enc[1])
+    assert_true(s2c_rx[0] and constant_time_eq(s2c_rx[1].payload, s2c_pt))
+
+    # 2. Malformed trailing garbage bytes, truncated fragments, & >16 coalesced amplification DoS MUST be rejected!
+    var bad_cli = WebRtcTransportSession(is_server=False, use_p256=True)
+    var bad_srv = WebRtcTransportSession(is_server=True, use_p256=True)
+    bad_cli.set_expected_sdp_fingerprint(bad_srv.cert_fingerprint_sha256())
+    var bf1 = bad_cli.build_dtls_client_hello()
+
+    # 2a. Server rejects ClientHello record with trailing garbage bytes inside handshake payload
+    var ch_hs_garbage = List[UInt8]()
+    for bi in range(DTLS_RECORD_HEADER_BYTES, len(bf1)):
+        ch_hs_garbage.append(bf1[bi])
+    ch_hs_garbage.append(UInt8(0xDE))
+    ch_hs_garbage.append(UInt8(0xAD))
+    ch_hs_garbage.append(UInt8(0xBE))
+    ch_hs_garbage.append(UInt8(0xEF))
+    var bad_ch_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(0), ch_hs_garbage)
+    assert_false(
+        bad_srv.handle_dtls_record(bad_ch_rec, ep_c)[0],
+        "Server must reject DTLS handshake record with malformed trailing garbage bytes",
+    )
+
+    # 2b. Client rejects coalesced Flight 4 record with trailing garbage bytes (both <12B truncated header & truncated fragment)
+    var bf2 = bad_srv.handle_dtls_record(bf1, ep_c)
+    assert_true(bf2[0])
+    var bf3 = bad_cli.handle_dtls_record(bf2[1], ep_s)
+    assert_true(bf3[0])
+    var bf4 = bad_srv.handle_dtls_record(bf3[1], ep_c)
+    assert_true(bf4[0])
+    var bf4_recs = _pod3_split_dtls_records(bf4[1])
+    var bad_f4_hs = List[UInt8]()
+    for ri in range(len(bf4_recs)):
+        for bi in range(DTLS_RECORD_HEADER_BYTES, len(bf4_recs[ri])):
+            bad_f4_hs.append(bf4_recs[ri][bi])
+    bad_f4_hs.append(UInt8(0xBA))
+    bad_f4_hs.append(UInt8(0xAD))
+    bad_f4_hs.append(UInt8(0xF0))
+    var bad_f4_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(1), bad_f4_hs)
+    assert_false(
+        bad_cli.handle_dtls_record(bad_f4_rec, ep_s)[0],
+        "Client must reject coalesced Flight 4 record with malformed trailing garbage bytes",
+    )
+    # Also verify pre-scan prevented state corruption on bad_cli (SH must NOT have been accepted from rejected record)
+    assert_false(bad_cli.dtls_saw_sh, "Pre-scan must reject trailing garbage before mutating handshake state")
+
+    # 2c. Client rejects truncated fragment inside coalesced DTLS record
+    var trunc_hs = List[UInt8]()
+    for bi in range(DTLS_RECORD_HEADER_BYTES, len(bf4_recs[0])):
+        trunc_hs.append(bf4_recs[0][bi])
+    # Append a 12-byte handshake header claiming frag_len = 20, but provide only 4 bytes
+    var trunc_hdr = List[UInt8](length=16, fill=UInt8(0))
+    trunc_hdr[0] = TLS_HS_CERTIFICATE
+    trunc_hdr[3] = UInt8(20)
+    trunc_hdr[11] = UInt8(20)
+    for bi in range(len(trunc_hdr)):
+        trunc_hs.append(trunc_hdr[bi])
+    var trunc_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(2), trunc_hs)
+    assert_false(
+        bad_cli.handle_dtls_record(trunc_rec, ep_s)[0],
+        "Client must reject coalesced DTLS record with truncated fragment",
+    )
+
+    # 2d. Amplification DoS cap: > DTLS_MAX_COALESCED_HS_PER_RECORD (17) coalesced handshake messages rejected
+    var amp_hs = List[UInt8]()
+    for mi in range(DTLS_MAX_COALESCED_HS_PER_RECORD + 1):
+        var one_shd = _dtls_build_handshake_msg(DTLS_HS_SERVER_HELLO_DONE, UInt16(mi), List[UInt8]())
+        for bi in range(len(one_shd)):
+            amp_hs.append(one_shd[bi])
+    var amp_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), UInt64(3), amp_hs)
+    assert_false(
+        bad_cli.handle_dtls_record(amp_rec, ep_s)[0],
+        "Client must reject DTLS record exceeding DTLS_MAX_COALESCED_HS_PER_RECORD cap",
+    )
+
+    # 3. WebRtcTransportSession secret zeroization (explicit zeroize_secrets + scoped __deinit__ under --Werror)
+    var z_sess = WebRtcTransportSession(is_server=True, use_p256=True)
+    assert_true(z_sess.enable_p256_ecdsa("zeroize.flint.local"))
+    z_sess.dtls_p256_eph_priv = p256_generate_private()
+    z_sess.dtls_x25519_priv = List[UInt8](length=32, fill=UInt8(0x5A))
+    z_sess.dtls_master_secret = List[UInt8](length=48, fill=UInt8(0xA5))
+    assert_true(z_sess.dtls.set_server_identity(List[UInt8](length=32, fill=UInt8(0x3C)), "zeroize.flint.local"))
+    assert_equal(len(z_sess.dtls_p256_cert_priv), P256_SCALAR_BYTES)
+    assert_equal(len(z_sess.dtls_p256_eph_priv), P256_SCALAR_BYTES)
+    assert_equal(len(z_sess.dtls_x25519_priv), 32)
+    assert_equal(len(z_sess.dtls_master_secret), 48)
+    assert_equal(len(z_sess.dtls.ed25519_seed), 32)
+    assert_equal(len(z_sess.dtls_cookie_secret), 32)
+    z_sess.zeroize_secrets()
+    assert_equal(len(z_sess.dtls_p256_cert_priv), 0)
+    assert_equal(len(z_sess.dtls_p256_eph_priv), 0)
+    assert_equal(len(z_sess.dtls_x25519_priv), 0)
+    assert_equal(len(z_sess.dtls_master_secret), 0)
+    assert_equal(len(z_sess.dtls.ed25519_seed), 0)
+    assert_equal(len(z_sess.dtls_cookie_secret), 0)
+    assert_equal(len(z_sess.ice_pwd), 0)
+    # Construct, populate, move, and destroy a scoped WebRtcTransportSession to exercise __deinit__
+    var scoped_list = List[WebRtcTransportSession]()
+    var tmp_sess = WebRtcTransportSession(is_server=True, use_p256=True)
+    _ = tmp_sess.enable_p256_ecdsa("scoped.flint.local")
+    tmp_sess.dtls_master_secret = List[UInt8](length=48, fill=UInt8(0x7E))
+    scoped_list.append(tmp_sess^)
+    assert_equal(len(scoped_list), 1)
+    scoped_list.clear()
+
+    print("[PASS] Round 11 v34 W3: RFC 6347 §4.1.1 Coalesced Multi-Message DTLS 1.2 Handshake Records + Trailing Garbage / Truncation / DoS Cap Rejection + WebRtcTransportSession.__deinit__ Secret Zeroization")
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -6067,4 +6227,5 @@ def main() raises:
     test_pod3_v25_adversarial_regressions_w3()
     test_r6_v29_p256_ecdh_ecdsa_dtls_and_frag_reassembly()
     test_r10_v33_p256_ct_dtls_hardening_and_bridge_p256()
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25/R6-V29/R10-V33 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v34_coalesced_dtls_records_and_deinit_zeroize()
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F/v20-F/v21-F/POD3/V25/R6-V29/R10-V33/V34 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
