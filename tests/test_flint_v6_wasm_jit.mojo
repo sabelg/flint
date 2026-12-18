@@ -3405,6 +3405,305 @@ def test_leaf_scan_guards_and_liveness() raises:
     print("  [PASS] Weighted sign proof, guard misses and observable search temporaries")
 
 
+def _v35_write_f32_mem(mut mem: List[UInt8], off: Int, v: Float32):
+    var b = List[UInt8](capacity=4)
+    _f32_le(b, v)
+    mem[off] = b[0]
+    mem[off + 1] = b[1]
+    mem[off + 2] = b[2]
+    mem[off + 3] = b[3]
+
+
+def _v35_build_frustum_cull_wasm(pages: Int = 2) -> List[UInt8]:
+    """6-plane AABB frustum cull: 6 i32 locals + 6 f32 locals + coalesced f32.load + cold-exit if."""
+    var w = _wasm_header()
+    _push_sec(w, 1, [UInt8(1), 0x60, 1, WASM_VAL_I32, 1, WASM_VAL_I32])
+    _push_sec(w, 3, [UInt8(1), 0])
+    var ms: List[UInt8] = [1, 0x00]
+    _uleb(ms, pages)
+    _push_sec(w, 5, ms)
+    var es = List[UInt8]()
+    _uleb(es, 1)
+    _push_str(es, "frustum_cull")
+    es.append(0)
+    es.append(0)
+    _push_sec(w, 7, es)
+
+    var ops = List[UInt8]()
+    ops.append(0x41); _sleb32(ops, 128); ops.append(0x21); ops.append(3)  # ptr = 128
+    ops.append(0x02); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x03); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x20); ops.append(1); ops.append(0x20); ops.append(0); ops.append(0x4E)
+    ops.append(0x0D); ops.append(1)
+    for k in range(6):
+        ops.append(0x20); ops.append(3)
+        ops.append(0x2A); ops.append(2); _uleb(ops, k * 4)
+        ops.append(0x21); ops.append(UInt8(6 + k))
+    ops.append(0x41); _sleb32(ops, 1); ops.append(0x21); ops.append(5)
+    ops.append(0x41); _sleb32(ops, 0); ops.append(0x21); ops.append(4)
+    ops.append(0x02); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x03); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x20); ops.append(6)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(0); ops.append(0x94)
+    ops.append(0x20); ops.append(7)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(4); ops.append(0x94); ops.append(0x92)
+    ops.append(0x20); ops.append(8)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(8); ops.append(0x94); ops.append(0x92)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(12); ops.append(0x92)
+    ops.append(0x20); ops.append(9)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(0); ops.append(0x8B); ops.append(0x94); ops.append(0x92)
+    ops.append(0x20); ops.append(10)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(4); ops.append(0x8B); ops.append(0x94); ops.append(0x92)
+    ops.append(0x20); ops.append(11)
+    ops.append(0x20); ops.append(4); ops.append(0x2A); ops.append(2); ops.append(8); ops.append(0x8B); ops.append(0x94); ops.append(0x92)
+    ops.append(0x43); _f32_le(ops, Float32(0.0)); ops.append(0x5D)
+    ops.append(0x04); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x41); _sleb32(ops, 0); ops.append(0x21); ops.append(5)
+    ops.append(0x0C); ops.append(2)
+    ops.append(0x0B)
+    ops.append(0x20); ops.append(4); ops.append(0x41); _sleb32(ops, 16); ops.append(0x6A); ops.append(0x22); ops.append(4)
+    ops.append(0x41); _sleb32(ops, 96); ops.append(0x48); ops.append(0x0D); ops.append(0)
+    ops.append(0x0B)
+    ops.append(0x0B)
+    ops.append(0x20); ops.append(2); ops.append(0x20); ops.append(5); ops.append(0x6A); ops.append(0x21); ops.append(2)
+    ops.append(0x20); ops.append(3); ops.append(0x41); _sleb32(ops, 24); ops.append(0x6A); ops.append(0x21); ops.append(3)
+    ops.append(0x20); ops.append(1); ops.append(0x41); _sleb32(ops, 1); ops.append(0x6A); ops.append(0x21); ops.append(1)
+    ops.append(0x0C); ops.append(0)
+    ops.append(0x0B)
+    ops.append(0x0B)
+    ops.append(0x20); ops.append(2)
+
+    var body = List[UInt8]()
+    _uleb(body, 2)
+    _uleb(body, 5); body.append(WASM_VAL_I32)
+    _uleb(body, 6); body.append(WASM_VAL_F32)
+    for b in ops:
+        body.append(b)
+    body.append(0x0B)
+    var cs = List[UInt8]()
+    _uleb(cs, 1); _uleb(cs, len(body))
+    for b in body:
+        cs.append(b)
+    _push_sec(w, 10, cs)
+    return w^
+
+
+def _v35_build_simd_mat4_wasm(use_v128_load: Bool, out_base: Int = 4096) -> List[UInt8]:
+    """4x4 matrix * N vec4s: 4 i32 locals + 6 v128 locals pinned in NEON regs."""
+    var w = _wasm_header()
+    _push_sec(w, 1, [UInt8(1), 0x60, 1, WASM_VAL_I32, 1, WASM_VAL_I32])
+    _push_sec(w, 3, [UInt8(1), 0])
+    _push_sec(w, 5, [UInt8(1), 0x00, 1])
+    var es = List[UInt8]()
+    _uleb(es, 1)
+    _push_str(es, "simd_mat4_vec4")
+    es.append(0)
+    es.append(0)
+    _push_sec(w, 7, es)
+
+    var ops = List[UInt8]()
+    for k in range(4):
+        ops.append(0x41); _sleb32(ops, 0)
+        _emit_fd(ops, 0); ops.append(4); _uleb(ops, k * 16)
+        ops.append(0x21); ops.append(UInt8(4 + k))
+    ops.append(0x41); _sleb32(ops, 64); ops.append(0x21); ops.append(2)
+    ops.append(0x41); _sleb32(ops, Int32(out_base)); ops.append(0x21); ops.append(3)
+    ops.append(0x02); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x03); ops.append(WASM_BLOCK_VOID)
+    ops.append(0x20); ops.append(1); ops.append(0x20); ops.append(0); ops.append(0x4E)
+    ops.append(0x0D); ops.append(1)
+    if use_v128_load:
+        ops.append(0x20); ops.append(2); _emit_fd(ops, 0); ops.append(4); ops.append(0); ops.append(0x21); ops.append(8)
+        for lane in range(4):
+            ops.append(0x20); ops.append(8); _emit_fd(ops, 31); ops.append(UInt8(lane)); _emit_fd(ops, 19)
+            ops.append(0x20); ops.append(UInt8(4 + lane)); _emit_fd(ops, 230)
+            if lane > 0:
+                _emit_fd(ops, 228)
+    else:
+        for lane in range(4):
+            ops.append(0x20); ops.append(2); ops.append(0x2A); ops.append(2); ops.append(UInt8(lane * 4)); _emit_fd(ops, 19)
+            ops.append(0x20); ops.append(UInt8(4 + lane)); _emit_fd(ops, 230)
+            if lane > 0:
+                _emit_fd(ops, 228)
+    ops.append(0x21); ops.append(9)
+    ops.append(0x20); ops.append(3); ops.append(0x20); ops.append(9); _emit_fd(ops, 11); ops.append(4); ops.append(0)
+    ops.append(0x20); ops.append(2); ops.append(0x41); _sleb32(ops, 16); ops.append(0x6A); ops.append(0x21); ops.append(2)
+    ops.append(0x20); ops.append(3); ops.append(0x41); _sleb32(ops, 16); ops.append(0x6A); ops.append(0x21); ops.append(3)
+    ops.append(0x20); ops.append(1); ops.append(0x41); _sleb32(ops, 1); ops.append(0x6A); ops.append(0x21); ops.append(1)
+    ops.append(0x0C); ops.append(0)
+    ops.append(0x0B)
+    ops.append(0x0B)
+    ops.append(0x20); ops.append(1)
+
+    var body = List[UInt8]()
+    _uleb(body, 2)
+    _uleb(body, 3); body.append(WASM_VAL_I32)
+    _uleb(body, 6); body.append(WASM_VAL_V128)
+    for b in ops:
+        body.append(b)
+    body.append(0x0B)
+    var cs = List[UInt8]()
+    _uleb(cs, 1); _uleb(cs, len(body))
+    for b in body:
+        cs.append(b)
+    _push_sec(w, 10, cs)
+    return w^
+
+
+def _v35_diff_with_mem(
+    wasm: List[UInt8],
+    name: String,
+    args: List[WasmVal],
+    init_kind: Int,
+    init_count: Int,
+    fuel_cap: Int = 5_000_000,
+) raises -> Int:
+    var vm_i = ModSandboxVm(ModManifest("v35_i", "1", MOD_CAP_ALL, fuel_limit=5_000_000, max_memory_pages=4))
+    vm_i.enable_jit = False
+    vm_i.load_wasm(wasm, allow_unsigned=True)
+    var vm_j = ModSandboxVm(ModManifest("v35_j", "1", MOD_CAP_ALL, fuel_limit=5_000_000, max_memory_pages=4))
+    vm_j.enable_jit = True
+    vm_j.load_wasm(wasm, allow_unsigned=True)
+    if init_kind == 1:
+        var planes: List[Float32] = [
+             1.0,  0.0,  0.0, 50.0,
+            -1.0,  0.0,  0.0, 50.0,
+             0.0,  1.0,  0.0, 50.0,
+             0.0, -1.0,  0.0, 50.0,
+             0.0,  0.0,  1.0, 50.0,
+             0.0,  0.0, -1.0, 50.0,
+        ]
+        for k in range(len(planes)):
+            _v35_write_f32_mem(vm_i.memory, k * 4, planes[k])
+            _v35_write_f32_mem(vm_j.memory, k * 4, planes[k])
+        for k in range(init_count):
+            var off = 128 + k * 24
+            var x = Float32((k % 128) - 64)
+            var y = Float32(((k // 128) % 64) - 32)
+            var z = Float32(((k * 7) % 100) - 50)
+            for vm_idx in range(2):
+                if vm_idx == 0:
+                    _v35_write_f32_mem(vm_i.memory, off + 0, x)
+                    _v35_write_f32_mem(vm_i.memory, off + 4, y)
+                    _v35_write_f32_mem(vm_i.memory, off + 8, z)
+                    _v35_write_f32_mem(vm_i.memory, off + 12, 1.5)
+                    _v35_write_f32_mem(vm_i.memory, off + 16, 1.5)
+                    _v35_write_f32_mem(vm_i.memory, off + 20, 1.5)
+                else:
+                    _v35_write_f32_mem(vm_j.memory, off + 0, x)
+                    _v35_write_f32_mem(vm_j.memory, off + 4, y)
+                    _v35_write_f32_mem(vm_j.memory, off + 8, z)
+                    _v35_write_f32_mem(vm_j.memory, off + 12, 1.5)
+                    _v35_write_f32_mem(vm_j.memory, off + 16, 1.5)
+                    _v35_write_f32_mem(vm_j.memory, off + 20, 1.5)
+    elif init_kind == 2:
+        for k in range(16):
+            var v = Float32(k + 1) * Float32(0.125)
+            _v35_write_f32_mem(vm_i.memory, k * 4, v)
+            _v35_write_f32_mem(vm_j.memory, k * 4, v)
+        for k in range(init_count):
+            var off = 64 + k * 16
+            var v0 = Float32(k) * Float32(0.01)
+            var v1 = Float32(k % 17) * Float32(0.25)
+            var v2 = Float32(-1.0) + Float32(k % 11) * Float32(0.1)
+            var v3 = Float32(1.0)
+            _v35_write_f32_mem(vm_i.memory, off + 0, v0)
+            _v35_write_f32_mem(vm_i.memory, off + 4, v1)
+            _v35_write_f32_mem(vm_i.memory, off + 8, v2)
+            _v35_write_f32_mem(vm_i.memory, off + 12, v3)
+            _v35_write_f32_mem(vm_j.memory, off + 0, v0)
+            _v35_write_f32_mem(vm_j.memory, off + 4, v1)
+            _v35_write_f32_mem(vm_j.memory, off + 8, v2)
+            _v35_write_f32_mem(vm_j.memory, off + 12, v3)
+    var ti = vm_i.call_export(name, args, call_fuel_cap=fuel_cap)
+    var tj = vm_j.call_export(name, args, call_fuel_cap=fuel_cap)
+    assert_equal(tj, ti)
+    assert_equal(vm_j.last_fuel_used, vm_i.last_fuel_used)
+    if wasm_jit_host_supported():
+        assert_equal(vm_j.jit_fallback_calls, 0)
+    if ti == TRAP_NONE:
+        assert_equal(len(vm_j.last_results), len(vm_i.last_results))
+        for k in range(len(vm_i.last_results)):
+            assert_equal(vm_j.last_results[k].bits, vm_i.last_results[k].bits)
+            assert_equal(vm_j.last_results[k].hi_bits, vm_i.last_results[k].hi_bits)
+    assert_equal(len(vm_j.memory), len(vm_i.memory))
+    for bi in range(len(vm_i.memory)):
+        if vm_j.memory[bi] != vm_i.memory[bi]:
+            raise Error("v35 diff memory mismatch at offset " + String(bi))
+    return tj
+
+
+def test_17_v35_arm64_tier3_neon_pinning_frustum_cull_and_simd_mat4() raises:
+    # (a) frustum_cull(256): pinned 6 i32 + 6 f32 locals, coalesced f32.load + load reuse + FCMP #0.0 + cold-exit if
+    var fc_w = _v35_build_frustum_cull_wasm(pages=1)
+    assert_equal(_v35_diff_with_mem(fc_w, "frustum_cull", [WasmVal.i32(256)], 1, 256), TRAP_NONE)
+    # Tight fuel sweep across first AABB + inner plane loop (0..120)
+    for cap in range(121):
+        _ = _v35_diff_with_mem(fc_w, "frustum_cull", [WasmVal.i32(4)], 1, 4, fuel_cap=cap)
+    # Exact OOB reconstruction inside coalesced 6-load AABB group (1 page = 65536B -> 2726 AABBs OOB!)
+    assert_equal(_v35_diff_with_mem(fc_w, "frustum_cull", [WasmVal.i32(2730)], 1, 256), TRAP_MEMORY_OOB)
+
+    # (b) simd_mat4_vec4 (both f32.load+splat AND v128.load+extract_lane+splat):
+    #     pinned 4 i32 + 6 v128 locals in NEON regs, zero-vstack NEON register stack, v128.store
+    var sm_f32 = _v35_build_simd_mat4_wasm(False, out_base=4096)
+    var sm_v128 = _v35_build_simd_mat4_wasm(True, out_base=4096)
+    assert_equal(_v35_diff_with_mem(sm_f32, "simd_mat4_vec4", [WasmVal.i32(128)], 2, 128), TRAP_NONE)
+    assert_equal(_v35_diff_with_mem(sm_v128, "simd_mat4_vec4", [WasmVal.i32(128)], 2, 128), TRAP_NONE)
+    # Tight fuel sweep across matrix column loads + vec4 multiply + v128.store (0..120)
+    for cap in range(121):
+        _ = _v35_diff_with_mem(sm_f32, "simd_mat4_vec4", [WasmVal.i32(2)], 2, 2, fuel_cap=cap)
+        _ = _v35_diff_with_mem(sm_v128, "simd_mat4_vec4", [WasmVal.i32(2)], 2, 2, fuel_cap=cap)
+    # OOB v128.store trap parity (out_base=65504 -> 2nd vec4 at 65520 ok, 3rd at 65536 OOB!)
+    var sm_oob = _v35_build_simd_mat4_wasm(True, out_base=65504)
+    assert_equal(_v35_diff_with_mem(sm_oob, "simd_mat4_vec4", [WasmVal.i32(3)], 2, 4), TRAP_MEMORY_OOB)
+
+    # (c) Counted i32 accumulator 4x unroller edge cases & exact fuel parity
+    var sum_w = _build_sum_loop_wasm()
+    for n in [-5, 0, 1, 2, 3, 4, 5, 7, 8, 9, 1000]:
+        var rs = _run_diff(sum_w, "sum_n", [WasmVal.i32(Int32(n))], fuel=500_000)
+        assert_equal(rs[0], TRAP_NONE)
+    for cap in range(81):
+        _ = _run_diff(sum_w, "sum_n", [WasmVal.i32(5)], fuel=cap)
+
+    # (d) High-local-count v128 pinning + alias snapshot + v128 block br unwind + large-offset i32.store
+    var stress_ops = List[UInt8]()
+    # param 0: v128 (a), param 1: i32 (flag); locals 2..13: 12 v128 locals!
+    # Store 0x12345678 at mem[5000] (large offset > 4088 exercising _R3 scratch!)
+    stress_ops.append(0x41); _sleb32(stress_ops, 0)
+    stress_ops.append(0x41); _sleb32(stress_ops, 0x12345678)
+    stress_ops.append(0x36); stress_ops.append(2); _uleb(stress_ops, 5000)
+    # Populate locals 2..13 with distinct derived v128 values & test alias preservation across tee/set
+    stress_ops.append(0x20); stress_ops.append(0); stress_ops.append(0x21); stress_ops.append(2)
+    for li in range(3, 14):
+        stress_ops.append(0x20); stress_ops.append(UInt8(li - 1))
+        stress_ops.append(0x20); stress_ops.append(0)
+        _emit_fd(stress_ops, 228)  # f32x4.add
+        stress_ops.append(0x21); stress_ops.append(UInt8(li))
+    # Push local 2 (aliased!), overwrite local 2 via local.set, then add old value + new local 13!
+    stress_ops.append(0x20); stress_ops.append(2)
+    stress_ops.append(0x20); stress_ops.append(13); stress_ops.append(0x21); stress_ops.append(2)
+    stress_ops.append(0x20); stress_ops.append(2)
+    _emit_fd(stress_ops, 228)  # old_l2 + new_l2
+    # Test v128 block result with extra stack value unwound on `br 0` (arity=2 unwind!)
+    stress_ops.append(0x02); stress_ops.append(WASM_VAL_V128)
+    stress_ops.append(0x41); _sleb32(stress_ops, 99)  # extra scalar to unwind!
+    stress_ops.append(0x20); stress_ops.append(12)
+    stress_ops.append(0x20); stress_ops.append(1)
+    stress_ops.append(0x0D); stress_ops.append(0)  # br_if 0 with v128 result + drop scalar 99!
+    stress_ops.append(0x1A)  # drop v128
+    stress_ops.append(0x1A)  # drop 99
+    stress_ops.append(0x20); stress_ops.append(3)
+    stress_ops.append(0x0B)
+    _emit_fd(stress_ops, 228)
+    var stress_w = _make_simd_fn_mod(
+        "v35_stress", [WASM_VAL_V128, WASM_VAL_I32], [WASM_VAL_V128], 12, stress_ops, has_mem=True
+    )
+    var va = WasmVal.v128(UInt64(0x400000003F800000), UInt64(0x4080000040400000))  # [1.0, 2.0, 3.0, 4.0]
+    assert_equal(_run_diff(stress_w, "v35_stress", [va, WasmVal.i32(1)])[0], TRAP_NONE)
+    assert_equal(_run_diff(stress_w, "v35_stress", [va, WasmVal.i32(0)])[0], TRAP_NONE)
+    print("  [PASS] (17) v35 ARM64 Tier-3: NEON/FP pinning, frustum_cull, simd_mat4_vec4, 4x unroll & exact fuel/OOB parity")
+
+
 def main() raises:
     print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0/3.0 W^X JIT Suite")
     test_1_control_flow_recursion_and_globals()
@@ -3441,4 +3740,5 @@ def main() raises:
     test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64()
     test_15_r10_v33_zero_p0_hardening_regressions()
     test_16_v34_tier2_jit_x86_br_table_regcache_and_simd_v128()
-    print("[Flint v6] All 34 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
+    test_17_v35_arm64_tier3_neon_pinning_frustum_cull_and_simd_mat4()
+    print("[Flint v6] All 35 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
