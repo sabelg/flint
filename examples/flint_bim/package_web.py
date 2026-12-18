@@ -31,7 +31,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "tools").mkdir(parents=True, exist_ok=True)
 
-    for f in ("index.html", "bim_io.js", "flint_bim.wasm"):
+    for f in ("index.html", "bim_io.js", "bim_ids_cad.js", "flint_bim.wasm"):
         src = SRC_DIR / f
         if not src.is_file():
             raise FileNotFoundError(f"Missing {src}. Run `python3 examples/flint_bim/build_wasm.py --simd128` first.")

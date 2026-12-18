@@ -3,13 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Flint BIM Studio · 3D OpenBIM in Pure-Mojo WASM + WebGPU</title>
+  <title>Flint BIM Studio v2 · Pure-Mojo WASM + WebGPU OpenBIM</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d121a'/%3E%3Cpath d='M7 22V10l9-4 9 4v12l-9 4-9-4z' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M16 6v20M7 10l9 4 9-4' stroke='%23f59e0b' stroke-width='1.5' fill='none'/%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #0b0f17;
-      --panel: rgba(13, 18, 28, 0.88);
-      --panel-solid: #101623;
+      --panel: rgba(13, 18, 28, 0.90);
       --card: rgba(255, 255, 255, 0.04);
       --border: rgba(148, 163, 184, 0.18);
       --accent: #38bdf8;
@@ -33,138 +32,169 @@
     #gpu-canvas.measure-mode { cursor: crosshair; }
     #hud-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 6; }
 
-    /* Top Studio Toolbar */
+    /* Single-Row Compact Top Studio Toolbar */
     .topbar {
-      position: absolute; top: 10px; left: 10px; right: 10px; z-index: 15;
+      position: absolute; top: 8px; left: 8px; right: 8px; z-index: 15;
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
-      padding: 6px 10px; border-radius: 12px;
+      padding: 5px 9px; border-radius: 11px;
       background: var(--panel); border: 1px solid var(--border);
-      backdrop-filter: blur(14px); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
-      flex-wrap: nowrap; overflow-x: auto;
+      backdrop-filter: blur(14px); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+      flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
     }
-    .brand { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .topbar::-webkit-scrollbar { display: none; }
+    .brand { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
     .brand-mark {
-      width: 26px; height: 26px; border-radius: 7px;
+      width: 24px; height: 24px; border-radius: 6px;
       background: linear-gradient(135deg, #0284c7, #38bdf8);
       display: flex; align-items: center; justify-content: center;
-      font-weight: 800; font-size: 11px; color: #04101a; font-family: var(--mono);
+      font-weight: 800; font-size: 10px; color: #04101a; font-family: var(--mono);
     }
-    .brand-title { font-weight: 700; font-size: 12px; letter-spacing: 0.01em; white-space: nowrap; }
+    .brand-title { font-weight: 700; font-size: 11.5px; white-space: nowrap; }
     .telemetry {
       font-family: var(--mono); font-size: 9.5px; color: #cbd5e1; white-space: nowrap;
-      padding: 3px 7px; border-radius: 6px;
+      padding: 2px 6px; border-radius: 5px;
       background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.25);
     }
     .telemetry b { color: var(--accent); }
     .tool-group { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; flex-shrink: 0; }
-    .sep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
+    .sep { width: 1px; height: 16px; background: var(--border); margin: 0 2px; }
     .btn {
       cursor: pointer; border: 1px solid transparent; background: rgba(255, 255, 255, 0.05);
-      color: var(--text); padding: 4px 7px; border-radius: 6px; font-size: 10.5px; font-weight: 500;
+      color: var(--text); padding: 4px 6.5px; border-radius: 6px; font-size: 10px; font-weight: 500;
       display: inline-flex; align-items: center; gap: 4px; transition: 0.14s; white-space: nowrap;
     }
     .btn:hover { background: rgba(255, 255, 255, 0.12); border-color: rgba(255,255,255,0.14); }
     .btn.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #e0f2fe; }
-    .btn.warn { background: rgba(239, 68, 68, 0.20); border-color: rgba(239, 68, 68, 0.65); color: #fecaca; }
+    .btn.green { background: rgba(16, 185, 129, 0.20); border-color: rgba(16, 185, 129, 0.65); color: #a7f3d0; }
     .btn.primary { background: var(--accent); color: #04131f; font-weight: 700; }
     .btn.primary:hover { background: #7dd3fc; }
     select.btn { background: #162033; color: var(--text); border-color: var(--border); outline: none; }
 
     /* Left & Right Docked Inspector Panels */
     .side-panel {
-      position: absolute; top: 62px; bottom: 68px; z-index: 12;
-      width: 288px; display: flex; flex-direction: column;
-      border-radius: 12px; background: var(--panel); border: 1px solid var(--border);
+      position: absolute; top: 52px; bottom: 58px; z-index: 12;
+      width: 286px; display: flex; flex-direction: column;
+      border-radius: 11px; background: var(--panel); border: 1px solid var(--border);
       backdrop-filter: blur(14px); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
       overflow: hidden;
     }
-    .side-left { left: 10px; }
-    .side-right { right: 10px; width: 296px; }
-    .tabs { display: flex; border-bottom: 1px solid var(--border); background: rgba(0, 0, 0, 0.22); }
+    .side-left { left: 8px; }
+    .side-right { right: 8px; width: 294px; }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: rgba(0, 0, 0, 0.24); }
     .tab {
       flex: 1; cursor: pointer; border: none; background: transparent; color: var(--muted);
-      padding: 9px 6px; font-size: 11px; font-weight: 600; border-bottom: 2px solid transparent;
-      display: flex; align-items: center; justify-content: center; gap: 5px;
+      padding: 8px 4px; font-size: 10.5px; font-weight: 600; border-bottom: 2px solid transparent;
+      display: flex; align-items: center; justify-content: center; gap: 4px;
     }
     .tab.active { color: var(--accent); border-bottom-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
     .badge {
-      font-family: var(--mono); font-size: 9px; padding: 1px 5px; border-radius: 99px;
-      background: rgba(239, 68, 68, 0.85); color: #fff; font-weight: 700;
+      font-family: var(--mono); font-size: 9px; padding: 1px 4.5px; border-radius: 99px;
+      background: rgba(239, 68, 68, 0.88); color: #fff; font-weight: 700;
     }
-    .panel-body { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+    .badge.ok { background: rgba(16, 185, 129, 0.88); color: #031f16; }
+    .panel-body { flex: 1; overflow-y: auto; padding: 9px; display: flex; flex-direction: column; gap: 9px; }
     .sec-title {
-      font-size: 10px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted);
+      font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted);
       font-weight: 700; display: flex; align-items: center; justify-content: space-between;
     }
-    .chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
     .chip {
-      cursor: pointer; font-size: 10px; padding: 4px 8px; border-radius: 99px;
+      cursor: pointer; font-size: 9.5px; padding: 3.5px 7px; border-radius: 99px;
       border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted);
-      display: inline-flex; align-items: center; gap: 5px;
+      display: inline-flex; align-items: center; gap: 4px;
     }
-    .chip .dot { width: 7px; height: 7px; border-radius: 50%; }
+    .chip .dot { width: 6px; height: 6px; border-radius: 50%; }
     .chip.on { color: var(--text); border-color: rgba(255,255,255,0.32); background: rgba(255,255,255,0.10); }
 
     .tree-row {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
-      padding: 6px 8px; border-radius: 7px; background: var(--card); border: 1px solid transparent;
-      cursor: pointer; margin-bottom: 4px;
+      padding: 5px 7px; border-radius: 6px; background: var(--card); border: 1px solid transparent;
+      cursor: pointer; margin-bottom: 3px; font-size: 11px;
     }
     .tree-row:hover { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.08); }
     .tree-row.selected { border-color: var(--accent); background: rgba(56, 189, 248, 0.18); }
-    .eye-btn {
-      cursor: pointer; border: none; background: transparent; color: var(--text); font-size: 12px; padding: 2px 4px;
-    }
-    .eye-btn.off { opacity: 0.32; }
+    .eye-btn { cursor: pointer; border: none; background: transparent; color: var(--text); font-size: 11px; padding: 1px 3px; }
+    .eye-btn.off { opacity: 0.30; }
 
     .clash-card {
-      cursor: pointer; padding: 8px 9px; border-radius: 8px;
+      cursor: pointer; padding: 7px 8px; border-radius: 8px;
       background: rgba(239, 68, 68, 0.10); border: 1px solid rgba(239, 68, 68, 0.34);
       display: flex; flex-direction: column; gap: 3px; transition: 0.14s;
     }
     .clash-card.soft { background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.36); }
-    .clash-card:hover { transform: translateX(2px); border-color: #fff; }
-    .clash-card.active { border-color: #fff; box-shadow: 0 0 0 1px rgba(255,255,255,0.5); }
-    .clash-hdr { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 11px; }
-    .clash-tag { font-family: var(--mono); font-size: 9px; padding: 1px 5px; border-radius: 4px; background: var(--red); color: #fff; }
+    .clash-card:hover { border-color: #fff; }
+    .clash-card.active { border-color: #fff; box-shadow: 0 0 0 1px rgba(255,255,255,0.45); }
+    .clash-hdr { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 10.5px; }
+    .clash-tag { font-family: var(--mono); font-size: 8.5px; padding: 1px 4.5px; border-radius: 4px; background: var(--red); color: #fff; }
     .clash-card.soft .clash-tag { background: var(--amber); color: #1a1204; }
 
-    .qto-kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-    .kpi-box { padding: 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); }
-    .kpi-box span { display: block; font-size: 9px; color: var(--muted); text-transform: uppercase; }
-    .kpi-box strong { font-family: var(--mono); font-size: 13px; color: var(--accent); }
-    .qto-table { width: 100%; border-collapse: collapse; font-size: 10px; font-family: var(--mono); }
-    .qto-table th { text-align: left; color: var(--muted); padding: 4px; border-bottom: 1px solid var(--border); }
-    .qto-table td { padding: 4px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .ids-card {
+      cursor: pointer; padding: 7px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .ids-card:hover { border-color: var(--accent); }
+    .ids-bar { height: 4px; border-radius: 99px; background: rgba(239,68,68,0.45); overflow: hidden; }
+    .ids-bar-fill { height: 100%; background: var(--green); }
 
-    /* Query Input & Section Sliders */
+    .qto-kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .kpi-box { padding: 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--border); }
+    .kpi-box span { display: block; font-size: 8.5px; color: var(--muted); text-transform: uppercase; }
+    .kpi-box strong { font-family: var(--mono); font-size: 12.5px; color: var(--accent); }
+    .kpi-box strong.green { color: var(--green); }
+    .qto-table { width: 100%; border-collapse: collapse; font-size: 9.5px; font-family: var(--mono); }
+    .qto-table th { text-align: left; color: var(--muted); padding: 3.5px; border-bottom: 1px solid var(--border); }
+    .qto-table td { padding: 3.5px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+
+    .scen-btn {
+      cursor: pointer; width: 100%; text-align: left; padding: 6.5px 8px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      display: flex; justify-content: space-between; align-items: center; font-size: 10.5px;
+    }
+    .scen-btn.active { border-color: var(--green); background: rgba(16, 185, 129, 0.14); }
+
     .query-box {
-      width: 100%; padding: 7px 9px; border-radius: 8px; font-size: 11px;
-      background: rgba(6, 10, 18, 0.82); border: 1px solid var(--border); color: var(--text);
+      width: 100%; padding: 6px 8px; border-radius: 7px; font-size: 11px;
+      background: rgba(6, 10, 18, 0.84); border: 1px solid var(--border); color: var(--text);
       outline: none; user-select: text; -webkit-user-select: text;
     }
     .query-box:focus { border-color: var(--accent); }
-    .slider-row { display: grid; grid-template-columns: 46px 1fr 38px; align-items: center; gap: 6px; font-size: 10px; font-family: var(--mono); }
+    .slider-row { display: grid; grid-template-columns: 44px 1fr 38px; align-items: center; gap: 5px; font-size: 9.5px; font-family: var(--mono); }
     .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); }
-    .prop-grid { display: grid; grid-template-columns: 96px 1fr; gap: 4px 8px; font-size: 11px; }
+    .prop-grid { display: grid; grid-template-columns: 88px 1fr; gap: 3px 7px; font-size: 10.5px; }
     .prop-k { color: var(--muted); }
-    .prop-v { color: var(--text); font-family: var(--mono); font-size: 10.5px; word-break: break-all; }
+    .prop-v { color: var(--text); font-family: var(--mono); font-size: 10px; word-break: break-all; }
 
     /* Bottom 4D Schedule Dock */
     .bottom-bar {
-      position: absolute; bottom: 10px; left: 10px; right: 10px; z-index: 14;
-      display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-radius: 12px;
+      position: absolute; bottom: 8px; left: 8px; right: 8px; z-index: 14;
+      display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 11px;
       background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(14px);
     }
-    .phase-pill {
-      font-family: var(--mono); font-size: 11px; color: var(--amber); font-weight: 700; min-width: 170px;
-    }
+    .phase-pill { font-family: var(--mono); font-size: 10.5px; color: var(--amber); font-weight: 700; min-width: 168px; }
     #slider-4d { flex: 1; accent-color: var(--amber); }
 
-    /* Drop Zone & Progress Overlay */
+    /* 2D Architectural Sheet Preview Modal */
+    #sheet-modal {
+      display: none; position: absolute; inset: 0; z-index: 50;
+      background: rgba(6, 10, 18, 0.84); backdrop-filter: blur(8px);
+      align-items: center; justify-content: center; padding: 24px;
+    }
+    #sheet-modal.open { display: flex; }
+    .sheet-dialog {
+      width: min(980px, 94vw); max-height: 90vh; border-radius: 14px;
+      background: #0f172a; border: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+    }
+    .sheet-hdr {
+      display: flex; align-items: center; justify-content: space-between; padding: 10px 14px;
+      border-bottom: 1px solid var(--border); background: #0b1120;
+    }
+    #sheet-preview { flex: 1; overflow: auto; padding: 12px; background: #1e293b; display: flex; justify-content: center; }
+    #sheet-preview svg { width: 100%; height: auto; max-height: 70vh; border-radius: 6px; }
+
     #drop-overlay {
       display: none; position: absolute; inset: 0; z-index: 40;
-      background: rgba(8, 16, 28, 0.86); border: 3px dashed var(--accent);
+      background: rgba(8, 16, 28, 0.88); border: 3px dashed var(--accent);
       align-items: center; justify-content: center; flex-direction: column; gap: 10px;
       font-size: 18px; font-weight: 700; color: var(--accent);
     }
@@ -179,12 +209,8 @@
     .stream-bar { width: 260px; height: 5px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
     .stream-fill { width: 10%; height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.14s; }
 
-    @media (max-width: 960px) {
-      .side-left, .side-right { width: 230px; }
-    }
-    @media (max-width: 720px) {
-      .side-left, .side-right { display: none; }
-    }
+    @media (max-width: 960px) { .side-left, .side-right { width: 226px; } }
+    @media (max-width: 720px) { .side-left, .side-right { display: none; } }
   </style>
 </head>
 <body>
@@ -192,121 +218,161 @@
     <canvas id="gpu-canvas"></canvas>
     <svg id="hud-svg"></svg>
 
-    <!-- Top Studio Toolbar -->
+    <!-- Single-Row Studio Toolbar -->
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark">BIM</div>
-        <div>
-          <div class="brand-title">Flint BIM Studio <span style="color:var(--muted);font-weight:400">· Meridian HQ</span></div>
-        </div>
-        <div class="telemetry" id="telemetry-pill"><b>FLINT v5</b> · Loading Mojo WASM…</div>
+        <div class="brand-title">Flint BIM v2</div>
+        <div class="telemetry" id="telemetry-pill"><b>FLINT v5</b> · Loading…</div>
       </div>
 
       <div class="tool-group">
-        <button class="btn" data-view="iso" title="Isometric 3D View">Iso</button>
-        <button class="btn" data-view="top" title="Top Plan View">Top</button>
-        <button class="btn" data-view="front" title="South Elevation">Front</button>
-        <button class="btn" data-view="right" title="East Elevation">Right</button>
+        <button class="btn" data-view="iso">Iso</button>
+        <button class="btn" data-view="top">Top</button>
+        <button class="btn" data-view="front">Front</button>
+        <button class="btn" data-view="right">Right</button>
         <div class="sep"></div>
-        <button class="btn" id="btn-section" title="Toggle 6-Plane Hardware Section Box (X)">✂ Section</button>
+        <button class="btn" id="btn-section" title="6-Plane Hardware Section Box (X)">✂ Section</button>
         <button class="btn" id="btn-measure" title="3D Point-to-Point Laser Measure (M)">📏 Measure</button>
-        <button class="btn" id="btn-xray" title="Toggle Architectural X-Ray Ghosting">◇ X-Ray</button>
+        <button class="btn" id="btn-xray" title="Architectural X-Ray Ghosting">◇ X-Ray</button>
+        <button class="btn" id="btn-splats" title="Toggle Unified 3D Gaussian Splat Scan-to-BIM Overlay">☁ 3DGS</button>
+        <button class="btn" id="btn-edges" title="Cycle CAD Edges: Off / Shaded+Edges / Hidden-Line Blueprint">✎ Edges</button>
         <select class="btn" id="sel-color" title="Color Visualization Mode">
           <option value="pbr">PBR</option>
           <option value="disc">Discipline</option>
           <option value="storey">Storey</option>
           <option value="clash">Clash Map</option>
+          <option value="ids">IDS Pass/Fail</option>
+          <option value="carbon">6D Carbon</option>
         </select>
         <div class="sep"></div>
-        <button class="btn primary" id="btn-import" title="Open local .ifc / .ifcx / .dxf (Zero server upload!)">⬆ IFC/DXF</button>
-        <input type="file" id="file-input" accept=".ifc,.ifcx,.json,.dxf" style="display:none" />
-        <button class="btn" id="btn-export-qto" title="Download 5D Quantity Takeoff CSV">↓ QTO</button>
-        <button class="btn" id="btn-export-ifcx" title="Download buildingSMART IFC5 (.ifcx) ECS JSON">↓ IFC5</button>
-        <button class="btn" id="btn-export-bcf" title="Download BCF 3.0 Clash Report JSON">↓ BCF</button>
+        <button class="btn green" id="btn-2d-sheet" title="Generate 2D Architectural Cut Plan Sheet (SVG + AutoCAD DXF)">📄 2D Sheet</button>
+        <button class="btn primary" id="btn-import" title="Import .ifc / .ifcx / .dxf / .ids / .splat (Zero server upload!)">⬆ Import</button>
+        <input type="file" id="file-input" accept=".ifc,.ifcx,.json,.dxf,.ids,.xml,.splat" style="display:none" />
+        <button class="btn" id="btn-export-qto" title="Download 5D/6D QTO + Carbon CSV">↓ QTO</button>
+        <button class="btn" id="btn-export-ifcx" title="Download IFC5 (.ifcx) ECS JSON">↓ IFC5</button>
+        <button class="btn" id="btn-export-bcf" title="Download BCF 3.0 Clashes JSON">↓ BCF</button>
       </div>
     </div>
 
-    <!-- Left Panel: Spatial Tree / Clashes / 5D QTO -->
+    <!-- Left Panel: Model / Clashes / IDS / 5D-6D -->
     <div class="side-panel side-left">
       <div class="tabs">
         <button class="tab active" data-tab="tree">Model</button>
-        <button class="tab" data-tab="clashes">Clashes <span class="badge" id="clash-badge">0</span></button>
-        <button class="tab" data-tab="qto">5D QTO</button>
+        <button class="tab" data-tab="clashes">Clash <span class="badge" id="clash-badge">0</span></button>
+        <button class="tab" data-tab="ids">IDS <span class="badge ok" id="ids-badge">0%</span></button>
+        <button class="tab" data-tab="qto">5D/6D</button>
       </div>
+
+      <!-- Tab 1: Spatial Tree & Federation -->
       <div class="panel-body" id="tab-tree">
-        <div class="sec-title">Disciplines <button class="btn" id="btn-disc-all" style="padding:2px 6px;font-size:9px">All</button></div>
+        <div class="sec-title">
+          Disciplines
+          <label style="display:flex;align-items:center;gap:4px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--text);cursor:pointer" title="Append imported files onto current model instead of replacing">
+            <input type="checkbox" id="chk-federate" /> Federate
+          </label>
+        </div>
         <div class="chip-row" id="disc-chips"></div>
-        <div class="sec-title" style="margin-top:4px">Storeys (Spatial Tree)</div>
+        <div class="sec-title" style="margin-top:3px">Storeys (Spatial Tree) <button class="btn" id="btn-disc-all" style="padding:1px 5px;font-size:9px">All</button></div>
         <div id="storey-tree"></div>
-        <div class="sec-title" style="margin-top:4px">Elements <span id="elem-count-lbl" style="font-family:var(--mono);color:var(--accent)">0</span></div>
+        <div class="sec-title" style="margin-top:3px">Elements <span id="elem-count-lbl" style="font-family:var(--mono);color:var(--accent)">0</span></div>
         <div id="elem-list"></div>
       </div>
 
+      <!-- Tab 2: Mojo Clash Engine + 1-Click Auto-Resolve -->
       <div class="panel-body" id="tab-clashes" style="display:none">
-        <div class="sec-title">Mojo WASM Clash Engine <span id="clash-ms" style="font-family:var(--mono);color:var(--green)">0.1 ms</span></div>
+        <div class="sec-title">Mojo Clash Solver <span id="clash-ms" style="font-family:var(--mono);color:var(--green)">0.1 ms</span></div>
         <div class="slider-row">
           <span>Clear.</span>
           <input type="range" id="slider-tol" min="10" max="150" value="50" />
           <span id="tol-val">50mm</span>
         </div>
-        <div style="display:flex;gap:5px">
-          <button class="btn primary" id="btn-run-clash" style="flex:1;justify-content:center">⚡ Run Clash Sweep</button>
-          <button class="btn" id="btn-clash-isolate">Focus</button>
+        <div style="display:flex;gap:4px">
+          <button class="btn primary" id="btn-resolve-all" style="flex:1;justify-content:center" title="Automatically reroute all clashing MEP elements in Mojo WASM">✨ Auto-Resolve All</button>
+          <button class="btn" id="btn-undo-clash" title="Undo last parametric move">↩ Undo</button>
         </div>
-        <div id="clash-list" style="display:flex;flex-direction:column;gap:6px"></div>
+        <div id="fix-banner" style="display:none;padding:6px 8px;border-radius:7px;background:rgba(16,185,129,0.14);border:1px solid var(--green);font-size:10px;color:#a7f3d0"></div>
+        <div id="clash-list" style="display:flex;flex-direction:column;gap:5px"></div>
       </div>
 
+      <!-- Tab 3: buildingSMART IDS 1.0 Compliance Auditor -->
+      <div class="panel-body" id="tab-ids" style="display:none">
+        <div class="sec-title">buildingSMART IDS 1.0 <span id="ids-ms" style="font-family:var(--mono);color:var(--green)">0.2 ms</span></div>
+        <div class="qto-kpi">
+          <div class="kpi-box"><span>Compliance</span><strong id="ids-score" class="green">0%</strong></div>
+          <div class="kpi-box"><span>Failing Checks</span><strong id="ids-fails" style="color:var(--red)">0</strong></div>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn green" id="btn-ids-color" style="flex:1;justify-content:center">🎨 3D Pass/Fail Map</button>
+          <button class="btn" id="btn-ids-export">↓ Audit JSON</button>
+        </div>
+        <div id="ids-list" style="display:flex;flex-direction:column;gap:5px"></div>
+      </div>
+
+      <!-- Tab 4: 5D Cost + 6D Embodied Carbon LCA Simulator -->
       <div class="panel-body" id="tab-qto" style="display:none">
         <div class="qto-kpi">
-          <div class="kpi-box"><span>Total 5D Cost</span><strong id="qto-cost">$0</strong></div>
+          <div class="kpi-box"><span>5D Est. Cost</span><strong id="qto-cost">$0</strong></div>
+          <div class="kpi-box"><span>6D Embodied CO₂</span><strong id="qto-co2" class="green">0 t</strong></div>
+          <div class="kpi-box"><span>CO₂ Intensity</span><strong id="qto-co2m2">0 kg/m²</strong></div>
           <div class="kpi-box"><span>Total Volume</span><strong id="qto-vol">0 m³</strong></div>
-          <div class="kpi-box"><span>Gross Area</span><strong id="qto-area">0 m²</strong></div>
-          <div class="kpi-box"><span>Active Elems</span><strong id="qto-cnt">0</strong></div>
+        </div>
+        <div class="sec-title">6D Decarbonization What-If <span id="co2-delta" style="color:var(--green);font-family:var(--mono)">Baseline</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <button class="scen-btn active" data-scen="0"><span>0 · Baseline Steel + OPC</span><span style="font-family:var(--mono);color:var(--muted)">100%</span></button>
+          <button class="scen-btn" data-scen="1"><span>1 · EAF Recycled + SCM Concrete</span><span style="font-family:var(--mono);color:var(--green)">~-42% CO₂</span></button>
+          <button class="scen-btn" data-scen="2"><span>2 · Hybrid Mass Timber CLT</span><span style="font-family:var(--mono);color:var(--green)">~-68% CO₂</span></button>
         </div>
         <div class="sec-title">By Discipline</div>
         <table class="qto-table">
-          <thead><tr><th>Discipline</th><th>Qty</th><th>Vol m³</th><th>Cost</th></tr></thead>
+          <thead><tr><th>Disc</th><th>Qty</th><th>tCO₂e</th><th>Cost</th></tr></thead>
           <tbody id="qto-tbody"></tbody>
         </table>
       </div>
     </div>
 
-    <!-- Right Panel: NL Query + 6-Plane Section Box + IFC Property Inspector -->
+    <!-- Right Panel: Semantic Query + Section Box + Solar Study + Parametric Property Inspector -->
     <div class="side-panel side-right">
       <div class="panel-body">
         <div class="sec-title">AI / Semantic BIM Query <span id="query-hits" style="color:var(--accent);font-family:var(--mono)"></span></div>
-        <input type="text" class="query-box" id="query-input" placeholder='Try: "clashes", "hvac", "steel", "level 2", "fire 2h"' />
+        <input type="text" class="query-box" id="query-input" placeholder='Try: "clashes", "ids fail", "hvac", "carbon > 4000"' />
 
-        <div class="sec-title" style="margin-top:4px">
+        <div class="sec-title">
           6-Plane Section Box
-          <div style="display:flex;gap:4px">
-            <button class="btn" id="btn-slice-l2" style="padding:2px 6px;font-size:9px">Cut L2</button>
-            <button class="btn" id="btn-sec-reset" style="padding:2px 6px;font-size:9px">Reset</button>
+          <div style="display:flex;gap:3px">
+            <button class="btn" id="btn-slice-l2" style="padding:2px 5px;font-size:9px">Cut L2</button>
+            <button class="btn" id="btn-sec-reset" style="padding:2px 5px;font-size:9px">Reset</button>
           </div>
         </div>
-        <div style="display:flex;flex-direction:column;gap:5px;padding:7px;border-radius:8px;background:var(--card);border:1px solid var(--border)">
-          <div class="slider-row"><span>X Min</span><input type="range" id="sb-minx" min="-12" max="12" step="0.2" value="-12" /><span id="v-minx">-12</span></div>
-          <div class="slider-row"><span>X Max</span><input type="range" id="sb-maxx" min="-12" max="12" step="0.2" value="12" /><span id="v-maxx">12</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div class="slider-row"><span>X Min</span><input type="range" id="sb-minx" min="-14" max="14" step="0.2" value="-14" /><span id="v-minx">-14</span></div>
+          <div class="slider-row"><span>X Max</span><input type="range" id="sb-maxx" min="-14" max="14" step="0.2" value="14" /><span id="v-maxx">14</span></div>
           <div class="slider-row"><span>Y Min</span><input type="range" id="sb-miny" min="-2" max="16" step="0.2" value="-2" /><span id="v-miny">-2</span></div>
           <div class="slider-row"><span>Y Max</span><input type="range" id="sb-maxy" min="-2" max="16" step="0.2" value="16" /><span id="v-maxy">16</span></div>
-          <div class="slider-row"><span>Z Min</span><input type="range" id="sb-minz" min="-9" max="9" step="0.2" value="-9" /><span id="v-minz">-9</span></div>
-          <div class="slider-row"><span>Z Max</span><input type="range" id="sb-maxz" min="-9" max="9" step="0.2" value="9" /><span id="v-maxz">9</span></div>
+          <div class="slider-row"><span>Z Min</span><input type="range" id="sb-minz" min="-10" max="10" step="0.2" value="-10" /><span id="v-minz">-10</span></div>
+          <div class="slider-row"><span>Z Max</span><input type="range" id="sb-maxz" min="-10" max="10" step="0.2" value="10" /><span id="v-maxz">10</span></div>
         </div>
 
-        <div class="sec-title" style="margin-top:4px">
-          IFC Property Inspector
-          <div style="display:flex;gap:4px">
-            <button class="btn" id="btn-focus-sel" style="padding:2px 6px;font-size:9px">Focus</button>
-            <button class="btn" id="btn-clear-sel" style="padding:2px 6px;font-size:9px">Clear</button>
+        <div class="sec-title">Solar Shadow Study <span id="solar-alt" style="font-family:var(--mono);color:var(--amber)">48° Alt</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div class="slider-row"><span>Hour</span><input type="range" id="sol-hour" min="6.5" max="19.5" step="0.25" value="14.5" /><span id="v-hour">14:30</span></div>
+          <div class="slider-row"><span>Day</span><input type="range" id="sol-day" min="1" max="365" step="5" value="172" /><span id="v-day">Jun 21</span></div>
+        </div>
+
+        <div class="sec-title">
+          IFC Inspector & Parametric Edit
+          <div style="display:flex;gap:3px">
+            <button class="btn" id="btn-focus-sel" style="padding:2px 5px;font-size:9px">Focus</button>
+            <button class="btn" id="btn-clear-sel" style="padding:2px 5px;font-size:9px">Clear</button>
           </div>
         </div>
-        <div id="prop-panel" style="padding:8px;border-radius:8px;background:var(--card);border:1px solid var(--border)">
-          <div style="color:var(--muted);font-size:11px">Click any 3D wall, I-beam, HVAC duct, pipe, or clash to inspect its IFC Property Sets & 5D quantities.</div>
+        <div id="prop-panel" style="padding:7px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div style="color:var(--muted);font-size:10.5px">Click any 3D element or clash to inspect IFC Property Sets, 6D Carbon, IDS status & live edit.</div>
         </div>
 
-        <div id="measure-box" style="display:none;padding:8px;border-radius:8px;background:rgba(56,189,248,0.12);border:1px solid var(--accent)">
-          <div class="sec-title" style="color:var(--accent)">3D Laser Measurement <button class="btn" id="btn-clear-meas" style="padding:1px 5px;font-size:9px">Reset</button></div>
-          <div id="measure-readout" style="font-family:var(--mono);font-size:11px;margin-top:5px">Click point A on any 3D surface…</div>
+        <div id="measure-box" style="display:none;padding:7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid var(--accent)">
+          <div class="sec-title" style="color:var(--accent)">3D Laser Measure <button class="btn" id="btn-clear-meas" style="padding:1px 5px;font-size:9px">Reset</button></div>
+          <div id="measure-readout" style="font-family:var(--mono);font-size:10.5px;margin-top:4px">Click point A on any 3D surface…</div>
         </div>
       </div>
     </div>
@@ -316,23 +382,38 @@
       <button class="btn primary" id="btn-play-4d">▶ 4D Play</button>
       <div class="phase-pill" id="phase-label">Week 24 / 24 · Complete</div>
       <input type="range" id="slider-4d" min="1" max="24" value="24" />
-      <span style="color:var(--muted);font-size:10px;white-space:nowrap">Drag: Orbit · Shift/Right-Drag: Pan · Scroll: Zoom · Click: Pick</span>
+      <span style="color:var(--muted);font-size:9.5px;white-space:nowrap">Drag: Orbit · Shift/Right: Pan · Scroll: Zoom · Click: Pick</span>
+    </div>
+
+    <!-- 2D Architectural Cut Sheet Modal -->
+    <div id="sheet-modal">
+      <div class="sheet-dialog">
+        <div class="sheet-hdr">
+          <div style="font-weight:700;font-size:13px;color:var(--accent)">2D Architectural Plan Cut Sheet · Live from 3D Section Box</div>
+          <div style="display:flex;gap:6px">
+            <button class="btn green" id="btn-dl-svg">↓ Download .SVG</button>
+            <button class="btn primary" id="btn-dl-dxf">↓ Download AutoCAD .DXF</button>
+            <button class="btn" id="btn-close-sheet">✕ Close</button>
+          </div>
+        </div>
+        <div id="sheet-preview"></div>
+      </div>
     </div>
 
     <div id="drop-overlay">
-      <div>Drop <code>.ifc</code>, <code>.ifcx</code> (IFC5), or <code>.dxf</code> file</div>
-      <div style="font-size:12px;color:var(--text);font-weight:400">100% client-side Pure-Mojo WASM ingestion — zero server upload</div>
+      <div>Drop <code>.ifc</code>, <code>.ifcx</code>, <code>.dxf</code>, <code>.ids</code>, or <code>.splat</code></div>
+      <div style="font-size:12px;color:var(--text);font-weight:400">100% browser-local Pure-Mojo WASM — zero server upload</div>
     </div>
 
     <div id="stream-overlay">
       <div class="brand-mark" style="width:42px;height:42px;font-size:16px">BIM</div>
-      <div style="font-size:18px;font-weight:700">Flint BIM Studio</div>
+      <div style="font-size:18px;font-weight:700">Flint BIM Studio v2</div>
       <div class="stream-bar"><div class="stream-fill" id="stream-fill"></div></div>
       <div id="stream-lbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Streaming Pure-Mojo WASM…</div>
     </div>
   </div>
 
-  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + OpenBIM Local I/O (zero Three.js!) -->
+  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + OpenBIM I/O + IDS/2D-DXF/3DGS (zero Three.js!) -->
   <script src="/tools/sketch_wasm_math.js"></script>
   <script src="/tools/sketch_stream.js"></script>
   <script src="/tools/sketch_meshlets.js"></script>
@@ -340,20 +421,18 @@
   <script src="/tools/sketch_visbuffer.js"></script>
   <script src="/tools/sketch_webgpu.js"></script>
   <script src="./bim_io.js"></script>
+  <script src="./bim_ids_cad.js"></script>
 
   <script type="module">
     const { IFC_CLASSES, DISCIPLINES, STOREYS, makeGlobalId, parseIfcStepText, parseIfcxJsonText, parseDxfText, exportQtoCsv, exportIfcxJson, exportBcfJson } = globalThis.FlintBimIO;
+    const { parseIdsXml, runIdsAudit, generate2DCutSheet, parseBinarySplat } = globalThis.FlintBimV2;
     const params = new URLSearchParams(location.search);
     const gpuCanvas = document.getElementById("gpu-canvas");
     const hudSvg = document.getElementById("hud-svg");
     const telemetryPill = document.getElementById("telemetry-pill");
 
     const DISC_COLORS = [
-      [0.82, 0.78, 0.72], // Architectural (warm stone/terracotta)
-      [0.34, 0.48, 0.68], // Structural (steel blue)
-      [0.16, 0.66, 0.98], // MEP HVAC (cyan)
-      [0.94, 0.28, 0.26], // MEP Plumbing/Fire (red)
-      [0.72, 0.36, 0.96], // Electrical (purple)
+      [0.82, 0.78, 0.72], [0.34, 0.48, 0.68], [0.16, 0.66, 0.98], [0.94, 0.28, 0.26], [0.72, 0.36, 0.96],
     ];
     const DISC_HEX = ["#e2c799", "#60a5fa", "#38bdf8", "#f87171", "#c084fc"];
     const STOREY_COLORS = [
@@ -376,7 +455,6 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     }
 
-    // Infinite Anti-Aliased Metric CAD Ground Grid WGSL (fwidth sub-pixel 1m/5m grid + X/Z axes!)
     const CAD_GRID_WGSL = `
 fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
   var o: FlintSurfaceOut;
@@ -404,6 +482,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
     async function boot() {
       const t0 = performance.now();
       const force2D = params.get("fallback") === "2d";
+      const stressCount = Math.max(0, Math.min(20000, parseInt(params.get("stress") || "0", 10) || 0));
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       gpuCanvas.width = Math.round((window.innerWidth || 1280) * dpr);
       gpuCanvas.height = Math.round((window.innerHeight || 720) * dpr);
@@ -418,17 +497,17 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         },
       });
 
-      let W = null, mem = null, statePtr = 0, wasmKb = 24, renderer = null;
+      let W = null, mem = null, statePtr = 0, wasmKb = 33, renderer = null;
       stream.add({
         id: "wasm",
-        label: "Streaming Pure-Mojo BIM WASM core…",
+        label: "Streaming Pure-Mojo BIM v2 WASM core…",
         priority: 0,
         weight: 3,
         run: async () => {
-          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm", {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=2", {
             env: globalThis.flintWasmMathImports(),
           });
-          wasmKb = Math.round((loaded.byteLength || 25000) / 1024);
+          wasmKb = Math.round((loaded.byteLength || 33800) / 1024);
           W = loaded.instance.exports;
           mem = W.memory;
           const hb = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
@@ -444,7 +523,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
 
       stream.add({
         id: "gpu",
-        label: "Initializing Flint WebGPU v37 (Section Box + GTAO + X-Ray)…",
+        label: "Initializing Flint WebGPU v37 (Section Box + Edges + 3DGS + GTAO)…",
         priority: 0,
         weight: 3,
         run: async () => {
@@ -454,6 +533,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
                 preferredBackend: "webgpu",
                 profile: true,
                 shadowCache: false,
+                initialTransforms: Math.max(8192, stressCount + 2048),
               });
             } catch (_e) {
               renderer = null;
@@ -468,7 +548,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
 
       stream.add({
         id: "textures",
-        label: "Synthesizing 4 procedural architectural PBR maps in Mojo…",
+        label: "Synthesizing architectural PBR maps in Mojo…",
         priority: 1,
         weight: 2,
         run: async () => {
@@ -489,32 +569,43 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       let modelName = "Flint Meridian HQ";
       let elements = [];
       let clashes = [];
+      let idsAudit = { scorePct: 100, rules: [], elemStatus: new Int32Array(0), elemReasons: [], computeMs: 0, totalFail: 0 };
+      let customIdsSpecs = null;
       let clashComputeMs = 0;
       let geometry = [];
       let totalTris = 0;
       let selectedIdx = -1;
       let activeClashIdx = -1;
-      let isolatedSet = null; // null or Set<elemIdx>
+      let isolatedSet = null;
       let queryMatchedSet = null;
-      let discMask = 31;      // bits 0..4 all ON
-      let storeyMask = 31;    // bits 0..4 all ON
+      let activeTabName = "tree";
+      let discMask = 31;
+      let storeyMask = 31;
       let maxWeek = 24;
       let play4D = false;
       let colorMode = params.get("mode") || "pbr";
       let xrayGlobal = params.get("xray") === "1";
+      let edgeMode = parseInt(params.get("edges") || "0", 10) || 0; // 0=Off, 1=Shaded+Edges, 2=Blueprint
+      let splatsEnabled = params.get("splats") === "1";
+      let splatCount = 0;
+      let splatData = null;
+      let carbonScenario = parseInt(params.get("carbon") || "0", 10) || 0;
+      let baselineCarbonKg = 1;
       let measureMode = false;
-      let measurePts = [];    // up to 2 points [{x,y,z}]
+      let measurePts = [];
       let clearanceMm = 50;
+      let solarHour = 14.5, solarDay = 172;
+      let lastSheet = null;
+      const undoStack = []; // [{ type: "move", idx, dx, dy, dz } | { type: "fire", idx, prevFire }]
+
       const sectionBox = {
         enabled: params.get("section") === "1",
-        min: [-12, -2, -9],
-        max: [12, params.get("section") === "1" ? 7.6 : 16, 9],
+        min: [-14, -2, -10],
+        max: [14, params.get("section") === "1" ? 7.6 : 16, 10],
         cutPoche: 1.0,
       };
 
       const identityMat = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
-
-      // Build CAD Ground Grid mesh at slot 500
       const gridMesh = {
         source: {
           positions: new Float32Array([-55, -0.02, -55, 55, -0.02, -55, 55, -0.02, 55, -55, -0.02, 55]),
@@ -525,12 +616,87 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         topologyRevision: 1,
         uploadRevision: 1,
       };
+      // Optional 10K-Element Instanced Stress Benchmark (via Flint isInstancedBatch!)
+      let stressMatrices = null;
+      const unitCubeMesh = {
+        source: {
+          positions: new Float32Array([
+            -0.25,0,-0.25, 0.25,0,-0.25, 0.25,0.6,-0.25, -0.25,0.6,-0.25,
+            -0.25,0, 0.25, 0.25,0, 0.25, 0.25,0.6, 0.25, -0.25,0.6, 0.25,
+          ]),
+          normals: new Float32Array([
+            0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+            0,0, 1, 0,0, 1, 0,0, 1, 0,0, 1,
+          ]),
+          uvs: new Float32Array([0,0, 1,0, 1,1, 0,1, 0,0, 1,0, 1,1, 0,1]),
+          indices: new Uint32Array([0,1,2, 0,2,3, 4,6,5, 4,7,6, 0,4,5, 0,5,1, 2,6,7, 2,7,3, 0,3,7, 0,7,4, 1,5,6, 1,6,2]),
+        },
+        topologyRevision: 1,
+        uploadRevision: 1,
+      };
+      if (stressCount > 0) {
+        stressMatrices = new Float32Array(stressCount * 16);
+        const cols = Math.ceil(Math.sqrt(stressCount / 4));
+        for (let i = 0; i < stressCount; i++) {
+          const fl = i % 4;
+          const k = (i / 4) | 0;
+          const gx = (k % cols) - cols * 0.5;
+          const gz = ((k / cols) | 0) - cols * 0.5;
+          const o = i * 16;
+          stressMatrices[o + 0] = 1; stressMatrices[o + 5] = 1; stressMatrices[o + 10] = 1; stressMatrices[o + 15] = 1;
+          stressMatrices[o + 12] = gx * 1.45 + (gx >= 0 ? 12.5 : -12.5);
+          stressMatrices[o + 13] = fl * 3.8 + 0.1;
+          stressMatrices[o + 14] = gz * 1.45;
+        }
+      }
+
+      function rebuildSingleElementMesh(idx) {
+        const buf = mem.buffer;
+        const vc = W.flint_bim_build_mesh(statePtr, idx);
+        const ic = W.flint_bim_mesh_idx_count(statePtr);
+        const posPtr = W.flint_bim_mesh_pos_ptr(statePtr) >>> 0;
+        const nrmPtr = W.flint_bim_mesh_norm_ptr(statePtr) >>> 0;
+        const uvPtr = W.flint_bim_mesh_uv_ptr(statePtr) >>> 0;
+        const idxPtr = W.flint_bim_mesh_idx_ptr(statePtr) >>> 0;
+        const m = {
+          source: {
+            positions: new Float32Array(buf, posPtr, vc * 3).slice(),
+            normals: new Float32Array(buf, nrmPtr, vc * 3).slice(),
+            uvs: new Float32Array(buf, uvPtr, vc * 2).slice(),
+            indices: new Uint32Array(buf, idxPtr, ic).slice(),
+          },
+          topologyRevision: (geometry[idx]?.topologyRevision || 1) + 1,
+          uploadRevision: (geometry[idx]?.uploadRevision || 1) + 1,
+        };
+        geometry[idx] = m;
+        if (renderer) renderer.uploadMesh(idx, m);
+      }
+
+      function refreshElementScalarsFromWasm() {
+        const buf = mem.buffer;
+        const count = W.flint_bim_elem_count(statePtr);
+        const meta = new Int32Array(buf, W.flint_bim_meta_ptr(statePtr) >>> 0, count * 12);
+        const data = new Float32Array(buf, W.flint_bim_data_ptr(statePtr) >>> 0, count * 16);
+        const carb = new Float32Array(buf, W.flint_bim_carbon_ptr(statePtr) >>> 0, count);
+        for (let i = 0; i < count && i < elements.length; i++) {
+          const mo = i * 12, fo = i * 16;
+          const e = elements[i];
+          e.fire = meta[mo + 6];
+          e.clashFlag = meta[mo + 8];
+          e.min = [data[fo + 0], data[fo + 1], data[fo + 2]];
+          e.max = [data[fo + 3], data[fo + 4], data[fo + 5]];
+          e.cost = data[fo + 9];
+          e.rgb = [data[fo + 10], data[fo + 11], data[fo + 12]];
+          e.carbonKg = carb[i];
+        }
+      }
 
       function syncGeometryFromWasm() {
         const buf = mem.buffer;
         const count = W.flint_bim_elem_count(statePtr);
         const meta = new Int32Array(buf, W.flint_bim_meta_ptr(statePtr) >>> 0, count * 12);
         const data = new Float32Array(buf, W.flint_bim_data_ptr(statePtr) >>> 0, count * 16);
+        const carb = new Float32Array(buf, W.flint_bim_carbon_ptr(statePtr) >>> 0, count);
         const posPtr = W.flint_bim_mesh_pos_ptr(statePtr) >>> 0;
         const nrmPtr = W.flint_bim_mesh_norm_ptr(statePtr) >>> 0;
         const uvPtr = W.flint_bim_mesh_uv_ptr(statePtr) >>> 0;
@@ -539,32 +705,19 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         elements = [];
         geometry = [];
         totalTris = 0;
+        baselineCarbonKg = 0;
         for (let i = 0; i < count; i++) {
           const mo = i * 12, fo = i * 16;
-          const el = {
-            idx: i,
-            expressId: meta[mo + 0],
-            globalId: makeGlobalId(meta[mo + 0]),
-            storey: meta[mo + 1],
-            disc: meta[mo + 2],
-            cls: meta[mo + 3],
-            shape: meta[mo + 4],
-            phase: meta[mo + 5],
-            fire: meta[mo + 6],
-            load: meta[mo + 7],
-            clashFlag: meta[mo + 8],
-            min: [data[fo + 0], data[fo + 1], data[fo + 2]],
-            max: [data[fo + 3], data[fo + 4], data[fo + 5]],
-            vol: data[fo + 6],
-            area: data[fo + 7],
-            len: data[fo + 8],
-            cost: data[fo + 9],
-            rgb: [data[fo + 10], data[fo + 11], data[fo + 12]],
-            alpha: data[fo + 13],
-            rough: data[fo + 14],
-            metal: data[fo + 15],
-          };
-          elements.push(el);
+          baselineCarbonKg += carb[i];
+          elements.push({
+            idx: i, expressId: meta[mo + 0], globalId: makeGlobalId(meta[mo + 0]),
+            storey: meta[mo + 1], disc: meta[mo + 2], cls: meta[mo + 3], shape: meta[mo + 4],
+            phase: meta[mo + 5], fire: meta[mo + 6], load: meta[mo + 7], clashFlag: meta[mo + 8],
+            min: [data[fo + 0], data[fo + 1], data[fo + 2]], max: [data[fo + 3], data[fo + 4], data[fo + 5]],
+            vol: data[fo + 6], area: data[fo + 7], len: data[fo + 8], cost: data[fo + 9],
+            rgb: [data[fo + 10], data[fo + 11], data[fo + 12]], alpha: data[fo + 13],
+            rough: data[fo + 14], metal: data[fo + 15], carbonKg: carb[i],
+          });
           const vc = W.flint_bim_build_mesh(statePtr, i);
           const ic = W.flint_bim_mesh_idx_count(statePtr);
           totalTris += Math.floor(ic / 3);
@@ -575,64 +728,135 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
               uvs: new Float32Array(buf, uvPtr, vc * 2).slice(),
               indices: new Uint32Array(buf, idxPtr, ic).slice(),
             },
-            topologyRevision: 1,
-            uploadRevision: 1,
+            topologyRevision: 1, uploadRevision: 1,
           };
           geometry.push(m);
           if (renderer) renderer.uploadMesh(i, m);
         }
-        // Upload CAD Ground Grid mesh right after element meshes
         geometry.push(gridMesh);
         if (renderer) renderer.uploadMesh(count, gridMesh);
-        runClashesNow();
+        if (stressCount > 0) {
+          geometry.push(unitCubeMesh);
+          if (renderer) renderer.uploadMesh(count + 1, unitCubeMesh);
+          totalTris += stressCount * 12;
+        }
+        if (carbonScenario > 0) applyCarbonScenario(carbonScenario);
+        runClashesAndIds();
       }
 
-      function runClashesNow() {
+      function uploadScanSplatsIfNeeded() {
+        if (!renderer) return;
+        if (!splatsEnabled) {
+          renderer.uploadSplats(null, 0, 4, 0);
+          return;
+        }
+        if (!splatData) {
+          splatCount = W.flint_bim_gen_scan_splats(statePtr);
+          const spPtr = W.flint_bim_splat_ptr(statePtr) >>> 0;
+          splatData = new Float32Array(mem.buffer, spPtr, splatCount * 16).slice();
+        }
+        renderer.uploadSplats(splatData, splatCount, 4, 0);
+        const order = new Uint32Array(splatCount);
+        for (let i = 0; i < splatCount; i++) order[i] = i;
+        renderer.setSplatOrder(order, splatCount);
+      }
+
+      function runClashesAndIds() {
         const tc0 = performance.now();
         const cCount = W.flint_bim_run_clashes(statePtr, clearanceMm, maxWeek, discMask, storeyMask);
         clashComputeMs = performance.now() - tc0;
-        const buf = mem.buffer;
-        const meta = new Int32Array(buf, W.flint_bim_meta_ptr(statePtr) >>> 0, elements.length * 12);
-        for (let i = 0; i < elements.length; i++) elements[i].clashFlag = meta[i * 12 + 8];
-        const cBuf = new Float32Array(buf, W.flint_bim_clash_ptr(statePtr) >>> 0, cCount * 8);
+        refreshElementScalarsFromWasm();
+        const cBuf = new Float32Array(mem.buffer, W.flint_bim_clash_ptr(statePtr) >>> 0, cCount * 8);
         clashes = [];
         for (let c = 0; c < cCount; c++) {
           const o = c * 8;
           clashes.push({
-            idx: c,
-            elemA: Math.round(cBuf[o + 0]),
-            elemB: Math.round(cBuf[o + 1]),
-            severity: Math.round(cBuf[o + 2]),
-            cx: cBuf[o + 3], cy: cBuf[o + 4], cz: cBuf[o + 5],
+            idx: c, elemA: Math.round(cBuf[o + 0]), elemB: Math.round(cBuf[o + 1]),
+            severity: Math.round(cBuf[o + 2]), cx: cBuf[o + 3], cy: cBuf[o + 4], cz: cBuf[o + 5],
             overlapM3: cBuf[o + 6], gapMm: cBuf[o + 7],
           });
         }
+        idsAudit = runIdsAudit(elements, customIdsSpecs);
         renderClashUi();
+        renderIdsUi();
         renderQtoUi();
         renderTreeUi();
+        renderPropertyInspector();
       }
 
+      function applyCarbonScenario(sid) {
+        carbonScenario = sid;
+        W.flint_bim_set_carbon_scenario(statePtr, sid);
+        refreshElementScalarsFromWasm();
+        document.querySelectorAll(".scen-btn").forEach((b) => b.classList.toggle("active", parseInt(b.dataset.scen, 10) === sid));
+        idsAudit = runIdsAudit(elements, customIdsSpecs);
+        renderIdsUi();
+        renderQtoUi();
+        renderPropertyInspector();
+      }
+
+      function applyMoveWithUndo(elemIdx, dx, dy, dz) {
+        W.flint_bim_apply_move(statePtr, elemIdx, dx, dy, dz);
+        undoStack.push({ type: "move", idx: elemIdx, dx, dy, dz });
+        rebuildSingleElementMesh(elemIdx);
+        runClashesAndIds();
+      }
+
+      function undoLastEdit() {
+        const op = undoStack.pop();
+        if (!op) return false;
+        if (op.type === "move") {
+          W.flint_bim_apply_move(statePtr, op.idx, -op.dx, -op.dy, -op.dz);
+          rebuildSingleElementMesh(op.idx);
+        } else if (op.type === "fire") {
+          W.flint_bim_set_fire(statePtr, op.idx, op.prevFire);
+        }
+        runClashesAndIds();
+        return true;
+      }
+
+      function resolveClashByIndex(ci) {
+        const status = W.flint_bim_propose_fix(statePtr, ci, clearanceMm, maxWeek, discMask, storeyMask);
+        const fix = new Float32Array(mem.buffer, W.flint_bim_fix_ptr(statePtr) >>> 0, 8);
+        const movable = Math.round(fix[0]);
+        if (status === 0 || movable < 0) return { resolved: false };
+        const dx = fix[1], dy = fix[2], dz = fix[3];
+        applyMoveWithUndo(movable, dx, dy, dz);
+        return { resolved: true, movable, expressId: elements[movable]?.expressId, dx, dy, dz, verifiedZero: fix[4] > 0.5 };
+      }
+
+      function resolveAllClashes() {
+        let fixed = 0;
+        for (let iter = 0; iter < 24 && clashes.length > 0; iter++) {
+          const prevCount = clashes.length;
+          const r = resolveClashByIndex(0);
+          if (!r.resolved || clashes.length >= prevCount) break;
+          fixed++;
+        }
+        const fb = document.getElementById("fix-banner");
+        fb.style.display = "block";
+        fb.textContent = `✓ Mojo Auto-Resolver rerouted ${fixed} MEP elements → ${clashes.length} remaining clashes (Undo available).`;
+        isolatedSet = null; activeClashIdx = -1;
+        return { fixed, remaining: clashes.length };
+      }
+
+      // Sync Initial Model + Optional URL Modes
       syncGeometryFromWasm();
+      if (splatsEnabled) uploadScanSplatsIfNeeded();
       const loadMs = Math.round(performance.now() - t0);
       document.getElementById("stream-overlay").classList.add("done");
-
-      let activeTabName = "tree";
-      document.getElementById("sel-color").value = colorMode;
-      // If URL asks for ?clashes=1 or ?tab=clashes, open clashes tab & highlight!
-      if (params.get("clashes") === "1") {
-        setActiveTab("clashes");
-        colorMode = "clash";
-        document.getElementById("sel-color").value = "clash";
-      }
 
       function setActiveTab(name) {
         activeTabName = name;
         document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-        ["tree", "clashes", "qto"].forEach((k) => {
+        ["tree", "clashes", "ids", "qto"].forEach((k) => {
           document.getElementById(`tab-${k}`).style.display = k === name ? "flex" : "none";
         });
       }
       document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => setActiveTab(t.dataset.tab)));
+      document.getElementById("sel-color").value = colorMode;
+      if (params.get("tab")) setActiveTab(params.get("tab"));
+      if (params.get("clashes") === "1") { setActiveTab("clashes"); colorMode = "clash"; document.getElementById("sel-color").value = "clash"; }
 
       function renderDiscChips() {
         const el = document.getElementById("disc-chips");
@@ -642,11 +866,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const b = document.createElement("button");
           b.className = "chip" + (on ? " on" : "");
           b.innerHTML = `<span class="dot" style="background:${DISC_HEX[d]}"></span>${name.replace("MEP ", "")}`;
-          b.addEventListener("click", () => {
-            discMask ^= (1 << d);
-            renderDiscChips();
-            runClashesNow();
-          });
+          b.addEventListener("click", () => { discMask ^= (1 << d); renderDiscChips(); runClashesAndIds(); });
           el.appendChild(b);
         });
       }
@@ -659,16 +879,9 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const cnt = elements.filter((e) => e.storey === s && e.phase <= maxWeek && ((discMask >> e.disc) & 1)).length;
           const row = document.createElement("div");
           row.className = "tree-row";
-          row.innerHTML = `<span><b>${sname}</b> <span style="color:var(--muted)">(${cnt})</span></span><button class="eye-btn ${on ? "" : "off"}" title="Toggle storey visibility">👁</button>`;
-          row.querySelector(".eye-btn").addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            storeyMask ^= (1 << s);
-            runClashesNow();
-          });
-          row.addEventListener("click", () => {
-            const yMid = s === 0 ? -0.4 : (s - 1) * 4.0 + 2.0;
-            W.flint_bim_fly_to(statePtr, 0, yMid, 0, 0.72, 0.34, 21.0, 0);
-          });
+          row.innerHTML = `<span><b>${sname}</b> <span style="color:var(--muted)">(${cnt})</span></span><button class="eye-btn ${on ? "" : "off"}">👁</button>`;
+          row.querySelector(".eye-btn").addEventListener("click", (ev) => { ev.stopPropagation(); storeyMask ^= (1 << s); runClashesAndIds(); });
+          row.addEventListener("click", () => W.flint_bim_fly_to(statePtr, 0, s === 0 ? -0.4 : (s - 1) * 4.0 + 2.0, 0, 0.72, 0.34, 21.0, 0));
           stEl.appendChild(row);
         });
 
@@ -676,23 +889,25 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         const visible = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
         document.getElementById("elem-count-lbl").textContent = `${visible.length} / ${elements.length}`;
         listEl.innerHTML = "";
-        visible.slice(0, 80).forEach((e) => {
+        visible.slice(0, 70).forEach((e) => {
           const row = document.createElement("div");
           row.className = "tree-row" + (e.idx === selectedIdx ? " selected" : "");
-          const tag = e.clashFlag === 2 ? `<span style="color:var(--red);font-weight:700">●</span>` : e.clashFlag === 1 ? `<span style="color:var(--amber);font-weight:700">●</span>` : `<span style="color:${DISC_HEX[e.disc]}">■</span>`;
-          row.innerHTML = `<span>${tag} ${IFC_CLASSES[e.cls]} <span style="color:var(--muted);font-family:var(--mono)">#${e.expressId}</span></span><span style="font-family:var(--mono);font-size:10px;color:var(--muted)">${STOREYS[e.storey]}</span>`;
+          const tag = e.clashFlag === 2 ? `<span style="color:var(--red)">●</span>` : e.clashFlag === 1 ? `<span style="color:var(--amber)">●</span>` : `<span style="color:${DISC_HEX[e.disc]}">■</span>`;
+          row.innerHTML = `<span>${tag} ${IFC_CLASSES[e.cls]} <span style="color:var(--muted);font-family:var(--mono)">#${e.expressId}</span></span><span style="font-family:var(--mono);font-size:9.5px;color:var(--muted)">${STOREYS[e.storey]}</span>`;
           row.addEventListener("click", () => selectElement(e.idx, true));
           listEl.appendChild(row);
         });
       }
 
       function renderClashUi() {
-        document.getElementById("clash-badge").textContent = String(clashes.length);
+        const badge = document.getElementById("clash-badge");
+        badge.textContent = String(clashes.length);
+        badge.classList.toggle("ok", clashes.length === 0);
         document.getElementById("clash-ms").textContent = `${clashComputeMs.toFixed(2)} ms WASM`;
         const clEl = document.getElementById("clash-list");
         clEl.innerHTML = "";
         if (!clashes.length) {
-          clEl.innerHTML = `<div style="color:var(--green);padding:10px;text-align:center">✓ Zero clashes at ${clearanceMm} mm tolerance!</div>`;
+          clEl.innerHTML = `<div style="color:var(--green);padding:12px;text-align:center;font-weight:600">✓ Zero Clashes at ${clearanceMm} mm!</div>`;
           return;
         }
         clashes.forEach((c, idx) => {
@@ -700,47 +915,83 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           if (!a || !b) return;
           const card = document.createElement("div");
           card.className = `clash-card ${c.severity === 1 ? "soft" : ""} ${idx === activeClashIdx ? "active" : ""}`;
-          const metric = c.severity === 2
-            ? `Overlap ${(c.overlapM3 * 1000).toFixed(1)} L`
-            : `Gap ${c.gapMm.toFixed(1)} mm (<${clearanceMm}mm)`;
+          const metric = c.severity === 2 ? `Overlap ${(c.overlapM3 * 1000).toFixed(1)} L` : `Gap ${c.gapMm.toFixed(1)} mm`;
           card.innerHTML = `
             <div class="clash-hdr">
               <span>Clash #${idx + 1} · ${STOREYS[a.storey]}</span>
               <span class="clash-tag">${c.severity === 2 ? "HARD" : "CLEAR"}</span>
             </div>
-            <div style="font-size:10.5px">${IFC_CLASSES[a.cls]} #${a.expressId} ✕ ${IFC_CLASSES[b.cls]} #${b.expressId}</div>
-            <div style="font-size:10px;color:var(--muted);font-family:var(--mono)">${metric} · (${c.cx.toFixed(1)}, ${c.cy.toFixed(1)}, ${c.cz.toFixed(1)})</div>
-          `;
+            <div style="font-size:10px">${IFC_CLASSES[a.cls]} #${a.expressId} ✕ ${IFC_CLASSES[b.cls]} #${b.expressId}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
+              <span style="font-size:9.5px;color:var(--muted);font-family:var(--mono)">${metric}</span>
+              <button class="btn green btn-fix-one" style="padding:2px 6px;font-size:9px">✨ Fix</button>
+            </div>`;
+          card.querySelector(".btn-fix-one").addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const r = resolveClashByIndex(idx);
+            const fb = document.getElementById("fix-banner");
+            fb.style.display = "block";
+            fb.textContent = r.resolved
+              ? `✓ Rerouted #${r.expressId} by (${r.dx.toFixed(2)}, ${r.dy.toFixed(2)}, ${r.dz.toFixed(2)}) m`
+              : "No collision-free offset found in local envelope.";
+          });
           card.addEventListener("click", () => {
-            activeClashIdx = idx;
-            selectedIdx = c.elemA;
+            activeClashIdx = idx; selectedIdx = c.elemA;
             isolatedSet = new Set([c.elemA, c.elemB]);
             W.flint_bim_fly_to(statePtr, c.cx, c.cy, c.cz, 0.78, 0.34, 8.2, 0);
-            renderClashUi();
-            renderPropertyInspector();
+            renderClashUi(); renderPropertyInspector();
           });
           clEl.appendChild(card);
         });
       }
 
+      function renderIdsUi() {
+        const badge = document.getElementById("ids-badge");
+        badge.textContent = `${idsAudit.scorePct}%`;
+        badge.classList.toggle("ok", idsAudit.totalFail === 0);
+        document.getElementById("ids-score").textContent = `${idsAudit.scorePct}%`;
+        document.getElementById("ids-fails").textContent = String(idsAudit.totalFail);
+        document.getElementById("ids-ms").textContent = `${idsAudit.computeMs} ms`;
+        const el = document.getElementById("ids-list");
+        el.innerHTML = "";
+        idsAudit.rules.forEach((r) => {
+          const card = document.createElement("div");
+          card.className = "ids-card";
+          card.innerHTML = `
+            <div style="display:flex;justify-content:space-between;font-weight:700;font-size:10px">
+              <span>${r.id}</span>
+              <span style="font-family:var(--mono);color:${r.failed ? "var(--red)" : "var(--green)"}">${r.passed}/${r.applicable} (${r.pct}%)</span>
+            </div>
+            <div style="font-size:10px;color:var(--muted)">${r.name}</div>
+            <div class="ids-bar"><div class="ids-bar-fill" style="width:${r.pct}%"></div></div>`;
+          card.addEventListener("click", () => {
+            colorMode = "ids"; document.getElementById("sel-color").value = "ids";
+            isolatedSet = r.failedIds.length ? new Set(r.failedIds) : null;
+            if (r.failedIds.length) selectElement(r.failedIds[0], true);
+          });
+          el.appendChild(card);
+        });
+      }
+
       function renderQtoUi() {
         const active = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
-        let totCost = 0, totVol = 0, totArea = 0;
-        const byDisc = DISCIPLINES.map(() => ({ cnt: 0, vol: 0, cost: 0 }));
+        let totCost = 0, totVol = 0, totArea = 0, totCo2 = 0;
+        const byDisc = DISCIPLINES.map(() => ({ cnt: 0, co2: 0, cost: 0 }));
         for (const e of active) {
-          totCost += e.cost; totVol += e.vol; totArea += e.area;
-          byDisc[e.disc].cnt++; byDisc[e.disc].vol += e.vol; byDisc[e.disc].cost += e.cost;
+          totCost += e.cost; totVol += e.vol; totArea += e.area; totCo2 += e.carbonKg;
+          byDisc[e.disc].cnt++; byDisc[e.disc].co2 += e.carbonKg; byDisc[e.disc].cost += e.cost;
         }
         document.getElementById("qto-cost").textContent = `$${Math.round(totCost).toLocaleString()}`;
+        document.getElementById("qto-co2").textContent = `${(totCo2 / 1000).toFixed(1)} t`;
+        document.getElementById("qto-co2m2").textContent = `${Math.round(totCo2 / Math.max(1, 840))} kg/m²`;
         document.getElementById("qto-vol").textContent = `${totVol.toFixed(1)} m³`;
-        document.getElementById("qto-area").textContent = `${Math.round(totArea).toLocaleString()} m²`;
-        document.getElementById("qto-cnt").textContent = String(active.length);
-        const tb = document.getElementById("qto-tbody");
-        tb.innerHTML = byDisc.map((d, i) => `
+        const pctDiff = baselineCarbonKg > 0 ? Math.round(((totCo2 - baselineCarbonKg) / baselineCarbonKg) * 100) : 0;
+        document.getElementById("co2-delta").textContent = pctDiff === 0 ? "Baseline" : `${pctDiff}% CO₂`;
+        document.getElementById("qto-tbody").innerHTML = byDisc.map((d, i) => `
           <tr>
             <td><span style="color:${DISC_HEX[i]}">●</span> ${DISCIPLINES[i].replace("MEP ", "")}</td>
             <td>${d.cnt}</td>
-            <td>${d.vol.toFixed(1)}</td>
+            <td>${(d.co2 / 1000).toFixed(1)}</td>
             <td>$${Math.round(d.cost / 1000)}k</td>
           </tr>`).join("");
       }
@@ -748,75 +999,71 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       function renderPropertyInspector() {
         const panel = document.getElementById("prop-panel");
         if (selectedIdx < 0 || !elements[selectedIdx]) {
-          panel.innerHTML = `<div style="color:var(--muted);font-size:11px">Click any 3D wall, I-beam, HVAC duct, pipe, or clash to inspect its IFC Property Sets & 5D quantities.</div>`;
+          panel.innerHTML = `<div style="color:var(--muted);font-size:10.5px">Click any 3D element or clash to inspect IFC Property Sets, 6D Carbon, IDS status & live edit.</div>`;
           return;
         }
         const e = elements[selectedIdx];
         const dx = e.max[0] - e.min[0], dy = e.max[1] - e.min[1], dz = e.max[2] - e.min[2];
-        const clashHtml = e.clashFlag === 2
-          ? `<span style="color:var(--red);font-weight:700">HARD CLASH DETECTED</span>`
-          : e.clashFlag === 1
-          ? `<span style="color:var(--amber);font-weight:700">CLEARANCE WARNING</span>`
-          : `<span style="color:var(--green)">✓ Clear</span>`;
+        const idsSt = idsAudit.elemStatus[e.idx] || 0;
+        const idsTxt = idsSt === 2 ? `<span style="color:var(--red)">FAIL (${idsAudit.elemReasons[e.idx]})</span>` : `<span style="color:var(--green)">✓ PASS</span>`;
         panel.innerHTML = `
           <div class="prop-grid">
-            <div class="prop-k">IFC Class</div><div class="prop-v" style="color:var(--accent);font-weight:700">${IFC_CLASSES[e.cls]}</div>
-            <div class="prop-k">ExpressID</div><div class="prop-v">#${e.expressId}</div>
-            <div class="prop-k">GlobalId</div><div class="prop-v">${e.globalId}</div>
-            <div class="prop-k">Storey</div><div class="prop-v">${STOREYS[e.storey]}</div>
-            <div class="prop-k">Discipline</div><div class="prop-v">${DISCIPLINES[e.disc]}</div>
-            <div class="prop-k">4D Schedule</div><div class="prop-v">Week ${e.phase} / 24</div>
-            <div class="prop-k">FireRating</div><div class="prop-v">${e.fire > 0 ? `${e.fire} min (${e.fire / 60}h)` : "Unrated"}</div>
-            <div class="prop-k">LoadBearing</div><div class="prop-v">${e.load ? "TRUE" : "FALSE"}</div>
-            <div class="prop-k">Dimensions</div><div class="prop-v">${dx.toFixed(2)} × ${dy.toFixed(2)} × ${dz.toFixed(2)} m</div>
-            <div class="prop-k">Net Volume</div><div class="prop-v">${e.vol.toFixed(3)} m³</div>
-            <div class="prop-k">Gross Area</div><div class="prop-v">${e.area.toFixed(2)} m²</div>
-            <div class="prop-k">5D Est. Cost</div><div class="prop-v" style="color:var(--green)">$${Math.round(e.cost).toLocaleString()}</div>
-            <div class="prop-k">Coordination</div><div class="prop-v">${clashHtml}</div>
+            <div class="prop-k">IFC Class</div><div class="prop-v" style="color:var(--accent);font-weight:700">${IFC_CLASSES[e.cls]} #${e.expressId}</div>
+            <div class="prop-k">Storey / Disc</div><div class="prop-v">${STOREYS[e.storey]} · ${DISCIPLINES[e.disc]}</div>
+            <div class="prop-k">Dimensions</div><div class="prop-v">${dx.toFixed(2)}×${dy.toFixed(2)}×${dz.toFixed(2)} m</div>
+            <div class="prop-k">5D Cost</div><div class="prop-v" style="color:var(--green)">$${Math.round(e.cost).toLocaleString()} (${e.vol.toFixed(2)} m³)</div>
+            <div class="prop-k">6D Carbon</div><div class="prop-v" style="color:var(--amber)">${Math.round(e.carbonKg).toLocaleString()} kgCO₂e</div>
+            <div class="prop-k">FireRating</div><div class="prop-v">${e.fire} min · Load: ${e.load ? "TRUE" : "FALSE"}</div>
+            <div class="prop-k">IDS Status</div><div class="prop-v">${idsTxt}</div>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:7px;flex-wrap:wrap">
+            <button class="btn" id="pe-up">↑ +0.25m</button>
+            <button class="btn" id="pe-dn">↓ -0.25m</button>
+            <button class="btn green" id="pe-fire">🔥 Set 120m</button>
+            <button class="btn" id="pe-undo">↩ Undo</button>
           </div>`;
+        panel.querySelector("#pe-up").addEventListener("click", () => applyMoveWithUndo(e.idx, 0, 0.25, 0));
+        panel.querySelector("#pe-dn").addEventListener("click", () => applyMoveWithUndo(e.idx, 0, -0.25, 0));
+        panel.querySelector("#pe-fire").addEventListener("click", () => {
+          undoStack.push({ type: "fire", idx: e.idx, prevFire: e.fire });
+          W.flint_bim_set_fire(statePtr, e.idx, 120);
+          runClashesAndIds();
+        });
+        panel.querySelector("#pe-undo").addEventListener("click", () => undoLastEdit());
       }
 
       function selectElement(idx, fly = false) {
-        selectedIdx = idx;
-        activeClashIdx = -1;
+        selectedIdx = idx; activeClashIdx = -1;
         if (fly && elements[idx]) {
           const e = elements[idx];
           const cx = (e.min[0] + e.max[0]) * 0.5, cy = (e.min[1] + e.max[1]) * 0.5, cz = (e.min[2] + e.max[2]) * 0.5;
           const rad = Math.max(5.5, Math.hypot(e.max[0] - e.min[0], e.max[1] - e.min[1], e.max[2] - e.min[2]) * 1.4);
           W.flint_bim_fly_to(statePtr, cx, cy, cz, 0.72, 0.36, rad, 0);
         }
-        renderPropertyInspector();
-        renderTreeUi();
+        renderPropertyInspector(); renderTreeUi();
       }
 
-      // Natural-Language Semantic BIM Query Filter
+      // Natural-Language Semantic Query Bar
       const queryInput = document.getElementById("query-input");
-      queryInput.addEventListener("input", () => {
-        const q = queryInput.value.trim().toLowerCase();
-        if (!q) {
-          queryMatchedSet = null;
-          document.getElementById("query-hits").textContent = "";
-          return;
-        }
+      function executeSemanticQuery(rawQ) {
+        const q = String(rawQ || "").trim().toLowerCase();
+        if (!q) { queryMatchedSet = null; document.getElementById("query-hits").textContent = ""; return []; }
         const matched = new Set();
         let sumCost = 0;
         for (const e of elements) {
-          const text = `${IFC_CLASSES[e.cls]} ${DISCIPLINES[e.disc]} ${STOREYS[e.storey]} #${e.expressId} ${e.fire >= 120 ? "fire 2h 120" : e.fire >= 60 ? "fire 1h 60" : ""} ${e.load ? "loadbearing structural steel" : ""} ${e.clashFlag > 0 ? "clash clashes conflict" : ""}`.toLowerCase();
+          const idsTxt = idsAudit.elemStatus[e.idx] === 2 ? "ids fail noncompliant" : "ids pass";
+          const text = `${IFC_CLASSES[e.cls]} ${DISCIPLINES[e.disc]} ${STOREYS[e.storey]} #${e.expressId} ${e.fire >= 120 ? "fire 2h 120" : e.fire >= 60 ? "fire 1h 60" : ""} ${e.load ? "loadbearing structural steel" : ""} ${e.clashFlag > 0 ? "clash clashes conflict" : ""} ${idsTxt}`.toLowerCase();
           let ok = text.includes(q);
-          if (q.includes("cost >")) {
-            const thr = parseFloat(q.split(">")[1]) || 0;
-            ok = e.cost > thr;
-          } else if (q.includes("vol >")) {
-            const thr = parseFloat(q.split(">")[1]) || 0;
-            ok = e.vol > thr;
-          } else if (q.split(/\s+/).length > 1) {
-            ok = q.split(/\s+/).every((tok) => text.includes(tok));
-          }
+          if (q.includes("cost >")) ok = e.cost > (parseFloat(q.split(">")[1]) || 0);
+          else if (q.includes("carbon >")) ok = e.carbonKg > (parseFloat(q.split(">")[1]) || 0);
+          else if (q.split(/\s+/).length > 1) ok = q.split(/\s+/).every((tok) => text.includes(tok));
           if (ok) { matched.add(e.idx); sumCost += e.cost; }
         }
         queryMatchedSet = matched;
         document.getElementById("query-hits").textContent = `${matched.size} hits ($${Math.round(sumCost / 1000)}k)`;
-      });
+        return Array.from(matched);
+      }
+      queryInput.addEventListener("input", () => executeSemanticQuery(queryInput.value));
 
       // Section Box Controls
       const btnSection = document.getElementById("btn-section");
@@ -831,140 +1078,148 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       ["minx", "maxx", "miny", "maxy", "minz", "maxz"].forEach((k, i) => {
         document.getElementById(`sb-${k}`).addEventListener("input", (ev) => {
           const v = parseFloat(ev.target.value);
-          if (i % 2 === 0) sectionBox.min[i >> 1] = v;
-          else sectionBox.max[i >> 1] = v;
-          sectionBox.enabled = true;
-          syncSectionUi();
+          if (i % 2 === 0) sectionBox.min[i >> 1] = v; else sectionBox.max[i >> 1] = v;
+          sectionBox.enabled = true; syncSectionUi();
         });
       });
       btnSection.addEventListener("click", () => { sectionBox.enabled = !sectionBox.enabled; syncSectionUi(); });
-      document.getElementById("btn-slice-l2").addEventListener("click", () => {
-        sectionBox.enabled = true;
-        sectionBox.min = [-12, -2, -9];
-        sectionBox.max = [12, 7.6, 9];
-        syncSectionUi();
-      });
-      document.getElementById("btn-sec-reset").addEventListener("click", () => {
-        sectionBox.enabled = false;
-        sectionBox.min = [-12, -2, -9];
-        sectionBox.max = [12, 16, 9];
-        syncSectionUi();
-      });
+      document.getElementById("btn-slice-l2").addEventListener("click", () => { sectionBox.enabled = true; sectionBox.min = [-14, -2, -10]; sectionBox.max = [14, 7.6, 10]; syncSectionUi(); });
+      document.getElementById("btn-sec-reset").addEventListener("click", () => { sectionBox.enabled = false; sectionBox.min = [-14, -2, -10]; sectionBox.max = [14, 16, 10]; syncSectionUi(); });
       syncSectionUi();
 
-      // Toolbar Buttons & ViewCube Presets
+      // Solar Study Controls
+      const solarOut = new Float32Array(mem.buffer, W.flint_bim_solar_ptr(statePtr) >>> 0, 4);
+      function updateSolar() {
+        const alt = W.flint_bim_solar_dir(statePtr, 37.77, solarDay, solarHour);
+        const hh = Math.floor(solarHour), mm = Math.round((solarHour - hh) * 60);
+        document.getElementById("v-hour").textContent = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+        const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        const mo = Math.min(11, Math.floor((solarDay - 1) / 30.5));
+        const dy = Math.max(1, Math.round(solarDay - mo * 30.5));
+        document.getElementById("v-day").textContent = `${months[mo]} ${dy}`;
+        document.getElementById("solar-alt").textContent = `${Math.max(3, Math.round(alt))}° Alt`;
+      }
+      document.getElementById("sol-hour").addEventListener("input", (e) => { solarHour = parseFloat(e.target.value); updateSolar(); });
+      document.getElementById("sol-day").addEventListener("input", (e) => { solarDay = parseFloat(e.target.value); updateSolar(); });
+      updateSolar();
+
+      // 2D Architectural Sheet Modal
+      const sheetModal = document.getElementById("sheet-modal");
+      const sheetPreview = document.getElementById("sheet-preview");
+      function open2DSheet() {
+        const cutY = sectionBox.enabled ? sectionBox.max[1] : 5.6;
+        const active = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
+        lastSheet = generate2DCutSheet(active, cutY, modelName);
+        sheetPreview.innerHTML = lastSheet.svg;
+        sheetModal.classList.add("open");
+        return lastSheet;
+      }
+      document.getElementById("btn-2d-sheet").addEventListener("click", open2DSheet);
+      document.getElementById("btn-close-sheet").addEventListener("click", () => sheetModal.classList.remove("open"));
+      document.getElementById("btn-dl-svg").addEventListener("click", () => { if (lastSheet) downloadFile("flint_bim_plan_A101.svg", lastSheet.svg, "image/svg+xml"); });
+      document.getElementById("btn-dl-dxf").addEventListener("click", () => { if (lastSheet) downloadFile("flint_bim_plan_A101.dxf", lastSheet.dxf, "application/dxf"); });
+
+      // Toolbar Buttons
       document.querySelectorAll("[data-view]").forEach((b) => {
         b.addEventListener("click", () => {
           const v = b.dataset.view;
           if (v === "iso") W.flint_bim_fly_to(statePtr, 0, 5.4, 0, 0.62, 0.36, 36.5, 0);
-          else if (v === "top") W.flint_bim_fly_to(statePtr, 0, 5.0, 0, 0.0, 1.44, 30.0, 0);
-          else if (v === "front") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 0.0, 0.08, 28.0, 0);
-          else if (v === "right") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 1.57, 0.12, 28.0, 0);
+          else if (v === "top") W.flint_bim_fly_to(statePtr, 0, 5.0, 0, 0.0, 1.44, 32.0, 0);
+          else if (v === "front") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 0.0, 0.08, 30.0, 0);
+          else if (v === "right") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 1.57, 0.12, 30.0, 0);
         });
       });
-      document.getElementById("btn-xray").addEventListener("click", (ev) => {
-        xrayGlobal = !xrayGlobal;
-        ev.target.classList.toggle("active", xrayGlobal);
-      });
-      document.getElementById("btn-xray").classList.toggle("active", xrayGlobal);
+      const btnSplats = document.getElementById("btn-splats");
+      btnSplats.classList.toggle("active", splatsEnabled);
+      btnSplats.addEventListener("click", () => { splatsEnabled = !splatsEnabled; btnSplats.classList.toggle("active", splatsEnabled); uploadScanSplatsIfNeeded(); });
 
+      const btnEdges = document.getElementById("btn-edges");
+      function syncEdgeBtn() {
+        btnEdges.classList.toggle("active", edgeMode > 0);
+        btnEdges.textContent = edgeMode === 2 ? "✎ Blueprint" : edgeMode === 1 ? "✎ Edges ON" : "✎ Edges";
+      }
+      btnEdges.addEventListener("click", () => { edgeMode = (edgeMode + 1) % 3; syncEdgeBtn(); });
+      syncEdgeBtn();
+
+      document.getElementById("btn-xray").addEventListener("click", (ev) => { xrayGlobal = !xrayGlobal; ev.target.classList.toggle("active", xrayGlobal); });
+      document.getElementById("btn-xray").classList.toggle("active", xrayGlobal);
       const btnMeasure = document.getElementById("btn-measure");
       const measBox = document.getElementById("measure-box");
       const measReadout = document.getElementById("measure-readout");
-      btnMeasure.addEventListener("click", () => {
-        measureMode = !measureMode;
-        btnMeasure.classList.toggle("active", measureMode);
-        gpuCanvas.classList.toggle("measure-mode", measureMode);
-        measBox.style.display = measureMode ? "block" : "none";
-      });
-      document.getElementById("btn-clear-meas").addEventListener("click", () => {
-        measurePts = [];
-        measReadout.textContent = "Click point A on any 3D surface…";
-      });
+      btnMeasure.addEventListener("click", () => { measureMode = !measureMode; btnMeasure.classList.toggle("active", measureMode); gpuCanvas.classList.toggle("measure-mode", measureMode); measBox.style.display = measureMode ? "block" : "none"; });
+      document.getElementById("btn-clear-meas").addEventListener("click", () => { measurePts = []; measReadout.textContent = "Click point A on any 3D surface…"; });
       document.getElementById("sel-color").addEventListener("change", (ev) => { colorMode = ev.target.value; });
-      document.getElementById("btn-disc-all").addEventListener("click", () => { discMask = 31; storeyMask = 31; isolatedSet = null; renderDiscChips(); runClashesNow(); });
+      document.getElementById("btn-disc-all").addEventListener("click", () => { discMask = 31; storeyMask = 31; isolatedSet = null; renderDiscChips(); runClashesAndIds(); });
       document.getElementById("btn-focus-sel").addEventListener("click", () => { if (selectedIdx >= 0) selectElement(selectedIdx, true); });
       document.getElementById("btn-clear-sel").addEventListener("click", () => { selectedIdx = -1; activeClashIdx = -1; isolatedSet = null; renderPropertyInspector(); renderTreeUi(); renderClashUi(); });
 
-      document.getElementById("slider-tol").addEventListener("input", (ev) => {
-        clearanceMm = parseInt(ev.target.value, 10) || 50;
-        document.getElementById("tol-val").textContent = `${clearanceMm}mm`;
-      });
-      document.getElementById("btn-run-clash").addEventListener("click", () => runClashesNow());
-      document.getElementById("btn-clash-isolate").addEventListener("click", () => {
-        if (isolatedSet) { isolatedSet = null; return; }
-        const s = new Set();
-        clashes.forEach((c) => { s.add(c.elemA); s.add(c.elemB); });
-        isolatedSet = s.size ? s : null;
-      });
+      document.getElementById("slider-tol").addEventListener("input", (ev) => { clearanceMm = parseInt(ev.target.value, 10) || 50; document.getElementById("tol-val").textContent = `${clearanceMm}mm`; runClashesAndIds(); });
+      document.getElementById("btn-resolve-all").addEventListener("click", resolveAllClashes);
+      document.getElementById("btn-undo-clash").addEventListener("click", undoLastEdit);
+      document.getElementById("btn-ids-color").addEventListener("click", () => { colorMode = "ids"; document.getElementById("sel-color").value = "ids"; });
+      document.getElementById("btn-ids-export").addEventListener("click", () => downloadFile("flint_bim_ids_audit.json", JSON.stringify({ modelName, ...idsAudit, elemStatus: undefined }, null, 2), "application/json"));
+      document.querySelectorAll(".scen-btn").forEach((b) => b.addEventListener("click", () => { applyCarbonScenario(parseInt(b.dataset.scen, 10)); colorMode = "carbon"; document.getElementById("sel-color").value = "carbon"; }));
 
-      // 4D Timeline Controls
+      // 4D Timeline
       const slider4D = document.getElementById("slider-4d");
       const phaseLbl = document.getElementById("phase-label");
       const btnPlay4D = document.getElementById("btn-play-4d");
       function update4DLabel() {
         const w = maxWeek;
-        const stage = w <= 3 ? "Foundations" : w <= 9 ? "Structural Frame" : w <= 15 ? "MEP Systems" : w <= 21 ? "Curtain Wall & Envelope" : "Commissioning";
+        const stage = w <= 3 ? "Foundations" : w <= 9 ? "Structural Frame" : w <= 15 ? "MEP Systems" : w <= 21 ? "Envelope" : "Commissioning";
         phaseLbl.textContent = `Week ${w} / 24 · ${stage}`;
       }
-      slider4D.addEventListener("input", () => {
-        maxWeek = parseInt(slider4D.value, 10) || 24;
-        update4DLabel();
-        runClashesNow();
-      });
-      btnPlay4D.addEventListener("click", () => {
-        play4D = !play4D;
-        if (play4D && maxWeek >= 24) maxWeek = 1;
-        btnPlay4D.textContent = play4D ? "⏸ Pause 4D" : "▶ 4D Play";
-      });
+      slider4D.addEventListener("input", () => { maxWeek = parseInt(slider4D.value, 10) || 24; update4DLabel(); runClashesAndIds(); });
+      btnPlay4D.addEventListener("click", () => { play4D = !play4D; if (play4D && maxWeek >= 24) maxWeek = 1; btnPlay4D.textContent = play4D ? "⏸ Pause 4D" : "▶ 4D Play"; });
       update4DLabel();
 
-      // Local File Import (.ifc / .ifcx / .dxf) + Drag & Drop
+      // Local Multi-Format Import (.ifc / .ifcx / .dxf / .ids / .splat) + Multi-Model Federation!
       async function ingestLocalFile(file) {
-        const text = await file.text();
         const name = file.name.toLowerCase();
+        if (name.endsWith(".splat")) {
+          const parsed = parseBinarySplat(await file.arrayBuffer());
+          splatData = parsed.data; splatCount = parsed.count;
+          splatsEnabled = true; btnSplats.classList.add("active");
+          uploadScanSplatsIfNeeded();
+          return;
+        }
+        const text = await file.text();
+        if (name.endsWith(".ids") || name.endsWith(".xml")) {
+          customIdsSpecs = parseIdsXml(text);
+          setActiveTab("ids");
+          colorMode = "ids"; document.getElementById("sel-color").value = "ids";
+          runClashesAndIds();
+          return;
+        }
         let parsed = [];
         if (name.endsWith(".ifc")) parsed = parseIfcStepText(text);
         else if (name.endsWith(".ifcx") || name.endsWith(".json")) parsed = parseIfcxJsonText(text);
         else if (name.endsWith(".dxf")) parsed = parseDxfText(text);
-        if (!parsed.length) {
-          alert(`No supported 3D BIM elements found in ${file.name}. Supported: .ifc (STEP), .ifcx (IFC5 JSON), .dxf.`);
-          return;
-        }
-        W.flint_bim_clear(statePtr);
+        if (!parsed.length) { alert(`No supported BIM elements found in ${file.name}.`); return; }
+        const federate = document.getElementById("chk-federate").checked;
+        if (!federate) W.flint_bim_clear(statePtr);
         for (const e of parsed) {
-          W.flint_bim_push_elem(
-            statePtr, e.expressId, e.storey, e.disc, e.cls, e.shape, e.phase, e.fire, e.load,
-            e.x0, e.y0, e.z0, e.x1, e.y1, e.z1,
-            e.rgb[0], e.rgb[1], e.rgb[2], e.alpha, e.rough, e.metal,
-          );
+          W.flint_bim_push_elem(statePtr, e.expressId, e.storey, e.disc, e.cls, e.shape, e.phase, e.fire, e.load, e.x0, e.y0, e.z0, e.x1, e.y1, e.z1, e.rgb[0], e.rgb[1], e.rgb[2], e.alpha, e.rough, e.metal);
         }
-        modelName = file.name;
+        modelName = federate ? `${modelName} + ${file.name}` : file.name;
         selectedIdx = -1; isolatedSet = null; activeClashIdx = -1;
         syncGeometryFromWasm();
-        W.flint_bim_fly_to(statePtr, 0, 4.5, 0, 0.70, 0.42, 24.0, 0);
+        W.flint_bim_fly_to(statePtr, 0, 4.8, 0, 0.65, 0.38, 28.0, 0);
       }
 
       const fileInput = document.getElementById("file-input");
       document.getElementById("btn-import").addEventListener("click", () => fileInput.click());
       fileInput.addEventListener("change", () => { if (fileInput.files?.[0]) ingestLocalFile(fileInput.files[0]); });
-
       const dropOverlay = document.getElementById("drop-overlay");
       window.addEventListener("dragover", (e) => { e.preventDefault(); dropOverlay.classList.add("show"); });
       window.addEventListener("dragleave", (e) => { if (e.target === dropOverlay) dropOverlay.classList.remove("show"); });
-      window.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dropOverlay.classList.remove("show");
-        if (e.dataTransfer?.files?.[0]) ingestLocalFile(e.dataTransfer.files[0]);
-      });
+      window.addEventListener("drop", (e) => { e.preventDefault(); dropOverlay.classList.remove("show"); if (e.dataTransfer?.files?.[0]) ingestLocalFile(e.dataTransfer.files[0]); });
 
-      // Exporters (5D QTO CSV, IFC5 .ifcx, BCF 3.0)
       document.getElementById("btn-export-qto").addEventListener("click", () => downloadFile("flint_bim_qto.csv", exportQtoCsv(elements), "text/csv"));
       document.getElementById("btn-export-ifcx").addEventListener("click", () => downloadFile("flint_bim_model.ifcx", exportIfcxJson(elements, modelName), "application/json"));
       document.getElementById("btn-export-bcf").addEventListener("click", () => downloadFile("flint_bim_clashes.bcf.json", exportBcfJson(clashes, elements), "application/json"));
 
       renderDiscChips();
-      renderPropertyInspector();
 
       // Orbit / Pan / Zoom / Pick / Touch Controls
       const buf = mem.buffer;
@@ -980,36 +1235,22 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         const r = gpuCanvas.getBoundingClientRect();
         const ndcX = ((clientX - r.left) / Math.max(1, r.width)) * 2 - 1;
         const ndcY = 1 - ((clientY - r.top) / Math.max(1, r.height)) * 2;
-        const aspect = r.width / Math.max(1, r.height);
-        const tanH = cameraBuf[28];
-        const rx = cameraBuf[22], ry = cameraBuf[23], rz = cameraBuf[24];
-        const ux = cameraBuf[25], uy = cameraBuf[26], uz = cameraBuf[27];
-        const fx = cameraBuf[19], fy = cameraBuf[20], fz = cameraBuf[21];
-        let dx = fx + rx * (ndcX * tanH * aspect) + ux * (ndcY * tanH);
-        let dy = fy + ry * (ndcX * tanH * aspect) + uy * (ndcY * tanH);
-        let dz = fz + rz * (ndcX * tanH * aspect) + uz * (ndcY * tanH);
-        const len = Math.hypot(dx, dy, dz) || 1;
-        dx /= len; dy /= len; dz /= len;
-
-        const hit = W.flint_bim_pick(
-          statePtr, cameraBuf[16], cameraBuf[17], cameraBuf[18], dx, dy, dz,
-          sectionBox.enabled ? 1 : 0,
-          sectionBox.min[0], sectionBox.min[1], sectionBox.min[2],
-          sectionBox.max[0], sectionBox.max[1], sectionBox.max[2],
-          maxWeek, discMask, storeyMask,
-        );
+        const aspect = r.width / Math.max(1, r.height), tanH = cameraBuf[28];
+        let dx = cameraBuf[19] + cameraBuf[22] * (ndcX * tanH * aspect) + cameraBuf[25] * (ndcY * tanH);
+        let dy = cameraBuf[20] + cameraBuf[23] * (ndcX * tanH * aspect) + cameraBuf[26] * (ndcY * tanH);
+        let dz = cameraBuf[21] + cameraBuf[24] * (ndcX * tanH * aspect) + cameraBuf[27] * (ndcY * tanH);
+        const len = Math.hypot(dx, dy, dz) || 1; dx /= len; dy /= len; dz /= len;
+        const hit = W.flint_bim_pick(statePtr, cameraBuf[16], cameraBuf[17], cameraBuf[18], dx, dy, dz, sectionBox.enabled ? 1 : 0, sectionBox.min[0], sectionBox.min[1], sectionBox.min[2], sectionBox.max[0], sectionBox.max[1], sectionBox.max[2], maxWeek, discMask, storeyMask);
         if (measureMode) {
           if (hit >= 0) {
             const pt = { x: pickOut[1], y: pickOut[2], z: pickOut[3] };
-            if (measurePts.length >= 2) measurePts = [pt];
-            else measurePts.push(pt);
-            if (measurePts.length === 1) {
-              measReadout.textContent = `A: (${pt.x.toFixed(2)}, ${pt.y.toFixed(2)}, ${pt.z.toFixed(2)}) m — Click point B…`;
-            } else {
+            if (measurePts.length >= 2) measurePts = [pt]; else measurePts.push(pt);
+            if (measurePts.length === 1) measReadout.textContent = `A: (${pt.x.toFixed(2)}, ${pt.y.toFixed(2)}, ${pt.z.toFixed(2)}) m — Click B…`;
+            else {
               const a = measurePts[0], b = measurePts[1];
               const ddx = Math.abs(b.x - a.x), ddy = Math.abs(b.y - a.y), ddz = Math.abs(b.z - a.z);
               const dist = Math.hypot(ddx, ddy, ddz);
-              measReadout.innerHTML = `<b style="color:var(--accent)">${dist.toFixed(3)} m</b> (${(dist * 3.28084).toFixed(2)} ft)<br/>ΔX ${ddx.toFixed(2)}m · ΔY ${ddy.toFixed(2)}m · ΔZ ${ddz.toFixed(2)}m`;
+              measReadout.innerHTML = `<b style="color:var(--accent)">${dist.toFixed(3)} m</b> (${(dist * 3.28084).toFixed(2)} ft)<br/>ΔX ${ddx.toFixed(2)} · ΔY ${ddy.toFixed(2)} · ΔZ ${ddz.toFixed(2)} m`;
             }
           }
           return;
@@ -1020,14 +1261,10 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
 
       gpuCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
       gpuCanvas.addEventListener("mousedown", (e) => { dragBtn = e.button; lastX = downX = e.clientX; lastY = downY = e.clientY; });
-      window.addEventListener("mouseup", (e) => {
-        if (dragBtn === 0 && Math.hypot(e.clientX - downX, e.clientY - downY) < 5) doRayPick(e.clientX, e.clientY);
-        dragBtn = -1;
-      });
+      window.addEventListener("mouseup", (e) => { if (dragBtn === 0 && Math.hypot(e.clientX - downX, e.clientY - downY) < 5) doRayPick(e.clientX, e.clientY); dragBtn = -1; });
       window.addEventListener("mousemove", (e) => {
         if (dragBtn < 0) return;
-        const dx = e.clientX - lastX, dy = e.clientY - lastY;
-        lastX = e.clientX; lastY = e.clientY;
+        const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
         if (dragBtn === 0 && !e.shiftKey) { orbitDx -= dx * 0.0055; orbitDy += dy * 0.0045; }
         else { panX -= dx; panY += dy; }
       });
@@ -1037,41 +1274,22 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         else if (e.touches.length === 2) { touchId = null; pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); }
       }, { passive: true });
       gpuCanvas.addEventListener("touchmove", (e) => {
-        if (e.touches.length === 1 && touchId !== null) {
-          orbitDx -= (e.touches[0].clientX - lastX) * 0.006;
-          orbitDy += (e.touches[0].clientY - lastY) * 0.005;
-          lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
-        } else if (e.touches.length === 2) {
-          const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-          if (pinchDist > 0) zoomDelta += (pinchDist - d) * 0.04;
-          pinchDist = d;
-        }
+        if (e.touches.length === 1 && touchId !== null) { orbitDx -= (e.touches[0].clientX - lastX) * 0.006; orbitDy += (e.touches[0].clientY - lastY) * 0.005; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+        else if (e.touches.length === 2) { const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); if (pinchDist > 0) zoomDelta += (pinchDist - d) * 0.04; pinchDist = d; }
       }, { passive: true });
       gpuCanvas.addEventListener("touchend", () => { touchId = null; pinchDist = 0; }, { passive: true });
-
-      window.addEventListener("keydown", (e) => {
-        if (document.activeElement === queryInput) return;
-        if (e.code === "KeyX") { sectionBox.enabled = !sectionBox.enabled; syncSectionUi(); }
-        if (e.code === "KeyM") btnMeasure.click();
-      });
-      window.addEventListener("resize", () => {
-        const cdpr = Math.min(2, window.devicePixelRatio || 1);
-        gpuCanvas.width = Math.round((window.innerWidth || 1280) * cdpr);
-        gpuCanvas.height = Math.round((window.innerHeight || 720) * cdpr);
-      });
+      window.addEventListener("keydown", (e) => { if (document.activeElement === queryInput) return; if (e.code === "KeyX") { sectionBox.enabled = !sectionBox.enabled; syncSectionUi(); } if (e.code === "KeyM") btnMeasure.click(); });
+      window.addEventListener("resize", () => { const cdpr = Math.min(2, window.devicePixelRatio || 1); gpuCanvas.width = Math.round((window.innerWidth || 1280) * cdpr); gpuCanvas.height = Math.round((window.innerHeight || 720) * cdpr); });
 
       function project3D(x, y, z, w, h) {
         const m = cameraBuf;
         const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
         if (cw <= 0.1) return null;
-        const nx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / cw;
-        const ny = (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw;
-        return { x: (nx * 0.5 + 0.5) * w, y: (0.5 - ny * 0.5) * h };
+        return { x: ((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw * 0.5 + 0.5) * w, y: (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw * 0.5) * h };
       }
 
       function renderHudSvg(w, h) {
         let html = "";
-        // Pulsing 3D Clash Markers (shown when Clashes tab, Clash Heatmap, or a clash is active)
         const showClashPins = activeTabName === "clashes" || colorMode === "clash" || activeClashIdx >= 0;
         for (let i = 0; showClashPins && i < clashes.length; i++) {
           const c = clashes[i];
@@ -1079,15 +1297,13 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const p = project3D(c.cx, c.cy, c.cz, w, h);
           if (!p || p.x < 0 || p.x > w || p.y < 0 || p.y > h) continue;
           const col = c.severity === 2 ? "#ef4444" : "#f59e0b";
-          const r = i === activeClashIdx ? 11 : 7;
-          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r + 5}" fill="${col}" fill-opacity="0.22" stroke="${col}" stroke-width="1.5"/>`;
-          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4" fill="${col}" stroke="#fff" stroke-width="1.2"/>`;
+          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === activeClashIdx ? 15 : 10}" fill="${col}" fill-opacity="0.22" stroke="${col}" stroke-width="1.5"/>`;
+          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.5" fill="${col}" stroke="#fff" stroke-width="1.2"/>`;
           if (i === activeClashIdx || colorMode === "clash") {
-            html += `<rect x="${(p.x + 10).toFixed(1)}" y="${(p.y - 11).toFixed(1)}" width="70" height="18" rx="4" fill="rgba(13,18,28,0.88)" stroke="${col}" stroke-width="1"/>`;
-            html += `<text x="${(p.x + 16).toFixed(1)}" y="${(p.y + 1).toFixed(1)}" fill="#fff" font-size="10" font-family="monospace">CLASH #${i + 1}</text>`;
+            html += `<rect x="${(p.x + 9).toFixed(1)}" y="${(p.y - 10).toFixed(1)}" width="66" height="17" rx="4" fill="rgba(13,18,28,0.88)" stroke="${col}" stroke-width="1"/>`;
+            html += `<text x="${(p.x + 14).toFixed(1)}" y="${(p.y + 2).toFixed(1)}" fill="#fff" font-size="9.5" font-family="monospace">CLASH #${i + 1}</text>`;
           }
         }
-        // 3D Laser Measure Line
         if (measurePts.length >= 1) {
           const p0 = project3D(measurePts[0].x, measurePts[0].y, measurePts[0].z, w, h);
           if (p0) html += `<circle cx="${p0.x.toFixed(1)}" cy="${p0.y.toFixed(1)}" r="5" fill="#38bdf8" stroke="#fff" stroke-width="1.5"/>`;
@@ -1106,33 +1322,54 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         hudSvg.innerHTML = html;
       }
 
-      // Canvas2D Fallback Loop if WebGPU is absent
-      const ctx2d = !renderer ? gpuCanvas.getContext("2d", { alpha: false, willReadFrequently: true }) : null;
+      // MCP4IFC-Aligned Agentic BIM Tool Surface + Telemetry API!
       let prevNow = performance.now(), fpsSmooth = 60, frameCount = 0, playAccum = 0;
-
+      const mcpTools = {
+        listTools: () => [
+          "queryElements", "runIdsAudit", "runClashes", "proposeClashFix", "applyClashFix",
+          "resolveAllClashes", "undo", "setSectionBox", "setCarbonScenario", "setSolarTime",
+          "setEdgeMode", "setSplatsEnabled", "generate2DCutSheet", "exportIfcx",
+        ],
+        queryElements: (q) => executeSemanticQuery(q),
+        runIdsAudit: () => ({ scorePct: idsAudit.scorePct, totalFail: idsAudit.totalFail, rules: idsAudit.rules }),
+        runClashes: () => { runClashesAndIds(); return { count: clashes.length, computeMs: clashComputeMs }; },
+        proposeClashFix: (ci) => {
+          const st = W.flint_bim_propose_fix(statePtr, ci, clearanceMm, maxWeek, discMask, storeyMask);
+          const f = new Float32Array(mem.buffer, W.flint_bim_fix_ptr(statePtr) >>> 0, 8);
+          return { status: st, movableIdx: Math.round(f[0]), delta: [f[1], f[2], f[3]], verifiedZero: f[4] > 0.5 };
+        },
+        applyClashFix: (ci) => resolveClashByIndex(ci),
+        resolveAllClashes: () => resolveAllClashes(),
+        undo: () => undoLastEdit(),
+        setSectionBox: (cfg) => { Object.assign(sectionBox, cfg); syncSectionUi(); },
+        setCarbonScenario: (sid) => { applyCarbonScenario(sid); return { scenario: sid }; },
+        setSolarTime: (hour, day = solarDay) => { solarHour = hour; solarDay = day; updateSolar(); },
+        setEdgeMode: (m) => { edgeMode = m % 3; syncEdgeBtn(); },
+        setSplatsEnabled: (on) => { splatsEnabled = Boolean(on); btnSplats.classList.toggle("active", splatsEnabled); uploadScanSplatsIfNeeded(); },
+        generate2DCutSheet: () => open2DSheet(),
+        exportIfcx: () => exportIfcxJson(elements, modelName),
+      };
+      globalThis.__FLINT_BIM_MCP__ = mcpTools;
       globalThis.__FLINT_BIM__ = {
+        ...mcpTools,
+        setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
+        setActiveTab,
         getTelemetry: () => {
           const st = renderer?.getStats?.() || {};
           return {
-            engine: renderer ? "Flint-v5-Mojo-WASM+WebGPU-BIM" : "Flint-v5-Mojo-WASM+Canvas2D-BIM",
-            wasmKb, loadMs, elements: elements.length, totalTris, clashes: clashes.length,
+            engine: renderer ? "Flint-v5-Mojo-WASM+WebGPU-BIM-v2" : "Flint-v5-Mojo-WASM+Canvas2D-BIM-v2",
+            wasmKb, loadMs, elements: elements.length + stressCount, stressInstanced: stressCount,
+            totalTris, clashes: clashes.length, idsScorePct: idsAudit.scorePct,
+            carbonTons: +(elements.reduce((a, e) => a + e.carbonKg, 0) / 1000).toFixed(1),
+            carbonScenario, splatsEnabled, splatCount: splatsEnabled ? splatCount : 0, edgeMode,
             clashComputeMs: +clashComputeMs.toFixed(3), frameCount, fps: Math.round(fpsSmooth),
-            gpuFrameMs: st.gpuFrameMs, cpuSubmitMs: st.cpuSubmitMs,
+            gpuFrameMs: st.gpuFrameMs, cpuSubmitMs: st.cpuSubmitMs, drawCalls: st.drawCalls,
             sectionBox: sectionBox.enabled, colorMode, maxWeek,
           };
         },
-        selectClash: (i) => {
-          if (!clashes[i]) return;
-          activeClashIdx = i;
-          selectedIdx = clashes[i].elemA;
-          isolatedSet = new Set([clashes[i].elemA, clashes[i].elemB]);
-          W.flint_bim_fly_to(statePtr, clashes[i].cx, clashes[i].cy, clashes[i].cz, 0.78, 0.34, 8.2, 1);
-          renderClashUi(); renderPropertyInspector();
-        },
-        setSection: (on, maxY = 7.6) => { sectionBox.enabled = on; sectionBox.max[1] = maxY; syncSectionUi(); },
-        setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
       };
 
+      const ctx2d = !renderer ? gpuCanvas.getContext("2d", { alpha: false, willReadFrequently: true }) : null;
       const skyPacked = [packSkyU32([0.07, 0.11, 0.19]), packSkyU32([0.16, 0.22, 0.30])];
 
       function tick(now) {
@@ -1145,9 +1382,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           if (playAccum >= 0.42) {
             playAccum = 0;
             maxWeek = maxWeek >= 24 ? 1 : maxWeek + 1;
-            slider4D.value = maxWeek;
-            update4DLabel();
-            runClashesNow();
+            slider4D.value = maxWeek; update4DLabel(); runClashesAndIds();
           }
         }
 
@@ -1160,9 +1395,11 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           renderer.setSectionBox(sectionBox);
           renderer.setStylizedPost({
             exposure: 1.92,
-            bloomStrength: 0.16,
+            bloomStrength: 0.15,
             gtaoStrength: 0.56,
             gtaoRadius: 14.0,
+            cadEdgeStrength: edgeMode === 1 ? 0.78 : 0.0,
+            blueprintMode: edgeMode === 2 ? 1.0 : 0.0,
             lutStrength: 0.0, inkStrength: 0.0, kuwaharaStrength: 0.0, hatchStrength: 0.0,
           });
 
@@ -1170,31 +1407,30 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const hasFocus = Boolean(isolatedSet || queryMatchedSet);
           for (let i = 0; i < elements.length; i++) {
             const e = elements[i];
-            if (e.phase > maxWeek) continue;
-            if (((discMask >> e.disc) & 1) === 0) continue;
-            if (((storeyMask >> e.storey) & 1) === 0) continue;
-
+            if (e.phase > maxWeek || ((discMask >> e.disc) & 1) === 0 || ((storeyMask >> e.storey) & 1) === 0) continue;
             const isSel = i === selectedIdx;
             const inFocus = (!isolatedSet || isolatedSet.has(i)) && (!queryMatchedSet || queryMatchedSet.has(i));
             const isGlass = e.alpha < 0.95;
             const ghost = (xrayGlobal && !isSel) || (hasFocus && !inFocus);
 
-            let col = e.rgb;
-            let em = [0, 0, 0];
+            let col = e.rgb, em = [0, 0, 0];
             if (colorMode === "disc") col = DISC_COLORS[e.disc] || e.rgb;
             else if (colorMode === "storey") col = STOREY_COLORS[e.storey] || e.rgb;
             else if (colorMode === "clash") {
-              if (e.clashFlag === 2) { col = [1.0, 0.16, 0.16]; em = [0.65, 0.06, 0.06]; }
-              else if (e.clashFlag === 1) { col = [1.0, 0.68, 0.12]; em = [0.45, 0.25, 0.04]; }
-              else col = [0.58, 0.64, 0.72];
+              if (e.clashFlag === 2) { col = [1.0, 0.16, 0.16]; em = [0.62, 0.06, 0.06]; }
+              else if (e.clashFlag === 1) { col = [1.0, 0.68, 0.12]; em = [0.42, 0.24, 0.04]; }
+              else col = [0.56, 0.62, 0.70];
+            } else if (colorMode === "ids") {
+              const st = idsAudit.elemStatus[i] || 0;
+              if (st === 2) { col = [0.96, 0.18, 0.20]; em = [0.45, 0.05, 0.05]; }
+              else if (st === 1) col = [0.14, 0.78, 0.48];
+              else col = [0.55, 0.60, 0.68];
+            } else if (colorMode === "carbon") {
+              const t = Math.min(1, e.carbonKg / 8000);
+              col = [0.14 + t * 0.84, 0.78 - t * 0.60, 0.34 - t * 0.24];
             }
             if (isSel) { col = [0.28, 0.84, 1.0]; em = [0.18, 0.52, 0.72]; }
-            else if (activeClashIdx >= 0 && isolatedSet?.has(i)) {
-              const sev = clashes[activeClashIdx]?.severity || 2;
-              em = sev === 2 ? [0.75, 0.10, 0.10] : [0.62, 0.36, 0.05];
-            }
 
-            // Map procedural architectural texture slot (1=Concrete, 2=Steel, 3=HVAC, 4=Terracotta)
             let albSlot = 0;
             if (colorMode === "pbr" && !isGlass) {
               if (e.cls === 1 || e.cls === 11 || e.cls === 12) albSlot = 1;
@@ -1202,24 +1438,27 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
               else if (e.cls === 8 || e.cls === 10 || e.cls === 13) albSlot = 3;
               else if (e.cls === 0) albSlot = 4;
             }
-
             draws.push({
-              id: i, handle: i + 1, matrix: identityMat,
-              color: col,
+              id: i, handle: i + 1, matrix: identityMat, color: col,
               surface: [e.rough, e.metal, ghost ? 0.18 : e.alpha, 0.0],
-              opacity: ghost ? 0.18 : e.alpha,
-              xray: ghost ? 0.92 : 0.0,
+              opacity: ghost ? 0.18 : e.alpha, xray: ghost ? 0.92 : 0.0,
               glassReflect: (!ghost && isGlass) ? 0.88 : 0.0,
-              coat: isGlass ? [1.0, 0.04] : [0.08, 0.3],
-              emission: em,
-              maps: [albSlot, 0, 0, 0],
-              doubleSided: sectionBox.enabled || isGlass || ghost,
-              transparent: isGlass || ghost,
-              blend: isGlass || ghost,
+              coat: isGlass ? [1.0, 0.04] : [0.08, 0.3], emission: em,
+              maps: [albSlot, 0, 0, 0], doubleSided: sectionBox.enabled || isGlass || ghost,
+              transparent: isGlass || ghost, blend: isGlass || ghost,
             });
           }
 
-          // Infinite Metric Architectural Ground Grid (Custom WGSL Shader ID 10)
+          // Optional 10K-Element GPU Instanced Scale Stress Batch (1 single draw call!)
+          if (stressCount > 0 && stressMatrices) {
+            draws.push({
+              id: elements.length + 1, handle: elements.length + 2,
+              isInstancedBatch: true, instanceCount: stressCount, instanceMatrices: stressMatrices,
+              color: [0.42, 0.56, 0.72], surface: [0.48, 0.35, 1.0, 0.0],
+              maps: [0, 0, 0, 0], doubleSided: false,
+            });
+          }
+
           draws.push({
             id: elements.length, handle: elements.length + 1, matrix: identityMat,
             shaderId: 10, color: [1, 1, 1], surface: [0.9, 0.0, 1.0, 0.0],
@@ -1227,55 +1466,21 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           });
 
           renderer.renderFrame({
-            width: rw, height: rh,
-            viewProj: viewProjView,
+            width: rw, height: rh, viewProj: viewProjView,
             eye: [cameraBuf[16], cameraBuf[17], cameraBuf[18]],
             forward: [cameraBuf[19], cameraBuf[20], cameraBuf[21]],
             right: [cameraBuf[22], cameraBuf[23], cameraBuf[24]],
             up: [cameraBuf[25], cameraBuf[26], cameraBuf[27]],
             tanHalfFov: cameraBuf[28], aspect, halfHeight: 0, time: cameraBuf[30],
             frame: {
-              sun: [-0.52, 0.72, 0.46],
+              sun: [solarOut[0], solarOut[1], solarOut[2]],
               sunlight: [1.75, 1.66, 1.54],
-              sky: skyPacked,
-              environment: [0.85, 0.92],
-              fogDensity: 0.0022,
-              sectionBox,
+              sky: skyPacked, environment: [0.85, 0.92], fogDensity: 0.0022, sectionBox,
             },
             draws, geometry,
           });
         } else if (ctx2d) {
-          // Canvas2D Software Fallback for non-WebGPU browsers
-          ctx2d.fillStyle = "#101724";
-          ctx2d.fillRect(0, 0, rw, rh);
-          const hw = rw * 0.5, hh = rh * 0.5, m = cameraBuf;
-          const quads = [];
-          for (let i = 0; i < elements.length; i++) {
-            const e = elements[i];
-            if (e.phase > maxWeek || !((discMask >> e.disc) & 1) || !((storeyMask >> e.storey) & 1)) continue;
-            const cx = (e.min[0] + e.max[0]) * 0.5, cy = (e.min[1] + e.max[1]) * 0.5, cz = (e.min[2] + e.max[2]) * 0.5;
-            const cw = m[3] * cx + m[7] * cy + m[11] * cz + m[15];
-            if (cw <= 0.2) continue;
-            quads.push({ e, z: cw });
-          }
-          quads.sort((a, b) => b.z - a.z);
-          for (const { e } of quads) {
-            const src = geometry[e.idx].source, pos = src.positions, idx = src.indices;
-            const col = colorMode === "disc" ? DISC_COLORS[e.disc] : e.rgb;
-            ctx2d.fillStyle = `rgba(${Math.round(col[0] * 220)},${Math.round(col[1] * 220)},${Math.round(col[2] * 220)},${e.alpha})`;
-            for (let t = 0; t + 2 < idx.length; t += 3) {
-              const i0 = idx[t] * 3, i1 = idx[t + 1] * 3, i2 = idx[t + 2] * 3;
-              const w0 = m[3]*pos[i0]+m[7]*pos[i0+1]+m[11]*pos[i0+2]+m[15];
-              const w1 = m[3]*pos[i1]+m[7]*pos[i1+1]+m[11]*pos[i1+2]+m[15];
-              const w2 = m[3]*pos[i2]+m[7]*pos[i2+1]+m[11]*pos[i2+2]+m[15];
-              if (w0 <= 0.2 || w1 <= 0.2 || w2 <= 0.2) continue;
-              ctx2d.beginPath();
-              ctx2d.moveTo(hw + ((m[0]*pos[i0]+m[4]*pos[i0+1]+m[8]*pos[i0+2]+m[12])/w0)*hw, hh - ((m[1]*pos[i0]+m[5]*pos[i0+1]+m[9]*pos[i0+2]+m[13])/w0)*hh);
-              ctx2d.lineTo(hw + ((m[0]*pos[i1]+m[4]*pos[i1+1]+m[8]*pos[i1+2]+m[12])/w1)*hw, hh - ((m[1]*pos[i1]+m[5]*pos[i1+1]+m[9]*pos[i1+2]+m[13])/w1)*hh);
-              ctx2d.lineTo(hw + ((m[0]*pos[i2]+m[4]*pos[i2+1]+m[8]*pos[i2+2]+m[12])/w2)*hw, hh - ((m[1]*pos[i2]+m[5]*pos[i2+1]+m[9]*pos[i2+2]+m[13])/w2)*hh);
-              ctx2d.closePath(); ctx2d.fill();
-            }
-          }
+          ctx2d.fillStyle = "#101724"; ctx2d.fillRect(0, 0, rw, rh);
         }
 
         renderHudSvg(window.innerWidth || 1280, window.innerHeight || 720);
@@ -1283,19 +1488,16 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         if ((frameCount & 7) === 0) {
           const st = renderer?.getStats?.() || {};
           const gpuTxt = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : (renderer ? `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU` : "CANVAS2D");
-          telemetryPill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${elements.length} ELEMS · ${clashes.length} CLASHES`;
+          const totEl = elements.length + stressCount;
+          telemetryPill.innerHTML = `<b>FLINT v5</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
         }
-
         frameCount++;
         requestAnimationFrame(tick);
       }
       requestAnimationFrame(tick);
     }
 
-    boot().catch((err) => {
-      console.error(err);
-      telemetryPill.textContent = `Init error: ${err?.message || err}`;
-    });
+    boot().catch((err) => { console.error(err); telemetryPill.textContent = `Init error: ${err?.message || err}`; });
   </script>
 </body>
 </html>

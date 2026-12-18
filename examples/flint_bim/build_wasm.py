@@ -38,6 +38,16 @@ BIM_EXPORTS = (
     "flint_bim_step",
     "flint_bim_fly_to",
     "flint_bim_camera_ptr",
+    "flint_bim_carbon_ptr",
+    "flint_bim_set_carbon_scenario",
+    "flint_bim_propose_fix",
+    "flint_bim_fix_ptr",
+    "flint_bim_apply_move",
+    "flint_bim_set_fire",
+    "flint_bim_solar_dir",
+    "flint_bim_solar_ptr",
+    "flint_bim_gen_scan_splats",
+    "flint_bim_splat_ptr",
 )
 
 

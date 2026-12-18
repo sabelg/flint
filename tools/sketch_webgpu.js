@@ -834,8 +834,20 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let fh = i32(gtao.dims_inv.w);
   let fc = clamp(vec2<i32>(i32(gid.x * 2u), i32(gid.y * 2u)), vec2<i32>(0), vec2<i32>(fw - 1, fh - 1));
   let dc = textureLoad(depth_tex, fc, 0);
+  let dxp = textureLoad(depth_tex, clamp(fc + vec2<i32>(2, 0), vec2<i32>(0), vec2<i32>(fw - 1, fh - 1)), 0);
+  let dxm = textureLoad(depth_tex, clamp(fc + vec2<i32>(-2, 0), vec2<i32>(0), vec2<i32>(fw - 1, fh - 1)), 0);
+  let dyp = textureLoad(depth_tex, clamp(fc + vec2<i32>(0, 2), vec2<i32>(0), vec2<i32>(fw - 1, fh - 1)), 0);
+  let dym = textureLoad(depth_tex, clamp(fc + vec2<i32>(0, -2), vec2<i32>(0), vec2<i32>(fw - 1, fh - 1)), 0);
+  let zc_e = 1.0 / max(1e-4, 1.0 - dc);
+  let zxp = 1.0 / max(1e-4, 1.0 - dxp);
+  let zxm = 1.0 / max(1e-4, 1.0 - dxm);
+  let zyp = 1.0 / max(1e-4, 1.0 - dyp);
+  let zym = 1.0 / max(1e-4, 1.0 - dym);
+  let z_lap = (abs(zxp + zxm - 2.0 * zc_e) + abs(zyp + zym - 2.0 * zc_e)) / max(0.25, zc_e);
+  let z_grad = (abs(zxp - zxm) + abs(zyp - zym)) / max(0.35, zc_e);
+  let edge_v = smoothstep(0.032, 0.14, max(z_lap * 1.4, z_grad * 0.65));
   if (dc >= 0.9997) {
-    textureStore(out_ao, vec2<i32>(gid.xy), vec4<f32>(1.0, 1.0, 1.0, 1.0));
+    textureStore(out_ao, vec2<i32>(gid.xy), vec4<f32>(1.0, edge_v * 0.85, 1.0, 1.0));
     return;
   }
 
@@ -867,7 +879,7 @@ fn cs_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
   let ao = clamp(1.0 - (occ / 16.0) * 1.45, 0.22, 1.0);
-  textureStore(out_ao, vec2<i32>(gid.xy), vec4<f32>(ao, ao, ao, 1.0));
+  textureStore(out_ao, vec2<i32>(gid.xy), vec4<f32>(ao, edge_v, ao, 1.0));
 }
 `;
 
@@ -1197,6 +1209,23 @@ fn fs_post(inp: VsOut) -> @location(0) vec4<f32> {
     ldr = mix(ldr, graded, clamp(half(post.exposure_bloom_lut_ink.z), half(0.0), half(1.0)));
   }
 
+  // Architectural CAD Edge Contours ("Shaded with Edges") & Technical Hidden-Line Blueprint Mode
+  if (post.arch_gtao.y > 0.001 || post.arch_gtao.z > 0.001) {
+    let gtao_s = textureSampleLevel(gtao_tex, linear_sampler, inp.uv, 0.0);
+    let cad_edge = half(gtao_s.g);
+    let bp_w = clamp(half(post.arch_gtao.z), half(0.0), half(1.0));
+    if (bp_w > half(0.001)) {
+      let lum_b = dot(ldr, half3(half(0.299), half(0.587), half(0.114)));
+      let paper = half3(half(0.89), half(0.92), half(0.96)) * (half(0.76) + lum_b * half(0.28)) * half(gtao_s.r);
+      let bp_ink = mix(paper, half3(half(0.07), half(0.14), half(0.26)), clamp(cad_edge * half(1.15), half(0.0), half(0.92)));
+      ldr = mix(ldr, bp_ink, bp_w);
+    }
+    if (post.arch_gtao.y > 0.001) {
+      let e_w = clamp(cad_edge * half(post.arch_gtao.y), half(0.0), half(0.88));
+      ldr = mix(ldr, half3(half(0.05), half(0.07), half(0.10)), e_w);
+    }
+  }
+
   // Optional Sobel luminance crease-ink outline (mirroring sketch_effects.mojo)
   if (post.exposure_bloom_lut_ink.w > 0.01) {
     let l_w = half3(half(0.3), half(0.59), half(0.11));
@@ -1289,6 +1318,8 @@ struct FlintSplatUniforms {
   rgt_halfH: vec4<f32>,        // (right.xyz, halfHeight)
   up_near: vec4<f32>,          // (up.xyz, nearZ)
   vp_wh_deg_stride: vec4<f32>, // (width, height, maxShDeg, vec4sPerSplat)
+  section_min: vec4<f32>,      // (min_x, min_y, min_z, enabled)
+  section_max: vec4<f32>,      // (max_x, max_y, max_z, 0)
 };
 
 @group(0) @binding(0) var<uniform> u_splat: FlintSplatUniforms;
@@ -1330,6 +1361,9 @@ fn vs_splat(
   let pos_w = v0.xyz;
   let op = v0.w;
   if (op <= 0.004) {
+    return out;
+  }
+  if (u_splat.section_min.w > 0.5 && (any(pos_w < u_splat.section_min.xyz) || any(pos_w > u_splat.section_max.xyz))) {
     return out;
   }
 
@@ -2835,6 +2869,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     hatchStrength: 0.0,
     gtaoStrength: 0.0,
     gtaoRadius: 14.0,
+    cadEdgeStrength: 0.0,
+    blueprintMode: 0.0,
   };
 
   device.lost.then((info) => {
@@ -2917,7 +2953,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: BUF_STORAGE | BUF_COPY_DST,
   });
   const splatUniformBuffer = device.createBuffer({
-    size: 160, // mat4(16) + 5*vec4(20) = 36 floats = 144B <= 160B
+    size: 192, // mat4(16) + 7*vec4(28) = 44 floats = 176B <= 192B
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   let splatDataBuffer = device.createBuffer({
@@ -2936,7 +2972,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let splatMaxShDeg = 0;
   let splatBindGroup = null;
   let splatBindGroupDirty = false;
-  const splatUniformScratch = new Float32Array(36);
+  const splatUniformScratch = new Float32Array(44);
 
   const frameScratch = new Float32Array(116); // + section_min(4) + section_max(4) = 464B <= 480B
   const frameReflScratch = new Float32Array(116);
@@ -5819,8 +5855,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     postScratch[6] = 1.0 / fw;
     postScratch[7] = 1.0 / fh;
     postScratch[8] = postState.gtaoStrength;
-    postScratch[9] = 0.0;
-    postScratch[10] = 0.0;
+    postScratch[9] = postState.cadEdgeStrength;
+    postScratch[10] = postState.blueprintMode;
     postScratch[11] = 0.0;
     uploadWords(postParamsBuffer, 0, postScratch, 12);
 
@@ -6316,7 +6352,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         splatUniformScratch[24] = spRgt[0]; splatUniformScratch[25] = spRgt[1]; splatUniformScratch[26] = spRgt[2]; splatUniformScratch[27] = effHalfH;
         splatUniformScratch[28] = spUp[0]; splatUniformScratch[29] = spUp[1]; splatUniformScratch[30] = spUp[2]; splatUniformScratch[31] = 0.01;
         splatUniformScratch[32] = fw; splatUniformScratch[33] = fh; splatUniformScratch[34] = splatMaxShDeg; splatUniformScratch[35] = splatVec4Stride;
-        uploadWords(splatUniformBuffer, 0, splatUniformScratch, 36);
+        for (let k = 0; k < 8; k++) splatUniformScratch[36 + k] = frameScratch[108 + k];
+        uploadWords(splatUniformBuffer, 0, splatUniformScratch, 44);
       }
     }
 
@@ -6538,7 +6575,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     let instancedBatches = 0;
     let instancedDraws = 0;
     const inlineSplatsInMain = Boolean(activeSplatBg && !waterEnabled);
-    const wantGtao = Boolean(postState.gtaoStrength > 0.001 && gtaoPipeline && gtaoBindGroup && depthView && gtaoView);
+    const wantGtao = Boolean((postState.gtaoStrength > 0.001 || postState.cadEdgeStrength > 0.001 || postState.blueprintMode > 0.001) && gtaoPipeline && gtaoBindGroup && depthView && gtaoView);
     const mainNeedsDepthStore = Boolean(waterEnabled || wantGtao || (activeSplatBg && !inlineSplatsInMain));
     stats.depthPrepassActive = false;
     if (hdrView && depthView && autoMegaActive && autoMega && autoVisBuf && autoHiZ) {
@@ -7196,6 +7233,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       srgbViewSupported &&
       postFastPipeline &&
       postState.gtaoStrength <= 0.001 &&
+      postState.cadEdgeStrength <= 0.001 &&
+      postState.blueprintMode <= 0.001 &&
       postState.lutStrength <= 0.001 &&
       postState.inkStrength <= 0.01 &&
       postState.kuwaharaStrength <= 0.01 &&
@@ -7502,7 +7541,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       if (Array.isArray(max) && max.length >= 3) sectionBoxState.max = [Number(max[0]) || 1000, Number(max[1]) || 1000, Number(max[2]) || 1000];
       if (Number.isFinite(cutPoche)) sectionBoxState.cutPoche = cutPoche;
     },
-    setStylizedPost({ exposure, bloomStrength, lutStrength, inkStrength, kuwaharaStrength, hatchStrength, gtaoStrength, gtaoRadius } = {}) {
+    setStylizedPost({ exposure, bloomStrength, lutStrength, inkStrength, kuwaharaStrength, hatchStrength, gtaoStrength, gtaoRadius, cadEdgeStrength, blueprintMode } = {}) {
       if (Number.isFinite(exposure)) postState.exposure = exposure;
       if (Number.isFinite(bloomStrength)) postState.bloomStrength = bloomStrength;
       if (Number.isFinite(lutStrength)) postState.lutStrength = lutStrength;
@@ -7511,6 +7550,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       if (Number.isFinite(hatchStrength)) postState.hatchStrength = hatchStrength;
       if (Number.isFinite(gtaoStrength)) postState.gtaoStrength = gtaoStrength;
       if (Number.isFinite(gtaoRadius)) postState.gtaoRadius = gtaoRadius;
+      if (Number.isFinite(cadEdgeStrength)) postState.cadEdgeStrength = cadEdgeStrength;
+      if (Number.isFinite(blueprintMode)) postState.blueprintMode = blueprintMode;
     },
     syncTransformsFromWasm,
     resize(w, h) {
