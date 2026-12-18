@@ -544,7 +544,16 @@ def test_pillar2_ssa_render_graph_compiler() raises:
     assert_equal(rg_v6.culled_pass_count, 1)
     assert_true(len(rg_v6.merge_groups) >= 1)
     assert_true(len(rg_v6.merge_groups[0].pass_indices) >= 2)
-    assert_true(len(rg_v6.command_batches) >= 3)
+    # v36: Real async compute overlap runs `ClusterLightAssignAsync` in a leading
+    # `RG_QUEUE_ASYNC_COMPUTE` batch overlapping Graphics (2+ batches total without
+    # the old 0%-overlap mid-frame `VsmMarkPagesAsync` GFX->ASYNC->GFX split).
+    assert_true(len(rg_v6.command_batches) >= 2)
+    var has_async_batch = False
+    for cb in rg_v6.command_batches:
+        if cb.queue_kind == RG_QUEUE_ASYNC_COMPUTE:
+            has_async_batch = True
+            break
+    assert_true(has_async_batch)
 
     # 4. Cycle detection
     var rg_cyc = AaaRenderGraph()
@@ -1847,6 +1856,8 @@ def test_pillar14_v14_production_cutover() raises:
     ren.tsr_history_weight = Float32(0.85)
     ren.furnace_white_dome = False
     ren.sota_ml_up.capture = True
+    # v36: opt-in to GPU breadcrumbs / worker-recorder multi-CB verification path in Pillar 14
+    ren.enable_gpu_breadcrumbs = True
     var cam_eye = Vec3(0.0, 1.2, 4.0)
     var cam_tgt = Vec3(0.0, 0.0, 0.0)
 
@@ -2119,6 +2130,8 @@ def test_pillar15_v15_production_cutover() raises:
     var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.7, 0.5, 0.3), roughness=Float32(0.45), metallic=Float32(0.0)))
     var me0 = ren.add_mesh(box15, mat0, build_lods=False)
     ren.sota_ml_up.capture = True
+    # v36: opt-in to worker-recorder parallel CB verification path in Pillar 15
+    ren.enable_gpu_breadcrumbs = True
     ren.raster_fallbacks.local_shadow_mode = 1  # AAA_FALLBACK_ON: test raster local VSM explicitly (#006)
     ren.tsr_history_weight = Float32(0.85)
     ren.furnace_white_dome = False

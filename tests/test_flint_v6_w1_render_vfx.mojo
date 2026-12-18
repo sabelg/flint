@@ -1075,6 +1075,7 @@ def test_task8_v6_pod2_render_vfx_and_colorblind() raises:
         var box = make_box_mesh(Float32(1.0), Float32(1.0), Float32(1.0))
         var m0 = ren_live.add_material(AaaMaterial(base_color=Vec3(0.85, 0.25, 0.15), roughness=Float32(0.35)))
         var me0 = ren_live.add_mesh(box, m0, build_lods=False)
+        ren_live.enable_gpu_breadcrumbs = True
         ren_live.set_tonemap_mode(AAA_TONEMAP_ACES)
         ren_live.set_colorblind_mode(AAA_COLORBLIND_DEUTERANOPIA, Float32(1.0))
         ren_live.begin_frame(Vec3(0.0, 1.0, 3.5), Vec3(0.0, 0.0, 0.0))

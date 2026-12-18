@@ -221,6 +221,9 @@ struct SpirvModule(Movable):
         self.type_bool = 0
         self.type_uint = 0
         self.type_float = 0
+        self.type_float16 = 0
+        self.type_uint16 = 0
+        self.const_true = 0
         self.type_uvec3 = 0
         self.type_function = 0
         self.pointer_buffer_uint = 0
