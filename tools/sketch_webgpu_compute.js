@@ -29,8 +29,8 @@ const FLINT_PCG_PARAM_IDS = Object.freeze({
   wind_strength: 15,
 });
 
-const FLINT_COMPUTE_FOLIAGE_WGSL = /* wgsl */ `
-struct FoliageComputeParams {
+function buildFoliageComputeWGSL(useSubgroups = false) {
+  return /* wgsl */ `${useSubgroups ? "enable subgroups;\n" : ""}struct FoliageComputeParams {
   time_wind: vec4<f32>,      // (time, wind_strength, wind_dir_x, wind_dir_z)
   cam_pos_dist: vec4<f32>,   // (cam_x, cam_y, cam_z, max_cull_dist)
   trample_pos_rad: vec4<f32>,// (player_x, player_y, player_z, trample_radius)
@@ -65,51 +65,73 @@ struct DrawIndexedIndirectArgs {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
   let total = min(params.counts.x, arrayLength(&src_instances));
-  if (idx >= total) {
-    return;
-  }
-  let inst = src_instances[idx];
-  let pos = inst.pos_yaw.xyz;
-  let to_cam = pos - params.cam_pos_dist.xyz;
-  let dist_sq = dot(to_cam, to_cam);
-  let max_dist = max(4.0, params.cam_pos_dist.w);
-  if (dist_sq > max_dist * max_dist) {
-    return;
-  }
-  let dist = sqrt(dist_sq);
-  let lod_fade = clamp(1.0 - (dist / max_dist - 0.72) / 0.28, 0.0, 1.0);
+  var is_vis = false;
+  var out_inst: FoliageVisibleInstance;
+  if (idx < total) {
+    let inst = src_instances[idx];
+    let pos = inst.pos_yaw.xyz;
+    let to_cam = pos - params.cam_pos_dist.xyz;
+    let dist_sq = dot(to_cam, to_cam);
+    let max_dist = max(4.0, params.cam_pos_dist.w);
+    if (dist_sq <= max_dist * max_dist) {
+      is_vis = true;
+      let dist = sqrt(dist_sq);
+      let lod_fade = clamp(1.0 - (dist / max_dist - 0.72) / 0.28, 0.0, 1.0);
 
-  // Multi-frequency travelling gust wind wave
-  let t = params.time_wind.x;
-  let w_amp = params.time_wind.y;
-  let w_dir = vec2<f32>(params.time_wind.z, params.time_wind.w);
-  let phase = dot(pos.xz, w_dir) * 0.24 - t * 2.4 + f32(idx & 63u) * 0.13;
-  let gust = sin(phase) * 0.65 + sin(phase * 2.13 + 1.1) * 0.35;
-  var sway_x = w_dir.x * gust * w_amp * 0.38;
-  var sway_z = w_dir.y * gust * w_amp * 0.38;
+      // Multi-frequency travelling gust wind wave
+      let t = params.time_wind.x;
+      let w_amp = params.time_wind.y;
+      let w_dir = vec2<f32>(params.time_wind.z, params.time_wind.w);
+      let phase = dot(pos.xz, w_dir) * 0.24 - t * 2.4 + f32(idx & 63u) * 0.13;
+      let gust = sin(phase) * 0.65 + sin(phase * 2.13 + 1.1) * 0.35;
+      var sway_x = w_dir.x * gust * w_amp * 0.38;
+      var sway_z = w_dir.y * gust * w_amp * 0.38;
 
-  // Player / vehicle radial trample deflection
-  let to_trample = pos.xz - params.trample_pos_rad.xz;
-  let tr_r = max(0.01, params.trample_pos_rad.w);
-  let tr_d = length(to_trample);
-  var bend = 0.0;
-  if (tr_d < tr_r) {
-    bend = (1.0 - tr_d / tr_r);
-    let push = to_trample / max(0.001, tr_d);
-    sway_x = sway_x + push.x * bend * 0.85;
-    sway_z = sway_z + push.y * bend * 0.85;
-  }
+      // Player / vehicle radial trample deflection
+      let to_trample = pos.xz - params.trample_pos_rad.xz;
+      let tr_r = max(0.01, params.trample_pos_rad.w);
+      let tr_d_sq = dot(to_trample, to_trample);
+      var bend = 0.0;
+      if (tr_d_sq < tr_r * tr_r) {
+        let tr_d = sqrt(tr_d_sq);
+        bend = 1.0 - tr_d / tr_r;
+        let push = to_trample / max(0.001, tr_d);
+        sway_x = sway_x + push.x * bend * 0.85;
+        sway_z = sway_z + push.y * bend * 0.85;
+      }
 
-  let out_slot = atomicAdd(&indirect_args.instance_count, 1u);
-  if (out_slot < arrayLength(&visible_instances)) {
-    visible_instances[out_slot] = FoliageVisibleInstance(
-      vec4<f32>(pos, sway_x),
-      vec4<f32>(inst.scale_kind.xyz, sway_z),
-      vec4<f32>(inst.pos_yaw.w, bend, inst.scale_kind.w, lod_fade),
-    );
+      out_inst = FoliageVisibleInstance(
+        vec4<f32>(pos, sway_x),
+        vec4<f32>(inst.scale_kind.xyz, sway_z),
+        vec4<f32>(inst.pos_yaw.w, bend, inst.scale_kind.w, lod_fade),
+      );
+    }
   }
+${useSubgroups ? `  let vis_u32 = select(0u, 1u, is_vis);
+  let sg_total = subgroupAdd(vis_u32);
+  let sg_offset = subgroupExclusiveAdd(vis_u32);
+  var sg_base = 0u;
+  if (subgroupElect() && sg_total > 0u) {
+    sg_base = atomicAdd(&indirect_args.instance_count, sg_total);
+  }
+  sg_base = subgroupBroadcastFirst(sg_base);
+  if (is_vis) {
+    let out_slot = sg_base + sg_offset;
+    if (out_slot < arrayLength(&visible_instances)) {
+      visible_instances[out_slot] = out_inst;
+    }
+  }` : `  if (is_vis) {
+    let out_slot = atomicAdd(&indirect_args.instance_count, 1u);
+    if (out_slot < arrayLength(&visible_instances)) {
+      visible_instances[out_slot] = out_inst;
+    }
+  }`}
 }
 `;
+}
+
+const FLINT_COMPUTE_FOLIAGE_WGSL = buildFoliageComputeWGSL(false);
+const FLINT_COMPUTE_FOLIAGE_SUBGROUPS_WGSL = buildFoliageComputeWGSL(true);
 
 const FLINT_COMPUTE_PARTICLES_64K_WGSL = /* wgsl */ `
 struct Particles64kParams {
@@ -467,14 +489,26 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   const maxSkinVerts = Math.max(64, opts.maxSkinVerts ?? 8192);
   const maxBones = Math.max(4, opts.maxBones ?? 128);
 
-  const [foliageMod, particlesMod, skinningMod] = await Promise.all([
-    _createValidatedComputeShaderModule(device, { label: "flint-compute-foliage", code: FLINT_COMPUTE_FOLIAGE_WGSL }),
+  const wantSubgroups = opts.subgroups !== false && Boolean(opts.subgroups === true || device.features?.has?.("subgroups"));
+  let foliageUsesSubgroups = false;
+  let foliageMod = null;
+  if (wantSubgroups) {
+    try {
+      foliageMod = await _createValidatedComputeShaderModule(device, { label: "flint-compute-foliage-subgroups", code: FLINT_COMPUTE_FOLIAGE_SUBGROUPS_WGSL });
+      foliageUsesSubgroups = true;
+    } catch (_sgErr) {
+      foliageMod = null;
+      foliageUsesSubgroups = false;
+    }
+  }
+  const [resolvedFoliageMod, particlesMod, skinningMod] = await Promise.all([
+    foliageMod ? Promise.resolve(foliageMod) : _createValidatedComputeShaderModule(device, { label: "flint-compute-foliage", code: FLINT_COMPUTE_FOLIAGE_WGSL }),
     _createValidatedComputeShaderModule(device, { label: "flint-compute-particles-64k", code: FLINT_COMPUTE_PARTICLES_64K_WGSL }),
     _createValidatedComputeShaderModule(device, { label: "flint-compute-skinning", code: FLINT_COMPUTE_SKINNING_WGSL }),
   ]);
 
   const [foliagePipeline, particles64kPipeline, skinningPipeline] = await Promise.all([
-    device.createComputePipelineAsync({ label: "flint-foliage-pipe", layout: "auto", compute: { module: foliageMod, entryPoint: "main" } }),
+    device.createComputePipelineAsync({ label: foliageUsesSubgroups ? "flint-foliage-sg-pipe" : "flint-foliage-pipe", layout: "auto", compute: { module: resolvedFoliageMod, entryPoint: "main" } }),
     device.createComputePipelineAsync({ label: "flint-particles-64k-pipe", layout: "auto", compute: { module: particlesMod, entryPoint: "main" } }),
     device.createComputePipelineAsync({ label: "flint-skinning-pipe", layout: "auto", compute: { module: skinningMod, entryPoint: "main" } }),
   ]);
@@ -584,6 +618,18 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   let cachedSplatSortKey = { paramsBuf: null, dataBuf: null, keysBuf: null, idxBuf: null };
   let cachedStaticSplatSortBgs = [];
   let cachedStaticSplatSortPasses = 0;
+  // Pre-allocated CPU scratch buffers (zero per-frame allocations)
+  const foliageParamsBufCpu = new ArrayBuffer(64);
+  const foliageParamsF32 = new Float32Array(foliageParamsBufCpu);
+  const foliageParamsU32 = new Uint32Array(foliageParamsBufCpu);
+  const foliageResetIndirect = new Uint32Array(5);
+  const particleParamsF32 = new Float32Array(16);
+  const skinCfgU32 = new Uint32Array(4);
+  let splatAllParams = new Uint8Array(splatSortParamsCap);
+  let splatAllParamsF32 = new Float32Array(splatAllParams.buffer);
+  let splatAllParamsU32 = new Uint32Array(splatAllParams.buffer);
+  const splatPassStages = [];
+  let pcgPackedFoliage = null;
   let stats = {
     foliageDispatches: 0,
     particleDispatches: 0,
@@ -593,6 +639,12 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     pcgUploads: 0,
     lastUploadBytes: 0,
   };
+
+  function _resolveSharedPass(encoder, optsObj) {
+    if (optsObj && optsObj.pass && typeof optsObj.pass.dispatchWorkgroups === "function") return optsObj.pass;
+    if (encoder && typeof encoder.beginComputePass !== "function" && typeof encoder.dispatchWorkgroups === "function") return encoder;
+    return null;
+  }
 
   function uploadPcgWorldToGpu(pcgResult) {
     const vBytes = Math.max(48, pcgResult.vertices.byteLength);
@@ -623,7 +675,10 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     // Also mirror scattered foliage transforms into `foliageSrcBuf` (pos_yaw + scale_kind)
     const nInst = Math.min(maxFoliage, pcgResult.instanceCount);
     if (nInst > 0) {
-      const packed = new Float32Array(nInst * 8);
+      if (!pcgPackedFoliage || pcgPackedFoliage.length < nInst * 8) {
+        pcgPackedFoliage = new Float32Array(nInst * 8);
+      }
+      const packed = pcgPackedFoliage;
       for (let i = 0; i < nInst; i++) {
         const s = i * 12;
         const d = i * 8;
@@ -636,7 +691,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
         packed[d + 6] = pcgResult.instances[s + 11]; // sz
         packed[d + 7] = pcgResult.instances[s + 0]; // kind
       }
-      device.queue.writeBuffer(foliageSrcBuf, 0, packed.buffer, packed.byteOffset, packed.byteLength);
+      device.queue.writeBuffer(foliageSrcBuf, 0, packed.buffer, packed.byteOffset, nInst * 8 * 4);
     }
 
     lastPcgHash = pcgResult.worldHash || "";
@@ -658,37 +713,39 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   function dispatchFoliage(encoder, optsF = {}) {
     const total = Math.min(maxFoliage, Math.max(0, optsF.instanceCount ?? 1024));
     const indexCount = optsF.indexCount ?? 15;
-    const pData = new ArrayBuffer(64);
-    const f32 = new Float32Array(pData);
-    const u32 = new Uint32Array(pData);
-    f32[0] = optsF.time ?? 0;
-    f32[1] = optsF.windStrength ?? 0.5;
-    f32[2] = optsF.windDirX ?? 1.0;
-    f32[3] = optsF.windDirZ ?? 0.2;
-    f32[4] = optsF.camX ?? 0;
-    f32[5] = optsF.camY ?? 6;
-    f32[6] = optsF.camZ ?? 14;
-    f32[7] = optsF.maxCullDist ?? 96;
-    f32[8] = optsF.trampleX ?? 0;
-    f32[9] = optsF.trampleY ?? 0;
-    f32[10] = optsF.trampleZ ?? 0;
-    f32[11] = optsF.trampleRadius ?? 1.8;
-    u32[12] = total;
-    u32[13] = indexCount;
-    u32[14] = 0;
-    u32[15] = 0;
-    device.queue.writeBuffer(foliageParamsBuf, 0, pData);
+    foliageParamsF32[0] = optsF.time ?? 0;
+    foliageParamsF32[1] = optsF.windStrength ?? 0.5;
+    foliageParamsF32[2] = optsF.windDirX ?? 1.0;
+    foliageParamsF32[3] = optsF.windDirZ ?? 0.2;
+    foliageParamsF32[4] = optsF.camX ?? 0;
+    foliageParamsF32[5] = optsF.camY ?? 6;
+    foliageParamsF32[6] = optsF.camZ ?? 14;
+    foliageParamsF32[7] = optsF.maxCullDist ?? 96;
+    foliageParamsF32[8] = optsF.trampleX ?? 0;
+    foliageParamsF32[9] = optsF.trampleY ?? 0;
+    foliageParamsF32[10] = optsF.trampleZ ?? 0;
+    foliageParamsF32[11] = optsF.trampleRadius ?? 1.8;
+    foliageParamsU32[12] = total;
+    foliageParamsU32[13] = indexCount;
+    foliageParamsU32[14] = 0;
+    foliageParamsU32[15] = 0;
+    device.queue.writeBuffer(foliageParamsBuf, 0, foliageParamsBufCpu);
     // Reset DrawIndexedIndirectArgs: instance_count = 0
-    const resetIndirect = new Uint32Array([indexCount, 0, 0, 0, 0]);
-    device.queue.writeBuffer(foliageIndirectBuf, 0, resetIndirect);
+    foliageResetIndirect[0] = indexCount;
+    foliageResetIndirect[1] = 0;
+    foliageResetIndirect[2] = 0;
+    foliageResetIndirect[3] = 0;
+    foliageResetIndirect[4] = 0;
+    device.queue.writeBuffer(foliageIndirectBuf, 0, foliageResetIndirect);
 
     const wg = Math.ceil(total / 64);
     if (wg > 0) {
-      const pass = encoder.beginComputePass({ label: "flint-foliage-compute" });
+      const sharedPass = _resolveSharedPass(encoder, optsF);
+      const pass = sharedPass || encoder.beginComputePass({ label: "flint-foliage-compute" });
       pass.setPipeline(foliagePipeline);
       pass.setBindGroup(0, foliageBg);
       pass.dispatchWorkgroups(wg);
-      pass.end();
+      if (!sharedPass) pass.end();
       stats.foliageDispatches += 1;
     }
     return { workgroups: wg, instanceCount: total, indirectBuffer: foliageIndirectBuf, visibleBuffer: foliageVisBuf };
@@ -696,32 +753,32 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
 
   function dispatchParticles64K(encoder, optsP = {}) {
     const count = Math.min(maxParticles, Math.max(0, optsP.count ?? maxParticles));
-    const pData = new Float32Array(16);
-    pData[0] = optsP.dt ?? (1 / 60);
-    pData[1] = optsP.time ?? 0;
-    pData[2] = optsP.gravityY ?? -2.2;
-    pData[3] = optsP.windStrength ?? 0.6;
-    pData[4] = optsP.windDirX ?? 1.0;
-    pData[5] = optsP.windDirY ?? 0.1;
-    pData[6] = optsP.windDirZ ?? 0.3;
-    pData[7] = count;
-    pData[8] = optsP.emitterX ?? 0;
-    pData[9] = optsP.emitterY ?? 1.5;
-    pData[10] = optsP.emitterZ ?? 0;
-    pData[11] = optsP.emitterRadius ?? 18.0;
-    pData[12] = optsP.beatPulse ?? 0.0;
-    pData[13] = optsP.subBand ?? 0.0;
-    pData[14] = optsP.groundY ?? 0.0;
-    pData[15] = optsP.drag ?? 0.45;
-    device.queue.writeBuffer(particleParamsBuf, 0, pData);
+    particleParamsF32[0] = optsP.dt ?? (1 / 60);
+    particleParamsF32[1] = optsP.time ?? 0;
+    particleParamsF32[2] = optsP.gravityY ?? -2.2;
+    particleParamsF32[3] = optsP.windStrength ?? 0.6;
+    particleParamsF32[4] = optsP.windDirX ?? 1.0;
+    particleParamsF32[5] = optsP.windDirY ?? 0.1;
+    particleParamsF32[6] = optsP.windDirZ ?? 0.3;
+    particleParamsF32[7] = count;
+    particleParamsF32[8] = optsP.emitterX ?? 0;
+    particleParamsF32[9] = optsP.emitterY ?? 1.5;
+    particleParamsF32[10] = optsP.emitterZ ?? 0;
+    particleParamsF32[11] = optsP.emitterRadius ?? 18.0;
+    particleParamsF32[12] = optsP.beatPulse ?? 0.0;
+    particleParamsF32[13] = optsP.subBand ?? 0.0;
+    particleParamsF32[14] = optsP.groundY ?? 0.0;
+    particleParamsF32[15] = optsP.drag ?? 0.45;
+    device.queue.writeBuffer(particleParamsBuf, 0, particleParamsF32);
 
     const wg = Math.ceil(count / 64);
     if (wg > 0) {
-      const pass = encoder.beginComputePass({ label: "flint-particles-64k-compute" });
+      const sharedPass = _resolveSharedPass(encoder, optsP);
+      const pass = sharedPass || encoder.beginComputePass({ label: "flint-particles-64k-compute" });
       pass.setPipeline(particles64kPipeline);
       pass.setBindGroup(0, particlesBg);
       pass.dispatchWorkgroups(wg);
-      pass.end();
+      if (!sharedPass) pass.end();
       stats.particleDispatches += 1;
     }
     return { workgroups: wg, count, buffer: particleBuf };
@@ -750,6 +807,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     if (clip && (!owned.has(clip) || clip.palette !== skinBoneMatBuf || !restCount ||
         optsS.boneMatrices || optsS.boneDualQuats || optsS.mode === "dqs" || optsS.mode === FLINT_SKIN_MODE_DQS ||
         (optsS.vertexCount ?? restCount) > restCount)) throw Error("Clip requires this engine's LBS mesh");
+    const sharedPass = !clip ? _resolveSharedPass(encoder, optsS) : null;
     if (clip) clip.encode(encoder, optsS.time ?? 0);
     const vertexCount = Math.min(maxSkinVerts, Math.max(0, optsS.vertexCount ?? (restCount || 512)));
     const boneCount = Math.min(maxBones, Math.max(1, clip?.bones ?? optsS.boneCount ?? 32));
@@ -760,16 +818,19 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     if (optsS.boneDualQuats) {
       device.queue.writeBuffer(skinBoneDqBuf, 0, optsS.boneDualQuats);
     }
-    const cfgData = new Uint32Array([vertexCount, boneCount, mode, optsS.instanceOffset ?? 0]);
-    device.queue.writeBuffer(skinParamsBuf, 0, cfgData);
+    skinCfgU32[0] = vertexCount;
+    skinCfgU32[1] = boneCount;
+    skinCfgU32[2] = mode;
+    skinCfgU32[3] = optsS.instanceOffset ?? 0;
+    device.queue.writeBuffer(skinParamsBuf, 0, skinCfgU32);
 
     const wg = Math.ceil(vertexCount / 64);
     if (wg > 0) {
-      const pass = encoder.beginComputePass({ label: "flint-skinning-compute" });
+      const pass = sharedPass || encoder.beginComputePass({ label: "flint-skinning-compute" });
       pass.setPipeline(skinningPipeline);
       pass.setBindGroup(0, skinBg);
       pass.dispatchWorkgroups(wg);
-      pass.end();
+      if (!sharedPass) pass.end();
       stats.skinDispatches += 1;
     }
     return { workgroups: wg, vertexCount, mode: mode === FLINT_SKIN_MODE_DQS ? "dqs" : "lbs", outputBuffer: skinOutBuf };
@@ -789,43 +850,56 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       splatSortKeysBuf = device.createBuffer({ size: splatSortKeysCap, usage: BU.STORAGE | BU.COPY_DST });
     }
 
-    // Count total passes (1 depth-key pass + O(log^2 N) bitonic merge steps) so every pass
-    // gets its own aligned uniform slice written once BEFORE command-buffer execution.
-    const passStages = [[0, 0, 0]];
-    for (let k = 2; k <= paddedN; k <<= 1) {
-      for (let j = k >> 1; j > 0; j >>= 1) {
-        passStages.push([k, j, 1]);
+    // Fuse key generation + all bitonic stages k <= 512 into 1 workgroup-shared-memory dispatch
+    // (mode=0), global steps j >= 512 as mode=1, and trailing j = 256..1 merges into 1 local
+    // shared-memory dispatch per outer k >= 1024 (mode=2) — cutting global dispatches by >3x..8x.
+    splatPassStages.length = 0;
+    splatPassStages.push(0, 0, 0);
+    for (let k = 1024; k <= paddedN; k <<= 1) {
+      for (let j = k >> 1; j >= 512; j >>= 1) {
+        splatPassStages.push(k, j, 1);
       }
+      splatPassStages.push(k, 256, 2);
     }
-    const totalPasses = passStages.length;
+    const totalPasses = splatPassStages.length / 3;
     const paramsBytes = totalPasses * splatParamAlign;
     if (paramsBytes > splatSortParamsCap) {
       if (splatSortParamsBuf && splatSortParamsBuf.destroy) splatSortParamsBuf.destroy();
       splatSortParamsCap = paramsBytes;
       splatSortParamsBuf = device.createBuffer({ size: splatSortParamsCap, usage: BU.UNIFORM | BU.COPY_DST });
     }
+    if (paramsBytes > splatAllParams.byteLength) {
+      splatAllParams = new Uint8Array(splatSortParamsCap);
+      splatAllParamsF32 = new Float32Array(splatAllParams.buffer);
+      splatAllParamsU32 = new Uint32Array(splatAllParams.buffer);
+    }
 
     const eye = optsG.eye || [0, 0, 0];
     const fwd = optsG.forward || [0, 0, -1];
     const stride = Math.max(4, optsG.vec4Stride || 4);
-    const allParams = new Uint8Array(paramsBytes);
+    const wordsPerSlice = splatParamAlign >> 2;
     for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
-      const byteOff = pIdx * splatParamAlign;
-      const f32 = new Float32Array(allParams.buffer, byteOff, 12);
-      const u32 = new Uint32Array(allParams.buffer, byteOff, 12);
-      f32[0] = eye[0]; f32[1] = eye[1]; f32[2] = eye[2]; f32[3] = count;
-      f32[4] = fwd[0]; f32[5] = fwd[1]; f32[6] = fwd[2]; f32[7] = stride;
-      u32[8] = passStages[pIdx][0];
-      u32[9] = passStages[pIdx][1];
-      u32[10] = paddedN;
-      u32[11] = passStages[pIdx][2];
+      const wOff = pIdx * wordsPerSlice;
+      const sOff = pIdx * 3;
+      splatAllParamsF32[wOff + 0] = eye[0];
+      splatAllParamsF32[wOff + 1] = eye[1];
+      splatAllParamsF32[wOff + 2] = eye[2];
+      splatAllParamsF32[wOff + 3] = count;
+      splatAllParamsF32[wOff + 4] = fwd[0];
+      splatAllParamsF32[wOff + 5] = fwd[1];
+      splatAllParamsF32[wOff + 6] = fwd[2];
+      splatAllParamsF32[wOff + 7] = stride;
+      splatAllParamsU32[wOff + 8] = splatPassStages[sOff + 0];
+      splatAllParamsU32[wOff + 9] = splatPassStages[sOff + 1];
+      splatAllParamsU32[wOff + 10] = paddedN;
+      splatAllParamsU32[wOff + 11] = splatPassStages[sOff + 2];
     }
     // Single queue write before encoding any compute passes (zero per-pass overwrite race).
-    if(optsG.stageWords)optsG.stageWords(splatSortParamsBuf,0,new Uint32Array(allParams.buffer),0,paramsBytes/4);
-    else device.queue.writeBuffer(splatSortParamsBuf, 0, allParams);
+    if (optsG.stageWords) optsG.stageWords(splatSortParamsBuf, 0, splatAllParamsU32, 0, paramsBytes >> 2);
+    else device.queue.writeBuffer(splatSortParamsBuf, 0, splatAllParams.buffer, 0, paramsBytes);
 
     const layout0 = splatSortBindGroupLayout || splatSortPipeline.getBindGroupLayout(0);
-    const wg = Math.ceil(paddedN / 64);
+    const wg = Math.max(1, Math.ceil(paddedN / 512));
     const buffersChanged =
       cachedSplatSortKey.paramsBuf !== splatSortParamsBuf ||
       cachedSplatSortKey.dataBuf !== optsG.splatDataBuffer ||
@@ -876,13 +950,12 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
         cachedStaticSplatSortPasses = totalPasses;
       }
     }
-    // Only the pass boundary changes. Key generation and each bitonic
-    // stage remain separate, ordered dispatches with distinct parameters.
-    const chain = optsG.groupSplatSort !== false ? encoder.beginComputePass({label:"sortChain"}) : null;
+    const sharedPass = _resolveSharedPass(encoder, optsG);
+    const chain = sharedPass || (optsG.groupSplatSort !== false ? encoder.beginComputePass({ label: "sortChain" }) : null);
     if (chain) chain.setPipeline(splatSortPipeline);
     for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
       const cPass = chain || encoder.beginComputePass({
-        label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
+        label: pIdx === 0 ? "flint-3dgs-sort-local" : "flint-3dgs-sort-bitonic",
       });
       if (!chain) cPass.setPipeline(splatSortPipeline);
       if (splatSortUsesDynamicOffset) cPass.setBindGroup(0, cachedSplatSortBg, [pIdx * splatParamAlign]);
@@ -890,7 +963,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       cPass.dispatchWorkgroups(wg);
       if (!chain) cPass.end();
     }
-    chain?.end();
+    if (!sharedPass && chain) chain.end();
     stats.splatSortDispatches += 1;
     return {
       workgroups: wg,
@@ -900,6 +973,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       computePasses: chain ? 1 : totalPasses,
       uniformStride: splatParamAlign,
       dynamicOffset: splatSortUsesDynamicOffset,
+      fusedSharedMemory: true,
     };
   }
 
@@ -920,10 +994,13 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   return {
     capabilities: {
       foliageIndirectCompute: true,
+      foliageSubgroups: foliageUsesSubgroups,
       particles64k: true,
       skinningLbs: true,
       skinningDqs: true,
       splatGpuSort: Boolean(splatSortPipeline),
+      splatSharedMemorySort: Boolean(splatSortPipeline),
+      sharedComputePass: true,
       liveWasmPcgUpload: true,
       maxParticles,
       maxFoliage,
@@ -952,12 +1029,15 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   };
 }
 
-// GPU 3D Gaussian Splatting (3DGS) depth-key + bitonic sort WGSL compute kernels
+// GPU 3D Gaussian Splatting (3DGS) fused workgroup-shared-memory depth-key + bitonic sort WGSL compute kernels
+// Mode 0: fused depth-key generation + local bitonic sort up to k <= 512 (512 elements per 256-thread workgroup)
+// Mode 1: global compare-exchange step for j >= 512 (every thread handles 1 pair, 0 idle lanes)
+// Mode 2: fused local bitonic merge for j = 256..1 within 512-element shared memory tile
 const FLINT_COMPUTE_3DGS_SORT_WGSL = /* wgsl */ `
 struct SplatSortParams {
   cam_eye_count: vec4<f32>,  // (eye.x, eye.y, eye.z, count)
   cam_fwd_stride: vec4<f32>, // (fwd.x, fwd.y, fwd.z, vec4_stride)
-  stage_step: vec4<u32>,     // (k_stage, j_step, padded_n, mode: 0=keys, 1=bitonic)
+  stage_step: vec4<u32>,     // (k_stage, j_step, padded_n, mode: 0=local_keys_sort, 1=global_step, 2=local_merge)
 };
 
 @group(0) @binding(0) var<uniform> params: SplatSortParams;
@@ -965,44 +1045,143 @@ struct SplatSortParams {
 @group(0) @binding(2) var<storage, read_write> sort_keys: array<f32>;
 @group(0) @binding(3) var<storage, read_write> sort_indices: array<u32>;
 
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let idx = gid.x;
+var<workgroup> sh_keys: array<f32, 512>;
+var<workgroup> sh_idx: array<u32, 512>;
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+) {
+  let tid = lid.x;
   let padded_n = params.stage_step.z;
-  if (idx >= padded_n) {
-    return;
-  }
-  let count = u32(params.cam_eye_count.w);
-  if (params.stage_step.w == 0u) {
-    // Key generation: back-to-front view-depth key (larger depth sorted first)
-    if (idx < count) {
-      let stride = max(4u, u32(params.cam_fwd_stride.w));
-      let p = splat_data[idx * stride].xyz;
-      let d = dot(p - params.cam_eye_count.xyz, params.cam_fwd_stride.xyz);
-      sort_keys[idx] = d;
-      sort_indices[idx] = idx;
+  let mode = params.stage_step.w;
+
+  if (mode == 0u) {
+    let base = wid.x * 512u;
+    let g0 = base + tid;
+    let g1 = base + tid + 256u;
+    let count = u32(params.cam_eye_count.w);
+    let stride = max(4u, u32(params.cam_fwd_stride.w));
+    let eye = params.cam_eye_count.xyz;
+    let fwd = params.cam_fwd_stride.xyz;
+
+    if (g0 < count) {
+      sh_keys[tid] = dot(splat_data[g0 * stride].xyz - eye, fwd);
     } else {
-      sort_keys[idx] = -1e30;
-      sort_indices[idx] = idx;
+      sh_keys[tid] = -1e30;
+    }
+    sh_idx[tid] = g0;
+
+    if (g1 < count) {
+      sh_keys[tid + 256u] = dot(splat_data[g1 * stride].xyz - eye, fwd);
+    } else {
+      sh_keys[tid + 256u] = -1e30;
+    }
+    sh_idx[tid + 256u] = g1;
+    workgroupBarrier();
+
+    let local_max = min(512u, padded_n);
+    for (var k = 2u; k <= local_max; k = k << 1u) {
+      for (var j = k >> 1u; j > 0u; j = j >> 1u) {
+        let lo_mask = j - 1u;
+        let p = ((tid & ~lo_mask) << 1u) | (tid & lo_mask);
+        let q = p | j;
+        let ascending = ((base + p) & k) == 0u;
+        let ka = sh_keys[p];
+        let kb = sh_keys[q];
+        let should_swap = select(ka > kb, ka < kb, ascending);
+        if (should_swap) {
+          sh_keys[p] = kb;
+          sh_keys[q] = ka;
+          let ia = sh_idx[p];
+          sh_idx[p] = sh_idx[q];
+          sh_idx[q] = ia;
+        }
+        workgroupBarrier();
+      }
+    }
+
+    if (g0 < padded_n) {
+      sort_keys[g0] = sh_keys[tid];
+      sort_indices[g0] = sh_idx[tid];
+    }
+    if (g1 < padded_n) {
+      sort_keys[g1] = sh_keys[tid + 256u];
+      sort_indices[g1] = sh_idx[tid + 256u];
     }
     return;
   }
-  // Parallel bitonic merge step (descending depth for back-to-front alpha blending)
+
+  if (mode == 2u) {
+    let base = wid.x * 512u;
+    let g0 = base + tid;
+    let g1 = base + tid + 256u;
+    if (g0 < padded_n) {
+      sh_keys[tid] = sort_keys[g0];
+      sh_idx[tid] = sort_indices[g0];
+    } else {
+      sh_keys[tid] = -1e30;
+      sh_idx[tid] = g0;
+    }
+    if (g1 < padded_n) {
+      sh_keys[tid + 256u] = sort_keys[g1];
+      sh_idx[tid + 256u] = sort_indices[g1];
+    } else {
+      sh_keys[tid + 256u] = -1e30;
+      sh_idx[tid + 256u] = g1;
+    }
+    workgroupBarrier();
+
+    let k = params.stage_step.x;
+    for (var j = 256u; j > 0u; j = j >> 1u) {
+      let lo_mask = j - 1u;
+      let p = ((tid & ~lo_mask) << 1u) | (tid & lo_mask);
+      let q = p | j;
+      let ascending = ((base + p) & k) == 0u;
+      let ka = sh_keys[p];
+      let kb = sh_keys[q];
+      let should_swap = select(ka > kb, ka < kb, ascending);
+      if (should_swap) {
+        sh_keys[p] = kb;
+        sh_keys[q] = ka;
+        let ia = sh_idx[p];
+        sh_idx[p] = sh_idx[q];
+        sh_idx[q] = ia;
+      }
+      workgroupBarrier();
+    }
+
+    if (g0 < padded_n) {
+      sort_keys[g0] = sh_keys[tid];
+      sort_indices[g0] = sh_idx[tid];
+    }
+    if (g1 < padded_n) {
+      sort_keys[g1] = sh_keys[tid + 256u];
+      sort_indices[g1] = sh_idx[tid + 256u];
+    }
+    return;
+  }
+
+  // Mode 1: Global bitonic compare-exchange for j >= 512 (each thread handles 1 pair)
   let k = params.stage_step.x;
   let j = params.stage_step.y;
-  let ixj = idx ^ j;
-  if (ixj > idx && ixj < padded_n) {
-    let ascending = (idx & k) == 0u;
-    let ka = sort_keys[idx];
-    let kb = sort_keys[ixj];
-    // Descending order for back-to-front: want larger depth earlier when ascending block
+  let gtid = gid.x;
+  let lo_mask = j - 1u;
+  let p = ((gtid & ~lo_mask) << 1u) | (gtid & lo_mask);
+  let q = p | j;
+  if (q < padded_n) {
+    let ascending = (p & k) == 0u;
+    let ka = sort_keys[p];
+    let kb = sort_keys[q];
     let should_swap = select(ka > kb, ka < kb, ascending);
     if (should_swap) {
-      let ia = sort_indices[idx];
-      sort_keys[idx] = kb;
-      sort_keys[ixj] = ka;
-      sort_indices[idx] = sort_indices[ixj];
-      sort_indices[ixj] = ia;
+      let ia = sort_indices[p];
+      sort_keys[p] = kb;
+      sort_keys[q] = ka;
+      sort_indices[p] = sort_indices[q];
+      sort_indices[q] = ia;
     }
   }
 }
@@ -1013,7 +1192,9 @@ const FlintWebGPUCompute = {
   FLINT_SKIN_MODE_LBS,
   FLINT_SKIN_MODE_DQS,
   FLINT_PCG_PARAM_IDS,
+  buildFoliageComputeWGSL,
   FLINT_COMPUTE_FOLIAGE_WGSL,
+  FLINT_COMPUTE_FOLIAGE_SUBGROUPS_WGSL,
   FLINT_COMPUTE_PARTICLES_64K_WGSL,
   FLINT_COMPUTE_SKINNING_WGSL,
   FLINT_COMPUTE_3DGS_SORT_WGSL,

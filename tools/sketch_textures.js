@@ -114,10 +114,18 @@ function createFlintTextures(gl, textures, captured, draws, geometry, webgpu=nul
     if (!pending.size) return;
     if (!gl) {
       for (const image of pending) {
-        const {slot,w,h,rgba}=image;
-        image.gpu=textures[slot]=webgpu.uploadTexture(slot,w,h,rgba,{dynamic:true,mipmaps:false});
-        image.uploaded=true;
-        image.dirty=null;
+        const { slot, w, h, rgba, dirty } = image;
+        if (image.uploaded && dirty && typeof webgpu.uploadTextureSubRect === "function") {
+          const sw = dirty.right - dirty.left;
+          const sh = dirty.bottom - dirty.top;
+          if (sw > 0 && sh > 0 && webgpu.uploadTextureSubRect(slot, dirty.left, dirty.top, sw, sh, w, rgba)) {
+            image.dirty = null;
+            continue;
+          }
+        }
+        image.gpu = textures[slot] = webgpu.uploadTexture(slot, w, h, rgba, { dynamic: true, mipmaps: false });
+        image.uploaded = true;
+        image.dirty = null;
       }
       pending.clear();
       return;
