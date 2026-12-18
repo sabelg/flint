@@ -202,9 +202,9 @@ export async function runThreeStockTrial(config = {}) {
 
   // Matching hemisphere sky fill + directional sun with 1024x1024 shadow frustum [-28, 28]
   const hemi = new THREE.HemisphereLight(
-    new THREE.Color(heavy.skyZenith[0] * 1.2, heavy.skyZenith[1] * 1.2, heavy.skyZenith[2] * 1.2),
+    new THREE.Color(heavy.skyZenith[0], heavy.skyZenith[1], heavy.skyZenith[2]),
     new THREE.Color(heavy.skyHorizon[0], heavy.skyHorizon[1], heavy.skyHorizon[2]),
-    0.55,
+    0.85,
   );
   scene.add(hemi);
 
@@ -273,12 +273,12 @@ export async function runThreeStockTrial(config = {}) {
       const outerAngle = Math.acos(Math.max(-1, Math.min(1, l.outerCos)));
       const innerAngle = Math.acos(Math.max(-1, Math.min(1, l.innerCos)));
       const penumbra = outerAngle > 1e-4 ? Math.max(0, Math.min(1, 1 - innerAngle / outerAngle)) : 0.25;
-      obj = new THREE.SpotLight(col, l.intensity * 1.6, l.radius, outerAngle, penumbra, 2.0);
+      obj = new THREE.SpotLight(col, l.intensity, l.radius, outerAngle, penumbra, 2.0);
       obj.castShadow = false;
       scene.add(obj);
       scene.add(obj.target);
     } else {
-      obj = new THREE.PointLight(col, l.intensity * 1.2, l.radius, 2.0);
+      obj = new THREE.PointLight(col, l.intensity, l.radius, 2.0);
       obj.castShadow = false;
       scene.add(obj);
     }
@@ -492,6 +492,8 @@ export async function runThreeGltfTrial(config = {}) {
   canvas.id = "bench-canvas";
   canvas.width = width;
   canvas.height = height;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
   if (!canvas.parentElement) document.body.appendChild(canvas);
 
   const renderer = new THREE.WebGPURenderer({
@@ -571,6 +573,8 @@ export async function runThreeGltfTrial(config = {}) {
   let resolveInFlight = false;
   let visualCapture = null;
   let prevRaf = null;
+  let lastRenderCalls = 0;
+  let lastRenderTris = 0;
 
   const totalFrames = warmup + frames;
   const gpuDevice = renderer.backend?.device;
@@ -588,6 +592,13 @@ export async function runThreeGltfTrial(config = {}) {
     if (f >= warmup) {
       cpuSamples.push(cpuMs);
       if (prevRaf !== null) wallSamples.push(loopNow - prevRaf);
+      lastRenderCalls = renderer.info?.render?.calls ?? 0;
+      lastRenderTris = renderer.info?.render?.triangles ?? 0;
+      if (lastRenderTris <= 0) {
+        throw new Error(
+          `ZERO-CHEAT WORK AUDIT FAILED on Three.js glTF (${sceneName}) frame ${f}: rendered ${lastRenderTris} triangles`,
+        );
+      }
       if (!resolveInFlight && renderer.backend?.trackTimestamp) {
         resolveInFlight = true;
         Promise.all([
@@ -646,6 +657,11 @@ export async function runThreeGltfTrial(config = {}) {
     loadMs,
     meshCount,
     triangleCount: triCount,
+    renderCounts: {
+      drawCalls: lastRenderCalls,
+      triangles: lastRenderTris,
+      trackTimestamp: Boolean(renderer.backend?.trackTimestamp),
+    },
     adapter: {
       vendor: adapterInfo.vendor || "",
       architecture: adapterInfo.architecture || "",

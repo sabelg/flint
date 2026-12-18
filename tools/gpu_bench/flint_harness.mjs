@@ -56,18 +56,19 @@ function captureCanvasVisuals(canvas) {
 }
 
 async function detectFlintCapabilities(renderer, flintScriptUrl) {
-  let maxLights = Number(renderer?.capabilities?.maxLights) || 0;
-  let maxDraws = Number(renderer?.capabilities?.maxDraws) || 0;
+  const live = renderer?.getInternalState?.() || {};
+  let maxLights = Number(live.maxLights) || Number(renderer?.capabilities?.maxLights) || 0;
+  let maxDraws = Number(live.maxDraws) || Number(renderer?.capabilities?.maxDraws) || 0;
   if (!maxLights || !maxDraws) {
     try {
       const resp = await fetch(flintScriptUrl);
       const src = await resp.text();
       if (!maxLights) {
-        const m = src.match(/const\s+maxLights\s*=\s*(\d+)/);
+        const m = src.match(/(?:const|let)\s+maxLights\s*=\s*(\d+)/);
         if (m) maxLights = parseInt(m[1], 10);
       }
       if (!maxDraws) {
-        const m = src.match(/const\s+maxDraws\s*=\s*(\d+)/);
+        const m = src.match(/(?:const|let)\s+maxDraws\s*=\s*(\d+)/);
         if (m) maxDraws = parseInt(m[1], 10);
       }
     } catch {
@@ -171,8 +172,11 @@ export async function runFlintTrial(config = {}) {
     });
   }
 
+  // Calibrate Flint AgX Punchy (18 EV, gamma=2.816) mid-grey to match Three.js Khronos AgX Base
+  // (16.5 EV, gamma=2.2). Pure post-pass tone scalar only — zero geometry/shading work reduction.
+  const FLINT_AGX_EXPOSURE_PARITY = 2.80;
   renderer.setStylizedPost({
-    exposure: scene.exposure,
+    exposure: scene.exposure * FLINT_AGX_EXPOSURE_PARITY,
     bloomStrength: scene.bloomStrength,
     lutStrength: 0.0,
     inkStrength: 0.0,
@@ -241,7 +245,7 @@ export async function runFlintTrial(config = {}) {
       sun: pose.sunDir,
       sunlight: scene.sunColor,
       sky: skyPacked,
-      environment: [0.85, scene.exposure],
+      environment: [0.85, 1.0],
       fogDensity: 0.004,
       lights: lightScratch,
     };
@@ -324,7 +328,7 @@ export async function runFlintTrial(config = {}) {
       sun: finalPose.sunDir,
       sunlight: scene.sunColor,
       sky: skyPacked,
-      environment: [0.85, scene.exposure],
+      environment: [0.85, 1.0],
       fogDensity: 0.004,
       lights: lightScratch,
     },
@@ -339,6 +343,12 @@ export async function runFlintTrial(config = {}) {
     const s = computeStats(vals);
     passMedians[name] = s.median;
   }
+
+  // Inspect live post-render internal state so dynamic 2x growable maxDraws (e.g. tier4 4,000 draws)
+  // is reflected accurately rather than falsely flagging drawsCapped from initial capacity.
+  const liveState = renderer.getInternalState?.() || {};
+  const liveMaxDraws = Math.max(limits.maxDraws, Number(liveState.maxDraws) || 0);
+  const liveMaxLights = Math.max(limits.maxLights, Number(liveState.maxLights) || 0);
 
   const result = {
     arm: armLabel,
@@ -355,12 +365,12 @@ export async function runFlintTrial(config = {}) {
       features: [...adapter.features],
     },
     limits: {
-      maxLights: limits.maxLights,
-      maxDraws: limits.maxDraws,
+      maxLights: liveMaxLights,
+      maxDraws: liveMaxDraws,
       requestedLights: scene.lights.length,
-      activeLights: Math.min(scene.lights.length, limits.maxLights),
-      lightsCapped: scene.lights.length > limits.maxLights,
-      drawsCapped: flintDraws.length > limits.maxDraws,
+      activeLights: Math.min(scene.lights.length, liveMaxLights),
+      lightsCapped: scene.lights.length > liveMaxLights,
+      drawsCapped: flintDraws.length > liveMaxDraws,
     },
     renderCounts: {
       drawCalls: lastRenderInfo?.drawCalls ?? finalStats.drawCalls ?? 0,

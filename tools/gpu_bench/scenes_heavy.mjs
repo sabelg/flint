@@ -18,6 +18,7 @@ export const TIER_LIST = Object.freeze([
   "tier3_32",
   "tier3_64",
   "tier3_128",
+  "tier4",
 ]);
 
 function mulberry32(seed) {
@@ -748,6 +749,134 @@ function buildTier3Scene(lightCount) {
   };
 }
 
+function buildTier4Scene() {
+  // Mega-Overdraw Stress Test:
+  // 16 deep vaulted occlusion bays from z = +4 .. -44 producing 8x-12x depth complexity
+  // along the camera view ray:
+  // - 2,400 unique opaque PBR draws (128 structural bay/occluder meshes + 2,272 dense
+  //   overlapping sculpted meshes in deterministic scrambled depth order)
+  // - 16 instanced prop groups x 100 instances = 1,600 instanced props
+  // - 4,000 total mesh instances, ~3.20M triangles, 8 dynamic lights, 1024^2 shadow map.
+  const rng = mulberry32(433704);
+  const meshes = [
+    makeArchPanel(32, 9.6, 6.4, 0.85),                    // 0: 272 tris (vaulted arch occlusion baffles)
+    makeTorusKnot(48, 14, 2, 3, 0.74, 0.22),              // 1: 1344 tris (dense occluded hero sculptures)
+    makeSculptedSphere(32, 21, 0.78, 0.12, 6),            // 2: 1280 tris (layered carved reliefs/orbs)
+    makeFlutedColumn(30, 16, 0.44, 0.50, 5.8, 12, 0.08),  // 3: 1020 tris (heavy fluted columns)
+    makeSubdividedBox(1, 1, 1, 4),                        // 4: 192 tris (corridor slabs & occlusion screens)
+    makeSculptedSphere(12, 11, 0.40, 0.08, 4),            // 5: 240 tris (instanced architectural medallions)
+  ];
+
+  const draws = [];
+  const addDraw = (meshId, px, py, pz, rx, ry, rz, sx, sy, sz, mat) => {
+    draws.push({
+      meshId,
+      matrix: composeTrsColumnMajor(px, py, pz, rx, ry, rz, sx, sy, sz),
+      ...mat,
+    });
+  };
+
+  // 16 deep vaulted occlusion bays along -Z from z = +4.0 down to z = -44.0 (step = 3.2m)
+  // 16 bays x 8 structural/occluder pieces = 128 unique draws
+  const bays = 16;
+  for (let b = 0; b < bays; b++) {
+    const z = 4.0 - b * 3.2;
+    addDraw(4, 0, -0.3, z, 0, 0, 0, 14.4, 0.6, 3.4, sampleMaterial(rng, false));
+    addDraw(4, 0, 6.7, z, 0, 0, 0, 14.4, 0.6, 3.4, sampleMaterial(rng, false));
+    addDraw(4, -7.0, 3.2, z, 0, 0, 0, 0.7, 6.8, 3.4, sampleMaterial(rng, false));
+    addDraw(4, 7.0, 3.2, z, 0, 0, 0, 0.7, 6.8, 3.4, sampleMaterial(rng, false));
+    addDraw(0, 0, 0, z, 0, 0, 0, 1.38, 1.0, 1.0, sampleMaterial(rng, false));
+    // Staggered overlapping partial occlusion baffles to sustain 8x-12x overdraw depth
+    const screenX = ((b % 3) - 1) * 2.15;
+    addDraw(4, screenX, 2.4, z - 0.85, 0, (b % 2 ? 0.09 : -0.09), 0, 3.8, 4.6, 0.45, sampleMaterial(rng, false));
+    addDraw(3, -3.5, 2.9, z - 0.55, 0, 0, 0, 1.05, 1.0, 1.05, sampleMaterial(rng, false));
+    addDraw(3, 3.5, 2.9, z - 0.55, 0, 0, 0, 1.05, 1.0, 1.05, sampleMaterial(rng, false));
+  }
+
+  // 2,272 dense overlapping sculpted PBR objects scrambled across all 16 bays
+  // Total unique opaque PBR draws = 128 + 2,272 = 2,400!
+  for (let i = 0; i < 2272; i++) {
+    const bay = (i * 11 + 5) % bays; // coprime stride -> deterministic scrambled depth order
+    const z = 4.2 - bay * 3.2 - rng() * 2.8;
+    const x = (rng() - 0.5) * 11.4;
+    const y = 0.55 + rng() * 5.3;
+    const pick = i % 3;
+    const meshId = pick === 0 ? 1 : (pick === 1 ? 2 : 3);
+    const sx = meshId === 3 ? 0.52 : (0.68 + rng() * 0.50);
+    const sy = meshId === 3 ? 0.48 : sx;
+    const sz = sx;
+    const mat = sampleMaterial(rng, true);
+    addDraw(meshId, x, y, z, rng() * 3.14, rng() * 6.28, rng() * 3.14, sx, sy, sz, mat);
+  }
+
+  // 16 instanced prop groups x 100 instances = 1,600 instanced props -> 4,000 total mesh instances!
+  const instancedGroups = [];
+  for (let g = 0; g < 16; g++) {
+    const count = 100;
+    const matrices = new Float32Array(count * 16);
+    for (let k = 0; k < count; k++) {
+      const bay = (k * 5 + g) % bays;
+      const z = 3.6 - bay * 3.2 - (g % 2) * 1.1;
+      const x = (((k * 13 + g * 7) % 11) - 5) * 1.15;
+      const y = 0.55 + ((k + g) % 6) * 0.96;
+      const s = 0.55 + (k % 4) * 0.14;
+      const m = composeTrsColumnMajor(x, y, z, k * 0.27, g * 0.53, 0, s, s, s);
+      matrices.set(m, k * 16);
+    }
+    instancedGroups.push({
+      meshId: 5,
+      count,
+      matrices,
+      ...sampleMaterial(rng, false),
+    });
+  }
+
+  // 8 dynamic lights distributed through the 16 vaulted bays
+  const lights = [];
+  for (let i = 0; i < 8; i++) {
+    const isSpot = (i % 4 === 3);
+    lights.push({
+      type: isSpot ? "spot" : "point",
+      basePos: [(i % 2 === 0 ? -2.9 : 2.9), isSpot ? 5.2 : 4.4, 2.0 - i * 6.0],
+      dir: isSpot ? [(i % 2 === 0 ? 0.15 : -0.15), -1.0, -0.15] : [0, -1, 0],
+      innerCos: 0.88,
+      outerCos: 0.72,
+      color: i % 2 === 0 ? [1.0, 0.82, 0.58] : [0.64, 0.84, 1.0],
+      intensity: isSpot ? 5.2 : 4.4,
+      radius: 13.0,
+      phase: i * 1.15,
+      amp: [0.55, 0.22, 0.55],
+    });
+  }
+
+  return {
+    id: "tier4",
+    name: "Tier 4: Mega-Overdraw Vault (4,000 Instances, ~3.20M Tris, 8-12x Depth, 8 Lights)",
+    meshes,
+    draws,
+    instancedGroups,
+    lights,
+    camera: {
+      baseEye: [0.0, 2.9, 9.8],
+      baseTarget: [0.0, 2.7, -26.0],
+      orbitX: 1.5,
+      orbitY: 0.28,
+      orbitZ: 0.95,
+      fovY: 55,
+      near: 0.2,
+      far: 240,
+    },
+    sunBase: [0.35, 0.88, 0.32],
+    sunColor: [2.5, 2.38, 2.15],
+    skyZenith: [0.05, 0.08, 0.14],
+    skyHorizon: [0.15, 0.18, 0.24],
+    exposure: 1.05,
+    bloomStrength: 0.22,
+    bloomThreshold: 1.0,
+    bloomRadius: 0.38,
+  };
+}
+
 export function buildHeavyScene(tierId) {
   let scene;
   if (tierId === "tier1") scene = buildTier1Scene();
@@ -755,6 +884,7 @@ export function buildHeavyScene(tierId) {
   else if (tierId === "tier3_32") scene = buildTier3Scene(32);
   else if (tierId === "tier3_64") scene = buildTier3Scene(64);
   else if (tierId === "tier3_128") scene = buildTier3Scene(128);
+  else if (tierId === "tier4") scene = buildTier4Scene();
   else throw new Error(`Unknown benchmark tier: ${tierId}`);
 
   // Compute exact scene geometry totals for auditability
@@ -851,9 +981,11 @@ export function packFlintLights(scene, timeSec, outBuffer) {
 }
 
 export function packSkyRgbU32(rgb) {
-  const r = Math.max(0, Math.min(255, Math.round(rgb[0] * 255)));
-  const g = Math.max(0, Math.min(255, Math.round(rgb[1] * 255)));
-  const b = Math.max(0, Math.min(255, Math.round(rgb[2] * 255)));
+  // Flint's `_unpackSkyRgb` applies gamma-2.0 (`(c/255)^2`) to recover linear sky radiance,
+  // so encode linear sky RGB with `sqrt` to match Three.js's linear sky/hemisphere color.
+  const r = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[0])) * 255)));
+  const g = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[1])) * 255)));
+  const b = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[2])) * 255)));
   return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
 }
 

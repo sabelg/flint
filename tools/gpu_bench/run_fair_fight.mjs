@@ -126,6 +126,8 @@ const MIME = {
 function startBenchServer({ flintRoot, threeDir, scenesDir }) {
   const flintToolsDir = path.join(flintRoot, "tools");
   const hasMeshlets = fs.existsSync(path.join(flintToolsDir, "sketch_meshlets.js"));
+  const hasMegabuffer = fs.existsSync(path.join(flintToolsDir, "sketch_megabuffer.js"));
+  const hasVisbuffer = fs.existsSync(path.join(flintToolsDir, "sketch_visbuffer.js"));
 
   const flintHtml = `<!doctype html>
 <html><head><meta charset="utf-8"><title>Flint WebGPU Bench</title>
@@ -133,6 +135,8 @@ function startBenchServer({ flintRoot, threeDir, scenesDir }) {
 </head><body>
 <canvas id="bench-canvas" width="1280" height="720"></canvas>
 ${hasMeshlets ? '<script src="/flint/sketch_meshlets.js"></script>' : ""}
+${hasMegabuffer ? '<script src="/flint/sketch_megabuffer.js"></script>' : ""}
+${hasVisbuffer ? '<script src="/flint/sketch_visbuffer.js"></script>' : ""}
 <script src="/flint/sketch_webgpu.js"></script>
 <script type="module">
 import { runFlintTrial } from "/bench/flint_harness.mjs";
@@ -569,14 +573,29 @@ async function main() {
       cfg.width = cfg.width || opts.width;
       cfg.height = cfg.height || opts.height;
       const res = await runSingleBrowserTrial(browser, srv.baseUrl, "three-gltf", cfg, opts.allowSwiftshader);
-      if (opts.pngDir && res.visual?.pngDataUrl) {
-        fs.mkdirSync(opts.pngDir, { recursive: true });
-        const pngBuf = Buffer.from(res.visual.pngDataUrl.split(",")[1], "base64");
-        const pngPath = path.join(opts.pngDir, `three_${cfg.sceneName}.png`);
-        fs.writeFileSync(pngPath, pngBuf);
-        res.visual.pngPath = pngPath;
+      if (res.visual?.pngDataUrl) {
+        const measured = measurePngLuma(res.visual.pngDataUrl);
+        if (measured) Object.assign(res.visual, measured);
+        if (opts.pngDir) {
+          fs.mkdirSync(opts.pngDir, { recursive: true });
+          const pngBuf = Buffer.from(res.visual.pngDataUrl.split(",")[1], "base64");
+          const pngPath = path.join(opts.pngDir, `three_${cfg.sceneName}.png`);
+          fs.writeFileSync(pngPath, pngBuf);
+          res.visual.pngPath = pngPath;
+        }
       }
       delete res.visual?.pngDataUrl;
+      if (
+        !res.visual ||
+        !Number.isFinite(res.visual.meanLuma) ||
+        !Number.isFinite(res.visual.nonBlackRatio) ||
+        res.visual.meanLuma <= 0.05 ||
+        res.visual.nonBlackRatio <= 0.20
+      ) {
+        throw new Error(
+          `TRACK C VISUAL AUDIT FAILED on Three.js (${cfg.sceneName}): meanLuma=${res.visual?.meanLuma}, nonBlackRatio=${res.visual?.nonBlackRatio}`,
+        );
+      }
       if (opts.out) {
         fs.writeFileSync(opts.out, JSON.stringify(res, null, 2));
       } else {
@@ -739,7 +758,11 @@ async function main() {
     );
     for (const t of tierResults) {
       const c = t.comparison;
-      const trisK = `${Math.round(t.sceneSummary.totalTriangles / 1000)}k`;
+      const totalTris = t.sceneSummary.totalTriangles || 0;
+      const trisK =
+        totalTris >= 1000000
+          ? `${(totalTris / 1000000).toFixed(2)}M`
+          : `${Math.round(totalTris / 1000)}k`;
       const ratioStr = c.speedupThreeOverFlint ? `${c.speedupThreeOverFlint.toFixed(2)}x` : "n/a";
       const capTag = c.flintLightsCapped ? "*" : "";
       const visStr = t.visualParity

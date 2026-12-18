@@ -27,6 +27,7 @@ from flint.core.transform import Quat, trs
 from std.os.path import exists
 from flint.platform.os import env_now, get_time
 from flint.platform.vulkan import VulkanGpu, call2, get32, get64, put32, put64
+from flint.render.aaa_raster_fallbacks import AAA_FALLBACK_OFF
 from flint.render.aaa_renderer import AaaUploadedModel, FlintAaaVulkanRenderer
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.flip import flip_error_map, flip_mean
@@ -40,6 +41,7 @@ comptime SOTA_BENCH_SKINNED = 3
 
 comptime SOTA_BENCH_PRESET_DEFAULT = 0  # renderer defaults: VSM + TSR, no RT GI
 comptime SOTA_BENCH_PRESET_HIGH = 1  # + RT GI (Area B hybrid surface cache + world radiance cache) + RT reflections
+comptime SOTA_BENCH_PRESET_MATCHED_PBR = 2  # Track C1 apples-to-apples PBR parity (VSM + Bloom + AgX; no RT/SVGF/TSR/Atmo/GTAO/SSR)
 
 comptime _VK_STYPE_MEMORY_PROPERTIES_2: UInt32 = 1000059006
 comptime _VK_STYPE_MEMORY_BUDGET_EXT: UInt32 = 1000237000
@@ -458,7 +460,29 @@ def sota_bench_apply_preset(mut ren: FlintAaaVulkanRenderer, preset: Int, scene:
     ren.exposure = scene.exposure
     ren.vsm_scene_center = (scene.bmin + scene.bmax) * Float32(0.5)
     ren.vsm_ortho_half_extent = max(Float32(16.0), ((scene.bmax - scene.bmin) * Float32(0.5)).length())
-    if preset == SOTA_BENCH_PRESET_HIGH and ren.vk.has_ray_query:
+    if preset == SOTA_BENCH_PRESET_MATCHED_PBR:
+        # Track C1 Matched PBR Parity: direct PBR + single VSM sun shadow + bloom + AgX (matches Three.js r187)
+        ren.enable_rt_gi = False
+        ren.enable_rt_reflections = False
+        ren.enable_rt_shadows = False
+        ren.enable_restir_di = False
+        ren.enable_restir_gi = False
+        ren.enable_spec_reblur = False
+        ren.svgf_passes = 0
+        ren.sota_gi.mode = SOTA_GI_MODE_LEGACY
+        ren.sota_atmo.enabled = False
+        ren.enable_aerial_perspective = False
+        ren.enable_froxel_fog = False
+        ren.tsr_history_weight = Float32(0.0)
+        ren.tsr_sharpness = Float32(0.0)
+        ren.enable_vsm = True
+        ren.enable_vsm_clipmap_cascades = False
+        ren.sota_shadow.contact = False
+        ren.bloom_intensity = Float32(0.18)
+        ren.enable_auto_exposure = False
+        ren.raster_fallbacks.gtao_mode = AAA_FALLBACK_OFF
+        ren.raster_fallbacks.ssr_mode = AAA_FALLBACK_OFF
+    elif preset == SOTA_BENCH_PRESET_HIGH and ren.vk.has_ray_query:
         ren.enable_rt_gi = True
         ren.enable_rt_reflections = True
         ren.gi_rays_per_pixel = 4
@@ -541,7 +565,7 @@ def sota_bench_run(
         sota_bench_draw_scene(ren, scene)
         if variant == SOTA_BENCH_SKINNED:
             sota_bench_draw_characters(ren, chars, Float32(f) * Float32(1.0 / 30.0), Vec3(char_origin.x - 2.0, scene.bmin.y, char_origin.z), Float32(1.2))
-        if not ren.render_frame():
+        if not ren.render_frame(capture_readback=False):
             return res^
         var t2 = get_time()
         if f < warmup:
@@ -588,6 +612,15 @@ def sota_bench_run(
             res.passes[j] = res.passes[j - 1].copy()
             res.passes[j - 1] = tmp^
             j -= 1
+    if ren.deferred_readback:
+        # Execute one final synchronous verification frame (outside timed loop) for exact PNG/luma readback
+        var v_cam = sota_bench_camera(scene, variant, max(0, frames - 1), frames)
+        ren.sun_dir = sota_bench_sun(scene, variant, max(0, frames - 1), frames)
+        ren.begin_frame(v_cam[0], v_cam[1], fov_y_deg=scene.fov_deg, near_z=scene.near_z)
+        sota_bench_draw_scene(ren, scene)
+        if variant == SOTA_BENCH_SKINNED:
+            sota_bench_draw_characters(ren, chars, Float32(total) * Float32(1.0 / 30.0), Vec3(char_origin.x - 2.0, scene.bmin.y, char_origin.z), Float32(1.2))
+        _ = ren.render_frame(capture_readback=True)
     res.pixels = ren.readback_pixels()
     res.ok = len(res.pixels) == ren.output_w * ren.output_h
     return res^
