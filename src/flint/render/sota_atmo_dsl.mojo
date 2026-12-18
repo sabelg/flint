@@ -4,6 +4,8 @@ Used by the sky / aerial-perspective passes (`sota_atmo_gpu`), the volumetric cl
 night sky (`sota_atmo_night`) and the GPU IBL bake (`sota_atmo_ibl`). Each helper mirrors a CPU function of
 `sota_atmo_core`. Constants per frame: `b_globals[SOTA_ATMO_G .. +64)` and `[SOTA_ATMO_G2 .. +64)`.
 """
+from std.collections import List
+from flint.render.spirv import DECORATION_BINDING, DECORATION_NON_WRITABLE, OP_DECORATE
 from flint.render.shader_dsl import (
     BufferRef,
     GpuBool,
@@ -117,6 +119,74 @@ struct _Atmo(Copyable, Movable):
         self.moon_alb = b.load_f32(dsl.u32(UInt32(w + 39)))
 
 
+struct _AtmoApplySurface(Copyable, Movable):
+    """Minimal atmosphere constants needed by surface aerial-perspective pixels (2 loads vs 40 in `_Atmo`)."""
+    var kpu: GpuF32
+    var ap_max: GpuF32
+
+    def __init__(out self, mut dsl: ShaderDsl, b: BufferRef[1]):
+        var w = SOTA_ATMO_G
+        self.kpu = b.load_f32(dsl.u32(UInt32(w + 19)))
+        self.ap_max = b.load_f32(dsl.u32(UInt32(w + 31)))
+
+
+struct _AtmoApplySky(Copyable, Movable):
+    """Minimal planet geometry constants needed by sky-view & transmittance lookup (3 loads vs 40 in `_Atmo`)."""
+    var rb: GpuF32
+    var rt: GpuF32
+    var r_cam: GpuF32
+
+    def __init__(out self, mut dsl: ShaderDsl, b: BufferRef[1]):
+        var w = SOTA_ATMO_G
+        self.rb = b.load_f32(dsl.u32(UInt32(w + 17)))
+        self.rt = b.load_f32(dsl.u32(UInt32(w + 18)))
+        self.r_cam = b.load_f32(dsl.u32(UInt32(w + 23)))
+
+
+def _load_atmo_apply_params(mut dsl: ShaderDsl, b: BufferRef[1]) -> _AtmoApplySurface:
+    """Loads only the 2 surface AP fields (`kpu`, `ap_max`), stripping 38 dead `_Atmo` loads on surface pixels."""
+    return _AtmoApplySurface(dsl, b)
+
+
+def _load_atmo_apply_sky(mut dsl: ShaderDsl, b: BufferRef[1]) -> _AtmoApplySky:
+    """Loads only the 3 sky-geometry fields (`rb`, `rt`, `r_cam`) inside the `is_sky` branch."""
+    return _AtmoApplySky(dsl, b)
+
+
+def _annotate_readonly_spirv_bindings(words: List[UInt32], ro_bindings: List[Int]) -> List[UInt32]:
+    """Inserts `OpDecorate <var_id> NonWritable` (24) on every storage buffer whose Binding is in `ro_bindings`."""
+    if len(words) < 5 or len(ro_bindings) == 0:
+        return words.copy()
+    var out = List[UInt32](capacity=len(words) + len(ro_bindings) * 3)
+    for h in range(5):
+        out.append(words[h])
+    var i = 5
+    var n = len(words)
+    while i < n:
+        var w = words[i]
+        var wc = Int(w >> UInt32(16))
+        var op = w & UInt32(0xFFFF)
+        if wc <= 0 or i + wc > n:
+            for rem in range(i, n):
+                out.append(words[rem])
+            break
+        for k in range(wc):
+            out.append(words[i + k])
+        if op == OP_DECORATE and wc == 4 and words[i + 2] == DECORATION_BINDING:
+            var bind_idx = Int(words[i + 3])
+            var is_ro = False
+            for r in range(len(ro_bindings)):
+                if ro_bindings[r] == bind_idx:
+                    is_ro = True
+                    break
+            if is_ro:
+                out.append((UInt32(3) << UInt32(16)) | OP_DECORATE)
+                out.append(words[i + 1])
+                out.append(DECORATION_NON_WRITABLE)
+        i += wc
+    return out^
+
+
 struct _Medium(Copyable, Movable):
     var sig_r: GpuVec3
     var sig_m: GpuVec3
@@ -204,17 +274,23 @@ def _bilerp_buf(
     return top * (1.0 - ty) + bot * ty
 
 
-def _sample_trans(mut dsl: ShaderDsl, b: BufferRef[1], off: GpuU32, a: _Atmo, r_in: GpuF32, mu_in: GpuF32) -> GpuVec3:
-    var r = clamp_f(r_in, a.rb, a.rt)
-    var mu = max_f(mu_in, _horizon_mu(r, a.rb))
-    var hh = sqrt_f(a.rt * a.rt - a.rb * a.rb)
-    var rho = sqrt_f(max_f(r * r - a.rb * a.rb, 0.0))
-    var d = _top_dist(r, mu, a.rt)
-    var d_min = a.rt - r
+def _sample_trans_radii(
+    mut dsl: ShaderDsl, b: BufferRef[1], off: GpuU32, rb: GpuF32, rt: GpuF32, r_in: GpuF32, mu_in: GpuF32
+) -> GpuVec3:
+    var r = clamp_f(r_in, rb, rt)
+    var mu = max_f(mu_in, _horizon_mu(r, rb))
+    var hh = sqrt_f(rt * rt - rb * rb)
+    var rho = sqrt_f(max_f(r * r - rb * rb, 0.0))
+    var d = _top_dist(r, mu, rt)
+    var d_min = rt - r
     var d_max = rho + hh
     var x_mu = saturate((d - d_min) / max_f(d_max - d_min, 1e-6))
     var x_r = saturate(rho / hh)
     return _bilerp_buf(dsl, b, off, SOTA_ATMO_TRANS_W, SOTA_ATMO_TRANS_H, x_mu * Float32(SOTA_ATMO_TRANS_W - 1), x_r * Float32(SOTA_ATMO_TRANS_H - 1), False)
+
+
+def _sample_trans(mut dsl: ShaderDsl, b: BufferRef[1], off: GpuU32, a: _Atmo, r_in: GpuF32, mu_in: GpuF32) -> GpuVec3:
+    return _sample_trans_radii(dsl, b, off, a.rb, a.rt, r_in, mu_in)
 
 
 def _sample_ms(mut dsl: ShaderDsl, b: BufferRef[1], off: GpuU32, a: _Atmo, r: GpuF32, mu_s: GpuF32) -> GpuVec3:
@@ -333,10 +409,12 @@ def _height_fog_od(dens: GpuF32, k_in: GpuF32, base_y: GpuF32, cam_y: GpuF32, di
 
 
 
-def _sky_view_radiance(mut dsl: ShaderDsl, b: BufferRef[1], s_off: GpuU32, a: _Atmo, d: GpuVec3) -> GpuVec3:
+def _sky_view_radiance_radii(
+    mut dsl: ShaderDsl, b: BufferRef[1], s_off: GpuU32, rb: GpuF32, r_cam: GpuF32, d: GpuVec3
+) -> GpuVec3:
     """Sky-view LUT radiance along the unit world direction `d` (`sample_sky_view`)."""
     var half_pi = Float32(1.5707963268)
-    var el_h = -_gacos(dsl, min_f(a.rb / a.r_cam, 1.0))
+    var el_h = -_gacos(dsl, min_f(rb / r_cam, 1.0))
     var horiz = sqrt_f(max_f(d.x() * d.x() + d.z() * d.z(), 0.0))
     var el = _gatan2(dsl, d.y(), horiz)
     var v_up = 0.5 - sqrt_f(saturate((el - el_h) / (half_pi - el_h))) * 0.5
@@ -344,3 +422,8 @@ def _sky_view_radiance(mut dsl: ShaderDsl, b: BufferRef[1], s_off: GpuU32, a: _A
     var v = select_f(el.ge(el_h), v_up, v_dn)
     var u = _gatan2(dsl, d.z(), d.x()) * Float32(0.159154943) + 0.5
     return _bilerp_buf(dsl, b, s_off, SOTA_ATMO_SKY_W, SOTA_ATMO_SKY_H, u * Float32(SOTA_ATMO_SKY_W) - 0.5, v * Float32(SOTA_ATMO_SKY_H) - 0.5, True)
+
+
+def _sky_view_radiance(mut dsl: ShaderDsl, b: BufferRef[1], s_off: GpuU32, a: _Atmo, d: GpuVec3) -> GpuVec3:
+    """Sky-view LUT radiance along the unit world direction `d` (`sample_sky_view`)."""
+    return _sky_view_radiance_radii(dsl, b, s_off, a.rb, a.r_cam, d)

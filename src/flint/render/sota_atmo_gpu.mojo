@@ -35,7 +35,7 @@ from flint.platform.vulkan import (
     put_float,
 )
 from flint.assets.bc_compress import encode_bc6h_hdr
-from flint.render.aaa_ibl import BakedIblEnvironment, _importance_sample_ggx, _radical_inverse_vdc, cube_face_direction, emit_eval_sh9_irradiance
+from flint.render.aaa_ibl import BakedIblEnvironment, _importance_sample_ggx, _radical_inverse_vdc, cube_face_direction
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_HDR_OUT, BIND_AAA_HISTORY
 from flint.render.spirv import MODEL_GL_COMPUTE
 from flint.render.shader_dsl import (
@@ -56,7 +56,6 @@ from flint.render.shader_dsl import (
     saturate,
     select_f,
     select_u,
-    select_vec3,
     sin_f,
     sqrt_f,
 )
@@ -126,6 +125,7 @@ from flint.render.sota_atmo_dsl import (
     SOTA_ATMO_G,
     SOTA_ATMO_G2,
     _Atmo,
+    _annotate_readonly_spirv_bindings,
     _ap_fetch,
     _bilerp_buf,
     _cs,
@@ -133,8 +133,11 @@ from flint.render.sota_atmo_dsl import (
     _gatan2,
     _ground_dist,
     _height_fog_od,
+    _load_atmo_apply_params,
+    _load_atmo_apply_sky,
     _march_segment,
     _sample_trans,
+    _sample_trans_radii,
     _step_integral,
     _light_term,
     _Medium,
@@ -143,6 +146,7 @@ from flint.render.sota_atmo_dsl import (
     _top_dist,
     _sun_vis,
     _sky_view_radiance,
+    _sky_view_radiance_radii,
 )
 
 
@@ -223,7 +227,9 @@ def sota_atmo_transmittance_shader() -> List[UInt32]:
     i_v.set(i + UInt32(1))
     dsl.end_loop()
     b_hist.store_vec3(t_off + (y * UInt32(SOTA_ATMO_TRANS_W) + x) * UInt32(4), _gexp3(-tau_v.get()))
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 # ============================================================================
@@ -304,7 +310,9 @@ def sota_atmo_multiscatter_shader() -> List[UInt32]:
         l2.z() / max_f(1.0 - f.z(), 1e-3),
     )
     b_hist.store_vec3(m_off + (y * UInt32(SOTA_ATMO_MS_DIM) + x) * UInt32(4), psi)
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 # ============================================================================
@@ -353,7 +361,9 @@ def sota_atmo_skyview_shader() -> List[UInt32]:
     l_v.set(l_v.get() + seg[1] * e_g * a.albedo)
     dsl.end_if()
     b_hist.store_vec3(s_off + (y * UInt32(SOTA_ATMO_SKY_W) + x) * UInt32(4), l_v.get())
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 # ============================================================================
@@ -420,7 +430,32 @@ def sota_atmo_aerial_shader() -> List[UInt32]:
     t_prev.set(t_end)
     s_v.set(s + UInt32(1))
     dsl.end_loop()
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
+
+
+def _eval_sh9_dsl(mut dsl: ShaderDsl, b_glob: BufferRef[1], sh_word_base: Int, d: GpuVec3) -> GpuVec3:
+    """Pure `ShaderDsl` (`ir_only=True`-safe) twin of `emit_eval_sh9_irradiance`."""
+    var nx = d.x()
+    var ny = d.y()
+    var nz = d.z()
+    var basis: List[GpuF32] = [
+        dsl.f32(1.0),
+        ny,
+        nz,
+        nx,
+        nx * ny,
+        ny * nz,
+        nz * nz * Float32(3.0) - Float32(1.0),
+        nx * nz,
+        nx * nx - ny * ny,
+    ]
+    var acc = dsl.vec3_const(0.0, 0.0, 0.0)
+    for k in range(9):
+        var w_off = dsl.u32(UInt32(sh_word_base + k * 3))
+        acc = acc + b_glob.load_vec3(w_off) * basis[k]
+    return GpuVec3(max_f(acc.x(), 0.0), max_f(acc.y(), 0.0), max_f(acc.z(), 0.0))
 
 
 # ============================================================================
@@ -430,7 +465,7 @@ def sota_atmo_aerial_shader() -> List[UInt32]:
 
 def sota_atmo_apply_shader() -> List[UInt32]:
     """Push: 0 W, 1 H, 2 trans_off, 3 sky_off, 4 ap_off, 5 cloud image offset, 6 cloud w, 7 cloud h, 8 cloud div."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
     var b_hdr = dsl.buffer[1](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
@@ -446,16 +481,24 @@ def sota_atmo_apply_shader() -> List[UInt32]:
     var cl_h = dsl.push_u32(7)
     var cl_div = dsl.push_u32(8)
     dsl.return_if(px.ge(w_u) | py.ge(h_u))
-    var a = _Atmo(dsl, b_glob)
+
     var flags = b_glob.load_u32(dsl.u32(UInt32(SOTA_ATMO_G + 41)))
     var base = (py * w_u + px) * UInt32(8)
     var z = b_hdr.load_f32(base + UInt32(3))
     var is_sky = z.ge(1.0e5)
-    var col_v = dsl.var_vec3(b_hdr.load_vec3(base))
+    var do_sky = is_sky & (flags & SOTA_ATMO_FLAG_SKY).ne(UInt32(0))
+    var do_ap = (~is_sky) & (flags & SOTA_ATMO_FLAG_AP).ne(UInt32(0))
+    var do_fog = (flags & SOTA_ATMO_FLAG_FOG).ne(UInt32(0))
+    dsl.return_if(~(do_sky | do_ap | do_fog))
+
+    var col_v = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
+    var col_dirty = dsl.var_u32(dsl.u32(0))
+    dsl.if_then(~do_sky)
+    col_v.set(b_hdr.load_vec3(base))
+    dsl.end_if()
 
     var fw = w_u.to_f32()
     var fh = h_u.to_f32()
-    var cam = b_glob.load_vec3(dsl.u32(32))
     var fwd = b_glob.load_vec3(dsl.u32(36))
     var tan_x = b_glob.load_f32(dsl.u32(39))
     var rgt = b_glob.load_vec3(dsl.u32(40))
@@ -469,84 +512,113 @@ def sota_atmo_apply_shader() -> List[UInt32]:
     var ndc_y = 1.0 - fy0 / fh * 2.0
     var ray = fwd + rgt * (ndc_x * tan_x) + up * (ndc_y * tan_y)
     var sec = ray.length()
-    var d = ray / sec
     var dist_w = z * sec
 
+    # Compute normalized world direction `d = ray / sec` ONLY when sky or height fog needs it
+    # (skips 3 divisions on all surface pixels when height fog is off!).
+    var d_v = dsl.var_vec3(ray)
+    dsl.if_then(do_sky | do_fog)
+    d_v.set(ray / sec)
+    dsl.end_if()
+
     # --- sky: LUT + sun disc + moon disc ---
-    dsl.if_then(is_sky & (flags & SOTA_ATMO_FLAG_SKY).ne(UInt32(0)))
-    var sky = _sky_view_radiance(dsl, b_hist, s_off, a, d)
+    dsl.if_then(do_sky)
+    var d_sky = d_v.get()
+    var asky = _load_atmo_apply_sky(dsl, b_glob)
+    var sky = _sky_view_radiance_radii(dsl, b_hist, s_off, asky.rb, asky.r_cam, d_sky)
     var sky_v = dsl.var_vec3(sky)
-    var above = _ground_dist(a.r_cam, d.y(), a.rb).lt(0.0)
-    var t_view = _sample_trans(dsl, b_hist, t_off, a, a.r_cam, d.y())
+    var above = _ground_dist(asky.r_cam, d_sky.y(), asky.rb).lt(0.0)
+    var t_view = _sample_trans_radii(dsl, b_hist, t_off, asky.rb, asky.rt, asky.r_cam, d_sky.y())
     var pix_ang = tan_y * 2.0 / fh
     # Sun disc (linear limb darkening normalised to the disc irradiance), 1-pixel analytic edge.
     dsl.if_then(above & (flags & SOTA_ATMO_FLAG_SUN_DISC).ne(UInt32(0)))
-    var ang_s = _gacos(dsl, d.dot(a.sun_d))
-    var cov_s = saturate((a.sun_ar - ang_s) / pix_ang + 0.5)
+    var sun_d = b_glob.load_vec3(dsl.u32(UInt32(SOTA_ATMO_G + 24)))
+    var sun_ar = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G + 27)))
+    var ang_s = _gacos(dsl, d_sky.dot(sun_d))
+    var cov_s = saturate((sun_ar - ang_s) / pix_ang + 0.5)
     dsl.if_then(cov_s.gt(0.0))
-    var s_rel = min_f(ang_s / a.sun_ar, 1.0)
+    var sun_e = b_glob.load_vec3(dsl.u32(UInt32(SOTA_ATMO_G + 28)))
+    var s_rel = min_f(ang_s / sun_ar, 1.0)
     var mu_disc = sqrt_f(max_f(1.0 - s_rel * s_rel, 0.0))
     var limb_u = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G + 43)))
     var limb = (1.0 - limb_u * (1.0 - mu_disc)) / (1.0 - limb_u * Float32(1.0 / 3.0))
-    var omega = (1.0 - cos_f(a.sun_ar)) * Float32(2.0 * 3.14159265358979)
+    var omega = (1.0 - cos_f(sun_ar)) * Float32(2.0 * 3.14159265358979)
     var disc_scale = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G + 40)))
-    sky_v.set(sky_v.get() + a.sun_e * t_view * (limb / omega * cov_s * disc_scale))
+    sky_v.set(sky_v.get() + sun_e * t_view * (limb / omega * cov_s * disc_scale))
     dsl.end_if()
     dsl.end_if()
     # Moon disc (Lommel-Seeliger, lit from the sun direction: the phase follows the geometry).
     var occ_v = dsl.var_f32_const(0.0)
     dsl.if_then(above & (flags & SOTA_ATMO_FLAG_MOON_DISC).ne(UInt32(0)))
-    var c_m = d.dot(a.moon_d)
+    var moon_d = b_glob.load_vec3(dsl.u32(UInt32(SOTA_ATMO_G + 32)))
+    var moon_ar = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G + 35)))
+    var c_m = d_sky.dot(moon_d)
     var ang_m = _gacos(dsl, c_m)
-    var cov_m = saturate((a.moon_ar - ang_m) / pix_ang + 0.5)
+    var cov_m = saturate((moon_ar - ang_m) / pix_ang + 0.5)
     occ_v.set(cov_m)
     dsl.if_then(cov_m.gt(0.0))
-    var s_m = min_f(sin_f(ang_m) / sin_f(a.moon_ar), 1.0)
-    var off = d - a.moon_d * c_m
+    var sun_dm = b_glob.load_vec3(dsl.u32(UInt32(SOTA_ATMO_G + 24)))
+    var sun_em = b_glob.load_vec3(dsl.u32(UInt32(SOTA_ATMO_G + 28)))
+    var moon_alb = b_glob.load_f32(dsl.u32(UInt32(SOTA_ATMO_G + 39)))
+    var s_m = min_f(sin_f(ang_m) / sin_f(moon_ar), 1.0)
+    var off = d_sky - moon_d * c_m
     var ol = max_f(off.length(), 1e-9)
     var tang = off / ol
     var nz = sqrt_f(max_f(1.0 - s_m * s_m, 0.0))
-    var nrm = tang * s_m - a.moon_d * nz
-    var mu0 = max_f(nrm.dot(a.sun_d), 0.0)
-    var ls = a.moon_alb * mu0 / (mu0 + max_f(nz, 1e-3))
-    sky_v.set(sky_v.get() + a.sun_e * t_view * (ls * cov_m))  # lit by the sun's top-of-atmosphere irradiance
+    var nrm = tang * s_m - moon_d * nz
+    var mu0 = max_f(nrm.dot(sun_dm), 0.0)
+    var ls = moon_alb * mu0 / (mu0 + max_f(nz, 1e-3))
+    sky_v.set(sky_v.get() + sun_em * t_view * (ls * cov_m))
     dsl.end_if()
     dsl.end_if()
     # --- sota:atmo r3: night sky (stars, Milky Way, airglow) behind the moon, then the cloud layer in front ---
     var nflags = b_glob.load_u32(dsl.u32(UInt32(SOTA_ATMO_G2 + SOTA_NIGHT_W_FLAGS)))
     dsl.if_then(above & (nflags & UInt32(1)).ne(UInt32(0)))
-    var night = emit_night_sky(dsl, b_glob, d, pix_ang)
+    var night = emit_night_sky(dsl, b_glob, d_sky, pix_ang)
     sky_v.set(sky_v.get() + night * t_view * (1.0 - occ_v.get()))
     dsl.end_if()
     dsl.if_then((nflags & UInt32(2)).ne(UInt32(0)))
     sky_v.set(emit_cloud_composite(dsl, b_hist, cl_off, cl_w, cl_h, cl_div, fx0, fy0, sky_v.get()))
     dsl.end_if()
     col_v.set(sky_v.get())
+    col_dirty.set(dsl.u32(1))
     dsl.end_if()
 
     # --- aerial perspective on surfaces ---
-    dsl.if_then((~is_sky) & (flags & SOTA_ATMO_FLAG_AP).ne(UInt32(0)))
+    dsl.if_then(do_ap)
     comptime N = SOTA_ATMO_AP_DIM
-    var dist_km = dist_w * a.kpu
+    var ap_p = _load_atmo_apply_params(dsl, b_glob)
+    var dist_km = dist_w * ap_p.kpu
+    # Early-out surfaces closer than 2 m (`0.002 km`): atmospheric scattering is visually zero
+    dsl.if_then(dist_km.ge(0.002))
     var fxc = (ndc_x + 1.0) * (0.5 * Float32(N)) - 0.5
     var fyc = (1.0 - ndc_y) * (0.5 * Float32(N)) - 0.5
-    var sc = sqrt_f(max_f(dist_km / a.ap_max, 0.0)) * Float32(N) - 1.0
+    var sc = sqrt_f(max_f(dist_km / ap_p.ap_max, 0.0)) * Float32(N) - 1.0
     var s0f = clamp_f(floor_f(sc), 0.0, Float32(N - 1))
     var s0 = s0f.saturate_u32()
-    var s1 = min_u(s0 + UInt32(1), dsl.u32(UInt32(N - 1)))
-    var fs = saturate(sc - s0f)
-    var f0 = _ap_fetch(dsl, b_hist, ap_off, fxc, fyc, s0)
-    var f1 = _ap_fetch(dsl, b_hist, ap_off, fxc, fyc, s1)
     var below = sc.lt(0.0)
+    var f0 = _ap_fetch(dsl, b_hist, ap_off, fxc, fyc, s0)
     var wb = saturate(sc + 1.0)
     var one3 = dsl.vec3_const(1.0, 1.0, 1.0)
-    var s_val = select_vec3(below, f0[0] * wb, f0[0] * (1.0 - fs) + f1[0] * fs)
-    var t_val = select_vec3(below, one3 * (1.0 - wb) + f0[1] * wb, f0[1] * (1.0 - fs) + f1[1] * fs)
-    col_v.set(col_v.get() * t_val + s_val)
+    var s_val_v = dsl.var_vec3(f0[0] * wb)
+    var t_val_v = dsl.var_vec3(one3 * (1.0 - wb) + f0[1] * wb)
+    # Branch around second slice fetch `f1`: eliminates 24 dead scalar SSBO loads/pixel when dist < slice 0!
+    dsl.if_then(~below)
+    var s1 = min_u(s0 + UInt32(1), dsl.u32(UInt32(N - 1)))
+    var fs = saturate(sc - s0f)
+    var f1 = _ap_fetch(dsl, b_hist, ap_off, fxc, fyc, s1)
+    s_val_v.set(f0[0] * (1.0 - fs) + f1[0] * fs)
+    t_val_v.set(f0[1] * (1.0 - fs) + f1[1] * fs)
+    dsl.end_if()
+    col_v.set(col_v.get() * t_val_v.get() + s_val_v.get())
+    col_dirty.set(dsl.u32(1))
+    dsl.end_if()
     dsl.end_if()
 
     # --- analytic exponential height-fog tail ---
-    dsl.if_then((flags & SOTA_ATMO_FLAG_FOG).ne(UInt32(0)))
+    dsl.if_then(do_fog)
+    var d_fog = d_v.get()
+    var cam_y = b_glob.load_f32(dsl.u32(33))
     var g0 = SOTA_ATMO_G + 45
     var f_dens = b_glob.load_f32(dsl.u32(UInt32(g0 + 0)))
     var f_start_z = b_glob.load_f32(dsl.u32(UInt32(g0 + 1)))
@@ -557,22 +629,27 @@ def sota_atmo_apply_shader() -> List[UInt32]:
     var f_max = b_glob.load_f32(dsl.u32(UInt32(g0 + 8)))
     var t0 = f_start_z * sec
     var t1 = select_f(is_sky, f_max, min_f(dist_w, f_max))
-    var od = _height_fog_od(f_dens, f_fall, f_base, cam.y(), d.y(), t0, t1)
+    var od = _height_fog_od(f_dens, f_fall, f_base, cam_y, d_fog.y(), t0, t1)
     dsl.if_then(od.gt(1e-6))
     var tr = _gexp(-od)
     var l_dir = b_glob.load_vec3(dsl.u32(48))
     var l_rad = b_glob.load_vec3(dsl.u32(52))
     var ibl_int = b_glob.load_f32(dsl.u32(55))
-    var sh = emit_eval_sh9_irradiance(dsl.raw_module()[], b_glob.buf_id, 72, d.x().id, d.y().id, d.z().id)
-    var amb = GpuVec3(GpuF32(dsl.mod_addr, sh[0]), GpuF32(dsl.mod_addr, sh[1]), GpuF32(dsl.mod_addr, sh[2])) * (ibl_int * 0.28)
-    var ph = _cs(d.dot(l_dir), clamp_f(f_g, -0.92, 0.92))
+    var amb = _eval_sh9_dsl(dsl, b_glob, 72, d_fog) * (ibl_int * 0.28)
+    var ph = _cs(d_fog.dot(l_dir), clamp_f(f_g, -0.92, 0.92))
     var l_in = (l_rad * ph + amb) * f_alb
     col_v.set(col_v.get() * tr + l_in * (1.0 - tr))
+    col_dirty.set(dsl.u32(1))
     dsl.end_if()
     dsl.end_if()
 
+    dsl.if_then(col_dirty.get().ne(UInt32(0)))
     b_hdr.store_vec3(base, col_v.get())
-    return dsl.finish()
+    dsl.end_if()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    ro.append(BIND_AAA_HISTORY)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 # ============================================================================
@@ -604,6 +681,38 @@ def _put_v3(addr: Int, word: Int, v: Vec3):
     _put_f(addr, word, v.x)
     _put_f(addr, word + 1, v.y)
     _put_f(addr, word + 2, v.z)
+
+
+@always_inline
+def _atmo_hash_u64(h: UInt64, v: UInt64) -> UInt64:
+    return (h ^ v) * UInt64(1099511628211)
+
+
+@always_inline
+def _atmo_hash_f32(h: UInt64, x: Float32) -> UInt64:
+    # Normalize -0.0 to +0.0 so bit-identical zero values hash identically
+    var bx = UInt32(0) if x == Float32(0.0) else bitcast[DType.uint32](x)
+    return _atmo_hash_u64(h, UInt64(bx))
+
+
+@always_inline
+def _atmo_hash_f64(h: UInt64, x: Float64) -> UInt64:
+    var bx = UInt64(0) if x == Float64(0.0) else bitcast[DType.uint64](x)
+    return _atmo_hash_u64(h, bx)
+
+
+@always_inline
+def _atmo_hash_vec3(h: UInt64, v: Vec3) -> UInt64:
+    var r = _atmo_hash_f32(h, v.x)
+    r = _atmo_hash_f32(r, v.y)
+    return _atmo_hash_f32(r, v.z)
+
+
+@always_inline
+def _atmo_hash_rgb(h: UInt64, v: RGB) -> UInt64:
+    var r = _atmo_hash_f32(h, v[0])
+    r = _atmo_hash_f32(r, v[1])
+    return _atmo_hash_f32(r, v[2])
 
 
 struct SotaAtmosphere(Movable):
@@ -664,6 +773,19 @@ struct SotaAtmosphere(Movable):
     var cloud_cw: Int
     var cloud_ch: Int
     var cloud_div_used: Int
+    # --- v37 dirty-gating state (skip static LUT & SH9 recomputation on static frames!) ---
+    var gpu_sky_signature: UInt64
+    var gpu_ap_signature: UInt64
+    var gpu_sh_signature: UInt64
+    var gpu_sky_valid: Bool
+    var gpu_ap_valid: Bool
+    var gpu_sh_valid: Bool
+    var cached_cam_y: Float32
+    var cached_cam_ap_hash: UInt64
+    var cached_night_flags: UInt32
+    var sky_dispatches: Int
+    var ap_dispatches: Int
+    var sh_dispatches: Int
 
     def __init__(out self):
         self.enabled = False
@@ -712,6 +834,61 @@ struct SotaAtmosphere(Movable):
         self.cloud_cw = 0
         self.cloud_ch = 0
         self.cloud_div_used = 2
+        self.gpu_sky_signature = 0
+        self.gpu_ap_signature = 0
+        self.gpu_sh_signature = 0
+        self.gpu_sky_valid = False
+        self.gpu_ap_valid = False
+        self.gpu_sh_valid = False
+        self.cached_cam_y = 0.0
+        self.cached_cam_ap_hash = 0
+        self.cached_night_flags = 0
+        self.sky_dispatches = 0
+        self.ap_dispatches = 0
+        self.sh_dispatches = 0
+
+    def invalidate_gpu_caches(mut self):
+        """Forces sky-view, aerial-perspective, and GPU SH9 LUTs to rebuild on the next recorded frame."""
+        self.gpu_sky_valid = False
+        self.gpu_ap_valid = False
+        self.gpu_sh_valid = False
+
+    def sky_frame_signature(self) -> UInt64:
+        """Hashes all inputs to `pipe_sky`: `(atmo.params, sun/moon lights, camera altitude)`."""
+        var h = UInt64(14695981039346656037)
+        h = _atmo_hash_f64(h, self.params.signature())
+        h = _atmo_hash_vec3(h, self.lights.sun_dir)
+        h = _atmo_hash_rgb(h, self.lights.sun_e)
+        h = _atmo_hash_vec3(h, self.lights.moon_dir)
+        h = _atmo_hash_rgb(h, self.lights.moon_e)
+        h = _atmo_hash_f32(h, self.camera_altitude_km(self.cached_cam_y))
+        return h
+
+    def ap_frame_signature(self) -> UInt64:
+        """Hashes all inputs to `pipe_ap`: `sky_frame_signature` + `(ap_max_km, cam basis & frustum)`."""
+        var h = _atmo_hash_u64(self.sky_frame_signature(), self.cached_cam_ap_hash)
+        h = _atmo_hash_f32(h, self.ap_max_km)
+        return h
+
+    def sh_frame_signature(self) -> UInt64:
+        """Hashes all inputs to `pipe_sh`: `sky_frame_signature` + cloud/night-sky IBL flags & cloud slab params."""
+        var h = _atmo_hash_u64(self.sky_frame_signature(), UInt64(self.cached_night_flags))
+        if (self.cached_night_flags & UInt32(2)) != 0:
+            h = _atmo_hash_f32(h, self.clouds.params.bottom_km)
+            h = _atmo_hash_f32(h, self.clouds.params.top_km)
+            h = _atmo_hash_f32(h, self.clouds.params.coverage)
+            h = _atmo_hash_f32(h, self.clouds.params.density_per_km)
+            h = _atmo_hash_f32(h, self.clouds.params.ambient)
+        return h
+
+    def needs_sky_lut_update(self) -> Bool:
+        return (not self.gpu_sky_valid) or (self.sky_frame_signature() != self.gpu_sky_signature)
+
+    def needs_ap_lut_update(self) -> Bool:
+        return (not self.gpu_ap_valid) or (self.ap_frame_signature() != self.gpu_ap_signature)
+
+    def needs_sh_ibl_update(self) -> Bool:
+        return (not self.gpu_sh_valid) or (self.sh_frame_signature() != self.gpu_sh_signature)
 
     def create_pipelines(mut self, mut vk: VulkanGpu, pipe_layout: Int) -> Bool:
         self.pipe_trans = vk.create_aaa_compute_pipeline(pipe_layout, sota_atmo_transmittance_shader())
@@ -978,11 +1155,22 @@ struct SotaAtmosphere(Movable):
         _put_f(g_addr, g + SOTA_NIGHT_W_E0, e0)
         var nflags = UInt32(0)
         var sky_on = self.sky and not legacy
-        if nt.enabled and sky_on:
+        # Gate night-sky star/Milky-Way 3D noise OFF in daylight (`sun_dir.y > 0.02`): saves 20 PCG hashes + 16 SFUs/sky px!
+        if nt.active_for_sun(self.lights.sun_dir.y) and sky_on:
             nflags |= 1
         if clouds_on and sky_on:
             nflags |= 2
         _put_u(g_addr, g + SOTA_NIGHT_W_FLAGS, nflags)
+        self.cached_night_flags = nflags
+        # Cache frustum camera basis hash for static-frame dirty-gating of `pipe_ap`
+        var ch_ap = UInt64(14695981039346656037)
+        ch_ap = _atmo_hash_vec3(ch_ap, cam_pos)
+        ch_ap = _atmo_hash_vec3(ch_ap, cam_fwd)
+        ch_ap = _atmo_hash_vec3(ch_ap, cam_right)
+        ch_ap = _atmo_hash_vec3(ch_ap, cam_up)
+        ch_ap = _atmo_hash_f32(ch_ap, tan_x)
+        ch_ap = _atmo_hash_f32(ch_ap, tan_y)
+        self.cached_cam_ap_hash = ch_ap
         if not clouds_on:
             self.clouds.hist_valid = False
             return
@@ -1057,6 +1245,7 @@ struct SotaAtmosphere(Movable):
         fog_g: Float32,
     ):
         var p = self.params
+        self.cached_cam_y = cam_y
         var w = SOTA_ATMO_G
         _put_rgb(g_addr, w + 0, p.rayleigh_scat)
         _put_f(g_addr, w + 3, p.rayleigh_h_km)
@@ -1141,19 +1330,35 @@ def sota_atmo_record_luts(
     push[1] = UInt32(atmo.ms_off())
     push[2] = UInt32(atmo.sky_off())
     var sig = atmo.params.signature()
+    var any_lut_dispatched = False
     if sig != atmo.gpu_lut_signature:
         vk.dispatch_aaa(slot, atmo.pipe_trans, pipe_layout, desc_set, push, SOTA_ATMO_TRANS_W // 8, SOTA_ATMO_TRANS_H // 8)
         _barrier(vk, slot)
         vk.dispatch_aaa(slot, atmo.pipe_ms, pipe_layout, desc_set, push, SOTA_ATMO_MS_DIM // 8, SOTA_ATMO_MS_DIM // 8)
         _barrier(vk, slot)
         atmo.gpu_lut_signature = sig
-    vk.dispatch_aaa(slot, atmo.pipe_sky, pipe_layout, desc_set, push, SOTA_ATMO_SKY_W // 8, (SOTA_ATMO_SKY_H + 3) // 4)
-    var push_ap = List[UInt32](length=16, fill=0)
-    push_ap[0] = UInt32(atmo.trans_off())
-    push_ap[1] = UInt32(atmo.ms_off())
-    push_ap[2] = UInt32(atmo.ap_off())
-    vk.dispatch_aaa(slot, atmo.pipe_ap, pipe_layout, desc_set, push_ap, SOTA_ATMO_AP_DIM // 8, SOTA_ATMO_AP_DIM // 8)
-    _barrier(vk, slot)
+        atmo.invalidate_gpu_caches()
+        any_lut_dispatched = True
+    var sky_sig = atmo.sky_frame_signature()
+    if (not atmo.gpu_sky_valid) or (sky_sig != atmo.gpu_sky_signature):
+        vk.dispatch_aaa(slot, atmo.pipe_sky, pipe_layout, desc_set, push, SOTA_ATMO_SKY_W // 8, (SOTA_ATMO_SKY_H + 3) // 4)
+        atmo.gpu_sky_signature = sky_sig
+        atmo.gpu_sky_valid = True
+        atmo.sky_dispatches += 1
+        any_lut_dispatched = True
+    var ap_sig = atmo.ap_frame_signature()
+    if (not atmo.gpu_ap_valid) or (ap_sig != atmo.gpu_ap_signature):
+        var push_ap = List[UInt32](length=16, fill=0)
+        push_ap[0] = UInt32(atmo.trans_off())
+        push_ap[1] = UInt32(atmo.ms_off())
+        push_ap[2] = UInt32(atmo.ap_off())
+        vk.dispatch_aaa(slot, atmo.pipe_ap, pipe_layout, desc_set, push_ap, SOTA_ATMO_AP_DIM // 8, SOTA_ATMO_AP_DIM // 8)
+        atmo.gpu_ap_signature = ap_sig
+        atmo.gpu_ap_valid = True
+        atmo.ap_dispatches += 1
+        any_lut_dispatched = True
+    if any_lut_dispatched:
+        _barrier(vk, slot)
     if use_prof and q + 1 < q_limit:
         vk.write_timestamp(slot, q + 1, PIPELINE_BOTTOM)
 
@@ -1215,7 +1420,24 @@ def sota_atmo_record_ibl(
         vk.write_timestamp(slot, q, PIPELINE_BOTTOM)
         next_q += 2
         prof_pairs.append((String("SotaAtmoIbl"), q))
-    atmo.ibl.record(vk, slot, pipe_layout, desc_set, atmo.sky_off(), globals_buf, history_buf, env_cube, atmo.ibl_cube_pending)
+    var sh_sig = atmo.sh_frame_signature()
+    var do_sh = (not atmo.gpu_sh_valid) or (sh_sig != atmo.gpu_sh_signature)
+    atmo.ibl.record(
+        vk,
+        slot,
+        pipe_layout,
+        desc_set,
+        atmo.sky_off(),
+        globals_buf,
+        history_buf,
+        env_cube,
+        atmo.ibl_cube_pending,
+        do_sh=do_sh,
+    )
+    if do_sh:
+        atmo.gpu_sh_signature = sh_sig
+        atmo.gpu_sh_valid = True
+        atmo.sh_dispatches += 1
     atmo.ibl_cube_pending = False
     if use_prof and q + 1 < q_limit:
         vk.write_timestamp(slot, q + 1, PIPELINE_BOTTOM)

@@ -5,7 +5,7 @@
 from std.math import cos, exp, max, min, sin, sqrt
 from flint.core.math import Vec2, Vec3
 from flint.core.transform import Mat4
-from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.spirv import AaaSpirvModule, DECORATION_NON_WRITABLE, MODEL_GL_COMPUTE, OP_DECORATE, emit
 from flint.render.shader_dsl import BufferRef, GpuBool, GpuF32, GpuU32, ShaderDsl
 from flint.render.aaa_visbuffer import (
     AAA_INSTANCE_WORDS,
@@ -470,6 +470,11 @@ def surface_cache_update_shader(enable_ray_query: Bool) -> List[UInt32]:
     return s.finish()
 
 
+@always_inline
+def _svgf_mark_readonly_ssbo(mut s: AaaSpirvModule, buf_id: UInt32):
+    emit(s.decorations, OP_DECORATE, buf_id, DECORATION_NON_WRITABLE)
+
+
 def aaa_tile_classify_shader() -> List[UInt32]:
     """8x8 LDS-reduced VisBuffer Material-ID Tile Classifier (`BIND_AAA_POST_SCRATCH`).
     Push[0]=render_w, Push[1]=render_h, Push[2]=n_mats, Push[7]=tile_base, Push[8]=num_tiles.
@@ -483,6 +488,7 @@ def aaa_tile_classify_shader() -> List[UInt32]:
         enable_ray_query=False,
     )
     var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    _svgf_mark_readonly_ssbo(s, b_materials)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
 
@@ -555,6 +561,7 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
         enable_ray_query=False,
     )
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    _svgf_mark_readonly_ssbo(s, b_globals)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
@@ -612,9 +619,9 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
-    s.end_if()
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), s.float(0.0))
+    s.end_if()
     s.begin_if(demod_spec)
     var zero_f16 = s.pack_f16x2(s.float(0.0), s.float(0.0))
     var sky_r_f16 = s.pack_f16x2(s.float(0.0), s.float(1.0))
@@ -653,6 +660,13 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_skinning = s.buffer(BIND_AAA_SKINNING)
+    _svgf_mark_readonly_ssbo(s, b_verts)
+    _svgf_mark_readonly_ssbo(s, b_indices)
+    _svgf_mark_readonly_ssbo(s, b_meshlets)
+    _svgf_mark_readonly_ssbo(s, b_instances)
+    _svgf_mark_readonly_ssbo(s, b_materials)
+    _svgf_mark_readonly_ssbo(s, b_globals)
+    _svgf_mark_readonly_ssbo(s, b_skinning)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
@@ -884,10 +898,9 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
-    s.end_if()
-    # TSR reads motion from post scratch even when GI denoising is off.
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), vel_u)
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), vel_v)
+    s.end_if()
     s.store_float(b_hdr, out_pix_base, ur)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(1)), ug)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(2)), ub)
@@ -910,12 +923,69 @@ def aaa_deferred_shade_class_shader(
     shade_class: Int,
     use_tile_list: Bool = True,
     packed_meshlets: Bool = False,
+    compact_raster: Bool = False,
 ) -> List[UInt32]:
     """Specialized AAA Deferred `VisBuffer` Compute Material & Lighting Shader for `shade_class`
     (`STANDARD_PBR`, `FOLIAGE_SSS`, `COMPLEX`, or `ALL`). Supports direct `PackedMeshletBuffer`
-    unpacking when `packed_meshlets=True` (#065)."""
+    unpacking when `packed_meshlets=True` (#065) and lean compact raster mode when `compact_raster=True`."""
     var is_all = shade_class == AAA_SHADE_CLASS_ALL
-    var emit_terrain = is_all or (shade_class == AAA_SHADE_CLASS_STANDARD_PBR)
+    var def_terrain = (not compact_raster) and (is_all or (shade_class == AAA_SHADE_CLASS_STANDARD_PBR))
+    return aaa_deferred_shade_class_shader_tuned(
+        enable_ray_query=(False if compact_raster else enable_ray_query),
+        shade_class=shade_class,
+        use_tile_list=use_tile_list,
+        packed_meshlets=packed_meshlets,
+        enable_terrain=def_terrain,
+        enable_decals=(not compact_raster),
+        enable_pom=(not compact_raster),
+        enable_contact_shadow=(not compact_raster),
+        enable_probes=(not compact_raster),
+        enable_weather_masks=(not compact_raster),
+        enable_float16=False,
+    )
+
+
+def aaa_deferred_shade_pbr_raster_fast_shader(
+    use_tile_list: Bool = True,
+    packed_meshlets: Bool = False,
+    enable_float16: Bool = False,
+) -> List[UInt32]:
+    """Ultra-lean non-RT `STANDARD_PBR` raster shader with zero terrain splat, decals, POM, contact shadows,
+    local probes, or weather masks — maximizes Blackwell occupancy on pure PBR scenes like Sponza!"""
+    return aaa_deferred_shade_class_shader_tuned(
+        enable_ray_query=False,
+        shade_class=AAA_SHADE_CLASS_STANDARD_PBR,
+        use_tile_list=use_tile_list,
+        packed_meshlets=packed_meshlets,
+        enable_terrain=False,
+        enable_decals=False,
+        enable_pom=False,
+        enable_contact_shadow=False,
+        enable_probes=False,
+        enable_weather_masks=False,
+        enable_float16=enable_float16,
+    )
+
+
+def aaa_deferred_shade_class_shader_tuned(
+    enable_ray_query: Bool,
+    shade_class: Int,
+    use_tile_list: Bool = True,
+    packed_meshlets: Bool = False,
+    enable_terrain: Bool = False,
+    enable_decals: Bool = True,
+    enable_pom: Bool = True,
+    enable_contact_shadow: Bool = True,
+    enable_probes: Bool = True,
+    enable_weather_masks: Bool = True,
+    enable_float16: Bool = False,
+) -> List[UInt32]:
+    """Compile-time feature-gated AAA Deferred `VisBuffer` Compute Material & Lighting Shader.
+    Gates optional subsystems (terrain splatting, OBB decals, 6-step POM, contact shadows,
+    local reflection probes, weather/shoreline masks, and optional `Float16` color narrowing)
+    to slash register pressure and increase SM warp occupancy."""
+    var is_all = shade_class == AAA_SHADE_CLASS_ALL
+    var emit_terrain = enable_terrain and (is_all or (shade_class == AAA_SHADE_CLASS_STANDARD_PBR))
     var emit_clearcoat = is_all or (shade_class == AAA_SHADE_CLASS_COMPLEX)
     var emit_iridescence = is_all or (shade_class == AAA_SHADE_CLASS_COMPLEX)
     var emit_sheen = is_all or (shade_class == AAA_SHADE_CLASS_COMPLEX)
@@ -930,9 +1000,15 @@ def aaa_deferred_shade_class_shader(
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
         enable_ray_query=enable_ray_query,
+        enable_float16=enable_float16,
     )
     var pre = emit_visbuffer_shade_preamble(
-        s, enable_ray_query, shade_class, use_tile_list=use_tile_list, packed_meshlets=packed_meshlets
+        s,
+        enable_ray_query,
+        shade_class,
+        use_tile_list=use_tile_list,
+        packed_meshlets=packed_meshlets,
+        enable_pom=enable_pom,
     )
     var b_materials = pre.b_materials
     var b_globals = pre.b_globals
@@ -956,6 +1032,7 @@ def aaa_deferred_shade_class_shader(
     var meta2 = pre.meta2
 
     # Load Enterprise BSDF Material + Bindless `BC7` / `BC5` Hardware Anisotropic Textures!
+    # Gate optional multi-lobe material fields so `STANDARD_PBR` skips 12 dead `b_materials` SSBO loads!
     var m_base = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
     var alb_r = s.fvar(s.load_float(b_materials, m_base))
     var alb_g = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(1))))
@@ -963,32 +1040,37 @@ def aaa_deferred_shade_class_shader(
     var spec_fac_v = s.fvar(s.fabs(s.load_float(b_materials, s.iadd(m_base, s.uint(3)))))
     var rough = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(4))))
     var metal = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(5))))
-    var ccoat = s.load_float(b_materials, s.iadd(m_base, s.uint(6)))
-    var ccoat_r_v = s.fvar(s.fabs(s.load_float(b_materials, s.iadd(m_base, s.uint(7)))))
+    var zero_f = s.float(0.0)
+    var ccoat = s.load_float(b_materials, s.iadd(m_base, s.uint(6))) if emit_clearcoat else zero_f
+    var ccoat_r_v = s.fvar(s.fabs(s.load_float(b_materials, s.iadd(m_base, s.uint(7)))) if emit_clearcoat else s.float(0.1))
     var em_r_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(8))))
     var em_g_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(9))))
     var em_b_v = s.fvar(s.load_float(b_materials, s.iadd(m_base, s.uint(10))))
     var raw_det_scale = s.load_float(b_materials, s.iadd(m_base, s.uint(11)))
-    var is_wet_road_mat = s.flt(raw_det_scale, s.float(0.0))
+    var is_wet_road_mat = s.flt(raw_det_scale, zero_f) if emit_wetness else s.ieq(s.uint(1), s.uint(0))
     var det_scale = s.fabs(raw_det_scale)
     var det_str = s.load_float(b_materials, s.iadd(m_base, s.uint(12)))
-    var irid_w = s.load_float(b_materials, s.iadd(m_base, s.uint(13)))
-    var irid_nm = s.load_float(b_materials, s.iadd(m_base, s.uint(14)))
-    var irid_ior = s.load_float(b_materials, s.iadd(m_base, s.uint(15)))
-    var sh_r = s.load_float(b_materials, s.iadd(m_base, s.uint(16)))
-    var sh_g = s.load_float(b_materials, s.iadd(m_base, s.uint(17)))
-    var sh_b = s.load_float(b_materials, s.iadd(m_base, s.uint(18)))
-    var sh_rough = s.fabs(s.load_float(b_materials, s.iadd(m_base, s.uint(19))))
-    var sss_r = s.load_float(b_materials, s.iadd(m_base, s.uint(20)))
-    var sss_g = s.load_float(b_materials, s.iadd(m_base, s.uint(21)))
-    var sss_b = s.load_float(b_materials, s.iadd(m_base, s.uint(22)))
-    var tex_pack = s.load_word(b_materials, s.iadd(m_base, s.uint(23)))
+    var irid_w = s.load_float(b_materials, s.iadd(m_base, s.uint(13))) if emit_iridescence else zero_f
+    var irid_nm = s.load_float(b_materials, s.iadd(m_base, s.uint(14))) if emit_iridescence else zero_f
+    var irid_ior = s.load_float(b_materials, s.iadd(m_base, s.uint(15))) if emit_iridescence else s.float(1.3)
+    var sh_r = s.load_float(b_materials, s.iadd(m_base, s.uint(16))) if emit_sheen else zero_f
+    var sh_g = s.load_float(b_materials, s.iadd(m_base, s.uint(17))) if emit_sheen else zero_f
+    var sh_b = s.load_float(b_materials, s.iadd(m_base, s.uint(18))) if emit_sheen else zero_f
+    var sh_rough = s.fabs(s.load_float(b_materials, s.iadd(m_base, s.uint(19)))) if emit_sheen else s.float(0.5)
+    var sss_r = s.load_float(b_materials, s.iadd(m_base, s.uint(20))) if emit_sss else zero_f
+    var sss_g = s.load_float(b_materials, s.iadd(m_base, s.uint(21))) if emit_sss else zero_f
+    var sss_b = s.load_float(b_materials, s.iadd(m_base, s.uint(22))) if emit_sss else zero_f
+    var tex_pack = s.load_word(b_materials, s.iadd(m_base, s.uint(23))) if emit_parallax else s.uint(0)
     var tex_ids = emit_decode_material_tex_ids(s, b_materials, m_base)
     var t_alb = tex_ids[0]
     var t_nrm = tex_ids[1]
     var t_orm = tex_ids[2]
     var t_det = tex_ids[3]
-    var has_int_parallax = s.ine(s.bit_and(tex_pack, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
+    var has_int_parallax = (
+        s.ine(s.bit_and(tex_pack, s.uint(AAA_MAT_INTERIOR_PARALLAX)), s.uint(0))
+        if emit_parallax
+        else s.ieq(s.uint(1), s.uint(0))
+    )
     var max_bindless_u = s.uint(UInt32(AAA_MAX_BINDLESS))
     var max_splat_base_u = s.uint(UInt32(AAA_MAX_BINDLESS - 8))
     var max_bindless_last_u = s.uint(UInt32(AAA_MAX_BINDLESS - 1))
@@ -1234,6 +1316,11 @@ def aaa_deferred_shade_class_shader(
         emit_sss,
         emit_wetness,
         emit_parallax,
+        enable_decals=enable_decals,
+        enable_contact_shadow=enable_contact_shadow,
+        enable_probes=enable_probes,
+        enable_weather_masks=enable_weather_masks,
+        enable_float16=enable_float16,
     )
 
     return s.finish()

@@ -474,8 +474,11 @@ def star_count_brighter_g(m: GpuF32) -> GpuF32:
 # Settings
 # ============================================================================
 
+comptime SOTA_NIGHT_SUN_CUTOFF_Y: Float32 = 0.02  # daylight cutoff: stars/Milky Way/airglow skipped when sun_dir.y > 0.02
+
+
 struct SotaNightSky(Copyable, Movable):
-    """Night-sky cvars (`ren.sota_atmo.night`). On by default inside `sota_atmo` (it is invisible in daylight)."""
+    """Night-sky cvars (`ren.sota_atmo.night`). On by default inside `sota_atmo` (gated OFF in daylight)."""
     var enabled: Bool
     var star_brightness: Float32   # multiplier on the catalogue irradiance
     var limiting_magnitude: Float32
@@ -496,6 +499,11 @@ struct SotaNightSky(Copyable, Movable):
         self.milky_way_scale = 1.0
         self.star_psf_px = 0.75
         self.seed = 1
+
+    @always_inline
+    def active_for_sun(self, sun_dir_y: Float32) -> Bool:
+        """Returns True only when night-sky rendering is enabled and the sun is near/below horizon (`sun_dir.y <= 0.02`)."""
+        return self.enabled and sun_dir_y <= SOTA_NIGHT_SUN_CUTOFF_Y
 
     def e0(self, sun_luma: Float32) -> Float32:
         """Irradiance of a magnitude-0 star in sun units."""

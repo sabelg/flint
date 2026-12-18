@@ -59,7 +59,7 @@ from flint.render.shader_dsl import (
     sqrt_f,
 )
 from flint.render.sota_atmo_core import RGB, SOTA_ATMO_SKY_H, SOTA_ATMO_SKY_W, SotaAtmoParams, sample_sky_view
-from flint.render.sota_atmo_dsl import SOTA_ATMO_G2, _Atmo, _sky_view_radiance
+from flint.render.sota_atmo_dsl import SOTA_ATMO_G2, _Atmo, _annotate_readonly_spirv_bindings, _sky_view_radiance
 from flint.render.sota_atmo_night import SOTA_NIGHT_W_FLAGS, hash_u32
 
 comptime SOTA_IBL_SH_DIM: Int = 16
@@ -361,7 +361,9 @@ def sota_atmo_ibl_sh_shader() -> List[UInt32]:
             b_hist.store_f32(o_off + UInt32(k * 3 + ch), v)
     b_hist.store_u32(o_off + UInt32(27), dsl.u32(1))
     dsl.end_if()
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 struct GpuVarF32Box(Movable):
@@ -540,7 +542,9 @@ def sota_atmo_ibl_cube_shader() -> List[UInt32]:
     var o = o_off + ((face * nb + by) * nb + bx) * UInt32(4)
     for k in range(4):
         b_hist.store_u32(o + UInt32(k), bits.w[k])
-    return dsl.finish()
+    var ro = List[Int]()
+    ro.append(BIND_AAA_GLOBALS)
+    return _annotate_readonly_spirv_bindings(dsl.finish(), ro)
 
 
 def _ghash_ibl(x: GpuU32) -> GpuU32:
@@ -605,15 +609,17 @@ struct SotaAtmoIblGpu(Movable):
         history_buf: GpuBuffer,
         mut env_cube: VulkanImage,
         do_cube: Bool,
+        do_sh: Bool = True,
     ):
-        var push = List[UInt32](length=16, fill=0)
-        push[0] = UInt32(sky_off)
-        push[1] = UInt32(self.sh_off())
-        vk.dispatch_aaa(slot, self.pipe_sh, pipe_layout, desc_set, push, 1, 1)
-        vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER | PIPELINE_COMPUTE, Int(ACCESS_TRANSFER_READ | ACCESS_SHADER_READ))
+        if do_sh:
+            var push = List[UInt32](length=16, fill=0)
+            push[0] = UInt32(sky_off)
+            push[1] = UInt32(self.sh_off())
+            vk.dispatch_aaa(slot, self.pipe_sh, pipe_layout, desc_set, push, 1, 1)
+            vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER | PIPELINE_COMPUTE, Int(ACCESS_TRANSFER_READ | ACCESS_SHADER_READ))
+            self.sh_updates += 1
         vk.copy_buffer(slot, history_buf, self.sh_off() * 4, globals_buf, 72 * 4, 27 * 4)
-        vk.memory_barrier2(slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), _AAA_STAGE_ALL, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
-        self.sh_updates += 1
+        vk.memory_barrier2(slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         if not do_cube:
             return
         for m in range(self.mips):
