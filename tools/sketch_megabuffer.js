@@ -242,15 +242,19 @@ function createFlintTextureAtlasPacker(device, opts = {}) {
 }
 
 // Unified GPU Meshlet Cull Compute Shader (64 threads/WG).
-// Cascade: 6-dot frustum sphere -> normal-cone backface -> subpixel <0.75px -> O(1) 4-tap prev-frame Hi-Z
-// -> subgroup/Blelloch compacted append (1 atomic per WG!) to visibleMeshlets[] + indirectArgs.vertexCount.
+// Cascade: 6-dot frustum sphere -> normal-cone backface (persp + ortho shadow) -> subpixel <0.75px -> O(1) 4-tap Hi-Z
+// -> subgroup/Blelloch compacted append (1 atomic per WG!) to visibleMeshlets[] + indirectArgs.instanceCount.
 function _flintBuildMegaCullWGSL(useSubgroups) {
   const header = useSubgroups ? "enable subgroups;\n" : "";
   return `${header}
+override COLLECT_STATS: bool = false;
+
 struct CullUniforms {
   vp: mat4x4f,
   prevVp: mat4x4f,
-  cameraPosFocal: vec4f, // xyz = cameraPos, w = focalPx
+  cameraPosFocal: vec4f, // xyz = cameraPos (or sunDir for ortho), w = focalPx
+  prevCameraPos: vec4f,  // xyz = prevCameraPos, w = 0
+  projScale: vec4f,      // (sx, sy, prevSx, prevSy) rotation-invariant focal scales!
   viewport: vec4f,       // (w, h, invW, invH)
   frustum: array<vec4f, 6>,
   info0: vec4u,          // (workItemCount, flags, hizMaxMip, hizW)
@@ -275,12 +279,12 @@ struct DrawInstance {
   model: mat4x4f,
   prevModel: mat4x4f,
   info: vec4u,   // (meshletOffset, meshletCount, materialId, flags)
-  bounds: vec4f, // (maxScale, lodBias, customId, 0)
+  bounds: vec4f, // (1/sx^2, 1/sy^2, 1/sz^2, maxScale)
 }
 
 struct DrawIndirectArgs {
-  vertexCount: atomic<u32>,
-  instanceCount: u32,
+  vertexCount: u32,
+  instanceCount: atomic<u32>,
   firstVertex: u32,
   firstInstance: u32,
 }
@@ -292,8 +296,12 @@ struct CullStats {
   coneCulled: atomic<u32>,
   subpixelCulled: atomic<u32>,
   hizCulled: atomic<u32>,
-  phase2DispatchX: u32,
+  phase2DispatchX: u32, // offset 24 -> dispatchWorkgroupsIndirect(cullStatsBuf, 24)!
   phase2DispatchY: u32,
+  phase2DispatchZ: u32,
+  phase1VisCount: u32,
+  pad0: u32,
+  pad1: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: CullUniforms;
@@ -321,17 +329,10 @@ fn sampleHiZ(mip: u32, x: u32, y: u32) -> f32 {
   return hizPyramid[hizOffset(mip) + min(y, h - 1u) * w + min(x, w - 1u)];
 }
 
-fn cofactor3x3(m: mat4x4f) -> mat3x3f {
-  let c0 = m[0].xyz;
-  let c1 = m[1].xyz;
-  let c2 = m[2].xyz;
-  return mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1));
-}
-
 @compute @workgroup_size(1)
 fn resetCull() {
-  atomicStore(&indirectArgs.vertexCount, 0u);
-  indirectArgs.instanceCount = 1u;
+  indirectArgs.vertexCount = 192u;
+  atomicStore(&indirectArgs.instanceCount, 0u);
   indirectArgs.firstVertex = 0u;
   indirectArgs.firstInstance = 0u;
   atomicStore(&stats.visibleCount, 0u);
@@ -342,6 +343,22 @@ fn resetCull() {
   atomicStore(&stats.hizCulled, 0u);
   stats.phase2DispatchX = 0u;
   stats.phase2DispatchY = 1u;
+  stats.phase2DispatchZ = 1u;
+  stats.phase1VisCount = 0u;
+}
+
+@compute @workgroup_size(1)
+fn preparePhase2() {
+  let vis1 = atomicLoad(&indirectArgs.instanceCount);
+  let occ = atomicLoad(&stats.occludedCount);
+  stats.phase1VisCount = vis1;
+  indirectArgs.vertexCount = 192u;
+  atomicStore(&indirectArgs.instanceCount, 0u);
+  indirectArgs.firstVertex = 0u;
+  indirectArgs.firstInstance = vis1;
+  stats.phase2DispatchX = (occ + 63u) >> 6u;
+  stats.phase2DispatchY = 1u;
+  stats.phase2DispatchZ = 1u;
 }
 
 // Parallel workgroup exclusive prefix scan (subgroups or Blelloch) returning (localOff, wgTotal)
@@ -396,13 +413,14 @@ fn cullMeshlets(
   ${useSubgroups ? ", @builtin(subgroup_invocation_id) sgIdx: u32, @builtin(subgroup_size) sgSize: u32" : ""}
 ) {
   let idx = gid.x;
-  let totalItems = u.info0.x;
   let flags = u.info0.y;
   let revZ = (flags & 1u) != 0u;
   let enableHiZ = (flags & 2u) != 0u;
   let enableCone = (flags & 4u) != 0u;
   let enableSubpx = (flags & 8u) != 0u;
   let isPhase2 = (flags & 16u) != 0u;
+  let isOrtho = (flags & 32u) != 0u;
+  let totalItems = select(u.info0.x, atomicLoad(&stats.occludedCount), isPhase2 && u.info0.x == 0u);
 
   var isVis = 0u;
   var isOcc = 0u;
@@ -417,12 +435,9 @@ fn cullMeshlets(
     let m = meshlets[item.meshletId];
     let inst = instances[item.instanceId];
 
-    // Transform local bounding sphere to world space
+    // Transform local bounding sphere to world space (uses precomputed maxScale in bounds.w!)
     let worldCenter = (inst.model * vec4f(m.sphere.xyz, 1.0)).xyz;
-    let sx = length(inst.model[0].xyz);
-    let sy = length(inst.model[1].xyz);
-    let sz = length(inst.model[2].xyz);
-    let worldRadius = m.sphere.w * max(sx, max(sy, sz));
+    let worldRadius = m.sphere.w * inst.bounds.w;
 
     var alive = true;
 
@@ -431,60 +446,69 @@ fn cullMeshlets(
       let pl = u.frustum[p];
       if (dot(pl.xyz, worldCenter) + pl.w < -worldRadius) {
         alive = false;
-        atomicAdd(&stats.frustumCulled, 1u);
+        if (COLLECT_STATS) { atomicAdd(&stats.frustumCulled, 1u); }
         break;
       }
     }
 
-    // 2. Normal-Cone Backface Cull
+    // 2. Normal-Cone Backface Cull (3-mul invScaleSq normal transform — ZERO cofactor3x3!)
     let doubleSided = ((inst.info.w | m.info.w) & 1u) != 0u;
     if (alive && enableCone && !doubleSided && m.cone.w < 0.999) {
-      let nMat = cofactor3x3(inst.model);
-      let rawAxis = nMat * m.cone.xyz;
-      let axisLen = length(rawAxis);
-      if (axisLen > 1e-6) {
-        let worldAxis = rawAxis / axisLen;
-        let toCenter = worldCenter - u.cameraPosFocal.xyz;
-        let dist = length(toCenter);
-        if (dist > worldRadius && dot(toCenter, worldAxis) >= m.cone.w * dist + worldRadius) {
-          alive = false;
-          atomicAdd(&stats.coneCulled, 1u);
+      let rawAxis = (inst.model * vec4f(m.cone.xyz * inst.bounds.xyz, 0.0)).xyz;
+      let axisLenSq = dot(rawAxis, rawAxis);
+      if (axisLenSq > 1e-12) {
+        let worldAxis = rawAxis * inverseSqrt(axisLenSq);
+        if (isOrtho) {
+          // Orthographic shadow pass: light rays point along -sunDir (sunDir in cameraPosFocal.xyz)
+          if (dot(-u.cameraPosFocal.xyz, worldAxis) >= m.cone.w) {
+            alive = false;
+            if (COLLECT_STATS) { atomicAdd(&stats.coneCulled, 1u); }
+          }
+        } else {
+          let toCenter = worldCenter - u.cameraPosFocal.xyz;
+          let dist = length(toCenter);
+          if (dist > worldRadius && dot(toCenter, worldAxis) >= m.cone.w * dist + worldRadius) {
+            alive = false;
+            if (COLLECT_STATS) { atomicAdd(&stats.coneCulled, 1u); }
+          }
         }
       }
     }
 
-    // 3. Subpixel < 0.75 px Cull
-    if (alive && enableSubpx) {
+    // 3. Subpixel < 0.75 px Cull (perspective only)
+    if (alive && enableSubpx && !isOrtho) {
       let clip = u.vp * vec4f(worldCenter, 1.0);
       if (clip.w > worldRadius * 1.1 + 1e-4) {
         let diamPx = (2.0 * worldRadius * u.cameraPosFocal.w) / clip.w;
         if (diamPx < 0.75) {
           alive = false;
-          atomicAdd(&stats.subpixelCulled, 1u);
+          if (COLLECT_STATS) { atomicAdd(&stats.subpixelCulled, 1u); }
         }
       }
     }
 
     // 4. O(1) 4-Tap Prev-Frame (or Phase-2 Current-Frame) Hi-Z Occlusion Test
-    if (alive && enableHiZ && u.info0.z > 0u) {
+    // Uses rotation-invariant projScale (sx, sy) + matching prevCameraPos (zero popping on 90° orbit!)
+    if (alive && enableHiZ && !isOrtho && u.info0.z > 0u) {
       var hizVp = u.prevVp;
+      if (isPhase2) { hizVp = u.vp; }
       var hizModel = inst.prevModel;
-      if (isPhase2) {
-        hizVp = u.vp;
-        hizModel = inst.model;
-      }
+      if (isPhase2) { hizModel = inst.model; }
+      let hizCamPos = select(u.prevCameraPos.xyz, u.cameraPosFocal.xyz, isPhase2);
+      let hizScale = select(u.projScale.zw, u.projScale.xy, isPhase2);
       let hizCenter = (hizModel * vec4f(m.sphere.xyz, 1.0)).xyz;
       let clipC = hizVp * vec4f(hizCenter, 1.0);
       if (clipC.w > worldRadius * 1.05 + 1e-4) {
-        // Project conservative screen-space sphere bounds
+        // Project conservative screen-space sphere bounds using rotation-invariant focal scales!
         let ndcC = clipC.xy / clipC.w;
-        let radNdcX = (worldRadius * abs(hizVp[0][0])) / max(1e-4, clipC.w - worldRadius);
-        let radNdcY = (worldRadius * abs(hizVp[1][1])) / max(1e-4, clipC.w - worldRadius);
+        let invDepth = 1.0 / max(1e-4, clipC.w - worldRadius);
+        let radNdcX = (worldRadius * hizScale.x) * invDepth;
+        let radNdcY = (worldRadius * hizScale.y) * invDepth;
         let loNdc = ndcC - vec2f(radNdcX, radNdcY);
         let hiNdc = ndcC + vec2f(radNdcX, radNdcY);
 
-        // Conservative nearest sphere depth along view vector
-        let viewDir = normalize(hizCenter - u.cameraPosFocal.xyz);
+        // Conservative nearest sphere depth along matching-frame view vector
+        let viewDir = normalize(hizCenter - hizCamPos);
         let nearPt = hizCenter - viewDir * worldRadius;
         let nearClip = hizVp * vec4f(nearPt, 1.0);
         if (nearClip.w > 1e-4 && nearClip.z > 0.0 && nearClip.z < nearClip.w) {
@@ -518,7 +542,7 @@ fn cullMeshlets(
             }
             if (occluded) {
               alive = false;
-              atomicAdd(&stats.hizCulled, 1u);
+              if (COLLECT_STATS) { atomicAdd(&stats.hizCulled, 1u); }
               if (!isPhase2) { isOcc = 1u; }
             }
           }
@@ -532,8 +556,9 @@ fn cullMeshlets(
   // Compacted workgroup append for visible meshlets (1 atomic per WG!)
   let visScan = wgExclusiveScan(isVis, lane${useSubgroups ? ", sgIdx, sgSize" : ""});
   if (lane == 0u && visScan.y > 0u) {
-    wgBaseVis = atomicAdd(&stats.visibleCount, visScan.y);
-    atomicAdd(&indirectArgs.vertexCount, visScan.y * 192u);
+    let slotOff = atomicAdd(&indirectArgs.instanceCount, visScan.y);
+    wgBaseVis = select(slotOff, stats.phase1VisCount + slotOff, isPhase2);
+    if (COLLECT_STATS) { atomicAdd(&stats.visibleCount, visScan.y); }
   }
   workgroupBarrier();
   if (isVis != 0u) {
@@ -541,33 +566,89 @@ fn cullMeshlets(
   }
 
   // Compacted workgroup append for Phase-2 disocclusion candidates (1 atomic per WG!)
-  let occScan = wgExclusiveScan(isOcc, lane${useSubgroups ? ", sgIdx, sgSize" : ""});
-  if (lane == 0u && occScan.y > 0u) {
-    wgBaseOcc = atomicAdd(&stats.occludedCount, occScan.y);
-  }
-  workgroupBarrier();
-  if (isOcc != 0u) {
-    occludedCandidates[wgBaseOcc + occScan.x] = item;
+  if (!isPhase2 && !isOrtho) {
+    let occScan = wgExclusiveScan(isOcc, lane${useSubgroups ? ", sgIdx, sgSize" : ""});
+    if (lane == 0u && occScan.y > 0u) {
+      wgBaseOcc = atomicAdd(&stats.occludedCount, occScan.y);
+    }
+    workgroupBarrier();
+    if (isOcc != 0u) {
+      occludedCandidates[wgBaseOcc + occScan.x] = item;
+    }
   }
 }
 `;
 }
 
 // Note: Cull shader uses 9 bindings (1 uniform + 8 storage buffers)!
-// Verify Core WebGPU 1.0 limit: maxStorageBuffersPerShaderStage guaranteed >= 8.
-// Count storage bindings in cullMeshlets: bindings 1,2,3,4 (read) + 5,6,7,8 (read_write) = EXACTLY 8 storage buffers!
+// Core WebGPU 1.0 limit: maxStorageBuffersPerShaderStage >= 8 -> EXACTLY 8 storage buffers!
+
+// 1-Draw Megabuffer Shadow Depth Vertex Shader (binary-compatible with FlintFrameUniforms!)
+const FLINT_MEGA_SHADOW_WGSL = /* wgsl */ `
+struct FlintFrameUniforms {
+  view_proj: mat4x4f,
+  light_view_proj: mat4x4f,
+  eye_time: vec4f,
+  sun_dir_strength: vec4f,
+  sun_color_env: vec4f,
+  sky_zenith: vec4f,
+  sky_horizon: vec4f,
+  viewport_fog: vec4f,
+  water_clip: vec4f,
+  ibl_sh: array<vec4f, 9>,
+  ibl_params: vec4f,
+  lookdev_toon: vec4f,
+  lookdev_glass: vec4f,
+}
+struct MeshletDesc { sphere: vec4f, cone: vec4f, info: vec4u }
+struct DrawInstance { model: mat4x4f, prevModel: mat4x4f, info: vec4u, bounds: vec4f }
+struct VisibleMeshlet { meshletId: u32, instanceId: u32 }
+
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
+@group(0) @binding(1) var<storage, read> posBuf: array<f32>;
+@group(0) @binding(2) var<storage, read> indexBuf: array<u32>;
+@group(0) @binding(3) var<storage, read> meshlets: array<MeshletDesc>;
+@group(0) @binding(4) var<storage, read> instances: array<DrawInstance>;
+@group(0) @binding(5) var<storage, read> visibleMeshlets: array<VisibleMeshlet>;
+
+@vertex
+fn vs_mega_shadow(@builtin(vertex_index) localVert: u32, @builtin(instance_index) visSlot: u32) -> @builtin(position) vec4f {
+  let vis = visibleMeshlets[visSlot];
+  let m = meshlets[vis.meshletId];
+  if (localVert >= m.info.y) {
+    let qnan = bitcast<f32>(0x7fc00000u | (localVert & 1u));
+    return vec4f(qnan, qnan, qnan, qnan);
+  }
+  let inst = instances[vis.instanceId];
+  let vIdx = indexBuf[m.info.x + localVert] + m.info.z;
+  let p3 = vIdx * 3u;
+  let localPos = vec3f(posBuf[p3], posBuf[p3 + 1u], posBuf[p3 + 2u]);
+  let wp = (inst.model * vec4f(localPos, 1.0)).xyz;
+  return frame.light_view_proj * vec4f(wp, 1.0);
+}
+`;
 
 // Vertex-Pulling Render Shader (100% Core WebGPU 1.0 — 1 drawIndirect call for the entire scene!).
-const FLINT_MEGA_RENDER_WGSL = /* wgsl */ `
-struct CameraUniform {
-  vp: mat4x4f,
-  prevVp: mat4x4f,
-  invVp: mat4x4f,
-  cameraPosTime: vec4f,
-  viewport: vec4f,
-  sunDirIntensity: vec4f,
-  skyZenith: vec4f,
-  skyHorizon: vec4f,
+// Uses FlintFrameUniforms (448B) for 100% visual parity with sketch_webgpu.js!
+function _flintBuildMegaRenderWGSL(useF16) {
+  const f16Header = useF16
+    ? "enable f16;\nalias half = f16;\nalias half2 = vec2<f16>;\nalias half3 = vec3<f16>;\nalias half4 = vec4<f16>;\n"
+    : "alias half = f32;\nalias half2 = vec2<f32>;\nalias half3 = vec3<f32>;\nalias half4 = vec4<f32>;\n";
+  return `${f16Header}
+struct FlintFrameUniforms {
+  view_proj: mat4x4f,
+  light_view_proj: mat4x4f,
+  eye_time: vec4f,
+  sun_dir_strength: vec4f,
+  sun_color_env: vec4f,
+  sky_zenith: vec4f,
+  sky_horizon: vec4f,
+  viewport_fog: vec4f,
+  water_clip: vec4f,
+  ibl_sh: array<vec4f, 9>,
+  ibl_params: vec4f,
+  lookdev_toon: vec4f,
+  lookdev_glass: vec4f,
 }
 
 struct Material {
@@ -577,7 +658,7 @@ struct Material {
   uvTransform: vec4f,    // 48..63: (scaleU, scaleV, offU, offV)
   texLayers0: vec4u,     // 64..79: (albedo, normal, mr, emissive); 0xFFFFFFFF = none
   texBuckets0: vec4u,    // 80..95: (albedoBucket, normalBucket, mrBucket, emissiveBucket)
-  extra: vec4f,          // 96..111: (ior, clearcoat, sheen, flags)
+  extra: vec4f,          // 96..111: (ior, clearcoat, clearcoatRough, specFactor)
 }
 
 struct PackedAttr {
@@ -597,7 +678,7 @@ struct DrawInstance {
   model: mat4x4f,
   prevModel: mat4x4f,
   info: vec4u, // (meshletOffset, meshletCount, materialId, flags)
-  bounds: vec4f,
+  bounds: vec4f, // (1/sx^2, 1/sy^2, 1/sz^2, maxScale)
 }
 
 struct VisibleMeshlet {
@@ -605,7 +686,7 @@ struct VisibleMeshlet {
   instanceId: u32,
 }
 
-@group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
 @group(0) @binding(1) var<storage, read> materials: array<Material>;
 @group(0) @binding(2) var atlas256: texture_2d_array<f32>;
 @group(0) @binding(3) var atlas512: texture_2d_array<f32>;
@@ -637,25 +718,15 @@ fn decodeOctNormal(packed: u32) -> vec3f {
   return normalize(n);
 }
 
-fn cofactor3x3(m: mat4x4f) -> mat3x3f {
-  return mat3x3f(
-    cross(m[1].xyz, m[2].xyz),
-    cross(m[2].xyz, m[0].xyz),
-    cross(m[0].xyz, m[1].xyz)
-  );
-}
-
 @vertex
-fn vs_pull(@builtin(vertex_index) vid: u32) -> VsOut {
+fn vs_pull(@builtin(vertex_index) localVert: u32, @builtin(instance_index) visSlot: u32) -> VsOut {
   var out: VsOut;
-  let visSlot = vid / 192u;
-  let localVert = vid % 192u;
   let vis = visibleMeshlets[visSlot];
   let m = meshlets[vis.meshletId];
 
   // NaN clip discard for partial tail triangles (zero fragments rasterized!)
   if (localVert >= m.info.y) {
-    let qnan = bitcast<f32>(0x7fc00000u | (vid & 1u));
+    let qnan = bitcast<f32>(0x7fc00000u | (localVert & 1u));
     out.position = vec4f(qnan, qnan, qnan, qnan);
     out.worldPos = vec3f(0.0);
     out.worldNormal = vec3f(0.0, 1.0, 0.0);
@@ -672,21 +743,51 @@ fn vs_pull(@builtin(vertex_index) vid: u32) -> VsOut {
   let attr = attrBuf[vIdx];
 
   let worldPos4 = inst.model * vec4f(localPos, 1.0);
-  out.position = cam.vp * worldPos4;
+  out.position = frame.view_proj * vec4f(worldPos4.xyz, 1.0);
   out.worldPos = worldPos4.xyz;
   let localN = decodeOctNormal(attr.octNormal);
-  out.worldNormal = normalize(cofactor3x3(inst.model) * localN);
+  out.worldNormal = normalize((inst.model * vec4f(localN * inst.bounds.xyz, 0.0)).xyz);
   out.uv0 = unpack2x16float(attr.uv0);
   out.color = unpack4x8unorm(attr.color);
   out.materialId = inst.info.z;
   return out;
 }
 
-fn sampleAtlasGrad(bucket: u32, layer: u32, uv: vec2f, ddxUv: vec2f, ddyUv: vec2f) -> vec4f {
-  if (layer == 0xffffffffu) { return vec4f(1.0); }
-  if (bucket == 0u) { return textureSampleGrad(atlas256, atlasSampler, uv, i32(layer), ddxUv, ddyUv); }
-  if (bucket == 1u) { return textureSampleGrad(atlas512, atlasSampler, uv, i32(layer), ddxUv, ddyUv); }
-  return textureSampleGrad(atlas1024, atlasSampler, uv, i32(layer), ddxUv, ddyUv);
+fn sampleAtlasGrad(bucket: u32, layer: u32, uv: vec2f, ddxUv: vec2f, ddyUv: vec2f) -> half4 {
+  if (layer == 0xffffffffu) { return half4(half(1.0)); }
+  if (bucket == 0u) { return half4(textureSampleGrad(atlas256, atlasSampler, uv, i32(layer), ddxUv, ddyUv)); }
+  if (bucket == 1u) { return half4(textureSampleGrad(atlas512, atlasSampler, uv, i32(layer), ddxUv, ddyUv)); }
+  return half4(textureSampleGrad(atlas1024, atlasSampler, uv, i32(layer), ddxUv, ddyUv));
+}
+
+fn eval_sh9(d: half3) -> half3 {
+  var irr = half3(frame.ibl_sh[0].rgb) * half(0.282095);
+  irr += half3(frame.ibl_sh[1].rgb) * (half(0.488603) * d.y);
+  irr += half3(frame.ibl_sh[2].rgb) * (half(0.488603) * d.z);
+  irr += half3(frame.ibl_sh[3].rgb) * (half(0.488603) * d.x);
+  irr += half3(frame.ibl_sh[4].rgb) * (half(1.092548) * d.x * d.y);
+  irr += half3(frame.ibl_sh[5].rgb) * (half(1.092548) * d.y * d.z);
+  irr += half3(frame.ibl_sh[6].rgb) * (half(0.315392) * (half(3.0) * d.z * d.z - half(1.0)));
+  irr += half3(frame.ibl_sh[7].rgb) * (half(1.092548) * d.x * d.z);
+  irr += half3(frame.ibl_sh[8].rgb) * (half(0.546274) * (d.x * d.x - d.y * d.y));
+  return max(irr, half3(half(0.0)));
+}
+
+fn eval_pmrem_env(d: half3, roughness: half) -> half3 {
+  let sky_t = clamp(d.y * half(0.5) + half(0.5), half(0.0001), half(1.0));
+  var env_base = mix(half3(frame.sky_horizon.rgb), half3(frame.sky_zenith.rgb), pow(sky_t, mix(half(0.65), half(1.15), roughness)));
+  if (frame.ibl_params.x > 0.5) {
+    let sh_dir = eval_sh9(d);
+    let sh_avg = max(half3(frame.ibl_sh[0].rgb) * half(0.282095), half3(half(0.0)));
+    env_base = mix(sh_dir, sh_avg, clamp(roughness * roughness, half(0.0), half(1.0))) * half(frame.ibl_params.y);
+  }
+  let sun_d = max(dot(d, half3(frame.sun_dir_strength.xyz)), half(0.0));
+  let sun_lobe = select(
+    half(0.0),
+    pow(max(sun_d, half(0.0001)), mix(half(128.0), half(4.0), roughness)) * (half(1.0) - roughness * half(0.85)) * half(0.45),
+    sun_d > half(0.001),
+  );
+  return env_base + half3(frame.sun_color_env.rgb) * sun_lobe;
 }
 
 @fragment
@@ -696,44 +797,72 @@ fn fs_pull(in: VsOut) -> @location(0) vec4f {
   let ddxUv = dpdx(uv);
   let ddyUv = dpdy(uv);
   let texAlbedo = sampleAtlasGrad(mat.texBuckets0.x, mat.texLayers0.x, uv, ddxUv, ddyUv);
-  let alpha = mat.baseColor.a * in.color.a * texAlbedo.a;
-  if (mat.metalParams.w > 0.0 && alpha < mat.metalParams.w) { discard; }
+  let alpha = half(mat.baseColor.a * in.color.a) * texAlbedo.a;
+  if (mat.metalParams.w > 0.0 && f32(alpha) < mat.metalParams.w) { discard; }
 
-  let albedo = mat.baseColor.rgb * in.color.rgb * texAlbedo.rgb;
-  let rough = clamp(mat.emissiveRough.w, 0.04, 1.0);
-  let metal = clamp(mat.metalParams.x, 0.0, 1.0);
+  let base_color = half3(mat.baseColor.rgb * in.color.rgb) * texAlbedo.rgb;
+  let roughness = clamp(half(mat.emissiveRough.w), half(0.04), half(1.0));
+  let metallic = clamp(half(mat.metalParams.x), half(0.0), half(1.0));
+  let clearcoat = half(mat.extra.y);
+  let clearcoat_rough = clamp(half(mat.extra.z), half(0.04), half(1.0));
+  let spec_factor = clamp(half(mat.extra.w), half(0.0), half(2.0));
 
-  let N = normalize(in.worldNormal);
-  let V = normalize(cam.cameraPosTime.xyz - in.worldPos);
-  let L = normalize(cam.sunDirIntensity.xyz);
-  let H = normalize(V + L);
+  let to_eye = frame.eye_time.xyz - in.worldPos;
+  let eye_dist_sq = dot(to_eye, to_eye);
+  let inv_eye_dist = inverseSqrt(max(eye_dist_sq, 1e-12));
+  let V = half3(to_eye * inv_eye_dist);
+  let N = half3(normalize(in.worldNormal));
+  let L = half3(frame.sun_dir_strength.xyz);
+  let H = normalize(L + V);
 
-  let NdotL = max(dot(N, L), 0.0);
-  let NdotV = max(dot(N, V), 1e-4);
-  let NdotH = max(dot(N, H), 0.0);
-  let VdotH = max(dot(V, H), 0.0);
+  let ndl = max(dot(N, L), half(0.0));
+  let ndv = max(dot(N, V), half(0.001));
+  let ndh = max(dot(N, H), half(0.0));
+  let alphaR = roughness * roughness;
+  let a2 = max(half(0.001), alphaR * alphaR);
+  let denom = ndh * ndh * (a2 - half(1.0)) + half(1.0);
+  let r_d = alphaR / max(denom, half(0.001));
+  let D = (r_d * r_d) * half(0.3183099);
+  let f0_base = mix(half3(half(0.04) * spec_factor), base_color, metallic);
+  let omhv = half(1.0) - max(dot(H, V), half(0.0));
+  let omhv2 = omhv * omhv;
+  let F = f0_base + (half3(half(1.0)) - f0_base) * (omhv2 * omhv2 * omhv);
+  let diff = base_color * (half(1.0) - metallic) * half(0.3183099);
+  let spec = D * F * half(0.25);
 
-  // Cook-Torrance GGX direct sun + hemisphere sky ambient
-  let a = rough * rough;
-  let a2 = a * a;
-  let dDen = NdotH * NdotH * (a2 - 1.0) + 1.0;
-  let D = a2 / max(3.14159265 * dDen * dDen, 1e-6);
-  let k = (rough + 1.0) * (rough + 1.0) * 0.125;
-  let G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
-  let F0 = mix(vec3f(0.04), albedo, metal);
-  let F = F0 + (1.0 - F0) * pow(1.0 - VdotH, 5.0);
+  let sun_rgb = half3(frame.sun_color_env.rgb);
+  var color = (diff + spec) * sun_rgb * (half(frame.sun_dir_strength.w) * ndl);
+  if (clearcoat > half(0.01)) {
+    let ca2 = max(half(0.001), clearcoat_rough * clearcoat_rough);
+    let cd = ndh * ndh * (ca2 - half(1.0)) + half(1.0);
+    let r_cd = clearcoat_rough / max(cd, half(0.001));
+    color += half3(clearcoat * (r_cd * r_cd) * half(0.3183099 * 0.25) * ndl) * sun_rgb;
+  }
 
-  let spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
-  let kd = (1.0 - F) * (1.0 - metal);
-  let direct = (kd * albedo * 0.31830989 + spec) * NdotL * cam.sunDirIntensity.w;
+  let hemi = mix(half3(frame.sky_horizon.rgb), half3(frame.sky_zenith.rgb), clamp(N.y * half(0.5) + half(0.5), half(0.0), half(1.0)));
+  let sh_irr = select(hemi, eval_sh9(N) * half(frame.ibl_params.y), frame.ibl_params.x > 0.5);
+  let R = reflect(-V, N);
+  let env_refl = eval_pmrem_env(R, roughness);
+  let omv = half(1.0) - ndv;
+  let omv2 = omv * omv;
+  let env_fresnel = f0_base + (max(half3(half(1.0) - roughness), f0_base) - f0_base) * (omv2 * omv2 * omv);
+  let env_w = half(frame.sun_color_env.w) * half(mat.metalParams.y);
+  color += base_color * (half(1.0) - metallic) * sh_irr * env_w + env_fresnel * env_refl * env_w + half3(mat.emissiveRough.rgb);
 
-  let hemi = 0.5 + 0.5 * N.y;
-  let skyCol = mix(cam.skyHorizon.rgb, cam.skyZenith.rgb, hemi);
-  let ambient = albedo * (1.0 - metal * 0.5) * skyCol * 0.35 * mat.metalParams.y;
-  let color = direct + ambient + mat.emissiveRough.rgb;
-  return vec4f(color, alpha);
+  if (frame.viewport_fog.z > 0.00001) {
+    let fog_dist = eye_dist_sq * inv_eye_dist;
+    let fog_t = half(1.0) - exp(-min(half(fog_dist * frame.viewport_fog.z), half(20.0)));
+    let m_dot = max(dot(-V, L), half(0.0));
+    let m2 = m_dot * m_dot;
+    let mie = (m2 * m2 * m2) * half(0.25);
+    let fog_col = half3(frame.sky_horizon.rgb) + sun_rgb * (mie * half(frame.sun_dir_strength.w * 0.2));
+    color = mix(color, fog_col, clamp(fog_t, half(0.0), half(0.92)));
+  }
+  return vec4f(vec3f(max(color, half3(half(0.0)))), f32(alpha));
 }
 `;
+}
+const FLINT_MEGA_RENDER_WGSL = _flintBuildMegaRenderWGSL(false);
 
 // Core-WebGPU 1.0 Megabuffer + Unified GPU Cull + Single-Call drawIndirect Manager.
 function createFlintMegaBuffer(device, opts = {}) {
@@ -741,6 +870,8 @@ function createFlintMegaBuffer(device, opts = {}) {
   const colorFormat = opts.colorFormat || "rgba16float";
   const depthFormat = opts.depthFormat || "depth32float";
   const supportsSubgroups = opts.useSubgroups !== false && Boolean(device.features?.has?.("subgroups"));
+  const supportsF16 = opts.f16 !== false && Boolean(device.features?.has?.("shader-f16"));
+  const collectStats = Boolean(opts.collectStats);
 
   const atlas = createFlintTextureAtlasPacker(device, opts.atlas || {});
 
@@ -799,8 +930,8 @@ function createFlintMegaBuffer(device, opts = {}) {
     matCpuU32[o + 23] = (m.emissiveTex?.bucket ?? 0) >>> 0;
     matCpuF32[o + 24] = m.ior ?? 1.5;
     matCpuF32[o + 25] = m.clearcoat ?? 0.0;
-    matCpuF32[o + 26] = m.sheen ?? 0.0;
-    matCpuU32[o + 27] = (m.flags ?? 0) >>> 0;
+    matCpuF32[o + 26] = m.clearcoatRoughness ?? 0.1;
+    matCpuF32[o + 27] = m.specularFactor ?? 1.0;
   }
   _writeMaterialSlot(0, {});
 
@@ -823,18 +954,35 @@ function createFlintMegaBuffer(device, opts = {}) {
   });
   const cullStatsBuf = device.createBuffer({
     label: "flint-mega-cull-stats",
-    size: 32,
+    size: 48,
     usage: B.STORAGE | B.COPY_DST | B.COPY_SRC,
+  });
+  const phase2DispatchBuf = device.createBuffer({
+    label: "flint-mega-p2-dispatch",
+    size: 16,
+    usage: B.INDIRECT | B.COPY_DST,
   });
   const cameraBuf = device.createBuffer({
     label: "flint-mega-camera",
-    size: 272, // 3*64 + 5*16 = 272 bytes -> round to 288
+    size: 448, // Binary-compatible with FlintFrameUniforms (108 floats = 432B <= 448B)
     usage: B.UNIFORM | B.COPY_DST,
   });
-  const CULL_UNIFORM_BYTES = 464; // 2*64 + 2*16 + 6*16 + 2*16 + 12*16 = 480
-  const cullUniformBuf = device.createBuffer({
-    label: "flint-mega-cull-uniform",
-    size: 480,
+  // 2*64 + 4*16 + 6*16 + 2*16 + 12*16 = 512 bytes (128 u32s)
+  // Separate uniform buffers for P1, P2, and Shadow so all 3 run hazard-free in ONE command encoder!
+  const CULL_UNIFORM_BYTES = 512;
+  const cullUniformBufP1 = device.createBuffer({
+    label: "flint-mega-cull-uniform-p1",
+    size: CULL_UNIFORM_BYTES,
+    usage: B.UNIFORM | B.COPY_DST,
+  });
+  const cullUniformBufP2 = device.createBuffer({
+    label: "flint-mega-cull-uniform-p2",
+    size: CULL_UNIFORM_BYTES,
+    usage: B.UNIFORM | B.COPY_DST,
+  });
+  const cullUniformBufShadow = device.createBuffer({
+    label: "flint-mega-cull-uniform-shadow",
+    size: CULL_UNIFORM_BYTES,
     usage: B.UNIFORM | B.COPY_DST,
   });
   const dummyHiZBuf = device.createBuffer({
@@ -868,15 +1016,48 @@ function createFlintMegaBuffer(device, opts = {}) {
     layout: cullLayout,
     compute: { module: cullModule, entryPoint: "resetCull" },
   });
+  const preparePhase2Pipeline = device.createComputePipeline({
+    label: "flint-mega-prepare-p2",
+    layout: cullLayout,
+    compute: { module: cullModule, entryPoint: "preparePhase2" },
+  });
   const cullPipeline = device.createComputePipeline({
     label: "flint-mega-cull",
     layout: cullLayout,
-    compute: { module: cullModule, entryPoint: "cullMeshlets" },
+    compute: {
+      module: cullModule,
+      entryPoint: "cullMeshlets",
+      constants: { COLLECT_STATS: collectStats ? 1 : 0 },
+    },
+  });
+
+  // 1-Draw Megabuffer Shadow Depth Pipeline (depth16unorm, back-face culled)
+  const shadowBgl = device.createBindGroupLayout({
+    label: "flint-mega-shadow-bgl",
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 4, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+    ],
+  });
+  const shadowModule = device.createShaderModule({
+    label: "flint-mega-shadow",
+    code: FLINT_MEGA_SHADOW_WGSL,
+  });
+  const shadowPipeline = device.createRenderPipeline({
+    label: "flint-mega-shadow-pipeline",
+    layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBgl] }),
+    vertex: { module: shadowModule, entryPoint: "vs_mega_shadow" },
+    primitive: { topology: "triangle-list", cullMode: "back", frontFace: "ccw" },
+    depthStencil: { format: "depth16unorm", depthWriteEnabled: true, depthCompare: "less" },
   });
 
   const renderModule = device.createShaderModule({
-    label: "flint-mega-render",
-    code: FLINT_MEGA_RENDER_WGSL,
+    label: supportsF16 ? "flint-mega-render-f16" : "flint-mega-render",
+    code: _flintBuildMegaRenderWGSL(supportsF16),
   });
   const group0Bgl = device.createBindGroupLayout({
     label: "flint-mega-group0-bgl",
@@ -933,13 +1114,16 @@ function createFlintMegaBuffer(device, opts = {}) {
   let dirtyInstances = false, dirtyWorkItems = false, dirtyMaterials = true;
   let totalTriangles = 0;
 
-  let cachedCullBg = null, cachedCullHiZBuf = null, cachedCullVer = 0;
+  const cullBgCache = new Map();
+  let cachedShadowBg = null, cachedShadowFrameBuf = null, cachedShadowGeomVer = 0;
   let cachedGroup0 = null, cachedGroup0AtlasVer = 0, cachedGroup0GeomVer = 0;
   let cachedGroup1 = null, cachedGroup1GeomVer = 0;
   const cachedBundles = new Map(); // key -> { ver, atlasVer, bundle }
 
   function _invalidateBundles() {
     geometryVersion++;
+    cullBgCache.clear();
+    cachedShadowBg = null;
     cachedBundles.clear();
   }
 
@@ -1135,13 +1319,13 @@ function createFlintMegaBuffer(device, opts = {}) {
     instanceCpuU32[o + 33] = mesh.meshletCount >>> 0;
     instanceCpuU32[o + 34] = materialId >>> 0;
     instanceCpuU32[o + 35] = flags >>> 0;
-    const sx = Math.hypot(model[0], model[1], model[2]);
-    const sy = Math.hypot(model[4], model[5], model[6]);
-    const sz = Math.hypot(model[8], model[9], model[10]);
-    instanceCpuF32[o + 36] = Math.max(sx, sy, sz);
-    instanceCpuF32[o + 37] = 0;
-    instanceCpuF32[o + 38] = id;
-    instanceCpuF32[o + 39] = 0;
+    const sx2 = model[0] * model[0] + model[1] * model[1] + model[2] * model[2];
+    const sy2 = model[4] * model[4] + model[5] * model[5] + model[6] * model[6];
+    const sz2 = model[8] * model[8] + model[9] * model[9] + model[10] * model[10];
+    instanceCpuF32[o + 36] = sx2 > 1e-12 ? 1.0 / sx2 : 1.0;
+    instanceCpuF32[o + 37] = sy2 > 1e-12 ? 1.0 / sy2 : 1.0;
+    instanceCpuF32[o + 38] = sz2 > 1e-12 ? 1.0 / sz2 : 1.0;
+    instanceCpuF32[o + 39] = Math.sqrt(Math.max(sx2, sy2, sz2));
 
     for (let m = 0; m < mesh.meshletCount; m++) {
       const wOff = (workItemCount + m) * 2;
@@ -1160,10 +1344,13 @@ function createFlintMegaBuffer(device, opts = {}) {
     // Shift current model -> prevModel for prev-frame Hi-Z reprojection!
     for (let k = 0; k < 16; k++) instanceCpuF32[o + 16 + k] = instanceCpuF32[o + k];
     instanceCpuF32.set(model, o);
-    const sx = Math.hypot(model[0], model[1], model[2]);
-    const sy = Math.hypot(model[4], model[5], model[6]);
-    const sz = Math.hypot(model[8], model[9], model[10]);
-    instanceCpuF32[o + 36] = Math.max(sx, sy, sz);
+    const sx2 = model[0] * model[0] + model[1] * model[1] + model[2] * model[2];
+    const sy2 = model[4] * model[4] + model[5] * model[5] + model[6] * model[6];
+    const sz2 = model[8] * model[8] + model[9] * model[9] + model[10] * model[10];
+    instanceCpuF32[o + 36] = sx2 > 1e-12 ? 1.0 / sx2 : 1.0;
+    instanceCpuF32[o + 37] = sy2 > 1e-12 ? 1.0 / sy2 : 1.0;
+    instanceCpuF32[o + 38] = sz2 > 1e-12 ? 1.0 / sz2 : 1.0;
+    instanceCpuF32[o + 39] = Math.sqrt(Math.max(sx2, sy2, sz2));
     dirtyInstances = true;
   }
 
@@ -1195,47 +1382,88 @@ function createFlintMegaBuffer(device, opts = {}) {
     }
   }
 
-  const camScratch = new Float32Array(68);
-  const invVpScratch = new Float32Array(16);
-  const cullScratchF32 = new Float32Array(120);
+  const camScratch = new Float32Array(108); // FlintFrameUniforms layout (432B <= 448B)
+  const cullScratchF32 = new Float32Array(128);
   const cullScratchU32 = new Uint32Array(cullScratchF32.buffer);
   const frustumScratch = new Float32Array(24);
-  let lastVp = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  let hasCameraHistory = false;
+  const currVpSaved = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  const prevVpSaved = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  const currCamPosSaved = new Float32Array([0, 0, 5]);
+  const prevCamPosSaved = new Float32Array([0, 0, 5]);
 
   function updateCamera({
     vp,
+    viewProj = null,
     prevVp = null,
+    lightVp = null,
+    lightViewProj = null,
     cameraPos = [0, 0, 5],
+    prevCameraPos = null,
     width = 1280,
     height = 720,
     time = 0,
     sunDir = [0.5, 0.8, 0.4],
+    sunColor = [1.0, 1.0, 1.0],
     sunIntensity = 2.8,
+    envStrength = 0.85,
     skyZenith = [0.18, 0.42, 0.82],
     skyHorizon = [0.68, 0.78, 0.9],
+    fogDensity = 0.0,
   }) {
-    const usePrev = prevVp || lastVp;
-    _flintInvertMat4(vp, invVpScratch);
-    camScratch.set(vp, 0);
-    camScratch.set(usePrev, 16);
-    camScratch.set(invVpScratch, 32);
-    camScratch[48] = cameraPos[0]; camScratch[49] = cameraPos[1]; camScratch[50] = cameraPos[2]; camScratch[51] = time;
-    camScratch[52] = width; camScratch[53] = height; camScratch[54] = 1 / width; camScratch[55] = 1 / height;
-    camScratch[56] = sunDir[0]; camScratch[57] = sunDir[1]; camScratch[58] = sunDir[2]; camScratch[59] = sunIntensity;
-    camScratch[60] = skyZenith[0]; camScratch[61] = skyZenith[1]; camScratch[62] = skyZenith[2]; camScratch[63] = 1;
-    camScratch[64] = skyHorizon[0]; camScratch[65] = skyHorizon[1]; camScratch[66] = skyHorizon[2]; camScratch[67] = 1;
+    const activeVp = vp || viewProj;
+    const activeLightVp = lightVp || lightViewProj || activeVp;
+    if (prevVp) {
+      prevVpSaved.set(prevVp);
+    } else if (hasCameraHistory) {
+      prevVpSaved.set(currVpSaved);
+    } else if (activeVp) {
+      prevVpSaved.set(activeVp);
+    }
+    if (prevCameraPos) {
+      prevCamPosSaved[0] = prevCameraPos[0]; prevCamPosSaved[1] = prevCameraPos[1]; prevCamPosSaved[2] = prevCameraPos[2];
+    } else if (hasCameraHistory) {
+      prevCamPosSaved.set(currCamPosSaved);
+    } else {
+      prevCamPosSaved[0] = cameraPos[0]; prevCamPosSaved[1] = cameraPos[1]; prevCamPosSaved[2] = cameraPos[2];
+    }
+    if (activeVp) currVpSaved.set(activeVp);
+    currCamPosSaved[0] = cameraPos[0]; currCamPosSaved[1] = cameraPos[1]; currCamPosSaved[2] = cameraPos[2];
+    hasCameraHistory = true;
+
+    const sLen = Math.hypot(sunDir[0], sunDir[1], sunDir[2]) || 1.0;
+    camScratch.fill(0);
+    if (activeVp) camScratch.set(activeVp, 0);
+    if (activeLightVp) {
+      camScratch.set(activeLightVp, 16);
+    } else {
+      camScratch[16] = 1; camScratch[21] = 1; camScratch[26] = 1; camScratch[31] = 1;
+    }
+    // eye_time
+    camScratch[32] = cameraPos[0]; camScratch[33] = cameraPos[1]; camScratch[34] = cameraPos[2]; camScratch[35] = time;
+    // sun_dir_strength
+    camScratch[36] = sunDir[0] / sLen; camScratch[37] = sunDir[1] / sLen; camScratch[38] = sunDir[2] / sLen; camScratch[39] = sunIntensity;
+    // sun_color_env
+    camScratch[40] = sunColor[0]; camScratch[41] = sunColor[1]; camScratch[42] = sunColor[2]; camScratch[43] = envStrength;
+    // sky_zenith + lightCount(0)
+    camScratch[44] = skyZenith[0]; camScratch[45] = skyZenith[1]; camScratch[46] = skyZenith[2]; camScratch[47] = 0;
+    // sky_horizon + exposure(1)
+    camScratch[48] = skyHorizon[0]; camScratch[49] = skyHorizon[1]; camScratch[50] = skyHorizon[2]; camScratch[51] = 1.0;
+    // viewport_fog
+    camScratch[52] = 1 / width; camScratch[53] = 1 / height; camScratch[54] = fogDensity; camScratch[55] = 0.0;
     device.queue.writeBuffer(cameraBuf, 0, camScratch);
-    lastVp.set(vp);
   }
 
-  function _getCullBindGroup(hizBuf) {
+  function _getCullBindGroup(uniformBuf, hizBuf) {
     const activeHiZ = hizBuf || dummyHiZBuf;
-    if (!cachedCullBg || cachedCullHiZBuf !== activeHiZ || cachedCullVer !== geometryVersion) {
-      cachedCullBg = device.createBindGroup({
-        label: "flint-mega-cull-bg",
+    const key = uniformBuf === cullUniformBufP1 ? 0 : (uniformBuf === cullUniformBufP2 ? 1 : 2);
+    let cached = cullBgCache.get(key);
+    if (!cached || cached.hiz !== activeHiZ || cached.ver !== geometryVersion) {
+      const bg = device.createBindGroup({
+        label: `flint-mega-cull-bg-${key}`,
         layout: cullBgl,
         entries: [
-          { binding: 0, resource: { buffer: cullUniformBuf } },
+          { binding: 0, resource: { buffer: uniformBuf } },
           { binding: 1, resource: { buffer: workItemBuf } },
           { binding: 2, resource: { buffer: meshletBuf } },
           { binding: 3, resource: { buffer: instanceBuf } },
@@ -1246,10 +1474,31 @@ function createFlintMegaBuffer(device, opts = {}) {
           { binding: 8, resource: { buffer: cullStatsBuf } },
         ],
       });
-      cachedCullHiZBuf = activeHiZ;
-      cachedCullVer = geometryVersion;
+      cached = { bg, hiz: activeHiZ, ver: geometryVersion };
+      cullBgCache.set(key, cached);
     }
-    return cachedCullBg;
+    return cached.bg;
+  }
+
+  function _getShadowBindGroup(frameBuf) {
+    const fb = frameBuf || cameraBuf;
+    if (!cachedShadowBg || cachedShadowFrameBuf !== fb || cachedShadowGeomVer !== geometryVersion) {
+      cachedShadowBg = device.createBindGroup({
+        label: "flint-mega-shadow-bg",
+        layout: shadowBgl,
+        entries: [
+          { binding: 0, resource: { buffer: fb } },
+          { binding: 1, resource: { buffer: posBuf } },
+          { binding: 2, resource: { buffer: idxBuf } },
+          { binding: 3, resource: { buffer: meshletBuf } },
+          { binding: 4, resource: { buffer: instanceBuf } },
+          { binding: 5, resource: { buffer: visMeshletBuf } },
+        ],
+      });
+      cachedShadowFrameBuf = fb;
+      cachedShadowGeomVer = geometryVersion;
+    }
+    return cachedShadowBg;
   }
 
   function _getRenderBindGroups() {
@@ -1288,11 +1537,59 @@ function createFlintMegaBuffer(device, opts = {}) {
     return [cachedGroup0, cachedGroup1];
   }
 
+  function _writeCullUniform(targetBuf, {
+    vp, prevVp, cameraPos, prevCameraPos, width, height, hizRes, hizActive, flags, count,
+  }) {
+    const usePrevVp = prevVp || (hasCameraHistory ? prevVpSaved : vp);
+    const usePrevCam = prevCameraPos || (hasCameraHistory ? prevCamPosSaved : cameraPos);
+    const sx = Math.hypot(vp[0], vp[4], vp[8]);
+    const sy = Math.hypot(vp[1], vp[5], vp[9]);
+    const psx = Math.hypot(usePrevVp[0], usePrevVp[4], usePrevVp[8]);
+    const psy = Math.hypot(usePrevVp[1], usePrevVp[5], usePrevVp[9]);
+    const focalPx = 0.5 * Math.max(sx * width, sy * height);
+    _flintExtractFrustumPlanes(vp, frustumScratch);
+
+    cullScratchF32.fill(0);
+    cullScratchF32.set(vp, 0);
+    cullScratchF32.set(usePrevVp, 16);
+    cullScratchF32[32] = cameraPos[0];
+    cullScratchF32[33] = cameraPos[1];
+    cullScratchF32[34] = cameraPos[2];
+    cullScratchF32[35] = focalPx;
+    cullScratchF32[36] = usePrevCam[0];
+    cullScratchF32[37] = usePrevCam[1];
+    cullScratchF32[38] = usePrevCam[2];
+    cullScratchF32[39] = 0;
+    cullScratchF32[40] = sx;
+    cullScratchF32[41] = sy;
+    cullScratchF32[42] = psx;
+    cullScratchF32[43] = psy;
+    cullScratchF32[44] = width;
+    cullScratchF32[45] = height;
+    cullScratchF32[46] = 1 / width;
+    cullScratchF32[47] = 1 / height;
+    cullScratchF32.set(frustumScratch, 48);
+    cullScratchU32[72] = count >>> 0;
+    cullScratchU32[73] = flags >>> 0;
+    cullScratchU32[74] = hizActive ? (hizRes.layout.maxMip >>> 0) : 0;
+    cullScratchU32[75] = hizActive ? (hizRes.layout.width >>> 0) : 1;
+    cullScratchU32[76] = hizActive ? (hizRes.layout.height >>> 0) : 1;
+    if (hizActive) {
+      for (let m = 0; m < 16; m++) {
+        cullScratchU32[80 + m] = hizRes.layout.mipOffsets[m];
+        cullScratchU32[96 + m] = hizRes.layout.mipWidths[m];
+        cullScratchU32[112 + m] = hizRes.layout.mipHeights[m];
+      }
+    }
+    device.queue.writeBuffer(targetBuf, 0, cullScratchU32);
+  }
+
   // Encode Unified GPU Meshlet Cull pass (reset + 64-thread/WG cull + compacted indirectArgs).
   function encodeCull(encoder, {
     vp,
     prevVp = null,
     cameraPos = [0, 0, 5],
+    prevCameraPos = null,
     width = 1280,
     height = 720,
     hiz = null,
@@ -1301,54 +1598,46 @@ function createFlintMegaBuffer(device, opts = {}) {
     enableHiZ = true,
     phase = 1,
     overrideCount = 0,
+    indirectPhase2 = false,
   }) {
     flush();
-    const count = phase === 2 ? overrideCount : workItemCount;
-    if (count <= 0) return false;
+    const isP2 = phase === 2;
+    const count = isP2 ? overrideCount : workItemCount;
+    if (!isP2 && count <= 0) return false;
+    if (isP2 && !indirectPhase2 && count <= 0) return false;
 
     const hizRes = hiz?.getResources?.() || null;
     const hizActive = Boolean(enableHiZ && hizRes?.valid && hizRes.pyramidBuffer && hizRes.layout);
-    const focalPx = 0.5 * Math.max(Math.abs(vp[0]) * width, Math.abs(vp[5]) * height);
-    _flintExtractFrustumPlanes(vp, frustumScratch);
-
-    cullScratchF32.fill(0);
-    cullScratchF32.set(vp, 0);
-    cullScratchF32.set(prevVp || vp, 16);
-    cullScratchF32[32] = cameraPos[0];
-    cullScratchF32[33] = cameraPos[1];
-    cullScratchF32[34] = cameraPos[2];
-    cullScratchF32[35] = focalPx;
-    cullScratchF32[36] = width;
-    cullScratchF32[37] = height;
-    cullScratchF32[38] = 1 / width;
-    cullScratchF32[39] = 1 / height;
-    cullScratchF32.set(frustumScratch, 40);
-
     const flags =
       (reversedZ ? 1 : 0) |
       (hizActive ? 2 : 0) |
       (enableConeCull ? 4 : 0) |
       (enableSubpixelCull ? 8 : 0) |
-      (phase === 2 ? 16 : 0);
+      (isP2 ? 16 : 0);
 
-    cullScratchU32[64] = count >>> 0;
-    cullScratchU32[65] = flags >>> 0;
-    cullScratchU32[66] = hizActive ? (hizRes.layout.maxMip >>> 0) : 0;
-    cullScratchU32[67] = hizActive ? (hizRes.layout.width >>> 0) : 1;
-    cullScratchU32[68] = hizActive ? (hizRes.layout.height >>> 0) : 1;
+    const targetBuf = isP2 ? cullUniformBufP2 : cullUniformBufP1;
+    _writeCullUniform(targetBuf, {
+      vp, prevVp, cameraPos, prevCameraPos, width, height, hizRes, hizActive, flags,
+      count: isP2 && indirectPhase2 ? 0 : count,
+    });
 
-    if (hizActive) {
-      for (let m = 0; m < 16; m++) {
-        cullScratchU32[72 + m] = hizRes.layout.mipOffsets[m];
-        cullScratchU32[88 + m] = hizRes.layout.mipWidths[m];
-        cullScratchU32[104 + m] = hizRes.layout.mipHeights[m];
-      }
+    const bg = _getCullBindGroup(targetBuf, hizActive ? hizRes.pyramidBuffer : null);
+    if (isP2 && indirectPhase2) {
+      const prepPass = encoder.beginComputePass({ label: "megaPrepP2" });
+      prepPass.setPipeline(preparePhase2Pipeline);
+      prepPass.setBindGroup(0, bg);
+      prepPass.dispatchWorkgroups(1);
+      prepPass.end();
+      encoder.copyBufferToBuffer(cullStatsBuf, 24, phase2DispatchBuf, 0, 12);
+      const pass = encoder.beginComputePass({ label: "megaCullP2" });
+      pass.setPipeline(cullPipeline);
+      pass.setBindGroup(0, bg);
+      pass.dispatchWorkgroupsIndirect(phase2DispatchBuf, 0);
+      pass.end();
+      return true;
     }
-    device.queue.writeBuffer(cullUniformBuf, 0, cullScratchU32);
-
-    const bg = _getCullBindGroup(hizActive ? hizRes.pyramidBuffer : null);
-    const pass = encoder.beginComputePass({ label: phase === 2 ? "flint-mega-cull-p2" : "flint-mega-cull" });
-    if (phase === 1) {
+    const pass = encoder.beginComputePass({ label: isP2 ? "megaCullP2" : "megaCullP1" });
+    if (!isP2) {
       pass.setPipeline(resetCullPipeline);
       pass.setBindGroup(0, bg);
       pass.dispatchWorkgroups(1);
@@ -1358,6 +1647,43 @@ function createFlintMegaBuffer(device, opts = {}) {
     pass.dispatchWorkgroups(Math.ceil(count / 64));
     pass.end();
     return true;
+  }
+
+  // 1-Draw Megabuffer Shadow Cull (6-plane ortho frustum + ortho normal-cone cull -> 1 drawIndirect)
+  function encodeShadowCull(encoder, { lightViewProj, sunDir, width = 1024, height = 1024, enableConeCull = true }) {
+    flush();
+    if (workItemCount <= 0) return false;
+    const flags = (enableConeCull ? 4 : 0) | 32; // bit 5 = isOrtho
+    _writeCullUniform(cullUniformBufShadow, {
+      vp: lightViewProj,
+      prevVp: lightViewProj,
+      cameraPos: sunDir,
+      prevCameraPos: sunDir,
+      width,
+      height,
+      hizRes: null,
+      hizActive: false,
+      flags,
+      count: workItemCount,
+    });
+    const bg = _getCullBindGroup(cullUniformBufShadow, null);
+    const pass = encoder.beginComputePass({ label: "shadowCull" });
+    pass.setPipeline(resetCullPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(1);
+    pass.setPipeline(cullPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(Math.ceil(workItemCount / 64));
+    pass.end();
+    return true;
+  }
+
+  function drawShadow(shadowPass, frameBuf = null) {
+    if (workItemCount <= 0) return;
+    flush();
+    shadowPass.setPipeline(shadowPipeline);
+    shadowPass.setBindGroup(0, _getShadowBindGroup(frameBuf));
+    shadowPass.drawIndirect(indirectArgsBuf, 0);
   }
 
   // Record 100% camera-invariant GPURenderBundle (or execute directly) -> 1 drawIndirect call!
@@ -1403,11 +1729,11 @@ function createFlintMegaBuffer(device, opts = {}) {
 
   async function readCullStats() {
     const readArgs = device.createBuffer({ size: 16, usage: B.COPY_DST | B.MAP_READ });
-    const readStats = device.createBuffer({ size: 32, usage: B.COPY_DST | B.MAP_READ });
+    const readStats = device.createBuffer({ size: 48, usage: B.COPY_DST | B.MAP_READ });
     try {
       const enc = device.createCommandEncoder();
       enc.copyBufferToBuffer(indirectArgsBuf, 0, readArgs, 0, 16);
-      enc.copyBufferToBuffer(cullStatsBuf, 0, readStats, 0, 32);
+      enc.copyBufferToBuffer(cullStatsBuf, 0, readStats, 0, 48);
       device.queue.submit([enc.finish()]);
       await Promise.all([readArgs.mapAsync(GPUMapMode.READ), readStats.mapAsync(GPUMapMode.READ)]);
       const a = new Uint32Array(readArgs.getMappedRange());
@@ -1415,12 +1741,14 @@ function createFlintMegaBuffer(device, opts = {}) {
       return {
         vertexCount: a[0],
         instanceCount: a[1],
-        visibleMeshlets: s[0],
+        firstInstance: a[3],
+        visibleMeshlets: collectStats ? s[0] : (s[9] + a[1]),
         occludedCandidates: s[1],
         frustumCulled: s[2],
         coneCulled: s[3],
         subpixelCulled: s[4],
         hizCulled: s[5],
+        phase1VisCount: s[9],
         totalWorkItems: workItemCount,
       };
     } finally {
@@ -1469,10 +1797,14 @@ function createFlintMegaBuffer(device, opts = {}) {
     matBuf.destroy();
     indirectArgsBuf.destroy();
     cullStatsBuf.destroy();
+    phase2DispatchBuf.destroy();
     cameraBuf.destroy();
-    cullUniformBuf.destroy();
+    cullUniformBufP1.destroy();
+    cullUniformBufP2.destroy();
+    cullUniformBufShadow.destroy();
     dummyHiZBuf.destroy();
     atlas.destroy();
+    cullBgCache.clear();
     cachedBundles.clear();
   }
 
@@ -1486,6 +1818,8 @@ function createFlintMegaBuffer(device, opts = {}) {
     flush,
     updateCamera,
     encodeCull,
+    encodeShadowCull,
+    drawShadow,
     draw,
     readCullStats,
     getGpuResources,

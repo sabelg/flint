@@ -286,7 +286,7 @@ async function runGpuTests() {
       const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
       if (!adapter) throw Error("WebGPU adapter unavailable");
       const reqFeatures = [];
-      for (const f of ["indirect-first-instance", "subgroups", "rg11b10ufloat-renderable"]) {
+      for (const f of ["indirect-first-instance", "subgroups", "shader-f16", "rg11b10ufloat-renderable"]) {
         if (adapter.features.has(f)) reqFeatures.push(f);
       }
       const device = await adapter.requestDevice({ requiredFeatures: reqFeatures });
@@ -550,7 +550,7 @@ async function runGpuTests() {
       // ----------------------------------------------------------------------
       results.megabuffer = await checkScope("Megabuffer", async () => {
         const W = 128, H = 128;
-        const mega = createFlintMegaBuffer(device, { reversedZ: true, colorFormat: "rgba16float" });
+        const mega = createFlintMegaBuffer(device, { reversedZ: true, colorFormat: "rgba16float", collectStats: true });
 
         // Pack 2 distinct textures (256x256 red checker + 512x512 blue gradient)
         const tex256 = new Uint8Array(256 * 256 * 4);
@@ -618,7 +618,9 @@ async function runGpuTests() {
 
         const stats = await mega.readCullStats();
         if (stats.visibleMeshlets <= 0) throw Error("Expected visible meshlets > 0");
-        if (stats.vertexCount !== stats.visibleMeshlets * 192) throw Error("Indirect vertexCount mismatch");
+        if (stats.vertexCount !== 192 || stats.instanceCount !== stats.visibleMeshlets) {
+          throw Error(`Indirect args mismatch: vertexCount=${stats.vertexCount} instanceCount=${stats.instanceCount} vis=${stats.visibleMeshlets}`);
+        }
         if (stats.frustumCulled <= 0) throw Error("Expected frustumCulled > 0");
         if (stats.coneCulled <= 0) throw Error("Expected coneCulled > 0");
         if (stats.subpixelCulled <= 0) throw Error("Expected subpixelCulled > 0");
@@ -700,7 +702,7 @@ async function runGpuTests() {
         }
 
         // Also verify pure Core WebGPU 1.0 Blelloch cull path (useSubgroups: false) + Hi-Z integration!
-        const megaBlelloch = createFlintMegaBuffer(device, { reversedZ: true, colorFormat: "rgba16float", useSubgroups: false });
+        const megaBlelloch = createFlintMegaBuffer(device, { reversedZ: true, colorFormat: "rgba16float", useSubgroups: false, collectStats: true });
         const bSphere = megaBlelloch.addMesh(buildSphere(8, 12, 0.9));
         const bWall = megaBlelloch.addMesh(buildQuad(0, 3.0, false));
         megaBlelloch.addInstance({ mesh: bWall, model: mat4Translate(0, 0, 1.0), materialId: 0 });
@@ -857,6 +859,89 @@ async function runGpuTests() {
         return { depthOnly: true, centerDepth: m1Center };
       });
 
+      // ----------------------------------------------------------------------
+      // TEST 2.6: v37 Standard-Z Defaults + 2-Phase Indirect Hi-Z + 90-deg Orbit + 1-Draw Shadow + invScaleSq
+      // ----------------------------------------------------------------------
+      results.v37MegaParity = await checkScope("v37-Mega-Parity", async () => {
+        const W = 128, H = 128;
+        const megaStd = createFlintMegaBuffer(device, { colorFormat: "rgba16float" }); // default reversedZ: false, collectStats: false!
+        const visStd = createFlintVisBuffer(device, { hdrFormat: "rgba16float" });     // default reversedZ: false!
+        if (megaStd.reversedZ !== false || visStd.reversedZ !== false) {
+          throw Error(`Expected default reversedZ=false, got mega=${megaStd.reversedZ} vis=${visStd.reversedZ}`);
+        }
+        const hizStd = createFlintSpdHiZ(device, { reversedZ: false, minTriangles: 0 });
+        const sp = megaStd.addMesh(buildSphere(10, 14, 0.8));
+        const wall = megaStd.addMesh(buildQuad(0, 2.2, false));
+        // Non-uniformly scaled sphere behind wall from +Z, clearly visible after 90-deg orbit to +X!
+        const nonUniformMat = new Float32Array([1.8,0,0,0, 0,0.6,0,0, 0,0,1.2,0, 0,0,-2.0,1]);
+        megaStd.addInstance({ mesh: wall, model: mat4Translate(0, 0, 1.0), materialId: 0 });
+        megaStd.addInstance({ mesh: sp, model: nonUniformMat, materialId: 0 });
+
+        const depthTex = device.createTexture({
+          size: [W, H, 1], format: "depth32float",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        const depthView = depthTex.createView();
+        const shadowTex = device.createTexture({
+          size: [128, 128, 1], format: "depth16unorm",
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+        });
+
+        // Frame 1: camera at +Z (sphere occluded behind wall)
+        const projStd = mat4Perspective(Math.PI / 3, 1.0, 0.1, 200.0, false);
+        const cam1 = [0, 0, 4.5];
+        const vp1 = mat4Mul(projStd, mat4LookAt(cam1, [0, 0, 0], [0, 1, 0]));
+        megaStd.updateCamera({ vp: vp1, cameraPos: cam1, width: W, height: H });
+        const enc1 = device.createCommandEncoder();
+        // 1-Draw Megabuffer Shadow test
+        megaStd.encodeShadowCull(enc1, { lightViewProj: vp1, sunDir: [0, 0, 1], width: 128, height: 128 });
+        const spPass = enc1.beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: { view: shadowTex.createView(), depthLoadOp: "clear", depthStoreOp: "store", depthClearValue: 1.0 },
+        });
+        megaStd.drawShadow(spPass);
+        spPass.end();
+        // Frame 1 VisBuffer + SPD Hi-Z
+        megaStd.encodeCull(enc1, { vp: vp1, cameraPos: cam1, width: W, height: H, enableHiZ: false, phase: 1 });
+        visStd.encodeVisRaster(enc1, megaStd, depthView, W, H, { loadOp: "clear" });
+        hizStd.build(enc1, depthView, W, H, { force: true });
+        device.queue.submit([enc1.finish()]);
+
+        // Frame 2: 90-degree orbit to +X! Sphere at (0,0,-2) is now completely unoccluded!
+        const cam2 = [4.5, 0, 0];
+        const vp2 = mat4Mul(projStd, mat4LookAt(cam2, [0, 0, -1], [0, 1, 0]));
+        megaStd.updateCamera({ vp: vp2, cameraPos: cam2, width: W, height: H });
+        const enc2 = device.createCommandEncoder();
+        megaStd.encodeCull(enc2, { vp: vp2, cameraPos: cam2, width: W, height: H, hiz: hizStd, enableHiZ: true, phase: 1 });
+        visStd.encodeVisRaster(enc2, megaStd, depthView, W, H, { loadOp: "clear" });
+        hizStd.build(enc2, depthView, W, H, { force: true });
+        if (device.features.has("indirect-first-instance")) {
+          megaStd.encodeCull(enc2, { vp: vp2, cameraPos: cam2, width: W, height: H, hiz: hizStd, enableHiZ: true, phase: 2, indirectPhase2: true });
+          visStd.encodeVisRaster(enc2, megaStd, depthView, W, H, { loadOp: "load" });
+        }
+        visStd.encodeVisResolve(enc2, megaStd);
+        device.queue.submit([enc2.finish()]);
+
+        const targets2 = visStd.getTargets();
+        const visIds2 = await readTexture(targets2.visTexture, W, H, 4, Uint32Array);
+        let geomPx2 = 0;
+        for (let i = 0; i < visIds2.length; i++) if (visIds2[i] !== 0) geomPx2++;
+        if (geomPx2 < 500) throw Error(`90-deg orbit 2-phase Hi-Z popped geometry! geomPx2=${geomPx2}`);
+        const hdr2 = await readTexture(targets2.hdrTexture, W, H, 8, Uint16Array);
+        let nanPx = 0;
+        for (let i = 0; i < hdr2.length; i++) if ((hdr2[i] & 0x7c00) === 0x7c00 && (hdr2[i] & 0x03ff) !== 0) nanPx++;
+        if (nanPx > 0) throw Error(`Found ${nanPx} NaN f16 channels in Standard-Z VisBuffer resolve`);
+
+        const shRaw = await readTexture(shadowTex, 128, 128, 2, Uint16Array);
+        let shadowLit = 0;
+        for (let i = 0; i < shRaw.length; i++) if (shRaw[i] < 65535) shadowLit++;
+        if (shadowLit < 500) throw Error(`1-Draw Megabuffer Shadow rendered too few depth pixels: ${shadowLit}`);
+
+        depthTex.destroy(); shadowTex.destroy();
+        hizStd.destroy(); visStd.destroy(); megaStd.destroy();
+        return { reversedZ: false, orbitGeomPixels: geomPx2, shadowDepthPixels: shadowLit, nanChannels: nanPx };
+      });
+
       device.destroy();
       return results;
     });
@@ -869,6 +954,7 @@ async function runGpuTests() {
     console.log("PASS Test 2.2+2.3 Megabuffer + Depth Prepass + 32-bit VisBuffer:", JSON.stringify(report.megabuffer));
     console.log("PASS Test 2.4 GPU Scene Blelloch/Subgroups:", JSON.stringify(report.gpuScene));
     console.log("PASS Test 2.5 GPU Coverage depthOnly:", JSON.stringify(report.gpuCoverageDepthOnly));
+    console.log("PASS Test 2.6 v37 Standard-Z 2-Phase Hi-Z + 90-deg Orbit + 1-Draw Shadow:", JSON.stringify(report.v37MegaParity));
   } finally {
     await browser.close();
     server.close();

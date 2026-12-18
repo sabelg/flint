@@ -13,6 +13,9 @@ const require = createRequire(import.meta.url);
 const webgpuSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_webgpu.js"), "utf8");
 const computeSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_webgpu_compute.js"), "utf8");
 const texturesSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_textures.js"), "utf8");
+const meshletsSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_meshlets.js"), "utf8");
+const megaSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_megabuffer.js"), "utf8");
+const visSrc = fs.readFileSync(path.join(repoRoot, "tools/sketch_visbuffer.js"), "utf8");
 
 function loadWebGpuModule(extraGlobals = {}) {
   const mod = { exports: {} };
@@ -70,26 +73,41 @@ async function runUnitTests() {
   const createFlintTextures = loadTexturesModule();
 
   // 1. Shader source generation: f16 on/off, subgroups on/off, override specialization, ALU/varying purge
-  const surfF16 = api.buildWebGPUSurfaceModule("", { mainPass: true, f16: true });
-  const surfF32 = api.buildWebGPUSurfaceModule("", { mainPass: true, f16: false });
-  const surfPlain = api.buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, f16: true });
-  assert.ok(surfF16.code.includes("enable f16;\nalias half = f16;"), "f16 surface must enable f16");
+  const surfF16 = api.buildWebGPUSurfaceModule("", { mainPass: true, f16: true, subgroups: true });
+  const surfF32 = api.buildWebGPUSurfaceModule("", { mainPass: true, f16: false, subgroups: false });
+  const surfPlain = api.buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, f16: true, subgroups: true });
+  const surfPlainSto = api.buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, storageMat: true, f16: true, subgroups: true });
+  assert.ok(surfF16.code.includes("enable f16;") && surfF16.code.includes("alias half = f16;"), "f16 surface must enable f16");
+  assert.ok(surfF16.code.includes("enable subgroups;"), "subgroups surface must enable subgroups");
+  assert.ok(surfF16.code.includes("cluster_masks: array<vec4<u32>>"), "128-bit cluster_masks required");
+  assert.ok(surfF16.code.includes("subgroupOr(mask.x)") && surfF16.code.includes("countTrailingZeros"), "Wave-uniform subgroupOr light loop required");
+  assert.ok(surfF16.code.includes("var<uniform> lights: array<FlintLight, 128>"), "Uniform constant-cache lights required");
+  assert.ok(surfF16.code.includes("textureSampleCompareLevel"), "Non-uniform shadow path must use textureSampleCompareLevel");
+  assert.ok(surfPlainSto.code.includes("draw_transforms[inp.instance_id]") && !surfPlainSto.code.includes("@group(1)"), "Storage-mat plain shader must read Group-0 storage with zero Group-1 bindings");
   assert.ok(!surfF32.code.includes("enable f16;"), "f32 surface must not enable f16");
   assert.ok(surfF32.code.includes("alias half = f32;"), "f32 surface must alias half = f32");
-  for (const ov of ["HAS_ALBEDO_MAP", "HAS_NORMAL_MAP", "HAS_ORM_MAP", "HAS_DETAIL_MAP", "HAS_LIGHTS", "HAS_SHADOWS", "HAS_FOG", "HAS_BC5_NORMAL"]) {
+  for (const ov of ["HAS_ALBEDO_MAP", "HAS_NORMAL_MAP", "HAS_ORM_MAP", "HAS_DETAIL_MAP", "HAS_LIGHTS", "HAS_SHADOWS", "HAS_SPOT_SHADOWS", "HAS_FOG", "HAS_BC5_NORMAL"]) {
     assert.ok(surfF16.code.includes(`override ${ov}: bool`), `Missing override ${ov}`);
   }
   assert.ok(surfF16.code.includes("flint_decode_oct_normal"), "Missing oct-normal decode in vs_main");
   assert.ok(surfF16.code.includes("let r_d = alpha / max(denom, half(0.001));"), "Missing f16 GGX D subnormal guard");
-  assert.ok(!surfF16.code.includes("draw_transforms[inp.instance_id]"), "Default PBR fs_main must not load draw_transforms per fragment");
+  assert.ok(!surfF16.code.includes("draw_transforms[inp.instance_id]"), "Non-storage default PBR fs_main must not load draw_transforms per fragment");
   const voutF16 = surfF16.code.match(/struct VertexOut\s*\{[\s\S]*?\};/)[0];
   const voutPlain = surfPlain.code.match(/struct VertexOut\s*\{[\s\S]*?\};/)[0];
   assert.ok(!voutF16.includes("local_pos"), "Default PBR VertexOut must strip unused local_pos");
-  assert.ok(!voutF16.includes("instance_id"), "Default PBR VertexOut must strip unused instance_id");
+  assert.ok(!voutF16.includes("instance_id"), "Non-storage Default PBR VertexOut must strip unused instance_id");
   assert.ok(!voutPlain.includes("uv:"), "Unmapped plain VertexOut must strip unused uv");
   assert.ok(!voutPlain.includes("uv1:"), "Unmapped plain VertexOut must strip unused uv1");
   assert.ok(voutF16.includes("shadow_coord: vec3<f32>"), "Ortho shadow_coord must be hoisted to vs_main");
   assert.ok(!surfF16.code.includes("/ max(sp.w"), "Ortho shadow_coord must not divide by sp.w in fs_main");
+
+  const bloomSpdDownSg = api.buildBloomSpdDownWGSL(true, true);
+  const bloomSpdDownNoSg = api.buildBloomSpdDownWGSL(false, false);
+  const bloomSpdUpF16 = api.buildBloomSpdUpWGSL(true);
+  assert.ok(bloomSpdDownSg.includes("enable f16;") && bloomSpdDownSg.includes("enable subgroups;") && bloomSpdDownSg.includes("fn bloomSpdDown") && bloomSpdDownSg.includes("subgroupShuffleXor"));
+  assert.ok(!bloomSpdDownNoSg.includes("enable subgroups;") && !bloomSpdDownNoSg.includes("enable f16;"));
+  assert.ok(bloomSpdUpF16.includes("enable f16;") && bloomSpdUpF16.includes("fn bloomSpdUp"));
+  assert.ok(api.FLINT_WEBGPU_SHADOW_WGSL.includes("fn vs_depth_prepass"), "Missing vs_depth_prepass");
 
   const bloomGfxF16 = api.buildBloomGraphicsWGSL(true);
   const bloomGfxF32 = api.buildBloomGraphicsWGSL(false);
@@ -274,7 +292,7 @@ async function runUnitTests() {
   });
   assert.ok(renderer, "Mock WebGPU renderer must initialize");
   assert.equal(renderer.capabilities.hdrFormat, "rg11b10ufloat");
-  assert.equal(renderer.capabilities.bloomMode, "graphics-rg11b10");
+  assert.equal(renderer.capabilities.bloomMode, "compute-spd");
   assert.equal(renderer.capabilities.maxLights, 128);
   assert.equal(renderer.capabilities.shadowFormat, "depth16unorm");
   assert.equal(renderer.getDevice(), mockDevice);
@@ -304,11 +322,13 @@ async function runUnitTests() {
   const r1 = renderer.renderFrame({ width: 320, height: 180, draws: manyDraws, geometry: [triMesh], lightRows: lights100, lookdevState: { bloomIntensity: 0.3 } });
   assert.ok(accelCalled, "Geometry accelerator hook must fire");
   assert.equal(r1.triangles, 1500, "All 1500 draws must render (no 1024 truncation!)");
+  assert.equal(r1.drawCalls, 1, "Group-0 storage + cross-draw grouping must collapse 1500 draws of same mesh into 1 drawIndexed call!");
   const st1 = renderer.getStats();
   assert.ok(st1.bufferGrows >= 1, "Buffers must grow dynamically beyond 1024");
   assert.equal(st1.historyCopies, 0, "History must swap handles instead of copying");
   assert.ok(st1.historySwaps >= 1, "History swap counter must increment");
-  assert.equal(st1.bloomPasses, 8, "Graphics bloom must run 5 down + 3 additive up (Mip 0 fused in fs_post)");
+  assert.equal(st1.bloomPasses, 1, "1-Pass Compute SPD bloom must use 1 compute pass!");
+  assert.equal(st1.bloomDispatches, 3, "1-Pass Compute SPD bloom must run 3 dispatches (spdDown + up2 + up1)!");
   // Main pass must use depthStoreOp: "discard" when !waterEnabled
   const mainP = recordedPasses.find((p) => p.label === "main");
   assert.equal(mainP.depthStencilAttachment.depthStoreOp, "discard");
@@ -388,6 +408,9 @@ async function runBrowserWebGpuSmoke() {
 
     await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "load" });
     await page.addScriptTag({ content: computeSrc });
+    await page.addScriptTag({ content: meshletsSrc });
+    await page.addScriptTag({ content: megaSrc });
+    await page.addScriptTag({ content: visSrc });
     await page.addScriptTag({ content: webgpuSrc });
     await page.addScriptTag({ content: texturesSrc });
 
@@ -417,12 +440,16 @@ async function runBrowserWebGpuSmoke() {
           ["sky", buildSkyWGSL(useF16 && reqFeats.includes("shader-f16"))],
           ["water", buildWaterWGSL(useF16 && reqFeats.includes("shader-f16"))],
           ["post", buildPostWGSL(useF16 && reqFeats.includes("shader-f16"))],
+          ["bloom_spd_down", buildBloomSpdDownWGSL(useF16 && reqFeats.includes("shader-f16"), useSubgroups && reqFeats.includes("subgroups"))],
+          ["bloom_spd_up", buildBloomSpdUpWGSL(useF16 && reqFeats.includes("shader-f16"))],
           ["bloom_gfx", buildBloomGraphicsWGSL(useF16 && reqFeats.includes("shader-f16"))],
           ["bloom_comp", buildBloomComputeWGSL(useF16 && reqFeats.includes("shader-f16"))],
-          ["surface_main", buildWebGPUSurfaceModule("", { mainPass: true, f16: useF16 && reqFeats.includes("shader-f16") }).code],
-          ["surface_plain", buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, f16: useF16 && reqFeats.includes("shader-f16") }).code],
-          ["surface_fast", buildWebGPUSurfaceModule("", { mainPass: true, fastShading: true, f16: useF16 && reqFeats.includes("shader-f16") }).code],
-          ["surface_clip", buildWebGPUSurfaceModule("", { mainPass: false, f16: useF16 && reqFeats.includes("shader-f16") }).code],
+          ["surface_main", buildWebGPUSurfaceModule("", { mainPass: true, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
+          ["surface_plain", buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
+          ["surface_plain_sto", buildWebGPUSurfaceModule("", { mainPass: true, unmapped: true, storageMat: true, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
+          ["surface_main_sto", buildWebGPUSurfaceModule("", { mainPass: true, unmapped: false, storageMat: true, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
+          ["surface_fast", buildWebGPUSurfaceModule("", { mainPass: true, fastShading: true, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
+          ["surface_clip", buildWebGPUSurfaceModule("", { mainPass: false, f16: useF16 && reqFeats.includes("shader-f16"), subgroups: useSubgroups && reqFeats.includes("subgroups") }).code],
           ["foliage", FlintWebGPUCompute.buildFoliageComputeWGSL(useSubgroups && reqFeats.includes("subgroups"))],
           ["3dgs_sort", FlintWebGPUCompute.FLINT_COMPUTE_3DGS_SORT_WGSL],
         ];
@@ -685,6 +712,159 @@ async function runBrowserWebGpuSmoke() {
       const liveRgba16 = await runLiveRender(true);
       if (liveDefault.localErrs.length) throw new Error("Live WebGPU validation errors (default): " + liveDefault.localErrs.join(" | "));
       if (liveRgba16.localErrs.length) throw new Error("Live WebGPU validation errors (rgba16): " + liveRgba16.localErrs.join(" | "));
+
+      // 4. Live Auto-Wired Megabuffer + 1-Draw Shadow + 2-Phase SPD Hi-Z + 32-Bit VisBuffer Parity & Speed Test
+      async function runAutoMegaParity() {
+        function makeSphereSrc(rings, segs, r) {
+          const pos = [], nrm = [], uv = [], idx = [];
+          for (let i = 0; i <= rings; i++) {
+            const v = i / rings, phi = v * Math.PI;
+            for (let j = 0; j <= segs; j++) {
+              const u = j / segs, th = u * Math.PI * 2;
+              const nx = Math.cos(th) * Math.sin(phi), ny = Math.cos(phi), nz = Math.sin(th) * Math.sin(phi);
+              pos.push(nx * r, ny * r, nz * r);
+              nrm.push(nx, ny, nz);
+              uv.push(u, v);
+            }
+          }
+          const st = segs + 1;
+          for (let i = 0; i < rings; i++) {
+            for (let j = 0; j < segs; j++) {
+              const a = i * st + j, b = a + st;
+              idx.push(a, a + 1, b, a + 1, b + 1, b);
+            }
+          }
+          return { source: { positions: new Float32Array(pos), normals: new Float32Array(nrm), uvs: new Float32Array(uv), indices: new Uint32Array(idx) } };
+        }
+        function perspLookAt(eye, target, aspect) {
+          const f = 1 / Math.tan(Math.PI / 6);
+          const near = 0.1, far = 200;
+          const zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+          const zl = Math.hypot(zx, zy, zz) || 1;
+          const fz = [zx / zl, zy / zl, zz / zl];
+          const rx = fz[2], ry = 0, rz = -fz[0];
+          const rl = Math.hypot(rx, ry, rz) || 1;
+          const fx = [rx / rl, ry / rl, rz / rl];
+          const fy = [fz[1] * fx[2] - fz[2] * fx[1], fz[2] * fx[0] - fz[0] * fx[2], fz[0] * fx[1] - fz[1] * fx[0]];
+          const v = [
+            fx[0], fy[0], fz[0], 0,
+            fx[1], fy[1], fz[1], 0,
+            fx[2], fy[2], fz[2], 0,
+            -(fx[0]*eye[0]+fx[1]*eye[1]+fx[2]*eye[2]),
+            -(fy[0]*eye[0]+fy[1]*eye[1]+fy[2]*eye[2]),
+            -(fz[0]*eye[0]+fz[1]*eye[1]+fz[2]*eye[2]),
+            1,
+          ];
+          const p = [f / aspect, 0, 0, 0,  0, f, 0, 0,  0, 0, far / (near - far), -1,  0, 0, (near * far) / (near - far), 0];
+          const out = new Float32Array(16);
+          for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+            out[c * 4 + r] = p[0*4+r]*v[c*4+0] + p[1*4+r]*v[c*4+1] + p[2*4+r]*v[c*4+2] + p[3*4+r]*v[c*4+3];
+          }
+          return out;
+        }
+        const W = 256, H = 256;
+        const sphereGeom = makeSphereSrc(24, 32, 0.55); // 1,536 tris per sphere
+        const draws = [];
+        for (let iz = 0; iz < 6; iz++) {
+          for (let ix = 0; ix < 6; ix++) {
+            const x = (ix - 2.5) * 1.4;
+            const z = (iz - 2.5) * 1.4;
+            const sx = 0.8 + ((ix + iz) % 3) * 0.2;
+            const sy = 0.9 + (ix % 2) * 0.25;
+            draws.push({
+              id: 0,
+              matrix: new Float32Array([sx,0,0,0, 0,sy,0,0, 0,0,1,0, x,0,z,1]),
+              color: [0.3 + ix * 0.12, 0.25 + iz * 0.1, 0.7 - ix * 0.08],
+              surface: [0.25 + (ix % 4) * 0.15, (iz % 2) * 0.5, 1.0, 0.0],
+              coat: [(ix + iz) % 2 === 0 ? 0.4 : 0.0, 0.15],
+              emission: [0, 0, 0],
+              maps: [0, 0, 0, 0],
+              doubleSided: false,
+            });
+          }
+        }
+        // 128 punctual lights
+        const lights128 = new Float32Array(128 * 16);
+        for (let i = 0; i < 128; i++) {
+          const ang = (i / 128) * Math.PI * 2 * 3;
+          const rad = 1.5 + (i % 6) * 0.85;
+          lights128[i * 16 + 0] = Math.cos(ang) * rad;
+          lights128[i * 16 + 1] = 1.2 + (i % 3) * 0.6;
+          lights128[i * 16 + 2] = Math.sin(ang) * rad;
+          lights128[i * 16 + 3] = 3.5; // radius
+          lights128[i * 16 + 4] = 0.4 + ((i * 37) % 100) / 160;
+          lights128[i * 16 + 5] = 0.4 + ((i * 73) % 100) / 160;
+          lights128[i * 16 + 6] = 0.4 + ((i * 19) % 100) / 160;
+          lights128[i * 16 + 7] = 1.8; // intensity
+        }
+        async function renderPath(enableMega) {
+          const canvas = document.createElement("canvas");
+          canvas.width = W; canvas.height = H;
+          document.body.appendChild(canvas);
+          const r = await createFlintWebGPURenderer(canvas, { megabuffer: enableMega, profile: true, shadowCache: false });
+          const dev = r.getDevice();
+          const errs = [];
+          dev.addEventListener("uncapturederror", (ev) => errs.push(ev.error?.message || String(ev.error)));
+          const outTex = dev.createTexture({
+            size: [W, H, 1], format: r.capabilities.preferredFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+          });
+          // Orbit for 4 frames so Phase 1 + SPD Hi-Z + Phase 2 indirect all execute live!
+          for (let f = 0; f < 5; f++) {
+            const ang = f * 0.22;
+            const eye = [Math.sin(ang) * 7.5, 3.2, Math.cos(ang) * 7.5];
+            const vp = perspLookAt(eye, [0, 0, 0], W / H);
+            r.renderFrame({
+              outputTexture: outTex, width: W, height: H,
+              viewProj: vp, eye, time: f * 0.016,
+              draws, geometry: [sphereGeom], lightRows: lights128,
+              lookdevState: { bloomIntensity: 0.25 },
+            });
+            await dev.queue.onSubmittedWorkDone();
+            if (f === 0) await new Promise((res) => setTimeout(res, 60));
+          }
+          const readBuf = dev.createBuffer({ size: W * H * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const enc = dev.createCommandEncoder();
+          enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: W * 4 }, [W, H, 1]);
+          dev.queue.submit([enc.finish()]);
+          await readBuf.mapAsync(GPUMapMode.READ);
+          const px = new Uint8Array(readBuf.getMappedRange().slice(0));
+          readBuf.unmap();
+          const st = r.getStats();
+          outTex.destroy(); readBuf.destroy(); r.dispose(); canvas.remove();
+          return { px, stats: st, errs };
+        }
+        const fwd = await renderPath(false);
+        const vis = await renderPath(true);
+        if (fwd.errs.length) throw new Error("AutoMega parity forward errors: " + fwd.errs.join(" | "));
+        if (vis.errs.length) throw new Error("AutoMega parity visbuffer errors: " + vis.errs.join(" | "));
+        if (!vis.stats.megabufferActive || !vis.stats.visBufferActive) {
+          throw new Error("Expected auto-wired megabufferActive & visBufferActive === true");
+        }
+        let mse = 0, lumF = 0, lumV = 0;
+        const nPx = W * H;
+        for (let i = 0; i < nPx * 4; i += 4) {
+          for (let c = 0; c < 3; c++) {
+            const d = fwd.px[i + c] - vis.px[i + c];
+            mse += d * d;
+          }
+          lumF += fwd.px[i] + fwd.px[i + 1] + fwd.px[i + 2];
+          lumV += vis.px[i] + vis.px[i + 1] + vis.px[i + 2];
+        }
+        mse /= (nPx * 3);
+        const psnr = mse > 1e-6 ? 10 * Math.log10((255 * 255) / mse) : 99.0;
+        const meanF = lumF / (nPx * 3);
+        const meanV = lumV / (nPx * 3);
+        return {
+          megabufferActive: vis.stats.megabufferActive,
+          visBufferActive: vis.stats.visBufferActive,
+          megabufferTris: vis.stats.megabufferTris,
+          psnr: Number(psnr.toFixed(2)),
+          meanLumForward: Number(meanF.toFixed(2)),
+          meanLumVisBuffer: Number(meanV.toFixed(2)),
+        };
+      }
+      const autoMegaParity = await runAutoMegaParity();
       if (validationErrors.length) throw new Error("Validation errors: " + validationErrors.join(" | "));
 
       return {
@@ -693,6 +873,7 @@ async function runBrowserWebGpuSmoke() {
         compOff,
         compOn,
         sortChecks,
+        autoMegaParity,
         liveDefault: {
           hdrFormat: liveDefault.caps.hdrFormat,
           bloomMode: liveDefault.caps.bloomMode,
@@ -717,11 +898,15 @@ async function runBrowserWebGpuSmoke() {
     assert.ok(result.liveDefault.nonZero > 10000, "Default live render output is unexpectedly black!");
     assert.ok(result.liveRgba16.nonZero > 10000, "RGBA16 fallback render output is unexpectedly black!");
     assert.ok(result.liveDefault.specializedPipelines >= 3, "Expected >=3 specialized override pipelines (plain, albedo+BC5, uvF32), got " + result.liveDefault.specializedPipelines);
+    assert.equal(result.autoMegaParity.megabufferActive, true, "Auto-wired Megabuffer must activate");
+    assert.equal(result.autoMegaParity.visBufferActive, true, "Auto-wired VisBuffer must activate");
+    assert.ok(result.autoMegaParity.psnr >= 24.0, `Auto-wired VisBuffer vs Forward visual parity PSNR too low: ${result.autoMegaParity.psnr} dB`);
     console.log("[CHROME GB10 WEBGPU] Adapter vendor:", result.adapterVendor, "| features:", result.adapterFeatures.join(", "));
     console.log("[CHROME GB10 WEBGPU] Shader modules compiled (f16=off/on, sg=off/on):", result.compOff.compiledCount, "/", result.compOn.compiledCount, "| f16 active:", result.compOn.reqFeats.includes("shader-f16"), "| sg active:", result.compOn.reqFeats.includes("subgroups"), "| ZERO errors");
     console.log("[CHROME GB10 WEBGPU] 3DGS shared-memory bitonic sort verified:", JSON.stringify(result.sortChecks));
     console.log("[CHROME GB10 WEBGPU] Live default render:", JSON.stringify(result.liveDefault));
     console.log("[CHROME GB10 WEBGPU] Live rgba16 fallback:", JSON.stringify(result.liveRgba16));
+    console.log("[CHROME GB10 WEBGPU] Auto-Wired Megabuffer+VisBuffer parity:", JSON.stringify(result.autoMegaParity));
   } finally {
     await browser.close();
     srv.close();
