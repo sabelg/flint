@@ -12,7 +12,7 @@ const matrixBytes=16*Float32Array.BYTES_PER_ELEMENT;
 // Call bind(pass,j) before plan.draw(pass,j). The caller owns pass creation,
 // submissions and the indirect command buffer.
 export async function createGPUCoverage(device,{pos,idx,indexFormat,models},
-                                        {capacity=1,modelMode='auto',instanceIds=null}={}){
+                                        {capacity=1,modelMode='auto',instanceIds=null,depthOnly=false,reversedZ=false}={}){
   const limits=device.limits;
   if(!(pos instanceof Float32Array)||!pos.length||pos.length%3||
      !(models instanceof Float32Array)||!models.length||models.length%16||
@@ -42,23 +42,28 @@ export async function createGPUCoverage(device,{pos,idx,indexFormat,models},
   const modelDecl=uniform
     ?'var<uniform> models:array<mat4x4f,'+models.length/16+'>;'
     :'var<storage,read> models:array<mat4x4f>;';
-  const module=device.createShaderModule({label:'Flint coverage',code:coverageProjection+`
+  const module=device.createShaderModule({label:'Flint coverage'+(depthOnly?' depth-only':''),code:coverageProjection+`
     @group(0) @binding(0) ${modelDecl}
     @group(0) @binding(1) var<uniform> vp:mat4x4f;
     ${instanceIds?'@group(0) @binding(2) var<storage,read> ids:array<u32>;':''}
     @vertex fn vs(@location(0) p:vec3f,@builtin(instance_index) id:u32)->@builtin(position) vec4f{
       return project(p,models[${instanceIds?"ids[id]":"id"}],vp);
     }
-    @fragment fn fs()->@location(0) vec4f{return vec4f(1);}
+    ${depthOnly?'':'@fragment fn fs()->@location(0) vec4f{return vec4f(1);}'}
   `});
-  const pipeline=await device.createRenderPipelineAsync({
-    label:'Flint coverage '+modelMode,
+  const pipelineDesc={
+    label:'Flint coverage '+modelMode+(depthOnly?' depth-only':''),
     layout:device.createPipelineLayout({bindGroupLayouts:[bindingLayout]}),
     vertex:{module,entryPoint:'vs',buffers:[
       {arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:'float32x3'}]}]},
-    fragment:{module,entryPoint:'fs',targets:[{format:'rgba8unorm'}]},
-    depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'less-equal'}
-  });
+    depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:reversedZ?'greater-equal':'less-equal'}
+  };
+  if(depthOnly){
+    pipelineDesc.primitive={topology:'triangle-list',cullMode:'back'};
+  }else{
+    pipelineDesc.fragment={module,entryPoint:'fs',targets:[{format:'rgba8unorm'}]};
+  }
+  const pipeline=await device.createRenderPipelineAsync(pipelineDesc);
 
   const buffers=[];
   let ready=0,closed=false;
@@ -130,12 +135,12 @@ export async function createGPUCoverage(device,{pos,idx,indexFormat,models},
       let saved=bundles.get(plan);
       if(!saved){saved=[];bundles.set(plan,saved);}
       if(!saved[view]){
-        const enc=device.createRenderBundleEncoder({colorFormats:['rgba8unorm'],depthStencilFormat:'depth32float'});
+        const enc=device.createRenderBundleEncoder({colorFormats:depthOnly?[]:['rgba8unorm'],depthStencilFormat:'depth32float'});
         bind(enc,view);plan.draw(enc,view);
         saved[view]=[enc.finish()];
       }
       pass.executeBundles(saved[view]);
     }
-    return {setView,setViews,bind,draw,destroy,modelMode,viewStride};
+    return {setView,setViews,bind,draw,destroy,modelMode,viewStride,depthOnly};
   }catch(error){destroy();throw error;}
 }

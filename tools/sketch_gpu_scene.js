@@ -31,55 +31,224 @@ const FLINT_PLAN_WGSL=FLINT_PLAN_BASE+`
   if(gid.x<arrayLength(&draws)){commands[gid.y*arrayLength(&draws)+gid.x]=selectDraw(gid);}
 }`;
 
-// Stable compaction within a workgroup. A run owns a disjoint section of
-// the ID stream, so a changing frustum never requires atomics or CPU reads.
-const FLINT_INSTANCE_WGSL=FLINT_PLAN_BASE+`
-@group(0) @binding(3) var<storage,read> runs:array<vec2u>;
-@group(0) @binding(4) var<storage,read_write> ids:array<u32>;
-var<workgroup> enabled:array<u32,64>;
-@compute @workgroup_size(64) fn plan(@builtin(global_invocation_id) gid:vec3u,
-                                   @builtin(local_invocation_index) lane:u32){
-  let i=gid.x;let n=arrayLength(&draws);
-  var cmd:Args;
-  if(i<n){cmd=selectDraw(gid);enabled[lane]=cmd.instances;}
-  workgroupBarrier();
-  if(i>=n){return;}
-  let run=runs[i];
-  if(run.y==0u){return;}
-  let base=gid.y*n+i;
-  var visible=0u;
-  for(var j=0u;j<run.y;j++){
-    if(enabled[lane+j]!=0u){ids[base+visible]=i+j;visible++;}
-  }
-  let slots=runs[n-1u].x+1u;
-  commands[gid.y*slots+run.x]=Args(cmd.count,visible,cmd.first,0,base);
-}`;
+// Global scene-wide bucketed compaction with parallel workgroup Blelloch prefix scan
+// (or hardware `subgroupExclusiveAdd` when `subgroups` is available) and 1 global atomic
+// per active bucket per workgroup. Eliminates the 64-element workgroup cutoff and serial scan!
+function _flintBuildInstanceWGSL(useSubgroups){
+  const header=useSubgroups?'enable subgroups;\n':'';
+  return header+`
+struct Draw { center:vec4f, u:vec4f, v:vec4f, w:vec4f, pages:vec4u }
+struct View { eye:vec4f, planes:array<vec4f,6>, lod:vec4f }
+struct Args { count:u32, instances:u32, first:u32, base:i32, id:u32 }
+struct AtomicArgs { count:u32, instances:atomic<u32>, first:u32, base:i32, id:u32 }
+struct BucketMeta { pageFirst:u32, pageCount:u32, idOffset:u32, capacity:u32 }
 
-// Only use this for draws with one shared pipeline/material. A draw with a
-// second LOD keeps its own slot. Runs stop at workgroup boundaries.
+@group(0) @binding(0) var<storage,read> draws:array<Draw>;
+@group(0) @binding(1) var<storage,read> views:array<View>;
+@group(0) @binding(2) var<storage,read_write> commands:array<AtomicArgs>;
+@group(0) @binding(3) var<storage,read> drawBuckets:array<u32>;
+@group(0) @binding(4) var<storage,read_write> ids:array<u32>;
+@group(0) @binding(5) var<storage,read> buckets:array<BucketMeta>;
+
+var<workgroup> wgActiveBucket:atomic<u32>;
+var<workgroup> wgCurBucket:u32;
+var<workgroup> wgGlobalOff:u32;
+var<workgroup> wgScan:array<u32,64>;
+${useSubgroups?'var<workgroup> wgSgTotals:array<u32,16>;':''}
+
+fn selectDraw(gid:vec3u)->Args{
+  let i=gid.x;
+  let item=draws[i];
+  let toCenter=item.center.xyz-views[gid.y].eye.xyz;
+  var depth=1.0;
+  var enabled=1u;
+  for(var k=0u;k<6u;k++){
+    let plane=views[gid.y].planes[k];
+    let r=abs(dot(plane.xyz,item.u.xyz))+abs(dot(plane.xyz,item.v.xyz))+abs(dot(plane.xyz,item.w.xyz));
+    let d=dot(plane.xyz,toCenter);
+    if(k==0u && views[gid.y].lod.x==0.){depth=max(.01,d-r);}
+    let eps=.0001+1e-6*(dot(abs(plane.xyz*toCenter),vec3f(1))+abs(plane.w)+r);
+    if(d+plane.w+r < -eps){enabled=0u;break;}
+  }
+  let error=views[gid.y].lod.y;
+  let fine=item.pages.w>0u && (error==0. || item.center.w*views[gid.y].eye.w>error*depth);
+  let page=select(item.pages.xy,item.pages.zw,fine);
+  return Args(page.y,enabled,page.x,0,i);
+}
+
+fn wgExclusiveScan(val:u32,lane:u32${useSubgroups?',sgIdx:u32,sgSize:u32':''})->vec2u{
+${useSubgroups?`
+  let sgOff=subgroupExclusiveAdd(val);
+  let sgTot=subgroupAdd(val);
+  let sgId=lane/sgSize;
+  let numSg=(64u+sgSize-1u)/sgSize;
+  if(sgIdx==0u){wgSgTotals[sgId]=sgTot;}
+  workgroupBarrier();
+  var sgBase=0u;
+  var wgTot=0u;
+  for(var s=0u;s<numSg;s++){
+    let t=wgSgTotals[s];
+    if(s<sgId){sgBase+=t;}
+    wgTot+=t;
+  }
+  workgroupBarrier();
+  return vec2u(sgBase+sgOff,wgTot);
+`:`
+  wgScan[lane]=val;
+  workgroupBarrier();
+  for(var stride=1u;stride<64u;stride<<=1u){
+    let idx=(lane+1u)*(stride<<1u)-1u;
+    if(idx<64u){wgScan[idx]+=wgScan[idx-stride];}
+    workgroupBarrier();
+  }
+  let wgTot=wgScan[63u];
+  workgroupBarrier();
+  if(lane==0u){wgScan[63u]=0u;}
+  workgroupBarrier();
+  for(var stride=32u;stride>=1u;stride>>=1u){
+    let idx=(lane+1u)*(stride<<1u)-1u;
+    if(idx<64u){
+      let t=wgScan[idx-stride];
+      wgScan[idx-stride]=wgScan[idx];
+      wgScan[idx]+=t;
+    }
+    workgroupBarrier();
+  }
+  let off=wgScan[lane];
+  workgroupBarrier();
+  return vec2u(off,wgTot);
+`}
+}
+
+@compute @workgroup_size(64)
+fn resetBuckets(@builtin(global_invocation_id) gid:vec3u){
+  let b=gid.x;
+  let slots=arrayLength(&buckets);
+  if(b>=slots){return;}
+  let n=arrayLength(&draws);
+  let binfo=buckets[b];
+  let cmdIdx=gid.y*slots+b;
+  commands[cmdIdx].count=binfo.pageCount;
+  atomicStore(&commands[cmdIdx].instances,0u);
+  commands[cmdIdx].first=binfo.pageFirst;
+  commands[cmdIdx].base=0;
+  commands[cmdIdx].id=gid.y*n+binfo.idOffset;
+}
+
+@compute @workgroup_size(64)
+fn plan(@builtin(global_invocation_id) gid:vec3u,
+        @builtin(local_invocation_index) lane:u32
+        ${useSubgroups?',@builtin(subgroup_invocation_id) sgIdx:u32,@builtin(subgroup_size) sgSize:u32':''}){
+  let i=gid.x;
+  let n=arrayLength(&draws);
+  let slots=arrayLength(&buckets);
+  if(lane==0u){atomicStore(&wgActiveBucket,0xffffffffu);}
+  var vis=0u;
+  var myBucket=0xffffffffu;
+  var cmd=Args(0u,0u,0u,0,0u);
+  if(i<n){
+    cmd=selectDraw(gid);
+    vis=cmd.instances;
+    myBucket=drawBuckets[i];
+  }
+  workgroupBarrier();
+
+  loop{
+    if(vis!=0u){atomicMin(&wgActiveBucket,myBucket);}
+    workgroupBarrier();
+    if(lane==0u){wgCurBucket=atomicLoad(&wgActiveBucket);}
+    let curB=workgroupUniformLoad(&wgCurBucket);
+    if(curB==0xffffffffu){break;}
+
+    let matchVis=select(0u,1u,vis!=0u && myBucket==curB);
+    let scanRes=wgExclusiveScan(matchVis,lane${useSubgroups?',sgIdx,sgSize':''});
+    let cmdIdx=gid.y*slots+curB;
+    if(lane==0u){
+      wgGlobalOff=atomicAdd(&commands[cmdIdx].instances,scanRes.y);
+      atomicStore(&wgActiveBucket,0xffffffffu);
+    }
+    workgroupBarrier();
+
+    if(matchVis!=0u){
+      let binfo=buckets[curB];
+      ids[gid.y*n+binfo.idOffset+wgGlobalOff+scanRes.x]=i;
+      if(draws[i].pages.w>0u){
+        commands[cmdIdx].count=cmd.count;
+        commands[cmdIdx].first=cmd.first;
+      }
+      vis=0u;
+    }
+    workgroupBarrier();
+  }
+}`;
+}
+
+const FLINT_INSTANCE_WGSL=_flintBuildInstanceWGSL(false);
+const FLINT_INSTANCE_SUBGROUPS_WGSL=_flintBuildInstanceWGSL(true);
+
+// Scene-wide bucketing of identical (pageFirst, pageCount) draws with NO 64-draw workgroup cutoff.
+// Draws with a second fine LOD keep their own dedicated bucket so coarse/fine switching stays exact.
 function flintInstanceRuns(table){
   if(!(table instanceof Float32Array)||!table.length||table.length%20)throw RangeError('Invalid draw table');
   const pages=new Uint32Array(table.buffer,table.byteOffset,table.length);
-  const n=table.length/20,runs=new Uint32Array(2*n);
-  let count=0;
-  for(let i=0;i<n;){
+  const n=table.length/20;
+  const drawBuckets=new Uint32Array(n);
+  const runs=new Uint32Array(2*n);
+  const keyToBucket=new Map();
+  const bucketFirst=[];
+  const bucketCount=[];
+  const bucketCap=[];
+
+  for(let i=0;i<n;i++){
     const a=i*20+16;
-    let end=i+1;
-    while(end<n&&end%64&&!pages[a+3]&&!pages[20*end+19]&&
-          pages[a]===pages[20*end+16]&&pages[a+1]===pages[20*end+17])end++;
-    runs[2*i+1]=end-i;
-    for(let j=i;j<end;j++)runs[2*j]=count;
-    i=end;count++;
+    const pFirst=pages[a],pCount=pages[a+1],fineCount=pages[a+3];
+    let b;
+    if(fineCount>0){
+      // Dedicated bucket for dynamic coarse/fine LOD draw
+      b=bucketFirst.length;
+      bucketFirst.push(pFirst);
+      bucketCount.push(pCount);
+      bucketCap.push(1);
+    }else{
+      const key=`${pFirst}:${pCount}`;
+      b=keyToBucket.get(key);
+      if(b===undefined){
+        b=bucketFirst.length;
+        keyToBucket.set(key,b);
+        bucketFirst.push(pFirst);
+        bucketCount.push(pCount);
+        bucketCap.push(1);
+      }else{
+        bucketCap[b]++;
+      }
+    }
+    drawBuckets[i]=b;
+    runs[2*i]=b;
   }
-  // The ID lookup and workgroup barrier cost more than a few skipped
-  // indirect draws. Use four workgroups of savings as a conservative
-  // starting point. A caller with a measured crossover can force either path.
-  return {runs,count,recommended:n-count>=4*64};
+
+  const count=bucketFirst.length;
+  const buckets=new Uint32Array(count*4);
+  let idOffset=0;
+  for(let b=0;b<count;b++){
+    buckets[b*4]=bucketFirst[b];
+    buckets[b*4+1]=bucketCount[b];
+    buckets[b*4+2]=idOffset;
+    buckets[b*4+3]=bucketCap[b];
+    idOffset+=bucketCap[b];
+  }
+  // Populate legacy runs[2*i+1] with contiguous run lengths for diagnostic inspection
+  for(let i=0;i<n;){
+    let end=i+1;
+    while(end<n&&drawBuckets[end]===drawBuckets[i])end++;
+    runs[2*i+1]=end-i;
+    i=end;
+  }
+  return {runs,drawBuckets,buckets,count,recommended:n-count>=4*64};
 }
 
-async function flintScenePipeline(device,code,entryPoint){
+async function flintScenePipeline(device,code,entryPoint,layout='auto'){
   const module=device.createShaderModule({label:'flint-'+entryPoint,code});
-  return device.createComputePipelineAsync({label:'flint-'+entryPoint,layout:'auto',compute:{module,entryPoint}});
+  return device.createComputePipelineAsync({label:'flint-'+entryPoint,layout,compute:{module,entryPoint}});
 }
 
 function flintSceneBuffer(device,size,usage=0,data=null){
@@ -90,14 +259,16 @@ function flintSceneBuffer(device,size,usage=0,data=null){
   return b;
 }
 
-function flintSceneGroup(device,pipeline,buffers){
-  return device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+function flintSceneGroup(device,pipelineOrLayout,buffers){
+  const layout=typeof pipelineOrLayout.getBindGroupLayout==='function'
+    ?pipelineOrLayout.getBindGroupLayout(0):pipelineOrLayout;
+  return device.createBindGroup({layout,
     entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))});
 }
 
 // 20 words per immutable oriented box, 32 per view, five per indirect draw.
 // An optional external command buffer can be owned by another renderer.
-async function createFlintDrawPlan(device,table,capacity=1,external=null,{instanceIds=null,instance=false}={}){
+async function createFlintDrawPlan(device,table,capacity=1,external=null,{instanceIds=null,instance=false,useSubgroups='auto'}={}){
   const n=table.length/20,limit=device.limits.maxComputeWorkgroupsPerDimension;
   if(!device.features.has('indirect-first-instance'))throw Error('GPU draw planning needs indirect-first-instance');
   if(!(table instanceof Float32Array)||!Number.isInteger(n)||n<1||Math.ceil(n/64)>limit||
@@ -113,29 +284,53 @@ async function createFlintDrawPlan(device,table,capacity=1,external=null,{instan
   if(instanceIds&&(instanceIds===external||instanceIds.size<4*n*capacity||
     instanceIds.size>device.limits.maxStorageBufferBindingSize||!(instanceIds.usage&GPUBufferUsage.STORAGE)))
     throw Error('Invalid instance ID storage');
-  const pipeline=await flintScenePipeline(device,groups?FLINT_INSTANCE_WGSL:FLINT_PLAN_WGSL,'plan');
+  const subgroupsEnabled=useSubgroups==='auto'?Boolean(device.features?.has?.('subgroups')):Boolean(useSubgroups);
+  let pipeline,resetPipeline=null,bgl=null;
+  if(groups){
+    bgl=device.createBindGroupLayout({
+      label:'flint-draw-plan-bgl',
+      entries:[
+        {binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
+        {binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
+        {binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
+        {binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
+        {binding:4,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
+        {binding:5,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
+      ],
+    });
+    const pLayout=device.createPipelineLayout({bindGroupLayouts:[bgl]});
+    const wgsl=subgroupsEnabled?FLINT_INSTANCE_SUBGROUPS_WGSL:FLINT_INSTANCE_WGSL;
+    const mod=device.createShaderModule({label:subgroupsEnabled?'flint-plan-subgroups':'flint-plan-blelloch',code:wgsl});
+    [resetPipeline,pipeline]=await Promise.all([
+      device.createComputePipelineAsync({label:'flint-resetBuckets',layout:pLayout,compute:{module:mod,entryPoint:'resetBuckets'}}),
+      device.createComputePipelineAsync({label:'flint-plan',layout:pLayout,compute:{module:mod,entryPoint:'plan'}}),
+    ]);
+  }else{
+    pipeline=await flintScenePipeline(device,FLINT_PLAN_WGSL,'plan');
+  }
   const draws=flintSceneBuffer(device,table.byteLength,0,table);
-  let views,commands,group,runTable,ids,ready=0,encoded=0,closed=false;
+  let views,commands,group,drawBucketBuf,bucketMetaBuf,ids,ready=0,encoded=0,closed=false;
   function destroy(){
     if(closed)return;
     closed=true;draws.destroy();views?.destroy();if(!external)commands?.destroy();
-    runTable?.destroy();if(!instanceIds)ids?.destroy();
+    drawBucketBuf?.destroy();bucketMetaBuf?.destroy();if(!instanceIds)ids?.destroy();
   }
   try{
     views=flintSceneBuffer(device,128*capacity);
     commands=external||flintSceneBuffer(device,bytes,GPUBufferUsage.INDIRECT|GPUBufferUsage.COPY_SRC);
     const buffers=[draws,views,commands];
     if(groups){
-      runTable=flintSceneBuffer(device,groups.runs.byteLength,0,groups.runs);
+      drawBucketBuf=flintSceneBuffer(device,groups.drawBuckets.byteLength,0,groups.drawBuckets);
       ids=instanceIds||flintSceneBuffer(device,4*n*capacity,GPUBufferUsage.COPY_SRC);
-      buffers.push(runTable,ids);
+      bucketMetaBuf=flintSceneBuffer(device,groups.buckets.byteLength,0,groups.buckets);
+      buffers.push(drawBucketBuf,ids,bucketMetaBuf);
     }
-    group=flintSceneGroup(device,pipeline,buffers);
+    group=flintSceneGroup(device,bgl||pipeline,buffers);
   }catch(e){destroy();throw e;}
   function checkView(view){
     if(closed||!Number.isInteger(view)||view<0||view>=encoded)throw RangeError('Invalid indirect view');
   }
-  return {commands,views,instanceIds:ids,count:slots,objects:n,capacity,destroy,checkView,
+  return {commands,views,instanceIds:ids,count:slots,objects:n,capacity,subgroupsEnabled:Boolean(groups&&subgroupsEnabled),destroy,checkView,
     upload(rows){
       if(closed||!(rows instanceof Float32Array)||!rows.length||rows.length%32||rows.length>32*capacity)
         throw RangeError('Invalid view rows');
@@ -144,7 +339,13 @@ async function createFlintDrawPlan(device,table,capacity=1,external=null,{instan
     encode(encoder,count=ready,descriptor={}){
       if(closed||!Number.isInteger(count)||count<1||count>ready)throw RangeError('Invalid view batch');
       const pass=encoder.beginComputePass(descriptor);
-      pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(n/64),count);pass.end();
+      if(resetPipeline){
+        pass.setPipeline(resetPipeline);pass.setBindGroup(0,group);
+        pass.dispatchWorkgroups(Math.ceil(slots/64),count);
+      }
+      pass.setPipeline(pipeline);pass.setBindGroup(0,group);
+      pass.dispatchWorkgroups(Math.ceil(n/64),count);
+      pass.end();
       encoded=count;
     },
     draw(pass,view=0){
