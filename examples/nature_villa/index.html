@@ -280,12 +280,12 @@
   </div>
 
   <!-- Flint Engine v5 Thin WebGPU v37 Executor + Progressive Streamer + WASM Math Bridge (zero Three.js!) -->
-  <script src="/tools/sketch_wasm_math.js"></script>
-  <script src="/tools/sketch_stream.js"></script>
-  <script src="/tools/sketch_meshlets.js"></script>
-  <script src="/tools/sketch_megabuffer.js"></script>
-  <script src="/tools/sketch_visbuffer.js"></script>
-  <script src="/tools/sketch_webgpu.js"></script>
+  <script src="/tools/sketch_wasm_math.js?v=2"></script>
+  <script src="/tools/sketch_stream.js?v=2"></script>
+  <script src="/tools/sketch_meshlets.js?v=2"></script>
+  <script src="/tools/sketch_megabuffer.js?v=2"></script>
+  <script src="/tools/sketch_visbuffer.js?v=2"></script>
+  <script src="/tools/sketch_webgpu.js?v=2"></script>
 
   <script type="module">
     const params = new URLSearchParams(location.search);
@@ -511,7 +511,7 @@
         priority: 0,
         weight: 3,
         run: async () => {
-          const loaded = await globalThis.FlintStreamLoader.loadWasm("./nature_villa.wasm", {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./nature_villa.wasm?v=2", {
             env: globalThis.flintWasmMathImports(),
           });
           wasmBytesLen = loaded.byteLength || 51800;

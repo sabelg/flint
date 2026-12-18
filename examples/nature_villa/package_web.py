@@ -43,10 +43,10 @@ def main() -> None:
     (out / "_headers").write_text(
         "/*.wasm\n"
         "  Content-Type: application/wasm\n"
-        "  Cache-Control: public, max-age=3600\n\n"
+        "  Cache-Control: public, max-age=0, must-revalidate\n\n"
         "/tools/*.js\n"
         "  Content-Type: application/javascript; charset=utf-8\n"
-        "  Cache-Control: public, max-age=3600\n",
+        "  Cache-Control: public, max-age=0, must-revalidate\n",
         encoding="utf-8",
     )
     (out / "netlify.toml").write_text('[build]\n  publish = "."\n', encoding="utf-8")
