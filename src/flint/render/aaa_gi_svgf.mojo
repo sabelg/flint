@@ -86,6 +86,7 @@ from flint.render.aaa_skinning_rt import (
     AAA_SKIN_PREV_POS_BASE,
 )
 from flint.render.aaa_sky_atmosphere import (
+    OCT_NORMAL_UNPACK_SCALE,
     emit_eval_hdri_or_env_sky_spv,
     emit_oct_decode_normal_spv,
     emit_oct_encode_normal_spv,
@@ -610,9 +611,9 @@ def aaa_shade_sky_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
+    s.end_if()
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), s.float(0.0))
-    s.end_if()
     s.begin_if(demod_spec)
     var zero_f16 = s.pack_f16x2(s.float(0.0), s.float(0.0))
     var sky_r_f16 = s.pack_f16x2(s.float(0.0), s.float(1.0))
@@ -882,9 +883,10 @@ def aaa_shade_unlit_shader(use_tile_list: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
+    s.end_if()
+    # TSR reads motion from post scratch even when GI denoising is off.
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), vel_u)
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), vel_v)
-    s.end_if()
     s.store_float(b_hdr, out_pix_base, ur)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(1)), ug)
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(2)), ub)
@@ -1409,6 +1411,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         GpuVec3,
         ShaderDsl,
         abs_f,
+        clamp_f,
         dot,
         exp2_f,
         fma_f,
@@ -1445,10 +1448,13 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     var c_rgb = select_vec3(from_hist, b_hist.load_vec3(h_c_base), b_hdr.load_vec3(c_base))
     var cz = select_f(from_hist, b_hist.load_f32(h_c_base + 3), b_hdr.load_f32(c_base + 3))
     var cvv = select_f(from_hist, b_hist.load_f32(h_c_base + 5), b_hdr.load_f32(c_base + 5))
-    var cnx = select_f(from_hist, b_hist.load_f32(h_c_base + 6), b_hdr.load_f32(c_base + 6))
-    var cny = select_f(from_hist, b_hist.load_f32(h_c_base + 7), b_hdr.load_f32(c_base + 7))
+    var packed_x = select_f(from_hist, b_hist.load_f32(h_c_base + 6), b_hdr.load_f32(c_base + 6))
+    var packed_y = select_f(from_hist, b_hist.load_f32(h_c_base + 7), b_hdr.load_f32(c_base + 7))
 
-    # Pure IR-only Cigolle octahedral normal decode
+    # Decode disk-scaled octahedral coordinates only for the edge weights.
+    # The next wavelet iteration reads the original packed coordinates.
+    var cnx = clamp_f(packed_x * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+    var cny = clamp_f(packed_y * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
     var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
     var c_neg = c_oz.lt(0.0)
     var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
@@ -1519,6 +1525,8 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
                 var nz_l = select_f(from_hist, b_hist.load_f32(h_n_base + 3), b_hdr.load_f32(n_base + 3))
                 var nnx = select_f(from_hist, b_hist.load_f32(h_n_base + 6), b_hdr.load_f32(n_base + 6))
                 var nny = select_f(from_hist, b_hist.load_f32(h_n_base + 7), b_hdr.load_f32(n_base + 7))
+                nnx = clamp_f(nnx * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+                nny = clamp_f(nny * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
                 var n_oz = dsl.f32(1.0) - abs_f(nnx) - abs_f(nny)
                 var n_neg = n_oz.lt(0.0)
                 var n_sx = select_f(nnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
@@ -1583,15 +1591,15 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     b_hdr.store_f32(c_base + 3, cz)
     b_hdr.store_f32(c_base + 4, w_s4)
     b_hdr.store_f32(c_base + 5, w_s5)
-    b_hdr.store_f32(c_base + 6, cnx)
-    b_hdr.store_f32(c_base + 7, cny)
+    b_hdr.store_f32(c_base + 6, packed_x)
+    b_hdr.store_f32(c_base + 7, packed_y)
     dsl.else_branch()
     b_hist.store_vec3(h_c_base, w_rgb)
     b_hist.store_f32(h_c_base + 3, cz)
     b_hist.store_f32(h_c_base + 4, w_s4)
     b_hist.store_f32(h_c_base + 5, w_s5)
-    b_hist.store_f32(h_c_base + 6, cnx)
-    b_hist.store_f32(h_c_base + 7, cny)
+    b_hist.store_f32(h_c_base + 6, packed_x)
+    b_hist.store_f32(h_c_base + 7, packed_y)
     dsl.end_if()
 
     return dsl.finish()

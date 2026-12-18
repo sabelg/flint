@@ -29,7 +29,7 @@ function flintVisibleInFrustum(planes, mesh, matrix) {
   return true;
 }
 
-function createFlintDrawPlanner(gl) {
+function createFlintDrawPlanner(gl, cacheBounds=true) {
   let instanceBuffer = null, configured = new WeakSet(), staging = new Float32Array(0);
   function restore() {
     instanceBuffer = gl ? gl.createBuffer() : null;
@@ -37,6 +37,55 @@ function createFlintDrawPlanner(gl) {
     staging = new Float32Array(0);
   }
   restore();
+  // The live viewer can reuse transformed axes across camera changes. A
+  // mutable transform is compared by value, never just by object identity.
+  const records=new WeakMap();
+  let current=null,epoch=0;
+  const planeData=new Float64Array(24);
+  function classify(planes,mesh,m){
+    if(!planes||!planes.length||!mesh?.source?.positions?.length)return 1;
+    if(planes!==current){
+      let rotated=!current;
+      for(let j=0;j<6;j++){
+        const p=planes[j],b=j*4;
+        for(let k=0;k<3;k++)if(planeData[b+k]!==p[k])rotated=true;
+        planeData.set(p,b);
+      }
+      if(rotated)epoch++;
+      current=planes;
+    }
+    let rec=records.get(m);
+    if(!rec){
+      rec={values:new Float64Array(16),axes:new Float64Array(12),r:new Float64Array(6)};
+      records.set(m,rec);
+    }
+    const a=rec.axes;
+    let dirty=!cacheBounds||rec.mesh!==mesh||rec.revision!==mesh.positionRevision||rec.positions!==mesh.source.positions;
+    for(let j=0;j<16&&!dirty;j++)dirty=rec.values[j]!==m[j];
+    if(dirty){
+      const box=flintMeshBounds(mesh);
+      rec.mesh=mesh;rec.positions=mesh.source.positions;rec.revision=mesh.positionRevision;
+      rec.values.set(m);rec.epoch=-1;
+      for(let j=0;j<3;j++){
+        a[j]=m[j]*box.center[0]+m[4+j]*box.center[1]+m[8+j]*box.center[2]+m[12+j];
+        for(let k=0;k<3;k++)a[j+3+3*k]=m[4*k+j]*box.extent[k];
+      }
+    }
+    if(rec.epoch!==epoch){rec.mask=0;rec.epoch=epoch;}
+    let state=2;
+    for(let j=0;j<6;j++){
+      const b=4*j,u=planeData[b],v=planeData[b+1],w=planeData[b+2],off=planeData[b+3];
+      if(!(rec.mask&(1<<j))){
+        rec.r[j]=Math.abs(u*a[3]+v*a[4]+w*a[5])+Math.abs(u*a[6]+v*a[7]+w*a[8])+Math.abs(u*a[9]+v*a[10]+w*a[11]);
+        rec.mask|=1<<j;
+      }
+      const x=u*a[0],y=v*a[1],z=w*a[2],d=x+y+z+off,r=rec.r[j];
+      const margin=.0001+1e-6*(Math.abs(x)+Math.abs(y)+Math.abs(z)+Math.abs(off)+r);
+      if(d+r < -margin)return 0;
+      if(d-r <= margin)state=1;
+    }
+    return state;
+  }
   function visible(planes, mesh, matrix) {
     return flintVisibleInFrustum(planes, mesh, matrix);
   }
@@ -75,7 +124,7 @@ function createFlintDrawPlanner(gl) {
     if (mesh.indices) gl.drawElementsInstanced(gl.TRIANGLES, mesh.indices, gl.UNSIGNED_INT, 0, count);
     else gl.drawArraysInstanced(gl.TRIANGLES, 0, mesh.vertices, count);
   }
-  return {visible, compatible, instances, restore};
+  return {visible, classify, compatible, instances, restore};
 }
 
 // Change the backing resolution only after sustained pressure or sustained headroom.

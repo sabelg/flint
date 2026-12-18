@@ -94,11 +94,11 @@ comptime AAA_PUSH_BYTES: Int = 64
 # [16..31]: prev_model_to_world Mat4 (column-major Float32[16], for 3D per-pixel TSR/SVGF motion vectors!)
 # [32]:     first_meshlet (UInt32)
 # [33]:     meshlet_count (UInt32)
-# [34]:     flags_and_material_override (UInt32: bit16 = is_skinned, bits[0..15] = 0xFFFF or material_override)
+# [34]:     bits[19..31] = alpha cutoff, bit16 = is_skinned, bits[0..15] = 0xFFFF or material_override
 # [35]:     uniform_scale_bits (Float32: max axis scale for bounding sphere radius)
 # [36]:     skin_bind_first_slot (UInt32: base vertex slot in BIND_AAA_SKINNING, 0 if static)
 # [37]:     mesh_first_vertex (UInt32: CookedMeshEntry.first_vertex in BIND_AAA_VERTICES)
-# [38]: first index. [39]: material ID, draw flags and alpha threshold.
+# [38]: first index. [39]: material ID and draw flags.
 comptime AAA_INSTANCE_WORDS: Int = 40
 
 
@@ -148,8 +148,8 @@ def emit_decode_instance_tint_rgb_spv(
         s.select_f(has_tint, tb, s.float(1.0)),
     )
 
-# Instance word 39 uses bits 19..31 for an alpha threshold in units of 1/4096.
-# The raster passes forward these bits alongside the low-byte albedo texture index.
+# Instance word 34 uses bits 19..31 for an alpha threshold in units of 1/4096.
+# The raster passes forward these bits alongside the 16-bit albedo texture index.
 @always_inline
 def pack_instance_alpha_cutoff(value: Float32, opacity: Float32 = 1) -> UInt32:
     # A glTF mask tests sampled alpha * baseColorFactor.a against alphaCutoff.
@@ -784,7 +784,7 @@ def visbuffer_alphamask_vertex_shader(packed: Bool = False) -> List[UInt32]:
     )
     emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1_base))
     emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
+    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(mat_override, s.uint(0xFFF80000))))
     var inst_param = s.load_float(b_instances, s.iadd(inst_base, s.uint(UInt32(AAA_INSTANCE_PARAM_WORD))))
     emit(s.code, OP_STORE, out_dissolve[1], inst_param)
     return s.finish()

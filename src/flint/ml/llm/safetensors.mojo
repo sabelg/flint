@@ -107,9 +107,9 @@ struct SafeTensors(Movable):
             var entry_opt = shard.entries.get(name)
             if not entry_opt:
                 continue
-            var e = entry_opt.value().copy()
+            ref e = entry_opt.value()
             self.index[name] = len(self.tensors)
-            self.tensors.append(SafeTensor(name, e.dtype, e.shape^, shard.data_start + e.begin))
+            self.tensors.append(SafeTensor(name, e.dtype, e.shape.copy(), shard.data_start + e.begin))
         self.shards.append(shard^)
 
     def has(self, name: String) -> Bool:

@@ -186,6 +186,7 @@ struct _TileHttpCache(Copyable, Movable):
     """In-memory + on-disk cache for Pure-Mojo HTTP/1.1 + TLS 1.3 `206 Partial Content` 3D Tiles fetches (#067)."""
 
     var cache_dir: String
+    var tls_peer_pubkey: List[UInt8]
     var mem_keys: List[String]
     var mem_paths: List[String]
     var mem_bytes: List[List[UInt8]]
@@ -194,7 +195,8 @@ struct _TileHttpCache(Copyable, Movable):
     var cache_hits: Int
     var range_206_hits: Int
 
-    def __init__(out self, cache_dir: String = ""):
+    def __init__(out self, cache_dir: String = "", tls_peer_pubkey: List[UInt8] = List[UInt8]()):
+        self.tls_peer_pubkey = tls_peer_pubkey.copy()
         if cache_dir.byte_length() > 0:
             self.cache_dir = cache_dir
         else:
@@ -210,6 +212,7 @@ struct _TileHttpCache(Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.cache_dir = copy.cache_dir
+        self.tls_peer_pubkey = copy.tls_peer_pubkey.copy()
         self.mem_keys = copy.mem_keys.copy()
         self.mem_paths = copy.mem_paths.copy()
         self.mem_bytes = List[List[UInt8]](capacity=len(copy.mem_bytes))
@@ -714,6 +717,13 @@ def _fetch_3dtiles_http_range(
     var eff_start = max(0, byte_start)
     var eff_end = byte_end
     var cache_key = url + "|" + String(eff_start) + "|" + String(eff_end)
+    if len(cache.tls_peer_pubkey) > 0:
+        # Reject a downgrade and keep cached bytes scoped to their trusted identity.
+        if not url.startswith("https://") or len(cache.tls_peer_pubkey) != 32:
+            return (False, 0, String(), List[UInt8]())
+        cache_key += "|ed25519"
+        for b in cache.tls_peer_pubkey:
+            cache_key += ":" + String(Int(b))
 
     # 1. In-memory cache hit
     for i in range(len(cache.mem_keys)):
@@ -775,6 +785,9 @@ def _fetch_3dtiles_http_range(
     var resp_raw = List[UInt8]()
     if is_https:
         var tls = Tls13Session(is_server=False)
+        if len(cache.tls_peer_pubkey) > 0 and not tls.set_expected_peer_pubkey(cache.tls_peer_pubkey):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
         var ch = tls13_build_client_hello(tls, host)
         if not _tcp_send_all(fd, ch):
             close_fd(fd)

@@ -152,23 +152,6 @@ struct SceneMenu(Movable):
         self.bar.set_item_checked(TOGGLE_COL_OVERLAY, show_colliders)
         self.bar.set_item_checked(TWEAKS, pie_tweaks_open)
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.bar = existing.bar^
-        self.takes_pid = existing.takes_pid
-        existing.takes_pid = -1
-        self.kimodo_pid = existing.kimodo_pid
-        existing.kimodo_pid = -1
-        self.library_pid = existing.library_pid
-        self.has_project = existing.has_project
-        self.has_launcher = existing.has_launcher
-        self.message = existing.message^
-        self.kimodo_in_process_requested = existing.kimodo_in_process_requested
-        self.kimodo_prompt = existing.kimodo_prompt^
-        self.kimodo_model_dir = existing.kimodo_model_dir^
-        self.kimodo_frames = existing.kimodo_frames
-        self.kimodo_seed = existing.kimodo_seed
-        existing.library_pid = -1
-
     def __deinit__(deinit self):
         self.close()
 

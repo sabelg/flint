@@ -882,7 +882,7 @@ def emit_rt_candidate_alpha_loop(
         var c_tex_ids = emit_decode_material_tex_ids(s, b_materials, c_mbase)
         var c_talb = c_tex_ids[0]
 
-        var threshold = emit_alpha_cutoff(s, c_w39)
+        var threshold = emit_alpha_cutoff(s, s.load_word(b_instances, s.iadd(c_ibase, s.uint(34))))
         var fully_cut = s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.fgt(threshold, s.float(1.0)))
         var pass_alpha = s.uvar(s.select_u(fully_cut, s.uint(0), s.uint(1)))
         s.begin_if(s.logical_and(s.flt(c_raw_sf, s.float(0.0)), s.ult(c_talb, s.uint(UInt32(AAA_MAX_BINDLESS)))))

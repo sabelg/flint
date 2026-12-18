@@ -1077,7 +1077,8 @@ def vsm_alphamask_vertex_shader_16bit() -> List[UInt32]:
     var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
 
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
-    var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
+    var mat_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+    var mat_ov = s.bit_and(mat_flags, s.uint(0xFFFF))
     var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), ml_mat, mat_ov)
     var m_base = s.imul(final_mat, s.uint(UInt32(AAA_MATERIAL_WORDS)))
     var t_alb = s.bit_and(s.load_word(b_materials, s.iadd(m_base, s.uint(24))), s.uint(0xFFFF))
@@ -1106,8 +1107,7 @@ def vsm_alphamask_vertex_shader_16bit() -> List[UInt32]:
     var page_cz = s.nclamp(lclip[2], s.float(0.0), s.float(1.0))
     s.write_clip_position(page_cx, page_cy, page_cz, s.float(1.0))
     emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-    var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
-    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
+    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(mat_flags, s.uint(0xFFF80000))))
     return s.finish()
 
 

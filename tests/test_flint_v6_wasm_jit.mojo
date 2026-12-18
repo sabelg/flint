@@ -55,6 +55,7 @@ from flint.app.mod_sandbox import (
 from flint.core.detmath import f32_bits, f64_bits
 from flint.core.schema import POD_FIELD_F32, POD_FIELD_INT, PodComponentSchema, PodFieldDesc
 from flint.ecs.world import Component, STORAGE_TABLE, World, comp_hash64
+from flint.wasm_jit.arm64_ranges import fold_loop_addresses, required_zeroes
 from flint.wasm.arena_alloc import WASM_ARENA_MAX_BLOCKS, WasmSharedArena
 from flint.wasm.pcg_runtime import PCG_MAX_GRID, WasmPcgWorld, flint_pcg_finish_rows, flint_pcg_grid_res, flint_pcg_rows
 from flint.wasm_jit import (
@@ -160,6 +161,7 @@ def _make_single_fn_mod(
     init_pages: Int = 1,
     max_pages: Int = 4,
     locals_i64: Int = 0,
+    locals_f64: Int = 0,
 ) -> List[UInt8]:
     var w = _wasm_header()
     # Type section
@@ -194,13 +196,16 @@ def _make_single_fn_mod(
     # Code section
     var body = List[UInt8]()
     var n_decls = (1 if locals_i32 > 0 else 0) + (1 if locals_i64 > 0 else 0)
-    _uleb(body, n_decls)
+    _uleb(body, n_decls + (1 if locals_f64 > 0 else 0))
     if locals_i32 > 0:
         _uleb(body, locals_i32)
         body.append(WASM_VAL_I32)
     if locals_i64 > 0:
         _uleb(body, locals_i64)
         body.append(WASM_VAL_I64)
+    if locals_f64 > 0:
+        _uleb(body, locals_f64)
+        body.append(WASM_VAL_F64)
     for i in range(len(body_ops)):
         body.append(body_ops[i])
     body.append(0x0B)
@@ -234,6 +239,7 @@ def _run_diff(
     var trap_j = vm_j.call_export(export_name, args)
 
     assert_equal(trap_j, trap_i)
+    assert_equal(vm_j.last_fuel_used, vm_i.last_fuel_used)
     if trap_j == TRAP_NONE:
         assert_equal(vm_j.jit_calls, 1)
         assert_equal(len(vm_j.last_results), len(vm_i.last_results))
@@ -340,6 +346,12 @@ def test_1_control_flow_recursion_and_globals() raises:
     assert_equal(gvm.call_export("inc", [WasmVal.i32(7)]), TRAP_NONE)
     assert_equal(gvm.last_results[0].as_i32(), Int32(22))
     assert_equal(gvm.jit_calls, 2)
+    gvm.prepare_export("inc")
+    assert_equal(gvm.call_prepared([WasmVal.i32(3)]), TRAP_NONE)
+    assert_equal(gvm.last_results[0].as_i32(), Int32(25))
+    assert_equal(gvm.call_export("inc", [WasmVal.i32(5)]), TRAP_NONE)
+    assert_equal(gvm.call_prepared([WasmVal.i32(2)]), TRAP_NONE)
+    assert_equal(gvm.last_results[0].as_i32(), Int32(32))
     print("  [PASS] (1) Control flow, recursion fib(20)=6765, br_table, typed select & globals")
 
 
@@ -531,6 +543,18 @@ def test_5_call_indirect_table_dispatch() raises:
     assert_equal(_run_diff(w, "dispatch", [WasmVal.i32(2), WasmVal.i32(21)])[0], TRAP_UNREACHABLE)
     # Slot 9: OOB table index -> TRAP_BOUNDS
     assert_equal(_run_diff(w, "dispatch", [WasmVal.i32(9), WasmVal.i32(21)])[0], TRAP_BOUNDS)
+    # Preparing an export must not freeze indirect dispatch or its trap state.
+    var vm = ModSandboxVm(ModManifest("table", "1", MOD_CAP_ALL))
+    vm.load_wasm(w, allow_unsigned=True)
+    vm.prepare_export("dispatch")
+    var args: List[WasmVal] = [WasmVal.i32(0), WasmVal.i32(21)]
+    assert_equal(vm.call_prepared(args), TRAP_NONE)
+    vm.table[0] = -1
+    assert_equal(vm.call_prepared(args), TRAP_UNREACHABLE)
+    vm.table[0] = 0
+    assert_equal(vm.call_prepared(args), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(42))
+    assert_equal(vm.jit_fallback_calls, 0)
     print("  [PASS] (5) call_indirect table dispatch & exact trap-code parity")
 
 
@@ -651,6 +675,12 @@ def test_7_live_ecs_host_bridge_from_jit() raises:
     ro_vm.bind_pod_schema(schema)
     ro_vm.load_wasm(w, allow_unsigned=True)
     assert_equal(ro_vm.call_export_with_world("heal", world, exposed), TRAP_CAPABILITY_DENIED)
+    # A prior World call cannot grant a prepared call access to that World.
+    vm.prepare_export("heal")
+    var unbound = vm.call_export("heal")
+    assert_true(unbound != TRAP_NONE)
+    assert_equal(vm.call_prepared(), unbound)
+    assert_equal(world.get_ptr[JitTestHp](e0).value()[unsafe_offset=0].hp, Float32(75.0))
     print("  [PASS] (7) Live ECS World host-import bridge & capability denial from native JIT")
 
 
@@ -2440,6 +2470,941 @@ def test_16_v34_tier2_jit_x86_br_table_regcache_and_simd_v128() raises:
     )
 
 
+def test_register_spills_and_calls() raises:
+    # More live operands than the GP and FP register pools, with alternating
+    # types. Accumulate in reverse using a non-commutative recurrence.
+    var ops = List[UInt8]()
+    for i in range(20):
+        if i % 2 == 0:
+            ops.append(0x41)
+            _sleb32(ops, Int32(i + 1))
+        else:
+            ops.append(0x44)
+            _f64_le(ops, Float64(i + 1))
+    for i in range(19, -1, -1):
+        if i % 2 == 1:
+            ops.append(0xAA)  # i32.trunc_f64_s
+        ops.extend([UInt8(0x20), 0, 0x6B, 0x21, 0])
+    ops.extend([UInt8(0x20), 0])
+    var spill = _make_single_fn_mod("spill", [], [WASM_VAL_I32], 1, ops)
+    assert_equal(_run_diff(spill, "spill", [])[1][0].as_i32(), Int32(-10))
+
+    # Exercise all FP temporary slots with both frame and register parameters.
+    var params = List[UInt8]()
+    var values = List[WasmVal]()
+    var fp = List[UInt8]()
+    for i in range(18):
+        params.append(WASM_VAL_F32)
+        values.append(WasmVal.f32(Float32(i + 1)))
+        fp.extend([UInt8(0x20), UInt8(i)])
+    for _ in range(17):
+        fp.append(0x93)  # f32.sub
+    var deep = _make_single_fn_mod("deep", params, [WASM_VAL_F32], 0, fp)
+    assert_equal(_run_diff(deep, "deep", values)[1][0].as_f32(), Float32(-9))
+
+    # local.get is a snapshot even if a subsequent tee overwrites its source.
+    # Exercise both pinned and frame-backed locals, including multi-byte indices.
+    var many = List[UInt8]()
+    for i in range(16):
+        many.append(0x41)
+        _sleb32(many, Int32(i + 1))
+        many.append(0x21)
+        _uleb(many, i * 10)
+    for i in range(16):
+        many.append(0x20)
+        _uleb(many, i * 10)
+        many.extend([UInt8(0x41), 1, 0x22])
+        _uleb(many, i * 10)
+        many.append(0x6B)
+        if i > 0:
+            many.append(0x6A)
+    var wide = _make_single_fn_mod("wide", [], [WASM_VAL_I32], 151, many)
+    assert_equal(_run_diff(wide, "wide", [])[1][0].as_i32(), Int32(120))
+
+    # Values in both the frame and the operand stack must survive an OS callback.
+    var grow = _make_single_fn_mod("keep", [WASM_VAL_F64], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x41, 1, 0x40, 0, 0x1A, 0x20, 0, 0xA0,
+    ], has_mem=True)
+    assert_equal(_run_diff(grow, "keep", [WasmVal.f64(2.25)])[1][0].as_f64(), Float64(4.5))
+    print("  [PASS] Mixed operand spills, local snapshots and callback state")
+
+
+def test_loop_literals_and_branches() raises:
+    # Reuse two different constants and update an FP parameter in a loop.
+    var ops: List[UInt8] = [0x03, WASM_BLOCK_VOID, 0x20, 1, 0x44]
+    _f64_le(ops, 1.25)
+    ops.extend([UInt8(0xA2), 0x44])
+    _f64_le(ops, -0.125)
+    ops.extend([UInt8(0xA0), 0x21, 1, 0x20, 0, 0x41, 1, 0x6B, 0x22, 0, 0x0D, 0, 0x0B, 0x20, 1])
+    var loop = _make_single_fn_mod("f", [WASM_VAL_I32, WASM_VAL_F64], [WASM_VAL_F64], 0, ops)
+    _ = _run_diff(loop, "f", [WasmVal.i32(23), WasmVal.f64(0.75)])
+
+    # Force a spill of a live prefix between FCMP and the conditional branch.
+    # Test all unordered outcomes with and without boolean inversion.
+    var nan = WasmVal(WASM_VAL_F64, UInt64(0x7FF8000000000000))
+    for op in range(0x61, 0x67):
+        for invert in range(2):
+            var cond: List[UInt8] = [0x41, 9, 0x20, 0, 0x20, 1, UInt8(op)]
+            if invert != 0:
+                cond.append(0x45)
+            cond.extend([UInt8(0x04), WASM_VAL_I32, 0x41, 3, 0x05, 0x41, 7, 0x0B, 0x6A])
+            var w = _make_single_fn_mod("c", [WASM_VAL_F64, WASM_VAL_F64], [WASM_VAL_I32], 0, cond)
+            _ = _run_diff(w, "c", [nan, WasmVal.f64(1.0)])
+            _ = _run_diff(w, "c", [WasmVal.f64(-1.0), WasmVal.f64(1.0)])
+    print("  [PASS] Loop constants and forwarded comparison flags")
+
+
+def _has_neon_mul(code: List[UInt8]) -> Bool:
+    for i in range(0, len(code), 4):
+        # FMUL Vd.2D, Vn.2D, Vm.2D, ignoring the register fields.
+        if (
+            code[i + 3] == 0x6E and (code[i + 2] & 0xE0) == 0x60
+            and (code[i + 1] & 0xFC) == 0xDC
+        ):
+            return True
+    return False
+
+
+def test_neon_dot_and_checked_loads() raises:
+    var types: List[UInt8] = [WASM_VAL_F64, WASM_VAL_F64, WASM_VAL_F64, WASM_VAL_F64]
+    var ops: List[UInt8] = [0x20, 0, 0x20, 2, 0xA2, 0x20, 1, 0x20, 3, 0xA2, 0xA0]
+    var w = _make_single_fn_mod("dot", types, [WASM_VAL_F64], 0, ops)
+    # Register-resident pairs should stay scalar on ARM64.
+    var mod = WasmJitModuleInput()
+    var sig = WasmJitTypeSig()
+    sig.params = types.copy()
+    sig.results.append(WASM_VAL_F64)
+    mod.types.append(sig^)
+    var func = WasmJitFuncInput(0)
+    func.code = ops.copy()
+    func.code.append(0x0B)
+    mod.functions.append(func^)
+    var arm = jit_compile_arm64(mod)
+    assert_true(arm.valid)
+    assert_false(_has_neon_mul(arm.code_bytes))
+    # A callback forces frame slots. Two adjacent pairs now merit NEON.
+    var packed_ops: List[UInt8] = [0x41, 0, 0x40, 0, 0x1A]
+    packed_ops.extend(ops.copy())
+    var packed = _make_single_fn_mod("dot", types, [WASM_VAL_F64], 0, packed_ops, has_mem=True)
+    mod.has_memory = True
+    mod.functions[0].code = packed_ops.copy()
+    mod.functions[0].code.append(0x0B)
+    var vec = jit_compile_arm64(mod)
+    assert_true(vec.valid)
+    assert_true(_has_neon_mul(vec.code_bytes))
+    var packed_dot = _run_diff(packed, "dot", [
+        WasmVal.f64(2.5), WasmVal.f64(-4.0), WasmVal.f64(3.0), WasmVal.f64(2.0),
+    ])
+    assert_equal(packed_dot[1][0].as_f64(), Float64(-0.5))
+    var dot = _run_diff(w, "dot", [
+        WasmVal.f64(2.5), WasmVal.f64(-4.0), WasmVal.f64(3.0), WasmVal.f64(2.0),
+    ])
+    assert_equal(dot[1][0].as_f64(), Float64(-0.5))
+    _ = _run_diff(w, "dot", [
+        WasmVal.f64(-0.0), WasmVal.f64(-0.0), WasmVal.f64(3.0), WasmVal.f64(2.0),
+    ])
+    # Both multiplies must round before addition. Contraction gives a nonzero result.
+    _ = _run_diff(w, "dot", [
+        WasmVal.f64(1.0 + 7.450580596923828125e-9), WasmVal.f64(-1.0), WasmVal.f64(1.0 - 7.450580596923828125e-9), WasmVal.f64(1.0),
+    ])
+
+    # Check both an unaligned scalar load and one ending at the memory boundary.
+    var load = _make_single_fn_mod("load", [WASM_VAL_I32, WASM_VAL_F64], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x20, 1, 0x39, 0, 3,
+        0x20, 0, 0x2B, 0, 3,
+    ], has_mem=True)
+    for addr in [Int32(0), Int32(65525)]:
+        var r = _run_diff(load, "load", [WasmVal.i32(addr), WasmVal.f64(-0.25)])
+        assert_equal(r[1][0].as_f64(), Float64(-0.25))
+    var read = _make_single_fn_mod("read", [WASM_VAL_I32], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x2B, 0, 3,
+    ], has_mem=True)
+    assert_equal(_run_diff(read, "read", [WasmVal.i32(65526)])[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Independent FP products and checked full-width loads")
+
+
+def test_forwarded_locals_and_read_groups() raises:
+    # Two live reads of the old parameter survive a tee to the same slot.
+    var aliases = _make_single_fn_mod("aliases", [WASM_VAL_F64, WASM_VAL_F64], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x20, 0, 0x20, 1, 0x22, 0, 0xA1, 0xA0,
+    ])
+    var r = _run_diff(aliases, "aliases", [WasmVal.f64(7.0), WasmVal.f64(2.0)])
+    assert_equal(r[1][0].as_f64(), Float64(12.0))
+
+    # The highest endpoint comes first. The base can be unaligned at runtime.
+    var reads = _make_single_fn_mod("reads", [WASM_VAL_I32], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x2B, 3, 8, 0x20, 0, 0x2B, 3, 0, 0xA0,
+    ], has_mem=True)
+    for at in [Int32(3), Int32(65520)]:
+        assert_equal(_run_diff(reads, "reads", [WasmVal.i32(at)])[0], TRAP_NONE)
+    for at in [Int32(65521), Int32(-8)]:
+        assert_equal(_run_diff(reads, "reads", [WasmVal.i32(at)])[0], TRAP_MEMORY_OOB)
+
+    # A write to the base ends the group. A store before a later trap must survive.
+    var changed = _make_single_fn_mod("changed", [WASM_VAL_I32], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x2B, 3, 0, 0x41, 0x7F, 0x21, 0,
+        0x20, 0, 0x2B, 3, 8, 0xA0,
+    ], has_mem=True)
+    assert_equal(_run_diff(changed, "changed", [WasmVal.i32(0)])[0], TRAP_MEMORY_OOB)
+    var store = _make_single_fn_mod("store", [WASM_VAL_I32], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x2B, 3, 0, 0x41, 0, 0x41, 7, 0x36, 2, 0,
+        0x20, 0, 0x2B, 3, 8, 0xA0,
+    ], has_mem=True)
+    assert_equal(_run_diff(store, "store", [WasmVal.i32(65528)])[0], TRAP_MEMORY_OOB)
+    print("  [PASS] FP alias snapshots, read ranges, address changes and ordered traps")
+
+
+def test_loop_address_proofs() raises:
+    # Start at 2, stride 4, exit at 14. Derive the higher address first.
+    var body: List[UInt8] = [
+        0x41, 2, 0x21, 0, 0x02, WASM_BLOCK_VOID, 0x03, WASM_BLOCK_VOID,
+        0x20, 0, 0x41, 4, 0x6A, 0x22, 1, 0x41, 14, 0x46, 0x0D, 1,
+        0x20, 0, 0x41, 24, 0x6A, 0x21, 2,
+        0x20, 0, 0x41, 8, 0x6A, 0x21, 3, 0x20, 1, 0x21, 0,
+        0x20, 2, 0x2B, 3, 0, 0x20, 3, 0x2B, 3, 0, 0xA0, 0x1A,
+        0x0C, 0, 0x0B, 0x0B, 0x20, 0,
+    ]
+    var w = _make_single_fn_mod("loop", [], [WASM_VAL_I32], 4, body, has_mem=True)
+    assert_equal(_run_diff(w, "loop", [])[1][0].as_i32(), Int32(10))
+    var escaped = body.copy()
+    escaped[len(escaped) - 1] = 1  # "next" remains visible on loop exit.
+    var keep = _make_single_fn_mod("keep", [], [WASM_VAL_I32], 4, escaped, has_mem=True)
+    assert_equal(_run_diff(keep, "keep", [])[1][0].as_i32(), Int32(14))
+    # Distinct non-zero data catches swapped operands or lost memarg offsets.
+    var loads = List[UInt8]()
+    for i in range(38):  # same loop header through local.set iv
+        loads.append(body[i])
+    loads.extend([
+        UInt8(0x20), 2, 0x28, 2, 1,  # i32.load offset=1
+        0x20, 3, 0x28, 2, 2,        # i32.load offset=2
+        0x6B, 0x21, 4,              # save the difference
+        0x0C, 0, 0x0B, 0x0B, 0x20, 4,
+    ])
+    var values = _make_single_fn_mod("values", [], [WASM_VAL_I32], 5, loads, has_mem=True)
+    var vm = ModSandboxVm(ModManifest("ranges", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    vm.load_wasm(values, allow_unsigned=True)
+    assert_true(vm.mem_write_i32(6 + 24 + 1, 59))
+    assert_true(vm.mem_write_i32(6 + 8 + 2, 17))
+    assert_equal(vm.call_export("values"), TRAP_NONE)
+    assert_equal(vm.jit_calls, 1)
+    assert_equal(vm.last_results[0].as_i32(), Int32(42))
+
+    body.append(0x0B)
+    var smaller = fold_loop_addresses(body, 4)
+    assert_true(len(smaller) > 0 and len(smaller) < len(body))
+    body[16] = 15  # A stride of four cannot reach this limit.
+    assert_equal(len(fold_loop_addresses(body, 4)), 0)
+    body[16] = 14
+    body[23] = 0x7F  # -1 wraps when added to a positive i32.
+    assert_equal(len(fold_loop_addresses(body, 4)), 0)
+    body[23] = 24
+    body[len(body) - 2] = 2  # A derived address escapes as the return value.
+    assert_equal(len(fold_loop_addresses(body, 4)), 0)
+    print("  [PASS] Counted loop range proof and conservative rejections")
+
+
+def test_prepared_export() raises:
+    var w = _make_single_fn_mod("load", [WASM_VAL_I32], [WASM_VAL_I32], 0, [
+        UInt8(0x20), 0, 0x28, 2, 0,
+    ], has_mem=True)
+    var vm = ModSandboxVm(ModManifest("prepared", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    vm.load_wasm(w, allow_unsigned=True)
+    var args: List[WasmVal] = [WasmVal.i32(0)]
+    assert_equal(vm.call_prepared(args), TRAP_BOUNDS)
+    assert_equal(vm.call_export("load", args), TRAP_NONE)
+    var fuel = vm.last_fuel_used
+    vm.prepare_export("load")
+    assert_equal(vm.call_prepared(), TRAP_BOUNDS)
+    assert_equal(vm.call_prepared(args, call_fuel_cap=0), TRAP_OUT_OF_FUEL)
+    assert_equal(vm.call_prepared(args, call_memory_pages_cap=0), TRAP_MEMORY_OOB)
+    assert_true(vm.mem_write_i32(0, 19))
+    assert_equal(vm.call_prepared(args), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(19))
+    assert_equal(vm.last_fuel_used, fuel)
+    var clone = vm.copy()
+    assert_equal(clone.call_prepared(args), TRAP_BOUNDS)
+    vm.enable_jit = False
+    assert_true(vm.mem_write_i32(4, 42))
+    assert_equal(vm.call_prepared([WasmVal.i32(4)]), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(42))
+    vm.enable_jit = True
+    var rejected = False
+    try:
+        vm.prepare_export("missing")
+    except:
+        rejected = True
+    assert_true(rejected)
+    assert_equal(vm.call_prepared(args), TRAP_BOUNDS)
+    vm.prepare_export("load")
+    vm.load_wasm(_build_fib_wasm(), allow_unsigned=True)
+    assert_equal(vm.call_prepared(args), TRAP_BOUNDS)
+    vm.prepare_export("fib")
+    assert_equal(vm.call_prepared([WasmVal.i32(7)]), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(13))
+    print("  [PASS] Prepared exports, live memory, fuel, fallback, copies and reloads")
+
+
+def _arm_body(types: List[UInt8], ops: List[UInt8]) raises -> List[UInt8]:
+    var mod = WasmJitModuleInput()
+    var sig = WasmJitTypeSig()
+    sig.params = types.copy()
+    sig.results.append(WASM_VAL_F64)
+    mod.types.append(sig^)
+    var func = WasmJitFuncInput(0)
+    func.code = ops.copy()
+    func.code.append(0x0B)
+    mod.functions.append(func^)
+    var arm = jit_compile_arm64(mod)
+    assert_true(arm.valid)
+    return arm.code_bytes.copy()
+
+
+def _count_fp_ops(code: List[UInt8], pattern: UInt32) -> Int:
+    var count = 0
+    for i in range(0, len(code), 4):
+        var word = UInt32(code[i]) | (UInt32(code[i + 1]) << 8)
+        word |= (UInt32(code[i + 2]) << 16) | (UInt32(code[i + 3]) << 24)
+        if (word & 0xFFE0FC00) == pattern:
+            count += 1
+    return count
+
+
+def test_neon_expression_trees() raises:
+    # Two independent weighted sums share their right factors. Their inputs
+    # are ordinary parameters, with no memory or fixed layout assumptions.
+    var types = List[UInt8](length=8, fill=WASM_VAL_F64)
+    var args: List[WasmVal] = [
+        WasmVal.f64(1.0), WasmVal.f64(2.0), WasmVal.f64(3.0), WasmVal.f64(4.0),
+        WasmVal.f64(5.0), WasmVal.f64(-1.0), WasmVal.f64(8.0), WasmVal.f64(9.0),
+    ]
+    var left: List[UInt8] = [0x20, 0, 0x20, 4, 0xA2, 0x20, 1, 0x20, 5, 0xA2, 0xA0, 0x99]
+    var right: List[UInt8] = [0x20, 2, 0x20, 4, 0xA2, 0x20, 3, 0x20, 5, 0xA2, 0xA0, 0x99]
+    var pair = left.copy()
+    pair.extend(right.copy())
+    pair.append(0xA0)
+    var arm = _arm_body(types, pair)
+    assert_equal(_count_fp_ops(arm, 0x4FC09000), 2)  # FMUL by lane
+    assert_equal(_count_fp_ops(arm, 0x4E60D400), 1)  # FADD V.2D
+    var w = _make_single_fn_mod("sum", types, [WASM_VAL_F64], 0, pair)
+    assert_equal(_run_diff(w, "sum", args)[1][0].as_f64(), Float64(14.0))
+    var edge = args.copy()
+    edge[0] = WasmVal.f64(1.0 + 7.450580596923828125e-9)
+    edge[4] = WasmVal.f64(1.0 - 7.450580596923828125e-9)
+    edge[1] = WasmVal.f64(1.0)
+    edge[2] = WasmVal.f64(-0.0)
+    edge[3] = WasmVal.f64(0.0)
+    assert_equal(_run_diff(w, "sum", edge)[1][0].as_f64(), Float64(0.0))
+
+    # Two stores must preserve a live value below the pair and extract lane
+    # one in the right order. Reject a read-after-write dependence.
+    var stores: List[UInt8] = [0x20, 6, 0x22, 6]
+    stores.extend(left.copy())
+    stores.extend([UInt8(0x21), 6])
+    var second = len(stores)
+    stores.extend(right.copy())
+    stores.extend([UInt8(0x21), 7, 0x20, 6, 0x20, 7, 0xA1, 0xA0])
+    assert_equal(_count_fp_ops(_arm_body(types, stores), 0x4E60D400), 1)
+    var two = _make_single_fn_mod("two", types, [WASM_VAL_F64], 0, stores)
+    assert_equal(_run_diff(two, "two", args)[1][0].as_f64(), Float64(0.0))
+    stores[second + 1] = 6
+    assert_equal(_count_fp_ops(_arm_body(types, stores), 0x4E60D400), 0)
+    var dep = _make_single_fn_mod("dep", types, [WASM_VAL_F64], 0, stores)
+    _ = _run_diff(dep, "dep", args)
+
+    # Two unary and noncommutative chains with a shared divisor. Keep the
+    # order of subtraction and test lane-wise division and square roots.
+    var chains: List[UInt8] = [
+        0x20, 0, 0x20, 4, 0xA3, 0x99, 0x9F, 0x9A, 0x20, 1, 0xA1,
+        0x20, 2, 0x20, 4, 0xA3, 0x99, 0x9F, 0x9A, 0x20, 3, 0xA1, 0xA0,
+    ]
+    assert_equal(_count_fp_ops(_arm_body(types, chains), 0x6E60FC00), 1)
+    var roots = _make_single_fn_mod("roots", types, [WASM_VAL_F64], 0, chains)
+    _ = _run_diff(roots, "roots", args)
+
+    # A fourth simultaneous vector operand would spill. Leave this tree scalar.
+    var deep: List[UInt8] = [
+        0x20, 0, 0x20, 1, 0x20, 2, 0x20, 3, 0xA1, 0xA1, 0xA1, 0x99,
+        0x20, 4, 0x20, 5, 0x20, 6, 0x20, 7, 0xA1, 0xA1, 0xA1, 0x99, 0xA0,
+    ]
+    assert_equal(_count_fp_ops(_arm_body(types, deep), 0x4EE0D400), 0)
+    var nested = _make_single_fn_mod("deep", types, [WASM_VAL_F64], 0, deep)
+    _ = _run_diff(nested, "deep", args)
+
+    # A pair member changes after the expression. Hoisting that pack would
+    # read a stale high lane on the second trip through the loop.
+    types[7] = WASM_VAL_I32
+    args[7] = WasmVal.i32(3)
+    var loop: List[UInt8] = [0x03, WASM_BLOCK_VOID]
+    loop.extend(pair.copy())
+    loop.extend([UInt8(0x21), 6, 0x20, 2, 0x44])
+    _f64_le(loop, 1.0)
+    loop.extend([UInt8(0xA0), 0x21, 2, 0x20, 7, 0x41, 1, 0x6B, 0x22, 7, 0x0D, 0, 0x0B, 0x20, 6])
+    assert_equal(_count_fp_ops(_arm_body(types, loop), 0x4E60D400), 1)
+    var repeat = _make_single_fn_mod("repeat", types, [WASM_VAL_F64], 0, loop)
+    assert_equal(_run_diff(repeat, "repeat", args)[1][0].as_f64(), Float64(24.0))
+    assert_equal(_run_diff(repeat, "repeat", args, fuel=1)[0], TRAP_OUT_OF_FUEL)
+    print("  [PASS] NEON expression pairs, ordered rounding, dependencies and loop updates")
+
+
+def test_direct_destinations_and_offsets() raises:
+    # The tee and its consumer share the destination. Both reads must see the
+    # new value. The original parameter is still live below the conditional.
+    var ints = _make_single_fn_mod("ints", [WASM_VAL_I32], [WASM_VAL_I32], 0, [
+        UInt8(0x20), 0, 0x20, 0, 0x41, 1, 0x6A, 0x22, 0, 0x20, 0, 0x6A, 0x21, 0,
+        0x20, 0, 0x41, 5, 0x4E, 0x04, WASM_VAL_I32, 0x20, 0, 0x05, 0x41, 0, 0x0B, 0x6A,
+    ])
+    for x in [Int32(-3), Int32(1), Int32(2), Int32(0x7FFF_FFFF)]:
+        var expected = Int32(8) if x == 2 else x
+        assert_equal(_run_diff(ints, "ints", [WasmVal.i32(x)])[1][0].as_i32(), expected)
+    # local.get 0 survives an add that overwrites the same pinned local.
+    var w = _make_single_fn_mod("alias", [WASM_VAL_F64, WASM_VAL_F64], [WASM_VAL_F64], 0, [
+        UInt8(0x20), 0, 0x20, 0, 0x20, 1, 0xA0, 0x22, 0, 0xA1,
+    ])
+    assert_equal(_run_diff(w, "alias", [WasmVal.f64(7.0), WasmVal.f64(2.0)])[1][0].as_f64(), Float64(-2.0))
+    # Include both the largest scaled displacement and the scalar fallback.
+    for offset in [4096, 32760, 32768]:
+        var reads: List[UInt8] = [0x20, 1, 0x20, 0, 0x2B, 3]
+        _uleb(reads, offset)
+        reads.extend([UInt8(0x22), 1, 0x20, 0, 0x2B, 3, 0, 0xA0, 0xA1])
+        var mem = _make_single_fn_mod("reads", [WASM_VAL_I32, WASM_VAL_F64], [WASM_VAL_F64], 0, reads, has_mem=True)
+        var last = Int32(65536 - offset - 8)
+        var r = _run_diff(mem, "reads", [WasmVal.i32(last), WasmVal.f64(3.0)])
+        assert_equal(r[1][0].as_f64(), Float64(3.0))
+        for addr in [last + 1, Int32(-8)]:
+            assert_equal(_run_diff(mem, "reads", [WasmVal.i32(addr), WasmVal.f64(3.0)])[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Direct local destinations and widened large-offset loads")
+
+
+def test_scheduled_fp_regions() raises:
+    # Two dependent sums share x and y through local.tee. Their corresponding
+    # coefficients are adjacent, while terms inside a single sum are not.
+    var types = List[UInt8](length=5, fill=WASM_VAL_F64)
+    types[0] = WASM_VAL_I32
+    var ops: List[UInt8] = [
+        0x20, 0, 0x2B, 3, 0, 0x22, 1, 0x20, 0, 0x2B, 3, 16, 0xA2,
+        0x20, 0, 0x2B, 3, 8, 0x22, 2, 0x20, 0, 0x2B, 3, 32, 0xA2, 0xA0, 0x21, 3,
+        0x20, 1, 0x20, 0, 0x2B, 3, 24, 0xA2,
+        0x20, 2, 0x20, 0, 0x2B, 3, 40, 0xA2, 0xA0, 0x21, 4,
+        0x01, 0x20, 3, 0x20, 4, 0xA1,
+    ]
+    assert_equal(_count_fp_ops(_arm_body(types, ops), 0x6E60DC00), 2)
+    var wasm = _make_single_fn_mod("rows", types, [WASM_VAL_F64], 0, ops, has_mem=True)
+    var args = List[WasmVal](length=5, fill=WasmVal.f64(-1.0))
+    var bytes = List[UInt8]()
+    for i in range(1, 7):
+        _f64_le(bytes, Float64(i))
+    var vm = ModSandboxVm(ModManifest("rows", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    vm.load_wasm(wasm, allow_unsigned=True)
+    for base in [3, 65536 - 48]:
+        args[0] = WasmVal.i32(Int32(base))
+        for j in range(len(bytes)):
+            vm.memory[base + j] = bytes[j]
+        assert_equal(vm.call_export("rows", args), TRAP_NONE)
+        assert_equal(vm.last_results[0].as_f64(), Float64(-3))
+    assert_equal(vm.jit_calls, 2)
+    args[0] = WasmVal.i32(65536 - 47)
+    assert_equal(_run_diff(wasm, "rows", args)[0], TRAP_MEMORY_OOB)
+    args[0] = WasmVal.i32(-8)
+    assert_equal(_run_diff(wasm, "rows", args)[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Shared NEON inputs, unaligned loads, exact end and OOB")
+
+
+def test_rotated_loop_and_zeroes() raises:
+    var maybe: List[UInt8] = [
+        0x20, 0, 0x04, WASM_BLOCK_VOID, 0x41, 9, 0x21, 1, 0x0B, 0x20, 1,
+    ]
+    assert_true(required_zeroes(maybe, 2)[1])
+    var always: List[UInt8] = [0x41, 9, 0x21, 1, 0x20, 1]
+    assert_false(required_zeroes(always, 2)[1])
+    var cond = _make_single_fn_mod("cond", [WASM_VAL_I32], [WASM_VAL_I32], 1, maybe)
+    assert_equal(_run_diff(cond, "cond", [WasmVal.i32(0)])[1][0].as_i32(), Int32(0))
+    assert_equal(_run_diff(cond, "cond", [WasmVal.i32(1)])[1][0].as_i32(), Int32(9))
+
+    # The top and bottom exits both overwrite the counter. An alternate
+    # fallthrough below observes the counter, forbidding a biased address.
+    var body: List[UInt8] = [
+        0x41, 2, 0x21, 1, 0x02, WASM_BLOCK_VOID, 0x03, WASM_BLOCK_VOID,
+        0x02, WASM_BLOCK_VOID, 0x20, 1, 0x41, 4, 0x6A, 0x22, 2,
+        0x41, 14, 0x47, 0x0D, 0, 0x41, 33, 0x21, 1, 0x0C, 2, 0x0B,
+        0x20, 1, 0x41, 24, 0x6A, 0x21, 3, 0x20, 1, 0x41, 8, 0x6A, 0x21, 4,
+        0x20, 2, 0x21, 1, 0x20, 3, 0x28, 2, 0, 0x20, 4, 0x28, 2, 0,
+        0x6A, 0x1A, 0x20, 0, 0x0D, 0, 0x0B, 0x41, 7, 0x21, 1, 0x0B, 0x20, 1,
+    ]
+    assert_equal(fold_loop_addresses(body, 5)[1], UInt8(10))
+    var loop = _make_single_fn_mod("loop", [WASM_VAL_I32], [WASM_VAL_I32], 4, body, has_mem=True)
+    assert_equal(_run_diff(loop, "loop", [WasmVal.i32(0)])[1][0].as_i32(), Int32(7))
+    assert_equal(_run_diff(loop, "loop", [WasmVal.i32(1)])[1][0].as_i32(), Int32(33))
+    assert_equal(_run_diff(loop, "loop", [WasmVal.i32(1)], fuel=1)[0], TRAP_OUT_OF_FUEL)
+    body[len(body) - 7] = 0x20
+    body[len(body) - 6] = 1
+    assert_equal(fold_loop_addresses(body, 5)[1], UInt8(2))
+    var keep = _make_single_fn_mod("keep", [WASM_VAL_I32], [WASM_VAL_I32], 4, body, has_mem=True)
+    assert_equal(_run_diff(keep, "keep", [WasmVal.i32(0)])[1][0].as_i32(), Int32(6))
+    print("  [PASS] Rotated loop exits, live counter, fuel and conditional initialization")
+
+
+def test_prepared_scalar() raises:
+    var vm = ModSandboxVm(ModManifest("scalar", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    var grow = _make_single_fn_mod("grow", [], [WASM_VAL_I32], 0, [
+        UInt8(0x41), 1, 0x40, 0,
+    ], has_mem=True)
+    vm.load_wasm(grow, allow_unsigned=True)
+    vm.prepare_export("grow")
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(1))
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(2))
+    assert_equal(vm.mem_pages, 3)
+    assert_equal(vm.call_prepared(call_memory_pages_cap=2), TRAP_MEMORY_OOB)
+    assert_equal(vm.call_prepared(call_fuel_cap=0), TRAP_OUT_OF_FUEL)
+    assert_equal(len(vm.last_results), 0)
+    var read = _make_single_fn_mod("read", [], [WASM_VAL_F64], 0, [
+        UInt8(0x41), 0, 0x2B, 3, 0,
+    ], has_mem=True)
+    vm.load_wasm(read, allow_unsigned=True)
+    assert_equal(vm.call_prepared(), TRAP_BOUNDS)
+    vm.prepare_export("read")
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    var fuel = vm.last_fuel_used
+    var bytes = List[UInt8]()
+    _f64_le(bytes, -1.125)
+    for i in range(len(bytes)):
+        vm.memory[i] = bytes[i]
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_f64(), Float64(-1.125))
+    assert_equal(vm.last_fuel_used, fuel)
+    vm.manifest.fuel_limit = 0
+    assert_equal(vm.call_prepared(), TRAP_OUT_OF_FUEL)
+    assert_equal(len(vm.last_results), 0)
+    vm.manifest.fuel_limit = 1000000
+    vm.manifest.max_memory_pages = 0
+    assert_equal(vm.call_prepared(), TRAP_MEMORY_OOB)
+    vm.manifest.max_memory_pages = 4
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_trap_msg.byte_length(), 0)
+    var clone = vm.copy()
+    assert_equal(clone.call_prepared(), TRAP_BOUNDS)
+    vm.enable_jit = False
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_f64(), Float64(-1.125))
+    print("  [PASS] Prepared scalar results, growth, live caps, trap recovery and reloads")
+
+
+def test_loop_lane_forwarding() raises:
+    # Two pointwise products in the preheader. The loop consumes columns
+    # of the original pairs, so both ZIP1 and ZIP2 are useful.
+    var types = List[UInt8](length=10, fill=WASM_VAL_F64)
+    types[0] = WASM_VAL_I32
+    types[9] = WASM_VAL_I32
+    var body: List[UInt8] = [
+        0x20, 0, 0x2B, 0, 0, 0x22, 1, 0x20, 0, 0x2B, 0, 16, 0x22, 3, 0xA2, 0x99, 0x21, 5,
+        0x20, 0, 0x2B, 0, 8, 0x22, 2, 0x20, 0, 0x2B, 0, 24, 0x22, 4, 0xA2, 0x99, 0x21, 6,
+        0x03, WASM_BLOCK_VOID,
+        0x20, 0, 0x2B, 0, 32, 0x20, 1, 0xA2, 0x20, 0, 0x2B, 0, 48, 0x20, 2, 0xA2, 0xA0, 0x21, 7,
+        0x20, 0, 0x2B, 0, 40, 0x20, 3, 0xA2, 0x20, 0, 0x2B, 0, 56, 0x20, 4, 0xA2, 0xA0, 0x21, 8,
+        0x20, 9, 0x41, 1, 0x6B, 0x22, 9, 0x0D, 0, 0x0B,
+    ]
+    var args = List[WasmVal](length=10, fill=WasmVal.f64(-100.0))
+    args[9] = WasmVal.i32(3)
+    var data = List[UInt8]()
+    for i in range(1, 9):
+        _f64_le(data, Float64(i))
+    for mode in range(3):
+        var ops = List[UInt8]()
+        if mode == 2:
+            # A cached stack operand prevents the first region from
+            # lowering. The consumer must keep its ordinary pack sequence.
+            ops.extend([UInt8(0x41), 7])
+        ops.extend(body.copy())
+        if mode == 2:
+            ops.append(0x1A)
+        ops.extend([UInt8(0x20), 7, 0x20, 8, 0xA1, 0x20, 5, 0xA0, 0x20, 6, 0xA1])
+        if mode == 1:
+            ops.extend([UInt8(0x20), 4, 0xA0])  # high lane still live after loop
+        var code = _arm_body(types, ops)
+        assert_equal(_count_fp_ops(code, 0x4EC07800), 0 if mode == 2 else 1)
+        var w = _make_single_fn_mod("cols", types, [WASM_VAL_F64], 0, ops, has_mem=True)
+        var vm = ModSandboxVm(ModManifest("cols", "1", MOD_CAP_ALL, max_memory_pages=4))
+        vm.enable_jit = True
+        vm.load_wasm(w, allow_unsigned=True)
+        for base in [5, 65536 - 64]:
+            args[0] = WasmVal.i32(Int32(base))
+            for j in range(len(data)):
+                vm.memory[base + j] = data[j]
+            assert_equal(vm.call_export("cols", args), TRAP_NONE)
+            assert_equal(vm.last_results[0].as_f64(), Float64(-32 if mode == 1 else -36))
+        assert_equal(vm.jit_calls, 2)
+        args[0] = WasmVal.i32(65536 - 63)
+        assert_equal(_run_diff(w, "cols", args)[0], TRAP_MEMORY_OOB)
+        args[0] = WasmVal.i32(0)
+        var empty = _make_single_fn_mod("cols", types, [WASM_VAL_F64], 0, ops, has_mem=True, init_pages=0)
+        assert_equal(_run_diff(empty, "cols", args)[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Loop lane reuse, surviving scalars, skipped producers and load limits")
+
+
+def test_checked_post_increment() raises:
+    # Compare two pairs of adjacent magnitudes. The second group stops
+    # the loop, but its increment must still be visible on the false edge.
+    var types: List[UInt8] = [WASM_VAL_I32, WASM_VAL_F64]
+    var ops: List[UInt8] = [
+        0x03, WASM_BLOCK_VOID,
+        0x20, 0, 0x2B, 0, 0, 0x99, 0x20, 0, 0x2B, 0, 8, 0x99, 0xA0,
+        0x20, 0, 0x2B, 0, 16, 0x99, 0x20, 0, 0x2B, 0, 24, 0x99, 0xA0, 0x63,
+        0x20, 0, 0x41, 32, 0x6A, 0x21, 0, 0x0D, 0, 0x0B, 0x20, 0,
+    ]
+    var w = _make_single_fn_mod("advance", types, [WASM_VAL_I32], 0, ops, has_mem=True)
+    var vm = ModSandboxVm(ModManifest("advance", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    vm.load_wasm(w, allow_unsigned=True)
+    var data = List[UInt8]()
+    for n in [1, -2, -3, 4, 5, -6, 7, 1]:
+        _f64_le(data, Float64(n))
+    for i in range(len(data)):
+        vm.memory[65536 - 64 + i] = data[i]
+    var args: List[WasmVal] = [WasmVal.i32(65536 - 64), WasmVal.f64(0.0)]
+    assert_equal(vm.call_export("advance", args), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(65536))
+    assert_equal(vm.jit_calls, 1)
+    for base in [65536 - 31, -32]:
+        args[0] = WasmVal.i32(Int32(base))
+        assert_equal(_run_diff(w, "advance", args)[0], TRAP_MEMORY_OOB)
+    var empty = _make_single_fn_mod("advance", types, [WASM_VAL_I32], 0, ops, has_mem=True, init_pages=0)
+    args[0] = WasmVal.i32(0)
+    assert_equal(_run_diff(empty, "advance", args)[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Checked post-increment, both edges, negative and wrapped addresses")
+
+
+def test_named_scalar_exports() raises:
+    # Two real exports with identical signatures and different results.
+    var w = _wasm_header()
+    _push_sec(w, 1, [UInt8(1), 0x60, 0, 1, WASM_VAL_I32])
+    _push_sec(w, 3, [UInt8(2), 0, 0])
+    _push_sec(w, 7, [UInt8(2), 1, 97, 0, 0, 1, 98, 0, 1])
+    _push_sec(w, 10, [UInt8(2), 4, 0, 0x41, 7, 0x0B, 4, 0, 0x41, 9, 0x0B])
+    var vm = ModSandboxVm(ModManifest("named", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = True
+    vm.load_wasm(w, allow_unsigned=True)
+    vm.prepare_export("a")
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.call_export("b"), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(9))
+    assert_equal(vm.call_export("missing"), TRAP_BOUNDS)
+    assert_equal(len(vm.last_results), 0)
+    assert_equal(vm.call_export("a", call_fuel_cap=0), TRAP_OUT_OF_FUEL)
+    assert_equal(vm.call_prepared(), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(7))
+    assert_equal(vm.jit_calls, 3)
+    var single = _make_single_fn_mod("b", [], [WASM_VAL_I32], 0, [UInt8(0x41), 19])
+    vm.load_wasm(single, allow_unsigned=True)
+    assert_equal(vm.call_export("b"), TRAP_NONE)
+    assert_equal(vm.call_export("a"), TRAP_BOUNDS)
+    assert_equal(vm.call_export("b"), TRAP_NONE)
+    assert_equal(vm.last_results[0].as_i32(), Int32(19))
+    assert_equal(vm.call_prepared(), TRAP_BOUNDS)
+    print("  [PASS] Named scalar lookup, separate bindings, missing exports and reload")
+
+
+def test_constant_load_addresses() raises:
+    var kinds: List[UInt8] = [WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_F32, WASM_VAL_F64]
+    for i in range(4):
+        # A nonzero base plus a displacement that gives an aligned
+        # effective address. The same sum in 32-bit arithmetic would
+        # turn the second (invalid) program into a valid load at 8.
+        var op = UInt8(0x28 + i)
+        var body: List[UInt8] = [0x41, 3, op, 0, 5]
+        var w = _make_single_fn_mod("load", [], [kinds[i]], 0, body, has_mem=True)
+        var vm = ModSandboxVm(ModManifest("const", "1", MOD_CAP_ALL, max_memory_pages=4))
+        vm.enable_jit = True
+        vm.load_wasm(w, allow_unsigned=True)
+        assert_true(vm.mem_write_i32(8, 0x3F800000))
+        assert_true(vm.mem_write_i32(12, 0x3FF40000))
+        assert_equal(vm.call_export("load"), TRAP_NONE)
+        assert_equal(vm.last_results[0].kind, kinds[i])
+        var expected = UInt64(0x3F800000) if i % 2 == 0 else UInt64(0x3FF400003F800000)
+        assert_equal(vm.last_results[0].bits, expected)
+        assert_equal(vm.jit_calls, 1)
+        var empty = _make_single_fn_mod("load", [], [kinds[i]], 0, body, has_mem=True, init_pages=0)
+        assert_equal(_run_diff(empty, "load", [])[0], TRAP_MEMORY_OOB)
+        body[1] = 0x7F
+        body[4] = 9
+        var bad = _make_single_fn_mod("load", [], [kinds[i]], 0, body, has_mem=True)
+        assert_equal(_run_diff(bad, "load", [])[0], TRAP_MEMORY_OOB)
+    print("  [PASS] Checked constant addresses for all four scalar kinds")
+
+
+def _scan_module(
+    count: Int, base: Int = 0, live_address: Bool = False, weighted: Bool = False,
+    wide: Bool = False, repetitions: Int = 1,
+) -> List[UInt8]:
+    # A non-artwork guest returns 7 for the first negative sample or 13 at
+    # the sentinel. Local 0 is both the byte cursor and the exit code.
+    var stride = 32 if wide else 8
+    var body = List[UInt8]()
+    if repetitions > 1:
+        # Unweighted fixture only. Local 3 counts completed scans.
+        body.extend([UInt8(0x03), WASM_BLOCK_VOID])
+    if weighted:
+        # Load two invariant factors from live memory on each invocation.
+        for k in range(2):
+            body.append(0x41)
+            _sleb32(body, Int32(128 + k * 8))
+            body.extend([UInt8(0x2B), 0, 0, 0x21, UInt8(3 + k)])
+    body.extend([
+        UInt8(0x41), 0, 0x21, 0, 0x02, WASM_BLOCK_VOID, 0x03, WASM_BLOCK_VOID,
+        0x02, WASM_BLOCK_VOID, 0x20, 0, 0x41, UInt8(stride), 0x6A, 0x22, 1, 0x41,
+    ])
+    _sleb32(body, Int32((count + 1) * stride))
+    body.extend([
+        UInt8(0x47), 0x0D, 0, 0x41, 13, 0x21, 0, 0x0C, 2, 0x0B,
+        0x20, 0, 0x41,
+    ])
+    _sleb32(body, Int32(base))
+    body.extend([UInt8(0x6A), 0x21, 2, 0x20, 1, 0x21, 0])
+    if weighted:
+        # (slope*x + next) + weight*abs(x) < 0. Both the invariant
+        # weight test and the varying sum test must cover their own misses.
+        body.extend([
+            UInt8(0x20), 4, 0x20, 2, 0x2B, 0, 0, 0xA2,
+            0x20, 2, 0x2B, 0, 8, 0xA0,
+        ])
+        if wide:
+            # Three more independent terms exercise the unrolled prefix
+            # and its shared slow continuation on four-field records.
+            for offset in [16, 24, 0]:
+                body.extend([UInt8(0x20), 2, 0x2B, 0, UInt8(offset), 0xA0])
+        body.extend([UInt8(0x20), 3, 0x20, 2, 0x2B, 0, 0, 0x99, 0xA2, 0xA0])
+    else:
+        body.extend([UInt8(0x20), 2, 0x2B, 0, 0])
+    body.append(0x44)
+    _f64_le(body, 0.0)
+    body.extend([
+        UInt8(0x63), 0x45, 0x0D, 0, 0x0B, 0x41, 7, 0x21, 0, 0x0B,
+    ])
+    if repetitions > 1:
+        body.extend([UInt8(0x20), 3, 0x41, 1, 0x6A, 0x22, 3, 0x41])
+        _sleb32(body, Int32(repetitions))
+        body.extend([UInt8(0x47), 0x0D, 0, 0x0B])
+    body.extend([UInt8(0x20), UInt8(2 if live_address else 0)])
+    return _make_single_fn_mod(
+        "sample_scan", [], [WASM_VAL_I32], 4 if repetitions > 1 else 3, body, has_mem=True,
+        locals_f64=2 if weighted else 0,
+    )
+
+
+def _scan_vm(module: List[UInt8], jit: Bool) raises -> ModSandboxVm:
+    var vm = ModSandboxVm(ModManifest("scan", "1", MOD_CAP_ALL, max_memory_pages=4))
+    vm.enable_jit = jit
+    vm.load_wasm(module, allow_unsigned=True)
+    vm.prepare_export("sample_scan")
+    return vm^
+
+
+def _scan_write(mut vm: ModSandboxVm, mut oracle: ModSandboxVm, at: Int, x: Float64):
+    var bits = f64_bits(x)
+    for i in range(8):
+        var byte = UInt8(bits >> UInt64(i * 8))
+        vm.memory[at + i] = byte
+        oracle.memory[at + i] = byte
+
+
+def _scan_check(
+    mut vm: ModSandboxVm, mut oracle: ModSandboxVm, result: Int,
+    trap: Int = TRAP_NONE, prepared: Bool = False, fuel: Int = 10000,
+) raises:
+    # A per-call override deliberately bypasses the warm entry. Change the
+    # live manifest instead so even the boundary cases exercise that entry.
+    vm.manifest.fuel_limit = fuel
+    oracle.manifest.fuel_limit = fuel
+    assert_equal(oracle.call_export("sample_scan"), trap)
+    var rc = vm.call_prepared() if prepared else vm.call_export("sample_scan")
+    assert_equal(rc, trap)
+    assert_equal(vm.last_trap, trap)
+    assert_equal(vm.last_call_fuel_cap, fuel)
+    assert_equal(vm.last_fuel_used, oracle.last_fuel_used)
+    assert_equal(vm.jit_fallback_calls, 0)
+    assert_equal(len(vm.last_results), len(oracle.last_results))
+    if trap == TRAP_NONE:
+        assert_equal(len(vm.last_results), 1)
+        assert_equal(vm.last_results[0].kind, WASM_VAL_I32)
+        assert_equal(vm.last_results[0].bits, oracle.last_results[0].bits)
+        assert_equal(vm.last_results[0].as_i32(), Int32(result))
+        assert_equal(vm.last_trap_msg.byte_length(), 0)
+    else:
+        assert_equal(len(vm.last_results), 0)
+
+
+def test_leaf_scan_dispatch() raises:
+    var arm = current_jit_arch() == "aarch64"
+    for count in [4, 5]:
+        var module = _scan_module(count)
+        var vm = _scan_vm(module, True)
+        var oracle = _scan_vm(module, False)
+        _scan_check(vm, oracle, 13)
+        _scan_check(vm, oracle, 13, prepared=True)
+        if arm:
+            assert_true(vm.jit_module.leaf_offsets[0] >= 0)
+            assert_true(vm.jit_module.pair_offsets[0] >= 0)
+            assert_equal(vm.jit_pair_calls, 1)
+        # The final element alternates between the second lane and scalar tail.
+        _scan_write(vm, oracle, (count - 1) * 8, -1.0)
+        _scan_check(vm, oracle, 7)
+        _scan_write(vm, oracle, (count - 1) * 8, 0.0)
+        _scan_write(vm, oracle, 8, -2.0)
+        _scan_check(vm, oracle, 7, prepared=True)
+        _scan_write(vm, oracle, 8, 0.0)
+        _scan_write(vm, oracle, 0, -3.0)
+        _scan_check(vm, oracle, 7)
+        if arm:
+            var pairs = vm.jit_pair_calls
+            var leaves = vm.jit_leaf_calls
+            assert_equal(pairs, 4)
+            var wait = Int(vm.jit_module.pair_cooldown[0])
+            assert_true(wait > 0)
+            for i in range(wait):
+                if i == 1:
+                    _scan_write(vm, oracle, 0, 1.0)
+                _scan_check(vm, oracle, 7 if i == 0 else 13, prepared=i % 2 == 0)
+            assert_equal(vm.jit_pair_calls, pairs)
+            assert_equal(vm.jit_leaf_calls, leaves + wait)
+            assert_equal(Int(vm.jit_module.pair_cooldown[0]), 0)
+            _scan_write(vm, oracle, 0, 1.0)
+            _scan_check(vm, oracle, 13, prepared=True)
+            assert_equal(vm.jit_pair_calls, pairs + 1)
+            assert_equal(Int(vm.jit_module.pair_cooldown[0]), 0)
+
+        # A replacement dictionary keeps the same function index and key
+        # length. The prepared binding and the old exact name must both fail.
+        vm.module.exports = Dict[String, Int]()
+        vm.module.exports["sample_scaN"] = 0
+        assert_equal(vm.call_prepared(), TRAP_BOUNDS)
+        assert_equal(len(vm.last_results), 0)
+        assert_equal(vm.call_export("sample_scan"), TRAP_BOUNDS)
+        assert_equal(len(vm.last_results), 0)
+        assert_equal(vm.call_export("sample_scaN"), TRAP_NONE)
+        assert_equal(vm.call_prepared(), TRAP_BOUNDS)
+        vm.prepare_export("sample_scaN")
+        assert_equal(vm.call_prepared(), TRAP_NONE)
+    # Repeated rejections in a large invocation should use the ordinary
+    # metered scheduler during cooldown. They must never replay guest effects.
+    if arm:
+        var bulk = _scan_module(4, repetitions=256)
+        var scheduled = _scan_vm(bulk, True)
+        var reference = _scan_vm(bulk, False)
+        _scan_write(scheduled, reference, 8, -1.0)
+        _scan_check(scheduled, reference, 7, fuel=100000)
+        _scan_check(scheduled, reference, 7, prepared=True, fuel=100000)
+        assert_equal(scheduled.jit_pair_calls, 1)
+        assert_true(Int(scheduled.jit_module.pair_cooldown[0]) > 128)
+        _scan_write(scheduled, reference, 8, 1.0)
+        for _ in range(31):
+            _scan_check(scheduled, reference, 13, fuel=100000)
+        assert_equal(scheduled.jit_leaf_calls, 1)
+        assert_equal(scheduled.jit_calls, 33)
+        _scan_check(scheduled, reference, 13, fuel=100000)
+        assert_equal(scheduled.jit_pair_calls, 2)
+        assert_equal(Int(scheduled.jit_module.pair_cooldown[0]), 0)
+    print("  [PASS] Odd/even leaf scans, live data, scalar cooldown, re-probe and export rename")
+
+
+def test_leaf_scan_fuel_and_bounds() raises:
+    var arm = current_jit_arch() == "aarch64"
+    for stop in [-1, 1, 4, 0]:
+        var module = _scan_module(5)
+        var vm = _scan_vm(module, True)
+        var oracle = _scan_vm(module, False)
+        _scan_check(vm, oracle, 13)
+        if stop >= 0:
+            _scan_write(vm, oracle, 8 * stop, -1.0)
+        var answer = 13 if stop < 0 else 7
+        assert_equal(oracle.call_export("sample_scan"), TRAP_NONE)
+        var exact = oracle.last_fuel_used
+        for cap in [0, 1, exact - 1, exact, exact + 1]:
+            var before = vm.jit_leaf_calls
+            _scan_check(
+                vm, oracle, answer, TRAP_OUT_OF_FUEL if cap < exact else TRAP_NONE,
+                prepared=cap == exact, fuel=cap,
+            )
+            # Early exit can cost less than the leaf's up-front reservation.
+            # In that case the ordinary JIT must honor the smaller budget.
+            if arm and stop < 0 and cap >= exact:
+                assert_equal(vm.jit_leaf_calls, before + 1)
+        var prior = vm.jit_leaf_calls
+        _scan_check(vm, oracle, answer)
+        if arm:
+            assert_equal(vm.jit_leaf_calls, prior + 1)
+
+    # Lane zero is readable. A negative sample exits before the inaccessible
+    # second lane. Otherwise the fault must win exactly when the load is paid.
+    var partial = _scan_module(4, base=65528)
+    var vm = _scan_vm(partial, True)
+    var oracle = _scan_vm(partial, False)
+    _scan_write(vm, oracle, 65528, -1.0)
+    _scan_check(vm, oracle, 7)
+    _scan_check(vm, oracle, 7, prepared=True)
+    _scan_write(vm, oracle, 65528, 1.0)
+    _scan_check(vm, oracle, 0, TRAP_MEMORY_OOB)
+    var fault = oracle.last_fuel_used
+    _scan_check(vm, oracle, 0, TRAP_OUT_OF_FUEL, prepared=True, fuel=fault - 1)
+    _scan_check(vm, oracle, 0, TRAP_MEMORY_OOB, fuel=fault)
+    _scan_write(vm, oracle, 65528, -1.0)
+    _scan_check(vm, oracle, 7, prepared=True)
+    print("  [PASS] Warm exact fuel, first observable exit and partial-record bounds")
+
+
+def test_leaf_scan_guards_and_liveness() raises:
+    var arm = current_jit_arch() == "aarch64"
+    var module = _scan_module(4, weighted=True)
+    var vm = _scan_vm(module, True)
+    var oracle = _scan_vm(module, False)
+    for i in range(5):
+        _scan_write(vm, oracle, 8 * i, 1.0)
+    _scan_write(vm, oracle, 128, 1.0)
+    _scan_write(vm, oracle, 136, 1.0)
+    _scan_check(vm, oracle, 13)
+    _scan_check(vm, oracle, 13, prepared=True)
+    # A failed sign test is inconclusive. The full expression still passes.
+    _scan_write(vm, oracle, 136, -1.5)
+    _scan_check(vm, oracle, 13)
+    # Positive core, negative weight. Only the complete comparison rejects.
+    _scan_write(vm, oracle, 136, 1.0)
+    _scan_write(vm, oracle, 128, -3.0)
+    _scan_check(vm, oracle, 7, prepared=True)
+    if arm:
+        assert_equal(vm.jit_pair_calls, 3)
+
+    # Eight records, unaligned base, nontrivial expression. Reject from
+    # each lane in each group, including the final group's second lane.
+    for lane in range(8):
+        var wide = _scan_module(8, base=257, weighted=True, wide=True)
+        var jit = _scan_vm(wide, True)
+        var ref_vm = _scan_vm(wide, False)
+        _scan_write(jit, ref_vm, 128, 1.0)
+        _scan_write(jit, ref_vm, 136, 2.0)
+        _scan_check(jit, ref_vm, 13)
+        _scan_check(jit, ref_vm, 13, prepared=True)
+        _scan_write(jit, ref_vm, 257 + 32 * lane + 24, -10.0)
+        _scan_check(jit, ref_vm, 7)
+        if arm:
+            assert_equal(jit.jit_pair_calls, 2)
+
+    # Local 2 escapes the loop. Omitting the final computed address would
+    # corrupt the result even though the comparison itself is independent.
+    var live = _scan_module(4, base=16, live_address=True)
+    var live_vm = _scan_vm(live, True)
+    var live_oracle = _scan_vm(live, False)
+    _scan_check(live_vm, live_oracle, 40)
+    _scan_write(live_vm, live_oracle, 24, -1.0)
+    _scan_check(live_vm, live_oracle, 24, prepared=True)
+    if arm:
+        assert_true(live_vm.jit_module.pair_offsets[0] < 0)
+        assert_equal(live_vm.jit_pair_calls, 0)
+    print("  [PASS] Weighted sign proof, guard misses and observable search temporaries")
+
+
 def main() raises:
     print("[Flint v6] Pure-Mojo Native ARM64 + x86_64 Wasm 2.0/3.0 W^X JIT Suite")
     test_1_control_flow_recursion_and_globals()
@@ -2450,6 +3415,24 @@ def main() raises:
     test_6_security_and_trap_parity()
     test_7_live_ecs_host_bridge_from_jit()
     test_8_x86_64_and_arm64_compiler_verification()
+    test_register_spills_and_calls()
+    test_loop_literals_and_branches()
+    test_neon_dot_and_checked_loads()
+    test_forwarded_locals_and_read_groups()
+    test_loop_address_proofs()
+    test_prepared_export()
+    test_neon_expression_trees()
+    test_direct_destinations_and_offsets()
+    test_scheduled_fp_regions()
+    test_rotated_loop_and_zeroes()
+    test_prepared_scalar()
+    test_loop_lane_forwarding()
+    test_checked_post_increment()
+    test_named_scalar_exports()
+    test_constant_load_addresses()
+    test_leaf_scan_dispatch()
+    test_leaf_scan_fuel_and_bounds()
+    test_leaf_scan_guards_and_liveness()
     test_9_live_native_jit_benchmark()
     test_10_p0_vstack_br_epilogue_neg_zero_and_bulk_fuel()
     test_11_wasm20_start_passive_data_table_ref_and_wasi()
@@ -2458,4 +3441,4 @@ def main() raises:
     test_14_v27_multivalue_tailcall_brtable_elem_const_and_win64()
     test_15_r10_v33_zero_p0_hardening_regressions()
     test_16_v34_tier2_jit_x86_br_table_regcache_and_simd_v128()
-    print("[Flint v6] All 16 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")
+    print("[Flint v6] All 34 Wasm 2.0/3.0 Native JIT Differential, Security & Benchmark Tests PASSED!")

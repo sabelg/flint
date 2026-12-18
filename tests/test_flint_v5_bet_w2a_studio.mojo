@@ -10,6 +10,7 @@ from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.devtools.mcp_v2 import MCP_GATE_AUTO, McpServerV2
+from flint.devtools.mcp_auth import sign_mcp_envelope
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import QuestLogComponent
 from flint.gameplay.inventory_save import InventoryComponent
@@ -109,6 +110,15 @@ def _mcp_call(
         + args_json
         + "}}"
     )
+    # Director dispatch binds the active pooled session to the MCP client.
+    # Sign subsequent calls as that agent so they reach the real role/budget checks.
+    if studio.agent_runtime.has_pending_mcp_auth_binding:
+        _ = mcp.sync_director_auth_sessions(studio)
+    if mcp.hmac_auth_enabled:
+        var idx = studio.agent_runtime.active_pool_idx
+        if idx < 0 or idx >= len(studio.agent_runtime.acp_pool):
+            return "Missing active ACP signer"
+        req = sign_mcp_envelope(studio.agent_runtime.acp_pool[idx].auth, req)
     return mcp.handle_jsonrpc(req, studio, assets, pool)
 
 

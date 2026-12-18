@@ -843,6 +843,8 @@ def test_bc6h_mode10_sharp_discontinuity_cpu_and_gpu() raises:
 
         ref gpu = ren.gpu_slot[0]
         gpu.upload_ibl_environment(ibl)
+        # Compare BC6H hardware sampling directly with the CPU decoder.
+        gpu.sota_atmo.enabled = False
         gpu.display_mode = AAA_DISPLAY_LINEAR_SRGB
         gpu.tsr_history_weight = Float32(0.0)
         gpu.svgf_passes = 0

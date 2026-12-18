@@ -4627,8 +4627,10 @@ def test_m5b_f22b_pie_gameplay_hot_reload_and_stop_restore() raises:
     try:
         var src_v1 = tmp + "/gp_v1.mojo"
         var src_v2 = tmp + "/gp_v2.mojo"
-        var so_v1 = tmp + "/gp_v1.so"
-        var so_v2 = tmp + "/gp_v2.so"
+        # Match Studio's project-scoped plugin trust roots.
+        _ = make_dirs(tmp + "/plugins")
+        var so_v1 = tmp + "/plugins/gp_v1.so"
+        var so_v2 = tmp + "/plugins/gp_v2.so"
         _m3b_write_text(src_v1, _m5b_guest_so_src("1", "101"))
         _m3b_write_text(src_v2, _m5b_guest_so_src("10", "202"))
         var cmd = _m5b_discover_mojo_build_cmd(src_v1, so_v1, src_v2, so_v2) + "\x00"
@@ -4648,7 +4650,7 @@ def test_m5b_f22b_pie_gameplay_hot_reload_and_stop_restore() raises:
         assert_equal(s.state_hash(), pre_hash)
 
         assert_true(s.pie_play())
-        assert_true(s.load_gameplay_plugin(so_v1))
+        assert_true(s.load_gameplay_plugin(so_v1), s.hot_reload_host.last_error)
         assert_true(s.hot_reload_host.is_loaded())
         assert_equal(s.hot_reload_host.reload_generation, 1)
         assert_true(s.registry.find_by_name("M5bHrStats") >= 0)
@@ -4982,8 +4984,10 @@ def test_m5b_iter2_pie_step_so_coalesce_and_pod_int_keyboard() raises:
         # Part A: pie_step() .so stepping in PIE_PAUSED vs render_editor_frame / step_physics_deterministic
         var src_v1 = tmp + "/gp_v1.mojo"
         var src_v2 = tmp + "/gp_v2.mojo"
-        var so_v1 = tmp + "/gp_v1.so"
-        var so_v2 = tmp + "/gp_v2.so"
+        # Match Studio's project-scoped plugin trust roots.
+        _ = make_dirs(tmp + "/plugins")
+        var so_v1 = tmp + "/plugins/gp_v1.so"
+        var so_v2 = tmp + "/plugins/gp_v2.so"
         _m3b_write_text(src_v1, _m5b_guest_so_src("1", "101"))
         _m3b_write_text(src_v2, _m5b_guest_so_src("10", "202"))
         var cmd = _m5b_discover_mojo_build_cmd(src_v1, so_v1, src_v2, so_v2) + "\x00"
@@ -5947,11 +5951,16 @@ def test_f3_pie_tweak_panel_and_f6_resolution() raises:
             CameraComponent(fov_y_deg=Float32(60.0), near_z=Float32(0.1), far_z=Float32(500.0), active=True),
         )
         assert_true(studio2.load_scene_file(tmp + "/r2_scene2.flscn"))
+        var load_undo_count = len(studio2.undo_stack)
+        var ops_before_play = len(studio2.coop_bridge.outbound_ops)
         assert_true(studio2.pie_play())
         assert_equal(studio2.pie_tweaks.get("camera.fov"), Float32(42.0))
         assert_true(studio2.pie_tweaks.set("camera.fov", Float32(48.0)))
         _ = studio2.step_pie_frame(Float32(1.0 / 60.0))
         assert_true(studio2.pie_stop())
+        assert_equal(len(studio2.undo_stack), load_undo_count)
+        assert_true(len(studio2.coop_bridge.outbound_ops) > ops_before_play)
+        assert_equal(studio2.coop_bridge.synced_tweaks.get("camera.fov").value(), Float32(48.0))
 
         assert_true(studio2.undo())
         assert_false(studio2._pie_tweaks_seeded)

@@ -2469,6 +2469,47 @@ struct PhysicsWorld(Resource, Movable):
             b.wind_area_over_mass = (Float32(4.0) * he.x * he.y) / mass
         return self._register_body(b^)
 
+    @staticmethod
+    def _set_mesh_bounds(mut b: RigidBody, bvh: Bvh8MeshCollider):
+        if len(bvh.triangles) > 0:
+            var mlo = Vec3(1.0e30, 1.0e30, 1.0e30)
+            var mhi = Vec3(-1.0e30, -1.0e30, -1.0e30)
+            if bvh.root_node >= 0 and bvh.root_node < len(bvh.nodes):
+                ref rn = bvh.nodes[bvh.root_node]
+                comptime for c in range(8):
+                    if rn.child_indices[c] != 0 or rn.child_counts[c] != 0:
+                        mlo.x = min(mlo.x, rn.min_x[c]); mlo.y = min(mlo.y, rn.min_y[c]); mlo.z = min(mlo.z, rn.min_z[c])
+                        mhi.x = max(mhi.x, rn.max_x[c]); mhi.y = max(mhi.y, rn.max_y[c]); mhi.z = max(mhi.z, rn.max_z[c])
+            else:
+                for ti in range(len(bvh.triangles)):
+                    var tb = bvh.triangles[ti].bounds()
+                    mlo.x = min(mlo.x, tb[0].x); mlo.y = min(mlo.y, tb[0].y); mlo.z = min(mlo.z, tb[0].z)
+                    mhi.x = max(mhi.x, tb[1].x); mhi.y = max(mhi.y, tb[1].y); mhi.z = max(mhi.z, tb[1].z)
+            b.half_extents = Vec3(
+                max(Float32(1.0e-3), (mhi.x - mlo.x) * Float32(0.5)),
+                max(Float32(1.0e-3), (mhi.y - mlo.y) * Float32(0.5)),
+                max(Float32(1.0e-3), (mhi.z - mlo.z) * Float32(0.5)),
+            )
+            b.radius = Vec3(
+                max(abs(mlo.x), abs(mhi.x)),
+                max(abs(mlo.y), abs(mhi.y)),
+                max(abs(mlo.z), abs(mhi.z)),
+            ).length()
+
+    @staticmethod
+    def _set_heightfield_bounds(mut b: RigidBody, hf: HeightfieldCollider):
+        var hb = hf.bounds()
+        b.half_extents = Vec3(
+            max(Float32(1.0e-3), (hb[1].x - hb[0].x) * Float32(0.5)),
+            max(Float32(1.0e-3), (hb[1].y - hb[0].y) * Float32(0.5)),
+            max(Float32(1.0e-3), (hb[1].z - hb[0].z) * Float32(0.5)),
+        )
+        b.radius = Vec3(
+            max(abs(hb[0].x), abs(hb[1].x)),
+            max(abs(hb[0].y), abs(hb[1].y)),
+            max(abs(hb[0].z), abs(hb[1].z)),
+        ).length()
+
     def add_static_mesh(
         mut self,
         bvh: Bvh8MeshCollider,
@@ -2495,30 +2536,7 @@ struct PhysicsWorld(Resource, Movable):
         b.is_static = True
         b.motion_mode = BODY_MOTION_STATIC
         b.awake = False
-        if len(bvh.triangles) > 0:
-            var mlo = Vec3(1.0e30, 1.0e30, 1.0e30)
-            var mhi = Vec3(-1.0e30, -1.0e30, -1.0e30)
-            if bvh.root_node >= 0 and bvh.root_node < len(bvh.nodes):
-                ref rn = bvh.nodes[bvh.root_node]
-                comptime for c in range(8):
-                    if rn.child_indices[c] != 0 or rn.child_counts[c] != 0:
-                        mlo.x = min(mlo.x, rn.min_x[c]); mlo.y = min(mlo.y, rn.min_y[c]); mlo.z = min(mlo.z, rn.min_z[c])
-                        mhi.x = max(mhi.x, rn.max_x[c]); mhi.y = max(mhi.y, rn.max_y[c]); mhi.z = max(mhi.z, rn.max_z[c])
-            else:
-                for ti in range(len(bvh.triangles)):
-                    var tb = bvh.triangles[ti].bounds()
-                    mlo.x = min(mlo.x, tb[0].x); mlo.y = min(mlo.y, tb[0].y); mlo.z = min(mlo.z, tb[0].z)
-                    mhi.x = max(mhi.x, tb[1].x); mhi.y = max(mhi.y, tb[1].y); mhi.z = max(mhi.z, tb[1].z)
-            b.half_extents = Vec3(
-                max(Float32(1.0e-3), (mhi.x - mlo.x) * Float32(0.5)),
-                max(Float32(1.0e-3), (mhi.y - mlo.y) * Float32(0.5)),
-                max(Float32(1.0e-3), (mhi.z - mlo.z) * Float32(0.5)),
-            )
-            b.radius = Vec3(
-                max(abs(mlo.x), abs(mhi.x)),
-                max(abs(mlo.y), abs(mhi.y)),
-                max(abs(mlo.z), abs(mhi.z)),
-            ).length()
+        Self._set_mesh_bounds(b, bvh)
         return self._register_body(b^)
 
     def add_heightfield(
@@ -2547,17 +2565,7 @@ struct PhysicsWorld(Resource, Movable):
         b.is_static = True
         b.motion_mode = BODY_MOTION_STATIC
         b.awake = False
-        var hb = hf.bounds()
-        b.half_extents = Vec3(
-            max(Float32(1.0e-3), (hb[1].x - hb[0].x) * Float32(0.5)),
-            max(Float32(1.0e-3), (hb[1].y - hb[0].y) * Float32(0.5)),
-            max(Float32(1.0e-3), (hb[1].z - hb[0].z) * Float32(0.5)),
-        )
-        b.radius = Vec3(
-            max(abs(hb[0].x), abs(hb[1].x)),
-            max(abs(hb[0].y), abs(hb[1].y)),
-            max(abs(hb[0].z), abs(hb[1].z)),
-        ).length()
+        Self._set_heightfield_bounds(b, hf)
         return self._register_body(b^)
 
     def add_compound(
@@ -10296,6 +10304,13 @@ struct PhysicsWorld(Resource, Movable):
                 raise Error("physics world blob: heightfield shape_index out of bounds")
             if b.shape == BODY_SHAPE_COMPOUND and (b.shape_index < 0 or b.shape_index >= len(self.compounds)):
                 raise Error("physics world blob: compound shape_index out of bounds")
+            # PHYW v3 used default sphere bounds for external geometry.
+            # Recompute them from the resident colliders after validating the slots.
+            if ver <= 3:
+                if b.shape == BODY_SHAPE_MESH_BVH8:
+                    Self._set_mesh_bounds(b, self.meshes[b.shape_index])
+                elif b.shape == BODY_SHAPE_HEIGHTFIELD:
+                    Self._set_heightfield_bounds(b, self.heightfields[b.shape_index])
             self.bodies.append(b^)
 
         var n_joints = r.integer()

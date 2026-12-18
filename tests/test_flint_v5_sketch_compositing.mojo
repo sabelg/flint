@@ -119,6 +119,11 @@ def main() raises:
     assert_true(stage.add_image_effect(memory))
     _ = sample(stage, path, 80, 0.10)
     var two = sample(stage, path, 80, 0.10)
+    ref gpu = stage.app.resources.get_ptr[ScalableRenderer]().value()[].gpu_slot[0]
+    var feedback = gpu.history_layout.find_offset("image_effects_history")
+    assert_true(feedback >= 0 and not gpu.history_layout.has_overlaps())
+    assert_equal(gpu.layout_image_effects_history, feedback)
+    assert_true((feedback + 3 * stage.width() * stage.height()) * 4 <= gpu.buf_history.size)
     stage.clear_image_effects()
     assert_true(stage.add_image_effect(memory))
     var one = sample(stage, path, 80, 0.20)

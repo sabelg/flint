@@ -67,7 +67,7 @@ from flint.net.relay import (
     decode_relay_endpoint_at,
 )
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport
-from flint.physics.events import CachedContact
+from flint.physics.events import CachedContact, ContactCache
 from flint.physics.world import PhysicsWorld
 
 comptime ROLLBACK_SNAPSHOT_RING: Int = 64
@@ -2310,6 +2310,20 @@ struct PhysicsFlatStateSlot(Movable):
         self.graph_used = 0
 
 
+    def restore_cache(self, mut cache: ContactCache):
+        # Both lookup tables describe the abandoned tick. Rebuild the contact
+        # index from the snapshot and start with an empty per-tick pair index.
+        cache.clear()
+        cache.next_id = self.cache_next_id
+        for i in range(len(self.cache_entries)):
+            cache.entries.append(self.cache_entries[i])
+        for i in range(len(self.touching_a)):
+            cache.touching_a.append(self.touching_a[i])
+            cache.touching_b.append(self.touching_b[i])
+        cache._rebuild_entry_index(0)
+        cache._entries_dirty = True
+
+
 struct PhysicsRollbackAdapter(RollbackWorld):
     """Drives a real `flint.physics.world.PhysicsWorld` inside `RollbackSession` via
     a zero-alloc flat POD state ring & direct `SnapshotReader` in-place restore (no `BlobReader`/
@@ -2526,17 +2540,7 @@ struct PhysicsRollbackAdapter(RollbackWorld):
             pw.bodies[i].in_water = fb.in_water
             pw.bodies[i].water_volume_id = fb.water_volume_id
             pw.bodies[i].active = fb.active
-        pw.cache.next_id = slot.cache_next_id
-        pw.cache.entries.clear()
-        for i in range(len(slot.cache_entries)):
-            pw.cache.entries.append(slot.cache_entries[i])
-        pw.cache.touching_a.clear()
-        pw.cache.touching_b.clear()
-        for i in range(len(slot.touching_a)):
-            pw.cache.touching_a.append(slot.touching_a[i])
-            pw.cache.touching_b.append(slot.touching_b[i])
-        pw.cache.tick_pairs.clear()
-        pw.cache._entries_dirty = True
+        slot.restore_cache(pw.cache)
         pw.islands.label.clear()
         for i in range(len(slot.island_labels)):
             pw.islands.label.append(slot.island_labels[i])
@@ -2633,17 +2637,7 @@ struct PhysicsRollbackAdapter(RollbackWorld):
             self.world.bodies[i].in_water = fb.in_water
             self.world.bodies[i].water_volume_id = fb.water_volume_id
             self.world.bodies[i].active = fb.active
-        self.world.cache.next_id = slot.cache_next_id
-        self.world.cache.entries.clear()
-        for i in range(len(slot.cache_entries)):
-            self.world.cache.entries.append(slot.cache_entries[i])
-        self.world.cache.touching_a.clear()
-        self.world.cache.touching_b.clear()
-        for i in range(len(slot.touching_a)):
-            self.world.cache.touching_a.append(slot.touching_a[i])
-            self.world.cache.touching_b.append(slot.touching_b[i])
-        self.world.cache.tick_pairs.clear()
-        self.world.cache._entries_dirty = True
+        slot.restore_cache(self.world.cache)
         self.world.islands.label.clear()
         for i in range(len(slot.island_labels)):
             self.world.islands.label.append(slot.island_labels[i])

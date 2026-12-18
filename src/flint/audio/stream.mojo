@@ -343,6 +343,7 @@ def probe_stream_source(path: String) -> StreamSourceInfo:
 
 def probe_stream_region(
     path: String, fd: Int, start: Int, size: Int, cooked_pcm_magic: UInt32 = 0, checksums_offset: Int = -1,
+    cooked_pcm_reader_version: Int = 2,
 ) -> StreamSourceInfo:
     """Read only a stream header within a validated byte range of an open file."""
     var info = StreamSourceInfo()
@@ -351,16 +352,21 @@ def probe_stream_region(
     info.path = path
     info.file_bytes = start + size
     info.region_start = start
-    var hdr = List[UInt8](length=16, fill=0)
-    if _pread_fd(fd, Int(hdr.unsafe_ptr()), 16, start) < 16:
+    var header_bytes = min(size, 20)
+    var hdr = List[UInt8](length=header_bytes, fill=0)
+    if _pread_fd(fd, Int(hdr.unsafe_ptr()), header_bytes, start) < header_bytes:
         return info^
     if cooked_pcm_magic != 0 and UInt32(_le32(hdr, 0)) == cooked_pcm_magic:
-        var channels = _le32(hdr, 4)
-        var rate = _le32(hdr, 8)
-        var samples = _le32(hdr, 12)
+        # Match decode_audio_pcm_slab: FAUD, version, minimum reader, channels, rate, count.
+        if size < 20 or _le16(hdr, 4) == 0 or _le16(hdr, 6) == 0 or _le16(hdr, 6) > cooked_pcm_reader_version:
+            return info^
+        var channels = _le32(hdr, 8)
+        var rate = _le32(hdr, 12)
+        var samples = _le32(hdr, 16)
         if (
             channels < 1 or channels > 8 or rate < 1 or rate > 768000
-            or samples < channels or samples % channels != 0 or samples > (size - 16) // 2
+            or samples < channels or samples % channels != 0
+            or samples > 536_870_912 or samples > (size - 20) // 2
         ):
             return info^
         info.valid = True
@@ -369,7 +375,7 @@ def probe_stream_region(
         info.sample_rate = rate
         info.total_frames = samples // channels
         info.block_align = channels * 2
-        info.data_offset = start + 16
+        info.data_offset = start + 20
         return info^
     if UInt32(_be32(hdr, 0)) == QOA_MAGIC:
         var total = _be32(hdr, 4)

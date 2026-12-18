@@ -70,7 +70,7 @@ from flint.audio.server import (
 )
 from flint.ml.kokoro import KokoroTTS
 from flint.ml.phonemize import G2P
-from flint.platform.os import file_size
+from flint.platform.os import close_fd, file_size
 from flint.audio.speech import SpeechQueueResource, register_neural_tts_provider
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -1411,7 +1411,12 @@ def _sys_audio_sync(
                 if asset_srv_opt:
                     var info = asset_srv_opt.value()[].resolve_audio_stream(em.audio_ref)
                     if info.valid:
+                        # resolve_audio_stream hands us a duplicate. The server retains
+                        # its own descriptor per pack, even on a stream-cache hit.
+                        var archive_fd = info.archive_fd
                         resolved_aid = server.register_stream_source(info^)
+                        if archive_fd >= 0:
+                            close_fd(archive_fd)
                 if resolved_aid < 0 and em.asset_path.byte_length() > 0:
                     resolved_aid = server.register_stream_asset(em.asset_path)
             elif cache_key.byte_length() > 0:

@@ -1,6 +1,6 @@
 // Editable albedo maps have stable public handles and reusable renderer slots.
-function createFlintTextures(gl, textures, captured, draws, geometry) {
-  const maxSide = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+function createFlintTextures(gl, textures, captured, draws, geometry, webgpu=null) {
+  const maxSide = gl ? Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE)) : 4096;
   const maxPixels = 16 * 1024 * 1024;
   const owned = new Map(), bySlot = new Map(), freeSlots = [], pending = new Set();
   let pixelsUsed = 0, nextHandle = 1, memory;
@@ -19,8 +19,8 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
     const rgba = original ? original.slice() : new Uint8Array(w * h * 4);
     const words = new Uint32Array(rgba.buffer, rgba.byteOffset, w * h);
     if (!original) words.fill(rgbaWord(argb));
-    const gpu = gl.createTexture();
-    if (!gpu) return -1;
+    const gpu = gl ? gl.createTexture() : null;
+    if (!gpu && !webgpu) return -1;
     const handle = nextHandle++, slot = freeSlots.pop() ?? textures.length;
     const image = { w, h, rgba, words, slot, gpu, uploaded: false, dirty: null };
     textures[slot] = gpu;
@@ -56,7 +56,8 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
       if (draw.maps[0] === image.slot) draw.maps[0] = 0;
     pixelsUsed -= image.w * image.h;
     pending.delete(image);
-    gl.deleteTexture(image.gpu);
+    if (gl) gl.deleteTexture(image.gpu);
+    else webgpu.removeTexture(image.slot);
     textures[image.slot] = null;
     freeSlots.push(image.slot);
     bySlot.delete(image.slot);
@@ -111,6 +112,16 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
 
   function flush() {
     if (!pending.size) return;
+    if (!gl) {
+      for (const image of pending) {
+        const {slot,w,h,rgba}=image;
+        image.gpu=textures[slot]=webgpu.uploadTexture(slot,w,h,rgba,{dynamic:true,mipmaps:false});
+        image.uploaded=true;
+        image.dirty=null;
+      }
+      pending.clear();
+      return;
+    }
     // The light atlas stays bound to its dedicated unit throughout the frame.
     gl.activeTexture(gl.TEXTURE0);
     for (const image of pending) {
@@ -141,12 +152,13 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
   return {
     resources:()=>({editableTextures:owned.size,editableTexturePixels:pixelsUsed}),
     importImage(w,h,rgba,sampler={}) {
-      const settings = {magFilter:sampler.magFilter ?? gl.LINEAR, minFilter:sampler.minFilter ?? gl.LINEAR_MIPMAP_LINEAR,
-        wrapS:sampler.wrapS ?? gl.REPEAT, wrapT:sampler.wrapT ?? gl.REPEAT};
-      const wraps = [gl.REPEAT,gl.CLAMP_TO_EDGE,gl.MIRRORED_REPEAT];
-      const filters = [gl.NEAREST,gl.LINEAR,gl.NEAREST_MIPMAP_NEAREST,gl.LINEAR_MIPMAP_NEAREST,gl.NEAREST_MIPMAP_LINEAR,gl.LINEAR_MIPMAP_LINEAR];
+      const enums = gl || WebGL2RenderingContext;
+      const settings = {magFilter:sampler.magFilter ?? enums.LINEAR, minFilter:sampler.minFilter ?? enums.LINEAR_MIPMAP_LINEAR,
+        wrapS:sampler.wrapS ?? enums.REPEAT, wrapT:sampler.wrapT ?? enums.REPEAT};
+      const wraps = [enums.REPEAT,enums.CLAMP_TO_EDGE,enums.MIRRORED_REPEAT];
+      const filters = [enums.NEAREST,enums.LINEAR,enums.NEAREST_MIPMAP_NEAREST,enums.LINEAR_MIPMAP_NEAREST,enums.NEAREST_MIPMAP_LINEAR,enums.LINEAR_MIPMAP_LINEAR];
       if (!wraps.includes(settings.wrapS) || !wraps.includes(settings.wrapT) ||
-          !filters.includes(settings.minFilter) || ![gl.NEAREST,gl.LINEAR].includes(settings.magFilter))
+          !filters.includes(settings.minFilter) || ![enums.NEAREST,enums.LINEAR].includes(settings.magFilter))
         throw Error("Invalid GLB texture sampler");
       const handle=create(w,h,0,rgba);
       if(handle<0)throw Error("The model exceeds the viewer texture budget");
@@ -166,10 +178,14 @@ function createFlintTextures(gl, textures, captured, draws, geometry) {
       flint_write_texture_region: write,
       flint_remove_texture: remove,
     },
+    // Read the current editable albedo before falling back to the baked map.
+    imageAt(slot) { return bySlot.get(slot) ?? captured[slot]; },
     setMemory(value) { memory = value; },
-    restore() {
+    restore(context=gl) {
+      gl=context;
+      if (gl) webgpu=null;
       for (const image of owned.values()) {
-        image.gpu = gl.createTexture();
+        image.gpu = gl ? gl.createTexture() : null;
         textures[image.slot] = image.gpu;
         image.uploaded = false;
         pending.add(image);

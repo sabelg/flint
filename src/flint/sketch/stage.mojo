@@ -124,7 +124,6 @@ from flint.ui.tweaks import (
     TWEAK_ACTION,
     TWEAK_CHOICE,
     TWEAK_INTEGER,
-    TWEAK_KEY_TOGGLE,
     TWEAK_NUMBER,
     TWEAK_TOGGLE,
     TweakPanel,
@@ -1304,22 +1303,12 @@ def _sys_stage_update(
         frame_dt = ft_opt.value()[unsafe_offset=0].delta_seconds
 
     state.models.update(world, renderer, frame_dt)
-    var panel_used = False
-    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    # GamePresentPlugin handles F6 and pointer capture in PRE_UPDATE and draws
+    # the panel in POST_UPDATE. Replaying the key edge here toggles it twice.
+    var present = resources.get_ptr[GamePresentStateResource]()
+    var panel_used = Bool(present) and present.value()[unsafe_offset=0].dev_overlays_consumed_input
     var inp_opt = resources.get_ptr_mut[InputStateResource]()
     var win_opt = resources.get_ptr_mut[WindowStateResource]()
-
-    if tw_opt:
-        ref tweaks = tw_opt.value()[unsafe_offset=0]
-        tweaks.canvas_w = renderer.width
-        tweaks.canvas_h = renderer.height
-        if inp_opt:
-            ref input = inp_opt.value()[unsafe_offset=0].input
-            var ptr_scale = Float32(1.0)
-            if win_opt and win_opt.value()[unsafe_offset=0].width > 0:
-                ptr_scale = Float32(renderer.width) / Float32(win_opt.value()[unsafe_offset=0].width)
-            panel_used = tweaks.handle_input(input, ptr_scale, TWEAK_KEY_TOGGLE)
-
     state.panel_used_pointer = panel_used
     if inp_opt:
         ref input = inp_opt.value()[unsafe_offset=0].input
@@ -1427,9 +1416,6 @@ def _sys_stage_update(
             rstate.extra_particle_emitters.append(
                 _build_particle_emitter(entry.preset, entry.pos, spawn_n, entry.scale, use_vk)
             )
-
-    if tw_opt:
-        tw_opt.value()[unsafe_offset=0].render(rstate.ui_draw_list, renderer.width, renderer.height)
 
     # Window/input systems have pumped this frame; extraction and rendering still follow.
     # Consume the callback before calling it, so nested captures cannot dispatch it twice.

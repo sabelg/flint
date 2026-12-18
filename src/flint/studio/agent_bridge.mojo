@@ -477,6 +477,8 @@ struct PooledAcpSlot(Movable):
     var agent_id: UInt32
     var swallow_done: Int
     var swallowed_prompt_id: Int
+    var cancelled_agent_id: UInt32
+    var cancelled_turn_id: UInt32
     var briefed_session: String
     var briefed_role: UInt8
 
@@ -499,8 +501,20 @@ struct PooledAcpSlot(Movable):
         self.agent_id = agent_id
         self.swallow_done = 0
         self.swallowed_prompt_id = -1
+        self.cancelled_agent_id = 0
+        self.cancelled_turn_id = 0
         self.briefed_session = String()
         self.briefed_role = UInt8(255)
+
+    def cancel_prompt(mut self, bus: AgentTelemetryBus):
+        # A queued prompt can take ownership before the old client replies.
+        # Keep late permission denials attached to the cancelled turn.
+        self.cancelled_agent_id = self.agent_id
+        var si = bus.find_session_index(self.agent_id)
+        self.cancelled_turn_id = bus.sessions[si].active_turn_id if si >= 0 else UInt32(0)
+        self.client.cancel()
+        self.swallow_done += 1
+        self.swallowed_prompt_id = self.client.prompt_id
 
 
 struct StudioAgentRuntime(Movable):
@@ -1143,7 +1157,9 @@ struct StudioAgentRuntime(Movable):
             )
             bus.end_turn(agent_id, "error", now_sec)
             return -1
-        var idx = self._ensure_interactive_slot(role, agent_id)
+        # Keep the current owner until the prompt is accepted. A busy rejection
+        # must leave cancellation and completion routed to the active agent.
+        var idx = self._ensure_interactive_slot(role)
         if self.acp_pool[idx].client.active() and self.acp_pool[idx].client.state == ACP_READY and not self.acp_pool[idx].client.busy():
             var briefed = self._briefed_pooled(idx, role, text)
             if self.acp_pool[idx].client.send_prompt(briefed, now_sec):
@@ -1207,9 +1223,7 @@ struct StudioAgentRuntime(Movable):
                 or self.acp_agent_id == agent_id
             ):
                 if self.acp_pool[0].client.prompt_id != self.acp_pool[0].swallowed_prompt_id:
-                    self.acp_pool[0].client.cancel()
-                    self.acp_pool[0].swallow_done += 1
-                    self.acp_pool[0].swallowed_prompt_id = self.acp_pool[0].client.prompt_id
+                    self.acp_pool[0].cancel_prompt(bus)
                     self.swallow_done = self.acp_pool[0].swallow_done
                     self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
                 self._drop_answered_acp_approvals(bus, agent_id)
@@ -1338,9 +1352,7 @@ struct StudioAgentRuntime(Movable):
         for pi in range(len(self.acp_pool)):
             if agent_id == 0 or self.acp_pool[pi].agent_id == 0 or self.acp_pool[pi].agent_id == agent_id:
                 if self.acp_pool[pi].client.busy() and self.acp_pool[pi].client.prompt_id != self.acp_pool[pi].swallowed_prompt_id:
-                    self.acp_pool[pi].client.cancel()
-                    self.acp_pool[pi].swallow_done += 1
-                    self.acp_pool[pi].swallowed_prompt_id = self.acp_pool[pi].client.prompt_id
+                    self.acp_pool[pi].cancel_prompt(bus)
                     if pi == 0:
                         self.swallow_done = self.acp_pool[0].swallow_done
                         self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
@@ -1642,6 +1654,12 @@ struct StudioAgentRuntime(Movable):
                 var ttl = e.title if e.title.byte_length() > 0 else String("Permission Request")
                 if self.acp_pool[pool_idx].client.active() and self.acp_pool[pool_idx].swallow_done > 0:
                     _ = self.acp_pool[pool_idx].client.answer_permission(e.request_id, "")
+                    ref slot = self.acp_pool[pool_idx]
+                    if slot.cancelled_turn_id != 0:
+                        _ = bus.record_acp_tool_start(
+                            slot.cancelled_agent_id, e.id, ttl, e.tool_kind, e.path, now_sec,
+                            rejected_turn_id=slot.cancelled_turn_id,
+                        )
                     continue
                 var sid = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, e.path, now_sec)
                 var pa = PendingApproval(0, aid, sid, APPROVAL_SRC_ACP_PERM, ttl, "Agent requests permission (" + e.tool_kind + ")")

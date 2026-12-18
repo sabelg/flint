@@ -210,6 +210,7 @@ from flint.studio.studio_app import (
     _studio_format_input_binding,
     _ui_coalesce_key,
 )
+from flint.studio.studio_ecs_sync import HierarchyRow
 from flint.studio.studio_panels import (
     OutlinerRowView,
     asset_filter_accent,

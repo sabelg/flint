@@ -780,12 +780,13 @@ def sota_shadow_raster_vertex_shader(alpha: Bool, packed: Bool = False) -> List[
         _emit_page_transform(s, b, b_globals, page, wp[0], wp[1], wp[2])
         if alpha:
             var inst_mat = s.load_u(flvm_mat_v)
-            var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
+            var mat_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+            var mat_ov = s.bit_and(mat_flags, s.uint(0xFFFF))
             var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), inst_mat, mat_ov)
             var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, _u(s, AAA_MATERIAL_WORDS)), s.uint(24)))
             var t_alb = s.bit_and(tex_pk, s.uint(0xFFFF))
             emit(s.code, OP_STORE, out_uv[1], s.vec2(s.load_f(uvu_v), s.load_f(uvv_v)))
-            emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(inst_flags, s.uint(0xFFF80000))))
+            emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(mat_flags, s.uint(0xFFF80000))))
         return s.finish()
     var local_prim = s.udiv(local, s.uint(3))
     var corner = s.umod(local, s.uint(3))
@@ -800,15 +801,15 @@ def sota_shadow_raster_vertex_shader(alpha: Bool, packed: Bool = False) -> List[
     _emit_page_transform(s, b, b_globals, page, wp[0], wp[1], wp[2])
     if alpha:
         var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
-        var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
+        var mat_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
+        var mat_ov = s.bit_and(mat_flags, s.uint(0xFFFF))
         var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), ml_mat, mat_ov)
         var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, _u(s, AAA_MATERIAL_WORDS)), s.uint(24)))
         var t_alb = s.bit_and(tex_pk, s.uint(0xFFFF))
-        var inst_flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
         var uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
         var uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
         emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-        emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(inst_flags, s.uint(0xFFF80000))))
+        emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(mat_flags, s.uint(0xFFF80000))))
     return s.finish()
 
 
@@ -983,7 +984,7 @@ struct SotaShadowGpu(Movable):
         var new_op = sota_shadow_list_target(op_need, self.cap_opaque)
         var new_al = sota_shadow_list_target(al_need, self.cap_alpha)
         var words = sota_shadow_buffer_words(new_items, new_op, new_al)
-        var nb = vk.create_buffer(words * 4, local=True)
+        var nb = vk.create_buffer(words * 4, local=True, concurrent=vk.has_side_queue())
         if nb.size == 0:
             print("[sota_shadow] GPU page buffer of", words * 4, "bytes failed")
             return False

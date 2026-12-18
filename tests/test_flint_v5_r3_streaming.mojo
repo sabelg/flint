@@ -245,6 +245,21 @@ def test_uri_resolution_and_tileset_hierarchy() raises:
     print("[PASS] test_uri_resolution_and_tileset_hierarchy")
 
 
+def _settle_tile_reads(mut stage: Stage3D) raises:
+    # Decode workers join each frame, but only two decoded tiles can commit per frame.
+    for _ in range(32):
+        assert_true(stage.step(Float32(1.0 / 60.0)))
+        var pending = False
+        for ts in stage._state().tilesets:
+            ref io = ts.async_streamer
+            if ts.dirty or len(io.ready_queue) or len(io.pending_node_ids):
+                pending = True
+                break
+        if not pending:
+            return
+    raise Error("tile reads did not settle within 32 frames")
+
+
 def test_lazy_load_and_3dtiles_stage3d_streaming() raises:
     var tmp = "/tmp/flint_r3_test_3dtiles_" + _pid_str()
     assert_true(make_dirs(tmp + "/b3dm"))
@@ -302,7 +317,7 @@ def test_lazy_load_and_3dtiles_stage3d_streaming() raises:
 
     # Step 1: Far camera -> only coarse root tile loads
     stage.set_camera(Vec3(0.0, 2000.0, 8000.0), Vec3(0.0, 43.0, 0.0))
-    assert_true(stage.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(stage)
     var st_far = stage.streaming_stats()
     assert_equal(st_far.resident_tile_count, 1)
     assert_equal(st_far.total_tile_loads, 1)
@@ -312,7 +327,7 @@ def test_lazy_load_and_3dtiles_stage3d_streaming() raises:
 
     # Step 2: Approach close -> refines root (REPLACE) into children (child1 + child2) and evicts root
     stage.set_camera(Vec3(0.0, 55.0, 85.0), Vec3(0.0, 43.0, 0.0))
-    assert_true(stage.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(stage)
     var st_near = stage.streaming_stats()
     assert_equal(st_near.resident_tile_count, 2)
     assert_true(st_near.total_tile_loads >= 3)
@@ -328,7 +343,7 @@ def test_lazy_load_and_3dtiles_stage3d_streaming() raises:
 
     # Step 3: Retreat far -> evicts child tiles, loads root back
     stage.set_camera(Vec3(0.0, 2500.0, 9000.0), Vec3(0.0, 43.0, 0.0))
-    assert_true(stage.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(stage)
     var st_retreat = stage.streaming_stats()
     assert_equal(st_retreat.resident_tile_count, 1)
     assert_true(st_retreat.total_tile_evictions >= 3)
@@ -344,8 +359,8 @@ def test_lazy_load_and_3dtiles_stage3d_streaming() raises:
     var tid_cap = stage.add_3dtiles_tileset(ts_path, sse_threshold_px=Float32(16.0), max_resident_tiles=1)
     assert_true(tid_cap >= 0)
     stage.set_camera(Vec3(0.0, 45.0, 90.0), Vec3(0.0, 40.0, 0.0))
-    assert_true(stage.step(Float32(1.0 / 60.0)))
-    assert_true(stage.streaming_stats().resident_tile_count <= 1)
+    _settle_tile_reads(stage)
+    assert_equal(stage.streaming_stats().resident_tile_count, 1)
 
     _ = remove_file(ts_path)
     _ = remove_file(tmp + "/b3dm/root.b3dm")
@@ -491,12 +506,12 @@ def test_r2_r4_coexistence_and_vulkan_streaming() raises:
         assert_true(v_tid >= 0 and v_vid >= 0)
         assert_equal(vk_stage.streaming_stats().resident_tile_count, 0)
         vk_stage.set_camera(Vec3(0.0, 2.0, 6.0), Vec3(0.0, 0.0, 0.0))
-        assert_true(vk_stage.step(Float32(1.0 / 60.0)))
+        _settle_tile_reads(vk_stage)
         var px_vk1 = vk_stage.capture_pixels()
         assert_true(px_vk1[0] and _nonblack_frac(px_vk1[1], px_vk1[2], px_vk1[3]) > 0.05)
 
         vk_stage.set_camera(Vec3(0.0, 120.0, 400.0), Vec3(0.0, 0.0, 0.0))
-        assert_true(vk_stage.step(Float32(1.0 / 60.0)))
+        _settle_tile_reads(vk_stage)
         var px_vk2 = vk_stage.capture_pixels()
         assert_true(px_vk2[0])
 
@@ -578,7 +593,7 @@ def test_regression_fixes_m4_iter2() raises:
     st_glb.set_background(Vec3(0.0, 0.0, 0.0))
     _ = st_glb.add_3dtiles_tileset(ts_glb_path, Float32(16.0), 4)
     st_glb.set_camera(Vec3(200.0, 0.0, 10.0), Vec3(200.0, 0.0, 0.0))
-    assert_true(st_glb.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_glb)
     var px_glb = st_glb.capture_pixels()
     assert_true(px_glb[0] and _nonblack_frac(px_glb[1], px_glb[2], px_glb[3]) > 0.10)
 
@@ -586,7 +601,7 @@ def test_regression_fixes_m4_iter2() raises:
     st_b3.set_background(Vec3(0.0, 0.0, 0.0))
     _ = st_b3.add_3dtiles_tileset(ts_b3dm_path, Float32(16.0), 4)
     st_b3.set_camera(Vec3(200.0, 0.0, 10.0), Vec3(200.0, 0.0, 0.0))
-    assert_true(st_b3.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_b3)
     var px_b3 = st_b3.capture_pixels()
     assert_true(px_b3[0] and _nonblack_frac(px_b3[1], px_b3[2], px_b3[3]) > 0.10)
     var diff_b3_glb = compare_pixels(px_b3[1], px_glb[1], px_b3[2], px_b3[3], tolerance=2)
@@ -613,10 +628,11 @@ def test_regression_fixes_m4_iter2() raises:
     var ex = -so; var ey = co; var ez = 0.0
     var nx = -sl * co; var ny = -sl * so; var nz = cl
     var ux = cl * co; var uy = cl * so; var uz = sl
-    # ECEF position at Yokohama (~35.4549N, 139.6314E)
-    var px_ecef = Float64(-3960000.0)
-    var py_ecef = Float64(3369000.0)
-    var pz_ecef = Float64(3679000.0)
+    # WGS84 ellipsoid surface at the same latitude/longitude as the test basis.
+    # The camera is at ground level in the resulting local ENU frame.
+    var px_ecef = Float64(-3962847.742582269)
+    var py_ecef = Float64(3368904.711889082)
+    var pz_ecef = Float64(3679093.151578624)
     # Rotate by +90 deg around ENU Up (Z in 3D Tiles Z-up): new_c0 = North, new_c1 = -East, new_c2 = Up
     var tf_rot = (
         String(nx) + "," + String(ny) + "," + String(nz) + ",0,"
@@ -636,7 +652,7 @@ def test_regression_fixes_m4_iter2() raises:
     var st_ecef = Stage3D("Bug1 ECEF Rot", width=64, height=64, headless=True, tier=RENDER_TIER_0_HEADLESS_SIMD)
     _ = st_ecef.add_3dtiles_tileset(ts_ecef_rot_path, Float32(16.0), 4)
     st_ecef.set_camera(Vec3(0.0, 0.0, 20.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_ecef.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_ecef)
     var found_rot = False
     var ecef_ents = st_ecef.app.world.query_entities(
         st_ecef.app.world.bit_for[MeshRendererComponent]() | st_ecef.app.world.bit_for[GlobalTransform]()
@@ -667,10 +683,10 @@ def test_regression_fixes_m4_iter2() raises:
     var st_cap = Stage3D("Bug2 Cap2", width=64, height=64, headless=True, tier=RENDER_TIER_0_HEADLESS_SIMD)
     _ = st_cap.add_3dtiles_tileset(ts_cap_path, Float32(16.0), max_resident_tiles=2)
     st_cap.set_camera(Vec3(0.0, 0.0, 10000.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_cap.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_cap)
     assert_equal(st_cap.streaming_stats().resident_tile_count, 1)
     st_cap.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_cap.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_cap)
     assert_equal(st_cap.streaming_stats().resident_tile_count, 2)
 
     # Bug 3: VirtualMeshStreamer tight-budget (8192 bytes) stationary + spline stability & shutdown reuse
@@ -1005,13 +1021,13 @@ def test_regression_fixes_m4_iter4() raises:
     var tid1 = st1.add_3dtiles_tileset(ts2_path, Float32(16.0), max_resident_tiles=1)
     assert_true(tid1 >= 0)
     st1.set_camera(Vec3(0.0, 0.0, 5000.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st1.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st1)
     assert_equal(len(st1.resident_tile_uris(tid1)), 1)
     assert_equal(st1.resident_tile_uris(tid1)[0], p_root)
 
     st1.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
     for _ in range(3):
-        assert_true(st1.step(Float32(1.0 / 60.0)))
+        _settle_tile_reads(st1)
         var uris1 = st1.resident_tile_uris(tid1)
         assert_equal(len(uris1), 1)
         assert_equal(uris1[0], p_root)
@@ -1022,10 +1038,10 @@ def test_regression_fixes_m4_iter4() raises:
     var tid2 = st2.add_3dtiles_tileset(ts2_path, Float32(16.0), max_resident_tiles=2)
     assert_true(tid2 >= 0)
     st2.set_camera(Vec3(0.0, 0.0, 5000.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st2.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st2)
     assert_equal(st2.resident_tile_uris(tid2)[0], p_root)
     st2.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st2.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st2)
     var uris2 = st2.resident_tile_uris(tid2)
     assert_equal(len(uris2), 2)
     assert_true((uris2[0] == p_c1 and uris2[1] == p_c2) or (uris2[0] == p_c2 and uris2[1] == p_c1))
@@ -1048,11 +1064,11 @@ def test_regression_fixes_m4_iter4() raises:
     var tid3 = st3.add_3dtiles_tileset(ts3_path, Float32(16.0), max_resident_tiles=2)
     assert_true(tid3 >= 0)
     st3.set_camera(Vec3(0.0, 0.0, 5000.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st3.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st3)
     assert_equal(st3.resident_tile_uris(tid3)[0], p_root)
     st3.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
     for _ in range(3):
-        assert_true(st3.step(Float32(1.0 / 60.0)))
+        _settle_tile_reads(st3)
         var uris3 = st3.resident_tile_uris(tid3)
         assert_equal(len(uris3), 1)
         assert_equal(uris3[0], p_root)
@@ -1075,7 +1091,7 @@ def test_regression_fixes_m4_iter4() raises:
     var tid_add = st_add.add_3dtiles_tileset(ts_add_path, Float32(16.0), max_resident_tiles=2)
     assert_true(tid_add >= 0)
     st_add.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_add.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_add)
     assert_true(len(st_add.resident_tile_uris(tid_add)) <= 2)
     assert_true(len(st_add.resident_tile_uris(tid_add)) >= 1)
 
@@ -1173,26 +1189,27 @@ def test_regression_fixes_m4_iter5() raises:
 
     # 2a. cap=2 with empty-content root -> [L1a->[c1,c2], L1b->[c3,c4]] must collapse to [L1a, L1b]
     #     and render non-blank pixels on BOTH left and right halves.
+    # Tile bounds are local. Each child transform is relative to its district.
     var ts_empty_cap2_json = (
         '{"asset":{"version":"1.0"},"geometricError":300.0,'
         '"root":{"geometricError":200.0,"refine":"REPLACE",'
         '"boundingVolume":{"box":[0,0,0,14,0,0,0,6,0,0,0,6]},'
         '"children":['
         '{"geometricError":80.0,"refine":"REPLACE",'
-        '"boundingVolume":{"box":[-6,0,0,4,0,0,0,4,0,0,0,4]},'
+        '"boundingVolume":{"box":[0,0,0,4,0,0,0,4,0,0,0,4]},'
         '"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, -6,0,0,1],'
         '"content":{"uri":"l1a.glb"},'
         '"children":['
-        '{"geometricError":5.0,"boundingVolume":{"box":[-7,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, -7,0,0,1],"content":{"uri":"c1.glb"}},'
-        '{"geometricError":5.0,"boundingVolume":{"box":[-5,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, -5,0,0,1],"content":{"uri":"c2.glb"}}'
+        '{"geometricError":5.0,"boundingVolume":{"box":[0,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, -1,0,0,1],"content":{"uri":"c1.glb"}},'
+        '{"geometricError":5.0,"boundingVolume":{"box":[0,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 1,0,0,1],"content":{"uri":"c2.glb"}}'
         ']},'
         '{"geometricError":80.0,"refine":"REPLACE",'
-        '"boundingVolume":{"box":[6,0,0,4,0,0,0,4,0,0,0,4]},'
+        '"boundingVolume":{"box":[0,0,0,4,0,0,0,4,0,0,0,4]},'
         '"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 6,0,0,1],'
         '"content":{"uri":"l1b.glb"},'
         '"children":['
-        '{"geometricError":5.0,"boundingVolume":{"box":[5,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 5,0,0,1],"content":{"uri":"c3.glb"}},'
-        '{"geometricError":5.0,"boundingVolume":{"box":[7,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 7,0,0,1],"content":{"uri":"c4.glb"}}'
+        '{"geometricError":5.0,"boundingVolume":{"box":[0,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, -1,0,0,1],"content":{"uri":"c3.glb"}},'
+        '{"geometricError":5.0,"boundingVolume":{"box":[0,0,0,2,0,0,0,2,0,0,0,2]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 1,0,0,1],"content":{"uri":"c4.glb"}}'
         ']}'
         ']}}'
     )
@@ -1204,7 +1221,7 @@ def test_regression_fixes_m4_iter5() raises:
     var tid_ec2 = st_ec2.add_3dtiles_tileset(ts_empty_cap2_path, Float32(16.0), max_resident_tiles=2)
     assert_true(tid_ec2 >= 0)
     st_ec2.set_camera(Vec3(-1.5, 0.0, 22.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_ec2.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_ec2)
     var uris_ec2 = st_ec2.resident_tile_uris(tid_ec2)
     assert_equal(len(uris_ec2), 2)
     assert_true((uris_ec2[0] == p_l1a and uris_ec2[1] == p_l1b) or (uris_ec2[0] == p_l1b and uris_ec2[1] == p_l1a))
@@ -1266,8 +1283,9 @@ def test_regression_fixes_m4_iter5() raises:
     var st_city = Stage3D("Iter5 City32", width=128, height=96, headless=True, tier=RENDER_TIER_0_HEADLESS_SIMD)
     var tid_city = st_city.add_3dtiles_tileset(ts_city_path, Float32(16.0))
     assert_true(tid_city >= 0)
-    st_city.set_camera(Vec3(-60.0, 20.0, 40.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_city.step(Float32(1.0 / 60.0)))
+    # Keep all eight districts visible while their SSE still requests refinement.
+    st_city.set_camera(Vec3(-10.0, 20.0, 160.0), Vec3(-10.0, 0.0, 0.0))
+    _settle_tile_reads(st_city)
     var uris_city = st_city.resident_tile_uris(tid_city)
     assert_true(len(uris_city) <= 32 and len(uris_city) >= 8)
     for d in range(8):
@@ -1284,11 +1302,11 @@ def test_regression_fixes_m4_iter5() raises:
     var ts_vis_json = (
         '{"asset":{"version":"1.0"},"geometricError":200.0,'
         '"root":{"geometricError":100.0,"refine":"REPLACE",'
-        '"boundingVolume":{"box":[0,0,0,20,0,0,0,20,0,0,0,20]},'
+        '"boundingVolume":{"box":[10,0,0,21,0,0,0,20,0,0,0,20]},'
         '"content":{"uri":"l1a.glb"},'
         '"children":['
         '{"geometricError":5.0,"boundingVolume":{"box":[-5,0,0,5,0,0,0,5,0,0,0,5]},"content":{"uri":"does_not_exist.glb"}},'
-        '{"geometricError":5.0,"boundingVolume":{"box":[25,0,0,5,0,0,0,5,0,0,0,5]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 25,0,0,1],"content":{"uri":"c2.glb"}}'
+        '{"geometricError":5.0,"boundingVolume":{"box":[0,0,0,5,0,0,0,5,0,0,0,5]},"transform":[1,0,0,0, 0,1,0,0, 0,0,1,0, 25,0,0,1],"content":{"uri":"c2.glb"}}'
         ']}}'
     )
     var ts_vis_path = tmp + "/ts_vis.json"
@@ -1297,11 +1315,11 @@ def test_regression_fixes_m4_iter5() raises:
     var tid_vis = st_vis.add_3dtiles_tileset(ts_vis_path, Float32(16.0), max_resident_tiles=2)
     assert_true(tid_vis >= 0)
     st_vis.set_camera(Vec3(0.0, 0.0, 5000.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_vis.step(Float32(1.0 / 60.0)))
+    _settle_tile_reads(st_vis)
     assert_equal(st_vis.streaming_stats().resident_tile_count, 1)
 
-    st_vis.set_camera(Vec3(0.0, 0.0, 10.0), Vec3(0.0, 0.0, 0.0))
-    assert_true(st_vis.step(Float32(1.0 / 60.0)))
+    st_vis.set_camera(Vec3(10.0, 0.0, 55.0), Vec3(10.0, 0.0, 0.0))
+    _settle_tile_reads(st_vis)
     assert_equal(st_vis.streaming_stats().resident_tile_count, 2)
 
     var found_root_vis = False
@@ -1371,7 +1389,7 @@ def test_r3_adversarial_streaming_cycles_and_eviction_leaks() raises:
     for step_i in range(22):
         var cx = Float32(-100.0) if (step_i & 1) == 0 else Float32(100.0)
         st.set_camera(Vec3(cx, 0.0, 2.0), Vec3(cx, 0.0, 0.0))
-        assert_true(st.step(Float32(1.0 / 60.0)))
+        _settle_tile_reads(st)
     var ss = st.streaming_stats()
     assert_true(ss.total_tile_evictions >= 18, "expected >=18 evictions")
     ref ren = st.app.resources.get_ptr[ScalableRenderer]().value()[]
@@ -1449,7 +1467,7 @@ def test_r3_adversarial_streaming_cycles_and_eviction_leaks() raises:
         for step_i in range(10):
             var cx = Float32(-100.0) if (step_i & 1) == 0 else Float32(100.0)
             vk_st.set_camera(Vec3(cx, 0.0, 2.0), Vec3(cx, 0.0, 0.0))
-            assert_true(vk_st.step(Float32(1.0 / 60.0)))
+            _settle_tile_reads(vk_st)
             var cap = vk_st.capture_pixels()
             assert_true(cap[0] and len(cap[1]) == 64 * 64)
         var vk_ss = vk_st.streaming_stats()

@@ -25,6 +25,7 @@ from flint.camera.spline_sequencer import (
     evaluate_drone_spline,
 )
 from flint.core.math import Mat4, Quat, Vec2, Vec3
+from flint.net.kex import ed25519_public_key
 from flint.net.ws_transport import (
     TLS_CONTENT_APPLICATION_DATA,
     Tls13Session,
@@ -686,11 +687,15 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     assert_true(tlst[0] >= 0 and tlst[1] > 0)
     var tls_fd = tlst[0]
     var tls_port = tlst[1]
+    var tls_seed = List[UInt8](length=32, fill=UInt8(0x3A))
+    var tls_pin = ed25519_public_key(tls_seed)
     var child_tls = external_call["fork", Int32]()
     if child_tls == Int32(0):
         var cfd = Int(external_call["accept", Int32](Int32(tls_fd), Int(0), Int(0)))
         if cfd >= 0:
             var srv = Tls13Session(is_server=True)
+            if not srv.set_server_identity(tls_seed, "127.0.0.1"):
+                external_call["_exit", NoneType](Int32(1))
             var ch = _tcp_recv_tls_record(cfd)
             if ch[0]:
                 var sh = tls13_build_server_hello(srv, ch[2])
@@ -710,7 +715,7 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
         external_call["_exit", NoneType](Int32(0))
     close_fd(tls_fd)
 
-    var cache_tls = _TileHttpCache("/tmp/flint_v13f_tls_cache_" + pid_tag)
+    var cache_tls = _TileHttpCache("/tmp/flint_v13f_tls_cache_" + pid_tag, tls_peer_pubkey=tls_pin)
     var https_url = "https://127.0.0.1:" + String(tls_port) + "/secure.b3dm"
     var rt206 = _fetch_3dtiles_http_range(https_url, 2, 9, cache_tls)
     var st_tls = List[Int32](length=1, fill=Int32(0))
@@ -721,6 +726,12 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     for bi in range(8):
         assert_equal(rt206[3][bi], b3dm[2 + bi])
     assert_equal(cache_tls.range_206_hits, 1)
+    var rotated = cache_tls.copy()
+    rotated.tls_peer_pubkey[0] ^= UInt8(1)
+    assert_false(_fetch_3dtiles_http_range(https_url, 2, 9, rotated)[0], "a different pin must miss both caches")
+    assert_equal(rotated.cache_hits, 0)
+    assert_true(_fetch_3dtiles_http_range(https_url, 2, 9, cache_tls)[0])
+    assert_equal(cache_tls.cache_hits, 1)
 
 
 def test_v14f_terrain_eviction_morph_and_clipped_windowboxes() raises:

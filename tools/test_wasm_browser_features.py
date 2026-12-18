@@ -566,7 +566,7 @@ class WasmBrowserFeatures(unittest.TestCase):
                                                        site/name,simd128=simd)
             (site/"edited").mkdir()
             text=(src/"pcg_runtime.mojo").read_text()
-            old="output[unsafe_offset=(gz - first) * res + gx + lane] = h[lane]"
+            old=" + gx + lane] = h[lane]"
             self.assertEqual(text.count(old),1)
             edit=site/"edited/terrain.mojo"
             edit.write_text(text.replace(old,old+" * (Float32(1.25) if gx + lane >= res // 2 else Float32(1.0))"))

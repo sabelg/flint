@@ -182,6 +182,8 @@ from flint.render.aaa_pass_effects import (
     gs3d_indirect_radix_histogram_shader,
     gs3d_indirect_radix_scatter_shader,
     stage_mesh_particle_instances_words,
+    RibbonTrailState,
+    stage_ribbon_control_points_persistent,
     stage_ribbon_control_points_words,
     stage_sub_emitter_ring_words,
 )
@@ -913,11 +915,18 @@ def test_pillar6_round2_render_vfx_cutover() raises:
     var ring = GpuSubEmitterRing()
     ring.push(GpuSubEmitterTrigger("a", "b", 0, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 4.0, 0.0), 8, 0.5))
     var rib_staged = stage_ribbon_control_points_words(strips)
-    assert_equal(rib_staged[1], 8)
-    assert_equal(len(rib_staged[0]), 8 * 8)
+    # A new trail seeds a segment, then accumulates real positions up to its cap.
+    assert_equal(rib_staged[1], 2)
+    assert_equal(len(rib_staged[0]), 2 * 8)
+    var trail_state = RibbonTrailState()
+    for tick in range(10):
+        strips[0].origin.x = Float32(tick) * Float32(0.1)
+        var trail_words = stage_ribbon_control_points_persistent(trail_state, strips)
+        assert_equal(trail_words[1], min(8, tick + 2))
+        assert_equal(len(trail_words[0]), 8 * trail_words[1])
     var mesh_staged = stage_mesh_particle_instances_words(meshes)
     assert_equal(mesh_staged[1], 6)
-    assert_equal(len(mesh_staged[0]), 6 * 8)
+    assert_equal(len(mesh_staged[0]), 6 * 16)
     var sub_staged = stage_sub_emitter_ring_words(ring)
     assert_equal(sub_staged[0], UInt32(1))
     assert_equal(len(sub_staged), 8)
@@ -2262,6 +2271,17 @@ def test_pillar16_v16_last_mile_cutover() raises:
         len(acq_batch.buffer_barriers) >= 1 and acq_batch.buffer_barriers[0].src_queue_family == UInt32(1) and acq_batch.buffer_barriers[0].dst_queue_family == UInt32(0),
         "v16 #002: build_pass_barrier_batch emits paired QFOT acquire (1 -> 0)",
     )
+
+    # A concurrent allocation still needs the write-to-read dependency, but no ownership transfer.
+    g16.bind_resource_buffer(r_cross, 0x1234, concurrent=True)
+    var shared_release = g16.build_pass_release_barrier_batch(p_prod, graphics_family=0, compute_family=1)
+    var shared_read = g16.build_pass_barrier_batch(p_cons, graphics_family=0, compute_family=1)
+    assert_equal(len(shared_release.buffer_barriers), 0)
+    assert_equal(len(shared_read.buffer_barriers), 1)
+    assert_equal(shared_read.buffer_barriers[0].src_queue_family, VK_QUEUE_FAMILY_IGNORED)
+    assert_equal(shared_read.buffer_barriers[0].dst_queue_family, VK_QUEUE_FAMILY_IGNORED)
+    assert_equal(shared_read.buffer_barriers[0].src_access, Int(ACCESS_SHADER_WRITE))
+    assert_equal(shared_read.buffer_barriers[0].dst_access, Int(ACCESS_SHADER_READ))
 
     # 3. #010, #011, #015, #079: SVGF history cap + PT 1-spp temporal reprojection + Foliage prev_trample_stamps + dissolve SPIR-V
     var gi_s = SotaGiSettings()

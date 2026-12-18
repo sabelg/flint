@@ -1,4 +1,4 @@
-// WebGL storage for indexed meshes authored or edited by the Wasm callback.
+// CPU storage and optional WebGL uploads for meshes edited by the Wasm callback.
 function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   const maxElements = 1 << 20, maxMeshes = 4096;
   let ownedVertices = 0, ownedTriangles = 0, ownedMeshes = 0;
@@ -306,7 +306,11 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
         mesh.source.normals ??= new Float32Array(mesh.vertices * 3);
         rebuildNormals(mesh.source);
       }
-      if (!gl) { mesh.dirty = {}; continue; }
+      if (!gl) {
+        mesh.uploadRevision = (mesh.uploadRevision || 0) + 1;
+        mesh.dirty = {};
+        continue;
+      }
       if (!mesh.buffers) {
         mesh.vao = gl.createVertexArray();
         mesh.buffers = {};

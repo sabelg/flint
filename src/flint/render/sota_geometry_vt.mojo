@@ -662,7 +662,9 @@ struct SotaVirtualTextures(Movable):
             return -1
         for ds in desc_sets:
             vk.write_aaa_texture(ds, BIND_AAA_BINDLESS_TEX, slot, sampler, img.view)
-        bindless_images.append(img.copy())
+        # Reserve the descriptor index only. The VT owns the image in atlas or
+        # ind_img and transitions it on each upload. A second owner would free it twice.
+        bindless_images.append(VulkanImage())
         return slot
 
     def add_virtual_texture(
@@ -832,7 +834,12 @@ struct SotaVirtualTextures(Movable):
         self.fb_stamp[slot] = stamp
 
     def shutdown(mut self, mut vk: VulkanGpu):
-        """Images belong to the renderer's bindless list (destroyed there)."""
+        """Release the VT-owned images before the renderer tears down its device."""
+        vk.destroy_image(self.atlas)
+        self.atlas_slot = -1
+        for i in range(len(self.ind_img)):
+            vk.destroy_image(self.ind_img[i])
+        self.ind_img.clear()
         if self.pipe_fb != 0:
             vk.destroy_pipeline(self.pipe_fb)
         self.pipe_fb = 0

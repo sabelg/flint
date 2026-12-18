@@ -140,7 +140,8 @@ def test_executor_particles_lights_decals_screen_and_relations() raises:
     var bolt = vfx_preset_by_name("lightning_strike")
     var fr = execute_effect_tree(bolt, Float32(0.12), Vec3(4.0, 0.0, -2.0), Quat.identity(), bank)
     assert_true(fr.report.executable)
-    assert_true(fr.report.emitters_emitted >= 2)
+    assert_equal(fr.report.strips_emitted, 1)
+    assert_equal(fr.report.emitters_emitted, 1)
     assert_true(fr.report.lights_emitted >= 1)
     assert_true(fr.report.decals_emitted >= 1)
     assert_true(fr.report.screen_effects_applied >= 1)
@@ -271,6 +272,8 @@ def test_ecs_vfx_plugin_and_cooker_registration() raises:
         var rw_clr = app.resources.get_ptr_mut[RenderWorld]()
         if rw_clr:
             rw_clr.value()[unsafe_offset=0].particle_emitters.clear()
+            rw_clr.value()[unsafe_offset=0].ribbon_strips.clear()
+            rw_clr.value()[unsafe_offset=0].mesh_particles.clear()
             rw_clr.value()[unsafe_offset=0].cluster_lights.clear()
             rw_clr.value()[unsafe_offset=0].decals.clear()
         app.step_one_frame(Float32(1.0 / 30.0))
@@ -278,7 +281,8 @@ def test_ecs_vfx_plugin_and_cooker_registration() raises:
     var rw_opt = app.resources.get_ptr[RenderWorld]()
     assert_true(Bool(rw_opt))
     ref rw = rw_opt.value()[unsafe_offset=0]
-    assert_true(len(rw.particle_emitters) >= 4)
+    assert_true(len(rw.ribbon_strips) >= 1)
+    assert_true(len(rw.particle_emitters) + len(rw.ribbon_strips) + len(rw.mesh_particles) >= 4)
     assert_true(len(rw.cluster_lights) >= 2)
     assert_true(len(rw.decals) >= 2)
 

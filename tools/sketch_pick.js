@@ -2,7 +2,7 @@
 const flintBoundsByMesh = new WeakMap();
 function flintMeshBounds(mesh) {
   const cached = flintBoundsByMesh.get(mesh);
-  if (cached && cached.revision === mesh.positionRevision) return cached;
+  if (cached && cached.positions === mesh.source.positions && cached.revision === mesh.positionRevision) return cached;
   const p = mesh.source.positions;
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < p.length; i += 3) {
@@ -15,6 +15,7 @@ function flintMeshBounds(mesh) {
     center: lo.map((v, k) => (v + hi[k]) * 0.5),
     extent: lo.map((v, k) => (hi[k] - v) * 0.5),
     revision: mesh.positionRevision,
+    positions: p,
   };
   flintBoundsByMesh.set(mesh, box);
   return box;

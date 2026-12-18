@@ -678,7 +678,7 @@ def test_v7_wasm_shared_arena_broadphase_and_webgpu_parity() raises:
 
     var web_html = String(unsafe_from_utf8=read_bytes("tools/sketch_web.html"))
     assert_false("visible: () => true" in web_html, "WebGPU must run real frustum culling, not visible: () => true")
-    assert_true("createFlintDrawPlanner(gl)" in web_html)
+    assert_true('createFlintDrawPlanner(gl, urlParams.get("cacheBounds") !== "off")' in web_html)
     assert_true("u_lutTex" in web_html and "u_texelSize" in web_html)
 
     var webgpu_js = String(unsafe_from_utf8=read_bytes("tools/sketch_webgpu.js"))

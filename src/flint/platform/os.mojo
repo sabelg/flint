@@ -1390,7 +1390,7 @@ def make_secure_temp_path(prefix: String = "flint_tmp", suffix: String = ".out")
     var got_rand = False
     comptime if CompilationTarget.is_linux():
         var rbuf = List[UInt8](length=16, fill=0)
-        var gn = Int(external_call["getrandom", Int64](rbuf.unsafe_ptr(), Int64(16), UInt32(0)))
+        var gn = external_call["getrandom", Int](Int(rbuf.unsafe_ptr()), Int(16), UInt32(0))
         if gn == 16:
             for i in range(8):
                 r0 |= UInt64(rbuf[i]) << UInt64(i * 8)

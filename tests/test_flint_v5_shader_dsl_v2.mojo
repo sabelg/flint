@@ -706,11 +706,31 @@ def test_v7_direct_shader_ir_v2_spine() raises:
     var sum_v = mb.fadd(loaded1, prod2)
     mb.storage_store_f32(UInt32(0), gid, sum_v)
     var mg = mb.build(optimize=False)
+    # Sparse external IR must not require an array indexed by its highest SSA ID.
+    # Renumbering a constant must preserve both the optimized code and validation.
+    var sparse = mg.copy()
+    var sparse_id = UInt32(0xFFFFFFE0)
+    for i in range(len(sparse.insts)):
+        ref ins = sparse.insts[i]
+        if ins.result_id == b_val:
+            ins.result_id = sparse_id
+        if ins.b == b_val:
+            ins.b = sparse_id
+    assert_true(validate_ir(sparse).valid)
+    var broken = sparse.copy()
+    for i in range(len(broken.insts)):
+        if broken.insts[i].b == sparse_id:
+            broken.insts[i].b = sparse_id + 1
+            break
+    assert_true(not validate_ir(broken).valid)
+    assert_equal(len(lower_ir_to_spirv(broken)), 0)
+    _ = sparse.optimize_ir()
     var stats = mg.optimize_ir()
     assert_true(stats.mem2reg_promoted >= 1, "mem2reg must promote straight-line var_f32")
     assert_true(stats.cse_eliminated >= 1, "dominator CSE must eliminate duplicate fmul")
     assert_true(validate_ir(mg).valid, "mem2reg+CSE IR must validate")
     assert_true(validate_spirv_module(lower_ir_to_spirv(mg)).valid, "mem2reg+CSE SPIR-V must validate")
+    assert_true(lower_ir_to_spirv(sparse) == lower_ir_to_spirv(mg))
 
     # 3. Verify storage-image load/store + mat4*mat4 in compute IR across SPIR-V, WGSL & GLSL
     var ib = ShaderIrBuilder("v7_img_mat4_compute", stage_kind=IR_STAGE_COMPUTE, workgroup_x=8, workgroup_y=8, workgroup_z=1)
@@ -1162,6 +1182,21 @@ def test_v20a_render_9_of_10_shaders_skinning_and_cluster_dag() raises:
             pool_p.meshlets[mi].self_error <= pool_p.meshlets[mi].parent_error,
             "v20 #065: monotonic self_error <= parent_error packed in meshlet header",
         )
+
+    # Regular (non-DAG) meshes must also report zero unpacked vertices
+    # until a pass such as local shadow mapping requests real draw ranges.
+    var deferred = AaaGeometryPool(packed_primary=True)
+    var first = deferred.append_mesh_reusing(sphere, 3)
+    var second = deferred.append_mesh_reusing(sphere, 4)
+    assert_equal(first.vertex_count, 0)
+    assert_equal(second.vertex_count, 0)
+    assert_equal(len(deferred.index_words), 0)
+    var unpacked = deferred.materialize_unpacked_vertices()
+    assert_true(unpacked > 0)
+    assert_equal(deferred.meshes[0].first_index, 0)
+    assert_equal(deferred.meshes[1].first_index, 3 * first.triangle_count)
+    assert_equal(len(deferred.index_words), 3 * (first.triangle_count + second.triangle_count))
+    assert_equal(deferred.materialize_unpacked_vertices(), unpacked)
 
     # 5b. packed_primary=False (unpacked) mode
     var pool_u = AaaGeometryPool(packed_primary=False)

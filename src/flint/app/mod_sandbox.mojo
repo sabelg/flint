@@ -2930,7 +2930,8 @@ def _mod_jit_mem_bulk_cb(
             ctx.trap_code = WASM_TRAP_MEMORY_OOB
             vm.last_trap_msg = "wasm memory.copy source out of bounds"
             return WASM_TRAP_MEMORY_OOB
-        var fuel_cost = Int64(1) + Int64(cnt // UInt64(64))
+        # The instruction itself was charged by WasmFuelPlan before dispatch.
+        var fuel_cost = Int64(cnt // UInt64(64))
         ctx.fuel -= fuel_cost
         if ctx.fuel < 0:
             ctx.trap_code = UInt64(TRAP_OUT_OF_FUEL)
@@ -2947,7 +2948,8 @@ def _mod_jit_mem_bulk_cb(
                 vm.memory[di + k] = vm.memory[si + k]
         return WASM_TRAP_NONE
     elif op == JIT_BULK_OP_FILL:
-        var fuel_cost = Int64(1) + Int64(cnt // UInt64(64))
+        # The instruction itself was charged by WasmFuelPlan before dispatch.
+        var fuel_cost = Int64(cnt // UInt64(64))
         ctx.fuel -= fuel_cost
         if ctx.fuel < 0:
             ctx.trap_code = UInt64(TRAP_OUT_OF_FUEL)
@@ -3007,6 +3009,8 @@ struct ModSandboxVm(Copyable, Movable):
     var jit_module: WasmJitCompiledModule
     var jit_calls: Int
     var jit_fallback_calls: Int
+    var jit_leaf_calls: Int
+    var jit_pair_calls: Int
     var _jit_vstack: List[UInt64]
     var _jit_globals: List[UInt64]
     var _jit_table: List[Int64]
@@ -3020,6 +3024,11 @@ struct ModSandboxVm(Copyable, Movable):
     var wasi_exit_code: Int
     var wasi_exited: Bool
     var _wasi_rng_state: UInt64
+    # One optional binding per VM. Store an export index and immutable ABI
+    # metadata only. Never cache a pointer into a VM or an executable mapping.
+    var _prepared_export: Int
+    var _prepared_name: String
+    var _jit_template: WasmJitCtx
 
     def __init__(out self, var manifest: ModManifest = ModManifest()):
         self.manifest = manifest^
@@ -3061,6 +3070,8 @@ struct ModSandboxVm(Copyable, Movable):
         self.jit_module = WasmJitCompiledModule()
         self.jit_calls = 0
         self.jit_fallback_calls = 0
+        self.jit_leaf_calls = 0
+        self.jit_pair_calls = 0
         self._jit_vstack = List[UInt64]()
         self._jit_globals = List[UInt64]()
         self._jit_table = List[Int64]()
@@ -3073,6 +3084,9 @@ struct ModSandboxVm(Copyable, Movable):
         self.wasi_exit_code = 0
         self.wasi_exited = False
         self._wasi_rng_state = UInt64(0x9E3779B97F4A7C15)
+        self._prepared_export = -1
+        self._prepared_name = ""
+        self._jit_template = WasmJitCtx()
 
     def __init__(out self, *, copy: Self):
         self.manifest = copy.manifest.copy()
@@ -3115,10 +3129,11 @@ struct ModSandboxVm(Copyable, Movable):
         self.jit_module = copy.jit_module.copy()
         self.jit_calls = copy.jit_calls
         self.jit_fallback_calls = copy.jit_fallback_calls
+        self.jit_leaf_calls = copy.jit_leaf_calls
+        self.jit_pair_calls = copy.jit_pair_calls
         self._jit_vstack = copy._jit_vstack.copy()
         self._jit_globals = copy._jit_globals.copy()
         self._jit_table = copy._jit_table.copy()
-        self._jit_func_addrs = copy._jit_func_addrs.copy()
         self._in_jit_call = False
         self._data_segments = List[List[UInt8]](capacity=len(copy._data_segments))
         for si in range(len(copy._data_segments)):
@@ -3131,6 +3146,10 @@ struct ModSandboxVm(Copyable, Movable):
         self.wasi_exit_code = copy.wasi_exit_code
         self.wasi_exited = copy.wasi_exited
         self._wasi_rng_state = copy._wasi_rng_state
+        self._jit_func_addrs = List[Int64]()
+        self._prepared_export = -1
+        self._prepared_name = ""
+        self._jit_template = copy._jit_template
 
     def _compile_wasm_jit(mut self):
         """Compiles `self.module` into native W^X ARM64/x86_64 machine code via `flint.wasm_jit`."""
@@ -3318,6 +3337,8 @@ struct ModSandboxVm(Copyable, Movable):
                 elem_segs.append(List[Int]())
                 elem_drop.append(True)
         var start_fidx = parsed.start_func_idx
+        self._prepared_export = -1
+        self._prepared_name = ""
         self.module = parsed^
         self.memory = mem^
         self.mem_pages = init_pages
@@ -3331,6 +3352,7 @@ struct ModSandboxVm(Copyable, Movable):
         self.wasi_exited = False
         self._wasi_rng_state = UInt64(0x9E3779B97F4A7C15)
         self.wasm_loaded = True
+        self._jit_template = self._new_jit_template()
         self._compile_wasm_jit()
         if start_fidx >= 0:
             var st_trap = self._exec_wasm_func_idx(start_fidx, List[WasmVal](), 0, List[Int]())
@@ -3887,6 +3909,202 @@ struct ModSandboxVm(Copyable, Movable):
 
         return TRAP_CAPABILITY_DENIED
 
+    def _new_jit_template(self) -> WasmJitCtx:
+        """Only process-stable callbacks and counts belonging to the loaded module."""
+        var host_cb: _ModJitHostCallFn = _mod_jit_host_call_cb
+        var grow_cb: _ModJitMemGrowFn = _mod_jit_mem_grow_cb
+        var bulk_cb: _ModJitMemBulkFn = _mod_jit_mem_bulk_cb
+        var host_cb_addr = Pointer(to=host_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+        var grow_cb_addr = Pointer(to=grow_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+        var bulk_cb_addr = Pointer(to=bulk_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
+
+        var ctx = WasmJitCtx()
+        ctx.host_call_fn = host_cb_addr
+        ctx.mem_grow_fn = grow_cb_addr
+        ctx.mem_bulk_fn = bulk_cb_addr
+        ctx.n_imports = UInt64(len(self.module.imports))
+        ctx.n_total_funcs = UInt64(len(self.module.imports) + len(self.module.functions))
+        return ctx
+
+    def prepare_export(mut self, export_name: String) raises:
+        """Bind a defined export for repeated calls. A reload or VM copy clears the binding."""
+        self._prepared_export = -1
+        self._prepared_name = ""
+        if not self.wasm_loaded or not self.module.valid:
+            raise Error("no Wasm32 module loaded")
+        var hit = self.module.exports.get(export_name)
+        if not hit:
+            raise Error("wasm export not found: " + export_name)
+        var idx = hit.value()
+        var n_imports = len(self.module.imports)
+        if idx < n_imports or idx - n_imports >= len(self.module.functions):
+            raise Error("export does not refer to a defined wasm function")
+        self._prepared_export = idx
+        self._prepared_name = export_name.copy()
+
+    def _record_jit_trap(mut self, trap: Int) -> Int:
+        self.last_trap = trap
+        if self.last_trap_msg.byte_length() == 0:
+            self.last_trap_msg = "wasm jit trap code " + String(trap)
+        return trap
+
+    @always_inline
+    def _lookup_export(self, name: String) -> Int:
+        # Never retain borrowed bytes, an iterator or a dictionary address.
+        # The export dictionary is public and the host may replace it.
+        if len(self.module.exports) == 1:
+            for item in self.module.exports.items():
+                var n = name.byte_length()
+                if n != item.key.byte_length():
+                    return -1
+                if 8 <= n and n <= 16:
+                    var a = name.as_bytes().unsafe_ptr()
+                    var b = item.key.as_bytes().unsafe_ptr()
+                    var head = a.unsafe_bitcast[UInt64]().unsafe_load[alignment=1]()
+                    var other = b.unsafe_bitcast[UInt64]().unsafe_load[alignment=1]()
+                    var tail = a.unsafe_offset(n-8).unsafe_bitcast[UInt64]().unsafe_load[alignment=1]()
+                    var end = b.unsafe_offset(n-8).unsafe_bitcast[UInt64]().unsafe_load[alignment=1]()
+                    return item.value if ((head ^ other) | (tail ^ end)) == 0 else -1
+                return item.value if item.key == name else -1
+            return -1
+        var hit = self.module.exports.get(name)
+        return hit.value() if hit else -1
+
+    @always_inline
+    def _try_leaf(mut self, index: Int, fuel: Int, cap: Int) -> Bool:
+        # Typed pointer keeps live linear memory visible through the call.
+        # These entries can only read. A retry has no guest effects to replay.
+        ref jit = self.jit_module
+        if (index >= len(jit.leaf_offsets) or jit.leaf_offsets[index] < 0
+                or index >= len(jit.pair_offsets) or index >= len(jit.pair_cooldown)
+                or fuel > 0xFFFFFF or jit._exec_addr == 0):
+            return False
+        var offset = jit.leaf_offsets[index]
+        var paired = jit.pair_offsets[index] >= 0
+        if paired:
+            var cooldown = jit.pair_cooldown[index]
+            if cooldown != 0:
+                # The high bit selects ordinary code with its within-iteration
+                # scheduler. The low seven bits count down to the next sample.
+                jit.pair_cooldown[index] = cooldown - 1 if (cooldown & 127) > 1 else 0
+                if cooldown & 128:
+                    return False
+                paired = False
+            else:
+                offset = jit.pair_offsets[index]
+        if offset < 0 or (offset & 3) != 0 or offset >= len(jit.code_bytes) or offset >= jit._exec_mapped_len:
+            return False
+        comptime Leaf = def(Pointer[UInt8, MutAnyOrigin], Int, Int) thin abi("C") -> UInt64
+        var slot = jit._exec_addr + offset
+        var entry = Pointer(to=slot).unsafe_bitcast[Leaf]()[unsafe_offset=0]
+        var word = entry(self.memory.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), len(self.memory), fuel)
+        if word & (UInt64(1) << 62):
+            return False
+        var used = fuel - Int((word >> 32) & 0xFFFFFF)
+        if paired:
+            self.jit_pair_calls += 1
+            # For short early-exit calls retain the low-overhead scalar leaf.
+            # On larger calls the standard scheduler can repay its setup cost.
+            # The threshold is a tuning heuristic, never a validity condition.
+            if word >> 63:
+                jit.pair_cooldown[index] = 159 if used >= 4096 else 31
+        self.jit_leaf_calls += 1
+        self.jit_calls += 1
+        self.last_call_fuel_cap = fuel
+        self.last_call_memory_pages_cap = cap
+        self.last_fuel_used = used
+        self.last_trap = TRAP_NONE
+        if self.last_trap_msg.byte_length():
+            self.last_trap_msg = ""
+        var result = WasmVal.i32(Int32(word))
+        if len(self.last_results) == 1:
+            self.last_results[0] = result
+        else:
+            self.last_results.clear()
+            self.last_results.append(result)
+        return True
+
+    @always_inline
+    def _try_scalar_export(mut self, index: Int) -> Int:
+        """Warm () -> scalar without imports, globals or populated table slots.
+
+        A miss returns -1 before guest execution. The general path handles
+        validation errors, custom caps, initial stack allocation and fallback.
+        No pointers into the VM or its memory survive a call.
+        """
+        if (self._in_jit_call or not self.wasm_loaded or not self.module.valid or not self.enable_jit
+                or not wasm_jit_host_supported() or index < 0 or index >= len(self.module.functions)
+                or len(self.module.imports) or len(self.globals) or len(self.table)
+                or not self.jit_module.is_func_compiled(index)
+                or len(self._jit_vstack) < JIT_VSTACK_SLOTS):
+            return -1
+        var type_idx = self.module.functions[index].type_idx
+        if type_idx < 0 or type_idx >= len(self.module.types):
+            return -1
+        ref sig = self.module.types[type_idx]
+        var cap = min(self.module.max_mem_pages, self.manifest.max_memory_pages)
+        if (len(sig.params) or len(sig.results) != 1
+                or self.mem_pages > cap or self.jit_module._exec_addr == 0):
+            return -1
+        var result_kind = sig.results[0]
+        # Vector results need both slots from the general dispatch path.
+        if result_kind == WASM_VAL_V128:
+            return -1
+        self.wasi_exited = False
+        self.wasi_exit_code = 0
+        var fuel = min(max(0, self.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
+        if result_kind == WASM_VAL_I32 and self._try_leaf(index, fuel, cap):
+            return TRAP_NONE
+        return self._invoke_scalar(index, result_kind, fuel, cap)
+
+    @no_inline
+    def _invoke_scalar(mut self, index: Int, result_kind: UInt8, fuel: Int, cap: Int) -> Int:
+        self.last_trap = TRAP_NONE
+        if self.last_trap_msg.byte_length() != 0:
+            self.last_trap_msg = ""
+        self.last_results.clear()
+        self.last_fuel_used = 0
+        self.last_call_fuel_cap = fuel
+        self.last_call_memory_pages_cap = cap
+        var ctx = self._jit_template
+        ctx.mem_base = Int(self.memory.unsafe_ptr()) if len(self.memory) > 0 else 0
+        ctx.mem_size = UInt64(len(self.memory))
+        ctx.fuel = Int64(fuel)
+        ctx.args_ptr = Int(self._jit_vstack.unsafe_ptr())
+        ctx.results_ptr = ctx.args_ptr
+        ctx.vstack_ptr = ctx.args_ptr
+        ctx.vm_addr = Int(Pointer(to=self))
+        ctx.mem_cap_pages = UInt64(cap)
+        self._in_jit_call = True
+        var trap = Int(self.jit_module.invoke_trampoline(index, ctx))
+        self._in_jit_call = False
+        self.last_fuel_used = max(0, fuel - max(0, Int(ctx.fuel)))
+        if trap != TRAP_NONE:
+            return self._record_jit_trap(trap)
+        self.last_results.append(WasmVal(result_kind, self._jit_vstack[0]))
+        self.jit_calls += 1
+        return TRAP_NONE
+
+    @always_inline
+    def call_prepared(
+        mut self,
+        args: List[WasmVal] = List[WasmVal](),
+        call_fuel_cap: Int = -1,
+        call_memory_pages_cap: Int = -1,
+    ) -> Int:
+        """Call the bound export without World access using the normal VM checks and fallback."""
+        if self._prepared_export >= 0 and self._lookup_export(self._prepared_name) != self._prepared_export:
+            self._prepared_export = -1
+            self._prepared_name = ""
+        if len(args) == 0 and call_fuel_cap < 0 and call_memory_pages_cap < 0:
+            var rc = self._try_scalar_export(self._prepared_export)
+            if rc >= 0:
+                return rc
+        return self._exec_wasm_func_idx(
+            self._prepared_export, args, 0, List[Int](), call_fuel_cap, call_memory_pages_cap
+        )
+
+    @always_inline
     def call_export(
         mut self,
         export_name: String,
@@ -3895,6 +4113,17 @@ struct ModSandboxVm(Copyable, Movable):
         call_memory_pages_cap: Int = -1,
     ) -> Int:
         """Executes exported Wasm32 function without ECS World access, enforcing per-call fuel/memory caps."""
+        if (len(args) == 0 and call_fuel_cap < 0 and call_memory_pages_cap < 0
+                and self.enable_jit and len(self.module.imports) == 0
+                and len(self._jit_vstack) >= JIT_VSTACK_SLOTS):
+            # Keep named calls independent of the prepared binding. A single
+            # exported function needs only one exact name comparison. Always
+            # consult the current module, including after a copy or reload.
+            var idx = self._lookup_export(export_name)
+            if idx >= 0:
+                var rc = self._try_scalar_export(idx)
+                if rc >= 0:
+                    return rc
         return self._exec_wasm_export(
             export_name, args, 0, List[Int](), call_fuel_cap, call_memory_pages_cap
         )
@@ -3958,6 +4187,14 @@ struct ModSandboxVm(Copyable, Movable):
         """Executes a compiled Wasm 2.0 export natively via `self.jit_module` W^X machine code."""
         if self._in_jit_call:
             return -1  # Reentrant call falls back cleanly to interpreter
+        # Resolve possible indirect misses before the first guest effect.
+        # A call cannot restart in the interpreter after an earlier write.
+        if self.jit_module.fallback_func_count and len(self.table):
+            for target in self.table:
+                if target >= len(self.module.imports) and not self.jit_module.is_func_compiled(
+                    target - len(self.module.imports)
+                ):
+                    return -1
         if not self.jit_module.ensure_mapped():
             return -1  # Caller falls back to interpreter
         var type_idx = self.module.functions[local_fidx].type_idx
@@ -4002,19 +4239,13 @@ struct ModSandboxVm(Copyable, Movable):
         var n_defs = len(self.module.functions)
         var n_total = n_imports + n_defs
         self._jit_func_addrs.clear()
-        for _ in range(n_imports):
-            self._jit_func_addrs.append(0)
-        for fi in range(n_defs):
-            self._jit_func_addrs.append(Int64(self.jit_module.func_runtime_addr(fi)))
+        if n_table > 0:
+            for _ in range(n_imports):
+                self._jit_func_addrs.append(0)
+            for fi in range(n_defs):
+                self._jit_func_addrs.append(Int64(self.jit_module.func_runtime_addr(fi)))
 
-        var host_cb: _ModJitHostCallFn = _mod_jit_host_call_cb
-        var grow_cb: _ModJitMemGrowFn = _mod_jit_mem_grow_cb
-        var bulk_cb: _ModJitMemBulkFn = _mod_jit_mem_bulk_cb
-        var host_cb_addr = Pointer(to=host_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
-        var grow_cb_addr = Pointer(to=grow_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
-        var bulk_cb_addr = Pointer(to=bulk_cb).unsafe_bitcast[Int]()[unsafe_offset=0]
-
-        var ctx = WasmJitCtx()
+        var ctx = self._jit_template
         ctx.mem_base = Int(self.memory.unsafe_ptr()) if len(self.memory) > 0 else 0
         ctx.mem_size = UInt64(len(self.memory))
         ctx.globals_ptr = Int(self._jit_globals.unsafe_ptr()) if n_globals > 0 else 0
@@ -4033,16 +4264,11 @@ struct ModSandboxVm(Copyable, Movable):
         ctx.call_depth = 0
         ctx.trap_code = 0
         ctx.entry_sp = 0
-        ctx.host_call_fn = host_cb_addr
-        ctx.mem_grow_fn = grow_cb_addr
-        ctx.mem_bulk_fn = bulk_cb_addr
         ctx.vm_addr = Int(Pointer(to=self))
         ctx.host_handle = Int64(host_handle)
         ctx.exposed_tids_addr = Int(Pointer(to=exposed_tids))
         ctx.mem_cap_pages = UInt64(eff_mem_cap)
-        ctx.func_addrs_ptr = Int(self._jit_func_addrs.unsafe_ptr()) if n_total > 0 else 0
-        ctx.n_imports = UInt64(n_imports)
-        ctx.n_total_funcs = UInt64(n_total)
+        ctx.func_addrs_ptr = Int(self._jit_func_addrs.unsafe_ptr()) if n_table > 0 and n_total > 0 else 0
 
         self._in_jit_call = True
         var trap = Int(self.jit_module.invoke_trampoline(local_fidx, ctx))
@@ -4062,10 +4288,7 @@ struct ModSandboxVm(Copyable, Movable):
                 self.last_trap_msg = ""
                 self.jit_calls += 1
                 return TRAP_NONE
-            self.last_trap = trap
-            if self.last_trap_msg.byte_length() == 0:
-                self.last_trap_msg = "wasm jit trap code " + String(trap)
-            return self.last_trap
+            return self._record_jit_trap(trap)
 
         var res_slot = 0
         for ri in range(n_results):
@@ -5791,3 +6014,234 @@ struct ModSandboxVm(Copyable, Movable):
                 return self.last_trap
 
         return TRAP_NONE
+
+
+comptime _I32LeafFn = def(Pointer[UInt8, MutAnyOrigin], Int, Int) thin abi("C") -> UInt64
+
+
+trait WasmI32Batch(Movable):
+    """In-place input updates and result consumption for an exclusive scope.
+
+    Both callbacks are synchronous and non-raising. Return False from accept
+    to stop after that successful call. The span is only for this update.
+    """
+    def prepare[o: MutOrigin](mut self, index: Int, memory: Span[UInt8, o]): ...
+    def accept(mut self, index: Int, value: Int32, fuel_used: Int) -> Bool: ...
+
+
+struct WasmI32Scope(Movable):
+    """Own a VM for a series of calls to a proven read-only () -> i32 export.
+
+    Move the VM in, bind a name, use call() and value(), then release() the VM.
+    The scope exposes a fixed-length view for input updates. Only the owning
+    scope can change the mapping, limits or result storage. As with the VM,
+    underscore-prefixed fields are implementation details.
+    """
+    var _vm: ModSandboxVm
+    var _index: Int
+    var _address: Int
+    var _limit: Int
+    var _budget: Int
+    var _fuel: Int
+    var _cap: Int
+    var _paired: Bool
+    var _rows: Bool
+    var _ready: Bool
+
+    def __init__(out self, var vm: ModSandboxVm):
+        self._vm = vm^
+        self._index = -1
+        self._address = 0
+        self._limit = 0
+        self._budget = 0
+        self._fuel = 0
+        self._cap = 0
+        self._paired = False
+        self._rows = False
+        self._ready = False
+
+    def release(deinit self) -> ModSandboxVm:
+        return self._vm^
+
+    def bind(mut self, name: String, fuel_cap: Int = -1, memory_pages_cap: Int = -1) raises:
+        """Select a fixed tier and limits without executing guest instructions.
+
+        A failed bind leaves the scope unbound. Release it to use the ordinary
+        API on a platform or function without a read-only entry.
+        """
+        self._index = -1
+        self._address = 0
+        self._rows = False
+        self._ready = False
+        ref vm = self._vm
+        ref jit = vm.jit_module
+        var i = vm._lookup_export(name)
+        if (vm._in_jit_call or not vm.enable_jit or not wasm_jit_host_supported() or not vm.wasm_loaded
+                or not vm.module.valid or len(vm.module.imports) or len(vm.globals)
+                or len(vm.table) or not jit.is_func_compiled(i)
+                or i >= len(vm.module.functions) or i >= len(jit.leaf_offsets)
+                or jit.leaf_offsets[i] < 0 or i >= len(jit.pair_offsets)):
+            raise Error("export has no read-only JIT entry")
+        var t = vm.module.functions[i].type_idx
+        if t < 0 or t >= len(vm.module.types):
+            raise Error("invalid export type")
+        ref sig = vm.module.types[t]
+        if len(sig.params) or len(sig.results) != 1 or sig.results[0] != WASM_VAL_I32:
+            raise Error("expected () -> i32")
+        self._cap = min(vm.module.max_mem_pages, vm.manifest.max_memory_pages)
+        if memory_pages_cap >= 0:
+            self._cap = min(self._cap, memory_pages_cap)
+        self._fuel = min(max(0, vm.manifest.fuel_limit), MOD_MAX_FUEL_LIMIT)
+        if fuel_cap >= 0:
+            self._fuel = min(self._fuel, fuel_cap)
+        if vm.mem_pages > self._cap or self._fuel > 0xFFFFFF or not jit.ensure_mapped():
+            raise Error("ineligible memory, budget or mapping")
+        self._limit = len(vm.memory)
+        self._budget = self._fuel
+        self._paired = jit.pair_offsets[i] >= 0
+        var offset = jit.pair_offsets[i] if self._paired else jit.leaf_offsets[i]
+        for plan in jit.row_limits:
+            if plan.function == i and self._paired:
+                var n = plan.max_rows(len(vm.memory), self._fuel)
+                if n >= 0:
+                    offset = plan.offset
+                    self._limit = n
+                    self._budget -= plan.fixed
+                    self._rows = True
+                break
+        if offset < 0 or (offset & 3) != 0 or offset >= min(len(jit.code_bytes), jit._exec_mapped_len):
+            raise Error("invalid read-only mapping")
+        if len(vm._jit_vstack) < JIT_VSTACK_SLOTS:
+            vm._jit_vstack = List[UInt64](length=JIT_VSTACK_SLOTS, fill=0)
+        self._address = jit._exec_addr + offset
+        self._index = i
+        self._ready = len(vm.last_results) == 1 and not vm.last_trap_msg.byte_length()
+
+    def memory(mut self) -> Span[UInt8, origin_of(self._vm.memory)]:
+        return Span(self._vm.memory)
+
+    def uses_row_limits(self) -> Bool:
+        return self._rows
+
+    def fuel_used(self) -> Int:
+        return self._vm.last_fuel_used
+
+    def value(self) -> Int32:
+        """Read the result after a successful call."""
+        return self._vm.last_results[0].as_i32()
+
+    @no_inline
+    def _retry(mut self) -> Tuple[Int, Int32]:
+        self._ready = False
+        if self._index < 0:
+            self._vm.last_results.clear()
+            self._vm.last_fuel_used = 0
+            self._vm.last_trap_msg = "unbound i32 scope"
+            return self._vm._record_jit_trap(TRAP_INVALID_OP), Int32(0)
+        # No guest effects have occurred. The original compiled entry resolves
+        # the precise first fault, actual cost and any shorter successful path.
+        var rc = self._vm._invoke_scalar(self._index, WASM_VAL_I32, self._fuel, self._cap)
+        if rc:
+            return rc, Int32(0)
+        self._ready = True
+        return TRAP_NONE, self.value()
+
+    @no_inline
+    def _reset_slot(mut self, result: Int32):
+        self._vm.last_trap_msg = ""
+        self._vm.last_results.clear()
+        self._vm.last_results.append(WasmVal.i32(result))
+        self._ready = True
+
+    @always_inline
+    def call(mut self) -> Int:
+        return self.call_i32()[0]
+
+    @always_inline
+    def _count_successes(mut self, count: Int):
+        ref vm = self._vm
+        vm.jit_calls += count
+        vm.jit_leaf_calls += count
+        if self._paired:
+            vm.jit_pair_calls += count
+
+    @always_inline
+    def _publish(mut self, word: UInt64, count: Int):
+        self._count_successes(count)
+        ref vm = self._vm
+        vm.last_call_fuel_cap = self._fuel
+        vm.last_call_memory_pages_cap = self._cap
+        vm.last_fuel_used = self._fuel - Int((word >> 32) & 0xFFFFFF)
+        vm.last_trap = TRAP_NONE
+        if self._ready:
+            vm.last_results[0] = WasmVal.i32(Int32(word))
+        else:
+            self._reset_slot(Int32(word))
+
+    @always_inline
+    def call_i32(mut self) -> Tuple[Int, Int32]:
+        """Publish full VM state and return (trap, result). A trap has no result."""
+        var addr = self._address
+        if not addr:
+            return self._retry()
+        var entry = Pointer(to=addr).unsafe_bitcast[_I32LeafFn]()[unsafe_offset=0]
+        var word = entry(self._vm.memory.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+                         self._limit, self._budget)
+        if word & (UInt64(1) << 62):
+            return self._retry()
+        self._publish(word, 1)
+        return TRAP_NONE, Int32(word)
+
+    @no_inline
+    def _resume_batch[B: WasmI32Batch](
+        mut self, first: Int, count: Int, mut batch: B,
+    ) -> Tuple[Int, Int]:
+        # The speculative entry has no effects. Do not prepare this input
+        # twice. The ordinary entry overwrites all last-call fields on
+        # success and on trap, so only the prior counters must survive.
+        self._count_successes(first)
+        var retry = self._retry()
+        if retry[0]:
+            return retry[0], first
+        if not batch.accept(first, retry[1], self.fuel_used()):
+            return TRAP_NONE, first + 1
+        for i in range(first + 1, count):
+            batch.prepare(i, self.memory())
+            var result = self.call_i32()
+            if result[0]:
+                return result[0], i
+            if not batch.accept(i, result[1], self.fuel_used()):
+                return TRAP_NONE, i + 1
+        return TRAP_NONE, count
+
+    @always_inline
+    def run_batch[B: WasmI32Batch](mut self, count: Int, mut batch: B) -> Tuple[Int, Int]:
+        """Run up to count calls, returning (first trap, successful call count).
+
+        The binding and memory extent stay fixed throughout. Each successful
+        result and its own fuel use go to accept immediately. Only publication
+        into the owned VM is deferred, through the next retry or batch exit.
+        """
+        if count <= 0:
+            return TRAP_NONE, 0
+        var addr = self._address
+        if not addr:
+            return self._retry()[0], 0
+        var entry = Pointer(to=addr).unsafe_bitcast[_I32LeafFn]()[unsafe_offset=0]
+        var ptr = self._vm.memory.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+        var limit = self._limit
+        var budget = self._budget
+        var fuel = self._fuel
+        var last = UInt64(0)
+        for i in range(count):
+            batch.prepare(i, self.memory())
+            var word = entry(ptr, limit, budget)
+            if word & (UInt64(1) << 62):
+                return self._resume_batch(i, count, batch)
+            last = word
+            var used = fuel - Int((word >> 32) & 0xFFFFFF)
+            if not batch.accept(i, Int32(word), used):
+                self._publish(word, i + 1)
+                return TRAP_NONE, i + 1
+        self._publish(last, count)
+        return TRAP_NONE, count

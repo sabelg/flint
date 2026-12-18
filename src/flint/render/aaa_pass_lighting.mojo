@@ -727,15 +727,18 @@ def record_restir_gi_sample_nrc_export_pass(
 
     var ping = ping_off if ping_off >= 0 else restir_gi_reservoir_ping_offset(max_pix)
     var pong = pong_off if pong_off >= 0 else restir_gi_reservoir_pong_offset(max_pix)
-    var cur_in = ping if (frame_index & 1) == 0 else pong
     var eff_frame = 0 if camera_cut else frame_index
+    # On reset the previous history is dead. Stage the candidates there so every
+    # spatial tap reads a completed sample while the merge writes the current bank.
+    var write_ping = ((frame_index & 1) == 0) != (eff_frame == 0)
+    var sample_off = ping if write_ping else pong
     var gx = (render_w + 7) // 8
     var gy = (render_h + 7) // 8
 
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
-    push_scratch[2] = UInt32(cur_in)
+    push_scratch[2] = UInt32(sample_off)
     push_scratch[3] = UInt32(nrc_query_off)
     push_scratch[4] = UInt32(nrc_train_off)
     push_scratch[5] = UInt32(eff_frame)
@@ -789,7 +792,7 @@ def record_restir_gi_nrc_merge_pass(
 
     var ping = ping_off if ping_off >= 0 else restir_gi_reservoir_ping_offset(max_pix)
     var pong = pong_off if pong_off >= 0 else restir_gi_reservoir_pong_offset(max_pix)
-    var cur_in = ping if (frame_index & 1) == 0 else pong
+    var dst = ping if (frame_index & 1) == 0 else pong
     var prev_in = pong if (frame_index & 1) == 0 else ping
     var eff_frame = 0 if camera_cut else frame_index
     var gx = (render_w + 7) // 8
@@ -798,9 +801,9 @@ def record_restir_gi_nrc_merge_pass(
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
-    push_scratch[2] = UInt32(cur_in)
+    push_scratch[2] = UInt32(prev_in if eff_frame == 0 else dst)
     push_scratch[3] = UInt32(prev_in)
-    push_scratch[4] = UInt32(cur_in)
+    push_scratch[4] = UInt32(dst)
     push_scratch[5] = UInt32(nrc_rad_off)
     push_scratch[6] = UInt32(eff_frame)
     push_scratch[7] = bitcast[DType.uint32](nrc_blend)

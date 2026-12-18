@@ -2132,7 +2132,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         """Registers a 4-layer splat-weighted mesh (e.g. `WeatheringAnalysis.to_splat_weights_u24()`)."""
         if self.uses_vulkan():
             var entry = self.gpu_slot[0].add_splat_mesh(mesh, mat_id, splat_weights_u24, build_lods=build_lods)
-            if entry.vertex_count <= 0:
+            if entry.lod_count <= 0 or entry.meshlet_count <= 0:
                 return -1
             while len(self.cpu_meshes) <= entry.mesh_id:
                 self.cpu_meshes.append(NativeMesh())
@@ -2842,7 +2842,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     def register_mesh(mut self, mesh: NativeMesh, mat_id: Int, build_lods: Bool = False) -> Int:
         if self.uses_vulkan():
             var entry = self.gpu_slot[0].add_mesh(mesh, mat_id, build_lods=build_lods)
-            if entry.vertex_count <= 0:
+            if entry.lod_count <= 0 or entry.meshlet_count <= 0:
                 return -1
             while len(self.cpu_meshes) <= entry.mesh_id:
                 self.cpu_meshes.append(NativeMesh())

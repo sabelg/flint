@@ -17,6 +17,7 @@ function attachFlintViewer({
   setPaused,
   getPaused,
   getCameraState,
+  getRenderSnapshot,
   getTweaks,
   setTweak,
   getRemixHash,
@@ -90,6 +91,10 @@ function attachFlintViewer({
     },
     isPaused() {
       return typeof getPaused === "function" ? Boolean(getPaused()) : false;
+    },
+    // Keep bulk geometry access local. Do not add it to the RPC allowlist.
+    getRenderSnapshot(options) {
+      return typeof getRenderSnapshot === "function" ? getRenderSnapshot(options) : null;
     },
     getCameraState() {
       return typeof getCameraState === "function" ? getCameraState() : null;

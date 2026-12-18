@@ -1041,53 +1041,6 @@ struct CodeDrawer(Movable):
         self._last_undo_snap_tab = -1
         self._last_undo_snap_kind = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.tabs = existing.tabs^
-        self.active_tab = existing.active_tab
-        self.view_mode = existing.view_mode
-        self.problems_open = existing.problems_open
-        self.problems_height = existing.problems_height
-        self.problems_scroll = existing.problems_scroll
-        self.build_status = existing.build_status
-        self.build_generation = existing.build_generation
-        self.build_error_count = existing.build_error_count
-        self.build_warning_count = existing.build_warning_count
-        self.build_label = existing.build_label^
-        self.highlighter = existing.highlighter^
-        self.problems = existing.problems^
-        self.symbols = existing.symbols^
-        self.lsp = existing.lsp^
-        self.has_keyboard_focus = existing.has_keyboard_focus
-        self.caret_rect = existing.caret_rect
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_dirty = existing.clipboard_dirty
-        self.completion_popup_open = existing.completion_popup_open
-        self.completion_selected = existing.completion_selected
-        self.hover_popup_open = existing.hover_popup_open
-        self.lsp_stdin_fd = existing.lsp_stdin_fd
-        self.lsp_stdout_fd = existing.lsp_stdout_fd
-        self.lsp_pid = existing.lsp_pid
-        self.lsp_autostart_attempted = existing.lsp_autostart_attempted
-        self.lsp_outbound_buf = existing.lsp_outbound_buf^
-        self.lsp_outbound_off = existing.lsp_outbound_off
-        self.lsp_write_errors = existing.lsp_write_errors
-        self.last_hit_count = existing.last_hit_count
-        self.visible_rows = existing.visible_rows
-        self.pending_close_tab = existing.pending_close_tab
-        self.last_error = existing.last_error^
-        self.last_disk_poll = existing.last_disk_poll
-        self.mirrored_source_hash = existing.mirrored_source_hash^
-        self.did_change_debounce_sec = existing.did_change_debounce_sec
-        self.undo_coalesce_sec = existing.undo_coalesce_sec
-        self._pending_did_change_tab = existing._pending_did_change_tab
-        self._pending_did_change_at = existing._pending_did_change_at
-        self._last_undo_snap_at = existing._last_undo_snap_at
-        self._last_undo_snap_tab = existing._last_undo_snap_tab
-        self._last_undo_snap_kind = existing._last_undo_snap_kind
-        existing.lsp_stdin_fd = -1
-        existing.lsp_stdout_fd = -1
-        existing.lsp_pid = -1
-
     def __deinit__(deinit self):
         self.stop_lsp_process()
 

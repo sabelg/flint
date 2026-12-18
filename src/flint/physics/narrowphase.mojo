@@ -2199,15 +2199,18 @@ def _reduce_manifold_candidates_stack(
     """Zero-alloc stack 4-point manifold reduction (deepest + farthest + max-area quad)."""
     if n_cands <= 0:
         return
-    if n_cands <= 4:
-        for i in range(n_cands):
-            m.add_point(cands[i].point, cands[i].normal, cands[i].depth, cands[i].id)
-        return
-
+    # Clipping walks the polygon, not penetration depth. Keep the deepest
+    # point first even when all candidates fit, preserving tie order.
     var i0 = 0
     for i in range(1, n_cands):
         if cands[i].depth > cands[i0].depth:
             i0 = i
+    if n_cands <= 4:
+        m.add_point(cands[i0].point, cands[i0].normal, cands[i0].depth, cands[i0].id)
+        for i in range(n_cands):
+            if i != i0:
+                m.add_point(cands[i].point, cands[i].normal, cands[i].depth, cands[i].id)
+        return
 
     var i1 = 0
     var max_d2 = Float32(-1.0)

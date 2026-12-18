@@ -59,24 +59,6 @@ struct IdePty(Movable):
         self._utf8_expected = 0
         self._last_sgr_fg = -1
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.pid = existing.pid
-        self.pending = existing.pending^
-        self.scrollback_capacity = existing.scrollback_capacity
-        self.scrollback_ring = existing.scrollback_ring^
-        self.scrollback_head = existing.scrollback_head
-        self.scrollback_len = existing.scrollback_len
-        self.scroll_offset = existing.scroll_offset
-        self._line_accum = existing._line_accum^
-        self._ansi_state = existing._ansi_state
-        self._csi_buf = existing._csi_buf^
-        self._utf8_pending = existing._utf8_pending^
-        self._utf8_expected = existing._utf8_expected
-        self._last_sgr_fg = existing._last_sgr_fg
-        existing.fd = -1
-        existing.pid = -1
-
     def __deinit__(deinit self):
         self.stop()
 

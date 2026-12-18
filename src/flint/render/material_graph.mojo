@@ -54,7 +54,6 @@ from flint.render.shader_dsl import (
     normalize,
     sin_f,
     sqrt_f,
-    validate_ir,
 )
 from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
@@ -971,10 +970,9 @@ def finish_material_bake_ir(mut dsl: ShaderDsl, name: String, optimize: Bool = T
 
 def lower_validated_material_ir(ir: ShaderIrGraph) -> List[UInt32]:
     """Validates `ShaderIrGraph`, lowers to SPIR-V 1.5, and gates output via `validate_spirv_module` (#004)."""
-    if not validate_ir(ir).valid:
-        return List[UInt32]()
+    # The shared lowering entry point validates the IR before emitting any words.
     var spv = lower_ir_to_spirv(ir)
-    if not validate_spirv_module(spv).valid:
+    if not spv or not validate_spirv_module(spv).valid:
         return List[UInt32]()
     return spv^
 

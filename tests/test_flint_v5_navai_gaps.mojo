@@ -208,11 +208,15 @@ def test_sliced_search() raises:
     var sliced = nav.finish_path_query(q)
     assert_true(sliced.found)
     assert_true(abs(sliced.total_length - sync.total_length) < Float32(1.0e-3))
-    # A rebuild between slices fails the stale query
+    # A remote carve leaves this query valid. A carve on the goal tile invalidates it.
     var q2 = nav.begin_path_query(a, b, NavQueryFilter())
     _ = nav.add_obstacle(NavObstacle.cylinder(7, Vec3(5.0, 1.0, 5.0), 0.5, 1.0))
     _ = nav.update_path_query(q2, 1)
+    assert_true(q2.in_progress())
+    _ = nav.add_obstacle(NavObstacle.cylinder(8, Vec3(b.x, 1.0, b.z), 0.5, 1.0))
+    _ = nav.update_path_query(q2, 1)
     assert_true(q2.done() and q2.status != NAV_QUERY_SUCCESS)
+    nav.remove_obstacle(8)
     # Sliced follower plans over several frames, then moves
     var fol = NavPathFollower(3.5, 0.3, sliced=True)
     fol.max_iters_per_update = 1

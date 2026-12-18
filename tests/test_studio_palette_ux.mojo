@@ -204,10 +204,16 @@ def test_palette_spawns_and_tools() raises:
     _ = studio.execute_palette_command(PAL_CMD_TOGGLE_CODE_DRAWER)
     assert_equal(studio.dock_panel_shown(PANEL_CODE_DRAWER), shown0, "and toggling again flips it back")
 
-    studio.source_editor.requested = False
     assert_true(studio.execute_palette_command(PAL_CMD_OPEN_SOURCE_EDITOR))
-    assert_true(studio.source_editor.requested, "F8 / Open Source Editor requests the full-screen editor")
-    studio.source_editor.requested = False
+    assert_true(studio.dock_panel_shown(PANEL_CODE_DRAWER), "Open Source Editor shows the code drawer")
+    assert_true(studio.source_editor.docked_mode)
+    var shell_fd = studio.source_editor.pty.fd
+    assert_true(shell_fd >= 0, "the docked editor has a live terminal")
+    _ = studio.toggle_dock_panel(PANEL_CODE_DRAWER)
+    _tap(studio, _keys(297))  # F8
+    assert_true(studio.dock_panel_shown(PANEL_CODE_DRAWER), "F8 reopens the code drawer")
+    assert_equal(studio.source_editor.pty.fd, shell_fd, "F8 reuses the running terminal")
+    studio.source_editor.close()
 
 
 def test_save_toasts_once() raises:

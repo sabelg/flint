@@ -259,13 +259,22 @@ def test_gpu_paths():
           + ", headroom " + String(headroom // (1024 * 1024)) + " MiB) and soft-allocation refusal")
 
     # Injected out-of-memory: uploads fail gracefully, rendering continues.
+    # A small packed mesh can upload through the existing transfer ring
+    # without allocating. An updatable mesh forces real vertex-buffer growth.
+    var oversized = _ball(224)
+    _assert(oversized.vertex_count() * AAA_VERTEX_WORDS * 4 > ren.buf_vertices.size, "mesh requires a larger vertex buffer")
+    var live_before_oom = ren.geom.live_mesh_count()
     var oom_before = ren.vk.robust.oom_events
     ren.vk.robust.fault.fail_next_allocations = 1000000
     var tex = ren.upload_bc7_texture(List[UInt32](length=64 * 64, fill=UInt32(0xFFFFFFFF)), 64, 64)
-    var big_mesh = ren.add_mesh(_ball(40), mat)
+    var oom_after_texture = ren.vk.robust.oom_events
+    var big_mesh = ren.add_mesh(oversized, mat, allow_update=True)
     ren.vk.robust.fault.fail_next_allocations = 0
-    _assert(tex == -1 and ren.vk.robust.oom_events > oom_before, "texture upload under OOM returns -1")
+    _assert(tex == -1 and oom_after_texture > oom_before, "texture upload under OOM returns -1")
     _assert(ren.gpu_robust.oom_fallbacks > 0, "OOM fallbacks counted")
+    _assert(ren.vk.robust.oom_events > oom_after_texture, "injected allocation failure reached the mesh upload")
+    ren.flush_gpu_uploads()  # Retire the failed mesh before checking pool ownership.
+    _assert(ren.geom.live_mesh_count() == live_before_oom, "failed mesh is not live")
     _assert(big_mesh.lod_count == 0, "add_mesh under OOM reports failure (lod_count 0) instead of a broken mesh")
     ren.begin_frame(eye, tgt, fov_y_deg=40.0)
     ren.draw_instance(floor_e.mesh_id, trs(Vec3(0.0, -0.1, 0.0), Quat(), Vec3(5.0, 0.1, 5.0)))

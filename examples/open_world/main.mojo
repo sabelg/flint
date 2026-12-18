@@ -622,6 +622,8 @@ def bake_cloud_and_star_sky_ibl(mut ren: FlintAaaVulkanRenderer, mut rw: RenderW
         ggx_samples=40,
     )
     ren.upload_ibl_environment(ibl)
+    # The time-of-day bake supplies both the visible sky and its irradiance.
+    ren.sota_atmo.enabled = False
     ren.sun_dir = sun_d
     ren.sun_angular_radius = Float32(0.0045)
     if preset == 0:

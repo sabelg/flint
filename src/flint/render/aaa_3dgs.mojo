@@ -71,6 +71,10 @@ comptime GS3D_RADIX_BUCKETS: Int = 16
 comptime GS3D_META_WORDS: Int = 64       # [0] = visible_count, [1] = expanded_keys, [2..4] = VkDispatchIndirectCommand
 comptime GS3D_META_EXPANDED_KEYS_WORD: Int = 1
 comptime GS3D_META_INDIRECT_DISPATCH_WORD: Int = 2
+# Indirect dispatch dimensions for the global depth sort when the tile-key buffer is full.
+comptime GS3D_GLOBAL_SORT_DISPATCH: Int = 5
+comptime GS3D_GLOBAL_SCAN_DISPATCH: Int = 8
+comptime GS3D_GLOBAL_RASTER_DISPATCH: Int = 11
 comptime GS3D_FLAG_SH16_PACKED: UInt32 = 2
 comptime GS3D_DEFAULT_MAX_COUNT: Int = 4096
 comptime GS3D_TILE_SIZE: Int = 16
@@ -1456,7 +1460,10 @@ def gs3d_project_shader() -> List[UInt32]:
     var lin_g = select_f(use_srgb_lin, _emit_srgb_to_linear_ch(dsl, rgb_g), rgb_g)
     var lin_b = select_f(use_srgb_lin, _emit_srgb_to_linear_ch(dsl, rgb_b), rgb_b)
 
-    var pbase = gid * UInt32(GS3D_PROJ_WORDS)
+    # All following passes consume the compact visible prefix, including when
+    # the visible splats are the last entries in a mostly off-screen cloud.
+    var slot = b_meta.atomic_add(dsl.u32(0), dsl.u32(1))
+    var pbase = slot * UInt32(GS3D_PROJ_WORDS)
     b_proj.store_f32(pbase + UInt32(0), mean_px)
     b_proj.store_f32(pbase + UInt32(1), mean_py)
     b_proj.store_f32(pbase + UInt32(2), cxx)
@@ -1478,10 +1485,9 @@ def gs3d_project_shader() -> List[UInt32]:
     b_proj.store_u32(pbase + UInt32(15), max_px_u | (max_py_u << UInt32(16)))
 
     # Emit 32-bit back-to-front key (`vz.bitcast_u32() ^ 0xFFFFFFFF`: largest vz sorts first at index 0)
-    var slot = b_meta.atomic_add(dsl.u32(0), dsl.u32(1))
     var key_u = vz.bitcast_u32() ^ UInt32(0xFFFFFFFF)
     b_keys_a.store_u32(slot, key_u)
-    b_vals_a.store_u32(slot, gid)
+    b_vals_a.store_u32(slot, slot)
 
     return dsl.finish()
 
@@ -2029,6 +2035,25 @@ def gs3d_tile_count_and_expand_shader() -> List[UInt32]:
     var z_far = max_f(dsl.push_f32(3), Float32(1.0))
     var offsets_off = dsl.push_u32(4)
     dsl.return_if(gid.ge(eff_vis))
+
+    # All workgroups see the completed prefix scan. On overflow preserve the
+    # global depth keys from projection and leave the tile ranges empty.
+    var last = eff_vis - UInt32(1)
+    var counts_off = dsl.push_u32(5)
+    var total = b_meta.load_u32(offsets_off + last) + b_meta.load_u32(counts_off + last)
+    var overflow = max_keys.lt(total)
+    dsl.if_then(overflow & gid.eq(UInt32(0)))
+    var groups = (eff_vis + UInt32(GS3D_RADIX_BLOCK - 1)) >> UInt32(7)
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_SORT_DISPATCH)), groups)
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_SORT_DISPATCH + 1)), dsl.u32(1))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_SORT_DISPATCH + 2)), dsl.u32(1))
+    for i in range(3):
+        b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_SCAN_DISPATCH + i)), dsl.u32(1))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_RASTER_DISPATCH)), tiles_x)
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_RASTER_DISPATCH + 1)), dsl.push_u32(6))
+    b_meta.store_u32(dsl.u32(UInt32(GS3D_GLOBAL_RASTER_DISPATCH + 2)), dsl.u32(1))
+    dsl.end_if()
+    dsl.return_if(overflow)
 
     var pb = gid * UInt32(GS3D_PROJ_WORDS)
     var z_view = b_proj.load_f32(pb + UInt32(9))

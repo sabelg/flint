@@ -639,6 +639,8 @@ def test_path_tracer_shader_and_api_validation() raises:
     assert_equal(cpu_cap[3], 96)
     assert_true(_mean_luma(cpu_cap[1], 160, 0, 96) > 3.0)
 
+    assert_equal(ren.pt_max_bounces, 5, "live GI defaults must preserve the offline path tracer settings")
+
     # Lazy Vulkan replay preserves set_path_tracer settings
     if ren.try_enable_headless_vulkan(160, 96):
         assert_true(ren.gpu_slot[0].enable_path_tracer, "Lazy Vulkan enable must replay pt_enabled")

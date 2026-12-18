@@ -1171,10 +1171,6 @@ struct RetiredBlendImage(Movable):
         self.image = image^
         self.frames_remaining = max(1, frames_remaining)
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.image = existing.image^
-        self.frames_remaining = existing.frames_remaining
-
 
 def sort_blend_draws_back_to_front(draws: List[AaaBlendDraw]) -> List[Int]:
     """Deterministic O(N log N) stable back-to-front draw ordering by squared camera distance (`detsort`)."""

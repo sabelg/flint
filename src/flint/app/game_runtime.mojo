@@ -1092,7 +1092,9 @@ def sync_renderer_cvars(
     if h_gi.valid():
         var bounces = max(0, min(4, cvars.get_int(h_gi)))
         st.applied_gi_bounces = bounces
-        renderer.pt_max_bounces = max(1, bounces)
+        # Live GI defaults must not overwrite an active offline capture's bounce count.
+        if not renderer.pt_enabled:
+            renderer.pt_max_bounces = max(1, bounces)
         if renderer.uses_vulkan():
             ref gpu = renderer.gpu_slot[0]
             gpu.gi_bounces = bounces

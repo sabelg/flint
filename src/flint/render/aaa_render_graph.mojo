@@ -135,6 +135,7 @@ struct RgResourceDesc(Copyable, Movable):
     var bind_offset: Int
     var bind_size: Int
     var vk_image: Int
+    var concurrent_sharing: Bool
     var image_aspect: UInt32
     var image_mip_levels: UInt32
     var image_layers: UInt32
@@ -165,6 +166,7 @@ struct RgResourceDesc(Copyable, Movable):
         self.bind_offset = 0
         self.bind_size = 0
         self.vk_image = 0
+        self.concurrent_sharing = False
         self.image_aspect = ASPECT_COLOR
         self.image_mip_levels = 1
         self.image_layers = 1
@@ -675,16 +677,18 @@ struct AaaRenderGraph(Movable):
         if req.memory_type_bits != 0:
             self.resources[rid].memory_type_bits = req.memory_type_bits
 
-    def bind_resource_buffer(mut self, rid: Int, vk_buffer: Int, offset: Int = 0, size: Int = 0):
+    def bind_resource_buffer(mut self, rid: Int, vk_buffer: Int, offset: Int = 0, size: Int = 0, concurrent: Bool = False):
         if rid < 0 or rid >= len(self.resources):
             return
+        self.resources[rid].concurrent_sharing = concurrent
         self.resources[rid].vk_buffer = vk_buffer
         self.resources[rid].bind_offset = offset
         self.resources[rid].bind_size = size if size > 0 else self.resources[rid].size_bytes
 
-    def bind_resource_image(mut self, rid: Int, img: VulkanImage):
+    def bind_resource_image(mut self, rid: Int, img: VulkanImage, concurrent: Bool = False):
         if rid < 0 or rid >= len(self.resources):
             return
+        self.resources[rid].concurrent_sharing = concurrent
         self.resources[rid].vk_image = img.image
         self.resources[rid].image_aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
         self.resources[rid].image_mip_levels = UInt32(max(1, img.mip_levels))
@@ -1830,7 +1834,7 @@ struct AaaRenderGraph(Movable):
                 continue
             var sq = VK_QUEUE_FAMILY_IGNORED
             var dq = VK_QUEUE_FAMILY_IGNORED
-            if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind:
+            if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind and not self.resources[b.resource_id].concurrent_sharing:
                 sq = self._queue_family_for_kind(b.src_queue_kind, graphics_family, compute_family)
                 dq = self._queue_family_for_kind(b.dst_queue_kind, graphics_family, compute_family)
                 if sq == VK_QUEUE_FAMILY_IGNORED or dq == VK_QUEUE_FAMILY_IGNORED or sq == dq:
@@ -1894,7 +1898,7 @@ struct AaaRenderGraph(Movable):
         emitted after `pass_index` when `graphics_family != compute_family` (#002)."""
         var batch = VkBarrierBatch()
         for b in self.barriers:
-            if b.pass_index != pass_index or b.qfot_role != RG_QFOT_RELEASE:
+            if b.pass_index != pass_index or b.qfot_role != RG_QFOT_RELEASE or self.resources[b.resource_id].concurrent_sharing:
                 continue
             var sq = self._queue_family_for_kind(b.src_queue_kind, graphics_family, compute_family)
             var dq = self._queue_family_for_kind(b.dst_queue_kind, graphics_family, compute_family)
@@ -1999,10 +2003,10 @@ struct AaaRenderGraph(Movable):
         var final_layout = img.layout
         var aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
         for b in self.barriers:
-            if b.pass_index == pass_index and b.resource_id == resource_id and b.is_image_barrier:
+            if b.pass_index == pass_index and b.resource_id == resource_id and b.is_image_barrier and b.qfot_role != RG_QFOT_RELEASE:
                 var sq = VK_QUEUE_FAMILY_IGNORED
                 var dq = VK_QUEUE_FAMILY_IGNORED
-                if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind:
+                if b.cross_queue_handoff and b.src_queue_kind != b.dst_queue_kind and not self.resources[b.resource_id].concurrent_sharing:
                     sq = self._queue_family_for_kind(b.src_queue_kind, gfx_fam, cmp_fam)
                     dq = self._queue_family_for_kind(b.dst_queue_kind, gfx_fam, cmp_fam)
                 var old_l = LAYOUT_UNDEFINED if b.is_aliasing_barrier else final_layout

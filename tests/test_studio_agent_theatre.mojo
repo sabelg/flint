@@ -151,22 +151,22 @@ def test_e2e_acp_mcp_ingest_and_overlays() raises:
         studio.agent_bus, ROLE_GAMEPLAY_CODER, ".", 0.0
     )
     assert_true(aid > 0)
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"studio-e2e-1"}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
-    assert_equal(studio.agent_runtime.acp.state, ACP_READY)
+    assert_equal(studio.agent_runtime.acp_pool[0].client.state, ACP_READY)
 
     assert_true(
         studio.agent_runtime.send_prompt(
             studio.agent_bus, aid, "Add torch and inspect hero orb", now_sec=0.5
         )
     )
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes(
             '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"studio-e2e-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Inspecting hero orb placement"}}}}\n'
             + '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"studio-e2e-1","update":{"sessionUpdate":"plan","entries":[{"content":"Spawn key light","status":"in_progress"},{"content":"Tune material","status":"pending"}]}}}\n'
@@ -221,7 +221,7 @@ def test_e2e_acp_mcp_ingest_and_overlays() raises:
             saw_glass = True
     assert_true(saw_arc and saw_flow and saw_glass)
 
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 
@@ -574,15 +574,15 @@ def _bring_studio_acp_ready(mut studio: FlintStudioState, role: UInt8 = ROLE_SCE
         "flint-studio",
     )
     var aid = studio.agent_runtime.start_acp_headless(studio.agent_bus, role, ".", 0.0)
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-m2-e2e"}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
-    _ = studio.agent_runtime.acp.take_outbound_log()
+    _ = studio.agent_runtime.acp_pool[0].client.take_outbound_log()
     return aid
 
 
@@ -716,7 +716,7 @@ def test_e2e_user_edits_since_and_compose_prompt() raises:
     assert_true(post_prompt_redo[0].find("Redid") >= 0, post_prompt_redo[0])
 
     assets.close()
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 
@@ -768,8 +768,8 @@ def test_e2e_steer_no_agent_and_tx_mark_preservation() raises:
     studio.apply_agent_panel_action(run1)
     var m1 = studio._agent_turn_tx_mark
     assert_equal(m1, studio._next_tx_id)
-    assert_true(studio.agent_runtime.acp.busy())
-    _ = studio.agent_runtime.acp.take_outbound_log()
+    assert_true(studio.agent_runtime.primary_acp_busy())
+    _ = studio.agent_runtime.acp_pool[0].client.take_outbound_log()
 
     # User makes an edit while turn 1 runs
     _ = studio.spawn_entity("UserWall", position=Vec3(0.0, 1.0, 3.0), record_undo=True)
@@ -803,18 +803,18 @@ def test_e2e_steer_no_agent_and_tx_mark_preservation() raises:
     assert_true(studio._agent_turn_tx_mark > m1)
 
     # Feed cancelled response for id=3 -> steered turn stays busy and goes out
-    studio.agent_runtime.acp.feed_bytes(
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     var si = studio.agent_bus.find_session_index(aid)
     assert_true(studio.agent_bus.sessions[si].is_busy())
-    var sent = _joined_log(studio.agent_runtime.acp.take_outbound_log())
+    var sent = _joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log())
     assert_true(sent.find("Steer with edits") >= 0, sent)
     assert_true(sent.find("UserWall") >= 0, sent)
 
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 
@@ -835,7 +835,7 @@ def test_e2e_queued_prompts_ui_poll_and_cancel() raises:
     inp_enter.begin_frame()
     inp_enter.set_key(257, True)
     studio.render_editor_frame(1280, 720, input=inp_enter, dt=Float32(1.0 / 60.0))
-    assert_true(studio.agent_runtime.acp.busy())
+    assert_true(studio.agent_runtime.primary_acp_busy())
 
     # Baseline frame with 0 queued prompts
     studio.render_editor_frame(1280, 720, dt=Float32(1.0 / 60.0))
@@ -929,13 +929,13 @@ def test_e2e_queued_prompts_ui_poll_and_cancel() raises:
     q4.role = ROLE_SCENE_BUILDER
     q4.text = "Auto followup"
     studio.apply_agent_panel_action(q4)
-    _ = studio.agent_runtime.acp.take_outbound_log()
-    studio.agent_runtime.acp.feed_bytes(
+    _ = studio.agent_runtime.acp_pool[0].client.take_outbound_log()
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     assert_equal(studio.agent_runtime.followup_count(), 0)
-    assert_true(_joined_log(studio.agent_runtime.acp.take_outbound_log()).find("Auto followup") >= 0)
+    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Auto followup") >= 0)
 
     # Queue "Cancelled followup" while Turn 2 (id=4) runs, then Cancel -> cleared and never sent
     var q5 = AgentPanelAction(PANEL_ACT_QUEUE_PROMPT)
@@ -951,16 +951,16 @@ def test_e2e_queued_prompts_ui_poll_and_cancel() raises:
     assert_true(studio.agent_runtime.swallow_done >= 1)
     assert_equal(studio.agent_runtime.take_ready_followup(studio.agent_bus)[2], "")
 
-    _ = studio.agent_runtime.acp.take_outbound_log()
-    studio.agent_runtime.acp.feed_bytes(
+    _ = studio.agent_runtime.acp_pool[0].client.take_outbound_log()
+    studio.agent_runtime.acp_pool[0].client.feed_bytes(
         _str_bytes('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}\n')
     )
     studio.poll_agent_runtime(Float32(1.0 / 60.0))
     var si = studio.agent_bus.find_session_index(aid)
     assert_false(studio.agent_bus.sessions[si].is_busy())
-    assert_true(_joined_log(studio.agent_runtime.acp.take_outbound_log()).find("Cancelled followup") < 0)
+    assert_true(_joined_log(studio.agent_runtime.acp_pool[0].client.take_outbound_log()).find("Cancelled followup") < 0)
 
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 
@@ -978,18 +978,18 @@ def test_e2e_empty_run_prompt_with_user_edits_rejected() raises:
     var mark_before = studio._agent_turn_tx_mark
     _ = studio.spawn_entity("UserEditBeforeEmpty", position=Vec3(1.0, 0.0, 0.0), record_undo=True)
     assert_true(len(studio.user_edits_since(mark_before)) > 0)
-    _ = studio.agent_runtime.acp.take_outbound_log()
+    _ = studio.agent_runtime.acp_pool[0].client.take_outbound_log()
 
     var empty_act = AgentPanelAction(PANEL_ACT_RUN_PROMPT)
     empty_act.agent_id = aid
     empty_act.role = ROLE_SCENE_BUILDER
     empty_act.text = ""
     studio.apply_agent_panel_action(empty_act)
-    assert_false(studio.agent_runtime.acp.busy())
-    assert_equal(len(studio.agent_runtime.acp.take_outbound_log()), 0)
+    assert_false(studio.agent_runtime.primary_acp_busy())
+    assert_equal(len(studio.agent_runtime.acp_pool[0].client.take_outbound_log()), 0)
     assert_equal(studio._agent_turn_tx_mark, mark_before)
 
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 
@@ -1083,7 +1083,7 @@ def test_e2e_queued_prompts_oob_remove_and_zero_queued_pixel_invariance() raises
     assert_equal(cnt1, cnt0)
     assert_equal(hash1, hash0)
 
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.acp_pool[0].client.stop()
     studio.shutdown()
 
 

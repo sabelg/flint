@@ -27,13 +27,15 @@ from flint.app import (
 from flint.app.game_runtime import emit_dev_overlays_ui_primitives, pump_dev_overlays_input
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.assets.image import write_png
+from flint.assets.json import parse_json
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
 from flint.audio.plugin import AudioEmitterComponent, AudioListenerComponent, AudioPlugin
 from flint.audio.server import AudioServer, BUS_AMBIENCE
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.devtools.overlays import FlintDevOverlays
+from flint.core.memory import MEM_TAGS, mem_tag_key
+from flint.devtools.overlays import FlintDevOverlays, MemoryPanelSample
 from flint.devtools.tweaks import TweakPanel
 from flint.ecs import (
     Component,
@@ -46,7 +48,7 @@ from flint.ecs import (
 from flint.input.input_map import ACTION_BOOL, InputContext, InputMap
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.platform.kms import on_virtual_console
-from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory
+from flint.platform.os import env_flag, env_value, get_time, make_dirs, parent_directory, read_bytes
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     CameraComponent,
@@ -123,11 +125,13 @@ struct SparkAppState(Resource, Movable):
         self.burst_left = Float32(0.0)
 
 
-def _setup_spark_overlays(mut app: EngineApp, headless_shots: Bool):
+def _setup_spark_overlays(mut app: EngineApp, headless_shots: Bool, sample_path: String) raises:
     var ov = FlintDevOverlays()
     ov.active_backend_name = "TIER0-SIMD"
     ov.show_profiler = True
     ov.show_memory = True
+    if sample_path:
+        ov.memory_sample = _read_memory_sample(sample_path)
     # F6: the live tweak panel. Headless shots never read it, so they stay golden.
     var tw = TweakPanel(path="build/minimal_spark_tweaks.cfg")
     _ = tw.number("camera.distance", 10.5, 4.0, 30.0, 0.25)
@@ -663,12 +667,37 @@ def _populate_spark_scene(mut app: EngineApp, headless_shots: Bool):
     )
 
 
+def _read_memory_sample(path: String) raises -> MemoryPanelSample:
+    var doc = parse_json(read_bytes(path))
+    if not doc.valid:
+        raise Error("Invalid memory sample JSON: " + path)
+    var values = Array[Int, 4](fill=0)
+    var keys = ["live_kib", "peak_kib", "vram_kib", "rss_mib"]
+    for i in range(4):
+        values[i] = doc.integer(doc.object_get(doc.root, keys[i]))
+        if values[i] < 0:
+            raise Error("Invalid memory sample field: " + keys[i])
+    var tags_node = doc.object_get(doc.root, "tags_kib")
+    if tags_node < 0 or doc.nodes[tags_node].kind != 5:
+        raise Error("Expected tags_kib object in memory sample")
+    var tags = Array[Int, MEM_TAGS](fill=0)
+    for tag in range(MEM_TAGS):
+        var node = doc.object_get(tags_node, mem_tag_key(tag))
+        if node >= 0:
+            var kib = doc.integer(node)
+            if kib < 0 or kib > Int.MAX // 1024:
+                raise Error("Invalid memory sample for " + mem_tag_key(tag))
+            tags[tag] = kib * 1024
+    return MemoryPanelSample(values[0], values[1], values[2], values[3], tags^)
+
+
 def main() raises:
     var headless_shots = False
     var headless_smoke = False
     var out_png = String("")
     var sample_tick_us = -1
     var sample_render_us = -1
+    var memory_sample_path = String()
     var args = argv()
     var ai = 1
     while ai < len(args):
@@ -677,6 +706,11 @@ def main() raises:
             headless_shots = True
         elif a == "--headless-smoke":
             headless_smoke = True
+        elif a == "--memory-sample":
+            if ai + 1 >= len(args):
+                raise Error("--memory-sample needs a JSON file")
+            ai += 1
+            memory_sample_path = String(args[ai])
         elif a == "--profiler-sample-us":
             if ai + 2 >= len(args):
                 raise Error("--profiler-sample-us needs tick and render microseconds")
@@ -691,6 +725,8 @@ def main() raises:
         ai += 1
 
     var is_headless_run = headless_shots or headless_smoke
+    if memory_sample_path and not is_headless_run:
+        raise Error("--memory-sample requires a headless capture")
     if sample_tick_us >= 0 and not is_headless_run:
         raise Error("--profiler-sample-us requires a headless capture")
     var target_png = out_png
@@ -725,7 +761,7 @@ def main() raises:
     app.insert_resource[SparkAppState](
         SparkAppState(is_headless_run, target_png, sample_tick_us, sample_render_us)
     )
-    _setup_spark_overlays(app, is_headless_run)
+    _setup_spark_overlays(app, is_headless_run, memory_sample_path)
 
     _ = app.add_system(STAGE_PRE_UPDATE, "spark.pre_resize", _sys_spark_pre_resize, exclusive=True)
     _ = app.add_system(STAGE_UPDATE, "spark.update", _sys_spark_update, exclusive=True)

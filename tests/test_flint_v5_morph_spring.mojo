@@ -540,7 +540,7 @@ def test_gpu_morph_skinning_cel_and_outline():
         ren, False, sk_entry.mesh_entry.first_vertex * 48, v_cnt * 12
     )
     var gpu_prev = _readback_device_local_floats(
-        ren, True, (AAA_SKIN_PREV_POS_BASE + sk_entry.skin_bind_first_slot * 3) * 4, v_cnt * 3
+        ren, True, (ren.skin_layout.prev_pos_base + sk_entry.skin_bind_first_slot * 3) * 4, v_cnt * 3
     )
 
     var id_bones: List[DualQuat] = [DualQuat(), DualQuat()]

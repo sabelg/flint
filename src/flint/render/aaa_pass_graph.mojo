@@ -302,22 +302,24 @@ def build_v6_ssa_aaa_render_graph(
 
     # Dependent Async-Compute pre-lighting wave: VSM page marking (reads VisBuffer + Depth)
     var w_vsm = rg.ssa_write(r_vsm_req, RG_USAGE_COMPUTE_WRITE)
-    var w_vsm_img = rg.ssa_write(r_vsm_img, RG_USAGE_DEPTH_ATT_WRITE)
     var p2 = List[RgResourceAccess]()
     p2.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p2.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p2.append(w_vsm[0].copy())
-    p2.append(w_vsm_img[0].copy())
     _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_ASYNC_COMPUTE)
 
     # Pre-shade lighting preparation passes on Graphics queue
+    # Only the graphics pass rasterizes the atlas. Async compute writes page requests.
+    var v_atlas = rg.ssa_current_version(r_vsm_img)
     var v_sota_sh = rg.ssa_current_version(r_sota_shadow)
     if enable_sota_shadow_gpu:
         var w_sh = rg.ssa_write(r_sota_shadow, RG_USAGE_COMPUTE_WRITE)
         var psh = List[RgResourceAccess]()
         psh.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
         psh.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
-        psh.append(rg.ssa_read(w_vsm_img[1], RG_USAGE_COMPUTE_READ))
+        var w_vsm_img = rg.ssa_write(r_vsm_img, RG_USAGE_DEPTH_ATT_WRITE)
+        psh.append(w_vsm_img[0].copy())
+        v_atlas = w_vsm_img[1]
         psh.append(w_sh[0].copy())
         _ = rg.add_pass_ssa("SotaShadowGpu", psh, RG_QUEUE_GRAPHICS)
         v_sota_sh = w_sh[1]
@@ -362,7 +364,7 @@ def build_v6_ssa_aaa_render_graph(
     p3.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
-    p3.append(rg.ssa_read(w_vsm_img[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(v_atlas, RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_cl[1], RG_USAGE_COMPUTE_READ))
     if enable_sota_shadow_gpu:
         p3.append(rg.ssa_read(v_sota_sh, RG_USAGE_COMPUTE_READ))
@@ -637,7 +639,7 @@ def record_hiz_downsample_pass_rec(
             0,
             UInt32(hiz_img.mip_levels),
             0,
-            UInt32(hiz_img.array_layers),
+            UInt32(hiz_img.layers),
         )
         _ = rec.flush_barriers()
         hiz_img.layout = LAYOUT_GENERAL
@@ -686,7 +688,7 @@ def record_hiz_downsample_pass_rec(
         0,
         UInt32(hiz_img.mip_levels),
         0,
-        UInt32(hiz_img.array_layers),
+        UInt32(hiz_img.layers),
     )
     _ = rec.flush_barriers()
     hiz_img.layout = LAYOUT_SHADER_READ_ONLY

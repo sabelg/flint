@@ -1561,10 +1561,7 @@ def emit_sota_sky_and_clouds_for_ray_spv(
     # 2. Direct `SotaClouds` volume raymarch (sampling live `64^3` base + `32^3` detail + `256^2` weather!)
     var cov_param = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_COVERAGE)))
     s.begin_if(
-        s.logical_and(
-            s.logical_not(is_hdri_bg),
-            s.logical_and(has_cloud_vols, s.logical_and(s.fgt(cov_param, s.float(0.01)), s.fgt(dy, s.float(0.008)))),
-        )
+        s.logical_and(has_cloud_vols, s.logical_and(s.fgt(cov_param, s.float(0.01)), s.fgt(dy, s.float(0.008))))
     )
     var bottom_km = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_BOTTOM)))
     var top_km = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_TOP)))

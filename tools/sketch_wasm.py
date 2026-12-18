@@ -1306,6 +1306,8 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
             *[f"--export-if-defined={sym}" for sym in AUDIO_WORKLET_OPTIONAL_EXPORTS],
             "--fatal-warnings",
             "--strip-debug",
+            # Remove LEB padding left for relocations in the linked worklet.
+            "--compress-relocations",
             f"--allow-undefined-file={work / 'imports'}",
             str(obj),
             "-o",

@@ -12,7 +12,7 @@ from std.ffi import external_call
 from std.memory import Pointer
 from std.sys.defines import is_defined
 from std.sys.info import CompilationTarget
-from flint.wasm_jit.types import WasmJitCtx
+from flint.wasm_jit.types import WasmJitCtx, JIT_MAX_CALL_DEPTH, JIT_VSTACK_SLOTS
 
 
 comptime JitEntryFn = def(Int) thin abi("C") -> UInt32
@@ -123,8 +123,18 @@ struct WasmJitExecMemory(Movable):
         var page_size = _os_page_size()
         var map_len = ((n + page_size - 1) // page_size) * page_size
         comptime if CompilationTarget.is_linux():
+            # On Cortex-X925, recycling a just-unmapped code address can
+            # slow even a warmed loop for the lifetime of the new mapping.
+            # Give each module a fresh, ASLR-randomized, non-fixed hint.
+            # Linux retains placement control on collisions or smaller VA
+            # layouts. Default to normal placement if entropy is unavailable.
+            var hint = Int(0)
+            comptime if CompilationTarget.has_neon():
+                var bits = Int(0)
+                if external_call["getrandom", Int](Int(Pointer(to=bits)), Int(8), UInt32(1)) == 8:
+                    hint = (bits & 0x0000_3FFF_FFFF_0000) | 0x0000_4000_0000_0000
             var addr = external_call["mmap", Int](
-                Int(0),
+                hint,
                 Int64(map_len),
                 _PROT_READ | _PROT_WRITE,
                 _MAP_PRIVATE_ANON_LINUX,
@@ -244,6 +254,46 @@ struct WasmJitExecMemory(Movable):
         return fn_ptr(ctx_addr)
 
 
+@fieldwise_init
+struct RowLimits(Copyable, ImplicitlyCopyable, Movable):
+    """Validated entry and maximum affine extent and fuel for a row reduction."""
+    var function: Int
+    var offset: Int
+    var header_end: Int
+    var row_base: Int
+    var stride: Int
+    var fixed: Int
+    var per_row: Int
+
+    def max_rows(self, size: Int, fuel: Int) -> Int:
+        if size < self.header_end or size < self.row_base or fuel < self.fixed:
+            return -1
+        return min((min(size, 0xFFFF_FFFF) - self.row_base) // self.stride,
+                   (fuel - self.fixed) // self.per_row)
+
+
+struct JitStackBudget(Copyable, Movable):
+    """Upper bound on the stack live across all nested guest calls.
+
+    The prologue checks the whole activation before charging any fuel. If that
+    could fail, use the interpreter from the start so it charges every push
+    up to the true limit. Tail transfers do not retain the outgoing frame.
+    """
+    var retained: Int
+    var activation: Int
+
+    def __init__(out self):
+        self.retained = 0
+        self.activation = 0
+
+    def account(mut self, retained: Int, params: Int, depth: Int):
+        self.retained = max(self.retained, retained)
+        self.activation = max(self.activation, params + depth + 4)
+
+    def fits(self) -> Bool:
+        return self.retained * (JIT_MAX_CALL_DEPTH - 1) + self.activation <= JIT_VSTACK_SLOTS
+
+
 struct WasmJitCompiledModule(Copyable, Movable):
     """Compiled native Wasm module artifact holding emitted machine bytes, per-function entry offsets,
     and a copy-safe lazy W^X executable mapping (copies re-seal cleanly without ever double-unmapping)."""
@@ -253,6 +303,13 @@ struct WasmJitCompiledModule(Copyable, Movable):
     var code_bytes: List[UInt8]
     var trampoline_offset: Int          # Byte offset of `jit_invoke_export(ctx)` dispatcher
     var func_entry_offsets: List[Int]   # Byte offset per defined function (-1 = fallback to interpreter)
+    # Optional read-only ARM64 entries. Normal function offsets are never
+    # redirected, including for calls from compiled Wasm.
+    var leaf_offsets: List[Int]
+    var pair_offsets: List[Int]
+    var pair_cooldown: List[UInt8]
+    var row_limits: List[RowLimits]
+    var stack_budget: JitStackBudget
     var compiled_func_count: Int
     var fallback_func_count: Int
     var canonical_func_types: List[Int64]
@@ -266,6 +323,11 @@ struct WasmJitCompiledModule(Copyable, Movable):
         self.code_bytes = List[UInt8]()
         self.trampoline_offset = -1
         self.func_entry_offsets = List[Int]()
+        self.leaf_offsets = List[Int]()
+        self.pair_offsets = List[Int]()
+        self.pair_cooldown = List[UInt8]()
+        self.row_limits = List[RowLimits]()
+        self.stack_budget = JitStackBudget()
         self.compiled_func_count = 0
         self.fallback_func_count = 0
         self.canonical_func_types = List[Int64]()
@@ -281,6 +343,11 @@ struct WasmJitCompiledModule(Copyable, Movable):
         self.code_bytes = copy.code_bytes.copy()
         self.trampoline_offset = copy.trampoline_offset
         self.func_entry_offsets = copy.func_entry_offsets.copy()
+        self.leaf_offsets = copy.leaf_offsets.copy()
+        self.pair_offsets = copy.pair_offsets.copy()
+        self.pair_cooldown = List[UInt8](length=len(self.pair_offsets), fill=0)
+        self.row_limits = copy.row_limits.copy()
+        self.stack_budget = copy.stack_budget.copy()
         self.compiled_func_count = copy.compiled_func_count
         self.fallback_func_count = copy.fallback_func_count
         self.canonical_func_types = copy.canonical_func_types.copy()
@@ -308,6 +375,7 @@ struct WasmJitCompiledModule(Copyable, Movable):
             return True
         if (
             not self.valid
+            or not self.stack_budget.fits()
             or len(self.code_bytes) == 0
             or self.arch != current_jit_arch()
             or self.win64_abi != is_win64_jit_target()

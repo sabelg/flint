@@ -132,21 +132,22 @@ def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
     rt.configure_agent(AgentChoice("fake-acp", "Fake", AGENT_SOURCE_ENV), "/tmp/proj", "", "flint-studio")
     assert_true(rt.agent_configured())
     # The agent is still connecting (as just after Studio starts it): the prompt waits.
-    rt.acp.start_headless("/tmp/proj", 0.0)
-    _ = rt.acp.take_outbound_log()
+    _ = rt._ensure_interactive_slot()
+    rt.acp_pool[0].client.start_headless("/tmp/proj", 0.0)
+    _ = rt.acp_pool[0].client.take_outbound_log()
     _ = bus.begin_turn(aid, "Add a jump", List[UInt8](), 0, 0.1)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "Add a jump", toasts, 0.1), 0)
     assert_equal(rt.pending_prompt, "Add a jump")
     rt.poll_runtime(bus, drawer, toasts, 0.2, Float32(0.016))
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/prompt") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt") < 0)
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.3, Float32(0.016))
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.4, Float32(0.016))
-    assert_equal(rt.acp.state, ACP_READY)
+    assert_equal(rt.acp_pool[0].client.state, ACP_READY)
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
-    var sent = _joined(rt.acp.take_outbound_log())
+    var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
     assert_true(sent.find("session/prompt") >= 0, sent)
     assert_true(sent.find("Add a jump") >= 0, sent)
     assert_true(sent.find("Gameplay Coder") >= 0, "the first prompt carries the role brief: " + sent)
@@ -154,12 +155,12 @@ def test_prompt_waits_for_the_agent_then_carries_the_brief() raises:
     assert_equal(rt.pending_prompt, "")
 
     # The turn ends; the next prompt in the same session goes straight out, without the brief.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
-    assert_false(rt.acp.busy())
+    assert_false(rt.primary_acp_busy())
     _ = bus.begin_turn(aid, "Make it higher", List[UInt8](), 0, 0.7)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "Make it higher", toasts, 0.7), 1)
-    sent = _joined(rt.acp.take_outbound_log())
+    sent = _joined(rt.acp_pool[0].client.take_outbound_log())
     assert_true(sent.find("Make it higher") >= 0, sent)
     assert_true(sent.find("Gameplay Coder") < 0, sent)
 
@@ -210,13 +211,14 @@ def test_preamble_names_the_tools() raises:
 
 def _ready_runtime(mut rt: StudioAgentRuntime, mut bus: AgentTelemetryBus, mut drawer: CodeDrawer, mut toasts: ToastManager) raises:
     rt.configure_agent(AgentChoice("fake-acp", "Fake", AGENT_SOURCE_ENV), "/tmp/proj", "", "flint-studio")
-    rt.acp.start_headless("/tmp/proj", 0.0)
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    _ = rt._ensure_interactive_slot()
+    rt.acp_pool[0].client.start_headless("/tmp/proj", 0.0)
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.1, Float32(0.016))
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-steer"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-steer"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.2, Float32(0.016))
-    assert_equal(rt.acp.state, ACP_READY)
-    _ = rt.acp.take_outbound_log()
+    assert_equal(rt.acp_pool[0].client.state, ACP_READY)
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
 
 def test_steer_redirects_a_running_turn() raises:
@@ -228,24 +230,24 @@ def test_steer_redirects_a_running_turn() raises:
     var aid = bus.create_session(ROLE_SCENE_BUILDER, "", 0)
     _ = bus.begin_turn(aid, "Build a castle", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Build a castle", toasts, 0.3), 1)
-    assert_true(rt.acp.busy())
-    _ = rt.acp.take_outbound_log()
+    assert_true(rt.primary_acp_busy())
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     # Steer: the turn is cancelled and closed; the new prompt waits for the agent to wind down.
     rt.steer_cancel(bus, aid, 0.4)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
     _ = bus.begin_turn(aid, "Make it a tower", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Make it a tower", toasts, 0.4, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Make it a tower")
 
     # The agent answers the cancelled prompt: that end is swallowed (it must not close the new
     # turn), and the steer goes out.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
-    var sent = _joined(rt.acp.take_outbound_log())
+    var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
     assert_true(sent.find("Make it a tower") >= 0, sent)
     var si = bus.find_session_index(aid)
     assert_true(bus.sessions[si].is_busy(), "the steered turn stays open")
@@ -265,7 +267,7 @@ def test_queued_followups_run_after_the_turn() raises:
     assert_equal(rt.followup_count(), 2)
     # Nothing comes out while the turn runs.
     assert_equal(rt.take_ready_followup(bus)[2], "")
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.4, Float32(0.016))
     var next = rt.take_ready_followup(bus)
     assert_equal(next[2], "Then add a double jump")
@@ -280,7 +282,7 @@ def test_cancel_while_connecting_clears_pending_prompt() raises:
     var toasts = ToastManager()
     rt.configure_agent(AgentChoice("fake-acp", "Fake", AGENT_SOURCE_ENV), "/tmp/proj", "", "flint-studio")
     var aid = rt.start_acp_headless(bus, ROLE_SCENE_BUILDER, "/tmp/proj", 0.0)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
     _ = bus.begin_turn(aid, "Build a tower", List[UInt8](), 0, 0.1)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Build a tower", toasts, 0.1), 0)
     assert_equal(rt.pending_prompt, "Build a tower")
@@ -292,12 +294,12 @@ def test_cancel_while_connecting_clears_pending_prompt() raises:
     assert_false(bus.sessions[si].is_busy())
 
     # Complete handshake -> cancelled pending_prompt must never be sent.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.3, Float32(0.016))
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-conn-cancel"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-conn-cancel"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.4, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/prompt") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/prompt") < 0)
 
 
 def test_cancel_clears_followups_and_swallows_stale_done() raises:
@@ -309,14 +311,14 @@ def test_cancel_clears_followups_and_swallows_stale_done() raises:
     var aid = bus.create_session(ROLE_SCENE_BUILDER, "", 0)
     _ = bus.begin_turn(aid, "First", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "First", toasts, 0.3), 1)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.queue_followup(aid, ROLE_SCENE_BUILDER, "Followup A")
     rt.queue_followup(aid, ROLE_SCENE_BUILDER, "Followup B")
     assert_equal(rt.followup_count(), 2)
 
     rt.cancel_active_turn(bus, aid, 0.4)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.followup_count(), 0)
     assert_equal(rt.take_ready_followup(bus)[2], "")
@@ -324,11 +326,11 @@ def test_cancel_clears_followups_and_swallows_stale_done() raises:
     assert_false(bus.sessions[si].is_busy())
 
     # Stale cancelled response arrives -> swallowed cleanly, nothing queued runs.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.take_ready_followup(bus)[2], "")
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Followup") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Followup") < 0)
 
 
 def test_cancel_then_immediate_reprompt_while_busy() raises:
@@ -340,11 +342,11 @@ def test_cancel_then_immediate_reprompt_while_busy() raises:
     var aid = bus.create_session(ROLE_SCENE_BUILDER, "", 0)
     _ = bus.begin_turn(aid, "Old", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Old", toasts, 0.3), 1)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.cancel_active_turn(bus, aid, 0.4)
     assert_equal(rt.swallow_done, 1)
-    assert_true(rt.acp.busy())
+    assert_true(rt.primary_acp_busy())
 
     # Immediate re-prompt with queue_if_busy=False while cancelled turn is still winding down.
     _ = bus.begin_turn(aid, "Fresh", List[UInt8](), 0, 0.45)
@@ -352,17 +354,17 @@ def test_cancel_then_immediate_reprompt_while_busy() raises:
     assert_equal(rt.pending_prompt, "Fresh")
 
     # Stale cancelled result for id=3 arrives -> swallow_done drops to 0 and "Fresh" sends as id=4.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
-    var sent = _joined(rt.acp.take_outbound_log())
+    var sent = _joined(rt.acp_pool[0].client.take_outbound_log())
     assert_true(sent.find("Fresh") >= 0, sent)
     var si = bus.find_session_index(aid)
     assert_true(bus.sessions[si].is_busy(), "fresh turn stays busy after stale cancel")
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.7, Float32(0.016))
     assert_false(bus.sessions[si].is_busy())
 
@@ -379,7 +381,7 @@ def test_cancel_followed_by_ae_error_clears_swallow_done() raises:
     rt.cancel_active_turn(bus, aid, 0.4)
     assert_equal(rt.swallow_done, 1)
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"aborted"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"aborted"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     var si = bus.find_session_index(aid)
@@ -388,7 +390,7 @@ def test_cancel_followed_by_ae_error_clears_swallow_done() raises:
     _ = bus.begin_turn(aid, "T2", List[UInt8](), 0, 0.6)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "T2", toasts, 0.6), 1)
     assert_true(bus.sessions[si].is_busy())
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.7, Float32(0.016))
     assert_false(bus.sessions[si].is_busy())
 
@@ -407,7 +409,7 @@ def test_cancel_mismatched_agent_preserves_other_agent() raises:
     rt.queue_followup(aid2, ROLE_GAMEPLAY_CODER, "Drop aid2")
 
     rt.cancel_active_turn(bus, aid2, 0.4)
-    assert_true(rt.acp.busy())
+    assert_true(rt.primary_acp_busy())
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.followup_count(), 1)
     assert_equal(rt.followup_agents[0], aid1)
@@ -506,13 +508,13 @@ def test_steer_then_cancel_then_fresh_turn_closes_cleanly() raises:
 
     _ = bus.begin_turn(aid, "Turn 1", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Turn 1", toasts, 0.3), 1)
-    assert_true(rt.acp.busy())
-    _ = rt.acp.take_outbound_log()
+    assert_true(rt.primary_acp_busy())
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     # Steer while id=3 is active -> swallow_done becomes 1, Steer1 waits in pending_prompt.
     rt.steer_cancel(bus, aid, 0.4)
     assert_equal(rt.swallow_done, 1)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
     _ = bus.begin_turn(aid, "Steer 1", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Steer 1", toasts, 0.4, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Steer 1")
@@ -522,24 +524,24 @@ def test_steer_then_cancel_then_fresh_turn_closes_cleanly() raises:
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.pending_prompt, "")
     assert_false(bus.sessions[si].is_busy())
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") < 0)
 
     # Cancelled response for id=3 arrives -> swallow_done drops to 0.
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
-    assert_false(rt.acp.busy())
+    assert_false(rt.primary_acp_busy())
     assert_false(bus.sessions[si].is_busy())
 
     # Fresh turn id=4 runs and closes cleanly on end_turn.
     _ = bus.begin_turn(aid, "Fresh Turn", List[UInt8](), 0, 0.6)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Fresh Turn", toasts, 0.6), 1)
-    assert_true(rt.acp.busy())
+    assert_true(rt.primary_acp_busy())
     assert_true(bus.sessions[si].is_busy())
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.7, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
-    assert_false(rt.acp.busy())
+    assert_false(rt.primary_acp_busy())
     assert_false(bus.sessions[si].is_busy())
 
 
@@ -555,30 +557,30 @@ def test_repeated_steer_and_cancel_reprompt_cancel_keep_swallow_done_at_one() ra
 
     _ = bus.begin_turn(aid, "Base", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Base", toasts, 0.3), 1)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.steer_cancel(bus, aid, 0.4)
     assert_equal(rt.swallow_done, 1)
     _ = bus.begin_turn(aid, "Steer A", List[UInt8](), 0, 0.4)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Steer A", toasts, 0.4, queue_if_busy=True), 0)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.steer_cancel(bus, aid, 0.45)
     assert_equal(rt.swallow_done, 1)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") < 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") < 0)
     _ = bus.begin_turn(aid, "Steer B", List[UInt8](), 0, 0.45)
     assert_equal(rt.submit_prompt(bus, aid, ROLE_SCENE_BUILDER, "Steer B", toasts, 0.45, queue_if_busy=True), 0)
     assert_equal(rt.pending_prompt, "Steer B")
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.5, Float32(0.016))
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
     assert_equal(rt.pending_prompt, "")
-    assert_true(_joined(rt.acp.take_outbound_log()).find("Steer B") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("Steer B") >= 0)
     assert_true(bus.sessions[si].is_busy())
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.7, Float32(0.016))
     assert_false(bus.sessions[si].is_busy())
 
@@ -605,15 +607,15 @@ def test_repeated_steer_and_cancel_reprompt_cancel_keep_swallow_done_at_one() ra
     assert_equal(rt2.pending_prompt, "")
     assert_false(bus2.sessions[si2].is_busy())
 
-    rt2.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt2.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt2.poll_runtime(bus2, drawer2, toasts2, 0.5, Float32(0.016))
     assert_equal(rt2.swallow_done, 0)
-    assert_false(rt2.acp.busy())
+    assert_false(rt2.primary_acp_busy())
 
     _ = bus2.begin_turn(aid2, "T3", List[UInt8](), 0, 0.6)
     assert_equal(rt2.submit_prompt(bus2, aid2, ROLE_SCENE_BUILDER, "T3", toasts2, 0.6), 1)
     assert_true(bus2.sessions[si2].is_busy())
-    rt2.acp.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
+    rt2.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}\n')
     rt2.poll_runtime(bus2, drawer2, toasts2, 0.7, Float32(0.016))
     assert_false(bus2.sessions[si2].is_busy())
 
@@ -638,10 +640,10 @@ def test_cancel_wildcard_zero_cancels_acp_demo_queues_and_all_busy_sessions() ra
     rt.demo.active = True
     rt.demo.scene_agent_id = aid1
     rt.demo.coder_agent_id = aid2
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     rt.cancel_active_turn(bus, UInt32(0), 0.5)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
     assert_equal(rt.swallow_done, 1)
     assert_equal(rt.pending_prompt, "")
     assert_equal(rt.followup_count(), 0)
@@ -649,10 +651,10 @@ def test_cancel_wildcard_zero_cancels_acp_demo_queues_and_all_busy_sessions() ra
     assert_false(bus.sessions[s1].is_busy())
     assert_false(bus.sessions[s2].is_busy())
 
-    rt.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt.poll_runtime(bus, drawer, toasts, 0.6, Float32(0.016))
     assert_equal(rt.swallow_done, 0)
-    assert_false(rt.acp.busy())
+    assert_false(rt.primary_acp_busy())
 
 
 def test_busy_rejected_submit_preserves_acp_agent_id_and_pending_prompt() raises:
@@ -669,18 +671,19 @@ def test_busy_rejected_submit_preserves_acp_agent_id_and_pending_prompt() raises
     _ = bus.begin_turn(aid1, "A1 active", List[UInt8](), 0, 0.3)
     assert_equal(rt.submit_prompt(bus, aid1, ROLE_SCENE_BUILDER, "A1 active", toasts, 0.3), 1)
     assert_equal(rt.acp_agent_id, aid1)
-    _ = rt.acp.take_outbound_log()
+    _ = rt.acp_pool[0].client.take_outbound_log()
 
     # Busy-rejected prompt from aid2 must NOT clobber acp_agent_id.
     _ = bus.begin_turn(aid2, "A2 rejected", List[UInt8](), 0, 0.35)
     assert_equal(rt.submit_prompt(bus, aid2, ROLE_GAMEPLAY_CODER, "A2 rejected", toasts, 0.35, queue_if_busy=False), -1)
     assert_equal(rt.acp_agent_id, aid1)
+    assert_equal(rt.acp_pool[0].agent_id, aid1)
     assert_false(bus.sessions[s2].is_busy())
     assert_true(bus.sessions[s1].is_busy())
 
     # Because acp_agent_id stayed aid1, cancelling aid1 cancels ACP cleanly.
     rt.cancel_active_turn(bus, aid1, 0.4)
-    assert_true(_joined(rt.acp.take_outbound_log()).find("session/cancel") >= 0)
+    assert_true(_joined(rt.acp_pool[0].client.take_outbound_log()).find("session/cancel") >= 0)
     assert_equal(rt.swallow_done, 1)
 
     # First non-steering reprompt while swallow_done > 0 fills pending_prompt; second returns -1 without overwriting.
@@ -693,6 +696,7 @@ def test_busy_rejected_submit_preserves_acp_agent_id_and_pending_prompt() raises
     assert_equal(rt.submit_prompt(bus, aid2, ROLE_GAMEPLAY_CODER, "Second reprompt", toasts, 0.5, queue_if_busy=False), -1)
     assert_equal(rt.pending_prompt, "First reprompt")
     assert_equal(rt.acp_agent_id, aid1)
+    assert_equal(rt.acp_pool[0].agent_id, aid1)
     assert_false(bus.sessions[s2].is_busy())
 
 
@@ -711,7 +715,7 @@ def test_swallowed_done_and_error_drop_answered_acp_approvals() raises:
     rt1.cancel_active_turn(bus1, aid1, 0.4)
     assert_equal(rt1.swallow_done, 1)
 
-    rt1.acp.feed_text(
+    rt1.acp_pool[0].client.feed_text(
         '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"sessionId":"s-steer","toolCall":{"toolCallId":"tc-1","title":"Edit file","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
         '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n'
     )
@@ -736,7 +740,7 @@ def test_swallowed_done_and_error_drop_answered_acp_approvals() raises:
     rt2.cancel_active_turn(bus2, aid2, 0.4)
     assert_equal(rt2.swallow_done, 1)
 
-    rt2.acp.feed_text(
+    rt2.acp_pool[0].client.feed_text(
         '{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{"sessionId":"s-steer","toolCall":{"toolCallId":"tc-2","title":"Edit file 2","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
         '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"aborted"}}\n'
     )
@@ -755,9 +759,9 @@ def test_two_normal_submits_while_connecting_preserves_first_prompt() raises:
     rt.agent_label = String("MockAgent")
     rt.acp_command = String("mock-acp")
     var aid1 = rt.start_acp_headless(bus, ROLE_SCENE_BUILDER, ".", 0.0)
-    assert_equal(rt.acp.state, ACP_STARTING)
-    assert_true(rt.acp.active())
-    assert_false(rt.acp.busy())
+    assert_equal(rt.acp_pool[0].client.state, ACP_STARTING)
+    assert_true(rt.primary_acp_active())
+    assert_false(rt.primary_acp_busy())
     var s1 = bus.find_session_index(aid1)
 
     _ = bus.begin_turn(aid1, "First connecting", List[UInt8](), 0, 0.1)
@@ -792,7 +796,7 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
     _ = bus1.begin_turn(aid1, "Steer1", List[UInt8](), 0, 0.3)
     assert_equal(rt1.submit_prompt(bus1, aid1, ROLE_SCENE_BUILDER, "Steer1", toasts1, 0.3, queue_if_busy=True), 0)
 
-    rt1.acp.feed_text(
+    rt1.acp_pool[0].client.feed_text(
         '{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{"sessionId":"s-steer","toolCall":{"toolCallId":"tc-1","title":"Edit file","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
     )
     rt1.poll_runtime(bus1, drawer1, toasts1, 0.4, Float32(0.016))
@@ -800,11 +804,11 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
     assert_false(bus1.sessions[s1].active_callout.startswith("Approve: "))
     assert_equal(bus1.pending_approval_count(), 0)
 
-    rt1.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt1.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt1.poll_runtime(bus1, drawer1, toasts1, 0.5, Float32(0.016))
     assert_equal(rt1.swallow_done, 0)
     assert_equal(bus1.pending_approval_count(), 0)
-    assert_true(rt1.acp.busy())
+    assert_true(rt1.primary_acp_busy())
     assert_false(bus1.sessions[s1].active_callout.startswith("Approve: "))
 
     # Subcase B: cancel_active_turn -> Poll 1 AE_FILE_PROPOSAL -> Poll 2 AE_DONE(cancelled)
@@ -819,7 +823,7 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
     rt2.cancel_active_turn(bus2, aid2, 0.3)
     assert_equal(rt2.swallow_done, 1)
 
-    rt2.acp.feed_text(
+    rt2.acp_pool[0].client.feed_text(
         '{"jsonrpc":"2.0","id":902,"method":"fs/write_text_file","params":{"sessionId":"s-steer","path":"src/main.mojo","content":"print(1)\\n"}}\n'
     )
     rt2.poll_runtime(bus2, drawer2, toasts2, 0.4, Float32(0.016))
@@ -827,7 +831,7 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
         assert_false(drawer2.tabs[ti].has_proposal)
     assert_equal(bus2.pending_approval_count(), 0)
 
-    rt2.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt2.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt2.poll_runtime(bus2, drawer2, toasts2, 0.5, Float32(0.016))
     assert_equal(rt2.swallow_done, 0)
     assert_equal(bus2.pending_approval_count(), 0)
@@ -843,7 +847,7 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
     _ = bus3.begin_turn(ca1, "CA1", List[UInt8](), 0, 0.2)
     assert_equal(rt3.submit_prompt(bus3, ca1, ROLE_SCENE_BUILDER, "CA1", toasts3, 0.2), 1)
     rt3.cancel_active_turn(bus3, ca1, 0.3)
-    rt3.acp.feed_text(
+    rt3.acp_pool[0].client.feed_text(
         '{"jsonrpc":"2.0","id":903,"method":"session/request_permission","params":{"sessionId":"s-steer","toolCall":{"toolCallId":"tc-3","title":"Edit file 3","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
     )
     rt3.poll_runtime(bus3, drawer3, toasts3, 0.35, Float32(0.016))
@@ -853,7 +857,7 @@ def test_interim_permission_and_proposal_during_swallow_done() raises:
     assert_equal(rt3.submit_prompt(bus3, ca2, ROLE_GAMEPLAY_CODER, "CA2 reprompt", toasts3, 0.4), 0)
     assert_equal(rt3.acp_agent_id, ca2)
 
-    rt3.acp.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
+    rt3.acp_pool[0].client.feed_text('{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}\n')
     rt3.poll_runtime(bus3, drawer3, toasts3, 0.5, Float32(0.016))
     assert_equal(bus3.pending_approval_count(), 0)
     assert_equal(rt3.swallow_done, 0)

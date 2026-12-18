@@ -41,6 +41,36 @@ import gen_sketch_bridge
 
 
 class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_package_import_root_matches_shell(self):
+        with tempfile.TemporaryDirectory(prefix="flint-pkg-root-") as tmp:
+            root = Path(tmp)
+            pkgs = root / "build" / "pkgs"
+            (pkgs / "flint").mkdir(parents=True)
+
+            def check(expected, enabled="1"):
+                env = dict(os.environ, FLINT_USE_MOJOPKG=enabled, FLINT_LIB_ONLY="1")
+                shell = subprocess.check_output(
+                    ["bash", "-c", 'source "$1"; ROOT="$2"; _flint_effective_use_mojopkg',
+                     "pkg-test", str(TOOLS / "flint.sh"), str(root)],
+                    text=True, env=env,
+                )
+                self.assertEqual(shell, expected)
+                self.assertIn(f"mojopkg={expected}", flint_cli._compute_opt_tag("-O3", env, root))
+
+            (pkgs / "unrelated.mojoc").write_bytes(b"other")
+            for layer in ("core", "assets", "physics", "audio", "render", "studio"):
+                (pkgs / "flint" / f"{layer}.mojoc").write_bytes(b"layer")
+            check("0")
+            (pkgs / "flint.mojoc").touch()
+            check("0")
+            (pkgs / "flint.mojoc").write_bytes(b"root")
+            check("1")
+            check("0", enabled="0")
+            (pkgs / "flint.mojoc").rename(pkgs / "flint.mojopkg")
+            check("1")
+            (pkgs / "flint" / "__init__.mojo").touch()
+            check("0")
+
     def test_transitive_freshness_ignores_unrelated_src_edits(self):
         with tempfile.TemporaryDirectory(prefix="flint-ig-test-") as tmp:
             base = Path(tmp)
@@ -2756,6 +2786,22 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
             os.chmod(fake_mojo, 0o755)
             out_bin = fake_root / "build" / "sample_bin"
             inc_env = dict(os.environ, FLINT_USE_MOJOPKG="1", FLINT_NAIVE_FRESHNESS="1")
+            pkgs = fake_root / "build" / "pkgs"
+            marker = pkgs / "flint" / "__init__.mojo"
+            marker.touch()
+            ok_src, _, err_src, _ = flint_cli._compile_mojo_incremental(
+                str(fake_mojo), sample_src, out_bin, "-O1", inc_env, 0.0, 0.0, force_build=True, root=fake_root
+            )
+            self.assertTrue(ok_src, err_src)
+            src_args = arg_log.read_text(encoding="utf-8").splitlines()
+            self.assertFalse(any(Path(arg).parts[-2:] == ("build", "pkgs") for arg in src_args))
+            self.assertIn("mojopkg=0", Path(f"{out_bin}.opt").read_text(encoding="utf-8"))
+            (pkgs / "flint.mojoc").write_bytes(b"MOJOC")
+            self.assertFalse(flint_cli._has_mojopkg_cache(fake_root))
+            marker.unlink()
+            (pkgs / "flint.mojoc").write_bytes(b"")
+            self.assertFalse(flint_cli._has_mojopkg_cache(fake_root))
+            (pkgs / "flint.mojoc").write_bytes(b"MOJOC")
             ok_b, cached_b, err_b, _ = flint_cli._compile_mojo_incremental(
                 str(fake_mojo), sample_src, out_bin, "-O1", inc_env, 0.0, 0.0, force_build=True, root=fake_root
             )
@@ -2796,6 +2842,24 @@ class TestFlintV20BFailClosedPackagingMultiFileKitsAndFuzzSeeds(unittest.TestCas
         flint_sh = (TOOLS / "flint.sh").read_text(encoding="utf-8")
         self.assertIn('inc_args+=("-I" "${ROOT}/build/pkgs")', flint_sh)
         self.assertIn('FLINT_USE_MOJOPKG="$use_mojopkg" compute_opt_tag', flint_sh)
+
+
+class TestStudioGate(unittest.TestCase):
+    def test_failed_suite_preserves_status_and_cleans_up_in_conditional(self):
+        with tempfile.TemporaryDirectory(prefix="flint-studio-gate-") as tmp:
+            suite = Path(tmp) / "test_failure"
+            suite.write_text('#!/bin/sh\ntest -d "$XDG_STATE_HOME" || exit 42\nexit 37\n')
+            suite.chmod(0o700)
+            # A conditional suppresses Bash errexit throughout the function.
+            proc = subprocess.run(
+                ["bash", "-c", 'source tools/flint.sh; run_studio_suite_bin "$1" || exit $?', "test", str(suite)],
+                cwd=ROOT,
+                env=dict(os.environ, FLINT_LIB_ONLY="1", MOJO=sys.executable, TMPDIR=tmp),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 37, proc.stdout + proc.stderr)
+            self.assertEqual(list(Path(tmp).glob("flint-studio-test-state.*")), [])
 
 
 class TestFlintV34CrossOsCiAndMobileScaffolds(unittest.TestCase):

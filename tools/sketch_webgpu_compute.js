@@ -487,7 +487,7 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
 
   // 64K particle buffers (48 B per particle -> 3 MiB @ 65,536 particles)
   const particleParamsBuf = device.createBuffer({ size: 64, usage: BU.UNIFORM | BU.COPY_DST });
-  const particleBuf = device.createBuffer({ size: maxParticles * 48, usage: BU.STORAGE | BU.COPY_DST });
+  const particleBuf = device.createBuffer({ size: maxParticles * 48, usage: BU.STORAGE | BU.COPY_DST | BU.COPY_SRC });
 
   // Skinning buffers (LBS mat4 + DQS dual-quat palette)
   const skinParamsBuf = device.createBuffer({ size: 16, usage: BU.UNIFORM | BU.COPY_DST });
@@ -727,9 +727,32 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
     return { workgroups: wg, count, buffer: particleBuf };
   }
 
+  const owned = new Set();
+  let restCount = 0;
+  function uploadSkinRest(vertices) {
+    if (!ArrayBuffer.isView(vertices) || !vertices.byteLength || vertices.byteLength % 64 ||
+        vertices.byteLength > 64 * maxSkinVerts) throw RangeError("Invalid packed rest vertices");
+    device.queue.writeBuffer(skinRestBuf, 0, vertices);
+    restCount = vertices.byteLength / 64;
+  }
+  async function createAnimationClip(config) {
+    const clip = await createFlintGpuClip(device, skinBoneMatBuf, config);
+    owned.add(clip);
+    return clip;
+  }
+  async function createSurface(config) {
+    const surface = await createFlintGpuSurface(device, config);
+    owned.add(surface);
+    return surface;
+  }
   function dispatchSkinning(encoder, optsS = {}) {
-    const vertexCount = Math.min(maxSkinVerts, Math.max(0, optsS.vertexCount ?? 512));
-    const boneCount = Math.min(maxBones, Math.max(1, optsS.boneCount ?? 32));
+    const clip = optsS.clip;
+    if (clip && (!owned.has(clip) || clip.palette !== skinBoneMatBuf || !restCount ||
+        optsS.boneMatrices || optsS.boneDualQuats || optsS.mode === "dqs" || optsS.mode === FLINT_SKIN_MODE_DQS ||
+        (optsS.vertexCount ?? restCount) > restCount)) throw Error("Clip requires this engine's LBS mesh");
+    if (clip) clip.encode(encoder, optsS.time ?? 0);
+    const vertexCount = Math.min(maxSkinVerts, Math.max(0, optsS.vertexCount ?? (restCount || 512)));
+    const boneCount = Math.min(maxBones, Math.max(1, clip?.bones ?? optsS.boneCount ?? 32));
     const mode = optsS.mode === "dqs" || optsS.mode === FLINT_SKIN_MODE_DQS ? FLINT_SKIN_MODE_DQS : FLINT_SKIN_MODE_LBS;
     if (optsS.boneMatrices) {
       device.queue.writeBuffer(skinBoneMatBuf, 0, optsS.boneMatrices);
@@ -798,7 +821,8 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       u32[11] = passStages[pIdx][2];
     }
     // Single queue write before encoding any compute passes (zero per-pass overwrite race).
-    device.queue.writeBuffer(splatSortParamsBuf, 0, allParams);
+    if(optsG.stageWords)optsG.stageWords(splatSortParamsBuf,0,new Uint32Array(allParams.buffer),0,paramsBytes/4);
+    else device.queue.writeBuffer(splatSortParamsBuf, 0, allParams);
 
     const layout0 = splatSortBindGroupLayout || splatSortPipeline.getBindGroupLayout(0);
     const wg = Math.ceil(paddedN / 64);
@@ -827,16 +851,6 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
         };
         stats.splatSortBindGroupCreates += 1;
       }
-      for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
-        const byteOff = pIdx * splatParamAlign;
-        const cPass = encoder.beginComputePass({
-          label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
-        });
-        cPass.setPipeline(splatSortPipeline);
-        cPass.setBindGroup(0, cachedSplatSortBg, [byteOff]);
-        cPass.dispatchWorkgroups(wg);
-        cPass.end();
-      }
     } else {
       if (buffersChanged || cachedStaticSplatSortPasses !== totalPasses) {
         cachedStaticSplatSortBgs = new Array(totalPasses);
@@ -861,28 +875,37 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
         };
         cachedStaticSplatSortPasses = totalPasses;
       }
-      for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
-        const cPass = encoder.beginComputePass({
-          label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
-        });
-        cPass.setPipeline(splatSortPipeline);
-        cPass.setBindGroup(0, cachedStaticSplatSortBgs[pIdx]);
-        cPass.dispatchWorkgroups(wg);
-        cPass.end();
-      }
     }
+    // Only the pass boundary changes. Key generation and each bitonic
+    // stage remain separate, ordered dispatches with distinct parameters.
+    const chain = optsG.groupSplatSort !== false ? encoder.beginComputePass({label:"sortChain"}) : null;
+    if (chain) chain.setPipeline(splatSortPipeline);
+    for (let pIdx = 0; pIdx < totalPasses; pIdx++) {
+      const cPass = chain || encoder.beginComputePass({
+        label: pIdx === 0 ? "flint-3dgs-sort-keys" : "flint-3dgs-sort-bitonic",
+      });
+      if (!chain) cPass.setPipeline(splatSortPipeline);
+      if (splatSortUsesDynamicOffset) cPass.setBindGroup(0, cachedSplatSortBg, [pIdx * splatParamAlign]);
+      else cPass.setBindGroup(0, cachedStaticSplatSortBgs[pIdx]);
+      cPass.dispatchWorkgroups(wg);
+      if (!chain) cPass.end();
+    }
+    chain?.end();
     stats.splatSortDispatches += 1;
     return {
       workgroups: wg,
       count,
       paddedN,
       passes: totalPasses,
+      computePasses: chain ? 1 : totalPasses,
       uniformStride: splatParamAlign,
       dynamicOffset: splatSortUsesDynamicOffset,
     };
   }
 
   function dispose() {
+    for (const resource of owned) resource.destroy();
+    owned.clear();
     for (const b of [
       foliageParamsBuf, foliageSrcBuf, foliageVisBuf, foliageIndirectBuf,
       particleParamsBuf, particleBuf,
@@ -906,10 +929,14 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
       maxFoliage,
       maxSkinVerts,
     },
+    createSurface,
+    createAnimationClip,
+    uploadSkinRest,
     uploadPcgWorldToGpu,
     dispatchFoliage,
     dispatchParticles64K,
     dispatchSkinning,
+    stagedSplatSort: true,
     dispatchSplatSort,
     getGpuBuffers: () => ({
       foliageIndirectBuf,

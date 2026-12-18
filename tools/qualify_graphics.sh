@@ -199,7 +199,10 @@ def main() raises:
         raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " hdr_flip=" + String(hdr_flip))
 MOJO
     local -a pkg_inc=()
-    if [[ "${FLINT_NO_MOJOPKG:-0}" != "1" ]] && compgen -G "$root/build/pkgs/*.mojopkg" >/dev/null 2>&1; then
+    if [[ "${FLINT_NO_MOJOPKG:-0}" != "1" && "${FLINT_USE_MOJOPKG:-1}" == "1" ]] && (
+        FLINT_LIB_ONLY=1 source "$root/tools/flint.sh"
+        _flint_has_mojopkgs
+    ); then
         pkg_inc=(-I "$root/build/pkgs")
     fi
     "$MOJO_BIN" build "$src_out" "${pkg_inc[@]}" -I "$root/src" -O3 --fp-mode contract=off --Werror -o "$bin_out"

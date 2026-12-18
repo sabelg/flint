@@ -586,7 +586,9 @@ def test_gameplay_traversal_destruction_plugins_and_codecs() raises:
     ref dq = app.resources.get_ptr[DestructionQueueResource]().value()[]
     assert_true(dq.total_shards_spawned >= 4, "DestructibleComponent must spawn dynamic ECS shard entities")
     assert_true(dq.total_render_shards_uploaded >= 4, "GameplayPlugin must upload visible shard MeshRendererComponents")
-    assert_true(len(dq.nav_dirty_bounds) >= 1, "DestructibleComponent collapse must emit NavDirtyBoundsEvent")
+    # The installed navigation plugin consumes the pillar's event during this frame.
+    assert_equal(dq.total_nav_invalidations, 1, "collapse must invalidate navigation once")
+    assert_equal(len(dq.nav_dirty_bounds), 0, "the consumed event must not be replayed")
 
     # Verify non-box mesh convex-hull clipping in fracture_mesh_voronoi
     var ico = icosahedron(1.2, detail=1)

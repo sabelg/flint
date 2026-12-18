@@ -3209,6 +3209,37 @@ def _ir_op_is_pure_cse(op: Int) -> Bool:
     return False
 
 
+struct _IrIdMap[T: ImplicitlyCopyable & Deinitable](Movable):
+    """Fast lookup for densely numbered SSA values with a fallback for sparse IDs.
+
+    Size the array by instruction count, never by the largest untrusted ID.
+    Missing entries must stay distinct from valid zero and false values.
+    """
+    var dense: List[Optional[Self.T]]
+    var sparse: Dict[Int, Self.T]
+
+    def __init__(out self, instructions: Int):
+        self.dense = List[Optional[Self.T]](length=instructions + 1, fill=None)
+        self.sparse = Dict[Int, Self.T]()
+
+    @always_inline
+    def get(self, key: Int) -> Optional[Self.T]:
+        if key >= 0 and key < len(self.dense):
+            return self.dense[key].copy()
+        return self.sparse.get(key)
+
+    @always_inline
+    def __getitem__(self, key: Int) -> Self.T:
+        return self.get(key).value()
+
+    @always_inline
+    def __setitem__(mut self, key: Int, value: Self.T):
+        if key >= 0 and key < len(self.dense):
+            self.dense[key] = value
+        else:
+            self.sparse[key] = value
+
+
 struct ShaderIrGraph(Copyable, Movable):
     """Structured SSA intermediate representation (`ShaderIrGraph` v2) with typed bindings,
     storage images, workgroup LDS, `IrBlock` structure, and mem2reg / dominator CSE / DCE passes."""
@@ -3314,10 +3345,10 @@ struct ShaderIrGraph(Copyable, Movable):
 
     def run_const_fold(mut self) -> Int:
         """Constant-folding & algebraic identity pass over pure SSA instructions."""
-        var f_consts = Dict[Int, Float32]()
-        var u_consts = Dict[Int, UInt32]()
-        var i_consts = Dict[Int, Int32]()
-        var b_consts = Dict[Int, UInt32]()
+        var f_consts = _IrIdMap[Float32](len(self.insts))
+        var u_consts = _IrIdMap[UInt32](len(self.insts))
+        var i_consts = _IrIdMap[Int32](len(self.insts))
+        var b_consts = _IrIdMap[UInt32](len(self.insts))
         var remap = Dict[Int, UInt32]()
         var folded = 0
 
@@ -3641,8 +3672,9 @@ struct ShaderIrGraph(Copyable, Movable):
 
     def run_cse(mut self) -> Int:
         """Dominator-scoped Common Subexpression Elimination across structured control flow."""
-        var scope_stack = List[Dict[String, UInt32]]()
-        scope_stack.append(Dict[String, UInt32]())
+        comptime ExprKey = Tuple[Int, Int, UInt32, UInt32, UInt32, UInt32, UInt32]
+        var scope_stack = List[Dict[ExprKey, UInt32]]()
+        scope_stack.append(Dict[ExprKey, UInt32]())
         var remap = Dict[Int, UInt32]()
         var eliminated = 0
 
@@ -3652,12 +3684,12 @@ struct ShaderIrGraph(Copyable, Movable):
             if op == IR_OP_IF_BEGIN or op == IR_OP_LOOP_BEGIN:
                 if ins.a != 0:
                     ins.a = self._remap_id(remap, ins.a)
-                scope_stack.append(Dict[String, UInt32]())
+                scope_stack.append(Dict[ExprKey, UInt32]())
                 continue
             elif op == IR_OP_ELSE:
                 if len(scope_stack) > 1:
                     _ = scope_stack.pop()
-                scope_stack.append(Dict[String, UInt32]())
+                scope_stack.append(Dict[ExprKey, UInt32]())
                 continue
             elif op == IR_OP_IF_END or op == IR_OP_LOOP_END:
                 if len(scope_stack) > 1:
@@ -3693,10 +3725,7 @@ struct ShaderIrGraph(Copyable, Movable):
                         var t = a
                         a = b
                         b = t
-                var key = (
-                    String(op) + ":" + String(ins.result_type) + ":" + String(a) + ":"
-                    + String(b) + ":" + String(ins.c) + ":" + String(ins.d) + ":" + String(ins.const_u32)
-                )
+                var key = (op, ins.result_type, a, b, ins.c, ins.d, ins.const_u32)
                 # Search dominating ancestor scopes from innermost to outermost
                 var found_id = UInt32(0)
                 for si in range(len(scope_stack) - 1, -1, -1):
@@ -3722,7 +3751,7 @@ struct ShaderIrGraph(Copyable, Movable):
         var n = len(self.insts)
         if n == 0:
             return 0
-        var live_ids = Dict[Int, Bool]()
+        var live_ids = _IrIdMap[Bool](n)
         var live_inst = List[Bool](length=n, fill=False)
 
         for i in range(len(self.outputs)):
@@ -4405,7 +4434,7 @@ struct IrValidationResult(Copyable, Movable):
 
 def _check_ssa_use(
     mut res: IrValidationResult,
-    defined: Dict[Int, Int],
+    defined: _IrIdMap[Int],
     uid: UInt32,
     inst_idx: Int,
     expected_type: Int = -1,
@@ -4467,7 +4496,7 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
         else:
             img_bindings[b] = True
 
-    var defined = Dict[Int, Int]()
+    var defined = _IrIdMap[Int](len(ir.insts))
     # LIFO structured-CFG merge-nesting stack: 1 = IF_THEN, 2 = IF_ELSE, 3 = LOOP
     var cfg_stack = List[Int]()
 
@@ -5309,8 +5338,8 @@ def lower_ir_body_into_spirv(
     tlas_var: UInt32 = 0,
 ) -> Dict[String, UInt32]:
     """Lowers an optimized `ShaderIrGraph` v2 instruction stream directly into an existing `AaaSpirvModule`."""
-    var id_map = Dict[Int, UInt32]()
-    var type_map = Dict[Int, Int]()
+    var id_map = _IrIdMap[UInt32](len(ir.insts))
+    var type_map = _IrIdMap[Int](len(ir.insts))
     var mat4_cols = Dict[Int, StaticTuple[UInt32, 4]]()
     var img_type_map = Dict[Int, UInt32]()
     var img_var_map = Dict[Int, UInt32]()

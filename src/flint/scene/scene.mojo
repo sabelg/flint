@@ -1402,7 +1402,9 @@ struct Prefab(Copyable, Movable):
                     ref chunk = arch.chunks[ch]
                     if chunk.count <= 0:
                         continue
-                    var pf_col = chunk.column_typed_ptr[PrefabInstanceComponent](col_idx)
+                    var pf_col = Pointer[PrefabInstanceComponent, ImmutAnyOrigin](
+                        unsafe_from_address=chunk.column_ptr(col_idx)
+                    )
                     for r in range(chunk.count):
                         ref pfc = pf_col[unsafe_offset=r]
                         if pfc.prefab_name != self.name:
@@ -1413,6 +1415,7 @@ struct Prefab(Copyable, Movable):
                         match_ents.append(chunk.entities[r])
                         match_slots.append(nslot)
                         match_ovs.append(pfc.overrides.copy())
+                    chunk.keep_alive()
         var updated = 0
         for mi in range(len(match_ents)):
             var e = match_ents[mi]

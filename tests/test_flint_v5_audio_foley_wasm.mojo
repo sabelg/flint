@@ -36,6 +36,7 @@ from flint.audio.foley import (
 from flint.audio.qoa import encode_qoa
 from flint.audio.server import AudioServer, BUS_MUSIC, BUS_SFX
 from flint.audio.wasm_worklet import (
+    WASM_MAX_CUSTOM_FOLEY,
     WASM_PARAM_CPS,
     WASM_PARAM_CTRL_BASE,
     WASM_PARAM_CUTOFF_HZ,
@@ -67,6 +68,7 @@ from flint.audio.wasm_worklet import (
     WASM_VOICE_SAW,
     WASM_VOICE_SN,
     WasmAudioEngine,
+    WasmFoleyParams,
     flint_audio_engine_size,
     flint_audio_feed_qoa,
     flint_audio_get_telemetry,
@@ -295,7 +297,19 @@ def test_wasm_worklet_c_abi_qoa_and_cycles() raises:
     # Initialize WasmAudioEngine in-place via C-ABI
     var eng = WasmAudioEngine(48000.0)
     var eng_ptr = Int(Pointer(to=eng))
+    # A reused engine must restore every recipe, with independent slot data.
+    for slot in range(WASM_MAX_CUSTOM_FOLEY):
+        eng.custom_foley[slot].active = True
+        eng.custom_foley[slot].mode_ratios[7] = -1.0
+        eng.custom_foley[slot].noise_bands[0] = 1.0
     assert_equal(flint_audio_init(eng_ptr, 48000.0), Int32(0))
+    var defaults = WasmFoleyParams()
+    for slot in range(WASM_MAX_CUSTOM_FOLEY):
+        assert_true(not eng.custom_foley[slot].active)
+        assert_equal(eng.custom_foley[slot].mode_ratios[7], defaults.mode_ratios[7])
+        assert_equal(eng.custom_foley[slot].noise_bands[0], defaults.noise_bands[0])
+    eng.custom_foley[0].mode_ratios[7] = -1.0
+    assert_equal(eng.custom_foley[1].mode_ratios[7], defaults.mode_ratios[7])
     assert_equal(flint_audio_set_param(eng_ptr, Int32(WASM_PARAM_MASTER_GAIN), 0.9), Int32(0))
     assert_equal(flint_audio_set_param(eng_ptr, Int32(WASM_PARAM_REVERB_WET), 0.35), Int32(0))
     assert_equal(flint_audio_set_param(eng_ptr, Int32(WASM_PARAM_REVERB_FEEDBACK), 0.80), Int32(0))

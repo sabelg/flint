@@ -57,8 +57,9 @@ def _test_split_skin_attributes() raises:
     var loaded = parse_native_glb(_split_skin_glb())
     assert_equal(len(loaded.meshes), 1)
     assert_equal(loaded.max_influences, 4)
-    var joints: List[UInt16] = [1, 4, 5, 3]
-    var weights: List[UInt8] = [150, 44, 50, 11]
+    # The loader sorts all sets together before splitting primary and extra lanes.
+    var joints: List[UInt16] = [1, 5, 4, 3]
+    var weights: List[UInt8] = [150, 50, 44, 11]
     for k in range(12):
         assert_equal(loaded.meshes[0].joints[k], joints[k % 4])
         assert_equal(loaded.meshes[0].weights[k], Float32(weights[k % 4]) / 255)
@@ -67,6 +68,9 @@ def _test_split_skin_attributes() raises:
     assert_true(roundtrip.meshes[0].weights == loaded.meshes[0].weights)
     var too_many = parse_native_glb(_split_skin_glb(over_budget=True))
     assert_equal(too_many.max_influences, 5)
+    for vertex in range(3):
+        assert_equal(too_many.meshes[0].joints_extra[vertex * 4], UInt16(3))
+        assert_equal(too_many.meshes[0].weights_extra[vertex * 4], Float32(11) / 255)
     var incomplete = parse_native_glb(_split_skin_glb(missing_partner=True))
     assert_true(not incomplete.loaded())
 

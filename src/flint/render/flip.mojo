@@ -140,31 +140,65 @@ def blur_rows(source: List[Float32], width: Int, height: Int, kernel: List[Float
     """Convolution along x with clamped edges."""
     if width <= 0 or height <= 0 or width > 0x7FFFFFFF // height:
         return List[Float32]()
+    if len(source) < width * height:
+        return List[Float32]()
     var radius = len(kernel) // 2
     var out = List[Float32](length=width * height, fill=0)
+    if len(kernel) == 0:
+        return out^
+    # Extend one row at a time. Accumulate adjacent pixels in parallel while
+    # preserving the original tap order for each pixel, including at the edges.
+    var padded = List[Float32](length=width + len(kernel) - 1, fill=0)
     for y in range(height):
         var row = y * width
+        for i in range(radius):
+            padded[i] = source[row]
         for x in range(width):
+            padded[radius + x] = source[row + x]
+        for i in range(radius + width, len(padded)):
+            padded[i] = source[row + width - 1]
+        var x = 0
+        while x + 8 <= width:
+            var total = SIMD[DType.float32, 8](0)
+            for k in range(len(kernel)):
+                var values = padded.unsafe_ptr().unsafe_offset(x + k).unsafe_load[width=8, alignment=4]()
+                total += values * kernel[k]
+            out.unsafe_ptr().unsafe_offset(row + x).unsafe_store[alignment=4](total)
+            x += 8
+        while x < width:
             var total = Float32(0)
             for k in range(len(kernel)):
-                var sx = min(width - 1, max(0, x + k - radius))
-                total += kernel[k] * source[row + sx]
+                total += kernel[k] * padded[x + k]
             out[row + x] = total
+            x += 1
     return out^
 
 
 def blur_columns(source: List[Float32], width: Int, height: Int, kernel: List[Float32]) -> List[Float32]:
     if width <= 0 or height <= 0 or width > 0x7FFFFFFF // height:
         return List[Float32]()
+    if len(source) < width * height:
+        return List[Float32]()
     var radius = len(kernel) // 2
     var out = List[Float32](length=width * height, fill=0)
     for y in range(height):
-        for x in range(width):
+        var row = y * width
+        var x = 0
+        while x + 8 <= width:
+            var total = SIMD[DType.float32, 8](0)
+            for k in range(len(kernel)):
+                var src_row = min(height - 1, max(0, y + k - radius)) * width
+                var values = source.unsafe_ptr().unsafe_offset(src_row + x).unsafe_load[width=8, alignment=4]()
+                total += values * kernel[k]
+            out.unsafe_ptr().unsafe_offset(row + x).unsafe_store[alignment=4](total)
+            x += 8
+        while x < width:
             var total = Float32(0)
             for k in range(len(kernel)):
                 var sy = min(height - 1, max(0, y + k - radius))
                 total += kernel[k] * source[sy * width + x]
-            out[y * width + x] = total
+            out[row + x] = total
+            x += 1
     return out^
 
 
@@ -294,9 +328,10 @@ def feature_strengths(luminance: List[Float32], width: Int, height: Int, ppd_in:
     ref edge = kernels[1]
     ref point = kernels[2]
     var edge_x = separable(luminance, width, height, edge, gauss)
-    var edge_y = separable(luminance, width, height, gauss, edge)
+    var smooth_x = blur_rows(luminance, width, height, gauss)
+    var edge_y = blur_columns(smooth_x, width, height, edge)
     var point_x = separable(luminance, width, height, point, gauss)
-    var point_y = separable(luminance, width, height, gauss, point)
+    var point_y = blur_columns(smooth_x, width, height, point)
     var count = width * height
     var edges = List[Float32](length=count, fill=0)
     var points = List[Float32](length=count, fill=0)

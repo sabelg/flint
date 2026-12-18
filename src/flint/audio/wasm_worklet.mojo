@@ -1724,8 +1724,11 @@ struct WasmAudioEngine(Copyable, Movable):
             self.pattern_steps[i] = WasmPatternStep()
         for i in range(WASM_MAX_VOICES):
             self.voices[i] = WasmSynthVoice()
+        # Construct the default recipe once. Otherwise the Wasm optimizer
+        # unrolls the loop and emits a full set of constant stores per slot.
+        var default_foley = WasmFoleyParams()
         for i in range(WASM_MAX_CUSTOM_FOLEY):
-            self.custom_foley[i] = WasmFoleyParams()
+            self.custom_foley[i] = default_foley.copy()
         self.reverb.reset()
         self.qoa.reset()
         self.foa.reset(sr)

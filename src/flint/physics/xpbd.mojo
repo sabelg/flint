@@ -11,6 +11,7 @@ Upgrades in v4:
    and torques `r_b x J` back into rigid body linear and angular velocities.
 """
 from std.collections import List
+from std.sys import size_of
 from std.math import sqrt, max, min, abs, isfinite
 from flint.core.math import Vec3, Quat
 from flint.core.serial import BlobWriter, BlobReader, fourcc
@@ -720,6 +721,155 @@ struct ParticleMesh(Copyable, Movable):
         var dummy_bodies = SolverBodies()
         self.step_coupled(dt, substeps, gravity, wind, colliders, dummy_atts, dummy_bodies, iterations)
 
+    @always_inline
+    def _predict_four[windy: Bool, mixed: Bool](
+        mut self, i: Int, h: Float32, g: Float32, decay: Float32, wind: List[Vec3]
+    ) -> Bool:
+        # Four consecutive xyz triples occupy three SIMD registers. No padding
+        # reads or compaction, and the solver's particle order stays intact.
+        comptime V4 = SIMD[DType.float32, 4]
+        var fixed = self.inv_mass.unsafe_ptr().unsafe_load[width=4](i).eq(V4(0))
+        var driven = self.power.unsafe_ptr().unsafe_load[width=4](i).gt(V4(0))
+        if driven.reduce_or():
+            return False
+        var p = self.position.unsafe_ptr().unsafe_bitcast[Float32]()
+        var v = self.velocity.unsafe_ptr().unsafe_bitcast[Float32]()
+        var ac = self.accel.unsafe_ptr().unsafe_bitcast[Float32]()
+        var prev = self.previous.unsafe_ptr().unsafe_bitcast[Float32]()
+        var bad = SIMD[DType.bool, 4](fill=False)
+        comptime for j in range(3):
+            var offset = 3 * i + 4 * j
+            bad = bad | (~isfinite(p.unsafe_load[width=4](offset)))
+            bad = bad | (~isfinite(v.unsafe_load[width=4](offset)))
+            bad = bad | (~isfinite(ac.unsafe_load[width=4](offset)))
+            comptime if windy:
+                var air = wind.unsafe_ptr().unsafe_bitcast[Float32]().unsafe_load[width=4](offset)
+                bad = bad | (~isfinite(air))
+        if bad.reduce_or():
+            return False
+        comptime for k in range(3):
+            var at = 3 * i + 4 * k
+            var pos = p.unsafe_load[width=4](at)
+            var speed = v.unsafe_load[width=4](at) + ac.unsafe_load[width=4](at) * V4(h)
+            # xyzx | yzxy | zxyz
+            comptime for lane in range(4):
+                comptime if (4 * k + lane) % 3 == 1:
+                    speed[lane] -= g * h
+            comptime if windy:
+                var flow = wind.unsafe_ptr().unsafe_bitcast[Float32]().unsafe_load[width=4](at)
+                speed = speed + (flow - speed) * V4(min(Float32(1), self.wind_drag * h))
+            speed *= V4(decay)
+            var advanced = pos + speed * V4(h)
+            comptime if mixed:
+                var mask = SIMD[DType.bool, 4](fill=False)
+                comptime for channel in range(4):
+                    mask[channel] = fixed[(4*k+channel)//3]
+                advanced = mask.select(pos, advanced)
+                speed = mask.select(v.unsafe_load[width=4](at), speed)
+            prev.unsafe_offset(at).unsafe_store(pos)
+            v.unsafe_offset(at).unsafe_store(speed)
+            p.unsafe_offset(at).unsafe_store(advanced)
+        return True
+
+    def _predict_particles[vectorized: Bool = True](
+        mut self, safe_h: Float32, g: Float32, wind: List[Vec3]
+    ):
+        var count = len(self.position)
+        var i = 0
+        var decay = max(Float32(0), 1 - self.damping * safe_h)
+        var can_batch = (
+            size_of[Vec3]() == 3 * size_of[Float32]()
+            and len(self.inv_mass) >= count and len(self.power) >= count
+            and len(self.accel) >= count and len(self.velocity) >= count
+            and len(self.previous) >= count
+        )
+        while i < count:
+            comptime if vectorized:
+                if can_batch and i + 4 <= count:
+                    var predicted = False
+                    if i >= len(wind) or self.wind_drag <= 0:
+                        var pinned = self.inv_mass.unsafe_ptr().unsafe_load[width=4](i).eq(SIMD[DType.float32, 4](0))
+                        if pinned.reduce_or():
+                            predicted = self._predict_four[False,True](i, safe_h, g, decay, wind)
+                        else:
+                            predicted = self._predict_four[False,False](i, safe_h, g, decay, wind)
+                    elif i + 4 <= len(wind) and self.wind_drag > 0:
+                        predicted = self._predict_four[True,True](i, safe_h, g, decay, wind)
+                    if predicted:
+                        i += 4
+                        continue
+            if not (isfinite(self.position[i].x) and isfinite(self.position[i].y) and isfinite(self.position[i].z)):
+                self.position[i] = Vec3()
+            if not (isfinite(self.velocity[i].x) and isfinite(self.velocity[i].y) and isfinite(self.velocity[i].z)):
+                self.velocity[i] = Vec3()
+            self.previous[i] = self.position[i]
+            if self.inv_mass[i] == 0:
+                i += 1
+                continue
+            var ac = self.accel[i]
+            var safe_ac = ac if (isfinite(ac.x) and isfinite(ac.y) and isfinite(ac.z)) else Vec3()
+            var v = self.velocity[i] + safe_ac * safe_h
+            v.y -= g * safe_h
+            if i < len(wind) and self.wind_drag > 0:
+                var wv = wind[i]
+                if isfinite(wv.x) and isfinite(wv.y) and isfinite(wv.z):
+                    v = v + (wv - v) * min(Float32(1), self.wind_drag * safe_h)
+            v = v * decay
+            self.velocity[i] = v
+            var p = self.position[i] + v * safe_h
+            if self.power[i] > 0:
+                p = p + (self.target[i] - p) * min(Float32(1), self.power[i] * safe_h)
+            self.position[i] = p
+            i += 1
+
+    @always_inline
+    def _project_parallel_links(mut self, k: Int, inv_h2: Float32) -> Bool:
+        # Four consecutive parallel edges (e.g. between two rows of cloth)
+        # can run together only if no endpoint is shared. Never reorder links.
+        comptime F = SIMD[DType.float32, 4]
+        var a = self.link_a[k]
+        var b = self.link_b[k]
+        if abs(a - b) < 4:
+            return False
+        comptime for t in range(4):
+            if self.link_a[k+t] != a+t or self.link_b[k+t] != b+t or self.link_kind[k+t] != LINK_EQUAL:
+                return False
+        var wa = F(0)
+        var wb = F(0)
+        var alpha = F(0)
+        var rest = F(0)
+        var lam = F(0)
+        var x = F(0)
+        var y = F(0)
+        var z = F(0)
+        comptime for j in range(4):
+            wa[j] = self.inv_mass[a+j]
+            wb[j] = self.inv_mass[b+j]
+            alpha[j] = self.link_compliance[k+j] * inv_h2
+            rest[j] = self.rest[k+j]
+            lam[j] = self.lambdas[k+j]
+            var delta = self.position[b+j] - self.position[a+j]
+            x[j] = delta.x
+            y[j] = delta.y
+            z[j] = delta.z
+        var denom = (wa + wb) + alpha
+        var length = sqrt(x*x + y*y + z*z)
+        if ((wa+wb).le(F(0)) | denom.le(F(0)) | length.lt(F(1.0e-6)) | ~isfinite(length) | ~isfinite(denom)).reduce_or():
+            return False
+        var dl = (-(length-rest) - alpha*lam) / denom
+        var inv = F(1) / length
+        var dx = x * inv
+        var dy = y * inv
+        var dz = z * inv
+        var da = dl * wa
+        var db = dl * wb
+        comptime for lane in range(4):
+            var direction = Vec3(dx[lane], dy[lane], dz[lane])
+            self.position[a+lane] = self.position[a+lane] - direction * da[lane]
+            self.position[b+lane] = self.position[b+lane] + direction * db[lane]
+            self.lambdas[k+lane] = lam[lane] + dl[lane]
+        return True
+
     def step_substep_coupled(
         mut self,
         h: Float32,
@@ -745,34 +895,21 @@ struct ParticleMesh(Copyable, Movable):
         for a_i in range(len(attachments)):
             attachments[a_i].lam = Float32(0.0)
 
-        for i in range(len(self.position)):
-            if not (isfinite(self.position[i].x) and isfinite(self.position[i].y) and isfinite(self.position[i].z)):
-                self.position[i] = Vec3()
-            if not (isfinite(self.velocity[i].x) and isfinite(self.velocity[i].y) and isfinite(self.velocity[i].z)):
-                self.velocity[i] = Vec3()
-            self.previous[i] = self.position[i]
-            if self.inv_mass[i] == 0:
-                continue
-            var ac = self.accel[i]
-            var safe_ac = ac if (isfinite(ac.x) and isfinite(ac.y) and isfinite(ac.z)) else Vec3()
-            var v = self.velocity[i] + safe_ac * safe_h
-            v.y -= g * safe_h
-            if i < len(wind) and self.wind_drag > 0:
-                var wv = wind[i]
-                if isfinite(wv.x) and isfinite(wv.y) and isfinite(wv.z):
-                    v = v + (wv - v) * min(Float32(1), self.wind_drag * safe_h)
-            v = v * max(Float32(0), 1 - self.damping * safe_h)
-            self.velocity[i] = v
-            var p = self.position[i] + v * safe_h
-            if self.power[i] > 0:
-                p = p + (self.target[i] - p) * min(Float32(1), self.power[i] * safe_h)
-            self.position[i] = p
+        self._predict_particles(safe_h, g, wind)
 
         for _ in range(iters):
             for a_i in range(len(attachments)):
                 _project_rigid_attachment(self.position, self.inv_mass, attachments[a_i], bodies, safe_h, safe_sub_t)
 
-            for k in range(len(self.link_a)):
+            # Consume a conflict-free prefix. A connected chain or an
+            # irregular cloth falls through to the unchanged scalar sweep
+            # without paying a per-link SIMD eligibility test.
+            var first = 0
+            while first + 4 <= len(self.link_a):
+                if not self._project_parallel_links(first, inv_h2):
+                    break
+                first += 4
+            for k in range(first, len(self.link_a)):
                 var a = self.link_a[k]
                 var b = self.link_b[k]
                 var wa = self.inv_mass[a]

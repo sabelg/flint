@@ -1782,6 +1782,7 @@ struct QueryState(Copyable, Movable):
     var col_sparse_sidx: Array[Int32, MAX_CHUNK_QUERY_COLS]
     var col_elem_sizes: Array[Int32, MAX_CHUNK_QUERY_COLS]
     var cached_generation: UInt64
+    var cached_restore_epoch: UInt64
     var matched_archetypes: List[Int]
     var matched_col_indices: List[Array[Int32, MAX_CHUNK_QUERY_COLS]]
     var _chunk_scratch: List[ChunkView]
@@ -1813,6 +1814,7 @@ struct QueryState(Copyable, Movable):
         self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
         self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
         self.cached_generation = 0
+        self.cached_restore_epoch = 0
         self.matched_archetypes = List[Int]()
         self.matched_col_indices = List[Array[Int32, MAX_CHUNK_QUERY_COLS]]()
         self._chunk_scratch = List[ChunkView]()
@@ -1843,6 +1845,7 @@ struct QueryState(Copyable, Movable):
         self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
         self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
         self.cached_generation = 0
+        self.cached_restore_epoch = 0
         self.matched_archetypes = List[Int]()
         self.matched_col_indices = List[Array[Int32, MAX_CHUNK_QUERY_COLS]]()
         self._chunk_scratch = List[ChunkView]()
@@ -1862,6 +1865,7 @@ struct QueryState(Copyable, Movable):
         self.col_sparse_sidx = copy.col_sparse_sidx.copy()
         self.col_elem_sizes = copy.col_elem_sizes.copy()
         self.cached_generation = copy.cached_generation
+        self.cached_restore_epoch = copy.cached_restore_epoch
         self.matched_archetypes = copy.matched_archetypes.copy()
         self.matched_col_indices = copy.matched_col_indices.copy()
         self._chunk_scratch = copy._chunk_scratch.copy()
@@ -1871,6 +1875,7 @@ struct QueryState(Copyable, Movable):
     @always_inline
     def invalidate(mut self):
         self.cached_generation = 0
+        self.cached_restore_epoch = 0
 
     @always_inline
     def matched_archetype_count(self) -> Int:
@@ -1878,8 +1883,12 @@ struct QueryState(Copyable, Movable):
 
     def sync(mut self, world: World) -> Bool:
         """Synchronizes matched archetypes and `STORAGE_SPARSE` descriptors against
-        `world.archetype_generation`. Returns `False` on O(1) cache hit, `True` when rebuilt."""
-        if self.cached_generation == world.archetype_generation and self.cached_generation != 0:
+        `world.archetype_generation` and `world.restore_epoch`. Returns `False` on O(1) cache hit, `True` when rebuilt."""
+        if (
+            self.cached_generation != 0
+            and self.cached_generation == world.archetype_generation
+            and self.cached_restore_epoch == world.restore_epoch
+        ):
             self.cache_hits += 1
             return False
 
@@ -1887,6 +1896,7 @@ struct QueryState(Copyable, Movable):
         self.matched_col_indices.clear()
         self.cache_rebuilds += 1
         self.cached_generation = world.archetype_generation
+        self.cached_restore_epoch = world.restore_epoch
 
         var req_table = self.required_mask.intersection(world.table_comp_mask)
         var ex_table = self.excluded_mask.intersection(world.table_comp_mask)
@@ -5352,6 +5362,11 @@ struct World(Movable):
                                         self._abort_partial_chunk(chunk, col_ready, col_idx, r)
                                         self._drop_staged_state(staged_archetypes, staged_sparse)
                                         raise Error("World.restore_blob: custom component binary read failed")
+                                    # A successful hook owns the current row even if it advanced past the blob.
+                                    if reader.failed or reader.offset < 0 or reader.offset > reader.limit():
+                                        self._abort_partial_chunk(chunk, col_ready, col_idx, r + 1)
+                                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                                        raise Error("World.restore_blob: custom component overran blob payload")
                             elif mode_tag == WORLD_COL_MODE_RAW:
                                 if not info.is_trivial_pod:
                                     self._abort_partial_chunk(chunk, col_ready, -1, 0)
@@ -5488,6 +5503,11 @@ struct World(Movable):
                                 info.drop_at(sset.data_ptr + prev_di * info.byte_size)
                             self._drop_staged_state(staged_archetypes, staged_sparse)
                             raise Error("World.restore_blob: sparse custom binary read failed")
+                        if reader.failed or reader.offset < 0 or reader.offset > reader.limit():
+                            for prev_di in range(di + 1):
+                                info.drop_at(sset.data_ptr + prev_di * info.byte_size)
+                            self._drop_staged_state(staged_archetypes, staged_sparse)
+                            raise Error("World.restore_blob: sparse custom component overran blob payload")
                 elif mode_tag == WORLD_COL_MODE_RAW:
                     if not info.is_trivial_pod:
                         self._drop_staged_state(staged_archetypes, staged_sparse)

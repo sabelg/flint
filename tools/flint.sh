@@ -193,11 +193,12 @@ validate_project_flint_version() {
 }
 
 _flint_has_mojopkgs() {
-    [[ -d "${ROOT}/build/pkgs" ]] || return 1
-    compgen -G "${ROOT}/build/pkgs/flint/*.mojoc" >/dev/null 2>&1 \
-        || compgen -G "${ROOT}/build/pkgs/flint/*.mojopkg" >/dev/null 2>&1 \
-        || compgen -G "${ROOT}/build/pkgs/*.mojoc" >/dev/null 2>&1 \
-        || compgen -G "${ROOT}/build/pkgs/*.mojopkg" >/dev/null 2>&1
+    # Mojo 1.2 can only import precompiled packages directly from an import
+    # root. A nested flint/core.mojoc cannot satisfy an import of flint.core.
+    local pkgs="${ROOT}/build/pkgs"
+    [[ ! -f "$pkgs/flint/__init__.mojo" ]] || return 1
+    [[ ( -f "$pkgs/flint.mojoc" && -s "$pkgs/flint.mojoc" ) ||
+       ( -f "$pkgs/flint.mojopkg" && -s "$pkgs/flint.mojopkg" ) ]]
 }
 
 _flint_effective_use_mojopkg() {
@@ -602,8 +603,8 @@ compile_mojo() {
 }
 
 # Layered `.mojoc`/`.mojopkg` precompilation cache (`bash tools/flint.sh pkg-cache`).
-# Precompiles core Flint subsystem layers into `build/pkgs/flint/<layer>.mojoc` (with `.mojopkg`
-# symlinks and `build/pkgs/flint/__init__.mojo`) so `-I build/pkgs` preserves `flint.<layer>` imports.
+# Validate individual subsystem artifacts independently of the top-level
+# package used for compiling applications (see _flint_has_mojopkgs).
 _flint_pkg_cache_layer_fresh() {
     # SHA-256 freshness check using `flint_import_graph.compute_layer_closures_batch`.
     local pkg_root="$1"
@@ -691,8 +692,10 @@ cmd_pkg_cache() {
             rm -rf "$pkg_root"
         fi
         mkdir -p "$pkg_root" "$ns_root" "$stage_root"
-        if [[ ! -f "${ns_root}/__init__.mojo" ]]; then
-            printf '"""Flint precompiled subsystem namespace package."""\n' > "${ns_root}/__init__.mojo"
+        # Older caches created a source package here that shadows both src/flint
+        # and a sibling flint.mojoc. Remove only our own generated marker.
+        if [[ -f "${ns_root}/__init__.mojo" ]] && [[ "$(cat "${ns_root}/__init__.mojo")" == '"""Flint precompiled subsystem namespace package."""' ]]; then
+            rm -f "${ns_root}/__init__.mojo"
         fi
     fi
 
@@ -876,7 +879,8 @@ for layer in layers:
         continue
     exp_art = str(rec.get("sha256", "")).strip().lower()
     exp_src = str(rec.get("source_sha256", "")).strip().lower()
-    cur_src = str((batch_layers.get(layer) or {}).get("source_sha256", ""))
+    bl = batch_layers.get(layer) or {}
+    cur_src = str(bl.get("exact_source_sha256") or bl.get("source_sha256") or "")
     if len(exp_art) == 64 and len(exp_src) == 64 and cur_src == exp_src and sha256_file(art) == exp_art:
         fresh.append(layer)
 print(" ".join(fresh))
@@ -935,7 +939,7 @@ PY
                 local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
                 rm -f "$tmp_pkg"
                 echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
-                if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >/dev/null 2>&1; then
+                if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >"${stage_root}/${layer}.log" 2>&1 && [[ -s "$tmp_pkg" ]]; then
                     mv -f "$tmp_pkg" "$out_pkg"
                     if [[ "$ext" != "mojopkg" ]]; then
                         ln -sf "${layer}.${ext}" "$out_alias"
@@ -964,6 +968,9 @@ PY
             if [[ "$(cat "${status_dir}/${layer}.status" 2>/dev/null || echo fail)" == "ok" ]]; then
                 built=$((built + 1))
             else
+                # Never sign a stale output with the new source digest.
+                rm -f "${ns_root}/${layer}.mojoc" "${ns_root}/${layer}.mojopkg"
+                echo "[Flint PkgCache] See ${stage_root}/${layer}.log for diagnostics." >&2
                 failed=$((failed + 1))
             fi
         done
@@ -999,11 +1006,12 @@ manifest_path = pkg_root / "manifest.json"
 if manifest_path.is_file():
     try:
         prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if isinstance(prev.get("layers"), dict):
+        if prev.get("mojo_version") == mojo_ver and isinstance(prev.get("layers"), dict):
             entries.update(prev["layers"])
     except Exception:
         pass
 for layer in layers:
+    entries.pop(f"flint/{layer}", None)
     for ext in ("mojoc", "mojopkg"):
         p = ns_root / f"{layer}.{ext}"
         if p.is_file():
@@ -1264,6 +1272,12 @@ cmd_build() {
             "${ROOT}/tests/test_flint_v6_render_spine.mojo"
             "${ROOT}/tests/test_flint_v6_core_ecs_wasm.mojo"
             "${ROOT}/tests/test_flint_v6_wasm_jit.mojo"
+            "${ROOT}/tests/test_wasm_jit_metering.mojo"
+            "${ROOT}/tests/test_wasm_jit_rows.mojo"
+            "${ROOT}/tests/test_arm64_sign.mojo"
+            "${ROOT}/tests/test_jit_linux.mojo"
+            "${ROOT}/tests/test_particle_prediction.mojo"
+            "${ROOT}/tests/test_flint_v6_v34_vertical_slice.mojo"
             "${ROOT}/tests/test_flint_v6_w2_platforms_webgpu.mojo"
             "${ROOT}/tests/test_flint_v6_w2_studio_ui_i18n.mojo"
             "${ROOT}/tests/test_flint_v6_w2_content_cad_ml.mojo"
@@ -1287,6 +1301,12 @@ cmd_build() {
             "${ROOT}/build/flint-v6-render-spine-test"
             "${ROOT}/build/flint-v6-core-ecs-wasm-test"
             "${ROOT}/build/flint-v6-wasm-jit-test"
+            "${ROOT}/build/flint-wasm-jit-metering-test"
+            "${ROOT}/build/flint-wasm-jit-rows-test"
+            "${ROOT}/build/flint-arm64-sign-test"
+            "${ROOT}/build/flint-jit-linux-test"
+            "${ROOT}/build/flint-particle-prediction-test"
+            "${ROOT}/build/flint-v6-v34-vertical-slice-test"
             "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
             "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
             "${ROOT}/build/flint-v6-w2-content-cad-ml-test"
@@ -1310,6 +1330,12 @@ cmd_build() {
             "tests/test_flint_v6_render_spine.mojo -> build/flint-v6-render-spine-test"
             "tests/test_flint_v6_core_ecs_wasm.mojo -> build/flint-v6-core-ecs-wasm-test"
             "tests/test_flint_v6_wasm_jit.mojo -> build/flint-v6-wasm-jit-test"
+            "tests/test_wasm_jit_metering.mojo -> build/flint-wasm-jit-metering-test"
+            "tests/test_wasm_jit_rows.mojo -> build/flint-wasm-jit-rows-test"
+            "tests/test_arm64_sign.mojo -> build/flint-arm64-sign-test"
+            "tests/test_jit_linux.mojo -> build/flint-jit-linux-test"
+            "tests/test_particle_prediction.mojo -> build/flint-particle-prediction-test"
+            "tests/test_flint_v6_v34_vertical_slice.mojo -> build/flint-v6-v34-vertical-slice-test"
             "tests/test_flint_v6_w2_platforms_webgpu.mojo -> build/flint-v6-w2-platforms-webgpu-test"
             "tests/test_flint_v6_w2_studio_ui_i18n.mojo -> build/flint-v6-w2-studio-ui-i18n-test"
             "tests/test_flint_v6_w2_content_cad_ml.mojo -> build/flint-v6-w2-content-cad-ml-test"
@@ -1495,6 +1521,11 @@ CORE_TEST_SUITES=(
     test_flint_v6_render_spine
     test_flint_v6_core_ecs_wasm
     test_flint_v6_wasm_jit
+    test_wasm_jit_metering
+    test_wasm_jit_rows
+    test_arm64_sign
+    test_jit_linux
+    test_particle_prediction
     test_flint_v6_w2_platforms_webgpu
     test_flint_v6_w2_studio_ui_i18n
     test_flint_v6_w2_content_cad_ml
@@ -1603,7 +1634,7 @@ build_studio_suites() {
 }
 
 run_studio_suite_bin() {
-    local bin="$1" state_dir
+    local bin="$1" state_dir rc=0
     echo "[Flint] Running ${bin#${ROOT}/}..."
     # Each suite gets an empty XDG state dir: Studio saves its dock layout on shutdown, and a
     # layout left behind by one suite (or by the user's own Studio) changes panel sizes in the next.
@@ -1614,8 +1645,9 @@ run_studio_suite_bin() {
     local mojo_dir
     mojo_dir="$(dirname -- "$MOJO_BIN")"
     XDG_STATE_HOME="$state_dir" FLINT_MOJO_BIN="${FLINT_MOJO_BIN:-$MOJO_BIN}" \
-        MOJO_PREFIX="${MOJO_PREFIX:-$(dirname -- "$mojo_dir")}" PATH="${mojo_dir}:${PATH}" "$bin"
+        MOJO_PREFIX="${MOJO_PREFIX:-$(dirname -- "$mojo_dir")}" PATH="${mojo_dir}:${PATH}" "$bin" || rc=$?
     rm -rf "$state_dir"
+    return "$rc"
 }
 
 run_studio_suites() {
@@ -1736,6 +1768,12 @@ cmd_test() {
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
         echo "[Flint] Running Flint v6 Wasm W^X JIT test suite..."
         "${ROOT}/build/flint-v6-wasm-jit-test"
+        "${ROOT}/build/flint-wasm-jit-metering-test"
+        "${ROOT}/build/flint-wasm-jit-rows-test"
+        "${ROOT}/build/flint-arm64-sign-test"
+        "${ROOT}/build/flint-jit-linux-test"
+        "${ROOT}/build/flint-particle-prediction-test"
+        "${ROOT}/build/flint-v6-v34-vertical-slice-test"
         echo "[Flint] Running Flint v6 W1 Render/VFX test suite..."
         "${ROOT}/build/flint-v6-w1-render-vfx-test"
         echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
@@ -1820,6 +1858,12 @@ cmd_test() {
         "${ROOT}/build/flint-v6-core-ecs-wasm-test"
         echo "[Flint] Running Flint v6 Wasm W^X JIT test suite..."
         "${ROOT}/build/flint-v6-wasm-jit-test"
+        "${ROOT}/build/flint-wasm-jit-metering-test"
+        "${ROOT}/build/flint-wasm-jit-rows-test"
+        "${ROOT}/build/flint-arm64-sign-test"
+        "${ROOT}/build/flint-jit-linux-test"
+        "${ROOT}/build/flint-particle-prediction-test"
+        "${ROOT}/build/flint-v6-v34-vertical-slice-test"
         echo "[Flint] Running Flint v6 W1 Render/VFX test suite..."
         "${ROOT}/build/flint-v6-w1-render-vfx-test"
         echo "[Flint] Running Flint v6 W2 Platforms/WebGPU test suite..."
@@ -2573,6 +2617,7 @@ cmd_gate() {
     #   - src/flint/anim/skin_cleanup.mojo      (UniRig voxel geodesic skinning helper)
     #   - src/flint/anim/rig_pipe.mojo          (MakeItAnimatable / UniRig auto-rigging pipeline)
     #   - src/flint/audio/formant_tts/api.mojo  (G2P grapheme-to-phoneme bridge)
+    #   - The two exact Kokoro speech-provider imports in the audio plugin.
     echo "[Flint Gate] Verifying zero unauthorized flint.ml imports in non-ML core subsystems..."
     local ml_leaks=""
     ml_leaks="$(grep -rnE '^[[:space:]]*(from|import)[[:space:]]+flint\.ml\b' \
@@ -2586,6 +2631,7 @@ cmd_gate() {
         "${ROOT}/src/flint/net" \
         "${ROOT}/src/flint/nav" 2>/dev/null \
         | sed "s|^${ROOT}/||" \
+        | grep -vE '^src/flint/audio/plugin\.mojo:[0-9]+:from flint\.ml\.(kokoro import KokoroTTS|phonemize import G2P)$' \
         | grep -vE '^(src/flint/procedural/sdf_gpu\.mojo|src/flint/anim/facial\.mojo|src/flint/anim/skin_cleanup\.mojo|src/flint/anim/rig_pipe\.mojo|src/flint/audio/formant_tts/api\.mojo):' || true)"
     if [[ -n "$ml_leaks" ]]; then
         echo "$ml_leaks" >&2
@@ -2681,6 +2727,12 @@ cmd_gate() {
     "${ROOT}/build/flint-v6-render-spine-test"
     "${ROOT}/build/flint-v6-core-ecs-wasm-test"
     "${ROOT}/build/flint-v6-wasm-jit-test"
+    "${ROOT}/build/flint-wasm-jit-metering-test"
+    "${ROOT}/build/flint-wasm-jit-rows-test"
+    "${ROOT}/build/flint-arm64-sign-test"
+    "${ROOT}/build/flint-jit-linux-test"
+    "${ROOT}/build/flint-particle-prediction-test"
+    "${ROOT}/build/flint-v6-v34-vertical-slice-test"
     "${ROOT}/build/flint-v6-w1-render-vfx-test"
     "${ROOT}/build/flint-v6-w2-platforms-webgpu-test"
     "${ROOT}/build/flint-v6-w2-studio-ui-i18n-test"
@@ -2702,9 +2754,9 @@ cmd_gate() {
     # Standalone motion-editor retired (#107); integrated Timeline panel covered by Studio suites.
     # Render all showcase & Studio headless shots before E2E and FLIP checks.
     mkdir -p "${ROOT}/build/shots"
-    # Replay the profiler sample displayed in the Spark reference. Live timing digits
-    # and the corresponding bar vary with host load even for identical scene pixels.
-    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205
+    # Replay the reference telemetry through the same HUD used for live readings.
+    "${ROOT}/build/flint-spark" --shots --profiler-sample-us 91 205 \
+        --memory-sample "${ROOT}/tests/fixtures/spark_memory_sample.json"
     "${ROOT}/build/flint-world" --shots
     "${ROOT}/build/flint-studio" --headless-smoke --out "${ROOT}/build/shots/flint_studio_smoke.png"
     "${ROOT}/build/flint-studio" --shots
@@ -3198,7 +3250,7 @@ cmd_package() {
     fi
 
     local so_name
-    for so_name in libKGENCompilerRTShared.so libMSupportGlobals.so libAsyncRTRuntimeGlobals.so; do
+    for so_name in libKGENCompilerRTShared.so libMSupportGlobals.so libAsyncRTRuntimeGlobals.so libAsyncRTMojoBindings.so; do
         local so_src=""
         if [[ -n "$mojo_lib_dir" && -f "${mojo_lib_dir}/${so_name}" ]]; then
             so_src="${mojo_lib_dir}/${so_name}"

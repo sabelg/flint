@@ -358,6 +358,11 @@ def test_agent_focus_tween_centres_target_in_panel() raises:
     target still eases onto the current panel centre (and onto the optical axis when the panel is
     centred in the window, i.e. the offset is neutral)."""
     var studio = FlintStudioState()
+    # v23 starts with a logical offscreen pane even in headless Studio.
+    # Exercise window projection first, then bind a pane for the second case.
+    assert_true(studio.viewport_ctrl.has_bound_pane_target(0))
+    studio.viewport_ctrl.bind_pane_texture_slot(0, -1, is_gpu_slot=False)
+    assert_true(not studio.viewport_ctrl.has_bound_pane_target(0))
     studio.set_anim_mode(UI_ANIM_INSTANT)
     studio.viewport_xf = ViewportTransform.from_logical(RectF(500.0, 40.0, 780.0, 640.0), 1280.0, 720.0, 1.0)
     var eid = studio.spawn_entity("Framed")
@@ -385,6 +390,15 @@ def test_agent_focus_tween_centres_target_in_panel() raises:
     var s = project_world_to_viewport(focus, 0.0, 0.0, vx.proj_w(), vx.proj_h(), studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
     print("    focus target lands at (", s[0], ",", s[1], ") panel centre (", pcx, ",", pcy, ")")
     assert_true(s[3] and _near(s[0], pcx, 1.0) and _near(s[1], pcy, 1.0), "focus target eases onto the panel centre")
+
+    # The offscreen pane projects to its own rect even when docked left.
+    studio.bind_pane_texture_slot(0, 10)
+    assert_true(studio.viewport_ctrl.has_bound_pane_target(0))
+    studio.update_follow_agent_camera(Float32(0.05))
+    var pane = vx.panel
+    var sp = project_world_to_viewport(focus, pane.x, pane.y, pane.w, pane.h, studio.cam_pos, studio.cam_fwd, studio.cam_right, studio.cam_up, studio.fov_y_deg)
+    assert_true(sp[3] and _near(sp[0], pcx, 1.0) and _near(sp[1], pcy, 1.0), "offscreen target centres in its own pane")
+    studio.viewport_ctrl.bind_pane_texture_slot(0, -1, is_gpu_slot=False)
 
     # A panel centred in the window: the tween's offset is neutral and the target is on the optical axis.
     studio.viewport_xf = ViewportTransform.from_logical(RectF(140.0, 60.0, 1000.0, 600.0), 1280.0, 720.0, 1.0)

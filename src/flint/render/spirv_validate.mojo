@@ -279,7 +279,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
     var block_cont_target = List[Int]()
     var def_block = List[Int](length=bound, fill=-1)
     var def_ord = List[Int](length=bound, fill=-1)
-    var fn_uses = List[_UseCheck]()
+    var fn_uses = List[_UseCheck](capacity=min(len(words) // 2, 8192))
 
     var cur_block = -1
     var cur_inst_ord = 0

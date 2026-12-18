@@ -71,7 +71,7 @@ from flint.render.aaa_render_graph import (
     RgResourceAccess,
 )
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
-from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE, DualQuat
+from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_visbuffer import (
     AAA_MAX_PACKED_INSTANCES,
     hiz_depth_downsample_shader,
@@ -517,7 +517,7 @@ def test_t5_skinned_prev_pos_offset(mut ctx: TestContext) raises:
     var sk_entry = ren.add_skinned_mesh(sk_m, j_pack, j_w, 0)
 
     # Read back DEVICE_LOCAL buf_skinning via HOST_CACHED staging copy (zero raw .cpu_address dereference!)
-    var skin_off_bytes = (AAA_SKIN_PREV_POS_BASE + sk_entry.skin_bind_first_slot * 3) * 4
+    var skin_off_bytes = (ren.skin_layout.prev_pos_base + sk_entry.skin_bind_first_slot * 3) * 4
     var skin_floats = _readback_dev_floats(ren, 0, skin_off_bytes, 4)
     var at_bind0_x = skin_floats[0]
 

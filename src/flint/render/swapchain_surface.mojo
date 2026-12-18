@@ -259,30 +259,6 @@ struct SwapchainSurface(Movable):
         self.surface_paused = False
         self.surface_loss_count = 0
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.backend = existing.backend
-        self.present_mode = existing.present_mode
-        self.display_mode = existing.display_mode
-        self.width = existing.width
-        self.height = existing.height
-        self.handle = existing.handle^
-        self.frames_presented = existing.frames_presented
-        self.resize_generations = existing.resize_generations
-        self.last_error = existing.last_error^
-        self.hdr_caps = existing.hdr_caps
-        self.hdr_metadata = existing.hdr_metadata
-        self.paper_white_nits = existing.paper_white_nits
-        self.peak_luminance_nits = existing.peak_luminance_nits
-        self.hdr_metadata_applied = existing.hdr_metadata_applied
-        self.surface_paused = existing.surface_paused
-        self.surface_loss_count = existing.surface_loss_count
-        existing.backend = SURFACE_HEADLESS
-        existing.width = 0
-        existing.height = 0
-        existing.frames_presented = 0
-        existing.resize_generations = 0
-        existing.surface_paused = False
-
     def negotiate_hdr_metadata(
         mut self,
         mut vk: VulkanGpu,

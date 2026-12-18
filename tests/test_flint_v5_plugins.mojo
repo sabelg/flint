@@ -25,7 +25,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, isfinite, sin
 from std.memory import bitcast
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 
 from flint.ai import (
     AiPlugin,
@@ -173,6 +173,7 @@ from flint.net.plugin import (
     NetworkIdentityComponent,
     PredictionResource,
     ReplicationComponent,
+    ReplicationGraphResource,
     RollbackInputComponent,
     RollbackSessionResource,
     register_net_codecs,
@@ -745,6 +746,7 @@ def test_net_plugin_virtual_sim_replication() raises:
     server_app.step_one_frame(Float32(0.20))
     assert_equal(net_clock.packets_sent - hitch_start, UInt64(1))
 
+    assert_true(1 in server_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph.entities)
     # Server despawn -> DIRTY_DESTROY -> client despawn
     assert_true(server_app.world.despawn(srv_e))
     for _ in range(10):
@@ -752,7 +754,7 @@ def test_net_plugin_virtual_sim_replication() raises:
         sim.advance_ms(Float64(dt) * 1000.0)
         client_app.step_one_frame(dt)
 
-    assert_true(not server_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].replicator.entities[1].active)
+    assert_false(1 in server_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph.entities)
     assert_true(not client_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].receiver.entities[1].active)
     assert_true(not client_app.world.is_alive(cli_e))
 
@@ -911,6 +913,9 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     app.add_plugin(AudioPlugin(headless=True))
     app.add_plugin(RenderPlugin(tier=RENDER_TIER_0_HEADLESS_SIMD, width=64, height=64))
     app.add_plugin(NetPlugin())
+    var registered_counts = List[Int]()
+    for index in range(len(app.schedule.stages)):
+        registered_counts.append(len(app.schedule.stages[index].systems))
 
     app.add_plugin(WindowPlugin(headless=True))
     app.add_plugin(InputPlugin())
@@ -922,14 +927,26 @@ def test_plugin_idempotency_transform_ticks_and_generic_ids() raises:
     app.startup()
 
     assert_equal(len(app.schedule.stages[STAGE_FIRST].systems), 3)
-    assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 2)
-    assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 4)  # snapshot_prev_transforms + physics.fixed_step + physics.destruction + net.fixed_step
+    assert_equal(len(app.schedule.stages[STAGE_PRE_UPDATE].systems), 3)
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.physics.pre_sync"))
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.anim.ragdoll_cleanup"))
+    assert_true(app.has_system(STAGE_PRE_UPDATE, "flint.audio.voice_tap_pump"))
+    for index in range(len(registered_counts)):
+        assert_equal(len(app.schedule.stages[index].systems), registered_counts[index])
+    assert_equal(len(app.schedule.stages[STAGE_FIXED_UPDATE].systems), 6)
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.scene.snapshot_prev_transforms"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.physics.destruction"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.anim.ragdoll_pd_fixed"))
+    assert_true(app.has_system(STAGE_FIXED_UPDATE, "flint.net.rollback_driver"))
     assert_true(app.has_system(STAGE_UPDATE, "flint.anim.facial"))
     assert_true(app.has_system(STAGE_UPDATE, "flint.anim.secondary_motion"))
     assert_true(app.has_system(STAGE_UPDATE, "flint.anim.neural_motion"))
     assert_true(app.has_system(STAGE_UPDATE, "flint.anim.post_ik_deformation"))
-    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 9)
-    assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
+    assert_equal(len(app.schedule.stages[STAGE_UPDATE].systems), 14)
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.modular_apparel"))
+    assert_true(app.has_system(STAGE_UPDATE, "flint.anim.flrig_v2_runtime"))
+    assert_equal(len(app.schedule.stages[STAGE_POST_UPDATE].systems), 3)
+    assert_true(app.has_system(STAGE_POST_UPDATE, "flint.physics.render_sync"))
     assert_true(app.has_system(STAGE_LAST, "flint.audio.music_director"))
     assert_equal(len(app.schedule.stages[STAGE_LAST].systems), 3)
     assert_equal(len(app.schedule.stages[STAGE_SHUTDOWN].systems), 5)
@@ -2520,7 +2537,7 @@ def test_physics_collider_update_and_joint_rb_replace() raises:
     app.shutdown()
 
 
-def test_net_plugin_before_transform_plugin_zero_lag() raises:
+def test_net_plugin_before_transform_plugin_zero_lag(use_graph: Bool) raises:
     var sim = VirtualNetSim(
         seed=0x2244668811335577,
         one_way_latency_ms=5.0,
@@ -2540,6 +2557,7 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     srv_app.add_plugin(TransformPlugin())
     srv_app.startup()
     assert_equal(len(srv_app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
+    srv_app.resources.get_ptr_mut[NetConfigResource]().value()[].use_replication_graph = use_graph
     srv_app.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].mode = NET_MODE_VIRTUAL
     srv_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub^)
 
@@ -2548,6 +2566,7 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     cli_app.add_plugin(TransformPlugin())
     cli_app.startup()
     assert_equal(len(cli_app.schedule.stages[STAGE_POST_UPDATE].systems), 2)
+    cli_app.resources.get_ptr_mut[NetConfigResource]().value()[].use_replication_graph = use_graph
     cli_app.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].mode = NET_MODE_VIRTUAL
     cli_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli_hub^)
 
@@ -2573,14 +2592,16 @@ def test_net_plugin_before_transform_plugin_zero_lag() raises:
     srv_app.world.get_ptr_mut[LocalTransform](srv_e).value()[unsafe_offset=0].translation.x = Float32(50.0)
     srv_app.step_one_frame(dt)
     assert_true(abs(srv_app.world.get[GlobalTransform](srv_e).translation.x - Float32(50.0)) < Float32(1.0e-4))
-    ref srv_rep = srv_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0].replicator
-    var found_slot = -1
-    for i in range(len(srv_rep.entities)):
-        if srv_rep.entities[i].active and srv_rep.entities[i].net_id == 10:
-            found_slot = i
-            break
-    assert_true(found_slot >= 0)
-    assert_true(abs(srv_rep.entities[found_slot].pos.x - Float32(50.0)) < Float32(1.0e-4))
+    var captured_x: Float32
+    if use_graph:
+        ref graph = srv_app.resources.get_ptr[ReplicationGraphResource]().value()[].graph
+        assert_true(10 in graph.entities)
+        captured_x = graph.entities[10].pos.x
+    else:
+        ref replicator = srv_app.resources.get_ptr[NetReplicationResource]().value()[].replicator
+        assert_true(replicator.entities[10].active)
+        captured_x = replicator.entities[10].pos.x
+    assert_true(abs(captured_x - Float32(50.0)) < Float32(1.0e-4))
 
     for _ in range(5):
         srv_app.step_one_frame(dt)
@@ -4865,7 +4886,8 @@ def main() raises:
     print("[PASS] test_physics_collider_update_and_joint_rb_replace")
     passed += 1
 
-    test_net_plugin_before_transform_plugin_zero_lag()
+    test_net_plugin_before_transform_plugin_zero_lag(use_graph=True)
+    test_net_plugin_before_transform_plugin_zero_lag(use_graph=False)
     print("[PASS] test_net_plugin_before_transform_plugin_zero_lag")
     passed += 1
 

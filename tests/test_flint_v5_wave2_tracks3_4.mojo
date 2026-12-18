@@ -166,14 +166,31 @@ def _make_synthetic_gpos_mark_font(
     font.tables[tag_value("GPOS")] = 0
     font.lengths[tag_value("GPOS")] = len(font.data)
     font.valid = True
-    font.find_kern_lookups()
+    font._populate_default_gpos_caches()
     return font^
+
+
+def _step_music_frames(mut app: EngineApp, count: Int) raises:
+    var output = List[Float32]()
+    for _ in range(count):
+        ref server = app.resources.get_ptr_mut[AudioServer]().value()[]
+        var before = server.rt_sample_frame()
+        var frames = server.sample_rate // 40
+        server.render_offline_quantum(output, frames)
+        server.render_offline_quantum(output, frames)
+        assert_equal(server.rt_sample_frame() - before, Int64(2 * frames))
+        app.step_one_frame(Float32(0.05))
 
 
 def test_audio_middleware_music_director_and_default_occlusion() raises:
     var app = EngineApp(AppConfig(headless=True, worker_threads=0))
     TransformPlugin().build(app)
     AudioPlugin(headless=True).build(app)
+    app.startup()
+    # The director follows the mixer's sample clock. Drive its quanta from the
+    # test after joining the real-time thread started by the normal plugin.
+    app.resources.get_ptr_mut[AudioServer]().value()[].stop()
+    app.step_one_frame(Float32(0.0))  # Observe any startup samples before playback.
 
     # 1. Default-on physics acoustic occlusion (still overridable via physics_occlusion=False)
     assert_true(app.resources.has[AudioSyncStateResource]())
@@ -230,8 +247,7 @@ def test_audio_middleware_music_director_and_default_occlusion() raises:
     # - CombatDrums vertical stem should be rising
     # - SoundBank snapshot blend should have completed (`bus_gain(BUS_SFX) ~ 0.3`)
     md_ptr[unsafe_offset=0].director.set_intensity(Float32(1.0))
-    for _ in range(15):
-        app.step_one_frame(Float32(0.05))
+    _step_music_frames(app, 15)
 
     ref md_mid = app.resources.get_ptr[MusicDirectorResource]().value()[unsafe_offset=0].director
     assert_equal(md_mid.stingers_fired, 1)
@@ -240,8 +256,7 @@ def test_audio_middleware_music_director_and_default_occlusion() raises:
     assert_true(abs(app.resources.get_ptr[AudioDesignResource]().value()[unsafe_offset=0].bank.bus_gain(BUS_SFX) - Float32(0.3)) < Float32(0.02))
 
     # Step another 1.5s (total 2.25s = 4.5 beats -> crosses bar boundary beat 4.0!)
-    for _ in range(30):
-        app.step_one_frame(Float32(0.05))
+    _step_music_frames(app, 30)
 
     ref md_end = app.resources.get_ptr[MusicDirectorResource]().value()[unsafe_offset=0].director
     assert_equal(md_end.active_section, 1)  # Transitioned cleanly to Boss on bar boundary!

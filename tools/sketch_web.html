@@ -279,6 +279,21 @@
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
               preferredBackend, profile:urlParams.has("profileGpu"), meshlets:urlParams.get("meshlets") !== "off",
+              earlyDepth:urlParams.get("earlyDepth") !== "off",
+              skipUnusedHistory:urlParams.get("skipUnusedHistory") !== "off",
+              dirtyUploads:urlParams.get("dirtyUploads") !== "off",
+              groupBloom:urlParams.get("groupBloom") !== "off",
+              batchViews:urlParams.get("batchViews") !== "off",
+              tiledBloom:urlParams.get("tiledBloom") !== "off",
+              shadowCulling:urlParams.get("shadowCulling") !== "off",
+              reflectionCulling:urlParams.get("reflectionCulling") !== "off",
+              persistentDraws:urlParams.get("persistentDraws") !== "off",
+              groupSplatSort:urlParams.get("groupSplatSort") !== "off",
+              fastShading:urlParams.get("fastShading") !== "off",
+              specialize:urlParams.get("specialize") !== "off",
+              shadowCache:urlParams.get("shadowCache") !== "off",
+              hierarchicalZ:urlParams.get("hierarchicalZ")==="on" ? true :
+                urlParams.get("hierarchicalZ")==="off" ? false : undefined,
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               imageEffects: Array.isArray(flintMeta.image_effects) ? flintMeta.image_effects : [],
               onDeviceLost: () => {
@@ -1944,9 +1959,10 @@ void main() {
           setMemory: () => {},
           resources: () => ({}),
         };
-        const noopPaint = { imports: {}, flush: () => {}, restore: () => {}, setMemory: () => {}, resources: () => ({}) };
         const noopShadows = { enabled: false, dirty: false, strength: 0, matrix: new Float32Array(16), index: -1, imports: { flint_set_sun_shadow: () => {} }, selectSpot: () => 0, render: () => false, restore: () => {} };
-        let liveGeometry = moduleSource ? (gl ? makeFlintGeometry(gl, geometry, frames[0].draws) : noopGeom) : null;
+        // The Wasm ABI owns the CPU streams on either backend. A WebGPU
+        // upload consumes their revisions after the callback has finished.
+        const liveGeometry = moduleSource ? makeFlintGeometry(gl, geometry, frames[0].draws) : null;
         const importedDraws = [];
         const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
         const liveLights = (moduleSource || editLights) ? createFlintLights(frames[0].lights, maxLights) : null;
@@ -1958,7 +1974,7 @@ void main() {
         }
         const pick = moduleSource ? createFlintPicker(geometry, frames[0].draws,
           (draw, handle) => scene.resolve(animatedDraw(draw, handle))) : null;
-        let paint = gl ? createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry) : noopPaint;
+        const paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry, webgpuRenderer);
         let modelsChanged = false;
         const models = createFlintModels(importedGeometry, paint, scene, () => { modelsChanged = true; });
         let shadows = gl ? createFlintShadows(gl, shader) : noopShadows;
@@ -3481,7 +3497,7 @@ void main() {
         applyUrlHashNow();
         window.addEventListener("hashchange", applyUrlHashNow);
 
-        let displayed = [], viewerReady = false, externalPaused = false;
+        let displayed = [], displayedView = null, viewerReady = false, externalPaused = false;
         const queryMesh = createFlintRayQueries(geometry);
         function setExternalPaused(nextPaused) {
           const want = Boolean(nextPaused);
@@ -3501,6 +3517,42 @@ void main() {
             setPaused: setExternalPaused,
             getPaused: () => externalPaused,
             getCameraState,
+            getRenderSnapshot(options) {
+              if (options?.complete) return refinement.then(() => {
+                if (refinementErrors.length || inexactMeshes.size) throw Error("Detailed assets unavailable");
+                return window.flintViewer.getRenderSnapshot();
+              });
+              if (!displayedView) return null;
+              const meshes = {}, images = {}, draws = [];
+              for (const d of displayed) {
+                const source = geometry[d.id]?.source;
+                if (!source?.positions?.length) continue;
+                if (!meshes[d.id]) {
+                  const mesh = meshes[d.id] = {};
+                  for (const key of ["positions", "normals", "colors", "uvs", "uvs1", "indices"]) {
+                    if (source[key]?.length) mesh[key] = source[key].slice();
+                  }
+                }
+                const tex = d.maps?.[0] || 0;
+                if (tex && !images[tex]) {
+                  const image = paint.imageAt?.(tex) ?? capturedImages[tex];
+                  if (!image) throw Error("Missing albedo slot " + tex);
+                  const {w, h, rgba} = image;
+                  images[tex] = {w, h, rgba: rgba.slice()};
+                }
+                // PCG batches already contain one world transform per instance.
+                const batch = d.isInstancedBatch && d.instanceMatrices;
+                for (let i = 0; i < (batch ? d.instanceCount : 1); i++) {
+                  const matrix = batch ? batch.slice(i * 16, i * 16 + 16) : d.matrix;
+                  draws.push({id: d.id, matrix: Array.from(matrix), tex, uvMask: d.uvMask || 0,
+                    color: Array.from(d.color || [1, 1, 1]), uvScale: Array.from(d.uvScale || [1, 1]),
+                    emission: Array.from(d.emission || [0, 0, 0])});
+                }
+              }
+              const view = {...displayedView};
+              for (const key of ["eye", "right", "up", "forward", "sun"]) view[key] = Array.from(view[key]);
+              return {...view, meshes, images, draws};
+            },
             getRemixHash,
             applyRemixHash,
             loadGhost: loadGhostPayload,
@@ -3704,7 +3756,7 @@ void main() {
           snapshotPending = false;
         }
         // Backend-agnostic draw planner: real AABB frustum culling runs on BOTH WebGPU (gl=null) and WebGL2.
-        let planner = createFlintDrawPlanner(gl);
+        let planner = createFlintDrawPlanner(gl, urlParams.get("cacheBounds") !== "off");
         const sceneryDetail=flintSceneryDetail(presentation?.detailLevels,geometry,uploadMesh);
         const audioTelemetryF32 = new Float32Array(16);
         const wgpuViewProj = new Float32Array(16);
@@ -4417,6 +4469,8 @@ void main() {
             }
           }
           displayed = draws;
+          displayedView = { eye: cameraEye, right, up, forward, slope: tanHalfFov,
+            aspect, halfHeight, far: farPlane, sun: frame.sun || [0.3, 0.8, 0.2] };
           drawContactMarkers?.();
           const groupsChanged = renderedRevision !== scene.revision || modelsChanged;
           modelsChanged = false;
@@ -4441,13 +4495,16 @@ void main() {
             }
             const wgpuPlanes = presentation?.frustumCulling === false ? null :
               flintClipPlanes(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
-            const wgpuDraws = [];
+            const wgpuDraws = [], meshletCandidates = new Set();
             for (const draw of draws) {
-              if (wgpuPlanes && !draw.isInstancedBatch && !planner.visible(wgpuPlanes, geometry[draw.id], draw.matrix)) {
+              const state = !wgpuPlanes || draw.isInstancedBatch || (draw.customShaderId ?? -1)>=0 ? 2 :
+                planner.classify(wgpuPlanes,geometry[draw.id],draw.matrix);
+              if (!state) {
                 culled++;
               } else {
                 const detail = draw.isInstancedBatch ? draw : sceneryDetail(draw, cameraEye);
                 if (detail !== draw) distantDraws++;
+                if (state===1 && detail.id===draw.id) meshletCandidates.add(detail);
                 wgpuDraws.push(detail);
               }
             }
@@ -4467,7 +4524,7 @@ void main() {
               halfHeight,
               time: elapsed || now * 0.001,
               frame,
-              draws: wgpuDraws,
+              draws: wgpuDraws, meshletCandidates, clipPlanes: wgpuPlanes,
               geometry,
               lightRows: liveLights?.activeRows ?? frame.lights,
               lookdevState,
@@ -4523,7 +4580,8 @@ void main() {
               flintClipPlanes(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight, farPlane);
             const opaque = [], transparent = [], waterDraws = [];
             for (const draw of draws) {
-              if (planes && !draw.isInstancedBatch && !planner.visible(planes, geometry[draw.id], draw.matrix)) culled++;
+              if (planes && !draw.isInstancedBatch && (draw.customShaderId ?? -1)<0 &&
+                  !planner.classify(planes,geometry[draw.id],draw.matrix)) culled++;
               else {
                 const detail = draw.isInstancedBatch ? draw : sceneryDetail(draw, cameraEye);
                 if (detail !== draw) distantDraws++;
@@ -5019,9 +5077,9 @@ void main() {
             planner.restore();
             for (const batch of pcgInstanceBatches) batch.instanceBuffer = null;
             installTextures();
-            liveGeometry?.restore();
+            liveGeometry?.restore(gl);
             importedGeometry.restore(gl);
-            paint?.restore();
+            paint?.restore(gl);
             liveLights?.restore();
             shadows?.restore();
             spotShadow.restore();
@@ -5053,9 +5111,7 @@ void main() {
             stats.backend = "webgl2";
             canvas.dataset.renderBackend = "webgl2";
             maxLights = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-            planner = createFlintDrawPlanner(gl);
-            if (moduleSource) liveGeometry = makeFlintGeometry(gl, geometry, frames[0].draws);
-            paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry);
+            planner = createFlintDrawPlanner(gl, urlParams.get("cacheBounds") !== "off");
             shadows = createFlintShadows(gl, shader);
             spotShadow = createFlintShadows(gl, shader, true);
             if (presentation?.spotShadow) {
@@ -5080,6 +5136,9 @@ void main() {
             lastView = null;
           });
         const upgrades = @FLINT_STREAMED_ASSETS@;
+        const refinementErrors=[];
+        let markRefined;
+        const refinement=new Promise(resolve=>{markRefined=resolve;});
         const pendingMeshes = new Map(), inexactMeshes = new Set();
         for (const item of upgrades) if (item.kind === "mesh") {
           inexactMeshes.add(item.slot);
@@ -5153,6 +5212,7 @@ void main() {
               }
               lastView=null;
             } catch (error) {
+              refinementErrors.push(error);
               console.warn("Flint kept the preview " + kind, slot, error.message);
             } finally {
               if (item.done) { item.done(); pendingMeshes.delete(slot); }
@@ -5166,7 +5226,10 @@ void main() {
           if (startupLosses && gl) restoreContext();
           else frameRequest = requestAnimationFrame(render);
         }
-        requestAnimationFrame(() => { if (upgrades.length) refineAssets(); });
+        requestAnimationFrame(() => {
+          if(upgrades.length)refineAssets().catch(error=>{refinementErrors.push(error);}).finally(markRefined);
+          else markRefined();
+        });
       }
       openTake().catch((error) => {
         window.dispatchEvent(new CustomEvent("flint-error", {detail: error.message}));

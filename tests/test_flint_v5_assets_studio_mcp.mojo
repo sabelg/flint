@@ -67,7 +67,7 @@ from flint.assets.hdr_image import (
 from flint.assets.image import append_be32, append_chunk, decode_png, encode_png, write_png
 from flint.assets.jpeg import decode_image_auto, decode_jpeg
 from flint.assets.json import parse_json
-from flint.assets.ktx2 import decode_ktx2, decompress_zstd
+from flint.assets.ktx2 import default_ktx2_gpu_target, decode_ktx2, decode_ktx2_gpu, decompress_zstd
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.meshlet import AaaGeometryPool, MeshLodSlice, _SymQuadric, simplify_mesh_qem
 from flint.assets.model import NativeAnimation, NativeChannel, NativeMesh, NativeModel, NativeNode, NativeTexture
@@ -2730,7 +2730,12 @@ def test_i_f20_residency_and_f21_codecs(tmp_root: String) raises:
     for b in glb_bin: kglb.append(b)
     var kmdl = parse_native_glb(kglb)
     _assert(kmdl.loaded() and len(kmdl.textures) == 1 and kmdl.textures[0].width == 4, "GLB KHR_texture_basisu KTX2 decode failed")
-    _assert(kmdl.textures[0].pixels[0] == UInt32(0xFE123456), "GLB KHR_texture_basisu pixel mismatch")
+    ref texture = kmdl.textures[0]
+    var expected_gpu = decode_ktx2_gpu(k_uastc, default_ktx2_gpu_target())
+    _assert(texture.has_gpu_mips() and expected_gpu.valid, "GLB KHR_texture_basisu GPU mip missing")
+    _assert(texture.gpu_vk_format == expected_gpu.vk_format and texture.gpu_mips[0] == expected_gpu.mips[0].data, "GLB KHR_texture_basisu GPU payload mismatch")
+    var cpu_image = decode_ktx2(texture.encoded)
+    _assert(cpu_image.valid and len(cpu_image.pixels) == 16 and cpu_image.pixels[0] == UInt32(0xFE123456), "GLB KHR_texture_basisu pixel mismatch")
     _assert(kmdl.meshes[0].tangents[3] < Float32(0.0) and abs(kmdl.meshes[0].emissive_strength - Float32(3.0)) < Float32(1e-3), "GLB INT8 TANGENT / emissiveStrength failed")
 
     # ---- F21: Progressive SOF2 JPEG (17x13 multi-scan 4:2:0 color + DRI/RST + DC refine + AC first EOBRUN + AC refine ZRL) ----

@@ -49,7 +49,6 @@ from flint.wasm_jit.types import (
     WASM_VT_I32,
     WASM_VT_V128,
     WasmJitModuleInput,
-    jit_count_entry_bb_ops,
     jit_decode_blocktype,
     jit_is_scalar_valtype,
     jit_is_supported_valtype,
@@ -63,7 +62,8 @@ from flint.wasm_jit.types import (
     jit_type_sig_supported,
     jit_valtype_slots,
 )
-from flint.wasm_jit.exec_mem import WasmJitCompiledModule
+from flint.wasm_jit.metering import WasmFuelPlan, skip_immediate
+from flint.wasm_jit.exec_mem import JitStackBudget, WasmJitCompiledModule
 
 
 # ---------------------------------------------------------------------------
@@ -1019,11 +1019,14 @@ def _xtrap(mut e: X86_64Emitter, code: UInt64, trap_exit_pc: Int):
     e.jmp_to(trap_exit_pc)
 
 
-def _xfuel(mut e: X86_64Emitter, cost: Int, trap_exit_pc: Int):
-    e.sub_ri64(_R12, cost)
-    var p_ok = e.jcc_rel32(_CC_GE)
-    _xtrap(e, WASM_TRAP_OUT_OF_FUEL, trap_exit_pc)
-    e.patch_rel32(p_ok, e.pc())
+def _xfuel(mut e: X86_64Emitter, cost: Int, exhausted: Int):
+    if cost <= 0x7FFF_FFFF:
+        e.sub_ri64(_R12, cost)
+    else:
+        e.mov_ri64(_R11, UInt64(cost))
+        e.sub_rr64(_R12, _R11)
+    var fail = e.jcc_rel32(_CC_L)
+    e.patch_rel32(fail, exhausted)
 
 
 def _xmem_addr_checked(mut e: X86_64Emitter, offset_u32: UInt32, width: Int, trap_exit_pc: Int):
@@ -1329,6 +1332,8 @@ def _compile_x64_func(
     mod: WasmJitModuleInput,
     local_fidx: Int,
     trap_exit_pc: Int,
+    exhausted: Int,
+    mut budget: JitStackBudget,
     mut call_patches: List[Tuple[Int, Int]],
     win64_abi: Bool = False,
 ) -> Bool:
@@ -1412,7 +1417,7 @@ def _compile_x64_func(
     _xtrap(e, WASM_TRAP_STACK_OVERFLOW, trap_exit_pc)
     e.patch_rel32(p_stk_ok, e.pc())
 
-    _xfuel(e, jit_count_entry_bb_ops(fb.code), trap_exit_pc)
+    var fuel = WasmFuelPlan(fb.code)
 
     # 16-byte aligned local frame on RSP; pin base in RBP
     var frame_bytes = ((unpinned_slots * 8 + 15) // 16) * 16
@@ -1455,6 +1460,7 @@ def _compile_x64_func(
     var v128_depths = List[Int]()
     var depth = 0
     var max_depth = 0
+    var max_retained = 0
     ref code = fb.code
     var pc = 0
     var clen = len(code)
@@ -1466,6 +1472,8 @@ def _compile_x64_func(
         pc += 1
         var top_idx = len(ctrl) - 1
         var is_dead = ctrl[top_idx].unreachable
+        if not is_dead and fuel.cost[pc - 1] > 0:
+            _xfuel(e, fuel.cost[pc - 1], exhausted)
 
         if op == 0x02 or op == 0x03 or op == 0x04:  # block / loop / if
             var bt_pc = pc
@@ -1489,7 +1497,6 @@ def _compile_x64_func(
                 if not is_dead:
                     e.test_rr32(_RAX, _RAX)
                     p_else = e.jcc_rel32(_CC_E)
-                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_IF, param_arity, result_arity, base_depth, e.pc(), bt_pc)
                 blk.else_patch = p_else
                 blk.unreachable = is_dead
@@ -1500,8 +1507,6 @@ def _compile_x64_func(
                     ok = False
                     break
                 var loop_start = e.pc()
-                if not is_dead:
-                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_LOOP, param_arity, result_arity, base_depth, loop_start, bt_pc)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
@@ -1510,8 +1515,6 @@ def _compile_x64_func(
                 if not is_dead and base_depth < 0:
                     ok = False
                     break
-                if not is_dead:
-                    _xfuel(e, 1, trap_exit_pc)
                 var blk = _X64CtrlBlock(_XCTRL_BLOCK, param_arity, result_arity, base_depth, e.pc(), bt_pc)
                 blk.unreachable = is_dead
                 ctrl.append(blk^)
@@ -1531,8 +1534,6 @@ def _compile_x64_func(
             _x64_trim_v128_depths(v128_depths, depth)
             var parent_dead = ctrl[top_idx - 1].unreachable if top_idx > 0 else False
             ctrl[top_idx].unreachable = parent_dead
-            if not parent_dead:
-                _xfuel(e, 1, trap_exit_pc)
             continue
 
         if op == 0x0B:  # end
@@ -1559,68 +1560,7 @@ def _compile_x64_func(
             continue
 
         if is_dead:
-            if (
-                op == 0x0C
-                or op == 0x0D
-                or op == 0x10
-                or op == 0x12
-                or (op >= 0x20 and op <= 0x26)
-                or op == 0xD2
-            ):
-                _ = jit_read_u32_leb(code, pc)
-            elif op == 0xD0:
-                pc += 1
-            elif op == 0xD1:
-                pass
-            elif op == 0x0E:
-                var n_t = Int(jit_read_u32_leb(code, pc))
-                if n_t < 0 or n_t >= clen - pc or n_t > 16384:
-                    ok = False
-                    break
-                for _ in range(n_t + 1):
-                    _ = jit_read_u32_leb(code, pc)
-            elif op == 0x11 or op == 0x13:
-                _ = jit_read_u32_leb(code, pc)
-                _ = jit_read_u32_leb(code, pc)
-            elif op == 0x1C:
-                var nv = Int(jit_read_u32_leb(code, pc))
-                pc += nv
-            elif op >= 0x28 and op <= 0x3E:
-                _ = jit_read_u32_leb(code, pc)
-                _ = jit_read_u32_leb(code, pc)
-            elif op == 0x3F or op == 0x40:
-                pc += 1
-            elif op == 0x41:
-                _ = jit_read_i32_leb(code, pc)
-            elif op == 0x42:
-                _ = jit_read_i64_leb(code, pc)
-            elif op == 0x43:
-                pc += 4
-            elif op == 0x44:
-                pc += 8
-            elif op == 0xFC:
-                var sub = Int(jit_read_u32_leb(code, pc))
-                if sub == 10:
-                    pc += 2
-                elif sub == 11:
-                    pc += 1
-                elif sub == 8:
-                    _ = jit_read_u32_leb(code, pc)
-                    pc += 1
-                elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
-                    _ = jit_read_u32_leb(code, pc)
-                elif sub == 12 or sub == 14:
-                    _ = jit_read_u32_leb(code, pc)
-                    _ = jit_read_u32_leb(code, pc)
-            elif op == 0xFD:
-                var sub = Int(jit_read_u32_leb(code, pc))
-                if sub == 0 or sub == 11:
-                    _ = jit_read_u32_leb(code, pc)
-                    _ = jit_read_u32_leb(code, pc)
-                elif sub == 12 or sub == 13:
-                    pc += 16
-                elif sub >= 21 and sub <= 34:
-                    pc += 1
+            skip_immediate(code, pc, op)
             continue
 
         if op == 0x00:  # unreachable
@@ -1792,6 +1732,7 @@ def _compile_x64_func(
             else:
                 call_patches.append((e.call_rel32(), callee_global - n_imports))
             var call_base = depth - c_np
+            max_retained = max(max_retained, call_base)
             _x64_trim_v128_depths(v128_depths, call_base)
             var cur_d = call_base
             for ri in range(len(c_sig.results)):
@@ -1856,6 +1797,7 @@ def _compile_x64_func(
             e.call_reg(_R11)
             e.patch_rel32(p_ind_done, e.pc())
             var call_base = depth - c_np
+            max_retained = max(max_retained, call_base)
             _x64_trim_v128_depths(v128_depths, call_base)
             var cur_d = call_base
             for ri in range(len(c_sig.results)):
@@ -2078,7 +2020,6 @@ def _compile_x64_func(
                                         lcache.invalidate()
                                         var inv_cc = _x64_i32_cmp_cc(op3) ^ 1
                                         var p_else = e.jcc_rel32(inv_cc)
-                                        _xfuel(e, 1, trap_exit_pc)
                                         var base_depth = depth - bt_res[1]
                                         var blk = _X64CtrlBlock(
                                             _XCTRL_IF, bt_res[1], bt_res[2], base_depth, e.pc(), bt_pc_f
@@ -3128,6 +3069,7 @@ def _compile_x64_func(
         while len(e.bytes) > saved_pc:
             _ = e.bytes.pop()
         return False
+    budget.account(max_retained, param_slots, max_depth)
     return True
 
 
@@ -3221,12 +3163,15 @@ def jit_compile_x86_64(mod: WasmJitModuleInput, win64_abi: Bool = False) -> Wasm
     e.ret()
 
     # 3. Compile every defined Wasm function
+    var exhausted = e.pc()
+    e.xor_rr32(_R12, _R12)
+    _xtrap(e, WASM_TRAP_OUT_OF_FUEL, trap_exit_pc)
     out.func_entry_offsets = List[Int](length=n_defs, fill=-1)
     var call_patches = List[Tuple[Int, Int]]()
     for fi in range(n_defs):
         var fn_pc = e.pc()
         var pre_patches = len(call_patches)
-        if _compile_x64_func(e, mod, fi, trap_exit_pc, call_patches, win64_abi):
+        if _compile_x64_func(e, mod, fi, trap_exit_pc, exhausted, out.stack_budget, call_patches, win64_abi):
             out.func_entry_offsets[fi] = fn_pc
             out.compiled_func_count += 1
         else:

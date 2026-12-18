@@ -665,9 +665,9 @@ def emit_visbuffer_shade_preamble(
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), s.float(0.0))
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), s.float(0.0))
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), s.float(0.0))
+        s.end_if()
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), s.float(0.0))
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), s.float(0.0))
-        s.end_if()
         s.begin_if(demod_spec)
         var zero_f16 = s.pack_f16x2(s.float(0.0), s.float(0.0))
         var sky_r_f16 = s.pack_f16x2(s.float(0.0), s.float(1.0))
@@ -2214,9 +2214,10 @@ def emit_visbuffer_shade_lighting_and_output(
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(3)), d_fin_r)
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(4)), d_fin_g)
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(5)), d_fin_b)
+    s.end_if()
+    # TSR reads motion from post scratch even when GI denoising is off.
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(6)), vel_u)
     s.store_float(b_post, s.iadd(post_pix_base, s.uint(7)), vel_v)
-    s.end_if()
 
     var hdr_out_r = s.select_f(demod_gi, g_fin_r, s.fma(d_fin_r, g_fin_r, c_fin_r))
     var hdr_out_g = s.select_f(demod_gi, g_fin_g, s.fma(d_fin_g, g_fin_g, c_fin_g))

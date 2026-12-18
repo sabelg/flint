@@ -37,6 +37,7 @@ from flint.render.shader_dsl import (
     mix,
     mix_vec3,
     select_f,
+    select_u,
     sin_f,
     smoothstep,
     sqrt_f,
@@ -459,12 +460,11 @@ struct StylizedLookdevConfig(Copyable, Movable):
 
 @always_inline
 def _clamp_pixel_offset(coord: GpuU32, limit: GpuU32, delta: Int) -> GpuU32:
-    var mod_addr = coord.mod_addr
-    var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=mod_addr)
     var max_c = limit - UInt32(1)
     if delta < 0:
+        # Keep both branches in the DSL so IR-only passes never use raw SPIR-V IDs.
         var d = UInt32(-delta)
-        return GpuU32(mod_addr, m[].select_u(coord.ge(d).id, (coord - d).id, m[].uint(0)))
+        return select_u(coord.ge(d), coord - d, coord - coord)
     if delta > 0:
         return min_u(max_c, coord + UInt32(delta))
     return coord
@@ -472,11 +472,9 @@ def _clamp_pixel_offset(coord: GpuU32, limit: GpuU32, delta: Int) -> GpuU32:
 
 @always_inline
 def _clamp_pixel_offset_dyn(coord: GpuU32, limit: GpuU32, step: GpuU32, neg: Bool) -> GpuU32:
-    var mod_addr = coord.mod_addr
-    var m = Pointer[AaaSpirvModule, MutAnyOrigin](unsafe_from_address=mod_addr)
     var max_c = limit - UInt32(1)
     if neg:
-        return GpuU32(mod_addr, m[].select_u(coord.ge(step).id, (coord - step).id, m[].uint(0)))
+        return coord - min_u(coord, step)
     return min_u(max_c, coord + step)
 
 

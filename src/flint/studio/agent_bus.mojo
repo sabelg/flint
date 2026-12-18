@@ -1126,6 +1126,7 @@ struct AgentTelemetryBus(Copyable, Movable):
         tool_kind: String,
         file_path: String = "",
         now_sec: Float64 = 0.0,
+        rejected_turn_id: UInt32 = 0,
     ) -> UInt64:
         var si = self.find_session_index(agent_id)
         if si < 0:
@@ -1142,8 +1143,14 @@ struct AgentTelemetryBus(Copyable, Movable):
         var st = AgentStep(sid, agent_id, self.sessions[si].active_turn_id, STEP_SOURCE_ACP, kind, title, file_path)
         st.external_call_id = external_call_id
         st.file_path = file_path
-        st.status = STEP_RUNNING
         st.started_sec = now_sec
+        if rejected_turn_id != 0:
+            # Audit a late request without reopening the UI or disturbing a newer turn.
+            st.turn_id = rejected_turn_id
+            st.status = STEP_REJECTED
+            st.progress = Float32(1.0)
+            return self._append_step(si, st^)
+        st.status = STEP_RUNNING
         self.sessions[si].status = _status_for_action(kind)
         self.sessions[si].active_callout = title
         self.sessions[si].active_progress = Float32(0.25)

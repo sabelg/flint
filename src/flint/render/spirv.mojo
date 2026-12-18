@@ -795,7 +795,7 @@ comptime OP_TYPE_RAY_QUERY_KHR: UInt32 = 4472
 comptime OP_RAY_QUERY_INITIALIZE_KHR: UInt32 = 4473
 comptime OP_RAY_QUERY_TERMINATE_KHR: UInt32 = 4474
 comptime OP_RAY_QUERY_PROCEED_KHR: UInt32 = 4477
-comptime OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: UInt32 = 4478
+comptime OP_RAY_QUERY_CONFIRM_INTERSECTION_KHR: UInt32 = 4476
 comptime OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: UInt32 = 4479
 comptime OP_RAY_QUERY_GET_INTERSECTION_T_KHR: UInt32 = 6018
 comptime OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_CUSTOM_INDEX_KHR: UInt32 = 6019
@@ -826,6 +826,7 @@ comptime STORAGE_UNIFORM_CONSTANT: UInt32 = 0
 comptime STORAGE_OUTPUT: UInt32 = 3
 
 comptime DECORATION_FLAT: UInt32 = 14
+comptime DECORATION_NON_WRITABLE: UInt32 = 24
 comptime DECORATION_LOCATION: UInt32 = 30
 comptime DECORATION_NON_UNIFORM: UInt32 = 5300
 
@@ -843,7 +844,7 @@ comptime CAPABILITY_STORAGE_IMAGE_READ_WITHOUT_FORMAT: UInt32 = 55
 comptime CAPABILITY_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT: UInt32 = 56
 comptime CAPABILITY_GROUP_NON_UNIFORM_ARITHMETIC: UInt32 = 63
 comptime CAPABILITY_GROUP_NON_UNIFORM_BALLOT: UInt32 = 64
-comptime CAPABILITY_GEOMETRY: UInt32 = 6
+comptime CAPABILITY_GEOMETRY: UInt32 = 2
 
 comptime STORAGE_WORKGROUP: UInt32 = 4
 
@@ -1068,8 +1069,6 @@ struct AaaSpirvModule(Movable):
         # Hardware 2D Storage Images (Rgba16f, R11fG11fB10f, and Unknown formatless, Sampled=2)
         self.type_storage_image_rgba16f = self.fresh()
         emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_rgba16f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_RGBA16F)
-        self.type_storage_image_r11g11b10f = self.fresh()
-        emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_r11g11b10f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R11F_G11F_B10F)
         self.type_storage_image_unknown = self.fresh()
         emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_unknown, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_UNKNOWN)
 
@@ -1279,6 +1278,8 @@ struct AaaSpirvModule(Movable):
         emit(self.globals, OP_VARIABLE, self.buffer_pointer, id, STORAGE_BUFFER)
         emit(self.decorations, OP_DECORATE, id, DECORATION_DESCRIPTOR_SET, UInt32(set))
         emit(self.decorations, OP_DECORATE, id, DECORATION_BINDING, UInt32(binding))
+        if self.exec_model == MODEL_VERTEX:
+            emit(self.decorations, OP_DECORATE, id, DECORATION_NON_WRITABLE)
         self.interface_vars.append(id)
         return id
 
@@ -1969,6 +1970,7 @@ struct AaaSpirvModule(Movable):
             emit(self.globals, OP_TYPE_POINTER, ptr_in_uint, STORAGE_INPUT, self.type_uint)
             emit(self.globals, OP_VARIABLE, ptr_in_uint, self.primitive_id_var, STORAGE_INPUT)
             emit(self.decorations, OP_DECORATE, self.primitive_id_var, DECORATION_BUILT_IN, BUILT_IN_PRIMITIVE_ID)
+            emit(self.decorations, OP_DECORATE, self.primitive_id_var, DECORATION_FLAT)
             self.interface_vars.append(self.primitive_id_var)
         var id = self.fresh()
         emit(self.code, OP_LOAD, self.type_uint, id, self.primitive_id_var)
@@ -2088,6 +2090,12 @@ struct AaaSpirvModule(Movable):
     def storage_image_2d(mut self, binding: Int, set: Int = 0, format: UInt32 = IMAGE_FORMAT_RGBA16F) -> Tuple[UInt32, UInt32]:
         var img_t = self.type_storage_image_rgba16f
         if format == IMAGE_FORMAT_R11F_G11F_B10F:
+            # Even an unused extended OpTypeImage requires this capability.
+            if self.type_storage_image_r11g11b10f == 0:
+                if CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS not in self.capabilities:
+                    self.capabilities.append(CAPABILITY_STORAGE_IMAGE_EXTENDED_FORMATS)
+                self.type_storage_image_r11g11b10f = self.fresh()
+                emit(self.globals, OP_TYPE_IMAGE, self.type_storage_image_r11g11b10f, self.type_float, DIM_2D, 0, 0, 0, 2, IMAGE_FORMAT_R11F_G11F_B10F)
             img_t = self.type_storage_image_r11g11b10f
         elif format == IMAGE_FORMAT_UNKNOWN:
             img_t = self.type_storage_image_unknown

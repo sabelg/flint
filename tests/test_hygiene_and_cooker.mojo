@@ -218,9 +218,13 @@ def _make_minimal_wav_16bit(sample_rate: Int = 22050, num_samples: Int = 64) -> 
 def test_f01_hygiene_env_and_paths(tmp_root: String, repo_root: String) raises:
     print("  [1/6] F01: Zero game leaks, FLINT_* env vars, and project-named log paths...")
     var grep_out = tmp_root + "/f01_grep.out"
+    # Match the legacy environment prefix at an identifier boundary so
+    # legitimate USD asset constants such as USD_MAX_FILE_BYTES stay valid.
+    var leaks = "Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|(^|[^[:alnum:]_])SD_[A-Z0-9_]+"
+    assert_equal(_run_sh("echo 'getenv(SD_LOG)' | grep -E " + _sh_quote(leaks), grep_out), 0)
+    assert_equal(_run_sh("echo 'USD_MAX_FILE_BYTES' | grep -E " + _sh_quote(leaks), grep_out), 1)
     var rc = _run_sh(
-        "grep -rnE 'Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|SD_[A-Z0-9_]+' "
-        + _sh_quote(repo_root + "/src/flint/"),
+        "grep -rnE " + _sh_quote(leaks) + " " + _sh_quote(repo_root + "/src/flint/"),
         grep_out,
     )
     assert_equal(rc, 1)

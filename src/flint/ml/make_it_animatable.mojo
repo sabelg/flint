@@ -1544,13 +1544,8 @@ def _retarget_generic(clip: MbClip, model: NativeModel, opts: RetargetClipOption
     var target = skeleton_from_model(model, skin)
     var fr = _armature_frame(model, target)
     var folded = abs(fr.s - 1) > 1e-5 or abs(abs(fr.r.w) - 1) > 1e-6 or fr.t.length() > 1e-6
-    if folded:
-        for j in range(target.count()):
-            if target.parents[j] < 0:
-                target.rest_t[j] = fr.t + fr.r.rotate(target.rest_t[j] * fr.s)
-                target.rest_r[j] = fr.r.multiply(target.rest_r[j]).normalized()
-            else:
-                target.rest_t[j] = target.rest_t[j] * fr.s
+    # skeleton_from_model already includes the armature in the rest pose.
+    # Only the exported root keys need the inverse transform back to node space.
     var tm = detect_humanoid_roles(target)
     if not tm.has_legs() or tm.joint[R_HIPS] < 0:
         raise Error("retarget_clip: no humanoid legs found in skin " + String(skin) + " (" + String(tm) + "): "

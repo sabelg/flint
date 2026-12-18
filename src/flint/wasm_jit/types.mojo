@@ -405,6 +405,64 @@ def jit_read_u64_le(code: List[UInt8], mut pc: Int) -> UInt64:
     return lo | (hi << 32)
 
 
+def jit_skip_immediate(code: List[UInt8], mut pc: Int, op: UInt8):
+    """Advance over a validated opcode's operands, including s33 types and SIMD."""
+    if op >= 0x02 and op <= 0x04:
+        _ = jit_read_s33_leb(code, pc)
+    elif op == 0x0E:
+        var count = Int(jit_read_u32_leb(code, pc))
+        for _ in range(min(count + 1, len(code) - pc)):
+            _ = jit_read_u32_leb(code, pc)
+    elif op == 0x0C or op == 0x0D or op == 0x10 or op == 0x12 or (op >= 0x20 and op <= 0x26) or op == 0xD2:
+        _ = jit_read_u32_leb(code, pc)
+    elif op == 0xD0:
+        pc += 1
+    elif op == 0xD1:
+        pass
+    elif op == 0x11 or op == 0x13:
+        _ = jit_read_u32_leb(code, pc)
+        _ = jit_read_u32_leb(code, pc)
+    elif op == 0x1C:
+        var nv = Int(jit_read_u32_leb(code, pc))
+        pc += nv
+    elif op >= 0x28 and op <= 0x3E:
+        _ = jit_read_u32_leb(code, pc)
+        _ = jit_read_u32_leb(code, pc)
+    elif op == 0x3F or op == 0x40:
+        pc += 1
+    elif op == 0x41:
+        _ = jit_read_i32_leb(code, pc)
+    elif op == 0x42:
+        _ = jit_read_i64_leb(code, pc)
+    elif op == 0x43:
+        pc += 4
+    elif op == 0x44:
+        pc += 8
+    elif op == 0xFC:
+        var sub = Int(jit_read_u32_leb(code, pc))
+        if sub == 10:
+            pc += 2
+        elif sub == 11:
+            pc += 1
+        elif sub == 8:
+            _ = jit_read_u32_leb(code, pc)
+            pc += 1
+        elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
+            _ = jit_read_u32_leb(code, pc)
+        elif sub == 12 or sub == 14:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+    elif op == 0xFD:
+        var sub = Int(jit_read_u32_leb(code, pc))
+        if sub == 0 or sub == 11:
+            _ = jit_read_u32_leb(code, pc)
+            _ = jit_read_u32_leb(code, pc)
+        elif sub == 12 or sub == 13:
+            pc += 16
+        elif sub >= 21 and sub <= 34:
+            pc += 1
+
+
 def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
     """Counts Wasm instructions in the function's entry basic block (capped to `[1, 255]`)
     for single-instruction prologue fuel metering matching interpreter per-op quotas."""
@@ -424,54 +482,7 @@ def jit_count_entry_bb_ops(code: List[UInt8]) -> Int:
             or op == 0x13
         ):
             break
-        if op == 0x10 or (op >= 0x20 and op <= 0x26) or op == 0xD2:
-            _ = jit_read_u32_leb(code, pc)
-        elif op == 0xD0:
-            pc += 1
-        elif op == 0xD1:
-            pass
-        elif op == 0x11:
-            _ = jit_read_u32_leb(code, pc)
-            _ = jit_read_u32_leb(code, pc)
-        elif op == 0x1C:
-            var nv = Int(jit_read_u32_leb(code, pc))
-            pc += nv
-        elif op >= 0x28 and op <= 0x3E:
-            _ = jit_read_u32_leb(code, pc)
-            _ = jit_read_u32_leb(code, pc)
-        elif op == 0x3F or op == 0x40:
-            pc += 1
-        elif op == 0x41:
-            _ = jit_read_i32_leb(code, pc)
-        elif op == 0x42:
-            _ = jit_read_i64_leb(code, pc)
-        elif op == 0x43:
-            pc += 4
-        elif op == 0x44:
-            pc += 8
-        elif op == 0xFC:
-            var sub = Int(jit_read_u32_leb(code, pc))
-            if sub == 10:
-                pc += 2
-            elif sub == 11:
-                pc += 1
-            elif sub == 8:
-                _ = jit_read_u32_leb(code, pc)
-                pc += 1
-            elif sub == 9 or sub == 13 or (sub >= 15 and sub <= 17):
-                _ = jit_read_u32_leb(code, pc)
-            elif sub == 12 or sub == 14:
-                _ = jit_read_u32_leb(code, pc)
-                _ = jit_read_u32_leb(code, pc)
-        elif op == 0xFD:
-            var sub = Int(jit_read_u32_leb(code, pc))
-            if sub == 0 or sub == 11:
-                _ = jit_read_u32_leb(code, pc)
-                _ = jit_read_u32_leb(code, pc)
-            elif sub == 12 or sub == 13:
-                pc += 16
-            elif sub >= 21 and sub <= 34:
-                pc += 1
+        jit_skip_immediate(code, pc, op)
     return max(1, count)
 
 

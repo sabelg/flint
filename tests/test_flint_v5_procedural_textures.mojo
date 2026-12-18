@@ -638,6 +638,8 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
             pos=Vec3(0.0, 0.0, 0.0),
         )
         stage_imm.set_camera(Vec3(0.0, 0.0, 2.4), Vec3(0.0, 0.0, 0.0), fov_deg=42.0)
+        # Illuminate the sampled texel with the same neutral key light in both eviction paths.
+        _ = stage_imm.point_light(Vec3(1.0, 1.0, 2.4), Vec3(1.0, 1.0, 1.0), intensity=8.0)
         assert_true(stage_imm.capture_shot(p_imm))
         var d_imm = decode_png(read_bytes(p_imm))
         var px_imm = d_imm.pixels[(d_imm.height // 2) * d_imm.width + (d_imm.width // 2)]
@@ -673,6 +675,8 @@ def test_aba_eviction_reuse_and_cross_stage_material_isolation() raises:
             pos=Vec3(0.0, 0.0, 0.0),
         )
         stage_def.set_camera(Vec3(0.0, 0.0, 2.4), Vec3(0.0, 0.0, 0.0), fov_deg=42.0)
+        # Illuminate the sampled texel with the same neutral key light in both eviction paths.
+        _ = stage_def.point_light(Vec3(1.0, 1.0, 2.4), Vec3(1.0, 1.0, 1.0), intensity=8.0)
         assert_true(stage_def.capture_shot(p_def))
         var d_def = decode_png(read_bytes(p_def))
         var px_def = d_def.pixels[(d_def.height // 2) * d_def.width + (d_def.width // 2)]

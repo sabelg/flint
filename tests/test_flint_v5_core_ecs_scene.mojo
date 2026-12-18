@@ -4013,7 +4013,7 @@ def _overrun_hook_write(comp_addr: Int, writer_addr: Int):
 def _overrun_hook_read(comp_addr: Int, reader_addr: Int) -> Bool:
     ref reader = Pointer[BlobReader, MutAnyOrigin](unsafe_from_address=reader_addr)[unsafe_offset=0]
     var v = Int32(reader.u32())
-    # Force an overrun past the current blob's limit while returning True so `reader.leave()` catches it
+    # Force an overrun past the current blob's limit while returning True to exercise the post-hook bounds check
     reader.offset = reader.limit() + 1
     Pointer[OverrunHookComp, MutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0] = OverrunHookComp(v)
     return True
@@ -4198,7 +4198,7 @@ def _run_q_atomicity_scope(
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
     assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 3)
 
-    # 4. reader.leave() overrun failure must drop staged state (0 leaks) and preserve w_dst
+    # 4. A hook overrun must drop staged state (0 leaks) and preserve w_dst
     var w_ov = World()
     _register_q_world_types(w_ov)
     var eov = w_ov.spawn_empty()
@@ -4212,7 +4212,7 @@ def _run_q_atomicity_scope(
     except err:
         caught = True
         ov_err = String(err)
-    assert_true(caught and ("overran" in ov_err), "restore_blob must propagate reader.leave() overrun error")
+    assert_true(caught and ("overran" in ov_err), "restore_blob must report a custom codec overrun before reading the next section")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
     assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 4)
 

@@ -215,7 +215,7 @@ from flint.render.aaa_gpu_particles import (
 )
 from flint.render.aaa_rt_shadow import penumbra_radius_px_cpu, rt_sun_shadow_filter_shader, rt_sun_shadow_trace_shader
 from flint.render.aaa_ibl import SkyDomeParams, bake_bc6h_ibl_cubemap_and_sh9, bake_hdr_image_ibl_cubemap_and_sh9
-from flint.render.aaa_skinning_rt import AAA_SKIN_MAX_VERTS, DualQuat
+from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_water import (
     aaa_water_refract_shader,
     eval_beer_lambert_water_cpu,
@@ -2023,21 +2023,22 @@ def test_f17_f18_gpu_split_vat_clipmap(mut renderer: ScalableRenderer):
     renderer.gpu_slot[0].enable_rt_shadows = False
     renderer.clear_terrain_clipmap()
 
-    # Regression (F18): AAA_SKIN_MAX_VERTS bounds enforcement in register_vat_crowd_clip
+    # Exercise the current arena capacity, including dynamically resized layouts.
+    var skin_capacity = renderer.gpu_slot[0].skin_max_verts
     var saved_bind = renderer.gpu_slot[0].skin_bind_cursor
     var saved_vcur = renderer.gpu_slot[0].skin_arena.vertex_cursor
     var w_vcnt = walker.meshes[0].vertex_count()
-    renderer.gpu_slot[0].skin_bind_cursor = AAA_SKIN_MAX_VERTS - w_vcnt * 2 - 1
+    renderer.gpu_slot[0].skin_bind_cursor = skin_capacity - w_vcnt * 2 - 1
     var cid_part = renderer.gpu_slot[0].register_vat_crowd_clip(baked_vat, walker.meshes[0], id_pbr, max_phase_slots=8)
     _assert(
         cid_part >= 0 and len(renderer.gpu_slot[0].vat_clips[cid_part].slot_mesh_entries) == 2,
-        "register_vat_crowd_clip clamps slots cleanly at AAA_SKIN_MAX_VERTS",
+        "register_vat_crowd_clip clamps slots cleanly at skin_capacity",
     )
     for sb_i in range(len(renderer.gpu_slot[0].vat_clips[cid_part].slot_skin_bases)):
         var sb = renderer.gpu_slot[0].vat_clips[cid_part].slot_skin_bases[sb_i]
-        _assert(sb + w_vcnt <= AAA_SKIN_MAX_VERTS, "slot_skin_base strictly within AAA_SKIN_MAX_VERTS")
+        _assert(sb + w_vcnt <= skin_capacity, "slot_skin_base strictly within skin_capacity")
     var cid_exhaust = renderer.gpu_slot[0].register_vat_crowd_clip(baked_vat, walker.meshes[0], id_pbr, max_phase_slots=4)
-    _assert(cid_exhaust == -1, "register_vat_crowd_clip returns -1 when AAA_SKIN_MAX_VERTS exhausted on slot 0")
+    _assert(cid_exhaust == -1, "register_vat_crowd_clip returns -1 when skin_capacity exhausted on slot 0")
     renderer.gpu_slot[0].skin_bind_cursor = saved_bind
     renderer.gpu_slot[0].skin_arena.vertex_cursor = saved_vcur
 

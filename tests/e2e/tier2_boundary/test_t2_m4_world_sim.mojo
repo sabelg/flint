@@ -41,7 +41,8 @@ from flint.physics.solver_bodies import LANES, V8
 from flint.physics.tires import PacejkaTire
 from flint.physics.vehicle import VehicleChassis
 from flint.physics.world import PhysicsWorld
-from flint.physics.xpbd import ParticleMesh, RigidAttachment
+from flint.physics.xpbd import ParticleMesh
+from flint.physics.xpbd_tear import TearableCloth
 from flint.platform.dsp import CytomicSVF, ModalResonator, compute_spatial_3d
 from flint.platform.input import PAD_AXIS_LT, InputState
 from flint.platform.wayland import evdev_key
@@ -178,39 +179,41 @@ def test_b_f32_zero_compliance_rigid(mut ctx: TestContext) raises:
     var pw = PhysicsWorld(gravity=0.0)
     var box_slot = pw.add_box(Vec3(0.0, 10.0, 0.0), Vec3(0.5, 0.5, 0.5), mass=2.0)
     pw.bodies[box_slot].linear_vel = Vec3(6.0, 0.0, 0.0)
-    var cloth = ParticleMesh()
-    var p0 = cloth.add_particle(Vec3(0.0, 10.0, 0.0), mass=4.0)
-    var p1 = cloth.add_particle(Vec3(0.0, 9.0, 0.0), mass=4.0)
-    cloth.add_link(p0, p1, compliance=0.0)
-    var att = RigidAttachment(p0, box_slot, Vec3(0.0, 0.0, 0.0), compliance=0.0)
-    var slot = pw.add_xpbd_mesh(cloth^, att)
+    var cloth = TearableCloth()
+    var p0 = cloth.add_particle(Vec3(0.0, 10.0, 0.0), inv_mass=0.25)
+    var p1 = cloth.add_particle(Vec3(0.0, 9.0, 0.0), inv_mass=0.25)
+    cloth.add_edge(p0, p1, compliance=0.0)
+    cloth.attach_to_rigid_body(p0, -1, Vec3(), body_id=pw.body_id(box_slot))
+    var slot = pw.add_tearable_cloth(cloth^)
     pw.rebuild_broadphase()
     for _ in range(10):
         pw.step(Float32(1.0 / 60.0))
-    var mesh_out = pw.xpbd_mesh(slot)
-    ctx.assert_true(slot >= 0 and mesh_out.steps_run == 10, "PhysicsWorld steps coupled XPBD mesh")
+    ref mesh_out = pw.tear_cloths[slot]
+    var edge_error = abs((mesh_out.position[p1] - mesh_out.position[p0]).length() / mesh_out.edges[0].rest - 1)
+    ctx.assert_true(slot >= 0 and mesh_out.steps_run == 10 * pw.settings.substeps, "PhysicsWorld steps coupled XPBD mesh")
     ctx.assert_true(mesh_out.position[p0].x > 0.1, "rigid body drags attached XPBD particle along +X")
     ctx.assert_true(pw.bodies[box_slot].linear_vel.x < 5.5 and pw.bodies[box_slot].pos.x < 0.8, "XPBD attachment exerts two-way reaction impulse slowing rigid box")
-    ctx.assert_true(mesh_out.link_error() < 0.01, "zero-compliance link remains nearly inextensible")
+    ctx.assert_true(edge_error < 0.01, "zero-compliance link remains nearly inextensible")
 
 
 def test_b_f32_extreme_compliance_soft(mut ctx: TestContext) raises:
     var pw = PhysicsWorld(gravity=9.81)
     var box_slot = pw.add_box(Vec3(0.0, 10.0, 0.0), Vec3(0.5, 0.5, 0.5), mass=2.0)
     pw.bodies[box_slot].linear_vel = Vec3(0.0, 6.0, 0.0)
-    var mesh = ParticleMesh()
-    var p0 = mesh.add_particle(Vec3(0.0, 10.0, 0.0), mass=2.0)
-    var p1 = mesh.add_particle(Vec3(0.0, 9.0, 0.0), mass=2.0)
-    mesh.add_link(p0, p1, compliance=100.0)
-    ctx.assert_approx(mesh.link_compliance[0], 100.0, 0.001, "soft compliance 100.0 stored")
-    var att = RigidAttachment(p0, box_slot, Vec3(0.0, 0.0, 0.0), compliance=0.0)
-    var slot = pw.add_xpbd_mesh(mesh^, att)
+    var mesh = TearableCloth()
+    var p0 = mesh.add_particle(Vec3(0.0, 10.0, 0.0), inv_mass=0.5)
+    var p1 = mesh.add_particle(Vec3(0.0, 9.0, 0.0), inv_mass=0.5)
+    mesh.add_edge(p0, p1, compliance=100.0)
+    ctx.assert_approx(mesh.edges[0].compliance, 100.0, 0.001, "soft compliance 100.0 stored")
+    mesh.attach_to_rigid_body(p0, -1, Vec3(), body_id=pw.body_id(box_slot))
+    var slot = pw.add_tearable_cloth(mesh^)
     pw.rebuild_broadphase()
     for _ in range(10):
         pw.step(Float32(1.0 / 60.0))
-    var mesh_out = pw.xpbd_mesh(slot)
+    ref mesh_out = pw.tear_cloths[slot]
+    var edge_error = abs((mesh_out.position[p1] - mesh_out.position[p0]).length() / mesh_out.edges[0].rest - 1)
     ctx.assert_true(mesh_out.position[p0].y > 10.05, "coupled soft mesh follows rising rigid body")
-    ctx.assert_true(mesh_out.link_error() > 0.05, "extreme compliance 100.0 allows elastic link stretch under load")
+    ctx.assert_true(edge_error > 0.05, "extreme compliance 100.0 allows elastic link stretch under load")
     ctx.assert_true(pw.bodies[box_slot].linear_vel.y < 5.5, "gravity + XPBD coupling decelerates rigid box")
 
 
@@ -234,10 +237,15 @@ def test_b_f32_simd_lanes_count(mut ctx: TestContext) raises:
 
 def test_b_f33_zero_slip_zero_force(mut ctx: TestContext) raises:
     var tire = PacejkaTire()
-    var f = tire.calc_forces(0.0, 0.0, 4000.0, 10.0)
+    var f = tire.calc_forces(0.0, 0.0, 4000.0, 0.0)
     ctx.assert_approx(f[0], 0.0, 0.001, "zero slip produces 0 Fx")
     ctx.assert_approx(f[1], 0.0, 0.001, "zero slip produces 0 Fy")
     ctx.assert_approx(f[2], 0.0, 0.001, "zero slip produces 0 Mz")
+    var coasting = tire.calc_forces(0.0, 0.0, 4000.0, 10.0)
+    var rolling_drag = -tire.params.rolling_resistance * 1.015 * 4000.0
+    ctx.assert_approx(coasting[0], rolling_drag, 0.001, "free rolling tire only produces rolling drag")
+    ctx.assert_approx(coasting[1], 0.0, 0.001, "coasting without slip produces no lateral force")
+    ctx.assert_approx(coasting[2], 0.0, 0.001, "coasting without slip produces no aligning moment")
 
 
 def test_b_f33_ninety_deg_slip_peak(mut ctx: TestContext) raises:

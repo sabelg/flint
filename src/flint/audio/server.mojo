@@ -7140,40 +7140,6 @@ struct AudioServer(Resource, Movable):
         self._rt_core()[]._publish_liveness()
         self._rt_core()[]._publish_telemetry()
 
-    def __moveinit__(out self, deinit existing: Self):
-        """Relocates ONLY the 8-byte `rt_core_addr` pointer and caller counters;
-        the heap-pinned `AudioRtEngine` address observed by the RT pthread never moves."""
-        self.rt_core_addr = existing.rt_core_addr
-        self.sample_rate = existing.sample_rate
-        self.sr_f = existing.sr_f
-        self.quantum_frames = existing.quantum_frames
-        self.rt_thread_handle = existing.rt_thread_handle
-        self.rt_running = existing.rt_running
-        self.recovery_thread_handle = existing.recovery_thread_handle
-        self.recovery_thread_running = existing.recovery_thread_running
-        self.caller_next_slot = existing.caller_next_slot
-        self.caller_next_gen = existing.caller_next_gen
-        self.caller_slot_in_use = existing.caller_slot_in_use^
-        self.caller_slot_gen = existing.caller_slot_gen^
-        self.caller_slot_looping = existing.caller_slot_looping^
-        self.caller_slot_priority = existing.caller_slot_priority^
-        self.caller_next_asset_id = existing.caller_next_asset_id
-        self.caller_next_bus_id = existing.caller_next_bus_id
-        self.caller_next_stem_id = existing.caller_next_stem_id
-        self.caller_stem_banks = existing.caller_stem_banks^
-        self.caller_stem_synthdefs = existing.caller_stem_synthdefs^
-        self.clip_memory = existing.clip_memory^
-        self.path_cache = existing.path_cache^
-        self.stream_pool_addr = existing.stream_pool_addr
-        self.stream_thread_handle = existing.stream_thread_handle
-        self.stream_thread_running = existing.stream_thread_running
-        self.stream_assets = existing.stream_assets^
-        self.stream_archive_fds = existing.stream_archive_fds^
-        self.stream_channel_assets = existing.stream_channel_assets^
-        self.caller_next_atten_id = existing.caller_next_atten_id
-        self.caller_next_foley_mat_id = existing.caller_next_foley_mat_id
-        self.live_pcm_rings = existing.live_pcm_rings^
-
     @always_inline
     def _rt_core(self) -> Pointer[AudioRtEngine, MutAnyOrigin]:
         return Pointer[AudioRtEngine, MutAnyOrigin](

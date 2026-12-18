@@ -304,6 +304,23 @@ struct GpuInspectorStats(Copyable, Movable):
         self.vk_error = String()
 
 
+@fieldwise_init
+struct MemoryPanelSample(Copyable, Movable):
+    var live_kib: Int
+    var peak_kib: Int
+    var vram_kib: Int
+    var rss_mib: Int
+    var tag_bytes: Array[Int, MEM_TAGS]
+
+    @staticmethod
+    def capture() -> Self:
+        var tags = Array[Int, MEM_TAGS](fill=0)
+        for tag in range(MEM_TAGS):
+            tags[tag] = mem_live(tag)
+        return Self(mem_total(W_CPU_LIVE) // 1024, mem_total(W_CPU_PEAK) // 1024,
+                    mem_total(W_VRAM_LIVE) // 1024, Int(process_rss_bytes() // (1024 * 1024)), tags^)
+
+
 struct FlintDevOverlays(Resource, Movable):
     """Unified ECS `Resource` DevTools overlay (profiler, memory, GPU inspector, console).
     Reads and mutates the shared ECS `CVarRegistry` directly — zero duplicate CVar state.
@@ -325,6 +342,7 @@ struct FlintDevOverlays(Resource, Movable):
     var fps: Int
     var active_backend_name: String
     var gpu_stats: GpuInspectorStats
+    var memory_sample: Optional[MemoryPanelSample]
 
     def __init__(out self):
         self.console = DevConsole()
@@ -342,6 +360,7 @@ struct FlintDevOverlays(Resource, Movable):
         self.fps = 60
         self.active_backend_name = "SIMD-CPU"
         self.gpu_stats = GpuInspectorStats()
+        self.memory_sample = None
         self.console.say("FLINT ENGINE DEV CONSOLE READY - TYPE 'LIST' OR 'LOG'")
 
     def has_bound_cvars(self) -> Bool:
@@ -664,27 +683,24 @@ struct FlintDevOverlays(Resource, Movable):
         if self.show_memory:
             var mx = canvas.width - 364
             var my = top_off
-            var live_kib = mem_total(W_CPU_LIVE) // 1024
-            var peak_kib = mem_total(W_CPU_PEAK) // 1024
-            var vram_kib = mem_total(W_VRAM_LIVE) // 1024
-            var rss_mib = process_rss_bytes() // (1024 * 1024)
+            var sample = self.memory_sample.value().copy() if self.memory_sample else MemoryPanelSample.capture()
             canvas.draw_panel(mx, my, 350, 210, 0x0C1420, 0x58B4FF)
             canvas.draw_rect_dim(mx + 2, my + 2, 346, 206, 0x0C1420)
             canvas.draw_text(mx + 10, my + 10, "FLINT MEMORY BUDGETS [F3]", 0x58B4FF, 2)
             canvas.draw_text(
                 mx + 10, my + 34,
-                "CPU LIVE: " + String(live_kib) + " KIB  |  PEAK: " + String(peak_kib) + " KIB",
+                "CPU LIVE: " + String(sample.live_kib) + " KIB  |  PEAK: " + String(sample.peak_kib) + " KIB",
                 0xF2F5F8, 1,
             )
             canvas.draw_text(
                 mx + 10, my + 50,
-                "VRAM LIVE: " + String(vram_kib) + " KIB  |  OS RSS: " + String(rss_mib) + " MIB",
+                "VRAM LIVE: " + String(sample.vram_kib) + " KIB  |  OS RSS: " + String(sample.rss_mib) + " MIB",
                 0xFFD479, 1,
             )
             var row_y = my + 72
             var shown = 0
             for tag in range(MEM_TAGS):
-                var tag_bytes = mem_live(tag)
+                var tag_bytes = sample.tag_bytes[tag]
                 if tag_bytes > 0 and shown < 8:
                     canvas.draw_text(
                         mx + 14, row_y,
@@ -858,10 +874,7 @@ struct FlintDevOverlays(Resource, Movable):
         if self.show_memory:
             var mx = max(12, width - 364)
             var my = top_off
-            var live_kib = mem_total(W_CPU_LIVE) // 1024
-            var peak_kib = mem_total(W_CPU_PEAK) // 1024
-            var vram_kib = mem_total(W_VRAM_LIVE) // 1024
-            var rss_mib = process_rss_bytes() // (1024 * 1024)
+            var sample = self.memory_sample.value().copy() if self.memory_sample else MemoryPanelSample.capture()
             ui.add_rect(
                 Float32(mx),
                 Float32(my),
@@ -877,7 +890,7 @@ struct FlintDevOverlays(Resource, Movable):
                 ui,
                 mx + 10,
                 my + 34,
-                "CPU LIVE: " + String(live_kib) + " KIB  |  PEAK: " + String(peak_kib) + " KIB",
+                "CPU LIVE: " + String(sample.live_kib) + " KIB  |  PEAK: " + String(sample.peak_kib) + " KIB",
                 0xF2F5F8,
                 1,
                 font_slot,
@@ -887,7 +900,7 @@ struct FlintDevOverlays(Resource, Movable):
                 ui,
                 mx + 10,
                 my + 50,
-                "VRAM LIVE: " + String(vram_kib) + " KIB  |  OS RSS: " + String(rss_mib) + " MIB",
+                "VRAM LIVE: " + String(sample.vram_kib) + " KIB  |  OS RSS: " + String(sample.rss_mib) + " MIB",
                 0xFFD479,
                 1,
                 font_slot,
@@ -896,7 +909,7 @@ struct FlintDevOverlays(Resource, Movable):
             var row_y = my + 72
             var shown = 0
             for tag in range(MEM_TAGS):
-                var tag_bytes = mem_live(tag)
+                var tag_bytes = sample.tag_bytes[tag]
                 if tag_bytes > 0 and shown < 8:
                     _ov_draw_ui_text(
                         ui,

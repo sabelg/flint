@@ -5,7 +5,7 @@ Verifies every Lane W2-B deliverable under `FLINT_REQUIRE_GPU=1` with real Vulka
   2. Signed octahedral normal round-trip across all 8 octants (including `-Z` hemisphere, `ox^2+oy^2 < 1`).
   3. `AaaRenderGraph.compile()` `RgCommandBatch` 2-submit `SharedGpuTimeline` split around `RG_QUEUE_MAX_COMPUTE`.
   4. Live `FlintAaaVulkanRenderer.render_frame` readback pixel verification for:
-     - Baseline default (`flags=0`, zero Bet F overhead, single submit).
+     - Baseline default (`flags=0`, zero Bet F overhead, no MAX split).
      - Live ReSTIR DI (`enable_restir_di=True`).
      - Live ReSTIR GI + Dedicated `OPAQUE_FD` TC-NRC with 2-submit `SharedGpuTimeline` split.
      - Live Pre-TSR `.flook` object-anchored hatching & chromatic shadow.
@@ -50,6 +50,7 @@ from flint.render.aaa_post_tsr import AAA_DISPLAY_LINEAR_SRGB
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
     GpuBufferLayout,
+    RG_QUEUE_ASYNC_COMPUTE,
     RG_QUEUE_GRAPHICS,
     RG_QUEUE_MAX_COMPUTE,
 )
@@ -206,6 +207,25 @@ def _submit_bet_f_scene(
             r.add_cluster_light(lt)
 
 
+def _check_submit_splits(ren: FlintAaaVulkanRenderer, max_splits: Int) raises:
+    # The side queue can require its own graphics flushes, independent of MAX.
+    var async_submits = 0
+    var flushes = 0
+    if ren.vk.has_side_queue() and ren.side_cmd_base >= 0:
+        for i in range(len(ren.render_graph.command_batches)):
+            ref batch = ren.render_graph.command_batches[i]
+            if batch.queue_kind != RG_QUEUE_ASYNC_COMPUTE:
+                continue
+            if batch.overlap_capable or batch.wait_timeline_step > 0:
+                async_submits += 1
+                if i == 0 or batch.wait_timeline_step > 0:
+                    flushes += 1
+                if async_submits == 2:
+                    break
+    assert_equal(ren.last_async_compute_submits, async_submits)
+    assert_equal(ren.last_submit_split_count, 1 + flushes + max_splits)
+
+
 def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext) raises:
     var w = 128
     var h = 96
@@ -263,7 +283,7 @@ def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext) raises:
     var px_base = ren.readback_pixels()
     var base_stats = _pixel_stats(px_base)
     assert_true(base_stats[0] > 15.0 and base_stats[1] > (w * h) // 2)
-    assert_equal(ren.last_submit_split_count, 1)
+    _check_submit_splits(ren, max_splits=0)
     assert_equal(ren.restir_di_frames_executed, 0)
     assert_equal(ren.restir_gi_frames_executed, 0)
     assert_equal(ren.nrc_frames_executed, 0)
@@ -295,7 +315,7 @@ def test_2_live_vulkan_bet_f_pixel_pipeline(mut max_ctx: DeviceContext) raises:
     var px_nrc = ren.readback_pixels()
     var nrc_stats = _pixel_stats(px_nrc)
     var nrc_diff = _mean_abs_rgb_diff(px_base, px_nrc)
-    assert_equal(ren.last_submit_split_count, 2)
+    _check_submit_splits(ren, max_splits=1)
     assert_true(ren.restir_gi_frames_executed >= 3)
     assert_true(ren.nrc_frames_executed >= 3)
     assert_true(Bool(ren.nrc_queries_buf) and ren.nrc_queries_buf.value().is_zero_copy())

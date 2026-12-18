@@ -542,6 +542,7 @@ comptime COPY_AS_MODE_CLONE_KHR: UInt32 = 0
 comptime COPY_AS_MODE_COMPACT_KHR: UInt32 = 1
 comptime QUERY_TYPE_AS_COMPACTED_SIZE_KHR: UInt32 = 1000150000
 comptime TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR: UInt32 = 1000150010
+comptime INDEX_TYPE_UINT16: UInt32 = 0
 comptime INDEX_TYPE_UINT32: UInt32 = 1
 
 
@@ -5318,7 +5319,11 @@ struct VulkanGpu(Movable):
         var oa_meta = OA_UNUSED
         var is_vram = False
         if local:
-            var bar = self.memory_type(allowed, host | MEMORY_DEVICE_LOCAL, extras)
+            var bar = -1
+            if cpu_reads:
+                bar = self.memory_type(allowed, host | MEMORY_DEVICE_LOCAL | MEMORY_HOST_CACHED, extras)
+            if bar < 0:
+                bar = self.memory_type(allowed, host | MEMORY_DEVICE_LOCAL, extras)
             if bar >= 0:
                 var res = self._suballoc_memory(needed, align, bar, True, False, export)
                 memory = res[0]
@@ -5332,6 +5337,9 @@ struct VulkanGpu(Movable):
             var system = -1
             if cpu_reads:
                 system = self.memory_type(allowed, host | MEMORY_HOST_CACHED, extras | MEMORY_DEVICE_LOCAL)
+                # Unified-memory GPUs can advertise DEVICE_LOCAL on every heap.
+                if system < 0:
+                    system = self.memory_type(allowed, host | MEMORY_HOST_CACHED, extras)
             if system < 0:
                 system = self.memory_type(allowed, host, extras | MEMORY_DEVICE_LOCAL | MEMORY_HOST_CACHED)
             if system < 0:
@@ -5872,7 +5880,7 @@ struct VulkanGpu(Movable):
         mut self,
         semaphore: Int,
         value: UInt64,
-        timeout_ns: UInt64 = WAIT_TIMEOUT_NS,
+        timeout_ns: UInt64 = UInt64(WAIT_TIMEOUT_NS),
     ) -> Bool:
         """Host-wait on a Vulkan timeline semaphore reaching `value` via `vkWaitSemaphores`."""
         if self.device == 0 or semaphore == 0 or self.fn_wait_semaphores == 0 or self.robust.device_lost:
@@ -5887,7 +5895,7 @@ struct VulkanGpu(Movable):
         put32(info + 20, 1)
         put64(info + 24, semaphores)
         put64(info + 32, values)
-        var rc = call3(self.fn_wait_semaphores, self.device, info, timeout_ns)
+        var rc = call3(self.fn_wait_semaphores, self.device, info, Int(timeout_ns))
         self.reset_to(saved)
         return rc == SUCCESS
 
@@ -6150,14 +6158,21 @@ struct VulkanGpu(Movable):
 
     # Commands. One command buffer per frame set, recorded afresh each frame.
 
-    def begin_commands(mut self, frame: Int) -> Bool:
+    def begin_commands(mut self, frame: Int, reusable: Bool = False) -> Bool:
+        """Reset and record a primary buffer. For reusable work, end it once
+        and submit via submit_cmd_buffers2_timeline. Wait for completion
+        before each replay or reset. Keep all referenced resources alive
+        and restore the recorded initial layouts before replaying.
+        """
+        if frame < 0 or frame >= len(self.command_buffers):
+            return False
         self.rewind()
         var commands = self.command_buffers[frame]
         if not self.check(call2(self.fn_reset_commands, commands, 0), "vkResetCommandBuffer"):
             return False
         var info = self.scratch(32)
         put32(info, TYPE_COMMAND_BUFFER_BEGIN_INFO)
-        put32(info + 16, COMMAND_ONE_TIME)
+        put32(info + 16, 0 if reusable else COMMAND_ONE_TIME)
         return self.check(call2(self.fn_begin_commands, commands, info), "vkBeginCommandBuffer")
 
     def barrier(mut self, frame: Int, source_stage: Int, source_access: UInt32, target_stage: Int, target_access: UInt32):

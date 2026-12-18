@@ -58,18 +58,18 @@ class TestCallbackFallback(unittest.TestCase):
             compile_one.side_effect = [failure, None]
             sketch_wasm.compile_callback("pinned-mojo", "input", "output")
             self.assertEqual(compile_one.call_args_list, [
-                mock.call("sdk-mojo", "input", "output", False, "direct"),
-                mock.call("pinned-mojo", "input", "output", False, "pinned"),
+                mock.call("sdk-mojo", "input", "output", False, "direct", atomics=False),
+                mock.call("pinned-mojo", "input", "output", False, "pinned", atomics=False),
             ])
             compile_one.reset_mock()
             compile_one.side_effect = failure
             with self.assertRaises(subprocess.CalledProcessError):
                 sketch_wasm.compile_callback("sdk-mojo", "input", "output", target="direct")
-            compile_one.assert_called_once_with("sdk-mojo", "input", "output", False, "direct")
+            compile_one.assert_called_once_with("sdk-mojo", "input", "output", False, "direct", atomics=False)
 
 
 class TestFlintCliTemplatesAndDoctor(unittest.TestCase):
-    def test_all_five_templates_and_ide_configs(self):
+    def test_all_templates_and_ide_configs(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             for tmpl in flint_cli.PROJECT_TEMPLATES:
@@ -105,14 +105,39 @@ class TestFlintCliTemplatesAndDoctor(unittest.TestCase):
             self.assertTrue((base / "demo-studio-game" / "src" / "main.mojo").is_file())
             self.assertTrue((base / "demo-web-interactive" / "behavior.mojo").is_file())
 
+    def test_mod_wasm_template(self):
+        """The mod starter ships a Wasm guest with no native Mojo entry point."""
+        self.assertIn("mod-wasm", flint_cli.PROJECT_TEMPLATES)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "demo-mod"
+            flint_cli.scaffold_project(proj, template="mod-wasm", sdk_root=ROOT)
+            module = proj / "build" / "mod.wasm"
+            info = flint_cli.inspect_wasm_binary(module.read_bytes())
+            self.assertTrue(info["valid_wasm"])
+            self.assertEqual(info["required_capabilities"], ["ecs_read"])
+            self.assertEqual(info["memories"], [{"min_pages": 1, "max_pages": 4}])
+            self.assertEqual({e["name"] for e in info["exports"]}, {"memory", "on_init", "on_tick"})
+            if node := shutil.which("node"):
+                subprocess.run([node, "-e", """
+                    const assert = require("node:assert/strict");
+                    const mod = new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1]));
+                    const {exports: guest} = new WebAssembly.Instance(mod, {
+                        env: {flint_ecs_entity_count: () => 23},
+                    });
+                    assert.equal(guest.on_init(), 23);
+                    assert.equal(guest.on_tick(41), 42);
+                """, str(module)], check=True)
+
     def test_all_five_templates_compile_with_mojo_werror(self):
-        """Compiles EVERY `flint new --template` starter under `-I src -I tests -O1 --fp-mode contract=off --Werror`."""
+        """Compile every native starter under `-I src -I tests -O1 --fp-mode contract=off --Werror`."""
         mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
         # v17-B: zero build_stamp.mojo required (post-link ELF/Mach-O/PE notes only)
 
         with tempfile.TemporaryDirectory(prefix="flint-tmpl-build-") as tmp:
             base = Path(tmp)
             for tmpl in flint_cli.PROJECT_TEMPLATES:
+                if tmpl == "mod-wasm":
+                    continue  # Executed by test_mod_wasm_template.
                 proj = base / f"compile-{tmpl}"
                 flint_cli.scaffold_project(proj, template=tmpl, sdk_root=ROOT)
                 if tmpl == "sketch":

@@ -531,7 +531,7 @@ from flint.studio.traversal_room import TraversalRoom
 from flint.text.line_break import item_widths, run_width, wrap_shaped
 from flint.text.rich_text import RichSpan, SPAN_BUTTON, SPAN_TEXT, layout_rich, layout_rich_shaped
 from flint.text.shaper import FontFallbackChain, TextShaper
-from flint.ui.button_glyphs import ACTION_JUMP, SHAPE_STICK, pad_label, pad_shape
+from flint.ui.button_glyphs import ACTION_JUMP, BUTTON_LEFT_STICK, SHAPE_KEYCAP, SHAPE_STICK, pad_label, pad_shape
 from flint.ui.context import UiContext, format_float2
 from flint.text.sdf_bake import (
     EdgeSegment,
@@ -3686,16 +3686,16 @@ def test_r7_partition_ab_fixes(tmp_dir: String) raises:
     var good_aud = encode_audio_pcm_slab(2, 48000, [Int16(10), Int16(-10), Int16(20), Int16(-20)])
     assert_true(decode_audio_pcm_slab(good_aud)[0])
     var aud_ch0 = good_aud.copy()
-    aud_ch0[4] = UInt8(0)
+    aud_ch0[8] = UInt8(0)
     assert_false(decode_audio_pcm_slab(aud_ch0)[0])
     var aud_ch9 = good_aud.copy()
-    aud_ch9[4] = UInt8(9)
+    aud_ch9[8] = UInt8(9)
     assert_false(decode_audio_pcm_slab(aud_ch9)[0])
     var aud_sr0 = good_aud.copy()
-    aud_sr0[8] = UInt8(0); aud_sr0[9] = UInt8(0); aud_sr0[10] = UInt8(0); aud_sr0[11] = UInt8(0)
+    aud_sr0[12] = UInt8(0); aud_sr0[13] = UInt8(0); aud_sr0[14] = UInt8(0); aud_sr0[15] = UInt8(0)
     assert_false(decode_audio_pcm_slab(aud_sr0)[0])
     var aud_cnt0 = good_aud.copy()
-    aud_cnt0[12] = UInt8(0)
+    aud_cnt0[16] = UInt8(0)
     assert_false(decode_audio_pcm_slab(aud_cnt0)[0])
     var aud_mod = encode_audio_pcm_slab(2, 48000, [Int16(10), Int16(-10), Int16(20)])
     assert_false(decode_audio_pcm_slab(aud_mod)[0])
@@ -6023,6 +6023,10 @@ def test_r14_partition_ab_fixes(tmp_dir: String) raises:
     f_big.lookup = List[Int](length=128, fill=-1)
     f_big.lookup[65] = 0
     f_big.lookup[10] = 0
+    # The shaper in SdfFont.load_bytes uses one-based baked glyph IDs,
+    # while the plain layout uses zero-based indices in lookup.
+    f_big.baked_count = len(f_big.glyphs)
+    f_big.baked_cp_map[65] = 1
     var s200 = String("A") * 200
     var lay200 = layout_rich([RichSpan(SPAN_TEXT, s200, -1, 0, 100, 0)], f_big, f_big, Float32(3.0e36), 0, Float32(0.0), 0, False, False)
     assert_true(isfinite(lay200.width) and lay200.width > Float32(0.0) and isfinite(lay200.height))
@@ -6030,6 +6034,8 @@ def test_r14_partition_ab_fixes(tmp_dir: String) raises:
     assert_true(isfinite(lay200.runs[0].x) and isfinite(lay200.runs[0].width) and isfinite(lay200.runs[0].baseline))
     var lay200_sh = layout_rich_shaped([RichSpan(SPAN_TEXT, s200, -1, 0, 100, 0)], f_big, f_big, Float32(3.0e36), 0, Float32(0.0), 0, False, False)
     assert_true(isfinite(lay200_sh.width) and lay200_sh.width > Float32(0.0) and isfinite(lay200_sh.height))
+    assert_equal(len(lay200_sh.runs), 1)
+    assert_true(lay200_sh.runs[0].width > Float32(0.0))
     for r in lay200_sh.runs:
         assert_true(isfinite(r.x) and isfinite(r.width) and isfinite(r.baseline))
 
@@ -8000,7 +8006,8 @@ def test_r21_partition_ab_fixes() raises:
     # 4. pad_label / pad_shape / toolbar_label negative & OOB index guards
     assert_equal(pad_label(-1, False), "")
     assert_equal(pad_label(-99, True), "")
-    assert_equal(pad_shape(-1), SHAPE_STICK)
+    assert_equal(pad_shape(-1), SHAPE_KEYCAP)
+    assert_equal(pad_shape(BUTTON_LEFT_STICK), SHAPE_STICK)
     assert_equal(pad_label(0, False), "A")
     assert_equal(toolbar_label(-1), "")
     assert_equal(toolbar_label(99), "")

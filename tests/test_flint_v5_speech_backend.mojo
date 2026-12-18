@@ -15,6 +15,7 @@ from std.time import perf_counter_ns
 from std.testing import assert_true, assert_equal
 from flint.platform.os import env_now, file_size, make_dirs
 from flint.platform.audio import WavClip
+from flint.audio.plugin import register_kokoro_neural_tts
 from flint.audio.speech import (
     synth_ai_copilot_clip,
     synth_radio_comms_clip,
@@ -126,6 +127,8 @@ def test_presets_and_cache_dir() raises:
 
 
 def test_kokoro_path() raises:
+    # This standalone test has no EngineApp to install the AudioPlugin provider.
+    register_kokoro_neural_tts()
     _setenv("FLINT_SPEECH_BACKEND", "auto")
     if kokoro_weights_dir().byte_length() == 0:
         print("- Kokoro path skipped (no weights in $FLINT_KOKORO_DIR or ~/flint-models/kokoro)")

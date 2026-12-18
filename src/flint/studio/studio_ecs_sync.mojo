@@ -2998,6 +2998,10 @@ def ecs_apply_art_env_to_renderer(mut resources: Resources, art_env: StudioArtEn
                     mip_levels=gpu.env_mip_levels,
                 )
             )
+            # The upload replaced the atmosphere's cubemap. A rollback can
+            # restore the same sun direction, so the angle test alone cannot
+            # detect that the default sky lighting must be baked again.
+            gpu.sota_atmo.ibl_valid = False
             gpu.enable_aerial_perspective = False
             gpu.aerial_sigma_ext = Vec3()
             gpu.aerial_r_term = Vec3()

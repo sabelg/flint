@@ -79,7 +79,9 @@ from flint.app.hot_reload import (
 )
 from flint.assets.asset_ref import AssetRef
 from flint.assets.cooker_v2 import cook_workspace
+from flint.audio.stream import probe_stream_region
 from flint.assets.flpk_v3 import (
+    COOKED_AUD_SLAB_MAGIC,
     ASSET_KIND_AUDIO,
     ASSET_KIND_RAW,
     CHUNK_COMP_NONE,
@@ -416,6 +418,17 @@ def test_task3_sparse_driven_queries_and_runtime() raises:
         _ = w.insert[_TablePos](e, _TablePos(Float32(i), Float32(0.0)))
         all_e.append(e)
 
+    # Studio switches between authoring and play worlds. An external query
+    # can outlive the swap even when both worlds have the same generation.
+    var saved_query = w.query_state([w.component_id[_TablePos]()])
+    var play_query = saved_query.copy()
+    assert_false(play_query.sync(w))
+    w.restore_epoch += 1
+    assert_true(play_query.sync(w))
+    assert_equal(play_query.matched_archetype_count(), 1)
+    assert_false(play_query.sync(w))
+    assert_true(saved_query.sync(w))
+
     var tagged = List[Entity]()
     for k in range(6):
         var e = all_e[k * 300]
@@ -541,6 +554,16 @@ def test_task5_asset_server_hardening(tmp_root: String) raises:
     var pack_fd = srv.mounts[0].fd
     var sinfo = srv.resolve_audio_stream(AssetRef(aud_uuid, "audio/test_stream.wav"))
     assert_true(sinfo.valid, "resolve_audio_stream must succeed on mounted pack")
+    assert_equal(sinfo.data_offset, sinfo.region_start + 20)
+    assert_equal(sinfo.channels, 1)
+    assert_equal(sinfo.sample_rate, 22050)
+    assert_equal(sinfo.total_frames, 2048)
+    var slab_bytes = sinfo.file_bytes - sinfo.region_start
+    for truncated in [16, 19, slab_bytes - 1]:
+        assert_false(probe_stream_region(pack_path, pack_fd, sinfo.region_start, truncated, COOKED_AUD_SLAB_MAGIC).valid)
+    assert_false(probe_stream_region(
+        pack_path, pack_fd, sinfo.region_start, slab_bytes, COOKED_AUD_SLAB_MAGIC, cooked_pcm_reader_version=0,
+    ).valid)
     assert_true(sinfo.archive_fd >= 0 and sinfo.archive_fd != pack_fd, "archive_fd must be a distinct dup'd fd")
 
     # Close AssetServer (unmounting and closing pack_fd) and verify dup'd fd is still readable!
@@ -726,7 +749,7 @@ def test_task7_glb_and_onnx_hardening(tmp_root: String) raises:
     assert_equal(len(mdl_mode.nodes[0].mesh_indices), 1)
     assert_true(isfinite(mdl_mode.meshes[0].positions[0]), "binary NaN position must be sanitized to finite")
 
-    # 4. Top-4 largest normalized weights when set 1 has larger weights than set 0
+    # 4. Sort across sets and normalize all retained influences together.
     var skin_bin = List[UInt8]()
     for v in [Float32(0), 0, 0, 1, 0, 0, 0, 1, 0]:
         append_f32_le(skin_bin, v)
@@ -778,7 +801,13 @@ def test_task7_glb_and_onnx_hardening(tmp_root: String) raises:
         + mdl_skin.meshes[0].weights[2]
         + mdl_skin.meshes[0].weights[3]
     )
-    assert_true(abs(wsum - Float32(1.0)) < Float32(1e-4), "top-4 weights must be normalized to 1.0")
+    assert_true(abs(wsum - Float32(0.95)) < Float32(1e-4), "primary lanes must retain the four largest weights")
+    assert_equal(len(mdl_skin.meshes[0].weights_extra), 12)
+    for lane in range(4):
+        wsum += mdl_skin.meshes[0].weights_extra[lane]
+    assert_equal(mdl_skin.meshes[0].joints_extra[0], UInt16(1))
+    assert_equal(mdl_skin.meshes[0].joints_extra[1], UInt16(0))
+    assert_true(abs(wsum - Float32(1.0)) < Float32(1e-4), "all retained weights must be normalized together")
     var has_j4 = False
     var has_j5 = False
     for lane in range(4):

@@ -31,6 +31,7 @@ CORE_RUNTIME_FILES = (
     "sketch_contacts.js",
     "sketch_audio_worklet.js",
     "sketch_meshlets.js",
+    "sketch_gpu_scene.js",
     "sketch_webgpu.js",
     "sketch_webgpu_compute.js",
 )
@@ -56,6 +57,10 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintSpatialAudio",
     "createFlintAudioWorklet",
     "createFlintWebGPURenderer",
+    "createFlintGpuSurface",
+    "createFlintDrawPlan",
+    "flintInstanceRuns",
+    "createFlintWebGPUComputeEngine",
     "probeWebGPUBackend",
     "buildWebGPUSurfaceModule",
     "parseCubeLut3D",
@@ -461,6 +466,10 @@ def main(argv=None):
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     take = source.read_bytes()
     meta = resolve_custom_shaders(_load_meta(source), args.custom_shader, args.custom_wgsl)
+    preview_dir = os.environ.get("FLINT_GALLERY_PREVIEW_DIR")
+    if preview_dir:
+        from scene_stream.take import export_take
+        export_take(take, meta, Path(preview_dir) / (destination.name + ".scene"))
     assets = []
     wasm = args.runtime.read_bytes() if args.runtime else b""
     # A guest can synchronously clone original texels on its first frame.

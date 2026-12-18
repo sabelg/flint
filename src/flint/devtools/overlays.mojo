@@ -27,5 +27,6 @@ from flint.ui.overlays import (
     _ov_draw_ui_text,
     map_console_key_with_shift,
     GpuInspectorStats,
+    MemoryPanelSample,
     FlintDevOverlays,
 )

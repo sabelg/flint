@@ -1221,28 +1221,10 @@ def sota_atmo_record_ibl(
         vk.write_timestamp(slot, q + 1, PIPELINE_BOTTOM)
 
 
-def sota_atmo_record_clouds(
-    mut atmo: SotaAtmosphere,
-    mut vk: VulkanGpu,
-    slot: Int,
-    pipe_layout: Int,
-    desc_set: Int,
-    render_w: Int,
-    render_h: Int,
-    use_prof: Bool,
-    mut next_q: Int,
-    q_limit: Int,
-    mut prof_pairs: List[Tuple[String, Int]],
+def sota_atmo_record_cloud_volumes(
+    mut atmo: SotaAtmosphere, mut vk: VulkanGpu, slot: Int, pipe_layout: Int, desc_set: Int
 ):
-    """Cloud noise (once), weather map (on seed change), then the march + reprojection into this frame's image.
-    Runs after the HDR buffer holds this frame's depth (sky test) and before the apply pass."""
-    if not atmo.clouds_active():
-        return
-    var q = next_q
-    if use_prof and q + 1 < q_limit:
-        vk.write_timestamp(slot, q, PIPELINE_BOTTOM)
-        next_q += 2
-        prof_pairs.append((String("SotaAtmoClouds"), q))
+    """Prepare the noise and weather inputs shared by raster clouds and path-traced rays."""
     if not atmo.clouds.noise_ready:
         var pn = List[UInt32](length=16, fill=0)
         pn[0] = 0
@@ -1265,6 +1247,31 @@ def sota_atmo_record_clouds(
         vk.dispatch_aaa(slot, atmo.clouds.pipe_weather, pipe_layout, desc_set, pw, SOTA_CLOUD_WEATHER_N // 8, SOTA_CLOUD_WEATHER_N // 8)
         atmo.clouds.weather_ready = True
     _barrier(vk, slot)
+
+
+def sota_atmo_record_clouds(
+    mut atmo: SotaAtmosphere,
+    mut vk: VulkanGpu,
+    slot: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+):
+    """Cloud noise (once), weather map (on seed change), then the march + reprojection into this frame's image.
+    Runs after the HDR buffer holds this frame's depth (sky test) and before the apply pass."""
+    if not atmo.clouds_active():
+        return
+    var q = next_q
+    if use_prof and q + 1 < q_limit:
+        vk.write_timestamp(slot, q, PIPELINE_BOTTOM)
+        next_q += 2
+        prof_pairs.append((String("SotaAtmoClouds"), q))
+    sota_atmo_record_cloud_volumes(atmo, vk, slot, pipe_layout, desc_set)
     atmo.clouds.parity = atmo.clouds.parity ^ 1
     var push = List[UInt32](length=16, fill=0)
     push[0] = UInt32(atmo.cloud_cw)

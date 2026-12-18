@@ -949,12 +949,15 @@ struct SotaMlDenoiser(Movable):
         h: Int,
         pt_denoise: Bool = False,
         sample_count: Float32 = 0.0,
+        offline_capture: Bool = False,
     ):
         """Records temporal + `K` levels; the last level writes into `BIND_AAA_HDR_OUT`.
         When `pt_denoise` is True (or `mode == SOTA_ML_MODE_PT_DENOISE`), bypasses velocity
         reprojection, ingests Welford `sample_var` from `b_hdr[+4]`, and disables double albedo remodulation."""
         var is_pt = pt_denoise or (self.mode == SOTA_ML_MODE_PT_DENOISE)
-        var is_pt_interactive = is_pt and sample_count <= Float32(1.5)
+        # An offline capture starts a new accumulation even at one sample.
+        # Only interactive frames may reproject a previous capture's radiance.
+        var is_pt_interactive = is_pt and not offline_capture and sample_count <= Float32(1.5)
         var pt_flag = UInt32(2) if is_pt_interactive else (UInt32(1) if is_pt else UInt32(0))
         var eff_max_len = (
             max(Float32(1.0), sample_count)

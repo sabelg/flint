@@ -1778,6 +1778,15 @@ struct GeomMeshSpan(Copyable, ImplicitlyCopyable, Movable):
         self.live = False
 
 
+def _vertex_color_ao(mesh: NativeMesh, vi: Int, has_vcol: Bool, ao_u6: UInt32) -> UInt32:
+    var r8 = UInt32(mesh.colors[vi * 4 + 0]) if has_vcol else UInt32(255)
+    var g8 = UInt32(mesh.colors[vi * 4 + 1]) if has_vcol else UInt32(255)
+    var b8 = UInt32(mesh.colors[vi * 4 + 2]) if has_vcol else UInt32(255)
+    if (r8 | g8 | b8) == UInt32(0):
+        b8 = UInt32(1)
+    return (ao_u6 << 2) | (r8 << 8) | (g8 << 16) | (b8 << 24)
+
+
 struct AaaGeometryPool(Movable):
     """Unified CPU-side staging pool for GPU Vertex, Triangle Index & Meshlet SSBOs + BLAS inputs.
 
@@ -1790,6 +1799,9 @@ struct AaaGeometryPool(Movable):
     var meshlets: List[MeshletCluster]
     var meshes: List[CookedMeshEntry]
     var packed_meshlets: PackedMeshletBuffer
+    # Optional CPU-only metadata in packed vertex order. The 12-byte GPU
+    # position/normal/UV stream has no space for authored color and AO.
+    var packed_vertex_meta: List[UInt32]
     var mesh_spans: List[GeomMeshSpan]  # per mesh_id; shorter than `meshes` for pools filled by hand
     var free_vertices: GeomFreeList  # in vertices
     var free_indices: GeomFreeList  # in index words (multiples of 3)
@@ -1809,6 +1821,7 @@ struct AaaGeometryPool(Movable):
         self.meshlets = List[MeshletCluster]()
         self.meshes = List[CookedMeshEntry]()
         self.packed_meshlets = PackedMeshletBuffer()
+        self.packed_vertex_meta = List[UInt32]()
         self.mesh_spans = List[GeomMeshSpan]()
         self.free_vertices = GeomFreeList()
         self.free_indices = GeomFreeList()
@@ -1918,7 +1931,7 @@ struct AaaGeometryPool(Movable):
         """As `append_mesh`, then moves each of the mesh's standard & packed-meshlet ranges into a freed range that fits.
         `last_written` says where the data ended up (upload exactly those ranges)."""
         var entry = self.append_mesh(mesh, material_id, build_lods)
-        if entry.vertex_count <= 0 or entry.mesh_id >= len(self.mesh_spans):
+        if entry.meshlet_count <= 0 or entry.mesh_id >= len(self.mesh_spans):
             return entry^
         var sp = self.mesh_spans[entry.mesh_id]
         var moved = False
@@ -1954,6 +1967,10 @@ struct AaaGeometryPool(Movable):
             if dst_pv >= 0:
                 for k in range(sp.packed_vert_count):
                     self.packed_meshlets.local_vertex_remap[dst_pv + k] = self.packed_meshlets.local_vertex_remap[sp.packed_first_vert + k]
+                if len(self.packed_vertex_meta) > 0:
+                    for k in range(sp.packed_vert_count):
+                        self.packed_vertex_meta[dst_pv + k] = self.packed_vertex_meta[sp.packed_first_vert + k]
+                    self.packed_vertex_meta.resize(sp.packed_first_vert, UInt32(0))
                 var src_qb = sp.packed_first_vert * 12
                 var dst_qb = dst_pv * 12
                 for k in range(sp.packed_vert_count * 12):
@@ -2127,12 +2144,7 @@ struct AaaGeometryPool(Movable):
                 var sw24 = (splat_weights_u24[vi] & UInt32(0xFFFFFF)) if vi < len(splat_weights_u24) else UInt32(0)
                 packed_meta = sign_neg | UInt32(2) | (ao_u6 << 2) | (sw24 << 8)
             else:
-                var r8 = UInt32(mesh.colors[vi * 4 + 0]) if has_vcol else UInt32(255)
-                var g8 = UInt32(mesh.colors[vi * 4 + 1]) if has_vcol else UInt32(255)
-                var b8 = UInt32(mesh.colors[vi * 4 + 2]) if has_vcol else UInt32(255)
-                if (r8 | g8 | b8) == UInt32(0):
-                    b8 = UInt32(1)
-                packed_meta = sign_neg | (ao_u6 << 2) | (r8 << 8) | (g8 << 16) | (b8 << 24)
+                packed_meta = sign_neg | _vertex_color_ao(mesh, vi, has_vcol, ao_u6)
 
             self.vertex_words.append(bitcast[DType.uint32](px))
             self.vertex_words.append(bitcast[DType.uint32](py))
@@ -2161,8 +2173,19 @@ struct AaaGeometryPool(Movable):
         var sub = pack_clusterized_meshlets(mesh, clusters)
         var v_base = len(self.packed_meshlets.local_vertex_remap)
         var mi_base = len(self.packed_meshlets.micro_indices)
+        var has_vcol = len(mesh.colors) >= mesh.vertex_count() * 4
+        comptime WHITE_AO = UInt32(0xFFFFFFFC)
         for i in range(len(sub.local_vertex_remap)):
+            var vi = Int(sub.local_vertex_remap[i])
             self.packed_meshlets.local_vertex_remap.append(sub.local_vertex_remap[i])
+            var meta = WHITE_AO
+            if self.packed_primary:
+                var ao = (UInt32(mesh.ao[vi]) >> 2) if vi < len(mesh.ao) else UInt32(63)
+                meta = _vertex_color_ao(mesh, vi, has_vcol, ao)
+            if meta != WHITE_AO and len(self.packed_vertex_meta) == 0:
+                self.packed_vertex_meta.resize(v_base + i, WHITE_AO)
+            if meta != WHITE_AO or len(self.packed_vertex_meta) > 0:
+                self.packed_vertex_meta.append(meta)
         for i in range(len(sub.quantized_vertices)):
             self.packed_meshlets.quantized_vertices.append(sub.quantized_vertices[i])
         for i in range(len(sub.micro_indices)):
@@ -2266,7 +2289,8 @@ struct AaaGeometryPool(Movable):
             var v0 = Float32(bitcast[DType.float16](hv))
             var ref_up = Vec3(0.0, 1.0, 0.0) if abs(n.y) < Float32(0.95) else Vec3(1.0, 0.0, 0.0)
             var tang = ref_up.cross(n).normalized()
-            var meta = (UInt32(63) << UInt32(2)) | (UInt32(255) << UInt32(8)) | (UInt32(255) << UInt32(16)) | (UInt32(255) << UInt32(24))
+            var v_idx = pml.vertex_offset + li
+            var meta = self.packed_vertex_meta[v_idx] if v_idx < len(self.packed_vertex_meta) else UInt32(0xFFFFFFFC)
             self.vertex_words.append(bitcast[DType.uint32](p.x))
             self.vertex_words.append(bitcast[DType.uint32](p.y))
             self.vertex_words.append(bitcast[DType.uint32](p.z))
@@ -2449,7 +2473,9 @@ struct AaaGeometryPool(Movable):
 
         return (
             base_v,
-            v_count,
+            # Report the resident 48-byte stream, as the DAG cooker does. A
+            # source count here makes the renderer build BLASes from empty spans.
+            0 if defer_48b else v_count,
             base_idx,
             tri_total_packed if defer_48b else ((len(self.index_words) - base_idx) // 3),
             base_ml,

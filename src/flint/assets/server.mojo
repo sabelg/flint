@@ -38,6 +38,7 @@ from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
     CHUNK_COMP_NONE,
     COOKED_AUD_SLAB_MAGIC,
+    COOKED_AUD_SLAB_VERSION,
     SUB_ID_FONT_OUTLINES,
     SUB_ID_AUDIO_PAGE_HASHES,
     AUDIO_STREAM_PAGE_BYTES,
@@ -1951,6 +1952,7 @@ struct AssetServer(Resource, Movable):
                     return StreamSourceInfo()
                 var info = probe_stream_region(
                     pack.path, pack.fd, Int(entry.payload_offset), Int(entry.compressed_bytes), COOKED_AUD_SLAB_MAGIC,
+                    checksums_offset=Int(hash_entry.payload_offset), cooked_pcm_reader_version=Int(COOKED_AUD_SLAB_VERSION),
                 )
                 if not info.valid:
                     return StreamSourceInfo()
