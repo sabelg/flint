@@ -190,19 +190,29 @@ export class NeonWakeHUD {
   }
 
   _drawVignette(ctx, w, h, p0) {
-    // Boost radial speedlines tint
+    // Cinematic deep-edge vignette + subtle radial boost speed-streaks!
+    const vGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.34, w * 0.5, h * 0.5, h * 0.85);
+    vGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+    vGrad.addColorStop(1, "rgba(1, 10, 16, 0.44)");
+    ctx.fillStyle = vGrad;
+    ctx.fillRect(0, 0, w, h);
+
     if (p0.boosting && p0.alive) {
-      const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.26, w * 0.5, h * 0.5, h * 0.72);
-      grad.addColorStop(0, "rgba(0, 235, 255, 0)");
-      grad.addColorStop(1, "rgba(0, 210, 255, 0.14)");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-    }
-    // Phase shield golden-cyan rim glow
-    if (p0.shieldTimer > 0 && p0.alive) {
-      ctx.strokeStyle = "rgba(64, 245, 255, 0.35)";
-      ctx.lineWidth = 4;
-      ctx.strokeRect(2, 2, w - 4, h - 4);
+      const t = performance.now() * 0.008;
+      ctx.save();
+      ctx.strokeStyle = "rgba(110, 245, 255, 0.22)";
+      ctx.lineWidth = 1.1;
+      for (let i = 0; i < 22; i++) {
+        const a = (i / 22) * Math.PI * 2 + Math.sin(i * 3.7) * 0.08;
+        const phase = (t + i * 0.37) % 1.0;
+        const r0 = Math.min(w, h) * (0.42 + phase * 0.16);
+        const r1 = r0 + 48 + phase * 64;
+        ctx.beginPath();
+        ctx.moveTo(w * 0.5 + Math.cos(a) * r0, h * 0.5 + Math.sin(a) * r0);
+        ctx.lineTo(w * 0.5 + Math.cos(a) * r1, h * 0.5 + Math.sin(a) * r1);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
   }
 
@@ -285,43 +295,47 @@ export class NeonWakeHUD {
     ctx.stroke();
     ctx.restore();
 
-    // Fixed center aiming chevron & tactical ring
-    ctx.strokeStyle = "rgba(92, 245, 255, 0.65)";
-    ctx.lineWidth = 1.2;
+    // Crisp Vector Wake gunsight reticle + outer ring + subtle crosshairs
+    ctx.strokeStyle = "rgba(185, 248, 255, 0.72)";
+    ctx.lineWidth = 1.25;
     ctx.beginPath();
-    ctx.arc(cx, cy, 18, -Math.PI * 0.25, Math.PI * 0.25);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(cx, cy, 18, Math.PI * 0.75, Math.PI * 1.25);
+    ctx.arc(cx, cy, 16, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = "#6bf8ff";
+    ctx.strokeStyle = "rgba(120, 242, 255, 0.55)";
     ctx.beginPath();
-    ctx.arc(cx, cy, 2.0, 0, Math.PI * 2);
+    ctx.moveTo(cx - 26, cy); ctx.lineTo(cx - 19, cy);
+    ctx.moveTo(cx + 19, cy); ctx.lineTo(cx + 26, cy);
+    ctx.moveTo(cx, cy - 26); ctx.lineTo(cx, cy - 19);
+    ctx.moveTo(cx, cy + 19); ctx.lineTo(cx, cy + 26);
+    ctx.stroke();
+
+    ctx.fillStyle = "#e6ffff";
+    ctx.shadowColor = "rgba(95, 248, 255, 0.9)";
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 2.4, 0, Math.PI * 2);
     ctx.fill();
+    ctx.shadowBlur = 0;
 
-    // Phase Shield active countdown (`SHIELD 0.9 s`)
+    // Phase Shield active countdown (`SHIELD 0.9 s` in sleek red-amber alert styling!)
     if (p0.shieldTimer > 0 && p0.alive) {
-      const sy = cy - 42;
+      const sy = cy - 48;
       ctx.font = "700 11px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
-      ctx.fillStyle = "rgba(6, 28, 38, 0.72)";
-      ctx.strokeStyle = "rgba(74, 246, 255, 0.85)";
-      ctx.lineWidth = 1;
-      ctx.fillRect(cx - 48, sy - 11, 96, 18);
-      ctx.strokeRect(cx - 48, sy - 11, 96, 18);
-      ctx.fillStyle = "#7cf9ff";
-      ctx.fillText(`SHIELD ${p0.shieldTimer.toFixed(1)} s`, cx, sy + 2);
-    } else if (p0.nearHazardDist < 20.0 && p0.alive) {
-      const sy = cy - 42;
+      ctx.fillStyle = "#ff5b57";
+      ctx.shadowColor = "rgba(255, 72, 66, 0.65)";
+      ctx.shadowBlur = 8;
+      ctx.fillText(`SHIELD  ${p0.shieldTimer.toFixed(1)} s`, cx, sy);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = "rgba(255, 91, 87, 0.72)";
+      ctx.fillRect(cx - 32, sy + 6, 64 * Math.min(1, p0.shieldTimer / 1.35), 2);
+    } else if (p0.nearHazardDist < 22.0 && p0.alive) {
+      const sy = cy - 48;
       ctx.font = "700 11px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
-      ctx.fillStyle = "rgba(55, 6, 16, 0.8)";
-      ctx.strokeStyle = "#ff4566";
-      ctx.fillRect(cx - 64, sy - 11, 128, 18);
-      ctx.strokeRect(cx - 64, sy - 11, 128, 18);
-      ctx.fillStyle = "#ff6b86";
-      ctx.fillText("WAKE PROXIMITY [E]", cx, sy + 2);
+      ctx.fillStyle = "#ff6368";
+      ctx.fillText("WAKE PROXIMITY  [E]", cx, sy);
     }
   }
 
@@ -330,55 +344,36 @@ export class NeonWakeHUD {
     const kmh = sim.getSpeedKmh(p0);
     const alt = Math.max(0, Math.round(p0.y));
 
-    // Left: Speed (KM/H)
-    const lx = Math.max(44, w * 0.08);
+    // Tight cockpit-corridor flight gauges (flanking central reticle like Vector Wake!)
+    const lx = Math.max(120, w * 0.28);
     ctx.save();
-    ctx.textAlign = "left";
-    ctx.font = "600 10px 'JetBrains Mono', monospace";
-    ctx.fillStyle = "rgba(128, 228, 248, 0.72)";
-    ctx.fillText("KM/H", lx, cy - 18);
-    ctx.font = "700 28px 'JetBrains Mono', monospace";
-    ctx.fillStyle = p0.boosting ? "#59fbff" : "#e2faff";
-    ctx.shadowColor = p0.boosting ? "rgba(64,245,255,0.75)" : "rgba(0,0,0,0.4)";
-    ctx.shadowBlur = p0.boosting ? 14 : 4;
-    ctx.fillText(String(kmh), lx, cy + 12);
+    ctx.textAlign = "right";
+    ctx.font = "600 9px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "rgba(155, 232, 245, 0.72)";
+    ctx.fillText("KM/H", lx, cy - 16);
+    ctx.font = "700 22px 'JetBrains Mono', monospace";
+    ctx.fillStyle = p0.boosting ? "#e8feff" : "#d0f6ff";
+    ctx.shadowColor = p0.boosting ? "rgba(72,245,255,0.65)" : "rgba(0,0,0,0.4)";
+    ctx.shadowBlur = p0.boosting ? 10 : 3;
+    ctx.fillText(String(kmh), lx, cy + 8);
     ctx.shadowBlur = 0;
 
     if (p0.boosting) {
-      ctx.fillStyle = "rgba(18, 224, 255, 0.22)";
-      ctx.strokeStyle = "#3bf5ff";
-      ctx.lineWidth = 1;
-      ctx.fillRect(lx, cy + 20, 56, 16);
-      ctx.strokeRect(lx, cy + 20, 56, 16);
-      ctx.font = "700 10px 'JetBrains Mono', monospace";
-      ctx.fillStyle = "#7cfaff";
-      ctx.fillText("BOOST", lx + 11, cy + 31);
+      ctx.font = "700 9px 'JetBrains Mono', monospace";
+      ctx.fillStyle = "#5ef7ff";
+      ctx.fillText("BOOST", lx, cy + 23);
     }
-
-    // Vertical speed tick bar
-    const spdNorm = Math.min(1, Math.max(0, (p0.speed - 50) / 76));
-    ctx.fillStyle = "rgba(80, 220, 255, 0.16)";
-    ctx.fillRect(lx - 12, cy - 52, 4, 104);
-    ctx.fillStyle = p0.boosting ? "#3bf5ff" : "#80e8ff";
-    ctx.fillRect(lx - 12, cy + 52 - spdNorm * 104, 4, spdNorm * 104);
     ctx.restore();
 
-    // Right: Altitude (ALT M)
-    const rx = Math.min(w - 44, w * 0.92);
+    const rx = Math.min(w - 120, w * 0.72);
     ctx.save();
-    ctx.textAlign = "right";
-    ctx.font = "600 10px 'JetBrains Mono', monospace";
-    ctx.fillStyle = "rgba(128, 228, 248, 0.72)";
-    ctx.fillText("ALT M", rx, cy - 18);
-    ctx.font = "700 28px 'JetBrains Mono', monospace";
-    ctx.fillStyle = "#e2faff";
-    ctx.fillText(String(alt).padStart(3, "0"), rx, cy + 12);
-
-    const altNorm = Math.min(1, Math.max(0, p0.y / 165));
-    ctx.fillStyle = "rgba(80, 220, 255, 0.16)";
-    ctx.fillRect(rx + 8, cy - 52, 4, 104);
-    ctx.fillStyle = "#78ecff";
-    ctx.fillRect(rx + 8, cy + 52 - altNorm * 104, 4, altNorm * 104);
+    ctx.textAlign = "left";
+    ctx.font = "600 9px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "rgba(155, 232, 245, 0.72)";
+    ctx.fillText("ALT M", rx, cy - 16);
+    ctx.font = "700 22px 'JetBrains Mono', monospace";
+    ctx.fillStyle = "#e8feff";
+    ctx.fillText(String(alt).padStart(3, "0"), rx, cy + 8);
     ctx.restore();
   }
 

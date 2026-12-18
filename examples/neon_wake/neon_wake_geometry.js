@@ -1,12 +1,14 @@
-// Flint Neon Wake — Procedural 3D Geometry Builders for Flint WebGPU v37
-// Zero external dependencies. All solid closed meshes use `doubleSided: false`
-// (CCW outward winding) for Early-Z / Hi-Z culling; 3D banked light-wake ribbons
-// use pre-allocated `mutable: true` typed buffers for zero-GC GPU streaming.
+// Flint Neon Wake v2 — TRON: Legacy / Blade Runner 2049 Procedural 3D Geometry
+// Powered by Flint Engine v5 WebGPU v37 (zero Three.js, zero external dependencies).
+// Features:
+//  - Sleek gull-wing needle-nose TRON interceptor with razor-thin glowing trim
+//  - Cohesive obsidian + cyan-teal megacity canyon with vertical pinstripe mullions,
+//    dense distant skyline silhouettes, sweeping curved sky-viaduct & overhead orbital arch
+//  - Wide sweeping translucent 3D energy-curtain wakes + blazing twin parallel engine ribbons
 
-export const ARENA_HALF_SIZE = 620.0;
-export const MAX_TRAIL_SAMPLES = 90;
+export const ARENA_HALF_SIZE = 740.0;
+export const MAX_TRAIL_SAMPLES = 96;
 
-// Deterministic PRNG shared with server/native city layout
 export function mulberry32(seed) {
   let a = seed >>> 0;
   return function rng() {
@@ -70,17 +72,11 @@ class MeshBuilder {
     const x0 = cx - hx, x1 = cx + hx;
     const y0 = cy - hy, y1 = cy + hy;
     const z0 = cz - hz, z1 = cz + hz;
-    // +Z
     this.addQuad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], 0, 0, 1);
-    // -Z
     this.addQuad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], 0, 0, -1);
-    // +X
     this.addQuad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], 1, 0, 0);
-    // -X
     this.addQuad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], -1, 0, 0);
-    // +Y
     this.addQuad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], 0, 1, 0);
-    // -Y
     this.addQuad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], 0, -1, 0);
   }
 
@@ -118,7 +114,6 @@ class MeshBuilder {
     const ctx = Math.cos(tiltX), stx = Math.sin(tiltX);
     const ctz = Math.cos(tiltZ), stz = Math.sin(tiltZ);
     const xform = (x, y, z) => {
-      // Rotate around X then Z
       const y1 = y * ctx - z * stx;
       const z1 = y * stx + z * ctx;
       const x2 = x * ctz - y1 * stz;
@@ -132,10 +127,7 @@ class MeshBuilder {
         const v = (j / minorSegs) * Math.PI * 2;
         const cv = Math.cos(v), sv = Math.sin(v);
         const r = majorR + minorR * cv;
-        const lx = r * cu;
-        const ly = minorR * sv;
-        const lz = r * su;
-        const p = xform(lx, ly, lz);
+        const p = xform(r * cu, minorR * sv, r * su);
         const n = xform(cv * cu, sv, cv * su);
         this.pos.push(cx + p[0], cy + p[1], cz + p[2]);
         this.norm.push(n[0], n[1], n[2]);
@@ -154,36 +146,7 @@ class MeshBuilder {
     }
   }
 
-  addSphere(cx, cy, cz, radius, stacks = 12, slices = 20) {
-    const base = this.pos.length / 3;
-    for (let i = 0; i <= stacks; i++) {
-      const v = i / stacks;
-      const phi = v * Math.PI;
-      const sp = Math.sin(phi), cp = Math.cos(phi);
-      for (let j = 0; j <= slices; j++) {
-        const u = j / slices;
-        const theta = u * Math.PI * 2;
-        const nx = sp * Math.cos(theta);
-        const ny = cp;
-        const nz = sp * Math.sin(theta);
-        this.pos.push(cx + nx * radius, cy + ny * radius, cz + nz * radius);
-        this.norm.push(nx, ny, nz);
-        this.uv.push(u, v);
-      }
-    }
-    const row = slices + 1;
-    for (let i = 0; i < stacks; i++) {
-      for (let j = 0; j < slices; j++) {
-        const a = base + i * row + j;
-        const b = a + row;
-        const c = b + 1;
-        const d = a + 1;
-        this.idx.push(a, d, c, a, c, b);
-      }
-    }
-  }
-
-  addConeZ(cx, cy, zTip, zBase, radius, segs = 12) {
+  addConeZ(cx, cy, zTip, zBase, radius, segs = 10) {
     const base = this.pos.length / 3;
     const dz = zBase - zTip;
     const slope = radius / (Math.abs(dz) || 1);
@@ -192,11 +155,9 @@ class MeshBuilder {
       const ca = Math.cos(a), sa = Math.sin(a);
       const nl = Math.hypot(ca, sa, slope) || 1;
       const nx = ca / nl, ny = sa / nl, nz = (dz >= 0 ? -slope : slope) / nl;
-      // Tip vertex
       this.pos.push(cx, cy, zTip);
       this.norm.push(nx, ny, nz);
       this.uv.push(i / segs, 0);
-      // Base vertex
       this.pos.push(cx + ca * radius, cy + sa * radius, zBase);
       this.norm.push(nx, ny, nz);
       this.uv.push(i / segs, 1);
@@ -225,7 +186,7 @@ class MeshBuilder {
 }
 
 // ============================================================================
-// 1. Sleek TRON Fighter Jet (forward = +Z, up = +Y, right = +X)
+// 1. Sleek Gull-Wing Needle-Nose TRON Interceptor (forward = +Z, up = +Y)
 // ============================================================================
 export function buildFighterJetMeshes() {
   const body = new MeshBuilder();
@@ -233,122 +194,126 @@ export function buildFighterJetMeshes() {
   const canopy = new MeshBuilder();
   const thrusters = new MeshBuilder();
 
-  // Central stealth chine fuselage (tapered hexagonal prism from nose z=+5.6 to tail z=-4.2)
-  const nose = [0, -0.05, 5.8];
-  const ring1 = [ // z = 2.6
-    [0.0, 0.45, 2.6], [0.72, 0.08, 2.6], [0.55, -0.28, 2.6],
-    [-0.55, -0.28, 2.6], [-0.72, 0.08, 2.6],
+  // Ultra-sleek stealth needle-nose fuselage (z = +6.4 down to z = -3.8)
+  const nose = [0, -0.02, 6.4];
+  const r1 = [
+    [0.0, 0.36, 3.1], [0.62, 0.04, 3.1], [0.44, -0.22, 3.1],
+    [-0.44, -0.22, 3.1], [-0.62, 0.04, 3.1],
   ];
-  const ring2 = [ // z = -0.4 (mid fuselage)
-    [0.0, 0.72, -0.4], [1.18, 0.14, -0.4], [0.85, -0.36, -0.4],
-    [-0.85, -0.36, -0.4], [-1.18, 0.14, -0.4],
+  const r2 = [
+    [0.0, 0.68, 0.2], [1.28, 0.12, 0.2], [0.92, -0.32, 0.2],
+    [-0.92, -0.32, 0.2], [-1.28, 0.12, 0.2],
   ];
-  const ring3 = [ // z = -4.0 (engine bay)
-    [0.0, 0.52, -4.0], [1.10, 0.12, -4.0], [0.95, -0.32, -4.0],
-    [-0.95, -0.32, -4.0], [-1.10, 0.12, -4.0],
+  const r3 = [
+    [0.0, 0.44, -3.5], [1.35, 0.08, -3.5], [1.15, -0.28, -3.5],
+    [-1.15, -0.28, -3.5], [-1.35, 0.08, -3.5],
   ];
-  const tailCenter = [0, 0.08, -4.1];
+  const tailC = [0, 0.06, -3.65];
 
-  // Nose cap
   for (let i = 0; i < 5; i++) {
     const j = (i + 1) % 5;
-    body.addTri(nose, ring1[j], ring1[i]);
-  }
-  // Ring1 -> Ring2 -> Ring3
-  for (let i = 0; i < 5; i++) {
-    const j = (i + 1) % 5;
-    body.addQuad(ring1[i], ring1[j], ring2[j], ring2[i]);
-    body.addQuad(ring2[i], ring2[j], ring3[j], ring3[i]);
-    body.addTri(tailCenter, ring3[i], ring3[j]);
+    body.addTri(nose, r1[j], r1[i]);
+    body.addQuad(r1[i], r1[j], r2[j], r2[i]);
+    body.addQuad(r2[i], r2[j], r3[j], r3[i]);
+    body.addTri(tailC, r3[i], r3[j]);
   }
 
-  // Swept delta wings (left & right, symmetric)
+  // Sculpted Gull-Wing / Twin-Notch Delta Wings (signature Vector Wake silhouette!)
   for (const s of [-1, 1]) {
-    const rootFront = [s * 0.92, 0.06, 1.3];
-    const rootBack = [s * 1.05, 0.06, -3.5];
-    const tipFront = [s * 5.2, -0.14, -1.9];
-    const tipBack = [s * 4.85, -0.14, -3.25];
-    const rootFrontB = [s * 0.85, -0.22, 1.3];
-    const rootBackB = [s * 0.95, -0.20, -3.5];
-    const tipFrontB = [s * 5.2, -0.24, -1.9];
-    const tipBackB = [s * 4.85, -0.24, -3.25];
+    // Inner main delta wing (sweeps steeply back from chine)
+    const iF = [s * 0.95, 0.06, 1.85];
+    const iB = [s * 1.25, 0.05, -2.95];
+    const mF = [s * 3.15, -0.18, -1.05];
+    const mB = [s * 2.85, -0.18, -2.65];
+    // Outer sleek swept wingblade (notched slightly back & angled!)
+    const oF = [s * 5.75, -0.06, -2.65];
+    const oB = [s * 5.25, -0.06, -3.55];
 
+    const addWingPanel = (a, b, c, d, thk) => {
+      const ab = [a[0], a[1] - thk, a[2]];
+      const bb = [b[0], b[1] - thk, b[2]];
+      const cb = [c[0], c[1] - thk, c[2]];
+      const db = [d[0], d[1] - thk, d[2]];
+      if (s > 0) {
+        body.addQuad(a, b, c, d);
+        body.addQuad(db, cb, bb, ab);
+        body.addQuad(a, ab, bb, b);
+        body.addQuad(c, cb, db, d);
+        body.addQuad(b, bb, cb, c);
+      } else {
+        body.addQuad(d, c, b, a);
+        body.addQuad(ab, bb, cb, db);
+        body.addQuad(b, bb, ab, a);
+        body.addQuad(d, db, cb, c);
+        body.addQuad(c, cb, bb, b);
+      }
+    };
+    addWingPanel(iF, mF, mB, iB, 0.16);
+    addWingPanel(mF, oF, oB, mB, 0.10);
+
+    // Twin canted stealth vertical tailfins
+    const fBF = [s * 0.92, 0.22, -1.35];
+    const fBB = [s * 1.05, 0.18, -3.65];
+    const fTF = [s * 1.85, 1.48, -2.75];
+    const fTB = [s * 1.92, 1.32, -3.85];
+    const tOff = s * 0.06;
+    const fBF2 = [fBF[0] - tOff, fBF[1], fBF[2]];
+    const fBB2 = [fBB[0] - tOff, fBB[1], fBB[2]];
+    const fTF2 = [fTF[0] - tOff, fTF[1], fTF[2]];
+    const fTB2 = [fTB[0] - tOff, fTB[1], fTB[2]];
     if (s > 0) {
-      body.addQuad(rootFront, tipFront, tipBack, rootBack); // top
-      body.addQuad(rootBackB, tipBackB, tipFrontB, rootFrontB); // bottom
-      body.addQuad(rootFront, rootFrontB, tipFrontB, tipFront); // leading edge
-      body.addQuad(tipBack, tipBackB, rootBackB, rootBack); // trailing edge
-      body.addQuad(tipFront, tipFrontB, tipBackB, tipBack); // tip
+      body.addQuad(fBF, fTF, fTB, fBB);
+      body.addQuad(fBB2, fTB2, fTF2, fBF2);
+      body.addQuad(fBF, fBF2, fTF2, fTF);
+      body.addQuad(fTF, fTF2, fTB2, fTB);
     } else {
-      body.addQuad(rootBack, tipBack, tipFront, rootFront); // top
-      body.addQuad(rootFrontB, tipFrontB, tipBackB, rootBackB); // bottom
-      body.addQuad(tipFront, tipFrontB, rootFrontB, rootFront); // leading edge
-      body.addQuad(rootBack, rootBackB, tipBackB, tipBack); // trailing edge
-      body.addQuad(tipBack, tipBackB, tipFrontB, tipFront); // tip
+      body.addQuad(fBB, fTB, fTF, fBF);
+      body.addQuad(fBF2, fTF2, fTB2, fBB2);
+      body.addQuad(fTF, fTF2, fBF2, fBF);
+      body.addQuad(fTB, fTB2, fTF2, fTF);
     }
 
-    // Twin canted vertical tail stabilizers (sleek stealth angle)
-    const finBaseF = [s * 0.82, 0.28, -1.65];
-    const finBaseB = [s * 0.92, 0.24, -3.95];
-    const finTopF = [s * 1.62, 1.65, -2.95];
-    const finTopB = [s * 1.70, 1.52, -4.15];
-    const off = s * 0.08;
-    const finBaseF2 = [finBaseF[0] - off, finBaseF[1], finBaseF[2]];
-    const finBaseB2 = [finBaseB[0] - off, finBaseB[1], finBaseB[2]];
-    const finTopF2 = [finTopF[0] - off, finTopF[1], finTopF[2]];
-    const finTopB2 = [finTopB[0] - off, finTopB[1], finTopB[2]];
-    if (s > 0) {
-      body.addQuad(finBaseF, finTopF, finTopB, finBaseB);
-      body.addQuad(finBaseB2, finTopB2, finTopF2, finBaseF2);
-      body.addQuad(finBaseF, finBaseF2, finTopF2, finTopF);
-      body.addQuad(finTopF, finTopF2, finTopB2, finTopB);
-    } else {
-      body.addQuad(finBaseB, finTopB, finTopF, finBaseF);
-      body.addQuad(finBaseF2, finTopF2, finTopB2, finBaseB2);
-      body.addQuad(finTopF, finTopF2, finBaseF2, finBaseF);
-      body.addQuad(finTopB, finTopB2, finTopF2, finTopF);
-    }
+    // Twin wide rectangular ion thruster housings (spaced at x = ±0.98m for iconic twin wakes!)
+    body.addBox(s * 0.98, 0.0, -3.25, 0.72, 0.42, 1.65);
 
-    // Twin engine nacelles
-    body.addBox(s * 0.56, 0.02, -3.55, 0.62, 0.52, 1.6);
+    // Razor-sharp glowing neon wireframe outline trim (ultra crisp 0.042m!)
+    trim.addBeam([0, 0.02, 6.35], [s * 0.64, 0.08, 3.1], 0.040);
+    trim.addBeam([s * 0.64, 0.08, 3.1], [s * 0.96, 0.10, 1.85], 0.042);
+    trim.addBeam([s * 0.96, 0.10, 1.85], [s * 3.18, -0.15, -1.05], 0.045);
+    trim.addBeam([s * 3.18, -0.15, -1.05], [s * 5.78, -0.03, -2.65], 0.045);
+    trim.addBeam([s * 5.78, -0.03, -2.65], [s * 5.26, -0.03, -3.56], 0.042);
+    trim.addBeam([s * 5.26, -0.03, -3.56], [s * 2.86, -0.15, -2.66], 0.040);
+    trim.addBeam([s * 2.86, -0.15, -2.66], [s * 1.28, 0.08, -2.96], 0.040);
+    // Tailfin glowing edges
+    trim.addBeam(fBF, fTF, 0.038);
+    trim.addBeam(fTF, fTB, 0.038);
+    // Thruster nozzle rim glow
+    trim.addBox(s * 0.98, 0.0, -4.08, 0.64, 0.30, 0.08);
 
-    // Neon trim rails (bright glowing TRON strips on wings, chine, and tailfins!)
-    trim.addBeam([s * 0.92, 0.09, 1.35], [s * 5.22, -0.15, -1.90], 0.065);
-    trim.addBeam([s * 5.22, -0.15, -1.90], [s * 4.88, -0.15, -3.28], 0.065);
-    trim.addBeam([s * 4.88, -0.15, -3.28], [s * 1.08, 0.09, -3.55], 0.055);
-    trim.addBeam([s * 0.72, 0.14, 2.55], [0, 0.02, 5.75], 0.05);
-    trim.addBeam([s * 1.60, 1.65, -2.95], [s * 1.68, 1.52, -4.15], 0.055);
-    trim.addBeam([s * 0.82, 0.30, -1.65], [s * 1.60, 1.65, -2.95], 0.05);
-
-    // Twin glowing thruster exhaust cones (separate mesh so they pulse with Boost!)
-    thrusters.addConeZ(s * 0.56, 0.02, -5.85, -4.15, 0.28, 10);
-    thrusters.addBox(s * 0.56, 0.02, -4.22, 0.44, 0.36, 0.18);
+    // Blazing twin white-hot thruster nozzle cores
+    thrusters.addConeZ(s * 0.98, 0.0, -5.55, -4.02, 0.28, 10);
   }
 
-  // Dorsal spine glowing strip
-  trim.addBeam([0, 0.76, -0.35], [0, 0.58, -3.95], 0.055);
+  // Sleek dorsal spine neon pinstripe
+  trim.addBeam([0, 0.72, 0.2], [0, 0.48, -3.55], 0.036);
 
-  // Glass cockpit canopy
-  const cNose = [0, 0.46, 2.75];
-  const cMid = [
-    [0, 0.96, 0.95], [0.56, 0.54, 0.95], [-0.56, 0.54, 0.95],
-  ];
-  const cBack = [0, 0.72, -0.75];
+  // Dark sleek cockpit canopy
+  const cNose = [0, 0.38, 3.1];
+  const cMid = [[0, 0.88, 1.15], [0.50, 0.48, 1.15], [-0.50, 0.48, 1.15]];
+  const cBack = [0, 0.68, -0.65];
   canopy.addTri(cNose, cMid[1], cMid[0]);
   canopy.addTri(cNose, cMid[0], cMid[2]);
   canopy.addTri(cBack, cMid[0], cMid[1]);
   canopy.addTri(cBack, cMid[2], cMid[0]);
   canopy.addQuad(cNose, cMid[2], cBack, cMid[1]);
 
-  // Phase Shield sleek 3-axis holographic plasma rings (never blocks jet silhouette!)
+  // Sleek ultra-fine holographic Phase Shield halo (keeps gull-wing fighter silhouette crystal-clear!)
   const shield = new MeshBuilder();
-  shield.addTorus(0, 0.05, 0.2, 5.8, 0.085, 36, 6, 0.0, 0.0);
-  shield.addTorus(0, 0.05, 0.2, 5.8, 0.085, 36, 6, Math.PI * 0.5, 0.0);
-  shield.addTorus(0, 0.05, 0.2, 5.8, 0.085, 36, 6, Math.PI * 0.25, Math.PI * 0.5);
+  shield.addTorus(0, 0.05, 0.2, 6.7, 0.048, 40, 6, 0.0, 0.0);
+  shield.addTorus(0, 0.05, 0.2, 6.7, 0.048, 40, 6, Math.PI * 0.5, 0.0);
 
-  // Explosion shockwave ring
   const shockRing = new MeshBuilder();
-  shockRing.addTorus(0, 0, 0, 1.0, 0.12, 28, 8, 0, 0);
+  shockRing.addTorus(0, 0, 0, 1.0, 0.10, 28, 8, 0, 0);
 
   return {
     jetBody: body.build(),
@@ -361,230 +326,212 @@ export function buildFighterJetMeshes() {
 }
 
 // ============================================================================
-// 2. Cyber-Neon Cityscape Arena + Orbital Golden Halo
+// 2. Cohesive TRON: Legacy Megacity Canyon + Curved Sky-Viaduct + Skyline Mist
 // ============================================================================
 export function generateCityLayout(seed = 50537) {
   const rng = mulberry32(seed);
   const buildings = [];
-  const bridges = [];
   const beacons = [];
 
-  // Grid blocks around an open central dogfight plaza (radius ~115m)
-  const cell = 118.0;
-  for (let gx = -5; gx <= 5; gx++) {
-    for (let gz = -5; gz <= 5; gz++) {
-      const cx = gx * cell + (rng() - 0.5) * 20.0;
-      const cz = gz * cell + (rng() - 0.5) * 20.0;
-      const dist = Math.hypot(cx, cz);
-      // Leave central plaza + 4 clean cardinal runway avenues open for high-speed passes
-      if (dist < 115.0) continue;
-      if (Math.abs(gx) === 0 && Math.abs(gz) <= 2) continue;
-      if (Math.abs(gz) === 0 && Math.abs(gx) <= 2) continue;
-      if (dist > ARENA_HALF_SIZE - 45.0) continue;
-      if (rng() < 0.24) continue;
+  // Inner dense canyon towers flanking an EPIC wide central boulevard (|x| > 82m)
+  // Plus outer skyline silhouettes reaching out to ±700m for Blade Runner depth!
+  const cell = 104.0;
+  for (let gx = -6; gx <= 6; gx++) {
+    for (let gz = -6; gz <= 6; gz++) {
+      // Keep the grand central North-South canyon & East-West boulevard wide open!
+      if (gx === 0 && Math.abs(gz) <= 5) continue;
+      if (gz === 0 && Math.abs(gx) <= 2) continue;
 
-      const w = 26.0 + rng() * 34.0;
-      const d = 26.0 + rng() * 34.0;
-      const ringFactor = Math.min(1.35, 0.65 + dist / 480.0);
-      const h = (52.0 + rng() * 145.0) * ringFactor;
-      const hasSpire = rng() < 0.42;
-      const accentGold = rng() < 0.22;
-      const accentMagenta = !accentGold && rng() < 0.24;
+      const cx = gx * cell + (rng() - 0.5) * 18.0;
+      const cz = gz * cell + (rng() - 0.5) * 18.0;
+      const dist = Math.hypot(cx, cz);
+      if (dist > ARENA_HALF_SIZE - 25.0) continue;
+      if (Math.abs(cx) < 82.0 && Math.abs(cz) < 420.0) continue;
+      if (rng() < 0.16) continue;
+
+      const isCanyonWall = Math.abs(gx) === 1;
+      const w = isCanyonWall ? (34.0 + rng() * 24.0) : (28.0 + rng() * 40.0);
+      const d = isCanyonWall ? (36.0 + rng() * 28.0) : (28.0 + rng() * 40.0);
+      // Towering monumental vertical scale (110m..290m along the canyon!)
+      const h = isCanyonWall
+        ? (135.0 + rng() * 145.0)
+        : (68.0 + rng() * 175.0) * Math.min(1.25, 0.72 + dist / 520.0);
+
       buildings.push({
-        x: cx, z: cz, w, d, h,
-        hasSpire,
-        tierH: h > 110 ? h * 0.72 : 0,
-        accent: accentGold ? 1 : (accentMagenta ? 2 : 0),
+        x: cx,
+        z: cz,
+        w,
+        d,
+        h,
+        isCanyonWall,
+        tierH: h > 155 ? h * 0.68 : 0,
+        mullions: isCanyonWall ? (4 + Math.floor(rng() * 4)) : (2 + Math.floor(rng() * 3)),
+        hasSpire: rng() < 0.35,
       });
     }
   }
 
-  // Elevated sky-bridges spanning cardinal avenues so pilots weave above/below!
-  const bridgeSpecs = [
-    { x: 0, y: 34, z: -175, sx: 118, sy: 3.4, sz: 11 },
-    { x: 0, y: 52, z: 180, sx: 122, sy: 3.6, sz: 11 },
-    { x: -180, y: 38, z: 0, sx: 11, sy: 3.4, sz: 118 },
-    { x: 180, y: 46, z: 0, sx: 11, sy: 3.6, sz: 120 },
-    { x: 0, y: 68, z: -355, sx: 130, sy: 4.0, sz: 12 },
-    { x: 0, y: 42, z: 355, sx: 130, sy: 3.6, sz: 12 },
-  ];
-  for (const b of bridgeSpecs) bridges.push(b);
+  // Monumental central horizon spire tower far down the boulevard (z = -560)
+  buildings.push({
+    x: 0, z: -560, w: 38, d: 38, h: 320,
+    isCanyonWall: true, tierH: 210, mullions: 6, hasSpire: true,
+  });
 
-  // City plaza & avenue dynamic neon light anchors
-  const plazaR = 95.0;
+  // 8 subtle cool cyan-teal boulevard canyon lights
   for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2;
+    const zPos = 240.0 - i * 95.0;
+    const xPos = (i % 2 === 0 ? -1 : 1) * 58.0;
     beacons.push({
-      pos: [Math.cos(a) * plazaR, 14.0, Math.sin(a) * plazaR],
-      color: i % 2 === 0 ? [0.1, 0.92, 1.0] : [1.0, 0.58, 0.14],
-      radius: 165.0,
-      intensity: 4.2,
+      pos: [xPos, 24.0, zPos],
+      color: [0.12, 0.88, 1.0],
+      radius: 175.0,
+      intensity: 4.5,
     });
   }
 
-  return { buildings, bridges, beacons };
+  return { buildings, bridges: [], beacons };
 }
 
 export function buildCityMeshes(layout) {
   const floor = new MeshBuilder();
-  const gridCyan = new MeshBuilder();
+  const runwayLines = new MeshBuilder();
   const solids = new MeshBuilder();
-  const cyanTrim = new MeshBuilder();
-  const warmTrim = new MeshBuilder();
-  const magentaTrim = new MeshBuilder();
-  const haloGold = new MeshBuilder();
+  const cyanPinstripes = new MeshBuilder();
+  const iceAccents = new MeshBuilder();
+  const orbitalArch = new MeshBuilder();
 
-  // 1. Dark reflective obsidian arena ground plane (subdivided slightly for clean fog/lighting)
-  const gHalf = ARENA_HALF_SIZE + 140.0;
+  // 1. Sleek wet dark obsidian floor extending far into the cyan mist
+  const gHalf = ARENA_HALF_SIZE + 260.0;
   floor.addBox(0, -1.0, 0, gHalf * 2, 2.0, gHalf * 2);
 
-  // 2. Glowing neon street grid lines on y = 0.08
-  const gridStep = 40.0;
-  const gridHalf = ARENA_HALF_SIZE;
-  const lineW = 0.42;
-  for (let p = -gridHalf; p <= gridHalf; p += gridStep) {
-    const major = Math.abs(Math.round(p / gridStep)) % 3 === 0;
-    const lw = major ? 0.85 : lineW;
-    gridCyan.addBox(p, 0.08, 0, lw, 0.12, gridHalf * 2);
-    gridCyan.addBox(0, 0.08, p, gridHalf * 2, 0.12, lw);
+  // 2. Clean long perspective speed-lanes (Vector Wake highway aesthetic — NO busy checkerboard!)
+  const laneXs = [-260, -160, -80, -42, -18, 0, 18, 42, 80, 160, 260];
+  for (const lx of laneXs) {
+    const isMajor = Math.abs(lx) === 42 || Math.abs(lx) === 80 || lx === 0;
+    const lw = isMajor ? 0.32 : 0.16;
+    runwayLines.addBox(lx, 0.04, 0, lw, 0.05, ARENA_HALF_SIZE * 2.1);
+  }
+  // Sparse wide cross-horizon lines every 120m (keeps floor sleek & uncluttered!)
+  for (let lz = -ARENA_HALF_SIZE; lz <= ARENA_HALF_SIZE; lz += 120.0) {
+    runwayLines.addBox(0, 0.04, lz, ARENA_HALF_SIZE * 2.0, 0.05, 0.22);
   }
 
-  // Central dogfight plaza luminous octagon ring on the floor
-  const octR = 88.0;
-  for (let i = 0; i < 16; i++) {
-    const a0 = (i / 16) * Math.PI * 2;
-    const a1 = ((i + 1) / 16) * Math.PI * 2;
-    gridCyan.addBeam(
-      [Math.cos(a0) * octR, 0.25, Math.sin(a0) * octR],
-      [Math.cos(a1) * octR, 0.25, Math.sin(a1) * octR],
-      0.7,
-    );
-  }
-
-  // 3. Skyscrapers + vertical neon corner edges + rooftop crowns + illuminated window bands
+  // 3. Monumental Skyscrapers with razor-thin vertical architectural mullions & glowing roof rims
   for (const b of layout.buildings) {
     const hw = b.w * 0.5, hd = b.d * 0.5;
+    const mainH = b.tierH > 0 ? b.tierH : b.h;
+    solids.addBox(b.x, mainH * 0.5, b.z, b.w, mainH, b.d);
+
     if (b.tierH > 0) {
-      // Lower wide podium + upper stepped tower
-      solids.addBox(b.x, b.tierH * 0.5, b.z, b.w, b.tierH, b.d);
-      const uw = b.w * 0.68, ud = b.d * 0.68;
+      const uw = b.w * 0.64, ud = b.d * 0.64;
       const uh = b.h - b.tierH;
       solids.addBox(b.x, b.tierH + uh * 0.5, b.z, uw, uh, ud);
-      // Crown neon frame at top of upper tower
-      const trimTarget = b.accent === 1 ? warmTrim : (b.accent === 2 ? magentaTrim : cyanTrim);
-      const uhw = uw * 0.5 + 0.18, uhd = ud * 0.5 + 0.18;
-      trimTarget.addBox(b.x, b.h + 0.15, b.z + uhd, uw + 0.4, 0.55, 0.45);
-      trimTarget.addBox(b.x, b.h + 0.15, b.z - uhd, uw + 0.4, 0.55, 0.45);
-      trimTarget.addBox(b.x + uhw, b.h + 0.15, b.z, 0.45, 0.55, ud + 0.4);
-      trimTarget.addBox(b.x - uhw, b.h + 0.15, b.z, 0.45, 0.55, ud + 0.4);
-    } else {
-      solids.addBox(b.x, b.h * 0.5, b.z, b.w, b.h, b.d);
+      // Thin luminous upper roof rim
+      const uhw = uw * 0.5 + 0.08, uhd = ud * 0.5 + 0.08;
+      iceAccents.addBox(b.x, b.h + 0.1, b.z + uhd, uw + 0.15, 0.24, 0.18);
+      iceAccents.addBox(b.x, b.h + 0.1, b.z - uhd, uw + 0.15, 0.24, 0.18);
+      iceAccents.addBox(b.x + uhw, b.h + 0.1, b.z, 0.18, 0.24, ud + 0.15);
+      iceAccents.addBox(b.x - uhw, b.h + 0.1, b.z, 0.18, 0.24, ud + 0.15);
     }
 
-    // 4 crisp cyan vertical corner rails
-    const railH = b.tierH > 0 ? b.tierH : b.h;
-    const ox = hw + 0.12, oz = hd + 0.12;
-    cyanTrim.addBox(b.x + ox, railH * 0.5, b.z + oz, 0.45, railH, 0.45);
-    cyanTrim.addBox(b.x - ox, railH * 0.5, b.z + oz, 0.45, railH, 0.45);
-    cyanTrim.addBox(b.x + ox, railH * 0.5, b.z - oz, 0.45, railH, 0.45);
-    cyanTrim.addBox(b.x - ox, railH * 0.5, b.z - oz, 0.45, railH, 0.45);
+    // Razor-thin vertical architectural pinstripes on faces (iconic Vector Wake glassy towers!)
+    const ox = hw + 0.09, oz = hd + 0.09;
+    const mCount = b.mullions;
+    for (let m = 0; m < mCount; m++) {
+      const frac = mCount === 1 ? 0.0 : (m / (mCount - 1) - 0.5) * 0.88;
+      const mx = b.x + frac * b.w;
+      const mz = b.z + frac * b.d;
+      const stripW = 0.14;
+      // Front/back (+Z/-Z) vertical light pinstripes
+      cyanPinstripes.addBox(mx, mainH * 0.5, b.z + oz, stripW, mainH, 0.12);
+      cyanPinstripes.addBox(mx, mainH * 0.5, b.z - oz, stripW, mainH, 0.12);
+      // Left/right (+X/-X) vertical light pinstripes facing into the central canyon!
+      cyanPinstripes.addBox(b.x + ox, mainH * 0.5, mz, 0.12, mainH, stripW);
+      cyanPinstripes.addBox(b.x - ox, mainH * 0.5, mz, 0.12, mainH, stripW);
+    }
 
-    // Rooftop perimeter frame
-    cyanTrim.addBox(b.x, railH + 0.1, b.z + oz, b.w + 0.4, 0.55, 0.45);
-    cyanTrim.addBox(b.x, railH + 0.1, b.z - oz, b.w + 0.4, 0.55, 0.45);
-    cyanTrim.addBox(b.x + ox, railH + 0.1, b.z, 0.45, 0.55, b.d + 0.4);
-    cyanTrim.addBox(b.x - ox, railH + 0.1, b.z, 0.45, 0.55, b.d + 0.4);
+    // Subtle crisp rooftop crown perimeter
+    cyanPinstripes.addBox(b.x, mainH + 0.08, b.z + oz, b.w + 0.2, 0.22, 0.18);
+    cyanPinstripes.addBox(b.x, mainH + 0.08, b.z - oz, b.w + 0.2, 0.22, 0.18);
+    cyanPinstripes.addBox(b.x + ox, mainH + 0.08, b.z, 0.18, 0.22, b.d + 0.2);
+    cyanPinstripes.addBox(b.x - ox, mainH + 0.08, b.z, 0.18, 0.22, b.d + 0.2);
 
-    // Horizontal neon architectural floor bands every ~28m
-    const bandTarget = b.accent === 1 ? warmTrim : (b.accent === 2 ? magentaTrim : cyanTrim);
-    for (let y = 22.0; y < railH - 8.0; y += 28.0) {
-      bandTarget.addBox(b.x, y, b.z + oz, b.w * 0.84, 0.42, 0.35);
-      bandTarget.addBox(b.x, y, b.z - oz, b.w * 0.84, 0.42, 0.35);
-      bandTarget.addBox(b.x + ox, y, b.z, 0.35, 0.42, b.d * 0.84);
-      bandTarget.addBox(b.x - ox, y, b.z, 0.35, 0.42, b.d * 0.84);
+    // Subtle horizontal accent cornice lines (2 per tall canyon tower)
+    if (b.isCanyonWall) {
+      for (const fracY of [0.34, 0.68]) {
+        const yBand = mainH * fracY;
+        iceAccents.addBox(b.x + ox, yBand, b.z, 0.14, 0.20, b.d * 0.94);
+        iceAccents.addBox(b.x - ox, yBand, b.z, 0.14, 0.20, b.d * 0.94);
+        iceAccents.addBox(b.x, yBand, b.z + oz, b.w * 0.94, 0.20, 0.14);
+      }
     }
 
     if (b.hasSpire) {
-      const spH = 26.0;
-      solids.addBox(b.x, b.h + spH * 0.5, b.z, 1.4, spH, 1.4);
-      warmTrim.addBox(b.x, b.h + spH + 1.2, b.z, 2.2, 2.2, 2.2);
+      const spH = 38.0;
+      solids.addBox(b.x, b.h + spH * 0.5, b.z, 0.9, spH, 0.9);
+      iceAccents.addBox(b.x, b.h + spH + 0.8, b.z, 1.3, 1.3, 1.3);
     }
   }
 
-  // 4. Elevated Sky-Bridges spanning avenues
-  for (const br of layout.bridges) {
-    solids.addBox(br.x, br.y, br.z, br.sx, br.sy, br.sz);
-    // Glowing under-deck and top-deck rails
-    if (br.sx > br.sz) {
-      cyanTrim.addBox(br.x, br.y - br.sy * 0.5 - 0.15, br.z + br.sz * 0.5, br.sx, 0.48, 0.45);
-      cyanTrim.addBox(br.x, br.y - br.sy * 0.5 - 0.15, br.z - br.sz * 0.5, br.sx, 0.48, 0.45);
-      warmTrim.addBox(br.x, br.y + br.sy * 0.5 + 0.2, br.z + br.sz * 0.5, br.sx, 0.45, 0.42);
-      warmTrim.addBox(br.x, br.y + br.sy * 0.5 + 0.2, br.z - br.sz * 0.5, br.sx, 0.45, 0.42);
-      // Support pylons on either side
-      solids.addBox(br.x - br.sx * 0.46, br.y * 0.5, br.z, 6.0, br.y, 6.0);
-      solids.addBox(br.x + br.sx * 0.46, br.y * 0.5, br.z, 6.0, br.y, 6.0);
-    } else {
-      cyanTrim.addBox(br.x + br.sx * 0.5, br.y - br.sy * 0.5 - 0.15, br.z, 0.45, 0.48, br.sz);
-      cyanTrim.addBox(br.x - br.sx * 0.5, br.y - br.sy * 0.5 - 0.15, br.z, 0.45, 0.48, br.sz);
-      warmTrim.addBox(br.x + br.sx * 0.5, br.y + br.sy * 0.5 + 0.2, br.z, 0.42, 0.45, br.sz);
-      warmTrim.addBox(br.x - br.sx * 0.5, br.y + br.sy * 0.5 + 0.2, br.z, 0.42, 0.45, br.sz);
-      solids.addBox(br.x, br.y * 0.5, br.z - br.sz * 0.46, 6.0, br.y, 6.0);
-      solids.addBox(br.x, br.y * 0.5, br.z + br.sz * 0.46, 6.0, br.y, 6.0);
+  // 4. Sweeping Curved Elevated Sky-Viaducts arching across the canyon (iconic Vector Wake bridge!)
+  const viaductSegs = 28;
+  for (const vSpec of [
+    { zCenter: -60, radius: 340, yBase: 58, arcStart: -0.78, arcEnd: 0.78 },
+    { zCenter: -280, radius: 390, yBase: 86, arcStart: -0.75, arcEnd: 0.75 },
+  ]) {
+    let prevP = null;
+    for (let i = 0; i <= viaductSegs; i++) {
+      const t = i / viaductSegs;
+      const a = vSpec.arcStart + (vSpec.arcEnd - vSpec.arcStart) * t;
+      const px = Math.sin(a) * vSpec.radius;
+      const pz = vSpec.zCenter - (1.0 - Math.cos(a)) * vSpec.radius * 0.55;
+      const py = vSpec.yBase + Math.cos(a * 1.4) * 12.0;
+      const curP = [px, py, pz];
+      if (prevP) {
+        // Dark structural deck beam
+        solids.addBeam(prevP, curP, 2.4);
+        // Illuminated underside cyan guide rail + cool white top rail
+        cyanPinstripes.addBeam([prevP[0], prevP[1] - 2.6, prevP[2]], [curP[0], curP[1] - 2.6, curP[2]], 0.26);
+        iceAccents.addBeam([prevP[0], prevP[1] + 2.5, prevP[2]], [curP[0], curP[1] + 2.5, curP[2]], 0.18);
+      }
+      // Slender support pylons outside the central flight corridor
+      if (i % 7 === 0 && Math.abs(px) > 85) {
+        solids.addBox(px, py * 0.5, pz, 4.2, py, 4.2);
+        cyanPinstripes.addBox(px, py * 0.5, pz + 2.2, 0.22, py, 0.22);
+      }
+      prevP = curP;
     }
   }
 
-  // 5. Arena Perimeter Holographic Boundary Pylons
-  const perimStep = 95.0;
-  for (let p = -ARENA_HALF_SIZE; p <= ARENA_HALF_SIZE; p += perimStep) {
-    cyanTrim.addBox(p, 75, -ARENA_HALF_SIZE, 1.1, 150, 1.1);
-    cyanTrim.addBox(p, 75, ARENA_HALF_SIZE, 1.1, 150, 1.1);
-    cyanTrim.addBox(-ARENA_HALF_SIZE, 75, p, 1.1, 150, 1.1);
-    cyanTrim.addBox(ARENA_HALF_SIZE, 75, p, 1.1, 150, 1.1);
-  }
-  // Perimeter upper horizon beam
-  magentaTrim.addBox(0, 148, -ARENA_HALF_SIZE, ARENA_HALF_SIZE * 2, 1.2, 1.2);
-  magentaTrim.addBox(0, 148, ARENA_HALF_SIZE, ARENA_HALF_SIZE * 2, 1.2, 1.2);
-  magentaTrim.addBox(-ARENA_HALF_SIZE, 148, 0, 1.2, 1.2, ARENA_HALF_SIZE * 2);
-  magentaTrim.addBox(ARENA_HALF_SIZE, 148, 0, 1.2, 1.2, ARENA_HALF_SIZE * 2);
-
-  // 6. Iconic Floating Golden Orbital Halo Ring in the night sky!
-  // Positioned right above the grand central cyber-canyon horizon!
-  haloGold.addTorus(0, 118, -420, 96.0, 4.8, 64, 10, 1.22, 0.12);
-  haloGold.addTorus(0, 118, -420, 68.0, 2.2, 56, 8, -0.82, -0.18);
-  haloGold.addSphere(0, 118, -420, 15.0, 14, 24);
+  // 5. Monumental Overhead Orbital Ring Arch high above the central megaspire
+  orbitalArch.addTorus(0, 178, -320, 142.0, 2.2, 64, 8, 0.18, 0.0);
+  orbitalArch.addTorus(0, 178, -320, 118.0, 0.9, 56, 6, 0.18, 0.0);
 
   return {
     cityFloor: floor.build(),
-    cityGrid: gridCyan.build(),
+    cityGrid: runwayLines.build(),
     cityBuildings: solids.build(),
-    cityCyanTrim: cyanTrim.build(),
-    cityWarmTrim: warmTrim.build(),
-    cityMagentaTrim: magentaTrim.build(),
-    orbitalHalo: haloGold.build(),
+    cityCyanTrim: cyanPinstripes.build(),
+    cityIceTrim: iceAccents.build(),
+    orbitalArch: orbitalArch.build(),
   };
 }
 
 // ============================================================================
-// 3. Dynamic 3D Banked Light-Wake Ribbon Mesh (Zero-GC Mutable GPU Buffer!)
+// 3. Dynamic 3D Translucent Energy-Curtain Wake Ribbon (Zero-GC Mutable GPU)
 // ============================================================================
-// Each ribbon sample produces 4 vertices across the ribbon height:
-//   0: Top luminous core edge
-//   1: Upper translucent wall
-//   2: Lower translucent wall
-//   3: Bottom luminous core edge
-// This gives razor-sharp neon top/bottom rails AND a glowing translucent center
-// curtain that gracefully fades out along the tail!
+// 6 vertices per sample: razor-bright luminous outer edges + silky translucent
+// glowing energy curtain with subtle inner scan-band shimmer!
 export function createRibbonMeshPool(maxSamples = MAX_TRAIL_SAMPLES) {
   const vPerSample = 4;
   const vCount = maxSamples * vPerSample;
-  const quadRows = 3; // (0-1), (1-2), (2-3)
+  const quadRows = 3;
   const segs = maxSamples - 1;
   const idxCount = segs * quadRows * 6;
 
   const positions = new Float32Array(vCount * 3);
   const normals = new Float32Array(vCount * 3);
   const uvs = new Float32Array(vCount * 2);
-  // Flint sketch_webgpu.js packs vertex colors as 0..255 Uint8 RGBA!
   const colors = new Uint8Array(vCount * 4);
   const indices = new Uint32Array(idxCount);
 
@@ -615,8 +562,8 @@ export function createRibbonMeshPool(maxSamples = MAX_TRAIL_SAMPLES) {
 }
 
 /**
- * Updates a jet's pre-allocated 3D banked light-wake ribbon in-place.
- * `trail` is an array of `{ x, y, z, ux, uy, uz, halfH }` ordered oldest -> newest.
+ * Updates a wide sweeping translucent 3D energy curtain (like VECTOR's fiery orange
+ * and ORBIT's violet banked silk ribbons!).
  */
 export function updateRibbonMeshInPlace(mesh, trail, rgb) {
   const { positions, normals, colors } = mesh.source;
@@ -624,7 +571,6 @@ export function updateRibbonMeshInPlace(mesh, trail, rgb) {
   const count = trail.length;
 
   if (count < 2) {
-    // Collapse degenerate vertices at origin with zero alpha
     positions.fill(0);
     colors.fill(0);
     mesh.uploadRevision++;
@@ -632,25 +578,21 @@ export function updateRibbonMeshInPlace(mesh, trail, rgb) {
   }
 
   const r = rgb[0], g = rgb[1], b = rgb[2];
-  // Cross-section offsets relative to halfH: [+1.0, +0.76, -0.76, -1.0]
-  const hFrac = [1.0, 0.76, -0.76, -1.0];
-  // Razor-sharp luminous top/bottom rails + glowing translucent curtain wall (0..255)
-  const rowAlpha = [252, 148, 148, 252];
-  const rowBright = [1.35, 0.92, 0.92, 1.35];
+  // Outer bright edge rails + silky 34% translucent energy interior!
+  const hFrac = [1.0, 0.84, -0.84, -1.0];
+  const rowAlpha = [255, 86, 86, 255];
+  const rowBright = [1.45, 0.85, 0.85, 1.45];
 
   for (let s = 0; s < maxS; s++) {
-    // Clamp samples past `count - 1` onto the newest point so unused trailing tris are zero-area
     const si = s < count ? s : count - 1;
     const pt = trail[si];
-    const ageFrac = count > 1 ? si / (count - 1) : 1.0; // 0 = oldest tail, 1 = jet tail
-    // Smooth fade-in at oldest tail end + sleek engine-nozzle taper right behind twin afterburners
-    const tailFade = Math.min(1.0, ageFrac * 3.6);
+    const ageFrac = count > 1 ? si / (count - 1) : 1.0;
+    const tailFade = Math.min(1.0, ageFrac * 3.2);
     const fromTip = (count - 1) - si;
-    const nozzleTaper = fromTip === 0 ? 0.14 : (fromTip === 1 ? 0.48 : (fromTip === 2 ? 0.80 : 1.0));
-    const widthScale = (0.30 + 0.70 * Math.pow(ageFrac, 0.42)) * nozzleTaper;
-    const hh = (pt.halfH || 3.1) * widthScale;
+    const nozzleTaper = fromTip === 0 ? 0.16 : (fromTip === 1 ? 0.56 : (fromTip === 2 ? 0.86 : 1.0));
+    const widthScale = (0.35 + 0.65 * Math.pow(ageFrac, 0.38)) * nozzleTaper;
+    const hh = (pt.halfH || 4.8) * widthScale;
 
-    // Approximate ribbon normal perpendicular to tangent & banked up
     const prev = trail[Math.max(0, si - 1)];
     const next = trail[Math.min(count - 1, si + 1)];
     const tx = next.x - prev.x, ty = next.y - prev.y, tz = next.z - prev.z;
@@ -674,9 +616,11 @@ export function updateRibbonMeshInPlace(mesh, trail, rgb) {
       normals[p3 + 1] = ny;
       normals[p3 + 2] = nz;
       const br = rowBright[k];
-      colors[c4 + 0] = Math.min(255, Math.round(Math.min(1.0, r * br) * 255));
-      colors[c4 + 1] = Math.min(255, Math.round(Math.min(1.0, g * br) * 255));
-      colors[c4 + 2] = Math.min(255, Math.round(Math.min(1.0, b * br) * 255));
+      // White-hot edge core tint on outermost rails
+      const edgeWhite = (k === 0 || k === 3) ? 0.35 : 0.0;
+      colors[c4 + 0] = Math.min(255, Math.round(Math.min(1.0, r * br + edgeWhite) * 255));
+      colors[c4 + 1] = Math.min(255, Math.round(Math.min(1.0, g * br + edgeWhite) * 255));
+      colors[c4 + 2] = Math.min(255, Math.round(Math.min(1.0, b * br + edgeWhite) * 255));
       colors[c4 + 3] = collapsed ? 0 : Math.min(255, Math.round(rowAlpha[k] * tailFade));
     }
   }
@@ -685,7 +629,101 @@ export function updateRibbonMeshInPlace(mesh, trail, rgb) {
 }
 
 // ============================================================================
-// 4. Math Helpers (WebGPU Column-Major Matrices & Camera Projection)
+// 4. Twin Blazing Parallel Engine-Wake Ribbons (Signature Player Jet Trail!)
+// ============================================================================
+// Renders TWO parallel flat-banked white-hot cyan light sheets streaming directly
+// out of the left & right ion thrusters (x = ±0.98m) right behind the jet!
+export function createTwinEngineWakePool(maxSamples = 40) {
+  const vPerSample = 4; // Left strip (0,1) + Right strip (2,3)
+  const vCount = maxSamples * vPerSample;
+  const segs = maxSamples - 1;
+  const idxCount = segs * 2 * 6; // 2 parallel strips per segment
+
+  const positions = new Float32Array(vCount * 3);
+  const normals = new Float32Array(vCount * 3);
+  const uvs = new Float32Array(vCount * 2);
+  const colors = new Uint8Array(vCount * 4);
+  const indices = new Uint32Array(idxCount);
+
+  let ptr = 0;
+  for (let s = 0; s < segs; s++) {
+    const a = s * 4;
+    const b = (s + 1) * 4;
+    // Left beam quad (0-1)
+    indices[ptr++] = a + 0; indices[ptr++] = b + 0; indices[ptr++] = b + 1;
+    indices[ptr++] = a + 0; indices[ptr++] = b + 1; indices[ptr++] = a + 1;
+    // Right beam quad (2-3)
+    indices[ptr++] = a + 2; indices[ptr++] = b + 2; indices[ptr++] = b + 3;
+    indices[ptr++] = a + 2; indices[ptr++] = b + 3; indices[ptr++] = a + 3;
+  }
+  for (let i = 0; i < vCount; i++) {
+    normals[i * 3 + 1] = 1.0;
+    uvs[i * 2] = Math.floor(i / 4) / Math.max(1, segs);
+    uvs[i * 2 + 1] = i % 2;
+  }
+  return {
+    source: { positions, normals, uvs, colors, indices },
+    mutable: true,
+    topologyRevision: 1,
+    uploadRevision: 1,
+    maxSamples,
+  };
+}
+
+export function updateTwinEngineWakeInPlace(mesh, trail, rgb, boosting) {
+  const { positions, normals, colors } = mesh.source;
+  const maxS = mesh.maxSamples;
+  const total = trail.length;
+  if (total < 2) {
+    positions.fill(0);
+    colors.fill(0);
+    mesh.uploadRevision++;
+    return false;
+  }
+
+  // Use the most recent `maxS` samples of the trail for blazing twin engine wakes!
+  const startIdx = Math.max(0, total - maxS);
+  const count = total - startIdx;
+  const sep = 1.02; // Twin engine spacing (±1.02m along jet right vector)
+  const halfW = boosting ? 0.52 : 0.36;
+
+  for (let s = 0; s < maxS; s++) {
+    const si = s < count ? (startIdx + s) : (total - 1);
+    const pt = trail[si];
+    const ageFrac = count > 1 ? s / (count - 1) : 1.0;
+    const fade = Math.pow(ageFrac, 1.35);
+    const collapsed = s >= count;
+
+    // Cross-offsets along jet's banked `right` vector: left beam [-sep-w, -sep+w], right [+sep-w, +sep+w]
+    const offsets = [-sep - halfW, -sep + halfW, sep - halfW, sep + halfW];
+    const rx = pt.rx ?? 1, ry = pt.ry ?? 0, rz = pt.rz ?? 0;
+    const ux = pt.ux ?? 0, uy = pt.uy ?? 1, uz = pt.uz ?? 0;
+
+    const baseV = s * 4;
+    for (let k = 0; k < 4; k++) {
+      const vi = baseV + k;
+      const p3 = vi * 3;
+      const c4 = vi * 4;
+      const o = offsets[k];
+      positions[p3 + 0] = pt.x + rx * o;
+      positions[p3 + 1] = pt.y + ry * o;
+      positions[p3 + 2] = pt.z + rz * o;
+      normals[p3 + 0] = ux;
+      normals[p3 + 1] = uy;
+      normals[p3 + 2] = uz;
+      // Blazing white-hot cyan core fading smoothly behind the camera!
+      colors[c4 + 0] = Math.min(255, Math.round((rgb[0] * 0.55 + 0.45) * 255));
+      colors[c4 + 1] = Math.min(255, Math.round((rgb[1] * 0.65 + 0.35) * 255));
+      colors[c4 + 2] = Math.min(255, Math.round((rgb[2] * 0.65 + 0.35) * 255));
+      colors[c4 + 3] = collapsed ? 0 : Math.min(255, Math.round(248 * fade));
+    }
+  }
+  mesh.uploadRevision++;
+  return true;
+}
+
+// ============================================================================
+// 5. Math Helpers (WebGPU Column-Major Matrices & Camera Projection)
 // ============================================================================
 export function writeBasisMatrix(out, px, py, pz, right, up, forward, sx = 1, sy = 1, sz = 1) {
   out[0] = right[0] * sx;   out[1] = right[1] * sx;   out[2] = right[2] * sx;   out[3] = 0;

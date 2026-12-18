@@ -141,9 +141,11 @@
       buildFighterJetMeshes,
       buildWebGPUViewProj,
       createRibbonMeshPool,
+      createTwinEngineWakePool,
       generateCityLayout,
       packSkyRgbU32,
       updateRibbonMeshInPlace,
+      updateTwinEngineWakeInPlace,
       writeBasisMatrix,
     } from "./neon_wake_geometry.js";
     import { computeJetBasis, NeonWakeSimulation } from "./neon_wake_sim.js";
@@ -188,10 +190,10 @@
         return;
       }
 
-      // Rich HDR cyber-neon post grading (Flint v37 1-Pass Compute SPD Bloom + AgX)
+      // Cinematic TRON: Legacy HDR post grading (Flint v37 1-Pass Compute SPD Bloom + AgX)
       renderer.setStylizedPost({
-        exposure: 1.68,
-        bloomStrength: 0.44,
+        exposure: 1.72,
+        bloomStrength: 0.52,
         lutStrength: 0.0,
         inkStrength: 0.0,
         kuwaharaStrength: 0.0,
@@ -216,9 +218,8 @@
       const MESH_GRID = addGeo(cityMeshes.cityGrid);
       const MESH_BUILDINGS = addGeo(cityMeshes.cityBuildings);
       const MESH_CYAN_TRIM = addGeo(cityMeshes.cityCyanTrim);
-      const MESH_WARM_TRIM = addGeo(cityMeshes.cityWarmTrim);
-      const MESH_MAG_TRIM = addGeo(cityMeshes.cityMagentaTrim);
-      const MESH_HALO = addGeo(cityMeshes.orbitalHalo);
+      const MESH_ICE_TRIM = addGeo(cityMeshes.cityIceTrim);
+      const MESH_ORBITAL_ARCH = addGeo(cityMeshes.orbitalArch);
       const MESH_JET_BODY = addGeo(jetMeshes.jetBody);
       const MESH_JET_TRIM = addGeo(jetMeshes.jetTrim);
       const MESH_JET_CANOPY = addGeo(jetMeshes.jetCanopy);
@@ -230,6 +231,7 @@
       for (let i = 0; i < 12; i++) {
         ribbonMeshIds.push(addGeo(createRibbonMeshPool()));
       }
+      const playerTwinWakeId = addGeo(createTwinEngineWakePool(44));
 
       const sim = new NeonWakeSimulation(cityLayout, {
         demoAutopilot: isDemoMode,
@@ -371,49 +373,44 @@
         0, 0, 0, 1,
       ]);
       const skyPacked = [
-        packSkyRgbU32([0.008, 0.028, 0.062]), // Deep cyber-midnight zenith
-        packSkyRgbU32([0.045, 0.250, 0.340]), // Luminous cyan-teal skyline fog horizon
+        packSkyRgbU32([0.008, 0.032, 0.048]), // Deep TRON: Legacy abyssal midnight zenith
+        packSkyRgbU32([0.068, 0.300, 0.360]), // Luminous Blade Runner cyan-teal skyline mist!
       ];
       const viewProj = new Float32Array(16);
-      const MAX_LIGHTS = 20; // 12 jet engine lights + 8 city plaza beacons
+      const MAX_LIGHTS = 20; // 12 jet engine lights + 8 city canyon beacons
       const lightScratch = new Float32Array(MAX_LIGHTS * 16);
 
-      // Static city draws (7 draw calls total for the entire cyber-metropolis!)
+      // Cohesive obsidian + icy cyan-teal megacity (6 draw calls for 90+ megatowers & viaducts!)
       const staticDraws = [
         {
           id: MESH_FLOOR, handle: 1, matrix: identityMat,
-          color: [0.025, 0.045, 0.070], surface: [0.16, 0.55, 1.0, 0.0],
-          coat: [0.85, 0.10], emission: [0.0, 0.006, 0.012], maps: [0, 0, 0, 0], doubleSided: false,
+          color: [0.018, 0.042, 0.056], surface: [0.11, 0.65, 1.0, 0.0],
+          coat: [0.95, 0.06], emission: [0.002, 0.010, 0.015], maps: [0, 0, 0, 0], doubleSided: false,
         },
         {
           id: MESH_GRID, handle: 2, matrix: identityMat,
-          color: [0.06, 0.85, 1.0], surface: [0.2, 0.1, 1.0, 0.0],
-          coat: [0.0, 0.2], emission: [0.06, 1.45, 2.05], maps: [0, 0, 0, 0], doubleSided: false,
+          color: [0.18, 0.90, 1.0], surface: [0.15, 0.1, 1.0, 0.0],
+          coat: [0.0, 0.2], emission: [0.22, 1.55, 1.95], maps: [0, 0, 0, 0], doubleSided: false,
         },
         {
           id: MESH_BUILDINGS, handle: 3, matrix: identityMat,
-          color: [0.032, 0.052, 0.082], surface: [0.24, 0.72, 1.0, 0.0],
-          coat: [0.70, 0.14], emission: [0.004, 0.014, 0.024], maps: [0, 0, 0, 0], doubleSided: false,
+          color: [0.022, 0.046, 0.064], surface: [0.22, 0.72, 1.0, 0.0],
+          coat: [0.75, 0.12], emission: [0.004, 0.016, 0.024], maps: [0, 0, 0, 0], doubleSided: false,
         },
         {
           id: MESH_CYAN_TRIM, handle: 4, matrix: identityMat,
-          color: [0.10, 0.95, 1.0], surface: [0.15, 0.1, 1.0, 0.0],
-          coat: [0.0, 0.2], emission: [0.18, 2.90, 3.85], maps: [0, 0, 0, 0], doubleSided: false,
+          color: [0.16, 0.92, 1.0], surface: [0.14, 0.1, 1.0, 0.0],
+          coat: [0.0, 0.2], emission: [0.22, 2.25, 2.85], maps: [0, 0, 0, 0], doubleSided: false,
         },
         {
-          id: MESH_WARM_TRIM, handle: 5, matrix: identityMat,
-          color: [1.0, 0.72, 0.18], surface: [0.15, 0.1, 1.0, 0.0],
-          coat: [0.0, 0.2], emission: [3.20, 1.85, 0.28], maps: [0, 0, 0, 0], doubleSided: false,
+          id: MESH_ICE_TRIM, handle: 5, matrix: identityMat,
+          color: [0.68, 0.96, 1.0], surface: [0.12, 0.1, 1.0, 0.0],
+          coat: [0.0, 0.2], emission: [1.15, 2.65, 3.25], maps: [0, 0, 0, 0], doubleSided: false,
         },
         {
-          id: MESH_MAG_TRIM, handle: 6, matrix: identityMat,
-          color: [1.0, 0.18, 0.68], surface: [0.15, 0.1, 1.0, 0.0],
-          coat: [0.0, 0.2], emission: [2.85, 0.28, 1.65], maps: [0, 0, 0, 0], doubleSided: false,
-        },
-        {
-          id: MESH_HALO, handle: 7, matrix: identityMat,
-          color: [1.0, 0.82, 0.28], surface: [0.1, 0.2, 1.0, 0.0],
-          coat: [0.0, 0.2], emission: [4.60, 2.95, 0.55], maps: [0, 0, 0, 0], doubleSided: false,
+          id: MESH_ORBITAL_ARCH, handle: 6, matrix: identityMat,
+          color: [0.45, 0.92, 1.0], surface: [0.15, 0.2, 1.0, 0.0],
+          coat: [0.0, 0.2], emission: [0.55, 2.15, 2.75], maps: [0, 0, 0, 0], doubleSided: false,
         },
       ];
 
@@ -488,19 +485,19 @@
         const p0 = sim.pilots[0];
         audio.updateEngine((p0.speed - 55) / 68, p0.boosting, p0.alive && started);
 
-        // Update dynamic spring-chase camera behind local fighter jet
+        // Sleek low chase camera framing twin engine wakes & towering canyon skyline!
         const b0 = computeJetBasis(p0.yaw, p0.pitch, p0.roll);
-        const camBack = sim.cameraMode === 1 ? 15.0 : (sim.cameraMode === 2 ? 29.0 : 21.5) + (p0.boosting ? 2.8 : 0.0);
-        const camLift = sim.cameraMode === 1 ? 4.4 : (sim.cameraMode === 2 ? 8.2 : 6.4);
+        const camBack = sim.cameraMode === 1 ? 14.0 : (sim.cameraMode === 2 ? 27.0 : 18.5) + (p0.boosting ? 2.5 : 0.0);
+        const camLift = sim.cameraMode === 1 ? 3.4 : (sim.cameraMode === 2 ? 7.2 : 4.2);
         const desiredEye = [
           p0.x - b0.forward[0] * camBack + b0.up[0] * camLift,
-          Math.max(3.5, p0.y - b0.forward[1] * camBack + b0.up[1] * camLift),
+          Math.max(3.2, p0.y - b0.forward[1] * camBack + b0.up[1] * camLift),
           p0.z - b0.forward[2] * camBack + b0.up[2] * camLift,
         ];
         const desiredTarget = [
-          p0.x + b0.forward[0] * 55.0,
-          p0.y + b0.forward[1] * 55.0 + 3.2,
-          p0.z + b0.forward[2] * 55.0,
+          p0.x + b0.forward[0] * 65.0,
+          p0.y + b0.forward[1] * 65.0 + 7.5,
+          p0.z + b0.forward[2] * 65.0,
         ];
         const desiredUp = [
           b0.up[0] * 0.32,
@@ -563,12 +560,12 @@
               coat: [0.0, 0.2], emission: [p.color[0] * tBoost + 0.9, p.color[1] * tBoost + 0.7, p.color[2] * tBoost + 0.5],
               maps: [0, 0, 0, 0], doubleSided: false,
             });
-            // Phase Shield sleek holographic plasma rings
+            // Phase Shield sleek fine holographic halo rings
             if (p.shieldTimer > 0) {
               draws.push({
                 id: MESH_SHIELD, handle: nextHandle++, matrix: jetMats[i],
-                color: [0.25, 0.96, 1.0], surface: [0.08, 0.1, 0.72, 0.0],
-                opacity: 0.72, coat: [0.9, 0.05], emission: [0.35, 2.8, 3.6],
+                color: [0.22, 0.94, 1.0], surface: [0.08, 0.1, 0.44, 0.0],
+                opacity: 0.44, coat: [0.9, 0.05], emission: [0.22, 1.95, 2.55],
                 maps: [0, 0, 0, 0], doubleSided: false, transparent: true, blend: true,
               });
             }
@@ -588,22 +585,41 @@
           lightScratch[lOff + 8] = 0; lightScratch[lOff + 9] = -1; lightScratch[lOff + 10] = 0; lightScratch[lOff + 11] = 0;
           lightScratch[lOff + 12] = 0; lightScratch[lOff + 13] = 0; lightScratch[lOff + 14] = 0; lightScratch[lOff + 15] = 0;
 
-          // Update & submit 3D Banked Translucent Light-Wake Ribbon!
-          const ribId = ribbonMeshIds[i];
-          const ribMesh = geometry[ribId];
-          if (updateRibbonMeshInPlace(ribMesh, p.trail, p.color)) {
-            draws.push({
-              id: ribId, handle: nextHandle++, matrix: identityMat,
-              color: [1.0, 1.0, 1.0],
-              surface: [0.10, 0.04, 0.92, 0.0],
-              opacity: 0.92,
-              coat: [0.0, 0.2],
-              emission: [p.color[0] * 3.6, p.color[1] * 3.6, p.color[2] * 3.6],
-              maps: [0, 0, 0, 0],
-              doubleSided: true,
-              transparent: true,
-              blend: true,
-            });
+          // Player 0 renders iconic twin parallel white-hot cyan engine wakes!
+          // Rivals render sweeping translucent 3D energy-curtain ribbons!
+          if (i === 0) {
+            const twinMesh = geometry[playerTwinWakeId];
+            if (updateTwinEngineWakeInPlace(twinMesh, p.trail, p.color, p.boosting)) {
+              draws.push({
+                id: playerTwinWakeId, handle: nextHandle++, matrix: identityMat,
+                color: [1.0, 1.0, 1.0],
+                surface: [0.06, 0.02, 0.96, 0.0],
+                opacity: 0.96,
+                coat: [0.0, 0.2],
+                emission: [1.05, 4.35, 5.45],
+                maps: [0, 0, 0, 0],
+                doubleSided: true,
+                transparent: true,
+                blend: true,
+              });
+            }
+          } else {
+            const ribId = ribbonMeshIds[i];
+            const ribMesh = geometry[ribId];
+            if (updateRibbonMeshInPlace(ribMesh, p.trail, p.color)) {
+              draws.push({
+                id: ribId, handle: nextHandle++, matrix: identityMat,
+                color: [1.0, 1.0, 1.0],
+                surface: [0.08, 0.04, 0.92, 0.0],
+                opacity: 0.92,
+                coat: [0.0, 0.2],
+                emission: [p.color[0] * 3.8, p.color[1] * 3.8, p.color[2] * 3.8],
+                maps: [0, 0, 0, 0],
+                doubleSided: true,
+                transparent: true,
+                blend: true,
+              });
+            }
           }
         }
 
@@ -653,11 +669,11 @@
           halfHeight: 0,
           time: sim.time,
           frame: {
-            sun: [-0.28, -0.78, -0.56],
-            sunlight: [0.36, 0.72, 1.0],
+            sun: [-0.22, -0.72, -0.66],
+            sunlight: [0.32, 0.78, 0.98],
             sky: skyPacked,
-            environment: [0.78, 0.95],
-            fogDensity: 0.00145,
+            environment: [0.85, 1.05],
+            fogDensity: 0.00205,
             lights: lightScratch,
           },
           draws,

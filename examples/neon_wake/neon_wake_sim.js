@@ -23,8 +23,8 @@ const BOOST_SPEED = 122.0;   // m/s (~1220 KM/H)
 const MIN_SPEED = 56.0;
 const SPEED_TO_KMH = 10.0;
 const TRAIL_SAMPLE_DIST = 4.2;
-const RIBBON_HIT_RADIUS = 4.2;
-const RIBBON_HALF_H = 3.2;
+const RIBBON_HIT_RADIUS = 4.6;
+const RIBBON_HALF_H = 5.4;
 const SHIELD_DURATION = 1.35;
 const SHIELD_ENERGY_COST = 36.0;
 const RESPAWN_TIME = 2.4;
@@ -121,25 +121,27 @@ export class NeonWakeSimulation {
   _createPilot(id, spec) {
     const angle = (id / 12) * Math.PI * 2;
     const radius = id === 0 ? 115.0 : 105.0 + (id % 3) * 58.0;
-    // Player 0 starts along the grand central boulevard facing the golden orbital halo!
-    // Rivals 1..5 weave across the forward canyon with orange/purple/emerald/magenta/gold wakes!
-    let x, y, z, yaw;
+    // Player 0 starts low and sleek down the grand central canyon boulevard!
+    // VECTOR (orange) swoops in from upper-left & ORBIT (violet) sweeps down from upper-right!
+    let x, y, z, yaw, pitch = 0.0;
     if (id === 0) {
-      x = 0.0; y = 18.0; z = 340.0; yaw = Math.PI;
+      x = 0.0; y = 9.5; z = 390.0; yaw = Math.PI;
     } else if (id === 1) {
-      x = -46.0; y = 26.0; z = 120.0; yaw = Math.PI * 0.68;
+      // VECTOR (fiery orange) diving gracefully across left canyon toward center
+      x = -68.0; y = 66.0; z = 195.0; yaw = Math.PI * 0.80; pitch = -0.22;
     } else if (id === 2) {
-      x = 52.0; y = 32.0; z = 60.0; yaw = -Math.PI * 0.72;
+      // ORBIT (electric violet) carving sweeping arc down from upper-right canyon
+      x = 72.0; y = 72.0; z = 175.0; yaw = -Math.PI * 0.82; pitch = -0.24;
     } else if (id === 3) {
-      x = -38.0; y = 40.0; z = -20.0; yaw = Math.PI * 0.62;
+      x = -52.0; y = 42.0; z = 25.0; yaw = Math.PI * 0.68;
     } else if (id === 4) {
-      x = 42.0; y = 22.0; z = 165.0; yaw = -Math.PI * 0.80;
+      x = 56.0; y = 34.0; z = -30.0; yaw = -Math.PI * 0.76;
     } else if (id === 5) {
-      x = -25.0; y = 15.0; z = 210.0; yaw = Math.PI * 0.88;
+      x = -34.0; y = 28.0; z = 85.0; yaw = Math.PI * 0.92;
     } else {
       x = Math.cos(angle) * radius;
-      z = Math.sin(angle) * radius - 35.0;
-      y = 16.0 + (id % 4) * 12.0;
+      z = Math.sin(angle) * radius - 55.0;
+      y = 20.0 + (id % 4) * 14.0;
       yaw = wrapAngle(angle + Math.PI * 0.62);
     }
 
@@ -154,8 +156,8 @@ export class NeonWakeSimulation {
       respawnTimer: 0.0,
       x, y, z,
       yaw,
-      pitch: 0.0,
-      roll: 0.0,
+      pitch,
+      roll: id === 1 ? 0.62 : (id === 2 ? -0.62 : 0.0),
       speed: id === 0 ? 104.0 : BASE_SPEED + (id % 4) * 6.0,
       hull: 100.0,
       energy: 86.0,
@@ -385,16 +387,16 @@ export class NeonWakeSimulation {
       wantShield = true;
     }
 
-    // Keep demo autopilot player flying gracefully down the grand neon boulevard toward the orbital halo!
+    // Keep demo autopilot player roaring low and fast down the grand central neon canyon!
     if (p.isLocal && this.demoAutopilot) {
-      const sweepX = Math.sin(this.time * 0.65) * 26.0;
+      const sweepX = Math.sin(this.time * 0.55) * 16.0;
       const goalX = sweepX;
-      const goalZ = p.z > -320.0 ? p.z - 160.0 : 280.0;
-      const goalY = 17.0 + Math.sin(this.time * 0.75) * 5.0;
+      const goalZ = p.z > -380.0 ? p.z - 180.0 : 340.0;
+      const goalY = 8.5 + Math.sin(this.time * 0.7) * 2.5;
       const desiredYaw = Math.atan2(goalX - p.x, goalZ - p.z);
-      steerYaw = clamp(wrapAngle(desiredYaw - p.yaw) * 1.4, -0.65, 0.65);
-      steerPitch = clamp((goalY - p.y) * 0.06, -0.4, 0.4);
-      wantBoost = (Math.sin(this.time * 0.8) > -0.45) && p.energy > 22;
+      steerYaw = clamp(wrapAngle(desiredYaw - p.yaw) * 1.4, -0.55, 0.55);
+      steerPitch = clamp((goalY - p.y) * 0.08, -0.32, 0.32);
+      wantBoost = (Math.sin(this.time * 0.8) > -0.65) && p.energy > 18;
       // Still avoid buildings cleanly (near + far look-ahead)
       for (const dCheck of [45.0, 90.0]) {
         const clx = p.x + fx * dCheck, clz = p.z + fz * dCheck;
@@ -523,9 +525,10 @@ export class NeonWakeSimulation {
 
       // Append 3D banked light-wake sample cleanly behind twin afterburners
       const basis = computeJetBasis(p.yaw, p.pitch, p.roll);
-      const tailX = p.x - basis.forward[0] * 6.8 - basis.up[0] * 0.25;
-      const tailY = p.y - basis.forward[1] * 6.8 - basis.up[1] * 0.25;
-      const tailZ = p.z - basis.forward[2] * 6.8 - basis.up[2] * 0.25;
+      const backDist = p.isLocal ? 4.35 : 5.6;
+      const tailX = p.x - basis.forward[0] * backDist;
+      const tailY = p.y - basis.forward[1] * backDist;
+      const tailZ = p.z - basis.forward[2] * backDist;
       const ddx = tailX - p.lastTrailPos[0];
       const ddy = tailY - p.lastTrailPos[1];
       const ddz = tailZ - p.lastTrailPos[2];
@@ -535,6 +538,7 @@ export class NeonWakeSimulation {
         p.trail.push({
           x: tailX, y: tailY, z: tailZ,
           ux: basis.up[0], uy: basis.up[1], uz: basis.up[2],
+          rx: basis.right[0], ry: basis.right[1], rz: basis.right[2],
           halfH: RIBBON_HALF_H,
         });
         p.lastTrailPos = [tailX, tailY, tailZ];
@@ -546,6 +550,7 @@ export class NeonWakeSimulation {
         const tip = p.trail[p.trail.length - 1];
         tip.x = tailX; tip.y = tailY; tip.z = tailZ;
         tip.ux = basis.up[0]; tip.uy = basis.up[1]; tip.uz = basis.up[2];
+        tip.rx = basis.right[0]; tip.ry = basis.right[1]; tip.rz = basis.right[2];
       }
     }
 
