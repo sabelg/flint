@@ -1,7 +1,36 @@
 // Flint Neon Wake — Tactical Fighter HUD + Circular Minimap + WebAudio Synth
-// Draws crisp HiDPI 2D vector telemetry overlaid on Flint Engine v5's WebGPU canvas.
+// Reads zero-copy telemetry & radar buffers directly from Pure-Mojo `neon_wake.wasm` memory!
 
-import { projectPoint } from "./neon_wake_geometry.js";
+export const PILOT_ROSTER = Object.freeze([
+  { callsign: "FLINT-1", color: [0.10, 0.92, 1.00], hex: "#19ebff" },
+  { callsign: "VECTOR",  color: [1.00, 0.50, 0.08], hex: "#ff8014" },
+  { callsign: "ORBIT",   color: [0.68, 0.26, 1.00], hex: "#ad42ff" },
+  { callsign: "KITE",    color: [0.16, 1.00, 0.48], hex: "#29ff7a" },
+  { callsign: "AXIOM",   color: [1.00, 0.16, 0.58], hex: "#ff2994" },
+  { callsign: "ECHO",    color: [1.00, 0.86, 0.16], hex: "#ffdb29" },
+  { callsign: "VEGA",    color: [0.18, 0.65, 1.00], hex: "#2ea6ff" },
+  { callsign: "NOVA",    color: [1.00, 0.24, 0.22], hex: "#ff3d38" },
+  { callsign: "PULSE",   color: [0.42, 1.00, 0.92], hex: "#6bffe8" },
+  { callsign: "APEX",    color: [0.94, 0.34, 1.00], hex: "#f057ff" },
+  { callsign: "LYRA",    color: [0.76, 1.00, 0.18], hex: "#c2ff2e" },
+  { callsign: "ZERO",    color: [1.00, 0.68, 0.32], hex: "#ffad52" },
+]);
+
+function projectPoint(vp, x, y, z, width, height) {
+  const cx = vp[0] * x + vp[4] * y + vp[8] * z + vp[12];
+  const cy = vp[1] * x + vp[5] * y + vp[9] * z + vp[13];
+  const cw = vp[3] * x + vp[7] * y + vp[11] * z + vp[15];
+  const inFront = cw > 0.2;
+  const invW = 1.0 / (Math.abs(cw) > 1e-4 ? cw : 1e-4);
+  const ndcX = cx * invW;
+  const ndcY = cy * invW;
+  return {
+    x: (ndcX * 0.5 + 0.5) * width,
+    y: (0.5 - ndcY * 0.5) * height,
+    inFront,
+    onScreen: inFront && Math.abs(ndcX) <= 0.96 && Math.abs(ndcY) <= 0.94,
+  };
+}
 
 export class NeonWakeAudio {
   constructor() {
@@ -41,7 +70,7 @@ export class NeonWakeAudio {
       this.engineGain = gain;
       this.started = true;
     } catch {
-      // AudioContext unavailable in headless environment
+      // Headless environment
     }
   }
 
@@ -89,8 +118,6 @@ export class NeonWakeAudio {
 export class NeonWakeHUD {
   constructor(canvas) {
     this.canvas = canvas;
-    // Software-backed 2D context avoids ANGLE/Vulkan Skia-2D compositing glitches
-    // while keeping crisp vector HUD rendering at < 0.2 ms/frame on every GPU/driver.
     this.ctx = canvas.getContext("2d", { willReadFrequently: true });
     this.width = 1280;
     this.height = 720;
@@ -122,7 +149,7 @@ export class NeonWakeHUD {
     }
   }
 
-  render(sim, viewProj, telemetry, dt) {
+  render(wasmViews, viewProj, telemetry, dt) {
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
@@ -130,7 +157,21 @@ export class NeonWakeHUD {
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const p0 = sim.pilots[0];
+    const ph = wasmViews.pilotHud;
+    const p0 = {
+      alive: ph[0] > 0.5,
+      x: ph[1], y: ph[2], z: ph[3],
+      yaw: ph[4], pitch: ph[5], roll: ph[6],
+      kmh: Math.round(ph[7]),
+      hull: ph[8], energy: ph[9],
+      boosting: ph[10] > 0.5,
+      shieldTimer: ph[11],
+      kills: Math.round(ph[12]),
+      deaths: Math.round(ph[13]),
+      nearHazardDist: ph[14],
+      respawnTimer: ph[15],
+    };
+
     if (this.flashAlpha > 0) {
       ctx.fillStyle = this.flashColor;
       ctx.globalAlpha = this.flashAlpha;
@@ -139,28 +180,14 @@ export class NeonWakeHUD {
       this.flashAlpha = Math.max(0, this.flashAlpha - dt * 1.4);
     }
 
-    // 1. Subtle tactical vignette frame
     this._drawVignette(ctx, w, h, p0);
-
-    // 2. 3D-Projected Rival Callout Brackets (VECTOR 134 M, ORBIT 136 M...)
-    this._drawRivalBrackets(ctx, sim, p0, viewProj, w, h);
-
-    // 3. Top Heading Compass Tape (000)
+    this._drawRivalBrackets(ctx, wasmViews, p0, viewProj, w, h);
     this._drawCompass(ctx, w, p0);
+    this._drawCenterReticle(ctx, w, h, p0);
+    this._drawFlightGauges(ctx, w, h, p0);
+    this._drawTopRightFeed(ctx, w, wasmViews, p0, telemetry);
+    this._drawBottomCluster(ctx, w, h, wasmViews, p0);
 
-    // 4. Center Tactical Reticle, Pitch Horizon & Shield Countdown
-    this._drawCenterReticle(ctx, w, h, p0, sim);
-
-    // 5. Left Speed Gauge (KM/H 1065 BOOST) & Right Altitude Gauge (ALT M 016)
-    this._drawFlightGauges(ctx, w, h, sim, p0);
-
-    // 6. Top-Right Lobby Counter (12/12), K/D, Kill Feed & Flint v37 GPU Badge
-    this._drawTopRightFeed(ctx, w, sim, p0, telemetry);
-
-    // 7. Bottom Instrumentation: HULL 100 | Circular Radar Minimap | 79 ENERGY
-    this._drawBottomCluster(ctx, w, h, sim, p0);
-
-    // 8. Respawn / Takedown Banner
     if (!p0.alive) {
       ctx.textAlign = "center";
       ctx.font = "700 22px 'JetBrains Mono', 'Fira Code', monospace";
@@ -190,7 +217,6 @@ export class NeonWakeHUD {
   }
 
   _drawVignette(ctx, w, h, p0) {
-    // Cinematic deep-edge vignette + subtle radial boost speed-streaks!
     const vGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, h * 0.34, w * 0.5, h * 0.5, h * 0.85);
     vGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
     vGrad.addColorStop(1, "rgba(1, 10, 16, 0.44)");
@@ -224,7 +250,6 @@ export class NeonWakeHUD {
     if (deg < 0) deg += 360;
 
     ctx.save();
-    // Clip tape region
     ctx.beginPath();
     ctx.rect(cx - tapeW * 0.5, y - 14, tapeW, 30);
     ctx.clip();
@@ -254,7 +279,6 @@ export class NeonWakeHUD {
     }
     ctx.restore();
 
-    // Heading numeric readout box
     const hdgStr = String(Math.round(deg) % 360).padStart(3, "0");
     ctx.fillStyle = "rgba(4, 18, 28, 0.78)";
     ctx.strokeStyle = "rgba(62, 235, 255, 0.65)";
@@ -266,7 +290,6 @@ export class NeonWakeHUD {
     ctx.textAlign = "center";
     ctx.fillText(hdgStr, cx, y + 24);
 
-    // Center downward pointer
     ctx.fillStyle = "#3bf5ff";
     ctx.beginPath();
     ctx.moveTo(cx, y + 10);
@@ -276,13 +299,12 @@ export class NeonWakeHUD {
     ctx.fill();
   }
 
-  _drawCenterReticle(ctx, w, h, p0, sim) {
+  _drawCenterReticle(ctx, w, h, p0) {
     const cx = w * 0.5;
     const cy = h * 0.5;
 
     ctx.save();
     ctx.translate(cx, cy);
-    // Subtle bank-tilted artificial horizon ticks
     ctx.rotate(-p0.roll * 0.55);
     ctx.strokeStyle = "rgba(85, 240, 255, 0.42)";
     ctx.lineWidth = 1.25;
@@ -295,7 +317,6 @@ export class NeonWakeHUD {
     ctx.stroke();
     ctx.restore();
 
-    // Crisp Vector Wake gunsight reticle + outer ring + subtle crosshairs
     ctx.strokeStyle = "rgba(185, 248, 255, 0.72)";
     ctx.lineWidth = 1.25;
     ctx.beginPath();
@@ -318,7 +339,6 @@ export class NeonWakeHUD {
     ctx.fill();
     ctx.shadowBlur = 0;
 
-    // Phase Shield active countdown (`SHIELD 0.9 s` in sleek red-amber alert styling!)
     if (p0.shieldTimer > 0 && p0.alive) {
       const sy = cy - 48;
       ctx.font = "700 11px 'JetBrains Mono', monospace";
@@ -339,12 +359,10 @@ export class NeonWakeHUD {
     }
   }
 
-  _drawFlightGauges(ctx, w, h, sim, p0) {
+  _drawFlightGauges(ctx, w, h, p0) {
     const cy = h * 0.5;
-    const kmh = sim.getSpeedKmh(p0);
     const alt = Math.max(0, Math.round(p0.y));
 
-    // Tight cockpit-corridor flight gauges (flanking central reticle like Vector Wake!)
     const lx = Math.max(120, w * 0.28);
     ctx.save();
     ctx.textAlign = "right";
@@ -355,9 +373,8 @@ export class NeonWakeHUD {
     ctx.fillStyle = p0.boosting ? "#e8feff" : "#d0f6ff";
     ctx.shadowColor = p0.boosting ? "rgba(72,245,255,0.65)" : "rgba(0,0,0,0.4)";
     ctx.shadowBlur = p0.boosting ? 10 : 3;
-    ctx.fillText(String(kmh), lx, cy + 8);
+    ctx.fillText(String(p0.kmh), lx, cy + 8);
     ctx.shadowBlur = 0;
-
     if (p0.boosting) {
       ctx.font = "700 9px 'JetBrains Mono', monospace";
       ctx.fillStyle = "#5ef7ff";
@@ -377,21 +394,24 @@ export class NeonWakeHUD {
     ctx.restore();
   }
 
-  _drawRivalBrackets(ctx, sim, p0, viewProj, w, h) {
+  _drawRivalBrackets(ctx, wasmViews, p0, viewProj, w, h) {
+    const ph = wasmViews.pilotHud;
+    const names = wasmViews.callsigns;
     ctx.save();
     ctx.font = "600 10px 'JetBrains Mono', monospace";
-    for (let i = 1; i < sim.pilots.length; i++) {
-      const r = sim.pilots[i];
-      if (!r.alive) continue;
-      const dist = Math.hypot(r.x - p0.x, r.y - p0.y, r.z - p0.z);
+    for (let i = 1; i < 12; i++) {
+      const o = i * 16;
+      if (ph[o] < 0.5) continue;
+      const rx = ph[o + 1], ry = ph[o + 2], rz = ph[o + 3];
+      const dist = Math.hypot(rx - p0.x, ry - p0.y, rz - p0.z);
       if (dist > 560) continue;
-      const pr = projectPoint(viewProj, r.x, r.y + 1.5, r.z, w, h);
+      const hex = PILOT_ROSTER[i].hex;
+      const pr = projectPoint(viewProj, rx, ry + 1.5, rz, w, h);
 
       if (pr.onScreen) {
         const s = dist < 140 ? 11 : 8;
-        ctx.strokeStyle = r.hex;
+        ctx.strokeStyle = hex;
         ctx.lineWidth = 1.4;
-        // 4 subtle corner bracket ticks
         const x = pr.x, y = pr.y;
         ctx.beginPath();
         ctx.moveTo(x - s, y - s + 4); ctx.lineTo(x - s, y - s); ctx.lineTo(x - s + 4, y - s);
@@ -401,12 +421,11 @@ export class NeonWakeHUD {
         ctx.stroke();
 
         ctx.textAlign = "left";
-        ctx.fillStyle = r.hex;
-        ctx.fillText(`${r.callsign}`, x + s + 5, y - 1);
+        ctx.fillStyle = hex;
+        ctx.fillText(names[i] || PILOT_ROSTER[i].callsign, x + s + 5, y - 1);
         ctx.fillStyle = "rgba(218, 248, 255, 0.82)";
         ctx.fillText(`${Math.round(dist)} M`, x + s + 5, y + 10);
       } else if (dist < 280) {
-        // Off-screen directional edge chevron
         let dx = pr.x - w * 0.5;
         let dy = pr.y - h * 0.5;
         if (!pr.inFront) { dx = -dx; dy = -dy; }
@@ -416,7 +435,7 @@ export class NeonWakeHUD {
         ctx.save();
         ctx.translate(ex, ey);
         ctx.rotate(ang);
-        ctx.fillStyle = r.hex;
+        ctx.fillStyle = hex;
         ctx.globalAlpha = 0.72;
         ctx.beginPath();
         ctx.moveTo(7, 0);
@@ -431,65 +450,68 @@ export class NeonWakeHUD {
     ctx.restore();
   }
 
-  _drawTopRightFeed(ctx, w, sim, p0, telemetry) {
+  _drawTopRightFeed(ctx, w, wasmViews, p0, telemetry) {
     const rx = w - 20;
+    const names = wasmViews.callsigns;
     ctx.save();
     ctx.textAlign = "right";
 
-    // Lobby & K/D header
+    const aliveCount = Math.round(wasmViews.cameraBuf[31] || 12);
     ctx.font = "700 13px 'JetBrains Mono', monospace";
     ctx.fillStyle = "#e8fdff";
-    const aliveCount = sim.pilots.filter((p) => p.alive).length;
     ctx.fillText(`${aliveCount}/12`, rx, 26);
 
     ctx.font = "600 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "#5ff7ff";
     ctx.fillText(`${p0.kills} K   ${p0.deaths} D`, rx, 44);
 
-    // Live multiplayer / solo status pill
     ctx.font = "600 10px 'JetBrains Mono', monospace";
-    ctx.fillStyle = sim.wsConnected ? "#29ff7a" : "rgba(130, 232, 250, 0.72)";
-    const netLabel = sim.wsConnected ? `LIVE WS · ${sim.wsPlayerCount} HUMANS` : "12-PILOT ARENA";
+    ctx.fillStyle = telemetry.wsConnected ? "#29ff7a" : "rgba(130, 232, 250, 0.72)";
+    const netLabel = telemetry.wsConnected ? `LIVE WS · ${telemetry.wsPlayerCount} HUMANS` : "12-PILOT ARENA";
     ctx.fillText(netLabel, rx, 60);
 
-    // Kill feed
     let ky = 82;
     ctx.font = "600 11px 'JetBrains Mono', monospace";
-    for (let i = 0; i < Math.min(4, sim.killFeed.length); i++) {
-      const ev = sim.killFeed[i];
-      const text = `${ev.killer}  >  ${ev.victim}`;
+    const kf = wasmViews.killFeed;
+    const kfCount = Math.min(4, telemetry.killFeedCount || 0);
+    for (let i = 0; i < kfCount; i++) {
+      const ki = kf[i * 4];
+      const vi = kf[i * 4 + 1];
+      const rsn = kf[i * 4 + 2];
+      const killerName = ki >= 0 && ki < 12 ? (names[ki] || PILOT_ROSTER[ki].callsign) : (rsn === 1 ? "TOWER" : "SELF");
+      const victimName = vi >= 0 && vi < 12 ? (names[vi] || PILOT_ROSTER[vi].callsign) : "PILOT";
+      const killerHex = ki >= 0 && ki < 12 ? PILOT_ROSTER[ki].hex : "#ff4f6d";
+      const text = `${killerName}  >  ${victimName}`;
       ctx.fillStyle = "rgba(4, 16, 26, 0.62)";
       const tw = ctx.measureText(text).width + 14;
       ctx.fillRect(rx - tw, ky - 12, tw, 17);
-      ctx.fillStyle = ev.killerHex || "#5ff7ff";
+      ctx.fillStyle = killerHex;
       ctx.fillText(text, rx - 7, ky);
       ky += 21;
     }
 
-    // Top-left Flint Engine v5 WebGPU v37 live telemetry badge
+    // Top-left Flint Engine v5 Pure-Mojo WASM + WebGPU v37 telemetry badge
     ctx.textAlign = "left";
-    ctx.fillStyle = "rgba(4, 16, 26, 0.72)";
-    ctx.strokeStyle = "rgba(56, 236, 255, 0.45)";
+    ctx.fillStyle = "rgba(4, 16, 26, 0.74)";
+    ctx.strokeStyle = "rgba(56, 236, 255, 0.48)";
     ctx.lineWidth = 1;
-    ctx.fillRect(18, 16, 272, 40);
-    ctx.strokeRect(18, 16, 272, 40);
+    ctx.fillRect(18, 16, 306, 40);
+    ctx.strokeRect(18, 16, 306, 40);
     ctx.font = "700 11px 'JetBrains Mono', monospace";
     ctx.fillStyle = "#3bf5ff";
-    ctx.fillText("FLINT ENGINE v5 · WEBGPU v37", 28, 32);
+    ctx.fillText(`FLINT v5 · MOJO WASM (${telemetry.wasmKb} KB) + WEBGPU`, 28, 32);
     ctx.font = "600 10px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(210, 248, 255, 0.85)";
     const gpuStr = Number.isFinite(telemetry.gpuMs) ? `${telemetry.gpuMs.toFixed(2)} ms GPU` : `${telemetry.cpuMs.toFixed(2)} ms CPU`;
-    ctx.fillText(`${Math.round(telemetry.fps)} FPS · ${gpuStr} · ${telemetry.lights} LIGHTS`, 28, 48);
+    ctx.fillText(`${Math.round(telemetry.fps)} FPS · ${gpuStr} · ${telemetry.mojoMs.toFixed(2)} ms MOJO`, 28, 48);
 
     ctx.restore();
   }
 
-  _drawBottomCluster(ctx, w, h, sim, p0) {
+  _drawBottomCluster(ctx, w, h, wasmViews, p0) {
     const cx = w * 0.5;
     const radarR = 54;
     const radarY = h - radarR - 18;
-
-    // 1. Left Bar: HULL 100
     const barW = 136;
     const barH = 8;
     const hullX = cx - radarR - 22 - barW;
@@ -512,7 +534,6 @@ export class NeonWakeHUD {
     ctx.lineWidth = 1;
     ctx.strokeRect(hullX, barY, barW, barH);
 
-    // 2. Right Bar: ENERGY
     const enX = cx + radarR + 22;
     ctx.textAlign = "left";
     ctx.fillStyle = "#e6fcff";
@@ -528,13 +549,12 @@ export class NeonWakeHUD {
     ctx.strokeStyle = "rgba(255, 196, 86, 0.5)";
     ctx.strokeRect(enX, barY, barW, barH);
 
-    // Controls micro-legend bottom left
     ctx.textAlign = "left";
     ctx.font = "600 10px 'JetBrains Mono', monospace";
     ctx.fillStyle = "rgba(165, 232, 245, 0.62)";
     ctx.fillText("WASD/MOUSE STEER · SHIFT BOOST · E/RMB SHIELD · C CAM · P AI", 18, h - 14);
 
-    // 3. Center Circular Tactical Radar Minimap
+    // Circular Tactical Radar Minimap driven directly from Mojo WASM memory
     ctx.save();
     ctx.beginPath();
     ctx.arc(cx, radarY, radarR, 0, Math.PI * 2);
@@ -545,7 +565,6 @@ export class NeonWakeHUD {
     ctx.stroke();
     ctx.clip();
 
-    // Concentric range rings & crosshairs
     ctx.strokeStyle = "rgba(62, 238, 255, 0.16)";
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -560,32 +579,35 @@ export class NeonWakeHUD {
     const toRadar = (wx, wz) => {
       const dx = wx - p0.x;
       const dz = wz - p0.z;
-      // Rotate so player's forward (+Z local) points UP on the radar!
-      const rx = -(dx * cosY - dz * sinY) * scale;
-      const ry = -(dx * sinY + dz * cosY) * scale;
-      return [cx + rx, radarY + ry];
+      return [
+        cx - (dx * cosY - dz * sinY) * scale,
+        radarY - (dx * sinY + dz * cosY) * scale,
+      ];
     };
 
-    // Skyscrapers on radar
+    const rb = wasmViews.radarBuildings;
+    const nb = wasmViews.buildingCount;
     ctx.fillStyle = "rgba(50, 175, 205, 0.22)";
-    for (let i = 0; i < sim.cityLayout.buildings.length; i++) {
-      const b = sim.cityLayout.buildings[i];
-      const [bx, by] = toRadar(b.x, b.z);
+    for (let i = 0; i < nb; i++) {
+      const o = i * 4;
+      const [bx, by] = toRadar(rb[o], rb[o + 1]);
       if (Math.hypot(bx - cx, by - radarY) > radarR + 6) continue;
-      const bw = Math.max(2.5, b.w * scale);
+      const bw = Math.max(2.5, rb[o + 2] * scale);
       ctx.fillRect(bx - bw * 0.5, by - bw * 0.5, bw, bw);
     }
 
-    // Light-wake trails on radar
+    const rt = wasmViews.radarTrails;
+    const rtc = wasmViews.radarTrailCounts;
     ctx.lineWidth = 1.4;
-    for (let i = 0; i < sim.pilots.length; i++) {
-      const p = sim.pilots[i];
-      if (p.trail.length < 2) continue;
-      ctx.strokeStyle = p.hex;
+    for (let i = 0; i < 12; i++) {
+      const cnt = rtc[i];
+      if (cnt < 2) continue;
+      const base = i * 96 * 2;
+      ctx.strokeStyle = PILOT_ROSTER[i].hex;
       ctx.globalAlpha = i === 0 ? 0.85 : 0.62;
       ctx.beginPath();
-      for (let k = 0; k < p.trail.length; k += 3) {
-        const [tx, ty] = toRadar(p.trail[k].x, p.trail[k].z);
+      for (let k = 0; k < cnt; k += 3) {
+        const [tx, ty] = toRadar(rt[base + k * 2], rt[base + k * 2 + 1]);
         if (k === 0) ctx.moveTo(tx, ty);
         else ctx.lineTo(tx, ty);
       }
@@ -593,19 +615,18 @@ export class NeonWakeHUD {
     }
     ctx.globalAlpha = 1;
 
-    // Rival blips
-    for (let i = 1; i < sim.pilots.length; i++) {
-      const r = sim.pilots[i];
-      if (!r.alive) continue;
-      const [rx2, ry2] = toRadar(r.x, r.z);
+    const ph = wasmViews.pilotHud;
+    for (let i = 1; i < 12; i++) {
+      const o = i * 16;
+      if (ph[o] < 0.5) continue;
+      const [rx2, ry2] = toRadar(ph[o + 1], ph[o + 3]);
       if (Math.hypot(rx2 - cx, ry2 - radarY) > radarR - 3) continue;
-      ctx.fillStyle = r.hex;
+      ctx.fillStyle = PILOT_ROSTER[i].hex;
       ctx.beginPath();
       ctx.arc(rx2, ry2, 2.7, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Player center chevron
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
     ctx.moveTo(cx, radarY - 5);
