@@ -2990,5 +2990,50 @@ class TestFlintV34CrossOsCiAndMobileScaffolds(unittest.TestCase):
             self.assertIn(required_tok, ci_yml, f"Missing expected CI token in ci.yml: {required_tok}")
 
 
+class TestFlintV35SketchPickBvh(unittest.TestCase):
+    def test_v35_sketch_pick_bvh_syntax_and_suite(self) -> None:
+        """v35 Stream 2: Zero-dependency flat TypedArray BVH2 ray-picking accelerator in tools/sketch_pick.js."""
+        import shutil
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node runtime not available in PATH")
+
+        # 1. Syntax check tools/sketch_pick.js
+        chk = subprocess.run(
+            [node_bin, "--check", str(TOOLS / "sketch_pick.js")],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(chk.returncode, 0, f"node --check tools/sketch_pick.js failed:\n{chk.stdout}\n{chk.stderr}")
+
+        # 2. Run comprehensive BVH2 parity, invalidation & 61,952-tri benchmark suite
+        bvh_test = ROOT / "tests" / "test_sketch_pick_bvh.mjs"
+        self.assertTrue(bvh_test.is_file(), f"Missing {bvh_test}")
+        res = subprocess.run(
+            [node_bin, str(bvh_test)],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"test_sketch_pick_bvh.mjs failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("PASS: test_sketch_pick_bvh", res.stdout)
+
+        # 3. Verify existing createFlintPicker tree parity regression still passes
+        legacy = ROOT / "tests" / "e2e_creative_3d" / "common" / "web_pick_tree_check.js"
+        if legacy.is_file():
+            lres = subprocess.run(
+                [node_bin, str(legacy)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(lres.returncode, 0, f"web_pick_tree_check.js failed:\n{lres.stdout}\n{lres.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()
