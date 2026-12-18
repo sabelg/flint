@@ -923,6 +923,9 @@ struct SotaShadowGpu(Movable):
     var items_last: Int
     var meshlets_opaque_last: Int  # caster meshlets in this frame's items
     var meshlets_alpha_last: Int
+    var last_upload_had_inval: Bool  # v37: True if upload() saw any invalidated virtual pages
+    var vsm_static_skip: Bool  # v37: True when empty 4096x4096 pass was skipped on static clean frame
+    var vsm_static_skip_count: Int
 
     def __init__(out self):
         self.ready = False
@@ -964,6 +967,9 @@ struct SotaShadowGpu(Movable):
         self.items_last = 0
         self.meshlets_opaque_last = 0
         self.meshlets_alpha_last = 0
+        self.last_upload_had_inval = True
+        self.vsm_static_skip = False
+        self.vsm_static_skip_count = 0
 
     def should_record_retry(self) -> Bool:
         """True only when retry is enabled, casters exist, and a recent frame overflowed the draw lists.
@@ -1122,19 +1128,36 @@ struct SotaShadowGpu(Movable):
             _ = external_call["memcpy", Int](dst, Int(items.unsafe_ptr()), n * 4)
         self.items_last = n // SOTA_SHADOW_ITEM_WORDS
         var inval = a + (SOTA_SHADOW_INVAL + slot * SOTA_SHADOW_INVAL_WORDS) * 4
+        var any_inval = False
         for w in range(SOTA_SHADOW_INVAL_WORDS):
             var bits = UInt32(0)
             for k in range(32):
                 if not virtual_valid[w * 32 + k]:
                     bits |= UInt32(1) << UInt32(k)
                     virtual_valid[w * 32 + k] = True
+            if bits != UInt32(0):
+                any_inval = True
             put32(inval + w * 4, bits)
+        self.last_upload_had_inval = any_inval
 
     def record(
         mut self, mut vk: VulkanGpu, frame: Int, slot: Int, pipe_layout: Int, desc_set: Int, mut vsm_img: VulkanImage,
-        atlas_texels: Int, packed_desc_set: Int = 0, flvm_page_words: Int = 0,
+        atlas_texels: Int, packed_desc_set: Int = 0, flvm_page_words: Int = 0, static_scene_unchanged: Bool = False,
     ):
         """Allocation + pre-cull + cull + raster, recorded after `VsmMarkPages`."""
+        if (
+            static_scene_unchanged
+            and not self.last_upload_had_inval
+            and self.epoch >= 3
+            and self.dirty_last == 0
+            and self.unmapped_last == 0
+            and self.overflow_last == 0
+            and self.retry_hold_frames == 0
+        ):
+            self.vsm_static_skip = True
+            self.vsm_static_skip_count += 1
+            return
+        self.vsm_static_skip = False
         self.epoch += 1
         var use_packed = packed_desc_set != 0 and self.has_packed_pipes()
         var ras_ds = packed_desc_set if use_packed else desc_set

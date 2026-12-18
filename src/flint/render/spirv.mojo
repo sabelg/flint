@@ -1302,12 +1302,12 @@ struct AaaSpirvModule(Movable):
         self.interface_vars.append(var_id)
         return (ptr_t, var_id)
 
-    def buffer(mut self, binding: Int, set: Int = 0) -> UInt32:
+    def buffer(mut self, binding: Int, set: Int = 0, readonly: Bool = False) -> UInt32:
         var id = self.fresh()
         emit(self.globals, OP_VARIABLE, self.buffer_pointer, id, STORAGE_BUFFER)
         emit(self.decorations, OP_DECORATE, id, DECORATION_DESCRIPTOR_SET, UInt32(set))
         emit(self.decorations, OP_DECORATE, id, DECORATION_BINDING, UInt32(binding))
-        if self.exec_model == MODEL_VERTEX:
+        if readonly or self.exec_model == MODEL_VERTEX:
             emit(self.decorations, OP_DECORATE, id, DECORATION_NON_WRITABLE)
         self.interface_vars.append(id)
         return id

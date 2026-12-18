@@ -185,22 +185,26 @@ def record_tile_classify_pass(
     )
     if do_readback:
         if rb_slot <= 0 or rb_slot - 1 >= len(readback_extra):
-            for cls_i in range(AAA_SHADE_CLASS_COUNT):
-                vk.copy_buffer(
-                    cur_slot,
-                    buf_post_scratch,
-                    (tile_base + cls_i * 4) * 4,
-                    buf_ldr_readback,
-                    12 + cls_i * 4,
-                    4,
-                )
+            vk.copy_buffer_strided(
+                cur_slot,
+                buf_post_scratch,
+                tile_base * 4,
+                16,
+                buf_ldr_readback,
+                12,
+                4,
+                4,
+                AAA_SHADE_CLASS_COUNT,
+            )
         else:
-            for cls_i in range(AAA_SHADE_CLASS_COUNT):
-                vk.copy_buffer(
-                    cur_slot,
-                    buf_post_scratch,
-                    (tile_base + cls_i * 4) * 4,
-                    readback_extra[rb_slot - 1],
-                    12 + cls_i * 4,
-                    4,
-                )
+            vk.copy_buffer_strided(
+                cur_slot,
+                buf_post_scratch,
+                tile_base * 4,
+                16,
+                readback_extra[rb_slot - 1],
+                12,
+                4,
+                4,
+                AAA_SHADE_CLASS_COUNT,
+            )

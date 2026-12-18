@@ -70,9 +70,9 @@ comptime DebugCallback = def(UInt32, UInt32, Int, Int) thin abi("C") -> UInt32
 
 comptime ARENA_BYTES: Int = 512 * 1024
 comptime VK_SUBALLOC_UNIT_BYTES: Int = 4096
-comptime VK_SUBALLOC_BLOCK_BYTES: Int = 64 * 1024 * 1024
-comptime VK_SUBALLOC_FALLBACK_BLOCK_BYTES: Int = 16 * 1024 * 1024
-comptime VK_SUBALLOC_DEDICATED_THRESHOLD: Int = 32 * 1024 * 1024
+comptime VK_SUBALLOC_BLOCK_BYTES: Int = 16 * 1024 * 1024
+comptime VK_SUBALLOC_FALLBACK_BLOCK_BYTES: Int = 4 * 1024 * 1024
+comptime VK_SUBALLOC_DEDICATED_THRESHOLD: Int = 16 * 1024 * 1024
 comptime API_VERSION_1_2: UInt32 = (1 << 22) | (2 << 12)
 comptime API_VERSION_1_3: UInt32 = (1 << 22) | (3 << 12)
 comptime SUCCESS: Int32 = 0
@@ -9151,6 +9151,38 @@ struct VulkanGpu(Movable):
             dst.vk_buffer,
             1,
             region,
+        )
+
+    def copy_buffer_strided(
+        mut self,
+        frame: Int,
+        src: GpuBuffer,
+        src_base: Int,
+        src_stride: Int,
+        dst: GpuBuffer,
+        dst_base: Int,
+        dst_stride: Int,
+        elem_bytes: Int,
+        count: Int,
+    ):
+        """Coalesces `count` strided buffer copies into a single `vkCmdCopyBuffer` call."""
+        if count <= 0 or elem_bytes <= 0 or src.vk_buffer == 0 or dst.vk_buffer == 0:
+            return
+        self._auto_flush_barriers(frame)
+        self.rewind()
+        var regions = self.scratch(24 * count)
+        for i in range(count):
+            put64(regions + i * 24 + 0, src_base + i * src_stride)
+            put64(regions + i * 24 + 8, dst_base + i * dst_stride)
+            put64(regions + i * 24 + 16, elem_bytes)
+        var fn_cb = self.fn_copy_buffer if self.fn_copy_buffer != 0 else self.device_call("vkCmdCopyBuffer")
+        _ = call5(
+            fn_cb,
+            self.command_buffers[frame],
+            src.vk_buffer,
+            dst.vk_buffer,
+            count,
+            regions,
         )
 
     def fill_buffer(

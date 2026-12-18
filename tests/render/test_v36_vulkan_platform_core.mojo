@@ -14,6 +14,7 @@ from flint.platform.vulkan import (
     FORMAT_ETC2_R8G8B8A8_SRGB,
     FORMAT_ETC2_R8G8B8A8_UNORM,
     FORMAT_R16G16_SFLOAT,
+    FORMAT_R16G16B16A16_SFLOAT,
     IMAGE_USAGE_TRANSIENT_ATTACHMENT,
     LAYOUT_COLOR_ATTACHMENT,
     LAYOUT_GENERAL,
@@ -416,7 +417,7 @@ def test_gb10_vulkan_and_aaa_renderer_smoke() raises:
         assert_true(ok_fr, "FlintAaaVulkanRenderer frame " + String(fr) + " must render cleanly on GB10")
 
     assert_equal(Int(ren.tsr4_hist_a.format), Int(FORMAT_B10G11R11_UFLOAT_PACK32))
-    assert_equal(Int(ren.tsr4_lock_a.format), Int(FORMAT_R16G16_SFLOAT))
+    assert_equal(Int(ren.tsr4_lock_a.format), Int(FORMAT_R16G16B16A16_SFLOAT))
     var px_out = ren.readback_pixels()
     var non_zero = 0
     for pi in range(0, min(len(px_out), 640 * 360), 64):
