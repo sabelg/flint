@@ -733,7 +733,9 @@ def _emit_select_vsm_cascade(
 def vsm_mark_pages_shader() -> List[UInt32]:
     """Compute Pass: Reads Reverse-Z screen depth, reconstructs world position, projects into
     `16,384 x 16,384` Virtual Shadow Map space (4-Cascade `64x64` Quadrants `±16m..±1024m` when `b_globals[167] != 0`,
-    or single-cascade `128x128`), and marks visible `(vx, vy)` pages (+1 quadrant-clamped border)!
+    or single-cascade `128x128`), and marks visible `(vx, vy)` pages (+1 quadrant-clamped border)
+    using an O(1) 64-entry Workgroup LDS hash table for lossless page-ID deduplication (up to 64x
+    fewer global SSBO writes per 8x8 screen tile!).
     Push[0] = width, Push[1] = height.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
@@ -741,19 +743,34 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var depth_samp = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
+    var lds_dedup = s.workgroup_array_u32(64)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var ltid = s.iadd(s.imul(ly, s.uint(8)), lx)
     var w_u = s.push_word(0)
     var h_u = s.push_word(1)
-    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+    var sentinel = s.uint(0xFFFFFFFF)
 
+    # Phase 1: Uniform LDS hash-table clear across all 64 workgroup lanes
+    s.store_workgroup_u32(lds_dedup[0], lds_dedup[1], ltid, sentinel)
+    s.workgroup_barrier()
+
+    var my_page = s.uvar(sentinel)
+    var nb0_page = s.uvar(sentinel)
+    var nb1_page = s.uvar(sentinel)
+    var nb2_page = s.uvar(sentinel)
+    var nb3_page = s.uvar(sentinel)
+
+    var in_bounds_px = s.logical_and(s.ult(px, w_u), s.ult(py, h_u))
+    s.begin_if(in_bounds_px)
     var coord = s.uvec2(px, py)
     var vis_id = s.extract_u(s.texel_fetch_u2d(vis_samp, coord, s.uint(0)), 0)
-    s.return_if(s.ieq(vis_id, s.uint(0)))
-
     var rev_z = s.extract_f(s.texel_fetch_f2d(depth_samp, coord, s.uint(0)), 0)
-    s.return_if(s.flt(rev_z, s.float(1e-6)))
+    var active = s.logical_and(s.ine(vis_id, s.uint(0)), s.fge(rev_z, s.float(1e-6)))
+    s.begin_if(active)
 
     var near_z = s.load_float(b_globals, s.uint(35))
     var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
@@ -805,23 +822,43 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     var ly_u0 = s.select_u(s.ieq(ly_u, s.uint(0)), s.uint(0), s.isub(ly_u, s.uint(1)))
     var ly_d0 = s.umin(s.uint(63), s.iadd(ly_u, s.uint(1)))
     var tc_c = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, pvy_c)
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_c[1], s.uint(128)), tc_c[0])), s.uint(1))
+    var p_c = s.iadd(s.imul(tc_c[1], s.uint(128)), tc_c[0])
+    s.store(my_page, p_c)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_c, s.shr(p_c, s.uint(6))), s.uint(63)), p_c
+    )
     var nb = emit_sota_shadow_neighbour_needs(s, b_globals, casc, lu_c, lv_c)
     s.begin_if(nb[0])
     var tc_l = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_l), pvy_c)
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_l[1], s.uint(128)), tc_l[0])), s.uint(1))
+    var p_l = s.iadd(s.imul(tc_l[1], s.uint(128)), tc_l[0])
+    s.store(nb0_page, p_l)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_l, s.shr(p_l, s.uint(6))), s.uint(63)), p_l
+    )
     s.end_if()
     s.begin_if(nb[1])
     var tc_r = emit_sota_shadow_toroidal_remap(s, b_globals, s.iadd(qx, lx_r), pvy_c)
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_r[1], s.uint(128)), tc_r[0])), s.uint(1))
+    var p_r = s.iadd(s.imul(tc_r[1], s.uint(128)), tc_r[0])
+    s.store(nb1_page, p_r)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_r, s.shr(p_r, s.uint(6))), s.uint(63)), p_r
+    )
     s.end_if()
     s.begin_if(nb[2])
     var tc_u = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_u0))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_u[1], s.uint(128)), tc_u[0])), s.uint(1))
+    var p_u = s.iadd(s.imul(tc_u[1], s.uint(128)), tc_u[0])
+    s.store(nb2_page, p_u)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_u, s.shr(p_u, s.uint(6))), s.uint(63)), p_u
+    )
     s.end_if()
     s.begin_if(nb[3])
     var tc_d = emit_sota_shadow_toroidal_remap(s, b_globals, pvx_c, s.iadd(qy, ly_d0))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(tc_d[1], s.uint(128)), tc_d[0])), s.uint(1))
+    var p_d = s.iadd(s.imul(tc_d[1], s.uint(128)), tc_d[0])
+    s.store(nb3_page, p_d)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_d, s.shr(p_d, s.uint(6))), s.uint(63)), p_d
+    )
     s.end_if()
     emit_sota_shadow_mark_parents(s, b_globals, b_vsm, casc, wx, wy, wz)
     s.end_if()
@@ -838,19 +875,60 @@ def vsm_mark_pages_shader() -> List[UInt32]:
     s.begin_if(in_bounds)
     var pvx = s.umin(s.uint(127), s.saturate_uint(s.fmul(lu, s.float(128.0))))
     var pvy = s.umin(s.uint(127), s.saturate_uint(s.fmul(lv, s.float(128.0))))
-    var req_idx = s.iadd(s.uint(16384), s.iadd(s.imul(pvy, s.uint(128)), pvx))
-    s.store_word(b_vsm, req_idx, s.uint(1))
+    var p_nc = s.iadd(s.imul(pvy, s.uint(128)), pvx)
+    s.store(my_page, p_nc)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_nc, s.shr(p_nc, s.uint(6))), s.uint(63)), p_nc
+    )
     # Also mark immediate neighbor pages for wide PCSS penumbra kernel continuity
     var pvx_l = s.select_u(s.ieq(pvx, s.uint(0)), s.uint(0), s.isub(pvx, s.uint(1)))
     var pvx_r = s.umin(s.uint(127), s.iadd(pvx, s.uint(1)))
     var pvy_u = s.select_u(s.ieq(pvy, s.uint(0)), s.uint(0), s.isub(pvy, s.uint(1)))
     var pvy_d = s.umin(s.uint(127), s.iadd(pvy, s.uint(1)))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy, s.uint(128)), pvx_l)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy, s.uint(128)), pvx_r)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_u, s.uint(128)), pvx)), s.uint(1))
-    s.store_word(b_vsm, s.iadd(s.uint(16384), s.iadd(s.imul(pvy_d, s.uint(128)), pvx)), s.uint(1))
+    var p_nl = s.iadd(s.imul(pvy, s.uint(128)), pvx_l)
+    var p_nr = s.iadd(s.imul(pvy, s.uint(128)), pvx_r)
+    var p_nu = s.iadd(s.imul(pvy_u, s.uint(128)), pvx)
+    var p_nd = s.iadd(s.imul(pvy_d, s.uint(128)), pvx)
+    s.store(nb0_page, p_nl)
+    s.store(nb1_page, p_nr)
+    s.store(nb2_page, p_nu)
+    s.store(nb3_page, p_nd)
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_nl, s.shr(p_nl, s.uint(6))), s.uint(63)), p_nl
+    )
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_nr, s.shr(p_nr, s.uint(6))), s.uint(63)), p_nr
+    )
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_nu, s.shr(p_nu, s.uint(6))), s.uint(63)), p_nu
+    )
+    s.store_workgroup_u32(
+        lds_dedup[0], lds_dedup[1], s.bit_and(s.bit_xor(p_nd, s.shr(p_nd, s.uint(6))), s.uint(63)), p_nd
+    )
     s.end_if()
     s.end_if()
+
+    s.end_if()  # active
+    s.end_if()  # in_bounds_px
+
+    # Phase 2: Uniform workgroup barrier + deduplicated single global write per unique LDS slot
+    s.workgroup_barrier()
+    var slot_p = s.load_workgroup_u32(lds_dedup[0], lds_dedup[1], ltid)
+    s.begin_if(s.ine(slot_p, sentinel))
+    s.store_word(b_vsm, s.iadd(s.uint(16384), slot_p), s.uint(1))
+    s.end_if()
+
+    # Phase 3: Lossless collision fallback (zero dropped pages even if two distinct IDs hash to same slot)
+    var page_vars = [my_page, nb0_page, nb1_page, nb2_page, nb3_page]
+    for p_v in page_vars:
+        var pv = s.load_u(p_v)
+        s.begin_if(s.ine(pv, sentinel))
+        var hv = s.bit_and(s.bit_xor(pv, s.shr(pv, s.uint(6))), s.uint(63))
+        var won = s.load_workgroup_u32(lds_dedup[0], lds_dedup[1], hv)
+        s.begin_if(s.ine(won, pv))
+        s.store_word(b_vsm, s.iadd(s.uint(16384), pv), s.uint(1))
+        s.end_if()
+        s.end_if()
 
     return s.finish()
 

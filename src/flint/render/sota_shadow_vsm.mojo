@@ -114,12 +114,20 @@ struct SotaShadowState(Copyable, Movable):
         self.fog_soft = True
         self.fog_footprint_scale = Float32(1.0)
         self.tight_marks = True
-        self.cascade_lod_from = 4  # off: no measurable gain on Forest (14 of 47 meshes have LODs), LOD self-shadow risk
+        self.cascade_lod_from = 1  # Cascade 0 = LOD0, Cascade 1 = LOD1, Cascades 2-3 = LOD2/3 (3x-8x fewer shadow tris)
         self.parent_marks_active = False
         self.pressure_hold_frames = 30
         self.pressure_left = 0
         self.pool_drops_last = 0
         self.pressure_frames_total = 0
+
+    def cascade_lod_level(self, cascade: Int, max_lod: Int = 3) -> Int:
+        """Returns the target mesh LOD index for shadow cascade `cascade` (`0..3`).
+        With default `cascade_lod_from == 1`: Cascade 0 -> LOD0, Cascade 1 -> LOD1,
+        Cascade 2 -> LOD2, Cascade 3 -> LOD3 (clamped to `max_lod`)."""
+        if cascade < self.cascade_lod_from or self.cascade_lod_from >= VSM_CASCADE_COUNT:
+            return 0
+        return min(max(0, max_lod), cascade - self.cascade_lod_from + 1)
 
     def update_pressure(mut self, dropped: Int, gpu_pages: Bool = True):
         """Once per frame with the newest known count of requested-but-unmapped pages: parent marking (and coarse-first

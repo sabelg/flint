@@ -10,6 +10,7 @@ from flint.camera.physical import CameraOpticsPacket
 from flint.core.math import Vec3
 from flint.render.spirv import (
     AaaSpirvModule,
+    IMAGE_FORMAT_R11F_G11F_B10F,
     IMAGE_FORMAT_RGBA16F,
     IMAGE_FORMAT_UNKNOWN,
     MODEL_FRAGMENT,
@@ -73,6 +74,13 @@ comptime AAA_POST_ADAPTED_EXP_WORD: Int = 64
 comptime AAA_POST_AVG_LUMA_WORD: Int = 65
 comptime AAA_POST_BLOOM_MIPS: Int = 5
 comptime AAA_POST_BLOOM_BASE: Int = 1024
+
+# Local Vulkan format constant & descriptor bindings for hardware-TMU R11G11B10F (`4 B/px`) image bloom
+comptime _FORMAT_B10G11R11_UFLOAT_PACK32: UInt32 = 122
+comptime FORMAT_B10G11R11_UFLOAT_PACK32: UInt32 = _FORMAT_B10G11R11_UFLOAT_PACK32
+comptime BIND_BLOOM_IMG_SRC_TEX: Int = 0
+comptime BIND_BLOOM_IMG_DST_IMG: Int = 1
+comptime BIND_BLOOM_IMG_HDR_BUF: Int = 2
 
 
 struct AaaPhysicalCamera(Copyable, Movable):
@@ -184,37 +192,60 @@ def halton_2_3_jitter_px(frame_index: Int) -> Tuple[Float32, Float32]:
 # ============================================================================
 
 def aaa_luminance_histogram_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
-    """Accumulates `64`-bin log2 scene luminance (`[-10 EV .. +14 EV]`) across `render_w x render_h`."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    """Accumulates `64`-bin log2 scene luminance (`[-10 EV .. +14 EV]`) across `render_w x render_h`
+    using a `64`-bin `shared_array_u32` LDS workgroup histogram (8x-64x fewer global atomics!)."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_hdr = dsl.buffer[8](bind_hdr)
     var b_post = dsl.buffer[1](bind_post)
+    var lds_hist = dsl.shared_array_u32[64]()
 
     var px = dsl.global_id_x()
     var py = dsl.global_id_y()
     var w_u = dsl.push_u32(0)
     var h_u = dsl.push_u32(1)
-    dsl.return_if(px.ge(w_u) | py.ge(h_u))
+    var lx = px & UInt32(7)
+    var ly = py & UInt32(7)
+    var ltid = (ly << UInt32(3)) | lx
 
+    # Phase 1: Uniform LDS clear across all 64 workgroup lanes
+    lds_hist.store(ltid, dsl.u32(0))
+    dsl.workgroup_barrier()
+
+    # Phase 2: In-bounds pixels accumulate into fast on-chip LDS bins
+    dsl.if_then(px.lt(w_u) & py.lt(h_u))
     var base = b_hdr.base_word(py * w_u + px)
     var rgb = b_hdr.load_vec3(base)
     var luma = dot(rgb, dsl.vec3_const(0.2126, 0.7152, 0.0722))
     var ev = log2_f(max_f(luma, 0.0009765625))  # >= -10.0 EV
     var norm = clamp_f((ev + Float32(10.0)) * Float32(1.0 / 24.0), 0.0, 1.0)
     var bin_u = min_u((norm * Float32(63.0) + Float32(0.5)).saturate_u32(), dsl.u32(63))
-    _ = b_post.atomic_add(bin_u, dsl.u32(1))
+    _ = lds_hist.atomic_add(bin_u, dsl.u32(1))
+    dsl.end_if()
+    dsl.workgroup_barrier()
+
+    # Phase 3: Flush only non-zero workgroup bins to global SSBO (eliminates empty-bin contention!)
+    var bin_cnt = lds_hist.load(ltid)
+    dsl.if_then(bin_cnt.ne(UInt32(0)))
+    _ = b_post.atomic_add(ltid, bin_cnt)
+    dsl.end_if()
     return dsl.finish()
 
 
 def aaa_adapt_exposure_shader(bind_post: Int) -> List[UInt32]:
     """Outlier-trimmed (`5% .. 95%` = 95%-trimmed percentile) histogram reducer, bounded EV clamp
-    & smooth asymmetric eye adaptation (`group = 1x1`).
+    & smooth asymmetric eye adaptation using a Wave32-aligned `64`-thread parallel prefix scan +
+    tree reduction (`group = 64 x 1`, 2 Blackwell warps).
     Push[0] = total_pixels, Push[1] = adapt_lerp_bits (`0.0 .. 1.0`), Push[2] = key_value_bits (default `0.18`),
     Push[3] = ev_comp_scale_bits (`2^ev_bias`), Push[4] = min_auto_exposure (`0` -> `0.02`),
     Push[5] = max_auto_exposure (`0` -> `32.0`)."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=1, group_height=1, push_words=AAA_PUSH_WORDS)
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=AAA_PUSH_WORDS)
     var b_post = dsl.buffer[1](bind_post)
-    dsl.return_if(dsl.global_id_x().ne(0))
+    var lds_scan_a = dsl.shared_array_f32[64]()
+    var lds_scan_b = dsl.shared_array_f32[64]()
+    var lds_w = dsl.shared_array_f32[64]()
+    var lds_ev = dsl.shared_array_f32[64]()
 
+    var tid = dsl.global_id_x()
     var tot_px = max_f(dsl.push_u32(0).to_f32(), 1.0)
     var adapt_k = clamp_f(dsl.push_f32(1), 0.01, 1.0)
     var key_val = max_f(dsl.push_f32(2), 0.02)
@@ -224,35 +255,92 @@ def aaa_adapt_exposure_shader(bind_post: Int) -> List[UInt32]:
     var min_exp = select_f(min_exp_in.gt(0.0001), min_exp_in, dsl.f32(0.02))
     var max_exp = select_f(max_exp_in.gt(min_exp), max_exp_in, dsl.f32(32.0))
 
+    # Coalesced 64-lane load + next-frame histogram clear
+    var cnt_f = b_post.load_u32(tid).to_f32()
+    b_post.store_u32(tid, dsl.u32(0))
+    lds_scan_a.store(tid, cnt_f)
+    dsl.workgroup_barrier()
+
+    # 6-step parallel Hillis-Steele inclusive prefix sum across 64 bins (ping-pong lds_scan_a <-> lds_scan_b)
+    # Stride 1: A -> B
+    var v1 = lds_scan_a.load(tid)
+    var s1 = dsl.var_f32(v1)
+    dsl.if_then(tid.ge(UInt32(1)))
+    s1.set(v1 + lds_scan_a.load(tid - UInt32(1)))
+    dsl.end_if()
+    lds_scan_b.store(tid, s1.get())
+    dsl.workgroup_barrier()
+
+    # Stride 2: B -> A
+    var v2 = lds_scan_b.load(tid)
+    var s2 = dsl.var_f32(v2)
+    dsl.if_then(tid.ge(UInt32(2)))
+    s2.set(v2 + lds_scan_b.load(tid - UInt32(2)))
+    dsl.end_if()
+    lds_scan_a.store(tid, s2.get())
+    dsl.workgroup_barrier()
+
+    # Stride 4: A -> B
+    var v4 = lds_scan_a.load(tid)
+    var s4 = dsl.var_f32(v4)
+    dsl.if_then(tid.ge(UInt32(4)))
+    s4.set(v4 + lds_scan_a.load(tid - UInt32(4)))
+    dsl.end_if()
+    lds_scan_b.store(tid, s4.get())
+    dsl.workgroup_barrier()
+
+    # Stride 8: B -> A
+    var v8 = lds_scan_b.load(tid)
+    var s8 = dsl.var_f32(v8)
+    dsl.if_then(tid.ge(UInt32(8)))
+    s8.set(v8 + lds_scan_b.load(tid - UInt32(8)))
+    dsl.end_if()
+    lds_scan_a.store(tid, s8.get())
+    dsl.workgroup_barrier()
+
+    # Stride 16: A -> B
+    var v16 = lds_scan_a.load(tid)
+    var s16 = dsl.var_f32(v16)
+    dsl.if_then(tid.ge(UInt32(16)))
+    s16.set(v16 + lds_scan_a.load(tid - UInt32(16)))
+    dsl.end_if()
+    lds_scan_b.store(tid, s16.get())
+    dsl.workgroup_barrier()
+
+    # Stride 32: B -> A
+    var v32 = lds_scan_b.load(tid)
+    var s32 = dsl.var_f32(v32)
+    dsl.if_then(tid.ge(UInt32(32)))
+    s32.set(v32 + lds_scan_b.load(tid - UInt32(32)))
+    dsl.end_if()
+    lds_scan_a.store(tid, s32.get())
+    dsl.workgroup_barrier()
+
+    # Exact 5%..95% trimmed bin contribution computed in parallel across all 64 lanes
     var lo_cut = tot_px * Float32(0.05)
     var hi_cut = tot_px * Float32(0.95)
-    var running = dsl.var_f32_const(0.0)
-    var w_sum = dsl.var_f32_const(0.0)
-    var ev_sum = dsl.var_f32_const(0.0)
-
-    var bi = dsl.var_u32(dsl.u32(0))
-    dsl.begin_loop()
-    var b_cur = bi.get()
-    dsl.break_if(b_cur.ge(UInt32(64)))
-
-    var cnt_f = b_post.load_u32(b_cur).to_f32()
-    b_post.store_u32(b_cur, dsl.u32(0))
-
-    var r0 = running.get()
-    var r1 = r0 + cnt_f
-    running.set(r1)
-
+    var r1 = lds_scan_a.load(tid)
+    var r0 = r1 - cnt_f
     var seg_lo = max_f(r0, lo_cut)
     var seg_hi = min_f(r1, hi_cut)
     var w_bin = max_f(seg_hi - seg_lo, 0.0)
-    var bin_ev = fma_f(b_cur.to_f32(), dsl.f32(24.0 / 63.0), dsl.f32(-10.0))
-    ev_sum.set(fma_f(w_bin, bin_ev, ev_sum.get()))
-    w_sum.set(w_sum.get() + w_bin)
+    var bin_ev = fma_f(tid.to_f32(), dsl.f32(24.0 / 63.0), dsl.f32(-10.0))
+    lds_w.store(tid, w_bin)
+    lds_ev.store(tid, w_bin * bin_ev)
+    dsl.workgroup_barrier()
 
-    bi.set(b_cur + UInt32(1))
-    dsl.end_loop()
+    # 6-step parallel tree reduction (32 -> 16 -> 8 -> 4 -> 2 -> 1)
+    for step_shift in range(6):
+        var stride = UInt32(32 >> step_shift)
+        dsl.if_then(tid.lt(stride))
+        lds_w.store(tid, lds_w.load(tid) + lds_w.load(tid + stride))
+        lds_ev.store(tid, lds_ev.load(tid) + lds_ev.load(tid + stride))
+        dsl.end_if()
+        dsl.workgroup_barrier()
 
-    var mean_ev = ev_sum.get() / max_f(w_sum.get(), 1.0)
+    # Lane 0 computes temporal eye adaptation and stores adapted exposure & avg luma
+    dsl.if_then(tid.eq(UInt32(0)))
+    var mean_ev = lds_ev.load(dsl.u32(0)) / max_f(lds_w.load(dsl.u32(0)), 1.0)
     var avg_luma = exp2_f(mean_ev)
     var target_exp = clamp_f((key_val / max_f(avg_luma, 0.001)) * ev_comp, min_exp, max_exp)
 
@@ -262,28 +350,28 @@ def aaa_adapt_exposure_shader(bind_post: Int) -> List[UInt32]:
 
     b_post.store_f32(dsl.u32(UInt32(AAA_POST_ADAPTED_EXP_WORD)), next_exp)
     b_post.store_f32(dsl.u32(UInt32(AAA_POST_AVG_LUMA_WORD)), avg_luma)
+    dsl.end_if()
     return dsl.finish()
 
 
 # ============================================================================
-# 2. Energy-Conserving 5-Mip Dual-Kawase HDR Bloom (`ShaderDsl`)
+# 2. Energy-Conserving 5-Mip Dual-Kawase HDR Bloom (`ShaderDsl` + TMU Image)
 # ============================================================================
 
 @always_inline
-def _sample_bloom_bilinear_dsl(
+def _sample_bloom_bilinear_dsl_specialized[FROM_HDR: Bool](
     mut dsl: ShaderDsl,
     b_hdr_id: UInt32,
     b_post_id: UInt32,
-    from_hdr: GpuU32,
     src_base: GpuU32,
     src_w: GpuU32,
     src_h: GpuU32,
     u_01: GpuF32,
     v_01: GpuF32,
 ) -> GpuVec3:
-    from flint.render.shader_dsl import BufferRef, select_vec3
-    var b_hdr = BufferRef[8](dsl.mod_addr, b_hdr_id)
-    var b_post = BufferRef[1](dsl.mod_addr, b_post_id)
+    """Specialized bilinear SSBO tap reading strictly ONE source buffer (`b_hdr` when `FROM_HDR=True`,
+    `b_post` when `FROM_HDR=False`) — zero eager dual-buffer `OpSelect` loads!"""
+    from flint.render.shader_dsl import BufferRef
 
     var f_sw = src_w.to_f32()
     var f_sh = src_h.to_f32()
@@ -301,19 +389,114 @@ def _sample_bloom_bilinear_dsl(
     var idx01 = iy1 * src_w + ix0
     var idx11 = iy1 * src_w + ix1
 
-    var is_hdr = from_hdr.ne(0)
-    var c00 = select_vec3(is_hdr, b_hdr.load_vec3(b_hdr.base_word(idx00)), b_post.load_vec3(src_base + idx00 * UInt32(4)))
-    var c10 = select_vec3(is_hdr, b_hdr.load_vec3(b_hdr.base_word(idx10)), b_post.load_vec3(src_base + idx10 * UInt32(4)))
-    var c01 = select_vec3(is_hdr, b_hdr.load_vec3(b_hdr.base_word(idx01)), b_post.load_vec3(src_base + idx01 * UInt32(4)))
-    var c11 = select_vec3(is_hdr, b_hdr.load_vec3(b_hdr.base_word(idx11)), b_post.load_vec3(src_base + idx11 * UInt32(4)))
+    var c00: GpuVec3
+    var c10: GpuVec3
+    var c01: GpuVec3
+    var c11: GpuVec3
+    comptime if FROM_HDR:
+        var b_hdr = BufferRef[8](dsl.mod_addr, b_hdr_id)
+        c00 = b_hdr.load_vec3(b_hdr.base_word(idx00))
+        c10 = b_hdr.load_vec3(b_hdr.base_word(idx10))
+        c01 = b_hdr.load_vec3(b_hdr.base_word(idx01))
+        c11 = b_hdr.load_vec3(b_hdr.base_word(idx11))
+    else:
+        var b_post = BufferRef[1](dsl.mod_addr, b_post_id)
+        c00 = b_post.load_vec3(src_base + idx00 * UInt32(4))
+        c10 = b_post.load_vec3(src_base + idx10 * UInt32(4))
+        c01 = b_post.load_vec3(src_base + idx01 * UInt32(4))
+        c11 = b_post.load_vec3(src_base + idx11 * UInt32(4))
 
     var top = c00 * (dsl.f32(1.0) - tx) + c10 * tx
     var bot = c01 * (dsl.f32(1.0) - tx) + c11 * tx
     return top * (dsl.f32(1.0) - ty) + bot * ty
 
 
+@always_inline
+def _emit_bloom_downsample_body[FROM_HDR: Bool](
+    mut dsl: ShaderDsl,
+    b_hdr_id: UInt32,
+    b_post_id: UInt32,
+    dx: GpuU32,
+    dy: GpuU32,
+    src_w: GpuU32,
+    src_h: GpuU32,
+    dst_w: GpuU32,
+    dst_h: GpuU32,
+    src_base: GpuU32,
+    dst_base: GpuU32,
+    thresh: GpuF32,
+):
+    from flint.render.shader_dsl import BufferRef
+
+    var b_post = BufferRef[1](dsl.mod_addr, b_post_id)
+    var inv_dw = dsl.f32(1.0) / dst_w.to_f32()
+    var inv_dh = dsl.f32(1.0) / dst_h.to_f32()
+    var u = (dx.to_f32() + Float32(0.5)) * inv_dw
+    var v = (dy.to_f32() + Float32(0.5)) * inv_dh
+    var du = dsl.f32(1.0) / max_f(src_w.to_f32(), 1.0)
+    var dv = dsl.f32(1.0) / max_f(src_h.to_f32(), 1.0)
+
+    var c_mid = _sample_bloom_bilinear_dsl_specialized[FROM_HDR](dsl, b_hdr_id, b_post_id, src_base, src_w, src_h, u, v)
+    var c_tl = _sample_bloom_bilinear_dsl_specialized[FROM_HDR](dsl, b_hdr_id, b_post_id, src_base, src_w, src_h, u - du, v - dv)
+    var c_tr = _sample_bloom_bilinear_dsl_specialized[FROM_HDR](dsl, b_hdr_id, b_post_id, src_base, src_w, src_h, u + du, v - dv)
+    var c_bl = _sample_bloom_bilinear_dsl_specialized[FROM_HDR](dsl, b_hdr_id, b_post_id, src_base, src_w, src_h, u - du, v + dv)
+    var c_br = _sample_bloom_bilinear_dsl_specialized[FROM_HDR](dsl, b_hdr_id, b_post_id, src_base, src_w, src_h, u + du, v + dv)
+
+    var down_raw = c_mid * Float32(0.5) + (c_tl + c_tr + c_bl + c_br) * Float32(0.125)
+    var down_out = dsl.var_vec3(down_raw)
+    comptime if FROM_HDR:
+        dsl.if_then(thresh.gt(0.001))
+        var br = max_f(down_raw.x(), max_f(down_raw.y(), down_raw.z()))
+        var knee = thresh * Float32(0.5)
+        var soft = clamp_f(br - thresh + knee, dsl.f32(0.0), knee * Float32(2.0))
+        var contrib = max_f((soft * soft) / max_f(knee * Float32(4.0), 1e-4), br - thresh)
+        down_out.set(down_raw * (contrib / max_f(br, 1e-4)))
+        dsl.end_if()
+
+    var out_off = dst_base + (dy * dst_w + dx) * UInt32(4)
+    b_post.store_vec3(out_off, down_out.get())
+    b_post.store_f32(out_off + UInt32(3), dsl.f32(1.0))
+
+
+def aaa_bloom_downsample_shader_specialized[FROM_HDR: Bool](bind_hdr: Int, bind_post: Int) -> List[UInt32]:
+    """Compile-time specialized 5-Tap Energy-Conserving Dual-Kawase Downsample (`FROM_HDR=True` reads
+    strictly `b_hdr` with soft-knee threshold; `FROM_HDR=False` reads strictly `b_post` mip chain —
+    zero dual-buffer `OpSelect` loads!)."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = dsl.buffer[8](bind_hdr)
+    var b_post = dsl.buffer[1](bind_post)
+
+    var dx = dsl.global_id_x()
+    var dy = dsl.global_id_y()
+    var src_w = dsl.push_u32(0)
+    var src_h = dsl.push_u32(1)
+    var dst_w = dsl.push_u32(2)
+    var dst_h = dsl.push_u32(3)
+    var src_base = dsl.push_u32(5)
+    var dst_base = dsl.push_u32(6)
+    var thresh = dsl.push_f32(7)
+    dsl.return_if(dx.ge(dst_w) | dy.ge(dst_h))
+
+    _emit_bloom_downsample_body[FROM_HDR](
+        dsl, b_hdr.buf_id, b_post.buf_id, dx, dy, src_w, src_h, dst_w, dst_h, src_base, dst_base, thresh
+    )
+    return dsl.finish()
+
+
+def aaa_bloom_downsample_from_hdr_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
+    """Specialized mip-0 Dual-Kawase Bloom Downsample reading strictly `b_hdr`."""
+    return aaa_bloom_downsample_shader_specialized[True](bind_hdr, bind_post)
+
+
+def aaa_bloom_downsample_from_post_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
+    """Specialized mip-1..4 Dual-Kawase Bloom Downsample reading strictly `b_post`."""
+    return aaa_bloom_downsample_shader_specialized[False](bind_hdr, bind_post)
+
+
 def aaa_bloom_downsample_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
     """5-Tap Energy-Conserving Dual-Kawase Downsample (`0.5 * center + 0.125 * 4 corners = 1.0000`!).
+    Branches cleanly on `Push[4]` (`from_hdr`) into single-buffer paths so ZERO eager dual-buffer
+    `OpSelect` loads ever execute.
     Push[0]=src_w, Push[1]=src_h, Push[2]=dst_w, Push[3]=dst_h,
     Push[4]=from_hdr (1 for mip0, 0 for mip1..4), Push[5]=src_base_words, Push[6]=dst_base_words."""
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
@@ -332,37 +515,21 @@ def aaa_bloom_downsample_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
     var thresh = dsl.push_f32(7)
     dsl.return_if(dx.ge(dst_w) | dy.ge(dst_h))
 
-    var inv_dw = dsl.f32(1.0) / dst_w.to_f32()
-    var inv_dh = dsl.f32(1.0) / dst_h.to_f32()
-    var u = (dx.to_f32() + Float32(0.5)) * inv_dw
-    var v = (dy.to_f32() + Float32(0.5)) * inv_dh
-    var du = dsl.f32(1.0) / max_f(src_w.to_f32(), 1.0)
-    var dv = dsl.f32(1.0) / max_f(src_h.to_f32(), 1.0)
-
-    var c_mid = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, from_hdr, src_base, src_w, src_h, u, v)
-    var c_tl = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, from_hdr, src_base, src_w, src_h, u - du, v - dv)
-    var c_tr = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, from_hdr, src_base, src_w, src_h, u + du, v - dv)
-    var c_bl = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, from_hdr, src_base, src_w, src_h, u - du, v + dv)
-    var c_br = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, from_hdr, src_base, src_w, src_h, u + du, v + dv)
-
-    var down_raw = c_mid * Float32(0.5) + (c_tl + c_tr + c_bl + c_br) * Float32(0.125)
-    var down_out = dsl.var_vec3(down_raw)
-    dsl.if_then(from_hdr.ne(0) & thresh.gt(0.001))
-    var br = max_f(down_raw.x(), max_f(down_raw.y(), down_raw.z()))
-    var knee = thresh * Float32(0.5)
-    var soft = clamp_f(br - thresh + knee, dsl.f32(0.0), knee * Float32(2.0))
-    var contrib = max_f((soft * soft) / max_f(knee * Float32(4.0), 1e-4), br - thresh)
-    down_out.set(down_raw * (contrib / max_f(br, 1e-4)))
+    dsl.if_then(from_hdr.ne(0))
+    _emit_bloom_downsample_body[True](
+        dsl, b_hdr.buf_id, b_post.buf_id, dx, dy, src_w, src_h, dst_w, dst_h, src_base, dst_base, thresh
+    )
+    dsl.else_branch()
+    _emit_bloom_downsample_body[False](
+        dsl, b_hdr.buf_id, b_post.buf_id, dx, dy, src_w, src_h, dst_w, dst_h, src_base, dst_base, thresh
+    )
     dsl.end_if()
-
-    var out_off = dst_base + (dy * dst_w + dx) * UInt32(4)
-    b_post.store_vec3(out_off, down_out.get())
-    b_post.store_f32(out_off + UInt32(3), dsl.f32(1.0))
     return dsl.finish()
 
 
 def aaa_bloom_upsample_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
     """8-Tap Energy-Conserving Dual-Kawase Tent Upsample (`4*(1/12) + 4*(2/12) = 1.0000`!).
+    Reads strictly `b_post` during bilinear sampling (zero eager `b_hdr` loads!).
     Push[0]=src_w, Push[1]=src_h, Push[2]=dst_w, Push[3]=dst_h,
     Push[4]=final_to_hdr (`1` = energy-conserving composite into `b_hdr`, `0` = blend into `dst_base`),
     Push[5]=src_base_words, Push[6]=dst_base_words, Push[7]=bloom_mix_bits (`0.0 .. 1.0`)."""
@@ -390,30 +557,29 @@ def aaa_bloom_upsample_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
     var v = (dy.to_f32() + Float32(0.5)) / dst_h.to_f32()
     var du = dsl.f32(1.0) / max_f(src_w.to_f32(), 1.0)
     var dv = dsl.f32(1.0) / max_f(src_h.to_f32(), 1.0)
-    var zero_u = dsl.u32(0)
 
-    var c_n = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u, v - dv * Float32(2.0))
-    var c_s = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u, v + dv * Float32(2.0))
-    var c_w = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du * Float32(2.0), v)
-    var c_e = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du * Float32(2.0), v)
-    var c_nw = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du, v - dv)
-    var c_ne = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du, v - dv)
-    var c_sw = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du, v + dv)
-    var c_se = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du, v + dv)
+    var c_n = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u, v - dv * Float32(2.0))
+    var c_s = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u, v + dv * Float32(2.0))
+    var c_w = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du * Float32(2.0), v)
+    var c_e = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du * Float32(2.0), v)
+    var c_nw = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du, v - dv)
+    var c_ne = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du, v - dv)
+    var c_sw = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du, v + dv)
+    var c_se = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du, v + dv)
 
     var tent_base = (c_n + c_s + c_w + c_e) * Float32(1.0 / 12.0) + (c_nw + c_ne + c_sw + c_se) * Float32(2.0 / 12.0)
     var tent_var = dsl.var_vec3(tent_base)
 
     # Cinema Anamorphic Horizontal Flare + 6-Blade Starburst Diffraction Streaks on Mip 2 & Mip 3
     dsl.if_then(glare_str.gt(0.001) & (mip_idx.eq(2) | mip_idx.eq(3)))
-    var a_l1 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du * Float32(4.5), v)
-    var a_r1 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du * Float32(4.5), v)
-    var a_l2 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du * Float32(9.0), v)
-    var a_r2 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du * Float32(9.0), v)
-    var s_d1 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du * Float32(3.1), v - dv * Float32(1.8))
-    var s_d2 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du * Float32(3.1), v + dv * Float32(1.8))
-    var s_d3 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u - du * Float32(3.1), v + dv * Float32(1.8))
-    var s_d4 = _sample_bloom_bilinear_dsl(dsl, b_hdr.buf_id, b_post.buf_id, zero_u, src_base, src_w, src_h, u + du * Float32(3.1), v - dv * Float32(1.8))
+    var a_l1 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du * Float32(4.5), v)
+    var a_r1 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du * Float32(4.5), v)
+    var a_l2 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du * Float32(9.0), v)
+    var a_r2 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du * Float32(9.0), v)
+    var s_d1 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du * Float32(3.1), v - dv * Float32(1.8))
+    var s_d2 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du * Float32(3.1), v + dv * Float32(1.8))
+    var s_d3 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u - du * Float32(3.1), v + dv * Float32(1.8))
+    var s_d4 = _sample_bloom_bilinear_dsl_specialized[False](dsl, b_hdr.buf_id, b_post.buf_id, src_base, src_w, src_h, u + du * Float32(3.1), v - dv * Float32(1.8))
     var anam = ((a_l1 + a_r1) * Float32(0.14) + (a_l2 + a_r2) * Float32(0.06)) * dsl.vec3_const(0.76, 0.90, 1.24)
     var star = (s_d1 + s_d2 + s_d3 + s_d4) * Float32(0.065) * dsl.vec3_const(1.10, 1.00, 0.90)
     tent_var.set(tent_base + (anam + star) * glare_str)
@@ -433,6 +599,241 @@ def aaa_bloom_upsample_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
     b_post.store_vec3(d_off, finer_mip * Float32(0.5) + tent * Float32(0.5))
     dsl.end_if()
     return dsl.finish()
+
+
+# ============================================================================
+# 2B. Hardware-TMU `B10G11R11_UFLOAT_PACK32` (`4 B/px`) Image Bloom Shaders
+# ============================================================================
+
+def aaa_bloom_image_prefilter_shader(
+    bind_hdr: Int = BIND_BLOOM_IMG_HDR_BUF,
+    bind_dst_img: Int = BIND_BLOOM_IMG_DST_IMG,
+) -> List[UInt32]:
+    """Mip-0 Bloom Prefilter writing `B10G11R11_UFLOAT_PACK32` (`IMAGE_FORMAT_R11F_G11F_B10F`, `4 B/px`)
+    via 2x2 Karis-weighted box downsample from `b_hdr` with soft-knee threshold (zero `vkCmdCopyBuffer`!).
+    Push[0]=src_w, Push[1]=src_h, Push[2]=dst_w, Push[3]=dst_h, Push[4]=thresh_bits."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_hdr = s.buffer(bind_hdr)
+    var dst_img = s.storage_image_2d(bind_dst_img, format=IMAGE_FORMAT_R11F_G11F_B10F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var src_w = s.push_word(0)
+    var src_h = s.push_word(1)
+    var dst_w = s.push_word(2)
+    var dst_h = s.push_word(3)
+    var thresh = s.push_float(4)
+    s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
+
+    var sx0 = s.umin(s.isub(src_w, s.uint(1)), s.shl(dx, s.uint(1)))
+    var sy0 = s.umin(s.isub(src_h, s.uint(1)), s.shl(dy, s.uint(1)))
+    var sx1 = s.umin(s.isub(src_w, s.uint(1)), s.iadd(sx0, s.uint(1)))
+    var sy1 = s.umin(s.isub(src_h, s.uint(1)), s.iadd(sy0, s.uint(1)))
+
+    var ar = s.fvar(s.float(0.0))
+    var ag = s.fvar(s.float(0.0))
+    var ab = s.fvar(s.float(0.0))
+    var aw = s.fvar(s.float(0.0))
+    var coords_x = [sx0, sx1, sx0, sx1]
+    var coords_y = [sy0, sy0, sy1, sy1]
+    for k in range(4):
+        var off = s.imul(s.iadd(s.imul(coords_y[k], src_w), coords_x[k]), s.uint(8))
+        var r = s.nmax(s.float(0.0), s.load_float(b_hdr, off))
+        var g = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(off, s.uint(1))))
+        var b = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(off, s.uint(2))))
+        var luma = s.fma(r, s.float(0.2126), s.fma(g, s.float(0.7152), s.fmul(b, s.float(0.0722))))
+        var kw = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), luma))
+        s.store(ar, s.fma(r, kw, s.load_f(ar)))
+        s.store(ag, s.fma(g, kw, s.load_f(ag)))
+        s.store(ab, s.fma(b, kw, s.load_f(ab)))
+        s.store(aw, s.fadd(s.load_f(aw), kw))
+
+    var inv_w = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.load_f(aw)))
+    var r_out = s.fvar(s.fmul(s.load_f(ar), inv_w))
+    var g_out = s.fvar(s.fmul(s.load_f(ag), inv_w))
+    var b_out = s.fvar(s.fmul(s.load_f(ab), inv_w))
+
+    s.begin_if(s.fgt(thresh, s.float(0.001)))
+    var rr = s.load_f(r_out)
+    var gg = s.load_f(g_out)
+    var bb = s.load_f(b_out)
+    var br = s.nmax(rr, s.nmax(gg, bb))
+    var knee = s.fmul(thresh, s.float(0.5))
+    var soft = s.nclamp(s.fadd(s.fsub(br, thresh), knee), s.float(0.0), s.fmul(knee, s.float(2.0)))
+    var contrib = s.nmax(s.fdiv(s.fmul(soft, soft), s.nmax(s.float(1e-4), s.fmul(knee, s.float(4.0)))), s.fsub(br, thresh))
+    var sc = s.fdiv(contrib, s.nmax(s.float(1e-4), br))
+    s.store(r_out, s.nmax(s.float(0.0), s.fmul(rr, sc)))
+    s.store(g_out, s.nmax(s.float(0.0), s.fmul(gg, sc)))
+    s.store(b_out, s.nmax(s.float(0.0), s.fmul(bb, sc)))
+    s.end_if()
+
+    var rgba = s.vec4(s.load_f(r_out), s.load_f(g_out), s.load_f(b_out), s.float(1.0))
+    s.image_write(dst_img, s.uvec2(dx, dy), rgba)
+    return s.finish()
+
+
+def aaa_bloom_image_downsample_shader(
+    bind_src_tex: Int = BIND_BLOOM_IMG_SRC_TEX,
+    bind_dst_img: Int = BIND_BLOOM_IMG_DST_IMG,
+) -> List[UInt32]:
+    """Hardware-TMU 5-Tap Dual-Kawase Downsample (`OpImageSampleExplicitLod` + `VK_FILTER_LINEAR`)
+    into `B10G11R11_UFLOAT_PACK32` (`4 B/px`) storage image mip chain — 5 TMU fetches vs 20 SSBO loads!
+    Push[0]=src_w, Push[1]=src_h, Push[2]=dst_w, Push[3]=dst_h, Push[4]=src_lod_bits (usually 0.0)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var src_tex = s.sampled_image_2d(bind_src_tex)
+    var dst_img = s.storage_image_2d(bind_dst_img, format=IMAGE_FORMAT_R11F_G11F_B10F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var src_w = s.push_word(0)
+    var src_h = s.push_word(1)
+    var dst_w = s.push_word(2)
+    var dst_h = s.push_word(3)
+    var lod = s.push_float(4)
+    s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
+
+    var u = s.fdiv(s.fadd(s.float_from_uint(dx), s.float(0.5)), s.nmax(s.float(1.0), s.float_from_uint(dst_w)))
+    var v = s.fdiv(s.fadd(s.float_from_uint(dy), s.float(0.5)), s.nmax(s.float(1.0), s.float_from_uint(dst_h)))
+    var du = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.float_from_uint(src_w)))
+    var dv = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.float_from_uint(src_h)))
+
+    var c_mid = s.sample_2d_lod(src_tex, s.vec2(u, v), lod)
+    var c_tl = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du), s.fsub(v, dv)), lod)
+    var c_tr = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du), s.fsub(v, dv)), lod)
+    var c_bl = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du), s.fadd(v, dv)), lod)
+    var c_br = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du), s.fadd(v, dv)), lod)
+
+    var out_c = List[UInt32](capacity=3)
+    for ch in range(3):
+        var corners = s.fadd(
+            s.fadd(s.extract_f(c_tl, ch), s.extract_f(c_tr, ch)),
+            s.fadd(s.extract_f(c_bl, ch), s.extract_f(c_br, ch)),
+        )
+        var val = s.fma(s.extract_f(c_mid, ch), s.float(0.5), s.fmul(corners, s.float(0.125)))
+        out_c.append(s.nmax(s.float(0.0), val))
+
+    s.image_write(dst_img, s.uvec2(dx, dy), s.vec4(out_c[0], out_c[1], out_c[2], s.float(1.0)))
+    return s.finish()
+
+
+def aaa_bloom_image_upsample_shader[TO_HDR: Bool = False](
+    bind_src_tex: Int = BIND_BLOOM_IMG_SRC_TEX,
+    bind_dst_img: Int = BIND_BLOOM_IMG_DST_IMG,
+    bind_hdr: Int = BIND_BLOOM_IMG_HDR_BUF,
+) -> List[UInt32]:
+    """Hardware-TMU 8-Tap Dual-Kawase Tent Upsample (`OpImageSampleExplicitLod` + `VK_FILTER_LINEAR`)
+    on `B10G11R11_UFLOAT_PACK32` (`4 B/px`) mip chain (+ optional anamorphic/starburst glare on mips 2..3).
+    When `TO_HDR=False`, blends into `dst_img` (`IMAGE_FORMAT_R11F_G11F_B10F`); when `TO_HDR=True`,
+    composites directly into `b_hdr`.
+    Push[0]=src_w, Push[1]=src_h, Push[2]=dst_w, Push[3]=dst_h, Push[4]=src_lod_bits,
+    Push[5]=bloom_mix_bits, Push[6]=additive_hdr, Push[7]=glare_str_bits, Push[8]=mip_idx."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var src_tex = s.sampled_image_2d(bind_src_tex)
+    var dst_img: Tuple[UInt32, UInt32] = (UInt32(0), UInt32(0))
+    var b_hdr: UInt32 = 0
+    comptime if TO_HDR:
+        b_hdr = s.buffer(bind_hdr)
+    else:
+        dst_img = s.storage_image_2d(bind_dst_img, format=IMAGE_FORMAT_R11F_G11F_B10F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var src_w = s.push_word(0)
+    var src_h = s.push_word(1)
+    var dst_w = s.push_word(2)
+    var dst_h = s.push_word(3)
+    var lod = s.push_float(4)
+    var b_mix = s.nclamp(s.push_float(5), s.float(0.0), s.float(1.0))
+    var additive_hdr = s.ine(s.push_word(6), s.uint(0))
+    var glare_str = s.nclamp(s.push_float(7), s.float(0.0), s.float(2.0))
+    var mip_idx = s.push_word(8)
+    s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
+
+    var u = s.fdiv(s.fadd(s.float_from_uint(dx), s.float(0.5)), s.nmax(s.float(1.0), s.float_from_uint(dst_w)))
+    var v = s.fdiv(s.fadd(s.float_from_uint(dy), s.float(0.5)), s.nmax(s.float(1.0), s.float_from_uint(dst_h)))
+    var du = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.float_from_uint(src_w)))
+    var dv = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), s.float_from_uint(src_h)))
+    var du2 = s.fmul(du, s.float(2.0))
+    var dv2 = s.fmul(dv, s.float(2.0))
+
+    var c_n = s.sample_2d_lod(src_tex, s.vec2(u, s.fsub(v, dv2)), lod)
+    var c_s = s.sample_2d_lod(src_tex, s.vec2(u, s.fadd(v, dv2)), lod)
+    var c_w = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du2), v), lod)
+    var c_e = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du2), v), lod)
+    var c_nw = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du), s.fsub(v, dv)), lod)
+    var c_ne = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du), s.fsub(v, dv)), lod)
+    var c_sw = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du), s.fadd(v, dv)), lod)
+    var c_se = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du), s.fadd(v, dv)), lod)
+
+    var tr = s.fvar(s.float(0.0))
+    var tg = s.fvar(s.float(0.0))
+    var tb = s.fvar(s.float(0.0))
+    var t_vars = [tr, tg, tb]
+    for ch in range(3):
+        var card = s.fadd(
+            s.fadd(s.extract_f(c_n, ch), s.extract_f(c_s, ch)),
+            s.fadd(s.extract_f(c_w, ch), s.extract_f(c_e, ch)),
+        )
+        var diag = s.fadd(
+            s.fadd(s.extract_f(c_nw, ch), s.extract_f(c_ne, ch)),
+            s.fadd(s.extract_f(c_sw, ch), s.extract_f(c_se, ch)),
+        )
+        s.store(t_vars[ch], s.fma(card, s.float(1.0 / 12.0), s.fmul(diag, s.float(2.0 / 12.0))))
+
+    var do_glare = s.logical_and(
+        s.fgt(glare_str, s.float(0.001)),
+        s.logical_or(s.ieq(mip_idx, s.uint(2)), s.ieq(mip_idx, s.uint(3))),
+    )
+    s.begin_if(do_glare)
+    var du45 = s.fmul(du, s.float(4.5))
+    var du90 = s.fmul(du, s.float(9.0))
+    var du31 = s.fmul(du, s.float(3.1))
+    var dv18 = s.fmul(dv, s.float(1.8))
+    var a_l1 = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du45), v), lod)
+    var a_r1 = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du45), v), lod)
+    var a_l2 = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du90), v), lod)
+    var a_r2 = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du90), v), lod)
+    var s_d1 = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du31), s.fsub(v, dv18)), lod)
+    var s_d2 = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du31), s.fadd(v, dv18)), lod)
+    var s_d3 = s.sample_2d_lod(src_tex, s.vec2(s.fsub(u, du31), s.fadd(v, dv18)), lod)
+    var s_d4 = s.sample_2d_lod(src_tex, s.vec2(s.fadd(u, du31), s.fsub(v, dv18)), lod)
+    var anam_tint = [Float32(0.76), Float32(0.90), Float32(1.24)]
+    var star_tint = [Float32(1.10), Float32(1.00), Float32(0.90)]
+    for ch in range(3):
+        var a1 = s.fadd(s.extract_f(a_l1, ch), s.extract_f(a_r1, ch))
+        var a2 = s.fadd(s.extract_f(a_l2, ch), s.extract_f(a_r2, ch))
+        var anam_c = s.fmul(s.fma(a1, s.float(0.14), s.fmul(a2, s.float(0.06))), s.float(anam_tint[ch]))
+        var st_sum = s.fadd(
+            s.fadd(s.extract_f(s_d1, ch), s.extract_f(s_d2, ch)),
+            s.fadd(s.extract_f(s_d3, ch), s.extract_f(s_d4, ch)),
+        )
+        var star_c = s.fmul(s.fmul(st_sum, s.float(0.065)), s.float(star_tint[ch]))
+        s.store(t_vars[ch], s.fma(s.fadd(anam_c, star_c), glare_str, s.load_f(t_vars[ch])))
+    s.end_if()
+
+    var tent_r = s.load_f(tr)
+    var tent_g = s.load_f(tg)
+    var tent_b = s.load_f(tb)
+    comptime if TO_HDR:
+        var h_off = s.imul(s.iadd(s.imul(dy, dst_w), dx), s.uint(8))
+        var cur_r = s.load_float(b_hdr, h_off)
+        var cur_g = s.load_float(b_hdr, s.iadd(h_off, s.uint(1)))
+        var cur_b = s.load_float(b_hdr, s.iadd(h_off, s.uint(2)))
+        var om_mix = s.fsub(s.float(1.0), b_mix)
+        var out_r = s.select_f(additive_hdr, s.fma(tent_r, b_mix, cur_r), s.fma(tent_r, b_mix, s.fmul(cur_r, om_mix)))
+        var out_g = s.select_f(additive_hdr, s.fma(tent_g, b_mix, cur_g), s.fma(tent_g, b_mix, s.fmul(cur_g, om_mix)))
+        var out_b = s.select_f(additive_hdr, s.fma(tent_b, b_mix, cur_b), s.fma(tent_b, b_mix, s.fmul(cur_b, om_mix)))
+        s.store_float(b_hdr, h_off, out_r)
+        s.store_float(b_hdr, s.iadd(h_off, s.uint(1)), out_g)
+        s.store_float(b_hdr, s.iadd(h_off, s.uint(2)), out_b)
+    else:
+        var ucoord = s.uvec2(dx, dy)
+        var finer = s.image_read(dst_img, ucoord)
+        var fr = s.nmax(s.float(0.0), s.fma(s.extract_f(finer, 0), s.float(0.5), s.fmul(tent_r, s.float(0.5))))
+        var fg = s.nmax(s.float(0.0), s.fma(s.extract_f(finer, 1), s.float(0.5), s.fmul(tent_g, s.float(0.5))))
+        var fb = s.nmax(s.float(0.0), s.fma(s.extract_f(finer, 2), s.float(0.5), s.fmul(tent_b, s.float(0.5))))
+        s.image_write(dst_img, ucoord, s.vec4(fr, fg, fb, s.float(1.0)))
+    return s.finish()
 
 
 # ============================================================================
@@ -1111,13 +1512,13 @@ def eval_display_grade_cpu(rgb: Vec3, saturation: Float32, contrast: Float32) ->
 
 
 def aaa_motion_blur_shader() -> List[UInt32]:
-    """Tile-Max `180°` Rotary-Shutter Camera & Per-Object Motion Blur (`group = 16 x 16`).
-      - `16 x 16` LDS `atomic_umax_workgroup_u32` Tile-Max `< 0.75 px` uniform early-out
+    """Tile-Max `180°` Rotary-Shutter Camera & Per-Object Motion Blur (`group = 8 x 8` = 2 Blackwell warps).
+      - `8 x 8` LDS `atomic_umax_workgroup_u32` Tile-Max `< 0.75 px` uniform early-out
       - 9-Tap Jimenez Soft-Z Bilateral Gather preserving razor-sharp foreground player vehicles!
     Push[0]=out_w, Push[1]=out_h, Push[2]=src_copy_off (in `b_post`, 8 words/px),
     Push[3]=shutter_scale (`0.5` = `180°`), Push[4]=max_blur_px (`24.0`).
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)

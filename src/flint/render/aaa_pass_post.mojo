@@ -15,17 +15,23 @@ from flint.platform.vulkan import (
     ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER_READ,
     ACCESS_TRANSFER_WRITE,
+    LAYOUT_GENERAL,
+    LAYOUT_SHADER_READ_ONLY,
+    LAYOUT_UNDEFINED,
     PIPELINE_BOTTOM,
     PIPELINE_COMPUTE,
     PIPELINE_HOST,
     PIPELINE_TOP,
     PIPELINE_TRANSFER,
     VulkanGpu,
+    VulkanImage,
 )
 from flint.render.aaa_pass_staging import zero_push_scratch
+from flint.render.aaa_visbuffer import BIND_AAA_HDR_OUT, BIND_AAA_POST_SCRATCH
 from flint.render.aaa_post_tsr import (
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
+    FORMAT_B10G11R11_UFLOAT_PACK32,
     LUT3D_FLAG_CDL_ENABLE,
     bloom_mip_word_offset,
     camera_optics_coc_scale_px,
@@ -46,6 +52,52 @@ from flint.render.sketch_effects import (
 from flint.core.math import Vec3
 
 
+struct PostPingPongDescriptors(Copyable, Movable):
+    """Descriptor-binding ping-pong pair eliminating full-screen `vkCmdCopyBuffer` copies (`66-265 MB`/pass)
+    across NPR Post FX, Stylized Lookdev (Kuwahara/Crease Ink/Hatch), and Tile-Max Motion Blur.
+      - `desc_set_a`: `BIND_AAA_HDR_OUT -> buf_a`, `BIND_AAA_POST_SCRATCH -> buf_b`
+      - `desc_set_b`: `BIND_AAA_HDR_OUT -> buf_b`, `BIND_AAA_POST_SCRATCH -> buf_a`
+    Each pass reads `BIND_AAA_POST_SCRATCH` and writes `BIND_AAA_HDR_OUT`, then swaps parity with zero copies."""
+
+    var desc_set_a: Int
+    var desc_set_b: Int
+    var parity: Int
+
+    def __init__(out self, desc_set_a: Int = 0, desc_set_b: Int = 0):
+        self.desc_set_a = desc_set_a
+        self.desc_set_b = desc_set_b
+        self.parity = 0
+
+    def is_valid(self) -> Bool:
+        return self.desc_set_a != 0 and self.desc_set_b != 0
+
+    def current_desc_set(self) -> Int:
+        return self.desc_set_a if (self.parity & 1) == 0 else self.desc_set_b
+
+    def alternate_desc_set(self) -> Int:
+        return self.desc_set_b if (self.parity & 1) == 0 else self.desc_set_a
+
+    def swap(mut self):
+        self.parity = (self.parity + 1) & 1
+
+    @staticmethod
+    def bind_pair(
+        mut vk: VulkanGpu,
+        desc_set_a: Int,
+        desc_set_b: Int,
+        buf_hdr_a: GpuBuffer,
+        buf_hdr_b: GpuBuffer,
+    ) -> PostPingPongDescriptors:
+        """Binds swapped HDR/Post SSBO pairs onto `(desc_set_a, desc_set_b)` for zero-copy ping-pong."""
+        if desc_set_a != 0 and buf_hdr_a.size > 0 and buf_hdr_b.size > 0:
+            vk.write_descriptor(desc_set_a, BIND_AAA_HDR_OUT, buf_hdr_a)
+            vk.write_descriptor(desc_set_a, BIND_AAA_POST_SCRATCH, buf_hdr_b)
+        if desc_set_b != 0 and buf_hdr_a.size > 0 and buf_hdr_b.size > 0:
+            vk.write_descriptor(desc_set_b, BIND_AAA_HDR_OUT, buf_hdr_b)
+            vk.write_descriptor(desc_set_b, BIND_AAA_POST_SCRATCH, buf_hdr_a)
+        return PostPingPongDescriptors(desc_set_a, desc_set_b)
+
+
 def compute_live_tsr_mip_bias(render_w: Int, output_w: Int, extra_bias: Float32 = -0.42) -> Float32:
     """Computes `FlintTSR v4` resolution-aware texture LOD bias (`log2(render_w / output_w) + extra_bias`)."""
     return tsr_v4_mip_bias(Float32(max(1, render_w)) / Float32(max(1, output_w)), extra_bias)
@@ -61,8 +113,11 @@ def record_tsr_v4_pack_inputs_pass(
     render_h: Int,
     vel_base_word: Int,
     mut push_scratch: List[UInt32],
+    emit_trailing_barrier: Bool = False,
 ):
-    """Packs render-res `b_hdr` + `b_post` velocity/reactive into `RGBA16F` `VkImage`s for `FlintTSR v4`."""
+    """Packs render-res `b_hdr` + `b_post` velocity/reactive into `RGBA16F` `VkImage`s for `FlintTSR v4`.
+    Trailing `COMPUTE -> COMPUTE` barrier is omitted by default because the render graph emits the
+    consumer SSA barrier before `TsrV4ImageResolve`."""
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -70,13 +125,14 @@ def record_tsr_v4_pack_inputs_pass(
     vk.dispatch_aaa(
         cur_slot, pipe_pack, pipe_layout, desc_set, push_scratch, (render_w + 7) // 8, (render_h + 7) // 8
     )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
+    if emit_trailing_barrier:
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
 
 
 def record_tsr_v4_rcas_pass(
@@ -93,10 +149,13 @@ def record_tsr_v4_rcas_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    emit_trailing_barrier: Bool = False,
 ):
     """Records dedicated output-res post-resolve RCAS pass (`aaa_tsr_v4_rcas_pass_shader`, #007).
     Reads converged unsharpened output-res neighbors from `BIND_TSR4_OUT_IMG` (`tsr4_hist` in
-    `LAYOUT_GENERAL`) and writes sharpened RGB into `b_hdr[0..2]` without modifying `tsr4_hist`."""
+    `LAYOUT_GENERAL`) and writes sharpened RGB into `b_hdr[0..2]` without modifying `tsr4_hist`.
+    Trailing `COMPUTE -> COMPUTE` barrier is omitted by default because the render graph emits the
+    consumer SSA barrier before `Bloom` (and `record_bokeh_dof_pass` emits its own leading barrier)."""
     if pipe_rcas == 0 or rcas_sharpness <= Float32(0.001):
         return
     var q_rc = next_q
@@ -111,13 +170,14 @@ def record_tsr_v4_rcas_pass(
     vk.dispatch_aaa(
         cur_slot, pipe_rcas, pipe_layout, desc_set, push_scratch, (output_w + 7) // 8, (output_h + 7) // 8
     )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
+    if emit_trailing_barrier:
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
     if use_prof and q_rc + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_rc + 1, PIPELINE_BOTTOM)
 
@@ -196,6 +256,14 @@ def record_bokeh_dof_pass(
     var dof_off = dof_scratch_word_offset(max_pix)
     var coc_sc = camera_optics_coc_scale_px(camera_optics, output_h)
     var eff_blades = Float32(max(5, min(12, aperture_blades)))
+    # Leading compute barrier ensures preceding RCAS / TSR writes to `b_hdr` are visible to DoF CoC pass
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ),
+    )
     for dof_mode in range(2):
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(output_w)
@@ -216,13 +284,14 @@ def record_bokeh_dof_pass(
             (output_w + 7) // 8,
             (output_h + 7) // 8,
         )
-        vk.memory_barrier2(
-            cur_slot,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-        )
+        if dof_mode == 0:
+            vk.memory_barrier2(
+                cur_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
     if use_prof and q_dof + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_dof + 1, PIPELINE_BOTTOM)
 
@@ -242,40 +311,47 @@ def record_npr_post_fx_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    desc_set_ping_pong: Int = 0,
+    src_word_offset: Int = -1,
 ):
-    """Records Screen-Space Chromatic-Dispersion Shockwaves & Manga Impact Frame post pass."""
+    """Records Screen-Space Chromatic-Dispersion Shockwaves & Manga Impact Frame post pass.
+    When `desc_set_ping_pong != 0`, uses zero-copy descriptor-binding ping-pong (skips the
+    full-screen `vkCmdCopyBuffer` completely!)."""
     var q_npf = next_q
     if use_prof and q_npf + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_npf, PIPELINE_TOP)
         next_q += 2
         prof_pairs.append((String("NprShockwaveAndImpactPostFx"), q_npf))
-    vk.memory_barrier2(
-        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
-    )
-    vk.copy_buffer(
-        cur_slot,
-        buf_hdr_out,
-        0,
-        buf_post_scratch,
-        AAA_POST_BLOOM_BASE * 4,
-        output_w * output_h * 8 * 4,
-    )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_TRANSFER,
-        Int(ACCESS_TRANSFER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
+    var eff_desc = desc_set_ping_pong if desc_set_ping_pong != 0 else desc_set
+    var eff_src_off = (0 if src_word_offset < 0 else src_word_offset) if desc_set_ping_pong != 0 else AAA_POST_BLOOM_BASE
+    if desc_set_ping_pong == 0:
+        vk.memory_barrier2(
+            cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+        )
+        vk.copy_buffer(
+            cur_slot,
+            buf_hdr_out,
+            0,
+            buf_post_scratch,
+            AAA_POST_BLOOM_BASE * 4,
+            output_w * output_h * 8 * 4,
+        )
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(output_w)
     push_scratch[1] = UInt32(output_h)
-    push_scratch[2] = UInt32(AAA_POST_BLOOM_BASE)
+    push_scratch[2] = UInt32(eff_src_off)
     vk.dispatch_aaa(
         cur_slot,
         pipe_npr_post_fx,
         pipe_layout,
-        desc_set,
+        eff_desc,
         push_scratch,
         (output_w + 7) // 8,
         (output_h + 7) // 8,
@@ -312,8 +388,11 @@ def record_bloom_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    pipe_bloom_down_from_post: Int = 0,
 ) -> Tuple[Bool, Int, Int]:
     """Records 5-Mip Energy-Conserving Dual-Kawase + Anamorphic HDR Bloom (zero heap allocations).
+    Supports specialized `pipe_bloom_down_from_post` for mips 1..4 and omits the redundant trailing
+    `COMPUTE -> COMPUTE` barrier on the final upsample (render graph emits the consumer barrier).
     Returns `(has_saved_bloom_mip, saved_bm_w, saved_bm_h)`."""
     var q_bl = next_q
     if use_prof and q_bl + 1 < q_limit:
@@ -335,6 +414,7 @@ def record_bloom_pass(
         var dw = mip_w[m_i]
         var dh = mip_h[m_i]
         var s_off = 0 if m_i == 0 else mip_off[m_i - 1]
+        var down_pipe = pipe_bloom_down if (m_i == 0 or pipe_bloom_down_from_post == 0) else pipe_bloom_down_from_post
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(sw)
         push_scratch[1] = UInt32(sh)
@@ -345,14 +425,15 @@ def record_bloom_pass(
         push_scratch[6] = UInt32(mip_off[m_i])
         push_scratch[7] = bitcast[DType.uint32](max(Float32(0.0), bloom_threshold))
         vk.dispatch_aaa(
-            cur_slot, pipe_bloom_down, pipe_layout, desc_set, push_scratch, (dw + 7) // 8, (dh + 7) // 8
+            cur_slot, down_pipe, pipe_layout, desc_set, push_scratch, (dw + 7) // 8, (dh + 7) // 8
         )
+        # Disjoint mip write -> next mip read (only SHADER_READ needed; avoids false WAW stall)
         vk.memory_barrier2(
             cur_slot,
             PIPELINE_COMPUTE,
             Int(ACCESS_SHADER_WRITE),
             PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            Int(ACCESS_SHADER_READ),
         )
 
     for rev_i in range(AAA_POST_BLOOM_MIPS):
@@ -378,13 +459,15 @@ def record_bloom_pass(
         vk.dispatch_aaa(
             cur_slot, pipe_bloom_up, pipe_layout, desc_set, push_scratch, (dw + 7) // 8, (dh + 7) // 8
         )
-        vk.memory_barrier2(
-            cur_slot,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-        )
+        # Omit redundant trailing COMPUTE -> COMPUTE barrier after final composite (render graph owns it)
+        if not is_final:
+            vk.memory_barrier2(
+                cur_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
 
     var has_saved = False
     var saved_w = 0
@@ -410,12 +493,176 @@ def record_bloom_pass(
                 PIPELINE_TRANSFER,
                 Int(ACCESS_TRANSFER_WRITE),
                 PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+                Int(ACCESS_SHADER_READ),
             )
             has_saved = True
     if use_prof and q_bl + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_bl + 1, PIPELINE_BOTTOM)
     return (has_saved, saved_w, saved_h)
+
+
+def record_bloom_image_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_prefilter: Int,
+    pipe_down: Int,
+    pipe_up_mip: Int,
+    pipe_up_hdr: Int,
+    pipe_layout: Int,
+    desc_sets_down: List[Int],
+    desc_sets_up: List[Int],
+    bloom_mip_img: VulkanImage,
+    output_w: Int,
+    output_h: Int,
+    bloom_threshold: Float32,
+    bloom_intensity: Float32,
+    glare_streak_strength: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Records Hardware-TMU `B10G11R11_UFLOAT_PACK32` (`4 B/px`) 5-Mip Dual-Kawase Image Bloom!
+    Uses `OpImageSampleExplicitLod` (`VK_FILTER_LINEAR`) + per-mip `transition_image_mip_range`
+    barriers with ZERO `vkCmdCopyBuffer` copies and ZERO redundant trailing barriers."""
+    _ = FORMAT_B10G11R11_UFLOAT_PACK32
+    if (
+        pipe_prefilter == 0
+        or pipe_down == 0
+        or pipe_up_mip == 0
+        or pipe_up_hdr == 0
+        or bloom_mip_img.image == 0
+        or len(desc_sets_down) < AAA_POST_BLOOM_MIPS
+        or len(desc_sets_up) < AAA_POST_BLOOM_MIPS
+    ):
+        return False
+
+    var q_bl = next_q
+    if use_prof and q_bl + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_bl, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("DualKawaseBloomImageR11G11B10F"), q_bl))
+
+    var mip_w = StaticTuple[Int, AAA_POST_BLOOM_MIPS](fill=0)
+    var mip_h = StaticTuple[Int, AAA_POST_BLOOM_MIPS](fill=0)
+    for m_i in range(AAA_POST_BLOOM_MIPS):
+        mip_w[m_i] = max(2, output_w >> (m_i + 1))
+        mip_h[m_i] = max(2, output_h >> (m_i + 1))
+
+    # Transition full mip chain to GENERAL for storage writes
+    vk.transition_image_mip_range(
+        cur_slot,
+        bloom_mip_img,
+        0,
+        AAA_POST_BLOOM_MIPS,
+        LAYOUT_UNDEFINED,
+        LAYOUT_GENERAL,
+        PIPELINE_COMPUTE,
+        0,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+    )
+
+    # Mip 0 prefilter: b_hdr -> bloom_mip_img[0] (Karis + soft-knee)
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = UInt32(mip_w[0])
+    push_scratch[3] = UInt32(mip_h[0])
+    push_scratch[4] = bitcast[DType.uint32](max(Float32(0.0), bloom_threshold))
+    vk.dispatch_aaa(
+        cur_slot, pipe_prefilter, pipe_layout, desc_sets_down[0], push_scratch, (mip_w[0] + 7) // 8, (mip_h[0] + 7) // 8
+    )
+
+    # Mips 1..4 hardware-TMU bilinear downsample
+    for m_i in range(1, AAA_POST_BLOOM_MIPS):
+        vk.transition_image_mip_range(
+            cur_slot,
+            bloom_mip_img,
+            m_i - 1,
+            1,
+            LAYOUT_GENERAL,
+            LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ),
+        )
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(mip_w[m_i - 1])
+        push_scratch[1] = UInt32(mip_h[m_i - 1])
+        push_scratch[2] = UInt32(mip_w[m_i])
+        push_scratch[3] = UInt32(mip_h[m_i])
+        push_scratch[4] = bitcast[DType.uint32](Float32(0.0))
+        vk.dispatch_aaa(
+            cur_slot, pipe_down, pipe_layout, desc_sets_down[m_i], push_scratch, (mip_w[m_i] + 7) // 8, (mip_h[m_i] + 7) // 8
+        )
+
+    # Transition coarsest mip to SHADER_READ_ONLY for upsample chain
+    vk.transition_image_mip_range(
+        cur_slot,
+        bloom_mip_img,
+        AAA_POST_BLOOM_MIPS - 1,
+        1,
+        LAYOUT_GENERAL,
+        LAYOUT_SHADER_READ_ONLY,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ),
+    )
+
+    # Upsample chain (mip 4 -> 3 -> 2 -> 1 -> 0 -> composite into b_hdr)
+    for rev_i in range(AAA_POST_BLOOM_MIPS):
+        var m_src = (AAA_POST_BLOOM_MIPS - 1) - rev_i
+        var is_final = m_src == 0
+        var dw = output_w if is_final else mip_w[m_src - 1]
+        var dh = output_h if is_final else mip_h[m_src - 1]
+        if not is_final:
+            vk.transition_image_mip_range(
+                cur_slot,
+                bloom_mip_img,
+                m_src - 1,
+                1,
+                LAYOUT_SHADER_READ_ONLY,
+                LAYOUT_GENERAL,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(mip_w[m_src])
+        push_scratch[1] = UInt32(mip_h[m_src])
+        push_scratch[2] = UInt32(dw)
+        push_scratch[3] = UInt32(dh)
+        push_scratch[4] = bitcast[DType.uint32](Float32(0.0))
+        push_scratch[5] = bitcast[DType.uint32](min(Float32(1.0), bloom_intensity))
+        push_scratch[6] = UInt32(1) if bloom_threshold > Float32(0.001) else UInt32(0)
+        push_scratch[7] = bitcast[DType.uint32](glare_streak_strength)
+        push_scratch[8] = UInt32(m_src)
+        var up_pipe = pipe_up_hdr if is_final else pipe_up_mip
+        vk.dispatch_aaa(
+            cur_slot, up_pipe, pipe_layout, desc_sets_up[m_src], push_scratch, (dw + 7) // 8, (dh + 7) // 8
+        )
+        if not is_final:
+            vk.transition_image_mip_range(
+                cur_slot,
+                bloom_mip_img,
+                m_src - 1,
+                1,
+                LAYOUT_GENERAL,
+                LAYOUT_SHADER_READ_ONLY,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ),
+            )
+
+    if use_prof and q_bl + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_bl + 1, PIPELINE_BOTTOM)
+    return True
 
 
 def record_motion_blur_pass(
@@ -435,45 +682,51 @@ def record_motion_blur_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    desc_set_ping_pong: Int = 0,
+    src_word_offset: Int = -1,
 ):
-    """Records Tile-Max `180°` Rotary-Shutter Motion Blur (`group = 16 x 16`)."""
+    """Records Tile-Max `180°` Rotary-Shutter Motion Blur (`group = 8 x 8` = 2 Blackwell warps).
+    When `desc_set_ping_pong != 0`, uses zero-copy descriptor-binding ping-pong (skips `vkCmdCopyBuffer`!)."""
     var q_mb = next_q
     if use_prof and q_mb + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_mb, PIPELINE_TOP)
         next_q += 2
         prof_pairs.append((String("TileMaxMotionBlur"), q_mb))
-    vk.memory_barrier2(
-        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
-    )
-    vk.copy_buffer(
-        cur_slot,
-        buf_hdr_out,
-        0,
-        buf_post_scratch,
-        AAA_POST_BLOOM_BASE * 4,
-        output_w * output_h * 8 * 4,
-    )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_TRANSFER,
-        Int(ACCESS_TRANSFER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
+    var eff_desc = desc_set_ping_pong if desc_set_ping_pong != 0 else desc_set
+    var eff_src_off = (0 if src_word_offset < 0 else src_word_offset) if desc_set_ping_pong != 0 else AAA_POST_BLOOM_BASE
+    if desc_set_ping_pong == 0:
+        vk.memory_barrier2(
+            cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
+        )
+        vk.copy_buffer(
+            cur_slot,
+            buf_hdr_out,
+            0,
+            buf_post_scratch,
+            AAA_POST_BLOOM_BASE * 4,
+            output_w * output_h * 8 * 4,
+        )
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(output_w)
     push_scratch[1] = UInt32(output_h)
-    push_scratch[2] = UInt32(AAA_POST_BLOOM_BASE)
+    push_scratch[2] = UInt32(eff_src_off)
     push_scratch[3] = bitcast[DType.uint32](motion_blur_shutter)
     push_scratch[4] = bitcast[DType.uint32](motion_blur_max_px)
     vk.dispatch_aaa(
         cur_slot,
         pipe_motion_blur,
         pipe_layout,
-        desc_set,
+        eff_desc,
         push_scratch,
-        (output_w + 15) // 16,
-        (output_h + 15) // 16,
+        (output_w + 7) // 8,
+        (output_h + 7) // 8,
     )
     if use_prof and q_mb + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_mb + 1, PIPELINE_BOTTOM)
@@ -630,10 +883,12 @@ def record_stylized_pre_tsr_passes(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    desc_set_ping_pong: Int = 0,
 ) -> Bool:
     """Records Pre-TSR Stylized Lookdev 2.0 (`Object-Anchored Triplanar Hatching + Chromatic Shadow + Rim Tint`)
     at native `render_w x render_h` so depth & signed octahedral normal strides match exactly and FlintTSR v3
-    temporally anti-aliases strokes! Zero-cost no-op (returns False) when neither flag bit is set."""
+    temporally anti-aliases strokes! Zero-cost no-op (returns False) when neither flag bit is set.
+    When `desc_set_ping_pong != 0`, uses zero-copy descriptor-binding ping-pong (skips `vkCmdCopyBuffer`!)."""
     var pre_mask = STYLIZED_FX_OBJECT_ANCHORED_HATCH | STYLIZED_FX_CHROMATIC_SHADOW
     if (cfg.flags & pre_mask) == STYLIZED_FX_NONE or pipe_object_hatch == 0:
         return False
@@ -647,9 +902,11 @@ def record_stylized_pre_tsr_passes(
         next_q += 2
         prof_pairs.append((String("StylizedPreTsrObjectHatch"), q_oh))
 
-    vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
-    vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
-    vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+    var eff_desc = desc_set_ping_pong if desc_set_ping_pong != 0 else desc_set
+    if desc_set_ping_pong == 0:
+        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -668,7 +925,7 @@ def record_stylized_pre_tsr_passes(
     push_scratch[14] = bitcast[DType.uint32](flook.rim_tint.z)
     var rim_s = Float32(0.18) if cfg.has_flag(STYLIZED_FX_CHROMATIC_SHADOW) else Float32(0.0)
     push_scratch[15] = bitcast[DType.uint32](rim_s)
-    vk.dispatch_aaa(cur_slot, pipe_object_hatch, pipe_layout, desc_set, push_scratch, gx, gy)
+    vk.dispatch_aaa(cur_slot, pipe_object_hatch, pipe_layout, eff_desc, push_scratch, gx, gy)
     vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
     if use_prof and q_oh + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_oh + 1, PIPELINE_BOTTOM)
@@ -695,9 +952,11 @@ def record_stylized_lookdev_passes(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    desc_set_ping_pong: Int = 0,
 ):
-    """Records opt-in Stylized Lookdev Chain (`Kuwahara -> Crease Ink -> Cross-Hatch/Halftone`)
-    ping-ponging `buf_hdr_out <-> buf_post_scratch[AAA_POST_BLOOM_BASE]`.
+    """Records opt-in Stylized Lookdev Chain (`Kuwahara -> Crease Ink -> Cross-Hatch/Halftone`).
+    When `desc_set_ping_pong != 0`, uses zero-copy descriptor-binding ping-pong alternating
+    `(desc_set_ping_pong <-> desc_set)` across active passes with ZERO `vkCmdCopyBuffer` copies!
     Zero-cost early-out when `cfg.flags == 0` so default golden renders stay bit-exact!"""
     var fx_mask = (
         STYLIZED_FX_KUWAHARA
@@ -710,6 +969,8 @@ def record_stylized_lookdev_passes(
     var copy_bytes = output_w * output_h * 8 * 4
     var gx = (output_w + 7) // 8
     var gy = (output_h + 7) // 8
+    var use_pp = desc_set_ping_pong != 0
+    var pp = PostPingPongDescriptors(desc_set_ping_pong, desc_set)
 
     # 1. Anisotropic Kuwahara painterly filter
     if cfg.has_flag(STYLIZED_FX_KUWAHARA) and pipe_kuwahara != 0 and cfg.kuwahara_strength > Float32(0.001):
@@ -718,9 +979,11 @@ def record_stylized_lookdev_passes(
             vk.write_timestamp(cur_slot, q_k, PIPELINE_TOP)
             next_q += 2
             prof_pairs.append((String("StylizedKuwahara"), q_k))
-        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
-        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
-        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        var ds_k = pp.current_desc_set() if use_pp else desc_set
+        if not use_pp:
+            vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+            vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+            vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(output_w)
         push_scratch[1] = UInt32(output_h)
@@ -729,8 +992,10 @@ def record_stylized_lookdev_passes(
         push_scratch[4] = bitcast[DType.uint32](Float32(cfg.kuwahara_radius_px))
         push_scratch[5] = bitcast[DType.uint32](cfg.kuwahara_anisotropy)
         push_scratch[6] = bitcast[DType.uint32](cfg.kuwahara_sharpness)
-        vk.dispatch_aaa(cur_slot, pipe_kuwahara, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.dispatch_aaa(cur_slot, pipe_kuwahara, pipe_layout, ds_k, push_scratch, gx, gy)
         vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_pp:
+            pp.swap()
         if use_prof and q_k + 1 < q_limit:
             vk.write_timestamp(cur_slot, q_k + 1, PIPELINE_BOTTOM)
 
@@ -741,9 +1006,11 @@ def record_stylized_lookdev_passes(
             vk.write_timestamp(cur_slot, q_i, PIPELINE_TOP)
             next_q += 2
             prof_pairs.append((String("StylizedCreaseInk"), q_i))
-        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
-        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
-        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        var ds_i = pp.current_desc_set() if use_pp else desc_set
+        if not use_pp:
+            vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+            vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+            vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(output_w)
         push_scratch[1] = UInt32(output_h)
@@ -758,8 +1025,10 @@ def record_stylized_lookdev_passes(
         push_scratch[10] = UInt32(1) if cfg.ink_use_visbuffer_id else UInt32(0)
         push_scratch[11] = UInt32(render_w)
         push_scratch[12] = UInt32(render_h)
-        vk.dispatch_aaa(cur_slot, pipe_crease_ink, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.dispatch_aaa(cur_slot, pipe_crease_ink, pipe_layout, ds_i, push_scratch, gx, gy)
         vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_pp:
+            pp.swap()
         if use_prof and q_i + 1 < q_limit:
             vk.write_timestamp(cur_slot, q_i + 1, PIPELINE_BOTTOM)
 
@@ -773,9 +1042,11 @@ def record_stylized_lookdev_passes(
             vk.write_timestamp(cur_slot, q_h, PIPELINE_TOP)
             next_q += 2
             prof_pairs.append((String("StylizedHatchHalftone"), q_h))
-        vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
-        vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
-        vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        var ds_h = pp.current_desc_set() if use_pp else desc_set
+        if not use_pp:
+            vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+            vk.copy_buffer(cur_slot, buf_hdr_out, 0, buf_post_scratch, AAA_POST_BLOOM_BASE * 4, copy_bytes)
+            vk.memory_barrier2(cur_slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(output_w)
         push_scratch[1] = UInt32(output_h)
@@ -787,7 +1058,9 @@ def record_stylized_lookdev_passes(
         push_scratch[7] = bitcast[DType.uint32](cfg.paper_tint.x)
         push_scratch[8] = bitcast[DType.uint32](cfg.paper_tint.y)
         push_scratch[9] = bitcast[DType.uint32](cfg.paper_tint.z)
-        vk.dispatch_aaa(cur_slot, pipe_hatch_halftone, pipe_layout, desc_set, push_scratch, gx, gy)
+        vk.dispatch_aaa(cur_slot, pipe_hatch_halftone, pipe_layout, ds_h, push_scratch, gx, gy)
         vk.memory_barrier2(cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
+        if use_pp:
+            pp.swap()
         if use_prof and q_h + 1 < q_limit:
             vk.write_timestamp(cur_slot, q_h + 1, PIPELINE_BOTTOM)

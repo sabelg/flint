@@ -6,6 +6,7 @@ from std.math import cos, exp, max, min, sin, sqrt
 from flint.core.math import Vec2, Vec3
 from flint.core.transform import Mat4
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.shader_dsl import BufferRef, GpuBool, GpuF32, GpuU32, ShaderDsl
 from flint.render.aaa_visbuffer import (
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
@@ -1403,13 +1404,27 @@ def svgf_temporal_reproject_shader() -> List[UInt32]:
     return dsl.finish()
 
 
-def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt32]:
-    """`SVGF` Edge-Stopping `À-Trous` Wavelet Denoiser authored strictly in `ShaderDsl(ir_only=True)`
-    with depth-gradient (`z_slope`) edge-stopping and `[ENABLE_EDGE_STOP: Bool]` specialization (#010)."""
+@always_inline
+def _emit_svgf_atrous_body[
+    ENABLE_EDGE_STOP: Bool,
+    FROM_HIST: Bool,
+    STEP1_LDS: Bool,
+](
+    mut dsl: ShaderDsl,
+    b_hdr: BufferRef[8],
+    b_hist: BufferRef[8],
+    b_post: BufferRef[1],
+    px: GpuU32,
+    py: GpuU32,
+    w_u: GpuU32,
+    h_u: GpuU32,
+    step_u: GpuU32,
+    sigma_luma: GpuF32,
+    remodulate: GpuBool,
+    scratch_base: GpuU32,
+):
     from flint.render.shader_dsl import (
-        GpuF32,
         GpuVec3,
-        ShaderDsl,
         abs_f,
         clamp_f,
         dot,
@@ -1419,37 +1434,259 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         min_f,
         min_u,
         normalize,
-        pow_f,
         select_f,
         select_u,
-        select_vec3,
         sqrt_f,
     )
 
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
-    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
-    var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
-    var b_post = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
-
-    var px = dsl.global_id_x()
-    var py = dsl.global_id_y()
-    var w_u = dsl.push_u32(0)
-    var h_u = dsl.push_u32(1)
-    var step_u = dsl.push_u32(2)
-    var from_hist = dsl.push_u32(3).ne(0)
-    var sigma_luma = dsl.push_f32(4)
-    var remodulate = dsl.push_u32(5).ne(0)
-    var scratch_base = dsl.push_u32(6)
-    dsl.return_if(px.ge(w_u) | py.ge(h_u))
-
+    comptime LDS_STRIDE: Int = 100
+    comptime LDS_PLANES: Int = 7 if ENABLE_EDGE_STOP else 5
+    var c_rgb: GpuVec3
+    var cz: GpuF32
+    var c_var_center: GpuF32
+    var cvv: GpuF32
+    var packed_x: GpuF32
+    var packed_y: GpuF32
     var pix_idx = py * w_u + px
     var c_base = b_hdr.base_word(pix_idx)
     var h_c_base = scratch_base + c_base
-    var c_rgb = select_vec3(from_hist, b_hist.load_vec3(h_c_base), b_hdr.load_vec3(c_base))
-    var cz = select_f(from_hist, b_hist.load_f32(h_c_base + 3), b_hdr.load_f32(c_base + 3))
-    var cvv = select_f(from_hist, b_hist.load_f32(h_c_base + 5), b_hdr.load_f32(c_base + 5))
-    var packed_x = select_f(from_hist, b_hist.load_f32(h_c_base + 6), b_hdr.load_f32(c_base + 6))
-    var packed_y = select_f(from_hist, b_hist.load_f32(h_c_base + 7), b_hdr.load_f32(c_base + 7))
+    var luma_weights = dsl.vec3_const(0.2126, 0.7152, 0.0722)
+
+    comptime if STEP1_LDS:
+        # Cooperative 10x10 LDS halo load for 8x8 workgroup (all 64 threads hit workgroup_barrier uniformly!)
+        var lds_tile = dsl.shared_array_f32[LDS_PLANES * LDS_STRIDE]()
+        var lx = px & UInt32(7)
+        var ly = py & UInt32(7)
+        var ltid = (ly << UInt32(3)) | lx
+        var tile_x0 = px - lx
+        var tile_y0 = py - ly
+        var w_max = select_u(w_u.ge(UInt32(1)), w_u - UInt32(1), dsl.u32(0))
+        var h_max = select_u(h_u.ge(UInt32(1)), h_u - UInt32(1), dsl.u32(0))
+
+        # First 64 halo texels (slots 0..63)
+        var tx0 = ltid % UInt32(10)
+        var ty0 = ltid // UInt32(10)
+        var gx0 = select_u((tile_x0 + tx0).ge(UInt32(1)), min_u(w_max, (tile_x0 + tx0) - UInt32(1)), dsl.u32(0))
+        var gy0 = select_u((tile_y0 + ty0).ge(UInt32(1)), min_u(h_max, (tile_y0 + ty0) - UInt32(1)), dsl.u32(0))
+        var sb0 = (scratch_base + b_hdr.base_word(gy0 * w_u + gx0)) if FROM_HIST else b_hdr.base_word(gy0 * w_u + gx0)
+        comptime if FROM_HIST:
+            var rgb0 = b_hist.load_vec3(sb0)
+            lds_tile.store(ltid, rgb0.x())
+            lds_tile.store(ltid + UInt32(100), rgb0.y())
+            lds_tile.store(ltid + UInt32(200), rgb0.z())
+            lds_tile.store(ltid + UInt32(300), b_hist.load_f32(sb0 + UInt32(3)))
+            lds_tile.store(ltid + UInt32(400), b_hist.load_f32(sb0 + UInt32(4)))
+            comptime if ENABLE_EDGE_STOP:
+                lds_tile.store(ltid + UInt32(500), b_hist.load_f32(sb0 + UInt32(6)))
+                lds_tile.store(ltid + UInt32(600), b_hist.load_f32(sb0 + UInt32(7)))
+        else:
+            var rgb0 = b_hdr.load_vec3(sb0)
+            lds_tile.store(ltid, rgb0.x())
+            lds_tile.store(ltid + UInt32(100), rgb0.y())
+            lds_tile.store(ltid + UInt32(200), rgb0.z())
+            lds_tile.store(ltid + UInt32(300), b_hdr.load_f32(sb0 + UInt32(3)))
+            lds_tile.store(ltid + UInt32(400), b_hdr.load_f32(sb0 + UInt32(4)))
+            comptime if ENABLE_EDGE_STOP:
+                lds_tile.store(ltid + UInt32(500), b_hdr.load_f32(sb0 + UInt32(6)))
+                lds_tile.store(ltid + UInt32(600), b_hdr.load_f32(sb0 + UInt32(7)))
+
+        # Remaining 36 halo texels (slots 64..99)
+        dsl.if_then(ltid.lt(UInt32(36)))
+        var slot1 = ltid + UInt32(64)
+        var tx1 = slot1 % UInt32(10)
+        var ty1 = slot1 // UInt32(10)
+        var gx1 = select_u((tile_x0 + tx1).ge(UInt32(1)), min_u(w_max, (tile_x0 + tx1) - UInt32(1)), dsl.u32(0))
+        var gy1 = select_u((tile_y0 + ty1).ge(UInt32(1)), min_u(h_max, (tile_y0 + ty1) - UInt32(1)), dsl.u32(0))
+        var sb1 = (scratch_base + b_hdr.base_word(gy1 * w_u + gx1)) if FROM_HIST else b_hdr.base_word(gy1 * w_u + gx1)
+        comptime if FROM_HIST:
+            var rgb1 = b_hist.load_vec3(sb1)
+            lds_tile.store(slot1, rgb1.x())
+            lds_tile.store(slot1 + UInt32(100), rgb1.y())
+            lds_tile.store(slot1 + UInt32(200), rgb1.z())
+            lds_tile.store(slot1 + UInt32(300), b_hist.load_f32(sb1 + UInt32(3)))
+            lds_tile.store(slot1 + UInt32(400), b_hist.load_f32(sb1 + UInt32(4)))
+            comptime if ENABLE_EDGE_STOP:
+                lds_tile.store(slot1 + UInt32(500), b_hist.load_f32(sb1 + UInt32(6)))
+                lds_tile.store(slot1 + UInt32(600), b_hist.load_f32(sb1 + UInt32(7)))
+        else:
+            var rgb1 = b_hdr.load_vec3(sb1)
+            lds_tile.store(slot1, rgb1.x())
+            lds_tile.store(slot1 + UInt32(100), rgb1.y())
+            lds_tile.store(slot1 + UInt32(200), rgb1.z())
+            lds_tile.store(slot1 + UInt32(300), b_hdr.load_f32(sb1 + UInt32(3)))
+            lds_tile.store(slot1 + UInt32(400), b_hdr.load_f32(sb1 + UInt32(4)))
+            comptime if ENABLE_EDGE_STOP:
+                lds_tile.store(slot1 + UInt32(500), b_hdr.load_f32(sb1 + UInt32(6)))
+                lds_tile.store(slot1 + UInt32(600), b_hdr.load_f32(sb1 + UInt32(7)))
+        dsl.end_if()
+        dsl.workgroup_barrier()
+        dsl.return_if(px.ge(w_u) | py.ge(h_u))
+
+        var c_slot = (ly + UInt32(1)) * UInt32(10) + (lx + UInt32(1))
+        c_rgb = GpuVec3(lds_tile.load(c_slot), lds_tile.load(c_slot + UInt32(100)), lds_tile.load(c_slot + UInt32(200)))
+        cz = lds_tile.load(c_slot + UInt32(300))
+        c_var_center = lds_tile.load(c_slot + UInt32(400))
+        comptime if FROM_HIST:
+            cvv = b_hist.load_f32(h_c_base + UInt32(5))
+        else:
+            cvv = b_hdr.load_f32(c_base + UInt32(5))
+        comptime if ENABLE_EDGE_STOP:
+            packed_x = lds_tile.load(c_slot + UInt32(500))
+            packed_y = lds_tile.load(c_slot + UInt32(600))
+        else:
+            comptime if FROM_HIST:
+                packed_x = b_hist.load_f32(h_c_base + UInt32(6))
+                packed_y = b_hist.load_f32(h_c_base + UInt32(7))
+            else:
+                packed_x = b_hdr.load_f32(c_base + UInt32(6))
+                packed_y = b_hdr.load_f32(c_base + UInt32(7))
+
+        var cnx = clamp_f(packed_x * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+        var cny = clamp_f(packed_y * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+        var c_oz = dsl.f32(1.0) - abs_f(cnx) - abs_f(cny)
+        var c_neg = c_oz.lt(0.0)
+        var c_sx = select_f(cnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+        var c_sy = select_f(cny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+        var c_nrm = normalize(
+            GpuVec3(
+                select_f(c_neg, (dsl.f32(1.0) - abs_f(cny)) * c_sx, cnx),
+                select_f(c_neg, (dsl.f32(1.0) - abs_f(cnx)) * c_sy, cny),
+                c_oz,
+            )
+        )
+        var c_luma = dot(c_rgb, luma_weights)
+
+        var sum_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
+        var sum_var = dsl.var_f32_const(0.0)
+        var sum_w = dsl.var_f32_const(0.0)
+
+        dsl.if_then(cz.gt(1e5))
+        sum_rgb.set(c_rgb)
+        sum_var.set(c_var_center)
+        sum_w.set(dsl.f32(1.0))
+        dsl.else_branch()
+
+        var z_slope = dsl.f32(0.0)
+        comptime if ENABLE_EDGE_STOP:
+            var zl = lds_tile.load(UInt32(300) + (ly + UInt32(1)) * UInt32(10) + lx)
+            var zr = lds_tile.load(UInt32(300) + (ly + UInt32(1)) * UInt32(10) + (lx + UInt32(2)))
+            var zu = lds_tile.load(UInt32(300) + ly * UInt32(10) + (lx + UInt32(1)))
+            var zd = lds_tile.load(UInt32(300) + (ly + UInt32(2)) * UInt32(10) + (lx + UInt32(1)))
+            var dz_dx = min_f(abs_f(cz - zl), abs_f(zr - cz))
+            var dz_dy = min_f(abs_f(cz - zu), abs_f(zd - cz))
+            z_slope = max_f(dz_dx, dz_dy)
+        var z_tol = max_f(max_f(cz * Float32(0.08), Float32(0.05)), fma_f(z_slope, dsl.f32(2.0), dsl.f32(0.005)))
+
+        var k_weights = [Float32(0.25), Float32(0.5), Float32(0.25)]
+        for ky in range(-1, 2):
+            for kx in range(-1, 2):
+                var kw = dsl.f32(k_weights[ky + 1] * k_weights[kx + 1])
+                var n_slot = (ly + UInt32(ky + 1)) * UInt32(10) + (lx + UInt32(kx + 1))
+                var n_rgb = GpuVec3(
+                    lds_tile.load(n_slot),
+                    lds_tile.load(n_slot + UInt32(100)),
+                    lds_tile.load(n_slot + UInt32(200)),
+                )
+                var w_tot = kw
+                comptime if ENABLE_EDGE_STOP:
+                    var nz_l = lds_tile.load(n_slot + UInt32(300))
+                    var nnx = clamp_f(lds_tile.load(n_slot + UInt32(500)) * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+                    var nny = clamp_f(lds_tile.load(n_slot + UInt32(600)) * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
+                    var n_oz = dsl.f32(1.0) - abs_f(nnx) - abs_f(nny)
+                    var n_neg = n_oz.lt(0.0)
+                    var n_sx = select_f(nnx.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+                    var n_sy = select_f(nny.ge(0.0), dsl.f32(1.0), dsl.f32(-1.0))
+                    var n_nrm = normalize(
+                        GpuVec3(
+                            select_f(n_neg, (dsl.f32(1.0) - abs_f(nny)) * n_sx, nnx),
+                            select_f(n_neg, (dsl.f32(1.0) - abs_f(nnx)) * n_sy, nny),
+                            n_oz,
+                        )
+                    )
+                    var ndot = max_f(dot(c_nrm, n_nrm), 0.0)
+                    # 5 squarings = exact ndot^32 with zero log2/exp2 SFUs
+                    var nd2 = ndot * ndot
+                    var nd4 = nd2 * nd2
+                    var nd8 = nd4 * nd4
+                    var nd16 = nd8 * nd8
+                    var w_n = nd16 * nd16
+                    var dz = abs_f(cz - nz_l) / z_tol
+                    var n_luma = dot(n_rgb, luma_weights)
+                    var l_diff = abs_f(c_luma - n_luma)
+                    var s_scaled = fma_f(sigma_luma, sqrt_f(max_f(c_var_center, 1e-5)), dsl.f32(0.001))
+                    var dl = l_diff / max_f(s_scaled, 0.01)
+                    var w_zl = exp2_f(-((dz + dl) * 1.442695))
+                    w_tot = kw * (w_n * w_zl)
+
+                var cur_acc = sum_rgb.get()
+                sum_rgb.set(
+                    GpuVec3(
+                        fma_f(n_rgb.x(), w_tot, cur_acc.x()),
+                        fma_f(n_rgb.y(), w_tot, cur_acc.y()),
+                        fma_f(n_rgb.z(), w_tot, cur_acc.z()),
+                    )
+                )
+                var n_var = lds_tile.load(n_slot + UInt32(400))
+                sum_var.set(fma_f(n_var, w_tot * w_tot, sum_var.get()))
+                sum_w.set(sum_w.get() + w_tot)
+        dsl.end_if()
+
+        var inv_sw = Float32(1.0) / max_f(sum_w.get(), 1e-5)
+        var f_rgb = sum_rgb.get() * inv_sw
+        var f_var = sum_var.get() * (inv_sw * inv_sw)
+        var out_rgb = dsl.var_vec3(f_rgb)
+        var out_s4 = dsl.var_f32(f_var)
+        var out_s5 = dsl.var_f32(cvv)
+
+        dsl.if_then(remodulate)
+        var p_base = dsl.u32(1024) + c_base
+        var crisp_rgb = b_post.load_vec3(p_base)
+        var dw_rgb = b_post.load_vec3(p_base + UInt32(3))
+        out_rgb.set(
+            GpuVec3(
+                fma_f(dw_rgb.x(), f_rgb.x(), crisp_rgb.x()),
+                fma_f(dw_rgb.y(), f_rgb.y(), crisp_rgb.y()),
+                fma_f(dw_rgb.z(), f_rgb.z(), crisp_rgb.z()),
+            )
+        )
+        out_s4.set(b_post.load_f32(p_base + UInt32(6)))
+        out_s5.set(b_post.load_f32(p_base + UInt32(7)))
+        dsl.end_if()
+
+        var w_rgb = out_rgb.get()
+        var w_s4 = out_s4.get()
+        var w_s5 = out_s5.get()
+        comptime if FROM_HIST:
+            b_hdr.store_vec3(c_base, w_rgb)
+            b_hdr.store_f32(c_base + 3, cz)
+            b_hdr.store_f32(c_base + 4, w_s4)
+            b_hdr.store_f32(c_base + 5, w_s5)
+            b_hdr.store_f32(c_base + 6, packed_x)
+            b_hdr.store_f32(c_base + 7, packed_y)
+        else:
+            b_hist.store_vec3(h_c_base, w_rgb)
+            b_hist.store_f32(h_c_base + 3, cz)
+            b_hist.store_f32(h_c_base + 4, w_s4)
+            b_hist.store_f32(h_c_base + 5, w_s5)
+            b_hist.store_f32(h_c_base + 6, packed_x)
+            b_hist.store_f32(h_c_base + 7, packed_y)
+        return
+
+    # Non-LDS specialized single-buffer path (step >= 1, reads strictly ONE source SSBO!)
+    comptime if FROM_HIST:
+        c_rgb = b_hist.load_vec3(h_c_base)
+        cz = b_hist.load_f32(h_c_base + 3)
+        c_var_center = b_hist.load_f32(h_c_base + 4)
+        cvv = b_hist.load_f32(h_c_base + 5)
+        packed_x = b_hist.load_f32(h_c_base + 6)
+        packed_y = b_hist.load_f32(h_c_base + 7)
+    else:
+        c_rgb = b_hdr.load_vec3(c_base)
+        cz = b_hdr.load_f32(c_base + 3)
+        c_var_center = b_hdr.load_f32(c_base + 4)
+        cvv = b_hdr.load_f32(c_base + 5)
+        packed_x = b_hdr.load_f32(c_base + 6)
+        packed_y = b_hdr.load_f32(c_base + 7)
 
     # Decode disk-scaled octahedral coordinates only for the edge weights.
     # The next wavelet iteration reads the original packed coordinates.
@@ -1466,9 +1703,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
             c_oz,
         )
     )
-    var luma_weights = dsl.vec3_const(0.2126, 0.7152, 0.0722)
     var c_luma = dot(c_rgb, luma_weights)
-    var c_var_center = select_f(from_hist, b_hist.load_f32(h_c_base + 4), b_hdr.load_f32(c_base + 4))
 
     var sum_rgb = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 0.0))
     var sum_var = dsl.var_f32_const(0.0)
@@ -1483,7 +1718,7 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     # Depth-gradient (`z_slope`) via min one-sided finite differences (preserves silhouettes while
     # preventing noise-locked grazing planes, #010)
     var z_slope = dsl.f32(0.0)
-    if ENABLE_EDGE_STOP:
+    comptime if ENABLE_EDGE_STOP:
         var xm1 = select_u(px.ge(UInt32(1)), px - UInt32(1), dsl.u32(0))
         var xp1 = min_u(w_u - UInt32(1), px + UInt32(1))
         var ym1 = select_u(py.ge(UInt32(1)), py - UInt32(1), dsl.u32(0))
@@ -1492,10 +1727,20 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
         var br = b_hdr.base_word(py * w_u + xp1)
         var bu = b_hdr.base_word(ym1 * w_u + px)
         var bd = b_hdr.base_word(yp1 * w_u + px)
-        var zl = select_f(from_hist, b_hist.load_f32(scratch_base + bl + 3), b_hdr.load_f32(bl + 3))
-        var zr = select_f(from_hist, b_hist.load_f32(scratch_base + br + 3), b_hdr.load_f32(br + 3))
-        var zu = select_f(from_hist, b_hist.load_f32(scratch_base + bu + 3), b_hdr.load_f32(bu + 3))
-        var zd = select_f(from_hist, b_hist.load_f32(scratch_base + bd + 3), b_hdr.load_f32(bd + 3))
+        var zl: GpuF32
+        var zr: GpuF32
+        var zu: GpuF32
+        var zd: GpuF32
+        comptime if FROM_HIST:
+            zl = b_hist.load_f32(scratch_base + bl + 3)
+            zr = b_hist.load_f32(scratch_base + br + 3)
+            zu = b_hist.load_f32(scratch_base + bu + 3)
+            zd = b_hist.load_f32(scratch_base + bd + 3)
+        else:
+            zl = b_hdr.load_f32(bl + 3)
+            zr = b_hdr.load_f32(br + 3)
+            zu = b_hdr.load_f32(bu + 3)
+            zd = b_hdr.load_f32(bd + 3)
         var dz_dx = min_f(abs_f(cz - zl), abs_f(zr - cz))
         var dz_dy = min_f(abs_f(cz - zu), abs_f(zd - cz))
         z_slope = max_f(dz_dx, dz_dy)
@@ -1519,12 +1764,25 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
 
             var n_base = b_hdr.base_word(sy_u * w_u + sx_u)
             var h_n_base = scratch_base + n_base
-            var n_rgb = select_vec3(from_hist, b_hist.load_vec3(h_n_base), b_hdr.load_vec3(n_base))
+            var n_rgb: GpuVec3
+            var n_var: GpuF32
+            comptime if FROM_HIST:
+                n_rgb = b_hist.load_vec3(h_n_base)
+            else:
+                n_rgb = b_hdr.load_vec3(n_base)
             var w_tot = kw
-            if ENABLE_EDGE_STOP:
-                var nz_l = select_f(from_hist, b_hist.load_f32(h_n_base + 3), b_hdr.load_f32(n_base + 3))
-                var nnx = select_f(from_hist, b_hist.load_f32(h_n_base + 6), b_hdr.load_f32(n_base + 6))
-                var nny = select_f(from_hist, b_hist.load_f32(h_n_base + 7), b_hdr.load_f32(n_base + 7))
+            comptime if ENABLE_EDGE_STOP:
+                var nz_l: GpuF32
+                var nnx: GpuF32
+                var nny: GpuF32
+                comptime if FROM_HIST:
+                    nz_l = b_hist.load_f32(h_n_base + 3)
+                    nnx = b_hist.load_f32(h_n_base + 6)
+                    nny = b_hist.load_f32(h_n_base + 7)
+                else:
+                    nz_l = b_hdr.load_f32(n_base + 3)
+                    nnx = b_hdr.load_f32(n_base + 6)
+                    nny = b_hdr.load_f32(n_base + 7)
                 nnx = clamp_f(nnx * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
                 nny = clamp_f(nny * OCT_NORMAL_UNPACK_SCALE, -1.0, 1.0)
                 var n_oz = dsl.f32(1.0) - abs_f(nnx) - abs_f(nny)
@@ -1539,7 +1797,12 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
                     )
                 )
                 var ndot = max_f(dot(c_nrm, n_nrm), 0.0)
-                var w_n = pow_f(ndot, 32.0)
+                # 5 squarings = exact ndot^32 with zero log2/exp2 SFUs
+                var nd2 = ndot * ndot
+                var nd4 = nd2 * nd2
+                var nd8 = nd4 * nd4
+                var nd16 = nd8 * nd8
+                var w_n = nd16 * nd16
                 var dz = abs_f(cz - nz_l) / z_tol
                 var n_luma = dot(n_rgb, luma_weights)
                 var l_diff = abs_f(c_luma - n_luma)
@@ -1556,7 +1819,10 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
                     fma_f(n_rgb.z(), w_tot, cur_acc.z()),
                 )
             )
-            var n_var = select_f(from_hist, b_hist.load_f32(h_n_base + 4), b_hdr.load_f32(n_base + 4))
+            comptime if FROM_HIST:
+                n_var = b_hist.load_f32(h_n_base + 4)
+            else:
+                n_var = b_hdr.load_f32(n_base + 4)
             sum_var.set(fma_f(n_var, w_tot * w_tot, sum_var.get()))
             sum_w.set(sum_w.get() + w_tot)
     dsl.end_if()
@@ -1586,23 +1852,95 @@ def svgf_atrous_shader_specialized[ENABLE_EDGE_STOP: Bool = True]() -> List[UInt
     var w_rgb = out_rgb.get()
     var w_s4 = out_s4.get()
     var w_s5 = out_s5.get()
-    dsl.if_then(from_hist)
-    b_hdr.store_vec3(c_base, w_rgb)
-    b_hdr.store_f32(c_base + 3, cz)
-    b_hdr.store_f32(c_base + 4, w_s4)
-    b_hdr.store_f32(c_base + 5, w_s5)
-    b_hdr.store_f32(c_base + 6, packed_x)
-    b_hdr.store_f32(c_base + 7, packed_y)
-    dsl.else_branch()
-    b_hist.store_vec3(h_c_base, w_rgb)
-    b_hist.store_f32(h_c_base + 3, cz)
-    b_hist.store_f32(h_c_base + 4, w_s4)
-    b_hist.store_f32(h_c_base + 5, w_s5)
-    b_hist.store_f32(h_c_base + 6, packed_x)
-    b_hist.store_f32(h_c_base + 7, packed_y)
-    dsl.end_if()
+    comptime if FROM_HIST:
+        b_hdr.store_vec3(c_base, w_rgb)
+        b_hdr.store_f32(c_base + 3, cz)
+        b_hdr.store_f32(c_base + 4, w_s4)
+        b_hdr.store_f32(c_base + 5, w_s5)
+        b_hdr.store_f32(c_base + 6, packed_x)
+        b_hdr.store_f32(c_base + 7, packed_y)
+    else:
+        b_hist.store_vec3(h_c_base, w_rgb)
+        b_hist.store_f32(h_c_base + 3, cz)
+        b_hist.store_f32(h_c_base + 4, w_s4)
+        b_hist.store_f32(h_c_base + 5, w_s5)
+        b_hist.store_f32(h_c_base + 6, packed_x)
+        b_hist.store_f32(h_c_base + 7, packed_y)
+
+
+def svgf_atrous_shader_specialized[
+    ENABLE_EDGE_STOP: Bool = True,
+    FROM_HIST_MODE: Int = -1,
+    STEP1_LDS: Bool = False,
+]() -> List[UInt32]:
+    """`SVGF` Edge-Stopping `À-Trous` Wavelet Denoiser authored strictly in `ShaderDsl(ir_only=True)`
+    with depth-gradient (`z_slope`) edge-stopping, 5-squaring `ndot^32` (zero `Pow` SFU),
+    compile-time `FROM_HIST_MODE` (`0` = `b_hdr -> b_hist`, `1` = `b_hist -> b_hdr`, `-1` = branched
+    zero-dual-load runtime dispatch), and optional `STEP1_LDS` `10x10` cooperative LDS tile caching."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, ir_only=True)
+    var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
+    var b_hist = dsl.buffer[8](BIND_AAA_HISTORY)
+    var b_post = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
+
+    var px = dsl.global_id_x()
+    var py = dsl.global_id_y()
+    var w_u = dsl.push_u32(0)
+    var h_u = dsl.push_u32(1)
+    var step_u = dsl.push_u32(2)
+    var from_hist = dsl.push_u32(3).ne(0)
+    var sigma_luma = dsl.push_f32(4)
+    var remodulate = dsl.push_u32(5).ne(0)
+    var scratch_base = dsl.push_u32(6)
+
+    comptime if FROM_HIST_MODE == 0:
+        comptime if not STEP1_LDS:
+            dsl.return_if(px.ge(w_u) | py.ge(h_u))
+        _emit_svgf_atrous_body[ENABLE_EDGE_STOP, False, STEP1_LDS](
+            dsl, b_hdr, b_hist, b_post, px, py, w_u, h_u, step_u, sigma_luma, remodulate, scratch_base
+        )
+    elif FROM_HIST_MODE == 1:
+        comptime if not STEP1_LDS:
+            dsl.return_if(px.ge(w_u) | py.ge(h_u))
+        _emit_svgf_atrous_body[ENABLE_EDGE_STOP, True, STEP1_LDS](
+            dsl, b_hdr, b_hist, b_post, px, py, w_u, h_u, step_u, sigma_luma, remodulate, scratch_base
+        )
+    else:
+        dsl.return_if(px.ge(w_u) | py.ge(h_u))
+        dsl.if_then(from_hist)
+        _emit_svgf_atrous_body[ENABLE_EDGE_STOP, True, False](
+            dsl, b_hdr, b_hist, b_post, px, py, w_u, h_u, step_u, sigma_luma, remodulate, scratch_base
+        )
+        dsl.else_branch()
+        _emit_svgf_atrous_body[ENABLE_EDGE_STOP, False, False](
+            dsl, b_hdr, b_hist, b_post, px, py, w_u, h_u, step_u, sigma_luma, remodulate, scratch_base
+        )
+        dsl.end_if()
 
     return dsl.finish()
+
+
+def svgf_atrous_hdr_to_hist_shader[
+    ENABLE_EDGE_STOP: Bool = True,
+    STEP1_LDS: Bool = False,
+]() -> List[UInt32]:
+    """Specialized SVGF À-Trous pass reading ONLY `BIND_AAA_HDR_OUT` and writing `BIND_AAA_HISTORY`."""
+    return svgf_atrous_shader_specialized[ENABLE_EDGE_STOP, 0, STEP1_LDS]()
+
+
+def svgf_atrous_hist_to_hdr_shader[
+    ENABLE_EDGE_STOP: Bool = True,
+    STEP1_LDS: Bool = False,
+]() -> List[UInt32]:
+    """Specialized SVGF À-Trous pass reading ONLY `BIND_AAA_HISTORY` and writing `BIND_AAA_HDR_OUT`."""
+    return svgf_atrous_shader_specialized[ENABLE_EDGE_STOP, 1, STEP1_LDS]()
+
+
+def svgf_atrous_step1_lds_shader[
+    ENABLE_EDGE_STOP: Bool = True,
+    FROM_HIST: Bool = False,
+]() -> List[UInt32]:
+    """Step-1 SVGF À-Trous with `10x10` cooperative LDS tile caching (`8x8` workgroup, zero global neighbor loads)."""
+    return svgf_atrous_shader_specialized[ENABLE_EDGE_STOP, 1 if FROM_HIST else 0, True]()
 
 
 def svgf_atrous_shader() -> List[UInt32]:

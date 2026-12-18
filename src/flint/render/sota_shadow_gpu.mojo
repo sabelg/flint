@@ -55,9 +55,12 @@ from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import (
     ACCESS_DEPTH_ATTACHMENT_READ,
     ACCESS_DEPTH_ATTACHMENT_WRITE,
+    ACCESS_HOST_READ,
     ACCESS_INDIRECT_READ,
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
     COMPARE_ALWAYS,
     COMPARE_LESS_OR_EQUAL,
     CULL_MODE_BACK,
@@ -69,7 +72,9 @@ from flint.platform.vulkan import (
     PIPELINE_COMPUTE,
     PIPELINE_DRAW_INDIRECT,
     PIPELINE_EARLY_FRAGMENT_TESTS,
+    PIPELINE_HOST,
     PIPELINE_LATE_FRAGMENT_TESTS,
+    PIPELINE_TRANSFER,
     PIPELINE_VERTEX_SHADER,
     VulkanGpu,
     VulkanImage,
@@ -117,9 +122,9 @@ from flint.render.aaa_vsm import (
     VSM_VIRTUAL_PAGE_COUNT,
 )
 
-comptime PIPELINE_ALL_COMMANDS: Int = 0x10000
-comptime ACCESS_MEMORY_READ: Int = 0x8000
-comptime ACCESS_MEMORY_WRITE: Int = 0x10000
+# Scoped VSM GPU pipeline stages (zero `PIPELINE_ALL_COMMANDS` full-GPU flushes!)
+comptime SOTA_SHADOW_PRE_ALLOC_SRC_STAGE: Int = PIPELINE_TRANSFER | PIPELINE_COMPUTE
+comptime SOTA_SHADOW_PRE_ALLOC_SRC_ACCESS: Int = Int(ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE)
 
 # ---- buffer layout (words) -----------------------------------------------------------------
 comptime SOTA_SHADOW_EXT: Int = VSM_TABLE_WORDS  # 32768
@@ -157,6 +162,7 @@ comptime SOTA_SHADOW_ITEM_MESHLETS: Int = 64
 comptime SOTA_SHADOW_H_WANTED_ALPHA: Int = SOTA_SHADOW_HDR + 36  # r3: alpha draws wanted (H_WANTED = opaque)
 comptime SOTA_SHADOW_H_CULL_ARGS: Int = SOTA_SHADOW_HDR + 40  # r3: {items that survived the pre-cull, 1, 1}
 comptime SOTA_SHADOW_H_OVERFLOW_RETRY: Int = SOTA_SHADOW_HDR + 37  # r3: draws that did not fit in the retry pass either
+comptime SOTA_SHADOW_H_TOUCHED: Int = SOTA_SHADOW_HDR + 38  # v36: GPU-computed touched physical pages (replaces 1024 CPU BAR reads)
 comptime SOTA_SHADOW_H_RETRY_PAGES: Int = SOTA_SHADOW_HDR + 45  # r3: pages each retry round re-culls (3 rounds max)
 comptime SOTA_SHADOW_H_CULLED_A: Int = SOTA_SHADOW_HDR + 39  # r3: pass A's pre-cull survivors (CULL_ARGS is reused)
 comptime SOTA_SHADOW_H_DRAWS_A: Int = SOTA_SHADOW_HDR + 43  # r3: pass A's draws (the list counters are reused)
@@ -228,6 +234,40 @@ def sota_shadow_append_items(
         items.append(bitcast[DType.uint32](wr))
         m0 += SOTA_SHADOW_ITEM_MESHLETS
     return ml_cnt
+
+
+def sota_shadow_append_cascade_lod_items(
+    mut items: List[UInt32],
+    inst_word: UInt32,
+    lods: List[MeshLodSlice],
+    mesh_first_ml: Int,
+    lod0_count: Int,
+    cascade_lod_from: Int,
+    wc: Vec3,
+    wr: Float32,
+) -> Int:
+    """Appends per-cascade LOD caster items using `cascade_lod_from` (default `1`: Cascade 0 = LOD0,
+    Cascade 1 = LOD1, Cascades 2-3 = LOD2/3), grouping cascades sharing the same LOD into one bitmask."""
+    var n_lods = len(lods)
+    if n_lods == 0:
+        return sota_shadow_append_items(
+            items, inst_word, MeshLodSlice(mesh_first_ml, lod0_count, 0, Float32(0.0)), mesh_first_ml, lod0_count, 0xF, wc, wr
+        )
+    if cascade_lod_from >= 4 or n_lods == 1:
+        return sota_shadow_append_items(items, inst_word, lods[0], mesh_first_ml, lod0_count, 0xF, wc, wr)
+    var masks = List[Int](length=n_lods, fill=0)
+    for c in range(4):
+        var lod_idx = 0 if c < cascade_lod_from else min(n_lods - 1, c - cascade_lod_from + 1)
+        if lods[lod_idx].meshlet_count == 0:
+            lod_idx = 0
+        masks[lod_idx] |= 1 << c
+    var total_ml = 0
+    for li in range(n_lods):
+        if masks[li] != 0:
+            total_ml += sota_shadow_append_items(
+                items, inst_word, lods[li], mesh_first_ml, lod0_count, masks[li], wc, wr
+            )
+    return total_ml
 
 
 def _u(mut s: AaaSpirvModule, v: Int) -> UInt32:
@@ -319,6 +359,7 @@ def sota_shadow_alloc1_shader() -> List[UInt32]:
     var e = s.load_u(entry)
     s.begin_if(s.ine(s.bit_and(e, s.uint(SOTA_SHADOW_ENTRY_MAPPED)), s.uint(0)))
     s.store_word(b, s.iadd(_u(s, SOTA_SHADOW_LAST), _entry_phys(s, e)), epoch)
+    _ = s.atomic_add_word(b, _u(s, SOTA_SHADOW_H_TOUCHED), s.uint(1))
     s.begin_if(s.ieq(s.bit_and(e, s.uint(SOTA_SHADOW_ENTRY_VALID)), s.uint(0)))
     s.store(entry, s.bit_or(e, s.uint(SOTA_SHADOW_ENTRY_VALID | SOTA_SHADOW_ENTRY_RENDER)))
     _emit_mark_dirty(s, b, b_globals, v)
@@ -415,6 +456,10 @@ def sota_shadow_alloc3_shader() -> List[UInt32]:
     s.end_if()
     s.store_word(b, s.iadd(_u(s, SOTA_SHADOW_P2V), p), v)
     s.store_word(b, s.iadd(_u(s, SOTA_SHADOW_LAST), p), epoch)
+    # Only increment H_TOUCHED for FREE/OLD/RECENT tiles (FINE tiles were already counted in alloc1)
+    s.begin_if(s.ult(i, n_for))
+    _ = s.atomic_add_word(b, _u(s, SOTA_SHADOW_H_TOUCHED), s.uint(1))
+    s.end_if()
     var entry = s.bit_or(
         s.uint(SOTA_SHADOW_ENTRY_MAPPED | SOTA_SHADOW_ENTRY_VALID | SOTA_SHADOW_ENTRY_RENDER),
         s.bit_or(s.shl(s.shr(p, s.uint(5)), s.uint(8)), s.bit_and(p, s.uint(31))),
@@ -849,6 +894,7 @@ struct SotaShadowGpu(Movable):
     var pipe_opaque_packed: Int
     var pipe_alpha_packed: Int
     var buf: GpuBuffer
+    var stats_buf: GpuBuffer  # v36: 192-byte cached host-visible readback staging buffer (zero PCIe BAR loop!)
     var item_cap: Int
     var cap_opaque: Int  # draws the opaque list holds
     var cap_alpha: Int  # draws the alpha-masked list holds
@@ -863,12 +909,14 @@ struct SotaShadowGpu(Movable):
     var wanted_max: Int
     var wanted_opaque_max: Int
     var wanted_alpha_max: Int
+    var overflow_last: Int  # v36: overflow count from newest finished frame (gates retry pass!)
     var overflow_total: Int  # page x draw pairs that did not fit pass A (the retry pass redraws them)
     var overflow_retry_total: Int  # ... that did not fit the retry pass either (those pages stay incomplete a frame)
     var retry_pages_last: Int
     var retry_frames: Int  # frames the retry pass was recorded
-    var retry_pass: Bool  # r3: record the same-frame retry pass (bug fix: on by default)
-    var retry_rounds: Int  # retry passes per frame (each redraws what still did not fit)
+    var retry_pass: Bool  # r3: enable overflow-gated retry pass
+    var retry_rounds: Int  # v36: default 1 round, gated on overflow_last > 0 (zero unconditional 4K passes!)
+    var retry_hold_frames: Int  # frames to keep retry armed after an overflow while draw lists grow
     var unmapped_last: Int  # requested pages that found no physical page (pool oversubscribed)
     var requested_last: Int  # pages requested (mapped + needing allocation) in the newest finished frame
     var culled_items_last: Int  # items that survived the instance pre-cull
@@ -888,6 +936,7 @@ struct SotaShadowGpu(Movable):
         self.pipe_opaque_packed = 0
         self.pipe_alpha_packed = 0
         self.buf = GpuBuffer()
+        self.stats_buf = GpuBuffer()
         self.item_cap = 0
         self.cap_opaque = 0
         self.cap_alpha = 0
@@ -901,18 +950,30 @@ struct SotaShadowGpu(Movable):
         self.wanted_max = 0
         self.wanted_opaque_max = 0
         self.wanted_alpha_max = 0
+        self.overflow_last = 0
         self.overflow_total = 0
         self.overflow_retry_total = 0
         self.retry_pages_last = 0
         self.retry_frames = 0
         self.retry_pass = True
-        self.retry_rounds = 2
+        self.retry_rounds = 1
+        self.retry_hold_frames = 0
         self.unmapped_last = 0
         self.requested_last = 0
         self.culled_items_last = 0
         self.items_last = 0
         self.meshlets_opaque_last = 0
         self.meshlets_alpha_last = 0
+
+    def should_record_retry(self) -> Bool:
+        """True only when retry is enabled, casters exist, and a recent frame overflowed the draw lists.
+        Skips the entire 4096x4096 retry render pass on all steady-state non-overflow frames!"""
+        return (
+            self.retry_pass
+            and self.items_last > 0
+            and self.retry_rounds > 0
+            and (self.overflow_last > 0 or self.retry_hold_frames > 0)
+        )
 
     def init(mut self, mut vk: VulkanGpu, pipe_layout: Int) -> Bool:
         """Creates the pipelines (once). False when the device lacks clip distances / draw-indirect-count."""
@@ -975,7 +1036,13 @@ struct SotaShadowGpu(Movable):
 
     def ensure_buffer(mut self, mut vk: VulkanGpu, item_need: Int, op_need: Int, al_need: Int) -> Bool:
         """(Re)creates the buffer so it holds `item_need` items per slot and the draw lists, keeping the page table
-        and allocator state. True when the buffer changed (the caller rebinds `BIND_AAA_VSM_TABLE`)."""
+        and allocator state. Also allocates the 192-byte cached host-visible `stats_buf` staging readback buffer.
+        True when the buffer changed (the caller rebinds `BIND_AAA_VSM_TABLE`)."""
+        if self.stats_buf.size == 0:
+            var sb = vk.create_buffer(SOTA_SHADOW_HDR_WORDS * 4, local=False)
+            if sb.size > 0 and sb.cpu_address != 0:
+                _ = external_call["memset", Int](sb.cpu_address, Int32(0), SOTA_SHADOW_HDR_WORDS * 4)
+            self.stats_buf = sb^
         if self.buf.size > 0 and item_need <= self.item_cap and op_need <= self.cap_opaque and al_need <= self.cap_alpha:
             return False
         var new_items = self.item_cap
@@ -1002,40 +1069,47 @@ struct SotaShadowGpu(Movable):
         return True
 
     def read_stats(mut self):
-        """Counters of the newest frame that finished (the header is shared by the frames in flight)."""
-        if self.buf.size == 0:
+        """Counters of the newest frame that finished, read from the 192-byte cached staging buffer
+        (`stats_buf`) with GPU-computed `SOTA_SHADOW_H_TOUCHED` — zero 1,024-read uncached PCIe BAR loop!"""
+        var use_staging = self.stats_buf.size >= SOTA_SHADOW_HDR_WORDS * 4 and self.stats_buf.cpu_address != 0
+        if not use_staging and self.buf.size == 0:
             return
-        var a = self.buf.cpu_address
-        self.dirty_last = Int(get32(a + SOTA_SHADOW_H_DIRTY * 4))
-        self.draws_last = Int(get32(a + SOTA_SHADOW_H_OPAQUE * 4)) + Int(get32(a + SOTA_SHADOW_H_ALPHA * 4))
-        self.retry_pages_last = Int(get32(a + SOTA_SHADOW_H_RETRY_PAGES * 4))
-        var ran_retry = get32(a + SOTA_SHADOW_H_RETRY_RAN * 4) != 0
-        var w_op = Int(get32(a + SOTA_SHADOW_H_WANTED * 4))
-        var w_al = Int(get32(a + SOTA_SHADOW_H_WANTED_ALPHA * 4))
+        var h_base = self.stats_buf.cpu_address if use_staging else (self.buf.cpu_address + SOTA_SHADOW_HDR * 4)
+        self.dirty_last = Int(get32(h_base + (SOTA_SHADOW_H_DIRTY - SOTA_SHADOW_HDR) * 4))
+        self.draws_last = Int(get32(h_base + (SOTA_SHADOW_H_OPAQUE - SOTA_SHADOW_HDR) * 4)) + Int(
+            get32(h_base + (SOTA_SHADOW_H_ALPHA - SOTA_SHADOW_HDR) * 4)
+        )
+        self.retry_pages_last = Int(get32(h_base + (SOTA_SHADOW_H_RETRY_PAGES - SOTA_SHADOW_HDR) * 4))
+        var ran_retry = get32(h_base + (SOTA_SHADOW_H_RETRY_RAN - SOTA_SHADOW_HDR) * 4) != 0
+        var w_op = Int(get32(h_base + (SOTA_SHADOW_H_WANTED - SOTA_SHADOW_HDR) * 4))
+        var w_al = Int(get32(h_base + (SOTA_SHADOW_H_WANTED_ALPHA - SOTA_SHADOW_HDR) * 4))
         self.wanted_last = w_op + w_al
         self.wanted_max = max(self.wanted_max, self.wanted_last)
         self.wanted_opaque_max = max(self.wanted_opaque_max, w_op)
         self.wanted_alpha_max = max(self.wanted_alpha_max, w_al)
-        var ov = Int(get32(a + SOTA_SHADOW_H_OVERFLOW * 4))
+        var ov = Int(get32(h_base + (SOTA_SHADOW_H_OVERFLOW - SOTA_SHADOW_HDR) * 4))
+        self.overflow_last = ov
+        if ov > 0:
+            self.retry_hold_frames = 4
+        elif self.retry_hold_frames > 0:
+            self.retry_hold_frames -= 1
         self.overflow_total += ov
-        self.culled_items_last = Int(get32(a + SOTA_SHADOW_H_CULL_ARGS * 4))
+        self.culled_items_last = Int(get32(h_base + (SOTA_SHADOW_H_CULL_ARGS - SOTA_SHADOW_HDR) * 4))
         if ran_retry:
-            self.draws_last += Int(get32(a + SOTA_SHADOW_H_DRAWS_A * 4))
-            self.culled_items_last = Int(get32(a + SOTA_SHADOW_H_CULLED_A * 4))
-            self.overflow_retry_total += Int(get32(a + SOTA_SHADOW_H_OVERFLOW_RETRY * 4))
+            self.draws_last += Int(get32(h_base + (SOTA_SHADOW_H_DRAWS_A - SOTA_SHADOW_HDR) * 4))
+            self.culled_items_last = Int(get32(h_base + (SOTA_SHADOW_H_CULLED_A - SOTA_SHADOW_HDR) * 4))
+            self.overflow_retry_total += Int(get32(h_base + (SOTA_SHADOW_H_OVERFLOW_RETRY - SOTA_SHADOW_HDR) * 4))
         elif ov > 0:
             self.overflow_retry_total += ov  # no retry pass recorded: every overflowed page stayed incomplete
         var need = 0
         for c in range(4):
-            need += Int(get32(a + (SOTA_SHADOW_H_NEED + c) * 4))
-        var pool = Int(get32(a + SOTA_SHADOW_H_FREE * 4)) + Int(get32(a + SOTA_SHADOW_H_OLD * 4))
-        pool += Int(get32(a + SOTA_SHADOW_H_RECENT * 4))
+            need += Int(get32(h_base + (SOTA_SHADOW_H_NEED + c - SOTA_SHADOW_HDR) * 4))
+        var pool = Int(get32(h_base + (SOTA_SHADOW_H_FREE - SOTA_SHADOW_HDR) * 4)) + Int(
+            get32(h_base + (SOTA_SHADOW_H_OLD - SOTA_SHADOW_HDR) * 4)
+        )
+        pool += Int(get32(h_base + (SOTA_SHADOW_H_RECENT - SOTA_SHADOW_HDR) * 4))
         self.unmapped_last = max(0, need - pool)
-        var touched = 0
-        var ep_u = UInt32(self.epoch)
-        for p in range(VSM_PHYS_TILE_COUNT):
-            if get32(a + (SOTA_SHADOW_LAST + p) * 4) == ep_u:
-                touched += 1
+        var touched = Int(get32(h_base + (SOTA_SHADOW_H_TOUCHED - SOTA_SHADOW_HDR) * 4))
         self.requested_last = touched
         self.cached_hits_last = max(0, touched - self.dirty_last)
 
@@ -1077,8 +1151,14 @@ struct SotaShadowGpu(Movable):
         push[SOTA_SHADOW_PUSH_CLIST] = UInt32(sota_shadow_clist_base(self.item_cap))
         push[SOTA_SHADOW_PUSH_FLVM_PAGE_WORDS] = UInt32(flvm_page_words)
         var rw = Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
-        # the previous frame's raster / shading and this frame's mark pass are done with the table
-        vk.memory_barrier2(frame, PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE, PIPELINE_COMPUTE, rw)
+        # Scoped barrier: previous transfer/compute writes (mark pass + uploads) visible to VSM alloc compute
+        vk.memory_barrier2(
+            frame,
+            SOTA_SHADOW_PRE_ALLOC_SRC_STAGE,
+            SOTA_SHADOW_PRE_ALLOC_SRC_ACCESS,
+            PIPELINE_COMPUTE,
+            rw,
+        )
         vk.dispatch_aaa(frame, self.pipe_alloc[0], pipe_layout, desc_set, push, 1, 1)
         vk.memory_barrier2(frame, PIPELINE_COMPUTE, rw, PIPELINE_COMPUTE, rw)
         vk.dispatch_aaa(frame, self.pipe_alloc[1], pipe_layout, desc_set, push, VSM_VIRTUAL_PAGE_COUNT // 64, 1)
@@ -1113,10 +1193,33 @@ struct SotaShadowGpu(Movable):
             frame, self.buf, (cmd_base + self.cap_opaque * 4) * 4, self.buf, SOTA_SHADOW_H_ALPHA * 4, self.cap_alpha, stride=16
         )
         vk.end_rendering(frame)
-        if self.retry_pass and self.items_last > 0:
+        if self.should_record_retry():
             self.retry_frames += 1
             for r in range(min(self.retry_rounds, 3)):
                 self._record_retry(vk, frame, pipe_layout, desc_set, push, vsm_img, atlas_texels, r + 1, packed_desc_set)
+        if self.stats_buf.size >= SOTA_SHADOW_HDR_WORDS * 4:
+            vk.memory_barrier2(
+                frame,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_TRANSFER,
+                Int(ACCESS_TRANSFER_READ),
+            )
+            vk.copy_buffer(
+                frame,
+                self.buf,
+                SOTA_SHADOW_HDR * 4,
+                self.stats_buf,
+                0,
+                SOTA_SHADOW_HDR_WORDS * 4,
+            )
+            vk.memory_barrier2(
+                frame,
+                PIPELINE_TRANSFER,
+                Int(ACCESS_TRANSFER_WRITE),
+                PIPELINE_HOST,
+                Int(ACCESS_HOST_READ),
+            )
         vk.transition_image(
             frame, vsm_img, LAYOUT_SHADER_READ_ONLY, PIPELINE_LATE_FRAGMENT_TESTS, ACCESS_DEPTH_ATTACHMENT_WRITE,
             PIPELINE_COMPUTE, ACCESS_SHADER_READ,
@@ -1199,6 +1302,9 @@ struct SotaShadowGpu(Movable):
         if self.buf.size > 0:
             vk.destroy_buffer(self.buf)
             self.buf = GpuBuffer()
+        if self.stats_buf.size > 0:
+            vk.destroy_buffer(self.stats_buf)
+            self.stats_buf = GpuBuffer()
         self.item_cap = 0
         self.cap_opaque = 0
         self.cap_alpha = 0
