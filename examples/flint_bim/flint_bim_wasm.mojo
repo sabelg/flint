@@ -19,6 +19,12 @@ allocations at `-O3 --fp-mode contract=off --Werror`:
 
 from std.math import abs, cos, floor, max, min, sin, sqrt, tan
 from std.sys import size_of
+from flint_bim_geom import (
+    geom_build_swept_pipe,
+    geom_build_wall_with_void,
+    rte_world_to_local_hi_lo_into,
+)
+from flint_bim_sim import BimSimState
 
 comptime PI: Float32 = 3.14159265
 comptime TWO_PI: Float32 = 6.28318531
@@ -202,6 +208,10 @@ struct BimState(Copyable, Movable):
     # Built-in 3D Gaussian Splat Scan-to-BIM Reality-Capture Buffer (4 vec4 = 16 floats per splat)
     var splat_count: Int32
     var splat_buf: Array[Float32, MAX_SPLATS * 16]
+
+    # v5 Geometry/Precision Staging Buffers (R3 Swept Pipe Spine, R4 Wall Openings, R6 RTE hi/lo)
+    var spine_buf: Array[Float32, 384]
+    var rte_out: Array[Float32, 8]
 
     def clear_elements(mut self):
         self.elem_count = 0
@@ -1433,3 +1443,218 @@ def flint_bim_gen_scan_splats(state_ptr: Int) abi("C") -> Int32:
 def flint_bim_splat_ptr(state_ptr: Int) abi("C") -> Int32:
     ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
     return Int32(Int(st.splat_buf.unsafe_ptr()))
+
+
+# ----------------------------------------------------------------------
+# v5 Exports: Wave 1 Exact Geometry / CSG Voids / Bishop Swept Pipes / RTE
+# ----------------------------------------------------------------------
+@export("flint_bim_spine_ptr")
+def flint_bim_spine_ptr(state_ptr: Int) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return Int32(Int(st.spine_buf.unsafe_ptr()))
+
+
+@export("flint_bim_rte_ptr")
+def flint_bim_rte_ptr(state_ptr: Int) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return Int32(Int(st.rte_out.unsafe_ptr()))
+
+
+@export("flint_bim_build_swept_pipe")
+def flint_bim_build_swept_pipe(state_ptr: Int, num_pts: Int32, radius: Float32, segs: Int32) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    st.mesh_vert_count = 0
+    st.mesh_idx_count = 0
+    var vc = st.mesh_vert_count
+    var ic = st.mesh_idx_count
+    var res = geom_build_swept_pipe(
+        st.spine_buf.unsafe_ptr(),
+        Int(num_pts),
+        radius,
+        Int(segs),
+        st.mesh_pos.unsafe_ptr(),
+        st.mesh_norm.unsafe_ptr(),
+        st.mesh_uv.unsafe_ptr(),
+        st.mesh_idx.unsafe_ptr(),
+        vc,
+        ic,
+        Int32(MESH_MAX_VERTS),
+        Int32(MESH_MAX_INDICES),
+    )
+    st.mesh_vert_count = vc
+    st.mesh_idx_count = ic
+    return res
+
+
+@export("flint_bim_build_wall_void")
+def flint_bim_build_wall_void(
+    state_ptr: Int,
+    elem_idx: Int32,
+    num_openings: Int32,
+    u0_a: Float32, v0_a: Float32, u1_a: Float32, v1_a: Float32,
+    u0_b: Float32, v0_b: Float32, u1_b: Float32, v1_b: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    var i = Int(elem_idx)
+    if i < 0 or i >= Int(st.elem_count):
+        return Int32(0)
+    var df = i * 16
+    var x0 = st.elem_data[df + 0]; var y0 = st.elem_data[df + 1]; var z0 = st.elem_data[df + 2]
+    var x1 = st.elem_data[df + 3]; var y1 = st.elem_data[df + 4]; var z1 = st.elem_data[df + 5]
+    var ou0: Array[Float32, 4] = [u0_a, u0_b, Float32(0.0), Float32(0.0)]
+    var ov0: Array[Float32, 4] = [v0_a, v0_b, Float32(0.0), Float32(0.0)]
+    var ou1: Array[Float32, 4] = [u1_a, u1_b, Float32(0.0), Float32(0.0)]
+    var ov1: Array[Float32, 4] = [v1_a, v1_b, Float32(0.0), Float32(0.0)]
+    st.mesh_vert_count = 0
+    st.mesh_idx_count = 0
+    var vc = st.mesh_vert_count
+    var ic = st.mesh_idx_count
+    var res = geom_build_wall_with_void(
+        x0, y0, z0, x1, y1, z1,
+        ou0, ov0, ou1, ov1,
+        Int(num_openings),
+        Float32(0.35),
+        st.mesh_pos.unsafe_ptr(),
+        st.mesh_norm.unsafe_ptr(),
+        st.mesh_uv.unsafe_ptr(),
+        st.mesh_idx.unsafe_ptr(),
+        vc,
+        ic,
+        Int32(MESH_MAX_VERTS),
+        Int32(MESH_MAX_INDICES),
+    )
+    st.mesh_vert_count = vc
+    st.mesh_idx_count = ic
+    return res
+
+
+@export("flint_bim_rte_split")
+def flint_bim_rte_split(
+    state_ptr: Int,
+    world_e: Float64, world_n: Float64, world_h: Float64,
+    cam_e: Float64, cam_n: Float64, cam_h: Float64,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    rte_world_to_local_hi_lo_into(world_e, world_n, world_h, cam_e, cam_n, cam_h, st.rte_out.unsafe_ptr())
+    return Int32(1)
+
+
+# ----------------------------------------------------------------------
+# v5 Exports: Wave 3 Pure-Mojo Multiphysics & Whole-Life Sustainability
+# ----------------------------------------------------------------------
+@export("flint_bim_sim_state_size")
+def flint_bim_sim_state_size() abi("C") -> Int32:
+    return Int32(size_of[BimSimState]())
+
+
+@export("flint_bim_sim_init")
+def flint_bim_sim_init(sim_ptr: Int) abi("C") -> Int32:
+    if sim_ptr == 0:
+        return Int32(0)
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    sim.init()
+    return Int32(1)
+
+
+@export("flint_bim_solve_fea")
+def flint_bim_solve_fea(state_ptr: Int, sim_ptr: Int, load_combo: Int32, carbon_scenario: Int32) abi("C") -> Int32:
+    ref st = Pointer[BimState, AnyOrigin[mut=False]](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return sim.solve_fea(st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(), st.elem_count, load_combo, carbon_scenario)
+
+
+@export("flint_bim_fea_util_ptr")
+def flint_bim_fea_util_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.fea_util.unsafe_ptr()))
+
+
+@export("flint_bim_fea_dispy_ptr")
+def flint_bim_fea_dispy_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.fea_disp_y.unsafe_ptr()))
+
+
+@export("flint_bim_fea_dispx_ptr")
+def flint_bim_fea_dispx_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.fea_disp_x.unsafe_ptr()))
+
+
+@export("flint_bim_fea_summary_ptr")
+def flint_bim_fea_summary_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.fea_summary.unsafe_ptr()))
+
+
+@export("flint_bim_solve_acoustics")
+def flint_bim_solve_acoustics(
+    state_ptr: Int, sim_ptr: Int, storey: Int32, acoustic_baffles: Int32,
+    sx: Float32, sy: Float32, sz: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, AnyOrigin[mut=False]](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return sim.solve_acoustics(st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(), st.elem_count, storey, acoustic_baffles, sx, sy, sz)
+
+
+@export("flint_bim_acoust_rays_ptr")
+def flint_bim_acoust_rays_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.acoust_rays.unsafe_ptr()))
+
+
+@export("flint_bim_acoust_summary_ptr")
+def flint_bim_acoust_summary_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.acoust_summary.unsafe_ptr()))
+
+
+@export("flint_bim_init_egress")
+def flint_bim_init_egress(state_ptr: Int, sim_ptr: Int, agent_count: Int32, fire_block_exit: Int32) abi("C") -> Int32:
+    ref st = Pointer[BimState, AnyOrigin[mut=False]](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return sim.init_egress(st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(), st.elem_count, agent_count, fire_block_exit)
+
+
+@export("flint_bim_step_egress")
+def flint_bim_step_egress(sim_ptr: Int, dt: Float32, fire_block_exit: Int32) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return sim.step_egress(dt, fire_block_exit)
+
+
+@export("flint_bim_egress_agents_ptr")
+def flint_bim_egress_agents_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.egress_agents.unsafe_ptr()))
+
+
+@export("flint_bim_egress_summary_ptr")
+def flint_bim_egress_summary_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.egress_summary.unsafe_ptr()))
+
+
+@export("flint_bim_solve_thermal_lca")
+def flint_bim_solve_thermal_lca(
+    state_ptr: Int, sim_ptr: Int, carbon_scenario: Int32,
+    sun_x: Float32, sun_y: Float32, sun_z: Float32,
+    glazing_tier: Int32, grid_co2_g_kwh: Float32,
+) abi("C") -> Float32:
+    ref st = Pointer[BimState, AnyOrigin[mut=False]](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return sim.solve_thermal_lca(
+        st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(), st.elem_carbon.unsafe_ptr(),
+        st.elem_count, carbon_scenario, sun_x, sun_y, sun_z, glazing_tier, grid_co2_g_kwh,
+    )
+
+
+@export("flint_bim_thermal_flux_ptr")
+def flint_bim_thermal_flux_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.thermal_flux.unsafe_ptr()))
+
+
+@export("flint_bim_lca_summary_ptr")
+def flint_bim_lca_summary_ptr(sim_ptr: Int) abi("C") -> Int32:
+    ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
+    return Int32(Int(sim.lca_summary.unsafe_ptr()))

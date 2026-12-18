@@ -755,6 +755,69 @@ fn fs_shadow_sec(inp: ShadowSecOut) {
 }
 `;
 
+// R8: GPU 1x1 r32uint Pixel-Exact ID-Buffer Picking (honors active camera + 6-plane Section Box + 100K instancing)
+const FLINT_WEBGPU_PICK_WGSL = /* wgsl */ `
+struct FlintFrameUniforms {
+  view_proj: mat4x4<f32>,
+  light_view_proj: mat4x4<f32>,
+  eye_time: vec4<f32>,
+  sun_dir_strength: vec4<f32>,
+  sun_color_env: vec4<f32>,
+  sky_zenith: vec4<f32>,
+  sky_horizon: vec4<f32>,
+  viewport_fog: vec4<f32>,
+  water_clip: vec4<f32>,
+  ibl_sh: array<vec4<f32>, 9>,
+  ibl_params: vec4<f32>,
+  lookdev_toon: vec4<f32>,
+  lookdev_glass: vec4<f32>,
+  section_min: vec4<f32>,
+  section_max: vec4<f32>,
+};
+struct FlintPickParams {
+  crop_scale_bias: vec4<f32>, // (fw, fh, -fw * ndc_x, -fh * ndc_y)
+};
+struct FlintDrawTransform {
+  model: mat4x4<f32>,
+  color_metallic: vec4<f32>,
+  emission_roughness: vec4<f32>,
+  pbr_extra: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: FlintFrameUniforms;
+@group(0) @binding(1) var<uniform> pick_params: FlintPickParams;
+@group(0) @binding(2) var<storage, read> draw_transforms: array<FlintDrawTransform>;
+
+struct PickVsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+  @location(1) @interpolate(flat) pick_id: u32,
+};
+
+@vertex
+fn vs_pick(@location(0) position: vec3<f32>, @builtin(instance_index) inst: u32) -> PickVsOut {
+  let wp = draw_transforms[inst].model * vec4<f32>(position, 1.0);
+  let clip = frame.view_proj * wp;
+  var out: PickVsOut;
+  out.pos = vec4<f32>(
+    clip.x * pick_params.crop_scale_bias.x + clip.w * pick_params.crop_scale_bias.z,
+    clip.y * pick_params.crop_scale_bias.y + clip.w * pick_params.crop_scale_bias.w,
+    clip.z,
+    clip.w,
+  );
+  out.world_pos = wp.xyz;
+  out.pick_id = inst + 1u;
+  return out;
+}
+
+@fragment
+fn fs_pick(inp: PickVsOut) -> @location(0) vec4<u32> {
+  if (frame.section_min.w > 0.5 && (any(inp.world_pos < frame.section_min.xyz) || any(inp.world_pos > frame.section_max.xyz))) {
+    discard;
+  }
+  return vec4<u32>(inp.pick_id, 0u, 0u, 1u);
+}
+`;
+
 const FLINT_WEBGPU_SHADOW_ALPHA_WGSL = /* wgsl */ `
 struct FlintFrameUniforms {
   view_proj: mat4x4<f32>,
@@ -1090,7 +1153,7 @@ override BLOOM_FUSED_MIP1: bool = false;
 struct PostParams {
   exposure_bloom_lut_ink: vec4<f32>,   // (exposure, bloom_strength, lut_strength, ink_strength)
   kuwahara_hatch_size: vec4<f32>,      // (kuwahara_strength, hatch_strength, inv_w, inv_h)
-  arch_gtao: vec4<f32>,                // (gtao_strength, 0, 0, 0)
+  arch_gtao: vec4<f32>,                // (gtao_strength, cad_edge_strength, blueprint_mode, oit_enabled)
 };
 @group(0) @binding(0) var<uniform> post: PostParams;
 @group(0) @binding(1) var hdr_tex: texture_2d<f32>;
@@ -1099,6 +1162,8 @@ struct PostParams {
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var bloom1_tex: texture_2d<f32>;
 @group(0) @binding(6) var gtao_tex: texture_2d<f32>;
+@group(0) @binding(7) var oit_accum_tex: texture_2d<f32>;
+@group(0) @binding(8) var oit_reveal_tex: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -1178,6 +1243,17 @@ fn fs_post(inp: VsOut) -> @location(0) vec4<f32> {
   if (post.arch_gtao.x > 0.001) {
     let ao_val = half(textureSampleLevel(gtao_tex, linear_sampler, inp.uv, 0.0).r);
     hdr = hdr * mix(half(1.0), ao_val, clamp(half(post.arch_gtao.x), half(0.0), half(1.0)));
+  }
+
+  // R5: Weighted Blended OIT composite (McGuire-Bavoil 2013, opt-in via post.arch_gtao.w > 0.5)
+  if (post.arch_gtao.w > 0.5) {
+    let oit_accum = textureLoad(oit_accum_tex, px_i, 0);
+    let oit_reveal = clamp(textureLoad(oit_reveal_tex, px_i, 0).r, 0.0, 1.0);
+    if (oit_reveal < 0.999 || oit_accum.a > 1e-4) {
+      let oit_avg = oit_accum.rgb / max(oit_accum.a, 1e-4);
+      let oit_alpha = clamp(1.0 - oit_reveal, 0.0, 1.0);
+      hdr = half3(mix(vec3<f32>(hdr), oit_avg, oit_alpha));
+    }
   }
 
   // Optional Kuwahara-style painterly smoothing (mirroring sketch_effects.mojo)
@@ -1897,6 +1973,7 @@ function buildWebGPUSurfaceModule(wgslSnippet = "", options = {}) {
   const useSubgroups = Boolean(options.subgroups);
   const useStorageMat = Boolean(options.storageMat && !hasCustom);
   const storageOnly = Boolean(useStorageMat && noMaps);
+  const isOit = Boolean(options.oit);
   const compareShadow = "textureSampleCompareLevel";
 
   const overrides = hasCustom ? "" : `
@@ -2296,8 +2373,14 @@ fn flint_eval_pmrem_env(d: half3, roughness: half) -> half3 {
   return env_base + half3(frame.sun_color_env.rgb) * sun_lobe;
 }
 
+${isOit ? `struct FlintOitOut {
+  @location(0) accum: vec4<f32>,
+  @location(1) reveal: vec4<f32>,
+};
+
 @fragment
-fn fs_main(inp: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+fn fs_main(inp: VertexOut, @builtin(front_facing) front_facing: bool) -> FlintOitOut {` : `@fragment
+fn fs_main(inp: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {`}
   ${options.mainPass ? "" : `if (frame.water_clip.x > 0.5 && inp.world_pos.y < frame.water_clip.y) {
     discard;
   }`}
@@ -2625,17 +2708,62 @@ ${texFetchBlock}
     let fog_col = half3(frame.sky_horizon.rgb) + sun_rgb * (mie * half(frame.sun_dir_strength.w * 0.2));
     color = mix(color, fog_col, clamp(fog_t, half(0.0), half(0.92)));
   }
+  // R5: Enhanced Architectural Solid Section Capping (45-deg ANSI-31 cut hatching + sharp dark-ink/amber cut-profile rim)
+  // Kept strictly at the VERY END of fs_main after all textureSample & subgroupOr calls to guarantee uniform control flow!
   if (frame.section_min.w > 0.5) {
     if (any(inp.world_pos < frame.section_min.xyz) || any(inp.world_pos > frame.section_max.xyz)) {
       discard;
     }
-    if (frame.section_max.w > 0.01 && !front_facing) {
-      let hatch_coord = (inp.world_pos.x + inp.world_pos.y + inp.world_pos.z) * 14.0;
-      let stripe = select(0.84, 1.0, fract(hatch_coord) > 0.22);
-      return vec4<f32>(vec3<f32>(0.24, 0.28, 0.34) * stripe, 1.0);
+    if (frame.section_max.w > 0.01) {
+      let d_min = inp.world_pos - frame.section_min.xyz;
+      let d_max = frame.section_max.xyz - inp.world_pos;
+      let dx_p = min(d_min.x, d_max.x);
+      let dy_p = min(d_min.y, d_max.y);
+      let dz_p = min(d_min.z, d_max.z);
+      let plane_dist = min(min(dx_p, dy_p), dz_p);
+      let rim_band = 1.0 - smoothstep(0.006, 0.035, plane_dist);
+      let poche_w = clamp(frame.section_max.w, 0.0, 1.0);
+      if (!front_facing) {
+        let is_y_cut = (dy_p <= min(dx_p, dz_p));
+        let is_x_cut = (dx_p <= dz_p);
+        let u_p = select(select(inp.world_pos.x, inp.world_pos.z, is_x_cut), inp.world_pos.x, is_y_cut);
+        let v_p = select(inp.world_pos.y, inp.world_pos.z, is_y_cut);
+        // Crisp 45-degree architectural ANSI-31 diagonal cut hatching
+        let diag45 = fract((u_p + v_p) * 9.5);
+        let line_w = smoothstep(0.09, 0.15, diag45) * (1.0 - smoothstep(0.24, 0.30, diag45));
+        let sub_diag = fract((u_p + v_p) * 19.0);
+        let fine_w = smoothstep(0.45, 0.50, sub_diag) * (1.0 - smoothstep(0.54, 0.59, sub_diag)) * 0.25;
+        let poche_base = vec3<f32>(0.15, 0.19, 0.25);
+        let poche_hatch = vec3<f32>(0.34, 0.42, 0.52);
+        var poche_col = mix(poche_base, poche_hatch, clamp(line_w + fine_w, 0.0, 1.0));
+        // Sharp dark-ink + glowing-amber cut-profile rim right along the 6-plane intersection
+        let amber_core = 1.0 - smoothstep(0.0, 0.015, plane_dist);
+        let rim_col = mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(1.42, 0.66, 0.11), amber_core);
+        poche_col = mix(poche_col, rim_col, rim_band * poche_w);
+        ${isOit ? `let cap_z = (eye_dist_sq * inv_eye_dist) / 200.0;
+        let cap_z2 = cap_z * cap_z;
+        let cap_w = clamp(0.03 / (1e-5 + cap_z2 * cap_z2), 0.01, 3000.0);
+        var oit_cap: FlintOitOut;
+        oit_cap.accum = vec4<f32>(poche_col * cap_w, cap_w);
+        oit_cap.reveal = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        return oit_cap;` : `return vec4<f32>(poche_col, 1.0);`}
+      } else if (rim_band > 0.001) {
+        let ink_edge = 1.0 - smoothstep(0.014, 0.035, plane_dist);
+        let amber_core = 1.0 - smoothstep(0.0, 0.014, plane_dist);
+        let rim_tint = mix(vec3<f32>(0.04, 0.05, 0.08), vec3<f32>(1.48, 0.70, 0.12), amber_core);
+        color = mix(color, half3(rim_tint), half(clamp(ink_edge * poche_w, 0.0, 0.96)));
+      }
     }
   }
-  return vec4<f32>(vec3<f32>(max(color, half3(half(0.0)))), f32(opacity));
+  ${isOit ? `let oit_a = clamp(f32(opacity), 0.0, 1.0);
+  let oit_z_norm = (eye_dist_sq * inv_eye_dist) / 200.0;
+  let oit_z2 = oit_z_norm * oit_z_norm;
+  let oit_w = oit_a * clamp(0.03 / (1e-5 + oit_z2 * oit_z2), 0.01, 3000.0);
+  let oit_rgb = vec3<f32>(max(color, half3(half(0.0))));
+  var oit_out: FlintOitOut;
+  oit_out.accum = vec4<f32>(oit_rgb * oit_a * oit_w, oit_a * oit_w);
+  oit_out.reveal = vec4<f32>(oit_a, oit_a, oit_a, oit_a);
+  return oit_out;` : `return vec4<f32>(vec3<f32>(max(color, half3(half(0.0)))), f32(opacity));`}
 }
 `;
 
@@ -2765,6 +2893,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const BUF_UNIFORM = _bufUsage.UNIFORM ?? 0x0040;
   const BUF_STORAGE = _bufUsage.STORAGE ?? 0x0080;
   const BUF_COPY_DST = _bufUsage.COPY_DST ?? 0x0008;
+  const BUF_MAP_READ = _bufUsage.MAP_READ ?? 0x0001;
   const BUF_VERTEX = _bufUsage.VERTEX ?? 0x0020;
   const BUF_INDEX = _bufUsage.INDEX ?? 0x0010;
   const TEX_COPY_SRC = _texUsage.COPY_SRC ?? 0x01;
@@ -2798,6 +2927,52 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let bindingEpoch = 0;
   const transparentPipelines = new Map();
   const transparentPipelinesF32Uv = new Map();
+  const oitPipelines = new Map();
+  const oitPipelinesF32Uv = new Map();
+  let _oitEnabled = false;
+  let oitAccumTex = null;
+  let oitAccumView = null;
+  let oitRevealTex = null;
+  let oitRevealView = null;
+  let oitRtWidth = 0;
+  let oitRtHeight = 0;
+  // R6: Double-precision Relative-To-Eye (RTE) GIS origin + Dekker hi/lo split state
+  const rteState = {
+    eastings: 542100.0,
+    northings: 4182400.0,
+    elev: 12.0,
+    epsgCode: "EPSG:32610",
+    originHi: new Float32Array(3),
+    originLo: new Float32Array(3),
+  };
+  function _updateRteSplit() {
+    const eHi = Math.fround(rteState.eastings);
+    const nHi = Math.fround(rteState.northings);
+    const zHi = Math.fround(rteState.elev);
+    rteState.originHi[0] = eHi;
+    rteState.originHi[1] = nHi;
+    rteState.originHi[2] = zHi;
+    rteState.originLo[0] = Math.fround(rteState.eastings - eHi);
+    rteState.originLo[1] = Math.fround(rteState.northings - nHi);
+    rteState.originLo[2] = Math.fround(rteState.elev - zHi);
+  }
+  _updateRteSplit();
+  // R8: Lazy 1x1 r32uint GPU pixel-exact ID-buffer picking state
+  let pickBindGroupLayout = null;
+  let pickBindGroup = null;
+  let pickPipeline = null;
+  let pickCullPipeline = null;
+  let pickParamsBuffer = null;
+  let pickIdTex = null;
+  let pickIdView = null;
+  let pickDepthTex = null;
+  let pickDepthView = null;
+  let pickReadbackBuf = null;
+  let pickInitPromise = null;
+  let pickChain = Promise.resolve();
+  const pickParamsScratch = new Float32Array(4);
+  let _lastPickDraws = [];
+  let _lastPickViewport = { width: 1, height: 1 };
   const geometryAccelerators = [];
   let nextViewId = 1;
   function _tagView(v) {
@@ -3192,6 +3367,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const whiteFallbackTex = createSolidTexture(255, 255, 255, 255);
   const flatNormalFallbackTex = createSolidTexture(128, 128, 255, 255);
   const defaultOrmFallbackTex = createSolidTexture(255, 255, 255, 255);
+  const oitZeroFallbackTex = createSolidTexture(0, 0, 0, 0);
   gpuTextures.set(0, whiteFallbackTex);
 
   // Explicit surface pipeline layout guarantees identical Group 0 / Group 1 bindings for both
@@ -3264,6 +3440,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         { binding: 4, visibility: STAGE_FRAG, sampler: { type: "filtering" } },
         { binding: 5, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
         { binding: 6, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 7, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
+        { binding: 8, visibility: STAGE_FRAG, texture: { sampleType: "float" } },
       ],
     });
     bloomGfxBindGroupLayout = device.createBindGroupLayout({
@@ -3340,6 +3518,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         ],
       });
     }
+    pickBindGroup = null;
   }
   rebuildFrameBindGroups();
 
@@ -3770,10 +3949,35 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       { binding: 4, resource: clampSampler },
       { binding: 5, resource: bloom1View },
       { binding: 6, resource: gtaoView || whiteFallbackTex.view },
+      { binding: 7, resource: (_oitEnabled && oitAccumView) ? oitAccumView : oitZeroFallbackTex.view },
+      { binding: 8, resource: (_oitEnabled && oitRevealView) ? oitRevealView : whiteFallbackTex.view },
     ];
     const bg = device.createBindGroup({ layout: pLayout, entries });
     postBindGroups.set(srcHdr, bg);
     return bg;
+  }
+  function ensureOitTargets(w, h) {
+    if (!_oitEnabled) return;
+    const tw = Math.max(1, w | 0);
+    const th = Math.max(1, h | 0);
+    if (oitAccumTex && oitRevealTex && oitRtWidth === tw && oitRtHeight === th) return;
+    oitAccumTex?.destroy?.();
+    oitRevealTex?.destroy?.();
+    oitAccumTex = device.createTexture({
+      size: [tw, th, 1],
+      format: "rgba16float",
+      usage: TEX_RENDER | TEX_BINDING,
+    });
+    oitAccumView = _tagView(oitAccumTex.createView?.() || null);
+    oitRevealTex = device.createTexture({
+      size: [tw, th, 1],
+      format: "r8unorm",
+      usage: TEX_RENDER | TEX_BINDING,
+    });
+    oitRevealView = _tagView(oitRevealTex.createView?.() || null);
+    oitRtWidth = tw;
+    oitRtHeight = th;
+    postBindGroups.clear();
   }
   function rebuildPostBindGroup() {
     postBindGroups.clear();
@@ -3846,6 +4050,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     gtaoTexture = null;
     gtaoView = null;
     gtaoBindGroup = null;
+    oitAccumTex?.destroy?.();
+    oitRevealTex?.destroy?.();
+    oitAccumTex = null;
+    oitAccumView = null;
+    oitRevealTex = null;
+    oitRevealView = null;
+    oitRtWidth = 0;
+    oitRtHeight = 0;
     prevHdrTexture?.destroy?.();
     for (const pt of postPingTextures) pt?.destroy?.();
     for (const bt of bloomTextures) bt?.destroy?.();
@@ -4611,6 +4823,45 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (pipeF32) pipelinesF32Uv.set(id, pipeF32);
     transparentPipelines.set(id, transPipe);
     if (transPipeF32) transparentPipelinesF32Uv.set(id, transPipeF32);
+    // R5: Compile opt-in Weighted Blended OIT MRT pipelines (accum rgba16float ONE/ONE + reveal r8unorm ZERO/ONE_MINUS_SRC_ALPHA)
+    try {
+      const oitBuilt = buildWebGPUSurfaceModule(wgslSnippet, { name: `${name}_oit`, mainPass: true, f16: hasF16, subgroups: hasSubgroups, oit: true });
+      const oitMod = await _createValidatedShaderModule({ code: oitBuilt.code }, `flint-oit-${name}`);
+      const oitTargets = [
+        {
+          format: "rgba16float",
+          blend: {
+            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+          },
+        },
+        {
+          format: "r8unorm",
+          blend: {
+            color: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "zero", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        },
+      ];
+      const oitBaseDesc = {
+        layout: surfacePipelineLayout,
+        vertex: { module: oitMod, entryPoint: "vs_main", buffers: _surfaceVertexBuffersF16 },
+        fragment: { module: oitMod, entryPoint: "fs_main", targets: oitTargets },
+        depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+      };
+      const [oitPipe, oitPipeF32] = await Promise.all([
+        device.createRenderPipelineAsync(oitBaseDesc).catch(() => null),
+        device.createRenderPipelineAsync({
+          ...oitBaseDesc,
+          vertex: { ...oitBaseDesc.vertex, buffers: _surfaceVertexBuffersF32 },
+        }).catch(() => null),
+      ]);
+      if (oitPipe) oitPipelines.set(id, oitPipe);
+      if (oitPipeF32) oitPipelinesF32Uv.set(id, oitPipeF32);
+    } catch (_oitErr) {
+      // Optional OIT pipeline unavailable on this adapter; falls back cleanly to alpha-sorted transparency
+    }
     customShaders.set(id, built);
     stats.customPipelines = pipelines.size;
     return pipe;
@@ -5827,10 +6078,38 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         opaqueDraws.push(it);
       }
     }
-    const transparentDraws = rawTransparentDraws.length > 1
+    ensureOitTargets(fw, fh);
+    const useOitThisFrame = Boolean(
+      _oitEnabled &&
+      oitAccumView &&
+      oitRevealView &&
+      oitPipelines.get(-1) &&
+      rawTransparentDraws.length > 0
+    );
+    const transparentDraws = (!useOitThisFrame && rawTransparentDraws.length > 1)
       ? sortTransparentDraws(rawTransparentDraws, [cx, cy, cz])
       : rawTransparentDraws;
     stats.transparentDraws = transparentDraws.length;
+    stats.oitActive = useOitThisFrame;
+    // R8: Snapshot draw metadata for zero-overhead on-demand GPU 1x1 r32uint pixel picking
+    _lastPickViewport = { width: fw, height: fh };
+    _lastPickDraws = new Array(sceneDraws.length);
+    for (let pi = 0; pi < sceneDraws.length; pi++) {
+      const it = sceneDraws[pi];
+      const d = it.draw;
+      _lastPickDraws[pi] = {
+        gpuMesh: it.gpuMesh,
+        slot: it.slot,
+        instanceCount: it.instanceCount || 1,
+        isInstancedBatch: Boolean(it.isInstancedBatch),
+        bimId: d.bimId !== undefined ? (d.bimId | 0) : (d.id | 0),
+        instanceBimIds: d.instanceBimIds || null,
+        drawId: d.id,
+        handle: d.handle !== undefined ? d.handle : d.id,
+        cullBack: d.doubleSided === false || d.cullMode === "back",
+        pickable: d.pickable !== false,
+      };
+    }
     let waterEnabled = lookdevState?.waterEnabled !== false && waterDraws.length > 0;
     if(waterEnabled && options.reflectionCulling!==false && waterPipeline &&
        waterDraws.every(it=>outsideProjection(it,frameScratch,0))){
@@ -5857,7 +6136,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     postScratch[8] = postState.gtaoStrength;
     postScratch[9] = postState.cadEdgeStrength;
     postScratch[10] = postState.blueprintMode;
-    postScratch[11] = 0.0;
+    postScratch[11] = useOitThisFrame ? 1.0 : 0.0;
     uploadWords(postParamsBuffer, 0, postScratch, 12);
 
     // Skip prevHdrTexture allocation & copy when no registered ImageEffect references binding 3 (`prev`).
@@ -6002,12 +6281,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }
     }
 
-    function encodeSurfaceDrawList(pass, list, fbg, useTransparent = false, indirect = false, depthPrepass = false) {
-      const pipeTable = useTransparent ? transparentPipelines : pipelines;
-      const pipeTableF32 = useTransparent ? transparentPipelinesF32Uv : pipelinesF32Uv;
-      const defaultPipe = pipeTable.get(-1) || pipelines.get(-1);
-      const defaultPipeF32 = pipeTableF32.get(-1) || pipelinesF32Uv.get(-1) || defaultPipe;
-      const mainOpaque = !useTransparent && fbg === frameBindGroup;
+    function encodeSurfaceDrawList(pass, list, fbg, useTransparent = false, indirect = false, depthPrepass = false, useOit = false) {
+      const pipeTable = useOit ? oitPipelines : (useTransparent ? transparentPipelines : pipelines);
+      const pipeTableF32 = useOit ? oitPipelinesF32Uv : (useTransparent ? transparentPipelinesF32Uv : pipelinesF32Uv);
+      const defaultPipe = useOit ? oitPipelines.get(-1) : (pipeTable.get(-1) || pipelines.get(-1));
+      const defaultPipeF32 = useOit ? (oitPipelinesF32Uv.get(-1) || defaultPipe) : (pipeTableF32.get(-1) || pipelinesF32Uv.get(-1) || defaultPipe);
+      const mainOpaque = !useTransparent && !useOit && fbg === frameBindGroup;
       const sceneHasLights = lightCount > 0;
       const sceneHasShadows = frameScratch[55] > 0.5;
       const sceneHasFog = frameScratch[54] > 0.00001;
@@ -6576,7 +6855,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     let instancedDraws = 0;
     const inlineSplatsInMain = Boolean(activeSplatBg && !waterEnabled);
     const wantGtao = Boolean((postState.gtaoStrength > 0.001 || postState.cadEdgeStrength > 0.001 || postState.blueprintMode > 0.001) && gtaoPipeline && gtaoBindGroup && depthView && gtaoView);
-    const mainNeedsDepthStore = Boolean(waterEnabled || wantGtao || (activeSplatBg && !inlineSplatsInMain));
+    const mainNeedsDepthStore = Boolean(waterEnabled || wantGtao || useOitThisFrame || (activeSplatBg && !inlineSplatsInMain));
     stats.depthPrepassActive = false;
     if (hdrView && depthView && autoMegaActive && autoMega && autoVisBuf && autoHiZ) {
       const vpSub = frameScratch.subarray(0, 16);
@@ -6638,7 +6917,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const fallbackOpaque = opaqueDraws.filter((it) => !autoMegaDrawSet.has(it.draw));
       const hasPostVisDraws = Boolean(
         fallbackOpaque.length > 0 ||
-        transparentDraws.length > 0 ||
+        (!useOitThisFrame && transparentDraws.length > 0) ||
         (waterEnabled && !waterPipeline) ||
         dispatchedFoliage ||
         grid ||
@@ -6690,7 +6969,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           instancedBatches += res.instBatches;
           instancedDraws += res.instDraws;
         }
-        if (transparentDraws.length > 0) {
+        if (!useOitThisFrame && transparentDraws.length > 0) {
           const transRes = encodeSurfaceDrawList(mainPass, transparentDraws, frameBindGroup, true);
           drawCalls += transRes.calls;
           triangles += transRes.tris;
@@ -6854,7 +7133,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
       }
-      if (transparentDraws.length > 0) {
+      if (!useOitThisFrame && transparentDraws.length > 0) {
         const transRes = encodeSurfaceDrawList(mainPass, transparentDraws, frameBindGroup, true);
         drawCalls += transRes.calls;
         triangles += transRes.tris;
@@ -6931,6 +7210,37 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         drawCalls++;
       }
       mainPass.end();
+    }
+
+    // Pass 1.4: Opt-in McGuire-Bavoil Weighted Blended OIT pass (zero CPU sorting, depthReadOnly: true)
+    if (useOitThisFrame && oitAccumView && oitRevealView && depthView) {
+      const oitPass = encoder.beginRenderPass({
+        label: "oit",
+        colorAttachments: [
+          {
+            view: oitAccumView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          },
+          {
+            view: oitRevealView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 1, g: 1, b: 1, a: 1 },
+          },
+        ],
+        depthStencilAttachment: {
+          view: depthView,
+          depthReadOnly: true,
+        },
+      });
+      const oitRes = encodeSurfaceDrawList(oitPass, transparentDraws, frameBindGroup, true, false, false, true);
+      oitPass.end();
+      drawCalls += oitRes.calls;
+      triangles += oitRes.tris;
+      instancedBatches += oitRes.instBatches;
+      instancedDraws += oitRes.instDraws;
     }
 
     // Pass 1.5: Planar + SSR + Beer-Lambert Water Pass (depthReadOnly: true — ZERO opaqueDepthTexture copy!)
@@ -7230,6 +7540,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     // Use postFastPipeline targeting *-srgb swapchain view for FREE hardware sRGB OETF when LUT/ink/kuwahara/hatch are off!
     const useFastPost = Boolean(
       !outputTexture &&
+      !useOitThisFrame &&
       srgbViewSupported &&
       postFastPipeline &&
       postState.gtaoStrength <= 0.001 &&
@@ -7416,6 +7727,260 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return true;
   }
 
+  // R5: Opt-in McGuire-Bavoil Weighted Blended OIT toggle (disabled by default)
+  function setOitEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (_oitEnabled !== next) {
+      _oitEnabled = next;
+      postBindGroups.clear();
+    }
+    return _oitEnabled;
+  }
+
+  // R6: Double-precision RTE Origin + Dekker hi/lo split helper
+  function setRteOrigin(eastings, northings, elev = 0.0, epsgCode = "EPSG:32610") {
+    if (Number.isFinite(Number(eastings))) rteState.eastings = Number(eastings);
+    if (Number.isFinite(Number(northings))) rteState.northings = Number(northings);
+    if (Number.isFinite(Number(elev))) rteState.elev = Number(elev);
+    if (typeof epsgCode === "string" && epsgCode.trim()) rteState.epsgCode = epsgCode.trim();
+    _updateRteSplit();
+    return getRteCoords(0, 0, 0);
+  }
+
+  function getRteOrigin() {
+    return {
+      eastings: rteState.eastings,
+      northings: rteState.northings,
+      elev: rteState.elev,
+      epsgCode: rteState.epsgCode,
+      dekker: {
+        originHi: [rteState.originHi[0], rteState.originHi[1], rteState.originHi[2]],
+        originLo: [rteState.originLo[0], rteState.originLo[1], rteState.originLo[2]],
+      },
+    };
+  }
+
+  function getRteCoords(localX = 0.0, localY = 0.0, localZ = 0.0) {
+    const lx = Number(localX) || 0.0;
+    const ly = Number(localY) || 0.0;
+    const lz = Number(localZ) || 0.0;
+    const eastings = rteState.eastings + lx;
+    const northings = rteState.northings - lz;
+    const elev = rteState.elev + ly;
+    const eHi = Math.fround(eastings), eLo = Math.fround(eastings - eHi);
+    const nHi = Math.fround(northings), nLo = Math.fround(northings - nHi);
+    const zHi = Math.fround(elev), zLo = Math.fround(elev - zHi);
+    const naiveFloat32JitterMm = Math.hypot(eastings - eHi, northings - nHi, elev - zHi) * 1000.0;
+    const rteResidualMm = Math.hypot(eastings - (eHi + eLo), northings - (nHi + nLo), elev - (zHi + zLo)) * 1000.0;
+    const fmtNum = (v) => v.toLocaleString("en-US", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+    const signZ = elev >= 0 ? "+" : "";
+    return {
+      eastings,
+      northings,
+      elev,
+      epsgCode: rteState.epsgCode,
+      local: [lx, ly, lz],
+      origin: {
+        eastings: rteState.eastings,
+        northings: rteState.northings,
+        elev: rteState.elev,
+        epsgCode: rteState.epsgCode,
+      },
+      dekker: {
+        hi: [eHi, nHi, zHi],
+        lo: [eLo, nLo, zLo],
+        originHi: [rteState.originHi[0], rteState.originHi[1], rteState.originHi[2]],
+        originLo: [rteState.originLo[0], rteState.originLo[1], rteState.originLo[2]],
+        naiveFloat32JitterMm,
+        rteResidualMm,
+      },
+      formatted: `E: ${fmtNum(eastings)} m, N: ${fmtNum(northings)} m, Z: ${signZ}${elev.toFixed(3)} m`,
+    };
+  }
+
+  // R8: GPU 1x1 r32uint Pixel-Exact ID-Buffer Picking honoring active camera + 6-plane Section Box + 100K instancing
+  async function _ensurePickResources() {
+    if (pickPipeline && pickIdTex && pickDepthTex && pickReadbackBuf && pickParamsBuffer) return true;
+    if (pickInitPromise) return pickInitPromise;
+    pickInitPromise = (async () => {
+      if (disposed || typeof device.createBindGroupLayout !== "function") return false;
+      const pickMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_PICK_WGSL }, "flint-pick-r32uint");
+      pickBindGroupLayout = device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: STAGE_VERT | STAGE_FRAG, buffer: { type: "uniform" } },
+          { binding: 1, visibility: STAGE_VERT, buffer: { type: "uniform" } },
+          { binding: 2, visibility: STAGE_VERT, buffer: { type: "read-only-storage" } },
+        ],
+      });
+      const pickPipeLayout = device.createPipelineLayout({ bindGroupLayouts: [pickBindGroupLayout] });
+      const basePickDesc = {
+        label: "flint-pick-r32uint",
+        layout: pickPipeLayout,
+        vertex: {
+          module: pickMod,
+          entryPoint: "vs_pick",
+          buffers: [{ arrayStride: 12, attributes: [{ shaderLocation: 0, offset: 0, format: "float32x3" }] }],
+        },
+        fragment: {
+          module: pickMod,
+          entryPoint: "fs_pick",
+          targets: [{ format: "r32uint" }],
+        },
+        depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
+        primitive: { topology: "triangle-list", cullMode: "none" },
+      };
+      [pickPipeline, pickCullPipeline] = await Promise.all([
+        device.createRenderPipelineAsync(basePickDesc),
+        device.createRenderPipelineAsync({
+          ...basePickDesc,
+          label: "flint-pick-r32uint-cull",
+          primitive: { topology: "triangle-list", cullMode: "back" },
+        }).catch(() => null),
+      ]);
+      pickParamsBuffer = device.createBuffer({
+        size: 16,
+        usage: BUF_UNIFORM | BUF_COPY_DST,
+      });
+      pickIdTex = device.createTexture({
+        size: [1, 1, 1],
+        format: "r32uint",
+        usage: TEX_RENDER | TEX_COPY_SRC,
+      });
+      pickIdView = pickIdTex.createView();
+      pickDepthTex = device.createTexture({
+        size: [1, 1, 1],
+        format: "depth32float",
+        usage: TEX_RENDER,
+      });
+      pickDepthView = pickDepthTex.createView();
+      pickReadbackBuf = device.createBuffer({
+        size: 256, // bytesPerRow must be a multiple of 256 for copyTextureToBuffer
+        usage: BUF_COPY_DST | BUF_MAP_READ,
+      });
+      pickBindGroup = null;
+      return Boolean(pickPipeline);
+    })().catch((err) => {
+      pickInitPromise = null;
+      console.warn("[Flint WebGPU] GPU ID pick init failed:", err);
+      return false;
+    });
+    return pickInitPromise;
+  }
+
+  function _resolvePickedSlot(rawId, drawsSnap, px, py) {
+    if (!rawId) {
+      return { hit: false, bimId: -1, drawId: -1, handle: -1, instanceIndex: -1, slot: -1, rawId: 0, pixel: [px, py] };
+    }
+    const targetSlot = (rawId - 1) >>> 0;
+    for (let i = 0; i < drawsSnap.length; i++) {
+      const rec = drawsSnap[i];
+      if (targetSlot >= rec.slot && targetSlot < rec.slot + rec.instanceCount) {
+        const localInst = targetSlot - rec.slot;
+        const resolvedBimId = rec.instanceBimIds && localInst < rec.instanceBimIds.length
+          ? (rec.instanceBimIds[localInst] | 0)
+          : rec.bimId;
+        return {
+          hit: true,
+          bimId: resolvedBimId,
+          drawId: rec.drawId,
+          handle: rec.handle,
+          instanceIndex: localInst,
+          slot: targetSlot,
+          rawId,
+          pixel: [px, py],
+        };
+      }
+    }
+    return { hit: false, bimId: -1, drawId: -1, handle: -1, instanceIndex: -1, slot: targetSlot, rawId, pixel: [px, py] };
+  }
+
+  function pickElementAtPixel(px, py) {
+    const runPick = async () => {
+      if (disposed || !_lastPickDraws.length) {
+        return { hit: false, bimId: -1, drawId: -1, handle: -1, instanceIndex: -1, slot: -1, rawId: 0, pixel: [px, py] };
+      }
+      const ready = await _ensurePickResources();
+      if (!ready || disposed) {
+        return { hit: false, bimId: -1, drawId: -1, handle: -1, instanceIndex: -1, slot: -1, rawId: 0, pixel: [px, py] };
+      }
+      const fw = Math.max(1, _lastPickViewport.width | 0);
+      const fh = Math.max(1, _lastPickViewport.height | 0);
+      const cx = Math.max(0, Math.min(fw - 1, Number(px) || 0));
+      const cy = Math.max(0, Math.min(fh - 1, Number(py) || 0));
+      const ndcX = ((cx + 0.5) / fw) * 2.0 - 1.0;
+      const ndcY = 1.0 - ((cy + 0.5) / fh) * 2.0;
+      pickParamsScratch[0] = fw;
+      pickParamsScratch[1] = fh;
+      pickParamsScratch[2] = -fw * ndcX;
+      pickParamsScratch[3] = -fh * ndcY;
+      device.queue.writeBuffer(pickParamsBuffer, 0, pickParamsScratch, 0, 4);
+      if (!pickBindGroup) {
+        pickBindGroup = device.createBindGroup({
+          layout: pickBindGroupLayout,
+          entries: [
+            { binding: 0, resource: { buffer: frameBuffer } },
+            { binding: 1, resource: { buffer: pickParamsBuffer } },
+            { binding: 2, resource: { buffer: transformBuffer } },
+          ],
+        });
+      }
+      const drawsSnap = _lastPickDraws;
+      const encoder = device.createCommandEncoder({ label: "flint-pick-r32uint" });
+      const pass = encoder.beginRenderPass({
+        label: "pick1x1",
+        colorAttachments: [
+          {
+            view: pickIdView,
+            loadOp: "clear",
+            storeOp: "store",
+            clearValue: { r: 0, g: 0, b: 0, a: 0 },
+          },
+        ],
+        depthStencilAttachment: {
+          view: pickDepthView,
+          depthLoadOp: "clear",
+          depthStoreOp: "discard",
+          depthClearValue: 1.0,
+        },
+      });
+      let activePickPipe = null;
+      for (let i = 0; i < drawsSnap.length; i++) {
+        const rec = drawsSnap[i];
+        if (!rec.pickable || !rec.gpuMesh) continue;
+        const posBuf = rec.gpuMesh.posBuffer || rec.gpuMesh.vertexBuffer;
+        if (!posBuf) continue;
+        const pipe = (rec.cullBack && pickCullPipeline) ? pickCullPipeline : pickPipeline;
+        if (pipe !== activePickPipe) {
+          pass.setPipeline(pipe);
+          pass.setBindGroup(0, pickBindGroup);
+          activePickPipe = pipe;
+        }
+        pass.setVertexBuffer(0, posBuf);
+        if (rec.gpuMesh.indexBuffer && rec.gpuMesh.indexCount > 0) {
+          pass.setIndexBuffer(rec.gpuMesh.indexBuffer, rec.gpuMesh.indexFormat);
+          pass.drawIndexed(rec.gpuMesh.indexCount, rec.instanceCount, 0, 0, rec.slot);
+        } else {
+          pass.draw(rec.gpuMesh.vertexCount, rec.instanceCount, 0, rec.slot);
+        }
+      }
+      pass.end();
+      encoder.copyTextureToBuffer(
+        { texture: pickIdTex },
+        { buffer: pickReadbackBuf, bytesPerRow: 256, rowsPerImage: 1 },
+        [1, 1, 1],
+      );
+      device.queue.submit([encoder.finish()]);
+      const mapReadFlag = typeof GPUMapMode !== "undefined" ? GPUMapMode.READ : 1;
+      await pickReadbackBuf.mapAsync(mapReadFlag, 0, 4);
+      const rawId = new Uint32Array(pickReadbackBuf.getMappedRange(0, 4))[0] >>> 0;
+      pickReadbackBuf.unmap();
+      return _resolvePickedSlot(rawId, drawsSnap, cx, cy);
+    };
+    const next = pickChain.then(runPick, runPick);
+    pickChain = next.catch(() => {});
+    return next;
+  }
+
   function getInternalState() {
     return {
       device,
@@ -7485,6 +8050,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       alphaCutoutShadows: Boolean(shadowAlphaPipeline),
       sectionBox: Boolean(shadowSectionPipeline),
       gtao: Boolean(gtaoPipeline),
+      weightedBlendedOit: Boolean(oitPipelines.get(-1)),
+      gpuIdPick: true,
+      rteDoublePrecision: true,
       shadowFormat: "depth16unorm",
       proceduralSky: Boolean(skyPipeline),
       planarWater: Boolean(waterPipeline),
@@ -7541,6 +8109,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       if (Array.isArray(max) && max.length >= 3) sectionBoxState.max = [Number(max[0]) || 1000, Number(max[1]) || 1000, Number(max[2]) || 1000];
       if (Number.isFinite(cutPoche)) sectionBoxState.cutPoche = cutPoche;
     },
+    setOitEnabled,
+    isOitEnabled: () => _oitEnabled,
+    setRteOrigin,
+    getRteCoords,
+    getRteOrigin,
+    pickElementAtPixel,
     setStylizedPost({ exposure, bloomStrength, lutStrength, inkStrength, kuwaharaStrength, hatchStrength, gtaoStrength, gtaoRadius, cadEdgeStrength, blueprintMode } = {}) {
       if (Number.isFinite(exposure)) postState.exposure = exposure;
       if (Number.isFinite(bloomStrength)) postState.bloomStrength = bloomStrength;
@@ -7591,6 +8165,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       postParamsBuffer.destroy();
       gtaoParamsBuffer.destroy();
       gtaoTexture?.destroy?.();
+      oitAccumTex?.destroy?.();
+      oitRevealTex?.destroy?.();
+      oitZeroFallbackTex?.texture?.destroy?.();
+      pickParamsBuffer?.destroy?.();
+      pickIdTex?.destroy?.();
+      pickDepthTex?.destroy?.();
+      pickReadbackBuf?.destroy?.();
+      _lastPickDraws = [];
       bloomParamsBuffer.destroy();
       clusterParamsBuffer.destroy();
       clusterMasksBuffer.destroy();
@@ -7639,6 +8221,7 @@ if (typeof module !== "undefined" && module.exports) {
     FLINT_WEBGPU_BLOOM_WGSL,
     FLINT_WEBGPU_BLOOM_GRAPHICS_WGSL,
     FLINT_WEBGPU_SHADOW_WGSL,
+    FLINT_WEBGPU_PICK_WGSL,
     FLINT_WEBGPU_SKY_WGSL,
     FLINT_WEBGPU_WATER_WGSL,
     FLINT_WEBGPU_POST_WGSL,

@@ -31,7 +31,20 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "tools").mkdir(parents=True, exist_ok=True)
 
-    for f in ("index.html", "bim_io.js", "bim_ids_cad.js", "flint_bim.wasm"):
+    for f in (
+        "index.html",
+        "bim_io.js",
+        "bim_worker.js",
+        "bim_ids_cad.js",
+        "bim_gpu_compute.js",
+        "bim_twin_collab.js",
+        "bim_sheets_hlr.js",
+        "bim_agent_bench.js",
+        "bim_v5_app.js",
+        "sw.js",
+        "manifest.webmanifest",
+        "flint_bim.wasm",
+    ):
         src = SRC_DIR / f
         if not src.is_file():
             raise FileNotFoundError(f"Missing {src}. Run `python3 examples/flint_bim/build_wasm.py --simd128` first.")
@@ -44,8 +57,14 @@ def main() -> None:
         "/*.wasm\n"
         "  Content-Type: application/wasm\n"
         "  Cache-Control: public, max-age=0, must-revalidate\n\n"
+        "/*.js\n"
+        "  Content-Type: application/javascript; charset=utf-8\n"
+        "  Cache-Control: public, max-age=0, must-revalidate\n\n"
         "/tools/*.js\n"
         "  Content-Type: application/javascript; charset=utf-8\n"
+        "  Cache-Control: public, max-age=0, must-revalidate\n\n"
+        "/*.webmanifest\n"
+        "  Content-Type: application/manifest+json; charset=utf-8\n"
         "  Cache-Control: public, max-age=0, must-revalidate\n",
         encoding="utf-8",
     )
