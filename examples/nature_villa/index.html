@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Nature Villa 13 · Flint Pure-Mojo WASM + WebGPU</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231c1b18'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Georgia,serif' font-size='15' fill='%23efd193'%3E13%3C/text%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --glass: rgba(24, 24, 22, 0.78);
+      --glass-strong: rgba(20, 20, 18, 0.90);
+      --border: rgba(255, 245, 226, 0.16);
+      --gold: #f0d396;
+      --gold-ink: #1e1a12;
+      --text: #f7f3eb;
+      --muted: rgba(242, 236, 224, 0.68);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: #14181f;
+      color: var(--text); font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #stage { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+    #gpu-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+    #gpu-canvas:active { cursor: grabbing; }
+
+    /* Top-left Architectural Location Pill */
+    .top-left {
+      position: absolute; top: 18px; left: 18px; z-index: 10;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    }
+    .loc-pill {
+      pointer-events: auto; cursor: pointer;
+      display: flex; align-items: center; gap: 12px;
+      padding: 10px 18px 10px 12px; border-radius: 16px;
+      background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .badge-13 {
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 1px solid rgba(240, 211, 150, 0.55);
+      display: flex; align-items: center; justify-content: center;
+      font-family: Georgia, "Times New Roman", serif; font-size: 15px; color: var(--gold);
+    }
+    .loc-meta { display: flex; flex-direction: column; gap: 2px; }
+    .loc-kicker { font-size: 9px; letter-spacing: 0.18em; color: var(--gold); font-weight: 600; text-transform: uppercase; }
+    .loc-title { font-family: Georgia, "Times New Roman", serif; font-size: 19px; color: var(--text); font-weight: 400; line-height: 1.1; }
+    .engine-pill {
+      align-self: flex-start;
+      padding: 5px 11px; border-radius: 10px; font-size: 10px;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      background: rgba(16, 18, 22, 0.72); border: 1px solid rgba(240, 211, 150, 0.26);
+      color: #d8e7ef; backdrop-filter: blur(10px);
+    }
+    .engine-pill b { color: var(--gold); }
+
+    /* Top-right Action Bar (Walk to | Styles | Floor plan | Gallery | Dusk) */
+    .top-right {
+      position: absolute; top: 18px; right: 18px; z-index: 10;
+      display: flex; align-items: center; gap: 6px; padding: 5px;
+      border-radius: 16px; background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .nav-btn {
+      cursor: pointer; border: none; background: transparent; color: var(--text);
+      padding: 8px 13px; border-radius: 11px; font-size: 12px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 6px; transition: background 0.15s, color 0.15s;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.10); }
+    .nav-btn.primary { background: var(--gold); color: var(--gold-ink); font-weight: 600; }
+    .nav-btn.primary:hover { background: #f6dfad; }
+    .nav-btn.active { background: rgba(240, 211, 150, 0.22); color: var(--gold); }
+    .icon-btn { padding: 8px 10px; font-size: 14px; }
+
+    /* Right Floating Floor Selector (Terrace / First / Ground / Outside) */
+    .floor-rail {
+      position: absolute; right: 18px; top: 50%; transform: translateY(-50%); z-index: 10;
+      display: flex; flex-direction: column; gap: 4px; padding: 6px;
+      border-radius: 16px; background: var(--glass); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+    }
+    .floor-btn {
+      cursor: pointer; border: none; background: transparent; color: var(--muted);
+      padding: 8px 14px; border-radius: 10px; font-size: 12px; font-weight: 500;
+      text-align: left; display: flex; align-items: center; gap: 8px; transition: 0.15s;
+    }
+    .floor-btn::before {
+      content: ""; width: 5px; height: 5px; border-radius: 50%; background: rgba(255,255,255,0.28);
+    }
+    .floor-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
+    .floor-btn.active { background: var(--gold); color: var(--gold-ink); font-weight: 600; }
+    .floor-btn.active::before { background: var(--gold-ink); }
+
+    /* Bottom Center Walk Inside CTA + Controls Bar */
+    .bottom-dock {
+      position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 10;
+      display: flex; flex-direction: column; align-items: center; gap: 10px; pointer-events: none;
+    }
+    .walk-cta {
+      pointer-events: auto; cursor: pointer; border: none;
+      padding: 12px 26px; border-radius: 999px;
+      background: var(--gold); color: var(--gold-ink);
+      font-size: 14px; font-weight: 600; letter-spacing: 0.01em;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34); transition: transform 0.14s, background 0.14s;
+    }
+    .walk-cta:hover { transform: translateY(-1px); background: #f8e2b2; }
+    .walk-cta.hidden { display: none; }
+    .controls-bar {
+      pointer-events: auto;
+      display: flex; align-items: center; gap: 14px; padding: 7px 14px; border-radius: 12px;
+      background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(12px);
+      font-size: 11px; color: var(--muted); white-space: nowrap;
+    }
+    .key {
+      display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 10px;
+      background: rgba(255, 255, 255, 0.10); border: 1px solid rgba(255, 255, 255, 0.16);
+      color: var(--text); font-family: "JetBrains Mono", monospace;
+    }
+
+    /* Glassmorphic Drawers (Walk to, Styles, Cutaway Floor Plan, Gallery) */
+    .drawer {
+      position: absolute; top: 72px; right: 18px; z-index: 15;
+      width: min(350px, calc(100vw - 36px)); max-height: calc(100vh - 150px); overflow-y: auto;
+      padding: 16px; border-radius: 18px;
+      background: var(--glass-strong); border: 1px solid var(--border);
+      backdrop-filter: blur(18px); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.48);
+      display: none;
+    }
+    .drawer.open { display: block; }
+    .drawer h3 {
+      font-family: Georgia, serif; font-size: 16px; font-weight: 400; color: var(--gold);
+      margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;
+    }
+    .drawer-close {
+      cursor: pointer; border: none; background: transparent; color: var(--muted); font-size: 16px;
+    }
+    .room-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .room-item {
+      cursor: pointer; border: 1px solid rgba(255,255,255,0.10); border-radius: 10px;
+      background: rgba(255,255,255,0.04); padding: 9px 10px; text-align: left; color: var(--text);
+      transition: 0.14s;
+    }
+    .room-item:hover { background: rgba(240, 211, 150, 0.16); border-color: rgba(240, 211, 150, 0.45); }
+    .room-item.active { background: rgba(240, 211, 150, 0.24); border-color: var(--gold); }
+    .room-item span { display: block; font-size: 9px; color: var(--gold); text-transform: uppercase; letter-spacing: 0.1em; }
+    .room-item strong { font-size: 12px; font-weight: 500; }
+
+    .style-card {
+      cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 12px; border-radius: 12px; margin-bottom: 8px;
+      border: 1px solid rgba(255,255,255,0.10); background: rgba(255,255,255,0.04);
+      color: var(--text); width: 100%; transition: 0.14s;
+    }
+    .style-card:hover { background: rgba(255,255,255,0.09); }
+    .style-card.active { border-color: var(--gold); background: rgba(240, 211, 150, 0.16); }
+    .swatches { display: flex; gap: 4px; }
+    .swatch { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgba(255,255,255,0.3); }
+
+    #plan-svg { width: 100%; height: 240px; border-radius: 12px; background: rgba(12, 14, 16, 0.7); border: 1px solid var(--border); }
+    .plan-pin { cursor: pointer; }
+    .plan-pin circle { fill: var(--gold); stroke: #1a1814; stroke-width: 1.5; }
+    .plan-pin text { fill: #1a1814; font-size: 8px; font-weight: 700; text-anchor: middle; dominant-baseline: central; pointer-events: none; }
+
+    #error-banner {
+      display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 30; padding: 18px 24px; border-radius: 14px;
+      background: rgba(65, 16, 20, 0.92); border: 1px solid #ff6b7a; color: #ffd4d8; font-size: 13px;
+    }
+    body.hud-hidden .top-left, body.hud-hidden .top-right, body.hud-hidden .floor-rail, body.hud-hidden .bottom-dock, body.hud-hidden .drawer {
+      opacity: 0; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="gpu-canvas"></canvas>
+
+    <div class="top-left">
+      <div class="loc-pill" id="btn-home" title="Return to street view">
+        <div class="badge-13">13</div>
+        <div class="loc-meta">
+          <div class="loc-kicker" id="loc-kicker">EXTERIOR · FREE WALK</div>
+          <div class="loc-title" id="loc-title">Street view</div>
+        </div>
+      </div>
+      <div class="engine-pill" id="engine-pill">
+        <b>FLINT v5</b> · MOJO WASM + WEBGPU · Loading…
+      </div>
+    </div>
+
+    <div class="top-right">
+      <button class="nav-btn primary" id="btn-walkto">⇄ Walk to</button>
+      <button class="nav-btn" id="btn-styles">◫ Styles</button>
+      <button class="nav-btn icon-btn" id="btn-plan" title="Cutaway Floor Plans (P)">🗺</button>
+      <button class="nav-btn icon-btn" id="btn-gallery" title="Photo Gallery (G)">🖼</button>
+      <button class="nav-btn icon-btn" id="btn-dusk" title="Toggle Daylight / Dusk (N)">☾</button>
+    </div>
+
+    <div class="floor-rail" id="floor-rail">
+      <button class="floor-btn" data-floor="3">Terrace</button>
+      <button class="floor-btn" data-floor="2">First</button>
+      <button class="floor-btn" data-floor="1">Ground</button>
+      <button class="floor-btn active" data-floor="0">Outside</button>
+    </div>
+
+    <div class="bottom-dock">
+      <button class="walk-cta" id="btn-walk-inside">Walk inside →</button>
+      <div class="controls-bar">
+        <span><span class="key">W</span><span class="key">A</span><span class="key">S</span><span class="key">D</span> Move</span>
+        <span>Drag to look</span>
+        <span><span class="key">Shift</span> Faster</span>
+        <span><span class="key">N</span> Dusk</span>
+        <span><span class="key">T</span> Styles</span>
+        <span><span class="key">P</span> Plan</span>
+        <span><span class="key">H</span> Hide UI</span>
+      </div>
+    </div>
+
+    <div class="drawer" id="drawer-walkto">
+      <h3>Walk to space <button class="drawer-close" data-close>✕</button></h3>
+      <div class="room-grid" id="room-list"></div>
+    </div>
+
+    <div class="drawer" id="drawer-styles">
+      <h3>Material Palette <button class="drawer-close" data-close>✕</button></h3>
+      <div id="style-list"></div>
+    </div>
+
+    <div class="drawer" id="drawer-plan">
+      <h3>Cutaway Floor Plan <button class="drawer-close" data-close>✕</button></h3>
+      <svg id="plan-svg" viewBox="-12 -8 24 28"></svg>
+      <p style="font-size:11px;color:var(--muted);margin-top:8px;">Click any numbered pin to glide smoothly to that room.</p>
+    </div>
+
+    <div id="error-banner"></div>
+  </div>
+
+  <!-- Flint Engine v5 Thin WebGPU v37 Executor + WASM Math Bridge (zero Three.js!) -->
+  <script src="/tools/sketch_wasm_math.js"></script>
+  <script src="/tools/sketch_meshlets.js"></script>
+  <script src="/tools/sketch_megabuffer.js"></script>
+  <script src="/tools/sketch_visbuffer.js"></script>
+  <script src="/tools/sketch_webgpu.js"></script>
+
+  <script type="module">
+    const params = new URLSearchParams(location.search);
+    const gpuCanvas = document.getElementById("gpu-canvas");
+    const errBox = document.getElementById("error-banner");
+    const enginePill = document.getElementById("engine-pill");
+    const locKicker = document.getElementById("loc-kicker");
+    const locTitle = document.getElementById("loc-title");
+    const walkInsideBtn = document.getElementById("btn-walk-inside");
+    const duskBtn = document.getElementById("btn-dusk");
+
+    const FLOOR_NAMES = ["EXTERIOR", "GROUND FLOOR", "FIRST FLOOR", "ROOF TERRACE"];
+    const FLOOR_DEFAULT_ROOM = [0, 3, 7, 10];
+
+    const ROOMS = [
+      { id: 0,  name: "Street view",      floor: 0, x:  0.25, z: 16.40 },
+      { id: 1,  name: "Entry Courtyard",  floor: 0, x:  2.20, z:  8.15 },
+      { id: 2,  name: "Entry Portico",    floor: 1, x:  1.45, z:  5.20 },
+      { id: 3,  name: "Living Room",      floor: 1, x:  0.85, z:  2.55 },
+      { id: 4,  name: "Stone Lounge",     floor: 1, x: -2.30, z:  2.85 },
+      { id: 5,  name: "Dining Gallery",   floor: 1, x:  0.60, z: -1.20 },
+      { id: 6,  name: "Stair Atrium",     floor: 1, x:  3.10, z:  0.25 },
+      { id: 7,  name: "Arch Study",       floor: 2, x: -0.65, z:  2.10 },
+      { id: 8,  name: "Master Suite",     floor: 2, x:  0.65, z: -0.55 },
+      { id: 9,  name: "First Balcony",    floor: 2, x:  1.25, z:  3.55 },
+      { id: 10, name: "Roof Pavilion",    floor: 3, x:  1.80, z:  1.85 },
+      { id: 11, name: "Terrace Overlook", floor: 3, x: -3.20, z:  3.20 },
+    ];
+
+    const STYLES = [
+      {
+        id: 0, name: "Atelier", desc: "Terracotta brick · Teak · Bone stucco",
+        swatches: ["#b85838", "#8b4b24", "#e8e3d8", "#2d2f33"],
+        brick: [1.05, 0.98, 0.94], stucco: [1.02, 1.00, 0.98], timber: [1.04, 0.96, 0.90],
+        stone: [1.00, 0.98, 0.94], fabric: [0.84, 0.80, 0.73], steel: [0.09, 0.10, 0.11],
+      },
+      {
+        id: 1, name: "Honey Oak", desc: "Warm sandstone · Golden oak · Cream linen",
+        swatches: ["#d29a62", "#c4843d", "#f4eedf", "#403830"],
+        brick: [1.22, 1.18, 0.96], stucco: [1.08, 1.04, 0.95], timber: [1.32, 1.24, 0.98],
+        stone: [1.08, 1.02, 0.90], fabric: [0.92, 0.88, 0.78], steel: [0.16, 0.14, 0.12],
+      },
+      {
+        id: 2, name: "Mineral", desc: "Charcoal slate · Pale ash · Limestone",
+        swatches: ["#5a6068", "#9ea29e", "#dfe4e8", "#1f2329"],
+        brick: [0.58, 0.78, 0.92], stucco: [0.94, 0.97, 1.02], timber: [0.78, 0.88, 0.96],
+        stone: [0.88, 0.92, 0.98], fabric: [0.76, 0.79, 0.82], steel: [0.06, 0.07, 0.08],
+      },
+      {
+        id: 3, name: "Sienna", desc: "Kiln clay · Dark walnut · Warm ochre",
+        swatches: ["#943822", "#542c16", "#dfd1bc", "#261d19"],
+        brick: [0.92, 0.74, 0.66], stucco: [0.96, 0.90, 0.80], timber: [0.68, 0.56, 0.48],
+        stone: [0.92, 0.84, 0.74], fabric: [0.78, 0.70, 0.60], steel: [0.08, 0.06, 0.06],
+      },
+    ];
+
+    function showError(msg) {
+      errBox.style.display = "block";
+      errBox.textContent = msg;
+    }
+
+    function packSkyRgbU32(rgb) {
+      const r = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[0])) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[1])) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[2])) * 255)));
+      return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+
+    function lerp3(a, b, t) {
+      return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+    }
+
+    async function boot() {
+      if (!navigator.gpu || typeof globalThis.createFlintWebGPURenderer !== "function") {
+        showError("WebGPU is required for Flint Nature Villa 13. Open in Chrome/Edge with WebGPU enabled.");
+        return;
+      }
+
+      // 1. Load & instantiate Pure-Mojo `nature_villa.wasm` (zero 67 MB asset download!)
+      const tLoad0 = performance.now();
+      const wasmResp = await fetch("./nature_villa.wasm");
+      if (!wasmResp.ok) throw new Error(`Failed to fetch nature_villa.wasm (${wasmResp.status})`);
+      const wasmBytes = await wasmResp.arrayBuffer();
+      const wasmKb = Math.round(wasmBytes.byteLength / 1024);
+      const { instance } = await WebAssembly.instantiate(wasmBytes, {
+        env: globalThis.flintWasmMathImports(),
+      });
+      const W = instance.exports;
+      const mem = W.memory;
+      const heapBase = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
+      const statePtr = ((heapBase + 63) & ~63) >>> 0;
+      const stateSize = W.flint_nv_state_size() >>> 0;
+      const needBytes = statePtr + stateSize + 65536;
+      if (mem.buffer.byteLength < needBytes) {
+        mem.grow(Math.ceil((needBytes - mem.buffer.byteLength) / 65536));
+      }
+      W.flint_nv_init(statePtr);
+
+      // 2. Initialize Flint WebGPU v37 Renderer
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      let viewW = window.innerWidth || 1280;
+      let viewH = window.innerHeight || 720;
+      gpuCanvas.width = Math.round(viewW * dpr);
+      gpuCanvas.height = Math.round(viewH * dpr);
+
+      const renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
+        preferredBackend: "webgpu",
+        profile: true,
+        shadowCache: false,
+      });
+      if (!renderer) {
+        showError("Flint WebGPU renderer failed to initialize.");
+        return;
+      }
+
+      // 3. Synthesize & upload all 18 procedural 256x256 PBR textures (6 materials x Albedo/Normal/ORM) in Mojo!
+      const buf = mem.buffer;
+      const texPtr = W.flint_nv_tex_ptr(statePtr) >>> 0;
+      // Texture slots 1..18 (slot 0 is reserved by renderer)
+      for (let tid = 0; tid < 18; tid++) {
+        const dim = W.flint_nv_gen_texture(statePtr, tid);
+        const rgba = new Uint8Array(buf, texPtr, dim * dim * 4).slice();
+        renderer.uploadTexture(tid + 1, dim, dim, rgba);
+      }
+
+      // 4. Generate & upload all 13 architectural 3D meshes directly from Pure-Mojo WASM!
+      const stPosPtr = W.flint_nv_static_pos_ptr(statePtr) >>> 0;
+      const stNormPtr = W.flint_nv_static_norm_ptr(statePtr) >>> 0;
+      const stUvPtr = W.flint_nv_static_uv_ptr(statePtr) >>> 0;
+      const stIdxPtr = W.flint_nv_static_idx_ptr(statePtr) >>> 0;
+      const geometry = [];
+      let totalTris = 0;
+      for (let mid = 0; mid < 13; mid++) {
+        const vCount = W.flint_nv_build_mesh(statePtr, mid);
+        const iCount = W.flint_nv_static_idx_count(statePtr);
+        totalTris += Math.floor(iCount / 3);
+        const m = {
+          source: {
+            positions: new Float32Array(buf, stPosPtr, vCount * 3).slice(),
+            normals: new Float32Array(buf, stNormPtr, vCount * 3).slice(),
+            uvs: new Float32Array(buf, stUvPtr, vCount * 2).slice(),
+            indices: new Uint32Array(buf, stIdxPtr, iCount).slice(),
+          },
+          topologyRevision: 1,
+          uploadRevision: 1,
+        };
+        geometry.push(m);
+        renderer.uploadMesh(mid, m);
+      }
+      const loadMs = Math.round(performance.now() - tLoad0);
+
+      // 5. Bind zero-copy views for Mojo's camera, 28 clustered dusk lights & HUD state
+      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
+      const viewProjView = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 16);
+      const lightRows = new Float32Array(buf, W.flint_nv_lights_ptr(statePtr) >>> 0, 28 * 16);
+      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
+      const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+      // Apply optional query params (?room=3&dusk=1&style=1) for instant deep-links / verification!
+      let activeStyle = Math.max(0, Math.min(3, parseInt(params.get("style") || "0", 10) || 0));
+      let isDusk = params.get("dusk") === "1";
+      let activeRoom = Math.max(0, Math.min(ROOMS.length - 1, parseInt(params.get("room") || "0", 10) || 0));
+      W.flint_nv_set_style(statePtr, activeStyle);
+      W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 1);
+      if (activeRoom > 0) W.flint_nv_walk_to(statePtr, activeRoom, 1);
+
+      // 6. Populate Interactive Luxury UI (Walk to, Styles, Cutaway Floor Plan)
+      const roomListEl = document.getElementById("room-list");
+      const styleListEl = document.getElementById("style-list");
+      const planSvg = document.getElementById("plan-svg");
+      const drawers = {
+        walkto: document.getElementById("drawer-walkto"),
+        styles: document.getElementById("drawer-styles"),
+        plan: document.getElementById("drawer-plan"),
+      };
+      function toggleDrawer(name) {
+        for (const [k, el] of Object.entries(drawers)) {
+          if (k === name) el.classList.toggle("open");
+          else el.classList.remove("open");
+        }
+      }
+      document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => toggleDrawer("")));
+
+      function goRoom(rid, instant = false) {
+        activeRoom = rid;
+        W.flint_nv_walk_to(statePtr, rid, instant ? 1 : 0);
+        syncUiState();
+      }
+
+      function setDusk(on) {
+        isDusk = Boolean(on);
+        W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 0);
+        duskBtn.classList.toggle("active", isDusk);
+        duskBtn.textContent = isDusk ? "☀" : "☾";
+      }
+
+      function setStyle(sid) {
+        activeStyle = sid % STYLES.length;
+        W.flint_nv_set_style(statePtr, activeStyle);
+        renderStylesUi();
+      }
+
+      function renderRoomsUi() {
+        roomListEl.innerHTML = "";
+        for (const r of ROOMS) {
+          const b = document.createElement("button");
+          b.className = "room-item" + (r.id === activeRoom ? " active" : "");
+          b.innerHTML = `<span>${FLOOR_NAMES[r.floor]}</span><strong>${r.name}</strong>`;
+          b.addEventListener("click", () => { goRoom(r.id, false); toggleDrawer(""); });
+          roomListEl.appendChild(b);
+        }
+      }
+
+      function renderStylesUi() {
+        styleListEl.innerHTML = "";
+        for (const s of STYLES) {
+          const b = document.createElement("button");
+          b.className = "style-card" + (s.id === activeStyle ? " active" : "");
+          b.innerHTML = `
+            <div style="text-align:left">
+              <div style="font-size:13px;font-weight:600">${s.name}</div>
+              <div style="font-size:10px;color:var(--muted);margin-top:2px">${s.desc}</div>
+            </div>
+            <div class="swatches">${s.swatches.map((c) => `<span class="swatch" style="background:${c}"></span>`).join("")}</div>
+          `;
+          b.addEventListener("click", () => setStyle(s.id));
+          styleListEl.appendChild(b);
+        }
+      }
+
+      function renderPlanSvg() {
+        // Architectural cutaway blueprint + clickable room pins + live player marker
+        const svgNS = "http://www.w3.org/2000/svg";
+        planSvg.innerHTML = `
+          <rect x="-10" y="-5.5" width="20" height="14" fill="rgba(255,245,225,0.04)" stroke="rgba(240,211,150,0.3)" stroke-width="0.16" rx="0.4"/>
+          <rect x="-5.2" y="-5.2" width="10.4" height="10.4" fill="rgba(184,88,56,0.14)" stroke="rgba(240,211,150,0.65)" stroke-width="0.22"/>
+          <line x1="1.85" y1="-4.0" x2="1.85" y2="0.8" stroke="rgba(240,211,150,0.45)" stroke-width="0.18"/>
+          <line x1="-9.4" y1="7.65" x2="-0.5" y2="7.65" stroke="rgba(240,211,150,0.55)" stroke-width="0.24"/>
+          <rect x="-11" y="9.5" width="22" height="8" fill="rgba(120,130,145,0.12)" stroke="none"/>
+          <text x="0" y="14.5" fill="rgba(240,211,150,0.45)" font-size="1.2" text-anchor="middle" font-family="Georgia,serif">STREET</text>
+          <circle id="plan-player" cx="0" cy="16" r="0.65" fill="#52f2ff" stroke="#ffffff" stroke-width="0.2"/>
+        `;
+        for (const r of ROOMS) {
+          const g = document.createElementNS(svgNS, "g");
+          g.setAttribute("class", "plan-pin");
+          g.setAttribute("transform", `translate(${r.x}, ${r.z})`);
+          g.innerHTML = `<circle r="1.05"/><text>${r.id + 1}</text><title>${r.name}</title>`;
+          g.addEventListener("click", () => { goRoom(r.id, false); });
+          planSvg.appendChild(g);
+        }
+      }
+
+      function syncUiState() {
+        const fl = Math.round(hudState[7] || 0);
+        const rm = ROOMS[activeRoom] || ROOMS[0];
+        locKicker.textContent = `${FLOOR_NAMES[fl]} · ${hudState[9] > 0.5 ? "WALKING" : "FREE WALK"}`;
+        locTitle.textContent = rm.name;
+        walkInsideBtn.classList.toggle("hidden", fl !== 0);
+        document.querySelectorAll(".floor-btn").forEach((b) => {
+          b.classList.toggle("active", parseInt(b.dataset.floor, 10) === fl);
+        });
+        renderRoomsUi();
+      }
+
+      renderRoomsUi();
+      renderStylesUi();
+      renderPlanSvg();
+      duskBtn.classList.toggle("active", isDusk);
+      duskBtn.textContent = isDusk ? "☀" : "☾";
+
+      document.getElementById("btn-home").addEventListener("click", () => goRoom(0, false));
+      document.getElementById("btn-walk-inside").addEventListener("click", () => goRoom(3, false));
+      document.getElementById("btn-walkto").addEventListener("click", () => toggleDrawer("walkto"));
+      document.getElementById("btn-styles").addEventListener("click", () => toggleDrawer("styles"));
+      document.getElementById("btn-plan").addEventListener("click", () => toggleDrawer("plan"));
+      document.getElementById("btn-gallery").addEventListener("click", () => {
+        goRoom((activeRoom + 1) % ROOMS.length, false);
+      });
+      duskBtn.addEventListener("click", () => setDusk(!isDusk));
+      document.querySelectorAll(".floor-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          const fl = parseInt(b.dataset.floor, 10);
+          goRoom(FLOOR_DEFAULT_ROOM[fl] || 0, false);
+        });
+      });
+
+      // 7. Interactive Free-Walk Controls (WASD/Arrows + Drag/Pointer-Lock + Wheel Zoom)
+      const keys = new Set();
+      let dragging = false, lastX = 0, lastY = 0;
+      let lookDx = 0, lookDy = 0, zoomDelta = 0;
+
+      window.addEventListener("keydown", (e) => {
+        const k = e.code;
+        keys.add(k);
+        if (k === "KeyN") setDusk(!isDusk);
+        if (k === "KeyT") toggleDrawer("styles");
+        if (k === "KeyM") toggleDrawer("walkto");
+        if (k === "KeyP") toggleDrawer("plan");
+        if (k === "KeyG") goRoom((activeRoom + 1) % ROOMS.length, false);
+        if (k === "KeyH") document.body.classList.toggle("hud-hidden");
+        if (k === "KeyL" && gpuCanvas.requestPointerLock) {
+          try { gpuCanvas.requestPointerLock(); } catch {}
+        }
+      });
+      window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+      gpuCanvas.addEventListener("mousedown", (e) => {
+        dragging = true; lastX = e.clientX; lastY = e.clientY;
+      });
+      window.addEventListener("mouseup", () => { dragging = false; });
+      window.addEventListener("mousemove", (e) => {
+        if (document.pointerLockElement === gpuCanvas) {
+          lookDx -= e.movementX * 0.0026;
+          lookDy -= e.movementY * 0.0022;
+        } else if (dragging) {
+          lookDx -= (e.clientX - lastX) * 0.0034;
+          lookDy -= (e.clientY - lastY) * 0.0028;
+          lastX = e.clientX; lastY = e.clientY;
+        }
+      });
+      gpuCanvas.addEventListener("wheel", (e) => {
+        zoomDelta += Math.sign(e.deltaY);
+      }, { passive: true });
+      window.addEventListener("resize", () => {
+        viewW = window.innerWidth || 1280;
+        viewH = window.innerHeight || 720;
+        const cdpr = Math.min(2, window.devicePixelRatio || 1);
+        gpuCanvas.width = Math.round(viewW * cdpr);
+        gpuCanvas.height = Math.round(viewH * cdpr);
+      });
+
+      let prevNow = performance.now();
+      let fpsSmooth = 60.0;
+      let frameCount = 0;
+
+      globalThis.__FLINT_VILLA__ = {
+        goRoom,
+        setDusk,
+        setStyle,
+        getTelemetry: () => {
+          const st = renderer.getStats?.() || {};
+          return {
+            engine: "Pure-Mojo-WASM32+WebGPU",
+            wasmKb,
+            loadMs,
+            totalTris,
+            frameCount,
+            fps: fpsSmooth,
+            gpuFrameMs: st.gpuFrameMs,
+            cpuSubmitMs: st.cpuSubmitMs,
+            duskMix: hudState[5],
+            style: STYLES[activeStyle].name,
+            room: ROOMS[activeRoom]?.name,
+          };
+        },
+      };
+
+      function tick(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.92 + (1.0 / dt) * 0.08;
+
+        const moveFwd = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+        const moveRight = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+        const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? 1 : 0;
+
+        const rw = gpuCanvas.width;
+        const rh = gpuCanvas.height;
+        const aspect = rw / Math.max(1, rh);
+
+        W.flint_nv_step(statePtr, dt, moveFwd, moveRight, sprint, lookDx, lookDy, zoomDelta, aspect);
+        lookDx = 0; lookDy = 0; zoomDelta = 0;
+
+        const dm = hudState[5]; // 0=Daylight, 1=Dusk
+        const stStyle = STYLES[activeStyle];
+
+        // Dynamic Daylight <-> Dusk atmospheric lighting & AgX exposure grading
+        renderer.setStylizedPost({
+          exposure: 2.35 - dm * 0.35,
+          bloomStrength: 0.14 + dm * 0.32,
+          lutStrength: 0.0,
+          inkStrength: 0.0,
+          kuwaharaStrength: 0.0,
+          hatchStrength: 0.0,
+        });
+
+        const skyZenith = lerp3([0.14, 0.31, 0.56], [0.014, 0.024, 0.068], dm);
+        const skyHorizon = lerp3([0.52, 0.66, 0.80], [0.16, 0.12, 0.18], dm);
+        const skyPacked = [packSkyRgbU32(skyZenith), packSkyRgbU32(skyHorizon)];
+        const sunDir = lerp3([-0.54, 0.68, 0.49], [-0.72, 0.18, -0.66], dm);
+        const sunCol = lerp3([1.85, 1.68, 1.44], [0.22, 0.16, 0.24], dm);
+        const envVal = [1.05 - dm * 0.72, 1.00 - dm * 0.48];
+        const emBoost = 0.45 + dm * 5.6;
+
+        // 13 architectural draws bound to Mojo-synthesized Albedo + Normal + ORM textures!
+        // Texture slots: Brick=1..3, Timber=4..6, Stucco=7..9, Stone=10..12, Asphalt=13..15, Foliage=16..18
+        const draws = [
+          { id: 0,  handle: 1,  matrix: identityMat, color: stStyle.brick,  surface: [0.85, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [1, 2, 3, 0], doubleSided: false },
+          { id: 1,  handle: 2,  matrix: identityMat, color: stStyle.stucco, surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [7, 8, 9, 0], doubleSided: false },
+          { id: 2,  handle: 3,  matrix: identityMat, color: stStyle.timber, surface: [0.58, 0.0, 1.0, 0.0], coat: [0.22, 0.25], emission: [0,0,0], maps: [4, 5, 6, 0], doubleSided: false },
+          { id: 3,  handle: 4,  matrix: identityMat, color: stStyle.steel,  surface: [0.34, 0.78, 1.0, 0.0], coat: [0.25, 0.2], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
+          { id: 4,  handle: 5,  matrix: identityMat, color: stStyle.stone,  surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [10, 11, 12, 0], doubleSided: false },
+          { id: 5,  handle: 6,  matrix: identityMat, color: [1.0, 1.0, 1.0], surface: [0.85, 0.0, 1.0, 0.0], coat: [0.05, 0.4], emission: [0,0,0], maps: [13, 14, 15, 0], doubleSided: false },
+          { id: 6,  handle: 7,  matrix: identityMat, color: stStyle.fabric, surface: [0.92, 0.0, 1.0, 0.0], coat: [0.0, 0.3], emission: [0,0,0], maps: [7, 8, 9, 0], doubleSided: false },
+          { id: 8,  handle: 8,  matrix: identityMat, color: [0.32, 0.24, 0.18], surface: [0.92, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [4, 5, 6, 0], doubleSided: false },
+          { id: 9,  handle: 9,  matrix: identityMat, color: [0.76, 0.86, 0.72], surface: [0.74, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], doubleSided: false },
+          { id: 10, handle: 10, matrix: identityMat, color: [1.12, 1.24, 0.88], surface: [0.68, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], doubleSided: false },
+          { id: 11, handle: 11, matrix: identityMat, color: [1.0, 0.88, 0.65], surface: [0.2, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [1.0 * emBoost, 0.76 * emBoost, 0.42 * emBoost], maps: [0, 0, 0, 0], doubleSided: false },
+          { id: 12, handle: 12, matrix: identityMat, color: [0.76, 0.44, 0.28], surface: [0.42, 0.12, 1.0, 0.0], coat: [0.4, 0.15], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
+          // Translucent architectural glazing (rendered last in transparent pass!)
+          { id: 7,  handle: 13, matrix: identityMat, color: [0.58, 0.72, 0.78], surface: [0.05, 0.12, 0.28, 0.0], opacity: 0.28, coat: [1.0, 0.04], emission: [0.02, 0.03, 0.04], maps: [0, 0, 0, 0], doubleSided: true, transparent: true, blend: true },
+        ];
+
+        renderer.renderFrame({
+          width: rw, height: rh,
+          viewProj: viewProjView,
+          eye: [cameraBuf[16], cameraBuf[17], cameraBuf[18]],
+          forward: [cameraBuf[19], cameraBuf[20], cameraBuf[21]],
+          right: [cameraBuf[22], cameraBuf[23], cameraBuf[24]],
+          up: [cameraBuf[25], cameraBuf[26], cameraBuf[27]],
+          tanHalfFov: cameraBuf[28],
+          aspect, halfHeight: 0,
+          time: cameraBuf[30],
+          frame: {
+            sun: sunDir,
+            sunlight: sunCol,
+            sky: skyPacked,
+            environment: envVal,
+            fogDensity: 0.0045 + dm * 0.004,
+            lights: lightRows,
+          },
+          draws,
+          geometry,
+          lightRows,
+        });
+
+        // Update live telemetry pill & floor-plan dot every 8 frames
+        if ((frameCount & 7) === 0) {
+          const st = renderer.getStats?.() || {};
+          const gpuStr = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU`;
+          enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuStr} · 28 LIGHTS · 0 MB JPEGs`;
+          const pp = document.getElementById("plan-player");
+          if (pp) { pp.setAttribute("cx", hudState[0].toFixed(2)); pp.setAttribute("cy", hudState[2].toFixed(2)); }
+          syncUiState();
+        }
+
+        frameCount++;
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    }
+
+    boot().catch((err) => {
+      console.error(err);
+      showError(`Init error: ${err?.message || err}`);
+    });
+  </script>
+</body>
+</html>
