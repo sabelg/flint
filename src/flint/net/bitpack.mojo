@@ -255,7 +255,7 @@ def pack_quat_smallest_three(q_in: Quat) -> UInt32:
         var hi1 = min(max_coord, lo1 + 1)
         var hi2 = min(max_coord, lo2 + 1)
 
-        for corner in range(8):
+        comptime for corner in range(8):
             var i0 = hi0 if (corner & 1) != 0 else lo0
             var i1 = hi1 if (corner & 2) != 0 else lo1
             var i2 = hi2 if (corner & 4) != 0 else lo2

@@ -49,6 +49,7 @@ from flint.physics.narrowphase import (
     collide_capsule_capsule,
     collide_capsule_box,
     collide_box_box,
+    _collide_box_axes,
     collide_convex_convex,
     collide_convex_convex_cached,
     collide_convex_sphere,
@@ -957,7 +958,10 @@ def _collide_box_box_spec(
     row_b: Int,
     speculative_dist: Float32,
 ) -> ContactManifold:
-    var m = collide_box_box(pos_a, rot_a, half_a, pos_b, rot_b, half_b, row_a, row_b)
+    # The speculative retry only translates A. Both frames stay unchanged.
+    var axes_a = get_box_axes(rot_a)
+    var axes_b = get_box_axes(rot_b)
+    var m = _collide_box_axes(pos_a, axes_a, half_a, pos_b, axes_b, half_b, row_a, row_b)
     if m.has_collision or speculative_dist <= Float32(0.0):
         return m^
     var ha = 0
@@ -977,7 +981,7 @@ def _collide_box_box_spec(
         var diff = pos_b - pos_a
         n = diff.normalized() if diff.length_squared() > Float32(1.0e-8) else Vec3(0, 1, 0)
     var shift = dist + Float32(1.0e-4)
-    var ms = collide_box_box(pos_a + n * shift, rot_a, half_a, pos_b, rot_b, half_b, row_a, row_b)
+    var ms = _collide_box_axes(pos_a + n * shift, axes_a, half_a, pos_b, axes_b, half_b, row_a, row_b)
     if ms.has_collision and ms.count > 0 and ms.normal.dot(n) >= Float32(0.9):
         for pi in range(ms.count):
             var cp = ms.get_point(pi)
@@ -9030,6 +9034,7 @@ struct PhysicsWorld(Resource, Movable):
                 cache_b = other_id
 
             var sm = Manifold(m_a, m_b, b_moves, other_id, solver_normal)
+            sm.points.reserve(nm.count)
             sm.ia = row_to_solver[m_a]
             sm.ib = row_to_solver[m_b] if b_moves else sbodies.static_index
             sm.friction = sqrt(max(Float32(0.0), self.bodies[ra].friction * self.bodies[rb].friction))
@@ -9066,7 +9071,18 @@ struct PhysicsWorld(Resource, Movable):
             solver_manifolds.append(sm^)
 
         # Sort manifolds deterministically by unique graph key for ConstraintGraph.assign
-        if len(solver_manifolds) > 0:
+        # Strictly increasing keys already have ordinal zero and are in
+        # solver order. Equal keys still need the per-pair ordinal below.
+        var sorted_unique = True
+        for i in range(1, len(graph_keys)):
+            if graph_keys[i] <= graph_keys[i - 1]:
+                sorted_unique = False
+                break
+        if len(solver_manifolds) > 0 and sorted_unique:
+            var colours = self.graph.assign(graph_keys, graph_ra, graph_rb, n_rows)
+            for mi in range(len(solver_manifolds)):
+                solver_manifolds[mi].colour = colours[mi]
+        elif len(solver_manifolds) > 0:
             var m_order = stable_order(graph_keys)
             var sorted_keys = List[Int](capacity=len(m_order))
             var sorted_ra = List[Int](capacity=len(m_order))

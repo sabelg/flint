@@ -36,6 +36,7 @@ from flint.net.crypto import (
     AEAD_TAG_BYTES,
     AeadKey,
     StatelessCookieAuth,
+    aead_seal,
     aead_seal_raw,
 )
 from flint.net.hub import NetHub
@@ -688,6 +689,33 @@ def _seal_rb_packet(
     return pkt^
 
 
+def test_aead_block_boundaries() raises:
+    # Independent ChaCha20Poly1305 known answers (Python cryptography).
+    # Key, AAD and plaintext all start at byte 0 and increment by one.
+    var key = AeadKey.from_u64x4(
+        0x0706050403020100, 0x0F0E0D0C0B0A0908, 0x1716151413121110, 0x1F1E1D1C1B1A1918,
+    )
+    var cases: List[Tuple[Int, Int, String]] = [
+        (0, 0, "dae3df77302210dfc7e276eb46e9e5d1"),
+        (21, 73, "b20c1cc17f2d664193954b0beee8097a"),
+        (16, 64, "dafc231f94a414d17fb9ff23790c237d"),
+        (1, 15, "a133085361acbefad8b1b984f919e181"),
+    ]
+    for i in range(len(cases)):
+        var aad = List[UInt8]()
+        var plaintext = List[UInt8]()
+        for j in range(cases[i][0]):
+            aad.append(UInt8(j))
+        for j in range(cases[i][1]):
+            plaintext.append(UInt8(j))
+        var sealed = List[UInt8]()
+        aead_seal(key, UInt64(42 + i), aad, plaintext, sealed)
+        var tag = _hex(cases[i][2])
+        assert_equal(len(sealed), len(plaintext) + AEAD_TAG_BYTES)
+        for j in range(AEAD_TAG_BYTES):
+            assert_equal(sealed[len(plaintext) + j], tag[j])
+
+
 def test_6_rollback_aead_bounds_and_gravity() raises:
     var sim = VirtualNetSim(seed=0xAEAD55, one_way_latency_ms=5.0, jitter_ms=0.0, loss_rate=0.0)
     var ep0 = sim.create_ipv4_peer(0, 9630)
@@ -815,5 +843,6 @@ def main() raises:
     test_3_hub_handshake_security()
     test_4_channel_security_and_unordered_track()
     test_5_replicator_hardening()
+    test_aead_block_boundaries()
     test_6_rollback_aead_bounds_and_gravity()
     print("[PASS] ALL WAVE 1 NETCODE & CRYPTO SECURITY TESTS PASSED")

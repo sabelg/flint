@@ -37,7 +37,7 @@ from flint.core.jobs import run_jobs, JobPool
 from flint.core.profiler import ZONE_SOLVER
 from flint.platform.os import open_read, close_fd, os_yield_thread
 from flint.physics.solver_bodies import (
-    LANES, F8, I8, V8, S8, SolverBodies, Sym3, ld, st, ld_i, gather, scatter, rotate_vec,
+    LANES, F8, I8, V8, S8, WideVec3, WideSym3, SolverBodies, Sym3, ld, st, ld_i, gather, scatter, rotate_vec,
 )
 from flint.physics.joints import (
     Joint, JointRow, Softness, make_soft, joint_warm, joint_solve, joint_should_break,
@@ -530,57 +530,60 @@ struct WideContacts(Movable):
             self.refresh_batch_effective_masses(bodies, batch)
 
     @always_inline
-    def lane_v(self, field: Int, batch: Int) -> V8:
+    def lane_v[width: Int = LANES](self, field: Int, batch: Int) -> WideVec3[width]:
         var at = self.lane_at(field, batch)
         var step = self.batches * LANES
-        return V8(ld(self.lanes, at), ld(self.lanes, at + step), ld(self.lanes, at + 2 * step))
+        return WideVec3[width](ld[width](self.lanes, at), ld[width](self.lanes, at + step), ld[width](self.lanes, at + 2 * step))
 
     @always_inline
-    def lane_s(self, field: Int, batch: Int) -> S8:
+    def lane_s[width: Int = LANES](self, field: Int, batch: Int) -> WideSym3[width]:
         var at = self.lane_at(field, batch)
         var step = self.batches * LANES
-        return S8(
-            ld(self.lanes, at), ld(self.lanes, at + step), ld(self.lanes, at + 2 * step),
-            ld(self.lanes, at + 3 * step), ld(self.lanes, at + 4 * step), ld(self.lanes, at + 5 * step),
+        return WideSym3[width](
+            ld[width](self.lanes, at), ld[width](self.lanes, at + step), ld[width](self.lanes, at + 2 * step),
+            ld[width](self.lanes, at + 3 * step), ld[width](self.lanes, at + 4 * step), ld[width](self.lanes, at + 5 * step),
         )
 
     @always_inline
-    def point_v(self, field: Int, batch: Int, p: Int) -> V8:
+    def point_v[width: Int = LANES](self, field: Int, batch: Int, p: Int) -> WideVec3[width]:
         var at = self.point_at(field, batch, p)
         var step = self.batches * POINTS * LANES
-        return V8(ld(self.points, at), ld(self.points, at + step), ld(self.points, at + 2 * step))
+        return WideVec3[width](ld[width](self.points, at), ld[width](self.points, at + step), ld[width](self.points, at + 2 * step))
 
 
 @fieldwise_init
-struct BodyLanes(Copyable, ImplicitlyCopyable, Movable):
-    var v: V8
-    var w: V8
+struct _BodyLanes[width: Int = LANES](Copyable, ImplicitlyCopyable, Movable):
+    var v: WideVec3[Self.width]
+    var w: WideVec3[Self.width]
+
+
+comptime BodyLanes = _BodyLanes[LANES]
 
 
 @always_inline
-def gather_motion(bodies: SolverBodies, index: I8) -> BodyLanes:
-    return BodyLanes(
-        V8(gather(bodies.vx, index), gather(bodies.vy, index), gather(bodies.vz, index)),
-        V8(gather(bodies.wx, index), gather(bodies.wy, index), gather(bodies.wz, index)),
+def gather_motion[width: Int = LANES](bodies: SolverBodies, index: SIMD[DType.int32, width]) -> _BodyLanes[width]:
+    return _BodyLanes[width](
+        WideVec3[width](gather[width](bodies.vx, index), gather[width](bodies.vy, index), gather[width](bodies.vz, index)),
+        WideVec3[width](gather[width](bodies.wx, index), gather[width](bodies.wy, index), gather[width](bodies.wz, index)),
     )
 
 
 @always_inline
-def scatter_motion(mut bodies: SolverBodies, index: I8, motion: BodyLanes):
+def scatter_motion[width: Int = LANES](mut bodies: SolverBodies, index: SIMD[DType.int32, width], motion: _BodyLanes[width]):
     var limit = bodies.count
-    scatter(bodies.vx, index, motion.v.x, limit)
-    scatter(bodies.vy, index, motion.v.y, limit)
-    scatter(bodies.vz, index, motion.v.z, limit)
-    scatter(bodies.wx, index, motion.w.x, limit)
-    scatter(bodies.wy, index, motion.w.y, limit)
-    scatter(bodies.wz, index, motion.w.z, limit)
+    scatter[width](bodies.vx, index, motion.v.x, limit)
+    scatter[width](bodies.vy, index, motion.v.y, limit)
+    scatter[width](bodies.vz, index, motion.v.z, limit)
+    scatter[width](bodies.wx, index, motion.w.x, limit)
+    scatter[width](bodies.wy, index, motion.w.y, limit)
+    scatter[width](bodies.wz, index, motion.w.z, limit)
 
 
 @always_inline
-def quat_delta_displacement(dq_xyz: V8, dqw: F8, r0: V8) -> V8:
+def quat_delta_displacement[width: Int = LANES](dq_xyz: WideVec3[width], dqw: SIMD[DType.float32, width], r0: WideVec3[width]) -> WideVec3[width]:
     """Exact quaternion delta rotation `dr(dq, r0) = 2 * dq_xyz x (dq_xyz x r0 + dqw * r0)`
     with zero trigonometric (`sin`/`cos`) calls and zero lever-arm stretching."""
-    return dq_xyz.cross(dq_xyz.cross(r0) + r0.scale(dqw)).scale(F8(2.0))
+    return dq_xyz.cross(dq_xyz.cross(r0) + r0.scale(dqw)).scale(SIMD[DType.float32, width](2.0))
 
 
 @always_inline
@@ -595,40 +598,51 @@ def rodrigues_displacement(da: V8, r: V8) -> V8:
 
 
 def warm_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int):
-    var ia_index = ld_i(c.ia, batch * LANES)
-    var ib_index = ld_i(c.ib, batch * LANES)
-    var a = gather_motion(bodies, ia_index)
-    var b = gather_motion(bodies, ib_index)
-    var dqa_xyz = V8(gather(bodies.dqx, ia_index), gather(bodies.dqy, ia_index), gather(bodies.dqz, ia_index))
-    var dqaw = gather(bodies.dqw, ia_index)
-    var dqb_xyz = V8(gather(bodies.dqx, ib_index), gather(bodies.dqy, ib_index), gather(bodies.dqz, ib_index))
-    var dqbw = gather(bodies.dqw, ib_index)
-    var n = c.lane_v(L_NX, batch)
-    var t1 = c.lane_v(L_T1X, batch)
-    var t2 = c.lane_v(L_T2X, batch)
-    var ma = ld(c.lanes, c.lane_at(L_MA, batch))
-    var mb = ld(c.lanes, c.lane_at(L_MB, batch))
-    var ia = c.lane_s(L_IA, batch)
-    var ib = c.lane_s(L_IB, batch)
+    _warm_batch[False, LANES](c, bodies, batch)
+
+
+def _warm_batch[STATIC_B: Bool, width: Int](mut c: WideContacts, mut bodies: SolverBodies, batch: Int):
+    var ia_index = ld_i[width](c.ia, batch * LANES)
+    var ib_index = ld_i[width](c.ib, batch * LANES)
+    var a = gather_motion[width](bodies, ia_index)
+    var b = _BodyLanes[width](WideVec3[width].zero(), WideVec3[width].zero())
+    comptime if not STATIC_B:
+        b = gather_motion[width](bodies, ib_index)
+    var dqa_xyz = WideVec3[width](gather[width](bodies.dqx, ia_index), gather[width](bodies.dqy, ia_index), gather[width](bodies.dqz, ia_index))
+    var dqaw = gather[width](bodies.dqw, ia_index)
+    var dqb_xyz = WideVec3[width].zero()
+    var dqbw = SIMD[DType.float32, width](1)
+    comptime if not STATIC_B:
+        dqb_xyz = WideVec3[width](gather[width](bodies.dqx, ib_index), gather[width](bodies.dqy, ib_index), gather[width](bodies.dqz, ib_index))
+        dqbw = gather[width](bodies.dqw, ib_index)
+    var n = c.lane_v[width](L_NX, batch)
+    var t1 = c.lane_v[width](L_T1X, batch)
+    var t2 = c.lane_v[width](L_T2X, batch)
+    var ma = ld[width](c.lanes, c.lane_at(L_MA, batch))
+    var mb = ld[width](c.lanes, c.lane_at(L_MB, batch))
+    var ia = c.lane_s[width](L_IA, batch)
+    var ib = c.lane_s[width](L_IB, batch)
     for p in range(c.point_counts[batch]):
-        var ra0 = c.point_v(P_RAX, batch, p)
-        var rb0 = c.point_v(P_RBX, batch, p)
-        var ra = ra0 + quat_delta_displacement(dqa_xyz, dqaw, ra0)
-        var rb = rb0 + quat_delta_displacement(dqb_xyz, dqbw, rb0)
+        var ra0 = c.point_v[width](P_RAX, batch, p)
+        var ra = ra0 + quat_delta_displacement[width](dqa_xyz, dqaw, ra0)
         var impulse = (
-            n.scale(ld(c.points, c.point_at(P_NIMP, batch, p)))
-            + t1.scale(ld(c.points, c.point_at(P_T1IMP, batch, p)))
-            + t2.scale(ld(c.points, c.point_at(P_T2IMP, batch, p)))
+            n.scale(ld[width](c.points, c.point_at(P_NIMP, batch, p)))
+            + t1.scale(ld[width](c.points, c.point_at(P_T1IMP, batch, p)))
+            + t2.scale(ld[width](c.points, c.point_at(P_T2IMP, batch, p)))
         )
         a.v = a.v + impulse.scale(ma)
         a.w = a.w + ia.apply(ra.cross(impulse))
-        b.v = b.v - impulse.scale(mb)
-        b.w = b.w - ib.apply(rb.cross(impulse))
-    var roll = c.lane_v(L_RI, batch)
+        comptime if not STATIC_B:
+            var rb0 = c.point_v[width](P_RBX, batch, p)
+            var rb = rb0 + quat_delta_displacement[width](dqb_xyz, dqbw, rb0)
+            b.v = b.v - impulse.scale(mb)
+            b.w = b.w - ib.apply(rb.cross(impulse))
+    var roll = c.lane_v[width](L_RI, batch)
     a.w = a.w + ia.apply(roll)
-    b.w = b.w - ib.apply(roll)
-    scatter_motion(bodies, ia_index, a)
-    scatter_motion(bodies, ib_index, b)
+    scatter_motion[width](bodies, ia_index, a)
+    comptime if not STATIC_B:
+        b.w = b.w - ib.apply(roll)
+        scatter_motion[width](bodies, ib_index, b)
 
 
 def solve_batch(
@@ -639,131 +653,183 @@ def solve_batch(
     use_bias: Bool,
     push_max_speed: Float32,
 ):
+    # All-static second bodies (terrain, walls and sleeping bodies) share
+    # the immutable zero body. Avoid gathering and scattering eight copies
+    # of it, and eliminate the zero side of the contact Jacobian.
+    if ld_i(c.ib, batch * LANES).eq(I8(Int32(bodies.static_index))).reduce_and():
+        _solve_batch[True, LANES](c, bodies, batch, inv_h, use_bias, push_max_speed)
+    else:
+        _solve_batch[False, LANES](c, bodies, batch, inv_h, use_bias, push_max_speed)
+
+
+def _solve_batch[STATIC_B: Bool, width: Int](
+    mut c: WideContacts,
+    mut bodies: SolverBodies,
+    batch: Int,
+    inv_h: Float32,
+    use_bias: Bool,
+    push_max_speed: Float32,
+):
     """Normal rows (soft, with bias when `use_bias`), coupled 2x2 tangent friction,
     then rolling resistance, using substep-rotated lever arms `ra = ra0 + dra`."""
-    var ia_index = ld_i(c.ia, batch * LANES)
-    var ib_index = ld_i(c.ib, batch * LANES)
-    var a = gather_motion(bodies, ia_index)
-    var b = gather_motion(bodies, ib_index)
-    var dpa = V8(gather(bodies.dpx, ia_index), gather(bodies.dpy, ia_index), gather(bodies.dpz, ia_index))
-    var dqa_xyz = V8(gather(bodies.dqx, ia_index), gather(bodies.dqy, ia_index), gather(bodies.dqz, ia_index))
-    var dqaw = gather(bodies.dqw, ia_index)
-    var dpb = V8(gather(bodies.dpx, ib_index), gather(bodies.dpy, ib_index), gather(bodies.dpz, ib_index))
-    var dqb_xyz = V8(gather(bodies.dqx, ib_index), gather(bodies.dqy, ib_index), gather(bodies.dqz, ib_index))
-    var dqbw = gather(bodies.dqw, ib_index)
-    var n = c.lane_v(L_NX, batch)
-    var ma = ld(c.lanes, c.lane_at(L_MA, batch))
-    var mb = ld(c.lanes, c.lane_at(L_MB, batch))
-    var ia = c.lane_s(L_IA, batch)
-    var ib = c.lane_s(L_IB, batch)
-    var bias_rate = ld(c.lanes, c.lane_at(L_BIAS_RATE, batch))
-    var soft_mass = ld(c.lanes, c.lane_at(L_MASS_SCALE, batch))
-    var soft_impulse = ld(c.lanes, c.lane_at(L_IMPULSE_SCALE, batch))
-    var zero = F8(0)
-    var one = F8(1)
-    var total_normal = F8(0)
+    comptime V = WideVec3[width]
+    comptime F = SIMD[DType.float32, width]
+    var ia_index = ld_i[width](c.ia, batch * LANES)
+    var ib_index = ld_i[width](c.ib, batch * LANES)
+    var a = gather_motion[width](bodies, ia_index)
+    var b = _BodyLanes[width](V.zero(), V.zero())
+    comptime if not STATIC_B:
+        b = gather_motion[width](bodies, ib_index)
+    var dpa = V(gather[width](bodies.dpx, ia_index), gather[width](bodies.dpy, ia_index), gather[width](bodies.dpz, ia_index))
+    var dqa_xyz = V(gather[width](bodies.dqx, ia_index), gather[width](bodies.dqy, ia_index), gather[width](bodies.dqz, ia_index))
+    var dqaw = gather[width](bodies.dqw, ia_index)
+    var dpb = V.zero()
+    var dqb_xyz = V.zero()
+    var dqbw = F(1)
+    comptime if not STATIC_B:
+        dpb = V(gather[width](bodies.dpx, ib_index), gather[width](bodies.dpy, ib_index), gather[width](bodies.dpz, ib_index))
+        dqb_xyz = V(gather[width](bodies.dqx, ib_index), gather[width](bodies.dqy, ib_index), gather[width](bodies.dqz, ib_index))
+        dqbw = gather[width](bodies.dqw, ib_index)
+    var n = c.lane_v[width](L_NX, batch)
+    var ma = ld[width](c.lanes, c.lane_at(L_MA, batch))
+    var mb = ld[width](c.lanes, c.lane_at(L_MB, batch))
+    var ia = c.lane_s[width](L_IA, batch)
+    var ib = c.lane_s[width](L_IB, batch)
+    var bias_rate = ld[width](c.lanes, c.lane_at(L_BIAS_RATE, batch))
+    var soft_mass = ld[width](c.lanes, c.lane_at(L_MASS_SCALE, batch))
+    var soft_impulse = ld[width](c.lanes, c.lane_at(L_IMPULSE_SCALE, batch))
+    var zero = F(0)
+    var one = F(1)
+    var total_normal = F(0)
+    # The normal and tangent passes use the same rotated anchors.
+    var anchors_a = Array[V, POINTS](fill=V.zero())
+    var anchors_b = Array[V, POINTS](fill=V.zero())
     for p in range(c.point_counts[batch]):
-        var ra0 = c.point_v(P_RAX, batch, p)
-        var rb0 = c.point_v(P_RBX, batch, p)
-        var dra = quat_delta_displacement(dqa_xyz, dqaw, ra0)
-        var drb = quat_delta_displacement(dqb_xyz, dqbw, rb0)
+        var ra0 = c.point_v[width](P_RAX, batch, p)
+        var dra = quat_delta_displacement[width](dqa_xyz, dqaw, ra0)
         var ra = ra0 + dra
-        var rb = rb0 + drb
+        anchors_a[p] = ra
         var move_a = dpa + dra
-        var move_b = dpb + drb
-        var s = n.dot(move_a - move_b) + ld(c.points, c.point_at(P_SEP, batch, p))
+        var rb = V.zero()
+        comptime if not STATIC_B:
+            var rb0 = c.point_v[width](P_RBX, batch, p)
+            var drb = quat_delta_displacement[width](dqb_xyz, dqbw, rb0)
+            rb = rb0 + drb
+            anchors_b[p] = rb
+            move_a = move_a - (dpb + drb)
+        var s = n.dot(move_a) + ld[width](c.points, c.point_at(P_SEP, batch, p))
         var speculative = s.gt(zero)
-        var bias: F8
-        var mass_scale: F8
-        var impulse_scale: F8
+        var bias: F
+        var mass_scale: F
+        var impulse_scale: F
         if use_bias:
             bias = speculative.select(
-                s * F8(inv_h),
-                max(bias_rate * min(zero, s + F8(LINEAR_SLOP)), F8(-push_max_speed)),
+                s * F(inv_h),
+                max(bias_rate * min(zero, s + F(LINEAR_SLOP)), F(-push_max_speed)),
             )
             mass_scale = speculative.select(one, soft_mass)
             impulse_scale = speculative.select(zero, soft_impulse)
         else:
-            bias = speculative.select(s * F8(inv_h), zero)
+            bias = speculative.select(s * F(inv_h), zero)
             mass_scale = one
             impulse_scale = zero
-        var dv = (a.v + a.w.cross(ra)) - (b.v + b.w.cross(rb))
+        var dv = a.v + a.w.cross(ra)
+        comptime if not STATIC_B:
+            dv = dv - (b.v + b.w.cross(rb))
         var vn = n.dot(dv)
         var at = c.point_at(P_NIMP, batch, p)
-        var accumulated = ld(c.points, at)
-        var impulse = zero - ld(c.points, c.point_at(P_NMASS, batch, p)) * mass_scale * (vn + bias) - impulse_scale * accumulated
+        var accumulated = ld[width](c.points, at)
+        var impulse = zero - ld[width](c.points, c.point_at(P_NMASS, batch, p)) * mass_scale * (vn + bias) - impulse_scale * accumulated
         var fresh = max(accumulated + impulse, zero)
         var delta = fresh - accumulated
-        st(c.points, at, fresh)
+        st[width](c.points, at, fresh)
         var max_at = c.point_at(P_MAXIMP, batch, p)
-        st(c.points, max_at, max(ld(c.points, max_at), delta))
+        st[width](c.points, max_at, max(ld[width](c.points, max_at), delta))
         if use_bias:
             var total_at = c.point_at(P_TOTAL, batch, p)
-            st(c.points, total_at, ld(c.points, total_at) + fresh)
+            st[width](c.points, total_at, ld[width](c.points, total_at) + fresh)
         total_normal = total_normal + fresh
         var push = n.scale(delta)
         a.v = a.v + push.scale(ma)
         a.w = a.w + ia.apply(ra.cross(push))
-        b.v = b.v - push.scale(mb)
-        b.w = b.w - ib.apply(rb.cross(push))
+        comptime if not STATIC_B:
+            b.v = b.v - push.scale(mb)
+            b.w = b.w - ib.apply(rb.cross(push))
 
-    var t1 = c.lane_v(L_T1X, batch)
-    var t2 = c.lane_v(L_T2X, batch)
-    var friction = ld(c.lanes, c.lane_at(L_FRICTION, batch))
-    var surface = c.lane_v(L_SV, batch)
+    var t1 = c.lane_v[width](L_T1X, batch)
+    var t2 = c.lane_v[width](L_T2X, batch)
+    var friction = ld[width](c.lanes, c.lane_at(L_FRICTION, batch))
+    var surface = c.lane_v[width](L_SV, batch)
     for p in range(c.point_counts[batch]):
-        var ra0 = c.point_v(P_RAX, batch, p)
-        var rb0 = c.point_v(P_RBX, batch, p)
-        var ra = ra0 + quat_delta_displacement(dqa_xyz, dqaw, ra0)
-        var rb = rb0 + quat_delta_displacement(dqb_xyz, dqbw, rb0)
-        var dv = (a.v + a.w.cross(ra)) - (b.v + b.w.cross(rb)) - surface
+        var ra = anchors_a[p]
+        var rb = anchors_b[p]
+        var dv = a.v + a.w.cross(ra)
+        comptime if not STATIC_B:
+            dv = dv - (b.v + b.w.cross(rb))
+        dv = dv - surface
         var vt1 = t1.dot(dv)
         var vt2 = t2.dot(dv)
-        var m11 = ld(c.points, c.point_at(P_T1MASS, batch, p))
-        var m22 = ld(c.points, c.point_at(P_T2MASS, batch, p))
-        var m12 = ld(c.points, c.point_at(P_T12MASS, batch, p))
+        var m11 = ld[width](c.points, c.point_at(P_T1MASS, batch, p))
+        var m22 = ld[width](c.points, c.point_at(P_T2MASS, batch, p))
+        var m12 = ld[width](c.points, c.point_at(P_T12MASS, batch, p))
         var at1 = c.point_at(P_T1IMP, batch, p)
         var at2 = c.point_at(P_T2IMP, batch, p)
-        var old1 = ld(c.points, at1)
-        var old2 = ld(c.points, at2)
+        var old1 = ld[width](c.points, at1)
+        var old2 = ld[width](c.points, at2)
         var new1 = old1 - (m11 * vt1 + m12 * vt2)
         var new2 = old2 - (m12 * vt1 + m22 * vt2)
-        var limit = friction * ld(c.points, c.point_at(P_NIMP, batch, p))
+        var limit = friction * ld[width](c.points, c.point_at(P_NIMP, batch, p))
         var length2 = new1 * new1 + new2 * new2
         var over = length2.gt(limit * limit)
-        var shrink = over.select(limit / sqrt(max(length2, F8(1.0e-30))), one)
-        new1 = new1 * shrink
-        new2 = new2 * shrink
-        st(c.points, at1, new1)
-        st(c.points, at2, new2)
+        if over.reduce_or():
+            var shrink = over.select(limit / sqrt(max(length2, F(1.0e-30))), one)
+            new1 = new1 * shrink
+            new2 = new2 * shrink
+        st[width](c.points, at1, new1)
+        st[width](c.points, at2, new2)
         var push = t1.scale(new1 - old1) + t2.scale(new2 - old2)
         a.v = a.v + push.scale(ma)
         a.w = a.w + ia.apply(ra.cross(push))
-        b.v = b.v - push.scale(mb)
-        b.w = b.w - ib.apply(rb.cross(push))
+        comptime if not STATIC_B:
+            b.v = b.v - push.scale(mb)
+            b.w = b.w - ib.apply(rb.cross(push))
 
     # Rolling resistance: relative turn stopped by at most rolling x total normal impulse.
-    var rolling = ld(c.lanes, c.lane_at(L_ROLLING, batch))
-    var rk = c.lane_s(L_RK, batch)
-    var old = c.lane_v(L_RI, batch)
+    var rolling = ld[width](c.lanes, c.lane_at(L_ROLLING, batch))
+    var rk = c.lane_s[width](L_RK, batch)
+    var old = c.lane_v[width](L_RI, batch)
     var wanted = old - rk.apply(a.w - b.w)
     var limit = rolling * total_normal
     var length2 = wanted.dot(wanted)
     var over = length2.gt(limit * limit)
-    wanted = wanted.scale(over.select(limit / sqrt(max(length2, F8(1.0e-30))), one))
+    if over.reduce_or():
+        wanted = wanted.scale(over.select(limit / sqrt(max(length2, F(1.0e-30))), one))
     var turn = wanted - old
     var ri = c.lane_at(L_RI, batch)
     var step = c.batches * LANES
-    st(c.lanes, ri, wanted.x)
-    st(c.lanes, ri + step, wanted.y)
-    st(c.lanes, ri + 2 * step, wanted.z)
+    st[width](c.lanes, ri, wanted.x)
+    st[width](c.lanes, ri + step, wanted.y)
+    st[width](c.lanes, ri + 2 * step, wanted.z)
     a.w = a.w + ia.apply(turn)
-    b.w = b.w - ib.apply(turn)
-    scatter_motion(bodies, ia_index, a)
-    scatter_motion(bodies, ib_index, b)
+    scatter_motion[width](bodies, ia_index, a)
+    comptime if not STATIC_B:
+        b.w = b.w - ib.apply(turn)
+        scatter_motion[width](bodies, ib_index, b)
 
 
 def restitution_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int, threshold: Float32):
+    # The soft solve has already accumulated impulses. Avoid gathering
+    # motion and rotating anchors if no point passed the bounce threshold.
+    var restitution = ld(c.lanes, c.lane_at(L_RESTITUTION, batch))
+    var any_bounce = False
+    for p in range(c.point_counts[batch]):
+        var relative = ld(c.points, c.point_at(P_RELVEL, batch, p))
+        var pushed = ld(c.points, c.point_at(P_MAXIMP, batch, p))
+        if (relative.lt(F8(-threshold)) & pushed.gt(F8(0)) & restitution.gt(F8(0))).reduce_or():
+            any_bounce = True
+            break
+    if not any_bounce:
+        return
     var ia_index = ld_i(c.ia, batch * LANES)
     var ib_index = ld_i(c.ib, batch * LANES)
     var a = gather_motion(bodies, ia_index)
@@ -777,7 +843,6 @@ def restitution_batch(mut c: WideContacts, mut bodies: SolverBodies, batch: Int,
     var mb = ld(c.lanes, c.lane_at(L_MB, batch))
     var ia = c.lane_s(L_IA, batch)
     var ib = c.lane_s(L_IB, batch)
-    var restitution = ld(c.lanes, c.lane_at(L_RESTITUTION, batch))
     var zero = F8(0)
     for p in range(c.point_counts[batch]):
         var relative = ld(c.points, c.point_at(P_RELVEL, batch, p))
@@ -1878,6 +1943,89 @@ def _run_island_parallel_job(context: Int, chunk: Int):
     _solve_single_island_lockfree(ctx, chunk)
 
 
+def _independent_static_contacts(
+    bodies: SolverBodies, manifolds: List[Manifold], mut occupied: List[Bool],
+) -> Bool:
+    """A contact-only step can skip partitioning if no two rows write the same body."""
+    if len(manifolds) > bodies.count:
+        return False
+    occupied.clear()
+    occupied.resize(bodies.count, False)
+    for m in manifolds:
+        if m.b_moves or m.ib != bodies.static_index or m.ia < 0 or m.ia >= bodies.count or occupied[m.ia]:
+            return False
+        occupied[m.ia] = True
+    return True
+
+
+def _solve_independent_contacts(
+    mut bodies: SolverBodies, mut manifolds: List[Manifold], mut contacts: WideContacts,
+    settings: SolverSettings, substeps: Int, h: Float32, inv_h: Float32,
+    soft: Tuple[Softness, Softness],
+) -> SolveResult:
+    """Run disjoint static contacts in a single sequence of SIMD batches.
+    No dynamic pair can transfer support, and each moving body is its own island.
+    The kernels and substep order match the staged solver."""
+    var result = SolveResult()
+    result.tasks = 1
+    for i in range(bodies.count):
+        if bodies.inv_mass[i] > 0:
+            result.islands_solved += 1
+    if bodies.count > 0:
+        result.islands_solved = max(1, result.islands_solved)
+    var batches = (len(manifolds) + LANES - 1) // LANES
+    result.batches = batches
+    contacts.reset(batches, bodies.static_index)
+    for i in range(len(manifolds)):
+        ref m = manifolds[i]
+        if m.colour < 0 or m.colour >= GRAPH_COLOURS:
+            result.overflow += 1
+        contacts.put(i // LANES, i % LANES, i, m, m.ia, m.ib, bodies,
+                     soft[0], soft[1], settings.warm_starting, settings.rolling_resistance)
+    var body_batches = bodies.padded // LANES
+    for substep in range(substeps):
+        for batch in range(body_batches):
+            bodies.integrate_velocities(batch, h, settings.max_speed, MAX_TURN_PER_SUBSTEP)
+        if substep == 0:
+            if settings.warm_starting and batches > 0:
+                for batch in range(batches):
+                    if len(manifolds) - batch * LANES <= LANES // 2:
+                        _warm_batch[True, LANES // 2](contacts, bodies, batch)
+                    else:
+                        _warm_batch[True, LANES](contacts, bodies, batch)
+                result.stages += 1
+        elif batches > 0:
+            contacts.refresh_effective_masses(bodies)
+            result.effective_mass_refreshes += 1
+            result.stages += 1
+        for batch in range(batches):
+            if len(manifolds) - batch * LANES <= LANES // 2:
+                _solve_batch[True, LANES // 2](contacts, bodies, batch, inv_h, True, settings.push_max_speed)
+            else:
+                _solve_batch[True, LANES](contacts, bodies, batch, inv_h, True, settings.push_max_speed)
+        for batch in range(body_batches):
+            bodies.integrate_positions(batch, h)
+        if body_batches > 0:
+            result.stages += 2
+        if batches > 0:
+            result.stages += 1
+            if settings.relax:
+                for batch in range(batches):
+                    if len(manifolds) - batch * LANES <= LANES // 2:
+                        _solve_batch[True, LANES // 2](contacts, bodies, batch, inv_h, False, settings.push_max_speed)
+                    else:
+                        _solve_batch[True, LANES](contacts, bodies, batch, inv_h, False, settings.push_max_speed)
+                result.stages += 1
+
+    if batches > 0:
+        for batch in range(batches):
+            restitution_batch(contacts, bodies, batch, settings.restitution_threshold)
+        result.stages += 1
+    for i in range(len(manifolds)):
+        contacts.take(i // LANES, i % LANES, manifolds[i])
+    return result^
+
+
 def _solve_impl(
     mut bodies: SolverBodies,
     mut manifolds: List[Manifold],
@@ -1958,6 +2106,15 @@ def _solve_impl(
         for k in range(n_s6):
             ws.s6_a_scratch.append(s6_sa_ref[k])
             ws.s6_b_scratch.append(s6_sb_ref[k])
+
+    if (
+        settings.force_serial and not has_substep_hook and not ws.has_pos_scale
+        and len(attach_bodies) == 0 and len(ws.rows) == 0 and n_s6 == 0
+        and _independent_static_contacts(bodies, manifolds, ws.body_moves)
+    ):
+        return _solve_independent_contacts(
+            bodies, manifolds, ws.contacts, settings, substeps, h, inv_h, soft
+        )
 
     _condition_supported_mass_ratios_into(
         bodies, manifolds, ws.rows, ws.s6_a_scratch, ws.s6_b_scratch, attach_bodies,
@@ -2127,12 +2284,9 @@ def _solve_impl(
             result.overflow += 1
         else:
             ws.colour_lists[colour].append(index)
-    if settings.force_serial:
-        for colour in range(GRAPH_COLOURS):
-            for index in ws.colour_lists[colour]:
-                ws.serial_list.append(index)
-            ws.colour_lists[colour].clear()
-
+    # force_serial limits dispatch to the caller thread. A graph colour
+    # already has disjoint writable bodies, so its contacts can still use
+    # the full SIMD width in the same colour order. Overflow stays serial.
     var total = len(ws.serial_list)
     for colour in range(GRAPH_COLOURS):
         total += (len(ws.colour_lists[colour]) + LANES - 1) // LANES
@@ -2314,11 +2468,6 @@ def _solve_impl(
             var blocks = (ws.colour_batches[colour] + CONTACT_BATCHES_PER_BLOCK - 1) // CONTACT_BATCHES_PER_BLOCK
             ws.run.stages.append(SolverStage(STAGE_RESTITUTION, ws.colour_first[colour], ws.colour_batches[colour], blocks, False, False))
 
-    var req_words = (1 + 2 * len(ws.run.stages)) * SOLVER_WORD_STRIDE
-    if len(ws.run.words) < req_words:
-        ws.run.words.resize(req_words, 0)
-    for wi in range(req_words):
-        ws.run.words[wi] = 0
     result.stages = len(ws.run.stages)
 
     var tasks = 1
@@ -2333,8 +2482,21 @@ def _solve_impl(
                 tasks = hook_tasks
     result.tasks = tasks
     if tasks <= 1:
-        lead(ws.run)
+        # With no helpers, stage order alone supplies the barrier. Preserve
+        # hook boundaries, including pre/post on a stage with zero bodies.
+        for stage in ws.run.stages:
+            if stage.kind == STAGE_SUBSTEP_HOOK and ws.run.has_substep_hook:
+                substep_hook_fn(substep_hook_ctx, ws.run.bodies, h, Float32(stage.first) * h, STAGE_HOOK_PRE, stage.blocks)
+            for block in range(stage.blocks):
+                execute_block(ws.run, stage, block)
+            if stage.kind == STAGE_SUBSTEP_HOOK and ws.run.has_substep_hook:
+                substep_hook_fn(substep_hook_ctx, ws.run.bodies, h, Float32(stage.first) * h, STAGE_HOOK_POST, stage.blocks)
     else:
+        var req_words = (1 + 2 * len(ws.run.stages)) * SOLVER_WORD_STRIDE
+        if len(ws.run.words) < req_words:
+            ws.run.words.resize(req_words, 0)
+        for wi in range(req_words):
+            ws.run.words[wi] = 0
         ref pool_ref = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
         pool_ref.rouse()
         run_jobs(pool_address, run_solver_task, Int(Pointer(to=ws.run)), tasks, ZONE_SOLVER)

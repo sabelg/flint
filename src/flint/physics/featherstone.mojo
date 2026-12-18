@@ -476,6 +476,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     var delassus_nn: List[Float64]
     var delassus_nt1: List[Float64]
     var delassus_nt2: List[Float64]
+    var delassus_t1t2: List[Float64]
     var delassus_t1t1: List[Float64]
     var delassus_t2t2: List[Float64]
     var init_vn: List[Float64]
@@ -535,6 +536,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self.delassus_nn = List[Float64]()
         self.delassus_nt1 = List[Float64]()
         self.delassus_nt2 = List[Float64]()
+        self.delassus_t1t2 = List[Float64]()
         self.delassus_t1t1 = List[Float64]()
         self.delassus_t2t2 = List[Float64]()
         self.init_vn = List[Float64]()
@@ -1268,15 +1270,14 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.delassus_nn.shrink(kk)
             self.delassus_nt1.shrink(kk)
             self.delassus_nt2.shrink(kk)
-        if len(self.delassus_t1t1) < k:
-            self.delassus_t1t1.resize(k, 0.0)
-            self.delassus_t2t2.resize(k, 0.0)
+        self.delassus_t1t1.resize(kk, 0.0)
+        self.delassus_t1t2.resize(kk, 0.0)
+        self.delassus_t2t2.resize(kk, 0.0)
+        if len(self.init_vn) < k:
             self.init_vn.resize(k, 0.0)
             self.init_vt1.resize(k, 0.0)
             self.init_vt2.resize(k, 0.0)
         else:
-            self.delassus_t1t1.shrink(k)
-            self.delassus_t2t2.shrink(k)
             self.init_vn.shrink(k)
             self.init_vt1.shrink(k)
             self.init_vt2.shrink(k)
@@ -1560,6 +1561,10 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         runs `pgs_iters` coupled Projected Gauss-Seidel normal + Coulomb friction + joint-limit
         impulse sweeps, updates `art.qd` & `self.v_links` in-place, and accumulates stabilization
         wrenches into `self.step_ext`. Returns the number of solved contacts `K` (#040)."""
+        # The bias and the support wrench must use the same penetration
+        # tolerance. Otherwise a resting point receives a force proportional
+        # to 1/h² even while its position is inside the solver's slop.
+        comptime contact_slop: Float64 = 0.002
         var k = len(self.contacts)
         var dof = art.total_dof
         var safe_h = max(1.0e-4, sub_h)
@@ -1646,11 +1651,12 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 if r_lib >= 0:
                     dv_r = dv_r - art.link_point_world_velocity(r_lib, self.contacts[r].point_local_b, self.fk, self.dv_links)
                 self.delassus_nt1[r * k + c] = dv_r.dot(self.contacts[r].normal_out)
+                var g_t1 = dv_r.dot(self.contacts[r].t1)
                 if r == c:
-                    var g_t1 = dv_r.dot(t1)
                     if g_t1 < 1.0e-8:
                         g_t1 = inv_m_fallback
-                    self.delassus_t1t1[c] = g_t1 + self.contacts[c].b_inv_eff_t1
+                    g_t1 += self.contacts[c].b_inv_eff_t1
+                self.delassus_t1t1[r * k + c] = g_t1
 
             # Tangent-2 bilateral unit test-impulse response
             self.unit_forces[li] = SpatialVec6(pw.cross(t2), t2)
@@ -1667,11 +1673,13 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 if r_lib >= 0:
                     dv_r = dv_r - art.link_point_world_velocity(r_lib, self.contacts[r].point_local_b, self.fk, self.dv_links)
                 self.delassus_nt2[r * k + c] = dv_r.dot(self.contacts[r].normal_out)
+                var g_t2 = dv_r.dot(self.contacts[r].t2)
                 if r == c:
-                    var g_t2 = dv_r.dot(t2)
                     if g_t2 < 1.0e-8:
                         g_t2 = inv_m_fallback
-                    self.delassus_t2t2[c] = g_t2 + self.contacts[c].b_inv_eff_t2
+                    g_t2 += self.contacts[c].b_inv_eff_t2
+                self.delassus_t2t2[r * k + c] = g_t2
+                self.delassus_t1t2[r * k + c] = dv_r.dot(self.contacts[r].t1)
 
             self.unit_forces[li] = SpatialVec6()
             if lib >= 0:
@@ -1739,7 +1747,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     )
                 for l in range(l_cnt):
                     vn_cur += self.delassus_lcn[l * k + c] * self.active_limits[l].lambda_l
-                var bias_v = 0.25 * max(0.0, self.contacts[c].depth - 0.002) / safe_h
+                var bias_v = 0.25 * max(0.0, self.contacts[c].depth - contact_slop) / safe_h
                 var rest_v = -self.contacts[c].restitution * self.init_vn[c] if self.init_vn[c] < -0.15 else 0.0
                 var target_vn = max(bias_v, rest_v)
                 var d_ln = (target_vn - vn_cur) / diag_n
@@ -1750,14 +1758,20 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 # Isotropic Coulomb friction cone (|lambda_t| <= mu * lambda_n)
                 var mu = self.contacts[c].friction
                 if mu > 0.0 and new_ln > 0.0:
-                    var diag_t1 = max(1.0e-7, self.delassus_t1t1[c])
-                    var diag_t2 = max(1.0e-7, self.delassus_t2t2[c])
-                    # Include normal-to-tangent and joint-limit-to-tangent cross coupling
-                    var vt1_cur = self.init_vt1[c] + diag_t1 * self.contacts[c].lambda_t1
-                    var vt2_cur = self.init_vt2[c] + diag_t2 * self.contacts[c].lambda_t2
+                    var diag_t1 = max(1.0e-7, self.delassus_t1t1[c * k + c])
+                    var diag_t2 = max(1.0e-7, self.delassus_t2t2[c * k + c])
+                    # Tangential impulses at other points on the same articulated
+                    # body also change this point's slip. G is symmetric.
+                    var vt1_cur = self.init_vt1[c]
+                    var vt2_cur = self.init_vt2[c]
                     for j in range(k):
-                        vt1_cur += self.delassus_nt1[j * k + c] * self.contacts[j].lambda_n
-                        vt2_cur += self.delassus_nt2[j * k + c] * self.contacts[j].lambda_n
+                        var row = c * k + j
+                        var col = j * k + c
+                        var ln_j = self.contacts[j].lambda_n
+                        var lt1_j = self.contacts[j].lambda_t1
+                        var lt2_j = self.contacts[j].lambda_t2
+                        vt1_cur += self.delassus_nt1[col] * ln_j + self.delassus_t1t1[row] * lt1_j + self.delassus_t1t2[row] * lt2_j
+                        vt2_cur += self.delassus_nt2[col] * ln_j + self.delassus_t1t2[col] * lt1_j + self.delassus_t2t2[row] * lt2_j
                     for l in range(l_cnt):
                         vt1_cur += self.delassus_lct1[l * k + c] * self.active_limits[l].lambda_l
                         vt2_cur += self.delassus_lct2[l * k + c] * self.active_limits[l].lambda_l
@@ -1818,7 +1832,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             var lib = self.contacts[c].link_idx_b
             var diag_n = max(1.0e-6, self.delassus_nn[c * k + c])
             var eff_m = (1.0 / diag_n) * self.contacts[c].inv_pt_weight
-            var f_pen = max(0.0, eff_m * (0.20 / (safe_h * safe_h)) * self.contacts[c].depth)
+            var f_pen = max(0.0, eff_m * (0.20 / (safe_h * safe_h)) * max(0.0, self.contacts[c].depth - contact_slop))
             if f_pen > 0.0:
                 var fw = self.contacts[c].normal_out * f_pen
                 var wrench = SpatialVec6(self.contacts[c].point_w.cross(fw), fw)

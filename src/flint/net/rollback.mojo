@@ -1249,6 +1249,11 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             ):
                 self._send_relay_register(transport, now_ms, pkt_seq)
 
+        # Peers with the same history and MTU share the encoded input bits.
+        # Keep the plaintext only for this broadcast. ACKs, keys and nonces
+        # are per destination, even when their history windows coincide.
+        var encoded_first = -1
+        var encoded_mtu = -1
         for dst_p in range(self.num_peers):
             if dst_p == self.local_peer_id:
                 continue
@@ -1294,33 +1299,47 @@ struct RollbackSession[InputT: RollbackInput](Movable):
             )
             var peer_next_needed = max(0, self.peer_confirmed_tick[dst_p] + 1)
 
-            # Encode plaintext body (authenticated & encrypted with ChaCha20-Poly1305 AEAD)
-            self.tx_bit_writer.clear()
-            self.tx_bit_writer.write_u16(pkt_seq)
-            self.tx_bit_writer.write_u16(self.peer_last_seq[dst_p])
-            self.tx_bit_writer.write_u32(UInt32(self.current_tick))
-            self.tx_bit_writer.write_u32(UInt32(first_t))
-            self.tx_bit_writer.write_u32(UInt32(peer_next_needed))
-            self.tx_bit_writer.write_u8(0)  # byte 16: patched with actual_count
-            self.tx_bit_writer.write_bool(self.peer_has_seq[dst_p])
-            var has_ck = send_ck_tick >= 0 and send_ck_hash != 0
-            self.tx_bit_writer.write_bool(has_ck)
-            if has_ck:
-                self.tx_bit_writer.write_u32(UInt32(send_ck_tick))
-                self.tx_bit_writer.write_u64(send_ck_hash)
+            if first_t == encoded_first and eff_pt_mtu == encoded_mtu:
+                # Patch the three peer fields in the LSB-first header. Byte
+                # 17 also contains the checksum flag and the next six bits.
+                ref data = self.tx_bit_writer.data
+                var ack = self.peer_last_seq[dst_p]
+                data[2] = UInt8(ack & 0xFF)
+                data[3] = UInt8(ack >> 8)
+                var needed = UInt32(peer_next_needed)
+                comptime for i in range(4):
+                    data[12 + i] = UInt8((needed >> UInt32(8 * i)) & 0xFF)
+                data[17] = (data[17] & 0xFE) | UInt8(self.peer_has_seq[dst_p])
+            else:
+                encoded_first = first_t
+                encoded_mtu = eff_pt_mtu
+                # Encode plaintext body (authenticated & encrypted with ChaCha20-Poly1305 AEAD)
+                self.tx_bit_writer.clear()
+                self.tx_bit_writer.write_u16(pkt_seq)
+                self.tx_bit_writer.write_u16(self.peer_last_seq[dst_p])
+                self.tx_bit_writer.write_u32(UInt32(self.current_tick))
+                self.tx_bit_writer.write_u32(UInt32(first_t))
+                self.tx_bit_writer.write_u32(UInt32(peer_next_needed))
+                self.tx_bit_writer.write_u8(0)  # byte 16: patched with actual_count
+                self.tx_bit_writer.write_bool(self.peer_has_seq[dst_p])
+                var has_ck = send_ck_tick >= 0 and send_ck_hash != 0
+                self.tx_bit_writer.write_bool(has_ck)
+                if has_ck:
+                    self.tx_bit_writer.write_u32(UInt32(send_ck_tick))
+                    self.tx_bit_writer.write_u64(send_ck_hash)
 
-            var actual_count = 0
-            for k in range(max_count):
-                var saved_mark = self.tx_bit_writer.mark()
-                var inp = self._get_auth_input(self.local_peer_id, first_t + k)
-                inp.encode_bits(self.tx_bit_writer)
-                if k > 0 and self.tx_bit_writer.byte_length() > eff_pt_mtu:
-                    self.tx_bit_writer.restore(saved_mark)
-                    break
-                actual_count += 1
+                var actual_count = 0
+                for k in range(max_count):
+                    var saved_mark = self.tx_bit_writer.mark()
+                    var inp = self._get_auth_input(self.local_peer_id, first_t + k)
+                    inp.encode_bits(self.tx_bit_writer)
+                    if k > 0 and self.tx_bit_writer.byte_length() > eff_pt_mtu:
+                        self.tx_bit_writer.restore(saved_mark)
+                        break
+                    actual_count += 1
 
-            self.tx_bit_writer.flush_align()
-            self.tx_bit_writer.data[16] = UInt8(actual_count & 0xFF)
+                self.tx_bit_writer.flush_align()
+                self.tx_bit_writer.data[16] = UInt8(actual_count & 0xFF)
 
             # Build AEAD packet: [magic(4) | token(8) | sender_id(1) | nonce(8)] (AAD) || ct || tag(16)
             var nonce = self.peer_tx_nonce[dst_p]
@@ -2295,17 +2314,18 @@ struct PhysicsFlatStateSlot(Movable):
         self.body_count = 0
         self.bodies = List[PhysicsFlatBodyState](length=max(1, body_cap), fill=PhysicsFlatBodyState())
         self.cache_next_id = 0
-        self.cache_entries = List[CachedContact](capacity=64)
-        self.touching_a = List[Int](capacity=64)
-        self.touching_b = List[Int](capacity=64)
+        var pairs = min(64, max(1, body_cap))
+        self.cache_entries = List[CachedContact](capacity=pairs)
+        self.touching_a = List[Int](capacity=pairs)
+        self.touching_b = List[Int](capacity=pairs)
         self.island_labels = List[Int](capacity=max(1, body_cap))
-        self.island_link_a = List[Int](capacity=64)
-        self.island_link_b = List[Int](capacity=64)
+        self.island_link_a = List[Int](capacity=pairs)
+        self.island_link_b = List[Int](capacity=pairs)
         self.island_pending = List[Int](capacity=max(1, body_cap))
         self.island_splits = 0
         self.island_merges = 0
-        self.graph_keys = List[Int](capacity=64)
-        self.graph_colours = List[Int](capacity=64)
+        self.graph_keys = List[Int](capacity=pairs)
+        self.graph_colours = List[Int](capacity=pairs)
         self.graph_overflow = 0
         self.graph_used = 0
 
@@ -3281,14 +3301,11 @@ struct EcsRollbackArena(Movable):
         self.slot_entity_counts = List[Int](length=self.ring_capacity, fill=0)
         self.slot_raw_lengths = List[Int](length=self.ring_capacity, fill=0)
         self.slot_hashes = List[UInt64](length=self.ring_capacity, fill=UInt64(0))
-        self.entities_flat = List[EcsRollbackEntitySlot](
-            length=self.ring_capacity * self.max_entities,
-            fill=EcsRollbackEntitySlot(),
-        )
-        self.raw_flat = List[UInt8](
-            length=self.ring_capacity * self.raw_slot_capacity,
-            fill=UInt8(0),
-        )
+        # Reserve both rings up front, but do not touch every page for a
+        # world that supplies its own flat snapshots. A slot is readable
+        # only after capture publishes its tick and live lengths.
+        self.entities_flat = List[EcsRollbackEntitySlot](capacity=self.ring_capacity * self.max_entities)
+        self.raw_flat = List[UInt8](capacity=self.ring_capacity * self.raw_slot_capacity)
         self.column_bindings = List[EcsColumnSpanBinding]()
         self.slot_bindings = List[List[EcsColumnSpanBinding]](capacity=self.ring_capacity)
         self.slot_topologies = List[_WorldSlotTopology](capacity=self.ring_capacity)
@@ -3393,6 +3410,8 @@ struct EcsRollbackArena(Movable):
 
         var slot = self._slot_index(tick)
         var raw_base = slot * self.raw_slot_capacity
+        if required_raw > 0 and len(self.raw_flat) < raw_base + required_raw:
+            self.raw_flat.resize(raw_base + required_raw, UInt8(0))
         var h = mix64(
             UInt64(tick)
             ^ UInt64(len(self.column_bindings))
@@ -3954,6 +3973,8 @@ struct EcsRollbackArena(Movable):
         var slot = self._slot_index(tick)
         var base = slot * self.max_entities
         var n = min(len(entities), self.max_entities)
+        if n > 0 and len(self.entities_flat) < base + n:
+            self.entities_flat.resize(base + n, EcsRollbackEntitySlot())
         var h = mix64(UInt64(tick) ^ UInt64(n))
         for i in range(n):
             var e = entities[i]
@@ -3965,6 +3986,8 @@ struct EcsRollbackArena(Movable):
         if raw_src_addr != 0 and raw_len > 0:
             clamped_raw = min(raw_len, self.raw_slot_capacity)
             var raw_base = slot * self.raw_slot_capacity
+            if len(self.raw_flat) < raw_base + clamped_raw:
+                self.raw_flat.resize(raw_base + clamped_raw, UInt8(0))
             _ = external_call["memcpy", Int](
                 Int(self.raw_flat.unsafe_ptr()) + raw_base,
                 raw_src_addr,

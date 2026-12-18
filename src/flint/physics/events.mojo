@@ -364,7 +364,8 @@ struct ContactCache(Copyable, Movable):
         while cap < target:
             cap *= 2
         var mask = cap - 1
-        self._entry_slots = List[Int](length=cap, fill=-1)
+        self._entry_slots.clear()
+        self._entry_slots.resize(cap, -1)
         for i in range(n):
             ref e = self.entries[i]
             var s = Int(_contact_hash(e.a, e.b, e.feature)) & mask
@@ -379,7 +380,8 @@ struct ContactCache(Copyable, Movable):
         while cap < target:
             cap *= 2
         var mask = cap - 1
-        self._pair_slots = List[Int](length=cap, fill=-1)
+        self._pair_slots.clear()
+        self._pair_slots.resize(cap, -1)
         for i in range(n):
             ref p = self.tick_pairs[i]
             var s = Int(_pair_hash(p.a, p.b)) & mask
@@ -414,6 +416,14 @@ struct ContactCache(Copyable, Movable):
 
     def refresh(mut self, a: Int, b: Int, feature: Int, normal: Vec3, anchor: Vec3, impulse: Float32) -> Int:
         """A contact seen in a substep; returns its persistent id."""
+        var at = self._refresh_slot(a, b, feature, normal, anchor, impulse, False)
+        return self.entries[at].id
+
+    def _refresh_slot(
+        mut self, a: Int, b: Int, feature: Int, normal: Vec3, anchor: Vec3,
+        impulse: Float32, warm: Bool,
+    ) -> Int:
+        """Find or insert once. A warm start preserves both impulses until the contact recycles."""
         var at = self.find(a, b, feature)
         if at >= 0:
             var entry = self.entries[at]
@@ -428,10 +438,14 @@ struct ContactCache(Copyable, Movable):
                 self.persisted += 1
             entry.normal = normal
             entry.anchor = anchor
-            entry.impulse = impulse
+            if not warm:
+                entry.impulse = impulse
+            elif turned or drifted:
+                entry.impulse = 0
+                entry.tangent = Vec3()
             entry.seen = True
             self.entries[at] = entry
-            return entry.id
+            return at
         var made = CachedContact(a, b, feature, self.next_id, normal, anchor, impulse)
         self.next_id += 1
         var new_idx = len(self.entries)
@@ -445,29 +459,14 @@ struct ContactCache(Copyable, Movable):
             while self._entry_slots[s] >= 0:
                 s = (s + 1) & mask
             self._entry_slots[s] = new_idx
-        return made.id
+        return new_idx
 
     def warm(mut self, a: Int, b: Int, feature: Int, normal: Vec3, anchor: Vec3) -> CachedContact:
         """A contact found this tick (package 2.2: once per tick, before the
         solve): refreshes its entry as `refresh` does and returns it, with
         the impulses to warm-start from (zero for a new or recycled contact)."""
-        var at = self.find(a, b, feature)
-        var fresh = at < 0
-        var impulse = Float32(0)
-        var tangent = Vec3()
-        if not fresh:
-            var entry = self.entries[at]
-            fresh = (entry.normal.x * normal.x + entry.normal.y * normal.y + entry.normal.z * normal.z < CACHE_NORMAL_DOT
-                     or (entry.anchor - anchor).length_squared() > CACHE_DRIFT * CACHE_DRIFT)
-            impulse = entry.impulse
-            tangent = entry.tangent
-        _ = self.refresh(a, b, feature, normal, anchor, 0)
-        at = self.find(a, b, feature)
-        var entry = self.entries[at]
-        entry.impulse = Float32(0) if fresh else impulse
-        entry.tangent = Vec3() if fresh else tangent
-        self.entries[at] = entry
-        return entry
+        var at = self._refresh_slot(a, b, feature, normal, anchor, 0, True)
+        return self.entries[at]
 
     def store(mut self, a: Int, b: Int, feature: Int, impulse: Float32, tangent: Vec3):
         """The solved impulses of a contact `warm` returned, for next tick."""
@@ -515,16 +514,21 @@ struct ContactCache(Copyable, Movable):
     def end_tick(mut self, mut events: List[PhysicsEvent]):
         """Drop unseen contacts, age the rest, sort deterministically, and add the begin, end and hit
         events (already in (a, b) order within each kind)."""
-        var kept = List[CachedContact](capacity=len(self.entries))
-        for entry in self.entries:
-            if entry.seen:
-                var aged = entry
-                aged.ticks += 1
-                kept.append(aged)
-        _sort_cached_contacts(kept)
-        self.entries = kept^
-        self._entries_dirty = False
-        self._rebuild_entry_index(0)
+        # Stable compaction preserves sorted order. Persisting contacts keep
+        # the same hash slots unless a key was added or an entry moved.
+        var kept = 0
+        for i in range(len(self.entries)):
+            if self.entries[i].seen:
+                self.entries[i].ticks += 1
+                if i != kept:
+                    self.entries[kept] = self.entries[i]
+                kept += 1
+        if self._entries_dirty or kept != len(self.entries):
+            self.entries.shrink(kept)
+            if self._entries_dirty:
+                _sort_cached_contacts(self.entries)
+            self._entries_dirty = False
+            self._rebuild_entry_index(0)
 
         _sort_pair_touches(self.tick_pairs)
         # Begin: in this tick's pairs, not in last tick's. End: the other way.

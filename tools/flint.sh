@@ -1960,6 +1960,11 @@ cmd_lab() {
         local out="${ROOT}/build/labs/flint-lab-${lab_name}"
         echo "[Flint Lab] Compiling labs/lab_${lab_name}.mojo (${opt}) ..."
         compile_mojo "$src" "$out" "$opt"
+        # Freshly linked binaries are in the page cache, but a reused binary
+        # may fault in whole code paths during a short timed case. Read just
+        # the executable before launch so both builds have the same I/O setup.
+        echo "[Flint Lab] Reading lab_${lab_name} executable into the page cache ..."
+        cat "$out" > /dev/null
         echo "[Flint Lab] Executing lab_${lab_name} ..."
         "$out" "${run_args[@]+"${run_args[@]}"}"
     done
