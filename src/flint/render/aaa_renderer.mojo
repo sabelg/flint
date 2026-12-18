@@ -648,13 +648,20 @@ from flint.render.aaa_post_tsr import (
     aaa_display_present_fragment_shader,
     aaa_display_present_vertex_shader,
     aaa_display_tonemap_direct_shader,
+    aaa_display_tonemap_fast_shader,
     aaa_display_tonemap_shader,
+    aaa_fused_rcas_display_tonemap_shader,
     aaa_luminance_histogram_shader,
     aaa_lut3d_grade_shader,
     aaa_motion_blur_shader,
     AAA_GLOBALS_LUT3D_FLAGS_WORD,
     AAA_GLOBALS_LUT3D_INTENSITY_WORD,
     AAA_GLOBALS_LUT3D_SLOT_WORD,
+    BIND_FUSED_RCAS_GLOBALS,
+    BIND_FUSED_RCAS_OUT_LDR,
+    BIND_FUSED_RCAS_POST,
+    BIND_FUSED_RCAS_SRC_TEX,
+    BIND_FUSED_RCAS_SWAP_IMG,
     BIND_TSR4_CUR_TEX,
     BIND_TSR4_HDR,
     BIND_TSR4_HIST_TEX,
@@ -665,6 +672,9 @@ from flint.render.aaa_post_tsr import (
     BIND_TSR4_OUT_IMG,
     BIND_TSR4_POST,
     CubeLut3D,
+    FUSED_RCAS_TM_SAMPLER_COUNT,
+    FUSED_RCAS_TM_STORAGE_COUNT,
+    FUSED_RCAS_TM_STORAGE_IMG_COUNT,
     LUT3D_FLAG_CDL_ENABLE,
     LUT3D_FLAG_ENABLE,
     TSR4_SAMPLER_COUNT,
@@ -674,6 +684,7 @@ from flint.render.aaa_post_tsr import (
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
     aaa_tsr_v4_rcas_pass_shader,
+    aaa_tsr_v4_resolve_native1x_shader,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
     halton_2_3_jitter_px,
@@ -966,9 +977,21 @@ from flint.render.sketch_effects import (
 )
 from flint.render.aaa_pass_present import (
     record_display_tonemap_and_ui_pass,
+    record_display_tonemap_fast_pass,
+    record_fused_rcas_display_tonemap_pass,
     record_scrgb_pack_pass,
     record_tsr_v4_image_resolve_pass,
+    record_tsr_v4_resolve_native1x_pass,
     record_ui_stage_and_upload,
+)
+from flint.render.sota_perf_upload import (
+    SOTA_PREP_ALBEDO,
+    SOTA_PREP_NORMAL,
+    SOTA_PREP_ORM,
+    SotaPreparedModel,
+    SotaPreparedTexture,
+    sota_prepare_model,
+    sota_upload_parallel_enabled,
 )
 from flint.render.aaa_pass_visbuffer import (
     record_tile_classify_pass,
@@ -1343,6 +1366,8 @@ struct _RgFrameExecCtx(Copyable, Movable):
     var eff_out_h: Int
     var light_changed: Bool
     var want_ml_post_live: Bool
+    var fused_rcas_hist_par: Int
+    var fused_rcas_val: Float32
     var ml_vk_done_val: UInt64
     var ml_max_done_val: UInt64
     var ml_post_ran: Bool
@@ -1465,6 +1490,8 @@ struct _RgFrameExecCtx(Copyable, Movable):
         self.eff_out_h = 0
         self.light_changed = False
         self.want_ml_post_live = False
+        self.fused_rcas_hist_par = -1
+        self.fused_rcas_val = Float32(0.0)
         self.ml_vk_done_val = 0
         self.ml_max_done_val = 0
         self.ml_post_ran = False
@@ -2038,6 +2065,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_shade_unlit: Int
     var pipe_shade_pbr: Int
     var pipe_shade_pbr_raster: Int
+    var pipe_shade_pbr_raster_compact: Int
     var pipe_shade_pbr_rt: Int
     var pipe_shade_foliage_sss: Int
     var pipe_shade_foliage_sss_raster: Int
@@ -2045,6 +2073,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_shade_complex_raster: Int
     var pipe_shade_pbr_packed: Int
     var pipe_shade_pbr_packed_raster: Int
+    var pipe_shade_pbr_packed_raster_compact: Int
     var pipe_shade_foliage_sss_packed: Int
     var pipe_shade_foliage_sss_packed_raster: Int
     var pipe_shade_complex_packed: Int
@@ -2098,8 +2127,16 @@ struct FlintAaaVulkanRenderer(Movable):
     var tsr4_lock_b: VulkanImage
     var pipe_tsr4_pack: Int
     var pipe_tsr4_resolve: Int
+    var pipe_tsr4_resolve_native1x: Int
     var pipe_tsr4_rcas: Int
     var pipe_fxaa_fallback: Int
+    var fused_rcas_dsl: Int
+    var fused_rcas_pipe_layout: Int
+    var fused_rcas_desc_pool: Int
+    var fused_rcas_desc_sets: List[Int]
+    var fused_rcas_descriptors_valid: Bool
+    var pipe_fused_rcas_tonemap: Int
+    var pipe_display_tonemap_fast: Int
     var tsr4_parity: Int
     var tsr4_history_valid: Bool
     var tsr4_frames_executed: Int
@@ -2840,6 +2877,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_shade_unlit = 0
         self.pipe_shade_pbr = 0
         self.pipe_shade_pbr_raster = 0
+        self.pipe_shade_pbr_raster_compact = 0
         self.pipe_shade_pbr_rt = 0
         self.pipe_shade_foliage_sss = 0
         self.pipe_shade_foliage_sss_raster = 0
@@ -2847,6 +2885,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_shade_complex_raster = 0
         self.pipe_shade_pbr_packed = 0
         self.pipe_shade_pbr_packed_raster = 0
+        self.pipe_shade_pbr_packed_raster_compact = 0
         self.pipe_shade_foliage_sss_packed = 0
         self.pipe_shade_foliage_sss_packed_raster = 0
         self.pipe_shade_complex_packed = 0
@@ -2899,8 +2938,16 @@ struct FlintAaaVulkanRenderer(Movable):
         self.tsr4_lock_b = VulkanImage()
         self.pipe_tsr4_pack = 0
         self.pipe_tsr4_resolve = 0
+        self.pipe_tsr4_resolve_native1x = 0
         self.pipe_tsr4_rcas = 0
         self.pipe_fxaa_fallback = 0
+        self.fused_rcas_dsl = 0
+        self.fused_rcas_pipe_layout = 0
+        self.fused_rcas_desc_pool = 0
+        self.fused_rcas_desc_sets = List[Int]()
+        self.fused_rcas_descriptors_valid = False
+        self.pipe_fused_rcas_tonemap = 0
+        self.pipe_display_tonemap_fast = 0
         self.tsr4_parity = 0
         self.tsr4_history_valid = False
         self.tsr4_frames_executed = 0
@@ -6807,6 +6854,42 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_timestamp(cmd_slot, q_3dgs + 1, PIPELINE_BOTTOM)
         return True
 
+    def _can_use_compact_pbr_raster(self) -> Bool:
+        return (
+            len(self.frame_decals) == 0
+            and not self.terrain_clipmap_active
+            and len(self.local_reflection_probes) == 0
+            and not self.sota_shadow.contact
+        )
+
+    def _can_use_native1x_fused_tsr(
+        self, ctx: _RgFrameExecCtx, tsr_rw: Int, tsr_rh: Int, tsr_ow: Int, tsr_oh: Int
+    ) -> Bool:
+        return (
+            tsr_rw == tsr_ow
+            and tsr_rh == tsr_oh
+            and self.tsr_history_weight > Float32(0.01)
+            and not self.furnace_white_dome
+            and not self.enable_ml_upscale
+            and not self.sota_ml_up.capture
+            and self.stylized_lookdev.flags == STYLIZED_FX_NONE
+            and not self.enable_bokeh_dof
+            and not self.enable_motion_blur
+            and not ctx.run_bloom
+            and not self.enable_auto_exposure
+            and not ctx.want_direct_live
+            and not ctx.want_ml_post_live
+            and self.ui_draw_list.count() == 0
+            and ctx.prim_cnt == 0
+            and not ctx.has_ui_glass
+            and self.tonemap_mode == 0
+            and self.colorblind_mode == 0
+            and ctx.disp_tonemap_mode == UInt32(0)
+            and self.windshield_rain <= Float32(0.001)
+            and self.lut3d_intensity <= Float32(0.001)
+            and not self.tsr_reactive_dirty
+        )
+
     def _rg_exec_tsr4_pack(mut self, mut ctx: _RgFrameExecCtx, pass_id: Int, cmd_slot: Int) -> Bool:
         """Flint v14 split render-graph pack pass (`FlintTsrV4PackInputs`, #002 & #007): runs pre-TSR
         stylized passes, records `sota_ml_up.record_capture`, and packs `tsr4_cur_img` + `tsr4_meta_img`
@@ -6850,7 +6933,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and not self.enable_ml_upscale
             and not self.sota_ml_up.capture
         )
-        if bypass_tsr_fxaa_p:
+        if bypass_tsr_fxaa_p or self._can_use_native1x_fused_tsr(ctx, tsr_rw, tsr_rh, tsr_ow_p, tsr_oh_p):
             self.vk.memory_barrier2(
                 cmd_slot,
                 PIPELINE_COMPUTE,
@@ -6977,43 +7060,57 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.sota_ml_up.enabled = self.enable_ml_upscale or self.sota_ml_up.enabled
                 var upscaling_now = tsr_rw < tsr_ow or tsr_rh < tsr_oh
                 var use_ml_up = self.sota_ml_up.ready(self.vk, self.tsr4_pipe_layout, upscaling_now)
-                var resolve_pipe = self.sota_ml_up.pipe if use_ml_up else self.pipe_tsr4_resolve
-                record_tsr_v4_image_resolve_pass(
-                    self.vk,
-                    cmd_slot,
-                    resolve_pipe,
-                    self.tsr4_pipe_layout,
-                    self.tsr4_desc_sets[1 + par],
-                    tsr_rw,
-                    tsr_rh,
-                    tsr_ow,
-                    tsr_oh,
-                    reset_tsr4,
-                    alpha_tsr4,
-                    Float32(0.05),
-                    ctx.jx_px_cur,
-                    ctx.jy_px_cur,
-                    Float32(1.25),
-                    rcas_val,
-                    self.push_scratch,
-                    ctx.use_prof,
-                    ctx.next_q,
-                    ctx.q_limit,
-                    prof_pairs,
+                var use_native1x_fused = (
+                    not use_ml_up
+                    and self.pipe_tsr4_resolve_native1x != 0
+                    and self._can_use_native1x_fused_tsr(ctx, tsr_rw, tsr_rh, tsr_ow, tsr_oh)
+                    and self._ensure_fused_rcas_resources()
                 )
-                if self.sota_ml_up.capture:
-                    self.sota_ml_up.record_post_capture(
-                        self.vk, cmd_slot, self.buf_hdr_out, ctx.max_pix, tsr_ow, tsr_oh
-                    )
-                if rcas_val > Float32(0.001) and self.pipe_tsr4_rcas != 0:
-                    record_tsr_v4_rcas_pass(
+                if use_native1x_fused:
+                    record_tsr_v4_resolve_native1x_pass(
                         self.vk,
                         cmd_slot,
-                        self.pipe_tsr4_rcas,
+                        self.pipe_tsr4_resolve_native1x,
                         self.tsr4_pipe_layout,
                         self.tsr4_desc_sets[1 + par],
                         tsr_ow,
                         tsr_oh,
+                        reset_tsr4,
+                        alpha_tsr4,
+                        Float32(0.05),
+                        ctx.jx_px_cur,
+                        ctx.jy_px_cur,
+                        Float32(1.25),
+                        self.push_scratch,
+                        ctx.use_prof,
+                        ctx.next_q,
+                        ctx.q_limit,
+                        prof_pairs,
+                        emit_trailing_barrier=False,
+                    )
+                    ctx.fused_rcas_hist_par = par
+                    ctx.fused_rcas_val = rcas_val
+                    if rcas_val > Float32(0.001):
+                        self.tsr4_rcas_frames_executed += 1
+                else:
+                    ctx.fused_rcas_hist_par = -1
+                    var resolve_pipe = self.sota_ml_up.pipe if use_ml_up else self.pipe_tsr4_resolve
+                    record_tsr_v4_image_resolve_pass(
+                        self.vk,
+                        cmd_slot,
+                        resolve_pipe,
+                        self.tsr4_pipe_layout,
+                        self.tsr4_desc_sets[1 + par],
+                        tsr_rw,
+                        tsr_rh,
+                        tsr_ow,
+                        tsr_oh,
+                        reset_tsr4,
+                        alpha_tsr4,
+                        Float32(0.05),
+                        ctx.jx_px_cur,
+                        ctx.jy_px_cur,
+                        Float32(1.25),
                         rcas_val,
                         self.push_scratch,
                         ctx.use_prof,
@@ -7021,7 +7118,27 @@ struct FlintAaaVulkanRenderer(Movable):
                         ctx.q_limit,
                         prof_pairs,
                     )
-                    self.tsr4_rcas_frames_executed += 1
+                    if self.sota_ml_up.capture:
+                        self.sota_ml_up.record_post_capture(
+                            self.vk, cmd_slot, self.buf_hdr_out, ctx.max_pix, tsr_ow, tsr_oh
+                        )
+                    if rcas_val > Float32(0.001) and self.pipe_tsr4_rcas != 0:
+                        record_tsr_v4_rcas_pass(
+                            self.vk,
+                            cmd_slot,
+                            self.pipe_tsr4_rcas,
+                            self.tsr4_pipe_layout,
+                            self.tsr4_desc_sets[1 + par],
+                            tsr_ow,
+                            tsr_oh,
+                            rcas_val,
+                            self.push_scratch,
+                            ctx.use_prof,
+                            ctx.next_q,
+                            ctx.q_limit,
+                            prof_pairs,
+                        )
+                        self.tsr4_rcas_frames_executed += 1
                 self.tsr4_parity = 1 - par
                 self.tsr4_history_valid = self.tsr_history_weight > Float32(0.01) and not self.furnace_white_dome
             self.tsr4_frames_executed += 1
@@ -7395,6 +7512,99 @@ struct FlintAaaVulkanRenderer(Movable):
         _ = self.emit_ssa_pass_barriers_via_recorder(cmd_slot, pass_id, "DisplayTonemapUi", include_images=True)
         var disp_ow = ctx.eff_out_w if ctx.eff_out_w > 0 else self.output_w
         var disp_oh = ctx.eff_out_h if ctx.eff_out_h > 0 else self.output_h
+        if (
+            ctx.fused_rcas_hist_par >= 0
+            and not ctx.want_direct_live
+            and not ctx.has_saved_bloom_mip
+            and self.ui_draw_list.count() == 0
+            and ctx.prim_cnt == 0
+            and not ctx.has_ui_glass
+            and self.pipe_fused_rcas_tonemap != 0
+            and ctx.cur_slot * 2 + ctx.fused_rcas_hist_par < len(self.fused_rcas_desc_sets)
+        ):
+            var f_par = ctx.fused_rcas_hist_par
+            if f_par == 0:
+                self.vk.transition_image(
+                    cmd_slot,
+                    self.tsr4_hist_b,
+                    LAYOUT_SHADER_READ_ONLY,
+                    PIPELINE_COMPUTE,
+                    ACCESS_SHADER_WRITE,
+                    PIPELINE_COMPUTE,
+                    ACCESS_SHADER_READ,
+                )
+            else:
+                self.vk.transition_image(
+                    cmd_slot,
+                    self.tsr4_hist_a,
+                    LAYOUT_SHADER_READ_ONLY,
+                    PIPELINE_COMPUTE,
+                    ACCESS_SHADER_WRITE,
+                    PIPELINE_COMPUTE,
+                    ACCESS_SHADER_READ,
+                )
+            record_fused_rcas_display_tonemap_pass(
+                self.vk,
+                cmd_slot,
+                self.pipe_fused_rcas_tonemap,
+                self.fused_rcas_pipe_layout,
+                self.fused_rcas_desc_sets[ctx.cur_slot * 2 + f_par],
+                disp_ow,
+                disp_oh,
+                ctx.out_ldr_off,
+                ctx.fused_rcas_val,
+                self.push_scratch,
+                ctx.use_prof,
+                ctx.next_q,
+                ctx.q_limit,
+                prof_pairs,
+                grade_saturation=self.grade_saturation,
+                grade_contrast=self.grade_contrast,
+                tonemap_mode=self.tonemap_mode,
+                disp_tonemap_mode=ctx.disp_tonemap_mode,
+                do_rcas=ctx.fused_rcas_val > Float32(0.001),
+            )
+            ctx.direct_live = False
+            return True
+        if (
+            not ctx.want_direct_live
+            and not ctx.has_saved_bloom_mip
+            and self.ui_draw_list.count() == 0
+            and ctx.prim_cnt == 0
+            and not ctx.has_ui_glass
+            and self.tonemap_mode == 0
+            and self.colorblind_mode == 0
+            and ctx.disp_tonemap_mode == UInt32(0)
+            and self.windshield_rain <= Float32(0.001)
+            and self.lut3d_intensity <= Float32(0.001)
+            and not self.enable_auto_exposure
+        ):
+            if self.pipe_display_tonemap_fast == 0:
+                self.pipe_display_tonemap_fast = self.vk.create_aaa_compute_pipeline(
+                    self.pipe_layout, aaa_display_tonemap_fast_shader[False, 0](BIND_AAA_HDR_OUT, BIND_AAA_HISTORY)
+                )
+            if self.pipe_display_tonemap_fast != 0:
+                record_display_tonemap_fast_pass(
+                    self.vk,
+                    cmd_slot,
+                    self.pipe_display_tonemap_fast,
+                    self.pipe_layout,
+                    self.desc_set,
+                    disp_ow,
+                    disp_oh,
+                    ctx.out_ldr_off,
+                    ctx.disp_tonemap_mode,
+                    self.push_scratch,
+                    ctx.use_prof,
+                    ctx.next_q,
+                    ctx.q_limit,
+                    prof_pairs,
+                    grade_saturation=self.grade_saturation,
+                    grade_contrast=self.grade_contrast,
+                    tonemap_mode=self.tonemap_mode,
+                )
+                ctx.direct_live = False
+                return True
         ctx.direct_live = record_display_tonemap_and_ui_pass(
             self.vk,
             cmd_slot,
@@ -13410,6 +13620,19 @@ struct FlintAaaVulkanRenderer(Movable):
         self.sky_horizon_clear = Vec3(max(Float32(0.0), hor_c[0]), max(Float32(0.0), hor_c[1]), max(Float32(0.0), hor_c[2]))
         return True
 
+    def _upload_prepared_sota_texture(mut self, ptx: SotaPreparedTexture) -> Int:
+        if not ptx.ready or len(ptx.blobs) == 0 or len(ptx.widths) == 0:
+            return -1
+        var ntx = NativeTexture()
+        ntx.width = ptx.widths[0]
+        ntx.height = ptx.heights[0]
+        ntx.gpu_mips = ptx.blobs.copy()
+        if ptx.bc5:
+            ntx.gpu_vk_format = Int(FORMAT_BC5_UNORM)
+        else:
+            ntx.gpu_vk_format = Int(FORMAT_BC7_SRGB if ptx.srgb else FORMAT_BC7_UNORM)
+        return self.upload_gpu_mip_chain(ntx, srgb=ptx.srgb)
+
     def upload_native_model(
         mut self,
         model: NativeModel,
@@ -13454,6 +13677,44 @@ struct FlintAaaVulkanRenderer(Movable):
 
         self.begin_bulk_upload()
         var dedup_mats = List[Tuple[UInt64, Int]]()
+        var sota_prep = SotaPreparedModel()
+        if sota_upload_parallel_enabled() and self.vk.has_bc and n_tex >= 4:
+            var want_alb = List[Bool](length=n_tex, fill=False)
+            var want_nrm = List[Bool](length=n_tex, fill=False)
+            var want_orm = List[Bool](length=n_tex, fill=False)
+            var want_dag = List[Bool](length=len(model.meshes), fill=False)
+            for mi in range(len(model.meshes)):
+                ref mm = model.meshes[mi]
+                if mm.texture >= 0 and mm.texture < n_tex and not model.textures[mm.texture].has_gpu_mips():
+                    want_alb[mm.texture] = True
+                if mm.normal_orm_texture >= 0 and mm.normal_orm_texture < n_tex and not model.textures[mm.normal_orm_texture].has_gpu_mips():
+                    want_nrm[mm.normal_orm_texture] = True
+                var has_sep_o = (
+                    mm.occlusion_texture >= 0
+                    and mm.occlusion_texture < n_tex
+                    and mm.occlusion_texture != mm.orm_texture
+                    and model.textures[mm.occlusion_texture].width > 0
+                )
+                if (
+                    not has_sep_o
+                    and mm.orm_texture >= 0
+                    and mm.orm_texture < n_tex
+                    and mm.occlusion_texture != mm.orm_texture
+                    and not model.textures[mm.orm_texture].has_gpu_mips()
+                ):
+                    want_orm[mm.orm_texture] = True
+            _ = sota_prepare_model(
+                model,
+                sota_prep,
+                self.rg_job_pool,
+                want_alb,
+                want_nrm,
+                want_orm,
+                want_dag,
+                cap_dim,
+                String(""),
+                fast_mode6_only=True,
+            )
 
         for m_idx in range(len(model.meshes)):
             ref m = model.meshes[m_idx]
@@ -13461,7 +13722,10 @@ struct FlintAaaVulkanRenderer(Movable):
             if m.texture >= 0 and m.texture < n_tex:
                 if out.albedo_bindless_slots[m.texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref tx = model.textures[m.texture]
-                    if tx.has_gpu_mips():
+                    if sota_prep.has_texture(SOTA_PREP_ALBEDO, m.texture):
+                        var ptx = sota_prep.take_texture(SOTA_PREP_ALBEDO, m.texture)
+                        out.albedo_bindless_slots[m.texture] = self._upload_prepared_sota_texture(ptx)
+                    elif tx.has_gpu_mips():
                         out.albedo_bindless_slots[m.texture] = self.upload_gpu_mip_chain(tx, srgb=True)
                     elif tx.width > 0 and tx.height > 0 and len(tx.pixels) >= tx.width * tx.height:
                         var cur_px = tx.pixels.copy()
@@ -13480,7 +13744,10 @@ struct FlintAaaVulkanRenderer(Movable):
             if m.normal_orm_texture >= 0 and m.normal_orm_texture < n_tex:
                 if out.normal_bindless_slots[m.normal_orm_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                     ref ntx = model.textures[m.normal_orm_texture]
-                    if ntx.has_gpu_mips():
+                    if sota_prep.has_texture(SOTA_PREP_NORMAL, m.normal_orm_texture):
+                        var ptx = sota_prep.take_texture(SOTA_PREP_NORMAL, m.normal_orm_texture)
+                        out.normal_bindless_slots[m.normal_orm_texture] = self._upload_prepared_sota_texture(ptx)
+                    elif ntx.has_gpu_mips():
                         out.normal_bindless_slots[m.normal_orm_texture] = self.upload_gpu_mip_chain(ntx, srgb=False)
                     elif ntx.width > 0 and ntx.height > 0 and len(ntx.pixels) >= ntx.width * ntx.height:
                         var cur_np = ntx.pixels.copy()
@@ -13538,7 +13805,10 @@ struct FlintAaaVulkanRenderer(Movable):
                 else:
                     if out.orm_bindless_slots[m.orm_texture] < 0 and self._has_bindless_capacity(1, AAA_MAX_BINDLESS):
                         ref otx = model.textures[m.orm_texture]
-                        if otx.has_gpu_mips():
+                        if sota_prep.has_texture(SOTA_PREP_ORM, m.orm_texture):
+                            var ptx = sota_prep.take_texture(SOTA_PREP_ORM, m.orm_texture)
+                            out.orm_bindless_slots[m.orm_texture] = self._upload_prepared_sota_texture(ptx)
+                        elif otx.has_gpu_mips():
                             out.orm_bindless_slots[m.orm_texture] = self.upload_gpu_mip_chain(otx, srgb=False)
                         elif otx.width > 0 and otx.height > 0 and len(otx.pixels) >= otx.width * otx.height:
                             var cur_op = otx.pixels.copy()
@@ -13841,6 +14111,14 @@ struct FlintAaaVulkanRenderer(Movable):
                         self.pipe_layout, aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_STANDARD_PBR, True)
                     )
                 return self.pipe_shade_pbr_rt
+            if self._can_use_compact_pbr_raster():
+                if self.pipe_shade_pbr_raster_compact == 0:
+                    self.pipe_shade_pbr_raster_compact = self.vk.create_aaa_compute_pipeline(
+                        self.pipe_layout,
+                        aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_STANDARD_PBR, True, compact_raster=True),
+                    )
+                if self.pipe_shade_pbr_raster_compact != 0:
+                    return self.pipe_shade_pbr_raster_compact
             if self.pipe_shade_pbr_raster == 0:
                 self.pipe_shade_pbr_raster = self.vk.create_aaa_compute_pipeline(
                     self.pipe_layout, aaa_deferred_shade_class_shader(False, AAA_SHADE_CLASS_STANDARD_PBR, True)
@@ -13883,6 +14161,16 @@ struct FlintAaaVulkanRenderer(Movable):
                         aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_STANDARD_PBR, True, packed_meshlets=True),
                     )
                 return self.pipe_shade_pbr_packed
+            if self._can_use_compact_pbr_raster():
+                if self.pipe_shade_pbr_packed_raster_compact == 0:
+                    self.pipe_shade_pbr_packed_raster_compact = self.vk.create_aaa_compute_pipeline(
+                        self.pipe_layout,
+                        aaa_deferred_shade_class_shader(
+                            False, AAA_SHADE_CLASS_STANDARD_PBR, True, packed_meshlets=True, compact_raster=True
+                        ),
+                    )
+                if self.pipe_shade_pbr_packed_raster_compact != 0:
+                    return self.pipe_shade_pbr_packed_raster_compact
             if self.pipe_shade_pbr_packed_raster == 0:
                 self.pipe_shade_pbr_packed_raster = self.vk.create_aaa_compute_pipeline(
                     self.pipe_layout,
@@ -14174,6 +14462,10 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pipe_tsr4_resolve = self.vk.create_aaa_compute_pipeline(
                 self.tsr4_pipe_layout, aaa_tsr_v4_image_resolve_shader()
             )
+        if self.pipe_tsr4_resolve_native1x == 0:
+            self.pipe_tsr4_resolve_native1x = self.vk.create_aaa_compute_pipeline(
+                self.tsr4_pipe_layout, aaa_tsr_v4_resolve_native1x_shader[True, False, False]()
+            )
         if self.pipe_tsr4_rcas == 0:
             self.pipe_tsr4_rcas = self.vk.create_aaa_compute_pipeline(
                 self.tsr4_pipe_layout, aaa_tsr_v4_rcas_pass_shader()
@@ -14289,7 +14581,71 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vk.write_aaa_storage_image(ds_p1, BIND_TSR4_OUT_IMG, self.tsr4_hist_a.view, LAYOUT_GENERAL)
         self.vk.write_aaa_storage_image(ds_p1, BIND_TSR4_LOCK_IMG, self.tsr4_lock_a.view, LAYOUT_GENERAL)
         self.tsr4_descriptors_valid = True
+        self.fused_rcas_descriptors_valid = False
+        self._sync_fused_rcas_descriptors()
         return True
+
+    def _ensure_fused_rcas_resources(mut self) -> Bool:
+        if self.vk.device == 0 or self.tsr4_hist_a.view == 0 or self.tsr4_hist_b.view == 0:
+            return False
+        if self.fused_rcas_descriptors_valid and self.pipe_fused_rcas_tonemap != 0:
+            return True
+        if self.fused_rcas_dsl == 0 or self.fused_rcas_pipe_layout == 0:
+            var ly = self.vk.create_aaa_layouts(
+                FUSED_RCAS_TM_STORAGE_COUNT,
+                FUSED_RCAS_TM_SAMPLER_COUNT,
+                0,
+                False,
+                AAA_PUSH_BYTES,
+                storage_image_count=FUSED_RCAS_TM_STORAGE_IMG_COUNT,
+            )
+            self.fused_rcas_dsl = ly[0]
+            self.fused_rcas_pipe_layout = ly[1]
+            if self.fused_rcas_dsl == 0 or self.fused_rcas_pipe_layout == 0:
+                return False
+        if self.fused_rcas_desc_pool == 0 or len(self.fused_rcas_desc_sets) < FRAMES_IN_FLIGHT * 2:
+            var ps = self.vk.allocate_aaa_descriptor_sets(
+                self.fused_rcas_dsl,
+                FRAMES_IN_FLIGHT * 2,
+                FUSED_RCAS_TM_STORAGE_COUNT,
+                FUSED_RCAS_TM_SAMPLER_COUNT,
+                0,
+                False,
+                storage_image_count=FUSED_RCAS_TM_STORAGE_IMG_COUNT,
+            )
+            self.fused_rcas_desc_pool = ps[0]
+            self.fused_rcas_desc_sets = ps[1].copy()
+            if len(self.fused_rcas_desc_sets) < FRAMES_IN_FLIGHT * 2:
+                return False
+        if self.pipe_fused_rcas_tonemap == 0:
+            self.pipe_fused_rcas_tonemap = self.vk.create_aaa_compute_pipeline(
+                self.fused_rcas_pipe_layout, aaa_fused_rcas_display_tonemap_shader[False, True, 0]()
+            )
+        if self.pipe_fused_rcas_tonemap == 0:
+            return False
+        self._sync_fused_rcas_descriptors()
+        return True
+
+    def _sync_fused_rcas_descriptors(mut self):
+        if (
+            self.vk.device == 0
+            or len(self.fused_rcas_desc_sets) < FRAMES_IN_FLIGHT * 2
+            or self.tsr4_hist_a.view == 0
+            or self.tsr4_hist_b.view == 0
+        ):
+            return
+        for slot in range(FRAMES_IN_FLIGHT):
+            if slot >= len(self.ring_globals):
+                continue
+            for par in range(2):
+                var ds = self.fused_rcas_desc_sets[slot * 2 + par]
+                self.vk.write_descriptor(ds, BIND_FUSED_RCAS_GLOBALS, self.ring_globals[slot])
+                self.vk.write_descriptor(ds, BIND_FUSED_RCAS_POST, self.buf_post_scratch)
+                self.vk.write_descriptor(ds, BIND_FUSED_RCAS_OUT_LDR, self.buf_history)
+                var src_v = self.tsr4_hist_b.view if par == 0 else self.tsr4_hist_a.view
+                self.vk.write_aaa_texture(ds, BIND_FUSED_RCAS_SRC_TEX, 0, self.samp_nearest, src_v)
+                self.vk.write_aaa_storage_image(ds, BIND_FUSED_RCAS_SWAP_IMG, src_v, LAYOUT_GENERAL)
+        self.fused_rcas_descriptors_valid = True
 
     def _ensure_froxel_pipelines(mut self):
         if self.pipe_froxel_inject == 0:
@@ -14700,6 +15056,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.fft_ocean_h0_uploaded = False
             for s_i in range(len(self.nrc_desc_sets)):
                 self.vk.write_descriptor(self.nrc_desc_sets[s_i], BIND_AAA_HISTORY, self.buf_history)
+            self.fused_rcas_descriptors_valid = False
+            self._sync_fused_rcas_descriptors()
         if grew or self.layout_sota_atmo != prev_atmo:
             self.sota_atmo.gpu_lut_signature = -1.0
             self.sota_atmo.ibl_valid = False
@@ -15007,6 +15365,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.fft_ocean_h0_uploaded = False
             for s_i in range(len(self.nrc_desc_sets)):
                 self.vk.write_descriptor(self.nrc_desc_sets[s_i], BIND_AAA_HISTORY, self.buf_history)
+            self.fused_rcas_descriptors_valid = False
+            self._sync_fused_rcas_descriptors()
         return self.buf_history.size >= need_bytes and self.buf_post_scratch.size >= self.post_scratch_layout.total_bytes()
 
     def _ensure_pathtrace_resources(mut self, max_pix: Int) -> Bool:
@@ -15041,6 +15401,8 @@ struct FlintAaaVulkanRenderer(Movable):
             self.pt_accum_state_hash = UInt64(0)
             for s_i in range(len(self.nrc_desc_sets)):
                 self.vk.write_descriptor(self.nrc_desc_sets[s_i], BIND_AAA_HISTORY, self.buf_history)
+            self.fused_rcas_descriptors_valid = False
+            self._sync_fused_rcas_descriptors()
         return self.layout_pathtrace_accum > 0 and self.buf_history.size >= need_bytes
 
     def _ensure_restir_di_pipelines(mut self):
@@ -21969,6 +22331,21 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_tsr4_resolve != 0:
             self.vk.destroy_pipeline(self.pipe_tsr4_resolve)
             self.pipe_tsr4_resolve = 0
+        if self.pipe_tsr4_resolve_native1x != 0:
+            self.vk.destroy_pipeline(self.pipe_tsr4_resolve_native1x)
+            self.pipe_tsr4_resolve_native1x = 0
+        if self.pipe_fused_rcas_tonemap != 0:
+            self.vk.destroy_pipeline(self.pipe_fused_rcas_tonemap)
+            self.pipe_fused_rcas_tonemap = 0
+        if self.pipe_display_tonemap_fast != 0:
+            self.vk.destroy_pipeline(self.pipe_display_tonemap_fast)
+            self.pipe_display_tonemap_fast = 0
+        if self.fused_rcas_desc_pool != 0 or self.fused_rcas_dsl != 0 or self.fused_rcas_pipe_layout != 0:
+            self.vk.destroy_aaa_descriptors(self.fused_rcas_desc_pool, self.fused_rcas_dsl, self.fused_rcas_pipe_layout)
+            self.fused_rcas_desc_pool = 0
+            self.fused_rcas_dsl = 0
+            self.fused_rcas_pipe_layout = 0
+            self.fused_rcas_desc_sets.clear()
         if self.pipe_tsr4_rcas != 0:
             self.vk.destroy_pipeline(self.pipe_tsr4_rcas)
             self.pipe_tsr4_rcas = 0
@@ -22143,6 +22520,9 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_shade_pbr_raster != 0:
             self.vk.destroy_pipeline(self.pipe_shade_pbr_raster)
             self.pipe_shade_pbr_raster = 0
+        if self.pipe_shade_pbr_raster_compact != 0:
+            self.vk.destroy_pipeline(self.pipe_shade_pbr_raster_compact)
+            self.pipe_shade_pbr_raster_compact = 0
         if self.pipe_shade_pbr_rt != 0:
             self.vk.destroy_pipeline(self.pipe_shade_pbr_rt)
             self.pipe_shade_pbr_rt = 0
@@ -22165,6 +22545,9 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_shade_pbr_packed_raster != 0:
             self.vk.destroy_pipeline(self.pipe_shade_pbr_packed_raster)
             self.pipe_shade_pbr_packed_raster = 0
+        if self.pipe_shade_pbr_packed_raster_compact != 0:
+            self.vk.destroy_pipeline(self.pipe_shade_pbr_packed_raster_compact)
+            self.pipe_shade_pbr_packed_raster_compact = 0
         if self.pipe_shade_foliage_sss_packed != 0:
             self.vk.destroy_pipeline(self.pipe_shade_foliage_sss_packed)
             self.pipe_shade_foliage_sss_packed = 0

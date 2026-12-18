@@ -4874,7 +4874,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
     const shouldActivate =
       eligibleDraws.length > 0 &&
-      (options.megabuffer === true || eligibleTris >= 200000 || (eligibleTris >= 100000 && highLights));
+      (options.megabuffer === true || eligibleTris >= 500000);
 
     if (!shouldActivate) {
       if (autoMega) _destroyAutoMega();
