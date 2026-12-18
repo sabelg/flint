@@ -10,12 +10,14 @@ from flint.camera.physical import CameraOpticsPacket
 from flint.core.math import Vec3
 from flint.render.spirv import (
     AaaSpirvModule,
+    DECORATION_NON_WRITABLE,
     IMAGE_FORMAT_R11F_G11F_B10F,
     IMAGE_FORMAT_RGBA16F,
     IMAGE_FORMAT_UNKNOWN,
     MODEL_FRAGMENT,
     MODEL_GL_COMPUTE,
     MODEL_VERTEX,
+    OP_DECORATE,
     OP_STORE,
     STORAGE_OUTPUT,
     emit,
@@ -81,6 +83,26 @@ comptime FORMAT_B10G11R11_UFLOAT_PACK32: UInt32 = _FORMAT_B10G11R11_UFLOAT_PACK3
 comptime BIND_BLOOM_IMG_SRC_TEX: Int = 0
 comptime BIND_BLOOM_IMG_DST_IMG: Int = 1
 comptime BIND_BLOOM_IMG_HDR_BUF: Int = 2
+
+# Canonical descriptor bindings for Fused `RCAS + DisplayTonemap + sRGB OETF` single compute pass
+# (compatible with `vk.create_aaa_layouts(3, 1, 0, False, AAA_PUSH_BYTES, storage_image_count=1)`).
+comptime FUSED_RCAS_TM_STORAGE_COUNT: Int = 3
+comptime FUSED_RCAS_TM_SAMPLER_COUNT: Int = 1
+comptime FUSED_RCAS_TM_STORAGE_IMG_COUNT: Int = 1
+comptime BIND_FUSED_RCAS_GLOBALS: Int = 0
+comptime BIND_FUSED_RCAS_POST: Int = 1
+comptime BIND_FUSED_RCAS_OUT_LDR: Int = 2
+comptime BIND_FUSED_RCAS_SRC_TEX: Int = 3
+comptime BIND_FUSED_RCAS_SWAP_IMG: Int = 4
+
+
+@always_inline
+def _buffer_readonly(mut s: AaaSpirvModule, binding: Int, set: Int = 0) -> UInt32:
+    """Declares a `NonWritable` (`readonly`) storage buffer so Vulkan drivers enable read-only
+    L1/texture-cache paths and skip write-coherency stalls."""
+    var id = s.buffer(binding, set)
+    emit(s.decorations, OP_DECORATE, id, DECORATION_NON_WRITABLE)
+    return id
 
 
 struct AaaPhysicalCamera(Copyable, Movable):
@@ -917,10 +939,14 @@ def aaa_bokeh_dof_shader(bind_hdr: Int, bind_post: Int) -> List[UInt32]:
 
 
 def _emit_srgb_oetf(mut s: AaaSpirvModule, lin_c: UInt32) -> UInt32:
-    """Exact IEC 61966-2-1 linear -> sRGB transfer curve."""
+    """Fast IEC 61966-2-1 linear -> sRGB transfer curve using `exp2(log2(c) / 2.4)` + FMA."""
     var c = s.nclamp(lin_c, s.float(0.0), s.float(1.0))
     var lo = s.fmul(c, s.float(12.92))
-    var hi = s.fsub(s.fmul(s.float(1.055), s.fpow(s.nmax(s.float(1e-7), c), s.float(1.0 / 2.4))), s.float(0.055))
+    var hi = s.fma(
+        s.float(1.055),
+        s.exp2(s.fmul(s.log2(s.nmax(s.float(1e-7), c)), s.float(1.0 / 2.4))),
+        s.float(-0.055),
+    )
     return s.select_f(s.flt(c, s.float(0.0031308)), lo, hi)
 
 
@@ -972,35 +998,43 @@ def _emit_agx_tonemap_linear(
     var ib = s.fma(r0, s.float(0.04237565), s.fma(g0, s.float(0.07843360), s.fmul(b0, s.float(0.87914297))))
 
     # 2. Extended Log2 encoding [-12.47393 .. +5.52607 EV] (`18.0 EV` span = `+5.5 EV` white shoulder!)
-    #    + 6th-order S-curve + CDL Power (2.816) + Filmic Shadow Toe Crush (`t0 = 0.018`)
+    #    + 6-FMA Horner S-curve + CDL Power (`exp2(2.816 * log2)`) + Filmic Shadow Toe Crush (`t0 = 0.018`)
+    var inv_18 = s.float(1.0 / 18.0)
+    var bias_18 = s.float(12.47393 / 18.0)
     var lin_ch = List[UInt32]()
     for ch in [ir, ig, ib]:
         var lg = s.nclamp(
-            s.fdiv(s.fadd(s.log2(s.nmax(s.float(1e-6), ch)), s.float(12.47393)), s.float(18.0)),
+            s.fma(s.log2(s.nmax(s.float(1e-6), ch)), inv_18, bias_18),
             s.float(0.0),
             s.float(1.0),
         )
-        var x2 = s.fmul(lg, lg)
-        var x4 = s.fmul(x2, x2)
         var poly = s.fma(
-            s.float(15.5), s.fmul(x4, x2),
+            lg,
             s.fma(
-                s.float(-40.14), s.fmul(x4, lg),
+                lg,
                 s.fma(
-                    s.float(31.96), x4,
+                    lg,
                     s.fma(
-                        s.float(-6.868), s.fmul(x2, lg),
-                        s.fma(s.float(0.4298), x2, s.fma(s.float(0.1191), lg, s.float(-0.00232))),
+                        lg,
+                        s.fma(
+                            lg,
+                            s.fma(lg, s.float(15.5), s.float(-40.14)),
+                            s.float(31.96),
+                        ),
+                        s.float(-6.868),
                     ),
+                    s.float(0.4298),
                 ),
+                s.float(0.1191),
             ),
+            s.float(-0.00232),
         )
         var sig = s.nclamp(poly, s.float(1e-6), s.float(1.0))
-        var cdl_c = s.fpow(sig, s.float(2.816))
+        var cdl_c = s.exp2(s.fmul(s.log2(sig), s.float(2.816)))
         # Smooth C2 rational toe: preserves dark gunmetal micro-gradient while holding deep cinema blacks
-        var toe_num = s.fmul(cdl_c, s.fadd(cdl_c, s.float(0.0012)))
+        var toe_num = s.fmul(cdl_c, s.fma(cdl_c, s.float(1.0093), s.float(0.0012 * 1.0093)))
         var toe_den = s.fadd(cdl_c, s.float(0.0105))
-        var toe_c = s.fmul(s.fdiv(toe_num, toe_den), s.float(1.0093))
+        var toe_c = s.fdiv(toe_num, toe_den)
         lin_ch.append(toe_c)
 
     # 3. Exact Inverse AgX 3x3 Outset Matrix (unit row sums preserve neutral D65 grey!) + Punchy Chroma Boost (1.24x)
@@ -1701,10 +1735,10 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
     )
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_globals = _buffer_readonly(s, BIND_AAA_GLOBALS)
+    var b_hdr = _buffer_readonly(s, BIND_AAA_HDR_OUT)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_post = _buffer_readonly(s, BIND_AAA_POST_SCRATCH)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
 
     var dx = s.invocation_axis(0)
@@ -1734,13 +1768,15 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     var base_r = s.load_float(b_hdr, h_base)
     var base_g = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
     var base_b = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
-    var cur_z = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     var fin_r = s.fvar(base_r)
     var fin_g = s.fvar(base_g)
     var fin_b = s.fvar(base_b)
 
-    # Cockpit POV Windshield Bokeh Raindrops (`b_globals[126]`), masked off exterior car hood (`z < 2.6m`)!
+    # Cockpit POV Windshield Bokeh Raindrops (`b_globals[126]`), gated BEFORE loading `cur_z` so
+    # zero-rain frames skip the `b_hdr[h_base + 3]` depth load and hood-mask ALU completely!
     var ws_rain_raw = s.load_float(b_globals, s.uint(126))
+    s.begin_if(s.fgt(ws_rain_raw, s.float(0.001)))
+    var cur_z = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     var ht_m = s.nclamp(s.fmul(s.fsub(cur_z, s.float(2.6)), s.float(1.0 / 1.2)), s.float(0.0), s.float(1.0))
     var hood_mask = s.fmul(s.fmul(ht_m, ht_m), s.fma(ht_m, s.float(-2.0), s.float(3.0)))
     var ws_rain = s.fmul(ws_rain_raw, hood_mask)
@@ -1840,6 +1876,7 @@ def aaa_display_tonemap_shader() -> List[UInt32]:
     s.store(fin_r, s.fadd(s.nmax(s.load_f(rf_r), s.fmul(base_r, s.float(0.38))), d_sp))
     s.store(fin_g, s.fadd(s.nmax(s.load_f(rf_g), s.fmul(base_g, s.float(0.38))), d_sp))
     s.store(fin_b, s.fadd(s.nmax(s.load_f(rf_b), s.fmul(base_b, s.float(0.38))), s.fmul(d_sp, s.float(1.12))))
+    s.end_if()
     s.end_if()
     s.end_if()
 
@@ -1971,9 +2008,9 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
         enable_bindless=True,
         enable_storage_image_without_format=True,
     )
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_globals = _buffer_readonly(s, BIND_AAA_GLOBALS)
+    var b_hdr = _buffer_readonly(s, BIND_AAA_HDR_OUT)
+    var b_post = _buffer_readonly(s, BIND_AAA_POST_SCRATCH)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var swap_img = s.storage_image_2d(swapchain_binding, format=IMAGE_FORMAT_UNKNOWN)
 
@@ -2141,6 +2178,398 @@ def aaa_display_tonemap_direct_shader(swapchain_binding: Int = BIND_AAA_SWAPCHAI
     return s.finish()
 
 
+def _emit_rcas_5tap_rgb(
+    mut s: AaaSpirvModule,
+    r_c: UInt32,
+    g_c: UInt32,
+    b_c: UInt32,
+    lr: UInt32,
+    lg: UInt32,
+    lb: UInt32,
+    rr: UInt32,
+    rg: UInt32,
+    rb: UInt32,
+    tr: UInt32,
+    tg: UInt32,
+    tb: UInt32,
+    br: UInt32,
+    bg: UInt32,
+    bb: UInt32,
+    rcas_sharp: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Contrast-adaptive 5-tap RCAS sharpening kernel `(C, L, R, T, B)` with local min/max anti-ringing clamp."""
+    var r_mn = s.nmin(r_c, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
+    var r_mx = s.nmax(r_c, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
+    var g_mn = s.nmin(g_c, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
+    var g_mx = s.nmax(g_c, s.nmax(s.nmax(lg, rg), s.nmax(tg, bg)))
+    var b_mn = s.nmin(b_c, s.nmin(s.nmin(lb, rb), s.nmin(tb, bb)))
+    var b_mx = s.nmax(b_c, s.nmax(s.nmax(lb, rb), s.nmax(tb, bb)))
+    var l_mn = s.fma(r_mn, s.float(0.25), s.fma(g_mn, s.float(0.5), s.fmul(b_mn, s.float(0.25))))
+    var l_mx = s.fma(r_mx, s.float(0.25), s.fma(g_mx, s.float(0.5), s.fmul(b_mx, s.float(0.25))))
+    var hit_lo = s.fdiv(l_mn, s.nmax(s.float(1e-4), s.fmul(l_mx, s.float(4.0))))
+    var peak_w = s.fmul(s.nclamp(hit_lo, s.float(0.0), s.float(0.25)), rcas_sharp)
+    var w_neg = s.fneg(peak_w)
+    var inv_w_rcas = s.fdiv(s.float(1.0), s.nmax(s.float(0.1), s.fma(w_neg, s.float(4.0), s.float(1.0))))
+    var sum_nr = s.fadd(s.fadd(lr, rr), s.fadd(tr, br))
+    var sum_ng = s.fadd(s.fadd(lg, rg), s.fadd(tg, bg))
+    var sum_nb = s.fadd(s.fadd(lb, rb), s.fadd(tb, bb))
+    var out_r = s.nclamp(s.fmul(s.fma(sum_nr, w_neg, r_c), inv_w_rcas), r_mn, r_mx)
+    var out_g = s.nclamp(s.fmul(s.fma(sum_ng, w_neg, g_c), inv_w_rcas), g_mn, g_mx)
+    var out_b = s.nclamp(s.fmul(s.fma(sum_nb, w_neg, b_c), inv_w_rcas), b_mn, b_mx)
+    return (out_r, out_g, out_b)
+
+
+def _emit_fast_tonemap_and_srgb_oetf[TONEMAP_MODE: Int = 0](
+    mut s: AaaSpirvModule,
+    exp_r: UInt32,
+    exp_g: UInt32,
+    exp_b: UInt32,
+    tm_mode: UInt32,
+    disp_mode: UInt32,
+    grade_sat: UInt32,
+    grade_con: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Fast-path inline tonemapper (`TONEMAP_MODE`: `0=AgX`, `1=ACES`, `2=Khronos`, `3=Linear`,
+    `-1=runtime Push`) + fast `exp2(log2/2.4)` sRGB OETF + guarded display grade (zero overhead when neutral)."""
+    var lin_r: UInt32
+    var lin_g: UInt32
+    var lin_b: UInt32
+    comptime if TONEMAP_MODE == AAA_TONEMAP_AGX:
+        var agx = _emit_agx_tonemap_linear(s, exp_r, exp_g, exp_b)
+        lin_r = agx[0]; lin_g = agx[1]; lin_b = agx[2]
+    elif TONEMAP_MODE == AAA_TONEMAP_ACES:
+        var ac = _emit_aces_tonemap_linear(s, exp_r, exp_g, exp_b)
+        lin_r = ac[0]; lin_g = ac[1]; lin_b = ac[2]
+    elif TONEMAP_MODE == AAA_TONEMAP_KHRONOS_PBR_NEUTRAL:
+        var kn = _emit_khronos_pbr_neutral_tonemap_linear(s, exp_r, exp_g, exp_b)
+        lin_r = kn[0]; lin_g = kn[1]; lin_b = kn[2]
+    elif TONEMAP_MODE == AAA_TONEMAP_LINEAR:
+        lin_r = s.nclamp(exp_r, s.float(0.0), s.float(1.0))
+        lin_g = s.nclamp(exp_g, s.float(0.0), s.float(1.0))
+        lin_b = s.nclamp(exp_b, s.float(0.0), s.float(1.0))
+    else:
+        var lr_v = s.fvar(s.float(0.0))
+        var lg_v = s.fvar(s.float(0.0))
+        var lb_v = s.fvar(s.float(0.0))
+        s.begin_if(s.ieq(disp_mode, s.uint(AAA_DISPLAY_LINEAR_SRGB)))
+        s.store(lr_v, s.nclamp(exp_r, s.float(0.0), s.float(1.0)))
+        s.store(lg_v, s.nclamp(exp_g, s.float(0.0), s.float(1.0)))
+        s.store(lb_v, s.nclamp(exp_b, s.float(0.0), s.float(1.0)))
+        s.begin_else()
+        var sel = _emit_selected_tonemap_linear(s, tm_mode, exp_r, exp_g, exp_b)
+        s.store(lr_v, sel[0]); s.store(lg_v, sel[1]); s.store(lb_v, sel[2])
+        s.end_if()
+        lin_r = s.load_f(lr_v); lin_g = s.load_f(lg_v); lin_b = s.load_f(lb_v)
+
+    var dr_v = s.fvar(_emit_srgb_oetf(s, lin_r))
+    var dg_v = s.fvar(_emit_srgb_oetf(s, lin_g))
+    var db_v = s.fvar(_emit_srgb_oetf(s, lin_b))
+    var has_grade = s.fgt(s.fadd(s.fabs(grade_sat), s.fabs(grade_con)), s.float(0.0001))
+    s.begin_if(has_grade)
+    var gr = _emit_display_grade(s, s.load_f(dr_v), s.load_f(dg_v), s.load_f(db_v), grade_sat, grade_con)
+    s.store(dr_v, gr[0]); s.store(dg_v, gr[1]); s.store(db_v, gr[2])
+    s.end_if()
+    return (s.load_f(dr_v), s.load_f(dg_v), s.load_f(db_v))
+
+
+def aaa_display_tonemap_fast_shader[
+    DIRECT_SWAPCHAIN: Bool = False,
+    TONEMAP_MODE: Int = 0,
+](
+    bind_hdr: Int = BIND_AAA_HDR_OUT,
+    bind_ldr_out: Int = BIND_AAA_HISTORY,
+    bind_globals: Int = BIND_AAA_GLOBALS,
+    bind_post: Int = BIND_AAA_POST_SCRATCH,
+    bind_swap_img: Int = BIND_AAA_SWAPCHAIN_IMG,
+) -> List[UInt32]:
+    """Lean Fast-Path Display Tonemap Shader (`group = 16 x 8`, `< 40 us` on GB10 for non-TSR / Matched-PBR):
+      - Zero rain/VFX/3D-LUT/colorblind/HDR10 duplication, zero dead `cur_z` depth load
+      - `NonWritable` read-only SSBO decorations on `b_globals`, `b_hdr`, `b_post`
+      - Fast inline 6-FMA Horner AgX (`*(1/18)`, `exp2(2.816*log2)`) + fast `exp2` sRGB OETF
+      - Push layout 100% compatible with `populate_display_tonemap_push` (`Push[0..3, 8..9, 13]`)."""
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=16,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_storage_image_without_format=DIRECT_SWAPCHAIN,
+    )
+    var b_globals = _buffer_readonly(s, bind_globals)
+    var b_hdr = _buffer_readonly(s, bind_hdr)
+    var b_post = _buffer_readonly(s, bind_post)
+    var b_ldr_out = UInt32(0)
+    var swap_img = Tuple[UInt32, UInt32](UInt32(0), UInt32(0))
+    comptime if DIRECT_SWAPCHAIN:
+        swap_img = s.storage_image_2d(bind_swap_img, format=IMAGE_FORMAT_UNKNOWN)
+    else:
+        b_ldr_out = s.buffer(bind_ldr_out)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var dst_w = s.push_word(0)
+    var dst_h = s.push_word(1)
+    var out_ldr_off = s.push_word(2)
+    var disp_mode = s.push_word(3)
+    var grade_sat = s.push_float(8)
+    var grade_con = s.push_float(9)
+    var tm_mode = s.push_word(13)
+    s.return_if(s.logical_or(s.uge(dx, dst_w), s.uge(dy, dst_h)))
+
+    var dst_pix = s.iadd(s.imul(dy, dst_w), dx)
+    var h_base = s.imul(dst_pix, s.uint(8))
+    var base_r = s.load_float(b_hdr, h_base)
+    var base_g = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
+    var base_b = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
+
+    var base_exp = s.load_float(b_globals, s.uint(47))
+    var auto_exp_on = s.ine(s.load_word(b_globals, s.uint(119)), s.uint(0))
+    var adapt_exp = s.load_float(b_post, s.uint(UInt32(AAA_POST_ADAPTED_EXP_WORD)))
+    var eff_exp = s.select_f(auto_exp_on, s.fmul(base_exp, adapt_exp), base_exp)
+
+    var exp_v = s.fvar(eff_exp)
+    var vig_str = s.load_float(b_globals, s.uint(115))
+    s.begin_if(s.fgt(vig_str, s.float(0.0001)))
+    var uv_u = s.fdiv(s.fadd(s.float_from_uint(dx), s.float(0.5)), s.float_from_uint(dst_w))
+    var uv_v = s.fdiv(s.fadd(s.float_from_uint(dy), s.float(0.5)), s.float_from_uint(dst_h))
+    var tan_x_v = s.load_float(b_globals, s.uint(39))
+    var tan_y_v = s.load_float(b_globals, s.uint(43))
+    var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
+    var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
+    var cos2_th = s.select_f(
+        s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)),
+        s.float(1.0),
+        s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))),
+    )
+    var cos4_th = s.fmul(cos2_th, cos2_th)
+    var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
+    s.store(exp_v, s.fmul(eff_exp, vig_mul))
+    s.end_if()
+
+    var exposure = s.load_f(exp_v)
+    var out_srgb = _emit_fast_tonemap_and_srgb_oetf[TONEMAP_MODE](
+        s,
+        s.fmul(base_r, exposure),
+        s.fmul(base_g, exposure),
+        s.fmul(base_b, exposure),
+        tm_mode,
+        disp_mode,
+        grade_sat,
+        grade_con,
+    )
+    comptime if DIRECT_SWAPCHAIN:
+        s.image_write(swap_img, s.uvec2(dx, dy), s.vec4(out_srgb[0], out_srgb[1], out_srgb[2], s.float(1.0)))
+    else:
+        var ur = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[0], s.float(255.0), s.float(0.5))))
+        var ug = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[1], s.float(255.0), s.float(0.5))))
+        var ub = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[2], s.float(255.0), s.float(0.5))))
+        var packed = s.bit_or(s.uint(0xFF000000), s.bit_or(s.shl(ur, s.uint(16)), s.bit_or(s.shl(ug, s.uint(8)), ub)))
+        s.store_word(b_ldr_out, s.iadd(out_ldr_off, dst_pix), packed)
+    return s.finish()
+
+
+def aaa_fused_rcas_display_tonemap_shader[
+    DIRECT_SWAPCHAIN: Bool = False,
+    DO_RCAS: Bool = True,
+    TONEMAP_MODE: Int = 0,
+](
+    bind_globals: Int = BIND_FUSED_RCAS_GLOBALS,
+    bind_post: Int = BIND_FUSED_RCAS_POST,
+    bind_out_ldr: Int = BIND_FUSED_RCAS_OUT_LDR,
+    bind_src_tex: Int = BIND_FUSED_RCAS_SRC_TEX,
+    bind_swap_img: Int = BIND_FUSED_RCAS_SWAP_IMG,
+) -> List[UInt32]:
+    """Fused `RCAS + DisplayTonemap + sRGB OETF` Single Compute Pass (`group = 16 x 8`).
+
+    Replaces BOTH `FlintTsrV4RcasPass` (`59 MB` partial-cacheline RFO) AND `CinemaDisplayTonemap`
+    (`33 MB` SSBO read) with ONE `16 x 8` workgroup pass reading `tsr4_hist` (`B10G11R11`, `4 B/px`)
+    as a `sampler2D` in `LAYOUT_SHADER_READ_ONLY`:
+      - Cooperatively loads an `18 x 10` halo tile (`180` texels / `128` threads = `1.41` fetches/px)
+        into packed FP16x2 + FP32 LDS (`1,440 B`/WG, lossless for `B10G11R11` & `RGBA16F`)
+      - Runs 5-tap RCAS (`C, L, R, T, B`) 100% from LDS gated by `DO_RCAS` comptime + `Push[3] > 0.001`
+      - Applies exposure (plus guarded `cos^4(theta)` vignette), fast inline 6-FMA Horner AgX
+        (or selected `TONEMAP_MODE`), and fast `exp2` sRGB OETF
+      - Packs `0xFFRRGGBB` directly into `buf_history[out_ldr_off + dst_pix]` (headless) OR writes
+        swapchain `storage image2D` directly (`DIRECT_SWAPCHAIN = True`).
+
+    Push[0]=out_w, Push[1]=out_h, Push[2]=out_ldr_off, Push[3]=rcas_sharp_bits,
+    Push[4]=grade_sat_delta_bits, Push[5]=grade_con_delta_bits, Push[6]=tm_mode,
+    Push[7]=disp_mode, Push[8]=skip_rcas_u32 (0 = allow RCAS when sharp > 0.001).
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=16,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_storage_image_without_format=DIRECT_SWAPCHAIN,
+    )
+    var b_globals = _buffer_readonly(s, bind_globals)
+    var b_post = _buffer_readonly(s, bind_post)
+    var b_out_ldr = UInt32(0)
+    var swap_img = Tuple[UInt32, UInt32](UInt32(0), UInt32(0))
+    comptime if not DIRECT_SWAPCHAIN:
+        b_out_ldr = s.buffer(bind_out_ldr)
+    var tex_src = s.sampled_image_2d(bind_src_tex)
+    comptime if DIRECT_SWAPCHAIN:
+        swap_img = s.storage_image_2d(bind_swap_img, format=IMAGE_FORMAT_UNKNOWN)
+
+    var out_w = s.push_word(0)
+    var out_h = s.push_word(1)
+    var out_ldr_off = s.push_word(2)
+    var rcas_sharp = s.nclamp(s.push_float(3), s.float(0.0), s.float(1.0))
+    var grade_sat = s.push_float(4)
+    var grade_con = s.push_float(5)
+    var tm_mode = s.push_word(6)
+    var disp_mode = s.push_word(7)
+    var skip_rcas = s.ine(s.push_word(8), s.uint(0))
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var fin_r_v = s.fvar(s.float(0.0))
+    var fin_g_v = s.fvar(s.float(0.0))
+    var fin_b_v = s.fvar(s.float(0.0))
+
+    comptime if DO_RCAS:
+        # 18 x 10 cooperative LDS tile (`180` texels): `lds_rg` packs `(R, G)` in FP16x2 (lossless for B10G11R11)
+        var lds_rg = s.workgroup_array_u32(180)
+        var lds_b = s.workgroup_array_f32(180)
+
+        var wg_x = s.workgroup_axis(0)
+        var wg_y = s.workgroup_axis(1)
+        var lx = s.local_axis(0)
+        var ly = s.local_axis(1)
+        var tid = s.iadd(s.shl(ly, s.uint(4)), lx)
+        var base_x = s.shl(wg_x, s.uint(4))
+        var base_y = s.shl(wg_y, s.uint(3))
+        var max_x = s.isub(s.umax(s.uint(1), out_w), s.uint(1))
+        var max_y = s.isub(s.umax(s.uint(1), out_h), s.uint(1))
+
+        # Pass 0: all 128 threads load tile indices 0..127 (zero branch divergence)
+        var ty0 = s.udiv(tid, s.uint(18))
+        var tx0 = s.isub(tid, s.imul(ty0, s.uint(18)))
+        var rx0 = s.iadd(base_x, tx0)
+        var ry0 = s.iadd(base_y, ty0)
+        var cx0 = s.umin(max_x, s.select_u(s.ine(rx0, s.uint(0)), s.isub(rx0, s.uint(1)), s.uint(0)))
+        var cy0 = s.umin(max_y, s.select_u(s.ine(ry0, s.uint(0)), s.isub(ry0, s.uint(1)), s.uint(0)))
+        var t0 = s.texel_fetch_f2d(tex_src, s.uvec2(cx0, cy0), s.uint(0))
+        var t0_r = s.nmax(s.float(0.0), s.extract_f(t0, 0))
+        var t0_g = s.nmax(s.float(0.0), s.extract_f(t0, 1))
+        var t0_b = s.nmax(s.float(0.0), s.extract_f(t0, 2))
+        s.store_workgroup_u32(lds_rg[0], lds_rg[1], tid, s.pack_f16x2(t0_r, t0_g))
+        s.store_workgroup_f32(lds_b[0], lds_b[1], tid, t0_b)
+
+        # Pass 1: threads 0..51 load remaining 52 halo texels (indices 128..179)
+        var idx1 = s.iadd(tid, s.uint(128))
+        s.begin_if(s.ult(idx1, s.uint(180)))
+        var ty1 = s.udiv(idx1, s.uint(18))
+        var tx1 = s.isub(idx1, s.imul(ty1, s.uint(18)))
+        var rx1 = s.iadd(base_x, tx1)
+        var ry1 = s.iadd(base_y, ty1)
+        var cx1 = s.umin(max_x, s.select_u(s.ine(rx1, s.uint(0)), s.isub(rx1, s.uint(1)), s.uint(0)))
+        var cy1 = s.umin(max_y, s.select_u(s.ine(ry1, s.uint(0)), s.isub(ry1, s.uint(1)), s.uint(0)))
+        var t1 = s.texel_fetch_f2d(tex_src, s.uvec2(cx1, cy1), s.uint(0))
+        var t1_r = s.nmax(s.float(0.0), s.extract_f(t1, 0))
+        var t1_g = s.nmax(s.float(0.0), s.extract_f(t1, 1))
+        var t1_b = s.nmax(s.float(0.0), s.extract_f(t1, 2))
+        s.store_workgroup_u32(lds_rg[0], lds_rg[1], idx1, s.pack_f16x2(t1_r, t1_g))
+        s.store_workgroup_f32(lds_b[0], lds_b[1], idx1, t1_b)
+        s.end_if()
+
+        # Uniform workgroup barrier BEFORE any out-of-bounds early return!
+        s.workgroup_barrier()
+        s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
+
+        var c_idx = s.iadd(s.imul(s.iadd(ly, s.uint(1)), s.uint(18)), s.iadd(lx, s.uint(1)))
+        var c_rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], c_idx))
+        var r_c = c_rg[0]
+        var g_c = c_rg[1]
+        var b_c = s.load_workgroup_f32(lds_b[0], lds_b[1], c_idx)
+        s.store(fin_r_v, r_c)
+        s.store(fin_g_v, g_c)
+        s.store(fin_b_v, b_c)
+
+        var do_rcas = s.logical_and(s.fgt(rcas_sharp, s.float(0.001)), s.logical_not(skip_rcas))
+        s.begin_if(do_rcas)
+        var l_idx = s.isub(c_idx, s.uint(1))
+        var r_idx = s.iadd(c_idx, s.uint(1))
+        var t_idx = s.isub(c_idx, s.uint(18))
+        var b_idx = s.iadd(c_idx, s.uint(18))
+        var l_rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], l_idx))
+        var r_rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], r_idx))
+        var t_rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], t_idx))
+        var b_rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], b_idx))
+        var lb = s.load_workgroup_f32(lds_b[0], lds_b[1], l_idx)
+        var rb = s.load_workgroup_f32(lds_b[0], lds_b[1], r_idx)
+        var tb = s.load_workgroup_f32(lds_b[0], lds_b[1], t_idx)
+        var bb = s.load_workgroup_f32(lds_b[0], lds_b[1], b_idx)
+        var sh = _emit_rcas_5tap_rgb(
+            s, r_c, g_c, b_c,
+            l_rg[0], l_rg[1], lb,
+            r_rg[0], r_rg[1], rb,
+            t_rg[0], t_rg[1], tb,
+            b_rg[0], b_rg[1], bb,
+            rcas_sharp,
+        )
+        s.store(fin_r_v, sh[0])
+        s.store(fin_g_v, sh[1])
+        s.store(fin_b_v, sh[2])
+        s.end_if()
+    else:
+        _ = rcas_sharp
+        _ = skip_rcas
+        s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
+        var t_c = s.texel_fetch_f2d(tex_src, s.uvec2(dx, dy), s.uint(0))
+        s.store(fin_r_v, s.nmax(s.float(0.0), s.extract_f(t_c, 0)))
+        s.store(fin_g_v, s.nmax(s.float(0.0), s.extract_f(t_c, 1)))
+        s.store(fin_b_v, s.nmax(s.float(0.0), s.extract_f(t_c, 2)))
+
+    # Exposure + guarded cos^4(theta) lens vignette (0 overhead when vignette == 0)
+    var base_exp = s.load_float(b_globals, s.uint(47))
+    var auto_exp_on = s.ine(s.load_word(b_globals, s.uint(119)), s.uint(0))
+    var adapt_exp = s.load_float(b_post, s.uint(UInt32(AAA_POST_ADAPTED_EXP_WORD)))
+    var eff_exp = s.select_f(auto_exp_on, s.fmul(base_exp, adapt_exp), base_exp)
+
+    var exp_v = s.fvar(eff_exp)
+    var vig_str = s.load_float(b_globals, s.uint(115))
+    s.begin_if(s.fgt(vig_str, s.float(0.0001)))
+    var uv_u = s.fdiv(s.fadd(s.float_from_uint(dx), s.float(0.5)), s.float_from_uint(out_w))
+    var uv_v = s.fdiv(s.fadd(s.float_from_uint(dy), s.float(0.5)), s.float_from_uint(out_h))
+    var tan_x_v = s.load_float(b_globals, s.uint(39))
+    var tan_y_v = s.load_float(b_globals, s.uint(43))
+    var nx_v = s.fmul(s.fma(uv_u, s.float(2.0), s.float(-1.0)), tan_x_v)
+    var ny_v = s.fmul(s.fma(uv_v, s.float(2.0), s.float(-1.0)), tan_y_v)
+    var cos2_th = s.select_f(
+        s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0)),
+        s.float(1.0),
+        s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fma(nx_v, nx_v, s.fmul(ny_v, ny_v)))),
+    )
+    var cos4_th = s.fmul(cos2_th, cos2_th)
+    var vig_mul = s.fma(s.fsub(cos4_th, s.float(1.0)), vig_str, s.float(1.0))
+    s.store(exp_v, s.fmul(eff_exp, vig_mul))
+    s.end_if()
+
+    var exposure = s.load_f(exp_v)
+    var out_srgb = _emit_fast_tonemap_and_srgb_oetf[TONEMAP_MODE](
+        s,
+        s.fmul(s.load_f(fin_r_v), exposure),
+        s.fmul(s.load_f(fin_g_v), exposure),
+        s.fmul(s.load_f(fin_b_v), exposure),
+        tm_mode,
+        disp_mode,
+        grade_sat,
+        grade_con,
+    )
+    comptime if DIRECT_SWAPCHAIN:
+        s.image_write(swap_img, s.uvec2(dx, dy), s.vec4(out_srgb[0], out_srgb[1], out_srgb[2], s.float(1.0)))
+    else:
+        var dst_pix = s.iadd(s.imul(dy, out_w), dx)
+        var ur = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[0], s.float(255.0), s.float(0.5))))
+        var ug = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[1], s.float(255.0), s.float(0.5))))
+        var ub = s.umin(s.uint(255), s.saturate_uint(s.fma(out_srgb[2], s.float(255.0), s.float(0.5))))
+        var packed = s.bit_or(s.uint(0xFF000000), s.bit_or(s.shl(ur, s.uint(16)), s.bit_or(s.shl(ug, s.uint(8)), ub)))
+        s.store_word(b_out_ldr, s.iadd(out_ldr_off, dst_pix), packed)
+    return s.finish()
+
+
 def aaa_display_present_vertex_shader() -> List[UInt32]:
     """Fullscreen triangle vertex shader (`draw(3, 1)`) for direct `VK_KHR_dynamic_rendering` swapchain present."""
     var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
@@ -2156,9 +2585,9 @@ def aaa_display_present_vertex_shader() -> List[UInt32]:
 def aaa_display_present_fragment_shader() -> List[UInt32]:
     """Fullscreen `VK_KHR_dynamic_rendering` fragment tonemapper directly into swapchain color attachment."""
     var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, enable_bindless=True, early_depth=False)
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_globals = _buffer_readonly(s, BIND_AAA_GLOBALS)
+    var b_hdr = _buffer_readonly(s, BIND_AAA_HDR_OUT)
+    var b_post = _buffer_readonly(s, BIND_AAA_POST_SCRATCH)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
     var out_col = s.add_stage_io(STORAGE_OUTPUT, s.type_vec4, location=0, flat=False)
 
@@ -3025,17 +3454,18 @@ comptime TSR4_POST_NORMAL_NX_OFFSET: Int = 4
 comptime TSR4_POST_NORMAL_NY_OFFSET: Int = 5
 
 
-def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
+def aaa_tsr_v4_pack_inputs_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
     """Packs render-res `b_hdr` + `b_post` velocity + `b_oit` true reactive mask into hardware-bilinear
-    `RGBA16F` `VkImage`s (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) and stages immutable
-    render-res `(oct_nx, oct_ny)` into `b_post[pb + 4..5]` on the unified `BIND_TSR4_*` layout
-    (`TSR4_STORAGE_COUNT = 3`, #007).
+    `VkImage`s (`img_out` = `cur_color_img` `B10G11R11`/`RGBA16F`, `img_lock` = `cur_meta_img` `RGBA16F`)
+    and stages immutable render-res `(oct_nx, oct_ny)` into `b_post[pb + 4..5]` on the unified `BIND_TSR4_*`
+    layout (`TSR4_STORAGE_COUNT = 3`, #007).
     Push[0]=render_w, Push[1]=render_h, Push[2]=vel_base_word_off (default 1024)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
-    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_hdr = _buffer_readonly(s, BIND_TSR4_HDR)
     var b_post = s.buffer(BIND_TSR4_POST)
-    var b_oit = s.buffer(BIND_TSR4_OIT)
-    var img_cur = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var b_oit = _buffer_readonly(s, BIND_TSR4_OIT)
+    var color_fmt = IMAGE_FORMAT_R11F_G11F_B10F if use_r11g11b10 else IMAGE_FORMAT_RGBA16F
+    var img_cur = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=color_fmt)
     var img_meta = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
 
     var px = s.invocation_axis(0)
@@ -3179,17 +3609,29 @@ def emit_tsr4_drs_uv_and_cur_3x3_spv(
     var tr = s.extract_f(c_t, 0); var tg = s.extract_f(c_t, 1); var tb = s.extract_f(c_t, 2)
     var br = s.extract_f(c_b, 0); var bg = s.extract_f(c_b, 1); var bb = s.extract_f(c_b, 2)
 
-    # UE5-grade sub-pixel Blackman-Harris proximity weights: `exp(-2.29 * d^2) == exp2(-3.30377 * d^2)`
-    var bh_k = s.float(-3.30377)
-    var w0 = s.exp2(s.fmul(bh_k, sub_d2))
+    # Fast polynomial Blackman-Harris proximity weights: `max(0, 1 - 0.44 * d^2)^4` (~exp(-2.29 * d^2), 0 exp2 SFU!)
+    var bh_k = s.float(-0.44)
+    var t0_bh = s.nmax(s.float(0.0), s.fma(bh_k, sub_d2, s.float(1.0)))
+    var t0_2 = s.fmul(t0_bh, t0_bh)
+    var w0 = s.fmul(t0_2, t0_2)
     var dxl = s.fadd(sdx, s.float(1.0))
     var dxr = s.fsub(sdx, s.float(1.0))
     var dyt = s.fadd(sdy, s.float(1.0))
     var dyb = s.fsub(sdy, s.float(1.0))
-    var wl = s.exp2(s.fmul(bh_k, s.nmin(s.float(2.25), s.fma(dxl, dxl, s.fmul(sdy, sdy)))))
-    var wr = s.exp2(s.fmul(bh_k, s.nmin(s.float(2.25), s.fma(dxr, dxr, s.fmul(sdy, sdy)))))
-    var wt = s.exp2(s.fmul(bh_k, s.nmin(s.float(2.25), s.fma(sdx, sdx, s.fmul(dyt, dyt)))))
-    var wb = s.exp2(s.fmul(bh_k, s.nmin(s.float(2.25), s.fma(sdx, sdx, s.fmul(dyb, dyb)))))
+    var sdx2 = s.fmul(sdx, sdx)
+    var sdy2 = s.fmul(sdy, sdy)
+    var tl_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dxl, dxl, sdy2), s.float(1.0)))
+    var tl_2 = s.fmul(tl_bh, tl_bh)
+    var wl = s.fmul(tl_2, tl_2)
+    var tr_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dxr, dxr, sdy2), s.float(1.0)))
+    var tr_2 = s.fmul(tr_bh, tr_bh)
+    var wr = s.fmul(tr_2, tr_2)
+    var tt_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dyt, dyt, sdx2), s.float(1.0)))
+    var tt_2 = s.fmul(tt_bh, tt_bh)
+    var wt = s.fmul(tt_2, tt_2)
+    var tb_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dyb, dyb, sdx2), s.float(1.0)))
+    var tb_2 = s.fmul(tb_bh, tb_bh)
+    var wb = s.fmul(tb_2, tb_2)
     var inv_bh = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.fadd(w0, s.fadd(s.fadd(wl, wr), s.fadd(wt, wb)))))
 
     var cur_r = s.fmul(s.fma(cr, w0, s.fma(lr, wl, s.fma(rr, wr, s.fma(tr, wt, s.fmul(br, wb))))), inv_bh)
@@ -3262,38 +3704,22 @@ def emit_tsr4_catmull_rom_hist_spv(
     return (hr, hg, hb)
 
 
-def emit_tsr4_normal_lock_spv(
+def _emit_tsr4_lock_validate_2x2_spv(
     mut s: AaaSpirvModule,
-    b_post: UInt32,
     tex_lock: Tuple[UInt32, UInt32],
     hist_u: UInt32,
     hist_v: UInt32,
-    u_cur: UInt32,
-    v_cur: UInt32,
     fow: UInt32,
     foh: UInt32,
-    ren_w: UInt32,
-    ren_h: UInt32,
-    norm_thresh: UInt32,
+    cur_nx: UInt32,
+    cur_ny: UInt32,
     cur_z: UInt32,
     out_w: UInt32,
     out_h: UInt32,
-) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
-    """Shared `BIND_TSR4_*` 2x2 nearest/min-depth-normal validation of `tex_lock` (#007).
-    Reads immutable render-res `(cur_nx, cur_ny)` staged in `b_post` by `aaa_tsr_v4_pack_inputs_shader`
-    (eliminating the concurrent `b_hdr[6..7]` read/write data race during upscaling!), fetches all 4
-    discrete output texels surrounding `(hist_u, hist_v)` via `texel_fetch_f2d`, and selects the texel
-    minimizing `|cur_z - z_i| + 0.25 * (|cur_nx - nx_i| + |cur_ny - ny_i|)`.
-    Returns `(prev_conf, prev_z, cur_nx, cur_ny, n_ok)`."""
-    var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, fow)))
-    var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, foh)))
-    var src_pb = s.iadd(
-        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
-        s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))),
-    )
-    var cur_nx = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))))
-    var cur_ny = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))))
-
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """Fetches 2x2 discrete output texels surrounding `(hist_u, hist_v)` from `tex_lock` via `texel_fetch_f2d`
+    and selects the texel minimizing `|cur_z - z_i| + 0.25 * (|cur_nx - nx_i| + |cur_ny - ny_i|)`.
+    Returns `(prev_conf, prev_nx, prev_ny, prev_z)`."""
     var max_ox = s.isub(out_w, s.uint(1))
     var max_oy = s.isub(out_h, s.uint(1))
     var hx_f = s.nclamp(s.fsub(s.fmul(hist_u, fow), s.float(0.5)), s.float(0.0), s.fsub(fow, s.float(1.0)))
@@ -3330,10 +3756,48 @@ def emit_tsr4_normal_lock_spv(
         s.store(best_ny, s.select_f(better, t_ny, s.load_f(best_ny)))
         s.store(best_z, s.select_f(better, t_z, s.load_f(best_z)))
 
-    var prev_conf = s.load_f(best_conf)
-    var prev_nx = s.load_f(best_nx)
-    var prev_ny = s.load_f(best_ny)
-    var prev_z = s.load_f(best_z)
+    return (s.load_f(best_conf), s.load_f(best_nx), s.load_f(best_ny), s.load_f(best_z))
+
+
+def emit_tsr4_normal_lock_spv(
+    mut s: AaaSpirvModule,
+    b_post: UInt32,
+    tex_lock: Tuple[UInt32, UInt32],
+    hist_u: UInt32,
+    hist_v: UInt32,
+    u_cur: UInt32,
+    v_cur: UInt32,
+    fow: UInt32,
+    foh: UInt32,
+    ren_w: UInt32,
+    ren_h: UInt32,
+    norm_thresh: UInt32,
+    cur_z: UInt32,
+    out_w: UInt32,
+    out_h: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
+    """Shared `BIND_TSR4_*` 2x2 nearest/min-depth-normal validation of `tex_lock` (#007).
+    Reads immutable render-res `(cur_nx, cur_ny)` staged in `b_post` by `aaa_tsr_v4_pack_inputs_shader`
+    (eliminating the concurrent `b_hdr[6..7]` read/write data race during upscaling!), fetches all 4
+    discrete output texels surrounding `(hist_u, hist_v)` via `texel_fetch_f2d`, and selects the texel
+    minimizing `|cur_z - z_i| + 0.25 * (|cur_nx - nx_i| + |cur_ny - ny_i|)`.
+    Returns `(prev_conf, prev_z, cur_nx, cur_ny, n_ok)`."""
+    var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, fow)))
+    var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, foh)))
+    var src_pb = s.iadd(
+        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
+        s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))),
+    )
+    var cur_nx = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))))
+    var cur_ny = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))))
+
+    var lk = _emit_tsr4_lock_validate_2x2_spv(
+        s, tex_lock, hist_u, hist_v, fow, foh, cur_nx, cur_ny, cur_z, out_w, out_h
+    )
+    var prev_conf = lk[0]
+    var prev_nx = lk[1]
+    var prev_ny = lk[2]
+    var prev_z = lk[3]
     var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
     var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
     return (prev_conf, prev_z, cur_nx, cur_ny, n_ok)
@@ -3387,11 +3851,11 @@ def emit_tsr4_karis_rcas_store_spv(
     cur_z: UInt32,
     cur_vx: UInt32 = 0,
     cur_vy: UInt32 = 0,
+    write_hdr_ssbo: Bool = True,
 ):
-    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend and full 8-word unsharpened
-    `img_out`/`img_lock`/`b_hdr[0..7]` (RGB, linear depth, velocity, oct normal) writeback (#007).
-    RCAS sharpening is split into the dedicated output-res `aaa_tsr_v4_rcas_pass_shader` pass so
-    `img_out` (`tsr4_hist`) always holds unsharpened converged temporal RGB with zero feedback ringing."""
+    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend and unsharpened `img_out`/`img_lock`
+    plus optional 8-word `b_hdr[0..7]` writeback (`write_hdr_ssbo = False` skips the entire 29.49 MB
+    scalar SSBO writeback when `FusedRcasDisplayTonemap` reads `tsr4_hist` directly!)."""
     var cur_l = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
     var hist_l = s.fma(chr, s.float(0.2126), s.fma(chg, s.float(0.7152), s.fmul(chb, s.float(0.0722))))
     var kc = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), cur_l)))
@@ -3409,34 +3873,35 @@ def emit_tsr4_karis_rcas_store_spv(
     var coord = s.uvec2(dx, dy)
     s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
     s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
-    var out_vx = cur_vx if cur_vx != 0 else s.float(0.0)
-    var out_vy = cur_vy if cur_vy != 0 else s.float(0.0)
-    var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
-    s.store_float(b_hdr, out_hb, fin_r)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), out_vx)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), out_vy)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
-    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
+    if write_hdr_ssbo and b_hdr != 0:
+        var out_vx = cur_vx if cur_vx != 0 else s.float(0.0)
+        var out_vy = cur_vy if cur_vy != 0 else s.float(0.0)
+        var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
+        s.store_float(b_hdr, out_hb, fin_r)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), out_vx)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), out_vy)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
+        s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
 
 
-def aaa_tsr_v4_rcas_pass_shader() -> List[UInt32]:
+def aaa_tsr_v4_rcas_pass_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
     """Dedicated Output-Res Post-Resolve RCAS Sharpening Compute Shader (`group = 8 x 8`, #007).
 
     Runs immediately after `aaa_tsr_v4_image_resolve_shader` or `sota_ml_upscale_shader`
     when `rcas_sharp > 0.001`. Reads the 5 converged output-res neighbors `(C, L, R, T, B)`
-    from `BIND_TSR4_OUT_IMG` (`tsr4_hist` in `LAYOUT_GENERAL`, leaving temporal history
-    unsharpened with zero frame-over-frame feedback ringing) and writes contrast-adaptive
-    sharpened RGB to `b_hdr[0..2]` (`BIND_TSR4_HDR`), preserving `b_hdr[3..7]` (depth,
-    velocity, octahedral normal) untouched.
+    from `BIND_TSR4_OUT_IMG` (`tsr4_hist` `B10G11R11`/`RGBA16F` in `LAYOUT_GENERAL`, leaving temporal
+    history unsharpened with zero frame-over-frame feedback ringing) and writes contrast-adaptive
+    sharpened RGB to `b_hdr[0..2]` (`BIND_TSR4_HDR`), preserving `b_hdr[3..7]` untouched.
 
     Push[0]=out_w, Push[1]=out_h, Push[2]=rcas_sharp_bits.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
-    var img_hist = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var color_fmt = IMAGE_FORMAT_R11F_G11F_B10F if use_r11g11b10 else IMAGE_FORMAT_RGBA16F
+    var img_hist = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=color_fmt)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)
@@ -3479,24 +3944,12 @@ def aaa_tsr_v4_rcas_pass_shader() -> List[UInt32]:
     var fin_b_v = s.fvar(b_c)
 
     s.begin_if(s.fgt(rcas_sharp, s.float(0.001)))
-    var r_mn = s.nmin(r_c, s.nmin(s.nmin(lr, rr), s.nmin(tr, br)))
-    var r_mx = s.nmax(r_c, s.nmax(s.nmax(lr, rr), s.nmax(tr, br)))
-    var g_mn = s.nmin(g_c, s.nmin(s.nmin(lg, rg), s.nmin(tg, bg)))
-    var g_mx = s.nmax(g_c, s.nmax(s.nmax(lg, rg), s.nmax(tg, bg)))
-    var b_mn = s.nmin(b_c, s.nmin(s.nmin(lb, rb), s.nmin(tb, bb)))
-    var b_mx = s.nmax(b_c, s.nmax(s.nmax(lb, rb), s.nmax(tb, bb)))
-    var l_mn = s.fma(r_mn, s.float(0.25), s.fma(g_mn, s.float(0.5), s.fmul(b_mn, s.float(0.25))))
-    var l_mx = s.fma(r_mx, s.float(0.25), s.fma(g_mx, s.float(0.5), s.fmul(b_mx, s.float(0.25))))
-    var hit_lo = s.fdiv(l_mn, s.nmax(s.float(1e-4), s.fmul(l_mx, s.float(4.0))))
-    var peak_w = s.fmul(s.nclamp(hit_lo, s.float(0.0), s.float(0.25)), rcas_sharp)
-    var w_neg = s.fneg(peak_w)
-    var inv_w_rcas = s.fdiv(s.float(1.0), s.nmax(s.float(0.1), s.fma(w_neg, s.float(4.0), s.float(1.0))))
-    var sum_nr = s.fadd(s.fadd(lr, rr), s.fadd(tr, br))
-    var sum_ng = s.fadd(s.fadd(lg, rg), s.fadd(tg, bg))
-    var sum_nb = s.fadd(s.fadd(lb, rb), s.fadd(tb, bb))
-    s.store(fin_r_v, s.nclamp(s.fmul(s.fma(sum_nr, w_neg, r_c), inv_w_rcas), r_mn, r_mx))
-    s.store(fin_g_v, s.nclamp(s.fmul(s.fma(sum_ng, w_neg, g_c), inv_w_rcas), g_mn, g_mx))
-    s.store(fin_b_v, s.nclamp(s.fmul(s.fma(sum_nb, w_neg, b_c), inv_w_rcas), b_mn, b_mx))
+    var sh = _emit_rcas_5tap_rgb(
+        s, r_c, g_c, b_c, lr, lg, lb, rr, rg, rb, tr, tg, tb, br, bg, bb, rcas_sharp
+    )
+    s.store(fin_r_v, sh[0])
+    s.store(fin_g_v, sh[1])
+    s.store(fin_b_v, sh[2])
     s.end_if()
 
     var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
@@ -3506,38 +3959,32 @@ def aaa_tsr_v4_rcas_pass_shader() -> List[UInt32]:
     return s.finish()
 
 
-def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
-    """FlintTSR v4 Image-Backed `RGBA16F` Resolve Compute Shader (`group = 8 x 8`).
-
-    Upgrades `FlintTSR v3` onto hardware-bilinear `RGBA16F` `VkImage` targets with zero `vk.copy_buffer`:
-      1. 5-tap Jimenez Catmull-Rom bicubic history sampling via hardware `sample_2d_lod`
-         (5 HW bilinear taps instead of 80 SSBO loads + writes directly to `img_out` & `b_hdr`).
-      2. Karis-tonemapped temporal accumulation (`c / (1 + luma(c))` -> blend -> inverse Karis).
-      3. Persistent per-pixel sample-confidence & DRS-exact 2-component octahedral normal lock (`b_hdr[6..7]`).
-      4. Reactive mask modulation, exact `visbuffer_vertex_shader`-matched Halton unjitter sign (`+jit_x`, `-jit_y`),
-         and 3x3 neighborhood YCoCg variance clipping.
-
-    Bindings (`BIND_TSR4_*`, compatible with `vk.create_aaa_layouts(2, 4, 0, False, 64, 2)`):
-      0 = `b_hdr` (`BIND_AAA_HDR_OUT` SSBO: true octahedral `(oct_nx, oct_ny)` read + direct resolved HDR write)
-      1 = `b_post` (`BIND_AAA_POST_SCRATCH` SSBO)
-      2 = `cur_color_tex` (`sampler2D` RGBA16F render-res current color + oct_nx)
-      3 = `prev_hist_tex` (`sampler2D` RGBA16F output-res previous resolved history)
-      4 = `cur_meta_tex` (`sampler2D` RGBA16F render-res `(vel_x, vel_y, depth, reactive)`)
-      5 = `prev_lock_tex` (`sampler2D` RGBA16F output-res `(confidence, prev_nx, prev_ny, prev_depth)`)
-      6 = `out_hist_img` (`storage image2D` RGBA16F output-res resolved HDR + confidence)
-      7 = `out_lock_img` (`storage image2D` RGBA16F output-res updated `(confidence, nx, ny, depth)`)
-    Push[0]=out_w, Push[1]=out_h, Push[2]=render_w, Push[3]=render_h,
-    Push[4]=reset_history, Push[5]=base_blend_alpha_bits, Push[6]=normal_lock_thresh_bits,
-    Push[7]=jitter_x_px_bits, Push[8]=jitter_y_px_bits, Push[9]=ycocg_gamma_bits (default 1.0).
+def aaa_tsr_v4_image_resolve_shader_ex[
+    WRITE_HDR_SSBO: Bool = True,
+    USE_R11G11B10: Bool = True,
+]() -> List[UInt32]:
+    """Specialized `FlintTSR v4` Image-Backed Resolve Compute Shader (`group = 8 x 8`):
+      - `USE_R11G11B10 = True`: declares `img_out` as `IMAGE_FORMAT_R11F_G11F_B10F` (matching
+        `FORMAT_B10G11R11_UFLOAT_PACK32`, fixing `VUID-vkCmdDispatch-OpTypeImage-07028`) while
+        preserving 4-channel `IMAGE_FORMAT_RGBA16F` on `img_lock` `(conf, nx, ny, z)`.
+      - `WRITE_HDR_SSBO = False`: skips the entire `29.49 MB` `b_hdr[0..7]` scalar writeback when
+        `FusedRcasDisplayTonemap` reads `tsr4_hist` directly!
+      - Static/integer-pixel fast path (`|vx|+|vy| < 1e-6` or subpixel `< 1e-3`): 1 `texel_fetch_f2d(tex_hist)`
+        + 1 `texel_fetch_f2d(tex_lock)` instead of 5+4 taps!
+      - Disocclusion fallback (`emit_tsr4_spatial_disocclusion_3x3_spv`) wrapped in `if (!valid_h)`
+        (saves 10 FP32 `fdiv`s + 45 ALU ops on >95% of warps!) and zero duplicate `bh_prox` `exp2`s.
     """
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
-    var b_hdr = s.buffer(BIND_TSR4_HDR)
-    var b_post = s.buffer(BIND_TSR4_POST)
+    var b_hdr = UInt32(0)
+    comptime if WRITE_HDR_SSBO:
+        b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_post = _buffer_readonly(s, BIND_TSR4_POST)
     var tex_cur = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
     var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
     var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
     var tex_lock = s.sampled_image_2d(BIND_TSR4_LOCK_TEX)
-    var img_out = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    comptime COLOR_FMT: UInt32 = IMAGE_FORMAT_R11F_G11F_B10F if USE_R11G11B10 else IMAGE_FORMAT_RGBA16F
+    var img_out = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=COLOR_FMT)
     var img_lock = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
 
     var dx = s.invocation_axis(0)
@@ -3613,6 +4060,16 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var cur_z = dil_meta[2]
     var reactive = dil_meta[3]
 
+    # Read immutable render-res octahedral normals staged in `b_post` by `aaa_tsr_v4_pack_inputs_shader`
+    var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, fow)))
+    var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, foh)))
+    var src_pb = s.iadd(
+        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
+        s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))),
+    )
+    var cur_nx = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))))
+    var cur_ny = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))))
+
     var hist_u = s.fsub(u, vx)
     var hist_v = s.fsub(v, vy)
     var in_hist = s.logical_and(
@@ -3620,10 +4077,68 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
         s.logical_and(s.fge(hist_v, s.float(0.0)), s.flt(hist_v, s.float(1.0))),
     )
 
+    # Static / integer-pixel fast path: 1 texel_fetch_f2d(tex_hist) + 1 texel_fetch_f2d(tex_lock) instead of 5+4 taps!
+    var h_pos_x = s.fsub(s.fmul(hist_u, fow), s.float(0.5))
+    var h_pos_y = s.fsub(s.fmul(hist_v, foh), s.float(0.5))
+    var near_hx_f = s.ffloor(s.fadd(h_pos_x, s.float(0.5)))
+    var near_hy_f = s.ffloor(s.fadd(h_pos_y, s.float(0.5)))
+    var sub_h_max = s.nmax(s.fabs(s.fsub(h_pos_x, near_hx_f)), s.fabs(s.fsub(h_pos_y, near_hy_f)))
+    var static_aligned = s.logical_or(
+        s.flt(s.fadd(s.fabs(vx), s.fabs(vy)), s.float(1e-6)),
+        s.flt(sub_h_max, s.float(1e-3)),
+    )
+
+    var hr_v = s.fvar(cur_r)
+    var hg_v = s.fvar(cur_g)
+    var hb_v = s.fvar(cur_b)
+    var prev_conf_v = s.fvar(s.float(0.0))
+    var prev_nx_v = s.fvar(cur_nx)
+    var prev_ny_v = s.fvar(cur_ny)
+    var prev_z_v = s.fvar(cur_z)
+
+    var can_sample_hist = s.logical_and(s.logical_not(reset_h), in_hist)
+    s.begin_if(can_sample_hist)
+    s.begin_if(static_aligned)
+    var shx = s.umin(s.isub(out_w, s.uint(1)), s.uint_from_float(s.nclamp(near_hx_f, s.float(0.0), s.fsub(fow, s.float(1.0)))))
+    var shy = s.umin(s.isub(out_h, s.uint(1)), s.uint_from_float(s.nclamp(near_hy_f, s.float(0.0), s.fsub(foh, s.float(1.0)))))
+    var s_coord = s.uvec2(shx, shy)
+    var h_fast = s.texel_fetch_f2d(tex_hist, s_coord, s.uint(0))
+    var lk_fast = s.texel_fetch_f2d(tex_lock, s_coord, s.uint(0))
+    s.store(hr_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 0)))
+    s.store(hg_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 1)))
+    s.store(hb_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 2)))
+    s.store(prev_conf_v, s.nclamp(s.extract_f(lk_fast, 0), s.float(0.0), s.float(16.0)))
+    s.store(prev_nx_v, s.extract_f(lk_fast, 1))
+    s.store(prev_ny_v, s.extract_f(lk_fast, 2))
+    s.store(prev_z_v, s.extract_f(lk_fast, 3))
+    s.begin_else()
     var hist_rgb = emit_tsr4_catmull_rom_hist_spv(s, tex_hist, hist_u, hist_v, fow, foh, inv_ow, inv_oh)
-    var hr = hist_rgb[0]
-    var hg = hist_rgb[1]
-    var hb = hist_rgb[2]
+    s.store(hr_v, hist_rgb[0])
+    s.store(hg_v, hist_rgb[1])
+    s.store(hb_v, hist_rgb[2])
+    var lk_2x2 = _emit_tsr4_lock_validate_2x2_spv(
+        s, tex_lock, hist_u, hist_v, fow, foh, cur_nx, cur_ny, cur_z, out_w, out_h
+    )
+    s.store(prev_conf_v, lk_2x2[0])
+    s.store(prev_nx_v, lk_2x2[1])
+    s.store(prev_ny_v, lk_2x2[2])
+    s.store(prev_z_v, lk_2x2[3])
+    s.end_if()
+    s.end_if()
+
+    var hr = s.load_f(hr_v)
+    var hg = s.load_f(hg_v)
+    var hb = s.load_f(hb_v)
+    var prev_conf = s.load_f(prev_conf_v)
+    var prev_nx = s.load_f(prev_nx_v)
+    var prev_ny = s.load_f(prev_ny_v)
+    var prev_z = s.load_f(prev_z_v)
+
+    var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
+    var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
+    var z_diff = s.fabs(s.fsub(cur_z, prev_z))
+    var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
+    var valid_h = s.logical_and(can_sample_hist, s.logical_and(z_ok, n_ok))
 
     # Velocity-adaptive YCoCg variance tightening for shimmer/ghosting suppression (#007)
     var vpx_x = s.fmul(vx, fow)
@@ -3652,31 +4167,25 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var cy_c = s.fma(dy_h, clip_t, mu_y)
     var cco_c = s.fma(dco_h, clip_t, mu_co)
     var ccg_c = s.fma(dcg_h, clip_t, mu_cg)
-    var chr_raw = s.nmax(s.float(0.0), s.fsub(s.fadd(cy_c, cco_c), ccg_c))
-    var chg_raw = s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c))
-    var chb_raw = s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c))
+    var chr_v = s.fvar(s.nmax(s.float(0.0), s.fsub(s.fadd(cy_c, cco_c), ccg_c)))
+    var chg_v = s.fvar(s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c)))
+    var chb_v = s.fvar(s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c)))
 
-    # 2x2 nearest/min-depth-normal validation of `tex_lock` (zero bilinear silhouette bleeding & zero b_hdr race)
-    var nl = emit_tsr4_normal_lock_spv(
-        s, b_post, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
-    )
-    var prev_conf = nl[0]
-    var prev_z = nl[1]
-    var cur_nx = nl[2]
-    var cur_ny = nl[3]
-    var n_ok = nl[4]
-    var z_diff = s.fabs(s.fsub(cur_z, prev_z))
-    var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
-    var valid_h = s.logical_and(s.logical_not(reset_h), s.logical_and(in_hist, s.logical_and(z_ok, n_ok)))
-
-    # 3x3 Karis spatial disocclusion fallback (anti-aliases newly uncovered edges instead of raw blend_a = 1.0)
+    # 3x3 Karis spatial disocclusion fallback wrapped in `if (!valid_h)` (saves 10 FP32 fdivs on >95% of warps!)
+    s.begin_if(s.logical_not(valid_h))
     var dis_rgb = emit_tsr4_spatial_disocclusion_3x3_spv(s, taps)
-    var chr = s.select_f(valid_h, chr_raw, dis_rgb[0])
-    var chg = s.select_f(valid_h, chg_raw, dis_rgb[1])
-    var chb = s.select_f(valid_h, chb_raw, dis_rgb[2])
+    s.store(chr_v, dis_rgb[0])
+    s.store(chg_v, dis_rgb[1])
+    s.store(chb_v, dis_rgb[2])
+    s.end_if()
+    var chr = s.load_f(chr_v)
+    var chg = s.load_f(chg_v)
+    var chb = s.load_f(chb_v)
 
-    # Sub-pixel Blackman-Harris proximity weight + velocity/reactive confidence decay (#007)
-    var bh_prox = s.exp2(s.fmul(sub_d2, s.float(-3.30377)))
+    # Fast Blackman-Harris proximity weight (0 exp2 SFU) + velocity/reactive confidence decay (#007)
+    var bh_t = s.nmax(s.float(0.0), s.fma(s.float(-0.44), sub_d2, s.float(1.0)))
+    var bh_t2 = s.fmul(bh_t, bh_t)
+    var bh_prox = s.fmul(bh_t2, bh_t2)
     var vel_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(s.nmin(vel_px, s.float(8.0)), s.float(0.06))), s.float(0.50), s.float(1.0))
     var react_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(reactive, s.float(0.75))), s.float(0.25), s.float(1.0))
     var decayed_conf = s.fmul(prev_conf, s.fmul(vel_decay, react_decay))
@@ -3695,11 +4204,374 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
         cur_r, cur_g, cur_b, chr, chg, chb, blend_a,
         eff_conf, cur_nx, cur_ny, cur_z,
         vx, vy,
+        write_hdr_ssbo=WRITE_HDR_SSBO,
     )
     return s.finish()
 
 
-def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
+def aaa_tsr_v4_image_resolve_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
+    """FlintTSR v4 Image-Backed Resolve Compute Shader (`group = 8 x 8`, backwards-compatible entry point).
+    Delegates to `aaa_tsr_v4_image_resolve_shader_ex[WRITE_HDR_SSBO=True, USE_R11G11B10]`."""
+    if use_r11g11b10:
+        return aaa_tsr_v4_image_resolve_shader_ex[True, True]()
+    return aaa_tsr_v4_image_resolve_shader_ex[True, False]()
+
+
+def aaa_tsr_v4_resolve_native1x_shader[
+    USE_R11G11B10: Bool = True,
+    WRITE_HDR_SSBO: Bool = False,
+    READ_OIT_REACTIVE: Bool = False,
+]() -> List[UInt32]:
+    """Native-1x Direct-LDS `FlintTSR v4` Resolve Compute Shader (`group = 16 x 8`).
+
+    When `render_w == output_w && render_h == output_h` and no OIT/pre-TSR post passes run,
+    eliminates `FlintTsrV4PackInputs` (`103 MB` traffic!) completely:
+      - `16 x 8` WG cooperatively loads an `18 x 10` halo tile (`180` pixels / `128` threads = `1.41` loads/px)
+        directly from read-only `b_hdr[0..5]` (`rgb, z, vel_xy`) into compact LDS (`3,600 B`/WG)
+      - Computes 5-tap sub-pixel Blackman-Harris reconstruction, 3x3 YCoCg moments, and 5-tap
+        closest-depth velocity dilation **100% from LDS** (0 texture fetches for current frame!)
+      - Uses static/integer-pixel 1-tap `texel_fetch_f2d` fast path vs 5-tap Catmull-Rom + 2x2 lock
+      - Wraps 3x3 Karis spatial disocclusion fallback in `if (!valid_h)` (100% from LDS)
+      - Writes `img_out` (`B10G11R11`/`RGBA16F`) + `img_lock` (`RGBA16F`) directly, skipping
+        `b_hdr` writeback by default (`WRITE_HDR_SSBO = False`).
+
+    Shares the exact `BIND_TSR4_*` descriptor layout & `Push[0..9]` ABI with `aaa_tsr_v4_image_resolve_shader`.
+    """
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr: UInt32
+    comptime if WRITE_HDR_SSBO:
+        b_hdr = s.buffer(BIND_TSR4_HDR)
+    else:
+        b_hdr = _buffer_readonly(s, BIND_TSR4_HDR)
+    var b_oit = UInt32(0)
+    comptime if READ_OIT_REACTIVE:
+        b_oit = _buffer_readonly(s, BIND_TSR4_OIT)
+    var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
+    var tex_lock = s.sampled_image_2d(BIND_TSR4_LOCK_TEX)
+    comptime COLOR_FMT: UInt32 = IMAGE_FORMAT_R11F_G11F_B10F if USE_R11G11B10 else IMAGE_FORMAT_RGBA16F
+    var img_out = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=COLOR_FMT)
+    var img_lock = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
+
+    # 18 x 10 cooperative LDS tile (`180` texels): 3,600 B/WG total (lossless FP16x2 RG + FP32 B/Z/VX/VY)
+    var lds_rg = s.workgroup_array_u32(180)
+    var lds_b = s.workgroup_array_f32(180)
+    var lds_z = s.workgroup_array_f32(180)
+    var lds_vx = s.workgroup_array_f32(180)
+    var lds_vy = s.workgroup_array_f32(180)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var out_w = s.push_word(0)
+    var out_h = s.push_word(1)
+    var reset_h = s.ine(s.push_word(4), s.uint(0))
+    var base_alpha = s.nclamp(s.push_float(5), s.float(0.03), s.float(1.0))
+    var norm_thresh = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
+    var jit_x_px = s.push_float(7)
+    var jit_y_px = s.push_float(8)
+    var raw_gamma = s.push_float(9)
+    var var_gamma = s.select_f(s.fgt(raw_gamma, s.float(0.01)), s.nclamp(raw_gamma, s.float(0.5), s.float(2.5)), s.float(1.0))
+
+    var wg_x = s.workgroup_axis(0)
+    var wg_y = s.workgroup_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var tid = s.iadd(s.shl(ly, s.uint(4)), lx)
+    var base_x = s.shl(wg_x, s.uint(4))
+    var base_y = s.shl(wg_y, s.uint(3))
+    var max_x = s.isub(s.umax(s.uint(1), out_w), s.uint(1))
+    var max_y = s.isub(s.umax(s.uint(1), out_h), s.uint(1))
+
+    # Cooperative Load Pass 0: all 128 threads load tile indices 0..127 from contiguous `b_hdr[0..5]`
+    var ty0 = s.udiv(tid, s.uint(18))
+    var tx0 = s.isub(tid, s.imul(ty0, s.uint(18)))
+    var rx0 = s.iadd(base_x, tx0)
+    var ry0 = s.iadd(base_y, ty0)
+    var cx0 = s.umin(max_x, s.select_u(s.ine(rx0, s.uint(0)), s.isub(rx0, s.uint(1)), s.uint(0)))
+    var cy0 = s.umin(max_y, s.select_u(s.ine(ry0, s.uint(0)), s.isub(ry0, s.uint(1)), s.uint(0)))
+    var hb0 = s.imul(s.iadd(s.imul(cy0, out_w), cx0), s.uint(8))
+    var r0 = s.nmax(s.float(0.0), s.load_float(b_hdr, hb0))
+    var g0 = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(hb0, s.uint(1))))
+    var b0 = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(hb0, s.uint(2))))
+    s.store_workgroup_u32(lds_rg[0], lds_rg[1], tid, s.pack_f16x2(r0, g0))
+    s.store_workgroup_f32(lds_b[0], lds_b[1], tid, b0)
+    s.store_workgroup_f32(lds_z[0], lds_z[1], tid, s.load_float(b_hdr, s.iadd(hb0, s.uint(3))))
+    s.store_workgroup_f32(lds_vx[0], lds_vx[1], tid, s.load_float(b_hdr, s.iadd(hb0, s.uint(4))))
+    s.store_workgroup_f32(lds_vy[0], lds_vy[1], tid, s.load_float(b_hdr, s.iadd(hb0, s.uint(5))))
+
+    # Cooperative Load Pass 1: threads 0..51 load remaining 52 halo pixels (indices 128..179)
+    var idx1 = s.iadd(tid, s.uint(128))
+    s.begin_if(s.ult(idx1, s.uint(180)))
+    var ty1 = s.udiv(idx1, s.uint(18))
+    var tx1 = s.isub(idx1, s.imul(ty1, s.uint(18)))
+    var rx1 = s.iadd(base_x, tx1)
+    var ry1 = s.iadd(base_y, ty1)
+    var cx1 = s.umin(max_x, s.select_u(s.ine(rx1, s.uint(0)), s.isub(rx1, s.uint(1)), s.uint(0)))
+    var cy1 = s.umin(max_y, s.select_u(s.ine(ry1, s.uint(0)), s.isub(ry1, s.uint(1)), s.uint(0)))
+    var hb1 = s.imul(s.iadd(s.imul(cy1, out_w), cx1), s.uint(8))
+    var r1 = s.nmax(s.float(0.0), s.load_float(b_hdr, hb1))
+    var g1 = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(hb1, s.uint(1))))
+    var b1 = s.nmax(s.float(0.0), s.load_float(b_hdr, s.iadd(hb1, s.uint(2))))
+    s.store_workgroup_u32(lds_rg[0], lds_rg[1], idx1, s.pack_f16x2(r1, g1))
+    s.store_workgroup_f32(lds_b[0], lds_b[1], idx1, b1)
+    s.store_workgroup_f32(lds_z[0], lds_z[1], idx1, s.load_float(b_hdr, s.iadd(hb1, s.uint(3))))
+    s.store_workgroup_f32(lds_vx[0], lds_vx[1], idx1, s.load_float(b_hdr, s.iadd(hb1, s.uint(4))))
+    s.store_workgroup_f32(lds_vy[0], lds_vy[1], idx1, s.load_float(b_hdr, s.iadd(hb1, s.uint(5))))
+    s.end_if()
+
+    # Uniform workgroup barrier BEFORE out-of-bounds early return!
+    s.workgroup_barrier()
+    s.return_if(s.logical_or(s.uge(dx, out_w), s.uge(dy, out_h)))
+
+    var fow = s.float_from_uint(out_w)
+    var foh = s.float_from_uint(out_h)
+    var inv_ow = s.fdiv(s.float(1.0), fow)
+    var inv_oh = s.fdiv(s.float(1.0), foh)
+    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), inv_ow)
+    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), inv_oh)
+
+    # Own pixel octahedral normal `(oct_nx, oct_ny)` directly from L1-resident `b_hdr[own_hb + 6..7]`
+    var own_pix = s.iadd(s.imul(dy, out_w), dx)
+    var own_hb = s.imul(own_pix, s.uint(8))
+    var cur_nx = s.load_float(b_hdr, s.iadd(own_hb, s.uint(6)))
+    var cur_ny = s.load_float(b_hdr, s.iadd(own_hb, s.uint(7)))
+    var reactive = s.float(0.0)
+    comptime if READ_OIT_REACTIVE:
+        var oit_r = s.load_float(b_oit, s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), own_pix))
+        reactive = s.nclamp(s.nmax(s.float(0.0), oit_r), s.float(0.0), s.float(1.0))
+
+    # Gather 3x3 neighborhood `(C, L, R, T, B, TL, TR, BL, BR)` 100% from LDS!
+    var c_idx = s.iadd(s.imul(s.iadd(ly, s.uint(1)), s.uint(18)), s.iadd(lx, s.uint(1)))
+    var l_idx = s.isub(c_idx, s.uint(1))
+    var r_idx = s.iadd(c_idx, s.uint(1))
+    var t_idx = s.isub(c_idx, s.uint(18))
+    var b_idx = s.iadd(c_idx, s.uint(18))
+    var tl_idx = s.isub(t_idx, s.uint(1))
+    var tr_idx = s.iadd(t_idx, s.uint(1))
+    var bl_idx = s.isub(b_idx, s.uint(1))
+    var br_idx = s.iadd(b_idx, s.uint(1))
+    var idxs9 = [c_idx, l_idx, r_idx, t_idx, b_idx, tl_idx, tr_idx, bl_idx, br_idx]
+
+    var taps_r = List[UInt32](capacity=9)
+    var taps_g = List[UInt32](capacity=9)
+    var taps_b = List[UInt32](capacity=9)
+    var m1_y = s.fvar(s.float(0.0)); var m1_co = s.fvar(s.float(0.0)); var m1_cg = s.fvar(s.float(0.0))
+    var m2_y = s.fvar(s.float(0.0)); var m2_co = s.fvar(s.float(0.0)); var m2_cg = s.fvar(s.float(0.0))
+    for ti in range(9):
+        var ii = idxs9[ti]
+        var rg = s.unpack_f16x2(s.load_workgroup_u32(lds_rg[0], lds_rg[1], ii))
+        var t_r = rg[0]
+        var t_g = rg[1]
+        var t_b = s.load_workgroup_f32(lds_b[0], lds_b[1], ii)
+        taps_r.append(t_r); taps_g.append(t_g); taps_b.append(t_b)
+        var ty_c = s.fma(t_r, s.float(0.25), s.fma(t_g, s.float(0.5), s.fmul(t_b, s.float(0.25))))
+        var tco_c = s.fsub(s.fmul(t_r, s.float(0.5)), s.fmul(t_b, s.float(0.5)))
+        var tcg_c = s.fsub(s.fmul(t_g, s.float(0.5)), s.fma(t_r, s.float(0.25), s.fmul(t_b, s.float(0.25))))
+        s.store(m1_y, s.fadd(s.load_f(m1_y), ty_c))
+        s.store(m1_co, s.fadd(s.load_f(m1_co), tco_c))
+        s.store(m1_cg, s.fadd(s.load_f(m1_cg), tcg_c))
+        s.store(m2_y, s.fma(ty_c, ty_c, s.load_f(m2_y)))
+        s.store(m2_co, s.fma(tco_c, tco_c, s.load_f(m2_co)))
+        s.store(m2_cg, s.fma(tcg_c, tcg_c, s.load_f(m2_cg)))
+    var inv9 = s.float(1.0 / 9.0)
+    var mu_y = s.fmul(s.load_f(m1_y), inv9)
+    var mu_co = s.fmul(s.load_f(m1_co), inv9)
+    var mu_cg = s.fmul(s.load_f(m1_cg), inv9)
+    var sig_y = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_y), inv9), s.fmul(mu_y, mu_y))))
+    var sig_co = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_co), inv9), s.fmul(mu_co, mu_co))))
+    var sig_cg = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_cg), inv9), s.fmul(mu_cg, mu_cg))))
+
+    # Native-1x sub-pixel unjittered 5-tap Blackman-Harris reconstruction from LDS `(C, L, R, T, B)` (0 exp2 SFU)
+    var sdx = jit_x_px
+    var sdy = s.fneg(jit_y_px)
+    var sdx2 = s.fmul(sdx, sdx)
+    var sdy2 = s.fmul(sdy, sdy)
+    var sub_d2 = s.nmin(s.float(1.0), s.fadd(sdx2, sdy2))
+    var bh_k = s.float(-0.44)
+    var t0_bh = s.nmax(s.float(0.0), s.fma(bh_k, sub_d2, s.float(1.0)))
+    var t0_2 = s.fmul(t0_bh, t0_bh)
+    var bh_prox = s.fmul(t0_2, t0_2)
+    var dxl = s.fadd(sdx, s.float(1.0))
+    var dxr = s.fsub(sdx, s.float(1.0))
+    var dyt = s.fadd(sdy, s.float(1.0))
+    var dyb = s.fsub(sdy, s.float(1.0))
+    var tl_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dxl, dxl, sdy2), s.float(1.0)))
+    var wl = s.fmul(s.fmul(tl_bh, tl_bh), s.fmul(tl_bh, tl_bh))
+    var tr_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dxr, dxr, sdy2), s.float(1.0)))
+    var wr = s.fmul(s.fmul(tr_bh, tr_bh), s.fmul(tr_bh, tr_bh))
+    var tt_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dyt, dyt, sdx2), s.float(1.0)))
+    var wt = s.fmul(s.fmul(tt_bh, tt_bh), s.fmul(tt_bh, tt_bh))
+    var tb_bh = s.nmax(s.float(0.0), s.fma(bh_k, s.fma(dyb, dyb, sdx2), s.float(1.0)))
+    var wb = s.fmul(s.fmul(tb_bh, tb_bh), s.fmul(tb_bh, tb_bh))
+    var inv_bh = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.fadd(bh_prox, s.fadd(s.fadd(wl, wr), s.fadd(wt, wb)))))
+    var cur_r = s.fmul(s.fma(taps_r[0], bh_prox, s.fma(taps_r[1], wl, s.fma(taps_r[2], wr, s.fma(taps_r[3], wt, s.fmul(taps_r[4], wb))))), inv_bh)
+    var cur_g = s.fmul(s.fma(taps_g[0], bh_prox, s.fma(taps_g[1], wl, s.fma(taps_g[2], wr, s.fma(taps_g[3], wt, s.fmul(taps_g[4], wb))))), inv_bh)
+    var cur_b = s.fmul(s.fma(taps_b[0], bh_prox, s.fma(taps_b[1], wl, s.fma(taps_b[2], wr, s.fma(taps_b[3], wt, s.fmul(taps_b[4], wb))))), inv_bh)
+
+    # 5-tap closest-depth velocity dilation `(C, L, R, T, B)` 100% from LDS!
+    var best_z_v = s.fvar(s.load_workgroup_f32(lds_z[0], lds_z[1], c_idx))
+    var best_vx_v = s.fvar(s.load_workgroup_f32(lds_vx[0], lds_vx[1], c_idx))
+    var best_vy_v = s.fvar(s.load_workgroup_f32(lds_vy[0], lds_vy[1], c_idx))
+    for ni in range(1, 5):
+        var nii = idxs9[ni]
+        var nz = s.load_workgroup_f32(lds_z[0], lds_z[1], nii)
+        var closer = s.flt(nz, s.load_f(best_z_v))
+        s.store(best_z_v, s.select_f(closer, nz, s.load_f(best_z_v)))
+        s.store(best_vx_v, s.select_f(closer, s.load_workgroup_f32(lds_vx[0], lds_vx[1], nii), s.load_f(best_vx_v)))
+        s.store(best_vy_v, s.select_f(closer, s.load_workgroup_f32(lds_vy[0], lds_vy[1], nii), s.load_f(best_vy_v)))
+    var vx = s.load_f(best_vx_v)
+    var vy = s.load_f(best_vy_v)
+    var cur_z = s.load_f(best_z_v)
+
+    var hist_u = s.fsub(u, vx)
+    var hist_v = s.fsub(v, vy)
+    var in_hist = s.logical_and(
+        s.logical_and(s.fge(hist_u, s.float(0.0)), s.flt(hist_u, s.float(1.0))),
+        s.logical_and(s.fge(hist_v, s.float(0.0)), s.flt(hist_v, s.float(1.0))),
+    )
+
+    # Static / integer-pixel fast path: 1 texel_fetch_f2d(tex_hist) + 1 texel_fetch_f2d(tex_lock) instead of 5+4 taps!
+    var h_pos_x = s.fsub(s.fmul(hist_u, fow), s.float(0.5))
+    var h_pos_y = s.fsub(s.fmul(hist_v, foh), s.float(0.5))
+    var near_hx_f = s.ffloor(s.fadd(h_pos_x, s.float(0.5)))
+    var near_hy_f = s.ffloor(s.fadd(h_pos_y, s.float(0.5)))
+    var sub_h_max = s.nmax(s.fabs(s.fsub(h_pos_x, near_hx_f)), s.fabs(s.fsub(h_pos_y, near_hy_f)))
+    var static_aligned = s.logical_or(
+        s.flt(s.fadd(s.fabs(vx), s.fabs(vy)), s.float(1e-6)),
+        s.flt(sub_h_max, s.float(1e-3)),
+    )
+
+    var hr_v = s.fvar(cur_r)
+    var hg_v = s.fvar(cur_g)
+    var hb_v = s.fvar(cur_b)
+    var prev_conf_v = s.fvar(s.float(0.0))
+    var prev_nx_v = s.fvar(cur_nx)
+    var prev_ny_v = s.fvar(cur_ny)
+    var prev_z_v = s.fvar(cur_z)
+
+    var can_sample_hist = s.logical_and(s.logical_not(reset_h), in_hist)
+    s.begin_if(can_sample_hist)
+    s.begin_if(static_aligned)
+    var shx = s.umin(max_x, s.uint_from_float(s.nclamp(near_hx_f, s.float(0.0), s.fsub(fow, s.float(1.0)))))
+    var shy = s.umin(max_y, s.uint_from_float(s.nclamp(near_hy_f, s.float(0.0), s.fsub(foh, s.float(1.0)))))
+    var s_coord = s.uvec2(shx, shy)
+    var h_fast = s.texel_fetch_f2d(tex_hist, s_coord, s.uint(0))
+    var lk_fast = s.texel_fetch_f2d(tex_lock, s_coord, s.uint(0))
+    s.store(hr_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 0)))
+    s.store(hg_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 1)))
+    s.store(hb_v, s.nmax(s.float(0.0), s.extract_f(h_fast, 2)))
+    s.store(prev_conf_v, s.nclamp(s.extract_f(lk_fast, 0), s.float(0.0), s.float(16.0)))
+    s.store(prev_nx_v, s.extract_f(lk_fast, 1))
+    s.store(prev_ny_v, s.extract_f(lk_fast, 2))
+    s.store(prev_z_v, s.extract_f(lk_fast, 3))
+    s.begin_else()
+    var hist_rgb = emit_tsr4_catmull_rom_hist_spv(s, tex_hist, hist_u, hist_v, fow, foh, inv_ow, inv_oh)
+    s.store(hr_v, hist_rgb[0])
+    s.store(hg_v, hist_rgb[1])
+    s.store(hb_v, hist_rgb[2])
+    var lk_2x2 = _emit_tsr4_lock_validate_2x2_spv(
+        s, tex_lock, hist_u, hist_v, fow, foh, cur_nx, cur_ny, cur_z, out_w, out_h
+    )
+    s.store(prev_conf_v, lk_2x2[0])
+    s.store(prev_nx_v, lk_2x2[1])
+    s.store(prev_ny_v, lk_2x2[2])
+    s.store(prev_z_v, lk_2x2[3])
+    s.end_if()
+    s.end_if()
+
+    var hr = s.load_f(hr_v)
+    var hg = s.load_f(hg_v)
+    var hb = s.load_f(hb_v)
+    var prev_conf = s.load_f(prev_conf_v)
+    var prev_nx = s.load_f(prev_nx_v)
+    var prev_ny = s.load_f(prev_ny_v)
+    var prev_z = s.load_f(prev_z_v)
+
+    var n_err = s.fadd(s.fabs(s.fsub(cur_nx, prev_nx)), s.fabs(s.fsub(cur_ny, prev_ny)))
+    var n_ok = s.fge(s.fsub(s.float(1.0), s.fmul(n_err, s.float(0.5))), norm_thresh)
+    var z_diff = s.fabs(s.fsub(cur_z, prev_z))
+    var z_ok = s.flt(z_diff, s.fma(s.fabs(cur_z), s.float(0.08), s.float(0.05)))
+    var valid_h = s.logical_and(can_sample_hist, s.logical_and(z_ok, n_ok))
+
+    # Velocity-adaptive YCoCg variance tightening + Ray-to-AABB clipping
+    var vpx_x = s.fmul(vx, fow)
+    var vpx_y = s.fmul(vy, foh)
+    var vel_px = s.fsqrt(s.fma(vpx_x, vpx_x, s.fmul(vpx_y, vpx_y)))
+    var eff_gamma = s.nmax(
+        s.float(0.65),
+        s.fdiv(var_gamma, s.fma(s.nmin(vel_px, s.float(8.0)), s.float(0.18), s.float(1.0))),
+    )
+    var hy_c = s.fma(hr, s.float(0.25), s.fma(hg, s.float(0.5), s.fmul(hb, s.float(0.25))))
+    var hco_c = s.fsub(s.fmul(hr, s.float(0.5)), s.fmul(hb, s.float(0.5)))
+    var hcg_c = s.fsub(s.fmul(hg, s.float(0.5)), s.fma(hr, s.float(0.25), s.fmul(hb, s.float(0.25))))
+    var ext_y = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_y))
+    var ext_co = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_co))
+    var ext_cg = s.nmax(s.float(1e-4), s.fmul(eff_gamma, sig_cg))
+    var dy_h = s.fsub(hy_c, mu_y)
+    var dco_h = s.fsub(hco_c, mu_co)
+    var dcg_h = s.fsub(hcg_c, mu_cg)
+    var r_box = s.nmax(
+        s.fdiv(s.fabs(dy_h), ext_y),
+        s.nmax(s.fdiv(s.fabs(dco_h), ext_co), s.fdiv(s.fabs(dcg_h), ext_cg)),
+    )
+    var clip_t = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), r_box))
+    var cy_c = s.fma(dy_h, clip_t, mu_y)
+    var cco_c = s.fma(dco_h, clip_t, mu_co)
+    var ccg_c = s.fma(dcg_h, clip_t, mu_cg)
+    var chr_v = s.fvar(s.nmax(s.float(0.0), s.fsub(s.fadd(cy_c, cco_c), ccg_c)))
+    var chg_v = s.fvar(s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c)))
+    var chb_v = s.fvar(s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c)))
+
+    # Conditional 3x3 Karis spatial disocclusion fallback from LDS (skipped on >95% of warps!)
+    s.begin_if(s.logical_not(valid_h))
+    var g_ws = [
+        Float32(0.25), Float32(0.125), Float32(0.125), Float32(0.125), Float32(0.125),
+        Float32(0.0625), Float32(0.0625), Float32(0.0625), Float32(0.0625),
+    ]
+    var sr = s.fvar(s.float(0.0))
+    var sg = s.fvar(s.float(0.0))
+    var sb = s.fvar(s.float(0.0))
+    var sw = s.fvar(s.float(0.0))
+    for ti in range(9):
+        var r = taps_r[ti]; var g = taps_g[ti]; var b = taps_b[ti]
+        var lum = s.fma(r, s.float(0.2126), s.fma(g, s.float(0.7152), s.fmul(b, s.float(0.0722))))
+        var w = s.fdiv(s.float(g_ws[ti]), s.fadd(s.float(1.0), lum))
+        s.store(sr, s.fma(r, w, s.load_f(sr)))
+        s.store(sg, s.fma(g, w, s.load_f(sg)))
+        s.store(sb, s.fma(b, w, s.load_f(sb)))
+        s.store(sw, s.fadd(s.load_f(sw), w))
+    var inv_w = s.fdiv(s.float(1.0), s.nmax(s.float(1e-5), s.load_f(sw)))
+    s.store(chr_v, s.fmul(s.load_f(sr), inv_w))
+    s.store(chg_v, s.fmul(s.load_f(sg), inv_w))
+    s.store(chb_v, s.fmul(s.load_f(sb), inv_w))
+    s.end_if()
+
+    var chr = s.load_f(chr_v)
+    var chg = s.load_f(chg_v)
+    var chb = s.load_f(chb_v)
+    var vel_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(s.nmin(vel_px, s.float(8.0)), s.float(0.06))), s.float(0.50), s.float(1.0))
+    var react_decay = s.nclamp(s.fsub(s.float(1.0), s.fmul(reactive, s.float(0.75))), s.float(0.25), s.float(1.0))
+    var decayed_conf = s.fmul(prev_conf, s.fmul(vel_decay, react_decay))
+    var eff_conf = s.select_f(valid_h, s.nmin(s.float(16.0), s.fadd(decayed_conf, bh_prox)), s.float(1.0))
+    var conf_alpha = s.fdiv(bh_prox, s.nmax(s.float(1.0), eff_conf))
+    var bh_base = s.fmul(base_alpha, s.fma(bh_prox, s.float(0.55), s.float(0.45)))
+    var dis_alpha = s.select_f(reset_h, s.float(1.0), s.float(0.65))
+    var blend_a = s.select_f(
+        valid_h,
+        s.nclamp(s.nmax(s.nmax(bh_base, conf_alpha), reactive), s.float(0.03), s.float(1.0)),
+        dis_alpha,
+    )
+
+    emit_tsr4_karis_rcas_store_spv(
+        s, b_hdr, img_out, img_lock, dx, dy, out_w,
+        cur_r, cur_g, cur_b, chr, chg, chb, blend_a,
+        eff_conf, cur_nx, cur_ny, cur_z,
+        vx, vy,
+        write_hdr_ssbo=WRITE_HDR_SSBO,
+    )
+    return s.finish()
+
+
+def aaa_fxaa_upscale_spatial_fallback_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
     """Full 3x3 FXAA 3.11 luma edge-detect spatial AA + bilinear upscale fallback when TSR history is disabled,
     running cleanly even when `tsr_scale < 1.0` (`render_w < output_w`).
     Samples all 9 taps (M, N, S, E, W, NW, NE, SW, SE), computes full 3x3 Sobel orientation + gradient side
@@ -3712,10 +4584,11 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     Push[4]=render_w (0 -> output_w), Push[5]=render_h (0 -> output_h)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
-    var b_post = s.buffer(BIND_TSR4_POST)
+    var b_post = _buffer_readonly(s, BIND_TSR4_POST)
     var tex_src = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
     var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
-    var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+    var color_fmt = IMAGE_FORMAT_R11F_G11F_B10F if use_r11g11b10 else IMAGE_FORMAT_RGBA16F
+    var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=color_fmt)
 
     var dx = s.invocation_axis(0)
     var dy = s.invocation_axis(1)

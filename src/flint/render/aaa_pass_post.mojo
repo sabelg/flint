@@ -115,9 +115,9 @@ def record_tsr_v4_pack_inputs_pass(
     mut push_scratch: List[UInt32],
     emit_trailing_barrier: Bool = False,
 ):
-    """Packs render-res `b_hdr` + `b_post` velocity/reactive into `RGBA16F` `VkImage`s for `FlintTSR v4`.
-    Trailing `COMPUTE -> COMPUTE` barrier is omitted by default because the render graph emits the
-    consumer SSA barrier before `TsrV4ImageResolve`."""
+    """Packs render-res `b_hdr` + `b_post` velocity/reactive into `B10G11R11`/`RGBA16F` `VkImage`s
+    for `FlintTSR v4`. Trailing `COMPUTE -> COMPUTE` barrier is omitted by default because the render
+    graph emits the consumer SSA barrier before `TsrV4ImageResolve`."""
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -133,6 +133,36 @@ def record_tsr_v4_pack_inputs_pass(
             PIPELINE_COMPUTE,
             Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
         )
+
+
+def record_tsr_v4_pack_inputs_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_pack: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    vel_base_word: Int,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+    emit_trailing_barrier: Bool = False,
+):
+    """Profiled overload of `record_tsr_v4_pack_inputs_pass` recording `FlintTsrV4PackInputs`
+    timestamps (`PIPELINE_COMPUTE` -> `PIPELINE_BOTTOM`)."""
+    var q_pk = next_q
+    if use_prof and q_pk + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_pk, PIPELINE_COMPUTE)
+        next_q += 2
+        prof_pairs.append((String("FlintTsrV4PackInputs"), q_pk))
+    record_tsr_v4_pack_inputs_pass(
+        vk, cur_slot, pipe_pack, pipe_layout, desc_set, render_w, render_h, vel_base_word, push_scratch, emit_trailing_barrier
+    )
+    if use_prof and q_pk + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_pk + 1, PIPELINE_BOTTOM)
 
 
 def record_tsr_v4_rcas_pass(
@@ -160,7 +190,7 @@ def record_tsr_v4_rcas_pass(
         return
     var q_rc = next_q
     if use_prof and q_rc + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_rc, PIPELINE_TOP)
+        vk.write_timestamp(cur_slot, q_rc, PIPELINE_COMPUTE)
         next_q += 2
         prof_pairs.append((String("FlintTsrV4RcasPass"), q_rc))
     zero_push_scratch(push_scratch)

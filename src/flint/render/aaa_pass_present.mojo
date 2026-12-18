@@ -150,12 +150,13 @@ def record_tsr_v4_image_resolve_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    emit_trailing_barrier: Bool = True,
 ):
     """Records image-backed `FlintTSR v4` resolve with `[output_w, output_h, render_w, render_h]`
-    push constants, `-jit_y_px` Halton unjittering, 3x3 YCoCg variance clipping, and `Push[10]` RCAS."""
+    push constants, `-jit_y_px` Halton unjittering, and 3x3 YCoCg variance clipping."""
     var q_tsr4 = next_q
     if use_prof and q_tsr4 + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_tsr4, PIPELINE_TOP)
+        vk.write_timestamp(cur_slot, q_tsr4, PIPELINE_COMPUTE)
         next_q += 2
         prof_pairs.append((String("FlintTsrV4ImageResolve"), q_tsr4))
     zero_push_scratch(push_scratch)
@@ -181,13 +182,74 @@ def record_tsr_v4_image_resolve_pass(
     )
     if use_prof and q_tsr4 + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_tsr4 + 1, PIPELINE_BOTTOM)
-    vk.memory_barrier2(
+    if emit_trailing_barrier:
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
+
+
+def record_tsr_v4_resolve_native1x_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_tsr_native1x: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    reset_history: Bool,
+    base_blend_alpha: Float32,
+    normal_lock_thresh: Float32,
+    jitter_x_px: Float32,
+    jitter_y_px: Float32,
+    ycocg_gamma: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+    emit_trailing_barrier: Bool = True,
+):
+    """Records `16 x 8` Native-1x Direct-LDS `FlintTSR v4` resolve (`aaa_tsr_v4_resolve_native1x_shader`),
+    bypassing `FlintTsrV4PackInputs` (`103 MB` traffic!) completely."""
+    var q_tsr1x = next_q
+    if use_prof and q_tsr1x + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr1x, PIPELINE_COMPUTE)
+        next_q += 2
+        prof_pairs.append((String("FlintTsrV4Native1xResolve"), q_tsr1x))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = UInt32(output_w)
+    push_scratch[3] = UInt32(output_h)
+    push_scratch[4] = UInt32(1) if reset_history else UInt32(0)
+    push_scratch[5] = bitcast[DType.uint32](base_blend_alpha)
+    push_scratch[6] = bitcast[DType.uint32](normal_lock_thresh)
+    push_scratch[7] = bitcast[DType.uint32](jitter_x_px)
+    push_scratch[8] = bitcast[DType.uint32](jitter_y_px)
+    push_scratch[9] = bitcast[DType.uint32](ycocg_gamma)
+    vk.dispatch_aaa(
         cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        pipe_tsr_native1x,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 15) // 16,
+        (output_h + 7) // 8,
     )
+    if use_prof and q_tsr1x + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_tsr1x + 1, PIPELINE_BOTTOM)
+    if emit_trailing_barrier:
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
 
 
 def record_ui_glass_kawase_backdrop_pass(
@@ -350,7 +412,7 @@ def record_display_tonemap_and_ui_pass(
     var direct_live = direct_live_in
     var q_dt = next_q
     if use_prof and q_dt + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_dt, PIPELINE_TOP)
+        vk.write_timestamp(cur_slot, q_dt, PIPELINE_COMPUTE)
         next_q += 2
         prof_pairs.append((String("CinemaDisplayTonemap"), q_dt))
 
@@ -662,6 +724,142 @@ def record_display_tonemap_and_ui_pass(
         )
 
     return direct_live
+
+
+def record_fused_rcas_display_tonemap_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_fused: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    out_ldr_off: Int,
+    rcas_sharpness: Float32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+    grade_saturation: Float32 = Float32(1.0),
+    grade_contrast: Float32 = Float32(1.0),
+    tonemap_mode: Int = 0,
+    disp_tonemap_mode: UInt32 = UInt32(0),
+    do_rcas: Bool = True,
+    direct_swapchain: Bool = False,
+    img_idx: Int = NO_IMAGE,
+    transition_to_present: Bool = True,
+):
+    """Records the fused `16 x 8` `RCAS + DisplayTonemap + sRGB OETF` single compute pass
+    (`aaa_fused_rcas_display_tonemap_shader`), replacing BOTH `FlintTsrV4RcasPass` AND
+    `CinemaDisplayTonemap` with one `B10G11R11` LDS-tiled pass (`PIPELINE_COMPUTE` -> `PIPELINE_BOTTOM`)."""
+    var q_fr = next_q
+    if use_prof and q_fr + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_fr, PIPELINE_COMPUTE)
+        next_q += 2
+        prof_pairs.append((String("FusedRcasDisplayTonemap"), q_fr))
+
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(output_w)
+    push_scratch[1] = UInt32(output_h)
+    push_scratch[2] = UInt32(out_ldr_off)
+    push_scratch[3] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), rcas_sharpness)))
+    push_scratch[4] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
+    push_scratch[5] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
+    push_scratch[6] = UInt32(max(0, min(3, tonemap_mode)))
+    push_scratch[7] = disp_tonemap_mode
+    push_scratch[8] = UInt32(0) if do_rcas else UInt32(1)
+
+    if direct_swapchain and img_idx != NO_IMAGE:
+        vk.transition_swapchain_image(
+            cur_slot, img_idx, LAYOUT_GENERAL, PIPELINE_TOP, 0, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE
+        )
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_fused,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 15) // 16,
+        (output_h + 7) // 8,
+    )
+    if use_prof and q_fr + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_fr + 1, PIPELINE_BOTTOM)
+    if direct_swapchain and img_idx != NO_IMAGE and transition_to_present:
+        vk.transition_swapchain_image(
+            cur_slot, img_idx, LAYOUT_PRESENT, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE, PIPELINE_BOTTOM, 0
+        )
+
+
+def record_display_tonemap_fast_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_fast: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    output_w: Int,
+    output_h: Int,
+    out_ldr_off: Int,
+    disp_tonemap_mode: UInt32,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+    grade_saturation: Float32 = Float32(1.0),
+    grade_contrast: Float32 = Float32(1.0),
+    tonemap_mode: Int = 0,
+    direct_swapchain: Bool = False,
+    img_idx: Int = NO_IMAGE,
+    transition_to_present: Bool = True,
+):
+    """Records the lean `16 x 8` non-TSR / Matched-PBR fast display tonemap pass
+    (`aaa_display_tonemap_fast_shader`) with `PIPELINE_COMPUTE` start timestamp."""
+    var q_dtf = next_q
+    if use_prof and q_dtf + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_dtf, PIPELINE_COMPUTE)
+        next_q += 2
+        prof_pairs.append((String("CinemaDisplayTonemapFast"), q_dtf))
+
+    populate_display_tonemap_push(
+        push_scratch,
+        output_w,
+        output_h,
+        out_ldr_off,
+        disp_tonemap_mode,
+        False,
+        0,
+        0,
+        0,
+        grade_saturation,
+        grade_contrast,
+        False,
+        Float32(1000.0),
+        Float32(203.0),
+        tonemap_mode,
+        0,
+        Float32(0.0),
+    )
+
+    if direct_swapchain and img_idx != NO_IMAGE:
+        vk.transition_swapchain_image(
+            cur_slot, img_idx, LAYOUT_GENERAL, PIPELINE_TOP, 0, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE
+        )
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_fast,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (output_w + 15) // 16,
+        (output_h + 7) // 8,
+    )
+    if use_prof and q_dtf + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_dtf + 1, PIPELINE_BOTTOM)
+    if direct_swapchain and img_idx != NO_IMAGE and transition_to_present:
+        vk.transition_swapchain_image(
+            cur_slot, img_idx, LAYOUT_PRESENT, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE, PIPELINE_BOTTOM, 0
+        )
 
 
 def record_scrgb_pack_pass(
