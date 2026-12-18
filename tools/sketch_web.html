@@ -1259,18 +1259,57 @@
             offset += byteLen;
             return values;
           }
+          function defineLazy(obj, prop, decodeFn) {
+            Object.defineProperty(obj, prop, {
+              enumerable: true,
+              configurable: true,
+              get() {
+                const val = decodeFn();
+                Object.defineProperty(obj, prop, { value: val, writable: true, enumerable: true, configurable: true });
+                return val;
+              },
+              set(val) {
+                Object.defineProperty(obj, prop, { value: val, writable: true, enumerable: true, configurable: true });
+              },
+            });
+          }
           const meshFlags = version >= 7 ? (() => { const f = view.getUint32(offset, true); offset += 4; return f; })() : 0;
           const positions = column(Float32Array);
-          const normals = (meshFlags & 1) ? decodeOctNormalsI16(column(Int16Array)) : column(Float32Array);
-          const uvs = version >= 2 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
-          const colors = version >= 2 ? column(Uint8Array) : null;
+          const octNormalsI16 = (meshFlags & 1) ? column(Int16Array) : null;
+          const rawNormals = octNormalsI16 ? null : column(Float32Array);
+          const rawUv0F16 = (version >= 2 && (meshFlags & 2)) ? column(Uint16Array) : null;
+          const rawUvs = (version >= 2 && !rawUv0F16) ? column(Float32Array) : null;
+          const rawColors = version >= 2 ? column(Uint8Array) : null;
+          const colorsU8 = rawColors?.length ? rawColors : null;
           const rawIndices = (meshFlags & 4) ? column(Uint16Array) : column(Uint32Array);
           if ((meshFlags & 4) && (rawIndices.length & 1)) offset += 2;
-          const indices = (meshFlags & 4) ? Uint32Array.from(rawIndices) : rawIndices;
-          const uvs1 = version >= 5 ? ((meshFlags & 2) ? decodeF16Array(column(Uint16Array)) : column(Float32Array)) : null;
-          const source = {positions,normals,uvs,uvs1,colors:colors?.length ? colors : null,
-            indices:indices.length ? indices : null};
-          return {mesh:{indices:indices.length,vertices:positions.length/3,source}, offset};
+          const indicesU16 = ((meshFlags & 4) && rawIndices.length) ? rawIndices : null;
+          const rawIndicesU32 = (!(meshFlags & 4) && rawIndices.length) ? rawIndices : null;
+          const rawUv1F16 = (version >= 5 && (meshFlags & 2)) ? column(Uint16Array) : null;
+          const rawUvs1 = (version >= 5 && !rawUv1F16) ? column(Float32Array) : null;
+          const uvsF16 = rawUv0F16?.length ? rawUv0F16 : null;
+          const uvs1F16 = rawUv1F16?.length ? rawUv1F16 : null;
+          const doubleSided = Boolean(meshFlags & 8);
+          const source = {
+            positions,
+            colors: colorsU8,
+            colorsU8,
+            octNormalsI16,
+            uvsF16,
+            uvs1F16,
+            indicesU16,
+            doubleSided,
+            meshFlags,
+          };
+          if (octNormalsI16) defineLazy(source, "normals", () => decodeOctNormalsI16(octNormalsI16));
+          else source.normals = rawNormals;
+          if (uvsF16) defineLazy(source, "uvs", () => decodeF16Array(uvsF16));
+          else source.uvs = rawUv0F16 ? new Float32Array(0) : rawUvs;
+          if (uvs1F16) defineLazy(source, "uvs1", () => decodeF16Array(uvs1F16));
+          else source.uvs1 = rawUv1F16 ? new Float32Array(0) : rawUvs1;
+          if (indicesU16) defineLazy(source, "indices", () => Uint32Array.from(indicesU16));
+          else source.indices = rawIndicesU32;
+          return {mesh:{indices:rawIndices.length,vertices:positions.length/3,octNormalsI16,uvsF16,uvs1F16,colorsU8,indicesU16,doubleSided,meshFlags,source}, offset};
         }
         const geometry = Array.from({ length: uint() }, (_, meshSlot) => {
           const {mesh,offset} = readMesh(bytes.buffer,cursor);
@@ -1288,7 +1327,7 @@
           }
           gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wire.buffer);
           if (wire.revision !== topology) {
-            const idx = mesh.source.indices, count = mesh.indices || mesh.vertices;
+            const idx = mesh.indicesU16 || mesh.source.indices, count = mesh.indices || mesh.vertices;
             const lines = new Uint32Array(Math.floor(count/3)*6);
             for (let i=0, j=0; i+2<count; i+=3) {
               const a=idx ? idx[i] : i, b=idx ? idx[i+1] : i+1, c=idx ? idx[i+2] : i+2;
@@ -1352,10 +1391,150 @@
         let defaultNormalTexture = null;
         let defaultOrmTexture = null;
         let defaultDetailTexture = null;
+        const FLINT_KTX2_VK_FORMAT_MAP = {
+          37: { format: "rgba8unorm", blockWidth: 1, blockHeight: 1, blockBytes: 4 },
+          43: { format: "rgba8unorm-srgb", blockWidth: 1, blockHeight: 1, blockBytes: 4 },
+          131: { format: "bc1-rgba-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          132: { format: "bc1-rgba-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          133: { format: "bc1-rgba-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          134: { format: "bc1-rgba-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          135: { format: "bc2-rgba-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          136: { format: "bc2-rgba-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          137: { format: "bc3-rgba-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          138: { format: "bc3-rgba-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          139: { format: "bc4-r-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          140: { format: "bc4-r-snorm", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          141: { format: "bc5-rg-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          142: { format: "bc5-rg-snorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          143: { format: "bc6h-rgb-ufloat", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          144: { format: "bc6h-rgb-float", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          145: { format: "bc7-rgba-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          146: { format: "bc7-rgba-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          147: { format: "etc2-rgb8unorm", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          148: { format: "etc2-rgb8unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 8 },
+          151: { format: "etc2-rgba8unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          152: { format: "etc2-rgba8unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          157: { format: "astc-4x4-unorm", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+          158: { format: "astc-4x4-unorm-srgb", blockWidth: 4, blockHeight: 4, blockBytes: 16 },
+        };
+        function flintParseKtx2(input) {
+          const u8 = input instanceof Uint8Array
+            ? input
+            : (ArrayBuffer.isView(input)
+              ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+              : new Uint8Array(input));
+          if (u8.byteLength < 80) throw Error("KTX2 buffer too short");
+          const magic = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
+          for (let i = 0; i < 12; i++) {
+            if (u8[i] !== magic[i]) throw Error("Invalid KTX2 magic header");
+          }
+          const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+          const vkFormat = dv.getUint32(12, true);
+          const fmtInfo = FLINT_KTX2_VK_FORMAT_MAP[vkFormat];
+          if (!fmtInfo) throw Error("Unsupported KTX2 vkFormat: " + vkFormat);
+          const width = dv.getUint32(20, true);
+          const height = dv.getUint32(24, true);
+          const depth = dv.getUint32(28, true) || 1;
+          const layerCount = dv.getUint32(32, true) || 1;
+          const faceCount = dv.getUint32(36, true) || 1;
+          const levelCount = Math.max(1, dv.getUint32(40, true));
+          const supercompressionScheme = dv.getUint32(44, true);
+          if (supercompressionScheme !== 0) {
+            throw Error("Unsupported KTX2 supercompressionScheme: " + supercompressionScheme);
+          }
+          if (width <= 0 || height <= 0) throw Error("Invalid KTX2 dimensions");
+          if (80 + levelCount * 24 > u8.byteLength) throw Error("Truncated KTX2 level index");
+          const mipLevels = [];
+          for (let level = 0; level < levelCount; level++) {
+            const off = 80 + level * 24;
+            const byteOffset = dv.getUint32(off, true) + dv.getUint32(off + 4, true) * 4294967296;
+            const byteLength = dv.getUint32(off + 8, true) + dv.getUint32(off + 12, true) * 4294967296;
+            if (byteOffset + byteLength > u8.byteLength) {
+              throw Error("KTX2 mip level " + level + " exceeds buffer length");
+            }
+            const mw = Math.max(1, width >> level);
+            const mh = Math.max(1, height >> level);
+            const blocksX = Math.max(1, Math.ceil(mw / fmtInfo.blockWidth));
+            const blocksY = Math.max(1, Math.ceil(mh / fmtInfo.blockHeight));
+            const bytesPerRow = blocksX * fmtInfo.blockBytes;
+            const rowsPerImage = blocksY;
+            mipLevels.push({
+              level,
+              width: mw,
+              height: mh,
+              blocksX,
+              blocksY,
+              bytesPerRow,
+              rowsPerImage,
+              byteOffset,
+              byteLength,
+              data: u8.subarray(byteOffset, byteOffset + byteLength),
+            });
+          }
+          return {
+            vkFormat,
+            format: fmtInfo.format,
+            width,
+            height,
+            depth,
+            layerCount,
+            faceCount,
+            supercompressionScheme,
+            blockWidth: fmtInfo.blockWidth,
+            blockHeight: fmtInfo.blockHeight,
+            blockBytes: fmtInfo.blockBytes,
+            mipLevels,
+          };
+        }
+        function flintSelectWebGPUTextureFormat(item, features, allowCompressed = true) {
+          const formats = item?.formats;
+          const fallbackEntry = formats?.rgba8 || {
+            url: item?.url,
+            container: "raw",
+            codec: "deflate",
+            gpuFormat: "rgba8unorm",
+            filter: item?.filter,
+          };
+          if (!formats || !allowCompressed) return { key: "rgba8", entry: fallbackEntry };
+          const hasFeature = (name) => {
+            if (!features) return false;
+            if (typeof features.has === "function") return features.has(name);
+            if (Array.isArray(features)) return features.includes(name);
+            return Boolean(features[name]);
+          };
+          const hasBC = hasFeature("texture-compression-bc");
+          const hasASTC = hasFeature("texture-compression-astc");
+          const hasETC2 = hasFeature("texture-compression-etc2");
+          if ((item.usage === "normal" || formats.bc5) && hasBC && formats.bc5) {
+            return { key: "bc5", entry: formats.bc5 };
+          }
+          if (hasBC && formats.bc7) return { key: "bc7", entry: formats.bc7 };
+          if (hasASTC && formats.astc4x4) return { key: "astc4x4", entry: formats.astc4x4 };
+          if (hasETC2 && formats.etc2) return { key: "etc2", entry: formats.etc2 };
+          return { key: "rgba8", entry: fallbackEntry };
+        }
+        if (typeof globalThis !== "undefined") {
+          globalThis.flintParseKtx2 = flintParseKtx2;
+          globalThis.flintSelectWebGPUTextureFormat = flintSelectWebGPUTextureFormat;
+        }
         function installTextures() {
           if (webgpuRenderer) {
-            capturedImages.forEach(({w,h,rgba}, i) => {
-              textures[i] = webgpuRenderer.uploadTexture(i, w, h, rgba);
+            capturedImages.forEach((img, i) => {
+              if (img.ktx2 && typeof webgpuRenderer.uploadCompressedTexture === "function") {
+                try {
+                  const parsed = (img.ktx2 instanceof ArrayBuffer || ArrayBuffer.isView(img.ktx2))
+                    ? flintParseKtx2(img.ktx2)
+                    : img.ktx2;
+                  const uploaded = webgpuRenderer.uploadCompressedTexture(i, parsed);
+                  if (uploaded) {
+                    textures[i] = uploaded;
+                    return;
+                  }
+                } catch (_err) {
+                  // Fall through to uncompressed RGBA8 upload
+                }
+              }
+              textures[i] = webgpuRenderer.uploadTexture(i, img.w, img.h, img.rgba);
             });
             return;
           }
@@ -5144,11 +5323,23 @@ void main() {
           inexactMeshes.add(item.slot);
           pendingMeshes.set(item.slot, new Promise(resolve => { item.done=resolve; }));
         }
+        async function fetchAssetBuffer(fetchUrl, codec = "deflate") {
+          const response = await fetch(fetchUrl);
+          if (!response.ok) throw Error("HTTP " + response.status);
+          const useDeflate = codec === "deflate" || (codec == null && String(fetchUrl).endsWith(".deflate"));
+          if (useDeflate) {
+            const stream = response.body.pipeThrough(new DecompressionStream("deflate"));
+            return await new Response(stream).arrayBuffer();
+          }
+          return await response.arrayBuffer();
+        }
         async function refineAssets() {
           let meshes = 0, texturesLoaded = 0;
           const isMobileCap = (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) ||
             (typeof navigator !== "undefined" && Number.isFinite(navigator.deviceMemory) && navigator.deviceMemory <= 4);
           const hasMobileSlot = new Set(upgrades.filter((u) => u.kind === "texture" && u.tier === "mobile").map((u) => u.slot));
+          const gpuFeatures = webgpuRenderer?.features || webgpuRenderer?.capabilities?.features || webgpuRenderer?.device?.features || [];
+          const canUploadCompressed = Boolean(webgpuRenderer && typeof webgpuRenderer.uploadCompressedTexture === "function");
           for (const item of upgrades) {
             if (item.kind === "texture") {
               if (isMobileCap && item.tier === "desktop" && hasMobileSlot.has(item.slot)) continue;
@@ -5156,11 +5347,8 @@ void main() {
             }
             const {slot, kind, w, h, url} = item;
             try {
-              const response = await fetch(url);
-              if (!response.ok) throw Error("HTTP " + response.status);
-              const stream = response.body.pipeThrough(new DecompressionStream("deflate"));
-              const buffer = await new Response(stream).arrayBuffer();
               if (kind === "mesh") {
+                const buffer = await fetchAssetBuffer(url, item.codec || "deflate");
                 if (buffer.byteLength!==item.size) throw Error("Invalid mesh byte count");
                 const replacement=readMesh(buffer,0);
                 if (replacement.offset!==buffer.byteLength) throw Error("Invalid streamed mesh");
@@ -5179,33 +5367,60 @@ void main() {
                 renderedRevision=-1;
                 meshes++;
               } else {
-                if (buffer.byteLength !== 4*w*h) throw Error("Invalid texture byte count");
-                let rgba = new Uint8Array(buffer);
-                if (item.filter === "planar-green-left") {
-                  const planes = rgba, count = w*h;
-                  rgba = new Uint8Array(buffer.byteLength);
-                  for (let y=0; y<h; y++) {
-                    let red=0, green=0, blue=0, alpha=0;
-                    for (let i=y*w; i<(y+1)*w; i++) {
-                      red=(red+planes[i]) & 255;
-                      green=(green+planes[count+i]) & 255;
-                      blue=(blue+planes[2*count+i]) & 255;
-                      alpha=(alpha+planes[3*count+i]) & 255;
-                      rgba[4*i]=red+green;
-                      rgba[4*i+1]=green;
-                      rgba[4*i+2]=blue+green;
-                      rgba[4*i+3]=alpha;
+                const picked = flintSelectWebGPUTextureFormat(item, gpuFeatures, canUploadCompressed);
+                let uploadedCompressed = false;
+                if (picked.entry?.container === "ktx2" && picked.entry.url && canUploadCompressed) {
+                  try {
+                    const ktxBuf = await fetchAssetBuffer(picked.entry.url, picked.entry.codec || "deflate");
+                    const parsed = flintParseKtx2(ktxBuf);
+                    const gpuTex = webgpuRenderer.uploadCompressedTexture(slot, parsed);
+                    if (gpuTex) {
+                      textures[slot] = gpuTex;
+                      capturedImages[slot] = {
+                        w: parsed.width,
+                        h: parsed.height,
+                        format: parsed.format,
+                        ktx2: parsed,
+                        rgba: capturedImages[slot]?.rgba || null,
+                      };
+                      uploadedCompressed = true;
                     }
+                  } catch (ktxErr) {
+                    console.warn("Flint KTX2 upload fell back to RGBA8", slot, picked.key, ktxErr?.message || ktxErr);
                   }
                 }
-                capturedImages[slot] = {w,h,rgba};
-                if (webgpuRenderer) {
-                  textures[slot] = webgpuRenderer.uploadTexture(slot, w, h, rgba);
-                } else if (gl && !gl.isContextLost()) {
-                  gl.activeTexture(gl.TEXTURE0);
-                  const previousTexture = textures[slot];
-                  textures[slot] = texture(w,h,rgba);
-                  gl.deleteTexture(previousTexture);
+                if (!uploadedCompressed) {
+                  const rgbaEntry = item.formats?.rgba8 || { url, codec: item.codec || "deflate", filter: item.filter };
+                  const buffer = await fetchAssetBuffer(rgbaEntry.url || url, rgbaEntry.codec || "deflate");
+                  if (buffer.byteLength !== 4*w*h) throw Error("Invalid texture byte count");
+                  let rgba = new Uint8Array(buffer);
+                  const activeFilter = rgbaEntry.filter || item.filter;
+                  if (activeFilter === "planar-green-left") {
+                    const planes = rgba, count = w*h;
+                    rgba = new Uint8Array(buffer.byteLength);
+                    for (let y=0; y<h; y++) {
+                      let red=0, green=0, blue=0, alpha=0;
+                      for (let i=y*w; i<(y+1)*w; i++) {
+                        red=(red+planes[i]) & 255;
+                        green=(green+planes[count+i]) & 255;
+                        blue=(blue+planes[2*count+i]) & 255;
+                        alpha=(alpha+planes[3*count+i]) & 255;
+                        rgba[4*i]=red+green;
+                        rgba[4*i+1]=green;
+                        rgba[4*i+2]=blue+green;
+                        rgba[4*i+3]=alpha;
+                      }
+                    }
+                  }
+                  capturedImages[slot] = {w,h,rgba};
+                  if (webgpuRenderer) {
+                    textures[slot] = webgpuRenderer.uploadTexture(slot, w, h, rgba);
+                  } else if (gl && !gl.isContextLost()) {
+                    gl.activeTexture(gl.TEXTURE0);
+                    const previousTexture = textures[slot];
+                    textures[slot] = texture(w,h,rgba);
+                    gl.deleteTexture(previousTexture);
+                  }
                 }
                 texturesLoaded++;
                 renderedRevision=-1;

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import struct
+import subprocess
 import tempfile
 import zlib
 from pathlib import Path
@@ -27,8 +28,19 @@ SCENE_V7_CHUNK_MAGIC = b"FLC7"
 MESH_FLAG_OCT_NORMALS = 1 << 0
 MESH_FLAG_F16_UVS = 1 << 1
 MESH_FLAG_U16_INDICES = 1 << 2
+MESH_FLAG_DOUBLE_SIDED = 1 << 3
 MOBILE_DEFAULT_TEXTURE_CAP = 256
 MOBILE_VRAM_BUDGET_MB = 128
+
+KTX2_GPU_FORMAT_NAMES = {
+    "bc7": "bc7-rgba-unorm",
+    "bc7-srgb": "bc7-rgba-unorm-srgb",
+    "bc5": "bc5-rg-unorm",
+    "astc4x4": "astc-4x4-unorm",
+    "astc4x4-srgb": "astc-4x4-unorm-srgb",
+    "etc2": "etc2-rgba8unorm",
+    "etc2-srgb": "etc2-rgba8unorm-srgb",
+}
 
 
 def encode_octahedral_normal_i16(nx: float, ny: float, nz: float) -> tuple[int, int]:
@@ -62,6 +74,192 @@ def decode_octahedral_normal_i16(qx: int, qy: int) -> tuple[float, float, float]
     return (ox / ln, oy / ln, nz / ln)
 
 
+def compute_acmr(indices, cache_size: int = 32, *, lru: bool = False) -> float:
+    """Computes Average Cache Miss Ratio (misses / triangles) on a GPU post-transform cache."""
+    n_tris = len(indices) // 3
+    if n_tris <= 0 or cache_size <= 0:
+        return 0.0
+    misses = 0
+    if not lru:
+        fifo = [-1] * cache_size
+        head = 0
+        for ti in range(n_tris):
+            base = ti * 3
+            for k in range(3):
+                v = int(indices[base + k])
+                if v not in fifo:
+                    misses += 1
+                    fifo[head] = v
+                    head = 0 if head + 1 == cache_size else head + 1
+    else:
+        cache: list[int] = []
+        for ti in range(n_tris):
+            base = ti * 3
+            for k in range(3):
+                v = int(indices[base + k])
+                try:
+                    pos = cache.index(v)
+                    cache.pop(pos)
+                    cache.insert(0, v)
+                except ValueError:
+                    misses += 1
+                    cache.insert(0, v)
+                    if len(cache) > cache_size:
+                        cache.pop()
+    return misses / float(n_tris)
+
+
+def optimize_vertex_cache_forsyth(
+    indices,
+    vertex_count: int,
+    cache_size: int = 22,
+) -> list[int]:
+    """Port of Flint's `optimize_vertex_cache_forsyth` (`src/flint/assets/meshlet.mojo:132`).
+
+    Reorders triangle indices in O(V + T) time using live valence + timestamp age +
+    dead-end stack so 32-entry GPU post-transform caches hit ACMR <= 0.70 (~0.58-0.62)
+    while preserving the exact triangle set and winding order.
+    """
+    n_tris = len(indices) // 3
+    if n_tris <= 2 or vertex_count <= 0:
+        return [int(x) for x in indices]
+
+    live_deg = [0] * vertex_count
+    valid_tris = [True] * n_tris
+    valid_count = 0
+    for ti in range(n_tris):
+        base = ti * 3
+        a = int(indices[base])
+        b = int(indices[base + 1])
+        c = int(indices[base + 2])
+        if a < 0 or b < 0 or c < 0 or a >= vertex_count or b >= vertex_count or c >= vertex_count:
+            valid_tris[ti] = False
+            continue
+        valid_count += 1
+        live_deg[a] += 1
+        live_deg[b] += 1
+        live_deg[c] += 1
+
+    if valid_count == 0:
+        return [int(x) for x in indices]
+
+    v_offsets = [0] * (vertex_count + 1)
+    for v in range(vertex_count):
+        v_offsets[v + 1] = v_offsets[v] + live_deg[v]
+    v_adj = [0] * v_offsets[vertex_count]
+    v_cursor = list(v_offsets)
+    for ti in range(n_tris):
+        if not valid_tris[ti]:
+            continue
+        base = ti * 3
+        for k in range(3):
+            v = int(indices[base + k])
+            v_adj[v_cursor[v]] = ti
+            v_cursor[v] += 1
+
+    tri_emitted = [not ok for ok in valid_tris]
+    stamp = [0] * vertex_count
+    time_s = cache_size + 1
+    dead_end: list[int] = []
+    out: list[int] = []
+
+    fanning_v = 0
+    while fanning_v < vertex_count and live_deg[fanning_v] <= 0:
+        fanning_v += 1
+    if fanning_v >= vertex_count:
+        return [int(x) for x in indices]
+
+    scan_v = 0
+    while fanning_v >= 0:
+        next_cands: list[int] = []
+        seen_cands: set[int] = set()
+        for a_i in range(v_offsets[fanning_v], v_offsets[fanning_v + 1]):
+            ti = v_adj[a_i]
+            if not tri_emitted[ti]:
+                tri_emitted[ti] = True
+                base = ti * 3
+                for k in range(3):
+                    v = int(indices[base + k])
+                    out.append(v)
+                    dead_end.append(v)
+                    if v not in seen_cands:
+                        seen_cands.add(v)
+                        next_cands.append(v)
+                    live_deg[v] -= 1
+                    if time_s - stamp[v] > cache_size:
+                        stamp[v] = time_s
+                        time_s += 1
+
+        best_v = -1
+        best_prio = -1
+        for cv in next_cands:
+            deg = live_deg[cv]
+            if deg > 0:
+                age = time_s - stamp[cv]
+                prio = age if (age + 2 * deg <= cache_size) else 0
+                if prio > best_prio:
+                    best_prio = prio
+                    best_v = cv
+
+        if best_v < 0:
+            while dead_end:
+                dv = dead_end.pop()
+                if live_deg[dv] > 0:
+                    best_v = dv
+                    break
+
+        if best_v < 0:
+            while scan_v < vertex_count and live_deg[scan_v] <= 0:
+                scan_v += 1
+            if scan_v < vertex_count:
+                best_v = scan_v
+
+        fanning_v = best_v
+
+    return out
+
+
+def optimize_vertex_fetch(
+    indices,
+    vertex_count: int,
+    attribute_buffers: list[tuple[bytes, int]] | None = None,
+    *,
+    keep_unreferenced: bool = True,
+) -> tuple[list[int], list[int], list[bytes]]:
+    """Remaps vertices into sequential draw order to maximize GPU vertex fetch cache locality."""
+    if vertex_count <= 0:
+        return ([int(x) for x in indices], [], [buf for buf, _ in (attribute_buffers or [])])
+    remap = [-1] * vertex_count
+    next_v = 0
+    for raw_v in indices:
+        v = int(raw_v)
+        if 0 <= v < vertex_count and remap[v] < 0:
+            remap[v] = next_v
+            next_v += 1
+    if keep_unreferenced:
+        for v in range(vertex_count):
+            if remap[v] < 0:
+                remap[v] = next_v
+                next_v += 1
+    out_vcount = next_v
+    remapped_indices = [remap[int(v)] if 0 <= int(v) < vertex_count else 0 for v in indices]
+
+    remapped_buffers: list[bytes] = []
+    for raw_buf, stride in (attribute_buffers or []):
+        if not raw_buf or stride <= 0 or len(raw_buf) != vertex_count * stride:
+            remapped_buffers.append(raw_buf)
+            continue
+        dst = bytearray(out_vcount * stride)
+        mv = memoryview(raw_buf)
+        for v in range(vertex_count):
+            nv = remap[v]
+            if nv < 0:
+                continue
+            dst[nv * stride : (nv + 1) * stride] = mv[v * stride : (v + 1) * stride]
+        remapped_buffers.append(bytes(dst))
+    return remapped_indices, remap, remapped_buffers
+
+
 def pack_scene_v7_mesh(
     positions: bytes,
     normals: bytes,
@@ -71,10 +269,28 @@ def pack_scene_v7_mesh(
     uvs1: bytes = b"",
     *,
     quantize: bool = True,
+    optimize_cache: bool = True,
+    optimize_fetch: bool = False,
+    double_sided: bool = False,
 ) -> bytes:
-    """Packs a Scene v7 mesh with optional octahedral int16 normals, float16 UVs, and uint16 indices."""
+    """Packs a Scene v7 mesh with optional Forsyth vertex-cache opt, octahedral int16 normals,
+    float16 UVs, and uint16 indices."""
     vcount = len(positions) // 12
     icount = len(indices) // 4
+    if optimize_cache and icount >= 9 and icount % 3 == 0 and vcount > 0:
+        idx_list = list(struct.unpack(f"<{icount}I", indices))
+        opt_idx = optimize_vertex_cache_forsyth(idx_list, vcount)
+        if len(opt_idx) == icount:
+            if optimize_fetch:
+                opt_idx, _, remapped = optimize_vertex_fetch(
+                    opt_idx,
+                    vcount,
+                    [(positions, 12), (normals, 12), (uvs, 8), (colors, 4), (uvs1, 8)],
+                    keep_unreferenced=True,
+                )
+                positions, normals, uvs, colors, uvs1 = remapped
+            indices = struct.pack(f"<{icount}I", *opt_idx)
+
     flags = 0
     if quantize and len(normals) == vcount * 12:
         flags |= MESH_FLAG_OCT_NORMALS
@@ -82,6 +298,8 @@ def pack_scene_v7_mesh(
         flags |= MESH_FLAG_F16_UVS
     if quantize and icount > 0 and vcount <= 65535:
         flags |= MESH_FLAG_U16_INDICES
+    if double_sided:
+        flags |= MESH_FLAG_DOUBLE_SIDED
 
     out = bytearray()
     out.extend(struct.pack("<I", flags))
@@ -196,6 +414,7 @@ def unpack_scene_v7_mesh(data: bytes | memoryview, offset: int = 0) -> tuple[dic
             "colors": colors,
             "indices": indices,
             "uvs1": uvs1,
+            "double_sided": bool(flags & MESH_FLAG_DOUBLE_SIDED),
         },
         cur,
     )
@@ -319,7 +538,86 @@ def planar_texture_deltas(pixels, width):
     return b"".join(planes)
 
 
-def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DEFAULT_TEXTURE_CAP, planar_textures=False):
+def find_ktx2_cooker(cooker_bin: str | Path | None = None) -> Path | None:
+    """Locates the compiled pure-Mojo `cook_ktx2_web` binary if available."""
+    candidates: list[Path] = []
+    if cooker_bin:
+        candidates.append(Path(cooker_bin))
+    env_bin = os.environ.get("FLINT_KTX2_COOKER")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.append(Path(__file__).resolve().parent.parent / "build" / "cook_ktx2_web")
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def cook_ktx2_texture_formats(
+    pixels: bytes | memoryview,
+    width: int,
+    height: int,
+    directory: Path,
+    *,
+    cooker_bin: Path,
+    formats: tuple[str, ...] = ("bc7", "astc4x4"),
+    srgb: bool = False,
+    fast: bool = False,
+) -> dict:
+    """Cooks RGBA8 pixels into native GPU KTX2 mip-chain payloads (`bc7`, `bc5`, `astc4x4`, `etc2`)."""
+    cooked: dict = {}
+    if not formats or width <= 0 or height <= 0:
+        return cooked
+    mip_levels = 1 + int(math.floor(math.log2(max(1, width, height))))
+    with tempfile.TemporaryDirectory(prefix="flint-ktx2-") as tmp:
+        tmp_dir = Path(tmp)
+        raw_path = tmp_dir / "src.rgba"
+        raw_path.write_bytes(bytes(pixels))
+        cmd = [str(cooker_bin), "--in", str(raw_path), "--width", str(width), "--height", str(height)]
+        if srgb:
+            cmd.append("--srgb")
+        if fast:
+            cmd.append("--fast")
+        out_paths: dict[str, Path] = {}
+        flag_map = {"bc7": "--bc7", "bc5": "--bc5", "astc4x4": "--astc4x4", "etc2": "--etc2"}
+        for fmt in formats:
+            flag = flag_map.get(fmt)
+            if flag:
+                out_p = tmp_dir / f"tex.{fmt}.ktx2"
+                cmd.extend([flag, str(out_p)])
+                out_paths[fmt] = out_p
+        if not out_paths:
+            return cooked
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"cook_ktx2_web failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+        for fmt, out_p in out_paths.items():
+            if not out_p.is_file():
+                continue
+            ktx_bytes = out_p.read_bytes()
+            gpu_fmt_key = f"{fmt}-srgb" if (srgb and fmt in ("bc7", "astc4x4", "etc2")) else fmt
+            cooked[fmt] = {
+                "url": write_payload(ktx_bytes, directory),
+                "container": "ktx2",
+                "codec": "deflate",
+                "gpuFormat": KTX2_GPU_FORMAT_NAMES.get(gpu_fmt_key, gpu_fmt_key),
+                "bytes": len(ktx_bytes),
+                "mipLevels": mip_levels,
+            }
+    return cooked
+
+
+def split_assets(
+    take,
+    destination,
+    allow_meshes,
+    *,
+    mobile_cap: int = MOBILE_DEFAULT_TEXTURE_CAP,
+    planar_textures=False,
+    compress_textures: bool | None = None,
+    cooker_bin: str | Path | None = None,
+    texture_formats: tuple[str, ...] = ("bc7", "astc4x4"),
+):
     version = struct.unpack_from("<I", take)[0]
     if version == 1:
         return take, []
@@ -337,6 +635,12 @@ def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DE
     result = bytearray(take[:cursor])
     assets = []
     directory = destination.with_name(destination.stem + ".assets")
+    resolved_cooker: Path | None = None
+    if compress_textures is not False:
+        if compress_textures or cooker_bin is not None or os.environ.get("FLINT_COMPRESS_TEXTURES") == "1":
+            resolved_cooker = find_ktx2_cooker(cooker_bin)
+        else:
+            resolved_cooker = find_ktx2_cooker(None)
     for slot in range(mesh_count):
         start = cursor
         if version == SCENE_V7_VERSION:
@@ -394,11 +698,41 @@ def split_assets(take, destination, allow_meshes, *, mobile_cap: int = MOBILE_DE
             assets.append({"kind":"mesh", "slot":slot, "tier":"desktop", "size":len(original), "url":write_payload(original,directory)})
 
     def add_texture(slot, tier, width, height, pixels):
+        raw_pixels = bytes(pixels)
         item = {"kind": "texture", "slot": slot, "tier": tier, "w": width, "h": height}
+        rgba_payload = raw_pixels
         if planar_textures:
-            pixels = planar_texture_deltas(pixels, width)
+            rgba_payload = planar_texture_deltas(raw_pixels, width)
             item["filter"] = "planar-green-left"
-        item["url"] = write_payload(pixels, directory)
+        rgba_url = write_payload(rgba_payload, directory)
+        item["url"] = rgba_url
+        if resolved_cooker is not None and texture_formats:
+            try:
+                cooked = cook_ktx2_texture_formats(
+                    raw_pixels,
+                    width,
+                    height,
+                    directory,
+                    cooker_bin=resolved_cooker,
+                    formats=texture_formats,
+                )
+                if cooked:
+                    mip_levels = 1 + int(math.floor(math.log2(max(1, width, height))))
+                    rgba_entry = {
+                        "url": rgba_url,
+                        "container": "raw",
+                        "codec": "deflate",
+                        "gpuFormat": "rgba8unorm",
+                        "bytes": len(raw_pixels),
+                        "mipLevels": 1,
+                    }
+                    if planar_textures:
+                        rgba_entry["filter"] = "planar-green-left"
+                    cooked["rgba8"] = rgba_entry
+                    item["mipLevels"] = mip_levels
+                    item["formats"] = cooked
+            except Exception:
+                pass
         assets.append(item)
 
     count = uint()
