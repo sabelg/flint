@@ -2,7 +2,7 @@
 from std.ffi import external_call
 from std.math import isfinite, isnan, sqrt
 from std.memory import bitcast
-from flint.platform.os import read_bytes
+from flint.platform.os import file_size, parent_directory, read_bytes
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Vec3
 from flint.core.transform import Quat, Mat4
@@ -30,7 +30,21 @@ from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
 from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.assets.gltf_uv import bake_texture_transforms
-from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
+from flint.assets.gltf_resources import (
+    decode_gltf_data_uri,
+    embed_gltf,
+    read_gltf_resource,
+    resolve_gltf_relative_confined,
+    unsupported_required_extension,
+)
+from flint.assets.sota_perf_decode import (
+    SOTA_IMG_SRC_BYTES,
+    SOTA_IMG_SRC_FILE,
+    SOTA_IMG_SRC_NONE,
+    SOTA_IMG_SRC_SPAN,
+    SotaImageSource,
+    sota_decode_image_sources,
+)
 from flint.assets.model import (
     NativeAnimation,
     NativeCamera,
@@ -44,6 +58,7 @@ from flint.assets.model import (
 )
 
 
+@always_inline
 def little_u32(data: List[UInt8], offset: Int) -> Int:
     if offset < 0 or offset + 4 > len(data):
         return -1
@@ -107,6 +122,7 @@ struct NativeAccessor(Copyable, Movable):
         self.sparse_val_offset = 0
         self.sparse_val_stride = 0
 
+    @always_inline
     def component_size(self) -> Int:
         if self.component_type == 5120 or self.component_type == 5121:
             return 1
@@ -141,6 +157,7 @@ struct NativeAccessor(Copyable, Movable):
                 hi = mid - 1
         return -1
 
+    @always_inline
     def _element_byte_offset(self, binary: List[UInt8], element: Int, component: Int) -> Int:
         var csz = self.component_size()
         if self.sparse_count > 0:
@@ -151,6 +168,7 @@ struct NativeAccessor(Copyable, Movable):
             return -1
         return self.offset + element * self.stride + component * csz
 
+    @always_inline
     def unsigned_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Int:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
@@ -166,6 +184,7 @@ struct NativeAccessor(Copyable, Movable):
             return little_u32(binary, offset)
         return 0
 
+    @always_inline
     def float_value(self, binary: List[UInt8], element: Int, component: Int = 0) -> Float32:
         if not self.valid or element < 0 or element >= self.count or component < 0 or component >= self.components:
             return 0
@@ -741,14 +760,129 @@ def _compute_flat_normals(mut mesh: NativeMesh):
         mesh.normals[v * 3 + 2] = n.z
 
 
-def load_native_glb(path: String, mut dependencies: List[String]) -> NativeModel:
-    var source = read_bytes(path)
-    if path.endswith(".gltf"):
+def _load_native_gltf_direct(
+    source: List[UInt8],
+    path: String,
+    mut dependencies: List[String],
+    pool_addr: Int = 0,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
+) -> NativeModel:
+    """Direct single-parse `.gltf` loader: reads external `.bin` directly and decodes external images in parallel."""
+    var document = parse_json(source)
+    if not document.valid or document.root < 0 or document.nodes[document.root].kind != 5:
+        print("[Flint glTF]", path, "Malformed glTF JSON")
+        return NativeModel()
+    var asset = document.object_get(document.root, "asset")
+    if document.text(document.object_get(asset, "version")) != "2.0":
+        print("[Flint glTF]", path, "Expected glTF asset version 2.0")
+        return NativeModel()
+    var unsupported = unsupported_required_extension(document)
+    if unsupported:
+        print("[Flint glTF]", path, "Unsupported required glTF extension:", unsupported)
+        return NativeModel()
+
+    var base = parent_directory(path)
+    var buffers = document.object_get(document.root, "buffers")
+    var num_bufs = document.array_size(buffers)
+    var binary = List[UInt8]()
+    var buf_offsets = List[Int](capacity=num_bufs)
+    var buf_lengths = List[Int](capacity=num_bufs)
+
+    for i in range(num_bufs):
+        var node = document.at(buffers, i)
+        var n = document.integer(document.object_get(node, "byteLength"), -1)
+        var uri = document.text(document.object_get(node, "uri"))
+        if uri.byte_length() == 0:
+            var bext = document.object_get(node, "extensions")
+            var mext = document.object_get(bext, "EXT_meshopt_compression") if bext >= 0 else -1
+            if mext < 0 and bext >= 0:
+                mext = document.object_get(bext, "KHR_meshopt_compression")
+            if mext >= 0 and document.boolean(document.object_get(mext, "fallback"), False):
+                buf_offsets.append(-1)
+                buf_lengths.append(max(0, n))
+                continue
+        var bytes: List[UInt8]
         try:
-            source = embed_gltf(source, path, dependencies)
+            bytes = read_gltf_resource(uri, base, dependencies)
         except err:
             print("[Flint glTF]", path, err)
             return NativeModel()
+        if n <= 0 or len(bytes) != n:
+            print("[Flint glTF]", path, "glTF buffer byteLength mismatch at index", i)
+            return NativeModel()
+        if num_bufs == 1 and len(binary) == 0:
+            buf_offsets.append(0)
+            buf_lengths.append(n)
+            binary = bytes^
+        else:
+            while (len(binary) & 3) != 0:
+                binary.append(UInt8(0))
+            buf_offsets.append(len(binary))
+            buf_lengths.append(n)
+            binary.extend(bytes^)
+
+    var views = document.object_get(document.root, "bufferViews")
+    var num_views = document.array_size(views)
+    var view_offsets = List[Int]()
+    var view_lengths = List[Int]()
+    var need_view_remap = num_bufs > 1 or (num_bufs == 1 and buf_offsets[0] != 0)
+    if need_view_remap and num_views > 0:
+        view_offsets = List[Int](length=num_views, fill=-1)
+        view_lengths = List[Int](length=num_views, fill=-1)
+    for vi in range(num_views):
+        var vnode = document.at(views, vi)
+        var bidx = document.integer(document.object_get(vnode, "buffer"), -1)
+        var voff = document.integer(document.object_get(vnode, "byteOffset"), 0)
+        var vlen = document.integer(document.object_get(vnode, "byteLength"), -1)
+        var is_fallback_buf = bidx >= 0 and bidx < len(buf_offsets) and buf_offsets[bidx] < 0
+        if not is_fallback_buf:
+            if (
+                bidx < 0
+                or bidx >= len(buf_offsets)
+                or voff < 0
+                or vlen <= 0
+                or vlen > buf_lengths[bidx]
+                or voff > buf_lengths[bidx] - vlen
+            ):
+                print("[Flint glTF]", path, "Invalid glTF buffer view at index", vi)
+                return NativeModel()
+            if need_view_remap:
+                view_offsets[vi] = buf_offsets[bidx] + voff
+                view_lengths[vi] = vlen
+        elif need_view_remap:
+            view_offsets[vi] = 0
+            view_lengths[vi] = max(0, vlen)
+
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    var extras = GltfSceneExtras()
+    return _parse_native_document_impl(
+        document,
+        binary,
+        path,
+        has_rtc,
+        rtc_x,
+        rtc_y,
+        rtc_z,
+        extras,
+        pool_addr,
+        ktx2_target,
+        base,
+        buf_offsets,
+        buf_lengths,
+        view_offsets,
+        view_lengths,
+        dependencies,
+        True,
+    )
+
+
+def load_native_glb(path: String, mut dependencies: List[String]) -> NativeModel:
+    var source = read_bytes(path)
+    if path.endswith(".gltf"):
+        return _load_native_gltf_direct(source, path, dependencies)
     return parse_native_glb(source, path)
 
 
@@ -992,16 +1126,6 @@ def _parse_native_glb_impl(
     if unsupported:
         print("[Flint glTF]", source_path, "Unsupported required extension:", unsupported)
         return model^
-    var doc_rtc = _extract_doc_cesium_rtc(document)
-    out_has_rtc = doc_rtc[0]
-    out_rtc_x = doc_rtc[1]
-    out_rtc_y = doc_rtc[2]
-    out_rtc_z = doc_rtc[3]
-    var transform_required = False
-    var required = document.object_get(document.root, "extensionsRequired")
-    for ext_index in range(document.array_size(required)):
-        if document.text(document.at(required, ext_index)) == "KHR_texture_transform":
-            transform_required = True
     var binary_header = 20 + json_length
     var binary = List[UInt8]()
     var views = document.object_get(document.root, "bufferViews")
@@ -1017,9 +1141,65 @@ def _parse_native_glb_impl(
     elif document.array_size(views) > 0:
         return model^
 
-    # Materialize any `EXT_meshopt_compression` / `KHR_meshopt_compression` bufferViews directly into `binary`.
+    var buf_offsets = List[Int]()
+    var buf_lengths = List[Int]()
     var view_offsets = List[Int]()
     var view_lengths = List[Int]()
+    var deps = List[String]()
+    return _parse_native_document_impl(
+        document,
+        binary,
+        source_path,
+        out_has_rtc,
+        out_rtc_x,
+        out_rtc_y,
+        out_rtc_z,
+        out_extras,
+        pool_addr,
+        ktx2_target,
+        "",
+        buf_offsets,
+        buf_lengths,
+        view_offsets,
+        view_lengths,
+        deps,
+        source_path.endswith(".gltf"),
+    )
+
+
+def _parse_native_document_impl(
+    document: JsonDocument,
+    mut binary: List[UInt8],
+    source_path: String,
+    mut out_has_rtc: Bool,
+    mut out_rtc_x: Float64,
+    mut out_rtc_y: Float64,
+    mut out_rtc_z: Float64,
+    mut out_extras: GltfSceneExtras,
+    pool_addr: Int,
+    ktx2_target: Int,
+    base_dir: String,
+    buf_offsets: List[Int],
+    buf_lengths: List[Int],
+    mut view_offsets: List[Int],
+    mut view_lengths: List[Int],
+    mut dependencies: List[String],
+    strict_gltf_images: Bool,
+) -> NativeModel:
+    var model = NativeModel()
+    var doc_rtc = _extract_doc_cesium_rtc(document)
+    out_has_rtc = doc_rtc[0]
+    out_rtc_x = doc_rtc[1]
+    out_rtc_y = doc_rtc[2]
+    out_rtc_z = doc_rtc[3]
+    var transform_required = False
+    var required = document.object_get(document.root, "extensionsRequired")
+    for ext_index in range(document.array_size(required)):
+        if document.text(document.at(required, ext_index)) == "KHR_texture_transform":
+            transform_required = True
+    var views = document.object_get(document.root, "bufferViews")
+
+    # Materialize any `EXT_meshopt_compression` / `KHR_meshopt_compression` bufferViews directly into `binary`.
     var num_views = document.array_size(views)
     if num_views > 0:
         var has_meshopt = False
@@ -1033,8 +1213,9 @@ def _parse_native_glb_impl(
                 has_meshopt = True
                 break
         if has_meshopt:
-            view_offsets = List[Int](length=num_views, fill=-1)
-            view_lengths = List[Int](length=num_views, fill=-1)
+            if len(view_offsets) < num_views:
+                view_offsets = List[Int](length=num_views, fill=-1)
+                view_lengths = List[Int](length=num_views, fill=-1)
             for vi in range(num_views):
                 var vnode = document.at(views, vi)
                 var vext = document.object_get(vnode, "extensions")
@@ -1042,7 +1223,7 @@ def _parse_native_glb_impl(
                     document.object_get(vext, "EXT_meshopt_compression") >= 0
                     or document.object_get(vext, "KHR_meshopt_compression") >= 0
                 ):
-                    var mdec = decode_meshopt_buffer_view(document, vi, binary)
+                    var mdec = decode_meshopt_buffer_view(document, vi, binary, buf_offsets, buf_lengths)
                     if not mdec[0]:
                         return NativeModel()
                     while len(binary) % 4 != 0:
@@ -1054,29 +1235,49 @@ def _parse_native_glb_impl(
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
     var samplers = document.object_get(document.root, "samplers")
-    var auto_ktx2_pool = JobPool()
-    var auto_ktx2_pool_started = False
-    var eff_pool_addr = pool_addr
-    if eff_pool_addr == 0 and document.array_size(textures) > 0:
-        var has_ktx2_tex = False
-        for ti in range(document.array_size(textures)):
-            var tn = document.at(textures, ti)
-            var te = document.object_get(tn, "extensions")
-            if te != -1 and document.object_get(te, "KHR_texture_basisu") != -1:
-                has_ktx2_tex = True
-                break
-        if not has_ktx2_tex:
-            for ii in range(document.array_size(images)):
-                var ino = document.at(images, ii)
-                if document.text(document.object_get(ino, "mimeType")) == "image/ktx2":
-                    has_ktx2_tex = True
-                    break
-        if has_ktx2_tex:
-            var nw = min(8, max(2, default_worker_count()))
-            if auto_ktx2_pool.allocate() and auto_ktx2_pool.start(nw):
-                auto_ktx2_pool_started = True
-                eff_pool_addr = Int(Pointer(to=auto_ktx2_pool))
-    for texture_index in range(document.array_size(textures)):
+    var num_images = document.array_size(images)
+    var num_textures = document.array_size(textures)
+
+    # Validate external image URIs (deterministic dependency order) and collect unique image sources.
+    var img_sources = List[SotaImageSource](length=num_images, fill=SotaImageSource())
+    if base_dir.byte_length() > 0:
+        for ii in range(num_images):
+            var image_node = document.at(images, ii)
+            if image_node < 0:
+                continue
+            var uri_node = document.object_get(image_node, "uri")
+            if uri_node >= 0:
+                var uri = document.text(uri_node)
+                var mime = document.text(document.object_get(image_node, "mimeType"))
+                if uri.startswith("data:"):
+                    try:
+                        var b = decode_gltf_data_uri(uri)
+                        img_sources[ii].kind = SOTA_IMG_SRC_BYTES
+                        img_sources[ii].est_bytes = len(b)
+                        img_sources[ii].mime = mime if mime.byte_length() > 0 else _data_uri_mime(uri)
+                        img_sources[ii].bytes = b^
+                    except err:
+                        print("[Flint glTF]", source_path, err)
+                        return NativeModel()
+                else:
+                    try:
+                        var confined = resolve_gltf_relative_confined(uri, base_dir)
+                        var abs_p = confined.abs()
+                        dependencies.append(abs_p)
+                        var sz = file_size(abs_p)
+                        img_sources[ii].kind = SOTA_IMG_SRC_FILE
+                        img_sources[ii].est_bytes = sz if sz > 0 else 65536
+                        img_sources[ii].mime = mime
+                        img_sources[ii].confined = confined^
+                    except err:
+                        print("[Flint glTF]", source_path, err)
+                        return NativeModel()
+
+    var tex_basisu = List[Int](length=num_textures, fill=-1)
+    var tex_webp = List[Int](length=num_textures, fill=-1)
+    var tex_std = List[Int](length=num_textures, fill=-1)
+    var img_refs = List[Int](length=num_images, fill=0)
+    for texture_index in range(num_textures):
         var texture_node = document.at(textures, texture_index)
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
         var tex_ext = document.object_get(texture_node, "extensions")
@@ -1089,19 +1290,108 @@ def _parse_native_glb_impl(
             var webp_ext = document.object_get(tex_ext, "EXT_texture_webp")
             if webp_ext != -1:
                 webp_source = document.integer(document.object_get(webp_ext, "source"), -1)
+        tex_basisu[texture_index] = basisu_source
+        tex_webp[texture_index] = webp_source
+        tex_std[texture_index] = std_source
+        if basisu_source >= 0 and basisu_source < num_images:
+            img_refs[basisu_source] += 1
+        if webp_source >= 0 and webp_source < num_images and webp_source != basisu_source:
+            img_refs[webp_source] += 1
+        if std_source >= 0 and std_source < num_images and std_source != basisu_source and std_source != webp_source:
+            img_refs[std_source] += 1
+
+    # Populate bufferView / data-URI sources for referenced images not already filled from external `.gltf` URIs.
+    var active_sources = List[SotaImageSource](length=num_images, fill=SotaImageSource())
+    var active_count = 0
+    for ii in range(num_images):
+        if img_refs[ii] <= 0:
+            continue
+        if img_sources[ii].kind != SOTA_IMG_SRC_NONE:
+            active_sources[ii] = img_sources[ii].copy()
+            active_count += 1
+            continue
+        var image_node = document.at(images, ii)
+        if image_node < 0:
+            continue
+        var mime = document.text(document.object_get(image_node, "mimeType"))
+        var bv_idx = document.integer(document.object_get(image_node, "bufferView"), -1)
+        if bv_idx >= 0:
+            var vspan = _resolved_view_span(document, views, bv_idx, view_offsets, view_lengths)
+            if vspan[0] and vspan[1] >= 0 and vspan[2] > 0 and vspan[1] <= len(binary) and vspan[2] <= len(binary) - vspan[1]:
+                active_sources[ii].kind = SOTA_IMG_SRC_SPAN
+                active_sources[ii].span_offset = vspan[1]
+                active_sources[ii].span_length = vspan[2]
+                active_sources[ii].est_bytes = vspan[2]
+                active_sources[ii].mime = mime
+                active_count += 1
+        else:
+            var uri = document.text(document.object_get(image_node, "uri"))
+            if uri.startswith("data:"):
+                var bytes = _data_uri_bytes(uri)
+                if len(bytes) > 0:
+                    active_sources[ii].kind = SOTA_IMG_SRC_BYTES
+                    active_sources[ii].est_bytes = len(bytes)
+                    active_sources[ii].mime = mime if mime.byte_length() > 0 else _data_uri_mime(uri)
+                    active_sources[ii].bytes = bytes^
+                    active_count += 1
+
+    # For single KTX2 image without caller pool, spin up a pool so KTX2 transcoding stays parallel.
+    var auto_ktx2_pool = JobPool()
+    var auto_ktx2_pool_started = False
+    var eff_pool_addr = pool_addr
+    if eff_pool_addr == 0 and active_count == 1:
+        var has_ktx2_tex = False
+        for ti in range(num_textures):
+            if tex_basisu[ti] >= 0:
+                has_ktx2_tex = True
+                break
+        if not has_ktx2_tex:
+            for ii in range(num_images):
+                if img_refs[ii] > 0 and active_sources[ii].mime == "image/ktx2":
+                    has_ktx2_tex = True
+                    break
+        if has_ktx2_tex:
+            var nw = min(8, max(2, default_worker_count()))
+            if auto_ktx2_pool.allocate() and auto_ktx2_pool.start(nw):
+                auto_ktx2_pool_started = True
+                eff_pool_addr = Int(Pointer(to=auto_ktx2_pool))
+
+    var decoded_res = sota_decode_image_sources(active_sources, binary, 4096, ktx2_target, eff_pool_addr)
+    if auto_ktx2_pool_started:
+        auto_ktx2_pool.stop()
+
+    ref decoded_imgs = decoded_res[0]
+    ref decoded_ok = decoded_res[1]
+    if strict_gltf_images:
+        for ii in range(num_images):
+            if img_refs[ii] > 0 and not decoded_ok[ii]:
+                print("[Flint glTF]", source_path, "Missing or unreadable glTF image at index", ii)
+                return NativeModel()
+
+    var remaining_refs = img_refs.copy()
+    for texture_index in range(num_textures):
+        var texture_node = document.at(textures, texture_index)
+        var basisu_source = tex_basisu[texture_index]
+        var webp_source = tex_webp[texture_index]
+        var std_source = tex_std[texture_index]
+        var chosen = -1
+        if basisu_source >= 0 and basisu_source < num_images:
+            if decoded_imgs[basisu_source].width > 0 or len(decoded_imgs[basisu_source].encoded) > 0:
+                chosen = basisu_source
+        if chosen < 0 and webp_source >= 0 and webp_source < num_images and webp_source != basisu_source:
+            if decoded_imgs[webp_source].width > 0 or len(decoded_imgs[webp_source].encoded) > 0:
+                chosen = webp_source
+        if chosen < 0 and std_source >= 0 and std_source < num_images and std_source != basisu_source and std_source != webp_source:
+            if decoded_imgs[std_source].width > 0 or len(decoded_imgs[std_source].encoded) > 0:
+                chosen = std_source
         var texture = NativeTexture()
-        if basisu_source >= 0:
-            texture = _decode_glb_image_node(
-                document, images, views, binary, basisu_source, eff_pool_addr, ktx2_target
-            )
-        if texture.width <= 0 and len(texture.encoded) == 0 and webp_source >= 0 and webp_source != basisu_source:
-            texture = _decode_glb_image_node(
-                document, images, views, binary, webp_source, eff_pool_addr, ktx2_target
-            )
-        if texture.width <= 0 and len(texture.encoded) == 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
-            texture = _decode_glb_image_node(
-                document, images, views, binary, std_source, eff_pool_addr, ktx2_target
-            )
+        if chosen >= 0:
+            if remaining_refs[chosen] <= 1:
+                swap(texture, decoded_res[0][chosen])
+                remaining_refs[chosen] = 0
+            else:
+                texture = decoded_res[0][chosen].copy()
+                remaining_refs[chosen] -= 1
         var samp_idx = document.integer(document.object_get(texture_node, "sampler"), -1)
         var samp_node = document.at(samplers, samp_idx) if samp_idx >= 0 else -1
         if samp_node >= 0:
@@ -1109,14 +1399,10 @@ def _parse_native_glb_impl(
             texture.min_filter = document.integer(document.object_get(samp_node, "minFilter"), -1)
             texture.wrap_s = document.integer(document.object_get(samp_node, "wrapS"), -1)
             texture.wrap_t = document.integer(document.object_get(samp_node, "wrapT"), -1)
-        if texture.width <= 0 and len(texture.encoded) == 0 and source_path.endswith(".gltf"):
-            if auto_ktx2_pool_started:
-                auto_ktx2_pool.stop()
+        if texture.width <= 0 and len(texture.encoded) == 0 and strict_gltf_images:
             print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
             return NativeModel()
         model.textures.append(texture^)
-    if auto_ktx2_pool_started:
-        auto_ktx2_pool.stop()
 
     var materials = document.object_get(document.root, "materials")
     var meshes = document.object_get(document.root, "meshes")
@@ -1145,11 +1431,11 @@ def _parse_native_glb_impl(
             var draco_ext = document.object_get(prim_ext, "KHR_draco_mesh_compression") if prim_ext != -1 else -1
             if draco_ext != -1:
                 var draco_bv_idx = document.integer(document.object_get(draco_ext, "bufferView"), -1)
-                var draco_view = document.at(views, draco_bv_idx)
-                if draco_view < 0:
+                var draco_vspan = _resolved_view_span(document, views, draco_bv_idx, view_offsets, view_lengths)
+                if not draco_vspan[0]:
                     return NativeModel()
-                var draco_off = document.integer(document.object_get(draco_view, "byteOffset"), 0)
-                var draco_len = document.integer(document.object_get(draco_view, "byteLength"), 0)
+                var draco_off = draco_vspan[1]
+                var draco_len = draco_vspan[2]
                 if draco_off < 0 or draco_len <= 0 or draco_off > len(binary) or draco_len > len(binary) - draco_off:
                     return NativeModel()
                 var draco_bytes = List[UInt8](length=draco_len, fill=0)
@@ -2707,6 +2993,8 @@ def decode_meshopt_buffer_view(
     document: JsonDocument,
     view_index: Int,
     binary: List[UInt8],
+    buf_offsets: List[Int] = List[Int](),
+    buf_lengths: List[Int] = List[Int](),
 ) -> Tuple[Bool, List[UInt8]]:
     """Decode a glTF bufferView carrying `EXT_meshopt_compression` (or `KHR_meshopt_compression`)."""
     var views = document.object_get(document.root, "bufferViews")
@@ -2729,8 +3017,15 @@ def decode_meshopt_buffer_view(
     var count = document.integer(document.object_get(mext, "count"), 0)
     var mode = document.text(document.object_get(mext, "mode"))
     var filt = document.text(document.object_get(mext, "filter"))
-    if m_buf != 0 or off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
-        return (False, List[UInt8]())
+    if len(buf_offsets) > 0:
+        if m_buf < 0 or m_buf >= len(buf_offsets) or buf_offsets[m_buf] < 0 or off < 0 or blen <= 0 or blen > buf_lengths[m_buf] or off > buf_lengths[m_buf] - blen or count <= 0:
+            return (False, List[UInt8]())
+        off = buf_offsets[m_buf] + off
+        if off + blen > len(binary):
+            return (False, List[UInt8]())
+    else:
+        if m_buf != 0 or off < 0 or blen <= 0 or off + blen > len(binary) or count <= 0:
+            return (False, List[UInt8]())
 
     var slice = List[UInt8](capacity=blen)
     for i in range(blen):

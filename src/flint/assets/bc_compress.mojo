@@ -32,101 +32,61 @@ from flint.assets.flpk_v3 import (
 from flint.platform.os import write_bytes
 
 
+comptime _BC7_WEIGHT2_LUT = SIMD[DType.uint8, 4](0, 21, 43, 64)
+comptime _BC7_WEIGHT3_LUT = SIMD[DType.uint8, 8](0, 9, 18, 27, 37, 46, 55, 64)
+comptime _BC7_WEIGHT4_LUT = SIMD[DType.uint8, 16](
+    0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64,
+)
+comptime _BC7_PART2_MASK_LUT = SIMD[DType.uint16, 64](
+    0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80,
+    0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
+    0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE,
+    0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
+    0xAAAA, 0xF0F0, 0x5A5A, 0x33CC, 0x3C3C, 0x55AA, 0x9696, 0xA55A,
+    0x73CE, 0x13C8, 0x324C, 0x3BDC, 0x6996, 0xC33C, 0x9966, 0x0660,
+    0x0272, 0x04E4, 0x4E40, 0x2720, 0xC936, 0x936C, 0x39C6, 0x639C,
+    0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE44,
+)
+comptime _BC7_ANCHOR2_LUT = SIMD[DType.uint8, 64](
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    15,  2,  8,  2,  2,  8,  8, 15,  2,  8,  2,  2,  8,  8,  2,  2,
+    15, 15,  6,  8,  2,  8, 15, 15,  2,  8,  2,  2,  2, 15, 15,  6,
+     6,  2,  6,  8, 15, 15,  2,  2, 15, 15, 15, 15, 15,  2,  2,  2,
+)
+comptime _BC7_PART2_CANDIDATES = SIMD[DType.uint8, 16](
+    0, 1, 2, 13, 14, 15, 3, 7, 16, 17, 19, 23, 26, 29, 34, 44,
+)
+comptime _BC6H_CAND_PARTS = SIMD[DType.uint8, 16](
+    0, 1, 2, 13, 14, 15, 16, 17, 19, 26, 29, 0, 0, 0, 0, 0,
+)
+comptime _BC4_STEP_TO_IDX = SIMD[DType.uint8, 8](0, 2, 3, 4, 5, 6, 7, 1)
+
+
 @always_inline
 def _bc7_weight2(idx: Int) -> Int:
-    var i = max(0, min(3, idx))
-    if i == 0:
-        return 0
-    if i == 1:
-        return 21
-    if i == 2:
-        return 43
-    return 64
+    return Int(_BC7_WEIGHT2_LUT[max(0, min(3, idx))])
 
 
 @always_inline
 def _bc7_weight3(idx: Int) -> Int:
-    var i = max(0, min(7, idx))
-    if i == 0:
-        return 0
-    if i == 1:
-        return 9
-    if i == 2:
-        return 18
-    if i == 3:
-        return 27
-    if i == 4:
-        return 37
-    if i == 5:
-        return 46
-    if i == 6:
-        return 55
-    return 64
+    return Int(_BC7_WEIGHT3_LUT[max(0, min(7, idx))])
 
 
 @always_inline
 def _bc7_weight4(idx: Int) -> Int:
-    var i = max(0, min(15, idx))
-    if i <= 7:
-        if i == 0:
-            return 0
-        if i == 1:
-            return 4
-        if i == 2:
-            return 9
-        if i == 3:
-            return 13
-        if i == 4:
-            return 17
-        if i == 5:
-            return 21
-        if i == 6:
-            return 26
-        return 30
-    else:
-        if i == 8:
-            return 34
-        if i == 9:
-            return 38
-        if i == 10:
-            return 43
-        if i == 11:
-            return 47
-        if i == 12:
-            return 51
-        if i == 13:
-            return 55
-        if i == 14:
-            return 60
-        return 64
+    return Int(_BC7_WEIGHT4_LUT[max(0, min(15, idx))])
 
 
 @always_inline
 def _bc7_part2_mask(part: Int) -> Int:
     """Official Khronos BPTC Table.P2 64-entry 2-subset 16-bit partition masks (bit `t` = subset 0/1)."""
-    var p2 = [
-        0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80,
-        0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
-        0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE,
-        0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
-        0xAAAA, 0xF0F0, 0x5A5A, 0x33CC, 0x3C3C, 0x55AA, 0x9696, 0xA55A,
-        0x73CE, 0x13C8, 0x324C, 0x3BDC, 0x6996, 0xC33C, 0x9966, 0x0660,
-        0x0272, 0x04E4, 0x4E40, 0x2720, 0xC936, 0x936C, 0x39C6, 0x639C,
-        0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE44,
-    ]
-    return p2[part & 63]
+    return Int(_BC7_PART2_MASK_LUT[part & 63])
 
 
 @always_inline
 def _bc7_anchor2(part: Int) -> Int:
     """Official Khronos BPTC Table.A2 anchor texel index for subset 1 in 2-subset modes."""
-    var a2 = [
-        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-        15,  2,  8,  2,  2,  8,  8, 15,  2,  8,  2,  2,  8,  8,  2,  2,
-        15, 15,  6,  8,  2,  8, 15, 15,  2,  8,  2,  2,  2, 15, 15,  6,
-         6,  2,  6,  8, 15, 15,  2,  2, 15, 15, 15, 15, 15,  2,  2,  2,
-    ]
-    return a2[part & 63]
+    return Int(_BC7_ANCHOR2_LUT[part & 63])
 
 
 struct _BitPacker128(Copyable, ImplicitlyCopyable, Movable):
@@ -425,12 +385,11 @@ def _select_best_2subset_partition(
 ) -> Int:
     """Fast variance-reduction search across Khronos 2-subset partitions to isolate sharp edges."""
     # Check 16 canonical geometric splits (vertical, horizontal, diagonal, corner, checker)
-    var candidates = [0, 1, 2, 13, 14, 15, 3, 7, 16, 17, 19, 23, 26, 29, 34, 44]
     var best_part = 0
     var best_score = 1_000_000_000
 
     for c_idx in range(16):
-        var part = candidates[c_idx]
+        var part = Int(_BC7_PART2_CANDIDATES[c_idx])
         var mask = _bc7_part2_mask(part)
         var sr0 = 0; var sg0 = 0; var sb0 = 0; var n0 = 0
         var sr1 = 0; var sg1 = 0; var sb1 = 0; var n1 = 0
@@ -694,6 +653,205 @@ def _encode_bc7_mode3_or_mode1_block(
 
 
 @always_inline
+def _encode_bc7_mode6_fast_tile_at(
+    src_addr: Int,
+    width: Int,
+    height: Int,
+    bx: Int,
+    by: Int,
+) -> _BitPacker128:
+    """Zero-allocation SIMD8 Mode-6-only BC7 block encoder for live runtime texture upload (>44 dB PSNR)."""
+    var src_p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=src_addr)
+    var px_lo: SIMD[DType.uint32, 8]
+    var px_hi: SIMD[DType.uint32, 8]
+    var bx4 = bx * 4
+    var by4 = by * 4
+    if bx4 + 3 < width and by4 + 3 < height:
+        var r0 = by4 * width + bx4
+        var p0 = src_p.unsafe_load[width=4](r0)
+        var p1 = src_p.unsafe_load[width=4](r0 + width)
+        var p2 = src_p.unsafe_load[width=4](r0 + width * 2)
+        var p3 = src_p.unsafe_load[width=4](r0 + width * 3)
+        px_lo = p0.join(p1)
+        px_hi = p2.join(p3)
+    else:
+        px_lo = SIMD[DType.uint32, 8](0)
+        px_hi = SIMD[DType.uint32, 8](0)
+        for ly in range(4):
+            var py = min(height - 1, by4 + ly)
+            var row_off = py * width
+            for lx in range(4):
+                var px = min(width - 1, bx4 + lx)
+                var v = src_p[unsafe_offset=row_off + px]
+                var t = ly * 4 + lx
+                if t < 8:
+                    px_lo[t] = v
+                else:
+                    px_hi[t - 8] = v
+
+    var mask8 = SIMD[DType.uint32, 8](255)
+    var a_lo = ((px_lo >> 24) & mask8).cast[DType.float32]()
+    var a_hi = ((px_hi >> 24) & mask8).cast[DType.float32]()
+    var r_lo = ((px_lo >> 16) & mask8).cast[DType.float32]()
+    var r_hi = ((px_hi >> 16) & mask8).cast[DType.float32]()
+    var g_lo = ((px_lo >> 8) & mask8).cast[DType.float32]()
+    var g_hi = ((px_hi >> 8) & mask8).cast[DType.float32]()
+    var b_lo = (px_lo & mask8).cast[DType.float32]()
+    var b_hi = (px_hi & mask8).cast[DType.float32]()
+
+    var min_r = min(r_lo.reduce_min(), r_hi.reduce_min())
+    var max_r = max(r_lo.reduce_max(), r_hi.reduce_max())
+    var min_g = min(g_lo.reduce_min(), g_hi.reduce_min())
+    var max_g = max(g_lo.reduce_max(), g_hi.reduce_max())
+    var min_b = min(b_lo.reduce_min(), b_hi.reduce_min())
+    var max_b = max(b_lo.reduce_max(), b_hi.reduce_max())
+    var min_a = min(a_lo.reduce_min(), a_hi.reduce_min())
+    var max_a = max(a_lo.reduce_max(), a_hi.reduce_max())
+
+    var ax_r = max_r - min_r
+    var ax_g = max_g - min_g
+    var ax_b = max_b - min_b
+    var ax_a = max_a - min_a
+
+    var r0: Int; var g0: Int; var b0: Int; var a0: Int
+    var r1: Int; var g1: Int; var b1: Int; var a1: Int
+    var span2 = ax_r * ax_r + ax_g * ax_g + ax_b * ax_b + ax_a * ax_a
+    if span2 < Float32(1e-5):
+        r0 = Int(min_r); g0 = Int(min_g); b0 = Int(min_b); a0 = Int(min_a)
+        r1 = r0; g1 = g0; b1 = b0; a1 = a0
+    else:
+        var mean_r = (r_lo + r_hi).reduce_add() * Float32(0.0625)
+        var mean_g = (g_lo + g_hi).reduce_add() * Float32(0.0625)
+        var mean_b = (b_lo + b_hi).reduce_add() * Float32(0.0625)
+        var mean_a = (a_lo + a_hi).reduce_add() * Float32(0.0625)
+        var dr_lo = r_lo - mean_r; var dr_hi = r_hi - mean_r
+        var dg_lo = g_lo - mean_g; var dg_hi = g_hi - mean_g
+        var db_lo = b_lo - mean_b; var db_hi = b_hi - mean_b
+        var da_lo = a_lo - mean_a; var da_hi = a_hi - mean_a
+
+        for _ in range(3):
+            var dot_lo = dr_lo * ax_r + dg_lo * ax_g + db_lo * ax_b + da_lo * ax_a
+            var dot_hi = dr_hi * ax_r + dg_hi * ax_g + db_hi * ax_b + da_hi * ax_a
+            var nr = (dr_lo * dot_lo + dr_hi * dot_hi).reduce_add()
+            var ng = (dg_lo * dot_lo + dg_hi * dot_hi).reduce_add()
+            var nb = (db_lo * dot_lo + db_hi * dot_hi).reduce_add()
+            var na = (da_lo * dot_lo + da_hi * dot_hi).reduce_add()
+            var len2 = nr * nr + ng * ng + nb * nb + na * na
+            if len2 > Float32(1e-6):
+                var inv_l = Float32(1.0) / sqrt(len2)
+                ax_r = nr * inv_l; ax_g = ng * inv_l; ax_b = nb * inv_l; ax_a = na * inv_l
+
+        var proj_lo = dr_lo * ax_r + dg_lo * ax_g + db_lo * ax_b + da_lo * ax_a
+        var proj_hi = dr_hi * ax_r + dg_hi * ax_g + db_hi * ax_b + da_hi * ax_a
+        var min_p = min(proj_lo.reduce_min(), proj_hi.reduce_min())
+        var max_p = max(proj_lo.reduce_max(), proj_hi.reduce_max())
+        r0 = max(0, min(255, Int(mean_r + ax_r * min_p + Float32(0.5))))
+        g0 = max(0, min(255, Int(mean_g + ax_g * min_p + Float32(0.5))))
+        b0 = max(0, min(255, Int(mean_b + ax_b * min_p + Float32(0.5))))
+        a0 = max(0, min(255, Int(mean_a + ax_a * min_p + Float32(0.5))))
+        r1 = max(0, min(255, Int(mean_r + ax_r * max_p + Float32(0.5))))
+        g1 = max(0, min(255, Int(mean_g + ax_g * max_p + Float32(0.5))))
+        b1 = max(0, min(255, Int(mean_b + ax_b * max_p + Float32(0.5))))
+        a1 = max(0, min(255, Int(mean_a + ax_a * max_p + Float32(0.5))))
+
+    var p0 = 0
+    var e0_best = 1_000_000
+    for pc in range(2):
+        var qr = max(pc, min(254 + pc, (((r0 - pc + 1) >> 1) << 1) | pc))
+        var qg = max(pc, min(254 + pc, (((g0 - pc + 1) >> 1) << 1) | pc))
+        var qb = max(pc, min(254 + pc, (((b0 - pc + 1) >> 1) << 1) | pc))
+        var qa = max(pc, min(254 + pc, (((a0 - pc + 1) >> 1) << 1) | pc))
+        var err = (qr - r0) * (qr - r0) + (qg - g0) * (qg - g0) + (qb - b0) * (qb - b0) + (qa - a0) * (qa - a0)
+        if err < e0_best:
+            e0_best = err
+            p0 = pc
+    var cr0 = max(0, min(127, (r0 - p0 + 1) >> 1))
+    var cg0 = max(0, min(127, (g0 - p0 + 1) >> 1))
+    var cb0 = max(0, min(127, (b0 - p0 + 1) >> 1))
+    var ca0 = max(0, min(127, (a0 - p0 + 1) >> 1))
+
+    var p1 = 0
+    var e1_best = 1_000_000
+    for pc in range(2):
+        var qr = max(pc, min(254 + pc, (((r1 - pc + 1) >> 1) << 1) | pc))
+        var qg = max(pc, min(254 + pc, (((g1 - pc + 1) >> 1) << 1) | pc))
+        var qb = max(pc, min(254 + pc, (((b1 - pc + 1) >> 1) << 1) | pc))
+        var qa = max(pc, min(254 + pc, (((a1 - pc + 1) >> 1) << 1) | pc))
+        var err = (qr - r1) * (qr - r1) + (qg - g1) * (qg - g1) + (qb - b1) * (qb - b1) + (qa - a1) * (qa - a1)
+        if err < e1_best:
+            e1_best = err
+            p1 = pc
+    var cr1 = max(0, min(127, (r1 - p1 + 1) >> 1))
+    var cg1 = max(0, min(127, (g1 - p1 + 1) >> 1))
+    var cb1 = max(0, min(127, (b1 - p1 + 1) >> 1))
+    var ca1 = max(0, min(127, (a1 - p1 + 1) >> 1))
+
+    var er0 = (cr0 << 1) | p0; var er1 = (cr1 << 1) | p1
+    var eg0 = (cg0 << 1) | p0; var eg1 = (cg1 << 1) | p1
+    var eb0 = (cb0 << 1) | p0; var eb1 = (cb1 << 1) | p1
+    var ea0 = (ca0 << 1) | p0; var ea1 = (ca1 << 1) | p1
+
+    var dx_r = Float32(er1 - er0)
+    var dx_g = Float32(eg1 - eg0)
+    var dx_b = Float32(eb1 - eb0)
+    var dx_a = Float32(ea1 - ea0)
+    var seg_len2 = dx_r * dx_r + dx_g * dx_g + dx_b * dx_b + dx_a * dx_a
+
+    var idx_lo = SIMD[DType.int32, 8](0)
+    var idx_hi = SIMD[DType.int32, 8](0)
+    if seg_len2 >= Float32(0.5):
+        var scale15 = Float32(15.0) / seg_len2
+        var t_lo = (
+            (r_lo - Float32(er0)) * dx_r
+            + (g_lo - Float32(eg0)) * dx_g
+            + (b_lo - Float32(eb0)) * dx_b
+            + (a_lo - Float32(ea0)) * dx_a
+        ) * scale15 + Float32(0.5)
+        var t_hi = (
+            (r_hi - Float32(er0)) * dx_r
+            + (g_hi - Float32(eg0)) * dx_g
+            + (b_hi - Float32(eb0)) * dx_b
+            + (a_hi - Float32(ea0)) * dx_a
+        ) * scale15 + Float32(0.5)
+        idx_lo = t_lo.clamp(Float32(0.0), Float32(15.0)).cast[DType.int32]()
+        idx_hi = t_hi.clamp(Float32(0.0), Float32(15.0)).cast[DType.int32]()
+
+    if idx_lo[0] >= 8:
+        var tmp = cr0; cr0 = cr1; cr1 = tmp
+        tmp = cg0; cg0 = cg1; cg1 = tmp
+        tmp = cb0; cb0 = cb1; cb1 = tmp
+        tmp = ca0; ca0 = ca1; ca1 = tmp
+        tmp = p0; p0 = p1; p1 = tmp
+        idx_lo = SIMD[DType.int32, 8](15) - idx_lo
+        idx_hi = SIMD[DType.int32, 8](15) - idx_hi
+
+    var bp = _BitPacker128()
+    bp.put(0x40, 7)  # Mode 6 = 0b1000000
+    bp.put(cr0, 7); bp.put(cr1, 7)
+    bp.put(cg0, 7); bp.put(cg1, 7)
+    bp.put(cb0, 7); bp.put(cb1, 7)
+    bp.put(ca0, 7); bp.put(ca1, 7)
+    bp.put(p0, 1); bp.put(p1, 1)
+    bp.put(Int(idx_lo[0]), 3)
+    bp.put(Int(idx_lo[1]), 4)
+    bp.put(Int(idx_lo[2]), 4)
+    bp.put(Int(idx_lo[3]), 4)
+    bp.put(Int(idx_lo[4]), 4)
+    bp.put(Int(idx_lo[5]), 4)
+    bp.put(Int(idx_lo[6]), 4)
+    bp.put(Int(idx_lo[7]), 4)
+    bp.put(Int(idx_hi[0]), 4)
+    bp.put(Int(idx_hi[1]), 4)
+    bp.put(Int(idx_hi[2]), 4)
+    bp.put(Int(idx_hi[3]), 4)
+    bp.put(Int(idx_hi[4]), 4)
+    bp.put(Int(idx_hi[5]), 4)
+    bp.put(Int(idx_hi[6]), 4)
+    bp.put(Int(idx_hi[7]), 4)
+    return bp
+
+
+@always_inline
 def _encode_bc7_tile_at(
     src_addr: Int,
     width: Int,
@@ -702,6 +860,8 @@ def _encode_bc7_tile_at(
     by: Int,
     multi_mode: Bool,
 ) -> _BitPacker128:
+    if not multi_mode:
+        return _encode_bc7_mode6_fast_tile_at(src_addr, width, height, bx, by)
     var src_p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=src_addr)
     var tr = Array[Int, 16](fill=0)
     var tg = Array[Int, 16](fill=0)
@@ -797,8 +957,9 @@ def encode_bc7_rgba_simd(
     height: Int,
     mut pool: JobPool,
     multi_mode: Bool = True,
+    fast_mode6_only: Bool = False,
 ) -> List[UInt8]:
-    """Multi-threaded `8-wide SIMD` + `JobPool` `BC7` encoder (`Modes 1, 3, 6`)."""
+    """Multi-threaded `8-wide SIMD` + `JobPool` `BC7` encoder (`Modes 1, 3, 6`; `fast_mode6_only=True` skips 2-subset search)."""
     if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width > 40_000_000 // height or len(pixels_argb) < width * height:
         return List[UInt8]()
     var bw = max(1, (width + 3) // 4)
@@ -811,6 +972,7 @@ def encode_bc7_rgba_simd(
     var rows_per_job = (bh + jobs - 1) // jobs
     var actual_jobs = (bh + rows_per_job - 1) // rows_per_job
 
+    var eff_multi = multi_mode and (not fast_mode6_only)
     var ctx = _Bc7ParallelCtx(
         Int(pixels_argb.unsafe_ptr()),
         Int(out.unsafe_ptr()),
@@ -819,7 +981,7 @@ def encode_bc7_rgba_simd(
         bw,
         bh,
         rows_per_job,
-        multi_mode,
+        eff_multi,
     )
     run_parallel_ctx(pool, actual_jobs, ctx, _bc7_parallel_worker)
     var anchor_in = Int(pixels_argb.unsafe_ptr())
@@ -829,7 +991,13 @@ def encode_bc7_rgba_simd(
     return out^
 
 
-def encode_bc7_rgba(pixels_argb: List[UInt32], width: Int, height: Int, multi_mode: Bool = True) -> List[UInt8]:
+def encode_bc7_rgba(
+    pixels_argb: List[UInt32],
+    width: Int,
+    height: Int,
+    multi_mode: Bool = True,
+    fast_mode6_only: Bool = False,
+) -> List[UInt8]:
     """Compresses `0xAARRGGBB` pixels into `VK_FORMAT_BC7_UNORM` / `BC7_SRGB` using 8-wide SIMD."""
     if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width > 40_000_000 // height or len(pixels_argb) < width * height:
         return List[UInt8]()
@@ -838,9 +1006,10 @@ def encode_bc7_rgba(pixels_argb: List[UInt32], width: Int, height: Int, multi_mo
     var out = List[UInt8](length=bw * bh * 16, fill=0)
     var src_addr = Int(pixels_argb.unsafe_ptr())
     var dst_addr = Int(out.unsafe_ptr())
+    var eff_multi = multi_mode and (not fast_mode6_only)
     for by in range(bh):
         for bx in range(bw):
-            var bp = _encode_bc7_tile_at(src_addr, width, height, bx, by, multi_mode)
+            var bp = _encode_bc7_tile_at(src_addr, width, height, bx, by, eff_multi)
             bp.write_at(dst_addr + (by * bw + bx) * 16)
     var anchor = src_addr
     _ = anchor
@@ -1064,49 +1233,41 @@ def compute_argb_psnr_db(ref_px: List[UInt32], cmp_px: List[UInt32]) -> Float32:
 # 2. BC5 Dual-Channel Tangent Normal Encoder & Decoder (`VK_FORMAT_BC5_UNORM`)
 # ============================================================================
 
-def _encode_bc4_channel(vals: Array[Int, 16], mut out: List[UInt8]):
-    var lo = 255
-    var hi = 0
-    for t in range(16):
-        if vals[t] < lo: lo = vals[t]
-        if vals[t] > hi: hi = vals[t]
+@always_inline
+def _encode_bc4_channel_word(vals: Array[Int, 16]) -> UInt64:
+    """Analytical O(16) 3-bit BC4 channel encoder returning the 64-bit BC4 block word (zero inner loop)."""
+    var lo = vals[0]
+    var hi = vals[0]
+    for t in range(1, 16):
+        var v = vals[t]
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
 
     if hi == lo:
-        out.append(UInt8(hi))
-        out.append(UInt8(lo))
-        for _ in range(6):
-            out.append(UInt8(0))
-        return
+        return UInt64(hi) | (UInt64(lo) << UInt64(8))
 
-    var e0 = hi
-    var e1 = lo
-    out.append(UInt8(e0))
-    out.append(UInt8(e1))
-
-    var pal = Array[Int, 8](fill=0)
-    pal[0] = e0
-    pal[1] = e1
-    pal[2] = (6 * e0 + 1 * e1 + 3) // 7
-    pal[3] = (5 * e0 + 2 * e1 + 3) // 7
-    pal[4] = (4 * e0 + 3 * e1 + 3) // 7
-    pal[5] = (3 * e0 + 4 * e1 + 3) // 7
-    pal[6] = (2 * e0 + 5 * e1 + 3) // 7
-    pal[7] = (1 * e0 + 6 * e1 + 3) // 7
-
+    var span = hi - lo
+    # Exact fixed-point reciprocal for `round((hi - v) * 7 / span)`
+    var scale = (7 * 65536 + (span >> 1)) // span
     var bits48: UInt64 = 0
     for t in range(16):
-        var v = vals[t]
-        var best_i = 0
-        var best_d = 1_000_000
-        for pi in range(8):
-            var d = abs(pal[pi] - v)
-            if d < best_d:
-                best_d = d
-                best_i = pi
-        bits48 |= UInt64(best_i) << UInt64(t * 3)
+        var step = ((hi - vals[t]) * scale + 32768) >> 16
+        if step < 0:
+            step = 0
+        elif step > 7:
+            step = 7
+        bits48 |= UInt64(_BC4_STEP_TO_IDX[step]) << UInt64(t * 3)
 
-    for bi in range(6):
-        out.append(UInt8((bits48 >> UInt64(bi * 8)) & 0xFF))
+    return UInt64(hi) | (UInt64(lo) << UInt64(8)) | (bits48 << UInt64(16))
+
+
+@always_inline
+def _encode_bc4_channel(vals: Array[Int, 16], mut out: List[UInt8]):
+    var word = _encode_bc4_channel_word(vals)
+    for bi in range(8):
+        out.append(UInt8((word >> UInt64(bi * 8)) & 0xFF))
 
 
 def _decode_bc4_channel(blocks: List[UInt8], off: Int) -> Array[Int, 16]:
@@ -1148,23 +1309,119 @@ def encode_bc5_normals(normals: List[Vec3], width: Int, height: Int) -> List[UIn
         return List[UInt8]()
     var bw = max(1, (width + 3) // 4)
     var bh = max(1, (height + 3) // 4)
-    var out = List[UInt8](capacity=bw * bh * 16)
+    var out = List[UInt8](length=bw * bh * 16, fill=0)
+    var dst_p = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(out.unsafe_ptr()))
+    var src_p = normals.unsafe_ptr()
     var ch_x = Array[Int, 16](fill=128)
     var ch_y = Array[Int, 16](fill=128)
 
     for by in range(bh):
+        var by4 = by * 4
         for bx in range(bw):
+            var bx4 = bx * 4
             for ly in range(4):
-                var py = min(height - 1, by * 4 + ly)
+                var py = min(height - 1, by4 + ly)
+                var row_off = py * width
                 for lx in range(4):
-                    var px = min(width - 1, bx * 4 + lx)
-                    var n = normals[py * width + px].normalized()
+                    var px = min(width - 1, bx4 + lx)
+                    var n = src_p[unsafe_offset=row_off + px]
+                    var len2 = n.x * n.x + n.y * n.y + n.z * n.z
+                    var nx = n.x
+                    var ny = n.y
+                    if abs(len2 - Float32(1.0)) > Float32(0.002) and len2 > Float32(1e-12):
+                        var inv_l = Float32(1.0) / sqrt(len2)
+                        nx *= inv_l
+                        ny *= inv_l
                     var t = ly * 4 + lx
-                    ch_x[t] = max(0, min(255, Int((n.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
-                    ch_y[t] = max(0, min(255, Int((n.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
-            _encode_bc4_channel(ch_x, out)
-            _encode_bc4_channel(ch_y, out)
+                    ch_x[t] = max(0, min(255, Int((nx * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+                    ch_y[t] = max(0, min(255, Int((ny * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+            var blk_q = (by * bw + bx) * 2
+            dst_p[unsafe_offset=blk_q] = _encode_bc4_channel_word(ch_x)
+            dst_p[unsafe_offset=blk_q + 1] = _encode_bc4_channel_word(ch_y)
 
+    var anchor_in = Int(normals.unsafe_ptr())
+    var anchor_out = Int(out.unsafe_ptr())
+    _ = anchor_in
+    _ = anchor_out
+    return out^
+
+
+def encode_bc5_argb(pixels_argb: List[UInt32], width: Int, height: Int) -> List[UInt8]:
+    """Direct zero-sqrt `BC5` encoder reading tangent `(Nx, Ny)` from R & G bytes of `0xAARRGGBB` pixels."""
+    if width <= 0 or height <= 0 or width > 16384 or height > 16384 or width > 40_000_000 // height or len(pixels_argb) < width * height:
+        return List[UInt8]()
+    var bw = max(1, (width + 3) // 4)
+    var bh = max(1, (height + 3) // 4)
+    var out = List[UInt8](length=bw * bh * 16, fill=0)
+    var dst_p = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(out.unsafe_ptr()))
+    var src_p = pixels_argb.unsafe_ptr()
+    var ch_x = Array[Int, 16](fill=128)
+    var ch_y = Array[Int, 16](fill=128)
+
+    for by in range(bh):
+        var by4 = by * 4
+        var interior_y = by4 + 3 < height
+        for bx in range(bw):
+            var bx4 = bx * 4
+            if interior_y and bx4 + 3 < width:
+                for ly in range(4):
+                    var row_off = (by4 + ly) * width + bx4
+                    var t0 = ly * 4
+                    var p0 = src_p[unsafe_offset=row_off]
+                    var p1 = src_p[unsafe_offset=row_off + 1]
+                    var p2 = src_p[unsafe_offset=row_off + 2]
+                    var p3 = src_p[unsafe_offset=row_off + 3]
+                    ch_x[t0] = Int((p0 >> 16) & 255); ch_y[t0] = Int((p0 >> 8) & 255)
+                    ch_x[t0 + 1] = Int((p1 >> 16) & 255); ch_y[t0 + 1] = Int((p1 >> 8) & 255)
+                    ch_x[t0 + 2] = Int((p2 >> 16) & 255); ch_y[t0 + 2] = Int((p2 >> 8) & 255)
+                    ch_x[t0 + 3] = Int((p3 >> 16) & 255); ch_y[t0 + 3] = Int((p3 >> 8) & 255)
+            else:
+                for ly in range(4):
+                    var py = min(height - 1, by4 + ly)
+                    var row_off = py * width
+                    for lx in range(4):
+                        var px = min(width - 1, bx4 + lx)
+                        var p = src_p[unsafe_offset=row_off + px]
+                        var t = ly * 4 + lx
+                        ch_x[t] = Int((p >> 16) & 255)
+                        ch_y[t] = Int((p >> 8) & 255)
+            var blk_q = (by * bw + bx) * 2
+            dst_p[unsafe_offset=blk_q] = _encode_bc4_channel_word(ch_x)
+            dst_p[unsafe_offset=blk_q + 1] = _encode_bc4_channel_word(ch_y)
+
+    var anchor_in = Int(pixels_argb.unsafe_ptr())
+    var anchor_out = Int(out.unsafe_ptr())
+    _ = anchor_in
+    _ = anchor_out
+    return out^
+
+
+def encode_bc5_normals_rgba8(
+    rgba_pixels: List[UInt32],
+    width: Int,
+    height: Int,
+    mip_levels: Int = 1,
+) -> List[List[UInt8]]:
+    """Encodes `mip_levels` of tangent-space normal map directly from `0xAARRGGBB` pixels into `BC5` (0 `sqrt`s)."""
+    var mips = max(1, mip_levels)
+    var out = List[List[UInt8]](capacity=mips)
+    if width <= 0 or height <= 0 or len(rgba_pixels) < width * height:
+        return out^
+    out.append(encode_bc5_argb(rgba_pixels, width, height))
+    if mips == 1:
+        return out^
+    var ds0 = downsample_argb_2x(rgba_pixels, width, height)
+    var cur_px = List[UInt32]()
+    swap(cur_px, ds0[0])
+    var cw = ds0[1]
+    var ch = ds0[2]
+    for m in range(1, mips):
+        out.append(encode_bc5_argb(cur_px, cw, ch))
+        if m + 1 < mips:
+            var ds = downsample_argb_2x(cur_px, cw, ch)
+            swap(cur_px, ds[0])
+            cw = ds[1]
+            ch = ds[2]
     return out^
 
 
@@ -1317,11 +1574,10 @@ def _encode_bc6h_tile_at(
     # (Only switch away from 10-bit Mode 11 when Mode 11 residual is extreme and Mode 10 cuts error by > 4x,
     # avoiding 6-bit mantissa chromatic posterization on smooth sky gradients!)
     if partitioned and err11 > 4_000_000:
-        var cand_parts = [0, 1, 2, 13, 14, 15, 16, 17, 19, 26, 29]
         var best_bp = bp11
         var best_err = err11
-        for cp_i in range(len(cand_parts)):
-            var part = cand_parts[cp_i]
+        for cp_i in range(11):
+            var part = Int(_BC6H_CAND_PARTS[cp_i])
             var mask = _bc7_part2_mask(part)
             var anchor2 = _bc7_anchor2(part)
             var smin_r = Array[Int, 2](fill=0x7BFF); var smax_r = Array[Int, 2](fill=0)
@@ -1539,21 +1795,39 @@ def downsample_argb_2x(pixels: List[UInt32], w: Int, h: Int) -> Tuple[List[UInt3
     var nw = max(1, w >> 1)
     var nh = max(1, h >> 1)
     var out = List[UInt32](length=nw * nh, fill=0)
+    var src_p = pixels.unsafe_ptr()
+    var dst_p = out.unsafe_ptr()
+    var even_w = (w >= 2)
     for y in range(nh):
         var y0 = min(h - 1, y * 2)
         var y1 = min(h - 1, y * 2 + 1)
-        for x in range(nw):
-            var x0 = min(w - 1, x * 2)
-            var x1 = min(w - 1, x * 2 + 1)
-            var p00 = pixels[y0 * w + x0]
-            var p10 = pixels[y0 * w + x1]
-            var p01 = pixels[y1 * w + x0]
-            var p11 = pixels[y1 * w + x1]
-            var a = (Int((p00 >> 24) & 255) + Int((p10 >> 24) & 255) + Int((p01 >> 24) & 255) + Int((p11 >> 24) & 255) + 2) >> 2
-            var r = (Int((p00 >> 16) & 255) + Int((p10 >> 16) & 255) + Int((p01 >> 16) & 255) + Int((p11 >> 16) & 255) + 2) >> 2
-            var g = (Int((p00 >> 8) & 255) + Int((p10 >> 8) & 255) + Int((p01 >> 8) & 255) + Int((p11 >> 8) & 255) + 2) >> 2
-            var b = (Int(p00 & 255) + Int(p10 & 255) + Int(p01 & 255) + Int(p11 & 255) + 2) >> 2
-            out[y * nw + x] = (UInt32(a) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+        var r0 = y0 * w
+        var r1 = y1 * w
+        var dst_row = y * nw
+        if even_w:
+            for x in range(nw):
+                var x0 = x * 2
+                var p00 = src_p[unsafe_offset=r0 + x0]
+                var p10 = src_p[unsafe_offset=r0 + x0 + 1]
+                var p01 = src_p[unsafe_offset=r1 + x0]
+                var p11 = src_p[unsafe_offset=r1 + x0 + 1]
+                var a = (Int((p00 >> 24) & 255) + Int((p10 >> 24) & 255) + Int((p01 >> 24) & 255) + Int((p11 >> 24) & 255) + 2) >> 2
+                var r = (Int((p00 >> 16) & 255) + Int((p10 >> 16) & 255) + Int((p01 >> 16) & 255) + Int((p11 >> 16) & 255) + 2) >> 2
+                var g = (Int((p00 >> 8) & 255) + Int((p10 >> 8) & 255) + Int((p01 >> 8) & 255) + Int((p11 >> 8) & 255) + 2) >> 2
+                var b = (Int(p00 & 255) + Int(p10 & 255) + Int(p01 & 255) + Int(p11 & 255) + 2) >> 2
+                dst_p[unsafe_offset=dst_row + x] = (UInt32(a) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+        else:
+            var p00 = src_p[unsafe_offset=r0]
+            var p01 = src_p[unsafe_offset=r1]
+            var a = (Int((p00 >> 24) & 255) * 2 + Int((p01 >> 24) & 255) * 2 + 2) >> 2
+            var r = (Int((p00 >> 16) & 255) * 2 + Int((p01 >> 16) & 255) * 2 + 2) >> 2
+            var g = (Int((p00 >> 8) & 255) * 2 + Int((p01 >> 8) & 255) * 2 + 2) >> 2
+            var b = (Int(p00 & 255) * 2 + Int(p01 & 255) * 2 + 2) >> 2
+            dst_p[unsafe_offset=dst_row] = (UInt32(a) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+    var anchor_in = Int(pixels.unsafe_ptr())
+    var anchor_out = Int(out.unsafe_ptr())
+    _ = anchor_in
+    _ = anchor_out
     return (out^, nw, nh)
 
 

@@ -2,7 +2,7 @@
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import JSON_OBJECT, json_quote, json_text
 from flint.assets.webp import is_webp_magic
-from flint.core.safe_fs import SAFE_FS_OK, read_confined_regular, resolve_confined_path
+from flint.core.safe_fs import ConfinedPath, SAFE_FS_OK, read_confined_regular, resolve_confined_path
 from flint.platform.os import parent_directory
 
 
@@ -28,44 +28,48 @@ def _digit(c: UInt8) -> Int:
     return -1
 
 
-def _resource(uri: String, base: String, mut files: List[String]) raises -> List[UInt8]:
-    if uri.startswith("data:"):
-        var start = uri.find(",")
-        if start < 0 or not String(uri[byte=0:start]).endswith(";base64"):
-            raise Error("Expected a base64 glTF data URI")
-        var out = List[UInt8]()
-        var accum = UInt32(0)
-        var bits = 0
-        var padding = 0
-        var data = uri.as_bytes()
-        for i in range(start + 1, len(data)):
-            var c = Int(data[i])
-            if c == 61:
-                padding += 1
-                continue
-            var n = -1
-            if c >= 65 and c <= 90:
-                n = c - 65
-            elif c >= 97 and c <= 122:
-                n = c - 71
-            elif c >= 48 and c <= 57:
-                n = c + 4
-            elif c == 43 or c == 47:
-                n = 62 if c == 43 else 63
-            if n < 0 or padding:
-                raise Error("Invalid base64 glTF resource")
-            accum = (accum << 6) | UInt32(n)
-            bits += 6
-            if bits >= 8:
-                bits -= 8
-                out.append(UInt8((accum >> UInt32(bits)) & 255))
-        if bits == 6 or (accum & ((UInt32(1) << UInt32(bits)) - 1)) != 0 or padding != bits // 2:
-            raise Error("Truncated base64 glTF resource")
-        return out^
+def decode_gltf_data_uri(uri: String) raises -> List[UInt8]:
+    """Decodes a `data:...;base64,...` glTF resource URI."""
+    var start = uri.find(",")
+    if start < 0 or not String(uri[byte=0:start]).endswith(";base64"):
+        raise Error("Expected a base64 glTF data URI")
+    var data = uri.as_bytes()
+    var out = List[UInt8](capacity=((len(data) - start) * 3) // 4 + 4)
+    var accum = UInt32(0)
+    var bits = 0
+    var padding = 0
+    for i in range(start + 1, len(data)):
+        var c = Int(data[i])
+        if c == 61:
+            padding += 1
+            continue
+        var n = -1
+        if c >= 65 and c <= 90:
+            n = c - 65
+        elif c >= 97 and c <= 122:
+            n = c - 71
+        elif c >= 48 and c <= 57:
+            n = c + 4
+        elif c == 43 or c == 47:
+            n = 62 if c == 43 else 63
+        if n < 0 or padding:
+            raise Error("Invalid base64 glTF resource")
+        accum = (accum << 6) | UInt32(n)
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out.append(UInt8((accum >> UInt32(bits)) & 255))
+    if bits == 6 or (accum & ((UInt32(1) << UInt32(bits)) - 1)) != 0 or padding != bits // 2:
+        raise Error("Truncated base64 glTF resource")
+    return out^
+
+
+def resolve_gltf_relative_confined(uri: String, base: String) raises -> ConfinedPath:
+    """Validates and confines a model-relative glTF resource URI beneath `base` without reading it."""
     if not uri or uri.startswith("/") or uri.find(":") >= 0 or uri.find("?") >= 0 or uri.find("#") >= 0:
         raise Error("Expected a model-relative glTF resource URI: " + uri)
     var s = uri.as_bytes()
-    var path = List[UInt8]()
+    var path = List[UInt8](capacity=len(s))
     var i = 0
     while i < len(s):
         if s[i] == 37:
@@ -79,7 +83,14 @@ def _resource(uri: String, base: String, mut files: List[String]) raises -> List
     var relative = String(from_utf8=path)
     if relative.startswith("/"):
         raise Error("Expected a relative glTF resource: " + uri)
-    var confined = resolve_confined_path(base, relative, allow_hidden=True)
+    return resolve_confined_path(base, relative, allow_hidden=True)
+
+
+def read_gltf_resource(uri: String, base: String, mut files: List[String]) raises -> List[UInt8]:
+    """Resolves and reads a glTF external relative file or base64 data URI."""
+    if uri.startswith("data:"):
+        return decode_gltf_data_uri(uri)
+    var confined = resolve_gltf_relative_confined(uri, base)
     files.append(confined.abs())
     var loaded = read_confined_regular(confined, 0x7FFFFFFF)
     if loaded[0] != SAFE_FS_OK or len(loaded[1]) == 0:
@@ -87,6 +98,10 @@ def _resource(uri: String, base: String, mut files: List[String]) raises -> List
     var result = List[UInt8]()
     swap(result, loaded[1])
     return result^
+
+
+def _resource(uri: String, base: String, mut files: List[String]) raises -> List[UInt8]:
+    return read_gltf_resource(uri, base, files)
 
 
 def _other_fields(doc: JsonDocument, node: Int, skip1: String, skip2: String, skip3: String = "") -> String:

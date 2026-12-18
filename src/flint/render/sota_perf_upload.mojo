@@ -22,7 +22,13 @@ from flint.assets.meshlet import (
     clusterize_triangles,
     weld_positions,
 )
-from flint.assets.bc_compress import downsample_argb_2x, downsample_normals_2x, encode_bc5_normals, encode_bc7_rgba
+from flint.assets.bc_compress import (
+    downsample_argb_2x,
+    downsample_normals_2x,
+    encode_bc5_normals,
+    encode_bc5_normals_rgba8,
+    encode_bc7_rgba,
+)
 from flint.platform.os import env_now, get_time
 from flint.render.sota_geometry_cluster_dag import ClusterDag
 from flint.render.sota_geometry_dag_cache import DagCacheStats, build_cluster_dag_cached
@@ -118,86 +124,141 @@ def sota_mip_count(width: Int, height: Int, generate_mips: Bool) -> Int:
     return mips
 
 
-def sota_encode_bc7_chain(pixels_argb: List[UInt32], width: Int, height: Int, srgb: Bool) -> SotaPreparedTexture:
-    """The CPU half of `upload_bc7_texture(generate_mips=True)`: identical blobs."""
+def sota_encode_bc7_chain(
+    pixels_argb: List[UInt32],
+    width: Int,
+    height: Int,
+    srgb: Bool,
+    fast_mode6_only: Bool = True,
+) -> SotaPreparedTexture:
+    """The CPU half of `upload_bc7_texture(generate_mips=True)`: fast SIMD8 Mode-6 BC7 by default for live upload."""
     var out = SotaPreparedTexture()
     out.srgb = srgb
     var mips = sota_mip_count(width, height, True)
-    var cur_px = pixels_argb.copy()
-    var cw = width
-    var ch = height
-    for m in range(mips):
-        out.blobs.append(encode_bc7_rgba(cur_px, cw, ch))
-        out.widths.append(cw)
-        out.heights.append(ch)
-        if m + 1 < mips:
-            var ds = downsample_argb_2x(cur_px, cw, ch)
-            cur_px = ds[0].copy()
-            cw = ds[1]
-            ch = ds[2]
+    var eff_multi = not fast_mode6_only
+    out.blobs.append(encode_bc7_rgba(pixels_argb, width, height, multi_mode=eff_multi, fast_mode6_only=fast_mode6_only))
+    out.widths.append(width)
+    out.heights.append(height)
+    if mips > 1:
+        var ds0 = downsample_argb_2x(pixels_argb, width, height)
+        var cur_px = List[UInt32]()
+        swap(cur_px, ds0[0])
+        var cw = ds0[1]
+        var ch = ds0[2]
+        for m in range(1, mips):
+            out.blobs.append(encode_bc7_rgba(cur_px, cw, ch, multi_mode=eff_multi, fast_mode6_only=fast_mode6_only))
+            out.widths.append(cw)
+            out.heights.append(ch)
+            if m + 1 < mips:
+                var ds = downsample_argb_2x(cur_px, cw, ch)
+                swap(cur_px, ds[0])
+                cw = ds[1]
+                ch = ds[2]
     out.ready = True
     return out^
 
 
 def sota_encode_bc5_chain(normals: List[Vec3], width: Int, height: Int) -> SotaPreparedTexture:
-    """The CPU half of `upload_bc5_normal_texture(generate_mips=True)`: identical blobs."""
+    """The CPU half of `upload_bc5_normal_texture(generate_mips=True)`."""
     var out = SotaPreparedTexture()
     out.bc5 = True
     var mips = sota_mip_count(width, height, True)
-    var cur_n = normals.copy()
-    var cw = width
-    var ch = height
-    for m in range(mips):
-        out.blobs.append(encode_bc5_normals(cur_n, cw, ch))
-        out.widths.append(cw)
-        out.heights.append(ch)
-        if m + 1 < mips:
-            var ds = downsample_normals_2x(cur_n, cw, ch)
-            cur_n = ds[0].copy()
-            cw = ds[1]
-            ch = ds[2]
+    out.blobs.append(encode_bc5_normals(normals, width, height))
+    out.widths.append(width)
+    out.heights.append(height)
+    if mips > 1:
+        var ds0 = downsample_normals_2x(normals, width, height)
+        var cur_n = List[Vec3]()
+        swap(cur_n, ds0[0])
+        var cw = ds0[1]
+        var ch = ds0[2]
+        for m in range(1, mips):
+            out.blobs.append(encode_bc5_normals(cur_n, cw, ch))
+            out.widths.append(cw)
+            out.heights.append(ch)
+            if m + 1 < mips:
+                var ds = downsample_normals_2x(cur_n, cw, ch)
+                swap(cur_n, ds[0])
+                cw = ds[1]
+                ch = ds[2]
     out.ready = True
     return out^
 
 
+def sota_encode_bc5_chain_argb(pixels_argb: List[UInt32], width: Int, height: Int) -> SotaPreparedTexture:
+    """Direct zero-sqrt BC5 mip chain encoding tangent (Nx, Ny) straight from `0xAARRGGBB` R & G channels."""
+    var out = SotaPreparedTexture()
+    out.bc5 = True
+    var mips = sota_mip_count(width, height, True)
+    out.blobs = encode_bc5_normals_rgba8(pixels_argb, width, height, mips)
+    var cw = width
+    var ch = height
+    for _ in range(len(out.blobs)):
+        out.widths.append(cw)
+        out.heights.append(ch)
+        cw = max(1, cw >> 1)
+        ch = max(1, ch >> 1)
+    out.ready = len(out.blobs) > 0
+    return out^
+
+
 def _cap_argb(tx: NativeTexture, cap_dim: Int) -> Tuple[List[UInt32], Int, Int]:
-    var cur_px = tx.pixels.copy()
-    var cw = tx.width
-    var ch = tx.height
+    var ds0 = downsample_argb_2x(tx.pixels, tx.width, tx.height)
+    var cur_px = List[UInt32]()
+    swap(cur_px, ds0[0])
+    var cw = ds0[1]
+    var ch = ds0[2]
     while (cw > cap_dim or ch > cap_dim) and cw >= 8 and ch >= 8:
         var ds = downsample_argb_2x(cur_px, cw, ch)
-        cur_px = ds[0].copy()
+        swap(cur_px, ds[0])
         cw = ds[1]
         ch = ds[2]
     return (cur_px^, cw, ch)
 
 
-def sota_prepare_texture(tx: NativeTexture, role: Int, cap_dim: Int) -> SotaPreparedTexture:
+def _fix_orm_ao(pixels: List[UInt32]) -> List[UInt32]:
+    var n = len(pixels)
+    var orm_px = List[UInt32](length=n, fill=0)
+    var src_p = pixels.unsafe_ptr()
+    var dst_p = orm_px.unsafe_ptr()
+    for i in range(n):
+        var p = src_p[unsafe_offset=i]
+        var r_ao = (p >> 16) & 0xFF
+        var use_ao = UInt32(255) if r_ao == 0 else r_ao
+        dst_p[unsafe_offset=i] = UInt32(0xFF000000) | (use_ao << 16) | (p & 0x0000FFFF)
+    _ = len(pixels)
+    return orm_px^
+
+
+def sota_prepare_texture(
+    tx: NativeTexture,
+    role: Int,
+    cap_dim: Int,
+    fast_mode6_only: Bool = True,
+) -> SotaPreparedTexture:
     """Exactly the per-role pre-processing of `upload_native_model`, then the encode chain.
     Short-circuits immediately when `tx.has_gpu_mips()` is True (pre-compressed KTX2/BCn payload)."""
     if tx.has_gpu_mips():
         return SotaPreparedTexture()
     if tx.width <= 0 or tx.height <= 0 or len(tx.pixels) < tx.width * tx.height:
         return SotaPreparedTexture()
+    var needs_cap = (tx.width > cap_dim or tx.height > cap_dim) and tx.width >= 8 and tx.height >= 8
+    if not needs_cap:
+        if role == SOTA_PREP_ALBEDO:
+            return sota_encode_bc7_chain(tx.pixels, tx.width, tx.height, True, fast_mode6_only)
+        if role == SOTA_PREP_NORMAL:
+            return sota_encode_bc5_chain_argb(tx.pixels, tx.width, tx.height)
+        var orm_px = _fix_orm_ao(tx.pixels)
+        return sota_encode_bc7_chain(orm_px, tx.width, tx.height, False, fast_mode6_only)
     var c = _cap_argb(tx, cap_dim)
     var w = c[1]
     var h = c[2]
     if role == SOTA_PREP_ALBEDO:
-        return sota_encode_bc7_chain(c[0], w, h, True)
+        return sota_encode_bc7_chain(c[0], w, h, True, fast_mode6_only)
     if role == SOTA_PREP_NORMAL:
-        var n_vecs = List[Vec3](capacity=w * h)
-        for p in c[0]:
-            var nx = (Float32((p >> 16) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-            var ny = (Float32((p >> 8) & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-            var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
-            n_vecs.append(Vec3(nx, ny, max(Float32(0.05), nz)).normalized())
-        return sota_encode_bc5_chain(n_vecs, w, h)
-    var orm_px = List[UInt32](capacity=w * h)
-    for p in c[0]:
-        var r_ao = (p >> 16) & 0xFF
-        var use_ao = UInt32(255) if r_ao == 0 else r_ao
-        orm_px.append(UInt32(0xFF000000) | (use_ao << 16) | (p & 0x0000FFFF))
-    return sota_encode_bc7_chain(orm_px, w, h, False)
+        return sota_encode_bc5_chain_argb(c[0], w, h)
+    var orm_px = _fix_orm_ao(c[0])
+    return sota_encode_bc7_chain(orm_px, w, h, False, fast_mode6_only)
 
 
 struct SotaPreparedModel(Movable):
@@ -291,6 +352,7 @@ struct _PrepCtx(Movable):
     var cache_dir: Int  # String
     var mt_pool: Int  # JobPool for the single largest DAG build (0: none)
     var mt_mesh: Int
+    var fast_mode6_only: Bool
 
     def __init__(out self):
         self.model = 0
@@ -302,6 +364,7 @@ struct _PrepCtx(Movable):
         self.cache_dir = 0
         self.mt_pool = 0
         self.mt_mesh = -1
+        self.fast_mode6_only = True
 
 
 def _clusterize_indices_flat(mesh: NativeMesh) -> List[Int]:
@@ -348,7 +411,7 @@ def _prep_worker(ctx_addr: Int, job: Int):
         prep[].sorted[i] = _clusterize_indices_flat(model[].meshes[i])
         prep[].sorted_ready[i] = True
         return
-    var t = sota_prepare_texture(model[].textures[i], k, c[].cap_dim)
+    var t = sota_prepare_texture(model[].textures[i], k, c[].cap_dim, c[].fast_mode6_only)
     if k == SOTA_PREP_ALBEDO:
         prep[].albedo[i] = t^
     elif k == SOTA_PREP_NORMAL:
@@ -386,6 +449,7 @@ def sota_prepare_model(
     cap_dim: Int,
     cache_dir: String,
     mt_pool_addr: Int = 0,
+    fast_mode6_only: Bool = True,
 ) -> Int:
     """Runs every wanted texture encode and DAG build on `pool`, largest first. Returns the DAG cache hits."""
     var t0 = get_time()
@@ -447,6 +511,7 @@ def sota_prepare_model(
     ctx.cap_dim = cap_dim
     ctx.cache_dir = Int(Pointer(to=cdir))
     ctx.mt_pool = mt_pool_addr
+    ctx.fast_mode6_only = fast_mode6_only
     for j in range(len(k2)):
         if k2[j] == SOTA_PREP_DAG:  # largest DAG job (jobs are sorted by cost)
             ctx.mt_mesh = i2[j]
