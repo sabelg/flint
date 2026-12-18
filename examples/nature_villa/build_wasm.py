@@ -22,6 +22,7 @@ VILLA_EXPORTS = (
     "flint_nv_static_pos_ptr",
     "flint_nv_static_norm_ptr",
     "flint_nv_static_uv_ptr",
+    "flint_nv_static_uv1_ptr",
     "flint_nv_static_idx_ptr",
     "flint_nv_gen_texture",
     "flint_nv_tex_ptr",

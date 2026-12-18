@@ -216,6 +216,7 @@ struct NatureVillaState(Copyable, Movable):
     var static_pos: Array[Float32, STATIC_MAX_VERTS * 3]
     var static_norm: Array[Float32, STATIC_MAX_VERTS * 3]
     var static_uv: Array[Float32, STATIC_MAX_VERTS * 2]
+    var static_uv1: Array[Float32, STATIC_MAX_VERTS * 2]
     var static_idx: Array[UInt32, STATIC_MAX_INDICES]
 
     # Reusable 256x256 RGBA8 procedural PBR texture staging buffer
@@ -262,6 +263,16 @@ struct NatureVillaState(Copyable, Movable):
         self.static_uv[u0 + 2] = ub0; self.static_uv[u0 + 3] = vb0
         self.static_uv[u0 + 4] = uc0; self.static_uv[u0 + 5] = vc0
         self.static_uv[u0 + 6] = ud0; self.static_uv[u0 + 7] = vd0
+        # Architectural UV1 lightmap coordinates (X exposure/interior depth, Y height + soffit cavity bias)
+        var ny_bias = Float32(-0.08) if n.y < Float32(-0.4) else (Float32(0.05) if n.y > Float32(0.4) else Float32(0.0))
+        self.static_uv1[u0]     = _clamp((a.x + Float32(11.0)) * Float32(1.0 / 22.0), 0.02, 0.98)
+        self.static_uv1[u0 + 1] = _clamp(a.y * Float32(1.0 / 11.5) + ny_bias, 0.02, 0.98)
+        self.static_uv1[u0 + 2] = _clamp((b.x + Float32(11.0)) * Float32(1.0 / 22.0), 0.02, 0.98)
+        self.static_uv1[u0 + 3] = _clamp(b.y * Float32(1.0 / 11.5) + ny_bias, 0.02, 0.98)
+        self.static_uv1[u0 + 4] = _clamp((c.x + Float32(11.0)) * Float32(1.0 / 22.0), 0.02, 0.98)
+        self.static_uv1[u0 + 5] = _clamp(c.y * Float32(1.0 / 11.5) + ny_bias, 0.02, 0.98)
+        self.static_uv1[u0 + 6] = _clamp((d.x + Float32(11.0)) * Float32(1.0 / 22.0), 0.02, 0.98)
+        self.static_uv1[u0 + 7] = _clamp(d.y * Float32(1.0 / 11.5) + ny_bias, 0.02, 0.98)
         self.static_idx[ic] = UInt32(base); self.static_idx[ic + 1] = UInt32(base + 1); self.static_idx[ic + 2] = UInt32(base + 2)
         self.static_idx[ic + 3] = UInt32(base); self.static_idx[ic + 4] = UInt32(base + 2); self.static_idx[ic + 5] = UInt32(base + 3)
         self.static_vert_count = Int32(base + 4)
@@ -331,6 +342,8 @@ struct NatureVillaState(Copyable, Movable):
                 self.static_pos[p3 + 2] = cz + nz * rz * bump
                 self.static_norm[p3] = nx; self.static_norm[p3 + 1] = ny; self.static_norm[p3 + 2] = nz
                 self.static_uv[vi * 2] = u * 2.0; self.static_uv[vi * 2 + 1] = v * 2.0
+                self.static_uv1[vi * 2] = _clamp((self.static_pos[p3] + Float32(11.0)) * Float32(1.0 / 22.0), 0.02, 0.98)
+                self.static_uv1[vi * 2 + 1] = _clamp(self.static_pos[p3 + 1] * Float32(1.0 / 11.5), 0.02, 0.98)
                 vi += 1
         var row = slices + 1
         var ic = Int(self.static_idx_count)
@@ -435,8 +448,56 @@ struct NatureVillaState(Copyable, Movable):
         # Left return side wall of brick bay extending back along -Z
         self._add_box_tiled(x_left + 0.22, (y_bot + y_top) * 0.5, 2.4, 0.44, y_top - y_bot, 4.8, tile)
 
+    def _add_leaf_card(
+        mut self, cx: Float32, cy: Float32, cz: Float32,
+        w: Float32, h: Float32, yaw: Float32, pitch: Float32,
+        nx: Float32, ny: Float32, nz: Float32,
+    ):
+        """Emits a single 3D oriented botanical multi-leaf twig card quad (alpha-cutout)."""
+        var cyw = cos(yaw); var syw = sin(yaw)
+        var cp = cos(pitch); var sp = sin(pitch)
+        var right = V3(cyw, 0.0, -syw) * (w * 0.5)
+        var up = V3(syw * sp, cp, cyw * sp) * (h * 0.5)
+        var ctr = V3(cx, cy, cz)
+        var a = ctr - right - up
+        var b = ctr + right - up
+        var c = ctr + right + up
+        var d = ctr - right + up
+        self._add_quad_uv(a, b, c, d, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, nx, ny, nz)
+
+    def _add_leaf_cluster(
+        mut self, cx: Float32, cy: Float32, cz: Float32,
+        rx: Float32, ry: Float32, rz: Float32,
+        card_count: Int, card_size: Float32, seed: UInt32,
+    ):
+        """Emits a lush organic cloud of crisscrossed botanical leaf-card quads (casts dappled shadows!)."""
+        var s = seed
+        for _ in range(card_count):
+            var u1 = _rng_next(s)
+            var u2 = _rng_next(s)
+            var u3 = _rng_next(s)
+            var th = u1 * TWO_PI
+            var cos_p = u2 * Float32(2.0) - Float32(1.0)
+            var sin_p = sqrt(max(Float32(0.0), Float32(1.0) - cos_p * cos_p))
+            var rad = Float32(0.32) + pow(u3, Float32(0.55)) * Float32(0.68)
+            var dx = sin_p * cos(th) * rx * rad
+            var dy = cos_p * ry * rad
+            var dz = sin_p * sin(th) * rz * rad
+            var px = cx + dx; var py = cy + dy; var pz = cz + dz
+            # Outward crown normal biased gently upward for natural sky/sun foliage shading
+            var nl = sqrt(dx * dx + dy * dy + dz * dz) + Float32(1e-4)
+            var nx = (dx / nl) * Float32(0.72)
+            var ny = _clamp((dy / nl) * Float32(0.65) + Float32(0.45), -0.4, 1.0)
+            var nz = (dz / nl) * Float32(0.72)
+            var nl2 = sqrt(nx * nx + ny * ny + nz * nz) + Float32(1e-4)
+            nx = nx / nl2; ny = ny / nl2; nz = nz / nl2
+            var yaw = _rng_next(s) * TWO_PI
+            var pitch = (_rng_next(s) - Float32(0.5)) * Float32(1.35)
+            var sz = card_size * (Float32(0.76) + _rng_next(s) * Float32(0.52))
+            self._add_leaf_card(px, py, pz, sz, sz * Float32(1.08), yaw, pitch, nx, ny, nz)
+
     def _add_tree(mut self, bx: Float32, bz: Float32, scale: Float32, seed: UInt32, part: Int):
-        """Sculpted street/courtyard tree: part=0 bark trunks/branches, 1 dark foliage, 2 bright foliage."""
+        """Sculpted street/courtyard tree: part=0 bark trunks/branches, 1 dark leaf-cards, 2 sunlit leaf-cards."""
         var s = seed
         var h = Float32(4.6) * scale
         var lean_x = (_rng_next(s) - 0.5) * 0.9 * scale
@@ -457,34 +518,37 @@ struct NatureVillaState(Copyable, Movable):
             if part == 0:
                 self._add_cylinder(b_start, b_end, 0.095 * scale, 0.032 * scale, 6)
             elif part == 1:
-                self._add_icosphere_blob(b_end.x, b_end.y, b_end.z, 1.15 * scale, 0.78 * scale, 1.10 * scale, 6, 8, seed + UInt32(bi * 13))
+                self._add_leaf_cluster(b_end.x, b_end.y, b_end.z, 1.32 * scale, 0.88 * scale, 1.28 * scale, 22, 0.96 * scale, seed + UInt32(bi * 13 + 7))
             else:
-                self._add_icosphere_blob(b_end.x + 0.25 * scale, b_end.y + 0.42 * scale, b_end.z + 0.18 * scale, 0.96 * scale, 0.68 * scale, 0.94 * scale, 6, 8, seed + UInt32(bi * 29 + 5))
+                self._add_leaf_cluster(b_end.x + 0.24 * scale, b_end.y + 0.44 * scale, b_end.z + 0.18 * scale, 1.12 * scale, 0.78 * scale, 1.10 * scale, 20, 0.88 * scale, seed + UInt32(bi * 29 + 5))
 
-        # Crown cluster
+        # Lush layered botanical crown cluster
         if part == 1:
-            self._add_icosphere_blob(p_top.x, p_top.y + 1.2 * scale, p_top.z, 1.45 * scale, 0.95 * scale, 1.35 * scale, 6, 8, seed + UInt32(99))
+            self._add_leaf_cluster(p_top.x, p_top.y + 1.25 * scale, p_top.z, 1.65 * scale, 1.05 * scale, 1.55 * scale, 34, 1.04 * scale, seed + UInt32(99))
         elif part == 2:
-            self._add_icosphere_blob(p_top.x - 0.3 * scale, p_top.y + 1.65 * scale, p_top.z + 0.2 * scale, 1.25 * scale, 0.85 * scale, 1.20 * scale, 6, 8, seed + UInt32(137))
+            self._add_leaf_cluster(p_top.x - 0.25 * scale, p_top.y + 1.68 * scale, p_top.z + 0.22 * scale, 1.42 * scale, 0.92 * scale, 1.38 * scale, 30, 0.94 * scale, seed + UInt32(137))
 
     def _add_vine_curtain(mut self, x0: Float32, x1: Float32, y_top: Float32, z: Float32, count: Int, max_drop: Float32, seed: UInt32):
-        """Cascading trailing vines hanging from brick arch & balcony planters."""
+        """Cascading alpha-cutout botanical vine sprays draping from brick arch & balcony planters."""
         var s = seed
         for i in range(count):
             var t = Float32(i) / Float32(max(1, count - 1))
             var vx = _lerp(x0, x1, t) + (_rng_next(s) - 0.5) * 0.16
-            var drop = max_drop * (Float32(0.35) + _rng_next(s) * 0.65)
-            var vz = z + (_rng_next(s) - 0.5) * 0.14
-            # Planter top bush clump
-            self._add_icosphere_blob(vx, y_top + 0.16, vz - 0.12, 0.28, 0.24, 0.24, 4, 6, seed + UInt32(i * 7))
-            # Trailing vine beads draping down the facade
-            var beads = 4
+            var drop = max_drop * (Float32(0.42) + _rng_next(s) * 0.58)
+            var vz = z + (_rng_next(s) - 0.5) * 0.12
+            # Planter top botanical bush spray
+            self._add_leaf_cluster(vx, y_top + 0.18, vz - 0.10, 0.30, 0.24, 0.26, 6, 0.44, seed + UInt32(i * 19 + 3))
+            # Trailing crisscrossed leaf-card tendrils draping down the facade
+            var beads = 5
             for b in range(beads):
                 var bt = Float32(b + 1) / Float32(beads)
                 var by = y_top - bt * drop
-                var sway = sin(bt * 4.2 + Float32(i)) * 0.08
-                var rad = Float32(0.14) * (Float32(1.15) - bt * 0.45)
-                self._add_icosphere_blob(vx + sway, by, vz + 0.06, rad, rad * 1.35, rad * 0.8, 4, 5, seed + UInt32(i * 31 + b))
+                var sway = sin(bt * 4.5 + Float32(i)) * 0.08
+                var sz = Float32(0.42) * (Float32(1.08) - bt * 0.36)
+                var y1 = (_rng_next(s) - Float32(0.5)) * Float32(0.85)
+                var y2 = y1 + Float32(1.45)
+                self._add_leaf_card(vx + sway, by, vz + 0.06, sz, sz * Float32(1.18), y1, Float32(0.18), 0.0, 0.25, 0.97)
+                self._add_leaf_card(vx + sway, by, vz + 0.06, sz, sz * Float32(1.18), y2, Float32(-0.15), 0.25, 0.25, 0.93)
 
     # ------------------------------------------------------------------
     # Build Each Semantic Architectural Mesh (100% Pure Mojo!)
@@ -672,13 +736,13 @@ struct NatureVillaState(Copyable, Movable):
             self._add_tree(8.4, 8.4, 1.38, UInt32(207), 1)
             self._add_tree(4.65, 6.25, 0.62, UInt32(319), 1)
             self._add_tree(-7.4, 6.1, 0.42, UInt32(411), 1)
-            # Compound street planter shrubs
+            # Compound street planter shrubs (alpha-cutout botanical leaf-card rosettes!)
             for si in range(9):
                 var sx = Float32(-8.8) + Float32(si) * 0.68
-                self._add_icosphere_blob(sx, 0.36, 8.15, 0.45, 0.38, 0.38, 5, 6, UInt32(500 + si * 11))
+                self._add_leaf_cluster(sx, 0.40, 8.15, 0.48, 0.36, 0.40, 10, 0.50, UInt32(500 + si * 11))
             for si in range(6):
                 var sx = Float32(4.5) + Float32(si) * 0.65
-                self._add_icosphere_blob(sx, 0.38, 7.65, 0.44, 0.36, 0.36, 5, 6, UInt32(620 + si * 13))
+                self._add_leaf_cluster(sx, 0.42, 7.65, 0.46, 0.36, 0.40, 10, 0.48, UInt32(620 + si * 13))
 
         elif mesh_id == MESH_FOLIAGE_BRIGHT:
             self._add_tree(-8.2, 8.8, 1.42, UInt32(101), 2)
@@ -689,8 +753,8 @@ struct NatureVillaState(Copyable, Movable):
             self._add_vine_curtain(-4.20, -1.00, 4.22, 4.96, 12, 1.15, UInt32(701))
             self._add_vine_curtain(-0.10, 2.55, 3.42, 4.56, 10, 0.92, UInt32(811))
             self._add_vine_curtain(-1.85, 2.35, 7.62, 4.46, 11, 1.10, UInt32(919))
-            # Indoor potted living room plant
-            self._add_icosphere_blob(0.45, 1.25, 3.35, 0.52, 0.62, 0.48, 5, 6, UInt32(991))
+            # Indoor potted living room botanical ficus plant
+            self._add_leaf_cluster(0.45, 1.30, 3.35, 0.54, 0.58, 0.48, 16, 0.46, UInt32(991))
 
         elif mesh_id == MESH_EMISSIVE:
             var tile = Float32(1.0)
@@ -729,12 +793,42 @@ struct NatureVillaState(Copyable, Movable):
     # Pure-Mojo 256x256 Exact-Periodic Procedural PBR Texture Synthesizer!
     # ------------------------------------------------------------------
     def generate_pbr_texture(mut self, tex_id: Int32) -> Int32:
-        """Generates 256x256 RGBA8 Albedo/Normal/ORM texture directly in WASM memory.
+        """Generates 256x256 RGBA8 Albedo/Normal/ORM or Baked GI Lightmap in WASM memory.
         tex_id = mat_idx * 3 + channel (0=Albedo linear, 1=Normal TS, 2=ORM).
-        mat_idx: 0=Brick, 1=Timber, 2=Stucco, 3=Stone, 4=Asphalt, 5=Foliage."""
+        mat_idx: 0=Brick, 1=Timber, 2=Stucco, 3=Stone, 4=Asphalt, 5=Botanical Leaf-Card Alpha Cutout.
+        tex_id == 18: Architectural UV1 Baked GI Radiosity Lightmap."""
+        var inv_d = Float32(1.0) / Float32(TEX_DIM)
+        if tex_id == 18:
+            # Synthesized Architectural UV1 Baked GI Bounce Lightmap!
+            # u = horizontal villa span (x in [-11, 11]), v = vertical height (y in [0, 11.5])
+            for y in range(TEX_DIM):
+                var v = Float32(y) * inv_d
+                for x in range(TEX_DIM):
+                    var u = Float32(x) * inv_d
+                    var idx = (y * TEX_DIM + x) * 4
+                    var soft = _fbm_tile(u, v, 4, UInt32(1901))
+                    # Sky hemisphere fill rises smoothly toward upper roof terrace
+                    var sky_t = _smoothstep(0.18, 0.92, v)
+                    # Warm terracotta/limestone floor bounce strongest on lower & mid ceilings/walls
+                    var warm_bounce = (Float32(1.0) - sky_t) * Float32(0.62) + Float32(0.18)
+                    # Subtle horizontal architectural slab/soffit AO cavity bands at y=3.2m (v=0.28) and y=6.7m (v=0.58)
+                    var cav1 = Float32(1.0) - Float32(0.28) * exp(-abs(v - Float32(0.28)) * Float32(28.0))
+                    var cav2 = Float32(1.0) - Float32(0.26) * exp(-abs(v - Float32(0.58)) * Float32(28.0))
+                    var ground_cav = Float32(0.76) + Float32(0.24) * _smoothstep(0.0, 0.14, v)
+                    # Warm brick arch radiosity spill around u ~ 0.38 (x ~ -2.6m)
+                    var brick_rad = exp(-abs(u - Float32(0.38)) * Float32(6.5)) * (Float32(1.0) - sky_t * Float32(0.5)) * Float32(0.22)
+                    var cav = cav1 * cav2 * ground_cav * (Float32(0.92) + soft * Float32(0.14))
+                    var gi_r = (Float32(0.56) * sky_t + Float32(0.68) * warm_bounce + brick_rad * Float32(1.15)) * cav
+                    var gi_g = (Float32(0.64) * sky_t + Float32(0.56) * warm_bounce + brick_rad * Float32(0.58)) * cav
+                    var gi_b = (Float32(0.78) * sky_t + Float32(0.42) * warm_bounce + brick_rad * Float32(0.34)) * cav
+                    self.tex_rgba[idx]     = _u8(_clamp(gi_r, 0.0, 1.0))
+                    self.tex_rgba[idx + 1] = _u8(_clamp(gi_g, 0.0, 1.0))
+                    self.tex_rgba[idx + 2] = _u8(_clamp(gi_b, 0.0, 1.0))
+                    self.tex_rgba[idx + 3] = UInt8(255)
+            return Int32(TEX_DIM)
+
         var mat_idx = Int(tex_id) // 3
         var chan = Int(tex_id) % 3
-        var inv_d = Float32(1.0) / Float32(TEX_DIM)
 
         for y in range(TEX_DIM):
             var v = Float32(y) * inv_d
@@ -742,6 +836,7 @@ struct NatureVillaState(Copyable, Movable):
                 var u = Float32(x) * inv_d
                 var idx = (y * TEX_DIM + x) * 4
                 var ar: Float32; var ag: Float32; var ab: Float32
+                var aa = Float32(1.0)
                 var nx: Float32; var ny: Float32; var nz: Float32
                 var ao: Float32; var rough: Float32; var metal = Float32(0.0)
 
@@ -850,23 +945,71 @@ struct NatureVillaState(Copyable, Movable):
                     rough = Float32(0.74) + (1.0 - f1) * 0.22
 
                 else:
-                    # Lush Multi-Tone Botanical Leaf Cluster Pattern
+                    # Crisp Alpha-Cutout Botanical Multi-Leaf Twig Spray (Gap #2 — real dappled leaf shadows!)
                     var f1 = _fbm_tile(u, v, 8, UInt32(701))
                     var f2 = _tile_noise(u, v, 24, UInt32(733))
-                    var leaf = _smoothstep(0.25, 0.75, f2)
-                    ar = _lerp(0.045, 0.145, leaf) * (0.85 + f1 * 0.35)
-                    ag = _lerp(0.120, 0.295, leaf) * (0.85 + f1 * 0.35)
-                    ab = _lerp(0.032, 0.075, leaf) * (0.85 + f1 * 0.35)
-                    nx = (f2 - 0.5) * 0.65; ny = (f1 - 0.5) * 0.65
+                    # Central slender curved woody stem
+                    var stem_x = Float32(0.50) + sin(v * Float32(4.6)) * Float32(0.038)
+                    var stem_d = abs(u - stem_x)
+                    var in_stem = Float32(1.0) if (stem_d < Float32(0.015) and v > Float32(0.06) and v < Float32(0.90)) else Float32(0.0)
+                    # Evaluate 11 lush angled serrated botanical olive/ficus leaves fanning off the twig
+                    var best_leaf = Float32(0.0)
+                    var best_vein = Float32(0.0)
+                    var best_tone = Float32(0.5)
+                    var best_nx = Float32(0.0)
+                    var best_ny = Float32(0.0)
+                    for li in range(11):
+                        var fli = Float32(li)
+                        var side = Float32(-1.0) if (li & 1) == 0 else Float32(1.0)
+                        var cy_l = Float32(0.14) + fli * Float32(0.072)
+                        var cx_l = stem_x + side * (Float32(0.185) if li < 10 else Float32(0.0))
+                        if li == 10:
+                            cx_l = stem_x; cy_l = Float32(0.84)
+                        var ang = (side * Float32(0.72) + (fli - Float32(5.0)) * Float32(0.035)) if li < 10 else Float32(0.0)
+                        var ca = cos(ang); var sa = sin(ang)
+                        var dux = u - cx_l; var duy = v - cy_l
+                        # Local leaf coordinates: lx across width, ly along length
+                        var lx = dux * ca + duy * sa
+                        var ly = -dux * sa + duy * ca
+                        var lw = Float32(0.155) * (Float32(0.84) + Float32(0.24) * sin(fli * Float32(1.7) + Float32(0.8)))
+                        var lh = Float32(0.235) * (Float32(0.86) + Float32(0.20) * cos(fli * Float32(1.3)))
+                        # Tapered pointed leaf silhouette with delicate micro-serration
+                        var norm_y = _clamp(ly / lh, -1.0, 1.0)
+                        var taper = max(Float32(0.22), Float32(1.0) - abs(norm_y) * Float32(0.46))
+                        var serr = Float32(1.0) + sin(ly * Float32(78.0)) * Float32(0.04)
+                        var ex = lx / (lw * taper * serr)
+                        var ey = ly / lh
+                        var dist2 = ex * ex + ey * ey
+                        if dist2 < Float32(1.0):
+                            var cov = Float32(1.0) - _smoothstep(Float32(0.72), Float32(1.0), dist2)
+                            if cov > best_leaf:
+                                best_leaf = cov
+                                best_vein = exp(-abs(ex) * Float32(10.0)) * Float32(0.65) + exp(-abs(sin(ly * Float32(34.0) - abs(lx) * Float32(28.0))) * Float32(6.0)) * Float32(0.25)
+                                best_tone = Float32(0.32) + _hash2(li, 3, UInt32(743)) * Float32(0.68) + norm_y * Float32(0.18)
+                                best_nx = _clamp(ex * Float32(0.45), -0.65, 0.65)
+                                best_ny = _clamp(ey * Float32(0.35), -0.55, 0.55)
+                    var alpha_mask = max(best_leaf, in_stem)
+                    aa = alpha_mask
+                    var leaf_shade = _clamp(best_tone * (Float32(0.84) + f1 * Float32(0.30)), 0.20, 1.15)
+                    if in_stem > best_leaf:
+                        ar = Float32(0.13) * (Float32(0.85) + f2 * Float32(0.25))
+                        ag = Float32(0.10) * (Float32(0.85) + f2 * Float32(0.25))
+                        ab = Float32(0.05) * (Float32(0.85) + f2 * Float32(0.25))
+                    else:
+                        ar = _lerp(0.055, 0.175, leaf_shade) * (Float32(1.0) - best_vein * Float32(0.12))
+                        ag = _lerp(0.145, 0.345, leaf_shade) * (Float32(1.0) + best_vein * Float32(0.10))
+                        ab = _lerp(0.035, 0.088, leaf_shade) * (Float32(1.0) - best_vein * Float32(0.08))
+                    nx = _clamp(best_nx + (f2 - Float32(0.5)) * Float32(0.25), -0.75, 0.75)
+                    ny = _clamp(best_ny + (f1 - Float32(0.5)) * Float32(0.25), -0.75, 0.75)
                     nz = sqrt(max(Float32(0.35), Float32(1.0) - nx * nx - ny * ny))
-                    ao = Float32(0.65) + leaf * 0.35
-                    rough = Float32(0.55) + (1.0 - leaf) * 0.25
+                    ao = Float32(0.72) + best_leaf * Float32(0.28)
+                    rough = Float32(0.42) + (Float32(1.0) - best_vein) * Float32(0.26)
 
                 if chan == 0:
                     self.tex_rgba[idx] = _u8(ar)
                     self.tex_rgba[idx + 1] = _u8(ag)
                     self.tex_rgba[idx + 2] = _u8(ab)
-                    self.tex_rgba[idx + 3] = UInt8(255)
+                    self.tex_rgba[idx + 3] = _u8(aa)
                 elif chan == 1:
                     self.tex_rgba[idx] = _u8(nx * 0.5 + 0.5)
                     self.tex_rgba[idx + 1] = _u8(ny * 0.5 + 0.5)
@@ -1119,6 +1262,12 @@ def flint_nv_static_norm_ptr(state_ptr: Int) abi("C") -> Int32:
 def flint_nv_static_uv_ptr(state_ptr: Int) abi("C") -> Int32:
     ref st = Pointer[NatureVillaState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
     return Int32(Int(st.static_uv.unsafe_ptr()))
+
+
+@export("flint_nv_static_uv1_ptr")
+def flint_nv_static_uv1_ptr(state_ptr: Int) abi("C") -> Int32:
+    ref st = Pointer[NatureVillaState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return Int32(Int(st.static_uv1.unsafe_ptr()))
 
 
 @export("flint_nv_static_idx_ptr")

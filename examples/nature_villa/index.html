@@ -166,7 +166,40 @@
       z-index: 30; padding: 18px 24px; border-radius: 14px;
       background: rgba(65, 16, 20, 0.92); border: 1px solid #ff6b7a; color: #ffd4d8; font-size: 13px;
     }
-    body.hud-hidden .top-left, body.hud-hidden .top-right, body.hud-hidden .floor-rail, body.hud-hidden .bottom-dock, body.hud-hidden .drawer {
+    /* Progressive Stream Progress Overlay (Gap #5) */
+    #stream-overlay {
+      position: absolute; inset: 0; z-index: 25;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+      background: radial-gradient(circle at 50% 42%, rgba(28, 32, 42, 0.94), rgba(14, 16, 22, 0.98));
+      transition: opacity 0.35s ease; pointer-events: auto;
+    }
+    #stream-overlay.done { opacity: 0; pointer-events: none; }
+    .stream-title { font-family: Georgia, serif; font-size: 24px; color: var(--gold); letter-spacing: 0.04em; }
+    .stream-bar-wrap { width: min(300px, 76vw); height: 5px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
+    .stream-bar-fill { width: 8%; height: 100%; background: linear-gradient(90deg, #d79c5b, #f5dca0); transition: width 0.14s ease-out; }
+    .stream-status { font-size: 11px; color: var(--muted); font-family: "JetBrains Mono", monospace; }
+
+    /* Mobile Touch Thumb-Walk Pad (Gap #7) */
+    .touch-pad {
+      display: none; position: absolute; left: 18px; bottom: 24px; z-index: 12;
+      width: 112px; height: 112px; border-radius: 50%;
+      background: rgba(20, 22, 26, 0.56); border: 1px solid rgba(240, 211, 150, 0.35);
+      backdrop-filter: blur(10px); touch-action: none;
+    }
+    .touch-knob {
+      position: absolute; left: 50%; top: 50%; width: 42px; height: 42px;
+      margin: -21px 0 0 -21px; border-radius: 50%;
+      background: rgba(240, 211, 150, 0.85); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    @media (pointer: coarse), (max-width: 760px) {
+      .touch-pad { display: block; }
+      .controls-bar { display: none; }
+      .top-right { top: auto; bottom: 18px; right: 14px; }
+      .bottom-dock { bottom: 82px; }
+      .floor-rail { right: 12px; }
+    }
+    body.hud-hidden .top-left, body.hud-hidden .top-right, body.hud-hidden .floor-rail, body.hud-hidden .bottom-dock, body.hud-hidden .drawer, body.hud-hidden .touch-pad {
       opacity: 0; pointer-events: none;
     }
   </style>
@@ -232,11 +265,23 @@
       <p style="font-size:11px;color:var(--muted);margin-top:8px;">Click any numbered pin to glide smoothly to that room.</p>
     </div>
 
+    <div class="touch-pad" id="touch-pad" aria-label="Touch walk stick">
+      <div class="touch-knob" id="touch-knob"></div>
+    </div>
+
+    <div id="stream-overlay">
+      <div class="badge-13" style="width:46px;height:46px;font-size:20px;">13</div>
+      <div class="stream-title">Nature Villa 13</div>
+      <div class="stream-bar-wrap"><div class="stream-bar-fill" id="stream-bar-fill"></div></div>
+      <div class="stream-status" id="stream-status">Streaming Pure-Mojo WASM…</div>
+    </div>
+
     <div id="error-banner"></div>
   </div>
 
-  <!-- Flint Engine v5 Thin WebGPU v37 Executor + WASM Math Bridge (zero Three.js!) -->
+  <!-- Flint Engine v5 Thin WebGPU v37 Executor + Progressive Streamer + WASM Math Bridge (zero Three.js!) -->
   <script src="/tools/sketch_wasm_math.js"></script>
+  <script src="/tools/sketch_stream.js"></script>
   <script src="/tools/sketch_meshlets.js"></script>
   <script src="/tools/sketch_megabuffer.js"></script>
   <script src="/tools/sketch_visbuffer.js"></script>
@@ -313,93 +358,255 @@
       return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
     }
 
-    async function boot() {
-      if (!navigator.gpu || typeof globalThis.createFlintWebGPURenderer !== "function") {
-        showError("WebGPU is required for Flint Nature Villa 13. Open in Chrome/Edge with WebGPU enabled.");
+    const streamOverlay = document.getElementById("stream-overlay");
+    const streamBarFill = document.getElementById("stream-bar-fill");
+    const streamStatus = document.getElementById("stream-status");
+
+    function updateStreamProgress(pct, label) {
+      if (streamBarFill) streamBarFill.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+      if (streamStatus && label) streamStatus.textContent = label;
+    }
+
+    function hideStreamOverlay() {
+      if (streamOverlay) streamOverlay.classList.add("done");
+    }
+
+    /**
+     * Zero-dependency Canvas2D Software Perspective Fallback (Gap #7):
+     * Drives the exact same 50 KiB Pure-Mojo `nature_villa.wasm` on Safari / non-WebGPU browsers!
+     */
+    function startCanvas2DFallback(W, statePtr, mem, wasmKb, loadMs, geometry, setupUiAndControls) {
+      const ctx2d = gpuCanvas.getContext("2d", { alpha: false, willReadFrequently: true });
+      if (!ctx2d) {
+        showError("Neither WebGPU nor 2D canvas is available in this browser.");
         return;
       }
-
-      // 1. Load & instantiate Pure-Mojo `nature_villa.wasm` (zero 67 MB asset download!)
-      const tLoad0 = performance.now();
-      const wasmResp = await fetch("./nature_villa.wasm");
-      if (!wasmResp.ok) throw new Error(`Failed to fetch nature_villa.wasm (${wasmResp.status})`);
-      const wasmBytes = await wasmResp.arrayBuffer();
-      const wasmKb = Math.round(wasmBytes.byteLength / 1024);
-      const { instance } = await WebAssembly.instantiate(wasmBytes, {
-        env: globalThis.flintWasmMathImports(),
-      });
-      const W = instance.exports;
-      const mem = W.memory;
-      const heapBase = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
-      const statePtr = ((heapBase + 63) & ~63) >>> 0;
-      const stateSize = W.flint_nv_state_size() >>> 0;
-      const needBytes = statePtr + stateSize + 65536;
-      if (mem.buffer.byteLength < needBytes) {
-        mem.grow(Math.ceil((needBytes - mem.buffer.byteLength) / 65536));
+      const buf = mem.buffer;
+      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
+      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
+      // Pre-extract lightweight architectural quad/tri facets for crisp 60fps painter's projection
+      const MESH_PALETTE = [
+        [182, 86, 56], [234, 229, 218], [148, 86, 44], [52, 56, 62],
+        [184, 176, 162], [74, 78, 84], [218, 208, 192], [146, 184, 198],
+        [98, 72, 52], [68, 114, 62], [108, 152, 74], [255, 224, 154], [192, 112, 72],
+      ];
+      const tris = [];
+      for (let mid = 0; mid < geometry.length; mid++) {
+        const src = geometry[mid].source;
+        const pos = src.positions, nrm = src.normals, idx = src.indices;
+        // Stride dense leaf cards cleanly for ultra-smooth software FPS
+        const stride = (mid === 9 || mid === 10) ? 12 : 3;
+        for (let t = 0; t + 2 < idx.length; t += stride) {
+          const i0 = idx[t] * 3, i1 = idx[t + 1] * 3, i2 = idx[t + 2] * 3;
+          tris.push({
+            mid,
+            x0: pos[i0], y0: pos[i0 + 1], z0: pos[i0 + 2],
+            x1: pos[i1], y1: pos[i1 + 1], z1: pos[i1 + 2],
+            x2: pos[i2], y2: pos[i2 + 1], z2: pos[i2 + 2],
+            nx: nrm[i0], ny: nrm[i0 + 1], nz: nrm[i0 + 2],
+          });
+        }
       }
-      W.flint_nv_init(statePtr);
+      const ctrl = setupUiAndControls(hudState);
+      hideStreamOverlay();
+      let prevNow = performance.now(), fpsSmooth = 60, frameCount = 0;
+      const projBuf = [];
 
-      // 2. Initialize Flint WebGPU v37 Renderer
+      globalThis.__FLINT_VILLA__ = {
+        goRoom: ctrl.goRoom,
+        setDusk: ctrl.setDusk,
+        setStyle: ctrl.setStyle,
+        getTelemetry: () => ({
+          engine: "Pure-Mojo-WASM32+Canvas2D-Fallback",
+          wasmKb, loadMs, totalTris: tris.length, frameCount, fps: fpsSmooth,
+          duskMix: hudState[5], room: ROOMS[ctrl.getActiveRoom()]?.name,
+        }),
+      };
+
+      function tick2D(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.9 + (1 / dt) * 0.1;
+        const inp = ctrl.sampleInput();
+        const rw = gpuCanvas.width, rh = gpuCanvas.height;
+        const aspect = rw / Math.max(1, rh);
+        W.flint_nv_step(statePtr, dt, inp.moveFwd, inp.moveRight, inp.sprint, inp.lookDx, inp.lookDy, inp.zoomDelta, aspect);
+        const dm = hudState[5];
+
+        // Sky gradient
+        const grad = ctx2d.createLinearGradient(0, 0, 0, rh);
+        grad.addColorStop(0, dm > 0.5 ? "#0b1228" : "#4478b5");
+        grad.addColorStop(0.65, dm > 0.5 ? "#382c42" : "#b8d2e8");
+        grad.addColorStop(1, dm > 0.5 ? "#1b1d24" : "#6c737c");
+        ctx2d.fillStyle = grad;
+        ctx2d.fillRect(0, 0, rw, rh);
+
+        const m = cameraBuf;
+        const hw = rw * 0.5, hh = rh * 0.5;
+        projBuf.length = 0;
+        for (let i = 0; i < tris.length; i++) {
+          const tr = tris[i];
+          const w0 = m[3] * tr.x0 + m[7] * tr.y0 + m[11] * tr.z0 + m[15];
+          const w1 = m[3] * tr.x1 + m[7] * tr.y1 + m[11] * tr.z1 + m[15];
+          const w2 = m[3] * tr.x2 + m[7] * tr.y2 + m[11] * tr.z2 + m[15];
+          if (w0 <= 0.25 || w1 <= 0.25 || w2 <= 0.25) continue;
+          const sx0 = hw + ((m[0] * tr.x0 + m[4] * tr.y0 + m[8] * tr.z0 + m[12]) / w0) * hw;
+          const sy0 = hh - ((m[1] * tr.x0 + m[5] * tr.y0 + m[9] * tr.z0 + m[13]) / w0) * hh;
+          const sx1 = hw + ((m[0] * tr.x1 + m[4] * tr.y1 + m[8] * tr.z1 + m[12]) / w1) * hw;
+          const sy1 = hh - ((m[1] * tr.x1 + m[5] * tr.y1 + m[9] * tr.z1 + m[13]) / w1) * hh;
+          const sx2 = hw + ((m[0] * tr.x2 + m[4] * tr.y2 + m[8] * tr.z2 + m[12]) / w2) * hw;
+          const sy2 = hh - ((m[1] * tr.x2 + m[5] * tr.y2 + m[9] * tr.z2 + m[13]) / w2) * hh;
+          const ndl = Math.max(0, tr.nx * -0.54 + tr.ny * 0.68 + tr.nz * 0.49);
+          const lit = (tr.mid === 11) ? 1.25 : ((0.42 + ndl * 0.68) * (1.0 - dm * 0.48));
+          projBuf.push({ z: (w0 + w1 + w2) * 0.333, sx0, sy0, sx1, sy1, sx2, sy2, mid: tr.mid, lit });
+        }
+        projBuf.sort((a, b) => b.z - a.z);
+        for (let i = 0; i < projBuf.length; i++) {
+          const p = projBuf[i];
+          const base = MESH_PALETTE[p.mid] || MESH_PALETTE[1];
+          const r = Math.min(255, Math.round(base[0] * p.lit));
+          const g = Math.min(255, Math.round(base[1] * p.lit));
+          const b = Math.min(255, Math.round(base[2] * p.lit));
+          ctx2d.fillStyle = p.mid === 7 ? `rgba(${r},${g},${b},0.35)` : `rgb(${r},${g},${b})`;
+          ctx2d.beginPath();
+          ctx2d.moveTo(p.sx0, p.sy0);
+          ctx2d.lineTo(p.sx1, p.sy1);
+          ctx2d.lineTo(p.sx2, p.sy2);
+          ctx2d.closePath();
+          ctx2d.fill();
+        }
+        if ((frameCount & 7) === 0) {
+          enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · CANVAS2D FALLBACK · ${Math.round(fpsSmooth)} FPS`;
+          ctrl.syncTick();
+        }
+        frameCount++;
+        requestAnimationFrame(tick2D);
+      }
+      requestAnimationFrame(tick2D);
+    }
+
+    async function boot() {
+      const tLoad0 = performance.now();
+      const force2D = params.get("fallback") === "2d";
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       let viewW = window.innerWidth || 1280;
       let viewH = window.innerHeight || 720;
       gpuCanvas.width = Math.round(viewW * dpr);
       gpuCanvas.height = Math.round(viewH * dpr);
 
-      const renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
-        preferredBackend: "webgpu",
-        profile: true,
-        shadowCache: false,
-      });
-      if (!renderer) {
-        showError("Flint WebGPU renderer failed to initialize.");
-        return;
-      }
-
-      // 3. Synthesize & upload all 18 procedural 256x256 PBR textures (6 materials x Albedo/Normal/ORM) in Mojo!
-      const buf = mem.buffer;
-      const texPtr = W.flint_nv_tex_ptr(statePtr) >>> 0;
-      // Texture slots 1..18 (slot 0 is reserved by renderer)
-      for (let tid = 0; tid < 18; tid++) {
-        const dim = W.flint_nv_gen_texture(statePtr, tid);
-        const rgba = new Uint8Array(buf, texPtr, dim * dim * 4).slice();
-        renderer.uploadTexture(tid + 1, dim, dim, rgba);
-      }
-
-      // 4. Generate & upload all 13 architectural 3D meshes directly from Pure-Mojo WASM!
-      const stPosPtr = W.flint_nv_static_pos_ptr(statePtr) >>> 0;
-      const stNormPtr = W.flint_nv_static_norm_ptr(statePtr) >>> 0;
-      const stUvPtr = W.flint_nv_static_uv_ptr(statePtr) >>> 0;
-      const stIdxPtr = W.flint_nv_static_idx_ptr(statePtr) >>> 0;
+      // 1. Progressive Priority Stream Loader (Gap #5): Tier 0 WASM + GPU -> Tier 1 PBR+GI Textures -> Tier 2 3D Geometry!
+      let wasmBytesLen = 0;
+      let W = null, mem = null, statePtr = 0, renderer = null;
       const geometry = [];
       let totalTris = 0;
-      for (let mid = 0; mid < 13; mid++) {
-        const vCount = W.flint_nv_build_mesh(statePtr, mid);
-        const iCount = W.flint_nv_static_idx_count(statePtr);
-        totalTris += Math.floor(iCount / 3);
-        const m = {
-          source: {
-            positions: new Float32Array(buf, stPosPtr, vCount * 3).slice(),
-            normals: new Float32Array(buf, stNormPtr, vCount * 3).slice(),
-            uvs: new Float32Array(buf, stUvPtr, vCount * 2).slice(),
-            indices: new Uint32Array(buf, stIdxPtr, iCount).slice(),
-          },
-          topologyRevision: 1,
-          uploadRevision: 1,
-        };
-        geometry.push(m);
-        renderer.uploadMesh(mid, m);
-      }
+
+      const stream = new globalThis.FlintStreamLoader({
+        concurrency: 2,
+        onProgress: ({ percent, label }) => updateStreamProgress(percent, label),
+      });
+
+      stream.add({
+        id: "wasm-core",
+        label: "Streaming Pure-Mojo WASM core…",
+        priority: 0,
+        weight: 3,
+        run: async () => {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./nature_villa.wasm", {
+            env: globalThis.flintWasmMathImports(),
+          });
+          wasmBytesLen = loaded.byteLength || 51800;
+          W = loaded.instance.exports;
+          mem = W.memory;
+          const heapBase = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
+          statePtr = ((heapBase + 63) & ~63) >>> 0;
+          const stateSize = W.flint_nv_state_size() >>> 0;
+          const needBytes = statePtr + stateSize + 65536;
+          if (mem.buffer.byteLength < needBytes) {
+            mem.grow(Math.ceil((needBytes - mem.buffer.byteLength) / 65536));
+          }
+          W.flint_nv_init(statePtr);
+          return true;
+        },
+      });
+
+      stream.add({
+        id: "webgpu-init",
+        label: "Initializing Flint WebGPU v37 (GTAO + Alpha Shadows)…",
+        priority: 0,
+        weight: 2,
+        run: async () => {
+          if (!force2D && navigator.gpu && typeof globalThis.createFlintWebGPURenderer === "function") {
+            try {
+              renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
+                preferredBackend: "webgpu",
+                profile: true,
+                shadowCache: false,
+              });
+            } catch (_e) {
+              renderer = null;
+            }
+          }
+          return Boolean(renderer);
+        },
+      });
+
+      stream.add({
+        id: "pbr-textures-gi",
+        label: "Synthesizing 18 PBR maps + UV1 GI Lightmap in Mojo…",
+        priority: 1,
+        weight: 3,
+        run: async () => {
+          if (!renderer) return false;
+          const buf = mem.buffer;
+          const texPtr = W.flint_nv_tex_ptr(statePtr) >>> 0;
+          // Slots 1..18 = 6 PBR material sets (Brick/Timber/Stucco/Stone/Asphalt/Botanical Leaf Cards); Slot 19 = UV1 Baked GI Lightmap!
+          for (let tid = 0; tid < 19; tid++) {
+            const dim = W.flint_nv_gen_texture(statePtr, tid);
+            const rgba = new Uint8Array(buf, texPtr, dim * dim * 4).slice();
+            renderer.uploadTexture(tid + 1, dim, dim, rgba);
+          }
+          return true;
+        },
+      });
+
+      stream.add({
+        id: "villa-geometry",
+        label: "Building 3-story villa & botanical leaf cards in Mojo…",
+        priority: 2,
+        weight: 3,
+        run: async () => {
+          const buf = mem.buffer;
+          const stPosPtr = W.flint_nv_static_pos_ptr(statePtr) >>> 0;
+          const stNormPtr = W.flint_nv_static_norm_ptr(statePtr) >>> 0;
+          const stUvPtr = W.flint_nv_static_uv_ptr(statePtr) >>> 0;
+          const stUv1Ptr = typeof W.flint_nv_static_uv1_ptr === "function" ? (W.flint_nv_static_uv1_ptr(statePtr) >>> 0) : 0;
+          const stIdxPtr = W.flint_nv_static_idx_ptr(statePtr) >>> 0;
+          for (let mid = 0; mid < 13; mid++) {
+            const vCount = W.flint_nv_build_mesh(statePtr, mid);
+            const iCount = W.flint_nv_static_idx_count(statePtr);
+            totalTris += Math.floor(iCount / 3);
+            const source = {
+              positions: new Float32Array(buf, stPosPtr, vCount * 3).slice(),
+              normals: new Float32Array(buf, stNormPtr, vCount * 3).slice(),
+              uvs: new Float32Array(buf, stUvPtr, vCount * 2).slice(),
+              indices: new Uint32Array(buf, stIdxPtr, iCount).slice(),
+            };
+            if (stUv1Ptr) {
+              source.uvs1 = new Float32Array(buf, stUv1Ptr, vCount * 2).slice();
+            }
+            const m = { source, topologyRevision: 1, uploadRevision: 1 };
+            geometry.push(m);
+            if (renderer) renderer.uploadMesh(mid, m);
+          }
+          return totalTris;
+        },
+      });
+
+      await stream.runAll();
+      const wasmKb = Math.round(wasmBytesLen / 1024);
       const loadMs = Math.round(performance.now() - tLoad0);
 
-      // 5. Bind zero-copy views for Mojo's camera, 28 clustered dusk lights & HUD state
-      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
-      const viewProjView = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 16);
-      const lightRows = new Float32Array(buf, W.flint_nv_lights_ptr(statePtr) >>> 0, 28 * 16);
-      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
-      const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-
-      // Apply optional query params (?room=3&dusk=1&style=1) for instant deep-links / verification!
+      // Shared UI + Desktop + Mobile Touch Controls binder (used by both WebGPU & Canvas2D fallback!)
       let activeStyle = Math.max(0, Math.min(3, parseInt(params.get("style") || "0", 10) || 0));
       let isDusk = params.get("dusk") === "1";
       let activeRoom = Math.max(0, Math.min(ROOMS.length - 1, parseInt(params.get("room") || "0", 10) || 0));
@@ -407,183 +614,254 @@
       W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 1);
       if (activeRoom > 0) W.flint_nv_walk_to(statePtr, activeRoom, 1);
 
-      // 6. Populate Interactive Luxury UI (Walk to, Styles, Cutaway Floor Plan)
-      const roomListEl = document.getElementById("room-list");
-      const styleListEl = document.getElementById("style-list");
-      const planSvg = document.getElementById("plan-svg");
-      const drawers = {
-        walkto: document.getElementById("drawer-walkto"),
-        styles: document.getElementById("drawer-styles"),
-        plan: document.getElementById("drawer-plan"),
-      };
-      function toggleDrawer(name) {
-        for (const [k, el] of Object.entries(drawers)) {
-          if (k === name) el.classList.toggle("open");
-          else el.classList.remove("open");
+      function setupUiAndControls(hudStateRef) {
+        const roomListEl = document.getElementById("room-list");
+        const styleListEl = document.getElementById("style-list");
+        const planSvg = document.getElementById("plan-svg");
+        const drawers = {
+          walkto: document.getElementById("drawer-walkto"),
+          styles: document.getElementById("drawer-styles"),
+          plan: document.getElementById("drawer-plan"),
+        };
+        function toggleDrawer(name) {
+          for (const [k, el] of Object.entries(drawers)) {
+            if (k === name) el.classList.toggle("open");
+            else el.classList.remove("open");
+          }
         }
-      }
-      document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => toggleDrawer("")));
+        document.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => toggleDrawer("")));
 
-      function goRoom(rid, instant = false) {
-        activeRoom = rid;
-        W.flint_nv_walk_to(statePtr, rid, instant ? 1 : 0);
-        syncUiState();
-      }
-
-      function setDusk(on) {
-        isDusk = Boolean(on);
-        W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 0);
+        function goRoom(rid, instant = false) {
+          activeRoom = rid;
+          W.flint_nv_walk_to(statePtr, rid, instant ? 1 : 0);
+          syncUiState();
+        }
+        function setDusk(on) {
+          isDusk = Boolean(on);
+          W.flint_nv_set_dusk(statePtr, isDusk ? 1.0 : 0.0, 0);
+          duskBtn.classList.toggle("active", isDusk);
+          duskBtn.textContent = isDusk ? "☀" : "☾";
+        }
+        function setStyle(sid) {
+          activeStyle = sid % STYLES.length;
+          W.flint_nv_set_style(statePtr, activeStyle);
+          renderStylesUi();
+        }
+        function renderRoomsUi() {
+          roomListEl.innerHTML = "";
+          for (const r of ROOMS) {
+            const b = document.createElement("button");
+            b.className = "room-item" + (r.id === activeRoom ? " active" : "");
+            b.innerHTML = `<span>${FLOOR_NAMES[r.floor]}</span><strong>${r.name}</strong>`;
+            b.addEventListener("click", () => { goRoom(r.id, false); toggleDrawer(""); });
+            roomListEl.appendChild(b);
+          }
+        }
+        function renderStylesUi() {
+          styleListEl.innerHTML = "";
+          for (const s of STYLES) {
+            const b = document.createElement("button");
+            b.className = "style-card" + (s.id === activeStyle ? " active" : "");
+            b.innerHTML = `
+              <div style="text-align:left">
+                <div style="font-size:13px;font-weight:600">${s.name}</div>
+                <div style="font-size:10px;color:var(--muted);margin-top:2px">${s.desc}</div>
+              </div>
+              <div class="swatches">${s.swatches.map((c) => `<span class="swatch" style="background:${c}"></span>`).join("")}</div>
+            `;
+            b.addEventListener("click", () => setStyle(s.id));
+            styleListEl.appendChild(b);
+          }
+        }
+        function renderPlanSvg() {
+          const svgNS = "http://www.w3.org/2000/svg";
+          planSvg.innerHTML = `
+            <rect x="-10" y="-5.5" width="20" height="14" fill="rgba(255,245,225,0.04)" stroke="rgba(240,211,150,0.3)" stroke-width="0.16" rx="0.4"/>
+            <rect x="-5.2" y="-5.2" width="10.4" height="10.4" fill="rgba(184,88,56,0.14)" stroke="rgba(240,211,150,0.65)" stroke-width="0.22"/>
+            <line x1="1.85" y1="-4.0" x2="1.85" y2="0.8" stroke="rgba(240,211,150,0.45)" stroke-width="0.18"/>
+            <line x1="-9.4" y1="7.65" x2="-0.5" y2="7.65" stroke="rgba(240,211,150,0.55)" stroke-width="0.24"/>
+            <rect x="-11" y="9.5" width="22" height="8" fill="rgba(120,130,145,0.12)" stroke="none"/>
+            <text x="0" y="14.5" fill="rgba(240,211,150,0.45)" font-size="1.2" text-anchor="middle" font-family="Georgia,serif">STREET</text>
+            <circle id="plan-player" cx="0" cy="16" r="0.65" fill="#52f2ff" stroke="#ffffff" stroke-width="0.2"/>
+          `;
+          for (const r of ROOMS) {
+            const g = document.createElementNS(svgNS, "g");
+            g.setAttribute("class", "plan-pin");
+            g.setAttribute("transform", `translate(${r.x}, ${r.z})`);
+            g.innerHTML = `<circle r="1.05"/><text>${r.id + 1}</text><title>${r.name}</title>`;
+            g.addEventListener("click", () => { goRoom(r.id, false); });
+            planSvg.appendChild(g);
+          }
+        }
+        function syncUiState() {
+          const fl = Math.round(hudStateRef[7] || 0);
+          const rm = ROOMS[activeRoom] || ROOMS[0];
+          locKicker.textContent = `${FLOOR_NAMES[fl]} · ${hudStateRef[9] > 0.5 ? "WALKING" : "FREE WALK"}`;
+          locTitle.textContent = rm.name;
+          walkInsideBtn.classList.toggle("hidden", fl !== 0);
+          document.querySelectorAll(".floor-btn").forEach((b) => {
+            b.classList.toggle("active", parseInt(b.dataset.floor, 10) === fl);
+          });
+          renderRoomsUi();
+        }
+        renderRoomsUi();
+        renderStylesUi();
+        renderPlanSvg();
         duskBtn.classList.toggle("active", isDusk);
         duskBtn.textContent = isDusk ? "☀" : "☾";
-      }
 
-      function setStyle(sid) {
-        activeStyle = sid % STYLES.length;
-        W.flint_nv_set_style(statePtr, activeStyle);
-        renderStylesUi();
-      }
-
-      function renderRoomsUi() {
-        roomListEl.innerHTML = "";
-        for (const r of ROOMS) {
-          const b = document.createElement("button");
-          b.className = "room-item" + (r.id === activeRoom ? " active" : "");
-          b.innerHTML = `<span>${FLOOR_NAMES[r.floor]}</span><strong>${r.name}</strong>`;
-          b.addEventListener("click", () => { goRoom(r.id, false); toggleDrawer(""); });
-          roomListEl.appendChild(b);
-        }
-      }
-
-      function renderStylesUi() {
-        styleListEl.innerHTML = "";
-        for (const s of STYLES) {
-          const b = document.createElement("button");
-          b.className = "style-card" + (s.id === activeStyle ? " active" : "");
-          b.innerHTML = `
-            <div style="text-align:left">
-              <div style="font-size:13px;font-weight:600">${s.name}</div>
-              <div style="font-size:10px;color:var(--muted);margin-top:2px">${s.desc}</div>
-            </div>
-            <div class="swatches">${s.swatches.map((c) => `<span class="swatch" style="background:${c}"></span>`).join("")}</div>
-          `;
-          b.addEventListener("click", () => setStyle(s.id));
-          styleListEl.appendChild(b);
-        }
-      }
-
-      function renderPlanSvg() {
-        // Architectural cutaway blueprint + clickable room pins + live player marker
-        const svgNS = "http://www.w3.org/2000/svg";
-        planSvg.innerHTML = `
-          <rect x="-10" y="-5.5" width="20" height="14" fill="rgba(255,245,225,0.04)" stroke="rgba(240,211,150,0.3)" stroke-width="0.16" rx="0.4"/>
-          <rect x="-5.2" y="-5.2" width="10.4" height="10.4" fill="rgba(184,88,56,0.14)" stroke="rgba(240,211,150,0.65)" stroke-width="0.22"/>
-          <line x1="1.85" y1="-4.0" x2="1.85" y2="0.8" stroke="rgba(240,211,150,0.45)" stroke-width="0.18"/>
-          <line x1="-9.4" y1="7.65" x2="-0.5" y2="7.65" stroke="rgba(240,211,150,0.55)" stroke-width="0.24"/>
-          <rect x="-11" y="9.5" width="22" height="8" fill="rgba(120,130,145,0.12)" stroke="none"/>
-          <text x="0" y="14.5" fill="rgba(240,211,150,0.45)" font-size="1.2" text-anchor="middle" font-family="Georgia,serif">STREET</text>
-          <circle id="plan-player" cx="0" cy="16" r="0.65" fill="#52f2ff" stroke="#ffffff" stroke-width="0.2"/>
-        `;
-        for (const r of ROOMS) {
-          const g = document.createElementNS(svgNS, "g");
-          g.setAttribute("class", "plan-pin");
-          g.setAttribute("transform", `translate(${r.x}, ${r.z})`);
-          g.innerHTML = `<circle r="1.05"/><text>${r.id + 1}</text><title>${r.name}</title>`;
-          g.addEventListener("click", () => { goRoom(r.id, false); });
-          planSvg.appendChild(g);
-        }
-      }
-
-      function syncUiState() {
-        const fl = Math.round(hudState[7] || 0);
-        const rm = ROOMS[activeRoom] || ROOMS[0];
-        locKicker.textContent = `${FLOOR_NAMES[fl]} · ${hudState[9] > 0.5 ? "WALKING" : "FREE WALK"}`;
-        locTitle.textContent = rm.name;
-        walkInsideBtn.classList.toggle("hidden", fl !== 0);
+        document.getElementById("btn-home").addEventListener("click", () => goRoom(0, false));
+        document.getElementById("btn-walk-inside").addEventListener("click", () => goRoom(3, false));
+        document.getElementById("btn-walkto").addEventListener("click", () => toggleDrawer("walkto"));
+        document.getElementById("btn-styles").addEventListener("click", () => toggleDrawer("styles"));
+        document.getElementById("btn-plan").addEventListener("click", () => toggleDrawer("plan"));
+        document.getElementById("btn-gallery").addEventListener("click", () => goRoom((activeRoom + 1) % ROOMS.length, false));
+        duskBtn.addEventListener("click", () => setDusk(!isDusk));
         document.querySelectorAll(".floor-btn").forEach((b) => {
-          b.classList.toggle("active", parseInt(b.dataset.floor, 10) === fl);
+          b.addEventListener("click", () => goRoom(FLOOR_DEFAULT_ROOM[parseInt(b.dataset.floor, 10)] || 0, false));
         });
-        renderRoomsUi();
+
+        const keys = new Set();
+        let dragging = false, lastX = 0, lastY = 0;
+        let lookDx = 0, lookDy = 0, zoomDelta = 0;
+        let touchFwd = 0, touchRight = 0;
+        let touchLookId = null, touchLastX = 0, touchLastY = 0, pinchDist = 0;
+
+        window.addEventListener("keydown", (e) => {
+          const k = e.code;
+          keys.add(k);
+          if (k === "KeyN") setDusk(!isDusk);
+          if (k === "KeyT") toggleDrawer("styles");
+          if (k === "KeyM") toggleDrawer("walkto");
+          if (k === "KeyP") toggleDrawer("plan");
+          if (k === "KeyG") goRoom((activeRoom + 1) % ROOMS.length, false);
+          if (k === "KeyH") document.body.classList.toggle("hud-hidden");
+          if (k === "KeyL" && gpuCanvas.requestPointerLock) {
+            try { gpuCanvas.requestPointerLock(); } catch {}
+          }
+        });
+        window.addEventListener("keyup", (e) => keys.delete(e.code));
+        gpuCanvas.addEventListener("mousedown", (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+        window.addEventListener("mouseup", () => { dragging = false; });
+        window.addEventListener("mousemove", (e) => {
+          if (document.pointerLockElement === gpuCanvas) {
+            lookDx -= e.movementX * 0.0026; lookDy -= e.movementY * 0.0022;
+          } else if (dragging) {
+            lookDx -= (e.clientX - lastX) * 0.0034; lookDy -= (e.clientY - lastY) * 0.0028;
+            lastX = e.clientX; lastY = e.clientY;
+          }
+        });
+        gpuCanvas.addEventListener("wheel", (e) => { zoomDelta += Math.sign(e.deltaY); }, { passive: true });
+
+        // Mobile Touch Look-Drag + 2-Finger Pinch-Zoom (Gap #7)
+        gpuCanvas.addEventListener("touchstart", (e) => {
+          if (e.touches.length === 1) {
+            const t = e.touches[0];
+            touchLookId = t.identifier; touchLastX = t.clientX; touchLastY = t.clientY;
+          } else if (e.touches.length === 2) {
+            touchLookId = null;
+            const dx = e.touches[0].clientX - e.touches[1].clientX;
+            const dy = e.touches[0].clientY - e.touches[1].clientY;
+            pinchDist = Math.hypot(dx, dy);
+          }
+        }, { passive: true });
+        gpuCanvas.addEventListener("touchmove", (e) => {
+          if (e.touches.length === 1 && touchLookId !== null) {
+            const t = e.touches[0];
+            lookDx -= (t.clientX - touchLastX) * 0.0042;
+            lookDy -= (t.clientY - touchLastY) * 0.0036;
+            touchLastX = t.clientX; touchLastY = t.clientY;
+          } else if (e.touches.length === 2) {
+            const dx = e.touches[0].clientX - e.touches[1].clientX;
+            const dy = e.touches[0].clientY - e.touches[1].clientY;
+            const d = Math.hypot(dx, dy);
+            if (pinchDist > 0) zoomDelta += (pinchDist - d) * 0.035;
+            pinchDist = d;
+          }
+        }, { passive: true });
+        gpuCanvas.addEventListener("touchend", () => { touchLookId = null; pinchDist = 0; }, { passive: true });
+
+        // On-Screen Mobile Thumb Walk Pad
+        const touchPad = document.getElementById("touch-pad");
+        const touchKnob = document.getElementById("touch-knob");
+        if (touchPad && touchKnob) {
+          let padActive = false;
+          const updatePad = (clientX, clientY) => {
+            const r = touchPad.getBoundingClientRect();
+            const cx = r.left + r.width * 0.5, cy = r.top + r.height * 0.5;
+            const maxR = r.width * 0.36;
+            let dx = clientX - cx, dy = clientY - cy;
+            const dist = Math.hypot(dx, dy);
+            if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+            touchKnob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+            touchRight = dx / maxR;
+            touchFwd = -dy / maxR;
+          };
+          touchPad.addEventListener("touchstart", (e) => { e.stopPropagation(); padActive = true; updatePad(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+          touchPad.addEventListener("touchmove", (e) => { if (!padActive) return; e.stopPropagation(); updatePad(e.touches[0].clientX, e.touches[0].clientY); }, { passive: true });
+          touchPad.addEventListener("touchend", () => { padActive = false; touchFwd = 0; touchRight = 0; touchKnob.style.transform = "translate(0px, 0px)"; }, { passive: true });
+        }
+
+        window.addEventListener("resize", () => {
+          viewW = window.innerWidth || 1280;
+          viewH = window.innerHeight || 720;
+          const cdpr = Math.min(2, window.devicePixelRatio || 1);
+          gpuCanvas.width = Math.round(viewW * cdpr);
+          gpuCanvas.height = Math.round(viewH * cdpr);
+        });
+
+        return {
+          goRoom, setDusk, setStyle,
+          getActiveRoom: () => activeRoom,
+          sampleInput: () => {
+            const kFwd = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
+            const kRight = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
+            const out = {
+              moveFwd: Math.max(-1, Math.min(1, kFwd + touchFwd)),
+              moveRight: Math.max(-1, Math.min(1, kRight + touchRight)),
+              sprint: (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? 1 : 0,
+              lookDx, lookDy, zoomDelta,
+            };
+            lookDx = 0; lookDy = 0; zoomDelta = 0;
+            return out;
+          },
+          syncTick: () => {
+            const pp = document.getElementById("plan-player");
+            if (pp) { pp.setAttribute("cx", hudStateRef[0].toFixed(2)); pp.setAttribute("cy", hudStateRef[2].toFixed(2)); }
+            syncUiState();
+          },
+        };
       }
 
-      renderRoomsUi();
-      renderStylesUi();
-      renderPlanSvg();
-      duskBtn.classList.toggle("active", isDusk);
-      duskBtn.textContent = isDusk ? "☀" : "☾";
+      // Automatic non-WebGPU Canvas2D software fallback (Gap #7)!
+      if (!renderer) {
+        startCanvas2DFallback(W, statePtr, mem, wasmKb, loadMs, geometry, setupUiAndControls);
+        return;
+      }
 
-      document.getElementById("btn-home").addEventListener("click", () => goRoom(0, false));
-      document.getElementById("btn-walk-inside").addEventListener("click", () => goRoom(3, false));
-      document.getElementById("btn-walkto").addEventListener("click", () => toggleDrawer("walkto"));
-      document.getElementById("btn-styles").addEventListener("click", () => toggleDrawer("styles"));
-      document.getElementById("btn-plan").addEventListener("click", () => toggleDrawer("plan"));
-      document.getElementById("btn-gallery").addEventListener("click", () => {
-        goRoom((activeRoom + 1) % ROOMS.length, false);
-      });
-      duskBtn.addEventListener("click", () => setDusk(!isDusk));
-      document.querySelectorAll(".floor-btn").forEach((b) => {
-        b.addEventListener("click", () => {
-          const fl = parseInt(b.dataset.floor, 10);
-          goRoom(FLOOR_DEFAULT_ROOM[fl] || 0, false);
-        });
-      });
-
-      // 7. Interactive Free-Walk Controls (WASD/Arrows + Drag/Pointer-Lock + Wheel Zoom)
-      const keys = new Set();
-      let dragging = false, lastX = 0, lastY = 0;
-      let lookDx = 0, lookDy = 0, zoomDelta = 0;
-
-      window.addEventListener("keydown", (e) => {
-        const k = e.code;
-        keys.add(k);
-        if (k === "KeyN") setDusk(!isDusk);
-        if (k === "KeyT") toggleDrawer("styles");
-        if (k === "KeyM") toggleDrawer("walkto");
-        if (k === "KeyP") toggleDrawer("plan");
-        if (k === "KeyG") goRoom((activeRoom + 1) % ROOMS.length, false);
-        if (k === "KeyH") document.body.classList.toggle("hud-hidden");
-        if (k === "KeyL" && gpuCanvas.requestPointerLock) {
-          try { gpuCanvas.requestPointerLock(); } catch {}
-        }
-      });
-      window.addEventListener("keyup", (e) => keys.delete(e.code));
-
-      gpuCanvas.addEventListener("mousedown", (e) => {
-        dragging = true; lastX = e.clientX; lastY = e.clientY;
-      });
-      window.addEventListener("mouseup", () => { dragging = false; });
-      window.addEventListener("mousemove", (e) => {
-        if (document.pointerLockElement === gpuCanvas) {
-          lookDx -= e.movementX * 0.0026;
-          lookDy -= e.movementY * 0.0022;
-        } else if (dragging) {
-          lookDx -= (e.clientX - lastX) * 0.0034;
-          lookDy -= (e.clientY - lastY) * 0.0028;
-          lastX = e.clientX; lastY = e.clientY;
-        }
-      });
-      gpuCanvas.addEventListener("wheel", (e) => {
-        zoomDelta += Math.sign(e.deltaY);
-      }, { passive: true });
-      window.addEventListener("resize", () => {
-        viewW = window.innerWidth || 1280;
-        viewH = window.innerHeight || 720;
-        const cdpr = Math.min(2, window.devicePixelRatio || 1);
-        gpuCanvas.width = Math.round(viewW * cdpr);
-        gpuCanvas.height = Math.round(viewH * cdpr);
-      });
+      // 5. Bind zero-copy views for Mojo's camera, 28 clustered dusk lights & HUD state
+      const buf = mem.buffer;
+      const cameraBuf = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 32);
+      const viewProjView = new Float32Array(buf, W.flint_nv_camera_ptr(statePtr) >>> 0, 16);
+      const lightRows = new Float32Array(buf, W.flint_nv_lights_ptr(statePtr) >>> 0, 28 * 16);
+      const hudState = new Float32Array(buf, W.flint_nv_hud_ptr(statePtr) >>> 0, 16);
+      const identityMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const ctrl = setupUiAndControls(hudState);
+      hideStreamOverlay();
 
       let prevNow = performance.now();
       let fpsSmooth = 60.0;
       let frameCount = 0;
+      const gtaoEnabled = params.get("gtao") !== "0";
 
       globalThis.__FLINT_VILLA__ = {
-        goRoom,
-        setDusk,
-        setStyle,
+        goRoom: ctrl.goRoom,
+        setDusk: ctrl.setDusk,
+        setStyle: ctrl.setStyle,
         getTelemetry: () => {
           const st = renderer.getStats?.() || {};
           return {
-            engine: "Pure-Mojo-WASM32+WebGPU",
+            engine: "Pure-Mojo-WASM32+WebGPU-ArchViz",
             wasmKb,
             loadMs,
             totalTris,
@@ -591,6 +869,8 @@
             fps: fpsSmooth,
             gpuFrameMs: st.gpuFrameMs,
             cpuSubmitMs: st.cpuSubmitMs,
+            gtao: gtaoEnabled,
+            alphaCutoutShadows: Boolean(renderer.capabilities?.alphaCutoutShadows),
             duskMix: hudState[5],
             style: STYLES[activeStyle].name,
             room: ROOMS[activeRoom]?.name,
@@ -603,24 +883,22 @@
         prevNow = now;
         fpsSmooth = fpsSmooth * 0.92 + (1.0 / dt) * 0.08;
 
-        const moveFwd = (keys.has("KeyW") || keys.has("ArrowUp") ? 1 : 0) - (keys.has("KeyS") || keys.has("ArrowDown") ? 1 : 0);
-        const moveRight = (keys.has("KeyD") || keys.has("ArrowRight") ? 1 : 0) - (keys.has("KeyA") || keys.has("ArrowLeft") ? 1 : 0);
-        const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? 1 : 0;
-
+        const inp = ctrl.sampleInput();
         const rw = gpuCanvas.width;
         const rh = gpuCanvas.height;
         const aspect = rw / Math.max(1, rh);
 
-        W.flint_nv_step(statePtr, dt, moveFwd, moveRight, sprint, lookDx, lookDy, zoomDelta, aspect);
-        lookDx = 0; lookDy = 0; zoomDelta = 0;
+        W.flint_nv_step(statePtr, dt, inp.moveFwd, inp.moveRight, inp.sprint, inp.lookDx, inp.lookDy, inp.zoomDelta, aspect);
 
         const dm = hudState[5]; // 0=Daylight, 1=Dusk
         const stStyle = STYLES[activeStyle];
 
-        // Dynamic Daylight <-> Dusk atmospheric lighting & AgX exposure grading
+        // Dynamic Daylight <-> Dusk atmospheric lighting, Half-Res Compute GTAO & AgX exposure grading!
         renderer.setStylizedPost({
-          exposure: 2.35 - dm * 0.35,
+          exposure: 2.30 - dm * 0.34,
           bloomStrength: 0.14 + dm * 0.32,
+          gtaoStrength: gtaoEnabled ? (0.54 - dm * 0.12) : 0.0,
+          gtaoRadius: 15.0,
           lutStrength: 0.0,
           inkStrength: 0.0,
           kuwaharaStrength: 0.0,
@@ -632,26 +910,28 @@
         const skyPacked = [packSkyRgbU32(skyZenith), packSkyRgbU32(skyHorizon)];
         const sunDir = lerp3([-0.54, 0.68, 0.49], [-0.72, 0.18, -0.66], dm);
         const sunCol = lerp3([1.85, 1.68, 1.44], [0.22, 0.16, 0.24], dm);
-        const envVal = [1.05 - dm * 0.72, 1.00 - dm * 0.48];
+        const envVal = [0.96 - dm * 0.66, 0.96 - dm * 0.44];
         const emBoost = 0.45 + dm * 5.6;
+        const giStrength = 0.34 - dm * 0.22; // UV1 Baked GI bounce (stronger in daylight, subtle warm glow at dusk!)
 
-        // 13 architectural draws bound to Mojo-synthesized Albedo + Normal + ORM textures!
-        // Texture slots: Brick=1..3, Timber=4..6, Stucco=7..9, Stone=10..12, Asphalt=13..15, Foliage=16..18
+        // 13 architectural draws bound to Mojo-synthesized Albedo+Normal+ORM + Slot 19 UV1 Baked GI Lightmap!
+        // Texture slots: Brick=1..3, Timber=4..6, Stucco=7..9, Stone=10..12, Asphalt=13..15, Foliage=16..18, GI=19
         const draws = [
-          { id: 0,  handle: 1,  matrix: identityMat, color: stStyle.brick,  surface: [0.85, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [1, 2, 3, 0], doubleSided: false },
-          { id: 1,  handle: 2,  matrix: identityMat, color: stStyle.stucco, surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [7, 8, 9, 0], doubleSided: false },
-          { id: 2,  handle: 3,  matrix: identityMat, color: stStyle.timber, surface: [0.58, 0.0, 1.0, 0.0], coat: [0.22, 0.25], emission: [0,0,0], maps: [4, 5, 6, 0], doubleSided: false },
+          { id: 0,  handle: 1,  matrix: identityMat, color: stStyle.brick,  surface: [0.85, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [1, 2, 3, 19], lightmapIntensity: giStrength, uvMask: 8, doubleSided: false },
+          { id: 1,  handle: 2,  matrix: identityMat, color: stStyle.stucco, surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [7, 8, 9, 19], lightmapIntensity: giStrength * 1.12, uvMask: 8, doubleSided: false },
+          { id: 2,  handle: 3,  matrix: identityMat, color: stStyle.timber, surface: [0.58, 0.0, 1.0, 0.0], coat: [0.22, 0.25], emission: [0,0,0], maps: [4, 5, 6, 19], lightmapIntensity: giStrength * 0.90, uvMask: 8, doubleSided: false },
           { id: 3,  handle: 4,  matrix: identityMat, color: stStyle.steel,  surface: [0.34, 0.78, 1.0, 0.0], coat: [0.25, 0.2], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
-          { id: 4,  handle: 5,  matrix: identityMat, color: stStyle.stone,  surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [10, 11, 12, 0], doubleSided: false },
+          { id: 4,  handle: 5,  matrix: identityMat, color: stStyle.stone,  surface: [0.88, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [10, 11, 12, 19], lightmapIntensity: giStrength, uvMask: 8, doubleSided: false },
           { id: 5,  handle: 6,  matrix: identityMat, color: [1.0, 1.0, 1.0], surface: [0.85, 0.0, 1.0, 0.0], coat: [0.05, 0.4], emission: [0,0,0], maps: [13, 14, 15, 0], doubleSided: false },
-          { id: 6,  handle: 7,  matrix: identityMat, color: stStyle.fabric, surface: [0.92, 0.0, 1.0, 0.0], coat: [0.0, 0.3], emission: [0,0,0], maps: [7, 8, 9, 0], doubleSided: false },
+          { id: 6,  handle: 7,  matrix: identityMat, color: stStyle.fabric, surface: [0.92, 0.0, 1.0, 0.35], coat: [0.0, 0.3], emission: [0,0,0], maps: [7, 8, 9, 19], lightmapIntensity: giStrength * 1.15, translucency: 0.35, uvMask: 8, doubleSided: false },
           { id: 8,  handle: 8,  matrix: identityMat, color: [0.32, 0.24, 0.18], surface: [0.92, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [4, 5, 6, 0], doubleSided: false },
-          { id: 9,  handle: 9,  matrix: identityMat, color: [0.76, 0.86, 0.72], surface: [0.74, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], doubleSided: false },
-          { id: 10, handle: 10, matrix: identityMat, color: [1.12, 1.24, 0.88], surface: [0.68, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], doubleSided: false },
+          // Alpha-Cutout Botanical Leaf-Card Foliage & Cascading Vines (casts dappled shadows + backlit solar scatter!)
+          { id: 9,  handle: 9,  matrix: identityMat, color: [0.76, 0.88, 0.70], surface: [0.70, 0.0, 1.0, 0.58], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], alphaCutoff: 0.44, translucency: 0.58, doubleSided: true },
+          { id: 10, handle: 10, matrix: identityMat, color: [1.14, 1.26, 0.88], surface: [0.64, 0.0, 1.0, 0.72], coat: [0.0, 0.2], emission: [0,0,0], maps: [16, 17, 18, 0], alphaCutoff: 0.44, translucency: 0.72, doubleSided: true },
           { id: 11, handle: 11, matrix: identityMat, color: [1.0, 0.88, 0.65], surface: [0.2, 0.0, 1.0, 0.0], coat: [0.0, 0.2], emission: [1.0 * emBoost, 0.76 * emBoost, 0.42 * emBoost], maps: [0, 0, 0, 0], doubleSided: false },
           { id: 12, handle: 12, matrix: identityMat, color: [0.76, 0.44, 0.28], surface: [0.42, 0.12, 1.0, 0.0], coat: [0.4, 0.15], emission: [0,0,0], maps: [0, 0, 0, 0], doubleSided: false },
-          // Translucent architectural glazing (rendered last in transparent pass!)
-          { id: 7,  handle: 13, matrix: identityMat, color: [0.58, 0.72, 0.78], surface: [0.05, 0.12, 0.28, 0.0], opacity: 0.28, coat: [1.0, 0.04], emission: [0.02, 0.03, 0.04], maps: [0, 0, 0, 0], doubleSided: true, transparent: true, blend: true },
+          // Translucent Architectural Glazing with Grazing Fresnel Sky Reflections (Gap #3!)
+          { id: 7,  handle: 13, matrix: identityMat, color: [0.56, 0.72, 0.80], surface: [0.04, 0.12, 0.22, 0.0], opacity: 0.22, glassReflect: 0.92, coat: [1.0, 0.04], emission: [0.02, 0.03, 0.04], maps: [0, 0, 0, 0], doubleSided: true, transparent: true, blend: true },
         ];
 
         renderer.renderFrame({
@@ -677,14 +957,11 @@
           lightRows,
         });
 
-        // Update live telemetry pill & floor-plan dot every 8 frames
         if ((frameCount & 7) === 0) {
           const st = renderer.getStats?.() || {};
           const gpuStr = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU`;
-          enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuStr} · 28 LIGHTS · 0 MB JPEGs`;
-          const pp = document.getElementById("plan-player");
-          if (pp) { pp.setAttribute("cx", hudState[0].toFixed(2)); pp.setAttribute("cy", hudState[2].toFixed(2)); }
-          syncUiState();
+          enginePill.innerHTML = `<b>FLINT v5</b> · MOJO WASM (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuStr} · GTAO+GI+LEAF SHADOWS`;
+          ctrl.syncTick();
         }
 
         frameCount++;

@@ -78,10 +78,12 @@ window.__runFlintArchViz = async (lightCount) => {
     const isGlass = m === 7;
     draws.push({
       id: m, handle: m + 1, matrix: idMat, color: [0.95, 0.92, 0.88],
-      surface: [0.75, m === 3 ? 0.8 : 0.0, isGlass ? 0.28 : 1.0, 0],
+      surface: [0.75, m === 3 ? 0.8 : 0.0, isGlass ? 0.28 : 1.0, (m === 9 || m === 10) ? 0.65 : 0.0],
       opacity: isGlass ? 0.28 : 1.0, coat: [0.1, 0.2],
       emission: m === 11 ? [5.5, 4.0, 2.2] : [0,0,0],
-      maps: mapSpec[m], doubleSided: isGlass, transparent: isGlass, blend: isGlass,
+      maps: mapSpec[m],
+      alphaCutoff: (m === 9 || m === 10) ? 0.44 : 0.0,
+      doubleSided: isGlass || m === 9 || m === 10, transparent: isGlass, blend: isGlass,
     });
   }
 
@@ -202,6 +204,7 @@ window.__runThreeArchViz = async (lightCount) => {
     geo.setIndex(new THREE.BufferAttribute(new Uint32Array(buf, iPtr, ic).slice(), 1));
     const ms = mapSpec[m];
     const isGlass = m === 7;
+    const isFoliage = m === 9 || m === 10;
     const mat = new THREE.MeshStandardMaterial({
       color: 0xf2ebe0, roughness: 0.75, metalness: m === 3 ? 0.8 : 0.0,
       map: ms[0] ? texs[ms[0]] : null,
@@ -210,7 +213,8 @@ window.__runThreeArchViz = async (lightCount) => {
       emissive: m === 11 ? new THREE.Color(0xffc068) : new THREE.Color(0x000000),
       emissiveIntensity: m === 11 ? 4.5 : 0.0,
       transparent: isGlass, opacity: isGlass ? 0.28 : 1.0,
-      side: isGlass ? THREE.DoubleSide : THREE.FrontSide,
+      alphaTest: isFoliage ? 0.44 : 0.0,
+      side: (isGlass || isFoliage) ? THREE.DoubleSide : THREE.FrontSide,
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.castShadow = !isGlass;

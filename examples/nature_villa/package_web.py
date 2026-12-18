@@ -12,6 +12,7 @@ SRC_DIR = Path(__file__).resolve().parent
 
 WEBGPU_SCRIPTS = (
     "sketch_wasm_math.js",
+    "sketch_stream.js",
     "sketch_meshlets.js",
     "sketch_megabuffer.js",
     "sketch_visbuffer.js",
