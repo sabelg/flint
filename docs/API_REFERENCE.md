@@ -12,7 +12,7 @@
 | Public `struct` Types | 2584 |
 | Public `trait` Interfaces | 28 |
 | Public Top-Level `def` Functions | 5759 |
-| Public Struct/Trait Methods | 11873 |
+| Public Struct/Trait Methods | 11879 |
 | Public `comptime` Constants | 8815 |
 
 ## Subpackage Index
@@ -4577,7 +4577,7 @@ Flint Pure-Mojo 1.2 Native ARM64 + x86_64 WebAssembly 2.0 W^X JIT Backend (`flin
 
 ### `flint.wasm_jit.arm64` ([`src/flint/wasm_jit/arm64.mojo`](../src/flint/wasm_jit/arm64.mojo))
 Pure-Mojo 1.2 Native ARM64 (AArch64) WebAssembly 2.0 JIT Compiler (`flint.wasm_jit.arm64`).
-- **Structs (1):** `Arm64Emitter` (138m)
+- **Structs (1):** `Arm64Emitter` (144m)
 - **Functions (1):** `jit_compile_arm64`
 - **Comptimes (14):** `COND_EQ`, `COND_NE`, `COND_CS`, `COND_CC`, `COND_MI`, `COND_PL`, `COND_VS`, `COND_VC`, `COND_HI`, `COND_LS`, `COND_GE`, `COND_LT`, `COND_GT`, `COND_LE`
 
