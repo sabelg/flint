@@ -139,6 +139,7 @@ comptime VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME: String = "VK_KHR_portabi
 comptime VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME: String = "VK_KHR_portability_subset"
 comptime VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME: String = "VK_KHR_dynamic_rendering"
 comptime VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME: String = "VK_KHR_synchronization2"
+comptime TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: UInt32 = 49
 comptime TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR: UInt32 = 1000044003
 comptime TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR: UInt32 = 1000314002
 comptime TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR: UInt32 = 1000163000
@@ -294,6 +295,7 @@ comptime MEMORY_DEVICE_LOCAL: UInt32 = 1
 comptime MEMORY_HOST_VISIBLE: UInt32 = 2
 comptime MEMORY_HOST_COHERENT: UInt32 = 4
 comptime MEMORY_HOST_CACHED: UInt32 = 8
+comptime MEMORY_LAZILY_ALLOCATED: UInt32 = 0x10
 comptime BUFFER_USAGE: UInt32 = 0x123  # storage, transfer source and destination, indirect arguments (2.7)
 comptime DESCRIPTOR_STORAGE_BUFFER: UInt32 = 7
 comptime STAGE_COMPUTE_SHADER: UInt32 = 0x20
@@ -449,17 +451,23 @@ comptime FORMAT_R32_SFLOAT: UInt32 = 100
 comptime FORMAT_R32G32_UINT: UInt32 = 101
 comptime FORMAT_R32G32B32_SFLOAT: UInt32 = 106
 comptime FORMAT_R32G32B32A32_UINT: UInt32 = 107
+comptime FORMAT_B10G11R11_UFLOAT_PACK32: UInt32 = 122
 comptime FORMAT_D32_SFLOAT: UInt32 = 126
 comptime FORMAT_BC5_UNORM: UInt32 = 141
 comptime FORMAT_BC6H_UFLOAT: UInt32 = 143
 comptime FORMAT_BC7_UNORM: UInt32 = 145
 comptime FORMAT_BC7_SRGB: UInt32 = 146
+comptime FORMAT_ETC2_R8G8B8A8_UNORM: UInt32 = 151
+comptime FORMAT_ETC2_R8G8B8A8_SRGB: UInt32 = 152
+comptime FORMAT_ASTC_4x4_UNORM: UInt32 = 157
+comptime FORMAT_ASTC_4x4_SRGB: UInt32 = 158
 
 comptime IMAGE_USAGE_TRANSFER_SRC: UInt32 = 1
 comptime IMAGE_USAGE_SAMPLED: UInt32 = 4
 comptime IMAGE_USAGE_STORAGE: UInt32 = 8
 comptime IMAGE_USAGE_COLOR_ATTACHMENT: UInt32 = 16
 comptime IMAGE_USAGE_DEPTH_ATTACHMENT: UInt32 = 32
+comptime IMAGE_USAGE_TRANSIENT_ATTACHMENT: UInt32 = 0x40
 comptime IMAGE_CREATE_CUBE_COMPATIBLE: UInt32 = 16
 comptime IMAGE_VIEW_TYPE_2D: UInt32 = 1
 comptime IMAGE_VIEW_TYPE_CUBE: UInt32 = 3
@@ -503,7 +511,9 @@ comptime COMPARE_GREATER_OR_EQUAL: UInt32 = 6
 comptime COMPARE_ALWAYS: UInt32 = 7
 comptime LOAD_OP_LOAD: UInt32 = 0
 comptime LOAD_OP_CLEAR: UInt32 = 1
+comptime LOAD_OP_DONT_CARE: UInt32 = 2
 comptime STORE_OP_STORE: UInt32 = 0
+comptime STORE_OP_DONT_CARE: UInt32 = 1
 comptime TOPOLOGY_TRIANGLE_LIST: UInt32 = 3
 comptime CULL_MODE_NONE: UInt32 = 0
 comptime CULL_MODE_FRONT: UInt32 = 1
@@ -1240,6 +1250,12 @@ struct VkBarrierBatch(Copyable, Movable):
         return len(self.memory_barriers) + len(self.buffer_barriers) + len(self.image_barriers)
 
     def add_memory(mut self, src_stage: Int, src_access: Int, dst_stage: Int, dst_access: Int):
+        if len(self.memory_barriers) > 0:
+            self.memory_barriers[0].src_stage |= src_stage
+            self.memory_barriers[0].src_access |= src_access
+            self.memory_barriers[0].dst_stage |= dst_stage
+            self.memory_barriers[0].dst_access |= dst_access
+            return
         self.memory_barriers.append(VkMemoryBarrier2Desc(src_stage, src_access, dst_stage, dst_access))
 
     def add_buffer(
@@ -1259,9 +1275,30 @@ struct VkBarrierBatch(Copyable, Movable):
         if sq == dq:
             sq = VK_QUEUE_FAMILY_IGNORED
             dq = VK_QUEUE_FAMILY_IGNORED
+        for i in range(len(self.buffer_barriers)):
+            if (
+                self.buffer_barriers[i].buffer == buffer
+                and self.buffer_barriers[i].offset == offset
+                and self.buffer_barriers[i].size == size
+                and self.buffer_barriers[i].src_queue_family == sq
+                and self.buffer_barriers[i].dst_queue_family == dq
+            ):
+                self.buffer_barriers[i].src_stage |= src_stage
+                self.buffer_barriers[i].src_access |= src_access
+                self.buffer_barriers[i].dst_stage |= dst_stage
+                self.buffer_barriers[i].dst_access |= dst_access
+                return
         self.buffer_barriers.append(
             VkBufferBarrier2Desc(buffer, offset, size, src_stage, src_access, dst_stage, dst_access, sq, dq)
         )
+
+    def has_image_layout_conflict(self, image: Int) -> Bool:
+        if image == 0:
+            return False
+        for i in range(len(self.image_barriers)):
+            if self.image_barriers[i].image == image:
+                return True
+        return False
 
     def add_image(
         mut self,
@@ -1285,6 +1322,24 @@ struct VkBarrierBatch(Copyable, Movable):
         if sq == dq:
             sq = VK_QUEUE_FAMILY_IGNORED
             dq = VK_QUEUE_FAMILY_IGNORED
+        for i in range(len(self.image_barriers)):
+            if (
+                self.image_barriers[i].image == image
+                and self.image_barriers[i].old_layout == old_layout
+                and self.image_barriers[i].new_layout == new_layout
+                and self.image_barriers[i].aspect == aspect
+                and self.image_barriers[i].base_mip == base_mip
+                and self.image_barriers[i].mip_count == mip_count
+                and self.image_barriers[i].base_layer == base_layer
+                and self.image_barriers[i].layer_count == layer_count
+                and self.image_barriers[i].src_queue_family == sq
+                and self.image_barriers[i].dst_queue_family == dq
+            ):
+                self.image_barriers[i].src_stage |= src_stage
+                self.image_barriers[i].src_access |= src_access
+                self.image_barriers[i].dst_stage |= dst_stage
+                self.image_barriers[i].dst_access |= dst_access
+                return
         self.image_barriers.append(
             VkImageBarrier2Desc(
                 image,
@@ -1904,6 +1959,9 @@ struct CommandRecorder(Movable):
         clear_u2: UInt32 = 0,
         clear_u3: UInt32 = 0,
         flags: UInt32 = 0,
+        color_store: Bool = True,
+        depth_store: Bool = True,
+        color_load_dont_care: Bool = False,
     ):
         """Records `vkCmdBeginRendering` through this recorder's isolated scratch arena."""
         if self.batch.total_count() > 0:
@@ -1915,8 +1973,11 @@ struct CommandRecorder(Movable):
                 put32(color_att, TYPE_RENDERING_ATTACHMENT_INFO)
                 put64(color_att + 16, color_view)
                 put32(color_att + 24, LAYOUT_COLOR_ATTACHMENT)
-                put32(color_att + 44, LOAD_OP_CLEAR if clear_color else LOAD_OP_LOAD)
-                put32(color_att + 48, STORE_OP_STORE)
+                put32(
+                    color_att + 44,
+                    LOAD_OP_CLEAR if clear_color else (LOAD_OP_DONT_CARE if color_load_dont_care else LOAD_OP_LOAD),
+                )
+                put32(color_att + 48, STORE_OP_STORE if color_store else STORE_OP_DONT_CARE)
                 put32(color_att + 52, clear_u0)
                 put32(color_att + 56, clear_u1)
                 put32(color_att + 60, clear_u2)
@@ -1927,7 +1988,7 @@ struct CommandRecorder(Movable):
                 put64(depth_att + 16, depth_view)
                 put32(depth_att + 24, LAYOUT_DEPTH_ATTACHMENT)
                 put32(depth_att + 44, LOAD_OP_CLEAR if clear_depth else LOAD_OP_LOAD)
-                put32(depth_att + 48, STORE_OP_STORE)
+                put32(depth_att + 48, STORE_OP_STORE if depth_store else STORE_OP_DONT_CARE)
                 put_float(depth_att + 52, depth_clear_val)
             var r_info = self.scratch(72)
             put32(r_info, TYPE_RENDERING_INFO)
@@ -2424,6 +2485,48 @@ comptime SOTA_E_PSO_TOKEN: Int = 0x5E50 << 48
 comptime SOTA_E_PSO_TOKEN_MASK: Int = 0xFFFF << 48
 
 
+def detect_uma_from_types_and_heaps(
+    type_flags: List[UInt32], type_heaps: List[UInt32], heap_flags: List[UInt32]
+) -> Bool:
+    """Returns `True` iff every `DEVICE_LOCAL` heap has a `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` memory type
+    (true on NVIDIA GB10 unified memory & Apple Silicon UMA)."""
+    var required = MEMORY_DEVICE_LOCAL | MEMORY_HOST_VISIBLE | MEMORY_HOST_COHERENT
+    var n_heaps = len(heap_flags)
+    var n_types = min(len(type_flags), len(type_heaps))
+    var device_local_heaps = 0
+    for h in range(n_heaps):
+        if (heap_flags[h] & MEMORY_DEVICE_LOCAL) == 0:
+            continue
+        device_local_heaps += 1
+        var has_unified_type = False
+        for t in range(n_types):
+            if Int(type_heaps[t]) == h and (type_flags[t] & required) == required:
+                has_unified_type = True
+                break
+        if not has_unified_type:
+            return False
+    return device_local_heaps > 0
+
+
+def detect_uma_from_memory_properties(mem_props: Int) -> Bool:
+    """Reads `VkPhysicalDeviceMemoryProperties` and detects UMA zero-copy memory architecture."""
+    if mem_props == 0:
+        return False
+    var type_count = min(32, max(0, Int(get32(mem_props))))
+    var heap_count = min(16, max(0, Int(get32(mem_props + 260))))
+    if type_count == 0 or heap_count == 0:
+        return False
+    var t_flags = List[UInt32](capacity=type_count)
+    var t_heaps = List[UInt32](capacity=type_count)
+    for i in range(type_count):
+        t_flags.append(get32(mem_props + 4 + i * 8))
+        t_heaps.append(get32(mem_props + 8 + i * 8))
+    var h_flags = List[UInt32](capacity=heap_count)
+    for h in range(heap_count):
+        h_flags.append(get32(mem_props + 264 + h * 16 + 8))
+    return detect_uma_from_types_and_heaps(t_flags, t_heaps, h_flags)
+
+
 struct VulkanGpu(Movable):
     var library: Int
     var instance: Int
@@ -2475,6 +2578,15 @@ struct VulkanGpu(Movable):
     var has_device_fault: Bool
     var has_portability_enumeration: Bool
     var has_portability_subset: Bool
+    var has_etc2: Bool
+    var has_astc: Bool
+    var has_bc: Bool
+    var has_float16: Bool
+    var has_int16: Bool
+    var has_16bit_storage: Bool
+    var has_subgroup_size_control: Bool
+    var has_compute_full_subgroups: Bool
+    var is_uma: Bool
     var timeline: Int
     # The side queue, for work beside the frames (GPU meshing): a compute-only
     # family if the driver has one, else a second queue of the main family, else
@@ -2662,6 +2774,15 @@ struct VulkanGpu(Movable):
         self.has_device_fault = False
         self.has_portability_enumeration = False
         self.has_portability_subset = False
+        self.has_etc2 = False
+        self.has_astc = False
+        self.has_bc = False
+        self.has_float16 = False
+        self.has_int16 = False
+        self.has_16bit_storage = False
+        self.has_subgroup_size_control = False
+        self.has_compute_full_subgroups = False
+        self.is_uma = False
         self.timeline = 0
         self.side_family = 0
         self.side_index = -1
@@ -2824,6 +2945,15 @@ struct VulkanGpu(Movable):
         self.has_device_fault = existing.has_device_fault
         self.has_portability_enumeration = existing.has_portability_enumeration
         self.has_portability_subset = existing.has_portability_subset
+        self.has_etc2 = existing.has_etc2
+        self.has_astc = existing.has_astc
+        self.has_bc = existing.has_bc
+        self.has_float16 = existing.has_float16
+        self.has_int16 = existing.has_int16
+        self.has_16bit_storage = existing.has_16bit_storage
+        self.has_subgroup_size_control = existing.has_subgroup_size_control
+        self.has_compute_full_subgroups = existing.has_compute_full_subgroups
+        self.is_uma = existing.is_uma
         self.timeline = existing.timeline
         self.side_family = existing.side_family
         self.side_index = existing.side_index
@@ -3240,6 +3370,7 @@ struct VulkanGpu(Movable):
         """Ends recording on `command_buffers[slot]` so it can be batched into `submit_cmd_buffers2_timeline`."""
         if self.device == 0 or slot < 0 or slot >= len(self.command_buffers):
             return False
+        self._auto_flush_barriers(slot)
         var cb = self.command_buffers[slot]
         if cb == 0 or self.fn_end_commands == 0:
             return False
@@ -3977,6 +4108,7 @@ struct VulkanGpu(Movable):
             return self.fail("this run may only use a discrete GPU, and Vulkan found " + self.device_name)
         var get_memory = self.instance_call("vkGetPhysicalDeviceMemoryProperties")
         _ = call2(get_memory, self.physical, self.memory_properties)
+        self.is_uma = detect_uma_from_memory_properties(self.memory_properties)
         return self.choose_family()
 
     def choose_family(mut self) -> Bool:
@@ -4118,15 +4250,18 @@ struct VulkanGpu(Movable):
         var pnext_head: Int
         if self.api_version >= API_VERSION_1_3:
             self.has_vulkan_13 = True
-            # Query exact supported Vulkan 1.0 + 1.2 + 1.3 + PortabilitySubset + RayQuery features first
+            # Query exact supported Vulkan 1.0 + 1.1 + 1.2 + 1.3 + PortabilitySubset + RayQuery features first
             var q_feat2 = self.scratch(240)
+            var q_vk11 = self.scratch(64)
             var q_vk12 = self.scratch(208)
             var q_vk13 = self.scratch(80)
             var q_as = self.scratch(40)
             var q_rq = self.scratch(24)
             var q_port = self.scratch(PORTABILITY_SUBSET_FEATURES_BYTES)
             put32(q_feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            put64(q_feat2 + 8, q_vk12)
+            put64(q_feat2 + 8, q_vk11)
+            put32(q_vk11, TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+            put64(q_vk11 + 8, q_vk12)
             put32(q_vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
             put64(q_vk12 + 8, q_vk13)
             put32(q_vk13, TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
@@ -4146,31 +4281,49 @@ struct VulkanGpu(Movable):
 
             # Build clean enabled-features chain containing only the exact AAA features supported
             var feat2 = self.scratch(240)
+            var vk11 = self.scratch(64)
             var vk12 = self.scratch(208)
             var vk13 = self.scratch(80)
             put32(feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            put64(feat2 + 8, vk12)
+            put64(feat2 + 8, vk11)
+            put32(vk11, TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+            put64(vk11 + 8, vk12)
             put32(vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
             put64(vk12 + 8, vk13)
             put32(vk13, TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
 
-            # Core 1.0 features: geometryShader (16+16=32), multiDrawIndirect (16+36=52), drawIndirectFirstInstance (16+40=56), samplerAnisotropy (16+76=92), fragmentStoresAndAtomics (16+104=120), shaderStorageImageExtendedFormats (16+116=132), Read/WriteWithoutFormat (16+124=140, 16+128=144)
+            # Core 1.0 features: geometryShader (16+16), multiDrawIndirect (16+36), drawIndirectFirstInstance (16+40),
+            # samplerAnisotropy (16+76), textureCompressionETC2/ASTC_LDR/BC (16+80/84/88), fragmentStoresAndAtomics (16+104),
+            # shaderStorageImageExtendedFormats (16+116), Read/WriteWithoutFormat (16+124/128), shaderClipDistance (16+148), shaderInt16 (16+164)
             put32(feat2 + 16 + 16, get32(q_feat2 + 16 + 16))   # geometryShader (for gl_PrimitiveID in fragment shaders)
             put32(feat2 + 16 + 36, get32(q_feat2 + 16 + 36))
             put32(feat2 + 16 + 40, get32(q_feat2 + 16 + 40))   # drawIndirectFirstInstance
             put32(feat2 + 16 + 76, get32(q_feat2 + 16 + 76))
+            put32(feat2 + 16 + 80, get32(q_feat2 + 16 + 80))   # textureCompressionETC2
+            put32(feat2 + 16 + 84, get32(q_feat2 + 16 + 84))   # textureCompressionASTC_LDR
+            put32(feat2 + 16 + 88, get32(q_feat2 + 16 + 88))   # textureCompressionBC
             put32(feat2 + 16 + 104, get32(q_feat2 + 16 + 104))
             put32(feat2 + 16 + 116, get32(q_feat2 + 16 + 116))  # shaderStorageImageExtendedFormats
             put32(feat2 + 16 + 124, get32(q_feat2 + 16 + 124))  # shaderStorageImageReadWithoutFormat
             put32(feat2 + 16 + 128, get32(q_feat2 + 16 + 128))  # shaderStorageImageWriteWithoutFormat
             put32(feat2 + 16 + 148, get32(q_feat2 + 16 + 148))  # shaderClipDistance
+            put32(feat2 + 16 + 164, get32(q_feat2 + 16 + 164))  # shaderInt16
             self.has_draw_indirect_first_instance = get32(q_feat2 + 16 + 40) != 0
+            self.has_etc2 = get32(q_feat2 + 16 + 80) != 0
+            self.has_astc = get32(q_feat2 + 16 + 84) != 0
+            self.has_bc = get32(q_feat2 + 16 + 88) != 0
             self.has_storage_read_without_format = get32(q_feat2 + 16 + 124) != 0
             self.has_storage_write_without_format = get32(q_feat2 + 16 + 128) != 0
             self.has_clip_distance = get32(q_feat2 + 16 + 148) != 0
+            self.has_int16 = get32(q_feat2 + 16 + 164) != 0
+
+            # Vulkan 1.1 features
+            put32(vk11 + 16, get32(q_vk11 + 16))   # storageBuffer16BitAccess
+            self.has_16bit_storage = get32(vk11 + 16) != 0
 
             # Vulkan 1.2 features
             put32(vk12 + 20, get32(q_vk12 + 20))   # drawIndirectCount
+            put32(vk12 + 44, get32(q_vk12 + 44))   # shaderFloat16
             put32(vk12 + 52, get32(q_vk12 + 52))   # descriptorIndexing
             put32(vk12 + 72, get32(q_vk12 + 72))   # shaderSampledImageArrayNonUniformIndexing
             put32(vk12 + 100, get32(q_vk12 + 100)) # descriptorBindingSampledImageUpdateAfterBind
@@ -4183,14 +4336,19 @@ struct VulkanGpu(Movable):
             put32(vk12 + 168, get32(q_vk12 + 168)) # bufferDeviceAddress
 
             self.has_draw_indirect_count = get32(vk12 + 20) != 0
+            self.has_float16 = get32(vk12 + 44) != 0
             self.has_descriptor_indexing = get32(vk12 + 52) != 0 and get32(vk12 + 72) != 0
             self.has_storage_image_uab = get32(vk12 + 104) != 0
             self.has_bda = get32(vk12 + 168) != 0
 
             # Vulkan 1.3 features
+            put32(vk13 + 44, get32(q_vk13 + 44))   # subgroupSizeControl
+            put32(vk13 + 48, get32(q_vk13 + 48))   # computeFullSubgroups
             put32(vk13 + 52, get32(q_vk13 + 52))   # synchronization2
             put32(vk13 + 64, get32(q_vk13 + 64))   # dynamicRendering
             put32(vk13 + 72, get32(q_vk13 + 72))   # maintenance4
+            self.has_subgroup_size_control = get32(vk13 + 44) != 0
+            self.has_compute_full_subgroups = get32(vk13 + 48) != 0
             self.has_sync2 = get32(vk13 + 52) != 0
             self.has_dynamic_rendering = get32(vk13 + 64) != 0
 
@@ -4220,8 +4378,9 @@ struct VulkanGpu(Movable):
                 put64(e_tail + 8, df_f)
             pnext_head = feat2
         else:
-            # Vulkan 1.2 path (e.g., MoltenVK on macOS/iOS): query & enable core 1.0 + 1.2 + KHR dynamic rendering / sync2 + portability subset!
+            # Vulkan 1.2 path (e.g., MoltenVK on macOS/iOS): query & enable core 1.0 + 1.1 + 1.2 + KHR dynamic rendering / sync2 + portability subset!
             var q_feat2 = self.scratch(240)
+            var q_vk11 = self.scratch(64)
             var q_vk12 = self.scratch(208)
             var q_dyn_r = self.scratch(24)
             var q_sync2 = self.scratch(24)
@@ -4229,7 +4388,9 @@ struct VulkanGpu(Movable):
             var q_as = self.scratch(40)
             var q_rq = self.scratch(24)
             put32(q_feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            put64(q_feat2 + 8, q_vk12)
+            put64(q_feat2 + 8, q_vk11)
+            put32(q_vk11, TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+            put64(q_vk11 + 8, q_vk12)
             put32(q_vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
             var q_tail = q_vk12
             if want_khr_dyn_render:
@@ -4259,29 +4420,45 @@ struct VulkanGpu(Movable):
                 queried_ok = True
 
             var feat2 = self.scratch(240)
+            var vk11 = self.scratch(64)
             var vk12 = self.scratch(208)
             put32(feat2, TYPE_PHYSICAL_DEVICE_FEATURES_2)
-            put64(feat2 + 8, vk12)
+            put64(feat2 + 8, vk11)
+            put32(vk11, TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES)
+            put64(vk11 + 8, vk12)
             put32(vk12, TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES)
 
             if queried_ok:
-                # Core 1.0 features (incl. fragmentStoresAndAtomics)
+                # Core 1.0 features (incl. compression, shaderInt16, fragmentStoresAndAtomics)
                 put32(feat2 + 16 + 16, get32(q_feat2 + 16 + 16))   # geometryShader
                 put32(feat2 + 16 + 36, get32(q_feat2 + 16 + 36))   # multiDrawIndirect
                 put32(feat2 + 16 + 40, get32(q_feat2 + 16 + 40))   # drawIndirectFirstInstance
                 put32(feat2 + 16 + 76, get32(q_feat2 + 16 + 76))   # samplerAnisotropy
+                put32(feat2 + 16 + 80, get32(q_feat2 + 16 + 80))   # textureCompressionETC2
+                put32(feat2 + 16 + 84, get32(q_feat2 + 16 + 84))   # textureCompressionASTC_LDR
+                put32(feat2 + 16 + 88, get32(q_feat2 + 16 + 88))   # textureCompressionBC
                 put32(feat2 + 16 + 104, get32(q_feat2 + 16 + 104)) # fragmentStoresAndAtomics
                 put32(feat2 + 16 + 116, get32(q_feat2 + 16 + 116)) # shaderStorageImageExtendedFormats
                 put32(feat2 + 16 + 124, get32(q_feat2 + 16 + 124)) # shaderStorageImageReadWithoutFormat
                 put32(feat2 + 16 + 128, get32(q_feat2 + 16 + 128)) # shaderStorageImageWriteWithoutFormat
                 put32(feat2 + 16 + 148, get32(q_feat2 + 16 + 148)) # shaderClipDistance
+                put32(feat2 + 16 + 164, get32(q_feat2 + 16 + 164)) # shaderInt16
                 self.has_draw_indirect_first_instance = get32(q_feat2 + 16 + 40) != 0
+                self.has_etc2 = get32(q_feat2 + 16 + 80) != 0
+                self.has_astc = get32(q_feat2 + 16 + 84) != 0
+                self.has_bc = get32(q_feat2 + 16 + 88) != 0
                 self.has_storage_read_without_format = get32(q_feat2 + 16 + 124) != 0
                 self.has_storage_write_without_format = get32(q_feat2 + 16 + 128) != 0
                 self.has_clip_distance = get32(q_feat2 + 16 + 148) != 0
+                self.has_int16 = get32(q_feat2 + 16 + 164) != 0
 
-                # Vulkan 1.2 features: descriptorIndexing, scalarBlockLayout, timelineSemaphore, bufferDeviceAddress
+                # Vulkan 1.1 features
+                put32(vk11 + 16, get32(q_vk11 + 16))   # storageBuffer16BitAccess
+                self.has_16bit_storage = get32(vk11 + 16) != 0
+
+                # Vulkan 1.2 features: descriptorIndexing, scalarBlockLayout, timelineSemaphore, bufferDeviceAddress, shaderFloat16
                 put32(vk12 + 20, get32(q_vk12 + 20))   # drawIndirectCount
+                put32(vk12 + 44, get32(q_vk12 + 44))   # shaderFloat16
                 put32(vk12 + 52, get32(q_vk12 + 52))   # descriptorIndexing
                 put32(vk12 + 72, get32(q_vk12 + 72))   # shaderSampledImageArrayNonUniformIndexing
                 put32(vk12 + 100, get32(q_vk12 + 100)) # descriptorBindingSampledImageUpdateAfterBind
@@ -4294,6 +4471,7 @@ struct VulkanGpu(Movable):
                 put32(vk12 + 168, get32(q_vk12 + 168)) # bufferDeviceAddress
 
                 self.has_draw_indirect_count = get32(vk12 + 20) != 0
+                self.has_float16 = get32(vk12 + 44) != 0
                 self.has_descriptor_indexing = get32(vk12 + 52) != 0 and get32(vk12 + 72) != 0
                 self.has_storage_image_uab = get32(vk12 + 104) != 0
                 self.has_bda = get32(vk12 + 168) != 0
@@ -4813,7 +4991,12 @@ struct VulkanGpu(Movable):
         var value = self.side_next if is_side else self.next_signal
         var tl_sem = self.side_timeline if is_side else self.timeline
         var sigs = extra_signals.copy()
-        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, PIPELINE_ALL_COMMANDS, 0))
+        var sig_stage = (
+            PIPELINE_COMPUTE | PIPELINE_TRANSFER
+            if is_side
+            else PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
+        )
+        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, sig_stage, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, waits, sigs, use_side_queue=is_side):
             return 0
         if is_side:
@@ -4850,6 +5033,8 @@ struct VulkanGpu(Movable):
             return self.submit(frame)
         if self._submit_blocked():
             return 0
+        if self.barrier_batch.total_count() > 0:
+            _ = self.flush_barrier_batch(frame)
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var value = self.side_next
@@ -4858,7 +5043,7 @@ struct VulkanGpu(Movable):
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_ALL_COMMANDS, 0))
+            ss.append(VkSubmit2SemaphoreDesc(self.side_timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER, 0))
             if not self._queue_submit2_impl(self.side_queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(side)"):
                 return 0
             self.side_next += 1
@@ -4907,7 +5092,7 @@ struct VulkanGpu(Movable):
         mut self,
         frame: Int,
         transfer_value: UInt64,
-        wait_stage: Int = PIPELINE_ALL_COMMANDS,
+        wait_stage: Int = PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER,
     ) -> UInt64:
         """GPU-side timeline wait on `self.transfer_timeline` without stalling the CPU via `vkWaitSemaphores`."""
         if transfer_value == 0 or not self.has_transfer_queue():
@@ -4929,6 +5114,8 @@ struct VulkanGpu(Movable):
             return self.submit(frame)
         if self._submit_blocked():
             return 0
+        if self.barrier_batch.total_count() > 0:
+            _ = self.flush_barrier_batch(frame)
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var value = self.next_signal
@@ -4952,7 +5139,11 @@ struct VulkanGpu(Movable):
                     )
                 )
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
+            ss.append(
+                VkSubmit2SemaphoreDesc(
+                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                )
+            )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(wait)"):
                 return 0
             self.next_signal += 1
@@ -5371,6 +5562,34 @@ struct VulkanGpu(Movable):
         self._attach_vk_buf_state(mapped)
         return mapped^
 
+    def create_buffer_dynamic(
+        mut self,
+        size: Int,
+        usage: UInt32 = BUFFER_USAGE,
+        cpu_reads: Bool = False,
+        concurrent: Bool = False,
+    ) -> GpuBuffer:
+        """Allocates a persistently-mapped dynamic buffer: zero-copy `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+        on UMA (GB10, Apple Silicon) or ReBAR, falling back cleanly to host-coherent memory on discrete GPUs."""
+        var eff_usage = usage | BUFFER_USAGE
+        if self.is_uma:
+            return self.create_buffer_bda(
+                size,
+                extra_usage=eff_usage,
+                host_visible=True,
+                cpu_reads=cpu_reads,
+                concurrent=concurrent,
+            )
+        if eff_usage == BUFFER_USAGE:
+            return self.create_buffer(size, local=(not cpu_reads), cpu_reads=cpu_reads, concurrent=concurrent)
+        return self.create_buffer_bda(
+            size,
+            extra_usage=eff_usage,
+            host_visible=True,
+            cpu_reads=cpu_reads,
+            concurrent=concurrent,
+        )
+
     def create_buffer_device_local(
         mut self,
         size: Int,
@@ -5735,7 +5954,11 @@ struct VulkanGpu(Movable):
         _ = call3(self.device_call("vkGetImageMemoryRequirements"), self.device, img, req)
         var needed = get64(req)
         var allowed = get32(req + 16)
-        var mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, 0)
+        var mt = -1
+        if (usage & IMAGE_USAGE_TRANSIENT_ATTACHMENT) != 0:
+            mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL | MEMORY_LAZILY_ALLOCATED, 0)
+        if mt < 0:
+            mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, 0)
         if mt < 0:
             mt = self.memory_type(allowed, 0, 0)
         if mt < 0:
@@ -5950,9 +6173,10 @@ struct VulkanGpu(Movable):
                     )
                 )
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
+            var ext_sig_stage = PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT
+            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, ext_sig_stage, 0))
             if signal_semaphore != 0:
-                ss.append(VkSubmit2SemaphoreDesc(signal_semaphore, signal_value, PIPELINE_ALL_COMMANDS, 0))
+                ss.append(VkSubmit2SemaphoreDesc(signal_semaphore, signal_value, ext_sig_stage, 0))
             if not self._queue_submit2_impl(
                 self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(external sync)"
             ):
@@ -6166,6 +6390,7 @@ struct VulkanGpu(Movable):
         """
         if frame < 0 or frame >= len(self.command_buffers):
             return False
+        self.barrier_batch.clear()
         self.rewind()
         var commands = self.command_buffers[frame]
         if not self.check(call2(self.fn_reset_commands, commands, 0), "vkResetCommandBuffer"):
@@ -6188,6 +6413,7 @@ struct VulkanGpu(Movable):
         self.barrier(frame, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
 
     def dispatch(mut self, frame: Int, pipeline: Int, descriptor_set: Int, push: List[UInt32], groups_x: Int, groups_y: Int):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var commands = self.command_buffers[frame]
         var sets = self.scratch(8)
@@ -6200,6 +6426,7 @@ struct VulkanGpu(Movable):
     def dispatch_indirect(mut self, frame: Int, pipeline: Int, descriptor_set: Int, push: List[UInt32], arguments: GpuBuffer, offset: Int):
         """The group counts come from `arguments` at byte `offset`, written by an
         earlier pass: an `indirect_barrier` must stand between them."""
+        self._auto_flush_barriers(frame)
         self.rewind()
         var commands = self.command_buffers[frame]
         var sets = self.scratch(8)
@@ -6248,13 +6475,19 @@ struct VulkanGpu(Movable):
             )
         if self._submit_blocked():
             return 0
+        if self.barrier_batch.total_count() > 0:
+            _ = self.flush_barrier_batch(frame)
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var value = self.next_signal
         if self.has_sync2 and self.fn_queue_submit2 != 0:
             var ws = List[VkSubmit2SemaphoreDesc]()
             var ss = List[VkSubmit2SemaphoreDesc]()
-            ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
+            ss.append(
+                VkSubmit2SemaphoreDesc(
+                    self.timeline, value, PIPELINE_COMPUTE | PIPELINE_TRANSFER | PIPELINE_COLOR_ATTACHMENT_OUTPUT, 0
+                )
+            )
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2"):
                 return 0
             self.next_signal += 1
@@ -6985,8 +7218,9 @@ struct VulkanGpu(Movable):
         if has_extra:
             ws.append(VkSubmit2SemaphoreDesc(extra_wait_sem, extra_wait_val, extra_wait_stage, 0))
         var ss = List[VkSubmit2SemaphoreDesc]()
-        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
-        ss.append(VkSubmit2SemaphoreDesc(self.finished_semaphores[image], UInt64(0), PIPELINE_ALL_COMMANDS, 0))
+        var pres_sig_stage = PIPELINE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_TRANSFER | PIPELINE_COMPUTE
+        ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, pres_sig_stage, 0))
+        ss.append(VkSubmit2SemaphoreDesc(self.finished_semaphores[image], UInt64(0), pres_sig_stage, 0))
         if not self.submit_cmd_buffers2(cmd_buffers, ws, ss, use_side_queue=False):
             return 0
         self.next_signal += 1
@@ -7039,6 +7273,7 @@ struct VulkanGpu(Movable):
         """As `submit`, waiting for the acquired image (and optional timeline wait) and handing it to the compositor."""
         if self._submit_blocked():
             return 0
+        self._auto_flush_barriers(frame)
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var cbs = List[Int](capacity=1)
@@ -7373,7 +7608,11 @@ struct VulkanGpu(Movable):
         var needed = get64(req)
         var align = get64(req + 8)
         var allowed = get32(req + 16)
-        var mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, 0)
+        var mt = -1
+        if (usage & IMAGE_USAGE_TRANSIENT_ATTACHMENT) != 0:
+            mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL | MEMORY_LAZILY_ALLOCATED, 0)
+        if mt < 0:
+            mt = self.memory_type(allowed, MEMORY_DEVICE_LOCAL, 0)
         if mt < 0:
             mt = self.memory_type(allowed, 0, 0)
         if mt < 0:
@@ -7637,6 +7876,65 @@ struct VulkanGpu(Movable):
         var b = self.barrier_batch.copy()
         self.barrier_batch.clear()
         return self.cmd_pipeline_barrier2_batch(frame, b)
+
+    def _auto_flush_barriers(mut self, frame: Int):
+        if self.barrier_batch.total_count() > 0:
+            _ = self.flush_barrier_batch(frame)
+
+    def queue_memory_barrier2(mut self, src_stage: Int, src_access: Int, dst_stage: Int, dst_access: Int):
+        """Queues a Sync2 memory barrier into `self.barrier_batch` (auto-merged & flushed before next command)."""
+        self.barrier_batch.add_memory(src_stage, src_access, dst_stage, dst_access)
+
+    def queue_buffer_barrier2(
+        mut self,
+        buffer: Int,
+        offset: Int,
+        size: Int,
+        src_stage: Int,
+        src_access: Int,
+        dst_stage: Int,
+        dst_access: Int,
+        src_queue_family: UInt32 = VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family: UInt32 = VK_QUEUE_FAMILY_IGNORED,
+    ):
+        """Queues a Sync2 buffer barrier into `self.barrier_batch` (auto-merged & flushed before next command)."""
+        self.barrier_batch.add_buffer(
+            buffer, offset, size, src_stage, src_access, dst_stage, dst_access, src_queue_family, dst_queue_family
+        )
+
+    def queue_image_barrier2(
+        mut self,
+        frame: Int,
+        mut img: VulkanImage,
+        new_layout: UInt32,
+        src_stage: Int,
+        src_access: Int,
+        dst_stage: Int,
+        dst_access: Int,
+        src_queue_family: UInt32 = VK_QUEUE_FAMILY_IGNORED,
+        dst_queue_family: UInt32 = VK_QUEUE_FAMILY_IGNORED,
+    ):
+        """Queues a Sync2 image layout barrier into `self.barrier_batch` (flushing first on same-image conflict)."""
+        if self.barrier_batch.has_image_layout_conflict(img.image):
+            _ = self.flush_barrier_batch(frame)
+        var aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
+        self.barrier_batch.add_image(
+            img.image,
+            img.layout,
+            new_layout,
+            src_stage,
+            src_access,
+            dst_stage,
+            dst_access,
+            aspect,
+            0,
+            UInt32(img.mip_levels),
+            0,
+            UInt32(img.layers),
+            src_queue_family,
+            dst_queue_family,
+        )
+        img.layout = new_layout
 
     def transition_image(
         mut self,
@@ -8531,15 +8829,22 @@ struct VulkanGpu(Movable):
         clear_u2: UInt32 = 0,
         clear_u3: UInt32 = 0,
         flags: UInt32 = 0,
+        color_store: Bool = True,
+        depth_store: Bool = True,
+        color_load_dont_care: Bool = False,
     ):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var color_att = self.scratch(72)
         if has_color:
             put32(color_att, TYPE_RENDERING_ATTACHMENT_INFO)
             put64(color_att + 16, color_view)
             put32(color_att + 24, LAYOUT_COLOR_ATTACHMENT)
-            put32(color_att + 44, LOAD_OP_CLEAR if clear_color else LOAD_OP_LOAD)
-            put32(color_att + 48, STORE_OP_STORE)
+            put32(
+                color_att + 44,
+                LOAD_OP_CLEAR if clear_color else (LOAD_OP_DONT_CARE if color_load_dont_care else LOAD_OP_LOAD),
+            )
+            put32(color_att + 48, STORE_OP_STORE if color_store else STORE_OP_DONT_CARE)
             put32(color_att + 52, clear_u0)
             put32(color_att + 56, clear_u1)
             put32(color_att + 60, clear_u2)
@@ -8551,7 +8856,7 @@ struct VulkanGpu(Movable):
             put64(depth_att + 16, depth_view)
             put32(depth_att + 24, LAYOUT_DEPTH_ATTACHMENT)
             put32(depth_att + 44, LOAD_OP_CLEAR if clear_depth else LOAD_OP_LOAD)
-            put32(depth_att + 48, STORE_OP_STORE)
+            put32(depth_att + 48, STORE_OP_STORE if depth_store else STORE_OP_DONT_CARE)
             put_float(depth_att + 52, depth_clear_val)
 
         var r_info = self.scratch(72)
@@ -8626,6 +8931,7 @@ struct VulkanGpu(Movable):
         groups_y: Int,
         groups_z: Int = 1,
     ):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var commands = self.command_buffers[frame]
         var sets = self.scratch(8)
@@ -8647,6 +8953,7 @@ struct VulkanGpu(Movable):
         arguments: GpuBuffer,
         offset: Int = 0,
     ):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var commands = self.command_buffers[frame]
         var sets = self.scratch(8)
@@ -8659,6 +8966,7 @@ struct VulkanGpu(Movable):
         _ = call3(self.fn_dispatch_indirect, commands, arguments.vk_buffer, offset)
 
     def draw(mut self, frame: Int, vertex_count: Int, instance_count: Int = 1, first_vertex: Int = 0, first_instance: Int = 0):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var fn_dr = self.fn_cmd_draw if self.fn_cmd_draw != 0 else self.device_call("vkCmdDraw")
         _ = call5(
@@ -8741,6 +9049,7 @@ struct VulkanGpu(Movable):
         _ = call6(self.fn_push_constants, self.command_buffers[frame], pipeline_layout, stages, word * 4, 4, addr)
 
     def draw_indexed(mut self, frame: Int, index_count: Int, instance_count: Int, first_index: Int, first_instance: Int):
+        self._auto_flush_barriers(frame)
         self.rewind()
         var fn_di = (
             self.fn_cmd_draw_indexed if self.fn_cmd_draw_indexed != 0 else self.device_call("vkCmdDrawIndexed")
@@ -8761,6 +9070,7 @@ struct VulkanGpu(Movable):
         """Issues vkCmdDrawIndexedIndirect with 20-byte VkDrawIndexedIndirectCommand records."""
         if draw_count <= 0:
             return
+        self._auto_flush_barriers(frame)
         self.rewind()
         var fn_dii = self.fn_draw_indexed_indirect if self.fn_draw_indexed_indirect != 0 else self.device_call("vkCmdDrawIndexedIndirect")
         _ = call5(
@@ -8783,6 +9093,7 @@ struct VulkanGpu(Movable):
         stride: Int = 20,
     ):
         """Issues vkCmdDrawIndexedIndirectCount with hardware count buffer, falling back to vkCmdDrawIndexedIndirect."""
+        self._auto_flush_barriers(frame)
         self.rewind()
         if self.has_draw_indirect_count:
             var fn_diic = (
@@ -8826,6 +9137,7 @@ struct VulkanGpu(Movable):
     ):
         if byte_count <= 0 or src.vk_buffer == 0 or dst.vk_buffer == 0:
             return
+        self._auto_flush_barriers(frame)
         self.rewind()
         var region = self.scratch(24)
         put64(region + 0, src_offset)
@@ -8852,6 +9164,7 @@ struct VulkanGpu(Movable):
         """Fills `dst[dst_offset .. +byte_count]` on the GPU via cached `vkCmdFillBuffer` (4-byte aligned)."""
         if byte_count <= 0 or dst.vk_buffer == 0:
             return
+        self._auto_flush_barriers(frame)
         self.rewind()
         var fn_fb = self.fn_cmd_fill_buffer if self.fn_cmd_fill_buffer != 0 else self.device_call("vkCmdFillBuffer")
         _ = call5(

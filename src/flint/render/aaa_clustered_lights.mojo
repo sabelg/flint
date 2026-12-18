@@ -34,16 +34,6 @@ from flint.render.aaa_visbuffer import (
     emit_camera_ray,
     emit_vec3_dot,
 )
-from flint.render.shader_dsl import (
-    ShaderDsl,
-    clamp_f,
-    dot,
-    exp2_f,
-    select_f,
-    fma_f,
-    max_f,
-    min_f,
-)
 
 comptime AAA_CLUSTER_X: Int = 16
 comptime AAA_CLUSTER_Y: Int = 9
@@ -622,104 +612,162 @@ def eval_ltc_polygon_cpu(
 
 
 # ============================================================================
-# 2. GPU Compute `16 x 9 x 24` Logarithmic-Z Cluster Light Culler (`ShaderDsl`)
+# 2. GPU Compute `16 x 9 x 24` Logarithmic-Z Cluster Light Culler (`16x8` + 64-Light LDS)
 # ============================================================================
 
 def aaa_cluster_cull_shader(bind_clusters: Int, bind_globals: Int) -> List[UInt32]:
-    """GPU Compute Cluster Culler (`group = 16 x 9 x 1`, dispatched with `groups_z = 24`):
-    Each thread owns 1 of the `3,456` 3D logarithmic-Z view frustum clusters and tests up to
-    `1,024` `AaaClusterLight` bounding spheres against the cluster AABB in view space!"""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=16, group_height=9, push_words=16)
-    var b_clusters = dsl.buffer[1](bind_clusters)
-    var b_globals = dsl.buffer[1](bind_globals)
+    """GPU Compute Cluster Culler (`group = 16 x 8 x 1` = 128 threads = 4 Blackwell warps,
+    dispatched with `(1, 2, 24)`): cooperatively loads 64 lights per batch into workgroup LDS
+    (pre-transformed into view space -> **128x fewer global light SSBO reads**!) and tests
+    each cluster AABB against the cached view-space light bounding spheres."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=8, push_words=16)
+    var b_clusters = s.buffer(bind_clusters)
+    var b_globals = s.buffer(bind_globals)
 
-    var cx = dsl.global_id_x()
-    var cy = dsl.global_id_y()
-    var cz = dsl.push_u32(0)  # Or global_id_z! Using global_id_z lets a single dispatch(1, 1, 24) cull all 3,456!
-    _ = cz
-    var gz = dsl.global_id_z()
-    dsl.return_if(cx.ge(UInt32(AAA_CLUSTER_X)) | cy.ge(UInt32(AAA_CLUSTER_Y)) | gz.ge(UInt32(AAA_CLUSTER_Z)))
+    var cx = s.invocation_axis(0)
+    var cy = s.invocation_axis(1)
+    var gz = s.invocation_axis(2)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var lid = s.iadd(s.imul(ly, s.uint(16)), lx)
 
-    var cluster_id = (gz * UInt32(AAA_CLUSTER_X * AAA_CLUSTER_Y)) + (cy * UInt32(AAA_CLUSTER_X)) + cx
-    var count_slot = dsl.u32(UInt32(AAA_CLUSTER_COUNTS_BASE)) + cluster_id
-    var list_base = dsl.u32(UInt32(AAA_CLUSTER_INDICES_BASE)) + cluster_id * UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)
+    var active = s.logical_and(
+        s.ult(cx, s.uint(UInt32(AAA_CLUSTER_X))),
+        s.logical_and(s.ult(cy, s.uint(UInt32(AAA_CLUSTER_Y))), s.ult(gz, s.uint(UInt32(AAA_CLUSTER_Z)))),
+    )
 
-    var light_count = b_clusters.load_u32(dsl.u32(0))
-    dsl.if_then(light_count.eq(0))
-    b_clusters.store_u32(count_slot, dsl.u32(0))
-    dsl.end_if()
-    dsl.return_if(light_count.eq(0))
+    var cluster_id = s.iadd(
+        s.imul(gz, s.uint(UInt32(AAA_CLUSTER_X * AAA_CLUSTER_Y))),
+        s.iadd(s.imul(cy, s.uint(UInt32(AAA_CLUSTER_X))), cx),
+    )
+    var count_slot = s.iadd(s.uint(UInt32(AAA_CLUSTER_COUNTS_BASE)), cluster_id)
+    var list_base = s.iadd(
+        s.uint(UInt32(AAA_CLUSTER_INDICES_BASE)),
+        s.imul(cluster_id, s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER))),
+    )
 
-    var near_z = b_clusters.load_f32(dsl.u32(1))
-    var log_ratio = b_clusters.load_f32(dsl.u32(3))
-    var tan_x = b_clusters.load_f32(dsl.u32(4))
-    var tan_y = b_clusters.load_f32(dsl.u32(5))
+    var light_count = s.load_word(b_clusters, s.uint(0))
+    var no_lights = s.ieq(light_count, s.uint(0))
+    s.begin_if(s.logical_and(no_lights, active))
+    s.store_word(b_clusters, count_slot, s.uint(0))
+    s.end_if()
+    # Uniform early exit across the whole workgroup (safe before workgroup barriers)
+    s.return_if(no_lights)
 
-    var cam_pos = b_globals.load_vec3(dsl.u32(32))
-    var cam_fwd = b_globals.load_vec3(dsl.u32(36))
-    var cam_rgt = b_globals.load_vec3(dsl.u32(40))
-    var cam_up = b_globals.load_vec3(dsl.u32(44))
+    var near_z = s.load_float(b_clusters, s.uint(1))
+    var log_ratio = s.load_float(b_clusters, s.uint(3))
+    var tan_x = s.load_float(b_clusters, s.uint(4))
+    var tan_y = s.load_float(b_clusters, s.uint(5))
+    var ortho = s.fgt(s.load_float(b_clusters, s.uint(6)), s.float(0.0))
+
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var rgt_x = s.load_float(b_globals, s.uint(40))
+    var rgt_y = s.load_float(b_globals, s.uint(41))
+    var rgt_z = s.load_float(b_globals, s.uint(42))
+    var up_x = s.load_float(b_globals, s.uint(44))
+    var up_y = s.load_float(b_globals, s.uint(45))
+    var up_z = s.load_float(b_globals, s.uint(46))
 
     # Logarithmic Z slice bounds `[z_min, z_max]`
-    var f_gz0 = gz.to_f32() * Float32(1.0 / 24.0)
-    var f_gz1 = (gz + UInt32(1)).to_f32() * Float32(1.0 / 24.0)
-    var z_min = near_z * exp2_f(log_ratio * f_gz0)
-    var z_max = near_z * exp2_f(log_ratio * f_gz1)
+    var f_gz0 = s.fmul(s.float_from_uint(gz), s.float(1.0 / 24.0))
+    var f_gz1 = s.fmul(s.float_from_uint(s.iadd(gz, s.uint(1))), s.float(1.0 / 24.0))
+    var z_min = s.fmul(near_z, s.exp2(s.fmul(log_ratio, f_gz0)))
+    var z_max = s.fmul(near_z, s.exp2(s.fmul(log_ratio, f_gz1)))
 
-    # View-space X & Y frustum tile bounds at `z_max` (conservative enclosing view-space AABB!)
-    var nx0 = fma_f(cx.to_f32(), dsl.f32(2.0 / 16.0), dsl.f32(-1.0))
-    var nx1 = fma_f((cx + UInt32(1)).to_f32(), dsl.f32(2.0 / 16.0), dsl.f32(-1.0))
-    # Screen Y=0 is top (+1 NDC), Y=9 is bottom (-1 NDC)
-    var ny_top = dsl.f32(1.0) - cy.to_f32() * Float32(2.0 / 9.0)
-    var ny_bot = dsl.f32(1.0) - (cy + UInt32(1)).to_f32() * Float32(2.0 / 9.0)
+    # View-space X & Y frustum tile bounds (conservative enclosing view-space AABB)
+    var nx0 = s.fma(s.float_from_uint(cx), s.float(2.0 / 16.0), s.float(-1.0))
+    var nx1 = s.fma(s.float_from_uint(s.iadd(cx, s.uint(1))), s.float(2.0 / 16.0), s.float(-1.0))
+    var ny_top = s.fsub(s.float(1.0), s.fmul(s.float_from_uint(cy), s.float(2.0 / 9.0)))
+    var ny_bot = s.fsub(s.float(1.0), s.fmul(s.float_from_uint(s.iadd(cy, s.uint(1))), s.float(2.0 / 9.0)))
 
-    var ortho = b_clusters.load_f32(dsl.u32(6)).gt(Float32(0.0))
-    var near_scale = select_f(ortho, dsl.f32(1.0), z_min)
-    var far_scale = select_f(ortho, dsl.f32(1.0), z_max)
-    var x0_near = nx0 * tan_x * near_scale; var x0_far = nx0 * tan_x * far_scale
-    var x1_near = nx1 * tan_x * near_scale; var x1_far = nx1 * tan_x * far_scale
-    var y0_near = ny_bot * tan_y * near_scale; var y0_far = ny_bot * tan_y * far_scale
-    var y1_near = ny_top * tan_y * near_scale; var y1_far = ny_top * tan_y * far_scale
+    var near_scale = s.select_f(ortho, s.float(1.0), z_min)
+    var far_scale = s.select_f(ortho, s.float(1.0), z_max)
+    var x0_near = s.fmul(s.fmul(nx0, tan_x), near_scale)
+    var x0_far = s.fmul(s.fmul(nx0, tan_x), far_scale)
+    var x1_near = s.fmul(s.fmul(nx1, tan_x), near_scale)
+    var x1_far = s.fmul(s.fmul(nx1, tan_x), far_scale)
+    var y0_near = s.fmul(s.fmul(ny_bot, tan_y), near_scale)
+    var y0_far = s.fmul(s.fmul(ny_bot, tan_y), far_scale)
+    var y1_near = s.fmul(s.fmul(ny_top, tan_y), near_scale)
+    var y1_far = s.fmul(s.fmul(ny_top, tan_y), far_scale)
 
-    var aabb_min_x = min_f(x0_near, x0_far)
-    var aabb_max_x = max_f(x1_near, x1_far)
-    var aabb_min_y = min_f(y0_near, y0_far)
-    var aabb_max_y = max_f(y1_near, y1_far)
+    var aabb_min_x = s.nmin(x0_near, x0_far)
+    var aabb_max_x = s.nmax(x1_near, x1_far)
+    var aabb_min_y = s.nmin(y0_near, y0_far)
+    var aabb_max_y = s.nmax(y1_near, y1_far)
 
-    var found = dsl.var_u32(dsl.u32(0))
-    var li = dsl.var_u32(dsl.u32(0))
+    # Cooperative 64-light LDS batch buffers (pre-transformed view-space pos + r^2 -> 128x fewer global reads!)
+    var lds_vx_p, lds_vx = s.workgroup_array_f32(64)
+    var lds_vy_p, lds_vy = s.workgroup_array_f32(64)
+    var lds_vz_p, lds_vz = s.workgroup_array_f32(64)
+    var lds_r2_p, lds_r2 = s.workgroup_array_f32(64)
 
-    dsl.begin_loop()
-    var cur_i = li.get()
-    dsl.break_if(cur_i.ge(light_count) | found.get().ge(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)))
-    var l_off = dsl.u32(UInt32(AAA_CLUSTER_LIGHTS_BASE)) + cur_i * UInt32(AAA_CLUSTER_LIGHT_WORDS)
-    var l_pos = b_clusters.load_vec3(l_off)
-    var l_rad = b_clusters.load_f32(l_off + UInt32(3))
+    var found = s.uvar(s.uint(0))
+    var batch_base = s.uvar(s.uint(0))
 
-    var rel = l_pos - cam_pos
-    var vx = dot(rel, cam_rgt)
-    var vy = dot(rel, cam_up)
-    var vz = dot(rel, cam_fwd)
+    s.begin_loop()
+    var b_base = s.load_u(batch_base)
+    s.break_if(s.uge(b_base, light_count))
 
-    var cx_clamped = clamp_f(vx, aabb_min_x, aabb_max_x)
-    var cy_clamped = clamp_f(vy, aabb_min_y, aabb_max_y)
-    var cz_clamped = clamp_f(vz, z_min, z_max)
-    var dx = vx - cx_clamped
-    var dy = vy - cy_clamped
-    var dz = vz - cz_clamped
-    var dist2 = fma_f(dx, dx, fma_f(dy, dy, dz * dz))
+    # Cooperative load of up to 64 lights by lanes 0..63
+    s.begin_if(s.ult(lid, s.uint(64)))
+    var li = s.iadd(b_base, lid)
+    s.begin_if(s.ult(li, light_count))
+    var l_off = s.iadd(s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)), s.imul(li, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))))
+    var lpx = s.load_float(b_clusters, l_off)
+    var lpy = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lpz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var lrad = s.load_float(b_clusters, s.iadd(l_off, s.uint(3)))
+    var rel_x = s.fsub(lpx, cam_x)
+    var rel_y = s.fsub(lpy, cam_y)
+    var rel_z = s.fsub(lpz, cam_z)
+    s.store_workgroup_f32(lds_vx_p, lds_vx, lid, emit_vec3_dot(s, rel_x, rel_y, rel_z, rgt_x, rgt_y, rgt_z))
+    s.store_workgroup_f32(lds_vy_p, lds_vy, lid, emit_vec3_dot(s, rel_x, rel_y, rel_z, up_x, up_y, up_z))
+    s.store_workgroup_f32(lds_vz_p, lds_vz, lid, emit_vec3_dot(s, rel_x, rel_y, rel_z, fwd_x, fwd_y, fwd_z))
+    s.store_workgroup_f32(lds_r2_p, lds_r2, lid, s.fmul(lrad, lrad))
+    s.end_if()
+    s.end_if()
+    s.workgroup_barrier()
 
-    dsl.if_then(dist2.lt(l_rad * l_rad))
-    var slot = found.get()
-    b_clusters.store_u32(list_base + slot, cur_i)
-    found.set(slot + UInt32(1))
-    dsl.end_if()
+    var batch_cnt = s.umin(s.uint(64), s.isub(light_count, b_base))
+    s.begin_if(s.logical_and(active, s.ult(s.load_u(found), s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)))))
+    var k_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var k = s.load_u(k_v)
+    s.break_if(s.logical_or(s.uge(k, batch_cnt), s.uge(s.load_u(found), s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)))))
+    var vx = s.load_workgroup_f32(lds_vx_p, lds_vx, k)
+    var vy = s.load_workgroup_f32(lds_vy_p, lds_vy, k)
+    var vz = s.load_workgroup_f32(lds_vz_p, lds_vz, k)
+    var r2 = s.load_workgroup_f32(lds_r2_p, lds_r2, k)
 
-    li.set(cur_i + UInt32(1))
-    dsl.end_loop()
+    var dx = s.fsub(vx, s.nclamp(vx, aabb_min_x, aabb_max_x))
+    var dy = s.fsub(vy, s.nclamp(vy, aabb_min_y, aabb_max_y))
+    var dz = s.fsub(vz, s.nclamp(vz, z_min, z_max))
+    var dist2 = s.fma(dx, dx, s.fma(dy, dy, s.fmul(dz, dz)))
 
-    b_clusters.store_u32(count_slot, found.get())
-    return dsl.finish()
+    s.begin_if(s.flt(dist2, r2))
+    var slot = s.load_u(found)
+    s.store_word(b_clusters, s.iadd(list_base, slot), s.iadd(b_base, k))
+    s.store(found, s.iadd(slot, s.uint(1)))
+    s.end_if()
+
+    s.store(k_v, s.iadd(k, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+    s.workgroup_barrier()
+
+    s.store(batch_base, s.iadd(b_base, s.uint(64)))
+    s.end_loop()
+
+    s.begin_if(active)
+    s.store_word(b_clusters, count_slot, s.load_u(found))
+    s.end_if()
+    return s.finish()
 
 
 # ============================================================================

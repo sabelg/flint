@@ -2249,6 +2249,7 @@ def aaa_visbuffer_tile_classify_shader() -> List[UInt32]:
         push_words=AAA_PUSH_WORDS,
         enable_bindless=False,
         enable_ray_query=False,
+        enable_subgroups=True,
     )
     var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
@@ -2284,19 +2285,18 @@ def aaa_visbuffer_tile_classify_shader() -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    var lds_mask = s.workgroup_array_u32(64)
-    s.store_workgroup_u32(lds_mask[0], lds_mask[1], lid, s.load_u(my_mask))
+    # Subgroup `OpGroupNonUniformBitwiseOr` reduction: collapses 6-step 7-barrier LDS tree -> 1 barrier!
+    # Every subgroup size >= 8 (Wave8/16/32/64) contains a lane with `(lid & 7) == 0`.
+    var sg_mask = s.subgroup_bitwise_or(s.load_u(my_mask))
+    var lds_mask = s.workgroup_array_u32(8)
+    s.begin_if(s.ieq(s.bit_and(lid, s.uint(7)), s.uint(0)))
+    s.store_workgroup_u32(lds_mask[0], lds_mask[1], s.shr(lid, s.uint(3)), sg_mask)
+    s.end_if()
     s.workgroup_barrier()
 
-    for stride in [32, 16, 8, 4, 2, 1]:
-        s.begin_if(s.ult(lid, s.uint(UInt32(stride))))
-        var a_m = s.load_workgroup_u32(lds_mask[0], lds_mask[1], lid)
-        var b_m = s.load_workgroup_u32(lds_mask[0], lds_mask[1], s.iadd(lid, s.uint(UInt32(stride))))
-        s.store_workgroup_u32(lds_mask[0], lds_mask[1], lid, s.bit_or(a_m, b_m))
-        s.end_if()
-        s.workgroup_barrier()
-
     var tile_mask = s.load_workgroup_u32(lds_mask[0], lds_mask[1], s.uint(0))
+    for sg_slot in range(1, 8):
+        tile_mask = s.bit_or(tile_mask, s.load_workgroup_u32(lds_mask[0], lds_mask[1], s.uint(UInt32(sg_slot))))
     var tile_coord = s.bit_or(s.bit_and(wg_x, s.uint(0xFFFF)), s.shl(s.bit_and(wg_y, s.uint(0xFFFF)), s.uint(16)))
     s.begin_if(s.ult(lid, s.uint(UInt32(AAA_SHADE_CLASS_COUNT))))
     s.begin_if(s.logical_and(s.ieq(wg_x, s.uint(0)), s.ieq(wg_y, s.uint(0))))

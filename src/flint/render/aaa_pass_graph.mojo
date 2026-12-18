@@ -121,6 +121,8 @@ def build_v6_ssa_aaa_render_graph(
     enable_pathtrace: Bool = False,
     tsr4_parity: Int = 0,
     enable_async_blas_refit: Bool = False,
+    enable_gpu_particle_sim: Bool = False,
+    enable_ocean_fft: Bool = False,
 ) -> AaaRenderGraphIds:
     """Builds the live Flint v12 SSA-versioned DAG with explicit `ResourceVersion` edges,
     dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM/Atmosphere/Cloud split,
@@ -139,16 +141,16 @@ def build_v6_ssa_aaa_render_graph(
     var r_hiz = rg.add_resource("ReverseZDepth", pix_r * 4, transient=True, is_image=True)
     var r_vis = rg.add_resource("VisBuffer64", pix_r * 8, transient=True, is_image=True)
     var r_tsr4_cur = rg.add_resource(
-        "Tsr4CurTransientImg", max(4096, max(eff_tsr4_cur_req.size, pix_r * 8)), transient=True, is_image=True
+        "Tsr4CurTransientImg", max(4096, max(eff_tsr4_cur_req.size, pix_r * 4)), transient=True, is_image=True
     )
     var r_tsr4_meta = rg.add_resource(
         "Tsr4MetaTransientImg", max(4096, max(req_tsr4_meta.size, pix_r * 8)), transient=True, is_image=True
     )
     var r_vsm_img = rg.add_resource("VsmPhysicalAtlasImg", 2048 * 2048 * 4, transient=False, is_image=True)
-    var r_tsr4_hist_a = rg.add_resource("Tsr4HistAImg", pix_o * 8, transient=False, is_image=True)
-    var r_tsr4_hist_b = rg.add_resource("Tsr4HistBImg", pix_o * 8, transient=False, is_image=True)
-    var r_tsr4_lock_a = rg.add_resource("Tsr4LockAImg", pix_o * 8, transient=False, is_image=True)
-    var r_tsr4_lock_b = rg.add_resource("Tsr4LockBImg", pix_o * 8, transient=False, is_image=True)
+    var r_tsr4_hist_a = rg.add_resource("Tsr4HistAImg", pix_o * 4, transient=False, is_image=True)
+    var r_tsr4_hist_b = rg.add_resource("Tsr4HistBImg", pix_o * 4, transient=False, is_image=True)
+    var r_tsr4_lock_a = rg.add_resource("Tsr4LockAImg", pix_o * 4, transient=False, is_image=True)
+    var r_tsr4_lock_b = rg.add_resource("Tsr4LockBImg", pix_o * 4, transient=False, is_image=True)
     var r_vsm_req = rg.add_resource("VsmPageRequests", VSM_TABLE_WORDS * 4, transient=False, is_image=False)
     var r_hdr = rg.add_resource("LinearHdrScratch", pix_r * 32, transient=True, is_image=False)
     var r_svgf = rg.add_resource("SvgfPingPong", pix_r * 32, transient=False, is_image=False)
@@ -167,6 +169,9 @@ def build_v6_ssa_aaa_render_graph(
     var r_dyn_blas = rg.add_resource("DynamicBlasRefit", 4096, transient=False, is_image=False)
     var r_surfcache = rg.add_resource("SurfaceCacheAndWrc", 4096 * 16, transient=False, is_image=False)
     var r_clusters = rg.add_resource("ClusterLightsGrid", 65536, transient=False, is_image=False)
+    var r_tile_classify = rg.add_resource("TileClassifyLists", max(4096, pix_r // 4), transient=False, is_image=False)
+    var r_particle_sim = rg.add_resource("GpuParticleSimBuf", 65536, transient=False, is_image=False)
+    var r_ocean_fft = rg.add_resource("OceanFftSurfaceBuf", 65536, transient=False, is_image=False)
     var r_nrc_q = rg.add_resource("NrcQueryBuf", max(4096, pix_r * 16), transient=False, is_image=False)
     var r_nrc_r = rg.add_resource("NrcRadianceBuf", max(4096, pix_r * 12), transient=False, is_image=False)
     var r_nrc_t = rg.add_resource("NrcTrainBuf", 65536, transient=False, is_image=False)
@@ -300,13 +305,35 @@ def build_v6_ssa_aaa_render_graph(
     p1b.append(w_dep2[0].copy())
     _ = rg.add_pass_ssa("VisBufferAlphaMaskAndP2", p1b, RG_QUEUE_GRAPHICS, can_merge_dynamic_rendering=True)
 
-    # Dependent Async-Compute pre-lighting wave: VSM page marking (reads VisBuffer + Depth)
+    # VSM page marking stays on `RG_QUEUE_GRAPHICS` (kills 0%-overlap async split & preserves exclusive VisBuffer/Depth DCC/HTILE!)
     var w_vsm = rg.ssa_write(r_vsm_req, RG_USAGE_COMPUTE_WRITE)
     var p2 = List[RgResourceAccess]()
     p2.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p2.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p2.append(w_vsm[0].copy())
-    _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_ASYNC_COMPUTE)
+    _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_GRAPHICS)
+
+    # Real Async Compute Overlap (`RG_QUEUE_ASYNC_COMPUTE`): zero VisBuffer/Depth dependency -> overlaps with VisBuffer/VSM!
+    var w_cl = rg.ssa_write(r_clusters, RG_USAGE_COMPUTE_WRITE)
+    var p_cl_async = List[RgResourceAccess]()
+    p_cl_async.append(w_cl[0].copy())
+    _ = rg.add_pass_ssa("ClusterLightAssignAsync", p_cl_async, RG_QUEUE_ASYNC_COMPUTE)
+
+    var v_psim = rg.ssa_current_version(r_particle_sim)
+    if enable_gpu_particle_sim:
+        var w_psim = rg.ssa_write(r_particle_sim, RG_USAGE_COMPUTE_WRITE)
+        var p_psim = List[RgResourceAccess]()
+        p_psim.append(w_psim[0].copy())
+        _ = rg.add_pass_ssa("GpuParticleSim", p_psim, RG_QUEUE_ASYNC_COMPUTE)
+        v_psim = w_psim[1]
+
+    var v_ocean = rg.ssa_current_version(r_ocean_fft)
+    if enable_ocean_fft:
+        var w_oc = rg.ssa_write(r_ocean_fft, RG_USAGE_COMPUTE_WRITE)
+        var p_oc = List[RgResourceAccess]()
+        p_oc.append(w_oc[0].copy())
+        _ = rg.add_pass_ssa("OceanFft", p_oc, RG_QUEUE_ASYNC_COMPUTE)
+        v_ocean = w_oc[1]
 
     # Pre-shade lighting preparation passes on Graphics queue
     # Only the graphics pass rasterizes the atlas. Async compute writes page requests.
@@ -348,14 +375,15 @@ def build_v6_ssa_aaa_render_graph(
         v_rt_sun = w_rs[1]
 
     # Fine-grained Deferred Lighting sub-passes:
-    #   1. `DeferredTileClassifyAndClusters`: tile material classification + 16x9x24 clustered light grid
+    #   1. `DeferredTileClassifyAndClusters`: tile material classification + local shadow maps (reads async `ClusterLightAssignAsync`)
     #   2. `DeferredMultiLobeRtShade`: per-class BSDF shading, VSM/RT shadows, reflections & indirect GI
     #   3. `SdfGiAndSurfaceCacheUpdate`: non-RT FLSD 5-cone SDF AO/GI + Lumen surface cache / WRC update
-    var w_cl = rg.ssa_write(r_clusters, RG_USAGE_COMPUTE_WRITE)
+    var w_tc = rg.ssa_write(r_tile_classify, RG_USAGE_COMPUTE_WRITE)
     var p3a = List[RgResourceAccess]()
     p3a.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p3a.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
-    p3a.append(w_cl[0].copy())
+    p3a.append(rg.ssa_read(w_cl[1], RG_USAGE_COMPUTE_READ))
+    p3a.append(w_tc[0].copy())
     _ = rg.add_pass_ssa("DeferredTileClassifyAndClusters", p3a, RG_QUEUE_GRAPHICS)
 
     var w_hdr1 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
@@ -366,6 +394,7 @@ def build_v6_ssa_aaa_render_graph(
     p3.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(v_atlas, RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_cl[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(w_tc[1], RG_USAGE_COMPUTE_READ))
     if enable_sota_shadow_gpu:
         p3.append(rg.ssa_read(v_sota_sh, RG_USAGE_COMPUTE_READ))
     if enable_sota_atmo:
@@ -419,7 +448,7 @@ def build_v6_ssa_aaa_render_graph(
         var psr = List[RgResourceAccess]()
         psr.append(rg.ssa_read(w_svgf[1], RG_USAGE_COMPUTE_READ))
         psr.append(w_sr[0].copy())
-        _ = rg.add_pass_ssa("SpecReblur", psr, RG_QUEUE_GRAPHICS)
+        _ = rg.add_pass_ssa("SpecReblur", psr, RG_QUEUE_ASYNC_COMPUTE)
 
     # Fine-grained Translucency & VFX sub-passes:
     #   1. `KBufferOitAndGlassWater`: refractive glass, shallow-water / HZB water & 4-node K-buffer OIT
@@ -433,6 +462,8 @@ def build_v6_ssa_aaa_render_graph(
     p5.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
     if enable_froxel:
         p5.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
+    if enable_ocean_fft:
+        p5.append(rg.ssa_read(v_ocean, RG_USAGE_COMPUTE_READ))
     p5.append(w_hdr2[0].copy())
     p5.append(w_oit1[0].copy())
     _ = rg.add_pass_ssa("KBufferOitAndGlassWater", p5, RG_QUEUE_GRAPHICS)
@@ -444,6 +475,8 @@ def build_v6_ssa_aaa_render_graph(
     p5b.append(rg.ssa_read(w_oit1[1], RG_USAGE_COMPUTE_READ))
     if enable_froxel:
         p5b.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
+    if enable_gpu_particle_sim:
+        p5b.append(rg.ssa_read(v_psim, RG_USAGE_COMPUTE_READ))
     p5b.append(w_hdr2b[0].copy())
     p5b.append(w_oit[0].copy())
     _ = rg.add_pass_ssa("GpuParticlesAndVfxComposite", p5b, RG_QUEUE_GRAPHICS)

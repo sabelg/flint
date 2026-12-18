@@ -15,13 +15,20 @@ from flint.platform.vulkan import (
     INDEX_TYPE_UINT32,
     PIPELINE_COMPUTE,
     PIPELINE_DRAW_INDIRECT,
+    PIPELINE_TRANSFER,
     PIPELINE_VERTEX_SHADER,
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_WRITE,
     ACCESS_INDIRECT_READ,
 )
 from flint.render.depth_geometry import depth_geometry
-from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.spirv import (
+    AaaSpirvModule,
+    GROUP_OP_EXCLUSIVE_SCAN,
+    GROUP_OP_REDUCE,
+    MODEL_GL_COMPUTE,
+)
 
 comptime _PUSH = 16
 
@@ -145,13 +152,17 @@ def _read(mut s: AaaSpirvModule, b: UInt32, base: UInt32, k: Int) -> UInt32:
     return s.load_float(b, _at(s, base, k))
 
 
-def draw_plan_shader(instance: Bool = False) -> List[UInt32]:
+def draw_plan_shader(instance: Bool = False, compact_visible: Bool = True) -> List[UInt32]:
     """Test the transformed box, choose LOD from projected error and emit
-    one stable five-word draw per object. Disabled draws have zero instances.
+    five-word draws. When `compact_visible=True` (default), stream-compacts ONLY visible
+    draws via subgroup ballot+count+elect and emits per-view `draw_count` at binding
+    `5 if instance else 3` for `vkCmdDrawIndexedIndirectCount` (zero empty `instanceCount=0` commands!).
     Input layouts match tools/scene_stream/gpu.mjs. The camera origin is
     removed before dot products to retain precision on translated scenes.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=_PUSH)
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=_PUSH, enable_subgroups=compact_visible
+    )
     var table = s.buffer(0)
     var cameras = s.buffer(1)
     var result = s.buffer(2)
@@ -232,6 +243,27 @@ def draw_plan_shader(instance: Bool = False) -> List[UInt32]:
         s.store(cursor, s.iadd(j, s.uint(1)))
         s.end_loop()
         visible = s.load_u(copies)
+    if compact_visible:
+        var counts = s.buffer(5 if instance else 3)
+        s.return_if(s.ieq(visible, s.uint(0)))
+        # Subgroup stream compaction per view `v` (uniform across 64x1 workgroup!)
+        var mask = s.subgroup_ballot(s.bool_true())
+        var sg_cnt = s.subgroup_ballot_bit_count(mask, GROUP_OP_REDUCE)
+        var sg_off = s.subgroup_ballot_bit_count(mask, GROUP_OP_EXCLUSIVE_SCAN)
+        var base_v = s.uvar(s.uint(0))
+        s.begin_if(s.subgroup_elect())
+        s.store(base_v, s.atomic_add_word(counts, v, sg_cnt))
+        s.end_if()
+        var out_slot = s.iadd(s.subgroup_broadcast_first(s.load_u(base_v)), sg_off)
+        s.begin_if(s.ult(out_slot, slots))
+        var dst = s.imul(s.iadd(s.imul(v, slots), out_slot), s.uint(5))
+        s.store_word(result, dst, s.load_word(table, _at(s, page, 1)))
+        s.store_word(result, _at(s, dst, 1), visible)
+        s.store_word(result, _at(s, dst, 2), s.load_word(table, page))
+        s.store_word(result, _at(s, dst, 3), s.uint(0))
+        s.store_word(result, _at(s, dst, 4), first)
+        s.end_if()
+        return s.finish()
     var dst = s.imul(s.iadd(s.imul(v, slots), slot), s.uint(5))
     s.store_word(result, dst, s.load_word(table, _at(s, page, 1)))
     s.store_word(result, _at(s, dst, 1), visible)
@@ -242,13 +274,11 @@ def draw_plan_shader(instance: Bool = False) -> List[UInt32]:
 
 
 struct GpuDrawPlan(Movable):
-    """Fixed slots keep draw order deterministic without an atomic scan.
+    """Stream-compacted GPU draw plan emitting per-view `draw_counts` for `vkCmdDrawIndexedIndirectCount`
+    (zero empty `instanceCount=0` commands submitted to the GPU!).
     Supply globally rebased index ranges and enable drawIndirectFirstInstance.
     With instance=True, the mapped table must stay immutable and draws must
-    share a material and pipeline. Draw self.slots commands per view. If
-    self.slots < self.draws, load instance_ids[InstanceIndex] in the vertex
-    shader to get the original ID. Otherwise use InstanceIndex directly.
-    min_saved can raise the bar for enabling the extra storage lookup.
+    share a material and pipeline.
     """
 
     var kernel: SceneKernel
@@ -256,6 +286,7 @@ struct GpuDrawPlan(Movable):
     var slots: Int
     var runs: GpuBuffer
     var instance_ids: GpuBuffer
+    var draw_counts: GpuBuffer
     var capacity: Int
     var views: Int
     var params: List[UInt32]
@@ -290,6 +321,7 @@ struct GpuDrawPlan(Movable):
         self.slots = draws
         self.runs = GpuBuffer()
         self.instance_ids = GpuBuffer()
+        self.draw_counts = GpuBuffer()
         self.views = views
         self.capacity = capacity
         self.params = List[UInt32](length=_PUSH, fill=0)
@@ -319,10 +351,13 @@ struct GpuDrawPlan(Movable):
             if draws - self.slots < min_saved:
                 self.slots = draws
         var compact = self.slots < draws
-        self.kernel = SceneKernel(vk, draw_plan_shader(compact), 5 if compact else 3)
+        self.kernel = SceneKernel(vk, draw_plan_shader(compact, compact_visible=True), 6 if compact else 4)
         try:
             self.kernel.bind(vk, 0, table, 20 * draws)
             self.kernel.bind(vk, 1, cameras, 32 * views)
+            self.draw_counts = vk.create_buffer(max(4096, 4 * capacity), local=True)
+            if not self.draw_counts.vk_buffer:
+                raise Error("Draw count buffer unavailable")
             if compact:
                 self.runs = vk.create_buffer(8 * draws, local=False)
                 self.instance_ids = vk.create_buffer(4 * draws * capacity, local=False, cpu_reads=True)
@@ -330,9 +365,12 @@ struct GpuDrawPlan(Movable):
                     raise Error("Instance buffers unavailable")
                 self.kernel.bind(vk, 3, self.runs, 2 * draws)
                 self.kernel.bind(vk, 4, self.instance_ids, draws * capacity)
+                self.kernel.bind(vk, 5, self.draw_counts, capacity)
                 _ = external_call["memcpy", Int](self.runs.cpu_address, Int(runs.unsafe_ptr()), draws * 8)
                 keep(runs)
                 self.params[2] = UInt32(self.slots)
+            else:
+                self.kernel.bind(vk, 3, self.draw_counts, capacity)
             self.kernel.bind(vk, 2, output, 5 * self.slots * capacity)
         except e:
             self.close(vk)
@@ -341,6 +379,8 @@ struct GpuDrawPlan(Movable):
     def record(mut self, mut vk: VulkanGpu, frame: Int, start: Int, count: Int) raises:
         if start < 0 or count < 1 or count > self.capacity or start > self.views - count:
             raise Error("Camera selection outside resident views")
+        vk.fill_buffer(frame, self.draw_counts, 0, count * 4, 0)
+        vk.barrier(frame, PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE, PIPELINE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
         self.params[1] = UInt32(start)
         self.kernel.record(vk, frame, self.params, self.draws, count)
         var stage = PIPELINE_DRAW_INDIRECT
@@ -350,8 +390,22 @@ struct GpuDrawPlan(Movable):
             access |= ACCESS_SHADER_READ
         vk.barrier(frame, PIPELINE_COMPUTE, ACCESS_SHADER_WRITE, stage, access)
 
+    def draw_indexed_indirect_count(self, mut vk: VulkanGpu, frame: Int, view_index: Int, output: GpuBuffer):
+        """Issues `vkCmdDrawIndexedIndirectCount` using the GPU-compacted visible draw count for `view_index`."""
+        vk.draw_indexed_indirect_count(
+            frame,
+            output,
+            view_index * self.slots * 20,
+            self.draw_counts,
+            view_index * 4,
+            self.slots,
+            20,
+        )
+
     def close(mut self, mut vk: VulkanGpu):
         self.kernel.close(vk)
+        if self.draw_counts.vk_buffer:
+            vk.destroy_buffer(self.draw_counts)
         if self.instance_ids.vk_buffer:
             vk.destroy_buffer(self.instance_ids)
         if self.runs.vk_buffer:

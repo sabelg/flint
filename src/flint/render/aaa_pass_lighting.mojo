@@ -211,7 +211,7 @@ def record_froxel_volumetrics_pass(
         desc_set,
         push_scratch,
         (AAA_FROXEL_X + 7) // 8,
-        (AAA_FROXEL_Y + 5) // 6,
+        (AAA_FROXEL_Y + 3) // 4,
         AAA_FROXEL_Z,
     )
     vk.memory_barrier2(
@@ -232,7 +232,7 @@ def record_froxel_volumetrics_pass(
         desc_set,
         push_scratch,
         (AAA_FROXEL_X + 7) // 8,
-        (AAA_FROXEL_Y + 5) // 6,
+        (AAA_FROXEL_Y + 3) // 4,
         1,
     )
     if use_prof and q_fi + 1 < q_limit:
@@ -360,15 +360,15 @@ def record_svgf_denoise_pass(
         (render_w + 7) // 8,
         (render_h + 7) // 8,
     )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
-
     var n_steps = ((svgf_passes + 1) // 2) * 2
+    if n_steps > 0:
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
     for st_i in range(n_steps):
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(render_w)
@@ -387,13 +387,14 @@ def record_svgf_denoise_pass(
             (render_w + 7) // 8,
             (render_h + 7) // 8,
         )
-        vk.memory_barrier2(
-            cur_slot,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-        )
+        if st_i + 1 < n_steps:
+            vk.memory_barrier2(
+                cur_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+            )
     if use_prof and q_sv + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_sv + 1, PIPELINE_BOTTOM)
 

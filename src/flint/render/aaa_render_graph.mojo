@@ -1279,8 +1279,8 @@ struct AaaRenderGraph(Movable):
                             aliased_overlap = True
                             break
                     if aliased_overlap:
-                        var dst_st = PIPELINE_ALL_COMMANDS
-                        var dst_ac = Int(ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE)
+                        var dst_st = PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER
+                        var dst_ac = Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_TRANSFER_WRITE)
                         var dst_layout = LAYOUT_UNDEFINED
                         for acc in self.passes[p_idx].accesses:
                             if acc.resource_id == r:
@@ -1293,12 +1293,24 @@ struct AaaRenderGraph(Movable):
                         # Aliased transient images MUST emit a LAYOUT_UNDEFINED -> target layout image barrier
                         if is_img_r:
                             aliased_img_init[r] = True
+                        var alias_src_st = (
+                            PIPELINE_COMPUTE
+                            | PIPELINE_COLOR_ATTACHMENT_OUTPUT
+                            | PIPELINE_LATE_FRAGMENT_TESTS
+                            | PIPELINE_TRANSFER
+                        )
+                        var alias_src_ac = Int(
+                            ACCESS_SHADER_WRITE
+                            | ACCESS_COLOR_ATTACHMENT_WRITE
+                            | ACCESS_DEPTH_ATTACHMENT_WRITE
+                            | ACCESS_TRANSFER_WRITE
+                        )
                         self.barriers.append(
                             RgBarrierRecord(
                                 p_idx,
                                 r,
-                                PIPELINE_ALL_COMMANDS,
-                                Int(ACCESS_MEMORY_WRITE),
+                                alias_src_st,
+                                alias_src_ac,
                                 dst_st,
                                 dst_ac,
                                 False,

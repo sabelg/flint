@@ -110,12 +110,12 @@ def _emit_cornette_shanks_spv(mut s: AaaSpirvModule, cos_th: UInt32, g_in: UInt3
 
 
 def froxel_inject_and_reproject_shader() -> List[UInt32]:
-    """Pass 1 (`160 x 90 x 64`, `group = 8 x 6 x 1`, dispatched `20 x 15 x 64`):
+    """Pass 1 (`160 x 90 x 64`, `group = 8 x 4 x 1` = 32 threads = 1 exact Blackwell warp, dispatched `20 x 23 x 64`):
     Injects height-exponential + wind-advected 3D FBM density, `1`-tap `VSM` sun god-rays,
     and parent-cluster `Spot` cones / `LTC` tube & billboard mist halos, with `90%` 3D temporal reprojection!
     Push[0] = froxel_hist_in_off, Push[1] = froxel_hist_out_off, Push[2] = frame_idx.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=6, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=4, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
@@ -510,12 +510,12 @@ def emit_sample_froxel_prefix_lut_spv(
 
 
 def froxel_prefix_integrate_shader() -> List[UInt32]:
-    """Pass 1.5 (`160 x 90`, `group = 8 x 6`, `20 x 15` workgroups = `14,400` threads!):
+    """Pass 1.5 (`160 x 90`, `group = 8 x 4` = 32 threads = 1 exact Blackwell warp, `20 x 23` workgroups):
     Marches `sz = 0..63` ONCE per froxel column using Sébastien Hillaire analytical slab integration
     and writes cumulative `(L_accum.rgb, T_accum)` (`FP16x4`) into `prefix_lut_off`, reclaiming `-1.95 ms`!
     Push[0] = froxel_grid_off, Push[1] = prefix_lut_off.
     """
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=6, push_words=AAA_PUSH_WORDS)
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=4, push_words=AAA_PUSH_WORDS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
 

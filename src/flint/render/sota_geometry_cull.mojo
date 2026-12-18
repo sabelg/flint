@@ -37,7 +37,14 @@ from flint.platform.vulkan import (
     PIPELINE_COMPUTE,
     PIPELINE_DRAW_INDIRECT,
 )
-from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.spirv import (
+    AaaSpirvModule,
+    GROUP_OP_EXCLUSIVE_SCAN,
+    GROUP_OP_REDUCE,
+    MODEL_GL_COMPUTE,
+    SCOPE_DEVICE,
+    SCOPE_WORKGROUP,
+)
 from flint.render.aaa_visbuffer import (
     AAA_FLVM_RESIDENCY_WORDS,
     AAA_INSTANCE_FLVM_PAGE_BIT,
@@ -103,11 +110,31 @@ def _emit_proj_error(
     return s.select_f(s.fge(err, s.float(1.0e30)), s.float(3.0e38), pe2)
 
 
+def _emit_subgroup_atomic_append(
+    mut s: AaaSpirvModule, buf: UInt32, counter_word: UInt32
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """Subgroup ballot+count+elect compaction (`32x-64x` fewer global `atomicAdd`s!):
+    Returns `(slot, base, count, is_elected)` for all active invocations."""
+    var mask = s.subgroup_ballot(s.bool_true())
+    var count = s.subgroup_ballot_bit_count(mask, GROUP_OP_REDUCE)
+    var local_off = s.subgroup_ballot_bit_count(mask, GROUP_OP_EXCLUSIVE_SCAN)
+    var elected = s.subgroup_elect()
+    var base_v = s.uvar(s.uint(0))
+    s.begin_if(elected)
+    s.store(base_v, s.atomic_add_word(buf, counter_word, count))
+    s.end_if()
+    var base = s.subgroup_broadcast_first(s.load_u(base_v))
+    var slot = s.iadd(base, local_off)
+    return (slot, base, count, elected)
+
+
 def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     """Push: [0] instance_count [1] max_draws [2] cone (1/0) [3] occlusion (1/0) [4] screen_w [5] screen_h
     [6] lod threshold px (f32) [7] phase (0/1) [8] stats (1/0) [9] RT bias base m (f32, 0 = off) [10] RT bias slope.  Phase 1 grid: X = instance / 8, Y = meshlet / 8;
-    phase 2 grid: X = candidate / 64."""
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=SOTA_PUSH_WORDS)
+    phase 2 grid: X = candidate / 64 (driven via `vkCmdDispatchIndirect` at `b_cand[1..3]`)."""
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=SOTA_PUSH_WORDS, enable_subgroups=True
+    )
     var b_meshlets = s.buffer(SOTA_BIND_MESHLETS)
     var b_instances = s.buffer(SOTA_BIND_INSTANCES)
     var b_indirect = s.buffer(SOTA_BIND_INDIRECT)
@@ -412,7 +439,15 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var occluded = s.flt(s.load_f(max_d), hz_far)
     s.begin_if(occluded)
     s.begin_if(is_p1)
-    var cs = s.atomic_add_word(b_cand, s.uint(0), s.uint(1))
+    var cand_alloc = _emit_subgroup_atomic_append(s, b_cand, s.uint(0))
+    var cs = cand_alloc[0]
+    s.begin_if(cand_alloc[3])
+    var new_cand_total = s.umin(s.iadd(cand_alloc[1], cand_alloc[2]), max_draws)
+    var p2_gx = s.shr(s.iadd(new_cand_total, s.uint(63)), s.uint(6))
+    _ = s.atomic_umax_word(b_cand, s.uint(1), p2_gx)
+    s.store_word(b_cand, s.uint(2), s.uint(1))
+    s.store_word(b_cand, s.uint(3), s.uint(1))
+    s.end_if()
     s.begin_if(s.ult(cs, max_draws))
     var cand_wo = s.iadd(s.uint(4), s.imul(cs, s.uint(2)))
     s.store_word(b_cand, cand_wo, inst_idx)
@@ -442,9 +477,12 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
             ),
         )
         s.begin_if(is_sw_micro)
-        var sw_slot = s.atomic_add_word(b_indirect, s.uint(1), s.uint(1))
+        var sw_alloc = _emit_subgroup_atomic_append(s, b_indirect, s.uint(1))
+        var sw_slot = sw_alloc[0]
+        s.begin_if(sw_alloc[3])
         s.store_word(b_indirect, s.uint(2), s.uint(1))
         s.store_word(b_indirect, s.uint(3), s.uint(1))
+        s.end_if()
         s.begin_if(s.ult(sw_slot, max_draws))
         var sw_pair_slot = s.iadd(sw_dp_base, sw_slot)
         emit_sota_draw_pair_write(s, b_draw_pairs, sw_pair_slot, inst_idx, ml_id)
@@ -456,7 +494,8 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
         s.return_if(is_sw_micro)
 
     # ---- Append VkDrawIndexedIndirectCommand (or VkDrawIndirectCommand for PackedMeshlets) + BIND_AAA_DRAW_PAIRS ----
-    var slot = s.atomic_add_word(b_indirect, s.uint(0), s.uint(1))
+    var draw_alloc = _emit_subgroup_atomic_append(s, b_indirect, s.uint(0))
+    var slot = draw_alloc[0]
     s.begin_if(s.ult(slot, max_draws))
     var pair_slot = s.select_u(is_p1, slot, s.iadd(max_draws, slot))
     emit_sota_draw_pair_write(s, b_draw_pairs, pair_slot, inst_idx, ml_id)
@@ -516,6 +555,193 @@ def sota_hiz_reduce_shader() -> List[UInt32]:
     var c = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy1, sw), sx0)))
     var d = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy1, sw), sx1)))
     s.store_float(b_hiz, s.iadd(doff, s.iadd(s.imul(y, dw), x)), s.nmin(s.nmin(a, b), s.nmin(c, d)))
+    return s.finish()
+
+
+def sota_hiz_spd_shader() -> List[UInt32]:
+    """Single-Pass AMD SPD Hi-Z Downsampler (`16x16` workgroup = `64x64` tile, collapses 22 Hi-Z barriers -> 2!).
+    Computes exact reverse-Z conservative MIN pyramid across ALL levels (0..15) in ONE compute dispatch:
+      - Phase A: Mips 0..6 completely in-tile via LDS (`lds[341]`, zero global barriers)
+      - Phase B: Global atomic counter at `b_hiz[33]` elects the last workgroup to reduce Mips 7..levels-1 & reset `b_hiz[33]=0`.
+    Push: [0] w0 [1] h0 [2] levels [3] total_wgs."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=16, group_height=16, push_words=SOTA_PUSH_WORDS)
+    var b_hiz = s.buffer_coherent(SOTA_BIND_HIZ)
+    var depth = s.sampled_image_2d(SOTA_BIND_DEPTH)
+
+    var w0 = s.push_word(0)
+    var h0 = s.push_word(1)
+    var levels = s.push_word(2)
+    var total_wgs = s.push_word(3)
+
+    var gx = s.workgroup_axis(0)
+    var gy = s.workgroup_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+
+    var lds_ptr, lds = s.workgroup_array_f32(341)
+    var wg_last_ptr, wg_last = s.workgroup_array_u32(1)
+
+    var w0_m1 = s.isub(w0, s.uint(1))
+    var h0_m1 = s.isub(h0, s.uint(1))
+    var off0 = s.load_word(b_hiz, s.uint(0))
+    var off1 = s.load_word(b_hiz, s.uint(1))
+    var dims1 = s.load_word(b_hiz, s.uint(17))
+    var w1 = s.bit_and(dims1, s.uint(0xFFFF))
+    var h1 = s.shr(dims1, s.uint(16))
+    var off2 = s.load_word(b_hiz, s.uint(2))
+    var dims2 = s.load_word(b_hiz, s.uint(18))
+    var w2 = s.bit_and(dims2, s.uint(0xFFFF))
+    var h2 = s.shr(dims2, s.uint(16))
+
+    var base_x = s.iadd(s.imul(gx, s.uint(64)), s.imul(lx, s.uint(4)))
+    var base_y = s.iadd(s.imul(gy, s.uint(64)), s.imul(ly, s.uint(4)))
+    var base_l1x = s.iadd(s.imul(gx, s.uint(32)), s.imul(lx, s.uint(2)))
+    var base_l1y = s.iadd(s.imul(gy, s.uint(32)), s.imul(ly, s.uint(2)))
+    var has_l1 = s.ult(s.uint(1), levels)
+    var has_l2 = s.ult(s.uint(2), levels)
+
+    var m2_v = s.fvar(s.float(1.0))
+    for qy in range(2):
+        for qx in range(2):
+            var tx0 = s.iadd(base_x, s.uint(UInt32(qx * 2)))
+            var tx1 = s.iadd(tx0, s.uint(1))
+            var ty0 = s.iadd(base_y, s.uint(UInt32(qy * 2)))
+            var ty1 = s.iadd(ty0, s.uint(1))
+            var cx0 = s.umin(tx0, w0_m1)
+            var cx1 = s.umin(tx1, w0_m1)
+            var cy0 = s.umin(ty0, h0_m1)
+            var cy1 = s.umin(ty1, h0_m1)
+            var d00 = s.extract_f(s.texel_fetch_f2d(depth, s.uvec2(cx0, cy0), s.uint(0)), 0)
+            var d10 = s.extract_f(s.texel_fetch_f2d(depth, s.uvec2(cx1, cy0), s.uint(0)), 0)
+            var d01 = s.extract_f(s.texel_fetch_f2d(depth, s.uvec2(cx0, cy1), s.uint(0)), 0)
+            var d11 = s.extract_f(s.texel_fetch_f2d(depth, s.uvec2(cx1, cy1), s.uint(0)), 0)
+            s.begin_if(s.logical_and(s.ult(tx0, w0), s.ult(ty0, h0)))
+            s.store_float(b_hiz, s.iadd(off0, s.iadd(s.imul(ty0, w0), tx0)), d00)
+            s.end_if()
+            s.begin_if(s.logical_and(s.ult(tx1, w0), s.ult(ty0, h0)))
+            s.store_float(b_hiz, s.iadd(off0, s.iadd(s.imul(ty0, w0), tx1)), d10)
+            s.end_if()
+            s.begin_if(s.logical_and(s.ult(tx0, w0), s.ult(ty1, h0)))
+            s.store_float(b_hiz, s.iadd(off0, s.iadd(s.imul(ty1, w0), tx0)), d01)
+            s.end_if()
+            s.begin_if(s.logical_and(s.ult(tx1, w0), s.ult(ty1, h0)))
+            s.store_float(b_hiz, s.iadd(off0, s.iadd(s.imul(ty1, w0), tx1)), d11)
+            s.end_if()
+            var m1 = s.nmin(s.nmin(d00, d10), s.nmin(d01, d11))
+            var l1x = s.iadd(base_l1x, s.uint(UInt32(qx)))
+            var l1y = s.iadd(base_l1y, s.uint(UInt32(qy)))
+            s.begin_if(s.logical_and(has_l1, s.logical_and(s.ult(l1x, w1), s.ult(l1y, h1))))
+            s.store_float(b_hiz, s.iadd(off1, s.iadd(s.imul(l1y, w1), l1x)), m1)
+            s.end_if()
+            if qx == 0 and qy == 0:
+                s.store(m2_v, m1)
+            else:
+                s.store(m2_v, s.nmin(s.load_f(m2_v), m1))
+
+    var m2 = s.load_f(m2_v)
+    var l2x = s.iadd(s.imul(gx, s.uint(16)), lx)
+    var l2y = s.iadd(s.imul(gy, s.uint(16)), ly)
+    s.begin_if(s.logical_and(has_l2, s.logical_and(s.ult(l2x, w2), s.ult(l2y, h2))))
+    s.store_float(b_hiz, s.iadd(off2, s.iadd(s.imul(l2y, w2), l2x)), m2)
+    s.end_if()
+    s.store_workgroup_f32(lds_ptr, lds, s.iadd(s.imul(ly, s.uint(16)), lx), m2)
+    s.workgroup_barrier()
+
+    # In-tile LDS reductions for Mips 3, 4, 5, 6 (4 tiny workgroup LDS barriers, zero global barriers!)
+    var lds_src_offs = [0, 256, 320, 336]
+    var lds_dst_offs = [256, 320, 336, 340]
+    var src_tiles = [16, 8, 4, 2]
+    var dst_tiles = [8, 4, 2, 1]
+    for step in range(4):
+        var lvl_idx = 3 + step
+        var src_off = UInt32(lds_src_offs[step])
+        var dst_off = UInt32(lds_dst_offs[step])
+        var st = UInt32(src_tiles[step])
+        var dt = UInt32(dst_tiles[step])
+        s.begin_if(s.logical_and(s.ult(s.uint(UInt32(lvl_idx)), levels), s.logical_and(s.ult(lx, s.uint(dt)), s.ult(ly, s.uint(dt)))))
+        var pdims = s.load_word(b_hiz, s.uint(UInt32(16 + lvl_idx - 1)))
+        var pw = s.bit_and(pdims, s.uint(0xFFFF))
+        var ph = s.shr(pdims, s.uint(16))
+        var cdims = s.load_word(b_hiz, s.uint(UInt32(16 + lvl_idx)))
+        var cw = s.bit_and(cdims, s.uint(0xFFFF))
+        var ch = s.shr(cdims, s.uint(16))
+        var coff = s.load_word(b_hiz, s.uint(UInt32(lvl_idx)))
+        var sx0 = s.imul(lx, s.uint(2))
+        var sy0 = s.imul(ly, s.uint(2))
+        var gx_s1 = s.iadd(s.imul(gx, s.uint(st)), s.iadd(sx0, s.uint(1)))
+        var gy_s1 = s.iadd(s.imul(gy, s.uint(st)), s.iadd(sy0, s.uint(1)))
+        var sx1 = s.select_u(s.ult(gx_s1, pw), s.iadd(sx0, s.uint(1)), sx0)
+        var sy1 = s.select_u(s.ult(gy_s1, ph), s.iadd(sy0, s.uint(1)), sy0)
+        var v00 = s.load_workgroup_f32(lds_ptr, lds, s.iadd(s.uint(src_off), s.iadd(s.imul(sy0, s.uint(st)), sx0)))
+        var v10 = s.load_workgroup_f32(lds_ptr, lds, s.iadd(s.uint(src_off), s.iadd(s.imul(sy0, s.uint(st)), sx1)))
+        var v01 = s.load_workgroup_f32(lds_ptr, lds, s.iadd(s.uint(src_off), s.iadd(s.imul(sy1, s.uint(st)), sx0)))
+        var v11 = s.load_workgroup_f32(lds_ptr, lds, s.iadd(s.uint(src_off), s.iadd(s.imul(sy1, s.uint(st)), sx1)))
+        var mv = s.nmin(s.nmin(v00, v10), s.nmin(v01, v11))
+        var dx = s.iadd(s.imul(gx, s.uint(dt)), lx)
+        var dy = s.iadd(s.imul(gy, s.uint(dt)), ly)
+        s.begin_if(s.logical_and(s.ult(dx, cw), s.ult(dy, ch)))
+        s.store_float(b_hiz, s.iadd(coff, s.iadd(s.imul(dy, cw), dx)), mv)
+        s.end_if()
+        s.store_workgroup_f32(lds_ptr, lds, s.iadd(s.uint(dst_off), s.iadd(s.imul(ly, s.uint(dt)), lx)), mv)
+        s.end_if()
+        if step < 3:
+            s.workgroup_barrier()
+
+    # Phase B: Global atomic last-workgroup tail for Mips 7..levels-1 (device coherent SSBO!)
+    s.begin_if(s.ult(s.uint(7), levels))
+    s.memory_barrier(SCOPE_DEVICE, 0x48)  # AcquireRelease | UniformMemory
+    s.begin_if(s.logical_and(s.ieq(lx, s.uint(0)), s.ieq(ly, s.uint(0))))
+    var prev_done = s.atomic_add_word(b_hiz, s.uint(33), s.uint(1))
+    var is_last = s.ieq(s.iadd(prev_done, s.uint(1)), total_wgs)
+    s.store_workgroup_u32(wg_last_ptr, wg_last, s.uint(0), s.select_u(is_last, s.uint(1), s.uint(0)))
+    s.end_if()
+    s.workgroup_barrier()
+    s.begin_if(s.ine(s.load_workgroup_u32(wg_last_ptr, wg_last, s.uint(0)), s.uint(0)))
+    s.memory_barrier(SCOPE_DEVICE, 0x48)
+    s.begin_if(s.logical_and(s.ieq(lx, s.uint(0)), s.ieq(ly, s.uint(0))))
+    s.store_word(b_hiz, s.uint(33), s.uint(0))
+    s.end_if()
+    var lvl_v = s.uvar(s.uint(7))
+    s.begin_loop()
+    var l = s.load_u(lvl_v)
+    s.break_if(s.uge(l, levels))
+    var lm1 = s.isub(l, s.uint(1))
+    var soff = s.load_word(b_hiz, lm1)
+    var sdims = s.load_word(b_hiz, s.iadd(s.uint(16), lm1))
+    var sw = s.bit_and(sdims, s.uint(0xFFFF))
+    var sh = s.shr(sdims, s.uint(16))
+    var doff = s.load_word(b_hiz, l)
+    var ddims = s.load_word(b_hiz, s.iadd(s.uint(16), l))
+    var dw = s.bit_and(ddims, s.uint(0xFFFF))
+    var dh = s.shr(ddims, s.uint(16))
+    var sw_m1 = s.isub(sw, s.uint(1))
+    var sh_m1 = s.isub(sh, s.uint(1))
+    var yv = s.uvar(ly)
+    s.begin_loop()
+    var yy = s.load_u(yv)
+    s.break_if(s.uge(yy, dh))
+    var xv = s.uvar(lx)
+    s.begin_loop()
+    var xx = s.load_u(xv)
+    s.break_if(s.uge(xx, dw))
+    var sx0 = s.imul(xx, s.uint(2))
+    var sy0 = s.imul(yy, s.uint(2))
+    var sx1 = s.umin(s.iadd(sx0, s.uint(1)), sw_m1)
+    var sy1 = s.umin(s.iadd(sy0, s.uint(1)), sh_m1)
+    var ta = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy0, sw), sx0)))
+    var tb = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy0, sw), sx1)))
+    var tc = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy1, sw), sx0)))
+    var td = s.load_float(b_hiz, s.iadd(soff, s.iadd(s.imul(sy1, sw), sx1)))
+    s.store_float(b_hiz, s.iadd(doff, s.iadd(s.imul(yy, dw), xx)), s.nmin(s.nmin(ta, tb), s.nmin(tc, td)))
+    s.store(xv, s.iadd(xx, s.uint(16)))
+    s.end_loop()
+    s.store(yv, s.iadd(yy, s.uint(16)))
+    s.end_loop()
+    s.control_barrier(SCOPE_WORKGROUP, SCOPE_DEVICE, 0x48)
+    s.store(lvl_v, s.iadd(l, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+    s.end_if()
     return s.finish()
 
 
@@ -593,6 +819,7 @@ struct SotaGeometryGpu(Movable):
     var pipe_cull: Int
     var pipe_hiz_copy: Int
     var pipe_hiz_reduce: Int
+    var pipe_hiz_spd: Int
     var buf_dag: GpuBuffer
     var buf_hiz: GpuBuffer
     var buf_stats: List[GpuBuffer]
@@ -609,7 +836,7 @@ struct SotaGeometryGpu(Movable):
     def __init__(out self):
         self.enabled = True
         self.cluster_lod_auto = True
-        self.collect_stats = True
+        self.collect_stats = False
         self.rt_safe_lod = True
         self.rt_bias_base = Float32(0.002)
         self.rt_bias_slope = Float32(0.0003)
@@ -636,6 +863,7 @@ struct SotaGeometryGpu(Movable):
         self.pipe_cull = 0
         self.pipe_hiz_copy = 0
         self.pipe_hiz_reduce = 0
+        self.pipe_hiz_spd = 0
         self.buf_dag = GpuBuffer()
         self.buf_hiz = GpuBuffer()
         self.buf_stats = List[GpuBuffer]()
@@ -682,6 +910,7 @@ struct SotaGeometryGpu(Movable):
         self.pipe_cull = vk.create_aaa_compute_pipeline(self.layout, sota_cluster_cull_shader())
         self.pipe_hiz_copy = vk.create_aaa_compute_pipeline(self.layout, sota_hiz_copy_shader())
         self.pipe_hiz_reduce = vk.create_aaa_compute_pipeline(self.layout, sota_hiz_reduce_shader())
+        self.pipe_hiz_spd = vk.create_aaa_compute_pipeline(self.layout, sota_hiz_spd_shader())
         if self.pipe_cull == 0 or self.pipe_hiz_copy == 0 or self.pipe_hiz_reduce == 0:
             return False
         self.dag_capacity = meshlet_capacity
@@ -840,6 +1069,7 @@ struct SotaGeometryGpu(Movable):
             put32(ha + l * 4, UInt32(self.hiz_off[l]))
             put32(ha + (16 + l) * 4, UInt32(self.hiz_w[l]) | (UInt32(self.hiz_h[l]) << 16))
         put32(ha + 32 * 4, UInt32(self.hiz_levels))
+        put32(ha + 33 * 4, UInt32(0))
         self.hiz_valid = False
         return True
 
@@ -904,6 +1134,7 @@ struct SotaGeometryGpu(Movable):
         ring_slot: Int = -1,
         sw_dp_base: Int = 0,
         packed_indirect_mode: Bool = False,
+        buf_candidates: GpuBuffer = GpuBuffer(),
     ):
         var dslot = ring_slot if ring_slot >= 0 else cmd_slot
         var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
@@ -924,12 +1155,33 @@ struct SotaGeometryGpu(Movable):
         if phase == 0:
             self.last_slot = dslot
             vk.dispatch_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p1[dslot], push, (n_inst + 7) // 8, (max_ml_per_inst + 7) // 8)
+        elif buf_candidates.vk_buffer != 0:
+            vk.dispatch_indirect_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p2[dslot], push, buf_candidates, 4)
         else:
             vk.dispatch_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p2[dslot], push, (max_draws + 63) // 64, 1)
 
     def record_hiz_build(mut self, mut vk: VulkanGpu, cmd_slot: Int, ring_slot: Int = -1):
-        """Depth must be in SHADER_READ_ONLY layout and its writes visible to compute."""
+        """Depth must be in SHADER_READ_ONLY layout and its writes visible to compute.
+        Uses single-pass AMD SPD Hi-Z (`pipe_hiz_spd`) collapsing 22 Hi-Z barriers -> 2."""
         var dslot = ring_slot if ring_slot >= 0 else cmd_slot
+        if self.pipe_hiz_spd != 0:
+            var gx = (self.hiz_w[0] + 63) // 64
+            var gy = (self.hiz_h[0] + 63) // 64
+            var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
+            push[0] = UInt32(self.hiz_w[0])
+            push[1] = UInt32(self.hiz_h[0])
+            push[2] = UInt32(self.hiz_levels)
+            push[3] = UInt32(gx * gy)
+            vk.dispatch_aaa(cmd_slot, self.pipe_hiz_spd, self.layout, self.sets_p1[dslot], push, gx, gy)
+            vk.memory_barrier2(
+                cmd_slot,
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT,
+                Int(ACCESS_SHADER_READ | ACCESS_INDIRECT_READ),
+            )
+            self.hiz_valid = True
+            return
         var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
         push[0] = UInt32(self.hiz_w[0])
         push[1] = UInt32(self.hiz_h[0])
@@ -980,9 +1232,12 @@ struct SotaGeometryGpu(Movable):
             vk.destroy_pipeline(self.pipe_hiz_copy)
         if self.pipe_hiz_reduce != 0:
             vk.destroy_pipeline(self.pipe_hiz_reduce)
+        if self.pipe_hiz_spd != 0:
+            vk.destroy_pipeline(self.pipe_hiz_spd)
         self.pipe_cull = 0
         self.pipe_hiz_copy = 0
         self.pipe_hiz_reduce = 0
+        self.pipe_hiz_spd = 0
         vk.destroy_buffer(self.buf_dag)
         vk.destroy_buffer(self.buf_hiz)
         for i in range(len(self.buf_stats)):
