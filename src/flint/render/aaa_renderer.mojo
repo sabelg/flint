@@ -1368,6 +1368,7 @@ struct _RgFrameExecCtx(Copyable, Movable):
     var want_ml_post_live: Bool
     var fused_rcas_hist_par: Int
     var fused_rcas_val: Float32
+    var sota_atmo_dirty: Bool
     var ml_vk_done_val: UInt64
     var ml_max_done_val: UInt64
     var ml_post_ran: Bool
@@ -1492,6 +1493,7 @@ struct _RgFrameExecCtx(Copyable, Movable):
         self.want_ml_post_live = False
         self.fused_rcas_hist_par = -1
         self.fused_rcas_val = Float32(0.0)
+        self.sota_atmo_dirty = False
         self.ml_vk_done_val = 0
         self.ml_max_done_val = 0
         self.ml_post_ran = False
@@ -5667,7 +5669,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var use_prof_pass = ctx.use_prof and not on_side_q
         if not on_side_q:
             _ = self.emit_ssa_pass_barriers_via_recorder(cmd_slot, pass_id, "SotaAtmosphere", include_images=True)
-        if ctx.run_sota_atmo:
+        if ctx.run_sota_atmo and ctx.sota_atmo_dirty:
             sota_atmo_record_luts(
                 self.sota_atmo, self.vk, cmd_slot, self.pipe_layout, self.desc_set, use_prof_pass, ctx.next_q, ctx.q_limit, prof_pairs
             )
@@ -19869,7 +19871,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self._ensure_frame_render_graph(
             cur_slot,
             enable_sota_shadow_gpu=(not run_pathtrace) and (self.sota_shadow.gpu_active or (len(self.frame_impostor_draws) > 0 and vsm_active)),
-            enable_sota_atmo=(not run_pathtrace) and sota_atmo_dirty,
+            enable_sota_atmo=(not run_pathtrace) and run_sota_atmo,
             enable_froxel=run_froxel or run_rain,
             enable_rt_sun_shadow=run_rt_sun,
             enable_cloud_shadow=(not run_pathtrace) and want_cloud_shadow_live and self.pipe_cloud_shadow != 0,
@@ -19983,6 +19985,7 @@ struct FlintAaaVulkanRenderer(Movable):
             or (self.cam_fwd - self.pt_prev_cam_fwd).length_squared() > Float32(1e-8)
         )
         ctx.vsm_static_unchanged = (not vsm_casters_changed) and (not vsm_cam_changed)
+        ctx.sota_atmo_dirty = sota_atmo_dirty
         if sota_atmo_dirty:
             self.sota_atmo_last_hash = atmo_h
             self.sota_atmo_luts_cached = True
@@ -20138,6 +20141,28 @@ struct FlintAaaVulkanRenderer(Movable):
                             if not ctx.exec_ok:
                                 return False
             elif is_async_batch and has_async_queue and (batch.overlap_capable or batch.wait_timeline_step > 0):
+                # v37: If Batch 0 is purely a cached static `SotaAtmosphere` + empty `ClusterLightAssignAsync`
+                # no-op, skip the extra `side_queue` split & timeline submit completely (`0 us` overhead!).
+                var skip_empty_async_batch = False
+                if bi == 0 and batch.overlap_capable and batch.wait_timeline_step == 0 and (not sota_atmo_dirty) and n_cl_lights == 0:
+                    skip_empty_async_batch = True
+                    for r_chk in range(batch.first_pass, batch.last_pass + 1):
+                        if r_chk >= 0 and r_chk < len(self.render_graph.compiled_pass_order):
+                            var pid_chk = self.render_graph.compiled_pass_order[r_chk]
+                            if pid_chk >= 0 and pid_chk < len(self.render_graph.passes):
+                                var pn_chk = self.render_graph.passes[pid_chk].name
+                                if pn_chk != "SotaAtmosphere" and pn_chk != "ClusterLightAssignAsync":
+                                    skip_empty_async_batch = False
+                                    break
+                if skip_empty_async_batch:
+                    var rec_noop = self.vk.pooled_recorder_for_frame(active_slot, cur_slot * 4)
+                    for r_i in range(batch.first_pass, batch.last_pass + 1):
+                        if r_i >= 0 and r_i < len(self.render_graph.compiled_pass_order):
+                            var pid = self.render_graph.compiled_pass_order[r_i]
+                            _ = self.render_graph.invoke_pass(pid, ctx_addr, active_slot, bi, rec_noop[])
+                            if not ctx.exec_ok:
+                                return False
+                    continue
                 var side_slot = self.side_cmd_base + (async_split_idx % 6) * FRAMES_IN_FLIGHT + cur_slot
                 if batch.overlap_capable and batch.wait_timeline_step == 0:
                     # Independent overlap-capable async compute batch (#001/#002): if `bi == 0`, flush the
