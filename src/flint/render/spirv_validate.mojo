@@ -52,6 +52,7 @@ from flint.render.spirv import (
     OP_GROUP_NON_UNIFORM_ELECT,
     OP_GROUP_NON_UNIFORM_BALLOT,
     OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT,
+    OP_GROUP_NON_UNIFORM_BITWISE_OR,
     OP_GROUP_NON_UNIFORM_I_ADD,
     OP_GROUP_NON_UNIFORM_F_ADD,
     OP_FUNCTION,
@@ -1043,6 +1044,7 @@ def validate_spirv_module(words: List[UInt32]) -> SpirvValidationReport:
                             op == OP_GROUP_NON_UNIFORM_F_ADD
                             or op == OP_GROUP_NON_UNIFORM_I_ADD
                             or op == OP_GROUP_NON_UNIFORM_BALLOT_BIT_COUNT
+                            or op == OP_GROUP_NON_UNIFORM_BITWISE_OR
                         ):
                             # word[3] = Scope <id>, word[4] = literal GroupOperation, word[5] = Value <id>, [word[6] = ClusterSize <id>]
                             if not has_cap_subgroup_arithmetic:

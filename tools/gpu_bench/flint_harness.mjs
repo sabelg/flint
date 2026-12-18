@@ -138,6 +138,7 @@ export async function runFlintTrial(config = {}) {
   }
 
   // Build Flint draw list (static model matrices + PBR params; instanced groups use isInstancedBatch)
+  // Solid closed meshes use `doubleSided: false` matching Stock Three.js `MeshStandardMaterial` default (`THREE.FrontSide`).
   const flintDraws = [];
   for (let i = 0; i < scene.draws.length; i++) {
     const d = scene.draws[i];
@@ -150,6 +151,7 @@ export async function runFlintTrial(config = {}) {
       coat: [d.coat, 0.12],
       emission: d.emission,
       maps: [0, 0, 0, 0],
+      doubleSided: false,
     });
   }
   for (let g = 0; g < scene.instancedGroups.length; g++) {
@@ -165,6 +167,7 @@ export async function runFlintTrial(config = {}) {
       coat: [grp.coat, 0.12],
       emission: grp.emission,
       maps: [0, 0, 0, 0],
+      doubleSided: false,
     });
   }
 

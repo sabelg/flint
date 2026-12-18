@@ -333,6 +333,9 @@ def record_svgf_denoise_pass(
     mut prof_pairs: List[Tuple[String, Int]],
     svgf_atrous_scratch: Int = 0,
     svgf_history_cap: Float32 = Float32(24.0),
+    pipe_atrous_step1_lds: Int = 0,
+    pipe_atrous_hdr_to_hist: Int = 0,
+    pipe_atrous_hist_to_hdr: Int = 0,
 ):
     """Records `SVGF` Temporal Reprojection + Moments Variance Edge-Stopping `À-Trous` Wavelet Denoiser."""
     var q_sv = next_q
@@ -378,9 +381,16 @@ def record_svgf_denoise_pass(
         push_scratch[4] = bitcast[DType.uint32](svgf_sigma_luma)
         push_scratch[5] = UInt32(1) if (st_i + 1 == n_steps) else UInt32(0)
         push_scratch[6] = UInt32(max(0, svgf_atrous_scratch))
+        var active_atrous_pipe = pipe_atrous
+        if st_i == 0 and pipe_atrous_step1_lds != 0:
+            active_atrous_pipe = pipe_atrous_step1_lds
+        elif (st_i & 1) == 0 and pipe_atrous_hdr_to_hist != 0:
+            active_atrous_pipe = pipe_atrous_hdr_to_hist
+        elif (st_i & 1) == 1 and pipe_atrous_hist_to_hdr != 0:
+            active_atrous_pipe = pipe_atrous_hist_to_hdr
         vk.dispatch_aaa(
             cur_slot,
-            pipe_atrous,
+            active_atrous_pipe,
             pipe_layout,
             desc_set,
             push_scratch,

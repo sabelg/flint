@@ -4710,11 +4710,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     // Shade occluders once, in submission order. Only their actual depth
     // can remove later work. No second rasterization, bias, history or
     // changes to the strict-less depth test, even after a camera cut.
-    const forceZ=options.hierarchicalZ===true;
+    // v36: Never split `mainPass` mid-frame by default (legacy `opaquePrefix` split forces
+    // a 24 B/px HDR+Depth store/reload and breaks instancing on the second half). Only engage
+    // legacy mid-frame split when explicitly requested (`hierarchicalZ: true | "split"`).
+    const forceZ=options.hierarchicalZ===true || options.hierarchicalZ==="split";
     let split=0;
-    if(options.hierarchicalZ!==false && meshletsEnabled && meshletPass &&
+    if(forceZ && meshletsEnabled && meshletPass &&
        device.features?.has("indirect-first-instance") && typeof flintOcclusionRanges==="function" &&
-       frameScratch[104]<=0.5 && opaqueDraws.length>1 && (forceZ||opaqueDraws.length>=32) &&
+       frameScratch[104]<=0.5 && opaqueDraws.length>1 &&
        !customShaders.get(-1)?.hasCustom){
       let indices=0;
       for(const it of opaqueDraws){

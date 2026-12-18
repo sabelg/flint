@@ -420,7 +420,10 @@ from flint.render.aaa_gi_svgf import (
     sota_gi_path_bilateral_upsample_shader,
     sota_gi_path_lowres_resolve_shader,
     surface_cache_update_shader,
+    svgf_atrous_hdr_to_hist_shader,
+    svgf_atrous_hist_to_hdr_shader,
     svgf_atrous_shader,
+    svgf_atrous_step1_lds_shader,
     svgf_temporal_reproject_shader,
     tile_classify_word_offset,
 )
@@ -636,6 +639,8 @@ from flint.render.aaa_post_tsr import (
     VfxPostFxParams,
     camera_optics_coc_scale_px,
     aaa_adapt_exposure_shader,
+    aaa_bloom_downsample_from_hdr_shader,
+    aaa_bloom_downsample_from_post_shader,
     aaa_bloom_downsample_shader,
     aaa_bloom_upsample_shader,
     aaa_bokeh_dof_shader,
@@ -2038,10 +2043,14 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_terrain_clipmap_eval: Int
     var pipe_svgf_reproject: Int
     var pipe_svgf_atrous: Int
+    var pipe_svgf_atrous_step1_lds: Int
+    var pipe_svgf_atrous_hdr_to_hist: Int
+    var pipe_svgf_atrous_hist_to_hdr: Int
     var pipe_oit_vol: Int
     var pipe_luma_hist: Int
     var pipe_adapt_exp: Int
     var pipe_bloom_down: Int
+    var pipe_bloom_down_from_post: Int
     var pipe_bloom_up: Int
     var pipe_bokeh_dof: Int
     var pipe_spec_reblur_temp: Int
@@ -2817,10 +2826,14 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_terrain_clipmap_eval = 0
         self.pipe_svgf_reproject = 0
         self.pipe_svgf_atrous = 0
+        self.pipe_svgf_atrous_step1_lds = 0
+        self.pipe_svgf_atrous_hdr_to_hist = 0
+        self.pipe_svgf_atrous_hist_to_hdr = 0
         self.pipe_oit_vol = 0
         self.pipe_luma_hist = 0
         self.pipe_adapt_exp = 0
         self.pipe_bloom_down = 0
+        self.pipe_bloom_down_from_post = 0
         self.pipe_bloom_up = 0
         self.pipe_bokeh_dof = 0
         self.pipe_spec_reblur_temp = 0
@@ -6209,6 +6222,9 @@ struct FlintAaaVulkanRenderer(Movable):
                 prof_pairs,
                 svgf_atrous_scratch=svgf_scratch_off,
                 svgf_history_cap=svgf_hist_cap,
+                pipe_atrous_step1_lds=self.pipe_svgf_atrous_step1_lds,
+                pipe_atrous_hdr_to_hist=self.pipe_svgf_atrous_hdr_to_hist,
+                pipe_atrous_hist_to_hdr=self.pipe_svgf_atrous_hist_to_hdr,
             )
         # Flint v15 #011: Render forward foliage POST-SVGF so crisp foliage normals/edges aren't smeared by GI a-trous!
         if self.foliage_blade_count > 0 and not self.furnace_white_dome:
@@ -6916,6 +6932,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 ctx.next_q,
                 ctx.q_limit,
                 prof_pairs,
+                pipe_bloom_down_from_post=self.pipe_bloom_down_from_post,
             )
             ctx.has_saved_bloom_mip = bl_res[0]
             ctx.saved_bm_w = bl_res[1]
@@ -13744,6 +13761,18 @@ struct FlintAaaVulkanRenderer(Movable):
             )
         if self.pipe_svgf_atrous == 0:
             self.pipe_svgf_atrous = self.vk.create_aaa_compute_pipeline(self.pipe_layout, svgf_atrous_shader())
+        if self.pipe_svgf_atrous_step1_lds == 0:
+            self.pipe_svgf_atrous_step1_lds = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, svgf_atrous_step1_lds_shader()
+            )
+        if self.pipe_svgf_atrous_hdr_to_hist == 0:
+            self.pipe_svgf_atrous_hdr_to_hist = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, svgf_atrous_hdr_to_hist_shader()
+            )
+        if self.pipe_svgf_atrous_hist_to_hdr == 0:
+            self.pipe_svgf_atrous_hist_to_hdr = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, svgf_atrous_hist_to_hdr_shader()
+            )
 
     def _ensure_sota_gi_path_lowres_pipelines(mut self):
         if self.pipe_sota_gi_path_resolve == 0:
@@ -15899,7 +15928,11 @@ struct FlintAaaVulkanRenderer(Movable):
     def _ensure_bloom_pipelines(mut self):
         if self.pipe_bloom_down == 0:
             self.pipe_bloom_down = self.vk.create_aaa_compute_pipeline(
-                self.pipe_layout, aaa_bloom_downsample_shader(BIND_AAA_HDR_OUT, BIND_AAA_POST_SCRATCH)
+                self.pipe_layout, aaa_bloom_downsample_from_hdr_shader(BIND_AAA_HDR_OUT, BIND_AAA_POST_SCRATCH)
+            )
+        if self.pipe_bloom_down_from_post == 0:
+            self.pipe_bloom_down_from_post = self.vk.create_aaa_compute_pipeline(
+                self.pipe_layout, aaa_bloom_downsample_from_post_shader(BIND_AAA_HDR_OUT, BIND_AAA_POST_SCRATCH)
             )
         if self.pipe_bloom_up == 0:
             self.pipe_bloom_up = self.vk.create_aaa_compute_pipeline(
@@ -21262,6 +21295,15 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_svgf_atrous != 0:
             self.vk.destroy_pipeline(self.pipe_svgf_atrous)
             self.pipe_svgf_atrous = 0
+        if self.pipe_svgf_atrous_step1_lds != 0:
+            self.vk.destroy_pipeline(self.pipe_svgf_atrous_step1_lds)
+            self.pipe_svgf_atrous_step1_lds = 0
+        if self.pipe_svgf_atrous_hdr_to_hist != 0:
+            self.vk.destroy_pipeline(self.pipe_svgf_atrous_hdr_to_hist)
+            self.pipe_svgf_atrous_hdr_to_hist = 0
+        if self.pipe_svgf_atrous_hist_to_hdr != 0:
+            self.vk.destroy_pipeline(self.pipe_svgf_atrous_hist_to_hdr)
+            self.pipe_svgf_atrous_hist_to_hdr = 0
         if self.pipe_sota_gi_path_resolve != 0:
             self.vk.destroy_pipeline(self.pipe_sota_gi_path_resolve)
             self.pipe_sota_gi_path_resolve = 0
@@ -21280,6 +21322,9 @@ struct FlintAaaVulkanRenderer(Movable):
         if self.pipe_bloom_down != 0:
             self.vk.destroy_pipeline(self.pipe_bloom_down)
             self.pipe_bloom_down = 0
+        if self.pipe_bloom_down_from_post != 0:
+            self.vk.destroy_pipeline(self.pipe_bloom_down_from_post)
+            self.pipe_bloom_down_from_post = 0
         if self.pipe_bloom_up != 0:
             self.vk.destroy_pipeline(self.pipe_bloom_up)
             self.pipe_bloom_up = 0
