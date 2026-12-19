@@ -154,7 +154,7 @@
         <div class="qto-kpi" style="grid-template-columns:repeat(4,1fr);margin-bottom:8px">
           <div class="kpi-box"><span>Mojo 8760h EUI</span><strong>${eo[1].toFixed(1)} → Net ${eo[2].toFixed(1)}</strong></div>
           <div class="kpi-box"><span>PV Offset</span><strong class="green">${eo[4].toFixed(1)}%</strong></div>
-          <div class="kpi-box"><span>LEED sDA / ASE</span><strong class="green">${dl.sDAPct.toFixed(0)}% / ${dl.aSEPct.toFixed(0)}%</strong></div>
+          <div class="kpi-box"><span>LEED sDA / ASE</span><strong class="green">${Number(dl.sDA_pct ?? dl.sDAPct ?? 0).toFixed(0)}% / ${Number(dl.ASE_pct ?? dl.aSEPct ?? 0).toFixed(0)}%</strong></div>
           <div class="kpi-box"><span>Mojo SIMP Gain</span><strong class="green">+${so[2].toFixed(1)}% stiff</strong></div>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
@@ -208,7 +208,7 @@
         <div class="qto-kpi" style="grid-template-columns:repeat(4,1fr);margin-bottom:8px">
           <div class="kpi-box"><span>IBC/ADA Code</span><strong class="green">${code.passedRules}/${code.totalRules} (${code.scorePct.toFixed(0)}%)</strong></div>
           <div class="kpi-box"><span>10-Yr Levered IRR</span><strong class="green">${pf.leveredIrrPct.toFixed(1)}% · DSCR ${pf.dscr.toFixed(2)}</strong></div>
-          <div class="kpi-box"><span>LEED v4.1 / WELL</span><strong class="green">${green.leed.tier} (${green.leed.points}pt) · ${green.well.tier}</strong></div>
+          <div class="kpi-box"><span>LEED v4.1 / WELL</span><strong class="green">${green.leed.rating || green.leed.tier} (${green.leed.points}pt) · ${green.well.rating || green.well.tier}</strong></div>
           <div class="kpi-box"><span>Mojo P80 Cost</span><strong>$${(mco[2] / 1e6).toFixed(2)}M (+${mco[7].toFixed(1)}%)</strong></div>
         </div>
         <div style="background:#0a0f1a;border-radius:8px;padding:6px;overflow:auto">${mc.svg}</div>
@@ -225,9 +225,11 @@
       const mep = AiCity.v64_astarMepRouter(els, [-8, 3.2, -5], [8, 3.2, 5]);
       const rag = AiCity.v61_graphRagQuery(els, "Which structural and HVAC elements have highest carbon or fire risk?");
       const heal = AiCity.v70_selfHealingLoop(els);
-      const agRows = (sw.agents || []).map((a) =>
-        `<tr><td><b>${a.role || a.name}</b></td><td style="color:var(--green);font-weight:700">${a.score}/100</td><td>${(a.findings?.[0] || a.summary || "Compliant")}</td></tr>`
-      ).join("");
+      const agRows = (sw.agents || []).map((a) => {
+        const f0 = a.findings?.[0];
+        const msg = typeof f0 === "string" ? f0 : (f0?.message || a.summary || "Compliant");
+        return `<tr><td><b>${a.role || a.name}</b></td><td style="color:var(--green);font-weight:700">${a.score}/100</td><td>${msg}</td></tr>`;
+      }).join("");
       openModal(`Era VII (v61–v70) · 5-Agent Design Swarm (${sw.grade}), 3D A* MEP Router & Self-Healing Loop`, `
         <div class="qto-kpi" style="grid-template-columns:repeat(4,1fr);margin-bottom:8px">
           <div class="kpi-box"><span>5-Agent Consensus</span><strong class="green">${sw.consensusScore}/100 (${sw.grade})</strong></div>
@@ -355,9 +357,22 @@
 
     function openGrandV100CertModal() {
       if (!Sov) return null;
+      const clsNames = ["IfcWall","IfcSlab","IfcColumn","IfcBeam","IfcCurtainWall","IfcDoor","IfcWindow","IfcStair","IfcDuctSegment","IfcPipeSegment","IfcCableCarrier","IfcFooting","IfcRoof","IfcEquipment"];
+      const flatElems = getElements().map((e, i) => ({
+        ...e,
+        id: e.expressId || (1000 + i),
+        name: e.name || `${clsNames[e.cls] || "IfcElement"}_${e.expressId || i}`,
+        type: e.type || clsNames[e.cls] || "IfcBuildingElement",
+        minX: e.minX ?? e.min?.[0] ?? 0,
+        minY: e.minY ?? e.min?.[1] ?? 0,
+        minZ: e.minZ ?? e.min?.[2] ?? 0,
+        maxX: e.maxX ?? e.max?.[0] ?? 1,
+        maxY: e.maxY ?? e.max?.[1] ?? 1,
+        maxZ: e.maxZ ?? e.max?.[2] ?? 1,
+      }));
       const cert = Sov.v100_runGrandCertification({
-        elements: getElements(),
-        getElements,
+        elements: flatElems,
+        getElements: () => flatElems,
         v100WasmOctree: () => {
           const t0 = performance.now();
           const matched = W.flint_bim_v100_bench_octree(v100Ptr, -40, 0, -40, 40, 60, 40);

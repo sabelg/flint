@@ -5,7 +5,7 @@
  */
 "use strict";
 
-const CACHE_NAME = "flint-bim-v100.0";
+const CACHE_NAME = "flint-bim-v100.1";
 
 const CORE_PRECACHE = [
   "./",
