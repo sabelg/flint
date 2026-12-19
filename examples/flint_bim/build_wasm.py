@@ -76,6 +76,22 @@ BIM_EXPORTS = (
     "flint_bim_author_shift_level",
     "flint_bim_author_shift_grid",
     "flint_bim_author_snap_wall",
+    "flint_bim_pro_state_size",
+    "flint_bim_pro_init",
+    "flint_bim_pro_in_ptr",
+    "flint_bim_pro_wall_out_ptr",
+    "flint_bim_pro_stair_out_ptr",
+    "flint_bim_pro_topo_out_ptr",
+    "flint_bim_pro_mep_out_ptr",
+    "flint_bim_pro_elec_out_ptr",
+    "flint_bim_pro_rebar_out_ptr",
+    "flint_bim_pro_eval_wall",
+    "flint_bim_pro_build_roof",
+    "flint_bim_pro_build_stair",
+    "flint_bim_pro_solve_topo",
+    "flint_bim_pro_solve_mep",
+    "flint_bim_pro_solve_elec",
+    "flint_bim_pro_solve_rebar",
 )
 
 

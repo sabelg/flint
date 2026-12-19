@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Flint BIM Studio v6.0 · Pure-Mojo WASM + WebGPU Parametric Revit-Class OpenBIM</title>
+  <title>Flint BIM Studio v20.0 · Full Revit-Class Pure-Mojo WASM + WebGPU OpenBIM Platform</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <meta name="theme-color" content="#0b0f17" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d121a'/%3E%3Cpath d='M7 22V10l9-4 9 4v12l-9 4-9-4z' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M16 6v20M7 10l9 4 9-4' stroke='%23f59e0b' stroke-width='1.5' fill='none'/%3E%3C/svg%3E" />
@@ -175,13 +175,13 @@
     .phase-pill { font-family: var(--mono); font-size: 10.5px; color: var(--amber); font-weight: 700; min-width: 168px; }
     #slider-4d { flex: 1; accent-color: var(--amber); }
 
-    /* 2D Architectural Sheet, 2D Plan Editor, WebXR & AI Benchmark Modals */
-    #sheet-modal, #xr-modal, #ai-modal, #plan2d-modal {
+    /* 2D Architectural Sheet, 2D Plan Editor, WebXR, AI & v20 Pro Studio Modals */
+    #sheet-modal, #xr-modal, #ai-modal, #plan2d-modal, #v20-modal {
       display: none; position: absolute; inset: 0; z-index: 50;
       background: rgba(6, 10, 18, 0.84); backdrop-filter: blur(8px);
       align-items: center; justify-content: center; padding: 24px;
     }
-    #sheet-modal.open, #xr-modal.open, #ai-modal.open, #plan2d-modal.open { display: flex; }
+    #sheet-modal.open, #xr-modal.open, #ai-modal.open, #plan2d-modal.open, #v20-modal.open { display: flex; }
     .tool-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
     .tool-grid .btn { justify-content: center; padding: 5px 3px; font-size: 9.5px; }
     .sim-card {
@@ -237,8 +237,8 @@
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark">BIM</div>
-        <div class="brand-title">Flint BIM v6</div>
-        <div class="telemetry" id="telemetry-pill"><b>FLINT v6</b> · Loading…</div>
+        <div class="brand-title">Flint BIM v20</div>
+        <div class="telemetry" id="telemetry-pill"><b>FLINT v20</b> · Loading…</div>
       </div>
 
       <div class="tool-group">
@@ -267,6 +267,9 @@
           <option value="thermal">Thermal Flux</option>
           <option value="iot">7D IoT Twin</option>
           <option value="diff">Git-BIM Diff</option>
+          <option value="cpm">4D Critical Path</option>
+          <option value="phasing">Renovation Phase</option>
+          <option value="scandev">3DGS Tolerance</option>
         </select>
         <div class="sep"></div>
         <button class="btn green" id="btn-2d-sheet" title="6-Sheet Exact 2D HLR Construction Docs (PDF + SVG + R2000 DXF)">📄 Sheets</button>
@@ -285,6 +288,8 @@
     <div class="side-panel side-left">
       <div class="tabs">
         <button class="tab active" data-tab="author">Author</button>
+        <button class="tab" data-tab="pro">Pro v7-14</button>
+        <button class="tab" data-tab="ent">Ent v15-20</button>
         <button class="tab" data-tab="tree">Model</button>
         <button class="tab" data-tab="clashes">Clash <span class="badge" id="clash-badge">0</span></button>
         <button class="tab" data-tab="ids">IDS <span class="badge ok" id="ids-badge">0%</span></button>
@@ -292,6 +297,110 @@
         <button class="tab" data-tab="sim">Physics</button>
         <button class="tab" data-tab="twin">Twin/Git</button>
         <button class="tab" data-tab="docs">Docs/AI</button>
+      </div>
+
+      <!-- Tab Pro (v7-v14): Compound Walls, Sloped Roofs, Stairs, Toposolid, Families, Dynamo, MEP/Panel, Rebar, EQ/Details, Phasing -->
+      <div class="panel-body" id="tab-pro" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">v7 · Compound Walls, Sloped Roofs &amp; Rooms</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-v7-roof" style="flex:1">
+              <option value="0">Gable Roof (22°)</option>
+              <option value="1">Hip Roof (22°)</option>
+              <option value="2">Mono-Slope (14°)</option>
+            </select>
+            <button class="btn primary" id="btn-v7-roof">Add 3D Roof</button>
+          </div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v7-wall" style="flex:1;justify-content:center">🧱 Wall Layers</button>
+            <button class="btn green" id="btn-v7-rooms" style="flex:1;justify-content:center">🏷 Room Sched</button>
+          </div>
+          <div id="v7-readout" class="sim-readout" style="color:var(--muted)">Mojo ISO 6946 compound wall &amp; sloped roof generator ready.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v8 · IBC Stairs &amp; Toposolid Cut/Fill (Mojo)</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v8-stair" style="flex:1;justify-content:center">🪜 IBC U-Stair</button>
+            <button class="btn green" id="btn-v8-topo" style="flex:1;justify-content:center">⛰ Toposolid</button>
+          </div>
+          <div class="slider-row"><span>Pad</span><input type="range" id="sl-v8-pad" min="-2.0" max="2.0" step="0.2" value="0.2" /><span id="v-v8-pad">0.2m</span></div>
+          <div id="v8-readout" class="sim-readout" style="color:var(--muted)">2R+T stair check &amp; 24×24 cut/fill terrain grading.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v9-v10 · Custom 3D Families &amp; Flint Dynamo</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v9-family" style="flex:1;justify-content:center">⚙ Family Editor</button>
+            <button class="btn green" id="btn-v10-dynamo" style="flex:1;justify-content:center">⚡ Flint Dynamo</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v11-v12 · ASHRAE MEP, Panel LP-1 &amp; 3D Rebar</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v11-mep" style="flex:1;justify-content:center">⚡ Panel &amp; MEP</button>
+            <button class="btn primary" id="btn-v12-rebar" style="flex:1;justify-content:center">🔩 3D Rebar BBS</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v13-v14 · EQ Constraints, 1:5 Detail, Phasing &amp; Options</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v13-eq" style="flex:1;justify-content:center">⬌ EQ Columns</button>
+            <button class="btn green" id="btn-v13-detail" style="flex:1;justify-content:center">📐 1:5 Detail</button>
+            <button class="btn" id="btn-v14-composer" style="flex:1;justify-content:center">🗂 Sheet</button>
+          </div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-v14-phase" style="flex:1">
+              <option value="all">Phase: Show All</option>
+              <option value="demo">Phase: Existing + Demo</option>
+              <option value="complete">Phase: Complete</option>
+            </select>
+            <select class="btn" id="sel-v14-option" style="flex:1">
+              <option value="opt_a_curtain">Opt A: Curtain Wall</option>
+              <option value="opt_b_brise_soleil">Opt B: Brise-Soleil</option>
+              <option value="opt_c_timber_atrium">Opt C: CLT Atrium</option>
+            </select>
+          </div>
+          <div id="v13-readout" class="sim-readout" style="color:var(--muted)">EQ lock, D-501 CSI detail, Renovation Phasing &amp; Design Options.</div>
+        </div>
+      </div>
+
+      <!-- Tab Enterprise (v15-v20): Worksets, 4D CPM/EVM, 5D CSI, Field QA, Copilot, Pareto, Campus & 14/14 Certification -->
+      <div class="panel-body" id="tab-ent" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">v19 · Generative AI BIM Copilot (Offline)</div>
+          <div style="display:flex;gap:4px">
+            <input type="text" class="query-box" id="inp-copilot" placeholder='e.g. "Add gable roof 22 deg" or "Balance panel"' style="flex:1" />
+            <button class="btn primary" id="btn-v19-run">Run</button>
+          </div>
+          <div class="chip-row">
+            <button class="chip on" data-cop="Add gable roof 22 deg">Gable Roof</button>
+            <button class="chip on" data-cop="Run Dynamo solar louvers">Dynamo Louvers</button>
+            <button class="chip on" data-cop="Balance electrical panel">Balance LP-1</button>
+            <button class="chip on" data-cop="Optimize for low carbon and FEA pass">Pareto Opt</button>
+          </div>
+          <div id="copilot-out" class="sim-readout" style="color:var(--muted)">Natural-language multi-step generative BIM commands.</div>
+          <button class="btn green" id="btn-v19-pareto" style="justify-content:center">📈 Multi-Objective Pareto Optimizer (24 Designs)</button>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v15-v18 · Worksharing, 4D CPM, 5D CSI &amp; Field QA</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
+            <button class="btn" id="btn-v15-sync" style="justify-content:center">🔄 Sync Central</button>
+            <button class="btn primary" id="btn-v16-cpm" style="justify-content:center">📅 4D CPM / EVM</button>
+            <button class="btn green" id="btn-v17-csi" style="justify-content:center">💵 5D CSI S-Curve</button>
+            <button class="btn" id="btn-v18-field" style="justify-content:center">🦺 Field QA / 3DGS</button>
+          </div>
+          <div id="v15-readout" class="sim-readout" style="color:var(--muted)">4 Worksets active · CPM 24-wk critical path · CSI MasterFormat.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v20 · Campus Portfolio &amp; Certification</div>
+          <button class="btn primary" id="btn-v20-campus" style="justify-content:center">🏙 3-Building UTM Campus Portfolio</button>
+          <button class="btn green" id="btn-v20-cert" style="justify-content:center">🏆 Run Full v7 → v20 Certification (14/14)</button>
+        </div>
       </div>
 
       <!-- Tab 0: Flint BIM v6.0 Parametric Revit-Style Authoring Studio -->
@@ -663,6 +772,17 @@
       </div>
     </div>
 
+    <!-- Unified v7 -> v20 Pro Revit & Enterprise Workbench Modal -->
+    <div id="v20-modal">
+      <div class="sheet-dialog" style="width:min(980px,95vw);max-height:90vh">
+        <div class="sheet-hdr">
+          <div id="v20-modal-title" style="font-weight:700;font-size:13px;color:var(--accent)">Flint BIM Studio v20.0</div>
+          <button class="btn" id="btn-v20-close">✕ Close</button>
+        </div>
+        <div id="v20-modal-body" style="padding:14px;overflow:auto;max-height:78vh"></div>
+      </div>
+    </div>
+
     <!-- R17 WebXR Spatial Construction & QR Handoff Modal -->
     <div id="xr-modal">
       <div class="sheet-dialog" style="width:min(640px,92vw)">
@@ -692,27 +812,32 @@
 
     <div id="stream-overlay">
       <div class="brand-mark" style="width:42px;height:42px;font-size:16px">BIM</div>
-      <div style="font-size:18px;font-weight:700">Flint BIM Studio v6.0</div>
+      <div style="font-size:18px;font-weight:700">Flint BIM Studio v20.0</div>
       <div class="stream-bar"><div class="stream-fill" id="stream-fill"></div></div>
       <div id="stream-lbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Streaming Pure-Mojo WASM…</div>
     </div>
   </div>
 
-  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v6.0 Parametric Revit-Class OpenBIM Suite -->
-  <script src="/tools/sketch_wasm_math.js?v=6.0"></script>
-  <script src="/tools/sketch_stream.js?v=6.0"></script>
-  <script src="/tools/sketch_meshlets.js?v=6.0"></script>
-  <script src="/tools/sketch_megabuffer.js?v=6.0"></script>
-  <script src="/tools/sketch_visbuffer.js?v=6.0"></script>
-  <script src="/tools/sketch_webgpu.js?v=6.0"></script>
-  <script src="./bim_io.js?v=6.0"></script>
-  <script src="./bim_ids_cad.js?v=6.0"></script>
-  <script src="./bim_gpu_compute.js?v=6.0"></script>
-  <script src="./bim_twin_collab.js?v=6.0"></script>
-  <script src="./bim_sheets_hlr.js?v=6.0"></script>
-  <script src="./bim_agent_bench.js?v=6.0"></script>
-  <script src="./bim_author_revit.js?v=6.0"></script>
-  <script src="./bim_v5_app.js?v=6.1"></script>
+  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v20.0 Revit-Class + Enterprise OpenBIM Platform -->
+  <script src="/tools/sketch_wasm_math.js?v=20.0"></script>
+  <script src="/tools/sketch_stream.js?v=20.0"></script>
+  <script src="/tools/sketch_meshlets.js?v=20.0"></script>
+  <script src="/tools/sketch_megabuffer.js?v=20.0"></script>
+  <script src="/tools/sketch_visbuffer.js?v=20.0"></script>
+  <script src="/tools/sketch_webgpu.js?v=20.0"></script>
+  <script src="./bim_io.js?v=20.0"></script>
+  <script src="./bim_ids_cad.js?v=20.0"></script>
+  <script src="./bim_gpu_compute.js?v=20.0"></script>
+  <script src="./bim_twin_collab.js?v=20.0"></script>
+  <script src="./bim_sheets_hlr.js?v=20.0"></script>
+  <script src="./bim_agent_bench.js?v=20.0"></script>
+  <script src="./bim_author_revit.js?v=20.0"></script>
+  <script src="./bim_revit_arch_dynamo.js?v=20.0"></script>
+  <script src="./bim_mep_draft_phase.js?v=20.0"></script>
+  <script src="./bim_enterprise_field.js?v=20.0"></script>
+  <script src="./bim_copilot_v20.js?v=20.0"></script>
+  <script src="./bim_v20_studio.js?v=20.0"></script>
+  <script src="./bim_v5_app.js?v=20.0"></script>
 
   <script type="module">
     const { IFC_CLASSES, DISCIPLINES, STOREYS, makeGlobalId, parseIfcStepText, parseIfcxJsonText, parseDxfText, exportQtoCsv, exportIfcxJson, exportBcfJson } = globalThis.FlintBimIO;
@@ -788,28 +913,30 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         },
       });
 
-      let W = null, mem = null, statePtr = 0, simPtr = 0, wasmKb = 67, renderer = null;
+      let W = null, mem = null, statePtr = 0, simPtr = 0, proPtr = 0, wasmKb = 137, renderer = null;
       stream.add({
         id: "wasm",
-        label: "Streaming Pure-Mojo BIM v5.0 WASM (CSG + Multiphysics)…",
+        label: "Streaming Pure-Mojo BIM v20.0 WASM (77 Exports)…",
         priority: 0,
         weight: 3,
         run: async () => {
-          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=6.0", {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=20.0", {
             env: globalThis.flintWasmMathImports(),
           });
-          wasmKb = Math.round((loaded.byteLength || 68000) / 1024);
+          wasmKb = Math.round((loaded.byteLength || 140000) / 1024);
           W = loaded.instance.exports;
           mem = W.memory;
           const hb = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
           statePtr = ((hb + 63) & ~63) >>> 0;
           simPtr = ((statePtr + (W.flint_bim_state_size() >>> 0) + 63) & ~63) >>> 0;
-          const need = simPtr + (W.flint_bim_sim_state_size() >>> 0) + 65536;
+          proPtr = ((simPtr + (W.flint_bim_sim_state_size() >>> 0) + 63) & ~63) >>> 0;
+          const need = proPtr + (W.flint_bim_pro_state_size() >>> 0) + 65536;
           if (mem.buffer.byteLength < need) {
             mem.grow(Math.ceil((need - mem.buffer.byteLength) / 65536));
           }
           W.flint_bim_init(statePtr);
           W.flint_bim_sim_init(simPtr);
+          W.flint_bim_pro_init(proPtr);
           return true;
         },
       });
@@ -1185,7 +1312,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       function setActiveTab(name) {
         activeTabName = name;
         document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-        ["author", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
+        ["author", "pro", "ent", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
           const el = document.getElementById(`tab-${k}`);
           if (el) el.style.display = k === name ? "flex" : "none";
         });
@@ -1730,6 +1857,26 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         });
       }
 
+      let v20 = null;
+      if (v5 && globalThis.FlintBimV20Studio) {
+        v20 = globalThis.FlintBimV20Studio.attach({
+          W, mem, statePtr, proPtr, renderer, v5,
+          getElements: () => elements,
+          getClashes: () => clashes,
+          getIdsAudit: () => idsAudit,
+          getModelName: () => modelName,
+          getColorMode: () => colorMode,
+          setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
+          getMaxWeek: () => maxWeek,
+          getSplatData: () => splatData,
+          syncGeometryFromWasm,
+          runClashesAndIds,
+          downloadFile,
+          pushAuthoredElement: (el) => v5.pushAuthoredElement(el),
+          refreshAllAfterAuthorEdit: () => v5.refreshAllAfterAuthorEdit(),
+        });
+      }
+
       // MCP4IFC-Aligned Agentic BIM Tool Surface + Telemetry API!
       const mcpTools = {
         ...(globalThis.__FLINT_BIM_MCP__ || {}),
@@ -1756,6 +1903,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       globalThis.__FLINT_BIM__ = {
         ...mcpTools,
         v5,
+        v20,
         setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
         setActiveTab,
         getTelemetry: () => {
@@ -1763,7 +1911,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const v5t = v5?.getV5Telemetry?.() || {};
           return {
             ...v5t,
-            engine: renderer ? "Flint-v6.0-Mojo-WASM+WebGPU-BIM" : "Flint-v6.0-Mojo-WASM+Canvas2D-BIM",
+            engine: renderer ? "Flint-v20.0-Mojo-WASM+WebGPU-BIM" : "Flint-v20.0-Mojo-WASM+Canvas2D-BIM",
             wasmKb, loadMs, elements: elements.length + stressCount, stressInstanced: stressCount,
             totalTris, clashes: clashes.length, idsScorePct: idsAudit.scorePct,
             carbonTons: +(elements.reduce((a, e) => a + e.carbonKg, 0) / 1000).toFixed(1),
@@ -1842,6 +1990,11 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
               if (ov.em) em = ov.em;
               if (ov.matrix) mat = ov.matrix;
             }
+            if (v20) {
+              const ov20 = v20.getColorOverride(i, e, colorMode);
+              if (ov20?.col) col = ov20.col;
+              if (ov20?.em) em = ov20.em;
+            }
             if (isSel) { col = [0.28, 0.84, 1.0]; em = [0.18, 0.52, 0.72]; }
 
             let albSlot = 0;
@@ -1863,6 +2016,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           }
 
           if (v5) v5.stepAndBuildOverlay(dt, draws, geometry, elements.length + 2);
+          if (v20) v20.append3DOverlays(draws, geometry, elements.length + 4);
 
           // Optional 10K-100K Element GPU Instanced Scale Stress Batch (1 single draw call!)
           if (stressCount > 0 && stressMatrices) {
@@ -1904,7 +2058,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const st = renderer?.getStats?.() || {};
           const gpuTxt = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : (renderer ? `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU` : "CANVAS2D");
           const totEl = elements.filter((e) => e.phase < 900).length + stressCount;
-          telemetryPill.innerHTML = `<b>FLINT v6</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
+          telemetryPill.innerHTML = `<b>FLINT v20</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
         }
         frameCount++;
         requestAnimationFrame(tick);

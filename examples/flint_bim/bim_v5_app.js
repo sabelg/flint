@@ -1542,6 +1542,8 @@
       setAuthorLevel,
       authorCreateWall,
       placeHostedDoorOrWindow,
+      pushAuthoredElement,
+      refreshAllAfterAuthorEdit,
       shiftDatumLevel,
       shiftDatumGrid,
       openPlan2DEditor,

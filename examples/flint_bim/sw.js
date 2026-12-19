@@ -5,7 +5,7 @@
  */
 "use strict";
 
-const CACHE_NAME = "flint-bim-v6.1";
+const CACHE_NAME = "flint-bim-v20.0";
 
 const CORE_PRECACHE = [
   "./",
@@ -20,6 +20,11 @@ const CORE_PRECACHE = [
   "./bim_sheets_hlr.js",
   "./bim_agent_bench.js",
   "./bim_author_revit.js",
+  "./bim_revit_arch_dynamo.js",
+  "./bim_mep_draft_phase.js",
+  "./bim_enterprise_field.js",
+  "./bim_copilot_v20.js",
+  "./bim_v20_studio.js",
   "./bim_v5_app.js",
 ];
 
