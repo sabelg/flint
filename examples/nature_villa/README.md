@@ -1,18 +1,37 @@
 # Flint Nature Villa 13
 
-An interactive **3-story contemporary architectural walkthrough** powered by **100% Pure Mojo 1.2 → `43 KiB` WASM32+SIMD (`nature_villa.wasm`)** and **Flint Engine v5 (`v37`) WebGPU** — zero Three.js, zero external JPEG/glTF downloads (`552 KiB` total deployed site vs `>66.7 MB` for Three.js Nature Villa 13).
+A walkable brick and timber villa for Flint v37. The freestanding Mojo 1.2 module generates the building, furniture, street, plants, material maps, lighting data and camera poses. The browser runs the module as WebAssembly SIMD and renders it with Flint WebGPU. The tour needs no external model, photograph, font or Three.js download.
 
-## Live Public URL
-- **Play online:** https://flint-nature-villa-13.netlify.app
-  - Deep links: `?dusk=1` (28 real-time clustered warm soffit/interior lights), `?room=3&dusk=1` (Ground Floor Living Room), `?style=1` (*Honey Oak*).
+The scene has 13 material groups, eight sets of albedo, normal and ORM maps, a secondary UV lightmap and 28 lights. A voxel visibility pass bakes diffuse occlusion into the vertices. The nine gallery tiles come from live offscreen renders in the current style and lighting. Ordinary views stop submitting frames once they settle.
 
-## Verified GB10 WebGPU-vs-WebGPU Benchmark (`1280×720`)
-Run `node examples/nature_villa/bench_archviz_vs_three.mjs` (both engines render the exact same 13 Nature Villa meshes + 18 procedural PBR textures):
-- **28 Dusk Lights:** Flint `v37` WebGPU **`0.300 ms` GPU** vs Stock Three.js r187 `WebGPURenderer` `0.614 ms` (**`2.05×` GPU / `3.33×` CPU faster**)
-- **64 Dusk Lights:** Flint `v37` WebGPU **`0.373 ms` GPU** vs Stock Three.js r187 `WebGPURenderer` `1.103 ms` (**`2.96×` GPU / `3.33×` CPU faster**)
+## Explore
 
-## Rebuild & Package
+Select **Walk inside**, drag to look around and use WASD or the arrow keys to move. Shift speeds up walking. On a touchscreen use the thumb pad, drag to turn and pinch to zoom. At **Stair Atrium** walk forward to climb. Use the return passage on the right to reach the next flight. The floor buttons take you directly between levels.
+
+The 12 saved views include the street, courtyard, entry, lounge, dining room, stairwell, study, bedroom, balcony and roof pavilion. Press M for destinations, T for materials, P for the plan, G for the gallery, N for dusk and H to hide or restore the controls. Press Escape to dismiss a panel.
+
+Use `?room=3&dusk=1` for the living room at dusk, `?style=1` for Honey Oak, `?clean=1` for an unobstructed view or `?stats=1` for continuous rendering and timing. A simplified Canvas 2D preview is available without WebGPU or with `?fallback=2d`. It does not reproduce the WebGPU materials or shadows.
+
+## Build and verify
+
+From the repository root with the Flint toolchain installed, run the following commands.
+
 ```bash
 python3 examples/nature_villa/build_wasm.py --simd128
-python3 examples/nature_villa/package_web.py --out /tmp/flint-villa-dist
+node examples/nature_villa/verify_villa.mjs
+python3 examples/nature_villa/package_web.py --out build/villa/dist --standalone build/villa/NatureVilla13.html
+python3 -m http.server 43714 --bind 127.0.0.1 --directory build/villa/dist
 ```
+
+Open [the local tour](http://127.0.0.1:43714/) or open the single HTML export directly in a WebGPU browser. Use HTTPS when serving to another device. The packager writes known files without deleting the rest of its destination, so use an empty folder for deployment.
+
+The Node verifier runs the shipped WASM and checks material coverage, indices, normals, architectural joins, portrait and landscape framing, the entrance route, interrupted walks and both stair flights. An optional Chromium test needs Playwright and a WebGPU-capable browser. Set `CHROME` to an installed Chrome executable if needed.
+
+```bash
+node examples/nature_villa/verify_browser.mjs build/villa/NatureVilla13.html
+node examples/nature_villa/verify_browser.mjs http://127.0.0.1:43714/
+```
+
+## Rendering experiment
+
+`node examples/nature_villa/bench_archviz_vs_three.mjs` uses Playwright and a local Three.js r187 installation. Set `THREE_DIR` to the package root if it is outside Node’s module path. It compares a moving street camera at 1280 × 720 with 28 and 64 lights. Both renderers consume the same generated geometry, vertex colors and 24 material maps. The experiment omits the tour lightmap. Shading, shadow filtering, postprocessing and timestamp collection differ between backends, so results are workload measurements and do not establish equivalent image quality.
