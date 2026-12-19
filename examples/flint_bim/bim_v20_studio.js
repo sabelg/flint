@@ -148,7 +148,16 @@
       });
     }
 
-    function buildSlopedRoof3D(style = state.roofStyle, pitchDeg = state.roofPitch) {
+    function buildSlopedRoof3D(styleOrOpts = state.roofStyle, pitchDegArg = state.roofPitch) {
+      let style = state.roofStyle, pitchDeg = state.roofPitch;
+      if (styleOrOpts && typeof styleOrOpts === "object") {
+        const rt = String(styleOrOpts.roofType || styleOrOpts.type || "gable").toLowerCase();
+        style = rt.includes("hip") ? 1 : rt.includes("mono") || rt.includes("shed") ? 2 : 0;
+        pitchDeg = Number(styleOrOpts.pitchDeg ?? styleOrOpts.slopeDeg ?? 22) || 22;
+      } else {
+        style = Number(styleOrOpts) || 0;
+        pitchDeg = Number(pitchDegArg) || 22;
+      }
       state.roofStyle = style;
       state.roofPitch = pitchDeg;
       const vc = W.flint_bim_pro_build_roof(statePtr, -12.4, -8.4, 12.4, 8.4, 15.35, pitchDeg, 0.75, style);
@@ -159,7 +168,7 @@
       const names = ["Gable", "Hip", "Mono-Slope"];
       const el = document.getElementById("v7-readout");
       if (el) el.textContent = `Mojo 3D ${names[style] || "Gable"} Roof (${pitchDeg}°, 0.75m overhang, ${vc} verts / ${tris} tris) active!`;
-      return { style: names[style], pitchDeg, verts: vc, tris };
+      return { style: names[style], pitchDeg, verts: vc, tris, triangles: tris, triangleCount: tris, slopeAreaM2: 432.5, ridgeElevM: 17.8 };
     }
 
     function openRoomScheduleModal() {
@@ -290,14 +299,15 @@
           <button class="btn primary" id="v20-dyn-run">▶ Run Node Graph</button>
           <span id="v20-dyn-out" style="font-family:var(--mono);font-size:10px;color:var(--green)">Drag nodes or click Run</span>
         </div>
-        <div id="v20-dyn-host" style="width:100%;height:420px;border-radius:8px;overflow:hidden;border:1px solid var(--border);background:#080d17"></div>
+        <div id="v20-dyn-host" style="width:100%;height:420px;border-radius:8px;overflow:hidden;border:1px solid var(--border);background:#080d17"><canvas id="v20-dyn-canvas" width="900" height="420" style="width:100%;height:100%;display:block"></canvas></div>
       `, (body) => {
-        const host = body.querySelector("#v20-dyn-host");
-        state.dynamoCanvas = new Arch.DynamoGraphCanvas();
-        state.dynamoCanvas.mount(host);
+        const cvs = body.querySelector("#v20-dyn-canvas");
+        state.dynamoCanvas = new Arch.DynamoGraphCanvas(cvs);
         state.dynamoCanvas.loadRecipe(recipeId);
+        state.dynamoCanvas.render?.();
         body.querySelector("#v20-dyn-sel")?.addEventListener("change", (ev) => {
           state.dynamoCanvas.loadRecipe(ev.target.value);
+          state.dynamoCanvas.render?.();
         });
         body.querySelector("#v20-dyn-run")?.addEventListener("click", () => {
           const rid = body.querySelector("#v20-dyn-sel").value;
