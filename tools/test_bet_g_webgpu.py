@@ -260,8 +260,8 @@ if ((built.code.match(/struct FlintShaderParams/g) || []).length !== 1) throw Er
 if ((built.code.match(/struct FlintSurfaceIn/g) || []).length !== 1) throw Error("Duplicate FlintSurfaceIn");
 if ((built.code.match(/var<uniform> flint_params/g) || []).length !== 1) throw Error("Duplicate flint_params binding");
 
-// Opaque PBR has a discard-free main variant. Water reflections keep
-// clipping, and a custom shader must retain access to its declared maps.
+// Only mapped PBR can discard cutout pixels in the main pass. Water
+// reflections keep clipping, and custom shaders retain their declared maps.
 const untextured = sandbox.buildWebGPUSurfaceModule("", {{ mainPass: true, unmapped: true }}).code;
 const mapped = sandbox.buildWebGPUSurfaceModule("", {{ mainPass: true }}).code;
 const clipped = sandbox.buildWebGPUSurfaceModule("", {{ unmapped: true }}).code;
@@ -271,16 +271,33 @@ for (const map of ["albedo", "normal", "orm", "detail"]) {{
   if (untextured.includes(sample) || !mapped.includes(sample) || !custom.includes(sample))
     throw Error("Wrong surface specialization for " + map);
 }}
-if (untextured.includes("discard;") || mapped.includes("discard;") || !clipped.includes("discard;"))
+if (untextured.includes("discard;") || mapped.includes("frame.water_clip.x") ||
+    !clipped.includes("frame.water_clip.x") || !clipped.includes("discard;"))
   throw Error("Main and reflection clip variants disagree");
+if (!clipped.includes("any(inp.world_pos < frame.section_min.xyz)") ||
+    !clipped.includes("any(inp.world_pos > frame.section_max.xyz)") || mapped.includes("frame.section_min.w"))
+  throw Error("Section clipping belongs to the generic clip variant");
+if (mapped.split("discard;").length !== 2 ||
+    !mapped.includes("HAS_ALBEDO_MAP && material.coat_extra.z > 0.001 && f32(albedo_tex.a) < material.coat_extra.z"))
+  throw Error("Only alpha-tested albedo may discard mapped PBR fragments");
 
 const simple = sandbox.buildWebGPUSurfaceModule("", {{ mainPass: true, fastShading: true }}).code;
 const safe = sandbox.buildWebGPUSurfaceModule(wgslSnippet, {{ mainPass: true, fastShading: true }}).code;
-if (simple.split("textureSampleCompareLevel(shadow_map").length !== 5 ||
-    !simple.includes("frame.sky_zenith.w > 0.0") || !simple.includes("frame.lookdev_toon.x > 0.01") ||
-    !simple.includes("env_base = sh_spec") || !simple.includes("textureSample(flint_normal_tex,") ||
-    safe.includes("textureSampleCompareLevel(shadow_map") || !safe.includes("flint_thin_film_iridescence(ndv,"))
-  throw Error("Unsafe default or custom shader specialization");
+// Both PCF branches vary by fragment. Derivative-based shadow samples are
+// invalid here, even when the surface provides a custom material.
+for (const shader of [simple, safe]) {{
+  if (shader.split("textureSampleCompareLevel(shadow_map").length !== 5 ||
+      shader.includes("textureSampleCompare(shadow_map") || !shader.includes("if (in_bounds && (ndl >"))
+    throw Error("Expected four guarded, explicit-level PCF taps");
+}}
+if (!simple.includes("HAS_TOON || HAS_SPOT_SHADOWS") ||
+    !simple.includes("HAS_IBL_SH && frame.ibl_params.x > 0.5") ||
+    !simple.includes("env_base = mix(sh_dir, sh_avg, clamp(roughness * roughness,") ||
+    !simple.includes("textureSample(flint_normal_tex,"))
+  throw Error("Unsafe default shader specialization");
+if (!safe.includes("frame.lookdev_toon.x > 0.01 || frame.sky_zenith.w > 0.0") ||
+    !safe.includes("flint_thin_film_iridescence(ndv,") || safe.includes("HAS_FAST_LOBE"))
+  throw Error("Custom material lost its runtime lighting or iridescence");
 
 // 2. Verify .cube 3D LUT parser
 const cubeText = "TITLE \\"Test\\"\\nLUT_3D_SIZE 2\\n" +
@@ -309,8 +326,13 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   let createdPipelines = 0;
   let submittedCmds = 0;
   let renderedDraws = 0;
-  let computeDispatches = 0;
+  const computeDispatches = [];
+  const mainMaterialOffsets = [];
+  let materialBuffer, normalFlags, mainShader;
+  let rejectOit = false, oitFragment = null;
+  const sortedPipelines = [];
   let variantRejected = false;
+  let prepassRejected = false;
   const fakeDevice = {{
     lost: new Promise((r) => {{ lostResolver = r; }}),
     limits: {{ minUniformBufferOffsetAlignment: 256 }},
@@ -322,6 +344,13 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
     createBindGroup: (desc) => ({{ ...desc }}),
     createShaderModule: (desc) => ({{ code: desc.code }}),
     createRenderPipelineAsync: async (desc) => {{
+      if (desc.fragment?.targets.length === 2 && desc.fragment.module.code.includes("struct FlintOitOut") &&
+          (rejectOit || desc.vertex.buffers[1].arrayStride === 24))
+        throw Error("Simulated unavailable OIT variant");
+      if (desc.label === "flint-surface-early-zpre") {{
+        prepassRejected = true;
+        throw Error("Simulated prepass pipeline rejection");
+      }}
       if (desc.label === "flint-surface-early-plain") {{
         variantRejected = true;
         throw Error("Simulated optional pipeline rejection");
@@ -331,15 +360,23 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
     }},
     createComputePipelineAsync: async (desc) => {{ createdPipelines++; return {{ desc, getBindGroupLayout: () => ({{}}) }}; }},
     createCommandEncoder: () => ({{
-      beginComputePass: () => ({{
+      beginComputePass: (desc) => ({{
         setPipeline() {{}},
         setBindGroup() {{}},
-        dispatchWorkgroups() {{ computeDispatches++; }},
+        dispatchWorkgroups() {{ computeDispatches.push(desc.label); }},
         end() {{}},
       }}),
-      beginRenderPass: () => ({{
-        setPipeline() {{}},
-        setBindGroup() {{}},
+      beginRenderPass: (desc) => ({{
+        setPipeline(p) {{
+          if (desc.label === "oit") oitFragment = p.desc.fragment;
+          if (desc.label === "main" && p.desc.vertex.entryPoint === "vs_main") {{
+            mainShader = p.desc.fragment.module.code;
+            if (p.desc.fragment.targets[0].blend) sortedPipelines.push(p.desc);
+          }}
+        }},
+        setBindGroup(slot, _bg, offsets) {{
+          if (desc.label === "main" && slot === 1) mainMaterialOffsets.push(offsets[0]);
+        }},
         setVertexBuffer() {{}},
         setIndexBuffer() {{}},
         draw() {{ renderedDraws++; }},
@@ -349,7 +386,13 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
       finish: () => ({{ cmd: true }}),
     }}),
     queue: {{
-      writeBuffer: () => {{ wroteTransforms++; }},
+      writeBuffer: (buf, off, words, start, count) => {{
+        wroteTransforms++;
+        // Dirty uploads may update only part of the first material.
+        const index = 15 - off / 4;
+        if (buf === materialBuffer && index >= 0 && index < count)
+          normalFlags = new Float32Array(words.buffer, words.byteOffset + (start + index) * 4, 1)[0];
+      }},
       writeTexture: () => {{}},
       submit: (list) => {{ submittedCmds += list.length; }},
     }},
@@ -373,6 +416,7 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   }};
   let lostNotified = false;
   const renderer = await sandbox.createFlintWebGPURenderer(fakeCanvas, {{
+    depthPrepass: true,
     customShaders: [{{ id: 0, name: "bet_g_iridescent", wgsl: wgslSnippet }}],
     onDeviceLost: () => {{ lostNotified = true; }},
   }});
@@ -406,7 +450,8 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
     draws: [{{ id: 0, customShaderId: 0, matrix: new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), color: [1,1,1], emission: [0,0,0], surface: [0.3,0.8,1,0], uvScale: [1,1], coat: [0,0.1], maps: [0,0,0,0] }}],
     geometry: [mesh0],
   }});
-  if (!frameRes || frameRes.drawCalls !== 1 || frameRes.triangles !== 1 || submittedCmds < 1 || renderedDraws < 2 || computeDispatches < 6) {{
+  if (!frameRes || frameRes.drawCalls !== 1 || frameRes.triangles !== 1 || submittedCmds < 1 || renderedDraws < 2 ||
+      !computeDispatches.includes("lights") || computeDispatches.filter(label => label === "bloom").length !== 3) {{
     throw Error("WebGPU renderFrame did not execute real draw + bloom + cluster + post passes: " + JSON.stringify({{ frameRes, submittedCmds, renderedDraws, computeDispatches }}));
   }}
   // Feed a fake WASM memory slab
@@ -425,11 +470,71 @@ if (Math.abs(unpacked.matrices[0] - 2) > 1e-5 || Math.abs(unpacked.matrices[12] 
   new Float32Array(mem.buffer, 1024, 12)[2] += 0.25;
   renderer.syncTransformsFromWasm(exports);
   if (renderer.getStats().uploadBytes !== syncedStats.uploadBytes + 4) throw Error("Slab translation range");
-  renderer.renderFrame({{ draws: [{{ id: 0 }}], geometry: [mesh0] }});
+  const plainFrame = renderer.renderFrame({{ draws: [{{ id: 0 }}], geometry: [mesh0] }});
+  if (!prepassRejected || renderer.getStats().depthPrepassActive || plainFrame.triangles !== 1)
+    throw Error("Rejected depth prepass must fall back to a single shaded draw");
   const jsBytes = renderer.getStats().uploadBytes;
   renderer.syncTransformsFromWasm(exports);
   if (renderer.getStats().uploadBytes <= jsBytes) throw Error("Stale mirror after JS overwrote WASM transforms");
   if (createdPipelines < 6) throw Error("Expected post+bloom+cluster+particle+default+custom pipelines");
+
+  // Same mesh and texture, different roughness and metalness. The first
+  // mapped draw uses a uniform fallback until its storage variant is ready.
+  const pair = {{
+    geometry: [mesh0],
+    draws: [
+      {{ id: 0, maps: [1,0,0,0], surface: [0.2,0,1,0] }},
+      {{ id: 0, maps: [1,0,0,0], surface: [0.8,1,1,0] }},
+    ],
+  }};
+  mainMaterialOffsets.length = 0;
+  const pending = renderer.renderFrame(pair);
+  if (pending.drawCalls !== 2 || mainMaterialOffsets.join() !== "0,256")
+    throw Error("Uniform fallback lost per-draw materials: " + mainMaterialOffsets);
+  await Promise.resolve();
+  const ready = renderer.renderFrame(pair);
+  if (ready.drawCalls !== 1 || ready.triangles !== 2)
+    throw Error("Mapped storage pipeline must batch both materials");
+
+  // Section clipping forces the generic uniform shader even after warm-up.
+  renderer.setSectionBox({{ enabled: true }});
+  materialBuffer = renderer.getInternalState().materialBuffer;
+  const normalFrame = {{ geometry: [mesh0], draws: [{{ id: 0, maps: [0,2,0,0], detailMap: 3 }}] }};
+  renderer.uploadCompressedTexture(2, 4, 4, "bc5-rg-unorm", [new Uint8Array(16)]);
+  renderer.renderFrame(normalFrame);
+  if (normalFlags !== 2.25 || !mainShader.includes("frame.section_min.w") ||
+      !mainShader.includes("HAS_BC5_NORMAL || material.uv_scale_flags.w >= 2.0"))
+    throw Error("Section shader must reconstruct BC5 Z and preserve the detail flag");
+  renderer.uploadTexture(2, 1, 1, new Uint8Array([128,128,255,255]));
+  renderer.renderFrame(normalFrame);
+  if (normalFlags !== 1.25) throw Error("Replacing a BC5 normal with RGBA must restore XYZ sampling");
+
+  // OIT still needs section clipping and two outputs, including for cut caps.
+  renderer.setOitEnabled(true);
+  const glass = {{ id: 0, opacity: 0.4 }};
+  const customGlass = {{ ...glass, customShaderId: 0 }};
+  const clippedGlass = renderer.renderFrame({{ geometry: [mesh0], draws: [glass, customGlass] }});
+  const oitCode = oitFragment?.module.code;
+  if (!renderer.getStats().oitActive || clippedGlass.triangles !== 2 ||
+      oitFragment?.targets.map(t => t.format).join() !== "rgba16float,r8unorm" ||
+      !oitCode.includes("frame.section_min.w") || !oitCode.includes("@builtin(front_facing)") ||
+      !oitCode.includes("oit_cap.accum") || !oitCode.includes("oit_out.reveal"))
+    throw Error("Clipped transparent geometry lost OIT or section capping");
+
+  const wide = {{ source: {{ ...mesh0.source, uvs: new Float32Array([0,0, 12,0, 0,1]) }} }};
+  function expectSorted(draw, stride) {{
+    oitFragment = null;
+    sortedPipelines.length = 0;
+    const result = renderer.renderFrame({{ geometry: [mesh0, wide], draws: [glass, draw] }});
+    if (renderer.getStats().oitActive || oitFragment || result.triangles !== 2 || sortedPipelines.length !== 2 ||
+        !sortedPipelines.some(p => p.vertex.buffers[1].arrayStride === stride))
+      throw Error("Missing exact OIT variant must fall back to sorted transparency for the whole frame");
+  }}
+  expectSorted({{ ...glass, id: 1 }}, 24);
+  // Replacing a custom shader must not reuse its earlier successful OIT variant.
+  rejectOit = true;
+  await renderer.registerCustomShader(0, wgslSnippet, "replacement");
+  expectSorted(customGlass, 16);
 
   lostResolver({{ reason: "destroyed", message: "simulated" }});
   await new Promise((r) => setTimeout(r, 5));
@@ -867,7 +972,7 @@ console.log("R4_CAM_DRAWS_OK");
   if (failedRenderer !== null) throw Error("Expected null on pipeline compile failure");
   if (failGetContextCalls !== 0) throw Error("Expected canvas.getContext('webgpu') deferred until after pipeline compile, got " + failGetContextCalls);
 
-  // 2. WPO module + ImageEffect + Water + Bloom zero + 5-mip upsample + detail_tex binding 7 + post-FX bloom input
+  // 2. WPO module + ImageEffect + Water + Bloom zero + SPD and legacy compute bloom + detail_tex binding 7 + post-FX bloom input
   const wpoBuilt = buildWebGPUSurfaceModule("// uses_wpo: true\\nfn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut { var o = flint_default_surface_out(); o.world_pos_offset = vec3<f32>(0.0, 0.5, 0.0); return o; }");
   if (!wpoBuilt.code.includes("vcs.world_pos_offset") || !wpoBuilt.code.includes("flint_normal_tex") || !wpoBuilt.code.includes("flint_detail_tex")) {
     throw Error("Missing WPO, normal tex, or detail_tex declaration in WGSL surface module");
@@ -878,11 +983,12 @@ console.log("R4_CAM_DRAWS_OK");
 
   let getContextCalls = 0;
   let bloomZeroFound = false;
-  let computeCount = 0;
+  const bloomDispatches = [];
   let textureIdSeq = 1;
   let materialLayoutEntries = null;
   const renderPassTargetIds = [];
   const bloomDispatchSrcTags = [];
+  let previousInput = null, lastCopy = null;
   const okDevice = {
     limits: { minUniformBufferOffsetAlignment: 256 },
     lost: new Promise(() => {}),
@@ -906,7 +1012,7 @@ console.log("R4_CAM_DRAWS_OK");
     createSampler: () => ({}),
     createBindGroupLayout: (desc) => {
       const entries = desc?.entries || [];
-      if (entries.some((e) => e.binding === 6 && e.texture?.sampleType === "float")) {
+      if (entries.some((e) => e.binding === 4 && e.buffer?.type === "uniform" && e.buffer.hasDynamicOffset)) {
         materialLayoutEntries = entries;
       }
       return { entries };
@@ -917,14 +1023,15 @@ console.log("R4_CAM_DRAWS_OK");
     createRenderPipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createComputePipelineAsync: async () => ({ getBindGroupLayout: () => ({}) }),
     createCommandEncoder: () => ({
-      copyTextureToTexture: () => {},
-      beginComputePass: () => {
+      copyTextureToTexture: (src, dst) => { lastCopy = { src: src.texture._id, dst: dst.texture._id }; },
+      beginComputePass: ({ label }) => {
         let curBg = null;
         return {
           setPipeline: () => {},
           setBindGroup: (_slot, bg) => { curBg = bg; },
-          dispatchWorkgroups: () => {
-            computeCount++;
+          dispatchWorkgroups: (x, y, z) => {
+            if (label !== "bloom" && label !== "bloomChain") return;
+            bloomDispatches.push([x, y, z]);
             if (curBg?._entries) {
               const e1 = curBg._entries.find((e) => e.binding === 1);
               const e3 = curBg._entries.find((e) => e.binding === 3);
@@ -939,10 +1046,13 @@ console.log("R4_CAM_DRAWS_OK");
       beginRenderPass: (rpDesc) => {
         const ca = rpDesc?.colorAttachments?.[0];
         if (ca?.view?._texId) {
-          renderPassTargetIds.push({ loadOp: ca.loadOp, texId: ca.view._texId });
+          renderPassTargetIds.push({ label: rpDesc.label, loadOp: ca.loadOp, texId: ca.view._texId });
         }
         return {
-          setPipeline: () => {}, setBindGroup: () => {}, setVertexBuffer: () => {},
+          setPipeline: () => {}, setVertexBuffer: () => {},
+          setBindGroup: (_slot, bg) => {
+            if (rpDesc.label === "effect") previousInput = bg._entries.find(e => e.binding === 3)?.resource._texId;
+          },
           setIndexBuffer: () => {}, draw: () => {}, drawIndexed: () => {}, end: () => {},
         };
       },
@@ -986,19 +1096,105 @@ console.log("R4_CAM_DRAWS_OK");
   ];
   renderer.renderFrame({ width: 320, height: 180, draws, geometry: [mesh], lookdevState: { bloomIntensity: 0.4, waterEnabled: true } });
   const firstStats = renderer.getStats();
-  if (firstStats.bloomPasses !== 1 || firstStats.bloomDispatches !== 9 || firstStats.historyCopies !== 1)
-    throw Error("Unexpected bloom or history schedule");
-  if (computeCount < 9) throw Error("Expected 5 downsample + 4 upsample compute dispatches, got " + computeCount);
-  // renderPassTargetIds: [0]=waterRefl, [1]=hdrView(main), [2]=hdrView(water load), [3]=postPingViews[0](fx0)
-  const mainHdrTexId = renderPassTargetIds[1]?.texId;
-  const fxOutTexId = renderPassTargetIds[3]?.texId;
+  // At 320x180 the SPD path covers 64x64 tiles, then upsamples at 1/8 and 1/4 resolution.
+  if (firstStats.bloomMode !== "compute-spd" || firstStats.bloomPasses !== 1 || firstStats.bloomDispatches !== 3 ||
+      JSON.stringify(bloomDispatches) !== JSON.stringify([[5,3,1], [5,3,1], [10,6,1]]))
+    throw Error("Unexpected compute bloom schedule: " + JSON.stringify(firstStats));
+  if (firstStats.historyCopies !== 0 || firstStats.historySwaps !== 0)
+    throw Error("An effect without a previous-frame input must skip history");
+  const mainHdrTexId = renderPassTargetIds.find(p => p.label === "main")?.texId;
+  const fxOutTexId = renderPassTargetIds.find(p => p.label === "effect")?.texId;
+  if (!renderPassTargetIds.some(p => p.label === "water" && p.loadOp === "load" && p.texId === mainHdrTexId))
+    throw Error("Water must load the main HDR target");
   const bloomMip0SrcTexId = bloomDispatchSrcTags[0];
   if (!mainHdrTexId || !fxOutTexId || mainHdrTexId === fxOutTexId || bloomMip0SrcTexId !== fxOutTexId) {
     throw Error("Expected Pass 2 bloom mip 0 to sample activeHdrView (fxOutTexId=" + fxOutTexId + "), got " + bloomMip0SrcTexId + " (mainHdr=" + mainHdrTexId + ")");
   }
   renderer.renderFrame({ width: 320, height: 180, draws, geometry: [mesh], lookdevState: { bloomIntensity: 0.0, waterEnabled: false } });
-  if (!bloomZeroFound) throw Error("Expected bloomIntensity === 0 to propagate without fallback");
+  if (!bloomZeroFound || bloomDispatches.length !== 3) throw Error("Zero bloom intensity must skip dispatches");
   renderer.dispose();
+
+  bloomDispatches.length = 0;
+  const legacy = await createFlintWebGPURenderer(okCanvas, { spdBloom: false });
+  legacy.renderFrame({ width: 320, height: 180, draws: [draws[0]], geometry: [mesh], lookdevState: { bloomIntensity: 0.4 } });
+  const legacyStats = legacy.getStats();
+  if (legacyStats.bloomMode !== "compute-f16" || legacyStats.bloomPasses !== 1 ||
+      legacyStats.bloomDispatches !== 9 || bloomDispatches.length !== 9)
+    throw Error("Expected 5 downsample + 4 upsample dispatches in fallback bloom");
+  legacy.dispose();
+
+  const depth = await createFlintWebGPURenderer(okCanvas, { depthPrepass: true });
+  const solid = { id: 0 };
+  depth.renderFrame({ draws: [solid], geometry: [mesh] });
+  if (!depth.getStats().depthPrepassActive) throw Error("Expected position-only prepass for opaque geometry");
+  depth.setSectionBox({ enabled: true, min: [0, -1, -1], max: [1, 1, 1] });
+  const beforeSection = depth.getStats().shadowRenders;
+  depth.renderFrame({ draws: [solid], geometry: [mesh] });
+  if (depth.getStats().depthPrepassActive || depth.getStats().shadowRenders <= beforeSection)
+    throw Error("A section box must clip the shaded pass and invalidate the uncut shadow");
+  depth.setSectionBox({ min: [-1000, -1, -1] });
+  depth.renderFrame({ draws: [solid], geometry: [mesh] });
+  if (depth.getStats().shadowRenders !== beforeSection + 2)
+    throw Error("Moving a cut from zero must invalidate its cached shadow");
+  depth.setSectionBox({ enabled: false });
+  depth.uploadTexture(1, 1, 1, new Uint8Array([255, 255, 255, 0]));
+  const cutout = { id: 0, maps: [1,0,0,0], alphaCutoff: 0.5 };
+  const masked = depth.renderFrame({ draws: [solid, cutout], geometry: [mesh] });
+  if (depth.getStats().depthPrepassActive || depth.getStats().transparentDraws || masked.triangles !== 2)
+    throw Error("Cutouts need opaque shading without a position-only depth prepass");
+  let expectedShadows = depth.getStats().shadowRenders;
+  function checkShadow(change, reason) {
+    depth.renderFrame({ draws: [solid, cutout], geometry: [mesh] });
+    if (change) expectedShadows++;
+    if (depth.getStats().shadowRenders !== expectedShadows) throw Error("Stale cutout shadow or unnecessary redraw: " + reason);
+  }
+  checkShadow(false, "static cutout");
+  const texel = new Uint8Array([255,255,255,160]);
+  depth.uploadTexture(1, 1, 1, texel);
+  checkShadow(true, "replaced albedo");
+  cutout.alphaCutoff = 0.8;
+  checkShadow(true, "changed threshold");
+  cutout.uvScale = [2,1];
+  checkShadow(true, "changed UV scale");
+  const dynamic = { dynamic: true, mipmaps: false };
+  depth.uploadTexture(2, 1, 1, texel, dynamic);
+  checkShadow(false, "unrelated texture");
+  cutout.maps[0] = 2;
+  checkShadow(true, "rebound albedo");
+  texel[3] = 255;
+  depth.uploadTexture(2, 1, 1, texel, dynamic);
+  checkShadow(true, "in-place update");
+  texel[3] = 0;
+  depth.uploadTextureSubRect(2, 0, 0, 1, 1, 1, texel);
+  checkShadow(true, "subrect update");
+  depth.removeTexture(2);
+  checkShadow(true, "removed albedo");
+  cutout.alphaCutoff = 0;
+  checkShadow(true, "became solid");
+  checkShadow(false, "static solid");
+  depth.dispose();
+
+  // When the effect reads history, binding 3 must receive the last post-FX result.
+  // Check both the default handle swap and the explicit copy fallback.
+  for (const swapHistory of [true, false]) {
+    const history = await createFlintWebGPURenderer(okCanvas, {
+      swapHistory,
+      imageEffects: [{ name: "temporal", wgsl: "@group(0) @binding(3) var prev_tex: texture_2d<f32>; " + fxWgsl }],
+    });
+    const frame = { width: 320, height: 180, draws: [draws[0]], geometry: [mesh] };
+    renderPassTargetIds.length = 0;
+    history.renderFrame(frame);
+    const fxId = renderPassTargetIds.find(p => p.label === "effect")?.texId;
+    const stats = history.getStats();
+    if (!fxId || stats.historySwaps !== Number(swapHistory) || stats.historyCopies !== Number(!swapHistory))
+      throw Error("Unexpected temporal history schedule: " + JSON.stringify(stats));
+    if (!swapHistory && lastCopy?.src !== fxId) throw Error("History copy must use the post-FX texture");
+    const expectedPrev = swapHistory ? fxId : lastCopy.dst;
+    previousInput = null;
+    history.renderFrame(frame);
+    if (!expectedPrev || previousInput !== expectedPrev) throw Error("Wrong previous-frame texture bound");
+    history.dispose();
+  }
   console.log("R4_WEBGPU_OK", bloomMip0SrcTexId);
 })().catch((e) => { console.error(e); process.exit(1); });
 """
@@ -1321,7 +1517,7 @@ vm.runInNewContext(webgpuCode, sandbox);
   const sortDynOffsets = [];
   let sortBgCreates = 0;
   let splatIdxCpuWrites = 0;
-  let computePasses = 0;
+  let dispatchCount = 0;
   let splatDraws = 0;
   const fakeDevice = {{
     lost: new Promise(() => {{}}),
@@ -1345,7 +1541,7 @@ vm.runInNewContext(webgpuCode, sandbox);
         setBindGroup(idx, bg, dynOffsets) {{
           if (Array.isArray(dynOffsets) && dynOffsets.length === 1) sortDynOffsets.push(dynOffsets[0]);
         }},
-        dispatchWorkgroups() {{ computePasses++; }},
+        dispatchWorkgroups() {{ dispatchCount++; }},
         end() {{}},
       }}),
       beginRenderPass: () => {{
@@ -1368,9 +1564,9 @@ vm.runInNewContext(webgpuCode, sandbox);
       finish: () => ({{}}),
     }}),
     queue: {{
-      writeBuffer: (buf, off, data) => {{
-        if (buf && buf._tag === "uniform" && data && data.byteLength >= 256) {{
-          uniformWrites.push({{ off, byteLength: data.byteLength }});
+      writeBuffer: (buf, off, data, start = 0, size = data.byteLength) => {{
+        if (buf && buf._tag === "uniform" && data instanceof ArrayBuffer && size >= 256) {{
+          uniformWrites.push(new Uint32Array(data, start, size / 4).slice());
         }}
         if (data instanceof Uint32Array) {{
           splatIdxCpuWrites++;
@@ -1384,29 +1580,36 @@ vm.runInNewContext(webgpuCode, sandbox);
 
   const engine = await sandbox.createFlintWebGPUComputeEngine(fakeDevice);
   const enc = fakeDevice.createCommandEncoder();
-  const sData = fakeDevice.createBuffer({{ size: 512, usage: 6 }});
-  const sIdx = fakeDevice.createBuffer({{ size: 64, usage: 6 }});
+  const sData = fakeDevice.createBuffer({{ size: 2048 * 64, usage: 6 }});
+  const sIdx = fakeDevice.createBuffer({{ size: 2048 * 4, usage: 6 }});
   const res = engine.dispatchSplatSort(enc, {{
-    count: 8,
+    count: 2048,
     eye: [0, 0, 5],
     forward: [0, 0, -1],
     vec4Stride: 4,
     splatDataBuffer: sData,
     splatIndexBuffer: sIdx,
   }});
-  // N=8 has one key dispatch and six compare-exchanges in one pass.
-  if (res.computePasses !== 1 || computePasses !== 7) throw Error("Expected seven dispatches in one pass");
-  if (res.passes !== 7) throw Error("Expected 7 splat sort passes for N=8, got " + res.passes);
+  // v36 sorts 512 keys locally, then uses global steps and a local merge
+  // at each larger k. Check every (k, j, paddedN, mode) uniform slice.
+  const stages = [[0,0,2048,0], [1024,512,2048,1], [1024,256,2048,2],
+                  [2048,1024,2048,1], [2048,512,2048,1], [2048,256,2048,2]];
+  const n = stages.length;
+  if (res.computePasses !== 1 || res.passes !== n || dispatchCount !== n || res.workgroups !== 4)
+    throw Error("Unexpected fused sort dispatches: " + JSON.stringify(res));
   if (!res.dynamicOffset) throw Error("Expected dynamic-offset BindGroup mode in dispatchSplatSort");
-  if (uniformWrites.length !== 1) throw Error("Expected exactly 1 writeBuffer for all sort passes, got " + uniformWrites.length);
-  if (uniformWrites[0].byteLength !== 7 * 256) throw Error("Expected 7*256 uniform buffer bytes, got " + uniformWrites[0].byteLength);
+  if (uniformWrites.length !== 1 || uniformWrites[0].byteLength !== n * 256)
+    throw Error("Expected a single aligned upload for all sort stages");
   if (sortBgCreates !== 1) throw Error("Expected exactly 1 cached dynamic BindGroup create, got " + sortBgCreates);
-  if (sortDynOffsets.length !== 7 || sortDynOffsets[0] !== 0 || sortDynOffsets[6] !== 6 * 256) {{
-    throw Error("Expected per-pass dynamic uniform offsets 0..1536, got " + JSON.stringify(sortDynOffsets));
-  }}
+  if (sortDynOffsets.length !== n || sortDynOffsets.some((off,i) => off !== i * 256))
+    throw Error("Incorrect dynamic uniform offsets: " + JSON.stringify(sortDynOffsets));
+  stages.forEach((stage, i) => {{
+    if (stage.some((word, j) => word !== uniformWrites[0][i * 64 + 8 + j]))
+      throw Error("Wrong bitonic sort stage " + i);
+  }});
   // Second frame dispatch with identical buffers must create ZERO additional BindGroups!
   engine.dispatchSplatSort(enc, {{
-    count: 8,
+    count: 2048,
     eye: [0, 0, 4],
     forward: [0, 0, -1],
     vec4Stride: 4,
@@ -1418,10 +1621,15 @@ vm.runInNewContext(webgpuCode, sandbox);
   }}
 
   const split = engine.dispatchSplatSort(enc, {{
-    count: 7, splatDataBuffer: sData, splatIndexBuffer: sIdx, groupSplatSort: false,
+    count: 1025, splatDataBuffer: sData, splatIndexBuffer: sIdx, groupSplatSort: false,
   }});
-  if (split.computePasses !== 7 || split.paddedN !== 8 || computePasses !== 21)
+  if (split.computePasses !== n || split.paddedN !== 2048 || dispatchCount !== 3 * n)
     throw Error("Separate bitonic pass fallback or padding");
+  const small = engine.dispatchSplatSort(enc, {{
+    count: 7, splatDataBuffer: sData, splatIndexBuffer: sIdx,
+  }});
+  if (small.paddedN !== 8 || small.passes !== 1 || small.workgroups !== 1 || dispatchCount !== 3 * n + 1)
+    throw Error("Small splat sorts must fuse key generation and all stages in one dispatch");
   const staticEngine = await sandbox.createFlintWebGPUComputeEngine({{ ...fakeDevice, createPipelineLayout: undefined }});
   const staticOffsets = [];
   let starts = 0, ends = 0;
@@ -1432,13 +1640,13 @@ vm.runInNewContext(webgpuCode, sandbox);
   }} }};
   for (const grouped of [true, false]) {{
     const trial = staticEngine.dispatchSplatSort(recorder, {{
-      count: 7, splatDataBuffer: sData, splatIndexBuffer: sIdx, groupSplatSort: grouped,
+      count: 1025, splatDataBuffer: sData, splatIndexBuffer: sIdx, groupSplatSort: grouped,
     }});
-    if (trial.dynamicOffset || trial.computePasses !== (grouped ? 1 : 7))
+    if (trial.dynamicOffset || trial.computePasses !== (grouped ? 1 : n))
       throw Error("Unexpected static bind group schedule");
   }}
-  if (starts !== 8 || ends !== 8 || staticOffsets.length !== 14 ||
-      staticOffsets.some((offset,i) => offset !== (i%7)*256) || staticEngine.getStats().splatSortBindGroupCreates !== 7)
+  if (starts !== n + 1 || ends !== n + 1 || staticOffsets.length !== 2 * n ||
+      staticOffsets.some((offset,i) => offset !== (i % n) * 256) || staticEngine.getStats().splatSortBindGroupCreates !== n)
     throw Error("Static uniforms not reused in stage order");
   staticEngine.dispose();
 

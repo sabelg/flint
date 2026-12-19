@@ -22,21 +22,21 @@ comptime I8 = SIMD[DType.int32, LANES]
 
 
 @fieldwise_init
-struct V8(Copyable, ImplicitlyCopyable, Movable):
-    """Eight 3-vectors, one per lane."""
-    var x: F8
-    var y: F8
-    var z: F8
+struct WideVec3[width: Int = LANES](Copyable, ImplicitlyCopyable, Movable):
+    """Packed 3-vectors, one per lane."""
+    var x: SIMD[DType.float32, Self.width]
+    var y: SIMD[DType.float32, Self.width]
+    var z: SIMD[DType.float32, Self.width]
 
     @staticmethod
     @always_inline
     def zero() -> Self:
-        return Self(F8(0), F8(0), F8(0))
+        return Self(SIMD[DType.float32, Self.width](0), SIMD[DType.float32, Self.width](0), SIMD[DType.float32, Self.width](0))
 
     @staticmethod
     @always_inline
     def splat(v: Vec3) -> Self:
-        return Self(F8(v.x), F8(v.y), F8(v.z))
+        return Self(SIMD[DType.float32, Self.width](v.x), SIMD[DType.float32, Self.width](v.y), SIMD[DType.float32, Self.width](v.z))
 
     @always_inline
     def __add__(self, o: Self) -> Self:
@@ -47,11 +47,11 @@ struct V8(Copyable, ImplicitlyCopyable, Movable):
         return Self(self.x - o.x, self.y - o.y, self.z - o.z)
 
     @always_inline
-    def scale(self, s: F8) -> Self:
+    def scale(self, s: SIMD[DType.float32, Self.width]) -> Self:
         return Self(self.x * s, self.y * s, self.z * s)
 
     @always_inline
-    def dot(self, o: Self) -> F8:
+    def dot(self, o: Self) -> SIMD[DType.float32, Self.width]:
         return self.x * o.x + self.y * o.y + self.z * o.z
 
     @always_inline
@@ -60,51 +60,55 @@ struct V8(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
-struct S8(Copyable, ImplicitlyCopyable, Movable):
-    """Eight symmetric 3x3 matrices (world inverse inertia tensors)."""
-    var xx: F8
-    var yy: F8
-    var zz: F8
-    var xy: F8
-    var xz: F8
-    var yz: F8
+struct WideSym3[width: Int = LANES](Copyable, ImplicitlyCopyable, Movable):
+    """Packed symmetric 3x3 matrices (world inverse inertia tensors)."""
+    var xx: SIMD[DType.float32, Self.width]
+    var yy: SIMD[DType.float32, Self.width]
+    var zz: SIMD[DType.float32, Self.width]
+    var xy: SIMD[DType.float32, Self.width]
+    var xz: SIMD[DType.float32, Self.width]
+    var yz: SIMD[DType.float32, Self.width]
 
     @always_inline
-    def apply(self, v: V8) -> V8:
-        return V8(
+    def apply(self, v: WideVec3[Self.width]) -> WideVec3[Self.width]:
+        return WideVec3[Self.width](
             self.xx * v.x + self.xy * v.y + self.xz * v.z,
             self.xy * v.x + self.yy * v.y + self.yz * v.z,
             self.xz * v.x + self.yz * v.y + self.zz * v.z,
         )
 
 
-@always_inline
-def ld(values: List[Float32], at: Int) -> F8:
-    return values.unsafe_ptr().unsafe_load[width=LANES](at)
+comptime V8 = WideVec3[LANES]
+comptime S8 = WideSym3[LANES]
 
 
 @always_inline
-def st(mut values: List[Float32], at: Int, value: F8):
+def ld[width: Int = LANES](values: List[Float32], at: Int) -> SIMD[DType.float32, width]:
+    return values.unsafe_ptr().unsafe_load[width=width](at)
+
+
+@always_inline
+def st[width: Int = LANES](mut values: List[Float32], at: Int, value: SIMD[DType.float32, width]):
     values.unsafe_ptr().unsafe_offset(at).unsafe_store(value)
 
 
 @always_inline
-def ld_i(values: List[Int32], at: Int) -> I8:
-    return values.unsafe_ptr().unsafe_load[width=LANES](at)
+def ld_i[width: Int = LANES](values: List[Int32], at: Int) -> SIMD[DType.int32, width]:
+    return values.unsafe_ptr().unsafe_load[width=width](at)
 
 
 @always_inline
-def gather(values: List[Float32], index: I8) -> F8:
-    var out = F8(0)
-    comptime for lane in range(LANES):
+def gather[width: Int = LANES](values: List[Float32], index: SIMD[DType.int32, width]) -> SIMD[DType.float32, width]:
+    var out = SIMD[DType.float32, width](0)
+    comptime for lane in range(width):
         out[lane] = values[Int(index[lane])]
     return out
 
 
 @always_inline
-def scatter(mut values: List[Float32], index: I8, value: F8, limit: Int):
+def scatter[width: Int = LANES](mut values: List[Float32], index: SIMD[DType.int32, width], value: SIMD[DType.float32, width], limit: Int):
     """Writes the lanes whose index is a moving body (below `limit`)."""
-    comptime for lane in range(LANES):
+    comptime for lane in range(width):
         var at = Int(index[lane])
         if at < limit:
             values[at] = value[lane]
@@ -218,9 +222,13 @@ def _quat_rotate_v8(qx: F8, qy: F8, qz: F8, qw: F8, v: V8) -> V8:
 
 @always_inline
 def _reset_col_f32(mut col: List[Float32], length: Int, fill: Float32):
-    """Clears and resizes `col` in-place without freeing/reallocating heap capacity (#037)."""
-    col.clear()
-    col.resize(length, fill)
+    """All float columns include a full sentinel batch and are LANES-aligned in length."""
+    if len(col) != length:
+        col.clear()
+        col.resize(length, fill)
+        return
+    for i in range(0, length, LANES):
+        st(col, i, F8(fill))
 
 
 @always_inline
@@ -549,11 +557,13 @@ struct SolverBodies(Movable):
         var speed2 = v.dot(v)
         var limit = F8(max_speed)
         var fast = speed2.gt(limit * limit)
-        v = v.scale(fast.select(limit / sqrt(max(speed2, F8(1.0e-12))), F8(1)))
+        if fast.reduce_or():
+            v = v.scale(fast.select(limit / sqrt(max(speed2, F8(1.0e-12))), F8(1)))
         var spin2 = w.dot(w)
         var turn = F8(max_turn / h)
         var spinning = spin2.gt(turn * turn)
-        w = w.scale(spinning.select(turn / sqrt(max(spin2, F8(1.0e-12))), F8(1)))
+        if spinning.reduce_or():
+            w = w.scale(spinning.select(turn / sqrt(max(spin2, F8(1.0e-12))), F8(1)))
         st(self.vx, at, v.x)
         st(self.vy, at, v.y)
         st(self.vz, at, v.z)

@@ -405,6 +405,24 @@ def test_4_stage3d_tier0_and_vulkan() raises:
         var px_vk = probe.readback_pixels()
         var c_vk = _px_rgb(px_vk, 128, 64, 48)
         assert_true(c_vk[1] > c_vk[0] + 35, "Direct Vulkan 3DGS must sort GREEN front over RED back")
+
+        # Both force paths must synchronously publish new pixels, even after
+        # two in-flight, counters-only frames. Swap camera sides for each check.
+        probe.deferred_readback = True
+        for frame in range(5):
+            probe.force_readback = frame == 4
+            var z = Float32(5.0) if frame == 4 else Float32(-5.0)
+            probe.begin_frame(cam_pos=Vec3(0.0, 0.0, z), cam_target=Vec3(0.0, 0.0, 0.0))
+            assert_true(probe.render_frame(force_readback=frame == 2))
+            if frame == 2 or frame == 4:
+                assert_true(probe.pending_slot < 0, "forced readback must retire the current frame")
+                var cc = _px_rgb(probe.readback_pixels(), 128, 64, 48)
+                if frame == 2:
+                    assert_true(cc[0] > cc[1] + 35, "per-frame force must capture the red front splat")
+                else:
+                    assert_true(cc[1] > cc[0] + 35, "persistent force must capture the green front splat")
+            else:
+                assert_true(probe.pending_slot >= 0, "unforced frames must remain deferred")
         probe.shutdown()
         _verify_stage_3dgs_suite(RENDER_TIER_2_AAA_VISBUFFER_RT, require_gpu)
     elif require_gpu:

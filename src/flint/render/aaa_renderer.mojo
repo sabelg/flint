@@ -331,6 +331,7 @@ from flint.render.sota_mat_core import (
 )
 from flint.render.sota_geometry_cull import (
     SOTA_BIND_DEPTH,
+    SOTA_BIND_HIZ,
     SOTA_BIND_DRAW_PAIRS,
     SOTA_BIND_INSTANCES,
     SOTA_BIND_MESHLETS,
@@ -2018,9 +2019,9 @@ struct FlintAaaVulkanRenderer(Movable):
     var last_cpu_vsm_table_ms: Float64  # part of `last_cpu_vsm_ms`: VSM table alloc + host read/write copies
     var last_cpu_vsm_requests_ms: Float64  # part of `last_cpu_vsm_ms`: `vsm.process_requests`
 
-    # Opt-in deferred readback (default False = unchanged synchronous behaviour). When True and no swapchain
-    # is attached, `render_frame()` submits without waiting; the next `render_frame()` waits on that fence,
-    # so `readback_pixels_into()` returns the previous frame. `capture_readback=True` stays synchronous.
+    # Headless throughput mode pipelines two frames and copies only counters/exposure.
+    # CPU presentation needs pixels, so it stays synchronous. Explicit capture or either
+    # force_readback flag also drains pending frames and copies the current frame.
     var deferred_readback: Bool
     var force_readback: Bool
     var enable_vsm_clipmap_cascades: Bool
@@ -2081,6 +2082,8 @@ struct FlintAaaVulkanRenderer(Movable):
     var pipe_shade_complex_packed: Int
     var pipe_shade_complex_packed_raster: Int
     var last_shade_used_raster_pso: Bool
+    var frame_has_splat_mesh: Bool
+    var frame_has_extended_maps: Bool
     var pipe_vat_crowd_eval: Int
     var pipe_terrain_clipmap_eval: Int
     var pipe_svgf_reproject: Int
@@ -2444,6 +2447,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var image_effects: List[Int]
     var image_history_valid: Bool
     var layout_image_effects_history: Int
+    var layout_blend_accum: Int
     var commit_image_history: Bool
     var image_frame_dt: Float32
     var external_scene_time_sec: Float32
@@ -2765,6 +2769,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var shared_ml_img_initialized: Bool
     var tsr_reactive_clears_recorded: Int
     var preserve_vis_depth_for_picking: Bool
+    var allocated_pick_targets: Bool
     var cached_req_p2: VkMemReq
     var cached_req_cand: VkMemReq
     var cached_req_hdr: VkMemReq
@@ -2849,6 +2854,7 @@ struct FlintAaaVulkanRenderer(Movable):
         env_cube_dim: Int = 64,
         skin_max_verts: Int = AAA_SKIN_DEFAULT_MAX_VERTS,
         skin_max_bones: Int = AAA_SKIN_DEFAULT_MAX_BONES,
+        preserve_vis_depth_for_picking: Bool = False,
     ):
         self.vk = VulkanGpu()
         self.active = False
@@ -2893,6 +2899,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.pipe_shade_complex_packed = 0
         self.pipe_shade_complex_packed_raster = 0
         self.last_shade_used_raster_pso = False
+        self.frame_has_splat_mesh = False
+        self.frame_has_extended_maps = False
         self.pipe_vat_crowd_eval = 0
         self.pipe_terrain_clipmap_eval = 0
         self.pipe_svgf_reproject = 0
@@ -3477,6 +3485,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.image_effects = List[Int]()
         self.image_history_valid = False
         self.layout_image_effects_history = -1
+        self.layout_blend_accum = -1
         self.commit_image_history = True
         self.image_frame_dt = 0
         self.external_scene_time_sec = Float32(-1.0)
@@ -3664,7 +3673,8 @@ struct FlintAaaVulkanRenderer(Movable):
         self.shared_ml_bound_hdr_vk_buf = 0
         self.shared_ml_img_initialized = False
         self.tsr_reactive_clears_recorded = 0
-        self.preserve_vis_depth_for_picking = False
+        self.preserve_vis_depth_for_picking = preserve_vis_depth_for_picking
+        self.allocated_pick_targets = False
         self.cached_req_p2 = VkMemReq()
         self.cached_req_cand = VkMemReq()
         self.cached_req_hdr = VkMemReq()
@@ -4934,6 +4944,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and not has_any_skinned
             and len(self.frame_vat_draws) == 0
             and not self.terrain_clipmap_active
+            and not self.frame_has_splat_mesh
             and (self._sync_packed_meshlets_gpu(cmd_slot, ctx.cur_slot) or (has_any_flvm and self._ensure_packed_meshlet_pipelines()))
         )
         ctx.use_sw_micro_tri = (
@@ -6408,6 +6419,9 @@ struct FlintAaaVulkanRenderer(Movable):
 
     def _rg_exec_kbuffer_oit_glass_water(mut self, mut ctx: _RgFrameExecCtx, pass_id: Int, cmd_slot: Int) -> Bool:
         ref prof_pairs = Pointer[List[Tuple[String, Int]], MutAnyOrigin](unsafe_from_address=ctx.prof_pairs_addr)[unsafe_offset=0]
+        # GTAO, water, glass and atmospheric compositing already consume the
+        # denoised HDR buffer. Acquire the pass inputs before any of them run.
+        _ = self.emit_ssa_pass_barriers_via_recorder(cmd_slot, pass_id, "OitAndParticles", include_images=True)
         if not self.furnace_white_dome:
             self.raster_fallbacks.record_gtao_ssr(
                 self.vk, cmd_slot, self.pipe_layout, self.desc_set, self.buf_history, ctx.max_pix, self.render_w, self.render_h, self.vk.has_ray_query
@@ -6573,7 +6587,9 @@ struct FlintAaaVulkanRenderer(Movable):
 
         if len(self.raster_fallbacks.frame_blend_draws) > 0:
             self.raster_fallbacks.record_blend(
-                self.vk, cmd_slot, self.pipe_layout, self.desc_set, self.depth_img, self.buf_history, ctx.max_pix, ctx.eff_w if ctx.eff_w > 0 else self.render_w, ctx.eff_h if ctx.eff_h > 0 else self.render_h
+                self.vk, cmd_slot, self.pipe_layout, self.desc_set, self.depth_img, self.buf_history, ctx.max_pix,
+                ctx.eff_w if ctx.eff_w > 0 else self.render_w, ctx.eff_h if ctx.eff_h > 0 else self.render_h,
+                accum_offset_words=self.layout_blend_accum,
             )
         if self._has_surface_shader_aux_pipes(False, True):
             self._draw_surface_shader_forward_alpha_pass(
@@ -6608,7 +6624,6 @@ struct FlintAaaVulkanRenderer(Movable):
                 prof_pairs,
             )
 
-        _ = self.emit_ssa_pass_barriers_via_recorder(cmd_slot, pass_id, "OitAndParticles", include_images=True)
         if len(self.frame_plumes) > 0:
             _ = self._ensure_oit_vol_pipeline()
             record_oit_volumetrics_pass(
@@ -6856,9 +6871,29 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.vk.write_timestamp(cmd_slot, q_3dgs + 1, PIPELINE_BOTTOM)
         return True
 
+    @always_inline
+    def _uses_splat_weights(self, mesh: CookedMeshEntry) -> Bool:
+        # append_splat_mesh writes the splat bit to every vertex and always
+        # materializes these vertices, even in a packed-primary geometry pool.
+        var meta = mesh.first_vertex * AAA_VERTEX_WORDS + 11
+        return (
+            mesh.vertex_count > 0 and meta >= 0 and meta < len(self.geom.vertex_words)
+            and (self.geom.vertex_words[meta] & UInt32(2)) != 0
+        )
+
+    @always_inline
+    def _uses_extended_maps(self, mat_id: Int) -> Bool:
+        if mat_id < 0 or mat_id >= len(self.materials):
+            return False
+        ref mat = self.materials[mat_id]
+        return mat.height_tex >= 0 or mat.aux_tex >= 0 or mat.weather_mask_tex >= 0
+
     def _can_use_compact_pbr_raster(self) -> Bool:
         return (
             len(self.frame_decals) == 0
+            and not self.frame_has_splat_mesh
+            and not self.frame_has_extended_maps
+            and self.shoreline_wet_band_m <= Float32(0.001)
             and not self.terrain_clipmap_active
             and len(self.local_reflection_probes) == 0
             and not self.sota_shadow.contact
@@ -8447,6 +8482,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.render_graph.bind_resource_buffer(self.rg_res_indirect_p2, self.buf_indirect_phase2.vk_buffer, 0, self.buf_indirect_phase2.size)
         self.render_graph.bind_resource_buffer(self.rg_res_candidates, self.buf_occluded_candidates.vk_buffer, 0, self.buf_occluded_candidates.size)
         self.render_graph.bind_resource_buffer(self.rg_res_hdr, self.buf_hdr_out.vk_buffer, 0, self.buf_hdr_out.size)
+        self.allocated_pick_targets = self.preserve_vis_depth_for_picking
         return True
 
     def _bind_render_graph_persistent_buffers(mut self, slot: Int):
@@ -9328,6 +9364,7 @@ struct FlintAaaVulkanRenderer(Movable):
             and new_out_h == self.output_h
             and new_ren_w == self.render_w
             and new_ren_h == self.render_h
+            and self.allocated_pick_targets == self.preserve_vis_depth_for_picking
         ):
             self.swapchain_out_of_date = False
             return True
@@ -9500,7 +9537,16 @@ struct FlintAaaVulkanRenderer(Movable):
             self.tsr4_meta_img = VulkanImage()
         self.sota_ml.skipped()
         if self.sota_geom.active:
-            self.sota_geom.invalidate_hiz()
+            # The live depth pyramid is a buffer. Keep full DRS capacity on
+            # resize and refresh every descriptor that referenced the old one.
+            if not self.sota_geom.reserve_hiz(self.vk, hiz_cap_w, hiz_cap_h):
+                return False
+            if not self.sota_geom.update_hiz_viewport(self.render_w, self.render_h):
+                return False
+            for ds in self.sota_geom.sets_p1:
+                self.vk.write_descriptor(ds, SOTA_BIND_HIZ, self.sota_geom.buf_hiz)
+            for ds in self.sota_geom.sets_p2:
+                self.vk.write_descriptor(ds, SOTA_BIND_HIZ, self.sota_geom.buf_hiz)
             self.sota_geom.rebind_draws(
                 self.vk,
                 self.ring_indirect,
@@ -9512,6 +9558,8 @@ struct FlintAaaVulkanRenderer(Movable):
             )
             if self.sota_e.active:
                 for slot in range(len(self.sota_e.sets_alpha)):
+                    self.vk.write_descriptor(self.sota_e.sets_alpha[slot], SOTA_BIND_HIZ, self.sota_geom.buf_hiz)
+                    self.vk.write_descriptor(self.sota_e.sets_outline[slot], SOTA_BIND_HIZ, self.sota_geom.buf_hiz)
                     self.vk.write_aaa_texture(self.sota_e.sets_alpha[slot], SOTA_BIND_DEPTH, 0, self.samp_nearest, self.depth_img.view)
                     self.vk.write_aaa_texture(self.sota_e.sets_outline[slot], SOTA_BIND_DEPTH, 0, self.samp_nearest, self.depth_img.view)
         self.swapchain_out_of_date = False
@@ -14969,6 +15017,11 @@ struct FlintAaaVulkanRenderer(Movable):
                 self.sota_ml.scratch_max_pix = 0
             # Keep optional feedback at the tail so enabling it never moves live GI or denoiser data.
             var fx_base = hi.reserve("image_effects_history", 3 * max_pix) if self.image_effects else -1
+            # Blend alone needs just RGBA16F scratch. Keep the legacy offset when GTAO or
+            # SSR already reserves it, and never move temporal feedback when draws change.
+            self.layout_blend_accum = -1
+            if not need_raster_fb and self.raster_fallbacks.frame_blend_draws:
+                self.layout_blend_accum = hi.reserve("blend_accum", 2 * max_pix)
             hi.assert_no_overlaps()
             if fx_base != self.layout_image_effects_history:
                 self.image_history_valid = False
@@ -15022,6 +15075,8 @@ struct FlintAaaVulkanRenderer(Movable):
             flags |= UInt64(1) << UInt64(10)
         if self.image_effects:
             flags |= UInt64(1) << UInt64(11)
+        if not need_raster_fb and self.raster_fallbacks.frame_blend_draws:
+            flags |= UInt64(1) << UInt64(12)
         return (sig << UInt64(16)) ^ flags
 
     def _ensure_history_layout_current(mut self, max_pix: Int, include_bet_f: Bool, include_pt: Bool) -> Bool:
@@ -17689,6 +17744,11 @@ struct FlintAaaVulkanRenderer(Movable):
             return False
         if not self._robust_frame_tick():
             return False
+        # Changing the graph alone cannot undo a physical alias between TSR
+        # inputs and the visibility/depth images. Rebind once on mode changes.
+        if self.allocated_pick_targets != self.preserve_vis_depth_for_picking:
+            if not self.resize(self.output_w, self.output_h):
+                return False
         if self.bulk_materials_dirty:
             self._flush_bulk_materials()
 
@@ -17802,7 +17862,8 @@ struct FlintAaaVulkanRenderer(Movable):
                     self.vk.swapchain_out_of_date = False
 
         self._bind_render_graph_persistent_buffers(cur_slot)
-        var defer_this = self.deferred_readback and (not capture_readback) and self.vk.swapchain == 0
+        # A forced capture must both drain pending slots and copy this frame's pixels.
+        var defer_this = defer_this_early
         if defer_this and cur_slot > 0 and len(self.readback_extra) < cur_slot:
             while len(self.readback_extra) < FRAMES_IN_FLIGHT - 1:
                 var rb = self.vk.create_buffer(self.buf_ldr_readback.size, local=False, cpu_reads=True)
@@ -17946,6 +18007,10 @@ struct FlintAaaVulkanRenderer(Movable):
             and self.ext_instances_mesh_id >= 0
             and self.ext_instances_mesh_id < len(self.geom.meshes)
         )
+        # Classify submitted draws only. A resident terrain mesh or a material
+        # used in a previous frame must not disable the compact raster shader.
+        self.frame_has_splat_mesh = use_ext_instances and self._uses_splat_weights(self.geom.meshes[self.ext_instances_mesh_id])
+        self.frame_has_extended_maps = use_ext_instances  # GPU material overrides are opaque to the CPU
         var n_inst = 0 if use_ext_instances else len(self.frame_instances)
         if n_inst > self.max_instances or n_inst > 0:
             var est_draws = 0
@@ -17954,7 +18019,10 @@ struct FlintAaaVulkanRenderer(Movable):
                 if self.frame_instances[est_i].flvm_page_slot >= 0:
                     est_draws += 1
                 elif est_mid >= 0 and est_mid < len(self.geom.meshes):
-                    est_draws += self.geom.meshes[est_mid].meshlet_count
+                    ref est_mesh = self.geom.meshes[est_mid]
+                    est_draws += est_mesh.meshlet_count
+                    if not self.frame_has_splat_mesh and self._uses_splat_weights(est_mesh):
+                        self.frame_has_splat_mesh = True
             if n_inst > self.max_instances or est_draws > self.max_draws:
                 _ = self._ensure_instance_and_draw_capacity(n_inst, est_draws)
         # Local depth draws fetch unpacked indices and positions. Resolve the
@@ -17988,6 +18056,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 or use_ext_instances
                 or len(self.frame_vat_draws) > 0
                 or self.terrain_clipmap_active
+                or self.frame_has_splat_mesh
                 or len(self.surface_shaders) > 0
             )
             if not want_unpacked_frame:
@@ -18066,6 +18135,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 # Streamed FLVM page-pool instance (#003/#065): tag `AAA_INSTANCE_FLVM_PAGE_BIT` in `w39`,
                 # encode resident page slot in `w32`, and emit 1 FLVM page work-item for `sota_cluster_cull_shader`.
                 var mat_flvm = di.material_override if di.material_override >= 0 else 0
+                if not self.frame_has_extended_maps:
+                    self.frame_has_extended_maps = self._uses_extended_maps(mat_flvm)
                 if sl_inst.cpu_address != 0:
                     var dst = sl_inst.cpu_address + i * AAA_INSTANCE_WORDS * 4
                     for k in range(16):
@@ -18128,6 +18199,8 @@ struct FlintAaaVulkanRenderer(Movable):
                 continue
             ref me = self.geom.meshes[di.mesh_id]
             var mat_final = me.material_id if di.material_override < 0 else di.material_override
+            if not self.frame_has_extended_maps:
+                self.frame_has_extended_maps = self._uses_extended_maps(mat_final)
             var is_am_inst = self._is_instance_alpha_masked(di, mat_final)
             var is_sk_rf = di.mesh_id < len(self.skinned_mesh_flags) and self.skinned_mesh_flags[di.mesh_id]
             var is_blend_inst = not is_am_inst and not is_sk_rf and self.raster_fallbacks.is_alpha_blend_material(mat_final)
@@ -20162,6 +20235,9 @@ struct FlintAaaVulkanRenderer(Movable):
                             _ = self.render_graph.invoke_pass(pid, ctx_addr, active_slot, bi, rec_noop[])
                             if not ctx.exec_ok:
                                 return False
+                    # The callbacks ran inline. Count the batch without
+                    # reporting a queue submission that never happened.
+                    self.render_graph.last_executed_batches += 1
                     continue
                 var side_slot = self.side_cmd_base + (async_split_idx % 6) * FRAMES_IN_FLIGHT + cur_slot
                 if batch.overlap_capable and batch.wait_timeline_step == 0:
@@ -21359,6 +21435,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.env_cube_dim,
             self.skin_max_verts,
             self.skin_max_bones,
+            preserve_vis_depth_for_picking=self.preserve_vis_depth_for_picking,
         )
         if not fresh.active:
             swap(geom, self.geom)

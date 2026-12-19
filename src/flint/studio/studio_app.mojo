@@ -11181,6 +11181,11 @@ struct FlintStudioState(Movable):
             self._last_screen_w = Float32(screen_w)
         if screen_h > 0:
             self._last_screen_h = Float32(screen_h)
+        # Pane pickers consume visibility and depth after presentation. Ask
+        # for a stable allocation before any secondary target is rendered.
+        var pick_renderer = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if pick_renderer and pick_renderer.value()[].uses_vulkan():
+            pick_renderer.value()[].gpu_slot[0].preserve_vis_depth_for_picking = True
         self.sync_offscreen_viewports()
         var need_quad = self.viewport_ctrl.quad_view.enabled
         var need_pip = self.viewport_ctrl.quad_view.pip_enabled and self.viewport_ctrl.quad_view.pip_pane.active
@@ -12872,6 +12877,8 @@ struct FlintStudioState(Movable):
                 self.invalidate_capture_cache()
         elif renderer.uses_vulkan():
             self.sync_proc_materials_to_gpu()
+        if renderer.uses_vulkan():
+            renderer.gpu_slot[0].preserve_vis_depth_for_picking = True
 
         var sig = self._compute_capture_sig(
             req_w,

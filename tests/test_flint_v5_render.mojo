@@ -2184,7 +2184,10 @@ def test_render_features_glass_water_particles():
     _assert(ren.render_frame(capture_readback=False), "VSM boundary-crossing async frame rendered")
 
     # Live FlintAaaVulkanRenderer.resize() + post-resize render & readback
+    var old_hiz_bytes = ren.sota_geom.buf_hiz.size
     _assert(ren.resize(192, 128), "FlintAaaVulkanRenderer.resize(192, 128) succeeded")
+    _assert(ren.sota_geom.buf_hiz.size > old_hiz_bytes, "A larger viewport must grow the live Hi-Z buffer")
+    _assert(ren.sota_geom.hiz_w[0] == 192 and ren.sota_geom.hiz_h[0] == 128, "Resized culling dimensions")
     _assert(
         ren.output_w == 192 and ren.output_h == 128 and ren.hiz_mip_levels == compute_hiz_mip_levels(192, 128),
         "FlintAaaVulkanRenderer.resize updated output dimensions and Hi-Z mip count",
@@ -2506,8 +2509,15 @@ def test_f15_f16_f19_staging_aliasing_growth_and_direct_present(mut ren: FlintAa
     _assert(ren.render_graph.buffer_barriers_emitted_last_frame > 0, "F16: AaaRenderGraph emits real VkBufferMemoryBarrier2 barriers")
     _assert(ren.render_graph.last_callbacks_invoked >= 6, "F16/v10: True RenderGraph pass-callback executor invoked live passes")
     _assert(ren.render_graph.last_executed_batches >= 2, "F16/v10: RenderGraph executor traversed compiled command batches")
+    # v37 keeps VSM on graphics. An unchanged sky with no local lights
+    # executes the first batch inline, without a redundant side submission.
+    _assert(ren.last_async_compute_submits == 0, "F16: static empty batch must not submit")
+    ren.begin_frame(Vec3(0.0, 0.6, 2.5), Vec3(0.0, 0.0, 0.0), fov_y_deg=45.0)
+    ren.draw_instance(small_e.mesh_id, trs(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)))
+    ren.add_cluster_light(AaaClusterLight.point(Vec3(0.0, 1.0, 1.0), Vec3(2.0, 1.5, 1.0), Float32(4.0)))
+    _assert(ren.render_frame(capture_readback=True), "F16: clustered light frame rendered")
     if ren.vk.has_side_queue():
-        _assert(ren.last_async_compute_submits >= 1, "F16: VsmMarkPages executed via submit_side async compute queue")
+        _assert(ren.last_async_compute_submits >= 1, "F16: light assignment submitted to async compute")
     else:
         _assert(ren.last_async_compute_submits == 0, "F16: Inline fallback active when device lacks dedicated async compute queue")
 
@@ -3614,6 +3624,7 @@ def test_v2_gpu_aaa_pipeline_features():
     ren.begin_frame(Vec3(0.0, 3.2, -2.2), Vec3(0.0, 0.0, 1.5), fov_y_deg=55.0)
     ren.draw_instance(e_terr.mesh_id, ident)
     _assert(ren.render_frame(capture_readback=True), "6b terrain splat frame rendered")
+    _assert(ren.frame_has_splat_mesh and not ren._can_use_compact_pbr_raster(), "6b splats require full PBR")
     var terr_hdr = ren.readback_resolved_hdr()
     var grass_px = terr_hdr[72 * w + 22]
     var cobble_px = terr_hdr[72 * w + 106]
@@ -3639,6 +3650,7 @@ def test_v2_gpu_aaa_pipeline_features():
     ren.begin_frame(Vec3(0.0, 0.0, -2.0), Vec3(0.0, 0.0, 2.0), fov_y_deg=50.0)
     ren.draw_instance(e_win.mesh_id, ident)
     _assert(ren.render_frame(capture_readback=True), "6c interior parallax frame rendered")
+    _assert(not ren.frame_has_splat_mesh, "6c inactive terrain must not force unpacked shading")
     var win_hdr = ren.readback_resolved_hdr()
     var sum_win = Float32(0.0)
     for py in range(32, 96):
@@ -4048,8 +4060,11 @@ def test_v2_gpu_aaa_pipeline_features():
     _assert(abs(vu_static_sk) < Float32(1e-5) and abs(vv_static_sk) < Float32(1e-5), "11e static Halton jitter has zero velocity")
 
     # Wave 2A GPU check (reusing active `ren` to stay well under the <5s runtime ceiling):
-    # Direct per-mip Hi-Z storage-image views + 16-bit bindless texture shading at slot > 300!
-    _assert(len(ren.hiz_mip_views) == ren.hiz_mip_levels and ren.hiz_mip_levels >= 7, "Direct per-mip Hi-Z storage-image views allocated")
+    # Verify the live buffer pyramid after the resize, then shade a 16-bit bindless slot > 300.
+    _assert(len(ren.hiz_mip_views) == 1 and ren.hiz_mip_views[0] != 0, "Hi-Z descriptor has one placeholder view")
+    _assert(ren.sota_geom.active and ren.sota_geom.hiz_levels == 8, "128x128 pyramid has eight levels")
+    _assert(ren.sota_geom.hiz_w[0] == w and ren.sota_geom.hiz_h[0] == h, "Hi-Z follows the render viewport")
+    _assert(len(ren.sota_geom.readback_hiz_level(7)) == 1, "Last Hi-Z level contains one depth value")
     while len(ren.bindless_images) <= 304:
         var s_pad = ren.allocate_bindless_texture_slot(4, 4, 1, FORMAT_R8G8B8A8_UNORM)
         _assert(s_pad >= 0, "allocate_bindless_texture_slot succeeded")

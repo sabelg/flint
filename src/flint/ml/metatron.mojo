@@ -339,6 +339,9 @@ struct MetatronPolicy(Movable):
                 raise Error("Metatron: " + path + " has no input " + n)
         var g = False
         if gpu:
+            # Keep the policy's F32 MatMul/Gemm operations at the precision
+            # used for training. Quantization errors feed back into the PD loop.
+            m.allow_f32_matmul_downcast = False
             g = m.use_gpu()
         return MetatronPolicy(m^, g)
 

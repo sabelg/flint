@@ -759,6 +759,9 @@ def test_c_visbuffer_picking() raises:
     var ren = FlintAaaVulkanRenderer(width=160, height=120, tsr_scale=1.0, max_draws=1024, max_instances=256, env_cube_dim=16)
     if ren.active:
         var mat_id = ren.add_material(AaaMaterial(base_color=Vec3(0.9, 0.2, 0.2), roughness=0.4, metallic=0.1))
+        # Enable picking after construction to exercise rebinding at the same
+        # resolution. Keeping only the logical graph alive used to lose IDs.
+        ren.preserve_vis_depth_for_picking = True
         # Build front-facing quad at z = 3.5 (`[-1..1] x [-1..1]`) facing camera at origin `(0, 0, 0)` looking `+Z`
         var mb = MeshBuilder()
         var v0 = mb.add_vertex(Vec3(-1.0, -1.0, 3.5), Vec3(0.0, 0.0, -1.0), 0.0, 1.0)

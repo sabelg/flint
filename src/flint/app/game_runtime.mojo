@@ -633,11 +633,11 @@ def attach_x11_window_surface(
         display_mode=DISPLAY_SDR_SRGB,
     )
     renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-    if renderer.surface.is_zero_copy_gpu() and x11.presents_on_gpu():
-        renderer.gpu_slot[0].deferred_readback = False
-        return True
-    renderer.gpu_slot[0].deferred_readback = True
-    return False
+    # Without a swapchain, present_argb needs this frame's pixels. The
+    # deferred headless path copies counters only. A swapchain skips CPU copies.
+    renderer.gpu_slot[0].deferred_readback = False
+    return renderer.surface.is_zero_copy_gpu() and x11.presents_on_gpu()
+
 
 
 def _consume_lifecycle_transition(
@@ -989,8 +989,7 @@ def _pump_android_mobile_present(
                 st.android_windows[0], renderer.gpu_slot[0].vk, fb[0], fb[1], present_mode=mode
             )
             renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-            if not renderer.surface.is_zero_copy_gpu():
-                renderer.gpu_slot[0].deferred_readback = True
+            renderer.gpu_slot[0].deferred_readback = False
         st.attached = True
     if not renderer.surface.is_zero_copy_gpu() and not st.android_windows[0].presents_on_gpu():
         var px = renderer.readback_pixels()
@@ -1042,8 +1041,7 @@ def _pump_ios_mobile_present(
                 st.ios_windows[0], renderer.gpu_slot[0].vk, fb[0], fb[1], present_mode=mode
             )
             renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-            if not renderer.surface.is_zero_copy_gpu():
-                renderer.gpu_slot[0].deferred_readback = True
+            renderer.gpu_slot[0].deferred_readback = False
         st.attached = True
     if not renderer.surface.is_zero_copy_gpu() and not st.ios_windows[0].presents_on_gpu():
         var px = renderer.readback_pixels()
@@ -1863,10 +1861,7 @@ def _sys_game_present(
                     present_mode=mode,
                 )
                 renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-                if not renderer.surface.is_zero_copy_gpu():
-                    renderer.gpu_slot[0].deferred_readback = True
-                else:
-                    renderer.gpu_slot[0].deferred_readback = False
+                renderer.gpu_slot[0].deferred_readback = False
             st.attached = True
         if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
             # `renderer.resize()` recreates the `SURFACE_COCOA_METAL` swapchain via `old_swapchain`.
@@ -1919,9 +1914,7 @@ def _sys_game_present(
                             )
                             lin_win.gpu_width = lin_win.swapchain.width
                             lin_win.gpu_height = lin_win.swapchain.height
-                    if renderer.gpu_slot[0].vk.swapchain == 0:
-                        renderer.gpu_slot[0].deferred_readback = True  # no swapchain: present through read-back
-                elif renderer.uses_vulkan():
+                if renderer.uses_vulkan():
                     renderer.gpu_slot[0].deferred_readback = False
             else:
                 st.attach_failed = True
@@ -1965,10 +1958,7 @@ def _sys_game_present(
                     present_mode=mode,
                 )
                 renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-                if not renderer.surface.is_zero_copy_gpu():
-                    renderer.gpu_slot[0].deferred_readback = True
-                else:
-                    renderer.gpu_slot[0].deferred_readback = False
+                renderer.gpu_slot[0].deferred_readback = False
             st.attached = True
         if win_res.resized and win_res.width >= 64 and win_res.height >= 64:
             # `renderer.resize()` recreates the `SURFACE_WIN32` swapchain via `old_swapchain`.

@@ -440,6 +440,9 @@ def build_v6_ssa_aaa_render_graph(
     var p4 = List[RgResourceAccess]()
     p4.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p4.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
+    # SVGF resolves its final wavelet pass back into the HDR buffer.
+    var w_svgf_hdr = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    p4.append(w_svgf_hdr[0].copy())
     p4.append(w_svgf[0].copy())
     _ = rg.add_pass_ssa("SvgfAndReblurDenoise", p4, RG_QUEUE_GRAPHICS)
 
@@ -447,19 +450,21 @@ def build_v6_ssa_aaa_render_graph(
         var w_sr = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
         var psr = List[RgResourceAccess]()
         psr.append(rg.ssa_read(w_svgf[1], RG_USAGE_COMPUTE_READ))
+        psr.append(rg.ssa_read(w_svgf_hdr[1], RG_USAGE_COMPUTE_READ))
         psr.append(w_sr[0].copy())
         _ = rg.add_pass_ssa("SpecReblur", psr, RG_QUEUE_ASYNC_COMPUTE)
 
     # Fine-grained Translucency & VFX sub-passes:
     #   1. `KBufferOitAndGlassWater`: refractive glass, shallow-water / HZB water & 4-node K-buffer OIT
     #   2. `GpuParticlesAndVfxComposite`: 64K GPU particles, ribbons, mesh particles & flipbook tile composite
+    var hdr_before_oit = rg.ssa_current_version(r_hdr)
     var w_hdr2 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
     var w_oit1 = rg.ssa_write(r_oit, RG_USAGE_COMPUTE_WRITE)
     var p5 = List[RgResourceAccess]()
     if preserve_vis_depth_for_picking:
         p5.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p5.append(rg.ssa_read(w_svgf[1], RG_USAGE_COMPUTE_READ))
-    p5.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
+    p5.append(rg.ssa_read(hdr_before_oit, RG_USAGE_COMPUTE_READ))
     if enable_froxel:
         p5.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
     if enable_ocean_fft:

@@ -3,7 +3,7 @@
 Implements:
 - Dirty component field bitmasks (`DIRTY_POS | DIRTY_ROT | DIRTY_VEL | DIRTY_STATE`)
 - 2D/3D spatial-grid interest management (`SpatialInterestGrid` hashed via `detsort.mix64`)
-- Per-client 32-slot ACKed baseline ring for zero-redundancy delta compression
+- Per-client 64-slot ACKed baseline ring for zero-redundancy delta compression
 - Starvation-free priority accumulator ordered deterministically via `detsort.stable_order`
 - Strict per-packet byte budget (`<= max_packet_bytes`) + `SnapshotClientView` decoder.
 - Optional extension block (`ext_enabled`, header flag bit): 32-bit server clock per packet, per-
@@ -11,9 +11,9 @@ Implements:
   `REPL_EXTRA_SLOTS` extra POD payload slots (`set_extra`) sent whole-slot only when their bytes
   changed vs. the client's acked baseline.
 """
-from std.collections import Dict, List
+from std.collections import List
 from std.math import abs, floor, max, min
-from flint.core.detsort import mix64, stable_order
+from flint.core.detsort import mix64, stable_order, stable_order_into
 from flint.core.math import Quat, Vec3
 from flint.net.bitpack import (
     BitReader,
@@ -157,44 +157,54 @@ struct _QuantizedEntitySnap(Copyable, ImplicitlyCopyable, Movable):
         self.extra_vers = 0
 
 
-struct _ClientBaselineSlot(Movable):
-    """Sparse AOI baseline slot storing ONLY entities known to this client (cuts 200-player
-    baseline memory from ~4.19 GB dense to <40 MB sparse)."""
-    var valid: Bool
-    var seq: UInt16
-    var entities: Dict[Int, _QuantizedEntitySnap]
-    var known_eids: List[Int]
+struct _BaselineEntities(Movable):
+    """Parallel, compact rows in insertion order. Only the current builder
+    needs a random-access index, shared across all clients and sequences."""
+    var ids: List[Int]
+    var rows: List[_QuantizedEntitySnap]
 
-    def __init__(out self, max_entities: Int):
-        _ = max_entities
-        self.valid = False
-        self.seq = 0
-        self.entities = Dict[Int, _QuantizedEntitySnap]()
-        self.known_eids = List[Int]()
+    def __init__(out self):
+        self.ids = List[Int]()
+        self.rows = List[_QuantizedEntitySnap]()
 
-    @always_inline
-    def get_snap(self, eid: Int) -> _QuantizedEntitySnap:
-        var opt = self.entities.get(eid)
-        if opt:
-            return opt.value()
+    def __getitem__(self, eid: Int) -> _QuantizedEntitySnap:
+        """Inspect an archived entity by id without keeping a per-slot map."""
+        for i in range(len(self.ids)):
+            if self.ids[i] == eid:
+                return self.rows[i]
         return _QuantizedEntitySnap()
 
     @always_inline
-    def is_known(self, eid: Int) -> Bool:
-        var opt = self.entities.get(eid)
-        return opt.value().known if opt else False
+    def append(mut self, eid: Int, snap: _QuantizedEntitySnap):
+        self.ids.append(eid)
+        self.rows.append(snap)
 
-    @always_inline
-    def set_snap(mut self, eid: Int, snap: _QuantizedEntitySnap):
-        self.entities[eid] = snap
+    def compact(mut self):
+        var dst = 0
+        for i in range(len(self.rows)):
+            if self.rows[i].known:
+                if dst != i:
+                    self.ids[dst] = self.ids[i]
+                    self.rows[dst] = self.rows[i]
+                dst += 1
+        self.ids.shrink(dst)
+        self.rows.shrink(dst)
 
-    @always_inline
-    def remove_snap(mut self, eid: Int):
-        _ = self.entities.pop(eid, _QuantizedEntitySnap())
+
+struct _ClientBaselineSlot(Movable):
+    """Sparse AOI history with storage proportional to the client's known entities."""
+    var valid: Bool
+    var seq: UInt16
+    var entities: _BaselineEntities
+
+    def __init__(out self):
+        self.valid = False
+        self.seq = 0
+        self.entities = _BaselineEntities()
 
     def clear_sparse(mut self):
-        self.entities.clear()
-        self.known_eids.clear()
+        self.entities.ids.clear()
+        self.entities.rows.clear()
 
 
 struct _ClientRepState(Movable):
@@ -223,7 +233,7 @@ struct _ClientRepState(Movable):
         self.priority_accum = List[Float32](length=max_entities, fill=0.0)
         self.baselines = List[_ClientBaselineSlot](capacity=_BASELINE_RING)
         for _ in range(_BASELINE_RING):
-            self.baselines.append(_ClientBaselineSlot(max_entities))
+            self.baselines.append(_ClientBaselineSlot())
         self.bytes_sent_total = 0
         self.packets_sent_total = 0
 
@@ -458,6 +468,11 @@ def _u32_to_i32(raw: UInt32) -> Int32:
     return Int32(v)
 
 
+@always_inline
+def _same_rotation(a: Quat, b: Quat) -> Bool:
+    return a.x == b.x and a.y == b.y and a.z == b.z and a.w == b.w
+
+
 struct SnapshotReplicator(Movable):
     """Authoritative server snapshot delta replicator with spatial AOI and priority budgeting."""
     var max_entities: Int
@@ -475,10 +490,13 @@ struct SnapshotReplicator(Movable):
 
     var candidate_indices: List[Int]
     var candidate_masks: List[UInt8]
+    var base_row: List[Int]
     var in_aoi_stamp: List[Int]
     var aoi_query_stamp: Int
     var remove_candidates: List[Int]
-    var sort_keys: List[Int]
+    var sort_keys: List[Int128]
+    var sort_order: List[Int]
+    var sort_scratch: List[Int]
     var writer: BitWriter
     var candidate_ext: List[Bool]
     # Extension block (spawn descriptors, extra POD payloads, server clock). Enabled by
@@ -543,10 +561,13 @@ struct SnapshotReplicator(Movable):
         self.candidate_masks = List[UInt8](
             length=self.max_entities, fill=DIRTY_NONE
         )
+        self.base_row = List[Int](length=self.max_entities, fill=-1)
         self.in_aoi_stamp = List[Int](length=self.max_entities, fill=0)
         self.aoi_query_stamp = 0
         self.remove_candidates = List[Int](capacity=64)
-        self.sort_keys = List[Int](capacity=self.max_entities)
+        self.sort_keys = List[Int128]()
+        self.sort_order = List[Int]()
+        self.sort_scratch = List[Int]()
         self.writer = BitWriter(1200)
         self.candidate_ext = List[Bool](length=self.max_entities, fill=False)
         self.ext_enabled = False
@@ -782,6 +803,8 @@ struct SnapshotReplicator(Movable):
 
     def prepare_tick(mut self):
         """Quantizes current world state once (chunk-relative positions + 32-bit rotations) and rebuilds spatial grid."""
+        var last_rot = Quat.identity()
+        var last_code = pack_quat_smallest_three(last_rot)
         for i in range(self.max_entities):
             if not self.entities[i].active:
                 self.quantized_now[i].known = False
@@ -798,7 +821,16 @@ struct SnapshotReplicator(Movable):
             q.chunk_iz = pz[0]
             q.qz = Int32(pz[1])
             q.rot = self.entities[i].rot
-            q.packed_rot = pack_quat_smallest_three(self.entities[i].rot)
+            # Reuse the expensive lattice search for unchanged orientations.
+            ref prev = self.quantized_now[i]
+            if prev.known and _same_rotation(prev.rot, q.rot):
+                q.packed_rot = prev.packed_rot
+            elif _same_rotation(last_rot, q.rot):
+                q.packed_rot = last_code
+            else:
+                last_rot = q.rot
+                last_code = pack_quat_smallest_three(q.rot)
+                q.packed_rot = last_code
             q.vx = Int32(self._quant_vel(self.entities[i].vel.x))
             q.vy = Int32(self._quant_vel(self.entities[i].vel.y))
             q.vz = Int32(self._quant_vel(self.entities[i].vel.z))
@@ -881,35 +913,39 @@ struct SnapshotReplicator(Movable):
         var rad = self.clients[client_id].interest_radius
         self.grid.query_sphere(self.entities, obs, rad, self.candidate_indices)
 
-        # Ensure ascending entity index order before stable priority sort so ties are 100% deterministic
-        stable_sort_entity_ids(self.candidate_indices)
-
         # Stamp active AOI entities in O(candidates) to detect despawns & out-of-AOI exits
         self.aoi_query_stamp += 1
         var stamp = self.aoi_query_stamp
         for k in range(len(self.candidate_indices)):
             self.in_aoi_stamp[self.candidate_indices[k]] = stamp
 
+        # Seed the new slot once and build its transient id-to-row map.
+        # Acknowledgements can refer to any retained sequence, not just seq-1.
         self.remove_candidates.clear()
+        self.clients[client_id].baselines[new_slot].clear_sparse()
+        self.clients[client_id].baselines[new_slot].valid = True
+        self.clients[client_id].baselines[new_slot].seq = snap_seq
+        ref next_rows = self.clients[client_id].baselines[new_slot].entities
         if has_base:
-            var n_known = len(self.clients[client_id].baselines[base_slot].known_eids)
-            for k in range(n_known):
-                var eid = self.clients[client_id].baselines[base_slot].known_eids[k]
+            ref prior = self.clients[client_id].baselines[base_slot].entities
+            next_rows.ids.reserve(len(prior.ids))
+            next_rows.rows.reserve(len(prior.rows))
+            for k in range(len(prior.ids)):
+                var eid = prior.ids[k]
+                var saved = prior.rows[k]
+                next_rows.append(eid, saved)
+                self.base_row[eid] = k
                 if self.in_aoi_stamp[eid] != stamp:
                     self.remove_candidates.append(eid)
 
-        var dirty_candidates = List[Int](capacity=len(self.candidate_indices))
         self.sort_keys.clear()
         var inv_rad = Float32(1.0) / max(Float32(1.0), rad)
 
         for k in range(len(self.candidate_indices)):
             var eid = self.candidate_indices[k]
             var cur_q = self.quantized_now[eid]
-            var base_q = (
-                self.clients[client_id].baselines[base_slot].get_snap(eid)
-                if has_base
-                else _QuantizedEntitySnap()
-            )
+            var row = self.base_row[eid]
+            var base_q = next_rows.rows[row] if row >= 0 else _QuantizedEntitySnap()
             var dmask = self._compute_dirty_mask(cur_q, base_q)
             self.candidate_masks[eid] = dmask
             var ext_dirty = self.ext_enabled and (
@@ -933,22 +969,11 @@ struct SnapshotReplicator(Movable):
             self.clients[client_id].priority_accum[eid] += gain
             var acc_raw = self.clients[client_id].priority_accum[eid] * Float32(1024.0)
             var score = Int(max(Float32(-1.0e15), min(Float32(1.0e15), acc_raw))) if _rep_is_finite32(acc_raw) else 0
-            dirty_candidates.append(eid)
-            self.sort_keys.append(-score)  # ascending key => highest priority first
+            # Order only dirty rows. An explicit ascending id tie-break keeps
+            # packet order independent of the grid traversal and score ties.
+            self.sort_keys.append((Int128(-score) << 64) | Int128(eid))
 
-        var order = stable_order(self.sort_keys)
-
-        # Sparse O(known_in_aoi) baseline copy into `new_slot` (instead of O(max_entities))
-        self.clients[client_id].baselines[new_slot].clear_sparse()
-        self.clients[client_id].baselines[new_slot].valid = True
-        self.clients[client_id].baselines[new_slot].seq = snap_seq
-        if has_base:
-            var n_known = len(self.clients[client_id].baselines[base_slot].known_eids)
-            for k in range(n_known):
-                var eid = self.clients[client_id].baselines[base_slot].known_eids[k]
-                var snap_copy = self.clients[client_id].baselines[base_slot].get_snap(eid)
-                self.clients[client_id].baselines[new_slot].set_snap(eid, snap_copy)
-                self.clients[client_id].baselines[new_slot].known_eids.append(eid)
+        stable_order_into(self.sort_keys, self.sort_order, self.sort_scratch)
 
         # Encode header (`12` bytes + 2 flag bits = 13-byte min packet):
         # magic u16, snap_seq u16, base_seq u16, count_placeholder u16,
@@ -980,20 +1005,17 @@ struct SnapshotReplicator(Movable):
             if self.writer.byte_length() > self.max_packet_bytes:
                 self.writer.restore(saved_mark)
                 break
-            self.clients[client_id].baselines[new_slot].remove_snap(eid)
+            next_rows.rows[self.base_row[eid]].known = False
             self.clients[client_id].priority_accum[eid] = 0.0
             any_removed = True
             packed_entities += 1
 
-        for ord_i in range(len(order)):
-            var eid = dirty_candidates[order[ord_i]]
+        for idx in self.sort_order:
+            var eid = Int(self.sort_keys[idx] & Int128(0x7FFFFFFFFFFFFFFF))
             var mask = self.candidate_masks[eid]
             var cur_q = self.quantized_now[eid]
-            var base_q = (
-                self.clients[client_id].baselines[base_slot].get_snap(eid)
-                if has_base
-                else _QuantizedEntitySnap()
-            )
+            var row = self.base_row[eid]
+            var base_q = next_rows.rows[row] if row >= 0 else _QuantizedEntitySnap()
 
             # Write directly to `self.writer` with zero-alloc rollback on budget overflow
             var saved_mark = self.writer.mark()
@@ -1094,7 +1116,6 @@ struct SnapshotReplicator(Movable):
                 continue
 
             # Commit updated quantized fields into this snapshot's baseline record
-            var was_known = self.clients[client_id].baselines[new_slot].is_known(eid)
             var updated_b = base_q
             updated_b.known = True
             if (mask & DIRTY_POS) != 0:
@@ -1116,28 +1137,19 @@ struct SnapshotReplicator(Movable):
             if ext_now:
                 updated_b.spawn_key = cur_q.spawn_key
                 updated_b.extra_vers = cur_q.extra_vers
-            self.clients[client_id].baselines[new_slot].set_snap(eid, updated_b)
-            if not was_known:
-                self.clients[client_id].baselines[new_slot].known_eids.append(eid)
+            if row >= 0:
+                next_rows.rows[row] = updated_b
+            else:
+                next_rows.append(eid, updated_b)
             self.clients[client_id].priority_accum[eid] = 0.0
             packed_entities += 1
 
+        # Clear the transient index before dropping removed rows. Unsent
+        # removals must remain in this baseline for a later retransmission.
+        for eid in next_rows.ids:
+            self.base_row[eid] = -1
         if any_removed:
-            # Compact `known_eids` in O(known) to drop removed entities
-            var write_idx = 0
-            var n_k = len(self.clients[client_id].baselines[new_slot].known_eids)
-            for k in range(n_k):
-                var eid = self.clients[client_id].baselines[new_slot].known_eids[k]
-                if self.clients[client_id].baselines[new_slot].is_known(eid):
-                    self.clients[client_id].baselines[new_slot].known_eids[
-                        write_idx
-                    ] = eid
-                    write_idx += 1
-            while (
-                len(self.clients[client_id].baselines[new_slot].known_eids)
-                > write_idx
-            ):
-                _ = self.clients[client_id].baselines[new_slot].known_eids.pop()
+            next_rows.compact()
 
         var out_bytes = self.writer.finish()
         out_bytes[6] = UInt8(packed_entities & 0xFF)
@@ -1232,7 +1244,7 @@ struct SnapshotClientReceiver(Movable):
             self.entities.append(ReplicatedEntity(i))
         self.baselines = List[_ClientBaselineSlot](capacity=_BASELINE_RING)
         for _ in range(_BASELINE_RING):
-            self.baselines.append(_ClientBaselineSlot(self.max_entities))
+            self.baselines.append(_ClientBaselineSlot())
         self._staging_baseline = List[_QuantizedEntitySnap](
             length=self.max_entities, fill=_QuantizedEntitySnap()
         )
@@ -1303,10 +1315,10 @@ struct SnapshotClientReceiver(Movable):
         # Sparse O(known) staging so truncated/malformed packets never destroy valid baselines
         self._clear_staging_sparse()
         if has_base:
-            var n_known = len(self.baselines[base_slot].known_eids)
+            var n_known = len(self.baselines[base_slot].entities.ids)
             for k in range(n_known):
-                var eid = self.baselines[base_slot].known_eids[k]
-                self._staging_baseline[eid] = self.baselines[base_slot].get_snap(eid)
+                var eid = self.baselines[base_slot].entities.ids[k]
+                self._staging_baseline[eid] = self.baselines[base_slot].entities.rows[k]
                 self._staging_known_eids.append(eid)
         self._decoded_eids.clear()
         self._removed_eids.clear()
@@ -1411,8 +1423,7 @@ struct SnapshotClientReceiver(Movable):
         for i in range(len(self._staging_known_eids)):
             var eid = self._staging_known_eids[i]
             if self._staging_baseline[eid].known:
-                self.baselines[new_slot].set_snap(eid, self._staging_baseline[eid])
-                self.baselines[new_slot].known_eids.append(eid)
+                self.baselines[new_slot].entities.append(eid, self._staging_baseline[eid])
 
         if not has_base:
             for eid in range(self.max_entities):

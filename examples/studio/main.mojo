@@ -115,6 +115,9 @@ def _attach_studio_window_surface(
     var fb = win_res.framebuffer_size()
     var sw = max(64, fb[0])
     var sh = max(64, fb[1])
+    if renderer.uses_vulkan():
+        # The CPU fallback presents pixels immediately after rendering.
+        renderer.gpu_slot[0].deferred_readback = False
     comptime if CompilationTarget.is_macos():
         if len(win_res.macos_windows) == 0:
             return False
@@ -128,14 +131,11 @@ def _attach_studio_window_surface(
             present_mode=present_mode,
         )
         renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-        renderer.gpu_slot[0].deferred_readback = not renderer.surface.is_zero_copy_gpu()
         return ok
     elif CompilationTarget.is_linux():
         if len(win_res.windows) == 0:
             return False
         var ok = renderer.attach_window_surface(win_res.windows[0], present_mode=present_mode)
-        if renderer.uses_vulkan():
-            renderer.gpu_slot[0].deferred_readback = renderer.gpu_slot[0].vk.swapchain == 0
         return ok
     else:
         if len(win_res.win32_windows) == 0:
@@ -150,7 +150,6 @@ def _attach_studio_window_surface(
             present_mode=present_mode,
         )
         renderer.gpu_slot[0].display_mode = renderer.surface.display_mode
-        renderer.gpu_slot[0].deferred_readback = not renderer.surface.is_zero_copy_gpu()
         return ok
 
 

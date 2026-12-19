@@ -186,6 +186,9 @@ def main() raises:
         var host = SketchHostContext(width=128, height=96, headless=True, tier=UInt32(tier))
         if tier == 2 and env_flag("FLINT_REQUIRE_GPU"):
             assert_true(host.stage.uses_vulkan())
+        if host.stage.uses_vulkan():
+            ref renderer = host.stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[]
+            renderer.gpu_slot[0].preserve_vis_depth_for_picking = True
         host._sync_bridge_addr()
         var bridge = host.stage.app.resources.get_ptr[SketchHostBridgeResource]().value()
         var guest = GuestStage._borrowed(Int(bridge), 0, 0)

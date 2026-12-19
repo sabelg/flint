@@ -908,32 +908,10 @@ struct SotaGeometryGpu(Movable):
         if self.buf_dag.size == 0:
             return False
         _ = external_call["memset", Int](self.buf_dag.cpu_address, Int32(0), self.buf_dag.size)
-        # Hi-Z layout
-        self.hiz_off = List[Int]()
-        self.hiz_w = List[Int]()
-        self.hiz_h = List[Int]()
-        var cw = render_w
-        var ch = render_h
-        var cur = SOTA_HIZ_HEADER_WORDS
-        while True:
-            self.hiz_off.append(cur)
-            self.hiz_w.append(cw)
-            self.hiz_h.append(ch)
-            cur += cw * ch
-            if (cw <= 1 and ch <= 1) or len(self.hiz_off) >= SOTA_HIZ_MAX_LEVELS:
-                break
-            cw = (cw + 1) // 2
-            ch = (ch + 1) // 2
-        self.hiz_levels = len(self.hiz_off)
-        self.buf_hiz = vk.create_buffer(cur * 4, local=True)
-        if self.buf_hiz.size == 0:
+        if not self.reserve_hiz(vk, render_w, render_h):
             return False
-        var ha = self.buf_hiz.cpu_address
-        _ = external_call["memset", Int](ha, Int32(0), SOTA_HIZ_HEADER_WORDS * 4)
-        for l in range(self.hiz_levels):
-            put32(ha + l * 4, UInt32(self.hiz_off[l]))
-            put32(ha + (16 + l) * 4, UInt32(self.hiz_w[l]) | (UInt32(self.hiz_h[l]) << 16))
-        put32(ha + 32 * 4, UInt32(self.hiz_levels))
+        if not self._set_hiz_dimensions(render_w, render_h):
+            return False
         self.buf_stats = List[GpuBuffer]()
         for _ in range(frames):
             var b = vk.create_buffer(SOTA_STATS_WORDS * 4, local=False, cpu_reads=True)
@@ -1028,10 +1006,38 @@ struct SotaGeometryGpu(Movable):
             if depth_view != 0 and sampler != 0:
                 vk.write_aaa_texture(self.sets_p2[f], SOTA_BIND_DEPTH, 0, sampler, depth_view)
 
+    def reserve_hiz(mut self, mut vk: VulkanGpu, width: Int, height: Int) -> Bool:
+        """Reserve the largest viewport while idle. Callers rebind the pyramid
+        to all culling passes before submitting any more frames."""
+        if width <= 0 or height <= 0:
+            return False
+        var w = width
+        var h = height
+        var words = SOTA_HIZ_HEADER_WORDS
+        for _ in range(SOTA_HIZ_MAX_LEVELS):
+            words += w * h
+            if w == 1 and h == 1:
+                break
+            w = (w + 1) // 2
+            h = (h + 1) // 2
+        if self.buf_hiz.size >= words * 4 and self.buf_hiz.cpu_address != 0:
+            return True
+        var next_hiz = vk.create_buffer(words * 4, local=True)
+        if next_hiz.size < words * 4 or next_hiz.cpu_address == 0:
+            vk.destroy_buffer(next_hiz)
+            return False
+        _ = external_call["memset", Int](next_hiz.cpu_address, Int32(0), SOTA_HIZ_HEADER_WORDS * 4)
+        vk.destroy_buffer(self.buf_hiz)
+        self.buf_hiz = next_hiz^
+        return True
+
     def update_hiz_viewport(mut self, render_w: Int, render_h: Int) -> Bool:
         """Updates active Hi-Z pyramid dimensions in-place inside `buf_hiz` header for zero-stall DRS
         (`#007`, zero `vk.wait_idle()` or buffer reallocation) when `render_w x render_h` fits in `buf_hiz`."""
-        if not self.active or self.buf_hiz.cpu_address == 0 or render_w <= 0 or render_h <= 0:
+        return self.active and self._set_hiz_dimensions(render_w, render_h)
+
+    def _set_hiz_dimensions(mut self, render_w: Int, render_h: Int) -> Bool:
+        if self.buf_hiz.cpu_address == 0 or render_w <= 0 or render_h <= 0:
             return False
         var new_off = List[Int]()
         var new_w = List[Int]()

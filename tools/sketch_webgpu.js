@@ -829,6 +829,12 @@ struct FlintFrameUniforms {
   sky_horizon: vec4<f32>,
   viewport_fog: vec4<f32>,
   water_clip: vec4<f32>,
+  ibl_sh: array<vec4<f32>, 9>,
+  ibl_params: vec4<f32>,
+  lookdev_toon: vec4<f32>,
+  lookdev_glass: vec4<f32>,
+  section_min: vec4<f32>,
+  section_max: vec4<f32>,
 };
 struct FlintDrawTransform {
   model: mat4x4<f32>,
@@ -854,6 +860,7 @@ struct FlintMaterialUniforms {
 struct ShadowAlphaOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
+  @location(1) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -865,6 +872,7 @@ fn vs_shadow_alpha(
   var out: ShadowAlphaOut;
   let wp = draw_transforms[inst].model * vec4<f32>(position, 1.0);
   out.pos = frame.light_view_proj * wp;
+  out.world_pos = wp.xyz;
   out.uv = uv * material.uv_scale_flags.xy;
   return out;
 }
@@ -872,7 +880,8 @@ fn vs_shadow_alpha(
 @fragment
 fn fs_shadow_alpha(inp: ShadowAlphaOut) {
   let a = textureSample(flint_albedo_tex, flint_sampler, inp.uv).a;
-  if (a < material.coat_extra.z) {
+  if (a < material.coat_extra.z || (frame.section_min.w > 0.5 &&
+      (any(inp.world_pos < frame.section_min.xyz) || any(inp.world_pos > frame.section_max.xyz)))) {
     discard;
   }
 }
@@ -1974,6 +1983,9 @@ function buildWebGPUSurfaceModule(wgslSnippet = "", options = {}) {
   const useStorageMat = Boolean(options.storageMat && !hasCustom);
   const storageOnly = Boolean(useStorageMat && noMaps);
   const isOit = Boolean(options.oit);
+  // OIT draws use a main-pass shader for all views, including clipped views.
+  // Opaque section draws instead select the generic clipping pipeline.
+  const sectionClip = !options.mainPass || isOit;
   const compareShadow = "textureSampleCompareLevel";
 
   const overrides = hasCustom ? "" : `
@@ -2247,7 +2259,7 @@ fn flint_default_surface_out() -> FlintSurfaceOut {
   if (HAS_NORMAL_MAP) {
     let uv_normal = select(inp.uv, inp.uv1, (uv_mask & 2u) != 0u);
     let raw_n = textureSample(flint_normal_tex, flint_sampler, uv_normal);
-    if (HAS_BC5_NORMAL) {
+    if (HAS_BC5_NORMAL${useStorageMat ? "" : " || material.uv_scale_flags.w >= 2.0"}) {
       let n_xy = half2(raw_n.xy) * half(2.0) - half2(half(1.0));
       normal_tex = half3(n_xy, sqrt(max(half(0.0), half(1.0) - dot(n_xy, n_xy))));
     } else {
@@ -2376,11 +2388,10 @@ fn flint_eval_pmrem_env(d: half3, roughness: half) -> half3 {
 ${isOit ? `struct FlintOitOut {
   @location(0) accum: vec4<f32>,
   @location(1) reveal: vec4<f32>,
-};
+};` : ""}
 
 @fragment
-fn fs_main(inp: VertexOut, @builtin(front_facing) front_facing: bool) -> FlintOitOut {` : `@fragment
-fn fs_main(inp: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {`}
+fn fs_main(inp: VertexOut${sectionClip ? ", @builtin(front_facing) front_facing: bool" : ""}) -> ${isOit ? "FlintOitOut" : "@location(0) vec4<f32>"} {
   ${options.mainPass ? "" : `if (frame.water_clip.x > 0.5 && inp.world_pos.y < frame.water_clip.y) {
     discard;
   }`}
@@ -2424,9 +2435,9 @@ ${texFetchBlock}
   let spot_sh_w = half(0.85);` : `var base_color = half3(inp.color.rgb) * albedo_tex.rgb;
   var emissive = half3(inp.emissive);
   var opacity = half(inp.color.a) * albedo_tex.a;
-  if (HAS_ALBEDO_MAP && material.coat_extra.z > 0.001 && f32(albedo_tex.a) < material.coat_extra.z) {
+  ${noMaps ? "" : `if (HAS_ALBEDO_MAP && material.coat_extra.z > 0.001 && f32(albedo_tex.a) < material.coat_extra.z) {
     discard;
-  }
+  }`}
   var roughness = clamp(half(material.emissive_roughness.w) * orm_tex.g, half(0.04), half(1.0));
   var metallic = clamp(half(material.metallic_coat_irid_sss.x) * orm_tex.b, half(0.0), half(1.0));
   if (HAS_DETAIL_MAP && material.extra_factors.w > 0.5 && material.coat_extra.w <= 0.001) {
@@ -2708,8 +2719,7 @@ ${texFetchBlock}
     let fog_col = half3(frame.sky_horizon.rgb) + sun_rgb * (mie * half(frame.sun_dir_strength.w * 0.2));
     color = mix(color, fog_col, clamp(fog_t, half(0.0), half(0.92)));
   }
-  // R5: Enhanced Architectural Solid Section Capping (45-deg ANSI-31 cut hatching + sharp dark-ink/amber cut-profile rim)
-  // Kept strictly at the VERY END of fs_main after all textureSample & subgroupOr calls to guarantee uniform control flow!
+  ${sectionClip ? `// Apply section capping after texture sampling and subgroup operations.
   if (frame.section_min.w > 0.5) {
     if (any(inp.world_pos < frame.section_min.xyz) || any(inp.world_pos > frame.section_max.xyz)) {
       discard;
@@ -2754,7 +2764,7 @@ ${texFetchBlock}
         color = mix(color, half3(rim_tint), half(clamp(ink_edge * poche_w, 0.0, 0.96)));
       }
     }
-  }
+  }` : ""}
   ${isOit ? `let oit_a = clamp(f32(opacity), 0.0, 1.0);
   let oit_z_norm = (eye_dist_sq * inv_eye_dist) / 200.0;
   let oit_z2 = oit_z_norm * oit_z_norm;
@@ -2920,6 +2930,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const customShaders = new Map();
   const gpuMeshes = new Map();
   const gpuTextures = new Map();
+  let textureRevision = 0;
   const materialBindGroupCache = new Map();
   // Packed slots own their cached bindings, never a caller's draw object.
   // Changes to data in a buffer need a write, not a new command or binding.
@@ -3078,6 +3089,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   });
   let meshletPass = typeof createFlintMeshletPass === "function" ? createFlintMeshletPass(device, frameBuffer, transformBuffer) : null;
   const matAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
+  const floatsPerMat = matAlign / 4;
   let materialBuffer = device.createBuffer({
     size: maxDraws * matAlign,
     usage: BUF_UNIFORM | BUF_COPY_DST,
@@ -4352,6 +4364,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const prev = gpuTextures.get(slot);
     if (optsTex.dynamic && prev?.dynamic && prev.width === tw && prev.height === th && optsTex.mipmaps === false) {
       device.queue.writeTexture({ texture: prev.texture }, rgba, { bytesPerRow: tw * 4, rowsPerImage: th }, [tw, th, 1]);
+      prev.revision = ++textureRevision;
       return prev;
     }
     if (prev && slot !== 0) prev.texture?.destroy?.();
@@ -4382,6 +4395,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       height: th,
       mipLevelCount: mipChain.mipLevelCount,
       dynamic: !!optsTex.dynamic,
+      revision: ++textureRevision,
       isBc5Normal: false,
     };
     entry.opaque = !optsTex.dynamic;
@@ -4406,6 +4420,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       { offset: p.offset, bytesPerRow: p.bytesPerRow, rowsPerImage: p.rowsPerImage },
       p.copySize,
     );
+    entry.revision = ++textureRevision;
     stats.textureSubRectUploads += 1;
     stats.textureSubRectBytes += subW * subH * 4;
     return true;
@@ -4445,6 +4460,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       format,
       mipLevelCount: layout.mipLevelCount,
       compressed: true,
+      revision: ++textureRevision,
       isBc5Normal: info.isBc5Normal,
       dynamic: false,
       opaque: optsTex.opaque !== false,
@@ -4690,6 +4706,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     };
     device.createRenderPipelineAsync(desc).then((p) => {
       if (!disposed) {
+        if (useSto) p._storageMat = true;
         if (storageOnly) p._storageOnly = true;
         specializedPipelines.set(mask, p);
         stats.specializedPipelineCount = specializedPipelines.size;
@@ -4763,6 +4780,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
             ? { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" }
             : baseDesc.depthStencil,
         });
+        if (storageMat) p._storageMat = true;
         if (useFrameOnly) p._storageOnly = true;
         return p;
       };
@@ -4786,7 +4804,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           vertex: { ...baseDesc.vertex, module: defaultPlainStorageMod },
           fragment: { ...baseDesc.fragment, module: defaultPlainStorageMod, targets: [{ format: hdrFormat }] },
           depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
-        }).then((p) => { if (!disposed) { p._storageOnly = true; plainStoragePrepassPipeline = p; } }).catch(() => {});
+        }).then((p) => {
+          if (disposed) return;
+          p._storageMat = true;
+          p._storageOnly = true;
+          plainStoragePrepassPipeline = p;
+        }).catch((err) => {
+          if (!disposed) console.warn("[Flint WebGPU] Storage-material depth prepass variant unavailable:", err);
+        });
       }
       if (defaultMainMod) {
         device.createRenderPipelineAsync({
@@ -4796,7 +4821,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           vertex: { ...baseDesc.vertex, module: defaultMainMod },
           fragment: { ...baseDesc.fragment, module: defaultMainMod, targets: [{ format: hdrFormat }] },
           depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
-        }).then((p) => { if (!disposed) earlyPrepassPipeline = p; }).catch(() => {});
+        }).then((p) => {
+          if (!disposed) earlyPrepassPipeline = p;
+        }).catch((err) => {
+          if (!disposed) console.warn("[Flint WebGPU] Depth prepass unavailable, using single-pass shading:", err);
+        });
       }
       // Compile mapped storage-mat module asynchronously for textured instanced batching
       optional(true, false, true, true);
@@ -4823,6 +4852,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (pipeF32) pipelinesF32Uv.set(id, pipeF32);
     transparentPipelines.set(id, transPipe);
     if (transPipeF32) transparentPipelinesF32Uv.set(id, transPipeF32);
+    // A replacement shader cannot use an earlier revision's OIT variants
+    // while its own pipelines are pending or if compilation fails.
+    oitPipelines.delete(id);
+    oitPipelinesF32Uv.delete(id);
     // R5: Compile opt-in Weighted Blended OIT MRT pipelines (accum rgba16float ONE/ONE + reveal r8unorm ZERO/ONE_MINUS_SRC_ALPHA)
     try {
       const oitBuilt = buildWebGPUSurfaceModule(wgslSnippet, { name: `${name}_oit`, mainPass: true, f16: hasF16, subgroups: hasSubgroups, oit: true });
@@ -5190,9 +5223,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   // A camera rotation alone need not change the sun projection. Compare
   // the exact f32 projection and model bytes, including every instance.
   // uploadMesh returns a fresh record even for reused mutable buffers.
-  const shadowMeshes = [], shadowCounts = [];
+  const shadowMeshes = [], shadowCounts = [], shadowCutouts = [];
   let shadowWords = new Uint32Array(16 * (1 + maxTransforms));
   const lightBits = new Uint32Array(frameScratch.buffer, 16 * 4, 16);
+  const shadowSection = new Float32Array(7); // min.xyz, enabled, max.xyz
   let modelBits = new Uint32Array(slabGpuScratch.buffer);
   let shadowValid = false;
 
@@ -5309,6 +5343,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   function sameShadow(items) {
     if(options.shadowCache===false){shadowValid=false;return false;}
     let hit=shadowValid && shadowMeshes.length===items.length;
+    // The section box also clips shadow casters. The hatch strength only
+    // affects the color pass, so it does not invalidate this cache.
+    for (let k = 0; k < shadowSection.length; k++) {
+      const value = frameScratch[108 + k];
+      if (shadowSection[k] !== value) hit = false;
+      shadowSection[k] = value;
+    }
+    let cutoutCount = 0;
     let cursor=0;
     for(let k=0;k<16;k++){
       if(shadowWords[cursor]!==lightBits[k])hit=false;
@@ -5318,6 +5360,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const item=items[i],n=item.instanceCount;
       if(shadowMeshes[i]!==item.gpuMesh||shadowCounts[i]!==n)hit=false;
       shadowMeshes[i]=item.gpuMesh;shadowCounts[i]=n;
+      if (item.cutout && shadowAlphaPipeline) {
+        // Only cutout shadows sample albedo. Retain scalar keys, never textures.
+        const key = shadowCutouts[cutoutCount++] ??= {};
+        const off = item.matSlot * floatsPerMat;
+        const u = matScratch[off + 12], v = matScratch[off + 13];
+        const cutoff = matScratch[off + 26];
+        const revision = gpuTextures.get(item.a)?.revision ?? 0;
+        if (key.index !== i || key.revision !== revision || key.cutoff !== cutoff ||
+            key.u !== u || key.v !== v) hit = false;
+        key.index = i;
+        key.revision = revision;
+        key.cutoff = cutoff;
+        key.u = u;
+        key.v = v;
+      }
       for(let j=0;j<n;j++){
         const start=(item.slot+j)*(transformStride/4);
         for(let k=0;k<16;k++){
@@ -5327,6 +5384,8 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         }
       }
     }
+    if (shadowCutouts.length !== cutoutCount) hit = false;
+    shadowCutouts.length = cutoutCount;
     shadowMeshes.length=shadowCounts.length=items.length;
     shadowValid=false; // only a successful submission publishes a cache entry
     return hit;
@@ -5875,7 +5934,6 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     ensureDrawCapacity(drawList.length, estimatedTransforms);
     const drawCount = Math.min(drawList.length, maxDraws);
     const floatsPerTransform = transformStride / 4;
-    const floatsPerMat = matAlign / 4;
     const drawItems = [];
     let nextTransformSlot = 0;
     let nextMatSlot = 0;
@@ -6001,7 +6059,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       matScratch[mOff + 12] = uvScale[0] ?? 1.0;
       matScratch[mOff + 13] = uvScale[1] ?? 1.0;
       matScratch[mOff + 14] = (maps[0] > 0 ? 1.0 : 0.0) + (maps[2] > 0 ? 0.25 : 0.0);
-      matScratch[mOff + 15] = (maps[1] > 0 ? 1.0 : 0.0) + (detailMap > 0 ? 0.25 : 0.0);
+      // Section clipping and pending specializations use the generic shader.
+      // Encode no normal / XYZ / BC5 as 0 / 1 / 2, retaining the detail bit.
+      const normalFormat = maps[1] > 0 ? (gpuTextures.get(maps[1])?.isBc5Normal ? 2 : 1) : 0;
+      matScratch[mOff + 15] = normalFormat + (detailMap > 0 ? 0.25 : 0.0);
       matScratch[mOff + 16] = sheen[0] ?? 0.0;
       matScratch[mOff + 17] = sheen[1] ?? 0.0;
       matScratch[mOff + 18] = sheen[2] ?? 0.0;
@@ -6043,6 +6104,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }else stats.drawRecordHits++;
       item.slot=transformStart;item.instanceCount=batchInstCount;item.isInstancedBatch=isGpuBatch;
       item.canStorageMat=canStorageMat;
+      item.cutout = alphaCutoff > 0.001 && maps[0] > 0;
       item.draw=draw;item.maps=maps;item.clusterStart=undefined;item.occlusionBox=undefined;
       drawItems.push(item);
     }
@@ -6062,8 +6124,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const it = sceneDraws[i];
       const op = Number.isFinite(it.draw.opacity) ? it.draw.opacity : (matScratch[it.matSlot * floatsPerMat + 3] ?? 1.0);
       const albTex = it.maps[0] ? gpuTextures.get(it.maps[0]) : null;
-      const isAlphaCutout = (it.draw.alphaCutoff || 0) > 0.001;
-      const nonOpaqueTex = Boolean(!isAlphaCutout && albTex && albTex.opaque === false);
+      const nonOpaqueTex = Boolean(!it.cutout && albTex && albTex.opaque === false);
       if (
         Boolean(it.draw.blend) ||
         Boolean(it.draw.transparent) ||
@@ -6084,7 +6145,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       oitAccumView &&
       oitRevealView &&
       oitPipelines.get(-1) &&
-      rawTransparentDraws.length > 0
+      rawTransparentDraws.length > 0 &&
+      // Every transparent draw needs the matching two-target shader and
+      // vertex layout. Otherwise sort the whole set in the regular pass.
+      rawTransparentDraws.every(it =>
+        (it.gpuMesh.uvF32 ? oitPipelinesF32Uv : oitPipelines).has(it.draw.customShaderId ?? -1))
     );
     const transparentDraws = (!useOitThisFrame && rawTransparentDraws.length > 1)
       ? sortTransparentDraws(rawTransparentDraws, [cx, cy, cz])
@@ -6172,7 +6237,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     // a 24 B/px HDR+Depth store/reload and breaks instancing on the second half). Only engage
     // legacy mid-frame split when explicitly requested (`hierarchicalZ: true | "split"`).
     let split=0;
-    if(forceZ && meshletsEnabled && meshletPass &&
+    if(forceZ && !sbOn && meshletsEnabled && meshletPass &&
        device.features?.has("indirect-first-instance") && typeof flintOcclusionRanges==="function" &&
        frameScratch[104]<=0.5 && opaqueDraws.length>1 &&
        !customShaders.get(-1)?.hasCustom){
@@ -6299,7 +6364,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         if (id >= 0) {
           return (uvF32 ? pipeTableF32.get(id) : pipeTable.get(id)) || pipeTable.get(id) || pipelines.get(id) || (uvF32 ? defaultPipeF32 : defaultPipe);
         }
-        if (!mainOpaque) return uvF32 ? defaultPipeF32 : defaultPipe;
+        // The generic shader handles water and section clipping. Keep discard
+        // out of ordinary untextured variants to preserve early depth testing.
+        if (!mainOpaque || sbOn) return uvF32 ? defaultPipeF32 : defaultPipe;
         const early = options.earlyDepth !== false;
         const hasAlbedo = Boolean(item.a);
         const hasNormal = Boolean(item.n);
@@ -6311,7 +6378,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           matScratch[off + 10] === 0 && matScratch[off + 11] === 0 &&
           matScratch[off + 16] === 0 && matScratch[off + 17] === 0 && matScratch[off + 18] === 0;
         const cullBack = item.draw.doubleSided === false || item.draw.cullMode === "back";
-        const hasBc5 = hasNormal && Boolean(gpuTextures.get(item.n)?.isBc5Normal);
+        const hasBc5 = matScratch[off + 15] >= 2;
         const hasUv1 = matScratch[off + 22] > 0.5;
         const storageMat = Boolean(item.canStorageMat && options.storageMaterials !== false && (plain ? defaultPlainStorageMod : defaultMainStorageMod));
         if (early && options.specialize !== false && (defaultMainMod || defaultPlainMod)) {
@@ -6366,7 +6433,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         if (!pipe) { i++; continue; }
         let batchCount = 1;
         let drawInstances = item.instanceCount || 1;
-        const useSto = Boolean(item.canStorageMat && mainOpaque);
+        // Eligible materials can still be using a uniform fallback while the
+        // storage pipeline compiles. Only the latter can batch unlike materials.
+        const useSto = Boolean(pipe._storageMat);
         const mOffA = item.matSlot * floatsPerMat;
         while (!useTransparent && i + batchCount < list.length) {
           const nxt = list[i + batchCount];
@@ -6768,10 +6837,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         }
       }
       const alphaCasters = shadowAlphaPipeline
-        ? casters.filter((it) => (it.draw.alphaCutoff || 0) > 0.001 && it.maps[0] > 0)
+        ? casters.filter((it) => it.cutout)
         : [];
       const solidCasters = alphaCasters.length
-        ? casters.filter((it) => !((it.draw.alphaCutoff || 0) > 0.001 && it.maps[0] > 0))
+        ? casters.filter((it) => !it.cutout)
         : casters;
       const activeShadowPipe = (sbOn && shadowSectionPipeline) ? shadowSectionPipeline : shadowPipeline;
       const activeShadowCullPipe = (sbOn && shadowSectionPipeline) ? shadowSectionPipeline : shadowCullPipeline;
@@ -7038,26 +7107,27 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }
     } else if (hdrView && depthView) {
       // Standalone Position-Only Depth Prepass for high-light / high-overdraw scenes (when Megabuffer/VisBuffer not active)
+      // Every draw needs a compatible less-equal fallback while its specialized
+      // pipeline compiles. The storage-only variant cannot shade mapped materials,
+      // and the precompiled fallback uses the compact vertex layout.
+      let canPrepass = Boolean(
+        !split && !sbOn && !lookdevGlass && !customShaders.get(-1)?.hasCustom &&
+        depthPrepassPipeline && earlyPrepassPipeline && options.depthPrepass !== false &&
+        geometryAccelerators.length === 0 && opaqueDraws.length > 0
+      );
       let opaqueTris = 0;
-      let hasCustomOpaque = Boolean(customShaders.get(-1)?.hasCustom);
-      if (!split && !lookdevGlass && depthPrepassPipeline && (plainStoragePrepassPipeline || earlyPrepassPipeline) && options.depthPrepass !== false && geometryAccelerators.length === 0) {
-        for (let oi = 0; oi < opaqueDraws.length; oi++) {
-          const oit = opaqueDraws[oi];
-          if ((oit.draw.customShaderId ?? -1) >= 0) { hasCustomOpaque = true; break; }
-          opaqueTris += Math.floor((oit.gpuMesh.indexCount || oit.gpuMesh.vertexCount) / 3) * (oit.instanceCount || 1);
+      if (canPrepass) {
+        for (const item of opaqueDraws) {
+          // A position-only pass would fill holes discarded by the cutout shader.
+          if ((item.draw.customShaderId ?? -1) >= 0 || item.gpuMesh.uvF32 || item.cutout) {
+            canPrepass = false;
+            break;
+          }
+          opaqueTris += Math.floor((item.gpuMesh.indexCount || item.gpuMesh.vertexCount) / 3) * (item.instanceCount || 1);
         }
       }
-      const useDepthPrepass = Boolean(
-        !split &&
-        !lookdevGlass &&
-        !hasCustomOpaque &&
-        depthPrepassPipeline &&
-        (plainStoragePrepassPipeline || earlyPrepassPipeline) &&
-        options.depthPrepass !== false &&
-        geometryAccelerators.length === 0 &&
-        opaqueDraws.length > 0 &&
-        (options.depthPrepass === true || (lightCount >= 16 && opaqueTris >= 50000))
-      );
+      const useDepthPrepass = canPrepass &&
+        (options.depthPrepass === true || (lightCount >= 16 && opaqueTris >= 50000));
       stats.depthPrepassActive = useDepthPrepass;
       if (useDepthPrepass) {
         const prepass = encoder.beginRenderPass({
@@ -7976,9 +8046,10 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       pickReadbackBuf.unmap();
       return _resolvePickedSlot(rawId, drawsSnap, cx, cy);
     };
-    const next = pickChain.then(runPick, runPick);
-    pickChain = next.catch(() => {});
-    return next;
+    // Surface each readback failure to its caller and allow the next pick
+    // to run after either outcome.
+    pickChain = pickChain.then(runPick, runPick);
+    return pickChain;
   }
 
   function getInternalState() {
@@ -8105,8 +8176,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     },
     setSectionBox({ enabled, min, max, cutPoche } = {}) {
       if (typeof enabled === "boolean") sectionBoxState.enabled = enabled;
-      if (Array.isArray(min) && min.length >= 3) sectionBoxState.min = [Number(min[0]) || -1000, Number(min[1]) || -1000, Number(min[2]) || -1000];
-      if (Array.isArray(max) && max.length >= 3) sectionBoxState.max = [Number(max[0]) || 1000, Number(max[1]) || 1000, Number(max[2]) || 1000];
+      const bounds = (v, fallback) => v.slice(0, 3).map(n => Number.isFinite(Number(n)) ? Number(n) : fallback);
+      if (Array.isArray(min) && min.length >= 3) sectionBoxState.min = bounds(min, -1000);
+      if (Array.isArray(max) && max.length >= 3) sectionBoxState.max = bounds(max, 1000);
       if (Number.isFinite(cutPoche)) sectionBoxState.cutPoche = cutPoche;
     },
     setOitEnabled,

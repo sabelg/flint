@@ -1183,6 +1183,9 @@ struct OnnxModel(Movable):
     # pooled device buffers (`dslot`); the host copy is filled only when a CPU op reads it.
     var keep_on_gpu: Bool
     var use_tensor_cores: Bool
+    # Models with precision-sensitive outputs can prohibit narrowing F32
+    # MatMul/Gemm operands on GPU. Native half inputs are unaffected.
+    var allow_f32_matmul_downcast: Bool
     var resident: Bool
     var dslot: List[Int]
     var dslot_dtype: List[Int]
@@ -1224,6 +1227,7 @@ struct OnnxModel(Movable):
         self.fuse_w = List[Int]()
         self.keep_on_gpu = True
         self.use_tensor_cores = False
+        self.allow_f32_matmul_downcast = True
         self.resident = False
         self.dslot = List[Int]()
         self.dslot_dtype = List[Int]()
@@ -2445,7 +2449,7 @@ struct OnnxModel(Movable):
                 self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, False, 0, 0, use_tc_c)
                 return out^
             var widx = self.gpu.value().weight(wid * 4, w.fptr(), kk, n, False)
-            var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
+            var use_tc = self.allow_f32_matmul_downcast and (self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16))
             if self.resident:
                 var pa = self._dev(xi)
                 var outd = self._dev_out(s^)
@@ -2564,7 +2568,7 @@ struct OnnxModel(Movable):
                 self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb, bias, bias_key, use_tc_c)
                 return out^
             var widx = self.gpu.value().weight(wid * 4 + (1 if tb else 0), w.fptr(), w.shape[0], w.shape[1], tb)
-            var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
+            var use_tc = self.allow_f32_matmul_downcast and (self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16))
             if self.resident:
                 var pa = self._dev(xi)
                 var outd = self._dev_out([m, n])

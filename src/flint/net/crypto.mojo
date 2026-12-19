@@ -206,7 +206,7 @@ def chacha20_xor_ptr(
 
 
 struct _Poly1305State:
-    """RFC 8439 Poly1305 incremental MAC using 5x26-bit limbs (zero 64-bit overflow)."""
+    """RFC 8439 Poly1305 AEAD MAC using 5x26-bit limbs (zero 64-bit overflow)."""
     var r0: UInt64
     var r1: UInt64
     var r2: UInt64
@@ -225,8 +225,6 @@ struct _Poly1305State:
     var pad1: UInt64
     var pad2: UInt64
     var pad3: UInt64
-    var buf: Array[UInt8, 16]
-    var buf_len: Int
 
     def __init__(out self, otk_block: Array[UInt8, 64]):
         # Load r[0..16] little-endian and clamp per RFC 8439 Section 2.5
@@ -296,35 +294,11 @@ struct _Poly1305State:
             | (UInt64(otk_block[30]) << 16)
             | (UInt64(otk_block[31]) << 24)
         )
-        self.buf = Array[UInt8, 16](fill=UInt8(0))
-        self.buf_len = 0
 
-    def _process_buf(mut self, hibit: UInt64):
-        var t0 = (
-            UInt64(self.buf[0])
-            | (UInt64(self.buf[1]) << 8)
-            | (UInt64(self.buf[2]) << 16)
-            | (UInt64(self.buf[3]) << 24)
-        )
-        var t1 = (
-            UInt64(self.buf[4])
-            | (UInt64(self.buf[5]) << 8)
-            | (UInt64(self.buf[6]) << 16)
-            | (UInt64(self.buf[7]) << 24)
-        )
-        var t2 = (
-            UInt64(self.buf[8])
-            | (UInt64(self.buf[9]) << 8)
-            | (UInt64(self.buf[10]) << 16)
-            | (UInt64(self.buf[11]) << 24)
-        )
-        var t3 = (
-            UInt64(self.buf[12])
-            | (UInt64(self.buf[13]) << 8)
-            | (UInt64(self.buf[14]) << 16)
-            | (UInt64(self.buf[15]) << 24)
-        )
-
+    @always_inline
+    def _block(mut self, t0: UInt64, t1: UInt64, t2: UInt64, t3: UInt64):
+        # AEAD pads both fields to full 16-byte blocks (RFC 8439 §2.8).
+        var hibit = UInt64(1) << 24
         var h0 = self.h0 + (t0 & UInt64(0x03FFFFFF))
         var h1 = self.h1 + (((t0 >> 26) | (t1 << 6)) & UInt64(0x03FFFFFF))
         var h2 = self.h2 + (((t1 >> 20) | (t2 << 12)) & UInt64(0x03FFFFFF))
@@ -392,41 +366,30 @@ struct _Poly1305State:
         self.h3 = h3
         self.h4 = h4
 
-    def update_ptr(mut self, data_ptr: Int, length: Int):
+    @always_inline
+    def _block_at(mut self, ptr: Int):
+        self._block(
+            UInt64(_load_u32_le_ptr(ptr, 0)), UInt64(_load_u32_le_ptr(ptr, 4)),
+            UInt64(_load_u32_le_ptr(ptr, 8)), UInt64(_load_u32_le_ptr(ptr, 12)),
+        )
+
+    def update_padded(mut self, data_ptr: Int, length: Int):
+        """Consume one AEAD field, zero-padding only its final partial block."""
         if length <= 0 or data_ptr == 0:
             return
-        var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
-        for i in range(length):
-            self.buf[self.buf_len] = src[unsafe_offset=i]
-            self.buf_len += 1
-            if self.buf_len == 16:
-                self._process_buf(UInt64(1) << 24)
-                self.buf_len = 0
+        var off = 0
+        while length - off >= 16:
+            self._block_at(data_ptr + off)
+            off += 16
+        if off < length:
+            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr + off)
+            var tail = Array[UInt64, 4](fill=UInt64(0))
+            for i in range(length - off):
+                tail[i >> 2] |= UInt64(src[unsafe_offset=i]) << UInt64((i & 3) * 8)
+            self._block(tail[0], tail[1], tail[2], tail[3])
 
-    def update_u64_le(mut self, v: UInt64):
-        for s in range(8):
-            self.buf[self.buf_len] = UInt8((v >> UInt64(s * 8)) & 0xFF)
-            self.buf_len += 1
-            if self.buf_len == 16:
-                self._process_buf(UInt64(1) << 24)
-                self.buf_len = 0
-
-    def pad16(mut self):
-        while self.buf_len != 0:
-            self.buf[self.buf_len] = 0
-            self.buf_len += 1
-            if self.buf_len == 16:
-                self._process_buf(UInt64(1) << 24)
-                self.buf_len = 0
-
-    def finish(mut self) -> Array[UInt8, 16]:
-        if self.buf_len > 0:
-            self.buf[self.buf_len] = 1
-            for i in range(self.buf_len + 1, 16):
-                self.buf[i] = 0
-            self._process_buf(UInt64(0))
-            self.buf_len = 0
-
+    def finish(mut self, aad_len: UInt64, ct_len: UInt64) -> Array[UInt8, 16]:
+        self._block(aad_len & 0xFFFFFFFF, aad_len >> 32, ct_len & 0xFFFFFFFF, ct_len >> 32)
         # Full carry chain
         var h0 = self.h0
         var h1 = self.h1
@@ -550,15 +513,9 @@ def aead_seal_raw(
         chacha20_xor_ptr(key, 1, n0, n1, n2, eff_pt_ptr, ct_len, ct_ptr)
 
     var mac = _Poly1305State(otk)
-    if aad_len > 0:
-        mac.update_ptr(eff_aad_ptr, aad_len)
-        mac.pad16()
-    if ct_len > 0:
-        mac.update_ptr(ct_ptr, ct_len)
-        mac.pad16()
-    mac.update_u64_le(UInt64(max(0, aad_len)))
-    mac.update_u64_le(UInt64(ct_len))
-    var tag = mac.finish()
+    mac.update_padded(eff_aad_ptr, aad_len)
+    mac.update_padded(ct_ptr, ct_len)
+    var tag = mac.finish(UInt64(max(0, aad_len)), UInt64(ct_len))
     var dst_tag = Pointer[UInt8, MutAnyOrigin](
         unsafe_from_address=ct_ptr + ct_len
     )
@@ -584,15 +541,9 @@ def aead_open_raw(
         return False
     var otk = chacha20_block(key, 0, n0, n1, n2)
     var mac = _Poly1305State(otk)
-    if aad_len > 0:
-        mac.update_ptr(aad_ptr, aad_len)
-        mac.pad16()
-    if ct_len > 0:
-        mac.update_ptr(ct_ptr, ct_len)
-        mac.pad16()
-    mac.update_u64_le(UInt64(max(0, aad_len)))
-    mac.update_u64_le(UInt64(ct_len))
-    var expected = mac.finish()
+    mac.update_padded(aad_ptr, aad_len)
+    mac.update_padded(ct_ptr, ct_len)
+    var expected = mac.finish(UInt64(max(0, aad_len)), UInt64(ct_len))
     if not poly1305_verify_tag(expected, tag_ptr):
         return False
 

@@ -1321,7 +1321,11 @@ def test_v14_aaa_ray_query_tlas_bc6h_ibl_surface_cache_gi_and_cornell_flip() rai
     ren.enable_rt_reflections = False
     ren.enable_rt_gi = True
     ren.sun_shadow_softness = Float32(0.0)  # the path-traced reference's sun is a point
-    # The Monte Carlo reference uses pixel-center primary rays and two diffuse bounces.
+    # The oracle traces one primary ray through each pixel centre. At native
+    # resolution zero history alone still runs FXAA on v37. Disable spatial
+    # reconstruction as well, retaining the two-bounce GI and SVGF resolve.
+    var saved_sharpness = ren.tsr_sharpness
+    ren.tsr_sharpness = Float32(0.0)
     ren.tsr_history_weight = Float32(0.0)
     ren.gi_bounces = 2
     ren.gi_rays_per_pixel = 48
@@ -1416,6 +1420,8 @@ def test_v14_aaa_ray_query_tlas_bc6h_ibl_surface_cache_gi_and_cornell_flip() rai
 
     # Compare against 256-spp Unbiased Monte-Carlo Path-Traced Cornell Box Ground Truth!
     var mc_px = _render_cornell_mc_reference(cw, ch, 256, c_sun_dir, c_sun_rad)
+    assert_equal(ren.tsr4_bypass_frames, 1, "Cornell reference requires pixel-centre primary samples")
+    ren.tsr_sharpness = saved_sharpness
     var cornell_flip = flip_mean(flip_error_map(vk_px, mc_px, cw, ch))
     assert_true(cornell_flip <= 0.065)
 

@@ -1359,6 +1359,25 @@ def test_pillar11_v11_core_render_cutover() raises:
     assert_true(g.find_compiled_pass("CinemaDisplayTonemap") >= 0, "v11: CinemaDisplayTonemap scheduled")
     assert_true(g.find_compiled_pass("DisplayTonemapUi") >= 0, "v11: DisplayTonemapUi scheduled")
 
+    # SVGF resolves to HDR in place. Both downstream consumers must read
+    # the previous pass's HDR version, never their own pending output.
+    var hdr_writer = -1
+    for name in [String("SvgfAndReblurDenoise"), String("SpecReblur"), String("KBufferOitAndGlassWater")]:
+        var pass_idx = g.find_compiled_pass(name)
+        assert_true(pass_idx >= 0)
+        var hdr_input = -1
+        var hdr_output = -1
+        for access in g.passes[pass_idx].accesses:
+            if access.resource_id == ids.hdr:
+                if access.write_version >= 0:
+                    hdr_output = access.write_version
+                else:
+                    hdr_input = access.read_version
+        assert_true(hdr_input >= 0 and hdr_output == hdr_input + 1, "missing in-place HDR resolve")
+        if hdr_writer >= 0:
+            assert_equal(hdr_input, hdr_writer, "stale HDR version in the lighting chain")
+        hdr_writer = hdr_output
+
     g.sync_resource_image_layout(ids.vis, LAYOUT_SHADER_READ_ONLY)
     assert_equal(g.get_resource_image_layout(ids.vis), LAYOUT_SHADER_READ_ONLY, "v11: RG tracks live image_layout")
     g.sync_resource_image_layout(ids.vis, LAYOUT_GENERAL)

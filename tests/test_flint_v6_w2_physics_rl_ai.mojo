@@ -205,7 +205,7 @@ from flint.physics.islands import (
     SolverIslandSlice,
     partition_solver_islands_into,
 )
-from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef
+from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef, JointRow
 from flint.physics.narrowphase import (
     ConvexHull,
     NarrowphaseScratch,
@@ -237,6 +237,9 @@ from flint.physics.plugin import (
 from flint.render.render_world import RenderPhysicsSyncPlugin, RenderWorld
 from flint.physics.rca_ccd import swept_hull_rca, swept_support_rca
 from flint.physics.shapes_v5 import HeightfieldCollider, SixDofMotorJoint
+from flint.physics.solver import (
+    ContactPoint, Manifold, SolverSettings, SolverWorkspace, ccd_cpus, solve_with_workspace,
+)
 from flint.physics.solver_bodies import SolverBodies
 from flint.physics.tires import PacejkaParams, PacejkaTire
 from flint.physics.vehicle import VehicleChassis
@@ -411,6 +414,80 @@ def _separated_joint_islands() raises -> PhysicsWorld:
         pw.six_dof_joints.append(j6)
 
     return pw^
+
+
+def test_independent_static_contact_batches() raises:
+    # Cover a narrow tail, a full SIMD batch, and both in one solve.
+    for count in [3, 8, 11]:
+        var settings = SolverSettings()
+        settings.force_serial = True
+        var joints = List[Joint]()
+        var rows = List[JointRow]()
+        var expected = List[Float32]()
+        for run in range(2):
+            var bodies = SolverBodies()
+            bodies.reset(count)
+            var manifolds = List[Manifold]()
+            for i in range(count):
+                bodies.px[i] = Float32(2 * i)
+                bodies.py[i] = 0.49
+                bodies.inv_mass[i] = 1
+                bodies.set_body_inertia(i, Vec3(0.3, 0.2, 0.4))
+                bodies.set_velocity(i, Vec3(0.6, -1 - Float32(i), 0.1), Vec3(0.2, 0.4, 0.1))
+                var m = Manifold(i, -1, False, 0, Vec3(0, 1, 0))
+                m.ia = i
+                m.ib = bodies.static_index
+                m.colour = 0
+                m.restitution = 0.3
+                for j in range(2):
+                    var x = bodies.px[i] + (Float32(j) - 0.5) * 0.4
+                    var point = ContactPoint(Vec3(x, 0, 0), 0.01, j)
+                    point.normal_impulse = 0.05
+                    m.points.append(point)
+                manifolds.append(m^)
+            var ws = SolverWorkspace()
+            # A no-op substep hook forces the general staged path for the reference.
+            var result = solve_with_workspace(
+                bodies, manifolds, joints, rows, settings, 1.0 / 60.0, 0, ccd_cpus(), ws,
+                has_substep_hook=(run == 0),
+            )
+            if run == 1:
+                assert_equal(result.batches, (count + 7) // 8)
+            var state = List[Float32]()
+            for i in range(count):
+                state.extend([bodies.vx[i], bodies.vy[i], bodies.vz[i], bodies.wx[i], bodies.wy[i], bodies.wz[i]])
+                for pt in manifolds[i].points:
+                    state.extend([pt.normal_impulse, pt.tangent_impulse.x, pt.tangent_impulse.z, pt.total_impulse])
+            if run == 0:
+                expected = state^
+            else:
+                assert_equal(len(state), len(expected))
+                for i in range(len(state)):
+                    assert_equal(state[i], expected[i])
+
+
+def test_coupled_support_friction() raises:
+    var art = FeatherstoneArticulation("two_supports")
+    _ = art.add_link(ArticulationLink(
+        "base", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(),
+        SpatialInertia.from_box(Float64(4.0), Vec3d(0.3, 0.3, 0.3)),
+    ))
+    art.q[4] = 0.3
+    art.qd[4] = -2.0
+    art.qd[5] = 0.25
+    var ws = FeatherstoneWorkspace()
+    ws.prepare_kinematics(art)
+    for side in [-1, 1]:
+        ws.add_contact(
+            0, -1, True, 0.0, Vec3d(Float64(side) * 0.2, 0.0, 0.0), Vec3d(0.0, 1.0, 0.0),
+            0.001, 0.8, 0.0, Vec3(), Vec3d(), 0.0, 0.0, 0.0,
+        )
+    assert_equal(ws.solve_contacts_delassus(art, 1.0 / 60.0, pgs_iters=16), 2)
+    # A tangential impulse changes slip at both supports. The response is reciprocal.
+    assert_true(abs(ws.delassus_t1t1[1]) > 1.0e-6)
+    assert_true(abs(ws.delassus_t1t1[1] - ws.delassus_t1t1[2]) < 1.0e-7)
+    assert_true(abs(art.qd[5]) < 0.25)
+    assert_equal(ws.step_ext[0].v.length_sq(), Float64(0.0), "No penalty force within contact slop")
 
 
 def test_pillar1_island_parallel_and_colored_joints() raises:
@@ -6060,6 +6137,8 @@ def test_r10_v33_ecs_rollback_arena_relations() raises:
 
 
 def main() raises:
+    test_independent_static_contact_batches()
+    test_coupled_support_friction()
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
     test_pillar2_featherstone_aba_rnea_and_xml()
@@ -6091,4 +6170,4 @@ def main() raises:
     test_pod3_v25_adversarial_regressions_w2()
     test_r6_v29_ecs_relations_snapshot_and_replay_bisect()
     test_r10_v33_ecs_rollback_arena_relations()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (31/31)")
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (33/33)")

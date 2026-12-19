@@ -559,6 +559,8 @@ def collide_capsule_box(
 # =========================================================================
 
 def get_box_axes(rot: Quat) -> Tuple[Vec3, Vec3, Vec3]:
+    if rot.x == 0 and rot.y == 0 and rot.z == 0 and rot.w == 1:
+        return (Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1))
     var u0 = rot.rotate(Vec3(1, 0, 0)).normalized()
     var u1 = rot.rotate(Vec3(0, 1, 0)).normalized()
     var u2 = rot.rotate(Vec3(0, 0, 1)).normalized()
@@ -770,9 +772,17 @@ def collide_box_box(
     body_b: Int = 1,
 ) -> ContactManifold:
     """Zero-allocation 15-axis SAT + stack Sutherland-Hodgman topological face clipping."""
+    return _collide_box_axes(
+        pos_a, get_box_axes(rot_a), half_a, pos_b, get_box_axes(rot_b), half_b, body_a, body_b,
+    )
+
+
+def _collide_box_axes(
+    pos_a: Vec3, a_axes: Tuple[Vec3, Vec3, Vec3], half_a: Vec3,
+    pos_b: Vec3, b_axes: Tuple[Vec3, Vec3, Vec3], half_b: Vec3,
+    body_a: Int, body_b: Int,
+) -> ContactManifold:
     var m = ContactManifold(body_a, body_b)
-    var a_axes = get_box_axes(rot_a)
-    var b_axes = get_box_axes(rot_b)
 
     var u0 = a_axes[0]; var u1 = a_axes[1]; var u2 = a_axes[2]
     var v0 = b_axes[0]; var v1 = b_axes[1]; var v2 = b_axes[2]

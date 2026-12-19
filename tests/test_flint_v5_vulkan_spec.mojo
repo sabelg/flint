@@ -3,7 +3,7 @@
 Verifies all Wave 1B fixes end-to-end (both CPU/SPIR-V structural checks and real Vulkan GPU execution):
   1. Scoped scratch `VulkanGpu.mark()` / `reset_to()` & `get_format_optimal_features()` non-clobbering.
   2. `bufferImageGranularity` query, linear-buffer vs optimal-image `VulkanMemBlock` slab separation,
-     alignment compliance, and empty 64 MiB slab eviction (retaining at most 1 warm slab per bucket).
+     alignment compliance, and empty slab eviction (retaining at most 1 warm slab per bucket).
   3. `descriptorBindingStorageImageUpdateAfterBind` feature query & gated `create_aaa_layouts` flags.
   4. SPIR-V barrier semantics `264` (`0x108 = AcquireRelease | WorkgroupMemory`), validator rejection of
      `CrossWorkgroupMemory` (`0x200`) on `OpControlBarrier` / `OpMemoryBarrier` in Vulkan Shader modules,
@@ -21,6 +21,7 @@ from flint.core.math import Vec3
 from flint.core.transform import Quat, trs
 from flint.platform.os import read_bytes
 from flint.platform.wayland import WaylandWindow
+from flint.render.sota_geometry_cull import SOTA_HIZ_HEADER_WORDS
 from flint.platform.vulkan import (
     ACCESS_HOST_READ,
     ACCESS_SHADER_WRITE,
@@ -35,6 +36,8 @@ from flint.platform.vulkan import (
     PIPELINE_HOST,
     PIPELINE_TRANSFER,
     VK_SUBALLOC_UNIT_BYTES,
+    VK_SUBALLOC_BLOCK_BYTES,
+    VK_SUBALLOC_DEDICATED_THRESHOLD,
     VkSpecConstant,
     VulkanGpu,
     _vk_block_ptr,
@@ -216,14 +219,20 @@ def test_slab_separation_granularity_and_eviction() raises:
     vk.destroy_buffer(lin_buf)
     vk.destroy_image(opt_img)
 
-    # Eviction test: allocate 4 x 24 MiB device-local buffers (96 MiB > 64 MiB -> >= 2 slabs in same bucket),
-    # then destroy all 4 and verify excess empty slabs are freed (at most 1 warm slab retained per bucket)!
-    var b0 = vk.create_buffer_device_local(24 * 1024 * 1024, usage=BUFFER_USAGE, bda=False)
-    var b1 = vk.create_buffer_device_local(24 * 1024 * 1024, usage=BUFFER_USAGE, bda=False)
-    var b2 = vk.create_buffer_device_local(24 * 1024 * 1024, usage=BUFFER_USAGE, bda=False)
-    var b3 = vk.create_buffer_device_local(24 * 1024 * 1024, usage=BUFFER_USAGE, bda=False)
+    # Use allocations that fit a slab and exceed its capacity in aggregate.
+    # Larger requests use dedicated memory and never exercise eviction.
+    comptime chunk = VK_SUBALLOC_BLOCK_BYTES * 3 // 8
+    comptime assert chunk <= VK_SUBALLOC_DEDICATED_THRESHOLD
+    var baseline_blocks = vk.suballoc_block_count()
+    var b0 = vk.create_buffer_device_local(chunk, usage=BUFFER_USAGE, bda=False)
+    var b1 = vk.create_buffer_device_local(chunk, usage=BUFFER_USAGE, bda=False)
+    var b2 = vk.create_buffer_device_local(chunk, usage=BUFFER_USAGE, bda=False)
+    var b3 = vk.create_buffer_device_local(chunk, usage=BUFFER_USAGE, bda=False)
     var peak_blocks = vk.suballoc_block_count()
-    assert_true(peak_blocks >= 2, "4 x 24 MiB allocations should span >= 2 slabs")
+    assert_true(b0.vk_suballoc_block >= 0 and b1.vk_suballoc_block >= 0
+                and b2.vk_suballoc_block >= 0 and b3.vk_suballoc_block >= 0,
+                "eviction probe must exercise suballocated buffers")
+    assert_true(peak_blocks > baseline_blocks, "four buffers must grow the linear slab pool")
 
     vk.destroy_buffer(b0)
     vk.destroy_buffer(b1)
@@ -432,7 +441,20 @@ def test_multiframe_allocation_and_rss_stability() raises:
     mb.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.2, 1.2, 1.2), bevel=0.03)
     var mesh_e = ren.add_mesh(mb^.finish(), m_id, build_lods=False)
     assert_true(mesh_e.mesh_id >= 0)
-    assert_equal(len(ren.hiz_mip_views), ren.hiz_mip_levels, "Direct per-mip Hi-Z storage views created")
+    # V37 stores the pyramid in a single buffer. Only the legacy descriptor
+    # needs a 1x1 image. Check the entire live allocation before the soak.
+    assert_equal(len(ren.hiz_mip_views), 1)
+    assert_true(ren.hiz_mip_views[0] != 0 and ren.hiz_img.width == 1 and ren.hiz_img.height == 1)
+    assert_true(ren.sota_geom.active and ren.sota_geom.buf_hiz.vk_buffer != 0)
+    assert_equal(ren.sota_geom.hiz_levels, 8)
+    var offset_words = SOTA_HIZ_HEADER_WORDS
+    for level in range(8):
+        var side = 128 >> level
+        assert_equal(ren.sota_geom.hiz_w[level], side)
+        assert_equal(ren.sota_geom.hiz_h[level], side)
+        assert_equal(ren.sota_geom.hiz_off[level], offset_words)
+        offset_words += side * side
+    assert_true(ren.sota_geom.buf_hiz.size >= offset_words * 4, "Hi-Z buffer must fit all eight levels")
     assert_true(ren.prewarm_pso_cache(include_optional=False) >= 8, "prewarm_pso_cache warms core lazy pipelines")
 
     # Warmup 8 frames so lazy PSOs, VSM pages, and staging ring stabilize

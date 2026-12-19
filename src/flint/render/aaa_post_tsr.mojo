@@ -3455,7 +3455,7 @@ comptime TSR4_POST_NORMAL_NY_OFFSET: Int = 5
 
 
 def aaa_tsr_v4_pack_inputs_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
-    """Packs render-res `b_hdr` + `b_post` velocity + `b_oit` true reactive mask into hardware-bilinear
+    """Packs render-res `b_hdr` color, depth and velocity plus the `b_oit` reactive mask into hardware-bilinear
     `VkImage`s (`img_out` = `cur_color_img` `B10G11R11`/`RGBA16F`, `img_lock` = `cur_meta_img` `RGBA16F`)
     and stages immutable render-res `(oct_nx, oct_ny)` into `b_post[pb + 4..5]` on the unified `BIND_TSR4_*`
     layout (`TSR4_STORAGE_COUNT = 3`, #007).
@@ -3492,8 +3492,10 @@ def aaa_tsr_v4_pack_inputs_shader(use_r11g11b10: Bool = True) -> List[UInt32]:
     var oct_ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
 
     var pb = s.iadd(vel_base, s.imul(pix, s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))))
-    var vx = s.load_float(b_post, s.iadd(pb, s.uint(6)))
-    var vy = s.load_float(b_post, s.iadd(pb, s.uint(7)))
+    # Match the fused native-resolution pass. Non-demodulated shading no
+    # longer duplicates velocity into the GI scratch buffer.
+    var vx = s.load_float(b_hdr, s.iadd(hb, s.uint(4)))
+    var vy = s.load_float(b_hdr, s.iadd(hb, s.uint(5)))
 
     # Stage immutable render-res octahedral normals into `b_post[pb + 4..5]` before resolve overwrites `b_hdr` (#007)
     s.store_float(b_post, s.iadd(pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))), oct_nx)

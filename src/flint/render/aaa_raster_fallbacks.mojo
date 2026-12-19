@@ -27,7 +27,8 @@ without ray query), and the blended pass only touches materials flagged for blen
 `BIND_AAA_HISTORY` layout past the RT shadow regions (`raster_fallback_base_offset(max_pix)`, 64-word aligned):
   `[+0]`             GTAO raw visibility, 1 float / pixel
   `[+max_pix]`       SSR result, 5 floats / pixel `(dr, dg, db, weight, roughness)`
-  `[+max_pix * 6]`   blended-mesh accumulation copied from the RGBA16F target, 2 words / pixel (f16x4)
+  `[+max_pix * 6]`   blended-mesh accumulation copied from the RGBA16F target, 2 words / pixel (f16x4).
+                    Without GTAO or SSR the renderer instead reserves a compact region at the history tail.
   `[+max_pix * 8]`   SSR depth pyramid: a 64-word table `(offset, w | h << 16)` per level, then the levels
 """
 from std.math import cos, max, min, sin, sqrt, tan
@@ -1562,6 +1563,7 @@ struct AaaRasterFallbacks(Movable):
         max_pix: Int,
         w: Int,
         h: Int,
+        accum_offset_words: Int = -1,
     ):
         self.last_blend_draws = 0
         # NOTE: Retired blend images are drained strictly ONCE per completed frame fence in
@@ -1569,6 +1571,9 @@ struct AaaRasterFallbacks(Movable):
         # double-drain / multi-viewport GPU UAF!).
         var n = len(self.frame_blend_draws)
         if n == 0 or depth_img.image == 0:
+            return
+        var accum = accum_offset_words if accum_offset_words >= 0 else blend_accum_offset(max_pix)
+        if (accum + 2 * w * h) * 4 > hist.size:
             return
         if self.pipe_blend_gfx == 0:
             self.pipe_blend_gfx = vk.create_graphics_pipeline(
@@ -1623,12 +1628,12 @@ struct AaaRasterFallbacks(Movable):
             slot, self.blend_img, LAYOUT_TRANSFER_SRC, PIPELINE_COLOR_ATTACHMENT_OUTPUT, ACCESS_COLOR_ATTACHMENT_WRITE, PIPELINE_TRANSFER, ACCESS_TRANSFER_READ
         )
         vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE))
-        vk.copy_image_to_buffer(slot, self.blend_img, hist, w, h, dst_offset=blend_accum_offset(max_pix) * 4)
+        vk.copy_image_to_buffer(slot, self.blend_img, hist, w, h, dst_offset=accum * 4)
         vk.memory_barrier2(slot, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         var push_c = List[UInt32](length=16, fill=0)
         push_c[0] = UInt32(w)
         push_c[1] = UInt32(h)
-        push_c[2] = UInt32(blend_accum_offset(max_pix))
+        push_c[2] = UInt32(accum)
         vk.dispatch_aaa(slot, self.pipe_blend_composite, pipe_layout, desc_set, push_c, (w + 7) // 8, (h + 7) // 8)
         vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         self.last_blend_draws = n
