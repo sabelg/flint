@@ -36,6 +36,7 @@ from flint_bim_revit_pro import (
     RevitProState,
     revit_build_sloped_roof,
 )
+from flint_bim_v100_core import V100CoreState
 
 comptime PI: Float32 = 3.14159265
 comptime TWO_PI: Float32 = 6.28318531
@@ -1900,3 +1901,148 @@ def flint_bim_pro_solve_rebar(
 ) abi("C") -> Float32:
     ref pro = Pointer[RevitProState, MutAnyOrigin](unsafe_from_address=pro_ptr)[unsafe_offset=0]
     return pro.revit_solve_rebar_cage(elem_cls, dx, dy, dz, fck_mpa, fy_mpa, axial_kn)
+
+
+# ----------------------------------------------------------------------
+# v21-v100 Exports: Eight-Era Pure-Mojo Compute Kernels (V100CoreState)
+# ----------------------------------------------------------------------
+@export("flint_bim_v100_state_size")
+def flint_bim_v100_state_size() abi("C") -> Int32:
+    return Int32(size_of[V100CoreState]())
+
+
+@export("flint_bim_v100_init")
+def flint_bim_v100_init(v100_ptr: Int) abi("C") -> Int32:
+    if v100_ptr == 0:
+        return Int32(0)
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    v.init()
+    return Int32(1)
+
+
+@export("flint_bim_v100_out_ptr")
+def flint_bim_v100_out_ptr(v100_ptr: Int) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return Int32(Int(v.out_f32.unsafe_ptr()))
+
+
+@export("flint_bim_v100_topo_ptr")
+def flint_bim_v100_topo_ptr(v100_ptr: Int) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return Int32(Int(v.topo_grid.unsafe_ptr()))
+
+
+@export("flint_bim_v100_energy_ptr")
+def flint_bim_v100_energy_ptr(v100_ptr: Int) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return Int32(Int(v.energy_monthly.unsafe_ptr()))
+
+
+@export("flint_bim_v100_microgrid_ptr")
+def flint_bim_v100_microgrid_ptr(v100_ptr: Int) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return Int32(Int(v.microgrid_24h.unsafe_ptr()))
+
+
+@export("flint_bim_v100_mchist_ptr")
+def flint_bim_v100_mchist_ptr(v100_ptr: Int) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return Int32(Int(v.mc_hist.unsafe_ptr()))
+
+
+@export("flint_bim_v100_solve_civil")
+def flint_bim_v100_solve_civil(
+    v100_ptr: Int, len_m: Float32, curve_rad_m: Float32, grade_pct: Float32,
+    catchment_ha: Float32, rain_mm_hr: Float32, soil_phi_deg: Float32, soil_c_kpa: Float32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_civil(len_m, curve_rad_m, grade_pct, catchment_ha, rain_mm_hr, soil_phi_deg, soil_c_kpa)
+
+
+@export("flint_bim_v100_build_bridge")
+def flint_bim_v100_build_bridge(
+    state_ptr: Int, v100_ptr: Int, span_m: Float32, deck_w: Float32, arch_h: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    st.mesh_vert_count = 0
+    st.mesh_idx_count = 0
+    var vc = st.mesh_vert_count
+    var ic = st.mesh_idx_count
+    _ = v.v100_build_bridge_mesh(
+        span_m, deck_w, arch_h,
+        st.mesh_pos.unsafe_ptr(), st.mesh_norm.unsafe_ptr(),
+        st.mesh_uv.unsafe_ptr(), st.mesh_idx.unsafe_ptr(),
+        vc, ic, Int32(MESH_MAX_VERTS), Int32(MESH_MAX_INDICES),
+    )
+    st.mesh_vert_count = vc
+    st.mesh_idx_count = ic
+    return vc
+
+
+@export("flint_bim_v100_solve_wind_seismic")
+def flint_bim_v100_solve_wind_seismic(
+    v100_ptr: Int, bldg_h: Float32, bldg_w: Float32, bldg_d: Float32,
+    wind_ms: Float32, sds_g: Float32, sd1_g: Float32, damping: Float32, base_iso: Int32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_wind_seismic(bldg_h, bldg_w, bldg_d, wind_ms, sds_g, sd1_g, damping, base_iso)
+
+
+@export("flint_bim_v100_solve_energy_8760")
+def flint_bim_v100_solve_energy_8760(
+    v100_ptr: Int, area_m2: Float32, u_wall: Float32, wwr: Float32,
+    pv_kw: Float32, bess_kwh: Float32, lat_deg: Float32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_energy_8760(area_m2, u_wall, wwr, pv_kw, bess_kwh, lat_deg)
+
+
+@export("flint_bim_v100_solve_simp")
+def flint_bim_v100_solve_simp(
+    v100_ptr: Int, vol_frac: Float32, iters: Int32, t_in: Float32, rh_in: Float32, t_out: Float32, r_val: Float32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_simp_topo(vol_frac, iters, t_in, rh_in, t_out, r_val)
+
+
+@export("flint_bim_v100_solve_mc")
+def flint_bim_v100_solve_mc(
+    v100_ptr: Int, base_cost: Float32, base_weeks: Float32,
+    s_steel: Float32, s_labor: Float32, s_weather: Float32, seed: Int32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_monte_carlo(base_cost, base_weeks, s_steel, s_labor, s_weather, seed)
+
+
+@export("flint_bim_v100_solve_microgrid")
+def flint_bim_v100_solve_microgrid(
+    v100_ptr: Int, peak_kw: Float32, pv_kw: Float32, bess_kwh: Float32,
+    v2b_evs: Int32, tariff: Float32, demand_chg: Float32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_microgrid_24h(peak_kw, pv_kw, bess_kwh, v2b_evs, tariff, demand_chg)
+
+
+@export("flint_bim_v100_bench_octree")
+def flint_bim_v100_bench_octree(
+    v100_ptr: Int, qx0: Float32, qy0: Float32, qz0: Float32, qx1: Float32, qy1: Float32, qz1: Float32,
+) abi("C") -> Int32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_bench_octree_1m(qx0, qy0, qz0, qx1, qy1, qz1)
+
+
+@export("flint_bim_v100_solve_extreme_dc")
+def flint_bim_v100_solve_extreme_dc(
+    v100_ptr: Int, mode: Int32, p0: Float32, p1: Float32, p2: Float32, p3: Float32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_extreme_dc(mode, p0, p1, p2, p3)
+
+
+@export("flint_bim_v100_solve_qubo")
+def flint_bim_v100_solve_qubo(
+    v100_ptr: Int, lam: Float32, lf: Float32, max_drift: Float32, seed: Int32,
+) abi("C") -> Float32:
+    ref v = Pointer[V100CoreState, MutAnyOrigin](unsafe_from_address=v100_ptr)[unsafe_offset=0]
+    return v.v100_solve_qubo_opt(lam, lf, max_drift, seed)

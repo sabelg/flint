@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Flint BIM Studio v20.0 · Full Revit-Class Pure-Mojo WASM + WebGPU OpenBIM Platform</title>
+  <title>Flint BIM Studio v100.0 · Eight-Era Pure-Mojo WASM + WebGPU Planetary OpenBIM</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <meta name="theme-color" content="#0b0f17" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d121a'/%3E%3Cpath d='M7 22V10l9-4 9 4v12l-9 4-9-4z' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M16 6v20M7 10l9 4 9-4' stroke='%23f59e0b' stroke-width='1.5' fill='none'/%3E%3C/svg%3E" />
@@ -237,8 +237,8 @@
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark">BIM</div>
-        <div class="brand-title">Flint BIM v20</div>
-        <div class="telemetry" id="telemetry-pill"><b>FLINT v20</b> · Loading…</div>
+        <div class="brand-title">Flint BIM v100</div>
+        <div class="telemetry" id="telemetry-pill"><b>FLINT v100</b> · Loading…</div>
       </div>
 
       <div class="tool-group">
@@ -275,6 +275,7 @@
         <button class="btn green" id="btn-2d-sheet" title="6-Sheet Exact 2D HLR Construction Docs (PDF + SVG + R2000 DXF)">📄 Sheets</button>
         <button class="btn" id="btn-xr" title="WebXR Vision Pro / Quest 3 Spatial Construction & QR Handoff">🥽 XR</button>
         <button class="btn" id="btn-ai-hub" title="Open Industry Benchmarks & Signed MCP4IFC Autonomous AI">🤖 AI/Bench</button>
+        <button class="btn green" id="btn-v100-hub-top" title="Run Grand 80-Version Certification Suite (v21 → v100)">🏆 v100</button>
         <button class="btn primary" id="btn-import" title="Import .ifc / .ifcx / .flbim / .dxf / .ids / .splat (Zero server upload!)">⬆ Import</button>
         <input type="file" id="file-input" accept=".ifc,.ifcx,.flbim,.json,.dxf,.ids,.xml,.splat" style="display:none" />
         <button class="btn primary" id="btn-export-ifc-step" title="Export Standards-Compliant ISO 10303-21 STEP .ifc (Opens in Revit / ArchiCAD / Bonsai!)">↓ .IFC</button>
@@ -290,6 +291,7 @@
         <button class="tab active" data-tab="author">Author</button>
         <button class="tab" data-tab="pro">Pro v7-14</button>
         <button class="tab" data-tab="ent">Ent v15-20</button>
+        <button class="tab" data-tab="v100">v21-100</button>
         <button class="tab" data-tab="tree">Model</button>
         <button class="tab" data-tab="clashes">Clash <span class="badge" id="clash-badge">0</span></button>
         <button class="tab" data-tab="ids">IDS <span class="badge ok" id="ids-badge">0%</span></button>
@@ -297,6 +299,63 @@
         <button class="tab" data-tab="sim">Physics</button>
         <button class="tab" data-tab="twin">Twin/Git</button>
         <button class="tab" data-tab="docs">Docs/AI</button>
+      </div>
+
+      <!-- Tab v21-100: Eight-Era Planetary AEC Command Hub (Eras III through X) -->
+      <div class="panel-body" id="tab-v100" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">Era III (v21-v30) · Civil 3D &amp; IFC4.3 Infra</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v22-bridge" style="flex:1;justify-content:center">🌉 3D Bridge</button>
+            <button class="btn" id="btn-v21-align" style="flex:1;justify-content:center">🛣 Align/Flood</button>
+            <button class="btn green" id="btn-v30-gml">↓ CityGML</button>
+          </div>
+          <div id="era3-readout" class="sim-readout" style="color:var(--muted)">Mojo clothoid, box-girder bridge, hydrology &amp; piles.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Era IV (v31-v40) · Deep Physics &amp; SIMP</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v31-wind" style="flex:1;justify-content:center">💨 CFD &amp; Seismic</button>
+            <button class="btn green" id="btn-v33-energy" style="flex:1;justify-content:center">⚡ 8760h + SIMP</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Era V-VI (v41-v60) · DfMA/CAM &amp; Finance/ESG</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v41-dfma" style="flex:1;justify-content:center">🏭 G-Code/Nest/Crane</button>
+            <button class="btn primary" id="btn-v51-fin" style="flex:1;justify-content:center">💹 IRR/LEED/MC</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Era VII-VIII (v61-v80) · Swarm AI &amp; City Twin</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v62-swarm" style="flex:1;justify-content:center">🤖 5-Agent + A* MEP</button>
+            <button class="btn green" id="btn-v71-city" style="flex:1;justify-content:center">🔋 V2B &amp; CRREM</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Era IX (v81-v90) · Sovereign Crypto, GLB/STL &amp; 1M</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v81-merkle" style="flex:1;justify-content:center">🔐 Merkle + 1M</button>
+            <button class="btn green" id="btn-v84-glb">↓ .GLB</button>
+            <button class="btn" id="btn-v83-stl">↓ .STL</button>
+          </div>
+          <div id="era9-readout" class="sim-readout" style="color:var(--muted)">SHA-256 Merkle tree, glTF 2.0, watertight STL &amp; 1M Octree.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Era X (v91-v100) · Lunar, AI DC, QUBO &amp; Grand Cert</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v92-lunar" style="flex:1;justify-content:center">🌙 3D Lunar Dome</button>
+            <button class="btn" id="btn-v93-aidc" style="flex:1;justify-content:center">🖥 AI-DC &amp; QUBO</button>
+          </div>
+          <div id="era10-readout" class="sim-readout" style="color:var(--muted)">0.165g pressurized habitat, 120kW/rack AI DC &amp; QUBO SA.</div>
+          <button class="btn green" id="btn-v100-cert" style="justify-content:center;font-weight:700">🏆 Run Grand v21 → v100 Certification (80/80)</button>
+        </div>
       </div>
 
       <!-- Tab Pro (v7-v14): Compound Walls, Sloped Roofs, Stairs, Toposolid, Families, Dynamo, MEP/Panel, Rebar, EQ/Details, Phasing -->
@@ -812,32 +871,37 @@
 
     <div id="stream-overlay">
       <div class="brand-mark" style="width:42px;height:42px;font-size:16px">BIM</div>
-      <div style="font-size:18px;font-weight:700">Flint BIM Studio v20.0</div>
+      <div style="font-size:18px;font-weight:700">Flint BIM Studio v100.0</div>
       <div class="stream-bar"><div class="stream-fill" id="stream-fill"></div></div>
       <div id="stream-lbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Streaming Pure-Mojo WASM…</div>
     </div>
   </div>
 
-  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v20.0 Revit-Class + Enterprise OpenBIM Platform -->
-  <script src="/tools/sketch_wasm_math.js?v=20.0"></script>
-  <script src="/tools/sketch_stream.js?v=20.0"></script>
-  <script src="/tools/sketch_meshlets.js?v=20.0"></script>
-  <script src="/tools/sketch_megabuffer.js?v=20.0"></script>
-  <script src="/tools/sketch_visbuffer.js?v=20.0"></script>
-  <script src="/tools/sketch_webgpu.js?v=20.0"></script>
-  <script src="./bim_io.js?v=20.0"></script>
-  <script src="./bim_ids_cad.js?v=20.0"></script>
-  <script src="./bim_gpu_compute.js?v=20.0"></script>
-  <script src="./bim_twin_collab.js?v=20.0"></script>
-  <script src="./bim_sheets_hlr.js?v=20.0"></script>
-  <script src="./bim_agent_bench.js?v=20.0"></script>
-  <script src="./bim_author_revit.js?v=20.0"></script>
-  <script src="./bim_revit_arch_dynamo.js?v=20.0"></script>
-  <script src="./bim_mep_draft_phase.js?v=20.0"></script>
-  <script src="./bim_enterprise_field.js?v=20.0"></script>
-  <script src="./bim_copilot_v20.js?v=20.0"></script>
-  <script src="./bim_v20_studio.js?v=20.2"></script>
-  <script src="./bim_v5_app.js?v=20.0"></script>
+  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v100.0 Eight-Era Planetary OpenBIM Platform -->
+  <script src="/tools/sketch_wasm_math.js?v=100.0"></script>
+  <script src="/tools/sketch_stream.js?v=100.0"></script>
+  <script src="/tools/sketch_meshlets.js?v=100.0"></script>
+  <script src="/tools/sketch_megabuffer.js?v=100.0"></script>
+  <script src="/tools/sketch_visbuffer.js?v=100.0"></script>
+  <script src="/tools/sketch_webgpu.js?v=100.0"></script>
+  <script src="./bim_io.js?v=100.0"></script>
+  <script src="./bim_ids_cad.js?v=100.0"></script>
+  <script src="./bim_gpu_compute.js?v=100.0"></script>
+  <script src="./bim_twin_collab.js?v=100.0"></script>
+  <script src="./bim_sheets_hlr.js?v=100.0"></script>
+  <script src="./bim_agent_bench.js?v=100.0"></script>
+  <script src="./bim_author_revit.js?v=100.0"></script>
+  <script src="./bim_revit_arch_dynamo.js?v=100.0"></script>
+  <script src="./bim_mep_draft_phase.js?v=100.0"></script>
+  <script src="./bim_enterprise_field.js?v=100.0"></script>
+  <script src="./bim_copilot_v20.js?v=100.0"></script>
+  <script src="./bim_v20_studio.js?v=100.0"></script>
+  <script src="./bim_civil_physics_v40.js?v=100.0"></script>
+  <script src="./bim_dfma_finance_v60.js?v=100.0"></script>
+  <script src="./bim_ai_city_v80.js?v=100.0"></script>
+  <script src="./bim_sovereign_v100.js?v=100.0"></script>
+  <script src="./bim_v100_hub.js?v=100.0"></script>
+  <script src="./bim_v5_app.js?v=100.0"></script>
 
   <script type="module">
     const { IFC_CLASSES, DISCIPLINES, STOREYS, makeGlobalId, parseIfcStepText, parseIfcxJsonText, parseDxfText, exportQtoCsv, exportIfcxJson, exportBcfJson } = globalThis.FlintBimIO;
@@ -913,30 +977,32 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         },
       });
 
-      let W = null, mem = null, statePtr = 0, simPtr = 0, proPtr = 0, wasmKb = 137, renderer = null;
+      let W = null, mem = null, statePtr = 0, simPtr = 0, proPtr = 0, v100Ptr = 0, wasmKb = 183, renderer = null;
       stream.add({
         id: "wasm",
-        label: "Streaming Pure-Mojo BIM v20.0 WASM (77 Exports)…",
+        label: "Streaming Pure-Mojo BIM v100.0 WASM (94 Exports)…",
         priority: 0,
         weight: 3,
         run: async () => {
-          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=20.0", {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=100.0", {
             env: globalThis.flintWasmMathImports(),
           });
-          wasmKb = Math.round((loaded.byteLength || 140000) / 1024);
+          wasmKb = Math.round((loaded.byteLength || 187400) / 1024);
           W = loaded.instance.exports;
           mem = W.memory;
           const hb = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
           statePtr = ((hb + 63) & ~63) >>> 0;
           simPtr = ((statePtr + (W.flint_bim_state_size() >>> 0) + 63) & ~63) >>> 0;
           proPtr = ((simPtr + (W.flint_bim_sim_state_size() >>> 0) + 63) & ~63) >>> 0;
-          const need = proPtr + (W.flint_bim_pro_state_size() >>> 0) + 65536;
+          v100Ptr = ((proPtr + (W.flint_bim_pro_state_size() >>> 0) + 63) & ~63) >>> 0;
+          const need = v100Ptr + (W.flint_bim_v100_state_size() >>> 0) + 65536;
           if (mem.buffer.byteLength < need) {
             mem.grow(Math.ceil((need - mem.buffer.byteLength) / 65536));
           }
           W.flint_bim_init(statePtr);
           W.flint_bim_sim_init(simPtr);
           W.flint_bim_pro_init(proPtr);
+          W.flint_bim_v100_init(v100Ptr);
           return true;
         },
       });
@@ -1312,7 +1378,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       function setActiveTab(name) {
         activeTabName = name;
         document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-        ["author", "pro", "ent", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
+        ["author", "pro", "ent", "v100", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
           const el = document.getElementById(`tab-${k}`);
           if (el) el.style.display = k === name ? "flex" : "none";
         });
@@ -1877,6 +1943,16 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         });
       }
 
+      let v100 = null;
+      if (globalThis.FlintBimV100Hub) {
+        v100 = globalThis.FlintBimV100Hub.attach({
+          W, mem, statePtr, v100Ptr, renderer,
+          getElements: () => elements,
+          getModelName: () => modelName,
+          downloadFile,
+        });
+      }
+
       // MCP4IFC-Aligned Agentic BIM Tool Surface + Telemetry API!
       const mcpTools = {
         ...(globalThis.__FLINT_BIM_MCP__ || {}),
@@ -1904,6 +1980,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         ...mcpTools,
         v5,
         v20,
+        v100,
         setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
         setActiveTab,
         getTelemetry: () => {
@@ -1911,7 +1988,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const v5t = v5?.getV5Telemetry?.() || {};
           return {
             ...v5t,
-            engine: renderer ? "Flint-v20.0-Mojo-WASM+WebGPU-BIM" : "Flint-v20.0-Mojo-WASM+Canvas2D-BIM",
+            engine: renderer ? "Flint-v100.0-Mojo-WASM+WebGPU-BIM" : "Flint-v100.0-Mojo-WASM+Canvas2D-BIM",
             wasmKb, loadMs, elements: elements.length + stressCount, stressInstanced: stressCount,
             totalTris, clashes: clashes.length, idsScorePct: idsAudit.scorePct,
             carbonTons: +(elements.reduce((a, e) => a + e.carbonKg, 0) / 1000).toFixed(1),
@@ -2017,6 +2094,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
 
           if (v5) v5.stepAndBuildOverlay(dt, draws, geometry, elements.length + 2);
           if (v20) v20.append3DOverlays(draws, geometry, elements.length + 4);
+          if (v100) v100.append3DOverlays(draws, geometry, elements.length + 8);
 
           // Optional 10K-100K Element GPU Instanced Scale Stress Batch (1 single draw call!)
           if (stressCount > 0 && stressMatrices) {
@@ -2058,7 +2136,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const st = renderer?.getStats?.() || {};
           const gpuTxt = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : (renderer ? `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU` : "CANVAS2D");
           const totEl = elements.filter((e) => e.phase < 900).length + stressCount;
-          telemetryPill.innerHTML = `<b>FLINT v20</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
+          telemetryPill.innerHTML = `<b>FLINT v100</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
         }
         frameCount++;
         requestAnimationFrame(tick);

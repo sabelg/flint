@@ -92,6 +92,23 @@ BIM_EXPORTS = (
     "flint_bim_pro_solve_mep",
     "flint_bim_pro_solve_elec",
     "flint_bim_pro_solve_rebar",
+    "flint_bim_v100_state_size",
+    "flint_bim_v100_init",
+    "flint_bim_v100_out_ptr",
+    "flint_bim_v100_topo_ptr",
+    "flint_bim_v100_energy_ptr",
+    "flint_bim_v100_microgrid_ptr",
+    "flint_bim_v100_mchist_ptr",
+    "flint_bim_v100_solve_civil",
+    "flint_bim_v100_build_bridge",
+    "flint_bim_v100_solve_wind_seismic",
+    "flint_bim_v100_solve_energy_8760",
+    "flint_bim_v100_solve_simp",
+    "flint_bim_v100_solve_mc",
+    "flint_bim_v100_solve_microgrid",
+    "flint_bim_v100_bench_octree",
+    "flint_bim_v100_solve_extreme_dc",
+    "flint_bim_v100_solve_qubo",
 )
 
 
