@@ -1140,7 +1140,7 @@
       const grBox = document.getElementById("datum-grids-list");
       const grids = authorState.datumMgr.getGrids();
       if (grBox && grids) {
-        grBox.innerHTML = (grids.x || []).map((g, i) =>
+        grBox.innerHTML = (grids.xGrids || []).map((g, i) =>
           `<div style="display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:9.5px;padding:2px 4px;background:rgba(255,255,255,0.03);border-radius:4px">` +
           `<span>Grid ${g.name}: <b style="color:var(--amber)">X=${g.pos.toFixed(1)}m</b></span>` +
           `<div style="display:flex;gap:2px"><button class="btn" data-gr-shift="0:${i}:-1.0" style="padding:1px 5px;font-size:9px">-1m</button><button class="btn" data-gr-shift="0:${i}:1.0" style="padding:1px 5px;font-size:9px">+1m</button></div></div>`
@@ -1156,7 +1156,7 @@
 
     function shiftDatumLevel(levelIdx, deltaY) {
       if (!authorState.datumMgr) return 0;
-      const levels = authorState.datumMgr.getLevels();
+      const levels = authorState.datumMgr.levels || [];
       const lv = levels[levelIdx];
       if (!lv) return 0;
       const oldY = lv.elevation;
@@ -1171,8 +1171,8 @@
 
     function shiftDatumGrid(axis, gridIdx, delta) {
       if (!authorState.datumMgr) return 0;
-      const list = axis === 0 ? authorState.datumMgr.getGrids().x : authorState.datumMgr.getGrids().z;
-      const g = list[gridIdx];
+      const list = axis === 0 ? authorState.datumMgr.xGrids : authorState.datumMgr.zGrids;
+      const g = list?.[gridIdx];
       if (!g) return 0;
       const oldPos = g.pos;
       const newPos = +(oldPos + delta).toFixed(2);
@@ -1404,20 +1404,24 @@
       const patch = { fire: fVal };
       if ("thickness" in t) patch.thickness = wVal; else if ("width" in t) patch.width = wVal; else if ("radius" in t) patch.radius = wVal;
       if ("height" in t) patch.height = hVal; else if ("depth" in t) patch.depth = hVal;
-      const updated = authorState.familyMgr.updateTypeParams(t.typeId, patch, {
-        elements: getElements(),
-        onElementBoundsChanged: (idx, min, max) => {
-          W.flint_bim_author_set_bounds(statePtr, idx, min[0], min[1], min[2], max[0], max[1], max[2]);
-        },
-        onElementFireChanged: (idx, fire) => W.flint_bim_set_fire(statePtr, idx, fire),
-        onWallOpeningChanged: (wallIdx, openings) => {
-          const prev = authorState.extrasMap.get(wallIdx) || {};
-          authorState.extrasMap.set(wallIdx, { ...prev, openings });
-        },
-      });
+      const elems = getElements();
+      const updated = authorState.familyMgr.updateTypeParams(t.typeId, patch, { elements: elems });
+      for (const idx of (updated?.affectedIndices || [])) {
+        const el = elems[idx];
+        if (!el) continue;
+        W.flint_bim_author_set_bounds(statePtr, idx, el.min[0], el.min[1], el.min[2], el.max[0], el.max[1], el.max[2]);
+        W.flint_bim_set_fire(statePtr, idx, el.fire ?? fVal);
+      }
+      for (const wIdx of (updated?.hostWallIndices || [])) {
+        const wEl = elems[wIdx];
+        if (wEl?.openings) {
+          const prev = authorState.extrasMap.get(wIdx) || {};
+          authorState.extrasMap.set(wIdx, { ...prev, openings: wEl.openings });
+        }
+      }
       refreshAllAfterAuthorEdit();
       const hEl = document.getElementById("author-hint");
-      if (hEl) hEl.textContent = `Updated Type "${t.name}" across ${updated?.updatedCount ?? 0} live instances!`;
+      if (hEl) hEl.textContent = `Updated Type "${t.name}" across ${updated?.count ?? 0} live instances!`;
     });
     document.getElementById("btn-add-level")?.addEventListener("click", () => {
       const lv = authorState.datumMgr?.addLevel();
