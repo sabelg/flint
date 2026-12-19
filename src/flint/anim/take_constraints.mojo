@@ -2,7 +2,7 @@
 from std.math import sqrt, atan2, isfinite
 from flint.core.math import Quat, Vec3
 from flint.core.ik import shortest_arc_quat
-from flint.ml.motionbricks import (
+from flint.anim.mocap_types import (
     MbClip,
     MbVec3,
     MbQuat,

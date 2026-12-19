@@ -17,6 +17,7 @@ from flint.assets.bc_compress import downsample_argb_2x, encode_bc7_rgba, encode
 from flint.core.jobs import JobPool
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import VulkanAccelStruct, VulkanGpu
+from flint.render.aaa_pass_staging import FRAMES_IN_FLIGHT, LinearStagingRing, StagingSlice
 
 comptime AAA_ASYNC_UPLOAD_CMD_BUFFERS: Int = 4
 
@@ -25,31 +26,59 @@ struct _PendingUpload(Movable):
     var fence: UInt64
     var cmd_index: Int
     var buffers: List[GpuBuffer]
+    var on_transfer_queue: Bool
+    var ring_slot: Int
 
-    def __init__(out self, fence: UInt64, cmd_index: Int, var buffers: List[GpuBuffer]):
+    def __init__(
+        out self,
+        fence: UInt64,
+        cmd_index: Int,
+        var buffers: List[GpuBuffer],
+        on_transfer_queue: Bool = False,
+        ring_slot: Int = -1,
+    ):
         self.fence = fence
         self.cmd_index = cmd_index
         self.buffers = buffers^
+        self.on_transfer_queue = on_transfer_queue
+        self.ring_slot = ring_slot
 
 
 struct AaaAsyncUploadQueue(Movable):
     var cmd_base: Int
     var cmd_count: Int
+    var transfer_cmd_base: Int
+    var transfer_cmd_count: Int
+    var transfer_ring: LinearStagingRing
+    var transfer_ring_ready: Bool
+    var transfer_ring_cursor: Int
+    var transfer_slot_fences: List[UInt64]
     var pending: List[_PendingUpload]
     var submitted: Int
+    var transfer_submitted: Int
     var retired: Int
     var forced_waits: Int  # times every upload command buffer was busy and the oldest had to be waited on
 
     def __init__(out self):
         self.cmd_base = -1
         self.cmd_count = 0
+        self.transfer_cmd_base = -1
+        self.transfer_cmd_count = 0
+        self.transfer_ring = LinearStagingRing()
+        self.transfer_ring_ready = False
+        self.transfer_ring_cursor = 0
+        self.transfer_slot_fences = List[UInt64](length=FRAMES_IN_FLIGHT, fill=UInt64(0))
         self.pending = List[_PendingUpload]()
         self.submitted = 0
+        self.transfer_submitted = 0
         self.retired = 0
         self.forced_waits = 0
 
     def ready(self) -> Bool:
         return self.cmd_base >= 0 and self.cmd_count > 0
+
+    def has_transfer_ring(self) -> Bool:
+        return self.transfer_ring_ready and self.transfer_cmd_base >= 0 and self.transfer_cmd_count > 0
 
     def init(mut self, mut vk: VulkanGpu, count: Int = AAA_ASYNC_UPLOAD_CMD_BUFFERS) -> Bool:
         if self.ready():
@@ -61,6 +90,12 @@ struct AaaAsyncUploadQueue(Movable):
             return False
         self.cmd_base = base
         self.cmd_count = count
+        if vk.has_transfer_queue():
+            var t_base = vk.allocate_transfer_command_buffers(FRAMES_IN_FLIGHT)
+            if t_base >= 0 and self.transfer_ring.init(vk, 2 * 1024 * 1024):
+                self.transfer_cmd_base = t_base
+                self.transfer_cmd_count = FRAMES_IN_FLIGHT
+                self.transfer_ring_ready = True
         return True
 
     def pending_count(self) -> Int:
@@ -76,31 +111,94 @@ struct AaaAsyncUploadQueue(Movable):
         var p = self.pending.pop(i)
         for j in range(len(p.buffers)):
             vk.destroy_buffer(p.buffers[j])
+        if p.on_transfer_queue and p.ring_slot >= 0 and p.ring_slot < len(self.transfer_slot_fences):
+            if self.transfer_slot_fences[p.ring_slot] <= p.fence:
+                self.transfer_slot_fences[p.ring_slot] = 0
+                self.transfer_ring.reset_slot(vk, p.ring_slot)
         self.retired += 1
 
     def poll(mut self, mut vk: VulkanGpu):
-        """Retires every upload the GPU has finished (non-blocking)."""
+        """Retires every main-queue and transfer-queue upload the GPU has finished (non-blocking)."""
         if len(self.pending) == 0:
             return
-        var done = vk.timeline_value()
+        var done_main = vk.timeline_value()
+        var done_xfer = vk.transfer_timeline_value() if vk.has_transfer_queue() else done_main
         var i = 0
         while i < len(self.pending):
+            var done = done_xfer if self.pending[i].on_transfer_queue else done_main
             if self.pending[i].fence != 0 and self.pending[i].fence <= done:
                 self._retire_at(vk, i)
             else:
                 i += 1
 
     def drain(mut self, mut vk: VulkanGpu):
-        """Waits for and retires every pending upload."""
+        """Waits for and retires every pending upload across main and transfer queues."""
         while len(self.pending) > 0:
             if not vk.is_device_lost() and self.pending[0].fence != 0:
-                _ = vk.wait(self.pending[0].fence)
+                if self.pending[0].on_transfer_queue:
+                    _ = vk.wait_transfer(self.pending[0].fence)
+                else:
+                    _ = vk.wait(self.pending[0].fence)
             self._retire_at(vk, 0)
 
     def release_all(mut self, mut vk: VulkanGpu):
-        """Drops every pending upload without waiting (the device is idle or lost)."""
+        """Drops every pending upload and shuts down the transfer staging ring (device idle or lost)."""
         while len(self.pending) > 0:
             self._retire_at(vk, 0)
+        if self.transfer_ring_ready:
+            self.transfer_ring.shutdown(vk)
+            self.transfer_ring_ready = False
+        for i in range(len(self.transfer_slot_fences)):
+            self.transfer_slot_fences[i] = 0
+        self.transfer_cmd_base = -1
+        self.transfer_cmd_count = 0
+
+    def begin_transfer(mut self, mut vk: VulkanGpu) -> Tuple[Int, Int]:
+        """Begins a dedicated `VK_QUEUE_TRANSFER_BIT` staging command buffer; returns `(cmd_index, ring_slot)`
+        (falls back to `(-1, -1)` when no dedicated transfer queue is present)."""
+        if not self.ready() and not self.init(vk):
+            return (-1, -1)
+        if not self.has_transfer_ring():
+            return (-1, -1)
+        self.poll(vk)
+        var rs = self.transfer_ring_cursor % FRAMES_IN_FLIGHT
+        var cmd_i = self.transfer_cmd_base + (rs % self.transfer_cmd_count)
+        if self._busy(cmd_i):
+            var alt = (rs + 1) % FRAMES_IN_FLIGHT
+            var alt_cmd = self.transfer_cmd_base + (alt % self.transfer_cmd_count)
+            if not self._busy(alt_cmd):
+                rs = alt
+                cmd_i = alt_cmd
+            else:
+                self.forced_waits += 1
+                if not vk.is_device_lost() and self.transfer_slot_fences[rs] != 0:
+                    _ = vk.wait_transfer(self.transfer_slot_fences[rs])
+                self.poll(vk)
+                if self.transfer_slot_fences[rs] != 0:
+                    self.transfer_ring.reset_slot(vk, rs)
+                    self.transfer_slot_fences[rs] = 0
+        if not vk.begin_commands(cmd_i):
+            return (-1, -1)
+        self.transfer_ring_cursor = (rs + 1) % FRAMES_IN_FLIGHT
+        return (cmd_i, rs)
+
+    def stage_transfer_bytes(mut self, mut vk: VulkanGpu, ring_slot: Int, src_ptr: Int, byte_size: Int) -> StagingSlice:
+        """Stages `byte_size` into the dedicated transfer `LinearStagingRing` slot."""
+        if not self.transfer_ring_ready:
+            return StagingSlice()
+        return self.transfer_ring.stage_bytes(vk, ring_slot, src_ptr, byte_size, align=256)
+
+    def submit_transfer(mut self, mut vk: VulkanGpu, cmd_index: Int, ring_slot: Int) -> UInt64:
+        """Submits on `VK_QUEUE_TRANSFER_BIT` with non-blocking timeline retirement of `ring_slot`."""
+        var f = vk.submit_transfer(cmd_index)
+        if f == 0:
+            return 0
+        self.submitted += 1
+        self.transfer_submitted += 1
+        if ring_slot >= 0 and ring_slot < len(self.transfer_slot_fences):
+            self.transfer_slot_fences[ring_slot] = f
+        self.pending.append(_PendingUpload(f, cmd_index, List[GpuBuffer](), on_transfer_queue=True, ring_slot=ring_slot))
+        return f
 
     def begin(mut self, mut vk: VulkanGpu) -> Int:
         """A free upload command buffer, begun; -1 on failure."""
@@ -113,12 +211,19 @@ struct AaaAsyncUploadQueue(Movable):
                 chosen = self.cmd_base + k
                 break
         if chosen < 0:
-            # All in flight: wait for the oldest (rare: needs more than `cmd_count` uploads per frame).
+            # All in flight: wait for the oldest main-queue upload (never wait on a transfer-queue entry!).
             self.forced_waits += 1
-            chosen = self.pending[0].cmd_index
+            var main_idx = -1
+            for pi in range(len(self.pending)):
+                if not self.pending[pi].on_transfer_queue:
+                    main_idx = pi
+                    break
+            if main_idx < 0:
+                return -1
+            chosen = self.pending[main_idx].cmd_index
             if not vk.is_device_lost():
-                _ = vk.wait(self.pending[0].fence)
-            self._retire_at(vk, 0)
+                _ = vk.wait(self.pending[main_idx].fence)
+            self._retire_at(vk, main_idx)
         if not vk.begin_commands(chosen):
             return -1
         return chosen

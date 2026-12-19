@@ -123,13 +123,7 @@ PY
 # pak_path/pack_output, flint_version), and main.mojo loads main.flscn + crash/log
 # ---------------------------------------------------------------------------
 test_f26_new_scaffold_main_flscn_and_config() {
-    local proj="${TMPD}/m3_new_proj"
-    local new_out new_rc=0
-    new_out="$(bash "${ROOT}/tools/flint.sh" new "$proj" 2>&1)" || new_rc=$?
-    if [[ "$new_rc" -ne 0 ]]; then
-        fail_test "t1_m3_f26_new_scaffold_main_flscn_and_config" "flint.sh new failed (rc=$new_rc): $new_out"
-        return
-    fi
+    local proj="$scaffold_project"
 
     # Verify crash handler & start_log(cfg.app_name) are initialized
     if ! grep -q "start_log(cfg.app_name)" "${proj}/src/main.mojo" || ! grep -q "enable_crash_handler=True" "${proj}/src/main.mojo"; then
@@ -179,12 +173,14 @@ def main():
     print("COMMIT=" + build_commit())
     print("STAMP=" + build_stamp())
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$bi_src" -o "$bi_bin" >/dev/null 2>&1; then
+    # Use the SDK linker so the probe reads a real build stamp even outside the gate.
+    if ! MOJO="$MOJO_BIN" FLINT_WERROR=1 FLINT_DETERMINISTIC_FP=1 \
+        bash "${ROOT}/tools/flint.sh" compile-one "$bi_src" "$bi_bin" "${E2E_MOJO_OPT:--O3}" >/dev/null 2>&1; then
         fail_test "t1_m3_f26_flint_version_pin_matches_build_info" "failed to compile build_info probe"
         return
     fi
     local bi_out engine_commit
-    bi_out="$("$bi_bin")"
+    bi_out="$(env -u FLINT_BUILD_STAMP "$bi_bin")"
     engine_commit="$(awk -F= '/^COMMIT=/{print $2; exit}' <<<"$bi_out")"
     engine_commit="${engine_commit%+dirty}"
     if [[ -z "$engine_commit" ]]; then
@@ -192,11 +188,7 @@ MOJO
         return
     fi
 
-    local proj="${TMPD}/pin_proj"
-    if ! bash "${ROOT}/tools/flint.sh" new "$proj" >/dev/null 2>&1; then
-        fail_test "t1_m3_f26_flint_version_pin_matches_build_info" "flint.sh new failed"
-        return
-    fi
+    local proj="$scaffold_project"
 
     local pin_line
     pin_line="$(grep -E '^[[:space:]]*(flint_version|flint_commit|engine_commit)[[:space:]]*=' "${proj}/flint.toml" || true)"
@@ -211,12 +203,17 @@ MOJO
         return
     fi
 
-    # Lightweight run check (avoids re-compiling full heavy template twice inside 180s Tier 1 budget)
+    # Launch the project whose pin was just verified, with a fresh state directory.
     local run_rc=0
-    local run_out
+    local run_out bin_stamp
+    bin_stamp="$(stat -c '%i:%y' "$proj/build/m3_new_proj")"
     run_out="$(cd "$proj" && FLINT_ROOT="$ROOT" FLINT_STATE_DIR="${TMPD}/pin_state" XDG_STATE_HOME="${TMPD}/pin_xdg" bash tools/run.sh --headless-smoke 2>&1)" || run_rc=$?
     if [[ "$run_rc" -ne 0 ]]; then
         fail_test "t1_m3_f26_flint_version_pin_matches_build_info" "matching pin project run failed (rc=$run_rc): $run_out"
+        return
+    fi
+    if [[ -z "$bin_stamp" || "$(stat -c '%i:%y' "$proj/build/m3_new_proj")" != "$bin_stamp" ]]; then
+        fail_test "t1_m3_f26_flint_version_pin_matches_build_info" "launching an unchanged scaffold rebuilt the executable"
         return
     fi
 
@@ -293,7 +290,7 @@ def main() raises:
 
     srv.close()
 MOJO
-    if ! "$MOJO_BIN" build -I "${ROOT}/src" -O3 --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
+    if ! "$MOJO_BIN" build -I "${ROOT}/src" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$probe_src" -o "$probe_bin" >/dev/null 2>&1; then
         fail_test "t1_m3_f26_asset_server_flpk_first_and_loose_fallback" "failed to compile vfs_probe.mojo"
         return
     fi
@@ -318,11 +315,7 @@ test_f27_mcp_project_package_and_scene_save_load() {
     fi
     local studio_bin="$RESOLVED_BIN"
 
-    local proj="${TMPD}/mcp_proj"
-    if ! bash "${ROOT}/tools/flint.sh" new "$proj" >/dev/null 2>&1; then
-        fail_test "t1_m3_f27_mcp_project_package_and_scene_save_load" "flint.sh new failed"
-        return
-    fi
+    local proj="$scaffold_project"
     _write_shipping_assets_dir "${proj}/assets"
 
     local py_out py_rc=0
@@ -357,7 +350,7 @@ with McpStdioClient([studio_bin, "--project", proj_dir, "--mcp-stdio"], cwd=othe
     if q.get("count", 0) < 1:
         raise SystemExit(f"scene.load did not restore M3Crate: {q}")
 
-    pkg = c.call_tool("project.package", {"output_dir": "dist/mcp_out"})
+    pkg = c.call_tool("project.package", {"output_dir": "dist/mcp_out"}, timeout=900.0)
     print("PKG_OUT=" + pkg.get("output_dir", os.path.join(proj_dir, "dist/mcp_out")))
 PY
     )" || py_rc=$?
@@ -581,7 +574,7 @@ def main() raises:
     if not res[0]:
         raise Error("golden FLIP mismatch: " + res[1])
 MOJO
-            if "$MOJO_BIN" build -I "${ROOT}/src" -I "${ROOT}/tests" -O3 --fp-mode contract=off --Werror "$flip_src" -o "$flip_bin" >/dev/null 2>&1; then
+            if "$MOJO_BIN" build -I "${ROOT}/src" -I "${ROOT}/tests" "${E2E_MOJO_OPT:--O3}" --fp-mode contract=off --Werror "$flip_src" -o "$flip_bin" >/dev/null 2>&1; then
                 if "$flip_bin" "$shot_out" "$golden_ref" >/dev/null 2>&1; then
                     has_golden=1
                 fi
@@ -604,6 +597,12 @@ MOJO
     pass_test "t1_m3_f28_test_harness_game_package_and_checks"
 }
 
+# Exercise creation, pin validation, Studio scene edits and packaging on one new project.
+scaffold_project="${TMPD}/m3_new_proj"
+if ! bash "${ROOT}/tools/flint.sh" new "$scaffold_project"; then
+    fail_test "t1_m3_f26_new_scaffold_main_flscn_and_config" "flint.sh new failed"
+    print_summary_and_exit
+fi
 test_f26_new_scaffold_main_flscn_and_config
 test_f26_flint_version_pin_matches_build_info
 test_f26_asset_server_flpk_first_and_loose_fallback

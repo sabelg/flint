@@ -31,6 +31,11 @@ comptime DBUS_ERROR: Int = 3
 comptime DBUS_SIGNAL: Int = 4
 comptime CALL_TIMEOUT_S: Float64 = 3.0
 
+comptime LOGIND_EVENT_NONE: Int = 0
+comptime LOGIND_EVENT_PAUSE_DEVICE: Int = 1
+comptime LOGIND_EVENT_RESUME_DEVICE: Int = 2
+comptime DRM_MAJOR_DEFAULT: Int = 226
+
 
 def dbus_align(mut data: List[UInt8], boundary: Int):
     while len(data) % boundary != 0:
@@ -110,11 +115,41 @@ def dbus_method_call(
     return data^
 
 
+def dbus_signal_message(
+    serial: Int, path: String, interface: String, member: String,
+    signature: String, body: List[UInt8],
+) -> List[UInt8]:
+    """Builds a little-endian D-Bus SIGNAL message (useful for protocol codecs & tests)."""
+    var data = List[UInt8]()
+    data.append(108)  # 'l'
+    data.append(UInt8(DBUS_SIGNAL))
+    data.append(0)
+    data.append(1)
+    dbus_u32(data, len(body))
+    dbus_u32(data, serial)
+    dbus_u32(data, 0)
+    dbus_header_field(data, 1, "o", path)
+    if interface.byte_length() > 0:
+        dbus_header_field(data, 2, "s", interface)
+    dbus_header_field(data, 3, "s", member)
+    if signature.byte_length() > 0:
+        dbus_header_field(data, 8, "g", signature)
+    var fields = len(data) - 16
+    for index in range(4):
+        data[12 + index] = UInt8((fields >> (index * 8)) & 0xFF)
+    dbus_align(data, 8)
+    for byte in body:
+        data.append(byte)
+    return data^
+
+
 struct DbusMessage(Copyable, Movable):
     var kind: Int
     var serial: Int
     var reply_serial: Int
     var unix_fds: Int
+    var interface: String
+    var member: String
     var error_name: String
     var body: List[UInt8]
     var fds: List[Int]
@@ -124,9 +159,55 @@ struct DbusMessage(Copyable, Movable):
         self.serial = 0
         self.reply_serial = 0
         self.unix_fds = 0
+        self.interface = ""
+        self.member = ""
         self.error_name = ""
         self.body = List[UInt8]()
         self.fds = List[Int]()
+
+
+@fieldwise_init
+struct LogindDeviceEvent(Copyable, Movable):
+    """Decoded `org.freedesktop.login1.Session` `PauseDevice` or `ResumeDevice` VT-switch event."""
+    var kind: Int
+    var major: Int
+    var minor: Int
+    var pause_type: String
+    var fd: Int
+
+    def __init__(out self):
+        self.kind = LOGIND_EVENT_NONE
+        self.major = -1
+        self.minor = -1
+        self.pause_type = ""
+        self.fd = -1
+
+
+def decode_logind_signal(msg: DbusMessage) -> LogindDeviceEvent:
+    """Decodes a `PauseDevice(uus)` or `ResumeDevice(uuh)` D-Bus signal into `LogindDeviceEvent`."""
+    var ev = LogindDeviceEvent()
+    if msg.kind != DBUS_SIGNAL:
+        return ev^
+    if msg.member == "PauseDevice" and len(msg.body) >= 12:
+        ev.kind = LOGIND_EVENT_PAUSE_DEVICE
+        ev.major = dbus_get32(msg.body, 0)
+        ev.minor = dbus_get32(msg.body, 4)
+        var slen = dbus_get32(msg.body, 8)
+        if slen >= 0 and 12 + slen <= len(msg.body):
+            var sbytes = List[UInt8](capacity=slen)
+            for i in range(slen):
+                sbytes.append(msg.body[12 + i])
+            ev.pause_type = String(unsafe_from_utf8=sbytes)
+        return ev^
+    if msg.member == "ResumeDevice" and len(msg.body) >= 12:
+        ev.kind = LOGIND_EVENT_RESUME_DEVICE
+        ev.major = dbus_get32(msg.body, 0)
+        ev.minor = dbus_get32(msg.body, 4)
+        var fd_idx = dbus_get32(msg.body, 8)
+        if fd_idx >= 0 and fd_idx < len(msg.fds):
+            ev.fd = msg.fds[fd_idx]
+        return ev^
+    return ev^
 
 
 def dbus_message_length(data: List[UInt8]) -> Int:
@@ -183,11 +264,17 @@ def dbus_parse(data: List[UInt8], length: Int) -> DbusMessage:
             var text_length = dbus_get32(data, pos)
             if text_length < 0 or text_length >= fields_end - (pos + 4):
                 break
-            if code == 4:
+            if code == 2 or code == 3 or code == 4:
                 var name = List[UInt8](capacity=text_length)
                 for index in range(text_length):
                     name.append(data[pos + 4 + index])
-                message.error_name = String(unsafe_from_utf8=name)
+                var s = String(unsafe_from_utf8=name)
+                if code == 2:
+                    message.interface = s
+                elif code == 3:
+                    message.member = s
+                elif code == 4:
+                    message.error_name = s
             pos += 4 + text_length + 1
         elif type_code == 103:  # 'g'
             if pos + 1 > fields_end:
@@ -217,12 +304,15 @@ def hex_ascii(text: String) -> String:
 
 
 struct LogindSession(Movable):
-    """A system-bus connection that controls this process's logind session."""
+    """A system-bus connection that controls this process's logind session and arbitrates VT switches."""
     var fd: Int
     var serial: Int
     var controlled: Bool
     var incoming: List[UInt8]
     var pending_fds: List[Int]
+    var pending_events: List[LogindDeviceEvent]
+    var pause_complete_sent: Int
+    var released_devices: Int
     var last_error: String
 
     def __init__(out self):
@@ -231,6 +321,9 @@ struct LogindSession(Movable):
         self.controlled = False
         self.incoming = List[UInt8]()
         self.pending_fds = List[Int]()
+        self.pending_events = List[LogindDeviceEvent]()
+        self.pause_complete_sent = 0
+        self.released_devices = 0
         self.last_error = ""
 
     def __moveinit__(out self, deinit existing: Self):
@@ -239,6 +332,9 @@ struct LogindSession(Movable):
         self.controlled = existing.controlled
         self.incoming = existing.incoming^
         self.pending_fds = existing.pending_fds^
+        self.pending_events = existing.pending_events^
+        self.pause_complete_sent = existing.pause_complete_sent
+        self.released_devices = existing.released_devices
         self.last_error = existing.last_error^
         existing.fd = -1
         existing.controlled = False
@@ -361,8 +457,11 @@ struct LogindSession(Movable):
                 if message.kind == DBUS_ERROR:
                     self.last_error = member + ": " + message.error_name
                 return message^
-            for fd in message.fds:  # signals and stray replies carry none we want
-                close_fd(fd)
+            if message.kind == DBUS_SIGNAL:
+                _ = self.process_dbus_message(message^)
+            else:
+                for fd in message.fds:
+                    close_fd(fd)
         self.last_error = member + ": no reply from the system bus"
         return DbusMessage()
 
@@ -437,8 +536,81 @@ struct LogindSession(Movable):
                 close_fd(reply.fds[slot])
         return result
 
+    def release_device(mut self, major: Int, minor: Int) -> Bool:
+        """Releases a previously acquired device via `org.freedesktop.login1.Session.ReleaseDevice(uu)`."""
+        if major < 0 or minor < 0:
+            return False
+        self.released_devices += 1
+        if not self.controlled or self.fd < 0:
+            return False
+        var body = List[UInt8]()
+        dbus_u32(body, major)
+        dbus_u32(body, minor)
+        var reply = self.call(
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "ReleaseDevice",
+            "uu",
+            body,
+        )
+        return reply.kind == DBUS_METHOD_RETURN
+
+    def pause_device_complete(mut self, major: Int, minor: Int) -> Bool:
+        """Acknowledges a `PauseDevice(major, minor, "pause")` signal so logind can complete VT switch."""
+        if major < 0 or minor < 0:
+            return False
+        self.pause_complete_sent += 1
+        if not self.controlled or self.fd < 0:
+            return True
+        self.serial += 1
+        var body = List[UInt8]()
+        dbus_u32(body, major)
+        dbus_u32(body, minor)
+        var pkt = dbus_method_call(
+            self.serial,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1/session/auto",
+            "org.freedesktop.login1.Session",
+            "PauseDeviceComplete",
+            "uu",
+            body,
+        )
+        return self.write_all(pkt)
+
+    def process_dbus_message(mut self, var message: DbusMessage) -> Bool:
+        """Decodes a D-Bus signal; handles `PauseDevice`/`ResumeDevice` VT-switch arbitration."""
+        var ev = decode_logind_signal(message)
+        if ev.kind == LOGIND_EVENT_PAUSE_DEVICE:
+            for fd in message.fds:
+                close_fd(fd)
+            if ev.pause_type == "pause":
+                _ = self.pause_device_complete(ev.major, ev.minor)
+            self.pending_events.append(ev^)
+            return True
+        if ev.kind == LOGIND_EVENT_RESUME_DEVICE:
+            for fd in message.fds:
+                if fd != ev.fd:
+                    close_fd(fd)
+            self.pending_events.append(ev^)
+            return True
+        for fd in message.fds:
+            close_fd(fd)
+        return False
+
+    def pop_device_event(mut self) -> LogindDeviceEvent:
+        """Pops the oldest queued `PauseDevice`/`ResumeDevice` event, or `LOGIND_EVENT_NONE`."""
+        if len(self.pending_events) == 0:
+            return LogindDeviceEvent()
+        var ev = self.pending_events[0].copy()
+        var rest = List[LogindDeviceEvent](capacity=max(0, len(self.pending_events) - 1))
+        for i in range(1, len(self.pending_events)):
+            rest.append(self.pending_events[i].copy())
+        self.pending_events = rest^
+        return ev^
+
     def drain(mut self):
-        """Read and drop queued signals (PauseDevice, PropertiesChanged) so the socket never fills."""
+        """Reads queued D-Bus signals and dispatches `PauseDevice`/`ResumeDevice` VT-switch arbitration."""
         if self.fd < 0:
             return
         while self.receive():
@@ -447,13 +619,16 @@ struct LogindSession(Movable):
             var message = self.next_message()
             if message.kind == 0:
                 break
-            for fd in message.fds:
-                close_fd(fd)
+            _ = self.process_dbus_message(message^)
 
     def close(mut self):
         if self.fd >= 0 and self.controlled:
             _ = self.call("org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "ReleaseControl", "", List[UInt8]())
         self.controlled = False
+        for ev in self.pending_events:
+            if ev.fd >= 0:
+                close_fd(ev.fd)
+        self.pending_events.clear()
         for fd in self.pending_fds:
             close_fd(fd)
         self.pending_fds.clear()
@@ -487,3 +662,48 @@ def device_numbers(event_name: String) -> Tuple[Int, Int]:
     if not seen_colon:
         return (-1, -1)
     return (major, minor)
+
+
+def drm_device_numbers(card_path: String) -> Tuple[Int, Int]:
+    """Major and minor of `/dev/dri/card<N>`, read from `/sys/class/drm/card<N>/dev` (fallback `(226, N)`)."""
+    var bytes = card_path.as_bytes()
+    var slash = -1
+    for i in range(len(bytes)):
+        if bytes[i] == 47:
+            slash = i
+    var base = String(card_path[byte=slash + 1 :]) if slash >= 0 else card_path
+    var sys_path = "/sys/class/drm/" + base + "/dev"
+    var fd = open_path_fd(sys_path, Int32(0x80000))
+    if fd >= 0:
+        var buf = List[UInt8](length=32, fill=0)
+        var count = sys(SYS_READ, fd, Int(buf.unsafe_ptr()), 32)
+        close_fd(fd)
+        var major = 0
+        var minor = 0
+        var seen_colon = False
+        for index in range(max(0, count)):
+            var b = Int(buf[index])
+            if b == 58:
+                seen_colon = True
+            elif b >= 48 and b <= 57:
+                if seen_colon:
+                    minor = minor * 10 + b - 48
+                else:
+                    major = major * 10 + b - 48
+            else:
+                break
+        if seen_colon:
+            return (major, minor)
+    if base.startswith("card") and base.byte_length() > 4:
+        var minor = 0
+        var valid = True
+        for i in range(4, base.byte_length()):
+            var b = Int(base.as_bytes()[i])
+            if b >= 48 and b <= 57:
+                minor = minor * 10 + (b - 48)
+            else:
+                valid = False
+                break
+        if valid:
+            return (DRM_MAJOR_DEFAULT, minor)
+    return (-1, -1)

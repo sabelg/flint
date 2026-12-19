@@ -1,0 +1,653 @@
+{
+  "date": "2026-12-13",
+  "host": "aarch64 Linux",
+  "mojo": "1.2.0 (2016d0cd)",
+  "flintBase": "cc8e2fa (working tree including browser features)",
+  "sha256": {
+    "scalar": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701",
+    "simd": "19ca2e8814f16bc54b0dae9949f2e627a00fa445a79ec3b0c1b336d8f607323b",
+    "bounded": "4cd3028222ea374dd79776d89d1631c099544c6e5cdead82cf3d0a787f5bed80"
+  },
+  "runs": {
+    "chrome": [
+      {
+        "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.28749999962747097,
+              "p95": 0.30000000074505806
+            },
+            "simd": {
+              "median": 0.15000000037252903,
+              "p95": 0.16249999962747097
+            },
+            "bounded": {
+              "median": 0.14999999850988388,
+              "p95": 0.15000000037252903
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 0.6750000007450581,
+              "p95": 0.712500000372529
+            },
+            "simd": {
+              "median": 0.650000000372529,
+              "p95": 0.6749999988824129
+            },
+            "bounded": {
+              "median": 0.525000000372529,
+              "p95": 0.5625
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 1.7124999985098839,
+              "p95": 1.762499999254942
+            },
+            "simd": {
+              "median": 1.574999999254942,
+              "p95": 1.612500000745058
+            },
+            "bounded": {
+              "median": 1.074999999254942,
+              "p95": 1.125
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 1.737500000745058,
+              "p95": 1.775000000372529
+            },
+            "simd": {
+              "median": 1.612500000745058,
+              "p95": 1.650000000372529
+            },
+            "bounded": {
+              "median": 1.631249999627471,
+              "p95": 1.675000000745058
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 0.9874999998137355,
+              "p95": 1.0375000014901161
+            },
+            "simd": {
+              "median": 0.8562499992549419,
+              "p95": 0.8999999985098839
+            },
+            "bounded": {
+              "median": 0.8624999988824129,
+              "p95": 0.900000000372529
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      },
+      {
+        "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.28125,
+              "p95": 0.2999999988824129
+            },
+            "simd": {
+              "median": 0.14374999981373549,
+              "p95": 0.15000000037252903
+            },
+            "bounded": {
+              "median": 0.14999999850988388,
+              "p95": 0.15000000037252903
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 0.6750000007450581,
+              "p95": 0.712500000372529
+            },
+            "simd": {
+              "median": 0.6437499998137355,
+              "p95": 0.6750000007450581
+            },
+            "bounded": {
+              "median": 0.5249999994412065,
+              "p95": 0.5625
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 1.7124999985098839,
+              "p95": 1.75
+            },
+            "simd": {
+              "median": 1.5625,
+              "p95": 1.612500000745058
+            },
+            "bounded": {
+              "median": 1.074999999254942,
+              "p95": 1.125
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 1.737500000745058,
+              "p95": 1.775000000372529
+            },
+            "simd": {
+              "median": 1.6062500001862645,
+              "p95": 1.650000000372529
+            },
+            "bounded": {
+              "median": 1.631249999627471,
+              "p95": 1.674999998882413
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 0.993750000372529,
+              "p95": 1.0375000014901161
+            },
+            "simd": {
+              "median": 0.8500000014901161,
+              "p95": 0.912499999627471
+            },
+            "bounded": {
+              "median": 0.8624999988824129,
+              "p95": 0.912499999627471
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      },
+      {
+        "browser": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/157.0.0.0 Safari/537.36",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.28749999962747097,
+              "p95": 0.2875000014901161
+            },
+            "simd": {
+              "median": 0.15000000037252903,
+              "p95": 0.15000000037252903
+            },
+            "bounded": {
+              "median": 0.14999999850988388,
+              "p95": 0.15000000037252903
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 0.6750000007450581,
+              "p95": 0.7124999985098839
+            },
+            "simd": {
+              "median": 0.6499999985098839,
+              "p95": 0.6750000007450581
+            },
+            "bounded": {
+              "median": 0.525000000372529,
+              "p95": 0.5500000007450581
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 1.6875,
+              "p95": 1.75
+            },
+            "simd": {
+              "median": 1.5625,
+              "p95": 1.612500000745058
+            },
+            "bounded": {
+              "median": 1.0625,
+              "p95": 1.112499998882413
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 1.7312500001862645,
+              "p95": 1.787499999627471
+            },
+            "simd": {
+              "median": 1.599999999627471,
+              "p95": 1.637500001117587
+            },
+            "bounded": {
+              "median": 1.625,
+              "p95": 1.674999998882413
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 0.9875000007450581,
+              "p95": 1.025000000372529
+            },
+            "simd": {
+              "median": 0.849999999627471,
+              "p95": 0.900000000372529
+            },
+            "bounded": {
+              "median": 0.8562500001862645,
+              "p95": 0.8999999985098839
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      }
+    ],
+    "firefox": [
+      {
+        "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.75,
+              "p95": 0.75
+            },
+            "simd": {
+              "median": 0.375,
+              "p95": 0.5
+            },
+            "bounded": {
+              "median": 0.375,
+              "p95": 0.5
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 1.625,
+              "p95": 1.875
+            },
+            "simd": {
+              "median": 1.625,
+              "p95": 1.75
+            },
+            "bounded": {
+              "median": 1.375,
+              "p95": 1.5
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 4.125,
+              "p95": 4.25
+            },
+            "simd": {
+              "median": 3.875,
+              "p95": 4
+            },
+            "bounded": {
+              "median": 2.875,
+              "p95": 3
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 4.375,
+              "p95": 4.625
+            },
+            "simd": {
+              "median": 4.125,
+              "p95": 4.375
+            },
+            "bounded": {
+              "median": 4.125,
+              "p95": 4.25
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 2.625,
+              "p95": 2.75
+            },
+            "simd": {
+              "median": 2.375,
+              "p95": 2.5
+            },
+            "bounded": {
+              "median": 2.375,
+              "p95": 2.5
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      },
+      {
+        "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.75,
+              "p95": 0.875
+            },
+            "simd": {
+              "median": 0.375,
+              "p95": 0.5
+            },
+            "bounded": {
+              "median": 0.375,
+              "p95": 0.5
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 1.625,
+              "p95": 1.875
+            },
+            "simd": {
+              "median": 1.625,
+              "p95": 1.75
+            },
+            "bounded": {
+              "median": 1.375,
+              "p95": 1.5
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 4.125,
+              "p95": 4.25
+            },
+            "simd": {
+              "median": 3.875,
+              "p95": 4
+            },
+            "bounded": {
+              "median": 2.875,
+              "p95": 3
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 4.375,
+              "p95": 4.625
+            },
+            "simd": {
+              "median": 4.125,
+              "p95": 4.375
+            },
+            "bounded": {
+              "median": 4.125,
+              "p95": 4.375
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 2.625,
+              "p95": 2.875
+            },
+            "simd": {
+              "median": 2.375,
+              "p95": 2.5
+            },
+            "bounded": {
+              "median": 2.375,
+              "p95": 2.5
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      },
+      {
+        "browser": "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
+        "stateBytes": 618160,
+        "binaryBytes": {
+          "scalar": 20315,
+          "simd": 21764,
+          "bounded": 22104
+        },
+        "parity": [
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7",
+          "a89cd46ba7e69063192be1378c353f04873278d205ec75d741cd7a88019566d7"
+        ],
+        "timings": {
+          "rows64": {
+            "scalar": {
+              "median": 0.75,
+              "p95": 0.75
+            },
+            "simd": {
+              "median": 0.375,
+              "p95": 0.5
+            },
+            "bounded": {
+              "median": 0.375,
+              "p95": 0.5
+            }
+          },
+          "cook32": {
+            "scalar": {
+              "median": 1.625,
+              "p95": 1.875
+            },
+            "simd": {
+              "median": 1.625,
+              "p95": 1.75
+            },
+            "bounded": {
+              "median": 1.375,
+              "p95": 1.5
+            }
+          },
+          "cook64": {
+            "scalar": {
+              "median": 4.125,
+              "p95": 4.25
+            },
+            "simd": {
+              "median": 3.875,
+              "p95": 4
+            },
+            "bounded": {
+              "median": 2.875,
+              "p95": 3
+            }
+          },
+          "cook64Wide": {
+            "scalar": {
+              "median": 4.375,
+              "p95": 4.625
+            },
+            "simd": {
+              "median": 4.25,
+              "p95": 4.375
+            },
+            "bounded": {
+              "median": 4.25,
+              "p95": 4.375
+            }
+          },
+          "cook64Off": {
+            "scalar": {
+              "median": 2.625,
+              "p95": 2.75
+            },
+            "simd": {
+              "median": 2.5,
+              "p95": 2.625
+            },
+            "bounded": {
+              "median": 2.5,
+              "p95": 2.625
+            }
+          }
+        },
+        "cases": 120,
+        "mismatches": {
+          "scalarSimd": 0,
+          "simdBounded": 0
+        },
+        "rowBytesMatchLegacyMath": false
+      }
+    ]
+  },
+  "standalonePcgAtomicsProbe": {
+    "engine": "Node",
+    "manifestFeatures": [
+      "+bulk-memory",
+      "+atomics"
+    ],
+    "wasmIdenticalToScalar": true,
+    "acceptsOrdinaryMemory": true,
+    "acceptsSharedMemory": false
+  },
+  "unifiedExportTimings": {
+    "cold": {
+      "seconds": 4.588,
+      "objects": [
+        "compile arena_alloc",
+        "compile world_runtime",
+        "compile pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701"
+      }
+    },
+    "warm1": {
+      "seconds": 0.223,
+      "objects": [
+        "reuse arena_alloc",
+        "reuse world_runtime",
+        "reuse pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701"
+      }
+    },
+    "warm2": {
+      "seconds": 0.189,
+      "objects": [
+        "reuse arena_alloc",
+        "reuse world_runtime",
+        "reuse pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701"
+      }
+    },
+    "warm3": {
+      "seconds": 0.198,
+      "objects": [
+        "reuse arena_alloc",
+        "reuse world_runtime",
+        "reuse pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0a7d335523457065da33da56f3d06acfdc1dcf89cd4789a27ad39187266a7701"
+      }
+    },
+    "terrain_edit": {
+      "seconds": 2.133,
+      "objects": [
+        "reuse arena_alloc",
+        "reuse world_runtime",
+        "compile pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0608074197ea326140475961331e9e57a9d87e902633df5b0ab4eeacd4546efc"
+      }
+    },
+    "clean": {
+      "seconds": 3.719,
+      "objects": [
+        "compile arena_alloc",
+        "compile world_runtime",
+        "compile pcg_runtime"
+      ],
+      "sha256": {
+        "world_runtime.wasm": "ff5003706ef3e6f269bb4b4b85306be4c125a00a17c435fad32e0f087e4cdfdf",
+        "pcg_runtime.wasm": "0608074197ea326140475961331e9e57a9d87e902633df5b0ab4eeacd4546efc"
+      }
+    }
+  }
+}

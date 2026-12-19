@@ -52,7 +52,7 @@ from flint.platform.audio import NativeAudio
 from flint.platform.input import InputState, PAD_AXIS_LT
 from flint.platform.kms import KmsWindow
 from flint.platform.logind import LogindSession
-from flint.platform.macos_audio import MacOsAudio
+from flint.platform.macos_audio import MacOsAudioUnitSink
 from flint.platform.macos_window import CocoaWindow, cocoa_flip_y, cocoa_keycode_to_flint_key
 from flint.platform.os import LinuxGamepad, LockstepPeer, RollbackPeer, read_bytes
 from flint.platform.pulse import PulseClient
@@ -1147,7 +1147,7 @@ def test_f27_win32_macos_cross_platform_backends() raises:
     comptime assert conforms_to(Win32Window, WindowBackend)
     comptime assert conforms_to(CocoaWindow, WindowBackend)
     comptime assert conforms_to(Win32Audio, AudioBackend)
-    comptime assert conforms_to(MacOsAudio, AudioBackend)
+    comptime assert conforms_to(MacOsAudioUnitSink, AudioBackend)
 
     # Win32 & macOS protocol/encoding/coordinate/keymap helpers
     var wide = utf8_to_utf16le("Hi★", True)
@@ -1161,7 +1161,7 @@ def test_f27_win32_macos_cross_platform_backends() raises:
     var mac_w = CocoaWindow()
     assert_true(mac_w.content_scale() >= Float32(1.0))
 
-    # Win32Audio & MacOsAudio lifecycle + offline mixer exercise on Linux
+    # Win32Audio & MacOsAudioUnitSink lifecycle + offline mixer exercise on Linux
     var wa = Win32Audio()
     assert_false(wa.initialize())
     wa.trigger(1, Float32(1.0), Float32(0.8))
@@ -1170,11 +1170,11 @@ def test_f27_win32_macos_cross_platform_backends() raises:
     assert_true(len(wa.last_mixed_slot()) > 0)
     wa.shutdown()
 
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     assert_false(ma.initialize())
     ma.trigger(1, Float32(1.0), Float32(0.8))
     ma.set_ambient_drone(Float32(0.25))
-    ma.mix_into_slot(0, Float32(1.0), 64)
+    ma.mix_block(Float32(1.0), 64)
     ma.shutdown()
 
     var vk = VulkanGpu()

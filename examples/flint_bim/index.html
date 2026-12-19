@@ -1,0 +1,2072 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Flint BIM Studio v20.0 · Full Revit-Class Pure-Mojo WASM + WebGPU OpenBIM Platform</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta name="theme-color" content="#0b0f17" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d121a'/%3E%3Cpath d='M7 22V10l9-4 9 4v12l-9 4-9-4z' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M16 6v20M7 10l9 4 9-4' stroke='%23f59e0b' stroke-width='1.5' fill='none'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: rgba(13, 18, 28, 0.90);
+      --card: rgba(255, 255, 255, 0.04);
+      --border: rgba(148, 163, 184, 0.18);
+      --accent: #38bdf8;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --green: #10b981;
+      --purple: #a855f7;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: var(--bg);
+      color: var(--text); font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 12px;
+    }
+    #app { position: relative; width: 100vw; height: 100vh; overflow: hidden; }
+    #gpu-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+    #gpu-canvas:active { cursor: grabbing; }
+    #gpu-canvas.measure-mode { cursor: crosshair; }
+    #hud-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 6; }
+
+    /* Single-Row Compact Top Studio Toolbar */
+    .topbar {
+      position: absolute; top: 8px; left: 8px; right: 8px; z-index: 15;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 9px; border-radius: 11px;
+      background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+      flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    }
+    .topbar::-webkit-scrollbar { display: none; }
+    .brand { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+    .brand-mark {
+      width: 24px; height: 24px; border-radius: 6px;
+      background: linear-gradient(135deg, #0284c7, #38bdf8);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 10px; color: #04101a; font-family: var(--mono);
+    }
+    .brand-title { font-weight: 700; font-size: 11.5px; white-space: nowrap; }
+    .telemetry {
+      font-family: var(--mono); font-size: 9.5px; color: #cbd5e1; white-space: nowrap;
+      padding: 2px 6px; border-radius: 5px;
+      background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.25);
+    }
+    .telemetry b { color: var(--accent); }
+    .tool-group { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; flex-shrink: 0; }
+    .sep { width: 1px; height: 16px; background: var(--border); margin: 0 2px; }
+    .btn {
+      cursor: pointer; border: 1px solid transparent; background: rgba(255, 255, 255, 0.05);
+      color: var(--text); padding: 4px 6.5px; border-radius: 6px; font-size: 10px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 4px; transition: 0.14s; white-space: nowrap;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.12); border-color: rgba(255,255,255,0.14); }
+    .btn.active { background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #e0f2fe; }
+    .btn.green { background: rgba(16, 185, 129, 0.20); border-color: rgba(16, 185, 129, 0.65); color: #a7f3d0; }
+    .btn.primary { background: var(--accent); color: #04131f; font-weight: 700; }
+    .btn.primary:hover { background: #7dd3fc; }
+    select.btn { background: #162033; color: var(--text); border-color: var(--border); outline: none; }
+
+    /* Left & Right Docked Inspector Panels */
+    .side-panel {
+      position: absolute; top: 52px; bottom: 58px; z-index: 12;
+      width: 286px; display: flex; flex-direction: column;
+      border-radius: 11px; background: var(--panel); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+      overflow: hidden;
+    }
+    .side-left { left: 8px; }
+    .side-right { right: 8px; width: 294px; }
+    .tabs { display: flex; border-bottom: 1px solid var(--border); background: rgba(0, 0, 0, 0.24); }
+    .tab {
+      flex: 1; cursor: pointer; border: none; background: transparent; color: var(--muted);
+      padding: 8px 4px; font-size: 10.5px; font-weight: 600; border-bottom: 2px solid transparent;
+      display: flex; align-items: center; justify-content: center; gap: 4px;
+    }
+    .tab.active { color: var(--accent); border-bottom-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+    .badge {
+      font-family: var(--mono); font-size: 9px; padding: 1px 4.5px; border-radius: 99px;
+      background: rgba(239, 68, 68, 0.88); color: #fff; font-weight: 700;
+    }
+    .badge.ok { background: rgba(16, 185, 129, 0.88); color: #031f16; }
+    .panel-body { flex: 1; overflow-y: auto; padding: 9px; display: flex; flex-direction: column; gap: 9px; }
+    .sec-title {
+      font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted);
+      font-weight: 700; display: flex; align-items: center; justify-content: space-between;
+    }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip {
+      cursor: pointer; font-size: 9.5px; padding: 3.5px 7px; border-radius: 99px;
+      border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted);
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .chip .dot { width: 6px; height: 6px; border-radius: 50%; }
+    .chip.on { color: var(--text); border-color: rgba(255,255,255,0.32); background: rgba(255,255,255,0.10); }
+
+    .tree-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 7px; border-radius: 6px; background: var(--card); border: 1px solid transparent;
+      cursor: pointer; margin-bottom: 3px; font-size: 11px;
+    }
+    .tree-row:hover { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.08); }
+    .tree-row.selected { border-color: var(--accent); background: rgba(56, 189, 248, 0.18); }
+    .eye-btn { cursor: pointer; border: none; background: transparent; color: var(--text); font-size: 11px; padding: 1px 3px; }
+    .eye-btn.off { opacity: 0.30; }
+
+    .clash-card {
+      cursor: pointer; padding: 7px 8px; border-radius: 8px;
+      background: rgba(239, 68, 68, 0.10); border: 1px solid rgba(239, 68, 68, 0.34);
+      display: flex; flex-direction: column; gap: 3px; transition: 0.14s;
+    }
+    .clash-card.soft { background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.36); }
+    .clash-card:hover { border-color: #fff; }
+    .clash-card.active { border-color: #fff; box-shadow: 0 0 0 1px rgba(255,255,255,0.45); }
+    .clash-hdr { display: flex; justify-content: space-between; align-items: center; font-weight: 700; font-size: 10.5px; }
+    .clash-tag { font-family: var(--mono); font-size: 8.5px; padding: 1px 4.5px; border-radius: 4px; background: var(--red); color: #fff; }
+    .clash-card.soft .clash-tag { background: var(--amber); color: #1a1204; }
+
+    .ids-card {
+      cursor: pointer; padding: 7px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .ids-card:hover { border-color: var(--accent); }
+    .ids-bar { height: 4px; border-radius: 99px; background: rgba(239,68,68,0.45); overflow: hidden; }
+    .ids-bar-fill { height: 100%; background: var(--green); }
+
+    .qto-kpi { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+    .kpi-box { padding: 7px; border-radius: 7px; background: var(--card); border: 1px solid var(--border); }
+    .kpi-box span { display: block; font-size: 8.5px; color: var(--muted); text-transform: uppercase; }
+    .kpi-box strong { font-family: var(--mono); font-size: 12.5px; color: var(--accent); }
+    .kpi-box strong.green { color: var(--green); }
+    .qto-table { width: 100%; border-collapse: collapse; font-size: 9.5px; font-family: var(--mono); }
+    .qto-table th { text-align: left; color: var(--muted); padding: 3.5px; border-bottom: 1px solid var(--border); }
+    .qto-table td { padding: 3.5px; border-bottom: 1px solid rgba(255,255,255,0.05); }
+
+    .scen-btn {
+      cursor: pointer; width: 100%; text-align: left; padding: 6.5px 8px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      display: flex; justify-content: space-between; align-items: center; font-size: 10.5px;
+    }
+    .scen-btn.active { border-color: var(--green); background: rgba(16, 185, 129, 0.14); }
+
+    .query-box {
+      width: 100%; padding: 6px 8px; border-radius: 7px; font-size: 11px;
+      background: rgba(6, 10, 18, 0.84); border: 1px solid var(--border); color: var(--text);
+      outline: none; user-select: text; -webkit-user-select: text;
+    }
+    .query-box:focus { border-color: var(--accent); }
+    .slider-row { display: grid; grid-template-columns: 44px 1fr 38px; align-items: center; gap: 5px; font-size: 9.5px; font-family: var(--mono); }
+    .slider-row input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .prop-grid { display: grid; grid-template-columns: 88px 1fr; gap: 3px 7px; font-size: 10.5px; }
+    .prop-k { color: var(--muted); }
+    .prop-v { color: var(--text); font-family: var(--mono); font-size: 10px; word-break: break-all; }
+
+    /* Bottom 4D Schedule Dock */
+    .bottom-bar {
+      position: absolute; bottom: 8px; left: 8px; right: 8px; z-index: 14;
+      display: flex; align-items: center; gap: 10px; padding: 7px 12px; border-radius: 11px;
+      background: var(--panel); border: 1px solid var(--border); backdrop-filter: blur(14px);
+    }
+    .phase-pill { font-family: var(--mono); font-size: 10.5px; color: var(--amber); font-weight: 700; min-width: 168px; }
+    #slider-4d { flex: 1; accent-color: var(--amber); }
+
+    /* 2D Architectural Sheet, 2D Plan Editor, WebXR, AI & v20 Pro Studio Modals */
+    #sheet-modal, #xr-modal, #ai-modal, #plan2d-modal, #v20-modal {
+      display: none; position: absolute; inset: 0; z-index: 50;
+      background: rgba(6, 10, 18, 0.84); backdrop-filter: blur(8px);
+      align-items: center; justify-content: center; padding: 24px;
+    }
+    #sheet-modal.open, #xr-modal.open, #ai-modal.open, #plan2d-modal.open, #v20-modal.open { display: flex; }
+    .tool-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .tool-grid .btn { justify-content: center; padding: 5px 3px; font-size: 9.5px; }
+    .sim-card {
+      padding: 7px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .sim-readout { font-family: var(--mono); font-size: 9.5px; color: #cbd5e1; line-height: 1.45; }
+    .tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--border); background: rgba(0, 0, 0, 0.24); }
+    .tab {
+      flex: 1 1 30%; cursor: pointer; border: none; background: transparent; color: var(--muted);
+      padding: 6px 3px; font-size: 10px; font-weight: 600; border-bottom: 2px solid transparent;
+      display: flex; align-items: center; justify-content: center; gap: 3px;
+    }
+    .sheet-dialog {
+      width: min(980px, 94vw); max-height: 90vh; border-radius: 14px;
+      background: #0f172a; border: 1px solid var(--border);
+      display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 24px 64px rgba(0,0,0,0.6);
+    }
+    .sheet-hdr {
+      display: flex; align-items: center; justify-content: space-between; padding: 10px 14px;
+      border-bottom: 1px solid var(--border); background: #0b1120;
+    }
+    #sheet-preview { flex: 1; overflow: auto; padding: 12px; background: #1e293b; display: flex; justify-content: center; }
+    #sheet-preview svg { width: 100%; height: auto; max-height: 70vh; border-radius: 6px; }
+
+    #drop-overlay {
+      display: none; position: absolute; inset: 0; z-index: 40;
+      background: rgba(8, 16, 28, 0.88); border: 3px dashed var(--accent);
+      align-items: center; justify-content: center; flex-direction: column; gap: 10px;
+      font-size: 18px; font-weight: 700; color: var(--accent);
+    }
+    #drop-overlay.show { display: flex; }
+    #stream-overlay {
+      position: absolute; inset: 0; z-index: 35;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      background: radial-gradient(circle at 50% 42%, #131c2e, #090d14);
+      transition: opacity 0.3s;
+    }
+    #stream-overlay.done { opacity: 0; pointer-events: none; }
+    .stream-bar { width: 260px; height: 5px; border-radius: 99px; background: rgba(255,255,255,0.12); overflow: hidden; }
+    .stream-fill { width: 10%; height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8); transition: width 0.14s; }
+
+    @media (max-width: 960px) { .side-left, .side-right { width: 226px; } }
+    @media (max-width: 720px) { .side-left, .side-right { display: none; } }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <canvas id="gpu-canvas"></canvas>
+    <svg id="hud-svg"></svg>
+
+    <!-- Single-Row Studio Toolbar -->
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-mark">BIM</div>
+        <div class="brand-title">Flint BIM v20</div>
+        <div class="telemetry" id="telemetry-pill"><b>FLINT v20</b> · Loading…</div>
+      </div>
+
+      <div class="tool-group">
+        <button class="btn" data-view="iso">Iso</button>
+        <button class="btn" data-view="top">Top</button>
+        <button class="btn" data-view="front">Front</button>
+        <button class="btn" data-view="right">Right</button>
+        <div class="sep"></div>
+        <button class="btn" id="btn-grids" title="Toggle 3D Revit Datum Grids (A-D / 1-3) & Levels">⊞ Grids</button>
+        <button class="btn green" id="btn-plan2d" title="Open Bidirectional Interactive 2D Plan Editor (Draw Walls/Doors/MEP synced to 3D!)">📐 2D Plan</button>
+        <button class="btn" id="btn-section" title="6-Plane Hardware Section Box w/ ANSI-31 Solid Hatch (X)">✂ Section</button>
+        <button class="btn" id="btn-oit" title="Weighted Blended OIT Single-Pass Glazing/X-Ray">◈ OIT</button>
+        <button class="btn" id="btn-measure" title="3D Point-to-Point Laser Measure (M)">📏 Measure</button>
+        <button class="btn" id="btn-xray" title="Architectural X-Ray Ghosting">◇ X-Ray</button>
+        <button class="btn" id="btn-splats" title="Toggle Unified 3D Gaussian Splat Scan-to-BIM Overlay">☁ 3DGS</button>
+        <button class="btn" id="btn-gis" title="Toggle R6 Geospatial GIS Site Context & UTM RTE">🌍 GIS</button>
+        <button class="btn" id="btn-edges" title="Cycle CAD Edges: Off / Shaded+Edges / Hidden-Line Blueprint">✎ Edges</button>
+        <select class="btn" id="sel-color" title="Color Visualization Mode">
+          <option value="pbr">PBR</option>
+          <option value="disc">Discipline</option>
+          <option value="storey">Storey</option>
+          <option value="clash">Clash Map</option>
+          <option value="ids">IDS Pass/Fail</option>
+          <option value="carbon">6D Carbon</option>
+          <option value="fea">FEA Util</option>
+          <option value="thermal">Thermal Flux</option>
+          <option value="iot">7D IoT Twin</option>
+          <option value="diff">Git-BIM Diff</option>
+          <option value="cpm">4D Critical Path</option>
+          <option value="phasing">Renovation Phase</option>
+          <option value="scandev">3DGS Tolerance</option>
+        </select>
+        <div class="sep"></div>
+        <button class="btn green" id="btn-2d-sheet" title="6-Sheet Exact 2D HLR Construction Docs (PDF + SVG + R2000 DXF)">📄 Sheets</button>
+        <button class="btn" id="btn-xr" title="WebXR Vision Pro / Quest 3 Spatial Construction & QR Handoff">🥽 XR</button>
+        <button class="btn" id="btn-ai-hub" title="Open Industry Benchmarks & Signed MCP4IFC Autonomous AI">🤖 AI/Bench</button>
+        <button class="btn primary" id="btn-import" title="Import .ifc / .ifcx / .flbim / .dxf / .ids / .splat (Zero server upload!)">⬆ Import</button>
+        <input type="file" id="file-input" accept=".ifc,.ifcx,.flbim,.json,.dxf,.ids,.xml,.splat" style="display:none" />
+        <button class="btn primary" id="btn-export-ifc-step" title="Export Standards-Compliant ISO 10303-21 STEP .ifc (Opens in Revit / ArchiCAD / Bonsai!)">↓ .IFC</button>
+        <button class="btn" id="btn-export-qto" title="Download 5D/6D QTO + Carbon CSV">↓ QTO</button>
+        <button class="btn" id="btn-export-ifcx" title="Download IFC5 (.ifcx) ECS JSON">↓ IFC5</button>
+        <button class="btn" id="btn-export-bcf" title="Download BCF 3.0 Clashes JSON">↓ BCF</button>
+      </div>
+    </div>
+
+    <!-- Left Panel: Model / Clashes / IDS / 5D-6D -->
+    <div class="side-panel side-left">
+      <div class="tabs">
+        <button class="tab active" data-tab="author">Author</button>
+        <button class="tab" data-tab="pro">Pro v7-14</button>
+        <button class="tab" data-tab="ent">Ent v15-20</button>
+        <button class="tab" data-tab="tree">Model</button>
+        <button class="tab" data-tab="clashes">Clash <span class="badge" id="clash-badge">0</span></button>
+        <button class="tab" data-tab="ids">IDS <span class="badge ok" id="ids-badge">0%</span></button>
+        <button class="tab" data-tab="qto">5D/6D</button>
+        <button class="tab" data-tab="sim">Physics</button>
+        <button class="tab" data-tab="twin">Twin/Git</button>
+        <button class="tab" data-tab="docs">Docs/AI</button>
+      </div>
+
+      <!-- Tab Pro (v7-v14): Compound Walls, Sloped Roofs, Stairs, Toposolid, Families, Dynamo, MEP/Panel, Rebar, EQ/Details, Phasing -->
+      <div class="panel-body" id="tab-pro" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">v7 · Compound Walls, Sloped Roofs &amp; Rooms</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-v7-roof" style="flex:1">
+              <option value="0">Gable Roof (22°)</option>
+              <option value="1">Hip Roof (22°)</option>
+              <option value="2">Mono-Slope (14°)</option>
+            </select>
+            <button class="btn primary" id="btn-v7-roof">Add 3D Roof</button>
+          </div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v7-wall" style="flex:1;justify-content:center">🧱 Wall Layers</button>
+            <button class="btn green" id="btn-v7-rooms" style="flex:1;justify-content:center">🏷 Room Sched</button>
+          </div>
+          <div id="v7-readout" class="sim-readout" style="color:var(--muted)">Mojo ISO 6946 compound wall &amp; sloped roof generator ready.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v8 · IBC Stairs &amp; Toposolid Cut/Fill (Mojo)</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v8-stair" style="flex:1;justify-content:center">🪜 IBC U-Stair</button>
+            <button class="btn green" id="btn-v8-topo" style="flex:1;justify-content:center">⛰ Toposolid</button>
+          </div>
+          <div class="slider-row"><span>Pad</span><input type="range" id="sl-v8-pad" min="-2.0" max="2.0" step="0.2" value="0.2" /><span id="v-v8-pad">0.2m</span></div>
+          <div id="v8-readout" class="sim-readout" style="color:var(--muted)">2R+T stair check &amp; 24×24 cut/fill terrain grading.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v9-v10 · Custom 3D Families &amp; Flint Dynamo</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-v9-family" style="flex:1;justify-content:center">⚙ Family Editor</button>
+            <button class="btn green" id="btn-v10-dynamo" style="flex:1;justify-content:center">⚡ Flint Dynamo</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v11-v12 · ASHRAE MEP, Panel LP-1 &amp; 3D Rebar</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v11-mep" style="flex:1;justify-content:center">⚡ Panel &amp; MEP</button>
+            <button class="btn primary" id="btn-v12-rebar" style="flex:1;justify-content:center">🔩 3D Rebar BBS</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v13-v14 · EQ Constraints, 1:5 Detail, Phasing &amp; Options</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn" id="btn-v13-eq" style="flex:1;justify-content:center">⬌ EQ Columns</button>
+            <button class="btn green" id="btn-v13-detail" style="flex:1;justify-content:center">📐 1:5 Detail</button>
+            <button class="btn" id="btn-v14-composer" style="flex:1;justify-content:center">🗂 Sheet</button>
+          </div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-v14-phase" style="flex:1">
+              <option value="all">Phase: Show All</option>
+              <option value="demo">Phase: Existing + Demo</option>
+              <option value="complete">Phase: Complete</option>
+            </select>
+            <select class="btn" id="sel-v14-option" style="flex:1">
+              <option value="opt_a_curtain">Opt A: Curtain Wall</option>
+              <option value="opt_b_brise_soleil">Opt B: Brise-Soleil</option>
+              <option value="opt_c_timber_atrium">Opt C: CLT Atrium</option>
+            </select>
+          </div>
+          <div id="v13-readout" class="sim-readout" style="color:var(--muted)">EQ lock, D-501 CSI detail, Renovation Phasing &amp; Design Options.</div>
+        </div>
+      </div>
+
+      <!-- Tab Enterprise (v15-v20): Worksets, 4D CPM/EVM, 5D CSI, Field QA, Copilot, Pareto, Campus & 14/14 Certification -->
+      <div class="panel-body" id="tab-ent" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">v19 · Generative AI BIM Copilot (Offline)</div>
+          <div style="display:flex;gap:4px">
+            <input type="text" class="query-box" id="inp-copilot" placeholder='e.g. "Add gable roof 22 deg" or "Balance panel"' style="flex:1" />
+            <button class="btn primary" id="btn-v19-run">Run</button>
+          </div>
+          <div class="chip-row">
+            <button class="chip on" data-cop="Add gable roof 22 deg">Gable Roof</button>
+            <button class="chip on" data-cop="Run Dynamo solar louvers">Dynamo Louvers</button>
+            <button class="chip on" data-cop="Balance electrical panel">Balance LP-1</button>
+            <button class="chip on" data-cop="Optimize for low carbon and FEA pass">Pareto Opt</button>
+          </div>
+          <div id="copilot-out" class="sim-readout" style="color:var(--muted)">Natural-language multi-step generative BIM commands.</div>
+          <button class="btn green" id="btn-v19-pareto" style="justify-content:center">📈 Multi-Objective Pareto Optimizer (24 Designs)</button>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v15-v18 · Worksharing, 4D CPM, 5D CSI &amp; Field QA</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px">
+            <button class="btn" id="btn-v15-sync" style="justify-content:center">🔄 Sync Central</button>
+            <button class="btn primary" id="btn-v16-cpm" style="justify-content:center">📅 4D CPM / EVM</button>
+            <button class="btn green" id="btn-v17-csi" style="justify-content:center">💵 5D CSI S-Curve</button>
+            <button class="btn" id="btn-v18-field" style="justify-content:center">🦺 Field QA / 3DGS</button>
+          </div>
+          <div id="v15-readout" class="sim-readout" style="color:var(--muted)">4 Worksets active · CPM 24-wk critical path · CSI MasterFormat.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">v20 · Campus Portfolio &amp; Certification</div>
+          <button class="btn primary" id="btn-v20-campus" style="justify-content:center">🏙 3-Building UTM Campus Portfolio</button>
+          <button class="btn green" id="btn-v20-cert" style="justify-content:center">🏆 Run Full v7 → v20 Certification (14/14)</button>
+        </div>
+      </div>
+
+      <!-- Tab 0: Flint BIM v6.0 Parametric Revit-Style Authoring Studio -->
+      <div class="panel-body" id="tab-author">
+        <div class="sim-card">
+          <div class="sec-title">3D / 2D Parametric Sketch Tools <span id="author-tool-lbl" style="color:var(--accent);font-family:var(--mono)">Select</span></div>
+          <div class="tool-grid" id="author-tools">
+            <button class="btn active" data-tool="select" title="Select / Inspect (V)">↖ Select</button>
+            <button class="btn" data-tool="wall" title="Click 2 points to draw Wall w/ auto corner L/T-joins (W)">🧱 Wall</button>
+            <button class="btn" data-tool="door" title="Click any Wall to CSG-cut & place Door (D)">🚪 Door</button>
+            <button class="btn" data-tool="window" title="Click any Wall to CSG-cut & place Window (N)">🪟 Win</button>
+            <button class="btn" data-tool="column" title="Click grid point to place full-height Column (C)">▮ Col</button>
+            <button class="btn" data-tool="beam" title="Click 2 points to span Wide-Flange I-Beam (B)">═ Beam</button>
+            <button class="btn" data-tool="slab" title="Click 2 corners to pour Concrete Deck Slab (S)">▭ Slab</button>
+            <button class="btn" data-tool="mep" title="Click points to route Bishop-frame Swept Pipe/Duct (P)">〰 MEP</button>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:2px">
+            <select class="btn" id="sel-author-level" style="flex:1"></select>
+            <button class="btn green" id="btn-open-plan2d-tab" title="Open Bidirectional 2D Plan Editor">📐 2D Plan</button>
+            <button class="btn" id="btn-author-del" title="Soft-delete selected element">🗑</button>
+          </div>
+          <div id="author-hint" class="sim-readout" style="color:var(--muted)">Pick a sketch tool above &amp; click directly in 3D or open 2D Plan Editor.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Revit Family &amp; Type Editor <span id="type-inst-count" style="color:var(--green);font-family:var(--mono)"></span></div>
+          <select class="btn" id="sel-family-type" style="width:100%"></select>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:2px">
+            <label style="font-size:9.5px;color:var(--muted)">Width/Thk (m)<input class="query-box" id="inp-type-w" type="number" step="0.05" value="0.25" style="padding:3px 5px;margin-top:2px"/></label>
+            <label style="font-size:9.5px;color:var(--muted)">Height/Dep (m)<input class="query-box" id="inp-type-h" type="number" step="0.1" value="3.80" style="padding:3px 5px;margin-top:2px"/></label>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center">
+            <label style="font-size:9.5px;color:var(--muted);flex:1">Fire (min)<input class="query-box" id="inp-type-fire" type="number" step="30" value="120" style="padding:3px 5px;margin-top:2px"/></label>
+            <button class="btn primary" id="btn-apply-type" style="margin-top:13px">Apply All Instances</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Datum Levels &amp; Grids (Mojo Constraints) <button class="btn" id="btn-add-level" style="padding:1px 5px;font-size:9px">+ Level</button></div>
+          <div id="datum-levels-list" style="display:flex;flex-direction:column;gap:3px"></div>
+          <div class="sec-title" style="margin-top:3px">Structural Grids (Shift Moves Attached Columns/Walls)</div>
+          <div id="datum-grids-list" style="display:flex;flex-direction:column;gap:3px"></div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">ISO 10303-21 STEP Round-Trip</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-export-ifc-tab" style="flex:1;justify-content:center">↓ Export IFC4 .ifc</button>
+            <button class="btn green" id="btn-test-roundtrip" style="flex:1;justify-content:center">↺ Test Round-Trip</button>
+          </div>
+          <div id="ifc-rt-status" class="sim-readout" style="color:var(--muted)">Full IFC4 STEP export w/ CSG openings &amp; swept pipes.</div>
+        </div>
+      </div>
+
+      <!-- Tab 1: Spatial Tree, IFC4.3 Samples & .flbim Streaming Cache -->
+      <div class="panel-body" id="tab-tree" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">IFC4.3 Models &amp; .flbim Cache</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-sample" style="flex:1;min-width:0">
+              <option value="meridian">Flint Meridian HQ (4-Story)</option>
+              <option value="AC20-FZK-Haus (CSG Voids)">AC20-FZK-Haus (CSG Voids)</option>
+              <option value="Duplex_A (Federated MEP)">Duplex_A (Federated MEP)</option>
+              <option value="Bent Rebar & Pipe Gallery (SweptDiskSolid)">Bent Rebar &amp; Swept Pipes</option>
+            </select>
+            <button class="btn primary" id="btn-load-sample">Load</button>
+          </div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">
+            <button class="btn" id="btn-export-flbim" title="Export Zero-Copy Binary .flbim">↓ .flbim</button>
+            <button class="btn" id="btn-cache-opfs" title="Save to OPFS/IDB Offline Cache">💾 OPFS</button>
+            <button class="btn" id="btn-stress-100k" title="Toggle 100,000 Instanced BIM Stress Batch">⚡ 100K</button>
+          </div>
+          <div id="sample-stats" class="sim-readout" style="color:var(--muted)">Ready · Zero-copy Mojo SoA + Worker</div>
+        </div>
+        <div class="sec-title">
+          Disciplines
+          <label style="display:flex;align-items:center;gap:4px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--text);cursor:pointer" title="Append imported files onto current model instead of replacing">
+            <input type="checkbox" id="chk-federate" /> Federate
+          </label>
+        </div>
+        <div class="chip-row" id="disc-chips"></div>
+        <div class="sec-title" style="margin-top:3px">Storeys (Spatial Tree) <button class="btn" id="btn-disc-all" style="padding:1px 5px;font-size:9px">All</button></div>
+        <div id="storey-tree"></div>
+        <div class="sec-title" style="margin-top:3px">Elements <span id="elem-count-lbl" style="font-family:var(--mono);color:var(--accent)">0</span></div>
+        <div id="elem-list"></div>
+      </div>
+
+      <!-- Tab 2: Mojo Clash Engine + 1-Click Auto-Resolve -->
+      <div class="panel-body" id="tab-clashes" style="display:none">
+        <div class="sec-title">Mojo Clash Solver <span id="clash-ms" style="font-family:var(--mono);color:var(--green)">0.1 ms</span></div>
+        <div class="slider-row">
+          <span>Clear.</span>
+          <input type="range" id="slider-tol" min="10" max="150" value="50" />
+          <span id="tol-val">50mm</span>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn primary" id="btn-resolve-all" style="flex:1;justify-content:center" title="Automatically reroute all clashing MEP elements in Mojo WASM">✨ Auto-Resolve All</button>
+          <button class="btn" id="btn-undo-clash" title="Undo last parametric move">↩ Undo</button>
+        </div>
+        <div class="sim-card">
+          <div class="sec-title">R9 WebGPU Compute LBVH Broad-Phase</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn green" id="btn-gpu-lbvh-10k" style="flex:1;justify-content:center">⚡ 10K GPU Clash</button>
+            <button class="btn" id="btn-gpu-lbvh-100k" style="flex:1;justify-content:center">⚡ 100K GPU</button>
+          </div>
+          <div id="gpu-clash-readout" class="sim-readout">30-bit Morton LBVH compute shader ready.</div>
+        </div>
+        <div id="fix-banner" style="display:none;padding:6px 8px;border-radius:7px;background:rgba(16,185,129,0.14);border:1px solid var(--green);font-size:10px;color:#a7f3d0"></div>
+        <div id="clash-list" style="display:flex;flex-direction:column;gap:5px"></div>
+      </div>
+
+      <!-- Tab 3: buildingSMART IDS 1.0 Compliance Auditor -->
+      <div class="panel-body" id="tab-ids" style="display:none">
+        <div class="sec-title">buildingSMART IDS 1.0 <span id="ids-ms" style="font-family:var(--mono);color:var(--green)">0.2 ms</span></div>
+        <div class="qto-kpi">
+          <div class="kpi-box"><span>Compliance</span><strong id="ids-score" class="green">0%</strong></div>
+          <div class="kpi-box"><span>Failing Checks</span><strong id="ids-fails" style="color:var(--red)">0</strong></div>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn green" id="btn-ids-color" style="flex:1;justify-content:center">🎨 3D Pass/Fail Map</button>
+          <button class="btn" id="btn-ids-export">↓ Audit JSON</button>
+        </div>
+        <div id="ids-list" style="display:flex;flex-direction:column;gap:5px"></div>
+      </div>
+
+      <!-- Tab 4: 5D Cost + 6D Embodied Carbon LCA Simulator -->
+      <div class="panel-body" id="tab-qto" style="display:none">
+        <div class="qto-kpi">
+          <div class="kpi-box"><span>5D Est. Cost</span><strong id="qto-cost">$0</strong></div>
+          <div class="kpi-box"><span>6D Embodied CO₂</span><strong id="qto-co2" class="green">0 t</strong></div>
+          <div class="kpi-box"><span>CO₂ Intensity</span><strong id="qto-co2m2">0 kg/m²</strong></div>
+          <div class="kpi-box"><span>Total Volume</span><strong id="qto-vol">0 m³</strong></div>
+        </div>
+        <div class="sec-title">6D Decarbonization What-If <span id="co2-delta" style="color:var(--green);font-family:var(--mono)">Baseline</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <button class="scen-btn active" data-scen="0"><span>0 · Baseline Steel + OPC</span><span style="font-family:var(--mono);color:var(--muted)">100%</span></button>
+          <button class="scen-btn" data-scen="1"><span>1 · EAF Recycled + SCM Concrete</span><span style="font-family:var(--mono);color:var(--green)">~-42% CO₂</span></button>
+          <button class="scen-btn" data-scen="2"><span>2 · Hybrid Mass Timber CLT</span><span style="font-family:var(--mono);color:var(--green)">~-68% CO₂</span></button>
+        </div>
+        <div class="sec-title">By Discipline</div>
+        <table class="qto-table">
+          <thead><tr><th>Disc</th><th>Qty</th><th>tCO₂e</th><th>Cost</th></tr></thead>
+          <tbody id="qto-tbody"></tbody>
+        </table>
+      </div>
+
+      <!-- Tab 5: Wave 3 Pure-Mojo WASM Multiphysics (R10 FEA, R11 Acoustics, R12 Egress, R13 LCA) -->
+      <div class="panel-body" id="tab-sim" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">R10 Structural FEA (Mojo WASM)</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-fea-combo" style="flex:1">
+              <option value="0">1.2D + 1.6L Gravity</option>
+              <option value="1">1.2D + 1.0W + L Wind</option>
+              <option value="2">1.2D + 1.0E Seismic</option>
+            </select>
+            <button class="btn primary" id="btn-run-fea">Solve FEA</button>
+          </div>
+          <div class="slider-row"><span>Defl×</span><input type="range" id="sl-fea-exag" min="0" max="100" value="0" /><span id="v-fea-exag">0×</span></div>
+          <div id="fea-readout" class="sim-readout">Click Solve FEA for live Euler-Bernoulli deflection &amp; utilization map.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R11 Room Acoustics (Sabine/BVH Rays)</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <label style="display:flex;align-items:center;gap:4px;font-size:10px;cursor:pointer"><input type="checkbox" id="chk-acoust-baffles" /> NRC 0.85 Baffles</label>
+            <button class="btn green" id="btn-run-acoust">🔊 Toggle 3D Rays</button>
+          </div>
+          <div id="acoust-readout" class="sim-readout">6-band Sabine/Eyring RT60 + 512-ray 3D trace ready.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R12 Fire &amp; Crowd Egress (SIMD ORCA)</div>
+          <div style="display:flex;gap:4px;align-items:center">
+            <button class="btn primary" id="btn-egress-play" style="flex:1;justify-content:center">▶ Run Egress</button>
+            <button class="btn" id="btn-egress-reset">↺</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:4px;font-size:10px;cursor:pointer"><input type="checkbox" id="chk-egress-fire" /> Smoke-Block South Exit (Reroute Test)</label>
+          <div id="egress-readout" class="sim-readout">160 virtual occupants ready across 4 storeys (IBC Ch. 10).</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R13 60-Yr Whole-Life Carbon &amp; Thermal</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
+            <label style="display:flex;align-items:center;gap:4px;font-size:10px;cursor:pointer"><input type="checkbox" id="chk-lca-triple" /> Triple Low-E + Louvers</label>
+            <button class="btn" id="btn-run-lca">🌡 Thermal Map</button>
+          </div>
+          <div class="slider-row"><span>Grid</span><input type="range" id="sl-grid-co2" min="40" max="600" step="20" value="380" /><span id="v-grid-co2">380g</span></div>
+          <div id="lca-readout" class="sim-readout">EN 15978 A1-C4/D &amp; ASHRAE U-value ready.</div>
+        </div>
+      </div>
+
+      <!-- Tab 6: Wave 4 7D Twin, Brick/REC, Git-BIM Diff, Multiplayer CRDT & WebXR -->
+      <div class="panel-body" id="tab-twin" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">R14 7D COBie + Brick/REC + Live BMS</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn green" id="btn-iot-toggle" style="flex:1;justify-content:center">📡 Start Live BMS</button>
+            <select class="btn" id="sel-iot-metric">
+              <option value="temp">Temp °C</option>
+              <option value="co2">CO₂ ppm</option>
+              <option value="power">Power kW</option>
+              <option value="occupancy">Occupancy</option>
+            </select>
+          </div>
+          <div id="iot-readout" class="sim-readout">Live MQTT-over-WS / BMS space telemetry ready.</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-brick-q" style="flex:1">
+              <option value="">Brick/REC Semantic Query…</option>
+              <option value="ahu_feeds_spaces">AHU-01 → Ducts → Spaces</option>
+              <option value="chiller_loop">Chiller → Chilled Water Pipes</option>
+              <option value="fire_protection">Fire Pump → Sprinklers</option>
+              <option value="electrical_distribution">Panels → Cable Trays</option>
+            </select>
+            <button class="btn" id="btn-export-cobie">↓ COBie</button>
+          </div>
+          <div id="brick-readout" class="sim-readout" style="color:var(--muted)">Harmonized Brick 1.3 + RealEstateCore graph.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R15 Git-BIM Branches &amp; 3D Revision Diff</div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-git-branch" style="flex:1"></select>
+            <button class="btn primary" id="btn-git-diff">3D Diff</button>
+            <button class="btn" id="btn-git-commit">Commit</button>
+          </div>
+          <div id="git-diff-readout" class="sim-readout">Compare main vs feat/mass-timber-clt or fix/mep-reroute-v2.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R16 CRDT Collab &amp; ISO 19650 CDE <span id="crdt-peers" style="color:var(--green)">1 online</span></div>
+          <div style="display:flex;gap:4px">
+            <select class="btn" id="sel-cde-status" style="flex:1">
+              <option value="WIP">WIP · Work In Progress</option>
+              <option value="S2" selected>S2 · Suitable for Info</option>
+              <option value="S3">S3 · Review &amp; Comment</option>
+              <option value="A1">A1 · Authorized</option>
+              <option value="CR">CR · As-Built Record</option>
+            </select>
+            <button class="btn" id="btn-crdt-sync-sb">Sync Cut</button>
+          </div>
+          <div id="crdt-status" class="sim-readout" style="color:var(--muted)">BroadcastChannel CRDT active (open 2nd tab to live sync!).</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R17 WebXR Spatial Construction</div>
+          <button class="btn primary" id="btn-open-xr-tab" style="justify-content:center">🥽 Open Vision Pro / Quest 3 + QR Handoff</button>
+        </div>
+      </div>
+
+      <!-- Tab 7: Wave 5 6-Sheet HLR Docs, Signed MCP4IFC, BIM-Edit & Open Benchmarks -->
+      <div class="panel-body" id="tab-docs" style="display:none">
+        <div class="sim-card">
+          <div class="sec-title">R18 6-Sheet Exact 2D HLR Docs</div>
+          <div class="sim-readout">Auto-generates A-101..A-104 Plans, A-201 Elevations (HLR), A-301 Section, A-601 Schedules + R15 Rev Clouds.</div>
+          <button class="btn green" id="btn-open-hlr-sheets" style="justify-content:center">📐 Open 6-Sheet HLR Composer (PDF/SVG/DXF)</button>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R19 Signed 28-Tool MCP4IFC + Autonomous AI</div>
+          <div class="sim-readout">HMAC-SHA256 monotonic anti-replay envelopes matching <code>flint.devtools.mcp_auth</code>.</div>
+          <button class="btn primary" id="btn-run-agent" style="justify-content:center">🤖 Run 5-Step Autonomous Penthouse Agent</button>
+          <button class="btn" id="btn-run-bimedit" style="justify-content:center">🧪 Run 12-Case BIM-Edit / ifc-bench v2</button>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">R20 Open Industry Benchmark Suite</div>
+          <div class="sim-readout">Live measured Flint BIM v5 vs ifc-lite / ThatOpen / xeokit + Air-Gapped PWA.</div>
+          <button class="btn green" id="btn-run-openbench" style="justify-content:center">📊 Run Open Industry Benchmarks</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Right Panel: Semantic Query + Section Box + Solar Study + Parametric Property Inspector -->
+    <div class="side-panel side-right">
+      <div class="panel-body">
+        <div class="sec-title">AI / Semantic BIM Query <span id="query-hits" style="color:var(--accent);font-family:var(--mono)"></span></div>
+        <input type="text" class="query-box" id="query-input" placeholder='Try: "clashes", "ids fail", "hvac", "carbon > 4000"' />
+
+        <div class="sec-title">
+          6-Plane Section Box
+          <div style="display:flex;gap:3px">
+            <button class="btn" id="btn-slice-l2" style="padding:2px 5px;font-size:9px">Cut L2</button>
+            <button class="btn" id="btn-sec-reset" style="padding:2px 5px;font-size:9px">Reset</button>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div class="slider-row"><span>X Min</span><input type="range" id="sb-minx" min="-14" max="14" step="0.2" value="-14" /><span id="v-minx">-14</span></div>
+          <div class="slider-row"><span>X Max</span><input type="range" id="sb-maxx" min="-14" max="14" step="0.2" value="14" /><span id="v-maxx">14</span></div>
+          <div class="slider-row"><span>Y Min</span><input type="range" id="sb-miny" min="-2" max="16" step="0.2" value="-2" /><span id="v-miny">-2</span></div>
+          <div class="slider-row"><span>Y Max</span><input type="range" id="sb-maxy" min="-2" max="16" step="0.2" value="16" /><span id="v-maxy">16</span></div>
+          <div class="slider-row"><span>Z Min</span><input type="range" id="sb-minz" min="-10" max="10" step="0.2" value="-10" /><span id="v-minz">-10</span></div>
+          <div class="slider-row"><span>Z Max</span><input type="range" id="sb-maxz" min="-10" max="10" step="0.2" value="10" /><span id="v-maxz">10</span></div>
+        </div>
+
+        <div class="sec-title">Solar Shadow Study <span id="solar-alt" style="font-family:var(--mono);color:var(--amber)">48° Alt</span></div>
+        <div style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div class="slider-row"><span>Hour</span><input type="range" id="sol-hour" min="6.5" max="19.5" step="0.25" value="14.5" /><span id="v-hour">14:30</span></div>
+          <div class="slider-row"><span>Day</span><input type="range" id="sol-day" min="1" max="365" step="5" value="172" /><span id="v-day">Jun 21</span></div>
+        </div>
+
+        <div class="sec-title">
+          IFC Inspector & Parametric Edit
+          <div style="display:flex;gap:3px">
+            <button class="btn" id="btn-focus-sel" style="padding:2px 5px;font-size:9px">Focus</button>
+            <button class="btn" id="btn-clear-sel" style="padding:2px 5px;font-size:9px">Clear</button>
+          </div>
+        </div>
+        <div id="prop-panel" style="padding:7px;border-radius:7px;background:var(--card);border:1px solid var(--border)">
+          <div style="color:var(--muted);font-size:10.5px">Click any 3D element or clash to inspect IFC Property Sets, 6D Carbon, IDS status & live edit.</div>
+        </div>
+
+        <div id="measure-box" style="display:none;padding:7px;border-radius:7px;background:rgba(56,189,248,0.12);border:1px solid var(--accent)">
+          <div class="sec-title" style="color:var(--accent)">3D Laser Measure <button class="btn" id="btn-clear-meas" style="padding:1px 5px;font-size:9px">Reset</button></div>
+          <div id="measure-readout" style="font-family:var(--mono);font-size:10.5px;margin-top:4px">Click point A on any 3D surface…</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom 4D Construction Schedule Dock -->
+    <div class="bottom-bar">
+      <button class="btn primary" id="btn-play-4d">▶ 4D Play</button>
+      <div class="phase-pill" id="phase-label">Week 24 / 24 · Complete</div>
+      <input type="range" id="slider-4d" min="1" max="24" value="24" />
+      <span id="rte-hud" style="font-family:var(--mono);color:var(--accent);font-size:9.5px;white-space:nowrap">EPSG:32610 · RTE &lt;0.001mm</span>
+      <span id="pwa-badge" style="font-family:var(--mono);color:var(--green);font-size:9px;white-space:nowrap">v5.0 Local</span>
+    </div>
+
+    <!-- R18 6-Sheet Exact 2D HLR Construction Documentation Modal -->
+    <div id="sheet-modal">
+      <div class="sheet-dialog">
+        <div class="sheet-hdr">
+          <div style="display:flex;align-items:center;gap:8px">
+            <select class="btn" id="sel-sheet-id"></select>
+            <span id="sheet-meta" style="font-family:var(--mono);font-size:10px;color:var(--accent)">Exact 2D HLR</span>
+            <label style="display:flex;align-items:center;gap:4px;font-size:10px;cursor:pointer"><input type="checkbox" id="chk-sheet-revcloud" checked /> Rev Clouds</label>
+          </div>
+          <div style="display:flex;gap:5px">
+            <button class="btn primary" id="btn-dl-pdf">↓ Vector .PDF (All)</button>
+            <button class="btn green" id="btn-dl-hlr-svg">↓ .SVG</button>
+            <button class="btn" id="btn-dl-hlr-dxf">↓ AutoCAD .DXF</button>
+            <button class="btn" id="btn-close-sheet">✕</button>
+          </div>
+        </div>
+        <div id="sheet-preview"></div>
+      </div>
+    </div>
+
+    <!-- Bidirectional Interactive 2D Architectural Plan Editor Modal (v6.0 Browser Revit) -->
+    <div id="plan2d-modal">
+      <div class="sheet-dialog" style="width:min(1040px,96vw);height:min(86vh,760px)">
+        <div class="sheet-hdr">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b style="color:var(--accent);font-size:12.5px">📐 Bidirectional 2D Plan Editor (Synced Live to 3D WebGPU)</b>
+            <select class="btn" id="sel-plan2d-level"></select>
+            <div style="display:flex;gap:3px" id="plan2d-tools">
+              <button class="btn active" data-p2tool="select">↖ Select/Drag</button>
+              <button class="btn" data-p2tool="wall">🧱 Wall</button>
+              <button class="btn" data-p2tool="door">🚪 Door</button>
+              <button class="btn" data-p2tool="window">🪟 Window</button>
+              <button class="btn" data-p2tool="column">▮ Col</button>
+              <button class="btn" data-p2tool="beam">═ Beam</button>
+              <button class="btn" data-p2tool="mep">〰 MEP Pipe</button>
+            </div>
+          </div>
+          <button class="btn" id="btn-close-plan2d">✕ Close</button>
+        </div>
+        <div id="plan2d-host" style="flex:1;position:relative;background:#0a0f1a;overflow:hidden"></div>
+      </div>
+    </div>
+
+    <!-- Unified v7 -> v20 Pro Revit & Enterprise Workbench Modal -->
+    <div id="v20-modal">
+      <div class="sheet-dialog" style="width:min(980px,95vw);max-height:90vh">
+        <div class="sheet-hdr">
+          <div id="v20-modal-title" style="font-weight:700;font-size:13px;color:var(--accent)">Flint BIM Studio v20.0</div>
+          <button class="btn" id="btn-v20-close">✕ Close</button>
+        </div>
+        <div id="v20-modal-body" style="padding:14px;overflow:auto;max-height:78vh"></div>
+      </div>
+    </div>
+
+    <!-- R17 WebXR Spatial Construction & QR Handoff Modal -->
+    <div id="xr-modal">
+      <div class="sheet-dialog" style="width:min(640px,92vw)">
+        <div class="sheet-hdr">
+          <div style="font-weight:700;font-size:13px;color:var(--accent)">🥽 WebXR Spatial Construction Mode</div>
+          <button class="btn" id="btn-close-xr">✕ Close</button>
+        </div>
+        <div id="xr-content" style="padding:16px"></div>
+      </div>
+    </div>
+
+    <!-- R19-R20 Autonomous AI Agent, BIM-Edit & Open Industry Benchmark Modal -->
+    <div id="ai-modal">
+      <div class="sheet-dialog" style="width:min(860px,94vw)">
+        <div class="sheet-hdr">
+          <div style="font-weight:700;font-size:13px;color:var(--accent)">🤖 Signed MCP4IFC Autonomous Agent &amp; Open Industry Benchmarks</div>
+          <button class="btn" id="btn-close-ai">✕ Close</button>
+        </div>
+        <div id="ai-console" style="padding:14px;overflow:auto;max-height:74vh;font-size:11px"></div>
+      </div>
+    </div>
+
+    <div id="drop-overlay">
+      <div>Drop <code>.ifc</code>, <code>.ifcx</code>, <code>.flbim</code>, <code>.dxf</code>, <code>.ids</code>, or <code>.splat</code></div>
+      <div style="font-size:12px;color:var(--text);font-weight:400">100% browser-local Pure-Mojo WASM — zero server upload</div>
+    </div>
+
+    <div id="stream-overlay">
+      <div class="brand-mark" style="width:42px;height:42px;font-size:16px">BIM</div>
+      <div style="font-size:18px;font-weight:700">Flint BIM Studio v20.0</div>
+      <div class="stream-bar"><div class="stream-fill" id="stream-fill"></div></div>
+      <div id="stream-lbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Streaming Pure-Mojo WASM…</div>
+    </div>
+  </div>
+
+  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v20.0 Revit-Class + Enterprise OpenBIM Platform -->
+  <script src="/tools/sketch_wasm_math.js?v=20.0"></script>
+  <script src="/tools/sketch_stream.js?v=20.0"></script>
+  <script src="/tools/sketch_meshlets.js?v=20.0"></script>
+  <script src="/tools/sketch_megabuffer.js?v=20.0"></script>
+  <script src="/tools/sketch_visbuffer.js?v=20.0"></script>
+  <script src="/tools/sketch_webgpu.js?v=20.0"></script>
+  <script src="./bim_io.js?v=20.0"></script>
+  <script src="./bim_ids_cad.js?v=20.0"></script>
+  <script src="./bim_gpu_compute.js?v=20.0"></script>
+  <script src="./bim_twin_collab.js?v=20.0"></script>
+  <script src="./bim_sheets_hlr.js?v=20.0"></script>
+  <script src="./bim_agent_bench.js?v=20.0"></script>
+  <script src="./bim_author_revit.js?v=20.0"></script>
+  <script src="./bim_revit_arch_dynamo.js?v=20.0"></script>
+  <script src="./bim_mep_draft_phase.js?v=20.0"></script>
+  <script src="./bim_enterprise_field.js?v=20.0"></script>
+  <script src="./bim_copilot_v20.js?v=20.0"></script>
+  <script src="./bim_v20_studio.js?v=20.2"></script>
+  <script src="./bim_v5_app.js?v=20.0"></script>
+
+  <script type="module">
+    const { IFC_CLASSES, DISCIPLINES, STOREYS, makeGlobalId, parseIfcStepText, parseIfcxJsonText, parseDxfText, exportQtoCsv, exportIfcxJson, exportBcfJson } = globalThis.FlintBimIO;
+    const { parseIdsXml, runIdsAudit, generate2DCutSheet, parseBinarySplat } = globalThis.FlintBimV2;
+    const params = new URLSearchParams(location.search);
+    const gpuCanvas = document.getElementById("gpu-canvas");
+    const hudSvg = document.getElementById("hud-svg");
+    const telemetryPill = document.getElementById("telemetry-pill");
+
+    const DISC_COLORS = [
+      [0.82, 0.78, 0.72], [0.34, 0.48, 0.68], [0.16, 0.66, 0.98], [0.94, 0.28, 0.26], [0.72, 0.36, 0.96],
+    ];
+    const DISC_HEX = ["#e2c799", "#60a5fa", "#38bdf8", "#f87171", "#c084fc"];
+    const STOREY_COLORS = [
+      [0.52, 0.56, 0.64], [0.22, 0.74, 0.58], [0.26, 0.62, 0.96], [0.96, 0.66, 0.22], [0.84, 0.38, 0.78],
+    ];
+
+    function packSkyU32(rgb) {
+      const r = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[0])) * 255)));
+      const g = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[1])) * 255)));
+      const b = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, rgb[2])) * 255)));
+      return ((0xff << 24) | (r << 16) | (g << 8) | b) >>> 0;
+    }
+
+    function downloadFile(filename, content, mime = "text/plain") {
+      const blob = new Blob([content], { type: mime });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+
+    const CAD_GRID_WGSL = `
+fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
+  var o: FlintSurfaceOut;
+  let p = inp.world_pos.xz;
+  let g1 = abs(fract(p - 0.5) - 0.5) / max(fwidth(p), vec2<f32>(0.002));
+  let l1 = 1.0 - min(min(g1.x, g1.y), 1.0);
+  let g5 = abs(fract(p * 0.2 - 0.5) - 0.5) / max(fwidth(p * 0.2), vec2<f32>(0.002));
+  let l5 = 1.0 - min(min(g5.x, g5.y), 1.0);
+  let dist_fade = clamp(1.0 - length(p) / 48.0, 0.0, 1.0);
+  let ax = 1.0 - clamp(abs(p.y) / max(fwidth(p.y) * 1.8, 0.02), 0.0, 1.0);
+  let az = 1.0 - clamp(abs(p.x) / max(fwidth(p.x) * 1.8, 0.02), 0.0, 1.0);
+  var col = vec3<f32>(0.24, 0.30, 0.38) * l1 * 0.45 + vec3<f32>(0.42, 0.54, 0.68) * l5 * 0.75;
+  col = mix(col, vec3<f32>(0.92, 0.28, 0.28), ax * 0.85);
+  col = mix(col, vec3<f32>(0.22, 0.66, 0.98), az * 0.85);
+  let a = max(max(l1 * 0.24, l5 * 0.52), max(ax, az) * 0.80) * dist_fade;
+  o.base_color = col;
+  o.emissive = col * 0.65;
+  o.roughness = 0.9;
+  o.metallic = 0.0;
+  o.opacity = a;
+  return o;
+}
+`;
+
+    async function boot() {
+      const t0 = performance.now();
+      const force2D = params.get("fallback") === "2d";
+      let stressCount = Math.max(0, Math.min(100000, parseInt(params.get("stress") || "0", 10) || 0));
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      gpuCanvas.width = Math.round((window.innerWidth || 1280) * dpr);
+      gpuCanvas.height = Math.round((window.innerHeight || 720) * dpr);
+
+      const streamFill = document.getElementById("stream-fill");
+      const streamLbl = document.getElementById("stream-lbl");
+      const stream = new globalThis.FlintStreamLoader({
+        concurrency: 2,
+        onProgress: ({ percent, label }) => {
+          streamFill.style.width = `${Math.max(8, percent)}%`;
+          streamLbl.textContent = label;
+        },
+      });
+
+      let W = null, mem = null, statePtr = 0, simPtr = 0, proPtr = 0, wasmKb = 137, renderer = null;
+      stream.add({
+        id: "wasm",
+        label: "Streaming Pure-Mojo BIM v20.0 WASM (77 Exports)…",
+        priority: 0,
+        weight: 3,
+        run: async () => {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=20.0", {
+            env: globalThis.flintWasmMathImports(),
+          });
+          wasmKb = Math.round((loaded.byteLength || 140000) / 1024);
+          W = loaded.instance.exports;
+          mem = W.memory;
+          const hb = (typeof W.__heap_base === "object" ? W.__heap_base.value : W.__heap_base) >>> 0;
+          statePtr = ((hb + 63) & ~63) >>> 0;
+          simPtr = ((statePtr + (W.flint_bim_state_size() >>> 0) + 63) & ~63) >>> 0;
+          proPtr = ((simPtr + (W.flint_bim_sim_state_size() >>> 0) + 63) & ~63) >>> 0;
+          const need = proPtr + (W.flint_bim_pro_state_size() >>> 0) + 65536;
+          if (mem.buffer.byteLength < need) {
+            mem.grow(Math.ceil((need - mem.buffer.byteLength) / 65536));
+          }
+          W.flint_bim_init(statePtr);
+          W.flint_bim_sim_init(simPtr);
+          W.flint_bim_pro_init(proPtr);
+          return true;
+        },
+      });
+
+      stream.add({
+        id: "gpu",
+        label: "Initializing Flint WebGPU v37 (Section Box + Edges + 3DGS + GTAO)…",
+        priority: 0,
+        weight: 3,
+        run: async () => {
+          if (!force2D && navigator.gpu && typeof globalThis.createFlintWebGPURenderer === "function") {
+            try {
+              renderer = await globalThis.createFlintWebGPURenderer(gpuCanvas, {
+                preferredBackend: "webgpu",
+                profile: true,
+                shadowCache: false,
+                initialTransforms: Math.max(8192, stressCount + 2048),
+              });
+            } catch (_e) {
+              renderer = null;
+            }
+          }
+          if (renderer) {
+            await renderer.registerCustomShader(10, CAD_GRID_WGSL, "flint_cad_grid");
+          }
+          return Boolean(renderer);
+        },
+      });
+
+      stream.add({
+        id: "textures",
+        label: "Synthesizing architectural PBR maps in Mojo…",
+        priority: 1,
+        weight: 2,
+        run: async () => {
+          if (!renderer) return false;
+          const buf = mem.buffer;
+          const texPtr = W.flint_bim_tex_ptr(statePtr) >>> 0;
+          for (let tid = 0; tid < 4; tid++) {
+            const dim = W.flint_bim_gen_texture(statePtr, tid);
+            renderer.uploadTexture(tid + 1, dim, dim, new Uint8Array(buf, texPtr, dim * dim * 4).slice());
+          }
+          return true;
+        },
+      });
+
+      await stream.runAll();
+
+      // Application State
+      let modelName = "Flint Meridian HQ";
+      let elements = [];
+      let clashes = [];
+      let idsAudit = { scorePct: 100, rules: [], elemStatus: new Int32Array(0), elemReasons: [], computeMs: 0, totalFail: 0 };
+      let customIdsSpecs = null;
+      let clashComputeMs = 0;
+      let geometry = [];
+      let totalTris = 0;
+      let selectedIdx = -1;
+      let activeClashIdx = -1;
+      let isolatedSet = null;
+      let queryMatchedSet = null;
+      let activeTabName = "author";
+      let discMask = 31;
+      let storeyMask = 31;
+      let maxWeek = 24;
+      let play4D = false;
+      let colorMode = params.get("mode") || "pbr";
+      let xrayGlobal = params.get("xray") === "1";
+      let edgeMode = parseInt(params.get("edges") || "0", 10) || 0; // 0=Off, 1=Shaded+Edges, 2=Blueprint
+      let splatsEnabled = params.get("splats") === "1";
+      let splatCount = 0;
+      let splatData = null;
+      let carbonScenario = parseInt(params.get("carbon") || "0", 10) || 0;
+      let baselineCarbonKg = 1;
+      let measureMode = false;
+      let measurePts = [];
+      let clearanceMm = 50;
+      let solarHour = 14.5, solarDay = 172;
+      let lastSheet = null;
+      const undoStack = []; // [{ type: "move", idx, dx, dy, dz } | { type: "fire", idx, prevFire }]
+
+      const sectionBox = {
+        enabled: params.get("section") === "1",
+        min: [-14, -2, -10],
+        max: [14, params.get("section") === "1" ? 7.6 : 16, 10],
+        cutPoche: 1.0,
+      };
+
+      const identityMat = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+      const gridMesh = {
+        source: {
+          positions: new Float32Array([-55, -0.02, -55, 55, -0.02, -55, 55, -0.02, 55, -55, -0.02, 55]),
+          normals: new Float32Array([0,1,0, 0,1,0, 0,1,0, 0,1,0]),
+          uvs: new Float32Array([0,0, 1,0, 1,1, 0,1]),
+          indices: new Uint32Array([0, 2, 1, 0, 3, 2]),
+        },
+        topologyRevision: 1,
+        uploadRevision: 1,
+      };
+      // Optional 10K-Element Instanced Stress Benchmark (via Flint isInstancedBatch!)
+      let stressMatrices = null;
+      const unitCubeMesh = {
+        source: {
+          positions: new Float32Array([
+            -0.25,0,-0.25, 0.25,0,-0.25, 0.25,0.6,-0.25, -0.25,0.6,-0.25,
+            -0.25,0, 0.25, 0.25,0, 0.25, 0.25,0.6, 0.25, -0.25,0.6, 0.25,
+          ]),
+          normals: new Float32Array([
+            0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+            0,0, 1, 0,0, 1, 0,0, 1, 0,0, 1,
+          ]),
+          uvs: new Float32Array([0,0, 1,0, 1,1, 0,1, 0,0, 1,0, 1,1, 0,1]),
+          indices: new Uint32Array([0,1,2, 0,2,3, 4,6,5, 4,7,6, 0,4,5, 0,5,1, 2,6,7, 2,7,3, 0,3,7, 0,7,4, 1,5,6, 1,6,2]),
+        },
+        topologyRevision: 1,
+        uploadRevision: 1,
+      };
+      function rebuildStressMatrices(n) {
+        stressCount = Math.max(0, Math.min(100000, n | 0));
+        if (stressCount <= 0) { stressMatrices = null; return; }
+        stressMatrices = new Float32Array(stressCount * 16);
+        const cols = Math.ceil(Math.sqrt(stressCount / 4));
+        for (let i = 0; i < stressCount; i++) {
+          const fl = i % 4;
+          const k = (i / 4) | 0;
+          const gx = (k % cols) - cols * 0.5;
+          const gz = ((k / cols) | 0) - cols * 0.5;
+          const o = i * 16;
+          stressMatrices[o + 0] = 1; stressMatrices[o + 5] = 1; stressMatrices[o + 10] = 1; stressMatrices[o + 15] = 1;
+          stressMatrices[o + 12] = gx * 1.45 + (gx >= 0 ? 12.5 : -12.5);
+          stressMatrices[o + 13] = fl * 3.8 + 0.1;
+          stressMatrices[o + 14] = gz * 1.45;
+        }
+        if (elements.length > 0) {
+          geometry[elements.length + 1] = unitCubeMesh;
+          if (renderer) renderer.uploadMesh(elements.length + 1, unitCubeMesh);
+        }
+      }
+      if (stressCount > 0) rebuildStressMatrices(stressCount);
+
+      function rebuildSingleElementMesh(idx) {
+        const buf = mem.buffer;
+        const vc = W.flint_bim_build_mesh(statePtr, idx);
+        const ic = W.flint_bim_mesh_idx_count(statePtr);
+        const posPtr = W.flint_bim_mesh_pos_ptr(statePtr) >>> 0;
+        const nrmPtr = W.flint_bim_mesh_norm_ptr(statePtr) >>> 0;
+        const uvPtr = W.flint_bim_mesh_uv_ptr(statePtr) >>> 0;
+        const idxPtr = W.flint_bim_mesh_idx_ptr(statePtr) >>> 0;
+        const m = {
+          source: {
+            positions: new Float32Array(buf, posPtr, vc * 3).slice(),
+            normals: new Float32Array(buf, nrmPtr, vc * 3).slice(),
+            uvs: new Float32Array(buf, uvPtr, vc * 2).slice(),
+            indices: new Uint32Array(buf, idxPtr, ic).slice(),
+          },
+          topologyRevision: (geometry[idx]?.topologyRevision || 1) + 1,
+          uploadRevision: (geometry[idx]?.uploadRevision || 1) + 1,
+        };
+        geometry[idx] = m;
+        if (renderer) renderer.uploadMesh(idx, m);
+      }
+
+      function refreshElementScalarsFromWasm() {
+        const buf = mem.buffer;
+        const count = W.flint_bim_elem_count(statePtr);
+        const meta = new Int32Array(buf, W.flint_bim_meta_ptr(statePtr) >>> 0, count * 12);
+        const data = new Float32Array(buf, W.flint_bim_data_ptr(statePtr) >>> 0, count * 16);
+        const carb = new Float32Array(buf, W.flint_bim_carbon_ptr(statePtr) >>> 0, count);
+        for (let i = 0; i < count && i < elements.length; i++) {
+          const mo = i * 12, fo = i * 16;
+          const e = elements[i];
+          e.fire = meta[mo + 6];
+          e.clashFlag = meta[mo + 8];
+          e.min = [data[fo + 0], data[fo + 1], data[fo + 2]];
+          e.max = [data[fo + 3], data[fo + 4], data[fo + 5]];
+          e.cost = data[fo + 9];
+          e.rgb = [data[fo + 10], data[fo + 11], data[fo + 12]];
+          e.carbonKg = carb[i];
+        }
+      }
+
+      function syncGeometryFromWasm(extrasMap = null) {
+        const buf = mem.buffer;
+        const count = W.flint_bim_elem_count(statePtr);
+        const meta = new Int32Array(buf, W.flint_bim_meta_ptr(statePtr) >>> 0, count * 12);
+        const data = new Float32Array(buf, W.flint_bim_data_ptr(statePtr) >>> 0, count * 16);
+        const carb = new Float32Array(buf, W.flint_bim_carbon_ptr(statePtr) >>> 0, count);
+        const posPtr = W.flint_bim_mesh_pos_ptr(statePtr) >>> 0;
+        const nrmPtr = W.flint_bim_mesh_norm_ptr(statePtr) >>> 0;
+        const uvPtr = W.flint_bim_mesh_uv_ptr(statePtr) >>> 0;
+        const idxPtr = W.flint_bim_mesh_idx_ptr(statePtr) >>> 0;
+        const spinePtr = W.flint_bim_spine_ptr(statePtr) >>> 0;
+
+        elements = [];
+        geometry = [];
+        totalTris = 0;
+        baselineCarbonKg = 0;
+        for (let i = 0; i < count; i++) {
+          const mo = i * 12, fo = i * 16;
+          baselineCarbonKg += carb[i];
+          const extra = extrasMap?.get?.(i) || null;
+          elements.push({
+            idx: i, expressId: meta[mo + 0], globalId: makeGlobalId(meta[mo + 0]),
+            storey: meta[mo + 1], disc: meta[mo + 2], cls: meta[mo + 3], shape: meta[mo + 4],
+            phase: meta[mo + 5], fire: meta[mo + 6], load: meta[mo + 7], clashFlag: meta[mo + 8],
+            min: [data[fo + 0], data[fo + 1], data[fo + 2]], max: [data[fo + 3], data[fo + 4], data[fo + 5]],
+            vol: data[fo + 6], area: data[fo + 7], len: data[fo + 8], cost: data[fo + 9],
+            rgb: [data[fo + 10], data[fo + 11], data[fo + 12]], alpha: data[fo + 13],
+            rough: data[fo + 14], metal: data[fo + 15], carbonKg: carb[i],
+            openings: extra?.openings || null,
+          });
+          let m = null;
+          if (extra?.customMesh?.positions?.length && extra.customMesh.indices?.length) {
+            totalTris += Math.floor(extra.customMesh.indices.length / 3);
+            m = {
+              source: {
+                positions: new Float32Array(extra.customMesh.positions),
+                normals: new Float32Array(extra.customMesh.normals),
+                uvs: new Float32Array(extra.customMesh.uvs),
+                indices: new Uint32Array(extra.customMesh.indices),
+              },
+              topologyRevision: 1, uploadRevision: 1,
+            };
+          } else {
+            let vc = 0;
+            if (extra?.sweptSpine?.flatPoints?.length >= 6) {
+              const pts = extra.sweptSpine.flatPoints;
+              const nPts = Math.min(120, Math.floor(pts.length / 3));
+              new Float32Array(buf, spinePtr, nPts * 3).set(pts.subarray(0, nPts * 3));
+              vc = W.flint_bim_build_swept_pipe(statePtr, nPts, extra.sweptSpine.radius || 0.12, 12);
+            } else if (extra?.openings?.length) {
+              const a = extra.openings[0], b = extra.openings[1] || { u0: 0, v0: 0, u1: 0, v1: 0 };
+              const dx = data[fo + 3] - data[fo + 0], dy = data[fo + 4] - data[fo + 1], dz = data[fo + 5] - data[fo + 2];
+              const uMin = dz <= dx ? data[fo + 0] : data[fo + 2];
+              const uSpan = Math.max(0.1, dz <= dx ? dx : dz);
+              const vMin = data[fo + 1], vSpan = Math.max(0.1, dy);
+              const nOp = Math.min(2, extra.openings.length);
+              vc = W.flint_bim_build_wall_void(
+                statePtr, i, nOp,
+                uMin + a.u0 * uSpan, vMin + a.v0 * vSpan, uMin + a.u1 * uSpan, vMin + a.v1 * vSpan,
+                uMin + b.u0 * uSpan, vMin + b.v0 * vSpan, uMin + b.u1 * uSpan, vMin + b.v1 * vSpan,
+              );
+            }
+            if (vc <= 0) vc = W.flint_bim_build_mesh(statePtr, i);
+            const ic = W.flint_bim_mesh_idx_count(statePtr);
+            totalTris += Math.floor(ic / 3);
+            m = {
+              source: {
+                positions: new Float32Array(buf, posPtr, vc * 3).slice(),
+                normals: new Float32Array(buf, nrmPtr, vc * 3).slice(),
+                uvs: new Float32Array(buf, uvPtr, vc * 2).slice(),
+                indices: new Uint32Array(buf, idxPtr, ic).slice(),
+              },
+              topologyRevision: 1, uploadRevision: 1,
+            };
+          }
+          geometry.push(m);
+          if (renderer) renderer.uploadMesh(i, m);
+        }
+        geometry.push(gridMesh);
+        if (renderer) renderer.uploadMesh(count, gridMesh);
+        if (stressCount > 0) {
+          geometry.push(unitCubeMesh);
+          if (renderer) renderer.uploadMesh(count + 1, unitCubeMesh);
+          totalTris += stressCount * 12;
+        }
+        if (carbonScenario > 0) applyCarbonScenario(carbonScenario);
+        runClashesAndIds();
+      }
+
+      function uploadScanSplatsIfNeeded() {
+        if (!renderer) return;
+        if (!splatsEnabled) {
+          renderer.uploadSplats(null, 0, 4, 0);
+          return;
+        }
+        if (!splatData) {
+          splatCount = W.flint_bim_gen_scan_splats(statePtr);
+          const spPtr = W.flint_bim_splat_ptr(statePtr) >>> 0;
+          splatData = new Float32Array(mem.buffer, spPtr, splatCount * 16).slice();
+        }
+        renderer.uploadSplats(splatData, splatCount, 4, 0);
+        const order = new Uint32Array(splatCount);
+        for (let i = 0; i < splatCount; i++) order[i] = i;
+        renderer.setSplatOrder(order, splatCount);
+      }
+
+      function runClashesAndIds() {
+        const tc0 = performance.now();
+        const cCount = W.flint_bim_run_clashes(statePtr, clearanceMm, maxWeek, discMask, storeyMask);
+        clashComputeMs = performance.now() - tc0;
+        refreshElementScalarsFromWasm();
+        const cBuf = new Float32Array(mem.buffer, W.flint_bim_clash_ptr(statePtr) >>> 0, cCount * 8);
+        clashes = [];
+        for (let c = 0; c < cCount; c++) {
+          const o = c * 8;
+          clashes.push({
+            idx: c, elemA: Math.round(cBuf[o + 0]), elemB: Math.round(cBuf[o + 1]),
+            severity: Math.round(cBuf[o + 2]), cx: cBuf[o + 3], cy: cBuf[o + 4], cz: cBuf[o + 5],
+            overlapM3: cBuf[o + 6], gapMm: cBuf[o + 7],
+          });
+        }
+        idsAudit = runIdsAudit(elements, customIdsSpecs);
+        renderClashUi();
+        renderIdsUi();
+        renderQtoUi();
+        renderTreeUi();
+        renderPropertyInspector();
+      }
+
+      function applyCarbonScenario(sid) {
+        carbonScenario = sid;
+        W.flint_bim_set_carbon_scenario(statePtr, sid);
+        refreshElementScalarsFromWasm();
+        document.querySelectorAll(".scen-btn").forEach((b) => b.classList.toggle("active", parseInt(b.dataset.scen, 10) === sid));
+        idsAudit = runIdsAudit(elements, customIdsSpecs);
+        renderIdsUi();
+        renderQtoUi();
+        renderPropertyInspector();
+      }
+
+      function applyMoveWithUndo(elemIdx, dx, dy, dz) {
+        W.flint_bim_apply_move(statePtr, elemIdx, dx, dy, dz);
+        undoStack.push({ type: "move", idx: elemIdx, dx, dy, dz });
+        rebuildSingleElementMesh(elemIdx);
+        runClashesAndIds();
+      }
+
+      function undoLastEdit() {
+        const op = undoStack.pop();
+        if (!op) return false;
+        if (op.type === "move") {
+          W.flint_bim_apply_move(statePtr, op.idx, -op.dx, -op.dy, -op.dz);
+          rebuildSingleElementMesh(op.idx);
+        } else if (op.type === "fire") {
+          W.flint_bim_set_fire(statePtr, op.idx, op.prevFire);
+        }
+        runClashesAndIds();
+        return true;
+      }
+
+      function resolveClashByIndex(ci) {
+        const status = W.flint_bim_propose_fix(statePtr, ci, clearanceMm, maxWeek, discMask, storeyMask);
+        const fix = new Float32Array(mem.buffer, W.flint_bim_fix_ptr(statePtr) >>> 0, 8);
+        const movable = Math.round(fix[0]);
+        if (status === 0 || movable < 0) return { resolved: false };
+        const dx = fix[1], dy = fix[2], dz = fix[3];
+        applyMoveWithUndo(movable, dx, dy, dz);
+        return { resolved: true, movable, expressId: elements[movable]?.expressId, dx, dy, dz, verifiedZero: fix[4] > 0.5 };
+      }
+
+      function resolveAllClashes() {
+        let fixed = 0;
+        for (let iter = 0; iter < 24 && clashes.length > 0; iter++) {
+          const prevCount = clashes.length;
+          const r = resolveClashByIndex(0);
+          if (!r.resolved || clashes.length >= prevCount) break;
+          fixed++;
+        }
+        const fb = document.getElementById("fix-banner");
+        fb.style.display = "block";
+        fb.textContent = `✓ Mojo Auto-Resolver rerouted ${fixed} MEP elements → ${clashes.length} remaining clashes (Undo available).`;
+        isolatedSet = null; activeClashIdx = -1;
+        return { fixed, remaining: clashes.length };
+      }
+
+      // Sync Initial Model + Optional URL Modes
+      syncGeometryFromWasm();
+      if (splatsEnabled) uploadScanSplatsIfNeeded();
+      const loadMs = Math.round(performance.now() - t0);
+      document.getElementById("stream-overlay").classList.add("done");
+
+      function setActiveTab(name) {
+        activeTabName = name;
+        document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+        ["author", "pro", "ent", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
+          const el = document.getElementById(`tab-${k}`);
+          if (el) el.style.display = k === name ? "flex" : "none";
+        });
+      }
+      document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => setActiveTab(t.dataset.tab)));
+      document.getElementById("sel-color").value = colorMode;
+      if (params.get("tab")) setActiveTab(params.get("tab"));
+      if (params.get("clashes") === "1") { setActiveTab("clashes"); colorMode = "clash"; document.getElementById("sel-color").value = "clash"; }
+
+      function renderDiscChips() {
+        const el = document.getElementById("disc-chips");
+        el.innerHTML = "";
+        DISCIPLINES.forEach((name, d) => {
+          const on = Boolean((discMask >> d) & 1);
+          const b = document.createElement("button");
+          b.className = "chip" + (on ? " on" : "");
+          b.innerHTML = `<span class="dot" style="background:${DISC_HEX[d]}"></span>${name.replace("MEP ", "")}`;
+          b.addEventListener("click", () => { discMask ^= (1 << d); renderDiscChips(); runClashesAndIds(); });
+          el.appendChild(b);
+        });
+      }
+
+      function renderTreeUi() {
+        const stEl = document.getElementById("storey-tree");
+        stEl.innerHTML = "";
+        STOREYS.forEach((sname, s) => {
+          const on = Boolean((storeyMask >> s) & 1);
+          const cnt = elements.filter((e) => e.storey === s && e.phase <= maxWeek && ((discMask >> e.disc) & 1)).length;
+          const row = document.createElement("div");
+          row.className = "tree-row";
+          row.innerHTML = `<span><b>${sname}</b> <span style="color:var(--muted)">(${cnt})</span></span><button class="eye-btn ${on ? "" : "off"}">👁</button>`;
+          row.querySelector(".eye-btn").addEventListener("click", (ev) => { ev.stopPropagation(); storeyMask ^= (1 << s); runClashesAndIds(); });
+          row.addEventListener("click", () => W.flint_bim_fly_to(statePtr, 0, s === 0 ? -0.4 : (s - 1) * 4.0 + 2.0, 0, 0.72, 0.34, 21.0, 0));
+          stEl.appendChild(row);
+        });
+
+        const listEl = document.getElementById("elem-list");
+        const visible = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
+        document.getElementById("elem-count-lbl").textContent = `${visible.length} / ${elements.length}`;
+        listEl.innerHTML = "";
+        visible.slice(0, 70).forEach((e) => {
+          const row = document.createElement("div");
+          row.className = "tree-row" + (e.idx === selectedIdx ? " selected" : "");
+          const tag = e.clashFlag === 2 ? `<span style="color:var(--red)">●</span>` : e.clashFlag === 1 ? `<span style="color:var(--amber)">●</span>` : `<span style="color:${DISC_HEX[e.disc]}">■</span>`;
+          row.innerHTML = `<span>${tag} ${IFC_CLASSES[e.cls]} <span style="color:var(--muted);font-family:var(--mono)">#${e.expressId}</span></span><span style="font-family:var(--mono);font-size:9.5px;color:var(--muted)">${STOREYS[e.storey]}</span>`;
+          row.addEventListener("click", () => selectElement(e.idx, true));
+          listEl.appendChild(row);
+        });
+      }
+
+      function renderClashUi() {
+        const badge = document.getElementById("clash-badge");
+        badge.textContent = String(clashes.length);
+        badge.classList.toggle("ok", clashes.length === 0);
+        document.getElementById("clash-ms").textContent = `${clashComputeMs.toFixed(2)} ms WASM`;
+        const clEl = document.getElementById("clash-list");
+        clEl.innerHTML = "";
+        if (!clashes.length) {
+          clEl.innerHTML = `<div style="color:var(--green);padding:12px;text-align:center;font-weight:600">✓ Zero Clashes at ${clearanceMm} mm!</div>`;
+          return;
+        }
+        clashes.forEach((c, idx) => {
+          const a = elements[c.elemA], b = elements[c.elemB];
+          if (!a || !b) return;
+          const card = document.createElement("div");
+          card.className = `clash-card ${c.severity === 1 ? "soft" : ""} ${idx === activeClashIdx ? "active" : ""}`;
+          const metric = c.severity === 2 ? `Overlap ${(c.overlapM3 * 1000).toFixed(1)} L` : `Gap ${c.gapMm.toFixed(1)} mm`;
+          card.innerHTML = `
+            <div class="clash-hdr">
+              <span>Clash #${idx + 1} · ${STOREYS[a.storey]}</span>
+              <span class="clash-tag">${c.severity === 2 ? "HARD" : "CLEAR"}</span>
+            </div>
+            <div style="font-size:10px">${IFC_CLASSES[a.cls]} #${a.expressId} ✕ ${IFC_CLASSES[b.cls]} #${b.expressId}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:2px">
+              <span style="font-size:9.5px;color:var(--muted);font-family:var(--mono)">${metric}</span>
+              <button class="btn green btn-fix-one" style="padding:2px 6px;font-size:9px">✨ Fix</button>
+            </div>`;
+          card.querySelector(".btn-fix-one").addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const r = resolveClashByIndex(idx);
+            const fb = document.getElementById("fix-banner");
+            fb.style.display = "block";
+            fb.textContent = r.resolved
+              ? `✓ Rerouted #${r.expressId} by (${r.dx.toFixed(2)}, ${r.dy.toFixed(2)}, ${r.dz.toFixed(2)}) m`
+              : "No collision-free offset found in local envelope.";
+          });
+          card.addEventListener("click", () => {
+            activeClashIdx = idx; selectedIdx = c.elemA;
+            isolatedSet = new Set([c.elemA, c.elemB]);
+            W.flint_bim_fly_to(statePtr, c.cx, c.cy, c.cz, 0.78, 0.34, 8.2, 0);
+            renderClashUi(); renderPropertyInspector();
+          });
+          clEl.appendChild(card);
+        });
+      }
+
+      function renderIdsUi() {
+        const badge = document.getElementById("ids-badge");
+        badge.textContent = `${idsAudit.scorePct}%`;
+        badge.classList.toggle("ok", idsAudit.totalFail === 0);
+        document.getElementById("ids-score").textContent = `${idsAudit.scorePct}%`;
+        document.getElementById("ids-fails").textContent = String(idsAudit.totalFail);
+        document.getElementById("ids-ms").textContent = `${idsAudit.computeMs} ms`;
+        const el = document.getElementById("ids-list");
+        el.innerHTML = "";
+        idsAudit.rules.forEach((r) => {
+          const card = document.createElement("div");
+          card.className = "ids-card";
+          card.innerHTML = `
+            <div style="display:flex;justify-content:space-between;font-weight:700;font-size:10px">
+              <span>${r.id}</span>
+              <span style="font-family:var(--mono);color:${r.failed ? "var(--red)" : "var(--green)"}">${r.passed}/${r.applicable} (${r.pct}%)</span>
+            </div>
+            <div style="font-size:10px;color:var(--muted)">${r.name}</div>
+            <div class="ids-bar"><div class="ids-bar-fill" style="width:${r.pct}%"></div></div>`;
+          card.addEventListener("click", () => {
+            colorMode = "ids"; document.getElementById("sel-color").value = "ids";
+            isolatedSet = r.failedIds.length ? new Set(r.failedIds) : null;
+            if (r.failedIds.length) selectElement(r.failedIds[0], true);
+          });
+          el.appendChild(card);
+        });
+      }
+
+      function renderQtoUi() {
+        const active = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
+        let totCost = 0, totVol = 0, totArea = 0, totCo2 = 0;
+        const byDisc = DISCIPLINES.map(() => ({ cnt: 0, co2: 0, cost: 0 }));
+        for (const e of active) {
+          totCost += e.cost; totVol += e.vol; totArea += e.area; totCo2 += e.carbonKg;
+          byDisc[e.disc].cnt++; byDisc[e.disc].co2 += e.carbonKg; byDisc[e.disc].cost += e.cost;
+        }
+        document.getElementById("qto-cost").textContent = `$${Math.round(totCost).toLocaleString()}`;
+        document.getElementById("qto-co2").textContent = `${(totCo2 / 1000).toFixed(1)} t`;
+        document.getElementById("qto-co2m2").textContent = `${Math.round(totCo2 / Math.max(1, 840))} kg/m²`;
+        document.getElementById("qto-vol").textContent = `${totVol.toFixed(1)} m³`;
+        const pctDiff = baselineCarbonKg > 0 ? Math.round(((totCo2 - baselineCarbonKg) / baselineCarbonKg) * 100) : 0;
+        document.getElementById("co2-delta").textContent = pctDiff === 0 ? "Baseline" : `${pctDiff}% CO₂`;
+        document.getElementById("qto-tbody").innerHTML = byDisc.map((d, i) => `
+          <tr>
+            <td><span style="color:${DISC_HEX[i]}">●</span> ${DISCIPLINES[i].replace("MEP ", "")}</td>
+            <td>${d.cnt}</td>
+            <td>${(d.co2 / 1000).toFixed(1)}</td>
+            <td>$${Math.round(d.cost / 1000)}k</td>
+          </tr>`).join("");
+      }
+
+      function renderPropertyInspector() {
+        const panel = document.getElementById("prop-panel");
+        if (selectedIdx < 0 || !elements[selectedIdx]) {
+          panel.innerHTML = `<div style="color:var(--muted);font-size:10.5px">Click any 3D element or clash to inspect IFC Property Sets, 6D Carbon, IDS status & live edit.</div>`;
+          return;
+        }
+        const e = elements[selectedIdx];
+        const dx = e.max[0] - e.min[0], dy = e.max[1] - e.min[1], dz = e.max[2] - e.min[2];
+        const idsSt = idsAudit.elemStatus[e.idx] || 0;
+        const idsTxt = idsSt === 2 ? `<span style="color:var(--red)">FAIL (${idsAudit.elemReasons[e.idx]})</span>` : `<span style="color:var(--green)">✓ PASS</span>`;
+        panel.innerHTML = `
+          <div class="prop-grid">
+            <div class="prop-k">IFC Class</div><div class="prop-v" style="color:var(--accent);font-weight:700">${IFC_CLASSES[e.cls]} #${e.expressId}</div>
+            <div class="prop-k">Storey / Disc</div><div class="prop-v">${STOREYS[e.storey]} · ${DISCIPLINES[e.disc]}</div>
+            <div class="prop-k">Dimensions</div><div class="prop-v">${dx.toFixed(2)}×${dy.toFixed(2)}×${dz.toFixed(2)} m</div>
+            <div class="prop-k">5D Cost</div><div class="prop-v" style="color:var(--green)">$${Math.round(e.cost).toLocaleString()} (${e.vol.toFixed(2)} m³)</div>
+            <div class="prop-k">6D Carbon</div><div class="prop-v" style="color:var(--amber)">${Math.round(e.carbonKg).toLocaleString()} kgCO₂e</div>
+            <div class="prop-k">FireRating</div><div class="prop-v">${e.fire} min · Load: ${e.load ? "TRUE" : "FALSE"}</div>
+            <div class="prop-k">IDS Status</div><div class="prop-v">${idsTxt}</div>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:7px;flex-wrap:wrap">
+            <button class="btn" id="pe-up">↑ +0.25m</button>
+            <button class="btn" id="pe-dn">↓ -0.25m</button>
+            <button class="btn green" id="pe-fire">🔥 Set 120m</button>
+            <button class="btn" id="pe-undo">↩ Undo</button>
+          </div>`;
+        panel.querySelector("#pe-up").addEventListener("click", () => applyMoveWithUndo(e.idx, 0, 0.25, 0));
+        panel.querySelector("#pe-dn").addEventListener("click", () => applyMoveWithUndo(e.idx, 0, -0.25, 0));
+        panel.querySelector("#pe-fire").addEventListener("click", () => {
+          undoStack.push({ type: "fire", idx: e.idx, prevFire: e.fire });
+          W.flint_bim_set_fire(statePtr, e.idx, 120);
+          runClashesAndIds();
+        });
+        panel.querySelector("#pe-undo").addEventListener("click", () => undoLastEdit());
+      }
+
+      function selectElement(idx, fly = false) {
+        selectedIdx = idx; activeClashIdx = -1;
+        if (fly && elements[idx]) {
+          const e = elements[idx];
+          const cx = (e.min[0] + e.max[0]) * 0.5, cy = (e.min[1] + e.max[1]) * 0.5, cz = (e.min[2] + e.max[2]) * 0.5;
+          const rad = Math.max(5.5, Math.hypot(e.max[0] - e.min[0], e.max[1] - e.min[1], e.max[2] - e.min[2]) * 1.4);
+          W.flint_bim_fly_to(statePtr, cx, cy, cz, 0.72, 0.36, rad, 0);
+        }
+        renderPropertyInspector(); renderTreeUi();
+      }
+
+      // Natural-Language Semantic Query Bar
+      const queryInput = document.getElementById("query-input");
+      function executeSemanticQuery(rawQ) {
+        const q = String(rawQ || "").trim().toLowerCase();
+        if (!q) { queryMatchedSet = null; document.getElementById("query-hits").textContent = ""; return []; }
+        const matched = new Set();
+        let sumCost = 0;
+        for (const e of elements) {
+          const idsTxt = idsAudit.elemStatus[e.idx] === 2 ? "ids fail noncompliant" : "ids pass";
+          const text = `${IFC_CLASSES[e.cls]} ${DISCIPLINES[e.disc]} ${STOREYS[e.storey]} #${e.expressId} ${e.fire >= 120 ? "fire 2h 120" : e.fire >= 60 ? "fire 1h 60" : ""} ${e.load ? "loadbearing structural steel" : ""} ${e.clashFlag > 0 ? "clash clashes conflict" : ""} ${idsTxt}`.toLowerCase();
+          let ok = text.includes(q);
+          if (q.includes("cost >")) ok = e.cost > (parseFloat(q.split(">")[1]) || 0);
+          else if (q.includes("carbon >")) ok = e.carbonKg > (parseFloat(q.split(">")[1]) || 0);
+          else if (q.split(/\s+/).length > 1) ok = q.split(/\s+/).every((tok) => text.includes(tok));
+          if (ok) { matched.add(e.idx); sumCost += e.cost; }
+        }
+        queryMatchedSet = matched;
+        document.getElementById("query-hits").textContent = `${matched.size} hits ($${Math.round(sumCost / 1000)}k)`;
+        return Array.from(matched);
+      }
+      queryInput.addEventListener("input", () => executeSemanticQuery(queryInput.value));
+
+      // Section Box Controls
+      const btnSection = document.getElementById("btn-section");
+      function syncSectionUi() {
+        btnSection.classList.toggle("active", sectionBox.enabled);
+        ["minx", "maxx", "miny", "maxy", "minz", "maxz"].forEach((k, i) => {
+          const val = i % 2 === 0 ? sectionBox.min[i >> 1] : sectionBox.max[i >> 1];
+          document.getElementById(`sb-${k}`).value = val;
+          document.getElementById(`v-${k}`).textContent = Number(val).toFixed(1);
+        });
+      }
+      ["minx", "maxx", "miny", "maxy", "minz", "maxz"].forEach((k, i) => {
+        document.getElementById(`sb-${k}`).addEventListener("input", (ev) => {
+          const v = parseFloat(ev.target.value);
+          if (i % 2 === 0) sectionBox.min[i >> 1] = v; else sectionBox.max[i >> 1] = v;
+          sectionBox.enabled = true; syncSectionUi();
+        });
+      });
+      btnSection.addEventListener("click", () => { sectionBox.enabled = !sectionBox.enabled; syncSectionUi(); });
+      document.getElementById("btn-slice-l2").addEventListener("click", () => { sectionBox.enabled = true; sectionBox.min = [-14, -2, -10]; sectionBox.max = [14, 7.6, 10]; syncSectionUi(); });
+      document.getElementById("btn-sec-reset").addEventListener("click", () => { sectionBox.enabled = false; sectionBox.min = [-14, -2, -10]; sectionBox.max = [14, 16, 10]; syncSectionUi(); });
+      syncSectionUi();
+
+      // Solar Study Controls
+      const solarOut = new Float32Array(mem.buffer, W.flint_bim_solar_ptr(statePtr) >>> 0, 4);
+      function updateSolar() {
+        const alt = W.flint_bim_solar_dir(statePtr, 37.77, solarDay, solarHour);
+        const hh = Math.floor(solarHour), mm = Math.round((solarHour - hh) * 60);
+        document.getElementById("v-hour").textContent = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+        const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+        const mo = Math.min(11, Math.floor((solarDay - 1) / 30.5));
+        const dy = Math.max(1, Math.round(solarDay - mo * 30.5));
+        document.getElementById("v-day").textContent = `${months[mo]} ${dy}`;
+        document.getElementById("solar-alt").textContent = `${Math.max(3, Math.round(alt))}° Alt`;
+      }
+      document.getElementById("sol-hour").addEventListener("input", (e) => { solarHour = parseFloat(e.target.value); updateSolar(); });
+      document.getElementById("sol-day").addEventListener("input", (e) => { solarDay = parseFloat(e.target.value); updateSolar(); });
+      updateSolar();
+
+      // 2D Architectural Sheet Modal (delegates to R18 6-Sheet Exact HLR Composer!)
+      const sheetModal = document.getElementById("sheet-modal");
+      let v5 = null;
+      function open2DSheet() {
+        if (v5) return v5.openSheetComposer();
+        const cutY = sectionBox.enabled ? sectionBox.max[1] : 5.6;
+        const active = elements.filter((e) => e.phase <= maxWeek && ((discMask >> e.disc) & 1) && ((storeyMask >> e.storey) & 1));
+        lastSheet = generate2DCutSheet(active, cutY, modelName);
+        document.getElementById("sheet-preview").innerHTML = lastSheet.svg;
+        sheetModal.classList.add("open");
+        return lastSheet;
+      }
+      document.getElementById("btn-2d-sheet").addEventListener("click", open2DSheet);
+      document.getElementById("btn-close-sheet").addEventListener("click", () => sheetModal.classList.remove("open"));
+      document.getElementById("btn-dl-svg")?.addEventListener("click", () => { if (lastSheet) downloadFile("flint_bim_plan_A101.svg", lastSheet.svg, "image/svg+xml"); });
+      document.getElementById("btn-dl-dxf")?.addEventListener("click", () => { if (lastSheet) downloadFile("flint_bim_plan_A101.dxf", lastSheet.dxf, "application/dxf"); });
+
+      // Toolbar Buttons
+      document.querySelectorAll("[data-view]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const v = b.dataset.view;
+          if (v === "iso") W.flint_bim_fly_to(statePtr, 0, 5.4, 0, 0.62, 0.36, 36.5, 0);
+          else if (v === "top") W.flint_bim_fly_to(statePtr, 0, 5.0, 0, 0.0, 1.44, 32.0, 0);
+          else if (v === "front") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 0.0, 0.08, 30.0, 0);
+          else if (v === "right") W.flint_bim_fly_to(statePtr, 0, 6.0, 0, 1.57, 0.12, 30.0, 0);
+        });
+      });
+      const btnSplats = document.getElementById("btn-splats");
+      btnSplats.classList.toggle("active", splatsEnabled);
+      btnSplats.addEventListener("click", () => { splatsEnabled = !splatsEnabled; btnSplats.classList.toggle("active", splatsEnabled); uploadScanSplatsIfNeeded(); });
+
+      const btnEdges = document.getElementById("btn-edges");
+      function syncEdgeBtn() {
+        btnEdges.classList.toggle("active", edgeMode > 0);
+        btnEdges.textContent = edgeMode === 2 ? "✎ Blueprint" : edgeMode === 1 ? "✎ Edges ON" : "✎ Edges";
+      }
+      btnEdges.addEventListener("click", () => { edgeMode = (edgeMode + 1) % 3; syncEdgeBtn(); });
+      syncEdgeBtn();
+
+      document.getElementById("btn-xray").addEventListener("click", (ev) => { xrayGlobal = !xrayGlobal; ev.target.classList.toggle("active", xrayGlobal); });
+      document.getElementById("btn-xray").classList.toggle("active", xrayGlobal);
+      const btnMeasure = document.getElementById("btn-measure");
+      const measBox = document.getElementById("measure-box");
+      const measReadout = document.getElementById("measure-readout");
+      btnMeasure.addEventListener("click", () => { measureMode = !measureMode; btnMeasure.classList.toggle("active", measureMode); gpuCanvas.classList.toggle("measure-mode", measureMode); measBox.style.display = measureMode ? "block" : "none"; });
+      document.getElementById("btn-clear-meas").addEventListener("click", () => { measurePts = []; measReadout.textContent = "Click point A on any 3D surface…"; });
+      document.getElementById("sel-color").addEventListener("change", (ev) => { colorMode = ev.target.value; });
+      document.getElementById("btn-disc-all").addEventListener("click", () => { discMask = 31; storeyMask = 31; isolatedSet = null; renderDiscChips(); runClashesAndIds(); });
+      document.getElementById("btn-focus-sel").addEventListener("click", () => { if (selectedIdx >= 0) selectElement(selectedIdx, true); });
+      document.getElementById("btn-clear-sel").addEventListener("click", () => { selectedIdx = -1; activeClashIdx = -1; isolatedSet = null; renderPropertyInspector(); renderTreeUi(); renderClashUi(); });
+
+      document.getElementById("slider-tol").addEventListener("input", (ev) => { clearanceMm = parseInt(ev.target.value, 10) || 50; document.getElementById("tol-val").textContent = `${clearanceMm}mm`; runClashesAndIds(); });
+      document.getElementById("btn-resolve-all").addEventListener("click", resolveAllClashes);
+      document.getElementById("btn-undo-clash").addEventListener("click", undoLastEdit);
+      document.getElementById("btn-ids-color").addEventListener("click", () => { colorMode = "ids"; document.getElementById("sel-color").value = "ids"; });
+      document.getElementById("btn-ids-export").addEventListener("click", () => downloadFile("flint_bim_ids_audit.json", JSON.stringify({ modelName, ...idsAudit, elemStatus: undefined }, null, 2), "application/json"));
+      document.querySelectorAll(".scen-btn").forEach((b) => b.addEventListener("click", () => { applyCarbonScenario(parseInt(b.dataset.scen, 10)); colorMode = "carbon"; document.getElementById("sel-color").value = "carbon"; }));
+
+      // 4D Timeline
+      const slider4D = document.getElementById("slider-4d");
+      const phaseLbl = document.getElementById("phase-label");
+      const btnPlay4D = document.getElementById("btn-play-4d");
+      function update4DLabel() {
+        const w = maxWeek;
+        const stage = w <= 3 ? "Foundations" : w <= 9 ? "Structural Frame" : w <= 15 ? "MEP Systems" : w <= 21 ? "Envelope" : "Commissioning";
+        phaseLbl.textContent = `Week ${w} / 24 · ${stage}`;
+      }
+      slider4D.addEventListener("input", () => { maxWeek = parseInt(slider4D.value, 10) || 24; update4DLabel(); runClashesAndIds(); });
+      btnPlay4D.addEventListener("click", () => { play4D = !play4D; if (play4D && maxWeek >= 24) maxWeek = 1; btnPlay4D.textContent = play4D ? "⏸ Pause 4D" : "▶ 4D Play"; });
+      update4DLabel();
+
+      // Local Multi-Format Import (.ifc / .ifcx / .dxf / .ids / .splat) + Multi-Model Federation!
+      async function ingestLocalFile(file) {
+        const name = file.name.toLowerCase();
+        if (name.endsWith(".splat")) {
+          const parsed = parseBinarySplat(await file.arrayBuffer());
+          splatData = parsed.data; splatCount = parsed.count;
+          splatsEnabled = true; btnSplats.classList.add("active");
+          uploadScanSplatsIfNeeded();
+          return;
+        }
+        if (name.endsWith(".flbim")) {
+          const decoded = globalThis.FlintBimIO.decodeFlbim(await file.arrayBuffer());
+          const list = decoded?.elems || [];
+          if (!list.length) return;
+          const federate = document.getElementById("chk-federate").checked;
+          if (!federate) W.flint_bim_clear(statePtr);
+          const extras = new Map();
+          for (const e of list) {
+            const idx = W.flint_bim_push_elem(statePtr, e.expressId, e.storey, e.disc, e.cls, e.shape, e.phase, e.fire, e.load ?? e.loadBearing ?? 0, e.x0 ?? e.min?.[0] ?? 0, e.y0 ?? e.min?.[1] ?? 0, e.z0 ?? e.min?.[2] ?? 0, e.x1 ?? e.max?.[0] ?? 1, e.y1 ?? e.max?.[1] ?? 1, e.z1 ?? e.max?.[2] ?? 1, e.rgb?.[0] ?? 0.7, e.rgb?.[1] ?? 0.72, e.rgb?.[2] ?? 0.75, e.alpha ?? 1, e.rough ?? 0.5, e.metal ?? 0.1);
+            if (idx >= 0 && (e.openings?.length || e.sweptSpine || e.customMesh)) extras.set(idx, e);
+          }
+          modelName = federate ? `${modelName} + ${file.name}` : file.name;
+          selectedIdx = -1; isolatedSet = null; activeClashIdx = -1;
+          syncGeometryFromWasm(extras);
+          W.flint_bim_fly_to(statePtr, 0, 4.8, 0, 0.65, 0.38, 28.0, 0);
+          return;
+        }
+        const text = await file.text();
+        if (name.endsWith(".ids") || name.endsWith(".xml")) {
+          customIdsSpecs = parseIdsXml(text);
+          setActiveTab("ids");
+          colorMode = "ids"; document.getElementById("sel-color").value = "ids";
+          runClashesAndIds();
+          return;
+        }
+        let parsed = [];
+        if (name.endsWith(".ifc")) {
+          const res = globalThis.FlintBimIO.parseInWorker
+            ? await globalThis.FlintBimIO.parseInWorker(text, file.name)
+            : parseIfcStepText(text);
+          parsed = res?.elems || res?.elements || (Array.isArray(res) ? res : []);
+        }
+        else if (name.endsWith(".ifcx") || name.endsWith(".json")) parsed = parseIfcxJsonText(text);
+        else if (name.endsWith(".dxf")) parsed = parseDxfText(text);
+        if (!parsed.length) { alert(`No supported BIM elements found in ${file.name}.`); return; }
+        const federate = document.getElementById("chk-federate").checked;
+        if (!federate) W.flint_bim_clear(statePtr);
+        const extras = new Map();
+        for (const e of parsed) {
+          const idx = W.flint_bim_push_elem(statePtr, e.expressId, e.storey, e.disc, e.cls, e.shape, e.phase, e.fire, e.load ?? e.loadBearing ?? 0, e.x0 ?? e.minX ?? 0, e.y0 ?? e.minY ?? 0, e.z0 ?? e.minZ ?? 0, e.x1 ?? e.maxX ?? 1, e.y1 ?? e.maxY ?? 1, e.z1 ?? e.maxZ ?? 1, e.rgb?.[0] ?? 0.72, e.rgb?.[1] ?? 0.74, e.rgb?.[2] ?? 0.78, e.alpha ?? 1, e.rough ?? 0.55, e.metal ?? 0.1);
+          if (idx >= 0 && (e.openings?.length || e.sweptSpine || e.customMesh)) extras.set(idx, e);
+        }
+        modelName = federate ? `${modelName} + ${file.name}` : file.name;
+        selectedIdx = -1; isolatedSet = null; activeClashIdx = -1;
+        syncGeometryFromWasm(extras);
+        W.flint_bim_fly_to(statePtr, 0, 4.8, 0, 0.65, 0.38, 28.0, 0);
+      }
+
+      const fileInput = document.getElementById("file-input");
+      document.getElementById("btn-import").addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => { if (fileInput.files?.[0]) ingestLocalFile(fileInput.files[0]); });
+      const dropOverlay = document.getElementById("drop-overlay");
+      window.addEventListener("dragover", (e) => { e.preventDefault(); dropOverlay.classList.add("show"); });
+      window.addEventListener("dragleave", (e) => { if (e.target === dropOverlay) dropOverlay.classList.remove("show"); });
+      window.addEventListener("drop", (e) => { e.preventDefault(); dropOverlay.classList.remove("show"); if (e.dataTransfer?.files?.[0]) ingestLocalFile(e.dataTransfer.files[0]); });
+
+      document.getElementById("btn-export-qto").addEventListener("click", () => downloadFile("flint_bim_qto.csv", exportQtoCsv(elements), "text/csv"));
+      document.getElementById("btn-export-ifcx").addEventListener("click", () => downloadFile("flint_bim_model.ifcx", exportIfcxJson(elements, modelName), "application/json"));
+      document.getElementById("btn-export-bcf").addEventListener("click", () => downloadFile("flint_bim_clashes.bcf.json", exportBcfJson(clashes, elements), "application/json"));
+
+      renderDiscChips();
+
+      // Orbit / Pan / Zoom / Pick / Touch Controls
+      const buf = mem.buffer;
+      const cameraBuf = new Float32Array(buf, W.flint_bim_camera_ptr(statePtr) >>> 0, 32);
+      const viewProjView = new Float32Array(buf, W.flint_bim_camera_ptr(statePtr) >>> 0, 16);
+      const pickOut = new Float32Array(buf, W.flint_bim_pick_ptr(statePtr) >>> 0, 8);
+
+      let dragBtn = -1, lastX = 0, lastY = 0, downX = 0, downY = 0;
+      let orbitDx = 0, orbitDy = 0, panX = 0, panY = 0, zoomDelta = 0;
+      let touchId = null, pinchDist = 0;
+
+      function doRayPick(clientX, clientY) {
+        const r = gpuCanvas.getBoundingClientRect();
+        const ndcX = ((clientX - r.left) / Math.max(1, r.width)) * 2 - 1;
+        const ndcY = 1 - ((clientY - r.top) / Math.max(1, r.height)) * 2;
+        const aspect = r.width / Math.max(1, r.height), tanH = cameraBuf[28];
+        let dx = cameraBuf[19] + cameraBuf[22] * (ndcX * tanH * aspect) + cameraBuf[25] * (ndcY * tanH);
+        let dy = cameraBuf[20] + cameraBuf[23] * (ndcX * tanH * aspect) + cameraBuf[26] * (ndcY * tanH);
+        let dz = cameraBuf[21] + cameraBuf[24] * (ndcX * tanH * aspect) + cameraBuf[27] * (ndcY * tanH);
+        const len = Math.hypot(dx, dy, dz) || 1; dx /= len; dy /= len; dz /= len;
+        const hit = W.flint_bim_pick(statePtr, cameraBuf[16], cameraBuf[17], cameraBuf[18], dx, dy, dz, sectionBox.enabled ? 1 : 0, sectionBox.min[0], sectionBox.min[1], sectionBox.min[2], sectionBox.max[0], sectionBox.max[1], sectionBox.max[2], maxWeek, discMask, storeyMask);
+        if (measureMode) {
+          if (hit >= 0) {
+            const pt = { x: pickOut[1], y: pickOut[2], z: pickOut[3] };
+            if (measurePts.length >= 2) measurePts = [pt]; else measurePts.push(pt);
+            if (measurePts.length === 1) measReadout.textContent = `A: (${pt.x.toFixed(2)}, ${pt.y.toFixed(2)}, ${pt.z.toFixed(2)}) m — Click B…`;
+            else {
+              const a = measurePts[0], b = measurePts[1];
+              const ddx = Math.abs(b.x - a.x), ddy = Math.abs(b.y - a.y), ddz = Math.abs(b.z - a.z);
+              const dist = Math.hypot(ddx, ddy, ddz);
+              measReadout.innerHTML = `<b style="color:var(--accent)">${dist.toFixed(3)} m</b> (${(dist * 3.28084).toFixed(2)} ft)<br/>ΔX ${ddx.toFixed(2)} · ΔY ${ddy.toFixed(2)} · ΔZ ${ddz.toFixed(2)} m`;
+            }
+          }
+          return;
+        }
+        if (v5 && v5.handleViewportClick?.(clientX, clientY, hit, pickOut, cameraBuf, r)) return;
+        if (hit >= 0) selectElement(hit, false);
+        else { selectedIdx = -1; renderPropertyInspector(); renderTreeUi(); }
+      }
+
+      gpuCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+      gpuCanvas.addEventListener("mousedown", (e) => { dragBtn = e.button; lastX = downX = e.clientX; lastY = downY = e.clientY; });
+      window.addEventListener("mouseup", (e) => { if (dragBtn === 0 && Math.hypot(e.clientX - downX, e.clientY - downY) < 5) doRayPick(e.clientX, e.clientY); dragBtn = -1; });
+      window.addEventListener("mousemove", (e) => {
+        if (v5) v5.handleViewportHover?.(e.clientX, e.clientY, cameraBuf, gpuCanvas.getBoundingClientRect());
+        if (dragBtn < 0) return;
+        const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
+        if (dragBtn === 0 && !e.shiftKey) { orbitDx -= dx * 0.0055; orbitDy += dy * 0.0045; }
+        else { panX -= dx; panY += dy; }
+      });
+      gpuCanvas.addEventListener("wheel", (e) => { zoomDelta += Math.sign(e.deltaY); }, { passive: true });
+      gpuCanvas.addEventListener("touchstart", (e) => {
+        if (e.touches.length === 1) { touchId = e.touches[0].identifier; lastX = downX = e.touches[0].clientX; lastY = downY = e.touches[0].clientY; }
+        else if (e.touches.length === 2) { touchId = null; pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); }
+      }, { passive: true });
+      gpuCanvas.addEventListener("touchmove", (e) => {
+        if (e.touches.length === 1 && touchId !== null) { orbitDx -= (e.touches[0].clientX - lastX) * 0.006; orbitDy += (e.touches[0].clientY - lastY) * 0.005; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+        else if (e.touches.length === 2) { const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY); if (pinchDist > 0) zoomDelta += (pinchDist - d) * 0.04; pinchDist = d; }
+      }, { passive: true });
+      gpuCanvas.addEventListener("touchend", () => { touchId = null; pinchDist = 0; }, { passive: true });
+      window.addEventListener("keydown", (e) => { if (document.activeElement === queryInput) return; if (e.code === "KeyX") { sectionBox.enabled = !sectionBox.enabled; syncSectionUi(); } if (e.code === "KeyM") btnMeasure.click(); });
+      window.addEventListener("resize", () => { const cdpr = Math.min(2, window.devicePixelRatio || 1); gpuCanvas.width = Math.round((window.innerWidth || 1280) * cdpr); gpuCanvas.height = Math.round((window.innerHeight || 720) * cdpr); });
+
+      function project3D(x, y, z, w, h) {
+        const m = cameraBuf;
+        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (cw <= 0.1) return null;
+        return { x: ((m[0] * x + m[4] * y + m[8] * z + m[12]) / cw * 0.5 + 0.5) * w, y: (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / cw * 0.5) * h };
+      }
+
+      function renderHudSvg(w, h) {
+        let html = "";
+        const showClashPins = activeTabName === "clashes" || colorMode === "clash" || activeClashIdx >= 0;
+        for (let i = 0; showClashPins && i < clashes.length; i++) {
+          const c = clashes[i];
+          if (sectionBox.enabled && (c.cx < sectionBox.min[0] || c.cx > sectionBox.max[0] || c.cy < sectionBox.min[1] || c.cy > sectionBox.max[1] || c.cz < sectionBox.min[2] || c.cz > sectionBox.max[2])) continue;
+          const p = project3D(c.cx, c.cy, c.cz, w, h);
+          if (!p || p.x < 0 || p.x > w || p.y < 0 || p.y > h) continue;
+          const col = c.severity === 2 ? "#ef4444" : "#f59e0b";
+          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${i === activeClashIdx ? 15 : 10}" fill="${col}" fill-opacity="0.22" stroke="${col}" stroke-width="1.5"/>`;
+          html += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3.5" fill="${col}" stroke="#fff" stroke-width="1.2"/>`;
+          if (i === activeClashIdx || colorMode === "clash") {
+            html += `<rect x="${(p.x + 9).toFixed(1)}" y="${(p.y - 10).toFixed(1)}" width="66" height="17" rx="4" fill="rgba(13,18,28,0.88)" stroke="${col}" stroke-width="1"/>`;
+            html += `<text x="${(p.x + 14).toFixed(1)}" y="${(p.y + 2).toFixed(1)}" fill="#fff" font-size="9.5" font-family="monospace">CLASH #${i + 1}</text>`;
+          }
+        }
+        if (measurePts.length >= 1) {
+          const p0 = project3D(measurePts[0].x, measurePts[0].y, measurePts[0].z, w, h);
+          if (p0) html += `<circle cx="${p0.x.toFixed(1)}" cy="${p0.y.toFixed(1)}" r="5" fill="#38bdf8" stroke="#fff" stroke-width="1.5"/>`;
+          if (measurePts.length === 2 && p0) {
+            const p1 = project3D(measurePts[1].x, measurePts[1].y, measurePts[1].z, w, h);
+            if (p1) {
+              const dist = Math.hypot(measurePts[1].x - measurePts[0].x, measurePts[1].y - measurePts[0].y, measurePts[1].z - measurePts[0].z);
+              const mx = (p0.x + p1.x) * 0.5, my = (p0.y + p1.y) * 0.5;
+              html += `<line x1="${p0.x.toFixed(1)}" y1="${p0.y.toFixed(1)}" x2="${p1.x.toFixed(1)}" y2="${p1.y.toFixed(1)}" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 3"/>`;
+              html += `<circle cx="${p1.x.toFixed(1)}" cy="${p1.y.toFixed(1)}" r="5" fill="#38bdf8" stroke="#fff" stroke-width="1.5"/>`;
+              html += `<rect x="${(mx - 42).toFixed(1)}" y="${(my - 12).toFixed(1)}" width="84" height="20" rx="5" fill="#0d121c" stroke="#38bdf8" stroke-width="1.2"/>`;
+              html += `<text x="${mx.toFixed(1)}" y="${(my + 2).toFixed(1)}" text-anchor="middle" fill="#e0f2fe" font-size="11" font-family="monospace" font-weight="700">${dist.toFixed(2)} m</text>`;
+            }
+          }
+        }
+        if (v5) html += v5.renderOverlaySvg(project3D, w, h);
+        hudSvg.innerHTML = html;
+      }
+
+      // Attach Flint BIM Studio v5.0 Unified Controller (Waves 1-5: R3-R20)
+      let prevNow = performance.now(), fpsSmooth = 60, frameCount = 0, playAccum = 0;
+      if (globalThis.FlintBimV5App) {
+        v5 = globalThis.FlintBimV5App.attach({
+          W, mem, statePtr, simPtr, renderer, params,
+          getElements: () => elements,
+          getClashes: () => clashes,
+          getIdsAudit: () => idsAudit,
+          getModelName: () => modelName,
+          setModelName: (n) => { modelName = n; },
+          getColorMode: () => colorMode,
+          setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
+          getCarbonScenario: () => carbonScenario,
+          applyCarbonScenario,
+          getSectionBox: () => sectionBox,
+          syncSectionUi,
+          getSolarOut: () => solarOut,
+          getCameraBuf: () => cameraBuf,
+          setSolarTime: (h, d = solarDay) => { solarHour = h; solarDay = d; updateSolar(); },
+          setActiveTab,
+          syncGeometryFromWasm,
+          rebuildSingleElementMesh,
+          refreshElementScalarsFromWasm,
+          getSelectedIdx: () => selectedIdx,
+          selectElement,
+          runClashesAndIds,
+          resolveClashByIndex,
+          resolveAllClashes,
+          undoLastEdit,
+          executeSemanticQuery,
+          downloadFile,
+          setEdgeMode: (m) => { edgeMode = m % 3; syncEdgeBtn(); },
+          setSplatsEnabled: (on) => { splatsEnabled = Boolean(on); btnSplats.classList.toggle("active", splatsEnabled); uploadScanSplatsIfNeeded(); },
+          setStressCount: (n) => rebuildStressMatrices(n),
+          getStressCount: () => stressCount,
+          getWasmKb: () => wasmKb,
+          getLoadMs: () => loadMs,
+          getFps: () => fpsSmooth,
+          getTotalTris: () => totalTris,
+          getClashComputeMs: () => clashComputeMs,
+        });
+      }
+
+      let v20 = null;
+      if (v5 && globalThis.FlintBimV20Studio) {
+        v20 = globalThis.FlintBimV20Studio.attach({
+          W, mem, statePtr, proPtr, renderer, v5,
+          getElements: () => elements,
+          getClashes: () => clashes,
+          getIdsAudit: () => idsAudit,
+          getModelName: () => modelName,
+          getColorMode: () => colorMode,
+          setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
+          getMaxWeek: () => maxWeek,
+          getSplatData: () => splatData,
+          syncGeometryFromWasm,
+          runClashesAndIds,
+          downloadFile,
+          pushAuthoredElement: (el) => v5.pushAuthoredElement(el),
+          refreshAllAfterAuthorEdit: () => v5.refreshAllAfterAuthorEdit(),
+        });
+      }
+
+      // MCP4IFC-Aligned Agentic BIM Tool Surface + Telemetry API!
+      const mcpTools = {
+        ...(globalThis.__FLINT_BIM_MCP__ || {}),
+        queryElements: (q) => executeSemanticQuery(q),
+        runIdsAudit: () => ({ scorePct: idsAudit.scorePct, totalFail: idsAudit.totalFail, rules: idsAudit.rules }),
+        runClashes: () => { runClashesAndIds(); return { count: clashes.length, computeMs: clashComputeMs }; },
+        proposeClashFix: (ci) => {
+          const st = W.flint_bim_propose_fix(statePtr, ci, clearanceMm, maxWeek, discMask, storeyMask);
+          const f = new Float32Array(mem.buffer, W.flint_bim_fix_ptr(statePtr) >>> 0, 8);
+          return { status: st, movableIdx: Math.round(f[0]), delta: [f[1], f[2], f[3]], verifiedZero: f[4] > 0.5 };
+        },
+        applyClashFix: (ci) => resolveClashByIndex(ci),
+        resolveAllClashes: () => resolveAllClashes(),
+        undo: () => undoLastEdit(),
+        setSectionBox: (cfg) => { Object.assign(sectionBox, cfg); syncSectionUi(); },
+        setCarbonScenario: (sid) => { applyCarbonScenario(sid); return { scenario: sid }; },
+        setSolarTime: (hour, day = solarDay) => { solarHour = hour; solarDay = day; updateSolar(); },
+        setEdgeMode: (m) => { edgeMode = m % 3; syncEdgeBtn(); },
+        setSplatsEnabled: (on) => { splatsEnabled = Boolean(on); btnSplats.classList.toggle("active", splatsEnabled); uploadScanSplatsIfNeeded(); },
+        generate2DCutSheet: () => open2DSheet(),
+        exportIfcx: () => exportIfcxJson(elements, modelName),
+      };
+      globalThis.__FLINT_BIM_MCP__ = mcpTools;
+      globalThis.__FLINT_BIM__ = {
+        ...mcpTools,
+        v5,
+        v20,
+        setColorMode: (m) => { colorMode = m; document.getElementById("sel-color").value = m; },
+        setActiveTab,
+        getTelemetry: () => {
+          const st = renderer?.getStats?.() || {};
+          const v5t = v5?.getV5Telemetry?.() || {};
+          return {
+            ...v5t,
+            engine: renderer ? "Flint-v20.0-Mojo-WASM+WebGPU-BIM" : "Flint-v20.0-Mojo-WASM+Canvas2D-BIM",
+            wasmKb, loadMs, elements: elements.length + stressCount, stressInstanced: stressCount,
+            totalTris, clashes: clashes.length, idsScorePct: idsAudit.scorePct,
+            carbonTons: +(elements.reduce((a, e) => a + e.carbonKg, 0) / 1000).toFixed(1),
+            carbonScenario, splatsEnabled, splatCount: splatsEnabled ? splatCount : 0, edgeMode,
+            clashComputeMs: +clashComputeMs.toFixed(3), frameCount, fps: Math.round(fpsSmooth),
+            gpuFrameMs: st.gpuFrameMs, cpuSubmitMs: st.cpuSubmitMs, drawCalls: st.drawCalls,
+            sectionBox: sectionBox.enabled, colorMode, maxWeek,
+          };
+        },
+      };
+
+      const ctx2d = !renderer ? gpuCanvas.getContext("2d", { alpha: false, willReadFrequently: true }) : null;
+      const skyPacked = [packSkyU32([0.07, 0.11, 0.19]), packSkyU32([0.16, 0.22, 0.30])];
+
+      function tick(now) {
+        const dt = Math.min(0.05, Math.max(0.001, (now - prevNow) / 1000));
+        prevNow = now;
+        fpsSmooth = fpsSmooth * 0.92 + (1.0 / dt) * 0.08;
+
+        if (play4D) {
+          playAccum += dt;
+          if (playAccum >= 0.42) {
+            playAccum = 0;
+            maxWeek = maxWeek >= 24 ? 1 : maxWeek + 1;
+            slider4D.value = maxWeek; update4DLabel(); runClashesAndIds();
+          }
+        }
+
+        const rw = gpuCanvas.width, rh = gpuCanvas.height;
+        const aspect = rw / Math.max(1, rh);
+        W.flint_bim_step(statePtr, dt, orbitDx, orbitDy, panX, panY, zoomDelta, aspect);
+        orbitDx = 0; orbitDy = 0; panX = 0; panY = 0; zoomDelta = 0;
+
+        if (renderer) {
+          renderer.setSectionBox(sectionBox);
+          renderer.setStylizedPost({
+            exposure: 1.92,
+            bloomStrength: 0.15,
+            gtaoStrength: 0.56,
+            gtaoRadius: 14.0,
+            cadEdgeStrength: edgeMode === 1 ? 0.78 : 0.0,
+            blueprintMode: edgeMode === 2 ? 1.0 : 0.0,
+            lutStrength: 0.0, inkStrength: 0.0, kuwaharaStrength: 0.0, hatchStrength: 0.0,
+          });
+
+          const draws = [];
+          const hasFocus = Boolean(isolatedSet || queryMatchedSet);
+          for (let i = 0; i < elements.length; i++) {
+            const e = elements[i];
+            if (e.phase > maxWeek || ((discMask >> e.disc) & 1) === 0 || ((storeyMask >> e.storey) & 1) === 0) continue;
+            const isSel = i === selectedIdx;
+            const inFocus = (!isolatedSet || isolatedSet.has(i)) && (!queryMatchedSet || queryMatchedSet.has(i));
+            const isGlass = e.alpha < 0.95;
+            const ghost = (xrayGlobal && !isSel) || (hasFocus && !inFocus);
+
+            let col = e.rgb, em = [0, 0, 0];
+            if (colorMode === "disc") col = DISC_COLORS[e.disc] || e.rgb;
+            else if (colorMode === "storey") col = STOREY_COLORS[e.storey] || e.rgb;
+            else if (colorMode === "clash") {
+              if (e.clashFlag === 2) { col = [1.0, 0.16, 0.16]; em = [0.62, 0.06, 0.06]; }
+              else if (e.clashFlag === 1) { col = [1.0, 0.68, 0.12]; em = [0.42, 0.24, 0.04]; }
+              else col = [0.56, 0.62, 0.70];
+            } else if (colorMode === "ids") {
+              const st = idsAudit.elemStatus[i] || 0;
+              if (st === 2) { col = [0.96, 0.18, 0.20]; em = [0.45, 0.05, 0.05]; }
+              else if (st === 1) col = [0.14, 0.78, 0.48];
+              else col = [0.55, 0.60, 0.68];
+            } else if (colorMode === "carbon") {
+              const t = Math.min(1, e.carbonKg / 8000);
+              col = [0.14 + t * 0.84, 0.78 - t * 0.60, 0.34 - t * 0.24];
+            }
+            let mat = identityMat;
+            if (v5) {
+              const ov = v5.getElementVisualOverride(i, e, colorMode);
+              if (ov.col) col = ov.col;
+              if (ov.em) em = ov.em;
+              if (ov.matrix) mat = ov.matrix;
+            }
+            if (v20) {
+              const ov20 = v20.getColorOverride(i, e, colorMode);
+              if (ov20?.col) col = ov20.col;
+              if (ov20?.em) em = ov20.em;
+            }
+            if (isSel) { col = [0.28, 0.84, 1.0]; em = [0.18, 0.52, 0.72]; }
+
+            let albSlot = 0;
+            if (colorMode === "pbr" && !isGlass) {
+              if (e.cls === 1 || e.cls === 11 || e.cls === 12) albSlot = 1;
+              else if (e.cls === 2 || e.cls === 3 || e.cls === 9) albSlot = 2;
+              else if (e.cls === 8 || e.cls === 10 || e.cls === 13) albSlot = 3;
+              else if (e.cls === 0) albSlot = 4;
+            }
+            draws.push({
+              id: i, handle: i + 1, matrix: mat, color: col,
+              surface: [e.rough, e.metal, ghost ? 0.18 : e.alpha, 0.0],
+              opacity: ghost ? 0.18 : e.alpha, xray: ghost ? 0.92 : 0.0,
+              glassReflect: (!ghost && isGlass) ? 0.88 : 0.0,
+              coat: isGlass ? [1.0, 0.04] : [0.08, 0.3], emission: em,
+              maps: [albSlot, 0, 0, 0], doubleSided: sectionBox.enabled || isGlass || ghost,
+              transparent: isGlass || ghost, blend: isGlass || ghost,
+            });
+          }
+
+          if (v5) v5.stepAndBuildOverlay(dt, draws, geometry, elements.length + 2);
+          if (v20) v20.append3DOverlays(draws, geometry, elements.length + 4);
+
+          // Optional 10K-100K Element GPU Instanced Scale Stress Batch (1 single draw call!)
+          if (stressCount > 0 && stressMatrices) {
+            draws.push({
+              id: elements.length + 1, handle: elements.length + 2,
+              isInstancedBatch: true, instanceCount: stressCount, instanceMatrices: stressMatrices,
+              color: [0.42, 0.56, 0.72], surface: [0.48, 0.35, 1.0, 0.0],
+              maps: [0, 0, 0, 0], doubleSided: false,
+            });
+          }
+
+          draws.push({
+            id: elements.length, handle: elements.length + 1, matrix: identityMat,
+            shaderId: 10, color: [1, 1, 1], surface: [0.9, 0.0, 1.0, 0.0],
+            opacity: 0.95, doubleSided: true, transparent: true, blend: true, maps: [0, 0, 0, 0],
+          });
+
+          renderer.renderFrame({
+            width: rw, height: rh, viewProj: viewProjView,
+            eye: [cameraBuf[16], cameraBuf[17], cameraBuf[18]],
+            forward: [cameraBuf[19], cameraBuf[20], cameraBuf[21]],
+            right: [cameraBuf[22], cameraBuf[23], cameraBuf[24]],
+            up: [cameraBuf[25], cameraBuf[26], cameraBuf[27]],
+            tanHalfFov: cameraBuf[28], aspect, halfHeight: 0, time: cameraBuf[30],
+            frame: {
+              sun: [solarOut[0], solarOut[1], solarOut[2]],
+              sunlight: [1.75, 1.66, 1.54],
+              sky: skyPacked, environment: [0.85, 0.92], fogDensity: 0.0022, sectionBox,
+            },
+            draws, geometry,
+          });
+        } else if (ctx2d) {
+          ctx2d.fillStyle = "#101724"; ctx2d.fillRect(0, 0, rw, rh);
+        }
+
+        renderHudSvg(window.innerWidth || 1280, window.innerHeight || 720);
+
+        if ((frameCount & 7) === 0) {
+          const st = renderer?.getStats?.() || {};
+          const gpuTxt = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : (renderer ? `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU` : "CANVAS2D");
+          const totEl = elements.filter((e) => e.phase < 900).length + stressCount;
+          telemetryPill.innerHTML = `<b>FLINT v20</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
+        }
+        frameCount++;
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+
+    boot().catch((err) => { console.error(err); telemetryPill.textContent = `Init error: ${err?.message || err}`; });
+  </script>
+</body>
+</html>

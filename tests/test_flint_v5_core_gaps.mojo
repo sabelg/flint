@@ -478,7 +478,7 @@ def _write_text(path: String, text: String) -> Bool:
     return write_bytes(path, bytes)
 
 
-def _guest_source(pod_size: Int, load_code: Int, step_tag: Int) -> String:
+def _guest_source(storage_mode: Int, load_code: Int, step_tag: Int) -> String:
     var s = String("from flint.app.hot_reload import FLINT_PLUGIN_API_VERSION, FlintPluginApiV2, ")
     s += "PodComponentSchema, PodFieldDesc, POD_FIELD_F32\n\n"
     s += "@export(\"flint_plugin_api_version\")\n"
@@ -492,10 +492,10 @@ def _guest_source(pod_size: Int, load_code: Int, step_tag: Int) -> String:
     s += "    var rptr = api.get_resource_ptr(res_ptr, UInt64(0x6A95107000000001))\n"
     s += "    if rptr != 0:\n"
     s += "        Pointer[Int64, MutAnyOrigin](unsafe_from_address=rptr)[unsafe_offset=0] += 1\n"
-    s += "    var schema = PodComponentSchema(\"GapsHotPod\", " + String(pod_size) + ", 4, 0)\n"
+    s += "    var schema = PodComponentSchema(\"GapsHotPod\", 4, 4, " + String(storage_mode) + ")\n"
     s += "    _ = schema.add_field(PodFieldDesc(\"a\", POD_FIELD_F32, 0, 4))\n"
     s += "    _ = api.register_schema(world_ptr, res_ptr, schema)\n"
-    if load_code != 0 or pod_size == 8:
+    if load_code != 0 or storage_mode == STORAGE_SPARSE:
         s += "    var values = api.get_resource_ptr(res_ptr, UInt64(99))\n"
         s += "    if values != 0:\n"
         s += "        var entity = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=values)[unsafe_offset=0]\n"
@@ -537,10 +537,10 @@ def test_hot_reload_rollback() raises -> Bool:
     names.append("fail")
     names.append("refuse")
     names.append("good2")
-    assert_true(_write_text(base + "-good.mojo", _guest_source(4, 0, 11)))
-    assert_true(_write_text(base + "-fail.mojo", _guest_source(4, 5, 22)))
-    assert_true(_write_text(base + "-refuse.mojo", _guest_source(8, 0, 33)))
-    assert_true(_write_text(base + "-good2.mojo", _guest_source(4, 0, 44)))
+    assert_true(_write_text(base + "-good.mojo", _guest_source(STORAGE_TABLE, 0, 11)))
+    assert_true(_write_text(base + "-fail.mojo", _guest_source(STORAGE_TABLE, 5, 22)))
+    assert_true(_write_text(base + "-refuse.mojo", _guest_source(STORAGE_SPARSE, 0, 33)))
+    assert_true(_write_text(base + "-good2.mojo", _guest_source(STORAGE_TABLE, 0, 44)))
     var cmd = (
         "export MODULAR_HOME=" + prefix + "/share/max; export LD_LIBRARY_PATH=" + prefix
         + "/lib:${LD_LIBRARY_PATH:-}; "
@@ -591,10 +591,10 @@ def test_hot_reload_rollback() raises -> Bool:
     assert_equal(res.find_index(101), -1)
     assert_equal(res.get_ptr[PodSchemaRegistryResource]().value()[unsafe_offset=0].find_schema("RejectedExtra"), -1)
 
-    # Schema refusal (POD layout changed) -> rollback even though on_load returned 0.
+    # Switching a live POD from table to sparse storage must roll back even if on_load succeeds.
     assert_true(not host.load_or_reload(base + "-refuse.so", world, res))
     assert_true(host.is_loaded())
-    assert_true(host.last_error.find("schema refused") >= 0, host.last_error)
+    assert_true(host.last_error.find("changed storage mode") >= 0, host.last_error)
     assert_equal(Int(host.step(world, res, Float32(0.0))), 11)
     assert_equal(host.rollback_count, 2)
     assert_equal(world.get[GapTag](actor).v, Int32(37))

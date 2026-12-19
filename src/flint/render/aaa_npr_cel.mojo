@@ -13,7 +13,7 @@ Implements first-class anime character & stylized prop shading inside the unifie
      authored `SSS` shadow tint/textures, Kajiya-Kay hair halo bands, and light-gated Fresnel rim light —
      100% immune to stochastic GI grain while coexisting with ray-traced environments!
 """
-from std.math import exp, log, max, min, sqrt
+from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.spirv import (
@@ -49,6 +49,7 @@ from flint.render.aaa_visbuffer import (
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
     emit_ray_barycentrics,
+    emit_camera_ray,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -138,29 +139,64 @@ struct AaaCelParams(Copyable, Movable):
     ):
         self.material_id = material_id
         self.outline_material_id = AAA_CEL_NO_OUTLINE_MAT
-        self.sss_shadow_tint = sss_shadow_tint
+        self.sss_shadow_tint = Vec3(
+            sss_shadow_tint.x if isfinite(sss_shadow_tint.x) else Float32(0.58),
+            sss_shadow_tint.y if isfinite(sss_shadow_tint.y) else Float32(0.40),
+            sss_shadow_tint.z if isfinite(sss_shadow_tint.z) else Float32(0.44),
+        )
         self.sss_tex = sss_tex
         self.ilm_tex = ilm_tex
-        self.shadow_threshold = max(Float32(0.02), min(Float32(0.98), shadow_threshold))
-        self.shadow_feather = max(Float32(0.001), min(Float32(0.45), shadow_feather))
-        self.rim_color = rim_color
-        self.rim_power = max(Float32(0.5), min(Float32(16.0), rim_power))
-        self.rim_threshold = max(Float32(0.05), min(Float32(0.98), rim_threshold))
-        self.spec_intensity = max(Float32(0.0), spec_intensity)
-        self.spec_step_threshold = max(Float32(0.05), min(Float32(0.995), spec_step_threshold))
-        self.hair_halo_strength = max(Float32(0.0), hair_halo_strength)
-        self.hair_shift = max(Float32(-1.0), min(Float32(1.0), hair_shift))
-        self.outline_width_px = max(Float32(0.0), min(Float32(24.0), outline_width_px))
-        self.outline_color = outline_color
-        self.outline_z_bias = max(Float32(0.0), min(Float32(0.25), outline_z_bias))
-        self.outline_fov_dist_cap = max(Float32(0.25), outline_fov_dist_cap)
-        self.inner_ink_strength = max(Float32(0.0), min(Float32(1.0), inner_ink_strength))
-        self.ambient_floor = max(Float32(0.02), min(Float32(2.0), ambient_floor))
+        var s_sh_th = shadow_threshold if isfinite(shadow_threshold) else Float32(0.50)
+        var s_sh_fe = shadow_feather if isfinite(shadow_feather) else Float32(0.015)
+        var s_rim_p = rim_power if isfinite(rim_power) else Float32(3.5)
+        var s_rim_t = rim_threshold if isfinite(rim_threshold) else Float32(0.65)
+        var s_spec_i = spec_intensity if isfinite(spec_intensity) else Float32(0.32)
+        var s_spec_t = spec_step_threshold if isfinite(spec_step_threshold) else Float32(0.86)
+        var s_hair_h = hair_halo_strength if isfinite(hair_halo_strength) else Float32(0.0)
+        var s_hair_s = hair_shift if isfinite(hair_shift) else Float32(0.12)
+        var s_out_w = outline_width_px if isfinite(outline_width_px) else Float32(2.0)
+        var s_out_z = outline_z_bias if isfinite(outline_z_bias) else Float32(0.0025)
+        var s_out_d = outline_fov_dist_cap if isfinite(outline_fov_dist_cap) else Float32(6.0)
+        var s_ink = inner_ink_strength if isfinite(inner_ink_strength) else Float32(1.0)
+        var s_amb = ambient_floor if isfinite(ambient_floor) else Float32(0.28)
+        var s_cli = custom_light_intensity if isfinite(custom_light_intensity) else Float32(1.0)
+        self.shadow_threshold = max(Float32(0.02), min(Float32(0.98), s_sh_th))
+        self.shadow_feather = max(Float32(0.001), min(Float32(0.45), s_sh_fe))
+        self.rim_color = Vec3(
+            rim_color.x if isfinite(rim_color.x) else Float32(0.42),
+            rim_color.y if isfinite(rim_color.y) else Float32(0.48),
+            rim_color.z if isfinite(rim_color.z) else Float32(0.62),
+        )
+        self.rim_power = max(Float32(0.5), min(Float32(16.0), s_rim_p))
+        self.rim_threshold = max(Float32(0.05), min(Float32(0.98), s_rim_t))
+        self.spec_intensity = max(Float32(0.0), s_spec_i)
+        self.spec_step_threshold = max(Float32(0.05), min(Float32(0.995), s_spec_t))
+        self.hair_halo_strength = max(Float32(0.0), s_hair_h)
+        self.hair_shift = max(Float32(-1.0), min(Float32(1.0), s_hair_s))
+        self.outline_width_px = max(Float32(0.0), min(Float32(24.0), s_out_w))
+        self.outline_color = Vec3(
+            outline_color.x if isfinite(outline_color.x) else Float32(0.018),
+            outline_color.y if isfinite(outline_color.y) else Float32(0.014),
+            outline_color.z if isfinite(outline_color.z) else Float32(0.020),
+        )
+        self.outline_z_bias = max(Float32(0.0), min(Float32(0.25), s_out_z))
+        self.outline_fov_dist_cap = max(Float32(0.25), s_out_d)
+        self.inner_ink_strength = max(Float32(0.0), min(Float32(1.0), s_ink))
+        self.ambient_floor = max(Float32(0.02), min(Float32(2.0), s_amb))
         self.use_vertex_color_channels = use_vertex_color_channels
         self.receive_scene_shadows = receive_scene_shadows
         self.use_custom_light_dir = use_custom_light_dir
-        self.custom_light_dir = custom_light_dir.normalized() if custom_light_dir.length_squared() > Float32(1e-8) else Vec3(0.0, 0.55, -0.835).normalized()
-        self.custom_light_intensity = max(Float32(0.05), min(Float32(8.0), custom_light_intensity))
+        var ld_finite = (
+            isfinite(custom_light_dir.x)
+            and isfinite(custom_light_dir.y)
+            and isfinite(custom_light_dir.z)
+        )
+        self.custom_light_dir = (
+            custom_light_dir.normalized()
+            if (ld_finite and custom_light_dir.length_squared() > Float32(1e-8))
+            else Vec3(0.0, 0.55, -0.835).normalized()
+        )
+        self.custom_light_intensity = max(Float32(0.05), min(Float32(8.0), s_cli))
 
     @staticmethod
     def skin(
@@ -652,20 +688,6 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
     # Shared exact 3-Ray differential geometry decode for Cel & Stylized VFX pixels
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
 
@@ -676,24 +698,12 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
     var ndc_x1 = s.fsub(s.fmul(s.fdiv(s.fadd(fx0, s.float(1.0)), fw), s.float(2.0)), s.float(1.0))
     var ndc_y1 = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(fy0, s.float(1.0)), fh), s.float(2.0)))
 
-    var ray_c = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dx = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x1, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x1, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x1, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
-    var ray_dy = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y1, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y1, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y1, tan_y), fwd_z)),
-    )
+    var center_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_c = center_ray.direction
+    var neighbor_x = emit_camera_ray(s, b_globals, ndc_x1, ndc_y)
+    var ray_dx = neighbor_x.direction
+    var neighbor_y = emit_camera_ray(s, b_globals, ndc_x, ndc_y1)
+    var ray_dy = neighbor_y.direction
 
     var inst_id = s.bit_or(
         s.shr(vis0, s.uint(22)),
@@ -714,13 +724,14 @@ def aaa_npr_cel_shade_shader() -> List[UInt32]:
 
     var bary = emit_ray_barycentrics(
         s,
-        cam_x, cam_y, cam_z,
+        center_ray.origin[0], center_ray.origin[1], center_ray.origin[2],
         ray_c[0], ray_c[1], ray_c[2],
         ray_dx[0], ray_dx[1], ray_dx[2],
         ray_dy[0], ray_dy[1], ray_dy[2],
         p0[0], p0[1], p0[2],
         p1[0], p1[1], p1[2],
         p2[0], p2[1], p2[2],
+        neighbor_x.origin, neighbor_y.origin,
     )
     var b1 = bary[0]
     var b2 = bary[1]

@@ -10,7 +10,7 @@ from std.collections import List
 from std.math import sqrt, min, max, abs
 from flint.core.math import Vec3
 from flint.core.transform import Quat
-from flint.physics.narrowphase import ConvexHull, collide_convex_convex
+from flint.physics.narrowphase import ConvexHull, gjk_distance_convex_convex
 
 
 @fieldwise_init
@@ -218,6 +218,8 @@ def swept_sphere_obb(
     # Exact Minkowski feature tests: 6 planar faces, 12 cylindrical capsules, 8 corner spheres
     var best_t = Float32(1.0)
     var hit_found = False
+    var hit_on_face = False
+    var hit_face_n = Vec3(0.0, 1.0, 0.0)
 
     # 1. Planar faces
     if abs(ld.x) >= Float32(1.0e-7):
@@ -227,12 +229,16 @@ def swept_sphere_obb(
             if abs(hit.y) <= obb_half.y and abs(hit.z) <= obb_half.z:
                 best_t = t_px
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(1.0, 0.0, 0.0)
         var t_nx = (-obb_half.x - r_proj - lp0.x) / ld.x
         if t_nx >= Float32(0.0) and t_nx <= best_t:
             var hit = lp0 + ld * t_nx
             if abs(hit.y) <= obb_half.y and abs(hit.z) <= obb_half.z:
                 best_t = t_nx
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(-1.0, 0.0, 0.0)
 
     if abs(ld.y) >= Float32(1.0e-7):
         var t_py = (obb_half.y + r_proj - lp0.y) / ld.y
@@ -241,12 +247,16 @@ def swept_sphere_obb(
             if abs(hit.x) <= obb_half.x and abs(hit.z) <= obb_half.z:
                 best_t = t_py
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 1.0, 0.0)
         var t_ny = (-obb_half.y - r_proj - lp0.y) / ld.y
         if t_ny >= Float32(0.0) and t_ny <= best_t:
             var hit = lp0 + ld * t_ny
             if abs(hit.x) <= obb_half.x and abs(hit.z) <= obb_half.z:
                 best_t = t_ny
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, -1.0, 0.0)
 
     if abs(ld.z) >= Float32(1.0e-7):
         var t_pz = (obb_half.z + r_proj - lp0.z) / ld.z
@@ -255,73 +265,98 @@ def swept_sphere_obb(
             if abs(hit.x) <= obb_half.x and abs(hit.y) <= obb_half.y:
                 best_t = t_pz
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 0.0, 1.0)
         var t_nz = (-obb_half.z - r_proj - lp0.z) / ld.z
         if t_nz >= Float32(0.0) and t_nz <= best_t:
             var hit = lp0 + ld * t_nz
             if abs(hit.x) <= obb_half.x and abs(hit.y) <= obb_half.y:
                 best_t = t_nz
                 hit_found = True
+                hit_on_face = True
+                hit_face_n = Vec3(0.0, 0.0, -1.0)
 
-    # 2. 12 Cylindrical edge capsules
-    # 4 Edges along X
-    for ey_i in range(2):
-        var ey = -obb_half.y if ey_i == 0 else obb_half.y
-        for ez_i in range(2):
-            var ez = -obb_half.z if ez_i == 0 else obb_half.z
-            var t_edge = _ray_cylinder_2d(lp0.y - ey, lp0.z - ez, ld.y, ld.z, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hx = lp0.x + ld.x * t_edge
-                if abs(hx) <= obb_half.x:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 4 Edges along Y
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
-        for ez_i in range(2):
-            var ez = -obb_half.z if ez_i == 0 else obb_half.z
-            var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.z - ez, ld.x, ld.z, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hy = lp0.y + ld.y * t_edge
-                if abs(hy) <= obb_half.y:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 4 Edges along Z
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
-        for ey_i in range(2):
-            var ey = -obb_half.y if ey_i == 0 else obb_half.y
-            var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.y - ey, ld.x, ld.y, r_proj)
-            if t_edge >= Float32(0.0) and t_edge <= best_t:
-                var hz = lp0.z + ld.z * t_edge
-                if abs(hz) <= obb_half.z:
-                    best_t = t_edge
-                    hit_found = True
-
-    # 3. 8 Corner spheres
-    for ex_i in range(2):
-        var ex = -obb_half.x if ex_i == 0 else obb_half.x
+    # 2. 12 Cylindrical edge capsules & 3. 8 Corner spheres (only non-degenerate for radius > 0)
+    if r_proj > Float32(1.0e-7):
+        # 4 Edges along X
         for ey_i in range(2):
             var ey = -obb_half.y if ey_i == 0 else obb_half.y
             for ez_i in range(2):
                 var ez = -obb_half.z if ez_i == 0 else obb_half.z
-                var corner = Vec3(ex, ey, ez)
-                var t_c = _ray_sphere(lp0, ld, corner, r_proj)
-                if t_c >= Float32(0.0) and t_c <= best_t:
-                    best_t = t_c
-                    hit_found = True
+                var t_edge = _ray_cylinder_2d(lp0.y - ey, lp0.z - ez, ld.y, ld.z, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hx = lp0.x + ld.x * t_edge
+                    if abs(hx) <= obb_half.x:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 4 Edges along Y
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ez_i in range(2):
+                var ez = -obb_half.z if ez_i == 0 else obb_half.z
+                var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.z - ez, ld.x, ld.z, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hy = lp0.y + ld.y * t_edge
+                    if abs(hy) <= obb_half.y:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 4 Edges along Z
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ey_i in range(2):
+                var ey = -obb_half.y if ey_i == 0 else obb_half.y
+                var t_edge = _ray_cylinder_2d(lp0.x - ex, lp0.y - ey, ld.x, ld.y, r_proj)
+                if t_edge >= Float32(0.0) and t_edge < best_t:
+                    var hz = lp0.z + ld.z * t_edge
+                    if abs(hz) <= obb_half.z:
+                        best_t = t_edge
+                        hit_found = True
+                        hit_on_face = False
+
+        # 3. 8 Corner spheres
+        for ex_i in range(2):
+            var ex = -obb_half.x if ex_i == 0 else obb_half.x
+            for ey_i in range(2):
+                var ey = -obb_half.y if ey_i == 0 else obb_half.y
+                for ez_i in range(2):
+                    var ez = -obb_half.z if ez_i == 0 else obb_half.z
+                    var corner = Vec3(ex, ey, ez)
+                    var t_c = _ray_sphere(lp0, ld, corner, r_proj)
+                    if t_c >= Float32(0.0) and t_c < best_t:
+                        best_t = t_c
+                        hit_found = True
+                        hit_on_face = False
 
     if not hit_found:
         return CcdHit()
 
-    var hit_local = lp0 + ld * best_t
-    var clamped = Vec3(
-        max(-obb_half.x, min(obb_half.x, hit_local.x)),
-        max(-obb_half.y, min(obb_half.y, hit_local.y)),
-        max(-obb_half.z, min(obb_half.z, hit_local.z)),
-    )
-    var normal_local = _safe_norm(hit_local - clamped)
+    var normal_local: Vec3
+    if hit_on_face:
+        normal_local = hit_face_n
+    else:
+        var hit_local = lp0 + ld * best_t
+        var clamped = Vec3(
+            max(-obb_half.x, min(obb_half.x, hit_local.x)),
+            max(-obb_half.y, min(obb_half.y, hit_local.y)),
+            max(-obb_half.z, min(obb_half.z, hit_local.z)),
+        )
+        var diff = hit_local - clamped
+        if diff.length_squared() > Float32(1.0e-10):
+            normal_local = _safe_norm(diff)
+        else:
+            var dx = abs(obb_half.x - abs(hit_local.x))
+            var dy = abs(obb_half.y - abs(hit_local.y))
+            var dz = abs(obb_half.z - abs(hit_local.z))
+            if dx <= dy and dx <= dz:
+                normal_local = Vec3(Float32(1.0) if hit_local.x >= Float32(0.0) else Float32(-1.0), 0.0, 0.0)
+            elif dy <= dx and dy <= dz:
+                normal_local = Vec3(0.0, Float32(1.0) if hit_local.y >= Float32(0.0) else Float32(-1.0), 0.0)
+            else:
+                normal_local = Vec3(0.0, 0.0, Float32(1.0) if hit_local.z >= Float32(0.0) else Float32(-1.0))
     var wn = _safe_norm(obb_rot.rotate(normal_local))
     var p_contact = p0 + (p1 - p0) * best_t - wn * r_proj
     return CcdHit(True, best_t, p_contact, wn)
@@ -473,7 +508,7 @@ def _reduce_gjk_simplex(mut s: List[_GjkVert]) -> Tuple[Vec3, Vec3, Vec3, Bool]:
 
     # n == 4: check if origin is strictly inside tetrahedron (s[0], s[1], s[2], s[3])
     var v0 = s[0].v; var v1 = s[1].v; var v2 = s[2].v; var v3 = s[3].v
-    var faces = [
+    var faces: Array[Tuple[Int, Int, Int, Int], 4] = [
         (0, 1, 2, 3),
         (0, 2, 3, 1),
         (0, 3, 1, 2),
@@ -486,7 +521,7 @@ def _reduce_gjk_simplex(mut s: List[_GjkVert]) -> Tuple[Vec3, Vec3, Vec3, Bool]:
     var best_sb = s[0].sb
     var best_cnt = 1
     var bk0 = s[0]; var bk1 = s[0]; var bk2 = s[0]
-    var pts = [v0, v1, v2, v3]
+    var pts: Array[Vec3, 4] = [v0, v1, v2, v3]
 
     for fi in range(4):
         var i0 = faces[fi][0]; var i1 = faces[fi][1]; var i2 = faces[fi][2]; var i_opp = faces[fi][3]
@@ -522,114 +557,9 @@ def gjk_closest_points(
     hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
     hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
 ) -> Tuple[Bool, Vec3, Vec3, Float32]:
-    """Computes closest points `(overlapping, pt_a, pt_b, distance)` between two ConvexHulls."""
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
-        return (False, pos_a, pos_b, Float32(1.0e30))
-
-    var dir = pos_b - pos_a
-    if dir.length_squared() < Float32(1.0e-8):
-        dir = Vec3(1.0, 0.0, 0.0)
-    var sa0 = hull_a.support(dir, pos_a, rot_a)
-    var sb0 = hull_b.support(-dir, pos_b, rot_b)
-    var simplex = List[_GjkVert](capacity=4)
-    simplex.append(_GjkVert(sb0 - sa0, sa0, sb0))
-
-    var v = simplex[0].v
-    var ca = sa0
-    var cb = sb0
-
-    for _ in range(32):
-        var d2 = v.length_squared()
-        if d2 <= Float32(1.0e-10):
-            return (True, ca, cb, Float32(0.0))
-
-        # Support of C = B - A in direction -v (toward origin): max_{b in B, a in A} (b - a) . (-v)
-        # = support_B(-v) - support_A(+v)
-        var sa = hull_a.support(v, pos_a, rot_a)
-        var sb = hull_b.support(-v, pos_b, rot_b)
-        var w = sb - sa
-
-        # Optimality gap: v . (v - w) <= tol
-        var gap = d2 - v.dot(w)
-        if gap <= Float32(1.0e-6) * max(Float32(1.0), d2):
-            return (False, ca, cb, sqrt(d2))
-
-        var duplicate = False
-        for k in range(len(simplex)):
-            if (simplex[k].v - w).length_squared() < Float32(1.0e-10):
-                duplicate = True
-                break
-        if duplicate:
-            return (False, ca, cb, sqrt(d2))
-
-        simplex.append(_GjkVert(w, sa, sb))
-        var red = _reduce_gjk_simplex(simplex)
-        if red[3]:
-            return (True, red[1], red[2], Float32(0.0))
-        v = red[0]
-        ca = red[1]
-        cb = red[2]
-
-    var dist = v.length()
-    return (dist <= Float32(1.0e-5), ca, cb, dist)
+    """Zero-allocation GJK closest points `(overlapping, pt_a, pt_b, distance)` between two ConvexHulls."""
+    var r = gjk_distance_convex_convex(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b)
+    return (r.overlapping, r.point_a, r.point_b, r.distance)
 
 
-def swept_convex_cast(
-    hull_a: ConvexHull,
-    pos_a0: Vec3,
-    pos_a1: Vec3,
-    rot_a: Quat,
-    hull_b: ConvexHull,
-    pos_b0: Vec3,
-    pos_b1: Vec3,
-    rot_b: Quat,
-) -> CcdHit:
-    """Linear GJK Raycast / Conservative Advancement for moving ConvexHull `hull_a` (`pos_a0 -> pos_a1`)
-    against moving or static ConvexHull `hull_b` (`pos_b0 -> pos_b1`).
-    Returns `CcdHit` with `toi` in `[0, 1]`, world contact point, and outward normal from `hull_b` toward `hull_a`.
-    """
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
-        return CcdHit()
-
-    # 1. Check initial overlap at t = 0
-    var m0 = collide_convex_convex(hull_a, pos_a0, rot_a, hull_b, pos_b0, rot_b)
-    if m0.has_collision:
-        return CcdHit(True, Float32(0.0), m0.p0.point, _safe_norm(-m0.p0.normal))
-
-    var dpa = pos_a1 - pos_a0
-    var dpb = pos_b1 - pos_b0
-    var rel_move = dpa - dpb
-    if rel_move.length_squared() < Float32(1.0e-10):
-        return CcdHit()
-
-    var lam = Float32(0.0)
-    var hit_normal = _safe_norm(-rel_move)
-    var hit_point = pos_a0
-
-    for _ in range(32):
-        var cur_pa = pos_a0 + dpa * lam
-        var cur_pb = pos_b0 + dpb * lam
-        var gjk = gjk_closest_points(hull_a, cur_pa, rot_a, hull_b, cur_pb, rot_b)
-        var overlapping = gjk[0]
-        var ca = gjk[1]
-        var cb = gjk[2]
-        var dist = gjk[3]
-
-        if overlapping or dist <= Float32(2.0e-4):
-            hit_point = (ca + cb) * Float32(0.5)
-            return CcdHit(True, lam, hit_point, hit_normal)
-
-        var n_ab = (cb - ca) * (Float32(1.0) / dist)  # unit vector from A(t) to B(t)
-        var v_close = rel_move.dot(n_ab)
-        if v_close <= Float32(1.0e-7):
-            return CcdHit()  # Separating or parallel to separating plane
-
-        var step = dist / v_close
-        lam += step
-        if lam > Float32(1.0):
-            return CcdHit()
-
-        hit_normal = -n_ab  # Outward from target B toward projectile A
-        hit_point = ca + dpa * step
-
-    return CcdHit()
+# Note: bilateral rotating convex CCD is unified in `flint.physics.rca_ccd.swept_hull_rca`.

@@ -1,0 +1,82 @@
+<style>
+body{margin:0;font:16px/1.35 "Work Sans",system-ui,sans-serif;color:var(--paper);background:var(--ground)}body>h1,body>footer{display:none}body>canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;background:var(--ground)!important}#error:not(:empty){z-index:20}
+:root{--paper:#f6df94;--ink:#26383d;--accent:#eba438;--ground:#91abad;--shadow:#253b405e;--radius:2px;--title:800 clamp(27px,3.3vw,44px)/.98 "Barlow Condensed","Arial Narrow",system-ui}
+#game{position:fixed;inset:0;pointer-events:none;user-select:none;color:var(--ink)}
+#game *{box-sizing:border-box}#game [hidden]{display:none!important}#game button,#game a{pointer-events:auto}#game button{cursor:pointer;touch-action:none;font:inherit;color:var(--paper);background:var(--ink);border:1px solid var(--ink);border-radius:var(--radius);padding:.6rem .9rem;font-weight:700}#game button:focus-visible,#game a:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+#badge,#orders,#chart{position:absolute;background:var(--paper);border:1px solid var(--ink);border-radius:var(--radius);box-shadow:3px 4px 0 var(--shadow)}#badge{left:max(15px,env(safe-area-inset-left));top:max(15px,env(safe-area-inset-top));padding:13px 18px;max-width:calc(100% - 138px)}#badge a{display:block;font:650 12px/1.2 ui-monospace,monospace;color:var(--ink);text-decoration:underline;text-underline-offset:2px}#badge h2{font:var(--title);letter-spacing:-.045em;margin:5px 0 0}#badge #count{font:650 13px/1.2 ui-monospace,monospace;margin-top:4px}
+#chart{top:max(15px,env(safe-area-inset-top));right:max(15px,env(safe-area-inset-right));width:138px;height:105px;padding:7px}#chart canvas{width:100%;height:100%}
+#orders{left:max(15px,env(safe-area-inset-left));bottom:max(15px,env(safe-area-inset-bottom));padding:13px 16px;max-width:min(440px,60vw)}
+#orders strong{font:720 17px/1.2 system-ui,sans-serif}#hint{margin:4px 0 0;font-size:14px}
+#actions{position:absolute;right:max(15px,env(safe-area-inset-right));bottom:max(15px,env(safe-area-inset-bottom));display:flex;gap:8px;flex-wrap:wrap;justify-content:end;max-width:40%}#action{min-width:5.6rem}
+#pad{display:none;position:absolute;left:max(15px,env(safe-area-inset-left));bottom:max(16px,env(safe-area-inset-bottom));grid-template-columns:repeat(3,44px);grid-template-rows:repeat(2,42px);gap:3px}#pad button{padding:0;background:var(--paper);color:var(--ink);font:700 20px system-ui;border:1px solid var(--ink)}#pad button.pressed{background:var(--accent)}#pad button:first-child{grid-column:2}#pad button:nth-child(2){grid-column:1}
+@media(pointer:coarse),(max-width:680px){#pad{display:grid}#badge{padding:9px 12px;top:10px;left:10px}#badge h2{font-size:27px}#badge #count{font-size:12px}#chart{top:10px;right:10px;width:100px;height:80px}#orders{left:10px;bottom:calc(max(16px,env(safe-area-inset-bottom)) + 99px);max-width:min(92vw,350px);padding:8px 12px}#orders strong{font-size:15px}#hint{font-size:13px;margin:2px 0 0}#actions{bottom:max(18px,env(safe-area-inset-bottom));right:max(10px,env(safe-area-inset-right));max-width:47%;gap:4px}#actions button{padding:9px;min-height:44px}}
+@media(max-height:480px) and (pointer:coarse){#orders{top:10px;left:32%;bottom:auto;max-width:43%}#chart{width:83px;height:65px}#badge{max-width:30%}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+
+/* Enamel job plates and a survey-grid chart match the depot's floor markings. */
+#game {--ink:#1e3238;--accent:#f5b94e;--radius:2px}
+#badge, #orders, #chart {border-radius:2px;border:1px solid #30444a;background:#243c42;color:#fffae9;box-shadow:0 3px 10px #12262e40}
+#badge {border-top:4px solid #edb64b}
+#badge a {color:#e3efed} #badge h2 {font-family:'Barlow Condensed','Arial Narrow',system-ui,sans-serif;letter-spacing:-.048em}
+#badge #count {color:#ffda85;border-top:1px solid #98a6a461;padding-top:4px}
+#orders {border-left:5px solid #f1be54} #hint {color:#d9e3df}
+#chart {background:repeating-linear-gradient(135deg,#e8b64c 0 7px,#2b3c40 7px 14px);padding:5px}
+#actions button {background:#f2c15d;color:#1a2e34;border-color:#263e44;box-shadow:inset 0 -3px #b98a39}
+#pad button {background:#30484d;color:#fff1c5;border-color:#d7c79c}
+#pad button.pressed {background:#efc166;color:#213238}
+
+</style>
+<section id="game" aria-label="Switchyard">
+<header id="badge"><a href="./">Flint Art Gallery</a><h2>Switchyard</h2><div id="count">0 of 3 pallets stowed</div></header>
+<div id="chart"><canvas width="288" height="208" aria-label="Freight yard map with the forklift, cargo and three marked loading bays"></canvas></div>
+<div id="orders" aria-live="polite"><strong id="objective">Walk to the yellow forklift</strong><p id="hint">Get close and use E to enter.</p></div>
+<div id="actions"><button id="action" type="button">Enter · E</button><button id="leave" type="button" hidden>Exit · F</button><button id="restart" type="button" hidden>Play again</button></div>
+<div id="pad" aria-label="Movement"><button data-dir="up" aria-label="Move up">▲</button><button data-dir="left" aria-label="Move left">◀</button><button data-dir="down" aria-label="Move down">▼</button><button data-dir="right" aria-label="Move right">▶</button></div>
+</section>
+<script>
+window.flintPresentation={maxPixelRatio:1.45,retainFrame:true,mount({canvas,control,read,setView,resume}){
+  const byId=id=>document.getElementById(id),chart=byId('chart').querySelector('canvas'),map=chart.getContext('2d');
+  canvas.setAttribute('aria-label','Industrial loading yard with a crane, three pallets, and a driveable forklift');
+  const press=new Set(),touches=new Map(),buttons=Array.from(byId('pad').querySelectorAll('button'));
+  const dir={ArrowUp:'up',KeyW:'up',ArrowDown:'down',KeyS:'down',ArrowLeft:'left',KeyA:'left',ArrowRight:'right',KeyD:'right'};
+  function send(){const held=new Set([...press].map(key=>dir[key]).concat([...touches.values()]));
+    control(1,Number(held.has('left'))-Number(held.has('right')));control(2,Number(held.has('down'))-Number(held.has('up')));
+    for(const b of buttons)b.classList.toggle('pressed',held.has(b.dataset.dir));}
+  function clear(){press.clear();touches.clear();send()}
+  function use(){control(3,1);resume()}
+  byId('action').onclick=use;
+  byId('restart').onclick=()=>{clear();control(0,1);resume()};
+  window.addEventListener('keydown',e=>{if(e.metaKey||e.ctrlKey||e.altKey)return;
+    if(dir[e.code]){e.preventDefault();press.add(e.code);send();resume()}
+    if(e.code==='KeyE'&&!e.repeat){e.preventDefault();use()} if(e.code==='KeyF'&&!e.repeat){e.preventDefault();control(4,1);resume()}
+  });
+  window.addEventListener('keyup',e=>{if(dir[e.code]){e.preventDefault();press.delete(e.code);send()}});
+  for(const button of buttons){button.onpointerdown=e=>{e.preventDefault();button.setPointerCapture(e.pointerId);touches.set(e.pointerId,button.dataset.dir);send();resume()};
+    button.onlostpointercapture=button.onpointercancel=button.onpointerup=e=>{touches.delete(e.pointerId);send()};}
+  window.addEventListener('blur',clear);document.addEventListener('visibilitychange',()=>{if(document.hidden)clear()});
+    const colors=['#be563f','#43a897','#cc9234'],names=['Coral','Mint','Gold'];
+  const exit=byId('leave');exit.onclick=()=>{control(4,1);resume()};
+  const pos=(x,z)=>[(14-x)*10.3,(z+10)*10.4];
+  function symbol(x,z,color,size,ring){const [px,pz]=pos(x,z);map.fillStyle=color;map.fillRect(px-size,pz-size,size*2,size*2);if(ring){map.strokeStyle='#fff3cb';map.lineWidth=3;map.strokeRect(px-size-2,pz-size-2,size*2+4,size*2+4)}}
+  function draw(x,z,riding,load){
+    map.fillStyle='#627b7d';map.fillRect(0,0,288,208);map.fillStyle='#41565d';map.fillRect(0,0,288,49);
+    for(let i=0;i<3;i++){const [bx,bz]=pos((i-1)*6.4,-3.8);map.strokeStyle=colors[i];map.lineWidth=4;map.strokeRect(bx-15,bz-14,30,28);
+      symbol(read(30+5*i),read(31+5*i),colors[i],6,load===i+1)}
+    if(!riding)symbol(read(3),read(4),'#f8b53e',8,true);
+    const [px,pz]=pos(x,z);map.fillStyle='#fff5d2';map.beginPath();map.arc(px,pz,7,0,Math.PI*2);map.fill();map.strokeStyle='#263b43';map.lineWidth=3;map.stroke();
+  }
+  let last='',nextMap=0;
+  return {needsRender:()=>true,update(now){
+    const riding=read(5)|0,load=read(6)|0,done=read(7)|0,notice=read(13)|0;
+    const x=read(riding?3:1),z=read(riding?4:2),mobile=innerWidth<690;
+    setView([x*.69+3.45,mobile?13.1:10.4,z*.69+(mobile?15.1:12.0)],[x*.69,.53,z*.69]);
+    const key=[riding,load,done,notice].join('/');if(key!==last){last=key;byId('count').textContent=done+' of 3 pallets stowed';
+      byId('objective').textContent=done===3?'Shift complete':!riding?'Walk to the yellow forklift':load?names[load-1]+' pallet · bay '+['I','II','III'][load-1]:'Pick up a marked pallet';
+      const alerts=['','Get closer to the forklift.','Pull up next to a loose pallet first.','Pallet set down. Lift it again to finish loading.','Set the pallet down before exiting.'];
+      byId('hint').textContent=done===3?'Every pallet is in its matching bay.':alerts[notice]||(!riding?'Move with WASD or arrows. Use E to get in.':load?'Drive into the matching painted bay and lower the forks.':'Drive with WASD or arrows. Use E beside a pallet.');
+      byId('action').textContent=!riding?'Enter · E':load?'Lower · E':'Lift · E';byId('action').hidden=done===3;
+      exit.hidden=!riding||done===3;byId('restart').hidden=done!==3;}
+    if(now>=nextMap){draw(x,z,riding,load);nextMap=now+80}
+  }};
+}};
+</script>

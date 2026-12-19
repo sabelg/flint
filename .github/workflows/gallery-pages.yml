@@ -1,0 +1,80 @@
+name: Deploy Art Gallery to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/art_gallery/**"
+      - "examples/sketches/**"
+      - "tools/sketch_*.py"
+      - "tools/sketch_*.js"
+      - "tools/sketch_*.html"
+      - "tools/flint-viewer.mjs"
+      - "src/flint/sketch/**"
+      - ".github/workflows/gallery-pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build hosted WebGL2+WASM art gallery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/.cache/rattler
+          key: pixi-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install Mojo 1.2 toolchain
+        run: pixi install
+
+      - name: Install Mesa lavapipe (software Vulkan)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Build hosted art gallery (--hosted)
+        run: bash examples/art_gallery/build.sh --hosted
+
+      - name: Stage Pages metadata (.nojekyll + viewer)
+        run: |
+          touch build/art-gallery/.nojekyll
+          cp tools/flint-viewer.mjs build/art-gallery/flint-viewer.mjs
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae72be081ab475601b78331012b1 # v5.0.0
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        with:
+          path: build/art-gallery
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

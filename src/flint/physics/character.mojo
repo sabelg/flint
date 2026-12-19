@@ -21,6 +21,7 @@ from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.physics.filter import CollisionFilter, CAT_DEBRIS, CAT_ALL
 from flint.physics.narrowphase import (
     ContactManifold,
+    ConvexHull,
     collide_sphere_capsule,
     collide_capsule_capsule,
     collide_capsule_box,
@@ -48,7 +49,7 @@ from flint.physics.world import (
 
 comptime KCC_DEG_TO_RAD: Float32 = 0.01745329252
 comptime KCC_BLOB_TAG: UInt32 = fourcc("KCC5")
-comptime KCC_BLOB_VERSION: Int = 1
+comptime KCC_BLOB_VERSION: Int = 2
 
 
 @always_inline
@@ -200,9 +201,20 @@ struct CharacterController(Copyable, Movable):
         return self.pos - up * (hh + r)
 
     def _capsule_rot(self) -> Quat:
-        return Quat()
+        """Shortest-arc quaternion rotating canonical capsule axis `(0, 1, 0)` onto `cfg.up`."""
+        var up = _safe_up(self.cfg.up)
+        var d = up.y
+        if d >= Float32(0.999999):
+            return Quat()
+        if d <= Float32(-0.999999):
+            return Quat(Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0))
+        # cross((0, 1, 0), up) = (up.z, 0, -up.x)
+        return Quat(up.z, Float32(0.0), -up.x, Float32(1.0) + d).normalized()
 
-    def _sweep_capsule(self, world: PhysicsWorld, start: Vec3, delta: Vec3) -> SceneCastHit:
+    def _sweep_capsule(
+        self, world: PhysicsWorld, start: Vec3, delta: Vec3, ignore_override: Int = -2
+    ) -> SceneCastHit:
+        var ign = self.cfg.ignore_body_id if ignore_override == -2 else ignore_override
         return world.shapecast_capsule(
             start,
             self.cfg.radius,
@@ -210,7 +222,7 @@ struct CharacterController(Copyable, Movable):
             self._capsule_rot(),
             delta,
             self.cfg.filter,
-            self.cfg.ignore_body_id,
+            ign,
         )
 
     def _collide_capsule_vs_slot(self, world: PhysicsWorld, center: Vec3, r_eff: Float32, slot: Int) -> ContactManifold:
@@ -264,7 +276,8 @@ struct CharacterController(Copyable, Movable):
             var best_m = ContactManifold()
             var best_depth = Float32(-1.0e30)
             var has_kcc_h = False
-            var kcc_h = _make_capsule_hull(r_eff, self.cfg.half_height)
+            var kcc_h = ConvexHull()
+            var cap_rot = self._capsule_rot()
             for ci in range(len(cmp.children)):
                 ref ch = cmp.children[ci]
                 var cbb = ch.tight_aabb(b.pos, b.rot)
@@ -292,7 +305,7 @@ struct CharacterController(Copyable, Movable):
                         kcc_h = _make_capsule_hull(r_eff, self.cfg.half_height)
                         has_kcc_h = True
                     var ch_h = ch.hull.copy() if ch.shape == COMPOUND_CHILD_CONVEX and len(ch.hull.vertices) >= 4 else world._child_as_hull(ch)
-                    cm = collide_convex_convex(ch_h, wp, wr, kcc_h, center, Quat(), slot, -1)
+                    cm = collide_convex_convex(ch_h, wp, wr, kcc_h, center, cap_rot, slot, -1)
                 if cm.has_collision and cm.count > 0 and cm.p0.depth > best_depth:
                     best_depth = cm.p0.depth
                     best_m = cm^
@@ -300,14 +313,51 @@ struct CharacterController(Copyable, Movable):
 
         var kcc_h = _make_capsule_hull(r_eff, self.cfg.half_height)
         var bh = world._body_as_hull(slot)
-        return collide_convex_convex(bh, b.pos, b.rot, kcc_h, center, Quat(), slot, -1)
+        return collide_convex_convex(bh, b.pos, b.rot, kcc_h, center, self._capsule_rot(), slot, -1)
 
-    def _depenetrate(mut self, world: PhysicsWorld):
+    def _depenetrate(mut self, mut world: PhysicsWorld):
+        var up = _safe_up(self.cfg.up)
         var r_eff = self.cfg.radius + self.cfg.skin_width * Float32(0.05)
-        var ext = Vec3(r_eff + Float32(0.05), self.cfg.half_height + r_eff + Float32(0.05), r_eff + Float32(0.05))
+        var pad = r_eff + Float32(0.05)
+        var ext = Vec3(
+            abs(up.x) * self.cfg.half_height + pad,
+            abs(up.y) * self.cfg.half_height + pad,
+            abs(up.z) * self.cfg.half_height + pad,
+        )
+        var char_inv_m = Float32(1.0) / max(Float32(1.0), self.cfg.mass)
         for _ in range(self.cfg.depenetration_iters):
             var slots = world.overlap_aabb(self.pos - ext, self.pos + ext, self.cfg.filter, self.cfg.ignore_body_id)
             var max_push = Float32(0.0)
+            # 1. Depenetrate against dynamic bodies (mass-weighted push + gentle separating impulse).
+            for i in range(len(slots)):
+                var slot = slots[i]
+                if not world.bodies[slot].active or world.bodies[slot].motion_mode != BODY_MOTION_DYNAMIC:
+                    continue
+                var m = self._collide_capsule_vs_slot(world, self.pos, r_eff, slot)
+                if m.has_collision and m.count > 0:
+                    var cp = m.p0
+                    if cp.depth > Float32(1.0e-4):
+                        var n = cp.normal.normalized()
+                        var b_inv_m = world.bodies[slot].inv_mass
+                        var share = Float32(1.0)
+                        if b_inv_m > Float32(0.0):
+                            share = max(Float32(0.5), char_inv_m / (char_inv_m + b_inv_m))
+                            var push_other = cp.depth * (Float32(1.0) - share)
+                            if push_other > Float32(1.0e-4):
+                                var sep_n = -n
+                                # Keep dynamic push mostly horizontal unless body is overhead/underfoot
+                                var vcomp = sep_n.dot(up)
+                                if abs(vcomp) < Float32(0.85):
+                                    var horiz = sep_n - up * vcomp
+                                    if horiz.length_squared() > Float32(1.0e-6):
+                                        sep_n = horiz.normalized()
+                                world.wake(slot)
+                                var imp_mag = min(push_other * Float32(10.0), Float32(2.0)) / max(b_inv_m, Float32(1.0e-4))
+                                world.apply_impulse(slot, sep_n * imp_mag)
+                        self.pos = self.pos + n * (cp.depth * share)
+                        if cp.depth > max_push:
+                            max_push = cp.depth
+            # 2. Depenetrate against static & kinematic bodies so KCC never embeds into world geometry.
             for i in range(len(slots)):
                 var slot = slots[i]
                 ref b = world.bodies[slot]
@@ -347,7 +397,9 @@ struct CharacterController(Copyable, Movable):
         var b_mass = max(Float32(0.05), world.bodies[slot].mass)
         var eff_char_mass = min(self.cfg.mass * self.cfg.push_force_scale, b_mass * self.cfg.max_push_mass_ratio)
         var impulse_mag = (eff_char_mass * b_mass / (eff_char_mass + b_mass)) * rel_approach
-        var contact_pt = Vec3(hit.point.x, world.bodies[slot].pos.y, hit.point.z)
+        # Project contact point onto the up-orthogonal plane through the body's CoM (works for arbitrary non-Y up!)
+        var cp_rel = hit.point - world.bodies[slot].pos
+        var contact_pt = world.bodies[slot].pos + (cp_rel - up * cp_rel.dot(up))
         world.apply_impulse_at(slot, push_dir * impulse_mag, contact_pt)
 
         var seen = False
@@ -358,7 +410,7 @@ struct CharacterController(Copyable, Movable):
         if not seen:
             self.pushed_body_ids.append(hit.body_id)
 
-    def _apply_platform_attachment(mut self, world: PhysicsWorld, dt: Float32, up: Vec3):
+    def _apply_platform_attachment(mut self, world: PhysicsWorld, dt: Float32, up: Vec3, pre_depen_pos: Vec3):
         self.platform_velocity = Vec3()
         if not self.grounded or self.ground_body_id < 0 or dt <= Float32(1.0e-7):
             return
@@ -377,21 +429,22 @@ struct CharacterController(Copyable, Movable):
             var dq_pose = (b.rot * self.ground_prev_rot.conjugate()).normalized()
             var pose_moved = dp_pose.length_squared() > Float32(1.0e-10) or (Float32(1.0) - abs(dq_pose.w)) > Float32(1.0e-7)
             if pose_moved:
-                var r_prev = self.pos - self.ground_prev_pos
+                # Compute r_prev from pre-depenetration `start_pos` so depenetration never corrupts platform carry
+                var r_prev = pre_depen_pos - self.ground_prev_pos
                 var attached_pos = b.pos + dq_pose.rotate(r_prev)
                 plat_move = attached_pos - self.pos
                 dyaw = _quat_twist_about_axis(dq_pose, up)
             elif b.linear_vel.length_squared() > Float32(1.0e-10) or b.angular_vel.length_squared() > Float32(1.0e-10):
                 var ang_step = b.angular_vel.dot(up) * dt
                 var dq_vel = Quat.from_axis_angle(up, ang_step)
-                var r_cur = self.pos - b.pos
+                var r_cur = pre_depen_pos - b.pos
                 var attached_pos = b.pos + b.linear_vel * dt + dq_vel.rotate(r_cur)
                 plat_move = attached_pos - self.pos
                 dyaw = ang_step
         elif b.linear_vel.length_squared() > Float32(1.0e-10) or b.angular_vel.length_squared() > Float32(1.0e-10):
             var ang_step = b.angular_vel.dot(up) * dt
             var dq_vel = Quat.from_axis_angle(up, ang_step)
-            var r_cur = self.pos - b.pos
+            var r_cur = pre_depen_pos - b.pos
             var attached_pos = b.pos + b.linear_vel * dt + dq_vel.rotate(r_cur)
             plat_move = attached_pos - self.pos
             dyaw = ang_step
@@ -400,7 +453,10 @@ struct CharacterController(Copyable, Movable):
         var pm_len = plat_move.length()
         if pm_len > Float32(1.0e-7):
             var dir = plat_move * (Float32(1.0) / pm_len)
-            var sh = self._sweep_capsule(world, self.pos, dir * (pm_len + self.cfg.skin_width))
+            # Ignore `self.ground_body_id` during the attachment sweep so the moving platform never blocks its own rider
+            var sh = self._sweep_capsule(
+                world, self.pos, dir * (pm_len + self.cfg.skin_width), self.ground_body_id
+            )
             if sh.hit:
                 var safe_d = max(Float32(0.0), sh.distance - self.cfg.skin_width)
                 var actual = dir * safe_d
@@ -578,8 +634,8 @@ struct CharacterController(Copyable, Movable):
         # 1. Recover from any initial penetration
         self._depenetrate(world)
 
-        # 2. Moving & rotating platform attachment
-        self._apply_platform_attachment(world, safe_dt, up)
+        # 2. Moving & rotating platform attachment (using pre-depenetration `start_pos`)
+        self._apply_platform_attachment(world, safe_dt, up, start_pos)
         var pos_after_plat = self.pos
 
         # 3. Decompose desired velocity into horizontal intent & vertical state
@@ -733,6 +789,17 @@ struct CharacterController(Copyable, Movable):
                     self.pos = self.pos - up * safe_down
                     self.grounded = True
                     self.on_steep_slope = False
+                    if down_hit.body_id >= 0 and self.vertical_vel < Float32(-0.5):
+                        var land_imp = self.compute_landing_impulse(self.cfg.mass)
+                        if land_imp.length_squared() > Float32(1.0e-6):
+                            var g_slot = world.find_slot_by_id(down_hit.body_id)
+                            if (
+                                g_slot >= 0
+                                and world.bodies[g_slot].active
+                                and world.bodies[g_slot].motion_mode == BODY_MOTION_DYNAMIC
+                            ):
+                                world.wake(g_slot)
+                                world.apply_impulse_at(g_slot, land_imp, down_hit.point)
                     self.vertical_vel = Float32(0.0)
                     self.ground_normal = surf_n
                     self.ground_body_id = down_hit.body_id
@@ -826,10 +893,13 @@ struct CharacterController(Copyable, Movable):
         w.quat(self.ground_prev_rot)
         w.boolean(self.has_ground_frame)
         w.vec3(self.platform_velocity)
+        w.integer(len(self.pushed_body_ids))
+        for i in range(len(self.pushed_body_ids)):
+            w.integer(self.pushed_body_ids[i])
         w.end()
 
     def deserialize(mut self, mut r: BlobReader) raises:
-        _ = r.enter(KCC_BLOB_TAG, KCC_BLOB_VERSION)
+        var ver = r.enter(KCC_BLOB_TAG, KCC_BLOB_VERSION)
         self.pos = r.vec3()
         self.yaw = r.f32()
         self.velocity = r.vec3()
@@ -845,4 +915,225 @@ struct CharacterController(Copyable, Movable):
         self.ground_prev_rot = r.quat()
         self.has_ground_frame = r.boolean()
         self.platform_velocity = r.vec3()
+        self.pushed_body_ids.clear()
+        if ver >= 2:
+            var n_pushed = r.integer()
+            if n_pushed > 0 and n_pushed <= 4096:
+                for _ in range(n_pushed):
+                    self.pushed_body_ids.append(r.integer())
         r.leave()
+
+    def try_set_capsule_height(
+        mut self,
+        world: PhysicsWorld,
+        new_half_height: Float32,
+    ) -> Bool:
+        """Crouch / stand capsule resizing along arbitrary `cfg.up` with swept headroom check.
+        Keeps foot position fixed when shrinking or growing; rejects uncrouch if blocked overhead."""
+        var target_hh = max(Float32(0.05), new_half_height)
+        var old_hh = self.cfg.half_height
+        var delta_hh = target_hh - old_hh
+        var up = _safe_up(self.cfg.up)
+        if delta_hh > Float32(1.0e-4):
+            # Growing (standing up): verify headroom via sphere sweep along +up
+            var top_cur = self.pos + up * old_hh
+            var needed = Float32(2.0) * delta_hh
+            var sh = world.shapecast_sphere(
+                top_cur,
+                max(Float32(0.05), self.cfg.radius - self.cfg.skin_width),
+                up * (needed + self.cfg.skin_width),
+                self.cfg.filter,
+                self.cfg.ignore_body_id,
+            )
+            if sh.hit and sh.distance < needed:
+                return False
+        self.pos = self.pos + up * delta_hh
+        self.cfg.half_height = target_hh
+        return True
+
+    def compute_landing_impulse(self, character_mass: Float32 = 75.0) -> Vec3:
+        """Returns the downward impulse vector imparted to a dynamic support surface on landing."""
+        var up = _safe_up(self.cfg.up)
+        if not self.grounded or self.vertical_vel >= Float32(-0.5):
+            return Vec3()
+        var m = max(Float32(1.0), character_mass)
+        return up * (m * self.vertical_vel)
+
+
+@always_inline
+def _closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> Tuple[Vec3, Vec3]:
+    """Closest points between two 3D line segments `(p1, q1)` and `(p2, q2)` (Ericson)."""
+    var d1 = q1 - p1
+    var d2 = q2 - p2
+    var r = p1 - p2
+    var a = d1.dot(d1)
+    var e = d2.dot(d2)
+    var f = d2.dot(r)
+    var s = Float32(0.0)
+    var t = Float32(0.0)
+    if a <= Float32(1.0e-8) and e <= Float32(1.0e-8):
+        return (p1, p2)
+    if a <= Float32(1.0e-8):
+        t = max(Float32(0.0), min(Float32(1.0), f / e))
+    else:
+        var c = d1.dot(r)
+        if e <= Float32(1.0e-8):
+            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+        else:
+            var b = d1.dot(d2)
+            var denom = a * e - b * b
+            if denom != Float32(0.0):
+                s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+            t = (b * s + f) / e
+            if t < Float32(0.0):
+                t = Float32(0.0)
+                s = max(Float32(0.0), min(Float32(1.0), -c / a))
+            elif t > Float32(1.0):
+                t = Float32(1.0)
+                s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+    return (p1 + d1 * s, p2 + d2 * t)
+
+
+@always_inline
+def _kcc_pair_overlap_and_weights(
+    a: CharacterController,
+    b: CharacterController,
+    a_kinematic: Bool,
+    b_kinematic: Bool,
+) -> Tuple[Bool, Vec3, Float32, Float32, Float32]:
+    """Returns `(overlapping, normal_b_to_a, penetration, weight_a, weight_b)` using inverse-mass
+    (`cfg.mass`) weighting with `inv_mass = 0` for kinematic/parkouring controllers."""
+    var up_a = _safe_up(a.cfg.up)
+    var up_b = _safe_up(b.cfg.up)
+    var a0 = a.pos - up_a * a.cfg.half_height
+    var a1 = a.pos + up_a * a.cfg.half_height
+    var b0 = b.pos - up_b * b.cfg.half_height
+    var b1 = b.pos + up_b * b.cfg.half_height
+    var cps = _closest_points_segments(a0, a1, b0, b1)
+    var diff = cps[0] - cps[1]
+    var dist = diff.length()
+    var min_dist = a.cfg.radius + b.cfg.radius
+    if dist >= min_dist:
+        return (False, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+    var inv_m_a = (
+        Float32(0.0)
+        if a_kinematic
+        else (Float32(1.0) / max(Float32(0.01), _fin_f32_kcc(a.cfg.mass, Float32(80.0), Float32(0.01), Float32(1.0e6))))
+    )
+    var inv_m_b = (
+        Float32(0.0)
+        if b_kinematic
+        else (Float32(1.0) / max(Float32(0.01), _fin_f32_kcc(b.cfg.mass, Float32(80.0), Float32(0.01), Float32(1.0e6))))
+    )
+    var inv_sum = inv_m_a + inv_m_b
+    if inv_sum <= Float32(1.0e-12):
+        return (False, Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+    var n: Vec3
+    if dist > Float32(1.0e-6):
+        n = diff * (Float32(1.0) / dist)
+    else:
+        var fallback = Vec3(1.0, 0.0, 0.0) - up_a * up_a.x
+        n = fallback.normalized() if fallback.length_squared() > Float32(1.0e-4) else Vec3(0.0, 0.0, 1.0)
+    var pen = min_dist - dist
+    return (True, n, pen, inv_m_a / inv_sum, inv_m_b / inv_sum)
+
+
+def _apply_clamped_kcc_push(mut kcc: CharacterController, world: PhysicsWorld, delta: Vec3) -> Vec3:
+    """Applies a KCC separation push `delta` clamped via `_sweep_capsule` against `world`
+    (up to 2 slide iterations) so wall/floor-adjacent KCCs never clip into static geometry."""
+    var start_pos = kcc.pos
+    var rem = delta
+    var skin = kcc.cfg.skin_width
+    var up = _safe_up(kcc.cfg.up)
+    for _ in range(2):
+        var r_len = rem.length()
+        if r_len <= Float32(1.0e-6):
+            break
+        var r_dir = rem * (Float32(1.0) / r_len)
+        var sh = kcc._sweep_capsule(world, kcc.pos, r_dir * (r_len + skin))
+        if sh.hit and sh.distance <= Float32(1.0e-5) and r_dir.dot(sh.normal) >= Float32(-1.0e-4):
+            # Ignore tangent/separating t=0 surface (e.g. floor) so an obstacle ahead is still caught
+            sh = kcc._sweep_capsule(world, kcc.pos, r_dir * (r_len + skin), sh.body_id)
+        if not sh.hit or r_dir.dot(sh.normal) >= Float32(-1.0e-4):
+            kcc.pos = kcc.pos + rem
+            break
+        var safe_d = max(Float32(0.0), min(r_len, sh.distance - skin))
+        kcc.pos = kcc.pos + r_dir * safe_d
+        if safe_d < r_len - Float32(1.0e-4) and abs(sh.normal.dot(up)) < Float32(0.5):
+            kcc.hit_wall = True
+        var leftover = r_dir * max(Float32(0.0), r_len - safe_d)
+        var slide = leftover - sh.normal * leftover.dot(sh.normal)
+        if slide.length_squared() <= Float32(1.0e-10):
+            break
+        rem = slide
+    return kcc.pos - start_pos
+
+
+def resolve_kcc_pair(
+    mut a: CharacterController,
+    mut b: CharacterController,
+    a_kinematic: Bool = False,
+    b_kinematic: Bool = False,
+) -> Bool:
+    """Solid KCC-vs-KCC capsule separation resolving interpenetration inversely by `cfg.mass`
+    along the shortest capsule-segment axis (kinematic/parkouring KCCs have `inv_mass = 0` so
+    they are never displaced) and removing inward relative velocity."""
+    var sep = _kcc_pair_overlap_and_weights(a, b, a_kinematic, b_kinematic)
+    if not sep[0]:
+        return False
+    var n = sep[1]
+    var pen = sep[2]
+    var wa = sep[3]
+    var wb = sep[4]
+    if wa > Float32(0.0):
+        a.pos = a.pos + n * (pen * wa)
+    if wb > Float32(0.0):
+        b.pos = b.pos - n * (pen * wb)
+    var rel_v = (a.velocity - b.velocity).dot(n)
+    if rel_v < Float32(0.0):
+        if wa > Float32(0.0):
+            a.velocity = a.velocity - n * (rel_v * wa)
+        if wb > Float32(0.0):
+            b.velocity = b.velocity + n * (rel_v * wb)
+    return True
+
+
+def resolve_kcc_pair(
+    mut a: CharacterController,
+    mut b: CharacterController,
+    world: PhysicsWorld,
+    a_kinematic: Bool = False,
+    b_kinematic: Bool = False,
+) -> Bool:
+    """World-clamped solid KCC-vs-KCC capsule separation resolving interpenetration inversely
+    by `cfg.mass` (`inv_mass = 0` for kinematic/parkouring KCCs) and clamping non-kinematic
+    push deltas via `_sweep_capsule` against `world` so wall-adjacent KCCs never clip walls."""
+    var sep = _kcc_pair_overlap_and_weights(a, b, a_kinematic, b_kinematic)
+    if not sep[0]:
+        return False
+    var n = sep[1]
+    var pen = sep[2]
+    var wa = sep[3]
+    var wb = sep[4]
+    var req_a = pen * wa
+    var req_b = pen * wb
+    var actual_a = Float32(0.0)
+    var actual_b = Float32(0.0)
+    if wa > Float32(0.0):
+        actual_a = _apply_clamped_kcc_push(a, world, n * req_a).dot(n)
+    if wb > Float32(0.0):
+        actual_b = -_apply_clamped_kcc_push(b, world, -n * req_b).dot(n)
+    # If one non-kinematic KCC was blocked by a wall, let the other non-kinematic KCC absorb leftover
+    var rem_a = max(Float32(0.0), req_a - max(Float32(0.0), actual_a))
+    var rem_b = max(Float32(0.0), req_b - max(Float32(0.0), actual_b))
+    if rem_b > Float32(1.0e-5) and not a_kinematic:
+        _ = _apply_clamped_kcc_push(a, world, n * rem_b)
+    if rem_a > Float32(1.0e-5) and not b_kinematic:
+        _ = _apply_clamped_kcc_push(b, world, -n * rem_a)
+    var rel_v = (a.velocity - b.velocity).dot(n)
+    if rel_v < Float32(0.0):
+        if wa > Float32(0.0):
+            a.velocity = a.velocity - n * (rel_v * wa)
+        if wb > Float32(0.0):
+            b.velocity = b.velocity + n * (rel_v * wb)
+    return True

@@ -25,10 +25,13 @@ from flint.render.aaa_bsdf import (
     AAA_MATERIAL_WORDS,
     AAA_MAT_DET_NONE,
     AAA_MAT_INTERIOR_PARALLAX,
+    AAA_MAT_MAX_TEX_ID,
     AAA_MAT_SSS_BIT,
     AaaMaterial,
 )
+from flint.platform.vulkan import VkSpecConstant
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
@@ -38,13 +41,19 @@ from flint.render.shader_dsl import (
     GpuVec2,
     GpuVec3,
     ShaderDsl,
+    ShaderIrGraph,
+    ShaderIrOutput,
     abs_f,
     clamp_f,
+    floor_f,
     fma_f,
+    lower_ir_to_spirv,
     max_f,
+    min_u,
     mix_vec3,
     normalize,
     sin_f,
+    sqrt_f,
 )
 from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
@@ -61,10 +70,10 @@ from flint.render.aaa_visbuffer import (
 # 1. `MaterialAsset` Constants, Domains & Flags (Unified 24-Word GPU SSBO + 32-Word Archive)
 # ============================================================================
 
-comptime MATERIAL_ASSET_WORDS: Int = AAA_MATERIAL_WORDS  # 24 words (96 bytes) — unified with `FlintAaaVulkanRenderer` Binding 4!
+comptime MATERIAL_ASSET_WORDS: Int = AAA_MATERIAL_WORDS  # 28 words (112 bytes) — unified with `FlintAaaVulkanRenderer` Binding 4!
 comptime MATERIAL_ASSET_BYTES: Int = AAA_MATERIAL_WORDS * 4
-comptime MATERIAL_ARCHIVE_WORDS: Int = 32
-comptime MATERIAL_ARCHIVE_BYTES: Int = 128
+comptime MATERIAL_ARCHIVE_WORDS: Int = 34
+comptime MATERIAL_ARCHIVE_BYTES: Int = 136
 comptime BINDLESS_SLOT_NONE: UInt16 = 0xFFFF
 comptime BINDLESS_SLOT_MAX: UInt16 = 65534  # 0xFFFE
 
@@ -78,6 +87,8 @@ comptime MAT_DOMAIN_DEFERRED_DECAL: UInt32 = 5
 comptime MAT_DOMAIN_UNLIT_UI: UInt32 = 6
 
 # Explicit Material Bitflags (`MAT_FLAG_*`)
+# glTF UV selectors for base, normal, metal/rough, emissive and occlusion.
+comptime MAT_UV1_SHIFT: UInt32 = 13
 comptime MAT_FLAG_NONE: UInt32 = 0
 comptime MAT_FLAG_ALPHA_MASKED: UInt32 = 1 << 0
 comptime MAT_FLAG_DOUBLE_SIDED: UInt32 = 1 << 1
@@ -91,6 +102,7 @@ comptime MAT_FLAG_VAT_CROWD: UInt32 = 1 << 8
 comptime MAT_FLAG_TERRAIN_SPLAT: UInt32 = 1 << 9
 comptime MAT_FLAG_EMISSIVE_BLOOM: UInt32 = 1 << 10
 comptime MAT_FLAG_RECEIVE_DECALS: UInt32 = 1 << 11
+comptime MAT_FLAG_ALPHA_BLEND: UInt32 = 1 << 12  # sorted forward blended pass (`opacity`), skips the VisBuffer
 
 
 @always_inline
@@ -180,8 +192,13 @@ struct MaterialAsset(Copyable, Movable):
     var subsurface_slot: UInt16
     var vat_pos_slot: UInt16
     var vat_nrm_slot: UInt16
+    var height_slot: UInt16
+    var bent_normal_slot: UInt16
+    var aux_slot: UInt16
+    var weather_mask_slot: UInt16
     var uv_scale_x: Float32
     var uv_scale_y: Float32
+    var custom_shader_id: Int
 
     def __init__(
         out self,
@@ -223,8 +240,13 @@ struct MaterialAsset(Copyable, Movable):
         self.subsurface_slot = BINDLESS_SLOT_NONE
         self.vat_pos_slot = BINDLESS_SLOT_NONE
         self.vat_nrm_slot = BINDLESS_SLOT_NONE
+        self.height_slot = BINDLESS_SLOT_NONE
+        self.bent_normal_slot = BINDLESS_SLOT_NONE
+        self.aux_slot = BINDLESS_SLOT_NONE
+        self.weather_mask_slot = BINDLESS_SLOT_NONE
         self.uv_scale_x = Float32(1.0)
         self.uv_scale_y = Float32(1.0)
+        self.custom_shader_id = -1
 
     @always_inline
     def set_albedo_slot(mut self, slot: Int):
@@ -241,6 +263,26 @@ struct MaterialAsset(Copyable, Movable):
     @always_inline
     def set_emissive_slot(mut self, slot: Int):
         self.emissive_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_detail_normal_slot(mut self, slot: Int):
+        self.detail_normal_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_height_slot(mut self, slot: Int):
+        self.height_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_bent_normal_slot(mut self, slot: Int):
+        self.bent_normal_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_aux_slot(mut self, slot: Int):
+        self.aux_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
+
+    @always_inline
+    def set_weather_mask_slot(mut self, slot: Int):
+        self.weather_mask_slot = UInt16(min(Int(BINDLESS_SLOT_MAX), slot)) if slot >= 0 else BINDLESS_SLOT_NONE
 
     def append_words(self, mut out: List[UInt32]):
         """Appends exact `24 x UInt32` (`96` bytes = `AAA_MATERIAL_WORDS`) unified GPU SSBO material representation."""
@@ -290,7 +332,13 @@ struct MaterialAsset(Copyable, Movable):
             m.flags |= MAT_FLAG_ROAD_WETNESS
         m.detail_normal_strength = bitcast[DType.float32](words[offset + 12])
         m.iridescence = bitcast[DType.float32](words[offset + 13])
-        m.iridescence_thickness_nm = bitcast[DType.float32](words[offset + 14])
+        var enc_w14 = bitcast[DType.float32](words[offset + 14])
+        if enc_w14 < Float32(0.0):
+            m.custom_shader_id = max(0, Int(-enc_w14 + Float32(0.5)) - 1)
+            m.iridescence_thickness_nm = Float32(380.0)
+        else:
+            m.custom_shader_id = -1
+            m.iridescence_thickness_nm = enc_w14
         m.iridescence_ior = bitcast[DType.float32](words[offset + 15])
         m.sheen_color = Vec3(
             bitcast[DType.float32](words[offset + 16]),
@@ -307,14 +355,26 @@ struct MaterialAsset(Copyable, Movable):
             bitcast[DType.float32](words[offset + 22]),
         )
         var tex_pk = words[offset + 23]
-        var t_alb = tex_pk & UInt32(0xFF)
-        var t_nrm = (tex_pk >> UInt32(8)) & UInt32(0xFF)
-        var t_orm = (tex_pk >> UInt32(16)) & UInt32(0xFF)
-        var t_det = (tex_pk >> UInt32(24)) & UInt32(0x3F)
-        m.albedo_slot = UInt16(t_alb) if t_alb < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.normal_slot = UInt16(t_nrm) if t_nrm < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.orm_slot = UInt16(t_orm) if t_orm < UInt32(0xFF) else BINDLESS_SLOT_NONE
-        m.detail_normal_slot = UInt16(t_det) if t_det < AAA_MAT_DET_NONE else BINDLESS_SLOT_NONE
+        var w24 = words[offset + 24]
+        var w25 = words[offset + 25]
+        var w26 = words[offset + 26]
+        var w27 = words[offset + 27]
+        var t_alb = w24 & UInt32(0xFFFF)
+        var t_nrm = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+        var t_orm = w25 & UInt32(0xFFFF)
+        var t_det = (w25 >> UInt32(16)) & UInt32(0xFFFF)
+        var t_hgt = w26 & UInt32(0xFFFF)
+        var t_bn = (w26 >> UInt32(16)) & UInt32(0xFFFF)
+        var t_aux = w27 & UInt32(0xFFFF)
+        var t_wm = (w27 >> UInt32(16)) & UInt32(0xFFFF)
+        m.albedo_slot = UInt16(t_alb) if t_alb < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.normal_slot = UInt16(t_nrm) if t_nrm < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.orm_slot = UInt16(t_orm) if t_orm < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.detail_normal_slot = UInt16(t_det) if t_det < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.height_slot = UInt16(t_hgt) if t_hgt < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.bent_normal_slot = UInt16(t_bn) if t_bn < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.aux_slot = UInt16(t_aux) if t_aux < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
+        m.weather_mask_slot = UInt16(t_wm) if t_wm < UInt32(0xFFFF) else BINDLESS_SLOT_NONE
         if (tex_pk & AAA_MAT_INTERIOR_PARALLAX) != 0:
             m.flags |= MAT_FLAG_INTERIOR_PARALLAX
         if (tex_pk & AAA_MAT_SSS_BIT) != 0:
@@ -372,13 +432,16 @@ struct MaterialAsset(Copyable, Movable):
         out.append(_pack_u16_pair(self.detail_normal_slot, self.subsurface_slot))  # [29]
         out.append(_pack_u16_pair(self.vat_pos_slot, self.vat_nrm_slot))           # [30]
         out.append(_pack_u16_pair(f32_to_f16_bits(self.uv_scale_x), f32_to_f16_bits(self.uv_scale_y)))  # [31]
+        out.append(_pack_u16_pair(self.height_slot, self.bent_normal_slot))        # [32] Flint v13 #080
+        out.append(_pack_u16_pair(self.aux_slot, self.weather_mask_slot))          # [33] Flint v13 #080
         return out^
 
     @staticmethod
     def unpack_archive_words(words: List[UInt32], offset: Int = 0) -> MaterialAsset:
-        """Losslessly reconstructs a `MaterialAsset` (including 16-bit bindless slots `0..65,534`) from 32 archive words."""
+        """Losslessly reconstructs a `MaterialAsset` (including 16-bit bindless slots `0..65,534`) from 34 archive words
+        (backward-compatible with legacy 32-word `.flpk` records)."""
         var m = MaterialAsset()
-        if offset < 0 or offset + MATERIAL_ARCHIVE_WORDS > len(words):
+        if offset < 0 or offset + 32 > len(words):
             return m^
         m.base_color = Vec3(
             bitcast[DType.float32](words[offset + 0]),
@@ -432,6 +495,13 @@ struct MaterialAsset(Copyable, Movable):
         var uvs = _unpack_u16_pair(words[offset + 31])
         m.uv_scale_x = f16_bits_to_f32(uvs[0])
         m.uv_scale_y = f16_bits_to_f32(uvs[1])
+        if offset + MATERIAL_ARCHIVE_WORDS <= len(words):
+            var p4 = _unpack_u16_pair(words[offset + 32])
+            m.height_slot = p4[0]
+            m.bent_normal_slot = p4[1]
+            var p5 = _unpack_u16_pair(words[offset + 33])
+            m.aux_slot = p5[0]
+            m.weather_mask_slot = p5[1]
         return m^
 
     def to_aaa_material(self) -> AaaMaterial:
@@ -467,16 +537,53 @@ struct MaterialAsset(Copyable, Movable):
             self.subsurface_color.z if isfinite(self.subsurface_color.z) else Float32(0.2),
         )
         out.subsurface_amount = max(Float32(0.0), min(Float32(1.0), self.subsurface_amount)) if isfinite(self.subsurface_amount) else Float32(0.0)
-        out.albedo_tex = Int(self.albedo_slot) if self.albedo_slot != BINDLESS_SLOT_NONE else -1
-        out.normal_tex = Int(self.normal_slot) if self.normal_slot != BINDLESS_SLOT_NONE else -1
-        out.orm_tex = Int(self.orm_slot) if self.orm_slot != BINDLESS_SLOT_NONE else -1
-        out.detail_normal_tex = Int(self.detail_normal_slot) if self.detail_normal_slot != BINDLESS_SLOT_NONE else -1
+        out.albedo_tex = (
+            Int(self.albedo_slot)
+            if (self.albedo_slot != BINDLESS_SLOT_NONE and Int(self.albedo_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.normal_tex = (
+            Int(self.normal_slot)
+            if (self.normal_slot != BINDLESS_SLOT_NONE and Int(self.normal_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.orm_tex = (
+            Int(self.orm_slot)
+            if (self.orm_slot != BINDLESS_SLOT_NONE and Int(self.orm_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.detail_normal_tex = (
+            Int(self.detail_normal_slot)
+            if (self.detail_normal_slot != BINDLESS_SLOT_NONE and Int(self.detail_normal_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.height_tex = (
+            Int(self.height_slot)
+            if (self.height_slot != BINDLESS_SLOT_NONE and Int(self.height_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.bent_normal_tex = (
+            Int(self.bent_normal_slot)
+            if (self.bent_normal_slot != BINDLESS_SLOT_NONE and Int(self.bent_normal_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.aux_tex = (
+            Int(self.aux_slot)
+            if (self.aux_slot != BINDLESS_SLOT_NONE and Int(self.aux_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
+        out.weather_mask_tex = (
+            Int(self.weather_mask_slot)
+            if (self.weather_mask_slot != BINDLESS_SLOT_NONE and Int(self.weather_mask_slot) < AAA_MAT_MAX_TEX_ID)
+            else -1
+        )
         out.interior_parallax_enabled = (self.flags & MAT_FLAG_INTERIOR_PARALLAX) != 0
         out.road_wetness_mode = (self.flags & MAT_FLAG_ROAD_WETNESS) != 0
         out.unlit = (self.domain == MAT_DOMAIN_UNLIT_UI)
         out.two_sided_foliage = (self.domain == MAT_DOMAIN_TWO_SIDED_FOLIAGE) or ((self.flags & MAT_FLAG_DOUBLE_SIDED) != 0)
         var safe_cutoff = self.alpha_cutoff if isfinite(self.alpha_cutoff) else Float32(0.0)
         out.alpha_cutoff = max(Float32(0), min(Float32(1), safe_cutoff))
+        out.custom_shader_id = self.custom_shader_id
         return out^
 
 
@@ -488,6 +595,7 @@ struct MaterialAsset(Copyable, Movable):
 struct SurfaceMaterialInputs(Copyable, ImplicitlyCopyable, Movable):
     var uv: GpuVec2
     var world_pos: GpuVec3
+    var local_pos: GpuVec3
     var world_normal: GpuVec3
     var view_dir: GpuVec3
     var time_sec: GpuF32
@@ -541,33 +649,63 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         var cc_r = b_mats.load_f32(base + UInt32(7))
         var emissive = b_mats.load_vec3(base + UInt32(8))
 
-        var tex_pk = b_mats.load_u32(base + UInt32(23))
-        var alb_slot = tex_pk & UInt32(0xFF)
-        var nrm_slot = (tex_pk >> UInt32(8)) & UInt32(0xFF)
-        var orm_slot = (tex_pk >> UInt32(16)) & UInt32(0xFF)
+        # Decode 16-bit bindless texture slots matching `AAA_MATERIAL_WORDS = 28` (`words[24..27]`, `0xFFFF = unbound`)
+        var w24 = b_mats.load_u32(base + UInt32(24))
+        var w25 = b_mats.load_u32(base + UInt32(25))
+        var w26 = b_mats.load_u32(base + UInt32(26))
+        var w27 = b_mats.load_u32(base + UInt32(27))
+        var alb_slot = w24 & UInt32(0xFFFF)
+        var nrm_slot = (w24 >> UInt32(16)) & UInt32(0xFFFF)
+        var orm_slot = w25 & UInt32(0xFFFF)
+        var hgt_slot = w26 & UInt32(0xFFFF)
+        var bn_slot = (w26 >> UInt32(16)) & UInt32(0xFFFF)
+        var aux_slot = w27 & UInt32(0xFFFF)
 
         var out_col = dsl.var_vec3(base_col)
         var out_op = dsl.var_f32(dsl.f32(1.0))
         var out_rgh = dsl.var_f32(rough)
         var out_met = dsl.var_f32(metal)
+        var out_cc = dsl.var_f32(cc)
         var out_nrm = dsl.var_vec3(dsl.vec3_const(0.0, 0.0, 1.0))
+        var eff_u = dsl.var_f32(inputs.uv.x())
+        var eff_v = dsl.var_f32(inputs.uv.y())
 
-        # Unified `AAA_MATERIAL_WORDS = 24` bindless slot check (`slot < 0xFF`, capped to `AAA_MAX_BINDLESS - 1`)
+        # Unified `AAA_MATERIAL_WORDS = 28` 16-bit bindless slot check (`slot < 0xFFFF`, capped to `AAA_MAX_BINDLESS - 1`)
         var max_b = dsl.u32(UInt32(AAA_MAX_BINDLESS - 1))
-        dsl.if_then(alb_slot.lt(UInt32(0xFF)))
+
+        # 1. GPU Parallax Occlusion Mapping (4-step steep parallax raymarch via `height_slot`)
+        dsl.if_then(hgt_slot.lt(UInt32(0xFFFF)))
+        var h_idx = min_u(hgt_slot, max_b)
+        var vz_safe = max_f(abs_f(inputs.view_dir.z()), Float32(0.20))
+        var du_step = (inputs.view_dir.x() / vz_safe) * dsl.f32(0.010)
+        var dv_step = (inputs.view_dir.y() / vz_safe) * dsl.f32(0.010)
+        var cur_layer = dsl.var_f32(dsl.f32(0.0))
+        for _ in range(4):
+            var h_tap = bindless.sample_lod(h_idx, dsl.vec2(eff_u.get(), eff_v.get()), dsl.f32(0.0))
+            var h_val = dsl.f32(1.0) - h_tap.x()
+            dsl.if_then(cur_layer.get().lt(h_val))
+            eff_u.set(eff_u.get() - du_step)
+            eff_v.set(eff_v.get() - dv_step)
+            cur_layer.set(cur_layer.get() + dsl.f32(0.25))
+            dsl.end_if()
+        dsl.end_if()
+
+        var pom_uv = dsl.vec2(eff_u.get(), eff_v.get())
+
+        dsl.if_then(alb_slot.lt(UInt32(0xFFFF)))
         var s_alb = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(alb_slot.id, max_b.id)),
-            inputs.uv,
+            min_u(alb_slot, max_b),
+            pom_uv,
             dsl.f32(0.0),
         )
         out_col.set(base_col * s_alb.xyz())
         out_op.set(s_alb.w())
         dsl.end_if()
 
-        dsl.if_then(nrm_slot.lt(UInt32(0xFF)))
+        dsl.if_then(nrm_slot.lt(UInt32(0xFFFF)))
         var s_nrm = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(nrm_slot.id, max_b.id)),
-            inputs.uv,
+            min_u(nrm_slot, max_b),
+            pom_uv,
             dsl.f32(0.0),
         )
         var nx = fma_f(s_nrm.x(), dsl.f32(2.0), dsl.f32(-1.0))
@@ -576,21 +714,50 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
         out_nrm.set(normalize(dsl.vec3(nx, ny, max_f(nz, 0.1))))
         dsl.end_if()
 
-        dsl.if_then(orm_slot.lt(UInt32(0xFF)))
+        dsl.if_then(orm_slot.lt(UInt32(0xFFFF)))
         var s_orm = bindless.sample_lod(
-            GpuU32(dsl.mod_addr, dsl.raw_module()[].umin(orm_slot.id, max_b.id)),
-            inputs.uv,
+            min_u(orm_slot, max_b),
+            pom_uv,
             dsl.f32(0.0),
         )
         out_rgh.set(clamp_f(rough * s_orm.y(), 0.04, 1.0))
         out_met.set(clamp_f(metal * s_orm.z(), 0.0, 1.0))
         dsl.end_if()
 
+        # 2. Bent-Normal Specular Micro-Occlusion (Lagarde cone-overlap via `bent_normal_slot`)
+        dsl.if_then(bn_slot.lt(UInt32(0xFFFF)))
+        var s_bn = bindless.sample_lod(
+            min_u(bn_slot, max_b),
+            pom_uv,
+            dsl.f32(0.0),
+        )
+        var bnx = fma_f(s_bn.x(), dsl.f32(2.0), dsl.f32(-1.0))
+        var bny = fma_f(s_bn.y(), dsl.f32(2.0), dsl.f32(-1.0))
+        var bnz = fma_f(s_bn.z(), dsl.f32(2.0), dsl.f32(-1.0))
+        var bn_len = clamp_f(sqrt_f(max_f(bnx * bnx + bny * bny + bnz * bnz, Float32(1e-5))), 0.0, 1.0)
+        var spec_occ = clamp_f(bn_len * bn_len, 0.25, 1.0)
+        out_col.set(out_col.get() * spec_occ)
+        out_rgh.set(clamp_f(out_rgh.get() + (dsl.f32(1.0) - bn_len) * dsl.f32(0.25), 0.04, 1.0))
+        var cur_nb = out_nrm.get()
+        out_nrm.set(normalize(dsl.vec3(cur_nb.x() + bnx * dsl.f32(0.25), cur_nb.y() + bny * dsl.f32(0.25), max_f(cur_nb.z(), 0.1))))
+        dsl.end_if()
+
+        # 3. Auxiliary Channel (`aux_slot`: R=cavity AO, G=clearcoat mask)
+        dsl.if_then(aux_slot.lt(UInt32(0xFFFF)))
+        var s_aux = bindless.sample_lod(
+            min_u(aux_slot, max_b),
+            pom_uv,
+            dsl.f32(0.0),
+        )
+        out_col.set(out_col.get() * clamp_f(s_aux.x(), 0.15, 1.0))
+        out_cc.set(clamp_f(out_cc.get() * s_aux.y(), 0.0, 1.0))
+        dsl.end_if()
+
         if self.enable_detail_layer:
             var det_scale = abs_f(b_mats.load_f32(base + UInt32(11)))
             var det_str = b_mats.load_f32(base + UInt32(12))
             dsl.if_then(det_str.gt(0.001))
-            var ripple = sin_f(inputs.uv.x() * det_scale) * sin_f(inputs.uv.y() * det_scale) * det_str * Float32(0.15)
+            var ripple = sin_f(pom_uv.x() * det_scale) * sin_f(pom_uv.y() * det_scale) * det_str * Float32(0.15)
             var cur_n = out_nrm.get()
             out_nrm.set(normalize(dsl.vec3(cur_n.x() + ripple, cur_n.y() + ripple, cur_n.z())))
             dsl.end_if()
@@ -602,14 +769,14 @@ struct StandardPbrMaterialNode(SurfaceMaterialNode):
             out_met.get(),
             emissive,
             out_op.get(),
-            cc,
+            out_cc.get(),
             cc_r,
             dsl.vec3_const(0.0, 0.0, 0.0),
         )
 
 
 struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
-    """Procedural world-space triplanar + wetness surface graph node."""
+    """Procedural world-space triplanar + hex anti-tiling weathering (`weather_mask_slot`, `aux_slot`) node."""
     var snow_line_y: Float32
 
     def __init__(out self, snow_line_y: Float32 = 12.0):
@@ -624,13 +791,52 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
     ) -> SurfaceMaterialOutputs:
         var std_node = StandardPbrMaterialNode(enable_detail_layer=False)
         var sub = std_node.evaluate_surface(dsl, inputs, b_mats, bindless)
-        var snow_t = clamp_f(
-            (inputs.world_pos.y() - dsl.f32(self.snow_line_y)) * Float32(0.25) * max_f(inputs.world_normal.y(), 0.0),
-            0.0,
-            1.0,
+        var base = b_mats.base_word(inputs.mat_id)
+        var w27 = b_mats.load_u32(base + UInt32(27))
+        var wm_slot = (w27 >> UInt32(16)) & UInt32(0xFFFF)
+        var max_b = dsl.u32(UInt32(AAA_MAX_BINDLESS - 1))
+
+        # Hex-lattice anti-tiling UV warping (3-lobe skew-simplex cell hash eliminates repeating tile artifacts)
+        var wx = inputs.world_pos.x() * dsl.f32(0.25)
+        var wz = inputs.world_pos.z() * dsl.f32(0.25)
+        var hx = wx * dsl.f32(1.1547005)
+        var hz = wz - wx * dsl.f32(0.5773503)
+        var ix = floor_f(hx)
+        var iz = floor_f(hz)
+        var fx = hx - ix
+        var fz = hz - iz
+        var h_off0_u = sin_f(ix * dsl.f32(12.9898) + iz * dsl.f32(78.233)) * dsl.f32(0.5)
+        var h_off0_v = sin_f(ix * dsl.f32(39.346) + iz * dsl.f32(11.135)) * dsl.f32(0.5)
+        var h_off1_u = sin_f((ix + dsl.f32(1.0)) * dsl.f32(12.9898) + iz * dsl.f32(78.233)) * dsl.f32(0.5)
+        var h_off1_v = sin_f((ix + dsl.f32(1.0)) * dsl.f32(39.346) + iz * dsl.f32(11.135)) * dsl.f32(0.5)
+        var w_hex = clamp_f(fx * fx * (dsl.f32(3.0) - dsl.f32(2.0) * fx), 0.0, 1.0)
+        var anti_u = wx + fma_f(h_off1_u - h_off0_u, w_hex, h_off0_u)
+        var anti_v = wz + fma_f(h_off1_v - h_off0_v, w_hex, h_off0_v)
+
+        var weather_w = dsl.var_f32(
+            clamp_f(
+                (inputs.world_pos.y() - dsl.f32(self.snow_line_y)) * Float32(0.25) * max_f(inputs.world_normal.y(), 0.0),
+                0.0,
+                1.0,
+            )
         )
-        var snow_col = mix_vec3(sub.base_color, dsl.vec3_const(0.92, 0.95, 0.98), snow_t)
-        var snow_rgh = fma_f(dsl.f32(0.65) - sub.roughness, snow_t, sub.roughness)
+        var wet_w = dsl.var_f32(dsl.f32(0.0))
+        dsl.if_then(wm_slot.lt(UInt32(0xFFFF)))
+        var wm_idx = min_u(wm_slot, max_b)
+        var wm_a = bindless.sample_lod(wm_idx, dsl.vec2(anti_u, anti_v), dsl.f32(0.0))
+        var wm_b = bindless.sample_lod(wm_idx, dsl.vec2(anti_u + dsl.f32(0.37), anti_v + fz * dsl.f32(0.25)), dsl.f32(0.0))
+        var wm_snow = clamp_f(fma_f(wm_b.x() - wm_a.x(), w_hex, wm_a.x()), 0.0, 1.0)
+        var wm_wet = clamp_f(fma_f(wm_b.y() - wm_a.y(), w_hex, wm_a.y()), 0.0, 1.0)
+        weather_w.set(clamp_f(max_f(weather_w.get(), wm_snow * max_f(inputs.world_normal.y(), 0.0)), 0.0, 1.0))
+        wet_w.set(wm_wet)
+        dsl.end_if()
+
+        var snow_t = weather_w.get()
+        var wet_t = wet_w.get()
+        var wet_col = sub.base_color * (dsl.f32(1.0) - wet_t * dsl.f32(0.38))
+        var wet_rgh = fma_f(dsl.f32(0.08) - sub.roughness, wet_t, sub.roughness)
+        var snow_col = mix_vec3(wet_col, dsl.vec3_const(0.92, 0.95, 0.98), snow_t)
+        var snow_rgh = clamp_f(fma_f(dsl.f32(0.65) - wet_rgh, snow_t, wet_rgh), 0.04, 1.0)
         return SurfaceMaterialOutputs(
             snow_col,
             sub.normal_ts,
@@ -638,26 +844,50 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
             sub.metallic * (dsl.f32(1.0) - snow_t),
             sub.emissive,
             sub.opacity,
-            sub.clearcoat,
+            max_f(sub.clearcoat, wet_t * dsl.f32(0.65)),
             sub.clearcoat_roughness,
             sub.world_pos_offset,
         )
 
 
-def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
-    """Compiles any `SurfaceMaterialNode` graph into a validated SPIR-V 1.5 compute evaluation kernel
-    with `OpSpecConstant` (`SpecId 0 = enable_clearcoat`, `SpecId 1 = domain_override`)."""
-    var dsl = ShaderDsl(
+@fieldwise_init
+struct MaterialBakeIrHarness(Copyable, ImplicitlyCopyable, Movable):
+    """Shared `ShaderDsl(ir_only=True)` material-bake compute harness bindings & inputs (#004)."""
+    var b_mats: BufferRef[MATERIAL_ASSET_WORDS]
+    var b_out: BufferRef[1]
+    var bindless: BindlessTex2D
+    var gx: GpuU32
+    var gy: GpuU32
+    var w_u: GpuU32
+    var h_u: GpuU32
+    var out_base: GpuU32
+    var inputs: SurfaceMaterialInputs
+    var spec_cc: GpuBool
+    var spec_dom: GpuU32
+
+
+def create_material_bake_dsl() -> ShaderDsl:
+    """Creates the shared IR-only `8x8` material-bake compute `ShaderDsl` (`ir_only=True`, #004)."""
+    return ShaderDsl(
         MODEL_GL_COMPUTE,
         group_width=8,
         group_height=8,
         push_words=AAA_PUSH_WORDS,
         enable_bindless=True,
+        ir_only=True,
     )
-    var spec_cc_id = dsl.raw_module()[].spec_constant_bool(0, True)
-    var spec_mode_id = dsl.raw_module()[].spec_constant_u32(1, 0)
-    var spec_cc = GpuBool(dsl.mod_addr, spec_cc_id)
-    var spec_mode = GpuU32(dsl.mod_addr, spec_mode_id)
+
+
+def begin_material_bake_ir_harness(
+    mut dsl: ShaderDsl,
+    spec_cc_id: Int = 0,
+    spec_dom_id: Int = 1,
+    centered_local_pos: Bool = True,
+) -> MaterialBakeIrHarness:
+    """Shared `ShaderDsl(ir_only=True)` material-bake preamble used by both `compile_surface_material_ir`
+    and `compile_sota_layered_material_ir` (`sota_mat_graph.mojo`), eliminating duplicated bake setup (#004)."""
+    var spec_cc = dsl.spec_constant_bool(spec_cc_id, True)
+    var spec_dom = dsl.spec_constant_u32(spec_dom_id, 0)
 
     var b_mats = dsl.buffer[MATERIAL_ASSET_WORDS](BIND_AAA_MATERIALS)
     var b_out = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -675,48 +905,141 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
 
     var u = (gx.to_f32() + Float32(0.5)) / max_f(w_u.to_f32(), 1.0)
     var v = (gy.to_f32() + Float32(0.5)) / max_f(h_u.to_f32(), 1.0)
+    var wp = dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0))
+    var lp = (
+        dsl.vec3(u - Float32(0.5), Float32(0.5) - v, dsl.f32(0.0))
+        if centered_local_pos
+        else wp
+    )
     var inputs = SurfaceMaterialInputs(
         dsl.vec2(u, v),
-        dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0)),
+        wp,
+        lp,
         dsl.vec3_const(0.0, 1.0, 0.0),
         dsl.vec3_const(0.0, 0.0, 1.0),
         time_s,
         mat_id,
     )
-    var res = node.evaluate_surface(dsl, inputs, b_mats, bindless)
+    return MaterialBakeIrHarness(
+        b_mats,
+        b_out,
+        bindless,
+        gx,
+        gy,
+        w_u,
+        h_u,
+        out_base,
+        inputs,
+        spec_cc,
+        spec_dom,
+    )
+
+
+def material_bake_texel_word_offset(h: MaterialBakeIrHarness, texel_words: Int) -> GpuU32:
+    """Computes `out_base + (gy * w_u + gx) * texel_words` for a baked material texel (#004)."""
+    return h.out_base + (h.gy * h.w_u + h.gx) * UInt32(texel_words)
+
+
+def store_material_bake_base_texel(
+    b_out: BufferRef[1],
+    out_idx: GpuU32,
+    color_rgb: GpuVec3,
+    rough: GpuF32,
+    metal: GpuF32,
+    clearcoat: GpuF32,
+    opacity: GpuF32,
+    normal_ts_z: GpuF32,
+):
+    """Writes canonical 8-word base material bake outputs `[rgb, rough, metal, coat, opacity, |n_ts.z|]` (#004)."""
+    b_out.store_vec3(out_idx, color_rgb)
+    b_out.store_f32(out_idx + UInt32(3), rough)
+    b_out.store_f32(out_idx + UInt32(4), metal)
+    b_out.store_f32(out_idx + UInt32(5), clearcoat)
+    b_out.store_f32(out_idx + UInt32(6), opacity)
+    b_out.store_f32(out_idx + UInt32(7), abs_f(normal_ts_z))
+
+
+def finish_material_bake_ir(mut dsl: ShaderDsl, name: String, optimize: Bool = True) -> ShaderIrGraph:
+    """Finalizes and optionally optimizes a material-bake `ShaderIrGraph` (`ir_only=True`, #004)."""
+    var empty_outs = List[ShaderIrOutput]()
+    var ir = dsl.build_ir(name, empty_outs)
+    if optimize:
+        _ = ir.optimize_ir()
+    return ir^
+
+
+def lower_validated_material_ir(ir: ShaderIrGraph) -> List[UInt32]:
+    """Validates `ShaderIrGraph`, lowers to SPIR-V 1.5, and gates output via `validate_spirv_module` (#004)."""
+    # The shared lowering entry point validates the IR before emitting any words.
+    var spv = lower_ir_to_spirv(ir)
+    if not spv or not validate_spirv_module(spv).valid:
+        return List[UInt32]()
+    return spv^
+
+
+def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
+    """Lowers any `SurfaceMaterialNode` graph directly into a validated `ShaderIrGraph` via the shared
+    `ShaderDsl(ir_only=True)` material-bake harness with `OpSpecConstant` (`SpecId 0`, `SpecId 1`, #004)."""
+    var dsl = create_material_bake_dsl()
+    var h = begin_material_bake_ir_harness(dsl, spec_cc_id=0, spec_dom_id=1, centered_local_pos=True)
+    var res = node.evaluate_surface(dsl, h.inputs, h.b_mats, h.bindless)
     var cc_out = dsl.var_f32(dsl.f32(0.0))
     var rough_out = dsl.var_f32(res.roughness)
     var metal_out = dsl.var_f32(res.metallic)
     var em_gain = dsl.var_f32(dsl.f32(1.0))
 
-    dsl.if_then(spec_cc)
+    dsl.if_then(h.spec_cc)
     cc_out.set(res.clearcoat)
     dsl.end_if()
 
-    # SpecId 1 (`domain_override`): 0 = standard, 1 = clearcoat, 2 = subsurface skin, 4 = unlit emissive
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
+    # SpecId 1 (`domain_override`): `MAT_DOMAIN_STANDARD_PBR=0`, `MAT_DOMAIN_SUBSURFACE_SKIN=1`,
+    # `MAT_DOMAIN_CLEARCOAT=3`, `MAT_DOMAIN_UNLIT_UI=6`
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
     cc_out.set(max_f(cc_out.get(), dsl.f32(0.5)))
     rough_out.set(clamp_f(rough_out.get() * dsl.f32(0.85), dsl.f32(0.04), dsl.f32(1.0)))
     dsl.end_if()
 
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_SUBSURFACE_SKIN))))
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_SUBSURFACE_SKIN))))
     metal_out.set(dsl.f32(0.0))
     rough_out.set(max_f(rough_out.get(), dsl.f32(0.35)))
     dsl.end_if()
 
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_UNLIT_UI))))
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_UNLIT_UI))))
     metal_out.set(dsl.f32(0.0))
     em_gain.set(dsl.f32(2.0))
     dsl.end_if()
 
-    var out_idx = out_base + (gy * w_u + gx) * UInt32(8)
-    b_out.store_vec3(out_idx, res.base_color + res.emissive * em_gain.get())
-    b_out.store_f32(out_idx + UInt32(3), rough_out.get())
-    b_out.store_f32(out_idx + UInt32(4), metal_out.get())
-    b_out.store_f32(out_idx + UInt32(5), cc_out.get())
-    b_out.store_f32(out_idx + UInt32(6), res.opacity)
-    b_out.store_f32(out_idx + UInt32(7), abs_f(res.normal_ts.z()))
-    return dsl.finish()
+    var out_idx = material_bake_texel_word_offset(h, 8)
+    store_material_bake_base_texel(
+        h.b_out,
+        out_idx,
+        res.base_color + res.emissive * em_gain.get(),
+        rough_out.get(),
+        metal_out.get(),
+        cc_out.get(),
+        res.opacity,
+        res.normal_ts.z(),
+    )
+    return finish_material_bake_ir(dsl, "surface_material_node", optimize=optimize)
+
+
+def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
+    """Compiles any `SurfaceMaterialNode` graph through `ShaderIrGraph` (`ShaderIrBuilder`) into a
+    validated SPIR-V 1.5 compute evaluation kernel with `OpSpecConstant` specialization.
+    Gates lowered SPIR-V words through `validate_spirv_module` (#004) so no unvalidated shader
+    can reach Vulkan pipeline creation."""
+    return lower_validated_material_ir(compile_surface_material_ir(node, optimize=True))
+
+
+def surface_material_spec_constants(
+    enable_clearcoat: Bool = True,
+    domain_override: UInt32 = MAT_DOMAIN_STANDARD_PBR,
+) -> List[VkSpecConstant]:
+    """Builds `VkSpecConstant` overrides for `compile_surface_material_shader` (`SpecId 0` & `SpecId 1`)."""
+    var out = List[VkSpecConstant](capacity=2)
+    out.append(VkSpecConstant.from_bool(0, enable_clearcoat))
+    out.append(VkSpecConstant.from_u32(1, domain_override))
+    return out^
 
 
 # ============================================================================
@@ -724,14 +1047,18 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
 # ============================================================================
 
 comptime GPU_DECAL_VOLUME_WORDS: Int = 24
-comptime AAA_MAX_DECALS: Int = 32
+comptime AAA_MAX_DECALS: Int = 256
 comptime AAA_GLOBALS_DECAL_COUNT_WORD: Int = 3008
-comptime AAA_GLOBALS_DECAL_TABLE_WORD: Int = 3016  # 32 * 24 = 768 words: [3016 .. 3783] in ring-buffered buf_globals
+# The decal table moved past the fixed globals block: 256 * 24 = 6144 words `[4096 .. 10239]` of ring-buffered
+# buf_globals (the old `[3016 .. 3783]` range stays reserved).
+comptime AAA_GLOBALS_DECAL_TABLE_WORD: Int = 4096
+comptime AAA_GLOBALS_TOTAL_WORDS: Int = AAA_GLOBALS_DECAL_TABLE_WORD + AAA_MAX_DECALS * GPU_DECAL_VOLUME_WORDS  # 10240
 
 comptime DECAL_BLEND_ALBEDO: UInt16 = 1 << 0
 comptime DECAL_BLEND_NORMAL: UInt16 = 1 << 1
 comptime DECAL_BLEND_ROUGHNESS: UInt16 = 1 << 2
 comptime DECAL_BLEND_STAIN_MULTIPLY: UInt16 = 1 << 3
+comptime DECAL_BLEND_METALLIC: UInt16 = 1 << 5
 
 
 struct GpuDecalVolume(Copyable, Movable):
@@ -791,6 +1118,30 @@ struct GpuDecalVolume(Copyable, Movable):
         var ang_fade = min(Float32(1.0), (cos_ang - self.normal_fade_cos) / max(Float32(0.05), Float32(1.0) - self.normal_fade_cos))
         var box_fade = min(Float32(1.0), (Float32(0.5) - abs(loc.y)) * Float32(6.0))
         return (True, loc.x + Float32(0.5), loc.z + Float32(0.5), self.opacity * ang_fade * box_fade)
+
+    def world_aabb(self) -> Tuple[Vec3, Vec3]:
+        """Recovers exact world-space AABB `(min_pt, max_pt)` from the `world_to_obb` affine projection matrix."""
+        var r0 = Vec3(self.world_to_obb.values[0], self.world_to_obb.values[4], self.world_to_obb.values[8])
+        var r1 = Vec3(self.world_to_obb.values[1], self.world_to_obb.values[5], self.world_to_obb.values[9])
+        var r2 = Vec3(self.world_to_obb.values[2], self.world_to_obb.values[6], self.world_to_obb.values[10])
+        var inv_sx = max(Float32(1e-5), r0.length())
+        var inv_sy = max(Float32(1e-5), r1.length())
+        var inv_sz = max(Float32(1e-5), r2.length())
+        var ax = r0 * (Float32(1.0) / inv_sx)
+        var ay = r1 * (Float32(1.0) / inv_sy)
+        var az = r2 * (Float32(1.0) / inv_sz)
+        var hx = Float32(0.5) / inv_sx
+        var hy = Float32(0.5) / inv_sy
+        var hz = Float32(0.5) / inv_sz
+        var tx = self.world_to_obb.values[12] / inv_sx
+        var ty = self.world_to_obb.values[13] / inv_sy
+        var tz = self.world_to_obb.values[14] / inv_sz
+        var center = (ax * (-tx)) + (ay * (-ty)) + (az * (-tz))
+        var ext_x = abs(ax.x) * hx + abs(ay.x) * hy + abs(az.x) * hz
+        var ext_y = abs(ax.y) * hx + abs(ay.y) * hy + abs(az.y) * hz
+        var ext_z = abs(ax.z) * hx + abs(ay.z) * hy + abs(az.z) * hz
+        var ext = Vec3(ext_x, ext_y, ext_z)
+        return (center - ext, center + ext)
 
     def pack_words(self) -> List[UInt32]:
         var out = List[UInt32](capacity=GPU_DECAL_VOLUME_WORDS)

@@ -75,6 +75,18 @@ comptime _AF_INET6: Int32 = (
     WIN32_AF_INET6 if IS_WINDOWS else (DARWIN_AF_INET6 if CompilationTarget.is_macos() else LINUX_AF_INET6)
 )
 comptime _SOCK_DGRAM: Int32 = 2
+comptime _SOCK_STREAM: Int32 = 1
+comptime OS_AF_INET6: Int32 = _AF_INET6
+comptime OS_SOCK_STREAM: Int32 = _SOCK_STREAM
+comptime OS_SOL_SOCKET: Int32 = (
+    WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)
+)
+comptime OS_SO_REUSEADDR: Int32 = (
+    WIN32_SO_REUSEADDR if IS_WINDOWS else (DARWIN_SO_REUSEADDR if CompilationTarget.is_macos() else LINUX_SO_REUSEADDR)
+)
+comptime OS_IPV6_V6ONLY: Int32 = (
+    WIN32_IPV6_V6ONLY if IS_WINDOWS else (DARWIN_IPV6_V6ONLY if CompilationTarget.is_macos() else LINUX_IPV6_V6ONLY)
+)
 comptime _SOCK_DGRAM_NONBLOCK_CLOEXEC: Int32 = 2 | 2048 | 524288
 comptime _SOL_SOCKET: Int32 = (
     WIN32_SOL_SOCKET if IS_WINDOWS else (DARWIN_SOL_SOCKET if CompilationTarget.is_macos() else LINUX_SOL_SOCKET)

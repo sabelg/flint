@@ -7,12 +7,13 @@ heatmap PNG export on failure, and `perf_history.mojo` CSV reporting.
 from std.collections import List
 from std.math import isinf, isnan
 from std.sys import argv
-from flint.core.build_stamp import BUILD_COMMIT
+from flint.core.build_info import build_commit
 from flint.core.perf_history import PerfTable, parse_table
-from flint.assets.image import write_png
+from flint.assets.image import encode_png, write_png
 from flint.platform.os import (
     env_value,
     file_size,
+    is_directory,
     make_dirs,
     parent_directory,
     read_bytes,
@@ -20,6 +21,15 @@ from flint.platform.os import (
 )
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.render.image_diff import ImageDiff, compare_pixels, compare_with_png
+
+
+def _write_report(path: String, mut data: List[UInt8]) -> Bool:
+    if write_bytes(path, data):
+        return True
+    var parent = parent_directory(path)
+    if parent.byte_length() == 0 or is_directory(parent, follow_symlinks=True):
+        return False
+    return make_dirs(parent) and write_bytes(path, data)
 
 
 def _cli_flag_value(flag_name: String) -> String:
@@ -307,16 +317,16 @@ struct EngineBenchSuite(Movable):
         var target = out_path
         if target.byte_length() == 0:
             target = "/tmp/flint_lab_" + self.suite_name + "_flip_heatmap.png"
-        var err_map = diff.flip_map.copy()
-        if len(err_map) != width * height and len(expected) >= width * height and len(actual) >= width * height:
-            err_map = flip_error_map(expected, actual, width, height)
-        if len(err_map) != width * height:
-            err_map = List[Float32](length=width * height, fill=Float32(1.0))
-        var heat_pixels = flip_heat_image(err_map)
-        var parent = parent_directory(target)
-        if parent.byte_length() > 0 and parent != ".":
-            _ = make_dirs(parent)
-        if write_png(target, heat_pixels, width, height, stamped=False):
+        var count = width * height
+        var heat_pixels: List[UInt32]
+        if len(diff.flip_map) == count:
+            heat_pixels = flip_heat_image(diff.flip_map)
+        elif len(expected) >= count and len(actual) >= count:
+            heat_pixels = flip_heat_image(flip_error_map(expected, actual, width, height))
+        else:
+            heat_pixels = flip_heat_image(List[Float32](length=count, fill=Float32(1.0)))
+        var png = encode_png(heat_pixels, width, height)
+        if len(png) > 0 and _write_report(target, png):
             return target
         return String()
 
@@ -456,7 +466,7 @@ struct EngineBenchSuite(Movable):
         if c_date >= 0:
             row[c_date] = date_str
         if c_commit >= 0:
-            row[c_commit] = BUILD_COMMIT
+            row[c_commit] = build_commit()
         if c_pkg >= 0:
             row[c_pkg] = package_name
         if c_res >= 0:
@@ -478,20 +488,12 @@ struct EngineBenchSuite(Movable):
         package_name: String = "v5-lab",
         date_str: String = "2026-11-18",
     ) -> Bool:
-        var existing = String()
-        if file_size(csv_path) > 0:
-            var raw = read_bytes(csv_path)
-            if len(raw) > 0:
-                existing = String(unsafe_from_utf8=raw)
+        var raw = read_bytes(csv_path)
+        var existing = String(unsafe_from_utf8=raw)
         var table = self.to_perf_table(existing, package_name, date_str)
         var csv_text = table.text()
-        var out_bytes = List[UInt8](capacity=csv_text.byte_length())
-        for b in csv_text.as_bytes():
-            out_bytes.append(b)
-        var dir_p = parent_directory(csv_path)
-        if dir_p.byte_length() > 0 and dir_p != ".":
-            _ = make_dirs(dir_p)
-        return write_bytes(csv_path, out_bytes)
+        var out_bytes = List[UInt8](csv_text.as_bytes())
+        return _write_report(csv_path, out_bytes)
 
     def finish_and_export(self, lab_slug: String) -> Bool:
         var passed = self.print_summary()

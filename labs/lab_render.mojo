@@ -251,8 +251,11 @@ def main() raises:
     var world_ring = DoubleBufferedRenderWorld()
     var extractor = RenderExtractor()
 
-    var frame_samples = List[Float64](capacity=16)
-    for frame_i in range(18):
+    var warmup_frames = 16
+    var measured_frames = 80
+    var total_frames = warmup_frames + measured_frames
+    var frame_samples = List[Float64](capacity=measured_frames)
+    for frame_i in range(total_frames):
         ref w = world_ring.write_world()
         extractor.begin_extraction(w, UInt64(frame_i + 1))
         w.camera = RenderCameraPacket(eye=Vec3(0.0, 3.2, 7.8), target=Vec3(0.0, 1.5, 0.0), fov_y_deg=50.0)
@@ -280,7 +283,9 @@ def main() raises:
                 )
 
         # Moving Crowd Agents (`UInt64` entity IDs `500..507` generating per-instance motion vectors!)
-        var step_z = Float32(frame_i) * Float32(0.05)
+        # Periodic bounded triangle wave ending at `step_i == 17` (`step_z == 0.85`) on `total_frames - 1`.
+        var cyc = (frame_i + 7) % 34
+        var step_z = Float32(abs(cyc - 17)) * Float32(0.05)
         for ag in range(8):
             var ax = Float32(-2.8) + Float32(ag) * Float32(0.55)
             extractor.extract_entity(w, UInt64(500 + ag), mesh_crowd_id, trs(Vec3(ax, 0.0, Float32(1.8) - step_z), Quat(), Vec3(0.55, 0.55, 0.55)), mat_gold)
@@ -308,12 +313,12 @@ def main() raises:
         ui.add_rect(210.0, 8.0, 20.0, 20.0, 0xFF10F030)
 
         var tf0 = monotonic()
-        if not renderer.render_world(world_ring.read_world(), ui, capture_readback=(frame_i == 17)):
+        if not renderer.render_world(world_ring.read_world(), ui, capture_readback=(frame_i == total_frames - 1)):
             print("render_world failed")
             renderer.shutdown()
             raise Error("render_world failed")
         var frame_ms = Float64(monotonic() - tf0) / 1.0e6
-        if frame_i >= 2:
+        if frame_i >= warmup_frames:
             frame_samples.append(frame_ms)
 
     _ = suite.record_samples(

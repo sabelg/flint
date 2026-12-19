@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+id = "flint_blender_review"
+version = "1.0.0"
+name = "Flint Capture and Material Review"
+tagline = "Capture calibrated views and review saved material candidates"
+maintainer = "Flint Engine contributors"
+type = "add-on"
+blender_version_min = "4.2.0"
+license = ["SPDX:Apache-2.0 WITH LLVM-exception"]
+[permissions]
+files = "Read comparison bundles and write calibrated captures"

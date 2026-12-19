@@ -1,0 +1,7 @@
+{
+  "live_kib": 10704,
+  "peak_kib": 10704,
+  "vram_kib": 0,
+  "rss_mib": 27,
+  "tags_kib": {"entities": 683, "frame": 2728, "render": 7200, "audio": 93}
+}

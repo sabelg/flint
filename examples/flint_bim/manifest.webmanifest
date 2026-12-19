@@ -1,0 +1,55 @@
+{
+  "name": "Flint BIM Studio v5.0",
+  "short_name": "Flint BIM",
+  "description": "Air-gapped Pure-Mojo 1.2 WASM + WebGPU OpenBIM Studio with 7D Digital Twin, Git-BIM Branching, CRDT Collab, 2D HLR Sheets, and Signed MCP4IFC Agent.",
+  "id": "./index.html",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1120",
+  "theme_color": "#0ea5e9",
+  "categories": ["productivity", "utilities", "developer"],
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='36' fill='%230b1120'/%3E%3Cpolygon points='96,24 162,62 162,132 96,170 30,132 30,62' fill='none' stroke='%230ea5e9' stroke-width='10'/%3E%3Cpolyline points='30,62 96,98 162,62' fill='none' stroke='%2338bdf8' stroke-width='8'/%3E%3Cline x1='96' y1='98' x2='96' y2='170' stroke='%23f59e0b' stroke-width='8'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='92' fill='%230b1120'/%3E%3Cpolygon points='256,64 432,164 432,352 256,452 80,352 80,164' fill='none' stroke='%230ea5e9' stroke-width='26'/%3E%3Cpolyline points='80,164 256,262 432,164' fill='none' stroke='%2338bdf8' stroke-width='20'/%3E%3Cline x1='256' y1='262' x2='256' y2='452' stroke='%23f59e0b' stroke-width='20'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./index.html",
+      "accept": {
+        "application/octet-stream": [".ifc", ".splat"],
+        "application/json": [".ifcx", ".bcf"],
+        "application/xml": [".ids"],
+        "image/vnd.dxf": [".dxf"]
+      }
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Autonomous MCP4IFC Agent",
+      "short_name": "MCP Agent",
+      "url": "./index.html#agent"
+    },
+    {
+      "name": "6-Sheet 2D HLR Docs",
+      "short_name": "2D Sheets",
+      "url": "./index.html#sheets"
+    },
+    {
+      "name": "Open Industry Benchmarks",
+      "short_name": "Benchmarks",
+      "url": "./index.html#bench"
+    }
+  ]
+}

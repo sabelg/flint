@@ -13,7 +13,9 @@ Implements:
 """
 from std.math import cos, exp, max, min, sin, sqrt
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 from flint.render.aaa_visbuffer import (
+    emit_camera_ray, emit_projection_scale,
     AAA_PUSH_WORDS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
@@ -87,6 +89,12 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var hist_out_off = s.push_word(4)
     var scratch_out_off = s.push_word(5)
     var frame_idx = s.push_word(6)
+    var prev_w_raw = s.push_word(7)
+    var prev_h_raw = s.push_word(8)
+    var prev_w_u = s.select_u(s.ine(prev_w_raw, s.uint(0)), prev_w_raw, w_u)
+    var prev_h_u = s.select_u(s.ine(prev_h_raw, s.uint(0)), prev_h_raw, h_u)
+    var pfw = s.float_from_uint(prev_w_u)
+    var pfh = s.float_from_uint(prev_h_u)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
     var pix_idx = s.iadd(s.imul(py, w_u), px)
@@ -99,19 +107,21 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var vel_u = s.load_float(b_hdr, s.iadd(h_base, s.uint(4)))
     var vel_v = s.load_float(b_hdr, s.iadd(h_base, s.uint(5)))
     var cur_nx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var cur_ny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
 
     # Early sky pixel handling (`cur_z >= 1e5`)
     s.begin_if(s.fge(cur_z, s.float(1e5)))
     var z0_pk = s.pack_f16x2(s.float(0.0), s.float(0.0))
     var z1_pk = s.pack_f16x2(s.float(0.0), s.float(1.0))
+    var z_nrm_pk = s.pack_f16x2(s.float(0.0), s.float(0.0))
     var z3_pk = s.pack_f16x2(s.float(1.0), s.float(32768.0))
     s.store_word(b_hist, ho_base, z0_pk)
     s.store_word(b_hist, s.iadd(ho_base, s.uint(1)), z1_pk)
     s.store_float(b_hist, s.iadd(ho_base, s.uint(2)), cur_z)
-    s.store_word(b_hist, s.iadd(ho_base, s.uint(3)), z3_pk)
+    s.store_word(b_hist, s.iadd(ho_base, s.uint(3)), z_nrm_pk)
     s.store_word(b_hist, sc_base, z0_pk)
     s.store_word(b_hist, s.iadd(sc_base, s.uint(1)), z1_pk)
-    s.store_float(b_hist, s.iadd(sc_base, s.uint(2)), cur_z)
+    s.store_word(b_hist, s.iadd(sc_base, s.uint(2)), z0_pk)
     s.store_word(b_hist, s.iadd(sc_base, s.uint(3)), z3_pk)
     s.end_if()
     s.return_if(s.fge(cur_z, s.float(1e5)))
@@ -135,20 +145,9 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var surf_v = s.fsub(cur_v, vel_v)
 
     # 2. Virtual-Depth Planar Reprojection: `P_virt = cam_pos + D * (d_cam + t_hit)`
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
     var fwd_x = s.load_float(b_globals, s.uint(36))
     var fwd_y = s.load_float(b_globals, s.uint(37))
     var fwd_z = s.load_float(b_globals, s.uint(38))
-    var tan_x = s.load_float(b_globals, s.uint(39))
-    var rgt_x = s.load_float(b_globals, s.uint(40))
-    var rgt_y = s.load_float(b_globals, s.uint(41))
-    var rgt_z = s.load_float(b_globals, s.uint(42))
-    var tan_y = s.load_float(b_globals, s.uint(43))
-    var up_x = s.load_float(b_globals, s.uint(44))
-    var up_y = s.load_float(b_globals, s.uint(45))
-    var up_z = s.load_float(b_globals, s.uint(46))
 
     var jit_x = s.load_float(b_globals, s.uint(101))
     var jit_y = s.load_float(b_globals, s.uint(102))
@@ -156,18 +155,14 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
     var ndc_x = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
-    var ray_d = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var ray_d = camera_ray.direction
     var cos_fwd = s.nmax(s.float(0.05), emit_vec3_dot(s, ray_d[0], ray_d[1], ray_d[2], fwd_x, fwd_y, fwd_z))
     var d_cam = s.fdiv(cur_z, cos_fwd)
     var z_virt = s.fadd(d_cam, s.nmin(t_hit, s.float(500.0)))
-    var pvx = s.fma(ray_d[0], z_virt, cam_x)
-    var pvy = s.fma(ray_d[1], z_virt, cam_y)
-    var pvz = s.fma(ray_d[2], z_virt, cam_z)
+    var pvx = s.fma(ray_d[0], z_virt, camera_ray.origin[0])
+    var pvy = s.fma(ray_d[1], z_virt, camera_ray.origin[1])
+    var pvz = s.fma(ray_d[2], z_virt, camera_ray.origin[2])
     var v_clip = emit_mat4_mul_point(s, b_globals, s.uint(16), pvx, pvy, pvz)
     var v_inv_w = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), v_clip[3]))
     var virt_u = s.fma(s.fmul(v_clip[0], v_inv_w), s.float(0.5), s.float(0.5))
@@ -182,10 +177,13 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var cand_u = s.fma(s.fsub(virt_u, surf_u), virt_w, surf_u)
     var cand_v = s.fma(s.fsub(virt_v, surf_v), virt_w, surf_v)
 
-    # Compute local `3x3` neighborhood soft clamping bounds (expanded for glossy stochastic VNDF convergence!)
+    # Compute local `3x3` neighborhood soft clamping bounds AND `m1`/`m2` specular luminance variance moments
+    var cur_luma0 = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
     var min_r = s.fvar(cur_r); var max_r = s.fvar(cur_r)
     var min_g = s.fvar(cur_g); var max_g = s.fvar(cur_g)
     var min_b = s.fvar(cur_b); var max_b = s.fvar(cur_b)
+    var sum_m1 = s.fvar(cur_luma0)
+    var sum_m2 = s.fvar(s.fmul(cur_luma0, cur_luma0))
     for ky in range(-1, 2):
         for kx in range(-1, 2):
             if kx != 0 or ky != 0:
@@ -202,9 +200,17 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
                 var nb = s.iadd(raw_in_off, s.imul(s.iadd(s.imul(ny_u, w_u), nx_u), s.uint(4)))
                 var nu0 = s.unpack_f16x2(s.load_word(b_hist, nb))
                 var nu1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(nb, s.uint(1))))
+                var nl_i = s.fma(nu0[0], s.float(0.2126), s.fma(nu0[1], s.float(0.7152), s.fmul(nu1[0], s.float(0.0722))))
                 s.store(min_r, s.nmin(s.load_f(min_r), nu0[0])); s.store(max_r, s.nmax(s.load_f(max_r), nu0[0]))
                 s.store(min_g, s.nmin(s.load_f(min_g), nu0[1])); s.store(max_g, s.nmax(s.load_f(max_g), nu0[1]))
                 s.store(min_b, s.nmin(s.load_f(min_b), nu1[0])); s.store(max_b, s.nmax(s.load_f(max_b), nu1[0]))
+                s.store(sum_m1, s.fadd(s.load_f(sum_m1), nl_i))
+                s.store(sum_m2, s.fma(nl_i, nl_i, s.load_f(sum_m2)))
+
+    var spec_m1 = s.fmul(s.load_f(sum_m1), s.float(1.0 / 9.0))
+    var spec_m2 = s.fmul(s.load_f(sum_m2), s.float(1.0 / 9.0))
+    var spec_var = s.nmax(s.float(0.0), s.fsub(spec_m2, s.fmul(spec_m1, spec_m1)))
+    var spec_sigma = s.fsqrt(spec_var)
 
     var res_r = s.fvar(cur_r)
     var res_g = s.fvar(cur_g)
@@ -239,12 +245,12 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
         if attempt == 0:
             in_b = cand_in
         s.begin_if(in_b)
-        var hfx = s.nclamp(s.fsub(s.fmul(tu, fw), s.float(0.5)), s.float(0.0), s.fsub(fw, s.float(1.0)))
-        var hfy = s.nclamp(s.fsub(s.fmul(tv, fh), s.float(0.5)), s.float(0.0), s.fsub(fh, s.float(1.0)))
-        var hx0 = s.umin(s.isub(w_u, s.uint(1)), s.saturate_uint(s.ffloor(hfx)))
-        var hy0 = s.umin(s.isub(h_u, s.uint(1)), s.saturate_uint(s.ffloor(hfy)))
-        var hx1 = s.umin(s.isub(w_u, s.uint(1)), s.iadd(hx0, s.uint(1)))
-        var hy1 = s.umin(s.isub(h_u, s.uint(1)), s.iadd(hy0, s.uint(1)))
+        var hfx = s.nclamp(s.fsub(s.fmul(tu, pfw), s.float(0.5)), s.float(0.0), s.fsub(pfw, s.float(1.0)))
+        var hfy = s.nclamp(s.fsub(s.fmul(tv, pfh), s.float(0.5)), s.float(0.0), s.fsub(pfh, s.float(1.0)))
+        var hx0 = s.umin(s.isub(prev_w_u, s.uint(1)), s.saturate_uint(s.ffloor(hfx)))
+        var hy0 = s.umin(s.isub(prev_h_u, s.uint(1)), s.saturate_uint(s.ffloor(hfy)))
+        var hx1 = s.umin(s.isub(prev_w_u, s.uint(1)), s.iadd(hx0, s.uint(1)))
+        var hy1 = s.umin(s.isub(prev_h_u, s.uint(1)), s.iadd(hy0, s.uint(1)))
         var tx_f = s.nclamp(s.fsub(hfx, s.float_from_uint(hx0)), s.float(0.0), s.float(1.0))
         var ty_f = s.nclamp(s.fsub(hfy, s.float_from_uint(hy0)), s.float(0.0), s.float(1.0))
         var ox_f = s.fsub(s.float(1.0), tx_f)
@@ -252,31 +258,47 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
         var w00 = s.fmul(ox_f, oy_f); var w10 = s.fmul(tx_f, oy_f)
         var w01 = s.fmul(ox_f, ty_f); var w11 = s.fmul(tx_f, ty_f)
 
-        var b00 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, w_u), hx0), s.uint(4)))
-        var b10 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, w_u), hx1), s.uint(4)))
-        var b01 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, w_u), hx0), s.uint(4)))
-        var b11 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, w_u), hx1), s.uint(4)))
+        var b00 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, prev_w_u), hx0), s.uint(4)))
+        var b10 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy0, prev_w_u), hx1), s.uint(4)))
+        var b01 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, prev_w_u), hx0), s.uint(4)))
+        var b11 = s.iadd(hist_in_off, s.imul(s.iadd(s.imul(hy1, prev_w_u), hx1), s.uint(4)))
 
-        var pz = s.load_float(b_hist, s.iadd(b00, s.uint(2)))
-        var p3_00 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(b00, s.uint(3))))
-        var pnx = p3_00[0]
-        var dz_rel = s.fdiv(s.fabs(s.fsub(cur_z, pz)), s.nmax(s.float(0.12), s.fmul(cur_z, s.float(0.12))))
-        var dnx = s.fabs(s.fsub(cur_nx, pnx))
-        s.begin_if(s.logical_and(s.flt(dz_rel, s.float(0.14)), s.flt(dnx, s.float(0.24))))
-        var c00_0 = s.unpack_f16x2(s.load_word(b_hist, b00))
-        var c00_1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(b00, s.uint(1))))
-        var c10_0 = s.unpack_f16x2(s.load_word(b_hist, b10))
-        var c10_1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(b10, s.uint(1))))
-        var c01_0 = s.unpack_f16x2(s.load_word(b_hist, b01))
-        var c01_1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(b01, s.uint(1))))
-        var c11_0 = s.unpack_f16x2(s.load_word(b_hist, b11))
-        var c11_1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(b11, s.uint(1))))
+        # Per-tap 2x2 geometry + roughness-lobe weighted bilinear history validation!
+        var z_denom = s.nmax(s.float(0.12), s.fmul(cur_z, s.float(0.12)))
+        var z_thresh = s.fma(rough, s.float(0.12), s.float(0.14))
+        var n_thresh = s.fma(rough, s.float(0.18), s.float(0.18))
+        var b_list = [b00, b10, b01, b11]
+        var w_list = [w00, w10, w01, w11]
+        var acc_r = s.fvar(s.float(0.0))
+        var acc_g = s.fvar(s.float(0.0))
+        var acc_b = s.fvar(s.float(0.0))
+        var acc_l = s.fvar(s.float(0.0))
+        var acc_w = s.fvar(s.float(0.0))
+        for ti in range(4):
+            var bi = b_list[ti]
+            var pz_i = s.load_float(b_hist, s.iadd(bi, s.uint(2)))
+            var p3_i = s.unpack_f16x2(s.load_word(b_hist, s.iadd(bi, s.uint(3))))
+            var dz_i = s.fdiv(s.fabs(s.fsub(cur_z, pz_i)), z_denom)
+            var dnx_i = s.fabs(s.fsub(cur_nx, p3_i[0]))
+            var dny_i = s.fabs(s.fsub(cur_ny, p3_i[1]))
+            var dn2_sq = s.fma(dnx_i, dnx_i, s.fmul(dny_i, dny_i))
+            var ok_i = s.logical_and(s.flt(dz_i, z_thresh), s.flt(dn2_sq, s.fmul(n_thresh, n_thresh)))
+            var wi = s.select_f(ok_i, w_list[ti], s.float(0.0))
+            var ci0 = s.unpack_f16x2(s.load_word(b_hist, bi))
+            var ci1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(bi, s.uint(1))))
+            s.store(acc_r, s.fma(ci0[0], wi, s.load_f(acc_r)))
+            s.store(acc_g, s.fma(ci0[1], wi, s.load_f(acc_g)))
+            s.store(acc_b, s.fma(ci1[0], wi, s.load_f(acc_b)))
+            s.store(acc_l, s.fma(ci1[1], wi, s.load_f(acc_l)))
+            s.store(acc_w, s.fadd(s.load_f(acc_w), wi))
 
-        var hr = s.fma(c00_0[0], w00, s.fma(c10_0[0], w10, s.fma(c01_0[0], w01, s.fmul(c11_0[0], w11))))
-        var hg = s.fma(c00_0[1], w00, s.fma(c10_0[1], w10, s.fma(c01_0[1], w01, s.fmul(c11_0[1], w11))))
-        var hb = s.fma(c00_1[0], w00, s.fma(c10_1[0], w10, s.fma(c01_1[0], w01, s.fmul(c11_1[0], w11))))
-        var hl = s.fma(c00_1[1], w00, s.fma(c10_1[1], w10, s.fma(c01_1[1], w01, s.fmul(c11_1[1], w11))))
-        s.store(pr_v, hr); s.store(pg_v, hg); s.store(pb_v, hb); s.store(plen_v, hl)
+        var w_tot = s.load_f(acc_w)
+        s.begin_if(s.fgt(w_tot, s.float(1e-4)))
+        var inv_wt = s.fdiv(s.float(1.0), w_tot)
+        s.store(pr_v, s.fmul(s.load_f(acc_r), inv_wt))
+        s.store(pg_v, s.fmul(s.load_f(acc_g), inv_wt))
+        s.store(pb_v, s.fmul(s.load_f(acc_b), inv_wt))
+        s.store(plen_v, s.fmul(s.load_f(acc_l), inv_wt))
         s.store(valid_hist, s.uint(1))
         s.end_if()
         s.end_if()
@@ -284,11 +306,12 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
             s.end_if()
 
     s.begin_if(s.ine(s.load_u(valid_hist), s.uint(0)))
-    # Generous roughness-scaled neighborhood clamp box so 1-SPP glossy VNDF converges smoothly without ghost trails
-    var slack = s.fma(rough, s.float(1.6), s.float(0.08))
-    var span_r = s.fma(s.fsub(s.load_f(max_r), s.load_f(min_r)), slack, s.float(0.15))
-    var span_g = s.fma(s.fsub(s.load_f(max_g), s.load_f(min_g)), slack, s.float(0.15))
-    var span_b = s.fma(s.fsub(s.load_f(max_b), s.load_f(min_b)), slack, s.float(0.15))
+    # Variance-moment (`m1`/`m2`) guided neighborhood clamp box so 1-SPP glossy VNDF converges without ghosting
+    var slack = s.fma(rough, s.float(1.4), s.float(0.08))
+    var var_pad = s.fma(spec_sigma, s.fma(rough, s.float(2.0), s.float(0.75)), s.float(0.10))
+    var span_r = s.nmax(var_pad, s.fma(s.fsub(s.load_f(max_r), s.load_f(min_r)), slack, s.float(0.12)))
+    var span_g = s.nmax(var_pad, s.fma(s.fsub(s.load_f(max_g), s.load_f(min_g)), slack, s.float(0.12)))
+    var span_b = s.nmax(var_pad, s.fma(s.fsub(s.load_f(max_b), s.load_f(min_b)), slack, s.float(0.12)))
     var hr_cl = s.nclamp(s.load_f(pr_v), s.nmax(s.float(0.0), s.fsub(s.load_f(min_r), span_r)), s.fadd(s.load_f(max_r), span_r))
     var hg_cl = s.nclamp(s.load_f(pg_v), s.nmax(s.float(0.0), s.fsub(s.load_f(min_g), span_g)), s.fadd(s.load_f(max_g), span_g))
     var hb_cl = s.nclamp(s.load_f(pb_v), s.nmax(s.float(0.0), s.fsub(s.load_f(min_b), span_b)), s.fadd(s.load_f(max_b), span_b))
@@ -317,16 +340,16 @@ def spec_reblur_temporal_shader() -> List[UInt32]:
     var fin_b = s.load_f(res_b)
     var fin_len = s.load_f(res_len)
 
-    # Store persistent temporal history (`hist_out_off`)
+    # Store persistent temporal history (`hist_out_off`): full 2D octahedral `(cur_nx, cur_ny)` in word 3
     s.store_word(b_hist, ho_base, s.pack_f16x2(fin_r, fin_g))
     s.store_word(b_hist, s.iadd(ho_base, s.uint(1)), s.pack_f16x2(fin_b, fin_len))
     s.store_float(b_hist, s.iadd(ho_base, s.uint(2)), cur_z)
-    s.store_word(b_hist, s.iadd(ho_base, s.uint(3)), s.pack_f16x2(cur_nx, s.nmin(t_hit, s.float(32768.0))))
+    s.store_word(b_hist, s.iadd(ho_base, s.uint(3)), s.pack_f16x2(cur_nx, cur_ny))
 
-    # Store À-Trous input (`scratch_out_off`)
+    # Store À-Trous input (`scratch_out_off`) with specular variance moments `(m1, var)` in word 2
     s.store_word(b_hist, sc_base, s.pack_f16x2(fin_r, fin_g))
     s.store_word(b_hist, s.iadd(sc_base, s.uint(1)), s.pack_f16x2(fin_b, rough))
-    s.store_float(b_hist, s.iadd(sc_base, s.uint(2)), cur_z)
+    s.store_word(b_hist, s.iadd(sc_base, s.uint(2)), s.pack_f16x2(s.nmin(spec_m1, s.float(65000.0)), s.nmin(spec_var, s.float(65000.0))))
     s.store_word(b_hist, s.iadd(sc_base, s.uint(3)), s.pack_f16x2(fin_len, s.nmin(t_hit, s.float(32768.0))))
     return s.finish()
 
@@ -376,6 +399,8 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var m_base = s.iadd(meta_off, s.imul(pix_idx, s.uint(4)))
     var c0 = s.unpack_f16x2(s.load_word(b_hist, s_base))
     var c1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(s_base, s.uint(1))))
+    var m2_word = s.load_word(b_hist, s.iadd(m_base, s.uint(2)))
+    var m2_mom = s.unpack_f16x2(m2_word)
     var m3_word = s.load_word(b_hist, s.iadd(m_base, s.uint(3)))
     var m3 = s.unpack_f16x2(m3_word)
 
@@ -383,20 +408,20 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var cg = c0[1]
     var cb = c1[0]
     var rough = c1[1]
+    var spec_sigma = s.fsqrt(s.nmax(s.float(1e-4), m2_mom[1]))
     var hist_len = s.nmax(s.float(1.0), m3[0])
     var t_hit = m3[1]
 
-    var cnx = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
-    var cny = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
-    var cnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(cnx, cnx, s.fmul(cny, cny)))))
+    var c_ox = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var c_oy = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var c_n3 = emit_oct_decode_normal_spv(s, c_ox, c_oy)
+    var cnx = c_n3[0]
+    var cny = c_n3[1]
+    var cnz = c_n3[2]
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
-    var tan_x = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(39)))
     var tan_y = s.nmax(s.float(0.1), s.load_float(b_globals, s.uint(43)))
-    var fwd_x = s.load_float(b_globals, s.uint(36))
-    var fwd_y = s.load_float(b_globals, s.uint(37))
-    var fwd_z = s.load_float(b_globals, s.uint(38))
     var rgt_x = s.load_float(b_globals, s.uint(40))
     var rgt_y = s.load_float(b_globals, s.uint(41))
     var rgt_z = s.load_float(b_globals, s.uint(42))
@@ -409,17 +434,13 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var fpy = s.float_from_uint(py)
     var ndc_x = s.fma(s.fdiv(s.fadd(fpx, s.float(0.5)), fw), s.float(2.0), s.float(-1.0))
     var ndc_y = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(fpy, s.float(0.5)), fh), s.float(2.0)))
-    var rd = emit_vec3_normalize(
-        s,
-        s.fma(rgt_x, s.fmul(ndc_x, tan_x), s.fma(up_x, s.fmul(ndc_y, tan_y), fwd_x)),
-        s.fma(rgt_y, s.fmul(ndc_x, tan_x), s.fma(up_y, s.fmul(ndc_y, tan_y), fwd_y)),
-        s.fma(rgt_z, s.fmul(ndc_x, tan_x), s.fma(up_z, s.fmul(ndc_y, tan_y), fwd_z)),
-    )
+    var camera_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rd = camera_ray.direction
     var ndotv = s.nclamp(s.fneg(emit_vec3_dot(s, cnx, cny, cnz, rd[0], rd[1], rd[2])), s.float(0.15), s.float(1.0))
 
     # World-space GGX ray cone -> screen-space radius (`0` on mirrors `rough < 0.05` or contact `t_hit -> 0`!)
     var alpha = s.fmul(rough, rough)
-    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(cz, tan_y))))
+    var px_per_m = s.fdiv(fh, s.nmax(s.float(0.05), s.fmul(s.float(2.0), s.fmul(emit_projection_scale(s, b_globals, cz), tan_y))))
     var cone_px = s.fdiv(s.fmul(s.fmul(s.nmin(t_hit, s.float(80.0)), alpha), px_per_m), s.fsqrt(hist_len))
     var r_base_px = s.select_f(
         s.flt(rough, s.float(0.05)),
@@ -484,9 +505,12 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
         var ns_b = s.iadd(src_off, s.imul(n_pix, s.uint(4)))
 
         var nz_l = s.load_float(b_hdr, s.iadd(nh_b, s.uint(3)))
-        var nnx = s.load_float(b_hdr, s.iadd(nh_b, s.uint(6)))
-        var nny = s.load_float(b_hdr, s.iadd(nh_b, s.uint(7)))
-        var nnz = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fma(nnx, nnx, s.fmul(nny, nny)))))
+        var n_ox = s.load_float(b_hdr, s.iadd(nh_b, s.uint(6)))
+        var n_oy = s.load_float(b_hdr, s.iadd(nh_b, s.uint(7)))
+        var n_n3 = emit_oct_decode_normal_spv(s, n_ox, n_oy)
+        var nnx = n_n3[0]
+        var nny = n_n3[1]
+        var nnz = n_n3[2]
 
         var nc0 = s.unpack_f16x2(s.load_word(b_hist, ns_b))
         var nc1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(ns_b, s.uint(1))))
@@ -498,7 +522,11 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
         var dz = s.fdiv(s.fabs(s.fsub(cz, nz_l)), s.nmax(s.float(0.05), s.fmul(cz, s.float(0.07))))
         var drg = s.fmul(s.fabs(s.fsub(rough, n_rough)), s.float(8.0))
         var n_luma = s.fma(nr, s.float(0.2126), s.fma(ng, s.float(0.7152), s.fmul(nb, s.float(0.0722))))
-        var dl = s.fdiv(s.fabs(s.fsub(c_luma, n_luma)), s.fma(s.nmax(c_luma, s.float(0.2)), s.fma(rough, s.float(3.0), s.float(0.35)), s.float(0.05)))
+        var luma_denom = s.nmax(
+            s.fma(spec_sigma, s.fma(rough, s.float(2.0), s.float(1.2)), s.float(0.05)),
+            s.fma(s.nmax(c_luma, s.float(0.2)), s.fma(rough, s.float(3.0), s.float(0.35)), s.float(0.05)),
+        )
+        var dl = s.fdiv(s.fabs(s.fsub(c_luma, n_luma)), luma_denom)
         var w_edge = s.exp2(s.fneg(s.fmul(s.fadd(dz, s.fadd(drg, dl)), s.float(1.442695))))
         var w_tot = s.fmul(kw, s.fmul(w_n, w_edge))
 
@@ -532,7 +560,7 @@ def spec_reblur_atrous_shader() -> List[UInt32]:
     var d_base = s.iadd(dst_off, s.imul(pix_idx, s.uint(4)))
     s.store_word(b_hist, d_base, s.pack_f16x2(fr, fg))
     s.store_word(b_hist, s.iadd(d_base, s.uint(1)), s.pack_f16x2(fb, rough))
-    s.store_float(b_hist, s.iadd(d_base, s.uint(2)), cz)
+    s.store_word(b_hist, s.iadd(d_base, s.uint(2)), m2_word)
     s.store_word(b_hist, s.iadd(d_base, s.uint(3)), m3_word)
     s.end_if()
 

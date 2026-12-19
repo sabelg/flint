@@ -267,11 +267,11 @@ PY
 
 # Zero-Game-Leak Gate: ensure zero gameplay.*/world.* imports or game-name/SD_* leaks exist in src/flint/
 LEAK_FOUND=0
-if grep -rnE "^from (gameplay|world)(\.| )" "$ROOT/src/flint/"; then
+if grep -rnE '^[[:space:]]*(from|import)[[:space:]]+(gameplay|world)\b' "$ROOT/src/flint/"; then
     echo "[FAIL] Game-specific imports leaked into src/flint/!" >&2
     LEAK_FOUND=1
 fi
-if grep -rnE "Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|SD_[A-Z0-9_]+" "$ROOT/src/flint/"; then
+if grep -rnE "Maroon|maroon|deepsong|Deepsong|sharddepth|Sharddepth|SHARDDEPTH|(^|[^[:alnum:]_])SD_[A-Z0-9_]+" "$ROOT/src/flint/"; then
     echo "[FAIL] Game-specific identifiers or legacy SD_* env vars leaked into src/flint/!" >&2
     LEAK_FOUND=1
 fi

@@ -8,7 +8,7 @@ Backends + Integrated F23–F28 Platform, Input, Text, UI & Socket Parity):
   (b) F27 Multi-OS UdpSocket / NetTransport: CompilationTarget dispatch, Linux / Win32 / Darwin
       socket constant & sockaddr_in6 / sockaddr_in binary wire layout round-trips (including
       Darwin sin6_len=28 + sin6_family=30), UdpSocket is_valid()/RAII move, and live loopback.
-  (c) F27 Win32Audio & MacOsAudio: AudioBackend trait conformance, non-Copyable RAII, safe
+  (c) F27 Win32Audio & MacOsAudioUnitSink: AudioBackend trait conformance, non-Copyable RAII, safe
       non-native initialize()->False, WAVEFORMATEX (18B) / WAVEFORMATEXTENSIBLE (40B) /
       WAVEHDR (48B) / CoreAudio ASBD (40B 'lpcm') / AudioQueueBuffer (56B) layouts, and
       deterministic 4-slot PCM ring mixing via trigger/set_ambient_drone/pump.
@@ -45,12 +45,11 @@ from flint.platform.input import InputState
 from flint.platform.kms import KmsWindow
 from flint.platform.macos_audio import (
     K_AUDIO_FORMAT_LINEAR_PCM,
-    MACOS_AQ_BUFFER_BYTES,
     MACOS_ASBD_BYTES,
-    MACOS_AUDIO_RING_SLOTS,
-    MacOsAudio,
+    MACOS_AUDIO_COMPONENT_DESC_BYTES,
+    MacOsAudioUnitSink,
     macos_pack_asbd,
-    macos_pack_audio_queue_buffer,
+    macos_pack_audio_component_desc,
 )
 from flint.platform.macos_window import (
     COCOA_RECT_BYTES,
@@ -342,7 +341,7 @@ def _run_scoped_multios_raii():
     var wa = Win32Audio()
     var wa_moved = wa^
     _ = wa_moved^
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     var ma_moved = ma^
     _ = ma_moved^
     var sock = UdpSocket.open_dual_stack(0)
@@ -609,9 +608,9 @@ def test_f27_multios_udp_socket_and_wire_layouts() raises:
 
 def test_f27_win32_and_macos_audio_backends() raises:
     comptime assert conforms_to(Win32Audio, AudioBackend)
-    comptime assert conforms_to(MacOsAudio, AudioBackend)
+    comptime assert conforms_to(MacOsAudioUnitSink, AudioBackend)
     comptime assert not conforms_to(Win32Audio, Copyable)
-    comptime assert not conforms_to(MacOsAudio, Copyable)
+    comptime assert not conforms_to(MacOsAudioUnitSink, Copyable)
 
     # 1. Win32Audio ABI layouts + COM GUIDs + deterministic 4-slot PCM ring mixing
     var wfx = win32_pack_waveformatex(48000, 2, 16, WAVE_FORMAT_PCM)
@@ -658,7 +657,7 @@ def test_f27_win32_and_macos_audio_backends() raises:
     wa_moved.shutdown()
     wa_moved.shutdown()
 
-    # 2. MacOsAudio CoreAudio ASBD + AudioQueueBuffer + 4-slot PCM ring mixing
+    # 2. MacOsAudioUnitSink CoreAudio ASBD + AudioComponentDescription + AudioBackend PCM mixing
     var asbd = macos_pack_asbd(48000.0, 2, 16, False)
     assert_equal(len(asbd), MACOS_ASBD_BYTES)
     assert_true(abs(bitcast[DType.float64](_u64_le(asbd, 0)) - 48000.0) < 1e-6)
@@ -670,21 +669,18 @@ def test_f27_win32_and_macos_audio_backends() raises:
     assert_equal(Int(_u32_le(asbd, 28)), 2)   # mChannelsPerFrame
     assert_equal(Int(_u32_le(asbd, 32)), 16)  # mBitsPerChannel
 
-    var aqb = macos_pack_audio_queue_buffer(4096, 0xCAFEBABE, 2048, 1)
-    assert_equal(len(aqb), MACOS_AQ_BUFFER_BYTES)
-    assert_equal(Int(_u32_le(aqb, 0)), 4096)
-    assert_equal(_u64_le(aqb, 8), UInt64(0xCAFEBABE))
-    assert_equal(Int(_u32_le(aqb, 16)), 2048)
+    var acd = macos_pack_audio_component_desc()
+    assert_equal(len(acd), MACOS_AUDIO_COMPONENT_DESC_BYTES)
 
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     assert_false(ma.initialize())
     ma.trigger(5, 1.5, 0.85)
     ma.set_ambient_drone(0.5)
-    for _ in range(MACOS_AUDIO_RING_SLOTS + 1):
+    for _ in range(5):
         ma.pump(1.0)
-    assert_equal(ma.mixed_blocks, MACOS_AUDIO_RING_SLOTS + 1)
+    assert_equal(ma.mixed_blocks, 5)
     var m_pcm = ma.last_mixed_slot()
-    assert_equal(len(m_pcm), ma.period_frames * 2)
+    assert_equal(len(m_pcm), ma.quantum_frames * 2)
     var m_nonzero = False
     for s in m_pcm:
         assert_true(Int(s) >= -32767 and Int(s) <= 32767)
@@ -722,7 +718,7 @@ def test_integrated_f23_to_f28_pipeline_and_raii() raises:
 
     var wa = Win32Audio()
     _generic_audio_probe(wa)
-    var ma = MacOsAudio()
+    var ma = MacOsAudioUnitSink()
     _generic_audio_probe(ma)
 
     # Generic Deinitable owned struct field storage & by-value transfer across WindowBackend & AudioBackend
@@ -744,10 +740,10 @@ def test_integrated_f23_to_f28_pipeline_and_raii() raises:
 
     var app_wa = _GenericAudioApp(Win32Audio())
     assert_false(app_wa.aud.initialize())
-    var app_ma = _GenericAudioApp(MacOsAudio())
+    var app_ma = _GenericAudioApp(MacOsAudioUnitSink())
     assert_false(app_ma.aud.initialize())
     _take_owned_audio(Win32Audio())
-    _take_owned_audio(MacOsAudio())
+    _take_owned_audio(MacOsAudioUnitSink())
 
     # 2. Integrated F23+F24+F25+F26 pipeline:
     #    XKB/keysym -> InputState + EvdevHub -> CFF/OTF MSDF + BiDi/RTL -> UiContext text_input
@@ -801,7 +797,7 @@ def main() raises:
     test_f27_multios_udp_socket_and_wire_layouts()
     print("[PASS] (b) F27 Multi-OS UdpSocket / NetTransport (Linux, Win32 ws2_32, Darwin sockaddr_in6 + RAII)")
     test_f27_win32_and_macos_audio_backends()
-    print("[PASS] (c) F27 Win32Audio & MacOsAudio (AudioBackend, WAVEFORMATEX/WAVEHDR, CoreAudio ASBD/AQ, PCM mix)")
+    print("[PASS] (c) F27 Win32Audio & MacOsAudioUnitSink (AudioBackend, WAVEFORMATEX/WAVEHDR, CoreAudio AudioUnit, PCM mix)")
     test_integrated_f23_to_f28_pipeline_and_raii()
     print("[PASS] (d) Integrated F23–F28 (All 5 WindowBackends, XKB, EvdevHub, OTF/MSDF/BiDi, UiContext, Zero-FD Leak)")
     print("ALL FLINT V5 MULTIOS & INTEGRATED F23-F28 TESTS PASSED")
