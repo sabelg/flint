@@ -1142,7 +1142,7 @@
       if (grBox && grids) {
         grBox.innerHTML = (grids.xGrids || []).map((g, i) =>
           `<div style="display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:9.5px;padding:2px 4px;background:rgba(255,255,255,0.03);border-radius:4px">` +
-          `<span>Grid ${g.name}: <b style="color:var(--amber)">X=${g.pos.toFixed(1)}m</b></span>` +
+          `<span>Grid ${g.label || g.name || String.fromCharCode(65 + i)}: <b style="color:var(--amber)">X=${g.pos.toFixed(1)}m</b></span>` +
           `<div style="display:flex;gap:2px"><button class="btn" data-gr-shift="0:${i}:-1.0" style="padding:1px 5px;font-size:9px">-1m</button><button class="btn" data-gr-shift="0:${i}:1.0" style="padding:1px 5px;font-size:9px">+1m</button></div></div>`
         ).join("");
         grBox.querySelectorAll("[data-gr-shift]").forEach((b) => {
@@ -1180,7 +1180,7 @@
       g.pos = newPos;
       refreshAllAfterAuthorEdit();
       const hEl = document.getElementById("author-hint");
-      if (hEl) hEl.textContent = `Grid ${g.name} -> ${newPos.toFixed(1)}m: Mojo moved/stretched ${moved} attached columns, beams & walls!`;
+      if (hEl) hEl.textContent = `Grid ${g.label || g.name || String.fromCharCode(65 + gridIdx)} -> ${newPos.toFixed(1)}m: Mojo moved/stretched ${moved} attached columns, beams & walls!`;
       return moved;
     }
 
