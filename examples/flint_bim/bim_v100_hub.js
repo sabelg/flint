@@ -385,8 +385,9 @@
           return { weightReductionPct: qo[2], carbonReductionPct: qo[5], maxUtil: qo[8], feasible: qo[15] > 0.5 };
         },
       });
-      const eraCards = Object.entries(cert.eraSummary || {}).map(([k, v]) =>
-        `<div class="kpi-box"><span>${k}</span><strong class="green">${v.passed}/${v.total} PASS</strong></div>`
+      const eraList = Array.isArray(cert.eraSummary) ? cert.eraSummary : Object.values(cert.eraSummary || {});
+      const eraCards = eraList.map((v, idx) =>
+        `<div class="kpi-box"><span>${v.eraName || `Era ${idx + 3}`}</span><strong class="green">${v.passed}/${v.total} PASS</strong></div>`
       ).join("");
       const rows = (cert.checks || []).map((c) =>
         `<tr><td><b>${c.version}</b></td><td>${c.eraName}</td><td>${c.fnName}</td><td style="color:${c.passed ? "var(--green)" : "var(--red)"};font-weight:700">${c.passed ? "PASS" : "FAIL"}</td><td>${c.detail || ""}</td></tr>`

@@ -249,6 +249,9 @@
     } else if (e.bounds && Array.isArray(e.bounds.min) && Array.isArray(e.bounds.max)) {
       [x0, y0, z0] = e.bounds.min;
       [x1, y1, z1] = e.bounds.max;
+    } else if (Array.isArray(e.min) && Array.isArray(e.max) && e.min.length >= 3 && e.max.length >= 3) {
+      [x0, y0, z0] = e.min;
+      [x1, y1, z1] = e.max;
     } else if (Array.isArray(e.bbox) && e.bbox.length >= 6) {
       [x0, y0, z0, x1, y1, z1] = e.bbox;
     } else if (typeof e.minX === "number" && typeof e.maxX === "number") {
@@ -2877,7 +2880,15 @@
       const res = v81_merkleProvenance(elements);
       const p0 = res.verifyProof(0);
       const pLast = res.verifyProof(res.leafCount - 1);
-      const tamperedEl = { ...elements[0], x1: (elements[0].x1 ?? 10) + 0.75 };
+      const e0 = elements[0];
+      const nx1 = (e0.x1 ?? e0.maxX ?? e0.max?.[0] ?? 10) + 0.75;
+      const tamperedEl = {
+        ...e0,
+        x1: nx1,
+        maxX: nx1,
+        max: Array.isArray(e0.max) ? [nx1, e0.max[1], e0.max[2]] : undefined,
+        cost: (e0.cost ?? 1000) + 9999,
+      };
       const tamperCheck = res.verifyElement(0, tamperedEl);
       assert("64-hex SHA-256 Merkle root generated", /^[0-9a-f]{64}$/.test(res.merkleRoot), res.merkleRoot.slice(0, 16), "64-hex SHA-256");
       assert("Inclusion proofs valid for first & last elements", p0.valid && pLast.valid, `p0=${p0.valid}, pLast=${pLast.valid}`, "both true");
