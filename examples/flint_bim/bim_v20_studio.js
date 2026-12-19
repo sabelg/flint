@@ -115,8 +115,8 @@
         const L = preset.layers[i];
         inp[i] = L.thicknessMm;
         inp[8 + i] = L.k;
-        inp[16 + i] = L.costPerM2;
-        inp[24 + i] = L.carbonPerM2;
+        inp[16 + i] = L.costM2 ?? L.costPerM2 ?? 0;
+        inp[24 + i] = L.carbonM2 ?? L.carbonPerM2 ?? 0;
       }
       W.flint_bim_pro_eval_wall(statePtr, proPtr, n);
       const o = wallOut();
@@ -152,12 +152,14 @@
       state.roofStyle = style;
       state.roofPitch = pitchDeg;
       const vc = W.flint_bim_pro_build_roof(statePtr, -12.4, -8.4, 12.4, 8.4, 15.35, pitchDeg, 0.75, style);
+      const ic = W.flint_bim_mesh_idx_count(statePtr);
+      const tris = Math.floor(ic / 3);
       state.roofMesh = readStagedMojoMesh(vc);
       state.uploadedSlots.delete("roof");
       const names = ["Gable", "Hip", "Mono-Slope"];
       const el = document.getElementById("v7-readout");
-      if (el) el.textContent = `Mojo 3D ${names[style] || "Gable"} Roof (${pitchDeg}°, 0.75m overhang, ${vc} verts) active!`;
-      return { style: names[style], pitchDeg, verts: vc };
+      if (el) el.textContent = `Mojo 3D ${names[style] || "Gable"} Roof (${pitchDeg}°, 0.75m overhang, ${vc} verts / ${tris} tris) active!`;
+      return { style: names[style], pitchDeg, verts: vc, tris };
     }
 
     function openRoomScheduleModal() {
@@ -211,7 +213,10 @@
       const renderBody = (body) => {
         const ev = state.familyEditor.evaluate();
         const svg = state.familyEditor.renderPreviewSVG();
-        const tmplOpts = Arch.CUSTOM_FAMILY_TEMPLATES.map((t) => `<option value="${t.id}"${t.id === state.familyEditor.templateId ? " selected" : ""}>${t.name}</option>`).join("");
+        const tmplList = Array.isArray(Arch.CUSTOM_FAMILY_TEMPLATES)
+          ? Arch.CUSTOM_FAMILY_TEMPLATES
+          : Object.values(Arch.CUSTOM_FAMILY_TEMPLATES || {});
+        const tmplOpts = tmplList.map((t) => `<option value="${t.id}"${t.id === state.familyEditor.templateId ? " selected" : ""}>${t.name}</option>`).join("");
         const paramRows = Object.entries(ev.params).map(([k, v]) =>
           `<label style="display:flex;justify-content:space-between;align-items:center;font-size:10.5px;margin-bottom:4px"><span>${k}</span><input class="query-box" data-fp="${k}" type="number" step="0.2" value="${v}" style="width:90px;padding:3px 6px"/></label>`
         ).join("");
@@ -275,7 +280,10 @@
 
     function openDynamoModal(recipeId = "solar_louvers") {
       if (!Arch) return;
-      const opts = Arch.DYNAMO_RECIPES.map((r) => `<option value="${r.id}"${r.id === recipeId ? " selected" : ""}>${r.name}</option>`).join("");
+      const recList = Array.isArray(Arch.DYNAMO_RECIPES)
+        ? Arch.DYNAMO_RECIPES
+        : Object.values(Arch.DYNAMO_RECIPES || {});
+      const opts = recList.map((r) => `<option value="${r.id}"${r.id === recipeId ? " selected" : ""}>${r.name}</option>`).join("");
       openStudioModal("v10 · Flint Dynamo — Interactive Visual Node-Graph Scripting", `
         <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
           <select class="btn" id="v20-dyn-sel" style="flex:1">${opts}</select>
@@ -408,8 +416,10 @@
 
     function openDetail1to5Modal() {
       if (!Mep) return;
-      const svg = Mep.generateWallDetail1to5SVG(Mep.DEFAULT_WALL_ASSEMBLY, { projectName: getModelName() });
-      const dxf = Mep.generateWallDetail1to5DXF(Mep.DEFAULT_WALL_ASSEMBLY, { projectName: getModelName() });
+      const rawSvg = Mep.generateWallDetail1to5SVG(Mep.DEFAULT_WALL_ASSEMBLY, { projectName: getModelName() });
+      const rawDxf = Mep.generateWallDetail1to5DXF(Mep.DEFAULT_WALL_ASSEMBLY, { projectName: getModelName() });
+      const svg = typeof rawSvg === "string" ? rawSvg : (rawSvg?.svg || "");
+      const dxf = typeof rawDxf === "string" ? rawDxf : (rawDxf?.dxf || "");
       openStudioModal("v13 · 1:5 Exterior Wall-to-Slab Detail Callout (D-501 · CSI Keynotes)", `
         <div style="display:flex;justify-content:flex-end;gap:6px;margin-bottom:8px">
           <button class="btn green" id="v20-dl-d501-svg">↓ D-501 .SVG</button>
@@ -471,11 +481,11 @@
       const svg = Ent.renderCashFlowSCurveSVG(est);
       const csv = Ent.exportCsiEstimateCsv(est);
       const regOpts = Object.entries(Ent.REGIONAL_INDICES).map(([k, v]) => `<option value="${k}"${k === region ? " selected" : ""}>${v.label} (${v.factor.toFixed(2)}×)</option>`).join("");
-      const divRows = est.divisions.map((d) => `<tr><td>${d.code} · ${d.name}</td><td>${d.count}</td><td>$${Math.round(d.totalUsd).toLocaleString()}</td></tr>`).join("");
+      const divRows = est.divisions.map((d) => `<tr><td>${d.code} · ${d.name}</td><td>${d.elementCount ?? d.count ?? 0}</td><td>$${Math.round(d.regionalCost ?? d.totalUsd ?? 0).toLocaleString()}</td></tr>`).join("");
       openStudioModal(`v17 · 5D CSI MasterFormat 2020 Estimate & Cash-Flow S-Curve`, `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
           <select class="btn" id="v20-reg-sel">${regOpts}</select>
-          <span style="font-family:var(--mono);font-size:11px;color:var(--green);font-weight:700">Grand Total: $${Math.round(est.grandTotalUsd).toLocaleString()} (Direct $${Math.round(est.directTotalUsd).toLocaleString()})</span>
+          <span style="font-family:var(--mono);font-size:11px;color:var(--green);font-weight:700">Grand Total: $${Math.round(est.grandTotal ?? est.grandTotalUsd ?? 0).toLocaleString()} (Direct $${Math.round(est.directCost ?? est.directTotalUsd ?? 0).toLocaleString()})</span>
           <button class="btn green" id="v20-dl-csi">↓ CSI Estimate CSV</button>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -522,10 +532,11 @@
     function openParetoModal() {
       if (!Cop) return;
       const res = Cop.runParetoOptimizer();
-      const svg = Cop.renderParetoSvg(res);
+      const svg = res.svg || Cop.renderParetoSvg(res);
+      const kp = res.kneePoint || res.optimalDesign || res.paretoFront?.[0] || {};
       openStudioModal(`v19 · Multi-Objective Pareto Frontier Optimizer (${res.paretoFront.length} Optimal / 24 Designs)`, `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span style="font-family:var(--mono);font-size:10.5px;color:var(--green)">Knee-Point Optimal: <b>${res.kneeOptimal.label}</b> · $${res.kneeOptimal.costM.toFixed(2)}M · ${res.kneeOptimal.co2T.toFixed(0)} tCO₂e · ${res.kneeOptimal.coolingKw.toFixed(0)} kW · FEA ${res.kneeOptimal.feaDeflMm.toFixed(1)}mm PASS</span>
+          <span style="font-family:var(--mono);font-size:10.5px;color:var(--green)">Knee-Point Optimal: <b>${kp.name || kp.id || "OPT-07"}</b> · $${Number(kp.costM || 0).toFixed(2)}M · ${Number(kp.co2_60yr_t || 0).toFixed(0)} tCO₂e · ${Number(kp.peakCoolingKw || 0).toFixed(0)} kW · FEA ${Number(kp.feaDeflMm || 0).toFixed(1)}mm PASS</span>
         </div>
         <div style="background:#0a0f1a;border-radius:8px;padding:8px;overflow:auto">${svg}</div>
       `);
@@ -603,9 +614,10 @@
     function openV20CertModal() {
       if (!Cop) return null;
       const cert = Cop.runV20Certification(v20Bridge);
-      const rows = (cert.checks || []).map((c) =>
-        `<tr><td><b>${c.version || c.id}</b></td><td>${c.name}</td><td style="color:${c.pass ? "var(--green)" : "var(--red)"};font-weight:700">${c.pass ? "PASS" : "FAIL"}</td><td>${c.metric || c.detail || ""}</td></tr>`
-      ).join("");
+      const rows = (cert.checks || []).map((c) => {
+        const ok = Boolean(c.passed ?? c.pass);
+        return `<tr><td><b>${c.version || c.id}</b></td><td>${c.name}</td><td style="color:${ok ? "var(--green)" : "var(--red)"};font-weight:700">${ok ? "PASS" : "FAIL"}</td><td>${c.detail || c.metric || ""}</td></tr>`;
+      }).join("");
       openStudioModal(`v20 · Full v7 → v20 Enterprise Certification (${cert.passed}/${cert.total} · ${cert.scorePct}%)`, `
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
           <b style="color:var(--green)">✔ Flint BIM Studio v20.0 Certified: ${cert.passed}/${cert.total} (${cert.scorePct}%) in ${cert.elapsedMs.toFixed(1)} ms</b>
