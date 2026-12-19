@@ -40,6 +40,7 @@ def main() -> None:
         "bim_twin_collab.js",
         "bim_sheets_hlr.js",
         "bim_agent_bench.js",
+        "bim_author_revit.js",
         "bim_v5_app.js",
         "sw.js",
         "manifest.webmanifest",

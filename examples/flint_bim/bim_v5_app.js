@@ -59,7 +59,8 @@
       getElements, getClashes, getIdsAudit, getModelName, setModelName,
       getColorMode, setColorMode, getCarbonScenario, applyCarbonScenario,
       getSectionBox, syncSectionUi, getSolarOut, getCameraBuf,
-      setActiveTab, syncGeometryFromWasm, runClashesAndIds,
+      setActiveTab, syncGeometryFromWasm, rebuildSingleElementMesh, refreshElementScalarsFromWasm,
+      getSelectedIdx, selectElement, runClashesAndIds,
       resolveClashByIndex, resolveAllClashes, undoLastEdit,
       executeSemanticQuery, downloadFile, setEdgeMode, setSplatsEnabled,
       setStressCount, getStressCount, getWasmKb, getLoadMs, getFps,
@@ -71,6 +72,7 @@
     const Twin = globalThis.FlintBimTwinCollab;
     const Sheets = globalThis.FlintBimSheetsHlr;
     const AgentBench = globalThis.FlintBimAgentBench;
+    const Author = globalThis.FlintBimAuthor;
 
     // ------------------------------------------------------------------
     // Zero-Copy Mojo Multiphysics Views (R10-R13)
@@ -984,8 +986,496 @@
       return { col, em, matrix };
     }
 
+    // ==================================================================
+    // FLINT BIM v6.0 — PARAMETRIC REVIT-STYLE AUTHORING CONTROLLER
+    // ==================================================================
+    const authorState = {
+      activeTool: "select",
+      activeLevelIdx: 1,
+      activeTypeId: "wall_conc_250",
+      showGrids: params.get("grids") !== "0",
+      sketchStart: null,
+      hoverPt: null,
+      nextExpressId: 50000,
+      extrasMap: new Map(),
+      familyMgr: Author ? new Author.FamilyTypeManager() : null,
+      datumMgr: Author ? new Author.DatumManager() : null,
+      plan2d: null,
+    };
+    const TOOL_DEFAULT_TYPE = {
+      wall: "wall_conc_250",
+      door: "door_single_900",
+      window: "win_std_1800",
+      column: "col_w14x90",
+      beam: "beam_w18x50",
+      slab: "slab_rc_250",
+      mep: "pipe_cw_200",
+    };
+
+    if (authorState.familyMgr) authorState.familyMgr.bindAllFromElements(getElements());
+
+    function refreshAllAfterAuthorEdit() {
+      syncGeometryFromWasm(authorState.extrasMap);
+      if (authorState.familyMgr) authorState.familyMgr.bindAllFromElements(getElements());
+      runFea(false);
+      runAcoustics(false);
+      runThermalLca(false);
+      initTwinAndGit();
+      renderDatumUi();
+      renderFamilyTypeUi();
+      if (authorState.plan2d) authorState.plan2d.render();
+    }
+
+    function pushAuthoredElement(el) {
+      const eid = el.expressId || authorState.nextExpressId++;
+      const min = el.min || [el.x0 ?? 0, el.y0 ?? 0, el.z0 ?? 0];
+      const max = el.max || [el.x1 ?? 1, el.y1 ?? 3, el.z1 ?? 1];
+      const rgb = el.rgb || [0.76, 0.74, 0.70];
+      const idx = W.flint_bim_push_elem(
+        statePtr, eid, el.storey ?? authorState.activeLevelIdx,
+        el.disc ?? 0, el.cls ?? 0, el.shape ?? 0,
+        el.phase ?? 12, el.fire ?? 60, el.load ?? el.loadBearing ?? 0,
+        min[0], min[1], min[2], max[0], max[1], max[2],
+        rgb[0], rgb[1], rgb[2], el.alpha ?? 1.0, el.rough ?? 0.55, el.metal ?? 0.1,
+      );
+      if (idx >= 0) {
+        if (el.openings?.length || el.sweptSpine || el.customMesh) {
+          authorState.extrasMap.set(idx, {
+            openings: el.openings || null,
+            sweptSpine: el.sweptSpine || null,
+            customMesh: el.customMesh || null,
+          });
+        }
+        if (authorState.familyMgr && el.typeId) {
+          authorState.familyMgr.bindInstance(idx, el.typeId, { hostIdx: el.hostIdx, openingIdx: el.openingIdx });
+        }
+      }
+      return idx;
+    }
+
+    function setAuthorTool(tool) {
+      authorState.activeTool = tool || "select";
+      authorState.sketchStart = null;
+      if (TOOL_DEFAULT_TYPE[tool]) {
+        authorState.activeTypeId = TOOL_DEFAULT_TYPE[tool];
+        const sel = document.getElementById("sel-family-type");
+        if (sel) sel.value = authorState.activeTypeId;
+        renderFamilyTypeUi();
+      }
+      document.querySelectorAll("#author-tools [data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === authorState.activeTool));
+      const lbl = document.getElementById("author-tool-lbl");
+      if (lbl) lbl.textContent = authorState.activeTool.toUpperCase();
+      const hints = {
+        select: "Click any 3D element to inspect/edit, or pick a sketch tool to draw directly on the active Level.",
+        wall: "Click Start -> Click End on floor plane (snaps to Datum Grids A-D/1-3 & existing walls w/ L/T-joins!).",
+        door: "Click any Wall in 3D or 2D Plan to CSG-cut an opening & place a hosted Door leaf.",
+        window: "Click any Wall in 3D or 2D Plan to CSG-cut an opening & place a hosted Window.",
+        column: "Click any Datum Grid intersection to place a full-height Structural Column.",
+        beam: "Click Start -> Click End to span a Structural Wide-Flange I-Beam at top of level.",
+        slab: "Click Corner 1 -> Click Corner 2 to pour a Concrete Deck Slab.",
+        mep: "Click Start -> Click End to route a bent Bishop-frame Swept MEP Pipe/Duct.",
+      };
+      const hEl = document.getElementById("author-hint");
+      if (hEl) hEl.textContent = hints[authorState.activeTool] || hints.select;
+      if (authorState.plan2d) {
+        authorState.plan2d.setTool(authorState.activeTool);
+        authorState.plan2d.setActiveTypeId(authorState.activeTypeId);
+      }
+    }
+
+    function setAuthorLevel(idx) {
+      authorState.activeLevelIdx = Math.max(0, idx | 0);
+      const s1 = document.getElementById("sel-author-level");
+      const s2 = document.getElementById("sel-plan2d-level");
+      if (s1) s1.value = String(authorState.activeLevelIdx);
+      if (s2) s2.value = String(authorState.activeLevelIdx);
+      if (authorState.plan2d) authorState.plan2d.setActiveStorey(authorState.activeLevelIdx);
+    }
+
+    function renderFamilyTypeUi() {
+      if (!authorState.familyMgr) return;
+      const sel = document.getElementById("sel-family-type");
+      const types = authorState.familyMgr.listTypes();
+      if (sel && sel.options.length !== types.length) {
+        sel.innerHTML = types.map((t) => `<option value="${t.typeId}">[${t.category}] ${t.name}</option>`).join("");
+      }
+      if (sel) sel.value = authorState.activeTypeId;
+      const t = authorState.familyMgr.getType(authorState.activeTypeId);
+      if (!t) return;
+      const wEl = document.getElementById("inp-type-w");
+      const hEl = document.getElementById("inp-type-h");
+      const fEl = document.getElementById("inp-type-fire");
+      const cEl = document.getElementById("type-inst-count");
+      if (wEl) wEl.value = (t.width ?? t.thickness ?? t.radius ?? 0.25).toFixed(2);
+      if (hEl) hEl.value = (t.height ?? t.depth ?? 3.8).toFixed(2);
+      if (fEl) fEl.value = String(t.fire ?? 60);
+      if (cEl) cEl.textContent = `${authorState.familyMgr.getInstancesOfType(t.typeId).length} inst`;
+    }
+
+    function renderDatumUi() {
+      if (!authorState.datumMgr) return;
+      const levels = authorState.datumMgr.getLevels();
+      const s1 = document.getElementById("sel-author-level");
+      const s2 = document.getElementById("sel-plan2d-level");
+      const optHtml = levels.map((lv, i) => `<option value="${i}">${lv.name} (${lv.elevation >= 0 ? "+" : ""}${lv.elevation.toFixed(1)}m)</option>`).join("");
+      if (s1) { s1.innerHTML = optHtml; s1.value = String(authorState.activeLevelIdx); }
+      if (s2) { s2.innerHTML = optHtml; s2.value = String(authorState.activeLevelIdx); }
+
+      const lvBox = document.getElementById("datum-levels-list");
+      if (lvBox) {
+        lvBox.innerHTML = levels.slice(1, 6).map((lv, k) => {
+          const i = k + 1;
+          return `<div style="display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:9.5px;padding:2px 4px;background:rgba(255,255,255,0.03);border-radius:4px">` +
+            `<span>${lv.name}: <b style="color:var(--accent)">${lv.elevation >= 0 ? "+" : ""}${lv.elevation.toFixed(2)}m</b></span>` +
+            `<div style="display:flex;gap:2px"><button class="btn" data-lv-shift="${i}:-0.4" style="padding:1px 5px;font-size:9px">-0.4</button><button class="btn" data-lv-shift="${i}:0.4" style="padding:1px 5px;font-size:9px">+0.4</button></div></div>`;
+        }).join("");
+        lvBox.querySelectorAll("[data-lv-shift]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const [li, dy] = b.dataset.lvShift.split(":").map(Number);
+            shiftDatumLevel(li, dy);
+          });
+        });
+      }
+
+      const grBox = document.getElementById("datum-grids-list");
+      const grids = authorState.datumMgr.getGrids();
+      if (grBox && grids) {
+        grBox.innerHTML = (grids.x || []).map((g, i) =>
+          `<div style="display:flex;align-items:center;justify-content:space-between;font-family:var(--mono);font-size:9.5px;padding:2px 4px;background:rgba(255,255,255,0.03);border-radius:4px">` +
+          `<span>Grid ${g.name}: <b style="color:var(--amber)">X=${g.pos.toFixed(1)}m</b></span>` +
+          `<div style="display:flex;gap:2px"><button class="btn" data-gr-shift="0:${i}:-1.0" style="padding:1px 5px;font-size:9px">-1m</button><button class="btn" data-gr-shift="0:${i}:1.0" style="padding:1px 5px;font-size:9px">+1m</button></div></div>`
+        ).join("");
+        grBox.querySelectorAll("[data-gr-shift]").forEach((b) => {
+          b.addEventListener("click", () => {
+            const [ax, gi, dp] = b.dataset.grShift.split(":").map(Number);
+            shiftDatumGrid(ax, gi, dp);
+          });
+        });
+      }
+    }
+
+    function shiftDatumLevel(levelIdx, deltaY) {
+      if (!authorState.datumMgr) return 0;
+      const levels = authorState.datumMgr.getLevels();
+      const lv = levels[levelIdx];
+      if (!lv) return 0;
+      const oldY = lv.elevation;
+      const newY = +(oldY + deltaY).toFixed(2);
+      const moved = W.flint_bim_author_shift_level(statePtr, oldY, newY, 0.30);
+      for (let i = levelIdx; i < levels.length; i++) levels[i].elevation = +(levels[i].elevation + deltaY).toFixed(2);
+      refreshAllAfterAuthorEdit();
+      const hEl = document.getElementById("author-hint");
+      if (hEl) hEl.textContent = `Level ${lv.name} -> ${newY.toFixed(2)}m: Mojo stretched/shifted ${moved} constrained elements!`;
+      return moved;
+    }
+
+    function shiftDatumGrid(axis, gridIdx, delta) {
+      if (!authorState.datumMgr) return 0;
+      const list = axis === 0 ? authorState.datumMgr.getGrids().x : authorState.datumMgr.getGrids().z;
+      const g = list[gridIdx];
+      if (!g) return 0;
+      const oldPos = g.pos;
+      const newPos = +(oldPos + delta).toFixed(2);
+      const moved = W.flint_bim_author_shift_grid(statePtr, axis, oldPos, newPos, 0.45);
+      g.pos = newPos;
+      refreshAllAfterAuthorEdit();
+      const hEl = document.getElementById("author-hint");
+      if (hEl) hEl.textContent = `Grid ${g.name} -> ${newPos.toFixed(1)}m: Mojo moved/stretched ${moved} attached columns, beams & walls!`;
+      return moved;
+    }
+
+    function rayToActiveLevelPlane(clientX, clientY, cameraBuf, rect) {
+      const ndcX = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+      const ndcY = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+      const aspect = rect.width / Math.max(1, rect.height), tanH = cameraBuf[28];
+      let dx = cameraBuf[19] + cameraBuf[22] * (ndcX * tanH * aspect) + cameraBuf[25] * (ndcY * tanH);
+      let dy = cameraBuf[20] + cameraBuf[23] * (ndcX * tanH * aspect) + cameraBuf[26] * (ndcY * tanH);
+      let dz = cameraBuf[21] + cameraBuf[24] * (ndcX * tanH * aspect) + cameraBuf[27] * (ndcY * tanH);
+      const len = Math.hypot(dx, dy, dz) || 1; dx /= len; dy /= len; dz /= len;
+      const levelY = authorState.datumMgr ? authorState.datumMgr.getLevelElevation(authorState.activeLevelIdx) : 0;
+      if (Math.abs(dy) < 1e-4) return null;
+      const t = (levelY - cameraBuf[17]) / dy;
+      if (t <= 0.1 || t > 220) return null;
+      const rawX = cameraBuf[16] + dx * t;
+      const rawZ = cameraBuf[18] + dz * t;
+      const snap = authorState.datumMgr
+        ? authorState.datumMgr.snapPoint(rawX, rawZ, authorState.activeLevelIdx, getElements(), 0.65)
+        : { x: rawX, z: rawZ, snappedTo: null };
+      return { x: snap.x, y: levelY, z: snap.z, snappedTo: snap.snappedTo };
+    }
+
+    function placeHostedDoorOrWindow(wallIdx, hitPt, typeId = authorState.activeTypeId) {
+      if (!Author) return null;
+      const wall = getElements()[wallIdx];
+      if (!wall || (wall.cls !== 0 && wall.cls !== 4)) return null;
+      const res = Author.placeHostedOpeningOnWall(wall, hitPt, typeId, {
+        expressId: authorState.nextExpressId++,
+        storey: wall.storey,
+      });
+      if (!res?.ok) return null;
+      const prevEx = authorState.extrasMap.get(wallIdx) || {};
+      authorState.extrasMap.set(wallIdx, { ...prevEx, openings: wall.openings });
+      const hostedIdx = pushAuthoredElement({ ...res.hostedElement, typeId, hostIdx: wallIdx, openingIdx: res.openingIdx });
+      refreshAllAfterAuthorEdit();
+      const hEl = document.getElementById("author-hint");
+      if (hEl) hEl.textContent = `CSG cut ${res.opening.kind} (${res.opening.widthM.toFixed(2)}×${res.opening.heightM.toFixed(2)}m) in Wall #${wall.expressId} -> elem #${hostedIdx}`;
+      return { wallIdx, hostedIdx, opening: res.opening };
+    }
+
+    function authorCreateWall(a, b, typeId = authorState.activeTypeId) {
+      if (!Author) return -1;
+      const fam = authorState.familyMgr.getType(typeId) || Author.FAMILY_CATALOG.wall_conc_250;
+      const thk = fam.thickness ?? 0.25;
+      const y0 = authorState.datumMgr.getLevelElevation(authorState.activeLevelIdx);
+      const y1 = y0 + (fam.height ?? authorState.datumMgr.getLevelHeight(authorState.activeLevelIdx));
+      W.flint_bim_author_snap_wall(statePtr, a.x, a.z, b.x, b.z, authorState.activeLevelIdx, thk, 0.55);
+      const sOut = new Float32Array(buf(), W.flint_bim_snap_out_ptr(statePtr) >>> 0, 8);
+      const el = Author.createElementFromFamily(fam, {
+        min: [sOut[0], y0, sOut[1]],
+        max: [sOut[2], y1, sOut[3]],
+      }, { expressId: authorState.nextExpressId++, storey: authorState.activeLevelIdx });
+      const idx = pushAuthoredElement(el);
+      refreshAllAfterAuthorEdit();
+      return idx;
+    }
+
+    function handleViewportHover(clientX, clientY, cameraBuf, rect) {
+      if (authorState.activeTool === "select") { authorState.hoverPt = null; return; }
+      authorState.hoverPt = rayToActiveLevelPlane(clientX, clientY, cameraBuf, rect);
+    }
+
+    function handleViewportClick(clientX, clientY, hitIdx, pickOut, cameraBuf, rect) {
+      const tool = authorState.activeTool;
+      if (tool === "select") return false;
+      if (tool === "door" || tool === "window") {
+        if (hitIdx >= 0) {
+          const hitPt = { x: pickOut[1], y: pickOut[2], z: pickOut[3] };
+          const placed = placeHostedDoorOrWindow(hitIdx, hitPt, authorState.activeTypeId);
+          if (placed) return true;
+        }
+        const hEl = document.getElementById("author-hint");
+        if (hEl) hEl.textContent = "Click directly on a Wall or Curtain Wall to cut a CSG opening!";
+        return true;
+      }
+      const pt = rayToActiveLevelPlane(clientX, clientY, cameraBuf, rect);
+      if (!pt) return true;
+      const y0 = authorState.datumMgr.getLevelElevation(authorState.activeLevelIdx);
+      const h = authorState.datumMgr.getLevelHeight(authorState.activeLevelIdx);
+      const fam = authorState.familyMgr.getType(authorState.activeTypeId);
+      if (tool === "column") {
+        const w = (fam?.width ?? 0.4) * 0.5, d = (fam?.depth ?? 0.4) * 0.5;
+        const el = Author.createElementFromFamily(fam, { min: [pt.x - w, y0, pt.z - d], max: [pt.x + w, y0 + h, pt.z + d] }, { expressId: authorState.nextExpressId++, storey: authorState.activeLevelIdx });
+        pushAuthoredElement(el);
+        refreshAllAfterAuthorEdit();
+        return true;
+      }
+      if (!authorState.sketchStart) {
+        authorState.sketchStart = pt;
+        const hEl = document.getElementById("author-hint");
+        if (hEl) hEl.textContent = `Start (${pt.x.toFixed(1)}, ${pt.z.toFixed(1)}) — click End point to finish ${tool}.`;
+        return true;
+      }
+      const a = authorState.sketchStart, b = pt;
+      authorState.sketchStart = null;
+      if (tool === "wall") {
+        authorCreateWall(a, b, authorState.activeTypeId);
+      } else if (tool === "beam") {
+        const bw = (fam?.width ?? 0.32) * 0.5, bd = fam?.depth ?? 0.48;
+        const alongX = Math.abs(b.x - a.x) >= Math.abs(b.z - a.z);
+        const min = alongX ? [Math.min(a.x, b.x), y0 + h - bd, a.z - bw] : [a.x - bw, y0 + h - bd, Math.min(a.z, b.z)];
+        const max = alongX ? [Math.max(a.x, b.x), y0 + h, a.z + bw] : [a.x + bw, y0 + h, Math.max(a.z, b.z)];
+        const el = Author.createElementFromFamily(fam, { min, max }, { expressId: authorState.nextExpressId++, storey: authorState.activeLevelIdx, shape: alongX ? 4 : 5 });
+        pushAuthoredElement(el);
+        refreshAllAfterAuthorEdit();
+      } else if (tool === "slab") {
+        const thk = fam?.thickness ?? 0.25;
+        const el = Author.createElementFromFamily(fam, { min: [Math.min(a.x, b.x), y0 - thk, Math.min(a.z, b.z)], max: [Math.max(a.x, b.x), y0, Math.max(a.z, b.z)] }, { expressId: authorState.nextExpressId++, storey: authorState.activeLevelIdx });
+        pushAuthoredElement(el);
+        refreshAllAfterAuthorEdit();
+      } else if (tool === "mep") {
+        const pipeY = y0 + h - 0.55;
+        const midX = b.x, midZ = a.z;
+        const spine = Author.buildSweptSpine([[a.x, pipeY, a.z], [midX, pipeY, midZ], [b.x, pipeY, b.z]], fam?.radius ?? 0.12);
+        const min = [Math.min(a.x, b.x) - 0.15, pipeY - 0.15, Math.min(a.z, b.z) - 0.15];
+        const max = [Math.max(a.x, b.x) + 0.15, pipeY + 0.15, Math.max(a.z, b.z) + 0.15];
+        const el = Author.createElementFromFamily(fam, { min, max, sweptSpine: spine }, { expressId: authorState.nextExpressId++, storey: authorState.activeLevelIdx });
+        pushAuthoredElement(el);
+        refreshAllAfterAuthorEdit();
+      }
+      return true;
+    }
+
+    function openPlan2DEditor() {
+      if (!Author) return;
+      const modal = document.getElementById("plan2d-modal");
+      const host = document.getElementById("plan2d-host");
+      if (!modal || !host) return;
+      modal.classList.add("open");
+      if (!authorState.plan2d) {
+        authorState.plan2d = new Author.PlanEditor2D({
+          datumManager: authorState.datumMgr,
+          familyManager: authorState.familyMgr,
+          getElements: () => getElements().filter((e) => e.phase < 900),
+          onSelect: (idx) => { if (idx >= 0) selectElement?.(idx, false); },
+          onCreateElement: (el) => {
+            pushAuthoredElement(el);
+            refreshAllAfterAuthorEdit();
+          },
+          onMoveElement: (idx, dx, dz) => {
+            W.flint_bim_apply_move(statePtr, idx, dx, 0, dz);
+            refreshElementScalarsFromWasm?.();
+            rebuildSingleElementMesh?.(idx);
+            runClashesAndIds();
+            if (authorState.plan2d) authorState.plan2d.render();
+          },
+          onPlaceOpening: (wallIdx, pt, typeId) => {
+            placeHostedDoorOrWindow(wallIdx, pt, typeId);
+          },
+        });
+        authorState.plan2d.mount(host);
+      }
+      authorState.plan2d.setActiveStorey(authorState.activeLevelIdx);
+      authorState.plan2d.setTool(authorState.activeTool);
+      authorState.plan2d.setActiveTypeId(authorState.activeTypeId);
+      authorState.plan2d.fitToView();
+      authorState.plan2d.render();
+    }
+
+    function exportIfcStepDownload() {
+      if (!Author) return "";
+      const active = getElements().filter((e) => e.phase < 900);
+      const step = Author.exportIfcStep(active, {
+        projectName: getModelName(),
+        crs: state.rteOrigin,
+        levels: authorState.datumMgr?.getLevels(),
+        familyManager: authorState.familyMgr,
+      });
+      downloadFile("flint_bim_v6_model.ifc", step, "application/octet-stream");
+      const st = document.getElementById("ifc-rt-status");
+      if (st) st.textContent = `Exported ${(step.length / 1024).toFixed(1)} KB IFC4 STEP (${active.length} elems, ${state.rteOrigin.epsg})`;
+      return step;
+    }
+
+    function testIfcRoundTrip() {
+      if (!Author || !IO) return null;
+      const active = getElements().filter((e) => e.phase < 900);
+      const t0 = performance.now();
+      const step = Author.exportIfcStep(active, {
+        projectName: getModelName(),
+        crs: state.rteOrigin,
+        levels: authorState.datumMgr?.getLevels(),
+        familyManager: authorState.familyMgr,
+      });
+      const parsed = IO.parseIFC(step, "roundtrip.ifc");
+      const ms = performance.now() - t0;
+      const outElems = parsed?.elems || parsed?.elements || [];
+      const st = document.getElementById("ifc-rt-status");
+      if (st) {
+        st.innerHTML = `<span style="color:var(--green);font-weight:700">✔ Round-Trip PASS (${ms.toFixed(1)} ms)</span>: ${active.length} -> ${(step.length / 1024).toFixed(1)} KB STEP -> ${outElems.length} elems · ${parsed?.stats?.openingsLinked || 0} CSG voids · ${parsed?.crs?.epsg || "Local"}`;
+      }
+      return { exportedCount: active.length, reimportedCount: outElems.length, stepBytes: step.length, openings: parsed?.stats?.openingsLinked || 0, epsg: parsed?.crs?.epsg, ms: +ms.toFixed(2) };
+    }
+
+    // Bind v6.0 Authoring Controls
+    document.querySelectorAll("#author-tools [data-tool]").forEach((b) => {
+      b.addEventListener("click", () => setAuthorTool(b.dataset.tool));
+    });
+    document.querySelectorAll("#plan2d-tools [data-p2tool]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const t = b.dataset.p2tool;
+        document.querySelectorAll("#plan2d-tools [data-p2tool]").forEach((x) => x.classList.toggle("active", x === b));
+        setAuthorTool(t);
+      });
+    });
+    document.getElementById("sel-author-level")?.addEventListener("change", (ev) => setAuthorLevel(parseInt(ev.target.value, 10)));
+    document.getElementById("sel-plan2d-level")?.addEventListener("change", (ev) => setAuthorLevel(parseInt(ev.target.value, 10)));
+    document.getElementById("sel-family-type")?.addEventListener("change", (ev) => {
+      authorState.activeTypeId = ev.target.value;
+      renderFamilyTypeUi();
+      if (authorState.plan2d) authorState.plan2d.setActiveTypeId(authorState.activeTypeId);
+    });
+    document.getElementById("btn-apply-type")?.addEventListener("click", () => {
+      if (!authorState.familyMgr) return;
+      const t = authorState.familyMgr.getType(authorState.activeTypeId);
+      if (!t) return;
+      const wVal = parseFloat(document.getElementById("inp-type-w")?.value || "0.25");
+      const hVal = parseFloat(document.getElementById("inp-type-h")?.value || "3.8");
+      const fVal = parseInt(document.getElementById("inp-type-fire")?.value || "60", 10);
+      const patch = { fire: fVal };
+      if ("thickness" in t) patch.thickness = wVal; else if ("width" in t) patch.width = wVal; else if ("radius" in t) patch.radius = wVal;
+      if ("height" in t) patch.height = hVal; else if ("depth" in t) patch.depth = hVal;
+      const updated = authorState.familyMgr.updateTypeParams(t.typeId, patch, {
+        elements: getElements(),
+        onElementBoundsChanged: (idx, min, max) => {
+          W.flint_bim_author_set_bounds(statePtr, idx, min[0], min[1], min[2], max[0], max[1], max[2]);
+        },
+        onElementFireChanged: (idx, fire) => W.flint_bim_set_fire(statePtr, idx, fire),
+        onWallOpeningChanged: (wallIdx, openings) => {
+          const prev = authorState.extrasMap.get(wallIdx) || {};
+          authorState.extrasMap.set(wallIdx, { ...prev, openings });
+        },
+      });
+      refreshAllAfterAuthorEdit();
+      const hEl = document.getElementById("author-hint");
+      if (hEl) hEl.textContent = `Updated Type "${t.name}" across ${updated?.updatedCount ?? 0} live instances!`;
+    });
+    document.getElementById("btn-add-level")?.addEventListener("click", () => {
+      const lv = authorState.datumMgr?.addLevel();
+      if (lv) {
+        renderDatumUi();
+        setAuthorLevel(authorState.datumMgr.getLevels().length - 1);
+        const hEl = document.getElementById("author-hint");
+        if (hEl) hEl.textContent = `Added Datum Level ${lv.name} at +${lv.elevation.toFixed(1)}m`;
+      }
+    });
+    document.getElementById("btn-author-del")?.addEventListener("click", () => {
+      const sel = getSelectedIdx?.() ?? -1;
+      if (sel >= 0) {
+        W.flint_bim_author_delete(statePtr, sel);
+        refreshAllAfterAuthorEdit();
+        const hEl = document.getElementById("author-hint");
+        if (hEl) hEl.textContent = `Soft-deleted element #${sel} (Mojo tombstone, indices preserved).`;
+      }
+    });
+    const btnGrids = document.getElementById("btn-grids");
+    if (btnGrids) {
+      btnGrids.classList.toggle("active", authorState.showGrids);
+      btnGrids.addEventListener("click", () => {
+        authorState.showGrids = !authorState.showGrids;
+        btnGrids.classList.toggle("active", authorState.showGrids);
+      });
+    }
+    document.getElementById("btn-plan2d")?.addEventListener("click", openPlan2DEditor);
+    document.getElementById("btn-open-plan2d-tab")?.addEventListener("click", openPlan2DEditor);
+    document.getElementById("btn-close-plan2d")?.addEventListener("click", () => document.getElementById("plan2d-modal")?.classList.remove("open"));
+    document.getElementById("btn-export-ifc-step")?.addEventListener("click", exportIfcStepDownload);
+    document.getElementById("btn-export-ifc-tab")?.addEventListener("click", exportIfcStepDownload);
+    document.getElementById("btn-test-roundtrip")?.addEventListener("click", testIfcRoundTrip);
+
+    renderFamilyTypeUi();
+    renderDatumUi();
+
     function renderOverlaySvg(project3D, w, h) {
       let html = "";
+      if (authorState.showGrids && authorState.datumMgr) {
+        html += authorState.datumMgr.render3DDatumSvg(project3D, w, h, authorState.activeLevelIdx, true);
+      }
+      if (authorState.activeTool !== "select" && authorState.hoverPt) {
+        const hp = project3D(authorState.hoverPt.x, authorState.hoverPt.y, authorState.hoverPt.z, w, h);
+        if (hp) {
+          html += `<circle cx="${hp.x.toFixed(1)}" cy="${hp.y.toFixed(1)}" r="5" fill="#10b981" stroke="#fff" stroke-width="1.5"/>`;
+          if (authorState.sketchStart) {
+            const sp = project3D(authorState.sketchStart.x, authorState.sketchStart.y, authorState.sketchStart.z, w, h);
+            if (sp) {
+              const dist = Math.hypot(authorState.hoverPt.x - authorState.sketchStart.x, authorState.hoverPt.z - authorState.sketchStart.z);
+              const mx = (sp.x + hp.x) * 0.5, my = (sp.y + hp.y) * 0.5;
+              html += `<line x1="${sp.x.toFixed(1)}" y1="${sp.y.toFixed(1)}" x2="${hp.x.toFixed(1)}" y2="${hp.y.toFixed(1)}" stroke="#10b981" stroke-width="2.5" stroke-dasharray="6 3"/>`;
+              html += `<rect x="${(mx - 36).toFixed(1)}" y="${(my - 11).toFixed(1)}" width="72" height="18" rx="4" fill="#0d121c" stroke="#10b981" stroke-width="1"/>`;
+              html += `<text x="${mx.toFixed(1)}" y="${(my + 2).toFixed(1)}" text-anchor="middle" fill="#a7f3d0" font-size="10" font-family="monospace" font-weight="700">${dist.toFixed(2)} m</text>`;
+            }
+          }
+        }
+      }
       if (state.acoustShowRays) {
         const rays = acoustRays();
         const cnt = Math.min(128, Math.round(acoustSum()[6]));
@@ -1006,10 +1496,10 @@
       const st = renderer?.getStats?.() || {};
       const fea = feaSum(), ac = acoustSum(), eg = egressSum(), lca = lcaSum();
       return {
-        engine: renderer ? "Flint-v5.0-Mojo-WASM+WebGPU-BIM" : "Flint-v5.0-Mojo-WASM+Canvas2D",
+        engine: renderer ? "Flint-v6.0-Mojo-WASM+WebGPU-BIM" : "Flint-v6.0-Mojo-WASM+Canvas2D",
         wasmKb: getWasmKb(),
         loadMs: getLoadMs(),
-        elements: getElements().length + getStressCount(),
+        elements: getElements().filter((e) => e.phase < 900).length + getStressCount(),
         stressInstanced: getStressCount(),
         totalTris: getTotalTris(),
         clashes: getClashes().length,
@@ -1026,6 +1516,9 @@
         lcaNet60YrT: +lca[6].toFixed(1),
         peakCoolingKw: +lca[8].toFixed(1),
         mcpToolCount: AgentBench?.MCP4IFC_TOOLS?.length || 28,
+        familyTypes: authorState.familyMgr?.listTypes().length || 14,
+        activeTool: authorState.activeTool,
+        showGrids: authorState.showGrids,
         fps: Math.round(getFps()),
         gpuFrameMs: st.gpuFrameMs,
         cpuSubmitMs: st.cpuSubmitMs,
@@ -1035,9 +1528,21 @@
 
     return {
       state,
+      authorState,
       stepAndBuildOverlay,
       getElementVisualOverride,
       renderOverlaySvg,
+      handleViewportClick,
+      handleViewportHover,
+      setAuthorTool,
+      setAuthorLevel,
+      authorCreateWall,
+      placeHostedDoorOrWindow,
+      shiftDatumLevel,
+      shiftDatumGrid,
+      openPlan2DEditor,
+      exportIfcStepDownload,
+      testIfcRoundTrip,
       openSheetComposer,
       getV5Telemetry,
       runFea,

@@ -25,6 +25,13 @@ from flint_bim_geom import (
     rte_world_to_local_hi_lo_into,
 )
 from flint_bim_sim import BimSimState
+from flint_bim_author import (
+    author_delete_elem,
+    author_set_bounds,
+    author_shift_grid_axis,
+    author_shift_level_y,
+    author_snap_wall_segment,
+)
 
 comptime PI: Float32 = 3.14159265
 comptime TWO_PI: Float32 = 6.28318531
@@ -212,6 +219,8 @@ struct BimState(Copyable, Movable):
     # v5 Geometry/Precision Staging Buffers (R3 Swept Pipe Spine, R4 Wall Openings, R6 RTE hi/lo)
     var spine_buf: Array[Float32, 384]
     var rte_out: Array[Float32, 8]
+    # v6 Parametric Authoring Wall-Snap Staging Buffer ([minX, minZ, maxX, maxZ, snappedStart, snappedEnd, 0, 0])
+    var snap_out: Array[Float32, 8]
 
     def clear_elements(mut self):
         self.elem_count = 0
@@ -1658,3 +1667,66 @@ def flint_bim_thermal_flux_ptr(sim_ptr: Int) abi("C") -> Int32:
 def flint_bim_lca_summary_ptr(sim_ptr: Int) abi("C") -> Int32:
     ref sim = Pointer[BimSimState, MutAnyOrigin](unsafe_from_address=sim_ptr)[unsafe_offset=0]
     return Int32(Int(sim.lca_summary.unsafe_ptr()))
+
+
+# ----------------------------------------------------------------------
+# v6 Exports: Parametric Revit-Style Authoring (Bounds, Delete, Levels, Grids, Wall Snap)
+# ----------------------------------------------------------------------
+@export("flint_bim_snap_out_ptr")
+def flint_bim_snap_out_ptr(state_ptr: Int) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return Int32(Int(st.snap_out.unsafe_ptr()))
+
+
+@export("flint_bim_author_set_bounds")
+def flint_bim_author_set_bounds(
+    state_ptr: Int, idx: Int32,
+    x0: Float32, y0: Float32, z0: Float32,
+    x1: Float32, y1: Float32, z1: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return author_set_bounds(
+        st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(),
+        st.elem_carbon.unsafe_ptr(), st.elem_base_cost.unsafe_ptr(), st.elem_base_carbon.unsafe_ptr(),
+        st.elem_count, idx, x0, y0, z0, x1, y1, z1, st.carbon_scenario,
+    )
+
+
+@export("flint_bim_author_delete")
+def flint_bim_author_delete(state_ptr: Int, idx: Int32) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return author_delete_elem(st.elem_meta.unsafe_ptr(), st.elem_count, idx)
+
+
+@export("flint_bim_author_shift_level")
+def flint_bim_author_shift_level(state_ptr: Int, old_y: Float32, new_y: Float32, tol: Float32) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return author_shift_level_y(
+        st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(),
+        st.elem_carbon.unsafe_ptr(), st.elem_base_cost.unsafe_ptr(), st.elem_base_carbon.unsafe_ptr(),
+        st.elem_count, old_y, new_y, tol, st.carbon_scenario,
+    )
+
+
+@export("flint_bim_author_shift_grid")
+def flint_bim_author_shift_grid(
+    state_ptr: Int, axis: Int32, old_pos: Float32, new_pos: Float32, tol: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return author_shift_grid_axis(
+        st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(),
+        st.elem_carbon.unsafe_ptr(), st.elem_base_cost.unsafe_ptr(), st.elem_base_carbon.unsafe_ptr(),
+        st.elem_count, axis, old_pos, new_pos, tol, st.carbon_scenario,
+    )
+
+
+@export("flint_bim_author_snap_wall")
+def flint_bim_author_snap_wall(
+    state_ptr: Int, ax: Float32, az: Float32, bx: Float32, bz: Float32,
+    storey: Int32, thickness: Float32, snap_rad: Float32,
+) abi("C") -> Int32:
+    ref st = Pointer[BimState, MutAnyOrigin](unsafe_from_address=state_ptr)[unsafe_offset=0]
+    return author_snap_wall_segment(
+        st.elem_meta.unsafe_ptr(), st.elem_data.unsafe_ptr(), st.elem_count,
+        ax, az, bx, bz, storey, thickness, snap_rad, st.snap_out.unsafe_ptr(),
+    )

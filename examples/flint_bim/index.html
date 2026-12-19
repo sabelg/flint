@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Flint BIM Studio v5.0 · Pure-Mojo WASM + WebGPU OpenBIM &amp; Multiphysics</title>
+  <title>Flint BIM Studio v6.0 · Pure-Mojo WASM + WebGPU Parametric Revit-Class OpenBIM</title>
   <link rel="manifest" href="./manifest.webmanifest" />
   <meta name="theme-color" content="#0b0f17" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d121a'/%3E%3Cpath d='M7 22V10l9-4 9 4v12l-9 4-9-4z' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M16 6v20M7 10l9 4 9-4' stroke='%23f59e0b' stroke-width='1.5' fill='none'/%3E%3C/svg%3E" />
@@ -175,13 +175,15 @@
     .phase-pill { font-family: var(--mono); font-size: 10.5px; color: var(--amber); font-weight: 700; min-width: 168px; }
     #slider-4d { flex: 1; accent-color: var(--amber); }
 
-    /* 2D Architectural Sheet, WebXR & AI Benchmark Modals */
-    #sheet-modal, #xr-modal, #ai-modal {
+    /* 2D Architectural Sheet, 2D Plan Editor, WebXR & AI Benchmark Modals */
+    #sheet-modal, #xr-modal, #ai-modal, #plan2d-modal {
       display: none; position: absolute; inset: 0; z-index: 50;
       background: rgba(6, 10, 18, 0.84); backdrop-filter: blur(8px);
       align-items: center; justify-content: center; padding: 24px;
     }
-    #sheet-modal.open, #xr-modal.open, #ai-modal.open { display: flex; }
+    #sheet-modal.open, #xr-modal.open, #ai-modal.open, #plan2d-modal.open { display: flex; }
+    .tool-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .tool-grid .btn { justify-content: center; padding: 5px 3px; font-size: 9.5px; }
     .sim-card {
       padding: 7px 8px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
       display: flex; flex-direction: column; gap: 5px;
@@ -235,8 +237,8 @@
     <div class="topbar">
       <div class="brand">
         <div class="brand-mark">BIM</div>
-        <div class="brand-title">Flint BIM v5</div>
-        <div class="telemetry" id="telemetry-pill"><b>FLINT v5</b> · Loading…</div>
+        <div class="brand-title">Flint BIM v6</div>
+        <div class="telemetry" id="telemetry-pill"><b>FLINT v6</b> · Loading…</div>
       </div>
 
       <div class="tool-group">
@@ -245,6 +247,8 @@
         <button class="btn" data-view="front">Front</button>
         <button class="btn" data-view="right">Right</button>
         <div class="sep"></div>
+        <button class="btn" id="btn-grids" title="Toggle 3D Revit Datum Grids (A-D / 1-3) & Levels">⊞ Grids</button>
+        <button class="btn green" id="btn-plan2d" title="Open Bidirectional Interactive 2D Plan Editor (Draw Walls/Doors/MEP synced to 3D!)">📐 2D Plan</button>
         <button class="btn" id="btn-section" title="6-Plane Hardware Section Box w/ ANSI-31 Solid Hatch (X)">✂ Section</button>
         <button class="btn" id="btn-oit" title="Weighted Blended OIT Single-Pass Glazing/X-Ray">◈ OIT</button>
         <button class="btn" id="btn-measure" title="3D Point-to-Point Laser Measure (M)">📏 Measure</button>
@@ -270,6 +274,7 @@
         <button class="btn" id="btn-ai-hub" title="Open Industry Benchmarks & Signed MCP4IFC Autonomous AI">🤖 AI/Bench</button>
         <button class="btn primary" id="btn-import" title="Import .ifc / .ifcx / .flbim / .dxf / .ids / .splat (Zero server upload!)">⬆ Import</button>
         <input type="file" id="file-input" accept=".ifc,.ifcx,.flbim,.json,.dxf,.ids,.xml,.splat" style="display:none" />
+        <button class="btn primary" id="btn-export-ifc-step" title="Export Standards-Compliant ISO 10303-21 STEP .ifc (Opens in Revit / ArchiCAD / Bonsai!)">↓ .IFC</button>
         <button class="btn" id="btn-export-qto" title="Download 5D/6D QTO + Carbon CSV">↓ QTO</button>
         <button class="btn" id="btn-export-ifcx" title="Download IFC5 (.ifcx) ECS JSON">↓ IFC5</button>
         <button class="btn" id="btn-export-bcf" title="Download BCF 3.0 Clashes JSON">↓ BCF</button>
@@ -279,7 +284,8 @@
     <!-- Left Panel: Model / Clashes / IDS / 5D-6D -->
     <div class="side-panel side-left">
       <div class="tabs">
-        <button class="tab active" data-tab="tree">Model</button>
+        <button class="tab active" data-tab="author">Author</button>
+        <button class="tab" data-tab="tree">Model</button>
         <button class="tab" data-tab="clashes">Clash <span class="badge" id="clash-badge">0</span></button>
         <button class="tab" data-tab="ids">IDS <span class="badge ok" id="ids-badge">0%</span></button>
         <button class="tab" data-tab="qto">5D/6D</button>
@@ -288,8 +294,60 @@
         <button class="tab" data-tab="docs">Docs/AI</button>
       </div>
 
+      <!-- Tab 0: Flint BIM v6.0 Parametric Revit-Style Authoring Studio -->
+      <div class="panel-body" id="tab-author">
+        <div class="sim-card">
+          <div class="sec-title">3D / 2D Parametric Sketch Tools <span id="author-tool-lbl" style="color:var(--accent);font-family:var(--mono)">Select</span></div>
+          <div class="tool-grid" id="author-tools">
+            <button class="btn active" data-tool="select" title="Select / Inspect (V)">↖ Select</button>
+            <button class="btn" data-tool="wall" title="Click 2 points to draw Wall w/ auto corner L/T-joins (W)">🧱 Wall</button>
+            <button class="btn" data-tool="door" title="Click any Wall to CSG-cut & place Door (D)">🚪 Door</button>
+            <button class="btn" data-tool="window" title="Click any Wall to CSG-cut & place Window (N)">🪟 Win</button>
+            <button class="btn" data-tool="column" title="Click grid point to place full-height Column (C)">▮ Col</button>
+            <button class="btn" data-tool="beam" title="Click 2 points to span Wide-Flange I-Beam (B)">═ Beam</button>
+            <button class="btn" data-tool="slab" title="Click 2 corners to pour Concrete Deck Slab (S)">▭ Slab</button>
+            <button class="btn" data-tool="mep" title="Click points to route Bishop-frame Swept Pipe/Duct (P)">〰 MEP</button>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:2px">
+            <select class="btn" id="sel-author-level" style="flex:1"></select>
+            <button class="btn green" id="btn-open-plan2d-tab" title="Open Bidirectional 2D Plan Editor">📐 2D Plan</button>
+            <button class="btn" id="btn-author-del" title="Soft-delete selected element">🗑</button>
+          </div>
+          <div id="author-hint" class="sim-readout" style="color:var(--muted)">Pick a sketch tool above &amp; click directly in 3D or open 2D Plan Editor.</div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Revit Family &amp; Type Editor <span id="type-inst-count" style="color:var(--green);font-family:var(--mono)"></span></div>
+          <select class="btn" id="sel-family-type" style="width:100%"></select>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:2px">
+            <label style="font-size:9.5px;color:var(--muted)">Width/Thk (m)<input class="query-box" id="inp-type-w" type="number" step="0.05" value="0.25" style="padding:3px 5px;margin-top:2px"/></label>
+            <label style="font-size:9.5px;color:var(--muted)">Height/Dep (m)<input class="query-box" id="inp-type-h" type="number" step="0.1" value="3.80" style="padding:3px 5px;margin-top:2px"/></label>
+          </div>
+          <div style="display:flex;gap:4px;align-items:center">
+            <label style="font-size:9.5px;color:var(--muted);flex:1">Fire (min)<input class="query-box" id="inp-type-fire" type="number" step="30" value="120" style="padding:3px 5px;margin-top:2px"/></label>
+            <button class="btn primary" id="btn-apply-type" style="margin-top:13px">Apply All Instances</button>
+          </div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">Datum Levels &amp; Grids (Mojo Constraints) <button class="btn" id="btn-add-level" style="padding:1px 5px;font-size:9px">+ Level</button></div>
+          <div id="datum-levels-list" style="display:flex;flex-direction:column;gap:3px"></div>
+          <div class="sec-title" style="margin-top:3px">Structural Grids (Shift Moves Attached Columns/Walls)</div>
+          <div id="datum-grids-list" style="display:flex;flex-direction:column;gap:3px"></div>
+        </div>
+
+        <div class="sim-card">
+          <div class="sec-title">ISO 10303-21 STEP Round-Trip</div>
+          <div style="display:flex;gap:4px">
+            <button class="btn primary" id="btn-export-ifc-tab" style="flex:1;justify-content:center">↓ Export IFC4 .ifc</button>
+            <button class="btn green" id="btn-test-roundtrip" style="flex:1;justify-content:center">↺ Test Round-Trip</button>
+          </div>
+          <div id="ifc-rt-status" class="sim-readout" style="color:var(--muted)">Full IFC4 STEP export w/ CSG openings &amp; swept pipes.</div>
+        </div>
+      </div>
+
       <!-- Tab 1: Spatial Tree, IFC4.3 Samples & .flbim Streaming Cache -->
-      <div class="panel-body" id="tab-tree">
+      <div class="panel-body" id="tab-tree" style="display:none">
         <div class="sim-card">
           <div class="sec-title">IFC4.3 Models &amp; .flbim Cache</div>
           <div style="display:flex;gap:4px">
@@ -582,6 +640,29 @@
       </div>
     </div>
 
+    <!-- Bidirectional Interactive 2D Architectural Plan Editor Modal (v6.0 Browser Revit) -->
+    <div id="plan2d-modal">
+      <div class="sheet-dialog" style="width:min(1040px,96vw);height:min(86vh,760px)">
+        <div class="sheet-hdr">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b style="color:var(--accent);font-size:12.5px">📐 Bidirectional 2D Plan Editor (Synced Live to 3D WebGPU)</b>
+            <select class="btn" id="sel-plan2d-level"></select>
+            <div style="display:flex;gap:3px" id="plan2d-tools">
+              <button class="btn active" data-p2tool="select">↖ Select/Drag</button>
+              <button class="btn" data-p2tool="wall">🧱 Wall</button>
+              <button class="btn" data-p2tool="door">🚪 Door</button>
+              <button class="btn" data-p2tool="window">🪟 Window</button>
+              <button class="btn" data-p2tool="column">▮ Col</button>
+              <button class="btn" data-p2tool="beam">═ Beam</button>
+              <button class="btn" data-p2tool="mep">〰 MEP Pipe</button>
+            </div>
+          </div>
+          <button class="btn" id="btn-close-plan2d">✕ Close</button>
+        </div>
+        <div id="plan2d-host" style="flex:1;position:relative;background:#0a0f1a;overflow:hidden"></div>
+      </div>
+    </div>
+
     <!-- R17 WebXR Spatial Construction & QR Handoff Modal -->
     <div id="xr-modal">
       <div class="sheet-dialog" style="width:min(640px,92vw)">
@@ -611,26 +692,27 @@
 
     <div id="stream-overlay">
       <div class="brand-mark" style="width:42px;height:42px;font-size:16px">BIM</div>
-      <div style="font-size:18px;font-weight:700">Flint BIM Studio v5.0</div>
+      <div style="font-size:18px;font-weight:700">Flint BIM Studio v6.0</div>
       <div class="stream-bar"><div class="stream-fill" id="stream-fill"></div></div>
       <div id="stream-lbl" style="font-family:var(--mono);font-size:11px;color:var(--muted)">Streaming Pure-Mojo WASM…</div>
     </div>
   </div>
 
-  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full Waves 1-5 OpenBIM/Multiphysics/Twin/HLR/Agent Suite -->
-  <script src="/tools/sketch_wasm_math.js?v=5.1"></script>
-  <script src="/tools/sketch_stream.js?v=5.1"></script>
-  <script src="/tools/sketch_meshlets.js?v=5.1"></script>
-  <script src="/tools/sketch_megabuffer.js?v=5.1"></script>
-  <script src="/tools/sketch_visbuffer.js?v=5.1"></script>
-  <script src="/tools/sketch_webgpu.js?v=5.1"></script>
-  <script src="./bim_io.js?v=5.1"></script>
-  <script src="./bim_ids_cad.js?v=5.1"></script>
-  <script src="./bim_gpu_compute.js?v=5.1"></script>
-  <script src="./bim_twin_collab.js?v=5.1"></script>
-  <script src="./bim_sheets_hlr.js?v=5.1"></script>
-  <script src="./bim_agent_bench.js?v=5.1"></script>
-  <script src="./bim_v5_app.js?v=5.1"></script>
+  <!-- Flint Engine v5 WebGPU v37 + Progressive Streamer + Full v6.0 Parametric Revit-Class OpenBIM Suite -->
+  <script src="/tools/sketch_wasm_math.js?v=6.0"></script>
+  <script src="/tools/sketch_stream.js?v=6.0"></script>
+  <script src="/tools/sketch_meshlets.js?v=6.0"></script>
+  <script src="/tools/sketch_megabuffer.js?v=6.0"></script>
+  <script src="/tools/sketch_visbuffer.js?v=6.0"></script>
+  <script src="/tools/sketch_webgpu.js?v=6.0"></script>
+  <script src="./bim_io.js?v=6.0"></script>
+  <script src="./bim_ids_cad.js?v=6.0"></script>
+  <script src="./bim_gpu_compute.js?v=6.0"></script>
+  <script src="./bim_twin_collab.js?v=6.0"></script>
+  <script src="./bim_sheets_hlr.js?v=6.0"></script>
+  <script src="./bim_agent_bench.js?v=6.0"></script>
+  <script src="./bim_author_revit.js?v=6.0"></script>
+  <script src="./bim_v5_app.js?v=6.0"></script>
 
   <script type="module">
     const { IFC_CLASSES, DISCIPLINES, STOREYS, makeGlobalId, parseIfcStepText, parseIfcxJsonText, parseDxfText, exportQtoCsv, exportIfcxJson, exportBcfJson } = globalThis.FlintBimIO;
@@ -713,7 +795,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         priority: 0,
         weight: 3,
         run: async () => {
-          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=5.1", {
+          const loaded = await globalThis.FlintStreamLoader.loadWasm("./flint_bim.wasm?v=6.0", {
             env: globalThis.flintWasmMathImports(),
           });
           wasmKb = Math.round((loaded.byteLength || 68000) / 1024);
@@ -789,7 +871,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       let activeClashIdx = -1;
       let isolatedSet = null;
       let queryMatchedSet = null;
-      let activeTabName = "tree";
+      let activeTabName = "author";
       let discMask = 31;
       let storeyMask = 31;
       let maxWeek = 24;
@@ -1103,7 +1185,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       function setActiveTab(name) {
         activeTabName = name;
         document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-        ["tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
+        ["author", "tree", "clashes", "ids", "qto", "sim", "twin", "docs"].forEach((k) => {
           const el = document.getElementById(`tab-${k}`);
           if (el) el.style.display = k === name ? "flex" : "none";
         });
@@ -1535,6 +1617,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           }
           return;
         }
+        if (v5 && v5.handleViewportClick?.(clientX, clientY, hit, pickOut, cameraBuf, r)) return;
         if (hit >= 0) selectElement(hit, false);
         else { selectedIdx = -1; renderPropertyInspector(); renderTreeUi(); }
       }
@@ -1543,6 +1626,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
       gpuCanvas.addEventListener("mousedown", (e) => { dragBtn = e.button; lastX = downX = e.clientX; lastY = downY = e.clientY; });
       window.addEventListener("mouseup", (e) => { if (dragBtn === 0 && Math.hypot(e.clientX - downX, e.clientY - downY) < 5) doRayPick(e.clientX, e.clientY); dragBtn = -1; });
       window.addEventListener("mousemove", (e) => {
+        if (v5) v5.handleViewportHover?.(e.clientX, e.clientY, cameraBuf, gpuCanvas.getBoundingClientRect());
         if (dragBtn < 0) return;
         const dx = e.clientX - lastX, dy = e.clientY - lastY; lastX = e.clientX; lastY = e.clientY;
         if (dragBtn === 0 && !e.shiftKey) { orbitDx -= dx * 0.0055; orbitDy += dy * 0.0045; }
@@ -1624,6 +1708,10 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           setSolarTime: (h, d = solarDay) => { solarHour = h; solarDay = d; updateSolar(); },
           setActiveTab,
           syncGeometryFromWasm,
+          rebuildSingleElementMesh,
+          refreshElementScalarsFromWasm,
+          getSelectedIdx: () => selectedIdx,
+          selectElement,
           runClashesAndIds,
           resolveClashByIndex,
           resolveAllClashes,
@@ -1675,7 +1763,7 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
           const v5t = v5?.getV5Telemetry?.() || {};
           return {
             ...v5t,
-            engine: renderer ? "Flint-v5.0-Mojo-WASM+WebGPU-BIM" : "Flint-v5.0-Mojo-WASM+Canvas2D-BIM",
+            engine: renderer ? "Flint-v6.0-Mojo-WASM+WebGPU-BIM" : "Flint-v6.0-Mojo-WASM+Canvas2D-BIM",
             wasmKb, loadMs, elements: elements.length + stressCount, stressInstanced: stressCount,
             totalTris, clashes: clashes.length, idsScorePct: idsAudit.scorePct,
             carbonTons: +(elements.reduce((a, e) => a + e.carbonKg, 0) / 1000).toFixed(1),
@@ -1815,8 +1903,8 @@ fn flint_eval_surface(inp: FlintSurfaceIn) -> FlintSurfaceOut {
         if ((frameCount & 7) === 0) {
           const st = renderer?.getStats?.() || {};
           const gpuTxt = Number.isFinite(st.gpuFrameMs) ? `${st.gpuFrameMs.toFixed(2)} ms GPU` : (renderer ? `${(st.cpuSubmitMs || 0).toFixed(2)} ms CPU` : "CANVAS2D");
-          const totEl = elements.length + stressCount;
-          telemetryPill.innerHTML = `<b>FLINT v5</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
+          const totEl = elements.filter((e) => e.phase < 900).length + stressCount;
+          telemetryPill.innerHTML = `<b>FLINT v6</b> · MOJO (${wasmKb} KB) · ${Math.round(fpsSmooth)} FPS · ${gpuTxt} · ${totEl} ELEMS · ${clashes.length} CLASH · IDS ${idsAudit.scorePct}%`;
         }
         frameCount++;
         requestAnimationFrame(tick);

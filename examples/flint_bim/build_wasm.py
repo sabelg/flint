@@ -70,6 +70,12 @@ BIM_EXPORTS = (
     "flint_bim_solve_thermal_lca",
     "flint_bim_thermal_flux_ptr",
     "flint_bim_lca_summary_ptr",
+    "flint_bim_snap_out_ptr",
+    "flint_bim_author_set_bounds",
+    "flint_bim_author_delete",
+    "flint_bim_author_shift_level",
+    "flint_bim_author_shift_grid",
+    "flint_bim_author_snap_wall",
 )
 
 
