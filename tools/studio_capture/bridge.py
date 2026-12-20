@@ -9,17 +9,22 @@ import shutil
 import sys
 from pathlib import Path
 
+from desktop import Desktop
 from jobs import HERE, PROJECT, ROOT, RUNTIME, start, state
 
 here = HERE
 sys.path.insert(0, str(RUNTIME / "lib"))
 from aiohttp import WSMsgType, web
+from library import install
 
 os.umask(0o077)
 root, project = ROOT, PROJECT
-sock = project / "park.sock"
+sock = project / os.getenv("FLINT_SOCKET", "park.sock")
+desktop = Desktop()
+legacy = len(sys.argv) > 1
 scenes = Path(os.environ.get("FLINT_SCENES", here.parents[1] / "build/park/scenes"))
-origin = "http://127.0.0.1:8765"
+host = "127.0.0.1:" + str(int(os.getenv("FLINT_PORT", "8765")))
+origin = "http://" + host
 flight_id = re.compile(r"flight-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 uploads = set()
 images = {".jpg", ".jpeg", ".tiff", ".tif", ".png"}
@@ -29,7 +34,7 @@ allowed = images | videos | {".srt", ".gpx"}
 
 @web.middleware
 async def guard(request, handler):
-    if request.host != "127.0.0.1:8765" or (
+    if request.host != host or (
         request.path != "/" and request.headers.get("Sec-Fetch-Site") == "cross-site"
     ):
         raise web.HTTPForbidden()
@@ -48,7 +53,7 @@ routes = web.RouteTableDef()
 @routes.get("/")
 async def page(request):
     return web.FileResponse(
-        here / "index.html",
+        here / ("index.html" if legacy else "workspace.html"),
         headers={
             "Cache-Control": "no-store",
             "X-Frame-Options": "DENY",
@@ -62,9 +67,41 @@ async def example(request):
     return web.FileResponse(project / "farm-terrain.html")
 
 
+@routes.get("/native")
+async def native(request):
+    return web.FileResponse(
+        here / "native.html",
+        headers={"X-Frame-Options": "DENY", "Cache-Control": "no-store"},
+    )
+
+
+@routes.post("/desktop")
+async def resize(request):
+    try:
+        w, h = int(request.query["width"]), int(request.query["height"])
+        scale = float(request.query["scale"])
+    except (ValueError, KeyError) as e:
+        raise web.HTTPBadRequest() from e
+    if legacy or not (1024 <= w <= 3840 and 640 <= h <= 2160 and 1 <= scale <= 2):
+        raise web.HTTPBadRequest(text="Unsupported display size")
+    try:
+        await desktop.fit(w, h, scale)
+    except ValueError as e:
+        raise web.HTTPConflict(text=str(e)) from e
+    return web.Response(text="Ready")
+
+
+async def cleanup(app):
+    await desktop.stop()
+    sock.unlink(missing_ok=True)
+
+
 @routes.get("/live")
 async def live(request):
-    reader, writer = await asyncio.open_unix_connection(sys.argv[1])
+    endpoint = sys.argv[1] if legacy else desktop.rfb
+    if endpoint is None:
+        raise web.HTTPConflict()
+    reader, writer = await asyncio.open_unix_connection(endpoint)
     ws = web.WebSocketResponse(compress=False, heartbeat=25)
     await ws.prepare(request)
 
@@ -192,7 +229,24 @@ async def flights(request):
             if f.suffix.lower() in allowed or f.name in ("gcp_list.txt", "camera.json")
         )
         files = outputs(folder)
+        pending = list(folder.glob("*.upload"))
         status = state(folder)
+        stage = (folder / "stage").read_text() if (folder / "stage").exists() else ""
+        if status == "Processing" and stage.startswith("Solving") and log.is_file():
+            with log.open("rb") as stream:
+                stream.seek(max(0, log.stat().st_size - 65536))
+                marks = re.findall(rb"Running (\w+) stage", stream.read())
+            if marks:
+                stage = {
+                    "opensfm": "Camera reconstruction",
+                    "openmvs": "Dense reconstruction",
+                    "odm_filterpoints": "Filtering points",
+                    "odm_meshing": "Mesh reconstruction",
+                    "mvs_texturing": "Texture generation",
+                    "odm_georeferencing": "Georeferencing",
+                    "odm_dem": "Terrain generation",
+                    "odm_orthophoto": "Orthomosaic",
+                }.get(marks[-1].decode(), stage)
         products = {
             k: title
             for k, title in PRODUCTS.items()
@@ -207,10 +261,9 @@ async def flights(request):
                 "count": len(names),
                 "names": names,
                 "last": last,
-                "stage": (folder / "stage").read_text()
-                if (folder / "stage").exists()
-                else "",
-                "pending": any(folder.glob("*.upload")),
+                "stage": stage,
+                "pending": bool(pending),
+                "partialBytes": sum(p.stat().st_size for p in pending if p.exists()),
                 "layers": (folder / "work/map.json").exists()
                 or (scenes.parent / folder.name / "map.json").exists(),
             }
@@ -341,6 +394,8 @@ async def build(request):
 @routes.get("/reference/{name}")
 async def reference(request):
     name = request.match_info["name"]
+    if name == "yokohama":
+        return web.FileResponse(here / "yokohama.html")
     if name not in ("villa", "aspen"):
         raise web.HTTPNotFound()
     return web.FileResponse(scenes / (name + ".html"))
@@ -385,7 +440,9 @@ async def script(request):
 
 
 app = web.Application(middlewares=[guard], client_max_size=CHUNK + 1)
+install(routes, scenes)
 app.add_routes(routes)
+app.on_shutdown.append(cleanup)
 for sub in ["core", "vendor"]:
     app.router.add_static("/" + sub, RUNTIME / "deps/usr/share/novnc" / sub)
 app.router.add_static("/three/", scenes.parent / "three")
@@ -395,7 +452,7 @@ web.run_app(
     app,
     path=str(sock),
     print=lambda _: print(
-        "Open http://127.0.0.1:8765 in Chrome. Keep SSH open. Press Ctrl+C to stop.",
+        f"Open {origin} in Chrome. Keep SSH open. Press Ctrl+C to stop.",
         flush=True,
     ),
     access_log=None,
