@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Native Studio · Flint</title
+  ><style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      height: 100dvh;
+      background: #101418;
+      color: #d6e1e6;
+      font: 13px system-ui;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-height: 42px;
+      padding: 5px 12px;
+      background: #1b2228;
+      flex-wrap: wrap;
+    }
+    a {
+      color: #ade3d0;
+      text-decoration: none;
+    }
+    span {
+      color: #b4cbcf;
+    }
+    #status {
+      margin-right: auto;
+    }
+    select,
+    button {
+      font: inherit;
+      border: 1px solid #435057;
+      color: inherit;
+      border-radius: 5px;
+      background: #222d33;
+      padding: 5px 9px;
+      cursor: pointer;
+    }
+    #screen {
+      min-height: 0;
+      flex: 1;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #screen canvas {
+      cursor: default !important;
+      outline: none;
+      image-rendering: auto;
+    }
+    #screen:active canvas {
+      cursor: grabbing !important;
+    }
+  </style>
+  <header>
+    <a href="/">‹ Workspace</a><b>Native Studio</b
+    ><span id="status">Preparing display…</span> <span id="size"></span
+    ><select id="density" title="Framebuffer density">
+      <option value="auto">Match display</option>
+      <option value="1">1× · lower bandwidth</option>
+    </select>
+    <select id="quality" title="Transport quality">
+      <option value="9">Fine detail</option>
+      <option value="7">Balanced</option>
+      <option value="5">Low bandwidth</option>
+    </select>
+    <label title="Keep sending frames during playback"
+      ><input type="checkbox" id="playback" />Continuous</label
+    ><button id="full">Full screen</button>
+  </header>
+  <main id="screen"></main>
+  <script type="module">
+    import RFB from "/core/rfb.js";
+    const $ = (id) => document.getElementById(id);
+    const box = $("screen"),
+      info = $("status");
+    // The bundled noVNC exposes the RFB continuous updates extension. Restrict its
+    // idle rectangle, without pausing input, then refresh the whole screen on activity.
+    let firstPaint = false,
+      idle = false,
+      until = 0;
+    function activity() {
+      until = performance.now() + 950;
+      if (idle && client?._enabledContinuousUpdates) {
+        idle = false;
+        client._updateContinuousUpdates();
+        RFB.messages.fbUpdateRequest(
+          client._sock,
+          true,
+          0,
+          0,
+          client._fbWidth,
+          client._fbHeight,
+        );
+      }
+    }
+    for (const type of [
+      "pointerdown",
+      "pointermove",
+      "pointerup",
+      "keydown",
+      "keyup",
+      "wheel",
+      "resize",
+      "focus",
+      "change",
+    ])
+      window.addEventListener(type, activity, true);
+    setInterval(() => {
+      if (
+        !client?._enabledContinuousUpdates ||
+        client._rfbConnectionState !== "connected"
+      )
+        return;
+      if (performance.now() < until || $("playback").checked || pressed.size)
+        return;
+      if (!firstPaint) {
+        // X11 can still be blank when the RFB handshake completes.
+        const surface = box.querySelector("canvas");
+        if (!surface || !surface.width || !surface.height) return;
+        const ctx = surface.getContext("2d");
+        const sample = ctx.getImageData(
+          0,
+          0,
+          Math.min(surface.width, 250),
+          Math.min(surface.height, 48),
+        ).data;
+        for (let i = 0; i < sample.length; i += 32) {
+          if (sample[i] + sample[i + 1] + sample[i + 2] > 180) {
+            firstPaint = true;
+            break;
+          }
+        }
+        if (!firstPaint) return;
+      }
+      if (!idle) {
+        RFB.messages.enableContinuousUpdates(client._sock, true, 0, 0, 1, 1);
+        idle = true;
+      }
+    }, 200);
+    setInterval(() => {
+      if (
+        idle &&
+        !document.hidden &&
+        client?._rfbConnectionState === "connected"
+      ) {
+        activity();
+        until = performance.now() + 90;
+      }
+    }, 5000);
+    let client,
+      timer,
+      revision = 0,
+      pressed = new Set(),
+      last;
+    async function fit() {
+      const seq = ++revision;
+      const w = box.clientWidth,
+        h = box.clientHeight;
+      if (!w || !h) return;
+      const ratio = Math.max(
+        1024 / w,
+        640 / h,
+        Math.min(
+          $("density").value === "auto" ? devicePixelRatio : 1,
+          3840 / w,
+          2160 / h,
+          2,
+        ),
+      );
+      const width = Math.min(3840, Math.round(w * ratio)),
+        height = Math.min(2160, Math.round(h * ratio));
+      const scale = Math.max(
+        1,
+        Math.min(
+          2,
+          Math.round(Math.min(width / 1024, height / 640, ratio) * 4) / 4,
+        ),
+      );
+      try {
+        const res = await fetch(
+          "/desktop?" + new URLSearchParams({ width, height, scale }),
+          { method: "POST", headers: { "X-Flight": "1" } },
+        );
+        if (seq !== revision) return;
+        if (!res.ok) throw Error(await res.text());
+        $("size").textContent =
+          width + " × " + height + "  ·  " + scale + "× UI";
+        if (client) {
+          activity();
+          return;
+        }
+        client = new RFB(box, "ws://" + location.host + "/live");
+        client.scaleViewport = true;
+        client.showDotCursor = true;
+        client.qualityLevel = Number($("quality").value);
+        client.compressionLevel = 2;
+        client.addEventListener("connect", () => {
+          info.textContent = "Connected";
+          client.focus();
+          activity();
+        });
+        client.addEventListener(
+          "disconnect",
+          () => (info.textContent = "Disconnected · Reload to reconnect"),
+        );
+        $("quality").onchange = () => {
+          client.qualityLevel = Number($("quality").value);
+          client.focus();
+        };
+      } catch (e) {
+        info.textContent = e.message;
+      }
+    }
+    function queue() {
+      clearTimeout(timer);
+      timer = setTimeout(fit, 220);
+    }
+    new ResizeObserver(queue).observe(box);
+    window.addEventListener("resize", queue);
+    $("density").onchange = queue;
+    $("full").onclick = () => box.requestFullscreen();
+    box.addEventListener("contextmenu", (e) => e.preventDefault());
+    box.addEventListener(
+      "mousedown",
+      (e) => {
+        pressed.add(e.button);
+        last = e;
+        client?.focus();
+      },
+      true,
+    );
+    window.addEventListener("mouseup", (e) => pressed.delete(e.button), true);
+    window.addEventListener(
+      "mousemove",
+      (e) => {
+        if (pressed.size) last = e;
+      },
+      true,
+    );
+    function release() {
+      const canvas = box.querySelector("canvas");
+      for (const button of [...pressed])
+        canvas?.dispatchEvent(
+          new MouseEvent("mouseup", {
+            button,
+            clientX: last.clientX,
+            clientY: last.clientY,
+            bubbles: true,
+          }),
+        );
+      pressed.clear();
+    }
+    window.addEventListener("blur", release);
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape") {
+          release();
+          if (document.fullscreenElement) document.exitFullscreen();
+        }
+      },
+      true,
+    );
+    box.addEventListener("pointercancel", release);
+  </script>
+</html>
