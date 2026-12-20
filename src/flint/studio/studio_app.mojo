@@ -184,6 +184,7 @@ from flint.ml.neural_motion_bridge import (
     MotionBricksWorker,
     make_default_soma_skeleton,
 )
+from flint.render.capture_quality import texture_limit, capture_size
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.sketch_effects import (
     FlookLookdevProfile,
@@ -8681,7 +8682,8 @@ struct FlintStudioState(Movable):
             var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
             if rend_opt:
                 var up = rend_opt.value()[unsafe_offset=0].upload_native_model(
-                    mdl, build_lods=True, upload_skinned=has_skin
+                    mdl, build_lods=True, upload_skinned=has_skin,
+                    max_tex_dim=texture_limit(env_value("FLINT_STUDIO_QUALITY")),
                 )
                 if len(up.mesh_entries) > 0:
                     up_mesh_id = up.mesh_entries[0].mesh_id
@@ -9642,7 +9644,9 @@ struct FlintStudioState(Movable):
                 mesh_id = cached.value()[0]
                 mat_id = cached.value()[1]
             else:
-                var mat = renderer.build_native_mesh_material(model.meshes[mi], model)
+                var mat = renderer.build_native_mesh_material(
+                    model.meshes[mi], model, texture_limit(env_value("FLINT_STUDIO_QUALITY"))
+                )
                 mat_id = renderer.register_material(mat)
                 mesh_id = renderer.register_mesh(model.meshes[mi], mat_id)
                 if mesh_id < 0 or mat_id < 0:
@@ -12862,8 +12866,9 @@ struct FlintStudioState(Movable):
     ) -> Tuple[Int, Int, List[UInt32]]:
         """Renders the clean 3D viewport (without DockSpace UI overlays) for headless / `--mcp-stdio`
         `render.capture_viewport`, lazily initializing headless Vulkan if enabled and available."""
-        var req_w = max(64, min(2048, width))
-        var req_h = max(64, min(2048, height))
+        var size = capture_size(env_value("FLINT_STUDIO_QUALITY"), width, height)
+        var req_w = size[0]
+        var req_h = size[1]
         var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if not rend_opt:
             var blank = List[UInt32](length=req_w * req_h, fill=UInt32(0xFF101828))
