@@ -340,12 +340,12 @@ struct FlintPluginApiV2(Copyable, ImplicitlyCopyable, Movable):
 
 
 comptime _HR_O_WRONLY: Int32 = 1
-comptime _HR_O_CREAT: Int32 = 0o100
-comptime _HR_O_EXCL: Int32 = 0o200
-comptime _HR_O_CLOEXEC: Int32 = 0o2000000
-comptime _HR_O_NOFOLLOW: Int32 = 0o400000 if CompilationTarget.is_x86() else 0o100000
-comptime _HR_STAT_MODE_OFF: Int = 24 if CompilationTarget.is_x86() else 16
-comptime _HR_STAT_UID_OFF: Int = 28 if CompilationTarget.is_x86() else 24
+comptime _HR_O_CREAT: Int32 = 0x200 if CompilationTarget.is_macos() else 0o100
+comptime _HR_O_EXCL: Int32 = 0x800 if CompilationTarget.is_macos() else 0o200
+comptime _HR_O_CLOEXEC: Int32 = 0x1000000 if CompilationTarget.is_macos() else 0o2000000
+comptime _HR_O_NOFOLLOW: Int32 = 0x100 if CompilationTarget.is_macos() else (0o400000 if CompilationTarget.is_x86() else 0o100000)
+comptime _HR_STAT_MODE_OFF: Int = 4 if CompilationTarget.is_macos() else (24 if CompilationTarget.is_x86() else 16)
+comptime _HR_STAT_UID_OFF: Int = 16 if CompilationTarget.is_macos() else (28 if CompilationTarget.is_x86() else 24)
 comptime _HR_S_IFMT: UInt32 = 0o170000
 comptime _HR_S_IFDIR: UInt32 = 0o040000
 
@@ -359,7 +359,11 @@ def _lstat_mode_uid(path: String) -> Tuple[Bool, UInt32, UInt32]:
         _ = len(buf)
         return (False, UInt32(0), UInt32(0))
     var base = Int(buf.unsafe_ptr())
-    var mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
+    var mode: UInt32
+    comptime if CompilationTarget.is_macos():
+        mode = UInt32(Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0])
+    else:
+        mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
     var uid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_UID_OFF)[unsafe_offset=0]
     _ = len(buf)
     return (True, mode, uid)
@@ -374,7 +378,8 @@ def _is_private_dir(path: String, my_uid: UInt32) -> Bool:
 
 def _mkdir_dir_if_missing(path: String, mode: Int32) -> Bool:
     var owned = path
-    var rc = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), mode)
+    comptime cwd: Int32 = -2 if CompilationTarget.is_macos() else -100
+    var rc = external_call["mkdirat", Int32](cwd, owned.as_c_string_span(), mode)
     if rc == 0:
         return True
     return Int(libc_errno()) == 17  # EEXIST

@@ -324,7 +324,7 @@ def _crash_bytes(address: Int) -> Pointer[UInt8, origin=MutAnyOrigin]:
 
 def _crash_open_rdonly(path_ptr: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
-        return Int(external_call["open", Int32](_crash_bytes(path_ptr), Int32(0), Int32(0)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0), Int32(0)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_READ)
 
@@ -332,7 +332,7 @@ def _crash_open_rdonly(path_ptr: Int) -> Int:
 def _crash_open_wronly_trunc(path_ptr: Int, mode: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
         # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_TRUNC (0x0400) = 0x0601
-        return Int(external_call["open", Int32](_crash_bytes(path_ptr), Int32(0x0601), Int32(mode)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0x0601), Int32(mode)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_TRUNC, mode)
 
@@ -340,7 +340,7 @@ def _crash_open_wronly_trunc(path_ptr: Int, mode: Int) -> Int:
 def _crash_open_wronly_append(path_ptr: Int, mode: Int) -> Int:
     comptime if _CRASH_IS_MACOS:
         # Darwin: O_WRONLY (0x1) | O_CREAT (0x0200) | O_APPEND (0x0008) = 0x0209
-        return Int(external_call["open", Int32](_crash_bytes(path_ptr), Int32(0x0209), Int32(mode)))
+        return Int(external_call["open", Int32, num_fixed_args=2](_crash_bytes(path_ptr), Int32(0x0209), Int32(mode)))
     else:
         return sys(SYS_OPENAT, AT_FDCWD, path_ptr, O_WRONLY_CREATE_APPEND, mode)
 

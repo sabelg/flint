@@ -563,7 +563,13 @@ jobs:
           python3 -c 'import json, sys; sys.path.insert(0, "tools"); import flint_pkg; print("[android-apk-verify] SDK/NDK readiness:", json.dumps(flint_pkg.detect_android_sdk(), indent=2))'
 
   macos-smoke:
-    name: macOS 15 (arm64) Native Mojo & Platform Compile Smoke
+    name: macOS 15 (arm64) native ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [spark, studio, subsystems, jit, platform, package]
+    env:
+      FLINT_NO_BUILD_STAMP_MOJO: "1"
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -602,29 +608,41 @@ jobs:
           python3 tools/flint_cli.py new /tmp/flint-macos-smoke --template plugin-kit --json
           python3 tools/flint_cli.py test --project /tmp/flint-macos-smoke --dry-run --json
 
-      - name: Native Mojo macOS engine modules (minimal_spark, CocoaWindow, MacOsAudioUnitSink, MoltenVK attach_macos_surface) compile + smoke
+      - name: Prepare native build directory
         run: |
           if ! pixi run which mojo >/dev/null 2>&1; then
             echo "[macOS Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip." >&2
             exit 1
           fi
           mkdir -p build
-          export FLINT_NO_BUILD_STAMP_MOJO=1
-          # The hosted M1 VM cannot auto-detect a Metal compilation target.
-          # Compile real flagship minimal_spark & Flint Studio on macOS arm64 under --Werror
+      - name: Render a headless Spark frame
+        if: matrix.suite == 'spark'
+        run: |
           pixi run mojo build --target-accelerator apple-m1 examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-macos
           FLINT_HEADLESS=1 ./build/flint-spark-macos --headless-smoke --out build/flint_spark_macos_smoke.png
           test -s build/flint_spark_macos_smoke.png
+      - name: Build and launch Studio headless
+        if: matrix.suite == 'studio'
+        run: |
           pixi run mojo build --target-accelerator apple-m1 examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-macos
           test -s build/flint-studio-macos
           FLINT_HEADLESS=1 ./build/flint-studio-macos --headless-smoke
-          # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
+
+      - name: Run audio, UI and input regressions
+        if: matrix.suite == 'subsystems'
+        run: |
           pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
-          # Compile and run Apple Silicon ARM64 Pure-Mojo Wasm 2.0 W^X JIT Differential Suite (-O3 --Werror)
+
+      - name: Run JIT differential suite
+        if: matrix.suite == 'jit'
+        run: |
           pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
           ./build/flint-v6-wasm-jit-macos
-          # Exercise live CocoaWindow + MacOsAudioUnitSink + MoltenVK attach_macos_surface + SwapchainSurface on macOS
+
+      - name: Exercise Cocoa, CoreAudio and a live MoltenVK swapchain
+        if: matrix.suite == 'platform'
+        run: |
           cat << 'EOF' > build/macos_platform_compile_smoke.mojo
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
@@ -684,7 +702,10 @@ jobs:
           EOF
           pixi run mojo build --target-accelerator apple-m1 build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
           ./build/macos_platform_compile_smoke
-          # Out-of-root studio-game scaffold -> build -> publish macos (.app/.dmg) -> --headless-smoke from /tmp
+
+      - name: Publish and launch a standalone game bundle
+        if: matrix.suite == 'package'
+        run: |
           rm -rf /tmp/flint-macos-studio-game /tmp/flint-macos-studio-pub
           python3 tools/flint_cli.py new /tmp/flint-macos-studio-game --template studio-game --json
           mkdir -p /tmp/flint-macos-studio-game/build/macos
@@ -697,10 +718,10 @@ jobs:
           (cd /tmp && FLINT_HEADLESS=1 "$APP_BIN" --headless-smoke)
 
       - name: Upload macOS smoke artifacts
-        if: always()
+        if: always() && (matrix.suite == 'spark' || matrix.suite == 'studio')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-smoke-artifacts
+          name: macos-smoke-artifacts-${{ matrix.suite }}
           path: |
             build/flint_spark_macos_smoke.png
             build/flint-studio-macos

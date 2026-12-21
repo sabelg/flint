@@ -50,7 +50,7 @@ from flint.core.memory import (
 )
 from flint.platform.os import (
     close_fd,
-    open_path_fd,
+    open_write,
     os_current_thread_id,
     os_join_thread,
     os_sleep_ms,
@@ -1225,8 +1225,7 @@ struct ProfileTimeline(Movable):
         self.path = path
         if path.byte_length() == 0:
             return
-        # Cross-OS O_WRONLY | O_CREAT | O_TRUNC via flint.platform.os.open_path_fd
-        self.fd = open_path_fd(path, Int32(1 | 64 | 512), Int32(438))
+        self.fd = open_write(path)
         if self.fd < 0:
             print("PROFILE_FILE_FAILED " + path)
             self.path = String()
