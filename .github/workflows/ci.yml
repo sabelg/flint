@@ -654,7 +654,9 @@ jobs:
           from flint.platform.vulkan import VulkanGpu
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_COCOA_METAL, SURFACE_IOS
           def main() raises:
-              var pool = JobPool(worker_count=2)
+              var pool = JobPool()
+              if not pool.start(2):
+                  raise Error("Could not start the native worker pool")
               var audio = AudioServer(sample_rate=48000)
               var ca_devs = enumerate_coreaudio_output_devices()
               var ca_sink = MacOsAudioUnitSink()
@@ -663,7 +665,7 @@ jobs:
               var cw = CocoaWindow()
               var cw_init = cw.initialize(320, 240, "Flint macOS Smoke")
               var vk = VulkanGpu()
-              var vk_ok = vk.initialize(enable_swapchain=True)
+              var vk_ok = vk.initialize()
               var sc_ok = False
               if vk_ok and cw_init and cw.ca_metal_layer != 0:
                   var sc = vk.attach_macos_surface(cw.ca_metal_layer, width=320, height=240)
@@ -680,13 +682,13 @@ jobs:
                   "ca_devs=", len(ca_devs),
                   "ca_opened=", ca_opened,
                   "ca_buf_cfg=", ca_buf_configured,
-                  SURFACE_COCOA_METAL, SURFACE_IOS, pool.worker_count, audio.sample_rate,
+                  SURFACE_COCOA_METAL, SURFACE_IOS, pool.workers, audio.sample_rate,
               )
               var vk_err = vk.error
               ca_sink.close()
               cw.shutdown()
-              vk.shutdown()
-              pool.shutdown()
+              vk.close()
+              pool.stop()
               _ = audio^
               _ = iw^
               _ = ss^
@@ -827,7 +829,9 @@ jobs:
           )
           from flint.render.swapchain_surface import SwapchainSurface, SURFACE_WIN32
           def main() raises:
-              var pool = JobPool(worker_count=2)
+              var pool = JobPool()
+              if not pool.start(2):
+                  raise Error("Could not start the native worker pool")
               var audio = AudioServer(sample_rate=48000)
               var ww = Win32Window()
               var win_ok = ww.initialize(320, 240, "Flint Win32 Smoke")
@@ -854,7 +858,7 @@ jobs:
                   "[Windows Live Smoke]",
                   game_present_backend_for_target(),
                   SURFACE_WIN32,
-                  pool.worker_count,
+                  pool.workers,
                   audio.sample_rate,
                   "win_ok=", win_ok,
                   "win_fb=", win_fb[0], "x", win_fb[1],
@@ -868,7 +872,7 @@ jobs:
               )
               wasapi.close()
               winmm.close()
-              pool.shutdown()
+              pool.stop()
               _ = audio^
               _ = ww^
               _ = ss^
