@@ -24,7 +24,7 @@ from PIL import Image
 def measure(gray, previous):
     sharp = float(cv2.Laplacian(gray, cv2.CV_32F).var())
     exposed = float(((gray > 10) & (gray < 245)).mean())
-    motion, retained = None, None
+    motion, retained, overlap, support = None, None, None, None
     if previous is not None and previous.shape == gray.shape:
         corners = cv2.goodFeaturesToTrack(previous, 200, 0.01, 6)
         if corners is not None and len(corners) > 12:
@@ -37,7 +37,30 @@ def measure(gray, previous):
                 motion = float(
                     np.median(np.linalg.norm(nxt[ok] - corners[ok], axis=2)) / 320
                 )
-    return sharp, exposed, motion, retained
+                # Robust 2D footprint proxy only. Avoid interpreting a cluster
+                # of moving foreground features as motion of the entire camera.
+                a, b = corners[ok].reshape(-1, 2), nxt[ok].reshape(-1, 2)
+                warp, inliers = cv2.estimateAffinePartial2D(
+                    a, b, method=cv2.RANSAC, ransacReprojThreshold=2.5
+                )
+                if warp is not None and np.isfinite(warp).all():
+                    support = int(inliers.sum())
+                    h, w = gray.shape
+                    area = cv2.contourArea(cv2.convexHull(a[inliers.ravel() > 0]))
+                    if (
+                        support >= 12
+                        and support >= 0.5 * len(a)
+                        and area > 0.1 * w * h
+                        and 0.25 < np.linalg.det(warp[:, :2]) < 4
+                    ):
+                        border = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+                        other = cv2.transform(border[None], warp)[0]
+                        intersection, _ = cv2.intersectConvexConvex(border, other)
+                        overlap = max(
+                            0.0,
+                            min(1.0, intersection / max(w * h, cv2.contourArea(other))),
+                        )
+    return sharp, exposed, motion, retained, overlap, support
 
 
 def frames(path, recent, stats):
@@ -81,7 +104,7 @@ def frames(path, recent, stats):
                 cv2.COLOR_BGR2GRAY,
             )
             sig = cv2.resize(small, (32, 24), interpolation=cv2.INTER_AREA)
-            sharp, exposed, motion, retain = measure(small, anchor)
+            sharp, exposed, motion, retain, overlap, support = measure(small, anchor)
             reason = None
             if sharp < 5:
                 reason = "blur"
@@ -95,6 +118,8 @@ def frames(path, recent, stats):
                 stats["rejected"][reason] = stats["rejected"].get(reason, 0) + 1
                 continue
             score = sharp * exposed * (1 if motion is None else min(1, motion / 0.08))
+            if overlap is not None:
+                score *= max(0.25, 1 - abs(0.82 - overlap)) * min(1.0, support / 45.0)
             if best is None or score > best[0]:
                 best = (
                     score,
@@ -108,9 +133,17 @@ def frames(path, recent, stats):
                         "exposure": exposed,
                         "motion": motion,
                         "trackRetention": retain,
+                        "estimatedImageOverlap": overlap,
+                        "motionInliers": support,
                     },
                 )
-            if anchor is None or t - last >= 1.5 or motion is None or motion >= 0.13:
+            if (
+                anchor is None
+                or t - last >= 1.5
+                or motion is None
+                or motion >= 0.13
+                or (overlap is not None and overlap < 0.77)
+            ):
                 _, anchor, signature, image, item = best
                 last = item["seconds"]
                 recent.append(signature)
