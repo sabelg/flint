@@ -591,7 +591,7 @@ def record_bloom_image_pass(
         PIPELINE_COMPUTE,
         0,
         PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
+        ACCESS_SHADER_WRITE,
     )
 
     # Mip 0 prefilter: b_hdr -> bloom_mip_img[0] (Karis + soft-knee)
@@ -615,9 +615,9 @@ def record_bloom_image_pass(
             LAYOUT_GENERAL,
             LAYOUT_SHADER_READ_ONLY,
             PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
+            ACCESS_SHADER_WRITE,
             PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ),
+            ACCESS_SHADER_READ,
         )
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(mip_w[m_i - 1])
@@ -638,9 +638,9 @@ def record_bloom_image_pass(
         LAYOUT_GENERAL,
         LAYOUT_SHADER_READ_ONLY,
         PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
+        ACCESS_SHADER_WRITE,
         PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ),
+        ACCESS_SHADER_READ,
     )
 
     # Upsample chain (mip 4 -> 3 -> 2 -> 1 -> 0 -> composite into b_hdr)
@@ -658,9 +658,9 @@ def record_bloom_image_pass(
                 LAYOUT_SHADER_READ_ONLY,
                 LAYOUT_GENERAL,
                 PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_READ),
+                ACCESS_SHADER_READ,
                 PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+                ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
             )
         zero_push_scratch(push_scratch)
         push_scratch[0] = UInt32(mip_w[m_src])
@@ -685,9 +685,9 @@ def record_bloom_image_pass(
                 LAYOUT_GENERAL,
                 LAYOUT_SHADER_READ_ONLY,
                 PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_WRITE),
+                ACCESS_SHADER_WRITE,
                 PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_READ),
+                ACCESS_SHADER_READ,
             )
 
     if use_prof and q_bl + 1 < q_limit:

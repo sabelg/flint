@@ -193,8 +193,8 @@ validate_project_flint_version() {
 }
 
 _flint_has_mojopkgs() {
-    # Mojo 1.3 can only import precompiled packages directly from an import
-    # root. A nested flint/core.mojoc cannot satisfy an import of flint.core.
+    # Enable the whole-engine cache only when a root package is present.
+    # The independently built subsystem layers cover a subset of Flint.
     local pkgs="${ROOT}/build/pkgs"
     [[ ! -f "$pkgs/flint/__init__.mojo" ]] || return 1
     [[ ( -f "$pkgs/flint.mojoc" && -s "$pkgs/flint.mojoc" ) ||
@@ -634,7 +634,7 @@ try:
     manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
 except Exception:
     sys.exit(1)
-if manifest.get("mojo_version") != mojo_ver:
+if manifest.get("manifest_version") != 4 or manifest.get("mojo_version") != mojo_ver:
     sys.exit(1)
 rec = (manifest.get("layers") or {}).get(f"flint/{layer}")
 if not isinstance(rec, dict):
@@ -701,10 +701,12 @@ cmd_pkg_cache() {
 
     local mojo_sub="precompile"
     local ext="mojoc"
+    local package_flags=(--namespace flint --Werror)
     if ! "$MOJO_BIN" precompile --help >/dev/null 2>&1; then
         if "$MOJO_BIN" package --help >/dev/null 2>&1; then
             mojo_sub="package"
             ext="mojopkg"
+            package_flags=(--Werror)
         else
             echo "[Flint PkgCache] ERROR: Installed mojo binary supports neither 'precompile' nor 'package'." >&2
             return 1
@@ -795,6 +797,8 @@ except Exception as err:
     sys.stderr.write(f"[Flint PkgCache] ERROR: corrupt manifest.json: {err}\n")
     sys.exit(1)
 
+if strict and manifest.get("manifest_version") != 4:
+    sys.exit("[Flint PkgCache] Rebuild the package cache for the current namespace format.")
 if strict and manifest.get("mojo_version") != mojo_ver:
     sys.stderr.write(
         f"[Flint PkgCache] ERROR: manifest mojo_version mismatch ({manifest.get('mojo_version')!r} != {mojo_ver!r}).\n"
@@ -862,7 +866,7 @@ try:
     manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
 except Exception:
     sys.exit(0)
-if manifest.get("mojo_version") != mojo_ver:
+if manifest.get("manifest_version") != 4 or manifest.get("mojo_version") != mojo_ver:
     sys.exit(0)
 entry_map = manifest.get("layers") or {}
 def sha256_file(p: pathlib.Path) -> str:
@@ -932,14 +936,15 @@ PY
                     rel_f="${f#${src_dir}/}"
                     mkdir -p "${lstage}/$(dirname "$rel_f")"
                     ln -sf "$f" "${lstage}/${rel_f}"
-                done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -print0)
+                done < <(find "$src_dir" -type f -name '*.mojo' ! -name 'build_stamp.mojo' -print0)
                 if [[ ! -e "${lstage}/__init__.mojo" ]]; then
                     printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
                 fi
-                local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
+                # Mojo derives the module name from the output basename.
+                local tmp_pkg="${status_dir}/${layer}.${ext}"
                 rm -f "$tmp_pkg"
                 echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
-                if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >"${stage_root}/${layer}.log" 2>&1 && [[ -s "$tmp_pkg" ]]; then
+                if "$MOJO_BIN" "$mojo_sub" "$lstage" "${package_flags[@]}" -I "${ROOT}/src" -o "$tmp_pkg" >"${stage_root}/${layer}.log" 2>&1 && [[ -s "$tmp_pkg" ]]; then
                     mv -f "$tmp_pkg" "$out_pkg"
                     if [[ "$ext" != "mojopkg" ]]; then
                         ln -sf "${layer}.${ext}" "$out_alias"
@@ -1006,7 +1011,7 @@ manifest_path = pkg_root / "manifest.json"
 if manifest_path.is_file():
     try:
         prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if prev.get("mojo_version") == mojo_ver and isinstance(prev.get("layers"), dict):
+        if prev.get("manifest_version") == 4 and prev.get("mojo_version") == mojo_ver and isinstance(prev.get("layers"), dict):
             entries.update(prev["layers"])
     except Exception:
         pass
@@ -1027,7 +1032,7 @@ for layer in layers:
             }
             break
 manifest_path.write_text(
-    json.dumps({"manifest_version": 3, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
+    json.dumps({"manifest_version": 4, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -4116,7 +4121,7 @@ def flint_engine_ecs_world_new() abi("C") -> Int:
     if raw == 0:
         return 0
     var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=raw)
-    __get_address_as_uninit_lvalue(ptr._mlir_value) = World()
+    ptr.unsafe_write(World())
     return raw
 
 
@@ -4126,7 +4131,7 @@ def flint_engine_ecs_world_free(world_handle: Int) abi("C") -> Int32:
     if world_handle == 0:
         return Int32(0)
     var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=world_handle)
-    var owned = __get_address_as_owned_value(ptr._mlir_value)
+    var owned = ptr.unsafe_take_pointee()
     _ = owned^
     external_call["free", NoneType](world_handle)
     return Int32(1)

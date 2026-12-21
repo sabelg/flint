@@ -1278,15 +1278,10 @@ def _step_gpu_featherstone_3dof_env(
 
 
 def _flintgym_v2_3dof_step_gpu_kernel(
-    num_envs: Int32,
-    num_links: Int32,
-    num_dofs: Int32,
+    dimensions: SIMD[DType.int32, 4],
+    episode: SIMD[DType.int32, 4],
     dt: Float32,
-    substeps: Int32,
     target_vx: Float32,
-    max_ep_steps: Int32,
-    use_free_base: Int32,
-    num_colliders: Int32,
     colliders: FP,
     parent_idx: FP,
     link_len: FP,
@@ -1315,11 +1310,11 @@ def _flintgym_v2_3dof_step_gpu_kernel(
 ):
     """Single canonical 3D Spatial 6x6 Featherstone ABA (1-DOF revolute + 3-DOF ball joints) GPU RL kernel."""
     var env = Int(global_idx.x)
-    if env >= Int(num_envs):
+    if env >= Int(dimensions[0]):
         return
     _step_gpu_featherstone_3dof_env(
-        env, Int(num_links), Int(num_dofs), dt, Int(substeps), target_vx, Int(max_ep_steps),
-        use_free_base != 0, Int(num_colliders),
+        env, Int(dimensions[1]), Int(dimensions[2]), dt, Int(episode[0]), target_vx,
+        Int(episode[1]), episode[2] != 0, Int(dimensions[3]),
         colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
         joint_type, joint_q_off, contact_slot,
         root_pos, root_quat, root_vel, root_angvel, q, qd, actions, link_pos, contact_cnt,
@@ -1715,10 +1710,15 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.ensure_gpu_resident()
         ref ctx = self.gpu_ctx.value()
         var blk = 128
+        # Group the integer settings so the kernel fits Metal's 31 buffer argument slots.
+        var dimensions = SIMD[DType.int32, 4](
+            Int32(self.num_envs), Int32(self.num_links), Int32(self.num_dofs), Int32(self.num_colliders),
+        )
+        var episode = SIMD[DType.int32, 4](
+            Int32(self.substeps), Int32(self.max_episode_steps), Int32(self.use_free_base), 0,
+        )
         ctx.enqueue_function[_flintgym_v2_3dof_step_gpu_kernel](
-            Int32(self.num_envs), Int32(self.num_links), Int32(self.num_dofs), self.dt, Int32(self.substeps),
-            self.target_vx, Int32(self.max_episode_steps),
-            Int32(1 if self.use_free_base else 0), Int32(self.num_colliders),
+            dimensions, episode, self.dt, self.target_vx,
             _dptr(self.d_cols.value()), _dptr(self.d_par.value()), _dptr(self.d_len.value()),
             _dptr(self.d_mass.value()), _dptr(self.d_axis.value()), _dptr(self.d_off.value()),
             _dptr(self.d_kp.value()), _dptr(self.d_kd.value()),

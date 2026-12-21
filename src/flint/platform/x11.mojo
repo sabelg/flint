@@ -12,7 +12,7 @@ from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.vulkan import VulkanGpu, SwapchainHandle
 from flint.platform.xkb import x11_keysym_to_codepoint
 from flint.core.utf8 import encode_codepoint
-from flint.platform.os import env_value, env_now, env_flag, read_bytes, close_fd, get_time
+from flint.platform.os import libc_errno, env_value, env_now, env_flag, read_bytes, close_fd, get_time
 
 comptime X11_RELEASE_HELD: Int = -1
 comptime X11_ATOM_RESOURCE_MANAGER: Int = 23  # predefined XA_RESOURCE_MANAGER
@@ -751,8 +751,7 @@ struct X11Window(WindowBackend):
                 offset += count
                 continue
             if count < 0:
-                var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                var err = Int(err_ptr[unsafe_offset=0])
+                var err = Int(libc_errno())
                 if err == 4:  # EINTR
                     continue
                 if err == 11:  # EAGAIN / EWOULDBLOCK
@@ -819,8 +818,7 @@ struct X11Window(WindowBackend):
                     self.incoming.append(tmp[i])
                 continue
             if n < 0:
-                var err_ptr = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()
-                var err = Int(err_ptr[unsafe_offset=0])
+                var err = Int(libc_errno())
                 if err == 4 or err == 11:
                     continue
             if n == 0:

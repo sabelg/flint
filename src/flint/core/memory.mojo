@@ -47,7 +47,7 @@ from flint.core.offset_allocator import (
     OffsetAllocation,
     OffsetAllocator,
 )
-from flint.platform.os import os_virtual_alloc, os_virtual_free, os_yield_thread
+from flint.platform.os import os_tls_get, os_tls_set, os_virtual_alloc, os_virtual_free, os_yield_thread
 
 comptime _MEM_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
@@ -1808,7 +1808,7 @@ def _os_tls_get(key: Int) -> Int:
     comptime if _MEM_IS_WINDOWS:
         return external_call["FlsGetValue", Int](UInt32(key))
     else:
-        return external_call["pthread_getspecific", Int](UInt32(key))
+        return os_tls_get(UInt64(key))
 
 
 @always_inline
@@ -1817,7 +1817,7 @@ def _os_tls_set(key: Int, val: Int):
     comptime if _MEM_IS_WINDOWS:
         _ = external_call["FlsSetValue", Int32](UInt32(key), val)
     else:
-        _ = external_call["pthread_setspecific", Int32](UInt32(key), val)
+        _ = os_tls_set(UInt64(key), val)
 
 
 def tls_tcache_flush():
@@ -1845,12 +1845,15 @@ def _init_worker_tls_key() -> Int:
         if idx == UInt32(0xFFFFFFFF):
             return -1
         return Int(idx)
+    elif CompilationTarget.is_macos():
+        # Darwin writes an unsigned long pthread_key_t into the supplied slot.
+        var key = UInt64(0)
+        var rc = external_call["pthread_key_create", Int32](Pointer(to=key), _destroy_worker_tls_record)
+        return Int(key) if rc == 0 else -1
     else:
         var key = UInt32(0)
         var rc = external_call["pthread_key_create", Int32](Pointer(to=key), _destroy_worker_tls_record)
-        if rc != 0:
-            return -1
-        return Int(key)
+        return Int(key) if rc == 0 else -1
 
 
 comptime _WORKER_TLS_KEY_GLOBAL = _Global["FLINT_WORKER_TLS_KEY_V6", _init_worker_tls_key]

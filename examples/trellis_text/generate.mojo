@@ -9,8 +9,8 @@
 --best-of N samples seeds SEED .. SEED+N-1, scores each model's renders against the
 description with CLIP ViT-L/14, writes the winner to OUTPUT.glb with a three-quarter
 render beside it (OUTPUT.png), and with --keep-all every candidate (mesh colours) as
-OUTPUT_seedS.glb. --fast runs the flows' attention on fp16 tensor cores: several times
-faster, but a seed no longer reproduces the default sample exactly.
+OUTPUT_seedS.glb. --fast selects streamed attention for 80-channel heads. Its reduction order
+can change the sample for a given seed.
 """
 from std.sys import argv
 from flint.assets.glb_writer import write_native_glb

@@ -295,6 +295,18 @@ def macos_parse_coreaudio_device_id(device_id: String) -> UInt32:
     return UInt32(val)
 
 
+def _macos_default_output_device(fn_data: Int) -> UInt32:
+    comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+    var addr = macos_pack_audio_object_property_address(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE)
+    var device = UInt32(0)
+    var size = UInt32(4)
+    var rc = Pointer(to=fn_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
+        K_AUDIO_OBJECT_SYSTEM_OBJECT, Int(addr.unsafe_ptr()), 0, 0, Int(Pointer(to=size)), Int(Pointer(to=device))
+    )
+    _ = len(addr)
+    return device if rc == 0 and size == 4 else UInt32(0)
+
+
 def _macos_read_device_name(
     ca_fn_data: Int,
     cf_fn_get_cstr: Int,
@@ -319,7 +331,7 @@ def _macos_read_device_name(
             did, Int(addr_name.unsafe_ptr()), 0, 0, Int(Pointer(to=sz)), Int(Pointer(to=cf_str))
         )
         _ = len(addr_name)
-        if rc != 0 or cf_str == 0:
+        if rc != 0 or sz != 8 or cf_str == 0:
             return String()
         var buf = List[UInt8](length=256, fill=0)
         var ok = Pointer(to=cf_fn_get_cstr).unsafe_bitcast[CfGetCStrFn]()[unsafe_offset=0](
@@ -357,22 +369,7 @@ def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
             if fn_size != 0 and fn_data != 0:
                 comptime PropSizeFn = def(UInt32, Int, UInt32, Int, Int) thin abi("C") -> Int32
                 comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
-                var addr_def = macos_pack_audio_object_property_address(
-                    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                    K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                    0,
-                )
-                var def_id: UInt32 = 0
-                var def_sz: UInt32 = 4
-                _ = Pointer(to=fn_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
-                    K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                    Int(addr_def.unsafe_ptr()),
-                    0,
-                    0,
-                    Int(Pointer(to=def_sz)),
-                    Int(Pointer(to=def_id)),
-                )
-                _ = len(addr_def)
+                var def_id = _macos_default_output_device(fn_data)
                 var addr_devs = macos_pack_audio_object_property_address(
                     K_AUDIO_HARDWARE_PROPERTY_DEVICES,
                     K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
@@ -402,7 +399,7 @@ def enumerate_coreaudio_output_devices() -> List[MacOsAudioDeviceDesc]:
                             K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
                             0,
                         )
-                        for i in range(count):
+                        for i in range(min(count, Int(read_sz // 4))):
                             var did = dev_ids[i]
                             var s_sz: UInt32 = 0
                             if Pointer(to=fn_size).unsafe_bitcast[PropSizeFn]()[unsafe_offset=0](
@@ -742,22 +739,7 @@ struct MacOsAudioUnitSink(AudioBackend):
             if target_dev == UInt32(0) and self.coreaudio_lib != 0:
                 var fn_ca_data = dl_sym(self.coreaudio_lib, "AudioObjectGetPropertyData")
                 if fn_ca_data != 0:
-                    comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
-                    var addr_def = macos_pack_audio_object_property_address(
-                        K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                        K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                        0,
-                    )
-                    var def_sz: UInt32 = 4
-                    _ = Pointer(to=fn_ca_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
-                        K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                        Int(addr_def.unsafe_ptr()),
-                        0,
-                        0,
-                        Int(Pointer(to=def_sz)),
-                        Int(Pointer(to=target_dev)),
-                    )
-                    _ = len(addr_def)
+                    target_dev = _macos_default_output_device(fn_ca_data)
             if using_hal:
                 var enable_out: UInt32 = 1
                 var disable_in: UInt32 = 0

@@ -5,7 +5,7 @@ desktop's chosen output and shares it with other programs. libpulse is not used.
 All protocol integers are big-endian. Version 13 fixes the stream request layout.
 """
 from std.ffi import external_call
-from flint.platform.os import close_fd, env_now, env_value, read_bytes, EINTR
+from flint.platform.os import libc_errno, close_fd, env_now, env_value, read_bytes, EINTR
 
 comptime PROTOCOL_VERSION: UInt32 = 13
 comptime COMMAND_CHANNEL: UInt32 = 0xFFFFFFFF
@@ -454,7 +454,7 @@ struct PulseClient(Movable):
                 continue
             if count == 0:
                 return -1
-            var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+            var error = libc_errno()
             if error == EINTR:
                 continue
             if error == EAGAIN and sent == 0:
@@ -477,7 +477,7 @@ struct PulseClient(Movable):
                 if eagain_retries >= 2:
                     _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
             elif pr < 0:
-                var poll_err = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var poll_err = libc_errno()
                 if poll_err != EINTR:
                     return -1
                 _pulse_sleep_ns(SEND_ALL_BACKOFF_NS)
@@ -513,7 +513,7 @@ struct PulseClient(Movable):
                 _ = self.fail_rt(PULSE_ERR_DISCONNECTED)
                 return
             if count < 0:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var error = libc_errno()
                 if error == EINTR:
                     continue
                 return
@@ -740,7 +740,7 @@ struct PulseClient(Movable):
             if count > 0:
                 self.pending_out_head += count
             else:
-                var error = external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+                var error = libc_errno()
                 if error == EINTR:
                     continue
                 if error == EAGAIN:

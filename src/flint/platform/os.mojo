@@ -635,6 +635,14 @@ def quit_signal_received() -> Int:
         return 0
 
 
+# Numeric values consumed by open(2) differ between Darwin and Linux.
+comptime _POSIX_O_CREAT: Int32 = 0x200 if CompilationTarget.is_macos() else 64
+comptime _POSIX_O_TRUNC: Int32 = 0x400 if CompilationTarget.is_macos() else 512
+comptime _POSIX_O_APPEND: Int32 = 8 if CompilationTarget.is_macos() else 1024
+comptime _POSIX_O_EXCL: Int32 = 0x800 if CompilationTarget.is_macos() else 128
+comptime _POSIX_AT_FDCWD: Int32 = -2 if CompilationTarget.is_macos() else -100
+
+
 def open_path_fd(var path: String, flags: Int32, mode: Int32 = 0) -> Int:
     comptime if _IS_WINDOWS:
         var write_mode = (Int(flags) & (1 | 2 | 64 | 512)) != 0
@@ -648,6 +656,9 @@ def open_path_fd(var path: String, flags: Int32, mode: Int32 = 0) -> Int:
         if fd < 0:
             _ = os_win32_close_handle(h)
         return fd
+    elif CompilationTarget.is_macos():
+        # Apple arm64 passes the optional mode on the stack.
+        return Int(external_call["open", Int32, num_fixed_args=2](path.as_c_string_span(), flags, mode))
     else:
         # openat(AT_FDCWD) also coexists with stdlib's variadic declaration of open.
         return Int(external_call["openat", Int32](Int32(-100), path.as_c_string_span(), flags, mode))
@@ -716,7 +727,7 @@ def os_pread(fd: Int, dst_ptr: Int, count: Int, offset: Int) -> Int:
 
 
 def open_write(path: String) -> Int:
-    return open_path_fd(path, Int32(1 | 64 | 512), 438)
+    return open_path_fd(path, Int32(1) | _POSIX_O_CREAT | _POSIX_O_TRUNC, 438)
 
 
 def append_bytes(path: String, mut data: List[UInt8]) -> Bool:
@@ -757,7 +768,7 @@ def append_bytes(path: String, mut data: List[UInt8]) -> Bool:
                 _ = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](h)
         return ok
     else:
-        var fd = open_path_fd(path, Int32(1 | 64 | 1024), 438)
+        var fd = open_path_fd(path, Int32(1) | _POSIX_O_CREAT | _POSIX_O_APPEND, 438)
         if fd < 0:
             return False
         var offset = 0
@@ -810,7 +821,7 @@ def make_dirs(path: String) -> Bool:
             var owned = String(unsafe_from_utf8=prefix)
             if owned == "/":
                 continue
-            var result = external_call["mkdirat", Int32](Int32(-100), owned.as_c_string_span(), Int32(511))
+            var result = external_call["mkdirat", Int32](_POSIX_AT_FDCWD, owned.as_c_string_span(), Int32(511))
             if result != 0:
                 if Int(last_errno()) != 17:  # EEXIST
                     return False
@@ -1115,7 +1126,7 @@ def write_file_durable(
         var attempt = 0
         while True:
             var stage = prefix + String(attempt) + ".tmp"
-            var fd = open_path_fd(stage, Int32(1 | 64 | 128), mode)  # O_WRONLY | O_CREAT | O_EXCL
+            var fd = open_path_fd(stage, Int32(1) | _POSIX_O_CREAT | _POSIX_O_EXCL, mode)  # O_WRONLY | O_CREAT | O_EXCL
             if fd >= 0:
                 # O_CREAT applies the umask; restore the exact bits of the file being replaced.
                 if exists and external_call["fchmod", Int32](Int32(fd), UInt32(existing_mode)) != 0:
@@ -1431,7 +1442,7 @@ def _posix_open_exclusive_nofollow_mode600(path: String) -> Int32:
         comptime if CompilationTarget.is_macos():
             # Darwin: O_WRONLY(1) | O_CREAT(0x200) | O_EXCL(0x800) | O_NOFOLLOW(0x100)
             comptime _FLAGS_MAC: Int32 = 1 | 0x200 | 0x800 | 0x100
-            var fd = external_call["open", Int32](pbuf.unsafe_ptr(), _FLAGS_MAC, Int32(0o600))
+            var fd = external_call["open", Int32, num_fixed_args=2](pbuf.unsafe_ptr(), _FLAGS_MAC, Int32(0o600))
             _ = len(pbuf)
             return fd
         else:
@@ -2832,11 +2843,24 @@ def read_at(path: String, offset: Int, count: Int) -> List[UInt8]:
         return data^
 
 
+def libc_errno() -> Int32:
+    """Read the calling thread's C errno immediately, using the target libc ABI."""
+    comptime if CompilationTarget.is_macos():
+        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif is_defined["__ANDROID__"]() or is_defined["FLINT_TARGET_ANDROID"]():
+        return external_call["__errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    elif CompilationTarget.is_linux():
+        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+    else:
+        return external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+
+
 def last_errno() -> Int32:
     """This thread's errno across Linux glibc, Android Bionic, macOS/iOS Darwin, and Windows UCRT."""
     comptime if CompilationTarget.is_macos():
-        return external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return libc_errno()
     elif CompilationTarget.is_linux():
+        var saved_errno = libc_errno()
         var abi = current_os_abi_layout()
         if abi.errno_symbol_id == ERRNO_SYM_BIONIC:
             var libc = dl_open("libc.so")
@@ -2851,9 +2875,9 @@ def last_errno() -> Int32:
                 else:
                     _ = dl_close(libc)
             return Int32(0)
-        return external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        return saved_errno
     else:
-        var err = external_call["_errno", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0]
+        var err = libc_errno()
         if err != Int32(0):
             return err
         return Int32(external_call["GetLastError", UInt32]())

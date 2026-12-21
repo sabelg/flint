@@ -21,7 +21,7 @@ from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
 from std.math import sin, cos, sqrt, log10, abs, isnan, isinf
-from std.sys.info import size_of
+from std.sys.info import CompilationTarget, size_of
 from std.testing import assert_true, assert_equal, assert_false
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool
@@ -590,6 +590,8 @@ from flint.input.input_map import (
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
+from flint.net.socket_udp import DARWIN_F_SETFL, DARWIN_O_NONBLOCK
+from flint.net.ws_transport import _ws_darwin_fcntl
 from flint.platform.logind import (
     LOGIND_EVENT_PAUSE_DEVICE,
     LOGIND_EVENT_RESUME_DEVICE,
@@ -1767,7 +1769,10 @@ def _sample_de_xkb_keymap() -> String:
 
 
 def _count_open_fds() -> Int:
-    return len(list_directory("/proc/self/fd"))
+    comptime if CompilationTarget.is_macos():
+        return len(list_directory("/dev/fd"))
+    else:
+        return len(list_directory("/proc/self/fd"))
 
 
 def _send_fds_msg(sock_fd: Int, data: List[UInt8], fds: List[Int32]) -> Bool:
@@ -1926,6 +1931,11 @@ def test_f23_wayland_desktop_parity() raises:
     xkb_edge.set_modifiers(XKB_MOD_SHIFT, 0, 0, 0)
     assert_equal(xkb_edge.translate_key_to_utf8(16), "Q")
 
+    comptime if CompilationTarget.is_linux():
+        _test_linux_wayland_socket_protocol()
+
+
+def _test_linux_wayland_socket_protocol() raises:
     # 3. WaylandWindow protocol injection over real AF_UNIX socketpair:
     #    fractional scale, SSD configure, XKB memfd SCM_RIGHTS, clipboard, DnD
     var sv = List[Int32](length=2, fill=-1)
@@ -2860,6 +2870,16 @@ def test_f23_wayland_desktop_parity() raises:
     assert_equal(_count_open_fds(), fds_dnd_before)
 
 
+def _test_nonblocking_socketpair(mut fds: List[Int32]) raises:
+    comptime if CompilationTarget.is_macos():
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
+        for i in range(2):
+            # Darwin applies O_NONBLOCK via fcntl after socketpair.
+            assert_equal(_ws_darwin_fcntl(fds[i], DARWIN_F_SETFL, Int(DARWIN_O_NONBLOCK)), Int32(0))
+    else:
+        assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(fds.unsafe_ptr())), Int32(0))
+
+
 def test_f24_x11_desktop_parity() raises:
     var x11 = X11Window()
 
@@ -2976,7 +2996,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 5. Regression: wire MappingNotify (byte 4 == 1, byte 1 == 0) + PutImage alpha normalization over socketpair
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(xsv)
     var x_wire = X11Window()
     x_wire.uncapped = True
     x_wire.fd = Int(xsv[0])
@@ -3059,7 +3079,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6a. Same-batch [MappingNotify, KeyPress] -> inline refresh yields 'a' (97), NOT stale 'q' (113)
     var sv6a = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6a.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6a)
     var xb = X11Window()
     xb.fd = Int(sv6a[0])
     xb.min_keycode = 24; xb.max_keycode = 25; xb.keysyms_per_keycode = 2
@@ -3078,7 +3098,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6b. MappingNotify + 16B partial KeyPress (remaining 16B + GetKeyboardMapping reply on server_fd)
     var sv6b = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6b.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6b)
     var xs = X11Window()
     xs.fd = Int(sv6b[0])
     xs.min_keycode = 24; xs.max_keycode = 25; xs.keysyms_per_keycode = 2
@@ -3101,7 +3121,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6c. Direct _wait_reply() via intern_atom() with 16B partial KeyPress already in incoming
     var sv6c = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6c.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6c)
     var xi = X11Window()
     xi.fd = Int(sv6c[0])
     xi.min_keycode = 24; xi.max_keycode = 25; xi.keysyms_per_keycode = 2
@@ -3128,7 +3148,7 @@ def test_f24_x11_desktop_parity() raises:
 
     # 6d. X11Window.close() after peer close_fd without initialize() (MSG_NOSIGNAL / no SIGPIPE)
     var sv6d = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(sv6d.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(sv6d)
     var xd = X11Window()
     xd.fd = Int(sv6d[0])
     xd.window_id = 0x300001
@@ -5281,8 +5301,9 @@ def test_w1c_platform_os_haptics_and_desktop_cutover() raises:
     assert_true(th != UInt64(0), "os_spawn_thread must spawn a thread cleanly")
     assert_true(os_join_thread(th), "os_join_thread must join cleanly")
     assert_equal(flag[0], Int32(0x1C77))
-    assert_true(is_directory("/tmp"))
-    assert_false(is_symlink("/tmp"))
+    assert_true(is_directory("/tmp", follow_symlinks=True))
+    assert_true(is_directory("."))
+    assert_false(is_symlink("."))
     _ = last_errno()
 
     # 2. WaylandWindow ephemeral proxy release via wl_display.delete_id & destroy_shared
@@ -6280,7 +6301,7 @@ def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
     assert_equal(x11_pacing_remaining_ms(1.000, 1.010, 100.0), 0)
     assert_equal(x11_pacing_remaining_ms(1.000, 1.020, 100.0), 0)
     var xsv = List[Int32](length=2, fill=-1)
-    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
+    _test_nonblocking_socketpair(xsv)
     var xw = X11Window()
     xw.fd = Int(xsv[0])
     xw.window_id = 10
@@ -8183,7 +8204,9 @@ def main() raises:
     test_vulkan_suballocator_and_alsa_fallback()
     print("[PASS] (f) Vulkan OffsetAllocator 64MiB Sub-Allocator Block Reuse & ALSA/AudioServer Fallback")
     test_f23_wayland_desktop_parity()
-    print("[PASS] (g) F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
+    print("[PASS] (g) XKB keymap translation")
+    comptime if CompilationTarget.is_linux():
+        print("[PASS] F23 Wayland Fractional Scale, SSD, DataDevice Clipboard/DnD, XKB Memfd & Bridge FD Routing")
     test_f24_x11_desktop_parity()
     print("[PASS] (h) F24 X11 MIT-SHM Completion, XI_RawMotion FP3232, GetKeyboardMapping UTF-8 & CLIPBOARD")
     test_f25_evdev_hub_integration()

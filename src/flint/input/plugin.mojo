@@ -8,6 +8,7 @@ Provides:
   `EvdevHubResource`, polling `EvdevHub` and updating `InputMap.update(...)` in
   `STAGE_FIRST` (strictly ordered after `WindowPlugin`'s window poll).
 """
+from std.sys.info import CompilationTarget
 from std.math import max
 from flint.app.engine_app import (
     EngineApp,
@@ -168,7 +169,7 @@ struct InputPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         self.enable_evdev = enable_evdev
 
     def build(self, mut app: EngineApp):
-        var use_evdev = self.enable_evdev and (not app.config.headless)
+        var use_evdev = CompilationTarget.is_linux() and self.enable_evdev and (not app.config.headless)
         if not app.resources.has[InputMap]():
             app.insert_resource[InputMap](InputMap())
         if not app.resources.has[InputStateResource]():

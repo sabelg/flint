@@ -41,6 +41,19 @@ import gen_sketch_bridge
 
 
 class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_package_cache_tracks_native_wasm_worklet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "src" / "flint" / "audio"
+            audio.mkdir(parents=True)
+            worklet = audio / "wasm_worklet.mojo"
+            worklet.write_text("comptime FRAMES = 128\n")
+            before = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            worklet.write_text("comptime FRAMES = 256\n")
+            after = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            self.assertNotEqual(before["exact_source_sha256"], after["exact_source_sha256"])
+            self.assertNotEqual(before["source_sha256"], after["source_sha256"])
+
     def test_package_import_root_matches_shell(self):
         with tempfile.TemporaryDirectory(prefix="flint-pkg-root-") as tmp:
             root = Path(tmp)
@@ -511,7 +524,7 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         pixi_toml = (ROOT / "pixi.toml").read_text(encoding="utf-8")
         self.assertIn("osx-arm64", pixi_toml)
         ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.assertIn("runs-on: macos-14", ci_yml)
+        self.assertIn("runs-on: macos-15", ci_yml)
         self.assertIn("runs-on: windows-latest", ci_yml)
         self.assertNotIn("skipped Mojo compile step", ci_yml)
         self.assertIn("refusing silent skip", ci_yml)
@@ -2969,7 +2982,7 @@ class TestFlintV34CrossOsCiAndMobileScaffolds(unittest.TestCase):
             self.assertEqual(jobs["wasm-browser-e2e"]["runs-on"], "ubuntu-24.04")
             self.assertEqual(jobs["wasm-browser-e2e"]["permissions"], {"contents": "read"})
             self.assertIn("macos-cross-verify", jobs)
-            self.assertEqual(jobs["macos-cross-verify"]["runs-on"], "macos-14")
+            self.assertEqual(jobs["macos-cross-verify"]["runs-on"], "macos-15")
             self.assertEqual(jobs["macos-cross-verify"]["permissions"], {"contents": "read"})
             self.assertIn("windows-x64-verify", jobs)
             self.assertEqual(jobs["windows-x64-verify"]["runs-on"], "windows-latest")

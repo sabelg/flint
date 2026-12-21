@@ -1,11 +1,9 @@
-"""CUDA tensor-core implementation of UltraTex's 128-by-64 sparse attention."""
+"""MAX workgroup implementation of UltraTex's 128-by-64 sparse attention."""
 from max.gpu import block_dim, block_idx, global_idx, thread_idx
 from std.memory import bitcast
-from max.gpu.compute.mma import mma
+from flint.ml.attention_tile import attention_tile
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.primitives.warp import shuffle_xor
-from std.math import exp2
-from std.utils import StaticTuple
 from flint.ml.tensor import Tensor
 
 
@@ -123,115 +121,6 @@ def _select_blocks(
                     return
 
 
-def _sparse(
-    packed: Pointer[BFloat16, MutAnyOrigin],
-    lut: Pointer[Int32, MutAnyOrigin],
-    dest: Pointer[BFloat16, MutAnyOrigin],
-    rows: Int32,
-    heads: Int32,
-    queries: Int32,
-    keep: Int32,
-):
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var group = lane // 4
-    var pair = (lane % 4) * 2
-    var head = thread // 32 % Int(heads)
-    var row = (thread // 32 // Int(heads)) * 16
-    if row >= Int(rows):
-        return
-    var width = Int(heads) * 128
-    var base = head * 128
-    var qa = StaticTuple[SIMD[DType.bfloat16, 8], 8](fill=0)
-    comptime for inner in range(8):
-        comptime for j in range(8):
-            var r = row + group + 8 * ((j // 2) % 2)
-            if r < Int(rows):
-                qa[inner][j] = packed.unsafe_load(
-                    3 * r * width
-                    + base
-                    + inner * 16
-                    + pair
-                    + j % 2
-                    + 8 * (j // 4)
-                )
-    var sums = StaticTuple[SIMD[DType.float32, 4], 16](fill=0)
-    var peak = SIMD[DType.float32, 2](-Float32.max)
-    var mass = SIMD[DType.float32, 2](0)
-    for block in range(Int(keep)):
-        var first = 64 * Int(
-            lut.unsafe_load(
-                (head * Int(queries) + row // 128) * Int(keep) + block
-            )
-        )
-        var prob = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-        var next_peak = peak
-        comptime for col in range(8):
-            var kr = first + col * 8 + group
-            comptime for inner in range(8):
-                var kb = SIMD[DType.bfloat16, 4](0)
-                if kr < Int(rows):
-                    comptime for j in range(4):
-                        kb[j] = packed.unsafe_load(
-                            (3 * kr + 1) * width
-                            + base
-                            + inner * 16
-                            + pair
-                            + j % 2
-                            + 8 * (j // 2)
-                        )
-                var prev = prob[col]
-                mma(prob[col], qa[inner], kb, prev)
-            comptime for j in range(4):
-                var score = prob[col][j] * Float32(0.12751743082459868)
-                if first + col * 8 + pair + j % 2 >= Int(rows):
-                    score = -Float32.max
-                prob[col][j] = score
-                next_peak[j // 2] = max(next_peak[j // 2], score)
-        comptime for half in range(2):
-            var v = next_peak[half]
-            v = max(v, shuffle_xor(v, UInt32(1)))
-            next_peak[half] = max(v, shuffle_xor(v, UInt32(2)))
-        var alpha = exp2(peak - next_peak)
-        peak = next_peak
-        var local_mass = SIMD[DType.float32, 2](0)
-        comptime for col in range(8):
-            comptime for j in range(4):
-                var p = exp2(prob[col][j] - peak[j // 2])
-                prob[col][j] = p
-                local_mass[j // 2] += p
-        comptime for half in range(2):
-            var v = local_mass[half]
-            v += shuffle_xor(v, UInt32(1))
-            v += shuffle_xor(v, UInt32(2))
-            mass[half] = mass[half] * alpha[half] + v
-        comptime for col in range(16):
-            var tile = SIMD[DType.float32, 4](0)
-            comptime for inner in range(4):
-                var pa = SIMD[DType.bfloat16, 8](0)
-                var vb = SIMD[DType.bfloat16, 4](0)
-                comptime for j in range(8):
-                    pa[j] = BFloat16(prob[inner * 2 + j // 4][j % 4])
-                comptime for j in range(4):
-                    var r = first + inner * 16 + pair + j % 2 + 8 * (j // 2)
-                    if r < Int(rows):
-                        vb[j] = packed.unsafe_load(
-                            (3 * r + 2) * width + base + col * 8 + group
-                        )
-                var prev = tile
-                mma(tile, pa, vb, prev)
-            comptime for j in range(4):
-                sums[col][j] = sums[col][j] * alpha[j // 2] + tile[j]
-    comptime for col in range(16):
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            if r < Int(rows):
-                dest.unsafe_store(
-                    r * width + base + col * 8 + pair + j % 2,
-                    BFloat16(sums[col][j] / mass[j // 2]),
-                )
-
-
 def gpu_sparse_buffer(
     ctx: DeviceContext[],
     src: DeviceBuffer[DType.bfloat16],
@@ -287,16 +176,11 @@ def gpu_sparse_buffer(
         grid_dim=(groups + 31) // 32,
         block_dim=32,
     )
-    ctx.enqueue_function[_sparse](
-        src.unsafe_ptr(),
-        lut.unsafe_ptr(),
-        output.unsafe_ptr(),
-        Int32(rows),
-        Int32(heads),
-        Int32(queries),
-        Int32(keep),
-        grid_dim=(((rows + 15) // 16) * heads + 3) // 4,
-        block_dim=128,
+    ctx.enqueue_function[attention_tile[128, DType.bfloat16, True]](
+        src.unsafe_ptr(), src.unsafe_ptr(), output.unsafe_ptr(), lut.unsafe_ptr(),
+        Int32(rows), Int32(heads), Int32(3 * width), Int32(0), Int32(3 * width),
+        Int32(width), Int32(2 * width), Float32(0.12751743082459868),
+        Int32(queries), Int32(keep), grid_dim=rows * heads, block_dim=128,
     )
     return output^
 
