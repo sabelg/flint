@@ -216,11 +216,12 @@ jobs:
         run: |
           mkdir -p build/release-bin
           export FLINT_NO_BUILD_STAMP_MOJO=1
-          pixi run mojo build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio
+          # The hosted M1 VM cannot auto-detect a Metal compilation target.
+          pixi run mojo build --target-accelerator apple-m1 examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio
           FLINT_HEADLESS=1 ./build/release-bin/flint-studio --headless-smoke
-          pixi run mojo build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
+          pixi run mojo build --target-accelerator apple-m1 tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
           # Verify ARM64 macOS Pure-Mojo Wasm 2.0 W^X JIT suite (-O3 --Werror)
-          pixi run mojo build tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
+          pixi run mojo build --target-accelerator apple-m1 tests/test_flint_v6_wasm_jit.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/flint-v6-wasm-jit-macos
           ./build/flint-v6-wasm-jit-macos
 
       - name: Sign & optionally notarize macOS SDK binaries (Developer ID)
