@@ -326,19 +326,6 @@ struct LogindSession(Movable):
         self.released_devices = 0
         self.last_error = ""
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.serial = existing.serial
-        self.controlled = existing.controlled
-        self.incoming = existing.incoming^
-        self.pending_fds = existing.pending_fds^
-        self.pending_events = existing.pending_events^
-        self.pause_complete_sent = existing.pause_complete_sent
-        self.released_devices = existing.released_devices
-        self.last_error = existing.last_error^
-        existing.fd = -1
-        existing.controlled = False
-
     def __deinit__(deinit self):
         self.close()
 
@@ -387,7 +374,7 @@ struct LogindSession(Movable):
         return String(unsafe_from_utf8=line)
 
     def receive(mut self) -> Bool:
-        """recvmsg once: bytes join `incoming`, passed descriptors join `pending_fds`."""
+        """`recvmsg` once: bytes join `incoming`, passed descriptors join `pending_fds`."""
         var buffer = List[UInt8](length=4096, fill=0)
         var iov = List[UInt8](length=16, fill=0)
         var control = List[UInt8](length=256, fill=0)

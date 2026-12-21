@@ -2313,7 +2313,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var blend_img_bound_view: Int
     var nrc_desc_pool: Int
     var nrc_desc_sets: List[Int]
-    var nrc_max_ctx: Optional[DeviceContext]
+    var nrc_max_ctx: Optional[DeviceContext[]]
     var nrc_queries_buf: Optional[SharedGpuBuffer]
     var nrc_train_buf: Optional[SharedGpuBuffer]
     var nrc_radiance_buf: Optional[SharedGpuBuffer]
@@ -16646,7 +16646,7 @@ struct FlintAaaVulkanRenderer(Movable):
         )
         self.caustics_rt_frames_executed += 1
 
-    def attach_max_context(mut self, ctx: DeviceContext):
+    def attach_max_context(mut self, ctx: DeviceContext[]):
         """Attach an existing persistent MAX GPU `DeviceContext` for zero-copy TC-NRC execution."""
         self.nrc_max_ctx = ctx
         if self.nrc_cache:
@@ -19962,9 +19962,10 @@ struct FlintAaaVulkanRenderer(Movable):
             enable_ml_image_post=want_ml_post_live,
         )
 
+        var frame_context = _RgFrameExecCtx(Int(Pointer(to=self)), Int(Pointer(to=prof_pairs)))
         var state_ptr = self.rg_frame_state.unsafe_ptr()
         ref ctx = state_ptr[]
-        ctx = _RgFrameExecCtx(Int(Pointer(to=self)), Int(Pointer(to=prof_pairs)))
+        ctx = frame_context^
         ctx.cur_slot = cur_slot
         ctx.vis_slot = vis_slot
         ctx.cmd_b = cur_slot
@@ -20622,15 +20623,15 @@ struct FlintAaaVulkanRenderer(Movable):
                                 zid = self.gpu_profiler_zone_ids[zname]
                             except:
                                 zid = ZONE_GPU_RASTER
-                        elif pp[0].find("Bloom") >= 0:
+                        elif pp[0].find("Bloom").or_else(-1) >= 0:
                             zid = ZONE_GPU_BLOOM
-                        elif pp[0].find("Particle") >= 0 or pp[0].find("Vfx") >= 0 or pp[0].find("3DGS") >= 0:
+                        elif pp[0].find("Particle").or_else(-1) >= 0 or pp[0].find("Vfx").or_else(-1) >= 0 or pp[0].find("3DGS").or_else(-1) >= 0:
                             zid = ZONE_GPU_PARTICLES
-                        elif pp[0].find("TSR") >= 0 or pp[0].find("FXAA") >= 0 or pp[0].find("ReBLUR") >= 0 or pp[0].find("SVGF") >= 0:
+                        elif pp[0].find("TSR").or_else(-1) >= 0 or pp[0].find("FXAA").or_else(-1) >= 0 or pp[0].find("ReBLUR").or_else(-1) >= 0 or pp[0].find("SVGF").or_else(-1) >= 0:
                             zid = ZONE_GPU_SMOOTH
-                        elif pp[0].find("Sky") >= 0 or pp[0].find("Atmosphere") >= 0 or pp[0].find("Froxel") >= 0 or pp[0].find("Cloud") >= 0:
+                        elif pp[0].find("Sky").or_else(-1) >= 0 or pp[0].find("Atmosphere").or_else(-1) >= 0 or pp[0].find("Froxel").or_else(-1) >= 0 or pp[0].find("Cloud").or_else(-1) >= 0:
                             zid = ZONE_GPU_BACKDROP
-                        elif pp[0].find("Tonemap") >= 0 or pp[0].find("Display") >= 0 or pp[0].find("UI") >= 0 or pp[0].find("OIT") >= 0:
+                        elif pp[0].find("Tonemap").or_else(-1) >= 0 or pp[0].find("Display").or_else(-1) >= 0 or pp[0].find("UI").or_else(-1) >= 0 or pp[0].find("OIT").or_else(-1) >= 0:
                             zid = ZONE_GPU_COMPOSE
                         self.gpu_profiler.record_gpu_ns(
                             zid, eff_frame_idx, start_ns, end_ns, cpu_ref_t, base_gpu_ns
@@ -21074,7 +21075,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.vsm.invalidate_all()
 
     def free_mesh(mut self, mesh_id: Int) -> Bool:
-        """v5 compatibility alias for `remove_mesh`."""
+        """`v5` compatibility alias for `remove_mesh`."""
         return self.remove_mesh(mesh_id)
 
     def remove_mesh(mut self, mesh_id: Int) -> Bool:
@@ -21878,7 +21879,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 clear_u2=bitcast[DType.uint32](bg.z), clear_u3=bitcast[DType.uint32](Float32(1)), depth_store=False)
             self.vk.set_viewport_and_scissor(cmd, 0, 0, w, h)
             if self.solid_background.x < 0:
-                self.push_scratch[13] = UInt32.MAX
+                self.push_scratch[13] = UInt32.max
                 self.vk.bind_graphics_pipeline(cmd, self.pipe_camera_raster, self.pipe_layout, self.desc_set, self.push_scratch)
                 self.vk.draw(cmd, 3)
             var previous_mat = -1

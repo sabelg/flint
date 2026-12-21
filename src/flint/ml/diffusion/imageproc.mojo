@@ -83,7 +83,7 @@ def resize_bicubic_aa(x: List[Float32], h: Int, w: Int, c: Int, oh: Int, ow: Int
 
 
 def center_crop(x: List[Float32], h: Int, w: Int, c: Int, oh: Int, ow: Int) -> List[Float32]:
-    """torchvision-style centre crop (top = round((h - oh) / 2))."""
+    """`torchvision-style` centre crop (top = round((h - oh) / 2))."""
     var top = Int((Float64(h - oh) / 2.0) + 0.5)
     var left = Int((Float64(w - ow) / 2.0) + 0.5)
     var out = List[Float32](length=oh * ow * c, fill=0.0)

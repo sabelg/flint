@@ -441,9 +441,9 @@ def probe_stream_region(
     var bits = 0
     var align = 0
     var chunk = List[UInt8](length=40, fill=0)
-    var guard = 0
-    while off + 8 <= size and guard < 256:
-        guard += 1
+    var iteration_guard = 0
+    while off + 8 <= size and iteration_guard < 256:
+        iteration_guard += 1
         if _pread_fd(fd, Int(chunk.unsafe_ptr()), 8, start + off) < 8:
             break
         var csize = _le32(chunk, 4)
@@ -658,11 +658,11 @@ struct AudioStreamPool(Movable):
         stream_store(self.ctrl_addr, ch, _SC_CHANNELS, Int64(info.channels))
         stream_store(self.ctrl_addr, ch, _SC_RING_CH, Int64(rch))
         # Synchronous prefill so the first quantum never underruns.
-        var guard = 0
-        while guard < 8 and Int(stream_load(self.ctrl_addr, ch, _SC_WRITE)) < first + STREAM_PREFILL_FRAMES:
+        var iteration_guard = 0
+        while iteration_guard < 8 and Int(stream_load(self.ctrl_addr, ch, _SC_WRITE)) < first + STREAM_PREFILL_FRAMES:
             if not self._service_channel(ch):
                 break
-            guard += 1
+            iteration_guard += 1
         stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_ARMED)
         return ch
 

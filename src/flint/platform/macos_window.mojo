@@ -190,7 +190,7 @@ def _cocoa_parse_hex_addr(ptr: Int) -> Int:
     var acc = 0
     var i = 0
     while i < 32:
-        var b = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + i)[unsafe_offset=0])
+        var b = Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr + i)[unsafe_offset=0])
         if b == 0:
             break
         var d: Int
@@ -265,7 +265,7 @@ def _cocoa_del_should_close(self_obj: UInt64, sel: UInt64, sender: UInt64) abi("
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 0)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(1))
     return 0  # Let CocoaWindow.shutdown() close deterministically
 
@@ -276,7 +276,7 @@ def _cocoa_del_did_resize(self_obj: UInt64, sel: UInt64, note: UInt64) abi("C"):
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 8)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(1))
 
 
@@ -286,7 +286,7 @@ def _cocoa_del_did_become_key(self_obj: UInt64, sel: UInt64, note: UInt64) abi("
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 4)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(1))
 
 
@@ -296,7 +296,7 @@ def _cocoa_del_did_resign_key(self_obj: UInt64, sel: UInt64, note: UInt64) abi("
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 4)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(0))
 
 
@@ -306,7 +306,7 @@ def _cocoa_del_did_miniaturize(self_obj: UInt64, sel: UInt64, note: UInt64) abi(
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 12)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(1))
 
 
@@ -316,7 +316,7 @@ def _cocoa_del_did_deminiaturize(self_obj: UInt64, sel: UInt64, note: UInt64) ab
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 12)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(0))
 
 
@@ -326,7 +326,7 @@ def _cocoa_del_change_backing(self_obj: UInt64, sel: UInt64, note: UInt64) abi("
     var st = _cocoa_delegate_state_from_self(self_obj)
     if st != 0:
         Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 16)[unsafe_offset=0].store[
-            ordering=Ordering.RELEASE
+            ordering=Ordering.release
         ](Int32(1))
 
 
@@ -342,9 +342,9 @@ def _cocoa_del_perform_drag_operation(self_obj: UInt64, sel: UInt64, sender: UIn
     comptime if CompilationTarget.is_macos():
         var st = _cocoa_delegate_state_from_self(self_obj)
         if st != 0 and sender != 0:
-            var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + 32)[unsafe_offset=0]
-            var sel_retain = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + 40)[unsafe_offset=0]
-            var sel_release = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + 48)[unsafe_offset=0]
+            var fn_msg = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + 32)[unsafe_offset=0]
+            var sel_retain = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + 40)[unsafe_offset=0]
+            var sel_release = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + 48)[unsafe_offset=0]
             if fn_msg == 0 or sel_retain == 0:
                 return UInt8(0)
             comptime Msg0Fn = def(UInt64, UInt64) thin abi("C") -> UInt64
@@ -360,7 +360,7 @@ def _cocoa_del_perform_drag_operation(self_obj: UInt64, sel: UInt64, sender: UIn
                 return UInt8(0)
             sender_slot[unsafe_offset=0] = retained
             Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + 20)[unsafe_offset=0].store[
-                ordering=Ordering.RELEASE
+                ordering=Ordering.release
             ](Int32(1))
             return UInt8(1)
     else:
@@ -464,7 +464,7 @@ def macos_utf16_range_to_scalar(utf8: String, loc_u16: UInt64, len_u16: UInt64) 
     return (start_cp, max(0, end_cp - start_cp))
 
 
-def _utf8_safe_trunc_len_ptr(buf: Pointer[UInt8, origin=ImmutAnyOrigin], n: Int) -> Int:
+def _utf8_safe_trunc_len_ptr(buf: Pointer[UInt8, origin=ImmAnyOrigin], n: Int) -> Int:
     """Backs up `n` past any incomplete trailing UTF-8 multibyte sequence so truncation never splits a codepoint."""
     if n <= 0:
         return 0
@@ -496,7 +496,7 @@ def macos_utf8_truncate_len(utf8: String, max_bytes: Int) -> Int:
     var n = min(max(0, max_bytes), len(b))
     if n <= 0:
         return 0
-    var raw = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(b.unsafe_ptr()))
+    var raw = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=Int(b.unsafe_ptr()))
     var safe_n = _utf8_safe_trunc_len_ptr(raw, n)
     _ = len(b)
     return safe_n
@@ -510,7 +510,7 @@ def _cocoa_ime_write_utf8_buf(st: Int, buf_off: Int, len_off: Int, utf8: String)
     var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=st + buf_off)
     for i in range(n):
         dst[unsafe_offset=i] = b[i]
-    n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off), n)
+    n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=st + buf_off), n)
     dst[unsafe_offset=n] = UInt8(0)
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
     return n
@@ -519,11 +519,11 @@ def _cocoa_ime_write_utf8_buf(st: Int, buf_off: Int, len_off: Int, utf8: String)
 def _cocoa_ime_read_utf8_buf(st: Int, buf_off: Int, len_off: Int) -> String:
     if st == 0:
         return String()
-    var n = Int(Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0])
+    var n = Int(Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0])
     if n <= 0:
         return String()
     n = min(_IME_BUF_CAP - 1, n)
-    var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off)
+    var src = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=st + buf_off)
     var out = List[UInt8](capacity=n)
     for i in range(n):
         out.append(src[unsafe_offset=i])
@@ -537,8 +537,8 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
             Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
         return 0
     comptime if CompilationTarget.is_macos():
-        var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
-        var fn_sel = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
+        var fn_msg = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
+        var fn_sel = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
         if fn_msg == 0 or fn_sel == 0:
             return 0
         comptime SelFn = def(Int) thin abi("C") -> UInt64
@@ -565,7 +565,7 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
         if cstr_addr == 0:
             Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(0)
             return 0
-        var src = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+        var src = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=cstr_addr)
         var dst = Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=st + buf_off)
         var n = 0
         while n < _IME_BUF_CAP - 1:
@@ -574,7 +574,7 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
                 break
             dst[unsafe_offset=n] = b
             n += 1
-        n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=st + buf_off), n)
+        n = _utf8_safe_trunc_len_ptr(Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=st + buf_off), n)
         dst[unsafe_offset=n] = UInt8(0)
         Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + len_off)[unsafe_offset=0] = Int32(n)
         return n
@@ -585,32 +585,32 @@ def _cocoa_ime_extract_nsstring_to_buf(st: Int, ns_obj: UInt64, buf_off: Int, le
 def macos_ime_state_has_marked(st: Int) -> Bool:
     if st == 0:
         return False
-    return Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] != Int32(0)
+    return Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_HAS_MARKED)[unsafe_offset=0] != Int32(0)
 
 
 def macos_ime_state_marked_range(st: Int) -> CocoaRange:
     if st == 0 or not macos_ime_state_has_marked(st):
         return CocoaRange(NS_NOT_FOUND, 0)
-    var loc = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0]
-    var ln = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0]
+    var loc = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LOC)[unsafe_offset=0]
+    var ln = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0]
     return CocoaRange(loc, ln)
 
 
 def macos_ime_state_selected_range(st: Int) -> CocoaRange:
     if st == 0:
         return CocoaRange(0, 0)
-    var loc = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0]
-    var ln = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0]
+    var loc = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0]
+    var ln = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0]
     return CocoaRange(loc, ln)
 
 
 def macos_ime_state_first_rect(st: Int) -> CocoaRect:
     if st == 0:
         return CocoaRect()
-    var x = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_X)[unsafe_offset=0]
-    var y = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_Y)[unsafe_offset=0]
-    var w = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_W)[unsafe_offset=0]
-    var h = Pointer[Float64, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_H)[unsafe_offset=0]
+    var x = Pointer[Float64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_X)[unsafe_offset=0]
+    var y = Pointer[Float64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_Y)[unsafe_offset=0]
+    var w = Pointer[Float64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_W)[unsafe_offset=0]
+    var h = Pointer[Float64, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_CARET_H)[unsafe_offset=0]
     return CocoaRect(x, y, w, h)
 
 
@@ -627,7 +627,7 @@ def macos_ime_state_write_marked(st: Int, utf8: String, cursor_u16: Int, sel_len
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = UInt64(max(0, cursor_u16))
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = UInt64(max(0, sel_len_u16))
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(1))
 
 
@@ -641,7 +641,7 @@ def macos_ime_state_write_insert(st: Int, utf8: String):
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(1))
 
 
@@ -654,7 +654,7 @@ def macos_ime_state_write_unmark(st: Int):
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_UNMARK_DIRTY)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(1))
 
 
@@ -720,7 +720,7 @@ def _cocoa_ime_set_marked_text(
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LOC)[unsafe_offset=0] = sel_range.location
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_SEL_LEN)[unsafe_offset=0] = sel_range.length
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(1))
 
 
@@ -736,7 +736,7 @@ def _cocoa_ime_insert_text(self_obj: UInt64, sel: UInt64, a_string: UInt64, repl
     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_LEN)[unsafe_offset=0] = UInt64(0)
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_UTF8_LEN)[unsafe_offset=0] = Int32(0)
     Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)[unsafe_offset=0].store[
-        ordering=Ordering.RELEASE
+        ordering=Ordering.release
     ](Int32(1))
 
 
@@ -751,9 +751,9 @@ def _cocoa_ime_valid_attributes(self_obj: UInt64, sel: UInt64) abi("C") -> UInt6
         var st = _cocoa_ime_state_from_self(self_obj)
         if st == 0:
             return 0
-        var fn_cls = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_GET_CLS)[unsafe_offset=0]
-        var fn_sel = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
-        var fn_msg = Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
+        var fn_cls = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_GET_CLS)[unsafe_offset=0]
+        var fn_sel = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_SEL_REG)[unsafe_offset=0]
+        var fn_msg = Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=st + _IME_OFF_FN_MSG_SEND)[unsafe_offset=0]
         if fn_cls == 0 or fn_sel == 0 or fn_msg == 0:
             return 0
         comptime ClsFn = def(Int) thin abi("C") -> UInt64
@@ -1214,45 +1214,6 @@ struct AppleGameControllerHub(Movable):
         self.player_release_count = 0
         self._owns_dl_handles = False
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.objc_lib = existing.objc_lib
-        self.gc_lib = existing.gc_lib
-        self.ch_lib = existing.ch_lib
-        self.fn_get_class = existing.fn_get_class
-        self.fn_sel_reg = existing.fn_sel_reg
-        self.fn_msg_send = existing.fn_msg_send
-        self.initialized = existing.initialized
-        self.connected_count = existing.connected_count
-        self.slot_connected = existing.slot_connected
-        self.slot_vendor_ids = existing.slot_vendor_ids
-        self.slot_product_names = existing.slot_product_names^
-        self.slot_player_indices = existing.slot_player_indices
-        self.rumble_low = existing.rumble_low
-        self.rumble_high = existing.rumble_high
-        self.rumble_duration_ms = existing.rumble_duration_ms
-        self.rumble_dispatch_count = existing.rumble_dispatch_count
-        self.slot_engines = existing.slot_engines
-        self.haptic_engines_left = existing.haptic_engines_left
-        self.haptic_engines_right = existing.haptic_engines_right
-        self.haptic_players_left = existing.haptic_players_left
-        self.haptic_players_right = existing.haptic_players_right
-        self.slot_engine_active = existing.slot_engine_active
-        self.slot_rumble_dispatch_count = existing.slot_rumble_dispatch_count
-        self.slot_engine_teardown_count = existing.slot_engine_teardown_count
-        self.player_release_count = existing.player_release_count
-        self._owns_dl_handles = existing._owns_dl_handles
-        existing.objc_lib = 0
-        existing.gc_lib = 0
-        existing.ch_lib = 0
-        existing.initialized = False
-        existing._owns_dl_handles = False
-        existing.slot_engines = Array[UInt64, MAX_PADS](fill=UInt64(0))
-        existing.haptic_engines_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
-        existing.haptic_engines_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
-        existing.haptic_players_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
-        existing.haptic_players_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
-        existing.slot_engine_active = Array[Bool, MAX_PADS](fill=False)
-
     def __deinit__(deinit self):
         self.shutdown()
 
@@ -1374,7 +1335,7 @@ struct AppleGameControllerHub(Movable):
         if ptr == 0:
             return String()
         var bytes = List[UInt8]()
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr)
         for i in range(512):
             var b = p[unsafe_offset=i]
             if b == 0:
@@ -1894,91 +1855,6 @@ struct CocoaWindow(WindowBackend):
         self.ns_view_ime_registered = False
         self.cursor_shape = 1
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.ns_app = existing.ns_app
-        self.ns_window = existing.ns_window
-        self.ns_view = existing.ns_view
-        self.ca_metal_layer = existing.ca_metal_layer
-        self.width = existing.width
-        self.height = existing.height
-        self.backing_scale = existing.backing_scale
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.window_title = existing.window_title^
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_owned = existing.clipboard_owned
-        self.gpu_swapchain = existing.gpu_swapchain
-        self.objc_lib = existing.objc_lib
-        self.appkit_lib = existing.appkit_lib
-        self.quartz_lib = existing.quartz_lib
-        self.coregraphics_lib = existing.coregraphics_lib
-        self.corefoundation_lib = existing.corefoundation_lib
-        self.fn_get_class = existing.fn_get_class
-        self.fn_sel_reg = existing.fn_sel_reg
-        self.fn_msg_send = existing.fn_msg_send
-        self.fn_msg_send_stret = existing.fn_msg_send_stret
-        self.fn_cf_data_create = existing.fn_cf_data_create
-        self.fn_cf_release = existing.fn_cf_release
-        self.fn_cg_prov_create = existing.fn_cg_prov_create
-        self.fn_cg_colorspace_rgb = existing.fn_cg_colorspace_rgb
-        self.fn_cg_image_create = existing.fn_cg_image_create
-        self.fn_cg_prov_release = existing.fn_cg_prov_release
-        self.fn_cg_colorspace_release = existing.fn_cg_colorspace_release
-        self.fn_cg_image_release = existing.fn_cg_image_release
-        self.pending_text_utf8 = existing.pending_text_utf8^
-        self.pending_dropped_files = existing.pending_dropped_files^
-        self.active_flag = existing.active_flag
-        self.ns_delegate = existing.ns_delegate
-        self.delegate_state_ptr = existing.delegate_state_ptr
-        self.miniaturized = existing.miniaturized
-        self.metal_contents_scale = existing.metal_contents_scale
-        self.metal_drawable_width = existing.metal_drawable_width
-        self.metal_drawable_height = existing.metal_drawable_height
-        self.metal_sync_count = existing.metal_sync_count
-        self.lifecycle_queue = existing.lifecycle_queue^
-        self.vkb_visible = existing.vkb_visible
-        self.safe_insets = existing.safe_insets
-        self.thermal_state = existing.thermal_state
-        self.last_frame_time_s = existing.last_frame_time_s
-        self.game_controllers = existing.game_controllers^
-        self.ime_active = existing.ime_active
-        self.ime_caret_rect = existing.ime_caret_rect
-        self.ime_marked_text = existing.ime_marked_text^
-        self.ime_marked_cursor = existing.ime_marked_cursor
-        self.ime_marked_sel_len = existing.ime_marked_sel_len
-        self.ime_state_ptr = existing.ime_state_ptr
-        self.ns_view_ime_registered = existing.ns_view_ime_registered
-        self.cursor_shape = existing.cursor_shape
-        existing.ns_app = 0
-        existing.ns_window = 0
-        existing.ns_view = 0
-        existing.ca_metal_layer = 0
-        existing.gpu_swapchain = 0
-        existing.objc_lib = 0
-        existing.appkit_lib = 0
-        existing.quartz_lib = 0
-        existing.coregraphics_lib = 0
-        existing.corefoundation_lib = 0
-        existing.fn_get_class = 0
-        existing.fn_sel_reg = 0
-        existing.fn_msg_send = 0
-        existing.fn_msg_send_stret = 0
-        existing.fn_cf_data_create = 0
-        existing.fn_cf_release = 0
-        existing.fn_cg_prov_create = 0
-        existing.fn_cg_colorspace_rgb = 0
-        existing.fn_cg_image_create = 0
-        existing.fn_cg_prov_release = 0
-        existing.fn_cg_colorspace_release = 0
-        existing.fn_cg_image_release = 0
-        existing.active_flag = False
-        existing.ns_delegate = 0
-        existing.delegate_state_ptr = 0
-        existing.ime_state_ptr = 0
-        existing.ns_view_ime_registered = False
-
     def __deinit__(deinit self):
         self.shutdown()
 
@@ -2071,7 +1947,7 @@ struct CocoaWindow(WindowBackend):
         if ptr == 0:
             return String()
         var bytes = List[UInt8]()
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr)
         var i = 0
         while True:
             var b = p[unsafe_offset=i]
@@ -2227,10 +2103,10 @@ struct CocoaWindow(WindowBackend):
             if self.delegate_state_ptr == 0:
                 return
             Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 4)[unsafe_offset=0].store[
-                ordering=Ordering.RELEASE
+                ordering=Ordering.release
             ](Int32(-1))
             Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 12)[unsafe_offset=0].store[
-                ordering=Ordering.RELEASE
+                ordering=Ordering.release
             ](Int32(-1))
             # Cache `objc_msgSend` and `retain`/`release` selectors for safe callback object retention
             Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 32)[unsafe_offset=0] = self.fn_msg_send
@@ -2608,22 +2484,22 @@ struct CocoaWindow(WindowBackend):
             return False
         var handled = False
         var marked_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_MARKED_DIRTY)
-        if marked_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
-            marked_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+        if marked_p[unsafe_offset=0].load[ordering=Ordering.acquire]() != Int32(0):
+            marked_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
             var mtxt = _cocoa_ime_read_utf8_buf(st, _IME_OFF_MARKED_BUF, _IME_OFF_MARKED_UTF8_LEN)
             var sel_r = macos_ime_state_selected_range(st)
             var scalar_sel = macos_utf16_range_to_scalar(mtxt, sel_r.location, sel_r.length)
             self.apply_marked_text(mtxt, scalar_sel[0], scalar_sel[1], input)
             handled = True
         var ins_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_INSERT_DIRTY)
-        if ins_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
-            ins_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+        if ins_p[unsafe_offset=0].load[ordering=Ordering.acquire]() != Int32(0):
+            ins_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
             var itxt = _cocoa_ime_read_utf8_buf(st, _IME_OFF_INSERT_BUF, _IME_OFF_INSERT_UTF8_LEN)
             self.apply_insert_text(itxt, input)
             handled = True
         var unm_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=st + _IME_OFF_UNMARK_DIRTY)
-        if unm_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != Int32(0):
-            unm_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+        if unm_p[unsafe_offset=0].load[ordering=Ordering.acquire]() != Int32(0):
+            unm_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
             self.unmark_text(input)
             handled = True
         return handled
@@ -2808,39 +2684,39 @@ struct CocoaWindow(WindowBackend):
             # Drain NSWindowDelegate atomic callbacks (resize, focus, miniaturize, close, backing scale)
             if self.delegate_state_ptr != 0:
                 var close_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 0)
-                var close_v = close_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var close_v = close_p[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if close_v != 0:
-                    close_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    close_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
                     self.handle_delegate_event(MACOS_DELEGATE_WILL_CLOSE)
                 var focus_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 4)
-                var focus_v = focus_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var focus_v = focus_p[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if focus_v == 1:
-                    focus_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    focus_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(-1))
                     self.handle_delegate_event(MACOS_DELEGATE_DID_BECOME_KEY)
                 elif focus_v == 0:
-                    focus_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    focus_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(-1))
                     self.handle_delegate_event(MACOS_DELEGATE_DID_RESIGN_KEY)
                 var resize_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 8)
-                var resize_v = resize_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var resize_v = resize_p[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if resize_v != 0:
-                    resize_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    resize_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
                     self.handle_delegate_event(MACOS_DELEGATE_DID_RESIZE, self.width, self.height)
                 var mini_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 12)
-                var mini_v = mini_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var mini_v = mini_p[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if mini_v == 1:
-                    mini_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    mini_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(-1))
                     self.handle_delegate_event(MACOS_DELEGATE_DID_MINIATURIZE)
                 elif mini_v == 0:
-                    mini_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(-1))
+                    mini_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(-1))
                     self.handle_delegate_event(MACOS_DELEGATE_DID_DEMINIATURIZE)
                 var backing_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 16)
-                var backing_v = backing_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                var backing_v = backing_p[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if backing_v != 0:
-                    backing_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                    backing_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
                     self.handle_delegate_event(MACOS_DELEGATE_CHANGE_BACKING, self.width, self.height, self.backing_scale)
                 var drop_p = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 20)
-                if drop_p[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != 0:
-                    drop_p[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(0))
+                if drop_p[unsafe_offset=0].load[ordering=Ordering.acquire]() != 0:
+                    drop_p[unsafe_offset=0].store[ordering=Ordering.release](Int32(0))
                     var drag_sender = Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 24)[unsafe_offset=0]
                     Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=self.delegate_state_ptr + 24)[unsafe_offset=0] = 0
                     if drag_sender != 0:

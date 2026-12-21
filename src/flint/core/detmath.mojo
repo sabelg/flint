@@ -216,7 +216,7 @@ def hash_canonical_f64_slice(vals: List[Float64], seed: UInt64 = 0xCBF29CE484222
 
 
 def scale_by_pow2(x: Float32, n: Int) -> Float32:
-    """x * 2^n with exact powers of two (ldexp). At most three steps, so a
+    """`x` * 2^n with exact powers of two (ldexp). At most three steps, so a
     result that underflows rounds the same way everywhere."""
     var value = x
     var e = n
@@ -1145,7 +1145,7 @@ def det_log(x: Float32) -> Float32:
 
 
 def det_pow(x: Float32, y: Float32) -> Float32:
-    """x^y as exp(y log |x|), with C's rules for zeros, ones and negative bases
+    """`x`^y as exp(y log |x|), with C's rules for zeros, ones and negative bases
     (an integer power keeps the sign; a fractional power of a negative is NaN)."""
     if y == 0 or x == 1:
         return Float32(1)

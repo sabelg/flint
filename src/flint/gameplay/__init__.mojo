@@ -52,6 +52,7 @@ from flint.gameplay.dialogue_quest import (
     DialogueRunner,
     DialogueRunnerComponent,
 )
+from flint.app.flow import SAVE_BLOB_TAG, SAVE_BLOB_VERSION
 from flint.gameplay.inventory_save import (
     EQUIP_SLOT_NONE,
     EQUIP_SLOT_WEAPON,
@@ -59,8 +60,6 @@ from flint.gameplay.inventory_save import (
     EQUIP_SLOT_ARMOR,
     EQUIP_SLOT_ACCESSORY,
     EQUIP_SLOT_COUNT,
-    SAVE_BLOB_TAG,
-    SAVE_BLOB_VERSION,
     ItemDef,
     ItemCatalog,
     InventoryItemEntry,

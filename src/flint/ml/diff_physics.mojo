@@ -785,7 +785,7 @@ comptime _SHAC_RED_BLK: Int = 128
 def _shac_warp_sum_128(tid: Int, var val: Float32) -> Float32:
     """Warp-shuffle (`shuffle_down`) + shared-memory block sum across 128 threads."""
     comptime if is_nvidia_gpu():
-        var sh = stack_allocation[4, Float32, address_space=AddressSpace.SHARED]()
+        var sh = stack_allocation[4, Float32, address_space=AddressSpace.shared]()
         var lane = tid & 31
         var wid = tid >> 5
         comptime for step in range(5):
@@ -800,7 +800,7 @@ def _shac_warp_sum_128(tid: Int, var val: Float32) -> Float32:
                 bsum += shuffle_down(bsum, UInt32(16 >> step))
         return bsum
     else:
-        var sh = stack_allocation[_SHAC_RED_BLK, Float32, address_space=AddressSpace.SHARED]()
+        var sh = stack_allocation[_SHAC_RED_BLK, Float32, address_space=AddressSpace.shared]()
         sh[unsafe_offset=tid] = val
         barrier()
         var s = _SHAC_RED_BLK // 2
@@ -1015,7 +1015,7 @@ struct GpuShacTrainer(Movable):
             th.append(u * Float32(0.18))
         return th^
 
-    def train_gpu(self, mut ctx: DeviceContext, steps: Int = 55, lr: Float32 = 0.04) raises -> ShacTrainResult:
+    def train_gpu(self, mut ctx: DeviceContext[], steps: Int = 55, lr: Float32 = 0.04) raises -> ShacTrainResult:
         var res = ShacTrainResult()
         var init_s = self._build_initial_states()
         var init_th = self._init_policy()
@@ -1233,7 +1233,7 @@ struct GpuShacTrainer(Movable):
 
     def train_featherstone_gpu(
         self,
-        mut ctx: DeviceContext,
+        mut ctx: DeviceContext[],
         mut world: GpuFeatherstoneBatchedWorld,
         target_q: List[Float32] = List[Float32](),
         steps: Int = 30,
@@ -1624,7 +1624,7 @@ struct SysIdResult(Copyable, Movable):
 
 
 def fit_physics_from_trajectory_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     init_state: DiffPhysState,
     obs_traj: List[Float32],  # [H * 6] (px,py,pz, vx,vy,vz)
     act_traj: List[Float32],  # [H * 2] (a0,a1)
@@ -2273,7 +2273,7 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
 
 
 def fit_physics_from_trajectory_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut world: GpuFeatherstoneBatchedWorld,
     obs_traj: List[Float32],
     act_traj: List[Float32],
@@ -5446,7 +5446,7 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
 
 
 def verify_fs_shac_gpu_adjoint_fd(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut world: GpuFeatherstoneBatchedWorld,
     horizon: Int = 6,
     checkpoint_stride: Int = 3,

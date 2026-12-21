@@ -457,7 +457,7 @@ struct Profiler(Copyable, Movable):
             slot = OVERFLOW_RING_SLOT
             tls_bind_profiler_ring(self.address, slot)
             return slot
-        self.ring_word(slot, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(thread))
+        self.ring_word(slot, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(thread))
         tls_bind_profiler_ring(self.address, slot)
         return slot
 
@@ -466,8 +466,8 @@ struct Profiler(Copyable, Movable):
         """Wait-free single-producer ring append: zero CAS, zero cross-core contention."""
         var head_w = self.ring_word(ring_slot, RING_HEAD_OFF)
         var tail_w = self.ring_word(ring_slot, RING_TAIL_OFF)
-        var pos = head_w[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
-        var tail = tail_w[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var pos = head_w[unsafe_offset=0].load[ordering=Ordering.relaxed]()
+        var tail = tail_w[unsafe_offset=0].load[ordering=Ordering.acquire]()
         if Int(pos - tail) >= PER_THREAD_RING_CAP:
             _ = self.word(DROPPED_WORD)[unsafe_offset=0].fetch_add(1)
             return
@@ -476,8 +476,8 @@ struct Profiler(Copyable, Movable):
         self.ring_cell(ring_slot, Int(pos), EVENT_THREAD)[unsafe_offset=0] = thread
         Pointer[Atomic[Int64], origin=MutAnyOrigin](
             unsafe_from_address=Int(self.ring_cell(ring_slot, Int(pos), EVENT_ZONE))
-        )[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(zone + 1))
-        head_w[unsafe_offset=0].store[ordering=Ordering.RELEASE](pos + 1)
+        )[unsafe_offset=0].store[ordering=Ordering.release](Int64(zone + 1))
+        head_w[unsafe_offset=0].store[ordering=Ordering.release](pos + 1)
 
     @always_inline
     def _publish_locked_ring(
@@ -494,12 +494,12 @@ struct Profiler(Copyable, Movable):
         while True:
             var exp = Int64(0)
             if lck[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.ACQUIRE
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.acquire
             ](exp, Int64(1)):
                 break
             _prof_yield_thread()
         self._publish_to_ring(ring_slot, zone, started, ended, thread)
-        lck[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(0))
+        lck[unsafe_offset=0].store[ordering=Ordering.release](Int64(0))
 
     @always_inline
     def _publish_cpu_ring(self, ring_slot: Int, zone: Int, started: UInt64, ended: UInt64, thread: UInt64):
@@ -650,36 +650,36 @@ def _async_trace_writer_thread(state_addr: Int) abi("C") -> Int:
     var slot_lens = Pointer[Int64, MutAnyOrigin](unsafe_from_address=state_addr + _ASYNC_META_WORDS * 8)
     var data_base = state_addr + _ASYNC_DATA_OFF_BYTES
     while True:
-        var tail = words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.RELAXED]()
-        var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.ACQUIRE]()
+        var tail = words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+        var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
         if tail < head:
             var slot = Int(tail) & (_ASYNC_RING_SLOTS - 1)
             var nbytes = Int(slot_lens[unsafe_offset=slot])
-            var fd = Int(words[unsafe_offset=_ASYNC_W_FD].load[ordering=Ordering.ACQUIRE]())
+            var fd = Int(words[unsafe_offset=_ASYNC_W_FD].load[ordering=Ordering.acquire]())
             var src = data_base + slot * _ASYNC_SLOT_CAP
             var off = 0
             while off < nbytes and fd >= 0:
                 var rc = _prof_write_fd(fd, src + off, nbytes - off)
                 if rc <= 0:
-                    words[unsafe_offset=_ASYNC_W_FAILED].store[ordering=Ordering.RELEASE](1)
+                    words[unsafe_offset=_ASYNC_W_FAILED].store[ordering=Ordering.release](1)
                     break
                 off += rc
             _ = words[unsafe_offset=_ASYNC_W_WRITTEN_BYTES].fetch_add(Int64(off))
             _ = words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].fetch_add(1)
-            words[unsafe_offset=_ASYNC_W_TAIL].store[ordering=Ordering.RELEASE](tail + 1)
+            words[unsafe_offset=_ASYNC_W_TAIL].store[ordering=Ordering.release](tail + 1)
             continue
-        if words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.ACQUIRE]() != 0:
+        if words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.acquire]() != 0:
             if (
-                words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.RELAXED]()
-                >= words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.ACQUIRE]()
+                words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+                >= words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
             ):
                 return 0
             continue
-        var epoch = Int(words[unsafe_offset=_ASYNC_W_EPOCH].load[ordering=Ordering.ACQUIRE]())
+        var epoch = Int(words[unsafe_offset=_ASYNC_W_EPOCH].load[ordering=Ordering.acquire]())
         if (
-            words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.RELAXED]()
-            == words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.ACQUIRE]()
-            and words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.ACQUIRE]() == 0
+            words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.relaxed]()
+            == words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.acquire]()
+            and words[unsafe_offset=_ASYNC_W_STOP].load[ordering=Ordering.acquire]() == 0
         ):
             _ = os_wait_on_address(state_addr + _ASYNC_W_EPOCH * 8, UInt32(epoch & 0xFFFFFFFF))
 
@@ -784,14 +784,14 @@ struct ProfileTimeline(Movable):
     def _stop_async_writer(mut self):
         if self._async_state != 0:
             var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
-            words[unsafe_offset=_ASYNC_W_STOP].store[ordering=Ordering.RELEASE](1)
+            words[unsafe_offset=_ASYNC_W_STOP].store[ordering=Ordering.release](1)
             _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
             _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
             if self._async_thread != 0:
                 _ = os_join_thread(self._async_thread)
                 self._async_thread = 0
             self._async_flushes_done = Int(
-                words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.ACQUIRE]()
+                words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.acquire]()
             )
             _munmap_anon(self._async_state, _ASYNC_STATE_BYTES)
             self._async_state = 0
@@ -808,7 +808,7 @@ struct ProfileTimeline(Movable):
     def async_flushes_completed(self) -> Int:
         if self._async_state != 0:
             var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._async_state)
-            return Int(words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.ACQUIRE]())
+            return Int(words[unsafe_offset=_ASYNC_W_FLUSHED_CHUNKS].load[ordering=Ordering.acquire]())
         return self._async_flushes_done
 
     def zone_count(self) -> Int:
@@ -860,9 +860,9 @@ struct ProfileTimeline(Movable):
             self.raw_block = memory
             self.handle = Profiler(memory)
         var main_tid = _prof_current_tid()
-        self.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(FIRST_WORKER_RING_SLOT))
-        self.handle.ring_word(MAIN_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(main_tid))
-        self.handle.ring_word(GPU_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(GPU_THREAD_TAG))
+        self.handle.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].store[ordering=Ordering.release](Int64(FIRST_WORKER_RING_SLOT))
+        self.handle.ring_word(MAIN_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(main_tid))
+        self.handle.ring_word(GPU_RING_SLOT, RING_TID_OFF)[unsafe_offset=0].store[ordering=Ordering.release](Int64(GPU_THREAD_TAG))
         tls_bind_profiler_ring(self.handle.address, MAIN_RING_SLOT)
         self.overlay_visible = overlay
         self.lane_threads = List[UInt64](capacity=MAX_LANES)
@@ -946,27 +946,27 @@ struct ProfileTimeline(Movable):
         var profiler = self.handle.copy()
         var active_rings = min(
             MAX_RING_SLOTS,
-            Int(profiler.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()),
+            Int(profiler.word(ACTIVE_RINGS_WORD)[unsafe_offset=0].load[ordering=Ordering.acquire]()),
         )
         for ring_slot in range(active_rings):
             var tail_w = profiler.ring_word(ring_slot, RING_TAIL_OFF)
             var head_w = profiler.ring_word(ring_slot, RING_HEAD_OFF)
-            var tail = Int(tail_w[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-            var head = Int(head_w[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+            var tail = Int(tail_w[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+            var head = Int(head_w[unsafe_offset=0].load[ordering=Ordering.acquire]())
             while tail < head:
                 var published = Pointer[Atomic[Int64], origin=MutAnyOrigin](
                     unsafe_from_address=Int(profiler.ring_cell(ring_slot, tail, EVENT_ZONE))
                 )
-                var zone = Int(published[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()) - 1
+                var zone = Int(published[unsafe_offset=0].load[ordering=Ordering.acquire]()) - 1
                 if zone < 0:
                     break
                 var started = profiler.ring_cell(ring_slot, tail, EVENT_START)[unsafe_offset=0]
                 var ended = profiler.ring_cell(ring_slot, tail, EVENT_END)[unsafe_offset=0]
                 var thread = profiler.ring_cell(ring_slot, tail, EVENT_THREAD)[unsafe_offset=0]
-                published[unsafe_offset=0].store[ordering=Ordering.RELAXED](0)
+                published[unsafe_offset=0].store[ordering=Ordering.relaxed](0)
                 tail += 1
                 self.take_event(zone, started, ended, thread, frame)
-            tail_w[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(tail))
+            tail_w[unsafe_offset=0].store[ordering=Ordering.release](Int64(tail))
 
     def take_event(mut self, zone: Int, started: UInt64, ended: UInt64, thread: UInt64, frame: Int):
         self.events_total += 1
@@ -1242,7 +1242,7 @@ struct ProfileTimeline(Movable):
             var st = _mmap_anon(_ASYNC_STATE_BYTES)
             if st != 0:
                 var words = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=st)
-                words[unsafe_offset=_ASYNC_W_FD].store[ordering=Ordering.RELEASE](Int64(self.fd))
+                words[unsafe_offset=_ASYNC_W_FD].store[ordering=Ordering.release](Int64(self.fd))
                 comptime WriterFn = def(Int) thin abi("C") -> Int
                 var wfn: WriterFn = _async_trace_writer_thread
                 var entry_addr = Pointer(to=wfn).unsafe_bitcast[Int]()[unsafe_offset=0]
@@ -1441,13 +1441,13 @@ struct ProfileTimeline(Movable):
             var off = 0
             while off < self.buffer_used:
                 var chunk = min(self.buffer_used - off, _ASYNC_SLOT_CAP)
-                var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.RELAXED]()
-                while Int(head - words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.ACQUIRE]()) >= _ASYNC_RING_SLOTS:
+                var head = words[unsafe_offset=_ASYNC_W_HEAD].load[ordering=Ordering.relaxed]()
+                while Int(head - words[unsafe_offset=_ASYNC_W_TAIL].load[ordering=Ordering.acquire]()) >= _ASYNC_RING_SLOTS:
                     _prof_yield_thread()
                 var slot = Int(head) & (_ASYNC_RING_SLOTS - 1)
                 _ = external_call["memcpy", Int](data_base + slot * _ASYNC_SLOT_CAP, self.buffer + off, chunk)
                 slot_lens[unsafe_offset=slot] = Int64(chunk)
-                words[unsafe_offset=_ASYNC_W_HEAD].store[ordering=Ordering.RELEASE](head + 1)
+                words[unsafe_offset=_ASYNC_W_HEAD].store[ordering=Ordering.release](head + 1)
                 _ = words[unsafe_offset=_ASYNC_W_EPOCH].fetch_add(1)
                 _ = os_wake_address_single(self._async_state + _ASYNC_W_EPOCH * 8)
                 off += chunk

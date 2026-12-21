@@ -8,7 +8,7 @@ from flint.render.range_cull import RangeTable
 from flint.render.range_cull_gpu import GpuRangeCull
 
 
-def check(n: Int, ctx: DeviceContext, mut vk: VulkanGpu, mut tl: SharedGpuTimeline) raises:
+def check(n: Int, ctx: DeviceContext[], mut vk: VulkanGpu, mut tl: SharedGpuTimeline) raises:
     var columns = List[UInt32](length=n * 10, fill=0)
     for i in range(n):
         var x = Float32(-1 if i % 64 == 31 or i % 64 == 32 else 1)

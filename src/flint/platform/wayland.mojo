@@ -667,171 +667,6 @@ struct WaylandWindow(WindowBackend):
         self.recv_msg = List[UInt8](length=56, fill=0)
         self.recv_pkt = List[UInt8](capacity=256)
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.bridge = existing.bridge^
-        self.wants_bridge = existing.wants_bridge
-        self.width = existing.width
-        self.height = existing.height
-        self.close_requested = existing.close_requested
-        self.configured = existing.configured
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.maximized = existing.maximized
-        self.next_id = existing.next_id
-        self.registry = existing.registry
-        self.presentation = existing.presentation
-        self.feedback_ids = existing.feedback_ids^
-        self.feedback_free = existing.feedback_free^
-        self.presented_ns = existing.presented_ns^
-        self.feedback_requested = existing.feedback_requested
-        self.feedback_discarded = existing.feedback_discarded
-        self.feedback_refresh_ns = existing.feedback_refresh_ns
-        self.compositor = existing.compositor
-        self.compositor_name = existing.compositor_name
-        self.shm = existing.shm
-        self.shm_name = existing.shm_name
-        self.dmabuf = existing.dmabuf
-        self.buffer_releases = existing.buffer_releases
-        self.commits = existing.commits
-        self.viewporter = existing.viewporter
-        self.viewport = existing.viewport
-        self.viewport_width = existing.viewport_width
-        self.viewport_height = existing.viewport_height
-        self.pointer_constraints = existing.pointer_constraints
-        self.relative_manager = existing.relative_manager
-        self.relative_pointer = existing.relative_pointer
-        self.locked_pointer = existing.locked_pointer
-        self.cursor_shape_manager = existing.cursor_shape_manager
-        self.cursor_shape_device = existing.cursor_shape_device
-        self.current_cursor_shape = existing.current_cursor_shape
-        self.cursor_restore_count = existing.cursor_restore_count
-        self.pointer_locked = existing.pointer_locked
-        self.pending_relative_x = existing.pending_relative_x
-        self.pending_relative_y = existing.pending_relative_y
-        self.wm_base = existing.wm_base
-        self.wm_name = existing.wm_name
-        self.seat = existing.seat
-        self.seat_name = existing.seat_name
-        self.seat_version = existing.seat_version
-        self.seat_capabilities = existing.seat_capabilities
-        self.surface = existing.surface
-        self.xdg_surface = existing.xdg_surface
-        self.toplevel = existing.toplevel
-        self.pointer = existing.pointer
-        self.pointer_enter_serial = existing.pointer_enter_serial
-        self.keyboard = existing.keyboard
-        self.incoming = existing.incoming^
-        self.pending_fds = existing.pending_fds^
-        self.awaiting_syncs = existing.awaiting_syncs^
-        self.done_callbacks = existing.done_callbacks^
-        self.protocol_errors = existing.protocol_errors
-        self.dmabuf_objects = existing.dmabuf_objects^
-        self.buffer_rejected = existing.buffer_rejected
-        self.last_error = existing.last_error^
-        self.shared_fd = existing.shared_fd
-        self.shared_size = existing.shared_size
-        self.pool = existing.pool
-        self.buffers = existing.buffers^
-        self.buffer_busy = existing.buffer_busy^
-        self.buffer_width = existing.buffer_width
-        self.buffer_height = existing.buffer_height
-        self.frame_callback = existing.frame_callback
-        self.frame_requested_at = existing.frame_requested_at
-        self.pending_mouse_x = existing.pending_mouse_x
-        self.pending_mouse_y = existing.pending_mouse_y
-        self.pending_buttons = existing.pending_buttons^
-        self.pending_button_down = existing.pending_button_down^
-        self.pending_wheel = existing.pending_wheel
-        self.pending_keys = existing.pending_keys^
-        self.pending_key_down = existing.pending_key_down^
-        self.x11 = existing.x11^
-        self.using_x11 = existing.using_x11
-        self.kms = existing.kms^
-        self.using_kms = existing.using_kms
-        self.wants_kms_vulkan = existing.wants_kms_vulkan
-        self.wants_gpu_fullscreen = existing.wants_gpu_fullscreen
-        self.swapchain = existing.swapchain^
-        self.gpu_width = existing.gpu_width
-        self.gpu_height = existing.gpu_height
-        self.window_title = existing.window_title^
-        self.logical_width = existing.logical_width
-        self.logical_height = existing.logical_height
-        self.fractional_scale_manager = existing.fractional_scale_manager
-        self.fractional_scale = existing.fractional_scale
-        self.fractional_scale_num = existing.fractional_scale_num
-        self.preferred_buffer_scale = existing.preferred_buffer_scale
-        self.applied_buffer_scale = existing.applied_buffer_scale
-        self.scale_changed = existing.scale_changed
-        self.decoration_manager = existing.decoration_manager
-        self.toplevel_decoration = existing.toplevel_decoration
-        self.decoration_mode = existing.decoration_mode
-        self.data_device_manager = existing.data_device_manager
-        self.data_device_version = existing.data_device_version
-        self.data_device = existing.data_device
-        self.last_input_serial = existing.last_input_serial
-        self.clipboard_source = existing.clipboard_source
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_owned = existing.clipboard_owned
-        self.selection_offer_id = existing.selection_offer_id
-        self.offer_ids = existing.offer_ids^
-        self.offer_mimes = existing.offer_mimes^
-        self.dnd_offer_id = existing.dnd_offer_id
-        self.dnd_serial = existing.dnd_serial
-        self.dnd_x = existing.dnd_x
-        self.dnd_y = existing.dnd_y
-        self.pending_dropped_files = existing.pending_dropped_files^
-        self.xkb_keymap = existing.xkb_keymap^
-        self.pending_text_utf8 = existing.pending_text_utf8^
-        self.evdev = existing.evdev^
-        self.outputs = existing.outputs^
-        self.fullscreen_output = existing.fullscreen_output
-        self.current_output = existing.current_output
-        self.pointer_presence = existing.pointer_presence
-        self.repeat_rate = existing.repeat_rate
-        self.repeat_delay = existing.repeat_delay
-        self.repeat_info_dirty = existing.repeat_info_dirty
-        self.pending_repeat_key = existing.pending_repeat_key
-        self.pending_repeat_text = existing.pending_repeat_text^
-        self.layout_dirty = existing.layout_dirty
-        self.text_input_manager = existing.text_input_manager
-        self.text_input = existing.text_input
-        self.ti3 = existing.ti3^
-        self.text_input_wanted = existing.text_input_wanted
-        self.text_input_rect_x = existing.text_input_rect_x
-        self.text_input_rect_y = existing.text_input_rect_y
-        self.text_input_rect_w = existing.text_input_rect_w
-        self.text_input_rect_h = existing.text_input_rect_h
-        self.recv_buf = existing.recv_buf^
-        self.recv_iov = existing.recv_iov^
-        self.recv_ctrl = existing.recv_ctrl^
-        self.recv_msg = existing.recv_msg^
-        self.recv_pkt = existing.recv_pkt^
-        existing.fd = -1
-        existing.text_input = 0
-        existing.text_input_manager = 0
-        existing.shared_fd = -1
-        existing.shared_size = 0
-        existing.using_x11 = False
-        existing.using_kms = False
-        existing.gpu_width = 0
-        existing.gpu_height = 0
-        existing.toplevel = 0
-        existing.xdg_surface = 0
-        existing.surface = 0
-        existing.pointer = 0
-        existing.keyboard = 0
-        existing.seat = 0
-        existing.wm_base = 0
-        existing.pool = 0
-        existing.viewport = 0
-        existing.fractional_scale = 0
-        existing.toplevel_decoration = 0
-        existing.data_device = 0
-        existing.clipboard_source = 0
-        existing.selection_offer_id = 0
-        existing.dnd_offer_id = 0
-
     def __deinit__(deinit self):
         self.close()
 
@@ -2303,7 +2138,8 @@ struct WaylandWindow(WindowBackend):
         for index in range(len(body)):
             data[8 + index] = body[index]
         if not self.send_with_fd(data, self.shared_fd):
-            self.last_error = "shared-memory pool request failed: " + self.last_error
+            var updated_last_error = "shared-memory pool request failed: " + self.last_error
+            self.last_error = updated_last_error^
             return False
         var frame_size = width * height * 4
         for index in range(2):
@@ -2341,7 +2177,7 @@ struct WaylandWindow(WindowBackend):
             var idx = 0
             while idx + 8 <= n_px:
                 var p_addr = base_addr + idx * 4
-                var v = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=p_addr).unsafe_load[width=8, alignment=4]()
+                var v = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=p_addr).unsafe_load[width=8, alignment=4]()
                 Pointer[UInt32, MutAnyOrigin](unsafe_from_address=p_addr).unsafe_store[alignment=4](v | alpha_v)
                 idx += 8
             while idx < n_px:
@@ -2404,7 +2240,8 @@ struct WaylandWindow(WindowBackend):
         if self.shared_fd < 0 or self.buffer_width != tgt_w or self.buffer_height != tgt_h:
             if not self.create_shared(tgt_w, tgt_h):
                 self.protocol_errors += 1
-                self.last_error = "shared-memory allocation failed: " + self.last_error
+                var updated_last_error = "shared-memory allocation failed: " + self.last_error
+                self.last_error = updated_last_error^
                 return
         var selected = -1
         for index in range(len(self.buffer_busy)):
@@ -2437,7 +2274,7 @@ struct WaylandWindow(WindowBackend):
         self.set_viewport_destination(self.width, self.height)
 
     def set_viewport_destination(mut self, width: Int, height: Int):
-        """wp_viewport.set_destination: the surface's size on screen, whatever its buffers'
+        """`wp_viewport.set_destination`: the surface's size on screen, whatever its buffers'
         size (the compositor scales them on the GPU). Applies at the surface's next commit."""
         if self.viewporter == 0 or width <= 0 or height <= 0:
             return

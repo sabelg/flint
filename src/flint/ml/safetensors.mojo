@@ -87,7 +87,7 @@ struct SafeTensors(Movable):
             raise Error("safetensors: cannot map " + path)
         st.map_addr = addr
         st.map_size = size
-        var pb = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+        var pb = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
         var hlen = 0
         for i in range(8):
             hlen |= Int(pb.unsafe_offset(i).unsafe_load()) << (8 * i)
@@ -142,7 +142,7 @@ struct SafeTensors(Movable):
         if e.dtype == "F32":
             return Tensor.borrowed(e.shape.copy(), addr)
         var out = List[Float32](length=n, fill=0.0)
-        var ph = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=addr)
+        var ph = Pointer[UInt16, ImmAnyOrigin](unsafe_from_address=addr)
         if e.dtype == "BF16":
             for i in range(n):
                 out[i] = f32_from_bits(UInt32(ph.unsafe_offset(i).unsafe_load[alignment=1]()) << 16)
@@ -234,7 +234,7 @@ struct SafeTensorWeights(Movable):
             if len(self.archive) != size:
                 raise Error("Truncated SafeTensors checkpoint")
             addr = Int(self.archive.unsafe_ptr())
-        var bytes = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+        var bytes = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
         var header_size = Int(0)
         for i in range(8):
             if i >= 4 and bytes.unsafe_load(i) != 0:
@@ -347,13 +347,13 @@ struct SafeTensorWeights(Movable):
             return Tensor.borrowed_typed(dt, shape^, addr, scale, zero_point)
         if dt == DT_F32:
             var out = Tensor.zeros(shape^)
-            var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=addr)
+            var src = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=addr)
             for i in range(count):
                 out.f[i] = src.unsafe_load[alignment=1](i)
             return out^
         var nbytes = count * dtype_bytes(dt)
         var raw = List[UInt8](length=nbytes, fill=0)
-        var src_b = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+        var src_b = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
         for i in range(nbytes):
             raw[i] = src_b.unsafe_load(i)
         if dt == DT_F16:
@@ -370,24 +370,24 @@ struct SafeTensorWeights(Movable):
         var result = Tensor.zeros(shape^)
         var address = self.address() + offset
         if dtype == "F16":
-            var src = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=address)
+            var src = Pointer[Float16, ImmAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 result.f[i] = Float32(src.unsafe_load[alignment=1](i))
         elif dtype == "BF16":
-            var src = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=address)
+            var src = Pointer[UInt16, ImmAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 var high = UInt32(src.unsafe_load[alignment=1](i))
                 result.f[i] = bitcast[DType.float32](high << 16)
         elif dtype == "I8":
-            var src = Pointer[Int8, ImmutAnyOrigin](unsafe_from_address=address)
+            var src = Pointer[Int8, ImmAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 result.f[i] = Float32(Int(src.unsafe_load(i)))
         elif dtype == "U8":
-            var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=address)
+            var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 result.f[i] = Float32(Int(src.unsafe_load(i)))
         else:
-            var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=address)
+            var src = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=address)
             for i in range(count):
                 result.f[i] = src.unsafe_load[alignment=1](i)
         return result^
@@ -435,7 +435,7 @@ def write_safetensors(
         var nbytes = t.storage_bytes()
         if nbytes <= 0:
             continue
-        var ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=t.raw_ptr())
+        var ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=t.raw_ptr())
         for i in range(nbytes):
             out.append(ptr.unsafe_load(i))
     if not write_bytes(path, out):

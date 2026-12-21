@@ -93,13 +93,13 @@ def _put_u64(mut buf: List[UInt8], v: UInt64):
 
 @always_inline
 def _get_u16_ptr(ptr: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr + off)
     return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
 
 
 @always_inline
 def _get_u64_ptr(ptr: Int, off: Int) -> UInt64:
-    return Pointer[UInt64, ImmutAnyOrigin](
+    return Pointer[UInt64, ImmAnyOrigin](
         unsafe_from_address=ptr + off
     ).unsafe_load[alignment=1]()
 
@@ -215,7 +215,7 @@ struct PacketWireHeader(Copyable, ImplicitlyCopyable, Movable):
     def parse_from_ptr(data_ptr: Int, length: Int) -> Tuple[Bool, Self]:
         if data_ptr == 0 or length < WIRE_HEADER_BYTES:
             return (False, Self())
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
         var mv = p[unsafe_offset=0]
         if mv != WIRE_MAGIC_VER:
             return (False, Self())
@@ -961,7 +961,7 @@ struct NetChannel(Movable):
                 self._crypto_scratch.append(self.tx_scratch[i])
             self._crypto_scratch[1] |= WIRE_FLAG_ENCRYPTED
             # Append 8-byte monotonic nonce (fail-closed if exhausted)
-            if self.tx_nonce == UInt64(0) or self.tx_nonce == UInt64.MAX:
+            if self.tx_nonce == UInt64(0) or self.tx_nonce == UInt64.max:
                 return False
             var nonce = self.tx_nonce
             self.tx_nonce += 1

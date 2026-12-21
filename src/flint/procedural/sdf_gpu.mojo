@@ -941,7 +941,7 @@ struct SparseBrickSdfResult(Copyable, Movable):
 
 
 def evaluate_and_contour_sdf_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     graph: SdfGraph,
     bounds_min: Vec3,
     bounds_max: Vec3,
@@ -1161,7 +1161,7 @@ struct GpuErosionResult(Copyable, Movable):
 
 
 def erode_terrain_gpu(
-    mut ctx: DeviceContext,
+    mut ctx: DeviceContext[],
     mut terrain: TerrainField,
     mut shared_height_out: Optional[SharedGpuBuffer],
     iterations: Int = 60,
@@ -1410,7 +1410,7 @@ def _sdf_count_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
 
     var local_tris = Int32(0)
     var cell = tid
@@ -1486,7 +1486,7 @@ def _sdf_count_dirty_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
 
     var local_tris = Int32(0)
     var cell = tid
@@ -1559,7 +1559,7 @@ def _sdf_prefix_sum_bricks_gpu_kernel(
     firstInstance`, zero fallback to `num_chunks = 1`, `grid=1, block=128`)."""
     var tid = Int(thread_idx.x)
     var nb = Int(num_bricks)
-    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_SDF_GPU_BLK, Int32, address_space=AddressSpace.shared]()
     var running = Int32(0)
     var base = 0
     while base < nb:
@@ -1693,7 +1693,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
     var tid = Int(thread_idx.x)
     var s_base = b * SDF_BRICK_SAMPLES
     var c_base = b * SDF_BRICK_CELLS
-    var sh = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.shared]()
 
     # Load all 512 cell triangle counts into shared memory (4 cells per thread)
     var c = tid
@@ -1703,7 +1703,7 @@ def _sdf_compact_brick_tris_gpu_kernel(
     barrier()
 
     # Parallel Hillis-Steele inclusive prefix sum over 512 cells in shared memory
-    var sh_tmp = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.SHARED]()
+    var sh_tmp = stack_allocation[SDF_BRICK_CELLS, Int32, address_space=AddressSpace.shared]()
     var step = 1
     while step < SDF_BRICK_CELLS:
         c = tid
@@ -1855,7 +1855,7 @@ struct GpuSdfVolume(Movable):
     GPU prefix-sum triangle compaction, and direct `<=255`-triangle chunked
     `VkDrawIndexedIndirectCommand` output (#075)."""
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var voxel_size: Float32
     var bmin: Vec3
     var brick_table: Dict[Int64, Int]
@@ -1984,7 +1984,7 @@ struct GpuSdfVolume(Movable):
 
     def __init__(
         out self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         graph: SdfGraph,
         root_idx: Int,
         bmin: Vec3,
@@ -2099,7 +2099,7 @@ struct GpuSdfVolume(Movable):
         self.ctx.synchronize()
 
     @staticmethod
-    def from_sparse_grid(ctx: DeviceContext, grid: SparseSdfGrid) raises -> Self:
+    def from_sparse_grid(ctx: DeviceContext[], grid: SparseSdfGrid) raises -> Self:
         """Uploads any `SparseSdfGrid` (including voxelized `NativeMesh`/`SubdCage` volumes) directly into `GpuSdfVolume`."""
         var dummy = SdfGraph()
         var root = dummy.sphere(Float32(0.01))
@@ -2145,7 +2145,7 @@ struct GpuSdfVolume(Movable):
 
     @staticmethod
     def from_mesh(
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         mesh: NativeMesh,
         voxel_size: Float32 = Float32(0.06),
         band_voxels: Int = 3,
@@ -2156,7 +2156,7 @@ struct GpuSdfVolume(Movable):
 
     @staticmethod
     def from_subd_cage(
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         cage: SubdCage,
         subd_levels: Int = 2,
         voxel_size: Float32 = Float32(0.06),

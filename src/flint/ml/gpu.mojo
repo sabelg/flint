@@ -20,29 +20,34 @@ from max.gpu.compute.mma import mma
 from max.gpu.memory import AddressSpace
 from max.gpu.primitives.warp import shuffle_down
 from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
-from max.gpu.host._nvidia_cuda import CUDA
-from max.gpu.host._amdgpu_hip import HIP
+from max._driver.max_license.device_context_dispatch.device_context import use_legacy_backend
+from max.gpu.host._legacy._nvidia_cuda import CUDA
+from max.gpu.host._legacy._amdgpu_hip import HIP
 from std.memory import bitcast, stack_allocation
 from flint.ml.tensor import fptr_at, bf16_round, DT_F16, DT_BF16, DT_I8, DT_F32
 
 
-def max_stream_handle(ctx: DeviceContext) -> Int:
+def max_stream_handle(ctx: DeviceContext[]) -> Int:
     """Return the underlying raw CUDA (`CUstream`) or HIP (`hipStream_t`) stream handle for `ctx`, or 0."""
     try:
         var api = ctx.api()
         var st = ctx.stream()
-        if api == "cuda":
-            var cu_s = CUDA(st)
-            return Int(cu_s.value()) if cu_s else 0
-        if api == "hip":
-            var hip_s = HIP(st)
-            return Int(hip_s.value()) if hip_s else 0
+        if api == "cuda" or api == "hip":
+            comptime if use_legacy_backend():
+                var legacy = st.unwrap_legacy()
+                if api == "cuda":
+                    var stream = CUDA(legacy)
+                    return Int(stream.value()) if stream else 0
+                var stream = HIP(legacy)
+                return Int(stream.value()) if stream else 0
+            else:
+                return Int(st._native_stream())
     except:
         pass
     return 0
 
 
-def try_create_max_context() -> Optional[DeviceContext]:
+def try_create_max_context() -> Optional[DeviceContext[]]:
     """Attempt to initialize a persistent MAX GPU `DeviceContext` (returns `None` when no GPU is present)."""
     try:
         return DeviceContext()
@@ -113,8 +118,8 @@ def _mm_tiled[GATHER: Bool](a: Pointer[Float32, MutAnyOrigin], b: Pointer[Float3
     steps of 8 through shared memory (A stored transposed so both operands read as rows).
     GATHER: A is implicit, A[r, j * cin + ch] = x[idx[r, j], ch] with x = `a` ([rows, cin]) and
     idx [m, slots] row numbers stored as floats (sparse-conv neighbour gather)."""
-    var As = stack_allocation[TBK * TBM, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[TBK * TBN, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[TBK * TBM, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[TBK * TBN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % 16
     var ty = t // 16
@@ -234,8 +239,8 @@ def _attn_kernel[
     keys staged in shared memory as FP16/BF16 tiles; layouts Q [X, L, H, D], K / V [X, S, H, D]; head dim D <= DP.
     Supports native `DType.float32`, `DType.float16`, and `DType.bfloat16` activations."""
     comptime SH_DT = DType.float16 if DT == DType.float32 else DT
-    var Ks = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.SHARED]()
+    var Ks = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.shared]()
+    var Vs = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -319,9 +324,9 @@ def _attn_wide_kernel[
     row_blocks: Int32,
 ):
     """Native FP16/BF16/FP32 online-softmax(scale q k^T) v for head dims up to 512 (#083)."""
-    var Qs = stack_allocation[AW_ROWS * AW_MAXD, Float32, address_space=AddressSpace.SHARED]()
-    var Ps = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.SHARED]()
-    var Red = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var Qs = stack_allocation[AW_ROWS * AW_MAXD, Float32, address_space=AddressSpace.shared]()
+    var Ps = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.shared]()
+    var Red = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -544,7 +549,7 @@ def _layer_norm_kernel[
 ):
     """One block per row: (x - mean) / sqrt(var + eps) * g (+ b) over the last axis.
     Accumulates statistics in FP32 and supports native `DType.float32`, `DType.float16`, and `DType.bfloat16`."""
-    var sh = stack_allocation[LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[LN_THREADS, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var nn = Int(n)
     var base = Int(block_idx.x) * nn
@@ -669,9 +674,9 @@ def _dec_attn_kernel(q: FP, o: FP, pk: FP, pv: FP, gk: FP, gv: FP, anc: FP, pref
     """OPT decoder attention, one block per (row, head): the query attends to the shared prefix
     (causally in the prefix pass) and to its beam's generated history, read through the ancestry
     table anc[row, g] (slot beam of generated step g, stored as floats)."""
-    var qs = stack_allocation[DA_HD, Float32, address_space=AddressSpace.SHARED]()
-    var sc = stack_allocation[DA_MAXT, Float32, address_space=AddressSpace.SHARED]()
-    var red = stack_allocation[DA_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var qs = stack_allocation[DA_HD, Float32, address_space=AddressSpace.shared]()
+    var sc = stack_allocation[DA_MAXT, Float32, address_space=AddressSpace.shared]()
+    var red = stack_allocation[DA_THREADS, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var hh = Int(heads)
     var row = Int(block_idx.x) // hh
@@ -828,8 +833,8 @@ def _mm_tc_mma_kernel[
 
     # Shared-memory MMA tile staging per 4-warp (128-thread) block:
     # 4 warps * (16x16 A tile + 8x16 B tile) = 3 KiB shared memory.
-    var As_sh = stack_allocation[4 * 16 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.SHARED]()
-    var Bs_sh = stack_allocation[4 * 8 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.SHARED]()
+    var As_sh = stack_allocation[4 * 16 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.shared]()
+    var Bs_sh = stack_allocation[4 * 8 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.shared]()
     var a_base = warp_in_blk * 256
     var b_base = warp_in_blk * 128
 
@@ -941,8 +946,8 @@ def _mm_tc_mma_i8_kernel[
     var row = 16 * (tile // tiles_n)
     var col = 8 * (tile % tiles_n)
 
-    var As_sh = stack_allocation[4 * 16 * 16, BFloat16, address_space=AddressSpace.SHARED]()
-    var Bs_sh = stack_allocation[4 * 8 * 16, BFloat16, address_space=AddressSpace.SHARED]()
+    var As_sh = stack_allocation[4 * 16 * 16, BFloat16, address_space=AddressSpace.shared]()
+    var Bs_sh = stack_allocation[4 * 8 * 16, BFloat16, address_space=AddressSpace.shared]()
     var a_base = warp_in_blk * 256
     var b_base = warp_in_blk * 128
 
@@ -1088,7 +1093,7 @@ def _cast_typed_to_f32_kernel[
 def launch_tc_matmul_dev[
     TRANS_B: Bool = False,
 ](
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     pa: FP,
     pb: FP,
     pc: FP,
@@ -1135,7 +1140,7 @@ def _atomic_add_f32(dst: FP, val: Float32):
 def _block_reduce_sum_128(tid: Int, var val: Float32) -> Float32:
     """Warp-shuffle (`shuffle_down`) + shared-memory tree sum across 128 threads."""
     comptime if is_nvidia_gpu():
-        var sh = stack_allocation[REDUCE_WARPS, Float32, address_space=AddressSpace.SHARED]()
+        var sh = stack_allocation[REDUCE_WARPS, Float32, address_space=AddressSpace.shared]()
         var lane = tid & 31
         var warp_id = tid >> 5
         comptime for step in range(5):
@@ -1150,7 +1155,7 @@ def _block_reduce_sum_128(tid: Int, var val: Float32) -> Float32:
                 block_sum += shuffle_down(block_sum, UInt32(16 >> step))
         return block_sum
     else:
-        var sh = stack_allocation[REDUCE_BLOCK, Float32, address_space=AddressSpace.SHARED]()
+        var sh = stack_allocation[REDUCE_BLOCK, Float32, address_space=AddressSpace.shared]()
         sh[unsafe_offset=tid] = val
         barrier()
         var stride = REDUCE_BLOCK // 2
@@ -1168,7 +1173,7 @@ def _gpu_zero_f32_kernel(buf: FP, n_i: Int32):
         buf.unsafe_offset(i).unsafe_store(Float32(0.0))
 
 
-def launch_zero_f32_dev(ctx: DeviceContext, buf: FP, n: Int) raises:
+def launch_zero_f32_dev(ctx: DeviceContext[], buf: FP, n: Int) raises:
     """Zero `n` float32 elements on GPU."""
     if n <= 0:
         return
@@ -1208,7 +1213,7 @@ def _gpu_reduce_sum_parallel_kernel(
 
 
 def launch_reduce_sum_dev(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     vec: FP,
     out_slot: FP,
     slot_idx: Int,
@@ -1270,7 +1275,7 @@ def _gpu_reduce_bias_parallel_kernel(
 
 
 def launch_reduce_bias_dev(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     dz: FP,
     db_out: FP,
     b: Int,
@@ -1377,7 +1382,7 @@ def _tc_grad_w_splitk_kernel(
 
 
 def launch_tc_grad_w_dev(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     dz: FP,
     a_in: FP,
     dw_out: FP,
@@ -1431,8 +1436,8 @@ def _mm_compact_f16_kernel(
     tiles_n: Int32,
 ):
     """Tiled 16x16 shared-memory FP16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_f16 (+ bias)."""
-    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % _CTILE
     var ty = t // _CTILE
@@ -1482,8 +1487,8 @@ def _mm_compact_bf16_kernel(
     tiles_n: Int32,
 ):
     """Tiled 16x16 shared-memory BF16 weight dequantizing GEMM: C[m,n] = A[m,k] @ W_bf16 (+ bias)."""
-    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % _CTILE
     var ty = t // _CTILE
@@ -1535,8 +1540,8 @@ def _mm_compact_i8_kernel(
     tiles_n: Int32,
 ):
     """Tiled 16x16 shared-memory INT8 quantized weight dequantizing GEMM: C = A @ dequant(W_i8) (+ bias)."""
-    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_CTILE * _CTILE, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var tx = t % _CTILE
     var ty = t // _CTILE
@@ -2034,7 +2039,7 @@ def _shared_image_linear_filter_gpu_kernel(
 
 struct GpuMatmul(Movable):
     """Resident weights on one MAX `DeviceContext`, keyed by (value id, transposed)."""
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var weights: Dict[Int, Int]
     var buffers: List[DeviceBuffer[DType.float32]]
     var weights_f16: Dict[Int, Int]
@@ -2083,7 +2088,7 @@ struct GpuMatmul(Movable):
     def __init__(out self) raises:
         self = Self(DeviceContext())
 
-    def __init__(out self, ctx: DeviceContext) raises:
+    def __init__(out self, ctx: DeviceContext[]) raises:
         self.ctx = ctx
         self.weights = Dict[Int, Int]()
         self.buffers = List[DeviceBuffer[DType.float32]]()
@@ -2131,11 +2136,11 @@ struct GpuMatmul(Movable):
         self.uploads = 0
 
     @staticmethod
-    def from_context(ctx: DeviceContext) raises -> GpuMatmul:
+    def from_context(ctx: DeviceContext[]) raises -> GpuMatmul:
         """Create a `GpuMatmul` sharing an existing persistent MAX `DeviceContext` and stream."""
         return GpuMatmul(ctx)
 
-    def context(self) -> DeviceContext:
+    def context(self) -> DeviceContext[]:
         """Return a shared handle to this `GpuMatmul`'s persistent MAX `DeviceContext`."""
         return self.ctx
 
@@ -2196,7 +2201,7 @@ struct GpuMatmul(Movable):
         return True
 
     def name(self) raises -> String:
-        return self.ctx.name()
+        return self.ctx.device().get_name()
 
     def weight(mut self, key: Int, src: Int, rows: Int, cols: Int, transpose: Bool) raises -> Int:
         """Index of the device buffer holding the float32 matrix at `src` ([rows, cols]), uploaded
@@ -3108,7 +3113,7 @@ struct GpuMatmul(Movable):
                                                 grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK)
 
     def gather_rows_dev(mut self, src: FP, idx: List[Float32], dst: FP, row: Int) raises:
-        """dst[i, :] = src[idx[i], :] (row length `row`); the index list is uploaded."""
+        """`dst`[i, :] = src[idx[i], :] (row length `row`); the index list is uploaded."""
         var n = len(idx)
         if n == 0:
             return

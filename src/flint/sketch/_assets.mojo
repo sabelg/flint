@@ -45,7 +45,7 @@ def _decode_b3dm_model(bytes: List[UInt8], path: String) -> NativeModel:
 
 
 def read_sketch_bytes(
-    path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]], mut asset_files: SketchAssetFiles,
+    path: String, server: Optional[Pointer[AssetServer, ImmAnyOrigin]], mut asset_files: SketchAssetFiles,
 ) -> List[UInt8]:
     """Read raw asset bytes from mounted `.flpk` archives or track and read loose files."""
     if server:
@@ -58,7 +58,7 @@ def read_sketch_bytes(
 
 
 def read_sketch_model(
-    path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]], mut dependencies: List[String],
+    path: String, server: Optional[Pointer[AssetServer, ImmAnyOrigin]], mut dependencies: List[String],
 ) -> NativeModel:
     var is_b3dm = path.lower().endswith(".b3dm")
     if server:
@@ -150,7 +150,7 @@ struct SketchAssetFiles(Movable):
         return len(updates) > 0 and len(self.invalid) == 0
 
     def read_environment(
-        mut self, path: String, server: Optional[Pointer[AssetServer, ImmutAnyOrigin]],
+        mut self, path: String, server: Optional[Pointer[AssetServer, ImmAnyOrigin]],
     ) -> HdrImage:
         if server:
             ref srv = server.value()[]

@@ -703,9 +703,9 @@ def inpaint_uv_atlas_3d(
     # Iterative in-place inverse-distance diffusion across occluded 3D vertices
     var rem_passes = 2
     var prev_missing = -1
-    var guard = 0
-    while rem_passes > 0 and guard < 64:
-        guard += 1
+    var iteration_guard = 0
+    while rem_passes > 0 and iteration_guard < 64:
+        iteration_guard += 1
         var missing = 0
         for pi in range(len(pending)):
             var v = pending[pi]

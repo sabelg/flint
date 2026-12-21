@@ -911,11 +911,11 @@ struct NativeModel(Copyable, Movable):
         self.ensure_parents()
         var rotation = Quat()
         var current = node
-        var guard = 0
-        while current >= 0 and current < len(self.nodes) and guard < 128:
+        var iteration_guard = 0
+        while current >= 0 and current < len(self.nodes) and iteration_guard < 128:
             rotation = self.nodes[current].rotation.multiply(rotation)
             current = self.parents[current]
-            guard += 1
+            iteration_guard += 1
         return rotation.normalized()
 
     def global_position(mut self, node: Int) -> Vec3:
@@ -923,11 +923,11 @@ struct NativeModel(Copyable, Movable):
         self.ensure_parents()
         var position = Vec3()
         var current = node
-        var guard = 0
-        while current >= 0 and current < len(self.nodes) and guard < 128:
+        var iteration_guard = 0
+        while current >= 0 and current < len(self.nodes) and iteration_guard < 128:
             position = self.nodes[current].translation + self.nodes[current].rotation.rotate(position)
             current = self.parents[current]
-            guard += 1
+            iteration_guard += 1
         return position
 
     def solve_two_bone(mut self, upper: Int, middle: Int, end: Int, target: Vec3, pole: Vec3, weight: Float32 = 1.0):

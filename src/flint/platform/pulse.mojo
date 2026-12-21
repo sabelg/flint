@@ -360,28 +360,6 @@ struct PulseClient(Movable):
         self.rt_error_code = PULSE_ERR_NONE
         self.error = ""
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.fd = existing.fd
-        self.channel = existing.channel
-        self.requested_bytes = existing.requested_bytes
-        self.next_tag = existing.next_tag
-        self.incoming = existing.incoming^
-        self.incoming_head = existing.incoming_head
-        self.incoming_len = existing.incoming_len
-        self.recv_buf = existing.recv_buf^
-        self.frame_payload = existing.frame_payload^
-        self.frame_payload_len = existing.frame_payload_len
-        self.pending_out = existing.pending_out^
-        self.pending_out_head = existing.pending_out_head
-        self.pending_out_len = existing.pending_out_len
-        self.poll_fd_buf = existing.poll_fd_buf^
-        self.underflows = existing.underflows
-        self.rt_error_code = existing.rt_error_code
-        self.error = existing.error^
-        existing.fd = -1
-        existing.channel = 0
-        existing.requested_bytes = 0
-
     def __deinit__(deinit self):
         self.close()
 

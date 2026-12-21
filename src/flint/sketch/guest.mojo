@@ -115,14 +115,14 @@ def _pack_str_words(s: String) -> List[UInt32]:
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
     if api_ptr == 0 or res_ptr == 0:
         return False
-    ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+    ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
     if not validate_plugin_api_v2(api):
         print("[Flint Sketch Guest] ERROR: FlintPluginApiV2 ABI mismatch; rejecting guest load.")
         return False
     var bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
     if bridge_ptr == 0:
         return False
-    ref bridge = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
+    ref bridge = Pointer[SketchHostBridge, ImmAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
     if not bridge.is_valid():
         print(
             "[Flint Sketch Guest] ERROR: SketchHostBridge ABI layout hash mismatch (host=",
@@ -150,13 +150,13 @@ def _guest_step_host(api_ptr: Int, res_ptr: Int, dt: Float32) -> Int32:
     var ctx = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)
     var bridge_ptr = ctx[unsafe_offset=0]
     if bridge_ptr == 0 and api_ptr != 0 and res_ptr != 0:
-        ref api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
+        ref api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]
         if validate_plugin_api_v2(api):
             bridge_ptr = api.get_resource_ptr(res_ptr, SKETCH_HOST_BRIDGE_RES_ID)
             ctx[unsafe_offset=0] = bridge_ptr
     if bridge_ptr == 0:
         return Int32(-2)
-    ref bridge = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
+    ref bridge = Pointer[SketchHostBridge, ImmAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
     if not bridge.is_valid():
         return Int32(-3)
     var cb_addr = ctx[unsafe_offset=2]
@@ -246,9 +246,9 @@ def _fill_mat_desc(mat: StageMaterial, mut desc: GuestMaterialDesc):
 
 
 @always_inline
-def _str_span(s: String) -> Tuple[Pointer[UInt8, ImmutAnyOrigin], Int]:
+def _str_span(s: String) -> Tuple[Pointer[UInt8, ImmAnyOrigin], Int]:
     var b = s.as_bytes()
-    var p = Pointer[UInt8, ImmutAnyOrigin](
+    var p = Pointer[UInt8, ImmAnyOrigin](
         unsafe_from_address=Int(b.unsafe_ptr()) if len(b) > 0 else 0
     )
     return (p, len(b))
@@ -313,7 +313,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var out = Stage3D(_borrowed_marker=True)
         out._bridge_ptr = bridge_ptr
         if bridge_ptr != 0:
-            ref b = Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
+            ref b = Pointer[SketchHostBridge, ImmAnyOrigin](unsafe_from_address=bridge_ptr)[unsafe_offset=0]
             out._host_ctx = b.host_ctx_addr
             out._stage_uid = b.get_stage_uid(out._host_ctx)
         out.time_sec = time_sec
@@ -334,8 +334,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         return self._bridge_ptr != 0 and self._host_ctx != 0
 
     @always_inline
-    def _bridge(self) -> Pointer[SketchHostBridge, ImmutAnyOrigin]:
-        return Pointer[SketchHostBridge, ImmutAnyOrigin](unsafe_from_address=self._bridge_ptr)
+    def _bridge(self) -> Pointer[SketchHostBridge, ImmAnyOrigin]:
+        return Pointer[SketchHostBridge, ImmAnyOrigin](unsafe_from_address=self._bridge_ptr)
 
     def name_of(self, handle: Int) -> String:
         if not self._valid():
@@ -368,8 +368,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var words = _pack_str_words(name)
         var rt = List[UInt32](capacity=1)
         rt.append(UInt32(index))
-        var w_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(words.unsafe_ptr()))
-        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(rt.unsafe_ptr()))
+        var w_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(rt.unsafe_ptr()))
         var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
             self._host_ctx, csp[0], csp[1], -1, w_ptr, len(words), rt_ptr, len(rt)
         )
@@ -512,7 +512,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self._valid():
             return
         var dummy = UInt8(0)
-        var ptr = Pointer[UInt8, ImmutAnyOrigin](
+        var ptr = Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=Int(data.unsafe_ptr()) if len(data) > 0 else Int(Pointer(to=dummy))
         )
         self._bridge()[unsafe_offset=0].state_set_bytes(self._host_ctx, ptr, len(data))
@@ -657,7 +657,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             return -1
         var slot = self._bridge()[unsafe_offset=0].upload_procedural_texture(
             self._host_ctx,
-            Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(pixels_argb.unsafe_ptr())),
+            Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(pixels_argb.unsafe_ptr())),
             len(pixels_argb),
             w,
             h,
@@ -778,13 +778,13 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var nb = name.as_bytes()
         var _empty_u8 = UInt8(0)
         var _empty_u32 = UInt32(0)
-        var n_ptr = Pointer[UInt8, ImmutAnyOrigin](
+        var n_ptr = Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else Int(Pointer(to=_empty_u8))
         )
-        var s_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var s_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv.unsafe_ptr()) if len(spv) > 0 else Int(Pointer(to=_empty_u32))
         )
-        var r_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var r_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_rt.unsafe_ptr()) if len(spv_rt) > 0 else Int(Pointer(to=_empty_u32))
         )
         var ok = self._bridge()[unsafe_offset=0].hotswap_surface_shader(
@@ -812,11 +812,11 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var spv_rt = shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
         var _empty_u8 = UInt8(0)
         var _empty_u32 = UInt32(0)
-        var n_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=_empty_u8)))
-        var s_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var n_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=_empty_u8)))
+        var s_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv.unsafe_ptr()) if len(spv) > 0 else Int(Pointer(to=_empty_u32))
         )
-        var r_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var r_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_rt.unsafe_ptr()) if len(spv_rt) > 0 else Int(Pointer(to=_empty_u32))
         )
         var ok = self._bridge()[unsafe_offset=0].hotswap_surface_shader(
@@ -920,8 +920,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self._valid() or splat_count <= 0 or len(flat) == 0:
             return -1
         var nb = name.as_bytes()
-        var f_ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(flat.unsafe_ptr()))
-        var n_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var f_ptr = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(flat.unsafe_ptr()))
+        var n_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
         var h = self._bridge()[unsafe_offset=0].add_gaussian_splats(
             self._host_ctx,
             f_ptr,
@@ -1312,7 +1312,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         )
         var ok = self._bridge()[].image_effect_desc(
             self._host_ctx,
-            Pointer(to=desc).unsafe_mut_cast[False]().unsafe_origin_cast[ImmutAnyOrigin](),
+            Pointer(to=desc).unsafe_mut_cast[False]().unsafe_origin_cast[ImmAnyOrigin](),
         )
         keep(desc)
         keep(words)
@@ -1325,7 +1325,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if self._valid():
             _ = self._bridge()[].image_effect_desc(
                 self._host_ctx,
-                Pointer[GuestImageEffectDesc, ImmutAnyOrigin](unsafe_from_address=0),
+                Pointer[GuestImageEffectDesc, ImmAnyOrigin](unsafe_from_address=0),
             )
 
     def set_camera_spline(
@@ -1353,8 +1353,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 )
             )
         var nb = path.name.as_bytes()
-        var name_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
-        var kf_ptr = Pointer[GuestDroneKeyframe, ImmutAnyOrigin](unsafe_from_address=Int(kfs.unsafe_ptr()))
+        var name_ptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(nb.unsafe_ptr()) if len(nb) > 0 else 0)
+        var kf_ptr = Pointer[GuestDroneKeyframe, ImmAnyOrigin](unsafe_from_address=Int(kfs.unsafe_ptr()))
         var ok = self._bridge()[].set_camera_spline(
             self._host_ctx,
             name_ptr,
@@ -1372,9 +1372,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if self._valid():
             _ = self._bridge()[].set_camera_spline(
                 self._host_ctx,
-                Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=0),
+                Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=0),
                 0,
-                Pointer[GuestDroneKeyframe, ImmutAnyOrigin](unsafe_from_address=0),
+                Pointer[GuestDroneKeyframe, ImmAnyOrigin](unsafe_from_address=0),
                 0,
                 Float32(0.0),
                 Int32(0),
@@ -1481,7 +1481,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 flat.append(b)
             flat.append(UInt8(0))
         var sp = _str_span(name)
-        var opt_ptr = Pointer[UInt8, ImmutAnyOrigin](
+        var opt_ptr = Pointer[UInt8, ImmAnyOrigin](
             unsafe_from_address=Int(flat.unsafe_ptr()) if len(flat) > 0 else 0
         )
         var h = self._bridge()[unsafe_offset=0].tweak_choice(self._host_ctx, sp[0], sp[1], opt_ptr, len(flat), default)
@@ -1909,10 +1909,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         if not self._valid():
             return False
         var sp = _str_span(name)
-        var spv_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var spv_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_words.unsafe_ptr()) if len(spv_words) > 0 else 0
         )
-        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(spv_rt_words.unsafe_ptr()) if len(spv_rt_words) > 0 else 0
         )
         var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
@@ -1932,7 +1932,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var ok = self._bridge()[unsafe_offset=0].v6_ext.set_surface_shader_params_by_id(
             self._host_ctx,
             shader_id,
-            Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(raw.unsafe_ptr())),
+            Pointer[Float32, ImmAnyOrigin](unsafe_from_address=Int(raw.unsafe_ptr())),
         ) != 0
         keep(raw)
         return ok
@@ -1951,16 +1951,16 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ) -> Int:
         if not self._valid():
             return 0
-        var p0 = Pointer[UInt32, ImmutAnyOrigin](
+        var p0 = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
         )
-        var p1 = Pointer[UInt32, ImmutAnyOrigin](
+        var p1 = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
         )
-        var pw = Pointer[UInt32, ImmutAnyOrigin](
+        var pw = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
         )
-        var pt = Pointer[UInt32, ImmutAnyOrigin](
+        var pt = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
         )
         var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
@@ -1979,10 +1979,10 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ):
         if not self._valid():
             return
-        var pw = Pointer[UInt32, ImmutAnyOrigin](
+        var pw = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
         )
-        var pt = Pointer[UInt32, ImmutAnyOrigin](
+        var pt = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
         )
         self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
@@ -2018,8 +2018,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var rt = List[UInt32](capacity=1)
         if parent >= 0:
             rt.append(UInt32(parent))
-        var p_ptr = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
-        var rt_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var p_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
+        var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
         )
         var ok = (
@@ -2084,7 +2084,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var splat_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var splat_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(splat_weights_u24.unsafe_ptr()) if len(splat_weights_u24) > 0 else 0
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_splat_mesh(
@@ -2116,7 +2116,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var sp = _str_span(lut_preset)
         self._bridge()[unsafe_offset=0].v6_ext.set_stylized_lookdev(
             self._host_ctx,
-            Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
+            Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=d_local))),
             sp[0],
             sp[1],
         )
@@ -2139,7 +2139,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 self._host_ctx,
                 gsp[0],
                 gsp[1],
-                Pointer[GuestTurntableConfig, ImmutAnyOrigin](unsafe_from_address=Int(Pointer(to=cfg_local))),
+                Pointer[GuestTurntableConfig, ImmAnyOrigin](unsafe_from_address=Int(Pointer(to=cfg_local))),
                 osp[0],
                 osp[1],
             )
@@ -2201,7 +2201,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
             self._host_ctx,
             bptr,
@@ -2221,7 +2221,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def _v6_update_cloth_bytes(mut self, handle: Int, data: List[UInt8]) -> Bool:
         if not self._valid() or len(data) == 0:
             return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
                 self._host_ctx,
@@ -2248,7 +2248,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var mdesc = GuestMaterialDesc()
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
             self._host_ctx,
             bptr,
@@ -2269,7 +2269,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def _v6_update_rope_bytes(mut self, handle: Int, data: List[UInt8], sides: Int = 6) -> Bool:
         if not self._valid() or len(data) == 0:
             return False
-        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
+        var bptr = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=Int(data.unsafe_ptr()))
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
                 self._host_ctx,
@@ -2297,14 +2297,14 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ) -> Int:
         if not self._valid() or len(transforms) == 0:
             return -1
-        var t_ptr = Pointer[Mat4, ImmutAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
-        var alb_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var t_ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
+        var alb_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(albedo_px.unsafe_ptr()) if len(albedo_px) > 0 else 0
         )
-        var nrm_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var nrm_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(normal_px.unsafe_ptr()) if len(normal_px) > 0 else 0
         )
-        var dep_ptr = Pointer[UInt32, ImmutAnyOrigin](
+        var dep_ptr = Pointer[UInt32, ImmAnyOrigin](
             unsafe_from_address=Int(depth_px.unsafe_ptr()) if len(depth_px) > 0 else 0
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.submit_impostor_visbuffer(

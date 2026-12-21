@@ -1,11 +1,11 @@
 ---
 name: flint-unrender
-description: Layered S0–S5 photo/video-to-code inverse-rendering workflow in 100% Pure Mojo 1.2 for Flint Engine v5 (`Stage3D`, `unrender_fit`, `part_mating`, `qa_score`, `agent_batch`, Vulkan & WebGL2).
+description: Layered S0–S5 photo/video-to-code inverse-rendering workflow in 100% Pure Mojo 1.3 for Flint Engine v5 (`Stage3D`, `unrender_fit`, `part_mating`, `qa_score`, `agent_batch`, Vulkan & WebGL2).
 ---
 
 # Flint Unrender — Photo / Video to Pure-Mojo Scene Code
 
-Rebuild any reference photograph or video clip as **100% Pure Mojo 1.2 scene code** in Flint Engine v5 (`Stage3D` + Vulkan + WebGL2 Art Gallery). Scene code is the single source of truth; every layer is verified quantitatively before advancing to the next.
+Rebuild any reference photograph or video clip as **100% Pure Mojo 1.3 scene code** in Flint Engine v5 (`Stage3D` + Vulkan + WebGL2 Art Gallery). Scene code is the single source of truth; every layer is verified quantitatively before advancing to the next.
 
 ## Layered Gated Stages (Do Not Skip Ahead)
 
@@ -22,4 +22,4 @@ Rebuild any reference photograph or video clip as **100% Pure Mojo 1.2 scene cod
 1. **Code is the single source of truth** — never hand-patch binary meshes; parameterize every building, street, terrace, light, and camera in `.mojo`.
 2. **Always check off-photo & eye-level views** — render side, rear, and first-person corridor shots (`--tour-shots`) and run `audit_walk_clearance` so backs, overhangs, and stairs never clip or float.
 3. **Measure before guessing** — run `rank_image_residuals`, `score_silhouette_masks` (`suggested_patches`), and `fit_light_basis_nnls` to drive targeted edits instead of random trial-and-error.
-4. **Stay 100% Pure Mojo 1.2** — zero Blender/Cycles/C++ wrapper dependencies; follow `AGENTS.md` syntax and `--Werror` rules.
+4. **Stay 100% Pure Mojo 1.3** — zero Blender/Cycles/C++ wrapper dependencies; follow `AGENTS.md` syntax and `--Werror` rules.

@@ -422,7 +422,7 @@ def utf16le_ptr_to_utf8(ptr: Int, max_units: Int = 65536) -> String:
     if ptr == 0 or max_units <= 0:
         return String()
     var units = List[UInt16]()
-    var p = Pointer[UInt16, ImmutAnyOrigin](unsafe_from_address=ptr)
+    var p = Pointer[UInt16, ImmAnyOrigin](unsafe_from_address=ptr)
     for i in range(max_units):
         var u = p[unsafe_offset=i]
         if u == 0:
@@ -909,8 +909,8 @@ def _win32_ring_push(
         return False
     var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_addr + 48)
     var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=state_addr + 52)
-    var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
-    var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.relaxed]())
+    var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if (w - r) >= _W32_RING_CAP:
         return False
     var slot_addr = state_addr + _W32_STATE_HDR_BYTES + (w % _W32_RING_CAP) * _W32_RING_SLOT_BYTES
@@ -922,7 +922,7 @@ def _win32_ring_push(
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 28)[unsafe_offset=0] = r_top
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 32)[unsafe_offset=0] = r_right
     Pointer[Int32, origin=MutAnyOrigin](unsafe_from_address=slot_addr + 36)[unsafe_offset=0] = r_bottom
-    w_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(w + 1))
+    w_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int32(w + 1))
     return True
 
 
@@ -958,9 +958,9 @@ def _win32_wndproc_trampoline(
             if state_addr != 0:
                 Pointer[Atomic[Int32], origin=MutAnyOrigin](
                     unsafe_from_address=state_addr
-                )[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(1))
+                )[unsafe_offset=0].store[ordering=Ordering.release](Int32(1))
                 if msg == UInt32(WM_DESTROY):
-                    var fn_post_quit = Pointer[Int, origin=ImmutAnyOrigin](
+                    var fn_post_quit = Pointer[Int, origin=ImmAnyOrigin](
                         unsafe_from_address=state_addr + 16
                     )[unsafe_offset=0]
                     if fn_post_quit != 0:
@@ -970,10 +970,10 @@ def _win32_wndproc_trampoline(
         if msg == UInt32(WM_SETCURSOR) and state_addr != 0:
             var ht = Int(UInt64(lparam) & 0xFFFF)
             if ht == HTCLIENT:
-                var fn_set_cur = Pointer[Int, origin=ImmutAnyOrigin](
+                var fn_set_cur = Pointer[Int, origin=ImmAnyOrigin](
                     unsafe_from_address=state_addr + 32
                 )[unsafe_offset=0]
-                var hcur = Pointer[UInt64, origin=ImmutAnyOrigin](
+                var hcur = Pointer[UInt64, origin=ImmAnyOrigin](
                     unsafe_from_address=state_addr + 40
                 )[unsafe_offset=0]
                 if fn_set_cur != 0 and hcur != 0:
@@ -985,7 +985,7 @@ def _win32_wndproc_trampoline(
         if state_addr != 0 and _win32_is_wndproc_forwarded_msg(msg_i):
             if msg_i == WM_DPICHANGED and lparam != 0:
                 # Copy suggested RECT synchronously while Windows' stack pointer is valid.
-                var rp = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=Int(lparam))
+                var rp = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=Int(lparam))
                 _ = _win32_ring_push(
                     state_addr,
                     msg,
@@ -1000,7 +1000,7 @@ def _win32_wndproc_trampoline(
                 return 0
             _ = _win32_ring_push(state_addr, msg, wparam, lparam)
         var def_proc = (
-            Pointer[Int, origin=ImmutAnyOrigin](unsafe_from_address=state_addr + 8)[unsafe_offset=0]
+            Pointer[Int, origin=ImmAnyOrigin](unsafe_from_address=state_addr + 8)[unsafe_offset=0]
             if state_addr != 0
             else _win32_get_proc(h_user32, "DefWindowProcW")
         )
@@ -1106,68 +1106,6 @@ struct Win32Window(WindowBackend):
         self.ime_caret_y = 0
         self.ime_caret_w = 1
         self.ime_caret_h = 16
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.hwnd = existing.hwnd
-        self.hinstance = existing.hinstance
-        self.hdc = existing.hdc
-        self.width = existing.width
-        self.height = existing.height
-        self.dpi = existing.dpi
-        self.close_requested = existing.close_requested
-        self.focused = existing.focused
-        self.fullscreen = existing.fullscreen
-        self.pointer_locked = existing.pointer_locked
-        self.window_title = existing.window_title^
-        self.clipboard_text = existing.clipboard_text^
-        self.clipboard_owned = existing.clipboard_owned
-        self.high_surrogate = existing.high_surrogate
-        self.saved_style = existing.saved_style
-        self.saved_rect = existing.saved_rect^
-        self.gpu_swapchain = existing.gpu_swapchain
-        self.user32_lib = existing.user32_lib
-        self.gdi32_lib = existing.gdi32_lib
-        self.kernel32_lib = existing.kernel32_lib
-        self.shcore_lib = existing.shcore_lib
-        self.imm32_lib = existing.imm32_lib
-        self.xinput_lib = existing.xinput_lib
-        self.dxgi_lib = existing.dxgi_lib
-        self.shell32_lib = existing.shell32_lib
-        self.procs = existing.procs^
-        self.raw_mouse_registered = existing.raw_mouse_registered
-        self.dxgi_adapter = existing.dxgi_adapter^
-        self.lifecycle_queue = existing.lifecycle_queue^
-        self.vkb_visible = existing.vkb_visible
-        self.safe_insets = existing.safe_insets
-        self.thermal_state = existing.thermal_state
-        self.pending_text_utf8 = existing.pending_text_utf8^
-        self.pending_dropped_files = existing.pending_dropped_files^
-        self.dib_header = existing.dib_header^
-        self.wndproc_state_ptr = existing.wndproc_state_ptr
-        self.active_flag = existing.active_flag
-        self.cursor_hidden = existing.cursor_hidden
-        self.cursor_shape = existing.cursor_shape
-        self.cached_hcursor = existing.cached_hcursor
-        self.ime_active = existing.ime_active
-        self.ime_caret_x = existing.ime_caret_x
-        self.ime_caret_y = existing.ime_caret_y
-        self.ime_caret_w = existing.ime_caret_w
-        self.ime_caret_h = existing.ime_caret_h
-        existing.hwnd = 0
-        existing.hinstance = 0
-        existing.hdc = 0
-        existing.user32_lib = 0
-        existing.gdi32_lib = 0
-        existing.kernel32_lib = 0
-        existing.shcore_lib = 0
-        existing.imm32_lib = 0
-        existing.xinput_lib = 0
-        existing.dxgi_lib = 0
-        existing.shell32_lib = 0
-        existing.gpu_swapchain = 0
-        existing.wndproc_state_ptr = 0
-        existing.cached_hcursor = 0
-        existing.active_flag = False
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -1468,18 +1406,18 @@ struct Win32Window(WindowBackend):
                 )
                 _ = len(iid)
                 if hr >= 0 and factory != 0:
-                    var vtbl = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=factory)[unsafe_offset=0]
-                    var fn_enum1 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=12]
-                    var fn_rel = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=2]
+                    var vtbl = Pointer[Int, ImmAnyOrigin](unsafe_from_address=factory)[unsafe_offset=0]
+                    var fn_enum1 = Pointer[Int, ImmAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=12]
+                    var fn_rel = Pointer[Int, ImmAnyOrigin](unsafe_from_address=vtbl)[unsafe_offset=2]
                     var adapter = 0
                     comptime EnumFn = def(Int, UInt32, Int) thin abi("C") -> Int32
                     comptime RelFn = def(Int) thin abi("C") -> UInt32
                     if fn_enum1 != 0 and Pointer(to=fn_enum1).unsafe_bitcast[EnumFn]()[unsafe_offset=0](
                         factory, 0, Int(Pointer(to=adapter))
                     ) >= 0 and adapter != 0:
-                        var a_vtbl = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=adapter)[unsafe_offset=0]
-                        var fn_desc1 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=10]
-                        var fn_arel = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=2]
+                        var a_vtbl = Pointer[Int, ImmAnyOrigin](unsafe_from_address=adapter)[unsafe_offset=0]
+                        var fn_desc1 = Pointer[Int, ImmAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=10]
+                        var fn_arel = Pointer[Int, ImmAnyOrigin](unsafe_from_address=a_vtbl)[unsafe_offset=2]
                         var desc_buf = List[UInt8](length=WIN32_DXGI_ADAPTER_DESC1_BYTES, fill=0)
                         comptime DescFn = def(Int, Int) thin abi("C") -> Int32
                         if fn_desc1 != 0 and Pointer(to=fn_desc1).unsafe_bitcast[DescFn]()[unsafe_offset=0](
@@ -1640,7 +1578,7 @@ struct Win32Window(WindowBackend):
                 self.dpi = max(96, new_dpi)
             comptime if IS_WINDOWS:
                 if lparam != 0:
-                    var rp = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(lparam))
+                    var rp = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=Int(lparam))
                     self.apply_dpi_changed_rect(
                         self.dpi,
                         rp[unsafe_offset=0],
@@ -1835,21 +1773,21 @@ struct Win32Window(WindowBackend):
             return 0
         var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 48)
         var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.wndproc_state_ptr + 52)
-        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.acquire]())
+        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.relaxed]())
         var drained = 0
         while r < w:
             var slot_addr = self.wndproc_state_ptr + _W32_STATE_HDR_BYTES + (r % _W32_RING_CAP) * _W32_RING_SLOT_BYTES
-            var m_id = Int(Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0])
-            var flags = Pointer[UInt32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 4)[unsafe_offset=0]
-            var wp = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0]
-            var lp = Pointer[Int64, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 16)[unsafe_offset=0]
-            var rl = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 24)[unsafe_offset=0]
-            var rt = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 28)[unsafe_offset=0]
-            var rr = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 32)[unsafe_offset=0]
-            var rb = Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=slot_addr + 36)[unsafe_offset=0]
+            var m_id = Int(Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr)[unsafe_offset=0])
+            var flags = Pointer[UInt32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 4)[unsafe_offset=0]
+            var wp = Pointer[UInt64, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 8)[unsafe_offset=0]
+            var lp = Pointer[Int64, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 16)[unsafe_offset=0]
+            var rl = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 24)[unsafe_offset=0]
+            var rt = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 28)[unsafe_offset=0]
+            var rr = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 32)[unsafe_offset=0]
+            var rb = Pointer[Int32, origin=ImmAnyOrigin](unsafe_from_address=slot_addr + 36)[unsafe_offset=0]
             r += 1
-            r_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int32(r))
+            r_ptr[unsafe_offset=0].store[ordering=Ordering.release](Int32(r))
             if m_id == WM_DPICHANGED and flags != UInt32(0):
                 self.apply_dpi_changed_rect(Int(wp & 0xFFFF), rl, rt, rr, rb)
             else:
@@ -1864,7 +1802,7 @@ struct Win32Window(WindowBackend):
             if self.wndproc_state_ptr != 0:
                 var flag = Pointer[Atomic[Int32], origin=MutAnyOrigin](
                     unsafe_from_address=self.wndproc_state_ptr
-                )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                )[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if flag != 0:
                     self.close_requested = True
             _ = self._drain_wndproc_ring(input)
@@ -1899,7 +1837,7 @@ struct Win32Window(WindowBackend):
             if self.wndproc_state_ptr != 0:
                 var flag = Pointer[Atomic[Int32], origin=MutAnyOrigin](
                     unsafe_from_address=self.wndproc_state_ptr
-                )[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+                )[unsafe_offset=0].load[ordering=Ordering.acquire]()
                 if flag != 0:
                     self.close_requested = True
         else:

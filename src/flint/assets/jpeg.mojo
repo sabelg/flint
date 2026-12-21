@@ -50,12 +50,12 @@ struct JpegBits(Copyable, Movable):
 
     @always_inline
     def _byte(self, idx: Int) -> Int:
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         return Int(p[unsafe_offset=idx])
 
     @always_inline
     def refill(mut self):
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=self.ptr)
         while self.bit_count <= 56:
             if self.position >= self.length or self.hit_marker:
                 break
@@ -1260,7 +1260,7 @@ def encode_jpeg_baseline(pixels: List[UInt32], width: Int, height: Int, quality:
     var res = List[UInt8]()
     if width <= 0 or height <= 0 or width > 65535 or height > 65535:
         return res^
-    if width > Int.MAX // height or len(pixels) < width * height:
+    if width > Int.max // height or len(pixels) < width * height:
         return res^
 
     var q_clamped = max(10, min(100, quality))

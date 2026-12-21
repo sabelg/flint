@@ -1,11 +1,11 @@
 ---
 name: flint-3d-reel
-description: Phased, verification-driven Pure-Mojo 1.2 workflow for building 3D product render reels, staged exploded-view mechanical explainers, chroma-plate alpha cutouts, and seamless motion loops in Flint Engine v5 (`render_reel`, `exploded_view`, `motion_prep`, `flint reel`).
+description: Phased, verification-driven Pure-Mojo 1.3 workflow for building 3D product render reels, staged exploded-view mechanical explainers, chroma-plate alpha cutouts, and seamless motion loops in Flint Engine v5 (`render_reel`, `exploded_view`, `motion_prep`, `flint reel`).
 ---
 
 # Flint 3D Render Reel, Exploded View & Motion Prep (`flint-3d-reel`)
 
-Clean-room 100% Pure Mojo 1.2 adaptation of `open-3d-skills` (`render-reel`, `exploded-view`, `alpha-cutout`, `motion-assets`) for Flint Engine v5 — zero Node, Three.js, OpenCV, Playwright, or FFmpeg dependencies.
+Clean-room 100% Pure Mojo 1.3 adaptation of `open-3d-skills` (`render-reel`, `exploded-view`, `alpha-cutout`, `motion-assets`) for Flint Engine v5 — zero Node, Three.js, OpenCV, Playwright, or FFmpeg dependencies.
 
 ## 1. Workflow Phases
 

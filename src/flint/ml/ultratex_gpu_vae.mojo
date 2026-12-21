@@ -118,7 +118,7 @@ def _softmax(
     if row >= Int(rows):
         return
     var base = row * Int(columns)
-    var peak = -Float32.MAX
+    var peak = -Float32.max
     for j in range(lane, Int(columns), 32):
         peak = max(peak, scores.unsafe_load(base + j))
     comptime for b in range(5):
@@ -162,7 +162,7 @@ def _group_partials(
     comptime for b in range(5):
         total += shuffle_xor(total, UInt32(1 << b))
         square += shuffle_xor(square, UInt32(1 << b))
-    var sums = unsafe_stack_allocation[8, Float64, address_space=.SHARED]()
+    var sums = unsafe_stack_allocation[8, Float64, address_space=.shared]()
     if tid % 32 == 0:
         sums.unsafe_store(tid // 32, total)
         sums.unsafe_store(4 + tid // 32, square)
@@ -229,7 +229,7 @@ def _normalize_image(
 
 
 struct UltraTexVaeGpu(Movable):
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var names: Dict[String, Int]
     var kernels: List[DeviceBuffer[DType.float32]]
     var biases: List[DeviceBuffer[DType.float32]]

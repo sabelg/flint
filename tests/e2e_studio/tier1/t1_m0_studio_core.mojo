@@ -1407,13 +1407,13 @@ def run_pending_m3_m0_runtime_checks(mut runner: StudioSuiteRunner, tmp: String)
     var has_gizmo_space_action = False
     for ai in range(len(studio_gw.input_map.actions)):
         var an = studio_gw.input_map.actions[ai].name
-        if an.find("gizmo") >= 0 and (an.find("space") >= 0 or an.find("local") >= 0 or an.find("world") >= 0):
+        if an.find("gizmo").or_else(-1) >= 0 and (an.find("space").or_else(-1) >= 0 or an.find("local").or_else(-1) >= 0 or an.find("world").or_else(-1) >= 0):
             has_gizmo_space_action = True
     var has_gizmo_space_menu = False
     for gi in range(len(studio_gw.menu.bar.groups)):
         for ii in range(len(studio_gw.menu.bar.groups[gi].items)):
             var mt = studio_gw.menu.bar.groups[gi].items[ii].title
-            if mt.find("Local") >= 0 or mt.find("World") >= 0 or mt.find("Space") >= 0:
+            if mt.find("Local").or_else(-1) >= 0 or mt.find("World").or_else(-1) >= 0 or mt.find("Space").or_else(-1) >= 0:
                 has_gizmo_space_menu = True
     studio_gw.shutdown()
     _ = runner.check(
@@ -1429,9 +1429,9 @@ def run_pending_m3_m0_runtime_checks(mut runner: StudioSuiteRunner, tmp: String)
     var dirty_prims = studio_dq.ui_ctx.draw_list.count()
     var win_ptr = studio_dq.app.resources.get_ptr[WindowStateResource]()
     var has_star = (
-        studio_dq.menu.message.find("*") >= 0
-        or studio_dq.app.config.title.find("*") >= 0
-        or (Bool(win_ptr) and win_ptr.value()[unsafe_offset=0].title.find("*") >= 0)
+        studio_dq.menu.message.find("*").or_else(-1) >= 0
+        or studio_dq.app.config.title.find("*").or_else(-1) >= 0
+        or (Bool(win_ptr) and win_ptr.value()[unsafe_offset=0].title.find("*").or_else(-1) >= 0)
     )
     var dq_inp = InputState()
     dq_inp.begin_frame()

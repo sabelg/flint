@@ -433,8 +433,8 @@ def test_pillar1_sync2_recorder_and_device_fault() raises:
     assert_equal(rep.vendor_infos[0].fault_code, UInt64(0xDEAD))
     assert_equal(len(rep.breadcrumbs), 3)
     var summary = rob.extract_fault_summary()
-    assert_true(summary.find("WRITE_INVALID") >= 0)
-    assert_true(summary.find("DeferredShade") >= 0)
+    assert_true(summary.find("WRITE_INVALID").or_else(-1) >= 0)
+    assert_true(summary.find("DeferredShade").or_else(-1) >= 0)
 
     # 4. Live Vulkan 1.3 vkQueueSubmit2 smoke test (if Vulkan ICD is present)
     var vk = VulkanGpu()
@@ -628,16 +628,16 @@ def test_pillar3_shader_ir_v2_and_transpiler() raises:
     var wgsl = emit_compute_wgsl(ir)
     var vw = validate_wgsl_source(wgsl)
     assert_true(vw.valid)
-    assert_true(wgsl.find("@compute @workgroup_size(64, 1, 1)") >= 0)
-    assert_true(wgsl.find("var<workgroup>") >= 0)
-    assert_true(wgsl.find("workgroupBarrier()") >= 0)
+    assert_true(wgsl.find("@compute @workgroup_size(64, 1, 1)").or_else(-1) >= 0)
+    assert_true(wgsl.find("var<workgroup>").or_else(-1) >= 0)
+    assert_true(wgsl.find("workgroupBarrier()").or_else(-1) >= 0)
 
     var glsl = emit_compute_glsl(ir)
     var vg = validate_glsl_es300_source(glsl)
     assert_true(vg.valid)
-    assert_true(glsl.find("layout(local_size_x = 64") >= 0)
-    assert_true(glsl.find("shared float flint_lds_") >= 0)
-    assert_true(glsl.find("barrier();") >= 0)
+    assert_true(glsl.find("layout(local_size_x = 64").or_else(-1) >= 0)
+    assert_true(glsl.find("shared float flint_lds_").or_else(-1) >= 0)
+    assert_true(glsl.find("barrier();").or_else(-1) >= 0)
 
     # 2. SurfaceShader dead 39-input/16-param bloat elimination + WPO + shading_model propagation
     var surf = SurfaceShader("v6_trimmed", _sample_surface_eval, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
@@ -651,10 +651,10 @@ def test_pillar3_shader_ir_v2_and_transpiler() raises:
 
     var swgsl = emit_surface_wpo_wgsl(sir)
     assert_true(validate_wgsl_source(swgsl).valid)
-    assert_true(swgsl.find("fn flint_eval_wpo(") >= 0)
+    assert_true(swgsl.find("fn flint_eval_wpo(").or_else(-1) >= 0)
     var sglsl = emit_surface_wpo_glsl_es300(sir)
     assert_true(validate_glsl_es300_source(sglsl).valid)
-    assert_true(sglsl.find("vec3 flint_eval_wpo(") >= 0)
+    assert_true(sglsl.find("vec3 flint_eval_wpo(").or_else(-1) >= 0)
     _ = emit_surface_wgsl(sir)
     _ = emit_surface_glsl_es300(sir)
     print("  [PASS] Pillar 3: IR-first ShaderIrGraph v2 (const-fold/CSE/DCE -> SPIR-V/WGSL/GLSL + SurfaceShader bloat DCE)")
@@ -2103,8 +2103,8 @@ def test_pillar15_v15_production_cutover() raises:
     _assert_spv_valid(sh_cdlod.compile_spirv_wpo_forward_vertex(), "v15 #077: compile_spirv_wpo_forward_vertex Forward ABI SPIR-V")
     var wpo_wgsl = sh_cdlod.compile_wpo_wgsl()
     var wpo_glsl = sh_cdlod.compile_wpo_glsl_es300()
-    assert_true(wpo_wgsl.find("inp.instance_param") >= 0 and wpo_wgsl.find("inp.vertex_ao") >= 0, "v15 #077: WGSL emits live inp.instance_param & inp.vertex_ao")
-    assert_true(wpo_glsl.find("inp.instance_param") >= 0 and wpo_glsl.find("inp.vertex_ao") >= 0, "v15 #077: GLSL emits live inp.instance_param & inp.vertex_ao")
+    assert_true(wpo_wgsl.find("inp.instance_param").or_else(-1) >= 0 and wpo_wgsl.find("inp.vertex_ao").or_else(-1) >= 0, "v15 #077: WGSL emits live inp.instance_param & inp.vertex_ao")
+    assert_true(wpo_glsl.find("inp.instance_param").or_else(-1) >= 0 and wpo_glsl.find("inp.vertex_ao").or_else(-1) >= 0, "v15 #077: GLSL emits live inp.instance_param & inp.vertex_ao")
     _assert_spv_valid(compile_sota_layered_material_shader(BrushedSpunMetalNode()), "v15 #077: 7-arg SurfaceMaterialInputs layered material shader")
 
     # IR_OP_RAY_QUERY lowering via ShaderIrBuilder -> lower_ir_to_spirv

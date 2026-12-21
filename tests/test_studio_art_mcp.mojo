@@ -68,7 +68,7 @@ def _mcp_init(
         assets,
         pool,
     )
-    assert_true(resp.find('"protocolVersion":"2025-06-18"') >= 0, "initialize failed: " + resp)
+    assert_true(resp.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "initialize failed: " + resp)
 
 
 def _mcp_call(
@@ -93,7 +93,7 @@ def _mcp_call(
 
 
 def _extract_result_ok(resp: String) -> Bool:
-    return resp.find('"isError":false') >= 0 and resp.find('"ok":true') >= 0
+    return resp.find('"isError":false').or_else(-1) >= 0 and resp.find('"ok":true').or_else(-1) >= 0
 
 
 def _assert_png_nonempty_and_dims(path: String, exp_w: Int, exp_h: Int) raises:
@@ -136,9 +136,9 @@ def test_art_mcp_tools_registered_and_mutating() raises:
     expected.append("scene.batch_apply")
     for i in range(len(expected)):
         var name = expected[i]
-        assert_true(list_resp.find('"' + name + '"') >= 0, "missing tool in tools/list: " + name)
+        assert_true(list_resp.find('"' + name + '"').or_else(-1) >= 0, "missing tool in tools/list: " + name)
         assert_true(mcp_tool_is_mutating(name), "expected mutating=True for " + name)
-    assert_true(list_resp.find('"outputSchema"') >= 0, "2025-06-18 must expose outputSchema")
+    assert_true(list_resp.find('"outputSchema"').or_else(-1) >= 0, "2025-06-18 must expose outputSchema")
 
 
 def test_mood_atmosphere_aliases_and_errors() raises:
@@ -186,7 +186,7 @@ def test_mood_atmosphere_aliases_and_errors() raises:
     # Invalid mood must fail cleanly without changing current mood.
     var prev_mood = studio.art_env.mood_name
     var bad_m = _mcp_call(mcp, studio, assets, pool, 30, "scene.set_mood", '{"mood":"not_a_real_mood"}')
-    assert_true(bad_m.find('"isError":true') >= 0, "invalid mood must return isError:true: " + bad_m)
+    assert_true(bad_m.find('"isError":true').or_else(-1) >= 0, "invalid mood must return isError:true: " + bad_m)
     assert_equal(studio.art_env.mood_name, prev_mood)
 
     # render.set_atmosphere parameters + validation error handling.
@@ -205,7 +205,7 @@ def test_mood_atmosphere_aliases_and_errors() raises:
     assert_true(abs(studio.art_env.weather_wetness - Float32(0.6)) < Float32(1e-4))
 
     var atmo_bad = _mcp_call(mcp, studio, assets, pool, 32, "render.set_atmosphere", '{"exposure":-0.5}')
-    assert_true(atmo_bad.find('"isError":true') >= 0, "negative exposure must error: " + atmo_bad)
+    assert_true(atmo_bad.find('"isError":true').or_else(-1) >= 0, "negative exposure must error: " + atmo_bad)
     assert_true(abs(studio.art_env.exposure - Float32(1.35)) < Float32(1e-4), "failed set_atmosphere mutated exposure")
 
 
@@ -267,7 +267,7 @@ def test_procedural_mesh_material_override_and_bindless_slots() raises:
         "material.create_procedural",
         '{"name":"bad_mat","preset":"nonexistent_preset_xyz"}',
     )
-    assert_true(m_bad.find('"isError":true') >= 0, "unknown material preset must fail: " + m_bad)
+    assert_true(m_bad.find('"isError":true').or_else(-1) >= 0, "unknown material preset must fail: " + m_bad)
 
     # Create procedural meshes using shape / primitive / kind / type aliases + physics + named material.
     var count0 = studio.live_entity_count()
@@ -316,7 +316,7 @@ def test_procedural_mesh_material_override_and_bindless_slots() raises:
         "procedural.create_mesh",
         '{"name":"BadMesh","shape":"hypercube_99d"}',
     )
-    assert_true(pm_bad.find('"isError":true') >= 0, "invalid shape must fail: " + pm_bad)
+    assert_true(pm_bad.find('"isError":true').or_else(-1) >= 0, "invalid shape must fail: " + pm_bad)
     assert_equal(studio.live_entity_count(), cnt_before_err)
 
     var pm_neg = _mcp_call(
@@ -328,7 +328,7 @@ def test_procedural_mesh_material_override_and_bindless_slots() raises:
         "procedural.create_mesh",
         '{"name":"NegMesh","shape":"sphere","radius":-1.0}',
     )
-    assert_true(pm_neg.find('"isError":true') >= 0, "negative radius must fail: " + pm_neg)
+    assert_true(pm_neg.find('"isError":true').or_else(-1) >= 0, "negative radius must fail: " + pm_neg)
     assert_equal(studio.live_entity_count(), cnt_before_err)
 
     # Verify MaterialOverrideComponent.enabled == False on procedural meshes so
@@ -474,7 +474,7 @@ def test_light_spawn_camera_set_view_and_errors() raises:
 
     var cnt_before_bad_light = studio.live_entity_count()
     var lbad = _mcp_call(mcp, studio, assets, pool, 13, "light.spawn", '{"kind":"laser_beam","intensity":-1.0}')
-    assert_true(lbad.find('"isError":true') >= 0, "bad light must error: " + lbad)
+    assert_true(lbad.find('"isError":true').or_else(-1) >= 0, "bad light must error: " + lbad)
     assert_equal(studio.live_entity_count(), cnt_before_bad_light)
 
     # camera.set_view aliases: eye / position / pos and target / look_at / center.
@@ -511,7 +511,7 @@ def test_light_spawn_camera_set_view_and_errors() raises:
         "camera.set_view",
         '{"eye":[1,2,3],"target":[1,2,3]}',
     )
-    assert_true(cam_bad.find('"isError":true') >= 0, "degenerate eye==target must error: " + cam_bad)
+    assert_true(cam_bad.find('"isError":true').or_else(-1) >= 0, "degenerate eye==target must error: " + cam_bad)
     assert_true(abs(studio.fov_y_deg - Float32(44.0)) < Float32(1e-3))
 
 
@@ -537,7 +537,7 @@ def test_batch_apply_atomic_rollback_undo_and_single_gate() raises:
     # 1. Failing batch mid-way must roll back ALL prior ops & leave undo_depth=0.
     var bad_batch = '{"ops":[{"tool":"scene.set_mood","arguments":{"mood":"neon_rain"}},{"tool":"procedural.create_mesh","arguments":{"name":"RollbackBox","shape":"box"}},{"tool":"camera.set_view","arguments":{"eye":[1,1,1],"target":[1,1,1]}},{"tool":"light.spawn","arguments":{"kind":"point"}}]}'
     var bad_resp = _mcp_call(mcp, studio, assets, pool, 10, "scene.batch_apply", bad_batch)
-    assert_true(bad_resp.find('"isError":true') >= 0, "mid-failing batch must return isError:true: " + bad_resp)
+    assert_true(bad_resp.find('"isError":true').or_else(-1) >= 0, "mid-failing batch must return isError:true: " + bad_resp)
     assert_equal(studio.live_entity_count(), base_cnt)
     assert_equal(studio.state_hash(), base_hash)
     assert_equal(studio.art_env.mood_name, base_mood)
@@ -551,7 +551,7 @@ def test_batch_apply_atomic_rollback_undo_and_single_gate() raises:
 
     var good_args = '{"actions":[{"tool":"scene.set_mood","arguments":{"mood":"golden_hour"}},{"tool":"material.create_procedural","arguments":{"name":"BatchGold","pattern":"brushed_metal","color":[0.95,0.75,0.35]}},{"tool":"procedural.create_mesh","arguments":{"name":"BatchSculpt","shape":"torus_knot","position":[0,1.2,0],"material":"BatchGold"}},{"tool":"light.spawn","arguments":{"name":"BatchKey","kind":"point","position":[3,4,4],"intensity":8.0}},{"tool":"camera.set_view","arguments":{"eye":[4,3,6],"target":[0,1,0],"fov":48.0}}]}'
     var blocked = _mcp_call(mcp, studio, assets, pool, 11, "scene.batch_apply", good_args)
-    assert_true(blocked.find("approval_required") >= 0, "batch must be gated once: " + blocked)
+    assert_true(blocked.find("approval_required").or_else(-1) >= 0, "batch must be gated once: " + blocked)
     assert_equal(studio.live_entity_count(), base_cnt)
     var evs1 = mcp.take_tool_events()
     assert_equal(len(evs1), 1)
@@ -623,7 +623,7 @@ def test_capture_viewport_pixel_diffs_and_clamp() raises:
         '{"output_path":"' + p0_rep + '","width":160,"height":120,"reference_path":"' + p0 + '"}',
     )
     assert_true(_extract_result_ok(c0_rep), "cap_0_rep failed: " + c0_rep)
-    assert_true(c0_rep.find('"has_flip_diff":true') >= 0)
+    assert_true(c0_rep.find('"has_flip_diff":true').or_else(-1) >= 0)
     var dec0 = decode_png(read_bytes(p0))
     var dec0_rep = decode_png(read_bytes(p0_rep))
     var self_flip = flip_mean(flip_error_map(dec0.pixels, dec0_rep.pixels, 160, 120))
@@ -802,7 +802,7 @@ def test_scene_save_load_art_env_and_camera_roundtrip() raises:
 
     # Loading a .flscn with Float64-finite numbers that overflow Float32 (1e40 / -1e40) must remain finite & bounded.
     var overflow_path = ws + "/overflow_f32.flscn"
-    var ov_close = legacy_str.rfind("}")
+    var ov_close = legacy_str.rfind("}").or_else(-1)
     assert_true(ov_close >= 0)
     var ov_before = String(legacy_str[byte=:ov_close]).rstrip(" \t\r\n")
     var ov_json = (
@@ -886,10 +886,10 @@ def test_set_atmosphere_and_param_aliases_adversarial() raises:
 
     # Negative bloom_intensity / ambient_intensity must fail cleanly
     var bad_blm = _mcp_call(mcp, studio, assets, pool, 13, "render.set_atmosphere", '{"bloom_intensity":-0.2}')
-    assert_true(bad_blm.find('"isError":true') >= 0)
+    assert_true(bad_blm.find('"isError":true').or_else(-1) >= 0)
     assert_true(abs(studio.art_env.bloom_intensity - Float32(0.33)) < Float32(1e-4))
     var bad_amb = _mcp_call(mcp, studio, assets, pool, 14, "render.set_atmosphere", '{"ambient_intensity":-0.5}')
-    assert_true(bad_amb.find('"isError":true') >= 0)
+    assert_true(bad_amb.find('"isError":true').or_else(-1) >= 0)
     assert_true(abs(studio.art_env.ibl_intensity - Float32(0.85)) < Float32(1e-4))
 
     # C2-G2: material.create_procedural opacity & emissive Vec3 + light.spawn cone_angle
@@ -1071,8 +1071,8 @@ def test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema() raises
             + '{"tool":"' + tool + '","arguments":{"path":"build/x.flscn","output_path":"build/x.png","preset":"material_orb"}}]}'
         )
         var r = _mcp_call(mcp, studio, assets, pool, 100 + i, "scene.batch_apply", batch)
-        assert_true(r.find('"isError":true') >= 0, "disallowed tool must fail in batch_apply: " + tool + " -> " + r)
-        assert_true(r.find("allowlist") >= 0, "error must cite allowlist for " + tool + ": " + r)
+        assert_true(r.find('"isError":true').or_else(-1) >= 0, "disallowed tool must fail in batch_apply: " + tool + " -> " + r)
+        assert_true(r.find("allowlist").or_else(-1) >= 0, "error must cite allowlist for " + tool + ": " + r)
         assert_equal(studio.live_entity_count(), base_cnt)
         assert_equal(studio.state_hash(), base_hash)
     assert_equal(len(studio.undo_stack), 0)
@@ -1091,7 +1091,7 @@ def test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema() raises
         '{"output_path":"build/../src/escape.png","width":64,"height":64}',
     )
     assert_true(
-        cap_trav.find("approval_required") >= 0,
+        cap_trav.find("approval_required").or_else(-1) >= 0,
         "build/../src/escape.png traversal must be gated as outside scratch: " + cap_trav,
     )
 
@@ -1100,7 +1100,7 @@ def test_batch_apply_strict_allowlist_capture_gate_and_editor_id_schema() raises
         '{"output_path":"src/overwrite.png","width":64,"height":64}',
     )
     assert_true(
-        cap_outside.find("approval_required") >= 0,
+        cap_outside.find("approval_required").or_else(-1) >= 0,
         "src/overwrite.png must be gated as outside scratch: " + cap_outside,
     )
 
@@ -1226,13 +1226,13 @@ def test_rgbmocap_studio_workflow_honest() raises:
     studio.mocap.selected_backend = MOCAP_BACKEND_RTMPOSE_MBERT
     studio._trigger_mocap_capture()
     assert_true(
-        studio.mocap.status_message.find("unavailable") < 0,
+        studio.mocap.status_message.find("unavailable").or_else(-1) < 0,
         "RTMPose+MotionBERT must not report stale runner unavailable: " + studio.mocap.status_message,
     )
     assert_true(
-        studio.mocap.status_message.find("cache empty") >= 0
-        or studio.mocap.status_message.find("Cleaned") >= 0
-        or studio.mocap.status_message.find("RTMPose") >= 0,
+        studio.mocap.status_message.find("cache empty").or_else(-1) >= 0
+        or studio.mocap.status_message.find("Cleaned").or_else(-1) >= 0
+        or studio.mocap.status_message.find("RTMPose").or_else(-1) >= 0,
         studio.mocap.status_message,
     )
 
@@ -1242,7 +1242,7 @@ def test_rgbmocap_studio_workflow_honest() raises:
     studio.select_entity(unrigged)
     assert_true(studio._apply_mocap_to_selected_entity())
     assert_true(
-        studio.mocap.status_message.find("Root-pose preview") >= 0,
+        studio.mocap.status_message.find("Root-pose preview").or_else(-1) >= 0,
         "non-rigged apply must be labeled as Root-pose preview: " + studio.mocap.status_message,
     )
 
@@ -1253,7 +1253,7 @@ def test_rgbmocap_studio_workflow_honest() raises:
     _ = studio.app.world.insert[SkeletonComponent](rigged_e, SkeletonComponent(0, skel^, True))
     studio.select_entity(rigged)
     assert_true(studio._apply_mocap_to_selected_entity())
-    assert_true(studio.mocap.status_message.find("Attached") >= 0, studio.mocap.status_message)
+    assert_true(studio.mocap.status_message.find("Attached").or_else(-1) >= 0, studio.mocap.status_message)
     assert_true(studio.app.world.has[AnimatorComponent](rigged_e), "AnimatorComponent must be attached")
     var sk_ptr = studio.app.world.get_ptr[SkeletonComponent](rigged_e)
     var ac_cache = studio.app.resources.get_ptr[AnimAssetCache]()
@@ -1434,14 +1434,14 @@ def test_v14g_unrender_auto_seed_and_mp4_schemas() raises:
         '{"image_path":"unrender_ref.png","mesh_preset":"box","iters":4,"auto_seed_camera":true}',
     )
     assert_true(
-        ur.find('"isError":false') >= 0 and (ur.find('\\"ok\\":true') >= 0 or ur.find('"ok":true') >= 0),
+        ur.find('"isError":false').or_else(-1) >= 0 and (ur.find('\\"ok\\":true').or_else(-1) >= 0 or ur.find('"ok":true').or_else(-1) >= 0),
         "#017: render.unrender_fit must succeed on workspace PNG via decode_image_auto: " + ur,
     )
     assert_true(
-        ur.find("auto_seed_camera") >= 0
-        and ur.find("camera_seeded") >= 0
-        and ur.find("detected_lines") >= 0
-        and ur.find("used_image") >= 0,
+        ur.find("auto_seed_camera").or_else(-1) >= 0
+        and ur.find("camera_seeded").or_else(-1) >= 0
+        and ur.find("detected_lines").or_else(-1) >= 0
+        and ur.find("used_image").or_else(-1) >= 0,
         ur,
     )
 
@@ -1510,7 +1510,7 @@ def test_v16g_live_video_scene_path_and_extracted_mcp_art() raises:
         '{"scene_path":"live","width":32,"height":24,"frames":4,"fps":12,"mp4_out":"live_vid.mp4","codec":"avc1","mp4_with_audio":false}',
     )
     assert_true(_extract_result_ok(vid_live), "#105: studio.render_programmatic_video(scene_path=live) failed: " + vid_live)
-    assert_true(vid_live.find("scene:live") >= 0, vid_live)
+    assert_true(vid_live.find("scene:live").or_else(-1) >= 0, vid_live)
     assert_true(file_size(ws + "/live_vid.mp4") > 0, "#105: live_vid.mp4 must be non-empty")
 
     # Save live scene to .flscn and render via scene_path="<file>.flscn"
@@ -1522,7 +1522,7 @@ def test_v16g_live_video_scene_path_and_extracted_mcp_art() raises:
         '{"scene_path":"live_scene.flscn","width":32,"height":24,"frames":4,"fps":12,"gif_out":"flscn_vid.gif"}',
     )
     assert_true(_extract_result_ok(vid_flscn), "#105: studio.render_programmatic_video(scene_path=.flscn) failed: " + vid_flscn)
-    assert_true(vid_flscn.find("scene:live_scene.flscn") >= 0, vid_flscn)
+    assert_true(vid_flscn.find("scene:live_scene.flscn").or_else(-1) >= 0, vid_flscn)
     assert_true(file_size(ws + "/flscn_vid.gif") > 0, "#105: flscn_vid.gif must be non-empty")
 
     # 2. #089: Extracted mcp_art.mojo handlers dispatch cleanly
@@ -1595,8 +1595,8 @@ def test_v19g_multimesh_certify_srgb_sh9_and_uv_mask() raises:
     )
     assert_true(_extract_result_ok(cert_r), "#017: render.certify_asset failed: " + cert_r)
     assert_true(
-        cert_r.find('"triangle_count":' + String(tris_both)) >= 0
-        or cert_r.find('\\"triangle_count\\":' + String(tris_both)) >= 0,
+        cert_r.find('"triangle_count":' + String(tris_both)).or_else(-1) >= 0
+        or cert_r.find('\\"triangle_count\\":' + String(tris_both)).or_else(-1) >= 0,
         "#017: render.certify_asset must merge ALL meshes (expected " + String(tris_both) + " tris, not " + String(tris_single) + "): " + cert_r,
     )
 
@@ -1625,11 +1625,11 @@ def test_v19g_multimesh_certify_srgb_sh9_and_uv_mask() raises:
     )
     assert_true(_extract_result_ok(fit_r), "#085: studio.fit_material_from_image failed: " + fit_r)
     assert_true(
-        fit_r.find('"used_scene_sh9":true') >= 0 or fit_r.find('\\"used_scene_sh9\\":true') >= 0,
+        fit_r.find('"used_scene_sh9":true').or_else(-1) >= 0 or fit_r.find('\\"used_scene_sh9\\":true').or_else(-1) >= 0,
         "#085: studio.fit_material_from_image must wire MaterialFitConfig.set_scene_sh9: " + fit_r,
     )
     assert_true(
-        fit_r.find('"used_uv_atlas_mask":true') >= 0 or fit_r.find('\\"used_uv_atlas_mask\\":true') >= 0,
+        fit_r.find('"used_uv_atlas_mask":true').or_else(-1) >= 0 or fit_r.find('\\"used_uv_atlas_mask\\":true').or_else(-1) >= 0,
         "#085: studio.fit_material_from_image must wire rasterize_uv_atlas_mask: " + fit_r,
     )
     assert_true(studio.fit_selected_entity_material_swatch(), "#085: fit_selected_entity_material_swatch must succeed with SH9 + UV mask")
@@ -1656,8 +1656,8 @@ def test_v20g_fit_material_load_image_rgb_linear_png_and_jpeg() raises:
         '{"image_path":"wide_brick.png","name":"v20g_wide_png","steps":4,"num_starts":1,"use_gpu":false}',
     )
     assert_true(_extract_result_ok(r_png), "#085: oversized PNG fit via load_image_rgb_linear failed: " + r_png)
-    assert_true(r_png.find('"source":"png"') >= 0 or r_png.find('\\"source\\":\\"png\\"') >= 0)
-    assert_true(r_png.find('"fit_resolution":16') >= 0 or r_png.find('\\"fit_resolution\\":16') >= 0)
+    assert_true(r_png.find('"source":"png"').or_else(-1) >= 0 or r_png.find('\\"source\\":\\"png\\"').or_else(-1) >= 0)
+    assert_true(r_png.find('"fit_resolution":16').or_else(-1) >= 0 or r_png.find('\\"fit_resolution\\":16').or_else(-1) >= 0)
 
     # 2. Baseline JPEG reference photo (32x32) decoded via load_image_rgb_linear
     var jpg_px = List[UInt32](length=32 * 32, fill=UInt32(0xFF4090B8))
@@ -1671,7 +1671,7 @@ def test_v20g_fit_material_load_image_rgb_linear_png_and_jpeg() raises:
         '{"image_path":"ceramic_ref.jpg","name":"v20g_jpeg_mat","steps":4,"num_starts":1,"use_gpu":false}',
     )
     assert_true(_extract_result_ok(r_jpg), "#085: JPEG fit via load_image_rgb_linear failed: " + r_jpg)
-    assert_true(r_jpg.find('"source":"jpeg"') >= 0 or r_jpg.find('\\"source\\":\\"jpeg\\"') >= 0)
+    assert_true(r_jpg.find('"source":"jpeg"').or_else(-1) >= 0 or r_jpg.find('\\"source\\":\\"jpeg\\"').or_else(-1) >= 0)
 
     # 3. Invalid non-PNG/JPEG file must fail cleanly
     var bad_p = ws + "/not_an_image.bin"

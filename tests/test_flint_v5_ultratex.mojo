@@ -281,7 +281,7 @@ def _test_seed() raises:
         assert_equal(noise.f[at[i]], expected[i])
 
 
-def _test_device_blocks(ctx: DeviceContext) raises:
+def _test_device_blocks(ctx: DeviceContext[]) raises:
     var x = Tensor.zeros([33, 128])
     var m = Tensor.zeros([1, 384])
     for i in range(len(x.f)):
@@ -322,7 +322,7 @@ def _test_device_blocks(ctx: DeviceContext) raises:
         assert_equal(result.f[pos[i]], expected[i])
 
 
-def _test_gpu_projection(ctx: DeviceContext) raises:
+def _test_gpu_projection(ctx: DeviceContext[]) raises:
     var m = 37
     var n = 96
     var k = 64

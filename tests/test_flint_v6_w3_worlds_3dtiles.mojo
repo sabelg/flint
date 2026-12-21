@@ -716,7 +716,7 @@ def test_pillar5_3dtiles_11_frustum_formats_metadata_and_async_streamer() raises
     var http_reqs = plan_3dtiles_http_requests(culled_sel, 4, 65536)
     assert_equal(len(http_reqs), 1)
     assert_true(http_reqs[0].is_https)
-    assert_true(http_reqs[0].to_http_headers().find("Range: bytes=0-65535") >= 0)
+    assert_true(http_reqs[0].to_http_headers().find("Range: bytes=0-65535").or_else(-1) >= 0)
 
     # 2. OGC 3D Tiles 1.1 `.subtree` binary availability parser
     var subt_bytes = _make_binary_subtree_fixture()
@@ -746,7 +746,7 @@ def test_pillar5_3dtiles_11_frustum_formats_metadata_and_async_streamer() raises
     assert_equal(parsed_b3[2].query_feature_metadata(1, "name"), "Minato Tower")
     assert_equal(parsed_b3[2].query_feature_metadata(1, "height_m"), "296")
     var meta_web = export_3dtiles_metadata_json(parsed_b3[2])
-    assert_true(meta_web.find("Minato Tower") >= 0)
+    assert_true(meta_web.find("Minato Tower").or_else(-1) >= 0)
 
     # 4. `.pnts`, `.i3dm`, and `.cmpt` tile payload parsers
     var pnts_bytes = _make_pnts_fixture()

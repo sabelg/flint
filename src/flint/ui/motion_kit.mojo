@@ -793,7 +793,8 @@ struct NumberTicker(Copyable, ImplicitlyCopyable, Movable):
         var frac = a % pow10
         var fs = String(frac)
         while fs.byte_length() < d:
-            fs = "0" + fs
+            var updated_fs = "0" + fs
+            fs = updated_fs^
         return ("-" if neg else "") + String(whole) + "." + fs + suffix
 
 

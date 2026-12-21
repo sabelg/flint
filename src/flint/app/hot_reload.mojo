@@ -121,12 +121,12 @@ def _host_despawn(world_addr: Int, entity_bits: UInt64) abi("C") -> Int32:
 
 
 def _host_is_alive(world_addr: Int, entity_bits: UInt64) abi("C") -> Int32:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return Int32(1) if world.is_alive(Entity.from_bits(entity_bits)) else Int32(0)
 
 
 def _host_entity_count(world_addr: Int) abi("C") -> Int:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return world.entity_count()
 
 
@@ -143,7 +143,7 @@ def _host_insert_comp(world_addr: Int, entity_bits: UInt64, tid: Int, src_ptr: I
 
 
 def _host_get_comp(world_addr: Int, entity_bits: UInt64, tid: Int) abi("C") -> Int:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return world.get_raw_ptr(Entity.from_bits(entity_bits), tid)
 
 
@@ -153,7 +153,7 @@ def _host_get_comp_mut(world_addr: Int, entity_bits: UInt64, tid: Int) abi("C") 
 
 
 def _host_has_comp(world_addr: Int, entity_bits: UInt64, tid: Int) abi("C") -> Int32:
-    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref world = Pointer[World, ImmAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
     return Int32(1) if world.has_by_type_id(Entity.from_bits(entity_bits), tid) else Int32(0)
 
 
@@ -185,7 +185,7 @@ def _host_upsert_res(res_addr: Int, res_id: UInt64, byte_size: Int, src_ptr: Int
 
 
 def _host_get_res(res_addr: Int, res_id: UInt64) abi("C") -> Int:
-    ref res = Pointer[Resources, ImmutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
+    ref res = Pointer[Resources, ImmAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
     var idx = res.find_index(res_id)
     if res.gameplay_load_active and idx >= 0 and not res.slots[idx].is_pod:
         return 0  # candidate initialization may mutate only checkpointed resource values
@@ -199,7 +199,7 @@ def _host_register_pod_schema(
         return -1
     var buf = List[UInt8](capacity=bytes_len)
     buf.resize(unsafe_uninit_length=bytes_len)
-    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bytes_ptr)
+    var src = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=bytes_ptr)
     for bi in range(bytes_len):
         buf[bi] = src[unsafe_offset=bi]
     try:
@@ -358,8 +358,8 @@ def _lstat_mode_uid(path: String) -> Tuple[Bool, UInt32, UInt32]:
         _ = len(buf)
         return (False, UInt32(0), UInt32(0))
     var base = Int(buf.unsafe_ptr())
-    var mode = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
-    var uid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=base + _HR_STAT_UID_OFF)[unsafe_offset=0]
+    var mode = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=base + _HR_STAT_MODE_OFF)[unsafe_offset=0]
+    var uid = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=base + _HR_STAT_UID_OFF)[unsafe_offset=0]
     _ = len(buf)
     return (True, mode, uid)
 
@@ -429,9 +429,9 @@ def _ensure_private_hotreload_dir() -> String:
 
 
 def _sanitize_stage_basename(raw_prefix: String) -> String:
-    var slash = raw_prefix.rfind("/")
+    var slash = raw_prefix.rfind("/").or_else(-1)
     var name = String(raw_prefix[byte=slash + 1 : raw_prefix.byte_length()]) if slash >= 0 else raw_prefix
-    if name.byte_length() == 0 or name == "." or name == ".." or name.find("..") >= 0:
+    if name.byte_length() == 0 or name == "." or name == ".." or name.find("..").or_else(-1) >= 0:
         return String("flint-hotreload-gen")
     return name^
 
@@ -439,7 +439,7 @@ def _sanitize_stage_basename(raw_prefix: String) -> String:
 def _resolve_safe_stage_prefix(raw_prefix: String) -> String:
     var my_uid = external_call["getuid", UInt32]()
     if raw_prefix.byte_length() > 0 and raw_prefix != "/tmp" and not raw_prefix.startswith("/tmp/"):
-        var slash = raw_prefix.rfind("/")
+        var slash = raw_prefix.rfind("/").or_else(-1)
         if slash > 0:
             var parent = String(raw_prefix[byte=0:slash])
             if _is_private_dir(parent, my_uid):
@@ -538,16 +538,16 @@ def _hr_alloc_dispatch_slot() -> Tuple[Int, Int64]:
         return (-1, Int64(0))
     for slot in range(_HR_DISPATCH_MAX_SLOTS):
         var gw = _hr_slot_word(base, slot, _HR_W_GEN)
-        var cur = gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()
+        var cur = gw[unsafe_offset=0].load[ordering=Ordering.acquire]()
         # Even gen = free; odd gen = in-use (gen >= 1)
         if (cur & 1) == 0:
             var next_gen = cur + 1
             if gw[unsafe_offset=0].compare_exchange[
-                failure_ordering=Ordering.RELAXED, success_ordering=Ordering.SEQUENTIAL
+                failure_ordering=Ordering.relaxed, success_ordering=Ordering.sequential
             ](cur, next_gen):
-                _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-                _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-                _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+                _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.release](0)
+                _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.release](0)
+                _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.release](0)
                 return (slot, next_gen)
     return (-1, Int64(0))
 
@@ -558,11 +558,11 @@ def _hr_update_dispatch_slot(slot: Int, gen: Int64, lib_handle: Int, fn_on_step:
     var base = _hr_dispatch_base()
     if base == 0:
         return
-    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != gen:
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.acquire]() != gen:
         return
-    _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(api_addr))
-    _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(fn_on_step))
-    _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(lib_handle))
+    _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.release](Int64(api_addr))
+    _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.release](Int64(fn_on_step))
+    _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.release](Int64(lib_handle))
 
 
 def _hr_release_dispatch_slot(slot: Int, gen: Int64):
@@ -572,12 +572,12 @@ def _hr_release_dispatch_slot(slot: Int, gen: Int64):
     if base == 0:
         return
     var gw = _hr_slot_word(base, slot, _HR_W_GEN)
-    if gw[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() == gen:
-        _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-        _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
-        _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.RELEASE](0)
+    if gw[unsafe_offset=0].load[ordering=Ordering.acquire]() == gen:
+        _hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].store[ordering=Ordering.release](0)
+        _hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].store[ordering=Ordering.release](0)
+        _hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].store[ordering=Ordering.release](0)
         # Advance to next even generation so any stale Schedule token fails generation check cleanly.
-        gw[unsafe_offset=0].store[ordering=Ordering.RELEASE](gen + 1)
+        gw[unsafe_offset=0].store[ordering=Ordering.release](gen + 1)
 
 
 def _hr_hex_nibble(b: UInt8) -> Int:
@@ -921,7 +921,7 @@ def read_hot_reload_pubkey_from_toml(project_root: String = ".") -> String:
             continue
         if section != "hot_reload":
             continue
-        var eq = cleaned.find("=")
+        var eq = cleaned.find("=").or_else(-1)
         if eq <= 0:
             continue
         var key = String(String(cleaned[byte=0:eq]).strip())
@@ -1509,11 +1509,11 @@ def _sys_hot_reload_host_step(
     var base = _hr_dispatch_base()
     if base == 0:
         return
-    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]() != expected_gen:
+    if _hr_slot_word(base, slot, _HR_W_GEN)[unsafe_offset=0].load[ordering=Ordering.acquire]() != expected_gen:
         return
-    var lib_handle = Int(_hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-    var fn_on_step = Int(_hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
-    var api_addr = Int(_hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+    var lib_handle = Int(_hr_slot_word(base, slot, _HR_W_LIB)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+    var fn_on_step = Int(_hr_slot_word(base, slot, _HR_W_STEP)[unsafe_offset=0].load[ordering=Ordering.acquire]())
+    var api_addr = Int(_hr_slot_word(base, slot, _HR_W_API)[unsafe_offset=0].load[ordering=Ordering.acquire]())
     if lib_handle == 0 or fn_on_step == 0 or api_addr == 0:
         return
     ref resources = res_ptr[unsafe_offset=0]

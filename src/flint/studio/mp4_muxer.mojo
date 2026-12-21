@@ -313,7 +313,7 @@ struct Jpeg420EncoderContext(Copyable, Movable):
         var stride = src_stride if src_stride > 0 else width
         if w < 2 or h < 2 or w > 65535 or h > 65535 or stride < w:
             return empty^
-        if stride > Int.MAX // h or len(pixels) < (h - 1) * stride + w:
+        if stride > Int.max // h or len(pixels) < (h - 1) * stride + w:
             return empty^
 
         var hdr = List[UInt8](capacity=max(1024, (w * h) // 16 + 768))
@@ -805,7 +805,7 @@ def encode_mp4_video_argb(
         return empty^
     var w = width & (~1)
     var h = height & (~1)
-    if w < 2 or h < 2 or w > 65535 or h > 65535 or width > Int.MAX // height:
+    if w < 2 or h < 2 or w > 65535 or h > 65535 or width > Int.max // height:
         return empty^
     var expected_px = width * height
     for fi in range(n_frames):
@@ -4443,9 +4443,9 @@ struct _H264IdrSliceJobCtx(Movable):
 
 def _h264_idr_slice_worker(ctx_addr: Int, s_idx: Int):
     ref ctx = Pointer[_H264IdrSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
-    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
-    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
     var mby0 = ctx.slice_mby0[s_idx]
     var mby1 = ctx.slice_mby1[s_idx]
     var s_mb_h = mby1 - mby0
@@ -4603,12 +4603,12 @@ struct _H264PSliceJobCtx(Movable):
 
 def _h264_p_slice_worker(ctx_addr: Int, s_idx: Int):
     ref ctx = Pointer[_H264PSliceJobCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    ref y_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
-    ref cb_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
-    ref cr_full = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
-    ref ref_y = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_y_addr)[unsafe_offset=0]
-    ref ref_cb = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cb_addr)[unsafe_offset=0]
-    ref ref_cr = Pointer[List[UInt8], ImmutAnyOrigin](unsafe_from_address=ctx.ref_cr_addr)[unsafe_offset=0]
+    ref y_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.y_addr)[unsafe_offset=0]
+    ref cb_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cb_addr)[unsafe_offset=0]
+    ref cr_full = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.cr_addr)[unsafe_offset=0]
+    ref ref_y = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_y_addr)[unsafe_offset=0]
+    ref ref_cb = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_cb_addr)[unsafe_offset=0]
+    ref ref_cr = Pointer[List[UInt8], ImmAnyOrigin](unsafe_from_address=ctx.ref_cr_addr)[unsafe_offset=0]
 
     var mby0 = ctx.slice_mby0[s_idx]
     var mby1 = ctx.slice_mby1[s_idx]
@@ -6153,7 +6153,7 @@ def _write_fd_ptr_all(fd: Int, data_ptr: Int, length: Int) -> Bool:
     if fd < 0 or length < 0:
         return False
     var off = 0
-    var base = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    var base = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=data_ptr)
     while off < length:
         var written = Int(
             external_call["write", Int64](

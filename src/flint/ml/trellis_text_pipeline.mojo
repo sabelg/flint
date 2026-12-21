@@ -345,7 +345,7 @@ def generate_trellis_text_best(
     var result = TrellisBestOf()
     result.seeds = seeds.copy()
     var mesh_decoder = TrellisMeshDecoder(root + "shared/ckpts/slat_dec_mesh_swin8_B_64l8m256c_fp16.safetensors")
-    var best_score = -Float32.MAX
+    var best_score = -Float32.max
     for i in range(n_seeds):
         if coords[i].shape[0] == 0:
             result.scores.append(-1)

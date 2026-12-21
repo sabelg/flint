@@ -92,7 +92,7 @@ def _norm(
 ):
     """Row LayerNorm (float32 statistics, fp16 output), optional affine, optional
     `h * (1 + mod[scale]) + mod[shift]` modulation, then an optional activation."""
-    var sh = stack_allocation[_LN, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[_LN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var nn = Int(cols)
     var base = Int(block_idx.x) * nn
@@ -146,7 +146,7 @@ comptime _GN_CHUNKS: Int = 256
 
 def _group_partials(x: FP, part: FP, rows: Int32, cols: Int32, groups: Int32):
     """Block (group, chunk): float32 sum and sum of squares of one group over a row chunk."""
-    var sh = stack_allocation[2 * _LN, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[2 * _LN, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var g = Int(block_idx.x) // _GN_CHUNKS
     var chunk = Int(block_idx.x) % _GN_CHUNKS
@@ -233,7 +233,7 @@ def _mma_attention[D: Int](
                     qsrc.unsafe_load(r * Int(q_stride) + Int(q_off) + h * D + inner * 16 + pair + j % 2 + 8 * (j // 4))
                 )
     var sums = StaticTuple[SIMD[DType.float32, 4], NT](fill=0)
-    var peak = SIMD[DType.float32, 2](-Float32.MAX)
+    var peak = SIMD[DType.float32, 2](-Float32.max)
     var mass = SIMD[DType.float32, 2](0)
     var first = 0
     while first < Int(keys):
@@ -255,7 +255,7 @@ def _mma_attention[D: Int](
             comptime for j in range(4):
                 var score = prob[col][j] * scale
                 if first + col * 8 + pair + j % 2 >= Int(keys):
-                    score = -Float32.MAX
+                    score = -Float32.max
                 prob[col][j] = score
                 next_peak[j // 2] = max(next_peak[j // 2], score)
         comptime for hf in range(2):
@@ -331,7 +331,7 @@ struct TrellisGpu(Movable):
     """Resident fp16 weights, float32 vectors and index tables on one MAX device,
     sharing `Gen3dGpuRuntime` and consolidated `flint.ml.gen3d_gpu` kernels."""
 
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var rt: Gen3dGpuRuntime
     var names: Dict[String, Int]
     var kernels: List[DeviceBuffer[DType.float16]]
@@ -578,13 +578,13 @@ struct TrellisGpu(Movable):
     def linear(
         mut self, weights: SafeTensorWeights, x: Rows, key: String, co: Int, pointwise: Bool = False
     ) raises -> Rows:
-        """fp16 `x @ W^T + b` for a [co, ci] weight, or a [co,1,1,1,ci] one when `pointwise`."""
+        """`fp16` `x @ W^T + b` for a [co, ci] weight, or a [co,1,1,1,ci] one when `pointwise`."""
         return self._product(weights, x, key, co, 1, -1, pointwise)
 
     def conv(
         mut self, weights: SafeTensorWeights, x: Rows, key: String, co: Int, map: Int, out_rows: Int = -1
     ) raises -> Rows:
-        """fp16 3x3x3 submanifold convolution over the neighbour table `map` ([out_rows, 27]
+        """`fp16` 3x3x3 submanifold convolution over the neighbour table `map` ([out_rows, 27]
         rows of `x`, -1 when empty; `out_rows` defaults to the rows of `x`)."""
         return self._product(weights, x, key, co, 27, map, False, out_rows)
 
@@ -618,7 +618,7 @@ struct TrellisGpu(Movable):
         self.ctx.enqueue_function[_unary](_fp(x.address()), Int32(n), Int32(act), grid_dim=(n + _EW - 1) // _EW, block_dim=_EW)
 
     def add(mut self, mut x: Rows, h: Rows, mod: Int = 0, gate: Int = -1) raises:
-        """x = half(x + h), or half(x + half(h * mod[gate])) with a modulation row."""
+        """`x` = half(x + h), or half(x + half(h * mod[gate])) with a modulation row."""
         var n = x.count()
         var m = _fp(mod) if mod != 0 else _fp(x.address())
         self.ctx.enqueue_function[_gate](
@@ -704,7 +704,7 @@ struct TrellisGpu(Movable):
         return out^
 
     def dense32(mut self, x: Rows, weight: Int, bias: Int, co: Int) raises -> Rows:
-        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co],
+        """`float32` linear on resident vectors `weight` [co, x.cols] and `bias` [co],
         forwarded directly onto `Gen3dGpuRuntime` (#084)."""
         var out = self.empty(x.rows, co)
         self.rt.f32_dense_ptr_dev(

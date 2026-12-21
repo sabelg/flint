@@ -684,13 +684,13 @@ def test_r5_adversarial_bounds_and_y4m_mp4_errors() raises:
         var svg_s = String(unsafe_from_utf8=read_bytes(p_svg))
         var expected_wh = 'width="' + String(dim) + '" height="' + String(dim) + '"'
         var expected_vb = "viewBox=\"0 0 " + String(dim) + " " + String(dim) + "\""
-        assert_true(svg_s.find(expected_wh) >= 0, tag + " SVG missing " + expected_wh)
-        assert_true(svg_s.find(expected_vb) >= 0, tag + " SVG missing " + expected_vb)
+        assert_true(svg_s.find(expected_wh).or_else(-1) >= 0, tag + " SVG missing " + expected_wh)
+        assert_true(svg_s.find(expected_vb).or_else(-1) >= 0, tag + " SVG missing " + expected_vb)
 
         var y4m_b = read_bytes(p_y4m)
         var y4m_s = String(unsafe_from_utf8=y4m_b)
         var expected_y4m_hdr = "YUV4MPEG2 W" + String(dim) + " H" + String(dim) + " "
-        assert_true(y4m_s.find(expected_y4m_hdr) == 0, tag + " Y4M header mismatch")
+        assert_true(y4m_s.find(expected_y4m_hdr).or_else(-1) == 0, tag + " Y4M header mismatch")
 
         # Verify Y4M frame 0 luma bytes match direct rasterize_frame_argb(build_video_frame(..., dim, dim, ...))
         var ref_cv = build_video_frame("beat_kinetic_card", FrameClock(0, 24, 2), dim, dim, Float32(120.0))
@@ -1426,7 +1426,7 @@ def test_v18f_multi_slice_mp4_stream_writer_and_html_escape() raises:
     svgs.append("<svg><text></script>ok</text></svg>")
     var html = export_video_preview_html(evil_preset, svgs, 64, 64, 12, Float32(120.0))
     assert_true(
-        html.find("<title>&lt;script&gt;alert(&quot;xss&quot;)&amp;&#39;1&#39;&lt;/script&gt;") >= 0,
+        html.find("<title>&lt;script&gt;alert(&quot;xss&quot;)&amp;&#39;1&#39;&lt;/script&gt;").or_else(-1) >= 0,
         "export_video_preview_html must HTML-escape preset title string",
     )
     assert_equal(html.find("<title><script>"), -1, "raw unescaped <script> must never appear in <title>")
@@ -1447,18 +1447,18 @@ def test_v19g_video_preview_html_keyboard_beats_mp4_toggle() raises:
         mp4_path="clip.mp4",
     )
     # Keyboard controls: Space, ArrowLeft, ArrowRight, Home, End
-    assert_true(html.find("addEventListener('keydown'") >= 0, "#105: missing keydown listener")
-    assert_true(html.find("e.code==='Space'") >= 0, "#105: missing Space play/pause binding")
-    assert_true(html.find("e.key==='ArrowLeft'") >= 0, "#105: missing ArrowLeft frame step")
-    assert_true(html.find("e.key==='ArrowRight'") >= 0, "#105: missing ArrowRight frame step")
-    assert_true(html.find("e.key==='Home'") >= 0, "#105: missing Home jump-to-start")
-    assert_true(html.find("e.key==='End'") >= 0, "#105: missing End jump-to-end")
+    assert_true(html.find("addEventListener('keydown'").or_else(-1) >= 0, "#105: missing keydown listener")
+    assert_true(html.find("e.code==='Space'").or_else(-1) >= 0, "#105: missing Space play/pause binding")
+    assert_true(html.find("e.key==='ArrowLeft'").or_else(-1) >= 0, "#105: missing ArrowLeft frame step")
+    assert_true(html.find("e.key==='ArrowRight'").or_else(-1) >= 0, "#105: missing ArrowRight frame step")
+    assert_true(html.find("e.key==='Home'").or_else(-1) >= 0, "#105: missing Home jump-to-start")
+    assert_true(html.find("e.key==='End'").or_else(-1) >= 0, "#105: missing End jump-to-end")
     # Visual beat markers along timeline scrubber
-    assert_true(html.find('id="beat-markers"') >= 0, "#105: missing visual beat markers track")
-    assert_true(html.find("beat-marker") >= 0 and html.find("downbeat") >= 0, "#105: missing beat marker styling")
+    assert_true(html.find('id="beat-markers"').or_else(-1) >= 0, "#105: missing visual beat markers track")
+    assert_true(html.find("beat-marker").or_else(-1) >= 0 and html.find("downbeat").or_else(-1) >= 0, "#105: missing beat marker styling")
     # Optional <video> MP4 source toggle
-    assert_true(html.find('<video id="preview-video" src="clip.mp4"') >= 0, "#105: missing <video> MP4 element")
-    assert_true(html.find('id="src-toggle"') >= 0, "#105: missing SVG/MP4 source toggle button")
+    assert_true(html.find('<video id="preview-video" src="clip.mp4"').or_else(-1) >= 0, "#105: missing <video> MP4 element")
+    assert_true(html.find('id="src-toggle"').or_else(-1) >= 0, "#105: missing SVG/MP4 source toggle button")
 
     # XSS escaping on mp4_path in both HTML attribute and inline <script>
     var evil_html = export_video_preview_html(
@@ -1491,7 +1491,7 @@ def test_v19g_video_preview_html_keyboard_beats_mp4_toggle() raises:
     var disk_b = read_bytes(html_p)
     var disk_html = String(unsafe_from_utf8=disk_b)
     assert_true(
-        disk_html.find('src="flint_v19g_vid_toggle.mp4"') >= 0 and disk_html.find('id="src-toggle"') >= 0,
+        disk_html.find('src="flint_v19g_vid_toggle.mp4"').or_else(-1) >= 0 and disk_html.find('id="src-toggle"').or_else(-1) >= 0,
         "#105: render_programmatic_video must wire relative mp4_path into export_video_preview_html",
     )
     _ = remove_file(mp4_p)

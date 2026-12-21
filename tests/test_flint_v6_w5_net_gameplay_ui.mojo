@@ -658,7 +658,7 @@ def test_099_rich_text_shared_mouse_labels_and_ui_glyph_cache() raises:
     assert_equal(sp_kbm[1].text, "LMB")
     assert_equal(sp_kbm[3].kind, SPAN_BUTTON)
     assert_equal(sp_kbm[3].text, "Space")
-    assert_true(sp_kbm[len(sp_kbm) - 1].text.find("[btn=unknown_xyz]") >= 0)
+    assert_true(sp_kbm[len(sp_kbm) - 1].text.find("[btn=unknown_xyz]").or_else(-1) >= 0)
 
     imap.active_device = INPUT_DEV_XBOX
     var sp_xbox = parse_rich_from_input_map("[btn=fire] [btn=jump]", imap, PAD_LAYOUT_XBOX)

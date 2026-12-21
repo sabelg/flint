@@ -89,7 +89,7 @@ def _mcp_init(
         assets,
         pool,
     )
-    assert_true(resp.find('"protocolVersion":"2025-06-18"') >= 0, "MCP init failed: " + resp)
+    assert_true(resp.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "MCP init failed: " + resp)
 
 
 def _mcp_call(
@@ -149,7 +149,7 @@ def test_director_hard_enforcement_acp_spine_and_multistep_rollback() raises:
         mcp, studio, assets, pool, 2, "director.plan",
         '{"workflow":"brief_to_playable","goal":"Cinderfall courtyard","trust_workspace":true}',
     )
-    assert_true(dp.find('"ok":true') >= 0, dp)
+    assert_true(dp.find('"ok":true').or_else(-1) >= 0, dp)
 
     var base_ent_count = len(studio.entities)
     var db = _mcp_call(mcp, studio, assets, pool, 3, "director.step", '{"stage_id":0,"action":"begin","dispatch_acp":true}')
@@ -159,14 +159,14 @@ def test_director_hard_enforcement_acp_spine_and_multistep_rollback() raises:
 
     # HARD ENFORCEMENT: ROLE_SCENE_BUILDER MUST be forbidden from calling `code.build_hot_reload`
     var forbidden = _mcp_call(mcp, studio, assets, pool, 4, "code.build_hot_reload", "{}")
-    assert_true(forbidden.find("-32003") >= 0, "Expected MCP_ERR_FORBIDDEN (-32003), got: " + forbidden)
-    assert_true(forbidden.find("not allowed") >= 0, forbidden)
+    assert_true(forbidden.find("-32003").or_else(-1) >= 0, "Expected MCP_ERR_FORBIDDEN (-32003), got: " + forbidden)
+    assert_true(forbidden.find("not allowed").or_else(-1) >= 0, forbidden)
 
     # Allowed tool (`ecs.spawn_entity`) works — spawn 3 entities (3 separate mutations!)
     var s1 = _mcp_call(mcp, studio, assets, pool, 5, "ecs.spawn_entity", '{"name":"StagePropA","position":[1,0.5,0]}')
     var s2 = _mcp_call(mcp, studio, assets, pool, 6, "ecs.spawn_entity", '{"name":"StagePropB","position":[3,0.5,0]}')
     var s3 = _mcp_call(mcp, studio, assets, pool, 7, "ecs.spawn_entity", '{"name":"StagePropC","position":[5,0.5,0]}')
-    assert_true(s1.find('"ok":true') >= 0 and s2.find('"ok":true') >= 0 and s3.find('"ok":true') >= 0)
+    assert_true(s1.find('"ok":true').or_else(-1) >= 0 and s2.find('"ok":true').or_else(-1) >= 0 and s3.find('"ok":true').or_else(-1) >= 0)
     assert_equal(len(studio.entities), base_ent_count + 3)
 
     # Exhaust stage max_turns -> HARD block even an allowed tool!
@@ -174,13 +174,13 @@ def test_director_hard_enforcement_acp_spine_and_multistep_rollback() raises:
     assert_true(Bool(d_ptr))
     d_ptr.value()[unsafe_offset=0].nodes[0].turns_used = d_ptr.value()[unsafe_offset=0].nodes[0].max_turns
     var budget_blocked = _mcp_call(mcp, studio, assets, pool, 8, "ecs.spawn_entity", '{"name":"OverBudget","position":[7,0.5,0]}')
-    assert_true(budget_blocked.find("-32003") >= 0, "Expected turn-budget block, got: " + budget_blocked)
-    assert_true(budget_blocked.find("turn budget") >= 0, budget_blocked)
+    assert_true(budget_blocked.find("-32003").or_else(-1) >= 0, "Expected turn-budget block, got: " + budget_blocked)
+    assert_true(budget_blocked.find("turn budget").or_else(-1) >= 0, budget_blocked)
 
     # Reset turns_used & fail stage -> MUST roll back ALL 3 spawned entities via AgentCheckpointLog (not just 1 undo!)
     d_ptr.value()[unsafe_offset=0].nodes[0].turns_used = 1
     var comp_fail = _mcp_call(mcp, studio, assets, pool, 9, "director.step", '{"stage_id":0,"action":"complete","force_fail":true}')
-    assert_true(comp_fail.find('"stage_passed":false') >= 0, comp_fail)
+    assert_true(comp_fail.find('"stage_passed":false').or_else(-1) >= 0, comp_fail)
     var alive_after_rb = 0
     for ei in range(len(studio.entities)):
         if studio.entities[ei].alive:
@@ -226,7 +226,7 @@ def test_true_metric_critic_and_resampled_flip() raises:
 
     # Define strict quality gate (0 floating allowed)
     var gd = _mcp_call(mcp, studio, assets, pool, 2, "studio.gate_define", '{"max_floating":0,"max_penetrations":0,"max_flip_mean":0.95}')
-    assert_true(gd.find('"ok":true') >= 0, gd)
+    assert_true(gd.find('"ok":true').or_else(-1) >= 0, gd)
 
     # Spawn a blatantly FLOATING entity (y = 5.0 with half_extent y = 0.5 -> 4.5m in the air!)
     var floater = studio.spawn_entity(
@@ -244,10 +244,10 @@ def test_true_metric_critic_and_resampled_flip() raises:
         mcp, studio, assets, pool, 3, "studio.ratchet_verify",
         '{"floating_count":0,"penetration_count":0,"width":96,"height":64,"reference_path":"ref_small.png","auto_rollback":false}',
     )
-    assert_true(rv.find('"ok":true') >= 0, rv)
-    assert_true(rv.find('"live_floating":1') >= 0 or rv.find('"passed":false') >= 0, rv)
-    assert_true(rv.find('"passed":false') >= 0, "Ratchet MUST fail on live floating entity even when caller passes 0: " + rv)
-    assert_true(rv.find('"reference_resampled":true') >= 0, "Mismatched reference PNG must be resampled: " + rv)
+    assert_true(rv.find('"ok":true').or_else(-1) >= 0, rv)
+    assert_true(rv.find('"live_floating":1').or_else(-1) >= 0 or rv.find('"passed":false').or_else(-1) >= 0, rv)
+    assert_true(rv.find('"passed":false').or_else(-1) >= 0, "Ratchet MUST fail on live floating entity even when caller passes 0: " + rv)
+    assert_true(rv.find('"reference_resampled":true').or_else(-1) >= 0, "Mismatched reference PNG must be resampled: " + rv)
 
 
 def test_memory_startup_prompt_injection_and_agent_panel_ui() raises:
@@ -270,12 +270,12 @@ def test_memory_startup_prompt_injection_and_agent_panel_ui() raises:
 
     # Verify session_preamble documents Bet E-H tools + flint://memory/* + injects digest
     var digest = studio.app.resources.get_ptr[AgentMemoryStore]().value()[unsafe_offset=0].render_digest()
-    assert_true(digest.find("painterly_dusk") >= 0)
+    assert_true(digest.find("painterly_dusk").or_else(-1) >= 0)
     var pre = session_preamble(ROLE_SCENE_BUILDER, ws, digest)
-    assert_true(pre.find("flint://memory/decisions") >= 0)
-    assert_true(pre.find("world.build_recipe") >= 0)
-    assert_true(pre.find("audio.configure_spatial") >= 0)
-    assert_true(pre.find("painterly_dusk") >= 0)
+    assert_true(pre.find("flint://memory/decisions").or_else(-1) >= 0)
+    assert_true(pre.find("world.build_recipe").or_else(-1) >= 0)
+    assert_true(pre.find("audio.configure_spatial").or_else(-1) >= 0)
+    assert_true(pre.find("painterly_dusk").or_else(-1) >= 0)
 
     # Verify compose_agent_prompt injects memory digest + active AI lasso
     var brush = BrushToolState()
@@ -286,8 +286,8 @@ def test_memory_startup_prompt_injection_and_agent_panel_ui() raises:
     _ = brush.apply_stamp(Vec3(2.0, 0.0, 2.0), Vec3(0.0, 1.0, 0.0))
     studio.app.insert_resource(brush^)
     var composed = studio.compose_agent_prompt("Dress the plaza", False)
-    assert_true(composed.find("painterly_dusk") >= 0, composed)
-    assert_true(composed.find("place stone lanterns") >= 0, composed)
+    assert_true(composed.find("painterly_dusk").or_else(-1) >= 0, composed)
+    assert_true(composed.find("place stone lanterns").or_else(-1) >= 0, composed)
 
     # User rejection action records decision into AgentMemoryStore & disk
     var aid = studio.agent_bus.create_session(ROLE_LOOKDEV_ARTIST, "Lookdev")
@@ -301,7 +301,7 @@ def test_memory_startup_prompt_injection_and_agent_panel_ui() raises:
     assert_true(Bool(mem_after))
     assert_true(len(mem_after.value()[unsafe_offset=0].decisions) >= 2)
     var dec_disk = String(unsafe_from_utf8=read_bytes(ws + "/.flint/memory/decisions.json"))
-    assert_true(dec_disk.find("material.assign") >= 0, dec_disk)
+    assert_true(dec_disk.find("material.assign").or_else(-1) >= 0, dec_disk)
 
     # Render Agent Panel with Studio 2.0 Director / Quality / Memory strip across all 3 subtabs
     _ = WorkspacePresetManager.ensure_panel_visible(studio.dock, PANEL_AGENTS)
@@ -347,7 +347,7 @@ def test_real_profiler_timeline_and_brush_backends() raises:
     var p_after = studio.app.resources.get_ptr[ProfilerPanelState]()
     assert_true(Bool(p_after))
     assert_equal(len(p_after.value()[unsafe_offset=0].gpu_passes), 2)
-    assert_true(p_after.value()[unsafe_offset=0].identify_bottleneck().find("LiveLighting") >= 0)
+    assert_true(p_after.value()[unsafe_offset=0].identify_bottleneck().find("LiveLighting").or_else(-1) >= 0)
     assert_true(studio.open_dock_panel("profiler"))
     assert_true(studio.open_dock_panel("timeline"))
 
@@ -376,7 +376,7 @@ def test_real_profiler_timeline_and_brush_backends() raises:
 
     # .flseq roundtrip preserves BOTH clips AND keyframe rotations!
     var flseq = tl.to_flseq_json()
-    assert_true(flseq.find('"clips"') >= 0 and flseq.find('"rot"') >= 0, flseq)
+    assert_true(flseq.find('"clips"').or_else(-1) >= 0 and flseq.find('"rot"').or_else(-1) >= 0, flseq)
     var tl2 = TimelinePanelState()
     assert_true(tl2.load_flseq_json(flseq))
     assert_equal(len(tl2.tracks[mb_t].clips), 1)
@@ -425,57 +425,57 @@ def test_gpu_diff_material_real_motionbricks_and_wave2_mcp_bridges() raises:
 
     # 1. tools/list exposes all Wave 2 MCP bridges
     var tlist = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}', studio, assets, pool)
-    assert_true(tlist.find('"world.build_recipe"') >= 0)
-    assert_true(tlist.find('"world.erode_terrain"') >= 0)
-    assert_true(tlist.find('"world.generate_wfc"') >= 0)
-    assert_true(tlist.find('"gameplay.configure_entity"') >= 0)
-    assert_true(tlist.find('"physics.make_destructible"') >= 0)
-    assert_true(tlist.find('"audio.configure_spatial"') >= 0)
+    assert_true(tlist.find('"world.build_recipe"').or_else(-1) >= 0)
+    assert_true(tlist.find('"world.erode_terrain"').or_else(-1) >= 0)
+    assert_true(tlist.find('"world.generate_wfc"').or_else(-1) >= 0)
+    assert_true(tlist.find('"gameplay.configure_entity"').or_else(-1) >= 0)
+    assert_true(tlist.find('"physics.make_destructible"').or_else(-1) >= 0)
+    assert_true(tlist.find('"audio.configure_spatial"').or_else(-1) >= 0)
 
     # 2. studio.fit_material_from_image defaults use_gpu=True & bakes+binds textures
     var mf = _mcp_call(
         mcp, studio, assets, pool, 3, "studio.fit_material_from_image",
         '{"name":"weathered_copper","steps":4,"num_starts":2,"entity_id":' + String(target_eid) + '}',
     )
-    assert_true(mf.find('"ok":true') >= 0 and mf.find('"requested_gpu":true') >= 0, mf)
-    assert_true(mf.find('"textures_baked":true') >= 0 and mf.find('"assigned":true') >= 0, mf)
+    assert_true(mf.find('"ok":true').or_else(-1) >= 0 and mf.find('"requested_gpu":true').or_else(-1) >= 0, mf)
+    assert_true(mf.find('"textures_baked":true').or_else(-1) >= 0 and mf.find('"assigned":true').or_else(-1) >= 0, mf)
 
     # 3. studio.preview_neural_transition pumps REAL MotionBricksWorker (honest from_neural_model=false without ONNX)
     var nt = _mcp_call(
         mcp, studio, assets, pool, 4, "studio.preview_neural_transition",
         '{"entity_id":' + String(target_eid) + ',"duration_sec":0.5,"heading":[1.0,0.0]}',
     )
-    assert_true(nt.find('"ok":true') >= 0 and nt.find('"pumped":true') >= 0, nt)
-    assert_true(nt.find('"from_neural_model":false') >= 0, "Must honestly report procedural fallback: " + nt)
+    assert_true(nt.find('"ok":true').or_else(-1) >= 0 and nt.find('"pumped":true').or_else(-1) >= 0, nt)
+    assert_true(nt.find('"from_neural_model":false').or_else(-1) >= 0, "Must honestly report procedural fallback: " + nt)
 
     # 4. render.set_stylized_post `.flook` save & reload
     var fl_save = _mcp_call(
         mcp, studio, assets, pool, 5, "render.set_stylized_post",
         '{"flook_preset":"spiderverse","save_flook_path":"looks/spider.flook"}',
     )
-    assert_true(fl_save.find('"ok":true') >= 0 and fl_save.find("spiderverse") >= 0, fl_save)
+    assert_true(fl_save.find('"ok":true').or_else(-1) >= 0 and fl_save.find("spiderverse").or_else(-1) >= 0, fl_save)
     assert_true(file_size(ws + "/looks/spider.flook") > 40)
     var fl_load = _mcp_call(
         mcp, studio, assets, pool, 6, "render.set_stylized_post",
         '{"load_flook_path":"looks/spider.flook"}',
     )
-    assert_true(fl_load.find('"ok":true') >= 0 and fl_load.find('"flook_loaded":true') >= 0, fl_load)
+    assert_true(fl_load.find('"ok":true').or_else(-1) >= 0 and fl_load.find('"flook_loaded":true').or_else(-1) >= 0, fl_load)
 
     # 5. Wave 2 PCG, Gameplay, Destruction & Spatial Audio MCP bridges
     var wr = _mcp_call(mcp, studio, assets, pool, 7, "world.build_recipe", '{"grid_size":10,"droplets":40,"wfc_nx":2,"wfc_nz":2}')
-    assert_true(wr.find('"ok":true') >= 0 and wr.find('"terrain_triangles"') >= 0, wr)
+    assert_true(wr.find('"ok":true').or_else(-1) >= 0 and wr.find('"terrain_triangles"').or_else(-1) >= 0, wr)
 
     var et = _mcp_call(mcp, studio, assets, pool, 8, "world.erode_terrain", '{"grid_size":10,"droplets":50,"thermal_iters":2}')
-    assert_true(et.find('"ok":true') >= 0 and et.find('"triangle_count"') >= 0, et)
+    assert_true(et.find('"ok":true').or_else(-1) >= 0 and et.find('"triangle_count"').or_else(-1) >= 0, et)
 
     var wf = _mcp_call(mcp, studio, assets, pool, 9, "world.generate_wfc", '{"nx":2,"ny":2,"nz":2,"seed":7}')
-    assert_true(wf.find('"ok":true') >= 0 and wf.find('"solved":true') >= 0, wf)
+    assert_true(wf.find('"ok":true').or_else(-1) >= 0 and wf.find('"solved":true').or_else(-1) >= 0, wf)
 
     var gp = _mcp_call(
         mcp, studio, assets, pool, 10, "gameplay.configure_entity",
         '{"entity_id":' + String(target_eid) + ',"max_hp":180,"base_damage":35,"quest_log":true,"quest_id":"q_keep","inventory":true}',
     )
-    assert_true(gp.find('"ok":true') >= 0, gp)
+    assert_true(gp.find('"ok":true').or_else(-1) >= 0, gp)
     var tgt_h = studio.resolve_entity(target_eid)
     assert_true(studio.app.world.has[CombatStateComponent](tgt_h))
     assert_true(studio.app.world.has[HitboxComponent](tgt_h))
@@ -487,13 +487,13 @@ def test_gpu_diff_material_real_motionbricks_and_wave2_mcp_bridges() raises:
         mcp, studio, assets, pool, 11, "physics.make_destructible",
         '{"entity_id":' + String(target_eid) + ',"shard_count":6,"blast_impulse":60.0,"spawn_shards":true}',
     )
-    assert_true(pd.find('"ok":true') >= 0 and pd.find('"shard_count":6') >= 0, pd)
+    assert_true(pd.find('"ok":true').or_else(-1) >= 0 and pd.find('"shard_count":6').or_else(-1) >= 0, pd)
 
     var au = _mcp_call(
         mcp, studio, assets, pool, 12, "audio.configure_spatial",
         '{"wind":0.6,"rain":0.4,"rt60_sec":1.8,"wet_mix":0.4}',
     )
-    assert_true(au.find('"ok":true') >= 0 and au.find('"ir_samples"') >= 0, au)
+    assert_true(au.find('"ok":true').or_else(-1) >= 0 and au.find('"ir_samples"').or_else(-1) >= 0, au)
 
 
 def test_ide_open_and_brush_hotkeys() raises:
@@ -521,13 +521,13 @@ def test_ide_open_and_brush_hotkeys() raises:
     _mcp_init(mcp, studio, assets, pool)
 
     var r = _mcp_call(mcp, studio, assets, pool, 2, "ide.open", '{"path":"src/scene.mojo","line":2,"col":5}')
-    assert_true(r.find('"ok":true') >= 0 and r.find('"bridge_forwarded":false') >= 0, r)
+    assert_true(r.find('"ok":true').or_else(-1) >= 0 and r.find('"bridge_forwarded":false').or_else(-1) >= 0, r)
     # Non-loopback host is safely ignored (never connects outside 127.0.0.1)
     var r_ext = _mcp_call(
         mcp, studio, assets, pool, 3, "ide.open",
         '{"path":"src/scene.mojo","line":1,"col":1,"bridge_url":"http://example.com:8080/","bridge_token":"tok"}',
     )
-    assert_true(r_ext.find('"ok":true') >= 0 and r_ext.find('"bridge_forwarded":false') >= 0, r_ext)
+    assert_true(r_ext.find('"ok":true').or_else(-1) >= 0 and r_ext.find('"bridge_forwarded":false').or_else(-1) >= 0, r_ext)
 
 
 def main() raises:

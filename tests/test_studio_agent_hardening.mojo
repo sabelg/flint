@@ -150,8 +150,8 @@ def test_acp_ids_terminal_and_fs_requests() raises:
     var acp = AcpClient()
     acp.start_headless(".", 0.0)
     var sent = _joined(acp.take_outbound_log())
-    assert_true(sent.find('"method":"initialize"') >= 0, "initialize must be sent: " + sent)
-    assert_true(sent.find('"terminal":false') >= 0, "initialize must advertise terminal:false: " + sent)
+    assert_true(sent.find('"method":"initialize"').or_else(-1) >= 0, "initialize must be sent: " + sent)
+    assert_true(sent.find('"terminal":false').or_else(-1) >= 0, "initialize must advertise terminal:false: " + sent)
 
     # Responses whose id is null, a string or unknown must not complete `initialize`.
     acp.feed_text('{"jsonrpc":"2.0","id":null,"result":{"protocolVersion":1}}\n')
@@ -161,7 +161,7 @@ def test_acp_ids_terminal_and_fs_requests() raises:
     acp.pump(0.1)
     assert_true(acp.state != ACP_READY, "null/string/unknown ids must never match a pending request")
     sent = _joined(acp.take_outbound_log())
-    assert_true(sent.find('"session/new"') < 0, "session/new must wait for the real initialize response")
+    assert_true(sent.find('"session/new"').or_else(-1) < 0, "session/new must wait for the real initialize response")
 
     acp.feed_text('{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n')
     acp.pump(0.2)
@@ -175,13 +175,13 @@ def test_acp_ids_terminal_and_fs_requests() raises:
     acp.feed_text('{"jsonrpc":"2.0","id":40,"method":"terminal/create","params":{"sessionId":"hardening-1","command":"ls"}}\n')
     acp.pump(0.4)
     sent = _joined(acp.take_outbound_log())
-    assert_true(sent.find('"id":40') >= 0 and sent.find("-32601") >= 0, "terminal/create must get -32601: " + sent)
+    assert_true(sent.find('"id":40').or_else(-1) >= 0 and sent.find("-32601").or_else(-1) >= 0, "terminal/create must get -32601: " + sent)
 
     # fs/write_text_file with a non-string content is answered with invalid params.
     acp.feed_text('{"jsonrpc":"2.0","id":41,"method":"fs/write_text_file","params":{"sessionId":"hardening-1","path":"a.txt","content":5}}\n')
     acp.pump(0.5)
     sent = _joined(acp.take_outbound_log())
-    assert_true(sent.find('"id":41') >= 0 and sent.find('"error"') >= 0, "malformed fs/write_text_file must be answered with an error: " + sent)
+    assert_true(sent.find('"id":41').or_else(-1) >= 0 and sent.find('"error"').or_else(-1) >= 0, "malformed fs/write_text_file must be answered with an error: " + sent)
 
     # fs/read_text_file is surfaced to Studio (which reads it sandboxed) and stays open until answered.
     acp.feed_text('{"jsonrpc":"2.0","id":42,"method":"fs/read_text_file","params":{"sessionId":"hardening-1","path":"src/x.mojo","line":3,"limit":2}}\n')
@@ -209,7 +209,7 @@ def test_mcp_framing_recovery_and_per_message_cap() raises:
     assert_true(r1.protocol_error and r1.recoverable, "a garbage line is a recoverable -32700")
     assert_equal(r1.error_code, -32700)
     var r2 = parse_next_mcp_frame(buf)
-    assert_true(r2.has_frame and String(unsafe_from_utf8=r2.payload).find('"id":5') >= 0, "next frame must still parse")
+    assert_true(r2.has_frame and String(unsafe_from_utf8=r2.payload).find('"id":5').or_else(-1) >= 0, "next frame must still parse")
 
     # Two 3 MiB newline frames buffered together (6 MiB > 4 MiB) both parse.
     var big = List[UInt8](capacity=6 * 1024 * 1024 + 64)
@@ -256,39 +256,39 @@ def test_mcp_lifecycle_negotiation_auth_and_turn_allowance() raises:
     var mcp = McpServerV2(workspace_root=_tmp_dir("mcp"))
     mcp.require_initialize = True
     var pre = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"tools/list"}', studio, assets, pool)
-    assert_true(pre.find(String(MCP_ERR_NOT_INITIALIZED)) >= 0, "tools/list before initialize must fail: " + pre)
+    assert_true(pre.find(String(MCP_ERR_NOT_INITIALIZED)).or_else(-1) >= 0, "tools/list before initialize must fail: " + pre)
     var ping = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":2,"method":"ping"}', studio, assets, pool)
-    assert_true(ping.find('"result":{}') >= 0, "ping is allowed before initialize")
+    assert_true(ping.find('"result":{}').or_else(-1) >= 0, "ping is allowed before initialize")
     var init = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}', studio, assets, pool
     )
-    assert_true(init.find('"protocolVersion":"2025-06-18"') >= 0, "initialize echoes a supported version: " + init)
-    assert_true(init.find('"listChanged":false') >= 0, "the tool list is static: " + init)
+    assert_true(init.find('"protocolVersion":"2025-06-18"').or_else(-1) >= 0, "initialize echoes a supported version: " + init)
+    assert_true(init.find('"listChanged":false').or_else(-1) >= 0, "the tool list is static: " + init)
     var post = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":4,"method":"tools/list"}', studio, assets, pool)
-    assert_true(post.find('"tools"') >= 0, "tools/list works after initialize")
+    assert_true(post.find('"tools"').or_else(-1) >= 0, "tools/list works after initialize")
     var batch = mcp.handle_jsonrpc('[{"jsonrpc":"2.0","id":5,"method":"ping"}]', studio, assets, pool)
-    assert_true(batch.find("-32700") >= 0 and batch.find('"id":null') >= 0, "batches are refused, not crashed on: " + batch)
+    assert_true(batch.find("-32700").or_else(-1) >= 0 and batch.find('"id":null').or_else(-1) >= 0, "batches are refused, not crashed on: " + batch)
 
     # Turn allowance: with every tool gated, a call is held until the host grants the turn.
     mcp.set_client_gate_mode(0, MCP_GATE_ALL)
     var held = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}', studio, assets, pool
     )
-    assert_true(held.find("approval_required") >= 0, "gated call must be held: " + held)
+    assert_true(held.find("approval_required").or_else(-1) >= 0, "gated call must be held: " + held)
     mcp.set_client_turn_allowance(0, True)
     var allowed = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}', studio, assets, pool
     )
-    assert_true(allowed.find("approval_required") < 0, "turn allowance lets the call through: " + allowed)
+    assert_true(allowed.find("approval_required").or_else(-1) < 0, "turn allowance lets the call through: " + allowed)
     mcp.set_client_turn_allowance(0, False)
     var held_again = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}', studio, assets, pool
     )
-    assert_true(held_again.find("approval_required") >= 0, "allowance ends when the host clears it")
+    assert_true(held_again.find("approval_required").or_else(-1) >= 0, "allowance ends when the host clears it")
 
     var auth = McpServerV2(workspace_root=_tmp_dir("mcp_auth"), auth_token="hardening-token")
     var bad = auth.handle_jsonrpc('{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"auth_token":"nope"}}', studio, assets, pool)
-    assert_true(bad.find(String(MCP_ERR_UNAUTHORIZED)) >= 0, "auth failure must be -32001: " + bad)
+    assert_true(bad.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0, "auth failure must be -32001: " + bad)
     assets.close()
 
 
@@ -474,40 +474,40 @@ def test_mcp_deferred_items() raises:
     # 2024-11-05 clients: no structuredContent, no outputSchema.
     var old = McpServerV2(workspace_root=_tmp_dir("mcp_v_old"))
     var old_init = old.handle_jsonrpc(_init_req(1, "2024-11-05"), studio, assets, pool)
-    assert_true(old_init.find('"protocolVersion":"2024-11-05"') >= 0, old_init)
+    assert_true(old_init.find('"protocolVersion":"2024-11-05"').or_else(-1) >= 0, old_init)
     var old_call = old.handle_jsonrpc(call_q, studio, assets, pool)
-    assert_true(old_call.find('"content":[') >= 0 and old_call.find('"isError":false') >= 0, old_call)
-    assert_true(old_call.find("structuredContent") < 0, "2024-11-05 clients get no structuredContent: " + old_call)
+    assert_true(old_call.find('"content":[').or_else(-1) >= 0 and old_call.find('"isError":false').or_else(-1) >= 0, old_call)
+    assert_true(old_call.find("structuredContent").or_else(-1) < 0, "2024-11-05 clients get no structuredContent: " + old_call)
     var old_list = old.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"tools/list"}', studio, assets, pool)
-    assert_true(old_list.find("outputSchema") < 0, "2024-11-05 clients get no outputSchema")
+    assert_true(old_list.find("outputSchema").or_else(-1) < 0, "2024-11-05 clients get no outputSchema")
     # An unknown in-between revision also lands on 2024-11-05.
     var mid = McpServerV2(workspace_root=_tmp_dir("mcp_v_mid"))
     var mid_init = mid.handle_jsonrpc(_init_req(1, "2025-03-26"), studio, assets, pool)
-    assert_true(mid_init.find('"protocolVersion":"2024-11-05"') >= 0, mid_init)
-    assert_true(mid.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent") < 0)
+    assert_true(mid_init.find('"protocolVersion":"2024-11-05"').or_else(-1) >= 0, mid_init)
+    assert_true(mid.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent").or_else(-1) < 0)
     # No initialize at all (lenient in-process key 0): the default revision, so no structuredContent.
     var bare = McpServerV2(workspace_root=_tmp_dir("mcp_v_bare"))
-    assert_true(bare.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent") < 0)
+    assert_true(bare.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent").or_else(-1) < 0)
 
     # 2025-06-18 clients: structuredContent on every result, an object outputSchema on every tool.
     var cur = McpServerV2(workspace_root=_tmp_dir("mcp_v_new"))
     _ = cur.handle_jsonrpc(_init_req(1, "2025-06-18"), studio, assets, pool)
     var new_call = cur.handle_jsonrpc(call_q, studio, assets, pool)
-    assert_true(new_call.find('"structuredContent":{') >= 0, "2025-06-18 clients get structuredContent: " + new_call)
+    assert_true(new_call.find('"structuredContent":{').or_else(-1) >= 0, "2025-06-18 clients get structuredContent: " + new_call)
     var new_list = cur.handle_jsonrpc('{"jsonrpc":"2.0","id":3,"method":"tools/list"}', studio, assets, pool)
     var n_tools = new_list.count('"inputSchema":')
     assert_true(n_tools > 10 and new_list.count('"outputSchema":{"type":"object"}') == n_tools, "every tool declares outputSchema")
     var unknown = cur.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no.such_tool","arguments":{}}}', studio, assets, pool
     )
-    assert_true(unknown.find('"isError":true') >= 0 and unknown.find('"structuredContent":{"ok":false') >= 0, unknown)
+    assert_true(unknown.find('"isError":true').or_else(-1) >= 0 and unknown.find('"structuredContent":{"ok":false').or_else(-1) >= 0, unknown)
 
     # The version is per client: a socket client on 2024-11-05 next to the 2025-06-18 key-0 client.
     cur.select_client(41)
     _ = cur.handle_jsonrpc(_init_req(5, "2024-11-05"), studio, assets, pool)
-    assert_true(cur.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent") < 0, "per-client version")
+    assert_true(cur.handle_jsonrpc(call_q, studio, assets, pool).find("structuredContent").or_else(-1) < 0, "per-client version")
     cur.select_client(0)
-    assert_true(cur.handle_jsonrpc(call_q, studio, assets, pool).find('"structuredContent"') >= 0, "key 0 keeps 2025-06-18")
+    assert_true(cur.handle_jsonrpc(call_q, studio, assets, pool).find('"structuredContent"').or_else(-1) >= 0, "key 0 keeps 2025-06-18")
 
     # scene.set_entity_enabled drives the Inspector's Enabled flag, never Visible.
     var en_srv = McpServerV2(workspace_root=_tmp_dir("mcp_enabled"))
@@ -527,11 +527,11 @@ def test_mcp_deferred_items() raises:
         + String(e0) + ',"enabled":false}}}',
         studio, assets, pool,
     )
-    assert_true(dis.find('"isError":false') >= 0, dis)
+    assert_true(dis.find('"isError":false').or_else(-1) >= 0, dis)
     assert_false(studio.entities[e0].enabled, "Enabled cleared")
     assert_true(studio.entities[e0].visible, "Visible is a separate switch and stays on")
     var q_en = en_srv.handle_jsonrpc(call_q, studio, assets, pool)
-    assert_true(q_en.find('\\"enabled\\":false') >= 0, "query reports enabled: " + q_en)
+    assert_true(q_en.find('\\"enabled\\":false').or_else(-1) >= 0, "query reports enabled: " + q_en)
     _ = studio.undo()
     assert_true(studio.entities[e0].enabled, "undo restores Enabled")
     _ = en_srv.handle_jsonrpc(
@@ -565,7 +565,7 @@ def test_mcp_deferred_items() raises:
         studio, assets, pool,
     )
     assert_true(get_time() - t0 < 2.0, "starting the cook must not block")
-    assert_true(started.find('"pending":true') >= 0 and started.find('"build_id":') >= 0, "cook is deferred: " + started)
+    assert_true(started.find('"pending":true').or_else(-1) >= 0 and started.find('"build_id":').or_else(-1) >= 0, "cook is deferred: " + started)
     var bid_at = started.find('"build_id":') + 11
     var bid = 0
     var sb = started.as_bytes()
@@ -580,11 +580,11 @@ def test_mcp_deferred_items() raises:
             + String(bid) + "}}}",
             studio, assets, pool,
         )
-        if status.find('"pending":true') < 0:
+        if status.find('"pending":true').or_else(-1) < 0:
             break
         _ = external_call["usleep", Int32](UInt32(10000))
-    assert_true(status.find('"cook_report":{"ok":true') >= 0, "worker cook succeeds: " + status)
-    assert_true(status.find('"total_assets":3') >= 0 and status.find('"cache_hits":1') >= 0, "report lifted: " + status)
+    assert_true(status.find('"cook_report":{"ok":true').or_else(-1) >= 0, "worker cook succeeds: " + status)
+    assert_true(status.find('"total_assets":3').or_else(-1) >= 0 and status.find('"cache_hits":1').or_else(-1) >= 0, "report lifted: " + status)
 
     # asset.import: durable copy (no `.tmp` left behind), never through a symlinked directory.
     var imp_ws = _tmp_dir("mcp_import")
@@ -597,7 +597,7 @@ def test_mcp_deferred_items() raises:
         + '{"source_path":"src/m.flmat","dest_path":"assets/mats/m.flmat"}}}',
         studio, assets, pool,
     )
-    assert_true(ok_imp.find('"isError":false') >= 0, "import succeeds: " + ok_imp)
+    assert_true(ok_imp.find('"isError":false').or_else(-1) >= 0, "import succeeds: " + ok_imp)
     assert_equal(file_size(imp_ws + "/assets/mats/m.flmat"), len(flmat))
     assert_true(file_size(imp_ws + "/assets/mats/m.flmat.tmp") < 0, "durable write leaves no .tmp")
     var outside = _tmp_dir("mcp_import_outside")
@@ -609,7 +609,7 @@ def test_mcp_deferred_items() raises:
         + '{"source_path":"src/m.flmat","dest_path":"linked/m.flmat"}}}',
         studio, assets, pool,
     )
-    assert_true(bad_imp.find('"isError":true') >= 0, "import through a symlinked dir is refused: " + bad_imp)
+    assert_true(bad_imp.find('"isError":true').or_else(-1) >= 0, "import through a symlinked dir is refused: " + bad_imp)
     assert_true(file_size(outside + "/m.flmat") < 0, "nothing was written outside the workspace")
 
     # Unix listener: a stale socket is replaced, a live one is never unlinked, close removes only ours.
@@ -756,7 +756,7 @@ def test_untrusted_toml_agent_and_no_shell_exec() raises:
     _ = proc.read_available()
     var echoed = String(unsafe_from_utf8=proc.take_inbox())
     proc.stop()
-    assert_true(echoed.find("literal; /bin/touch") >= 0, "argv literal must pass verbatim without shell expansion: " + echoed)
+    assert_true(echoed.find("literal; /bin/touch").or_else(-1) >= 0, "argv literal must pass verbatim without shell expansion: " + echoed)
     assert_true(file_size(marker) < 0, "direct execvp via start_argv must never interpret shell metacharacters")
     assert_true(trust_project_agent_command(proj, "/bin/true --again", trust_cfg))
     assert_true(is_project_agent_trusted(proj, "/bin/true --again", trust_cfg))
@@ -789,22 +789,22 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
     var raw_init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
     var raw_list = '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
     var unsigned_c1 = mcp.handle_jsonrpc(raw_init, studio, assets, pool)
-    assert_true(unsigned_c1.find(String(MCP_ERR_UNAUTHORIZED)) >= 0, "unsigned call on HMAC client 1 must fail: " + unsigned_c1)
+    assert_true(unsigned_c1.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0, "unsigned call on HMAC client 1 must fail: " + unsigned_c1)
     # Signed with client 2's key MUST be rejected on client 1!
     var wrong_key_env = sign_mcp_envelope(client2_signer, raw_init)
     var wrong_c1 = mcp.handle_jsonrpc(wrong_key_env, studio, assets, pool)
-    assert_true(wrong_c1.find(String(MCP_ERR_UNAUTHORIZED)) >= 0, "client 2 envelope must be rejected on client 1: " + wrong_c1)
+    assert_true(wrong_c1.find(String(MCP_ERR_UNAUTHORIZED)).or_else(-1) >= 0, "client 2 envelope must be rejected on client 1: " + wrong_c1)
     # Signed with client 1's key MUST succeed on client 1!
     var init_c1 = mcp.handle_jsonrpc(sign_mcp_envelope(client1_signer, raw_init), studio, assets, pool)
-    assert_true(init_c1.find('"protocolVersion"') >= 0, "valid HMAC initialize on client 1 must succeed: " + init_c1)
+    assert_true(init_c1.find('"protocolVersion"').or_else(-1) >= 0, "valid HMAC initialize on client 1 must succeed: " + init_c1)
     var ok_c1 = mcp.handle_jsonrpc(sign_mcp_envelope(client1_signer, raw_list), studio, assets, pool)
-    assert_true(ok_c1.find('"tools"') >= 0, "valid HMAC tools/list on client 1 must succeed: " + ok_c1)
+    assert_true(ok_c1.find('"tools"').or_else(-1) >= 0, "valid HMAC tools/list on client 1 must succeed: " + ok_c1)
     # Switching to client 2 must NOT inherit client 1's auth/initialized state!
     mcp.select_client(2)
     var init_c2 = mcp.handle_jsonrpc(sign_mcp_envelope(client2_signer, raw_init), studio, assets, pool)
-    assert_true(init_c2.find('"protocolVersion"') >= 0, "valid HMAC initialize on client 2 must succeed: " + init_c2)
+    assert_true(init_c2.find('"protocolVersion"').or_else(-1) >= 0, "valid HMAC initialize on client 2 must succeed: " + init_c2)
     var ok_c2 = mcp.handle_jsonrpc(sign_mcp_envelope(client2_signer, raw_list), studio, assets, pool)
-    assert_true(ok_c2.find('"tools"') >= 0, "valid HMAC tools/list on client 2 must succeed: " + ok_c2)
+    assert_true(ok_c2.find('"tools"').or_else(-1) >= 0, "valid HMAC tools/list on client 2 must succeed: " + ok_c2)
     # Client 0 (unconfigured local default) remains unaffected.
     mcp.select_client(0)
 
@@ -824,7 +824,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(plan_r.find('\\"ok\\":true') >= 0 and plan_r.find("concurrent_studio_pipeline") >= 0, "director.plan concurrent_studio_pipeline must succeed: " + plan_r)
+    assert_true(plan_r.find('\\"ok\\":true').or_else(-1) >= 0 and plan_r.find("concurrent_studio_pipeline").or_else(-1) >= 0, "director.plan concurrent_studio_pipeline must succeed: " + plan_r)
     assert_true(studio.app.resources.has[DirectorGraph](), "DirectorGraph must be inserted into studio resources")
 
     # Bind client 3 to a running Layout stage and verify _finish_tool_call enforces DirectorGraph.authorize_session_tool!
@@ -843,7 +843,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(denied_dir.find("-32003") >= 0 and denied_dir.find("not allowed") >= 0, "DirectorGraph must block unauthorized tool for bound session: " + denied_dir)
+    assert_true(denied_dir.find("-32003").or_else(-1) >= 0 and denied_dir.find("not allowed").or_else(-1) >= 0, "DirectorGraph must block unauthorized tool for bound session: " + denied_dir)
     # SceneBuilder IS allowed to call ecs.query_entities -> succeeds and records audit trail!
     var allowed_dir = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"ecs.query_entities","arguments":{}}}',
@@ -851,7 +851,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(allowed_dir.find("-32003") < 0 and allowed_dir.find('"isError":false') >= 0, "DirectorGraph must allow permitted tool: " + allowed_dir)
+    assert_true(allowed_dir.find("-32003").or_else(-1) < 0 and allowed_dir.find('"isError":false').or_else(-1) >= 0, "DirectorGraph must allow permitted tool: " + allowed_dir)
     assert_true(len(d_ptr.value()[].audit_log) >= 2, "DirectorGraph audit log must record both tool checks")
     mcp.select_client(0)
 
@@ -862,7 +862,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(rat_r.find('\\"ok\\":true') >= 0, "studio.ratchet_verify must succeed: " + rat_r)
+    assert_true(rat_r.find('\\"ok\\":true').or_else(-1) >= 0, "studio.ratchet_verify must succeed: " + rat_r)
     var critic_reloaded = AgentCritic()
     assert_true(critic_reloaded.load_baselines(ws + "/.flint/memory"), "AgentCritic baselines must persist to project workspace")
     var fresh_studio = FlintStudioState(
@@ -880,7 +880,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
     mem.last_diff.mood_changed = True
     mem.last_diff.next_mood = "sunset"
     var digest = mem.build_preamble_digest(4096)
-    assert_true(digest.find("## Recent Scene Diff") >= 0 and digest.find("+1") >= 0 and digest.find("sunset") >= 0)
+    assert_true(digest.find("## Recent Scene Diff").or_else(-1) >= 0 and digest.find("+1").or_else(-1) >= 0 and digest.find("sunset").or_else(-1) >= 0)
 
     # 9d. studio.render_programmatic_video defaults to Pure-Mojo avc1 MP4 & studio.render_product_reel wires mp4_out.
     var vid_r = mcp.handle_jsonrpc(
@@ -889,7 +889,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(vid_r.find('\\"wrote_mp4\\":true') >= 0 and vid_r.find('\\"codec\\":\\"avc1\\"') >= 0, "MCP video render must emit avc1 MP4: " + vid_r)
+    assert_true(vid_r.find('\\"wrote_mp4\\":true').or_else(-1) >= 0 and vid_r.find('\\"codec\\":\\"avc1\\"').or_else(-1) >= 0, "MCP video render must emit avc1 MP4: " + vid_r)
     var vid_info = inspect_mp4_bytes(read_bytes(ws + "/out_avc1.mp4"))
     assert_true(vid_info.valid, "MCP avc1 MP4 must be valid ISO BMFF: " + vid_info.error)
     assert_equal(vid_info.codec_tag, "avc1")
@@ -901,7 +901,7 @@ def test_wave2a_mcp_security_director_critic_and_avc1() raises:
         assets,
         pool,
     )
-    assert_true(reel_r.find('\\"wrote_mp4\\":true') >= 0, "MCP render_product_reel must write mp4_out: " + reel_r)
+    assert_true(reel_r.find('\\"wrote_mp4\\":true').or_else(-1) >= 0, "MCP render_product_reel must write mp4_out: " + reel_r)
     var reel_info = inspect_mp4_bytes(read_bytes(ws + "/reel_avc1.mp4"))
     assert_true(reel_info.valid and reel_info.codec_tag == "avc1", "Reel MP4 must be valid avc1: " + reel_info.error)
 
@@ -941,10 +941,10 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         )
     m_ptr.value()[unsafe_offset=0].set_active_query("cathedral volumetric lighting")
     studio.agent_runtime.memory_digest = m_ptr.value()[unsafe_offset=0].render_digest_preserving_query()
-    assert_true(studio.agent_runtime.memory_digest.find("lighting.cathedral") >= 0)
+    assert_true(studio.agent_runtime.memory_digest.find("lighting.cathedral").or_else(-1) >= 0)
     studio.poll_agent_runtime(Float32(0.016))
     assert_true(
-        studio.agent_runtime.memory_digest.find("lighting.cathedral") >= 0,
+        studio.agent_runtime.memory_digest.find("lighting.cathedral").or_else(-1) >= 0,
         "poll_agent_runtime must NOT overwrite query-scoped memory_digest with query=''",
     )
 
@@ -953,8 +953,8 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
     var sfd = provision_hmac_secret_fd(auth_s)
     assert_true(sfd >= 0, "provision_hmac_secret_fd must create a readable secret fd")
     var mcp_cfg = format_mcp_servers_with_secret_fd("flint-studio", "/tmp/flint_test.sock", sfd, "sess_v8_pid")
-    assert_true(mcp_cfg.find("FLINT_MCP_HMAC_SECRET_FD") >= 0, mcp_cfg)
-    assert_true(mcp_cfg.find(String(sfd)) >= 0, mcp_cfg)
+    assert_true(mcp_cfg.find("FLINT_MCP_HMAC_SECRET_FD").or_else(-1) >= 0, mcp_cfg)
+    assert_true(mcp_cfg.find(String(sfd)).or_else(-1) >= 0, mcp_cfg)
     close_hmac_secret_fd(sfd)
 
     var dg = DirectorGraph.brief_to_playable("v8 pid match", workspace_trusted=True)
@@ -1009,21 +1009,21 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         assets,
         pool,
     )
-    assert_true(csg_imp.find('\\"ok\\":true') >= 0 and csg_imp.find('\\"imported_brushes\\":1') >= 0, csg_imp)
+    assert_true(csg_imp.find('\\"ok\\":true').or_else(-1) >= 0 and csg_imp.find('\\"imported_brushes\\":1').or_else(-1) >= 0, csg_imp)
     var csg_aud = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"brush.csg_audit","arguments":{"observer":[0,0,-8],"target":[0,0,8]}}}',
         studio,
         assets,
         pool,
     )
-    assert_true(csg_aud.find('\\"ok\\":true') >= 0 and csg_aud.find('\\"solid_brush_count\\":1') >= 0, csg_aud)
+    assert_true(csg_aud.find('\\"ok\\":true').or_else(-1) >= 0 and csg_aud.find('\\"solid_brush_count\\":1').or_else(-1) >= 0, csg_aud)
     var csg_exp = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{"out_path":"arena_recipe.mojo"}}}',
         studio,
         assets,
         pool,
     )
-    assert_true(csg_exp.find('\\"ok\\":true') >= 0 and csg_exp.find('\\"wrote_recipe\\":true') >= 0, csg_exp)
+    assert_true(csg_exp.find('\\"ok\\":true').or_else(-1) >= 0 and csg_exp.find('\\"wrote_recipe\\":true').or_else(-1) >= 0, csg_exp)
 
     # 5. studio.generate_kimodo_motion in-process MCP handler
     var kim_r = mcp.handle_jsonrpc(
@@ -1032,7 +1032,7 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         assets,
         pool,
     )
-    assert_true(kim_r.find('\\"ok\\":true') >= 0 and kim_r.find('\\"frames\\":36') >= 0, kim_r)
+    assert_true(kim_r.find('\\"ok\\":true').or_else(-1) >= 0 and kim_r.find('\\"frames\\":36').or_else(-1) >= 0, kim_r)
 
     # 6. mesh.analyze_and_repair (watertight + BVH 3D printability) & mesh.benchmark_compare
     var mq_r = mcp.handle_jsonrpc(
@@ -1042,10 +1042,10 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         pool,
     )
     assert_true(
-        mq_r.find('\\"ok\\":true') >= 0
-        and mq_r.find('\\"printable\\":') >= 0
-        and mq_r.find('\\"signed_volume\\":') >= 0
-        and mq_r.find('\\"holes_filled\\":') >= 0,
+        mq_r.find('\\"ok\\":true').or_else(-1) >= 0
+        and mq_r.find('\\"printable\\":').or_else(-1) >= 0
+        and mq_r.find('\\"signed_volume\\":').or_else(-1) >= 0
+        and mq_r.find('\\"holes_filled\\":').or_else(-1) >= 0,
         mq_r,
     )
     var mb_r = mcp.handle_jsonrpc(
@@ -1054,7 +1054,7 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         assets,
         pool,
     )
-    assert_true(mb_r.find('\\"ok\\":true') >= 0 and mb_r.find('\\"pred_mesh_count\\":1') >= 0, mb_r)
+    assert_true(mb_r.find('\\"ok\\":true').or_else(-1) >= 0 and mb_r.find('\\"pred_mesh_count\\":1').or_else(-1) >= 0, mb_r)
 
     # 7. COLMAP binary (.bin) loader via scene.import_sfm_poses
     var col_dir = ws + "/colmap_bin_test"
@@ -1078,7 +1078,7 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         assets,
         pool,
     )
-    assert_true(sfm_r.find('\\"ok\\":true') >= 0 and sfm_r.find("colmap_bin:") >= 0, sfm_r)
+    assert_true(sfm_r.find('\\"ok\\":true').or_else(-1) >= 0 and sfm_r.find("colmap_bin:").or_else(-1) >= 0, sfm_r)
 
     # 8. world.build_recipe includes RECIPE_OP_ECOLOGY
     var wr_r = mcp.handle_jsonrpc(
@@ -1088,9 +1088,9 @@ def test_v8_agent_memory_director_critic_and_mcp_tracks() raises:
         pool,
     )
     assert_true(
-        wr_r.find('\\"ok\\":true') >= 0
-        and wr_r.find('\\"node_count\\":3') >= 0
-        and wr_r.find('\\"ecology_plants\\":') >= 0,
+        wr_r.find('\\"ok\\":true').or_else(-1) >= 0
+        and wr_r.find('\\"node_count\\":3').or_else(-1) >= 0
+        and wr_r.find('\\"ecology_plants\\":').or_else(-1) >= 0,
         wr_r,
     )
 
@@ -1134,15 +1134,15 @@ def test_v9_explainer_mcp_cad_and_live_scene() raises:
         pool,
     )
     assert_true(
-        cad_exp_r.find('\\"ok\\":true') >= 0
-        and cad_exp_r.find('\\"wrote_html\\":true') >= 0
-        and cad_exp_r.find("cad:mounting_plate") >= 0,
+        cad_exp_r.find('\\"ok\\":true').or_else(-1) >= 0
+        and cad_exp_r.find('\\"wrote_html\\":true').or_else(-1) >= 0
+        and cad_exp_r.find("cad:mounting_plate").or_else(-1) >= 0,
         cad_exp_r,
     )
     var cad_html_bytes = read_bytes(ws + "/explainer_cad.html")
     var cad_html_text = String(unsafe_from_utf8=Span[UInt8](cad_html_bytes))
-    assert_true(cad_html_text.find("stencil:true") >= 0, "MCP CAD explainer HTML must enable WebGL2 stencil")
-    assert_true(cad_html_text.find("bom_volume") >= 0, "MCP CAD explainer HTML must include geometry BOM metrics")
+    assert_true(cad_html_text.find("stencil:true").or_else(-1) >= 0, "MCP CAD explainer HTML must enable WebGL2 stencil")
+    assert_true(cad_html_text.find("bom_volume").or_else(-1) >= 0, "MCP CAD explainer HTML must include geometry BOM metrics")
 
     var sc_exp_r = exp_mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"scene_path":"live","out_html":"explainer_scene.html"}}}',
@@ -1151,9 +1151,9 @@ def test_v9_explainer_mcp_cad_and_live_scene() raises:
         pool,
     )
     assert_true(
-        sc_exp_r.find('\\"ok\\":true') >= 0
-        and sc_exp_r.find('\\"wrote_html\\":true') >= 0
-        and sc_exp_r.find("scene:live") >= 0,
+        sc_exp_r.find('\\"ok\\":true').or_else(-1) >= 0
+        and sc_exp_r.find('\\"wrote_html\\":true').or_else(-1) >= 0
+        and sc_exp_r.find("scene:live").or_else(-1) >= 0,
         sc_exp_r,
     )
     assets.close()
@@ -1286,7 +1286,7 @@ def test_v19g_inband_critic_provenance_and_director_artifact() raises:
     var v0 = CriticVerdict()
     assert_equal(m0.web_preview_source, "")
     assert_equal(v0.web_preview_source, "")
-    assert_true(v0.to_json().find('"web_preview_source":""') >= 0)
+    assert_true(v0.to_json().find('"web_preview_source":""').or_else(-1) >= 0)
 
     # 2. In-band AgentCritic.evaluate enforces AMBER for software_fallback/stale_webgpu/unverified BEFORE finalize
     var critic = AgentCritic()
@@ -1295,8 +1295,8 @@ def test_v19g_inband_critic_provenance_and_director_artifact() raises:
     var v_fb = critic.evaluate(m_fb)
     assert_equal(v_fb.web_status, GATE_STATUS_AMBER, "#089/#090: in-band software_fallback must yield AMBER")
     assert_equal(v_fb.web_preview_source, "software_fallback")
-    assert_true(v_fb.to_json().find('"web_parity":"amber"') >= 0)
-    assert_true(v_fb.to_json().find('"web_preview_source":"software_fallback"') >= 0)
+    assert_true(v_fb.to_json().find('"web_parity":"amber"').or_else(-1) >= 0)
+    assert_true(v_fb.to_json().find('"web_preview_source":"software_fallback"').or_else(-1) >= 0)
 
     # Even if has_web_parity=True, non-webgpu provenance must fail closed to AMBER (never GREEN)
     var m_spoof = CriticMetrics()
@@ -1333,9 +1333,9 @@ def test_v19g_inband_critic_provenance_and_director_artifact() raises:
     assert_equal(dg.artifacts[0].web_preview_source, "stale_webgpu")
     var art_json = dg.artifacts[0].to_json()
     assert_true(
-        art_json.find('"web_preview_source":"stale_webgpu"') >= 0
-        and art_json.find('"web_parity":"amber"') >= 0
-        and art_json.find('"web_parity":"unrendered"') < 0,
+        art_json.find('"web_preview_source":"stale_webgpu"').or_else(-1) >= 0
+        and art_json.find('"web_parity":"amber"').or_else(-1) >= 0
+        and art_json.find('"web_parity":"unrendered"').or_else(-1) < 0,
         "#089/#090: DirectorArtifact must serialize finalized in-band provenance, got: " + art_json,
     )
 
@@ -1424,43 +1424,43 @@ def test_v21g_mcp_tool_spec_readonly_gate_and_ratchet_schema() raises:
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":false}}}',
         st, assets, pool,
     )
-    assert_true(ro_diff.find("approval_required") < 0 and ro_diff.find('"isError":false') >= 0, "#089: read-only scene.diff_since must bypass gate: " + ro_diff)
+    assert_true(ro_diff.find("approval_required").or_else(-1) < 0 and ro_diff.find('"isError":false').or_else(-1) >= 0, "#089: read-only scene.diff_since must bypass gate: " + ro_diff)
 
     var mut_diff = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":true}}}',
         st, assets, pool,
     )
-    assert_true(mut_diff.find("approval_required") >= 0, "#089: scene.diff_since with set_baseline=true must trip gate: " + mut_diff)
+    assert_true(mut_diff.find("approval_required").or_else(-1) >= 0, "#089: scene.diff_since with set_baseline=true must trip gate: " + mut_diff)
 
     var ro_graph = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"studio.inspect_graph","arguments":{"mode":"shader_ir"}}}',
         st, assets, pool,
     )
-    assert_true(ro_graph.find("approval_required") < 0 and ro_graph.find('"isError":false') >= 0, "#089: read-only studio.inspect_graph must bypass gate: " + ro_graph)
+    assert_true(ro_graph.find("approval_required").or_else(-1) < 0 and ro_graph.find('"isError":false').or_else(-1) >= 0, "#089: read-only studio.inspect_graph must bypass gate: " + ro_graph)
 
     var mut_graph = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"studio.inspect_graph","arguments":{"mode":"shader_ir","param_name":"roughness","param_value":0.4}}}',
         st, assets, pool,
     )
-    assert_true(mut_graph.find("approval_required") >= 0, "#089: studio.inspect_graph with param_name must trip gate: " + mut_graph)
+    assert_true(mut_graph.find("approval_required").or_else(-1) >= 0, "#089: studio.inspect_graph with param_name must trip gate: " + mut_graph)
 
     var ro_audit = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"brush.csg_audit","arguments":{"observer":[0,0,-4],"target":[0,0,4]}}}',
         st, assets, pool,
     )
-    assert_true(ro_audit.find("approval_required") < 0 and ro_audit.find('"isError":false') >= 0, "#089: brush.csg_audit must bypass gate: " + ro_audit)
+    assert_true(ro_audit.find("approval_required").or_else(-1) < 0 and ro_audit.find('"isError":false').or_else(-1) >= 0, "#089: brush.csg_audit must bypass gate: " + ro_audit)
 
     var ro_export = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{}}}',
         st, assets, pool,
     )
-    assert_true(ro_export.find("approval_required") < 0 and ro_export.find('"isError":false') >= 0, "#089: brush.csg_export_recipe without file output must bypass gate: " + ro_export)
+    assert_true(ro_export.find("approval_required").or_else(-1) < 0 and ro_export.find('"isError":false').or_else(-1) >= 0, "#089: brush.csg_export_recipe without file output must bypass gate: " + ro_export)
 
     var mut_export = srv.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{"out_path":"build/out.mojo"}}}',
         st, assets, pool,
     )
-    assert_true(mut_export.find("approval_required") >= 0, "#089: brush.csg_export_recipe with out_path must trip gate: " + mut_export)
+    assert_true(mut_export.find("approval_required").or_else(-1) >= 0, "#089: brush.csg_export_recipe with out_path must trip gate: " + mut_export)
 
     # 2. #090: Parse tools/list JSON and assert studio.ratchet_verify inputSchema exposes all 12 handler properties
     var tl_resp = srv.handle_jsonrpc(
@@ -1576,7 +1576,7 @@ def test_v22e_critic_provenance_restart_ratchet_ttl_and_cluster_dag_mcp() raises
         assets,
         pool,
     )
-    assert_true(rv1.find('\\"ok\\":true') >= 0, "#090: studio.ratchet_verify must succeed: " + rv1)
+    assert_true(rv1.find('\\"ok\\":true').or_else(-1) >= 0, "#090: studio.ratchet_verify must succeed: " + rv1)
 
     # Reload a fresh AgentMemoryStore directly from disk and verify age_turns advanced to 1 and persisted!
     var disk_mem = AgentMemoryStore()
@@ -1596,10 +1596,10 @@ def test_v22e_critic_provenance_restart_ratchet_ttl_and_cluster_dag_mcp() raises
         pool,
     )
     assert_true(
-        vm_r.find('\\"ok\\":true') >= 0
-        and vm_r.find('\\"dag_backend\\":\\"cluster_dag\\"') >= 0
-        and vm_r.find('\\"cluster_dag_monotonic\\":true') >= 0
-        and vm_r.find('\\"wrote_flvm\\":true') >= 0,
+        vm_r.find('\\"ok\\":true').or_else(-1) >= 0
+        and vm_r.find('\\"dag_backend\\":\\"cluster_dag\\"').or_else(-1) >= 0
+        and vm_r.find('\\"cluster_dag_monotonic\\":true').or_else(-1) >= 0
+        and vm_r.find('\\"wrote_flvm\\":true').or_else(-1) >= 0,
         "#065: assets.build_virtual_mesh must route cleanly through ClusterDag -> .flvm: " + vm_r,
     )
     assert_true(file_size(ws + "/v22e_sphere.flvm") > 56, "#065: written .flvm must be non-empty")

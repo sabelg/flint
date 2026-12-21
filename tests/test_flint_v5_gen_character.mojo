@@ -60,7 +60,7 @@ def raises_with(req: GenCharacterRequest, needle: String) -> Bool:
     try:
         gen_character_validate(req)
     except e:
-        return String(e).find(needle) >= 0
+        return String(e).find(needle).or_else(-1) >= 0
     return False
 
 
@@ -213,20 +213,20 @@ def test_mcp(ws: String) raises:
     var pool = JobPool()
 
     var listed = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio, assets, pool)
-    check(listed.find('"gen.character"') >= 0 and listed.find('"gen.job_status"') >= 0 and listed.find('"gen.cancel"') >= 0, "gen tools listed")
+    check(listed.find('"gen.character"').or_else(-1) >= 0 and listed.find('"gen.job_status"').or_else(-1) >= 0 and listed.find('"gen.cancel"').or_else(-1) >= 0, "gen tools listed")
 
     var r = call(mcp, studio, assets, pool, "gen.character", '{"prompt":"","dry_run":true}')
-    check(r.find('"ok":false') >= 0 and r.find("prompt") >= 0, "empty prompt is an error result")
+    check(r.find('"ok":false').or_else(-1) >= 0 and r.find("prompt").or_else(-1) >= 0, "empty prompt is an error result")
     r = call(mcp, studio, assets, pool, "gen.character", '{"prompt":"x","dry_run":true,"out_dir":"../outside"}')
-    check(r.find('"ok":false') >= 0, "out_dir outside workspace_root rejected")
+    check(r.find('"ok":false').or_else(-1) >= 0, "out_dir outside workspace_root rejected")
     r = call(mcp, studio, assets, pool, "gen.character", '{"prompt":"x","dry_run":true,"clip":"/etc/passwd"}')
-    check(r.find('"ok":false') >= 0, "clip outside workspace_root rejected")
+    check(r.find('"ok":false').or_else(-1) >= 0, "clip outside workspace_root rejected")
 
     var rev0 = studio.viewport_model_revision
     var undo0 = len(studio.undo_stack)
     r = call(mcp, studio, assets, pool, "gen.character",
         '{"prompt":"a hooded ranger who walks","name":"hero","out_dir":"mcp","clip":"walk.bvh","dry_run":true,"preview_frames":2,"preview_size":64}')
-    check(num(r, "ok") > 0.5 and num(r, "pending") > 0.5 and r.find('"stages":["mesh","texture","rig","clip"]') >= 0, "async job started with four stages")
+    check(num(r, "ok") > 0.5 and num(r, "pending") > 0.5 and r.find('"stages":["mesh","texture","rig","clip"]').or_else(-1) >= 0, "async job started with four stages")
     var id = Int(num(r, "job_id"))
     var last_done = 0
     var sequenced = True
@@ -281,7 +281,7 @@ def test_mcp(ws: String) raises:
         sleep_ms(5)
     check(text(st, "state") == "cancelled" or text(st, "state") == "done", "cancelled job stops: " + text(st, "state"))
     r = call(mcp, studio, assets, pool, "gen.job_status", '{"job_id":999}')
-    check(r.find('"ok":false') >= 0, "unknown job id")
+    check(r.find('"ok":false').or_else(-1) >= 0, "unknown job id")
     mcp.shutdown_jobs()
 
 

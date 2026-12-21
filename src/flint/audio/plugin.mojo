@@ -113,7 +113,7 @@ struct _KokoroAudioBackendSlot(Movable):
 def _kokoro_backend_slot_init() -> Optional[Pointer[NoneType, MutUntrackedOrigin]]:
     var raw = external_call["calloc", Int](Int(1), max(64, size_of[_KokoroAudioBackendSlot]()))
     var p = Pointer[_KokoroAudioBackendSlot, MutAnyOrigin](unsafe_from_address=raw)
-    __get_address_as_uninit_lvalue(p._mlir_value) = _KokoroAudioBackendSlot()
+    p.unsafe_write(_KokoroAudioBackendSlot())
     return Pointer[NoneType, MutUntrackedOrigin](unsafe_from_address=raw)
 
 
@@ -140,7 +140,7 @@ def _kokoro_blend_voice(mut tts: KokoroTTS, spec: String) raises:
         var p = String(part)
         var w = Float32(1.0)
         var name = p
-        var star = p.find("*")
+        var star = p.find("*").or_else(-1)
         if star >= 0:
             name = String(p[byte=0:star])
             w = Float32(Float64(String(p[byte=star + 1:])))
@@ -187,7 +187,7 @@ def _kokoro_synth_provider(
         return False
     try:
         ref tts = b[].tts.value()
-        if voice.find("+") >= 0:
+        if voice.find("+").or_else(-1) >= 0:
             _kokoro_blend_voice(tts, voice)
         var phonemes: String
         if british and b[].gb:
@@ -231,7 +231,7 @@ def _read_vec3_json(doc: JsonDocument, node: Int, fallback: Vec3 = Vec3()) -> Ve
 
 
 def _audio_bin_write[C: SerializableComponent](comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[C, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[C, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.begin(C.SCHEMA_FOURCC, C.SCHEMA_VERSION)
     comp.write_bin(out)
@@ -245,7 +245,7 @@ def _audio_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int) 
         var val = C.read_bin(reader, ver)
         reader.leave()
         var dst = Pointer[C, MutAnyOrigin](unsafe_from_address=comp_addr)
-        __get_address_as_uninit_lvalue(dst._mlir_value) = val^
+        dst.unsafe_write(val^)
         return True
     except:
         return False
@@ -253,7 +253,7 @@ def _audio_bin_read[C: SerializableComponent](comp_addr: Int, reader_addr: Int) 
 
 def _register_non_trivial_audio[C: SerializableComponent](mut world: World):
     var tid = world.register_component[C]()
-    comptime is_triv = C.__copy_ctor_is_trivial and C.__move_ctor_is_trivial and C.__del__is_trivial
+    comptime is_triv = C.__unsafe_is_trivially_copyable and C.__unsafe_is_trivially_movable and C.__unsafe_is_trivially_deinitable
     if not is_triv and tid >= 0 and not world.components[tid].has_custom_bin:
         world.set_component_binary_hooks(
             tid, _audio_bin_write[C], _audio_bin_read[C]
@@ -1103,8 +1103,8 @@ def probe_physics_room_sabine_rt60(
 
 def _resolve_foley_profile(
     world: World,
-    phys_sync_opt: Optional[Pointer[PhysicsSyncStateResource, ImmutAnyOrigin]],
-    physics_opt: Optional[Pointer[PhysicsWorld, ImmutAnyOrigin]],
+    phys_sync_opt: Optional[Pointer[PhysicsSyncStateResource, ImmAnyOrigin]],
+    physics_opt: Optional[Pointer[PhysicsWorld, ImmAnyOrigin]],
     body_id: Int,
 ) -> Tuple[Int, Float32, Float32, Bool]:
     """Resolves `(material_id, mass_kg, scrape_gain, enabled)` for `body_id`."""
@@ -1228,7 +1228,7 @@ def _sys_audio_sync(
         e: Entity,
         lc_ptr: Pointer[AudioListenerComponent, MutAnyOrigin],
         _gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref lc = lc_ptr[unsafe_offset=0]
         if not lc.active:
             return
@@ -1237,15 +1237,15 @@ def _sys_audio_sync(
             has_listener = True
             best_listener = e
 
-    _ = world.for_each2[AudioListenerComponent, GlobalTransform, _pick_listener](read_only=True)
+    _ = world.for_each2[AudioListenerComponent, GlobalTransform](_pick_listener, read_only=True)
 
     def _clear_inactive_listeners(
         e: Entity, lc_ptr: Pointer[AudioListenerComponent, MutAnyOrigin]
-    ) capturing:
+    ) {ref}:
         if (not has_listener) or e != best_listener:
             lc_ptr[unsafe_offset=0].has_prev_pos = False
 
-    _ = world.for_each1[AudioListenerComponent, _clear_inactive_listeners]()
+    _ = world.for_each1[AudioListenerComponent](_clear_inactive_listeners)
 
     if has_listener:
         var lc_mut = world.get_ptr_mut[AudioListenerComponent](best_listener)
@@ -1358,7 +1358,7 @@ def _sys_audio_sync(
         _pe: Entity,
         pc_ptr: Pointer[AcousticPortalComponent, MutAnyOrigin],
         pgt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
         ref pc = pc_ptr[unsafe_offset=0]
         if not pc.enabled:
             return
@@ -1368,7 +1368,7 @@ def _sys_audio_sync(
             AcousticPortal(pgt.translation, p_normal, pc.half_width, pc.half_height, pc.openness)
         )
 
-    _ = world.for_each2[AcousticPortalComponent, GlobalTransform, _gather_portal](read_only=True)
+    _ = world.for_each2[AcousticPortalComponent, GlobalTransform](_gather_portal, read_only=True)
 
     # 3. Sync AudioEmitterComponents (optionally refreshing BVH/physics/portal occlusion every N frames)
     var has_bvh_occ = has_listener and len(sync.occlusion_bvh) > 0
@@ -1385,12 +1385,13 @@ def _sys_audio_sync(
         e: Entity,
         em_ptr: Pointer[AudioEmitterComponent, MutAnyOrigin],
         gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
+    ) {ref}:
+        var phys_opt = resources.get_ptr[PhysicsWorld]()
         ref em = em_ptr[unsafe_offset=0]
         var pos = gt_ptr[unsafe_offset=0].translation
         var vel = Vec3()
         var emitter_body = -1
-        var rb_opt = world_ptr[unsafe_offset=0].get_ptr[RigidBodyComponent](e)
+        var rb_opt = world.get_ptr[RigidBodyComponent](e)
         if rb_opt:
             vel = rb_opt.value()[unsafe_offset=0].linear_vel
             emitter_body = rb_opt.value()[unsafe_offset=0].body_id
@@ -1407,7 +1408,7 @@ def _sys_audio_sync(
                 else em.audio_ref.rel_path
             )
             if em.streaming:
-                var asset_srv_opt = res_ptr[unsafe_offset=0].get_ptr[AssetServer]()
+                var asset_srv_opt = resources.get_ptr[AssetServer]()
                 if asset_srv_opt:
                     var info = asset_srv_opt.value()[].resolve_audio_stream(em.audio_ref)
                     if info.valid:
@@ -1424,7 +1425,7 @@ def _sys_audio_sync(
                 if cached:
                     resolved_aid = cached.value()
             if resolved_aid < 0 and not em.streaming:
-                var asset_srv_opt = res_ptr[unsafe_offset=0].get_ptr_mut[AssetServer]()
+                var asset_srv_opt = resources.get_ptr_mut[AssetServer]()
                 if asset_srv_opt:
                     ref asset_srv = asset_srv_opt.value()[unsafe_offset=0]
                     var auh = (
@@ -1628,7 +1629,7 @@ def _sys_audio_sync(
                 _ = server.stop_sound(em.handle)
                 em.handle = SoundHandle()
 
-    _ = world.for_each2[AudioEmitterComponent, GlobalTransform, _sync_emitter]()
+    _ = world.for_each2[AudioEmitterComponent, GlobalTransform](_sync_emitter)
 
     # 4. Live Physics -> SIMD8 Modal Foley bridge (`PhysicsEventsResource` & `CachedContact` streams)
     if sync.physics_foley_enabled:
@@ -1774,14 +1775,14 @@ def _sys_audio_sync(
     var blended_gain_num = Float32(0.0)
     var biome_seen = 0
 
-    def _blend_biome(be: Entity, bc_ptr: Pointer[BiomeAudioComponent, MutAnyOrigin]) capturing:
+    def _blend_biome(be: Entity, bc_ptr: Pointer[BiomeAudioComponent, MutAnyOrigin]) {ref}:
         biome_seen += 1
         ref bc = bc_ptr[unsafe_offset=0]
         if not bc.enabled:
             return
         var zone_w = max(Float32(0.0), bc.weight)
         if bc.radius_m > Float32(0.0) and has_listener:
-            var bgt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](be)
+            var bgt_opt = world.get_ptr[GlobalTransform](be)
             if bgt_opt:
                 var z_pos = bgt_opt.value()[unsafe_offset=0].translation
                 var d = (z_pos - listener_pos).length()
@@ -1799,7 +1800,7 @@ def _sys_audio_sync(
         total_w += zone_w
         blended_gain_num += bc.gain * zone_w
 
-    _ = world.for_each1[BiomeAudioComponent, _blend_biome](read_only=True)
+    _ = world.for_each1[BiomeAudioComponent](_blend_biome, read_only=True)
     if biome_seen > 0:
         if total_w > Float32(1.0e-5):
             var eff_gain = blended_gain_num / total_w
@@ -1813,14 +1814,14 @@ def _sys_audio_sync(
     var first_vehicle = Entity()
     var has_any_vehicle = False
 
-    def _sync_vehicle(ve: Entity, vc_ptr: Pointer[VehicleComponent, MutAnyOrigin]) capturing:
+    def _sync_vehicle(ve: Entity, vc_ptr: Pointer[VehicleComponent, MutAnyOrigin]) {ref}:
         if not has_any_vehicle:
             first_vehicle = ve
             has_any_vehicle = True
         if v_slot >= MAX_VEHICLE_AUDIO_SLOTS:
             return
         var vpos = Vec3()
-        var vgt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](ve)
+        var vgt_opt = world.get_ptr[GlobalTransform](ve)
         if vgt_opt:
             vpos = vgt_opt.value()[unsafe_offset=0].translation
         else:
@@ -1830,7 +1831,7 @@ def _sys_audio_sync(
         v_slot += 1
         sync.vehicle_sync_count += 1
 
-    _ = world.for_each1[VehicleComponent, _sync_vehicle](read_only=True)
+    _ = world.for_each1[VehicleComponent](_sync_vehicle, read_only=True)
     if has_any_vehicle:
         var first_vc = world.get_ptr[VehicleComponent](first_vehicle)
         if first_vc:
@@ -1920,11 +1921,11 @@ def _sys_audio_voice_tap_pump(
     var srv_sr = max(8000, server.sample_rate)
     var pcm_buf = List[Float32](capacity=1024)
 
-    def _pump_voice_morph(e: Entity, vm_ptr: Pointer[VoiceMorphStream, MutAnyOrigin]) capturing:
+    def _pump_voice_morph(e: Entity, vm_ptr: Pointer[VoiceMorphStream, MutAnyOrigin]) {ref}:
         ref vm = vm_ptr[unsafe_offset=0]
         var vid = vm.voice_id
         if vid < 0:
-            var em_opt = world_ptr[unsafe_offset=0].get_ptr[AudioEmitterComponent](e)
+            var em_opt = world.get_ptr[AudioEmitterComponent](e)
             if em_opt and em_opt.value()[unsafe_offset=0].handle.is_valid():
                 var h = em_opt.value()[unsafe_offset=0].handle
                 vid = Int(h.slot)
@@ -1943,7 +1944,7 @@ def _sys_audio_voice_tap_pump(
                     vm.sample_rate = srv_sr
                     vm.push_pcm(pcm_buf)
 
-    _ = world.for_each1[VoiceMorphStream, _pump_voice_morph]()
+    _ = world.for_each1[VoiceMorphStream](_pump_voice_morph)
 
 
 def _sys_audio_shutdown(

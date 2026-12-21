@@ -66,7 +66,7 @@ def _raw_quant_int(t: Tensor, idx: Int) -> Int:
     """Reads the raw unscaled quantized integer (`UInt8`/`Int8`) without double-applying `t.scale`/`t.zero_point`."""
     if t.dtype == DT_U8 or t.dtype == DT_I8:
         var raw_b = (
-            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=t.ext).unsafe_load(idx)
+            Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=t.ext).unsafe_load(idx)
             if t.ext != 0
             else t.raw[idx]
         )
@@ -135,7 +135,7 @@ struct _DequantMatCtx(Copyable, Movable):
 
 def _dequant_mat_worker(ctx_addr: Int, job_id: Int):
     """SIMD8-vectorized JobPool worker for on-the-fly dequantizing 2D matmul (`#082`)."""
-    var ctx = Pointer[_DequantMatCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_DequantMatCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job_id * ctx[].rows_per_job
     var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
     if r0 >= r1:
@@ -373,8 +373,8 @@ def _matmul_nbits_i4_tiled_kernel(
     """Shared-memory 16x16 tiled GPU INT4 block-quantized MatMulNBits kernel (`#082`).
     Cooperatively stages A[16,16] and dequantized B_i4[16,16] tiles in shared memory,
     cutting global VRAM reads and nibble dequantization by 16x."""
-    var As = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_QTILE * _QTILE, Float32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var tx = tid & 15
     var ty = tid >> 4
@@ -444,8 +444,8 @@ def _matmul_qlinear_i8_tiled_kernel(
 ):
     """Shared-memory 16x16 tiled GPU INT8/UINT8 QLinearMatMul kernel (`#082`).
     Cooperatively stages zero-point-shifted Int32 A[16,16] and B[16,16] tiles in shared memory."""
-    var As = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_QTILE * _QTILE, Int32, address_space=AddressSpace.shared]()
     var tid = Int(thread_idx.x)
     var tx = tid & 15
     var ty = tid >> 4
@@ -517,7 +517,7 @@ struct _MatMulNBitsCtx(Copyable, Movable):
 
 def _matmul_nbits_worker(ctx_addr: Int, job_id: Int):
     """JobPool-parallel SIMD8 INT4/INT8 block-quantized MatMulNBits row worker (`#082`)."""
-    var ctx = Pointer[_MatMulNBitsCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_MatMulNBitsCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job_id * ctx[].rows_per_job
     var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
     if r0 >= r1:
@@ -531,10 +531,10 @@ def _matmul_nbits_worker(ctx_addr: Int, job_id: Int):
     var bp_addr = ctx[].bp_addr
     var bp_len = ctx[].bp_len
     var x_addr = ctx[].x_addr
-    var xp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_addr)
-    var x_ref = Pointer[Tensor, ImmutAnyOrigin](unsafe_from_address=ctx[].x_t_addr)
-    var bpp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr)
-    var bscp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].bsc_addr)
+    var xp = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=x_addr)
+    var x_ref = Pointer[Tensor, ImmAnyOrigin](unsafe_from_address=ctx[].x_t_addr)
+    var bpp = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=bp_addr)
+    var bscp = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].bsc_addr)
     var bsc_len = ctx[].bsc_len
     var dstp = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].dst_addr)
     var zp_addr = ctx[].zp_addr
@@ -552,10 +552,10 @@ def _matmul_nbits_worker(ctx_addr: Int, job_id: Int):
                 if has_zp:
                     if bits == 4:
                         var zbyte_i = sc_idx // 2
-                        var zb = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=zp_addr).unsafe_offset(zbyte_i).unsafe_load()) if (zp_addr != 0 and zbyte_i < zp_len) else 0x88
+                        var zb = Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=zp_addr).unsafe_offset(zbyte_i).unsafe_load()) if (zp_addr != 0 and zbyte_i < zp_len) else 0x88
                         zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
                     elif ctx[].zp_t_addr != 0:
-                        ref zt = Pointer[Tensor, ImmutAnyOrigin](unsafe_from_address=ctx[].zp_t_addr)[unsafe_offset=0]
+                        ref zt = Pointer[Tensor, ImmAnyOrigin](unsafe_from_address=ctx[].zp_t_addr)[unsafe_offset=0]
                         if sc_idx < zt.numel():
                             zp_v = Float32(zt.int_at(sc_idx))
                 var b_base = (col * n_blocks + bi) * blob_bytes
@@ -622,7 +622,7 @@ struct _QLinearMatMulCtx(Copyable, Movable):
 
 def _qlinear_matmul_worker(ctx_addr: Int, job_id: Int):
     """JobPool-parallel SIMD8 QLinearMatMul row worker (`#082`)."""
-    var ctx = Pointer[_QLinearMatMulCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_QLinearMatMulCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job_id * ctx[].rows_per_job
     var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
     if r0 >= r1:
@@ -632,8 +632,8 @@ def _qlinear_matmul_worker(ctx_addr: Int, job_id: Int):
     var comb_scale = ctx[].comb_scale
     var yzp = ctx[].yzp
     var is_signed = ctx[].is_signed
-    var ap = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_addr)
-    var bp_f = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx[].bt_addr)
+    var ap = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].a_addr)
+    var bp_f = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=ctx[].bt_addr)
     var outp = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ctx[].out_addr)
     for r in range(r0, r1):
         var ar = r * kk
@@ -672,15 +672,15 @@ struct _MatMulIntegerCtx(Copyable, Movable):
 
 def _matmul_integer_worker(ctx_addr: Int, job_id: Int):
     """JobPool-parallel SIMD8 INT32 MatMulInteger row worker (`#082`)."""
-    var ctx = Pointer[_MatMulIntegerCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var ctx = Pointer[_MatMulIntegerCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var r0 = job_id * ctx[].rows_per_job
     var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
     if r0 >= r1:
         return
     var kk = ctx[].kk
     var n = ctx[].n
-    var ap = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ctx[].a_addr)
-    var bp_i = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=ctx[].bt_addr)
+    var ap = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=ctx[].a_addr)
+    var bp_i = Pointer[Int32, ImmAnyOrigin](unsafe_from_address=ctx[].bt_addr)
     var dstp = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx[].dst_addr)
     for r in range(r0, r1):
         var ar = r * kk
@@ -982,7 +982,7 @@ struct ExternalData(Movable):
 
     def span(mut self, location: String, offset: Int, length: Int) raises -> Int:
         """The address of `length` bytes at `offset` in the side file `location`."""
-        if location.find("..") >= 0 or location.startswith("/"):
+        if location.find("..").or_else(-1) >= 0 or location.startswith("/"):
             raise Error("ONNX: external data must sit beside the model (" + location + ")")
         var f = -1
         for k in range(len(self.names)):
@@ -1266,7 +1266,7 @@ struct OnnxModel(Movable):
     def load(path: String, workers: Int = -1) raises -> OnnxModel:
         var m = OnnxModel()
         m.path = path
-        var slash = path.rfind("/")
+        var slash = path.rfind("/").or_else(-1)
         m.ext = ExternalData(String(path[byte=0:slash + 1]) if slash >= 0 else String("./"))
         var fd = open_read(path)
         if fd < 0:
@@ -3153,7 +3153,7 @@ struct OnnxModel(Movable):
             dtype,
             try_zero_copy=try_zero_copy,
             try_max_gpu=True,
-            shared_ctx=Optional[DeviceContext](self.gpu.value().ctx),
+            shared_ctx=Optional[DeviceContext[]](self.gpu.value().ctx),
             require_zero_copy=require_zero_copy,
         )
         var slot = self.bind_shared_buffer(buf)
@@ -3891,7 +3891,7 @@ struct OnnxModel(Movable):
                 var scale = sc.fget(c) if (per_axis and c < sc.numel()) else sc0
                 var zp = self.values[zpi].int_at(c) if (per_axis and zpi >= 0 and c < self.values[zpi].numel()) else zp0
                 if x.dtype == DT_I8 or x.dtype == DT_U8:
-                    var raw_b = x.raw[idx] if x.ext == 0 else Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=x.ext).unsafe_load(idx)
+                    var raw_b = x.raw[idx] if x.ext == 0 else Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=x.ext).unsafe_load(idx)
                     var iv = (Int(raw_b) - 256 if Int(raw_b) >= 128 else Int(raw_b)) if x.dtype == DT_I8 else Int(raw_b)
                     dst.f[idx] = Float32(iv - zp) * scale
                 else:

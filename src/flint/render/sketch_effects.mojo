@@ -194,7 +194,7 @@ def camera_raster_vertex_shader() -> List[UInt32]:
     var uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=0)
     var normal = s.add_stage_io(STORAGE_OUTPUT, s.type_vec3, location=1)
     # A fullscreen triangle supplies the same environment map used by the ray-query feed.
-    s.begin_if(s.ieq(s.push_word(13), s.uint(UInt32.MAX)))
+    s.begin_if(s.ieq(s.push_word(13), s.uint(UInt32.max)))
     var vi = s.vertex_index()
     var sx = s.select_f(s.ieq(vi, s.uint(1)), s.float(3), s.float(-1))
     var sy = s.select_f(s.ieq(vi, s.uint(2)), s.float(3), s.float(-1))
@@ -248,7 +248,7 @@ def camera_raster_fragment_shader() -> List[UInt32]:
     var n = s.fresh()
     emit(s.code, OP_LOAD, s.type_vec3, n, normal[1])
     var unit = emit_vec3_normalize(s, s.extract_f(n, 0), s.extract_f(n, 1), s.extract_f(n, 2))
-    s.begin_if(s.ieq(s.push_word(13), s.uint(UInt32.MAX)))
+    s.begin_if(s.ieq(s.push_word(13), s.uint(UInt32.max)))
     emit(s.code, OP_STORE, target[1], s.sample_cube_lod(sky, s.vec3(unit[0], unit[1], unit[2]), s.float(0)))
     s.begin_else()
     var mb = s.imul(s.push_word(13), s.uint(UInt32(AAA_MATERIAL_WORDS)))

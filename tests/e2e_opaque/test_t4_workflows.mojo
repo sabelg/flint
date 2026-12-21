@@ -298,7 +298,7 @@ struct T4PredictionStepper(PredictionStepper, Movable):
     ):
         _ = input_seq
         _ = tick
-        ref cmd = Pointer[PhysicsRollbackInput, ImmutAnyOrigin](
+        ref cmd = Pointer[PhysicsRollbackInput, ImmAnyOrigin](
             unsafe_from_address=input_ptr
         )[unsafe_offset=0]
         state.vel = Vec3(cmd.impulse_x, cmd.impulse_y, cmd.impulse_z)
@@ -1060,7 +1060,7 @@ def t4_s4_interactive_ui_text_input_pipeline() raises:
     var wrapped = wrap(sdf, decode_utf8("Flint UI & Rich Text Pipeline"), 18.0, 120.0)
     assert_true(len(wrapped) >= 2)
     var spans = parse_rich("[c=78E2C8]HP 100[/c] [s=120]Ready[/s] [btn=jump]")
-    assert_true(plain_text(spans).find("HP 100") >= 0)
+    assert_true(plain_text(spans).find("HP 100").or_else(-1) >= 0)
     var rlayout = layout_rich(spans, sdf, sdf, 18.0, 0, 240.0, 0, False, False)
     assert_true(rlayout.lines >= 1 and len(rlayout.runs) >= 3)
 

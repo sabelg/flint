@@ -2713,7 +2713,7 @@ struct FlintStudioState(Movable):
         var low = FlintStudioState._ascii_lower(
             self.entities[entity_id].name if entity_id < len(self.entities) else String("")
         )
-        if low.find("foliage") >= 0 or low.find("canopy") >= 0 or low.find("tree") >= 0:
+        if low.find("foliage").or_else(-1) >= 0 or low.find("canopy").or_else(-1) >= 0 or low.find("tree").or_else(-1) >= 0:
             return ENTITY_KIND_FOLIAGE
         if self.app.world.has[MeshRendererComponent](e):
             return ENTITY_KIND_MESH
@@ -3432,7 +3432,8 @@ struct FlintStudioState(Movable):
         self.invalidate_capture_cache()
         var target_p = out_path
         if self.project_root.byte_length() > 0 and not target_p.startswith("/"):
-            target_p = self.project_root + "/" + target_p
+            var updated_target_p = self.project_root + "/" + target_p
+            target_p = updated_target_p^
         var ok = write_animated_gif(target_p, frames, tw, th, cfg.fps)
         var status_msg = ("Saved GIF: " + target_p) if ok else String("Turntable GIF write failed")
         self.last_share_status = status_msg
@@ -4686,7 +4687,7 @@ struct FlintStudioState(Movable):
                 continue
             elif arg == "--coop-peer" and i + 1 < len(args):
                 var spec = args[i + 1]
-                var colon = spec.rfind(":")
+                var colon = spec.rfind(":").or_else(-1)
                 if colon > 0 and colon + 1 < spec.byte_length():
                     var host_s = String(spec[byte=:colon])
                     var port = Self._parse_int_or_default(String(spec[byte=colon + 1 :]), 0)
@@ -5516,11 +5517,11 @@ struct FlintStudioState(Movable):
                     continue
                 var col = Vec3(0.64, 0.62, 0.58)
                 var mlow = Self._ascii_lower(mname)
-                if mlow.find("wood") >= 0 or mlow.find("crate") >= 0:
+                if mlow.find("wood").or_else(-1) >= 0 or mlow.find("crate").or_else(-1) >= 0:
                     col = Vec3(0.58, 0.42, 0.26)
-                elif mlow.find("metal") >= 0 or mlow.find("steel") >= 0:
+                elif mlow.find("metal").or_else(-1) >= 0 or mlow.find("steel").or_else(-1) >= 0:
                     col = Vec3(0.52, 0.56, 0.62)
-                elif mlow.find("brick") >= 0:
+                elif mlow.find("brick").or_else(-1) >= 0:
                     col = Vec3(0.68, 0.34, 0.26)
                 var mesh_id = 0
                 var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
@@ -6674,7 +6675,7 @@ struct FlintStudioState(Movable):
         var msg = self.menu.message
         self.menu.message = ""
         var low = Self._ascii_lower(msg)
-        var sev = 2 if (low.find("could not") >= 0 or low.find("failed") >= 0 or low.find("error") >= 0) else 0
+        var sev = 2 if (low.find("could not").or_else(-1) >= 0 or low.find("failed").or_else(-1) >= 0 or low.find("error").or_else(-1) >= 0) else 0
         self.push_toast(msg, sev, 3.0)
 
     def process_editor_input(mut self, input: InputState, dt: Float32) -> Bool:
@@ -9360,7 +9361,8 @@ struct FlintStudioState(Movable):
             ):
                 self.undo_stack[top_i].after_world_blob = Self._pack_undo_blob(after_blob^)
                 if len(before_delta_opt) > 0 and primary_id >= 0 and self.is_alive_id(primary_id):
-                    self.undo_stack[top_i].after_delta_blob = self._capture_entity_delta_blob(primary_id)
+                    var updated_value = self._capture_entity_delta_blob(primary_id)
+                    self.undo_stack[top_i].after_delta_blob = updated_value^
                 self.undo_stack[top_i].next_selected_id = self.selected_entity_id
                 self.undo_stack[top_i].next_selected_ids = self.selected_entity_ids.copy()
                 self.undo_stack[top_i].next_anchor_id = self.selection_anchor_id
@@ -9821,13 +9823,13 @@ struct FlintStudioState(Movable):
                 continue
             var covered = False
             var p = self.parent_of(id)
-            var guard = 0
-            while p >= 0 and guard <= len(self.app.world.entities):
+            var iteration_guard = 0
+            while p >= 0 and iteration_guard <= len(self.app.world.entities):
                 if p in ids:
                     covered = True
                     break
                 p = self.parent_of(p)
-                guard += 1
+                iteration_guard += 1
             if not covered:
                 out.append(id)
         return out^

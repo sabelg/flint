@@ -306,7 +306,7 @@ struct MetatronOutputs(Copyable, Movable):
         self.raw_action = List[Float32](length=MT_DOF, fill=0.0)
 
     def flat(self) -> List[Float32]:
-        """action, stiffness, damping, raw_action (the reference dump's `outputs` row)."""
+        """`action`, stiffness, damping, raw_action (the reference dump's `outputs` row)."""
         var o = List[Float32](capacity=4 * MT_DOF)
         for v in self.action: o.append(v)
         for v in self.stiffness: o.append(v)

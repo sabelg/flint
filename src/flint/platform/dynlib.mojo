@@ -1,4 +1,4 @@
-"""dlopen/dlsym with the stdlib's own declarations.
+"""`dlopen`/dlsym with the stdlib's own declarations.
 
 A module may hold only one declaration per C symbol. The stdlib declares `dlopen` and
 `dlsym` in std.ffi (its DLHandle, also used by std.python), so any code that also links
@@ -73,7 +73,7 @@ def dl_error() -> String:
         var bytes = List[UInt8]()
         var at = addr
         while True:
-            var b = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=at)[unsafe_offset=0]
+            var b = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=at)[unsafe_offset=0]
             if b == 0:
                 break
             bytes.append(b)

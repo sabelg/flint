@@ -186,7 +186,7 @@ def _act_v(x: V8, mode: Int) -> V8:
 
 
 def _ew_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_EwCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_EwCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var i0 = job * EW_CHUNK
     var i1 = min(c[].n, i0 + EW_CHUNK)
     var pa = fptr_at(c[].a)
@@ -252,7 +252,7 @@ struct _GnCtx(Movable):
 
 
 def _gn_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_GnCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_GnCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var G = c[].G
     var C = c[].C
     var img = job // G
@@ -313,7 +313,7 @@ struct _LnCtx(Movable):
 
 
 def _ln_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_LnCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_LnCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var n = c[].n
     var r0 = job * 16
     var r1 = min(c[].rows, r0 + 16)
@@ -359,7 +359,7 @@ struct _ColCtx(Movable):
 
 
 def _col_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_ColCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_ColCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var per = 32
     var a = job * per
     var e = min(c[].rows, a + per)
@@ -409,7 +409,7 @@ struct _CausalCtx(Movable):
 
 def _causal_worker(ctx_addr: Int, job: Int):
     """Job = (image, head, query row) of causal self-attention over [B, L, H, D] rows."""
-    var c = Pointer[_CausalCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var c = Pointer[_CausalCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)
     var L = c[].L
     var H = c[].H
     var D = c[].D

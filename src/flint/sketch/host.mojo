@@ -109,7 +109,7 @@ def _host_sketch_ctx_words() -> Int:
         return 0
 
 
-def _read_c_str(ptr: Pointer[UInt8, ImmutAnyOrigin], length: Int) -> String:
+def _read_c_str(ptr: Pointer[UInt8, ImmAnyOrigin], length: Int) -> String:
     if Int(ptr) == 0 or length <= 0:
         return String()
     var buf = List[UInt8](length=length, fill=0)
@@ -134,42 +134,42 @@ def _mesh_from_span(span_ptr: Pointer[GuestMeshSpan, MutAnyOrigin]) -> NativeMes
         return out^
     ref sp = span_ptr[unsafe_offset=0]
     if sp.pos_ptr != 0 and sp.pos_count > 0:
-        var p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sp.pos_ptr)
+        var p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sp.pos_ptr)
         out.positions.reserve(sp.pos_count)
         for i in range(sp.pos_count):
             out.positions.append(p[unsafe_offset=i])
     if sp.nrm_ptr != 0 and sp.nrm_count > 0:
-        var p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sp.nrm_ptr)
+        var p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sp.nrm_ptr)
         out.normals.reserve(sp.nrm_count)
         for i in range(sp.nrm_count):
             out.normals.append(p[unsafe_offset=i])
     if sp.uv_ptr != 0 and sp.uv_count > 0:
-        var p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sp.uv_ptr)
+        var p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sp.uv_ptr)
         out.texcoords.reserve(sp.uv_count)
         for i in range(sp.uv_count):
             out.texcoords.append(p[unsafe_offset=i])
     if sp.uv1_ptr != 0 and sp.uv1_count > 0:
-        var p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sp.uv1_ptr)
+        var p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sp.uv1_ptr)
         out.texcoords1.reserve(sp.uv1_count)
         for i in range(sp.uv1_count):
             out.texcoords1.append(p[unsafe_offset=i])
     if sp.idx_ptr != 0 and sp.idx_count > 0:
-        var p = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=sp.idx_ptr)
+        var p = Pointer[Int, ImmAnyOrigin](unsafe_from_address=sp.idx_ptr)
         out.indices.reserve(sp.idx_count)
         for i in range(sp.idx_count):
             out.indices.append(p[unsafe_offset=i])
     if sp.tan_ptr != 0 and sp.tan_count > 0:
-        var p = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=sp.tan_ptr)
+        var p = Pointer[Float32, ImmAnyOrigin](unsafe_from_address=sp.tan_ptr)
         out.tangents.reserve(sp.tan_count)
         for i in range(sp.tan_count):
             out.tangents.append(p[unsafe_offset=i])
     if sp.col_ptr != 0 and sp.col_count > 0:
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sp.col_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=sp.col_ptr)
         out.colors.reserve(sp.col_count)
         for i in range(sp.col_count):
             out.colors.append(p[unsafe_offset=i])
     if sp.ao_ptr != 0 and sp.ao_count > 0:
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sp.ao_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=sp.ao_ptr)
         out.ao.reserve(sp.ao_count)
         for i in range(sp.ao_count):
             out.ao.append(p[unsafe_offset=i])
@@ -194,45 +194,45 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
     out.mat_id = d.mat_id
     out.mat_stage_uid = d.mat_stage_uid
     if d.asset_ptr != 0:
-        out.asset = Pointer[MaterialAsset, ImmutAnyOrigin](unsafe_from_address=d.asset_ptr)[unsafe_offset=0].copy()
+        out.asset = Pointer[MaterialAsset, ImmAnyOrigin](unsafe_from_address=d.asset_ptr)[unsafe_offset=0].copy()
     if d.glass_ptr != 0:
-        out.glass_params = Pointer[AaaGlassParams, ImmutAnyOrigin](unsafe_from_address=d.glass_ptr)[unsafe_offset=0].copy()
+        out.glass_params = Pointer[AaaGlassParams, ImmAnyOrigin](unsafe_from_address=d.glass_ptr)[unsafe_offset=0].copy()
     if d.cel_ptr != 0:
-        out.cel_params = Pointer[AaaCelParams, ImmutAnyOrigin](unsafe_from_address=d.cel_ptr)[unsafe_offset=0].copy()
+        out.cel_params = Pointer[AaaCelParams, ImmAnyOrigin](unsafe_from_address=d.cel_ptr)[unsafe_offset=0].copy()
     if d.shader_name_ptr != 0 and d.shader_name_len > 0:
         out.shader_name = _read_c_str(
-            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.shader_name_ptr),
+            Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.shader_name_ptr),
             d.shader_name_len,
         )
     out.shader_id = d.shader_id
     if d.shader_spv_ptr != 0 and d.shader_spv_len > 0:
-        var sp = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.shader_spv_ptr)
+        var sp = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.shader_spv_ptr)
         out.pending_shader_spv.reserve(d.shader_spv_len)
         for i in range(d.shader_spv_len):
             out.pending_shader_spv.append(sp[unsafe_offset=i])
     if d.shader_spv_rt_ptr != 0 and d.shader_spv_rt_len > 0:
-        var rp = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.shader_spv_rt_ptr)
+        var rp = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.shader_spv_rt_ptr)
         out.pending_shader_spv_rt.reserve(d.shader_spv_rt_len)
         for i in range(d.shader_spv_rt_len):
             out.pending_shader_spv_rt.append(rp[unsafe_offset=i])
     if d.shader_glsl_ptr != 0 and d.shader_glsl_len > 0:
         out.pending_shader_glsl = _read_c_str(
-            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.shader_glsl_ptr),
+            Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.shader_glsl_ptr),
             d.shader_glsl_len,
         )
     if d.shader_wgsl_ptr != 0 and d.shader_wgsl_len > 0:
         out.pending_shader_wgsl = _read_c_str(
-            Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.shader_wgsl_ptr),
+            Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.shader_wgsl_ptr),
             d.shader_wgsl_len,
         )
     if d.shader_params_ptr != 0:
-        out.shader_params = Pointer[ShaderParamBlock, ImmutAnyOrigin](
+        out.shader_params = Pointer[ShaderParamBlock, ImmAnyOrigin](
             unsafe_from_address=d.shader_params_ptr
         )[unsafe_offset=0].copy()
         out.has_shader_params = True
     if d.alb_px_ptr != 0 and d.alb_w > 0 and d.alb_h > 0:
         var n = d.alb_w * d.alb_h
-        var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.alb_px_ptr)
+        var p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.alb_px_ptr)
         out.pending_albedo_px.reserve(n)
         for i in range(n):
             out.pending_albedo_px.append(p[unsafe_offset=i])
@@ -240,7 +240,7 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
         out.pending_albedo_h = d.alb_h
     if d.nrm_px_ptr != 0 and d.nrm_w > 0 and d.nrm_h > 0:
         var n = d.nrm_w * d.nrm_h
-        var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.nrm_px_ptr)
+        var p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.nrm_px_ptr)
         out.pending_normal_px.reserve(n)
         for i in range(n):
             out.pending_normal_px.append(p[unsafe_offset=i])
@@ -248,7 +248,7 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
         out.pending_normal_h = d.nrm_h
     if d.orm_px_ptr != 0 and d.orm_w > 0 and d.orm_h > 0:
         var n = d.orm_w * d.orm_h
-        var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.orm_px_ptr)
+        var p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.orm_px_ptr)
         out.pending_orm_px.reserve(n)
         for i in range(n):
             out.pending_orm_px.append(p[unsafe_offset=i])
@@ -256,7 +256,7 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
         out.pending_orm_h = d.orm_h
     if d.emi_px_ptr != 0 and d.emi_w > 0 and d.emi_h > 0:
         var n = d.emi_w * d.emi_h
-        var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.emi_px_ptr)
+        var p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.emi_px_ptr)
         out.pending_emissive_px.reserve(n)
         for i in range(n):
             out.pending_emissive_px.append(p[unsafe_offset=i])
@@ -272,11 +272,11 @@ def _ctx_ptr(host_ctx: Int) -> Pointer[SketchHostContext, MutAnyOrigin]:
 
 def _c_begin_stage(
     host_ctx: Int,
-    title_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    title_ptr: Pointer[UInt8, ImmAnyOrigin],
     title_len: Int,
     width: Int,
     height: Int,
-    mood_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    mood_ptr: Pointer[UInt8, ImmAnyOrigin],
     mood_len: Int,
     headless: Int32,
     is_reload: Int32,
@@ -344,14 +344,14 @@ def _c_step_frame(host_ctx: Int, dt: Float32) abi("C") -> Int32:
     return Int32(1) if ok else Int32(0)
 
 
-def _c_capture_shot(host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int) abi("C") -> Int32:
+def _c_capture_shot(host_ctx: Int, path_ptr: Pointer[UInt8, ImmAnyOrigin], path_len: Int) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
     var p = _read_c_str(path_ptr, path_len)
     return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.capture_shot(p) else Int32(0)
 
 
-def _c_set_mood(host_ctx: Int, preset_ptr: Pointer[UInt8, ImmutAnyOrigin], preset_len: Int) abi("C") -> None:
+def _c_set_mood(host_ctx: Int, preset_ptr: Pointer[UInt8, ImmAnyOrigin], preset_len: Int) abi("C") -> None:
     if host_ctx != 0:
         _ctx_ptr(host_ctx)[unsafe_offset=0].stage.mood(_read_c_str(preset_ptr, preset_len))
 
@@ -394,7 +394,7 @@ def _c_get_dt(host_ctx: Int) abi("C") -> Float32:
 
 def _c_group(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
     px: Float32,
     py: Float32,
@@ -456,7 +456,7 @@ def _c_stroke(
 ) abi("C") -> Int:
     if host_ctx == 0 or path_addr == 0 or count < 2:
         return -1
-    var ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=path_addr)
+    var ptr = Pointer[Vec3, ImmAnyOrigin](unsafe_from_address=path_addr)
     var path = List[Vec3](capacity=count)
     for i in range(count):
         path.append(ptr[unsafe_offset=i])
@@ -482,8 +482,8 @@ def _c_instances(
         return -1
     var matrices = List[Mat4](capacity=count)
     var slots = List[Int]()
-    var ptr = Pointer[Mat4, ImmutAnyOrigin](unsafe_from_address=matrices_addr)
-    var material_ptr = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=slots_addr)
+    var ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=matrices_addr)
+    var material_ptr = Pointer[Int, ImmAnyOrigin](unsafe_from_address=slots_addr)
     for i in range(count):
         if matrices_addr != 0:
             matrices.append(ptr[unsafe_offset=i].copy())
@@ -593,25 +593,25 @@ def _c_entity_of(host_ctx: Int, handle: Int) abi("C") -> UInt64:
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.entity_of(handle).to_bits()
 
 
-def _c_load_model(ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int, parent: Int) abi("C") -> Int:
+def _c_load_model(ctx: Int, path: Pointer[UInt8, ImmAnyOrigin], n: Int, parent: Int) abi("C") -> Int:
     if ctx == 0:
         return -1
     return _ctx_ptr(ctx)[unsafe_offset=0].stage.load_model(_read_c_str(path, n), parent)
 
 
-def _c_model_node(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int) abi("C") -> Int:
+def _c_model_node(ctx: Int, root: Int, name: Pointer[UInt8, ImmAnyOrigin], n: Int) abi("C") -> Int:
     if ctx == 0:
         return -1
     return _ctx_ptr(ctx)[unsafe_offset=0].stage.model_node(root, _read_c_str(name, n))
 
 
-def _c_play_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int, loop: Int32) abi("C") -> Int32:
+def _c_play_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmAnyOrigin], n: Int, loop: Int32) abi("C") -> Int32:
     if ctx == 0:
         return 0
     return Int32(_ctx_ptr(ctx)[unsafe_offset=0].stage.play_clip(root, _read_c_str(name, n), loop != 0))
 
 
-def _c_crossfade_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmutAnyOrigin], n: Int, seconds: Float32, loop: Int32) abi("C") -> Int32:
+def _c_crossfade_clip(ctx: Int, root: Int, name: Pointer[UInt8, ImmAnyOrigin], n: Int, seconds: Float32, loop: Int32) abi("C") -> Int32:
     if ctx == 0:
         return 0
     return Int32(_ctx_ptr(ctx)[].stage.crossfade_clip(root, _read_c_str(name, n), seconds, loop != 0))
@@ -636,8 +636,8 @@ def _c_clip_time(ctx: Int, root: Int) abi("C") -> Float32:
 
 
 def _c_load_texture(
-    ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int,
-    role: Pointer[UInt8, ImmutAnyOrigin], role_n: Int,
+    ctx: Int, path: Pointer[UInt8, ImmAnyOrigin], n: Int,
+    role: Pointer[UInt8, ImmAnyOrigin], role_n: Int,
 ) abi("C") -> Int:
     if ctx == 0:
         return -1
@@ -657,13 +657,13 @@ def _c_image_effect(ctx: Int, address: Int, count: Int) abi("C") -> Int32:
         _ctx_ptr(ctx)[].stage.clear_image_effects()
         return 1
     var words = List[UInt32](capacity=count)
-    var data = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=address)
+    var data = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=address)
     for i in range(count):
         words.append(data[unsafe_offset=i])
     return Int32(_ctx_ptr(ctx)[].stage._add_image_effect(words))
 
 
-def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, ImmutAnyOrigin]) abi("C") -> Int32:
+def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, ImmAnyOrigin]) abi("C") -> Int32:
     if ctx == 0:
         return 0
     if Int(desc_ptr) == 0:
@@ -673,22 +673,22 @@ def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, Immut
     if d.spv_len <= 0 or d.spv_ptr == 0:
         return 0
     var words = List[UInt32](capacity=d.spv_len)
-    var sp = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.spv_ptr)
+    var sp = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=d.spv_ptr)
     for i in range(d.spv_len):
         words.append(sp[unsafe_offset=i])
     var name = _read_c_str(
-        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.name_ptr),
+        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.name_ptr),
         d.name_len,
     ) if (d.name_ptr != 0 and d.name_len > 0) else String("effect")
     var wgsl = _read_c_str(
-        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.wgsl_ptr),
+        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.wgsl_ptr),
         d.wgsl_len,
     ) if (d.wgsl_ptr != 0 and d.wgsl_len > 0) else String()
     var glsl = _read_c_str(
-        Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=d.glsl_ptr),
+        Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=d.glsl_ptr),
         d.glsl_len,
     ) if (d.glsl_ptr != 0 and d.glsl_len > 0) else String()
-    var fx_params = Pointer[ShaderParamBlock, ImmutAnyOrigin](
+    var fx_params = Pointer[ShaderParamBlock, ImmAnyOrigin](
         unsafe_from_address=d.params_ptr
     )[unsafe_offset=0].copy() if d.params_ptr != 0 else ShaderParamBlock()
     return Int32(_ctx_ptr(ctx)[].stage._add_image_effect_ex(name, words, wgsl, glsl, fx_params))
@@ -696,9 +696,9 @@ def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, Immut
 
 def _c_set_camera_spline(
     ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
-    kfs_ptr: Pointer[GuestDroneKeyframe, ImmutAnyOrigin],
+    kfs_ptr: Pointer[GuestDroneKeyframe, ImmAnyOrigin],
     kf_count: Int,
     duration_s: Float32,
     loop: Int32,
@@ -756,12 +756,12 @@ def _c_register_material(host_ctx: Int, mat_desc_ptr: Pointer[GuestMaterialDesc,
 
 def _c_hotswap_surface_shader(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
     shader_id: Int,
-    spv_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    spv_ptr: Pointer[UInt32, ImmAnyOrigin],
     spv_len: Int,
-    spv_rt_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    spv_rt_ptr: Pointer[UInt32, ImmAnyOrigin],
     spv_rt_len: Int,
 ) abi("C") -> Int32:
     if host_ctx == 0:
@@ -790,8 +790,8 @@ def _c_paint(ctx: Int, create: Int32, chars: Int, length: Int, x: Int, y: Int,
              w: Int, h: Int, data: Int, count: Int) abi("C") -> Int:
     if ctx == 0 or data == 0 or chars == 0 or w <= 0 or h <= 0 or w > 16384 or h > 16384 or w > 40_000_000 // h or count != w*h:
         return -1
-    var name = _read_c_str(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=chars), length)
-    var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=data)
+    var name = _read_c_str(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=chars), length)
+    var p = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=data)
     var pixels = List[UInt32](capacity=count)
     for i in range(count):
         pixels.append(p[unsafe_offset=i])
@@ -800,7 +800,7 @@ def _c_paint(ctx: Int, create: Int32, chars: Int, length: Int, x: Int, y: Int,
 
 def _c_upload_procedural_texture(
     host_ctx: Int,
-    px_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    px_ptr: Pointer[UInt32, ImmAnyOrigin],
     px_len: Int,
     w: Int,
     h: Int,
@@ -895,7 +895,7 @@ def _c_water_plane(
 
 def _c_particles(
     host_ctx: Int,
-    preset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    preset_ptr: Pointer[UInt8, ImmAnyOrigin],
     preset_len: Int,
     px: Float32,
     py: Float32,
@@ -961,7 +961,7 @@ def _c_use_sky_background(host_ctx: Int) abi("C") -> None:
         _ctx_ptr(host_ctx)[].stage.use_sky_background()
 
 
-def _c_set_environment_map(ctx: Int, path: Pointer[UInt8, ImmutAnyOrigin], n: Int) abi("C") -> Int32:
+def _c_set_environment_map(ctx: Int, path: Pointer[UInt8, ImmAnyOrigin], n: Int) abi("C") -> Int32:
     return Int32(_ctx_ptr(ctx)[].stage.set_environment_map(_read_c_str(path,n))) if ctx != 0 else 0
 
 
@@ -1026,7 +1026,7 @@ def _c_camera_target(host_ctx: Int, out_xyz_ptr: Pointer[Float32, MutAnyOrigin])
 
 def _c_tweak_number(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
     default: Float32,
     min_value: Float32,
@@ -1061,7 +1061,7 @@ def _c_tweak_number(
 
 
 def _c_tweak_int(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Int, min_value: Int, max_value: Int
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, default: Int, min_value: Int, max_value: Int
 ) abi("C") -> Int:
     if host_ctx == 0:
         return -1
@@ -1090,7 +1090,7 @@ def _c_tweak_int(
     return tw.integer(name, default, min_value, max_value)
 
 
-def _c_tweak_toggle(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Int32) abi("C") -> Int:
+def _c_tweak_toggle(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, default: Int32) abi("C") -> Int:
     if host_ctx == 0:
         return -1
     ref ctx = _ctx_ptr(host_ctx)[unsafe_offset=0]
@@ -1113,9 +1113,9 @@ def _c_tweak_toggle(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], nam
 
 def _c_tweak_choice(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
-    opts_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    opts_ptr: Pointer[UInt8, ImmAnyOrigin],
     opts_len: Int,
     default: Int,
 ) abi("C") -> Int:
@@ -1157,50 +1157,50 @@ def _c_tweak_choice(
     return tw.choice(name, options^, default)
 
 
-def _c_tweak_action(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int:
+def _c_tweak_action(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int:
     if host_ctx == 0:
         return -1
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_action(_read_c_str(name_ptr, name_len))
 
 
-def _c_tweak_get(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Float32:
+def _c_tweak_get(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Float32:
     if host_ctx == 0:
         return Float32(0.0)
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_get(_read_c_str(name_ptr, name_len))
 
 
-def _c_tweak_get_int(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int:
+def _c_tweak_get_int(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int:
     if host_ctx == 0:
         return 0
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_get_int(_read_c_str(name_ptr, name_len))
 
 
-def _c_tweak_on(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int32:
+def _c_tweak_on(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
     return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_on(_read_c_str(name_ptr, name_len)) else Int32(0)
 
 
 def _c_tweak_option(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], out_cap: Int
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], out_cap: Int
 ) abi("C") -> Int:
     if host_ctx == 0:
         return 0
     return _write_c_str(_ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_option(_read_c_str(name_ptr, name_len)), out_ptr, out_cap)
 
 
-def _c_tweak_fired(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int32:
+def _c_tweak_fired(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
     return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_fired(_read_c_str(name_ptr, name_len)) else Int32(0)
 
 
-def _c_tweak_press(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> None:
+def _c_tweak_press(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> None:
     if host_ctx != 0:
         _ctx_ptr(host_ctx)[unsafe_offset=0].stage.tweak_press(_read_c_str(name_ptr, name_len))
 
 
-def _c_tweak_set(host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, value: Float32) abi("C") -> Int32:
+def _c_tweak_set(host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, value: Float32) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
     ref ctx = _ctx_ptr(host_ctx)[unsafe_offset=0]
@@ -1229,7 +1229,7 @@ def _c_tweak_load(host_ctx: Int) abi("C") -> Int:
                 var line = String(String(raw_line).strip())
                 if line.byte_length() == 0 or line.startswith("#"):
                     continue
-                var eq = line.find("=")
+                var eq = line.find("=").or_else(-1)
                 if eq > 0:
                     var key = String(String(line[byte=0:eq]).strip())
                     if tw.find(key) >= 0:
@@ -1245,11 +1245,11 @@ def _obj_name_of(ctx: Int, handle: Int, out_ptr: Pointer[UInt8, MutAnyOrigin], c
     return _write_c_str(name, out_ptr, capacity)
 
 
-def _obj_set_name(ctx: Int, handle: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int32:
+def _obj_set_name(ctx: Int, handle: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int32:
     return Int32(_ctx_ptr(ctx)[].stage.set_name(handle, _read_c_str(name_ptr, name_len)))
 
 
-def _obj_find(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int) abi("C") -> Int:
+def _obj_find(ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int) abi("C") -> Int:
     return _ctx_ptr(ctx)[].stage.find(_read_c_str(name_ptr, name_len))
 
 
@@ -1296,11 +1296,11 @@ def _obj_remove(ctx: Int, handle: Int) abi("C") -> Int32:
     return Int32(_ctx_ptr(ctx)[].stage.remove(handle))
 
 
-def _obj_state_get(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Float32) abi("C") -> Float32:
+def _obj_state_get(ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, default: Float32) abi("C") -> Float32:
     return _ctx_ptr(ctx)[].stage.state_get(_read_c_str(name_ptr, name_len), default)
 
 
-def _obj_state_set(ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, value: Float32) abi("C") -> None:
+def _obj_state_set(ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, value: Float32) abi("C") -> None:
     _ctx_ptr(ctx)[].stage.state_set(_read_c_str(name_ptr, name_len), value)
 
 
@@ -1338,7 +1338,7 @@ def _c_tweak_save(host_ctx: Int) abi("C") -> Int32:
 
 
 def _c_tweak_changed(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int
 ) abi("C") -> Int32:
     if host_ctx == 0:
         return Int32(0)
@@ -1347,7 +1347,7 @@ def _c_tweak_changed(
 
 
 def _c_state_get_i64(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, default: Int64
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, default: Int64
 ) abi("C") -> Int64:
     if host_ctx == 0:
         return default
@@ -1355,7 +1355,7 @@ def _c_state_get_i64(
 
 
 def _c_state_set_i64(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, value: Int64
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, value: Int64
 ) abi("C") -> None:
     if host_ctx != 0:
         _ctx_ptr(host_ctx)[unsafe_offset=0].stage.state_set_i64(_read_c_str(name_ptr, name_len), value)
@@ -1377,7 +1377,7 @@ def _c_state_get_bytes(
 
 
 def _c_state_set_bytes(
-    host_ctx: Int, data_ptr: Pointer[UInt8, ImmutAnyOrigin], data_len: Int
+    host_ctx: Int, data_ptr: Pointer[UInt8, ImmAnyOrigin], data_len: Int
 ) abi("C") -> None:
     if host_ctx == 0:
         return
@@ -1390,14 +1390,14 @@ def _c_state_set_bytes(
 
 def _c_load_splats(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     max_sh_degree: Int,
     pos: Vec3,
     rot_deg: Vec3,
     scale: Vec3,
     parent: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(path_ptr) == 0 or path_len <= 0:
@@ -1417,7 +1417,7 @@ def _c_load_splats(
 
 def _c_add_gaussian_splats(
     host_ctx: Int,
-    flat_ptr: Pointer[Float32, ImmutAnyOrigin],
+    flat_ptr: Pointer[Float32, ImmAnyOrigin],
     splat_count: Int,
     floats_per_splat: Int,
     max_sh_degree: Int,
@@ -1425,7 +1425,7 @@ def _c_add_gaussian_splats(
     rot_deg: Vec3,
     scale: Vec3,
     parent: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(flat_ptr) == 0 or splat_count <= 0 or floats_per_splat < GUEST_3DGS_STRIDE_FLOATS:
@@ -1475,7 +1475,7 @@ def _c_add_gaussian_splats(
 # BEGIN GENERATED SKETCH BRIDGE V6 (tools/gen_sketch_bridge.py)
 def _c_v6_set_hdri(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     rotation_deg: Float32,
     intensity: Float32,
@@ -1516,7 +1516,7 @@ def _c_v6_set_path_tracer(
 
 def _c_v6_add_3dtiles_tileset(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     sse_threshold_px: Float32,
     max_resident_tiles: Int,
@@ -1529,7 +1529,7 @@ def _c_v6_add_3dtiles_tileset(
 
 def _c_v6_add_virtual_mesh(
     host_ctx: Int,
-    path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    path_ptr: Pointer[UInt8, ImmAnyOrigin],
     path_len: Int,
     budget_bytes: Int,
     error_threshold_px: Float32,
@@ -1596,7 +1596,7 @@ def _c_v6_set_cdl_grade(
 
 
 def _c_v6_set_lut3d_preset(
-    host_ctx: Int, name_ptr: Pointer[UInt8, ImmutAnyOrigin], name_len: Int, intensity: Float32
+    host_ctx: Int, name_ptr: Pointer[UInt8, ImmAnyOrigin], name_len: Int, intensity: Float32
 ) abi("C") -> Int:
     var name = _read_c_str(name_ptr, name_len)
     return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_lut3d_preset(name, intensity=intensity)
@@ -1607,7 +1607,7 @@ def _c_v6_clear_lut3d(host_ctx: Int) abi("C") -> None:
 
 
 def _c_v6_export_flscn(
-    host_ctx: Int, path_ptr: Pointer[UInt8, ImmutAnyOrigin], path_len: Int
+    host_ctx: Int, path_ptr: Pointer[UInt8, ImmAnyOrigin], path_len: Int
 ) abi("C") -> Int32:
     var p = _read_c_str(path_ptr, path_len)
     try:
@@ -1639,7 +1639,7 @@ def _c_v6_enable_audio(
 
 def _c_v6_play_cycles(
     host_ctx: Int,
-    code_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    code_ptr: Pointer[UInt8, ImmAnyOrigin],
     code_len: Int,
     gain: Float32,
     bus_id: Int,
@@ -1658,12 +1658,12 @@ def _c_v6_set_room_convolution(
 
 def _c_v6_hotswap_surface_shader_spirv(
     host_ctx: Int,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
     shader_id: Int,
-    spv_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    spv_ptr: Pointer[UInt32, ImmAnyOrigin],
     spv_len: Int,
-    rt_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    rt_ptr: Pointer[UInt32, ImmAnyOrigin],
     rt_len: Int,
 ) abi("C") -> Int32:
     var name = _read_c_str(name_ptr, name_len)
@@ -1681,7 +1681,7 @@ def _c_v6_hotswap_surface_shader_spirv(
 
 
 def _c_v6_set_surface_shader_params_by_id(
-    host_ctx: Int, shader_id: Int, params_ptr: Pointer[Float32, ImmutAnyOrigin]
+    host_ctx: Int, shader_id: Int, params_ptr: Pointer[Float32, ImmAnyOrigin]
 ) abi("C") -> Int32:
     if Int(params_ptr) == 0:
         return Int32(0)
@@ -1694,8 +1694,8 @@ def _c_v6_set_surface_shader_params_by_id(
 
 
 def _unpack_foliage_wind_and_tramples(
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) -> FoliageFieldSystem:
     var sys = FoliageFieldSystem()
@@ -1732,12 +1732,12 @@ def _unpack_foliage_wind_and_tramples(
 
 def _c_v6_set_foliage_field(
     host_ctx: Int,
-    lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod0_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod0_count: Int,
-    lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod1_count: Int,
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0:
@@ -1762,8 +1762,8 @@ def _c_v6_set_foliage_field(
 
 def _c_v6_update_foliage_tramples(
     host_ctx: Int,
-    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
-    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> None:
     if host_ctx == 0:
@@ -1797,7 +1797,7 @@ def _c_v6_resident_tile_uris(
 def _c_v6_add_splat_mesh(
     host_ctx: Int,
     mesh_span_ptr: Pointer[GuestMeshSpan, MutAnyOrigin],
-    splat_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    splat_ptr: Pointer[UInt32, ImmAnyOrigin],
     splat_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     pos: Vec3,
@@ -1805,7 +1805,7 @@ def _c_v6_add_splat_mesh(
     scale: Vec3,
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0:
@@ -1832,8 +1832,8 @@ def _c_v6_add_splat_mesh(
 
 def _c_v6_set_stylized_lookdev(
     host_ctx: Int,
-    desc_ptr: Pointer[GuestStylizedLookdevDesc, ImmutAnyOrigin],
-    lut_preset_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    desc_ptr: Pointer[GuestStylizedLookdevDesc, ImmAnyOrigin],
+    lut_preset_ptr: Pointer[UInt8, ImmAnyOrigin],
     lut_preset_len: Int,
 ) abi("C") -> None:
     if host_ctx == 0 or Int(desc_ptr) == 0:
@@ -1864,10 +1864,10 @@ def _c_v6_set_stylized_lookdev(
 
 def _c_v6_capture_turntable_gif(
     host_ctx: Int,
-    gif_path_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    gif_path_ptr: Pointer[UInt8, ImmAnyOrigin],
     gif_path_len: Int,
-    cfg_ptr: Pointer[GuestTurntableConfig, ImmutAnyOrigin],
-    out_dir_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    cfg_ptr: Pointer[GuestTurntableConfig, ImmAnyOrigin],
+    out_dir_ptr: Pointer[UInt8, ImmAnyOrigin],
     out_dir_len: Int,
 ) abi("C") -> Int32:
     if host_ctx == 0 or Int(cfg_ptr) == 0:
@@ -1896,12 +1896,12 @@ def _c_v6_capture_turntable_gif(
 
 def _c_v6_add_tearable_cloth(
     host_ctx: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1924,7 +1924,7 @@ def _c_v6_add_tearable_cloth(
 def _c_v6_update_tearable_cloth(
     host_ctx: Int,
     handle: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
 ) abi("C") -> Int32:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1942,13 +1942,13 @@ def _c_v6_update_tearable_cloth(
 
 def _c_v6_add_tearable_rope(
     host_ctx: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
     sides: Int,
     parent: Int,
     cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_ptr: Pointer[UInt8, ImmAnyOrigin],
     name_len: Int,
 ) abi("C") -> Int:
     if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
@@ -1971,7 +1971,7 @@ def _c_v6_add_tearable_rope(
 def _c_v6_update_tearable_rope(
     host_ctx: Int,
     handle: Int,
-    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_ptr: Pointer[UInt8, ImmAnyOrigin],
     blob_len: Int,
     sides: Int,
 ) abi("C") -> Int32:
@@ -1990,15 +1990,15 @@ def _c_v6_update_tearable_rope(
 
 def _c_v6_submit_impostor_visbuffer(
     host_ctx: Int,
-    transforms_ptr: Pointer[Mat4, ImmutAnyOrigin],
+    transforms_ptr: Pointer[Mat4, ImmAnyOrigin],
     transforms_len: Int,
     radius: Float32,
     grid_n: Int,
-    albedo_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    albedo_ptr: Pointer[UInt32, ImmAnyOrigin],
     albedo_len: Int,
-    normal_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    normal_ptr: Pointer[UInt32, ImmAnyOrigin],
     normal_len: Int,
-    depth_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    depth_ptr: Pointer[UInt32, ImmAnyOrigin],
     depth_len: Int,
     atlas_dim: Int,
     center: Vec3,
@@ -2271,7 +2271,7 @@ def _fstat_mode_uid(fd: Int) -> Tuple[Bool, UInt32, UInt32]:
 def _ensure_private_sketch_dir(dir_path: String, expected_uid: UInt32, probe_exclusive: Bool) -> Bool:
     """Creates/verifies a `0700` user-owned directory without following symlinks, and optionally
     verifies exclusive `O_CREAT | O_EXCL | O_NOFOLLOW` mode `0o700` file creation inside it."""
-    if dir_path.byte_length() == 0 or not dir_path.startswith("/") or dir_path.find("..") >= 0:
+    if dir_path.byte_length() == 0 or not dir_path.startswith("/") or dir_path.find("..").or_else(-1) >= 0:
         return False
     var owned = dir_path
     var old_umask = external_call["umask", UInt32](UInt32(0o077))

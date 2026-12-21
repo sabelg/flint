@@ -151,8 +151,8 @@ def test_f40_zero_warnings_compilation(mut ctx: TestContext) raises:
     ctx.cleanup_artifact(probe_bin)
     ctx.cleanup_artifact(log_path)
     ctx.assert_equal(Int(rc), 0, "v5 probe compiles with exit code 0 under --Werror: " + log_str)
-    ctx.assert_true(log_str.find("warning:") < 0, "zero compiler warnings")
-    ctx.assert_true(log_str.find("error:") < 0, "zero compiler errors")
+    ctx.assert_true(log_str.find("warning:").or_else(-1) < 0, "zero compiler warnings")
+    ctx.assert_true(log_str.find("error:").or_else(-1) < 0, "zero compiler errors")
 
 
 def test_f40_float_determinism_contract(mut ctx: TestContext) raises:

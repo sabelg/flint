@@ -332,7 +332,7 @@ def _det_sim_kernel(
     vel: Pointer[CompVel, MutAnyOrigin],
     ctx_addr: Int,
 ):
-    ref ctx = Pointer[_SimStepCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref ctx = Pointer[_SimStepCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref cmds = Pointer[ParallelCommands, MutAnyOrigin](unsafe_from_address=ctx.cmds_addr)[unsafe_offset=0]
 
     var dt = Float32(1.0 / 60.0)
@@ -737,7 +737,7 @@ def test_d_scene_prefabs_and_pie() raises:
     assert_equal(len(edited), 2)
     assert_equal(edited_world.get[Parent](edited[1]).entity.to_bits(), edited[0].to_bits())
     assert_true(not edited_world.has[Parent](edited[0]))
-    assert_true(json_a.find("\n      ") >= 0)
+    assert_true(json_a.find("\n      ").or_else(-1) >= 0)
 
     var flscn_path = "/tmp/flint-eng1-test-scene.flscn"
     var flscnb_path = "/tmp/flint-eng1-test-scene.flscnb"
@@ -878,7 +878,7 @@ def _integrate_local_vel_kernel(
     vel: Pointer[CompVel, MutAnyOrigin],
     ft_addr: Int,
 ):
-    var dt = Pointer[FixedTime, ImmutAnyOrigin](unsafe_from_address=ft_addr)[unsafe_offset=0].dt
+    var dt = Pointer[FixedTime, ImmAnyOrigin](unsafe_from_address=ft_addr)[unsafe_offset=0].dt
     lt[unsafe_offset=0].translation.x += vel[unsafe_offset=0].vx * dt
     lt[unsafe_offset=0].translation.y += vel[unsafe_offset=0].vy * dt
     lt[unsafe_offset=0].translation.z += vel[unsafe_offset=0].vz * dt
@@ -1066,7 +1066,7 @@ def _guest_plugin_source(rate_per_sec: String, version_tag: String, res_words: S
     s += "    Pointer[Float32, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0] += Float32(" + rate_per_sec + ") * dt\n\n"
     s += "@export(\"flint_plugin_on_load\")\n"
     s += "def flint_plugin_on_load(api_ptr: Int, world_ptr: Int, res_ptr: Int, is_reload: Int32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var tid = api.register_pod_component(world_ptr, UInt64(0xE4E2670000000001), 4, 4, 0)\n"
@@ -1086,7 +1086,7 @@ def _guest_plugin_source(rate_per_sec: String, version_tag: String, res_words: S
     s += "    return 0\n\n"
     s += "@export(\"flint_plugin_on_step\")\n"
     s += "def flint_plugin_on_step(api_ptr: Int, world_ptr: Int, _res_ptr: Int, dt: Float32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var tid = api.register_pod_component(world_ptr, UInt64(0xE4E2670000000001), 4, 4, 0)\n"
@@ -1116,7 +1116,7 @@ def _guest_plugin_v1_source() -> String:
     s += "    return 1\n\n"
     s += "@export(\"flint_plugin_on_load\")\n"
     s += "def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _is_reload: Int32) abi(\"C\") -> Int32:\n"
-    s += "    var api = Pointer[GuestApiV1, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[GuestApiV1, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    return 0 if api.abi_version == 1 else -1\n\n"
     s += "@export(\"flint_plugin_on_step\")\n"
     s += "def flint_plugin_on_step(_api_ptr: Int, _world_ptr: Int, _res_ptr: Int, _dt: Float32) abi(\"C\") -> Int32:\n"
@@ -1183,7 +1183,7 @@ def test_f_live_so_plugin_hot_reload() raises:
     var ents_before = world.query_entities(BitSet256().with_bit(tid_energy))
     assert_equal(len(ents_before), 1)
     var e0 = ents_before[0]
-    var val_after_v1 = Pointer[Float32, ImmutAnyOrigin](
+    var val_after_v1 = Pointer[Float32, ImmAnyOrigin](
         unsafe_from_address=world.get_raw_ptr(e0, tid_energy)
     )[unsafe_offset=0]
     assert_true(abs(val_after_v1 - Float32(15.0)) < Float32(1.0e-5))
@@ -1197,13 +1197,13 @@ def test_f_live_so_plugin_hot_reload() raises:
     assert_equal(resources.byte_size_of(UInt64(0x5E55104000000099)), 256)
     var grown_ptr = resources.get_raw_ptr(UInt64(0x5E55104000000099))
     assert_true(grown_ptr != 0)
-    assert_equal(Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=grown_ptr)[unsafe_offset=0]), 200)
-    assert_equal(Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=grown_ptr)[unsafe_offset=31]), 977)
+    assert_equal(Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=grown_ptr)[unsafe_offset=0]), 200)
+    assert_equal(Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=grown_ptr)[unsafe_offset=31]), 977)
 
     # Step v2 twice with dt = 0.5s -> preserved 15.0 + 2 * (100.0 * 0.5) = 115.0!
     assert_equal(Int(host.step(world, resources, Float32(0.5))), 1)
     assert_equal(Int(host.step(world, resources, Float32(0.5))), 1)
-    var val_after_v2 = Pointer[Float32, ImmutAnyOrigin](
+    var val_after_v2 = Pointer[Float32, ImmAnyOrigin](
         unsafe_from_address=world.get_raw_ptr(e0, tid_energy)
     )[unsafe_offset=0]
     assert_true(abs(val_after_v2 - Float32(115.0)) < Float32(1.0e-4))
@@ -1232,23 +1232,23 @@ def test_f_live_so_plugin_hot_reload() raises:
     assert_equal(Int(host.step(world, resources, Float32(0.0))), 1)
 
     assert_true(not host.load_or_reload(so_compat_v1, world, resources))
-    assert_true(host.last_error.find("mismatch") >= 0)
+    assert_true(host.last_error.find("mismatch").or_else(-1) >= 0)
     assert_true(host.is_loaded())
     assert_equal(host.active_temp_path, saved_temp_path)
     assert_equal(Int(host.step(world, resources, Float32(0.0))), 1)
 
     assert_true(not host.load_or_reload(so_v99, world, resources))
-    assert_true(host.last_error.find("mismatch") >= 0)
+    assert_true(host.last_error.find("mismatch").or_else(-1) >= 0)
     assert_true(host.is_loaded())
     assert_equal(host.active_temp_path, saved_temp_path)
     assert_equal(Int(host.step(world, resources, Float32(0.0))), 1)
 
     assert_true(not host.load_or_reload(so_missing_step, world, resources))
-    assert_true(host.last_error.find("flint_plugin_on_step") >= 0)
+    assert_true(host.last_error.find("flint_plugin_on_step").or_else(-1) >= 0)
     assert_true(host.is_loaded())
     assert_equal(host.active_temp_path, saved_temp_path)
     assert_equal(Int(host.step(world, resources, Float32(0.5))), 1)
-    var val_after_failed_reloads = Pointer[Float32, ImmutAnyOrigin](
+    var val_after_failed_reloads = Pointer[Float32, ImmAnyOrigin](
         unsafe_from_address=world.get_raw_ptr(e0, tid_energy)
     )[unsafe_offset=0]
     assert_true(abs(val_after_failed_reloads - Float32(165.0)) < Float32(1.0e-4))
@@ -1260,7 +1260,7 @@ def test_f_live_so_plugin_hot_reload() raises:
     # Also verify allow_v1=False rejects ABI v1 with "mismatch" while allow_v1=True accepts it
     var strict_host = HotReloadHost("/tmp/flint-eng1-strict-stage")
     assert_true(not strict_host.load_or_reload(so_compat_v1, world, resources))
-    assert_true(strict_host.last_error.find("mismatch") >= 0)
+    assert_true(strict_host.last_error.find("mismatch").or_else(-1) >= 0)
 
     var compat_host = HotReloadHost("/tmp/flint-eng1-compat-stage", allow_v1=True)
     assert_true(compat_host.load_or_reload(so_compat_v1, world, resources), compat_host.last_error)
@@ -1321,7 +1321,7 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
     var ptr0 = w.get_raw_ptr(e0, tid)
     assert_true(ptr0 != 0)
     for bi in range(24):
-        assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr0 + bi)[unsafe_offset=0]), 0)
+        assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr0 + bi)[unsafe_offset=0]), 0)
 
     # ComponentRegistry register_pod_schema, insert_default_on_entity, remove_from_entity, and round-trips
     var reg = ComponentRegistry.with_builtins()
@@ -1366,16 +1366,16 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
         var pj = w_j.get_raw_ptr(ej, tid_j)
         assert_true(pj != 0)
         if w_j.has[LocalTransform](ej):
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pj)[unsafe_offset=0], Float32(75.5))
-            assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=pj + 4)[unsafe_offset=0], Int32(9))
-            assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=pj + 8)[unsafe_offset=0]), 1)
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pj + 12)[unsafe_offset=0], Float32(3.5))
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pj + 16)[unsafe_offset=0], Float32(-1.25))
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pj + 20)[unsafe_offset=0], Float32(7.75))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pj)[unsafe_offset=0], Float32(75.5))
+            assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=pj + 4)[unsafe_offset=0], Int32(9))
+            assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=pj + 8)[unsafe_offset=0]), 1)
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pj + 12)[unsafe_offset=0], Float32(3.5))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pj + 16)[unsafe_offset=0], Float32(-1.25))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pj + 20)[unsafe_offset=0], Float32(7.75))
             checked_j_pop = True
         else:
             for bi in range(24):
-                assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=pj + bi)[unsafe_offset=0]), 0)
+                assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=pj + bi)[unsafe_offset=0]), 0)
             checked_j_zero = True
     assert_true(checked_j_pop and checked_j_zero)
 
@@ -1392,12 +1392,12 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
         if w_b.has[LocalTransform](eb):
             var pb = w_b.get_raw_ptr(eb, tid_b)
             assert_true(pb != 0)
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pb)[unsafe_offset=0], Float32(75.5))
-            assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=pb + 4)[unsafe_offset=0], Int32(9))
-            assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=pb + 8)[unsafe_offset=0]), 1)
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pb + 12)[unsafe_offset=0], Float32(3.5))
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pb + 16)[unsafe_offset=0], Float32(-1.25))
-            assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pb + 20)[unsafe_offset=0], Float32(7.75))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pb)[unsafe_offset=0], Float32(75.5))
+            assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=pb + 4)[unsafe_offset=0], Int32(9))
+            assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=pb + 8)[unsafe_offset=0]), 1)
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pb + 12)[unsafe_offset=0], Float32(3.5))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pb + 16)[unsafe_offset=0], Float32(-1.25))
+            assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pb + 20)[unsafe_offset=0], Float32(7.75))
             checked_b_pop = True
     assert_true(checked_b_pop)
 
@@ -1446,7 +1446,7 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
 
     var sc_raw = Scene("RawHexScene")
     var raw_json = sc_raw.save_flscn_string(w_raw, reg)
-    assert_true(raw_json.find("__raw_hex__") >= 0)
+    assert_true(raw_json.find("__raw_hex__").or_else(-1) >= 0)
     var raw_jbytes = List[UInt8](capacity=raw_json.byte_length())
     for b in raw_json.as_bytes():
         raw_jbytes.append(b)
@@ -1458,8 +1458,8 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
     assert_equal(len(ents_raw_out), 1)
     var rptr_out = w_raw_out.get_raw_ptr(ents_raw_out[0], tid_raw_out)
     assert_true(rptr_out != 0)
-    assert_equal(Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=rptr_out)[unsafe_offset=0], UInt32(0xDEADBEEF))
-    assert_equal(Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=rptr_out + 4)[unsafe_offset=0], UInt32(0xCAFEBABE))
+    assert_equal(Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=rptr_out)[unsafe_offset=0], UInt32(0xDEADBEEF))
+    assert_equal(Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=rptr_out + 4)[unsafe_offset=0], UInt32(0xCAFEBABE))
 
     # Full multi-field PodComponentSchema covering BOOL (1B & 4B), INT (4B & 8B),
     # F32, VEC3, COLOR_RGB, and QUAT through .flscn and .flscnb under -O3
@@ -1539,7 +1539,7 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
 
     for pass_idx in range(2):
         var check_ptr = Int(Pointer(to=w_full_j)) if pass_idx == 0 else Int(Pointer(to=w_full_b))
-        ref w_chk = Pointer[World, ImmutAnyOrigin](unsafe_from_address=check_ptr)[unsafe_offset=0]
+        ref w_chk = Pointer[World, ImmAnyOrigin](unsafe_from_address=check_ptr)[unsafe_offset=0]
         var tid_chk = w_chk.find_component_by_hash(full_schema.component_hash)
         assert_true(tid_chk >= 0)
         var ents_chk = w_chk.query_entities(BitSet256().with_bit(tid_chk))
@@ -1551,38 +1551,38 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
             var fp = w_chk.get_raw_ptr(ent, tid_chk)
             assert_true(fp != 0)
             if not w_chk.has[LocalTransform](ent):
-                assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=fp)[unsafe_offset=0]), 1)
-                assert_equal(Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=fp + 4)[unsafe_offset=0], UInt32(1))
-                assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=fp + 8)[unsafe_offset=0], Int32(-42))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 12)[unsafe_offset=0], Float32(75.5))
-                assert_equal(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=fp + 16)[unsafe_offset=0], Int64(1234567890123))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 24)[unsafe_offset=0], Float32(1.5))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 28)[unsafe_offset=0], Float32(-2.25))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 32)[unsafe_offset=0], Float32(3.75))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 36)[unsafe_offset=0], Float32(0.25))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 40)[unsafe_offset=0], Float32(0.5))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 44)[unsafe_offset=0], Float32(0.75))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 48)[unsafe_offset=0], Float32(0.125))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 52)[unsafe_offset=0], Float32(-0.25))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 56)[unsafe_offset=0], Float32(0.5))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 60)[unsafe_offset=0], Float32(0.75))
+                assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=fp)[unsafe_offset=0]), 1)
+                assert_equal(Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=fp + 4)[unsafe_offset=0], UInt32(1))
+                assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=fp + 8)[unsafe_offset=0], Int32(-42))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 12)[unsafe_offset=0], Float32(75.5))
+                assert_equal(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=fp + 16)[unsafe_offset=0], Int64(1234567890123))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 24)[unsafe_offset=0], Float32(1.5))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 28)[unsafe_offset=0], Float32(-2.25))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 32)[unsafe_offset=0], Float32(3.75))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 36)[unsafe_offset=0], Float32(0.25))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 40)[unsafe_offset=0], Float32(0.5))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 44)[unsafe_offset=0], Float32(0.75))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 48)[unsafe_offset=0], Float32(0.125))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 52)[unsafe_offset=0], Float32(-0.25))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 56)[unsafe_offset=0], Float32(0.5))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 60)[unsafe_offset=0], Float32(0.75))
                 saw_f1 = True
             else:
-                assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=fp)[unsafe_offset=0]), 0)
-                assert_equal(Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=fp + 4)[unsafe_offset=0], UInt32(0))
-                assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=fp + 8)[unsafe_offset=0], Int32(0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 12)[unsafe_offset=0], Float32(-0.5))
-                assert_equal(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=fp + 16)[unsafe_offset=0], Int64(-987654321098))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 24)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 28)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 32)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 36)[unsafe_offset=0], Float32(1.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 40)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 44)[unsafe_offset=0], Float32(0.5))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 48)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 52)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 56)[unsafe_offset=0], Float32(0.0))
-                assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=fp + 60)[unsafe_offset=0], Float32(1.0))
+                assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=fp)[unsafe_offset=0]), 0)
+                assert_equal(Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=fp + 4)[unsafe_offset=0], UInt32(0))
+                assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=fp + 8)[unsafe_offset=0], Int32(0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 12)[unsafe_offset=0], Float32(-0.5))
+                assert_equal(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=fp + 16)[unsafe_offset=0], Int64(-987654321098))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 24)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 28)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 32)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 36)[unsafe_offset=0], Float32(1.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 40)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 44)[unsafe_offset=0], Float32(0.5))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 48)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 52)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 56)[unsafe_offset=0], Float32(0.0))
+                assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=fp + 60)[unsafe_offset=0], Float32(1.0))
                 saw_f2 = True
         assert_true(saw_f1 and saw_f2)
     _ = w_full_j.entity_count()
@@ -1592,7 +1592,7 @@ def test_u_m5a_pod_schema_and_registry_add_remove() raises:
 def _assert_all_zero_12(ptr: Int) raises:
     assert_true(ptr != 0)
     for bi in range(12):
-        assert_equal(Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ptr + bi)[unsafe_offset=0]), 0)
+        assert_equal(Int(Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=ptr + bi)[unsafe_offset=0]), 0)
 
 
 def test_v_m5a_pod_uaf_and_int64_regressions() raises:
@@ -1807,8 +1807,8 @@ def test_v_m5a_pod_uaf_and_int64_regressions() raises:
         var rp_t = w_ej.get_raw_ptr(lj[0], w_ej.find_component_by_hash(i64_tab.component_hash))
         var rp_s = w_ej.get_raw_ptr(lj[0], w_ej.find_component_by_hash(i64_sp.component_hash))
         for fi in range(5):
-            assert_equal(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rp_t + fi * 8)[unsafe_offset=0], expected_i64[fi])
-            assert_equal(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rp_s + fi * 8)[unsafe_offset=0], expected_i64[fi])
+            assert_equal(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rp_t + fi * 8)[unsafe_offset=0], expected_i64[fi])
+            assert_equal(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rp_s + fi * 8)[unsafe_offset=0], expected_i64[fi])
 
     var w_eb = World()
     var lb = sc_edge.load_flscnb_bytes(w_eb, reg_b, edge_flscnb)
@@ -1889,8 +1889,8 @@ def test_v_m5a_pod_uaf_and_int64_regressions() raises:
         var qj = w_cj.query_entities(ComponentBitSet().with_bit(tid_j))
         assert_equal(len(qj), 1)
         var pj = w_cj.get_raw_ptr(qj[0], tid_j)
-        assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=pj)[unsafe_offset=0], Int32(1000 + probe_tids[ti]))
-        assert_equal(Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=pj + 4)[unsafe_offset=0], Float32(probe_tids[ti]) * Float32(0.25))
+        assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=pj)[unsafe_offset=0], Int32(1000 + probe_tids[ti]))
+        assert_equal(Pointer[Float32, ImmAnyOrigin](unsafe_from_address=pj + 4)[unsafe_offset=0], Float32(probe_tids[ti]) * Float32(0.25))
         assert_true(reg_c.remove_from_entity(w_cj, qj[0], target_names[ti]))
         assert_true(not w_cj.has_by_type_id(qj[0], tid_j))
 
@@ -1913,7 +1913,7 @@ struct HeapNamedComp(Component):
 
 
 def _heap_named_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[HeapNamedComp, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[HeapNamedComp, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.text(comp.label)
 
@@ -1924,7 +1924,7 @@ def _heap_named_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if reader.failed:
         return False
     var dst = Pointer[HeapNamedComp, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = HeapNamedComp(label^)
+    dst.unsafe_write(HeapNamedComp(label^))
     return True
 
 
@@ -1965,7 +1965,7 @@ struct TrackedHeapBag(Component):
 
 
 def _tracked_bag_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[TrackedHeapBag, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[TrackedHeapBag, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.integer(comp.stats_addr)
     out.text(comp.tag)
@@ -1987,7 +1987,7 @@ def _tracked_bag_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if reader.failed:
         return False
     var dst = Pointer[TrackedHeapBag, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = TrackedHeapBag(stats_addr, tag^, vals^)
+    dst.unsafe_write(TrackedHeapBag(stats_addr, tag^, vals^))
     return True
 
 
@@ -2004,7 +2004,7 @@ struct SparseHeapTag(Component):
 
 
 def _sparse_heap_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[SparseHeapTag, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[SparseHeapTag, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.text(comp.note)
 
@@ -2015,7 +2015,7 @@ def _sparse_heap_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if reader.failed:
         return False
     var dst = Pointer[SparseHeapTag, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = SparseHeapTag(note^)
+    dst.unsafe_write(SparseHeapTag(note^))
     return True
 
 
@@ -2128,9 +2128,9 @@ def _run_tracked_bag_scope(stats_addr: Int) raises:
 def _run_tracked_res_scope(rl_addr: Int) raises:
     var r2 = Resources()
     r2.insert[TrackedResource](TrackedResource(rl_addr, _make_heap_string("res_v1", 1), 8))
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=rl_addr)[unsafe_offset=0], 1)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=rl_addr)[unsafe_offset=0], 1)
     r2.insert[TrackedResource](TrackedResource(rl_addr, _make_heap_string("res_v2_bigger", 2), 64))
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=rl_addr)[unsafe_offset=0], 1)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=rl_addr)[unsafe_offset=0], 1)
 
 
 def test_g_v5_review_regressions() raises:
@@ -2240,7 +2240,7 @@ def test_g_v5_review_regressions() raises:
     _ = len(med_buf)
     assert_true(p256 != 0)
     assert_equal(res.byte_size_of(pod_id), 256)
-    assert_equal(Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=p256)[unsafe_offset=31]), 22)
+    assert_equal(Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=p256)[unsafe_offset=31]), 22)
 
     var big_buf = List[Int64](length=128, fill=33)
     big_buf[127] = 123456789
@@ -2250,7 +2250,7 @@ def test_g_v5_review_regressions() raises:
     assert_equal(res.byte_size_of(pod_id), 1024)
     assert_equal(res.get_raw_ptr(pod_id), p1024)
     assert_equal(
-        Int(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=p1024)[unsafe_offset=127]),
+        Int(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=p1024)[unsafe_offset=127]),
         123456789,
     )
 
@@ -2481,7 +2481,7 @@ def test_i_audit_regressions() raises:
         var rid = UInt64(1000 + i)
         var p = res.get_raw_ptr(rid)
         assert_true(p != 0)
-        assert_equal(Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=p)[unsafe_offset=0], Int64(i * 100 + 7))
+        assert_equal(Pointer[Int64, ImmAnyOrigin](unsafe_from_address=p)[unsafe_offset=0], Int64(i * 100 + 7))
     assert_equal(res.find_index(UInt64(999999)), -1)
     res.insert[FixedTime](FixedTime(60.0))
     assert_true(res.has[FixedTime]())
@@ -3571,11 +3571,11 @@ def test_n_ecs_over_256_components() raises:
     var tid_515_dst = w_dst.find_component_by_hash(pod_hashes[515])
     var p515 = w_dst.get_raw_ptr(e1, tid_515_dst)
     assert_true(p515 != 0)
-    assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=p515)[unsafe_offset=0], Int32(515))
+    assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=p515)[unsafe_offset=0], Int32(515))
     var tid_550_dst = w_dst.find_component_by_hash(pod_hashes[550])
     var p550 = w_dst.get_raw_ptr(e1, tid_550_dst)
     assert_true(p550 != 0)
-    assert_equal(Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=p550)[unsafe_offset=0], Int32(550))
+    assert_equal(Pointer[Int32, ImmAnyOrigin](unsafe_from_address=p550)[unsafe_offset=0], Int32(550))
 
 
 # ===========================================================================
@@ -3908,7 +3908,7 @@ struct TrackedHeapBagB(Component):
 
 
 def _tracked_bag_b_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[TrackedHeapBagB, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[TrackedHeapBagB, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.integer(comp.stats_addr)
     out.text(comp.tag)
@@ -3930,7 +3930,7 @@ def _tracked_bag_b_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if reader.failed:
         return False
     var dst = Pointer[TrackedHeapBagB, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = TrackedHeapBagB(stats_addr, tag^, vals^)
+    dst.unsafe_write(TrackedHeapBagB(stats_addr, tag^, vals^))
     return True
 
 
@@ -3971,7 +3971,7 @@ struct TrackedSparseBag(Component):
 
 
 def _tracked_sparse_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[TrackedSparseBag, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[TrackedSparseBag, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.integer(comp.stats_addr)
     out.text(comp.note)
@@ -3993,7 +3993,7 @@ def _tracked_sparse_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if reader.failed:
         return False
     var dst = Pointer[TrackedSparseBag, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = TrackedSparseBag(stats_addr, note^, nums^)
+    dst.unsafe_write(TrackedSparseBag(stats_addr, note^, nums^))
     return True
 
 
@@ -4005,7 +4005,7 @@ struct OverrunHookComp(Component, ImplicitlyCopyable):
 
 
 def _overrun_hook_write(comp_addr: Int, writer_addr: Int):
-    ref comp = Pointer[OverrunHookComp, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref comp = Pointer[OverrunHookComp, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     out.u32(UInt32(comp.val))
 
@@ -4122,8 +4122,8 @@ def _run_q_atomicity_scope(
         caught = True
     assert_true(caught, "restore_blob must reject sparse tag 2")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 1)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 1)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 1)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 1)
 
     # 2. Corrupted wc = 0xFFFFFFFF and num_archs = 0x7FFFFFFF must raise and preserve w_dst
     for mode in range(2):
@@ -4176,7 +4176,7 @@ def _run_q_atomicity_scope(
         caught = True
     assert_true(caught, "restore_blob must raise on mid-stream table read_custom_bin failure")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 3)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 3)
 
     # 3b. Mid-stream sparse read_custom_bin failure (entity 0 succeeds, entity 1 fails -> 0 staged leaks)
     var w_mid_s = World()
@@ -4196,7 +4196,7 @@ def _run_q_atomicity_scope(
         caught = True
     assert_true(caught, "restore_blob must raise on mid-stream sparse read_custom_bin failure")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 3)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 3)
 
     # 4. A hook overrun must drop staged state (0 leaks) and preserve w_dst
     var w_ov = World()
@@ -4214,7 +4214,7 @@ def _run_q_atomicity_scope(
         ov_err = String(err)
     assert_true(caught and ("overran" in ov_err), "restore_blob must report a custom codec overrun before reading the next section")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 4)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 4)
 
     # 5. Duplicate table column hash: must reject cleanly, drop column 1 (0 leaks), NEVER drop uninit column 2, preserve w_dst
     var w_dup_col = World()
@@ -4222,7 +4222,7 @@ def _run_q_atomicity_scope(
     var edc = w_dup_col.spawn_empty()
     _ = w_dup_col.insert[TrackedHeapBag](edc, TrackedHeapBag(src_a_stats_addr, _make_heap_string("dup_col_a", 1), _q_ints(55)))
     _ = w_dup_col.insert[TrackedHeapBagB](edc, TrackedHeapBagB(src_b_stats_addr, _make_heap_string("dup_col_b", 2), _q_ints(66)))
-    var drops_b_before = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_b_stats_addr)[unsafe_offset=3]
+    var drops_b_before = Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_b_stats_addr)[unsafe_offset=3]
     var dup_col_snap = w_dup_col.snapshot_blob()
     var col_b_off = _find_last_u64(dup_col_snap, TrackedHeapBagB.COMPONENT_ID)
     assert_true(col_b_off >= 0)
@@ -4236,8 +4236,8 @@ def _run_q_atomicity_scope(
         dup_col_err = String(err)
     assert_true(caught and ("duplicate component column" in dup_col_err), "restore_blob must reject duplicate table column hash")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 5)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_b_stats_addr)[unsafe_offset=3], drops_b_before)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_a_stats_addr)[unsafe_offset=0], 5)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_b_stats_addr)[unsafe_offset=3], drops_b_before)
 
     # 6. Duplicate sparse component hash: must reject cleanly (0 leaks, 0 double-frees) and preserve w_dst
     var w_dup_sp = World()
@@ -4258,7 +4258,7 @@ def _run_q_atomicity_scope(
         dup_sp_err = String(err)
     assert_true(caught and ("duplicate sparse component" in dup_sp_err), "restore_blob must reject duplicate sparse component hash")
     _assert_dst_preserved(w_dst, e0, e1, orig_count, orig_cs, expected_tag, expected_sp_note)
-    assert_equal(Pointer[Int, ImmutAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 4)
+    assert_equal(Pointer[Int, ImmAnyOrigin](unsafe_from_address=src_sp_stats_addr)[unsafe_offset=0], 4)
 
     # 7. STORAGE_SPARSE bit in archetype table_mask: must reject and preserve w_dst
     var bw_sp_mask = BlobWriter()
@@ -4570,8 +4570,8 @@ def test_r_tier5_sparse_par_changed_and_profiler_wrap_open() raises:
     assert_true(tl.start(trace_path, overlay=True))
     tl.nanoseconds_per_tick = 1.0  # 1 tick == 1 ns for exact assertions
 
-    # GPU span cross-wrap (opened near UInt64.MAX, started/ended past 0) + invalid ended<started rejection
-    tl.frame_starts[1] = UInt64.MAX - 100
+    # GPU span cross-wrap (opened near UInt64.max, started/ended past 0) + invalid ended<started rejection
+    tl.frame_starts[1] = UInt64.max - 100
     tl.gpu_span_frames[1] = -1
     tl.keep_gpu_span(ZONE_SIM, 1, UInt64(50), UInt64(200))
     assert_equal(tl.gpu_span_counts[1], 1)
@@ -4579,15 +4579,15 @@ def test_r_tier5_sparse_par_changed_and_profiler_wrap_open() raises:
     assert_equal(tl.gpu_span_counts[1], 1)
 
     # hold_frame cross-wrap & wrap-spanning events
-    tl.frame_started = UInt64.MAX - 100
+    tl.frame_started = UInt64.max - 100
     tl.frame_events.clear()
     tl.frame_events.append(ProfileEvent(ZONE_SIM, 0, UInt64(10), UInt64(50)))  # post-wrap
-    tl.frame_events.append(ProfileEvent(ZONE_SIM, 0, UInt64.MAX - 50, UInt64(60)))  # wrap-spanning
+    tl.frame_events.append(ProfileEvent(ZONE_SIM, 0, UInt64.max - 50, UInt64(60)))  # wrap-spanning
     tl.hold_frame(2, Float32(0.001))
     assert_equal(len(tl.candidate), 2)
 
     # write_event wraparound ts & ended < started dur clamp to 0.000
-    tl.origin = UInt64.MAX - 100
+    tl.origin = UInt64.max - 100
     tl.write_event(ZONE_SIM, 0, UInt64(50), UInt64(150), 3)  # elapsed = 151 ticks = 0.151 us, dur = 0.100 us
     tl.write_event(ZONE_SIM, 0, UInt64(200), UInt64(100), 3)  # ended < started -> dur = 0.000
     tl.finish()
@@ -4773,8 +4773,8 @@ def test_t_m4a_scene_migrations_cross_format_unknown_and_prefab_rollback() raise
     var w_cf2 = World()
     _ = scn_cf.load_flscnb_bytes(w_cf2, reg, flscnb_cf, clear_existing=True)
     var flscn_back = scn_cf.save_flscn_string(w_cf2, reg)
-    assert_true(flscn_back.find('"ThirdParty"') >= 0)
-    assert_true(flscn_back.find('"hp": 100') >= 0)
+    assert_true(flscn_back.find('"ThirdParty"').or_else(-1) >= 0)
+    assert_true(flscn_back.find('"hp": 100').or_else(-1) >= 0)
 
     # clear_existing=False must also restore unknown JSON from .flscnb
     var w_cf3 = World()

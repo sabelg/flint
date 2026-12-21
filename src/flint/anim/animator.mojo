@@ -881,11 +881,11 @@ struct Animator(Copyable, Movable):
             return
         var rev = List[Int]()
         var cur = leaf_state
-        var guard = 0
-        while cur >= 0 and cur < len(self.graph.states) and guard < 16:
+        var iteration_guard = 0
+        while cur >= 0 and cur < len(self.graph.states) and iteration_guard < 16:
             rev.append(cur)
             cur = self.graph.states[cur].parent_state
-            guard += 1
+            iteration_guard += 1
         var i = len(rev) - 1
         while i >= 0:
             self.active_state_path.append(rev[i])
@@ -924,11 +924,11 @@ struct Animator(Copyable, Movable):
         # Build ancestor chain [leaf, parent, grandparent, ...]
         var chain = List[Int]()
         var cur = self.state
-        var guard = 0
-        while cur >= 0 and cur < n_states and guard < 16:
+        var iteration_guard = 0
+        while cur >= 0 and cur < n_states and iteration_guard < 16:
             chain.append(cur)
             cur = self.graph.states[cur].parent_state
-            guard += 1
+            iteration_guard += 1
 
         var progress = self._current_normalized_progress()
         var best_tr = -1
@@ -2716,8 +2716,8 @@ struct Animator(Copyable, Movable):
                 self.stop_target -= Float32(track.markers())
                 phase_loops += 1
         var markers = track.markers()
-        var guard = 0
-        while remaining_time > 0 and guard < 64:
+        var iteration_guard = 0
+        while remaining_time > 0 and iteration_guard < 64:
             var segment = min(markers - 1, Int(self.phase))
             var length = self._blended_segment_length_2d(space_idx, leader_clip, segment) if is_2d else self._blended_segment_length_1d(space_idx, leader_clip, segment)
             var left = (Float32(segment + 1) - self.phase) * length
@@ -2729,7 +2729,7 @@ struct Animator(Copyable, Movable):
             if self.phase >= Float32(markers):
                 self.phase -= Float32(markers)
                 phase_loops += 1
-            guard += 1
+            iteration_guard += 1
         var after = track.time_at(self.phase)
         var looped = max(phase_loops, 1 if (before >= 0 and after < before) else 0)
         self.last_looped = looped

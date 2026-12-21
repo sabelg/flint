@@ -158,8 +158,8 @@ def test_wgs84_enu_and_gis_parsers() raises:
     assert_true(un[0], "Failed to unwrap .b3dm binary 3D Tile")
     assert_equal(len(un[1].meshes), 1)
     assert_true(len(un[1].meshes[0].indices) // 3 >= 10)
-    assert_true(un[2].find("RTC_CENTER") >= 0)
-    assert_true(un[3].find("Landmark") >= 0)
+    assert_true(un[2].find("RTC_CENTER").or_else(-1) >= 0)
+    assert_true(un[3].find("Landmark").or_else(-1) >= 0)
 
     # 6. MLIT PLATEAU CityGML LOD2 WallSurface & RoofSurface exact 3D polygon parser
     var lod2_xml = (
@@ -217,7 +217,7 @@ def test_drone_spline_sunset_clouds_and_waterfront_render() raises:
     var zen = eval_sunset_sky_and_clouds(Vec3(0.0, 0.95, -0.1), sky_cfg)
     assert_true(hor.x > hor.z + Float32(0.25), "Sunset horizon must glow warm orange/amber")
     assert_true(zen.z > zen.x, "Twilight zenith must be cool dusk blue")
-    assert_true(export_sunset_clouds_glsl().find("evalFlintSunsetClouds") >= 0)
+    assert_true(export_sunset_clouds_glsl().find("evalFlintSunsetClouds").or_else(-1) >= 0)
 
     # Full twilight city frame render + directional velocity motion blur
     var ds = build_yokohama_bay_demo_city(64)
@@ -235,19 +235,19 @@ def test_drone_spline_sunset_clouds_and_waterfront_render() raises:
     # Self-contained 60 FPS WebGL2 300 ES twilight flyover exporter
     var web_html = export_twilight_city_web_html(ds, path)
     assert_true(web_html.byte_length() > 12000, "WebGL2 city HTML should be substantial")
-    assert_true(web_html.find("const BUILDINGS=[") >= 0)
-    assert_true(web_html.find("const SPLINE=[") >= 0)
-    assert_true(web_html.find("uReflTex") >= 0)
-    assert_true(web_html.find("webgl2-flint-city") >= 0)
+    assert_true(web_html.find("const BUILDINGS=[").or_else(-1) >= 0)
+    assert_true(web_html.find("const SPLINE=[").or_else(-1) >= 0)
+    assert_true(web_html.find("uReflTex").or_else(-1) >= 0)
+    assert_true(web_html.find("webgl2-flint-city").or_else(-1) >= 0)
 
     # Real MLIT PLATEAU 2024 LOD3 streaming WebGL2 exporter
     var plat_html = export_plateau_twilight_web_html("./plateau/manifest.json")
     assert_true(plat_html.byte_length() > 14000, "PLATEAU WebGL2 HTML should be substantial")
-    assert_true(plat_html.find("webgl2-flint-plateau-lod3") >= 0)
-    assert_true(plat_html.find("MANIFEST_URL") >= 0)
-    assert_true(plat_html.find("uAlbedoTex") >= 0)
-    assert_true(plat_html.find("renderOffline4kStill") >= 0)
-    assert_true(plat_html.find("renderOffline1080pCinema") >= 0)
+    assert_true(plat_html.find("webgl2-flint-plateau-lod3").or_else(-1) >= 0)
+    assert_true(plat_html.find("MANIFEST_URL").or_else(-1) >= 0)
+    assert_true(plat_html.find("uAlbedoTex").or_else(-1) >= 0)
+    assert_true(plat_html.find("renderOffline4kStill").or_else(-1) >= 0)
+    assert_true(plat_html.find("renderOffline1080pCinema").or_else(-1) >= 0)
 
 
 def test_urban_block_clean_atlases_and_3dtiles_web_picking() raises:
@@ -274,20 +274,20 @@ def test_urban_block_clean_atlases_and_3dtiles_web_picking() raises:
     metas.append(m0^)
     metas.append(m1^)
     var cmpt_json = export_3dtiles_cmpt_metadata_json(metas)
-    assert_true(cmpt_json.find('"child_count":2') >= 0)
-    assert_true(cmpt_json.find('"total_features":3') >= 0)
-    assert_true(cmpt_json.find("TowerA") >= 0 and cmpt_json.find("PodiumC") >= 0)
+    assert_true(cmpt_json.find('"child_count":2').or_else(-1) >= 0)
+    assert_true(cmpt_json.find('"total_features":3').or_else(-1) >= 0)
+    assert_true(cmpt_json.find("TowerA").or_else(-1) >= 0 and cmpt_json.find("PodiumC").or_else(-1) >= 0)
 
     var ds = build_yokohama_bay_demo_city(16)
     var path = build_waterfront_flyover_path()
     var web_html = export_twilight_city_web_html(ds, path, "PickTest", "", cmpt_json)
-    assert_true(web_html.find("window.flintPickFeatureAt=pickBuildingAtClient") >= 0)
-    assert_true(web_html.find("window.flintShow3dTilesFeature") >= 0)
-    assert_true(web_html.find("uHasSel") >= 0)
+    assert_true(web_html.find("window.flintPickFeatureAt=pickBuildingAtClient").or_else(-1) >= 0)
+    assert_true(web_html.find("window.flintShow3dTilesFeature").or_else(-1) >= 0)
+    assert_true(web_html.find("uHasSel").or_else(-1) >= 0)
     var plat_html = export_plateau_twilight_web_html("./plateau/manifest.json", "PlatPick", "", cmpt_json)
-    assert_true(plat_html.find("window.flintPickFeatureAt=pickPlateauAtClient") >= 0)
-    assert_true(plat_html.find("uHighlight") >= 0)
-    assert_true(plat_html.find("pickProg") >= 0)
+    assert_true(plat_html.find("window.flintPickFeatureAt=pickPlateauAtClient").or_else(-1) >= 0)
+    assert_true(plat_html.find("uHighlight").or_else(-1) >= 0)
+    assert_true(plat_html.find("pickProg").or_else(-1) >= 0)
 
 
 def test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors() raises:
@@ -313,13 +313,13 @@ def test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors() raises:
     m_batch.vertex_batch_ids.append(1)
     m_batch.vertex_batch_ids.append(1)
     var bjson = export_3dtiles_metadata_json(m_batch)
-    assert_true(bjson.find('"vertex_batch_ids":[0,0,0,1,1,1]') >= 0)
+    assert_true(bjson.find('"vertex_batch_ids":[0,0,0,1,1,1]').or_else(-1) >= 0)
     var html_b = export_plateau_twilight_web_html_with_metadata(m_batch, "./plateau/manifest.json")
-    assert_true(html_b.find("layout(location=3) in float aBatchId;") >= 0)
-    assert_true(html_b.find("flat out uint vPickId;") >= 0)
-    assert_true(html_b.find("uUseBatchId") >= 0)
-    assert_true(html_b.find("uBatchBase") >= 0)
-    assert_true(html_b.find("uSelectedBatchId") >= 0)
+    assert_true(html_b.find("layout(location=3) in float aBatchId;").or_else(-1) >= 0)
+    assert_true(html_b.find("flat out uint vPickId;").or_else(-1) >= 0)
+    assert_true(html_b.find("uUseBatchId").or_else(-1) >= 0)
+    assert_true(html_b.find("uBatchBase").or_else(-1) >= 0)
+    assert_true(html_b.find("uSelectedBatchId").or_else(-1) >= 0)
 
     # 3. #077 Live GPU CDLOD ShaderIR morph uniform push + #015 Stage3D.submit_impostor_visbuffer
     var stage = Stage3D(width=128, height=96, headless=True)
@@ -387,7 +387,7 @@ def _build_http_reply_for_req(
 ) -> List[UInt8]:
     var payload = b3dm_bytes.copy()
     var ctype = String("application/octet-stream")
-    if req_str.find("GET /tileset.json") >= 0:
+    if req_str.find("GET /tileset.json").or_else(-1) >= 0:
         payload = tileset_json_bytes.copy()
         ctype = String("application/json")
     var rpos = req_str.find("Range: bytes=")

@@ -169,7 +169,7 @@ def crc64_ecma_ptr(addr: Int, length: Int, seed: UInt64 = 0) -> UInt64:
         tbl[n] = c
 
     var crc = ~seed
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     for i in range(length):
         var b = UInt64(p[unsafe_offset=i])
         var hi_nib = Int(((crc >> 60) ^ (b >> 4)) & 0xF)
@@ -215,18 +215,18 @@ def _write_u64_at(mut out: List[UInt8], at: Int, v: UInt64):
 
 @always_inline
 def _ptr_u8(addr: Int, off: Int) -> UInt8:
-    return Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=off]
+    return Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)[unsafe_offset=off]
 
 
 @always_inline
 def _ptr_u16(addr: Int, off: Int) -> UInt16:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     return UInt16(p[unsafe_offset=off]) | (UInt16(p[unsafe_offset=off + 1]) << 8)
 
 
 @always_inline
 def _ptr_u32(addr: Int, off: Int) -> UInt32:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=addr)
     return (
         UInt32(p[unsafe_offset=off])
         | (UInt32(p[unsafe_offset=off + 1]) << 8)

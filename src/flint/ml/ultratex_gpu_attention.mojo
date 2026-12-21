@@ -156,7 +156,7 @@ def _sparse(
                     + 8 * (j // 4)
                 )
     var sums = StaticTuple[SIMD[DType.float32, 4], 16](fill=0)
-    var peak = SIMD[DType.float32, 2](-Float32.MAX)
+    var peak = SIMD[DType.float32, 2](-Float32.max)
     var mass = SIMD[DType.float32, 2](0)
     for block in range(Int(keep)):
         var first = 64 * Int(
@@ -185,7 +185,7 @@ def _sparse(
             comptime for j in range(4):
                 var score = prob[col][j] * Float32(0.12751743082459868)
                 if first + col * 8 + pair + j % 2 >= Int(rows):
-                    score = -Float32.MAX
+                    score = -Float32.max
                 prob[col][j] = score
                 next_peak[j // 2] = max(next_peak[j // 2], score)
         comptime for half in range(2):
@@ -233,7 +233,7 @@ def _sparse(
 
 
 def gpu_sparse_buffer(
-    ctx: DeviceContext,
+    ctx: DeviceContext[],
     src: DeviceBuffer[DType.bfloat16],
     rows: Int,
     heads: Int,
@@ -302,7 +302,7 @@ def gpu_sparse_buffer(
 
 
 def gpu_sparse_attention(
-    ctx: DeviceContext, x: Tensor, heads: Int, keep: Int
+    ctx: DeviceContext[], x: Tensor, heads: Int, keep: Int
 ) raises -> Tensor:
     var rows = x.shape[0]
     var width = heads * 128

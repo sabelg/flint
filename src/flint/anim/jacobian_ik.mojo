@@ -1427,13 +1427,13 @@ struct FullBodyIkSolver(Copyable, Movable):
         if ch_kind == 1:  # FRIG_IK_FABRIK (zero-alloc via preallocated `_chain_*` scratch)
             self._chain_rev_nodes.clear()
             var cur = ch_end
-            var guard = 0
-            while cur >= 0 and cur < n and guard < n:
+            var iteration_guard = 0
+            while cur >= 0 and cur < n and iteration_guard < n:
                 self._chain_rev_nodes.append(cur)
                 if cur == ch_root:
                     break
                 cur = skel.parents[cur]
-                guard += 1
+                iteration_guard += 1
             var k = len(self._chain_rev_nodes)
             if k < 2:
                 return FullBodyIkResult(False, 0, (target_pos - skel.global_position(ch_end)).length(), Float32(0.0), self.compute_com(skel), Vec3())
@@ -1708,7 +1708,7 @@ struct FullBodyIkSolver(Copyable, Movable):
             return FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
         self.prepare(n)
         skel.update_matrices(model)
-        var eff_ptr = Pointer[IkEffectorTarget, ImmutAnyOrigin](unsafe_from_address=eff_addr)
+        var eff_ptr = Pointer[IkEffectorTarget, ImmAnyOrigin](unsafe_from_address=eff_addr)
 
         var pelvis_init = (
             skel.pose.t[self.pelvis_node]

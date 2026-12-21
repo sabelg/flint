@@ -87,7 +87,7 @@ def test_texture_policy() raises:
     var js = _json_of(glb)
     assert_equal(_count(js, '"image/jpeg"'), 1, "only the opaque base colour is JPEG: " + js)
     assert_equal(_count(js, '"image/png"'), 2)
-    assert_true(js.find("EXT_texture_webp") >= 0, "WebP image referenced through EXT_texture_webp")
+    assert_true(js.find("EXT_texture_webp").or_else(-1) >= 0, "WebP image referenced through EXT_texture_webp")
     var back = parse_native_glb(glb)
     assert_equal(len(back.textures), 4)
     assert_equal(back.textures[1].width, 8, "normal map decoded back")

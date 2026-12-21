@@ -61,7 +61,7 @@ def _norm(
             other[j] = shuffle_down(moments[j], UInt32(16 >> b))
         moments = _combine_moments(moments, other)
     var warp_stats = unsafe_stack_allocation[
-        16, Float32, address_space=.SHARED
+        16, Float32, address_space=.shared
     ]()
     if tid % 32 == 0:
         warp_stats.unsafe_store(tid // 32 * 4, moments)
@@ -193,7 +193,7 @@ def _rotary(
 
 
 def device_floats(
-    ctx: DeviceContext, x: Tensor
+    ctx: DeviceContext[], x: Tensor
 ) raises -> DeviceBuffer[DType.float32]:
     var buf = ctx.enqueue_create_buffer[DType.float32](len(x.f))
     with buf.map_to_host() as mapped:
@@ -216,13 +216,13 @@ struct DeviceRows(Movable):
         self.cols = cols
 
     @staticmethod
-    def empty(ctx: DeviceContext, rows: Int, cols: Int) raises -> Self:
+    def empty(ctx: DeviceContext[], rows: Int, cols: Int) raises -> Self:
         return Self(
             ctx.enqueue_create_buffer[DType.bfloat16](rows * cols), rows, cols
         )
 
     @staticmethod
-    def upload(ctx: DeviceContext, x: Tensor) raises -> Self:
+    def upload(ctx: DeviceContext[], x: Tensor) raises -> Self:
         var dst = Self.empty(ctx, x.shape[0], len(x.f) // x.shape[0])
         with dst.buf.map_to_host() as host:
             for i in range(len(x.f)):
@@ -250,7 +250,7 @@ struct DeviceRows(Movable):
         )
         return dst^
 
-    def norm(self, ctx: DeviceContext, mods: Self, chunk: Int) raises -> Self:
+    def norm(self, ctx: DeviceContext[], mods: Self, chunk: Int) raises -> Self:
         var dst = Self.empty(ctx, self.rows, self.cols)
         ctx.enqueue_function[_norm](
             self.buf.unsafe_ptr(),
@@ -265,7 +265,7 @@ struct DeviceRows(Movable):
         return dst^
 
     def residual(
-        mut self, ctx: DeviceContext, y: Self, mods: Self, gate: Int
+        mut self, ctx: DeviceContext[], y: Self, mods: Self, gate: Int
     ) raises:
         var n = self.rows * self.cols
         ctx.enqueue_function[_add](
@@ -279,7 +279,7 @@ struct DeviceRows(Movable):
             block_dim=256,
         )
 
-    def glu(self, ctx: DeviceContext, offset: Int) raises -> Self:
+    def glu(self, ctx: DeviceContext[], offset: Int) raises -> Self:
         var width = (self.cols - offset) // 2
         var dst = Self.empty(ctx, self.rows, width)
         var n = self.rows * width
@@ -296,7 +296,7 @@ struct DeviceRows(Movable):
         return dst^
 
     def copy_columns(
-        self, ctx: DeviceContext, mut dst: Self, width: Int, offset: Int = 0
+        self, ctx: DeviceContext[], mut dst: Self, width: Int, offset: Int = 0
     ) raises:
         var n = self.rows * width
         ctx.enqueue_function[_columns](
@@ -313,7 +313,7 @@ struct DeviceRows(Movable):
 
     def rotate(
         mut self,
-        ctx: DeviceContext,
+        ctx: DeviceContext[],
         rot: DeviceBuffer[DType.float32],
         gain: Self,
         heads: Int,
@@ -338,7 +338,7 @@ struct DeviceRows(Movable):
         )
 
     @staticmethod
-    def join(ctx: DeviceContext, a: Self, b: Self) raises -> Self:
+    def join(ctx: DeviceContext[], a: Self, b: Self) raises -> Self:
         var dst = Self.empty(ctx, a.rows + b.rows, a.cols)
         ctx.enqueue_copy(
             dst.buf.create_sub_buffer[DType.bfloat16](0, a.rows * a.cols), a.buf

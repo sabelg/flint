@@ -76,7 +76,7 @@ def load_conv(mut rt: Runtime, w: Weights, name: String, stride: Int = 1, pad: I
 
 
 def load_conv_t(mut rt: Runtime, w: Weights, name: String) raises -> ConvT:
-    """torch ConvTranspose2d weight [cin, cout, s, s] (kernel == stride, padding 0)."""
+    """`torch` ConvTranspose2d weight [cin, cout, s, s] (kernel == stride, padding 0)."""
     var wt = w.tensor(name + ".weight")
     var cin = wt.shape[0]
     var cout = wt.shape[1]
@@ -246,7 +246,7 @@ def rope_(mut rt: Runtime, mut x: Act, pos: Act, freq: Act, heads: Int) raises:
 
 def copy_rows(mut rt: Runtime, src: Act, mut dst: Act, outer: Int, chunk: Int, s_stride: Int, s_off: Int,
               d_stride: Int, d_off: Int) raises:
-    """dst[o * d_stride + d_off + c] = src[o * s_stride + s_off + c] (all in floats)."""
+    """`dst`[o * d_stride + d_off + c] = src[o * s_stride + s_off + c] (all in floats)."""
     if rt.on_gpu():
         rt.gpu.value().copy_dev(rt.ptr(src), rt.ptr(dst), outer, chunk, s_stride, s_off, d_stride, d_off)
         return
@@ -257,7 +257,7 @@ def copy_rows(mut rt: Runtime, src: Act, mut dst: Act, outer: Int, chunk: Int, s
 
 def add_rows(mut rt: Runtime, mut dst: Act, src: Act, outer: Int, chunk: Int, d_stride: Int, d_off: Int,
              s_stride: Int) raises:
-    """dst[o * d_stride + d_off + c] += src[o * s_stride + c]."""
+    """`dst`[o * d_stride + d_off + c] += src[o * s_stride + c]."""
     var total = outer * chunk
     if total == 0:
         return

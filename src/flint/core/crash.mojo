@@ -1365,7 +1365,7 @@ def _infer_load_base_from_maps(lines: List[String], binary_path: String) -> UInt
         if not in_maps:
             continue
         var matches = binary_path.byte_length() > 0 and (
-            line.find(binary_path) >= 0 or (base_name.byte_length() > 0 and line.find(base_name) >= 0)
+            line.find(binary_path).or_else(-1) >= 0 or (base_name.byte_length() > 0 and line.find(base_name).or_else(-1) >= 0)
         )
         if not matches:
             continue
@@ -1374,7 +1374,7 @@ def _infer_load_base_from_maps(lines: List[String], binary_path: String) -> UInt
         if len(parts) < 3:
             continue
         var range_str = String(parts[0])
-        var dash = range_str.find("-")
+        var dash = range_str.find("-").or_else(-1)
         if dash <= 0:
             continue
         var start_s = String(range_str[byte=:dash])

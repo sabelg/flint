@@ -234,12 +234,12 @@ def test_rig_pipe_native_skin_glb_and_hygiene() raises:
 
     # (a) rig_pipe_spec documents load_glb, autorig (unirig, mia, geodesic), and save_glb
     var spec = rig_pipe_spec()
-    assert_true(spec.find("load_glb") >= 0, "rig_pipe_spec must document load_glb")
-    assert_true(spec.find("autorig") >= 0, "rig_pipe_spec must document autorig")
-    assert_true(spec.find("unirig") >= 0, "rig_pipe_spec must document autorig unirig")
-    assert_true(spec.find("mia") >= 0, "rig_pipe_spec must document autorig mia")
-    assert_true(spec.find("geodesic") >= 0, "rig_pipe_spec must document autorig geodesic")
-    assert_true(spec.find("save_glb") >= 0, "rig_pipe_spec must document save_glb")
+    assert_true(spec.find("load_glb").or_else(-1) >= 0, "rig_pipe_spec must document load_glb")
+    assert_true(spec.find("autorig").or_else(-1) >= 0, "rig_pipe_spec must document autorig")
+    assert_true(spec.find("unirig").or_else(-1) >= 0, "rig_pipe_spec must document autorig unirig")
+    assert_true(spec.find("mia").or_else(-1) >= 0, "rig_pipe_spec must document autorig mia")
+    assert_true(spec.find("geodesic").or_else(-1) >= 0, "rig_pipe_spec must document autorig geodesic")
+    assert_true(spec.find("save_glb").or_else(-1) >= 0, "rig_pipe_spec must document save_glb")
 
     # (b) save_glb emits real NativeSkin + inverse_bind + mesh_nd.skin == 0 + skeleton hierarchy
     var biped = _make_biped_mesh()
@@ -4833,7 +4833,7 @@ def _make_dense_grid_prism_mesh(nx: Int, ny: Int, nz: Int) -> NativeMesh:
                 m.positions.append(py)
                 m.positions.append(pz)
 
-    def _gid(idx_map_ref: List[Int], ix: Int, iy: Int, iz: Int) capturing -> Int:
+    def _gid(idx_map_ref: List[Int], ix: Int, iy: Int, iz: Int) {ref} -> Int:
         return idx_map_ref[(iz * (ny + 1) + iy) * (nx + 1) + ix]
 
     # +Z and -Z faces

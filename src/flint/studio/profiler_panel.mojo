@@ -212,13 +212,13 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
     def latest_slot(self) -> Int:
         return self.ring_slot(self.ring_count - 1)
 
-    def frame_at(self, logical_idx: Int) -> ref [ImmutAnyOrigin] ProfilerFrameSample:
+    def frame_at(self, logical_idx: Int) -> ref [ImmAnyOrigin] ProfilerFrameSample:
         var s = self.ring_slot(logical_idx)
         if s < 0 or s >= len(self.frames):
-            return Pointer[ProfilerFrameSample, ImmutAnyOrigin](
+            return Pointer[ProfilerFrameSample, ImmAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self._empty_sample))
             )[unsafe_offset=0]
-        return Pointer[ProfilerFrameSample, ImmutAnyOrigin](
+        return Pointer[ProfilerFrameSample, ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.frames[s]))
         )[unsafe_offset=0]
 
@@ -289,36 +289,36 @@ struct ProfilerPanelState(Copyable, Movable, Resource):
         self.flame_pan_ms = Float32(0.0)
         self.is_panning_flame = False
 
-    def active_cpu_events_ref(self) -> ref [ImmutAnyOrigin] List[DisplayEvent]:
+    def active_cpu_events_ref(self) -> ref [ImmAnyOrigin] List[DisplayEvent]:
         """Zero-copy borrow of CPU flamegraph events for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
         if slot >= 0:
-            return Pointer[List[DisplayEvent], ImmutAnyOrigin](
+            return Pointer[List[DisplayEvent], ImmAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].cpu_events))
             )[unsafe_offset=0]
-        return Pointer[List[DisplayEvent], ImmutAnyOrigin](
+        return Pointer[List[DisplayEvent], ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.cpu_events))
         )[unsafe_offset=0]
 
-    def active_cpu_zone_names_ref(self) -> ref [ImmutAnyOrigin] List[String]:
+    def active_cpu_zone_names_ref(self) -> ref [ImmAnyOrigin] List[String]:
         """Zero-copy borrow of CPU zone names for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
         if slot >= 0:
-            return Pointer[List[String], ImmutAnyOrigin](
+            return Pointer[List[String], ImmAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].cpu_zone_names))
             )[unsafe_offset=0]
-        return Pointer[List[String], ImmutAnyOrigin](
+        return Pointer[List[String], ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.cpu_zone_names))
         )[unsafe_offset=0]
 
-    def active_gpu_passes_ref(self) -> ref [ImmutAnyOrigin] List[AaaGpuPassTiming]:
+    def active_gpu_passes_ref(self) -> ref [ImmAnyOrigin] List[AaaGpuPassTiming]:
         """Zero-copy borrow of GPU pass timings for the selected historical frame or live frame."""
         var slot = self.ring_slot(self.selected_frame)
         if slot >= 0:
-            return Pointer[List[AaaGpuPassTiming], ImmutAnyOrigin](
+            return Pointer[List[AaaGpuPassTiming], ImmAnyOrigin](
                 unsafe_from_address=Int(Pointer(to=self.frames[slot].gpu_passes))
             )[unsafe_offset=0]
-        return Pointer[List[AaaGpuPassTiming], ImmutAnyOrigin](
+        return Pointer[List[AaaGpuPassTiming], ImmAnyOrigin](
             unsafe_from_address=Int(Pointer(to=self.gpu_passes))
         )[unsafe_offset=0]
 
@@ -949,7 +949,8 @@ def draw_profiler_panel(
             var lat_slot = state.latest_slot()
             if sel_slot >= 0:
                 ref sfr = state.frames[sel_slot]
-                footer = "Frame #" + String(sfr.frame_index) + " CPU " + _prof_fmt_1dp(sfr.cpu_ms) + "ms | GPU " + _prof_fmt_1dp(sfr.gpu_ms) + "ms — " + footer
+                var updated_footer = "Frame #" + String(sfr.frame_index) + " CPU " + _prof_fmt_1dp(sfr.cpu_ms) + "ms | GPU " + _prof_fmt_1dp(sfr.gpu_ms) + "ms — " + footer
+                footer = updated_footer^
             elif state.has_baseline and lat_slot >= 0:
                 ref lfr = state.frames[lat_slot]
                 var d_gpu = lfr.gpu_ms - state.baseline_gpu_ms

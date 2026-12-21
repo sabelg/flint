@@ -538,9 +538,9 @@ def main() raises:
     var re_saved_json = scn_unk.save_flscn_string(w_unk, reg)
     var unk_json_ok = (
         len(ents_unk) == 1
-        and re_saved_json.find("ThirdPartyPluginComponent") >= 0
-        and re_saved_json.find("9001") >= 0
-        and re_saved_json.find("shielded") >= 0
+        and re_saved_json.find("ThirdPartyPluginComponent").or_else(-1) >= 0
+        and re_saved_json.find("9001").or_else(-1) >= 0
+        and re_saved_json.find("shielded").or_else(-1) >= 0
     )
 
     # Binary unknown-component FourCC blob preservation

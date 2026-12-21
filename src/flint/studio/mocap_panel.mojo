@@ -1377,7 +1377,7 @@ def emit_mocap_viewport_overlay(
     """Projects and draws the 3D RGBMocap capture overlay directly into `UiDrawList`:
       - Recovered 3D SOMA skeleton limbs & joints (color-coded by confidence + contact highlights)
       - 3D Camera Frustum wireframe + compact frosted `CAM 45°` badge
-      - Ground-plane concentric emerald Foot Contact Lock Rings when L/R foot is locked
+      - Ground-plane concentric emerald Foot Contact Lock Rings when L/R foot is locked.
     """
     if not state.has_take or vp.w < Float32(16.0) or vp.h < Float32(16.0):
         return

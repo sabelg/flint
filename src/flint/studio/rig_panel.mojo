@@ -481,12 +481,12 @@ def _heat_rgba(w: Float32) -> UInt32:
 
 def _in_subtree(studio: FlintStudioState, j: Int, root: Int) -> Bool:
     var cur = j
-    var guard = 0
-    while cur >= 0 and guard < 512:
+    var iteration_guard = 0
+    while cur >= 0 and iteration_guard < 512:
         if cur == root:
             return True
         cur = studio.rig.skel.parents[cur]
-        guard += 1
+        iteration_guard += 1
     return False
 
 

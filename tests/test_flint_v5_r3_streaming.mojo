@@ -1293,7 +1293,7 @@ def test_regression_fixes_m4_iter5() raises:
         var b_pat = "bldg_" + String(d) + "_"
         var covered_d = False
         for ui in range(len(uris_city)):
-            if uris_city[ui].find(d_pat) >= 0 or uris_city[ui].find(b_pat) >= 0:
+            if uris_city[ui].find(d_pat).or_else(-1) >= 0 or uris_city[ui].find(b_pat).or_else(-1) >= 0:
                 covered_d = True
                 break
         assert_true(covered_d, "District " + String(d) + " was starved/dropped under default cap=32!")

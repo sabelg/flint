@@ -148,11 +148,11 @@ def _extract_step_floats(text: String) -> List[Float64]:
 
 
 def _extract_step_first_quote(text: String) -> String:
-    var q0 = text.find("'")
+    var q0 = text.find("'").or_else(-1)
     if q0 < 0:
         return String()
     var rest = String(text[byte=q0 + 1:text.byte_length()])
-    var q1 = rest.find("'")
+    var q1 = rest.find("'").or_else(-1)
     if q1 < 0:
         return String()
     return String(rest[byte=0:q1])
@@ -374,11 +374,11 @@ def import_brep_step(step_text: String, z_up_input: Bool = True) -> StepImportRe
 
 def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -> StepImportResult:
     var res = StepImportResult()
-    if step_text.find("ISO-10303-21") < 0:
+    if step_text.find("ISO-10303-21").or_else(-1) < 0:
         res.error = "missing ISO-10303-21 header"
         return res^
 
-    var units_mm = step_text.find(".MILLI.") >= 0
+    var units_mm = step_text.find(".MILLI.").or_else(-1) >= 0
     res.units_mm = units_mm
     var inv_scale = 0.001 if units_mm else 1.0
 
@@ -389,7 +389,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
         var line = String(lines[li].strip())
         if not line.startswith("#"):
             continue
-        var eq = line.find("=")
+        var eq = line.find("=").or_else(-1)
         if eq <= 1:
             continue
         var id_str = String(line[byte=1:eq]).strip()
@@ -462,9 +462,9 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 idt_from[eid] = refs[0]
                 idt_to[eid] = refs[1]
                 idt_name[eid] = _extract_step_first_quote(body)
-        elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") >= 0:
-            var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(")
-            var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")
+        elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION").or_else(-1) >= 0:
+            var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(").or_else(-1)
+            var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(").or_else(-1)
             if rr_pos >= 0 and rrwt_pos >= 0:
                 var rr_refs = _extract_step_refs(String(body[byte=rr_pos:rrwt_pos]))
                 var tr_refs = _extract_step_refs(String(body[byte=rrwt_pos:body.byte_length()]))
@@ -497,7 +497,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             var refs = _extract_step_refs(body)
             if len(refs) >= 1:
                 oe_edge[eid] = refs[0]
-                oe_sense[eid] = body.find(".F.") < 0
+                oe_sense[eid] = body.find(".F.").or_else(-1) < 0
         elif body.startswith("EDGE_LOOP"):
             loops[eid] = _extract_step_refs(body)
         elif body.startswith("FACE_OUTER_BOUND"):

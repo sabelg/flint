@@ -224,7 +224,7 @@ def _ib_store(slot: Int, val: Int64):
         return
     Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
         unsafe_offset=0
-    ].store[ordering=Ordering.RELEASE](val)
+    ].store[ordering=Ordering.release](val)
 
 
 def _ib_load(slot: Int) -> Int64:
@@ -233,7 +233,7 @@ def _ib_load(slot: Int) -> Int64:
         return Int64(0)
     return Pointer[Atomic[Int64], origin=MutAnyOrigin](unsafe_from_address=base + slot * 8)[
         unsafe_offset=0
-    ].load[ordering=Ordering.ACQUIRE]()
+    ].load[ordering=Ordering.acquire]()
 
 
 def _ib_push_lifecycle(kind: Int, reason_code: Int = 0):
@@ -362,7 +362,7 @@ def flint_ios_on_ime_text_commit(utf8_ptr: UInt64, byte_len: Int32) abi("C"):
     """C-ABI hook for `FlintMetalHostView.onTextCommit` UTF-8 text delivery."""
     if utf8_ptr == 0:
         return
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=Int(utf8_ptr))
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=Int(utf8_ptr))
     if byte_len >= Int32(0):
         var n = min(_IB_KEY_RING_CAP, Int(byte_len))
         for i in range(n):
@@ -455,7 +455,7 @@ def _ios_imp_insert_text(self_obj: UInt64, cmd: Int, ns_text: UInt64) abi("C"):
         return
     if cstr_addr == 0:
         return
-    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+    var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=cstr_addr)
     for i in range(64):
         var b = p[unsafe_offset=i]
         if b == UInt8(0):
@@ -947,80 +947,6 @@ struct IosWindow(WindowBackend):
         self.frames_presented = 0
         self.pasteboard_get_count = 0
         self.pasteboard_set_count = 0
-
-    def __moveinit__(out self, deinit existing: Self):
-        self.objc_lib = existing.objc_lib
-        self.uikit_lib = existing.uikit_lib
-        self.quartz_lib = existing.quartz_lib
-        self.coremotion_lib = existing.coremotion_lib
-        self.fn_get_class = existing.fn_get_class
-        self.fn_sel_reg = existing.fn_sel_reg
-        self.fn_msg_send = existing.fn_msg_send
-        self.fn_msg_send_stret = existing.fn_msg_send_stret
-        self.fn_alloc_class_pair = existing.fn_alloc_class_pair
-        self.fn_reg_class_pair = existing.fn_reg_class_pair
-        self.fn_class_add_method = existing.fn_class_add_method
-        self.fn_object_get_class = existing.fn_object_get_class
-        self.app_delegate_cls = existing.app_delegate_cls
-        self.app_delegate_instance = existing.app_delegate_instance
-        self.metal_view_cls = existing.metal_view_cls
-        self.ui_view_controller = existing.ui_view_controller
-        self.objc_responders_registered = existing.objc_responders_registered
-        self.notification_observers_registered = existing.notification_observers_registered
-        self.display_link_ticks = existing.display_link_ticks
-        self.keyboard_inset_from_notification = existing.keyboard_inset_from_notification
-        self.audio_interrupted = existing.audio_interrupted
-        self.audio_interruption_count = existing.audio_interruption_count
-        self.contract = existing.contract^
-        self.ui_application = existing.ui_application
-        self.ui_screen = existing.ui_screen
-        self.ca_display_link = existing.ca_display_link
-        self.cm_motion_manager = existing.cm_motion_manager
-        self.preferred_fps = existing.preferred_fps
-        self.max_display_fps = existing.max_display_fps
-        self.promotion_enabled = existing.promotion_enabled
-        self.frame_rate_range = existing.frame_rate_range
-        self.vkb_responder_transitions = existing.vkb_responder_transitions
-        self.pending_text_bytes = existing.pending_text_bytes^
-        self.pending_delete_backwards = existing.pending_delete_backwards
-        self.width = existing.width
-        self.height = existing.height
-        self.backing_scale = existing.backing_scale
-        self.scale_factor = existing.scale_factor
-        self.swapchain_recreate_needed = existing.swapchain_recreate_needed
-        self.resize_event_count = existing.resize_event_count
-        self.game_controllers = existing.game_controllers^
-        self.close_requested = existing.close_requested
-        self.paused = existing.paused
-        self.focused = existing.focused
-        self.initialized = existing.initialized
-        self.gpu_swapchain = existing.gpu_swapchain
-        self.safe_insets = existing.safe_insets
-        self.thermal_state = existing.thermal_state
-        self.vkb = existing.vkb
-        self.clipboard_text = existing.clipboard_text^
-        self.last_error = existing.last_error^
-        self.lifecycle_queue = existing.lifecycle_queue^
-        self.pending_touches = existing.pending_touches^
-        self.last_accel_x = existing.last_accel_x
-        self.last_accel_y = existing.last_accel_y
-        self.last_accel_z = existing.last_accel_z
-        self.last_gyro_x = existing.last_gyro_x
-        self.last_gyro_y = existing.last_gyro_y
-        self.last_gyro_z = existing.last_gyro_z
-        self.imu_dirty = existing.imu_dirty
-        self.imu_timestamp_ns = existing.imu_timestamp_ns
-        self.frames_presented = existing.frames_presented
-        self.pasteboard_get_count = existing.pasteboard_get_count
-        self.pasteboard_set_count = existing.pasteboard_set_count
-        existing.objc_lib = 0
-        existing.uikit_lib = 0
-        existing.quartz_lib = 0
-        existing.coremotion_lib = 0
-        existing.ca_display_link = 0
-        existing.app_delegate_instance = 0
-        existing.cm_motion_manager = 0
-        existing.gpu_swapchain = 0
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -2069,7 +1995,7 @@ struct IosWindow(WindowBackend):
         self.frames_presented += 1
 
     def toggle_fullscreen(mut self):
-        """iOS apps are always fullscreen within their window scene."""
+        """`iOS` apps are always fullscreen within their window scene."""
         pass
 
     def should_close(self) -> Bool:
@@ -2094,7 +2020,7 @@ struct IosWindow(WindowBackend):
                         var cstr_addr = Int(self._msg0(ns_str, "UTF8String"))
                         if cstr_addr != 0:
                             var out = List[UInt8]()
-                            var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+                            var p = Pointer[UInt8, origin=ImmAnyOrigin](unsafe_from_address=cstr_addr)
                             for i in range(65536):
                                 var b = p[unsafe_offset=i]
                                 if b == UInt8(0):

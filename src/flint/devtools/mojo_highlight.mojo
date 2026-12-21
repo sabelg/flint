@@ -532,7 +532,7 @@ struct MojoHighlighter(Movable):
             " Copyable Movable ImplicitlyCopyable Writable Stringable Representable Hashable"
             " Equatable Comparable Sized Boolable Intable AnyType NoneType Self Codepoint InlineArray"
             " Origin MutOrigin ImmutOrigin Iterator ArcPointer OwnedPointer DeviceContext"
-            " TrivialRegisterPassable RegisterPassable MutAnyOrigin ImmutAnyOrigin Some Array"
+            " TrivialRegisterPassable RegisterPassable MutAnyOrigin ImmAnyOrigin Some Array"
         ):
             self.mojo_map[w] = TOK_TYPE
         for w in _split_words(

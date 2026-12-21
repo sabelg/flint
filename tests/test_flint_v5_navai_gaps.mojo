@@ -311,8 +311,8 @@ def test_perception_memory() raises:
     _ = w.add_box(Vec3(0.0, -0.25, 0.0), Vec3(20.0, 0.25, 20.0), mass=0.0)
     _ = w.add_box(Vec3(0.0, 1.5, 4.0), Vec3(2.0, 1.5, 0.2), mass=0.0)  # wall between guard and enemy
     var ps = PerceptionSystem()
-    var guard = Perceiver(UInt64(100), 1, 90.0, 20.0, 2.0)
-    var gi = ps.add_perceiver(guard^)
+    var iteration_guard = Perceiver(UInt64(100), 1, 90.0, 20.0, 2.0)
+    var gi = ps.add_perceiver(iteration_guard^)
     ps.set_perceiver_pose(gi, Vec3(0.0, 1.6, 0.0), Vec3(0.0, 0.0, 1.0))
     var enemy = UInt64(200)
     var si = ps.register_stimulus(enemy, Vec3(0.0, 1.0, 8.0), 2)

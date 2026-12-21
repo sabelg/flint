@@ -700,9 +700,9 @@ struct LspClient(Movable):
             for i in range(hdr_end):
                 hdr_bytes.append(self.rx_buffer[i])
             var hdr_str = String(unsafe_from_utf8=hdr_bytes)
-            var cl_pos = hdr_str.find("Content-Length:")
+            var cl_pos = hdr_str.find("Content-Length:").or_else(-1)
             if cl_pos < 0:
-                cl_pos = hdr_str.find("content-length:")
+                cl_pos = hdr_str.find("content-length:").or_else(-1)
             if cl_pos < 0:
                 break
             var num_start = cl_pos + 15

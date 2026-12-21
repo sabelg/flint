@@ -1127,25 +1127,6 @@ struct XkbKeymap(Movable):
         self.level5_mask = 0
         self.reset_us_fallback()
 
-    def __moveinit__(out self, deinit existing: Self):
-        self.syms = existing.syms^
-        self.dead_syms = existing.dead_syms^
-        self.key_types = existing.key_types^
-        self.level_counts = existing.level_counts^
-        self.group_counts = existing.group_counts^
-        self.mods_depressed = existing.mods_depressed
-        self.mods_latched = existing.mods_latched
-        self.mods_locked = existing.mods_locked
-        self.active_group = existing.active_group
-        self.has_parsed_keymap = existing.has_parsed_keymap
-        self.compose = existing.compose^
-        self.type_defs = existing.type_defs^
-        self.type_name_to_idx = existing.type_name_to_idx^
-        self.vmod_masks = existing.vmod_masks^
-        self.numlock_mask = existing.numlock_mask
-        self.level3_mask = existing.level3_mask
-        self.level5_mask = existing.level5_mask
-
     def _clear_tables(mut self):
         for i in range(len(self.syms)):
             self.syms[i] = 0

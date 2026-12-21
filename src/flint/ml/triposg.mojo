@@ -470,7 +470,7 @@ def cfg_combine(vu: List[Float32], vc: List[Float32], scale: Float32) -> List[Fl
 
 
 def timestep_embedding(t: Float32, dim: Int) -> List[Float32]:
-    """diffusers `get_timestep_embedding` (flip_sin_to_cos False, shift 0): [sin, cos]."""
+    """`diffusers` `get_timestep_embedding` (flip_sin_to_cos False, shift 0): [sin, cos]."""
     var half = dim // 2
     var o = List[Float32](length=dim, fill=0.0)
     for i in range(half):
@@ -490,7 +490,7 @@ def _cubic2(x: Float32, a: Float32) -> Float32:
 
 
 def bicubic_resize_grid(src: List[Float32], n_in: Int, n_out: Int, ch: Int) -> List[Float32]:
-    """torch `interpolate(mode="bicubic", align_corners=False)` of a [n_in, n_in, ch] grid
+    """`torch` `interpolate(mode="bicubic", align_corners=False)` of a [n_in, n_in, ch] grid
     (channels last) to [n_out, n_out, ch]."""
     var scale = Float32(n_in) / Float32(n_out)
     var idx = List[Int](length=n_out * 4, fill=0)
@@ -749,7 +749,7 @@ struct TripoSG(Movable):
 
     def attention(mut self, q: FP, ldq: Int, q_bs: Int, k: FP, ldk: Int, v: FP, ldv: Int, kv_bs: Int, o: FP,
                   ldo: Int, o_bs: Int, B: Int, L: Int, S: Int, H: Int, hd: Int, scores: FP) raises:
-        """o[b, l, h] = softmax(q k^T / sqrt(hd)) v per (batch, head); row strides ld*, batch
+        """`o`[b, l, h] = softmax(q k^T / sqrt(hd)) v per (batch, head); row strides ld*, batch
         strides *_bs (floats); head h lives at column h * hd of q / k / v / o."""
         var scale = Float32(1.0 / sqrt(Float64(hd)))
         var sp = (S + 3) // 4 * 4    # padded score rows keep 16-byte alignment for the P V product
@@ -1017,7 +1017,7 @@ def grid_points(res: Int, bound: Float32 = TG_BOUND) -> List[Float32]:
 
 
 def grid_axis(res: Int, bound: Float32 = TG_BOUND) -> List[Float32]:
-    """numpy linspace(-bound, bound, res + 1) in float32 (step computed in float64)."""
+    """`numpy` linspace(-bound, bound, res + 1) in float32 (step computed in float64)."""
     var ax = List[Float32](length=res + 1, fill=0.0)
     var lo = Float64(-bound)
     var step = (Float64(bound) - lo) / Float64(res)

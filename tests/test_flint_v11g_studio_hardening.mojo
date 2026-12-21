@@ -267,7 +267,7 @@ def test_task3_and_task4_studio_integrations() raises:
     studio.mocap.selected_backend = MOCAP_BACKEND_RTMPOSE_MBERT
     studio.mocap.source_path = "/tmp/nonexistent_v11g_mocap_seq"
     studio._trigger_mocap_capture()
-    assert_true(studio.mocap.status_message.find("RTMPose") >= 0)
+    assert_true(studio.mocap.status_message.find("RTMPose").or_else(-1) >= 0)
 
     # #075: sync_brush_sdf_zero_readback_slots runs cleanly
     assert_equal(studio.sync_brush_sdf_zero_readback_slots(), 0)
@@ -428,57 +428,57 @@ def test_v12g_per_pane_coop_acp_kimodo_ide_mcp() raises:
     var list_resp = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio_m, assets, pool
     )
-    assert_true(list_resp.find("render.unrender_fit") >= 0)
-    assert_true(list_resp.find("render.certify_asset") >= 0)
-    assert_true(list_resp.find("cad.import_step") >= 0)
-    assert_true(list_resp.find("cad.assembly_step") >= 0)
-    assert_true(list_resp.find("cad.cad_to_dxf_ortho") >= 0)
+    assert_true(list_resp.find("render.unrender_fit").or_else(-1) >= 0)
+    assert_true(list_resp.find("render.certify_asset").or_else(-1) >= 0)
+    assert_true(list_resp.find("cad.import_step").or_else(-1) >= 0)
+    assert_true(list_resp.find("cad.assembly_step").or_else(-1) >= 0)
+    assert_true(list_resp.find("cad.cad_to_dxf_ortho").or_else(-1) >= 0)
 
     var r_fit = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"render.unrender_fit","arguments":{"preset":"sphere","width":24,"height":24,"iters":2}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_fit.find('\\"ok\\":true') >= 0 or r_fit.find('"ok":true') >= 0)
+    assert_true(r_fit.find('\\"ok\\":true').or_else(-1) >= 0 or r_fit.find('"ok":true').or_else(-1) >= 0)
 
     var r_cert = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render.certify_asset","arguments":{"preset":"box","nbv_budget":4}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_cert.find('\\"ok\\":true') >= 0 or r_cert.find('"ok":true') >= 0)
+    assert_true(r_cert.find('\\"ok\\":true').or_else(-1) >= 0 or r_cert.find('"ok":true').or_else(-1) >= 0)
 
     var r_asm = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cad.assembly_step","arguments":{"preset":"mounting_plate","count":2,"out_step":"build/test_v12g_asm.step"}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_asm.find('\\"ok\\":true') >= 0 or r_asm.find('"ok":true') >= 0)
+    assert_true(r_asm.find('\\"ok\\":true').or_else(-1) >= 0 or r_asm.find('"ok":true').or_else(-1) >= 0)
 
     var r_imp = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cad.import_step","arguments":{"step_path":"build/test_v12g_asm.step","spawn":false}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_imp.find('\\"ok\\":true') >= 0 or r_imp.find('"ok":true') >= 0)
+    assert_true(r_imp.find('\\"ok\\":true').or_else(-1) >= 0 or r_imp.find('"ok":true').or_else(-1) >= 0)
     _ = remove_file("build/test_v12g_asm.step")
 
     var r_dxf = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cad.cad_to_dxf_ortho","arguments":{"preset":"mounting_plate","view":"front"}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_dxf.find('\\"ok\\":true') >= 0 or r_dxf.find('"ok":true') >= 0)
+    assert_true(r_dxf.find('\\"ok\\":true').or_else(-1) >= 0 or r_dxf.find('"ok":true').or_else(-1) >= 0)
 
     # #079: world.build_recipe lifts 64-instance cap, wires settlement dep, preserves UVs
     var r_wr = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"world.build_recipe","arguments":{"biome":"temperate","ecology_max_plants":96,"grid_size":24,"spawn":true}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_wr.find('\\"ok\\":true') >= 0 or r_wr.find('"ok":true') >= 0)
-    assert_true(r_wr.find("ecology_uvs_preserved") >= 0)
+    assert_true(r_wr.find('\\"ok\\":true').or_else(-1) >= 0 or r_wr.find('"ok":true').or_else(-1) >= 0)
+    assert_true(r_wr.find("ecology_uvs_preserved").or_else(-1) >= 0)
 
     # #089: director.step dispatch_ready fans out across single acp_pool
     var r_dir = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"director.step","arguments":{"action":"dispatch_ready","max_parallel":2}}}',
         studio_m, assets, pool,
     )
-    assert_true(r_dir.find("dispatched_count") >= 0)
+    assert_true(r_dir.find("dispatched_count").or_else(-1) >= 0)
     studio_m.agent_runtime.stop_all_pooled_slots()
 
 
@@ -521,7 +521,7 @@ def test_v13g_activation_and_deletion() raises:
     assert_equal(len(mprog.tracks), 1, "AST/track-level muting must preserve d2 and mute d1 cleanly")
     assert_equal(mprog.tracks[0].name, "d2")
     var srv_code = ad.muted_cycles_script_for_audio_server(multi_code)
-    assert_true(srv_code.find("d1 $ silence") >= 0 and srv_code.find("# gain 0.6") >= 0)
+    assert_true(srv_code.find("d1 $ silence").or_else(-1) >= 0 and srv_code.find("# gain 0.6").or_else(-1) >= 0)
     var prev_step0 = ad.step_grid.is_step_active(0, 0)
     assert_true(ad.toggle_step(0, 0))
     assert_equal(ad.step_grid.is_step_active(0, 0), not prev_step0)
@@ -541,27 +541,27 @@ def test_v13g_activation_and_deletion() raises:
     var list_j = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}', studio, assets, pool)
     var exp_pos = list_j.find("studio.build_explainer_and_qa")
     assert_true(exp_pos >= 0)
-    assert_true(list_j.find('\\"title\\"', exp_pos) >= 0 or list_j.find('"title"', exp_pos) >= 0, "explainer schema must advertise title")
+    assert_true(list_j.find('\\"title\\"', exp_pos).or_else(-1) >= 0 or list_j.find('"title"', exp_pos).or_else(-1) >= 0, "explainer schema must advertise title")
 
     var r_preset = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"preset":"turbofan","title":"V13G Custom Jet"}}}',
         studio, assets, pool,
     )
-    assert_true(r_preset.find("V13G Custom Jet") >= 0, "title_override must forward to explainer_preset_by_name: " + r_preset)
+    assert_true(r_preset.find("V13G Custom Jet").or_else(-1) >= 0, "title_override must forward to explainer_preset_by_name: " + r_preset)
 
     # #073: cad.import_step(spawn=true) tessellates B-Rep and registers real mesh (NOT 0.5m placeholder box)
     var r_step_out = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cad.build_and_export_step","arguments":{"preset":"mounting_plate","out_step":"build/test_v13g_plate.step"}}}',
         studio, assets, pool,
     )
-    assert_true(r_step_out.find('\\"ok\\":true') >= 0 or r_step_out.find('"ok":true') >= 0)
+    assert_true(r_step_out.find('\\"ok\\":true').or_else(-1) >= 0 or r_step_out.find('"ok":true').or_else(-1) >= 0)
     var pre_ents = len(studio.entities)
     var r_step_imp = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cad.import_step","arguments":{"step_path":"build/test_v13g_plate.step","spawn":true}}}',
         studio, assets, pool,
     )
     _ = remove_file("build/test_v13g_plate.step")
-    assert_true(r_step_imp.find('\\"spawned_entities\\":1') >= 0 or r_step_imp.find('"spawned_entities":1') >= 0, r_step_imp)
+    assert_true(r_step_imp.find('\\"spawned_entities\\":1').or_else(-1) >= 0 or r_step_imp.find('"spawned_entities":1').or_else(-1) >= 0, r_step_imp)
     assert_true(len(studio.entities) > pre_ents)
     var step_ent = studio.entities[len(studio.entities) - 1].copy()
     assert_true(step_ent.mesh_id > 0, "#073: cad.import_step(spawn=true) must register a real mesh_id > 0, got " + String(step_ent.mesh_id))
@@ -577,19 +577,19 @@ def test_v13g_activation_and_deletion() raises:
         '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"scene_path":"live","title":"Live STEP Assembly"}}}',
         studio, assets, pool,
     )
-    assert_true(r_live.find('\\"ok\\":true') >= 0 or r_live.find('"ok":true') >= 0, r_live)
-    assert_true(r_live.find("Live STEP Assembly") >= 0, r_live)
-    assert_true(r_live.find('\\"resolved_live_meshes\\":0') < 0 and r_live.find('"resolved_live_meshes":0') < 0, "#105: must resolve real live NativeMesh: " + r_live)
+    assert_true(r_live.find('\\"ok\\":true').or_else(-1) >= 0 or r_live.find('"ok":true').or_else(-1) >= 0, r_live)
+    assert_true(r_live.find("Live STEP Assembly").or_else(-1) >= 0, r_live)
+    assert_true(r_live.find('\\"resolved_live_meshes\\":0').or_else(-1) < 0 and r_live.find('"resolved_live_meshes":0').or_else(-1) < 0, "#105: must resolve real live NativeMesh: " + r_live)
 
     # #079: world.build_recipe bakes species atlases, emits separate bark/leaf draws, and propagates inst.tint
     var r_eco = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"world.build_recipe","arguments":{"biome":"temperate","ecology_max_plants":48,"grid_size":20,"spawn":true}}}',
         studio, assets, pool,
     )
-    assert_true(r_eco.find('\\"ecology_atlases_baked\\":true') >= 0 or r_eco.find('"ecology_atlases_baked":true') >= 0, r_eco)
-    assert_true(r_eco.find('\\"ecology_bark_draws\\":0') < 0 and r_eco.find('"ecology_bark_draws":0') < 0, r_eco)
-    assert_true(r_eco.find('\\"ecology_leaf_draws\\":0') < 0 and r_eco.find('"ecology_leaf_draws":0') < 0, r_eco)
-    assert_true(r_eco.find('\\"ecology_tint_vertices\\":0') < 0 and r_eco.find('"ecology_tint_vertices":0') < 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_atlases_baked\\":true').or_else(-1) >= 0 or r_eco.find('"ecology_atlases_baked":true').or_else(-1) >= 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_bark_draws\\":0').or_else(-1) < 0 and r_eco.find('"ecology_bark_draws":0').or_else(-1) < 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_leaf_draws\\":0').or_else(-1) < 0 and r_eco.find('"ecology_leaf_draws":0').or_else(-1) < 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_tint_vertices\\":0').or_else(-1) < 0 and r_eco.find('"ecology_tint_vertices":0').or_else(-1) < 0, r_eco)
 
 
 def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
@@ -629,12 +629,12 @@ def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
         '{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"prompt":"jump kick","frames":20,"async":true}}}',
         st_k, assets, pool,
     )
-    assert_true(r_async.find("job_id") >= 0 and (r_async.find('\\"async\\":true') >= 0 or r_async.find('"async":true') >= 0), r_async)
+    assert_true(r_async.find("job_id").or_else(-1) >= 0 and (r_async.find('\\"async\\":true').or_else(-1) >= 0 or r_async.find('"async":true').or_else(-1) >= 0), r_async)
     var r_poll = mcp.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"job_id":2}}}',
         st_k, assets, pool,
     )
-    assert_true(r_poll.find('\\"done\\":true') >= 0 or r_poll.find('"done":true') >= 0, r_poll)
+    assert_true(r_poll.find('\\"done\\":true').or_else(-1) >= 0 or r_poll.find('"done":true').or_else(-1) >= 0, r_poll)
 
     # 4. #089/#090: Software fallback caches .flint/web_preview.png with source="software_fallback"
     # and keeps web_status == GATE_STATUS_UNRENDERED until a real tagged WebGPU capture is recorded.
@@ -822,9 +822,9 @@ def test_v15g_live_coop_profiler_reel_siglip_and_featherstone() raises:
         + '","codec":"avc1","mp4_with_audio":false}}}',
         st_mcp, assets, pool,
     )
-    assert_true(r_reel1.find('\\"ok\\":true') >= 0 or r_reel1.find('"ok":true') >= 0, r_reel1)
-    assert_true(r_reel1.find("scene:live") >= 0, "#105: live scene reel must report scene:live: " + r_reel1)
-    assert_true(r_reel1.find('\\"wrote_mp4\\":true') >= 0 or r_reel1.find('"wrote_mp4":true') >= 0, r_reel1)
+    assert_true(r_reel1.find('\\"ok\\":true').or_else(-1) >= 0 or r_reel1.find('"ok":true').or_else(-1) >= 0, r_reel1)
+    assert_true(r_reel1.find("scene:live").or_else(-1) >= 0, "#105: live scene reel must report scene:live: " + r_reel1)
+    assert_true(r_reel1.find('\\"wrote_mp4\\":true').or_else(-1) >= 0 or r_reel1.find('"wrote_mp4":true').or_else(-1) >= 0, r_reel1)
     assert_true(file_size(avc_mp4) > 0, "#105: avc1 MP4 export must write non-empty file")
     _ = remove_file(avc_mp4)
 
@@ -834,8 +834,8 @@ def test_v15g_live_coop_profiler_reel_siglip_and_featherstone() raises:
         + '","codec":"mp4v","use_avc1":false,"mp4_with_audio":false}}}',
         st_mcp, assets, pool,
     )
-    assert_true(r_reel2.find('\\"ok\\":true') >= 0 or r_reel2.find('"ok":true') >= 0, r_reel2)
-    assert_true(r_reel2.find('\\"codec\\":\\"mp4v\\"') >= 0 or r_reel2.find('"codec":"mp4v"') >= 0, r_reel2)
+    assert_true(r_reel2.find('\\"ok\\":true').or_else(-1) >= 0 or r_reel2.find('"ok":true').or_else(-1) >= 0, r_reel2)
+    assert_true(r_reel2.find('\\"codec\\":\\"mp4v\\"').or_else(-1) >= 0 or r_reel2.find('"codec":"mp4v"').or_else(-1) >= 0, r_reel2)
     assert_true(file_size(mp4v_mp4) > 0, "#105: mp4v fallback export must write non-empty file")
     _ = remove_file(mp4v_mp4)
 
@@ -844,7 +844,7 @@ def test_v15g_live_coop_profiler_reel_siglip_and_featherstone() raises:
         '{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"pie.run_playtest","arguments":{"mode":"rl_explorer","rl_arenas":4,"max_ticks":8}}}',
         st_mcp, assets, pool,
     )
-    assert_true(r_rl.find('\\"ok\\":true') >= 0 or r_rl.find('"ok":true') >= 0, "#045: rl_explorer via GpuFeatherstoneBatchedWorld failed: " + r_rl)
+    assert_true(r_rl.find('\\"ok\\":true').or_else(-1) >= 0 or r_rl.find('"ok":true').or_else(-1) >= 0, "#045: rl_explorer via GpuFeatherstoneBatchedWorld failed: " + r_rl)
 
     # 4. #090: Canonical SigLIP cache path `.flint/gen/.siglip_*.flsg` + `.flint/web_preview.png` state-hash invalidation
     var siglip_p = canonical_siglip_cache_path("/tmp/ws_v15g", "siglip2")
@@ -946,7 +946,7 @@ def test_v16g_last_mile_studio_9_of_10() raises:
         '{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"GateTest","execute":false,"require_webgpu_preview":true}}}',
         st_pub, assets, pool,
     )
-    assert_true(r_blocked.find('"isError":true') >= 0, "#089: studio.publish_web must reject untagged/software_fallback preview: " + r_blocked)
+    assert_true(r_blocked.find('"isError":true').or_else(-1) >= 0, "#089: studio.publish_web must reject untagged/software_fallback preview: " + r_blocked)
     var px = List[UInt32](length=32 * 24, fill=UInt32(0xFF335577))
     assert_true(st_pub.record_webgpu_preview_capture(px, 32, 24, ws_pub))
     var r_ok = mcp.handle_jsonrpc(
@@ -954,7 +954,7 @@ def test_v16g_last_mile_studio_9_of_10() raises:
         st_pub, assets, pool,
     )
     assert_true(
-        r_ok.find('"isError":false') >= 0 and (r_ok.find('\\"webgpu_preview_validated\\":true') >= 0 or r_ok.find('"webgpu_preview_validated":true') >= 0),
+        r_ok.find('"isError":false').or_else(-1) >= 0 and (r_ok.find('\\"webgpu_preview_validated\\":true').or_else(-1) >= 0 or r_ok.find('"webgpu_preview_validated":true').or_else(-1) >= 0),
         "#089: studio.publish_web must pass after real tagged WebGPU preview capture: " + r_ok,
     )
     _ = remove_file(pub_png)
@@ -1084,7 +1084,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         pool_d,
     )
     assert_true(
-        r_cad.find('"isError":false') >= 0 and r_cad.find("unknown tool") < 0,
+        r_cad.find('"isError":false').or_else(-1) >= 0 and r_cad.find("unknown tool").or_else(-1) < 0,
         "#089: cad.plan_and_validate must route cleanly: " + r_cad,
     )
     var r_oct = srv_d.handle_jsonrpc(
@@ -1094,7 +1094,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         pool_d,
     )
     assert_true(
-        r_oct.find('"isError":false') >= 0 and r_oct.find("unknown tool") < 0,
+        r_oct.find('"isError":false').or_else(-1) >= 0 and r_oct.find("unknown tool").or_else(-1) < 0,
         "#089: render.bake_octa_impostor must route cleanly: " + r_oct,
     )
     var r_city = srv_d.handle_jsonrpc(
@@ -1104,7 +1104,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         pool_d,
     )
     assert_true(
-        r_city.find('"isError":false') >= 0 and r_city.find("unknown tool") < 0,
+        r_city.find('"isError":false').or_else(-1) >= 0 and r_city.find("unknown tool").or_else(-1) < 0,
         "#089: scene.build_city_world must route cleanly: " + r_city,
     )
     var r_alist = srv_d.handle_jsonrpc(
@@ -1114,7 +1114,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         pool_d,
     )
     assert_true(
-        r_alist.find('"isError":false') >= 0 and r_alist.find("unknown tool") < 0,
+        r_alist.find('"isError":false').or_else(-1) >= 0 and r_alist.find("unknown tool").or_else(-1) < 0,
         "#089: extracted asset.list must route cleanly via mcp_assets: " + r_alist,
     )
 
@@ -1127,14 +1127,14 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_pub.find('"isError":false') >= 0, "#089: studio.publish_web must succeed: " + r_pub)
+    assert_true(r_pub.find('"isError":false').or_else(-1) >= 0, "#089: studio.publish_web must succeed: " + r_pub)
     var manifest_path = ws_d + "/dist_v17g/publish_manifest.json"
     assert_true(file_size(manifest_path) > 0, "#089: publish_manifest.json must be written")
     var manifest_txt = _v17g_bytes_str(read_bytes(manifest_path))
     assert_true(
-        manifest_txt.find('"webgpu_preview_validated":true') >= 0
-        and manifest_txt.find('"web_preview_source":"webgpu"') >= 0
-        and manifest_txt.find('"web_parity_flip":') >= 0,
+        manifest_txt.find('"webgpu_preview_validated":true').or_else(-1) >= 0
+        and manifest_txt.find('"web_preview_source":"webgpu"').or_else(-1) >= 0
+        and manifest_txt.find('"web_parity_flip":').or_else(-1) >= 0,
         "#089: publish_manifest.json must record webgpu_preview_validated, web_preview_source, and web_parity_flip: " + manifest_txt,
     )
 
@@ -1145,7 +1145,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_snap.find('"isError":false') >= 0, "#090: scene.diff_since snapshot failed: " + r_snap)
+    assert_true(r_snap.find('"isError":false').or_else(-1) >= 0, "#090: scene.diff_since snapshot failed: " + r_snap)
     _ = st_d.spawn_entity("V17GBeacon", Vec3(2.0, 1.0, -1.0))
     var r_diff = srv_d.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":false,"label":"v17g_after"}}}',
@@ -1153,7 +1153,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_diff.find('"isError":false') >= 0, "#090: scene.diff_since diff failed: " + r_diff)
+    assert_true(r_diff.find('"isError":false').or_else(-1) >= 0, "#090: scene.diff_since diff failed: " + r_diff)
     # First ratchet_verify sees stale WebGPU hash (after V17GBeacon spawn) -> software_fallback -> GATE_STATUS_AMBER
     var r_ratch_sw = srv_d.handle_jsonrpc(
         '{"jsonrpc":"2.0","id":108,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"auto_rollback":false}}}',
@@ -1161,7 +1161,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_ratch_sw.find('"isError":false') >= 0, "#089/#090: studio.ratchet_verify (stale -> software_fallback) failed: " + r_ratch_sw)
+    assert_true(r_ratch_sw.find('"isError":false').or_else(-1) >= 0, "#089/#090: studio.ratchet_verify (stale -> software_fallback) failed: " + r_ratch_sw)
     assert_equal(st_d.last_web_preview_source, "software_fallback")
     var crit_sw = st_d.app.resources.get_ptr[AgentCritic]()
     assert_true(Bool(crit_sw) and crit_sw.value()[unsafe_offset=0].last_verdict.web_status == GATE_STATUS_AMBER)
@@ -1174,7 +1174,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_ratch.find('"isError":false') >= 0, "#089/#090: studio.ratchet_verify via StudioCriticRunner failed: " + r_ratch)
+    assert_true(r_ratch.find('"isError":false').or_else(-1) >= 0, "#089/#090: studio.ratchet_verify via StudioCriticRunner failed: " + r_ratch)
     assert_true(file_size(ws_d + "/.flint/memory/scene_baseline.json") > 0)
     assert_true(file_size(ws_d + "/.flint/memory/last_diff.json") > 0)
     assert_true(file_size(ws_d + "/.flint/memory/last_verdict.json") > 0)
@@ -1346,9 +1346,9 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         pool_d,
     )
     assert_true(
-        r_kim.find('"isError":false') >= 0
-        and (r_kim.find('\\"steps\\":12') >= 0 or r_kim.find('"steps":12') >= 0)
-        and (r_kim.find('\\"spatial_constraints\\":3') >= 0 or r_kim.find('"spatial_constraints":3') >= 0),
+        r_kim.find('"isError":false').or_else(-1) >= 0
+        and (r_kim.find('\\"steps\\":12').or_else(-1) >= 0 or r_kim.find('"steps":12').or_else(-1) >= 0)
+        and (r_kim.find('\\"spatial_constraints\\":3').or_else(-1) >= 0 or r_kim.find('"spatial_constraints":3').or_else(-1) >= 0),
         "#054: studio.generate_kimodo_motion must plumb steps/guidance/spatial constraints: " + r_kim,
     )
     assert_true(len(st_d._kimodo_jobs) >= 1)
@@ -1448,10 +1448,10 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         'Hero"><script>alert(1)</script>',
         '{"note":"a</script><script>x"}',
     )
-    assert_true(xss_html.find("<script>alert(1)</script>") < 0, "#105: HTML title/h2 must escape XSS tags")
-    assert_true(xss_html.find("&lt;script&gt;alert(1)&lt;/script&gt;") >= 0)
-    assert_true(xss_html.find("</script><script>x") < 0, "#105: beats_json must escape </script> breakouts")
-    assert_true(xss_html.find("\\u003c/script\\u003e") >= 0)
+    assert_true(xss_html.find("<script>alert(1)</script>").or_else(-1) < 0, "#105: HTML title/h2 must escape XSS tags")
+    assert_true(xss_html.find("&lt;script&gt;alert(1)&lt;/script&gt;").or_else(-1) >= 0)
+    assert_true(xss_html.find("</script><script>x").or_else(-1) < 0, "#105: beats_json must escape </script> breakouts")
+    assert_true(xss_html.find("\\u003c/script\\u003e").or_else(-1) >= 0)
 
     var mp4v_rel = "v17g_single_pass_mp4v.mp4"
     var mp4v_out = ws_d + "/" + mp4v_rel
@@ -1464,7 +1464,7 @@ def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
         assets_d,
         pool_d,
     )
-    assert_true(r_mp4v.find('"isError":false') >= 0, "#105: single-pass mp4v studio.render_product_reel failed: " + r_mp4v)
+    assert_true(r_mp4v.find('"isError":false').or_else(-1) >= 0, "#105: single-pass mp4v studio.render_product_reel failed: " + r_mp4v)
     assert_true(file_size(mp4v_out) > 100, "#105: single-pass mp4v output MP4 must be non-empty")
     var mp4v_hdr = read_bytes(mp4v_out)
     assert_true(
@@ -1485,19 +1485,19 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
     # 1. #105: Shared flint.studio.html_escape + per-frame beat telemetry + interactive Canvas2D reel scrubber
     assert_equal(html_escape('<a href="x">&\'y\'</a>'), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;y&#39;&lt;/a&gt;")
     var sj = script_safe_json('{"s":"</script><!--&"}')
-    assert_true(sj.find("</script>") < 0 and sj.find("\\u003c/script\\u003e") >= 0 and sj.find("\\u0026") >= 0)
+    assert_true(sj.find("</script>").or_else(-1) < 0 and sj.find("\\u003c/script\\u003e").or_else(-1) >= 0 and sj.find("\\u0026").or_else(-1) >= 0)
     var reel_src = _v17g_bytes_str(read_bytes("src/flint/studio/render_reel.mojo"))
     var exp_src = _v17g_bytes_str(read_bytes("src/flint/studio/explainer_html.mojo"))
     assert_true(
-        reel_src.find("from flint.studio.html_escape import") >= 0
-        and reel_src.find("def _html_escape(") < 0
-        and reel_src.find("def _script_safe_json(") < 0,
+        reel_src.find("from flint.studio.html_escape import").or_else(-1) >= 0
+        and reel_src.find("def _html_escape(").or_else(-1) < 0
+        and reel_src.find("def _script_safe_json(").or_else(-1) < 0,
         "#105: render_reel.mojo must use shared flint.studio.html_escape without local duplicates",
     )
     assert_true(
-        exp_src.find("from flint.studio.html_escape import") >= 0
-        and exp_src.find("def _html_escape(") < 0
-        and exp_src.find("def _script_safe_json(") < 0,
+        exp_src.find("from flint.studio.html_escape import").or_else(-1) >= 0
+        and exp_src.find("def _html_escape(").or_else(-1) < 0
+        and exp_src.find("def _script_safe_json(").or_else(-1) < 0,
         "#105: explainer_html.mojo must use shared flint.studio.html_escape without local duplicates",
     )
 
@@ -1526,20 +1526,20 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
     )
     assert_true(rres.ok and rres.wrote_mp4 and rres.wrote_gif and rres.wrote_timeline_png and rres.wrote_html)
     assert_true(
-        rres.beats_json.find('"motion_energy":[') >= 0
-        and rres.beats_json.find('"brightness":[') >= 0
-        and rres.beats_json.find('"colorfulness":[') >= 0,
+        rres.beats_json.find('"motion_energy":[').or_else(-1) >= 0
+        and rres.beats_json.find('"brightness":[').or_else(-1) >= 0
+        and rres.beats_json.find('"colorfulness":[').or_else(-1) >= 0,
         "#105: reel_beats_to_json must serialize per-frame motion_energy, brightness, and colorfulness arrays",
     )
     var html_disk = _v17g_bytes_str(read_bytes(r_html))
     assert_true(
-        html_disk.find("<canvas id='scrubber'") >= 0
-        and html_disk.find("<video id='reel-video'") >= 0
-        and html_disk.find("src='demo.mp4'") >= 0
-        and html_disk.find("<img id='reel-gif' src='demo.gif'") >= 0
-        and html_disk.find("<img id='reel-timeline-img' src='demo_tl.png'") >= 0
-        and html_disk.find("shot-markers") >= 0
-        and html_disk.find("window.__reelScrubber") >= 0,
+        html_disk.find("<canvas id='scrubber'").or_else(-1) >= 0
+        and html_disk.find("<video id='reel-video'").or_else(-1) >= 0
+        and html_disk.find("src='demo.mp4'").or_else(-1) >= 0
+        and html_disk.find("<img id='reel-gif' src='demo.gif'").or_else(-1) >= 0
+        and html_disk.find("<img id='reel-timeline-img' src='demo_tl.png'").or_else(-1) >= 0
+        and html_disk.find("shot-markers").or_else(-1) >= 0
+        and html_disk.find("window.__reelScrubber").or_else(-1) >= 0,
         "#105: export_reel_preview_html must render interactive Canvas2D scrubber synced to video/gif/timeline & shots",
     )
     var xss_media_html = export_reel_preview_html(
@@ -1549,7 +1549,7 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
         gif_path='b"onload="x.gif',
         timeline_png_path="<img/src=x>.png",
     )
-    assert_true(xss_media_html.find("<svg/onload=1>") < 0 and xss_media_html.find("onerror='alert(1)") < 0)
+    assert_true(xss_media_html.find("<svg/onload=1>").or_else(-1) < 0 and xss_media_html.find("onerror='alert(1)").or_else(-1) < 0)
     _ = remove_file(r_mp4)
     _ = remove_file(r_gif)
     _ = remove_file(r_tl)
@@ -1578,9 +1578,9 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
         assets_w,
         pool_w,
     )
-    assert_true(r_spoof.find('"isError":false') >= 0, r_spoof)
+    assert_true(r_spoof.find('"isError":false').or_else(-1) >= 0, r_spoof)
     assert_true(
-        r_spoof.find('\\"webgpu_preview_validated\\":false') >= 0 or r_spoof.find('"webgpu_preview_validated":false') >= 0,
+        r_spoof.find('\\"webgpu_preview_validated\\":false').or_else(-1) >= 0 or r_spoof.find('"webgpu_preview_validated":false').or_else(-1) >= 0,
         "#089/#090: raw caller web_parity_flip must not validate WebGPU provenance: " + r_spoof,
     )
     var ac_spoof = st_w.app.resources.get_ptr[AgentCritic]()
@@ -1610,7 +1610,7 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
         pool_w,
     )
     assert_true(
-        r_untagged.find('\\"webgpu_preview_validated\\":false') >= 0 or r_untagged.find('"webgpu_preview_validated":false') >= 0,
+        r_untagged.find('\\"webgpu_preview_validated\\":false').or_else(-1) >= 0 or r_untagged.find('"webgpu_preview_validated":false').or_else(-1) >= 0,
         "#089/#090: untagged web_capture_path must fail closed: " + r_untagged,
     )
     var ac_untag = st_w.app.resources.get_ptr[AgentCritic]()
@@ -1625,7 +1625,7 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
         assets_w,
         pool_w,
     )
-    assert_true(r_pub_stale.find('"isError":true') >= 0, "#089/#090: stale WebGPU state_hash must block studio.publish_web: " + r_pub_stale)
+    assert_true(r_pub_stale.find('"isError":true').or_else(-1) >= 0, "#089/#090: stale WebGPU state_hash must block studio.publish_web: " + r_pub_stale)
     # Refresh WebGPU capture for current scene state -> studio.publish_web succeeds!
     assert_true(st_w.record_webgpu_preview_capture(fake_px, 32, 24, ws_w))
     var r_pub_fresh = srv_w.handle_jsonrpc(
@@ -1635,8 +1635,8 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
         pool_w,
     )
     assert_true(
-        r_pub_fresh.find('"isError":false') >= 0
-        and (r_pub_fresh.find('\\"webgpu_preview_validated\\":true') >= 0 or r_pub_fresh.find('"webgpu_preview_validated":true') >= 0),
+        r_pub_fresh.find('"isError":false').or_else(-1) >= 0
+        and (r_pub_fresh.find('\\"webgpu_preview_validated\\":true').or_else(-1) >= 0 or r_pub_fresh.find('"webgpu_preview_validated":true').or_else(-1) >= 0),
         "#089/#090: fresh verified WebGPU capture must unlock studio.publish_web: " + r_pub_fresh,
     )
     _ = remove_file(ws_w + "/.flint/web_preview.png")
@@ -1647,11 +1647,11 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
     # 2e. Dead heavy imports purged from studio_mcp_handlers.mojo
     var h_src = _v17g_bytes_str(read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
     assert_true(
-        h_src.find("from flint.procedural.sdf import") < 0
-        and h_src.find("from flint.ml.diff_material import") < 0
-        and h_src.find("from flint.studio.render_reel import") < 0
-        and h_src.find("from flint.render.material_graph import") < 0
-        and h_src.find("from flint.render.render_world import") < 0,
+        h_src.find("from flint.procedural.sdf import").or_else(-1) < 0
+        and h_src.find("from flint.ml.diff_material import").or_else(-1) < 0
+        and h_src.find("from flint.studio.render_reel import").or_else(-1) < 0
+        and h_src.find("from flint.render.material_graph import").or_else(-1) < 0
+        and h_src.find("from flint.render.render_world import").or_else(-1) < 0,
         "#089/#090: dead heavy imports must be purged from studio_mcp_handlers.mojo",
     )
 
@@ -1841,7 +1841,7 @@ def test_v19g_multipeer_coop_catchup_provenance_trust_and_loc() raises:
     ref art0 = dg_after.value()[unsafe_offset=0].artifacts[0]
     assert_equal(art0.web_preview_source, "software_fallback", "#089/#090: DirectorArtifact must record in-band web_preview_source")
     assert_true(
-        art0.to_json().find('"web_parity":"amber"') >= 0 and art0.to_json().find('"web_preview_source":"software_fallback"') >= 0,
+        art0.to_json().find('"web_parity":"amber"').or_else(-1) >= 0 and art0.to_json().find('"web_preview_source":"software_fallback"').or_else(-1) >= 0,
         "#089/#090: DirectorArtifact must NEVER serialize pre-finalized provenance: " + art0.to_json(),
     )
     _ = remove_file(ws_prov + "/.flint/web_preview.png")
@@ -2067,7 +2067,7 @@ def test_v20g_audio_flmix_ab_textarea_memory_flush_and_kimodo_menu() raises:
         for ii in range(len(st_km.menu.bar.groups[gi].items)):
             var cmd = st_km.menu.bar.groups[gi].items[ii].command
             if cmd == scene_menu.KIMODO:
-                saw_km_item = st_km.menu.bar.groups[gi].items[ii].title.find("24f, seed 4242") >= 0
+                saw_km_item = st_km.menu.bar.groups[gi].items[ii].title.find("24f, seed 4242").or_else(-1) >= 0
             elif cmd == scene_menu.KIMODO_FRAMES_DEC:
                 saw_fdec = True
             elif cmd == scene_menu.KIMODO_SEED_NEXT:
@@ -2212,10 +2212,10 @@ def test_v21g_flmix_browser_mcp_tool_spec_ratchet_schema_and_kimodo_cond() raise
         '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
         st_mcp, assets_m, pool_m,
     )
-    assert_true(r_list.find("web_capture_path") >= 0, "#090: studio.ratchet_verify schema must expose web_capture_path")
-    assert_true(r_list.find("hero_thirds_offset") >= 0, "#090: studio.ratchet_verify schema must expose hero_thirds_offset")
-    assert_true(r_list.find("expected_hash") >= 0, "#090: studio.ratchet_verify schema must expose expected_hash")
-    assert_true(r_list.find("web_parity_flip") >= 0, "#090: studio.ratchet_verify schema must expose web_parity_flip")
+    assert_true(r_list.find("web_capture_path").or_else(-1) >= 0, "#090: studio.ratchet_verify schema must expose web_capture_path")
+    assert_true(r_list.find("hero_thirds_offset").or_else(-1) >= 0, "#090: studio.ratchet_verify schema must expose hero_thirds_offset")
+    assert_true(r_list.find("expected_hash").or_else(-1) >= 0, "#090: studio.ratchet_verify schema must expose expected_hash")
+    assert_true(r_list.find("web_parity_flip").or_else(-1) >= 0, "#090: studio.ratchet_verify schema must expose web_parity_flip")
 
     # Read-only Studio 2 inspection tools must pass MCP_GATE_MUTATING without approval_required
     var ro_calls = [
@@ -2229,7 +2229,7 @@ def test_v21g_flmix_browser_mcp_tool_spec_ratchet_schema_and_kimodo_cond() raise
     for ci in range(len(ro_calls)):
         var ro_r = mcp.handle_jsonrpc(ro_calls[ci], st_mcp, assets_m, pool_m)
         assert_true(
-            ro_r.find("approval_required") < 0 and ro_r.find('"isError":false') >= 0,
+            ro_r.find("approval_required").or_else(-1) < 0 and ro_r.find('"isError":false').or_else(-1) >= 0,
             "#089: read-only Studio 2 tool must bypass MCP_GATE_MUTATING, got: " + ro_r,
         )
 
@@ -2238,7 +2238,7 @@ def test_v21g_flmix_browser_mcp_tool_spec_ratchet_schema_and_kimodo_cond() raise
         '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"audio.eval_cycles_pattern","arguments":{"code":"d1 $ s \\"bd sn\\""}}}',
         st_mcp, assets_m, pool_m,
     )
-    assert_true(r_mut.find("approval_required") >= 0, "#089: mutating Studio 2 tool must trigger approval gate")
+    assert_true(r_mut.find("approval_required").or_else(-1) >= 0, "#089: mutating Studio 2 tool must trigger approval gate")
 
     # 3. #054: Configurable KimodoConditioner + steps/guidance/max_frames forwarding
     var st_k = FlintStudioState(headless=True)

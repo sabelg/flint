@@ -1077,7 +1077,7 @@ def _step_glider_wisp_kernel(
     lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
     ctx_addr: Int,
 ):
-    var ctx = Pointer[FlockSimCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[FlockSimCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref gw = gw_ptr[unsafe_offset=0]
     ref lt = lt_ptr[unsafe_offset=0]
     var a = gw.angle + gw.speed * ctx.dt

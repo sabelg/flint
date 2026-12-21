@@ -496,7 +496,7 @@ struct Children(Component):
 
 
 def _children_bin_write(comp_addr: Int, writer_addr: Int):
-    ref ch = Pointer[Children, ImmutAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
+    ref ch = Pointer[Children, ImmAnyOrigin](unsafe_from_address=comp_addr)[unsafe_offset=0]
     ref w = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
     var n = ch.len()
     w.integer(n)
@@ -521,7 +521,7 @@ def _children_bin_read(comp_addr: Int, reader_addr: Int) -> Bool:
     if r.failed:
         return False
     var dst = Pointer[Children, MutAnyOrigin](unsafe_from_address=comp_addr)
-    __get_address_as_uninit_lvalue(dst._mlir_value) = built^
+    dst.unsafe_write(built^)
     return True
 
 
@@ -800,13 +800,13 @@ struct _PropLevelCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _prop_level_worker(ctx_addr: Int, batch_idx: Int):
-    var ctx = Pointer[_PropLevelCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var ctx = Pointer[_PropLevelCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var start = batch_idx * _PROP_BATCH_SIZE
     var stop = min(ctx.item_count, start + _PROP_BATCH_SIZE)
-    var items = Pointer[_PropNodeItem, ImmutAnyOrigin](unsafe_from_address=ctx.items_ptr)
+    var items = Pointer[_PropNodeItem, ImmAnyOrigin](unsafe_from_address=ctx.items_ptr)
     for i in range(start, stop):
         var it = items[unsafe_offset=i]
-        var loc = Pointer[LocalTransform, ImmutAnyOrigin](unsafe_from_address=it.local_addr)[unsafe_offset=0]
+        var loc = Pointer[LocalTransform, ImmAnyOrigin](unsafe_from_address=it.local_addr)[unsafe_offset=0]
         var dst = Pointer[GlobalTransform, MutAnyOrigin](unsafe_from_address=it.dst_gt_addr)
         if ctx.copy_to_prev and it.prev_gt_addr != 0:
             var prev = Pointer[PrevGlobalTransform, MutAnyOrigin](unsafe_from_address=it.prev_gt_addr)
@@ -814,7 +814,7 @@ def _prop_level_worker(ctx_addr: Int, batch_idx: Int):
         if it.parent_gt_addr == 0:
             dst[unsafe_offset=0] = GlobalTransform.from_local(loc)
         else:
-            ref pgt = Pointer[GlobalTransform, ImmutAnyOrigin](unsafe_from_address=it.parent_gt_addr)[unsafe_offset=0]
+            ref pgt = Pointer[GlobalTransform, ImmAnyOrigin](unsafe_from_address=it.parent_gt_addr)[unsafe_offset=0]
             dst[unsafe_offset=0] = pgt.compose_child(loc)
 
 
@@ -889,7 +889,7 @@ def propagate_transforms_parallel_cached(
     var ents_addr = Int(Pointer(to=cache._missing_ents))
     var locs_addr = Int(Pointer(to=cache._missing_locs))
 
-    def _collect_missing(view: ChunkView) capturing:
+    def _collect_missing(view: ChunkView) {ref}:
         ref m_ents = Pointer[List[Entity], MutAnyOrigin](unsafe_from_address=ents_addr)[unsafe_offset=0]
         ref m_locs = Pointer[List[LocalTransform], MutAnyOrigin](unsafe_from_address=locs_addr)[unsafe_offset=0]
         var n = view.len()
@@ -898,7 +898,7 @@ def propagate_transforms_parallel_cached(
             m_ents.append(view.entity(r))
             m_locs.append(locs[unsafe_offset=r].copy())
 
-    _ = world.for_each_chunk[_collect_missing](cache._missing_gt_query)
+    _ = world.for_each_chunk(_collect_missing, cache._missing_gt_query)
     var n_missing = len(cache._missing_ents)
     if n_missing > 0:
         if allow_insert_missing:
@@ -978,7 +978,7 @@ def propagate_transforms_parallel_cached(
                 var parent_gt_addr = 0
                 var parent_idx = Int32(-1)
                 if col_par >= 0:
-                    var par_e = Pointer[Parent, ImmutAnyOrigin](
+                    var par_e = Pointer[Parent, ImmAnyOrigin](
                         unsafe_from_address=world.archetypes[a].chunks[ch].cell_ptr(col_par, r)
                     )[unsafe_offset=0].entity
                     if world.is_alive(par_e):
@@ -986,7 +986,7 @@ def propagate_transforms_parallel_cached(
                         parent_idx = Int32(par_e.index)
                         if col_dep >= 0:
                             var raw_depth = Int(
-                                Pointer[HierarchyDepth, ImmutAnyOrigin](
+                                Pointer[HierarchyDepth, ImmAnyOrigin](
                                     unsafe_from_address=world.archetypes[a].chunks[ch].cell_ptr(col_dep, r)
                                 )[unsafe_offset=0].depth
                             )
@@ -1002,7 +1002,7 @@ def propagate_transforms_parallel_cached(
                                 var cur_dep_ptr = world.get_raw_ptr(cur, tid_depth) if tid_depth >= 0 else 0
                                 if cur_dep_ptr != 0:
                                     var cd = Int(
-                                        Pointer[HierarchyDepth, ImmutAnyOrigin](
+                                        Pointer[HierarchyDepth, ImmAnyOrigin](
                                             unsafe_from_address=cur_dep_ptr
                                         )[unsafe_offset=0].depth
                                     )
@@ -1014,7 +1014,7 @@ def propagate_transforms_parallel_cached(
                                 var cur_par_ptr = world.get_raw_ptr(cur, tid_parent)
                                 if cur_par_ptr == 0:
                                     break
-                                var next_par = Pointer[Parent, ImmutAnyOrigin](
+                                var next_par = Pointer[Parent, ImmAnyOrigin](
                                     unsafe_from_address=cur_par_ptr
                                 )[unsafe_offset=0].entity
                                 if not world.is_alive(next_par) or next_par == cur or next_par == e:

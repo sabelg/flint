@@ -107,7 +107,7 @@ def _qmv_kernel[FMT: Int, MR: Int](x: FP, w: BP, sc: FP, y: FP, m: Int32, k: Int
 
 
 @always_inline
-def _block_sum[T: Int](v: Float32, sh: Pointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED]) -> Float32:
+def _block_sum[T: Int](v: Float32, sh: Pointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.shared]) -> Float32:
     """Sum over a block of T threads (T a multiple of 32, at most 1024)."""
     var s = warp_sum(v)
     var w = Int(warp_id())
@@ -122,7 +122,7 @@ def _block_sum[T: Int](v: Float32, sh: Pointer[Float32, MutUntrackedOrigin, addr
 
 
 @always_inline
-def _block_max[T: Int](v: Float32, sh: Pointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.SHARED]) -> Float32:
+def _block_max[T: Int](v: Float32, sh: Pointer[Float32, MutUntrackedOrigin, address_space=AddressSpace.shared]) -> Float32:
     var s = warp_max(v)
     var w = Int(warp_id())
     if Int(lane_id()) == 0:
@@ -139,7 +139,7 @@ comptime NORM_THREADS: Int = 256
 
 
 def _rmsnorm_kernel(x: FP, g: FP, o: FP, n: Int32, eps: Float32):
-    var sh = stack_allocation[32, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[32, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var nn = Int(n)
     var base = Int(block_idx.x) * nn
@@ -163,8 +163,8 @@ comptime ROPE_THREADS: Int = 128
 def _qk_rope_kernel(qkv: FP, qout: FP, kc: FP, vc: FP, qn: FP, kn: FP, cs: FP, sn: FP, heads: Int32, kvh: Int32,
                     hd: Int32, pos0: Int32, cap: Int32, use_norm: Int32, use_rope: Int32, eps: Float32):
     """Block (row r, head h) of [m, heads + kvh]. qkv rows are [q heads | k heads | v heads]."""
-    var sh = stack_allocation[32, Float32, address_space=AddressSpace.SHARED]()
-    var vals = stack_allocation[MAX_HD, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[32, Float32, address_space=AddressSpace.shared]()
+    var vals = stack_allocation[MAX_HD, Float32, address_space=AddressSpace.shared]()
     var H = Int(heads)
     var KV = Int(kvh)
     var D = Int(hd)
@@ -236,9 +236,9 @@ def _attn_kernel[HD: Int](q: FP, o: FP, kc: FP, vc: FP, heads: Int32, kvh: Int32
     of a tile (one coalesced row load and a warp reduction per key, four keys in flight) and
     accumulates p V for the same keys; the four partial outputs are summed at the end."""
     comptime DPL = HD // 32
-    var sh = stack_allocation[32, Float32, address_space=AddressSpace.SHARED]()
-    var sc = stack_allocation[ATT_TILE, Float32, address_space=AddressSpace.SHARED]()
-    var red = stack_allocation[ATT_WARPS * HD, Float32, address_space=AddressSpace.SHARED]()
+    var sh = stack_allocation[32, Float32, address_space=AddressSpace.shared]()
+    var sc = stack_allocation[ATT_TILE, Float32, address_space=AddressSpace.shared]()
+    var red = stack_allocation[ATT_WARPS * HD, Float32, address_space=AddressSpace.shared]()
     var H = Int(heads)
     var b = Int(block_idx.x)
     var r = b // H
@@ -375,7 +375,7 @@ def _fp(buf: DeviceBuffer[DType.float32]) -> FP:
 
 struct LlmGpu(Movable):
     """One MAX device context with resident weight bytes and float32 working buffers."""
-    var ctx: DeviceContext
+    var ctx: DeviceContext[]
     var wbufs: List[DeviceBuffer[DType.uint8]]
     var fbufs: List[DeviceBuffer[DType.float32]]
     var host: HostBuffer[DType.float32]
@@ -391,7 +391,7 @@ struct LlmGpu(Movable):
         self.weight_bytes = 0
 
     def name(self) raises -> String:
-        return self.ctx.name()
+        return self.ctx.device().get_name()
 
     def upload_bytes(mut self, src: Int, nbytes: Int) raises -> Int:
         var buf = self.ctx.enqueue_create_buffer[DType.uint8](max(nbytes, 16))

@@ -696,9 +696,9 @@ def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") 
 def _embed_tex_is_normal_path(path: String) -> Bool:
     var low = path.lower()
     return (
-        low.find("normal") >= 0
-        or low.find("_nrm") >= 0
-        or low.find("bump") >= 0
+        low.find("normal").or_else(-1) >= 0
+        or low.find("_nrm").or_else(-1) >= 0
+        or low.find("bump").or_else(-1) >= 0
     )
 
 
@@ -706,18 +706,18 @@ def _embed_tex_is_linear_path(path: String) -> Bool:
     var low = path.lower()
     return (
         _embed_tex_is_normal_path(low)
-        or low.find("rough") >= 0
-        or low.find("metal") >= 0
-        or low.find("orm") >= 0
-        or low.find("occl") >= 0
-        or low.find("_ao") >= 0
-        or low.find("ao.") >= 0
+        or low.find("rough").or_else(-1) >= 0
+        or low.find("metal").or_else(-1) >= 0
+        or low.find("orm").or_else(-1) >= 0
+        or low.find("occl").or_else(-1) >= 0
+        or low.find("_ao").or_else(-1) >= 0
+        or low.find("ao.").or_else(-1) >= 0
     )
 
 
 def _basename_lower(path: String) -> String:
-    var slash = path.rfind("/")
-    var bslash = path.rfind("\\")
+    var slash = path.rfind("/").or_else(-1)
+    var bslash = path.rfind("\\").or_else(-1)
     var cut = max(slash, bslash)
     if cut >= 0 and cut + 1 < path.byte_length():
         return String(path[byte=cut + 1 : path.byte_length()]).lower()
@@ -953,7 +953,7 @@ struct _Bc5StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
 
 
 def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
-    ref c = Pointer[_Bc5StripEncodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref c = Pointer[_Bc5StripEncodeCtx, ImmAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     var by0 = strip_idx * c.strip_block_rows
     var by1 = min(c.bh, by0 + c.strip_block_rows)
     if by0 >= by1:
@@ -961,7 +961,7 @@ def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
     var y0 = by0 * 4
     var y1 = min(c.height, by1 * 4)
     var sh = y1 - y0
-    var src = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=c.norms_ptr)
+    var src = Pointer[Vec3, ImmAnyOrigin](unsafe_from_address=c.norms_ptr)
     var strip_n = List[Vec3](capacity=c.width * sh)
     var base_px = y0 * c.width
     for i in range(c.width * sh):

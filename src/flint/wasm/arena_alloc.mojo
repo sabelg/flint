@@ -60,7 +60,7 @@ struct WasmSharedArena(Copyable, Movable):
 
     def reset(mut self, base_addr: Int, capacity_bytes: Int):
         """Initializes or resets the shared arena over `[base_addr, base_addr + capacity_bytes)`."""
-        if base_addr < 0 or capacity_bytes <= 0 or base_addr > Int.MAX - (WASM_ARENA_ALIGN - 1):
+        if base_addr < 0 or capacity_bytes <= 0 or base_addr > Int.max - (WASM_ARENA_ALIGN - 1):
             self.magic = WASM_ARENA_MAGIC
             self.base_addr = 0
             self.capacity = 0
@@ -73,7 +73,7 @@ struct WasmSharedArena(Copyable, Movable):
             return
         var aligned_base = _align_up(base_addr)
         var delta = aligned_base - base_addr
-        var max_headroom = Int.MAX - aligned_base
+        var max_headroom = Int.max - aligned_base
         var usable = min(0x7FFFFFFF, min(max_headroom, max(0, capacity_bytes - delta)))
         self.magic = WASM_ARENA_MAGIC
         self.base_addr = aligned_base

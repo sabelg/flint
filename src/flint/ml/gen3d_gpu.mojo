@@ -84,8 +84,8 @@ def _g3d_segment_attention_kernel[
     One query row per thread; keys restricted to `[seg[2r], seg[2r+1])` with shared-memory
     tiled K/V staging and online softmax. Output shape `[rows, heads * dim]`, optionally
     rounded to FP16 precision when `half_round != 0`."""
-    var Ks = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
+    var Ks = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.shared]()
+    var Vs = stack_allocation[_G3D_SEG_KEYS * DP, Float32, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -198,8 +198,8 @@ def _g3d_dense_mma_f16_kernel(
     x: G3D_HP, w: G3D_HP, y: FP, rows: Int32, ci: Int32, co: Int32, col_blocks: Int32
 ):
     """FP16 Tensor-Core `y = x @ w^T` (`64x64` output tile per 4-warp block, `32`-channel shared staging)."""
-    var As = stack_allocation[_G3D_BM * _G3D_LDS, Float16, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_G3D_BN * _G3D_LDS, Float16, address_space=AddressSpace.SHARED]()
+    var As = stack_allocation[_G3D_BM * _G3D_LDS, Float16, address_space=AddressSpace.shared]()
+    var Bs = stack_allocation[_G3D_BN * _G3D_LDS, Float16, address_space=AddressSpace.shared]()
     var t = Int(thread_idx.x)
     var lane = t % 32
     var warp = t // 32
@@ -321,7 +321,7 @@ def _project_tiled[
     var base_col = Int(block_idx.x) * 64
     var wr = (tid // 64) * 32
     var wc = ((tid // 32) % 2) * 32
-    var sm = unsafe_stack_allocation[128 * 40, BFloat16, address_space=.SHARED]()
+    var sm = unsafe_stack_allocation[128 * 40, BFloat16, address_space=.shared]()
     var sums = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
     for first in range(0, k, 32):
         comptime for chunk in range(2):

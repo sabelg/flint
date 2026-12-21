@@ -547,7 +547,7 @@ def test_b_f39_mcp_unknown_tool(mut ctx: TestContext) raises:
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nonexistent.tool\",\"arguments\":{}}}",
         studio, assets, pool,
     )
-    ctx.assert_true(res.find("isError") >= 0 or res.find("error") >= 0, "unknown tool returns MCP error")
+    ctx.assert_true(res.find("isError").or_else(-1) >= 0 or res.find("error").or_else(-1) >= 0, "unknown tool returns MCP error")
     assets.close(); studio.shutdown(); pool.stop()
 
 
@@ -560,14 +560,14 @@ def test_b_f39_mcp_engine_info(mut ctx: TestContext) raises:
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"e2e\"}}}",
         studio, assets, pool,
     )
-    ctx.assert_true(r_init.find("flint-engine-mcp-v2") >= 0, "initialize returns serverInfo")
+    ctx.assert_true(r_init.find("flint-engine-mcp-v2").or_else(-1) >= 0, "initialize returns serverInfo")
     var r_list = mcp.handle_jsonrpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}", studio, assets, pool)
-    ctx.assert_true(r_list.find("ecs.query_entities") >= 0 and r_list.find("physics.step_deterministic") >= 0, "tools/list enumerates v2 tools")
+    ctx.assert_true(r_list.find("ecs.query_entities").or_else(-1) >= 0 and r_list.find("physics.step_deterministic").or_else(-1) >= 0, "tools/list enumerates v2 tools")
     var r_call = mcp.handle_jsonrpc(
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ecs.query_entities\",\"arguments\":{}}}",
         studio, assets, pool,
     )
-    ctx.assert_true(r_call.find("\"result\"") >= 0 and r_call.find("ok") >= 0, "tools/call ecs.query_entities succeeds")
+    ctx.assert_true(r_call.find("\"result\"").or_else(-1) >= 0 and r_call.find("ok").or_else(-1) >= 0, "tools/call ecs.query_entities succeeds")
     assets.close(); studio.shutdown(); pool.stop()
 
 

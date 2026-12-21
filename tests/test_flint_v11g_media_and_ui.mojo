@@ -112,7 +112,7 @@ def test_aabb_auto_framing_off_origin_and_scale() raises:
     assert_true(abs(f_deck[2] - Float32(200.0)) < Float32(1.0))
     assert_true(f_deck[3] > Float32(100.0))
     var html = export_explainer_html(deck)
-    assert_true(html.find("500") >= 0)
+    assert_true(html.find("500").or_else(-1) >= 0)
 
     var asm = ExplodedAssembly("OffOriginHuge")
     asm.parts.append(
@@ -238,7 +238,7 @@ def test_critic_fail_closed_coop_wire_and_mcp_server() raises:
     var dec = decode_component_patch_payload(payload)
     assert_true(dec[0])
     assert_equal(dec[1], "PointLightComponent")
-    assert_true(dec[2].find("3.5") >= 0)
+    assert_true(dec[2].find("3.5").or_else(-1) >= 0)
     assert_equal(Int(EDLT_OP_PATCH_COMPONENT), 9)
 
     # #030: FlintMcpLiveEndpoint constructs cleanly with guarded POSIX calls

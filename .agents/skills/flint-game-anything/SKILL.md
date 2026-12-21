@@ -1,11 +1,11 @@
 ---
 name: flint-game-anything
-description: Workflow for turning any learning domain or game concept into a verified dual Human + RL Agent Environment in 100% Pure Mojo 1.2 for Flint Engine v5 (`AgentEnv`, `game_verify`, `arena`, `flint game`).
+description: Workflow for turning any learning domain or game concept into a verified dual Human + RL Agent Environment in 100% Pure Mojo 1.3 for Flint Engine v5 (`AgentEnv`, `game_verify`, `arena`, `flint game`).
 ---
 
 # Flint Game-Anything — Dual Human & AI Practice Game Harness
 
-Adapted from **HKUDS/Game-Anything** (MIT License) for **Flint Engine v5 (100% Pure Mojo 1.2)**.
+Adapted from **HKUDS/Game-Anything** (MIT License) for **Flint Engine v5 (100% Pure Mojo 1.3)**.
 
 > CLI examples below use the global `flint` command (fallback if not on `PATH`: `python3 tools/flint_cli.py <cmd>`).
 

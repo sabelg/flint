@@ -72,11 +72,11 @@ struct SpringCollider(Copyable, ImplicitlyCopyable, Movable):
 def rest_rotation(model: NativeModel, parents: List[Int], node: Int) -> Quat:
     var rotation = Quat()
     var current = node
-    var guard = 0
-    while current >= 0 and guard < 128:
+    var iteration_guard = 0
+    while current >= 0 and iteration_guard < 128:
         rotation = model.nodes[current].base_rotation.multiply(rotation)
         current = parents[current]
-        guard += 1
+        iteration_guard += 1
     return rotation.normalized()
 
 
@@ -295,15 +295,15 @@ struct SpringBones(Copyable, Movable):
         for i in range(len(bones)):
             var cur_p = bones[i].parent
             var found_ps = -1
-            var guard = 0
-            while cur_p >= 0 and cur_p < len(parents) and guard < 128 and found_ps < 0:
+            var iteration_guard = 0
+            while cur_p >= 0 and cur_p < len(parents) and iteration_guard < 128 and found_ps < 0:
                 for j in range(i):
                     if bones[j].node == cur_p:
                         found_ps = j
                         break
                 if found_ps < 0:
                     cur_p = parents[cur_p]
-                guard += 1
+                iteration_guard += 1
             bones[i].parent_spring = found_ps
 
         var colliders = List[SpringCollider]()

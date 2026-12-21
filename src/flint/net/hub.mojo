@@ -85,7 +85,7 @@ comptime _PENDING_COOKIE_MAX: Int = 32
 @always_inline
 def _copy_ptr_bytes(base_ptr: Int, off: Int, n: Int) -> List[UInt8]:
     var out = List[UInt8](capacity=max(0, n))
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + off)
     for i in range(n):
         out.append(p[unsafe_offset=i])
     return out^
@@ -93,7 +93,7 @@ def _copy_ptr_bytes(base_ptr: Int, off: Int, n: Int) -> List[UInt8]:
 
 @always_inline
 def _read_u64_le_ptr(base_ptr: Int, off: Int) -> UInt64:
-    var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=base_ptr + off)
+    var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=base_ptr + off)
     var v = UInt64(0)
     for i in range(8):
         v |= UInt64(p[unsafe_offset=i]) << UInt64(8 * i)
@@ -982,7 +982,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self._hs_scratch.clear()
         var hdr = PacketWireHeader(WIRE_MAGIC_VER, CHAN_HANDSHAKE_ECHO, 0, 0, 0)
         hdr.write_into(self._hs_scratch)
-        var p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cookie_ptr)
+        var p = Pointer[UInt8, ImmAnyOrigin](unsafe_from_address=cookie_ptr)
         for i in range(_COOKIE_BYTES):
             self._hs_scratch.append(p[unsafe_offset=i])
         if self.kx_pending and dst == self.kx_dst:

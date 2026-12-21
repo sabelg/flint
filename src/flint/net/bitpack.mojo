@@ -572,7 +572,7 @@ struct BitReader(Copyable, Movable):
     @always_inline
     def _byte_at(self, idx: Int) -> UInt8:
         if self.raw_addr != 0:
-            return Pointer[UInt8, ImmutAnyOrigin](
+            return Pointer[UInt8, ImmAnyOrigin](
                 unsafe_from_address=self.raw_addr
             )[unsafe_offset=idx]
         return self.data[idx]
