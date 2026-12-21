@@ -137,6 +137,12 @@
         </div>
         <div id="view">
           <canvas id="canvas" tabindex="0" aria-label="Scene viewport"></canvas>
+          <div id="terrainBar" hidden>
+            <select id="variants" aria-label="Reconstruction version"></select>
+            <button id="walkGround" aria-pressed="false">Walk</button>
+            <button id="contours">Contours</button>
+            <button id="aerial">Aerial</button>
+          </div>
           <div id="label"></div>
           <div id="loading">Opening Studio…</div>
         </div>
@@ -221,12 +227,57 @@
               type="file"
               multiple
               hidden
-              accept=".mp4,.mov,.jpg,.jpeg,.png,.tif,.tiff,.srt,.gpx,.txt,.json"
+              accept=".mp4,.mov,.m4v,.mkv,.jpg,.jpeg,.png,.tif,.tiff,.srt,.gpx,.txt,.json"
             />
-            <button id="choose">Import files</button
+            <input
+              id="projectName"
+              maxlength="80"
+              aria-label="Project name"
+              placeholder="Project name"
+            />
+            <button id="choose">Import files</button>
+            <input
+              hidden
+              id="folderFiles"
+              type="file"
+              multiple
+              webkitdirectory
+            />
+            <button id="pickFolder">Select folder</button>
+            <select id="captureQuality" aria-label="Reconstruction quality">
+              <option>Preview</option>
+              <option selected>Balanced</option>
+              <option>Ultra</option>
+            </select>
+            <button id="extend" hidden>Continue in new capture</button
             ><button id="build" class="primary">Reconstruct</button
             ><button id="cancel" hidden>Cancel</button
             ><progress id="progress" hidden></progress>
+            <div id="transferOptions">
+              <select id="inbox" aria-label="Private server folder"></select>
+              <button id="server">Import from server</button>
+              <span>or drop files here</span>
+              <details>
+                <summary>Advanced</summary>
+                <label
+                  >Concurrent files
+                  <input
+                    id="concurrency"
+                    type="number"
+                    min="1"
+                    max="4"
+                    step="1"
+                    value="2"
+                /></label>
+                <p>
+                  Preview builds estimated terrain. Balanced and Ultra also
+                  request a textured 3D surface. Ultra keeps original photo
+                  sizes for undistortion. Features and depth maps are scaled by
+                  ODX. Video frames are selected adaptively. Use unique
+                  filenames across sessions.
+                </p>
+              </details>
+            </div>
             <div id="msg" role="status"></div>
             <div id="detail"></div>
             <div id="links"></div>
@@ -273,6 +324,6 @@
       ><button id="hideObject">Hide selection</button
       ><button id="restore">Show all</button>
     </dialog>
-    <script type="module" src="/workspace/editor.js"></script>
+    <script type="module" src="/workspace/editor.js?startup=2"></script>
   </body>
 </html>
