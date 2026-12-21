@@ -7,14 +7,29 @@ import re
 import secrets
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from desktop import Desktop
+from ingest import (
+    CHUNK,
+    RESERVE,
+    datasets,
+    import_folder,
+    receive,
+    supported,
+)
+from ingest import IMAGES as images
+from ingest import MEDIA as allowed
+from ingest import VIDEOS as videos
+from ingest import digest as file_digest
 from jobs import HERE, PROJECT, ROOT, RUNTIME, start, state
+from profiles import PROFILES
 
 here = HERE
 sys.path.insert(0, str(RUNTIME / "lib"))
 from aiohttp import WSMsgType, web
+
 from library import install
 
 os.umask(0o077)
@@ -27,9 +42,20 @@ host = "127.0.0.1:" + str(int(os.getenv("FLINT_PORT", "8765")))
 origin = "http://" + host
 flight_id = re.compile(r"flight-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}")
 uploads = set()
-images = {".jpg", ".jpeg", ".tiff", ".tif", ".png"}
-videos = {".mp4", ".mov"}
-allowed = images | videos | {".srt", ".gpx"}
+imports = set()
+
+
+def busy(folder):
+    return folder in imports or any(pair[0] == folder for pair in uploads)
+
+
+def label(folder, name, fallback=""):
+    file = folder / name
+    return (
+        file.read_text().strip()
+        if file.is_file() and not file.is_symlink()
+        else fallback
+    )
 
 
 @web.middleware
@@ -136,7 +162,9 @@ def lookup(request):
 
 
 PRODUCTS = {
-    "glb": "Model GLB",
+    "glb": "Estimated ground GLB",
+    "splats": "Gaussian study · experimental PLY",
+    "surface": "Textured 3D surface GLB",
     "dtm": "Ground TIFF",
     "dsm": "Surface TIFF",
     "cloud": "Cloud LAZ",
@@ -154,7 +182,10 @@ def outputs(folder):
     work = folder / "work" if (folder / "work").is_dir() else folder
     layers = work if (work / "map.json").exists() else scenes.parent / key
     paths = {
+        "thumbnail": folder / "preview.png",
         "glb": project / "assets" / (key + ".glb"),
+        "splats": work / "experimental.ply",
+        "surface": work / "odm_texturing/odm_textured_model_geo.glb",
         "dtm": work / "odm_dem/dtm.tif",
         "dsm": work / "odm_dem/dsm.tif",
         "ortho": work / "odm_orthophoto/odm_orthophoto.tif",
@@ -255,6 +286,20 @@ async def flights(request):
         data.append(
             {
                 "key": folder.name,
+                "group": label(folder, "group", folder.name),
+                "startup": label(project, "startup") == folder.name,
+                "thumbnail": files["thumbnail"].is_file(),
+                "coverage": label(folder, "coverage"),
+                "title": label(folder, "title", folder.name),
+                "profile": label(
+                    folder, "profile", "Balanced" if status == "Uploading" else "Legacy"
+                ),
+                "elapsed": (
+                    int(time.time() - (folder / "started").stat().st_mtime)
+                    if status == "Processing" and (folder / "started").exists()
+                    else None
+                ),
+                "importing": folder in imports,
                 "products": products,
                 "state": status,
                 "quality": quality(files) if status == "Ready" else "",
@@ -277,23 +322,50 @@ async def new(request):
         3
     )
     (root / key / "images").mkdir(parents=True)
+    title = request.query.get("title", "").strip()
+    if title:
+        (root / key / "title").write_text(" ".join(title.split())[:80])
     return web.Response(text=key)
 
 
-CHUNK = 8 * 1024 * 1024
+@routes.get("/inbox")
+async def inbox(request):
+    return web.json_response(sorted(datasets()), headers={"Cache-Control": "no-store"})
+
+
+@routes.post("/import/{key}")
+async def add_media(request):
+    folder = lookup(request)
+    if busy(folder) or state(folder) != "Uploading" or any(folder.glob("*.upload")):
+        raise web.HTTPConflict(text="Finish pending uploads or choose a new capture.")
+    source = datasets().get(request.query.get("source"))
+    if parent := request.query.get("parent"):
+        prior = root / parent
+        if (
+            not flight_id.fullmatch(parent)
+            or prior.is_symlink()
+            or not prior.is_dir()
+            or state(prior) != "Ready"
+        ):
+            raise web.HTTPBadRequest(text="Select a completed project.")
+        source = prior / "images"
+    if not source or source.is_symlink() or not source.is_dir():
+        raise web.HTTPBadRequest(text="Select a folder in the private inbox.")
+    imports.add(folder)
+    task = asyncio.create_task(asyncio.to_thread(import_folder, source, folder))
+    task.add_done_callback(lambda _: imports.discard(folder))
+    try:
+        return web.Response(text=await asyncio.shield(task))
+    except (ValueError, OSError) as error:
+        raise web.HTTPConflict(text=str(error)) from error
 
 
 @routes.post("/upload/{key}")
 async def upload(request):
     folder = lookup(request)
     name = request.query.get("name", "")
-    if not re.fullmatch(r"[\w][\w .()-]{0,165}\.[a-zA-Z0-9]+", name) or (
-        Path(name).suffix.lower() not in allowed
-        and name not in ("gcp_list.txt", "camera.json")
-    ):
-        raise web.HTTPBadRequest(
-            text="Use JPG, PNG, TIFF, MP4, MOV, SRT, GPX or gcp_list.txt with a simple filename."
-        )
+    if not supported(name):
+        raise web.HTTPBadRequest(text="Unsupported media or unsafe filename.")
     try:
         total = int(request.query["total"])
         offset = int(request.query["offset"])
@@ -307,12 +379,12 @@ async def upload(request):
         and re.fullmatch("[a-f0-9]{64}", digest)
     ):
         raise web.HTTPBadRequest(text="Invalid range or digest.")
-    if folder in uploads or state(folder) != "Uploading":
+    if (folder, name) in uploads or folder in imports or state(folder) != "Uploading":
         raise web.HTTPConflict(text="This flight is closed or busy.")
     dest = folder / "images" / name
     temp = folder / (hashlib.sha256(name.encode()).hexdigest() + ".upload")
     current = dest if dest.exists() else temp
-    uploads.add(folder)
+    uploads.add((folder, name))
     try:
         stored = current.stat().st_size if current.exists() else 0
         if (dest.exists() and stored != total) or stored < offset or stored > total:
@@ -320,32 +392,24 @@ async def upload(request):
                 text="Size or offset mismatch. Choose the original file or start a new flight."
             )
         if stored >= offset + size:
-            with current.open("rb") as src:
-                src.seek(offset)
-                if hashlib.sha256(src.read(size)).hexdigest() != digest:
-                    raise web.HTTPConflict(
-                        text="The file changed. Start a new flight to preserve the original."
-                    )
+            if await asyncio.to_thread(file_digest, current, offset, size) != digest:
+                raise web.HTTPConflict(
+                    text="File changed. Select the original or start a new capture."
+                )
         elif not request.content_length:
             return web.Response(status=202, text="Send chunk")
         else:
             if (
                 request.content_length != size
-                or total - stored + 5 * 1024**3 > shutil.disk_usage(root).free
+                or total - offset + RESERVE > shutil.disk_usage(root).free
             ):
                 raise web.HTTPBadRequest(
                     text="Invalid upload length or insufficient space."
                 )
-            data = await request.read()
-            if hashlib.sha256(data).hexdigest() != digest:
-                raise web.HTTPBadRequest(
-                    text="Chunk failed verification. Select the file again."
-                )
-            with temp.open("r+b" if temp.exists() else "xb") as dst:
-                dst.seek(offset)
-                dst.write(data)
-                dst.flush()
-                os.fsync(dst.fileno())
+            try:
+                await receive(request.content, temp, offset, size, digest)
+            except ValueError as error:
+                raise web.HTTPBadRequest(text=str(error)) from error
         if temp.exists() and temp.stat().st_size == total:
             if not dest.exists():
                 os.link(temp, dest)
@@ -353,7 +417,7 @@ async def upload(request):
                 temp.unlink()
         return web.Response(text="Verified")
     finally:
-        uploads.discard(folder)
+        uploads.discard((folder, name))
 
 
 @routes.post("/cancel/{key}")
@@ -368,7 +432,7 @@ async def cancel(request):
 @routes.post("/build/{key}")
 async def build(request):
     folder = lookup(request)
-    if folder in uploads or state(folder) not in (
+    if busy(folder) or state(folder) not in (
         "Uploading",
         "Failed",
         "Interrupted",
@@ -385,7 +449,10 @@ async def build(request):
             text="Select a video or at least three overlapping photos."
         )
     try:
-        start(folder)
+        profile = request.query.get("profile", "Balanced")
+        if profile not in PROFILES and state(folder) == "Uploading":
+            raise ValueError("Unknown reconstruction profile.")
+        start(folder, profile)
     except ValueError as error:
         raise web.HTTPConflict(text=str(error))
     return web.Response(text="Started")
@@ -427,7 +494,13 @@ async def result(request):
         raise web.HTTPNotFound(text="This output is unavailable.")
     return web.FileResponse(
         file,
-        headers={"Content-Disposition": 'attachment; filename="' + file.name + '"'},
+        headers={
+            "Cache-Control": "private, no-cache",
+            "Content-Disposition": ("inline" if kind == "thumbnail" else "attachment")
+            + '; filename="'
+            + file.name
+            + '"',
+        },
     )
 
 

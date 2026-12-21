@@ -1,13 +1,16 @@
 """Run one sealed capture in the workstation's pinned ODX image."""
 
+import fcntl
 import filecmp
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from jobs import HERE, PROJECT, RUNTIME, publish
+from jobs import HERE, OWNER, PROJECT, RUNTIME, lock, publish
+from profiles import arguments
 
 
 class Cancelled(Exception):
@@ -21,6 +24,9 @@ def process(folder, log):
     if "@sha256:" not in image:
         raise ValueError("Expected an immutable ODX image digest")
     name = "flint-" + folder.name
+    profile_path = folder / "profile"
+    profile = profile_path.read_text().strip() if profile_path.exists() else "Legacy"
+    threads = str(min(10, max(1, len(os.sched_getaffinity(0)) // 2)))
     base = [
         "docker",
         "run",
@@ -41,7 +47,7 @@ def process(folder, log):
         "-e",
         "OPENBLAS_NUM_THREADS=1",
         "-e",
-        "OMP_NUM_THREADS=4",
+        f"OMP_NUM_THREADS={threads}",
         "-e",
         "PYTHONPATH=/code",
         "-v",
@@ -113,15 +119,8 @@ def process(folder, log):
                 "/datasets",
                 "flight",
                 "--max-concurrency",
-                "4",
-                "--skip-3dmodel",
-                "--skip-report",
-                "--dtm",
-                "--dsm",
-                "--pc-quality",
-                "medium",
-                "--mesh-size",
-                "120000",
+                threads,
+                *arguments(profile),
             ]
             + gcp,
         )
@@ -137,6 +136,7 @@ def process(folder, log):
                 "python3",
                 image,
                 "/scripts/terrain_export.py",
+                profile,
             ],
         )
         publish(work / "exported", image)
@@ -170,9 +170,20 @@ def process(folder, log):
 if __name__ == "__main__":
     os.umask(0o077)
     folder = Path(sys.argv[1])
+    if "--managed" in sys.argv:
+        lease = (folder / OWNER).open("a+")
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        if not (folder / "starting").exists():
+            sys.exit("Job submission was withdrawn.")
+        (folder / "starting").unlink()
     with (folder / "build.log").open("a") as log:
         try:
-            process(folder, log)
+            while not (gate := lock(folder.parent / ".flint-processor")):
+                if (folder / "cancel").exists():
+                    raise Cancelled()
+                time.sleep(1)
+            with gate:
+                process(folder, log)
             status = "Ready"
         except Cancelled:
             status = "Cancelled"

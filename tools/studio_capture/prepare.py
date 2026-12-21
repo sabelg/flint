@@ -1,6 +1,7 @@
 """Read-only source ingest inside the existing network-isolated ODX image."""
 
 import datetime as dt
+import hashlib
 import json
 import re
 import shutil
@@ -45,7 +46,13 @@ def frames(path, recent, stats):
         fps = cap.get(cv2.CAP_PROP_FPS)
         if not cap.isOpened() or not 0 < fps < 1000:
             raise ValueError(f"Unsupported video or frame rate in {path.name}")
-        stats.update(fps=fps, decoded=0, rejected={}, timestampFallbacks=0)
+        stats.update(
+            decoder=cap.getBackendName(),
+            fps=fps,
+            decoded=0,
+            rejected={},
+            timestampFallbacks=0,
+        )
         anchor = best = None
         index, last, previous = -1, -10.0, -1.0
         stride = max(1, round(fps / 3))
@@ -133,13 +140,36 @@ def prepare(src, dest):
     if not isinstance(lenses, dict):
         raise TypeError("Expected camera.json to map filenames to focal lengths")
     clips, stills, side = [], [], {}
+    seen, duplicates = {}, {}
     for path in sorted(src.iterdir()):
+        if path.name.startswith(".") or path.is_symlink() or not path.is_file():
+            continue
         ext = path.suffix.lower()
-        if ext in (".mp4", ".mov"):
+        if ext in (
+            ".mp4",
+            ".mov",
+            ".m4v",
+            ".mkv",
+            ".jpg",
+            ".jpeg",
+            ".tif",
+            ".tiff",
+            ".png",
+        ):
+            h = hashlib.sha256()
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(524288), b""):
+                    h.update(block)
+            key = h.hexdigest()
+            if key in seen:
+                duplicates[path.name] = seen[key]
+                continue
+            seen[key] = path.name
+        if ext in (".mp4", ".mov", ".m4v", ".mkv"):
             clips.append((path, get_video_start_time(str(path))))
         elif ext in (".jpg", ".jpeg", ".tif", ".tiff", ".png"):
             with Image.open(path) as im:
-                im.verify()
+                im.load()
             shutil.copyfile(path, out / path.name)
             stills.append(path.name)
         elif ext in (".gpx", ".srt"):
@@ -156,6 +186,10 @@ def prepare(src, dest):
     if dated:
         clips.sort(key=lambda pair: pair[1])
     warnings, segments, recent = [], [], []
+    if duplicates:
+        warnings.append(
+            f"Skipped {len(duplicates)} byte-identical media files. Check sidecar and GCP names."
+        )
     if clips and not dated:
         warnings.append(
             "No common capture clock. Natural filename order, relative timeline only."
@@ -241,6 +275,8 @@ def prepare(src, dest):
     report = {
         "order": "creation time" if dated else "natural filename",
         "stills": stills,
+        "duplicateOf": duplicates,
+        "sourceBySHA256": seen,
         "selected": count,
         "segments": segments,
         "warnings": warnings,
