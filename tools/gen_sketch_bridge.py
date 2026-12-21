@@ -435,13 +435,13 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
         Pointer[UInt32, ImmAnyOrigin],
         Int,
-        Pointer[UInt32, ImmAnyOrigin],
+        Optional[Pointer[UInt32, ImmAnyOrigin]],
         Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> Int
     var update_foliage_tramples: def(
         Int,
-        Pointer[UInt32, ImmAnyOrigin],
+        Optional[Pointer[UInt32, ImmAnyOrigin]],
         Pointer[UInt32, ImmAnyOrigin],
         Int,
     ) thin abi("C") -> None
@@ -779,10 +779,10 @@ def render_guest_block() -> str:
             return False
         var sp = _str_span(name)
         var spv_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(spv_words.unsafe_ptr()) if len(spv_words) > 0 else 0
+            unsafe_from_address=Int(spv_words.unsafe_ptr())
         )
         var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(spv_rt_words.unsafe_ptr()) if len(spv_rt_words) > 0 else 0
+            unsafe_from_address=Int(spv_rt_words.unsafe_ptr())
         )
         var ok = self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
             self._host_ctx, sp[0], sp[1], shader_id, spv_ptr, len(spv_words), rt_ptr, len(spv_rt_words)
@@ -821,19 +821,23 @@ def render_guest_block() -> str:
         if not self._valid():
             return 0
         var p0 = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+            unsafe_from_address=Int(lod0_words.unsafe_ptr())
         )
         var p1 = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+            unsafe_from_address=Int(lod1_words.unsafe_ptr())
         )
-        var pw = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-        )
+        var pw = Optional[Pointer[UInt32, ImmAnyOrigin]](None)
+        # The host reads the first nine words whenever a wind record is present.
+        if len(wind_words) >= 9:
+            pw = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(wind_words.unsafe_ptr()))
         var pt = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            unsafe_from_address=Int(trample_words.unsafe_ptr())
         )
+        # Each blade occupies eight words on the wire.
+        var n0 = min(max(lod0_count, 0), len(lod0_words) // 8)
+        var n1 = min(max(lod1_count, 0), len(lod1_words) // 8)
         var uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
-            self._host_ctx, p0, lod0_count, p1, lod1_count, pw, pt, len(trample_words)
+            self._host_ctx, p0, n0, p1, n1, pw, pt, len(trample_words)
         )
         keep(lod0_words)
         keep(lod1_words)
@@ -848,11 +852,12 @@ def render_guest_block() -> str:
     ):
         if not self._valid():
             return
-        var pw = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
-        )
+        var pw = Optional[Pointer[UInt32, ImmAnyOrigin]](None)
+        # The host reads the first nine words whenever a wind record is present.
+        if len(wind_words) >= 9:
+            pw = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(wind_words.unsafe_ptr()))
         var pt = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            unsafe_from_address=Int(trample_words.unsafe_ptr())
         )
         self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
             self._host_ctx, pw, pt, len(trample_words)
@@ -889,7 +894,7 @@ def render_guest_block() -> str:
             rt.append(UInt32(parent))
         var p_ptr = Pointer[UInt32, ImmAnyOrigin](unsafe_from_address=Int(payload_words.unsafe_ptr()))
         var rt_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(rt.unsafe_ptr()) if len(rt) > 0 else 0
+            unsafe_from_address=Int(rt.unsafe_ptr())
         )
         var ok = (
             self._bridge()[unsafe_offset=0].v6_ext.hotswap_surface_shader_spirv(
@@ -954,7 +959,7 @@ def render_guest_block() -> str:
         _fill_mat_desc(mat, mdesc)
         var sp = _str_span(name)
         var splat_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(splat_weights_u24.unsafe_ptr()) if len(splat_weights_u24) > 0 else 0
+            unsafe_from_address=Int(splat_weights_u24.unsafe_ptr())
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.add_splat_mesh(
             self._host_ctx,
@@ -1168,13 +1173,13 @@ def render_guest_block() -> str:
             return -1
         var t_ptr = Pointer[Mat4, ImmAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
         var alb_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(albedo_px.unsafe_ptr()) if len(albedo_px) > 0 else 0
+            unsafe_from_address=Int(albedo_px.unsafe_ptr())
         )
         var nrm_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(normal_px.unsafe_ptr()) if len(normal_px) > 0 else 0
+            unsafe_from_address=Int(normal_px.unsafe_ptr())
         )
         var dep_ptr = Pointer[UInt32, ImmAnyOrigin](
-            unsafe_from_address=Int(depth_px.unsafe_ptr()) if len(depth_px) > 0 else 0
+            unsafe_from_address=Int(depth_px.unsafe_ptr())
         )
         var h = self._bridge()[unsafe_offset=0].v6_ext.submit_impostor_visbuffer(
             self._host_ctx,
@@ -1423,24 +1428,25 @@ def _c_v6_set_surface_shader_params_by_id(
 
 
 def _unpack_foliage_wind_and_tramples(
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) -> FoliageFieldSystem:
     var sys = FoliageFieldSystem()
-    if Int(wind_ptr) != 0:
+    if wind_ptr:
+        var words = wind_ptr.value()
         sys.wind = WindFieldState(
             direction_xz=Vec2(
-                bitcast[DType.float32](wind_ptr[unsafe_offset=0]),
-                bitcast[DType.float32](wind_ptr[unsafe_offset=1]),
+                bitcast[DType.float32](words[unsafe_offset=0]),
+                bitcast[DType.float32](words[unsafe_offset=1]),
             ),
-            speed_mps=bitcast[DType.float32](wind_ptr[unsafe_offset=2]),
-            gust_strength=bitcast[DType.float32](wind_ptr[unsafe_offset=3]),
-            gust_frequency_hz=bitcast[DType.float32](wind_ptr[unsafe_offset=4]),
-            gust_wavelength_m=bitcast[DType.float32](wind_ptr[unsafe_offset=5]),
-            turbulence=bitcast[DType.float32](wind_ptr[unsafe_offset=6]),
-            time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=7]),
-            prev_time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=8]),
+            speed_mps=bitcast[DType.float32](words[unsafe_offset=2]),
+            gust_strength=bitcast[DType.float32](words[unsafe_offset=3]),
+            gust_frequency_hz=bitcast[DType.float32](words[unsafe_offset=4]),
+            gust_wavelength_m=bitcast[DType.float32](words[unsafe_offset=5]),
+            turbulence=bitcast[DType.float32](words[unsafe_offset=6]),
+            time_s=bitcast[DType.float32](words[unsafe_offset=7]),
+            prev_time_s=bitcast[DType.float32](words[unsafe_offset=8]),
         )
     if Int(trample_ptr) != 0 and trample_word_len >= 1:
         var n_stamps = Int(trample_ptr[unsafe_offset=0])
@@ -1465,7 +1471,7 @@ def _c_v6_set_foliage_field(
     lod0_count: Int,
     lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod1_count: Int,
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> Int:
@@ -1491,7 +1497,7 @@ def _c_v6_set_foliage_field(
 
 def _c_v6_update_foliage_tramples(
     host_ctx: Int,
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> None:

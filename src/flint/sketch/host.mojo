@@ -663,13 +663,13 @@ def _c_image_effect(ctx: Int, address: Int, count: Int) abi("C") -> Int32:
     return Int32(_ctx_ptr(ctx)[].stage._add_image_effect(words))
 
 
-def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, ImmAnyOrigin]) abi("C") -> Int32:
+def _c_image_effect_desc(ctx: Int, desc_ptr: Optional[Pointer[GuestImageEffectDesc, ImmAnyOrigin]]) abi("C") -> Int32:
     if ctx == 0:
         return 0
-    if Int(desc_ptr) == 0:
+    if not desc_ptr:
         _ctx_ptr(ctx)[].stage.clear_image_effects()
         return 1
-    ref d = desc_ptr[unsafe_offset=0]
+    ref d = desc_ptr.value()[unsafe_offset=0]
     if d.spv_len <= 0 or d.spv_ptr == 0:
         return 0
     var words = List[UInt32](capacity=d.spv_len)
@@ -696,23 +696,23 @@ def _c_image_effect_desc(ctx: Int, desc_ptr: Pointer[GuestImageEffectDesc, ImmAn
 
 def _c_set_camera_spline(
     ctx: Int,
-    name_ptr: Pointer[UInt8, ImmAnyOrigin],
+    name_ptr: Optional[Pointer[UInt8, ImmAnyOrigin]],
     name_len: Int,
-    kfs_ptr: Pointer[GuestDroneKeyframe, ImmAnyOrigin],
+    kfs_ptr: Optional[Pointer[GuestDroneKeyframe, ImmAnyOrigin]],
     kf_count: Int,
     duration_s: Float32,
     loop: Int32,
 ) abi("C") -> Int32:
     if ctx == 0:
         return 0
-    if kf_count <= 0 or Int(kfs_ptr) == 0:
+    if kf_count <= 0 or not kfs_ptr:
         _ctx_ptr(ctx)[].stage.clear_camera_spline()
         return 1
-    var name = _read_c_str(name_ptr, name_len) if (Int(name_ptr) != 0 and name_len > 0) else String("flyover")
+    var name = _read_c_str(name_ptr.value(), name_len) if (name_ptr and name_len > 0) else String("flyover")
     var path = DroneSplinePath(name)
     path.keyframes.reserve(kf_count)
     for i in range(kf_count):
-        ref gk = kfs_ptr[unsafe_offset=i]
+        ref gk = kfs_ptr.value()[unsafe_offset=i]
         path.keyframes.append(
             DroneKeyframe(
                 gk.time_sec,
@@ -1694,24 +1694,25 @@ def _c_v6_set_surface_shader_params_by_id(
 
 
 def _unpack_foliage_wind_and_tramples(
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) -> FoliageFieldSystem:
     var sys = FoliageFieldSystem()
-    if Int(wind_ptr) != 0:
+    if wind_ptr:
+        var words = wind_ptr.value()
         sys.wind = WindFieldState(
             direction_xz=Vec2(
-                bitcast[DType.float32](wind_ptr[unsafe_offset=0]),
-                bitcast[DType.float32](wind_ptr[unsafe_offset=1]),
+                bitcast[DType.float32](words[unsafe_offset=0]),
+                bitcast[DType.float32](words[unsafe_offset=1]),
             ),
-            speed_mps=bitcast[DType.float32](wind_ptr[unsafe_offset=2]),
-            gust_strength=bitcast[DType.float32](wind_ptr[unsafe_offset=3]),
-            gust_frequency_hz=bitcast[DType.float32](wind_ptr[unsafe_offset=4]),
-            gust_wavelength_m=bitcast[DType.float32](wind_ptr[unsafe_offset=5]),
-            turbulence=bitcast[DType.float32](wind_ptr[unsafe_offset=6]),
-            time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=7]),
-            prev_time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=8]),
+            speed_mps=bitcast[DType.float32](words[unsafe_offset=2]),
+            gust_strength=bitcast[DType.float32](words[unsafe_offset=3]),
+            gust_frequency_hz=bitcast[DType.float32](words[unsafe_offset=4]),
+            gust_wavelength_m=bitcast[DType.float32](words[unsafe_offset=5]),
+            turbulence=bitcast[DType.float32](words[unsafe_offset=6]),
+            time_s=bitcast[DType.float32](words[unsafe_offset=7]),
+            prev_time_s=bitcast[DType.float32](words[unsafe_offset=8]),
         )
     if Int(trample_ptr) != 0 and trample_word_len >= 1:
         var n_stamps = Int(trample_ptr[unsafe_offset=0])
@@ -1736,7 +1737,7 @@ def _c_v6_set_foliage_field(
     lod0_count: Int,
     lod1_ptr: Pointer[UInt32, ImmAnyOrigin],
     lod1_count: Int,
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> Int:
@@ -1762,7 +1763,7 @@ def _c_v6_set_foliage_field(
 
 def _c_v6_update_foliage_tramples(
     host_ctx: Int,
-    wind_ptr: Pointer[UInt32, ImmAnyOrigin],
+    wind_ptr: Optional[Pointer[UInt32, ImmAnyOrigin]],
     trample_ptr: Pointer[UInt32, ImmAnyOrigin],
     trample_word_len: Int,
 ) abi("C") -> None:
