@@ -3108,9 +3108,10 @@ struct Gen3dGpuRuntime(Movable):
             var sw = gm.alloc_external_typed_slot(w_addr, co * k, DT_BF16)
             var sc = gm.alloc_external_typed_slot(dst_addr, rows * co, DT_BF16)
             self.linear_typed_dev[True](DT_BF16, sa, sw, sc, rows, k, co, TC_ACT_NONE)
-            gm.unbind_external(sc)
-            gm.unbind_external(sw)
-            gm.unbind_external(sa)
+            ref gpu = self.gpu.value()
+            gpu.unbind_external(sc)
+            gpu.unbind_external(sw)
+            gpu.unbind_external(sa)
 
     def f32_cross_attn_ptr_dev(
         mut self,

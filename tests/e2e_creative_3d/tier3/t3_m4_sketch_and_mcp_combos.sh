@@ -412,7 +412,7 @@ def _guest_code(is_v2: Bool) -> String:
     s += "def flint_plugin_on_load(api_ptr: Int, _world_ptr: Int, res_ptr: Int, is_reload: Int32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     if not is_v2:
@@ -437,7 +437,7 @@ def _guest_code(is_v2: Bool) -> String:
     s += "def flint_plugin_on_step(api_ptr: Int, _world_ptr: Int, res_ptr: Int, _dt: Float32) abi(\"C\") -> Int32:\n"
     s += "    if api_ptr == 0:\n"
     s += "        return -2\n"
-    s += "    var api = Pointer[FlintPluginApiV2, ImmutAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
+    s += "    var api = Pointer[FlintPluginApiV2, ImmAnyOrigin](unsafe_from_address=api_ptr)[unsafe_offset=0]\n"
     s += "    if not api.is_valid():\n"
     s += "        return -2\n"
     s += "    var rptr = api.get_resource_ptr(res_ptr, HR_RES_ID)\n"
@@ -493,7 +493,7 @@ def main() raises:
         if host.step(stage.app.world, stage.app.resources, Float32(1.0 / 60.0)) != 1:
             raise Error("expected v1 host.step == 1")
         var rptr1 = stage.app.resources.get_raw_ptr(HR_RES_ID)
-        if rptr1 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] <= 1:
+        if rptr1 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr1)[unsafe_offset=0] <= 1:
             raise Error("v1 POD resource missing or unpopulated")
 
         var custom_eye = Vec3(4.1, 2.7, 5.1)
@@ -508,7 +508,7 @@ def main() raises:
         if host.step(stage.app.world, stage.app.resources, Float32(1.0 / 60.0)) != 2:
             raise Error("expected v2 host.step == 2")
         var rptr2 = stage.app.resources.get_raw_ptr(HR_RES_ID)
-        if rptr2 == 0 or Pointer[Int64, ImmutAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] <= 102:
+        if rptr2 == 0 or Pointer[Int64, ImmAnyOrigin](unsafe_from_address=rptr2)[unsafe_offset=0] <= 102:
             raise Error("v2 POD resource did not preserve v1 state + reload/step increments")
 
         var host_pid_1 = Int(external_call["getpid", Int32]())
