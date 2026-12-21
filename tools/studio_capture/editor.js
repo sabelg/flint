@@ -1,4 +1,6 @@
 import * as T from "three";
+import { explorer } from "./journey.js";
+import { completion } from "./completion.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
@@ -94,6 +96,7 @@ function cameraPanel(flight) {
       places.hidden = !bookmarks.length;
       bookmarks.forEach((v, i) => places.add(new Option(v.title, String(i))));
       places.onchange = () => {
+        journey.orbit();
         if (!places.value) return aerial();
         exitFly();
         explore();
@@ -111,6 +114,7 @@ function cameraPanel(flight) {
       };
       views.forEach((v, i) => $("shot").add(new Option(v.name, String(i))));
       $("shot").onchange = () => {
+        journey.orbit();
         if (!$("shot").value) {
           aerial();
           return;
@@ -177,6 +181,14 @@ function chooseMode(mode) {
 $("interaction").onchange = (e) => chooseMode(e.target.value);
 $("layer").onchange = (e) => {
   exitFly();
+  if (journey.active) {
+    journey.orbit();
+    if (generated?.active) {
+      generated.toggle(false);
+      $("displayMode").value = "Reality";
+      $("additions").hidden = true;
+    }
+  }
   explore();
   if (editor.rows().length && e.target.value !== "ground") {
     e.target.value = "ground";
@@ -479,6 +491,186 @@ $("fly").addEventListener(
   },
   true,
 );
+let promptTimer,
+  generated = null;
+function notice(message) {
+  if ($("cue").textContent === message) return;
+  $("cue").textContent = message;
+  clearTimeout(promptTimer);
+  promptTimer = setTimeout(() => ($("cue").textContent = ""), 3700);
+}
+const journey = explorer({ canvas, camera: perspective, orbit, draw, notice });
+function dismiss() {
+  document.body.classList.remove("drawer");
+  $("worldOptions").hidden = true;
+  $("moreKey").ariaExpanded = "false";
+  $("radar").hidden = true;
+}
+function leaveWorld() {
+  journey.end();
+  dismiss();
+  generated?.dispose();
+  generated = null;
+  $("world").hidden = true;
+  document.body.classList.remove("roam");
+  if ($("sourceTools").children.length) {
+    $("terrainBar").prepend($("variants"), $("layer"));
+    $("terrainBar").append($("footprint"));
+    $("cameraPanel").append(
+      $("places"),
+      $("shot"),
+      $("original"),
+      $("jobNote"),
+    );
+    $("lighting").querySelector("label").append($("quality"));
+  }
+  perspective.fov = 48;
+  perspective.updateProjectionMatrix();
+}
+function workflow(value) {
+  if (value === "Explore") return;
+  dismiss();
+  if (value === "Capture") {
+    document.body.classList.add("drawer");
+    panel("reality");
+    $("flow").value = "Explore";
+    return;
+  }
+  if (value === "Survey") {
+    generated?.toggle(false);
+    $("displayMode").value = "Reality";
+    $("additions").hidden = true;
+    journey.orbit();
+    aerial();
+    $("flow").value = "Explore";
+    $("contours").click();
+    return;
+  }
+  if (value === "Edit") {
+    leaveWorld();
+    chooseMode("Edit");
+    aerial();
+    $("space").value = "Edit";
+    panel("library");
+  }
+}
+$("flow").onchange = (e) => workflow(e.target.value);
+$("worldProjects").onclick = () => {
+  const open = !document.body.classList.contains("drawer");
+  dismiss();
+  if (open) {
+    document.body.classList.add("drawer");
+    panel("library");
+  }
+};
+$("moreKey").onclick = () => {
+  const open = $("worldOptions").hidden;
+  dismiss();
+  $("worldOptions").hidden = !open;
+  $("moreKey").ariaExpanded = String(open);
+};
+$("displayMode").onchange = async (e) => {
+  const value = e.target.value;
+  if (value === "Survey") return workflow(value);
+  const show = value === "Immersive";
+  $("additions").hidden = !show;
+  if (show) $("generated").checked = true;
+  if (generated) {
+    try {
+      await generated.toggle(show);
+    } catch (err) {
+      notice("Completion unavailable · " + err.message);
+      $("displayMode").value = "Reality";
+      $("additions").hidden = true;
+    }
+  }
+  canvas.focus();
+};
+$("generated").onchange = () => generated?.toggle($("generated").checked);
+async function enterWorld(flight, selected) {
+  const id = flight.key,
+    instance = volume;
+  const res = await fetch(
+    (flight.partial ? "/inspection/" : "/file/") + id + "/frame",
+  );
+  if (!res.ok) throw Error("Camera registration unavailable");
+  const meta = await res.json();
+  if (project !== id || volume !== instance) return;
+  explore();
+  dismiss();
+  $("world").hidden = false;
+  document.body.classList.add("roam");
+  $("flow").value = "Explore";
+  $("displayMode").value = "Reality";
+  $("flow").options[2].disabled = !!flight.partial;
+  $("flow").options[3].disabled = !flight.products.contours;
+  $("displayMode").options[2].disabled = !flight.products.contours;
+  $("additions").hidden = true;
+  $("displayMode").options[1].disabled = !meta.navigation?.features?.length;
+  $("generatedTag").hidden = true;
+  $("sourceTools").append(
+    $("footprint"),
+    $("variants"),
+    $("layer"),
+    $("quality"),
+    $("places"),
+    $("shot"),
+    $("original"),
+    $("jobNote"),
+  );
+  $("landmark").replaceChildren(new Option("Go to…", ""));
+  for (const [i, v] of (meta.navigation?.stops || []).entries())
+    $("landmark").add(new Option(v.title, String(i)));
+  $("landmark").add(new Option("Aerial overview", "aerial"));
+  $("landmark").onchange = (e) => {
+    const k = e.target.value;
+    e.target.value = "";
+    if (k === "aerial") {
+      journey.orbit();
+      aerial();
+    } else if (k) journey.visit(meta.navigation.stops[Number(k)]);
+  };
+  if (meta.navigation?.features?.length)
+    generated = completion({ meta, flight, stage, draw: renderScene, notice });
+  resize();
+  const config = {
+    meta,
+    volume,
+    partial: !!flight.partial,
+    extra: () => (generated?.active ? generated : null),
+    box: region,
+    top: region.max.y + extent,
+    center: region.getCenter(new V()),
+    radius: extent,
+    bottom: region.min.y + 0.3,
+    aerial,
+    dismiss,
+  };
+  journey.start(config);
+  if (
+    !["volume", "hybrid", "appearance"].includes(selected) ||
+    !meta.navigation
+  ) {
+    journey.orbit();
+    aerial();
+  }
+  notice("Drag to look · WASD move · F fly · M map · R reset");
+  canvas.focus();
+}
+$("enterWorld").onclick = async () => {
+  if (editor.rows().length)
+    return say(
+      "Save the edited version and reopen the original to explore its registered layers.",
+    );
+  const flight = registry.get(project);
+  if (!flight?.products.frame) return chooseMode("Explore");
+  const key = flight.products.volume ? "volume" : "ground";
+  exitFly();
+  explore();
+  await volume.select(key);
+  if (project === flight.key) await enterWorld(flight, key);
+};
+
 function dispose(root) {
   const resources = new Set();
   root.traverse((o) => {
@@ -517,7 +709,7 @@ async function openProject(id, version) {
       ++turn;
       loadFailure("Timed out. Check the SSH connection.");
     },
-    partial ? 150000 : 45000,
+    flight?.products.volume ? 180000 : 45000,
   );
   function loadFailure(reason) {
     const box = document.createElement("div"),
@@ -567,6 +759,7 @@ async function openProject(id, version) {
       dispose(root);
       return;
     }
+    leaveWorld();
     volume?.release();
     volume = null;
     lockSource(false);
@@ -713,7 +906,12 @@ async function openProject(id, version) {
           renderer,
           draw,
           dispose,
-          say,
+          say: (msg) => {
+            say(msg);
+            if (!$("loading").hidden)
+              $("loading").textContent = info[0] + " · " + msg;
+            else if (journey.active) notice(msg);
+          },
           onChange: (title) => {
             $("label").textContent = info[0] + " / " + title;
           },
@@ -731,7 +929,10 @@ async function openProject(id, version) {
                 ? "canopy"
                 : "ground";
           // The ground remains available even when another representation cannot load.
-          volume.select(selected);
+          const instance = volume;
+          await instance.select(selected);
+          if (token !== turn) return;
+          if (flight.products.frame) await enterWorld(flight, instance.active);
         } else $("interaction").value = "Edit";
       }
       renderScene();
@@ -941,7 +1142,10 @@ function panel(name) {
 }
 for (const id of ["bottom", "left", "right"])
   $(id).onclick = () => desk.classList.toggle("no-" + id);
-$("hide").onclick = () => desk.classList.add("no-bottom");
+$("hide").onclick = () => {
+  dismiss();
+  desk.classList.add("no-bottom");
+};
 $("focus").onclick = () => document.body.classList.toggle("focus");
 $("projects").onclick = () => panel("library");
 $("capture").onclick = () => {
@@ -1037,9 +1241,21 @@ for (const [id, title] of [
 $("closeTour").onclick = () => $("tour").close();
 $("tour").onclose = () => {
   $("tourView").src = "about:blank";
+  if (journey.active) canvas.focus();
 };
 let registry = new Map(),
   startup;
+function preferred(id) {
+  return (
+    [...registry.values()].find(
+      (f) =>
+        f.group === id &&
+        f.profile === "Ultra" &&
+        f.products.volume &&
+        f.state === "Ready",
+    )?.key || id
+  );
+}
 function addFlight(f) {
   if (projects[f.key]) return;
   const title = f.title && f.title !== f.key ? f.title : f.key.slice(7, 22);
@@ -1058,7 +1274,7 @@ function addFlight(f) {
       : f.profile === "Legacy"
         ? "Terrain"
         : f.profile + " · Terrain",
-    () => openProject(f.key),
+    () => openProject(preferred(f.key)),
   );
   if (f.thumbnail)
     b.style.backgroundImage =
@@ -1138,6 +1354,7 @@ $("variants").onchange = (e) => {
   } else openProject(value);
 };
 document.addEventListener("keydown", (e) => {
+  if (journey.active) return;
   if (e.target.matches("input,select,textarea")) return;
   const ctrl = e.metaKey || e.ctrlKey,
     k = e.key.toLowerCase();
@@ -1185,9 +1402,14 @@ versions();
 capture(addFlight, openProject, (flights) => {
   registry = new Map(flights.map((f) => [f.key, f]));
   if (!turn) {
-    const requested = new URLSearchParams(location.search).get("project");
+    const query = new URLSearchParams(location.search);
+    const requested = query.get("project");
     openProject(
-      Object.hasOwn(projects, requested) ? requested : startup || "villa",
+      Object.hasOwn(projects, requested)
+        ? query.has("layer") || query.has("version")
+          ? requested
+          : preferred(requested)
+        : preferred(startup) || "villa",
     );
   } else if ($("loading").hidden) updateVersions();
 }).catch((e) => {

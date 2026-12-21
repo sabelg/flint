@@ -86,6 +86,7 @@ export function inspectLayers({
   const cache = new Map(),
     pending = new Map(),
     controller = new AbortController();
+  const textures = streamAtlases(flight.key, renderer, draw, controller.signal);
   let foot, barrier;
   let transform,
     frame,
@@ -163,7 +164,8 @@ export function inspectLayers({
           if (!u.startsWith("blob:")) throw Error("Expected embedded texture");
           return u;
         });
-        item = (await new GLTFLoader(manager).parseAsync(buf, "")).scene;
+        const decoded = await new GLTFLoader(manager).parseAsync(buf, "");
+        item = decoded.scene;
         item.traverse((part) => {
           if (!part.isMesh) return;
           const original = part.material;
@@ -179,6 +181,8 @@ export function inspectLayers({
             side: T.DoubleSide,
             toneMapped: false,
           });
+          part.userData.atlasIndex =
+            decoded.parser.associations.get(original)?.materials;
           original.dispose();
         });
         if (key === "volume") item.applyMatrix4(transform);
@@ -193,6 +197,11 @@ export function inspectLayers({
     cache.set(key, item);
     scene.add(item);
     item.updateMatrixWorld(true);
+    if (key === "volume" && flags.sourceAtlas && frame?.atlases)
+      item.traverse((o) => {
+        if (o.isMesh)
+          textures.register(o, frame.atlases[o.userData.atlasIndex]);
+      });
   }
   function load(key) {
     if (flight.partial && key === "volume") return;
@@ -230,7 +239,7 @@ export function inspectLayers({
       if (controller.signal.aborted || serial !== request) return;
       active = key;
       ground.visible =
-        key === "ground" || (flight.partial && visible.includes("volume"));
+        key === "ground" || (!!flight.partial && visible.includes("volume"));
       for (const [k, item] of cache) item.visible = visible.includes(k);
       say(warnings[key]);
       onChange(titles[key]);
@@ -254,10 +263,12 @@ export function inspectLayers({
       return (barrier ??= walkSurface(cache.get("volume")));
     },
     beforeDraw(camera, canvas) {
+      textures.tick(camera, cache.get("volume")?.visible);
       if (gs?.mesh.visible) gs.update(camera, canvas);
     },
     release() {
       controller.abort();
+      textures.dispose();
       ground.visible = true;
       for (const [key, item] of cache) {
         scene.remove(item);
@@ -359,4 +370,130 @@ export function walkSurface(root) {
         test(cells.get(key(x, z)) || []);
   };
   return proxy;
+}
+
+// Restore close-range source texture detail without decoding every atlas.
+// Range requests use byte spans from the validated local GLB, never arbitrary URLs.
+function streamAtlases(id, renderer, draw, signal) {
+  const targets = [],
+    loaded = new Map(),
+    failed = new Set();
+  let next = 0,
+    queue = [],
+    busy = false;
+  const p = new T.Vector3(),
+    dir = new T.Vector3(),
+    d = new T.Vector3();
+  function register(mesh, range) {
+    if (!range) return;
+    const pos = mesh.geometry.attributes.position;
+    const samples = [];
+    mesh.updateWorldMatrix(true, false);
+    for (
+      let i = 0;
+      i < pos.count;
+      i += Math.max(1, Math.ceil(pos.count / 768))
+    ) {
+      samples.push(
+        new T.Vector3()
+          .fromBufferAttribute(pos, i)
+          .applyMatrix4(mesh.matrixWorld),
+      );
+    }
+    targets.push({ mesh, range, samples, base: mesh.material.map });
+  }
+  function drop(t) {
+    const tex = loaded.get(t);
+    t.mesh.material.map = t.base;
+    tex.dispose();
+    tex.image.close();
+    loaded.delete(t);
+  }
+  async function pump() {
+    if (busy || signal.aborted) return;
+    const t = queue.find((v) => !loaded.has(v) && !failed.has(v));
+    if (!t) return;
+    busy = true;
+    try {
+      const [start, size] = t.range;
+      const response = await fetch("/file/" + id + "/sourceAtlas", {
+        signal,
+        headers: { Range: "bytes=" + start + "-" + (start + size - 1) },
+      });
+      if (response.status !== 206) {
+        await response.body?.cancel();
+        throw Error("Expected partial texture");
+      }
+      const bitmap = await createImageBitmap(await response.blob(), {
+        colorSpaceConversion: "none",
+      });
+      if (signal.aborted || !queue.includes(t)) {
+        bitmap.close();
+        return;
+      }
+      const tex = new T.Texture(bitmap);
+      tex.colorSpace = T.SRGBColorSpace;
+      tex.flipY = false;
+      tex.anisotropy = Math.min(12, renderer.capabilities.getMaxAnisotropy());
+      tex.needsUpdate = true;
+      loaded.set(t, tex);
+      t.mesh.material.map = tex;
+      draw();
+    } catch (e) {
+      if (!signal.aborted) {
+        failed.add(t);
+        console.warn("Kept the embedded texture for this material.", e.message);
+      }
+    } finally {
+      busy = false;
+      void pump();
+    }
+  }
+  return {
+    register,
+    tick(camera, visible) {
+      if (!targets.length || performance.now() < next) return;
+      next = performance.now() + 500;
+      const quality = document.getElementById("quality").value;
+      const slots = visible
+        ? quality === "Ultra"
+          ? 3
+          : quality === "High"
+            ? 1
+            : 0
+        : 0;
+      p.copy(camera.position);
+      camera.getWorldDirection(dir);
+      const choices = [];
+      if (slots)
+        for (const t of targets) {
+          const [, length, w, h] = t.range;
+          if (
+            Math.max(w, h) > renderer.capabilities.maxTextureSize ||
+            length <= 0 ||
+            failed.has(t)
+          )
+            continue;
+          let score = 0;
+          for (const point of t.samples) {
+            d.subVectors(point, p);
+            const r = d.lengthSq();
+            if (r > 360 || r < 0.1) continue;
+            const c = d.dot(dir) / Math.sqrt(r);
+            if (c > 0.64) score += (c - 0.63) / (1 + r);
+          }
+          if (score) choices.push([score * (loaded.has(t) ? 1.55 : 1), t]);
+        }
+      queue = choices
+        .sort((a, b) => b[0] - a[0])
+        .slice(0, slots)
+        .map((pair) => pair[1]);
+      for (const t of loaded.keys()) if (!queue.includes(t)) drop(t);
+      void pump();
+    },
+    dispose() {
+      queue = [];
+      for (const t of loaded.keys()) drop(t);
+    },
+  };
 }
