@@ -55,7 +55,7 @@ resolve_mojo_env() {
         return 0
     fi
 
-    echo "[e2e_studio] ERROR: Mojo 1.2 compiler not found (checked MOJO, .pixi/envs/default, turbomojo, PATH)." >&2
+    echo "[e2e_studio] ERROR: Mojo 1.3 compiler not found (checked MOJO, .pixi/envs/default, turbomojo, PATH)." >&2
     return 1
 }
 

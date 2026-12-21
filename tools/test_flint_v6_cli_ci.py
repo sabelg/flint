@@ -41,6 +41,19 @@ import gen_sketch_bridge
 
 
 class TestFlintV6ImportGraphAndCiPlan(unittest.TestCase):
+    def test_package_cache_tracks_native_wasm_worklet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio = root / "src" / "flint" / "audio"
+            audio.mkdir(parents=True)
+            worklet = audio / "wasm_worklet.mojo"
+            worklet.write_text("comptime FRAMES = 128\n")
+            before = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            worklet.write_text("comptime FRAMES = 256\n")
+            after = flint_import_graph.compute_layer_closures_batch(root, ["audio"])["audio"]
+            self.assertNotEqual(before["exact_source_sha256"], after["exact_source_sha256"])
+            self.assertNotEqual(before["source_sha256"], after["source_sha256"])
+
     def test_package_import_root_matches_shell(self):
         with tempfile.TemporaryDirectory(prefix="flint-pkg-root-") as tmp:
             root = Path(tmp)

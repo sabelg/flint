@@ -200,8 +200,7 @@ def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
 
 def _has_mojopkg_cache(root: Path = ROOT) -> bool:
     pkgs = root / "build" / "pkgs"
-    # Match flint.sh. A source namespace marker shadows even a valid root
-    # package, and Mojo 1.3 cannot load a nested precompiled flint.<layer>.
+    # Match flint.sh: a whole-engine cache requires an unshadowed root package.
     if (pkgs / "flint" / "__init__.mojo").is_file():
         return False
     return any(p.is_file() and p.stat().st_size > 0 for p in (pkgs / "flint.mojoc", pkgs / "flint.mojopkg"))

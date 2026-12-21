@@ -658,7 +658,7 @@ def compute_layer_closure(
         if not pkg_dir.is_dir():
             continue
         for mojo_f in sorted(pkg_dir.rglob("*.mojo")):
-            if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+            if exclude_build_stamp and mojo_f.name == "build_stamp.mojo":
                 continue
             for dep in res.resolve_direct_deps(mojo_f):
                 try:
@@ -697,7 +697,7 @@ def compute_layer_closures_batch(
         if sp_dir.is_dir():
             files = sorted(
                 p for p in sp_dir.rglob("*.mojo")
-                if "wasm" not in p.name and (not exclude_build_stamp or p.name != "build_stamp.mojo")
+                if not exclude_build_stamp or p.name != "build_stamp.mojo"
             )
             for p in files:
                 rel = p.relative_to(flint_root).as_posix()
@@ -750,7 +750,7 @@ def compute_layer_closures_batch(
         layer_dir = flint_root / layer
         if layer_dir.is_dir():
             for mojo_f in sorted(layer_dir.rglob("*.mojo")):
-                if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+                if exclude_build_stamp and mojo_f.name == "build_stamp.mojo":
                     continue
                 for dep in shared_resolver.transitive_deps(mojo_f):
                     try:

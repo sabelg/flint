@@ -61,7 +61,7 @@ r1_r7_resolve_mojo() {
                 export MOJO="$MOJO_BIN"
                 export MOJO_BIN
             else
-                echo "[r1_r7_e2e] ERROR: Mojo 1.2 compiler not found." >&2
+                echo "[r1_r7_e2e] ERROR: Mojo 1.3 compiler not found." >&2
                 return 1
             fi
         fi
